@@ -130,8 +130,16 @@ KirinoStatus KirinoDemux::initialize() {
   format->flags |= AVFMT_FLAG_CUSTOM_IO;
   format->interrupt_callback = {
       [](void *c) { return static_cast<kirino::SourceIO *>(c)->interrupted() ? 1 : 0; }, &io};
-  format->probesize = static_cast<int64_t>(std::min<uint64_t>(config.max_prepare_bytes, INT64_MAX));
-  format->max_analyze_duration = static_cast<int64_t>(config.max_prepare_milliseconds) * 1000;
+  // FFmpeg budgets compressed probe payload; AVIO budgets transport bytes,
+  // including headers and retries. Leave headroom for sparse unknown PIDs.
+  format->probesize =
+      static_cast<int64_t>(std::clamp<uint64_t>(config.max_prepare_bytes / 4, 32, 1024 * 1024));
+  // Media readiness must not wait for sparse unrelated data/subtitle streams.
+  // Keep the caller's wall-clock/byte limits, with a short media probe interval.
+  format->max_analyze_duration =
+      static_cast<int64_t>(std::min(config.max_prepare_milliseconds, 500u)) * 1000;
+  format->duration_probesize =
+      static_cast<int64_t>(std::min<uint64_t>(config.max_prepare_bytes / 8, 256 * 1024));
   auto result = avformat_open_input(&format, nullptr, av_find_input_format("mpegts"), nullptr);
   if (result < 0)
     return io.status() == KIRINO_END ? KIRINO_END : error(result);

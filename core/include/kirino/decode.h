@@ -1,0 +1,132 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#ifndef KIRINO_DECODE_H
+#define KIRINO_DECODE_H
+#include "types.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct KirinoDecoder KirinoDecoder;
+typedef struct KirinoFrame KirinoFrame;
+
+typedef enum {
+  KIRINO_DECODE_SOFTWARE,
+  KIRINO_DECODE_PREFER_HARDWARE,
+  KIRINO_DECODE_REQUIRE_HARDWARE
+} KirinoDecodePath;
+
+typedef enum { KIRINO_AAC_DEFAULT, KIRINO_AAC_MAIN, KIRINO_AAC_SUB } KirinoAACSelection;
+
+typedef struct {
+  KirinoDecodePath video_path;
+  KirinoAACSelection aac_selection; /* DEFAULT preserves both source channels. */
+  uint64_t epoch;
+  size_t max_packet_bytes, max_frame_bytes; /* Zero selects bounded defaults. */
+} KirinoDecodeConfig;
+
+typedef enum {
+  KIRINO_PIXEL_UNKNOWN,
+  KIRINO_PIXEL_YUV420P,
+  KIRINO_PIXEL_NV12,
+  KIRINO_PIXEL_BGRA,
+  KIRINO_PIXEL_HARDWARE
+} KirinoPixelFormat;
+
+typedef enum {
+  KIRINO_SAMPLE_UNKNOWN,
+  KIRINO_SAMPLE_F32,
+  KIRINO_SAMPLE_S16,
+  KIRINO_SAMPLE_S32,
+  KIRINO_SAMPLE_F64,
+  KIRINO_SAMPLE_U8
+} KirinoSampleFormat;
+
+typedef enum {
+  KIRINO_FIELD_UNKNOWN,
+  KIRINO_FIELD_PROGRESSIVE,
+  KIRINO_FIELD_TOP_FIRST,
+  KIRINO_FIELD_BOTTOM_FIRST
+} KirinoFieldOrder;
+
+typedef enum { KIRINO_RANGE_UNKNOWN, KIRINO_RANGE_LIMITED, KIRINO_RANGE_FULL } KirinoColourRange;
+
+typedef enum {
+  KIRINO_CHROMA_UNKNOWN,
+  KIRINO_CHROMA_LEFT,
+  KIRINO_CHROMA_CENTER,
+  KIRINO_CHROMA_TOP_LEFT,
+  KIRINO_CHROMA_TOP,
+  KIRINO_CHROMA_BOTTOM_LEFT,
+  KIRINO_CHROMA_BOTTOM
+} KirinoChromaLocation;
+
+typedef enum {
+  KIRINO_LAYOUT_UNKNOWN,
+  KIRINO_LAYOUT_MONO,
+  KIRINO_LAYOUT_STEREO,
+  KIRINO_LAYOUT_5_1_BACK,
+  KIRINO_LAYOUT_5_1_SIDE,
+  KIRINO_LAYOUT_CUSTOM
+} KirinoAudioLayout;
+
+typedef enum {
+  KIRINO_CHANNEL_UNKNOWN,
+  KIRINO_CHANNEL_FRONT_LEFT,
+  KIRINO_CHANNEL_FRONT_RIGHT,
+  KIRINO_CHANNEL_FRONT_CENTER,
+  KIRINO_CHANNEL_LFE,
+  KIRINO_CHANNEL_BACK_LEFT,
+  KIRINO_CHANNEL_BACK_RIGHT,
+  KIRINO_CHANNEL_SIDE_LEFT,
+  KIRINO_CHANNEL_SIDE_RIGHT
+} KirinoAudioChannel;
+
+typedef struct {
+  const uint8_t *data;
+  size_t size;
+  int32_t stride;
+} KirinoPlaneView;
+
+typedef struct {
+  KirinoMediaKind kind;
+  KirinoTime pts, duration, source_pts, source_dts, source_duration;
+  uint64_t epoch, format_id;
+  bool pts_estimated, duration_estimated;
+  bool hardware;
+  int32_t width, height, bit_depth;
+  KirinoPixelFormat pixel_format;
+  KirinoFieldOrder field_order;
+  int32_t sar_num, sar_den; /* Both zero when unknown. */
+  KirinoColourRange colour_range;
+  int32_t colour_primaries, colour_transfer, colour_matrix; /* ISO identifiers; -1 unknown. */
+  KirinoChromaLocation chroma_location;
+  int32_t sample_rate, channels, sample_count;
+  KirinoSampleFormat sample_format;
+  bool planar;
+  KirinoAudioLayout audio_layout;
+  const KirinoAudioChannel *channel_order;
+  const KirinoPlaneView *planes;
+  size_t plane_count;
+} KirinoFrameView;
+
+/* Single-threaded per handle. Track/config bytes are copied at creation.
+ * OK consumes the packet reference needed by the decoder; AGAIN is unconsumed.
+ * Drain may return AGAIN: receive pending frames, then retry it. Receive OK
+ * transfers an owned frame. INVALID_DATA is local and recoverable; resources
+ * and unsupported formats have distinct statuses. Stale packet epochs return
+ * CANCELLED; stale native output tokens are rejected as well. Reset drops
+ * pending codec output, without invalidating owned frames. Hardware surfaces
+ * have no CPU planes; native access belongs to an Apple adapter. */
+KirinoStatus kirino_decoder_create(const KirinoTrackView *, const KirinoDecodeConfig *,
+                                   KirinoDecoder **);
+KirinoStatus kirino_decoder_send(KirinoDecoder *, const KirinoPacket *);
+KirinoStatus kirino_decoder_receive(KirinoDecoder *, KirinoFrame **);
+KirinoStatus kirino_decoder_drain(KirinoDecoder *);
+void kirino_decoder_reset(KirinoDecoder *, uint64_t epoch);
+void kirino_decoder_destroy(KirinoDecoder *);
+const KirinoFrameView *kirino_frame_view(const KirinoFrame *);
+void kirino_frame_retain(KirinoFrame *);
+void kirino_frame_release(KirinoFrame *);
+#ifdef __cplusplus
+}
+#endif
+#endif

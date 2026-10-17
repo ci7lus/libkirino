@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MPL-2.0
+import AVFoundation
+import CoreMedia
+import Foundation
+
+// Notification registration is confined to the main actor; Foundation permits
+// removal on the thread performing final release.
+private final class NotificationTokens: @unchecked Sendable {
+  var values: [NSObjectProtocol] = []
+  deinit { for token in values { NotificationCenter.default.removeObserver(token) } }
+}
+
+@MainActor private final class FlushCompletion {
+  private var continuation: CheckedContinuation<Bool, Never>?
+  private var timeout: Task<Void, Never>?
+  func wait(_ start: (@escaping @Sendable () -> Void) -> Void) async -> Bool {
+    await withCheckedContinuation { continuation in
+      self.continuation = continuation
+      timeout = Task { @MainActor [weak self] in
+        try? await Task.sleep(for: .seconds(5))
+        guard !Task.isCancelled else { return }
+        self?.finish(false)
+      }
+      start { [weak self] in Task { @MainActor in self?.finish(true) } }
+    }
+  }
+  private func finish(_ success: Bool) {
+    guard let pending = continuation else { return }
+    continuation = nil
+    timeout?.cancel()
+    timeout = nil
+    pending.resume(returning: success)
+  }
+}
+
+@MainActor final class AppleRendererBackend: OutputBackend {
+  let displayLayer = AVSampleBufferDisplayLayer()
+  let audio = AVSampleBufferAudioRenderer()
+  let synchronizer = AVSampleBufferRenderSynchronizer()
+  var video: AVSampleBufferVideoRenderer { displayLayer.sampleBufferRenderer }
+  var onEvent: (@MainActor (OutputEvent) -> Void)?
+  var currentTime: CMTime { synchronizer.currentTime() }
+  private let notifications = NotificationTokens()
+  private var audioObservation: NSKeyValueObservation?
+  private var videoObservation: NSKeyValueObservation?
+
+  init() {
+    synchronizer.addRenderer(audio)
+    synchronizer.addRenderer(video)
+    synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
+    audio.audioTimePitchAlgorithm = .spectral
+    let center = NotificationCenter.default
+    notifications.values.append(
+      center.addObserver(
+        forName: NSNotification.Name.AVSampleBufferAudioRendererWasFlushedAutomatically,
+        object: audio, queue: nil
+      ) { [weak self] notification in
+        let time = (notification.userInfo?[AVSampleBufferAudioRendererFlushTimeKey] as? NSValue)?
+          .timeValue
+        Task { @MainActor in self?.onEvent?(.automaticFlush(at: time)) }
+      })
+    notifications.values.append(
+      center.addObserver(
+        forName: NSNotification.Name.AVSampleBufferAudioRendererOutputConfigurationDidChange,
+        object: audio, queue: nil
+      ) { [weak self] _ in
+        Task { @MainActor in self?.onEvent?(.routeChanged) }
+      })
+    audioObservation = audio.observe(\.status, options: [.new]) { [weak self] renderer, _ in
+      guard renderer.status == .failed else { return }
+      let code = renderer.error.map { ($0 as NSError).code } ?? -1
+      Task { @MainActor in self?.onEvent?(.failed(code: code)) }
+    }
+    videoObservation = video.observe(\.status, options: [.new]) { [weak self] renderer, _ in
+      guard renderer.status == .failed else { return }
+      let code = renderer.error.map { ($0 as NSError).code } ?? -1
+      Task { @MainActor in self?.onEvent?(.failed(code: code)) }
+    }
+  }
+  func setRate(_ rate: Double, at time: CMTime) {
+    synchronizer.setRate(Float(rate), time: time)
+  }
+  func enqueueVideo(_ sample: CMSampleBuffer) -> EnqueueResult {
+    guard valid(sample, mediaType: kCMMediaType_Video), video.status != .failed else {
+      return .failed
+    }
+    guard video.isReadyForMoreMediaData else { return .backpressure }
+    video.enqueue(sample)
+    return video.status == .failed ? .failed : .accepted
+  }
+  func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult {
+    guard valid(sample, mediaType: kCMMediaType_Audio), audio.status != .failed else {
+      return .failed
+    }
+    guard audio.isReadyForMoreMediaData else { return .backpressure }
+    audio.enqueue(sample)
+    return audio.status == .failed ? .failed : .accepted
+  }
+  func setVolume(_ volume: Float, muted: Bool) {
+    audio.volume = volume
+    audio.isMuted = muted
+  }
+  func flush(at time: CMTime) async -> Bool {
+    audio.flush()
+    let gate = FlushCompletion()
+    let flushed = await gate.wait { done in
+      video.flush(removingDisplayedImage: true, completionHandler: done)
+    }
+    guard flushed, audio.status != .failed, video.status != .failed else { return false }
+    synchronizer.setRate(0, time: time)
+    let deadline = ContinuousClock.now + .seconds(1)
+    while ContinuousClock.now < deadline {
+      let difference = CMTimeGetSeconds(CMTimeSubtract(currentTime, time))
+      if difference.isFinite && abs(difference) < 0.000001
+        && CMTimebaseGetRate(synchronizer.timebase) == 0
+      {
+        return true
+      }
+      try? await Task.sleep(for: .milliseconds(1))
+    }
+    return false
+  }
+  private func valid(_ sample: CMSampleBuffer, mediaType: CMMediaType) -> Bool {
+    guard CMSampleBufferIsValid(sample),
+      let description = CMSampleBufferGetFormatDescription(sample)
+    else { return false }
+    return CMFormatDescriptionGetMediaType(description) == mediaType
+  }
+}
+
+extension AppleOutput {
+  convenience init() { self.init(backend: AppleRendererBackend()) }
+}

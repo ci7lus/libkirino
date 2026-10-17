@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreMedia
+
+@testable import KirinoPlayer
+
+@MainActor final class FakeOutput: OutputBackend {
+  var currentTime = CMTime.zero
+  var rate: Double = 0
+  var onEvent: (@MainActor (OutputEvent) -> Void)?
+  var autoComplete = false
+  private var completion: CheckedContinuation<Bool, Never>?
+  private var started: ((Bool) -> Void)?
+  private(set) var isFlushing = false
+  func setRate(_ rate: Double, at time: CMTime) {
+    self.rate = rate
+    if time.isNumeric { currentTime = time }
+  }
+  func enqueueVideo(_ sample: CMSampleBuffer) -> EnqueueResult { .accepted }
+  func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult { .accepted }
+  func setVolume(_ volume: Float, muted: Bool) {}
+  func flush(at time: CMTime) async -> Bool {
+    isFlushing = true
+    let notify = started
+    started = nil
+    notify?(true)
+    if autoComplete {
+      isFlushing = false
+      currentTime = time
+      return true
+    }
+    let success = await withCheckedContinuation { completion = $0 }
+    isFlushing = false
+    if success { currentTime = time }
+    return success
+  }
+  func completeFlush(_ success: Bool = true) {
+    let pending = completion
+    completion = nil
+    pending?.resume(returning: success)
+  }
+  func waitForFlush() async -> Bool {
+    if isFlushing { return true }
+    return await withCheckedContinuation { continuation in
+      let timer = Task { @MainActor [weak self] in
+        try? await Task.sleep(for: .seconds(1))
+        guard !Task.isCancelled, let self else { return }
+        let pending = self.started
+        self.started = nil
+        pending?(false)
+      }
+      started = { value in
+        timer.cancel()
+        continuation.resume(returning: value)
+      }
+    }
+  }
+}

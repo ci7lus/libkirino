@@ -6,6 +6,45 @@ import XCTest
 @testable import KirinoPlayer
 
 final class OutputIsolationTests: XCTestCase, @unchecked Sendable {
+  func testPauseAndStopCompleteWhileMainActorHasPendingCaptionClear() async throws {
+    let probe = AudioSupplyProbe(expectedCount: 1)
+    let output = await MainActor.run {
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      return AppleOutput(backend: backend)
+    }
+    let worker = FakeMediaWorker(kinds: [.audio])
+    let session = PlaybackSession(output: output, workerFactory: { worker })
+    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let generation = await session.generation
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: try SyntheticSamples.audio(), kind: .audio, trackID: 100,
+          nativeEpoch: 0, formatID: 1, bytes: 19200), generation: generation))
+    try await session.play()
+
+    let mainWork = Task { @MainActor in probe.holdMainActor() }
+    let held = await signaled(probe.mainActorHeld, within: 1)
+    XCTAssertTrue(held)
+    let completed = DispatchSemaphore(value: 0)
+    let controls = Task {
+      await session.setCaptionsVisible(false)
+      await session.pause()
+      await session.stop()
+      completed.signal()
+    }
+    let progressed = await signaled(completed, within: 0.4)
+    probe.releaseMainActor.signal()
+    await mainWork.value
+    await controls.value
+    XCTAssertTrue(progressed, "caption clear prevented pause and stop while MainActor was occupied")
+    let state = await session.state
+    XCTAssertEqual(state, .idle)
+    let time = await output.currentTime
+    XCTAssertEqual(time, .zero)
+  }
+
   func testAudioSupplyContinuesWhileMainActorIsBusy() async throws {
     let probe = AudioSupplyProbe(expectedCount: 4)
     let output = await MainActor.run {

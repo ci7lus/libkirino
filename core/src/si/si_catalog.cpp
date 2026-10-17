@@ -28,7 +28,7 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
     return;
   const auto id = std::to_integer<uint8_t>(input[0]);
   if (!((observed.pid == 0 && id == 0) || (pmt_pids.contains(observed.pid) && id == 2) ||
-        (observed.pid == 0x11 && (id == 0x42 || id == 0x46)) ||
+        (observed.pid == 0x11 && id == 0x42) ||
         (observed.pid == 0x12 && (id == 0x4e || id == 0x4f)) ||
         (observed.pid == 0x14 && (id == 0x70 || id == 0x73))))
     return;

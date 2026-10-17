@@ -22,16 +22,16 @@ def caption_group(identifier, body):
     return b'\x80\xff\xf0' + group + checksum(group, 16, 0x1021)
 
 
-def caption_packet(payload, milliseconds, counter):
+def caption_packet(payload, milliseconds, counter, track_id=0x130):
     value = milliseconds * 90
     pts = bytes([0x21 | ((value >> 29) & 0x0e), (value >> 22) & 255,
                  ((value >> 14) & 0xfe) | 1, (value >> 7) & 255, ((value << 1) & 0xfe) | 1])
     pes = b'\x00\x00\x01\xbd' + (8 + len(payload)).to_bytes(2, 'big') + b'\x80\x80\x05' + pts + payload
     padding = 183 - len(pes)
-    return bytes([0x47, 0x41, 0x30, 0x30 | counter, padding, 0]) + bytes([255]) * (padding - 1) + pes
+    return bytes([0x47, 0x40 | (track_id >> 8), track_id & 255, 0x30 | counter, padding, 0]) + bytes([255]) * (padding - 1) + pes
 
 
-def add_captions(source, destination):
+def add_captions(source, destination, track_id=0x130, offset_milliseconds=0):
     # Synthetic B24 management/statement and B10 PMT descriptors.
     management = caption_group(0, bytes([0, 1, 0, 106, 112, 110, 0x80, 0, 0, 0]))
     def statement(letter):
@@ -48,7 +48,7 @@ def add_captions(source, destination):
             start += packet[start] + 1
             size = ((packet[start + 1] & 15) << 8) | packet[start + 2]
             section = packet[start:start + 3 + size - 4]
-            section += bytes([6, 0xe1, 0x30, 0xf0, 7, 0x52, 1, 0x30, 0xfd, 2, 0, 8])
+            section += bytes([6, 0xe0 | (track_id >> 8), track_id & 255, 0xf0, 7, 0x52, 1, 0x30, 0xfd, 2, 0, 8])
             size = len(section) + 1
             section[1] = 0xb0 | (size >> 8)
             section[2] = size & 255
@@ -56,9 +56,9 @@ def add_captions(source, destination):
             packet[start:] = section + bytes([255]) * (188 - start - len(section))
         result += packet
         if pid == 0x1000 and not inserted:
-            result += caption_packet(management, 1000, 0)
-            result += caption_packet(statement(0x41), 1400, 1)
-            result += caption_packet(statement(0x42), 2000, 2)
+            result += caption_packet(management, 1000 + offset_milliseconds, 0, track_id)
+            result += caption_packet(statement(0x41), 1400 + offset_milliseconds, 1, track_id)
+            result += caption_packet(statement(0x42), 2000 + offset_milliseconds, 2, track_id)
             inserted = True
     if not inserted:
         raise RuntimeError('synthetic base PMT not found')

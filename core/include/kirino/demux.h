@@ -27,6 +27,10 @@ KirinoStatus kirino_demux_open(const KirinoSource *, const KirinoDemuxConfig *, 
 KirinoStatus kirino_demux_next(KirinoDemux *, KirinoPacket **);
 KirinoStatus kirino_demux_seek(KirinoDemux *, KirinoTime, KirinoTime *);
 KirinoStatus kirino_demux_catalog(KirinoDemux *, KirinoCatalog **);
+/* Compare selected-service track membership, kind, codec, time base and epoch
+ * with an owned snapshot, without allocating. Codec payload/format changes are
+ * handled by the decoder. Call on the same worker after next. NULL is changed. */
+bool kirino_demux_catalog_changed(const KirinoDemux *, const KirinoCatalog *);
 void kirino_demux_cancel(KirinoDemux *);
 void kirino_demux_destroy(KirinoDemux *);
 #ifdef __cplusplus

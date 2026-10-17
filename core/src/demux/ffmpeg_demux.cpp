@@ -251,6 +251,33 @@ std::unique_ptr<KirinoCatalog> KirinoDemux::catalog() const {
   return result;
 }
 
+bool KirinoDemux::catalog_changed(const KirinoCatalog &snapshot) const noexcept {
+  if (snapshot.view.epoch != epoch || snapshot.view.selected_service_id != selected_service)
+    return true;
+  const auto *program = selected();
+  if (!program)
+    return true;
+  size_t count = 0;
+  for (const auto &track : snapshot.tracks)
+    if (track.service_id == selected_service)
+      ++count;
+  if (count != program->nb_stream_indexes)
+    return true;
+  for (unsigned n = 0; n < program->nb_stream_indexes; ++n) {
+    const auto *stream = format->streams[program->stream_index[n]];
+    auto found =
+        std::find_if(snapshot.tracks.begin(), snapshot.tracks.end(), [&](const auto &track) {
+          return track.service_id == selected_service && track.track_id == stream->id;
+        });
+    if (found == snapshot.tracks.end() || found->codec != codec_id(stream->codecpar->codec_id) ||
+        found->kind != kind(stream->codecpar->codec_id) ||
+        found->time_base_num != stream->time_base.num ||
+        found->time_base_den != stream->time_base.den)
+      return true;
+  }
+  return false;
+}
+
 KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
   if (io.interrupted())
     return io.status();

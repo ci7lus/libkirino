@@ -14,6 +14,10 @@
     {"id": "pts_wrap", "recipe": "wrap", "expected": "continuous_av"},
     {"id": "pts_backward", "recipe": "join_backward", "transition_seconds": 2, "expected": "new_epoch_av"},
     {"id": "pts_gap", "recipe": "join_gap", "transition_seconds": 2, "gap_seconds": 2, "expected": "preserve_gap_av"},
-    {"id": "caption_si_crc", "recipe": "bad_caption_si_crc", "expected": "isolated_caption_error_av"}
+    {"id": "caption_si_crc", "recipe": "bad_caption_si_crc", "expected": "isolated_caption_error_av"},
+    {"id": "pmt_caption", "recipe": "join_caption_pid", "expected": "recover_av"},
+    {"id": "pmt_add_audio", "recipe": "join_add_audio", "expected": "recover_av"},
+    {"id": "pmt_remove_audio", "recipe": "join_remove_audio", "expected": "recover_av"},
+    {"id": "pmt_add_track", "recipe": "join_add_track", "expected": "recover_av"}
   ]
 }

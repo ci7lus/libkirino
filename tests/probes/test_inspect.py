@@ -56,6 +56,11 @@ def main():
         assert summary['reason'] == 'ready' and summary['services'] == 1 and summary['events'] == 2, summary
         assert str(source) not in full.stdout+full.stderr and 'ＡＢ' not in full.stdout
         assert list(root.iterdir()) == [source]
+        other = packet(0x11, section(0x46, 43, bytes.fromhex('0007ff')), cc=1)
+        source.write_bytes(fixture()[:188*3] + other + fixture()[188*3:])
+        mixed = run(100000)
+        assert mixed.returncode == 0 and json.loads(mixed.stdout)['reason'] == 'ready', mixed.stdout
+        source.write_bytes(fixture())
         partial = run(188*3)
         assert partial.returncode == 3, partial.stdout+partial.stderr
         bounded = json.loads(partial.stdout)

@@ -16,6 +16,23 @@ void pat_conflict_test() {
 }
 
 void catalog_tests() {
+  {
+    Input mixed;
+    mixed.add(0x11, sdt());
+    auto other = sdt();
+    other.resize(other.size() - 4);
+    other[0] = 0x46;
+    other[4] = 43;
+    checksum(other);
+    mixed.add(0x11, other);
+    mixed.add(0x11, sdt());
+    auto actual = analysis();
+    feed(actual.get(), mixed);
+    auto result = snapshot(actual.get());
+    CHECK_EQ(view(result).sdt_state, KIRINO_SI_COMPLETE);
+    CHECK_EQ(view(result).invalid_sections, 0);
+    CHECK_EQ(view(result).section_count, 1);
+  }
   Input i;
   i.add(0, pat());
   i.add(0x100, pmt());

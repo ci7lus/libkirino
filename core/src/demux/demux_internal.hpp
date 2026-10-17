@@ -42,6 +42,7 @@ struct KirinoDemux {
   KirinoStatus next(KirinoPacket **);
   KirinoStatus seek(KirinoTime, KirinoTime *);
   std::unique_ptr<KirinoCatalog> catalog() const;
+  bool catalog_changed(const KirinoCatalog &) const noexcept;
   KirinoStatus error(int) const noexcept;
 
 private:

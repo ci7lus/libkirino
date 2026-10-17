@@ -52,6 +52,11 @@ extern "C" void kirino_demux_cancel(KirinoDemux *demux) {
     demux->io.cancel();
 }
 
+extern "C" bool kirino_demux_catalog_changed(const KirinoDemux *demux,
+                                             const KirinoCatalog *catalog) {
+  return !demux || !catalog || demux->catalog_changed(*catalog);
+}
+
 extern "C" void kirino_demux_destroy(KirinoDemux *demux) { delete demux; }
 
 extern "C" const KirinoPacketView *kirino_packet_view(const KirinoPacket *p) {

@@ -69,6 +69,23 @@ def generate():
     captions = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(captions)
     captions.add_captions(OUTPUT / 'steady.ts', OUTPUT / 'caption-base.ts')
+    encode(tool, 'second-caption-base', offset=2, version=1)
+    second = OUTPUT / 'second-caption-base.ts'
+    captions.add_captions(OUTPUT / 'first.ts', OUTPUT / 'first-captions.ts')
+    captions.add_captions(second, OUTPUT / 'second-captions.ts', track_id=0x131, offset_milliseconds=2000)
+    joins['join_caption_pid'] = (OUTPUT / 'first-captions.ts').read_bytes() + (OUTPUT / 'second-captions.ts').read_bytes()
+    def remux(name, source, maps, version, offset=0):
+        file = OUTPUT / f'{name}.ts'
+        subprocess.run([tool, '-v', 'error', '-nostdin', '-y', '-i', str(source),
+                        *maps, '-c', 'copy', '-tables_version', str(version),
+                        '-muxdelay', '0', '-output_ts_offset', str(offset),
+                        '-f', 'mpegts', str(file)], check=True, timeout=20)
+        return file.read_bytes()
+    video = remux('first-video', OUTPUT / 'first.ts', ['-map', '0:v'], 0)
+    joins['join_add_audio'] = video + encode(tool, 'second-add-audio', offset=2, version=1)
+    joins['join_remove_audio'] = first + remux('second-video', OUTPUT / 'first.ts', ['-map', '0:v'], 1, 2)
+    joins['join_add_track'] = first + remux('second-extra-audio', OUTPUT / 'first.ts',
+                                           ['-map', '0:v', '-map', '0:a', '-map', '0:a'], 1, 2)
     for case in manifest['cases']:
         recipe = case['recipe']
         mutations = []

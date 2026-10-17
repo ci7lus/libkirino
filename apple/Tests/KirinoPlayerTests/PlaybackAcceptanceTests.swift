@@ -139,6 +139,9 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     var codecs: [[String]] = []
     var videoMetadataVerified = true
     var metadataChecks = 0
+    var captionClears = 0
+    var captionBefore = false
+    var captionAfter = false
   }
   private var root: URL {
     URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -168,12 +171,28 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     defer { deadline.cancel() }
     var result = Observation()
     var checkedEpochs: Set<UInt64> = []
-    worker.start(source: .file(file), serviceID: nil, generation: 1)
+    var timeline: CaptionTimeline?
+    let topologyCase = ["pmt_caption", "pmt_add_audio", "pmt_remove_audio", "pmt_add_track"]
+      .contains(id)
+    let server = topologyCase ? try HTTPFixtureServer(.ignored, body: bytes) : nil
+    defer { server?.stop() }
+    let source: PlaybackSource =
+      server.map { .http(HTTPRequest(url: $0.url, kind: .recording)) } ?? .file(file)
+    worker.start(source: source, serviceID: nil, generation: 1)
     for await event in worker.events {
       switch event {
       case .catalog(let catalog, _):
         result.catalogs.append(catalog.tracks.map(\.id))
         result.codecs.append(catalog.tracks.map { String(describing: $0.codec) })
+        if id == "pmt_add_track", catalog.tracks.contains(where: { $0.id == 0x102 }) {
+          worker.selectAudio(AudioSelectionCommand(trackID: 0x102, dualMono: .default, revision: 1))
+        }
+      case .captions(let next, _):
+        if timeline != nil, let next {
+          let image = try await next.render(at: PlaybackTime(value: 2500, timescale: 1000))
+          if image.regions.isEmpty { result.captionClears += 1 }
+        }
+        timeline = next
       case .media(let media, let generation):
         inputAssertEqual(generation, 1)
         let format = try XCTUnwrap(CMSampleBufferGetFormatDescription(media.sample))
@@ -197,6 +216,19 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
           media.kind == .audio
           ? CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee.mChannelsPerFrame
             ?? 0 : 0
+        if id == "pmt_caption", let timeline, media.kind == .video {
+          let seconds = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(media.sample))
+          if seconds > 1.5 && seconds < 1.6 {
+            let image = try await timeline.render(at: PlaybackTime(value: 1600, timescale: 1000))
+            result.captionBefore = !image.regions.isEmpty
+          }
+          if seconds > 3.5 && seconds < 3.6 {
+            let image = try await timeline.render(at: PlaybackTime(value: 3600, timescale: 1000))
+            result.captionAfter =
+              !image.regions.isEmpty
+              && Double(image.start.value) / Double(image.start.timescale) > 3
+          }
+        }
         result.frames.append(
           Frame(
             kind: media.kind == .video ? "video" : "audio",
@@ -206,7 +238,6 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       case .diagnostic(let diagnostic, _): result.diagnostics.append(diagnostic.code)
       case .failed(let failure, _): result.failure = String(describing: failure)
       case .ended: result.ended = true
-      default: break
       }
       worker.events.acknowledge()
       if result.ended || result.failure != nil || result.frames.count >= 4096 { break }
@@ -260,6 +291,34 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       result.catalogs.contains { $0.contains(0x200) && $0.contains(0x201) },
       "replacement catalog was not published")
     XCTAssertGreaterThan(result.catalogs.count, 1, "catalog change was not delivered after prepare")
+  }
+
+  func testPMTCaptionPIDClearsOldAndDisplaysNewTimeline() async throws {
+    let result = try await collect("pmt_caption")
+    XCTAssertEqual(result.frames.filter { $0.kind == "video" }.count, 240)
+    XCTAssertTrue(result.captionBefore, "initial indefinite caption missing")
+    XCTAssertGreaterThan(result.captionClears, 0, "old caption store survived PID change")
+    XCTAssertTrue(result.captionAfter, "new caption PID did not render")
+    XCTAssertTrue(result.catalogs.contains { $0.contains(0x131) && !$0.contains(0x130) })
+  }
+
+  func testPMTAddsAudioAndPublishesAlternativeTrack() async throws {
+    let added = try await collect("pmt_add_audio")
+    XCTAssertFalse(added.catalogs.first!.contains(0x101))
+    XCTAssertTrue(added.catalogs.contains { $0.contains(0x101) })
+    XCTAssertGreaterThan(added.frames.filter { $0.kind == "audio" && $0.pts > 2.5 }.count, 0)
+    let alternate = try await collect("pmt_add_track")
+    XCTAssertTrue(
+      alternate.catalogs.contains { $0.contains(0x102) }, "new selectable track missing")
+    XCTAssertGreaterThan(alternate.frames.filter { $0.track == 0x102 && $0.pts > 2.5 }.count, 0)
+    for result in [added, alternate] {
+      XCTAssertEqual(
+        result.frames.filter { $0.kind == "video" }.count, 240, "unchanged video lost fields")
+      XCTAssertEqual(Set(result.frames.map(\.epoch)), [0])
+    }
+    let removed = try await collect("pmt_remove_audio")
+    XCTAssertFalse(removed.catalogs.last!.contains(0x101), "removed audio still advertised")
+    XCTAssertGreaterThan(removed.frames.filter { $0.kind == "video" && $0.pts > 2.5 }.count, 0)
   }
 
   func testPMTCodecChangeWithSamePIDReplacesDecoder() async throws {

@@ -1,0 +1,20 @@
+# libkirinoで作業するエージェントへ
+
+## 着手時
+
+1. `git status --short`と`git log -8 --oneline`を確認する。他者の変更を巻き戻さず、混在するcheckoutでbranch切替・stash・checkoutをしない。指示なくworktreeを作成したりbranchを移動したりしない。
+2. [対応表](docs/support-matrix.md)、[開発と試験](docs/development.md)、依頼に対応するコード・試験を読む。実装済みと検証済みを区別する。
+3. `git rev-parse --path-format=absolute --git-common-dir`の出力の親を元checkoutとして、その`.local/agent/project-context.md`を読む。そこから再利用許諾の確定・訂正記録、参照先、task記録へ進む。
+
+## 作業と記録の分離
+
+- `.local/`は`git check-ignore`で除外を確認し、コミットしない。`git add -f`で迂回しない。
+
+## 実装と検証
+
+- 自前コードの再利用は、対象・条件を含む確定済み許諾と訂正記録を確認する。LICENSEやsource headerの不在だけで確認済みの許諾を覆さない。第三者の出自・表示は別に確認する。
+- 本体はMPL 2.0。依存のライセンス、変更履歴、再build方法、必要な表示を保つ。ライセンス境界や必須機能を変える場合は利用者へ確認する。
+
+## Gitと公開
+
+- GitHubリポジトリの作成・forkは禁止。push、release、store uploadは利用者の指示に従い、個別作業の完成を公開承認と扱わない。

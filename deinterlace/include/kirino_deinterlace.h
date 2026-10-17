@@ -27,7 +27,10 @@ typedef struct KDOutput KDOutput;
 /* One worker per processor. A successful send retains its input; other results
  * do not consume it. Received outputs are caller-owned and remain valid after
  * reset/destroy. Treat pixel data and attachments as immutable while retained.
- * Drain forbids further send until reset. UNKNOWN order is unsupported. */
+ * Drain forbids further send until reset. UNKNOWN order is unsupported.
+ * Dimensions, pixel format, color, SAR, aperture or chroma-location changes
+ * return UNSUPPORTED without consuming the input. Reset history, then resend.
+ * PTS and positive duration must be numeric; unknown duration is INVALID. */
 KDStatus kd_create(const KDConfig *, KDProcessor **);
 KDStatus kd_send(KDProcessor *, const KDFrame *);
 KDStatus kd_receive(KDProcessor *, KDOutput **);

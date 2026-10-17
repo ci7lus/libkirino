@@ -4,7 +4,8 @@
 #include <memory>
 #include <vector>
 using OwnedOutput = std::unique_ptr<KDOutput, decltype(&kd_output_release)>;
-KDFrame make_frame(size_t width, size_t height, CMTime pts, CMTime duration, KDFieldOrder order);
+KDFrame make_frame(size_t width, size_t height, CMTime pts, CMTime duration, KDFieldOrder order,
+                   OSType format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
 std::vector<OwnedOutput> drain_outputs(KDProcessor *);
 std::vector<OwnedOutput> collect(const std::vector<KDFrame> &);
 bool same_color_and_geometry(CVPixelBufferRef, CVPixelBufferRef);

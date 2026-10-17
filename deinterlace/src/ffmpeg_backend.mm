@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "backend_internal.hpp"
+#import <Foundation/Foundation.h>
 extern "C" {
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersink.h>
@@ -12,12 +13,73 @@ extern "C" {
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+@interface KDNativeFrameLease : NSObject {
+@public
+  AVFrame *frame;
+}
+@end
+@implementation KDNativeFrameLease
+
+- (void)dealloc {
+  av_frame_free(&frame);
+  [super dealloc];
+}
+
+@end
 
 namespace kd {
 namespace {
 void require(int result) {
   if (result < 0)
     throw std::runtime_error("FFmpeg backend error " + std::to_string(result));
+}
+
+CFDictionaryRef signature(CVPixelBufferRef buffer) {
+  auto values = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
+                                          &kCFTypeDictionaryValueCallBacks);
+  if (!values)
+    throw std::bad_alloc();
+  for (auto key : {kCVImageBufferYCbCrMatrixKey, kCVImageBufferColorPrimariesKey,
+                   kCVImageBufferTransferFunctionKey, kCVImageBufferPixelAspectRatioKey,
+                   kCVImageBufferCleanApertureKey, kCVImageBufferChromaLocationTopFieldKey,
+                   kCVImageBufferChromaLocationBottomFieldKey}) {
+    auto value = CVBufferCopyAttachment(buffer, key, nullptr);
+    if (value) {
+      CFDictionarySetValue(values, key, value);
+      CFRelease(value);
+    }
+  }
+  return values;
+}
+
+KDStatus owned_buffer(AVFrame *frame, CVPixelBufferRef *output) {
+  auto native = reinterpret_cast<CVPixelBufferRef>(frame->data[3]);
+  auto surface = CVPixelBufferGetIOSurface(native);
+  CVPixelBufferRef wrapper = nullptr;
+  auto attributes = @{
+    (id)kCVPixelBufferPixelFormatTypeKey : @(CVPixelBufferGetPixelFormatType(native)),
+    (id)kCVPixelBufferMetalCompatibilityKey : @YES
+  };
+  if (!surface || CVPixelBufferCreateWithIOSurface(nullptr, surface, (CFDictionaryRef)attributes,
+                                                   &wrapper) != kCVReturnSuccess) {
+    av_frame_free(&frame);
+    return KD_FAILED;
+  }
+  if (wrapper == native) {
+    CVPixelBufferRelease(wrapper);
+    av_frame_free(&frame);
+    return KD_FAILED;
+  }
+  // The distinct wrapper keeps an AVBufferPool lease alive without a retain
+  // cycle.
+  auto lease = [[KDNativeFrameLease alloc] init];
+  lease->frame = frame;
+  CVBufferSetAttachment(wrapper, CFSTR("org.libkirino.deinterlace.native-frame"), (CFTypeRef)lease,
+                        kCVAttachmentMode_ShouldNotPropagate);
+  [lease release];
+  CVBufferPropagateAttachments(native, wrapper);
+  *output = wrapper;
+  return KD_OK;
 }
 
 bool attachment(CVPixelBufferRef buffer, CFStringRef key, CFStringRef value) {
@@ -76,6 +138,7 @@ class FFmpegBackend final : public Backend {
   OSType pixel_format = 0;
   int64_t sequence = 0;
   bool draining = false;
+  CFDictionaryRef format_signature = nullptr;
 
   void configure(const KDFrame &input) {
     width = static_cast<int>(CVPixelBufferGetWidth(input.buffer));
@@ -131,6 +194,7 @@ class FFmpegBackend final : public Backend {
     require(avfilter_link(source, 0, filter, 0));
     require(avfilter_link(filter, 0, sink, 0));
     require(avfilter_graph_config(graph, nullptr));
+    format_signature = signature(input.buffer);
   }
 
 public:
@@ -138,6 +202,8 @@ public:
     avfilter_graph_free(&graph);
     av_buffer_unref(&frames);
     av_buffer_unref(&device);
+    if (format_signature)
+      CFRelease(format_signature);
   }
 
   KDStatus send(const KDFrame &input) override {
@@ -148,6 +214,11 @@ public:
     if (CVPixelBufferGetWidth(input.buffer) != static_cast<size_t>(width) ||
         CVPixelBufferGetHeight(input.buffer) != static_cast<size_t>(height) ||
         CVPixelBufferGetPixelFormatType(input.buffer) != pixel_format)
+      return KD_UNSUPPORTED;
+    auto current_signature = signature(input.buffer);
+    bool compatible = CFEqual(format_signature, current_signature);
+    CFRelease(current_signature);
+    if (!compatible)
       return KD_UNSUPPORTED;
     if (sequence >= INT64_MAX / 2)
       return KD_LIMIT;
@@ -172,7 +243,8 @@ public:
       throw std::bad_alloc();
     }
     frame->data[3] = reinterpret_cast<uint8_t *>(retained);
-    // Filter timestamps are ordinal tokens; processor owns exact rational media intervals.
+    // Filter timestamps are ordinal tokens; processor owns exact rational media
+    // intervals.
     frame->pts = sequence * 2;
     frame->duration = 2;
     frame->time_base = {1, 1};
@@ -213,9 +285,7 @@ public:
       av_frame_free(&frame);
       return KD_FAILED;
     }
-    *output = CVPixelBufferRetain(reinterpret_cast<CVPixelBufferRef>(frame->data[3]));
-    av_frame_free(&frame);
-    return KD_OK;
+    return owned_buffer(frame, output);
   }
 
   KDStatus drain() override {

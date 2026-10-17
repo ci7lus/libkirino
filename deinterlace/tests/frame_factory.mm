@@ -2,7 +2,8 @@
 #include "frame_factory.hpp"
 #include "check.hpp"
 
-KDFrame make_frame(size_t width, size_t height, CMTime pts, CMTime duration, KDFieldOrder order) {
+KDFrame make_frame(size_t width, size_t height, CMTime pts, CMTime duration, KDFieldOrder order,
+                   OSType format) {
   auto attributes = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
                                               &kCFTypeDictionaryValueCallBacks);
   auto surface = CFDictionaryCreate(nullptr, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
@@ -10,8 +11,7 @@ KDFrame make_frame(size_t width, size_t height, CMTime pts, CMTime duration, KDF
   CFDictionarySetValue(attributes, kCVPixelBufferIOSurfacePropertiesKey, surface);
   CFDictionarySetValue(attributes, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
   CVPixelBufferRef buffer = nullptr;
-  auto status = CVPixelBufferCreate(
-      nullptr, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attributes, &buffer);
+  auto status = CVPixelBufferCreate(nullptr, width, height, format, attributes, &buffer);
   CFRelease(surface);
   CFRelease(attributes);
   CHECK_EQ(status, kCVReturnSuccess);

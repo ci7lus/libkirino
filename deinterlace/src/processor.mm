@@ -87,6 +87,14 @@ extern "C" KDStatus kd_send(KDProcessor *p, const KDFrame *input) {
     if (input->order != KD_PROGRESSIVE && input->order != KD_TOP_FIRST &&
         input->order != KD_BOTTOM_FIRST)
       return KD_INVALID;
+    auto transfer =
+        CVBufferCopyAttachment(input->buffer, kCVImageBufferTransferFunctionKey, nullptr);
+    bool hdr = transfer && (CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) ||
+                            CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG));
+    if (transfer)
+      CFRelease(transfer);
+    if (hdr)
+      return KD_UNSUPPORTED;
     if (!numeric(input->pts) || !numeric(input->duration) ||
         CMTimeCompare(input->duration, kCMTimeZero) <= 0)
       return KD_INVALID;

@@ -7,6 +7,7 @@ import CoreMedia
   var currentTime = CMTime.zero
   var rate: Double = 0
   var onRate: (@MainActor (Double) -> Void)?
+  var onAudioAccepted: (@Sendable () -> Void)?
   private(set) var savedVolume: Float = 1
   private(set) var muted = false
   var outputVolume: Float { muted ? 0 : savedVolume }
@@ -39,6 +40,7 @@ import CoreMedia
     if audioResult == .accepted {
       audioPTS.append(CMSampleBufferGetPresentationTimeStamp(sample))
       mediaKinds.append(.audio)
+      onAudioAccepted?()
     }
     return audioResult
   }

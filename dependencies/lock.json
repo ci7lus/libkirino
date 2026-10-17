@@ -72,5 +72,12 @@
         "-DCMAKE_INSTALL_NAME_DIR=@rpath"
       ]
     }
+  },
+  "tools": {
+    "xcodegen": {
+      "version": "2.44.1",
+      "license": "MIT",
+      "source": "https://github.com/yonaskolb/XcodeGen/releases/tag/2.44.1"
+    }
   }
 }

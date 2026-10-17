@@ -34,6 +34,17 @@ def logged(command, log, timeout=180):
 
 
 def native(args, report):
+    if args.suite == 'consumer':
+        if args.case != 'build' or not args.destination or not args.deps_prefix:
+            raise RuntimeError('consumer requires --case build, --destination and --deps-prefix')
+        command = [sys.executable, ROOT / 'scripts/apple_consumer.py', 'build',
+                   '--destination', args.destination, '--deps-prefix', args.deps_prefix]
+        if args.build_dir:
+            command += ['--build-root', args.build_dir]
+        text = logged(command, report / 'consumer.log', timeout=1200)
+        if f'PASS consumer {args.destination};' not in text:
+            raise RuntimeError('UNPERFORMED consumer build')
+        return 1
     if args.suite == 'apple':
         package = ROOT / 'apple/Package.swift'
         if not package.exists():
@@ -165,9 +176,11 @@ def probe(args, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('suite', choices=['core', 'deinterlace', 'apple', 'probe'])
+    parser.add_argument('suite', choices=['core', 'deinterlace', 'apple', 'probe', 'consumer'])
     parser.add_argument('--case', required=True)
     parser.add_argument('--build-dir', type=Path)
+    parser.add_argument('--destination', choices=['macos-arm64', 'ios-arm64', 'ios-simulator-arm64'])
+    parser.add_argument('--deps-prefix', type=Path)
     parser.add_argument('--fixtures', type=Path)
     parser.add_argument('--fixture-id', default='broadcast_surround')
     parser.add_argument('--duration', type=float, default=10)

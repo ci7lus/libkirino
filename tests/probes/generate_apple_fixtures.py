@@ -72,8 +72,25 @@ def generate():
     output = ROOT / '.local/fixtures'
     output.mkdir(parents=True, exist_ok=True)
     base = output / 'avc-stereo.ts'
-    if not base.is_file():
-        raise RuntimeError('UNPERFORMED: C1 synthetic avc-stereo fixture is missing')
+    # One-second C1 base inputs, reproducible on a fresh checkout. AAC padding
+    # is intentionally retained by TS; the decoder asserts49152 samples.
+    bases = {
+        'avc-stereo': ('25', 'libx264', 'stereo', 2),
+        'mpeg2-mono': ('30000/1001', 'mpeg2video', 'mono', 1),
+        'mpeg2-surround': ('25', 'mpeg2video', '5.1', 6),
+    }
+    for name, (rate, codec, layout, channels) in bases.items():
+        destination = output / f'{name}.ts'
+        if destination.is_file():
+            continue
+        audio = ('sine=frequency=440:sample_rate=48000' if channels < 6 else
+                 f'aevalsrc=0.1*sin(2*PI*440*t):s=48000:c={layout}')
+        subprocess.run([tool, '-v', 'error', '-nostdin', '-y',
+                        '-f', 'lavfi', '-i', f'testsrc2=size=320x240:rate={rate}',
+                        '-f', 'lavfi', '-i', audio, '-t', '1', '-c:v', codec,
+                        '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '48000',
+                        '-ac', str(channels), '-f', 'mpegts', str(destination)],
+                       check=True, stdout=subprocess.DEVNULL, timeout=20)
     commands = {
         'p3-audio-only': ['-i', base, '-map', '0:a:0', '-c', 'copy'],
         'p3-video-only': ['-i', base, '-map', '0:v:0', '-c', 'copy'],

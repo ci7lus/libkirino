@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Build pinned shared dependencies. All generated inputs/evidence stay in .local."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[1]
+DESTINATIONS = {
+    'macos-arm64': ('macosx', 'arm64-apple-macos15.4', '15.4'),
+    'ios-arm64': ('iphoneos', 'arm64-apple-ios18.4', '18.4'),
+    'ios-simulator-arm64': ('iphonesimulator', 'arm64-apple-ios18.4-simulator', '18.4'),
+}
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def output(*cmd):
+    return subprocess.check_output(cmd, text=True).strip()
+
+
+def run(cmd, cwd, log, env=None):
+    with log.open('a') as stream:
+        stream.write('\n' + repr([str(x) for x in cmd]) + '\n')
+        stream.flush()
+        subprocess.run([str(x) for x in cmd], cwd=cwd, stdout=stream,
+                       stderr=subprocess.STDOUT, check=True, env=env)
+
+
+def source_for(name, dep):
+    cache = ROOT / '.local/cache'
+    cache.mkdir(parents=True, exist_ok=True)
+    archive = cache / (f'{name}-{dep["version"]}' + ('.tar.xz' if name == 'ffmpeg' else '.tar.gz'))
+    if not archive.exists():
+        temporary = archive.with_suffix('.download')
+        try:
+            with urllib.request.urlopen(dep['url'], timeout=60) as response, temporary.open('wb') as stream:
+                shutil.copyfileobj(response, stream)
+            if digest(temporary) != dep['sha256']:
+                raise ValueError(f'{name}: source checksum mismatch')
+            temporary.replace(archive)
+        finally:
+            temporary.unlink(missing_ok=True)
+    if digest(archive) != dep['sha256']:
+        raise ValueError(f'{name}: cached source checksum mismatch')
+    # Extract afresh for a cache miss: never reuse an edited source as a locked source.
+    source_root = ROOT / '.local/src/locked'
+    source_root.mkdir(parents=True, exist_ok=True)
+    source = source_root / dep['source_dir']
+    if source.exists():
+        shutil.rmtree(source)
+    with tarfile.open(archive) as tar:
+        tar.extractall(source_root, filter='data')
+    return source
+
+
+def tree_digest(path):
+    h = hashlib.sha256()
+    for file in sorted(path.rglob('*')):
+        if not file.is_file() or '.git' in file.relative_to(path).parts:
+            continue
+        h.update(str(file.relative_to(path)).encode())
+        h.update(bytes.fromhex(digest(file)))
+    return h.hexdigest()
+
+
+def build(args):
+    lock = json.loads((ROOT / 'dependencies/lock.json').read_text())
+    sdk, target, minimum = DESTINATIONS[args.destination]
+    cmake_version = output('cmake', '--version')
+    version = tuple(int(x) for x in cmake_version.splitlines()[0].split()[-1].split('.')[:2])
+    if version < (3, 28):
+        raise ValueError('CMake >= 3.28 is required; put a recent cmake on PATH before building')
+    sdkpath = output('xcrun', '--sdk', sdk, '--show-sdk-path')
+    prefix = (args.prefix or ROOT / '.local/prefix' / args.destination).resolve()
+    default = (ROOT / '.local/prefix' / args.destination).resolve()
+    if args.command == 'rebuild' and (prefix == default or default in prefix.parents):
+        raise ValueError('rebuild requires a separate prefix, outside the default prefix')
+    compiler = output('xcrun', '--sdk', sdk, '--find', 'clang')
+    metal = output('xcrun', '--sdk', 'macosx', '--find', 'metal')
+    metallib = output('xcrun', '--sdk', 'macosx', '--find', 'metallib')
+    metal_target = {'macos-arm64': 'air64-apple-macosx15.4',
+                    'ios-arm64': 'air64-apple-ios18.4',
+                    'ios-simulator-arm64': 'air64-apple-ios18.4-simulator'}[args.destination]
+    identity = {'schema': 1, 'destination': args.destination, 'target': target,
+                'minimum_os': minimum, 'lock': lock, 'sdk': sdkpath,
+                'sdk_version': output('xcrun', '--sdk', sdk, '--show-sdk-version'),
+                'compiler': output(compiler, '--version'),
+                'metal': metal, 'metallib': metallib, 'metal_target': metal_target,
+                'cmake': cmake_version, 'builder': digest(Path(__file__))}
+    sources = {}
+    if args.command == 'rebuild':
+        for name in lock['dependencies']:
+            source = args.work_source.resolve() / name
+            if not source.is_dir():
+                raise ValueError(f'work-source must contain {name}/')
+            sources[name] = source
+        identity['work_source_hashes'] = {name: tree_digest(path) for name, path in sources.items()}
+    manifest = prefix / 'manifest.json'
+    if manifest.exists():
+        old = json.loads(manifest.read_text())
+        if old['identity'] == identity and all(
+            (prefix / f['path']).is_file() and (prefix / f['path']).stat().st_size == f['size']
+            for f in old['files']
+        ):
+            if args.verify and any(digest(prefix / f['path']) != f['sha256'] for f in old['files']):
+                raise ValueError('installed file checksum mismatch')
+            print(f'REUSE {args.destination}')
+            return
+        raise ValueError('prefix differs from requested inputs or is incomplete; use a new --prefix')
+    if prefix.exists() and any(prefix.iterdir()):
+        raise ValueError('refusing to overwrite a prefix without a matching manifest')
+    for name, dep in lock['dependencies'].items():
+        if name not in sources:
+            sources[name] = source_for(name, dep)
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=prefix.name + '-stage-', dir=prefix.parent))
+    buildroot = ROOT / '.local/build/dependencies' / args.destination / stage.name
+    buildroot.mkdir(parents=True)
+    log = buildroot / 'build.log'
+    flags = f'-target {target} -isysroot {sdkpath}'
+    env = os.environ.copy()
+    # Never pick up Homebrew libraries/headers through the caller's build environment.
+    for key in ('CPATH', 'LIBRARY_PATH', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'PKG_CONFIG_PATH'):
+        env.pop(key, None)
+    try:
+        ff = buildroot / 'ffmpeg'
+        ff.mkdir()
+        dep = lock['dependencies']['ffmpeg']
+        cmd = [sources['ffmpeg'] / 'configure', *dep['configure'], f'--prefix={stage}',
+               '--arch=aarch64', '--target-os=darwin', '--enable-cross-compile',
+               f'--cc={compiler}', f'--sysroot={sdkpath}',
+               f'--metalcc={metal} -target {metal_target}', f'--metallib={metallib}',
+               f'--extra-cflags={flags}', f'--extra-ldflags={flags}']
+        run(cmd, ff, log, env)
+        config = (ff / 'config.h').read_text()
+        components = (ff / 'config_components.h').read_text()
+        for feature in ('GPL', 'NONFREE', 'VERSION3'):
+            if f'#define CONFIG_{feature} 0' not in config:
+                raise ValueError(f'unexpected FFmpeg license feature: {feature}')
+        if '#define CONFIG_YADIF_VIDEOTOOLBOX_FILTER 1' not in components:
+            raise ValueError('YADIF VideoToolbox was not enabled')
+        run(['make', f'-j{args.jobs}'], ff, log, env)
+        run(['make', 'install'], ff, log, env)
+        cc = buildroot / 'libaribcaption'
+        cmd = ['cmake', '-S', sources['libaribcaption'], '-B', cc, '-G', 'Ninja',
+               *lock['dependencies']['libaribcaption']['configure'],
+               f'-DCMAKE_INSTALL_PREFIX={stage}', '-DCMAKE_OSX_ARCHITECTURES=arm64',
+               f'-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}', f'-DCMAKE_OSX_SYSROOT={sdkpath}',
+               f'-DCMAKE_C_COMPILER={compiler}', f'-DCMAKE_CXX_COMPILER={compiler}++']
+        if sdk != 'macosx':
+            cmd += ['-DCMAKE_SYSTEM_NAME=iOS', '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY']
+        run(cmd, ROOT, log, env)
+        run(['cmake', '--build', cc, '--parallel', str(args.jobs)], ROOT, log, env)
+        run(['cmake', '--install', cc], ROOT, log, env)
+        # Install license sources alongside the development libraries.
+        licenses = stage / 'share/licenses'
+        for name, source in sources.items():
+            destination = licenses / name
+            destination.mkdir(parents=True)
+            for file in source.glob('*'):
+                if file.is_file() and (file.name.startswith(('LICENSE', 'COPYING'))):
+                    shutil.copy2(file, destination / file.name)
+        # Preserve notices embedded in utility sources as well as root license files.
+        for relative in ('src/base/md5.c', 'src/base/md5.h', 'CMakeLists.txt'):
+            file = sources['libaribcaption'] / relative
+            shutil.copy2(file, licenses / 'libaribcaption' / file.name)
+        # Generated package metadata must point to the final prefix, not the staging path.
+        for pattern in ('**/*.pc', '**/*.cmake', '**/*.sh'):
+            for file in stage.glob(pattern):
+                file.write_text(file.read_text().replace(str(stage), str(prefix)))
+        for library in ('avcodec', 'avformat', 'avutil', 'avfilter', 'swscale', 'swresample', 'aribcaption'):
+            if not (stage / 'lib' / f'lib{library}.dylib').exists():
+                raise ValueError(f'missing shared library: {library}')
+        files = [{'path': str(f.relative_to(stage)), 'size': f.stat().st_size, 'sha256': digest(f)}
+                 for f in sorted(stage.rglob('*')) if f.is_file()]
+        record = {'identity': identity, 'files': files, 'local_build_log': str(log),
+                  'ffmpeg_configuration': (ff / 'config.h').read_text()}
+        (stage / 'manifest.json').write_text(json.dumps(record, indent=2) + '\n')
+        if prefix.exists():
+            prefix.rmdir()  # only an empty destination is permitted
+        stage.rename(prefix)
+        print(f'BUILT {args.destination}; log: {log.relative_to(ROOT)}')
+    except BaseException:
+        print(f'FAILED: log: {log}', file=sys.stderr)
+        if log.exists():
+            print('\n'.join(log.read_text(errors='replace').splitlines()[-18:]), file=sys.stderr)
+        raise
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='command', required=True)
+    for command in ('build', 'rebuild'):
+        p = sub.add_parser(command)
+        p.add_argument('--destination', choices=DESTINATIONS, required=True)
+        p.add_argument('--prefix', type=Path, required=command == 'rebuild')
+        p.add_argument('--work-source', type=Path, required=command == 'rebuild')
+        p.add_argument('--jobs', type=int, default=min(os.cpu_count() or 2, 8))
+        p.add_argument('--verify', action='store_true', help='verify all installed hashes on reuse')
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error('--jobs must be positive')
+    try:
+        build(args)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        print(f'FAIL dependencies: {error}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

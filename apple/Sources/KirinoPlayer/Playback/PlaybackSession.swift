@@ -27,12 +27,19 @@ public actor PlaybackSession {
   private var diagnosticCount = 0
   private var limitCount = 0
   private let output: AppleOutput
+  private let videoSurface: VideoSurface?
   @MainActor public let captionOverlay: CaptionOverlay
   private var captions: CaptionTimeline?
   private var captionsVisible = true
   private var captionRevision: UInt64 = 0
-  private var captionRendering = false
-  private let captionGate = CaptionPresentationGate()
+  private struct CaptionRequest {
+    let timeline: CaptionTimeline
+    let time: PlaybackTime
+    let scope: CaptionScope
+  }
+  private var captionRequest: CaptionRequest?
+  private var captionRenderTask: Task<Void, Never>?
+  private let captionPresentation: CaptionPresentationMailbox
   private var captionScope: CaptionScope {
     CaptionScope(generation: generation, revision: captionRevision)
   }
@@ -81,8 +88,12 @@ public actor PlaybackSession {
     recovery = RecoveryPolicy(limits: chosen)
     history = OutputHistory(
       maxFrames: chosen.maxRetainedOutputFrames, maxBytes: chosen.maxRetainedOutputBytes)
-    output = await MainActor.run { AppleOutput(backend: AppleRendererBackend()) }
-    captionOverlay = CaptionOverlay()
+    let surface = await VideoSurface()
+    videoSurface = surface
+    output = await OutputActor.run { AppleOutput(video: surface.renderer) }
+    let overlay = CaptionOverlay()
+    captionOverlay = overlay
+    captionPresentation = CaptionPresentationMailbox { $0.apply(to: overlay) }
     workerFactory = { MediaWorker(limits: chosen) }
     let stream = AsyncStream.makeStream(
       of: PlaybackEvent.self, bufferingPolicy: .bufferingNewest(32))
@@ -91,7 +102,7 @@ public actor PlaybackSession {
   }
 
   @MainActor public var displayLayer: AVSampleBufferDisplayLayer? {
-    (output.backend as? AppleRendererBackend)?.displayLayer
+    videoSurface?.layer
   }
 
   init(
@@ -99,7 +110,10 @@ public actor PlaybackSession {
     workerFactory: @escaping @Sendable () -> any MediaWorking
   ) {
     self.output = output
-    captionOverlay = CaptionOverlay()
+    videoSurface = nil
+    let overlay = CaptionOverlay()
+    captionOverlay = overlay
+    captionPresentation = CaptionPresentationMailbox { $0.apply(to: overlay) }
     self.limits = limits
     pending = PendingMedia(limits: limits)
     recovery = RecoveryPolicy(limits: limits)
@@ -118,6 +132,7 @@ public actor PlaybackSession {
     timer?.cancel()
     operationDeadline?.cancel()
     outputMonitor?.cancel()
+    captionRenderTask?.cancel()
     wake.signal()
     continuation.finish()
   }
@@ -189,12 +204,8 @@ public actor PlaybackSession {
   public func setCaptionsVisible(_ value: Bool) async {
     captionsVisible = value
     captionRevision &+= 1
-    captionGate.update(captionScope)
-    if value {
-      await refreshCaptions(at: output.currentTime)
-    } else {
-      await clearCaptions()
-    }
+    captionPresentation.update(captionScope)
+    if value { requestCaptions(at: await output.currentTime) }
   }
   var captionDecodeCount: UInt64 { captions?.stats.fed ?? 0 }
   var peakRetainedOutputBytes: Int { history.peakBytes }
@@ -223,7 +234,8 @@ public actor PlaybackSession {
     outputRecovering = false
     captions = nil
     captionRevision &+= 1
-    captionGate.update(captionScope)
+    captionRequest = nil
+    captionPresentation.update(captionScope)
     anchored = false
     startup = .waitingForMedia
     nativeEpoch = nil
@@ -264,7 +276,6 @@ public actor PlaybackSession {
     audioRevision = 0
     audioSelection = nil
     resetStatistics()
-    await clearCaptions()
     guard token == generation else { throw PlaybackFailure.cancelled }
     await applyRate()
     await joined.value
@@ -303,7 +314,6 @@ public actor PlaybackSession {
     let (token, joined) = beginOperation(.preparing)
     seeking = Seeking(requested: requested, resume: resume)
     resetStatistics()
-    await clearCaptions()
     guard token == generation else { throw PlaybackFailure.cancelled }
     await applyRate()
     await joined.value
@@ -399,7 +409,6 @@ public actor PlaybackSession {
     let (token, joined) = beginOperation(.idle)
     source = nil
     catalog = nil
-    await clearCaptions()
     guard token == generation else { return }
     await applyRate()
     await joined.value
@@ -469,8 +478,8 @@ public actor PlaybackSession {
     case .captions(let timeline, _):
       captions = timeline
       captionRevision &+= 1
-      captionGate.update(captionScope)
-      await clearCaptions()
+      captionRequest = nil
+      captionPresentation.update(captionScope)
     case .catalog(let catalog, _):
       guard
         state == .preparing || state == .ready || state == .playing || state == .paused
@@ -573,9 +582,9 @@ public actor PlaybackSession {
     anchored = false
     resetStartup()
     captionRevision &+= 1
-    captionGate.update(captionScope)
+    captionRequest = nil
+    captionPresentation.update(captionScope)
     refreshIntent()
-    await clearCaptions()
     await applyRate()
     let flushed = await output.flush(at: position, epoch: nextEpoch)
     guard token == generation, nextEpoch == epoch else { return false }
@@ -669,7 +678,7 @@ public actor PlaybackSession {
     let position = await output.currentTime
     guard token == generation, state == .playing else { return .stopped }
     continuation.yield(.position(PlaybackTime(position, epoch: epoch)))
-    await refreshCaptions(at: position)
+    requestCaptions(at: position)
     guard token == generation else { return .stopped }
     if inputEnded, pending.isEmpty, replay.isEmpty,
       !lastEnd.isNumeric || CMTimeCompare(position, lastEnd) >= 0
@@ -756,40 +765,29 @@ public actor PlaybackSession {
     return .progress
   }
 
-  private func clearCaptions() async {
-    let scope = captionScope
-    let gate = captionGate
-    let overlay = captionOverlay
-    await MainActor.run {
-      guard gate.accepts(scope) else { return }
-      overlay.clear(generation: scope.generation)
-    }
+  private func requestCaptions(at position: CMTime) {
+    guard let captions, position.isNumeric else { return }
+    captionRequest = CaptionRequest(
+      timeline: captions, time: PlaybackTime(position, epoch: epoch), scope: captionScope)
+    guard captionRenderTask == nil else { return }
+    captionRenderTask = Task { [weak self] in await self?.renderCaptions() }
   }
-  private func refreshCaptions(at position: CMTime) async {
-    guard let captions, position.isNumeric, !captionRendering else { return }
-    let token = generation
-    let timelineEpoch = epoch
-    let revision = captionRevision
-    captionRendering = true
-    captionRenderCount += 1
-    defer { captionRendering = false }
-    do {
-      let time = PlaybackTime(position, epoch: timelineEpoch)
-      let image = try await captions.render(at: time)
-      guard token == generation, timelineEpoch == epoch, revision == captionRevision,
-        captionsVisible
-      else { return }
-      let gate = captionGate
-      let overlay = captionOverlay
-      let scope = CaptionScope(generation: token, revision: revision)
-      await MainActor.run {
-        guard gate.accepts(scope) else { return }
-        overlay.present(image, at: time, generation: token)
+  private func renderCaptions() async {
+    defer { captionRenderTask = nil }
+    while let request = captionRequest, !Task.isCancelled {
+      captionRequest = nil
+      captionRenderCount += 1
+      do {
+        let image = try await request.timeline.render(at: request.time)
+        guard request.scope == captionScope, request.time.epoch == epoch else { continue }
+        if captionsVisible {
+          captionPresentation.present(image, at: request.time, scope: request.scope)
+        }
+      } catch {
+        guard request.scope == captionScope, request.time.epoch == epoch else { continue }
+        continuation.yield(.diagnostic((error as? PlaybackFailure ?? .failed(code: -1)).diagnostic))
+        captionPresentation.clear(scope: captionScope)
       }
-    } catch {
-      guard token == generation, revision == captionRevision else { return }
-      continuation.yield(.diagnostic((error as? PlaybackFailure ?? .failed(code: -1)).diagnostic))
-      await clearCaptions()
     }
   }
 
@@ -804,7 +802,7 @@ public actor PlaybackSession {
     continuation.yield(.diagnostic(failure.diagnostic))
     let output = output
     let intent = intent
-    Task { @MainActor in output.setRate(intent.rate, at: .invalid) }
+    Task { @OutputActor in output.setRate(intent.rate, at: .invalid) }
     preparing?.resume(throwing: failure)
     preparing = nil
     seeking?.completion?.resume(throwing: failure)
@@ -813,12 +811,12 @@ public actor PlaybackSession {
   private func applyRate() async {
     let intent = intent
     let output = output
-    await MainActor.run { output.setRate(intent.rate, at: .invalid) }
+    await OutputActor.run { output.setRate(intent.rate, at: .invalid) }
   }
   private func applyVolume() async {
     let intent = intent
     let output = output
-    await MainActor.run {
+    await OutputActor.run {
       let volume = intent.volume
       output.setVolume(volume.value, muted: volume.muted)
     }

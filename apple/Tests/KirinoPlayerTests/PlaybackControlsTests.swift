@@ -5,7 +5,7 @@ import XCTest
 @testable import KirinoPlayer
 
 final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
-  @MainActor private func setup(
+  @OutputActor private func setup(
     kinds: [PlaybackTrack.Kind] = [.video, .audio], finite: Bool = true
   ) -> (
     PlaybackSession, FakeOutput, FakeMediaWorker
@@ -20,7 +20,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
   }
   private var source: PlaybackSource { .file(URL(fileURLWithPath: "/fixture")) }
 
-  @MainActor func testVolumeAndMuteRemainIndependent() async throws {
+  @OutputActor func testVolumeAndMuteRemainIndependent() async throws {
     let (session, backend, _) = setup()
     try await session.setVolume(0.4)
     await session.setMuted(true)
@@ -41,7 +41,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
-  @MainActor func testFiniteAudioOnlyRateAndPause() async throws {
+  @OutputActor func testFiniteAudioOnlyRateAndPause() async throws {
     let (session, backend, _) = setup(kinds: [.audio])
     _ = try await session.prepare(source)
     let generation = await session.generation
@@ -78,7 +78,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
-  @MainActor func testAudioSwitchDropsOldAudioAndPreservesVideoClock() async throws {
+  @OutputActor func testAudioSwitchDropsOldAudioAndPreservesVideoClock() async throws {
     let (session, backend, _) = setup()
     _ = try await session.prepare(source)
     let generation = await session.generation
@@ -121,7 +121,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
-  @MainActor func testCaptionVisibilityUsesCurrentClockAndSeekClearsImage() async throws {
+  @OutputActor func testCaptionVisibilityUsesCurrentClockAndSeekClearsImage() async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
@@ -142,29 +142,47 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     let hiddenRenders = await session.captionRenderCount
     XCTAssertGreaterThan(
       hiddenRenders, 0, "hidden timeline must advance so past documents can be reclaimed")
-    inputAssertEqual(session.captionOverlay.image?.regions.count ?? 0, 0)
+    inputAssertEqual(await session.captionOverlay.image?.regions.count ?? 0, 0)
     backend.currentTime = CMTime(value: 1500, timescale: 1000)
     await session.setCaptionsVisible(true)
-    let saved = session.captionOverlay.image
+    await waitForCaption(session) { $0.image?.start.value == 1400 }
+    let saved = await session.captionOverlay.image
     let bounds = CGRect(x: 0, y: 0, width: 1280, height: 720)
-    session.captionOverlay.layout(in: bounds)
-    inputAssertEqual(session.captionOverlay.layer.frame, bounds)
+    await MainActor.run {
+      session.captionOverlay.layout(in: bounds)
+      inputAssertEqual(session.captionOverlay.layer.frame, bounds)
+    }
     XCTAssertGreaterThan(saved?.regions.count ?? 0, 0)
     inputAssertEqual(saved?.start.value, 1400)
     await session.setCaptionsVisible(false)
-    inputAssertEqual(session.captionOverlay.image?.regions.count ?? 0, 0)
+    await waitForCaption(session) { $0.image == nil && $0.position == nil }
+    inputAssertEqual(await session.captionOverlay.image?.regions.count ?? 0, 0)
     backend.currentTime = CMTime(value: 2100, timescale: 1000)
     await session.setCaptionsVisible(true)
-    inputAssertEqual(session.captionOverlay.image?.start.value, 2000)
+    await waitForCaption(session) { $0.image?.start.value == 2000 }
+    inputAssertEqual(await session.captionOverlay.image?.start.value, 2000)
     inputAssertEqual(await session.captionDecodeCount, 3)
     let before = saved?.regions.first?.image.dataProvider?.data as Data?
     _ = try await session.seek(to: PlaybackTime(value: 1800, timescale: 1000))
-    inputAssertEqual(session.captionOverlay.image?.regions.count ?? 0, 0)
+    await waitForCaption(session) { $0.image == nil && $0.position == nil }
+    inputAssertEqual(await session.captionOverlay.image?.regions.count ?? 0, 0)
     await session.stop()
     inputAssertEqual(saved?.regions.first?.image.dataProvider?.data as Data?, before)
   }
 
-  @MainActor func testAutomaticFlushReplaysBothOutputsAtSamePosition() async throws {
+  private func waitForCaption(
+    _ session: PlaybackSession,
+    _ predicate: @escaping @MainActor @Sendable (CaptionOverlay) -> Bool
+  ) async {
+    let deadline = ContinuousClock.now + .seconds(1)
+    while ContinuousClock.now < deadline {
+      if await MainActor.run(body: { predicate(session.captionOverlay) }) { return }
+      await Task.yield()
+    }
+    XCTFail("caption presentation did not reach the expected state")
+  }
+
+  @OutputActor func testAutomaticFlushReplaysBothOutputsAtSamePosition() async throws {
     let (session, backend, _) = setup()
     _ = try await session.prepare(source)
     let generation = await session.generation
@@ -199,7 +217,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
-  @MainActor func testRouteChangeDuringInitialAnchorEventuallyRestartsSupply() async throws {
+  @OutputActor func testRouteChangeDuringInitialAnchorEventuallyRestartsSupply() async throws {
     let (session, backend, _) = setup(kinds: [.video])
     _ = try await session.prepare(source)
     let generation = await session.generation
@@ -228,7 +246,8 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
-  @MainActor func testOutputHistoryBackpressureIsBoundedAndReclaimsPresentedSamples() async throws {
+  @OutputActor func testOutputHistoryBackpressureIsBoundedAndReclaimsPresentedSamples() async throws
+  {
     let backend = FakeOutput()
     backend.autoComplete = true
     let limits = PlaybackLimits(
@@ -257,7 +276,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
-  @MainActor func testPrepareOutputFailureCompletesWithoutLaunchingInput() async {
+  @OutputActor func testPrepareOutputFailureCompletesWithoutLaunchingInput() async {
     let (session, backend, worker) = setup()
     backend.flushSucceeds = false
     let finished = expectation(description: "prepare returns output failure")

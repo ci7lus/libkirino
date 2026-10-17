@@ -116,8 +116,9 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(Set(frames.map(\.trackID)), [0x102])
   }
 
-  @MainActor private func supplyMuted(_ frames: [OwnedMedia]) async throws {
-    let output = AppleOutput()
+  @OutputActor private func supplyMuted(_ frames: [OwnedMedia]) async throws {
+    let surface = await VideoSurface()
+    let output = AppleOutput(video: surface.renderer)
     output.setVolume(0.4, muted: true)
     let first = try XCTUnwrap(frames.first)
     await output.flush(at: CMSampleBufferGetPresentationTimeStamp(first.sample), epoch: 1)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
 
-@MainActor final class AppleOutput: OutputClock {
+@OutputActor final class AppleOutput: OutputClock {
   let backend: any OutputBackend
   let events: AsyncStream<OutputEvent>
   private let continuation: AsyncStream<OutputEvent>.Continuation
@@ -37,7 +37,7 @@ import CoreMedia
     backend.setRate(0, at: .invalid)
     if let previous = physicalFlush { _ = await previous.value }
     guard request == revision else { return false }
-    let task = Task { @MainActor [backend] in await backend.flush(at: time) }
+    let task = Task { @OutputActor [backend] in await backend.flush(at: time) }
     physicalFlush = task
     let success = await task.value
     guard request == revision else { return false }

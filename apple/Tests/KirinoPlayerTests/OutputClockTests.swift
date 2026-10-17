@@ -5,7 +5,7 @@ import XCTest
 
 @testable import KirinoPlayer
 
-@MainActor final class OutputClockTests: XCTestCase {
+@OutputActor final class OutputClockTests: XCTestCase {
   func testBothOutputsBlockedUntilFlushCompletes() async throws {
     let fake = FakeOutput()
     let output = AppleOutput(backend: fake)
@@ -57,8 +57,9 @@ import XCTest
     XCTAssertEqual(output.enqueueAudio(audio, epoch: 0), .backpressure)
     XCTAssertEqual(output.enqueueVideo(video, epoch: 0), .backpressure)
   }
-  func testRealAppleRendererBypassesPitchCorrectionAtUnityRate() {
-    let driver = AppleRendererBackend()
+  func testRealAppleRendererBypassesPitchCorrectionAtUnityRate() async {
+    let surface = await VideoSurface()
+    let driver = AppleRendererBackend(video: surface.renderer)
     XCTAssertEqual(driver.audio.audioTimePitchAlgorithm, .varispeed)
     let transitions: [(rate: Double, algorithm: AVAudioTimePitchAlgorithm)] = [
       (1, .varispeed),
@@ -80,7 +81,8 @@ import XCTest
     }
   }
   func testRealAppleClockPausesAndReanchors() async throws {
-    let driver = AppleRendererBackend()
+    let surface = await VideoSurface()
+    let driver = AppleRendererBackend(video: surface.renderer)
     let output = AppleOutput(backend: driver)
     output.setVolume(0, muted: true)
     await output.flush(at: .zero, epoch: 0)

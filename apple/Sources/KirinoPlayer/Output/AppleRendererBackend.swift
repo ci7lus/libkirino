@@ -5,25 +5,25 @@ import CoreVideo
 import Foundation
 import IOSurface
 
-// Notification registration is confined to the main actor; Foundation permits
+// Notification registration is confined to the output actor; Foundation permits
 // removal on the thread performing final release.
 private final class NotificationTokens: @unchecked Sendable {
   var values: [NSObjectProtocol] = []
   deinit { for token in values { NotificationCenter.default.removeObserver(token) } }
 }
 
-@MainActor private final class FlushCompletion {
+@OutputActor private final class FlushCompletion {
   private var continuation: CheckedContinuation<Bool, Never>?
   private var timeout: Task<Void, Never>?
   func wait(_ start: (@escaping @Sendable () -> Void) -> Void) async -> Bool {
     await withCheckedContinuation { continuation in
       self.continuation = continuation
-      timeout = Task { @MainActor [weak self] in
+      timeout = Task { @OutputActor [weak self] in
         try? await Task.sleep(for: .seconds(5))
         guard !Task.isCancelled else { return }
         self?.finish(false)
       }
-      start { [weak self] in Task { @MainActor in self?.finish(true) } }
+      start { [weak self] in Task { @OutputActor in self?.finish(true) } }
     }
   }
   private func finish(_ success: Bool) {
@@ -35,18 +35,32 @@ private final class NotificationTokens: @unchecked Sendable {
   }
 }
 
-@MainActor final class AppleRendererBackend: OutputBackend {
-  let displayLayer = AVSampleBufferDisplayLayer()
+// The SDK renderer has no Sendable conformance. This handle transfers it from
+// MainActor creation to OutputActor ownership, where renderer operations run.
+struct VideoRendererHandle: @unchecked Sendable {
+  private let value: AVSampleBufferVideoRenderer
+  init(_ renderer: AVSampleBufferVideoRenderer) { value = renderer }
+  @OutputActor var renderer: AVSampleBufferVideoRenderer { value }
+}
+
+@MainActor final class VideoSurface {
+  let layer = AVSampleBufferDisplayLayer()
+  nonisolated let renderer: VideoRendererHandle
+  init() { renderer = VideoRendererHandle(layer.sampleBufferRenderer) }
+}
+
+@OutputActor final class AppleRendererBackend: OutputBackend {
   let audio = AVSampleBufferAudioRenderer()
   let synchronizer = AVSampleBufferRenderSynchronizer()
-  var video: AVSampleBufferVideoRenderer { displayLayer.sampleBufferRenderer }
-  var onEvent: (@MainActor (OutputEvent) -> Void)?
+  let video: AVSampleBufferVideoRenderer
+  var onEvent: (@OutputActor (OutputEvent) -> Void)?
   var currentTime: CMTime { synchronizer.currentTime() }
   private let notifications = NotificationTokens()
   private var audioObservation: NSKeyValueObservation?
   private var videoObservation: NSKeyValueObservation?
 
-  init() {
+  init(video handle: VideoRendererHandle) {
+    self.video = handle.renderer
     synchronizer.addRenderer(audio)
     synchronizer.addRenderer(video)
     synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
@@ -59,24 +73,24 @@ private final class NotificationTokens: @unchecked Sendable {
       ) { [weak self] notification in
         let time = (notification.userInfo?[AVSampleBufferAudioRendererFlushTimeKey] as? NSValue)?
           .timeValue
-        Task { @MainActor in self?.onEvent?(.automaticFlush(at: time)) }
+        Task { @OutputActor in self?.onEvent?(.automaticFlush(at: time)) }
       })
     notifications.values.append(
       center.addObserver(
         forName: NSNotification.Name.AVSampleBufferAudioRendererOutputConfigurationDidChange,
         object: audio, queue: nil
       ) { [weak self] _ in
-        Task { @MainActor in self?.onEvent?(.routeChanged) }
+        Task { @OutputActor in self?.onEvent?(.routeChanged) }
       })
     audioObservation = audio.observe(\.status, options: [.new]) { [weak self] renderer, _ in
       guard renderer.status == .failed else { return }
       let code = renderer.error.map { ($0 as NSError).code } ?? -1
-      Task { @MainActor in self?.onEvent?(.failed(code: code)) }
+      Task { @OutputActor in self?.onEvent?(.failed(code: code)) }
     }
     videoObservation = video.observe(\.status, options: [.new]) { [weak self] renderer, _ in
       guard renderer.status == .failed else { return }
       let code = renderer.error.map { ($0 as NSError).code } ?? -1
-      Task { @MainActor in self?.onEvent?(.failed(code: code)) }
+      Task { @OutputActor in self?.onEvent?(.failed(code: code)) }
     }
   }
   func setRate(_ rate: Double, at time: CMTime) {
@@ -146,5 +160,7 @@ private final class NotificationTokens: @unchecked Sendable {
 }
 
 extension AppleOutput {
-  convenience init() { self.init(backend: AppleRendererBackend()) }
+  convenience init(video: VideoRendererHandle) {
+    self.init(backend: AppleRendererBackend(video: video))
+  }
 }

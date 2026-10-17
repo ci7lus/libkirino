@@ -3,17 +3,17 @@ import CoreMedia
 
 @testable import KirinoPlayer
 
-@MainActor final class FakeOutput: OutputBackend {
+@OutputActor final class FakeOutput: OutputBackend {
   var currentTime = CMTime.zero
   var rate: Double = 0
-  var onRate: (@MainActor (Double) -> Void)?
+  var onRate: (@OutputActor (Double) -> Void)?
   var onAudioAccepted: (@Sendable () -> Void)?
   private(set) var savedVolume: Float = 1
   private(set) var muted = false
   var outputVolume: Float { muted ? 0 : savedVolume }
   private(set) var audioFlushCount = 0
   func flushAudio() { audioFlushCount += 1 }
-  var onEvent: (@MainActor (OutputEvent) -> Void)?
+  var onEvent: (@OutputActor (OutputEvent) -> Void)?
   var autoComplete = false
   var flushSucceeds = true
   private var completion: CheckedContinuation<Bool, Never>?
@@ -71,7 +71,7 @@ import CoreMedia
   func waitForFlush() async -> Bool {
     if isFlushing { return true }
     return await withCheckedContinuation { continuation in
-      let timer = Task { @MainActor [weak self] in
+      let timer = Task { @OutputActor [weak self] in
         try? await Task.sleep(for: .seconds(1))
         guard !Task.isCancelled, let self else { return }
         let pending = self.started

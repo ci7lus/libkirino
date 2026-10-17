@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
 
-@MainActor protocol OutputClock: AnyObject {
+@globalActor actor OutputActor {
+  static let shared = OutputActor()
+  static func run<T: Sendable>(_ body: @OutputActor @Sendable () throws -> T) async rethrows -> T {
+    try await body()
+  }
+}
+
+@OutputActor protocol OutputClock: AnyObject {
   var currentTime: CMTime { get }
   func setRate(_ rate: Double, at: CMTime)
   @discardableResult func flush(at: CMTime, epoch: UInt64) async -> Bool
 }
-@MainActor protocol OutputBackend: AnyObject {
+@OutputActor protocol OutputBackend: AnyObject {
   var currentTime: CMTime { get }
-  var onEvent: (@MainActor (OutputEvent) -> Void)? { get set }
+  var onEvent: (@OutputActor (OutputEvent) -> Void)? { get set }
   func setRate(_ rate: Double, at: CMTime)
   func enqueueVideo(_ sample: CMSampleBuffer) -> EnqueueResult
   func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult

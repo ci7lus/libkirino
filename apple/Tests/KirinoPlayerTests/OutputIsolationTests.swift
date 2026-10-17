@@ -6,12 +6,78 @@ import XCTest
 @testable import KirinoPlayer
 
 final class OutputIsolationTests: XCTestCase, @unchecked Sendable {
+  func testCaptionScopeChangeReplacesPendingPresentWithClear() async {
+    let overlay = CaptionOverlay()
+    let mailbox = CaptionPresentationMailbox { $0.apply(to: overlay) }
+    let original = CaptionScope(generation: 1, revision: 0)
+    let firstTime = PlaybackTime(value: 1, timescale: 1, epoch: 1)
+    mailbox.update(original)
+    mailbox.present(nil, at: firstTime, scope: original)
+    await waitUntil { await overlay.position == firstTime }
+    let initialPosition = await overlay.position
+    XCTAssertEqual(initialPosition, firstTime, "current-scope presentation was not delivered")
+
+    let probe = AudioSupplyProbe(expectedCount: 0)
+    let mainWork = Task { @MainActor in probe.holdMainActor() }
+    let held = await signaled(probe.mainActorHeld, within: 1)
+    XCTAssertTrue(held)
+    for index in 2..<100 {
+      mailbox.present(
+        nil, at: PlaybackTime(value: Int64(index), timescale: 1, epoch: 1), scope: original)
+    }
+    let replacement = CaptionScope(generation: 1, revision: 1)
+    mailbox.update(replacement)
+    mailbox.present(nil, at: firstTime, scope: original)
+    probe.releaseMainActor.signal()
+    await mainWork.value
+    await waitUntil { await overlay.position == nil }
+    let finalPosition = await overlay.position
+    let finalGeneration = await overlay.generation
+    XCTAssertNil(finalPosition, "an old pending caption replaced the new scope's clear")
+    XCTAssertEqual(finalGeneration, replacement.generation)
+    mailbox.present(nil, at: firstTime, scope: replacement)
+    await waitUntil { await overlay.position == firstTime }
+    let replacementPosition = await overlay.position
+    XCTAssertEqual(replacementPosition, firstTime)
+  }
+
+  func testCaptionResetPostingDoesNotWaitForUIApplication() async {
+    let overlay = CaptionOverlay()
+    let probe = AudioSupplyProbe(expectedCount: 0)
+    let mailbox = CaptionPresentationMailbox { command in
+      if case .present = command { probe.holdMainActor() }
+      command.apply(to: overlay)
+    }
+    let original = CaptionScope(generation: 1, revision: 0)
+    let replacement = CaptionScope(generation: 2, revision: 0)
+    let time = PlaybackTime(value: 1, timescale: 1, epoch: 1)
+    mailbox.update(original)
+    mailbox.present(nil, at: time, scope: original)
+    let held = await signaled(probe.mainActorHeld, within: 1)
+    XCTAssertTrue(held, "the caption application never occupied MainActor")
+    let posted = DispatchSemaphore(value: 0)
+    let reset = Task.detached {
+      mailbox.update(replacement)
+      mailbox.present(nil, at: time, scope: original)
+      posted.signal()
+    }
+    let progressed = await signaled(posted, within: 0.4)
+    probe.releaseMainActor.signal()
+    await reset.value
+    await waitUntil { await overlay.generation == replacement.generation }
+    let position = await overlay.position
+    let generation = await overlay.generation
+    XCTAssertTrue(progressed, "posting a caption reset waited for UI application")
+    XCTAssertNil(position, "an old presentation replaced the new scope's clear")
+    XCTAssertEqual(generation, replacement.generation)
+  }
+
   func testPauseAndStopCompleteWhileMainActorHasPendingCaptionClear() async throws {
     let probe = AudioSupplyProbe(expectedCount: 1)
-    let output = await MainActor.run {
+    let (output, backend) = await OutputActor.run {
       let backend = FakeOutput()
       backend.autoComplete = true
-      return AppleOutput(backend: backend)
+      return (AppleOutput(backend: backend), backend)
     }
     let worker = FakeMediaWorker(kinds: [.audio])
     let session = PlaybackSession(output: output, workerFactory: { worker })
@@ -31,14 +97,20 @@ final class OutputIsolationTests: XCTestCase, @unchecked Sendable {
     let controls = Task {
       await session.setCaptionsVisible(false)
       await session.pause()
+      let paused = await session.state == .paused
+      let pausedClock = await OutputActor.run { backend.rate == 0 }
       await session.stop()
+      let idle = await session.state == .idle
+      let flushed = await OutputActor.run { backend.rate == 0 && !backend.isFlushing }
       completed.signal()
+      return paused && pausedClock && idle && flushed
     }
     let progressed = await signaled(completed, within: 0.4)
     probe.releaseMainActor.signal()
     await mainWork.value
-    await controls.value
+    let controlled = await controls.value
     XCTAssertTrue(progressed, "caption clear prevented pause and stop while MainActor was occupied")
+    XCTAssertTrue(controlled, "pause or the physical stop flush did not complete")
     let state = await session.state
     XCTAssertEqual(state, .idle)
     let time = await output.currentTime
@@ -47,7 +119,7 @@ final class OutputIsolationTests: XCTestCase, @unchecked Sendable {
 
   func testAudioSupplyContinuesWhileMainActorIsBusy() async throws {
     let probe = AudioSupplyProbe(expectedCount: 4)
-    let output = await MainActor.run {
+    let output = await OutputActor.run {
       let backend = FakeOutput()
       backend.autoComplete = true
       backend.onAudioAccepted = { probe.acceptAudio() }
@@ -93,6 +165,15 @@ final class OutputIsolationTests: XCTestCase, @unchecked Sendable {
     XCTAssertTrue(
       supplied,
       "audio output and worker acknowledgment stopped while MainActor was occupied")
+  }
+
+  private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async {
+    let deadline = ContinuousClock.now + .seconds(1)
+    while ContinuousClock.now < deadline {
+      if await condition() { return }
+      await Task.yield()
+    }
+    XCTFail("caption presentation did not reach the expected state")
   }
 
   private func signaled(_ signal: DispatchSemaphore, within seconds: Double) async -> Bool {

@@ -6,7 +6,7 @@ import XCTest
 @testable import KirinoPlayer
 
 final class RecoveryTests: XCTestCase, @unchecked Sendable {
-  @MainActor private func output() -> (AppleOutput, FakeOutput) {
+  @OutputActor private func output() -> (AppleOutput, FakeOutput) {
     let backend = FakeOutput()
     backend.autoComplete = true
     return (AppleOutput(backend: backend), backend)
@@ -128,7 +128,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
-  @MainActor func testResumeBufferedLiveKeepsNextPTS() async throws {
+  @OutputActor func testResumeBufferedLiveKeepsNextPTS() async throws {
     let (output, backend) = output()
     let worker = FakeMediaWorker(kinds: [.video], finite: false, seekable: false)
     let session = PlaybackSession(output: output, workerFactory: { worker })
@@ -147,7 +147,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
-  @MainActor func testDrainDisconnectedLiveBeforeFailure() async throws {
+  @OutputActor func testDrainDisconnectedLiveBeforeFailure() async throws {
     let (output, backend) = output()
     let worker = FakeMediaWorker(kinds: [.video], finite: false, seekable: false)
     let session = PlaybackSession(output: output, workerFactory: { worker })
@@ -170,7 +170,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
-  @MainActor func testStarvationFreezesCommonClockAndResumesGap() async throws {
+  @OutputActor func testStarvationFreezesCommonClockAndResumesGap() async throws {
     let (output, backend) = output()
     let worker = FakeMediaWorker(kinds: [.video], finite: false, seekable: false)
     let session = PlaybackSession(output: output, workerFactory: { worker })
@@ -236,7 +236,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(failed, .failed)
   }
 
-  @MainActor func testFiniteEOFLeavesBufferingNormallyAndResourceLimitFails() async throws {
+  @OutputActor func testFiniteEOFLeavesBufferingNormallyAndResourceLimitFails() async throws {
     let (output, backend) = output()
     let worker = FakeMediaWorker(kinds: [.video])
     let limits = PlaybackLimits(maxMediaBytes: 16384, maxPendingBytes: 32768)
@@ -262,7 +262,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     await limited.stop()
   }
 
-  @MainActor func testRealSeekUsesDecodedTimestampAndPreservesPause() async throws {
+  @OutputActor func testRealSeekUsesDecodedTimestampAndPreservesPause() async throws {
     let (output, backend) = output()
     let original = MediaWorker()
     let reopened = MediaWorker()
@@ -282,7 +282,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await session.state, .paused)
     inputAssertEqual(backend.currentTime, result.actual.cmTime)
     inputAssertEqual(backend.rate, 0)
-    inputAssertEqual(await output.audioEpoch, await output.videoEpoch)
+    inputAssertEqual(output.audioEpoch, output.videoEpoch)
     try await session.play()
     let drained = expectation(description: "seeked native A/V drains")
     Task {
@@ -316,7 +316,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
-  @MainActor func testSelectedServiceContainsOnlyItsPlayableTracks() async throws {
+  @OutputActor func testSelectedServiceContainsOnlyItsPlayableTracks() async throws {
     let (output, _) = output()
     let worker = MediaWorker()
     let session = PlaybackSession(output: output, workerFactory: { worker })

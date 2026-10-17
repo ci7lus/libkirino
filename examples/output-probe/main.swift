@@ -3,7 +3,7 @@
 import AVFoundation
 import Foundation
 
-@MainActor private final class ProbeEvents {
+@OutputActor private final class ProbeEvents {
   var pending: [OutputEvent] = []
   var automaticFlushes = 0
   var routeChanges = 0
@@ -23,7 +23,8 @@ import Foundation
 }
 
 @main struct OutputProbe {
-  @MainActor static func main() async {
+  @MainActor static func main() async { await run() }
+  @OutputActor private static func run() async {
     do {
       var report = ".local/reports/apple/output-probe.json"
       var audible = false
@@ -40,11 +41,12 @@ import Foundation
           throw ProbeError.invalidArguments
         }
       }
-      let driver = AppleRendererBackend()
+      let surface = await VideoSurface()
+      let driver = AppleRendererBackend(video: surface.renderer)
       let output = AppleOutput(backend: driver)
       output.setVolume(audible ? 0.3 : 0, muted: !audible)
       let notifications = ProbeEvents()
-      let listener = Task { @MainActor in
+      let listener = Task { @OutputActor in
         for await event in output.events { notifications.add(event) }
       }
       defer { listener.cancel() }
@@ -111,7 +113,8 @@ import Foundation
       try FileManager.default.createDirectory(
         at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
       try JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys])
-        .write(to: url)
+        .write(
+          to: url)
       print("PASS output clock 3; pitch/physical route change UNPERFORMED")
     } catch {
       fputs("FAIL output probe: \(error)\n", stderr)

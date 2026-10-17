@@ -8,11 +8,69 @@ struct CaptionScope: Sendable, Equatable {
   let generation: UInt64
   let revision: UInt64
 }
-final class CaptionPresentationGate: @unchecked Sendable {
+final class CaptionPresentationMailbox: @unchecked Sendable {
+  enum Command: Sendable {
+    case clear(CaptionScope)
+    case present(CaptionImage?, PlaybackTime, CaptionScope)
+    var scope: CaptionScope {
+      switch self {
+      case .clear(let scope), .present(_, _, let scope): return scope
+      }
+    }
+    @MainActor func apply(to overlay: CaptionOverlay) {
+      switch self {
+      case .clear(let scope): overlay.clear(generation: scope.generation)
+      case .present(let image, let time, let scope):
+        if overlay.generation != scope.generation { overlay.clear(generation: scope.generation) }
+        overlay.present(image, at: time, generation: scope.generation)
+      }
+    }
+  }
+  private let apply: @MainActor @Sendable (Command) -> Void
   private let lock = NSLock()
   private var scope = CaptionScope(generation: 0, revision: 0)
-  func update(_ scope: CaptionScope) { lock.withLock { self.scope = scope } }
-  func accepts(_ scope: CaptionScope) -> Bool { lock.withLock { self.scope == scope } }
+  private var pending: Command?
+  private var scheduled = false
+  init(apply: @escaping @MainActor @Sendable (Command) -> Void) { self.apply = apply }
+  func update(_ scope: CaptionScope) {
+    lock.withLock {
+      self.scope = scope
+      pending = .clear(scope)
+      schedule()
+    }
+  }
+  func clear(scope: CaptionScope) { submit(.clear(scope)) }
+  func present(_ image: CaptionImage?, at time: PlaybackTime, scope: CaptionScope) {
+    submit(.present(image, time, scope))
+  }
+  private func submit(_ command: Command) {
+    lock.withLock {
+      guard command.scope == scope else { return }
+      pending = command
+      schedule()
+    }
+  }
+  private func schedule() {
+    guard !scheduled else { return }
+    scheduled = true
+    Task { @MainActor [self] in drain() }
+  }
+  @MainActor private func drain() {
+    while let command = take() {
+      guard lock.withLock({ command.scope == scope }) else { continue }
+      apply(command)
+    }
+  }
+  private func take() -> Command? {
+    lock.withLock {
+      guard let command = pending else {
+        scheduled = false
+        return nil
+      }
+      pending = nil
+      return command
+    }
+  }
 }
 
 public final class CaptionImage: @unchecked Sendable {

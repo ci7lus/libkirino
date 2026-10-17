@@ -11,7 +11,7 @@ import XCTest
 #endif
 
 final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
-  @MainActor func testMediaArrivingDuringPumpIsSuppliedBeforeReturning() async throws {
+  @OutputActor func testMediaArrivingDuringPumpIsSuppliedBeforeReturning() async throws {
     let backend = FakeOutput()
     backend.autoComplete = true
     let worker = FakeMediaWorker(kinds: [.video])
@@ -48,11 +48,11 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       let server = try HTTPFixtureServer(
         .delayed, body: body, initialBytes: (body.count / 188 / 2) * 188)
       defer { server.stop() }
-      let backend = AppleRendererBackend()
+      let surface = VideoSurface()
+      let output = await OutputActor.run { AppleOutput(video: surface.renderer) }
       let worker = MediaWorker()
       defer { worker.cancel() }
-      let session = PlaybackSession(
-        output: AppleOutput(backend: backend), workerFactory: { worker })
+      let session = PlaybackSession(output: output, workerFactory: { worker })
       await session.setMuted(true)
       let window = NSWindow(
         contentRect: CGRect(x: 0, y: 0, width: 640, height: 360), styleMask: [.titled],
@@ -62,8 +62,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       let host = NSView(frame: window.contentView!.bounds)
       host.wantsLayer = true
       window.contentView = host
-      backend.displayLayer.frame = host.bounds
-      host.layer?.addSublayer(backend.displayLayer)
+      surface.layer.frame = host.bounds
+      host.layer?.addSublayer(surface.layer)
       window.title = "libkirino HTTP recovery acceptance"
       window.level = .floating
       window.orderFrontRegardless()
@@ -329,7 +329,7 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       result.codecs.contains { $0.contains("h264") }, "replacement codec catalog missing")
   }
 
-  @MainActor func testSessionDiscontinuityAdvancesAllOutputEpochs() async throws {
+  @OutputActor func testSessionDiscontinuityAdvancesAllOutputEpochs() async throws {
     let backend = FakeOutput()
     backend.autoComplete = true
     let output = AppleOutput(backend: backend)
@@ -367,7 +367,7 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     await joining.value
   }
 
-  @MainActor func testHTTPStallResumesReceivedContinuationAndDrainsLiveEnd() async throws {
+  @OutputActor func testHTTPStallResumesReceivedContinuationAndDrainsLiveEnd() async throws {
     let body = try Data(contentsOf: root.appendingPathComponent(".local/acceptance/baseline.ts"))
     let prefix = (body.count / 188 / 2) * 188
     let server = try HTTPFixtureServer(.delayed, body: body, initialBytes: prefix)
@@ -383,13 +383,17 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     XCTAssertGreaterThan(worker.waitingReaders, 0)
     let before = backend.videoPTS.count
     XCTAssertGreaterThan(before, 0)
-    let last =
-      [backend.videoPTS.last, backend.audioPTS.last].compactMap { $0 }.max {
-        CMTimeCompare($0, $1) < 0
-      }
-      ?? .zero
-    backend.currentTime = CMTimeAdd(last, CMTime(value: 1, timescale: 24))
-    _ = await session.pump()
+    let starved = ContinuousClock.now + .seconds(2)
+    while await session.state != .buffering && ContinuousClock.now < starved {
+      let last =
+        [backend.videoPTS.last, backend.audioPTS.last].compactMap { $0 }.max {
+          CMTimeCompare($0, $1) < 0
+        }
+        ?? .zero
+      backend.currentTime = CMTimeAdd(last, CMTime(value: 1, timescale: 24))
+      _ = await session.pump()
+      await Task.yield()
+    }
     inputAssertEqual(await session.state, .buffering)
     inputAssertEqual(backend.rate, 0)
     let frozen = backend.currentTime

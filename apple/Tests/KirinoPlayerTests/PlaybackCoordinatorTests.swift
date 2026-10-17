@@ -7,7 +7,7 @@ import XCTest
 @testable import KirinoPlayer
 
 final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
-  @MainActor private func output() -> AppleOutput {
+  @OutputActor private func output() -> AppleOutput {
     let backend = FakeOutput()
     backend.autoComplete = true
     return AppleOutput(backend: backend)
@@ -68,7 +68,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await session.state, .idle)
   }
 
-  @MainActor func testPauseDuringAnchorFlushDoesNotRestartClock() async throws {
+  @OutputActor func testPauseDuringAnchorFlushDoesNotRestartClock() async throws {
     let backend = FakeOutput()
     backend.autoComplete = true
     let output = AppleOutput(backend: backend)
@@ -94,7 +94,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
-  @MainActor func testConcurrentPumpDoesNotEnqueuePendingSampleTwice() async throws {
+  @OutputActor func testConcurrentPumpDoesNotEnqueuePendingSampleTwice() async throws {
     let backend = FakeOutput()
     backend.autoComplete = true
     let worker = FakeMediaWorker(kinds: [.video])
@@ -175,8 +175,9 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
   }
 
   func testRealFilePlaybackSuppliesSynchronizedAppleOutput() async throws {
-    let output = await MainActor.run {
-      let backend = AppleRendererBackend()
+    let surface = await VideoSurface()
+    let output = await OutputActor.run {
+      let backend = AppleRendererBackend(video: surface.renderer)
       backend.audio.isMuted = true
       return AppleOutput(backend: backend)
     }
@@ -215,7 +216,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     monitoring.cancel()
   }
 
-  @MainActor func testOutputBackpressureKeepsPendingSampleAndPTSGap() async throws {
+  @OutputActor func testOutputBackpressureKeepsPendingSampleAndPTSGap() async throws {
     let backend = FakeOutput()
     backend.autoComplete = true
     backend.videoResult = .backpressure

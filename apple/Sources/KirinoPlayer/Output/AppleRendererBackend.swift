@@ -50,7 +50,7 @@ private final class NotificationTokens: @unchecked Sendable {
     synchronizer.addRenderer(audio)
     synchronizer.addRenderer(video)
     synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
-    audio.audioTimePitchAlgorithm = .spectral
+    audio.audioTimePitchAlgorithm = .varispeed
     let center = NotificationCenter.default
     notifications.values.append(
       center.addObserver(
@@ -80,6 +80,12 @@ private final class NotificationTokens: @unchecked Sendable {
     }
   }
   func setRate(_ rate: Double, at time: CMTime) {
+    if rate > 0 {
+      let algorithm: AVAudioTimePitchAlgorithm = rate == 1 ? .varispeed : .spectral
+      if audio.audioTimePitchAlgorithm != algorithm {
+        audio.audioTimePitchAlgorithm = algorithm
+      }
+    }
     synchronizer.setRate(Float(rate), time: time)
   }
   func enqueueVideo(_ sample: CMSampleBuffer) -> EnqueueResult {

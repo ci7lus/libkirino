@@ -702,9 +702,12 @@ public actor PlaybackSession {
     let pts = CMSampleBufferGetPresentationTimeStamp(media.sample)
     if !anchored {
       guard canAnchor, let first = pending.firstPTS else { return .backpressure }
+      let selectionRevision = audioRevision
       let flushed = await output.flush(at: first, epoch: epoch)
       guard token == generation, state == .playing else { return .stopped }
-      guard outputEpoch == epoch else { return .progress }
+      guard outputEpoch == epoch, selectionRevision == audioRevision, canAnchor else {
+        return .progress
+      }
       guard flushed else {
         fail(.failed(code: -1))
         return .stopped

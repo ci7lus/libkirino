@@ -112,6 +112,7 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     await waitUntil { backend.videoPTS.count == 1 }
     inputAssertEqual(backend.videoPTS, [CMTime(value: 5, timescale: 1)])
     inputAssertTrue(await session.receive(next))
+    await waitUntil { backend.videoPTS.count == 2 }
     inputAssertEqual(
       backend.videoPTS, [CMTime(value: 5, timescale: 1), CMTime(value: 6, timescale: 1)])
     inputAssertTrue(await session.peakPendingBytes <= limits.maxPendingBytes)

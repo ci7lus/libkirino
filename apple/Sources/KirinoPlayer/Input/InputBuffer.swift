@@ -15,6 +15,8 @@ final class InputBuffer: @unchecked Sendable {
   private var state = State.running
   private var capacityWaiter: CheckedContinuation<Bool, Never>?
   private var peak = 0
+  private var readers = 0
+  var waitingReaders: Int { condition.withLock { readers } }
   var peakBytes: Int { condition.withLock { peak } }
   var position: UInt64 { condition.withLock { offset } }
 
@@ -73,7 +75,10 @@ final class InputBuffer: @unchecked Sendable {
     condition.lock()
     while count == 0 {
       switch state {
-      case .running: condition.wait()
+      case .running:
+        readers += 1
+        condition.wait()
+        readers -= 1
       case .ended:
         condition.unlock()
         return .end

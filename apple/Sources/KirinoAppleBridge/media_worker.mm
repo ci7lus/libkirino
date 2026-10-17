@@ -2,6 +2,7 @@
 #include "KirinoMediaWorker.h"
 #include "api/status_boundary.hpp"
 #include "kirino_deinterlace.h"
+#include <algorithm>
 #include <deque>
 #include <memory>
 #include <vector>
@@ -52,19 +53,66 @@ struct VideoInterval {
   uint64_t format;
 };
 
+struct MeteredSource {
+  KirinoSource original{};
+  uint64_t limit = 0, bytes = 0;
+
+  KirinoSource callbacks() {
+    return {this,
+            [](void *p) {
+              auto &s = *static_cast<MeteredSource *>(p);
+              return s.original.info(s.original.context);
+            },
+            [](void *p, uint8_t *data, size_t size) {
+              auto &s = *static_cast<MeteredSource *>(p);
+              if (s.limit && s.bytes >= s.limit)
+                return KirinoReadResult{KIRINO_LIMIT, 0, 0};
+              if (s.limit)
+                size = static_cast<size_t>(std::min<uint64_t>(size, s.limit - s.bytes));
+              auto result = s.original.read(s.original.context, data, size);
+              if (result.count > size)
+                return KirinoReadResult{KIRINO_INVALID_DATA, 0, 0};
+              if (s.limit)
+                s.bytes += result.count;
+              return result;
+            },
+            [](void *p, int64_t offset, KirinoSeekWhence whence) {
+              auto &s = *static_cast<MeteredSource *>(p);
+              return s.original.seek(s.original.context, offset, whence);
+            },
+            [](void *p) {
+              auto &s = *static_cast<MeteredSource *>(p);
+              s.original.cancel(s.original.context);
+            },
+            [](void *p) {
+              auto &s = *static_cast<MeteredSource *>(p);
+              s.original.retain(s.original.context);
+            },
+            [](void *p) {
+              auto &s = *static_cast<MeteredSource *>(p);
+              s.original.release(s.original.context);
+            }};
+  }
+};
+
 struct KirinoAppleWorker {
+  // This context outlives demux and forwards its retain to the original source.
+  MeteredSource input;
   Owned<KirinoDemux, kirino_demux_destroy> demux{nullptr, kirino_demux_destroy};
   Owned<KirinoCatalog, kirino_catalog_release> catalog{nullptr, kirino_catalog_release};
   std::vector<DecoderSlot> decoders;
   Packet pending_packet{nullptr, kirino_packet_release};
   size_t packet_decoder = 0;
   Owned<KDProcessor, kd_destroy> kd{nullptr, kd_destroy};
+  KDConfig kd_limits{8, 128 * 1024 * 1024};
   bool kd_draining = false, kd_ended = false;
   std::deque<VideoInterval> intervals;
   CVPixelBufferRef pending_pixel = nullptr;
   KDFrame pending_video{};
   VideoInterval pending_interval{};
   KirinoStatus terminal = KIRINO_AGAIN;
+  CMTime seek_target = kCMTimeInvalid;
+  std::vector<int32_t> seek_pending_tracks;
 
   ~KirinoAppleWorker() {
     if (pending_pixel)
@@ -141,8 +189,7 @@ struct KirinoAppleWorker {
     }
     if (!kd) {
       KDProcessor *raw = nullptr;
-      KDConfig limits{8, 128 * 1024 * 1024};
-      auto status = kd_create(&limits, &raw);
+      auto status = kd_create(&kd_limits, &raw);
       if (status != KD_OK)
         return kd_status(status);
       kd.reset(raw);
@@ -156,7 +203,7 @@ struct KirinoAppleWorker {
     return KIRINO_AGAIN;
   }
 
-  KirinoStatus next(KirinoAppleMedia **out) {
+  KirinoStatus next_unfiltered(KirinoAppleMedia **out) {
     for (unsigned work = 0; work < 4096; ++work) {
       if (kd && !kd_ended) {
         auto status = receive_kd(out);
@@ -253,42 +300,99 @@ struct KirinoAppleWorker {
     }
     return KIRINO_AGAIN;
   }
+
+  KirinoStatus next(KirinoAppleMedia **out) {
+    for (unsigned work = 0; work < 4096; ++work) {
+      auto status = next_unfiltered(out);
+      if (status != KIRINO_OK || !CMTIME_IS_NUMERIC(seek_target))
+        return status;
+      auto pending =
+          std::find(seek_pending_tracks.begin(), seek_pending_tracks.end(), (*out)->view.track_id);
+      if (pending == seek_pending_tracks.end())
+        return KIRINO_OK;
+      const auto end = CMTimeAdd(CMSampleBufferGetPresentationTimeStamp((*out)->sample),
+                                 CMSampleBufferGetDuration((*out)->sample));
+      if (CMTimeCompare(end, seek_target) <= 0) {
+        delete *out;
+        *out = nullptr;
+        continue;
+      }
+      seek_pending_tracks.erase(pending);
+      if (seek_pending_tracks.empty())
+        seek_target = kCMTimeInvalid;
+      input.limit = 0;
+      return KIRINO_OK;
+    }
+    return KIRINO_AGAIN;
+  }
 };
 
 extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
-                                                 const KirinoDemuxConfig *demux_config,
-                                                 const KirinoDecodeConfig *decode_config,
+                                                 const KirinoAppleWorkerConfig *requested,
                                                  KirinoAppleWorker **out) {
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
+  if (!source || !source->info || !source->read || !source->seek || !source->cancel ||
+      !source->retain || !source->release)
+    return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
+    const auto config = requested ? *requested : KirinoAppleWorkerConfig{};
     auto worker = std::make_unique<KirinoAppleWorker>();
+    worker->input.original = *source;
+    auto metered = worker->input.callbacks();
+    if (config.max_kd_frames)
+      worker->kd_limits.max_pending_frames = config.max_kd_frames;
+    if (config.max_kd_bytes)
+      worker->kd_limits.max_pending_bytes = config.max_kd_bytes;
     KirinoDemux *demux = nullptr;
-    auto status = kirino_demux_open(source, demux_config, &demux);
+    auto status = kirino_demux_open(&metered, &config.demux, &demux);
     if (status != KIRINO_OK)
       return status;
     worker->demux.reset(demux);
+    if (config.seek_enabled) {
+      if (!config.seek.valid || config.seek.timescale <= 0 || config.seek.value < 0)
+        return KIRINO_INVALID_DATA;
+      worker->seek_target = CMTimeMake(config.seek.value, config.seek.timescale);
+      auto preroll =
+          CMTimeSubtract(worker->seek_target, CMTimeMake(config.seek_preroll_milliseconds, 1000));
+      if (CMTimeCompare(preroll, kCMTimeZero) < 0)
+        preroll = kCMTimeZero;
+      auto target = KirinoTime{preroll.value, preroll.timescale, 0, true};
+      worker->input.limit =
+          config.demux.max_recovery_bytes ? config.demux.max_recovery_bytes : 8 * 1024 * 1024;
+      worker->input.bytes = 0;
+      KirinoTime actual{};
+      status = kirino_demux_seek(demux, target, &actual);
+      if (status != KIRINO_OK)
+        return status;
+    }
     KirinoCatalog *catalog = nullptr;
     status = kirino_demux_catalog(demux, &catalog);
     if (status != KIRINO_OK)
       return status;
     worker->catalog.reset(catalog);
     auto view = kirino_catalog_view(catalog);
+    auto decode_config = config.decode;
+    decode_config.epoch = view->epoch;
     bool video = false, audio = false;
     for (size_t i = 0; i < view->track_count; ++i) {
       const auto &track = view->tracks[i];
+      if (track.service_id != view->selected_service_id)
+        continue;
       bool *selected = track.kind == KIRINO_MEDIA_VIDEO   ? &video
                        : track.kind == KIRINO_MEDIA_AUDIO ? &audio
                                                           : nullptr;
       if (!selected || *selected)
         continue;
       KirinoDecoder *decoder = nullptr;
-      status = kirino_decoder_create(&track, decode_config, &decoder);
+      status = kirino_decoder_create(&track, &decode_config, &decoder);
       if (status != KIRINO_OK)
         return status;
       DecoderSlot slot;
       slot.id = track.track_id;
+      if (config.seek_enabled)
+        worker->seek_pending_tracks.push_back(track.track_id);
       slot.decoder.reset(decoder);
       worker->decoders.push_back(std::move(slot));
       *selected = true;

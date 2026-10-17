@@ -29,6 +29,8 @@ def generate():
     commands['p3-colour'] = commands['p3-full-range'] + [
         '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
         '-vf', 'setsar=4/3,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709']
+    commands['p4-services'] = ['-i', base, '-map', '0:v:0', '-map', '0:a:0', '-c', 'copy',
+                                '-program', 'program_num=1:st=0', '-program', 'program_num=2:st=1']
     for name, arguments in commands.items():
         subprocess.run([str(x) for x in [tool, '-v', 'error', '-nostdin', '-y',
                          *arguments, '-f', 'mpegts', output / f'{name}.ts']], check=True,

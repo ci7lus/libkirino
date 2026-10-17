@@ -10,7 +10,7 @@ public struct PlaybackTime: Sendable, Equatable {
   public let timescale: Int32
   public let epoch: UInt64
   public let valid: Bool
-  public init(value: Int64, timescale: Int32, epoch: UInt64, valid: Bool = true) {
+  public init(value: Int64, timescale: Int32, epoch: UInt64 = 0, valid: Bool = true) {
     self.value = value
     self.timescale = timescale
     self.epoch = epoch
@@ -39,6 +39,10 @@ public enum PlaybackFailure: Error, Sendable, Equatable {
   case cancelled, unavailableService, unsupported, invalidState, invalidValue
   case failed(code: Int32)
   case limit
+}
+public struct SeekResult: Sendable, Equatable {
+  public let requested: PlaybackTime
+  public let actual: PlaybackTime
 }
 public struct PlaybackDiagnostic: Sendable, Equatable {
   public let code: Int32

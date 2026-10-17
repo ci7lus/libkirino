@@ -10,6 +10,15 @@ typedef struct KirinoAppleWorker KirinoAppleWorker;
 typedef struct KirinoAppleMedia KirinoAppleMedia;
 
 typedef struct {
+  KirinoDemuxConfig demux;
+  KirinoDecodeConfig decode;
+  bool seek_enabled;
+  KirinoTime seek;
+  uint32_t seek_preroll_milliseconds;
+  size_t max_kd_frames, max_kd_bytes;
+} KirinoAppleWorkerConfig;
+
+typedef struct {
   KirinoMediaKind kind;
   int32_t track_id;
   uint64_t epoch, format_id;
@@ -19,8 +28,8 @@ typedef struct {
 /* All calls on one dedicated worker. Cancellation uses the retained source.
  * next transfers one owned media, or returns a distinct terminal/recovery code.
  */
-KirinoStatus kirino_apple_worker_open(const KirinoSource *, const KirinoDemuxConfig *,
-                                      const KirinoDecodeConfig *, KirinoAppleWorker **);
+KirinoStatus kirino_apple_worker_open(const KirinoSource *, const KirinoAppleWorkerConfig *,
+                                      KirinoAppleWorker **);
 KirinoCatalog *kirino_apple_worker_catalog(const KirinoAppleWorker *);
 KirinoStatus kirino_apple_worker_next(KirinoAppleWorker *, KirinoAppleMedia **);
 void kirino_apple_worker_destroy(KirinoAppleWorker *);

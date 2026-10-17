@@ -5,11 +5,13 @@ import Network
 final class HTTPFixtureServer: @unchecked Sendable {
   enum Mode: Sendable {
     case range, changed, ignored, truncated, delayed, headersOnly, wrongRange,
-      unsatisfied, live, redirect
+      unsatisfied, live, redirect, rangeDelayed
   }
   let body: Data
   private let mode: Mode
   private let redirect: URL?
+  private let initialBytes: Int
+  private let stallRange: Range<Int>?
   private let listener: NWListener
   private let queue = DispatchQueue(label: "kirino.http.fixture")
   private let lock = NSLock()
@@ -18,10 +20,15 @@ final class HTTPFixtureServer: @unchecked Sendable {
   var onRequest: (@Sendable () -> Void)?
   private(set) var port: UInt16 = 0
 
-  init(_ mode: Mode, size: Int = 512 * 1024, redirect: URL? = nil) throws {
+  init(
+    _ mode: Mode, size: Int = 512 * 1024, redirect: URL? = nil, body: Data? = nil,
+    initialBytes: Int = 4096, stallRange: Range<Int>? = nil
+  ) throws {
     self.mode = mode
     self.redirect = redirect
-    body = Data((0..<size).map { UInt8($0 % 251) })
+    self.initialBytes = initialBytes
+    self.stallRange = stallRange
+    self.body = body ?? Data((0..<size).map { UInt8($0 % 251) })
     let parameters = NWParameters.tcp
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
     listener = try NWListener(using: parameters)
@@ -93,7 +100,8 @@ final class HTTPFixtureServer: @unchecked Sendable {
     let bounds = rangeLine?.components(separatedBy: "=").last?.split(separator: "-")
     let start = bounds?.first.flatMap { Int($0) } ?? 0
     let end = min(bounds?.last.flatMap { Int($0) } ?? (body.count - 1), body.count - 1)
-    let supportsRange = mode == .range || mode == .changed || mode == .wrongRange
+    let supportsRange =
+      mode == .range || mode == .changed || mode == .wrongRange || mode == .rangeDelayed
     if mode == .unsatisfied || (supportsRange && start >= body.count) {
       send(
         connection,
@@ -110,8 +118,9 @@ final class HTTPFixtureServer: @unchecked Sendable {
     let etag = mode == .changed && start > 0 ? "fixture-v2" : "fixture-v1"
     let header =
       "HTTP/1.1 \(partial ? "206 Partial Content" : "200 OK")\r\n\(contentRange)Content-Length: \(payload.count)\r\nETag: \"\(etag)\"\r\nConnection: close\r\n\r\n"
-    if mode == .delayed || mode == .truncated || mode == .headersOnly {
-      let prefix = mode == .headersOnly ? Data() : payload.prefix(4096)
+    let delayedRange = mode == .rangeDelayed && (stallRange?.contains(start) ?? true)
+    if mode == .delayed || mode == .truncated || mode == .headersOnly || delayedRange {
+      let prefix = mode == .headersOnly ? Data() : payload.prefix(initialBytes)
       connection.send(content: Data(header.utf8) + prefix, completion: .contentProcessed { _ in })
     } else {
       send(connection, header: header, data: payload)

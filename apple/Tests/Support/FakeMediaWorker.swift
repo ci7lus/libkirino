@@ -9,22 +9,35 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   private let lock = NSLock()
   private var cancelled = false
   private(set) var startedGeneration: UInt64 = 0
+  var onStart: (@Sendable () -> Void)?
+  private let firstMedia: OwnedMedia?
+  private let onJoin: (@Sendable () async -> Void)?
 
-  init(kinds: [PlaybackTrack.Kind] = [.video, .audio]) {
+  init(
+    kinds: [PlaybackTrack.Kind] = [.video, .audio], finite: Bool = true, seekable: Bool = true,
+    firstMedia: OwnedMedia? = nil, onJoin: (@Sendable () async -> Void)? = nil
+  ) {
+    self.firstMedia = firstMedia
+    self.onJoin = onJoin
     catalog = PlaybackCatalog(
       serviceID: 1,
       tracks: kinds.enumerated().map {
         PlaybackTrack(id: Int32($0.offset + 100), kind: $0.element, codec: .unknown)
-      }, finite: true, seekable: true, length: 100000)
+      }, finite: finite, seekable: seekable, length: finite ? 100000 : nil)
   }
 
-  func start(source: PlaybackSource, serviceID: UInt16?, generation: UInt64) {
+  func start(
+    source: PlaybackSource, serviceID: UInt16?, generation: UInt64, seekTo: PlaybackTime? = nil
+  ) {
     startedGeneration = generation
+    onStart?()
     DispatchQueue.global().async { [self] in
       if let serviceID, serviceID != catalog.serviceID {
         _ = events.send(.failed(.unavailableService, generation: generation))
       } else {
-        _ = events.send(.catalog(catalog, generation: generation))
+        if events.send(.catalog(catalog, generation: generation)), let firstMedia {
+          _ = events.send(.media(firstMedia, generation: generation))
+        }
       }
     }
   }
@@ -32,5 +45,5 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
     lock.withLock { cancelled = true }
     events.cancel()
   }
-  func join() async {}
+  func join() async { await onJoin?() }
 }

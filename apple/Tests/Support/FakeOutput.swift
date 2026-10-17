@@ -12,6 +12,7 @@ import CoreMedia
   private var started: ((Bool) -> Void)?
   private(set) var isFlushing = false
   private(set) var videoPTS: [CMTime] = []
+  private(set) var audioPTS: [CMTime] = []
   var videoResult = EnqueueResult.accepted
   func setRate(_ rate: Double, at time: CMTime) {
     self.rate = rate
@@ -21,7 +22,10 @@ import CoreMedia
     if videoResult == .accepted { videoPTS.append(CMSampleBufferGetPresentationTimeStamp(sample)) }
     return videoResult
   }
-  func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult { .accepted }
+  func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult {
+    audioPTS.append(CMSampleBufferGetPresentationTimeStamp(sample))
+    return .accepted
+  }
   func setVolume(_ volume: Float, muted: Bool) {}
   func flush(at time: CMTime) async -> Bool {
     isFlushing = true

@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreMedia
+import Foundation
+import XCTest
+
+@testable import KirinoPlayer
+
+final class RecoveryTests: XCTestCase, @unchecked Sendable {
+  @MainActor private func output() -> (AppleOutput, FakeOutput) {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    return (AppleOutput(backend: backend), backend)
+  }
+  private func media(_ seconds: Int64) throws -> OwnedMedia {
+    OwnedMedia(
+      sample: try SyntheticSamples.video(at: CMTime(value: seconds, timescale: 1)), kind: .video,
+      trackID: 100, nativeEpoch: 1, formatID: 1, bytes: 12288)
+  }
+
+  func testLatestSeekWins() async throws {
+    let first = FakeMediaWorker(kinds: [.video])
+    let superseded = FakeMediaWorker(kinds: [.video])
+    let latest = FakeMediaWorker(kinds: [.video], firstMedia: try media(5))
+    let started = expectation(description: "superseded seek started")
+    superseded.onStart = { started.fulfill() }
+    let factory = RecoveryWorkers([first, superseded, latest])
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { factory.next() })
+    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let epoch = await session.epoch
+    let older = Task {
+      try await session.seek(to: PlaybackTime(value: 2, timescale: 1, epoch: epoch))
+    }
+    await fulfillment(of: [started], timeout: 1)
+    let result = try await session.seek(to: PlaybackTime(value: 5, timescale: 1, epoch: epoch))
+    do {
+      _ = try await older.value
+      XCTFail("older seek completed")
+    } catch { inputAssertEqual(error as? PlaybackFailure, .cancelled) }
+    inputAssertEqual(result.actual.value, 5)
+    inputAssertEqual(await session.generation, latest.startedGeneration)
+    inputAssertEqual(await session.state, .paused)
+    _ = await session.receive(.media(try media(2), generation: superseded.startedGeneration))
+    inputAssertEqual(await session.acceptedStaleEvents, 0)
+    await session.stop()
+  }
+
+  func testStopWaitsForSupersededWorkerJoin() async throws {
+    let entered = expectation(description: "old worker join entered")
+    let barrier = RecoveryJoinBarrier()
+    let original = FakeMediaWorker(onJoin: { await barrier.wait(entered: entered) })
+    let replacement = FakeMediaWorker()
+    let factory = RecoveryWorkers([original, replacement])
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { factory.next() })
+    let source = PlaybackSource.file(URL(fileURLWithPath: "/fixture"))
+    _ = try await session.prepare(source)
+    let preparing = Task { try await session.prepare(source) }
+    await fulfillment(of: [entered], timeout: 1)
+    let stopped = expectation(description: "stop joined the whole retirement chain")
+    let stopping = Task {
+      await session.stop()
+      inputAssertTrue(await barrier.released)
+      stopped.fulfill()
+    }
+    let deadline = ContinuousClock.now + .seconds(1)
+    while await session.state != .idle && ContinuousClock.now < deadline { await Task.yield() }
+    inputAssertEqual(await session.state, .idle)
+    inputAssertEqual(await session.activeWorkers, 1)
+    inputAssertEqual(replacement.startedGeneration, 0)
+    await barrier.release()
+    await fulfillment(of: [stopped], timeout: 1)
+    await stopping.value
+    do {
+      _ = try await preparing.value
+      XCTFail("superseded prepare succeeded")
+    } catch { inputAssertEqual(error as? PlaybackFailure, .cancelled) }
+    inputAssertEqual(await session.activeWorkers, 0)
+  }
+
+  func testStopDuringReadJoinsWorkerWithinDeadline() async throws {
+    let server = try HTTPFixtureServer(.headersOnly)
+    defer { server.stop() }
+    let requested = expectation(description: "server received request")
+    server.onRequest = { requested.fulfill() }
+    let worker = MediaWorker()
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { worker })
+    let preparing = Task {
+      try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    }
+    await fulfillment(of: [requested], timeout: 2)
+    let stopped = expectation(description: "stop cancelled open and joined worker")
+    Task {
+      await session.stop()
+      stopped.fulfill()
+    }
+    await fulfillment(of: [stopped], timeout: 2)
+    do {
+      _ = try await preparing.value
+      XCTFail("cancelled prepare succeeded")
+    } catch { inputAssertEqual(error as? PlaybackFailure, .cancelled) }
+    inputAssertEqual(await session.activeWorkers, 0)
+    inputAssertEqual(await session.state, .idle)
+  }
+
+  func testRangeIgnoredRejectsSeekBeforeTeardown() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let segment = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let body = (0..<20).reduce(into: Data()) { value, _ in value.append(segment) }
+    let server = try HTTPFixtureServer(.ignored, body: body)
+    defer { server.stop() }
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    let catalog = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .recording)))
+    inputAssertFalse(catalog.seekable)
+    let generation = await session.generation
+    do {
+      _ = try await session.seek(
+        to: PlaybackTime(value: 2, timescale: 1, epoch: await session.epoch))
+      XCTFail("ignored Range became seekable")
+    } catch { inputAssertEqual(error as? PlaybackFailure, .unsupported) }
+    inputAssertEqual(await session.generation, generation)
+    inputAssertEqual(await session.state, .ready)
+    inputAssertEqual(server.requests.count, 1)
+    await session.stop()
+  }
+
+  @MainActor func testResumeBufferedLiveKeepsNextPTS() async throws {
+    let (output, backend) = output()
+    let worker = FakeMediaWorker(kinds: [.video], finite: false, seekable: false)
+    let session = PlaybackSession(output: output, workerFactory: { worker })
+    _ = try await session.prepare(
+      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+    let generation = await session.generation
+    _ = await session.receive(.media(try media(10), generation: generation))
+    try await session.play()
+    await session.pause()
+    _ = await session.receive(.media(try media(11), generation: generation))
+    inputAssertEqual(backend.videoPTS.count, 1)
+    try await session.play()
+    inputAssertEqual(
+      backend.videoPTS, [CMTime(value: 10, timescale: 1), CMTime(value: 11, timescale: 1)])
+    inputAssertEqual(await session.automaticReconnectCount, 0)
+    await session.stop()
+  }
+
+  @MainActor func testDrainDisconnectedLiveBeforeFailure() async throws {
+    let (output, backend) = output()
+    let worker = FakeMediaWorker(kinds: [.video], finite: false, seekable: false)
+    let session = PlaybackSession(output: output, workerFactory: { worker })
+    _ = try await session.prepare(
+      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+    let generation = await session.generation
+    _ = await session.receive(.media(try media(10), generation: generation))
+    try await session.play()
+    backend.videoResult = .backpressure
+    _ = await session.receive(.media(try media(11), generation: generation))
+    _ = await session.receive(.failed(.failed(code: 6), generation: generation))
+    inputAssertEqual(await session.state, .playing)
+    backend.videoResult = .accepted
+    _ = await session.pump()
+    inputAssertEqual(backend.videoPTS.count, 2)
+    backend.currentTime = CMTime(value: 12, timescale: 1)
+    _ = await session.pump()
+    inputAssertEqual(await session.state, .failed)
+    inputAssertEqual(await session.automaticReconnectCount, 0)
+    await session.stop()
+  }
+
+  @MainActor func testStarvationFreezesCommonClockAndResumesGap() async throws {
+    let (output, backend) = output()
+    let worker = FakeMediaWorker(kinds: [.video], finite: false, seekable: false)
+    let session = PlaybackSession(output: output, workerFactory: { worker })
+    _ = try await session.prepare(
+      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+    let generation = await session.generation
+    _ = await session.receive(.media(try media(10), generation: generation))
+    try await session.play()
+    backend.currentTime = CMTime(value: 101, timescale: 10)
+    _ = await session.pump()
+    inputAssertEqual(await session.state, .buffering)
+    inputAssertEqual(backend.rate, 0)
+    _ = await session.receive(.media(try media(11), generation: generation))
+    inputAssertEqual(await session.state, .playing)
+    inputAssertEqual(backend.currentTime, CMTime(value: 101, timescale: 10))
+    inputAssertEqual(backend.videoPTS.last, CMTime(value: 11, timescale: 1))
+    await session.stop()
+  }
+
+  func testPrepareDeadlineIncludesWaitingForHTTPResponse() async throws {
+    let server = try HTTPFixtureServer(.headersOnly)
+    defer { server.stop() }
+    let limits = PlaybackLimits(maxPrepareMilliseconds: 100)
+    let (output, _) = await output()
+    let session = PlaybackSession(
+      output: output, limits: limits, workerFactory: { MediaWorker(limits: limits) })
+    let completed = expectation(description: "prepare deadline completes without explicit stop")
+    let preparing = Task {
+      do {
+        _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+        XCTFail("deadline ignored")
+      } catch { inputAssertEqual(error as? PlaybackFailure, .limit) }
+      completed.fulfill()
+    }
+    await fulfillment(of: [completed], timeout: 1)
+    await session.stop()
+    await preparing.value
+    inputAssertEqual(await session.activeWorkers, 0)
+  }
+
+  func testSeekDeadlineIncludesDecoderReadiness() async throws {
+    let limits = PlaybackLimits(maxRecoveryMilliseconds: 100)
+    let factory = RecoveryWorkers([
+      FakeMediaWorker(kinds: [.video]), FakeMediaWorker(kinds: [.video]),
+    ])
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, limits: limits, workerFactory: { factory.next() })
+    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let epoch = await session.epoch
+    let completed = expectation(
+      description: "seek completes when decoded media never becomes ready")
+    let seeking = Task {
+      do {
+        _ = try await session.seek(to: PlaybackTime(value: 2, timescale: 1, epoch: epoch))
+        XCTFail("seek deadline ignored")
+      } catch { inputAssertEqual(error as? PlaybackFailure, .limit) }
+      completed.fulfill()
+    }
+    await fulfillment(of: [completed], timeout: 1)
+    let failed = await session.state
+    await session.stop()
+    await seeking.value
+    inputAssertEqual(failed, .failed)
+  }
+
+  @MainActor func testFiniteEOFLeavesBufferingNormallyAndResourceLimitFails() async throws {
+    let (output, backend) = output()
+    let worker = FakeMediaWorker(kinds: [.video])
+    let limits = PlaybackLimits(maxMediaBytes: 16384, maxPendingBytes: 32768)
+    let session = PlaybackSession(output: output, limits: limits, workerFactory: { worker })
+    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let generation = await session.generation
+    _ = await session.receive(.media(try media(10), generation: generation))
+    try await session.play()
+    backend.currentTime = CMTime(value: 11, timescale: 1)
+    _ = await session.pump()
+    inputAssertEqual(await session.state, .buffering)
+    _ = await session.receive(.ended(generation: generation))
+    inputAssertEqual(await session.state, .ended)
+    await session.stop()
+    let limitedWorker = FakeMediaWorker(kinds: [.video])
+    let limited = PlaybackSession(output: output, limits: limits, workerFactory: { limitedWorker })
+    _ = try await limited.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let tooLarge = OwnedMedia(
+      sample: try SyntheticSamples.video(), kind: .video, trackID: 100, nativeEpoch: 0, formatID: 1,
+      bytes: 16385)
+    _ = await limited.receive(.media(tooLarge, generation: await limited.generation))
+    inputAssertEqual(await limited.state, .failed)
+    await limited.stop()
+  }
+
+  @MainActor func testRealSeekUsesDecodedTimestampAndPreservesPause() async throws {
+    let (output, backend) = output()
+    let original = MediaWorker()
+    let reopened = MediaWorker()
+    let factory = RecoveryWorkers([original, reopened])
+    let session = PlaybackSession(output: output, workerFactory: { factory.next() })
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    _ = try await session.prepare(
+      .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")))
+    let oldEpoch = await session.epoch
+    let result = try await session.seek(
+      to: PlaybackTime(value: 1800, timescale: 1000, epoch: oldEpoch))
+    inputAssertTrue(result.actual.valid)
+    inputAssertEqual(result.actual.epoch, await session.epoch)
+    XCTAssertNotEqual(result.actual.epoch, oldEpoch)
+    inputAssertEqual(await session.state, .paused)
+    inputAssertEqual(backend.currentTime, result.actual.cmTime)
+    inputAssertEqual(backend.rate, 0)
+    inputAssertEqual(await output.audioEpoch, await output.videoEpoch)
+    try await session.play()
+    let drained = expectation(description: "seeked native A/V drains")
+    Task {
+      await reopened.join()
+      drained.fulfill()
+    }
+    await fulfillment(of: [drained], timeout: 2)
+    let video = await session.deliveredVideoFrames
+    let audio = await session.deliveredAudioSamples
+    XCTAssertGreaterThan(video, 0)
+    XCTAssertGreaterThan(audio, 0)
+    if let firstVideo = backend.videoPTS.first {
+      XCTAssertGreaterThanOrEqual(CMTimeGetSeconds(firstVideo), 1.8 - 0.04)
+    }
+    inputAssertTrue(backend.audioPTS.allSatisfy { CMTimeGetSeconds($0) > 1.8 - 1024.0 / 48000.0 })
+    await session.stop()
+  }
+
+  func testRepeatedSeekCanUsePositionFromSamePreparedSource() async throws {
+    let factory = RecoveryWorkers([
+      FakeMediaWorker(kinds: [.video]), FakeMediaWorker(kinds: [.video], firstMedia: try media(2)),
+      FakeMediaWorker(kinds: [.video], firstMedia: try media(3)),
+    ])
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { factory.next() })
+    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let original = await session.epoch
+    _ = try await session.seek(to: PlaybackTime(value: 2, timescale: 1, epoch: original))
+    let result = try await session.seek(to: PlaybackTime(value: 3, timescale: 1, epoch: original))
+    inputAssertEqual(result.actual.value, 3)
+    await session.stop()
+  }
+
+  @MainActor func testSelectedServiceContainsOnlyItsPlayableTracks() async throws {
+    let (output, _) = output()
+    let worker = MediaWorker()
+    let session = PlaybackSession(output: output, workerFactory: { worker })
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let catalog = try await session.prepare(
+      .file(root.appendingPathComponent(".local/fixtures/p4-services.ts")), serviceID: 2)
+    inputAssertEqual(catalog.serviceID, 2)
+    inputAssertEqual(catalog.tracks.map(\.kind), [.audio])
+    try await session.play()
+    let ended = expectation(description: "selected audio-only program drains")
+    Task {
+      await worker.join()
+      ended.fulfill()
+    }
+    await fulfillment(of: [ended], timeout: 2)
+    inputAssertEqual(await session.deliveredVideoFrames, 0)
+    inputAssertEqual(await session.deliveredAudioSamples, 49152)
+    await session.stop()
+  }
+
+  func testStopUnblocksDedicatedNativeRead() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let data = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let server = try HTTPFixtureServer(.delayed, body: data)
+    defer { server.stop() }
+    let worker = MediaWorker()
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { worker })
+    let preparing = Task {
+      try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    }
+    let deadline = ContinuousClock.now + .seconds(2)
+    while worker.waitingReaders == 0 && ContinuousClock.now < deadline { await Task.yield() }
+    XCTAssertGreaterThan(worker.waitingReaders, 0)
+    let stopped = expectation(description: "cancel wakes actual C2 worker read")
+    Task {
+      await session.stop()
+      stopped.fulfill()
+    }
+    await fulfillment(of: [stopped], timeout: 2)
+    do {
+      _ = try await preparing.value
+      XCTFail("stalled prepare completed")
+    } catch { inputAssertEqual(error as? PlaybackFailure, .cancelled) }
+    inputAssertEqual(await session.activeWorkers, 0)
+  }
+
+  func testSeekCancelsDedicatedReadBeforeOpeningFreshSource() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let segment = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let data = (0..<20).reduce(into: Data()) { value, _ in value.append(segment) }
+    let server = try HTTPFixtureServer(
+      .rangeDelayed, body: data, initialBytes: 4096, stallRange: 131072..<262144)
+    defer { server.stop() }
+    let original = MediaWorker()
+    let fresh = MediaWorker()
+    let factory = RecoveryWorkers([original, fresh])
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { factory.next() })
+    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .recording)))
+    try await session.play()
+    let deadline = ContinuousClock.now + .seconds(2)
+    while original.waitingReaders == 0 && ContinuousClock.now < deadline { await Task.yield() }
+    XCTAssertGreaterThan(original.waitingReaders, 0)
+    await session.pause()
+    let result = try await session.seek(to: PlaybackTime(value: 1800, timescale: 1000))
+    inputAssertTrue(result.actual.valid)
+    inputAssertEqual(original.waitingReaders, 0)
+    inputAssertEqual(await session.state, .paused)
+    await session.stop()
+    inputAssertEqual(await session.activeWorkers, 0)
+  }
+
+  func testSeekRawByteBudgetFailsWithoutFalseReady() async throws {
+    let limits = PlaybackLimits(maxRecoveryBytes: 1024)
+    let (output, _) = await output()
+    let session = PlaybackSession(
+      output: output, limits: limits, workerFactory: { MediaWorker(limits: limits) })
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    _ = try await session.prepare(
+      .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")))
+    do {
+      _ = try await session.seek(to: PlaybackTime(value: 1800, timescale: 1000))
+      XCTFail("raw seek budget ignored")
+    } catch { inputAssertEqual(error as? PlaybackFailure, .limit) }
+    inputAssertEqual(await session.state, .failed)
+    await session.stop()
+  }
+}
+
+private actor RecoveryJoinBarrier {
+  private(set) var released = false
+  private var didEnter = false
+  private var waiters: [CheckedContinuation<Void, Never>] = []
+  func wait(entered: XCTestExpectation) async {
+    if released { return }
+    if !didEnter {
+      didEnter = true
+      entered.fulfill()
+    }
+    await withCheckedContinuation { waiters.append($0) }
+  }
+  func release() {
+    released = true
+    for waiter in waiters { waiter.resume() }
+    waiters.removeAll()
+  }
+}
+
+private final class RecoveryWorkers: @unchecked Sendable {
+  private let lock = NSLock()
+  private var workers: [any MediaWorking]
+  init(_ workers: [any MediaWorking]) { self.workers = workers }
+  func next() -> any MediaWorking { lock.withLock { workers.removeFirst() } }
+}

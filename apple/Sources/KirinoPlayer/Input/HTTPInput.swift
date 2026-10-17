@@ -12,6 +12,7 @@ final class HTTPInput: InputDriver, @unchecked Sendable {
   var capabilities: InputCapabilities { connection.capabilities }
   var bytesFetched: Int { connection.bytesFetched }
   var peakBufferBytes: Int { connection.peakBufferBytes }
+  var waitingReaders: Int { connection.waitingReaders }
   func open() async throws -> InputCapabilities { try await connection.open() }
   func read(_ maximum: Int) -> InputRead { connection.read(maximum) }
   func seek(_ offset: Int64, whence: KirinoSeekWhence) -> KirinoSeekResult {
@@ -96,6 +97,7 @@ private final class HTTPConnection: @unchecked Sendable {
   var capabilities: InputCapabilities { lock.withLock { info } }
   var bytesFetched: Int { lock.withLock { fetched } }
   var peakBufferBytes: Int { lock.withLock { max(peak, buffer.peakBytes) } }
+  var waitingReaders: Int { lock.withLock { buffer.waitingReaders } }
 
   func open() async throws -> InputCapabilities {
     try await withTaskCancellationHandler(

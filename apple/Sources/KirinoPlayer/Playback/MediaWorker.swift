@@ -4,9 +4,25 @@ import KirinoAppleBridge
 
 protocol MediaWorking: AnyObject, Sendable {
   var events: WorkerEvents { get }
-  func start(source: PlaybackSource, serviceID: UInt16?, generation: UInt64)
+  func start(source: PlaybackSource, serviceID: UInt16?, generation: UInt64, seekTo: PlaybackTime?)
   func cancel()
   func join() async
+}
+
+extension PlaybackFailure {
+  var diagnostic: PlaybackDiagnostic {
+    let code: KirinoStatus
+    switch self {
+    case .cancelled: code = KIRINO_CANCELLED
+    case .unsupported, .unavailableService: code = KIRINO_UNSUPPORTED
+    case .limit: code = KIRINO_LIMIT
+    case .invalidState, .invalidValue: code = KIRINO_INVALID_DATA
+    case .failed(let value):
+      return PlaybackDiagnostic(code: value, recoverable: false, limitReached: false)
+    }
+    return PlaybackDiagnostic(
+      code: Int32(code.rawValue), recoverable: false, limitReached: self == .limit)
+  }
 }
 
 final class MediaWorker: MediaWorking, @unchecked Sendable {
@@ -19,8 +35,11 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private var cancelled = false
   init(limits: PlaybackLimits = PlaybackLimits()) { self.limits = limits }
   private var isCancelled: Bool { lock.withLock { cancelled } }
+  var waitingReaders: Int { (lock.withLock { input } as? HTTPInput)?.waitingReaders ?? 0 }
 
-  func start(source: PlaybackSource, serviceID: UInt16?, generation: UInt64) {
+  func start(
+    source: PlaybackSource, serviceID: UInt16?, generation: UInt64, seekTo: PlaybackTime? = nil
+  ) {
     lock.lock()
     guard task == nil, !cancelled else {
       lock.unlock()
@@ -29,7 +48,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     let driver: any InputDriver
     switch source {
     case .file(let url): driver = FileInput(url: url)
-    case .http(let request): driver = HTTPInput(request: request)
+    case .http(let request): driver = HTTPInput(request: request, capacity: limits.inputBufferBytes)
     }
     input = driver
     task = Task {
@@ -46,7 +65,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           case .success(let capabilities):
             run(
               driver: driver, capabilities: capabilities, serviceID: serviceID,
-              generation: generation)
+              generation: generation, seekTo: seekTo)
           case .failure(let error):
             let failure: PlaybackFailure =
               (error as? InputFailure) == .cancelled
@@ -73,22 +92,37 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   deinit { cancel() }
 
   private func run(
-    driver: any InputDriver, capabilities: InputCapabilities, serviceID: UInt16?, generation: UInt64
+    driver: any InputDriver, capabilities: InputCapabilities, serviceID: UInt16?,
+    generation: UInt64,
+    seekTo: PlaybackTime?
   ) {
     do {
       let native = try NativeInput(driver)
       var source = native.source
-      var demuxConfig = KirinoDemuxConfig()
-      demuxConfig.service_id = serviceID ?? 0
-      var decodeConfig = KirinoDecodeConfig()
-      decodeConfig.video_path = KIRINO_DECODE_PREFER_HARDWARE
-      decodeConfig.max_frame_bytes = limits.maxMediaBytes
+      var config = KirinoAppleWorkerConfig()
+      config.demux.service_id = serviceID ?? 0
+      config.demux.max_prepare_bytes = limits.maxPrepareBytes
+      config.demux.max_recovery_bytes = limits.maxRecoveryBytes
+      config.demux.max_prepare_milliseconds = limits.maxPrepareMilliseconds
+      config.demux.max_recovery_milliseconds = limits.maxRecoveryMilliseconds
+      config.decode.video_path = KIRINO_DECODE_PREFER_HARDWARE
+      config.decode.max_frame_bytes = limits.maxMediaBytes
+      config.max_kd_frames = limits.maxKDFrames
+      config.max_kd_bytes = limits.maxKDBytes
+      if let seekTo {
+        config.seek_enabled = true
+        config.seek_preroll_milliseconds = limits.seekPrerollMilliseconds
+        config.seek = KirinoTime(
+          value: seekTo.value, timescale: seekTo.timescale, epoch: 0, valid: seekTo.valid)
+      }
       var worker: OpaquePointer?
-      let opened = kirino_apple_worker_open(&source, &demuxConfig, &decodeConfig, &worker)
+      let opened = kirino_apple_worker_open(&source, &config, &worker)
       guard opened == KIRINO_OK, let worker else {
         if !isCancelled {
           _ = events.send(
-            .failed(failure(opened, requestedService: serviceID), generation: generation))
+            .failed(
+              failure(opened, requestedService: seekTo == nil ? serviceID : nil),
+              generation: generation))
         }
         return
       }
@@ -157,6 +191,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     let view = kirino_catalog_view(catalog)!.pointee
     let tracks = UnsafeBufferPointer(start: view.tracks, count: view.track_count).compactMap {
       track -> PlaybackTrack? in
+      guard track.service_id == view.selected_service_id else { return nil }
       let kind: PlaybackTrack.Kind
       switch track.kind {
       case KIRINO_MEDIA_VIDEO: kind = .video

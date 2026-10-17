@@ -18,8 +18,11 @@ struct KDOutput {
 namespace {
 struct Input {
   KDFrame frame;
+  size_t bytes;
 
-  explicit Input(const KDFrame &input) : frame(input) { CVPixelBufferRetain(frame.buffer); }
+  explicit Input(const KDFrame &input, size_t charge) : frame(input), bytes(charge) {
+    CVPixelBufferRetain(frame.buffer);
+  }
 
   ~Input() { CVPixelBufferRelease(frame.buffer); }
 };
@@ -31,10 +34,13 @@ struct Interval {
 } // namespace
 
 struct KDProcessor {
+  enum class Phase { Accepting, Draining, Failed };
   std::unique_ptr<kd::Backend> backend = kd::make_backend();
   std::list<Interval> intervals;
   KDConfig limits;
-  bool draining = false, failed = false, epoch_set = false;
+  Phase phase = Phase::Accepting;
+  bool epoch_set = false;
+  size_t pending_bytes = 0;
   uint64_t epoch = 0;
 
   explicit KDProcessor(const KDConfig *config) : limits(config ? *config : KDConfig{}) {
@@ -42,6 +48,13 @@ struct KDProcessor {
       limits.max_pending_frames = 32;
     if (!limits.max_pending_bytes)
       limits.max_pending_bytes = 128 * 1024 * 1024;
+  }
+
+  void fail() noexcept {
+    phase = Phase::Failed;
+    intervals.clear();
+    pending_bytes = 0;
+    backend.reset();
   }
 };
 
@@ -52,9 +65,7 @@ template <class F> KDStatus boundary(KDProcessor *processor, F &&operation) noex
       return operation();
     } catch (...) {
       if (processor) {
-        processor->failed = true;
-        processor->intervals.clear();
-        processor->backend.reset();
+        processor->fail();
       }
       return KD_FAILED;
     }
@@ -78,9 +89,9 @@ extern "C" KDStatus kd_send(KDProcessor *p, const KDFrame *input) {
   if (!p || !input || !input->buffer)
     return KD_INVALID;
   return boundary(p, [&] {
-    if (p->failed)
+    if (p->phase == KDProcessor::Phase::Failed)
       return KD_FAILED;
-    if (p->draining)
+    if (p->phase == KDProcessor::Phase::Draining)
       return KD_INVALID;
     if (input->order == KD_UNKNOWN)
       return KD_UNSUPPORTED;
@@ -110,10 +121,14 @@ extern "C" KDStatus kd_send(KDProcessor *p, const KDFrame *input) {
       return KD_UNSUPPORTED;
     size_t outputs = input->order == KD_PROGRESSIVE ? 1 : 2;
     size_t bytes = CVPixelBufferGetDataSize(input->buffer);
-    if (p->intervals.size() + outputs > p->limits.max_pending_frames ||
-        bytes > p->limits.max_pending_bytes / (p->intervals.size() + outputs))
+    if (!bytes)
+      return KD_UNSUPPORTED;
+    if (outputs > p->limits.max_pending_frames ||
+        p->intervals.size() > p->limits.max_pending_frames - outputs ||
+        bytes > p->limits.max_pending_bytes ||
+        p->pending_bytes > p->limits.max_pending_bytes - bytes)
       return KD_LIMIT;
-    auto retained = std::make_shared<Input>(*input);
+    auto retained = std::make_shared<Input>(*input, bytes);
     std::list<Interval> pending;
     auto half = input->order == KD_PROGRESSIVE ? input->duration
                                                : CMTimeMultiplyByRatio(input->duration, 1, 2);
@@ -122,9 +137,12 @@ extern "C" KDStatus kd_send(KDProcessor *p, const KDFrame *input) {
       pending.push_back(
           {retained, CMTimeAdd(input->pts, half), CMTimeSubtract(input->duration, half)});
     auto status = p->backend->send(*input);
+    if (status == KD_FAILED)
+      p->fail();
     if (status != KD_OK)
       return status;
     p->intervals.splice(p->intervals.end(), pending);
+    p->pending_bytes += bytes;
     p->epoch = input->epoch;
     p->epoch_set = true;
     return KD_OK;
@@ -137,22 +155,26 @@ extern "C" KDStatus kd_receive(KDProcessor *p, KDOutput **output) {
   if (!p || !output)
     return KD_INVALID;
   return boundary(p, [&] {
-    if (p->failed)
+    if (p->phase == KDProcessor::Phase::Failed)
       return KD_FAILED;
     auto owned = std::make_unique<KDOutput>();
     auto status = p->backend->receive(&owned->frame.buffer);
     if (status == KD_END && !p->intervals.empty()) {
-      p->failed = true;
+      p->fail();
       return KD_FAILED;
     }
+    if (status == KD_FAILED)
+      p->fail();
     if (status != KD_OK)
       return status;
     if (p->intervals.empty()) {
-      p->failed = true;
+      p->fail();
       return KD_FAILED;
     }
     auto interval = p->intervals.front();
     p->intervals.pop_front();
+    if (interval.input.use_count() == 1)
+      p->pending_bytes -= interval.input->bytes;
     CVBufferPropagateAttachments(interval.input->frame.buffer, owned->frame.buffer);
     CVBufferRemoveAttachment(owned->frame.buffer, kCVImageBufferFieldCountKey);
     CVBufferRemoveAttachment(owned->frame.buffer, kCVImageBufferFieldDetailKey);
@@ -169,11 +191,12 @@ extern "C" KDStatus kd_drain(KDProcessor *p) {
   if (!p)
     return KD_INVALID;
   return boundary(p, [&] {
-    if (p->failed)
+    if (p->phase == KDProcessor::Phase::Failed)
       return KD_FAILED;
+    p->phase = KDProcessor::Phase::Draining;
     auto status = p->backend->drain();
-    if (status == KD_OK)
-      p->draining = true;
+    if (status == KD_FAILED)
+      p->fail();
     return status;
   });
 }
@@ -184,9 +207,9 @@ extern "C" void kd_reset(KDProcessor *p, uint64_t epoch) {
   boundary(p, [&] {
     p->backend.reset();
     p->intervals.clear();
+    p->pending_bytes = 0;
     p->backend = kd::make_backend();
-    p->draining = false;
-    p->failed = false;
+    p->phase = KDProcessor::Phase::Accepting;
     p->epoch = epoch;
     p->epoch_set = true;
     return KD_OK;

@@ -14,8 +14,12 @@
           "sha256": "524ba83647690ac657090b4b7fcaa3e7586096c729292ddb8a6b73cceb3ca96a"
         },
         {
+          "path": "dependencies/patches/ffmpeg/0002-yadif-metal-errors-and-coordinate-bounds.patch",
+          "sha256": "cfdac6608251792e5eba9f73a19ea624379297d6fac2ca13b09173180ff82920"
+        },
+        {
           "path": "dependencies/patches/ffmpeg/0013-modified-source-notices.patch",
-          "sha256": "df8d148ecc0db2718af39c8a180969b925bbb69572a056fe1dd11faa58148c82"
+          "sha256": "345ab23a8ff72fc9a3df19b29ebf53b4888b63130042787c031f47d70babe423"
         }
       ],
       "configure": [

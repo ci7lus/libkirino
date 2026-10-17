@@ -209,6 +209,8 @@ public:
   KDStatus send(const KDFrame &input) override {
     if (draining)
       return KD_INVALID;
+    if (!CVPixelBufferGetIOSurface(input.buffer))
+      return KD_UNSUPPORTED;
     if (!graph)
       configure(input);
     if (CVPixelBufferGetWidth(input.buffer) != static_cast<size_t>(width) ||

@@ -144,6 +144,24 @@ static void reject_hdr() {
   }
 }
 
+static void reject_non_surface() {
+  std::vector<uint8_t> bytes(64 * 48 * 3 / 2, 128);
+  void *planes[] = {bytes.data(), bytes.data() + 64 * 48};
+  size_t widths[] = {64, 32}, heights[] = {48, 24}, strides[] = {64, 64};
+  CVPixelBufferRef buffer = nullptr;
+  CHECK_EQ(CVPixelBufferCreateWithPlanarBytes(nullptr, 64, 48,
+                                              kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                              bytes.data(), bytes.size(), 2, planes, widths,
+                                              heights, strides, nullptr, nullptr, nullptr, &buffer),
+           kCVReturnSuccess);
+  CHECK(!CVPixelBufferGetIOSurface(buffer));
+  auto p = create();
+  KDFrame f{buffer, CMTimeMake(0, 30000), CMTimeMake(1001, 30000), 0, KD_TOP_FIRST};
+  auto status = kd_send(p.get(), &f);
+  CFRelease(buffer);
+  CHECK_EQ(status, KD_UNSUPPORTED);
+}
+
 int main() {
   @autoreleasepool {
     int failed = 0;
@@ -155,7 +173,8 @@ int main() {
              {"unknown_duration", unknown_duration},
              {"progressive_input_immutable", progressive_does_not_mutate_input},
              {"full_range", full_range},
-             {"reject_hdr", reject_hdr}}) {
+             {"reject_hdr", reject_hdr},
+             {"non_surface", reject_non_surface}}) {
       try {
         f();
         std::cout << "PASS " << name << '\n';

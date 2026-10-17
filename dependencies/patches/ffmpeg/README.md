@@ -5,5 +5,6 @@
 | パッチ（適用順） | 対象と動作 |
 | --- | --- |
 | [0001-yadif-videotoolbox-retain-command-objects](0001-yadif-videotoolbox-retain-command-objects.patch) | YADIFがMetalのコマンドバッファとコンピュートエンコーダーを保持し、コマンド完了後に解放します。 |
+| [0002-yadif-metal-errors-and-coordinate-bounds](0002-yadif-metal-errors-and-coordinate-bounds.patch) | YADIFのMetal処理で発生したエラーを呼び出し元に返します。シェーダーの読み取り座標を、対象フィールドと同じパリティの行に収めます。 |
 | [0013-modified-source-notices](0013-modified-source-notices.patch) | 変更対象のFFmpegソースファイルに日付入りの変更告知を付けます。 |
 各パッチのSHA-256は[依存ロック](../../lock.json)に記載しています。変更を配布する場合は、対象ファイルの著作権表示、LGPLの告知、日付入りの変更告知を保持してください。

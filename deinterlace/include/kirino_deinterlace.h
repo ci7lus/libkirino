@@ -30,7 +30,8 @@ typedef struct KDOutput KDOutput;
  * Drain forbids further send until reset. UNKNOWN order is unsupported.
  * Dimensions, pixel format, color, SAR, aperture or chroma-location changes
  * return UNSUPPORTED without consuming the input. Reset history, then resend.
- * PTS and positive duration must be numeric; unknown duration is INVALID. */
+ * PTS and positive duration must be numeric; unknown duration is INVALID.
+ * The Metal backend requires IOSurface-backed NV12 in video or full range. */
 KDStatus kd_create(const KDConfig *, KDProcessor **);
 KDStatus kd_send(KDProcessor *, const KDFrame *);
 KDStatus kd_receive(KDProcessor *, KDOutput **);

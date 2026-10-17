@@ -311,6 +311,32 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
+  @MainActor func testAudioSelectionDuringCapacityFallbackFlushWaitsForSelectedAudio() async throws
+  {
+    let limits = PlaybackLimits(maxMediaBytes: 16384, maxPendingBytes: 32768)
+    let (session, backend, generation) = try await setup(limits: limits)
+    _ = await session.receive(.media(try media(.video, at: 5), generation: generation))
+    try await session.play()
+    backend.autoComplete = false
+    let receiving = Task {
+      await session.receive(.media(try media(.video, at: 6), generation: generation))
+    }
+    inputAssertTrue(await backend.waitForFlush())
+    try await session.selectAudio(trackID: 101, dualMono: .sub)
+    backend.autoComplete = true
+    backend.completeFlush()
+    inputAssertFalse(try await receiving.value)
+    inputAssertEqual(backend.rate, 0)
+    inputAssertEqual(backend.mediaKinds, [])
+    _ = await session.receive(
+      .media(try media(.audio, at: 4, bytes: 1024, audioRevision: 1), generation: generation))
+    await waitUntil { backend.rate == 1 && backend.videoPTS.count == 1 }
+    inputAssertEqual(backend.audioPTS, [CMTime(value: 4, timescale: 1)])
+    inputAssertEqual(backend.currentTime, CMTime(value: 4, timescale: 1))
+    inputAssertEqual(backend.videoPTS, [CMTime(value: 5, timescale: 1)])
+    await session.stop()
+  }
+
   @MainActor func testStopDuringAudioAnchorFlushCannotSupplyStagedMedia() async throws {
     let (session, backend, generation) = try await setup()
     _ = await session.receive(.media(try media(.video, at: 5), generation: generation))

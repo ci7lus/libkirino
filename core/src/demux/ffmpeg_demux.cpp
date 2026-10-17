@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "demux/demux_internal.hpp"
+#include <algorithm>
+#include <climits>
+#include <new>
+
+namespace {
+KirinoCodec codec_id(AVCodecID codec) {
+  switch (codec) {
+  case AV_CODEC_ID_MPEG2VIDEO:
+    return KIRINO_CODEC_MPEG2VIDEO;
+  case AV_CODEC_ID_H264:
+    return KIRINO_CODEC_H264;
+  case AV_CODEC_ID_AAC:
+    return KIRINO_CODEC_AAC;
+  case AV_CODEC_ID_ARIB_CAPTION:
+    return KIRINO_CODEC_ARIB_CAPTION;
+  default:
+    return KIRINO_CODEC_UNKNOWN;
+  }
+}
+
+KirinoMediaKind kind(AVCodecID codec) {
+  switch (codec_id(codec)) {
+  case KIRINO_CODEC_MPEG2VIDEO:
+  case KIRINO_CODEC_H264:
+    return KIRINO_MEDIA_VIDEO;
+  case KIRINO_CODEC_AAC:
+    return KIRINO_MEDIA_AUDIO;
+  case KIRINO_CODEC_ARIB_CAPTION:
+    return KIRINO_MEDIA_CAPTION;
+  default:
+    return KIRINO_MEDIA_UNKNOWN;
+  }
+}
+
+bool playable(const AVFormatContext *format, const AVProgram *program) {
+  for (unsigned i = 0; i < program->nb_stream_indexes; ++i) {
+    auto *parameters = format->streams[program->stream_index[i]]->codecpar;
+    auto type = kind(parameters->codec_id);
+    if ((type == KIRINO_MEDIA_VIDEO || type == KIRINO_MEDIA_AUDIO) &&
+        avcodec_find_decoder(parameters->codec_id))
+      return true;
+  }
+  return false;
+}
+
+KirinoTime time_value(int64_t value, AVRational base, uint64_t epoch) {
+  if (value == AV_NOPTS_VALUE || base.num <= 0 || base.den <= 0)
+    return {0, 0, epoch, false};
+  return {av_rescale_q(value, base, AVRational{1, base.den}), base.den, epoch, true};
+}
+
+struct Operation {
+  kirino::SourceIO &io;
+
+  Operation(kirino::SourceIO &source, uint64_t bytes, uint32_t milliseconds) : io(source) {
+    io.begin(bytes, milliseconds);
+  }
+
+  ~Operation() { io.end(); }
+};
+} // namespace
+
+KirinoDemux::KirinoDemux(const KirinoSource &source, const KirinoDemuxConfig *requested)
+    : io(source), config(requested ? *requested : KirinoDemuxConfig{}) {
+  if (!config.max_prepare_bytes)
+    config.max_prepare_bytes = 16 * 1024 * 1024;
+  if (!config.max_recovery_bytes)
+    config.max_recovery_bytes = 8 * 1024 * 1024;
+  if (!config.max_prepare_milliseconds)
+    config.max_prepare_milliseconds = 5000;
+  if (!config.max_recovery_milliseconds)
+    config.max_recovery_milliseconds = 5000;
+}
+
+KirinoDemux::~KirinoDemux() {
+  avformat_close_input(&format);
+  if (avio) {
+    av_freep(&avio->buffer);
+    avio_context_free(&avio);
+  }
+}
+
+KirinoStatus KirinoDemux::error(int result) const noexcept {
+  if (result == AVERROR(ENOMEM))
+    return KIRINO_NO_MEMORY;
+  auto state = io.status();
+  if (state != KIRINO_OK && state != KIRINO_END)
+    return state;
+  if (result == AVERROR_EOF)
+    return KIRINO_END;
+  if (result == AVERROR(EAGAIN))
+    return KIRINO_AGAIN;
+  if (result == AVERROR(ENOSYS))
+    return KIRINO_UNSUPPORTED;
+  if (result == AVERROR_INVALIDDATA)
+    return KIRINO_INVALID_DATA;
+  return KIRINO_IO_ERROR;
+}
+
+AVProgram *KirinoDemux::selected() const noexcept {
+  for (unsigned i = 0; i < format->nb_programs; ++i)
+    if (format->programs[i]->program_num == selected_service)
+      return format->programs[i];
+  return nullptr;
+}
+
+KirinoStatus KirinoDemux::initialize() {
+  Operation operation(io, config.max_prepare_bytes, config.max_prepare_milliseconds);
+  auto *buffer = static_cast<unsigned char *>(av_malloc(32768));
+  if (!buffer)
+    return KIRINO_NO_MEMORY;
+  avio = avio_alloc_context(
+      buffer, 32768, 0, &io,
+      [](void *c, uint8_t *b, int n) { return static_cast<kirino::SourceIO *>(c)->read(b, n); },
+      nullptr,
+      [](void *c, int64_t n, int whence) {
+        return static_cast<kirino::SourceIO *>(c)->seek(n, whence);
+      });
+  if (!avio) {
+    av_free(buffer);
+    return KIRINO_NO_MEMORY;
+  }
+  avio->seekable = io.info().seekable ? AVIO_SEEKABLE_NORMAL : 0;
+  format = avformat_alloc_context();
+  if (!format)
+    return KIRINO_NO_MEMORY;
+  format->pb = avio;
+  format->flags |= AVFMT_FLAG_CUSTOM_IO;
+  format->interrupt_callback = {
+      [](void *c) { return static_cast<kirino::SourceIO *>(c)->interrupted() ? 1 : 0; }, &io};
+  format->probesize = static_cast<int64_t>(std::min<uint64_t>(config.max_prepare_bytes, INT64_MAX));
+  format->max_analyze_duration = static_cast<int64_t>(config.max_prepare_milliseconds) * 1000;
+  auto result = avformat_open_input(&format, nullptr, av_find_input_format("mpegts"), nullptr);
+  if (result < 0)
+    return io.status() == KIRINO_END ? KIRINO_END : error(result);
+  result = avformat_find_stream_info(format, nullptr);
+  if (io.interrupted())
+    return io.status();
+  for (unsigned i = 0; i < format->nb_programs; ++i) {
+    auto *program = format->programs[i];
+    if ((!config.service_id || program->program_num == config.service_id) &&
+        playable(format, program)) {
+      selected_service = static_cast<uint16_t>(program->program_num);
+      return KIRINO_OK;
+    }
+  }
+  if (result < 0)
+    return error(result);
+  return KIRINO_UNSUPPORTED;
+}
+
+KirinoStatus KirinoDemux::next(KirinoPacket **output) {
+  if (io.interrupted())
+    return io.status();
+  if (pending) {
+    *output = pending.release();
+    return KIRINO_OK;
+  }
+  Operation operation(io, config.max_recovery_bytes, config.max_recovery_milliseconds);
+  auto packet = std::make_unique<KirinoPacket>();
+  packet->native = av_packet_alloc();
+  if (!packet->native)
+    return KIRINO_NO_MEMORY;
+  uint64_t skipped = 0;
+  for (;;) {
+    auto rc = av_read_frame(format, packet->native);
+    if (rc < 0)
+      return error(rc);
+    if (io.interrupted())
+      return io.status();
+    auto *program = selected();
+    bool belongs =
+        program && program->nb_stream_indexes > 0 &&
+        std::find(program->stream_index, program->stream_index + program->nb_stream_indexes,
+                  static_cast<unsigned>(packet->native->stream_index)) !=
+            program->stream_index + program->nb_stream_indexes;
+    auto *stream = format->streams[packet->native->stream_index];
+    if (belongs && codec_id(stream->codecpar->codec_id) != KIRINO_CODEC_UNKNOWN) {
+      auto *native = packet->native;
+      packet->view = {selected_service,
+                      stream->id,
+                      codec_id(stream->codecpar->codec_id),
+                      time_value(native->pts, stream->time_base, epoch),
+                      time_value(native->dts, stream->time_base, epoch),
+                      time_value(native->duration > 0 ? native->duration : AV_NOPTS_VALUE,
+                                 stream->time_base, epoch),
+                      epoch,
+                      (native->flags & AV_PKT_FLAG_CORRUPT) != 0,
+                      native->data,
+                      static_cast<size_t>(native->size),
+                      native->pos};
+      *output = packet.release();
+      return KIRINO_OK;
+    }
+    skipped += static_cast<uint64_t>(std::max(packet->native->size, 1));
+    av_packet_unref(packet->native);
+    if (skipped >= config.max_recovery_bytes) {
+      io.set_status(KIRINO_LIMIT);
+      return KIRINO_LIMIT;
+    }
+  }
+}
+
+std::unique_ptr<KirinoCatalog> KirinoDemux::catalog() const {
+  auto result = std::make_unique<KirinoCatalog>();
+  for (unsigned i = 0; i < format->nb_programs; ++i) {
+    auto *program = format->programs[i];
+    result->services.push_back(
+        {static_cast<uint16_t>(program->program_num), program->program_num == selected_service});
+    for (unsigned n = 0; n < program->nb_stream_indexes; ++n) {
+      auto *stream = format->streams[program->stream_index[n]];
+      auto *parameters = stream->codecpar;
+      if (parameters->extradata_size > 0)
+        result->configs.emplace_back(parameters->extradata,
+                                     parameters->extradata + parameters->extradata_size);
+      else
+        result->configs.emplace_back();
+      auto &data = result->configs.back();
+      result->tracks.push_back({static_cast<uint16_t>(program->program_num), stream->id,
+                                codec_id(parameters->codec_id), kind(parameters->codec_id),
+                                stream->time_base.num, stream->time_base.den,
+                                data.empty() ? nullptr : data.data(), data.size()});
+    }
+  }
+  result->view = {result->services.data(), result->services.size(), result->tracks.data(),
+                  result->tracks.size(),   selected_service,        epoch};
+  return result;
+}
+
+KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
+  if (io.interrupted())
+    return io.status();
+  if (!io.info().seekable)
+    return KIRINO_UNSUPPORTED;
+  if (!requested.valid || requested.timescale <= 0 || requested.value < 0)
+    return KIRINO_INVALID_DATA;
+  Operation operation(io, config.max_recovery_bytes, config.max_recovery_milliseconds);
+  auto target = av_rescale_q(requested.value, AVRational{1, requested.timescale}, AV_TIME_BASE_Q);
+  auto rc = avformat_seek_file(format, -1, INT64_MIN, target, target, AVSEEK_FLAG_BACKWARD);
+  if (rc < 0)
+    return error(rc);
+  avformat_flush(format);
+  io.seek_completed();
+  ++epoch;
+  pending.reset();
+  KirinoPacket *first = nullptr;
+  auto status = next(&first);
+  if (status != KIRINO_OK)
+    return status;
+  pending.reset(first);
+  *actual = first->view.pts.valid ? first->view.pts : first->view.dts;
+  return KIRINO_OK;
+}

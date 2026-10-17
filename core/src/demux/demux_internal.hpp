@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include "io/source_internal.hpp"
+#include "kirino/demux.h"
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+}
+#include <atomic>
+#include <memory>
+#include <vector>
+
+struct KirinoPacket {
+  std::atomic<unsigned> references{1};
+  AVPacket *native = nullptr;
+  KirinoPacketView view{};
+
+  ~KirinoPacket() { av_packet_free(&native); }
+};
+
+struct KirinoCatalog {
+  std::atomic<unsigned> references{1};
+  KirinoCatalogView view{};
+  std::vector<KirinoServiceView> services;
+  std::vector<KirinoTrackView> tracks;
+  std::vector<std::vector<uint8_t>> configs;
+};
+
+struct KirinoDemux {
+  kirino::SourceIO io;
+  KirinoDemuxConfig config;
+  AVFormatContext *format = nullptr;
+  AVIOContext *avio = nullptr;
+  uint16_t selected_service = 0;
+  uint64_t epoch = 0;
+  std::unique_ptr<KirinoPacket> pending;
+  explicit KirinoDemux(const KirinoSource &, const KirinoDemuxConfig *);
+  ~KirinoDemux();
+  KirinoStatus initialize();
+  KirinoStatus next(KirinoPacket **);
+  KirinoStatus seek(KirinoTime, KirinoTime *);
+  std::unique_ptr<KirinoCatalog> catalog() const;
+  KirinoStatus error(int) const noexcept;
+
+private:
+  AVProgram *selected() const noexcept;
+};

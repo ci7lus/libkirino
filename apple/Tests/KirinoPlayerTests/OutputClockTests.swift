@@ -57,13 +57,35 @@ import XCTest
     XCTAssertEqual(output.enqueueAudio(audio, epoch: 0), .backpressure)
     XCTAssertEqual(output.enqueueVideo(video, epoch: 0), .backpressure)
   }
+  func testRealAppleRendererBypassesPitchCorrectionAtUnityRate() {
+    let driver = AppleRendererBackend()
+    XCTAssertEqual(driver.audio.audioTimePitchAlgorithm, .varispeed)
+    let transitions: [(rate: Double, algorithm: AVAudioTimePitchAlgorithm)] = [
+      (1, .varispeed),
+      (1, .varispeed),
+      (0, .varispeed),
+      (0.5, .spectral),
+      (0, .spectral),
+      (1.5, .spectral),
+      (2, .spectral),
+      (1, .varispeed),
+      (1, .varispeed),
+      (0, .varispeed),
+    ]
+    for transition in transitions {
+      driver.setRate(transition.rate, at: .invalid)
+      XCTAssertEqual(
+        driver.audio.audioTimePitchAlgorithm, transition.algorithm,
+        "pitch algorithm after setting rate to \(transition.rate)")
+    }
+  }
   func testRealAppleClockPausesAndReanchors() async throws {
     let driver = AppleRendererBackend()
     let output = AppleOutput(backend: driver)
     output.setVolume(0, muted: true)
     await output.flush(at: .zero, epoch: 0)
     XCTAssertEqual(driver.synchronizer.renderers.count, 2)
-    XCTAssertEqual(driver.audio.audioTimePitchAlgorithm, .spectral)
+    XCTAssertEqual(driver.audio.audioTimePitchAlgorithm, .varispeed)
     XCTAssertEqual(
       output.enqueueAudio(try SyntheticSamples.audio(frames: 96000), epoch: 0), .accepted)
     XCTAssertEqual(output.enqueueVideo(try SyntheticSamples.video(), epoch: 0), .accepted)

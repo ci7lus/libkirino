@@ -10,6 +10,7 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   private var cancelled = false
   private(set) var startedGeneration: UInt64 = 0
   var onStart: (@Sendable () -> Void)?
+  var onMediaAccepted: (@Sendable () -> Void)?
   private let firstMedia: OwnedMedia?
   private let onJoin: (@Sendable () async -> Void)?
 
@@ -36,7 +37,7 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
         _ = events.send(.failed(.unavailableService, generation: generation))
       } else {
         if events.send(.catalog(catalog, generation: generation)), let firstMedia {
-          _ = events.send(.media(firstMedia, generation: generation))
+          if events.send(.media(firstMedia, generation: generation)) { onMediaAccepted?() }
         }
       }
     }

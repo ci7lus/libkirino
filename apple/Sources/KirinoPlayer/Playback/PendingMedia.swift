@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreMedia
+
+struct PendingMedia {
+  private var samples: [OwnedMedia] = []
+  private(set) var bytes = 0
+  let maxFrames: Int
+  let maxBytes: Int
+
+  init(limits: PlaybackLimits) {
+    maxFrames = limits.maxPendingMedia - 1
+    maxBytes = limits.maxPendingBytes - limits.maxMediaBytes
+  }
+
+  var isEmpty: Bool { samples.isEmpty }
+  var count: Int { samples.count }
+  func first(_ kind: PlaybackTrack.Kind) -> OwnedMedia? { samples.first { $0.kind == kind } }
+  var firstPTS: CMTime? {
+    samples.map { CMSampleBufferGetPresentationTimeStamp($0.sample) }.filter(\.isNumeric).min {
+      CMTimeCompare($0, $1) < 0
+    }
+  }
+  func canAppend(_ media: OwnedMedia) -> Bool {
+    samples.count < maxFrames && media.bytes <= maxBytes - bytes
+  }
+  mutating func append(_ media: OwnedMedia) {
+    precondition(canAppend(media))
+    samples.append(media)
+    bytes += media.bytes
+  }
+  func contains(_ media: OwnedMedia) -> Bool { samples.contains { $0 === media } }
+  @discardableResult mutating func remove(_ media: OwnedMedia) -> Bool {
+    guard let index = samples.firstIndex(where: { $0 === media }) else { return false }
+    bytes -= samples.remove(at: index).bytes
+    return true
+  }
+  mutating func removeAudio() {
+    samples.removeAll {
+      guard $0.kind == .audio else { return false }
+      bytes -= $0.bytes
+      return true
+    }
+  }
+  mutating func clear() {
+    samples.removeAll()
+    bytes = 0
+  }
+}

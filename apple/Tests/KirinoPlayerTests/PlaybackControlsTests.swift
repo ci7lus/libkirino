@@ -89,6 +89,11 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
         OwnedMedia(
           sample: try SyntheticSamples.video(at: pts), kind: .video, trackID: 100, nativeEpoch: 0,
           formatID: 1, bytes: 12288), generation: generation))
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: try SyntheticSamples.audio(at: pts), kind: .audio, trackID: 101, nativeEpoch: 0,
+          formatID: 1, bytes: 19200), generation: generation))
     try await session.play()
     await session.pause()
     try await session.selectAudio(trackID: 101, dualMono: .sub)
@@ -102,13 +107,13 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
           sample: sample, kind: .audio, trackID: 101, nativeEpoch: 0, formatID: 1, bytes: 1024),
         generation: generation))
     try await session.play()
-    inputAssertEqual(backend.audioPTS.count, 0)
+    inputAssertEqual(backend.audioPTS, [pts])
     _ = await session.receive(
       .media(
         OwnedMedia(
           sample: sample, kind: .audio, trackID: 101, nativeEpoch: 0, formatID: 1, bytes: 1024,
           audioRevision: 1), generation: generation))
-    inputAssertEqual(backend.audioPTS.count, 1)
+    inputAssertEqual(backend.audioPTS, [pts, CMTime(value: 11, timescale: 1)])
     do {
       try await session.selectAudio(trackID: 100, dualMono: .main)
       XCTFail("video selected as audio")

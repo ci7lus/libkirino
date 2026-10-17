@@ -72,7 +72,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     let backend = FakeOutput()
     backend.autoComplete = true
     let output = AppleOutput(backend: backend)
-    let worker = FakeMediaWorker()
+    let worker = FakeMediaWorker(kinds: [.video])
     let session = PlaybackSession(output: output, workerFactory: { worker })
     _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
     let generation = await session.generation
@@ -97,7 +97,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
   @MainActor func testConcurrentPumpDoesNotEnqueuePendingSampleTwice() async throws {
     let backend = FakeOutput()
     backend.autoComplete = true
-    let worker = FakeMediaWorker()
+    let worker = FakeMediaWorker(kinds: [.video])
     let session = PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker })
     _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
     let generation = await session.generation
@@ -219,8 +219,10 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     let backend = FakeOutput()
     backend.autoComplete = true
     backend.videoResult = .backpressure
-    let worker = FakeMediaWorker()
-    let session = PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker })
+    let worker = FakeMediaWorker(kinds: [.video])
+    let limits = PlaybackLimits(maxMediaBytes: 16384, maxPendingBytes: 32768)
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend), limits: limits, workerFactory: { worker })
     _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
     let generation = await session.generation
     func event(_ seconds: Int64) throws -> WorkerEvent {

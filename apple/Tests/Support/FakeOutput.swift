@@ -20,6 +20,8 @@ import CoreMedia
   private(set) var isFlushing = false
   private(set) var videoPTS: [CMTime] = []
   private(set) var audioPTS: [CMTime] = []
+  private(set) var mediaKinds: [PlaybackTrack.Kind] = []
+  var audioResult = EnqueueResult.accepted
   var videoResult = EnqueueResult.accepted
   func setRate(_ rate: Double, at time: CMTime) {
     self.rate = rate
@@ -27,12 +29,18 @@ import CoreMedia
     onRate?(rate)
   }
   func enqueueVideo(_ sample: CMSampleBuffer) -> EnqueueResult {
-    if videoResult == .accepted { videoPTS.append(CMSampleBufferGetPresentationTimeStamp(sample)) }
+    if videoResult == .accepted {
+      videoPTS.append(CMSampleBufferGetPresentationTimeStamp(sample))
+      mediaKinds.append(.video)
+    }
     return videoResult
   }
   func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult {
-    audioPTS.append(CMSampleBufferGetPresentationTimeStamp(sample))
-    return .accepted
+    if audioResult == .accepted {
+      audioPTS.append(CMSampleBufferGetPresentationTimeStamp(sample))
+      mediaKinds.append(.audio)
+    }
+    return audioResult
   }
   func setVolume(_ volume: Float, muted: Bool) {
     savedVolume = volume

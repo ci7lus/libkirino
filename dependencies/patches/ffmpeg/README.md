@@ -1,6 +1,6 @@
 # FFmpegパッチ
 
-対象はFFmpeg 8.0.1です。libkirinoはパッチを適用したFFmpegを共有ライブラリとしてビルドします。YADIFのVideoToolbox実装とMetalシェーダーはFFmpegに含まれます。ライセンスはLGPL-2.1-or-laterです。対象ファイルの著作権表示とライセンス告知を保持します。[ライセンス本文](COPYING.LGPLv2.1)
+対象はFFmpeg 9.0.2です。libkirinoはパッチを適用したFFmpegを共有ライブラリとしてビルドします。YADIFのVideoToolbox実装とMetalシェーダーはFFmpegに含まれます。ライセンスはLGPL-2.1-or-laterです。[ライセンス本文](COPYING.LGPLv2.1)
 
 | パッチ（適用順） | 対象と動作 |
 | --- | --- |

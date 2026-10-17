@@ -97,15 +97,20 @@ def build(args):
     if args.command == 'rebuild' and (prefix == default or default in prefix.parents):
         raise ValueError('rebuild requires a separate prefix, outside the default prefix')
     compiler = output('xcrun', '--sdk', sdk, '--find', 'clang')
-    metal = output('xcrun', '--sdk', 'macosx', '--find', 'metal')
+    strip = output('xcrun', '--sdk', sdk, '--find', 'strip')
     metallib = output('xcrun', '--sdk', 'macosx', '--find', 'metallib')
+    # SDK lookup can cache Xcode's placeholder compiler while the linker already
+    # resolves to the installed Metal toolchain. Use and probe that same pair.
+    metal = str(Path(metallib).with_name('metal'))
+    subprocess.run([metal, '-v'], check=True, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.PIPE)
     metal_target = {'macos-arm64': 'air64-apple-macosx15.4',
                     'ios-arm64': 'air64-apple-ios18.4',
                     'ios-simulator-arm64': 'air64-apple-ios18.4-simulator'}[args.destination]
     identity = {'schema': 1, 'destination': args.destination, 'target': target,
                 'minimum_os': minimum, 'lock': lock, 'sdk': sdkpath,
                 'sdk_version': output('xcrun', '--sdk', sdk, '--show-sdk-version'),
-                'compiler': output(compiler, '--version'),
+                'compiler': output(compiler, '--version'), 'strip': strip,
                 'metal': metal, 'metallib': metallib, 'metal_target': metal_target,
                 'cmake': cmake_version, 'builder': digest(Path(__file__))}
     sources = {}
@@ -149,7 +154,7 @@ def build(args):
         dep = lock['dependencies']['ffmpeg']
         cmd = [sources['ffmpeg'] / 'configure', *dep['configure'], f'--prefix={stage}',
                '--arch=aarch64', '--target-os=darwin', '--enable-cross-compile',
-               f'--cc={compiler}', f'--sysroot={sdkpath}',
+               f'--cc={compiler}', f'--strip={strip}', f'--sysroot={sdkpath}',
                f'--metalcc={metal} -target {metal_target}', f'--metallib={metallib}',
                f'--extra-cflags={flags}', f'--extra-ldflags={flags}']
         run(cmd, ff, log, env)

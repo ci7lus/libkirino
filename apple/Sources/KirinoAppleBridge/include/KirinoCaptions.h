@@ -1,0 +1,26 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#ifndef KIRINO_APPLE_CAPTIONS_H
+#define KIRINO_APPLE_CAPTIONS_H
+#include <kirino/caption.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct KirinoAppleCaptions KirinoAppleCaptions;
+
+typedef struct {
+  uint64_t fed, rejected;
+  KirinoStatus last_status;
+} KirinoAppleCaptionStats;
+
+/* Feed and render serialize this independently retained C5 track. */
+KirinoStatus kirino_apple_captions_create(uint64_t epoch, KirinoAppleCaptions **);
+KirinoStatus kirino_apple_captions_feed(KirinoAppleCaptions *, const KirinoPacket *);
+KirinoStatus kirino_apple_captions_render(KirinoAppleCaptions *, KirinoTime, int32_t width,
+                                          int32_t height, KirinoCaptionImage **);
+KirinoAppleCaptionStats kirino_apple_captions_stats(KirinoAppleCaptions *);
+void kirino_apple_captions_retain(KirinoAppleCaptions *);
+void kirino_apple_captions_release(KirinoAppleCaptions *);
+#ifdef __cplusplus
+}
+#endif
+#endif

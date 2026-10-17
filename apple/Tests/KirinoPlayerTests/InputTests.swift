@@ -37,10 +37,22 @@ final class InputTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(result.0.physical_offset, 0)
     inputAssertEqual(result.1, Array(bytes.prefix(20)))
     inputAssertEqual(source.seek!(source.context, -3, KIRINO_SEEK_END).actual_offset, 510)
-    inputAssertEqual(await InputTestDriver.read(owner!), .bytes(bytes.suffix(3), offset: 510))
-    inputAssertEqual(await InputTestDriver.read(owner!), .end)
+    var tail = [UInt8](repeating: 0, count: 20)
+    let tailResult = tail.withUnsafeMutableBufferPointer {
+      source.read!(source.context, $0.baseAddress, $0.count)
+    }
+    inputAssertEqual(tailResult.status, KIRINO_OK)
+    inputAssertEqual(tailResult.count, 3)
+    inputAssertEqual(Array(tail.prefix(3)), Array(bytes.suffix(3)))
+    let end = tail.withUnsafeMutableBufferPointer {
+      source.read!(source.context, $0.baseAddress, $0.count)
+    }
+    inputAssertEqual(end.status, KIRINO_END)
     source.cancel!(source.context)
-    inputAssertEqual(await InputTestDriver.read(owner!), .failure(.cancelled))
+    let cancelled = tail.withUnsafeMutableBufferPointer {
+      source.read!(source.context, $0.baseAddress, $0.count)
+    }
+    inputAssertEqual(cancelled.status, KIRINO_CANCELLED)
     source.release!(source.context)
     XCTAssertNil(owner)
     owner = nil

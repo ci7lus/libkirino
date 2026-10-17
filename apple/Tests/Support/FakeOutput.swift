@@ -6,8 +6,14 @@ import CoreMedia
 @MainActor final class FakeOutput: OutputBackend {
   var currentTime = CMTime.zero
   var rate: Double = 0
+  private(set) var savedVolume: Float = 1
+  private(set) var muted = false
+  var outputVolume: Float { muted ? 0 : savedVolume }
+  private(set) var audioFlushCount = 0
+  func flushAudio() { audioFlushCount += 1 }
   var onEvent: (@MainActor (OutputEvent) -> Void)?
   var autoComplete = false
+  var flushSucceeds = true
   private var completion: CheckedContinuation<Bool, Never>?
   private var started: ((Bool) -> Void)?
   private(set) var isFlushing = false
@@ -26,7 +32,10 @@ import CoreMedia
     audioPTS.append(CMSampleBufferGetPresentationTimeStamp(sample))
     return .accepted
   }
-  func setVolume(_ volume: Float, muted: Bool) {}
+  func setVolume(_ volume: Float, muted: Bool) {
+    savedVolume = volume
+    self.muted = muted
+  }
   func flush(at time: CMTime) async -> Bool {
     isFlushing = true
     let notify = started
@@ -35,7 +44,7 @@ import CoreMedia
     if autoComplete {
       isFlushing = false
       currentTime = time
-      return true
+      return flushSucceeds
     }
     let success = await withCheckedContinuation { completion = $0 }
     isFlushing = false

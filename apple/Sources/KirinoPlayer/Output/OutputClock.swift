@@ -4,7 +4,7 @@ import CoreMedia
 @MainActor protocol OutputClock: AnyObject {
   var currentTime: CMTime { get }
   func setRate(_ rate: Double, at: CMTime)
-  func flush(at: CMTime, epoch: UInt64) async
+  @discardableResult func flush(at: CMTime, epoch: UInt64) async -> Bool
 }
 @MainActor protocol OutputBackend: AnyObject {
   var currentTime: CMTime { get }
@@ -14,4 +14,5 @@ import CoreMedia
   func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult
   func setVolume(_ volume: Float, muted: Bool)
   func flush(at: CMTime) async -> Bool
+  func flushAudio()
 }

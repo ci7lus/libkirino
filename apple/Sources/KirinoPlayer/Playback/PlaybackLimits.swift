@@ -11,16 +11,22 @@ struct PlaybackLimits: Sendable {
   let maxKDFrames = 8
   let maxKDBytes = 128 * 1024 * 1024
   let monitorMilliseconds = 10
+  let maxRetainedOutputFrames: Int
+  let maxRetainedOutputBytes: Int
   let seekPrerollMilliseconds: UInt32 = 2000
   init(
     maxMediaBytes: Int = 32 * 1024 * 1024, maxPendingBytes: Int = 64 * 1024 * 1024,
     maxPrepareMilliseconds: UInt32 = 5000, maxRecoveryMilliseconds: UInt32 = 5000,
-    maxRecoveryBytes: UInt64 = 8 * 1024 * 1024
+    maxRecoveryBytes: UInt64 = 8 * 1024 * 1024,
+    maxRetainedOutputFrames: Int = 256, maxRetainedOutputBytes: Int = 64 * 1024 * 1024
   ) {
     precondition(
       maxMediaBytes > 0 && maxPendingBytes >= maxMediaBytes && maxMediaBytes <= Int.max / 2)
     self.maxMediaBytes = maxMediaBytes
     self.maxPendingBytes = maxPendingBytes
+    precondition(maxRetainedOutputFrames > 0 && maxRetainedOutputBytes >= maxMediaBytes)
+    self.maxRetainedOutputFrames = maxRetainedOutputFrames
+    self.maxRetainedOutputBytes = maxRetainedOutputBytes
     precondition(maxPrepareMilliseconds > 0 && maxRecoveryMilliseconds > 0)
     self.maxPrepareMilliseconds = maxPrepareMilliseconds
     self.maxRecoveryMilliseconds = maxRecoveryMilliseconds

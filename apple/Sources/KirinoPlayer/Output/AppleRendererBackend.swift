@@ -100,6 +100,7 @@ private final class NotificationTokens: @unchecked Sendable {
     audio.volume = volume
     audio.isMuted = muted
   }
+  func flushAudio() { audio.flush() }
   func flush(at time: CMTime) async -> Bool {
     audio.flush()
     let gate = FlushCompletion()

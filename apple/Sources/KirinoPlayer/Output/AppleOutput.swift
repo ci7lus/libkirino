@@ -10,6 +10,7 @@ import CoreMedia
   private var blocked = false
   private var failed = false
   private var revision: UInt64 = 0
+  private var audioSelectionRevision: UInt64 = 0
   private var physicalFlush: Task<Bool, Never>?
   var currentTime: CMTime { backend.currentTime }
 
@@ -27,28 +28,29 @@ import CoreMedia
     guard !failed, rate == 0 || !blocked else { return }
     backend.setRate(rate, at: time)
   }
-  func flush(at time: CMTime, epoch: UInt64) async {
+  @discardableResult func flush(at time: CMTime, epoch: UInt64) async -> Bool {
     precondition(time.isNumeric)
     revision &+= 1
     let request = revision
     blocked = true
     backend.setRate(0, at: .invalid)
     if let previous = physicalFlush { _ = await previous.value }
-    guard request == revision else { return }
+    guard request == revision else { return false }
     let task = Task { @MainActor [backend] in await backend.flush(at: time) }
     physicalFlush = task
     let success = await task.value
-    guard request == revision else { return }
+    guard request == revision else { return false }
     physicalFlush = nil
     guard success else {
       failed = true
       continuation.yield(.failed(code: -1))
-      return
+      return false
     }
     audioEpoch = epoch
     videoEpoch = epoch
     failed = false
     blocked = false
+    return true
   }
   func enqueueVideo(_ sample: CMSampleBuffer, epoch: UInt64) -> EnqueueResult {
     guard !failed else { return .failed }
@@ -56,11 +58,17 @@ import CoreMedia
     guard epoch == videoEpoch else { return .stale }
     return backend.enqueueVideo(sample)
   }
-  func enqueueAudio(_ sample: CMSampleBuffer, epoch: UInt64) -> EnqueueResult {
+  func enqueueAudio(_ sample: CMSampleBuffer, epoch: UInt64, revision: UInt64 = 0) -> EnqueueResult
+  {
     guard !failed else { return .failed }
     guard !blocked else { return .backpressure }
     guard epoch == audioEpoch else { return .stale }
+    guard revision == audioSelectionRevision else { return .stale }
     return backend.enqueueAudio(sample)
+  }
+  func flushAudio(revision: UInt64) {
+    audioSelectionRevision = revision
+    backend.flushAudio()
   }
   func setVolume(_ volume: Float, muted: Bool) {
     precondition(volume.isFinite && (0...1).contains(volume))

@@ -5,6 +5,9 @@ import Foundation
 public enum PlaybackState: Sendable, Equatable {
   case idle, preparing, ready, playing, paused, buffering, ended, failed
 }
+public enum DualMonoSelection: Sendable, Equatable {
+  case `default`, main, sub
+}
 public struct PlaybackTime: Sendable, Equatable {
   public let value: Int64
   public let timescale: Int32
@@ -63,9 +66,10 @@ final class OwnedMedia: @unchecked Sendable {
   let nativeEpoch: UInt64
   let formatID: UInt64
   let bytes: Int
+  let audioRevision: UInt64
   init(
     sample: CMSampleBuffer, kind: PlaybackTrack.Kind, trackID: Int32, nativeEpoch: UInt64,
-    formatID: UInt64, bytes: Int
+    formatID: UInt64, bytes: Int, audioRevision: UInt64 = 0
   ) {
     self.sample = sample
     self.kind = kind
@@ -73,10 +77,18 @@ final class OwnedMedia: @unchecked Sendable {
     self.nativeEpoch = nativeEpoch
     self.formatID = formatID
     self.bytes = bytes
+    self.audioRevision = audioRevision
   }
 }
 
+struct AudioSelectionCommand: Sendable, Equatable {
+  let trackID: Int32
+  let dualMono: DualMonoSelection
+  let revision: UInt64
+}
+
 enum WorkerEvent: Sendable {
+  case captions(CaptionTimeline, generation: UInt64)
   case catalog(PlaybackCatalog, generation: UInt64)
   case media(OwnedMedia, generation: UInt64)
   case diagnostic(PlaybackDiagnostic, generation: UInt64)
@@ -84,7 +96,8 @@ enum WorkerEvent: Sendable {
   case ended(generation: UInt64)
   var generation: UInt64 {
     switch self {
-    case .catalog(_, let generation), .media(_, let generation), .diagnostic(_, let generation),
+    case .captions(_, let generation), .catalog(_, let generation), .media(_, let generation),
+      .diagnostic(_, let generation),
       .failed(_, let generation), .ended(let generation):
       generation
     }

@@ -24,6 +24,7 @@ struct KirinoAppleMedia {
 struct DecoderSlot {
   Owned<KirinoDecoder, kirino_decoder_destroy> decoder{nullptr, kirino_decoder_destroy};
   int32_t id;
+  KirinoMediaKind kind;
   bool drain_sent = false, ended = false;
 };
 
@@ -101,6 +102,10 @@ struct KirinoAppleWorker {
   Owned<KirinoDemux, kirino_demux_destroy> demux{nullptr, kirino_demux_destroy};
   Owned<KirinoCatalog, kirino_catalog_release> catalog{nullptr, kirino_catalog_release};
   std::vector<DecoderSlot> decoders;
+  KirinoDecodeConfig decode_config{};
+  Owned<KirinoAppleCaptions, kirino_apple_captions_release> captions{nullptr,
+                                                                     kirino_apple_captions_release};
+  int32_t caption_track = -1;
   Packet pending_packet{nullptr, kirino_packet_release};
   size_t packet_decoder = 0;
   Owned<KDProcessor, kd_destroy> kd{nullptr, kd_destroy};
@@ -265,6 +270,8 @@ struct KirinoAppleWorker {
         Packet packet(raw, kirino_packet_release);
         if (status == KIRINO_OK) {
           const auto &view = *kirino_packet_view(raw);
+          if (view.track_id == caption_track && captions)
+            kirino_apple_captions_feed(captions.get(), raw);
           for (size_t i = 0; i < decoders.size(); ++i)
             if (decoders[i].id == view.track_id) {
               packet_decoder = i;
@@ -375,11 +382,19 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
     auto view = kirino_catalog_view(catalog);
     auto decode_config = config.decode;
     decode_config.epoch = view->epoch;
+    worker->decode_config = decode_config;
     bool video = false, audio = false;
     for (size_t i = 0; i < view->track_count; ++i) {
       const auto &track = view->tracks[i];
       if (track.service_id != view->selected_service_id)
         continue;
+      if (track.kind == KIRINO_MEDIA_CAPTION && !worker->captions) {
+        KirinoAppleCaptions *captions = nullptr;
+        if (kirino_apple_captions_create(view->epoch, &captions) == KIRINO_OK) {
+          worker->captions.reset(captions);
+          worker->caption_track = track.track_id;
+        }
+      }
       bool *selected = track.kind == KIRINO_MEDIA_VIDEO   ? &video
                        : track.kind == KIRINO_MEDIA_AUDIO ? &audio
                                                           : nullptr;
@@ -391,6 +406,7 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
         return status;
       DecoderSlot slot;
       slot.id = track.track_id;
+      slot.kind = track.kind;
       if (config.seek_enabled)
         worker->seek_pending_tracks.push_back(track.track_id);
       slot.decoder.reset(decoder);
@@ -422,6 +438,47 @@ extern "C" KirinoStatus kirino_apple_worker_next(KirinoAppleWorker *worker,
 }
 
 extern "C" void kirino_apple_worker_destroy(KirinoAppleWorker *worker) { delete worker; }
+
+extern "C" KirinoAppleCaptions *kirino_apple_worker_captions(const KirinoAppleWorker *worker) {
+  auto captions = worker ? worker->captions.get() : nullptr;
+  kirino_apple_captions_retain(captions);
+  return captions;
+}
+
+extern "C" KirinoStatus kirino_apple_worker_select_audio(KirinoAppleWorker *worker, int32_t id,
+                                                         KirinoAACSelection mode) {
+  if (!worker || (mode != KIRINO_AAC_DEFAULT && mode != KIRINO_AAC_MAIN && mode != KIRINO_AAC_SUB))
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    const auto &catalog = *kirino_catalog_view(worker->catalog.get());
+    const KirinoTrackView *track = nullptr;
+    for (size_t i = 0; i < catalog.track_count; ++i)
+      if (catalog.tracks[i].track_id == id &&
+          catalog.tracks[i].service_id == catalog.selected_service_id &&
+          catalog.tracks[i].kind == KIRINO_MEDIA_AUDIO)
+        track = &catalog.tracks[i];
+    auto slot = std::find_if(worker->decoders.begin(), worker->decoders.end(),
+                             [](const auto &s) { return s.kind == KIRINO_MEDIA_AUDIO; });
+    if (!track || slot == worker->decoders.end())
+      return KIRINO_INVALID_DATA;
+    auto config = worker->decode_config;
+    config.aac_selection = mode;
+    KirinoDecoder *decoder = nullptr;
+    auto status = kirino_decoder_create(track, &config, &decoder);
+    if (status != KIRINO_OK)
+      return status;
+    if (worker->pending_packet &&
+        kirino_packet_view(worker->pending_packet.get())->track_id == slot->id)
+      worker->pending_packet.reset();
+    for (auto &pending : worker->seek_pending_tracks)
+      if (pending == slot->id)
+        pending = id;
+    slot->decoder.reset(decoder);
+    slot->id = id;
+    slot->drain_sent = slot->ended = false;
+    return KIRINO_OK;
+  });
+}
 
 extern "C" const KirinoAppleMediaView *kirino_apple_media_view(const KirinoAppleMedia *media) {
   return media ? &media->view : nullptr;

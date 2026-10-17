@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #ifndef KIRINO_MEDIA_WORKER_H
 #define KIRINO_MEDIA_WORKER_H
+#include "KirinoCaptions.h"
 #include "KirinoFrameBridge.h"
 #include "KirinoInputBridge.h"
 #ifdef __cplusplus
@@ -31,7 +32,11 @@ typedef struct {
 KirinoStatus kirino_apple_worker_open(const KirinoSource *, const KirinoAppleWorkerConfig *,
                                       KirinoAppleWorker **);
 KirinoCatalog *kirino_apple_worker_catalog(const KirinoAppleWorker *);
+/* Transfers a reference, independent of the worker lifetime. */
+KirinoAppleCaptions *kirino_apple_worker_captions(const KirinoAppleWorker *);
 KirinoStatus kirino_apple_worker_next(KirinoAppleWorker *, KirinoAppleMedia **);
+KirinoStatus kirino_apple_worker_select_audio(KirinoAppleWorker *, int32_t track_id,
+                                              KirinoAACSelection);
 void kirino_apple_worker_destroy(KirinoAppleWorker *);
 const KirinoAppleMediaView *kirino_apple_media_view(const KirinoAppleMedia *);
 CMSampleBufferRef kirino_apple_media_sample(const KirinoAppleMedia *) CF_RETURNS_NOT_RETAINED;

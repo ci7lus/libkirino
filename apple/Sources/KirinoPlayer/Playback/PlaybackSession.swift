@@ -22,7 +22,18 @@ public actor PlaybackSession {
   private(set) var peakPendingBytes = 0
   private(set) var activeWorkers = 0
   private(set) var automaticReconnectCount = 0
+  private(set) var outputEventCount = 0
+  private(set) var captionRenderCount = 0
   private let output: AppleOutput
+  @MainActor public let captionOverlay: CaptionOverlay
+  private var captions: CaptionTimeline?
+  private var captionsVisible = true
+  private var captionRevision: UInt64 = 0
+  private var captionRendering = false
+  private let captionGate = CaptionPresentationGate()
+  private var captionScope: CaptionScope {
+    CaptionScope(generation: generation, revision: captionRevision)
+  }
   private let workerFactory: @Sendable () -> any MediaWorking
   private let limits: PlaybackLimits
   private let recovery: RecoveryPolicy
@@ -34,6 +45,9 @@ public actor PlaybackSession {
   private var operationDeadline: Task<Void, Never>?
   private let wake = PlaybackWake()
   private let intent = PlaybackIntent()
+  private var playbackRate: Double = 1
+  private var audioRevision: UInt64 = 0
+  private var audioSelection: AudioSelectionCommand?
   private var preparing: CheckedContinuation<PlaybackCatalog, Error>?
   private var seeking: Seeking?
   private var source: PlaybackSource?
@@ -46,6 +60,10 @@ public actor PlaybackSession {
   private var terminalFailure: PlaybackFailure?
   private var lastEnd = CMTime.invalid
   private var pumping = false
+  private var history: OutputHistory
+  private var replay: [OwnedMedia] = []
+  private var outputRecovering = false
+  private var outputMonitor: Task<Void, Never>?
   private let eventStream: AsyncStream<PlaybackEvent>
   private let continuation: AsyncStream<PlaybackEvent>.Continuation
 
@@ -53,7 +71,10 @@ public actor PlaybackSession {
     let chosen = PlaybackLimits()
     limits = chosen
     recovery = RecoveryPolicy(limits: chosen)
+    history = OutputHistory(
+      maxFrames: chosen.maxRetainedOutputFrames, maxBytes: chosen.maxRetainedOutputBytes)
     output = await MainActor.run { AppleOutput(backend: AppleRendererBackend()) }
+    captionOverlay = CaptionOverlay()
     workerFactory = { MediaWorker(limits: chosen) }
     let stream = AsyncStream.makeStream(
       of: PlaybackEvent.self, bufferingPolicy: .bufferingNewest(32))
@@ -70,8 +91,11 @@ public actor PlaybackSession {
     workerFactory: @escaping @Sendable () -> any MediaWorking
   ) {
     self.output = output
+    captionOverlay = CaptionOverlay()
     self.limits = limits
     recovery = RecoveryPolicy(limits: limits)
+    history = OutputHistory(
+      maxFrames: limits.maxRetainedOutputFrames, maxBytes: limits.maxRetainedOutputBytes)
     self.workerFactory = workerFactory
     let stream = AsyncStream.makeStream(
       of: PlaybackEvent.self, bufferingPolicy: .bufferingNewest(32))
@@ -84,10 +108,56 @@ public actor PlaybackSession {
     consumer?.cancel()
     timer?.cancel()
     operationDeadline?.cancel()
+    outputMonitor?.cancel()
     wake.signal()
     continuation.finish()
   }
   public func events() -> AsyncStream<PlaybackEvent> { eventStream }
+  public func setRate(_ value: Double) async throws {
+    guard value.isFinite, (0.5...2).contains(value) else { throw PlaybackFailure.invalidValue }
+    guard let catalog else { throw PlaybackFailure.invalidState }
+    guard catalog.finite else { throw PlaybackFailure.unsupported }
+    playbackRate = value
+    refreshIntent()
+    await applyRate()
+  }
+  public func setVolume(_ value: Float) async throws {
+    guard value.isFinite, (0...1).contains(value) else { throw PlaybackFailure.invalidValue }
+    intent.update(volume: value)
+    await applyVolume()
+  }
+  public func setMuted(_ value: Bool) async {
+    intent.update(muted: value)
+    await applyVolume()
+  }
+  public func selectAudio(trackID: Int32, dualMono: DualMonoSelection) async throws {
+    guard let catalog, let run else { throw PlaybackFailure.invalidState }
+    guard catalog.tracks.contains(where: { $0.id == trackID && $0.kind == .audio }) else {
+      throw PlaybackFailure.invalidValue
+    }
+    audioRevision &+= 1
+    let command = AudioSelectionCommand(
+      trackID: trackID, dualMono: dualMono, revision: audioRevision)
+    audioSelection = command
+    if pending?.kind == .audio { pending = nil }
+    history.removeAudio()
+    replay.removeAll { $0.kind == .audio }
+    run.worker.selectAudio(command)
+    await output.flushAudio(revision: audioRevision)
+    wake.signal()
+  }
+  public func setCaptionsVisible(_ value: Bool) async {
+    captionsVisible = value
+    captionRevision &+= 1
+    captionGate.update(captionScope)
+    if value {
+      await refreshCaptions(at: output.currentTime)
+    } else {
+      await clearCaptions()
+    }
+  }
+  var captionDecodeCount: UInt64 { captions?.stats.fed ?? 0 }
+  var peakRetainedOutputBytes: Int { history.peakBytes }
 
   // Each successor joins the entire retirement chain before opening input.
   private func beginOperation(_ state: PlaybackState) -> (UInt64, Task<Void, Never>) {
@@ -108,6 +178,12 @@ public actor PlaybackSession {
     seeking?.completion?.resume(throwing: PlaybackFailure.cancelled)
     seeking = nil
     pending = nil
+    history.clear()
+    replay.removeAll()
+    outputRecovering = false
+    captions = nil
+    captionRevision &+= 1
+    captionGate.update(captionScope)
     anchored = false
     inputEnded = false
     terminalFailure = nil
@@ -137,17 +213,27 @@ public actor PlaybackSession {
   public func prepare(_ source: PlaybackSource, serviceID: UInt16? = nil) async throws
     -> PlaybackCatalog
   {
+    monitorOutput()
     let (token, joined) = beginOperation(.preparing)
     self.source = source
     self.serviceID = serviceID
     sourceEpochFloor = epoch
     catalog = nil
+    audioRevision = 0
+    audioSelection = nil
     resetStatistics()
+    await clearCaptions()
+    guard token == generation else { throw PlaybackFailure.cancelled }
     await applyRate()
     await joined.value
     guard token == generation else { throw PlaybackFailure.cancelled }
-    await output.flush(at: .zero, epoch: epoch)
+    await output.flushAudio(revision: audioRevision)
+    let flushed = await output.flush(at: .zero, epoch: epoch)
     guard token == generation else { throw PlaybackFailure.cancelled }
+    guard flushed else {
+      fail(.failed(code: -1))
+      throw PlaybackFailure.failed(code: -1)
+    }
     return try await withTaskCancellationHandler(
       operation: {
         try await withCheckedThrowingContinuation { completion in
@@ -175,11 +261,17 @@ public actor PlaybackSession {
     let (token, joined) = beginOperation(.preparing)
     seeking = Seeking(requested: requested, resume: resume)
     resetStatistics()
+    await clearCaptions()
+    guard token == generation else { throw PlaybackFailure.cancelled }
     await applyRate()
     await joined.value
     guard token == generation else { throw PlaybackFailure.cancelled }
-    await output.flush(at: .zero, epoch: epoch)
+    let flushed = await output.flush(at: .zero, epoch: epoch)
     guard token == generation else { throw PlaybackFailure.cancelled }
+    guard flushed else {
+      fail(.failed(code: -1))
+      throw PlaybackFailure.failed(code: -1)
+    }
     return try await withTaskCancellationHandler(
       operation: {
         try await withCheckedThrowingContinuation { completion in
@@ -193,6 +285,7 @@ public actor PlaybackSession {
     source: PlaybackSource, serviceID: UInt16?, generation: UInt64, seekTo: PlaybackTime?
   ) {
     let current = workerFactory()
+    if let audioSelection { current.selectAudio(audioSelection) }
     run = Run(worker: current, generation: generation)
     activeGenerations.insert(generation)
     activeWorkers = activeGenerations.count
@@ -264,10 +357,58 @@ public actor PlaybackSession {
     let (token, joined) = beginOperation(.idle)
     source = nil
     catalog = nil
+    await clearCaptions()
+    guard token == generation else { return }
     await applyRate()
     await joined.value
     guard token == generation else { return }
     await output.flush(at: .zero, epoch: epoch)
+  }
+
+  private func monitorOutput() {
+    guard outputMonitor == nil else { return }
+    let output = output
+    outputMonitor = Task { [weak self] in
+      for await event in await output.events {
+        guard let self else { return }
+        await self.receiveOutput(event)
+      }
+    }
+  }
+  private func receiveOutput(_ event: OutputEvent) async {
+    outputEventCount += 1
+    guard state != .idle else { return }
+    if case .failed(let code) = event {
+      fail(.failed(code: Int32(clamping: code)))
+      return
+    }
+    guard state == .playing || state == .paused || state == .buffering else { return }
+    guard anchored || pending != nil else { return }
+    let token = generation
+    let current = await output.currentTime
+    guard token == generation else { return }
+    let position: CMTime
+    if !anchored, let pending {
+      position = CMSampleBufferGetPresentationTimeStamp(pending.sample)
+    } else if case .automaticFlush(let time) = event, let time, time.isNumeric {
+      position = time
+    } else {
+      position = current
+    }
+    epoch &+= 1
+    let resetEpoch = epoch
+    outputRecovering = true
+    refreshIntent()
+    history.trim(at: position)
+    replay = history.samples
+    await applyRate()
+    await output.flush(at: position, epoch: resetEpoch)
+    guard token == generation, resetEpoch == epoch else { return }
+    anchored = true
+    outputRecovering = false
+    refreshIntent()
+    _ = await pump()
+    wake.signal()
   }
 
   private func startTimer() {
@@ -284,6 +425,7 @@ public actor PlaybackSession {
   func receive(_ event: WorkerEvent) async -> Bool {
     guard event.generation == generation else { return true }
     switch event {
+    case .captions(let timeline, _): captions = timeline
     case .catalog(let catalog, _):
       guard state == .preparing else { return true }
       guard catalog.tracks.contains(where: { $0.kind == .audio || $0.kind == .video }) else {
@@ -291,6 +433,7 @@ public actor PlaybackSession {
         return true
       }
       self.catalog = catalog
+      if !catalog.finite { playbackRate = 1 }
       continuation.yield(.catalog(catalog))
       if seeking == nil {
         operationDeadline?.cancel()
@@ -301,6 +444,7 @@ public actor PlaybackSession {
         completion?.resume(returning: catalog)
       }
     case .media(let media, _):
+      if media.kind == .audio && media.audioRevision != audioRevision { return true }
       guard
         state == .ready || state == .playing || state == .paused || state == .buffering
           || seeking != nil
@@ -373,13 +517,20 @@ public actor PlaybackSession {
     guard !pumping else { return true }
     pumping = true
     defer { pumping = false }
-    guard state == .playing else { return true }
+    guard state == .playing, !outputRecovering else { return true }
     let token = generation
-    if let media = pending {
+    let outputEpoch = epoch
+    let currentPosition = await output.currentTime
+    guard token == generation, outputEpoch == epoch else { return true }
+    history.trim(at: currentPosition)
+    let replaying = !replay.isEmpty
+    if let media = replay.first ?? pending {
+      guard replaying || history.canAppend(media) else { return true }
       let pts = CMSampleBufferGetPresentationTimeStamp(media.sample)
       if !anchored {
         await output.flush(at: pts, epoch: epoch)
         guard token == generation, state == .playing else { return false }
+        guard outputEpoch == epoch else { return true }
         anchored = true
         refreshIntent()
       }
@@ -387,11 +538,18 @@ public actor PlaybackSession {
         await
         (media.kind == .video
         ? output.enqueueVideo(media.sample, epoch: epoch)
-        : output.enqueueAudio(media.sample, epoch: epoch))
+        : output.enqueueAudio(media.sample, epoch: epoch, revision: media.audioRevision))
       guard token == generation else { return false }
+      guard outputEpoch == epoch else { return true }
+      if media.kind == .audio && media.audioRevision != audioRevision { return true }
       switch result {
       case .accepted:
-        pending = nil
+        if replaying {
+          replay.removeFirst()
+        } else {
+          pending = nil
+          history.append(media)
+        }
         if media.kind == .video {
           deliveredVideoFrames += 1
         } else {
@@ -410,7 +568,11 @@ public actor PlaybackSession {
     let position = await output.currentTime
     guard token == generation, state == .playing else { return false }
     continuation.yield(.position(PlaybackTime(position, epoch: epoch)))
-    if inputEnded, pending == nil, !lastEnd.isNumeric || CMTimeCompare(position, lastEnd) >= 0 {
+    await refreshCaptions(at: position)
+    guard token == generation else { return false }
+    if inputEnded, pending == nil, replay.isEmpty,
+      !lastEnd.isNumeric || CMTimeCompare(position, lastEnd) >= 0
+    {
       if let failure = terminalFailure {
         fail(failure)
       } else {
@@ -420,13 +582,50 @@ public actor PlaybackSession {
       return false
     }
     if recovery.starved(
-      at: position, suppliedEnd: lastEnd, pendingFrames: pending == nil ? 0 : 1,
+      at: position, suppliedEnd: lastEnd, pendingFrames: pending == nil && replay.isEmpty ? 0 : 1,
       terminal: inputEnded)
     {
       setState(.buffering)
       await applyRate()
     }
     return true
+  }
+
+  private func clearCaptions() async {
+    let scope = captionScope
+    let gate = captionGate
+    let overlay = captionOverlay
+    await MainActor.run {
+      guard gate.accepts(scope) else { return }
+      overlay.clear(generation: scope.generation)
+    }
+  }
+  private func refreshCaptions(at position: CMTime) async {
+    guard let captions, position.isNumeric, !captionRendering else { return }
+    let token = generation
+    let timelineEpoch = epoch
+    let revision = captionRevision
+    captionRendering = true
+    captionRenderCount += 1
+    defer { captionRendering = false }
+    do {
+      let time = PlaybackTime(position, epoch: timelineEpoch)
+      let image = try await captions.render(at: time)
+      guard token == generation, timelineEpoch == epoch, revision == captionRevision,
+        captionsVisible
+      else { return }
+      let gate = captionGate
+      let overlay = captionOverlay
+      let scope = CaptionScope(generation: token, revision: revision)
+      await MainActor.run {
+        guard gate.accepts(scope) else { return }
+        overlay.present(image, at: time, generation: token)
+      }
+    } catch {
+      guard token == generation, revision == captionRevision else { return }
+      continuation.yield(.diagnostic((error as? PlaybackFailure ?? .failed(code: -1)).diagnostic))
+      await clearCaptions()
+    }
   }
 
   private func fail(_ failure: PlaybackFailure) {
@@ -449,7 +648,17 @@ public actor PlaybackSession {
     let output = output
     await MainActor.run { output.setRate(intent.rate, at: .invalid) }
   }
-  private func refreshIntent() { intent.update(rate: state == .playing && anchored ? 1 : 0) }
+  private func applyVolume() async {
+    let intent = intent
+    let output = output
+    await MainActor.run {
+      let volume = intent.volume
+      output.setVolume(volume.value, muted: volume.muted)
+    }
+  }
+  private func refreshIntent() {
+    intent.update(rate: state == .playing && anchored && !outputRecovering ? playbackRate : 0)
+  }
   private func setState(_ value: PlaybackState) {
     state = value
     refreshIntent()

@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreMedia
+import XCTest
+
+@testable import KirinoPlayer
+
+final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
+  @MainActor private func setup(
+    kinds: [PlaybackTrack.Kind] = [.video, .audio], finite: Bool = true
+  ) -> (
+    PlaybackSession, FakeOutput, FakeMediaWorker
+  ) {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let worker = FakeMediaWorker(kinds: kinds, finite: finite, seekable: finite)
+    return (
+      PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker }), backend,
+      worker
+    )
+  }
+  private var source: PlaybackSource { .file(URL(fileURLWithPath: "/fixture")) }
+
+  @MainActor func testVolumeAndMuteRemainIndependent() async throws {
+    let (session, backend, _) = setup()
+    try await session.setVolume(0.4)
+    await session.setMuted(true)
+    inputAssertEqual(backend.savedVolume, 0.4)
+    inputAssertEqual(backend.outputVolume, 0)
+    try await session.setVolume(0.2)
+    inputAssertEqual(backend.outputVolume, 0)
+    await session.setMuted(false)
+    inputAssertEqual(backend.outputVolume, 0.2)
+    for value: Float in [-1, 1.1, .nan, .infinity] {
+      do {
+        try await session.setVolume(value)
+        XCTFail("invalid volume accepted")
+      } catch { inputAssertEqual(error as? PlaybackFailure, .invalidValue) }
+    }
+    _ = try await session.prepare(source)
+    inputAssertEqual(backend.savedVolume, 0.2)
+    await session.stop()
+  }
+
+  @MainActor func testFiniteAudioOnlyRateAndPause() async throws {
+    let (session, backend, _) = setup(kinds: [.audio])
+    _ = try await session.prepare(source)
+    let generation = await session.generation
+    let audio = OwnedMedia(
+      sample: try SyntheticSamples.audio(at: CMTime(value: 10, timescale: 1)), kind: .audio,
+      trackID: 100, nativeEpoch: 0, formatID: 1, bytes: 1024)
+    _ = await session.receive(.media(audio, generation: generation))
+    try await session.setRate(0.5)
+    try await session.play()
+    inputAssertEqual(backend.rate, 0.5)
+    try await session.setRate(2)
+    inputAssertEqual(backend.rate, 2)
+    await session.pause()
+    try await session.setRate(1.5)
+    inputAssertEqual(backend.rate, 0)
+    try await session.play()
+    inputAssertEqual(backend.rate, 1.5)
+    for value in [0, 0.49, 2.01, .nan, .infinity] {
+      do {
+        try await session.setRate(value)
+        XCTFail("invalid rate accepted")
+      } catch { inputAssertEqual(error as? PlaybackFailure, .invalidValue) }
+    }
+    await session.stop()
+  }
+
+  func testLiveRateIsUnsupported() async throws {
+    let (session, _, _) = await setup(finite: false)
+    _ = try await session.prepare(source)
+    do {
+      try await session.setRate(1.5)
+      XCTFail("live rate accepted")
+    } catch { inputAssertEqual(error as? PlaybackFailure, .unsupported) }
+    await session.stop()
+  }
+
+  @MainActor func testAudioSwitchDropsOldAudioAndPreservesVideoClock() async throws {
+    let (session, backend, _) = setup()
+    _ = try await session.prepare(source)
+    let generation = await session.generation
+    let epoch = await session.epoch
+    let pts = CMTime(value: 10, timescale: 1)
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: try SyntheticSamples.video(at: pts), kind: .video, trackID: 100, nativeEpoch: 0,
+          formatID: 1, bytes: 12288), generation: generation))
+    try await session.play()
+    await session.pause()
+    try await session.selectAudio(trackID: 101, dualMono: .sub)
+    inputAssertEqual(await session.epoch, epoch)
+    inputAssertEqual(backend.currentTime, pts)
+    inputAssertEqual(backend.videoPTS.count, 1)
+    let sample = try SyntheticSamples.audio(at: CMTime(value: 11, timescale: 1))
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: sample, kind: .audio, trackID: 101, nativeEpoch: 0, formatID: 1, bytes: 1024),
+        generation: generation))
+    try await session.play()
+    inputAssertEqual(backend.audioPTS.count, 0)
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: sample, kind: .audio, trackID: 101, nativeEpoch: 0, formatID: 1, bytes: 1024,
+          audioRevision: 1), generation: generation))
+    inputAssertEqual(backend.audioPTS.count, 1)
+    do {
+      try await session.selectAudio(trackID: 100, dualMono: .main)
+      XCTFail("video selected as audio")
+    } catch { inputAssertEqual(error as? PlaybackFailure, .invalidValue) }
+    await session.stop()
+  }
+
+  @MainActor func testCaptionVisibilityUsesCurrentClockAndSeekClearsImage() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let file = root.appendingPathComponent(".local/fixtures/p5-captions.ts")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let worker = MediaWorker()
+    let workers = ControlsWorkers([worker, MediaWorker()])
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { workers.next() })
+    await session.setCaptionsVisible(false)
+    let catalog = try await session.prepare(.file(file))
+    inputAssertTrue(catalog.tracks.contains { $0.kind == .caption })
+    try await session.play()
+    await worker.join()
+    await session.pause()
+    inputAssertEqual(await session.captionDecodeCount, 3)
+    let hiddenRenders = await session.captionRenderCount
+    XCTAssertGreaterThan(
+      hiddenRenders, 0, "hidden timeline must advance so past documents can be reclaimed")
+    inputAssertEqual(session.captionOverlay.image?.regions.count ?? 0, 0)
+    backend.currentTime = CMTime(value: 1500, timescale: 1000)
+    await session.setCaptionsVisible(true)
+    let saved = session.captionOverlay.image
+    let bounds = CGRect(x: 0, y: 0, width: 1280, height: 720)
+    session.captionOverlay.layout(in: bounds)
+    inputAssertEqual(session.captionOverlay.layer.frame, bounds)
+    XCTAssertGreaterThan(saved?.regions.count ?? 0, 0)
+    inputAssertEqual(saved?.start.value, 1400)
+    await session.setCaptionsVisible(false)
+    inputAssertEqual(session.captionOverlay.image?.regions.count ?? 0, 0)
+    backend.currentTime = CMTime(value: 2100, timescale: 1000)
+    await session.setCaptionsVisible(true)
+    inputAssertEqual(session.captionOverlay.image?.start.value, 2000)
+    inputAssertEqual(await session.captionDecodeCount, 3)
+    let before = saved?.regions.first?.image.dataProvider?.data as Data?
+    _ = try await session.seek(to: PlaybackTime(value: 1800, timescale: 1000))
+    inputAssertEqual(session.captionOverlay.image?.regions.count ?? 0, 0)
+    await session.stop()
+    inputAssertEqual(saved?.regions.first?.image.dataProvider?.data as Data?, before)
+  }
+
+  @MainActor func testAutomaticFlushReplaysBothOutputsAtSamePosition() async throws {
+    let (session, backend, _) = setup()
+    _ = try await session.prepare(source)
+    let generation = await session.generation
+    let pts = CMTime(value: 10, timescale: 1)
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: try SyntheticSamples.video(at: pts), kind: .video, trackID: 100, nativeEpoch: 0,
+          formatID: 1, bytes: 12288), generation: generation))
+    try await session.play()
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: try SyntheticSamples.audio(at: pts), kind: .audio, trackID: 101, nativeEpoch: 0,
+          formatID: 1, bytes: 19200), generation: generation))
+    let epoch = await session.epoch
+    backend.onEvent?(.automaticFlush(at: pts))
+    let deadline = ContinuousClock.now + .seconds(1)
+    while backend.videoPTS.count < 2 || backend.audioPTS.count < 2 {
+      if ContinuousClock.now >= deadline {
+        XCTFail("retained A/V was not replayed")
+        break
+      }
+      await Task.yield()
+    }
+    inputAssertEqual(backend.videoPTS, [pts, pts])
+    inputAssertEqual(backend.audioPTS, [pts, pts])
+    let newEpoch = await session.epoch
+    XCTAssertGreaterThan(newEpoch, epoch)
+    inputAssertEqual(backend.currentTime, pts)
+    inputAssertEqual(backend.rate, 1)
+    await session.stop()
+  }
+
+  @MainActor func testRouteChangeDuringInitialAnchorEventuallyRestartsSupply() async throws {
+    let (session, backend, _) = setup(kinds: [.video])
+    _ = try await session.prepare(source)
+    let generation = await session.generation
+    let pts = CMTime(value: 10, timescale: 1)
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: try SyntheticSamples.video(at: pts), kind: .video, trackID: 100, nativeEpoch: 0,
+          formatID: 1, bytes: 12288), generation: generation))
+    backend.autoComplete = false
+    let playing = Task { try await session.play() }
+    inputAssertTrue(await backend.waitForFlush())
+    backend.onEvent?(.routeChanged)
+    let received = ContinuousClock.now + .seconds(1)
+    while await session.outputEventCount == 0 && ContinuousClock.now < received {
+      await Task.yield()
+    }
+    inputAssertEqual(await session.outputEventCount, 1)
+    backend.autoComplete = true
+    backend.completeFlush()
+    try await playing.value
+    let deadline = ContinuousClock.now + .seconds(1)
+    while backend.videoPTS.isEmpty && ContinuousClock.now < deadline { await Task.yield() }
+    inputAssertEqual(backend.videoPTS, [pts])
+    inputAssertEqual(backend.currentTime, pts)
+    await session.stop()
+  }
+
+  @MainActor func testOutputHistoryBackpressureIsBoundedAndReclaimsPresentedSamples() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let limits = PlaybackLimits(
+      maxMediaBytes: 16384, maxPendingBytes: 32768, maxRetainedOutputFrames: 2,
+      maxRetainedOutputBytes: 24576)
+    let worker = FakeMediaWorker(kinds: [.video])
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend), limits: limits, workerFactory: { worker })
+    _ = try await session.prepare(source)
+    let generation = await session.generation
+    try await session.play()
+    for index in 0..<3 {
+      let time = CMTime(value: 300 + Int64(index), timescale: 30)
+      _ = await session.receive(
+        .media(
+          OwnedMedia(
+            sample: try SyntheticSamples.video(at: time), kind: .video, trackID: 100,
+            nativeEpoch: 0, formatID: 1, bytes: 12288), generation: generation))
+    }
+    inputAssertEqual(backend.videoPTS.count, 2)
+    inputAssertEqual(await session.peakRetainedOutputBytes, 24576)
+    backend.currentTime = CMTime(value: 301, timescale: 30)
+    _ = await session.pump()
+    inputAssertEqual(backend.videoPTS.count, 3)
+    inputAssertEqual(await session.peakRetainedOutputBytes, 24576)
+    await session.stop()
+  }
+
+  @MainActor func testPrepareOutputFailureCompletesWithoutLaunchingInput() async {
+    let (session, backend, worker) = setup()
+    backend.flushSucceeds = false
+    let finished = expectation(description: "prepare returns output failure")
+    let preparing = Task {
+      do {
+        _ = try await session.prepare(source)
+        XCTFail("failed output became ready")
+      } catch { inputAssertEqual(error as? PlaybackFailure, .failed(code: -1)) }
+      finished.fulfill()
+    }
+    await fulfillment(of: [finished], timeout: 1)
+    inputAssertEqual(worker.startedGeneration, 0)
+    await session.stop()
+    await preparing.value
+    inputAssertEqual(await session.state, .idle)
+  }
+}
+
+private final class ControlsWorkers: @unchecked Sendable {
+  private let lock = NSLock()
+  private var workers: [any MediaWorking]
+  init(_ workers: [any MediaWorking]) { self.workers = workers }
+  func next() -> any MediaWorking { lock.withLock { workers.removeFirst() } }
+}

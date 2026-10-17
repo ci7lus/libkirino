@@ -46,4 +46,5 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
     events.cancel()
   }
   func join() async { await onJoin?() }
+  func selectAudio(_ command: AudioSelectionCommand) {}
 }

@@ -7,6 +7,7 @@ protocol MediaWorking: AnyObject, Sendable {
   func start(source: PlaybackSource, serviceID: UInt16?, generation: UInt64, seekTo: PlaybackTime?)
   func cancel()
   func join() async
+  func selectAudio(_ command: AudioSelectionCommand)
 }
 
 extension PlaybackFailure {
@@ -33,9 +34,11 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private var input: (any InputDriver)?
   private var task: Task<Void, Never>?
   private var cancelled = false
+  private var audioSelection: AudioSelectionCommand?
   init(limits: PlaybackLimits = PlaybackLimits()) { self.limits = limits }
   private var isCancelled: Bool { lock.withLock { cancelled } }
   var waitingReaders: Int { (lock.withLock { input } as? HTTPInput)?.waitingReaders ?? 0 }
+  func selectAudio(_ command: AudioSelectionCommand) { lock.withLock { audioSelection = command } }
 
   func start(
     source: PlaybackSource, serviceID: UInt16?, generation: UInt64, seekTo: PlaybackTime? = nil
@@ -134,20 +137,48 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       let summary = copyCatalog(catalog, capabilities: capabilities)
       kirino_catalog_release(catalog)
       guard events.send(.catalog(summary, generation: generation)) else { return }
+      let captions = kirino_apple_worker_captions(worker).map { CaptionTimeline(adopting: $0) }
+      if let captions {
+        guard events.send(.captions(captions, generation: generation)) else { return }
+      }
+      var appliedRevision: UInt64 = 0
+      var rejectedCaptions: UInt64 = 0
       while !isCancelled {
+        let selection = lock.withLock { audioSelection }
+        if let selection, selection.revision != appliedRevision {
+          let mode: KirinoAACSelection
+          switch selection.dualMono {
+          case .default: mode = KIRINO_AAC_DEFAULT
+          case .main: mode = KIRINO_AAC_MAIN
+          case .sub: mode = KIRINO_AAC_SUB
+          }
+          let status = kirino_apple_worker_select_audio(worker, selection.trackID, mode)
+          guard status == KIRINO_OK else {
+            _ = events.send(.failed(failure(status), generation: generation))
+            return
+          }
+          appliedRevision = selection.revision
+        }
         var raw: OpaquePointer?
         let status = kirino_apple_worker_next(worker, &raw)
+        defer { if let raw { kirino_apple_media_release(raw) } }
+        if let stats = captions?.stats, stats.rejected > rejectedCaptions {
+          rejectedCaptions = stats.rejected
+          let diagnostic = PlaybackDiagnostic(
+            code: Int32(stats.last_status.rawValue), recoverable: true,
+            limitReached: stats.last_status == KIRINO_LIMIT)
+          guard events.send(.diagnostic(diagnostic, generation: generation)) else { return }
+        }
         if status == KIRINO_AGAIN { continue }
         if status == KIRINO_OK, let raw {
           let media: OwnedMedia? = autoreleasepool {
-            defer { kirino_apple_media_release(raw) }
             guard let sample = kirino_apple_media_sample(raw),
               let view = kirino_apple_media_view(raw)?.pointee
             else { return nil }
             return OwnedMedia(
               sample: sample, kind: view.kind == KIRINO_MEDIA_VIDEO ? .video : .audio,
               trackID: view.track_id, nativeEpoch: view.epoch, formatID: view.format_id,
-              bytes: view.byte_count)
+              bytes: view.byte_count, audioRevision: appliedRevision)
           }
           guard let media else { throw InputFailure.ioError }
           guard events.send(.media(media, generation: generation)) else { return }
@@ -218,8 +249,13 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
 final class PlaybackIntent: @unchecked Sendable {
   private let lock = NSLock()
   private var desired: Double = 0
+  private var desiredVolume: Float = 1
+  private var desiredMuted = false
   var rate: Double { lock.withLock { desired } }
   func update(rate: Double) { lock.withLock { desired = rate } }
+  var volume: (value: Float, muted: Bool) { lock.withLock { (desiredVolume, desiredMuted) } }
+  func update(volume: Float) { lock.withLock { desiredVolume = volume } }
+  func update(muted: Bool) { lock.withLock { desiredMuted = muted } }
 }
 
 final class WorkerEvents: AsyncSequence, @unchecked Sendable {

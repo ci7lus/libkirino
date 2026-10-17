@@ -53,7 +53,12 @@
       "sha256": "9f91ac8f677fb8b1a9a27a792f3bf0b3b8b5348f13a0c07d372d496e6cde9e6a",
       "source_dir": "libaribcaption-c64c23b8905ba514b87c9789269e9f66f949ffe0",
       "license": "MIT AND ISC AND LicenseRef-Solar-MD5",
-      "patches": [],
+      "patches": [
+        {
+          "path": "dependencies/patches/libaribcaption/0001-premultiply-region-canvas-fills.patch",
+          "sha256": "93f92a499f5d7d8fb5b5e2723177ca3cdf613594f6bf280527e2791084fc3cbf"
+        }
+      ],
       "configure": [
         "-DARIBCC_SHARED_LIBRARY=ON",
         "-DARIBCC_BUILD_TESTS=OFF",

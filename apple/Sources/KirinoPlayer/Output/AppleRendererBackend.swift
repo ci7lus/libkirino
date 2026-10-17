@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 import AVFoundation
 import CoreMedia
+import CoreVideo
 import Foundation
+import IOSurface
 
 // Notification registration is confined to the main actor; Foundation permits
 // removal on the thread performing final release.
@@ -101,6 +103,14 @@ private final class NotificationTokens: @unchecked Sendable {
     audio.isMuted = muted
   }
   func flushAudio() { audio.flush() }
+  func observePresentation() -> OutputPresentation {
+    let buffer = video.displayedPixelBuffer()
+    let clock = currentTime
+    let surfaceID = buffer.flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }.map {
+      IOSurfaceGetID($0)
+    }
+    return OutputPresentation(clock: clock, videoWasDisplayed: buffer != nil, surfaceID: surfaceID)
+  }
   func flush(at time: CMTime) async -> Bool {
     audio.flush()
     let gate = FlushCompletion()

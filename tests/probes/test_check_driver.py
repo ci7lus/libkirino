@@ -17,6 +17,32 @@ SPEC.loader.exec_module(DRIVER)
 
 
 class NativeGate(unittest.TestCase):
+    def test_playback_gate_requires_completed_measured_work(self):
+        data = {'status': 'completed', 'activeSeconds': 10, 'timingStatus': 'pass',
+                'runtimeUnchanged': True, 'sourceUnchanged': True,
+                'stalePresentationSamples': 0, 'limitsReached': 0,
+                'suppliedVideoFrames': 60, 'suppliedAudioSamples': 48000,
+                'displayedSamples': 100, 'clockAdvanceSamples': 100,
+                'peakPendingBytes': 4096, 'peakRetainedOutputBytes': 4096,
+                'histogram': {'samples': 100}}
+        self.assertEqual(DRIVER.validate_playback_report(data, 10), 1)
+
+    def test_playback_gate_rejects_short_unverified_or_changed_runs(self):
+        data = {'status': 'completed', 'activeSeconds': 10, 'timingStatus': 'pass',
+                'runtimeUnchanged': True, 'sourceUnchanged': True,
+                'stalePresentationSamples': 0, 'limitsReached': 0,
+                'suppliedVideoFrames': 60, 'suppliedAudioSamples': 48000,
+                'displayedSamples': 100, 'clockAdvanceSamples': 100,
+                'peakPendingBytes': 4096, 'peakRetainedOutputBytes': 4096,
+                'histogram': {'samples': 100}}
+        for key, value in [('status', 'running'), ('activeSeconds', 9.9),
+                           ('timingStatus', 'unverified'), ('runtimeUnchanged', False),
+                           ('sourceUnchanged', False), ('stalePresentationSamples', 1),
+                           ('suppliedVideoFrames', 0), ('displayedSamples', 0),
+                           ('limitsReached', 1), ('peakPendingBytes', 64 * 1024 * 1024 + 1)]:
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                DRIVER.validate_playback_report({**data, key: value}, 10)
+
     def test_swift_filter_selects_only_requested_suite(self):
         args = SimpleNamespace(suite='apple', case='InputTests')
         with tempfile.TemporaryDirectory() as directory:

@@ -13,6 +13,7 @@ typedef struct KirinoAppleMedia KirinoAppleMedia;
 typedef struct {
   KirinoDemuxConfig demux;
   KirinoDecodeConfig decode;
+  uint64_t worker_generation;
   bool seek_enabled;
   KirinoTime seek;
   uint32_t seek_preroll_milliseconds;

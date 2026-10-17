@@ -2,6 +2,7 @@
 #include "KirinoMediaWorker.h"
 #include "api/status_boundary.hpp"
 #include "kirino_deinterlace.h"
+#import <Foundation/Foundation.h>
 #include <algorithm>
 #include <deque>
 #include <memory>
@@ -147,6 +148,7 @@ struct KirinoAppleWorker {
   KirinoDecodeConfig decode_config{};
   std::unique_ptr<PipelineReplacement> replacement;
   uint64_t catalog_revision = 0;
+  uint64_t generation = 0;
   Owned<KirinoAppleCaptions, kirino_apple_captions_release> captions{nullptr,
                                                                      kirino_apple_captions_release};
   int32_t caption_track = -1;
@@ -256,6 +258,16 @@ struct KirinoAppleWorker {
         CMTimeCompare(duration, kCMTimeZero) <= 0)
       return KIRINO_INVALID_DATA;
     auto media = std::make_unique<KirinoAppleMedia>();
+    NSDictionary *timing_info = @{
+      @"value" : @(pts.value),
+      @"scale" : @(pts.timescale),
+      @"duration" : @(duration.value),
+      @"durationScale" : @(duration.timescale),
+      @"workerGeneration" : @(generation),
+      @"nativeEpoch" : @(epoch)
+    };
+    CVBufferSetAttachment(pixel, CFSTR("org.libkirino.presentation"),
+                          (__bridge CFDictionaryRef)timing_info, kCVAttachmentMode_ShouldPropagate);
     CMVideoFormatDescriptionRef description = nullptr;
     if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixel, &description) !=
         noErr)
@@ -500,6 +512,7 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
   return kirino::api::boundary([&] {
     const auto config = requested ? *requested : KirinoAppleWorkerConfig{};
     auto worker = std::make_unique<KirinoAppleWorker>();
+    worker->generation = config.worker_generation;
     worker->input.original = *source;
     auto metered = worker->input.callbacks();
     if (config.max_kd_frames)

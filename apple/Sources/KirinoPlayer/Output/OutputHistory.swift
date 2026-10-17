@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
+import CoreVideo
+import Foundation
+import IOSurface
 
 struct OutputHistory {
   private(set) var samples: [OwnedMedia] = []
@@ -7,8 +10,28 @@ struct OutputHistory {
   let maxFrames: Int
   let maxBytes: Int
   var bytes: Int { samples.reduce(0) { $0 + $1.bytes } }
-  mutating func trim(at position: CMTime) {
+  private func matches(_ sample: OwnedMedia, surfaceID: UInt32) -> Bool {
+    guard sample.kind == .video, let image = CMSampleBufferGetImageBuffer(sample.sample),
+      let surface = CVPixelBufferGetIOSurface(image)?.takeUnretainedValue()
+    else { return false }
+    return IOSurfaceGetID(surface) == surfaceID
+  }
+  func displayedVideo(on surfaceID: UInt32) -> DisplayedVideo? {
+    guard let sample = samples.first(where: { matches($0, surfaceID: surfaceID) }),
+      let image = CMSampleBufferGetImageBuffer(sample.sample),
+      let metadata = CVBufferCopyAttachment(image, "org.libkirino.presentation" as CFString, nil)
+        as? [String: NSNumber],
+      let generation = metadata["workerGeneration"]?.uint64Value
+    else { return nil }
+    return DisplayedVideo(
+      pts: CMSampleBufferGetPresentationTimeStamp(sample.sample),
+      duration: CMSampleBufferGetDuration(sample.sample), generation: generation,
+      nativeEpoch: sample.nativeEpoch)
+  }
+  mutating func trim(at position: CMTime, protecting surfaceID: UInt32? = nil) {
+    let protected = surfaceID.flatMap { id in samples.first(where: { matches($0, surfaceID: id) }) }
     samples.removeAll {
+      if $0 === protected { return false }
       let end = CMTimeAdd(
         CMSampleBufferGetPresentationTimeStamp($0.sample), CMSampleBufferGetDuration($0.sample))
       return end.isNumeric && CMTimeCompare(end, position) <= 0

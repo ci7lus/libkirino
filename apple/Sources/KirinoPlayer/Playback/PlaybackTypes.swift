@@ -2,13 +2,13 @@
 import CoreMedia
 import Foundation
 
-public enum PlaybackState: Sendable, Equatable {
+public enum PlaybackState: Sendable, Equatable, Codable {
   case idle, preparing, ready, playing, paused, buffering, ended, failed
 }
 public enum DualMonoSelection: Sendable, Equatable {
   case `default`, main, sub
 }
-public struct PlaybackTime: Sendable, Equatable {
+public struct PlaybackTime: Sendable, Equatable, Codable {
   public let value: Int64
   public let timescale: Int32
   public let epoch: UInt64

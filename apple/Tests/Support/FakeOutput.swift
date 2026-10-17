@@ -6,6 +6,7 @@ import CoreMedia
 @MainActor final class FakeOutput: OutputBackend {
   var currentTime = CMTime.zero
   var rate: Double = 0
+  var onRate: (@MainActor (Double) -> Void)?
   private(set) var savedVolume: Float = 1
   private(set) var muted = false
   var outputVolume: Float { muted ? 0 : savedVolume }
@@ -23,6 +24,7 @@ import CoreMedia
   func setRate(_ rate: Double, at time: CMTime) {
     self.rate = rate
     if time.isNumeric { currentTime = time }
+    onRate?(rate)
   }
   func enqueueVideo(_ sample: CMSampleBuffer) -> EnqueueResult {
     if videoResult == .accepted { videoPTS.append(CMSampleBufferGetPresentationTimeStamp(sample)) }

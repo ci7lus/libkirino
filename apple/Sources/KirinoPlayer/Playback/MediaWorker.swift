@@ -103,6 +103,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       let native = try NativeInput(driver)
       var source = native.source
       var config = KirinoAppleWorkerConfig()
+      config.worker_generation = generation
       config.demux.service_id = serviceID ?? 0
       config.demux.max_prepare_bytes = limits.maxPrepareBytes
       config.demux.max_recovery_bytes = limits.maxRecoveryBytes

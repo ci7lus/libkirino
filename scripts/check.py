@@ -3,6 +3,7 @@
 import argparse
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -69,7 +70,43 @@ def native(args, report):
     return len(executed)
 
 
+def validate_playback_report(data, duration):
+    completed = (data.get('status') == 'completed'
+                 and math.isfinite(data.get('activeSeconds', 0))
+                 and data.get('activeSeconds', 0) >= duration
+                 and data.get('timingStatus') == 'pass'
+                 and data.get('runtimeUnchanged') is True
+                 and data.get('sourceUnchanged') is True)
+    work = all(data.get(key, 0) > 0 for key in
+               ('suppliedVideoFrames', 'suppliedAudioSamples', 'displayedSamples', 'clockAdvanceSamples'))
+    bounds = (data.get('stalePresentationSamples', -1) == 0
+              and data.get('limitsReached', -1) == 0
+              and 0 <= data.get('peakPendingBytes', -1) <= 64 * 1024 * 1024
+              and 0 <= data.get('peakRetainedOutputBytes', -1) <= 64 * 1024 * 1024)
+    if not completed or not work or not bounds or data.get('histogram', {}).get('samples', 0) < 100:
+        raise RuntimeError('UNPERFORMED or failed playback: duration, timing, work, identity or bounds')
+    return 1
+
+
+def playback_probe(args, report):
+    fixtures = args.fixtures or ROOT / '.local/fixtures.json'
+    registry = json.loads(fixtures.read_text()).get('fixtures', [])
+    fixture = next((entry for entry in registry if entry['id'] == args.fixture_id), None)
+    if fixture is None or not Path(fixture.get('path', '')).is_file():
+        raise RuntimeError('UNPERFORMED: requested playback fixture missing')
+    build = args.build_dir or ROOT / '.local/build/playback-probe-acceptance'
+    executable = build / 'release/playback-probe'
+    if not executable.is_file():
+        raise RuntimeError('UNPERFORMED: release playback-probe is not built')
+    file = report / 'report.json'
+    logged([executable, '--fixture', fixture['path'], '--duration', str(args.duration), '--report', file],
+           report / 'playback.log', timeout=max(180, args.duration * 1.5 + 600))
+    return validate_playback_report(json.loads(file.read_text()), args.duration)
+
+
 def probe(args, report):
+    if args.case == 'playback':
+        return playback_probe(args, report)
     if args.case != 'decode':
         raise RuntimeError('UNPERFORMED: unknown probe case')
     fixtures_path = args.fixtures or ROOT / '.local/fixtures.json'
@@ -132,9 +169,13 @@ def main():
     parser.add_argument('--case', required=True)
     parser.add_argument('--build-dir', type=Path)
     parser.add_argument('--fixtures', type=Path)
+    parser.add_argument('--fixture-id', default='broadcast_surround')
+    parser.add_argument('--duration', type=float, default=10)
     args = parser.parse_args()
     if not re.fullmatch(r'[a-zA-Z0-9_-]+', args.case):
         parser.error('--case must be a plain identifier')
+    if not math.isfinite(args.duration) or not 0 < args.duration <= 86400:
+        parser.error('--duration must be finite and within (0, 86400]')
     report = ROOT / '.local/reports' / args.suite / args.case
     report.mkdir(parents=True, exist_ok=True)
     try:

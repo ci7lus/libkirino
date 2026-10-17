@@ -6,7 +6,113 @@ import XCTest
 
 @testable import KirinoPlayer
 
+#if os(macOS)
+  import AppKit
+#endif
+
 final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
+  @MainActor func testMediaArrivingDuringPumpIsSuppliedBeforeReturning() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let worker = FakeMediaWorker(kinds: [.video])
+    let session = PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker })
+    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let generation = await session.generation
+    let first = OwnedMedia(
+      sample: try SyntheticSamples.video(at: CMTime(value: 10, timescale: 1)), kind: .video,
+      trackID: 100, nativeEpoch: 0, formatID: 1, bytes: 12288)
+    let next = OwnedMedia(
+      sample: try SyntheticSamples.video(at: CMTime(value: 11, timescale: 1)), kind: .video,
+      trackID: 100, nativeEpoch: 0, formatID: 1, bytes: 12288)
+    _ = await session.receive(.media(first, generation: generation))
+    backend.onRate = { rate in
+      guard rate == 1 else { return }
+      backend.onRate = nil
+      let arrived = DispatchSemaphore(value: 0)
+      Task.detached {
+        _ = await session.receive(.media(next, generation: generation))
+        arrived.signal()
+      }
+      inputAssertEqual(arrived.wait(timeout: .now() + 1), .success)
+    }
+    try await session.play()
+    inputAssertEqual(
+      backend.videoPTS, [CMTime(value: 10, timescale: 1), CMTime(value: 11, timescale: 1)])
+    await session.stop()
+  }
+
+  #if os(macOS)
+    @MainActor func testVisibleHTTPRecoveryWithinTwoSeconds() async throws {
+      _ = NSApplication.shared
+      let body = try Data(contentsOf: root.appendingPathComponent(".local/acceptance/baseline.ts"))
+      let server = try HTTPFixtureServer(
+        .delayed, body: body, initialBytes: (body.count / 188 / 2) * 188)
+      defer { server.stop() }
+      let backend = AppleRendererBackend()
+      let worker = MediaWorker()
+      defer { worker.cancel() }
+      let session = PlaybackSession(
+        output: AppleOutput(backend: backend), workerFactory: { worker })
+      await session.setMuted(true)
+      let window = NSWindow(
+        contentRect: CGRect(x: 0, y: 0, width: 640, height: 360), styleMask: [.titled],
+        backing: .buffered, defer: false)
+      window.isReleasedWhenClosed = false
+      defer { window.close() }
+      let host = NSView(frame: window.contentView!.bounds)
+      host.wantsLayer = true
+      window.contentView = host
+      backend.displayLayer.frame = host.bounds
+      host.layer?.addSublayer(backend.displayLayer)
+      window.title = "libkirino HTTP recovery acceptance"
+      window.level = .floating
+      window.orderFrontRegardless()
+      _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+      try await session.play()
+      let starveDeadline = ContinuousClock.now + .seconds(6)
+      while await session.state != .buffering && ContinuousClock.now < starveDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      inputAssertEqual(await session.state, .buffering)
+      XCTAssertGreaterThan(worker.waitingReaders, 0)
+      let frozen = await session.observation()
+      let oldVideo = frozen.displayedVideoPTS
+      XCTAssertNotNil(oldVideo, "actual display surface was not identified")
+      let released = ContinuousClock.now
+      server.releaseDelayedBodies()
+      var resumed: PlaybackObservation?
+      let deadline = released + .seconds(2)
+      while ContinuousClock.now < deadline {
+        let observation = await session.observation()
+        if let video = observation.displayedVideoPTS, let oldVideo,
+          CMTimeCompare(video.cmTime, oldVideo.cmTime) > 0,
+          observation.audioCoversClock,
+          CMTimeCompare(observation.position.cmTime, frozen.position.cmTime) > 0
+        {
+          resumed = observation
+          break
+        }
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      let elapsed = released.duration(to: .now).components
+      let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+      XCTAssertNotNil(resumed, "new displayed video and supplied audio did not resume within 2s")
+      if let resumed {
+        inputAssertEqual(resumed.displayedWorkerGeneration, resumed.generation)
+        inputAssertEqual(resumed.displayedNativeEpoch, resumed.nativeEpoch)
+      }
+      let report: [String: Any] = [
+        "schema": 1, "recoverySeconds": seconds, "recovered": resumed != nil,
+        "measurement":
+          "displayed video surface and queued audio interval against advancing audio-clock",
+        "physicalAudioLatency": "unverified",
+      ]
+      try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+        .write(
+          to: root.appendingPathComponent(".local/reports/p6-visible-http.json"))
+      await session.stop()
+    }
+  #endif
   private struct Case: Decodable {
     let id: String
     let file: String
@@ -31,6 +137,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     var failure: String?
     var catalogs: [[Int32]] = []
     var codecs: [[String]] = []
+    var videoMetadataVerified = true
+    var metadataChecks = 0
   }
   private var root: URL {
     URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -59,6 +167,7 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     }
     defer { deadline.cancel() }
     var result = Observation()
+    var checkedEpochs: Set<UInt64> = []
     worker.start(source: .file(file), serviceID: nil, generation: 1)
     for await event in worker.events {
       switch event {
@@ -70,6 +179,20 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
         let format = try XCTUnwrap(CMSampleBufferGetFormatDescription(media.sample))
         let dimensions =
           media.kind == .video ? CMVideoFormatDescriptionGetDimensions(format) : CMVideoDimensions()
+        if media.kind == .video, checkedEpochs.insert(media.nativeEpoch).inserted {
+          result.metadataChecks += 1
+          let buffer = try XCTUnwrap(CMSampleBufferGetImageBuffer(media.sample))
+          let metadata =
+            CVBufferCopyAttachment(buffer, "org.libkirino.presentation" as CFString, nil)
+            as? [String: NSNumber]
+          let pts = CMSampleBufferGetPresentationTimeStamp(media.sample)
+          result.videoMetadataVerified =
+            result.videoMetadataVerified
+            && metadata?["workerGeneration"]?.uint64Value == generation
+            && metadata?["nativeEpoch"]?.uint64Value == media.nativeEpoch
+            && metadata?["value"]?.int64Value == pts.value
+            && metadata?["scale"]?.int32Value == pts.timescale
+        }
         let channels =
           media.kind == .audio
           ? CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee.mChannelsPerFrame
@@ -99,6 +222,7 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     XCTAssertTrue(result.ended, "\(id) did not reach finite EOF within bounds")
     XCTAssertGreaterThan(result.frames.filter { $0.kind == "video" }.count, 0, id)
     XCTAssertGreaterThan(result.frames.filter { $0.kind == "audio" }.count, 0, id)
+    XCTAssertTrue(result.videoMetadataVerified, "\(id) displayed-frame provenance missing")
     return result
   }
 
@@ -168,6 +292,68 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(output.audioEpoch, epoch)
     let delivered = await session.deliveredVideoFrames
     XCTAssertGreaterThan(delivered, 0)
+    let observation = await session.observation()
+    inputAssertEqual(observation.videoFrames, delivered)
+    inputAssertEqual(observation.epoch, epoch)
+    inputAssertEqual(observation.state, .playing)
+    let videoCount = backend.videoPTS.count
+    let stale = OwnedMedia(
+      sample: try SyntheticSamples.video(at: .zero), kind: .video, trackID: 256, nativeEpoch: 0,
+      formatID: 1, bytes: 12288)
+    _ = await session.receive(.media(stale, generation: await session.generation))
+    inputAssertEqual(backend.videoPTS.count, videoCount)
+    inputAssertTrue(await session.peakPendingBytes <= 64 * 1024 * 1024)
+    inputAssertTrue(await session.peakRetainedOutputBytes <= 64 * 1024 * 1024)
+    await session.stop()
+    await joining.value
+  }
+
+  @MainActor func testHTTPStallResumesReceivedContinuationAndDrainsLiveEnd() async throws {
+    let body = try Data(contentsOf: root.appendingPathComponent(".local/acceptance/baseline.ts"))
+    let prefix = (body.count / 188 / 2) * 188
+    let server = try HTTPFixtureServer(.delayed, body: body, initialBytes: prefix)
+    defer { server.stop() }
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let worker = MediaWorker()
+    let session = PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker })
+    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    try await session.play()
+    let waiting = ContinuousClock.now + .seconds(2)
+    while worker.waitingReaders == 0 && ContinuousClock.now < waiting { await Task.yield() }
+    XCTAssertGreaterThan(worker.waitingReaders, 0)
+    let before = backend.videoPTS.count
+    XCTAssertGreaterThan(before, 0)
+    let last =
+      [backend.videoPTS.last, backend.audioPTS.last].compactMap { $0 }.max {
+        CMTimeCompare($0, $1) < 0
+      }
+      ?? .zero
+    backend.currentTime = CMTimeAdd(last, CMTime(value: 1, timescale: 24))
+    _ = await session.pump()
+    inputAssertEqual(await session.state, .buffering)
+    inputAssertEqual(backend.rate, 0)
+    let frozen = backend.currentTime
+    server.releaseDelayedBodies()
+    let completed = expectation(
+      description: "live input resumes and drains before disconnect failure")
+    let joining = Task {
+      await worker.join()
+      completed.fulfill()
+    }
+    await fulfillment(of: [completed], timeout: 2)
+    XCTAssertGreaterThan(backend.videoPTS.count, before)
+    if backend.videoPTS.indices.contains(before) {
+      XCTAssertGreaterThan(CMTimeCompare(backend.videoPTS[before], backend.videoPTS[before - 1]), 0)
+    }
+    inputAssertEqual(backend.currentTime, frozen)
+    inputAssertEqual(await session.state, .playing)
+    inputAssertEqual(await session.automaticReconnectCount, 0)
+    inputAssertTrue(await session.peakPendingBytes <= 64 * 1024 * 1024)
+    inputAssertTrue(await session.peakRetainedOutputBytes <= 64 * 1024 * 1024)
+    backend.currentTime = CMTime(value: 5, timescale: 1)
+    _ = await session.pump()
+    inputAssertEqual(await session.state, .failed)
     await session.stop()
     await joining.value
   }

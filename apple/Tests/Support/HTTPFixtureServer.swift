@@ -17,6 +17,8 @@ final class HTTPFixtureServer: @unchecked Sendable {
   private let lock = NSLock()
   private var connections: [NWConnection] = []
   private var requestHeaders: [String] = []
+  private var delayedBodies: [(NWConnection, Data)] = []
+  private var releasedBodies = false
   var onRequest: (@Sendable () -> Void)?
   private(set) var port: UInt16 = 0
 
@@ -55,10 +57,30 @@ final class HTTPFixtureServer: @unchecked Sendable {
 
   var url: URL { URL(string: "http://127.0.0.1:\(port)/fixture")! }
   var requests: [String] { lock.withLock { requestHeaders } }
+  func releaseDelayedBodies() {
+    let pending = lock.withLock {
+      releasedBodies = true
+      let pending = delayedBodies
+      delayedBodies.removeAll()
+      return pending
+    }
+    for (connection, body) in pending {
+      queue.async {
+        connection.send(
+          content: body,
+          completion: .contentProcessed { _ in
+            connection.send(
+              content: nil, isComplete: true,
+              completion: .contentProcessed { _ in connection.cancel() })
+          })
+      }
+    }
+  }
   func disconnect() {
     lock.withLock {
       for connection in connections { connection.cancel() }
       connections.removeAll()
+      delayedBodies.removeAll()
     }
   }
   func stop() {
@@ -119,8 +141,15 @@ final class HTTPFixtureServer: @unchecked Sendable {
     let header =
       "HTTP/1.1 \(partial ? "206 Partial Content" : "200 OK")\r\n\(contentRange)Content-Length: \(payload.count)\r\nETag: \"\(etag)\"\r\nConnection: close\r\n\r\n"
     let delayedRange = mode == .rangeDelayed && (stallRange?.contains(start) ?? true)
-    if mode == .delayed || mode == .truncated || mode == .headersOnly || delayedRange {
-      let prefix = mode == .headersOnly ? Data() : payload.prefix(initialBytes)
+    let prefix = mode == .headersOnly ? Data() : payload.prefix(initialBytes)
+    let delay =
+      (mode == .delayed || delayedRange)
+      && lock.withLock {
+        guard !releasedBodies else { return false }
+        delayedBodies.append((connection, Data(payload.dropFirst(prefix.count))))
+        return true
+      }
+    if delay || mode == .truncated || mode == .headersOnly {
       connection.send(content: Data(header.utf8) + prefix, completion: .contentProcessed { _ in })
     } else {
       send(connection, header: header, data: payload)

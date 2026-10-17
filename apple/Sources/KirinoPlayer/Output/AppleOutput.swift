@@ -13,6 +13,7 @@ import CoreMedia
   private var audioSelectionRevision: UInt64 = 0
   private var physicalFlush: Task<Bool, Never>?
   var currentTime: CMTime { backend.currentTime }
+  func observePresentation() -> OutputPresentation { backend.observePresentation() }
 
   init(backend: any OutputBackend) {
     self.backend = backend

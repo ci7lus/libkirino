@@ -15,4 +15,15 @@ import CoreMedia
   func setVolume(_ volume: Float, muted: Bool)
   func flush(at: CMTime) async -> Bool
   func flushAudio()
+  func observePresentation() -> OutputPresentation
+}
+struct OutputPresentation: Sendable {
+  let clock: CMTime
+  let videoWasDisplayed: Bool
+  let surfaceID: UInt32?
+}
+extension OutputBackend {
+  func observePresentation() -> OutputPresentation {
+    OutputPresentation(clock: currentTime, videoWasDisplayed: false, surfaceID: nil)
+  }
 }

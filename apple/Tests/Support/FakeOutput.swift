@@ -11,11 +11,16 @@ import CoreMedia
   private var completion: CheckedContinuation<Bool, Never>?
   private var started: ((Bool) -> Void)?
   private(set) var isFlushing = false
+  private(set) var videoPTS: [CMTime] = []
+  var videoResult = EnqueueResult.accepted
   func setRate(_ rate: Double, at time: CMTime) {
     self.rate = rate
     if time.isNumeric { currentTime = time }
   }
-  func enqueueVideo(_ sample: CMSampleBuffer) -> EnqueueResult { .accepted }
+  func enqueueVideo(_ sample: CMSampleBuffer) -> EnqueueResult {
+    if videoResult == .accepted { videoPTS.append(CMSampleBufferGetPresentationTimeStamp(sample)) }
+    return videoResult
+  }
   func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult { .accepted }
   func setVolume(_ volume: Float, muted: Bool) {}
   func flush(at time: CMTime) async -> Bool {

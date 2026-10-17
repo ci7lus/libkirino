@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "KirinoFrameBridge.h"
+#include "api/frame_internal.hpp"
+#include "api/status_boundary.hpp"
+#include <AudioToolbox/AudioToolbox.h>
+#import <Foundation/Foundation.h>
+extern "C" {
+#include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
+}
+#include <memory>
+#include <vector>
+
+template <class T> struct CFGuard {
+  T value = nullptr;
+
+  ~CFGuard() {
+    if (value)
+      CFRelease(value);
+  }
+};
+
+@interface KAppleFrameLease : NSObject {
+@public
+  KirinoFrame *frame;
+}
+@end
+@implementation KAppleFrameLease
+
+- (void)dealloc {
+  kirino_frame_release(frame);
+}
+
+@end
+
+template <auto StringForCode, auto CodeForString> static CFStringRef colour(int32_t code) {
+  if (code <= 0 || code == 2)
+    return nullptr;
+  auto value = StringForCode(code);
+  return value && CodeForString(value) == code ? value : nullptr;
+}
+
+static void metadata(CVPixelBufferRef pixel, const KirinoFrameView &v) {
+  const struct {
+    CFStringRef key;
+    CFStringRef value;
+  } colours[] = {
+      {kCVImageBufferColorPrimariesKey,
+       colour<CVColorPrimariesGetStringForIntegerCodePoint,
+              CVColorPrimariesGetIntegerCodePointForString>(v.colour_primaries)},
+      {kCVImageBufferTransferFunctionKey,
+       colour<CVTransferFunctionGetStringForIntegerCodePoint,
+              CVTransferFunctionGetIntegerCodePointForString>(v.colour_transfer)},
+      {kCVImageBufferYCbCrMatrixKey,
+       colour<CVYCbCrMatrixGetStringForIntegerCodePoint, CVYCbCrMatrixGetIntegerCodePointForString>(
+           v.colour_matrix)}};
+
+  for (auto pair : colours) {
+    if (pair.value)
+      CVBufferSetAttachment(pixel, pair.key, pair.value, kCVAttachmentMode_ShouldPropagate);
+    else
+      CVBufferRemoveAttachment(pixel, pair.key);
+  }
+  if (v.sar_num > 0 && v.sar_den > 0) {
+    NSDictionary *sar = @{
+      (__bridge NSString *)kCVImageBufferPixelAspectRatioHorizontalSpacingKey : @(v.sar_num),
+      (__bridge NSString *)kCVImageBufferPixelAspectRatioVerticalSpacingKey : @(v.sar_den)
+    };
+    CVBufferSetAttachment(pixel, kCVImageBufferPixelAspectRatioKey, (__bridge CFDictionaryRef)sar,
+                          kCVAttachmentMode_ShouldPropagate);
+  } else {
+    CVBufferRemoveAttachment(pixel, kCVImageBufferPixelAspectRatioKey);
+  }
+  CFStringRef chroma = nullptr;
+  switch (v.chroma_location) {
+  case KIRINO_CHROMA_LEFT:
+    chroma = kCVImageBufferChromaLocation_Left;
+    break;
+  case KIRINO_CHROMA_CENTER:
+    chroma = kCVImageBufferChromaLocation_Center;
+    break;
+  case KIRINO_CHROMA_TOP_LEFT:
+    chroma = kCVImageBufferChromaLocation_TopLeft;
+    break;
+  case KIRINO_CHROMA_TOP:
+    chroma = kCVImageBufferChromaLocation_Top;
+    break;
+  case KIRINO_CHROMA_BOTTOM_LEFT:
+    chroma = kCVImageBufferChromaLocation_BottomLeft;
+    break;
+  case KIRINO_CHROMA_BOTTOM:
+    chroma = kCVImageBufferChromaLocation_Bottom;
+    break;
+  default:
+    break;
+  }
+  for (auto key :
+       {kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocationBottomFieldKey}) {
+    if (chroma)
+      CVBufferSetAttachment(pixel, key, chroma, kCVAttachmentMode_ShouldPropagate);
+    else
+      CVBufferRemoveAttachment(pixel, key);
+  }
+  CVBufferSetAttachment(pixel, CFSTR("org.libkirino.source-colour-range"),
+                        (__bridge CFNumberRef) @(v.colour_range),
+                        kCVAttachmentMode_ShouldPropagate);
+  if (v.field_order == KIRINO_FIELD_TOP_FIRST || v.field_order == KIRINO_FIELD_BOTTOM_FIRST) {
+    CVBufferSetAttachment(pixel, kCVImageBufferFieldCountKey, (__bridge CFNumberRef) @2,
+                          kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pixel, kCVImageBufferFieldDetailKey,
+                          v.field_order == KIRINO_FIELD_TOP_FIRST
+                              ? kCVImageBufferFieldDetailTemporalTopFirst
+                              : kCVImageBufferFieldDetailTemporalBottomFirst,
+                          kCVAttachmentMode_ShouldPropagate);
+  } else {
+    CVBufferRemoveAttachment(pixel, kCVImageBufferFieldCountKey);
+    CVBufferRemoveAttachment(pixel, kCVImageBufferFieldDetailKey);
+  }
+}
+
+extern "C" KirinoStatus kirino_apple_copy_pixel_buffer(const KirinoFrame *frame,
+                                                       CVPixelBufferRef *out) {
+  if (!out)
+    return KIRINO_INVALID_DATA;
+  *out = nullptr;
+  auto *native = kirino::apple::native_frame(frame);
+  auto *view = kirino_frame_view(frame);
+  if (!native || !view || view->kind != KIRINO_MEDIA_VIDEO)
+    return KIRINO_INVALID_DATA;
+  const auto &v = *view;
+  if (v.bit_depth != 8 || v.width <= 0 || v.height <= 0 || v.width > 3840 || v.height > 2160 ||
+      v.colour_transfer == 16 || v.colour_transfer == 18)
+    return KIRINO_UNSUPPORTED;
+  return kirino::api::boundary([&] {
+    @autoreleasepool {
+      CFGuard<CVPixelBufferRef> pixel;
+      NSDictionary *attributes = @{
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
+        (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey : @YES
+      };
+      if (v.hardware) {
+        auto source = reinterpret_cast<CVPixelBufferRef>(native->data[3]);
+        auto surface = source ? CVPixelBufferGetIOSurface(source) : nullptr;
+        if (!surface)
+          return KIRINO_UNSUPPORTED;
+        NSDictionary *surface_attributes = @{
+          (__bridge NSString *)
+          kCVPixelBufferPixelFormatTypeKey : @(CVPixelBufferGetPixelFormatType(source)),
+          (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey : @YES
+        };
+        if (CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface,
+                                             (__bridge CFDictionaryRef)surface_attributes,
+                                             &pixel.value) != kCVReturnSuccess)
+          return KIRINO_NO_MEMORY;
+        CVBufferPropagateAttachments(source, pixel.value);
+        KAppleFrameLease *lease = [KAppleFrameLease new];
+        lease->frame = const_cast<KirinoFrame *>(frame);
+        kirino_frame_retain(lease->frame);
+        CVBufferSetAttachment(pixel.value, CFSTR("org.libkirino.apple.native-frame"),
+                              (__bridge CFTypeRef)lease, kCVAttachmentMode_ShouldNotPropagate);
+      } else {
+        auto format = v.colour_range == KIRINO_RANGE_FULL
+                          ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                          : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        if (CVPixelBufferCreate(kCFAllocatorDefault, v.width, v.height, format,
+                                (__bridge CFDictionaryRef)attributes,
+                                &pixel.value) != kCVReturnSuccess)
+          return KIRINO_NO_MEMORY;
+        std::unique_ptr<SwsContext, decltype(&sws_freeContext)> context(
+            sws_getContext(v.width, v.height, static_cast<AVPixelFormat>(native->format), v.width,
+                           v.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr),
+            sws_freeContext);
+        if (!context)
+          return KIRINO_UNSUPPORTED;
+        const int *coefficients =
+            sws_getCoefficients(v.colour_matrix == 1 ? SWS_CS_ITU709 : SWS_CS_ITU601);
+        int range = v.colour_range == KIRINO_RANGE_FULL;
+        if (sws_setColorspaceDetails(context.get(), coefficients, range, coefficients, range, 0,
+                                     1 << 16, 1 << 16) < 0)
+          return KIRINO_UNSUPPORTED;
+        if (CVPixelBufferLockBaseAddress(pixel.value, 0) != kCVReturnSuccess)
+          return KIRINO_IO_ERROR;
+        uint8_t *destination[] = {
+            static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixel.value, 0)),
+            static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixel.value, 1)), nullptr,
+            nullptr};
+        int strides[] = {static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(pixel.value, 0)),
+                         static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(pixel.value, 1)), 0,
+                         0};
+        auto rows = sws_scale(context.get(), native->data, native->linesize, 0, v.height,
+                              destination, strides);
+        CVPixelBufferUnlockBaseAddress(pixel.value, 0);
+        if (rows != v.height)
+          return KIRINO_IO_ERROR;
+      }
+      metadata(pixel.value, v);
+      *out = pixel.value;
+      pixel.value = nullptr;
+      return KIRINO_OK;
+    }
+  });
+}
+
+static AudioChannelLabel channel_label(KirinoAudioChannel channel) {
+  switch (channel) {
+  case KIRINO_CHANNEL_FRONT_LEFT:
+    return kAudioChannelLabel_Left;
+  case KIRINO_CHANNEL_FRONT_RIGHT:
+    return kAudioChannelLabel_Right;
+  case KIRINO_CHANNEL_FRONT_CENTER:
+    return kAudioChannelLabel_Center;
+  case KIRINO_CHANNEL_LFE:
+    return kAudioChannelLabel_LFEScreen;
+  case KIRINO_CHANNEL_BACK_LEFT:
+    return kAudioChannelLabel_RearSurroundLeft;
+  case KIRINO_CHANNEL_BACK_RIGHT:
+    return kAudioChannelLabel_RearSurroundRight;
+  case KIRINO_CHANNEL_SIDE_LEFT:
+    return kAudioChannelLabel_LeftSurround;
+  case KIRINO_CHANNEL_SIDE_RIGHT:
+    return kAudioChannelLabel_RightSurround;
+  default:
+    return kAudioChannelLabel_Unknown;
+  }
+}
+
+extern "C" KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *frame,
+                                                       CMSampleBufferRef *out) {
+  if (!out)
+    return KIRINO_INVALID_DATA;
+  *out = nullptr;
+  auto *native = kirino::apple::native_frame(frame);
+  auto *view = kirino_frame_view(frame);
+  if (!native || !view || view->kind != KIRINO_MEDIA_AUDIO || !view->pts.valid)
+    return KIRINO_INVALID_DATA;
+  const auto &v = *view;
+  if (v.channels < 1 || v.channels > 8 || v.sample_count < 1 || v.sample_rate < 1 ||
+      v.audio_layout == KIRINO_LAYOUT_UNKNOWN || v.audio_layout == KIRINO_LAYOUT_CUSTOM)
+    return KIRINO_UNSUPPORTED;
+  return kirino::api::boundary([&] {
+    SwrContext *raw = nullptr;
+    auto cleanup = [](SwrContext *p) { swr_free(&p); };
+    if (swr_alloc_set_opts2(&raw, &native->ch_layout, AV_SAMPLE_FMT_FLT, v.sample_rate,
+                            &native->ch_layout, static_cast<AVSampleFormat>(native->format),
+                            v.sample_rate, 0, nullptr) < 0)
+      return KIRINO_NO_MEMORY;
+    std::unique_ptr<SwrContext, decltype(cleanup)> context(raw, cleanup);
+    if (swr_init(raw) < 0)
+      return KIRINO_UNSUPPORTED;
+    std::vector<uint8_t> pcm(static_cast<size_t>(v.sample_count) * v.channels * sizeof(float));
+    uint8_t *destination[] = {pcm.data()};
+    const uint8_t *source[8]{};
+    for (size_t i = 0; i < v.plane_count; ++i)
+      source[i] = native->extended_data[i];
+    if (swr_convert(raw, destination, v.sample_count, source, v.sample_count) != v.sample_count)
+      return KIRINO_IO_ERROR;
+    AudioStreamBasicDescription asbd{};
+    asbd.mSampleRate = v.sample_rate;
+    asbd.mFormatID = kAudioFormatLinearPCM;
+    asbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    asbd.mFramesPerPacket = 1;
+    asbd.mChannelsPerFrame = v.channels;
+    asbd.mBitsPerChannel = 32;
+    asbd.mBytesPerFrame = asbd.mBytesPerPacket = v.channels * sizeof(float);
+    std::vector<uint8_t> layout_bytes(offsetof(AudioChannelLayout, mChannelDescriptions) +
+                                      v.channels * sizeof(AudioChannelDescription));
+    auto *layout = reinterpret_cast<AudioChannelLayout *>(layout_bytes.data());
+    layout->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
+    layout->mNumberChannelDescriptions = v.channels;
+    for (int i = 0; i < v.channels; ++i)
+      layout->mChannelDescriptions[i].mChannelLabel = channel_label(v.channel_order[i]);
+    CFGuard<CMAudioFormatDescriptionRef> format;
+    if (CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &asbd, layout_bytes.size(), layout, 0,
+                                       nullptr, nullptr, &format.value) != noErr)
+      return KIRINO_UNSUPPORTED;
+    CFGuard<CMBlockBufferRef> block;
+    if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, pcm.size(),
+                                           kCFAllocatorDefault, nullptr, 0, pcm.size(), 0,
+                                           &block.value) != noErr)
+      return KIRINO_NO_MEMORY;
+    if (CMBlockBufferReplaceDataBytes(pcm.data(), block.value, 0, pcm.size()) != noErr)
+      return KIRINO_IO_ERROR;
+    CMSampleTimingInfo timing{CMTimeMake(1, v.sample_rate),
+                              CMTimeMake(v.pts.value, v.pts.timescale), kCMTimeInvalid};
+    size_t sample_size = asbd.mBytesPerFrame;
+    CFGuard<CMSampleBufferRef> sample;
+    if (CMSampleBufferCreateReady(kCFAllocatorDefault, block.value, format.value, v.sample_count, 1,
+                                  &timing, 1, &sample_size, &sample.value) != noErr)
+      return KIRINO_IO_ERROR;
+    *out = sample.value;
+    sample.value = nullptr;
+    return KIRINO_OK;
+  });
+}

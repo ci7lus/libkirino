@@ -1,0 +1,33 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#ifndef KIRINO_MEDIA_WORKER_H
+#define KIRINO_MEDIA_WORKER_H
+#include "KirinoFrameBridge.h"
+#include "KirinoInputBridge.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct KirinoAppleWorker KirinoAppleWorker;
+typedef struct KirinoAppleMedia KirinoAppleMedia;
+
+typedef struct {
+  KirinoMediaKind kind;
+  int32_t track_id;
+  uint64_t epoch, format_id;
+  size_t byte_count;
+} KirinoAppleMediaView;
+
+/* All calls on one dedicated worker. Cancellation uses the retained source.
+ * next transfers one owned media, or returns a distinct terminal/recovery code.
+ */
+KirinoStatus kirino_apple_worker_open(const KirinoSource *, const KirinoDemuxConfig *,
+                                      const KirinoDecodeConfig *, KirinoAppleWorker **);
+KirinoCatalog *kirino_apple_worker_catalog(const KirinoAppleWorker *);
+KirinoStatus kirino_apple_worker_next(KirinoAppleWorker *, KirinoAppleMedia **);
+void kirino_apple_worker_destroy(KirinoAppleWorker *);
+const KirinoAppleMediaView *kirino_apple_media_view(const KirinoAppleMedia *);
+CMSampleBufferRef kirino_apple_media_sample(const KirinoAppleMedia *) CF_RETURNS_NOT_RETAINED;
+void kirino_apple_media_release(KirinoAppleMedia *);
+#ifdef __cplusplus
+}
+#endif
+#endif

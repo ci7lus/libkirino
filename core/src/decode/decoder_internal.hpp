@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "api/frame_internal.hpp"
 #include "api/status_boundary.hpp"
 #include "demux/demux_internal.hpp"
 #include "timestamp_domain.hpp"
@@ -25,16 +26,6 @@ KirinoStatus status(int);
 void describe_audio(KirinoFrame &, size_t);
 void describe_video(KirinoFrame &, size_t);
 } // namespace kirino::decode
-
-struct KirinoFrame {
-  std::atomic<unsigned> references{1};
-  AVFrame *native = nullptr;
-  KirinoFrameView view{};
-  std::array<KirinoPlaneView, 8> planes{};
-  std::array<KirinoAudioChannel, 8> channels{};
-
-  ~KirinoFrame() { av_frame_free(&native); }
-};
 
 struct KirinoDecoder {
   KirinoTrackView track;

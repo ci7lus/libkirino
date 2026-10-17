@@ -137,12 +137,13 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       let summary = copyCatalog(catalog, capabilities: capabilities)
       kirino_catalog_release(catalog)
       guard events.send(.catalog(summary, generation: generation)) else { return }
-      let captions = kirino_apple_worker_captions(worker).map { CaptionTimeline(adopting: $0) }
+      var captions = kirino_apple_worker_captions(worker).map { CaptionTimeline(adopting: $0) }
       if let captions {
         guard events.send(.captions(captions, generation: generation)) else { return }
       }
       var appliedRevision: UInt64 = 0
       var rejectedCaptions: UInt64 = 0
+      var catalogRevision = kirino_apple_worker_catalog_revision(worker)
       while !isCancelled {
         let selection = lock.withLock { audioSelection }
         if let selection, selection.revision != appliedRevision {
@@ -162,6 +163,19 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         var raw: OpaquePointer?
         let status = kirino_apple_worker_next(worker, &raw)
         defer { if let raw { kirino_apple_media_release(raw) } }
+        let revision = kirino_apple_worker_catalog_revision(worker)
+        if revision != catalogRevision {
+          catalogRevision = revision
+          guard let catalog = kirino_apple_worker_catalog(worker) else {
+            throw InputFailure.ioError
+          }
+          let updated = copyCatalog(catalog, capabilities: capabilities)
+          kirino_catalog_release(catalog)
+          guard events.send(.catalog(updated, generation: generation)) else { return }
+          captions = kirino_apple_worker_captions(worker).map { CaptionTimeline(adopting: $0) }
+          rejectedCaptions = 0
+          guard events.send(.captions(captions, generation: generation)) else { return }
+        }
         if let stats = captions?.stats, stats.rejected > rejectedCaptions {
           rejectedCaptions = stats.rejected
           let diagnostic = PlaybackDiagnostic(

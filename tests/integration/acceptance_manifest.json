@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "cases": [
+    {"id": "baseline", "recipe": "steady", "expected": "finite_av"},
+    {"id": "packet_loss", "recipe": "drop_video_packets", "expected": "recover_av"},
+    {"id": "pes_damage", "recipe": "damage_video_pes", "expected": "recover_av"},
+    {"id": "aac_damage", "recipe": "damage_audio_pes", "expected": "recover_av"},
+    {"id": "byte_loss", "recipe": "unaligned_transport_loss", "expected": "recover_av"},
+    {"id": "truncated_tail", "recipe": "truncate_tail", "expected": "finite_av"},
+    {"id": "resolution", "recipe": "join_resolution", "transition_seconds": 2, "after_width": 640, "expected": "recover_av"},
+    {"id": "audio_layout", "recipe": "join_layout", "transition_seconds": 2, "after_channels": 6, "expected": "recover_av"},
+    {"id": "pmt", "recipe": "join_pids", "transition_seconds": 2, "after_video_pid": 512, "after_audio_pid": 513, "expected": "recover_av"},
+    {"id": "pmt_codec", "recipe": "join_codec", "transition_seconds": 2, "after_codec": "h264", "expected": "recover_av"},
+    {"id": "pts_wrap", "recipe": "wrap", "expected": "continuous_av"},
+    {"id": "pts_backward", "recipe": "join_backward", "transition_seconds": 2, "expected": "new_epoch_av"},
+    {"id": "pts_gap", "recipe": "join_gap", "transition_seconds": 2, "gap_seconds": 2, "expected": "preserve_gap_av"},
+    {"id": "caption_si_crc", "recipe": "bad_caption_si_crc", "expected": "isolated_caption_error_av"}
+  ]
+}

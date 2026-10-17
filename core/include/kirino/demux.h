@@ -5,6 +5,10 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* A selected A/V decode timestamp regression greater than one second starts a
+ * new epoch. Small reorder, forward gaps and MPEG-TS wrap keep source timing.
+ * Consumers reset decoder/presentation state before accepting that new epoch.
+ */
 typedef struct KirinoDemux KirinoDemux;
 
 /* Zero values choose bounded defaults. service_id=0 selects the first playable

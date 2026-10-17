@@ -21,7 +21,7 @@ import XCTest
     XCTAssertEqual(output.enqueueAudio(audio, epoch: 2), .backpressure)
     XCTAssertEqual(output.enqueueVideo(video, epoch: 2), .backpressure)
     fake.completeFlush()
-    await job.value
+    _ = await job.value
     XCTAssertEqual(output.audioEpoch, output.videoEpoch)
     XCTAssertEqual(output.audioEpoch, 2)
     XCTAssertEqual(output.enqueueAudio(audio, epoch: 2), .accepted)
@@ -41,7 +41,7 @@ import XCTest
       return
     }
     fake.completeFlush(false)
-    await job.value
+    _ = await job.value
     XCTAssertEqual(controlled.enqueueVideo(sample, epoch: 1), .failed)
   }
   func testAutomaticFlushStopsCommonClockAndBlocksBoth() async throws {
@@ -96,7 +96,7 @@ import XCTest
     }
     fake.onEvent?(.routeChanged)
     fake.completeFlush()
-    await job.value
+    _ = await job.value
     XCTAssertEqual(output.enqueueVideo(try SyntheticSamples.video(), epoch: 4), .backpressure)
     XCTAssertEqual(output.audioEpoch, 0)
     XCTAssertEqual(output.videoEpoch, 0)

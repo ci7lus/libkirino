@@ -88,7 +88,7 @@ struct AudioSelectionCommand: Sendable, Equatable {
 }
 
 enum WorkerEvent: Sendable {
-  case captions(CaptionTimeline, generation: UInt64)
+  case captions(CaptionTimeline?, generation: UInt64)
   case catalog(PlaybackCatalog, generation: UInt64)
   case media(OwnedMedia, generation: UInt64)
   case diagnostic(PlaybackDiagnostic, generation: UInt64)

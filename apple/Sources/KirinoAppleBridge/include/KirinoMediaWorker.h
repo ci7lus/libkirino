@@ -32,6 +32,7 @@ typedef struct {
 KirinoStatus kirino_apple_worker_open(const KirinoSource *, const KirinoAppleWorkerConfig *,
                                       KirinoAppleWorker **);
 KirinoCatalog *kirino_apple_worker_catalog(const KirinoAppleWorker *);
+uint64_t kirino_apple_worker_catalog_revision(const KirinoAppleWorker *);
 /* Transfers a reference, independent of the worker lifetime. */
 KirinoAppleCaptions *kirino_apple_worker_captions(const KirinoAppleWorker *);
 KirinoStatus kirino_apple_worker_next(KirinoAppleWorker *, KirinoAppleMedia **);

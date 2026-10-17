@@ -56,6 +56,7 @@ public actor PlaybackSession {
   private var catalog: PlaybackCatalog?
   private var pending: OwnedMedia?
   private var anchored = false
+  private var nativeEpoch: UInt64?
   private var inputEnded = false
   private var terminalFailure: PlaybackFailure?
   private var lastEnd = CMTime.invalid
@@ -185,6 +186,7 @@ public actor PlaybackSession {
     captionRevision &+= 1
     captionGate.update(captionScope)
     anchored = false
+    nativeEpoch = nil
     inputEnded = false
     terminalFailure = nil
     lastEnd = .invalid
@@ -369,7 +371,7 @@ public actor PlaybackSession {
     guard outputMonitor == nil else { return }
     let output = output
     outputMonitor = Task { [weak self] in
-      for await event in await output.events {
+      for await event in output.events {
         guard let self else { return }
         await self.receiveOutput(event)
       }
@@ -425,9 +427,16 @@ public actor PlaybackSession {
   func receive(_ event: WorkerEvent) async -> Bool {
     guard event.generation == generation else { return true }
     switch event {
-    case .captions(let timeline, _): captions = timeline
+    case .captions(let timeline, _):
+      captions = timeline
+      captionRevision &+= 1
+      captionGate.update(captionScope)
+      await clearCaptions()
     case .catalog(let catalog, _):
-      guard state == .preparing else { return true }
+      guard
+        state == .preparing || state == .ready || state == .playing || state == .paused
+          || state == .buffering
+      else { return true }
       guard catalog.tracks.contains(where: { $0.kind == .audio || $0.kind == .video }) else {
         fail(.unsupported)
         return true
@@ -435,7 +444,7 @@ public actor PlaybackSession {
       self.catalog = catalog
       if !catalog.finite { playbackRate = 1 }
       continuation.yield(.catalog(catalog))
-      if seeking == nil {
+      if state == .preparing, seeking == nil {
         operationDeadline?.cancel()
         operationDeadline = nil
         setState(.ready)
@@ -460,6 +469,7 @@ public actor PlaybackSession {
         return true
       }
       guard pending == nil else { return false }
+      guard await adoptNativeEpoch(media) else { return true }
       pending = media
       if seeking != nil {
         await finishSeek(with: media)
@@ -486,6 +496,44 @@ public actor PlaybackSession {
       if state == .buffering { setState(.playing) }
       _ = await pump()
     }
+    return true
+  }
+
+  private func adoptNativeEpoch(_ media: OwnedMedia) async -> Bool {
+    guard let previous = nativeEpoch else {
+      nativeEpoch = media.nativeEpoch
+      return true
+    }
+    guard media.nativeEpoch >= previous else { return false }
+    guard media.nativeEpoch != previous else { return true }
+    nativeEpoch = media.nativeEpoch
+    let position = CMSampleBufferGetPresentationTimeStamp(media.sample)
+    guard position.isNumeric else {
+      fail(.invalidValue)
+      return false
+    }
+    let token = generation
+    epoch &+= 1
+    let nextEpoch = epoch
+    history.clear()
+    replay.removeAll()
+    lastEnd = .invalid
+    outputRecovering = true
+    anchored = false
+    captionRevision &+= 1
+    captionGate.update(captionScope)
+    refreshIntent()
+    await clearCaptions()
+    await applyRate()
+    let flushed = await output.flush(at: position, epoch: nextEpoch)
+    guard token == generation, nextEpoch == epoch else { return false }
+    guard flushed else {
+      fail(.failed(code: -1))
+      return false
+    }
+    anchored = true
+    outputRecovering = false
+    refreshIntent()
     return true
   }
 

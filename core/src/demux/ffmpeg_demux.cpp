@@ -64,6 +64,7 @@ struct Operation {
 
 KirinoDemux::KirinoDemux(const KirinoSource &source, const KirinoDemuxConfig *requested)
     : io(source), config(requested ? *requested : KirinoDemuxConfig{}) {
+  decode_times.fill(AV_NOPTS_VALUE);
   if (!config.max_prepare_bytes)
     config.max_prepare_bytes = 16 * 1024 * 1024;
   if (!config.max_recovery_bytes)
@@ -187,6 +188,19 @@ KirinoStatus KirinoDemux::next(KirinoPacket **output) {
     auto *stream = format->streams[packet->native->stream_index];
     if (belongs && codec_id(stream->codecpar->codec_id) != KIRINO_CODEC_UNKNOWN) {
       auto *native = packet->native;
+      auto type = kind(stream->codecpar->codec_id);
+      auto stamp = native->dts != AV_NOPTS_VALUE ? native->dts : native->pts;
+      if ((type == KIRINO_MEDIA_VIDEO || type == KIRINO_MEDIA_AUDIO) && stamp != AV_NOPTS_VALUE &&
+          stream->id >= 0 && stream->id < 8192) {
+        auto now = av_rescale_q(stamp, stream->time_base, AVRational{1, 1000000});
+        auto previous = decode_times[stream->id];
+        if (previous != AV_NOPTS_VALUE && now < previous &&
+            uint64_t(previous) - uint64_t(now) > 1000000) {
+          ++epoch;
+          decode_times.fill(AV_NOPTS_VALUE);
+        }
+        decode_times[stream->id] = now;
+      }
       packet->view = {selected_service,
                       stream->id,
                       codec_id(stream->codecpar->codec_id),
@@ -253,6 +267,7 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
   io.seek_completed();
   ++epoch;
   pending.reset();
+  decode_times.fill(AV_NOPTS_VALUE);
   KirinoPacket *first = nullptr;
   auto status = next(&first);
   if (status != KIRINO_OK)

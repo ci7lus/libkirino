@@ -6,6 +6,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 }
+#include <array>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -33,6 +34,7 @@ struct KirinoDemux {
   AVIOContext *avio = nullptr;
   uint16_t selected_service = 0;
   uint64_t epoch = 0;
+  std::array<int64_t, 8192> decode_times;
   std::unique_ptr<KirinoPacket> pending;
   explicit KirinoDemux(const KirinoSource &, const KirinoDemuxConfig *);
   ~KirinoDemux();

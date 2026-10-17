@@ -146,6 +146,30 @@ void disconnect_is_not_finite_eof() {
   CHECK_EQ(status, KIRINO_IO_ERROR);
 }
 
+void backward_timestamp_epoch() {
+  std::ifstream file(std::string(KIRINO_TEST_ROOT) + "/.local/acceptance/pts_backward.ts",
+                     std::ios::binary);
+  CHECK(file.good());
+  fixture::Bytes bytes{std::istreambuf_iterator<char>(file), {}};
+  fixture::MemorySource memory(std::move(bytes));
+  auto demux = open(memory, 1);
+  bool changed = false;
+  for (size_t count = 0; count < 2000; ++count) {
+    KirinoPacket *raw = nullptr;
+    auto status = kirino_demux_next(demux.get(), &raw);
+    Packet packet(raw, kirino_packet_release);
+    if (status == KIRINO_END)
+      break;
+    CHECK_EQ(status, KIRINO_OK);
+    const auto &view = *kirino_packet_view(raw);
+    CHECK_EQ(view.pts.epoch, view.epoch);
+    CHECK_EQ(view.dts.epoch, view.epoch);
+    if (view.epoch > 0)
+      changed = true;
+  }
+  CHECK(changed);
+}
+
 int main() {
   try {
     for (auto size : {188, 192, 204})
@@ -156,7 +180,8 @@ int main() {
     cancel_and_nonseekable();
     missing_metadata_is_bounded();
     disconnect_is_not_finite_eof();
-    std::cout << "PASS demux 9\n";
+    backward_timestamp_epoch();
+    std::cout << "PASS demux 10\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

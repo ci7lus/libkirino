@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Generate bounded synthetic transport failures and record the exact mutations."""
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[2]
+OUTPUT = ROOT / '.local/acceptance'
+
+
+def packets(data):
+    if len(data) % 188:
+        raise ValueError('base must contain complete TS packets')
+    return [bytearray(data[n:n + 188]) for n in range(0, len(data), 188)]
+
+
+def pid(packet):
+    return ((packet[1] & 31) << 8) | packet[2]
+
+
+def payload_start(packet):
+    return 4 + (packet[4] + 1 if packet[3] & 0x20 else 0)
+
+
+def timestamp(packet):
+    start = payload_start(packet)
+    if start + 14 > 188 or packet[start:start + 3] != b'\x00\x00\x01' or not packet[start + 7] & 0x80:
+        return None
+    b = packet[start + 9:start + 14]
+    return (((b[0] & 14) << 29) | (b[1] << 22) | ((b[2] & 254) << 14) | (b[3] << 7) | (b[4] >> 1)) / 90000
+
+
+def encode(tool, name, seconds=2, width=320, channels=1, offset=0, first_pid=256, version=0, codec='mpeg2video'):
+    file = OUTPUT / f'{name}.ts'
+    command = [tool, '-v', 'error', '-nostdin', '-y', '-f', 'lavfi', '-i',
+               f'testsrc2=size={width}x{240 if width == 320 else 360}:rate=60000/1001',
+               '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', str(seconds),
+               '-vf', 'tinterlace=mode=interleave_top', '-c:v', codec,
+               *(['-q:v', '5'] if codec == 'mpeg2video' else ['-crf', '23', '-preset', 'ultrafast']),
+               '-g', '12', '-flags', '+ilme+ildct', '-field_order', 'tt', '-c:a', 'aac',
+               '-ac', str(channels), '-mpegts_service_id', '1', '-tables_version', str(version),
+               '-streamid', f'0:{first_pid}', '-streamid', f'1:{first_pid + 1}',
+               '-muxdelay', '0', '-output_ts_offset', str(offset), '-f', 'mpegts', str(file)]
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, timeout=45)
+    return file.read_bytes()
+
+
+def generate():
+    tool = shutil.which('ffmpeg')
+    if not tool:
+        raise RuntimeError('UNPERFORMED: ffmpeg fixture encoder missing')
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    manifest = json.loads((ROOT / 'tests/integration/acceptance_manifest.json').read_text())
+    steady = encode(tool, 'steady', seconds=4)
+    first = encode(tool, 'first')
+    joins = {
+        'join_resolution': first + encode(tool, 'second-resolution', width=640, offset=2, version=1),
+        'join_layout': first + encode(tool, 'second-layout', channels=6, offset=2, version=1),
+        'join_pids': first + encode(tool, 'second-pids', first_pid=512, offset=2, version=1),
+        'join_codec': first + encode(tool, 'second-codec', codec='libx264', offset=2, version=1),
+        'join_backward': first + first,
+        'join_gap': first + encode(tool, 'second-gap', offset=4, version=1),
+        'wrap': encode(tool, 'wrap', seconds=4, offset=(1 << 33) / 90000 - 2),
+    }
+    spec = importlib.util.spec_from_file_location('apple_fixtures', ROOT / 'tests/probes/generate_apple_fixtures.py')
+    captions = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(captions)
+    captions.add_captions(OUTPUT / 'steady.ts', OUTPUT / 'caption-base.ts')
+    for case in manifest['cases']:
+        recipe = case['recipe']
+        mutations = []
+        data = steady
+        if recipe in joins:
+            data = joins[recipe]
+            if recipe == 'wrap':
+                mutations.append({'operation': 'timestamp_offset', 'seconds': (1 << 33) / 90000 - 2})
+            else:
+                mutations.append({'operation': recipe, 'offset': len(first), 'before_seconds': 2})
+        elif recipe in {'drop_video_packets', 'damage_video_pes', 'damage_audio_pes', 'unaligned_transport_loss'}:
+            source = packets(steady)
+            wanted = 257 if recipe == 'damage_audio_pes' else 256
+            index = next(n for n in range(len(source) // 3, len(source))
+                         if pid(source[n]) == wanted and source[n][1] & 0x40 and timestamp(source[n]) is not None)
+            pts = timestamp(source[index])
+            offset = index * 188
+            if recipe == 'drop_video_packets':
+                removed = [n for n in range(index, len(source)) if pid(source[n]) == wanted][:3]
+                data = b''.join(p for n, p in enumerate(source) if n not in removed)
+                mutations.append({'operation': 'drop_packets', 'packet_indices': removed})
+            elif recipe == 'unaligned_transport_loss':
+                data = steady[:offset + 70] + steady[offset + 107:]
+                mutations.append({'operation': 'remove_bytes', 'offset': offset + 70, 'size': 37})
+            else:
+                start = payload_start(source[index]) + 14
+                end = min(start + 96, 188)
+                source[index][start:end] = bytes(end - start)
+                data = b''.join(source)
+                mutations.append({'operation': 'zero_bytes', 'offset': offset + start, 'size': end - start})
+            case['damage_pts_seconds'] = pts
+            case['progress_after_seconds'] = pts + 0.6
+        elif recipe == 'truncate_tail':
+            data = steady[:-188 * 7 - 53]
+            mutations.append({'operation': 'truncate', 'offset': len(data), 'size': len(steady) - len(data)})
+        elif recipe == 'bad_caption_si_crc':
+            source = packets((OUTPUT / 'caption-base.ts').read_bytes())
+            caption_index = 0
+            for index, packet in enumerate(source):
+                if pid(packet) == 0x130:
+                    if caption_index == 1:
+                        packet[-1] ^= 1
+                        mutations.append({'operation': 'caption_crc_bit', 'offset': index * 188 + 187})
+                    caption_index += 1
+            section = bytes([0x4e, 0xb0, 15, 0, 1, 0xc1, 0, 0, 0, 1, 0, 1, 0, 0x4e, 0, 0, 0, 0])
+            source.insert(6, bytearray(bytes([0x47, 0x40, 0x12, 0x10, 0]) + section + bytes([255]) * (183 - len(section))))
+            data = b''.join(source)
+            mutations.append({'operation': 'insert_bad_eit_crc', 'packet_index': 6})
+        elif recipe != 'steady':
+            raise ValueError(f'unknown recipe {recipe}')
+        file = OUTPUT / f'{case["id"]}.ts'
+        file.write_bytes(data)
+        case.update(file=file.name, size=len(data), sha256=hashlib.sha256(data).hexdigest(), mutations=mutations)
+    manifest['generator'] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    manifest['encoder'] = subprocess.check_output([tool, '-version'], text=True).splitlines()[0]
+    (OUTPUT / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    print(f'generated {len(manifest["cases"])} acceptance cases')
+
+
+if __name__ == '__main__':
+    generate()

@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import Network
+
+final class HTTPFixtureServer: @unchecked Sendable {
+  enum Mode: Sendable {
+    case range, changed, ignored, truncated, delayed, headersOnly, wrongRange,
+      unsatisfied, live, redirect
+  }
+  let body: Data
+  private let mode: Mode
+  private let redirect: URL?
+  private let listener: NWListener
+  private let queue = DispatchQueue(label: "kirino.http.fixture")
+  private let lock = NSLock()
+  private var connections: [NWConnection] = []
+  private var requestHeaders: [String] = []
+  var onRequest: (@Sendable () -> Void)?
+  private(set) var port: UInt16 = 0
+
+  init(_ mode: Mode, size: Int = 512 * 1024, redirect: URL? = nil) throws {
+    self.mode = mode
+    self.redirect = redirect
+    body = Data((0..<size).map { UInt8($0 % 251) })
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+    listener = try NWListener(using: parameters)
+    let ready = DispatchSemaphore(value: 0)
+    listener.stateUpdateHandler = { state in
+      if case .ready = state { ready.signal() }
+      if case .failed = state { ready.signal() }
+    }
+    listener.newConnectionHandler = { [weak self] connection in
+      guard let self else {
+        connection.cancel()
+        return
+      }
+      self.lock.withLock { self.connections.append(connection) }
+      connection.start(queue: self.queue)
+      self.receive(connection, data: Data())
+    }
+    listener.start(queue: queue)
+    guard ready.wait(timeout: .now() + 3) == .success, let port = listener.port else {
+      throw URLError(.cannotConnectToHost)
+    }
+    self.port = port.rawValue
+  }
+
+  var url: URL { URL(string: "http://127.0.0.1:\(port)/fixture")! }
+  var requests: [String] { lock.withLock { requestHeaders } }
+  func disconnect() {
+    lock.withLock {
+      for connection in connections { connection.cancel() }
+      connections.removeAll()
+    }
+  }
+  func stop() {
+    listener.cancel()
+    disconnect()
+  }
+  deinit { stop() }
+
+  private func receive(_ connection: NWConnection, data: Data) {
+    connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) {
+      [weak self] chunk, _, done, error in
+      guard let self else { return }
+      var received = data
+      if let chunk { received.append(chunk) }
+      if let text = String(data: received, encoding: .utf8), text.contains("\r\n\r\n") {
+        self.lock.withLock { self.requestHeaders.append(text) }
+        self.respond(connection, request: text)
+        self.onRequest?()
+      } else if !done && error == nil && received.count < 16384 {
+        self.receive(connection, data: received)
+      } else {
+        connection.cancel()
+      }
+    }
+  }
+
+  private func respond(_ connection: NWConnection, request: String) {
+    if mode == .redirect, let redirect {
+      send(
+        connection,
+        header:
+          "HTTP/1.1 302 Found\r\nLocation: \(redirect.absoluteString)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        data: Data())
+      return
+    }
+    let rangeLine = request.components(separatedBy: "\r\n").first {
+      $0.lowercased().hasPrefix("range:")
+    }
+    let bounds = rangeLine?.components(separatedBy: "=").last?.split(separator: "-")
+    let start = bounds?.first.flatMap { Int($0) } ?? 0
+    let end = min(bounds?.last.flatMap { Int($0) } ?? (body.count - 1), body.count - 1)
+    let supportsRange = mode == .range || mode == .changed || mode == .wrongRange
+    if mode == .unsatisfied || (supportsRange && start >= body.count) {
+      send(
+        connection,
+        header:
+          "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(body.count)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        data: Data())
+      return
+    }
+    let partial = supportsRange
+    let payload = partial ? body.subdata(in: start..<(end + 1)) : body
+    let responseStart = mode == .wrongRange ? start + 1 : start
+    let contentRange =
+      partial ? "Content-Range: bytes \(responseStart)-\(end)/\(body.count)\r\n" : ""
+    let etag = mode == .changed && start > 0 ? "fixture-v2" : "fixture-v1"
+    let header =
+      "HTTP/1.1 \(partial ? "206 Partial Content" : "200 OK")\r\n\(contentRange)Content-Length: \(payload.count)\r\nETag: \"\(etag)\"\r\nConnection: close\r\n\r\n"
+    if mode == .delayed || mode == .truncated || mode == .headersOnly {
+      let prefix = mode == .headersOnly ? Data() : payload.prefix(4096)
+      connection.send(content: Data(header.utf8) + prefix, completion: .contentProcessed { _ in })
+    } else {
+      send(connection, header: header, data: payload)
+    }
+  }
+
+  private func send(_ connection: NWConnection, header: String, data: Data) {
+    connection.send(
+      content: Data(header.utf8) + data,
+      completion: .contentProcessed { _ in
+        connection.send(
+          content: nil, isComplete: true, completion: .contentProcessed { _ in connection.cancel() }
+        )
+      })
+  }
+}

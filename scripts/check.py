@@ -3,8 +3,10 @@
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -14,8 +16,17 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def logged(command, log, timeout=180):
     with log.open('w') as stream:
-        result = subprocess.run([str(x) for x in command], cwd=ROOT, stdout=stream,
-                                stderr=subprocess.STDOUT, timeout=timeout)
+        with subprocess.Popen([str(x) for x in command], cwd=ROOT, stdout=stream,
+                              stderr=subprocess.STDOUT, start_new_session=True) as result:
+            try:
+                result.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(result.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                result.wait()
+                raise
     if result.returncode:
         raise RuntimeError(f'native command failed ({result.returncode}); log: {log}')
     return log.read_text(errors='replace')
@@ -26,7 +37,7 @@ def native(args, report):
         package = ROOT / 'apple/Package.swift'
         if not package.exists():
             raise RuntimeError('UNPERFORMED: Apple package does not exist')
-        text = logged(['swift', 'test', '--package-path', package.parent, '--scratch-path', ROOT / '.local/build/apple', '--filter', args.case], report / 'swift.log')
+        text = logged(['swift', 'test', '--package-path', package.parent, '--scratch-path', ROOT / '.local/build/apple', '--filter', rf'\.{re.escape(args.case)}/'], report / 'swift.log')
         matches = re.findall(r'Executed (\d+) tests?, with (\d+) tests? skipped and (\d+) failures?', text)
         if matches:
             count, skipped, failed = map(int, matches[-1])

@@ -1,0 +1,4 @@
+module KirinoAppleBridge {
+    header "KirinoInputBridge.h"
+    export *
+}

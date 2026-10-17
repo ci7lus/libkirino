@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+import XCTest
+
+@testable import KirinoPlayer
+
+final class InputTests: XCTestCase, @unchecked Sendable {
+  func testFileReadSeekAndOwnedCallbackContext() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let bytes = Data((0..<513).map { UInt8($0 % 251) })
+    try bytes.write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
+    var input: FileInput? = FileInput(url: url)
+    weak var owner = input
+    let capabilities = try await input!.open()
+    inputAssertEqual(capabilities, InputCapabilities(finite: true, seekable: true, length: 513))
+    var native: NativeInput? = try NativeInput(input!)
+    let callbacks = InputCallbacks(native!.source)
+    let source = callbacks.source
+    source.retain!(source.context)
+    input = nil
+    native = nil
+    XCTAssertNotNil(owner)
+    let result: (KirinoReadResult, [UInt8]) = await withCheckedContinuation { continuation in
+      DispatchQueue.global().async {
+        let source = callbacks.source
+        var storage = [UInt8](repeating: 0, count: 20)
+        let result = storage.withUnsafeMutableBufferPointer {
+          source.read!(source.context, $0.baseAddress, $0.count)
+        }
+        continuation.resume(returning: (result, storage))
+      }
+    }
+    inputAssertEqual(result.0.status, KIRINO_OK)
+    inputAssertEqual(result.0.count, 20)
+    inputAssertEqual(result.0.physical_offset, 0)
+    inputAssertEqual(result.1, Array(bytes.prefix(20)))
+    inputAssertEqual(source.seek!(source.context, -3, KIRINO_SEEK_END).actual_offset, 510)
+    inputAssertEqual(await InputTestDriver.read(owner!), .bytes(bytes.suffix(3), offset: 510))
+    inputAssertEqual(await InputTestDriver.read(owner!), .end)
+    source.cancel!(source.context)
+    inputAssertEqual(await InputTestDriver.read(owner!), .failure(.cancelled))
+    source.release!(source.context)
+    XCTAssertNil(owner)
+    owner = nil
+  }
+
+  func testBufferFullSuspendsProducerAndCancelWakesBothSides() async {
+    let buffer = InputBuffer(capacity: 4, offset: 20)
+    inputAssertTrue(await buffer.append(Data([1, 2, 3, 4])))
+    let started = expectation(description: "producer started")
+    let producer = Task {
+      started.fulfill()
+      return await buffer.append(Data([5]))
+    }
+    await fulfillment(of: [started], timeout: 2)
+    inputAssertEqual(buffer.peakBytes, 4)
+    inputAssertEqual(buffer.read(2), .bytes(Data([1, 2]), offset: 20))
+    inputAssertTrue(await producer.value)
+    buffer.finish(.ioError)
+    inputAssertEqual(buffer.read(8), .bytes(Data([3, 4, 5]), offset: 22))
+    inputAssertEqual(buffer.read(8), .failure(.ioError))
+
+    let empty = InputBuffer(capacity: 4)
+    let read = Task {
+      await withCheckedContinuation { continuation in
+        DispatchQueue.global().async { continuation.resume(returning: empty.read(4)) }
+      }
+    }
+    empty.cancel()
+    inputAssertEqual(await read.value, .failure(.cancelled))
+    inputAssertFalse(await empty.append(Data([1])))
+    XCTAssertLessThanOrEqual(buffer.peakBytes, 4)
+
+    let full = InputBuffer(capacity: 1)
+    inputAssertTrue(await full.append(Data([1])))
+    let blocked = Task { await full.append(Data([2])) }
+    full.cancel()
+    inputAssertFalse(await blocked.value)
+    inputAssertEqual(full.read(1), .failure(.cancelled))
+  }
+
+  func testFileRejectsMissingAndCancelledOpen() async {
+    let input = FileInput(url: URL(fileURLWithPath: "/nonexistent/kirino-input"))
+    do {
+      _ = try await input.open()
+      XCTFail("missing file accepted")
+    } catch { inputAssertEqual(error as? InputFailure, .ioError) }
+    let cancelled = FileInput(url: URL(fileURLWithPath: "/dev/null"))
+    cancelled.cancel()
+    do {
+      _ = try await cancelled.open()
+      XCTFail("cancelled open accepted")
+    } catch { inputAssertEqual(error as? InputFailure, .cancelled) }
+  }
+}

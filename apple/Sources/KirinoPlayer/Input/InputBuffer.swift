@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+
+final class InputBuffer: @unchecked Sendable {
+  private enum State {
+    case running, ended
+    case failed(InputFailure)
+    case cancelled
+  }
+  private let condition = NSCondition()
+  private var storage: [UInt8]
+  private var head = 0
+  private var count = 0
+  private var offset: UInt64
+  private var state = State.running
+  private var capacityWaiter: CheckedContinuation<Bool, Never>?
+  private var peak = 0
+  var peakBytes: Int { condition.withLock { peak } }
+  var position: UInt64 { condition.withLock { offset } }
+
+  init(capacity: Int, offset: UInt64 = 0) {
+    precondition(capacity > 0)
+    storage = [UInt8](repeating: 0, count: capacity)
+    self.offset = offset
+  }
+
+  // A single async producer suspends here; only read() blocks an OS worker.
+  func append(_ data: Data) async -> Bool {
+    var consumed = 0
+    while consumed < data.count {
+      guard await waitForSpace() else { return false }
+      let written = condition.withLock { () -> Int in
+        guard case .running = state else { return 0 }
+        let size = min(data.count - consumed, storage.count - count)
+        data.withUnsafeBytes { raw in
+          let bytes = raw.bindMemory(to: UInt8.self)
+          for index in 0..<size {
+            storage[(head + count + index) % storage.count] = bytes[consumed + index]
+          }
+        }
+        count += size
+        peak = max(peak, count)
+        condition.broadcast()
+        return size
+      }
+      guard written > 0 else { return false }
+      consumed += written
+    }
+    return true
+  }
+
+  func waitForSpace() async -> Bool {
+    await withCheckedContinuation { continuation in
+      condition.lock()
+      guard case .running = state else {
+        condition.unlock()
+        continuation.resume(returning: false)
+        return
+      }
+      if count < storage.count {
+        condition.unlock()
+        continuation.resume(returning: true)
+      } else {
+        precondition(capacityWaiter == nil)
+        capacityWaiter = continuation
+        condition.unlock()
+      }
+    }
+  }
+
+  func read(_ maximum: Int) -> InputRead {
+    guard maximum > 0 else { return .failure(.invalidRequest) }
+    condition.lock()
+    while count == 0 {
+      switch state {
+      case .running: condition.wait()
+      case .ended:
+        condition.unlock()
+        return .end
+      case .failed(let error):
+        condition.unlock()
+        return .failure(error)
+      case .cancelled:
+        condition.unlock()
+        return .failure(.cancelled)
+      }
+    }
+    let size = min(maximum, count)
+    var bytes = Data(count: size)
+    bytes.withUnsafeMutableBytes { raw in
+      let target = raw.bindMemory(to: UInt8.self)
+      for index in 0..<size { target[index] = storage[(head + index) % storage.count] }
+    }
+    let start = offset
+    offset += UInt64(size)
+    head = (head + size) % storage.count
+    count -= size
+    let waiter = capacityWaiter
+    capacityWaiter = nil
+    condition.unlock()
+    waiter?.resume(returning: true)
+    return .bytes(bytes, offset: start)
+  }
+
+  func finish(_ error: InputFailure? = nil) {
+    condition.lock()
+    if case .running = state { state = error.map(State.failed) ?? .ended }
+    let waiter = capacityWaiter
+    capacityWaiter = nil
+    condition.broadcast()
+    condition.unlock()
+    waiter?.resume(returning: false)
+  }
+
+  func cancel() {
+    condition.lock()
+    state = .cancelled
+    count = 0
+    let waiter = capacityWaiter
+    capacityWaiter = nil
+    condition.broadcast()
+    condition.unlock()
+    waiter?.resume(returning: false)
+  }
+}

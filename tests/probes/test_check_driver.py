@@ -1,15 +1,58 @@
 """Regressions: an absent, skipped or failing native test must not report PASS."""
 import os
+import fcntl
+import importlib.util
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location('check_driver', ROOT / 'scripts/check.py')
+DRIVER = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(DRIVER)
 
 
 class NativeGate(unittest.TestCase):
+    def test_swift_filter_selects_only_requested_suite(self):
+        args = SimpleNamespace(suite='apple', case='InputTests')
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(DRIVER, 'logged', return_value='Executed 1 test, with 0 failures') as logged:
+                self.assertEqual(DRIVER.native(args, Path(directory)), 1)
+            expression = logged.call_args.args[0][-1]
+            self.assertRegex('KirinoPlayerTests.InputTests/testRead', expression)
+            self.assertNotRegex('KirinoPlayerTests.HTTPInputTests/testRead', expression)
+
+    def test_deadline_terminates_descendant_holding_resource(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lock = root / 'held.lock'
+            pid = root / 'child.pid'
+            child = ('import fcntl,time,pathlib,os; '
+                     f'f=open({str(lock)!r},"w"); fcntl.flock(f,fcntl.LOCK_EX); '
+                     f'pathlib.Path({str(pid)!r}).write_text(str(os.getpid())); time.sleep(30)')
+            parent = ('import subprocess,sys,time,pathlib; '
+                      f'subprocess.Popen([sys.executable,"-c",{child!r}]); '
+                      'time.sleep(30)')
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    DRIVER.logged([sys.executable, '-c', parent], root / 'run.log', timeout=0.5)
+                self.assertTrue(pid.exists(), 'child did not reach the lock barrier')
+                with lock.open('r') as stream:
+                    try:
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        self.fail('deadline left the native test child holding a resource')
+            finally:
+                if pid.exists():
+                    try:
+                        os.kill(int(pid.read_text()), 9)
+                    except ProcessLookupError:
+                        pass
+
     def run_case(self, body, name='input'):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)

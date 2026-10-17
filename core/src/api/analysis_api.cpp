@@ -6,29 +6,16 @@
 
 namespace {
 template <class F> KirinoStatus boundary(KirinoAnalysis *a, F &&run) noexcept {
-  try {
-    return run();
-  } catch (const kirino::analysis::Limit &) {
-    if (a) {
-      a->terminal = KIRINO_LIMIT;
-      a->finished = true;
+  return kirino::api::boundary(static_cast<F &&>(run), [a](KirinoStatus status) noexcept {
+    if (!a)
+      return;
+    a->terminal = status;
+    a->finished = true;
+    if (status == KIRINO_LIMIT) {
       a->framing.clear();
       a->assembler.reset();
     }
-    return KIRINO_LIMIT;
-  } catch (const std::bad_alloc &) {
-    if (a) {
-      a->terminal = KIRINO_NO_MEMORY;
-      a->finished = true;
-    }
-    return KIRINO_NO_MEMORY;
-  } catch (...) {
-    if (a) {
-      a->terminal = KIRINO_INVALID_DATA;
-      a->finished = true;
-    }
-    return KIRINO_INVALID_DATA;
-  }
+  });
 }
 } // namespace
 

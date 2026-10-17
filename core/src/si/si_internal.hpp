@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "api/status_boundary.hpp"
 #include "detail/section_assembler.hpp"
 #include "detail/table_parser.hpp"
 #include "detail/time_table.hpp"
@@ -47,7 +48,9 @@ struct Text {
 
 std::span<const std::byte> bytes(std::span<const uint8_t>);
 
-struct Limit {};
+struct Limit : kirino::api::Error {
+  Limit() : Error{KIRINO_LIMIT} {}
+};
 } // namespace kirino::analysis
 
 struct KirinoSISnapshot {

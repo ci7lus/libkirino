@@ -1,21 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "decode/decoder_internal.hpp"
 #include <memory>
-
-namespace {
-template <class F> KirinoStatus boundary(F &&f) noexcept {
-  try {
-    return f();
-  } catch (const kirino::decode::Error &e) {
-    return e.status;
-  } catch (const std::bad_alloc &) {
-    return KIRINO_NO_MEMORY;
-  } catch (...) {
-    return KIRINO_INVALID_DATA;
-  }
-}
-} // namespace
-
+using kirino::api::boundary;
 extern "C" {
 KirinoStatus kirino_decoder_create(const KirinoTrackView *track,
                                    const KirinoDecodeConfig *requested, KirinoDecoder **out) {

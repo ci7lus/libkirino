@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "api/status_boundary.hpp"
 #include "demux/demux_internal.hpp"
 #include "timestamp_domain.hpp"
 #include <kirino/decode.h>
@@ -13,9 +14,7 @@ extern "C" {
 #include <optional>
 
 namespace kirino::decode {
-struct Error {
-  KirinoStatus status;
-};
+using Error = kirino::api::Error;
 
 struct PacketTime {
   KirinoTime pts, dts, duration;

@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "api/status_boundary.hpp"
 #include "demux/demux_internal.hpp"
-#include <new>
-
-namespace {
-template <class F> KirinoStatus boundary(F &&operation) noexcept {
-  try {
-    return operation();
-  } catch (const std::bad_alloc &) {
-    return KIRINO_NO_MEMORY;
-  } catch (...) {
-    return KIRINO_INVALID_DATA;
-  }
-}
-} // namespace
+using kirino::api::boundary;
 
 extern "C" KirinoStatus kirino_demux_open(const KirinoSource *source,
                                           const KirinoDemuxConfig *config, KirinoDemux **output) {

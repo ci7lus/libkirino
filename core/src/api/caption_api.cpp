@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "api/status_boundary.hpp"
 #include "caption/caption_internal.hpp"
-
-namespace {
-template <class F> KirinoStatus boundary(F &&f) noexcept {
-  try {
-    return f();
-  } catch (const std::bad_alloc &) {
-    return KIRINO_NO_MEMORY;
-  } catch (...) {
-    return KIRINO_INVALID_DATA;
-  }
-}
-} // namespace
-
+using kirino::api::boundary;
 extern "C" {
 KirinoStatus kirino_caption_create(const KirinoCaptionConfig *config, KirinoCaption **out) {
   if (!out)
@@ -33,7 +22,11 @@ KirinoStatus kirino_caption_feed(KirinoCaption *c, const KirinoPacket *p) {
   auto *v = kirino_packet_view(p);
   if (!c || !v)
     return KIRINO_INVALID_DATA;
-  return boundary([&] { return c->feed(*v); });
+  return boundary([&] { return c->feed(*v); },
+                  [c](KirinoStatus) noexcept {
+                    c->decoder.reset();
+                    c->state.assembly.discard();
+                  });
 }
 
 KirinoStatus kirino_caption_render(KirinoCaption *c, KirinoTime t, int32_t w, int32_t h,
@@ -43,13 +36,15 @@ KirinoStatus kirino_caption_render(KirinoCaption *c, KirinoTime t, int32_t w, in
   *out = nullptr;
   if (!c)
     return KIRINO_INVALID_DATA;
-  return boundary([&] {
-    auto image = std::make_unique<KirinoCaptionImage>();
-    auto s = c->render(t, w, h, *image);
-    if (s == KIRINO_OK)
-      *out = image.release();
-    return s;
-  });
+  return boundary(
+      [&] {
+        auto image = std::make_unique<KirinoCaptionImage>();
+        auto s = c->render(t, w, h, *image);
+        if (s == KIRINO_OK)
+          *out = image.release();
+        return s;
+      },
+      [c](KirinoStatus) noexcept { c->rendered_serial = 0; });
 }
 
 void kirino_caption_reset(KirinoCaption *c, uint64_t e) {

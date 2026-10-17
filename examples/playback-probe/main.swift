@@ -10,6 +10,7 @@ struct Options {
   let fixture: URL
   let duration: Double
   let report: URL
+  let audible: Bool
   init() throws {
     var values: [String: String] = [:]
     var arguments = Array(CommandLine.arguments.dropFirst())
@@ -28,6 +29,11 @@ struct Options {
     fixture = URL(fileURLWithPath: file)
     duration = seconds
     report = URL(fileURLWithPath: output)
+    let audio = values["--audio"] ?? "muted"
+    guard ["muted", "audible"].contains(audio) else {
+      throw NSError(domain: "PlaybackProbe", code: 2)
+    }
+    audible = audio == "audible"
   }
 }
 
@@ -103,6 +109,7 @@ struct Report: Encodable {
   var timingStatus = "unverified"
   var status = "running"
   var failure: String?
+  var audioOutput = "muted"
   var lastObservation: PlaybackObservation?
   var recentObservations: [PlaybackObservation] = []
 }
@@ -120,7 +127,7 @@ func sourceHash(_ url: URL) throws -> String {
 func runtimeImages() throws -> [RuntimeImage] {
   let prefixes = [
     "libkirino_", "libKirinoDeinterlace", "libavcodec", "libavformat", "libavfilter", "libavutil",
-    "libswscale", "libswresample", "libaribcaption",
+    "libswscale", "libswresample", "libaribcaption", "KirinoAppleBridge",
   ]
   var result = [
     RuntimeImage(
@@ -217,7 +224,9 @@ func residentBytes() -> UInt64? {
       report = current
       let session = await PlaybackSession()
       self.session = session
-      await session.setMuted(true)
+      current.audioOutput =
+        options.audible ? "audible requested; external verification required" : "muted"
+      await session.setMuted(!options.audible)
       _ = try await session.prepare(.file(options.fixture))
       show(session)
       try await session.play()

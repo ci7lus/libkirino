@@ -36,3 +36,4 @@
 - [Apple入力API](api/apple-input.md)
 - [Apple再生API](api/apple-playback.md)
 - [開発・試験・Finder拡張のビルド](development.md)
+- [SDKの再ビルド](../packaging/REBUILD.md)

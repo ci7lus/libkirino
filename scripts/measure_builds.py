@@ -60,6 +60,7 @@ def main():
         started = time.monotonic()
         with ctx:
             result = build(argparse.Namespace(destination=args.destination, deps_prefix=prefix,
+                                              package=None, playback_seconds=None, audible=False,
                                               build_root=root, jobs=4, fixture=None,
                                               development_team=None, device=None))
         log = (root / 'build.log').read_text()
@@ -79,6 +80,7 @@ def main():
             # Restore the compiled baseline outside the measured interval, so a
             # subsequent shared-only change does not also recompile Swift back.
             build(argparse.Namespace(destination=args.destination, deps_prefix=prefix,
+                                     package=None, playback_seconds=None, audible=False,
                                      build_root=root, jobs=4, fixture=None,
                                      development_team=None, device=None))
             (root / f'{label}-restore.log').write_text((root / 'build.log').read_text())

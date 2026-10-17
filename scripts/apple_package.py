@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""Generate a private, relocatable Swift package with shared native dependencies."""
+import argparse
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from apple_consumer import ROOT, build_native, linked, run, verify_prefix
+from dependencies import DESTINATIONS, digest
+
+BRIDGE = 'KirinoAppleBridge'
+
+
+def runtime_closure(entry, directories):
+    candidates = {}
+    for directory in directories:
+        for file in directory.glob('*.dylib'):
+            name = subprocess.check_output(['otool', '-D', file], text=True).splitlines()[-1].strip()
+            key = Path(name).name
+            if key in candidates and digest(candidates[key]) != digest(file):
+                raise ValueError(f'ambiguous library: {key}')
+            candidates[key] = file.resolve()
+    closure, pending = {}, [entry]
+    while pending:
+        for name in linked(pending.pop()):
+            if name.startswith(('/System/Library/', '/usr/lib/')):
+                continue
+            key = Path(name).name
+            if key == entry.name:
+                continue
+            if not name.startswith('@rpath/') or key not in candidates:
+                raise ValueError(f'missing or nonportable library: {name}')
+            if key not in closure:
+                closure[key] = candidates[key]
+                pending.append(candidates[key])
+    return closure
+
+
+def bridge_headers(framework):
+    headers = framework / 'Headers'
+    headers.mkdir(parents=True)
+    source = ROOT / 'apple/Sources/KirinoAppleBridge/include'
+    for file in [*source.glob('*.h'), *(ROOT / 'core/include/kirino').glob('*.h')]:
+        content = re.sub(r'(["<])kirino/', r'\1KirinoAppleBridge/', file.read_text())
+        (headers / file.name).write_text(content)
+    modules = framework / 'Modules'
+    modules.mkdir()
+    (modules / 'module.modulemap').write_text(
+        'framework ' + (source / 'module.modulemap').read_text())
+
+
+def rpaths(binary):
+    lines = subprocess.check_output(['otool', '-l', binary], text=True).splitlines()
+    return [lines[i + 2].strip().split(' ')[1] for i, line in enumerate(lines)
+            if line.strip() == 'cmd LC_RPATH']
+
+
+def prepare_binary(binary, relative_rpath, log):
+    for path in rpaths(binary):
+        run(['install_name_tool', '-delete_rpath', path, binary], log)
+    run(['install_name_tool', '-add_rpath', relative_rpath, binary], log)
+    run(['codesign', '--force', '--sign', '-', '--timestamp=none', binary], log)
+
+
+def validate_binary(binary, destination):
+    platform = {'macos-arm64': 'MACOS', 'ios-arm64': 'IOS',
+                'ios-simulator-arm64': 'IOSSIMULATOR'}[destination]
+    minimum = DESTINATIONS[destination][2]
+    version = subprocess.check_output(['xcrun', 'vtool', '-show-build', binary], text=True)
+    if not re.search(rf'platform {platform}\s', version) or not re.search(
+            rf'minos {re.escape(minimum)}(?:\s|\.0\s)', version):
+        raise ValueError(f'wrong platform or minimum OS: {binary.name}')
+    if subprocess.check_output(['lipo', '-archs', binary], text=True).strip() != 'arm64':
+        raise ValueError(f'wrong architecture: {binary.name}')
+    if any(path.startswith('/') for path in rpaths(binary)):
+        raise ValueError(f'absolute runtime search path: {binary.name}')
+
+
+def build_slice(destination, prefix, root, log, jobs):
+    root.mkdir(parents=True)
+    build_native(destination, prefix, root, log, jobs, 'Release')
+    sdk, triple, _ = DESTINATIONS[destination]
+    sdk_path = subprocess.check_output(['xcrun', '--sdk', sdk, '--show-sdk-path'], text=True).strip()
+    framework = root / f'{BRIDGE}.framework'
+    bridge_headers(framework)
+    binary = framework / BRIDGE
+    source = ROOT / 'apple/Sources/KirinoAppleBridge'
+    run(['xcrun', '--sdk', sdk, 'clang++', '-dynamiclib', '-std=c++20', '-fobjc-arc', '-O2',
+         '-target', triple, '-isysroot', sdk_path, '-Wl,-headerpad_max_install_names',
+         '-install_name', f'@rpath/{BRIDGE}.framework/{BRIDGE}',
+         '-I', source / 'include', '-I', ROOT / 'core/src', '-I', ROOT / 'deinterlace/include',
+         '-I', prefix / 'include', *sorted(source.glob('*.mm')),
+         '-L', root / 'core', '-lkirino_core', '-L', root / 'deinterlace', '-lKirinoDeinterlace',
+         '-L', prefix / 'lib', '-lavutil', '-lswscale', '-lswresample',
+         '-framework', 'Foundation', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
+         '-framework', 'AudioToolbox', '-o', binary], log)
+    closure = runtime_closure(binary, [root / 'core', root / 'deinterlace', prefix / 'lib'])
+    libraries = root / 'libraries'
+    libraries.mkdir()
+    for name, source_library in closure.items():
+        target = libraries / name
+        shutil.copy2(source_library, target)
+        prepare_binary(target, '@loader_path', log)
+        validate_binary(target, destination)
+    metadata = {'CFBundleExecutable': BRIDGE, 'CFBundleIdentifier': 'org.libkirino.apple-bridge',
+                'CFBundleName': BRIDGE, 'CFBundlePackageType': 'FMWK', 'CFBundleVersion': '1',
+                'CFBundleShortVersionString': '0.1.0',
+                'MinimumOSVersion': DESTINATIONS[destination][2]}
+    if destination == 'macos-arm64':
+        version = framework / 'Versions/A'
+        (version / 'Resources').mkdir(parents=True)
+        for name in [BRIDGE, 'Headers', 'Modules']:
+            (framework / name).rename(version / name)
+            (framework / name).symlink_to(f'Versions/Current/{name}')
+        (framework / 'Versions/Current').symlink_to('A')
+        (framework / 'Resources').symlink_to('Versions/Current/Resources')
+        info = version / 'Resources/Info.plist'
+        binary = version / BRIDGE
+    else:
+        info = framework / 'Info.plist'
+    info.write_bytes(plistlib.dumps(metadata))
+    prepare_binary(binary, '@loader_path/../../..' if destination == 'macos-arm64'
+                   else '@loader_path/..', log)
+    validate_binary(binary, destination)
+    return framework, libraries
+
+
+def package_manifest(native_targets):
+    targets = [BRIDGE, *native_targets]
+    dependencies = json.dumps(targets)
+    if len(targets) > 1:
+        dependencies = '[\n' + ''.join(f'        "{name}",\n' for name in targets) + '      ]'
+    binaries = '\n'.join(f'    .binaryTarget(\n'
+                         f'      name: "{name}",\n'
+                         f'      path: "Artifacts/{name}.xcframework"),'
+                         for name in targets)
+    return f'''// swift-tools-version: 6.0
+// SPDX-License-Identifier: MPL-2.0
+import PackageDescription
+
+let package = Package(
+  name: "KirinoPlayer",
+  platforms: [.macOS("15.4"), .iOS("18.4")],
+  products: [.library(name: "KirinoPlayer", targets: ["KirinoPlayer"])],
+  targets: [
+{binaries}
+    .target(
+      name: "KirinoPlayer",
+      dependencies: {dependencies}),
+  ]
+)
+'''
+
+
+def generate(args):
+    bindings = {}
+    lock = json.loads((ROOT / 'dependencies/lock.json').read_text())
+    for binding in args.prefix:
+        destination, path = binding.split('=', 1)
+        if destination not in DESTINATIONS or destination in bindings:
+            raise ValueError(f'unknown or repeated destination: {destination}')
+        prefix = Path(path).resolve()
+        manifest_hash = verify_prefix(prefix, destination)
+        identity = json.loads((prefix / 'manifest.json').read_text())['identity']
+        if identity['lock']['dependencies'] != lock['dependencies']:
+            raise ValueError(f'dependency lock mismatch: {destination}')
+        if 'work_source_hashes' in identity:
+            raise ValueError('modified-source prefixes need a separate provenance workflow')
+        bindings[destination] = (prefix, manifest_hash, identity)
+    output = args.output.resolve()
+    if output.exists():
+        raise ValueError('output already exists; choose a new output directory')
+    root = args.build_root.resolve()
+    if root == output or root in output.parents or output in root.parents:
+        raise ValueError('output and build root must not overlap')
+    if root.exists():
+        raise ValueError('build root already exists; choose a new build directory')
+    root.mkdir(parents=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    log = root / 'build.log'
+    stage = Path(tempfile.mkdtemp(prefix='package-', dir=root))
+    artifacts = stage / 'Artifacts'
+    artifacts.mkdir()
+    slices, library_names = {}, None
+    try:
+        for destination, (prefix, _, _) in bindings.items():
+            framework, libraries = build_slice(destination, prefix, root / destination, log, args.jobs)
+            names = sorted(p.name for p in libraries.iterdir())
+            if library_names is not None and names != library_names:
+                raise ValueError('destinations have different native runtime closures')
+            library_names = names
+            slices[destination] = (framework, libraries)
+        native_targets = {'KirinoNative_' + re.sub(r'[^A-Za-z0-9_]', '_',
+                          name.removeprefix('lib').removesuffix('.dylib')): name
+                          for name in library_names}
+        for target, name in {BRIDGE: None, **native_targets}.items():
+            command = ['xcodebuild', '-create-xcframework']
+            for framework, libraries in slices.values():
+                command += ['-framework', framework] if name is None else ['-library', libraries / name]
+            run([*command, '-output', artifacts / f'{target}.xcframework'], log)
+        for framework in (artifacts / f'{BRIDGE}.xcframework').rglob(f'{BRIDGE}.framework'):
+            run(['codesign', '--force', '--sign', '-', '--timestamp=none', framework], log)
+        shutil.copytree(ROOT / 'apple/Sources/KirinoPlayer', stage / 'Sources/KirinoPlayer')
+        (stage / 'Package.swift').write_text(package_manifest(native_targets))
+        shutil.copy2(ROOT / 'LICENSE', stage / 'LICENSE')
+        shutil.copytree(ROOT / 'dependencies', stage / 'Provenance/dependencies')
+        shutil.copytree(ROOT / 'docs', stage / 'Provenance/docs')
+        (stage / 'README.md').write_text('''# KirinoPlayerのローカル開発用パッケージ
+
+このディレクトリをローカルのSwiftパッケージとして追加し、`KirinoPlayer` 製品を選択してください。
+Xcodeがブリッジのフレームワークとネイティブの動的ライブラリを自動で組み込みます。
+`KIRINO_*` 環境変数やリンカーの検索パスの設定、手動のコピーフェーズは不要です。
+`Provenance.json` に記載したビルド先だけを収録しています。
+
+パッケージ内のSwiftソースは編集できます。ネイティブコードやブリッジを変更したら、
+libkirinoのソースチェックアウトで `scripts/apple_package.py` を実行し、ネイティブ成果物を再生成してください。
+`Provenance.json` には、リビジョン、未コミットの変更の有無、ソースのハッシュ、
+依存ライブラリの元のインストール先にあるマニフェストのハッシュ、依存関係の固定情報を記録しています。
+対応するソースチェックアウトとツールチェーンを使ってください。
+このパッケージには、ネイティブコードのソースツリー全体は収録していません。
+`scripts/dependencies.py` で依存ライブラリをビルドし、ビルド先ごとに `--prefix DESTINATION=PATH` を1つ指定してください。
+`--output` と `--build-root` には新しいパスを指定してください。
+ソースURL、ライセンス、パッチ、依存ライブラリの再ビルド、検証範囲は
+`Provenance/docs/development.md` と `Provenance/dependencies/NOTICE.md` を参照してください。
+
+libkirinoには `LICENSE` が適用されます。
+`Licenses/` には、ビルド先ごとに依存ライブラリのライセンス本文とファイルの告知を収録しています。
+ネイティブライブラリは動的リンクです。
+この成果物は非公開の開発用です。一般配布やストアの要件への適合は、この成果物が示す範囲に含まれません。
+''')
+        records = {}
+        for destination, (prefix, manifest_hash, identity) in bindings.items():
+            shutil.copytree(prefix / 'share/licenses', stage / 'Licenses' / destination)
+            records[destination] = {'prefixManifestSHA256': manifest_hash,
+                                    'target': identity['target'], 'minimumOS': identity['minimum_os'],
+                                    'dependencyLock': identity['lock'], 'sdkVersion': identity['sdk_version']}
+            if verify_prefix(prefix, destination) != manifest_hash:
+                raise ValueError(f'dependency manifest changed during packaging: {destination}')
+        record = {'schema': 1, 'privateDevelopmentOnly': True,
+                  'revision': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
+                                                      text=True).strip(),
+                  'dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT)),
+                  'generatorSHA256': digest(Path(__file__)), 'destinations': records,
+                  'nativeTargets': native_targets,
+                  'sourceHashes': {str(p.relative_to(ROOT)): digest(p)
+                                   for folder in ['core', 'deinterlace', 'apple/Sources']
+                                   for p in sorted((ROOT / folder).rglob('*'))
+                                   if p.is_file() and not p.is_symlink()},
+                  'files': {str(p.relative_to(stage)): digest(p) for p in sorted(stage.rglob('*'))
+                            if p.is_file()}}
+        (stage / 'Provenance.json').write_text(json.dumps(record, indent=2) + '\n')
+        shutil.move(stage, output)
+        (root / 'report.json').write_text(json.dumps(
+            {'package': str(output), 'destinations': list(bindings), 'log': str(log)}, indent=2) + '\n')
+        print(f'GENERATED {output}; native closure {len(native_targets)} libraries')
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--prefix', action='append', required=True, metavar='DESTINATION=PATH')
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--build-root', type=Path, required=True)
+    parser.add_argument('--jobs', type=int, default=4)
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error('--jobs must be positive')
+    try:
+        generate(args)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f'FAIL package: {error}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

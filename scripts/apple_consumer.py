@@ -41,6 +41,22 @@ def linked(file):
     return [line.strip().split(' (')[0] for line in output.splitlines()[1:]]
 
 
+def build_native(destination, prefix, root, log, jobs, configuration='Debug'):
+    sdk, _, minimum = DESTINATIONS[destination]
+    configure = ['-G', 'Ninja', f'-DCMAKE_BUILD_TYPE={configuration}', '-DBUILD_TESTING=OFF',
+                 '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}']
+    if destination != 'macos-arm64':
+        sdk_path = subprocess.check_output(['xcrun', '--sdk', sdk, '--show-sdk-path'], text=True).strip()
+        configure += ['-DCMAKE_SYSTEM_NAME=iOS', '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY',
+                      f'-DCMAKE_OSX_SYSROOT={sdk_path}']
+    for source, subdir, key, target in [
+        (ROOT, 'core', 'KIRINO_DEPS_PREFIX', 'kirino_core'),
+        (ROOT / 'deinterlace', 'deinterlace', 'KD_FFMPEG_PREFIX', 'KirinoDeinterlace'),
+    ]:
+        run(['cmake', '-S', source, '-B', root / subdir, *configure, f'-D{key}={prefix}'], log)
+        run(['cmake', '--build', root / subdir, '--target', target, '--parallel', str(jobs)], log)
+
+
 def embed(app, executable, libraries, macos, identity):
     frameworks = app / ('Contents/Frameworks' if macos else 'Frameworks')
     frameworks.mkdir(exist_ok=True, parents=True)
@@ -91,8 +107,10 @@ def embed(app, executable, libraries, macos, identity):
 def build(args):
     started = time.monotonic()
     destination = args.destination
-    prefix = args.deps_prefix.resolve()
-    manifest_hash = verify_prefix(prefix, destination)
+    prefix = args.deps_prefix.resolve() if args.deps_prefix else None
+    package = args.package.resolve() if args.package else None
+    manifest_hash = (digest(package / 'Provenance.json') if package
+                     else verify_prefix(prefix, destination))
     root = args.build_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     log = root / 'build.log'
@@ -100,30 +118,31 @@ def build(args):
     sdk, _, minimum = DESTINATIONS[destination]
     macos = destination == 'macos-arm64'
     env = os.environ.copy()
-    env.update(KIRINO_DEPS_PREFIX=str(prefix), KIRINO_CORE_BUILD=str(root / 'core'),
-               KIRINO_DEINTERLACE_BUILD=str(root / 'deinterlace'))
-    configure = ['-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Debug', '-DBUILD_TESTING=OFF',
-                 '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}']
-    if not macos:
-        sdk_path = subprocess.check_output(['xcrun', '--sdk', sdk, '--show-sdk-path'], text=True).strip()
-        configure += ['-DCMAKE_SYSTEM_NAME=iOS', '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY',
-                      f'-DCMAKE_OSX_SYSROOT={sdk_path}']
-    cmake = shutil.which('cmake')
-    if not cmake:
-        raise ValueError('CMake >=3.28 required')
-    for source, subdir, key, targets in [
-        (ROOT, 'core', 'KIRINO_DEPS_PREFIX', ['kirino_core']),
-        (ROOT / 'deinterlace', 'deinterlace', 'KD_FFMPEG_PREFIX', ['KirinoDeinterlace']),
-    ]:
-        run([cmake, '-S', source, '-B', root / subdir, *configure, f'-D{key}={prefix}'], log, env)
-        run([cmake, '--build', root / subdir, '--target', *targets, '--parallel', str(args.jobs)], log, env)
+    if package:
+        for key in ('KIRINO_DEPS_PREFIX', 'KIRINO_CORE_BUILD', 'KIRINO_DEINTERLACE_BUILD'):
+            env.pop(key, None)
+    else:
+        env.update(KIRINO_DEPS_PREFIX=str(prefix), KIRINO_CORE_BUILD=str(root / 'core'),
+                   KIRINO_DEINTERLACE_BUILD=str(root / 'deinterlace'))
+        build_native(destination, prefix, root, log, args.jobs)
     native_seconds = time.monotonic() - started
     tool = shutil.which('xcodegen')
     required = json.loads((ROOT / 'dependencies/lock.json').read_text())['tools']['xcodegen']['version']
     if not tool or subprocess.check_output([tool, '--version'], text=True).strip() != f'Version: {required}':
         raise ValueError(f'XcodeGen {required} required')
-    project = ROOT / 'examples/apple-player/KirinoExample.xcodeproj'
-    run([tool, 'generate', '--spec', ROOT / 'examples/apple-player/project.yml'], log, env)
+    consumer = root / 'consumer'
+    if consumer.exists():
+        shutil.rmtree(consumer)
+    shutil.copytree(ROOT / 'examples/apple-player', consumer,
+                    ignore=shutil.ignore_patterns('*.xcodeproj'))
+    spec = (consumer / 'project.yml').read_text().replace(
+        '../../apple', json.dumps(os.path.relpath(package or ROOT / 'apple', consumer)))
+    if args.playback_seconds:
+        shutil.copy2(ROOT / 'examples/playback-probe/main.swift', consumer / 'main.swift')
+        spec = spec.replace('sources: [Shared, macOS]', 'sources: [main.swift]')
+    (consumer / 'project.yml').write_text(spec)
+    project = consumer / 'KirinoExample.xcodeproj'
+    run([tool, 'generate', '--spec', consumer / 'project.yml'], log, env)
     scheme = 'KirinoMac' if macos else 'KirinoIOS'
     generic = {'macos-arm64': 'macOS', 'ios-arm64': 'iOS', 'ios-simulator-arm64': 'iOS Simulator'}[destination]
     xcode_started = time.monotonic()
@@ -153,12 +172,15 @@ def build(args):
         file.write_bytes(subprocess.check_output(['codesign', '-d', '--entitlements', ':-', app],
                                                 stderr=subprocess.DEVNULL))
         entitlements = ['--entitlements', file]
-    frameworks = embed(app, executable, [root / 'core', root / 'deinterlace', prefix / 'lib'], macos, identity)
-    binaries = [executable, *executable.parent.glob('*.dylib'), *frameworks.glob('*.dylib')]
+    frameworks = (app / ('Contents/Frameworks' if macos else 'Frameworks') if package else
+                  embed(app, executable, [root / 'core', root / 'deinterlace', prefix / 'lib'], macos, identity))
+    embedded = [*frameworks.glob('*.dylib'),
+                *(f / f.stem for f in frameworks.glob('*.framework'))]
+    binaries = [executable, *executable.parent.glob('*.dylib'), *embedded]
     for binary in binaries:
         for name in linked(binary):
             if name.startswith('@rpath/'):
-                if not any((folder / Path(name).name).is_file()
+                if not any((folder / name.removeprefix('@rpath/')).is_file()
                            for folder in (frameworks, executable.parent)):
                     raise ValueError(f'unembedded runtime dependency: {name}')
             elif not name.startswith(('/System/Library/', '/usr/lib/')):
@@ -174,20 +196,32 @@ def build(args):
     subprocess.run(['codesign', '--force', '--sign', identity, *entitlements, app], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     record = {'destination': destination, 'app': str(app), 'executable': str(executable),
-              'dependencyManifestSHA256': manifest_hash, 'nativeSeconds': native_seconds,
+              'inputMode': 'package' if package else 'source',
+              'packageProvenanceSHA256' if package else 'dependencyManifestSHA256': manifest_hash,
+              'nativeSeconds': native_seconds,
               'xcodeSeconds': xcode_seconds, 'assemblySeconds': time.monotonic() - assembly_started,
               'elapsedSeconds': time.monotonic() - started,
-              'embedded': {f.name: digest(f) for f in frameworks.glob('*.dylib')},
+              'embedded': {str(f.relative_to(frameworks)): digest(f) for f in embedded},
               'runtime': 'unperformed', 'log': str(log)}
-    if args.fixture and macos:
+    if args.playback_seconds:
+        command = [executable, '--fixture', args.fixture.resolve(), '--duration', str(args.playback_seconds),
+                   '--report', root / 'playback.json', '--audio', 'audible' if args.audible else 'muted']
+        result = subprocess.run(command, env=env, capture_output=True, text=True,
+                                timeout=args.playback_seconds * 3 + 60)
+        (root / 'runtime.log').write_text(result.stdout + result.stderr)
+        playback = json.loads((root / 'playback.json').read_text())
+        if result.returncode or playback['status'] != 'completed':
+            raise ValueError('consumer presentation failed; see playback.json and runtime.log')
+        record['runtime'] = 'presentation pass; sound requires external observation'
+    elif args.fixture and macos:
         env['KIRINO_CONSUMER_CHECK'] = str(args.fixture.resolve())
         env['DYLD_PRINT_LIBRARIES'] = '1'
         result = subprocess.run([executable], env=env, capture_output=True, text=True, timeout=30)
         (root / 'runtime.log').write_text(result.stdout + result.stderr)
         if result.returncode or 'consumer tracks=' not in result.stdout:
             raise ValueError('consumer runtime failed; see runtime.log')
-        for binary in frameworks.glob('*.dylib'):
-            if str(binary) not in result.stderr:
+        for binary in embedded:
+            if str(binary) not in result.stderr and str(binary.resolve()) not in result.stderr:
                 raise ValueError(f'runtime did not load embedded {binary.name}')
         record['runtime'] = result.stdout.strip()
     if args.device:
@@ -206,7 +240,7 @@ def build(args):
         lines = [line for line in result.splitlines() if line.startswith('consumer ')]
         if not any(re.match(r'consumer tracks=[1-9][0-9]* ffmpeg=', line) for line in lines):
             raise ValueError('device native prepare/version check failed; see runtime.log')
-        for binary in frameworks.glob('*.dylib'):
+        for binary in embedded:
             if f'consumer embedded={binary.name}' not in lines:
                 raise ValueError(f'device did not load embedded {binary.name}')
         record['runtime'] = '\n'.join(lines)
@@ -220,20 +254,30 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['build'])
     parser.add_argument('--destination', choices=DESTINATIONS, required=True)
-    parser.add_argument('--deps-prefix', type=Path, required=True)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument('--deps-prefix', type=Path)
+    inputs.add_argument('--package', type=Path, help='generated local package; use Xcode automatic embedding')
     parser.add_argument('--build-root', type=Path)
     parser.add_argument('--fixture', type=Path)
+    parser.add_argument('--playback-seconds', type=float)
+    parser.add_argument('--audible', action='store_true')
     parser.add_argument('--development-team')
     parser.add_argument('--device', help='install and execute the development check on this physical device')
     parser.add_argument('--jobs', type=int, default=4)
     args = parser.parse_args()
+    if args.playback_seconds is not None and (not args.package or args.destination != 'macos-arm64'
+            or not args.fixture or not 0 < args.playback_seconds <= 86400):
+        parser.error('--playback-seconds requires --package, macos-arm64 and --fixture, and 0 < seconds <= 86400')
+    if args.audible and not args.playback_seconds:
+        parser.error('--audible requires --playback-seconds')
     if args.device and (args.destination != 'ios-arm64' or not args.development_team or not args.fixture):
         parser.error('--device requires ios-arm64, --development-team and --fixture')
     if args.fixture and args.destination != 'macos-arm64' and not args.device:
         parser.error('iOS runtime --fixture requires --device')
     if args.jobs < 1:
         parser.error('jobs must be positive')
-    args.build_root = args.build_root or ROOT / '.local/build/consumer' / args.destination
+    default_root = '.local/build/package-consumer' if args.package else '.local/build/consumer'
+    args.build_root = args.build_root or ROOT / default_root / args.destination
     try:
         build(args)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

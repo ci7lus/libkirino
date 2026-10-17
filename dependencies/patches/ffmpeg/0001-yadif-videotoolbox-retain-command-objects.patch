@@ -1,0 +1,13 @@
+--- a/libavfilter/vf_yadif_videotoolbox.m
++++ b/libavfilter/vf_yadif_videotoolbox.m
+@@ -73,8 +73,8 @@
+                         int tff) API_AVAILABLE(macos(10.11), ios(8.0))
+ {
+     YADIFVTContext *s = ctx->priv;
+-    id<MTLCommandBuffer> buffer = s->mtlQueue.commandBuffer;
+-    id<MTLComputeCommandEncoder> encoder = buffer.computeCommandEncoder;
++    id<MTLCommandBuffer> buffer = [s->mtlQueue.commandBuffer retain];
++    id<MTLComputeCommandEncoder> encoder = [buffer.computeCommandEncoder retain];
+     struct mtlYadifParams *params = (struct mtlYadifParams *)s->mtlParamsBuffer.contents;
+     *params = (struct mtlYadifParams){
+         .channels = channels,

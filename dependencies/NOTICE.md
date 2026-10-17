@@ -1,5 +1,8 @@
 # 依存ライブラリの出典とライセンス
 
+## 著作権表示
+
+YADIFのVideoToolbox実装とMetalシェーダーはFFmpegに含まれます。これらにはPhilip LangdaleとAman Karmaniの著作権表示およびLGPL-2.1-or-laterの告知が適用されます。[LGPL-2.1のライセンス本文](patches/ffmpeg/COPYING.LGPLv2.1)  
 ## パッチと対応ソース
 
 | 依存ライブラリ | 固定したソース | ライセンスと構成 |

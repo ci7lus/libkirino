@@ -8,7 +8,16 @@
       "sha256": "05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41",
       "source_dir": "ffmpeg-8.0.1",
       "license": "LGPL-2.1-or-later",
-      "patches": [],
+      "patches": [
+        {
+          "path": "dependencies/patches/ffmpeg/0001-yadif-videotoolbox-retain-command-objects.patch",
+          "sha256": "524ba83647690ac657090b4b7fcaa3e7586096c729292ddb8a6b73cceb3ca96a"
+        },
+        {
+          "path": "dependencies/patches/ffmpeg/0013-modified-source-notices.patch",
+          "sha256": "df8d148ecc0db2718af39c8a180969b925bbb69572a056fe1dd11faa58148c82"
+        }
+      ],
       "configure": [
         "--disable-autodetect",
         "--disable-gpl",

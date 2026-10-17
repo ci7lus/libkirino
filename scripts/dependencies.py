@@ -61,6 +61,12 @@ def source_for(name, dep):
         shutil.rmtree(source)
     with tarfile.open(archive) as tar:
         tar.extractall(source_root, filter='data')
+    for patch in dep['patches']:
+        file = ROOT / patch['path']
+        if digest(file) != patch['sha256']:
+            raise ValueError(f'{name}: patch checksum mismatch')
+        run(['patch', '-p1', '--batch', '--forward', '-i', file], source,
+            cache / f'{name}-{dep["version"]}-patch.log')
     return source
 
 
@@ -76,6 +82,10 @@ def tree_digest(path):
 
 def build(args):
     lock = json.loads((ROOT / 'dependencies/lock.json').read_text())
+    for name, dep in lock['dependencies'].items():
+        for patch in dep['patches']:
+            if digest(ROOT / patch['path']) != patch['sha256']:
+                raise ValueError(f'{name}: patch checksum mismatch')
     sdk, target, minimum = DESTINATIONS[args.destination]
     cmake_version = output('cmake', '--version')
     version = tuple(int(x) for x in cmake_version.splitlines()[0].split()[-1].split('.')[:2])

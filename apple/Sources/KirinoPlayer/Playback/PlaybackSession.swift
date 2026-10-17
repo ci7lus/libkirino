@@ -429,7 +429,6 @@ public actor PlaybackSession {
     let token = generation
     let current = await output.currentTime
     guard token == generation else { return }
-    let wasAnchored = anchored
     let position: CMTime
     if !anchored, let first = pending.firstPTS {
       position = first
@@ -447,7 +446,6 @@ public actor PlaybackSession {
     await applyRate()
     await output.flush(at: position, epoch: resetEpoch)
     guard token == generation, resetEpoch == epoch else { return }
-    anchored = wasAnchored
     outputRecovering = false
     refreshIntent()
     _ = await pump()
@@ -602,8 +600,11 @@ public actor PlaybackSession {
     guard canAnchor, let pts = pending.firstPTS else { return }
     let token = generation
     let outputEpoch = epoch
+    let selectionRevision = audioRevision
     let flushed = await output.flush(at: pts, epoch: outputEpoch)
-    guard token == generation, outputEpoch == epoch, let seek = seeking else { return }
+    guard token == generation, outputEpoch == epoch, selectionRevision == audioRevision,
+      canAnchor, let seek = seeking
+    else { return }
     guard flushed else {
       fail(.failed(code: -1))
       return

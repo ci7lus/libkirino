@@ -16,10 +16,21 @@ import IOSurface
   private(set) var audioFlushCount = 0
   var displayedSample: CMSampleBuffer?
   var pendingVideoCount = 0
+  var holdReplacement = false
+  private(set) var replacing = false
+  private var replacement: CheckedContinuation<Void, Never>?
+  private(set) var physicalFlushCount = 0
+  func completeReplacement() {
+    replacement?.resume()
+    replacement = nil
+  }
   func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool {
+    replacing = true
+    if holdReplacement { await withCheckedContinuation { replacement = $0 } }
     displayedSample = sample
     pendingVideoCount = 0
     flushAudio()
+    replacing = false
     return true
   }
   func observePresentation() -> OutputPresentation {
@@ -67,7 +78,10 @@ import IOSurface
     savedVolume = volume
     self.muted = muted
   }
-  func flush(at time: CMTime) async -> Bool {
+  func flush(at time: CMTime, preservingDisplayedImage: Bool = false) async -> Bool {
+    physicalFlushCount += 1
+    pendingVideoCount = 0
+    if !preservingDisplayedImage { displayedSample = nil }
     isFlushing = true
     let notify = started
     started = nil

@@ -6,7 +6,7 @@ final class HTTPFixtureServer: @unchecked Sendable {
   enum Mode: Sendable {
     case range, changed, ignored, truncated, delayed, headersOnly, wrongRange,
       unsatisfied, live, redirect, rangeDelayed, reopenChanged, reopenLength,
-      reopenIgnored, noValidator
+      reopenIgnored, noValidator, persistent
   }
   let body: Data
   private let mode: Mode
@@ -17,6 +17,9 @@ final class HTTPFixtureServer: @unchecked Sendable {
   private let queue = DispatchQueue(label: "kirino.http.fixture")
   private let lock = NSLock()
   private var connections: [NWConnection] = []
+  private var closedByPeer = 0
+  var activeConnections: Int { lock.withLock { connections.count } }
+  var peerCloseCount: Int { lock.withLock { closedByPeer } }
   private var requestHeaders: [String] = []
   private var delayedBodies: [(NWConnection, Data)] = []
   private var releasedBodies = false
@@ -99,6 +102,7 @@ final class HTTPFixtureServer: @unchecked Sendable {
       if let text = String(data: received, encoding: .utf8), text.contains("\r\n\r\n") {
         self.lock.withLock { self.requestHeaders.append(text) }
         self.respond(connection, request: text)
+        self.watchPeerClose(connection)
         self.onRequest?()
       } else if !done && error == nil && received.count < 16384 {
         self.receive(connection, data: received)
@@ -109,6 +113,12 @@ final class HTTPFixtureServer: @unchecked Sendable {
   }
 
   private func respond(_ connection: NWConnection, request: String) {
+    if mode == .persistent {
+      connection.send(
+        content: Data("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".utf8) + body,
+        completion: .contentProcessed { _ in })
+      return
+    }
     if mode == .redirect, let redirect {
       send(
         connection,
@@ -174,5 +184,22 @@ final class HTTPFixtureServer: @unchecked Sendable {
           completion: .contentProcessed { _ in connection.cancel() }
         )
       })
+  }
+  private func watchPeerClose(_ connection: NWConnection) {
+    connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) {
+      [weak self] _, _, done, error in
+      guard let self else { return }
+      if done || error != nil {
+        self.lock.withLock {
+          if let index = self.connections.firstIndex(where: { $0 === connection }) {
+            self.connections.remove(at: index)
+            self.closedByPeer += 1
+          }
+        }
+        connection.cancel()
+      } else {
+        self.watchPeerClose(connection)
+      }
+    }
   }
 }

@@ -20,7 +20,7 @@ import CoreMedia
   func enqueueVideo(_ sample: CMSampleBuffer) -> EnqueueResult
   func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult
   func setVolume(_ volume: Float, muted: Bool)
-  func flush(at: CMTime) async -> Bool
+  func flush(at: CMTime, preservingDisplayedImage: Bool) async -> Bool
   func flushAudio()
   func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool
   func observePresentation() -> OutputPresentation

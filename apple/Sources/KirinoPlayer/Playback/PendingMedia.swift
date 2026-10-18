@@ -14,6 +14,7 @@ struct PendingMedia {
 
   var isEmpty: Bool { samples.isEmpty }
   var count: Int { samples.count }
+  var videoCandidates: [OwnedMedia] { samples.filter { $0.kind == .video } }
   func first(_ kind: PlaybackTrack.Kind) -> OwnedMedia? { samples.first { $0.kind == kind } }
   var firstPTS: CMTime? {
     samples.map { CMSampleBufferGetPresentationTimeStamp($0.sample) }.filter(\.isNumeric).min {

@@ -56,8 +56,13 @@ import KirinoAppleBridge
     let video = FrozenVideo(
       sample: copy, bytes: bytes, identity: identity, captions: captions,
       captionScope: captionScope)
-    let replaced = await discardPendingKeepingFrozen(video)
+    let task = Task { @OutputActor [backend] in
+      await backend.replaceDisplayed(with: video.sample)
+    }
+    physicalFlush = task
+    let replaced = await task.value
     guard replaced, request == revision else { return .unavailable(.rendererFailed) }
+    physicalFlush = nil
     frozen = video
     return video.presentation
   }
@@ -66,11 +71,8 @@ import KirinoAppleBridge
     frozen?.presentation ?? .unavailable(.noDisplayedVideo)
   }
 
-  func discardPendingKeepingFrozen(_ video: FrozenVideo) async -> Bool {
-    return await backend.replaceDisplayed(with: video.sample)
-  }
-
   func releaseFrozen() { frozen = nil }
+  var frozenVideo: FrozenVideo? { frozen }
 
   init(backend: any OutputBackend) {
     self.backend = backend
@@ -88,6 +90,9 @@ import KirinoAppleBridge
     backend.setRate(rate, at: time)
   }
   @discardableResult func flush(at time: CMTime, epoch: UInt64) async -> Bool {
+    await beginEpoch(at: time, epoch: epoch, preservingFrozen: false)
+  }
+  func beginEpoch(at time: CMTime, epoch: UInt64, preservingFrozen: Bool) async -> Bool {
     precondition(time.isNumeric)
     revision &+= 1
     let request = revision
@@ -95,7 +100,10 @@ import KirinoAppleBridge
     backend.setRate(0, at: .invalid)
     if let previous = physicalFlush { _ = await previous.value }
     guard request == revision else { return false }
-    let task = Task { @OutputActor [backend] in await backend.flush(at: time) }
+    let task = Task { @OutputActor [backend] in
+      await backend.flush(
+        at: time, preservingDisplayedImage: preservingFrozen && frozen != nil)
+    }
     physicalFlush = task
     let success = await task.value
     guard request == revision else { return false }
@@ -107,6 +115,7 @@ import KirinoAppleBridge
     }
     audioEpoch = epoch
     videoEpoch = epoch
+    if !preservingFrozen { frozen = nil }
     failed = false
     blocked = false
     return true

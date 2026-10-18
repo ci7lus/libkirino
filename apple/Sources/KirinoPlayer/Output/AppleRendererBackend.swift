@@ -43,10 +43,50 @@ struct VideoRendererHandle: @unchecked Sendable {
   @OutputActor var renderer: AVSampleBufferVideoRenderer { value }
 }
 
+private final class PresentationLayer: AVSampleBufferDisplayLayer {
+  let cover = AVSampleBufferDisplayLayer()
+  override init() {
+    super.init()
+    cover.isHidden = true
+    addSublayer(cover)
+  }
+  override init(layer: Any) { super.init(layer: layer) }
+  required init?(coder: NSCoder) { super.init(coder: coder) }
+  override func layoutSublayers() {
+    super.layoutSublayers()
+    cover.frame = bounds
+  }
+}
+
 @MainActor final class VideoSurface {
-  let layer = AVSampleBufferDisplayLayer()
+  private let presentationLayer = PresentationLayer()
+  var layer: AVSampleBufferDisplayLayer { presentationLayer }
   nonisolated let renderer: VideoRendererHandle
-  init() { renderer = VideoRendererHandle(layer.sampleBufferRenderer) }
+  private var heldSurface: UInt32?
+  init() { renderer = VideoRendererHandle(presentationLayer.sampleBufferRenderer) }
+  func hold(_ frame: FrozenCoverFrame) {
+    let cover = presentationLayer.cover
+    cover.frame = layer.bounds
+    cover.sampleBufferRenderer.flush(removingDisplayedImage: true)
+    cover.sampleBufferRenderer.enqueue(frame.sample)
+    heldSurface = CMSampleBufferGetImageBuffer(frame.sample)
+      .flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }.map {
+        IOSurfaceGetID($0)
+      }
+    cover.isHidden = false
+  }
+  var coverIsReady: Bool {
+    let pixel = presentationLayer.cover.sampleBufferRenderer.displayedPixelBuffer()
+    let surface = pixel.flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }.map {
+      IOSurfaceGetID($0)
+    }
+    return heldSurface != nil && heldSurface == surface
+  }
+  func releaseCover() {
+    presentationLayer.cover.isHidden = true
+    presentationLayer.cover.sampleBufferRenderer.flush(removingDisplayedImage: true)
+    heldSurface = nil
+  }
 }
 
 @OutputActor final class AppleRendererBackend: OutputBackend {
@@ -160,11 +200,11 @@ struct VideoRendererHandle: @unchecked Sendable {
     return OutputPresentation(
       clock: clock, videoWasDisplayed: buffer != nil, surfaceID: surfaceID)
   }
-  func flush(at time: CMTime) async -> Bool {
+  func flush(at time: CMTime, preservingDisplayedImage: Bool = false) async -> Bool {
     audio.flush()
     let gate = FlushCompletion()
     let flushed = await gate.wait { done in
-      video.flush(removingDisplayedImage: true, completionHandler: done)
+      video.flush(removingDisplayedImage: !preservingDisplayedImage, completionHandler: done)
     }
     guard flushed, audio.status != .failed, video.status != .failed else { return false }
     synchronizer.setRate(0, time: time)

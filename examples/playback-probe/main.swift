@@ -11,6 +11,8 @@ struct Options {
   let duration: Double
   let report: URL
   let audible: Bool
+  let liveURL: URL?
+  let beforePauseDelay: Double
   init() throws {
     var values: [String: String] = [:]
     var arguments = Array(CommandLine.arguments.dropFirst())
@@ -34,6 +36,23 @@ struct Options {
       throw NSError(domain: "PlaybackProbe", code: 2)
     }
     audible = audio == "audible"
+    let scenario = values["--scenario"] ?? "playback"
+    guard ["playback", "live-pause"].contains(scenario) else {
+      throw NSError(domain: "PlaybackProbe", code: 2)
+    }
+    if scenario == "live-pause" {
+      guard let address = values["--live-url"], let url = URL(string: address),
+        ["http", "https"].contains(url.scheme)
+      else { throw NSError(domain: "PlaybackProbe", code: 2) }
+      liveURL = url
+    } else {
+      liveURL = nil
+    }
+    let delay = values["--before-pause-delay"].flatMap(Double.init) ?? 0.15
+    guard delay.isFinite, (0...30).contains(delay) else {
+      throw NSError(domain: "PlaybackProbe", code: 2)
+    }
+    beforePauseDelay = delay
   }
 }
 
@@ -63,6 +82,36 @@ struct TimingHistogram: Codable {
 struct RuntimeImage: Codable, Equatable {
   let image: String
   let sha256: String
+}
+
+private actor ProbeHeaders {
+  private var attempt = 0
+  func next() -> [String: String] {
+    attempt += 1
+    return ["X-Kirino-Attempt": String(attempt)]
+  }
+}
+
+private struct LivePauseReport: Encodable {
+  let schema = 1
+  let scenario = "live-pause"
+  let pid = ProcessInfo.processInfo.processIdentifier
+  let sourceSHA256: String
+  let audible: Bool
+  var status = "failed"
+  var failure: String?
+  var playing: PlaybackObservation?
+  var paused: PlaybackObservation?
+  var resumed: PlaybackObservation?
+  var pauseRequestedUptime: Double?
+  var pauseCompletedUptime: Double?
+  var playRequestedUptime: Double?
+  var firstNewDisplayUptime: Double?
+  var frozenObservations = 0
+  var sourceUnchanged = false
+  var runtimeStart: [RuntimeImage] = []
+  var runtimeEnd: [RuntimeImage] = []
+  var runtimeUnchanged = false
 }
 
 struct Report: Encodable {
@@ -126,7 +175,8 @@ func sourceHash(_ url: URL) throws -> String {
 
 func runtimeImages() throws -> [RuntimeImage] {
   let prefixes = [
-    "libkirino_", "libKirinoDeinterlace", "libavcodec", "libavformat", "libavfilter", "libavutil",
+    "libkirino_", "libKirinoDeinterlace", "libavcodec", "libavformat", "libavfilter",
+    "libavutil",
     "libswscale", "libswresample", "libaribcaption", "KirinoAppleBridge",
   ]
   var result = [
@@ -176,7 +226,7 @@ func residentBytes() -> UInt64? {
     task?.cancel()
     return .terminateCancel
   }
-  private func save(_ report: Report) throws {
+  private func save<T: Encodable>(_ report: T) throws {
     try FileManager.default.createDirectory(
       at: options.report.deletingLastPathComponent(), withIntermediateDirectories: true)
     let encoder = JSONEncoder()
@@ -186,8 +236,8 @@ func residentBytes() -> UInt64? {
   private func show(_ session: PlaybackSession) {
     let window = NSWindow(
       contentRect: CGRect(x: 0, y: 0, width: 800, height: 450),
-      styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false
-    )
+      styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered,
+      defer: false)
     window.isReleasedWhenClosed = false
     window.delegate = self
     let host = NSView(frame: window.contentView!.bounds)
@@ -212,11 +262,16 @@ func residentBytes() -> UInt64? {
     self.window = window
   }
   private func run() async {
+    if let liveURL = options.liveURL {
+      await runLivePause(liveURL)
+      return
+    }
     var report: Report?
     let started = ProcessInfo.processInfo.systemUptime
     do {
       var current = Report(
-        requestedActiveSeconds: options.duration, sourceSHA256: try sourceHash(options.fixture),
+        requestedActiveSeconds: options.duration,
+        sourceSHA256: try sourceHash(options.fixture),
         os: ProcessInfo.processInfo.operatingSystemVersionString,
         processors: ProcessInfo.processInfo.processorCount,
         activeProcessors: ProcessInfo.processInfo.activeProcessorCount,
@@ -247,7 +302,8 @@ func residentBytes() -> UInt64? {
           0, observation.videoFrames - (sameRun ? previous?.videoFrames ?? 0 : 0))
         current.suppliedAudioSamples += max(
           0, observation.audioSamples - (sameRun ? previous?.audioSamples ?? 0 : 0))
-        current.peakPendingBytes = max(current.peakPendingBytes, observation.peakPendingBytes)
+        current.peakPendingBytes = max(
+          current.peakPendingBytes, observation.peakPendingBytes)
         current.peakRetainedOutputBytes = max(
           current.peakRetainedOutputBytes, observation.peakRetainedOutputBytes)
         current.diagnostics = observation.diagnostics
@@ -257,22 +313,27 @@ func residentBytes() -> UInt64? {
         if visible { current.visibleSamples += 1 } else { current.occludedSamples += 1 }
         if now - lastTrace >= 0.1 {
           current.recentObservations.append(observation)
-          if current.recentObservations.count > 256 { current.recentObservations.removeFirst() }
+          if current.recentObservations.count > 256 {
+            current.recentObservations.removeFirst()
+          }
           lastTrace = now
         }
         if observation.videoWasDisplayed { current.displayedSamples += 1 }
         let clock =
           observation.position.valid
-          ? Double(observation.position.value) / Double(observation.position.timescale) : .nan
+          ? Double(observation.position.value) / Double(observation.position.timescale)
+          : .nan
         let videoNearClock =
           observation.displayedVideoPTS.map {
             $0.valid && abs(Double($0.value) / Double($0.timescale) - clock) <= 0.25
           } ?? false
         if sameRun, let previous, previous.position.valid, observation.state == .playing {
-          let before = Double(previous.position.value) / Double(previous.position.timescale)
+          let before =
+            Double(previous.position.value) / Double(previous.position.timescale)
           let advance = clock - before
           if advance > 0, advance < max(0.25, delta * 2), delta <= 0.25,
-            observation.videoWasDisplayed, observation.audioCoversClock, videoNearClock, visible
+            observation.videoWasDisplayed, observation.audioCoversClock, videoNearClock,
+            visible
           {
             current.activeSeconds += min(delta, advance)
             current.clockAdvanceSamples += 1
@@ -291,7 +352,9 @@ func residentBytes() -> UInt64? {
             {
               current.stalePresentationSamples += 1
             }
-            if observation.audioCoversClock { current.histogram.add((video - clock) * 1000) }
+            if observation.audioCoversClock {
+              current.histogram.add((video - clock) * 1000)
+            }
           } else {
             current.missingVideoMetadata += 1
           }
@@ -334,7 +397,9 @@ func residentBytes() -> UInt64? {
           if let bytes = residentBytes() {
             current.peakResidentBytes = max(current.peakResidentBytes, bytes)
             current.residentHistory.append(bytes)
-            if current.residentHistory.count > 512 { current.residentHistory.removeFirst() }
+            if current.residentHistory.count > 512 {
+              current.residentHistory.removeFirst()
+            }
           }
           current.absoluteP95Milliseconds = current.histogram.absoluteP95
           try save(current)
@@ -355,7 +420,8 @@ func residentBytes() -> UInt64? {
       if current.histogram.samples >= 100
         && Double(current.histogram.samples) / Double(max(1, current.steadySamples)) >= 0.9
       {
-        current.timingStatus = (current.absoluteP95Milliseconds ?? 1001) <= 40 ? "pass" : "fail"
+        current.timingStatus =
+          (current.absoluteP95Milliseconds ?? 1001) <= 40 ? "pass" : "fail"
       }
       current.status =
         current.timingStatus == "pass" && current.stalePresentationSamples == 0
@@ -390,8 +456,93 @@ func residentBytes() -> UInt64? {
     finished = true
     NSApplication.shared.stop(nil)
     if let event = NSEvent.otherEvent(
-      with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+      with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
+      windowNumber: 0,
       context: nil, subtype: 0, data1: 0, data2: 0)
+    {
+      NSApplication.shared.postEvent(event, atStart: false)
+    }
+  }
+
+  private func runLivePause(_ url: URL) async {
+    var report = LivePauseReport(
+      sourceSHA256: (try? sourceHash(options.fixture)) ?? "unavailable",
+      audible: options.audible)
+    let session = await PlaybackSession()
+    do {
+      report.runtimeStart = try runtimeImages()
+      show(session)
+      await session.setMuted(!options.audible)
+      let headers = ProbeHeaders()
+      let original = try await session.prepare(
+        .http(
+          HTTPRequest(
+            url: url, kind: .live,
+            headers: { await headers.next() })))
+      try await session.play()
+      let deadline = ContinuousClock.now + .seconds(5)
+      while ContinuousClock.now < deadline {
+        let observation = await session.observation()
+        if observation.displayedVideoPTS != nil, observation.audioCoversClock {
+          report.playing = observation
+          break
+        }
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      guard report.playing != nil else { throw NSError(domain: "live-display", code: 1) }
+      FileHandle.standardOutput.write(Data("LIVE_CAPTURE_READY\n".utf8))
+      try await Task.sleep(for: .seconds(options.beforePauseDelay))
+      report.pauseRequestedUptime = ProcessInfo.processInfo.systemUptime
+      await session.pause()
+      report.pauseCompletedUptime = ProcessInfo.processInfo.systemUptime
+      let paused = await session.observation()
+      report.paused = paused
+      guard paused.state == .paused, paused.activeWorkers == 0, paused.pendingMediaBytes == 0,
+        paused.retainedAudioBytes == 0, paused.presentationFrozen,
+        paused.displayedVideoPTS != nil
+      else { throw NSError(domain: "live-pause", code: 1) }
+      let holdUntil = ContinuousClock.now + .seconds(options.duration)
+      while ContinuousClock.now < holdUntil {
+        let observation = await session.observation()
+        guard observation.presentationFrozen,
+          observation.displayedVideoPTS == paused.displayedVideoPTS,
+          observation.displayedSourceID == paused.displayedSourceID,
+          observation.activeWorkers == 0, observation.pendingMediaBytes == 0
+        else { throw NSError(domain: "live-hold", code: 1) }
+        report.frozenObservations += 1
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      report.playRequestedUptime = ProcessInfo.processInfo.systemUptime
+      try await session.play()
+      let resumedUntil = ContinuousClock.now + .seconds(5)
+      while ContinuousClock.now < resumedUntil {
+        let observation = await session.observation()
+        if !observation.presentationFrozen, observation.displayedVideoPTS != nil,
+          observation.displayedSourceID != original.sourceID, observation.audioCoversClock
+        {
+          report.resumed = observation
+          report.firstNewDisplayUptime = ProcessInfo.processInfo.systemUptime
+          break
+        }
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      guard report.resumed != nil else { throw NSError(domain: "live-resume", code: 1) }
+      try await Task.sleep(for: .milliseconds(250))
+      report.sourceUnchanged = try sourceHash(options.fixture) == report.sourceSHA256
+      report.runtimeEnd = try runtimeImages()
+      report.runtimeUnchanged = report.runtimeStart == report.runtimeEnd
+      guard report.sourceUnchanged else { throw NSError(domain: "live-source", code: 1) }
+      guard report.runtimeUnchanged else { throw NSError(domain: "live-runtime", code: 1) }
+      report.status = "passed"
+      exitCode = 0
+    } catch { report.failure = String(describing: error) }
+    await session.stop()
+    do { try save(report) } catch { exitCode = 1 }
+    finished = true
+    NSApplication.shared.stop(nil)
+    if let event = NSEvent.otherEvent(
+      with: .applicationDefined, location: .zero, modifierFlags: [],
+      timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0)
     {
       NSApplication.shared.postEvent(event, atStart: false)
     }

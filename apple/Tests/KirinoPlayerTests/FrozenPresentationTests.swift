@@ -157,11 +157,13 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
   func testCaptionApplyInFlightCannotBeReportedAsApplied() async throws {
     let entered = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
+    let overlay = CaptionOverlay()
     let mailbox = CaptionPresentationMailbox { command in
       if case .present = command {
         entered.signal()
         _ = release.wait(timeout: .now() + 2)
       }
+      command.apply(to: overlay)
     }
     mailbox.update(captionScope)
     await waitUntil { mailbox.appliedCaption != nil }
@@ -173,11 +175,14 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
       }
     }
     XCTAssertTrue(applying)
+    let requested = CaptionScope(
+      generation: captionScope.generation, revision: captionScope.revision + 1)
+    mailbox.update(requested)
     let frame = try Self.frame(value: 40, pts: 1)
     let (output, _) = await Self.output(displaying: frame)
     let result = await output.freezeDisplayed(
       scope: scope, candidates: [frame], captions: mailbox,
-      captionScope: captionScope, maxBytes: 1 << 20)
+      captionScope: requested, maxBytes: 1 << 20)
     if case .unavailable(.captionApplying) = result {
     } else {
       XCTFail("an unfinished application was labelled applied")
@@ -189,6 +194,72 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
       return XCTFail("settled caption was unavailable")
     }
     XCTAssertTrue(frozen.caption.image === image)
+    let actuallyApplied = await overlay.image
+    XCTAssertTrue(actuallyApplied === image)
+  }
+
+  func testStopSerializesPhysicalReplacementAndRejectsItsLateResult() async throws {
+    let a = try Self.frame(value: 40, pts: 1)
+    let (output, backend) = await Self.output(displaying: a)
+    let mailbox = await captions()
+    await OutputActor.run {
+      backend.holdReplacement = true
+      backend.autoComplete = true
+    }
+    let freezing = Task {
+      await output.freezeDisplayed(
+        scope: scope, candidates: [a], captions: mailbox,
+        captionScope: captionScope, maxBytes: 1 << 20)
+    }
+    let deadline = ContinuousClock.now + .seconds(1)
+    while !(await backend.replacing) && ContinuousClock.now < deadline { await Task.yield() }
+    let stopping = Task { await output.flush(at: .zero, epoch: 99) }
+    try await Task.sleep(for: .milliseconds(10))
+    let count = await backend.physicalFlushCount
+    XCTAssertEqual(count, 0, "stop overlapped the renderer replacement")
+    await backend.completeReplacement()
+    inputAssertTrue(await stopping.value)
+    guard case .unavailable(.rendererFailed) = await freezing.value else {
+      return XCTFail("late freeze completion survived stop")
+    }
+    guard case .unavailable(.noDisplayedVideo) = await output.frozenPresentation() else {
+      return XCTFail("late freeze restored its owner")
+    }
+  }
+
+  func testPendingRevisionClearPreservesTheActuallyAppliedCaption() async throws {
+    let overlay = CaptionOverlay()
+    let mailbox = CaptionPresentationMailbox { $0.apply(to: overlay) }
+    mailbox.update(captionScope)
+    let image = try Self.caption()
+    mailbox.present(image, at: PlaybackTime(value: 1, timescale: 1), scope: captionScope)
+    await waitUntil { mailbox.appliedCaption?.image === image }
+    let entered = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let held = Task { @MainActor in Self.holdUI(entered: entered, release: release) }
+    let started = await withCheckedContinuation { result in
+      DispatchQueue.global().async {
+        result.resume(returning: entered.wait(timeout: .now() + 1) == .success)
+      }
+    }
+    XCTAssertTrue(started)
+    let requested = CaptionScope(
+      generation: captionScope.generation, revision: captionScope.revision + 1)
+    mailbox.update(requested)
+    let a = try Self.frame(value: 40, pts: 1)
+    let (output, _) = await Self.output(displaying: a)
+    let result = await output.freezeDisplayed(
+      scope: scope, candidates: [a], captions: mailbox,
+      captionScope: requested, maxBytes: 1 << 20)
+    release.signal()
+    await held.value
+    guard case .available(let frozen) = result else {
+      return XCTFail("pending clear hid the applied caption receipt")
+    }
+    XCTAssertTrue(frozen.caption.image === image)
+    XCTAssertEqual(frozen.caption.scope, captionScope)
+    let stillApplied = await overlay.image
+    XCTAssertTrue(stillApplied === image)
   }
 
   #if os(macOS)
@@ -233,7 +304,9 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
       let queued = await output.enqueueVideo(b.sample, epoch: 3)
       XCTAssertEqual(queued, .accepted)
       let overlay = CaptionOverlay()
-      let mailbox = CaptionPresentationMailbox { $0.apply(to: overlay) }
+      let mailbox = CaptionPresentationMailbox(
+        apply: { $0.apply(to: overlay, surface: surface) },
+        coverIsReady: { surface.coverIsReady })
       mailbox.update(captionScope)
       let caption = try Self.caption()
       mailbox.present(caption, at: PlaybackTime(value: 0, timescale: 1), scope: captionScope)
@@ -263,6 +336,30 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
       await output.setRate(0, at: .invalid)
       let afterQueuedTime = await output.observePresentation()
       XCTAssertEqual(afterQueuedTime.surfaceID, copied, "pending B survived the freeze flush")
+      mailbox.holdFrozen(FrozenCoverFrame(sample: frozen.sample), scope: captionScope)
+      let coverDeadline = ContinuousClock.now + .seconds(1)
+      while !mailbox.isCoverReady && ContinuousClock.now < coverDeadline {
+        try await Task.sleep(for: .milliseconds(2))
+      }
+      XCTAssertTrue(mailbox.isCoverReady, "the YUV cover was never presented")
+      let next = try Self.frame(value: 180, pts: 20)
+      await OutputActor.run {
+        _ = output.backend.enqueueVideo(next.sample)
+        output.backend.setRate(1, at: CMTime(value: 20, timescale: 1))
+      }
+      try await Task.sleep(for: .milliseconds(100))
+      await output.setRate(0, at: .invalid)
+      let nextDisplay = await output.observePresentation()
+      XCTAssertEqual(nextDisplay.surfaceID, Self.surface(next.sample))
+      XCTAssertTrue(surface.coverIsReady, "new video escaped the frozen cover")
+      XCTAssertTrue(
+        overlay.image === caption, "old caption was released before visual handoff")
+      let nextScope = CaptionScope(generation: 3, revision: 1)
+      mailbox.transition(to: nextScope)
+      await waitUntil { mailbox.transitionCompleted(generation: nextScope.generation) }
+      XCTAssertFalse(surface.coverIsReady)
+      XCTAssertNil(overlay.image)
+      XCTAssertEqual(overlay.generation, nextScope.generation)
       if let report = ProcessInfo.processInfo.environment["KIRINO_FREEZE_REPORT"] {
         let values: [String: Any] = [
           "visibleWindow": window.isVisible,
@@ -320,11 +417,16 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
     await waitUntil { mailbox.appliedCaption?.scope == self.captionScope }
     return mailbox
   }
+  @MainActor private static func holdUI(entered: DispatchSemaphore, release: DispatchSemaphore) {
+    entered.signal()
+    _ = release.wait(timeout: .now() + 2)
+  }
 
   private func waitUntil(_ condition: @Sendable () -> Bool) async {
-    for _ in 0..<1000 {
+    let deadline = ContinuousClock.now + .seconds(1)
+    while ContinuousClock.now < deadline {
       if condition() { return }
-      await Task.yield()
+      try? await Task.sleep(for: .milliseconds(1))
     }
     XCTFail("caption application did not complete")
   }

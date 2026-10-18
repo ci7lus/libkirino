@@ -1,5 +1,30 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
+import Foundation
+
+struct FrozenCoverFrame: @unchecked Sendable {
+  let sample: CMSampleBuffer
+}
+
+private final class FrozenCaptionReceipt: @unchecked Sendable {
+  private let lock = NSLock()
+  private var applied: AppliedCaptionSnapshot?
+  private var mailbox: CaptionPresentationMailbox?
+  private let scope: CaptionScope
+  init(_ mailbox: CaptionPresentationMailbox, scope: CaptionScope) {
+    self.mailbox = mailbox
+    self.scope = scope
+  }
+  var snapshot: AppliedCaptionSnapshot? {
+    lock.withLock {
+      if let applied { return applied }
+      guard let value = mailbox?.frozenCaption(scope: scope) else { return nil }
+      applied = value
+      mailbox = nil
+      return value
+    }
+  }
+}
 
 struct PresentationScope: Sendable, Equatable {
   let sourceID: PlaybackSourceID
@@ -54,8 +79,20 @@ struct FrozenVideo: @unchecked Sendable {
   let identity: PresentationIdentity
   let captions: CaptionPresentationMailbox
   let captionScope: CaptionScope
+  private let receipt: FrozenCaptionReceipt
+  init(
+    sample: CMSampleBuffer, bytes: Int, identity: PresentationIdentity,
+    captions: CaptionPresentationMailbox, captionScope: CaptionScope
+  ) {
+    self.sample = sample
+    self.bytes = bytes
+    self.identity = identity
+    self.captions = captions
+    self.captionScope = captionScope
+    receipt = FrozenCaptionReceipt(captions, scope: captionScope)
+  }
   var presentation: FrozenPresentationResult {
-    guard let caption = captions.frozenCaption(scope: captionScope) else {
+    guard let caption = receipt.snapshot else {
       return .unavailable(captions.captionIsApplying ? .captionApplying : .captionUnobserved)
     }
     return .available(

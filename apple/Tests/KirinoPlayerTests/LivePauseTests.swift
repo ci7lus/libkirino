@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreMedia
+import CoreVideo
+import Foundation
+import XCTest
+
+@testable import KirinoPlayer
+
+final class LivePauseTests: XCTestCase, @unchecked Sendable {
+  private var root: URL {
+    URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+  }
+
+  func testLivePauseClosesPeerAndJoinsActualWorker() async throws {
+    let body = try Data(
+      contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let server = try HTTPFixtureServer(.persistent, body: body)
+    defer { server.stop() }
+    let worker = MediaWorker()
+    let output = await Self.output()
+    let session = PlaybackSession(output: output, workerFactory: { worker })
+    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    try await session.play()
+    await waitUntil { worker.waitingReaders > 0 }
+    XCTAssertEqual(server.activeConnections, 1)
+    await session.pause()
+    await waitUntil { server.peerCloseCount == 1 }
+    XCTAssertEqual(server.activeConnections, 0)
+    inputAssertEqual(await session.activeWorkers, 0)
+    inputAssertEqual(await session.state, .paused)
+    inputAssertEqual(await session.pendingMediaBytes, 0)
+    inputAssertEqual(await session.retainedAudioBytes, 0)
+    await session.stop()
+  }
+
+  func testPlayUsesFreshHeadersAndSourceAfterPause() async throws {
+    let body = try Data(
+      contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let server = try HTTPFixtureServer(.persistent, body: body)
+    defer { server.stop() }
+    let headers = HeaderCounter()
+    let output = await Self.output()
+    let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    let original = try await session.prepare(
+      .http(
+        HTTPRequest(
+          url: server.url, kind: .live,
+          headers: { ["X-Attempt": String(await headers.next())] })))
+    try await session.play()
+    await session.pause()
+    let oldEpoch = await session.epoch
+    try await session.play()
+    let current = await session.inputCapabilities
+    XCTAssertNotEqual(current?.sourceID, original.sourceID)
+    inputAssertTrue(await session.epoch > oldEpoch)
+    inputAssertEqual(await session.state, .playing)
+    XCTAssertEqual(server.requests.count, 2)
+    XCTAssertTrue(server.requests[0].contains("X-Attempt: 1"))
+    if server.requests.count > 1 { XCTAssertTrue(server.requests[1].contains("X-Attempt: 2")) }
+    await session.stop()
+  }
+
+  func testPauseDuringReconnectRejectsLateOpenSuccessAndPlayCanRetry() async throws {
+    let body = try Data(
+      contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let server = try HTTPFixtureServer(.persistent, body: body)
+    defer { server.stop() }
+    let headers = HeaderGate()
+    let session = PlaybackSession(output: await Self.output(), workerFactory: { MediaWorker() })
+    _ = try await session.prepare(
+      .http(
+        HTTPRequest(
+          url: server.url, kind: .live,
+          headers: { try await headers.headers() })))
+    try await session.play()
+    await session.pause()
+    let reconnect = Task { try await session.play() }
+    await waitUntil { await headers.isBlocked }
+    let pause = Task { await session.pause() }
+    await Task.yield()
+    await headers.release()
+    await pause.value
+    do {
+      try await reconnect.value
+      XCTFail("a cancelled reconnect succeeded")
+    } catch { inputAssertEqual(error as? PlaybackFailure, .cancelled) }
+    inputAssertEqual(await session.state, .paused)
+    inputAssertEqual(await session.activeWorkers, 0)
+    try await session.play()
+    inputAssertEqual(await session.state, .playing)
+    XCTAssertEqual(
+      server.requests.count, 2, "the cancelled headers callback opened a connection")
+    await session.stop()
+  }
+
+  func testAudioOnlyPauseDiscardsAudioWithoutInventingVideo() async throws {
+    let sample = OwnedMedia(
+      sample: try SyntheticSamples.audio(), kind: .audio, trackID: 100,
+      nativeEpoch: 1, formatID: 1, bytes: 19200)
+    let worker = FakeMediaWorker(
+      kinds: [.audio], finite: false, seekable: false, firstMedia: sample)
+    let output = await Self.output()
+    let session = PlaybackSession(output: output, workerFactory: { worker })
+    _ = try await session.prepare(
+      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+    try await session.play()
+    await session.pause()
+    inputAssertEqual(await session.activeWorkers, 0)
+    inputAssertEqual(await session.pendingMediaBytes, 0)
+    inputAssertEqual(await session.retainedAudioBytes, 0)
+    guard case .unavailable(.noDisplayedVideo) = await output.frozenPresentation() else {
+      return XCTFail("audio-only pause manufactured a video frame")
+    }
+    await session.stop()
+  }
+
+  func testReconnectFailureKeepsFrozenIdentityUntilActualNewDisplay() async throws {
+    let workers = LiveWorkers([
+      FakeMediaWorker(kinds: [.video], finite: false, seekable: false),
+      FakeMediaWorker(finite: false, seekable: false, startFailure: .unsupported),
+      FakeMediaWorker(kinds: [.video], finite: false, seekable: false),
+    ])
+    let output = await Self.output()
+    let session = PlaybackSession(output: output, workerFactory: { workers.next() })
+    _ = try await session.prepare(
+      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+    let originalGeneration = await session.generation
+    let a = try Self.frame(generation: originalGeneration, value: 40)
+    _ = await session.receive(.media(a, generation: originalGeneration))
+    try await session.play()
+    await OutputActor.run { (output.backend as! FakeOutput).displayedSample = a.sample }
+    await MainActor.run {}
+    await session.pause()
+    let paused = await session.observation()
+    XCTAssertTrue(paused.presentationFrozen)
+    XCTAssertEqual(paused.displayedWorkerGeneration, originalGeneration)
+    do {
+      try await session.play()
+      XCTFail("failed reconnect succeeded")
+    } catch { inputAssertEqual(error as? PlaybackFailure, .unsupported) }
+    let failed = await session.observation()
+    XCTAssertEqual(failed.state, .failed)
+    XCTAssertTrue(failed.presentationFrozen)
+    XCTAssertEqual(failed.displayedVideoPTS, paused.displayedVideoPTS)
+    try await session.play()
+    let nextGeneration = await session.generation
+    let b = try Self.frame(generation: nextGeneration, value: 180)
+    try await Task.sleep(for: .milliseconds(10))
+    _ = await session.receive(.media(b, generation: nextGeneration))
+    let queued = await session.observation()
+    XCTAssertTrue(queued.presentationFrozen, "enqueue was mistaken for real presentation")
+    let beforeRecovery = await session.epoch
+    await OutputActor.run { output.backend.onEvent?(.routeChanged) }
+    await waitUntil { await session.outputEventCount == 1 }
+    await waitUntil {
+      let current = await session.epoch
+      let outputEpoch = await output.videoEpoch
+      return current > beforeRecovery && outputEpoch == current
+    }
+    let afterRecovery = await output.frozenVideo
+    XCTAssertNotNil(afterRecovery, "output recovery discarded the frozen presentation")
+    let changedEpoch = OwnedMedia(
+      sample: b.sample, kind: b.kind, trackID: b.trackID,
+      nativeEpoch: b.nativeEpoch + 1, formatID: b.formatID, bytes: b.bytes)
+    _ = await session.receive(.media(changedEpoch, generation: nextGeneration))
+    let afterNativeEpoch = await output.frozenVideo
+    XCTAssertNotNil(afterNativeEpoch, "native epoch recovery discarded the frozen presentation")
+    await OutputActor.run { (output.backend as! FakeOutput).displayedSample = b.sample }
+    await waitUntil { !(await session.observation()).presentationFrozen }
+    let displayed = await session.observation()
+    XCTAssertEqual(displayed.displayedWorkerGeneration, nextGeneration)
+    XCTAssertEqual(workers.count, 3)
+    await session.stop()
+    guard case .unavailable(.noDisplayedVideo) = await output.frozenPresentation() else {
+      return XCTFail("stop retained frozen output")
+    }
+  }
+
+  func testConcurrentPlayCoalescesReconnect() async throws {
+    let body = try Data(
+      contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let server = try HTTPFixtureServer(.persistent, body: body)
+    defer { server.stop() }
+    let headers = HeaderGate()
+    let session = PlaybackSession(output: await Self.output(), workerFactory: { MediaWorker() })
+    _ = try await session.prepare(
+      .http(
+        HTTPRequest(url: server.url, kind: .live, headers: { try await headers.headers() }))
+    )
+    try await session.play()
+    await session.pause()
+    let first = Task { try await session.play() }
+    await waitUntil { await headers.isBlocked }
+    let second = Task { try await session.play() }
+    await Task.yield()
+    await headers.release()
+    try await first.value
+    try await second.value
+    XCTAssertEqual(server.requests.count, 2)
+    await session.stop()
+  }
+
+  func testStopDuringReconnectRejectsLateSuccessAndReleasesConfiguration() async throws {
+    let body = try Data(
+      contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let server = try HTTPFixtureServer(.persistent, body: body)
+    defer { server.stop() }
+    let headers = HeaderGate()
+    let session = PlaybackSession(output: await Self.output(), workerFactory: { MediaWorker() })
+    _ = try await session.prepare(
+      .http(
+        HTTPRequest(url: server.url, kind: .live, headers: { try await headers.headers() }))
+    )
+    try await session.play()
+    await session.pause()
+    let reconnect = Task { try await session.play() }
+    await waitUntil { await headers.isBlocked }
+    let stop = Task { await session.stop() }
+    await Task.yield()
+    await headers.release()
+    await stop.value
+    do {
+      try await reconnect.value
+      XCTFail("stopped reconnect succeeded")
+    } catch { inputAssertEqual(error as? PlaybackFailure, .cancelled) }
+    inputAssertEqual(await session.state, .idle)
+    inputAssertEqual(await session.activeWorkers, 0)
+    do {
+      try await session.play()
+      XCTFail("stop retained its source configuration")
+    } catch { inputAssertEqual(error as? PlaybackFailure, .invalidState) }
+  }
+
+  private static func frame(generation: UInt64, value: UInt8) throws -> OwnedMedia {
+    let frame = try FrozenPresentationTests.frame(value: value, pts: 1)
+    CVBufferSetAttachment(
+      CMSampleBufferGetImageBuffer(frame.sample)!, "org.libkirino.presentation" as CFString,
+      ["workerGeneration": NSNumber(value: generation)] as CFDictionary, .shouldPropagate)
+    return frame
+  }
+
+  private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while ContinuousClock.now < deadline {
+      if await condition() { return }
+      try? await Task.sleep(for: .milliseconds(2))
+    }
+    XCTFail("live operation did not reach its expected state")
+  }
+  @OutputActor private static func output() -> AppleOutput {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    return AppleOutput(backend: backend)
+  }
+}
+
+private final class LiveWorkers: @unchecked Sendable {
+  private let lock = NSLock()
+  private let workers: [FakeMediaWorker]
+  private var index = 0
+  var count: Int { lock.withLock { index } }
+  init(_ workers: [FakeMediaWorker]) { self.workers = workers }
+  func next() -> FakeMediaWorker {
+    lock.withLock {
+      precondition(index < workers.count, "unexpected extra connection")
+      defer { index += 1 }
+      return workers[index]
+    }
+  }
+}
+
+private actor HeaderCounter {
+  private var value = 0
+  func next() -> Int {
+    value += 1
+    return value
+  }
+}
+private actor HeaderGate {
+  private var count = 0
+  private var continuation: CheckedContinuation<Void, Never>?
+  var isBlocked: Bool { continuation != nil }
+  func headers() async throws -> [String: String] {
+    count += 1
+    if count == 2 { await withCheckedContinuation { continuation = $0 } }
+    return ["X-Attempt": String(count)]
+  }
+  func release() {
+    continuation?.resume()
+    continuation = nil
+  }
+}

@@ -164,10 +164,12 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let generation = await session.generation
     _ = await session.receive(.media(try media(10), generation: generation))
     try await session.play()
-    await session.pause()
+    backend.currentTime = CMTime(value: 11, timescale: 1)
+    _ = await session.pump()
+    inputAssertEqual(await session.state, .buffering)
     _ = await session.receive(.media(try media(11), generation: generation))
-    inputAssertEqual(backend.videoPTS.count, 1)
-    try await session.play()
+    inputAssertEqual(await session.state, .playing)
+    inputAssertEqual(await session.generation, generation)
     inputAssertEqual(
       backend.videoPTS, [CMTime(value: 10, timescale: 1), CMTime(value: 11, timescale: 1)])
     inputAssertEqual(await session.automaticReconnectCount, 0)

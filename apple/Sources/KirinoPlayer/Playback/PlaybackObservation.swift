@@ -21,6 +21,10 @@ public struct PlaybackObservation: Sendable, Codable {
   public let displayedWorkerGeneration: UInt64?
   public let displayedNativeEpoch: UInt64?
   public let audioCoversClock: Bool
+  public let presentationFrozen: Bool
+  public let displayedSourceID: PlaybackSourceID?
+  public let pendingMediaBytes: Int
+  public let retainedAudioBytes: Int
 }
 
 struct DisplayedVideo: Sendable {

@@ -398,3 +398,8 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
   *actual = first->view.pts.valid ? first->view.pts : first->view.dts;
   return KIRINO_OK;
 }
+
+extern "C" void kirino_demux_suspend_read_deadline(KirinoDemux *demux, bool suspended) {
+  if (demux)
+    demux->io.suspend_deadline(suspended);
+}

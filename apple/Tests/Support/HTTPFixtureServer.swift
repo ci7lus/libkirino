@@ -6,7 +6,7 @@ final class HTTPFixtureServer: @unchecked Sendable {
   enum Mode: Sendable {
     case range, changed, ignored, truncated, delayed, headersOnly, wrongRange,
       unsatisfied, live, redirect, rangeDelayed, reopenChanged, reopenLength,
-      reopenIgnored, noValidator, persistent
+      reopenIgnored, noValidator, persistent, persistentDelayed
   }
   let body: Data
   private let mode: Mode
@@ -69,10 +69,12 @@ final class HTTPFixtureServer: @unchecked Sendable {
       return pending
     }
     for (connection, body) in pending {
+      let keepOpen = mode == .persistentDelayed
       queue.async {
         connection.send(
           content: body,
           completion: .contentProcessed { _ in
+            if keepOpen { return }
             connection.send(
               content: nil, isComplete: true,
               completion: .contentProcessed { _ in connection.cancel() })
@@ -113,6 +115,14 @@ final class HTTPFixtureServer: @unchecked Sendable {
   }
 
   private func respond(_ connection: NWConnection, request: String) {
+    if mode == .persistentDelayed {
+      let prefix = body.prefix(initialBytes)
+      lock.withLock { delayedBodies.append((connection, Data(body.dropFirst(prefix.count)))) }
+      connection.send(
+        content: Data("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".utf8) + prefix,
+        completion: .contentProcessed { _ in })
+      return
+    }
     if mode == .persistent {
       connection.send(
         content: Data("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".utf8) + body,

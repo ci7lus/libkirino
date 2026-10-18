@@ -19,6 +19,7 @@ public struct PlaybackTime: Sendable, Equatable, Codable {
     self.epoch = epoch
     self.valid = valid && timescale > 0
   }
+  public static let invalid = PlaybackTime(value: 0, timescale: 0, valid: false)
   var cmTime: CMTime { valid ? CMTime(value: value, timescale: timescale) : .invalid }
   init(_ time: CMTime, epoch: UInt64) {
     self.init(value: time.value, timescale: time.timescale, epoch: epoch, valid: time.isNumeric)
@@ -114,6 +115,7 @@ public enum PlaybackEvent: Sendable, Equatable {
   case capabilities(InputCapabilitySnapshot)
   case diagnostic(PlaybackDiagnostic)
   case position(PlaybackTime)
+  case audioSelection(SelectionSnapshot)
 }
 
 final class OwnedMedia: @unchecked Sendable {
@@ -139,13 +141,8 @@ final class OwnedMedia: @unchecked Sendable {
   }
 }
 
-struct AudioSelectionCommand: Sendable, Equatable {
-  let trackID: PlaybackTrackID
-  let dualMono: DualMonoSelection
-  let revision: UInt64
-}
-
 enum WorkerEvent: Sendable {
+  case audioSelection(AudioSelectionResult, generation: UInt64)
   case captions(CaptionTimeline?, generation: UInt64)
   case catalog(PlaybackCatalog, generation: UInt64)
   case capabilities(InputCapabilitySnapshot, generation: UInt64)
@@ -155,7 +152,8 @@ enum WorkerEvent: Sendable {
   case ended(generation: UInt64)
   var generation: UInt64 {
     switch self {
-    case .captions(_, let generation), .catalog(_, let generation),
+    case .audioSelection(_, let generation), .captions(_, let generation),
+      .catalog(_, let generation),
       .capabilities(_, let generation), .media(_, let generation),
       .diagnostic(_, let generation),
       .failed(_, let generation), .ended(let generation):

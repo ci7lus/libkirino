@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+
+public enum TrackSelection: Sendable, Equatable {
+  case automatic
+  case specified(PlaybackTrackID)
+  case disabled
+}
+public enum SelectionAvailability: Sendable, Equatable {
+  case pending, available, unavailable, disabled
+}
+public enum SelectionReason: Sendable, Equatable {
+  case trackMissing, unsupported, missingIdentity, ambiguousIdentity, serviceChanged,
+    alignmentLimit
+}
+public struct SelectionSnapshot: Sendable, Equatable {
+  public let requested: TrackSelection
+  public let dualMono: DualMonoSelection
+  public let requestedRevision: UInt64
+  public let appliedRevision: UInt64
+  public let appliedTrack: PlaybackTrackID?
+  public let availability: SelectionAvailability
+  public let reason: SelectionReason?
+  static let initial = SelectionSnapshot(
+    requested: .automatic, dualMono: .default, requestedRevision: 0, appliedRevision: 0,
+    appliedTrack: nil, availability: .pending, reason: nil)
+}
+
+enum ResolvedAudioTarget: Sendable, Equatable {
+  case automatic
+  case specified(PlaybackTrackID)
+  case disabled
+  case unavailable(SelectionReason)
+}
+struct AudioSelectionCommand: Sendable, Equatable {
+  let sourceID: PlaybackSourceID
+  let requestRevision: UInt64
+  let target: ResolvedAudioTarget
+  let dualMono: DualMonoSelection
+  let position: PlaybackTime
+}
+struct AudioSelectionResult: Sendable, Equatable {
+  let sourceID: PlaybackSourceID
+  let requestRevision: UInt64
+  let appliedRevision: UInt64
+  let outputRevision: UInt64
+  let appliedTrack: PlaybackTrackID?
+  let availability: SelectionAvailability
+  let reason: SelectionReason?
+}
+struct AudioSelectionIntent: Sendable {
+  private struct Reference: Sendable {
+    let sourceID: PlaybackSourceID
+    let tag: UInt8?
+    let ts: TSTrackInformation?
+  }
+  let requested: TrackSelection
+  let dualMono: DualMonoSelection
+  let revision: UInt64
+  private let reference: Reference?
+  static let automatic = AudioSelectionIntent()
+  private init() {
+    requested = .automatic
+    dualMono = .default
+    revision = 0
+    reference = nil
+  }
+  init(
+    requested: TrackSelection, dualMono: DualMonoSelection, revision: UInt64,
+    catalog: PlaybackCatalog
+  ) throws {
+    self.requested = requested
+    self.dualMono = dualMono
+    self.revision = revision
+    if case .specified(let id) = requested {
+      guard let track = catalog.tracks.first(where: { $0.id == id && $0.kind == .audio })
+      else {
+        throw PlaybackFailure.invalidValue
+      }
+      reference = Reference(sourceID: catalog.sourceID, tag: track.componentTag, ts: track.ts)
+    } else {
+      reference = nil
+    }
+  }
+  func resolve(in catalog: PlaybackCatalog, position: PlaybackTime) -> AudioSelectionCommand {
+    let target: ResolvedAudioTarget
+    switch requested {
+    case .automatic: target = .automatic
+    case .disabled: target = .disabled
+    case .specified(let original):
+      if reference?.sourceID == catalog.sourceID {
+        target =
+          catalog.tracks.contains { $0.id == original && $0.kind == .audio }
+          ? .specified(original) : .unavailable(.trackMissing)
+      } else if let reference, let ts = reference.ts {
+        let serviceTracks = catalog.tracks.filter {
+          guard $0.kind == .audio, let candidate = $0.ts else { return false }
+          return candidate.transportStreamID == ts.transportStreamID
+            && candidate.serviceID == ts.serviceID
+            && (ts.originalNetworkID == nil
+              || candidate.originalNetworkID == ts.originalNetworkID)
+        }
+        if serviceTracks.isEmpty {
+          target = .unavailable(.serviceChanged)
+        } else if let tag = reference.tag {
+          let matches = serviceTracks.filter { $0.componentTag == tag }
+          target =
+            matches.count == 1
+            ? .specified(matches[0].id)
+            : .unavailable(matches.isEmpty ? .trackMissing : .ambiguousIdentity)
+        } else {
+          target = .unavailable(.missingIdentity)
+        }
+      } else {
+        target = .unavailable(.missingIdentity)
+      }
+    }
+    return AudioSelectionCommand(
+      sourceID: catalog.sourceID, requestRevision: revision,
+      target: target, dualMono: dualMono, position: position)
+  }
+}
+
+extension AudioSelectionCommand {
+  var native: KirinoAudioSelectionCommand {
+    var command = KirinoAudioSelectionCommand()
+    command.source = KirinoSourceID(value: sourceID.value)
+    command.revision = requestRevision
+    command.position = KirinoTime(
+      value: position.value, timescale: position.timescale,
+      epoch: position.epoch, valid: position.valid)
+    switch dualMono {
+    case .default: command.dual_mono = KIRINO_AAC_DEFAULT
+    case .main: command.dual_mono = KIRINO_AAC_MAIN
+    case .sub: command.dual_mono = KIRINO_AAC_SUB
+    }
+    switch target {
+    case .automatic: command.mode = KIRINO_SELECT_AUTOMATIC
+    case .specified(let id):
+      command.mode = KIRINO_SELECT_SPECIFIED
+      command.track = id.native
+    case .disabled: command.mode = KIRINO_SELECT_DISABLED
+    case .unavailable(let reason):
+      command.mode = KIRINO_SELECT_UNAVAILABLE
+      switch reason {
+      case .trackMissing: command.unavailable_reason = KIRINO_SELECTION_TRACK_MISSING
+      case .unsupported: command.unavailable_reason = KIRINO_SELECTION_UNSUPPORTED
+      case .missingIdentity: command.unavailable_reason = KIRINO_SELECTION_MISSING_IDENTITY
+      case .ambiguousIdentity:
+        command.unavailable_reason = KIRINO_SELECTION_AMBIGUOUS_IDENTITY
+      case .serviceChanged: command.unavailable_reason = KIRINO_SELECTION_SERVICE_CHANGED
+      case .alignmentLimit: command.unavailable_reason = KIRINO_SELECTION_ALIGNMENT_LIMIT
+      }
+    }
+    return command
+  }
+}
+extension AudioSelectionResult {
+  init(_ value: KirinoSelectionResult) {
+    sourceID = PlaybackSourceID(value: value.source.value)
+    requestRevision = value.requested_revision
+    appliedRevision = value.applied_revision
+    outputRevision = value.media_revision
+    appliedTrack = value.applied_track.value == 0 ? nil : PlaybackTrackID(value.applied_track)
+    switch value.state {
+    case KIRINO_SELECTION_AVAILABLE: availability = .available
+    case KIRINO_SELECTION_DISABLED: availability = .disabled
+    default: availability = .unavailable
+    }
+    switch value.reason {
+    case KIRINO_SELECTION_TRACK_MISSING: reason = .trackMissing
+    case KIRINO_SELECTION_UNSUPPORTED: reason = .unsupported
+    case KIRINO_SELECTION_MISSING_IDENTITY: reason = .missingIdentity
+    case KIRINO_SELECTION_AMBIGUOUS_IDENTITY: reason = .ambiguousIdentity
+    case KIRINO_SELECTION_SERVICE_CHANGED: reason = .serviceChanged
+    case KIRINO_SELECTION_ALIGNMENT_LIMIT: reason = .alignmentLimit
+    default: reason = nil
+    }
+  }
+}

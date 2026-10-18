@@ -10,6 +10,10 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   private let seekable: Bool
   private let lock = NSLock()
   private var cancelled = false
+  private var preparedCatalog: PlaybackCatalog?
+  private var selection: AudioSelectionCommand?
+  var automaticallyAcknowledgeSelection = true
+  var latestAudioSelection: AudioSelectionCommand? { lock.withLock { selection } }
   private(set) var startedGeneration: UInt64 = 0
   var onStart: (@Sendable () -> Void)?
   var onMediaAccepted: (@Sendable () -> Void)?
@@ -49,6 +53,7 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
       tracks: kinds.enumerated().map {
         PlaybackTrack(id: .fixture($0.offset + 100), kind: $0.element, codec: .unknown)
       }, capabilities: capabilities)
+    lock.withLock { preparedCatalog = catalog }
     DispatchQueue.global().async { [self] in
       if let startFailure {
         _ = events.send(.failed(startFailure, generation: generation))
@@ -68,5 +73,42 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
     events.cancel()
   }
   func join() async { await onJoin?() }
-  func selectAudio(_ command: AudioSelectionCommand) {}
+  func selectAudio(_ command: AudioSelectionCommand) {
+    let catalog = lock.withLock {
+      selection = command
+      return preparedCatalog
+    }
+    guard let catalog, automaticallyAcknowledgeSelection || command.requestRevision == 0 else {
+      return
+    }
+    let track: PlaybackTrackID?
+    let state: SelectionAvailability
+    let reason: SelectionReason?
+    switch command.target {
+    case .automatic:
+      track = catalog.tracks.first { $0.kind == .audio }?.id
+      state = track == nil ? .unavailable : .available
+      reason = track == nil ? .trackMissing : nil
+    case .specified(let id):
+      track = id
+      state = .available
+      reason = nil
+    case .disabled:
+      track = nil
+      state = .disabled
+      reason = nil
+    case .unavailable(let why):
+      track = nil
+      state = .unavailable
+      reason = why
+    }
+    let result = AudioSelectionResult(
+      sourceID: command.sourceID,
+      requestRevision: command.requestRevision, appliedRevision: command.requestRevision,
+      outputRevision: command.requestRevision, appliedTrack: track, availability: state,
+      reason: reason)
+    DispatchQueue.global().async { [self] in
+      _ = events.selections.send(.audioSelection(result, generation: startedGeneration))
+    }
+  }
 }

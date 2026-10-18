@@ -24,7 +24,7 @@ typedef struct {
   KirinoMediaKind kind;
   KirinoTrackID track_id;
   int32_t ts_pid;
-  uint64_t epoch, format_id;
+  uint64_t epoch, format_id, audio_revision;
   size_t byte_count;
 } KirinoAppleMediaView;
 
@@ -44,8 +44,56 @@ KirinoStatus kirino_apple_worker_analysis_snapshot(KirinoAppleWorker *, uint32_t
 /* Transfers a reference, independent of the worker lifetime. */
 KirinoAppleCaptions *kirino_apple_worker_captions(const KirinoAppleWorker *);
 KirinoStatus kirino_apple_worker_next(KirinoAppleWorker *, KirinoAppleMedia **);
-KirinoStatus kirino_apple_worker_select_audio(KirinoAppleWorker *, KirinoTrackID track_id,
-                                              KirinoAACSelection);
+
+typedef enum {
+  KIRINO_SELECT_AUTOMATIC,
+  KIRINO_SELECT_SPECIFIED,
+  KIRINO_SELECT_DISABLED,
+  KIRINO_SELECT_UNAVAILABLE
+} KirinoTrackSelectionMode;
+
+typedef enum {
+  KIRINO_SELECTION_AVAILABLE,
+  KIRINO_SELECTION_UNAVAILABLE,
+  KIRINO_SELECTION_DISABLED
+} KirinoSelectionState;
+
+typedef enum {
+  KIRINO_SELECTION_NO_REASON,
+  KIRINO_SELECTION_TRACK_MISSING,
+  KIRINO_SELECTION_UNSUPPORTED,
+  KIRINO_SELECTION_MISSING_IDENTITY,
+  KIRINO_SELECTION_AMBIGUOUS_IDENTITY,
+  KIRINO_SELECTION_SERVICE_CHANGED,
+  KIRINO_SELECTION_ALIGNMENT_LIMIT
+} KirinoSelectionReason;
+
+typedef struct {
+  KirinoTrackSelectionMode mode;
+  KirinoSourceID source;
+  KirinoTrackID track;
+  KirinoAACSelection dual_mono;
+  uint64_t revision;
+  KirinoTime position;
+  KirinoSelectionReason unavailable_reason;
+} KirinoAudioSelectionCommand;
+
+typedef struct {
+  KirinoSourceID source;
+  uint64_t requested_revision, applied_revision, media_revision;
+  KirinoTrackID applied_track;
+  KirinoSelectionState state;
+  KirinoSelectionReason reason;
+} KirinoSelectionResult;
+
+/* Selection is also safe in a source read callback on this same worker. The
+ * callback must resume its read without exposing a temporary error to demux. */
+KirinoStatus kirino_apple_worker_select_audio(KirinoAppleWorker *,
+                                              const KirinoAudioSelectionCommand *,
+                                              KirinoSelectionResult *);
+void kirino_apple_worker_audio_selection(const KirinoAppleWorker *, KirinoSelectionResult *);
+bool kirino_apple_worker_waiting_for_selection(const KirinoAppleWorker *);
+void kirino_apple_worker_suspend_read_deadline(KirinoAppleWorker *, bool);
 void kirino_apple_worker_destroy(KirinoAppleWorker *);
 const KirinoAppleMediaView *kirino_apple_media_view(const KirinoAppleMedia *);
 CMSampleBufferRef kirino_apple_media_sample(const KirinoAppleMedia *) CF_RETURNS_NOT_RETAINED;

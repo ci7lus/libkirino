@@ -20,6 +20,7 @@ final class HTTPInput: InputDriver, @unchecked Sendable {
     connection.seek(offset, whence: whence)
   }
   func cancel() { connection.cancel() }
+  func interrupt() { connection.interrupt() }
   deinit { connection.cancel() }
 }
 
@@ -143,6 +144,7 @@ private final class HTTPConnection: @unchecked Sendable {
   func read(_ maximum: Int) -> InputRead {
     lock.withLock { buffer }.read(maximum)
   }
+  func interrupt() { lock.withLock { buffer }.interrupt() }
 
   func seek(_ offset: Int64, whence: KirinoSeekWhence) -> KirinoSeekResult {
     lock.lock()

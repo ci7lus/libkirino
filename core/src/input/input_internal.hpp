@@ -34,6 +34,7 @@ public:
   InputReader &operator=(const InputReader &) = delete;
   void begin(uint64_t bytes, uint64_t reads, uint32_t milliseconds);
   void end();
+  void suspend_deadline(bool);
   void cancel() noexcept;
   void seek_completed() noexcept;
   KirinoReadResult read(uint8_t *, size_t) noexcept;
@@ -54,7 +55,8 @@ private:
   bool budget_active = false;
   std::mutex mutex;
   std::condition_variable changed;
-  bool stopping = false, armed = false;
+  bool stopping = false, armed = false, deadline_suspended = false;
+  std::chrono::steady_clock::duration remaining{};
   uint64_t generation = 0;
   std::chrono::steady_clock::time_point deadline;
   std::thread watchdog;

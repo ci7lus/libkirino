@@ -35,6 +35,9 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
     worker.start(
       source: try PreparedSource(.file(url)), purpose: .prepare, serviceID: nil, generation: 1
     )
+    let receipt = NativeAudioAcknowledgement()
+    let selectionDrain = worker.events.consumeSelectionResults { receipt.record($0) }
+    defer { selectionDrain.cancel() }
     for await event in worker.events {
       switch event {
       case .catalog(let catalog, _):
@@ -47,9 +50,13 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
         selectedID = track.id
         if trackIndex == 1 { inputAssertEqual(track.ts?.pid, 0x102) }
         worker.selectAudio(
-          AudioSelectionCommand(trackID: track.id, dualMono: mode, revision: 1))
+          AudioSelectionCommand(
+            sourceID: catalog.sourceID, requestRevision: 1,
+            target: .specified(track.id), dualMono: mode, position: .invalid))
       case .media(let media, _) where media.kind == .audio:
-        inputAssertEqual(media.audioRevision, 1)
+        let applied = try XCTUnwrap(receipt.result)
+        inputAssertEqual(applied.requestRevision, 1)
+        inputAssertEqual(media.audioRevision, applied.outputRevision)
         inputAssertEqual(media.trackID, selectedID)
         let format = try XCTUnwrap(CMSampleBufferGetFormatDescription(media.sample))
         let actualChannels = CMAudioFormatDescriptionGetStreamBasicDescription(format)?
@@ -157,6 +164,8 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
     worker.start(
       source: try PreparedSource(.file(try fixture("broadcast_surround"))), purpose: .prepare,
       serviceID: nil, generation: 1)
+    let selectionDrain = worker.events.consumeSelectionResults()
+    defer { selectionDrain.cancel() }
     for await event in worker.events {
       if case .captions(let timeline, _) = event { captions = timeline }
       if case .media(let media, _) = event, let captions, captions.stats.fed > 0 {
@@ -177,4 +186,11 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
       CFDataGetLength(try XCTUnwrap(saved.regions.first?.image.dataProvider?.data)), 0)
     XCTAssertGreaterThan(captions?.stats.fed ?? 0, 0)
   }
+}
+
+private final class NativeAudioAcknowledgement: @unchecked Sendable {
+  private let lock = NSLock()
+  private var stored: AudioSelectionResult?
+  var result: AudioSelectionResult? { lock.withLock { stored } }
+  func record(_ value: AudioSelectionResult) { lock.withLock { stored = value } }
 }

@@ -13,6 +13,7 @@ public:
   ~SourceIO();
   void begin(uint64_t, uint32_t);
   void end();
+  void suspend_deadline(bool);
   void cancel() noexcept;
   void seek_completed() noexcept;
   int read(uint8_t *, int) noexcept;

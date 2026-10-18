@@ -49,6 +49,7 @@ enum InputFailure: Error, Equatable, Sendable {
 enum InputRead: Equatable, Sendable {
   case bytes(Data, offset: UInt64)
   case end
+  case control
   case failure(InputFailure)
 }
 
@@ -59,10 +60,12 @@ protocol InputDriver: AnyObject, Sendable {
   func read(_ maximum: Int) -> InputRead
   func seek(_ offset: Int64, whence: KirinoSeekWhence) -> KirinoSeekResult
   func cancel()
+  func interrupt()
 }
 
 extension InputDriver {
   var identityWitness: InputWitness { .unobserved }
+  func interrupt() {}
 }
 
 func inputSeekPosition(_ offset: Int64, whence: KirinoSeekWhence, cursor: UInt64, length: UInt64)
@@ -85,15 +88,22 @@ func inputSeekPosition(_ offset: Int64, whence: KirinoSeekWhence, cursor: UInt64
 
 private final class InputContext: @unchecked Sendable {
   let driver: any InputDriver
+  var control: (() -> Void)?
   init(_ driver: any InputDriver) { self.driver = driver }
 }
 
 final class NativeInput: @unchecked Sendable {
+  private let context: InputContext
+  var onControl: (() -> Void)? {
+    get { context.control }
+    set { context.control = newValue }
+  }
   private let handle: OpaquePointer
   var source: KirinoSource { kirino_apple_input_source(handle) }
 
   init(_ driver: any InputDriver) throws {
     let context = InputContext(driver)
+    self.context = context
     let callbacks = KirinoSource(
       context: Unmanaged.passUnretained(context).toOpaque(),
       info: { p in
@@ -106,14 +116,20 @@ final class NativeInput: @unchecked Sendable {
             status: KIRINO_INVALID_DATA, count: 0, physical_offset: 0)
         }
         let driver = Unmanaged<InputContext>.fromOpaque(p!).takeUnretainedValue().driver
-        switch driver.read(min(count, 65536)) {
-        case .bytes(let data, let offset):
-          data.copyBytes(to: bytes, count: data.count)
-          return KirinoReadResult(
-            status: KIRINO_OK, count: data.count, physical_offset: offset)
-        case .end: return KirinoReadResult(status: KIRINO_END, count: 0, physical_offset: 0)
-        case .failure(let error):
-          return KirinoReadResult(status: error.status, count: 0, physical_offset: 0)
+        while true {
+          switch driver.read(min(count, 65536)) {
+          case .bytes(let data, let offset):
+            data.copyBytes(to: bytes, count: data.count)
+            return KirinoReadResult(
+              status: KIRINO_OK, count: data.count, physical_offset: offset)
+          case .control:
+            Unmanaged<InputContext>.fromOpaque(p!).takeUnretainedValue().control?()
+            continue
+          case .end:
+            return KirinoReadResult(status: KIRINO_END, count: 0, physical_offset: 0)
+          case .failure(let error):
+            return KirinoReadResult(status: error.status, count: 0, physical_offset: 0)
+          }
         }
       },
       seek: { p, offset, whence in

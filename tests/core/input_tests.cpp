@@ -109,6 +109,25 @@ void bounded_prepare() {
   CHECK_EQ(input.references, 1);
 }
 
+void suspended_control_wait_preserves_deadline() {
+  FakeSource input;
+  auto source = input.source();
+  kirino::InputReader reader(source);
+  reader.begin(1024, 64, 100);
+  reader.suspend_deadline(true);
+  auto future = std::async(std::launch::async, [&] {
+    uint8_t byte;
+    return reader.read(&byte, 1).status;
+  });
+  CHECK(input.wait_for_read());
+  CHECK(future.wait_for(200ms) == std::future_status::timeout);
+  CHECK_EQ(reader.status(), KIRINO_OK);
+  reader.suspend_deadline(false);
+  CHECK(future.wait_for(500ms) == std::future_status::ready);
+  CHECK_EQ(future.get(), KIRINO_LIMIT);
+  reader.end();
+}
+
 void empty_finite_eof() {
   FakeSource input;
   input.finite = true;
@@ -340,6 +359,7 @@ int main() {
     cancel_wakes_read(false);
     cancel_wakes_read(true);
     bounded_prepare();
+    suspended_control_wait_preserves_deadline();
     empty_finite_eof();
     demux_cancel_wakes_active_read();
     error_classification_after_eof();
@@ -349,7 +369,7 @@ int main() {
     public_seek_starts_acquisition();
     size_and_seek_use_current_capabilities();
     changed_source_is_terminal();
-    std::cout << "PASS input 12\n";
+    std::cout << "PASS input 13\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

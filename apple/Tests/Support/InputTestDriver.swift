@@ -17,6 +17,7 @@ enum InputTestDriver {
     while true {
       switch await read(input) {
       case .bytes(let bytes, _): data.append(bytes)
+      case .control: continue
       case .end: return (data, nil)
       case .failure(let error): return (data, error)
       }
@@ -37,4 +38,27 @@ func inputAssertTrue(_ actual: Bool, file: StaticString = #filePath, line: UInt 
 }
 func inputAssertFalse(_ actual: Bool, file: StaticString = #filePath, line: UInt = #line) {
   XCTAssertFalse(actual, file: file, line: line)
+}
+
+func waitForAudioSelection(
+  _ session: PlaybackSession, revision: UInt64, file: StaticString = #filePath, line: UInt = #line
+) async {
+  let deadline = ContinuousClock.now + .seconds(1)
+  while await session.audioSelectionSnapshot.appliedRevision != revision,
+    ContinuousClock.now < deadline
+  { await Task.yield() }
+  inputAssertEqual(
+    await session.audioSelectionSnapshot.appliedRevision, revision, file: file, line: line)
+}
+extension WorkerEvents {
+  func consumeSelectionResults(
+    onResult: @escaping @Sendable (AudioSelectionResult) -> Void = { _ in }
+  ) -> Task<Void, Never> {
+    Task { [self] in
+      for await event in selections {
+        if case .audioSelection(let result, _) = event { onResult(result) }
+        selections.acknowledge()
+      }
+    }
+  }
 }

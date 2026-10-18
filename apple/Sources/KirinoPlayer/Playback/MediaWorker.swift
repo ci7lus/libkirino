@@ -31,7 +31,7 @@ extension PlaybackFailure {
 
 final class MediaWorker: MediaWorking, @unchecked Sendable {
   let events = WorkerEvents()
-  private let lock = NSLock()
+  private let lock = NSCondition()
   private let queue = DispatchQueue(label: "org.libkirino.media-worker")
   private let limits: PlaybackLimits
   private var input: (any InputDriver)?
@@ -42,7 +42,13 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private var isCancelled: Bool { lock.withLock { cancelled } }
   var waitingReaders: Int { (lock.withLock { input } as? HTTPInput)?.waitingReaders ?? 0 }
   func selectAudio(_ command: AudioSelectionCommand) {
-    lock.withLock { audioSelection = command }
+    let driver = lock.withLock {
+      audioSelection = command
+      lock.broadcast()
+      return input
+    }
+    events.wake()
+    driver?.interrupt()
   }
 
   func start(
@@ -100,6 +106,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     cancelled = true
     let driver = input
     let task = task
+    lock.broadcast()
     lock.unlock()
     driver?.cancel()
     events.cancel()
@@ -164,26 +171,59 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       if let captions {
         guard events.send(.captions(captions, generation: generation)) else { return }
       }
-      var appliedRevision: UInt64 = 0
+      var handled: AudioSelectionCommand?
+      var lastResult: AudioSelectionResult?
+      func publishSelection() {
+        var result = KirinoSelectionResult()
+        kirino_apple_worker_audio_selection(worker, &result)
+        let copied = AudioSelectionResult(result)
+        if copied != lastResult {
+          lastResult = copied
+          _ = events.selections.send(.audioSelection(copied, generation: generation))
+        }
+      }
+      func processSelections() {
+        while !isCancelled {
+          let command = lock.withLock { audioSelection }
+          if let command, command != handled {
+            handled = command
+            var request = command.native
+            var result = KirinoSelectionResult()
+            let status = kirino_apple_worker_select_audio(worker, &request, &result)
+            if status == KIRINO_OK {
+              publishSelection()
+            } else {
+              let rejected = AudioSelectionResult(
+                sourceID: command.sourceID,
+                requestRevision: command.requestRevision,
+                appliedRevision: command.requestRevision,
+                outputRevision: lastResult?.outputRevision ?? 0, appliedTrack: nil,
+                availability: .unavailable, reason: .unsupported)
+              _ = events.selections.send(
+                .audioSelection(rejected, generation: generation))
+            }
+          }
+          guard kirino_apple_worker_waiting_for_selection(worker) else { return }
+          kirino_apple_worker_suspend_read_deadline(worker, true)
+          lock.lock()
+          while !cancelled && audioSelection == handled { lock.wait() }
+          lock.unlock()
+          kirino_apple_worker_suspend_read_deadline(worker, false)
+        }
+      }
+      events.serviceControl = processSelections
+      native.onControl = processSelections
+      defer {
+        events.serviceControl = nil
+        native.onControl = nil
+      }
+      processSelections()
+      publishSelection()
       var rejectedCaptions: UInt64 = 0
       var catalogRevision = kirino_apple_worker_media_catalog_revision(worker)
       while !isCancelled {
-        let selection = lock.withLock { audioSelection }
-        if let selection, selection.revision != appliedRevision {
-          let mode: KirinoAACSelection
-          switch selection.dualMono {
-          case .default: mode = KIRINO_AAC_DEFAULT
-          case .main: mode = KIRINO_AAC_MAIN
-          case .sub: mode = KIRINO_AAC_SUB
-          }
-          let status = kirino_apple_worker_select_audio(
-            worker, selection.trackID.native, mode)
-          guard status == KIRINO_OK else {
-            _ = events.send(.failed(failure(status), generation: generation))
-            return
-          }
-          appliedRevision = selection.revision
-        }
+        processSelections()
+        if isCancelled { return }
         var raw: OpaquePointer?
         let status = kirino_apple_worker_next(worker, &raw)
         defer { if let raw { kirino_apple_media_release(raw) } }
@@ -224,6 +264,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             return
           }
         }
+        publishSelection()
         if status == KIRINO_AGAIN { continue }
         if status == KIRINO_OK, let raw {
           let media: OwnedMedia? = autoreleasepool {
@@ -234,7 +275,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
               sample: sample, kind: view.kind == KIRINO_MEDIA_VIDEO ? .video : .audio,
               trackID: PlaybackTrackID(view.track_id), nativeEpoch: view.epoch,
               formatID: view.format_id,
-              bytes: view.byte_count, audioRevision: appliedRevision)
+              bytes: view.byte_count, audioRevision: view.audio_revision)
           }
           guard let media else { throw InputFailure.ioError }
           guard events.send(.media(media, generation: generation)) else { return }
@@ -293,21 +334,29 @@ final class PlaybackIntent: @unchecked Sendable {
   func update(muted: Bool) { lock.withLock { desiredMuted = muted } }
 }
 
-final class WorkerEvents: AsyncSequence, @unchecked Sendable {
-  typealias Element = WorkerEvent
+class AcknowledgedEvents<Element: Sendable>: AsyncSequence, @unchecked Sendable {
   struct AsyncIterator: AsyncIteratorProtocol {
-    let channel: WorkerEvents
-    mutating func next() async -> WorkerEvent? { await channel.next() }
+    let channel: AcknowledgedEvents<Element>
+    mutating func next() async -> Element? { await channel.next() }
   }
   func makeAsyncIterator() -> AsyncIterator { AsyncIterator(channel: self) }
   private let condition = NSCondition()
-  private var pending: WorkerEvent?
+  private var pending: Element?
   private var delivered = false
-  private var receiver: CheckedContinuation<WorkerEvent?, Never>?
+  private var receiver: CheckedContinuation<Element?, Never>?
   private var closed = false
+  private var controlSerial: UInt64 = 0
+  private var servicedSerial: UInt64 = 0
+  // Set and invoked only on the dedicated producer. wake() never invokes it.
+  var serviceControl: (() -> Void)?
+  func wake() {
+    condition.withLock {
+      controlSerial &+= 1
+      condition.broadcast()
+    }
+  }
 
-  // Acknowledgment, rather than next(), releases the dedicated producer.
-  func send(_ event: WorkerEvent) -> Bool {
+  func send(_ event: Element) -> Bool {
     condition.lock()
     while pending != nil && !closed { condition.wait() }
     guard !closed else {
@@ -321,13 +370,18 @@ final class WorkerEvents: AsyncSequence, @unchecked Sendable {
     condition.unlock()
     waiting?.resume(returning: event)
     condition.lock()
-    while pending != nil && !closed { condition.wait() }
+    while pending != nil && !closed {
+      if controlSerial == servicedSerial { condition.wait() }
+      servicedSerial = controlSerial
+      condition.unlock()
+      serviceControl?()
+      condition.lock()
+    }
     let accepted = !closed
     condition.unlock()
     return accepted
   }
-
-  private func next() async -> WorkerEvent? {
+  private func next() async -> Element? {
     await withCheckedContinuation { continuation in
       condition.lock()
       if closed {
@@ -362,6 +416,13 @@ final class WorkerEvents: AsyncSequence, @unchecked Sendable {
     condition.broadcast()
     condition.unlock()
     waiting?.resume(returning: nil)
+  }
+}
+final class WorkerEvents: AcknowledgedEvents<WorkerEvent>, @unchecked Sendable {
+  let selections = AcknowledgedEvents<WorkerEvent>()
+  override func cancel() {
+    selections.cancel()
+    super.cancel()
   }
 }
 

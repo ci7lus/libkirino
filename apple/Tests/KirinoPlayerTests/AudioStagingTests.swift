@@ -25,13 +25,14 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
 
   private func media(
     _ kind: PlaybackTrack.Kind, at seconds: Int64, bytes: Int = 12288,
-    nativeEpoch: UInt64 = 0, audioRevision: UInt64 = 0
+    nativeEpoch: UInt64 = 0, audioRevision: UInt64 = 0, trackID: PlaybackTrackID? = nil
   ) throws -> OwnedMedia {
     let pts = CMTime(value: seconds, timescale: 1)
     return OwnedMedia(
       sample: try kind == .video
         ? SyntheticSamples.video(at: pts) : SyntheticSamples.audio(at: pts),
-      kind: kind, trackID: .fixture(kind == .video ? 100 : 101), nativeEpoch: nativeEpoch,
+      kind: kind, trackID: trackID ?? .fixture(kind == .video ? 100 : 101),
+      nativeEpoch: nativeEpoch,
       formatID: 1,
       bytes: bytes, audioRevision: audioRevision)
   }
@@ -166,8 +167,12 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
 
   @OutputActor func testAudioOnlyStartupDoesNotWaitForVideo() async throws {
     let (session, backend, generation) = try await setup(kinds: [.audio])
+    let applied = await session.audioSelectionSnapshot.appliedTrack
     inputAssertTrue(
-      await session.receive(.media(try media(.audio, at: 1), generation: generation)))
+      await session.receive(
+        .media(
+          try media(.audio, at: 1, trackID: try XCTUnwrap(applied)),
+          generation: generation)))
     try await session.play()
     inputAssertEqual(backend.audioPTS, [CMTime(value: 1, timescale: 1)])
     inputAssertEqual(backend.rate, 1)
@@ -222,7 +227,8 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     await session.pause()
     _ = await session.receive(.media(try media(.audio, at: 2), generation: generation))
     _ = await session.receive(.media(try media(.video, at: 2), generation: generation))
-    try await session.selectAudio(trackID: .fixture(101), dualMono: .sub)
+    try await session.selectAudio(.specified(.fixture(101)), dualMono: .sub)
+    await waitForAudioSelection(session, revision: 1)
     _ = await session.receive(.media(try media(.audio, at: 3), generation: generation))
     _ = await session.receive(
       .media(try media(.audio, at: 4, audioRevision: 1), generation: generation))
@@ -318,7 +324,8 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = false
     let playing = Task { try await session.play() }
     inputAssertTrue(await backend.waitForFlush())
-    try await session.selectAudio(trackID: .fixture(101), dualMono: .sub)
+    try await session.selectAudio(.specified(.fixture(101)), dualMono: .sub)
+    await waitForAudioSelection(session, revision: 1)
     backend.autoComplete = true
     backend.completeFlush()
     try await playing.value
@@ -343,7 +350,8 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
       await session.receive(.media(try media(.video, at: 6), generation: generation))
     }
     inputAssertTrue(await backend.waitForFlush())
-    try await session.selectAudio(trackID: .fixture(101), dualMono: .sub)
+    try await session.selectAudio(.specified(.fixture(101)), dualMono: .sub)
+    await waitForAudioSelection(session, revision: 1)
     backend.autoComplete = true
     backend.completeFlush()
     inputAssertFalse(try await receiving.value)
@@ -399,7 +407,8 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
       await session.receive(.media(try media(.audio, at: 4), generation: generation))
     }
     inputAssertTrue(await backend.waitForFlush())
-    try await session.selectAudio(trackID: .fixture(101), dualMono: .sub)
+    try await session.selectAudio(.specified(.fixture(101)), dualMono: .sub)
+    await waitForAudioSelection(session, revision: 1)
     backend.autoComplete = true
     backend.completeFlush()
     _ = try await receiving.value
@@ -436,7 +445,8 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     backend.onEvent?(.routeChanged)
     inputAssertTrue(await backend.waitForFlush())
     let recoveryEpoch = await session.epoch
-    try await session.selectAudio(trackID: .fixture(101), dualMono: .sub)
+    try await session.selectAudio(.specified(.fixture(101)), dualMono: .sub)
+    await waitForAudioSelection(session, revision: 1)
     backend.autoComplete = true
     backend.completeFlush()
     await waitUntil { output.audioEpoch == recoveryEpoch }

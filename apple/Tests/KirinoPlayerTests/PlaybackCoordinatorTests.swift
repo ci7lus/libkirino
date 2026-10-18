@@ -148,6 +148,8 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
       var first: OwnedMedia?
       var firstHash: UInt64 = 0
       var last = CMTime.invalid
+      let selectionDrain = worker.events.consumeSelectionResults()
+      defer { selectionDrain.cancel() }
       for await event in worker.events {
         switch event {
         case .media(let media, let generation):
@@ -260,6 +262,8 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
 
   func testCancelReleasesWorkerBlockedOnOwnedDelivery() async throws {
     let worker = MediaWorker()
+    let selections = worker.events.consumeSelectionResults()
+    defer { selections.cancel() }
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()

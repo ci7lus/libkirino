@@ -39,7 +39,8 @@ void InputReader::begin(uint64_t byte_count, uint64_t read_count, uint32_t milli
   byte_limit = byte_count;
   read_limit = read_count;
   budget_active = true;
-  deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+  remaining = std::chrono::milliseconds(milliseconds);
+  deadline = std::chrono::steady_clock::now() + remaining;
   ++generation;
   armed = true;
   changed.notify_all();
@@ -49,6 +50,20 @@ void InputReader::end() {
   std::lock_guard lock(mutex);
   budget_active = false;
   armed = false;
+  ++generation;
+  changed.notify_all();
+}
+
+void InputReader::suspend_deadline(bool suspended) {
+  std::lock_guard lock(mutex);
+  if (suspended == deadline_suspended)
+    return;
+  auto now = std::chrono::steady_clock::now();
+  if (suspended && armed)
+    remaining = std::max(deadline - now, decltype(remaining)::zero());
+  if (!suspended && armed)
+    deadline = now + remaining;
+  deadline_suspended = suspended;
   ++generation;
   changed.notify_all();
 }
@@ -86,12 +101,13 @@ KirinoSourceInfo InputReader::info() const noexcept {
 void InputReader::watch() noexcept {
   std::unique_lock lock(mutex);
   while (!stopping) {
-    changed.wait(lock, [&] { return stopping || armed; });
+    changed.wait(lock, [&] { return stopping || (armed && !deadline_suspended); });
     if (stopping)
       break;
     auto token = generation;
-    if (changed.wait_until(lock, deadline,
-                           [&] { return stopping || !armed || generation != token; }))
+    if (changed.wait_until(lock, deadline, [&] {
+          return stopping || !armed || deadline_suspended || generation != token;
+        }))
       continue;
     armed = false;
     set_status(KIRINO_LIMIT);

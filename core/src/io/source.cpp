@@ -36,6 +36,8 @@ void SourceIO::seek_completed() noexcept {
     (void)observer->seek(cursor);
 }
 
+void SourceIO::suspend_deadline(bool suspended) { reader->suspend_deadline(suspended); }
+
 bool SourceIO::interrupted() const noexcept { return reader->interrupted(); }
 
 KirinoStatus SourceIO::status() const noexcept { return reader->status(); }

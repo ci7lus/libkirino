@@ -186,9 +186,11 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     worker.start(
       source: try PreparedSource(source), purpose: .prepare, serviceID: nil, generation: 1)
     var trackPIDs: [PlaybackTrackID: Int32] = [:]
+    let selectionDrain = worker.events.consumeSelectionResults()
+    defer { selectionDrain.cancel() }
     for await event in worker.events {
       switch event {
-      case .capabilities: break
+      case .capabilities, .audioSelection: break
       case .catalog(let catalog, _):
         result.tsCatalogPIDs.append(
           catalog.tracks.compactMap { $0.ts.map { Int32($0.pid) } })
@@ -200,7 +202,9 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
           let track = catalog.tracks.first(where: { $0.ts?.pid == 0x102 })
         {
           worker.selectAudio(
-            AudioSelectionCommand(trackID: track.id, dualMono: .default, revision: 1))
+            AudioSelectionCommand(
+              sourceID: catalog.sourceID, requestRevision: 1,
+              target: .specified(track.id), dualMono: .default, position: .invalid))
         }
       case .captions(let next, _):
         if timeline != nil, let next {

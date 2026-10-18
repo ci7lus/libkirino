@@ -53,6 +53,9 @@ KirinoStatus kirino_demux_analysis_snapshot(KirinoDemux *, uint32_t flags, Kirin
  * handled by the decoder. Call on the same worker after next. NULL is changed.
  */
 bool kirino_demux_catalog_changed(const KirinoDemux *, const KirinoCatalog *);
+/* Same worker, including a source read callback. User-controlled output waits
+ * suspend the active deadline and preserve its remaining budget. */
+void kirino_demux_suspend_read_deadline(KirinoDemux *, bool);
 void kirino_demux_cancel(KirinoDemux *);
 void kirino_demux_destroy(KirinoDemux *);
 #ifdef __cplusplus

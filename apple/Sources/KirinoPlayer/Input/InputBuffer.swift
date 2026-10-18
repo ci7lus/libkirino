@@ -16,6 +16,7 @@ final class InputBuffer: @unchecked Sendable {
   private var capacityWaiter: CheckedContinuation<Bool, Never>?
   private var peak = 0
   private var readers = 0
+  private var controlPending = false
   var waitingReaders: Int { condition.withLock { readers } }
   var peakBytes: Int { condition.withLock { peak } }
   var position: UInt64 { condition.withLock { offset } }
@@ -73,7 +74,13 @@ final class InputBuffer: @unchecked Sendable {
   func read(_ maximum: Int) -> InputRead {
     guard maximum > 0 else { return .failure(.invalidRequest) }
     condition.lock()
-    while count == 0 {
+    while true {
+      if controlPending {
+        controlPending = false
+        condition.unlock()
+        return .control
+      }
+      if count > 0 { break }
       switch state {
       case .running:
         readers += 1
@@ -115,6 +122,13 @@ final class InputBuffer: @unchecked Sendable {
     condition.broadcast()
     condition.unlock()
     waiter?.resume(returning: false)
+  }
+
+  func interrupt() {
+    condition.withLock {
+      controlPending = true
+      condition.broadcast()
+    }
   }
 
   func cancel() {

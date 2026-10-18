@@ -98,7 +98,8 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
           formatID: 1, bytes: 19200), generation: generation))
     try await session.play()
     await session.pause()
-    try await session.selectAudio(trackID: .fixture(101), dualMono: .sub)
+    try await session.selectAudio(.specified(.fixture(101)), dualMono: .sub)
+    await waitForAudioSelection(session, revision: 1)
     inputAssertEqual(await session.epoch, epoch)
     inputAssertEqual(backend.currentTime, pts)
     inputAssertEqual(backend.videoPTS.count, 1)
@@ -119,7 +120,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
           audioRevision: 1), generation: generation))
     inputAssertEqual(backend.audioPTS, [pts, CMTime(value: 11, timescale: 1)])
     do {
-      try await session.selectAudio(trackID: .fixture(100), dualMono: .main)
+      try await session.selectAudio(.specified(.fixture(100)), dualMono: .main)
       XCTFail("video selected as audio")
     } catch { inputAssertEqual(error as? PlaybackFailure, .invalidValue) }
     await session.stop()

@@ -21,6 +21,53 @@ bool newer(uint8_t a, uint8_t b) {
 bool equal(const Section &s, std::span<const std::byte> wire) {
   return std::equal(wire.begin(), wire.end(), s.raw().begin(), s.raw().end());
 }
+
+std::optional<IdentityProofs> freeze_identities(const KirinoAnalysis &a, const TableKey &key,
+                                                const Table &table, uint64_t offset) {
+  if (!a.program_authority || (key.id != 0 && key.id != 2))
+    return std::nullopt;
+  // Same wire after removal/readdition has a new incarnation. Match its epoch
+  // and accepted offset before copying values into optional-owned storage.
+  IdentityProofs proof;
+  for (auto p = a.program_authority->program_history.rbegin();
+       p != a.program_authority->program_history.rend(); ++p) {
+    if (p->offset != offset || p->observation.source.value != a.summary.observation.source.value ||
+        p->observation.acquisition_epoch != a.summary.observation.acquisition_epoch)
+      continue;
+    bool matches = true;
+    for (const auto &[number, section] : table.pending) {
+      (void)number;
+      matches &= std::any_of(p->content->owners.begin(), p->content->owners.end(),
+                             [&](const auto &owner) { return owner->raw == section.raw(); });
+    }
+    if (!matches)
+      continue;
+    if (key.id == 0) {
+      for (const auto &service : p->content->services)
+        if (service.transport_stream_id == key.extension)
+          proof.services.emplace_back(service.service_id, service.id);
+      break;
+    }
+    auto service = std::find_if(
+        p->content->services.begin(), p->content->services.end(), [&](const auto &service) {
+          return service.service_id == key.extension && service.pmt_pid == key.pid &&
+                 (!a.current_pat || service.transport_stream_id == a.current_pat->extension);
+        });
+    if (service == p->content->services.end())
+      continue;
+    proof.service = service->id;
+    for (size_t i = 0; i < service->component_count; ++i) {
+      const auto &track = service->components[i];
+      proof.tracks.push_back({track.pid, track.stream_type, track.id, track.observed_offset});
+    }
+    break;
+  }
+  const size_t bytes = sizeof(IdentityProofs) + 64 +
+                       proof.services.capacity() * sizeof(proof.services[0]) +
+                       proof.tracks.capacity() * sizeof(TrackIdentityProof);
+  proof.reservation = std::make_unique<Reservation>(a.budget, Usage{0, bytes, bytes, 0});
+  return proof;
+}
 } // namespace
 
 void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &observed) {
@@ -29,6 +76,8 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   if (input.size() < 3)
     return;
   const auto id = u8(input[0]);
+  if (programs_only && id != 0 && id != 2 && id != 0x42)
+    return;
   if (!((observed.pid == 0 && id == 0) || (pmt_pids.contains(observed.pid) && id == 2) ||
         (observed.pid == 0x11 && id == 0x42) ||
         (observed.pid == 0x12 && (id == 0x4e || id == 0x4f)) ||
@@ -262,7 +311,8 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
         throw Limit{};
     pmt_pids = std::move(selected);
     current_pat = key;
-    identity->catalog->pat(roster_owner, key.extension, catalog.snapshot()->programs);
+    if (!program_authority)
+      identity->catalog->pat(roster_owner, key.extension, catalog.snapshot()->programs);
   }
   if (id == 2) {
     broadcast::ProgramMapCatalog catalog;
@@ -278,11 +328,13 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
       invalid(true);
       return;
     }
-    if (current_pat)
+    if (current_pat && !program_authority)
       this->identity->catalog->pmt(roster_owner, current_pat->extension, key.extension,
                                    catalog.snapshot()->components, observed.source_offset);
   }
+  auto proofs = freeze_identities(*this, key, t, observed.source_offset);
   t.published = std::move(t.pending);
+  t.identities = std::move(proofs);
   t.pending.clear();
   t.published_version = version;
   unsigned kind = id == 0 ? 0 : id == 2 ? 1 : id == 0x42 ? 2 : 3;

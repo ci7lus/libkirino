@@ -14,7 +14,8 @@ extern "C" {
 
 namespace kirino::analysis {
 struct Content;
-}
+struct Budget;
+} // namespace kirino::analysis
 
 struct KirinoPacket {
   std::atomic<unsigned> references{1};
@@ -35,6 +36,7 @@ struct KirinoCatalog {
 struct KirinoDemux {
   kirino::SourceIO io;
   KirinoDemuxConfig config;
+  std::shared_ptr<kirino::analysis::Budget> catalog_budget;
   std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input{nullptr,
                                                                       kirino_input_release};
   std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> analysis{

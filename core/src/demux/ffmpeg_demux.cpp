@@ -67,6 +67,10 @@ struct Operation {
 KirinoDemux::KirinoDemux(const KirinoSource &source, const KirinoDemuxConfig *requested)
     : io(source), config(requested ? *requested : KirinoDemuxConfig{}) {
   decode_times.fill(AV_NOPTS_VALUE);
+  KirinoAnalysisConfig catalog_limits{};
+  catalog_limits.max_parsed_bytes = catalog_limits.max_snapshot_bytes = 16 * 1024 * 1024;
+  catalog_limits.max_snapshots = 32;
+  catalog_budget = std::make_shared<kirino::analysis::Budget>(catalog_limits);
   if (!config.max_prepare_bytes)
     config.max_prepare_bytes = 16 * 1024 * 1024;
   if (!config.max_recovery_bytes)
@@ -78,9 +82,9 @@ KirinoDemux::KirinoDemux(const KirinoSource &source, const KirinoDemuxConfig *re
 }
 
 KirinoDemux::~KirinoDemux() {
-  if (analysis) {
-    analysis->preparing_programs = false;
-    analysis->initial_programs.clear();
+  if (auto programs = io.programs()) {
+    programs->preparing_programs = false;
+    programs->initial_programs.clear();
   }
   avformat_close_input(&format);
   if (avio) {
@@ -212,8 +216,8 @@ KirinoStatus KirinoDemux::initialize() {
       return status;
     auto *initial = media_catalog();
     kirino_media_catalog_release(initial);
-    analysis->preparing_programs = false;
-    analysis->initial_programs.clear();
+    io.programs()->preparing_programs = false;
+    io.programs()->initial_programs.clear();
     return KIRINO_OK;
   }
   result = avformat_find_stream_info(format, nullptr);
@@ -231,8 +235,8 @@ KirinoStatus KirinoDemux::initialize() {
       pending.reset(first);
       auto *initial = media_catalog();
       kirino_media_catalog_release(initial);
-      analysis->preparing_programs = false;
-      analysis->initial_programs.clear();
+      io.programs()->preparing_programs = false;
+      io.programs()->initial_programs.clear();
       return KIRINO_OK;
     }
   }
@@ -377,7 +381,7 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
     return KIRINO_INVALID_DATA;
   Operation operation(io, config.max_recovery_bytes, config.max_recovery_milliseconds);
   auto target = av_rescale_q(requested.value, AVRational{1, requested.timescale}, AV_TIME_BASE_Q);
-  analysis->preparing_programs = true;
+  io.programs()->preparing_programs = true;
   auto rc = avformat_seek_file(format, -1, INT64_MIN, target, target, AVSEEK_FLAG_BACKWARD);
   if (rc < 0)
     return error(rc);
@@ -393,8 +397,8 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
   pending.reset(first);
   auto *updated = media_catalog();
   kirino_media_catalog_release(updated);
-  analysis->preparing_programs = false;
-  analysis->initial_programs.clear();
+  io.programs()->preparing_programs = false;
+  io.programs()->initial_programs.clear();
   *actual = first->view.pts.valid ? first->view.pts : first->view.dts;
   return KIRINO_OK;
 }

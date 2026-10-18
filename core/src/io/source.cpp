@@ -15,11 +15,14 @@ SourceIO::SourceIO(const KirinoSource &source)
 SourceIO::~SourceIO() = default;
 
 void SourceIO::attach(const KirinoSource &source, KirinoAnalysis *analysis) {
-  analysis->enable_program_history();
   auto next_reader = std::make_unique<InputReader>(source);
-  auto next_observer = std::make_unique<TSObserver>(analysis);
+  auto next_observer = std::make_unique<TSObserver>(analysis, true);
   reader = std::move(next_reader);
   observer = std::move(next_observer);
+}
+
+KirinoAnalysis *SourceIO::programs() const noexcept {
+  return observer ? observer->programs() : nullptr;
 }
 
 void SourceIO::begin(uint64_t bytes, uint32_t milliseconds) {

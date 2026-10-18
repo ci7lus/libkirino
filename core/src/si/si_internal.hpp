@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <variant>
@@ -79,10 +80,25 @@ struct Section {
   const std::vector<std::byte> &raw() const { return data->raw; }
 };
 
+struct TrackIdentityProof {
+  uint16_t pid;
+  uint8_t stream_type;
+  KirinoTrackID id;
+  uint64_t offset;
+};
+
+struct IdentityProofs {
+  KirinoServiceID service{};
+  std::vector<std::pair<uint16_t, KirinoServiceID>> services;
+  std::vector<TrackIdentityProof> tracks;
+  std::unique_ptr<Reservation> reservation;
+};
+
 struct Table {
   std::map<uint8_t, Section> published, pending;
   uint8_t published_version = 0, pending_version = 0, last = 0;
   bool invalid = false, conflict = false;
+  std::optional<IdentityProofs> identities;
 };
 
 struct Content {
@@ -125,6 +141,9 @@ struct KirinoAnalysis {
   std::atomic<size_t> references{1};
   KirinoAnalysisConfig config;
   KirinoSourceIdentity *identity = nullptr;
+  // The paired program plane writes this handle's one roster lease.
+  KirinoAnalysis *program_authority = nullptr;
+  bool owns_roster = true, programs_only = false;
   KirinoAcquisitionSummary summary{};
   kirino::broadcast::TSSectionExtractor assembler;
   std::shared_ptr<kirino::analysis::Budget> budget;
@@ -152,13 +171,14 @@ struct KirinoAnalysis {
   bool program_history_enabled = false, preparing_programs = false;
   std::shared_ptr<const kirino::analysis::Roster> typed_roster_cache, raw_roster_cache;
   uint64_t content_cache_revision = UINT64_MAX, roster_cache_revision = UINT64_MAX;
-  explicit KirinoAnalysis(KirinoAnalysisConfig);
+  explicit KirinoAnalysis(KirinoAnalysisConfig, KirinoAnalysis *borrowed = nullptr);
   ~KirinoAnalysis();
   size_t retained_bytes() const;
   size_t section_count() const;
   void enforce_limits() const;
   void refresh_state();
   void begin_epoch(uint64_t, KirinoObservationID *);
+  void reset_epoch(uint64_t, KirinoObservationID);
   void reclaim(unsigned stage);
   void discard_input(size_t remaining);
   void changed(bool content);

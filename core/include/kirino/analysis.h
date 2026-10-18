@@ -84,7 +84,7 @@ typedef struct {
   uint8_t stream_type;
   bool has_component_tag;
   uint8_t component_tag;
-  KirinoTrackID id;
+  KirinoTrackID id; /* Zero if this publication has no retained identity proof. */
   uint64_t observed_offset;
   const KirinoLanguageView *languages;
   size_t language_count;
@@ -99,7 +99,7 @@ typedef struct {
   const KirinoSIComponentView *components;
   size_t component_count;
   KirinoSIState state; /* Quality of this publication, not live acquisition. */
-  KirinoServiceID id;
+  KirinoServiceID id;  /* Zero if this publication has no retained identity proof. */
   uint16_t pmt_pid;
   uint8_t pmt_version;
 } KirinoSIServiceView;

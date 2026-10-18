@@ -31,7 +31,8 @@ typedef struct {
   uint32_t max_prepare_milliseconds, max_recovery_milliseconds;
   KirinoInput *input;       /* Optional classified input; retained. */
   KirinoAnalysis *observer; /* Optional continuous observer; retained.
-     It must belong to the same source identity as input. */
+     It must belong to the same source identity as input. Its optional SI
+     budgets and finish state do not limit playback program acquisition. */
   KirinoInspectionMode inspection;
 } KirinoDemuxConfig;
 

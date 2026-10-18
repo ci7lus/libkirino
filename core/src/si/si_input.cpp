@@ -6,8 +6,10 @@
 #include <array>
 using namespace kirino::analysis;
 
-KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c)
+KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c, KirinoAnalysis *borrowed)
     : config(c), assembler({188, 4096, 260, 16}) {
+  programs_only = borrowed != nullptr;
+  owns_roster = !borrowed;
   if (config.mode != KIRINO_ANALYSIS_FINITE && config.mode != KIRINO_ANALYSIS_CONTINUOUS)
     throw kirino::api::Error{KIRINO_INVALID_DATA};
   if (!config.max_bytes)
@@ -26,7 +28,8 @@ KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c)
     config.max_snapshot_bytes = 16 * 1024 * 1024;
   budget = std::make_shared<Budget>(config);
   for (auto pid : {0, 0x11, 0x12, 0x14})
-    if (assembler.subscribe(uint16_t(pid)) != kirino::broadcast::TSSectionStatus::accepted)
+    if ((!programs_only || pid == 0 || pid == 0x11) &&
+        (assembler.subscribe(uint16_t(pid)) != kirino::broadcast::TSSectionStatus::accepted))
       throw std::bad_alloc{};
   std::unique_ptr<KirinoSourceIdentity, decltype(&kirino_source_identity_release)> owner(
       nullptr, kirino_source_identity_release);
@@ -40,16 +43,22 @@ KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c)
       throw kirino::api::Error{status};
     owner.reset(created);
   }
-  auto status = kirino::next_acquisition(*owner, summary.observation);
-  if (status != KIRINO_OK)
-    throw kirino::api::Error{status};
-  roster_owner = summary.observation.acquisition_epoch;
-  owner->catalog->attach(roster_owner);
+  if (borrowed) {
+    summary.observation = borrowed->summary.observation;
+    roster_owner = borrowed->roster_owner;
+  } else {
+    auto status = kirino::next_acquisition(*owner, summary.observation);
+    if (status != KIRINO_OK)
+      throw kirino::api::Error{status};
+    roster_owner = summary.observation.acquisition_epoch;
+    owner->catalog->attach(roster_owner);
+  }
   identity = owner.release();
 }
 
 KirinoAnalysis::~KirinoAnalysis() {
-  identity->catalog->detach(roster_owner);
+  if (owns_roster)
+    identity->catalog->detach(roster_owner);
   kirino_source_identity_release(identity);
 }
 
@@ -197,6 +206,14 @@ void KirinoAnalysis::begin_epoch(uint64_t offset, KirinoObservationID *out) {
   auto status = kirino::next_acquisition(*identity, next);
   if (status != KIRINO_OK)
     throw kirino::api::Error{status};
+  reset_epoch(offset, next);
+  if (program_authority)
+    program_authority->reset_epoch(offset, next);
+  if (out)
+    *out = next;
+}
+
+void KirinoAnalysis::reset_epoch(uint64_t offset, KirinoObservationID next) {
   for (auto pid : pmt_pids)
     assembler.unsubscribe(pid);
   assembler.reset();
@@ -223,8 +240,6 @@ void KirinoAnalysis::begin_epoch(uint64_t offset, KirinoObservationID *out) {
   broadcast_time = {};
   finished = false;
   terminal = KIRINO_OK;
-  if (out)
-    *out = next;
 }
 
 void KirinoAnalysis::reclaim(unsigned stage) {

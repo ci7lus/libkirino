@@ -23,6 +23,7 @@ public:
   KirinoSourceInfo info() const noexcept;
   void set_status(KirinoStatus) noexcept;
   void attach(const KirinoSource &, KirinoAnalysis *);
+  KirinoAnalysis *programs() const noexcept;
 
   KirinoSource original_source() const noexcept { return original; }
 

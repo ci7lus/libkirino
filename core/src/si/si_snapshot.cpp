@@ -112,7 +112,13 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
     service.transport_stream_id = tsid;
     service.service_id = sid;
     service.pmt_pid = pmt_pid;
-    service.id = a.identity->catalog->service(a.roster_owner, {tsid, sid});
+    const auto &pat = a.tables.at(*a.current_pat);
+    if (pat.identities) {
+      for (const auto &[service_id, identity] : pat.identities->services)
+        if (service_id == sid)
+          service.id = identity;
+    } else
+      service.id = a.identity->catalog->service(a.roster_owner, {tsid, sid});
     service.state = KIRINO_SI_PARTIAL;
     for (const auto &[key, t] : a.tables)
       if (key.id == 0x42 && key.extension == tsid)
@@ -141,10 +147,21 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
             component.stream_type = c.stream_type;
             component.has_component_tag = c.component_id.has_value();
             component.component_tag = c.component_id.value_or(0);
-            const auto proof = a.identity->catalog->track(
-                a.roster_owner, {{tsid, sid}, c.elementary_pid, c.stream_type});
-            component.id = proof.id;
-            component.observed_offset = proof.offset;
+            if (t.identities) {
+              if (!service.id.value)
+                service.id = t.identities->service;
+              for (const auto &proof : t.identities->tracks)
+                if (proof.pid == c.elementary_pid && proof.stream_type == c.stream_type) {
+                  component.id = proof.id;
+                  component.observed_offset = proof.offset;
+                  break;
+                }
+            } else {
+              const auto proof = a.identity->catalog->track(
+                  a.roster_owner, {{tsid, sid}, c.elementary_pid, c.stream_type});
+              component.id = proof.id;
+              component.observed_offset = proof.offset;
+            }
             component.languages = c.languages.data();
             component.language_count = c.languages.size();
             component.has_main_component = c.main_component.has_value();

@@ -36,10 +36,15 @@ KirinoStatus kirino_analysis_feed(KirinoAnalysis *a, const uint8_t *data, size_t
                                   uint64_t offset) {
   if (!a)
     return KIRINO_INVALID_DATA;
-  if (a->finished)
-    return a->terminal == KIRINO_OK ? KIRINO_END : a->terminal;
   if ((!data && size) || size > std::numeric_limits<uint64_t>::max() - offset)
     return KIRINO_INVALID_DATA;
+  if (a->program_authority) {
+    auto status = kirino_analysis_feed(a->program_authority, data, size, offset);
+    if (status != KIRINO_OK)
+      return status;
+  }
+  if (a->finished)
+    return a->terminal == KIRINO_OK ? KIRINO_END : a->terminal;
   if (!size)
     return KIRINO_OK;
   if (a->has_offset && a->next_offset != offset)

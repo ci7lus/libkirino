@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "si/si_internal.hpp"
 #include "si/ts_observer.hpp"
 #include "si_fixture.hpp"
 #include <iostream>
@@ -110,10 +111,88 @@ static void unknown_codec_does_not_block_si() {
   CHECK_EQ(view(s).services[0].components[0].stream_type, 0x99);
 }
 
+static void paired_programs_share_one_epoch_and_release_authority() {
+  KirinoAnalysisConfig config{};
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  auto a = analysis(&config);
+  Input initial;
+  initial.add(0, pat());
+  initial.add(0x100, pmt());
+  initial.add(0x11, sdt());
+  initial.pad();
+  KirinoTrackID original{};
+  std::unique_ptr<KirinoSISnapshot, decltype(&kirino_si_snapshot_release)> held(
+      nullptr, kirino_si_snapshot_release);
+  {
+    kirino::TSObserver observer(a.get(), true);
+    bool rejected = false;
+    try {
+      kirino::TSObserver duplicate(a.get(), true);
+    } catch (const kirino::api::Error &e) {
+      rejected = e.status == KIRINO_INVALID_DATA;
+    }
+    CHECK(rejected);
+    CHECK_EQ(observer.observe(initial.bytes, 500), KIRINO_OK);
+    CHECK_EQ(query(a.get()).observation.acquisition_epoch,
+             query(observer.programs()).observation.acquisition_epoch);
+    held = snapshot(a.get());
+    original = view(held).services[0].components[0].id;
+    auto before = query(a.get()).observation.acquisition_epoch;
+    CHECK_EQ(observer.seek(9000), KIRINO_OK);
+    CHECK_EQ(query(a.get()).observation.acquisition_epoch, before + 1);
+    CHECK_EQ(query(observer.programs()).observation.acquisition_epoch, before + 1);
+    CHECK_EQ(observer.observe(initial.bytes, 9000), KIRINO_OK);
+  }
+  CHECK(!a->program_authority);
+  CHECK_EQ(kirino_analysis_begin_epoch(a.get(), 15000, nullptr), KIRINO_OK);
+  feed(a.get(), initial, 15000);
+  auto current = snapshot(a.get());
+  CHECK_EQ(view(current).services[0].components[0].id.value, original.value);
+  CHECK_EQ(view(held).services[0].components[0].id.value, original.value);
+}
+
+static void finished_optional_si_cannot_relabel_an_old_pmt() {
+  KirinoAnalysisConfig config{};
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  auto a = analysis(&config);
+  kirino::TSObserver observer(a.get(), true);
+  Input initial;
+  initial.add(0, pat());
+  initial.add(0x100, pmt());
+  initial.pad();
+  CHECK_EQ(observer.observe(initial.bytes, 0), KIRINO_OK);
+  auto programs = observer.programs();
+  auto original = programs->program_content()->services[0].components[0].id;
+  programs->preparing_programs = false;
+  programs->initial_programs.clear();
+  CHECK_EQ(kirino_analysis_finish(a.get()), KIRINO_OK);
+  uint64_t offset = initial.bytes.size();
+  for (unsigned version = 1; version <= 32; ++version) {
+    Input next;
+    next.cc[0x100] = version;
+    next.add(0x100,
+             version == 32 ? pmt() : section(2, 100, version & 31, 0, 0, {0xe1, 1, 0xf0, 0}));
+    next.pad();
+    CHECK_EQ(observer.observe(next.bytes, offset), KIRINO_END);
+    offset += next.bytes.size();
+  }
+  auto replacement = programs->program_content()->services[0].components[0].id;
+  CHECK(replacement.value != original.value);
+  // Build the optional Content for the first time after the identical PMT
+  // returns.
+  auto old = snapshot(a.get());
+  CHECK_EQ(view(old).services[0].pmt_version, 0);
+  CHECK_EQ(view(old).services[0].components[0].id.value, original.value);
+  CHECK_EQ(query(programs).pmt.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK(query(a.get()).finished);
+}
+
 int main() {
+  paired_programs_share_one_epoch_and_release_authority();
+  finished_optional_si_cannot_relabel_an_old_pmt();
   physical_intervals_and_partial_sections();
   continuous_input_exceeds_finite_budget();
   bounded_observer_and_retained_generations();
   unknown_codec_does_not_block_si();
-  std::cout << "si_observer: 4/4 passed\n";
+  std::cout << "si_observer: 6/6 passed\n";
 }

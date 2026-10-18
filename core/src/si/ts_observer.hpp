@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include <kirino/analysis.h>
+#include <memory>
 #include <optional>
 #include <span>
 
@@ -9,7 +10,10 @@ namespace kirino {
 // operation, define acquisition boundaries.
 class TSObserver {
 public:
-  explicit TSObserver(KirinoAnalysis *);
+  explicit TSObserver(KirinoAnalysis *, bool playback = false);
+
+  KirinoAnalysis *programs() const noexcept { return critical.get(); }
+
   ~TSObserver();
   TSObserver(const TSObserver &) = delete;
   TSObserver &operator=(const TSObserver &) = delete;
@@ -18,6 +22,7 @@ public:
 
 private:
   KirinoAnalysis *analysis;
+  std::unique_ptr<KirinoAnalysis> critical;
   std::optional<uint64_t> expected;
 };
 } // namespace kirino

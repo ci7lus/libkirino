@@ -271,9 +271,65 @@ static void decoder_trace_positive_control() {
   CHECK_GT(entries.receives, 0);
 }
 
+static void si_consumer_quotas_do_not_starve_playback_catalog() {
+  for (bool parsed_limit : {false, true}) {
+    KirinoAnalysisConfig ac{};
+    ac.mode = KIRINO_ANALYSIS_CONTINUOUS;
+    if (parsed_limit)
+      ac.max_parsed_bytes = 128;
+    else
+      ac.max_snapshots = 1;
+    auto observer = si_test::analysis(&ac);
+    auto held = parsed_limit
+                    ? std::unique_ptr<KirinoSISnapshot, decltype(&kirino_si_snapshot_release)>(
+                          nullptr, kirino_si_snapshot_release)
+                    : si_test::snapshot(observer.get());
+    fixture::MemorySource memory(fixture::multiplex(true));
+    auto source = memory.source();
+    KirinoDemuxConfig dc{};
+    dc.service_id = 100;
+    dc.observer = observer.get();
+    KirinoDemux *raw = nullptr;
+    CHECK_EQ(kirino_demux_open(&source, &dc, &raw), KIRINO_OK);
+    Demux demux(raw, kirino_demux_destroy);
+    bool before = false, after = false;
+    auto initial = catalog(raw);
+    for (unsigned n = 0; n < 4096; ++n) {
+      auto current = catalog(raw);
+      auto &view = *kirino_media_catalog_view(current.get());
+      for (size_t i = 0; i < view.track_count; ++i) {
+        CHECK_GT(view.tracks[i].id.value, 0);
+        before |= view.tracks[i].ts.pid == 0x100;
+        after |= view.tracks[i].ts.pid == 0x300;
+      }
+      KirinoPacket *packet = nullptr;
+      auto status = kirino_demux_next(raw, &packet);
+      kirino_packet_release(packet);
+      if (status == KIRINO_END)
+        break;
+      CHECK(status == KIRINO_OK || status == KIRINO_AGAIN || status == KIRINO_INVALID_DATA);
+    }
+    CHECK(before);
+    CHECK(after);
+    KirinoAcquisitionSummary state{};
+    CHECK_EQ(kirino_analysis_query(observer.get(), &state), KIRINO_OK);
+    if (parsed_limit)
+      CHECK(state.pat.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
+    else {
+      KirinoSISnapshot *extra = nullptr;
+      CHECK_EQ(kirino_analysis_snapshot(observer.get(), 0, &extra), KIRINO_LIMIT);
+      CHECK(!extra);
+      CHECK_EQ(si_test::view(held).service_count, 0);
+    }
+    demux.reset();
+    CHECK_GT(kirino_media_catalog_view(initial.get())->tracks[0].id.value, 0);
+  }
+}
+
 int main() {
   try {
     decoder_trace_positive_control();
+    si_consumer_quotas_do_not_starve_playback_catalog();
     opaque_owned_catalog();
     accepted_roster_and_metadata();
     headers_without_decoding();

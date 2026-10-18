@@ -3,13 +3,39 @@
 #include "si_internal.hpp"
 
 namespace kirino {
-TSObserver::TSObserver(KirinoAnalysis *a) : analysis(a) {
+TSObserver::TSObserver(KirinoAnalysis *a, bool playback) : analysis(a) {
   if (!a || a->config.mode != KIRINO_ANALYSIS_CONTINUOUS)
     throw kirino::api::Error{KIRINO_INVALID_DATA};
+  if (playback && a->program_authority)
+    throw kirino::api::Error{KIRINO_INVALID_DATA};
   kirino_analysis_retain(a);
+  try {
+    if (playback) {
+      KirinoAnalysisConfig config{};
+      config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+      config.identity = a->identity;
+      config.service_id = a->config.service_id;
+      critical = std::make_unique<KirinoAnalysis>(config, a);
+      critical->enable_program_history();
+      for (auto &[key, table] : a->tables)
+        if (key.id == 0 || key.id == 2)
+          table.identities.emplace();
+      a->program_authority = critical.get();
+    }
+    if (a->has_offset)
+      expected = a->next_offset;
+  } catch (...) {
+    kirino_analysis_destroy(a);
+    throw;
+  }
 }
 
-TSObserver::~TSObserver() { kirino_analysis_destroy(analysis); }
+TSObserver::~TSObserver() {
+  if (critical)
+    analysis->program_authority = nullptr;
+  critical.reset();
+  kirino_analysis_destroy(analysis);
+}
 
 KirinoStatus TSObserver::observe(std::span<const uint8_t> bytes, uint64_t offset) {
   if (expected && *expected != offset) {
@@ -18,8 +44,7 @@ KirinoStatus TSObserver::observe(std::span<const uint8_t> bytes, uint64_t offset
       return status;
   }
   auto status = kirino_analysis_feed(analysis, bytes.data(), bytes.size(), offset);
-  if (status == KIRINO_OK)
-    expected = offset + bytes.size();
+  expected = offset + bytes.size();
   return status;
 }
 

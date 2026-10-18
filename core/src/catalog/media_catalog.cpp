@@ -150,6 +150,9 @@ void kirino::catalog::enrich(KirinoMediaTrackView &t, const AVCodecParameters &p
 }
 
 KirinoMediaCatalog *KirinoDemux::media_catalog() {
+  auto programs = io.programs();
+  if (!programs)
+    throw kirino::api::Error{KIRINO_INVALID_DATA};
   if (format->nb_streams > media_shapes.size())
     throw kirino::api::Error{KIRINO_LIMIT};
   const auto *program = selected();
@@ -161,8 +164,8 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
       program->nb_stream_indexes == media_program_count &&
       std::equal(media_program_indexes.begin(), media_program_indexes.begin() + media_program_count,
                  program->stream_index);
-  bool unchanged = media_cache && media_si_revision == analysis->media_content_revision &&
-                   media_acquisition == analysis->summary.observation.acquisition_epoch &&
+  bool unchanged = media_cache && media_si_revision == programs->media_content_revision &&
+                   media_acquisition == programs->summary.observation.acquisition_epoch &&
                    same_program && media_service == selected_service &&
                    media_shape_count == format->nb_streams &&
                    (catalog_position < 0 || uint64_t(catalog_position) < media_next_boundary);
@@ -201,13 +204,13 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
          p.observation.acquisition_epoch > chosen->observation.acquisition_epoch))
       chosen = &p;
   };
-  for (const auto &p : analysis->program_history)
+  for (const auto &p : programs->program_history)
     consider(p);
-  for (const auto &[sid, p] : analysis->initial_programs) {
+  for (const auto &[sid, p] : programs->initial_programs) {
     (void)sid;
     consider(p);
   }
-  if (!chosen && analysis->preparing_programs)
+  if (!chosen && programs->preparing_programs)
     chosen = first_future;
   std::shared_ptr<const kirino::analysis::Content> content;
   KirinoObservationID observation{};
@@ -227,8 +230,8 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
   for (unsigned i = 0; same_shape && i < format->nb_streams; ++i)
     same_shape = media_shapes[i] == shape(*format->streams[i]);
   auto record = [&] {
-    media_si_revision = analysis->media_content_revision;
-    media_acquisition = analysis->summary.observation.acquisition_epoch;
+    media_si_revision = programs->media_content_revision;
+    media_acquisition = programs->summary.observation.acquisition_epoch;
     media_service = selected_service;
     media_shape_count = format->nb_streams;
     media_next_boundary = boundary;
@@ -309,7 +312,7 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
       out->tracks.push_back(t);
     }
   }
-  out->view.source = analysis->summary.observation.source;
+  out->view.source = programs->summary.observation.source;
   out->view.observation = observation;
   out->view.revision = ++media_revision;
   out->view.observed_offset = observed_offset;
@@ -324,7 +327,7 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
   for (const auto &languages : out->languages)
     bytes += languages.capacity() * sizeof(KirinoLanguageView);
   out->budget_reservation = std::make_shared<kirino::analysis::Reservation>(
-      analysis->budget, kirino::analysis::Usage{0, bytes, bytes, 1});
+      catalog_budget, kirino::analysis::Usage{0, bytes, bytes, 1});
   media_cache.reset(out.release());
   media_programs = content;
   media_programs_observation = observation;

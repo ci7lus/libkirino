@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #ifndef KIRINO_ANALYSIS_H
 #define KIRINO_ANALYSIS_H
-#include "types.h"
+#include "input.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -16,11 +16,53 @@ typedef enum {
   KIRINO_SI_INVALID
 } KirinoSIState;
 
+typedef enum {
+  KIRINO_ACQUISITION_UNOBSERVED,
+  KIRINO_ACQUISITION_PARTIAL,
+  KIRINO_ACQUISITION_AVAILABLE,
+  KIRINO_ACQUISITION_ABSENT,
+  KIRINO_ACQUISITION_UNSUPPORTED,
+  KIRINO_ACQUISITION_STALE
+} KirinoAcquisitionState;
+
+enum {
+  KIRINO_ACQUISITION_REASON_INVALID = 1u,
+  KIRINO_ACQUISITION_REASON_CONFLICT = 2u,
+  KIRINO_ACQUISITION_REASON_INCOMPLETE = 4u,
+  KIRINO_ACQUISITION_REASON_LIMIT = 8u
+};
+
+typedef struct {
+  KirinoAcquisitionState state;
+  uint32_t reasons;
+} KirinoAcquisitionItem;
+
+typedef struct {
+  KirinoObservationID observation;
+  uint64_t content_revision, state_revision;
+  KirinoAcquisitionItem pat, pmt, services, events, clock;
+  bool finished;
+  KirinoStatus terminal_status;
+} KirinoAcquisitionSummary;
+
+typedef struct {
+  KirinoObservationID observation;
+  uint64_t input_bytes, next_offset, sequence, invalid_sections;
+  uint64_t clock_observed_offset, clock_observation_sequence;
+  size_t retained_wire_bytes, retained_parsed_bytes, snapshot_bytes, outstanding_snapshots;
+} KirinoAnalysisProgress;
+
+enum { KIRINO_SNAPSHOT_RAW = 1u };
+
 typedef struct {
   uint16_t service_id;             /* 0 observes all services. */
   size_t max_bytes;                /* Retained wire payload budget; 0 selects the default. */
   size_t max_sections, max_events; /* 0 selects the default. */
   uint64_t max_input_bytes;        /* Per-handle input budget; 0 selects the default. */
+  KirinoSourceIdentity *identity;  /* Retained. NULL creates a new source. */
+  size_t max_parsed_bytes;         /* Shared parsed nodes and view arrays. */
+  size_t max_snapshots, max_snapshot_bytes; /* Outstanding distinct handles
+     and all shared snapshot storage. Zero selects each default. */
 } KirinoAnalysisConfig;
 
 typedef struct {
@@ -45,7 +87,7 @@ typedef struct {
   KirinoSITextView name;
   const KirinoSIComponentView *components;
   size_t component_count;
-  KirinoSIState state;
+  KirinoSIState state; /* Quality of this publication, not live acquisition. */
 } KirinoSIServiceView;
 
 typedef struct {
@@ -56,7 +98,7 @@ typedef struct {
   KirinoSITextView name;
   uint8_t table_id, version;
   uint64_t observed_offset; /* Physical first byte of the source section. */
-  KirinoSIState state;
+  KirinoSIState state;      /* Quality of this publication, not live acquisition. */
 } KirinoSIEventView;
 
 typedef struct {
@@ -90,6 +132,7 @@ typedef struct {
   uint64_t input_bytes, invalid_sections;
   bool finished;
   KirinoStatus terminal_status;
+  KirinoAcquisitionSummary acquisition;
 } KirinoSISnapshotView;
 
 /* Single-threaded feed/snapshot/finish per handle. Feed contiguous physical
@@ -99,7 +142,10 @@ typedef struct {
  * I/O, media decoder, GPU or playback clock is created by these functions. */
 KirinoStatus kirino_analysis_create(const KirinoAnalysisConfig *, KirinoAnalysis **);
 KirinoStatus kirino_analysis_feed(KirinoAnalysis *, const uint8_t *, size_t, uint64_t offset);
-KirinoStatus kirino_analysis_snapshot(KirinoAnalysis *, KirinoSISnapshot **);
+/* Fixed-size queries perform no metadata parse, conversion or allocation. */
+KirinoStatus kirino_analysis_query(const KirinoAnalysis *, KirinoAcquisitionSummary *);
+KirinoStatus kirino_analysis_progress(const KirinoAnalysis *, KirinoAnalysisProgress *);
+KirinoStatus kirino_analysis_snapshot(KirinoAnalysis *, uint32_t flags, KirinoSISnapshot **);
 KirinoStatus kirino_analysis_finish(KirinoAnalysis *);
 void kirino_analysis_destroy(KirinoAnalysis *);
 /* Every view pointer is immutable and valid until the last snapshot release.

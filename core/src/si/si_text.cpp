@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "si_internal.hpp"
+#include <algorithm>
 
 namespace kirino::analysis {
 std::span<const std::byte> bytes(std::span<const uint8_t> input) {
@@ -21,13 +22,14 @@ SiTextResult decode_si_text(const uint8_t *input, size_t size) {
 }
 } // namespace kirino::analysis
 
-KirinoSITextView KirinoSISnapshot::text(std::span<const std::byte> raw) {
-  auto &stored = texts.emplace_back();
-  if (!raw.empty())
-    stored.raw.assign(reinterpret_cast<const uint8_t *>(raw.data()),
-                      reinterpret_cast<const uint8_t *>(raw.data()) + raw.size());
-  auto decoded = kirino::analysis::decode_si_text(stored.raw.data(), stored.raw.size());
-  stored.utf8 = std::move(decoded.utf8);
-  return {stored.raw.data(),  stored.raw.size(), stored.utf8.data(),
-          stored.utf8.size(), decoded.complete,  decoded.invalid_count};
+namespace kirino::analysis {
+KirinoSITextView text_view(const kirino::si::AribString &text) {
+  bool complete = text.decode_status == kirino::si::TextDecodeStatus::decoded;
+  return {reinterpret_cast<const uint8_t *>(text.raw.data()),
+          text.raw.size(),
+          reinterpret_cast<const char *>(text.utf8.data()),
+          text.utf8.size(),
+          complete,
+          complete ? text.invalid_count : std::max(size_t(1), text.invalid_count)};
 }
+} // namespace kirino::analysis

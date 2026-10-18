@@ -14,7 +14,9 @@ template <class F> KirinoStatus boundary(KirinoAnalysis *a, F &&run) noexcept {
     if (status == KIRINO_LIMIT) {
       a->framing.clear();
       a->assembler.reset();
+      a->partial_kinds.clear();
     }
+    a->refresh_state();
   });
 }
 } // namespace
@@ -70,14 +72,31 @@ KirinoStatus kirino_analysis_feed(KirinoAnalysis *a, const uint8_t *data, size_t
   });
 }
 
-KirinoStatus kirino_analysis_snapshot(KirinoAnalysis *a, KirinoSISnapshot **out) {
+KirinoStatus kirino_analysis_query(const KirinoAnalysis *a, KirinoAcquisitionSummary *out) {
+  if (!a || !out)
+    return KIRINO_INVALID_DATA;
+  *out = a->summary;
+  return KIRINO_OK;
+}
+
+KirinoStatus kirino_analysis_progress(const KirinoAnalysis *a, KirinoAnalysisProgress *out) {
+  if (!a || !out)
+    return KIRINO_INVALID_DATA;
+  auto usage = a->budget->usage();
+  *out = {a->summary.observation, a->input_bytes,  a->next_offset,    a->sequence,
+          a->invalid_sections,    a->clock_offset, a->clock_sequence, a->retained_bytes(),
+          usage.parsed,           usage.storage,   usage.handles};
+  return KIRINO_OK;
+}
+
+KirinoStatus kirino_analysis_snapshot(KirinoAnalysis *a, uint32_t flags, KirinoSISnapshot **out) {
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
-  if (!a)
+  if (!a || (flags & ~KIRINO_SNAPSHOT_RAW))
     return KIRINO_INVALID_DATA;
   return boundary(nullptr, [&] {
-    *out = a->snapshot();
+    *out = a->snapshot(flags);
     return KIRINO_OK;
   });
 }
@@ -91,6 +110,7 @@ KirinoStatus kirino_analysis_finish(KirinoAnalysis *a) {
     a->pump(true);
     a->framing.clear();
     a->finished = true;
+    a->refresh_state();
     return KIRINO_OK;
   });
 }

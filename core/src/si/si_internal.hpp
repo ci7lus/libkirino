@@ -4,13 +4,17 @@
 #include "detail/section_assembler.hpp"
 #include "detail/table_parser.hpp"
 #include "detail/time_table.hpp"
+#include "si_work.hpp"
 #include <atomic>
 #include <compare>
 #include <deque>
 #include <kirino/analysis.h>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <variant>
 
 namespace kirino::analysis {
 using Bytes = std::vector<uint8_t>;
@@ -29,10 +33,50 @@ struct TableKey {
   auto operator<=>(const TableKey &) const = default;
 };
 
+struct Limit : kirino::api::Error {
+  Limit() : Error{KIRINO_LIMIT} {}
+};
+
+struct Usage {
+  size_t wire = 0, parsed = 0, storage = 0, handles = 0;
+};
+
+struct Budget {
+  mutable std::mutex mutex;
+  Usage used;
+  size_t max_wire, max_parsed, max_storage, max_handles;
+  explicit Budget(const KirinoAnalysisConfig &);
+  void add(Usage);
+  void remove(Usage) noexcept;
+  Usage usage() const;
+};
+
+struct Reservation {
+  std::shared_ptr<Budget> budget;
+  Usage charge;
+  Reservation(std::shared_ptr<Budget>, Usage);
+  ~Reservation();
+  Reservation(const Reservation &) = delete;
+  Reservation &operator=(const Reservation &) = delete;
+};
+
+using ParsedSection =
+    std::variant<kirino::broadcast::ProgramAssociationSection, kirino::broadcast::ProgramMapSection,
+                 kirino::si::SdtSnapshot, kirino::si::EitSnapshot, kirino::si::TotSnapshot>;
+
+struct SectionData {
+  std::vector<std::byte> raw;
+  ParsedSection parsed;
+  std::unique_ptr<Reservation> reservation;
+  void account(const std::shared_ptr<Budget> &);
+};
+
 struct Section {
-  Bytes raw;
+  std::shared_ptr<const SectionData> data;
   uint64_t offset = 0;
   size_t events = 0;
+
+  const std::vector<std::byte> &raw() const { return data->raw; }
 };
 
 struct Table {
@@ -41,49 +85,66 @@ struct Table {
   bool invalid = false, conflict = false;
 };
 
-struct Text {
-  Bytes raw;
-  std::string utf8;
+struct Content {
+  std::vector<std::shared_ptr<const SectionData>> owners;
+  std::vector<std::vector<KirinoSIComponentView>> component_storage;
+  std::vector<KirinoSIServiceView> services;
+  std::vector<KirinoSIEventView> events;
+  std::unique_ptr<Reservation> reservation;
+  void account(const std::shared_ptr<Budget> &);
+};
+
+struct Roster {
+  std::vector<std::shared_ptr<const SectionData>> owners;
+  std::vector<KirinoSISectionView> sections;
+  std::vector<KirinoSITableView> tables;
+  std::unique_ptr<Reservation> reservation;
+  void account(const std::shared_ptr<Budget> &);
 };
 
 std::span<const std::byte> bytes(std::span<const uint8_t>);
-
-struct Limit : kirino::api::Error {
-  Limit() : Error{KIRINO_LIMIT} {}
-};
+KirinoSITextView text_view(const kirino::si::AribString &);
+KirinoSIState table_state(const Table &);
 } // namespace kirino::analysis
 
 struct KirinoSISnapshot {
   std::atomic<size_t> references{1};
   KirinoSISnapshotView view{};
-  std::deque<kirino::analysis::Text> texts;
-  std::deque<std::vector<KirinoSIComponentView>> component_storage;
-  std::deque<kirino::analysis::Bytes> raw_storage;
-  std::vector<KirinoSIServiceView> services;
-  std::vector<KirinoSIEventView> events;
-  std::vector<KirinoSISectionView> sections;
-  std::vector<KirinoSITableView> tables;
-  KirinoSITextView text(std::span<const std::byte>);
-  void freeze();
+  std::shared_ptr<const kirino::analysis::Content> content;
+  std::shared_ptr<const kirino::analysis::Roster> roster;
+  std::unique_ptr<kirino::analysis::Reservation> reservation;
 };
 
 struct KirinoAnalysis {
   KirinoAnalysisConfig config;
+  KirinoSourceIdentity *identity = nullptr;
+  KirinoAcquisitionSummary summary{};
   kirino::broadcast::TSSectionExtractor assembler;
+  std::shared_ptr<kirino::analysis::Budget> budget;
   std::set<uint16_t> pmt_pids;
   std::map<kirino::analysis::TableKey, kirino::analysis::Table> tables;
   std::optional<kirino::analysis::TableKey> current_pat;
   std::deque<uint8_t> framing;
-  uint64_t front_offset = 0, next_offset = 0, input_bytes = 0, invalid_sections = 0;
-  size_t stride = 0, skip = 0;
+  std::map<uint16_t, unsigned> partial_kinds;
+  uint64_t front_offset = 0, next_offset = 0, input_bytes = 0, invalid_sections = 0, sequence = 0,
+           clock_offset = 0, clock_sequence = 0, roster_revision = 0;
+  KirinoTime broadcast_time{};
+  size_t stride = 0, skip = 0, catalog_sections = 0;
+  uint64_t collection_revision = 0;
   bool has_offset = false, finished = false;
   KirinoStatus terminal = KIRINO_OK;
+  std::shared_ptr<const kirino::analysis::Content> content_cache;
+  std::shared_ptr<const kirino::analysis::Roster> typed_roster_cache, raw_roster_cache;
+  uint64_t content_cache_revision = UINT64_MAX, roster_cache_revision = UINT64_MAX;
   explicit KirinoAnalysis(KirinoAnalysisConfig);
+  ~KirinoAnalysis();
   size_t retained_bytes() const;
   size_t section_count() const;
   void enforce_limits() const;
+  void refresh_state();
+  void changed(bool content);
   void pump(bool eof = false);
   void observe(std::span<const uint8_t>, uint64_t);
   void accept(const kirino::broadcast::TSSectionObservation &);
-  KirinoSISnapshot *snapshot() const;
+  KirinoSISnapshot *snapshot(uint32_t flags);
 };

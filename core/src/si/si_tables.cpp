@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "arib_gaiji_table.hpp"
+#include "detail/section_crc.hpp"
 #include "detail/table_parser.hpp"
+#include "si_work.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -245,6 +247,7 @@ constexpr unsigned kMaxAribFallbackDepth = 8;
 
 AribString decode_arib_impl(std::span<const std::byte> bytes, std::size_t max_utf8_bytes,
                             unsigned fallback_depth = 0) noexcept {
+  kirino::analysis::count_work(kirino::analysis::Work::text_decode);
   AribString value;
   try {
     value.raw.assign(bytes.begin(), bytes.end());
@@ -1612,13 +1615,7 @@ bool parse_time(ParsedTime &out, const std::byte *p) noexcept {
 }
 
 bool equal_crc(std::span<const std::byte> section) noexcept {
-  std::uint32_t crc = 0xffffffffu;
-  for (const auto value : section) {
-    crc ^= static_cast<std::uint32_t>(u8(value)) << 24u;
-    for (int bit = 0; bit < 8; ++bit)
-      crc = (crc & 0x80000000u) ? (crc << 1u) ^ 0x04c11db7u : (crc << 1u);
-  }
-  return crc == 0;
+  return kirino::broadcast::section_crc_valid(section);
 }
 
 EitTableKind table_kind(std::uint8_t table) noexcept {
@@ -1937,6 +1934,7 @@ AribString decode_arib(std::span<const std::byte> bytes, std::size_t max_utf8_by
 
 ParseResult parse_eit(std::span<const std::byte> section, ParseCaps caps, EitProfile profile,
                       EitDistributionScope distribution_scope) noexcept {
+  kirino::analysis::count_work(kirino::analysis::Work::parse);
   try {
     if (section.size() < 3)
       return {ParseStatus::truncated, std::nullopt};
@@ -2076,6 +2074,7 @@ ParseResult parse_eit(std::span<const std::byte> section, ParseCaps caps, EitPro
 
 SdtParseResult parse_sdt(std::span<const std::byte> section, ParseCaps caps,
                          EitProfile profile) noexcept {
+  kirino::analysis::count_work(kirino::analysis::Work::parse);
   try {
     if (section.size() < 3)
       return {ParseStatus::truncated, std::nullopt};

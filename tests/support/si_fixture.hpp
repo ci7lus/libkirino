@@ -111,8 +111,14 @@ struct Input {
 
   uint64_t add(uint16_t pid, const Bytes &s) {
     auto off = bytes.size() + 5;
-    auto b = packet(pid, cc[pid]++, true, s);
-    bytes.insert(bytes.end(), b.begin(), b.end());
+    size_t pos = 0;
+    do {
+      bool first = pos == 0;
+      size_t count = std::min(s.size() - pos, size_t(first ? 183 : 184));
+      auto b = packet(pid, cc[pid]++, first, std::span(s).subspan(pos, count));
+      bytes.insert(bytes.end(), b.begin(), b.end());
+      pos += count;
+    } while (pos < s.size());
     return off;
   }
 
@@ -134,7 +140,7 @@ inline Analysis analysis(const KirinoAnalysisConfig *c = nullptr) {
 
 inline Snapshot snapshot(KirinoAnalysis *a) {
   KirinoSISnapshot *s = nullptr;
-  CHECK_EQ(kirino_analysis_snapshot(a, &s), KIRINO_OK);
+  CHECK_EQ(kirino_analysis_snapshot(a, KIRINO_SNAPSHOT_RAW, &s), KIRINO_OK);
   CHECK(s);
   return {s, kirino_si_snapshot_release};
 }

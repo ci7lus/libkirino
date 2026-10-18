@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "detail/time_table.hpp"
+#include "detail/section_crc.hpp"
+#include "si_work.hpp"
 
 namespace kirino::si {
 namespace {
@@ -13,17 +15,6 @@ bool bcd(std::uint8_t value, std::uint8_t &out) noexcept {
     return false;
   out = static_cast<std::uint8_t>(high * 10u + low);
   return true;
-}
-
-std::uint32_t crc_mpeg2(std::span<const std::byte> bytes) noexcept {
-  std::uint32_t crc = 0xffffffffu;
-  for (const auto byte : bytes) {
-    crc ^= static_cast<std::uint32_t>(u8(byte)) << 24u;
-    for (unsigned bit = 0; bit < 8; ++bit) {
-      crc = (crc & 0x80000000u) != 0 ? (crc << 1u) ^ 0x04c11db7u : crc << 1u;
-    }
-  }
-  return crc;
 }
 
 ParseStatus parse_clock(std::span<const std::byte> section, TotSnapshot &out) noexcept {
@@ -47,6 +38,7 @@ ParseStatus parse_clock(std::span<const std::byte> section, TotSnapshot &out) no
 } // namespace
 
 ParseStatus parse_tot(std::span<const std::byte> section, TotSnapshot &out) noexcept {
+  kirino::analysis::count_work(kirino::analysis::Work::parse);
   if (section.size() < 3)
     return ParseStatus::truncated;
   if (u8(section[0]) != 0x73u)
@@ -61,7 +53,7 @@ ParseStatus parse_tot(std::span<const std::byte> section, TotSnapshot &out) noex
     return ParseStatus::truncated;
   if (section.size() != total)
     return ParseStatus::invalid_section_length;
-  if (crc_mpeg2(section) != 0)
+  if (!kirino::broadcast::section_crc_valid(section))
     return ParseStatus::crc_mismatch;
 
   const auto descriptor_field = static_cast<std::uint16_t>(
@@ -89,6 +81,7 @@ ParseStatus parse_tot(std::span<const std::byte> section, TotSnapshot &out) noex
 }
 
 ParseStatus parse_tdt(std::span<const std::byte> section, TotSnapshot &out) noexcept {
+  kirino::analysis::count_work(kirino::analysis::Work::parse);
   if (section.size() < 3)
     return ParseStatus::truncated;
   if (u8(section[0]) != 0x70u)

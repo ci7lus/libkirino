@@ -107,14 +107,7 @@ public:
                                                 std::uint64_t source_offset) noexcept;
   void reset() noexcept;
 
-  [[nodiscard]] std::size_t retained_bytes() const noexcept {
-    std::size_t bytes = 0;
-    for (const auto &[pid, state] : pids_) {
-      (void)pid;
-      bytes += state.partial.size() + (state.has_previous_packet ? 188u : 0u);
-    }
-    return bytes;
-  }
+  [[nodiscard]] std::size_t retained_bytes() const noexcept { return retained_bytes_; }
 
   [[nodiscard]] std::span<const std::byte> partial_section(std::uint16_t pid) const noexcept {
     auto found = pids_.find(pid);
@@ -134,6 +127,7 @@ private:
     bool has_previous_packet = false;
   };
 
+  std::size_t retained_bytes_ = 0;
   TSSectionLimits limits_;
   std::map<std::uint16_t, PIDState> pids_;
 };

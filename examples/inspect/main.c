@@ -28,10 +28,12 @@ static const char *state(KirinoSIState s) {
   return "invalid";
 }
 
-static int ready(const KirinoSISnapshotView *v) {
-  return v->pat_state == KIRINO_SI_COMPLETE && v->pmt_state == KIRINO_SI_COMPLETE &&
-         v->sdt_state == KIRINO_SI_COMPLETE && v->eit_state == KIRINO_SI_COMPLETE &&
-         v->time_state == KIRINO_SI_COMPLETE;
+static int ready(const KirinoAcquisitionSummary *v) {
+  return v->pat.state == KIRINO_ACQUISITION_AVAILABLE &&
+         v->pmt.state == KIRINO_ACQUISITION_AVAILABLE &&
+         v->services.state == KIRINO_ACQUISITION_AVAILABLE &&
+         v->events.state == KIRINO_ACQUISITION_AVAILABLE &&
+         v->clock.state == KIRINO_ACQUISITION_AVAILABLE;
 }
 
 static void summary(FILE *f, const char *reason, const KirinoSISnapshotView *v) {
@@ -170,14 +172,13 @@ int main(int argc, char **argv) {
         result = status == KIRINO_LIMIT ? 3 : 2;
         break;
       }
-      kirino_si_snapshot_release(snapshot);
-      snapshot = NULL;
-      if (kirino_analysis_snapshot(analysis, &snapshot) != KIRINO_OK) {
+      KirinoAcquisitionSummary acquisition;
+      if (kirino_analysis_query(analysis, &acquisition) != KIRINO_OK) {
         reason = "error";
         result = 2;
         break;
       }
-      if (ready(kirino_si_snapshot_view(snapshot))) {
+      if (ready(&acquisition)) {
         reason = "ready";
         break;
       }
@@ -199,7 +200,7 @@ int main(int argc, char **argv) {
   kirino_analysis_finish(analysis);
   kirino_si_snapshot_release(snapshot);
   snapshot = NULL;
-  KirinoStatus status = kirino_analysis_snapshot(analysis, &snapshot);
+  KirinoStatus status = kirino_analysis_snapshot(analysis, 0, &snapshot);
   kirino_analysis_destroy(analysis);
   if (status != KIRINO_OK) {
     fputs("snapshot failed\n", stderr);

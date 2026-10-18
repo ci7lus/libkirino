@@ -9,7 +9,7 @@ int main(void) {
     return 1;
   if (kirino_analysis_feed(analysis, NULL, 1, 0) != KIRINO_INVALID_DATA)
     return 2;
-  if (kirino_analysis_snapshot(analysis, &snapshot) != KIRINO_OK)
+  if (kirino_analysis_snapshot(analysis, KIRINO_SNAPSHOT_RAW, &snapshot) != KIRINO_OK)
     return 3;
   kirino_analysis_destroy(analysis);
   if (kirino_si_snapshot_view(snapshot)->pat_state != KIRINO_SI_MISSING)

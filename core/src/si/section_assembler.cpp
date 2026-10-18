@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "detail/section_assembler.hpp"
+#include "detail/section_crc.hpp"
+#include "si_work.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,16 +16,6 @@ std::uint8_t u8(std::byte value) noexcept { return std::to_integer<std::uint8_t>
 
 std::uint16_t u16(const std::byte *p) noexcept {
   return static_cast<std::uint16_t>((static_cast<std::uint16_t>(u8(p[0])) << 8u) | u8(p[1]));
-}
-
-std::uint32_t crc32_mpeg(std::span<const std::byte> bytes) noexcept {
-  std::uint32_t crc = 0xffffffffu;
-  for (const auto value : bytes) {
-    crc ^= static_cast<std::uint32_t>(u8(value)) << 24u;
-    for (int bit = 0; bit < 8; ++bit)
-      crc = (crc & 0x80000000u) ? (crc << 1u) ^ 0x04c11db7u : crc << 1u;
-  }
-  return crc;
 }
 
 TSSectionStatus parse_additional_bxml(std::span<const std::byte> bytes,
@@ -112,9 +104,17 @@ TSSectionStatus TSSectionExtractor::subscribe(std::uint16_t pid) noexcept {
   }
 }
 
-void TSSectionExtractor::unsubscribe(std::uint16_t pid) noexcept { pids_.erase(pid); }
+void TSSectionExtractor::unsubscribe(std::uint16_t pid) noexcept {
+  auto found = pids_.find(pid);
+  if (found != pids_.end()) {
+    retained_bytes_ -=
+        found->second.partial.size() + (found->second.has_previous_packet ? 188u : 0u);
+    pids_.erase(found);
+  }
+}
 
 void TSSectionExtractor::reset() noexcept {
+  retained_bytes_ = 0;
   for (auto &[pid, state] : pids_) {
     (void)pid;
     state = {};
@@ -125,6 +125,18 @@ TSSectionFeedResult TSSectionExtractor::feed_packet(std::span<const std::byte> p
                                                     std::uint64_t source_offset) noexcept {
   TSSectionFeedResult result;
   PIDState *active_state = nullptr;
+
+  struct RetainedUpdate {
+    size_t &total;
+    PIDState *state = nullptr;
+    size_t before = 0;
+
+    ~RetainedUpdate() {
+      if (state)
+        total = total - before + state->partial.size() + (state->has_previous_packet ? 188u : 0u);
+    }
+  } update{retained_bytes_};
+
   try {
     if (packet.size() != 188u || packet.size() > limits_.max_packet_bytes ||
         u8(packet[0]) != 0x47u ||
@@ -143,6 +155,8 @@ TSSectionFeedResult TSSectionExtractor::feed_packet(std::span<const std::byte> p
     }
     auto &state = found->second;
     active_state = &state;
+    update.state = &state;
+    update.before = state.partial.size() + (state.has_previous_packet ? 188u : 0u);
     const bool tei = (b1 & 0x80u) != 0;
     const bool pusi = (b1 & 0x40u) != 0;
     const auto scrambling = static_cast<std::uint8_t>((b3 >> 6u) & 3u);
@@ -226,6 +240,7 @@ TSSectionFeedResult TSSectionExtractor::feed_packet(std::span<const std::byte> p
       observation.source_offset = start_offset;
       observation.gap_before = state.sticky_gap;
       observation.completion_source_offset = completion_offset;
+      kirino::analysis::count_work(kirino::analysis::Work::assembly, section.size());
       observation.bytes = std::move(section);
       result.sections.push_back(std::move(observation));
       state.sticky_gap = false;
@@ -334,12 +349,13 @@ TSSectionStatus parse_program_association_section(std::span<const std::byte> sec
     const auto section_length =
         static_cast<std::size_t>(((u8(section[1]) & 0x0fu) << 8u) | u8(section[2]));
     if (section_length < 9u || section_length + 3u != section.size() || section_length > 1021u ||
-        crc32_mpeg(section) != 0)
+        !section_crc_valid(section))
       return TSSectionStatus::malformed;
     const auto version_byte = u8(section[5]);
     if ((version_byte & 0xc0u) != 0xc0u || u8(section[6]) > u8(section[7]) ||
         ((section.size() - 12u) % 4u) != 0u)
       return TSSectionStatus::malformed;
+    kirino::analysis::count_work(kirino::analysis::Work::parse);
     ProgramAssociationSection value;
     value.transport_stream_id = u16(section.data() + 3u);
     value.version = static_cast<std::uint8_t>((version_byte >> 1u) & 0x1fu);
@@ -495,11 +511,12 @@ TSSectionStatus parse_program_map_section(std::span<const std::byte> section,
     const auto section_length =
         static_cast<std::size_t>(((u8(section[1]) & 0x0fu) << 8u) | u8(section[2]));
     if (section_length < 13u || section_length + 3u != section.size() || section_length > 1021u ||
-        crc32_mpeg(section) != 0)
+        !section_crc_valid(section))
       return TSSectionStatus::malformed;
     const auto version_byte = u8(section[5]);
     if ((version_byte & 0xc0u) != 0xc0u || u8(section[6]) > u8(section[7]))
       return TSSectionStatus::malformed;
+    kirino::analysis::count_work(kirino::analysis::Work::parse);
     ProgramMapSection value;
     value.program_number = u16(section.data() + 3);
     value.version = static_cast<std::uint8_t>((version_byte >> 1u) & 0x1fu);

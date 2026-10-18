@@ -79,7 +79,7 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   if (programs_only && id != 0 && id != 2 && id != 0x42)
     return;
   if (!((observed.pid == 0 && id == 0) || (pmt_pids.contains(observed.pid) && id == 2) ||
-        (observed.pid == 0x11 && id == 0x42) ||
+        (observed.pid == 0x11 && (id == 0x42 || id == 0x46)) ||
         (observed.pid == 0x12 && (id == 0x4e || id == 0x4f)) ||
         (observed.pid == 0x14 && (id == 0x70 || id == 0x73))))
     return;
@@ -99,7 +99,7 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
     key.tsid = u16(input, 8);
     key.onid = u16(input, 10);
   }
-  if (id == 0x42 && input.size() >= 11) {
+  if ((id == 0x42 || id == 0x46) && input.size() >= 11) {
     key.tsid = key.extension;
     key.onid = u16(input, 8);
   }
@@ -201,7 +201,7 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
     valid =
         broadcast::parse_program_map_section(input, parsed) == broadcast::TSSectionStatus::accepted;
     node->parsed = std::move(parsed);
-  } else if (id == 0x42) {
+  } else if (id == 0x42 || id == 0x46) {
     auto parsed = si::parse_sdt(input, caps);
     if (parsed.status == si::ParseStatus::capacity_exceeded)
       throw Limit{};
@@ -337,7 +337,7 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   t.identities = std::move(proofs);
   t.pending.clear();
   t.published_version = version;
-  unsigned kind = id == 0 ? 0 : id == 2 ? 1 : id == 0x42 ? 2 : 3;
+  unsigned kind = id == 0 ? 0 : id == 2 ? 1 : (id == 0x42 || id == 0x46) ? 2 : 3;
   limited_kinds &= ~(1u << kind);
   stale_kinds &= ~(1u << kind);
   if (id == 0 || id == 2 || id == 0x42)

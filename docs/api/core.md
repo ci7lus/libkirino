@@ -18,8 +18,10 @@ nullに対する破棄、保持、解放は何も起こさず、ビュー取得�
 
 | 関数 | 入力と返却する値の所有権 | 終了とリセットの動作 |
 | --- | --- | --- |
+| `kirino_analysis_feed` | バイト列を呼び出し中だけ借用し、上限内で受信したセクションを保持します。物理オフセットは連続している必要があります。 | 有限入力モードで`LIMIT`に達すると処理が終了し、連続入力で保持領域が不足した場合はSIの観測結果を破棄します。不正なセクションがあれば診断カウンターを増やします。正常に完了したあとの入力には`END`を返します。 |
 | `kirino_analysis_snapshot` | 取得途中の情報や生のテキストを含む不変のスナップショットを返します。呼び出し元が所有します。 | 上限に達したあとや生成側を破棄したあとも利用できます。 |
 | `kirino_analysis_finish` | 出力ハンドルはありません。 | EOFでの処理を確定し、取得途中の状態を保持します。繰り返し呼び出すと終了時の結果を返します。 |
+| `kirino_analysis_destroy` | 生成側の状態を解放します。 | 呼び出し元が保持するスナップショットは有効です。連続解析で不連続がある場合は`kirino_analysis_begin_epoch`を使います。 |
 | `kirino_si_snapshot_view`, `kirino_si_snapshot_retain`, `kirino_si_snapshot_release` | 順にビューを借用し、所有参照を追加し、所有参照を解放します。 | 最後の参照を解放すると、スナップショットとビューの領域全体を解放します。 |
 | `kirino_demux_open` | 設定と入力の記述を借用し、成功すると破棄まで入力コンテキストを保持します。 | 準備に使うバイト数と実時間には上限があります。オープン中に取り消すには、入力のコールバックを直接呼びます。 |
 | `kirino_demux_next` | 呼び出し元が所有するパケットを1つ返します。ペイロードはパケットの最後の参照を解放するまで有効です。 | 有限入力のEOFでは`END`を返します。ライブ入力の終了はI/Oエラーです。入力から`AGAIN`が返るとワーカーが読み出しを再試行します。 |
@@ -53,10 +55,17 @@ nullに対する破棄、保持、解放は何も起こさず、ビュー取得�
 SI処理で資源の確保に失敗すると、スナップショットを保ったままハンドルの処理を終了します。  
 字幕処理で例外が発生した場合は、次の操作までにネイティブデコーダーを破棄するか、その描画キャッシュを無効にします。資源の確保に失敗したあと、呼び出し元は保持済みの出力を解放し、該当する生成側を破棄またはリセットできます。外部ライブラリで起きるあらゆるメモリー確保の失敗からの復旧を、ステータス変換が保証するわけではありません。  
 `OK`、`AGAIN`、`END`は区別します。`CANCELLED`は古いエポックや取り消された操作を拒否したことを示します。`UNSUPPORTED`は利用できないコーデックまたはフォーマットです。`INVALID_DATA`は観測データまたは引数が不正であること、`IO_ERROR`は入力またはネイティブ側のI/Oが失敗したことを示します。  
-`LIMIT`は設定された資源の上限を示します。個別の上限と時刻の扱いは、SIバックエンド、[時刻付きデコード](#decode-loop)、[字幕アダプター](apple-playback.md)の設計判断を参照してください。  
+`LIMIT`は設定された資源の上限を示します。個別の上限と時刻の扱いは、[SIバックエンド](#detailed-si)、[時刻付きデコード](#decode-loop)、[字幕アダプター](apple-playback.md)の設計判断を参照してください。  
 `KirinoTime`は`valid`が真の場合、所属するエポック内の`value / timescale`秒を表します。  
 メディアの時刻は呼び出し側の再生タイムラインに従います。SIの放送時刻とイベント時刻は、ARIBの日本標準時から変換したUnix時刻のUTC秒を使います。SIテキストの変換が不完全な場合は生データを保持します。  
 色、レイアウト、再生時間が不明な場合は不明のまま扱います。
+
+<a name="detailed-si"></a>
+
+## 詳細SI
+
+イベントの短形式テキストは全言語を記述子の順に保持します。拡張テキストの断片、結合した項目、グループの問題を示すフラグ、ジャンルの項目、未知の記述子のペイロードは、スナップショットが所有します。  
+言語の優先順位に従って選んだイベント名のフィールドはありません。`programs`は取得中の状態と最後に完全な状態で公開したデータを分け、p/fが空だと確認できた場合も扱います。`service_details`は自TS・他TSのSDT区分と完全な放送識別情報を保持します。情報の完全性、保持期間、処理の上限は[詳細SIの仕様](#detailed-si)を参照してください。
 
 <a name="inspect-example"></a>
 
@@ -68,6 +77,42 @@ EOFを観測していない場合はバイト数の上限を優先します。JS
 終了コードは準備完了またはEOFで0、バイト数または保持量の上限で3、無効な引数、I/Oエラー、資源確保の失敗で2です。シグナルで取り消した場合は128にシグナル番号を加えた値で、SIGINTでは130になります。  
 取り消しによって、FIFOの読み出しの待機を中断します。
 
+## SIを自分の入力ループから解析する
+
+物理バイト列の途中で分割しても構いませんが、オフセットを連続させてください。  
+有限モードの不連続には新しいハンドル、連続モードには`kirino_analysis_begin_epoch`を使います。  
+EOFでは`finish`で取得途中の状態を確定します。EOFで情報が欠けていても、空であることが確定した状態にはなりません。
+
+```c
+#include <kirino/analysis.h>
+
+/* bytesは先頭物理オフセット0からの有限入力。 */
+KirinoStatus inspect_bytes(const uint8_t *bytes, size_t size) {
+    KirinoAnalysisConfig config = {0};
+    KirinoAnalysis *analysis = NULL;
+    KirinoSISnapshot *snapshot = NULL;
+    KirinoStatus status = kirino_analysis_create(&config, &analysis);
+    if (status != KIRINO_OK) return status;
+    status = kirino_analysis_feed(analysis, bytes, size, 0);
+    if (status == KIRINO_OK) status = kirino_analysis_finish(analysis);
+    /* LIMITなどでも、保持できた部分情報を問い合わせられる。 */
+    KirinoStatus published = kirino_analysis_snapshot(analysis, 0, &snapshot);
+    kirino_analysis_destroy(analysis);
+    if (published == KIRINO_OK) {
+        const KirinoSISnapshotView *view = kirino_si_snapshot_view(snapshot);
+        (void)view; /* 利用中はsnapshotを保持する。 */
+        kirino_si_snapshot_release(snapshot);
+    }
+    return status == KIRINO_OK ? published : status;
+}
+```
+
+SIテキストは`raw`と長さ、`utf8`と長さ、`encoding`、`complete`、`invalid_count`を組で扱います。  
+NUL終端を仮定せず、不完全な変換を成功した文字列だけで置き換えないでください。  
+イベントの拡張記述子は言語と番号の整合を確認した結合結果と、元の断片の両方を保持します。  
+未知の記述子は生ペイロードを参照できます。自TS・他TS、サービスとの関連付けが未解決・一意・曖昧の各状態を区別し、数値のservice_idだけで別トランスポートの番組を結合しないでください。  
+`KirinoSIState`は公開情報の品質、`KirinoAcquisitionItem`は今回の取得状態です。  
+完全な旧版が残っていても新しい取得が`STALE`や`PARTIAL`なら、その状態を利用側へ伝えます。
 <a name="decode-loop"></a>
 
 ## デコードの送受信ループ

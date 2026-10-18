@@ -101,11 +101,22 @@ struct Table {
   std::optional<IdentityProofs> identities;
 };
 
+struct EventDetails {
+  std::vector<KirinoSIShortEventView> short_events;
+  std::vector<KirinoSIExtendedFragmentView> extended_fragments;
+  std::vector<KirinoSIExtendedGroupView> extended_groups;
+  std::vector<std::vector<KirinoSIExtendedItemView>> fragment_items, group_items;
+  std::vector<KirinoSIGenreView> genres;
+  std::vector<KirinoSIDescriptorView> descriptors;
+};
+
 struct Content {
   std::vector<std::shared_ptr<const SectionData>> owners;
   std::vector<std::vector<KirinoSIComponentView>> component_storage;
   std::vector<KirinoSIServiceView> services;
   std::vector<KirinoSIEventView> events;
+  std::vector<EventDetails> event_details;
+  std::vector<KirinoSIServiceDetailsView> service_details;
   std::unique_ptr<Reservation> reservation;
   void account(const std::shared_ptr<Budget> &);
 };
@@ -120,6 +131,7 @@ struct Roster {
   std::vector<std::shared_ptr<const SectionData>> owners;
   std::vector<KirinoSISectionView> sections;
   std::vector<KirinoSITableView> tables;
+  std::vector<KirinoSIProgramView> programs;
   std::unique_ptr<Reservation> reservation;
   void account(const std::shared_ptr<Budget> &);
 };

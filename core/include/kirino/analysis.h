@@ -104,16 +104,119 @@ typedef struct {
   uint8_t pmt_version;
 } KirinoSIServiceView;
 
+typedef enum {
+  KIRINO_SI_DESCRIPTOR_UNKNOWN,
+  KIRINO_SI_DESCRIPTOR_SUPPORTED,
+  KIRINO_SI_DESCRIPTOR_UNSUPPORTED,
+  KIRINO_SI_DESCRIPTOR_MALFORMED
+} KirinoSIDescriptorSupport;
+
+typedef enum {
+  KIRINO_SI_PROFILE_UNCHECKED,
+  KIRINO_SI_PROFILE_CONFORMANT,
+  KIRINO_SI_PROFILE_WARNING,
+  KIRINO_SI_PROFILE_ERROR
+} KirinoSIProfileState;
+
+enum {
+  KIRINO_SI_EXTENDED_REORDERED = 1u,
+  KIRINO_SI_EXTENDED_DUPLICATE = 2u,
+  KIRINO_SI_EXTENDED_CONFLICT = 4u,
+  KIRINO_SI_EXTENDED_MISSING = 8u,
+  KIRINO_SI_EXTENDED_INCONSISTENT_LAST = 16u,
+  KIRINO_SI_EXTENDED_MIXED_LANGUAGE = 32u,
+  KIRINO_SI_EXTENDED_MALFORMED_ITEM = 64u,
+  KIRINO_SI_EXTENDED_CAPACITY = 128u
+};
+
+typedef struct {
+  uint8_t tag;
+  KirinoSIDescriptorSupport support;
+  KirinoSIProfileState profile;
+  uint32_t profile_issues;
+  const uint8_t *raw;
+  size_t raw_size;
+} KirinoSIDescriptorView;
+
+typedef struct {
+  char language[4]; /* ISO 639 three-byte code followed by NUL. */
+  KirinoSITextView name, text;
+} KirinoSIShortEventView;
+
+typedef struct {
+  KirinoSITextView description, value, joined_value;
+  uint8_t first_fragment, last_fragment;
+  bool complete;
+} KirinoSIExtendedItemView;
+
+typedef struct {
+  char language[4];
+  uint8_t number, last_number;
+  bool has_numbers;
+  KirinoSITextView text;
+  const KirinoSIExtendedItemView *items;
+  size_t item_count;
+} KirinoSIExtendedFragmentView;
+
+typedef struct {
+  char language[4];
+  uint8_t declared_last_fragment;
+  bool complete, structurally_valid;
+  uint32_t issues;
+  const KirinoSIExtendedItemView *items;
+  size_t item_count;
+} KirinoSIExtendedGroupView;
+
+typedef struct {
+  uint8_t level1, level2, user1, user2;
+} KirinoSIGenreView;
+
+typedef struct {
+  uint16_t original_network_id, transport_stream_id, service_id;
+  bool actual;
+  uint8_t service_type;
+  bool has_service_type;
+  bool eit_schedule, eit_present_following, free_ca_mode;
+  uint8_t running_status, version;
+  uint64_t observed_offset;
+  KirinoSITextView provider, name;
+} KirinoSIServiceDetailsView;
+
 typedef struct {
   uint16_t original_network_id, transport_stream_id, service_id, event_id;
   bool following;
   KirinoTime start_time; /* Unix UTC seconds, normalized from JST. */
   KirinoTime duration;
-  KirinoSITextView name;
+  bool actual;
+  uint8_t running_status;
+  bool free_ca_mode;
+  const KirinoSIShortEventView *short_events;
+  size_t short_event_count;
+  const KirinoSIExtendedFragmentView *extended_fragments;
+  size_t extended_fragment_count;
+  const KirinoSIExtendedGroupView *extended_groups;
+  size_t extended_group_count;
+  const KirinoSIGenreView *genres;
+  size_t genre_count;
+  const KirinoSIDescriptorView *descriptors;
+  size_t descriptor_count;
+  bool raw_complete, text_complete, descriptors_complete;
+  size_t invalid_text_count;
   uint8_t table_id, version;
   uint64_t observed_offset; /* Physical first byte of the source section. */
   KirinoSIState state;      /* Quality of this publication, not live acquisition. */
 } KirinoSIEventView;
+
+typedef struct {
+  uint16_t original_network_id, transport_stream_id, service_id;
+  bool actual, following, has_publication;
+  uint8_t version;
+  uint64_t observed_offset;
+  size_t event_count;
+  /* Current acquisition can be partial/stale while last complete events remain.
+   */
+  KirinoAcquisitionItem acquisition;
+} KirinoSIProgramView;
 
 typedef struct {
   uint16_t pid, table_id_extension;
@@ -136,6 +239,10 @@ typedef struct {
   size_t service_count;
   const KirinoSIEventView *events;
   size_t event_count;
+  const KirinoSIProgramView *programs;
+  size_t program_count;
+  const KirinoSIServiceDetailsView *service_details;
+  size_t service_details_count;
   const KirinoSISectionView *sections;
   size_t section_count;
   const KirinoSITableView *tables;

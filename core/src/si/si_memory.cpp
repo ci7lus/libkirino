@@ -62,6 +62,12 @@ template <class T> size_t heap(const T &v) {
     FIELD(groups);
     FIELD(ca_units);
     FIELD(entries);
+    FIELD(short_events);
+    FIELD(extended_fragments);
+    FIELD(extended_groups);
+    FIELD(fragment_items);
+    FIELD(group_items);
+    FIELD(genres);
     FIELD(selector_bytes);
     FIELD(component_refs);
     FIELD(selector_info);
@@ -117,11 +123,11 @@ void SectionData::account(const std::shared_ptr<Budget> &budget) {
 
 void Content::account(const std::shared_ptr<Budget> &budget) {
   size_t n = heap(owners) + heap(services) + heap(events);
-  n += heap(component_storage);
+  n += heap(component_storage) + heap(event_details) + heap(service_details);
   reservation = std::make_unique<Reservation>(budget, Usage{0, n, n + sizeof(Content) + 64, 0});
 }
 
 void Roster::account(const std::shared_ptr<Budget> &budget) {
-  size_t n = heap(owners) + heap(sections) + heap(tables);
+  size_t n = heap(owners) + heap(sections) + heap(tables) + heap(programs);
   reservation = std::make_unique<Reservation>(budget, Usage{0, n, n + sizeof(Roster) + 64, 0});
 }

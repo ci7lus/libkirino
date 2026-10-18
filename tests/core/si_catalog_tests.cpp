@@ -31,7 +31,10 @@ void catalog_tests() {
     auto result = snapshot(actual.get());
     CHECK_EQ(view(result).sdt_state, KIRINO_SI_COMPLETE);
     CHECK_EQ(view(result).invalid_sections, 0);
-    CHECK_EQ(view(result).section_count, 1);
+    CHECK_EQ(view(result).section_count, 2);
+    CHECK_EQ(view(result).service_details_count, 2);
+    CHECK(view(result).service_details[0].actual);
+    CHECK(!view(result).service_details[1].actual);
   }
   Input i;
   i.add(0, pat());

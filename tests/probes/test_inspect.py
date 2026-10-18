@@ -60,6 +60,14 @@ def main():
         source.write_bytes(fixture()[:188*3] + other + fixture()[188*3:])
         mixed = run(100000)
         assert mixed.returncode == 0 and json.loads(mixed.stdout)['reason'] == 'ready', mixed.stdout
+        empty = fixture()[:188*3] + b''.join([
+            packet(0x12, section(0x4e,100,bytes.fromhex('002a0007014e'),number=0,last=1)),
+            packet(0x12, section(0x4e,100,bytes.fromhex('002a0007014e'),number=1,last=1),cc=1),
+            fixture()[-188:]])
+        source.write_bytes(empty)
+        absent = run(100000)
+        assert absent.returncode == 0 and json.loads(absent.stdout)['reason'] == 'ready', absent.stdout
+        assert json.loads(absent.stdout)['events'] == 0
         source.write_bytes(fixture())
         partial = run(188*3)
         assert partial.returncode == 3, partial.stdout+partial.stderr

@@ -2093,7 +2093,7 @@ SdtParseResult parse_sdt(std::span<const std::byte> section, ParseCaps caps,
   try {
     if (section.size() < 3)
       return {ParseStatus::truncated, std::nullopt};
-    if (u8(section[0]) != 0x42)
+    if (u8(section[0]) != 0x42 && u8(section[0]) != 0x46)
       return {ParseStatus::invalid_table, std::nullopt};
     if ((u8(section[1]) & 0x80u) == 0)
       return {ParseStatus::invalid_syntax, std::nullopt};
@@ -2113,8 +2113,8 @@ SdtParseResult parse_sdt(std::span<const std::byte> section, ParseCaps caps,
       return {ParseStatus::invalid_syntax, std::nullopt};
 
     SdtSnapshot out;
-    out.table_id = 0x42;
-    out.actual = true;
+    out.table_id = u8(section[0]);
+    out.actual = out.table_id == 0x42;
     out.transport_stream_id = u16(section.data() + 3);
     out.version_number = static_cast<std::uint8_t>((u8(section[5]) >> 1u) & 0x1fu);
     out.current_next = (u8(section[5]) & 1u) != 0;

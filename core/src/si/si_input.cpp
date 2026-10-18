@@ -158,7 +158,7 @@ void KirinoAnalysis::observe(std::span<const uint8_t> packet, uint64_t offset) {
           auto id = std::to_integer<uint8_t>(section.bytes[0]);
           unsigned kind = id == 0                      ? 0
                           : id == 2                    ? 1
-                          : id == 0x42                 ? 2
+                          : (id == 0x42 || id == 0x46) ? 2
                           : (id == 0x4e || id == 0x4f) ? 3
                                                        : 4;
           limited_kinds |= 1u << kind;
@@ -178,7 +178,7 @@ void KirinoAnalysis::observe(std::span<const uint8_t> packet, uint64_t offset) {
       kind = 0;
     else if (pmt_pids.contains(pid) && id == 2)
       kind = 1;
-    else if (pid == 0x11 && id == 0x42)
+    else if (pid == 0x11 && (id == 0x42 || id == 0x46))
       kind = 2;
     else if (pid == 0x12 && (id == 0x4e || id == 0x4f))
       kind = 3;
@@ -251,7 +251,7 @@ void KirinoAnalysis::reclaim(unsigned stage) {
         evicted_sections += t.pending.size();
         unsigned kind = key.id == 0                          ? 0
                         : key.id == 2                        ? 1
-                        : key.id == 0x42                     ? 2
+                        : (key.id == 0x42 || key.id == 0x46) ? 2
                         : (key.id == 0x4e || key.id == 0x4f) ? 3
                                                              : 4;
         limited_kinds |= 1u << kind;
@@ -271,7 +271,7 @@ void KirinoAnalysis::reclaim(unsigned stage) {
     }
     unsigned kind = key.id == 0                          ? 0
                     : key.id == 2                        ? 1
-                    : key.id == 0x42                     ? 2
+                    : (key.id == 0x42 || key.id == 0x46) ? 2
                     : (key.id == 0x4e || key.id == 0x4f) ? 3
                                                          : 4;
     limited_kinds |= 1u << kind;

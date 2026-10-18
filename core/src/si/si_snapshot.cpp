@@ -43,6 +43,90 @@ bool equal(KirinoAcquisitionItem a, KirinoAcquisitionItem b) {
   return a.state == b.state && a.reasons == b.reasons;
 }
 
+static_assert(unsigned(kirino::si::extended_issue_conflicting_duplicate) ==
+              KIRINO_SI_EXTENDED_CONFLICT);
+static_assert(unsigned(kirino::si::extended_issue_missing) == KIRINO_SI_EXTENDED_MISSING);
+static_assert(unsigned(kirino::si::SupportStatus::malformed) == KIRINO_SI_DESCRIPTOR_MALFORMED);
+static_assert(unsigned(kirino::si::ProfileConformance::error) == KIRINO_SI_PROFILE_ERROR);
+
+void project_event(const kirino::si::Event &event, EventDetails &details, KirinoSIEventView &e) {
+  e.raw_complete = e.text_complete = e.descriptors_complete = true;
+  auto observe_text = [&](const kirino::si::AribString &text) {
+    auto view = text_view(text);
+    e.text_complete &= view.complete;
+    e.invalid_text_count += view.invalid_count;
+    return view;
+  };
+  for (const auto &d : event.descriptors) {
+    details.descriptors.push_back(
+        {d.tag, static_cast<KirinoSIDescriptorSupport>(d.support),
+         static_cast<KirinoSIProfileState>(d.profile_conformance), d.profile_issue_flags,
+         reinterpret_cast<const uint8_t *>(d.payload.data()), d.payload.size()});
+    e.descriptors_complete &= d.support == kirino::si::SupportStatus::supported;
+    if ((d.tag == 0x4d || d.tag == 0x4e) && d.support != kirino::si::SupportStatus::supported)
+      e.text_complete = false;
+    if (d.tag == 0x4d) {
+      KirinoSIShortEventView value{};
+      if (d.language)
+        std::copy(d.language->begin(), d.language->end(), value.language);
+      if (d.event_name)
+        value.name = observe_text(*d.event_name);
+      if (d.text)
+        value.text = observe_text(*d.text);
+      details.short_events.push_back(value);
+    } else if (d.tag == 0x4e) {
+      KirinoSIExtendedFragmentView value{};
+      if (d.language)
+        std::copy(d.language->begin(), d.language->end(), value.language);
+      value.has_numbers = d.descriptor_number && d.last_descriptor_number;
+      value.number = d.descriptor_number.value_or(0);
+      value.last_number = d.last_descriptor_number.value_or(0);
+      if (d.extended_text)
+        value.text = observe_text(*d.extended_text);
+      auto &items = details.fragment_items.emplace_back();
+      for (const auto &item : d.extended_items) {
+        auto description = observe_text(item.description), text = observe_text(item.value);
+        items.push_back({description, text, text, value.number, value.number,
+                         description.complete && text.complete});
+      }
+      value.items = items.data();
+      value.item_count = items.size();
+      details.extended_fragments.push_back(value);
+    }
+    for (const auto &genre : d.content_entries)
+      details.genres.push_back({genre.level1, genre.level2, genre.user1, genre.user2});
+  }
+  for (const auto &group : event.extended_event_groups) {
+    KirinoSIExtendedGroupView value{};
+    std::copy(group.language.begin(), group.language.end(), value.language);
+    value.declared_last_fragment = group.declared_last_descriptor_number;
+    value.complete = group.complete;
+    value.structurally_valid = group.profile_conformant;
+    value.issues = group.issue_flags;
+    auto &items = details.group_items.emplace_back();
+    for (const auto &item : group.items) {
+      auto description = text_view(item.description), text = text_view(item.value),
+           joined = text_view(item.joined_value);
+      e.text_complete &= description.complete && joined.complete;
+      items.push_back({description, text, joined, item.first_descriptor_number,
+                       item.last_descriptor_number, item.complete});
+    }
+    value.items = items.data();
+    value.item_count = items.size();
+    details.extended_groups.push_back(value);
+  }
+  e.short_events = details.short_events.data();
+  e.short_event_count = details.short_events.size();
+  e.extended_fragments = details.extended_fragments.data();
+  e.extended_fragment_count = details.extended_fragments.size();
+  e.extended_groups = details.extended_groups.data();
+  e.extended_group_count = details.extended_groups.size();
+  e.descriptors = details.descriptors.data();
+  e.descriptor_count = details.descriptors.size();
+  e.genres = details.genres.data();
+  e.genre_count = details.genres.size();
+}
+
 std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_only = false) {
   using namespace kirino;
   count_work(Work::collection_build);
@@ -94,18 +178,45 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
           }
           if (event.duration_seconds)
             e.duration = {*event.duration_seconds, 1, 0, true};
-          const si::AribString *name = nullptr;
-          for (const auto &descriptor : event.descriptors)
-            if (descriptor.event_name) {
-              name = &*descriptor.event_name;
-              if (descriptor.language == std::optional<std::array<char, 3>>{{'j', 'p', 'n'}})
-                break;
-            }
-          if (name)
-            e.name = text_view(*name);
+          e.actual = key.id == 0x4e;
+          e.running_status = event.running_status;
+          e.free_ca_mode = event.free_ca_mode;
+          out->event_details.emplace_back();
+          project_event(event, out->event_details.back(), e);
           out->events.push_back(e);
         }
       }
+  if (!programs_only)
+    for (const auto &[key, table] : a.tables) {
+      if (key.id != 0x42 && key.id != 0x46)
+        continue;
+      for (const auto &[number, section] : table.published) {
+        (void)number;
+        const auto &sdt = std::get<kirino::si::SdtSnapshot>(section.data->parsed);
+        for (const auto &service : sdt.services) {
+          if (a.config.service_id && service.service_id != a.config.service_id)
+            continue;
+          KirinoSIServiceDetailsView v{};
+          v.original_network_id = sdt.original_network_id;
+          v.transport_stream_id = sdt.transport_stream_id;
+          v.service_id = service.service_id;
+          v.actual = sdt.actual;
+          v.service_type = service.service_type;
+          v.has_service_type = service.service_name.has_value();
+          v.eit_schedule = service.eit_schedule;
+          v.eit_present_following = service.eit_present_following;
+          v.free_ca_mode = service.free_ca_mode;
+          v.running_status = service.running_status;
+          v.version = table.published_version;
+          v.observed_offset = section.offset;
+          if (service.provider_name)
+            v.provider = text_view(*service.provider_name);
+          if (service.service_name)
+            v.name = text_view(*service.service_name);
+          out->service_details.push_back(v);
+        }
+      }
+    }
   for (const auto &[identity, pmt_pid] : programs) {
     auto [tsid, sid] = identity;
     KirinoSIServiceView service{};
@@ -207,6 +318,39 @@ std::shared_ptr<Roster> build_roster(const KirinoAnalysis &a, bool raw) {
                            t.pending.empty() ? t.published.size() : t.pending.size(),
                            t.pending.empty() ? t.published.size() : size_t(t.last) + 1,
                            table_state(t)});
+    if (key.id == 0x4e || key.id == 0x4f) {
+      for (uint8_t n : {0, 1}) {
+        KirinoSIProgramView p{};
+        p.original_network_id = key.onid;
+        p.transport_stream_id = key.tsid;
+        p.service_id = key.extension;
+        p.actual = key.id == 0x4e;
+        p.following = n != 0;
+        p.acquisition = acquisition(table_state(t));
+        if (t.conflict)
+          p.acquisition.reasons |= KIRINO_ACQUISITION_REASON_CONFLICT;
+        if (auto found = t.published.find(n); found != t.published.end()) {
+          const auto &section = found->second;
+          p.has_publication = true;
+          p.version = t.published_version;
+          p.observed_offset = section.offset;
+          p.event_count = std::get<kirino::si::EitSnapshot>(section.data->parsed).events.size();
+          if (p.acquisition.state == KIRINO_ACQUISITION_AVAILABLE && p.event_count == 0)
+            p.acquisition.state = KIRINO_ACQUISITION_ABSENT;
+        } else if (p.acquisition.state == KIRINO_ACQUISITION_AVAILABLE) {
+          p.acquisition = {KIRINO_ACQUISITION_UNOBSERVED, 0};
+        }
+        if (a.stale_kinds & (1u << 3))
+          p.acquisition.state = KIRINO_ACQUISITION_STALE;
+        if (a.limited_kinds & (1u << 3)) {
+          p.acquisition.reasons |= KIRINO_ACQUISITION_REASON_LIMIT;
+          if (p.acquisition.state == KIRINO_ACQUISITION_AVAILABLE ||
+              p.acquisition.state == KIRINO_ACQUISITION_ABSENT)
+            p.acquisition.state = KIRINO_ACQUISITION_PARTIAL;
+        }
+        out->programs.push_back(p);
+      }
+    }
     if (!raw)
       continue;
     for (bool published : {true, false})
@@ -239,7 +383,7 @@ void KirinoAnalysis::refresh_state() {
   for (const auto &[key, t] : tables) {
     unsigned kind = key.id == 0                          ? 0
                     : key.id == 2                        ? 1
-                    : key.id == 0x42                     ? 2
+                    : (key.id == 0x42 || key.id == 0x46) ? 2
                     : (key.id == 0x4e || key.id == 0x4f) ? 3
                                                          : 4;
     combine(states[kind], table_state(t));
@@ -265,13 +409,35 @@ void KirinoAnalysis::refresh_state() {
         items[i]->state = KIRINO_ACQUISITION_PARTIAL;
     }
   }
+  if (next.events.state == KIRINO_ACQUISITION_AVAILABLE) {
+    bool actual_pair = false, all_actual_pairs = true, all_empty = true;
+    for (const auto &[key, table] : tables) {
+      if (key.id != 0x4e && key.id != 0x4f)
+        continue;
+      if (key.id == 0x4e) {
+        bool pair = table.published.contains(0) && table.published.contains(1);
+        actual_pair |= pair;
+        all_actual_pairs &= pair;
+      }
+      for (const auto &[number, section] : table.published) {
+        (void)number;
+        if (!std::get<kirino::si::EitSnapshot>(section.data->parsed).events.empty())
+          all_empty = false;
+      }
+    }
+    if (actual_pair && all_actual_pairs && all_empty)
+      next.events.state = KIRINO_ACQUISITION_ABSENT;
+  }
   next.finished = finished;
   next.terminal_status = terminal;
   if (!equal(summary.pat, next.pat) || !equal(summary.pmt, next.pmt) ||
       !equal(summary.services, next.services) || !equal(summary.events, next.events) ||
       !equal(summary.clock, next.clock) || summary.finished != next.finished ||
-      summary.terminal_status != next.terminal_status)
+      summary.terminal_status != next.terminal_status) {
     ++next.state_revision;
+    typed_roster_cache.reset();
+    raw_roster_cache.reset();
+  }
   summary = next;
 }
 
@@ -341,6 +507,10 @@ KirinoSISnapshot *KirinoAnalysis::snapshot(uint32_t flags) {
   v.event_count = out->content->events.size();
   v.tables = roster->tables.data();
   v.table_count = roster->tables.size();
+  v.programs = roster->programs.data();
+  v.program_count = roster->programs.size();
+  v.service_details = out->content->service_details.data();
+  v.service_details_count = out->content->service_details.size();
   v.sections = roster->sections.data();
   v.section_count = roster->sections.size();
   v.pat_state = legacy(summary.pat);

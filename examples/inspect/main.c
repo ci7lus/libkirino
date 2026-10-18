@@ -32,7 +32,8 @@ static int ready(const KirinoAcquisitionSummary *v) {
   return v->pat.state == KIRINO_ACQUISITION_AVAILABLE &&
          v->pmt.state == KIRINO_ACQUISITION_AVAILABLE &&
          v->services.state == KIRINO_ACQUISITION_AVAILABLE &&
-         v->events.state == KIRINO_ACQUISITION_AVAILABLE &&
+         (v->events.state == KIRINO_ACQUISITION_AVAILABLE ||
+          v->events.state == KIRINO_ACQUISITION_ABSENT) &&
          v->clock.state == KIRINO_ACQUISITION_AVAILABLE;
 }
 
@@ -86,7 +87,7 @@ static void details(FILE *f, const char *reason, const KirinoSISnapshotView *v) 
       fputc(',', f);
     fprintf(f, "{\"service_id\":%u,\"event_id\":%u,\"following\":%s,", e->service_id, e->event_id,
             e->following ? "true" : "false");
-    text(f, e->name);
+    text(f, e->short_event_count ? e->short_events[0].name : (KirinoSITextView){0});
     fputs(",\"start_unix\":", f);
     if (e->start_time.valid)
       fprintf(f, "%" PRId64, e->start_time.value);

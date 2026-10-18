@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
-#include "decode/timestamp_domain.hpp"
+#include "timing/timestamp_domain.hpp"
 #include <array>
 #include <cstdint>
 #include <limits>

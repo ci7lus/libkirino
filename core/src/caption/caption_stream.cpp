@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "caption_internal.hpp"
-#include "decode/timestamp_domain.hpp"
+#include "timing/timestamp_domain.hpp"
 #include <cmath>
 #include <limits>
 using namespace aribcaption;

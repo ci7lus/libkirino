@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "check.hpp"
-#include "decode/timestamp_domain.hpp"
+#include "timing/timestamp_domain.hpp"
 #include <iostream>
 #include <limits>
 using namespace kirino::time;

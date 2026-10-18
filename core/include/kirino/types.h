@@ -27,6 +27,15 @@ typedef struct {
   bool valid;
 } KirinoTime;
 
+typedef struct {
+  uint64_t value;
+} KirinoSourceID;
+
+typedef struct {
+  KirinoSourceID source;
+  uint64_t acquisition_epoch;
+} KirinoObservationID;
+
 typedef enum {
   KIRINO_CODEC_UNKNOWN,
   KIRINO_CODEC_MPEG2VIDEO,

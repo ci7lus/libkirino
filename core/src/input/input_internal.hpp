@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include "api/status_boundary.hpp"
+#include "kirino/input.h"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <thread>
+#include <vector>
+
+struct KirinoSourceIdentity {
+  std::atomic<size_t> references{1};
+  KirinoSourceID id{};
+  std::atomic<uint64_t> next_epoch{1};
+};
+
+namespace kirino {
+KirinoStatus next_acquisition(KirinoSourceIdentity &, KirinoObservationID &) noexcept;
+
+class InputReader {
+public:
+  explicit InputReader(const KirinoSource &);
+  ~InputReader();
+  InputReader(const InputReader &) = delete;
+  InputReader &operator=(const InputReader &) = delete;
+  void begin(uint64_t bytes, uint64_t reads, uint32_t milliseconds);
+  void end();
+  void cancel() noexcept;
+  void seek_completed() noexcept;
+  KirinoReadResult read(uint8_t *, size_t) noexcept;
+  KirinoSeekResult seek(int64_t, KirinoSeekWhence) noexcept;
+  KirinoSourceInfo info() const noexcept;
+
+  KirinoStatus status() const noexcept { return terminal.load(); }
+
+  void set_status(KirinoStatus) noexcept;
+  bool interrupted() const noexcept;
+
+  uint64_t read_count() const noexcept { return reads; }
+
+private:
+  KirinoSource source;
+  std::atomic<KirinoStatus> terminal{KIRINO_OK};
+  uint64_t bytes = 0, reads = 0, byte_limit = 0, read_limit = 0;
+  bool budget_active = false;
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool stopping = false, armed = false;
+  uint64_t generation = 0;
+  std::chrono::steady_clock::time_point deadline;
+  std::thread watchdog;
+  void watch() noexcept;
+};
+
+struct InputClassification {
+  KirinoInputOuter outer = KIRINO_OUTER_UNKNOWN;
+  KirinoInputInner inner = KIRINO_INNER_UNKNOWN;
+  uint32_t candidates = 0, inner_reason = 0;
+  size_t leading_bytes = 0, packets = 0;
+};
+
+InputClassification classify_input(std::span<const uint8_t>);
+} // namespace kirino
+
+struct KirinoInput {
+  std::atomic<size_t> references{1};
+  kirino::InputReader reader;
+  KirinoSourceIdentity *identity = nullptr;
+  KirinoInputConfig config{};
+  KirinoInputInfo info{};
+  std::vector<uint8_t> prefix;
+  size_t prefix_cursor = 0;
+  uint64_t cursor = 0;
+  std::optional<KirinoStatus> probe_result;
+  KirinoInput(const KirinoSource &, KirinoInputConfig);
+  ~KirinoInput();
+  KirinoStatus probe();
+  KirinoReadResult read(uint8_t *, size_t) noexcept;
+  KirinoSeekResult seek(int64_t, KirinoSeekWhence) noexcept;
+};

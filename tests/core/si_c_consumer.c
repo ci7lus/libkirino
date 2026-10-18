@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include <kirino/analysis.h>
+#include <kirino/input.h>
 
 int main(void) {
   KirinoAnalysis *analysis = NULL;

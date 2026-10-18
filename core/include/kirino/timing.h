@@ -67,6 +67,105 @@ typedef struct {
  */
 KirinoStatus kirino_recording_time_probe(const KirinoSource *, const KirinoRecordingProbeConfig *,
                                          KirinoRecordingTimeInfo *);
+typedef struct KirinoClockSnapshot KirinoClockSnapshot;
+typedef struct KirinoClockEvidence KirinoClockEvidence;
+typedef struct KirinoProgramProjection KirinoProgramProjection;
+
+typedef enum {
+  KIRINO_PROJECTION_UNKNOWN,
+  KIRINO_PROJECTION_KNOWN,
+  KIRINO_PROJECTION_AMBIGUOUS,
+  KIRINO_PROJECTION_STALE,
+  KIRINO_PROJECTION_ABSENT
+} KirinoProjectionState;
+
+typedef enum {
+  KIRINO_PROJECTION_NO_REASON,
+  KIRINO_PROJECTION_NO_EVIDENCE,
+  KIRINO_PROJECTION_NO_CLOCK,
+  KIRINO_PROJECTION_NO_UTC,
+  KIRINO_PROJECTION_OUTSIDE_COVERAGE,
+  KIRINO_PROJECTION_CONFLICT,
+  KIRINO_PROJECTION_FOREIGN_SCOPE,
+  KIRINO_PROJECTION_EVICTED,
+  KIRINO_PROJECTION_NO_PROGRAM,
+  KIRINO_PROJECTION_INCOMPLETE_PROGRAM,
+  KIRINO_PROJECTION_LIMIT
+} KirinoProjectionReason;
+
+/* Evidence is borrowed from a retained clock snapshot or owned media output.
+ * Keep that owner alive through projection. Numeric times cannot create it. */
+typedef struct {
+  const KirinoClockEvidence *evidence;
+  KirinoTime time;
+  uint64_t native_epoch, presentation_epoch;
+} KirinoClockStamp;
+
+typedef struct {
+  uint64_t id;
+  KirinoObservationID observation;
+  KirinoServiceID service;
+  KirinoTime begin, end;
+  uint64_t first_pcr_offset, last_pcr_offset;
+  uint16_t ts_pcr_pid;
+} KirinoClockIntervalView;
+
+typedef struct {
+  uint64_t interval_id, observed_offset, before_pcr_offset, after_pcr_offset;
+  KirinoTime utc, before_pcr, after_pcr;
+  uint8_t table_id;
+} KirinoClockAnchorView;
+
+typedef struct {
+  KirinoClockStamp stamp;
+  KirinoObservationID observation;
+  KirinoServiceID service;
+  KirinoTrackID track;
+  uint64_t interval_id, physical_offset, acquisition_sequence;
+  KirinoTime utc_lower, utc_upper;
+  KirinoProjectionState state;
+  KirinoProjectionReason reason;
+} KirinoClockPointView;
+
+typedef struct {
+  KirinoObservationID observation;
+  uint64_t revision;
+  KirinoAcquisitionItem acquisition;
+  const KirinoClockIntervalView *intervals;
+  size_t interval_count;
+  const KirinoClockAnchorView *anchors;
+  size_t anchor_count;
+  const KirinoClockPointView *points;
+  size_t point_count;
+  bool origin_observed;
+  KirinoTime recording_start_utc_lower, recording_start_utc_upper;
+} KirinoClockSnapshotView;
+
+typedef struct {
+  KirinoObservationID observation;
+  KirinoServiceID service;
+  KirinoTrackID track;
+  uint64_t native_epoch, presentation_epoch, interval_id;
+  KirinoTime presented, valid_begin, valid_end, utc_lower, utc_upper;
+  KirinoProjectionState state;
+  KirinoProjectionReason reason;
+  KirinoAcquisitionItem acquisition;
+  const KirinoSIEventView *present, *following;
+  uint64_t program_observed_offset;
+  bool source_origin_proven;
+  KirinoClockAnchorView lower_utc_witness, upper_utc_witness;
+  KirinoTime utc_uncertainty;
+} KirinoProgramProjectionView;
+
+KirinoStatus kirino_analysis_clock_snapshot(KirinoAnalysis *, KirinoClockSnapshot **);
+const KirinoClockSnapshotView *kirino_clock_snapshot_view(const KirinoClockSnapshot *);
+void kirino_clock_snapshot_retain(KirinoClockSnapshot *);
+void kirino_clock_snapshot_release(KirinoClockSnapshot *);
+KirinoStatus kirino_program_project(const KirinoSISnapshot *, const KirinoClockSnapshot *,
+                                    KirinoServiceID, KirinoClockStamp, KirinoProgramProjection **);
+const KirinoProgramProjectionView *kirino_program_projection_view(const KirinoProgramProjection *);
+void kirino_program_projection_retain(KirinoProgramProjection *);
+void kirino_program_projection_release(KirinoProgramProjection *);
 #ifdef __cplusplus
 }
 #endif

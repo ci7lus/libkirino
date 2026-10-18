@@ -40,8 +40,8 @@ typedef struct {
 
 typedef struct {
   KirinoObservationID observation;
-  uint64_t content_revision, state_revision;
-  KirinoAcquisitionItem pat, pmt, services, events, clock;
+  uint64_t content_revision, state_revision, clock_mapping_revision;
+  KirinoAcquisitionItem pat, pmt, services, events, clock, clock_mapping;
   bool finished;
   KirinoStatus terminal_status;
 } KirinoAcquisitionSummary;
@@ -68,6 +68,7 @@ typedef struct {
   size_t max_snapshots, max_snapshot_bytes; /* Outstanding distinct handles
      and all shared snapshot storage. Zero selects each default. */
   KirinoAnalysisMode mode;
+  bool observe_clock; /* Optional selected-service PCR/PES/UTC collection. */
 } KirinoAnalysisConfig;
 
 typedef struct {

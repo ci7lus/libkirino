@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "catalog/catalog_internal.hpp"
+#include "clock_map.hpp"
+#include "input/input_internal.hpp"
+#include <algorithm>
+using namespace kirino::timing;
+using namespace kirino::analysis;
+
+namespace {
+struct WirePCR {
+  uint64_t base;
+  uint16_t extension;
+};
+
+std::optional<WirePCR> read_pcr(std::span<const uint8_t> p) {
+  if (!(p[3] & 0x20) || p[4] < 7 || p[4] > 183 || !(p[5] & 0x10) || (p[10] & 0x7e) != 0x7e)
+    return {};
+  auto extension = uint16_t(((p[10] & 1) << 8) | p[11]);
+  if (extension >= 300)
+    return {};
+  return WirePCR{(uint64_t(p[6]) << 25) | (uint64_t(p[7]) << 17) | (uint64_t(p[8]) << 9) |
+                     (uint64_t(p[9]) << 1) | (p[10] >> 7),
+                 extension};
+}
+
+std::optional<int64_t> normalize_pcr(kirino::time::TimestampNormalizer &time, WirePCR p) {
+  kirino::time::TimestampOutput normalized;
+  int64_t ticks = 0, us = 0;
+  if (time.normalize({int64_t(p.base), {}, {}, false}, normalized) !=
+          kirino::time::NormalizeStatus::ok ||
+      !normalized.pts_ticks || *normalized.pts_ticks > INT64_MAX / 300 ||
+      !checked_add(*normalized.pts_ticks * 300, p.extension, ticks) ||
+      !kirino::time::rescale_to_microseconds(ticks, {1, 27000000}, us))
+    return {};
+  return us;
+}
+} // namespace
+
+void ClockJournal::configure() {
+  auto retire = [&] {
+    if (!service.value)
+      return;
+    service = {};
+    sid = tsid = 0;
+    pcr_pid = 0x1fff;
+    tracks = {};
+    track_count = 0;
+    onid.reset();
+    discontinuity();
+    changed();
+  };
+  if (!analysis.current_pat) {
+    retire();
+    return;
+  }
+  auto pat = analysis.tables.find(*analysis.current_pat);
+  if (pat == analysis.tables.end()) {
+    retire();
+    return;
+  }
+  uint16_t wanted = selected_sid.value_or(analysis.config.service_id);
+  std::optional<uint16_t> pmt_pid;
+  for (const auto &[number, section] : pat->second.published) {
+    (void)number;
+    for (auto [id, pid] :
+         std::get<kirino::broadcast::ProgramAssociationSection>(section.data->parsed).programs) {
+      if (!id || (wanted && id != wanted))
+        continue;
+      wanted = id;
+      pmt_pid = pid;
+      break;
+    }
+    if (pmt_pid)
+      break;
+  }
+  if (!pmt_pid) {
+    retire();
+    return;
+  }
+  const Table *table = nullptr;
+  for (const auto &[key, candidate] : analysis.tables)
+    if (key.id == 2 && key.pid == *pmt_pid && key.extension == wanted &&
+        !candidate.published.empty()) {
+      table = &candidate;
+      break;
+    }
+  if (!table) {
+    retire();
+    return;
+  }
+  KirinoServiceID next_service{};
+  if (analysis.program_authority) {
+    if (!table->identities) {
+      retire();
+      return;
+    }
+    next_service = table->identities->service;
+  } else
+    next_service = analysis.identity->catalog->service(analysis.roster_owner,
+                                                       {analysis.current_pat->extension, wanted});
+  if (!next_service.value) {
+    retire();
+    return;
+  }
+  std::array<Track, 256> next{};
+  size_t count = 0;
+  int pcr = -1;
+  for (const auto &[number, section] : table->published) {
+    (void)number;
+    const auto &pmt = std::get<kirino::broadcast::ProgramMapSection>(section.data->parsed);
+    if (pcr >= 0 && pcr != pmt.pcr_pid) {
+      retire();
+      return;
+    }
+    pcr = pmt.pcr_pid;
+    for (const auto &component : pmt.components) {
+      if (count == next.size())
+        throw Limit{};
+      KirinoTrackID id{};
+      if (analysis.program_authority) {
+        for (const auto &proof : table->identities->tracks)
+          if (proof.pid == component.elementary_pid && proof.stream_type == component.stream_type)
+            id = proof.id;
+      } else
+        id = analysis.identity->catalog
+                 ->track(analysis.roster_owner, {{analysis.current_pat->extension, wanted},
+                                                 component.elementary_pid,
+                                                 component.stream_type})
+                 .id;
+      if (!id.value) {
+        retire();
+        return;
+      }
+      next[count++] = {component.elementary_pid, id};
+    }
+  }
+  std::optional<uint16_t> next_onid;
+  for (const auto &[key, candidate] : analysis.tables) {
+    if (key.id != 0x42 || key.extension != analysis.current_pat->extension)
+      continue;
+    for (const auto &[number, section] : candidate.published) {
+      (void)number;
+      const auto &sdt = std::get<kirino::si::SdtSnapshot>(section.data->parsed);
+      for (const auto &entry : sdt.services)
+        if (entry.service_id == wanted)
+          next_onid = sdt.original_network_id;
+    }
+  }
+  std::sort(next.begin(), next.begin() + count, [](auto a, auto b) { return a.pid < b.pid; });
+  const bool changed_program = sid != wanted || tsid != analysis.current_pat->extension ||
+                               pcr_pid != pcr || count != track_count || next != tracks ||
+                               service.value != next_service.value ||
+                               (onid && next_onid && onid != next_onid);
+  if (!changed_program) {
+    if (onid != next_onid) {
+      onid = next_onid;
+      changed();
+    }
+    return;
+  }
+  const bool existed = service.value != 0;
+  sid = wanted;
+  tsid = analysis.current_pat->extension;
+  pcr_pid = uint16_t(pcr);
+  service = next_service;
+  track_count = count;
+  tracks = next;
+  onid = next_onid;
+  if (existed)
+    discontinuity();
+  else {
+    ensure_interval();
+    if (origin_pcr && origin && !has_break && origin_pcr->pid == pcr_pid) {
+      auto &state = intervals.back().state;
+      state.has_pcr = true;
+      state.view.begin = micros(origin_pcr->first.time);
+      state.view.end = micros(origin_pcr->last.time);
+      state.view.first_pcr_offset = origin_pcr->first.offset;
+      state.view.last_pcr_offset = origin_pcr->last.offset;
+      origin_clock = origin_pcr->first.time;
+      origin_interval = state.view.id;
+      pcr_time = origin_pcr->time;
+      last_pcr_raw = origin_pcr->raw;
+      for (size_t n = 0; n < recent_count; ++n)
+        recent_pcr[(recent_head + n) % recent_pcr.size()].interval = state.view.id;
+    } else
+      recent_count = recent_head = 0;
+    origin_pcr.reset();
+  }
+  pes.clear();
+  changed();
+}
+
+void ClockJournal::finish_utc(const PendingUTC &p, const PCRPoint &right) {
+  if (p.interval != right.interval || p.offset <= p.before_offset || p.offset >= right.offset ||
+      right.time < p.before)
+    return;
+  auto found = std::find_if(intervals.begin(), intervals.end(),
+                            [&](const auto &i) { return i.state.view.id == p.interval; });
+  if (found == intervals.end())
+    return;
+  int64_t utc = 0, upper = 0, low_offset = 0, high_offset = 0;
+  if (!kirino::time::rescale_to_microseconds(p.utc, {1, 1}, utc) ||
+      !checked_add(utc, 1000000, upper) || !checked_sub(utc, right.time, low_offset) ||
+      !checked_sub(upper, p.before, high_offset))
+    return;
+  cache.reset();
+  while (anchors.size() >= 4096)
+    drop_anchor();
+  auto anchor = std::make_shared<Anchor>();
+  anchor->section = p.section;
+  anchor->view = {p.interval,          p.offset,         p.before_offset,    right.offset,
+                  {p.utc, 1, 0, true}, micros(p.before), micros(right.time), p.table};
+  anchor->reservation = std::make_unique<Reservation>(
+      analysis.budget, Usage{0, sizeof(Anchor) + 64, sizeof(Anchor) + 64, 0});
+  anchors.push_back(std::move(anchor));
+  auto &state = found->state;
+  if (!state.has_utc || low_offset > state.utc_lower_offset) {
+    state.utc_lower_offset = low_offset;
+    state.lower_witness = anchors.back()->view;
+  }
+  if (!state.has_utc || high_offset < state.utc_upper_offset) {
+    state.utc_upper_offset = high_offset;
+    state.upper_witness = anchors.back()->view;
+  }
+  state.has_utc = true;
+  state.anchor_evicted = false;
+  state.ambiguous = state.utc_lower_offset >= state.utc_upper_offset;
+  refresh_available();
+  changed();
+}
+
+void ClockJournal::observe_pcr(uint64_t base, uint16_t ext, uint64_t offset) {
+  if (ext >= 300)
+    return;
+  const uint64_t mask = (uint64_t(1) << 33) - 1, half = uint64_t(1) << 32;
+  if (last_pcr_raw) {
+    auto delta = (base - *last_pcr_raw) & mask;
+    if (delta >= half)
+      discontinuity();
+  }
+  ensure_interval();
+  auto normalized = normalize_pcr(pcr_time, {base, ext});
+  if (!normalized) {
+    discontinuity();
+    return;
+  }
+  const auto us = *normalized;
+  auto &state = intervals.back().state;
+  if (!state.has_pcr) {
+    state.view.begin = micros(us);
+    state.view.first_pcr_offset = offset;
+    state.has_pcr = true;
+  }
+  if (us < state.view.begin.value) {
+    discontinuity();
+    return;
+  }
+  state.view.end = micros(us);
+  state.view.last_pcr_offset = offset;
+  last_pcr_raw = base;
+  PCRPoint right{state.view.id, offset, us};
+  if (recent_count == recent_pcr.size()) {
+    recent_head = (recent_head + 1) % recent_pcr.size();
+    --recent_count;
+  }
+  recent_pcr[(recent_head + recent_count++) % recent_pcr.size()] = right;
+  for (auto it = pending_utc.begin(); it != pending_utc.end();) {
+    if (it->interval == right.interval && it->offset < right.offset) {
+      finish_utc(*it, right);
+      it = pending_utc.erase(it);
+    } else
+      ++it;
+  }
+  refresh_available();
+  changed();
+}
+
+void ClockJournal::publish_pts(PES &header, uint16_t pid) {
+  header.active = false;
+  auto &b = header.data;
+  auto flags = (b[7] >> 6) & 3;
+  if (flags != 2 && flags != 3)
+    return;
+  auto read_stamp = [&](size_t n, uint8_t marker) -> std::optional<uint64_t> {
+    if ((b[n] & 0xf1) != marker || !(b[n + 2] & 1) || !(b[n + 4] & 1))
+      return {};
+    return (uint64_t((b[n] >> 1) & 7) << 30) | (uint64_t(b[n + 1]) << 22) |
+           (uint64_t(b[n + 2] >> 1) << 15) | (uint64_t(b[n + 3]) << 7) | (b[n + 4] >> 1);
+  };
+  if (b[8] < (flags == 3 ? 10 : 5))
+    return;
+  auto pts = read_stamp(9, flags == 3 ? 0x31 : 0x21);
+  if (!pts || (flags == 3 && !read_stamp(14, 0x11)))
+    return;
+  if (intervals.empty() || !intervals.back().state.has_pcr)
+    return;
+  if (last_pcr_raw && ((*pts - *last_pcr_raw) & ((uint64_t(1) << 33) - 1)) == (uint64_t(1) << 32))
+    return;
+  auto candidate = pcr_time;
+  kirino::time::TimestampOutput time;
+  if (candidate.normalize({int64_t(*pts), {}, {}, false}, time) !=
+          kirino::time::NormalizeStatus::ok ||
+      !time.pts_us)
+    return;
+  cache.reset();
+  while (points.size() >= 4096) {
+    points.pop_front();
+    has_break = true;
+  }
+  auto value = std::make_shared<KirinoClockEvidence>();
+  value->tsid = tsid;
+  value->sid = sid;
+  value->pid = pid;
+  value->onid = onid;
+  value->raw_pts = *pts;
+  value->pts_offset = header.pts_offset;
+  auto &p = value->point;
+  p.observation = analysis.summary.observation;
+  p.service = service;
+  for (size_t n = 0; n < track_count; ++n)
+    if (tracks[n].pid == pid)
+      p.track = tracks[n].id;
+  p.interval_id = intervals.back().state.view.id;
+  p.physical_offset = header.offset;
+  p.acquisition_sequence = header.sequence;
+  value->begin_us = value->end_us = *time.pts_us;
+  p.stamp = {value.get(), micros(*time.pts_us), 0, 0};
+  value->reservation =
+      std::make_unique<Reservation>(analysis.budget, Usage{0, sizeof(KirinoClockEvidence) + 64,
+                                                           sizeof(KirinoClockEvidence) + 64, 0});
+  points.push_back(std::move(value));
+  refresh_available();
+  changed();
+}
+
+void ClockJournal::observe_pes(std::span<const uint8_t> payload, uint64_t offset,
+                               uint64_t payload_offset, uint64_t sequence, uint16_t pid, uint8_t cc,
+                               bool start) {
+  auto found = pes.find(pid);
+  if (found == pes.end()) {
+    if (!start)
+      return;
+    if (pes.size() >= 256)
+      throw Limit{};
+    PES value;
+    value.reservation = std::make_unique<Reservation>(
+        analysis.budget, Usage{0, sizeof(PES) + 96, sizeof(PES) + 96, 0});
+    found = pes.emplace(pid, std::move(value)).first;
+  }
+  if (found->second.cc == cc)
+    return;
+  if (found->second.cc >= 0 && uint8_t((found->second.cc + 1) & 15) != cc) {
+    discontinuity();
+    observe_pes(payload, offset, payload_offset, sequence, pid, cc, start);
+    return;
+  }
+  auto &h = found->second;
+  h.cc = cc;
+  if (start) {
+    h.used = 0;
+    h.wanted = 9;
+    h.offset = offset;
+    h.pts_offset = 0;
+    h.sequence = sequence;
+    h.active = true;
+  }
+  if (!h.active)
+    return;
+  while (!payload.empty() && h.used < h.wanted) {
+    auto n = std::min(payload.size(), h.wanted - h.used);
+    if (h.used <= 9 && h.used + n > 9)
+      h.pts_offset = payload_offset + 9 - h.used;
+    std::copy_n(payload.begin(), n, h.data.begin() + h.used);
+    h.used += n;
+    payload = payload.subspan(n);
+    payload_offset += n;
+    if (h.used == 9 && h.wanted == 9) {
+      auto &b = h.data;
+      auto id = b[3];
+      auto length = (unsigned(b[4]) << 8) | b[5];
+      if (b[0] || b[1] || b[2] != 1 || !((id >= 0xc0 && id <= 0xef) || id == 0xbd) ||
+          (b[6] & 0xc0) != 0x80 || (length && length < unsigned(3 + b[8]))) {
+        h.active = false;
+        return;
+      }
+      h.wanted = 9 + b[8];
+      if (h.wanted > h.data.size()) {
+        h.active = false;
+        return;
+      }
+    }
+  }
+  if (h.used == h.wanted)
+    publish_pts(h, pid);
+}
+
+void ClockJournal::observe(std::span<const uint8_t> packet, uint64_t offset, uint64_t sequence) {
+  const bool first = !first_packet;
+  if (!first_packet) {
+    first_packet = true;
+    if (origin && offset != (analysis.stride == 192 ? 4u : 0u)) {
+      origin = false;
+      changed();
+    }
+  }
+  if (packet.size() != 188 || packet[0] != 0x47)
+    return;
+  auto pid = uint16_t(((packet[1] & 31) << 8) | packet[2]);
+  if (!service.value) {
+    const auto pcr = read_pcr(packet);
+    if (first && origin && pcr) {
+      origin_pcr.emplace();
+      origin_pcr->pid = pid;
+    }
+    if (!origin_pcr || origin_pcr->pid != pid)
+      return;
+    auto &candidate = *origin_pcr;
+    auto control = (packet[3] >> 4) & 3;
+    const bool flag = (control & 2) && packet[4] && (packet[5] & 0x80);
+    const int cc = packet[3] & 15;
+    if ((packet[1] & 0x80) || (packet[3] & 0xc0) || !control ||
+        ((control & 2) && packet[4] > 183) || (!first && flag) ||
+        ((control & 1) && candidate.payload_cc >= 0 && cc != candidate.payload_cc &&
+         cc != ((candidate.payload_cc + 1) & 15)) ||
+        (pcr && candidate.raw &&
+         ((pcr->base - *candidate.raw) & ((uint64_t(1) << 33) - 1)) >= (uint64_t(1) << 32)) ||
+        ((control & 2) && packet[4] && (packet[5] & 0x10) && !pcr)) {
+      origin_pcr.reset();
+      recent_count = recent_head = 0;
+      return;
+    }
+    if (control & 1)
+      candidate.payload_cc = cc;
+    if (!pcr)
+      return;
+    auto us = normalize_pcr(candidate.time, *pcr);
+    if (!us || (candidate.raw && *us < candidate.last.time)) {
+      origin_pcr.reset();
+      recent_count = recent_head = 0;
+      return;
+    }
+    PCRPoint value{0, offset + 6, *us};
+    if (!candidate.raw)
+      candidate.first = value;
+    candidate.last = value;
+    candidate.raw = pcr->base;
+    if (recent_count == recent_pcr.size()) {
+      recent_head = (recent_head + 1) % recent_pcr.size();
+      --recent_count;
+    }
+    recent_pcr[(recent_head + recent_count++) % recent_pcr.size()] = value;
+    return;
+  }
+  bool selected = pid == pcr_pid;
+  for (size_t i = 0; i < track_count && !selected; ++i)
+    selected = tracks[i].pid == pid;
+  if (!selected)
+    return;
+  if ((packet[1] & 0x80) || (packet[3] & 0xc0)) {
+    discontinuity();
+    return;
+  }
+  auto control = (packet[3] >> 4) & 3;
+  if (!control) {
+    discontinuity();
+    return;
+  }
+  size_t pos = 4;
+  if (control & 2) {
+    auto length = packet[4];
+    if (length > 183) {
+      discontinuity();
+      return;
+    }
+    pos = 5 + length;
+    if (length && packet[5] & 0x80)
+      discontinuity();
+    if (length && (packet[5] & 0x10) && pid == pcr_pid) {
+      auto pcr = read_pcr(packet);
+      if (!pcr) {
+        discontinuity();
+        return;
+      }
+      observe_pcr(pcr->base, pcr->extension, offset + 6);
+    }
+  }
+  if ((control & 1) && pos < 188)
+    observe_pes(packet.subspan(pos), offset, offset + pos, sequence, pid, packet[3] & 15,
+                (packet[1] & 0x40) != 0);
+}

@@ -2,6 +2,7 @@
 #include "catalog/catalog_internal.hpp"
 #include "input/input_internal.hpp"
 #include "si_internal.hpp"
+#include "timing/clock_map.hpp"
 #include <algorithm>
 #include <array>
 using namespace kirino::analysis;
@@ -52,6 +53,19 @@ KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c, KirinoAnalysis *borrowed)
       throw kirino::api::Error{status};
     roster_owner = summary.observation.acquisition_epoch;
     owner->catalog->attach(roster_owner);
+  }
+  try {
+    if (config.observe_clock && !programs_only) {
+      try {
+        clocks = std::make_unique<kirino::timing::ClockJournal>(*this);
+      } catch (const Limit &) {
+        summary.clock_mapping = {KIRINO_ACQUISITION_STALE, KIRINO_ACQUISITION_REASON_LIMIT};
+      }
+    }
+  } catch (...) {
+    if (owns_roster)
+      owner->catalog->detach(roster_owner);
+    throw;
   }
   identity = owner.release();
 }
@@ -119,6 +133,7 @@ void KirinoAnalysis::pump(bool eof) {
       return;
     if (framing.front() != 0x47) {
       stride = 0;
+      kirino::timing::clock_attempt(*this, [](auto &clock) { clock.discontinuity(); });
       assembler.reset();
       partial_kinds.clear();
       refresh_state();
@@ -140,6 +155,8 @@ void KirinoAnalysis::observe(std::span<const uint8_t> packet, uint64_t offset) {
   if (sequence == UINT64_MAX)
     throw Limit{};
   ++sequence;
+  kirino::timing::clock_attempt(*this,
+                                [&](auto &clock) { clock.observe(packet, offset, sequence); });
   auto result = assembler.feed_packet(bytes(packet), offset);
   using S = kirino::broadcast::TSSectionStatus;
   if (result.status == S::capacity_exceeded)
@@ -232,6 +249,9 @@ void KirinoAnalysis::reset_epoch(uint64_t offset, KirinoObservationID next) {
   ++roster_revision;
   summary = {};
   summary.observation = next;
+  if (config.observe_clock && !programs_only && !clocks)
+    summary.clock_mapping = {KIRINO_ACQUISITION_STALE, KIRINO_ACQUISITION_REASON_LIMIT};
+  kirino::timing::clock_attempt(*this, [&](auto &clock) { clock.reset(offset); });
   front_offset = next_offset = offset;
   has_offset = true;
   input_bytes = invalid_sections = sequence = clock_offset = clock_sequence = 0;
@@ -294,6 +314,7 @@ void KirinoAnalysis::reclaim(unsigned stage) {
 void KirinoAnalysis::discard_input(size_t remaining) {
   // SI backpressure never blocks transport delivery. Drop the unfinished
   // observation interval and reacquire from the next sync boundary.
+  kirino::timing::clock_attempt(*this, [](auto &clock) { clock.pressure(); });
   discarded_input_bytes +=
       std::min(uint64_t(remaining + framing.size()), UINT64_MAX - discarded_input_bytes);
   input_bytes += std::min(uint64_t(remaining), UINT64_MAX - input_bytes);

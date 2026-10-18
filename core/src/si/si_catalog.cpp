@@ -3,6 +3,7 @@
 #include "detail/section_crc.hpp"
 #include "input/input_internal.hpp"
 #include "si_internal.hpp"
+#include "timing/clock_map.hpp"
 #include <algorithm>
 using namespace kirino::analysis;
 
@@ -142,6 +143,9 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
         t.invalid = false;
         changed(false);
       }
+      if (id == 0x4e)
+        kirino::timing::clock_attempt(
+            *this, [&](auto &clock) { clock.reobserve_pf(key, observed.source_offset, number); });
       return;
     }
   }
@@ -178,6 +182,9 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
     }
     clock_offset = observed.source_offset;
     clock_sequence = sequence;
+    kirino::timing::clock_attempt(*this, [&](auto &clock) {
+      clock.utc(t.published.begin()->second.data, observed.source_offset, id);
+    });
     if (recovered) {
       t.invalid = false;
       changed(false);
@@ -253,6 +260,9 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
         true};
     clock_offset = observed.source_offset;
     clock_sequence = sequence;
+    kirino::timing::clock_attempt(*this, [&](auto &clock) {
+      clock.utc(t.published.begin()->second.data, observed.source_offset, id);
+    });
     limited_kinds &= ~(1u << 4);
     stale_kinds &= ~(1u << 4);
     ++summary.content_revision;
@@ -343,6 +353,11 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   if (id == 0 || id == 2 || id == 0x42)
     ++media_content_revision;
   changed(true);
+  if (id == 0 || id == 2 || id == 0x42)
+    kirino::timing::clock_attempt(*this, [](auto &clock) { clock.configure(); });
+  if (id == 0x4e)
+    kirino::timing::clock_attempt(
+        *this, [&](auto &clock) { clock.remember_pf(key, observed.source_offset); });
   if (id == 0 || id == 2 || id == 0x42)
     remember_programs(observed.source_offset, id == 2 ? key.extension : 0);
 }

@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "clock_map.hpp"
+#include "catalog/catalog_internal.hpp"
+#include "input/input_internal.hpp"
+#include <algorithm>
+using namespace kirino::timing;
+using namespace kirino::analysis;
+
+namespace kirino::timing {
+bool checked_add(int64_t a, int64_t b, int64_t &out) noexcept {
+  if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b))
+    return false;
+  out = a + b;
+  return true;
+}
+
+bool checked_sub(int64_t a, int64_t b, int64_t &out) noexcept {
+  if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b))
+    return false;
+  out = a - b;
+  return true;
+}
+
+KirinoTime micros(int64_t n) noexcept { return {n, 1000000, 0, true}; }
+
+KirinoClockPointView project_clock(const KirinoClockEvidence &e, const IntervalState *interval,
+                                   std::optional<int64_t> at) {
+  auto out = e.point;
+  out.state = KIRINO_PROJECTION_UNKNOWN;
+  out.reason = KIRINO_PROJECTION_NO_CLOCK;
+  if (!interval || !interval->has_pcr)
+    return out;
+  const auto t = at.value_or(e.point.stamp.time.value);
+  out.stamp.time = micros(t);
+  if (t < interval->view.begin.value || t > interval->view.end.value) {
+    out.reason = KIRINO_PROJECTION_OUTSIDE_COVERAGE;
+    return out;
+  }
+  if (!interval->has_utc) {
+    out.reason = interval->anchor_evicted ? KIRINO_PROJECTION_EVICTED : KIRINO_PROJECTION_NO_UTC;
+    if (interval->anchor_evicted)
+      out.state = KIRINO_PROJECTION_STALE;
+    return out;
+  }
+  if (interval->ambiguous) {
+    out.state = KIRINO_PROJECTION_AMBIGUOUS;
+    out.reason = KIRINO_PROJECTION_CONFLICT;
+    return out;
+  }
+  int64_t low = 0, high = 0;
+  if (!checked_add(t, interval->utc_lower_offset, low) ||
+      !checked_add(t, interval->utc_upper_offset, high))
+    return out;
+  out.utc_lower = micros(low);
+  out.utc_upper = micros(high);
+  out.state = KIRINO_PROJECTION_KNOWN;
+  out.reason = KIRINO_PROJECTION_NO_REASON;
+  return out;
+}
+
+ClockJournal::ClockJournal(KirinoAnalysis &a) : analysis(a) {
+  reservation =
+      std::make_unique<Reservation>(a.budget, Usage{0, sizeof(*this) + 64, sizeof(*this) + 64, 0});
+}
+
+void ClockJournal::changed() {
+  if (revision == UINT64_MAX)
+    throw Limit{};
+  ++revision;
+  cache.reset();
+}
+
+void ClockJournal::first_offset(uint64_t offset) {
+  if (!origin_set) {
+    origin_set = true;
+    origin = offset == 0;
+    changed();
+  }
+}
+
+void ClockJournal::ensure_interval() {
+  if (!intervals.empty()) {
+    if (!intervals.back().state.has_pcr) {
+      auto &v = intervals.back().state.view;
+      v.service = service;
+      v.ts_pcr_pid = pcr_pid;
+      v.observation = analysis.summary.observation;
+    }
+    return;
+  }
+  if (serial == UINT64_MAX)
+    throw Limit{};
+  Interval entry;
+  entry.reservation = std::make_unique<Reservation>(
+      analysis.budget, Usage{0, sizeof(Interval) + 64, sizeof(Interval) + 64, 0});
+  entry.state.view.id = ++serial;
+  entry.state.view.observation = analysis.summary.observation;
+  entry.state.view.service = service;
+  entry.state.view.ts_pcr_pid = pcr_pid;
+  intervals.push_back(std::move(entry));
+  changed();
+}
+
+void ClockJournal::discontinuity() {
+  has_break = true;
+  origin_pcr.reset();
+  origin_clock.reset();
+  available = false;
+  pending_utc.clear();
+  pes.clear();
+  last_pcr_raw.reset();
+  pcr_time.reset();
+  recent_count = recent_head = 0;
+  if (!intervals.empty() && !intervals.back().state.has_pcr) {
+    ensure_interval();
+    changed();
+    return;
+  }
+  if (serial == UINT64_MAX)
+    throw Limit{};
+  while (intervals.size() >= 256) {
+    auto old = intervals.front().state.view.id;
+    intervals.pop_front();
+    while (!points.empty() && points.front()->point.interval_id == old)
+      points.pop_front();
+    while (!anchors.empty() && anchors.front()->view.interval_id == old)
+      anchors.pop_front();
+  }
+  Interval entry;
+  entry.reservation = std::make_unique<Reservation>(
+      analysis.budget, Usage{0, sizeof(Interval) + 64, sizeof(Interval) + 64, 0});
+  entry.state.view.id = ++serial;
+  entry.state.view.observation = analysis.summary.observation;
+  entry.state.view.service = service;
+  entry.state.view.ts_pcr_pid = pcr_pid;
+  intervals.push_back(std::move(entry));
+  changed();
+}
+
+void ClockJournal::pressure() {
+  origin_pcr.reset();
+  origin_clock.reset();
+  points.clear();
+  anchors.clear();
+  intervals.clear();
+  pending_utc.clear();
+  pes.clear();
+  last_pcr_raw.reset();
+  pcr_time.reset();
+  recent_count = recent_head = 0;
+  available = false;
+  limited = true;
+  has_break = true;
+  changed();
+}
+
+void ClockJournal::reset(uint64_t offset) {
+  origin_pcr.reset();
+  origin_clock.reset();
+  origin_interval = 0;
+  points.clear();
+  anchors.clear();
+  intervals.clear();
+  pending_utc.clear();
+  pes.clear();
+  pf.clear();
+  repeat_pf_sections = {};
+  repeat_pf_mask = 0;
+  evicted_pf_services = {};
+  evicted_pf_count = 0;
+  history_cache.reset();
+  sid = tsid = 0;
+  onid.reset();
+  pcr_pid = 0x1fff;
+  service = {};
+  track_count = 0;
+  tracks = {};
+  origin_set = false;
+  first_packet = false;
+  first_offset(offset);
+  has_break = limited = available = false;
+  last_pcr_raw.reset();
+  pcr_time.reset();
+  recent_count = recent_head = 0;
+  changed();
+}
+
+KirinoAcquisitionItem ClockJournal::acquisition() const {
+  if (limited)
+    return {KIRINO_ACQUISITION_STALE, KIRINO_ACQUISITION_REASON_LIMIT};
+  if (available)
+    return {KIRINO_ACQUISITION_AVAILABLE, 0};
+  if (!intervals.empty() && intervals.back().state.ambiguous)
+    return {KIRINO_ACQUISITION_PARTIAL, KIRINO_ACQUISITION_REASON_CONFLICT};
+  return {points.empty() && anchors.empty() ? KIRINO_ACQUISITION_UNOBSERVED
+                                            : KIRINO_ACQUISITION_PARTIAL,
+          KIRINO_ACQUISITION_REASON_INCOMPLETE};
+}
+
+void ClockJournal::refresh_available() {
+  available = false;
+  if (intervals.empty())
+    return;
+  auto &state = intervals.back().state;
+  for (auto i = points.rbegin(); i != points.rend(); ++i) {
+    if ((*i)->point.interval_id != state.view.id)
+      break;
+    if (project_clock(**i, &state).state == KIRINO_PROJECTION_KNOWN) {
+      available = true;
+      limited = false;
+      return;
+    }
+  }
+}
+
+void ClockJournal::utc(const std::shared_ptr<const SectionData> &section, uint64_t offset,
+                       uint8_t table) {
+  if (intervals.empty() || !intervals.back().state.has_pcr)
+    return;
+  std::optional<PCRPoint> left, right;
+  for (size_t n = 0; n < recent_count; ++n) {
+    const auto &p = recent_pcr[(recent_head + n) % recent_pcr.size()];
+    if (p.interval != intervals.back().state.view.id)
+      continue;
+    if (p.offset < offset)
+      left = p;
+    else {
+      right = p;
+      break;
+    }
+  }
+  if (!left)
+    return;
+  PendingUTC value;
+  value.section = section;
+  value.offset = offset;
+  value.before_offset = left->offset;
+  value.interval = left->interval;
+  value.before = left->time;
+  value.utc = std::get<kirino::si::TotSnapshot>(section->parsed).unix_time_seconds;
+  value.table = table;
+  if (right) {
+    finish_utc(value, *right);
+    return;
+  }
+  while (pending_utc.size() >= 16)
+    pending_utc.pop_front();
+  value.reservation = std::make_unique<Reservation>(
+      analysis.budget, Usage{0, sizeof(PendingUTC) + 64, sizeof(PendingUTC) + 64, 0});
+  pending_utc.push_back(std::move(value));
+  changed();
+}
+
+void ClockJournal::drop_anchor() {
+  const auto id = anchors.front()->view.interval_id;
+  anchors.pop_front();
+  auto interval = std::find_if(intervals.begin(), intervals.end(),
+                               [&](const auto &i) { return i.state.view.id == id; });
+  if (interval == intervals.end())
+    return;
+  auto &state = interval->state;
+  state.utc_lower_offset = INT64_MIN;
+  state.utc_upper_offset = INT64_MAX;
+  state.has_utc = false;
+  state.lower_witness = {};
+  state.upper_witness = {};
+  for (const auto &anchor : anchors) {
+    const auto &a = anchor->view;
+    if (a.interval_id != id)
+      continue;
+    int64_t utc = 0, upper = 0, low = 0, high = 0;
+    if (!kirino::time::rescale_to_microseconds(a.utc.value, {1, 1}, utc) ||
+        !checked_add(utc, 1000000, upper) || !checked_sub(utc, a.after_pcr.value, low) ||
+        !checked_sub(upper, a.before_pcr.value, high))
+      continue;
+    if (!state.has_utc || low > state.utc_lower_offset) {
+      state.utc_lower_offset = low;
+      state.lower_witness = a;
+    }
+    if (!state.has_utc || high < state.utc_upper_offset) {
+      state.utc_upper_offset = high;
+      state.upper_witness = a;
+    }
+    state.has_utc = true;
+  }
+  state.anchor_evicted = !state.has_utc;
+  state.ambiguous = state.has_utc && state.utc_lower_offset >= state.utc_upper_offset;
+}
+
+bool ClockJournal::drop_pf() {
+  if (pf.empty())
+    return false;
+  const auto old_service = pf.front()->service;
+  bool seen = false;
+  for (size_t i = 0; i < evicted_pf_count; ++i)
+    seen |= evicted_pf_services[i].value == old_service.value &&
+            evicted_pf_services[i].source.value == old_service.source.value;
+  if (!seen) {
+    if (evicted_pf_count == evicted_pf_services.size()) {
+      std::rotate(evicted_pf_services.begin(), evicted_pf_services.begin() + 1,
+                  evicted_pf_services.end());
+      --evicted_pf_count;
+    }
+    evicted_pf_services[evicted_pf_count++] = old_service;
+  }
+  pf.pop_front();
+  history_cache.reset();
+  return true;
+}
+
+KirinoServiceID ClockJournal::pf_service(const TableKey &key, uint64_t offset) const {
+  if (key.id != 0x4e || !analysis.current_pat || analysis.current_pat->extension != key.tsid)
+    return {};
+  uint16_t wanted = selected_sid.value_or(analysis.config.service_id);
+  bool member = false;
+  const auto &pat = analysis.tables.at(*analysis.current_pat);
+  for (const auto &[number, section] : pat.published) {
+    (void)number;
+    for (auto [id, pid] :
+         std::get<kirino::broadcast::ProgramAssociationSection>(section.data->parsed).programs) {
+      (void)pid;
+      if (!wanted && id)
+        wanted = id;
+      if (id == key.extension)
+        member = true;
+    }
+  }
+  if (!member || wanted != key.extension)
+    return {};
+  if (!analysis.program_authority)
+    return analysis.identity->catalog->service(analysis.roster_owner, {key.tsid, key.extension});
+  for (auto i = analysis.program_authority->program_history.rbegin();
+       i != analysis.program_authority->program_history.rend(); ++i) {
+    if (i->offset > offset ||
+        i->observation.source.value != analysis.summary.observation.source.value ||
+        i->observation.acquisition_epoch != analysis.summary.observation.acquisition_epoch)
+      continue;
+    for (const auto &service : i->content->services)
+      if (service.transport_stream_id == key.tsid && service.service_id == key.extension)
+        return service.id;
+    return {};
+  }
+  return {};
+}
+
+void ClockJournal::reobserve_pf(const TableKey &key, uint64_t offset, uint8_t number) {
+  const auto proof = pf_service(key, offset);
+  if (!proof.value)
+    return;
+  const auto &table = analysis.tables.at(key);
+  if (table.published.empty() || table.published.size() > 2 || number > 1)
+    return;
+  std::array<std::shared_ptr<const SectionData>, 2> sections;
+  uint8_t wanted = 0;
+  for (const auto &[n, section] : table.published) {
+    if (n > 1)
+      return;
+    sections[n] = section.data;
+    wanted |= uint8_t(1u << n);
+  }
+  for (const auto &old : pf) {
+    if (old->service.value != proof.value || old->service.source.value != proof.source.value ||
+        old->tsid != key.tsid || old->onid != key.onid || old->sid != key.extension ||
+        old->version != table.published_version)
+      continue;
+    bool same_nodes = old->content->owners.size() == table.published.size();
+    for (const auto &[n, section] : table.published) {
+      (void)n;
+      same_nodes &= std::find(old->content->owners.begin(), old->content->owners.end(),
+                              section.data) != old->content->owners.end();
+    }
+    if (same_nodes)
+      return;
+  }
+  if (repeat_pf_key != key || repeat_pf_service.value != proof.value ||
+      repeat_pf_service.source.value != proof.source.value || repeat_pf_sections != sections) {
+    repeat_pf_key = key;
+    repeat_pf_service = proof;
+    repeat_pf_sections = sections;
+    repeat_pf_mask = 0;
+  }
+  repeat_pf_mask |= uint8_t(1u << number);
+  if (repeat_pf_mask == wanted) {
+    remember_pf(key, offset);
+    repeat_pf_sections = {};
+    repeat_pf_mask = 0;
+  }
+}
+
+void ClockJournal::remember_pf(const TableKey &key, uint64_t offset) {
+  const auto proof = pf_service(key, offset);
+  if (!proof.value)
+    return;
+  const auto version = analysis.tables.at(key).published_version;
+  for (const auto &old : pf)
+    if (old->service.value == proof.value && old->service.source.value == proof.source.value &&
+        old->tsid == key.tsid && old->onid == key.onid && old->sid == key.extension &&
+        old->offset == offset && old->version == version)
+      return;
+  while (pf.size() >= 256)
+    drop_pf();
+  history_cache.reset();
+  cache.reset();
+  for (;;) {
+    try {
+      auto value = std::make_shared<PFPublication>();
+      value->observation = analysis.summary.observation;
+      value->service = proof;
+      value->tsid = key.tsid;
+      value->onid = key.onid;
+      value->sid = key.extension;
+      value->offset = offset;
+      value->sequence = analysis.sequence;
+      value->version = version;
+      value->content = analysis.pf_content(key);
+      value->reservation = std::make_unique<Reservation>(
+          analysis.budget, Usage{0, sizeof(PFPublication) + 64, sizeof(PFPublication) + 64, 0});
+      pf.push_back(std::move(value));
+      changed();
+      return;
+    } catch (const Limit &) {
+      if (!drop_pf())
+        throw;
+    }
+  }
+}
+
+std::shared_ptr<const PFHistory> ClockJournal::history() {
+  if (!history_cache) {
+    auto out = std::make_shared<PFHistory>();
+    out->publications.assign(pf.begin(), pf.end());
+    out->evicted_services.assign(evicted_pf_services.begin(),
+                                 evicted_pf_services.begin() + evicted_pf_count);
+    auto bytes = sizeof(PFHistory) + 64 +
+                 out->publications.capacity() * sizeof(out->publications[0]) +
+                 out->evicted_services.capacity() * sizeof(KirinoServiceID);
+    out->reservation = std::make_unique<Reservation>(analysis.budget, Usage{0, bytes, bytes, 0});
+    history_cache = std::move(out);
+  }
+  return history_cache;
+}
+
+KirinoClockSnapshot *ClockJournal::snapshot() {
+  if (cache) {
+    kirino_clock_snapshot_retain(cache.get());
+    return cache.get();
+  }
+  auto out = std::make_unique<KirinoClockSnapshot>();
+  out->budget = analysis.budget;
+  out->states.reserve(intervals.size());
+  out->intervals.reserve(intervals.size());
+  out->anchors.reserve(anchors.size());
+  out->points.reserve(points.size());
+  out->evidence.reserve(points.size());
+  for (const auto &i : intervals) {
+    out->states.push_back(i.state);
+    out->intervals.push_back(i.state.view);
+  }
+  for (const auto &a : anchors)
+    out->anchors.push_back(a->view);
+  for (const auto &p : points) {
+    out->evidence.push_back(p);
+    auto interval = std::find_if(out->states.begin(), out->states.end(),
+                                 [&](const auto &i) { return i.view.id == p->point.interval_id; });
+    out->points.push_back(project_clock(*p, interval == out->states.end() ? nullptr : &*interval));
+  }
+  auto bytes = sizeof(KirinoClockSnapshot) + 64 + out->states.capacity() * sizeof(IntervalState) +
+               out->intervals.capacity() * sizeof(KirinoClockIntervalView) +
+               out->anchors.capacity() * sizeof(KirinoClockAnchorView) +
+               out->points.capacity() * sizeof(KirinoClockPointView) +
+               out->evidence.capacity() * sizeof(out->evidence[0]);
+  out->reservation = std::make_unique<Reservation>(analysis.budget, Usage{0, bytes, bytes, 1});
+  auto &v = out->view;
+  v.observation = analysis.summary.observation;
+  v.revision = revision;
+  v.acquisition = acquisition();
+  v.origin_observed = origin;
+  v.intervals = out->intervals.data();
+  v.interval_count = out->intervals.size();
+  v.anchors = out->anchors.data();
+  v.anchor_count = out->anchors.size();
+  v.points = out->points.data();
+  v.point_count = out->points.size();
+  if (origin && !has_break && origin_clock) {
+    auto i = std::find_if(out->states.begin(), out->states.end(),
+                          [&](const auto &s) { return s.view.id == origin_interval; });
+    int64_t lower = 0, upper = 0;
+    if (i != out->states.end() && i->has_utc && !i->ambiguous &&
+        checked_add(*origin_clock, i->utc_lower_offset, lower) &&
+        checked_add(*origin_clock, i->utc_upper_offset, upper)) {
+      v.recording_start_utc_lower = micros(lower);
+      v.recording_start_utc_upper = micros(upper);
+    }
+  }
+  cache.reset(out.release());
+  kirino_clock_snapshot_retain(cache.get());
+  return cache.get();
+}
+
+std::shared_ptr<const KirinoClockEvidence>
+ClockJournal::packet_evidence(uint64_t offset, uint16_t pid, uint64_t pts) const {
+  std::shared_ptr<const KirinoClockEvidence> found;
+  for (auto i = points.rbegin(); i != points.rend(); ++i) {
+    const auto &p = **i;
+    if (p.point.physical_offset == offset && p.pid == pid && p.raw_pts == pts) {
+      if (found)
+        return {};
+      found = *i;
+    }
+  }
+  return found;
+}
+} // namespace kirino::timing
+
+extern "C" KirinoStatus kirino_analysis_clock_snapshot(KirinoAnalysis *a,
+                                                       KirinoClockSnapshot **out) {
+  if (out)
+    *out = nullptr;
+  if (!a || !out)
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    if (a->clocks) {
+      *out = a->clocks->snapshot();
+      return KIRINO_OK;
+    }
+    auto value = std::make_unique<KirinoClockSnapshot>();
+    value->view.observation = a->summary.observation;
+    value->view.acquisition = a->summary.clock_mapping;
+    value->budget = a->budget;
+    value->reservation =
+        std::make_unique<Reservation>(a->budget, Usage{0, 0, sizeof(KirinoClockSnapshot) + 64, 1});
+    *out = value.release();
+    return KIRINO_OK;
+  });
+}
+
+extern "C" const KirinoClockSnapshotView *kirino_clock_snapshot_view(const KirinoClockSnapshot *s) {
+  return s ? &s->view : nullptr;
+}
+
+extern "C" void kirino_clock_snapshot_retain(KirinoClockSnapshot *s) {
+  if (s)
+    ++s->refs;
+}
+
+extern "C" void kirino_clock_snapshot_release(KirinoClockSnapshot *s) {
+  if (s && !--s->refs)
+    delete s;
+}

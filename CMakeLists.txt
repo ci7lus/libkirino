@@ -9,7 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 include(CTest)
 option(KIRINO_ANALYSIS_ONLY "Build standalone SI analysis without media dependencies" OFF)
 find_package(Iconv REQUIRED)
-set(KIRINO_ANALYSIS_SOURCES core/src/timing/timestamp_domain.cpp core/src/api/analysis_api.cpp
+set(KIRINO_ANALYSIS_SOURCES core/src/timing/ts_clock_observer.cpp core/src/timing/program_projection.cpp core/src/timing/clock_map.cpp core/src/timing/timestamp_domain.cpp core/src/api/analysis_api.cpp
   core/src/catalog/identities.cpp core/src/catalog/catalog_views.cpp
   core/src/input/input_probe.cpp core/src/input/input_reader.cpp core/src/input/input_identity.cpp
   core/src/si/section_assembler.cpp core/src/si/ts_observer.cpp core/src/si/si_input.cpp core/src/si/si_catalog.cpp
@@ -24,6 +24,18 @@ target_link_libraries(kirino-inspect PRIVATE kirino_analysis)
 target_compile_options(kirino-inspect PRIVATE -Wall -Wextra -Werror)
 if(BUILD_TESTING)
   find_package(Python3 3.12 COMPONENTS Interpreter REQUIRED)
+  foreach(clock_case clock_map program_projection)
+    add_executable(${clock_case}_tests tests/core/${clock_case}_tests.cpp)
+    target_include_directories(${clock_case}_tests PRIVATE tests/support core/src)
+    if(clock_case STREQUAL "clock_map")
+      target_link_libraries(${clock_case}_tests PRIVATE kirino_analysis_test)
+      target_compile_definitions(${clock_case}_tests PRIVATE KIRINO_SI_TEST_WORK=1)
+    else()
+      target_link_libraries(${clock_case}_tests PRIVATE kirino_analysis)
+    endif()
+    add_test(NAME ${clock_case} COMMAND ${clock_case}_tests)
+    set_tests_properties(${clock_case} PROPERTIES TIMEOUT 30)
+  endforeach()
   add_executable(timestamp_tests tests/core/timestamp_tests.cpp)
   target_include_directories(timestamp_tests PRIVATE tests/support core/src)
   target_link_libraries(timestamp_tests PRIVATE kirino_analysis)

@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "clock_fixture.hpp"
+#include "timing/clock_map.hpp"
+#include <iostream>
+using namespace clock_test;
+
+static void bracketed_utc_has_bounds_and_physical_evidence() {
+  for (size_t stride : {188, 192, 204}) {
+    auto a = analysis_clock();
+    Stream s;
+    s.headers();
+    s.pcr(900000);
+    auto pos = s.pes(904500);
+    s.utc();
+    s.pcr(909000);
+    auto wrapped = wrap(s.bytes, stride);
+    CHECK_EQ(kirino_analysis_feed(a.get(), wrapped.data(), wrapped.size(), 500), KIRINO_OK);
+    auto c = snapshot_clock(a.get());
+    auto &v = *kirino_clock_snapshot_view(c.get());
+    CHECK_EQ(v.point_count, 1u);
+    auto &p = v.points[0];
+    CHECK_EQ(p.physical_offset, 500 + pos / 188 * stride + (stride == 192 ? 4 : 0));
+    CHECK_EQ(p.utc_lower.value, 950000);
+    CHECK_EQ(p.utc_upper.value, 2050000);
+    CHECK(p.utc_lower.valid);
+    CHECK_EQ(p.state, KIRINO_PROJECTION_KNOWN);
+    CHECK(!v.recording_start_utc_lower.valid);
+    CHECK_EQ(v.interval_count, 1u);
+    CHECK_EQ(v.anchor_count, 1u);
+    auto saved = p.stamp;
+    KirinoAcquisitionSummary q{};
+    kirino_analysis_query(a.get(), &q);
+    CHECK_EQ(q.clock_mapping.state, KIRINO_ACQUISITION_AVAILABLE);
+    a.reset();
+    CHECK(saved.evidence);
+    CHECK_EQ(v.points[0].utc_upper.value, 2050000);
+  }
+}
+
+static void no_anchor_or_extrapolation() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(1000000);
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto c = snapshot_clock(a.get());
+  CHECK_EQ(kirino_clock_snapshot_view(c.get())->points[0].state, KIRINO_PROJECTION_UNKNOWN);
+  auto offset = s.bytes.size();
+  Stream next;
+  next.cc = s.cc;
+  next.utc();
+  next.pcr(918000);
+  feed(a.get(), next, offset);
+  c = snapshot_clock(a.get());
+  auto &p = kirino_clock_snapshot_view(c.get())->points[0];
+  CHECK_EQ(p.state, KIRINO_PROJECTION_UNKNOWN);
+  CHECK(!p.utc_lower.valid);
+}
+
+static void wrap_and_discontinuity() {
+  const auto mod = uint64_t(1) << 33;
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(mod - 4500);
+  s.pes(mod - 2250);
+  s.utc();
+  s.pcr(4500);
+  feed(a.get(), s);
+  auto c = snapshot_clock(a.get());
+  CHECK(kirino_clock_snapshot_view(c.get())->points[0].utc_lower.valid);
+  auto before = kirino_clock_snapshot_view(c.get())->interval_count;
+  Stream next;
+  next.cc = s.cc;
+  next.pcr(9000, 0, true);
+  next.pes(10000);
+  next.pcr(18000);
+  feed(a.get(), next, s.bytes.size());
+  c = snapshot_clock(a.get());
+  auto &v = *kirino_clock_snapshot_view(c.get());
+  CHECK_GT(v.interval_count, before);
+  CHECK(!v.points[v.point_count - 1].utc_lower.valid);
+}
+
+static void split_pes_retains_the_actual_pts_field_position() {
+  for (uint8_t size : {5, 255}) {
+    auto a = analysis_clock();
+    Stream s;
+    s.headers();
+    s.pcr(900000);
+    auto positions = s.split_pes(904500, 8, false, size);
+    s.utc();
+    s.pcr(909000);
+    feed(a.get(), s);
+    auto clock = snapshot_clock(a.get());
+    auto &view = *kirino_clock_snapshot_view(clock.get());
+    CHECK_EQ(view.point_count, 1u);
+    CHECK_EQ(view.points[0].physical_offset, positions.first);
+    CHECK_EQ(view.points[0].stamp.evidence->pts_offset, positions.second);
+  }
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.split_pes(904500, 8, true);
+  s.utc();
+  s.pcr(909000);
+  s.pes(905000, 0x101, true);
+  feed(a.get(), s);
+  auto c = snapshot_clock(a.get());
+  CHECK_EQ(kirino_clock_snapshot_view(c.get())->point_count, 0u);
+}
+
+static void removed_program_cannot_stamp_new_packets() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(904500);
+  s.utc();
+  s.pcr(909000);
+  feed(a.get(), s);
+  Stream next;
+  next.cc = s.cc;
+  next.add(0, section(0, 42, 1, 0, 0, {}));
+  next.pcr(918000);
+  next.pes(919000);
+  next.utc(2);
+  next.pcr(927000);
+  feed(a.get(), next, s.bytes.size());
+  auto c = snapshot_clock(a.get());
+  CHECK_EQ(kirino_clock_snapshot_view(c.get())->point_count, 1u);
+}
+
+static void multi_packet_utc_uses_its_true_pcr_neighbors() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(902250);
+  Bytes time{0x73, 0x70, 213, 0x9e, 0x8b, 9, 0, 1, 0xf0, 202, 0xfe, 200};
+  time.resize(212, 0);
+  checksum(time);
+  auto first = packet(0x14, s.cc[0x14]++, true, std::span(time).first(183));
+  s.bytes.insert(s.bytes.end(), first.begin(), first.end());
+  auto middle = s.pcr(904500);
+  auto rest = packet(0x14, s.cc[0x14]++, false, std::span(time).subspan(183));
+  s.bytes.insert(s.bytes.end(), rest.begin(), rest.end());
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto c = snapshot_clock(a.get());
+  auto &v = *kirino_clock_snapshot_view(c.get());
+  CHECK_EQ(v.anchor_count, 1u);
+  CHECK_EQ(v.anchors[0].after_pcr_offset, middle + 6);
+  CHECK_EQ(v.points[0].utc_lower.value, 975000);
+  CHECK_EQ(v.points[0].utc_upper.value, 2025000);
+}
+
+static void changed_pcr_and_conflicting_utc_are_not_connected() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(904500);
+  s.utc();
+  s.pcr(909000);
+  s.utc(0x30);
+  s.pcr(918000);
+  feed(a.get(), s);
+  auto c = snapshot_clock(a.get());
+  CHECK_EQ(kirino_clock_snapshot_view(c.get())->points[0].state, KIRINO_PROJECTION_AMBIGUOUS);
+  auto other = analysis_clock();
+  Stream t;
+  t.headers();
+  t.pcr(900000);
+  t.pes(904500);
+  t.utc();
+  t.pcr(909000);
+  t.add(0x100, section(2, 100, 1, 0, 0, {0xe1, 2, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0}));
+  t.pcr(9000, 0, false, 0x102);
+  t.pes(10000);
+  t.pcr(18000, 0, false, 0x102);
+  feed(other.get(), t);
+  c = snapshot_clock(other.get());
+  auto &v = *kirino_clock_snapshot_view(c.get());
+  CHECK_EQ(v.interval_count, 2u);
+  CHECK(!v.points[v.point_count - 1].utc_lower.valid);
+}
+
+static void unchanged_si_and_queries_do_no_reconstruction() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.program();
+  s.pcr(900000);
+  s.pes(900000);
+  s.utc();
+  s.pcr(900000);
+  feed(a.get(), s);
+  auto si = snapshot(a.get());
+  auto c = snapshot_clock(a.get());
+  auto count = kirino::analysis::work_counts;
+  KirinoAnalysisProgress before{}, after{};
+  kirino_analysis_progress(a.get(), &before);
+  for (int i = 0; i < 10000; ++i) {
+    KirinoAcquisitionSummary q{};
+    CHECK_EQ(kirino_analysis_query(a.get(), &q), KIRINO_OK);
+    auto reuse = snapshot_clock(a.get());
+    CHECK_EQ(reuse.get(), c.get());
+  }
+  kirino_analysis_progress(a.get(), &after);
+  CHECK_EQ(after.retained_parsed_bytes, before.retained_parsed_bytes);
+  CHECK_EQ(after.snapshot_bytes, before.snapshot_bytes);
+  auto offset = s.bytes.size();
+  auto counters = s.cc;
+  for (int i = 0; i < 1000; ++i) {
+    Stream next;
+    next.cc = counters;
+    next.pcr(900000);
+    next.pes(900000);
+    next.program();
+    next.utc();
+    next.pcr(900000);
+    feed(a.get(), next, offset);
+    offset += next.bytes.size();
+    counters = next.cc;
+    auto retained = snapshot(a.get());
+  }
+  const auto now = kirino::analysis::work_counts;
+  CHECK_EQ(now.parse, count.parse);
+  CHECK_EQ(now.text_decode, count.text_decode);
+  CHECK_EQ(now.raw_copy, count.raw_copy);
+  CHECK_EQ(now.collection_build, count.collection_build);
+}
+
+static void histories_and_shared_snapshot_storage_are_bounded() {
+  KirinoAnalysisConfig config{};
+  config.service_id = 100;
+  config.observe_clock = true;
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  config.max_parsed_bytes = 16 * 1024 * 1024;
+  config.max_snapshot_bytes = 32 * 1024 * 1024;
+  auto a = analysis(&config);
+  Stream s;
+  s.headers();
+  feed(a.get(), s);
+  auto offset = s.bytes.size();
+  auto counters = s.cc;
+  Clock old(nullptr, kirino_clock_snapshot_release);
+  for (int i = 0; i < 5000; ++i) {
+    Stream next;
+    next.cc = counters;
+    next.pcr(900000);
+    next.pes(900000);
+    next.utc();
+    next.pcr(900000);
+    feed(a.get(), next, offset);
+    offset += next.bytes.size();
+    counters = next.cc;
+    if (i == 0)
+      old = snapshot_clock(a.get());
+  }
+  auto c = snapshot_clock(a.get());
+  auto &v = *kirino_clock_snapshot_view(c.get());
+  CHECK_EQ(v.point_count, 4096u);
+  CHECK_EQ(v.anchor_count, 4096u);
+  CHECK_LE(v.interval_count, 256u);
+  auto si = snapshot(a.get());
+  const auto &point = kirino_clock_snapshot_view(old.get())->points[0];
+  KirinoProgramProjection *projection = nullptr;
+  CHECK_EQ(kirino_program_project(si.get(), c.get(), point.service, point.stamp, &projection),
+           KIRINO_OK);
+  CHECK_EQ(kirino_program_projection_view(projection)->state, KIRINO_PROJECTION_STALE);
+  CHECK_EQ(kirino_program_projection_view(projection)->reason, KIRINO_PROJECTION_EVICTED);
+  kirino_program_projection_release(projection);
+  KirinoAnalysisProgress p{};
+  kirino_analysis_progress(a.get(), &p);
+  CHECK_LE(p.retained_parsed_bytes, config.max_parsed_bytes);
+  CHECK_LE(p.snapshot_bytes, config.max_snapshot_bytes);
+}
+
+static void evicted_utc_evidence_cannot_keep_an_old_point_known() {
+  KirinoAnalysisConfig config{};
+  config.service_id = 100;
+  config.observe_clock = true;
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  config.max_parsed_bytes = 16 * 1024 * 1024;
+  config.max_snapshot_bytes = 32 * 1024 * 1024;
+  auto a = analysis(&config);
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(900000);
+  s.utc();
+  s.pcr(900000);
+  feed(a.get(), s);
+  auto old = snapshot_clock(a.get());
+  auto offset = s.bytes.size();
+  auto counters = s.cc;
+  for (int i = 0; i < 4097; ++i) {
+    Stream next;
+    next.cc = counters;
+    next.pcr(900000, 0, i == 0);
+    next.utc();
+    next.pcr(900000);
+    feed(a.get(), next, offset);
+    offset += next.bytes.size();
+    counters = next.cc;
+  }
+  auto c = snapshot_clock(a.get());
+  auto &v = *kirino_clock_snapshot_view(c.get());
+  CHECK_EQ(v.point_count, 1u);
+  CHECK_EQ(v.points[0].state, KIRINO_PROJECTION_STALE);
+  CHECK_EQ(kirino_clock_snapshot_view(old.get())->points[0].state, KIRINO_PROJECTION_KNOWN);
+}
+
+static void exact_half_wrap_pts_has_no_unique_clock_domain() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(900000 + (uint64_t(1) << 32));
+  s.utc();
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto c = snapshot_clock(a.get());
+  CHECK_EQ(kirino_clock_snapshot_view(c.get())->point_count, 0u);
+}
+
+static void interval_and_pf_caps_preserve_owned_old_values() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.program();
+  s.pcr(900000);
+  s.pes(904500);
+  s.utc();
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto old = snapshot_clock(a.get());
+  auto old_si = snapshot(a.get());
+  auto offset = s.bytes.size();
+  auto counters = s.cc;
+  for (int i = 1; i <= 300; ++i) {
+    Stream next;
+    next.cc = counters;
+    next.program(uint8_t(i & 31));
+    next.pcr(900000, 0, true);
+    next.pes(904500);
+    next.utc();
+    next.pcr(909000);
+    feed(a.get(), next, offset);
+    offset += next.bytes.size();
+    counters = next.cc;
+  }
+  auto c = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  const auto &view = *kirino_clock_snapshot_view(c.get());
+  CHECK_EQ(view.interval_count, 256u);
+  CHECK_EQ(si->pf_history->publications.size(), 256u);
+  CHECK_LE(view.point_count, 256u);
+  auto &point = kirino_clock_snapshot_view(old.get())->points[0];
+  KirinoProgramProjection *p = nullptr;
+  CHECK_EQ(kirino_program_project(si.get(), c.get(), point.service, point.stamp, &p), KIRINO_OK);
+  CHECK_EQ(kirino_program_projection_view(p)->state, KIRINO_PROJECTION_STALE);
+  kirino_program_projection_release(p);
+  CHECK_EQ(kirino_program_project(old_si.get(), old.get(), point.service, point.stamp, &p),
+           KIRINO_OK);
+  CHECK_EQ(kirino_program_projection_view(p)->state, KIRINO_PROJECTION_KNOWN);
+  kirino_program_projection_release(p);
+}
+
+static void resource_start_utc_needs_an_observed_origin_clock() {
+  {
+    auto a = analysis_clock();
+    Stream s;
+    s.headers();
+    s.pcr(900000);
+    s.pes(904500);
+    s.utc();
+    s.pcr(909000);
+    feed(a.get(), s);
+    auto c = snapshot_clock(a.get());
+    CHECK(kirino_clock_snapshot_view(c.get())->origin_observed);
+    CHECK(!kirino_clock_snapshot_view(c.get())->recording_start_utc_lower.valid);
+  }
+  {
+    auto a = analysis_clock();
+    Stream s;
+    s.pcr(900000);
+    s.headers();
+    s.pcr(900000);
+    s.pes(904500);
+    s.utc();
+    s.pcr(909000);
+    feed(a.get(), s);
+    auto c = snapshot_clock(a.get());
+    auto &v = *kirino_clock_snapshot_view(c.get());
+    CHECK(v.recording_start_utc_lower.valid);
+    CHECK_EQ(v.recording_start_utc_lower.value, 900000);
+    CHECK_EQ(v.recording_start_utc_upper.value, 2000000);
+    CHECK_EQ(v.intervals[0].first_pcr_offset, 6u);
+  }
+  {
+    auto a = analysis_clock();
+    Stream s;
+    s.pcr(900000);
+    s.pcr(9000, 0, true);
+    s.headers();
+    s.pcr(9000);
+    s.pes(10000);
+    s.utc();
+    s.pcr(18000);
+    feed(a.get(), s);
+    auto c = snapshot_clock(a.get());
+    CHECK(!kirino_clock_snapshot_view(c.get())->recording_start_utc_lower.valid);
+  }
+}
+
+int main() {
+  try {
+    bracketed_utc_has_bounds_and_physical_evidence();
+    no_anchor_or_extrapolation();
+    wrap_and_discontinuity();
+    split_pes_retains_the_actual_pts_field_position();
+    removed_program_cannot_stamp_new_packets();
+    multi_packet_utc_uses_its_true_pcr_neighbors();
+    changed_pcr_and_conflicting_utc_are_not_connected();
+    unchanged_si_and_queries_do_no_reconstruction();
+    histories_and_shared_snapshot_storage_are_bounded();
+    evicted_utc_evidence_cannot_keep_an_old_point_known();
+    exact_half_wrap_pts_has_no_unique_clock_domain();
+    interval_and_pf_caps_preserve_owned_old_values();
+    resource_start_utc_needs_an_observed_origin_clock();
+    std::cout << "clock_map: 13/13 passed\n";
+  } catch (const std::exception &e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+  }
+}

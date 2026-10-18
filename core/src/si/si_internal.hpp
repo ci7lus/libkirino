@@ -9,6 +9,13 @@
 #include <compare>
 #include <deque>
 #include <kirino/analysis.h>
+#include <kirino/timing.h>
+
+namespace kirino::timing {
+class ClockJournal;
+struct PFHistory;
+} // namespace kirino::timing
+
 #include <map>
 #include <memory>
 #include <mutex>
@@ -146,12 +153,14 @@ struct KirinoSISnapshot {
   KirinoSISnapshotView view{};
   std::shared_ptr<const kirino::analysis::Content> content;
   std::shared_ptr<const kirino::analysis::Roster> roster;
+  std::shared_ptr<const kirino::timing::PFHistory> pf_history;
   std::unique_ptr<kirino::analysis::Reservation> reservation;
 };
 
 struct KirinoAnalysis {
   std::atomic<size_t> references{1};
   KirinoAnalysisConfig config;
+  std::unique_ptr<kirino::timing::ClockJournal> clocks;
   KirinoSourceIdentity *identity = nullptr;
   // The paired program plane writes this handle's one roster lease.
   KirinoAnalysis *program_authority = nullptr;
@@ -201,5 +210,6 @@ struct KirinoAnalysis {
   std::shared_ptr<const kirino::analysis::Content> published_content();
   std::shared_ptr<const kirino::analysis::Content> program_content();
   void remember_programs(uint64_t, uint16_t first_service = 0);
+  std::shared_ptr<const kirino::analysis::Content> pf_content(const kirino::analysis::TableKey &);
   void enable_program_history();
 };

@@ -2,6 +2,7 @@
 #include "catalog/catalog_internal.hpp"
 #include "input/input_internal.hpp"
 #include "si_internal.hpp"
+#include "timing/clock_map.hpp"
 #include <algorithm>
 #include <chrono>
 #include <tuple>
@@ -127,11 +128,14 @@ void project_event(const kirino::si::Event &event, EventDetails &details, Kirino
   e.genre_count = details.genres.size();
 }
 
-std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_only = false) {
+std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_only = false,
+                                       const TableKey *only = nullptr) {
   using namespace kirino;
   count_work(Work::collection_build);
   auto out = std::make_shared<Content>();
   for (const auto &[key, t] : a.tables) {
+    if (only && key != *only)
+      continue;
     if (key.id == 0x70 || key.id == 0x73)
       continue;
     if (programs_only && key.id != 0 && key.id != 2 && key.id != 0x42)
@@ -142,7 +146,7 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
     }
   }
   std::map<std::pair<uint16_t, uint16_t>, uint16_t> programs;
-  if (a.current_pat) {
+  if (a.current_pat && !only) {
     auto found = a.tables.find(*a.current_pat);
     if (found != a.tables.end())
       for (const auto &[n, s] : found->second.published) {
@@ -154,7 +158,7 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
       }
   }
   for (const auto &[key, t] : a.tables)
-    if (!programs_only && (key.id == 0x4e || key.id == 0x4f))
+    if ((!only || key == *only) && !programs_only && (key.id == 0x4e || key.id == 0x4f))
       for (const auto &[n, s] : t.published) {
         const auto &parsed = std::get<si::EitSnapshot>(s.data->parsed);
         for (const auto &event : parsed.events) {
@@ -186,7 +190,7 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
           out->events.push_back(e);
         }
       }
-  if (!programs_only)
+  if (!programs_only && !only)
     for (const auto &[key, table] : a.tables) {
       if (key.id != 0x42 && key.id != 0x46)
         continue;
@@ -458,6 +462,10 @@ void KirinoAnalysis::changed(bool content) {
   refresh_state();
 }
 
+std::shared_ptr<const Content> KirinoAnalysis::pf_content(const TableKey &key) {
+  return build_content(*this, false, &key);
+}
+
 std::shared_ptr<const Content> KirinoAnalysis::published_content() {
   if (!content_cache || content_cache_revision != collection_revision) {
     content_cache = build_content(*this);
@@ -496,6 +504,8 @@ KirinoSISnapshot *KirinoAnalysis::snapshot(uint32_t flags) {
   out->reservation =
       std::make_unique<Reservation>(budget, Usage{0, 0, sizeof(KirinoSISnapshot) + 64, 1});
   out->content = published_content();
+  if (clocks)
+    out->pf_history = clocks->history();
   auto &roster = flags & KIRINO_SNAPSHOT_RAW ? raw_roster_cache : typed_roster_cache;
   if (!roster)
     roster = build_roster(*this, flags & KIRINO_SNAPSHOT_RAW);

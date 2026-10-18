@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "si/si_internal.hpp"
+#include "timing/clock_map.hpp"
 #include <algorithm>
 #include <limits>
 #include <new>
@@ -51,6 +52,7 @@ KirinoStatus kirino_analysis_feed(KirinoAnalysis *a, const uint8_t *data, size_t
     return KIRINO_INVALID_DATA;
   return boundary(a, [&] {
     if (!a->has_offset) {
+      kirino::timing::clock_attempt(*a, [&](auto &clock) { clock.first_offset(offset); });
       a->has_offset = true;
       a->front_offset = offset;
       a->next_offset = offset;

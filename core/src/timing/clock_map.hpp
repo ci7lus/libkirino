@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include "kirino/timing.h"
+#include "si/si_internal.hpp"
+#include "timestamp_domain.hpp"
+#include <array>
+#include <deque>
+#include <map>
+
+namespace kirino::timing {
+using kirino::analysis::Reservation;
+
+struct IntervalState {
+  KirinoClockIntervalView view{};
+  int64_t utc_lower_offset = INT64_MIN, utc_upper_offset = INT64_MAX;
+  KirinoClockAnchorView lower_witness{}, upper_witness{};
+  bool has_pcr = false, has_utc = false, ambiguous = false, anchor_evicted = false;
+};
+
+struct PFPublication {
+  KirinoObservationID observation{};
+  uint16_t tsid = 0, onid = 0, sid = 0;
+  KirinoServiceID service{};
+  uint64_t offset = 0, sequence = 0;
+  uint8_t version = 0;
+  std::shared_ptr<const kirino::analysis::Content> content;
+  std::unique_ptr<Reservation> reservation;
+};
+
+struct PFHistory {
+  std::vector<std::shared_ptr<const PFPublication>> publications;
+  std::vector<KirinoServiceID> evicted_services;
+  std::unique_ptr<Reservation> reservation;
+};
+
+bool checked_add(int64_t, int64_t, int64_t &) noexcept;
+bool checked_sub(int64_t, int64_t, int64_t &) noexcept;
+KirinoTime micros(int64_t) noexcept;
+} // namespace kirino::timing
+
+struct KirinoClockEvidence {
+  KirinoClockPointView point{};
+  uint16_t tsid = 0, sid = 0, pid = 0;
+  std::optional<uint16_t> onid;
+  uint64_t raw_pts = 0, pts_offset = 0;
+  int64_t begin_us = 0, end_us = 0;
+  uint64_t native_epoch = 0, presentation_epoch = 0;
+  std::shared_ptr<const KirinoClockEvidence> origin;
+  std::unique_ptr<kirino::analysis::Reservation> reservation;
+};
+
+struct KirinoClockSnapshot {
+  std::atomic<size_t> refs{1};
+  KirinoClockSnapshotView view{};
+  std::vector<kirino::timing::IntervalState> states;
+  std::vector<KirinoClockIntervalView> intervals;
+  std::vector<KirinoClockAnchorView> anchors;
+  std::vector<std::shared_ptr<const KirinoClockEvidence>> evidence;
+  std::vector<KirinoClockPointView> points;
+  std::shared_ptr<kirino::analysis::Budget> budget;
+  std::unique_ptr<kirino::analysis::Reservation> reservation;
+};
+
+struct KirinoProgramProjection {
+  std::atomic<size_t> refs{1};
+  KirinoProgramProjectionView view{};
+  std::shared_ptr<const kirino::timing::PFPublication> publication;
+  std::shared_ptr<const KirinoClockEvidence> evidence;
+  std::unique_ptr<kirino::analysis::Reservation> reservation;
+};
+
+namespace kirino::timing {
+KirinoClockPointView project_clock(const KirinoClockEvidence &, const IntervalState *,
+                                   std::optional<int64_t> at = {});
+
+class ClockJournal {
+  struct Interval {
+    IntervalState state;
+    std::unique_ptr<Reservation> reservation;
+  };
+
+  struct Anchor {
+    KirinoClockAnchorView view{};
+    std::shared_ptr<const kirino::analysis::SectionData> section;
+    std::unique_ptr<Reservation> reservation;
+  };
+
+  struct PendingUTC {
+    std::shared_ptr<const kirino::analysis::SectionData> section;
+    uint64_t offset = 0, before_offset = 0, interval = 0;
+    int64_t before = 0, utc = 0;
+    uint8_t table = 0;
+    std::unique_ptr<Reservation> reservation;
+  };
+
+  struct PES {
+    std::array<uint8_t, 264> data{};
+    size_t used = 0, wanted = 9;
+    uint64_t offset = 0, pts_offset = 0, sequence = 0;
+    int cc = -1;
+    bool active = false;
+    std::unique_ptr<Reservation> reservation;
+  };
+
+  struct Track {
+    uint16_t pid = 0;
+    KirinoTrackID id{};
+
+    bool operator==(const Track &other) const {
+      return pid == other.pid && id.value == other.id.value;
+    }
+  };
+
+  KirinoAnalysis &analysis;
+  std::unique_ptr<Reservation> reservation;
+  std::deque<Interval> intervals;
+  std::deque<std::shared_ptr<const Anchor>> anchors;
+  std::deque<std::shared_ptr<const KirinoClockEvidence>> points;
+  std::deque<PendingUTC> pending_utc;
+  std::map<uint16_t, PES> pes;
+  std::array<Track, 256> tracks{};
+  size_t track_count = 0;
+  uint16_t sid = 0, tsid = 0, pcr_pid = 0x1fff;
+  std::optional<uint16_t> onid;
+  KirinoServiceID service{};
+  uint64_t serial = 0, revision = 0;
+  bool first_packet = false, origin = false, origin_set = false, has_break = false, limited = false;
+  bool available = false;
+  kirino::time::TimestampNormalizer pcr_time{{{1, 90000}, 33}};
+  std::optional<uint64_t> last_pcr_raw;
+
+  struct PCRPoint {
+    uint64_t interval = 0, offset = 0;
+    int64_t time = 0;
+  };
+
+  std::array<PCRPoint, 32> recent_pcr{};
+  size_t recent_count = 0, recent_head = 0;
+
+  struct OriginPCR {
+    uint16_t pid = 0;
+    PCRPoint first{}, last{};
+    kirino::time::TimestampNormalizer time{{{1, 90000}, 33}};
+    std::optional<uint64_t> raw;
+    int payload_cc = -1;
+  };
+
+  std::optional<OriginPCR> origin_pcr;
+  std::optional<int64_t> origin_clock;
+  uint64_t origin_interval = 0;
+  void finish_utc(const PendingUTC &, const PCRPoint &);
+  void drop_anchor();
+  std::optional<uint16_t> selected_sid;
+  std::deque<std::shared_ptr<const PFPublication>> pf;
+  std::shared_ptr<const PFHistory> history_cache;
+  std::array<KirinoServiceID, 256> evicted_pf_services{};
+  size_t evicted_pf_count = 0;
+  kirino::analysis::TableKey repeat_pf_key{};
+  KirinoServiceID repeat_pf_service{};
+  std::array<std::shared_ptr<const kirino::analysis::SectionData>, 2> repeat_pf_sections;
+  uint8_t repeat_pf_mask = 0;
+  KirinoServiceID pf_service(const kirino::analysis::TableKey &, uint64_t) const;
+  std::unique_ptr<KirinoClockSnapshot, decltype(&kirino_clock_snapshot_release)> cache{
+      nullptr, kirino_clock_snapshot_release};
+  void changed();
+  void ensure_interval();
+  void observe_pcr(uint64_t, uint16_t, uint64_t);
+  void observe_pes(std::span<const uint8_t>, uint64_t, uint64_t, uint64_t, uint16_t, uint8_t, bool);
+  void publish_pts(PES &, uint16_t);
+  void refresh_available();
+
+public:
+  explicit ClockJournal(KirinoAnalysis &);
+  void configure();
+
+  void select(uint16_t value) {
+    selected_sid = value;
+    configure();
+  }
+
+  void observe(std::span<const uint8_t>, uint64_t, uint64_t);
+  void utc(const std::shared_ptr<const kirino::analysis::SectionData> &, uint64_t, uint8_t);
+  void discontinuity();
+  void reset(uint64_t);
+  void pressure();
+  void first_offset(uint64_t);
+  void remember_pf(const kirino::analysis::TableKey &, uint64_t);
+  void reobserve_pf(const kirino::analysis::TableKey &, uint64_t, uint8_t);
+  bool drop_pf();
+  std::shared_ptr<const PFHistory> history();
+  KirinoAcquisitionItem acquisition() const;
+
+  uint64_t current_revision() const { return revision; }
+
+  KirinoClockSnapshot *snapshot();
+  std::shared_ptr<const KirinoClockEvidence> packet_evidence(uint64_t, uint16_t, uint64_t) const;
+};
+
+template <class F> void clock_attempt(KirinoAnalysis &a, F &&f) {
+  if (!a.clocks)
+    return;
+  try {
+    f(*a.clocks);
+  } catch (const kirino::analysis::Limit &) {
+    if (a.config.mode == KIRINO_ANALYSIS_FINITE)
+      throw;
+    a.clocks->pressure();
+  }
+  a.summary.clock_mapping = a.clocks->acquisition();
+  a.summary.clock_mapping_revision = a.clocks->current_revision();
+}
+} // namespace kirino::timing

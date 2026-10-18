@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include <kirino/analysis.h>
 #include <kirino/input.h>
+#include <kirino/timing.h>
 
 int main(void) {
   KirinoAnalysis *analysis = NULL;
@@ -15,5 +16,19 @@ int main(void) {
   if (kirino_si_snapshot_view(snapshot)->pat_state != KIRINO_SI_MISSING)
     return 4;
   kirino_si_snapshot_release(snapshot);
+  KirinoAnalysisConfig config = {0};
+  config.observe_clock = true;
+  KirinoClockSnapshot *clock = NULL;
+  if (kirino_analysis_create(&config, &analysis) != KIRINO_OK)
+    return 5;
+  if (kirino_analysis_clock_snapshot(analysis, &clock) != KIRINO_OK)
+    return 6;
+  kirino_analysis_destroy(analysis);
+  const KirinoClockSnapshotView *view = kirino_clock_snapshot_view(clock);
+  if (!view || !view->observation.source.value || view->point_count)
+    return 7;
+  kirino_clock_snapshot_retain(clock);
+  kirino_clock_snapshot_release(clock);
+  kirino_clock_snapshot_release(clock);
   return 0;
 }

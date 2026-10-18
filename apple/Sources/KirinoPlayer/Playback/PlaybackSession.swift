@@ -33,6 +33,7 @@ public actor PlaybackSession {
   private nonisolated let informationNotifications = InformationUpdates()
   private var notifiedPresentation: PlaybackTime?
   private var informationPresentationRevision: UInt64 = 0
+  private var informationTrackRevision: UInt64 = 0
   private var receivedInformation: NativeInformationPublication?
   private var frozenInformation: NativeInformationPublication?
   private var frozenService: PlaybackServiceID?
@@ -56,11 +57,8 @@ public actor PlaybackSession {
       observation: p?.stamp.observation ?? catalog?.observation,
       revisions: InformationRevisions(
         input: catalog?.capabilities.revision ?? 0,
-        tracks: (catalog?.revision ?? 0) &+ audioSelectionSnapshot.requestedRevision
-          &+ videoSelectionSnapshot.requestedRevision
-          &+ audioSelectionSnapshot.appliedRevision
-          &+ videoSelectionSnapshot.appliedRevision,
-        serviceContent: p?.summary.content_revision ?? 0,
+        tracks: informationTrackRevision,
+        serviceContent: p?.summary.typed_content_revision ?? 0,
         serviceState: p?.summary.state_revision ?? 0,
         clock: p?.summary.clock_mapping_revision ?? 0,
         program: p?.summary.program_history_revision ?? 0,
@@ -81,10 +79,15 @@ public actor PlaybackSession {
   }
   public func trackInformation() async -> TrackInformationSnapshot {
     publishInformationNotice()
+    let availability: InformationState =
+      catalog != nil
+      ? .available
+      : informationPublication()?.format.outer == .tlv ? .unsupported : .unobserved
     return TrackInformationSnapshot(
-      observation: catalog?.observation, revision: catalog?.revision ?? 0,
+      observation: catalog?.observation ?? informationPublication()?.stamp.observation,
+      revision: informationTrackRevision,
       tracks: catalog?.tracks ?? [], audioSelection: audioSelectionSnapshot,
-      videoSelection: videoSelectionSnapshot, state: catalog == nil ? .unobserved : .available
+      videoSelection: videoSelectionSnapshot, state: availability
     )
   }
   public func serviceInformation() async -> ServiceInformationSnapshot {
@@ -243,6 +246,7 @@ public actor PlaybackSession {
   private var activeGenerations: Set<UInt64> = []
   private var consumer: Task<Void, Never>?
   private var selectionConsumer: Task<Void, Never>?
+  private var informationConsumer: Task<Void, Never>?
   private var timer: Task<Void, Never>?
   private var operationDeadline: Task<Void, Never>?
   private let wake = PlaybackWake()
@@ -250,18 +254,41 @@ public actor PlaybackSession {
   private var playbackRate: Double = 1
   private var audioRevision: UInt64 = 0
   private var audioIntent = TrackSelectionIntent.automatic
-  public private(set) var audioSelectionSnapshot = SelectionSnapshot.initial
+  public private(set) var audioSelectionSnapshot = SelectionSnapshot.initial {
+    didSet {
+      if oldValue != audioSelectionSnapshot {
+        informationTrackRevision &+= 1
+        publishInformationNotice()
+      }
+    }
+  }
   private var audioAccepted = false
   private var videoRevision: UInt64 = 0
   private var videoIntent = TrackSelectionIntent.automaticVideo
-  public private(set) var videoSelectionSnapshot = SelectionSnapshot.initialVideo
+  public private(set) var videoSelectionSnapshot = SelectionSnapshot.initialVideo {
+    didSet {
+      if oldValue != videoSelectionSnapshot {
+        informationTrackRevision &+= 1
+        publishInformationNotice()
+      }
+    }
+  }
   private var videoAccepted = false
   private var preparing: CheckedContinuation<PlaybackCatalog, Error>?
   private var seeking: Seeking?
   private var source: PreparedSource?
   private var serviceID: UInt16?
   private var sourceEpochFloor: UInt64 = 0
-  private var catalog: PlaybackCatalog?
+  private var catalog: PlaybackCatalog? {
+    didSet {
+      if oldValue?.observation != catalog?.observation
+        || oldValue?.revision != catalog?.revision
+      {
+        informationTrackRevision &+= 1
+        publishInformationNotice()
+      }
+    }
+  }
   private var pending: PendingMedia
   private enum Startup { case waitingForAudio, waitingForMedia, running }
   private var startup = Startup.waitingForMedia
@@ -337,6 +364,8 @@ public actor PlaybackSession {
   deinit {
     run?.worker.cancel()
     consumer?.cancel()
+    selectionConsumer?.cancel()
+    informationConsumer?.cancel()
     timer?.cancel()
     operationDeadline?.cancel()
     outputMonitor?.cancel()
@@ -535,6 +564,8 @@ public actor PlaybackSession {
     consumer = nil
     selectionConsumer?.cancel()
     selectionConsumer = nil
+    informationConsumer?.cancel()
+    informationConsumer = nil
     videoAccepted = false
     videoRevision = .max
     videoSelectionSnapshot = SelectionSnapshot(
@@ -701,6 +732,14 @@ public actor PlaybackSession {
     activeGenerations.insert(generation)
     activeWorkers = activeGenerations.count
     let gate = wake
+    if let mailbox = current.information {
+      informationConsumer = Task { [weak self] in
+        for await _ in mailbox.changes {
+          guard !Task.isCancelled else { return }
+          await self?.publishInformationNotice()
+        }
+      }
+    }
     selectionConsumer = Task { [weak self] in
       for await event in current.events.selections {
         _ = await self?.receive(event)

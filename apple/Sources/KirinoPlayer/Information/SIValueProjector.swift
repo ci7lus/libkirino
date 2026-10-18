@@ -55,7 +55,8 @@ enum SIValueProjector {
     -> ServiceInformationSnapshot
   {
     guard let v = kirino_si_snapshot_view(si)?.pointee else { return .init() }
-    let stamp = InformationStamp(v.acquisition)
+    let stamp = InformationStamp(
+      v.acquisition, contentRevision: v.acquisition.typed_content_revision)
     var plan = CopyPlan()
     let shared =
       old?.stamp.observation == stamp.observation

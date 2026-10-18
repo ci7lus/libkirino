@@ -61,6 +61,14 @@ final class InformationMailbox: @unchecked Sendable {
   private let lock = NSLock()
   private var value: NativeInformationPublication?
   private var overhead: InformationStorage?
+  let changes: AsyncStream<Void>
+  private let continuation: AsyncStream<Void>.Continuation
+  init() {
+    let stream = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    changes = stream.stream
+    continuation = stream.continuation
+  }
+  deinit { continuation.finish() }
   func publish(_ v: NativeInformationPublication) {
     lock.withLock {
       if overhead == nil, let si = v.si {
@@ -68,6 +76,7 @@ final class InformationMailbox: @unchecked Sendable {
       }
       value = v
     }
+    continuation.yield(())
   }
   func latest() -> NativeInformationPublication? { lock.withLock { value } }
 }
@@ -85,6 +94,14 @@ private final class InformationAdmission: @unchecked Sendable {
 }
 actor InformationExecutor {
   private nonisolated let admission = InformationAdmission()
+  nonisolated func clock(_ result: AnalysisResult) async -> ClockInformationSnapshot {
+    guard admission.enter() else {
+      return ClockInformationSnapshot(observation: result.observation, state: .limited)
+    }
+    defer { admission.leave() }
+    return await convertClock(result)
+  }
+  var cachedClock: ClockInformationSnapshot?
   nonisolated func services(_ p: NativeInformationPublication?) async
     -> ServiceInformationSnapshot
   {
@@ -108,16 +125,26 @@ actor InformationExecutor {
     cached = nil
     projected = nil
     cachedTracks = nil
+    cachedClock = nil
   }
   private var cached: ServiceInformationSnapshot?
   private(set) var conversions: UInt64 = 0
   private func convertServices(_ p: NativeInformationPublication?) -> ServiceInformationSnapshot {
     guard let p else { return .init() }
-    if let cached, cached.stamp == p.stamp {
+    if let cached,
+      cached.stamp
+        == InformationStamp(p.summary, contentRevision: p.summary.typed_content_revision)
+    {
       if cached.state != .limited && cached.programState != .limited { return cached }
       if let si = p.si, kirino_si_available_copied_bytes(si.handle) < cached.minimumCopyBytes {
         return cached
       }
+    }
+    if p.format.outer == .tlv {
+      let value = ServiceInformationSnapshot(
+        stamp: p.stamp, state: .unsupported, programState: .unsupported)
+      cached = value
+      return value
     }
     guard let si = p.si else {
       return .init(stamp: p.stamp, state: .limited, programState: .limited)
@@ -147,7 +174,8 @@ actor InformationExecutor {
     if let cachedTracks { return cachedTracks }
     let empty = TrackInformationSnapshot(
       observation: result.observation, revision: 0, tracks: [], audioSelection: .initial,
-      videoSelection: .initialVideo, state: .unobserved)
+      videoSelection: .initialVideo,
+      state: result.unsupported.intersection(.media).isEmpty ? .unobserved : .unsupported)
     guard let handle = result.handle, let view = kirino_analysis_result_view(handle)?.pointee,
       let media = view.media, let v = kirino_media_catalog_view(media)?.pointee
     else { return empty }

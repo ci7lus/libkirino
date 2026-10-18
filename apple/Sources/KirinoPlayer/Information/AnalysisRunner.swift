@@ -115,6 +115,7 @@ public final class AnalysisResult: @unchecked Sendable {
   public let retainedBytes: Int
   public let elapsed: Duration
   public let serviceCount, eventCount, trackCount: Int
+  public let broadcastTime: PlaybackTime?
   init(
     adopting handle: OpaquePointer?, request: AnalysisInformation,
     termination: AnalysisTermination? = nil, elapsed: Duration
@@ -139,15 +140,31 @@ public final class AnalysisResult: @unchecked Sendable {
     retainedBytes = state.retained_bytes
     self.elapsed = elapsed
     let si = view?.si.flatMap { kirino_si_snapshot_view($0)?.pointee }
+    broadcastTime = si.flatMap {
+      $0.broadcast_time.valid ? PlaybackTime($0.broadcast_time) : nil
+    }
     serviceCount = si?.service_count ?? 0
     eventCount = si?.event_count ?? 0
     trackCount = view?.media.flatMap { kirino_media_catalog_view($0)?.pointee.track_count } ?? 0
   }
   private let informationExecutor = InformationExecutor()
+  public func clockInformation() async -> ClockInformationSnapshot {
+    await informationExecutor.clock(self)
+  }
   public func trackInformation() async -> TrackInformationSnapshot {
     await informationExecutor.tracks(self)
   }
   public func serviceInformation() async -> ServiceInformationSnapshot {
+    let summary =
+      handle.flatMap { kirino_analysis_result_view($0)?.pointee.state.acquisition }
+      ?? KirinoAcquisitionSummary()
+    if !unsupported.intersection([.services, .events, .pat, .pmt, .broadcastTime]).isEmpty {
+      return .init(
+        stamp: InformationStamp(summary), state: .unsupported, programState: .unsupported)
+    }
+    if !omitted.intersection([.services, .events, .pat, .pmt, .broadcastTime]).isEmpty {
+      return .init(stamp: InformationStamp(summary), state: .limited, programState: .limited)
+    }
     guard let si = handle.flatMap({ kirino_analysis_result_view($0)?.pointee.si }) else {
       return .init()
     }

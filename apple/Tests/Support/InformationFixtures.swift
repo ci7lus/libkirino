@@ -82,6 +82,33 @@ struct InformationFixture {
           0x4e, 100, [0, 42, 0, 7, 1, 0x4e], version: version, number: 1, last: 1))
     }
   }
+  mutating func timing() {
+    func pcr(_ value: UInt64) -> [UInt8] {
+      var b: [UInt8] = [
+        0x47, 1, 1, 0x20 | ((continuity[0x101] ?? 0) & 15), 183, 0x10,
+        UInt8(truncatingIfNeeded: value >> 25), UInt8(truncatingIfNeeded: value >> 17),
+        UInt8(truncatingIfNeeded: value >> 9), UInt8(truncatingIfNeeded: value >> 1),
+        UInt8(truncatingIfNeeded: (value & 1) << 7) | 0x7e, 0,
+      ]
+      b += Array(repeating: 255, count: 188 - b.count)
+      return b
+    }
+    data.append(contentsOf: pcr(900000))
+    let pts: UInt64 = 904500
+    let cc = continuity[0x101, default: 0]
+    continuity[0x101] = cc &+ 1
+    var pes: [UInt8] = [
+      0x47, 0x41, 1, 0x10 | (cc & 15), 0, 0, 1, 0xe0, 0, 9, 0x80, 0x80, 5,
+      0x21 | UInt8(truncatingIfNeeded: (pts >> 29) & 14),
+      UInt8(truncatingIfNeeded: pts >> 22), UInt8(truncatingIfNeeded: (pts >> 14) & 0xfe) | 1,
+      UInt8(truncatingIfNeeded: pts >> 7), UInt8(truncatingIfNeeded: (pts << 1) & 0xfe) | 1,
+      0xaa,
+    ]
+    pes += Array(repeating: 255, count: 188 - pes.count)
+    data.append(contentsOf: pes)
+    add(0x14, [0x70, 0x70, 5, 0x9e, 0x8b, 9, 0, 1])
+    data.append(contentsOf: pcr(909000))
+  }
   mutating func feed(_ a: OpaquePointer, offset: UInt64) -> KirinoStatus {
     data.withUnsafeBytes {
       kirino_analysis_feed(a, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, offset)

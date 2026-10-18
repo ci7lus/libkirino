@@ -323,7 +323,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         let changed =
           !attemptedSI
           || q.observation.acquisition_epoch != lastSummary.observation.acquisition_epoch
-          || q.content_revision != lastSummary.content_revision
+          || q.typed_content_revision != lastSummary.typed_content_revision
           || q.state_revision != lastSummary.state_revision
           || q.program_history_revision != lastSummary.program_history_revision
         guard force || changed || lastInformation.duration(to: .now) >= .milliseconds(100)

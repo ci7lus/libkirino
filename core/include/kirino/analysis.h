@@ -41,6 +41,8 @@ typedef struct {
 typedef struct {
   KirinoObservationID observation;
   uint64_t content_revision, state_revision, clock_mapping_revision, program_history_revision;
+  uint64_t typed_content_revision; /* Services/components/events; excludes
+                                      time-table ticks. */
   KirinoAcquisitionItem pat, pmt, services, events, clock, clock_mapping;
   bool finished;
   KirinoStatus terminal_status;

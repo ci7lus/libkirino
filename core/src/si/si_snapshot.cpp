@@ -457,6 +457,7 @@ void KirinoAnalysis::changed(bool content) {
   if (content) {
     ++summary.content_revision;
     ++collection_revision;
+    summary.typed_content_revision = collection_revision;
     content_cache.reset();
   }
   refresh_state();

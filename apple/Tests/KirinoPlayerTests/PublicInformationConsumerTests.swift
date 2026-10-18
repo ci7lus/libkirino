@@ -34,6 +34,17 @@ final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(input.format?.outer, .tlv)
     XCTAssertEqual(input.format?.state, .identified)
     XCTAssertEqual(input.capabilities?.timeSeek, .unsupported)
+    let services = await session.serviceInformation()
+    let tracks = await session.trackInformation()
+    XCTAssertEqual(services.state, .unsupported)
+    XCTAssertEqual(tracks.state, .unsupported)
+    let independent = try await AnalysisRunner.run(
+      source: .file(file), request: .init(information: [.services, .tracks]))
+    let independentSI = await independent.serviceInformation()
+    let independentTracks = await independent.trackInformation()
+    XCTAssertEqual(independentSI.state, .unsupported)
+    XCTAssertEqual(independentSI.stamp.observation, independent.observation)
+    XCTAssertEqual(independentTracks.state, .unsupported)
     await session.stop()
   }
 

@@ -116,6 +116,31 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     XCTAssertTrue(absent.programs.isEmpty)
     inputAssertEqual(first.programs.count, 1)
   }
+  func testBroadcastClockTicksDoNotReconvertUnchangedServiceContent() async throws {
+    let a = try analysis()
+    defer { kirino_analysis_destroy(a) }
+    var initial = InformationFixture()
+    initial.headers()
+    initial.events()
+    inputAssertEqual(initial.feed(a, offset: 0), KIRINO_OK)
+    var offset = UInt64(initial.data.count)
+    var continuity = initial.continuity
+    let executor = InformationExecutor()
+    _ = await executor.services(try publication(a))
+    var previous: ServiceInformationSnapshot?
+    for second in [UInt8(1), 2] {
+      var tick = InformationFixture()
+      tick.continuity = continuity
+      tick.add(0x14, [0x70, 0x70, 5, 0x9e, 0x8b, 9, 0, second])
+      inputAssertEqual(tick.feed(a, offset: offset), KIRINO_OK)
+      offset += UInt64(tick.data.count)
+      continuity = tick.continuity
+      let value = await executor.services(try publication(a))
+      inputAssertEqual(await executor.conversions, 1)
+      if let previous { XCTAssertTrue(value === previous) }
+      previous = value
+    }
+  }
   func testSlowSubscriberCoalescesAllRevisionsAndHasFiniteSlots() async throws {
     let hub = InformationUpdates()
     let stream = hub.stream()
@@ -236,6 +261,31 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(value.programs.first?.shortEvents.map(\.language), ["eng", "jpn"])
   }
 
+  func testIndependentClockRequestExposesOwnedIntervalsAnchorsAndPoints() async throws {
+    var f = InformationFixture()
+    f.headers()
+    f.events()
+    f.timing()
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(
+      UUID().uuidString + ".ts")
+    try f.data.write(to: file)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let result = try await AnalysisRunner.run(
+      source: .file(file), request: .init(information: [.clockMapping, .broadcastTime]))
+    inputAssertEqual(result.termination, .satisfied)
+    let clock = await result.clockInformation()
+    let again = await result.clockInformation()
+    XCTAssertTrue(clock === again)
+    inputAssertEqual(clock.state, .available)
+    inputAssertEqual(clock.observation, result.observation)
+    inputAssertEqual(clock.points.count, 1)
+    inputAssertEqual(clock.intervals.count, 1)
+    inputAssertEqual(clock.anchors.count, 1)
+    inputAssertEqual(clock.points.first?.state, .known)
+    inputAssertEqual(result.broadcastTime?.value, 1)
+    XCTAssertTrue(clock.originObserved)
+    XCTAssertNil(clock.recordingStartUTCLower)
+  }
   @OutputActor func testAudioReceiptUsesCoveredRendererPositionAndRejectsUncoveredClock()
     async throws
   {
@@ -262,6 +312,59 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     backend.currentTime = CMTime(value: 150, timescale: 1000)
     let uncovered = await session.presentationInformation()
     XCTAssertNil(uncovered.identity)
+    await session.stop()
+  }
+  @OutputActor func testNativeInformationPublishesUpdatesWithoutGetterPolling() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let worker = FakeMediaWorker(kinds: [.audio])
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { worker })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/unused.ts")))
+    let updates = session.informationUpdates()
+    let observed = Task {
+      for await u in updates { if u.revisions.serviceContent == 100 { return true } }
+      return false
+    }
+    var q = KirinoAcquisitionSummary()
+    q.observation = KirinoObservationID(
+      source: KirinoSourceID(value: catalog.sourceID.value),
+      acquisition_epoch: catalog.observation.acquisitionEpoch)
+    q.typed_content_revision = 100
+    let generation = await session.generation
+    worker.information?.publish(
+      NativeInformationPublication(
+        generation: generation, summary: q, format: InputFormatInformation(.init()),
+        time: RecordingTimeInformation(.init()), si: nil, clock: nil))
+    try await Task.sleep(for: .milliseconds(200))
+    observed.cancel()
+    inputAssertTrue(await observed.value)
+    await session.stop()
+  }
+  @OutputActor func testTrackRevisionIncludesAppliedAvailabilityAtUnchangedRequestRevision()
+    async throws
+  {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let worker = FakeMediaWorker(kinds: [.audio])
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { worker })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/unused.ts")))
+    let before = await session.trackInformation()
+    let generation = await session.generation
+    _ = await session.receive(
+      .audioSelection(
+        TrackSelectionResult(
+          sourceID: catalog.sourceID,
+          requestRevision: before.audioSelection.requestedRevision,
+          appliedRevision: before.audioSelection.appliedRevision, outputRevision: 2,
+          appliedTrack: nil, availability: .unavailable, reason: .alignmentLimit),
+        generation: generation))
+    let after = await session.trackInformation()
+    XCTAssertGreaterThan(after.revision, before.revision)
+    inputAssertEqual(after.audioSelection.availability, .unavailable)
+    inputAssertEqual(
+      after.audioSelection.requestedRevision, before.audioSelection.requestedRevision)
     await session.stop()
   }
   @OutputActor func testOldGenerationAndSourceCannotBecomeCurrentAtEqualRevisions() async throws {

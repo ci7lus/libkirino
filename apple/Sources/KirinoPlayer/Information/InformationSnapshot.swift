@@ -22,10 +22,10 @@ public enum InformationState: Sendable, Equatable {
 public struct InformationStamp: Sendable, Equatable {
   public let observation: AcquisitionIdentity?
   public let contentRevision, stateRevision: UInt64
-  init(_ s: KirinoAcquisitionSummary = .init()) {
+  init(_ s: KirinoAcquisitionSummary = .init(), contentRevision: UInt64? = nil) {
     observation =
       s.observation.acquisition_epoch == 0 ? nil : AcquisitionIdentity(s.observation)
-    contentRevision = s.content_revision
+    self.contentRevision = contentRevision ?? s.content_revision
     stateRevision = s.state_revision
   }
 }

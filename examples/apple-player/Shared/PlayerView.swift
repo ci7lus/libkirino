@@ -18,44 +18,69 @@ import SwiftUI
   var receivedSummary = ""
   var shownSummary = ""
   var receivedRevision: InformationStamp?
-  private func refreshInformation(_ session: PlaybackSession) async {
-    let input = await session.inputInformation()
-    let duration =
-      input.recordingTime?.duration.map {
-        String(format: "%.3f s", Double($0.value) / Double($0.timescale))
-      } ?? "unknown"
-    let range =
-      input.capabilities?.knownTimeRange.map {
-        String(
-          format: "%.3f–%.3f s", Double($0.start.value) / Double($0.start.timescale),
-          Double($0.end.value) / Double($0.end.timescale))
-      } ?? "unknown"
-    inputSummary =
-      "Input: \(String(describing:input.format?.outer)) / \(String(describing:input.format?.inner)); bytes \(input.capabilities?.byteLength.map(String.init) ?? "unknown"); duration \(duration) (\(String(describing:input.recordingTime?.confidence))); seek \(String(describing:input.capabilities?.timeSeek)), range \(range)"
-    let tracks = await session.trackInformation()
-    selectionSummary =
-      "Audio: \(tracks.audioSelection.requested) → \(String(describing:tracks.audioSelection.appliedTrack?.value)) (\(tracks.audioSelection.availability)); video: \(tracks.videoSelection.requested) → \(String(describing:tracks.videoSelection.appliedTrack?.value)) (\(tracks.videoSelection.availability))"
-    let received = await session.serviceInformation()
-    if received.stamp != receivedRevision {
-      receivedRevision = received.stamp
-      receivedSummary =
-        "Received: "
-        + received.programs.flatMap {
-          $0.shortEvents.map { "\($0.language): \($0.name.utf8)" }
-        }.joined(separator: " / ")
+  private var receivedState: InformationState?
+  private var informationUpdate: InformationUpdate?
+  private func refreshInformation(_ session: PlaybackSession, update: InformationUpdate) async {
+    let previous = informationUpdate
+    let scopeChanged = previous == nil || previous?.observation != update.observation
+    if scopeChanged || previous?.revisions.input != update.revisions.input
+      || previous?.revisions.clock != update.revisions.clock
+    {
+      let input = await session.inputInformation()
+      let duration =
+        input.recordingTime?.duration.map {
+          String(format: "%.3f s", Double($0.value) / Double($0.timescale))
+        } ?? "unknown"
+      let range =
+        input.capabilities?.knownTimeRange.map {
+          String(
+            format: "%.3f–%.3f s", Double($0.start.value) / Double($0.start.timescale),
+            Double($0.end.value) / Double($0.end.timescale))
+        } ?? "unknown"
+      inputSummary =
+        "Input: \(String(describing:input.format?.outer)) / \(String(describing:input.format?.inner)); bytes \(input.capabilities?.byteLength.map(String.init) ?? "unknown"); duration \(duration) (\(String(describing:input.recordingTime?.confidence))); seek \(String(describing:input.capabilities?.timeSeek)), range \(range)"
     }
-    let shown = await session.presentedProgramInformation()
-    shownSummary =
-      "Displayed (\(shown.state)): "
-      + (shown.present?.shortEvents.map { "\($0.language): \($0.name.utf8)" }.joined(
-        separator: " / ") ?? "unknown")
+    if scopeChanged || previous?.revisions.tracks != update.revisions.tracks {
+      let tracks = await session.trackInformation()
+      selectionSummary =
+        "Audio: \(tracks.audioSelection.requested) → \(String(describing:tracks.audioSelection.appliedTrack?.value)) (\(tracks.audioSelection.availability)); video: \(tracks.videoSelection.requested) → \(String(describing:tracks.videoSelection.appliedTrack?.value)) (\(tracks.videoSelection.availability))"
+    }
+    if scopeChanged || previous?.revisions.serviceContent != update.revisions.serviceContent
+      || previous?.revisions.serviceState != update.revisions.serviceState
+      || receivedState == .limited
+    {
+      let received = await session.serviceInformation()
+      if received.stamp != receivedRevision || received.state != receivedState {
+        receivedRevision = received.stamp
+        receivedState = received.state
+        receivedSummary =
+          "Received: "
+          + received.programs.flatMap {
+            $0.shortEvents.map { "\($0.language): \($0.name.utf8)" }
+          }.joined(separator: " / ")
+      }
+    }
+    if scopeChanged || previous?.revisions.presentation != update.revisions.presentation
+      || previous?.revisions.clock != update.revisions.clock
+      || previous?.revisions.program != update.revisions.program
+      || previous?.revisions.tracks != update.revisions.tracks
+    {
+      let shown = await session.presentedProgramInformation()
+      shownSummary =
+        "Displayed (\(shown.state)): "
+        + (shown.present?.shortEvents.map { "\($0.language): \($0.name.utf8)" }.joined(
+          separator: " / ") ?? "unknown")
+    }
+    informationUpdate = update
   }
 
   func start() async {
     let session = await PlaybackSession()
     self.session = session
     let information = Task {
-      for await _ in session.informationUpdates() { await refreshInformation(session) }
+      for await update in session.informationUpdates() {
+        await refreshInformation(session, update: update)
+      }
     }
     defer { information.cancel() }
     for await event in await session.events() {

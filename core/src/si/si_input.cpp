@@ -249,6 +249,7 @@ void KirinoAnalysis::reset_epoch(uint64_t offset, KirinoObservationID next) {
   ++roster_revision;
   summary = {};
   summary.observation = next;
+  summary.typed_content_revision = collection_revision;
   if (config.observe_clock && !programs_only && !clocks)
     summary.clock_mapping = {KIRINO_ACQUISITION_STALE, KIRINO_ACQUISITION_REASON_LIMIT};
   kirino::timing::clock_attempt(*this, [&](auto &clock) { clock.reset(offset); });

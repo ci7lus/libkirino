@@ -221,8 +221,12 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     try await session.play()
     let nextGeneration = await session.generation
     let b = try Self.frame(generation: nextGeneration, value: 180)
-    try await Task.sleep(for: .milliseconds(10))
-    _ = await session.receive(.media(b, generation: nextGeneration))
+    let supplied = await OutputActor.run { output.backend as! FakeOutput }
+    let beforeSupply = await supplied.videoPTS.count
+    await waitUntil {
+      _ = await session.receive(.media(b, generation: nextGeneration))
+      return await supplied.videoPTS.count > beforeSupply
+    }
     let queued = await session.observation()
     XCTAssertTrue(queued.presentationFrozen, "enqueue was mistaken for real presentation")
     let beforeRecovery = await session.epoch

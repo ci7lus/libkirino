@@ -98,6 +98,8 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
   private let notifications = NotificationTokens()
   private var audioObservation: NSKeyValueObservation?
   private var videoObservation: NSKeyValueObservation?
+  private var running = false
+  private var requestedMute = false
 
   init(video handle: VideoRendererHandle) {
     self.video = handle.renderer
@@ -105,6 +107,7 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     synchronizer.addRenderer(video)
     synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
     audio.audioTimePitchAlgorithm = .varispeed
+    audio.isMuted = true
     let center = NotificationCenter.default
     notifications.values.append(
       center.addObserver(
@@ -136,6 +139,8 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     }
   }
   func setRate(_ rate: Double, at time: CMTime) {
+    running = rate > 0
+    applyMute()
     if rate > 0 {
       let algorithm: AVAudioTimePitchAlgorithm = rate == 1 ? .varispeed : .spectral
       if audio.audioTimePitchAlgorithm != algorithm {
@@ -162,7 +167,12 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
   }
   func setVolume(_ volume: Float, muted: Bool) {
     audio.volume = volume
-    audio.isMuted = muted
+    requestedMute = muted
+    applyMute()
+  }
+  private func applyMute() {
+    let muted = requestedMute || !running
+    if audio.isMuted != muted { audio.isMuted = muted }
   }
   func flushVideo() async -> Bool {
     let gate = FlushCompletion()

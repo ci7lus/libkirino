@@ -80,6 +80,26 @@ import XCTest
         "pitch algorithm after setting rate to \(transition.rate)")
     }
   }
+  func testPausedRendererMutesOutputAndPreservesUserIntent() async {
+    let surface = await VideoSurface()
+    let driver = AppleRendererBackend(video: surface.renderer)
+    driver.setVolume(0.75, muted: false)
+    XCTAssertTrue(driver.audio.isMuted)
+    driver.setRate(1, at: .invalid)
+    XCTAssertFalse(driver.audio.isMuted)
+    driver.setRate(0, at: .invalid)
+    XCTAssertTrue(driver.audio.isMuted)
+    driver.setVolume(0.5, muted: false)
+    XCTAssertTrue(driver.audio.isMuted)
+    driver.setRate(1, at: .invalid)
+    XCTAssertFalse(driver.audio.isMuted)
+    XCTAssertEqual(driver.audio.volume, 0.5)
+    driver.setVolume(0.25, muted: true)
+    driver.setRate(0, at: .invalid)
+    driver.setRate(1, at: .invalid)
+    XCTAssertTrue(driver.audio.isMuted)
+    XCTAssertEqual(driver.audio.volume, 0.25)
+  }
   func testRealAppleClockPausesAndReanchors() async throws {
     let surface = await VideoSurface()
     let driver = AppleRendererBackend(video: surface.renderer)

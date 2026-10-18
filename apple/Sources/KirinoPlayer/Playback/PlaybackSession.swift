@@ -225,7 +225,7 @@ public actor PlaybackSession {
     intent.update(muted: value)
     await applyVolume()
   }
-  public func selectAudio(trackID: Int32, dualMono: DualMonoSelection) async throws {
+  public func selectAudio(trackID: PlaybackTrackID, dualMono: DualMonoSelection) async throws {
     guard let catalog, let run else { throw PlaybackFailure.invalidState }
     guard catalog.tracks.contains(where: { $0.id == trackID && $0.kind == .audio }) else {
       throw PlaybackFailure.invalidValue
@@ -312,9 +312,12 @@ public actor PlaybackSession {
     peakPendingBytes = 0
   }
 
-  public func prepare(_ source: PlaybackSource, serviceID: UInt16? = nil) async throws
+  public func prepare(_ source: PlaybackSource, service: PlaybackServiceSelector = .automatic)
+    async throws
     -> PlaybackCatalog
   {
+    let serviceID = service.tsServiceID
+    if serviceID == 0 { throw PlaybackFailure.invalidValue }
     let prepared = try PreparedSource(
       source, serviceID: serviceID, capacity: limits.inputBufferBytes)
     liveReconnect?.task.cancel()
@@ -671,8 +674,7 @@ public actor PlaybackSession {
       guard let catalog, catalog.sourceID == capabilities.sourceID,
         capabilities.revision > catalog.capabilities.revision
       else { return true }
-      self.catalog = PlaybackCatalog(
-        serviceID: catalog.serviceID, tracks: catalog.tracks, capabilities: capabilities)
+      self.catalog = catalog.updating(capabilities: capabilities)
       continuation.yield(.capabilities(capabilities))
     case .captions(let timeline, _):
       captions = timeline

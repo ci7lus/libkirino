@@ -39,7 +39,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     OwnedMedia(
       sample: try SyntheticSamples.video(at: CMTime(value: seconds, timescale: 1)),
       kind: .video,
-      trackID: 100, nativeEpoch: 1, formatID: 1, bytes: 12288)
+      trackID: .fixture(100), nativeEpoch: 1, formatID: 1, bytes: 12288)
   }
 
   func testLatestSeekWins() async throws {
@@ -286,7 +286,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
       output: output, limits: limits, workerFactory: { limitedWorker })
     _ = try await limited.prepare(.file(URL(fileURLWithPath: "/fixture")))
     let tooLarge = OwnedMedia(
-      sample: try SyntheticSamples.video(), kind: .video, trackID: 100, nativeEpoch: 0,
+      sample: try SyntheticSamples.video(), kind: .video, trackID: .fixture(100),
+      nativeEpoch: 0,
       formatID: 1,
       bytes: 16385)
     _ = await limited.receive(.media(tooLarge, generation: await limited.generation))
@@ -359,8 +360,9 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
     let catalog = try await session.prepare(
-      .file(root.appendingPathComponent(".local/fixtures/p4-services.ts")), serviceID: 2)
-    inputAssertEqual(catalog.serviceID, 2)
+      .file(root.appendingPathComponent(".local/fixtures/p4-services.ts")),
+      service: .ts(serviceID: 2))
+    inputAssertEqual(catalog.tsServiceID, 2)
     inputAssertEqual(catalog.tracks.map(\.kind), [.audio])
     try await session.play()
     let ended = expectation(description: "selected audio-only program drains")

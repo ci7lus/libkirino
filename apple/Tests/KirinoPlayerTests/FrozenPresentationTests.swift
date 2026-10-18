@@ -407,7 +407,7 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
         formatDescription: description!, sampleTiming: &timing, sampleBufferOut: &sample),
       noErr)
     return OwnedMedia(
-      sample: try XCTUnwrap(sample), kind: .video, trackID: 11,
+      sample: try XCTUnwrap(sample), kind: .video, trackID: .fixture(11),
       nativeEpoch: view.epoch, formatID: 1, bytes: CVPixelBufferGetDataSize(image))
   }
 
@@ -479,7 +479,7 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
         formatDescription: description!, sampleTiming: &timing, sampleBufferOut: &sample),
       noErr)
     return OwnedMedia(
-      sample: try XCTUnwrap(sample), kind: .video, trackID: 11,
+      sample: try XCTUnwrap(sample), kind: .video, trackID: .fixture(11),
       nativeEpoch: 9, formatID: 1, bytes: CVPixelBufferGetDataSize(image))
   }
 

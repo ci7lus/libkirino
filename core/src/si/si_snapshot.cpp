@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "catalog/catalog_internal.hpp"
+#include "input/input_internal.hpp"
 #include "si_internal.hpp"
 #include <algorithm>
 #include <chrono>
@@ -41,12 +43,14 @@ bool equal(KirinoAcquisitionItem a, KirinoAcquisitionItem b) {
   return a.state == b.state && a.reasons == b.reasons;
 }
 
-std::shared_ptr<Content> build_content(const KirinoAnalysis &a) {
+std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_only = false) {
   using namespace kirino;
   count_work(Work::collection_build);
   auto out = std::make_shared<Content>();
   for (const auto &[key, t] : a.tables) {
     if (key.id == 0x70 || key.id == 0x73)
+      continue;
+    if (programs_only && key.id != 0 && key.id != 2 && key.id != 0x42)
       continue;
     for (const auto &[n, s] : t.published) {
       (void)n;
@@ -66,7 +70,7 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a) {
       }
   }
   for (const auto &[key, t] : a.tables)
-    if (key.id == 0x4e || key.id == 0x4f)
+    if (!programs_only && (key.id == 0x4e || key.id == 0x4f))
       for (const auto &[n, s] : t.published) {
         const auto &parsed = std::get<si::EitSnapshot>(s.data->parsed);
         for (const auto &event : parsed.events) {
@@ -107,6 +111,8 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a) {
     KirinoSIServiceView service{};
     service.transport_stream_id = tsid;
     service.service_id = sid;
+    service.pmt_pid = pmt_pid;
+    service.id = a.identity->catalog->service(a.roster_owner, {tsid, sid});
     service.state = KIRINO_SI_PARTIAL;
     for (const auto &[key, t] : a.tables)
       if (key.id == 0x42 && key.extension == tsid)
@@ -126,11 +132,41 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a) {
     for (const auto &[key, t] : a.tables)
       if (key.id == 2 && key.pid == pmt_pid && key.extension == sid)
         for (const auto &[n, s] : t.published) {
+          service.pmt_version = t.published_version;
           (void)n;
           const auto &pmt = std::get<broadcast::ProgramMapSection>(s.data->parsed);
-          for (const auto &c : pmt.components)
-            components.push_back({c.elementary_pid, c.stream_type, c.component_id.has_value(),
-                                  c.component_id.value_or(0)});
+          for (const auto &c : pmt.components) {
+            KirinoSIComponentView component{};
+            component.pid = c.elementary_pid;
+            component.stream_type = c.stream_type;
+            component.has_component_tag = c.component_id.has_value();
+            component.component_tag = c.component_id.value_or(0);
+            const auto proof = a.identity->catalog->track(
+                a.roster_owner, {{tsid, sid}, c.elementary_pid, c.stream_type});
+            component.id = proof.id;
+            component.observed_offset = proof.offset;
+            component.languages = c.languages.data();
+            component.language_count = c.languages.size();
+            component.has_main_component = c.main_component.has_value();
+            component.main_component = c.main_component.value_or(false);
+            switch (c.audio_component_type.value_or(0)) {
+            case 1:
+              component.declared_audio_layout = KIRINO_AUDIO_MONO;
+              break;
+            case 2:
+              component.declared_audio_layout = KIRINO_AUDIO_DUAL_MONO;
+              break;
+            case 3:
+              component.declared_audio_layout = KIRINO_AUDIO_STEREO;
+              break;
+            case 9:
+              component.declared_audio_layout = KIRINO_AUDIO_SURROUND_5_1;
+              break;
+            default:
+              break;
+            }
+            components.push_back(component);
+          }
         }
     service.components = components.data();
     service.component_count = components.size();
@@ -239,18 +275,47 @@ void KirinoAnalysis::changed(bool content) {
   refresh_state();
 }
 
-KirinoSISnapshot *KirinoAnalysis::snapshot(uint32_t flags) {
-  auto out = std::make_unique<KirinoSISnapshot>();
-  out->reservation =
-      std::make_unique<Reservation>(budget, Usage{0, 0, sizeof(KirinoSISnapshot) + 64, 1});
+std::shared_ptr<const Content> KirinoAnalysis::published_content() {
   if (!content_cache || content_cache_revision != collection_revision) {
     content_cache = build_content(*this);
     content_cache_revision = collection_revision;
   }
+  return content_cache;
+}
+
+std::shared_ptr<const Content> KirinoAnalysis::program_content() {
+  if (!program_cache || program_cache_revision != media_content_revision) {
+    program_cache = build_content(*this, true);
+    program_cache_revision = media_content_revision;
+  }
+  return program_cache;
+}
+
+void KirinoAnalysis::remember_programs(uint64_t offset, uint16_t first_service) {
+  if (!program_history_enabled)
+    return;
+  while (program_history.size() >= 32)
+    program_history.pop_front();
+  kirino::analysis::ProgramPublication publication{program_content(), summary.observation, offset};
+  program_history.push_back(publication);
+  if (preparing_programs && first_service && !initial_programs.contains(first_service))
+    initial_programs.emplace(first_service, std::move(publication));
+}
+
+void KirinoAnalysis::enable_program_history() {
+  program_history_enabled = preparing_programs = true;
+  if (current_pat)
+    remember_programs(next_offset);
+}
+
+KirinoSISnapshot *KirinoAnalysis::snapshot(uint32_t flags) {
+  auto out = std::make_unique<KirinoSISnapshot>();
+  out->reservation =
+      std::make_unique<Reservation>(budget, Usage{0, 0, sizeof(KirinoSISnapshot) + 64, 1});
+  out->content = published_content();
   auto &roster = flags & KIRINO_SNAPSHOT_RAW ? raw_roster_cache : typed_roster_cache;
   if (!roster)
     roster = build_roster(*this, flags & KIRINO_SNAPSHOT_RAW);
-  out->content = content_cache;
   out->roster = roster;
   auto &v = out->view;
   v.services = out->content->services.data();

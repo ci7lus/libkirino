@@ -34,6 +34,16 @@ typedef struct {
 
 typedef struct {
   KirinoSourceID source;
+  uint64_t value;
+} KirinoServiceID;
+
+typedef struct {
+  KirinoSourceID source;
+  uint64_t value;
+} KirinoTrackID;
+
+typedef struct {
+  KirinoSourceID source;
   uint64_t acquisition_epoch;
 } KirinoObservationID;
 

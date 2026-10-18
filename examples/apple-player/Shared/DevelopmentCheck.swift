@@ -17,12 +17,14 @@ enum DevelopmentCheck {
     Task { @MainActor in
       do {
         let session = await PlaybackSession()
-        let catalog = try await session.prepare(.file(fixture), serviceID: nil)
+        let catalog = try await session.prepare(.file(fixture))
         await session.stop()
-        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "av_version_info") else {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "av_version_info")
+        else {
           exit(2)
         }
-        let version = unsafeBitCast(symbol, to: (@convention(c) () -> UnsafePointer<CChar>).self)
+        let version = unsafeBitCast(
+          symbol, to: (@convention(c) () -> UnsafePointer<CChar>).self)
         let frameworks = Bundle.main.privateFrameworksURL!.path
         for index in 0..<_dyld_image_count() {
           guard let name = _dyld_get_image_name(index) else { continue }
@@ -31,7 +33,8 @@ enum DevelopmentCheck {
             print("consumer embedded=\(URL(fileURLWithPath: path).lastPathComponent)")
           }
         }
-        print("consumer tracks=\(catalog.tracks.count) ffmpeg=\(String(cString: version()))")
+        print(
+          "consumer tracks=\(catalog.tracks.count) ffmpeg=\(String(cString: version()))")
         fflush(stdout)
         exit(catalog.tracks.isEmpty ? 3 : 0)
       } catch {

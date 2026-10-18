@@ -495,6 +495,7 @@ struct ParseResult final {
 parse_eit(std::span<const std::byte> section, ParseCaps caps = {},
           EitProfile profile = EitProfile::structural,
           EitDistributionScope distribution_scope = EitDistributionScope::unknown) noexcept;
+[[nodiscard]] bool parse_audio_component(std::span<const std::byte>, Descriptor &) noexcept;
 
 struct SdtParseResult final {
   ParseStatus status = ParseStatus::malformed;

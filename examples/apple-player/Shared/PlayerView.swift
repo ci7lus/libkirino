@@ -33,7 +33,7 @@ import SwiftUI
       } else {
         source = .file(URL(fileURLWithPath: input))
       }
-      catalog = try await session.prepare(source, serviceID: nil)
+      catalog = try await session.prepare(source)
       try await session.play()
     } catch { status = String(describing: error) }
   }
@@ -47,7 +47,8 @@ struct PlayerView: View {
         .textFieldStyle(.roundedBorder)
       Toggle("HTTP live", isOn: $model.live)
       if let session = model.session {
-        VideoSurface(session: session).aspectRatio(16 / 9, contentMode: .fit).background(.black)
+        VideoSurface(session: session).aspectRatio(16 / 9, contentMode: .fit).background(
+          .black)
       }
       Text(model.status)
       HStack {
@@ -58,7 +59,9 @@ struct PlayerView: View {
       }
       HStack {
         Toggle("Mute", isOn: $model.muted)
-          .onChange(of: model.muted) { _, value in Task { await model.session?.setMuted(value) } }
+          .onChange(of: model.muted) { _, value in
+            Task { await model.session?.setMuted(value) }
+          }
         Toggle("Captions", isOn: $model.captions)
           .onChange(of: model.captions) { _, value in
             Task { await model.session?.setCaptionsVisible(value) }
@@ -69,7 +72,9 @@ struct PlayerView: View {
           }
       }
       Picker("Rate (recording)", selection: $model.rate) {
-        ForEach([0.5, 1.0, 1.5, 2.0], id: \.self) { Text("\($0, specifier: "%.1f")×").tag($0) }
+        ForEach([0.5, 1.0, 1.5, 2.0], id: \.self) {
+          Text("\($0, specifier: "%.1f")×").tag($0)
+        }
       }.disabled(model.live).onChange(of: model.rate) { _, value in
         Task { try? await model.session?.setRate(value) }
       }

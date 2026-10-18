@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+
+public struct PlaybackServiceID: Sendable, Hashable, Codable {
+  public let sourceID: PlaybackSourceID
+  public let value: UInt64
+  init(_ value: KirinoServiceID) {
+    sourceID = PlaybackSourceID(value: value.source.value)
+    self.value = value.value
+  }
+  init(sourceID: PlaybackSourceID, value: UInt64) {
+    self.sourceID = sourceID
+    self.value = value
+  }
+}
+public struct PlaybackTrackID: Sendable, Hashable, Codable {
+  public let sourceID: PlaybackSourceID
+  public let value: UInt64
+  init(_ value: KirinoTrackID) {
+    sourceID = PlaybackSourceID(value: value.source.value)
+    self.value = value.value
+  }
+  init(sourceID: PlaybackSourceID, value: UInt64) {
+    self.sourceID = sourceID
+    self.value = value
+  }
+  var native: KirinoTrackID {
+    KirinoTrackID(source: KirinoSourceID(value: sourceID.value), value: value)
+  }
+}
+public enum PlaybackServiceSelector: Sendable, Equatable {
+  case automatic
+  case ts(serviceID: UInt16)
+  var tsServiceID: UInt16? {
+    if case .ts(let value) = self { return value }
+    return nil
+  }
+}
+public enum MetadataEvidence: Sendable, Equatable {
+  case unknown, declared, header, backend, decoded
+  init(_ value: KirinoMetadataEvidence) {
+    switch value {
+    case KIRINO_EVIDENCE_DECLARED: self = .declared
+    case KIRINO_EVIDENCE_HEADER: self = .header
+    case KIRINO_EVIDENCE_BACKEND: self = .backend
+    case KIRINO_EVIDENCE_DECODED: self = .decoded
+    default: self = .unknown
+    }
+  }
+}
+public struct TrackCapability: Sendable, Equatable {
+  public enum State: Sendable, Equatable { case unknown, pending, available, unsupported }
+  public struct Reasons: OptionSet, Sendable, Equatable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+    public static let unknownCodec = Reasons(rawValue: 1)
+    public static let backend = Reasons(rawValue: 2)
+    public static let header = Reasons(rawValue: 4)
+    public static let output = Reasons(rawValue: 8)
+    public static let format = Reasons(rawValue: 16)
+  }
+  public let state: State
+  public let reasons: Reasons
+  init(_ value: KirinoCapability = KirinoCapability()) {
+    switch value.state {
+    case KIRINO_CAPABILITY_PENDING: state = .pending
+    case KIRINO_CAPABILITY_AVAILABLE: state = .available
+    case KIRINO_CAPABILITY_UNSUPPORTED: state = .unsupported
+    default: state = .unknown
+    }
+    reasons = Reasons(rawValue: value.reasons)
+  }
+}
+public struct TrackLanguage: Sendable, Equatable {
+  public let rawCode: [UInt8]
+  public let code: String?
+  public let secondary: Bool
+  public let audioType: UInt8
+  init(_ value: KirinoLanguageView) {
+    rawCode = [
+      UInt8(bitPattern: value.code.0), UInt8(bitPattern: value.code.1),
+      UInt8(bitPattern: value.code.2),
+    ]
+    code =
+      rawCode.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) })
+      ? String(bytes: rawCode, encoding: .ascii) : nil
+    secondary = value.secondary
+    audioType = value.audio_type
+  }
+}
+public struct TrackAudioMetadata: Sendable, Equatable {
+  public enum Layout: Sendable, Equatable {
+    case unknown, mono, stereo, dualMono, surround51, other
+    init(_ value: KirinoAudioPresentationLayout) {
+      switch value {
+      case KIRINO_AUDIO_MONO: self = .mono
+      case KIRINO_AUDIO_STEREO: self = .stereo
+      case KIRINO_AUDIO_DUAL_MONO: self = .dualMono
+      case KIRINO_AUDIO_SURROUND_5_1: self = .surround51
+      case KIRINO_AUDIO_LAYOUT_OTHER: self = .other
+      default: self = .unknown
+      }
+    }
+  }
+  public let layout: Layout
+  public let declaredLayout: Layout
+  public let channels: UInt32?
+  public let sampleRate: UInt32?
+  public let channelMask: UInt64?
+  public let mainComponent: Bool?
+  public let evidence: MetadataEvidence
+  init(_ value: KirinoAudioMetadata) {
+    layout = Layout(value.layout)
+    declaredLayout = Layout(value.declared_layout)
+    channels = value.channels > 0 ? value.channels : nil
+    sampleRate = value.sample_rate > 0 ? value.sample_rate : nil
+    channelMask = value.channel_mask > 0 ? value.channel_mask : nil
+    mainComponent = value.has_main_component ? value.main_component : nil
+    evidence = MetadataEvidence(value.evidence)
+  }
+}
+public struct TrackVideoMetadata: Sendable, Equatable {
+  public let width: Int32?
+  public let height: Int32?
+  public let sarNumerator: Int32?
+  public let sarDenominator: Int32?
+  public let colorPrimaries: UInt16?
+  public let transferCharacteristics: UInt16?
+  public let matrixCoefficients: UInt16?
+  public let colorRange: UInt8?
+  public let dimensionsEvidence: MetadataEvidence
+  public let sarEvidence: MetadataEvidence
+  public let colorEvidence: MetadataEvidence
+  init(_ value: KirinoVideoMetadata) {
+    width = value.width > 0 ? value.width : nil
+    height = value.height > 0 ? value.height : nil
+    sarNumerator = value.sar_num > 0 ? value.sar_num : nil
+    sarDenominator = value.sar_den > 0 ? value.sar_den : nil
+    colorPrimaries = value.color_primaries > 0 ? value.color_primaries : nil
+    transferCharacteristics =
+      value.transfer_characteristics > 0 ? value.transfer_characteristics : nil
+    matrixCoefficients = value.matrix_coefficients > 0 ? value.matrix_coefficients : nil
+    colorRange = value.color_range > 0 ? value.color_range : nil
+    dimensionsEvidence = MetadataEvidence(value.dimensions_evidence)
+    sarEvidence = MetadataEvidence(value.sar_evidence)
+    colorEvidence = MetadataEvidence(value.color_evidence)
+  }
+}
+public struct TSTrackInformation: Sendable, Equatable {
+  public let originalNetworkID: UInt16?
+  public let transportStreamID: UInt16
+  public let serviceID: UInt16
+  public let pmtPID: UInt16
+  public let pid: UInt16
+  public let streamType: UInt8
+  init(_ value: KirinoTSTrackView) {
+    originalNetworkID = value.has_original_network_id ? value.original_network_id : nil
+    transportStreamID = value.transport_stream_id
+    serviceID = value.service_id
+    pmtPID = value.pmt_pid
+    pid = value.pid
+    streamType = value.stream_type
+  }
+}
+extension PlaybackTrack {
+  init(_ value: KirinoMediaTrackView) {
+    let kind: Kind
+    switch value.kind {
+    case KIRINO_MEDIA_VIDEO: kind = .video
+    case KIRINO_MEDIA_AUDIO: kind = .audio
+    case KIRINO_MEDIA_CAPTION: kind = .caption
+    default: kind = .unknown
+    }
+    let codec: Codec
+    switch value.codec {
+    case KIRINO_CODEC_MPEG2VIDEO: codec = .mpeg2
+    case KIRINO_CODEC_H264: codec = .h264
+    case KIRINO_CODEC_AAC: codec = .aac
+    case KIRINO_CODEC_ARIB_CAPTION: codec = .b24
+    default: codec = .unknown
+    }
+    self.init(
+      id: PlaybackTrackID(value.id), kind: kind, codec: codec,
+      observedOffset: value.observed_offset,
+      componentTag: value.has_component_tag ? value.component_tag : nil,
+      languages: UnsafeBufferPointer(start: value.languages, count: value.language_count).map(
+        TrackLanguage.init),
+      audio: kind == .audio ? TrackAudioMetadata(value.audio) : nil,
+      video: kind == .video ? TrackVideoMetadata(value.video) : nil,
+      demux: TrackCapability(value.demux), decode: TrackCapability(value.decode),
+      output: TrackCapability(value.output), selection: TrackCapability(value.selection),
+      ts: value.format == KIRINO_TRACK_FORMAT_TS ? TSTrackInformation(value.ts) : nil)
+  }
+}
+extension PlaybackCatalog {
+  init(native: OpaquePointer, capabilities: InputCapabilitySnapshot) {
+    let value = kirino_media_catalog_view(native)!.pointee
+    let tracks = UnsafeBufferPointer(start: value.tracks, count: value.track_count)
+      .filter {
+        $0.service.value == value.selected_service.value
+          && $0.service.source.value == value.source.value
+      }
+      .map(PlaybackTrack.init)
+    let service = UnsafeBufferPointer(start: value.services, count: value.service_count).first {
+      $0.selected
+    }
+    self.init(
+      serviceID: PlaybackServiceID(value.selected_service), tracks: tracks,
+      capabilities: capabilities,
+      tsServiceID: service?.service_id, revision: value.revision,
+      observation: AcquisitionIdentity(value.observation))
+  }
+}

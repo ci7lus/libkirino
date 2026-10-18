@@ -86,7 +86,7 @@ final class OutputIsolationTests: XCTestCase, @unchecked Sendable {
     _ = await session.receive(
       .media(
         OwnedMedia(
-          sample: try SyntheticSamples.audio(), kind: .audio, trackID: 100,
+          sample: try SyntheticSamples.audio(), kind: .audio, trackID: .fixture(100),
           nativeEpoch: 0, formatID: 1, bytes: 19200), generation: generation))
     try await session.play()
 
@@ -109,7 +109,8 @@ final class OutputIsolationTests: XCTestCase, @unchecked Sendable {
     probe.releaseMainActor.signal()
     await mainWork.value
     let controlled = await controls.value
-    XCTAssertTrue(progressed, "caption clear prevented pause and stop while MainActor was occupied")
+    XCTAssertTrue(
+      progressed, "caption clear prevented pause and stop while MainActor was occupied")
     XCTAssertTrue(controlled, "pause or the physical stop flush did not complete")
     let state = await session.state
     XCTAssertEqual(state, .idle)
@@ -132,7 +133,7 @@ final class OutputIsolationTests: XCTestCase, @unchecked Sendable {
     let samples = try (0..<4).map { index in
       OwnedMedia(
         sample: try SyntheticSamples.audio(at: CMTime(value: Int64(index), timescale: 10)),
-        kind: .audio, trackID: 100, nativeEpoch: 0, formatID: 1, bytes: 19200)
+        kind: .audio, trackID: .fixture(100), nativeEpoch: 0, formatID: 1, bytes: 19200)
     }
     _ = await session.receive(.media(samples[0], generation: generation))
     try await session.play()

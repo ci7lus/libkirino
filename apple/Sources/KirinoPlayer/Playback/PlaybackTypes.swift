@@ -25,20 +25,74 @@ public struct PlaybackTime: Sendable, Equatable, Codable {
   }
 }
 public struct PlaybackTrack: Sendable, Equatable {
-  public enum Kind: Sendable, Equatable { case video, audio, caption }
+  public enum Kind: Sendable, Equatable { case unknown, video, audio, caption }
   public enum Codec: Sendable, Equatable { case unknown, mpeg2, h264, aac, b24 }
-  public let id: Int32
+  public let id: PlaybackTrackID
+  public let observedOffset: UInt64
   public let kind: Kind
   public let codec: Codec
+  public let componentTag: UInt8?
+  public let languages: [TrackLanguage]
+  public let audio: TrackAudioMetadata?
+  public let video: TrackVideoMetadata?
+  public let demux: TrackCapability
+  public let decode: TrackCapability
+  public let output: TrackCapability
+  public let selection: TrackCapability
+  public let ts: TSTrackInformation?
+  init(
+    id: PlaybackTrackID, kind: Kind, codec: Codec, observedOffset: UInt64 = 0,
+    componentTag: UInt8? = nil,
+    languages: [TrackLanguage] = [], audio: TrackAudioMetadata? = nil,
+    video: TrackVideoMetadata? = nil,
+    demux: TrackCapability = TrackCapability(), decode: TrackCapability = TrackCapability(),
+    output: TrackCapability = TrackCapability(), selection: TrackCapability = TrackCapability(),
+    ts: TSTrackInformation? = nil
+  ) {
+    self.id = id
+    self.kind = kind
+    self.codec = codec
+    self.componentTag = componentTag
+    self.observedOffset = observedOffset
+    self.languages = languages
+    self.audio = audio
+    self.video = video
+    self.demux = demux
+    self.decode = decode
+    self.output = output
+    self.selection = selection
+    self.ts = ts
+  }
 }
 public struct PlaybackCatalog: Sendable, Equatable {
-  public let serviceID: UInt16
+  public let serviceID: PlaybackServiceID
+  public let tsServiceID: UInt16?
+  public let revision: UInt64
+  public let observation: AcquisitionIdentity
   public let tracks: [PlaybackTrack]
   public let capabilities: InputCapabilitySnapshot
   public var sourceID: PlaybackSourceID { capabilities.sourceID }
   public var finite: Bool { capabilities.finite }
   public var seekable: Bool { capabilities.timeSeek == .available }
   public var byteLength: UInt64? { capabilities.byteLength }
+  init(
+    serviceID: PlaybackServiceID, tracks: [PlaybackTrack],
+    capabilities: InputCapabilitySnapshot,
+    tsServiceID: UInt16? = nil, revision: UInt64 = 1, observation: AcquisitionIdentity? = nil
+  ) {
+    self.serviceID = serviceID
+    self.tracks = tracks
+    self.capabilities = capabilities
+    self.tsServiceID = tsServiceID
+    self.revision = revision
+    self.observation =
+      observation ?? AcquisitionIdentity(source: capabilities.sourceID, acquisitionEpoch: 1)
+  }
+  func updating(capabilities: InputCapabilitySnapshot) -> PlaybackCatalog {
+    PlaybackCatalog(
+      serviceID: serviceID, tracks: tracks, capabilities: capabilities,
+      tsServiceID: tsServiceID, revision: revision, observation: observation)
+  }
 }
 public enum PlaybackFailure: Error, Sendable, Equatable {
   case cancelled, unavailableService, unsupported, invalidState, invalidValue, sourceChanged
@@ -65,13 +119,14 @@ public enum PlaybackEvent: Sendable, Equatable {
 final class OwnedMedia: @unchecked Sendable {
   let sample: CMSampleBuffer
   let kind: PlaybackTrack.Kind
-  let trackID: Int32
+  let trackID: PlaybackTrackID
   let nativeEpoch: UInt64
   let formatID: UInt64
   let bytes: Int
   let audioRevision: UInt64
   init(
-    sample: CMSampleBuffer, kind: PlaybackTrack.Kind, trackID: Int32, nativeEpoch: UInt64,
+    sample: CMSampleBuffer, kind: PlaybackTrack.Kind, trackID: PlaybackTrackID,
+    nativeEpoch: UInt64,
     formatID: UInt64, bytes: Int, audioRevision: UInt64 = 0
   ) {
     self.sample = sample
@@ -85,7 +140,7 @@ final class OwnedMedia: @unchecked Sendable {
 }
 
 struct AudioSelectionCommand: Sendable, Equatable {
-  let trackID: Int32
+  let trackID: PlaybackTrackID
   let dualMono: DualMonoSelection
   let revision: UInt64
 }

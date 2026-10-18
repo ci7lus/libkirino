@@ -1932,6 +1932,21 @@ AribString decode_arib(std::span<const std::byte> bytes, std::size_t max_utf8_by
   return decode_arib_impl(bytes, max_utf8_bytes);
 }
 
+bool parse_audio_component(std::span<const std::byte> payload, Descriptor &out) noexcept {
+  try {
+    Descriptor parsed;
+    parsed.tag = 0xc4;
+    ParseStatus status;
+    if (!parse_descriptor(parsed, payload.data(), payload.size(), {}, status) ||
+        parsed.support != SupportStatus::supported)
+      return false;
+    out = std::move(parsed);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 ParseResult parse_eit(std::span<const std::byte> section, ParseCaps caps, EitProfile profile,
                       EitDistributionScope distribution_scope) noexcept {
   kirino::analysis::count_work(kirino::analysis::Work::parse);

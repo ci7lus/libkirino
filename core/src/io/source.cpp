@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "io/source_internal.hpp"
+#include "si/si_internal.hpp"
 #include "si/ts_observer.hpp"
 extern "C" {
 #include <libavformat/avio.h>
@@ -14,6 +15,7 @@ SourceIO::SourceIO(const KirinoSource &source)
 SourceIO::~SourceIO() = default;
 
 void SourceIO::attach(const KirinoSource &source, KirinoAnalysis *analysis) {
+  analysis->enable_program_history();
   auto next_reader = std::make_unique<InputReader>(source);
   auto next_observer = std::make_unique<TSObserver>(analysis);
   reader = std::move(next_reader);

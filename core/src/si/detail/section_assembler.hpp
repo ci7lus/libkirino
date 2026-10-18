@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 
+#include "kirino/catalog.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -168,6 +169,9 @@ struct ProgramMapComponent {
   std::uint8_t stream_type = 0;
   std::optional<std::uint16_t> data_component_id;
   std::optional<AdditionalAribBXMLInfo> bxml_info;
+  std::vector<KirinoLanguageView> languages;
+  std::optional<std::uint8_t> audio_component_type;
+  std::optional<bool> main_component;
 };
 
 struct ProgramMapSection {

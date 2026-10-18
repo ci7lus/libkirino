@@ -31,6 +31,7 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
     defer { worker.cancel() }
     var result: [OwnedMedia] = []
     var observed = 0
+    var selectedID: PlaybackTrackID? = nil
     worker.start(
       source: try PreparedSource(.file(url)), purpose: .prepare, serviceID: nil, generation: 1
     )
@@ -43,10 +44,13 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
           throw PlaybackFailure.invalidValue
         }
         let track = tracks[trackIndex]
+        selectedID = track.id
+        if trackIndex == 1 { inputAssertEqual(track.ts?.pid, 0x102) }
         worker.selectAudio(
           AudioSelectionCommand(trackID: track.id, dualMono: mode, revision: 1))
       case .media(let media, _) where media.kind == .audio:
         inputAssertEqual(media.audioRevision, 1)
+        inputAssertEqual(media.trackID, selectedID)
         let format = try XCTUnwrap(CMSampleBufferGetFormatDescription(media.sample))
         let actualChannels = CMAudioFormatDescriptionGetStreamBasicDescription(format)?
           .pointee
@@ -119,7 +123,9 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
       root.appendingPathComponent(".local/fixtures/p5-multi-audio.ts"), mode: .default,
       count: 16,
       trackIndex: 1)
-    inputAssertEqual(Set(frames.map(\.trackID)), [0x102])
+    inputAssertEqual(Set(frames.map(\.trackID)).count, 1)
+    XCTAssertGreaterThan(frames[0].trackID.value, 8191)
+    XCTAssertGreaterThan(frames[0].trackID.sourceID.value, 0)
   }
 
   @OutputActor private func supplyMuted(_ frames: [OwnedMedia]) async throws {

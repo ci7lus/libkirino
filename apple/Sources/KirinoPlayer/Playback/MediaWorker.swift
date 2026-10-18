@@ -148,16 +148,17 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         kirino_apple_worker_destroy(worker)
         withExtendedLifetime(native) {}
       }
-      guard let catalog = kirino_apple_worker_catalog(worker) else {
+      guard let catalog = kirino_apple_worker_media_catalog(worker) else {
         throw InputFailure.ioError
       }
       var format = KirinoInputInfo()
       kirino_apple_worker_input_info(worker, &format)
       var capabilities = prepared.capabilities(for: opened, format: format)
       let summary = copyCatalog(catalog, capabilities: capabilities)
-      kirino_catalog_release(catalog)
+      kirino_media_catalog_release(catalog)
       guard events.send(.catalog(summary, generation: generation)) else { return }
-      var captions = kirino_apple_worker_captions(worker).map {
+      var captionHandle = kirino_apple_worker_captions(worker)
+      var captions = captionHandle.map {
         CaptionTimeline(adopting: $0)
       }
       if let captions {
@@ -165,7 +166,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       }
       var appliedRevision: UInt64 = 0
       var rejectedCaptions: UInt64 = 0
-      var catalogRevision = kirino_apple_worker_catalog_revision(worker)
+      var catalogRevision = kirino_apple_worker_media_catalog_revision(worker)
       while !isCancelled {
         let selection = lock.withLock { audioSelection }
         if let selection, selection.revision != appliedRevision {
@@ -175,7 +176,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           case .main: mode = KIRINO_AAC_MAIN
           case .sub: mode = KIRINO_AAC_SUB
           }
-          let status = kirino_apple_worker_select_audio(worker, selection.trackID, mode)
+          let status = kirino_apple_worker_select_audio(
+            worker, selection.trackID.native, mode)
           guard status == KIRINO_OK else {
             _ = events.send(.failed(failure(status), generation: generation))
             return
@@ -192,20 +194,26 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             return
           }
         }
-        let revision = kirino_apple_worker_catalog_revision(worker)
+        let revision = kirino_apple_worker_media_catalog_revision(worker)
         if revision != catalogRevision {
           catalogRevision = revision
-          guard let catalog = kirino_apple_worker_catalog(worker) else {
+          guard let catalog = kirino_apple_worker_media_catalog(worker) else {
             throw InputFailure.ioError
           }
           let updated = copyCatalog(catalog, capabilities: capabilities)
-          kirino_catalog_release(catalog)
+          kirino_media_catalog_release(catalog)
           guard events.send(.catalog(updated, generation: generation)) else { return }
-          captions = kirino_apple_worker_captions(worker).map {
-            CaptionTimeline(adopting: $0)
+          let nextCaption = kirino_apple_worker_captions(worker)
+          if nextCaption == captionHandle {
+            if let nextCaption { kirino_apple_captions_release(nextCaption) }
+          } else {
+            captionHandle = nextCaption
+            captions = nextCaption.map { CaptionTimeline(adopting: $0) }
+            rejectedCaptions = 0
+            guard events.send(.captions(captions, generation: generation)) else {
+              return
+            }
           }
-          rejectedCaptions = 0
-          guard events.send(.captions(captions, generation: generation)) else { return }
         }
         if let stats = captions?.stats, stats.rejected > rejectedCaptions {
           rejectedCaptions = stats.rejected
@@ -224,7 +232,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             else { return nil }
             return OwnedMedia(
               sample: sample, kind: view.kind == KIRINO_MEDIA_VIDEO ? .video : .audio,
-              trackID: view.track_id, nativeEpoch: view.epoch,
+              trackID: PlaybackTrackID(view.track_id), nativeEpoch: view.epoch,
               formatID: view.format_id,
               bytes: view.byte_count, audioRevision: appliedRevision)
           }
@@ -269,29 +277,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private func copyCatalog(_ catalog: OpaquePointer, capabilities: InputCapabilitySnapshot)
     -> PlaybackCatalog
   {
-    let view = kirino_catalog_view(catalog)!.pointee
-    let tracks = UnsafeBufferPointer(start: view.tracks, count: view.track_count).compactMap {
-      track -> PlaybackTrack? in
-      guard track.service_id == view.selected_service_id else { return nil }
-      let kind: PlaybackTrack.Kind
-      switch track.kind {
-      case KIRINO_MEDIA_VIDEO: kind = .video
-      case KIRINO_MEDIA_AUDIO: kind = .audio
-      case KIRINO_MEDIA_CAPTION: kind = .caption
-      default: return nil
-      }
-      let codec: PlaybackTrack.Codec
-      switch track.codec {
-      case KIRINO_CODEC_MPEG2VIDEO: codec = .mpeg2
-      case KIRINO_CODEC_H264: codec = .h264
-      case KIRINO_CODEC_AAC: codec = .aac
-      case KIRINO_CODEC_ARIB_CAPTION: codec = .b24
-      default: codec = .unknown
-      }
-      return PlaybackTrack(id: track.track_id, kind: kind, codec: codec)
-    }
-    return PlaybackCatalog(
-      serviceID: view.selected_service_id, tracks: tracks, capabilities: capabilities)
+    PlaybackCatalog(native: catalog, capabilities: capabilities)
   }
 }
 

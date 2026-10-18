@@ -69,6 +69,26 @@ inline Bytes pmt(uint16_t service, unsigned video, unsigned audio, uint8_t versi
   return section(2, service, version, body);
 }
 
+struct Component {
+  uint8_t type;
+  uint16_t pid;
+  Bytes descriptors;
+};
+
+inline Bytes pmt_tracks(uint16_t service, uint16_t pcr, uint8_t version,
+                        const std::vector<Component> &tracks) {
+  Bytes body;
+  word(body, 0xe000 | pcr);
+  word(body, 0xf000);
+  for (const auto &track : tracks) {
+    body.push_back(track.type);
+    word(body, 0xe000 | track.pid);
+    word(body, 0xf000 | track.descriptors.size());
+    body.insert(body.end(), track.descriptors.begin(), track.descriptors.end());
+  }
+  return section(2, service, version, body);
+}
+
 inline Bytes baseline() {
   std::ifstream file(std::string(KIRINO_TEST_ROOT) + "/.local/fixtures/mpeg2-mono.ts",
                      std::ios::binary);

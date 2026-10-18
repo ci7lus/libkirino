@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "catalog/catalog_internal.hpp"
 #include "detail/section_crc.hpp"
+#include "input/input_internal.hpp"
 #include "si_internal.hpp"
 #include <algorithm>
 using namespace kirino::analysis;
@@ -260,6 +262,7 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
         throw Limit{};
     pmt_pids = std::move(selected);
     current_pat = key;
+    identity->catalog->pat(roster_owner, key.extension, catalog.snapshot()->programs);
   }
   if (id == 2) {
     broadcast::ProgramMapCatalog catalog;
@@ -275,6 +278,9 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
       invalid(true);
       return;
     }
+    if (current_pat)
+      this->identity->catalog->pmt(roster_owner, current_pat->extension, key.extension,
+                                   catalog.snapshot()->components, observed.source_offset);
   }
   t.published = std::move(t.pending);
   t.pending.clear();
@@ -282,5 +288,9 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   unsigned kind = id == 0 ? 0 : id == 2 ? 1 : id == 0x42 ? 2 : 3;
   limited_kinds &= ~(1u << kind);
   stale_kinds &= ~(1u << kind);
+  if (id == 0 || id == 2 || id == 0x42)
+    ++media_content_revision;
   changed(true);
+  if (id == 0 || id == 2 || id == 0x42)
+    remember_programs(observed.source_offset, id == 2 ? key.extension : 0);
 }

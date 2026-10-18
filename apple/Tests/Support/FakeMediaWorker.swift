@@ -45,14 +45,14 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
       identityEvidence: InputIdentityEvidence(confidence: .uncertain, basis: .none),
       evidence: .unobserved)
     let catalog = PlaybackCatalog(
-      serviceID: 1,
+      serviceID: .fixture(1),
       tracks: kinds.enumerated().map {
-        PlaybackTrack(id: Int32($0.offset + 100), kind: $0.element, codec: .unknown)
+        PlaybackTrack(id: .fixture($0.offset + 100), kind: $0.element, codec: .unknown)
       }, capabilities: capabilities)
     DispatchQueue.global().async { [self] in
       if let startFailure {
         _ = events.send(.failed(startFailure, generation: generation))
-      } else if let serviceID, serviceID != catalog.serviceID {
+      } else if let serviceID, serviceID != 1 {
         _ = events.send(.failed(.unavailableService, generation: generation))
       } else {
         if events.send(.catalog(catalog, generation: generation)), let firstMedia {

@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include "kirino/catalog.h"
+#include <atomic>
+#include <compare>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <span>
+#include <vector>
+
+namespace kirino::broadcast {
+struct ProgramMapComponent;
+}
+
+namespace kirino::catalog {
+struct ServiceKey {
+  uint16_t tsid, sid;
+  auto operator<=>(const ServiceKey &) const = default;
+};
+
+struct TrackKey {
+  ServiceKey service;
+  uint16_t pid;
+  uint8_t type;
+  auto operator<=>(const TrackKey &) const = default;
+};
+
+class Identities {
+  struct Entry {
+    uint64_t value, touched, offset;
+    std::set<uint64_t> owners;
+  };
+
+  using Roster = std::map<ServiceKey, std::set<TrackKey>>;
+
+  struct State {
+    std::map<ServiceKey, Entry> services;
+    std::map<TrackKey, Entry> tracks;
+    std::map<uint64_t, Roster> observers;
+  } state;
+
+  KirinoSourceID source;
+  mutable std::mutex mutex;
+  uint64_t next = UINT64_C(1) << 32, sequence = 0;
+  uint64_t allocate();
+  static void retire(State &, uint64_t, ServiceKey, const std::set<TrackKey> &);
+  template <class Key> Entry &acquire(std::map<Key, Entry> &, Key, uint64_t, uint64_t offset = 0);
+
+public:
+  explicit Identities(KirinoSourceID s) : source(s) {}
+
+  void attach(uint64_t);
+  void detach(uint64_t) noexcept;
+  void pat(uint64_t, uint16_t, std::span<const std::pair<uint16_t, uint16_t>>);
+  void pmt(uint64_t, uint16_t, uint16_t, std::span<const broadcast::ProgramMapComponent>,
+           uint64_t offset);
+  KirinoServiceID service(uint64_t, ServiceKey) const;
+
+  struct TrackProof {
+    KirinoTrackID id;
+    uint64_t offset;
+  };
+
+  TrackProof track(uint64_t, TrackKey) const;
+};
+} // namespace kirino::catalog
+
+struct KirinoMediaCatalog {
+  std::atomic<size_t> references{1};
+  KirinoMediaCatalogView view{};
+  std::vector<KirinoMediaServiceView> services;
+  std::vector<KirinoMediaTrackView> tracks;
+  std::vector<std::vector<KirinoLanguageView>> languages;
+  std::shared_ptr<const void> budget_reservation;
+};

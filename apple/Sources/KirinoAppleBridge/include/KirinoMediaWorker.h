@@ -22,7 +22,8 @@ typedef struct {
 
 typedef struct {
   KirinoMediaKind kind;
-  int32_t track_id;
+  KirinoTrackID track_id;
+  int32_t ts_pid;
   uint64_t epoch, format_id;
   size_t byte_count;
 } KirinoAppleMediaView;
@@ -32,8 +33,8 @@ typedef struct {
  */
 KirinoStatus kirino_apple_worker_open(const KirinoSource *, const KirinoAppleWorkerConfig *,
                                       KirinoAppleWorker **);
-KirinoCatalog *kirino_apple_worker_catalog(const KirinoAppleWorker *);
-uint64_t kirino_apple_worker_catalog_revision(const KirinoAppleWorker *);
+KirinoMediaCatalog *kirino_apple_worker_media_catalog(const KirinoAppleWorker *);
+uint64_t kirino_apple_worker_media_catalog_revision(const KirinoAppleWorker *);
 /* Same dedicated worker as next; these never start media decoding. */
 void kirino_apple_worker_input_info(const KirinoAppleWorker *, KirinoInputInfo *);
 KirinoStatus kirino_apple_worker_query_analysis(const KirinoAppleWorker *,
@@ -43,7 +44,7 @@ KirinoStatus kirino_apple_worker_analysis_snapshot(KirinoAppleWorker *, uint32_t
 /* Transfers a reference, independent of the worker lifetime. */
 KirinoAppleCaptions *kirino_apple_worker_captions(const KirinoAppleWorker *);
 KirinoStatus kirino_apple_worker_next(KirinoAppleWorker *, KirinoAppleMedia **);
-KirinoStatus kirino_apple_worker_select_audio(KirinoAppleWorker *, int32_t track_id,
+KirinoStatus kirino_apple_worker_select_audio(KirinoAppleWorker *, KirinoTrackID track_id,
                                               KirinoAACSelection);
 void kirino_apple_worker_destroy(KirinoAppleWorker *);
 const KirinoAppleMediaView *kirino_apple_media_view(const KirinoAppleMedia *);

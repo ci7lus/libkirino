@@ -2,12 +2,16 @@
 import Foundation
 import KirinoAppleBridge
 
-public struct PlaybackSourceID: Sendable, Equatable, Codable {
+public struct PlaybackSourceID: Sendable, Hashable, Codable {
   public let value: UInt64
 }
 public struct AcquisitionIdentity: Sendable, Equatable, Codable {
   public let source: PlaybackSourceID
   public let acquisitionEpoch: UInt64
+  init(source: PlaybackSourceID, acquisitionEpoch: UInt64) {
+    self.source = source
+    self.acquisitionEpoch = acquisitionEpoch
+  }
   init(_ value: KirinoObservationID) {
     source = PlaybackSourceID(value: value.source.value)
     acquisitionEpoch = value.acquisition_epoch

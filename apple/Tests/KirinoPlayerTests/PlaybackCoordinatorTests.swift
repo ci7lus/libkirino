@@ -30,7 +30,8 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     let output = await output()
     let session = PlaybackSession(output: output, workerFactory: { worker })
     do {
-      _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")), serviceID: 2)
+      _ = try await session.prepare(
+        .file(URL(fileURLWithPath: "/fixture")), service: .ts(serviceID: 2))
       XCTFail("unavailable service prepared")
     } catch { inputAssertEqual(error as? PlaybackFailure, .unavailableService) }
     inputAssertEqual(await session.state, .failed)
@@ -80,7 +81,8 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     _ = await session.receive(
       .media(
         OwnedMedia(
-          sample: sample, kind: .video, trackID: 100, nativeEpoch: 0, formatID: 1,
+          sample: sample, kind: .video, trackID: .fixture(100), nativeEpoch: 0,
+          formatID: 1,
           bytes: 12288),
         generation: generation))
     backend.autoComplete = false
@@ -106,7 +108,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     _ = await session.receive(
       .media(
         OwnedMedia(
-          sample: try SyntheticSamples.video(), kind: .video, trackID: 100,
+          sample: try SyntheticSamples.video(), kind: .video, trackID: .fixture(100),
           nativeEpoch: 0,
           formatID: 1, bytes: 12288), generation: generation))
     backend.autoComplete = false
@@ -237,7 +239,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
       .media(
         OwnedMedia(
           sample: try SyntheticSamples.video(at: CMTime(value: seconds, timescale: 1)),
-          kind: .video, trackID: 100, nativeEpoch: 0, formatID: 1, bytes: 12288),
+          kind: .video, trackID: .fixture(100), nativeEpoch: 0, formatID: 1, bytes: 12288),
         generation: generation)
     }
     let first = try event(2)

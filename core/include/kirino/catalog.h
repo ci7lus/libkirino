@@ -1,0 +1,119 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#ifndef KIRINO_CATALOG_H
+#define KIRINO_CATALOG_H
+#include "types.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct KirinoMediaCatalog KirinoMediaCatalog;
+
+typedef enum {
+  KIRINO_EVIDENCE_UNKNOWN,
+  KIRINO_EVIDENCE_DECLARED,
+  KIRINO_EVIDENCE_HEADER,
+  KIRINO_EVIDENCE_BACKEND,
+  KIRINO_EVIDENCE_DECODED
+} KirinoMetadataEvidence;
+
+typedef enum {
+  KIRINO_CAPABILITY_UNKNOWN,
+  KIRINO_CAPABILITY_PENDING,
+  KIRINO_CAPABILITY_AVAILABLE,
+  KIRINO_CAPABILITY_UNSUPPORTED
+} KirinoCapabilityState;
+
+enum {
+  KIRINO_CAPABILITY_REASON_UNKNOWN_CODEC = 1u,
+  KIRINO_CAPABILITY_REASON_BACKEND = 2u,
+  KIRINO_CAPABILITY_REASON_HEADER = 4u,
+  KIRINO_CAPABILITY_REASON_OUTPUT = 8u,
+  KIRINO_CAPABILITY_REASON_FORMAT = 16u
+};
+
+typedef struct {
+  KirinoCapabilityState state;
+  uint32_t reasons;
+} KirinoCapability;
+
+typedef enum {
+  KIRINO_AUDIO_LAYOUT_UNKNOWN,
+  KIRINO_AUDIO_MONO,
+  KIRINO_AUDIO_STEREO,
+  KIRINO_AUDIO_DUAL_MONO,
+  KIRINO_AUDIO_SURROUND_5_1,
+  KIRINO_AUDIO_LAYOUT_OTHER
+} KirinoAudioPresentationLayout;
+
+typedef struct {
+  char code[3];
+  bool secondary;
+  uint8_t audio_type; /* ISO 639 descriptor value; 0 when undeclared. */
+} KirinoLanguageView;
+
+typedef struct {
+  KirinoAudioPresentationLayout layout, declared_layout;
+  uint32_t channels, sample_rate;
+  uint64_t channel_mask;
+  KirinoMetadataEvidence evidence;
+  bool has_main_component, main_component;
+} KirinoAudioMetadata;
+
+typedef struct {
+  int32_t width, height, sar_num, sar_den;
+  uint16_t color_primaries, transfer_characteristics, matrix_coefficients;
+  uint8_t color_range; /* 0 unknown, 1 limited, 2 full. */
+  KirinoMetadataEvidence dimensions_evidence, sar_evidence, color_evidence;
+} KirinoVideoMetadata;
+
+typedef enum { KIRINO_TRACK_FORMAT_UNKNOWN, KIRINO_TRACK_FORMAT_TS } KirinoTrackFormat;
+
+typedef struct {
+  uint16_t original_network_id, transport_stream_id, service_id, pmt_pid, pid;
+  bool has_original_network_id;
+  uint8_t stream_type;
+} KirinoTSTrackView;
+
+typedef struct {
+  KirinoTrackID id;
+  uint64_t observed_offset;
+  KirinoServiceID service;
+  KirinoMediaKind kind;
+  KirinoCodec codec;
+  bool has_component_tag;
+  uint8_t component_tag;
+  const KirinoLanguageView *languages;
+  size_t language_count;
+  KirinoAudioMetadata audio;
+  KirinoVideoMetadata video;
+  KirinoCapability demux, decode, output, selection;
+  KirinoTrackFormat format;
+  KirinoTSTrackView ts;
+} KirinoMediaTrackView;
+
+typedef struct {
+  KirinoServiceID id;
+  bool selected;
+  uint16_t transport_stream_id, service_id;
+} KirinoMediaServiceView;
+
+typedef struct {
+  KirinoSourceID source;
+  KirinoObservationID observation;
+  uint64_t revision;
+  uint64_t observed_offset;
+  KirinoServiceID selected_service;
+  const KirinoMediaServiceView *services;
+  size_t service_count;
+  const KirinoMediaTrackView *tracks;
+  size_t track_count;
+} KirinoMediaCatalogView;
+
+/* Owned immutable views, independent of producer and future revisions.
+ * IDs are opaque, nonzero and scoped to their source; zero is invalid. */
+const KirinoMediaCatalogView *kirino_media_catalog_view(const KirinoMediaCatalog *);
+void kirino_media_catalog_retain(KirinoMediaCatalog *);
+void kirino_media_catalog_release(KirinoMediaCatalog *);
+#ifdef __cplusplus
+}
+#endif
+#endif

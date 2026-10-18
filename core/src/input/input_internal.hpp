@@ -5,16 +5,22 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <thread>
 #include <vector>
 
+namespace kirino::catalog {
+class Identities;
+}
+
 struct KirinoSourceIdentity {
   std::atomic<size_t> references{1};
   KirinoSourceID id{};
   std::atomic<uint64_t> next_epoch{1};
+  std::shared_ptr<kirino::catalog::Identities> catalog;
 };
 
 namespace kirino {

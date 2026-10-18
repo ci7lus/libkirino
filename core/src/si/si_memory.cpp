@@ -29,6 +29,7 @@ template <class T> size_t heap(const T &v) {
     FIELD(utf8);
     FIELD(programs);
     FIELD(components);
+    FIELD(languages);
     FIELD(bxml_info);
     FIELD(services);
     FIELD(events);

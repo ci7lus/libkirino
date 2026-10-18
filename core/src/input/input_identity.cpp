@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "catalog/catalog_internal.hpp"
 #include "input_internal.hpp"
 #include <limits>
 #include <memory>
@@ -36,6 +37,7 @@ extern "C" KirinoStatus kirino_source_identity_create(KirinoSourceIdentity **out
     auto identity = std::make_unique<KirinoSourceIdentity>();
     if (!allocate(next_source, identity->id.value))
       return KIRINO_LIMIT;
+    identity->catalog = std::make_shared<kirino::catalog::Identities>(identity->id);
     *out = identity.release();
     return KIRINO_OK;
   });

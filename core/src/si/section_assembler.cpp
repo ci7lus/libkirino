@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "detail/section_assembler.hpp"
 #include "detail/section_crc.hpp"
+#include "detail/table_parser.hpp"
 #include "si_work.hpp"
 
 #include <algorithm>
@@ -565,6 +566,7 @@ TSSectionStatus parse_program_map_section(std::span<const std::byte> section,
           !pids.insert(component.elementary_pid).second)
         return TSSectionStatus::malformed;
       const auto end = pos + info_length;
+      bool stream_identifier_seen = false;
       while (pos < end) {
         if (end - pos < 2u)
           return TSSectionStatus::malformed;
@@ -574,9 +576,39 @@ TSSectionStatus parse_program_map_section(std::span<const std::byte> section,
         if (length > end - pos)
           return TSSectionStatus::malformed;
         if (tag == 0x52u) {
-          if (length != 1u || component.component_id)
+          if (length != 1u || stream_identifier_seen ||
+              (component.component_id && *component.component_id != u8(section[pos])))
             return TSSectionStatus::malformed;
+          stream_identifier_seen = true;
           component.component_id = u8(section[pos]);
+        } else if (tag == 0x0au) {
+          if (length % 4u)
+            return TSSectionStatus::malformed;
+          for (size_t i = 0; i < length; i += 4u)
+            component.languages.push_back(
+                {{char(u8(section[pos + i])), char(u8(section[pos + i + 1])),
+                  char(u8(section[pos + i + 2]))},
+                 false,
+                 u8(section[pos + i + 3])});
+        } else if (tag == 0xc4u) {
+          kirino::si::Descriptor audio;
+          if (component.audio_component_type ||
+              !kirino::si::parse_audio_component(section.subspan(pos, length), audio))
+            return TSSectionStatus::malformed;
+          component.audio_component_type = audio.component_type;
+          component.main_component = audio.main_component_flag;
+          if (component.component_id && component.component_id != audio.component_tag)
+            return TSSectionStatus::malformed;
+          component.component_id = audio.component_tag;
+          if (audio.language)
+            component.languages.push_back(
+                {{(*audio.language)[0], (*audio.language)[1], (*audio.language)[2]}, false, 0});
+          if (audio.second_language)
+            component.languages.push_back(
+                {{(*audio.second_language)[0], (*audio.second_language)[1],
+                  (*audio.second_language)[2]},
+                 true,
+                 0});
         } else if (tag == 0xfdu) {
           if (length < 2u || component.data_component_id)
             return TSSectionStatus::malformed;

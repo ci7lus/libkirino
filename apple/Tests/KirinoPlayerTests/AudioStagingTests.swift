@@ -31,18 +31,23 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     return OwnedMedia(
       sample: try kind == .video
         ? SyntheticSamples.video(at: pts) : SyntheticSamples.audio(at: pts),
-      kind: kind, trackID: kind == .video ? 100 : 101, nativeEpoch: nativeEpoch, formatID: 1,
+      kind: kind, trackID: .fixture(kind == .video ? 100 : 101), nativeEpoch: nativeEpoch,
+      formatID: 1,
       bytes: bytes, audioRevision: audioRevision)
   }
 
   @OutputActor func testAudioDrainsWhileEarlierVideoIsBlockedWithoutDuplicates() async throws {
     let (session, backend, generation) = try await setup()
     backend.videoResult = .backpressure
-    inputAssertTrue(await session.receive(.media(try media(.video, at: 2), generation: generation)))
+    inputAssertTrue(
+      await session.receive(.media(try media(.video, at: 2), generation: generation)))
     try await session.play()
-    inputAssertTrue(await session.receive(.media(try media(.video, at: 3), generation: generation)))
-    inputAssertTrue(await session.receive(.media(try media(.audio, at: 1), generation: generation)))
-    inputAssertTrue(await session.receive(.media(try media(.audio, at: 2), generation: generation)))
+    inputAssertTrue(
+      await session.receive(.media(try media(.video, at: 3), generation: generation)))
+    inputAssertTrue(
+      await session.receive(.media(try media(.audio, at: 1), generation: generation)))
+    inputAssertTrue(
+      await session.receive(.media(try media(.audio, at: 2), generation: generation)))
     await waitUntil { backend.audioPTS.count == 2 }
     inputAssertEqual(
       backend.audioPTS, [CMTime(value: 1, timescale: 1), CMTime(value: 2, timescale: 1)])
@@ -58,8 +63,10 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
 
   @OutputActor func testStartupEnqueuesAudioBeforePositiveClockAndUsesEarliestPTS() async throws {
     let (session, backend, generation) = try await setup()
-    inputAssertTrue(await session.receive(.media(try media(.video, at: 5), generation: generation)))
-    inputAssertTrue(await session.receive(.media(try media(.audio, at: 4), generation: generation)))
+    inputAssertTrue(
+      await session.receive(.media(try media(.video, at: 5), generation: generation)))
+    inputAssertTrue(
+      await session.receive(.media(try media(.audio, at: 4), generation: generation)))
     var firstPositive: (CMTime, Int)?
     backend.onRate = { rate in
       if rate > 0, firstPositive == nil {
@@ -76,11 +83,13 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
 
   @OutputActor func testStartupWaitsForAdvertisedAudioAfterVideoArrives() async throws {
     let (session, backend, generation) = try await setup()
-    inputAssertTrue(await session.receive(.media(try media(.video, at: 5), generation: generation)))
+    inputAssertTrue(
+      await session.receive(.media(try media(.video, at: 5), generation: generation)))
     try await session.play()
     inputAssertEqual(backend.rate, 0)
     inputAssertEqual(backend.videoPTS, [])
-    inputAssertTrue(await session.receive(.media(try media(.audio, at: 4), generation: generation)))
+    inputAssertTrue(
+      await session.receive(.media(try media(.audio, at: 4), generation: generation)))
     inputAssertEqual(backend.currentTime, CMTime(value: 4, timescale: 1))
     inputAssertEqual(backend.rate, 1)
     inputAssertEqual(backend.audioPTS.count, 1)
@@ -89,7 +98,8 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
 
   @OutputActor func testAdvertisedButAbsentAudioFallsBackAtEOF() async throws {
     let (session, backend, generation) = try await setup()
-    inputAssertTrue(await session.receive(.media(try media(.video, at: 5), generation: generation)))
+    inputAssertTrue(
+      await session.receive(.media(try media(.video, at: 5), generation: generation)))
     try await session.play()
     inputAssertEqual(backend.rate, 0)
     _ = await session.receive(.ended(generation: generation))
@@ -104,7 +114,8 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
   {
     let limits = PlaybackLimits(maxMediaBytes: 16384, maxPendingBytes: 32768)
     let (session, backend, generation) = try await setup(limits: limits)
-    inputAssertTrue(await session.receive(.media(try media(.video, at: 5), generation: generation)))
+    inputAssertTrue(
+      await session.receive(.media(try media(.video, at: 5), generation: generation)))
     try await session.play()
     inputAssertEqual(backend.rate, 0)
     let next = WorkerEvent.media(try media(.video, at: 6), generation: generation)
@@ -125,9 +136,11 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     for seconds in 0..<31 {
       inputAssertTrue(
         await session.receive(
-          .media(try media(.video, at: Int64(seconds), bytes: 1), generation: generation)))
+          .media(try media(.video, at: Int64(seconds), bytes: 1), generation: generation))
+      )
     }
-    let incoming = WorkerEvent.media(try media(.video, at: 31, bytes: 1), generation: generation)
+    let incoming = WorkerEvent.media(
+      try media(.video, at: 31, bytes: 1), generation: generation)
     inputAssertFalse(await session.receive(incoming))
     inputAssertEqual(await session.peakPendingBytes, 32)
     try await session.play()
@@ -138,7 +151,8 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
   @OutputActor func testByteLimitReservesMaximumIncomingAndRetainsStagedMedia() async throws {
     let limits = PlaybackLimits(maxMediaBytes: 16384, maxPendingBytes: 32768)
     let (session, backend, generation) = try await setup(kinds: [.video], limits: limits)
-    inputAssertTrue(await session.receive(.media(try media(.video, at: 1), generation: generation)))
+    inputAssertTrue(
+      await session.receive(.media(try media(.video, at: 1), generation: generation)))
     let incoming = WorkerEvent.media(try media(.video, at: 2), generation: generation)
     inputAssertFalse(await session.receive(incoming))
     inputAssertEqual(await session.state, .ready)
@@ -152,7 +166,8 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
 
   @OutputActor func testAudioOnlyStartupDoesNotWaitForVideo() async throws {
     let (session, backend, generation) = try await setup(kinds: [.audio])
-    inputAssertTrue(await session.receive(.media(try media(.audio, at: 1), generation: generation)))
+    inputAssertTrue(
+      await session.receive(.media(try media(.audio, at: 1), generation: generation)))
     try await session.play()
     inputAssertEqual(backend.audioPTS, [CMTime(value: 1, timescale: 1)])
     inputAssertEqual(backend.rate, 1)
@@ -180,10 +195,12 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
-  @OutputActor func testDisconnectedSourceWithoutAdvertisedAudioDrainsVideoThenFails() async throws
+  @OutputActor func testDisconnectedSourceWithoutAdvertisedAudioDrainsVideoThenFails()
+    async throws
   {
     let (session, backend, generation) = try await setup()
-    inputAssertTrue(await session.receive(.media(try media(.video, at: 5), generation: generation)))
+    inputAssertTrue(
+      await session.receive(.media(try media(.video, at: 5), generation: generation)))
     try await session.play()
     inputAssertEqual(backend.rate, 0)
     _ = await session.receive(.failed(.failed(code: 6), generation: generation))
@@ -205,7 +222,7 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     await session.pause()
     _ = await session.receive(.media(try media(.audio, at: 2), generation: generation))
     _ = await session.receive(.media(try media(.video, at: 2), generation: generation))
-    try await session.selectAudio(trackID: 101, dualMono: .sub)
+    try await session.selectAudio(trackID: .fixture(101), dualMono: .sub)
     _ = await session.receive(.media(try media(.audio, at: 3), generation: generation))
     _ = await session.receive(
       .media(try media(.audio, at: 4, audioRevision: 1), generation: generation))
@@ -283,7 +300,8 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     while backend.mediaKinds.count < count + 4 && ContinuousClock.now < deadline {
       await Task.yield()
     }
-    inputAssertEqual(Array(backend.mediaKinds.dropFirst(count)), [.audio, .audio, .video, .video])
+    inputAssertEqual(
+      Array(backend.mediaKinds.dropFirst(count)), [.audio, .audio, .video, .video])
     inputAssertEqual(
       backend.audioPTS,
       [
@@ -300,7 +318,7 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = false
     let playing = Task { try await session.play() }
     inputAssertTrue(await backend.waitForFlush())
-    try await session.selectAudio(trackID: 101, dualMono: .sub)
+    try await session.selectAudio(trackID: .fixture(101), dualMono: .sub)
     backend.autoComplete = true
     backend.completeFlush()
     try await playing.value
@@ -325,7 +343,7 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
       await session.receive(.media(try media(.video, at: 6), generation: generation))
     }
     inputAssertTrue(await backend.waitForFlush())
-    try await session.selectAudio(trackID: 101, dualMono: .sub)
+    try await session.selectAudio(trackID: .fixture(101), dualMono: .sub)
     backend.autoComplete = true
     backend.completeFlush()
     inputAssertFalse(try await receiving.value)
@@ -360,7 +378,8 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await session.state, .idle)
   }
 
-  @OutputActor func testAudioSelectionDuringSeekFlushWaitsAndReanchorsRemainingMedia() async throws
+  @OutputActor func testAudioSelectionDuringSeekFlushWaitsAndReanchorsRemainingMedia()
+    async throws
   {
     let backend = FakeOutput()
     backend.autoComplete = true
@@ -380,7 +399,7 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
       await session.receive(.media(try media(.audio, at: 4), generation: generation))
     }
     inputAssertTrue(await backend.waitForFlush())
-    try await session.selectAudio(trackID: 101, dualMono: .sub)
+    try await session.selectAudio(trackID: .fixture(101), dualMono: .sub)
     backend.autoComplete = true
     backend.completeFlush()
     _ = try await receiving.value
@@ -417,7 +436,7 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     backend.onEvent?(.routeChanged)
     inputAssertTrue(await backend.waitForFlush())
     let recoveryEpoch = await session.epoch
-    try await session.selectAudio(trackID: 101, dualMono: .sub)
+    try await session.selectAudio(trackID: .fixture(101), dualMono: .sub)
     backend.autoComplete = true
     backend.completeFlush()
     await waitUntil { output.audioEpoch == recoveryEpoch }

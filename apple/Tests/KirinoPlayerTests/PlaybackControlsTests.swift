@@ -14,8 +14,8 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let worker = FakeMediaWorker(kinds: kinds, finite: finite, seekable: finite)
     return (
-      PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker }), backend,
-      worker
+      PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker }),
+      backend, worker
     )
   }
   private var source: PlaybackSource { .file(URL(fileURLWithPath: "/fixture")) }
@@ -47,7 +47,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     let generation = await session.generation
     let audio = OwnedMedia(
       sample: try SyntheticSamples.audio(at: CMTime(value: 10, timescale: 1)), kind: .audio,
-      trackID: 100, nativeEpoch: 0, formatID: 1, bytes: 1024)
+      trackID: .fixture(100), nativeEpoch: 0, formatID: 1, bytes: 1024)
     _ = await session.receive(.media(audio, generation: generation))
     try await session.setRate(0.5)
     try await session.play()
@@ -87,16 +87,18 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     _ = await session.receive(
       .media(
         OwnedMedia(
-          sample: try SyntheticSamples.video(at: pts), kind: .video, trackID: 100, nativeEpoch: 0,
+          sample: try SyntheticSamples.video(at: pts), kind: .video,
+          trackID: .fixture(100), nativeEpoch: 0,
           formatID: 1, bytes: 12288), generation: generation))
     _ = await session.receive(
       .media(
         OwnedMedia(
-          sample: try SyntheticSamples.audio(at: pts), kind: .audio, trackID: 101, nativeEpoch: 0,
+          sample: try SyntheticSamples.audio(at: pts), kind: .audio,
+          trackID: .fixture(101), nativeEpoch: 0,
           formatID: 1, bytes: 19200), generation: generation))
     try await session.play()
     await session.pause()
-    try await session.selectAudio(trackID: 101, dualMono: .sub)
+    try await session.selectAudio(trackID: .fixture(101), dualMono: .sub)
     inputAssertEqual(await session.epoch, epoch)
     inputAssertEqual(backend.currentTime, pts)
     inputAssertEqual(backend.videoPTS.count, 1)
@@ -104,18 +106,20 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     _ = await session.receive(
       .media(
         OwnedMedia(
-          sample: sample, kind: .audio, trackID: 101, nativeEpoch: 0, formatID: 1, bytes: 1024),
+          sample: sample, kind: .audio, trackID: .fixture(101), nativeEpoch: 0,
+          formatID: 1, bytes: 1024),
         generation: generation))
     try await session.play()
     inputAssertEqual(backend.audioPTS, [pts])
     _ = await session.receive(
       .media(
         OwnedMedia(
-          sample: sample, kind: .audio, trackID: 101, nativeEpoch: 0, formatID: 1, bytes: 1024,
+          sample: sample, kind: .audio, trackID: .fixture(101), nativeEpoch: 0,
+          formatID: 1, bytes: 1024,
           audioRevision: 1), generation: generation))
     inputAssertEqual(backend.audioPTS, [pts, CMTime(value: 11, timescale: 1)])
     do {
-      try await session.selectAudio(trackID: 100, dualMono: .main)
+      try await session.selectAudio(trackID: .fixture(100), dualMono: .main)
       XCTFail("video selected as audio")
     } catch { inputAssertEqual(error as? PlaybackFailure, .invalidValue) }
     await session.stop()
@@ -190,13 +194,15 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     _ = await session.receive(
       .media(
         OwnedMedia(
-          sample: try SyntheticSamples.video(at: pts), kind: .video, trackID: 100, nativeEpoch: 0,
+          sample: try SyntheticSamples.video(at: pts), kind: .video,
+          trackID: .fixture(100), nativeEpoch: 0,
           formatID: 1, bytes: 12288), generation: generation))
     try await session.play()
     _ = await session.receive(
       .media(
         OwnedMedia(
-          sample: try SyntheticSamples.audio(at: pts), kind: .audio, trackID: 101, nativeEpoch: 0,
+          sample: try SyntheticSamples.audio(at: pts), kind: .audio,
+          trackID: .fixture(101), nativeEpoch: 0,
           formatID: 1, bytes: 19200), generation: generation))
     let epoch = await session.epoch
     backend.onEvent?(.automaticFlush(at: pts))
@@ -225,7 +231,8 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     _ = await session.receive(
       .media(
         OwnedMedia(
-          sample: try SyntheticSamples.video(at: pts), kind: .video, trackID: 100, nativeEpoch: 0,
+          sample: try SyntheticSamples.video(at: pts), kind: .video,
+          trackID: .fixture(100), nativeEpoch: 0,
           formatID: 1, bytes: 12288), generation: generation))
     backend.autoComplete = false
     let playing = Task { try await session.play() }
@@ -246,7 +253,8 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
-  @OutputActor func testOutputHistoryBackpressureIsBoundedAndReclaimsPresentedSamples() async throws
+  @OutputActor func testOutputHistoryBackpressureIsBoundedAndReclaimsPresentedSamples()
+    async throws
   {
     let backend = FakeOutput()
     backend.autoComplete = true
@@ -264,7 +272,8 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
       _ = await session.receive(
         .media(
           OwnedMedia(
-            sample: try SyntheticSamples.video(at: time), kind: .video, trackID: 100,
+            sample: try SyntheticSamples.video(at: time), kind: .video,
+            trackID: .fixture(100),
             nativeEpoch: 0, formatID: 1, bytes: 12288), generation: generation))
     }
     inputAssertEqual(backend.videoPTS.count, 2)

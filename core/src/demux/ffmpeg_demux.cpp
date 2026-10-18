@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "demux/demux_internal.hpp"
+#include "si/si_internal.hpp"
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -77,6 +78,10 @@ KirinoDemux::KirinoDemux(const KirinoSource &source, const KirinoDemuxConfig *re
 }
 
 KirinoDemux::~KirinoDemux() {
+  if (analysis) {
+    analysis->preparing_programs = false;
+    analysis->initial_programs.clear();
+  }
   avformat_close_input(&format);
   if (avio) {
     av_freep(&avio->buffer);
@@ -109,6 +114,9 @@ AVProgram *KirinoDemux::selected() const noexcept {
 }
 
 KirinoStatus KirinoDemux::initialize() {
+  if (config.inspection != KIRINO_INSPECTION_PLAYBACK &&
+      config.inspection != KIRINO_INSPECTION_HEADERS_ONLY)
+    return KIRINO_INVALID_DATA;
   const auto started = std::chrono::steady_clock::now();
   if (config.input) {
     kirino_input_retain(config.input);
@@ -143,7 +151,7 @@ KirinoStatus KirinoDemux::initialize() {
   } else {
     KirinoAnalysisConfig requested{};
     requested.identity = input->identity;
-    requested.service_id = config.service_id;
+    requested.service_id = 0;
     requested.mode = KIRINO_ANALYSIS_CONTINUOUS;
     KirinoAnalysis *created = nullptr;
     auto status = kirino_analysis_create(&requested, &created);
@@ -178,6 +186,7 @@ KirinoStatus KirinoDemux::initialize() {
   if (!format)
     return KIRINO_NO_MEMORY;
   format->pb = avio;
+  format->max_streams = 256;
   format->flags |= AVFMT_FLAG_CUSTOM_IO;
   format->interrupt_callback = {
       [](void *c) { return static_cast<kirino::SourceIO *>(c)->interrupted() ? 1 : 0; }, &io};
@@ -192,9 +201,21 @@ KirinoStatus KirinoDemux::initialize() {
       static_cast<int64_t>(std::min(config.max_prepare_milliseconds, 500u)) * 1000;
   format->duration_probesize =
       static_cast<int64_t>(std::min<uint64_t>(config.max_prepare_bytes / 8, 256 * 1024));
+  format->skip_estimate_duration_from_pts = 1;
   auto result = avformat_open_input(&format, nullptr, av_find_input_format("mpegts"), nullptr);
   if (result < 0)
     return io.status() == KIRINO_END ? KIRINO_END : error(result);
+  if (config.inspection == KIRINO_INSPECTION_HEADERS_ONLY) {
+    format->flags |= AVFMT_FLAG_NOPARSE;
+    auto status = inspect_headers();
+    if (status != KIRINO_OK)
+      return status;
+    auto *initial = media_catalog();
+    kirino_media_catalog_release(initial);
+    analysis->preparing_programs = false;
+    analysis->initial_programs.clear();
+    return KIRINO_OK;
+  }
   result = avformat_find_stream_info(format, nullptr);
   if (io.interrupted())
     return io.status();
@@ -203,6 +224,15 @@ KirinoStatus KirinoDemux::initialize() {
     if ((!config.service_id || program->program_num == config.service_id) &&
         playable(format, program)) {
       selected_service = static_cast<uint16_t>(program->program_num);
+      KirinoPacket *first = nullptr;
+      auto status = read_packet(&first);
+      if (status != KIRINO_OK)
+        return status;
+      pending.reset(first);
+      auto *initial = media_catalog();
+      kirino_media_catalog_release(initial);
+      analysis->preparing_programs = false;
+      analysis->initial_programs.clear();
       return KIRINO_OK;
     }
   }
@@ -212,6 +242,8 @@ KirinoStatus KirinoDemux::initialize() {
 }
 
 KirinoStatus KirinoDemux::next(KirinoPacket **output) {
+  if (config.inspection == KIRINO_INSPECTION_HEADERS_ONLY)
+    return KIRINO_UNSUPPORTED;
   if (io.interrupted())
     return io.status();
   if (pending) {
@@ -219,6 +251,10 @@ KirinoStatus KirinoDemux::next(KirinoPacket **output) {
     return KIRINO_OK;
   }
   Operation operation(io, config.max_recovery_bytes, config.max_recovery_milliseconds);
+  return read_packet(output);
+}
+
+KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
   auto packet = std::make_unique<KirinoPacket>();
   packet->native = av_packet_alloc();
   if (!packet->native)
@@ -239,6 +275,7 @@ KirinoStatus KirinoDemux::next(KirinoPacket **output) {
     auto *stream = format->streams[packet->native->stream_index];
     if (belongs && codec_id(stream->codecpar->codec_id) != KIRINO_CODEC_UNKNOWN) {
       auto *native = packet->native;
+      catalog_position = std::max(native->pos, avio_tell(avio));
       auto type = kind(stream->codecpar->codec_id);
       auto stamp = native->dts != AV_NOPTS_VALUE ? native->dts : native->pts;
       if ((type == KIRINO_MEDIA_VIDEO || type == KIRINO_MEDIA_AUDIO) && stamp != AV_NOPTS_VALUE &&
@@ -330,6 +367,8 @@ bool KirinoDemux::catalog_changed(const KirinoCatalog &snapshot) const noexcept 
 }
 
 KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
+  if (config.inspection == KIRINO_INSPECTION_HEADERS_ONLY)
+    return KIRINO_UNSUPPORTED;
   if (io.interrupted())
     return io.status();
   if (!io.info().seekable)
@@ -338,6 +377,7 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
     return KIRINO_INVALID_DATA;
   Operation operation(io, config.max_recovery_bytes, config.max_recovery_milliseconds);
   auto target = av_rescale_q(requested.value, AVRational{1, requested.timescale}, AV_TIME_BASE_Q);
+  analysis->preparing_programs = true;
   auto rc = avformat_seek_file(format, -1, INT64_MIN, target, target, AVSEEK_FLAG_BACKWARD);
   if (rc < 0)
     return error(rc);
@@ -347,10 +387,14 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
   pending.reset();
   decode_times.fill(AV_NOPTS_VALUE);
   KirinoPacket *first = nullptr;
-  auto status = next(&first);
+  auto status = read_packet(&first);
   if (status != KIRINO_OK)
     return status;
   pending.reset(first);
+  auto *updated = media_catalog();
+  kirino_media_catalog_release(updated);
+  analysis->preparing_programs = false;
+  analysis->initial_programs.clear();
   *actual = first->view.pts.valid ? first->view.pts : first->view.dts;
   return KIRINO_OK;
 }

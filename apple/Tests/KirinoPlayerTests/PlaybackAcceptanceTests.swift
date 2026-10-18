@@ -21,10 +21,10 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     let generation = await session.generation
     let first = OwnedMedia(
       sample: try SyntheticSamples.video(at: CMTime(value: 10, timescale: 1)), kind: .video,
-      trackID: 100, nativeEpoch: 0, formatID: 1, bytes: 12288)
+      trackID: .fixture(100), nativeEpoch: 0, formatID: 1, bytes: 12288)
     let next = OwnedMedia(
       sample: try SyntheticSamples.video(at: CMTime(value: 11, timescale: 1)), kind: .video,
-      trackID: 100, nativeEpoch: 0, formatID: 1, bytes: 12288)
+      trackID: .fixture(100), nativeEpoch: 0, formatID: 1, bytes: 12288)
     _ = await session.receive(.media(first, generation: generation))
     backend.onRate = { rate in
       guard rate == 1 else { return }
@@ -130,7 +130,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     let pts: Double
     let epoch: UInt64
     let format: UInt64
-    let track: Int32
+    let track: PlaybackTrackID
+    let tsPID: Int32?
     let width: Int32
     let channels: UInt32
   }
@@ -139,7 +140,7 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     var diagnostics: [Int32] = []
     var ended = false
     var failure: String?
-    var catalogs: [[Int32]] = []
+    var tsCatalogPIDs: [[Int32]] = []
     var codecs: [[String]] = []
     var videoMetadataVerified = true
     var metadataChecks = 0
@@ -184,15 +185,22 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       server.map { .http(HTTPRequest(url: $0.url, kind: .recording)) } ?? .file(file)
     worker.start(
       source: try PreparedSource(source), purpose: .prepare, serviceID: nil, generation: 1)
+    var trackPIDs: [PlaybackTrackID: Int32] = [:]
     for await event in worker.events {
       switch event {
       case .capabilities: break
       case .catalog(let catalog, _):
-        result.catalogs.append(catalog.tracks.map(\.id))
+        result.tsCatalogPIDs.append(
+          catalog.tracks.compactMap { $0.ts.map { Int32($0.pid) } })
+        for track in catalog.tracks {
+          if let ts = track.ts { trackPIDs[track.id] = Int32(ts.pid) }
+        }
         result.codecs.append(catalog.tracks.map { String(describing: $0.codec) })
-        if id == "pmt_add_track", catalog.tracks.contains(where: { $0.id == 0x102 }) {
+        if id == "pmt_add_track",
+          let track = catalog.tracks.first(where: { $0.ts?.pid == 0x102 })
+        {
           worker.selectAudio(
-            AudioSelectionCommand(trackID: 0x102, dualMono: .default, revision: 1))
+            AudioSelectionCommand(trackID: track.id, dualMono: .default, revision: 1))
         }
       case .captions(let next, _):
         if timeline != nil, let next {
@@ -248,6 +256,7 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
             kind: media.kind == .video ? "video" : "audio",
             pts: CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(media.sample)),
             epoch: media.nativeEpoch, format: media.formatID, track: media.trackID,
+            tsPID: trackPIDs[media.trackID],
             width: dimensions.width, channels: channels))
       case .diagnostic(let diagnostic, _): result.diagnostics.append(diagnostic.code)
       case .failed(let failure, _): result.failure = String(describing: failure)
@@ -300,14 +309,14 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     let result = try await collect("pmt")
     for id: Int32 in [0x200, 0x201] {
       XCTAssertGreaterThan(
-        result.frames.filter { $0.track == id && $0.pts > 2.25 }.count, 0,
+        result.frames.filter { $0.tsPID == id && $0.pts > 2.25 }.count, 0,
         "PMT PID \(id) lost")
     }
     XCTAssertTrue(
-      result.catalogs.contains { $0.contains(0x200) && $0.contains(0x201) },
+      result.tsCatalogPIDs.contains { $0.contains(0x200) && $0.contains(0x201) },
       "replacement catalog was not published")
     XCTAssertGreaterThan(
-      result.catalogs.count, 1, "catalog change was not delivered after prepare")
+      result.tsCatalogPIDs.count, 1, "catalog change was not delivered after prepare")
   }
 
   func testPMTCaptionPIDClearsOldAndDisplaysNewTimeline() async throws {
@@ -316,18 +325,18 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     XCTAssertTrue(result.captionBefore, "initial indefinite caption missing")
     XCTAssertGreaterThan(result.captionClears, 0, "old caption store survived PID change")
     XCTAssertTrue(result.captionAfter, "new caption PID did not render")
-    XCTAssertTrue(result.catalogs.contains { $0.contains(0x131) && !$0.contains(0x130) })
+    XCTAssertTrue(result.tsCatalogPIDs.contains { $0.contains(0x131) && !$0.contains(0x130) })
   }
 
   func testPMTAddsAudioAndPublishesAlternativeTrack() async throws {
     let added = try await collect("pmt_add_audio")
-    XCTAssertFalse(added.catalogs.first!.contains(0x101))
-    XCTAssertTrue(added.catalogs.contains { $0.contains(0x101) })
+    XCTAssertFalse(added.tsCatalogPIDs.first!.contains(0x101))
+    XCTAssertTrue(added.tsCatalogPIDs.contains { $0.contains(0x101) })
     XCTAssertGreaterThan(added.frames.filter { $0.kind == "audio" && $0.pts > 2.5 }.count, 0)
     let alternate = try await collect("pmt_add_track")
     XCTAssertTrue(
-      alternate.catalogs.contains { $0.contains(0x102) }, "new selectable track missing")
-    XCTAssertGreaterThan(alternate.frames.filter { $0.track == 0x102 && $0.pts > 2.5 }.count, 0)
+      alternate.tsCatalogPIDs.contains { $0.contains(0x102) }, "new selectable track missing")
+    XCTAssertGreaterThan(alternate.frames.filter { $0.tsPID == 0x102 && $0.pts > 2.5 }.count, 0)
     for result in [added, alternate] {
       XCTAssertEqual(
         result.frames.filter { $0.kind == "video" }.count, 240,
@@ -335,7 +344,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual(Set(result.frames.map(\.epoch)), [0])
     }
     let removed = try await collect("pmt_remove_audio")
-    XCTAssertFalse(removed.catalogs.last!.contains(0x101), "removed audio still advertised")
+    XCTAssertFalse(
+      removed.tsCatalogPIDs.last!.contains(0x101), "removed audio still advertised")
     XCTAssertGreaterThan(removed.frames.filter { $0.kind == "video" && $0.pts > 2.5 }.count, 0)
   }
 
@@ -376,7 +386,7 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(observation.state, .playing)
     let videoCount = backend.videoPTS.count
     let stale = OwnedMedia(
-      sample: try SyntheticSamples.video(at: .zero), kind: .video, trackID: 256,
+      sample: try SyntheticSamples.video(at: .zero), kind: .video, trackID: .fixture(256),
       nativeEpoch: 0,
       formatID: 1, bytes: 12288)
     _ = await session.receive(.media(stale, generation: await session.generation))

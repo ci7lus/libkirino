@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #ifndef KIRINO_ANALYSIS_H
 #define KIRINO_ANALYSIS_H
+#include "catalog.h"
 #include "input.h"
 #ifdef __cplusplus
 extern "C" {
@@ -83,6 +84,12 @@ typedef struct {
   uint8_t stream_type;
   bool has_component_tag;
   uint8_t component_tag;
+  KirinoTrackID id;
+  uint64_t observed_offset;
+  const KirinoLanguageView *languages;
+  size_t language_count;
+  KirinoAudioPresentationLayout declared_audio_layout;
+  bool has_main_component, main_component;
 } KirinoSIComponentView;
 
 typedef struct {
@@ -92,6 +99,9 @@ typedef struct {
   const KirinoSIComponentView *components;
   size_t component_count;
   KirinoSIState state; /* Quality of this publication, not live acquisition. */
+  KirinoServiceID id;
+  uint16_t pmt_pid;
+  uint8_t pmt_version;
 } KirinoSIServiceView;
 
 typedef struct {

@@ -96,7 +96,7 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
 
   func testAudioOnlyPauseDiscardsAudioWithoutInventingVideo() async throws {
     let sample = OwnedMedia(
-      sample: try SyntheticSamples.audio(), kind: .audio, trackID: 100,
+      sample: try SyntheticSamples.audio(), kind: .audio, trackID: .fixture(100),
       nativeEpoch: 1, formatID: 1, bytes: 19200)
     let worker = FakeMediaWorker(
       kinds: [.audio], finite: false, seekable: false, firstMedia: sample)

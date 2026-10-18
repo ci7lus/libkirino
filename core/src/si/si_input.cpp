@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "catalog/catalog_internal.hpp"
 #include "input/input_internal.hpp"
 #include "si_internal.hpp"
 #include <algorithm>
@@ -42,10 +43,15 @@ KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c)
   auto status = kirino::next_acquisition(*owner, summary.observation);
   if (status != KIRINO_OK)
     throw kirino::api::Error{status};
+  roster_owner = summary.observation.acquisition_epoch;
+  owner->catalog->attach(roster_owner);
   identity = owner.release();
 }
 
-KirinoAnalysis::~KirinoAnalysis() { kirino_source_identity_release(identity); }
+KirinoAnalysis::~KirinoAnalysis() {
+  identity->catalog->detach(roster_owner);
+  kirino_source_identity_release(identity);
+}
 
 size_t KirinoAnalysis::retained_bytes() const {
   return budget->usage().wire + framing.size() + assembler.retained_bytes();
@@ -201,9 +207,11 @@ void KirinoAnalysis::begin_epoch(uint64_t offset, KirinoObservationID *out) {
   framing.clear();
   stride = skip = catalog_sections = 0;
   content_cache.reset();
+  program_cache.reset();
   typed_roster_cache.reset();
   raw_roster_cache.reset();
   ++collection_revision;
+  ++media_content_revision;
   ++roster_revision;
   summary = {};
   summary.observation = next;

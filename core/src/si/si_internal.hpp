@@ -94,6 +94,12 @@ struct Content {
   void account(const std::shared_ptr<Budget> &);
 };
 
+struct ProgramPublication {
+  std::shared_ptr<const Content> content;
+  KirinoObservationID observation{};
+  uint64_t offset = 0;
+};
+
 struct Roster {
   std::vector<std::shared_ptr<const SectionData>> owners;
   std::vector<KirinoSISectionView> sections;
@@ -134,9 +140,16 @@ struct KirinoAnalysis {
   uint64_t discarded_input_bytes = 0, evicted_sections = 0;
   size_t stride = 0, skip = 0, catalog_sections = 0;
   uint64_t collection_revision = 0;
+  uint64_t media_content_revision = 0;
+  uint64_t roster_owner = 0;
   bool has_offset = false, finished = false;
   KirinoStatus terminal = KIRINO_OK;
   std::shared_ptr<const kirino::analysis::Content> content_cache;
+  std::shared_ptr<const kirino::analysis::Content> program_cache;
+  uint64_t program_cache_revision = UINT64_MAX;
+  std::deque<kirino::analysis::ProgramPublication> program_history;
+  std::map<uint16_t, kirino::analysis::ProgramPublication> initial_programs;
+  bool program_history_enabled = false, preparing_programs = false;
   std::shared_ptr<const kirino::analysis::Roster> typed_roster_cache, raw_roster_cache;
   uint64_t content_cache_revision = UINT64_MAX, roster_cache_revision = UINT64_MAX;
   explicit KirinoAnalysis(KirinoAnalysisConfig);
@@ -153,4 +166,8 @@ struct KirinoAnalysis {
   void observe(std::span<const uint8_t>, uint64_t);
   void accept(const kirino::broadcast::TSSectionObservation &);
   KirinoSISnapshot *snapshot(uint32_t flags);
+  std::shared_ptr<const kirino::analysis::Content> published_content();
+  std::shared_ptr<const kirino::analysis::Content> program_content();
+  void remember_programs(uint64_t, uint16_t first_service = 0);
+  void enable_program_history();
 };

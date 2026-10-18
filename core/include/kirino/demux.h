@@ -2,6 +2,7 @@
 #ifndef KIRINO_DEMUX_H
 #define KIRINO_DEMUX_H
 #include "kirino/analysis.h"
+#include "kirino/catalog.h"
 #include "kirino/source.h"
 #ifdef __cplusplus
 extern "C" {
@@ -11,6 +12,8 @@ extern "C" {
  * Consumers reset decoder/presentation state before accepting that new epoch.
  */
 typedef struct KirinoDemux KirinoDemux;
+
+typedef enum { KIRINO_INSPECTION_PLAYBACK, KIRINO_INSPECTION_HEADERS_ONLY } KirinoInspectionMode;
 
 typedef enum {
   KIRINO_DEMUX_INPUT_SUPPORTED,
@@ -29,6 +32,7 @@ typedef struct {
   KirinoInput *input;       /* Optional classified input; retained. */
   KirinoAnalysis *observer; /* Optional continuous observer; retained.
      It must belong to the same source identity as input. */
+  KirinoInspectionMode inspection;
 } KirinoDemuxConfig;
 
 /* Single worker per handle; only cancel may run concurrently. Open retains the
@@ -39,6 +43,7 @@ KirinoStatus kirino_demux_open(const KirinoSource *, const KirinoDemuxConfig *, 
 KirinoStatus kirino_demux_next(KirinoDemux *, KirinoPacket **);
 KirinoStatus kirino_demux_seek(KirinoDemux *, KirinoTime, KirinoTime *);
 KirinoStatus kirino_demux_catalog(KirinoDemux *, KirinoCatalog **);
+KirinoStatus kirino_demux_media_catalog(KirinoDemux *, KirinoMediaCatalog **);
 KirinoDemuxInputSupport kirino_demux_input_support(const KirinoInputInfo *);
 void kirino_demux_input_info(const KirinoDemux *, KirinoInputInfo *);
 KirinoStatus kirino_demux_query_analysis(const KirinoDemux *, KirinoAcquisitionSummary *);

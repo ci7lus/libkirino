@@ -35,7 +35,7 @@ struct PresentationScope: Sendable, Equatable {
 struct PresentationIdentity: Sendable, Equatable {
   let scope: PresentationScope
   let nativeEpoch: UInt64
-  let trackID: Int32
+  let trackID: PlaybackTrackID
   let pts: PlaybackTime
   let duration: PlaybackTime
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "catalog/catalog_internal.hpp"
 #include "io/source_internal.hpp"
 #include "kirino/demux.h"
 extern "C" {
@@ -10,6 +11,10 @@ extern "C" {
 #include <atomic>
 #include <memory>
 #include <vector>
+
+namespace kirino::analysis {
+struct Content;
+}
 
 struct KirinoPacket {
   std::atomic<unsigned> references{1};
@@ -40,13 +45,35 @@ struct KirinoDemux {
   uint64_t epoch = 0;
   std::array<int64_t, 8192> decode_times;
   std::unique_ptr<KirinoPacket> pending;
+  std::unique_ptr<KirinoMediaCatalog, decltype(&kirino_media_catalog_release)> media_cache{
+      nullptr, kirino_media_catalog_release};
+
+  struct StreamShape {
+    std::array<int64_t, 17> fields{};
+    bool operator==(const StreamShape &) const = default;
+  };
+
+  std::array<StreamShape, 256> media_shapes;
+  size_t media_shape_count = 0;
+  uint64_t media_si_revision = 0, media_acquisition = 0, media_revision = 0;
+  uint16_t media_service = 0;
+  int media_pmt_pid = -1, media_pmt_version = -1;
+  size_t media_program_count = 0;
+  std::array<unsigned, 256> media_program_indexes{};
+  int64_t catalog_position = -1;
+  uint64_t media_next_boundary = UINT64_MAX;
+  std::shared_ptr<const kirino::analysis::Content> media_programs;
+  KirinoObservationID media_programs_observation{};
   explicit KirinoDemux(const KirinoSource &, const KirinoDemuxConfig *);
   ~KirinoDemux();
   KirinoStatus initialize();
   KirinoStatus next(KirinoPacket **);
+  KirinoStatus read_packet(KirinoPacket **);
   KirinoStatus seek(KirinoTime, KirinoTime *);
   std::unique_ptr<KirinoCatalog> catalog() const;
   bool catalog_changed(const KirinoCatalog &) const noexcept;
+  KirinoMediaCatalog *media_catalog();
+  KirinoStatus inspect_headers();
   KirinoStatus error(int) const noexcept;
 
 private:

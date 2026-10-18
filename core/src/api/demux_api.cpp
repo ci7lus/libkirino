@@ -2,6 +2,15 @@
 #include "api/status_boundary.hpp"
 #include "demux/demux_internal.hpp"
 using kirino::api::boundary;
+#include "timing/clock_map.hpp"
+
+extern "C" KirinoClockStamp kirino_packet_clock_stamp(const KirinoPacket *p) {
+  return p ? kirino::timing::evidence_stamp(p->clock) : KirinoClockStamp{};
+}
+
+extern "C" KirinoStatus kirino_demux_clock_snapshot(KirinoDemux *d, KirinoClockSnapshot **out) {
+  return kirino_analysis_clock_snapshot(d ? d->analysis.get() : nullptr, out);
+}
 
 extern "C" KirinoStatus kirino_demux_open(const KirinoSource *source,
                                           const KirinoDemuxConfig *config, KirinoDemux **output) {

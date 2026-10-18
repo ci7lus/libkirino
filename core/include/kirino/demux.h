@@ -43,6 +43,8 @@ typedef struct {
  * handles are owned by the caller; immutable views last until final release. */
 KirinoStatus kirino_demux_open(const KirinoSource *, const KirinoDemuxConfig *, KirinoDemux **);
 KirinoStatus kirino_demux_next(KirinoDemux *, KirinoPacket **);
+KirinoClockStamp kirino_packet_clock_stamp(const KirinoPacket *);
+KirinoStatus kirino_demux_clock_snapshot(KirinoDemux *, KirinoClockSnapshot **);
 /* Fixed-size query: no I/O, parse or allocation. */
 KirinoStatus kirino_demux_time_info(const KirinoDemux *, KirinoRecordingTimeInfo *);
 /* Probe through a separate validated reader, preserving playback input/epoch.

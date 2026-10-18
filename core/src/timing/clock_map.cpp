@@ -30,8 +30,12 @@ KirinoClockPointView project_clock(const KirinoClockEvidence &e, const IntervalS
   out.reason = KIRINO_PROJECTION_NO_CLOCK;
   if (!interval || !interval->has_pcr)
     return out;
-  const auto t = at.value_or(e.point.stamp.time.value);
-  out.stamp.time = micros(t);
+  const auto requested = at.value_or(e.point.stamp.time.value);
+  int64_t t = 0;
+  if (!checked_add(requested, e.clock_offset_us, t))
+    return out;
+  out.stamp.time = micros(requested);
+  out.stamp.time.epoch = e.point.stamp.time.epoch;
   if (t < interval->view.begin.value || t > interval->view.end.value) {
     out.reason = KIRINO_PROJECTION_OUTSIDE_COVERAGE;
     return out;

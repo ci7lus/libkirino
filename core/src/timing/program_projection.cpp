@@ -69,7 +69,8 @@ extern "C" KirinoStatus kirino_program_project(const KirinoSISnapshot *si,
     if (!stamp.time.valid || stamp.time.timescale <= 0 ||
         !kirino::time::rescale_to_microseconds(stamp.time.value,
                                                {1, uint32_t(stamp.time.timescale)}, requested) ||
-        requested < e.begin_us || requested > e.end_us)
+        requested < e.begin_us || requested > e.end_us ||
+        (e.end_us > e.begin_us && requested == e.end_us))
       return finish();
     result->evidence = *found;
     v.track = e.point.track;
@@ -83,8 +84,13 @@ extern "C" KirinoStatus kirino_program_project(const KirinoSISnapshot *si,
     }
     v.lower_utc_witness = interval->lower_witness;
     v.upper_utc_witness = interval->upper_witness;
-    v.valid_begin = interval->view.begin;
-    v.valid_end = interval->view.end;
+    int64_t begin = 0, end = 0;
+    if (checked_sub(interval->view.begin.value, e.clock_offset_us, begin) &&
+        checked_sub(interval->view.end.value, e.clock_offset_us, end)) {
+      v.valid_begin = micros(begin);
+      v.valid_end = micros(end);
+      v.valid_begin.epoch = v.valid_end.epoch = e.native_epoch;
+    }
     v.source_origin_proven = clock->view.recording_start_utc_lower.valid;
     auto mapped = project_clock(e, &*interval, requested);
     v.state = mapped.state;

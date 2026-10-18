@@ -43,7 +43,7 @@ struct KirinoClockEvidence {
   uint16_t tsid = 0, sid = 0, pid = 0;
   std::optional<uint16_t> onid;
   uint64_t raw_pts = 0, pts_offset = 0;
-  int64_t begin_us = 0, end_us = 0;
+  int64_t begin_us = 0, end_us = 0, clock_offset_us = 0;
   uint64_t native_epoch = 0, presentation_epoch = 0;
   std::shared_ptr<const KirinoClockEvidence> origin;
   std::unique_ptr<kirino::analysis::Reservation> reservation;
@@ -70,6 +70,13 @@ struct KirinoProgramProjection {
 };
 
 namespace kirino::timing {
+std::shared_ptr<const KirinoClockEvidence>
+bind_packet_clock(std::shared_ptr<const KirinoClockEvidence>, KirinoTime pts, KirinoTime duration,
+                  uint64_t native_epoch);
+std::shared_ptr<const KirinoClockEvidence>
+bind_media_clock(std::shared_ptr<const KirinoClockEvidence>, KirinoTime pts, KirinoTime duration,
+                 uint64_t native_epoch, uint64_t presentation_epoch = 0, bool exact_frame = false);
+KirinoClockStamp evidence_stamp(const std::shared_ptr<const KirinoClockEvidence> &);
 KirinoClockPointView project_clock(const KirinoClockEvidence &, const IntervalState *,
                                    std::optional<int64_t> at = {});
 

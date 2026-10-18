@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "decoder_internal.hpp"
+#include "timing/clock_map.hpp"
 #include <algorithm>
 #include <climits>
 #include <cstring>
@@ -261,11 +262,14 @@ KirinoStatus KirinoDecoder::send(const KirinoPacket *packet) {
   raw->duration = mapped.duration_ticks.value_or(0);
   raw->time_base = base;
   av_buffer_unref(&raw->opaque_ref);
-  raw->opaque_ref = av_buffer_alloc(sizeof(PacketTime));
+  auto metadata = std::make_unique<PacketTime>(
+      PacketTime{packet->view.pts, packet->view.dts, packet->view.duration, epoch, packet->clock});
+  raw->opaque_ref = av_buffer_create(
+      reinterpret_cast<uint8_t *>(metadata.get()), sizeof(PacketTime),
+      [](void *, uint8_t *data) { delete reinterpret_cast<PacketTime *>(data); }, nullptr, 0);
   if (!raw->opaque_ref)
     return KIRINO_NO_MEMORY;
-  PacketTime metadata{packet->view.pts, packet->view.dts, packet->view.duration, epoch};
-  std::memcpy(raw->opaque_ref->data, &metadata, sizeof(metadata));
+  metadata.release();
   auto value = avcodec_send_packet(context, raw);
   if (value >= 0)
     timestamps = candidate;
@@ -283,14 +287,15 @@ void KirinoDecoder::timing(KirinoFrame &output) {
   auto base = frame->time_base.num > 0 && frame->time_base.den > 0 ? frame->time_base
                                                                    : context->pkt_timebase;
   v.epoch = epoch;
+  std::shared_ptr<const KirinoClockEvidence> evidence;
   if (frame->opaque_ref && frame->opaque_ref->size >= sizeof(PacketTime)) {
-    PacketTime metadata;
-    std::memcpy(&metadata, frame->opaque_ref->data, sizeof(metadata));
+    const auto &metadata = *reinterpret_cast<const PacketTime *>(frame->opaque_ref->data);
     if (metadata.epoch != epoch)
       throw Error{KIRINO_CANCELLED};
     v.source_pts = metadata.pts;
     v.source_dts = metadata.dts;
     v.source_duration = metadata.duration;
+    evidence = metadata.clock;
   }
   if (frame->pts != AV_NOPTS_VALUE)
     v.pts = time_value(frame->pts, base, epoch);
@@ -312,6 +317,9 @@ void KirinoDecoder::timing(KirinoFrame &output) {
     v.duration_estimated = true;
   }
   next_pts = {};
+  if (!v.pts_estimated)
+    output.clock =
+        kirino::timing::bind_media_clock(std::move(evidence), v.pts, v.duration, epoch, 0, true);
   if (v.pts.valid && v.duration.valid) {
     auto scale = int64_t(v.pts.timescale) / std::gcd(v.pts.timescale, v.duration.timescale) *
                  v.duration.timescale;

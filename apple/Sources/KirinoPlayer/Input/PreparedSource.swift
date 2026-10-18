@@ -87,11 +87,12 @@ final class SourceIdentity: @unchecked Sendable {
 final class NativeAnalysis: @unchecked Sendable {
   let handle: OpaquePointer
   let initialObservation: AcquisitionIdentity
-  init(identity: SourceIdentity, serviceID: UInt16?) throws {
+  init(identity: SourceIdentity, serviceID: UInt16?, observeClock: Bool = true) throws {
     var config = KirinoAnalysisConfig()
     config.identity = identity.handle
     config.mode = KIRINO_ANALYSIS_CONTINUOUS
     config.service_id = serviceID ?? 0
+    config.observe_clock = observeClock
     var result: OpaquePointer?
     let status = kirino_analysis_create(&config, &result)
     guard status == KIRINO_OK, let result else { throw InputFailure.noMemory }
@@ -178,7 +179,8 @@ final class PreparedSource: @unchecked Sendable {
       } else {
         evidence = witness.evidence
       }
-      let analysis = try NativeAnalysis(identity: owner.0, serviceID: serviceID)
+      let analysis = try NativeAnalysis(
+        identity: owner.0, serviceID: serviceID, observeClock: purpose != .durationProbe)
       try lock.withLock {
         guard owner.1 == connection else { throw InputFailure.cancelled }
         if baseline == nil, !isLive { baseline = witness }

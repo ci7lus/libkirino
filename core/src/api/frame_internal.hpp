@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <kirino/decode.h>
+#include <memory>
 extern "C" {
 #include <libavutil/frame.h>
 }
@@ -11,6 +12,7 @@ struct KirinoFrame {
   std::atomic<unsigned> references{1};
   AVFrame *native = nullptr;
   KirinoFrameView view{};
+  std::shared_ptr<const KirinoClockEvidence> clock;
   std::array<KirinoPlaneView, 8> planes{};
   std::array<KirinoAudioChannel, 8> channels{};
 

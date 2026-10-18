@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "demux/demux_internal.hpp"
 #include "si/si_internal.hpp"
+#include "timing/clock_map.hpp"
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -156,12 +157,16 @@ KirinoStatus KirinoDemux::initialize() {
     KirinoAnalysisConfig requested{};
     requested.identity = input->identity;
     requested.service_id = 0;
+    requested.observe_clock = config.inspection != KIRINO_INSPECTION_HEADERS_ONLY;
     requested.mode = KIRINO_ANALYSIS_CONTINUOUS;
     KirinoAnalysis *created = nullptr;
     auto status = kirino_analysis_create(&requested, &created);
     if (status != KIRINO_OK)
       return status;
     analysis.reset(created);
+    if (config.service_id)
+      kirino::timing::clock_attempt(*analysis,
+                                    [&](auto &clock) { clock.select(config.service_id); });
   }
   io.attach(kirino_input_source(input.get()), analysis.get(), info.observed_begin);
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -229,6 +234,8 @@ KirinoStatus KirinoDemux::initialize() {
     if ((!config.service_id || program->program_num == config.service_id) &&
         playable(format, program)) {
       selected_service = static_cast<uint16_t>(program->program_num);
+      kirino::timing::clock_attempt(*analysis,
+                                    [&](auto &clock) { clock.select(selected_service); });
       KirinoPacket *first = nullptr;
       auto status = read_packet(&first);
       if (status != KIRINO_OK)
@@ -313,6 +320,15 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
                       static_cast<size_t>(native->size),
                       io.physical_position(native->pos),
                       (native->flags & AV_PKT_FLAG_KEY) != 0};
+      if (analysis->clocks && packet->view.physical_offset >= 0 && native->pts != AV_NOPTS_VALUE &&
+          stream->time_base.num == 1 && stream->time_base.den == 90000) {
+        auto root = analysis->clocks->packet_evidence(
+            uint64_t(packet->view.physical_offset), uint16_t(stream->id),
+            uint64_t(native->pts) & ((uint64_t(1) << 33) - 1));
+        if (root && root->sid == selected_service)
+          packet->clock = kirino::timing::bind_packet_clock(std::move(root), packet->view.pts,
+                                                            packet->view.duration, epoch);
+      }
       *output = packet.release();
       return KIRINO_OK;
     }

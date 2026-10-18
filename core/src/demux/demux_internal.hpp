@@ -22,6 +22,7 @@ struct KirinoPacket {
   std::atomic<unsigned> references{1};
   AVPacket *native = nullptr;
   KirinoPacketView view{};
+  std::shared_ptr<const KirinoClockEvidence> clock;
 
   ~KirinoPacket() { av_packet_free(&native); }
 };

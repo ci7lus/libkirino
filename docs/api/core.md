@@ -97,6 +97,7 @@ SIだけを扱う利用者は引き続き`kirino_analysis`だけにリンクし�
 `KirinoAnalysisConfig.observe_clock`を有効にすると、選択サービスのPCR、PES、UTCの観測情報を上限内で収集します。低負荷の問い合わせにある`clock_mapping`と`clock_mapping_revision`は`clock`にあるTOT/TDTの取得状態と独立しています。  
 `kirino_analysis_clock_snapshot`は、区間、UTCの上下限、観測点のスタンプをまとめたビューを返し、呼び出し元が所有します。スタンプは所有元から不透明な観測情報を借用します。  
 `kirino_program_project`が完了するまでは所有元を保持してください。射影の結果は、選んだ過去の自TSのp/fデータとクロックの観測情報を所有します。不明、曖昧、情報の失効、完全に取得したうえでの不在の確認は、それぞれ別の結果として扱います。保持量と連続性は[クロックと番組のビュー](#clock-and-program-views)を参照してください。これらのAPIは`kirino_analysis`だけにリンクします。  
+所有済みのデマルチプレクサーのパケットやデコード済みフレームのクロックスタンプは、`kirino_packet_clock_stamp`と`kirino_frame_clock_stamp`で借用できます。射影が終わるまでは所有元を保持してください。入力位置とPTSの正確な根拠がなかったり、フレームの時刻が推定値だったりする場合は、観測根拠を返しません。時刻の数値だけでその根拠を補うことはできません。  
 
 ## SIを自分の入力ループから解析する
 

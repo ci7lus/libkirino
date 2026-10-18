@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "KirinoMediaWorker.h"
+#include "api/frame_internal.hpp"
 #include "api/status_boundary.hpp"
 #include "kirino_deinterlace.h"
+#include "timing/clock_map.hpp"
 #import <Foundation/Foundation.h>
 #include <algorithm>
 #include <chrono>
@@ -14,7 +16,9 @@ using Packet = Owned<KirinoPacket, kirino_packet_release>;
 using Frame = Owned<KirinoFrame, kirino_frame_release>;
 
 struct KirinoAppleMedia {
+  std::atomic<unsigned> references{1};
   KirinoAppleMediaView view{};
+  std::shared_ptr<const KirinoClockEvidence> clock;
   CMSampleBufferRef sample = nullptr;
 
   ~KirinoAppleMedia() {
@@ -208,6 +212,7 @@ struct VideoInterval {
   uint64_t format;
   KirinoTrackID identity;
   uint64_t revision;
+  std::shared_ptr<const KirinoClockEvidence> clock;
 };
 
 struct MeteredSource {
@@ -561,7 +566,9 @@ struct KirinoAppleWorker {
 
   KirinoStatus video_sample(CVPixelBufferRef pixel, CMTime pts, CMTime duration, uint64_t epoch,
                             int32_t track, uint64_t format, KirinoTrackID identity,
-                            uint64_t revision, KirinoAppleMedia **out) {
+                            uint64_t revision,
+                            const std::shared_ptr<const KirinoClockEvidence> &clock,
+                            KirinoAppleMedia **out) {
     if (!CMTIME_IS_NUMERIC(pts) || !CMTIME_IS_NUMERIC(duration) ||
         CMTimeCompare(duration, kCMTimeZero) <= 0)
       return KIRINO_INVALID_DATA;
@@ -605,6 +612,10 @@ struct KirinoAppleWorker {
                    0,
                    revision,
                    CVPixelBufferGetDataSize(pixel)};
+    if (clock && same_identity(clock->point.track, identity))
+      media->clock = kirino::timing::bind_media_clock(
+          clock, {pts.value, pts.timescale, epoch, true},
+          {duration.value, duration.timescale, epoch, true}, epoch);
     *out = media.release();
     return KIRINO_OK;
   }
@@ -623,8 +634,9 @@ struct KirinoAppleWorker {
         CMTimeCompare(frame.pts, intervals.front().end) >= 0)
       return KIRINO_IO_ERROR;
     auto interval = intervals.front();
-    auto result = video_sample(frame.buffer, frame.pts, frame.duration, frame.epoch, interval.track,
-                               interval.format, interval.identity, interval.revision, out);
+    auto result =
+        video_sample(frame.buffer, frame.pts, frame.duration, frame.epoch, interval.track,
+                     interval.format, interval.identity, interval.revision, interval.clock, out);
     if (CMTimeCompare(CMTimeAdd(frame.pts, frame.duration), interval.end) == 0)
       intervals.pop_front();
     return result;
@@ -657,6 +669,8 @@ struct KirinoAppleWorker {
                      slot->media_revision,
                      0,
                      CMSampleBufferGetTotalSampleSize(media->sample)};
+      if (frame->clock && same_identity(frame->clock->point.track, slot->public_id))
+        media->clock = frame->clock;
       *out = media.release();
       return KIRINO_OK;
     }
@@ -673,7 +687,7 @@ struct KirinoAppleWorker {
     auto duration = CMTimeMake(view.duration.value, view.duration.timescale);
     if (view.field_order == KIRINO_FIELD_PROGRESSIVE && !kd) {
       auto result = video_sample(pending_pixel, pts, duration, view.epoch, track, view.format_id,
-                                 slot->public_id, slot->media_revision, out);
+                                 slot->public_id, slot->media_revision, frame->clock, out);
       CVPixelBufferRelease(pending_pixel);
       pending_pixel = nullptr;
       return result;
@@ -696,7 +710,8 @@ struct KirinoAppleWorker {
                         track,
                         view.format_id,
                         slot->public_id,
-                        slot->media_revision};
+                        slot->media_revision,
+                        frame->clock};
     return KIRINO_AGAIN;
   }
 
@@ -1159,7 +1174,37 @@ extern "C" CMSampleBufferRef kirino_apple_media_sample(const KirinoAppleMedia *m
   return media ? media->sample : nullptr;
 }
 
-extern "C" void kirino_apple_media_release(KirinoAppleMedia *media) { delete media; }
+extern "C" void kirino_apple_media_release(KirinoAppleMedia *media) {
+  if (media && media->references.fetch_sub(1, std::memory_order_acq_rel) == 1)
+    delete media;
+}
+
+extern "C" void kirino_apple_media_retain(KirinoAppleMedia *media) {
+  if (media)
+    media->references.fetch_add(1, std::memory_order_relaxed);
+}
+
+extern "C" KirinoStatus
+kirino_apple_media_program_projection(const KirinoAppleMedia *media, const KirinoSISnapshot *si,
+                                      const KirinoClockSnapshot *clock, KirinoServiceID service,
+                                      uint64_t presentation, KirinoTime time,
+                                      KirinoProgramProjection **out) {
+  if (out)
+    *out = nullptr;
+  if (!media || !si || !clock || !out)
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    const auto pts = CMSampleBufferGetPresentationTimeStamp(media->sample);
+    const auto duration = CMSampleBufferGetDuration(media->sample);
+    auto evidence = kirino::timing::bind_media_clock(
+        media->clock, {pts.value, pts.timescale, media->view.epoch, CMTIME_IS_NUMERIC(pts) != 0},
+        {duration.value, duration.timescale, media->view.epoch, CMTIME_IS_NUMERIC(duration) != 0},
+        media->view.epoch, presentation);
+    auto stamp = kirino::timing::evidence_stamp(evidence);
+    stamp.time = time;
+    return kirino_program_project(si, clock, service, stamp, out);
+  });
+}
 
 extern "C" void kirino_apple_worker_time_info(const KirinoAppleWorker *worker,
                                               KirinoRecordingTimeInfo *out) {
@@ -1180,4 +1225,9 @@ extern "C" KirinoStatus kirino_apple_worker_analysis_snapshot(KirinoAppleWorker 
                                                               uint32_t flags,
                                                               KirinoSISnapshot **out) {
   return kirino_demux_analysis_snapshot(worker ? worker->demux.get() : nullptr, flags, out);
+}
+
+extern "C" KirinoStatus kirino_apple_worker_clock_snapshot(KirinoAppleWorker *worker,
+                                                           KirinoClockSnapshot **out) {
+  return kirino_demux_clock_snapshot(worker ? worker->demux.get() : nullptr, out);
 }

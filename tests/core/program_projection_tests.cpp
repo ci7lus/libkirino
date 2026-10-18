@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "clock_fixture.hpp"
+#include "timing/clock_map.hpp"
 #include <iostream>
 using namespace clock_test;
 
@@ -220,6 +221,50 @@ static void readded_service_requires_fresh_pf_observation() {
   kirino_program_projection_release(p);
 }
 
+static void owned_native_extent_and_presentation_epochs() {
+  using namespace kirino::timing;
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.program();
+  s.pcr(900000);
+  s.pes(904500);
+  s.utc();
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto clock = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  auto root = clock->evidence[0];
+  auto service = root->point.service;
+  auto packet = bind_packet_clock(root, {100, 1000, 7, true}, {40, 1000, 7, true}, 7);
+  CHECK(packet);
+  auto frame = bind_media_clock(packet, {100, 1000, 7, true}, {40, 1000, 7, true}, 7, 0, true);
+  CHECK(frame);
+  auto field = bind_media_clock(frame, {120, 1000, 7, true}, {20, 1000, 7, true}, 7, 55);
+  CHECK(field);
+  auto stamp = evidence_stamp(field);
+  KirinoProgramProjection *out = nullptr;
+  CHECK_EQ(kirino_program_project(si.get(), clock.get(), service, stamp, &out), KIRINO_OK);
+  auto &p = *kirino_program_projection_view(out);
+  CHECK_EQ(p.state, KIRINO_PROJECTION_KNOWN);
+  CHECK_EQ(p.utc_lower.value, 970000);
+  CHECK_EQ(p.native_epoch, 7u);
+  CHECK_EQ(p.presentation_epoch, 55u);
+  CHECK_EQ(p.valid_begin.epoch, 7u);
+  kirino_program_projection_release(out);
+  CHECK(!bind_media_clock(frame, {120, 1000, 8, true}, {20, 1000, 8, true}, 8, 55));
+  CHECK(!bind_media_clock(frame, {130, 1000, 7, true}, {20, 1000, 7, true}, 7, 55));
+  stamp.time.value = 140000;
+  CHECK_EQ(kirino_program_project(si.get(), clock.get(), service, stamp, &out), KIRINO_OK);
+  CHECK_EQ(kirino_program_projection_view(out)->reason, KIRINO_PROJECTION_NO_EVIDENCE);
+  kirino_program_projection_release(out);
+  stamp = evidence_stamp(field);
+  ++stamp.presentation_epoch;
+  CHECK_EQ(kirino_program_project(si.get(), clock.get(), service, stamp, &out), KIRINO_OK);
+  CHECK_EQ(kirino_program_projection_view(out)->state, KIRINO_PROJECTION_STALE);
+  kirino_program_projection_release(out);
+}
+
 int main() {
   try {
     observed_program_survives_future_eit_and_producer_destruction();
@@ -228,7 +273,8 @@ int main() {
     other_ts_and_conflicting_unknown_onid_do_not_become_present();
     seek_requires_new_clock_evidence();
     readded_service_requires_fresh_pf_observation();
-    std::cout << "program_projection: 6/6 passed\n";
+    owned_native_extent_and_presentation_epochs();
+    std::cout << "program_projection: 7/7 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

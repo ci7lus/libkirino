@@ -46,6 +46,7 @@ KirinoStatus kirino_apple_worker_query_analysis(const KirinoAppleWorker *,
 KirinoStatus kirino_apple_worker_analysis_snapshot(KirinoAppleWorker *, uint32_t flags,
                                                    KirinoSISnapshot **);
 /* Transfers a reference, independent of the worker lifetime. */
+KirinoStatus kirino_apple_worker_clock_snapshot(KirinoAppleWorker *, KirinoClockSnapshot **);
 KirinoAppleCaptions *kirino_apple_worker_captions(const KirinoAppleWorker *);
 KirinoStatus kirino_apple_worker_next(KirinoAppleWorker *, KirinoAppleMedia **);
 
@@ -115,6 +116,14 @@ void kirino_apple_worker_destroy(KirinoAppleWorker *);
 const KirinoAppleMediaView *kirino_apple_media_view(const KirinoAppleMedia *);
 CMSampleBufferRef kirino_apple_media_sample(const KirinoAppleMedia *) CF_RETURNS_NOT_RETAINED;
 void kirino_apple_media_release(KirinoAppleMedia *);
+void kirino_apple_media_retain(KirinoAppleMedia *);
+/* The media owner proves the native sample extent. presented uses its native
+ * epoch; presentation_epoch belongs to the actual output receipt. No decoder
+ * or worker lifetime is required. Missing provenance yields an unknown result.
+ */
+KirinoStatus kirino_apple_media_program_projection(
+    const KirinoAppleMedia *, const KirinoSISnapshot *, const KirinoClockSnapshot *,
+    KirinoServiceID, uint64_t presentation_epoch, KirinoTime presented, KirinoProgramProjection **);
 #ifdef __cplusplus
 }
 #endif

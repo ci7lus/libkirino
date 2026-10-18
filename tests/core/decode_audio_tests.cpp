@@ -154,11 +154,14 @@ void stale_token_epoch() {
   KirinoFrame stale;
   stale.native = av_frame_alloc();
   CHECK(stale.native);
-  stale.native->opaque_ref = av_buffer_alloc(sizeof(kirino::decode::PacketTime));
+  auto old = std::make_unique<kirino::decode::PacketTime>(kirino::decode::PacketTime{
+      {0, 90000, 0, true}, {0, 90000, 0, true}, {1024, 48000, 0, true}, 0, {}});
+  stale.native->opaque_ref = av_buffer_create(
+      reinterpret_cast<uint8_t *>(old.get()), sizeof(kirino::decode::PacketTime),
+      [](void *, uint8_t *data) { delete reinterpret_cast<kirino::decode::PacketTime *>(data); },
+      nullptr, 0);
   CHECK(stale.native->opaque_ref);
-  kirino::decode::PacketTime old{
-      {0, 90000, 0, true}, {0, 90000, 0, true}, {1024, 48000, 0, true}, 0};
-  std::memcpy(stale.native->opaque_ref->data, &old, sizeof(old));
+  old.release();
   stale.view.kind = KIRINO_MEDIA_AUDIO;
   stale.view.sample_count = 1024;
   stale.view.sample_rate = 48000;

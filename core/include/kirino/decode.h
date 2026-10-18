@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #ifndef KIRINO_DECODE_H
 #define KIRINO_DECODE_H
+#include "timing.h"
 #include "types.h"
 #ifdef __cplusplus
 extern "C" {
@@ -124,6 +125,8 @@ KirinoStatus kirino_decoder_drain(KirinoDecoder *);
 void kirino_decoder_reset(KirinoDecoder *, uint64_t epoch);
 void kirino_decoder_destroy(KirinoDecoder *);
 const KirinoFrameView *kirino_frame_view(const KirinoFrame *);
+/* Borrowed from this owned frame; absent provenance returns no evidence. */
+KirinoClockStamp kirino_frame_clock_stamp(const KirinoFrame *);
 void kirino_frame_retain(KirinoFrame *);
 void kirino_frame_release(KirinoFrame *);
 #ifdef __cplusplus

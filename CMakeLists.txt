@@ -9,7 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 include(CTest)
 option(KIRINO_ANALYSIS_ONLY "Build standalone SI analysis without media dependencies" OFF)
 find_package(Iconv REQUIRED)
-set(KIRINO_ANALYSIS_SOURCES core/src/timing/ts_clock_observer.cpp core/src/timing/program_projection.cpp core/src/timing/clock_map.cpp core/src/timing/timestamp_domain.cpp core/src/api/analysis_api.cpp
+set(KIRINO_ANALYSIS_SOURCES core/src/timing/media_clock.cpp core/src/timing/ts_clock_observer.cpp core/src/timing/program_projection.cpp core/src/timing/clock_map.cpp core/src/timing/timestamp_domain.cpp core/src/api/analysis_api.cpp
   core/src/catalog/identities.cpp core/src/catalog/catalog_views.cpp
   core/src/input/input_probe.cpp core/src/input/input_reader.cpp core/src/input/input_identity.cpp
   core/src/si/section_assembler.cpp core/src/si/ts_observer.cpp core/src/si/si_input.cpp core/src/si/si_catalog.cpp
@@ -103,6 +103,12 @@ set_target_properties(kirino_core PROPERTIES BUILD_RPATH "${KIRINO_DEPS_PREFIX}/
 include(CTest)
 if(BUILD_TESTING)
   add_library(decoder_entry_probe SHARED tests/support/decoder_entry_probe.cpp)
+  add_executable(media_clock_tests tests/core/media_clock_tests.cpp)
+  target_include_directories(media_clock_tests PRIVATE tests/support core/src)
+  target_compile_definitions(media_clock_tests PRIVATE KIRINO_TEST_ROOT="${CMAKE_SOURCE_DIR}")
+  target_link_libraries(media_clock_tests PRIVATE kirino_core kirino_analysis)
+  add_test(NAME media_clock COMMAND media_clock_tests)
+  set_tests_properties(media_clock PROPERTIES TIMEOUT 30)
   target_link_libraries(decoder_entry_probe PRIVATE FFmpeg::avcodec)
   add_executable(duration_tests tests/core/duration_tests.cpp)
   target_include_directories(duration_tests PRIVATE tests/support core/src)

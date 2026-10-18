@@ -907,6 +907,15 @@ public actor PlaybackSession {
       if !accepts(media) {
         return true
       }
+      if media.kind == .video, media.videoRevision > 0, anchored {
+        let outputEpoch = epoch
+        let position = await output.currentTime
+        guard outputEpoch == epoch, event.generation == generation, acceptsVideo(media)
+        else {
+          return true
+        }
+        if videoIsLate(media, at: position) { return true }
+      }
       guard pending.canAppend(media) else {
         if startup == .waitingForAudio {
           startup = .waitingForMedia
@@ -1114,6 +1123,13 @@ public actor PlaybackSession {
     return backpressured ? .backpressure : .progress
   }
 
+  private func videoIsLate(_ media: OwnedMedia, at position: CMTime) -> Bool {
+    let end = CMTimeAdd(
+      CMSampleBufferGetPresentationTimeStamp(media.sample),
+      CMSampleBufferGetDuration(media.sample))
+    return position.isNumeric && end.isNumeric && CMTimeCompare(end, position) <= 0
+  }
+
   private func supplyMedia(_ media: OwnedMedia, generation token: UInt64, outputEpoch: UInt64)
     async
     -> PumpStepResult
@@ -1135,10 +1151,7 @@ public actor PlaybackSession {
       guard token == generation, outputEpoch == epoch, acceptsVideo(media) else {
         return .progress
       }
-      let end = CMTimeAdd(
-        CMSampleBufferGetPresentationTimeStamp(media.sample),
-        CMSampleBufferGetDuration(media.sample))
-      if position.isNumeric, end.isNumeric, CMTimeCompare(end, position) <= 0 {
+      if videoIsLate(media, at: position) {
         _ = pending.remove(media)
         replay.removeAll { $0 === media }
         wake.signal()

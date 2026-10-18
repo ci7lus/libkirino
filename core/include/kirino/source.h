@@ -25,7 +25,10 @@ typedef struct {
   int64_t actual_offset;
 } KirinoSeekResult;
 
-/* read/seek/info are serialized by the caller's worker. read may wait for data;
+/* physical_offset and actual_offset are byte positions in the source resource.
+ * The initial read may begin at a nonzero position. Demux uses that position as
+ * its logical origin and reports observed physical coordinates on packets.
+ * read/seek/info are serialized by the caller's worker. read may wait for data;
  * cancel must unblock it. AGAIN is retried inside that worker, never given to
  * the TS demuxer as temporary EOF. Callbacks must not throw C++ exceptions.
  * cancel/retain/release must be thread-safe, including during open. */

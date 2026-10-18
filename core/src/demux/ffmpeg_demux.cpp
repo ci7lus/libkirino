@@ -163,7 +163,7 @@ KirinoStatus KirinoDemux::initialize() {
       return status;
     analysis.reset(created);
   }
-  io.attach(kirino_input_source(input.get()), analysis.get());
+  io.attach(kirino_input_source(input.get()), analysis.get(), info.observed_begin);
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                            std::chrono::steady_clock::now() - started)
                            .count();
@@ -279,7 +279,8 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
     auto *stream = format->streams[packet->native->stream_index];
     if (belongs && codec_id(stream->codecpar->codec_id) != KIRINO_CODEC_UNKNOWN) {
       auto *native = packet->native;
-      catalog_position = std::max(native->pos, avio_tell(avio));
+      catalog_position =
+          std::max(io.physical_position(native->pos), io.physical_position(avio_tell(avio)));
       auto type = kind(stream->codecpar->codec_id);
       auto stamp = native->dts != AV_NOPTS_VALUE ? native->dts : native->pts;
       if ((type == KIRINO_MEDIA_VIDEO || type == KIRINO_MEDIA_AUDIO) && stamp != AV_NOPTS_VALUE &&
@@ -304,7 +305,7 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
                       (native->flags & AV_PKT_FLAG_CORRUPT) != 0,
                       native->data,
                       static_cast<size_t>(native->size),
-                      native->pos,
+                      io.physical_position(native->pos),
                       (native->flags & AV_PKT_FLAG_KEY) != 0};
       *output = packet.release();
       return KIRINO_OK;

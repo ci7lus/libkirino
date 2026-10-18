@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "input/input_internal.hpp"
+#include <array>
 #include <kirino/analysis.h>
 #include <memory>
 
@@ -22,7 +23,8 @@ public:
   KirinoStatus status() const noexcept;
   KirinoSourceInfo info() const noexcept;
   void set_status(KirinoStatus) noexcept;
-  void attach(const KirinoSource &, KirinoAnalysis *);
+  void attach(const KirinoSource &, KirinoAnalysis *, uint64_t first_offset);
+  int64_t physical_position(int64_t logical) const noexcept;
   KirinoAnalysis *programs() const noexcept;
 
   KirinoSource original_source() const noexcept { return original; }
@@ -32,5 +34,15 @@ private:
   std::unique_ptr<InputReader> reader;
   std::unique_ptr<TSObserver> observer;
   uint64_t cursor = 0;
+  uint64_t origin = 0, logical_cursor = 0;
+  bool linear = true;
+
+  struct Mapping {
+    uint64_t logical, physical, size;
+  };
+
+  std::array<Mapping, 256> mappings{};
+  size_t mapping_head = 0, mapping_count = 0;
+  void remember(uint64_t logical, uint64_t physical, size_t count) noexcept;
 };
 } // namespace kirino

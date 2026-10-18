@@ -170,6 +170,35 @@ void backward_timestamp_epoch() {
   CHECK(changed);
 }
 
+void nonzero_physical_origin_preserves_catalog_and_packet_coordinates() {
+  constexpr uint64_t origin = 12345678;
+  fixture::OffsetSource memory(fixture::multiplex(false), origin);
+  auto source = memory.source();
+  KirinoDemuxConfig config{};
+  config.service_id = 100;
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  Demux demux(raw, kirino_demux_destroy);
+  KirinoMediaCatalog *catalog = nullptr;
+  CHECK_EQ(kirino_demux_media_catalog(raw, &catalog), KIRINO_OK);
+  auto *view = kirino_media_catalog_view(catalog);
+  CHECK_GT(view->track_count, 0);
+  for (size_t i = 0; i < view->track_count; ++i)
+    CHECK(view->tracks[i].observed_offset >= origin);
+  kirino_media_catalog_release(catalog);
+  KirinoPacket *first = nullptr;
+  CHECK_EQ(kirino_demux_next(raw, &first), KIRINO_OK);
+  Packet packet(first, kirino_packet_release);
+  CHECK(kirino_packet_view(first)->physical_offset >= int64_t(origin));
+  auto target = kirino_packet_view(first)->pts;
+  KirinoTime actual{};
+  CHECK_EQ(kirino_demux_seek(raw, target, &actual), KIRINO_OK);
+  KirinoPacket *next = nullptr;
+  CHECK_EQ(kirino_demux_next(raw, &next), KIRINO_OK);
+  Packet after(next, kirino_packet_release);
+  CHECK(kirino_packet_view(next)->physical_offset >= int64_t(origin));
+}
+
 int main() {
   try {
     for (auto size : {188, 192, 204})
@@ -181,7 +210,8 @@ int main() {
     missing_metadata_is_bounded();
     disconnect_is_not_finite_eof();
     backward_timestamp_epoch();
-    std::cout << "PASS demux 10\n";
+    nonzero_physical_origin_preserves_catalog_and_packet_coordinates();
+    std::cout << "PASS demux 11\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

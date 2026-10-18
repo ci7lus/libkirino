@@ -199,4 +199,49 @@ struct MemorySource {
             [](void *c) { --static_cast<MemorySource *>(c)->references; }};
   }
 };
+
+struct OffsetSource {
+  MemorySource memory;
+  uint64_t origin;
+
+  explicit OffsetSource(Bytes bytes, uint64_t start) : memory(std::move(bytes)), origin(start) {}
+
+  KirinoSource source() {
+    return {this,
+            [](void *c) {
+              auto &s = *static_cast<OffsetSource *>(c);
+              auto f = s.memory.source();
+              auto info = f.info(f.context);
+              info.length += s.origin;
+              return info;
+            },
+            [](void *c, uint8_t *out, size_t capacity) {
+              auto &s = *static_cast<OffsetSource *>(c);
+              auto f = s.memory.source();
+              auto result = f.read(f.context, out, capacity);
+              result.physical_offset += s.origin;
+              return result;
+            },
+            [](void *c, int64_t offset, KirinoSeekWhence whence) {
+              auto &s = *static_cast<OffsetSource *>(c);
+              auto f = s.memory.source();
+              if (whence == KIRINO_SEEK_SET) {
+                if (offset < 0 || uint64_t(offset) < s.origin)
+                  return KirinoSeekResult{KIRINO_UNSUPPORTED, -1};
+                offset -= int64_t(s.origin);
+              }
+              auto result = f.seek(f.context, offset, whence);
+              if (result.status == KIRINO_OK)
+                result.actual_offset += int64_t(s.origin);
+              return result;
+            },
+            [](void *c) {
+              auto &s = *static_cast<OffsetSource *>(c);
+              auto f = s.memory.source();
+              f.cancel(f.context);
+            },
+            [](void *c) { ++static_cast<OffsetSource *>(c)->memory.references; },
+            [](void *c) { --static_cast<OffsetSource *>(c)->memory.references; }};
+  }
+};
 } // namespace fixture

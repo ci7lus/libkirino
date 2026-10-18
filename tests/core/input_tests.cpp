@@ -242,7 +242,9 @@ void prefix_observed_once_and_actual_seek() {
   config.identity = input->identity;
   auto analysis = si_test::analysis(&config);
   kirino::SourceIO io(source);
-  io.attach(kirino_input_source(input), analysis.get());
+  KirinoInputInfo input_info{};
+  kirino_input_info(input, &input_info);
+  io.attach(kirino_input_source(input), analysis.get(), input_info.observed_begin);
   KirinoAnalysisProgress p{};
   CHECK_EQ(kirino_analysis_progress(analysis.get(), &p), KIRINO_OK);
   CHECK_EQ(p.input_bytes, 0);
@@ -352,6 +354,27 @@ void changed_source_is_terminal() {
   CHECK_EQ(demux.io.read(buffer, sizeof(buffer)), AVERROR(EIO));
   CHECK_EQ(input.calls, 1);
 }
+
+void discontinuous_physical_positions_are_bounded_and_never_inferred() {
+  fixture::MemorySource memory(fixture::Bytes(188 * 512, 0xff));
+  auto source = memory.source();
+  source.read = [](void *context, uint8_t *out, size_t capacity) {
+    auto &input = *static_cast<fixture::MemorySource *>(context);
+    auto original = input.source();
+    auto result = original.read(context, out, std::min(capacity, size_t(188)));
+    result.physical_offset *= 2;
+    return result;
+  };
+  kirino::SourceIO io(source);
+  std::array<uint8_t, 188> buffer{};
+  for (size_t n = 0; n < 512; ++n) {
+    CHECK_EQ(io.read(buffer.data(), int(buffer.size())), 188);
+    CHECK_EQ(io.physical_position(int64_t(n * 188 + 50)), int64_t(n * 376 + 50));
+  }
+  CHECK_EQ(io.physical_position(0), -1);
+  CHECK_EQ(io.physical_position(512 * 188 + 1), -1);
+  CHECK(io.seek(0, AVSEEK_SIZE) < 0);
+}
 } // namespace
 
 int main() {
@@ -369,7 +392,8 @@ int main() {
     public_seek_starts_acquisition();
     size_and_seek_use_current_capabilities();
     changed_source_is_terminal();
-    std::cout << "PASS input 13\n";
+    discontinuous_physical_positions_are_bounded_and_never_inferred();
+    std::cout << "PASS input 14\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

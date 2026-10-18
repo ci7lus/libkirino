@@ -123,7 +123,7 @@ KirinoStatus KirinoDemux::inspect_headers() {
   for (unsigned i = 0; i < format->nb_streams; ++i)
     if (!observed.contains(int(i)))
       clear_metadata(*format->streams[i]->codecpar);
-  catalog_position = avio_tell(avio);
+  catalog_position = io.physical_position(avio_tell(avio));
   for (unsigned i = 0; i < format->nb_programs; ++i) {
     auto *p = format->programs[i];
     if ((!config.service_id || p->program_num == config.service_id) && p->nb_stream_indexes) {

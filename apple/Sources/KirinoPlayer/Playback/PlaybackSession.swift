@@ -44,7 +44,7 @@ public actor PlaybackSession {
       return nil
     }
     if let catalog {
-      guard p.stamp.observation == catalog.observation else { return nil }
+      guard p.stamp.observation?.source == catalog.sourceID else { return nil }
     } else {
       guard p.stamp.observation?.source == source?.sourceID else { return nil }
     }

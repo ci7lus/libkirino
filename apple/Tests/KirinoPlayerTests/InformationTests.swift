@@ -7,6 +7,38 @@ import XCTest
 @testable import KirinoPlayer
 
 final class InformationTests: XCTestCase, @unchecked Sendable {
+  @OutputActor func testReceivedInformationHasItsOwnAcquisitionEpoch() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let worker = FakeMediaWorker()
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { worker })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/unused.ts")))
+    var q = KirinoAcquisitionSummary()
+    q.observation = KirinoObservationID(
+      source: KirinoSourceID(value: catalog.sourceID.value),
+      acquisition_epoch: catalog.observation.acquisitionEpoch + 1)
+    var format = KirinoInputInfo()
+    format.source = q.observation.source
+    format.outer = KIRINO_OUTER_TS188
+    format.inner = KIRINO_INNER_TS
+    format.state = KIRINO_INPUT_IDENTIFIED
+    worker.information?.publish(
+      NativeInformationPublication(
+        generation: await session.generation, summary: q,
+        format: InputFormatInformation(format), time: RecordingTimeInformation(.init()),
+        si: nil, clock: nil))
+    let input = await session.inputInformation()
+    XCTAssertEqual(input.state, .available)
+    XCTAssertEqual(input.format?.inner, .ts)
+    XCTAssertEqual(
+      input.stamp.observation?.acquisitionEpoch, catalog.observation.acquisitionEpoch + 1)
+    let tracks = await session.trackInformation()
+    XCTAssertEqual(tracks.observation, catalog.observation)
+    let si = await session.serviceInformation()
+    XCTAssertEqual(si.stamp.observation, input.stamp.observation)
+    await session.stop()
+  }
   func testInitialInformationPrecedesCatalogAcknowledgement() async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

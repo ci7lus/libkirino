@@ -5,6 +5,10 @@ import CoreVideo
 import Foundation
 import IOSurface
 
+#if os(macOS)
+  import CoreAudio
+#endif
+
 // Notification registration is confined to the output actor; Foundation permits
 // removal on the thread performing final release.
 private final class NotificationTokens: @unchecked Sendable {
@@ -174,6 +178,46 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     let muted = requestedMute || !running
     if audio.isMuted != muted { audio.isMuted = muted }
   }
+  private func audioDrainSeconds() -> Double {
+    #if os(macOS)
+      func property<T>(
+        _ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+        _ scope: AudioObjectPropertyScope, initial: T
+      ) -> T? {
+        var address = AudioObjectPropertyAddress(
+          mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        var value = initial
+        var size = UInt32(MemoryLayout<T>.size)
+        let status = withUnsafeMutableBytes(of: &value) {
+          AudioObjectGetPropertyData(object, &address, 0, nil, &size, $0.baseAddress!)
+        }
+        return status == noErr ? value : nil
+      }
+      guard
+        let device = property(
+          AudioObjectID(kAudioObjectSystemObject),
+          kAudioHardwarePropertyDefaultOutputDevice,
+          kAudioObjectPropertyScopeGlobal, initial: AudioObjectID(0)),
+        let frames = property(
+          device, kAudioDevicePropertyBufferFrameSize,
+          kAudioObjectPropertyScopeGlobal, initial: UInt32(0)),
+        let latency = property(
+          device, kAudioDevicePropertyLatency,
+          kAudioObjectPropertyScopeOutput, initial: UInt32(0)),
+        let safety = property(
+          device, kAudioDevicePropertySafetyOffset,
+          kAudioObjectPropertyScopeOutput, initial: UInt32(0)),
+        let rate = property(
+          device, kAudioDevicePropertyNominalSampleRate,
+          kAudioObjectPropertyScopeGlobal, initial: Double(0)), rate > 0
+      else { return 0 }
+      let seconds = (Double(frames) + Double(latency) + Double(safety)) / rate
+    #else
+      let session = AVAudioSession.sharedInstance()
+      let seconds = session.ioBufferDuration + session.outputLatency
+    #endif
+    return seconds.isFinite ? min(1, max(0, seconds)) : 0
+  }
   func flushVideo() async -> Bool {
     let gate = FlushCompletion()
     return await gate.wait { done in
@@ -230,6 +274,9 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
       if difference.isFinite && abs(difference) < 0.000001
         && CMTimebaseGetRate(synchronizer.timebase) == 0
       {
+        do {
+          try await Task.sleep(for: .seconds(audioDrainSeconds()))
+        } catch { return false }
         return true
       }
       try? await Task.sleep(for: .milliseconds(1))

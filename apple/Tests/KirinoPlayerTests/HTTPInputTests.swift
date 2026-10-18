@@ -205,6 +205,38 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
     } catch { inputAssertEqual(error as? InputFailure, .cancelled) }
   }
 
+  func testCancellationRacingRequestCreationLeavesNoConnection() async throws {
+    let server = try HTTPFixtureServer(.persistent, body: Data(repeating: 0, count: 8192))
+    defer { server.stop() }
+    for _ in 0..<64 {
+      let release = HeaderGate()
+      let entered = expectation(description: "headers entered")
+      let input = HTTPInput(
+        request: HTTPRequest(
+          url: server.url, kind: .live,
+          headers: {
+            entered.fulfill()
+            await release.wait()
+            return [:]
+          }))
+      let opening = Task { try await input.open() }
+      await fulfillment(of: [entered], timeout: 2)
+      let cancel = Task.detached {
+        await release.signal()
+        await Task.yield()
+        input.cancel()
+      }
+      _ = try? await opening.value
+      await cancel.value
+      inputAssertEqual(await InputTestDriver.read(input), .failure(.cancelled))
+    }
+    let deadline = ContinuousClock.now + .seconds(3)
+    while server.activeConnections > 0 && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(2))
+    }
+    XCTAssertEqual(server.activeConnections, 0)
+  }
+
   func testFiniteStreamingEOFIncludingEmptyRecording() async throws {
     for size in [0, 31] {
       let server = try HTTPFixtureServer(.ignored, size: size)

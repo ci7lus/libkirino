@@ -96,6 +96,10 @@ private final class HTTPConnection: @unchecked Sendable {
     session = URLSession(configuration: configuration)
   }
 
+  // A cancelled producer can still be entering URLSession.bytes. Its retained
+  // connection keeps the session valid until that request has been cancelled.
+  deinit { session.invalidateAndCancel() }
+
   var capabilities: InputCapabilities { lock.withLock { info } }
   var identityWitness: InputWitness {
     lock.withLock {
@@ -187,12 +191,13 @@ private final class HTTPConnection: @unchecked Sendable {
     revision &+= 1
     let target = buffer
     let task = producer
+    let transport = networkTask
     producer = nil
     networkTask = nil
     lock.unlock()
     target.cancel()
     task?.cancel()
-    session.invalidateAndCancel()
+    transport?.cancel()
     opening?.resume(throwing: InputFailure.cancelled)
   }
 

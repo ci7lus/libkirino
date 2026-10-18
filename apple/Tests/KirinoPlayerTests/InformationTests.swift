@@ -7,6 +7,26 @@ import XCTest
 @testable import KirinoPlayer
 
 final class InformationTests: XCTestCase, @unchecked Sendable {
+  func testInitialInformationPrecedesCatalogAcknowledgement() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let prepared = try PreparedSource(
+      .file(root.appendingPathComponent(".local/fixtures/p3-audio-only.ts")))
+    let worker = MediaWorker()
+    worker.start(
+      source: prepared, purpose: .prepare, serviceID: nil, generation: 17, seekTo: nil)
+    var events = worker.events.makeAsyncIterator()
+    let event = await events.next()
+    let information = worker.information?.latest()
+    worker.cancel()
+    await worker.join()
+    guard case .catalog(let catalog, _) = event else {
+      return XCTFail("worker did not prepare the catalog")
+    }
+    XCTAssertNotNil(information)
+    XCTAssertEqual(information?.format.inner, .ts)
+    XCTAssertEqual(information?.stamp.observation, catalog.observation)
+  }
   private func analysis() throws -> OpaquePointer {
     var c = KirinoAnalysisConfig()
     c.mode = KIRINO_ANALYSIS_CONTINUOUS

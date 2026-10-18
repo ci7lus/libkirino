@@ -318,14 +318,6 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       var capabilities = prepared.capabilities(for: opened, format: format, time: time)
       let summary = copyCatalog(catalog, capabilities: capabilities)
       kirino_media_catalog_release(catalog)
-      guard events.send(.catalog(summary, generation: generation)) else { return }
-      var captionHandle = kirino_apple_worker_captions(worker)
-      var captions = captionHandle.map {
-        CaptionTimeline(adopting: $0)
-      }
-      if let captions {
-        guard events.send(.captions(captions, generation: generation)) else { return }
-      }
       var retainedSI: NativeSIInformation?
       var retainedClock: NativeCorrelation?
       var lastSummary = KirinoAcquisitionSummary()
@@ -378,6 +370,14 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       }
       publishInformation(force: true)
       defer { publishInformation(force: true) }
+      guard events.send(.catalog(summary, generation: generation)) else { return }
+      var captionHandle = kirino_apple_worker_captions(worker)
+      var captions = captionHandle.map {
+        CaptionTimeline(adopting: $0)
+      }
+      if let captions {
+        guard events.send(.captions(captions, generation: generation)) else { return }
+      }
       var handled: AudioSelectionCommand?
       var handledVideo: VideoSelectionCommand?
       var lastVideoResult: TrackSelectionResult?

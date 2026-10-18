@@ -71,13 +71,15 @@ struct VideoRendererHandle: @unchecked Sendable {
         forName: NSNotification.Name.AVSampleBufferAudioRendererWasFlushedAutomatically,
         object: audio, queue: nil
       ) { [weak self] notification in
-        let time = (notification.userInfo?[AVSampleBufferAudioRendererFlushTimeKey] as? NSValue)?
+        let time =
+          (notification.userInfo?[AVSampleBufferAudioRendererFlushTimeKey] as? NSValue)?
           .timeValue
         Task { @OutputActor in self?.onEvent?(.automaticFlush(at: time)) }
       })
     notifications.values.append(
       center.addObserver(
-        forName: NSNotification.Name.AVSampleBufferAudioRendererOutputConfigurationDidChange,
+        forName: NSNotification.Name
+          .AVSampleBufferAudioRendererOutputConfigurationDidChange,
         object: audio, queue: nil
       ) { [weak self] _ in
         Task { @OutputActor in self?.onEvent?(.routeChanged) }
@@ -123,13 +125,40 @@ struct VideoRendererHandle: @unchecked Sendable {
     audio.isMuted = muted
   }
   func flushAudio() { audio.flush() }
+  func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool {
+    audio.flush()
+    let gate = FlushCompletion()
+    guard
+      await gate.wait({ done in
+        video.flush(removingDisplayedImage: false, completionHandler: done)
+      })
+    else {
+      return false
+    }
+    guard
+      let expected = CMSampleBufferGetImageBuffer(sample).flatMap({
+        CVPixelBufferGetIOSurface($0)?.takeUnretainedValue()
+      })
+    else {
+      return false
+    }
+    video.enqueue(sample)
+    let deadline = ContinuousClock.now + .seconds(1)
+    while ContinuousClock.now < deadline {
+      if observePresentation().surfaceID == IOSurfaceGetID(expected) { return true }
+      if video.status == .failed { return false }
+      try? await Task.sleep(for: .milliseconds(1))
+    }
+    return false
+  }
   func observePresentation() -> OutputPresentation {
     let buffer = video.displayedPixelBuffer()
     let clock = currentTime
     let surfaceID = buffer.flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }.map {
       IOSurfaceGetID($0)
     }
-    return OutputPresentation(clock: clock, videoWasDisplayed: buffer != nil, surfaceID: surfaceID)
+    return OutputPresentation(
+      clock: clock, videoWasDisplayed: buffer != nil, surfaceID: surfaceID)
   }
   func flush(at time: CMTime) async -> Bool {
     audio.flush()

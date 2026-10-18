@@ -8,6 +8,7 @@ extern "C" {
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -196,6 +197,86 @@ extern "C" KirinoStatus kirino_apple_copy_pixel_buffer(const KirinoFrame *frame,
       metadata(pixel.value, v);
       *out = pixel.value;
       pixel.value = nullptr;
+      return KIRINO_OK;
+    }
+  });
+}
+
+extern "C" KirinoStatus kirino_apple_copy_video_sample(CMSampleBufferRef source, size_t max_bytes,
+                                                       CMSampleBufferRef *out, size_t *bytes) {
+  if (!out || !bytes)
+    return KIRINO_INVALID_DATA;
+  *out = nullptr;
+  *bytes = 0;
+  auto image = source ? CMSampleBufferGetImageBuffer(source) : nullptr;
+  if (!image || !CMSampleBufferIsValid(source))
+    return KIRINO_INVALID_DATA;
+  auto format = CVPixelBufferGetPixelFormatType(image);
+  bool ten_bit = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                 format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+  if (!ten_bit && format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+      format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+    return KIRINO_UNSUPPORTED;
+  auto width = CVPixelBufferGetWidth(image);
+  auto height = CVPixelBufferGetHeight(image);
+  if (!width || !height || width > 3840 || height > 2160 || CVPixelBufferGetPlaneCount(image) != 2)
+    return KIRINO_UNSUPPORTED;
+  if ((width * height * 3 * (ten_bit ? 2 : 1) + 1) / 2 > max_bytes)
+    return KIRINO_LIMIT;
+  return kirino::api::boundary([&] {
+    @autoreleasepool {
+      CFGuard<CVPixelBufferRef> copy;
+      NSDictionary *attrs = @{
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
+        (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey : @YES
+      };
+      if (CVPixelBufferCreate(nullptr, width, height, format, (__bridge CFDictionaryRef)attrs,
+                              &copy.value) != kCVReturnSuccess)
+        return KIRINO_NO_MEMORY;
+      auto size = CVPixelBufferGetDataSize(copy.value);
+      if (size > max_bytes)
+        return KIRINO_LIMIT;
+      if (CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+        return KIRINO_IO_ERROR;
+      if (CVPixelBufferLockBaseAddress(copy.value, 0) != kCVReturnSuccess) {
+        CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+        return KIRINO_IO_ERROR;
+      }
+      for (size_t plane = 0; plane < 2; ++plane) {
+        auto rows = CVPixelBufferGetHeightOfPlane(copy.value, plane);
+        auto stride = CVPixelBufferGetBytesPerRowOfPlane(copy.value, plane);
+        auto source_stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane);
+        auto *destination =
+            static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(copy.value, plane));
+        auto *input =
+            static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(image, plane));
+        for (size_t row = 0; row < rows; ++row) {
+          memset(destination + row * stride, 0, stride);
+          memcpy(destination + row * stride, input + row * source_stride,
+                 std::min(stride, source_stride));
+        }
+      }
+      CVPixelBufferUnlockBaseAddress(copy.value, 0);
+      CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+      CVBufferPropagateAttachments(image, copy.value);
+      CFGuard<CMVideoFormatDescriptionRef> description;
+      if (CMVideoFormatDescriptionCreateForImageBuffer(nullptr, copy.value, &description.value) !=
+          noErr)
+        return KIRINO_IO_ERROR;
+      CMSampleTimingInfo timing{CMSampleBufferGetDuration(source),
+                                CMSampleBufferGetPresentationTimeStamp(source),
+                                CMSampleBufferGetDecodeTimeStamp(source)};
+      CFGuard<CMSampleBufferRef> sample;
+      if (CMSampleBufferCreateReadyWithImageBuffer(nullptr, copy.value, description.value, &timing,
+                                                   &sample.value) != noErr)
+        return KIRINO_IO_ERROR;
+      auto attachments = CMSampleBufferGetSampleAttachmentsArray(sample.value, true);
+      auto attachment = static_cast<CFMutableDictionaryRef>(
+          const_cast<void *>(CFArrayGetValueAtIndex(attachments, 0)));
+      CFDictionarySetValue(attachment, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+      *bytes = size;
+      *out = sample.value;
+      sample.value = nullptr;
       return KIRINO_OK;
     }
   });

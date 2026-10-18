@@ -8,7 +8,7 @@ import XCTest
 
 @testable import KirinoPlayer
 
-private final class DecodedFrame: @unchecked Sendable {
+final class DecodedFrame: @unchecked Sendable {
   let pointer: OpaquePointer
   init(_ pointer: OpaquePointer) { self.pointer = pointer }
   deinit { kirino_frame_release(pointer) }
@@ -35,7 +35,7 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
       URL(fileURLWithPath: expected).resolvingSymlinksInPath().path
     )
   }
-  private func frame(_ fixture: String, kind: KirinoMediaKind, hardware: Bool = false) async throws
+  static func frame(_ fixture: String, kind: KirinoMediaKind, hardware: Bool = false) async throws
     -> DecodedFrame
   {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -103,7 +103,7 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
 
   func testSoftwareAndHardwarePixelsOutliveFrameAndDecoder() async throws {
     for hardware in [false, true] {
-      var frame: DecodedFrame? = try await frame(
+      var frame: DecodedFrame? = try await Self.frame(
         hardware ? "avc-stereo" : "mpeg2-mono", kind: KIRINO_MEDIA_VIDEO, hardware: hardware)
       var pixel: Unmanaged<CVPixelBuffer>?
       let result = kirino_apple_copy_pixel_buffer(frame!.pointer, &pixel)
@@ -125,7 +125,7 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
 
   func testPCMOutlivesFrameForMonoStereoAndSurround() async throws {
     for (fixture, channels) in [("mpeg2-mono", 1), ("avc-stereo", 2), ("mpeg2-surround", 6)] {
-      var frame: DecodedFrame? = try await frame(fixture, kind: KIRINO_MEDIA_AUDIO)
+      var frame: DecodedFrame? = try await Self.frame(fixture, kind: KIRINO_MEDIA_AUDIO)
       let view = kirino_frame_view(frame!.pointer)!.pointee
       let samples = view.sample_count
       inputAssertEqual(view.sample_format, KIRINO_SAMPLE_F32)
@@ -166,7 +166,8 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
 
   func testFullRangeStorageAndUnknownColourAttachments() async throws {
     for hardware in [false, true] {
-      let decoded = try await frame("p3-full-range", kind: KIRINO_MEDIA_VIDEO, hardware: hardware)
+      let decoded = try await Self.frame(
+        "p3-full-range", kind: KIRINO_MEDIA_VIDEO, hardware: hardware)
       let view = kirino_frame_view(decoded.pointer)!.pointee
       inputAssertEqual(view.colour_range, KIRINO_RANGE_FULL)
       var pixel: Unmanaged<CVPixelBuffer>?
@@ -196,7 +197,7 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
 
   func testKnownSDRColourAndNonSquarePixels() async throws {
     for hardware in [false, true] {
-      let decoded = try await frame("p3-colour", kind: KIRINO_MEDIA_VIDEO, hardware: hardware)
+      let decoded = try await Self.frame("p3-colour", kind: KIRINO_MEDIA_VIDEO, hardware: hardware)
       let view = kirino_frame_view(decoded.pointer)!.pointee
       inputAssertEqual(view.colour_primaries, 1)
       inputAssertEqual(view.colour_transfer, 1)

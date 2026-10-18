@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
+import CoreVideo
+import KirinoAppleBridge
 
 @OutputActor final class AppleOutput: OutputClock {
   let backend: any OutputBackend
@@ -12,12 +14,68 @@ import CoreMedia
   private var revision: UInt64 = 0
   private var audioSelectionRevision: UInt64 = 0
   private var physicalFlush: Task<Bool, Never>?
+  private var frozen: FrozenVideo?
   var currentTime: CMTime { backend.currentTime }
   func observePresentation() -> OutputPresentation { backend.observePresentation() }
 
+  func freezeDisplayed(
+    scope: PresentationScope, candidates: [OwnedMedia],
+    captions: CaptionPresentationMailbox, captionScope: CaptionScope, maxBytes: Int
+  ) async -> FrozenPresentationResult {
+    revision &+= 1
+    let request = revision
+    blocked = true
+    backend.setRate(0, at: .invalid)
+    backend.flushAudio()
+    if let previous = physicalFlush { _ = await previous.value }
+    guard request == revision else { return .unavailable(.rendererFailed) }
+    let observed = backend.observePresentation()
+    guard observed.videoWasDisplayed, let surface = observed.surfaceID else {
+      return .unavailable(.noDisplayedVideo)
+    }
+    guard
+      let media = candidates.first(where: { OutputHistory.matches($0, surfaceID: surface) }),
+      let image = CMSampleBufferGetImageBuffer(media.sample),
+      let metadata = CVBufferCopyAttachment(
+        image, "org.libkirino.presentation" as CFString, nil)
+        as? [String: NSNumber],
+      metadata["workerGeneration"]?.uint64Value == scope.generation
+    else { return .unavailable(.unknownSurface) }
+    var copy: Unmanaged<CMSampleBuffer>?
+    var bytes = 0
+    let status = kirino_apple_copy_video_sample(media.sample, max(0, maxBytes), &copy, &bytes)
+    guard status == KIRINO_OK, let copy = copy?.takeRetainedValue() else {
+      return .unavailable(status == KIRINO_LIMIT ? .limit : .unsupportedPixelFormat)
+    }
+    captions.seal(scope: captionScope)
+    let identity = PresentationIdentity(
+      scope: scope, nativeEpoch: media.nativeEpoch, trackID: media.trackID,
+      pts: PlaybackTime(
+        CMSampleBufferGetPresentationTimeStamp(media.sample), epoch: scope.epoch),
+      duration: PlaybackTime(CMSampleBufferGetDuration(media.sample), epoch: scope.epoch))
+    let video = FrozenVideo(
+      sample: copy, bytes: bytes, identity: identity, captions: captions,
+      captionScope: captionScope)
+    let replaced = await discardPendingKeepingFrozen(video)
+    guard replaced, request == revision else { return .unavailable(.rendererFailed) }
+    frozen = video
+    return video.presentation
+  }
+
+  func frozenPresentation() -> FrozenPresentationResult {
+    frozen?.presentation ?? .unavailable(.noDisplayedVideo)
+  }
+
+  func discardPendingKeepingFrozen(_ video: FrozenVideo) async -> Bool {
+    return await backend.replaceDisplayed(with: video.sample)
+  }
+
+  func releaseFrozen() { frozen = nil }
+
   init(backend: any OutputBackend) {
     self.backend = backend
-    let stream = AsyncStream.makeStream(of: OutputEvent.self, bufferingPolicy: .bufferingNewest(32))
+    let stream = AsyncStream.makeStream(
+      of: OutputEvent.self, bufferingPolicy: .bufferingNewest(32))
     events = stream.stream
     continuation = stream.continuation
     backend.onEvent = { [weak self] event in self?.receive(event) }
@@ -59,7 +117,8 @@ import CoreMedia
     guard epoch == videoEpoch else { return .stale }
     return backend.enqueueVideo(sample)
   }
-  func enqueueAudio(_ sample: CMSampleBuffer, epoch: UInt64, revision: UInt64 = 0) -> EnqueueResult
+  func enqueueAudio(_ sample: CMSampleBuffer, epoch: UInt64, revision: UInt64 = 0)
+    -> EnqueueResult
   {
     guard !failed else { return .failed }
     guard !blocked else { return .backpressure }

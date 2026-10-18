@@ -22,6 +22,7 @@ import CoreMedia
   func setVolume(_ volume: Float, muted: Bool)
   func flush(at: CMTime) async -> Bool
   func flushAudio()
+  func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool
   func observePresentation() -> OutputPresentation
 }
 struct OutputPresentation: Sendable {

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
+import CoreVideo
+import IOSurface
 
 @testable import KirinoPlayer
 
@@ -12,6 +14,22 @@ import CoreMedia
   private(set) var muted = false
   var outputVolume: Float { muted ? 0 : savedVolume }
   private(set) var audioFlushCount = 0
+  var displayedSample: CMSampleBuffer?
+  var pendingVideoCount = 0
+  func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool {
+    displayedSample = sample
+    pendingVideoCount = 0
+    flushAudio()
+    return true
+  }
+  func observePresentation() -> OutputPresentation {
+    let surface = displayedSample.flatMap { CMSampleBufferGetImageBuffer($0) }
+      .flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }.map {
+        IOSurfaceGetID($0)
+      }
+    return OutputPresentation(
+      clock: currentTime, videoWasDisplayed: displayedSample != nil, surfaceID: surface)
+  }
   func flushAudio() { audioFlushCount += 1 }
   var onEvent: (@OutputActor (OutputEvent) -> Void)?
   var autoComplete = false
@@ -31,6 +49,7 @@ import CoreMedia
   }
   func enqueueVideo(_ sample: CMSampleBuffer) -> EnqueueResult {
     if videoResult == .accepted {
+      pendingVideoCount += 1
       videoPTS.append(CMSampleBufferGetPresentationTimeStamp(sample))
       mediaKinds.append(.video)
     }

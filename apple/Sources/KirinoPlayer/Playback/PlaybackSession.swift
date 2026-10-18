@@ -204,8 +204,7 @@ public actor PlaybackSession {
   }
   public func setCaptionsVisible(_ value: Bool) async {
     captionsVisible = value
-    captionRevision &+= 1
-    captionPresentation.update(captionScope)
+    captionPresentation.setVisible(value)
     if value { requestCaptions(at: await output.currentTime) }
   }
   var captionDecodeCount: UInt64 { captions?.stats.fed ?? 0 }

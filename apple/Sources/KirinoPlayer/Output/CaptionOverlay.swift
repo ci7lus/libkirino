@@ -4,9 +4,9 @@ import Foundation
 import KirinoAppleBridge
 import QuartzCore
 
-struct CaptionScope: Sendable, Equatable {
-  let generation: UInt64
-  let revision: UInt64
+public struct CaptionScope: Sendable, Equatable {
+  public let generation: UInt64
+  public let revision: UInt64
 }
 final class CaptionPresentationMailbox: @unchecked Sendable {
   enum Command: Sendable {
@@ -47,6 +47,7 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
       }
     }
   }
+  private let didApply: @Sendable () -> Void
   private let apply: @MainActor @Sendable (Command) -> Void
   private let coverIsReady: @MainActor @Sendable () -> Bool
   private let lock = NSLock()
@@ -84,8 +85,10 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
   }
   init(
     apply: @escaping @MainActor @Sendable (Command) -> Void,
-    coverIsReady: @escaping @MainActor @Sendable () -> Bool = { true }
+    coverIsReady: @escaping @MainActor @Sendable () -> Bool = { true },
+    didApply: @escaping @Sendable () -> Void = {}
   ) {
+    self.didApply = didApply
     self.apply = apply
     self.coverIsReady = coverIsReady
   }
@@ -192,6 +195,7 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
         case .visibility, .holdFrozen: break
         }
       }
+      didApply()
       switch command {
       case .holdFrozen, .restoreFrozen: probeCover()
       default: break

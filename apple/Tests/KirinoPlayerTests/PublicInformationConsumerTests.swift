@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoPlayer
+import XCTest
+
+final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
+  func testEmptyPublicSessionHasReasonedOwnedInformation() async {
+    let session = await PlaybackSession()
+    let input = await session.inputInformation()
+    let tracks = await session.trackInformation()
+    let services = await session.serviceInformation()
+    let shown = await session.presentedProgramInformation()
+    let presentation = await session.presentationInformation()
+    XCTAssertEqual(input.state, .unobserved)
+    XCTAssertTrue(tracks.tracks.isEmpty)
+    XCTAssertEqual(services.state, .unobserved)
+    XCTAssertEqual(shown.state, .unknown)
+    XCTAssertNil(presentation.identity)
+    await session.stop()
+    XCTAssertTrue(services.programs.isEmpty)
+  }
+  func testUnsupportedTLVStillReportsIdentifiedInput() async throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(
+      UUID().uuidString + ".tlv")
+    let packet: [UInt8] = [0x7f, 0xff, 0, 4, 255, 255, 255, 255]
+    try Data(packet + packet + packet).write(to: file)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let session = await PlaybackSession()
+    do {
+      _ = try await session.prepare(.file(file))
+      XCTFail("TLV started playback")
+    } catch {}
+    let input = await session.inputInformation()
+    XCTAssertEqual(input.format?.outer, .tlv)
+    XCTAssertEqual(input.format?.state, .identified)
+    XCTAssertEqual(input.capabilities?.timeSeek, .unsupported)
+    await session.stop()
+  }
+
+}

@@ -401,6 +401,13 @@ static void resource_start_utc_needs_an_observed_origin_clock() {
     CHECK(v.recording_start_utc_lower.valid);
     CHECK_EQ(v.recording_start_utc_lower.value, 900000);
     CHECK_EQ(v.recording_start_utc_upper.value, 2000000);
+    KirinoClockPublication *publication = nullptr;
+    CHECK_EQ(kirino_analysis_clock_publication(a.get(), &publication), KIRINO_OK);
+    KirinoTime lower{}, upper{};
+    CHECK(kirino_clock_publication_recording_start(publication, &lower, &upper));
+    CHECK_EQ(lower.value, v.recording_start_utc_lower.value);
+    CHECK_EQ(upper.value, v.recording_start_utc_upper.value);
+    kirino_clock_publication_release(publication);
     CHECK_EQ(v.intervals[0].first_pcr_offset, 6u);
   }
   {

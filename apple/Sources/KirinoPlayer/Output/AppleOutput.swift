@@ -58,7 +58,7 @@ import KirinoAppleBridge
       duration: PlaybackTime(CMSampleBufferGetDuration(media.sample), epoch: scope.epoch))
     let video = FrozenVideo(
       sample: copy, bytes: bytes, identity: identity, captions: captions,
-      captionScope: captionScope)
+      captionScope: captionScope, proof: media.clockProof)
     let task = Task { @OutputActor [backend] in
       await backend.replaceDisplayed(with: video.sample)
     }

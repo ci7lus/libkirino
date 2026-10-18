@@ -26,28 +26,28 @@ private final class FrozenCaptionReceipt: @unchecked Sendable {
   }
 }
 
-struct PresentationScope: Sendable, Equatable {
-  let sourceID: PlaybackSourceID
-  let generation: UInt64
-  let epoch: UInt64
+public struct PresentationScope: Sendable, Equatable {
+  public let sourceID: PlaybackSourceID
+  public let generation: UInt64
+  public let epoch: UInt64
 }
 
-struct PresentationIdentity: Sendable, Equatable {
-  let scope: PresentationScope
-  let nativeEpoch: UInt64
-  let trackID: PlaybackTrackID
-  let pts: PlaybackTime
-  let duration: PlaybackTime
+public struct PresentationIdentity: Sendable, Equatable {
+  public let scope: PresentationScope
+  public let nativeEpoch: UInt64
+  public let trackID: PlaybackTrackID
+  public let pts: PlaybackTime
+  public let duration: PlaybackTime
 }
 
-struct AppliedCaptionSnapshot: Sendable {
-  let scope: CaptionScope
-  let sequence: UInt64
-  let image: CaptionImage?
-  let position: PlaybackTime?
+public struct AppliedCaptionSnapshot: Sendable {
+  public let scope: CaptionScope
+  public let sequence: UInt64
+  public let image: CaptionImage?
+  public let position: PlaybackTime?
 }
 
-enum FrozenPresentationUnavailable: Sendable, Equatable {
+public enum FrozenPresentationUnavailable: Sendable, Equatable {
   case noDisplayedVideo, unknownSurface, unsupportedPixelFormat, limit
   case rendererFailed, captionApplying, captionUnobserved
 }
@@ -79,11 +79,14 @@ struct FrozenVideo: @unchecked Sendable {
   let identity: PresentationIdentity
   let captions: CaptionPresentationMailbox
   let captionScope: CaptionScope
+  let proof: NativeClockProof?
   private let receipt: FrozenCaptionReceipt
   init(
     sample: CMSampleBuffer, bytes: Int, identity: PresentationIdentity,
-    captions: CaptionPresentationMailbox, captionScope: CaptionScope
+    captions: CaptionPresentationMailbox, captionScope: CaptionScope,
+    proof: NativeClockProof? = nil
   ) {
+    self.proof = proof
     self.sample = sample
     self.bytes = bytes
     self.identity = identity

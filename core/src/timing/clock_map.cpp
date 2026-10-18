@@ -3,6 +3,7 @@
 #include "catalog/catalog_internal.hpp"
 #include "input/input_internal.hpp"
 #include <algorithm>
+#include <cstring>
 using namespace kirino::timing;
 using namespace kirino::analysis;
 
@@ -63,8 +64,18 @@ KirinoClockPointView project_clock(const KirinoClockEvidence &e, const IntervalS
 }
 
 ClockJournal::ClockJournal(KirinoAnalysis &a) : analysis(a) {
+  auto owner = std::make_shared<KirinoClockJournalIdentity>();
+  owner->reservation = std::make_unique<Reservation>(a.budget, Usage{0, 0, sizeof(*owner) + 64, 0});
+  journal = std::move(owner);
   reservation =
       std::make_unique<Reservation>(a.budget, Usage{0, sizeof(*this) + 64, sizeof(*this) + 64, 0});
+}
+
+void ClockJournal::invalidate_history() {
+  if (analysis.summary.program_history_revision == UINT64_MAX)
+    throw Limit{};
+  ++analysis.summary.program_history_revision;
+  history_cache.reset();
 }
 
 void ClockJournal::changed() {
@@ -72,6 +83,7 @@ void ClockJournal::changed() {
     throw Limit{};
   ++revision;
   cache.reset();
+  publication_cache.reset();
 }
 
 void ClockJournal::first_offset(uint64_t offset) {
@@ -172,7 +184,7 @@ void ClockJournal::reset(uint64_t offset) {
   repeat_pf_mask = 0;
   evicted_pf_services = {};
   evicted_pf_count = 0;
-  history_cache.reset();
+  invalidate_history();
   sid = tsid = 0;
   onid.reset();
   pcr_pid = 0x1fff;
@@ -308,7 +320,7 @@ bool ClockJournal::drop_pf() {
     evicted_pf_services[evicted_pf_count++] = old_service;
   }
   pf.pop_front();
-  history_cache.reset();
+  invalidate_history();
   return true;
 }
 
@@ -403,7 +415,7 @@ void ClockJournal::remember_pf(const TableKey &key, uint64_t offset) {
       return;
   while (pf.size() >= 256)
     drop_pf();
-  history_cache.reset();
+  invalidate_history();
   cache.reset();
   for (;;) {
     try {
@@ -449,6 +461,7 @@ KirinoClockSnapshot *ClockJournal::snapshot() {
     kirino_clock_snapshot_retain(cache.get());
     return cache.get();
   }
+  count_work(Work::clock_snapshot);
   auto out = std::make_unique<KirinoClockSnapshot>();
   out->budget = analysis.budget;
   out->states.reserve(intervals.size());
@@ -501,6 +514,53 @@ KirinoClockSnapshot *ClockJournal::snapshot() {
   return cache.get();
 }
 
+KirinoClockPublication *ClockJournal::publication() {
+  if (publication_cache) {
+    kirino_clock_publication_retain(publication_cache.get());
+    return publication_cache.get();
+  }
+  count_work(Work::clock_publication);
+  auto out = std::make_unique<KirinoClockPublication>();
+  out->observation = analysis.summary.observation;
+  out->revision = revision;
+  out->journal = journal;
+  out->budget = analysis.budget;
+  if (!points.empty()) {
+    out->first_serial = points.front()->retained_serial;
+    out->last_serial = points.back()->retained_serial;
+  }
+  out->intervals.reserve(intervals.size());
+  for (auto &i : intervals) {
+    // Byte comparison can cause an extra node on padding changes; it cannot
+    // hide any changed evidence field. Immutable nodes never alias mutable
+    // state.
+    if (!i.published || std::memcmp(&i.state, &i.published->state, sizeof(i.state))) {
+      auto node = std::make_shared<KirinoPublishedInterval>();
+      node->state = i.state;
+      node->reservation =
+          std::make_unique<Reservation>(analysis.budget, Usage{0, 0, sizeof(*node) + 64, 0});
+      i.published = std::move(node);
+    }
+    out->intervals.push_back(i.published);
+    if (origin && !has_break && origin_clock && i.state.view.id == origin_interval &&
+        i.state.has_utc && !i.state.ambiguous) {
+      int64_t l = 0, u = 0;
+      out->source_origin_proven = checked_add(*origin_clock, i.state.utc_lower_offset, l) &&
+                                  checked_add(*origin_clock, i.state.utc_upper_offset, u);
+      if (out->source_origin_proven) {
+        out->recording_start_lower = micros(l);
+        out->recording_start_upper = micros(u);
+      }
+    }
+  }
+  out->reservation = std::make_unique<Reservation>(
+      analysis.budget,
+      Usage{0, 0, sizeof(*out) + 64 + out->intervals.capacity() * sizeof(out->intervals[0]), 1});
+  publication_cache.reset(out.release());
+  kirino_clock_publication_retain(publication_cache.get());
+  return publication_cache.get();
+}
+
 std::shared_ptr<const KirinoClockEvidence>
 ClockJournal::packet_evidence(uint64_t offset, uint16_t pid, uint64_t pts) const {
   std::shared_ptr<const KirinoClockEvidence> found;
@@ -550,4 +610,37 @@ extern "C" void kirino_clock_snapshot_retain(KirinoClockSnapshot *s) {
 extern "C" void kirino_clock_snapshot_release(KirinoClockSnapshot *s) {
   if (s && !--s->refs)
     delete s;
+}
+
+extern "C" KirinoStatus kirino_analysis_clock_publication(KirinoAnalysis *a,
+                                                          KirinoClockPublication **out) {
+  if (out)
+    *out = nullptr;
+  if (!a || !out)
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    if (!a->clocks)
+      return KIRINO_UNSUPPORTED;
+    *out = a->clocks->publication();
+    return KIRINO_OK;
+  });
+}
+
+extern "C" void kirino_clock_publication_retain(KirinoClockPublication *p) {
+  if (p)
+    ++p->refs;
+}
+
+extern "C" void kirino_clock_publication_release(KirinoClockPublication *p) {
+  if (p && !--p->refs)
+    delete p;
+}
+
+extern "C" bool kirino_clock_publication_recording_start(const KirinoClockPublication *p,
+                                                         KirinoTime *lower, KirinoTime *upper) {
+  if (lower)
+    *lower = p ? p->recording_start_lower : KirinoTime{};
+  if (upper)
+    *upper = p ? p->recording_start_upper : KirinoTime{};
+  return p && p->source_origin_proven;
 }

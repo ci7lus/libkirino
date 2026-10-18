@@ -4,6 +4,7 @@ import KirinoAppleBridge
 
 protocol MediaWorking: AnyObject, Sendable {
   var events: WorkerEvents { get }
+  var information: InformationMailbox? { get }
   func start(
     source: PreparedSource, purpose: OpenPurpose, serviceID: UInt16?, generation: UInt64,
     seekTo: PlaybackTime?)
@@ -12,6 +13,8 @@ protocol MediaWorking: AnyObject, Sendable {
   func selectAudio(_ command: AudioSelectionCommand)
   func selectVideo(_ command: VideoSelectionCommand)
 }
+
+extension MediaWorking { var information: InformationMailbox? { nil } }
 
 extension PlaybackFailure {
   var diagnostic: PlaybackDiagnostic {
@@ -32,6 +35,7 @@ extension PlaybackFailure {
 
 final class MediaWorker: MediaWorking, @unchecked Sendable {
   let events = WorkerEvents()
+  let information: InformationMailbox? = InformationMailbox()
   private let lock = NSCondition()
   private let queue = DispatchQueue(label: "org.libkirino.media-worker")
   private let limits: PlaybackLimits
@@ -262,9 +266,23 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           value: seekTo.value, timescale: seekTo.timescale, epoch: 0, valid: seekTo.valid)
       }
       var worker: OpaquePointer?
-      let openStatus = try openNative(&source, config: &config, worker: &worker)
+      var inputResult = KirinoInputInfo()
+      let openStatus = try withUnsafeMutablePointer(to: &inputResult) { pointer in
+        config.input_result = pointer
+        defer { config.input_result = nil }
+        return try openNative(&source, config: &config, worker: &worker)
+      }
       guard openStatus == KIRINO_OK, let worker else {
         if !isCancelled {
+          var q = KirinoAcquisitionSummary()
+          kirino_analysis_query(opened.analysis.handle, &q)
+          let capabilities = prepared.capabilities(for: opened, format: inputResult)
+          information?.publish(
+            NativeInformationPublication(
+              generation: generation, summary: q,
+              format: InputFormatInformation(inputResult),
+              time: RecordingTimeInformation(.init()), si: nil, clock: nil,
+              capabilities: capabilities))
           _ = events.send(
             .failed(
               failure(openStatus, requestedService: seekTo == nil ? serviceID : nil),
@@ -293,6 +311,49 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       if let captions {
         guard events.send(.captions(captions, generation: generation)) else { return }
       }
+      var retainedSI: NativeSIInformation?
+      var retainedClock: NativeCorrelation?
+      var lastSummary = KirinoAcquisitionSummary()
+      var attemptedSI = false
+      var attemptedClock = false
+      var lastInformation = ContinuousClock.now - .seconds(1)
+      func publishInformation(force: Bool = false) {
+        var q = KirinoAcquisitionSummary()
+        guard kirino_apple_worker_query_analysis(worker, &q) == KIRINO_OK else { return }
+        let changed =
+          !attemptedSI
+          || q.observation.acquisition_epoch != lastSummary.observation.acquisition_epoch
+          || q.content_revision != lastSummary.content_revision
+          || q.state_revision != lastSummary.state_revision
+          || q.program_history_revision != lastSummary.program_history_revision
+        guard force || changed || lastInformation.duration(to: .now) >= .milliseconds(100)
+        else { return }
+        lastInformation = .now
+        if changed {
+          attemptedSI = true
+          var p: OpaquePointer?
+          retainedSI =
+            kirino_apple_worker_analysis_snapshot(worker, 0, &p) == KIRINO_OK
+            ? p.map { NativeSIInformation(adopting: $0) } : nil
+        }
+        if !attemptedClock
+          || q.clock_mapping_revision != lastSummary.clock_mapping_revision
+        {
+          attemptedClock = true
+          var p: OpaquePointer?
+          retainedClock =
+            kirino_analysis_clock_publication(opened.analysis.handle, &p) == KIRINO_OK
+            ? p.map { NativeCorrelation(adopting: $0) } : nil
+        }
+        lastSummary = q
+        information?.publish(
+          NativeInformationPublication(
+            generation: generation, summary: q, format: InputFormatInformation(format),
+            time: RecordingTimeInformation(time), si: retainedSI, clock: retainedClock,
+            capabilities: capabilities))
+      }
+      publishInformation(force: true)
+      defer { publishInformation(force: true) }
       var handled: AudioSelectionCommand?
       var handledVideo: VideoSelectionCommand?
       var lastVideoResult: TrackSelectionResult?
@@ -314,6 +375,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         }
       }
       func processSelections() {
+        publishInformation()
         while !isCancelled {
           let command = lock.withLock { audioSelection }
           if let command, command != handled {
@@ -420,6 +482,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             return
           }
         }
+        publishInformation(force: status == KIRINO_END || status == KIRINO_OK)
         publishSelection()
         if status == KIRINO_AGAIN { continue }
         if status == KIRINO_OK, let raw {
@@ -432,7 +495,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
               trackID: PlaybackTrackID(view.track_id), nativeEpoch: view.epoch,
               formatID: view.format_id,
               bytes: view.byte_count, audioRevision: view.audio_revision,
-              videoRevision: view.video_revision)
+              videoRevision: view.video_revision,
+              clockProof: NativeClockProof(media: raw))
           }
           guard let media else { throw InputFailure.ioError }
           guard events.send(.media(media, generation: generation)) else { return }

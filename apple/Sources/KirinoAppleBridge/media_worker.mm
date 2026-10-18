@@ -955,7 +955,8 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
     if (config.max_kd_bytes)
       worker->kd_limits.max_pending_bytes = config.max_kd_bytes;
     KirinoDemux *demux = nullptr;
-    auto status = kirino_demux_open(&metered, &config.demux, &demux);
+    auto status =
+        kirino_demux_open_with_input_info(&metered, &config.demux, &demux, config.input_result);
     if (status != KIRINO_OK)
       return status;
     worker->demux.reset(demux);
@@ -1230,4 +1231,69 @@ extern "C" KirinoStatus kirino_apple_worker_analysis_snapshot(KirinoAppleWorker 
 extern "C" KirinoStatus kirino_apple_worker_clock_snapshot(KirinoAppleWorker *worker,
                                                            KirinoClockSnapshot **out) {
   return kirino_demux_clock_snapshot(worker ? worker->demux.get() : nullptr, out);
+}
+
+struct KirinoOwnedClockProof {
+  std::shared_ptr<const KirinoClockEvidence> clock;
+  KirinoTime pts{}, duration{};
+  KirinoTrackID track{};
+  uint64_t native = 0;
+  std::unique_ptr<kirino::analysis::Reservation> reservation;
+};
+
+extern "C" KirinoStatus kirino_apple_media_detach_clock_proof(const KirinoAppleMedia *m,
+                                                              KirinoOwnedClockProof **out) {
+  if (out)
+    *out = nullptr;
+  if (!m || !out)
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    if (!m->clock)
+      return KIRINO_OK;
+    auto p = std::make_unique<KirinoOwnedClockProof>();
+    p->clock = m->clock;
+    auto pts = CMSampleBufferGetPresentationTimeStamp(m->sample),
+         dur = CMSampleBufferGetDuration(m->sample);
+    p->native = m->view.epoch;
+    p->track = m->view.track_id;
+    p->pts = {pts.value, pts.timescale, p->native, CMTIME_IS_NUMERIC(pts) != 0};
+    p->duration = {dur.value, dur.timescale, p->native, CMTIME_IS_NUMERIC(dur) != 0};
+    p->reservation = std::make_unique<kirino::analysis::Reservation>(
+        m->clock->reservation->budget, kirino::analysis::Usage{0, 0, sizeof(*p) + 64, 0});
+    *out = p.release();
+    return KIRINO_OK;
+  });
+}
+
+extern "C" void kirino_owned_clock_proof_release(KirinoOwnedClockProof *p) { delete p; }
+
+extern "C" KirinoStatus
+kirino_owned_clock_proof_project(const KirinoOwnedClockProof *p, const KirinoSISnapshot *si,
+                                 const KirinoClockPublication *c, KirinoServiceID service,
+                                 KirinoTrackID track, uint64_t native, uint64_t presentation,
+                                 KirinoTime time, KirinoProgramProjection **out) {
+  if (out)
+    *out = nullptr;
+  if (!p || !out || !si || !c)
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    auto evidence =
+        (p->native == native && p->track.value == track.value &&
+         p->track.source.value == track.source.value)
+            ? kirino::timing::bind_media_clock(p->clock, p->pts, p->duration, native, presentation)
+            : nullptr;
+    auto stamp = kirino::timing::evidence_stamp(evidence);
+    stamp.time = time;
+    // Scope mismatches cannot turn into a valid numeric-only stamp.
+    if (!evidence) {
+      stamp.native_epoch = native;
+      stamp.presentation_epoch = presentation;
+    }
+    return kirino_program_project_publication(si, c, service, stamp, out);
+  });
+}
+
+extern "C" KirinoStatus kirino_apple_worker_clock_publication(KirinoAppleWorker *w,
+                                                              KirinoClockPublication **out) {
+  return kirino_demux_clock_publication(w ? w->demux.get() : nullptr, out);
 }

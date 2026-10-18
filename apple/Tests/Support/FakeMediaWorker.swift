@@ -5,6 +5,7 @@ import Foundation
 
 final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   let events = WorkerEvents()
+  let information: InformationMailbox? = InformationMailbox()
   private let kinds: [PlaybackTrack.Kind]
   private let finite: Bool
   private let seekable: Bool

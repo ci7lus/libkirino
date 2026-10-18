@@ -107,6 +107,8 @@ private struct LivePauseReport: Encodable {
   var pauseCompletedUptime: Double?
   var playRequestedUptime: Double?
   var firstNewDisplayUptime: Double?
+  var frozenProgramMatchesPresentation = false
+  var frozenProgramState = "unobserved"
   var frozenObservations = 0
   var sourceUnchanged = false
   var runtimeStart: [RuntimeImage] = []
@@ -136,6 +138,8 @@ struct Report: Encodable {
   var activeSeconds = 0.0
   var elapsedSeconds = 0.0
   var replays = 0
+  var informationSamples = 0, receivedPrograms = 0, knownPresentedPrograms = 0,
+    unknownPresentedPrograms = 0
   var suppliedVideoFrames = 0
   var suppliedAudioSamples = 0
   var displayedSamples = 0
@@ -312,6 +316,21 @@ func residentBytes() -> UInt64? {
         let visible = window?.occlusionState.contains(.visible) == true
         if visible { current.visibleSamples += 1 } else { current.occludedSamples += 1 }
         if now - lastTrace >= 0.1 {
+          let input = await session.inputInformation()
+          let tracks = await session.trackInformation()
+          let services = await session.serviceInformation()
+          let program = await session.presentedProgramInformation()
+          current.informationSamples += 1
+          current.receivedPrograms = max(
+            current.receivedPrograms, services.programs.count)
+          if program.state == .known {
+            current.knownPresentedPrograms += 1
+          } else {
+            current.unknownPresentedPrograms += 1
+          }
+          guard input.format?.inner == .ts, tracks.tracks.count > 0 else {
+            throw NSError(domain: "PlaybackInformation", code: 1)
+          }
           current.recentObservations.append(observation)
           if current.recentObservations.count > 256 {
             current.recentObservations.removeFirst()
@@ -497,6 +516,15 @@ func residentBytes() -> UInt64? {
       report.pauseCompletedUptime = ProcessInfo.processInfo.systemUptime
       let paused = await session.observation()
       report.paused = paused
+      let frozenProgram = await session.presentedProgramInformation()
+      let frozenPresentation = await session.presentationInformation()
+      report.frozenProgramMatchesPresentation =
+        frozenProgram.identity == frozenPresentation.identity
+        && frozenProgram.identity != nil
+      report.frozenProgramState = String(describing: frozenProgram.state)
+      guard report.frozenProgramMatchesPresentation else {
+        throw NSError(domain: "FrozenProgramInformation", code: 1)
+      }
       guard paused.state == .paused, paused.activeWorkers == 0, paused.pendingMediaBytes == 0,
         paused.retainedAudioBytes == 0, paused.presentationFrozen,
         paused.displayedVideoPTS != nil

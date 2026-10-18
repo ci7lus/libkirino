@@ -12,8 +12,22 @@ extern "C" KirinoStatus kirino_demux_clock_snapshot(KirinoDemux *d, KirinoClockS
   return kirino_analysis_clock_snapshot(d ? d->analysis.get() : nullptr, out);
 }
 
+extern "C" KirinoStatus kirino_demux_clock_publication(KirinoDemux *d,
+                                                       KirinoClockPublication **out) {
+  return kirino_analysis_clock_publication(d ? d->analysis.get() : nullptr, out);
+}
+
 extern "C" KirinoStatus kirino_demux_open(const KirinoSource *source,
                                           const KirinoDemuxConfig *config, KirinoDemux **output) {
+  return kirino_demux_open_with_input_info(source, config, output, nullptr);
+}
+
+extern "C" KirinoStatus kirino_demux_open_with_input_info(const KirinoSource *source,
+                                                          const KirinoDemuxConfig *config,
+                                                          KirinoDemux **output,
+                                                          KirinoInputInfo *info) {
+  if (info)
+    *info = {};
   if (output)
     *output = nullptr;
   if (!source || !output || !source->info || !source->read || !source->cancel || !source->retain ||
@@ -22,6 +36,8 @@ extern "C" KirinoStatus kirino_demux_open(const KirinoSource *source,
   return boundary([&] {
     auto demux = std::make_unique<KirinoDemux>(*source, config);
     auto status = demux->initialize();
+    if (info)
+      kirino_demux_input_info(demux.get(), info);
     if (status == KIRINO_OK)
       *output = demux.release();
     return status;

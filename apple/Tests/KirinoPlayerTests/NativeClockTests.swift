@@ -49,6 +49,10 @@ final class NativeClockTests: XCTestCase, @unchecked Sendable {
             kirino_clock_snapshot_release(clock)
             kirino_si_snapshot_release(si)
           }
+          var compact: OpaquePointer?
+          inputAssertEqual(
+            kirino_apple_worker_clock_publication(worker, &compact), KIRINO_OK)
+          defer { kirino_clock_publication_release(compact) }
           kirino_apple_worker_destroy(worker)
           worker = nil
           var proved: Set<UInt32> = []
@@ -82,6 +86,47 @@ final class NativeClockTests: XCTestCase, @unchecked Sendable {
               KIRINO_PROJECTION_STALE)
             kirino_program_projection_release(result)
           }
+          var detached: [(OpaquePointer, KirinoAppleMediaView, KirinoTime)] = []
+          for m in held {
+            var proof: OpaquePointer?
+            inputAssertEqual(
+              kirino_apple_media_detach_clock_proof(m, &proof), KIRINO_OK)
+            if let proof, let v = kirino_apple_media_view(m)?.pointee,
+              let sample = kirino_apple_media_sample(m)
+            {
+              let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+              detached.append(
+                (
+                  proof, v,
+                  KirinoTime(
+                    value: pts.value, timescale: pts.timescale, epoch: v.epoch,
+                    valid: true)
+                ))
+            }
+            kirino_apple_media_release(m)
+          }
+          held.removeAll()
+          var detachedKinds: Set<UInt32> = []
+          for (proof, v, t) in detached {
+            defer { kirino_owned_clock_proof_release(proof) }
+            var projected: OpaquePointer?
+            inputAssertEqual(
+              kirino_owned_clock_proof_project(
+                proof, si, compact, service, v.track_id, v.epoch, 55, t, &projected),
+              KIRINO_OK)
+            let result = try XCTUnwrap(kirino_program_projection_view(projected))
+              .pointee
+            kirino_program_projection_release(projected)
+            if result.track.value != 0 {
+              detachedKinds.insert(v.kind.rawValue)
+              inputAssertEqual(result.native_epoch, v.epoch)
+              inputAssertEqual(result.presentation_epoch, 55)
+              XCTAssertTrue(
+                result.reason == KIRINO_PROJECTION_NO_UTC
+                  || result.reason == KIRINO_PROJECTION_OUTSIDE_COVERAGE)
+            }
+          }
+          inputAssertEqual(detachedKinds, kinds)
           inputAssertEqual(proved, kinds)
           done.resume()
         } catch { done.resume(throwing: error) }

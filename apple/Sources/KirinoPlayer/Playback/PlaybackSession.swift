@@ -20,7 +20,191 @@ public actor PlaybackSession {
   private var commandIntent = CommandIntent.stopped
   private var livePause: (id: UUID, task: Task<Void, Never>)?
   private var liveReconnect: (id: UUID, task: Task<Void, Error>)?
-  private var holdingFrozen = false
+  private var holdingFrozen = false {
+    didSet {
+      if !holdingFrozen {
+        frozenInformation = nil
+        frozenService = nil
+        frozenProgram = nil
+      }
+    }
+  }
+  private let informationExecutor = InformationExecutor()
+  private nonisolated let informationNotifications = InformationUpdates()
+  private var notifiedPresentation: PlaybackTime?
+  private var informationPresentationRevision: UInt64 = 0
+  private var receivedInformation: NativeInformationPublication?
+  private var frozenInformation: NativeInformationPublication?
+  private var frozenService: PlaybackServiceID?
+  private var frozenProgram: PresentedProgramInformation?
+  private func informationPublication() -> NativeInformationPublication? {
+    if run == nil, livePhase == .suspended { return receivedInformation }
+    guard let p = run?.worker.information?.latest(), p.generation == generation else {
+      return nil
+    }
+    if let catalog {
+      guard p.stamp.observation == catalog.observation else { return nil }
+    } else {
+      guard p.stamp.observation?.source == source?.sourceID else { return nil }
+    }
+    receivedInformation = p
+    return p
+  }
+  private func publishInformationNotice() {
+    let p = informationPublication()
+    informationNotifications.publish(
+      observation: p?.stamp.observation ?? catalog?.observation,
+      revisions: InformationRevisions(
+        input: catalog?.capabilities.revision ?? 0,
+        tracks: (catalog?.revision ?? 0) &+ audioSelectionSnapshot.requestedRevision
+          &+ videoSelectionSnapshot.requestedRevision
+          &+ audioSelectionSnapshot.appliedRevision
+          &+ videoSelectionSnapshot.appliedRevision,
+        serviceContent: p?.summary.content_revision ?? 0,
+        serviceState: p?.summary.state_revision ?? 0,
+        clock: p?.summary.clock_mapping_revision ?? 0,
+        program: p?.summary.program_history_revision ?? 0,
+        presentation: informationPresentationRevision &+ epoch))
+  }
+  public nonisolated func informationUpdates() -> AsyncStream<InformationUpdate> {
+    informationNotifications.stream()
+  }
+  public func inputInformation() async -> InputInformationSnapshot {
+    publishInformationNotice()
+    let p = informationPublication()
+    let start = p?.recordingStartUTC
+    return InputInformationSnapshot(
+      stamp: p?.stamp ?? InformationStamp(), state: p == nil ? .unobserved : .available,
+      format: p?.format, capabilities: p?.capabilities ?? catalog?.capabilities,
+      recordingTime: p?.time, recordingStartUTCLower: start?.0,
+      recordingStartUTCUpper: start?.1)
+  }
+  public func trackInformation() async -> TrackInformationSnapshot {
+    publishInformationNotice()
+    return TrackInformationSnapshot(
+      observation: catalog?.observation, revision: catalog?.revision ?? 0,
+      tracks: catalog?.tracks ?? [], audioSelection: audioSelectionSnapshot,
+      videoSelection: videoSelectionSnapshot, state: catalog == nil ? .unobserved : .available
+    )
+  }
+  public func serviceInformation() async -> ServiceInformationSnapshot {
+    let token = generation
+    let p = informationPublication()
+    publishInformationNotice()
+    let result = await informationExecutor.services(p)
+    guard token == generation else {
+      return ServiceInformationSnapshot(state: .stale, programState: .stale)
+    }
+    return result
+  }
+  private func presentedReceipt() async -> (PresentationSnapshot, NativeClockProof?) {
+    let receiptGeneration = generation
+    if holdingFrozen, let video = await output.frozenVideo {
+      guard receiptGeneration == generation, holdingFrozen else {
+        return (
+          PresentationSnapshot(
+            identity: nil, frozen: false, caption: nil, unavailable: .unknownSurface),
+          nil
+        )
+      }
+      switch video.presentation {
+      case .available(let v):
+        return (
+          PresentationSnapshot(
+            identity: v.identity, frozen: true, caption: v.caption, unavailable: nil),
+          video.proof
+        )
+      case .unavailable(let r):
+        return (
+          PresentationSnapshot(
+            identity: video.identity, frozen: true, caption: nil, unavailable: r),
+          video.proof
+        )
+      }
+    }
+    let token = generation
+    let pe = epoch
+    let observed = await output.observePresentation()
+    guard token == generation, pe == epoch else {
+      return (
+        PresentationSnapshot(
+          identity: nil, frozen: false, caption: nil, unavailable: .unknownSurface), nil
+      )
+    }
+    let media: OwnedMedia?
+    var receiptPosition: PlaybackTime?
+    if let surface = observed.surfaceID, observed.videoWasDisplayed {
+      media = history.samples.first { OutputHistory.matches($0, surfaceID: surface) }
+    } else if videoSelectionSnapshot.appliedTrack == nil {
+      let time = await output.currentTime
+      guard token == generation, pe == epoch else {
+        return (
+          PresentationSnapshot(
+            identity: nil, frozen: false, caption: nil, unavailable: .unknownSurface),
+          nil
+        )
+      }
+      receiptPosition = PlaybackTime(time, epoch: epoch)
+      media = history.samples.first { m in
+        let start = CMSampleBufferGetPresentationTimeStamp(m.sample)
+        let end = CMTimeAdd(start, CMSampleBufferGetDuration(m.sample))
+        return m.kind == .audio && time.isNumeric && CMTimeCompare(start, time) <= 0
+          && CMTimeCompare(time, end) < 0
+      }
+    } else {
+      media = nil
+    }
+    guard let media, let catalog else {
+      return (
+        PresentationSnapshot(
+          identity: nil, frozen: false, caption: nil, unavailable: .noDisplayedVideo), nil
+      )
+    }
+    if media.kind == .video {
+      guard let image = CMSampleBufferGetImageBuffer(media.sample),
+        let metadata = CVBufferCopyAttachment(
+          image, "org.libkirino.presentation" as CFString, nil) as? [String: NSNumber],
+        metadata["workerGeneration"]?.uint64Value == generation
+      else {
+        return (
+          PresentationSnapshot(
+            identity: nil, frozen: false, caption: nil, unavailable: .unknownSurface),
+          nil
+        )
+      }
+    }
+    let id = PresentationIdentity(
+      scope: PresentationScope(
+        sourceID: catalog.sourceID, generation: generation, epoch: epoch),
+      nativeEpoch: media.nativeEpoch, trackID: media.trackID,
+      pts: PlaybackTime(CMSampleBufferGetPresentationTimeStamp(media.sample), epoch: epoch),
+      duration: PlaybackTime(CMSampleBufferGetDuration(media.sample), epoch: epoch))
+    let caption = captionPresentation.appliedCaption
+    return (
+      PresentationSnapshot(
+        identity: id, frozen: false,
+        caption: caption?.scope == captionScope ? caption : nil, unavailable: nil,
+        position: receiptPosition),
+      media.clockProof
+    )
+  }
+  public func presentationInformation() async -> PresentationSnapshot {
+    await presentedReceipt().0
+  }
+  public func presentedProgramInformation() async -> PresentedProgramInformation {
+    if holdingFrozen, let frozenProgram { return frozenProgram }
+    let token = generation
+    let (receipt, proof) = await presentedReceipt()
+    let p = receipt.frozen ? frozenInformation : informationPublication()
+    let service = receipt.frozen ? frozenService : catalog?.serviceID
+    let value = await informationExecutor.project(
+      proof, identity: receipt.identity, publication: p, service: service,
+      at: receipt.position)
+    guard token == generation, receipt.frozen == holdingFrozen else { return .unknown() }
+    if receipt.frozen { frozenProgram = value }
+    return value
+  }
+
   public private(set) var state = PlaybackState.idle
   private(set) var generation: UInt64 = 0
   private(set) var epoch: UInt64 = 0
@@ -114,7 +298,8 @@ public actor PlaybackSession {
     captionOverlay = overlay
     captionPresentation = CaptionPresentationMailbox(
       apply: { $0.apply(to: overlay, surface: surface) },
-      coverIsReady: { surface.coverIsReady })
+      coverIsReady: { surface.coverIsReady },
+      didApply: { [hub = informationNotifications] in hub.presentationChanged() })
     workerFactory = { MediaWorker(limits: chosen) }
     let stream = AsyncStream.makeStream(
       of: PlaybackEvent.self, bufferingPolicy: .bufferingNewest(32))
@@ -134,7 +319,9 @@ public actor PlaybackSession {
     videoSurface = nil
     let overlay = CaptionOverlay()
     captionOverlay = overlay
-    captionPresentation = CaptionPresentationMailbox { $0.apply(to: overlay) }
+    captionPresentation = CaptionPresentationMailbox(
+      apply: { $0.apply(to: overlay) },
+      didApply: { [hub = informationNotifications] in hub.presentationChanged() })
     self.limits = limits
     pending = PendingMedia(limits: limits)
     recovery = RecoveryPolicy(limits: limits)
@@ -157,6 +344,7 @@ public actor PlaybackSession {
     wake.signal()
     continuation.finish()
   }
+  var informationConversionCount: UInt64 { get async { await informationExecutor.conversions } }
   public func events() -> AsyncStream<PlaybackEvent> { eventStream }
   public var inputCapabilities: InputCapabilitySnapshot? { catalog?.capabilities }
   var pendingMediaBytes: Int { pending.bytes }
@@ -428,6 +616,10 @@ public actor PlaybackSession {
     livePhase = prepared.isLive ? .connected : nil
     self.serviceID = serviceID
     sourceEpochFloor = epoch
+    receivedInformation = nil
+    frozenInformation = nil
+    frozenService = nil
+    frozenProgram = nil
     catalog = nil
     audioRevision = 0
     audioIntent = .automatic
@@ -614,6 +806,10 @@ public actor PlaybackSession {
     livePause = nil
     let (token, joined) = beginOperation(.idle)
     source = nil
+    receivedInformation = nil
+    frozenInformation = nil
+    frozenService = nil
+    frozenProgram = nil
     catalog = nil
     audioIntent = .automatic
     videoIntent = .automaticVideo
@@ -626,6 +822,7 @@ public actor PlaybackSession {
     await joined.value
     guard token == generation else { return }
     await output.flush(at: .zero, epoch: epoch)
+    await informationExecutor.reset()
   }
 
   private func pauseLive() async {
@@ -643,6 +840,11 @@ public actor PlaybackSession {
       sourceID: catalog?.sourceID ?? source.sourceID,
       generation: generation, epoch: epoch)
     let oldCaptionScope = captionScope
+    if !holdingFrozen {
+      frozenInformation = informationPublication()
+      frozenService = catalog?.serviceID
+      frozenProgram = nil
+    }
     let candidates = history.samples + pending.videoCandidates
     captionPresentation.cancelTransition()
     livePhase = .suspended
@@ -760,6 +962,7 @@ public actor PlaybackSession {
     let resetEpoch = epoch
     outputRecovering = true
     refreshIntent()
+    publishInformationNotice()
     history.trim(at: position)
     replay = history.samples
     await applyRate()
@@ -1082,6 +1285,14 @@ public actor PlaybackSession {
     guard token == generation, outputEpoch == epoch else { return .progress }
     await reconcileFrozenPresentation(presentation, generation: token)
     guard token == generation else { return .stopped }
+    let displayedPTS = presentation.surfaceID.flatMap { history.displayedVideo(on: $0) }.map {
+      PlaybackTime($0.pts, epoch: epoch)
+    }
+    if displayedPTS != notifiedPresentation {
+      notifiedPresentation = displayedPTS
+      informationPresentationRevision &+= 1
+    }
+    publishInformationNotice()
     history.trim(at: currentPosition, protecting: presentation.surfaceID)
     var backpressured = false
     let audio = replay.first { $0.kind == .audio } ?? pending.first(.audio)
@@ -1292,6 +1503,7 @@ public actor PlaybackSession {
     )
   }
   private func setState(_ value: PlaybackState) {
+    publishInformationNotice()
     state = value
     refreshIntent()
     continuation.yield(.state(value))

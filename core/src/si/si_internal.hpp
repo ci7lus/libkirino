@@ -148,6 +148,14 @@ KirinoSITextView text_view(const kirino::si::AribString &);
 KirinoSIState table_state(const Table &);
 } // namespace kirino::analysis
 
+struct KirinoInformationBytes {
+  std::unique_ptr<kirino::analysis::Reservation> reservation;
+};
+
+namespace kirino::analysis {
+KirinoStatus reserve_copied_bytes(std::shared_ptr<Budget>, size_t, KirinoInformationBytes **);
+}
+
 struct KirinoSISnapshot {
   std::atomic<size_t> references{1};
   KirinoSISnapshotView view{};

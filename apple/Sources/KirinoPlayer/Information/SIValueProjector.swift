@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+
+// A checked, conservative admission plan includes array capacity, temporary
+// conversion overlap, UTF-8 replacement expansion and per-allocation overhead.
+private struct CopyPlan {
+  var bytes = 4096
+  mutating func add(_ n: Int) {
+    let (v, o) = bytes.addingReportingOverflow(n)
+    bytes = o ? Int.max : v
+  }
+  mutating func array<T>(_ p: UnsafePointer<T>?, _ n: Int) {
+    let (v, o) = n.multipliedReportingOverflow(by: MemoryLayout<T>.stride * 4 + 128)
+    add(o ? Int.max : v)
+  }
+  mutating func text(_ t: KirinoSITextView) {
+    add(192)
+    add(t.raw_size)
+    add(t.utf8_size * 3)
+  }
+  mutating func item(_ i: KirinoSIExtendedItemView) {
+    text(i.description)
+    text(i.value)
+    text(i.joined_value)
+  }
+  mutating func event(_ v: KirinoSIEventView) {
+    add(MemoryLayout<BroadcastProgram>.stride * 3 + 256)
+    array(v.short_events, v.short_event_count)
+    for i in buffer(v.short_events, v.short_event_count) {
+      text(i.name)
+      text(i.text)
+    }
+    array(v.extended_fragments, v.extended_fragment_count)
+    for i in buffer(v.extended_fragments, v.extended_fragment_count) {
+      text(i.text)
+      array(i.items, i.item_count)
+      for j in buffer(i.items, i.item_count) { item(j) }
+    }
+    array(v.extended_groups, v.extended_group_count)
+    for i in buffer(v.extended_groups, v.extended_group_count) {
+      array(i.items, i.item_count)
+      for j in buffer(i.items, i.item_count) { item(j) }
+    }
+    array(v.genres, v.genre_count)
+    array(v.descriptors, v.descriptor_count)
+    for i in buffer(v.descriptors, v.descriptor_count) {
+      add(i.raw_size)
+      add(128)
+    }
+  }
+}
+enum SIValueProjector {
+  static func services(_ si: OpaquePointer, sharing old: ServiceInformationSnapshot? = nil)
+    -> ServiceInformationSnapshot
+  {
+    guard let v = kirino_si_snapshot_view(si)?.pointee else { return .init() }
+    let stamp = InformationStamp(v.acquisition)
+    var plan = CopyPlan()
+    let shared =
+      old?.stamp.observation == stamp.observation
+      && old?.stamp.contentRevision == stamp.contentRevision && old?.state != .limited
+      && old?.programState != .limited
+    if !shared {
+      plan.array(v.service_details, v.service_details_count)
+      for s in buffer(v.service_details, v.service_details_count) {
+        plan.text(s.provider)
+        plan.text(s.name)
+      }
+      plan.array(v.services, v.service_count)
+      for service in buffer(v.services, v.service_count) {
+        plan.text(service.name)
+        plan.array(service.components, service.component_count)
+        for component in buffer(service.components, service.component_count) {
+          plan.array(component.languages, component.language_count)
+        }
+      }
+      for e in buffer(v.events, v.event_count) { plan.event(e) }
+    }
+    plan.array(v.programs, v.program_count)
+    guard let storage = InformationStorage(si: si, bytes: plan.bytes) else {
+      return .init(
+        stamp: stamp, state: .limited, programState: .limited,
+        minimumCopyBytes: plan.bytes + 128)
+    }
+    var services: [BroadcastService]
+    let programs: [BroadcastProgram]
+    if shared, let old {
+      services = old.services
+      programs = old.programs
+    } else {
+      services = buffer(v.service_details, v.service_details_count).map { detail in
+        let common = buffer(v.services, v.service_count).first {
+          detail.actual && $0.service_id == detail.service_id
+            && $0.transport_stream_id == detail.transport_stream_id
+            && (!$0.has_original_network_id
+              || $0.original_network_id == detail.original_network_id)
+        }
+        return BroadcastService(
+          id: common.map { PlaybackServiceID($0.id) },
+          components: common.map {
+            buffer($0.components, $0.component_count).map {
+              ServiceComponentInformation($0, storage)
+            }
+          } ?? [],
+          originalNetworkID: detail.original_network_id,
+          transportStreamID: detail.transport_stream_id, serviceID: detail.service_id,
+          actual: detail.actual,
+          serviceType: detail.has_service_type ? detail.service_type : nil,
+          provider: BroadcastText(detail.provider, storage),
+          name: BroadcastText(detail.name, storage), eitSchedule: detail.eit_schedule,
+          eitPresentFollowing: detail.eit_present_following,
+          freeCAMode: detail.free_ca_mode,
+          runningStatus: detail.running_status, version: detail.version,
+          observedOffset: detail.observed_offset)
+      }
+      for common in buffer(v.services, v.service_count)
+      where !services.contains(where: {
+        $0.actual && $0.serviceID == common.service_id
+          && $0.transportStreamID == common.transport_stream_id
+      }) {
+        services.append(
+          BroadcastService(
+            id: PlaybackServiceID(common.id),
+            components: buffer(common.components, common.component_count).map {
+              ServiceComponentInformation($0, storage)
+            },
+            originalNetworkID: common.has_original_network_id
+              ? common.original_network_id : nil,
+            transportStreamID: common.transport_stream_id, serviceID: common.service_id,
+            actual: true, serviceType: nil, provider: BroadcastText(.init(), storage),
+            name: BroadcastText(common.name, storage), eitSchedule: false,
+            eitPresentFollowing: false, freeCAMode: false, runningStatus: 0, version: 0,
+            observedOffset: 0))
+      }
+      programs = buffer(v.events, v.event_count).map { BroadcastProgram($0, storage) }
+    }
+    let acquisitions = buffer(v.programs, v.program_count).map {
+      BroadcastProgramAcquisition(
+        originalNetworkID: $0.original_network_id,
+        transportStreamID: $0.transport_stream_id, serviceID: $0.service_id,
+        actual: $0.actual, following: $0.following, hasPublication: $0.has_publication,
+        state: InformationState($0.acquisition), version: $0.version,
+        reasons: $0.acquisition.reasons,
+        observedOffset: $0.observed_offset, eventCount: $0.event_count)
+    }
+    return .init(
+      stamp: stamp, state: InformationState(v.acquisition.services),
+      programState: InformationState(v.acquisition.events), services: services,
+      programs: programs, acquisitions: acquisitions, storage: storage)
+  }
+  static func projection(
+    _ value: KirinoProgramProjectionView, si: OpaquePointer, identity: PresentationIdentity,
+    stamp: InformationStamp
+  ) -> (PresentedProgramInformation, Int) {
+    var plan = CopyPlan()
+    if let e = value.present { plan.event(e.pointee) }
+    if let e = value.following { plan.event(e.pointee) }
+    guard let storage = InformationStorage(si: si, bytes: plan.bytes) else {
+      return (
+        .unknown(
+          identity, stamp: stamp, reason: .limit),
+        plan.bytes + 128
+      )
+    }
+    return (
+      PresentedProgramInformation(
+        stamp: stamp, identity: identity,
+        programAcquisition: InformationState(value.acquisition),
+        programAcquisitionReasons: value.acquisition.reasons,
+        state: ProgramProjectionState(rawValue: value.state.rawValue) ?? .unknown,
+        reason: ProgramProjectionReason(rawValue: value.reason.rawValue) ?? .noEvidence,
+        presented: PlaybackTime(value.presented),
+        utcLower: PlaybackTime(value.utc_lower),
+        utcUpper: PlaybackTime(value.utc_upper),
+        utcUncertainty: PlaybackTime(value.utc_uncertainty),
+        validBegin: PlaybackTime(value.valid_begin),
+        validEnd: PlaybackTime(value.valid_end),
+        lowerUTCWitness: BroadcastClockWitness(value.lower_utc_witness),
+        upperUTCWitness: BroadcastClockWitness(value.upper_utc_witness),
+        programObservedOffset: value.program_observed_offset,
+        sourceOriginProven: value.source_origin_proven,
+        present: value.present.map { BroadcastProgram($0.pointee, storage) },
+        following: value.following.map { BroadcastProgram($0.pointee, storage) }), 0
+    )
+  }
+}

@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+
+final class NativeSIInformation: @unchecked Sendable {
+  let handle: OpaquePointer
+  init(adopting h: OpaquePointer) { handle = h }
+  deinit { kirino_si_snapshot_release(handle) }
+}
+final class NativeCorrelation: @unchecked Sendable {
+  let handle: OpaquePointer
+  init(adopting h: OpaquePointer) { handle = h }
+  deinit { kirino_clock_publication_release(handle) }
+}
+final class NativeClockProof: @unchecked Sendable {
+  let handle: OpaquePointer
+  init?(media: OpaquePointer) {
+    var p: OpaquePointer?
+    guard kirino_apple_media_detach_clock_proof(media, &p) == KIRINO_OK, let p else {
+      return nil
+    }
+    handle = p
+  }
+  deinit { kirino_owned_clock_proof_release(handle) }
+}
+struct NativeInformationPublication: @unchecked Sendable {
+  let generation: UInt64
+  let summary: KirinoAcquisitionSummary
+  let format: InputFormatInformation
+  let time: RecordingTimeInformation
+  let si: NativeSIInformation?
+  let clock: NativeCorrelation?
+  let capabilities: InputCapabilitySnapshot?
+  init(
+    generation: UInt64, summary: KirinoAcquisitionSummary, format: InputFormatInformation,
+    time: RecordingTimeInformation, si: NativeSIInformation?, clock: NativeCorrelation?,
+    capabilities: InputCapabilitySnapshot? = nil
+  ) {
+    self.generation = generation
+    self.summary = summary
+    self.format = format
+    self.time = time
+    self.si = si
+    self.clock = clock
+    self.capabilities = capabilities
+  }
+  var recordingStartUTC: (PlaybackTime, PlaybackTime)? {
+    guard let clock else { return nil }
+    var lower = KirinoTime()
+    var upper = KirinoTime()
+    guard kirino_clock_publication_recording_start(clock.handle, &lower, &upper) else {
+      return nil
+    }
+    return (PlaybackTime(lower), PlaybackTime(upper))
+  }
+  var stamp: InformationStamp { InformationStamp(summary) }
+}
+// The producer replaces one slot. Neither packet delivery nor optional readers
+// enqueue jobs here. The worker alone accesses mutable analysis.
+final class InformationMailbox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: NativeInformationPublication?
+  private var overhead: InformationStorage?
+  func publish(_ v: NativeInformationPublication) {
+    lock.withLock {
+      if overhead == nil, let si = v.si {
+        overhead = InformationStorage(si: si.handle, bytes: 32768)
+      }
+      value = v
+    }
+  }
+  func latest() -> NativeInformationPublication? { lock.withLock { value } }
+}
+private final class InformationAdmission: @unchecked Sendable {
+  private let lock = NSLock()
+  private var active = 0
+  func enter() -> Bool {
+    lock.withLock {
+      guard active < 8 else { return false }
+      active += 1
+      return true
+    }
+  }
+  func leave() { lock.withLock { active -= 1 } }
+}
+actor InformationExecutor {
+  private nonisolated let admission = InformationAdmission()
+  nonisolated func services(_ p: NativeInformationPublication?) async
+    -> ServiceInformationSnapshot
+  {
+    guard admission.enter() else { return .init(state: .limited, programState: .limited) }
+    defer { admission.leave() }
+    return await convertServices(p)
+  }
+  nonisolated func project(
+    _ proof: NativeClockProof?, identity: PresentationIdentity?,
+    publication p: NativeInformationPublication?, service: PlaybackServiceID?,
+    at: PlaybackTime? = nil
+  ) async -> PresentedProgramInformation {
+    guard admission.enter() else {
+      return .unknown(identity, reason: .limit)
+    }
+    defer { admission.leave() }
+    return await projectOwned(
+      proof, identity: identity, publication: p, service: service, at: at)
+  }
+  func reset() {
+    cached = nil
+    projected = nil
+    cachedTracks = nil
+  }
+  private var cached: ServiceInformationSnapshot?
+  private(set) var conversions: UInt64 = 0
+  private func convertServices(_ p: NativeInformationPublication?) -> ServiceInformationSnapshot {
+    guard let p else { return .init() }
+    if let cached, cached.stamp == p.stamp {
+      if cached.state != .limited && cached.programState != .limited { return cached }
+      if let si = p.si, kirino_si_available_copied_bytes(si.handle) < cached.minimumCopyBytes {
+        return cached
+      }
+    }
+    guard let si = p.si else {
+      return .init(stamp: p.stamp, state: .limited, programState: .limited)
+    }
+    let next = SIValueProjector.services(si.handle, sharing: cached)
+    if next.state != .limited && next.programState != .limited
+      && (cached?.state == .limited || cached?.programState == .limited
+        || cached?.stamp.observation != next.stamp.observation
+        || cached?.stamp.contentRevision != next.stamp.contentRevision)
+    {
+      conversions &+= 1
+    }
+    cached = next
+    return next
+  }
+  private var cachedTracks: TrackInformationSnapshot?
+  nonisolated func tracks(_ result: AnalysisResult) async -> TrackInformationSnapshot {
+    guard admission.enter() else {
+      return TrackInformationSnapshot(
+        observation: result.observation, revision: 0, tracks: [], audioSelection: .initial,
+        videoSelection: .initialVideo, state: .limited)
+    }
+    defer { admission.leave() }
+    return await convertTracks(result)
+  }
+  private func convertTracks(_ result: AnalysisResult) -> TrackInformationSnapshot {
+    if let cachedTracks { return cachedTracks }
+    let empty = TrackInformationSnapshot(
+      observation: result.observation, revision: 0, tracks: [], audioSelection: .initial,
+      videoSelection: .initialVideo, state: .unobserved)
+    guard let handle = result.handle, let view = kirino_analysis_result_view(handle)?.pointee,
+      let media = view.media, let v = kirino_media_catalog_view(media)?.pointee
+    else { return empty }
+    let native = buffer(v.tracks, v.track_count)
+    var bytes = 4096 + native.count * (MemoryLayout<PlaybackTrack>.stride * 3 + 256)
+    for t in native { bytes += t.language_count * 256 }
+    var raw: OpaquePointer?
+    guard kirino_analysis_result_reserve_copied_bytes(handle, bytes, &raw) == KIRINO_OK, let raw
+    else {
+      return TrackInformationSnapshot(
+        observation: result.observation, revision: v.revision, tracks: [],
+        audioSelection: .initial, videoSelection: .initialVideo, state: .limited)
+    }
+    let snapshot = TrackInformationSnapshot(
+      observation: AcquisitionIdentity(v.observation), revision: v.revision,
+      tracks: native.map(PlaybackTrack.init), audioSelection: .initial,
+      videoSelection: .initialVideo, state: InformationState(view.state.tracks),
+      storage: InformationStorage(adopting: raw))
+    cachedTracks = snapshot
+    return snapshot
+  }
+  private struct ProjectionKey: Equatable {
+    let identity: PresentationIdentity
+    let time: PlaybackTime
+    let service: PlaybackServiceID
+    let clock, history: UInt64
+    let stamp: InformationStamp
+  }
+  private var projected: (ProjectionKey, PresentedProgramInformation, Int)?
+  private func projectOwned(
+    _ proof: NativeClockProof?, identity: PresentationIdentity?,
+    publication p: NativeInformationPublication?, service: PlaybackServiceID?, at: PlaybackTime?
+  ) -> PresentedProgramInformation {
+    guard let identity else { return .unknown() }
+    guard let p, p.generation == identity.scope.generation,
+      p.stamp.observation?.source == identity.scope.sourceID, let si = p.si,
+      let clock = p.clock, let proof, let service
+    else { return .unknown(identity) }
+    let key = ProjectionKey(
+      identity: identity, time: at ?? identity.pts, service: service,
+      clock: p.summary.clock_mapping_revision, history: p.summary.program_history_revision,
+      stamp: p.stamp)
+    if let c = projected, c.0 == key {
+      if c.1.reason != .limit
+        || kirino_si_available_copied_bytes(si.handle) < c.2
+      {
+        return c.1
+      }
+    }
+    var out: OpaquePointer?
+    var time = key.time.native
+    time.epoch = identity.nativeEpoch
+    let status = kirino_owned_clock_proof_project(
+      proof.handle, si.handle, clock.handle,
+      KirinoServiceID(
+        source: KirinoSourceID(value: service.sourceID.value), value: service.value),
+      identity.trackID.native, identity.nativeEpoch, identity.scope.epoch, time, &out)
+    guard status == KIRINO_OK, let out else {
+      return .unknown(
+        identity, stamp: p.stamp, reason: .limit)
+    }
+    defer { kirino_program_projection_release(out) }
+    let result = SIValueProjector.projection(
+      kirino_program_projection_view(out)!.pointee, si: si.handle, identity: identity,
+      stamp: p.stamp)
+    projected = (key, result.0, result.1)
+    return result.0
+  }
+}

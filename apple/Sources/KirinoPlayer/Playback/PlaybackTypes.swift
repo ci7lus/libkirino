@@ -121,6 +121,7 @@ public enum PlaybackEvent: Sendable, Equatable {
 
 final class OwnedMedia: @unchecked Sendable {
   let sample: CMSampleBuffer
+  let clockProof: NativeClockProof?
   let kind: PlaybackTrack.Kind
   let trackID: PlaybackTrackID
   let nativeEpoch: UInt64
@@ -131,9 +132,11 @@ final class OwnedMedia: @unchecked Sendable {
   init(
     sample: CMSampleBuffer, kind: PlaybackTrack.Kind, trackID: PlaybackTrackID,
     nativeEpoch: UInt64,
-    formatID: UInt64, bytes: Int, audioRevision: UInt64 = 0, videoRevision: UInt64 = 0
+    formatID: UInt64, bytes: Int, audioRevision: UInt64 = 0, videoRevision: UInt64 = 0,
+    clockProof: NativeClockProof? = nil
   ) {
     self.sample = sample
+    self.clockProof = clockProof
     self.kind = kind
     self.trackID = trackID
     self.nativeEpoch = nativeEpoch

@@ -16,6 +16,7 @@ typedef struct {
   /* Optional independent validated reader, borrowed only during open. */
   const KirinoSource *time_probe_source;
   KirinoRecordingProbeConfig time_probe;
+  KirinoInputInfo *input_result; /* Borrowed output only during open, including failure. */
   uint64_t worker_generation;
   bool seek_enabled;
   KirinoTime seek;
@@ -124,6 +125,17 @@ void kirino_apple_media_retain(KirinoAppleMedia *);
 KirinoStatus kirino_apple_media_program_projection(
     const KirinoAppleMedia *, const KirinoSISnapshot *, const KirinoClockSnapshot *,
     KirinoServiceID, uint64_t presentation_epoch, KirinoTime presented, KirinoProgramProjection **);
+KirinoStatus kirino_apple_worker_clock_publication(KirinoAppleWorker *, KirinoClockPublication **);
+typedef struct KirinoOwnedClockProof KirinoOwnedClockProof;
+KirinoStatus kirino_apple_media_detach_clock_proof(const KirinoAppleMedia *,
+                                                   KirinoOwnedClockProof **);
+void kirino_owned_clock_proof_release(KirinoOwnedClockProof *);
+KirinoStatus kirino_owned_clock_proof_project(const KirinoOwnedClockProof *,
+                                              const KirinoSISnapshot *,
+                                              const KirinoClockPublication *, KirinoServiceID,
+                                              KirinoTrackID, uint64_t native_epoch,
+                                              uint64_t presentation_epoch, KirinoTime,
+                                              KirinoProgramProjection **);
 #ifdef __cplusplus
 }
 #endif

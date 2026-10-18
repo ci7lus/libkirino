@@ -42,9 +42,14 @@ typedef struct {
  * Cancellation or a resource limit is terminal: destroy, never reuse. Output
  * handles are owned by the caller; immutable views last until final release. */
 KirinoStatus kirino_demux_open(const KirinoSource *, const KirinoDemuxConfig *, KirinoDemux **);
+/* Also returns bounded classification evidence when open is unsupported or
+ * incomplete. The report owns no pointers and remains readable on failure. */
+KirinoStatus kirino_demux_open_with_input_info(const KirinoSource *, const KirinoDemuxConfig *,
+                                               KirinoDemux **, KirinoInputInfo *);
 KirinoStatus kirino_demux_next(KirinoDemux *, KirinoPacket **);
 KirinoClockStamp kirino_packet_clock_stamp(const KirinoPacket *);
 KirinoStatus kirino_demux_clock_snapshot(KirinoDemux *, KirinoClockSnapshot **);
+KirinoStatus kirino_demux_clock_publication(KirinoDemux *, KirinoClockPublication **);
 /* Fixed-size query: no I/O, parse or allocation. */
 KirinoStatus kirino_demux_time_info(const KirinoDemux *, KirinoRecordingTimeInfo *);
 /* Probe through a separate validated reader, preserving playback input/epoch.

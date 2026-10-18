@@ -13,12 +13,51 @@ import SwiftUI
   var volume = 1.0
   var live = false
   var catalog: PlaybackCatalog?
+  var inputSummary = "", selectionSummary = "", receivedSummary = "", shownSummary = ""
+  var receivedRevision: InformationStamp?
+  private func refreshInformation(_ session: PlaybackSession) async {
+    let input = await session.inputInformation()
+    let duration =
+      input.recordingTime?.duration.map {
+        String(format: "%.3f s", Double($0.value) / Double($0.timescale))
+      } ?? "unknown"
+    let range =
+      input.capabilities?.knownTimeRange.map {
+        String(
+          format: "%.3f–%.3f s", Double($0.start.value) / Double($0.start.timescale),
+          Double($0.end.value) / Double($0.end.timescale))
+      } ?? "unknown"
+    inputSummary =
+      "Input: \(String(describing:input.format?.outer)) / \(String(describing:input.format?.inner)); bytes \(input.capabilities?.byteLength.map(String.init) ?? "unknown"); duration \(duration) (\(String(describing:input.recordingTime?.confidence))); seek \(String(describing:input.capabilities?.timeSeek)), range \(range)"
+    let tracks = await session.trackInformation()
+    selectionSummary =
+      "Audio: \(tracks.audioSelection.requested) → \(String(describing:tracks.audioSelection.appliedTrack?.value)) (\(tracks.audioSelection.availability)); video: \(tracks.videoSelection.requested) → \(String(describing:tracks.videoSelection.appliedTrack?.value)) (\(tracks.videoSelection.availability))"
+    let received = await session.serviceInformation()
+    if received.stamp != receivedRevision {
+      receivedRevision = received.stamp
+      receivedSummary =
+        "Received: "
+        + received.programs.flatMap {
+          $0.shortEvents.map { "\($0.language): \($0.name.utf8)" }
+        }.joined(separator: " / ")
+    }
+    let shown = await session.presentedProgramInformation()
+    shownSummary =
+      "Displayed (\(shown.state)): "
+      + (shown.present?.shortEvents.map { "\($0.language): \($0.name.utf8)" }.joined(
+        separator: " / ") ?? "unknown")
+  }
 
   func start() async {
     let session = await PlaybackSession()
     self.session = session
+    let information = Task {
+      for await _ in session.informationUpdates() { await refreshInformation(session) }
+    }
+    defer { information.cancel() }
     for await event in await session.events() {
       if case .state(let value) = event { status = String(describing: value) }
+      if case .catalog(let value) = event { catalog = value }
     }
     await session.stop()
     self.session = nil
@@ -51,6 +90,10 @@ struct PlayerView: View {
           .black)
       }
       Text(model.status)
+      Text(model.inputSummary).font(.caption)
+      Text(model.selectionSummary).font(.caption)
+      Text(model.receivedSummary).font(.caption)
+      Text(model.shownSummary).font(.caption)
       HStack {
         Button("Open / Play") { Task { await model.prepare() } }
         Button("Pause") { Task { await model.session?.pause() } }

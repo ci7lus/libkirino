@@ -167,6 +167,10 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     await MainActor.run {}
     await session.pause()
     let paused = await session.observation()
+    let frozenProgram = await session.presentedProgramInformation()
+    let frozenPresentation = await session.presentationInformation()
+    inputAssertEqual(frozenProgram.identity, frozenPresentation.identity)
+    XCTAssertNotNil(frozenProgram.identity)
     XCTAssertTrue(paused.presentationFrozen)
     XCTAssertEqual(paused.displayedWorkerGeneration, originalGeneration)
     do {
@@ -177,6 +181,8 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(failed.state, .failed)
     XCTAssertTrue(failed.presentationFrozen)
     XCTAssertEqual(failed.displayedVideoPTS, paused.displayedVideoPTS)
+    inputAssertEqual(
+      await session.presentedProgramInformation().identity, frozenProgram.identity)
     try await session.play()
     let nextGeneration = await session.generation
     let b = try Self.frame(generation: nextGeneration, value: 180)
@@ -204,6 +210,9 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     await waitUntil { !(await session.observation()).presentationFrozen }
     let displayed = await session.observation()
     XCTAssertEqual(displayed.displayedWorkerGeneration, nextGeneration)
+    inputAssertEqual(
+      await session.presentationInformation().identity?.scope.generation, nextGeneration)
+    inputAssertEqual(frozenProgram.identity?.scope.generation, originalGeneration)
     XCTAssertEqual(workers.count, 3)
     await session.stop()
     guard case .unavailable(.noDisplayedVideo) = await output.frozenPresentation() else {

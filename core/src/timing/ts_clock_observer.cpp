@@ -308,7 +308,11 @@ void ClockJournal::publish_pts(PES &header, uint16_t pid) {
     points.pop_front();
     has_break = true;
   }
+  if (point_serial == UINT64_MAX)
+    throw Limit{};
   auto value = std::make_shared<KirinoClockEvidence>();
+  value->journal = journal;
+  value->retained_serial = ++point_serial;
   value->tsid = tsid;
   value->sid = sid;
   value->pid = pid;

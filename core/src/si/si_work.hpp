@@ -3,10 +3,19 @@
 #include <cstddef>
 
 namespace kirino::analysis {
-enum class Work { parse, text_decode, raw_copy, collection_build, assembly };
+enum class Work {
+  parse,
+  text_decode,
+  raw_copy,
+  collection_build,
+  assembly,
+  clock_snapshot,
+  clock_publication
+};
 #ifdef KIRINO_SI_TEST_WORK
 struct WorkCounts {
-  size_t parse = 0, text_decode = 0, raw_copy = 0, collection_build = 0, assembly = 0;
+  size_t parse = 0, text_decode = 0, raw_copy = 0, collection_build = 0, assembly = 0,
+         clock_snapshot = 0, clock_publication = 0;
 };
 
 inline thread_local WorkCounts work_counts;
@@ -24,6 +33,12 @@ inline void count_work(Work kind, size_t n = 1) {
     break;
   case Work::collection_build:
     work_counts.collection_build += n;
+    break;
+  case Work::clock_snapshot:
+    work_counts.clock_snapshot += n;
+    break;
+  case Work::clock_publication:
+    work_counts.clock_publication += n;
     break;
   case Work::assembly:
     work_counts.assembly += n;

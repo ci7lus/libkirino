@@ -163,6 +163,17 @@ void kirino_clock_snapshot_retain(KirinoClockSnapshot *);
 void kirino_clock_snapshot_release(KirinoClockSnapshot *);
 KirinoStatus kirino_program_project(const KirinoSISnapshot *, const KirinoClockSnapshot *,
                                     KirinoServiceID, KirinoClockStamp, KirinoProgramProjection **);
+/* Compact immutable correlation publication. No point/anchor array is copied.
+ * Evidence remains borrowed from its owned sample or full snapshot. */
+typedef struct KirinoClockPublication KirinoClockPublication;
+KirinoStatus kirino_analysis_clock_publication(KirinoAnalysis *, KirinoClockPublication **);
+void kirino_clock_publication_retain(KirinoClockPublication *);
+void kirino_clock_publication_release(KirinoClockPublication *);
+bool kirino_clock_publication_recording_start(const KirinoClockPublication *, KirinoTime *lower,
+                                              KirinoTime *upper);
+KirinoStatus kirino_program_project_publication(const KirinoSISnapshot *,
+                                                const KirinoClockPublication *, KirinoServiceID,
+                                                KirinoClockStamp, KirinoProgramProjection **);
 const KirinoProgramProjectionView *kirino_program_projection_view(const KirinoProgramProjection *);
 void kirino_program_projection_retain(KirinoProgramProjection *);
 void kirino_program_projection_release(KirinoProgramProjection *);

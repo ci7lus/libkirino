@@ -143,6 +143,22 @@ public final class AnalysisResult: @unchecked Sendable {
     eventCount = si?.event_count ?? 0
     trackCount = view?.media.flatMap { kirino_media_catalog_view($0)?.pointee.track_count } ?? 0
   }
+  private let informationExecutor = InformationExecutor()
+  public func trackInformation() async -> TrackInformationSnapshot {
+    await informationExecutor.tracks(self)
+  }
+  public func serviceInformation() async -> ServiceInformationSnapshot {
+    guard let si = handle.flatMap({ kirino_analysis_result_view($0)?.pointee.si }) else {
+      return .init()
+    }
+    kirino_si_snapshot_retain(si)
+    let native = NativeSIInformation(adopting: si)
+    let state = kirino_analysis_result_view(handle!)!.pointee.state
+    let publication = NativeInformationPublication(
+      generation: 0, summary: state.acquisition, format: format,
+      time: RecordingTimeInformation(state.recording_time), si: native, clock: nil)
+    return await informationExecutor.services(publication)
+  }
   deinit { if let handle { kirino_analysis_result_release(handle) } }
 }
 public enum AnalysisRunner {

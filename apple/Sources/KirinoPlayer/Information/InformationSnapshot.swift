@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+
+public enum InformationState: Sendable, Equatable {
+  case unobserved, partial, available, absent, stale, unsupported, limited
+  init(_ item: KirinoAcquisitionItem) {
+    if item.reasons & UInt32(KIRINO_ACQUISITION_REASON_LIMIT) != 0 {
+      self = .limited
+      return
+    }
+    switch item.state {
+    case KIRINO_ACQUISITION_PARTIAL: self = .partial
+    case KIRINO_ACQUISITION_AVAILABLE: self = .available
+    case KIRINO_ACQUISITION_ABSENT: self = .absent
+    case KIRINO_ACQUISITION_STALE: self = .stale
+    case KIRINO_ACQUISITION_UNSUPPORTED: self = .unsupported
+    default: self = .unobserved
+    }
+  }
+}
+public struct InformationStamp: Sendable, Equatable {
+  public let observation: AcquisitionIdentity?
+  public let contentRevision, stateRevision: UInt64
+  init(_ s: KirinoAcquisitionSummary = .init()) {
+    observation =
+      s.observation.acquisition_epoch == 0 ? nil : AcquisitionIdentity(s.observation)
+    contentRevision = s.content_revision
+    stateRevision = s.state_revision
+  }
+}
+public struct InputInformationSnapshot: Sendable {
+  public let stamp: InformationStamp
+  public let state: InformationState
+  public let format: InputFormatInformation?
+  public let capabilities: InputCapabilitySnapshot?
+  public let recordingTime: RecordingTimeInformation?
+  public let recordingStartUTCLower, recordingStartUTCUpper: PlaybackTime?
+}
+public struct TrackInformationSnapshot: Sendable {
+  public let state: InformationState
+  private let storage: InformationStorage?
+  init(
+    observation: AcquisitionIdentity?, revision: UInt64, tracks: [PlaybackTrack],
+    audioSelection: SelectionSnapshot, videoSelection: SelectionSnapshot,
+    state: InformationState = .available, storage: InformationStorage? = nil
+  ) {
+    self.observation = observation
+    self.revision = revision
+    self.tracks = tracks
+    self.audioSelection = audioSelection
+    self.videoSelection = videoSelection
+    self.state = state
+    self.storage = storage
+  }
+  public let observation: AcquisitionIdentity?
+  public let revision: UInt64
+  public let tracks: [PlaybackTrack]
+  public let audioSelection, videoSelection: SelectionSnapshot
+}
+final class InformationStorage: @unchecked Sendable {
+  let lease: OpaquePointer
+  init(adopting p: OpaquePointer) { lease = p }
+  init?(si: OpaquePointer, bytes: Int) {
+    var out: OpaquePointer?
+    guard kirino_si_reserve_copied_bytes(si, bytes, &out) == KIRINO_OK, let out else {
+      return nil
+    }
+    lease = out
+  }
+  deinit { kirino_information_bytes_release(lease) }
+}
+public struct BroadcastText: Sendable {
+  public let raw: Data
+  public let utf8: String
+  public let complete: Bool
+  public let invalidCount: Int
+  private let storage: InformationStorage
+  init(_ v: KirinoSITextView, _ storage: InformationStorage) {
+    self.storage = storage
+    raw = v.raw.map { Data(bytes: $0, count: v.raw_size) } ?? Data()
+    utf8 =
+      v.utf8.map {
+        String(
+          decoding: UnsafeBufferPointer(
+            start: UnsafeRawPointer($0).assumingMemoryBound(to: UInt8.self),
+            count: v.utf8_size), as: UTF8.self)
+      } ?? ""
+    complete = v.complete
+    invalidCount = v.invalid_count
+  }
+}
+public struct BroadcastShortEvent: Sendable {
+  public let language: String
+  public let name, text: BroadcastText
+}
+public struct BroadcastExtendedItem: Sendable {
+  public let description, value, joinedValue: BroadcastText
+  public let firstFragment, lastFragment: UInt8
+  public let complete: Bool
+}
+public struct BroadcastExtendedFragment: Sendable {
+  public let language: String
+  public let number, lastNumber: UInt8
+  public let hasNumbers: Bool
+  public let text: BroadcastText
+  public let items: [BroadcastExtendedItem]
+}
+public struct BroadcastExtendedGroup: Sendable {
+  public let language: String
+  public let declaredLastFragment: UInt8
+  public let complete, structurallyValid: Bool
+  public let issues: UInt32
+  public let items: [BroadcastExtendedItem]
+}
+public struct BroadcastGenre: Sendable {
+  public let level1, level2, user1, user2: UInt8
+}
+public struct BroadcastDescriptor: Sendable {
+  public let tag: UInt8
+  public enum Support: UInt32, Sendable { case unknown, supported, unsupported, malformed }
+  public enum Profile: UInt32, Sendable { case unchecked, conformant, warning, error }
+  public let support: Support
+  public let profile: Profile
+  public let profileIssues: UInt32
+  public let raw: Data
+  private let storage: InformationStorage
+  init(_ v: KirinoSIDescriptorView, _ storage: InformationStorage) {
+    tag = v.tag
+    support = Support(rawValue: v.support.rawValue) ?? .unknown
+    profile = Profile(rawValue: v.profile.rawValue) ?? .unchecked
+    profileIssues = v.profile_issues
+    raw = v.raw.map { Data(bytes: $0, count: v.raw_size) } ?? Data()
+    self.storage = storage
+  }
+}
+public struct BroadcastProgram: Sendable {
+  public let originalNetworkID, transportStreamID, serviceID, eventID: UInt16
+  public let actual, following: Bool
+  public let startTime, duration: PlaybackTime
+  public let runningStatus, tableID, version: UInt8
+  public let freeCAMode: Bool
+  public let observedOffset: UInt64
+  public let shortEvents: [BroadcastShortEvent]
+  public let extendedFragments: [BroadcastExtendedFragment]
+  public let extendedGroups: [BroadcastExtendedGroup]
+  public let genres: [BroadcastGenre]
+  public let descriptors: [BroadcastDescriptor]
+  public let rawComplete, textComplete, descriptorsComplete: Bool
+  public let invalidTextCount: Int
+  public let publicationQuality: UInt32
+  private let storage: InformationStorage
+  init(_ v: KirinoSIEventView, _ storage: InformationStorage) {
+    self.storage = storage
+    originalNetworkID = v.original_network_id
+    transportStreamID = v.transport_stream_id
+    serviceID = v.service_id
+    eventID = v.event_id
+    actual = v.actual
+    following = v.following
+    startTime = PlaybackTime(v.start_time)
+    duration = PlaybackTime(v.duration)
+    runningStatus = v.running_status
+    tableID = v.table_id
+    version = v.version
+    freeCAMode = v.free_ca_mode
+    observedOffset = v.observed_offset
+    shortEvents = buffer(v.short_events, v.short_event_count).map {
+      BroadcastShortEvent(
+        language: language($0.language), name: BroadcastText($0.name, storage),
+        text: BroadcastText($0.text, storage))
+    }
+    func item(_ i: KirinoSIExtendedItemView) -> BroadcastExtendedItem {
+      BroadcastExtendedItem(
+        description: BroadcastText(i.description, storage),
+        value: BroadcastText(i.value, storage),
+        joinedValue: BroadcastText(i.joined_value, storage),
+        firstFragment: i.first_fragment, lastFragment: i.last_fragment, complete: i.complete
+      )
+    }
+    extendedFragments = buffer(v.extended_fragments, v.extended_fragment_count).map {
+      BroadcastExtendedFragment(
+        language: language($0.language), number: $0.number, lastNumber: $0.last_number,
+        hasNumbers: $0.has_numbers, text: BroadcastText($0.text, storage),
+        items: buffer($0.items, $0.item_count).map(item))
+    }
+    extendedGroups = buffer(v.extended_groups, v.extended_group_count).map {
+      BroadcastExtendedGroup(
+        language: language($0.language), declaredLastFragment: $0.declared_last_fragment,
+        complete: $0.complete, structurallyValid: $0.structurally_valid, issues: $0.issues,
+        items: buffer($0.items, $0.item_count).map(item))
+    }
+    genres = buffer(v.genres, v.genre_count).map {
+      BroadcastGenre(level1: $0.level1, level2: $0.level2, user1: $0.user1, user2: $0.user2)
+    }
+    descriptors = buffer(v.descriptors, v.descriptor_count).map {
+      BroadcastDescriptor($0, storage)
+    }
+    rawComplete = v.raw_complete
+    textComplete = v.text_complete
+    descriptorsComplete = v.descriptors_complete
+    invalidTextCount = v.invalid_text_count
+    publicationQuality = v.state.rawValue
+  }
+}
+public struct ServiceComponentInformation: Sendable {
+  public let id: PlaybackTrackID
+  public let pid: UInt16
+  public let streamType: UInt8
+  public let componentTag: UInt8?
+  public let languages: [TrackLanguage]
+  public let declaredAudioLayout: TrackAudioMetadata.Layout
+  public let mainComponent: Bool?
+  public let observedOffset: UInt64
+  private let storage: InformationStorage
+  init(_ v: KirinoSIComponentView, _ storage: InformationStorage) {
+    self.storage = storage
+    id = PlaybackTrackID(v.id)
+    pid = v.pid
+    streamType = v.stream_type
+    componentTag = v.has_component_tag ? v.component_tag : nil
+    languages = buffer(v.languages, v.language_count).map(TrackLanguage.init)
+    declaredAudioLayout = TrackAudioMetadata.Layout(v.declared_audio_layout)
+    mainComponent = v.has_main_component ? v.main_component : nil
+    observedOffset = v.observed_offset
+  }
+}
+public struct BroadcastService: Sendable {
+  public let id: PlaybackServiceID?
+  public let components: [ServiceComponentInformation]
+  public let originalNetworkID: UInt16?
+  public let transportStreamID, serviceID: UInt16
+  public let actual: Bool
+  public let serviceType: UInt8?
+  public let provider, name: BroadcastText
+  public let eitSchedule, eitPresentFollowing, freeCAMode: Bool
+  public let runningStatus, version: UInt8
+  public let observedOffset: UInt64
+}
+public struct BroadcastProgramAcquisition: Sendable {
+  public let originalNetworkID, transportStreamID, serviceID: UInt16
+  public let actual, following, hasPublication: Bool
+  public let state: InformationState
+  public let version: UInt8
+  public let reasons: UInt32
+  public let observedOffset: UInt64
+  public let eventCount: Int
+}
+public final class ServiceInformationSnapshot: Sendable {
+  public let stamp: InformationStamp
+  public let state, programState: InformationState
+  public let services: [BroadcastService]
+  public let programs: [BroadcastProgram]
+  public let acquisitions: [BroadcastProgramAcquisition]
+  private let storage: InformationStorage?
+  let minimumCopyBytes: Int
+  init(
+    stamp: InformationStamp = .init(), state: InformationState = .unobserved,
+    programState: InformationState = .unobserved, services: [BroadcastService] = [],
+    programs: [BroadcastProgram] = [], acquisitions: [BroadcastProgramAcquisition] = [],
+    storage: InformationStorage? = nil, minimumCopyBytes: Int = 0
+  ) {
+    self.minimumCopyBytes = minimumCopyBytes
+    self.stamp = stamp
+    self.state = state
+    self.programState = programState
+    self.services = services
+    self.programs = programs
+    self.acquisitions = acquisitions
+    self.storage = storage
+  }
+}
+public enum ProgramProjectionState: UInt32, Sendable {
+  case unknown, known, ambiguous, stale, absent
+}
+public struct BroadcastClockWitness: Sendable {
+  public let intervalID, observedOffset, beforePCROffset, afterPCROffset: UInt64
+  public let utc, beforePCR, afterPCR: PlaybackTime
+  public let tableID: UInt8
+  init(_ v: KirinoClockAnchorView) {
+    intervalID = v.interval_id
+    observedOffset = v.observed_offset
+    beforePCROffset = v.before_pcr_offset
+    afterPCROffset = v.after_pcr_offset
+    utc = PlaybackTime(v.utc)
+    beforePCR = PlaybackTime(v.before_pcr)
+    afterPCR = PlaybackTime(v.after_pcr)
+    tableID = v.table_id
+  }
+}
+public enum ProgramProjectionReason: UInt32, Sendable {
+  case none, noEvidence, noClock, noUTC, outsideCoverage, conflict, foreignScope, evicted,
+    noProgram, incompleteProgram, limit
+}
+public struct PresentedProgramInformation: Sendable {
+  public let stamp: InformationStamp
+  public let identity: PresentationIdentity?
+  public let programAcquisition: InformationState
+  public let programAcquisitionReasons: UInt32
+  public let state: ProgramProjectionState
+  public let reason: ProgramProjectionReason
+  public let presented: PlaybackTime
+  public let utcLower, utcUpper, utcUncertainty, validBegin, validEnd: PlaybackTime
+  public let lowerUTCWitness, upperUTCWitness: BroadcastClockWitness?
+  public let programObservedOffset: UInt64
+  public let sourceOriginProven: Bool
+  public let present, following: BroadcastProgram?
+  static func unknown(
+    _ identity: PresentationIdentity? = nil, stamp: InformationStamp = .init(),
+    reason: ProgramProjectionReason = .noEvidence
+  ) -> Self {
+    Self(
+      stamp: stamp, identity: identity,
+      programAcquisition: reason == .limit ? .limited : .unobserved,
+      programAcquisitionReasons: 0, state: .unknown, reason: reason,
+      presented: identity?.pts ?? .invalid, utcLower: .invalid,
+      utcUpper: .invalid, utcUncertainty: .invalid, validBegin: .invalid, validEnd: .invalid,
+      lowerUTCWitness: nil, upperUTCWitness: nil,
+      programObservedOffset: 0, sourceOriginProven: false, present: nil, following: nil)
+  }
+}
+public struct PresentationSnapshot: Sendable {
+  public let identity: PresentationIdentity?
+  public let position: PlaybackTime?
+  public let frozen: Bool
+  public let caption: AppliedCaptionSnapshot?
+  public let unavailable: FrozenPresentationUnavailable?
+  init(
+    identity: PresentationIdentity?, frozen: Bool, caption: AppliedCaptionSnapshot?,
+    unavailable: FrozenPresentationUnavailable?, position: PlaybackTime? = nil
+  ) {
+    self.identity = identity
+    self.frozen = frozen
+    self.caption = caption
+    self.unavailable = unavailable
+    self.position = position ?? identity?.pts
+  }
+}
+extension PlaybackTime {
+  init(_ v: KirinoTime) {
+    self.init(value: v.value, timescale: v.timescale, epoch: v.epoch, valid: v.valid)
+  }
+  var native: KirinoTime {
+    KirinoTime(value: value, timescale: timescale, epoch: epoch, valid: valid)
+  }
+}
+func buffer<T>(_ p: UnsafePointer<T>?, _ count: Int) -> UnsafeBufferPointer<T> {
+  UnsafeBufferPointer(start: p, count: count)
+}
+private func language(_ c: (CChar, CChar, CChar, CChar)) -> String {
+  String(
+    bytes: [UInt8(bitPattern: c.0), UInt8(bitPattern: c.1), UInt8(bitPattern: c.2)],
+    encoding: .ascii) ?? ""
+}

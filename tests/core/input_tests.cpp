@@ -281,6 +281,13 @@ void non_ts_has_no_backend() {
   kirino_demux_input_info(&demux, &info);
   CHECK_EQ(info.outer, KIRINO_OUTER_TLV);
   CHECK_EQ(kirino_demux_input_support(&info), KIRINO_DEMUX_TRANSPORT_UNSUPPORTED);
+  memory.position = 0;
+  KirinoDemux *raw = nullptr;
+  KirinoInputInfo failed{};
+  CHECK_EQ(kirino_demux_open_with_input_info(&source, nullptr, &raw, &failed), KIRINO_UNSUPPORTED);
+  CHECK(!raw);
+  CHECK_EQ(failed.outer, KIRINO_OUTER_TLV);
+  CHECK_EQ(failed.state, KIRINO_INPUT_IDENTIFIED);
 }
 
 void live_reads_continue_after_si_budget() {

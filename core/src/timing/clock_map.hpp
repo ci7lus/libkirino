@@ -38,7 +38,13 @@ bool checked_sub(int64_t, int64_t, int64_t &) noexcept;
 KirinoTime micros(int64_t) noexcept;
 } // namespace kirino::timing
 
-struct KirinoClockEvidence {
+struct KirinoClockJournalIdentity {
+  std::unique_ptr<kirino::analysis::Reservation> reservation;
+};
+
+struct KirinoClockEvidence : std::enable_shared_from_this<KirinoClockEvidence> {
+  std::shared_ptr<const KirinoClockJournalIdentity> journal;
+  uint64_t retained_serial = 0;
   KirinoClockPointView point{};
   uint16_t tsid = 0, sid = 0, pid = 0;
   std::optional<uint16_t> onid;
@@ -57,6 +63,23 @@ struct KirinoClockSnapshot {
   std::vector<KirinoClockAnchorView> anchors;
   std::vector<std::shared_ptr<const KirinoClockEvidence>> evidence;
   std::vector<KirinoClockPointView> points;
+  std::shared_ptr<kirino::analysis::Budget> budget;
+  std::unique_ptr<kirino::analysis::Reservation> reservation;
+};
+
+struct KirinoPublishedInterval {
+  kirino::timing::IntervalState state;
+  std::unique_ptr<kirino::analysis::Reservation> reservation;
+};
+
+struct KirinoClockPublication {
+  std::atomic<size_t> refs{1};
+  KirinoObservationID observation{};
+  uint64_t revision = 0, first_serial = 1, last_serial = 0;
+  bool source_origin_proven = false;
+  KirinoTime recording_start_lower{}, recording_start_upper{};
+  std::shared_ptr<const KirinoClockJournalIdentity> journal;
+  std::vector<std::shared_ptr<const KirinoPublishedInterval>> intervals;
   std::shared_ptr<kirino::analysis::Budget> budget;
   std::unique_ptr<kirino::analysis::Reservation> reservation;
 };
@@ -83,6 +106,7 @@ KirinoClockPointView project_clock(const KirinoClockEvidence &, const IntervalSt
 class ClockJournal {
   struct Interval {
     IntervalState state;
+    std::shared_ptr<const KirinoPublishedInterval> published;
     std::unique_ptr<Reservation> reservation;
   };
 
@@ -130,7 +154,10 @@ class ClockJournal {
   uint16_t sid = 0, tsid = 0, pcr_pid = 0x1fff;
   std::optional<uint16_t> onid;
   KirinoServiceID service{};
-  uint64_t serial = 0, revision = 0;
+  uint64_t serial = 0, revision = 0, point_serial = 0;
+  std::shared_ptr<const KirinoClockJournalIdentity> journal;
+  std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)>
+      publication_cache{nullptr, kirino_clock_publication_release};
   bool first_packet = false, origin = false, origin_set = false, has_break = false, limited = false;
   bool available = false;
   kirino::time::TimestampNormalizer pcr_time{{{1, 90000}, 33}};
@@ -170,6 +197,7 @@ class ClockJournal {
   std::unique_ptr<KirinoClockSnapshot, decltype(&kirino_clock_snapshot_release)> cache{
       nullptr, kirino_clock_snapshot_release};
   void changed();
+  void invalidate_history();
   void ensure_interval();
   void observe_pcr(uint64_t, uint16_t, uint64_t);
   void observe_pes(std::span<const uint8_t>, uint64_t, uint64_t, uint64_t, uint16_t, uint8_t, bool);
@@ -200,6 +228,7 @@ public:
   uint64_t current_revision() const { return revision; }
 
   KirinoClockSnapshot *snapshot();
+  KirinoClockPublication *publication();
   std::shared_ptr<const KirinoClockEvidence> packet_evidence(uint64_t, uint16_t, uint64_t) const;
 };
 

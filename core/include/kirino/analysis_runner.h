@@ -90,6 +90,8 @@ void kirino_analysis_run_destroy(KirinoAnalysisRun *);
  * fixed-size state. A result is an observation, not a currentness guarantee. */
 const KirinoAnalysisResultView *kirino_analysis_result_view(const KirinoAnalysisResult *);
 void kirino_analysis_result_retain(KirinoAnalysisResult *);
+KirinoStatus kirino_analysis_result_reserve_copied_bytes(const KirinoAnalysisResult *, size_t,
+                                                         KirinoInformationBytes **);
 void kirino_analysis_result_release(KirinoAnalysisResult *);
 #ifdef __cplusplus
 }

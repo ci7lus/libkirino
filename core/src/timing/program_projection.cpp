@@ -21,20 +21,21 @@ bool event_range(const KirinoSIEventView &e, int64_t &start, int64_t &end) {
 }
 } // namespace
 
-extern "C" KirinoStatus kirino_program_project(const KirinoSISnapshot *si,
-                                               const KirinoClockSnapshot *clock,
-                                               KirinoServiceID service, KirinoClockStamp stamp,
-                                               KirinoProgramProjection **out) {
+static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoClockSnapshot *clock,
+                                    const KirinoClockPublication *compact, KirinoServiceID service,
+                                    KirinoClockStamp stamp, KirinoProgramProjection **out) {
   if (out)
     *out = nullptr;
-  if (!si || !clock || !out || !service.value)
+  if (!si || (!clock && !compact) || !out || !service.value)
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
+    auto budget = clock ? clock->budget : compact->budget;
+    auto observation = clock ? clock->view.observation : compact->observation;
     auto result = std::make_unique<KirinoProgramProjection>();
-    result->reservation = std::make_unique<Reservation>(
-        clock->budget, Usage{0, 0, sizeof(KirinoProgramProjection) + 64, 1});
+    result->reservation =
+        std::make_unique<Reservation>(budget, Usage{0, 0, sizeof(KirinoProgramProjection) + 64, 1});
     auto &v = result->view;
-    v.observation = clock->view.observation;
+    v.observation = observation;
     v.service = service;
     v.presented = stamp.time;
     v.native_epoch = stamp.native_epoch;
@@ -48,10 +49,21 @@ extern "C" KirinoStatus kirino_program_project(const KirinoSISnapshot *si,
       return finish();
     const auto &e = *stamp.evidence;
     const auto *root = e.origin ? e.origin.get() : &e;
-    auto found = std::find_if(clock->evidence.begin(), clock->evidence.end(),
-                              [&](const auto &p) { return p.get() == root; });
-    if (!same(e.point.observation, clock->view.observation) ||
-        !same(si->view.acquisition.observation, clock->view.observation) ||
+    std::shared_ptr<const KirinoClockEvidence> retained;
+    if (clock) {
+      auto found = std::find_if(clock->evidence.begin(), clock->evidence.end(),
+                                [&](const auto &p) { return p.get() == root; });
+      if (found != clock->evidence.end())
+        retained = *found;
+    } else if (root->journal && root->journal == compact->journal &&
+               root->retained_serial >= compact->first_serial &&
+               root->retained_serial <= compact->last_serial) {
+      // Canonical roots are privately minted and deque removals are
+      // prefix-only.
+      retained = root->shared_from_this();
+    }
+    if (!same(e.point.observation, observation) ||
+        !same(si->view.acquisition.observation, observation) ||
         service.value != e.point.service.value ||
         service.source.value != e.point.service.source.value ||
         stamp.native_epoch != e.native_epoch || stamp.presentation_epoch != e.presentation_epoch ||
@@ -60,7 +72,7 @@ extern "C" KirinoStatus kirino_program_project(const KirinoSISnapshot *si,
       v.reason = KIRINO_PROJECTION_FOREIGN_SCOPE;
       return finish();
     }
-    if (found == clock->evidence.end()) {
+    if (!retained) {
       v.state = KIRINO_PROJECTION_STALE;
       v.reason = KIRINO_PROJECTION_EVICTED;
       return finish();
@@ -72,12 +84,22 @@ extern "C" KirinoStatus kirino_program_project(const KirinoSISnapshot *si,
         requested < e.begin_us || requested > e.end_us ||
         (e.end_us > e.begin_us && requested == e.end_us))
       return finish();
-    result->evidence = *found;
+    result->evidence = std::move(retained);
     v.track = e.point.track;
     v.interval_id = e.point.interval_id;
-    auto interval = std::find_if(clock->states.begin(), clock->states.end(),
-                                 [&](const auto &i) { return i.view.id == v.interval_id; });
-    if (interval == clock->states.end()) {
+    const IntervalState *interval = nullptr;
+    if (clock) {
+      auto i = std::find_if(clock->states.begin(), clock->states.end(),
+                            [&](const auto &p) { return p.view.id == v.interval_id; });
+      if (i != clock->states.end())
+        interval = &*i;
+    } else {
+      auto i = std::find_if(compact->intervals.begin(), compact->intervals.end(),
+                            [&](const auto &p) { return p->state.view.id == v.interval_id; });
+      if (i != compact->intervals.end())
+        interval = &(*i)->state;
+    }
+    if (!interval) {
       v.state = KIRINO_PROJECTION_STALE;
       v.reason = KIRINO_PROJECTION_EVICTED;
       return finish();
@@ -91,7 +113,8 @@ extern "C" KirinoStatus kirino_program_project(const KirinoSISnapshot *si,
       v.valid_end = micros(end);
       v.valid_begin.epoch = v.valid_end.epoch = e.native_epoch;
     }
-    v.source_origin_proven = clock->view.recording_start_utc_lower.valid;
+    v.source_origin_proven =
+        clock ? clock->view.recording_start_utc_lower.valid : compact->source_origin_proven;
     auto mapped = project_clock(e, &*interval, requested);
     v.state = mapped.state;
     v.reason = mapped.reason;
@@ -191,6 +214,31 @@ extern "C" KirinoStatus kirino_program_project(const KirinoSISnapshot *si,
     v.reason = KIRINO_PROJECTION_NO_REASON;
     return finish();
   });
+}
+
+extern "C" KirinoStatus kirino_program_project(const KirinoSISnapshot *si,
+                                               const KirinoClockSnapshot *clock,
+                                               KirinoServiceID service, KirinoClockStamp stamp,
+                                               KirinoProgramProjection **out) {
+  if (!clock) {
+    if (out)
+      *out = nullptr;
+    return KIRINO_INVALID_DATA;
+  }
+  return project_program(si, clock, nullptr, service, stamp, out);
+}
+
+extern "C" KirinoStatus kirino_program_project_publication(const KirinoSISnapshot *si,
+                                                           const KirinoClockPublication *clock,
+                                                           KirinoServiceID service,
+                                                           KirinoClockStamp stamp,
+                                                           KirinoProgramProjection **out) {
+  if (!clock) {
+    if (out)
+      *out = nullptr;
+    return KIRINO_INVALID_DATA;
+  }
+  return project_program(si, nullptr, clock, service, stamp, out);
 }
 
 extern "C" const KirinoProgramProjectionView *

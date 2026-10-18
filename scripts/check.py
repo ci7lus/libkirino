@@ -49,7 +49,7 @@ def native(args, report):
         package = ROOT / 'apple/Package.swift'
         if not package.exists():
             raise RuntimeError('UNPERFORMED: Apple package does not exist')
-        if args.case in {'FrameBridgeTests', 'PlaybackCoordinatorTests', 'RecoveryTests', 'PlaybackControlsTests', 'FrozenPresentationTests', 'LivePauseTests', 'NativeClockTests'}:
+        if args.case in {'FrameBridgeTests', 'PlaybackCoordinatorTests', 'RecoveryTests', 'PlaybackControlsTests', 'FrozenPresentationTests', 'LivePauseTests', 'NativeClockTests', 'InformationTests'}:
             logged([sys.executable, ROOT / 'tests/probes/generate_apple_fixtures.py'], report / 'fixtures.log')
         if args.case in {'PlaybackAcceptanceTests', 'LivePauseTests', 'AnalysisRunnerTests'}:
             logged([sys.executable, ROOT / 'tests/integration/generate_cases.py'], report / 'fixtures.log')

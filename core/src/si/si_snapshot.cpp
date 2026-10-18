@@ -537,3 +537,33 @@ KirinoSISnapshot *KirinoAnalysis::snapshot(uint32_t flags) {
   v.acquisition = summary;
   return out.release();
 }
+
+KirinoStatus kirino::analysis::reserve_copied_bytes(std::shared_ptr<Budget> budget, size_t bytes,
+                                                    KirinoInformationBytes **out) {
+  if (out)
+    *out = nullptr;
+  if (!budget || !out || bytes > SIZE_MAX - sizeof(KirinoInformationBytes) - 64)
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    auto p = std::make_unique<KirinoInformationBytes>();
+    p->reservation =
+        std::make_unique<Reservation>(std::move(budget), Usage{0, 0, bytes + sizeof(*p) + 64, 0});
+    *out = p.release();
+    return KIRINO_OK;
+  });
+}
+
+extern "C" KirinoStatus kirino_si_reserve_copied_bytes(const KirinoSISnapshot *si, size_t bytes,
+                                                       KirinoInformationBytes **out) {
+  return reserve_copied_bytes(si ? si->reservation->budget : nullptr, bytes, out);
+}
+
+extern "C" size_t kirino_si_available_copied_bytes(const KirinoSISnapshot *si) {
+  if (!si)
+    return 0;
+  auto &budget = *si->reservation->budget;
+  auto used = budget.usage().storage;
+  return budget.max_storage > used ? budget.max_storage - used : 0;
+}
+
+extern "C" void kirino_information_bytes_release(KirinoInformationBytes *p) { delete p; }

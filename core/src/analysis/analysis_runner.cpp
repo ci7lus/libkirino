@@ -458,3 +458,9 @@ extern "C" void kirino_analysis_result_release(KirinoAnalysisResult *r) {
   if (r && !--r->refs)
     delete r;
 }
+
+extern "C" KirinoStatus kirino_analysis_result_reserve_copied_bytes(const KirinoAnalysisResult *r,
+                                                                    size_t bytes,
+                                                                    KirinoInformationBytes **out) {
+  return reserve_copied_bytes(r ? r->reservation->budget : nullptr, bytes, out);
+}

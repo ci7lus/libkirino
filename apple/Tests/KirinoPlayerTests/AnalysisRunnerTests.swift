@@ -15,6 +15,9 @@ final class AnalysisRunnerTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(headers.termination, .satisfied)
     inputAssertEqual(headers.format.outer, .ts188)
     inputAssertEqual(headers.trackCount, 2)
+    let tracks = await headers.trackInformation()
+    inputAssertEqual(tracks.tracks.count, 2)
+    XCTAssertTrue(tracks.tracks.contains { $0.codec == .h264 && $0.video?.width != nil })
     XCTAssertNotNil(headers.observation)
     let duration = try await AnalysisRunner.run(
       source: .file(root.appendingPathComponent(".local/acceptance/steady.ts")),

@@ -265,8 +265,119 @@ static void owned_native_extent_and_presentation_epochs() {
   kirino_program_projection_release(out);
 }
 
+static void compact_publication_is_exact_and_owned() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.program();
+  s.pcr(900000);
+  s.pes(904500);
+  s.utc();
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto full = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  const auto point = kirino_clock_snapshot_view(full.get())->points[0];
+  auto owner = full->evidence[0];
+  KirinoClockPublication *compact = nullptr, *again = nullptr;
+  CHECK_EQ(kirino_analysis_clock_publication(a.get(), &compact), KIRINO_OK);
+  CHECK_EQ(kirino_analysis_clock_publication(a.get(), &again), KIRINO_OK);
+  CHECK(compact == again);
+  kirino_clock_publication_release(again);
+  KirinoProgramProjection *left = nullptr, *right = nullptr;
+  CHECK_EQ(kirino_program_project(si.get(), full.get(), point.service, point.stamp, &left),
+           KIRINO_OK);
+  CHECK_EQ(
+      kirino_program_project_publication(si.get(), compact, point.service, point.stamp, &right),
+      KIRINO_OK);
+  auto l = *kirino_program_projection_view(left), r = *kirino_program_projection_view(right);
+  CHECK_EQ(l.state, r.state);
+  CHECK_EQ(l.reason, r.reason);
+  CHECK_EQ(l.utc_lower.value, r.utc_lower.value);
+  CHECK_EQ(l.present->event_id, r.present->event_id);
+  kirino_program_projection_release(left);
+  kirino_program_projection_release(right);
+  a->clocks->pressure();
+  CHECK_EQ(kirino_analysis_clock_publication(a.get(), &again), KIRINO_OK);
+  CHECK_EQ(kirino_program_project_publication(si.get(), again, point.service, point.stamp, &right),
+           KIRINO_OK);
+  CHECK_EQ(kirino_program_projection_view(right)->reason, KIRINO_PROJECTION_EVICTED);
+  kirino_program_projection_release(right);
+  kirino_clock_publication_release(again);
+  a.reset();
+  full.reset();
+  CHECK_EQ(
+      kirino_program_project_publication(si.get(), compact, point.service, point.stamp, &right),
+      KIRINO_OK);
+  CHECK_EQ(kirino_program_projection_view(right)->state, KIRINO_PROJECTION_KNOWN);
+  kirino_program_projection_release(right);
+  kirino_clock_publication_release(compact);
+}
+
+static void compact_rejects_fifo_interval_eviction_and_foreign_journal() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.program();
+  s.pcr(900000);
+  s.pes(904500);
+  s.utc();
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto full = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  auto proof = full->evidence[0];
+  const auto stamp = full->view.points[0].stamp;
+  const auto service = proof->point.service;
+#ifdef KIRINO_SI_TEST_WORK
+  const auto before = kirino::analysis::work_counts.clock_snapshot;
+#endif
+  for (int n = 0; n < 4200; ++n) {
+    Stream next;
+    next.cc = s.cc;
+    next.pcr(909001 + n);
+    next.pes(904501 + n);
+    CHECK_EQ(kirino_analysis_feed(a.get(), next.bytes.data(), next.bytes.size(), s.bytes.size()),
+             KIRINO_OK);
+    s.bytes.resize(s.bytes.size() + next.bytes.size());
+    s.cc = next.cc;
+    KirinoClockPublication *p = nullptr;
+    CHECK_EQ(kirino_analysis_clock_publication(a.get(), &p), KIRINO_OK);
+    kirino_clock_publication_release(p);
+  }
+#ifdef KIRINO_SI_TEST_WORK
+  CHECK_EQ(kirino::analysis::work_counts.clock_snapshot, before);
+#endif
+  KirinoClockPublication *p = nullptr;
+  CHECK_EQ(kirino_analysis_clock_publication(a.get(), &p), KIRINO_OK);
+  KirinoProgramProjection *out = nullptr;
+  CHECK_EQ(kirino_program_project_publication(si.get(), p, service, stamp, &out), KIRINO_OK);
+  CHECK_EQ(kirino_program_projection_view(out)->reason, KIRINO_PROJECTION_EVICTED);
+  kirino_program_projection_release(out);
+  kirino_clock_publication_release(p);
+  auto b = analysis_clock();
+  Stream foreign;
+  foreign.headers();
+  foreign.program();
+  foreign.pcr(900000);
+  foreign.pes(904500);
+  foreign.utc();
+  foreign.pcr(909000);
+  feed(b.get(), foreign);
+  CHECK_EQ(kirino_analysis_clock_publication(b.get(), &p), KIRINO_OK);
+  // Deliberately equal public numeric observation fields still cannot mint the
+  // private journal identity of a canonical root from another producer.
+  p->observation = proof->point.observation;
+  CHECK_EQ(kirino_program_project_publication(si.get(), p, service, stamp, &out), KIRINO_OK);
+  CHECK_EQ(kirino_program_projection_view(out)->reason, KIRINO_PROJECTION_EVICTED);
+  kirino_program_projection_release(out);
+  kirino_clock_publication_release(p);
+}
+
 int main() {
   try {
+    compact_publication_is_exact_and_owned();
+    compact_rejects_fifo_interval_eviction_and_foreign_journal();
     observed_program_survives_future_eit_and_producer_destruction();
     numeric_time_without_evidence_cannot_project();
     partial_empty_and_corrupt_are_different();
@@ -274,7 +385,7 @@ int main() {
     seek_requires_new_clock_evidence();
     readded_service_requires_fresh_pf_observation();
     owned_native_extent_and_presentation_epochs();
-    std::cout << "program_projection: 7/7 passed\n";
+    std::cout << "program_projection: 9/9 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

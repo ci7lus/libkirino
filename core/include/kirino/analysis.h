@@ -40,7 +40,7 @@ typedef struct {
 
 typedef struct {
   KirinoObservationID observation;
-  uint64_t content_revision, state_revision, clock_mapping_revision;
+  uint64_t content_revision, state_revision, clock_mapping_revision, program_history_revision;
   KirinoAcquisitionItem pat, pmt, services, events, clock, clock_mapping;
   bool finished;
   KirinoStatus terminal_status;
@@ -257,6 +257,13 @@ typedef struct {
   KirinoAcquisitionSummary acquisition;
 } KirinoSISnapshotView;
 
+/* Retained consumer copies share the same optional-information storage quota.
+ * A lease has no snapshot slot. Release after the last immutable copy owner. */
+typedef struct KirinoInformationBytes KirinoInformationBytes;
+KirinoStatus kirino_si_reserve_copied_bytes(const KirinoSISnapshot *, size_t,
+                                            KirinoInformationBytes **);
+size_t kirino_si_available_copied_bytes(const KirinoSISnapshot *);
+void kirino_information_bytes_release(KirinoInformationBytes *);
 /* Single-threaded feed/snapshot/finish per handle. Feed contiguous physical
  * bytes of 188/192/204-byte TS, beginning at any offset. Discontinuities
  * require a new handle in finite mode, or begin_epoch in continuous mode.

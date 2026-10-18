@@ -17,7 +17,8 @@ typedef enum {
   KIRINO_INVALID_DATA,
   KIRINO_IO_ERROR,
   KIRINO_LIMIT,
-  KIRINO_NO_MEMORY
+  KIRINO_NO_MEMORY,
+  KIRINO_SOURCE_CHANGED
 } KirinoStatus;
 
 typedef struct {

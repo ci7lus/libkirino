@@ -15,7 +15,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     let backend = FakeOutput()
     backend.autoComplete = true
     let worker = FakeMediaWorker(kinds: [.video])
-    let session = PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker })
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { worker })
     _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
     let generation = await session.generation
     let first = OwnedMedia(
@@ -44,7 +45,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
   #if os(macOS)
     @MainActor func testVisibleHTTPRecoveryWithinTwoSeconds() async throws {
       _ = NSApplication.shared
-      let body = try Data(contentsOf: root.appendingPathComponent(".local/acceptance/baseline.ts"))
+      let body = try Data(
+        contentsOf: root.appendingPathComponent(".local/acceptance/baseline.ts"))
       let server = try HTTPFixtureServer(
         .delayed, body: body, initialBytes: (body.count / 188 / 2) * 188)
       defer { server.stop() }
@@ -96,7 +98,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       }
       let elapsed = released.duration(to: .now).components
       let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
-      XCTAssertNotNil(resumed, "new displayed video and supplied audio did not resume within 2s")
+      XCTAssertNotNil(
+        resumed, "new displayed video and supplied audio did not resume within 2s")
       if let resumed {
         inputAssertEqual(resumed.displayedWorkerGeneration, resumed.generation)
         inputAssertEqual(resumed.displayedNativeEpoch, resumed.nativeEpoch)
@@ -107,9 +110,10 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
           "displayed video surface and queued audio interval against advancing audio-clock",
         "physicalAudioLatency": "unverified",
       ]
-      try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
-        .write(
-          to: root.appendingPathComponent(".local/reports/p6-visible-http.json"))
+      try JSONSerialization.data(
+        withJSONObject: report, options: [.prettyPrinted, .sortedKeys]
+      ).write(
+        to: root.appendingPathComponent(".local/reports/p6-visible-http.json"))
       await session.stop()
     }
   #endif
@@ -178,18 +182,22 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     defer { server?.stop() }
     let source: PlaybackSource =
       server.map { .http(HTTPRequest(url: $0.url, kind: .recording)) } ?? .file(file)
-    worker.start(source: source, serviceID: nil, generation: 1)
+    worker.start(
+      source: try PreparedSource(source), purpose: .prepare, serviceID: nil, generation: 1)
     for await event in worker.events {
       switch event {
+      case .capabilities: break
       case .catalog(let catalog, _):
         result.catalogs.append(catalog.tracks.map(\.id))
         result.codecs.append(catalog.tracks.map { String(describing: $0.codec) })
         if id == "pmt_add_track", catalog.tracks.contains(where: { $0.id == 0x102 }) {
-          worker.selectAudio(AudioSelectionCommand(trackID: 0x102, dualMono: .default, revision: 1))
+          worker.selectAudio(
+            AudioSelectionCommand(trackID: 0x102, dualMono: .default, revision: 1))
         }
       case .captions(let next, _):
         if timeline != nil, let next {
-          let image = try await next.render(at: PlaybackTime(value: 2500, timescale: 1000))
+          let image = try await next.render(
+            at: PlaybackTime(value: 2500, timescale: 1000))
           if image.regions.isEmpty { result.captionClears += 1 }
         }
         timeline = next
@@ -197,12 +205,14 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
         inputAssertEqual(generation, 1)
         let format = try XCTUnwrap(CMSampleBufferGetFormatDescription(media.sample))
         let dimensions =
-          media.kind == .video ? CMVideoFormatDescriptionGetDimensions(format) : CMVideoDimensions()
+          media.kind == .video
+          ? CMVideoFormatDescriptionGetDimensions(format) : CMVideoDimensions()
         if media.kind == .video, checkedEpochs.insert(media.nativeEpoch).inserted {
           result.metadataChecks += 1
           let buffer = try XCTUnwrap(CMSampleBufferGetImageBuffer(media.sample))
           let metadata =
-            CVBufferCopyAttachment(buffer, "org.libkirino.presentation" as CFString, nil)
+            CVBufferCopyAttachment(
+              buffer, "org.libkirino.presentation" as CFString, nil)
             as? [String: NSNumber]
           let pts = CMSampleBufferGetPresentationTimeStamp(media.sample)
           result.videoMetadataVerified =
@@ -214,16 +224,20 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
         }
         let channels =
           media.kind == .audio
-          ? CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee.mChannelsPerFrame
+          ? CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee
+            .mChannelsPerFrame
             ?? 0 : 0
         if id == "pmt_caption", let timeline, media.kind == .video {
-          let seconds = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(media.sample))
+          let seconds = CMTimeGetSeconds(
+            CMSampleBufferGetPresentationTimeStamp(media.sample))
           if seconds > 1.5 && seconds < 1.6 {
-            let image = try await timeline.render(at: PlaybackTime(value: 1600, timescale: 1000))
+            let image = try await timeline.render(
+              at: PlaybackTime(value: 1600, timescale: 1000))
             result.captionBefore = !image.regions.isEmpty
           }
           if seconds > 3.5 && seconds < 3.6 {
-            let image = try await timeline.render(at: PlaybackTime(value: 3600, timescale: 1000))
+            let image = try await timeline.render(
+              at: PlaybackTime(value: 3600, timescale: 1000))
             result.captionAfter =
               !image.regions.isEmpty
               && Double(image.start.value) / Double(image.start.timescale) > 3
@@ -270,7 +284,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
           "\(id) \(kind) did not recover")
       }
       if id == "caption_si_crc" {
-        XCTAssertTrue(result.diagnostics.contains(5), "caption error was not reported locally")
+        XCTAssertTrue(
+          result.diagnostics.contains(5), "caption error was not reported locally")
       }
     }
   }
@@ -285,12 +300,14 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     let result = try await collect("pmt")
     for id: Int32 in [0x200, 0x201] {
       XCTAssertGreaterThan(
-        result.frames.filter { $0.track == id && $0.pts > 2.25 }.count, 0, "PMT PID \(id) lost")
+        result.frames.filter { $0.track == id && $0.pts > 2.25 }.count, 0,
+        "PMT PID \(id) lost")
     }
     XCTAssertTrue(
       result.catalogs.contains { $0.contains(0x200) && $0.contains(0x201) },
       "replacement catalog was not published")
-    XCTAssertGreaterThan(result.catalogs.count, 1, "catalog change was not delivered after prepare")
+    XCTAssertGreaterThan(
+      result.catalogs.count, 1, "catalog change was not delivered after prepare")
   }
 
   func testPMTCaptionPIDClearsOldAndDisplaysNewTimeline() async throws {
@@ -313,7 +330,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     XCTAssertGreaterThan(alternate.frames.filter { $0.track == 0x102 && $0.pts > 2.5 }.count, 0)
     for result in [added, alternate] {
       XCTAssertEqual(
-        result.frames.filter { $0.kind == "video" }.count, 240, "unchanged video lost fields")
+        result.frames.filter { $0.kind == "video" }.count, 240,
+        "unchanged video lost fields")
       XCTAssertEqual(Set(result.frames.map(\.epoch)), [0])
     }
     let removed = try await collect("pmt_remove_audio")
@@ -339,7 +357,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       .file(root.appendingPathComponent(".local/acceptance/pts_backward.ts")))
     let initialEpoch = await session.epoch
     try await session.play()
-    let finished = expectation(description: "worker crosses discontinuity and reaches finite EOF")
+    let finished = expectation(
+      description: "worker crosses discontinuity and reaches finite EOF")
     let joining = Task {
       await worker.join()
       finished.fulfill()
@@ -357,7 +376,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(observation.state, .playing)
     let videoCount = backend.videoPTS.count
     let stale = OwnedMedia(
-      sample: try SyntheticSamples.video(at: .zero), kind: .video, trackID: 256, nativeEpoch: 0,
+      sample: try SyntheticSamples.video(at: .zero), kind: .video, trackID: 256,
+      nativeEpoch: 0,
       formatID: 1, bytes: 12288)
     _ = await session.receive(.media(stale, generation: await session.generation))
     inputAssertEqual(backend.videoPTS.count, videoCount)
@@ -368,14 +388,16 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
   }
 
   @OutputActor func testHTTPStallResumesReceivedContinuationAndDrainsLiveEnd() async throws {
-    let body = try Data(contentsOf: root.appendingPathComponent(".local/acceptance/baseline.ts"))
+    let body = try Data(
+      contentsOf: root.appendingPathComponent(".local/acceptance/baseline.ts"))
     let prefix = (body.count / 188 / 2) * 188
     let server = try HTTPFixtureServer(.delayed, body: body, initialBytes: prefix)
     defer { server.stop() }
     let backend = FakeOutput()
     backend.autoComplete = true
     let worker = MediaWorker()
-    let session = PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker })
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { worker })
     _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
     try await session.play()
     let waiting = ContinuousClock.now + .seconds(2)
@@ -407,7 +429,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     await fulfillment(of: [completed], timeout: 2)
     XCTAssertGreaterThan(backend.videoPTS.count, before)
     if backend.videoPTS.indices.contains(before) {
-      XCTAssertGreaterThan(CMTimeCompare(backend.videoPTS[before], backend.videoPTS[before - 1]), 0)
+      XCTAssertGreaterThan(
+        CMTimeCompare(backend.videoPTS[before], backend.videoPTS[before - 1]), 0)
     }
     inputAssertEqual(backend.currentTime, frozen)
     inputAssertEqual(await session.state, .playing)
@@ -442,7 +465,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       Set(backward.frames.map(\.epoch)).count, 1,
       "backward timestamp reset needs a new native epoch")
     for kind in ["video", "audio"] {
-      XCTAssertGreaterThan(backward.frames.filter { $0.kind == kind && $0.epoch > 0 }.count, 0)
+      XCTAssertGreaterThan(
+        backward.frames.filter { $0.kind == kind && $0.epoch > 0 }.count, 0)
     }
     let gap = try await collect("pts_gap")
     for kind in ["video", "audio"] {

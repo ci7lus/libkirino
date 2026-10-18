@@ -86,3 +86,65 @@ private func defaultHTTPPort(_ url: URL) -> Int? {
   default: return nil
   }
 }
+
+struct HTTPValidator: Sendable, Equatable {
+  let name: String
+  let value: String
+  static func read(_ response: HTTPURLResponse) -> HTTPValidator? {
+    if let etag = response.value(forHTTPHeaderField: "ETag"),
+      etag.hasPrefix("\""), etag.hasSuffix("\"")
+    {
+      return HTTPValidator(name: "ETag", value: etag)
+    }
+    if let modified = response.value(forHTTPHeaderField: "Last-Modified"), !modified.isEmpty {
+      return HTTPValidator(name: "Last-Modified", value: modified)
+    }
+    return nil
+  }
+}
+struct HTTPIdentityWitness: Sendable, Equatable {
+  let validator: HTTPValidator?
+  let byteLength: UInt64?
+  let rangeValidated: Bool
+  let representationURL: URL?
+}
+struct FileIdentityWitness: Sendable, Equatable {
+  let device: Int32
+  let inode: UInt64
+  let byteLength: UInt64
+  let modifiedSeconds: Int64
+  let modifiedNanoseconds: Int64
+  let changedSeconds: Int64
+  let changedNanoseconds: Int64
+}
+enum InputWitness: Sendable, Equatable {
+  case unobserved
+  case file(FileIdentityWitness)
+  case http(HTTPIdentityWitness)
+  var evidence: InputIdentityEvidence {
+    switch self {
+    case .file: InputIdentityEvidence(confidence: .verified, basis: .fileAttributes)
+    case .http(let value):
+      InputIdentityEvidence(
+        confidence: value.validator?.name == "ETag" ? .verified : .uncertain,
+        basis: value.validator?.name == "ETag"
+          ? .strongETag : value.validator == nil ? .none : .lastModified)
+    case .unobserved: InputIdentityEvidence(confidence: .uncertain, basis: .none)
+    }
+  }
+  func validate(reopening current: InputWitness) throws {
+    switch (self, current) {
+    case (.file(let before), .file(let after)):
+      guard before == after else { throw InputFailure.sourceChanged }
+    case (.http(let before), .http(let after)):
+      guard before.validator == nil || before.validator == after.validator,
+        before.byteLength == nil || before.byteLength == after.byteLength,
+        !before.rangeValidated || after.rangeValidated,
+        before.representationURL == nil
+          || before.representationURL == after.representationURL
+      else { throw InputFailure.sourceChanged }
+    case (.unobserved, _): break
+    default: throw InputFailure.sourceChanged
+    }
+  }
+}

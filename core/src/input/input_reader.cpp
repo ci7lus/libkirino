@@ -72,7 +72,7 @@ void InputReader::seek_completed() noexcept {
 
 bool InputReader::interrupted() const noexcept {
   auto value = status();
-  return value == KIRINO_CANCELLED || value == KIRINO_LIMIT;
+  return value == KIRINO_CANCELLED || value == KIRINO_LIMIT || value == KIRINO_SOURCE_CHANGED;
 }
 
 KirinoSourceInfo InputReader::info() const noexcept {

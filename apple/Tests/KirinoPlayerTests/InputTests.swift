@@ -6,6 +6,50 @@ import XCTest
 @testable import KirinoPlayer
 
 final class InputTests: XCTestCase, @unchecked Sendable {
+  func testPreparedRejectsSameLengthFileModification() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data([1, 2, 3]).write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let prepared = try PreparedSource(.file(url))
+    let initial = try await prepared.open(purpose: .prepare)
+    initial.driver.cancel()
+    try Data([4, 5, 6]).write(to: url)
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date(timeIntervalSinceNow: 2)], ofItemAtPath: url.path)
+    do {
+      let changed = try await prepared.open(purpose: .recordingSeek)
+      changed.driver.cancel()
+      XCTFail("same-length replacement accepted")
+    } catch { inputAssertEqual(error as? InputFailure, .sourceChanged) }
+  }
+  func testPreparedFileEvidenceAndCapabilities() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data([1, 2, 3]).write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let prepared = try PreparedSource(.file(url))
+    let initial = try await prepared.open(purpose: .prepare)
+    let before = prepared.capabilities(for: initial)
+    inputAssertEqual(before.byteLength, 3)
+    inputAssertEqual(before.byteSeek, .available)
+    inputAssertEqual(before.timeSeek, .unknown)
+    XCTAssertNil(before.knownTimeRange)
+    var format = KirinoInputInfo()
+    format.source.value = initial.sourceID.value
+    format.state = KIRINO_INPUT_IDENTIFIED
+    format.outer = KIRINO_OUTER_TS188
+    format.inner = KIRINO_INNER_TS
+    let identified = prepared.capabilities(for: initial, format: format)
+    inputAssertEqual(identified.timeSeek, .available)
+    inputAssertTrue(identified.revision > before.revision)
+    XCTAssertNil(identified.knownTimeRange)
+    initial.driver.cancel()
+    try Data([4, 5, 6, 7]).write(to: url, options: .atomic)
+    do {
+      let changed = try await prepared.open(purpose: .recordingSeek)
+      changed.driver.cancel()
+      XCTFail("replaced file accepted")
+    } catch { inputAssertEqual(error as? InputFailure, .sourceChanged) }
+  }
   func testFileReadSeekAndOwnedCallbackContext() async throws {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let bytes = Data((0..<513).map { UInt8($0 % 251) })

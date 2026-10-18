@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+
+public struct PlaybackSourceID: Sendable, Equatable, Codable {
+  public let value: UInt64
+}
+public struct AcquisitionIdentity: Sendable, Equatable, Codable {
+  public let source: PlaybackSourceID
+  public let acquisitionEpoch: UInt64
+  init(_ value: KirinoObservationID) {
+    source = PlaybackSourceID(value: value.source.value)
+    acquisitionEpoch = value.acquisition_epoch
+  }
+}
+public enum CapabilityAvailability: Sendable, Equatable {
+  case unknown, available, unavailable, unsupported
+}
+public struct InputIdentityEvidence: Sendable, Equatable {
+  public enum Confidence: Sendable, Equatable { case verified, uncertain }
+  public enum Basis: Sendable, Equatable { case fileAttributes, strongETag, lastModified, none }
+  public let confidence: Confidence
+  public let basis: Basis
+}
+public struct SeekTimeRange: Sendable, Equatable {
+  public enum Evidence: Sendable, Equatable { case containerTiming, boundedEndpoints, index }
+  public let evidence: Evidence
+  public let start: PlaybackTime
+  public let end: PlaybackTime
+}
+public enum InputCapabilityEvidence: Sendable, Equatable {
+  case unobserved, fileAttributes, validatedHTTPRange, httpResponse
+}
+public struct InputCapabilitySnapshot: Sendable, Equatable {
+  public let sourceID: PlaybackSourceID
+  public let revision: UInt64
+  public let finite: Bool
+  public let reopenable: Bool
+  public let byteLength: UInt64?
+  public let byteSeek: CapabilityAvailability
+  public let timeSeek: CapabilityAvailability
+  public let knownTimeRange: SeekTimeRange?
+  public let identityEvidence: InputIdentityEvidence
+  public let evidence: InputCapabilityEvidence
+}
+
+enum OpenPurpose: Sendable { case prepare, recordingSeek, liveReconnect, durationProbe }
+final class SourceIdentity: @unchecked Sendable {
+  let handle: OpaquePointer
+  let id: PlaybackSourceID
+  init() throws {
+    var result: OpaquePointer?
+    guard kirino_source_identity_create(&result) == KIRINO_OK, let result else {
+      throw InputFailure.noMemory
+    }
+    handle = result
+    id = PlaybackSourceID(value: kirino_source_identity_id(result).value)
+  }
+  deinit { kirino_source_identity_release(handle) }
+}
+final class NativeAnalysis: @unchecked Sendable {
+  let handle: OpaquePointer
+  let initialObservation: AcquisitionIdentity
+  init(identity: SourceIdentity, serviceID: UInt16?) throws {
+    var config = KirinoAnalysisConfig()
+    config.identity = identity.handle
+    config.mode = KIRINO_ANALYSIS_CONTINUOUS
+    config.service_id = serviceID ?? 0
+    var result: OpaquePointer?
+    let status = kirino_analysis_create(&config, &result)
+    guard status == KIRINO_OK, let result else { throw InputFailure.noMemory }
+    handle = result
+    var summary = KirinoAcquisitionSummary()
+    kirino_analysis_query(result, &summary)
+    initialObservation = AcquisitionIdentity(summary.observation)
+  }
+  deinit { kirino_analysis_destroy(handle) }
+}
+struct OpenedInput: Sendable {
+  let driver: any InputDriver
+  let identity: SourceIdentity
+  let analysis: NativeAnalysis
+  let identityEvidence: InputIdentityEvidence
+  let connection: UInt64
+  var sourceID: PlaybackSourceID { identity.id }
+  var observation: AcquisitionIdentity { analysis.initialObservation }
+}
+final class PreparedSource: @unchecked Sendable {
+  let source: PlaybackSource
+  private let capacity: Int
+  private let serviceID: UInt16?
+  private let lock = NSLock()
+  private var identity: SourceIdentity
+  private var connection: UInt64 = 0
+  private var latestCapabilities: InputCapabilitySnapshot?
+  private var latestFormat: KirinoInputInfo?
+  private var baseline: InputWitness?
+  init(_ source: PlaybackSource, serviceID: UInt16? = nil, capacity: Int = 65536) throws {
+    self.source = source
+    self.capacity = capacity
+    self.serviceID = serviceID
+    identity = try SourceIdentity()
+  }
+  var isLive: Bool {
+    if case .http(let request) = source { return request.kind == .live }
+    return false
+  }
+  var sourceID: PlaybackSourceID { lock.withLock { identity.id } }
+  func open(purpose: OpenPurpose) async throws -> OpenedInput {
+    guard !Task.isCancelled else { throw InputFailure.cancelled }
+    let owner = try lock.withLock { () throws -> (SourceIdentity, UInt64, InputWitness?) in
+      guard connection < UInt64.max else { throw InputFailure.noMemory }
+      if purpose == .liveReconnect {
+        guard isLive else { throw InputFailure.invalidRequest }
+        identity = try SourceIdentity()
+      }
+      if purpose == .recordingSeek || purpose == .durationProbe {
+        guard !isLive, let baseline else { throw InputFailure.unsupported }
+        if case .http(let witness) = baseline, !witness.rangeValidated {
+          throw InputFailure.unsupported
+        }
+      }
+      connection += 1
+      latestFormat = nil
+      return (identity, connection, isLive ? nil : baseline)
+    }
+    let driver: any InputDriver
+    switch source {
+    case .file(let url): driver = FileInput(url: url)
+    case .http(let request):
+      let expected: HTTPIdentityWitness?
+      if case .http(let witness) = owner.2 { expected = witness } else { expected = nil }
+      driver = HTTPInput(request: request, capacity: capacity, expected: expected)
+    }
+    do {
+      _ = try await driver.open()
+      guard !Task.isCancelled else { throw InputFailure.cancelled }
+      let witness = driver.identityWitness
+      try owner.2?.validate(reopening: witness)
+      let evidence: InputIdentityEvidence
+      if let previous = owner.2, previous.evidence.confidence == .uncertain {
+        evidence = previous.evidence
+      } else {
+        evidence = witness.evidence
+      }
+      let analysis = try NativeAnalysis(identity: owner.0, serviceID: serviceID)
+      try lock.withLock {
+        guard owner.1 == connection else { throw InputFailure.cancelled }
+        if baseline == nil, !isLive { baseline = witness }
+      }
+      return OpenedInput(
+        driver: driver, identity: owner.0, analysis: analysis,
+        identityEvidence: evidence, connection: owner.1)
+    } catch {
+      driver.cancel()
+      throw error
+    }
+  }
+  func capabilities(for opened: OpenedInput, format: KirinoInputInfo? = nil)
+    -> InputCapabilitySnapshot
+  {
+    lock.withLock {
+      let raw = opened.driver.capabilities
+      if opened.connection == connection, let format,
+        format.source.value == opened.sourceID.value
+      {
+        latestFormat = format
+      }
+      let observed = format ?? (opened.connection == connection ? latestFormat : nil)
+      let timeSeek: CapabilityAvailability
+      if let observed, observed.source.value == opened.sourceID.value,
+        observed.state == KIRINO_INPUT_IDENTIFIED
+      {
+        timeSeek =
+          observed.inner == KIRINO_INNER_TS
+          ? (raw.seekable && raw.finite ? .available : .unavailable) : .unsupported
+      } else {
+        timeSeek = .unknown
+      }
+      let basis: InputCapabilityEvidence
+      switch opened.driver.identityWitness {
+      case .file: basis = .fileAttributes
+      case .http: basis = raw.seekable ? .validatedHTTPRange : .httpResponse
+      case .unobserved: basis = .unobserved
+      }
+      let revision = latestCapabilities?.revision ?? 0
+      var next = InputCapabilitySnapshot(
+        sourceID: opened.sourceID, revision: revision, finite: raw.finite,
+        reopenable: true, byteLength: raw.length,
+        byteSeek: raw.seekable ? .available : .unavailable,
+        timeSeek: timeSeek, knownTimeRange: nil, identityEvidence: opened.identityEvidence,
+        evidence: basis)
+      if next != latestCapabilities {
+        next = InputCapabilitySnapshot(
+          sourceID: next.sourceID, revision: revision + 1, finite: next.finite,
+          reopenable: next.reopenable, byteLength: next.byteLength,
+          byteSeek: next.byteSeek,
+          timeSeek: next.timeSeek, knownTimeRange: next.knownTimeRange,
+          identityEvidence: next.identityEvidence, evidence: next.evidence)
+      }
+      if opened.connection == connection { latestCapabilities = next }
+      return next
+    }
+  }
+}

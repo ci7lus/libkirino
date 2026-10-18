@@ -59,7 +59,7 @@ public actor PlaybackSession {
   private var audioSelection: AudioSelectionCommand?
   private var preparing: CheckedContinuation<PlaybackCatalog, Error>?
   private var seeking: Seeking?
-  private var source: PlaybackSource?
+  private var source: PreparedSource?
   private var serviceID: UInt16?
   private var sourceEpochFloor: UInt64 = 0
   private var catalog: PlaybackCatalog?
@@ -137,6 +137,7 @@ public actor PlaybackSession {
     continuation.finish()
   }
   public func events() -> AsyncStream<PlaybackEvent> { eventStream }
+  public var inputCapabilities: InputCapabilitySnapshot? { catalog?.capabilities }
   public func observation() async -> PlaybackObservation {
     let token = generation
     let timeline = epoch
@@ -267,9 +268,11 @@ public actor PlaybackSession {
   public func prepare(_ source: PlaybackSource, serviceID: UInt16? = nil) async throws
     -> PlaybackCatalog
   {
+    let prepared = try PreparedSource(
+      source, serviceID: serviceID, capacity: limits.inputBufferBytes)
     monitorOutput()
     let (token, joined) = beginOperation(.preparing)
-    self.source = source
+    self.source = prepared
     self.serviceID = serviceID
     sourceEpochFloor = epoch
     catalog = nil
@@ -291,7 +294,9 @@ public actor PlaybackSession {
       operation: {
         try await withCheckedThrowingContinuation { completion in
           preparing = completion
-          launch(source: source, serviceID: serviceID, generation: token, seekTo: nil)
+          launch(
+            source: prepared, purpose: .prepare, serviceID: serviceID,
+            generation: token, seekTo: nil)
         }
       }, onCancel: { [weak self] in Task { await self?.cancelOperation(token) } })
   }
@@ -300,7 +305,8 @@ public actor PlaybackSession {
     guard let source, let catalog else { throw PlaybackFailure.invalidState }
     guard catalog.finite, catalog.seekable else { throw PlaybackFailure.unsupported }
     guard requested.valid, requested.value >= 0,
-      requested.epoch == 0 || (requested.epoch >= sourceEpochFloor && requested.epoch <= epoch)
+      requested.epoch == 0
+        || (requested.epoch >= sourceEpochFloor && requested.epoch <= epoch)
     else { throw PlaybackFailure.invalidValue }
     guard
       state == .ready || state == .playing || state == .paused || state == .buffering
@@ -328,13 +334,16 @@ public actor PlaybackSession {
       operation: {
         try await withCheckedThrowingContinuation { completion in
           seeking?.completion = completion
-          launch(source: source, serviceID: selected, generation: token, seekTo: requested)
+          launch(
+            source: source, purpose: .recordingSeek, serviceID: selected,
+            generation: token, seekTo: requested)
         }
       }, onCancel: { [weak self] in Task { await self?.cancelOperation(token) } })
   }
 
   private func launch(
-    source: PlaybackSource, serviceID: UInt16?, generation: UInt64, seekTo: PlaybackTime?
+    source: PreparedSource, purpose: OpenPurpose, serviceID: UInt16?, generation: UInt64,
+    seekTo: PlaybackTime?
   ) {
     let current = workerFactory()
     if let audioSelection { current.selectAudio(audioSelection) }
@@ -364,7 +373,9 @@ public actor PlaybackSession {
       await current.join()
       await self?.joined(generation)
     }
-    current.start(source: source, serviceID: serviceID, generation: generation, seekTo: seekTo)
+    current.start(
+      source: source, purpose: purpose, serviceID: serviceID, generation: generation,
+      seekTo: seekTo)
     let milliseconds =
       seekTo == nil ? limits.maxPrepareMilliseconds : limits.maxRecoveryMilliseconds
     operationDeadline = Task { [weak self] in
@@ -475,6 +486,13 @@ public actor PlaybackSession {
   func receive(_ event: WorkerEvent) async -> Bool {
     guard event.generation == generation else { return true }
     switch event {
+    case .capabilities(let capabilities, _):
+      guard let catalog, catalog.sourceID == capabilities.sourceID,
+        capabilities.revision > catalog.capabilities.revision
+      else { return true }
+      self.catalog = PlaybackCatalog(
+        serviceID: catalog.serviceID, tracks: catalog.tracks, capabilities: capabilities)
+      continuation.yield(.capabilities(capabilities))
     case .captions(let timeline, _):
       captions = timeline
       captionRevision &+= 1
@@ -701,7 +719,8 @@ public actor PlaybackSession {
     return backpressured ? .backpressure : .progress
   }
 
-  private func supplyMedia(_ media: OwnedMedia, generation token: UInt64, outputEpoch: UInt64) async
+  private func supplyMedia(_ media: OwnedMedia, generation token: UInt64, outputEpoch: UInt64)
+    async
     -> PumpStepResult
   {
     guard token == generation, state == .playing else { return .stopped }
@@ -740,7 +759,9 @@ public actor PlaybackSession {
     switch result {
     case .accepted:
       if replaying {
-        guard let index = replay.firstIndex(where: { $0 === media }) else { return .progress }
+        guard let index = replay.firstIndex(where: { $0 === media }) else {
+          return .progress
+        }
         replay.remove(at: index)
       } else {
         guard pending.remove(media) else { return .progress }
@@ -785,7 +806,8 @@ public actor PlaybackSession {
         }
       } catch {
         guard request.scope == captionScope, request.time.epoch == epoch else { continue }
-        continuation.yield(.diagnostic((error as? PlaybackFailure ?? .failed(code: -1)).diagnostic))
+        continuation.yield(
+          .diagnostic((error as? PlaybackFailure ?? .failed(code: -1)).diagnostic))
         captionPresentation.clear(scope: captionScope)
       }
     }

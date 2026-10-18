@@ -7,10 +7,12 @@ final class FileInput: InputDriver, @unchecked Sendable {
   private final class OpenFile {
     let descriptor: Int32
     let length: UInt64
+    let witness: FileIdentityWitness
     var cursor: UInt64 = 0
-    init(descriptor: Int32, length: UInt64) {
+    init(descriptor: Int32, length: UInt64, witness: FileIdentityWitness) {
       self.descriptor = descriptor
       self.length = length
+      self.witness = witness
     }
     deinit { Darwin.close(descriptor) }
   }
@@ -32,6 +34,12 @@ final class FileInput: InputDriver, @unchecked Sendable {
     }
   }
 
+  var identityWitness: InputWitness {
+    lock.withLock {
+      if case .opened(let file) = state { return .file(file.witness) }
+      return .unobserved
+    }
+  }
   func open() async throws -> InputCapabilities {
     if Task.isCancelled {
       cancel()
@@ -50,7 +58,14 @@ final class FileInput: InputDriver, @unchecked Sendable {
         Darwin.close(descriptor)
         throw InputFailure.ioError
       }
-      state = .opened(OpenFile(descriptor: descriptor, length: UInt64(info.st_size)))
+      let witness = FileIdentityWitness(
+        device: info.st_dev, inode: info.st_ino,
+        byteLength: UInt64(info.st_size), modifiedSeconds: Int64(info.st_mtimespec.tv_sec),
+        modifiedNanoseconds: Int64(info.st_mtimespec.tv_nsec),
+        changedSeconds: Int64(info.st_ctimespec.tv_sec),
+        changedNanoseconds: Int64(info.st_ctimespec.tv_nsec))
+      state = .opened(
+        OpenFile(descriptor: descriptor, length: UInt64(info.st_size), witness: witness))
       return InputCapabilities(finite: true, seekable: true, length: UInt64(info.st_size))
     }
   }

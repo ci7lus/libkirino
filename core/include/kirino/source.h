@@ -5,6 +5,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Current byte capabilities. seekable does not imply a known duration or a
+ * known seek time range. The worker queries info again for size/seek. */
 typedef struct {
   bool finite, seekable, length_known;
   uint64_t length;

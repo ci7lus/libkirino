@@ -23,16 +23,20 @@ let package = Package(
       ],
       linkerSettings: [
         .unsafeFlags([
-          "-L\(coreBuild)", "-lkirino_core", "-L\(deinterlaceBuild)", "-lKirinoDeinterlace",
-          "-L\(dependencies)/lib", "-lavutil", "-lswscale", "-lswresample", "-Xlinker", "-rpath",
-          "-Xlinker", coreBuild, "-Xlinker", "-rpath", "-Xlinker", deinterlaceBuild, "-Xlinker",
+          "-L\(coreBuild)", "-lkirino_core", "-lkirino_analysis", "-L\(deinterlaceBuild)",
+          "-lKirinoDeinterlace",
+          "-L\(dependencies)/lib", "-lavutil", "-lswscale", "-lswresample", "-Xlinker",
+          "-rpath",
+          "-Xlinker", coreBuild, "-Xlinker", "-rpath", "-Xlinker", deinterlaceBuild,
+          "-Xlinker",
           "-rpath", "-Xlinker", "\(dependencies)/lib",
         ]), .linkedFramework("Foundation"), .linkedFramework("CoreVideo"),
         .linkedFramework("CoreMedia"),
       ]),
     .target(name: "KirinoPlayer", dependencies: ["KirinoAppleBridge"]),
     .testTarget(
-      name: "KirinoPlayerTests", dependencies: ["KirinoPlayer", "KirinoAppleBridge"], path: "Tests"),
+      name: "KirinoPlayerTests", dependencies: ["KirinoPlayer", "KirinoAppleBridge"],
+      path: "Tests"),
   ],
   cxxLanguageStandard: .cxx20
 )

@@ -306,6 +306,33 @@ void public_seek_starts_acquisition() {
   CHECK_GT(after.observation.acquisition_epoch, before.observation.acquisition_epoch);
 }
 
+void size_and_seek_use_current_capabilities() {
+  fixture::MemorySource memory({1, 2, 3});
+  auto source = memory.source();
+  kirino::SourceIO io(source);
+  CHECK_EQ(io.seek(0, AVSEEK_SIZE), 3);
+  memory.bytes.insert(memory.bytes.end(), {4, 5, 6});
+  memory.seekable = false;
+  CHECK_EQ(io.seek(0, AVSEEK_SIZE), 6);
+  CHECK(!io.info().seekable);
+  CHECK_EQ(io.seek(0, SEEK_SET), AVERROR(ENOSYS));
+}
+
+void changed_source_is_terminal() {
+  FakeSource input;
+  auto source = input.source();
+  source.read = [](void *context, uint8_t *, size_t) {
+    ++static_cast<FakeSource *>(context)->calls;
+    return KirinoReadResult{KIRINO_SOURCE_CHANGED, 0, 0};
+  };
+  KirinoDemux demux(source, nullptr);
+  uint8_t buffer[188];
+  auto result = demux.io.read(buffer, sizeof(buffer));
+  CHECK_EQ(result, AVERROR(EIO));
+  CHECK_EQ(demux.error(result), KIRINO_SOURCE_CHANGED);
+  CHECK_EQ(demux.io.read(buffer, sizeof(buffer)), AVERROR(EIO));
+  CHECK_EQ(input.calls, 1);
+}
 } // namespace
 
 int main() {
@@ -320,7 +347,9 @@ int main() {
     non_ts_has_no_backend();
     live_reads_continue_after_si_budget();
     public_seek_starts_acquisition();
-    std::cout << "PASS input 10\n";
+    size_and_seek_use_current_capabilities();
+    changed_source_is_terminal();
+    std::cout << "PASS input 12\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

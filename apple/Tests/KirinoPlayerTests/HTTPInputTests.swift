@@ -6,6 +6,63 @@ import XCTest
 @testable import KirinoPlayer
 
 final class HTTPInputTests: XCTestCase, @unchecked Sendable {
+  func testPreparedRecordingChecksFreshConnections() async throws {
+    for mode in [HTTPFixtureServer.Mode.reopenChanged, .reopenLength, .reopenIgnored] {
+      let server = try HTTPFixtureServer(mode, size: 8192)
+      defer { server.stop() }
+      let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+      let initial = try await prepared.open(purpose: .prepare)
+      initial.driver.cancel()
+      do {
+        let changed = try await prepared.open(purpose: .recordingSeek)
+        changed.driver.cancel()
+        XCTFail("changed recording accepted as the same source")
+      } catch { inputAssertEqual(error as? InputFailure, .sourceChanged) }
+      inputAssertEqual(server.requests.count, 2)
+      inputAssertTrue(server.requests.last!.lowercased().contains("if-range: \"fixture-v1\""))
+    }
+  }
+  func testPreparedIdentityAndUncertainValidator() async throws {
+    let server = try HTTPFixtureServer(.noValidator, size: 8192)
+    defer { server.stop() }
+    let counter = HeaderCounter()
+    let request = HTTPRequest(
+      url: server.url, kind: .recording,
+      headers: {
+        ["X-Open": String(await counter.next())]
+      })
+    let prepared = try PreparedSource(.http(request))
+    let first = try await prepared.open(purpose: .prepare)
+    inputAssertEqual(first.identityEvidence.confidence, .uncertain)
+    first.driver.cancel()
+    let second = try await prepared.open(purpose: .recordingSeek)
+    defer { second.driver.cancel() }
+    inputAssertEqual(first.sourceID, second.sourceID)
+    inputAssertTrue(first.observation.acquisitionEpoch != second.observation.acquisitionEpoch)
+    inputAssertEqual(second.identityEvidence.confidence, .uncertain)
+    let fresh = try PreparedSource(.http(request))
+    let third = try await fresh.open(purpose: .prepare)
+    defer { third.driver.cancel() }
+    inputAssertTrue(first.sourceID != third.sourceID)
+    inputAssertEqual(server.requests.count, 3)
+    for (index, text) in server.requests.enumerated() {
+      inputAssertTrue(text.lowercased().contains("x-open: \(index + 1)"))
+    }
+  }
+  func testPreparedLiveReconnectCreatesFreshSource() async throws {
+    let server = try HTTPFixtureServer(.delayed, size: 8192)
+    defer { server.stop() }
+    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .live)))
+    let initial = try await prepared.open(purpose: .prepare)
+    initial.driver.cancel()
+    let reconnect = try await prepared.open(purpose: .liveReconnect)
+    defer { reconnect.driver.cancel() }
+    inputAssertTrue(initial.sourceID != reconnect.sourceID)
+    inputAssertEqual(reconnect.sourceID, prepared.sourceID)
+    inputAssertFalse(prepared.capabilities(for: reconnect).finite)
+    inputAssertEqual(server.requests.count, 2)
+    inputAssertFalse(server.requests.contains { $0.lowercased().contains("\r\nrange:") })
+  }
   func testRangeReadSeekAndExactEOF() async throws {
     let server = try HTTPFixtureServer(.range, size: 150003)
     defer { server.stop() }
@@ -14,7 +71,8 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(
       try await input.open(), InputCapabilities(finite: true, seekable: true, length: 150003))
     inputAssertEqual(
-      await InputTestDriver.read(input, maximum: 13), .bytes(server.body.prefix(13), offset: 0))
+      await InputTestDriver.read(input, maximum: 13),
+      .bytes(server.body.prefix(13), offset: 0))
     inputAssertEqual(input.seek(100000, whence: KIRINO_SEEK_SET).actual_offset, 100000)
     let (tail, error) = await InputTestDriver.drain(input)
     XCTAssertNil(error)
@@ -28,7 +86,8 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
   func testRangeIgnoredStaysStreamingAndBounded() async throws {
     let server = try HTTPFixtureServer(.ignored, size: 2 * 1024 * 1024)
     defer { server.stop() }
-    let input = HTTPInput(request: HTTPRequest(url: server.url, kind: .recording), capacity: 32768)
+    let input = HTTPInput(
+      request: HTTPRequest(url: server.url, kind: .recording), capacity: 32768)
     defer { input.cancel() }
     let capabilities = try await input.open()
     inputAssertFalse(capabilities.seekable)
@@ -176,7 +235,7 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
     _ = try await input.open()
     let (bytes, error) = await InputTestDriver.drain(input)
     inputAssertEqual(bytes, server.body.prefix(65536))
-    inputAssertEqual(error, .ioError)
+    inputAssertEqual(error, .sourceChanged)
     inputAssertEqual(server.requests.count, 2)
     inputAssertTrue(server.requests[0].lowercased().contains("x-fixture-token: 1"))
     inputAssertTrue(server.requests[1].lowercased().contains("x-fixture-token: 2"))
@@ -217,7 +276,8 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
     XCTAssertNil(error)
     inputAssertEqual(redirect.requests.count, 1)
     inputAssertEqual(target.requests.count, 1)
-    inputAssertTrue(redirect.requests[0].lowercased().contains("x-fixture-token: fixture-secret"))
+    inputAssertTrue(
+      redirect.requests[0].lowercased().contains("x-fixture-token: fixture-secret"))
     inputAssertFalse(target.requests[0].lowercased().contains("x-fixture-token:"))
     inputAssertTrue(target.requests[0].lowercased().contains("range: bytes=0-65535"))
   }

@@ -5,7 +5,8 @@ import Network
 final class HTTPFixtureServer: @unchecked Sendable {
   enum Mode: Sendable {
     case range, changed, ignored, truncated, delayed, headersOnly, wrongRange,
-      unsatisfied, live, redirect, rangeDelayed
+      unsatisfied, live, redirect, rangeDelayed, reopenChanged, reopenLength,
+      reopenIgnored, noValidator
   }
   let body: Data
   private let mode: Mode
@@ -122,8 +123,11 @@ final class HTTPFixtureServer: @unchecked Sendable {
     let bounds = rangeLine?.components(separatedBy: "=").last?.split(separator: "-")
     let start = bounds?.first.flatMap { Int($0) } ?? 0
     let end = min(bounds?.last.flatMap { Int($0) } ?? (body.count - 1), body.count - 1)
+    let reopened = lock.withLock { requestHeaders.count > 1 }
     let supportsRange =
       mode == .range || mode == .changed || mode == .wrongRange || mode == .rangeDelayed
+      || mode == .reopenChanged || mode == .reopenLength || mode == .noValidator
+      || (mode == .reopenIgnored && !reopened)
     if mode == .unsatisfied || (supportsRange && start >= body.count) {
       send(
         connection,
@@ -135,11 +139,15 @@ final class HTTPFixtureServer: @unchecked Sendable {
     let partial = supportsRange
     let payload = partial ? body.subdata(in: start..<(end + 1)) : body
     let responseStart = mode == .wrongRange ? start + 1 : start
+    let total = body.count + (mode == .reopenLength && reopened ? 1 : 0)
     let contentRange =
-      partial ? "Content-Range: bytes \(responseStart)-\(end)/\(body.count)\r\n" : ""
-    let etag = mode == .changed && start > 0 ? "fixture-v2" : "fixture-v1"
+      partial ? "Content-Range: bytes \(responseStart)-\(end)/\(total)\r\n" : ""
+    let etag =
+      (mode == .changed && start > 0) || (mode == .reopenChanged && reopened)
+      ? "fixture-v2" : "fixture-v1"
+    let validator = mode == .noValidator ? "" : "ETag: \"\(etag)\"\r\n"
     let header =
-      "HTTP/1.1 \(partial ? "206 Partial Content" : "200 OK")\r\n\(contentRange)Content-Length: \(payload.count)\r\nETag: \"\(etag)\"\r\nConnection: close\r\n\r\n"
+      "HTTP/1.1 \(partial ? "206 Partial Content" : "200 OK")\r\n\(contentRange)Content-Length: \(payload.count)\r\n\(validator)Connection: close\r\n\r\n"
     let delayedRange = mode == .rangeDelayed && (stallRange?.contains(start) ?? true)
     let prefix = mode == .headersOnly ? Data() : payload.prefix(initialBytes)
     let delay =
@@ -150,7 +158,8 @@ final class HTTPFixtureServer: @unchecked Sendable {
         return true
       }
     if delay || mode == .truncated || mode == .headersOnly {
-      connection.send(content: Data(header.utf8) + prefix, completion: .contentProcessed { _ in })
+      connection.send(
+        content: Data(header.utf8) + prefix, completion: .contentProcessed { _ in })
     } else {
       send(connection, header: header, data: payload)
     }
@@ -161,7 +170,8 @@ final class HTTPFixtureServer: @unchecked Sendable {
       content: Data(header.utf8) + data,
       completion: .contentProcessed { _ in
         connection.send(
-          content: nil, isComplete: true, completion: .contentProcessed { _ in connection.cancel() }
+          content: nil, isComplete: true,
+          completion: .contentProcessed { _ in connection.cancel() }
         )
       })
   }

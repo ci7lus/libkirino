@@ -6,10 +6,11 @@ final class HTTPInput: InputDriver, @unchecked Sendable {
   // The producer owns its connection, never this facade. Last source release
   // therefore cancels a producer even while its queue is full.
   private let connection: HTTPConnection
-  init(request: HTTPRequest, capacity: Int = 65536) {
-    connection = HTTPConnection(request: request, capacity: capacity)
+  init(request: HTTPRequest, capacity: Int = 65536, expected: HTTPIdentityWitness? = nil) {
+    connection = HTTPConnection(request: request, capacity: capacity, expected: expected)
   }
   var capabilities: InputCapabilities { connection.capabilities }
+  var identityWitness: InputWitness { connection.identityWitness }
   var bytesFetched: Int { connection.bytesFetched }
   var peakBufferBytes: Int { connection.peakBufferBytes }
   var waitingReaders: Int { connection.waitingReaders }
@@ -53,10 +54,6 @@ private final class HTTPConnection: @unchecked Sendable {
     case opening(CheckedContinuation<InputCapabilities, Error>)
     case ready, failed, cancelled
   }
-  private struct Validator {
-    let name: String
-    let value: String
-  }
   private struct BodyPlan {
     let length: UInt64?
     let bodyBytes: UInt64?
@@ -74,18 +71,23 @@ private final class HTTPConnection: @unchecked Sendable {
   private var revision: UInt64 = 0
   private var producer: Task<Void, Never>?
   private var networkTask: URLSessionTask?
-  private var validator: Validator?
+  private var validator: HTTPValidator?
+  private var representationURL: URL?
   private var fetched = 0
   private var peak = 0
   private static let rangeBytes: UInt64 = 65536
   private static let batchBytes = 4096
 
-  init(request: HTTPRequest, capacity: Int) {
+  init(request: HTTPRequest, capacity: Int, expected: HTTPIdentityWitness?) {
     precondition(capacity > 0)
     self.request = request
     self.capacity = capacity
     buffer = InputBuffer(capacity: capacity)
-    info = InputCapabilities(finite: request.kind == .recording, seekable: false, length: nil)
+    info = InputCapabilities(
+      finite: request.kind == .recording,
+      seekable: expected?.rangeValidated ?? false, length: expected?.byteLength)
+    validator = expected?.validator
+    representationURL = expected?.representationURL
     let configuration = URLSessionConfiguration.ephemeral
     configuration.urlCache = nil
     configuration.httpCookieStorage = nil
@@ -95,6 +97,14 @@ private final class HTTPConnection: @unchecked Sendable {
   }
 
   var capabilities: InputCapabilities { lock.withLock { info } }
+  var identityWitness: InputWitness {
+    lock.withLock {
+      .http(
+        HTTPIdentityWitness(
+          validator: validator, byteLength: info.length,
+          rangeValidated: info.seekable, representationURL: representationURL))
+    }
+  }
   var bytesFetched: Int { lock.withLock { fetched } }
   var peakBufferBytes: Int { lock.withLock { max(peak, buffer.peakBytes) } }
   var waitingReaders: Int { lock.withLock { buffer.waitingReaders } }
@@ -188,14 +198,18 @@ private final class HTTPConnection: @unchecked Sendable {
 
   private func current(_ token: UInt64) -> Bool { lock.withLock { token == revision } }
 
-  private func publishOpen(_ plan: BodyPlan, token: UInt64) {
+  private func publishOpen(_ plan: BodyPlan, response: HTTPURLResponse, token: UInt64) {
     lock.lock()
     var opening: CheckedContinuation<InputCapabilities, Error>?
-    if token == revision, case .opening(let continuation) = phase {
+    if token == revision {
+      if case .opening(let continuation) = phase {
+        phase = .ready
+        opening = continuation
+      }
       info = InputCapabilities(
         finite: request.kind == .recording, seekable: plan.range, length: plan.length)
-      phase = .ready
-      opening = continuation
+      if validator == nil { validator = HTTPValidator.read(response) }
+      representationURL = response.url
     }
     let capabilities = info
     lock.unlock()
@@ -205,9 +219,10 @@ private final class HTTPConnection: @unchecked Sendable {
   private func fail(_ error: InputFailure, buffer: InputBuffer, token: UInt64) {
     lock.lock()
     var opening: CheckedContinuation<InputCapabilities, Error>?
-    if token == revision, case .opening(let continuation) = phase {
+    if token == revision {
+      if case .opening(let continuation) = phase { opening = continuation }
       phase = .failed
-      opening = continuation
+      info = InputCapabilities(finite: info.finite, seekable: false, length: info.length)
     }
     lock.unlock()
     buffer.finish(error)
@@ -220,7 +235,8 @@ private final class HTTPConnection: @unchecked Sendable {
     do {
       while current(token), await buffer.waitForSpace() {
         let headers: [String: String]
-        do { headers = try validatedHTTPHeaders(try await request.headers()) } catch let error
+        do { headers = try validatedHTTPHeaders(try await request.headers()) } catch let
+          error
           as InputFailure
         { throw error } catch { throw InputFailure.ioError }
         guard current(token), !Task.isCancelled else { return }
@@ -244,9 +260,11 @@ private final class HTTPConnection: @unchecked Sendable {
           bytes.task.cancel()
           return
         }
-        guard let response = response as? HTTPURLResponse else { throw InputFailure.ioError }
+        guard let response = response as? HTTPURLResponse else {
+          throw InputFailure.ioError
+        }
         let plan = try validate(response, offset: position, end: end)
-        publishOpen(plan, token: token)
+        publishOpen(plan, response: response, token: token)
         if plan.eof {
           bytes.task.cancel()
           buffer.finish()
@@ -258,7 +276,9 @@ private final class HTTPConnection: @unchecked Sendable {
         while let byte = try await iterator.next() {
           guard current(token), !Task.isCancelled else { return }
           received += 1
-          guard received <= UInt64(Int64.max), plan.bodyBytes.map({ received <= $0 }) ?? true else {
+          guard received <= UInt64(Int64.max),
+            plan.bodyBytes.map({ received <= $0 }) ?? true
+          else {
             throw InputFailure.ioError
           }
           pending.append(byte)
@@ -273,7 +293,9 @@ private final class HTTPConnection: @unchecked Sendable {
           guard await buffer.append(pending) else { return }
           pending.removeAll(keepingCapacity: true)
         }
-        guard plan.bodyBytes.map({ received == $0 }) ?? true else { throw InputFailure.ioError }
+        guard plan.bodyBytes.map({ received == $0 }) ?? true else {
+          throw InputFailure.ioError
+        }
         position += received
         if !plan.range || position == plan.length {
           buffer.finish(request.kind == .live ? .ioError : nil)
@@ -291,7 +313,8 @@ private final class HTTPConnection: @unchecked Sendable {
     }
   }
 
-  private func validate(_ response: HTTPURLResponse, offset: UInt64, end: UInt64) throws -> BodyPlan
+  private func validate(_ response: HTTPURLResponse, offset: UInt64, end: UInt64) throws
+    -> BodyPlan
   {
     if let encoding = response.value(forHTTPHeaderField: "Content-Encoding"),
       encoding.lowercased() != "identity"
@@ -305,11 +328,19 @@ private final class HTTPConnection: @unchecked Sendable {
       throw InputFailure.ioError
     }
     let previous = lock.withLock { validator }
+    let previousURL = lock.withLock { representationURL }
     if let previous, response.value(forHTTPHeaderField: previous.name) != previous.value {
-      throw InputFailure.ioError
+      throw InputFailure.sourceChanged
     }
+    if let previousURL, response.url != previousURL { throw InputFailure.sourceChanged }
     switch response.statusCode {
     case 206:
+      if let length = known.length,
+        let text = response.value(forHTTPHeaderField: "Content-Range"),
+        let total = HTTPContentRange.parse(text)?.total, UInt64(total) != length
+      {
+        throw InputFailure.sourceChanged
+      }
       guard request.kind == .recording,
         let text = response.value(forHTTPHeaderField: "Content-Range"),
         let range = HTTPContentRange.parse(text), let total = range.total, total > 0,
@@ -318,21 +349,13 @@ private final class HTTPConnection: @unchecked Sendable {
         known.length == nil || known.length == UInt64(total),
         bodyLength == nil || bodyLength == UInt64(last - first + 1)
       else { throw InputFailure.ioError }
-      lock.withLock {
-        if validator == nil {
-          if let etag = response.value(forHTTPHeaderField: "ETag"), !etag.hasPrefix("W/"),
-            !etag.isEmpty
-          {
-            validator = Validator(name: "ETag", value: etag)
-          } else if let modified = response.value(forHTTPHeaderField: "Last-Modified") {
-            validator = Validator(name: "Last-Modified", value: modified)
-          }
-        }
-      }
       return BodyPlan(
         length: UInt64(total), bodyBytes: UInt64(last - first + 1), range: true, eof: false)
     case 200:
-      guard offset == 0, !known.seekable else { throw InputFailure.ioError }
+      if known.seekable || (known.length != nil && known.length != bodyLength) {
+        throw InputFailure.sourceChanged
+      }
+      guard offset == 0 else { throw InputFailure.ioError }
       return BodyPlan(length: bodyLength, bodyBytes: bodyLength, range: false, eof: false)
     case 416:
       guard request.kind == .recording, let total = known.length, offset == total,

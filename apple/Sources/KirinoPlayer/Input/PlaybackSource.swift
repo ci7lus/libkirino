@@ -13,7 +13,8 @@ public struct HTTPRequest: Sendable {
   public let kind: Kind
   public let headers: @Sendable () async throws -> [String: String]
   public init(
-    url: URL, kind: Kind, headers: @escaping @Sendable () async throws -> [String: String] = { [:] }
+    url: URL, kind: Kind,
+    headers: @escaping @Sendable () async throws -> [String: String] = { [:] }
   ) {
     self.url = url
     self.kind = kind
@@ -32,13 +33,14 @@ struct InputCapabilities: Equatable, Sendable {
 }
 
 enum InputFailure: Error, Equatable, Sendable {
-  case cancelled, ioError, unsupported, invalidRequest, notOpen, noMemory
+  case cancelled, ioError, unsupported, invalidRequest, notOpen, noMemory, sourceChanged
   var status: KirinoStatus {
     switch self {
     case .cancelled: KIRINO_CANCELLED
     case .ioError: KIRINO_IO_ERROR
     case .unsupported: KIRINO_UNSUPPORTED
     case .noMemory: KIRINO_NO_MEMORY
+    case .sourceChanged: KIRINO_SOURCE_CHANGED
     case .invalidRequest, .notOpen: KIRINO_INVALID_DATA
     }
   }
@@ -52,10 +54,15 @@ enum InputRead: Equatable, Sendable {
 
 protocol InputDriver: AnyObject, Sendable {
   var capabilities: InputCapabilities { get }
+  var identityWitness: InputWitness { get }
   func open() async throws -> InputCapabilities
   func read(_ maximum: Int) -> InputRead
   func seek(_ offset: Int64, whence: KirinoSeekWhence) -> KirinoSeekResult
   func cancel()
+}
+
+extension InputDriver {
+  var identityWitness: InputWitness { .unobserved }
 }
 
 func inputSeekPosition(_ offset: Int64, whence: KirinoSeekWhence, cursor: UInt64, length: UInt64)
@@ -90,17 +97,20 @@ final class NativeInput: @unchecked Sendable {
     let callbacks = KirinoSource(
       context: Unmanaged.passUnretained(context).toOpaque(),
       info: { p in
-        Unmanaged<InputContext>.fromOpaque(p!).takeUnretainedValue().driver.capabilities.native
+        Unmanaged<InputContext>.fromOpaque(p!).takeUnretainedValue().driver.capabilities
+          .native
       },
       read: { p, bytes, count in
         guard let bytes, count > 0 else {
-          return KirinoReadResult(status: KIRINO_INVALID_DATA, count: 0, physical_offset: 0)
+          return KirinoReadResult(
+            status: KIRINO_INVALID_DATA, count: 0, physical_offset: 0)
         }
         let driver = Unmanaged<InputContext>.fromOpaque(p!).takeUnretainedValue().driver
         switch driver.read(min(count, 65536)) {
         case .bytes(let data, let offset):
           data.copyBytes(to: bytes, count: data.count)
-          return KirinoReadResult(status: KIRINO_OK, count: data.count, physical_offset: offset)
+          return KirinoReadResult(
+            status: KIRINO_OK, count: data.count, physical_offset: offset)
         case .end: return KirinoReadResult(status: KIRINO_END, count: 0, physical_offset: 0)
         case .failure(let error):
           return KirinoReadResult(status: error.status, count: 0, physical_offset: 0)
@@ -110,10 +120,14 @@ final class NativeInput: @unchecked Sendable {
         Unmanaged<InputContext>.fromOpaque(p!).takeUnretainedValue().driver.seek(
           offset, whence: whence)
       },
-      cancel: { p in Unmanaged<InputContext>.fromOpaque(p!).takeUnretainedValue().driver.cancel() },
+      cancel: { p in
+        Unmanaged<InputContext>.fromOpaque(p!).takeUnretainedValue().driver.cancel()
+      },
       retain: { p in _ = Unmanaged<InputContext>.fromOpaque(p!).retain() },
       release: { p in Unmanaged<InputContext>.fromOpaque(p!).release() })
-    guard let created = kirino_apple_input_create(callbacks) else { throw InputFailure.noMemory }
+    guard let created = kirino_apple_input_create(callbacks) else {
+      throw InputFailure.noMemory
+    }
     handle = created
     withExtendedLifetime(context) {}
   }

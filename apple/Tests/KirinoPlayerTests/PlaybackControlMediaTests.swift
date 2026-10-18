@@ -19,7 +19,8 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
       let fixtures: [Entry]
     }
     let registry = try JSONDecoder().decode(
-      Registry.self, from: Data(contentsOf: root.appendingPathComponent(".local/fixtures.json")))
+      Registry.self,
+      from: Data(contentsOf: root.appendingPathComponent(".local/fixtures.json")))
     return URL(fileURLWithPath: try XCTUnwrap(registry.fixtures.first { $0.id == id }).path)
   }
   private func audio(
@@ -30,7 +31,9 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
     defer { worker.cancel() }
     var result: [OwnedMedia] = []
     var observed = 0
-    worker.start(source: .file(url), serviceID: nil, generation: 1)
+    worker.start(
+      source: try PreparedSource(.file(url)), purpose: .prepare, serviceID: nil, generation: 1
+    )
     for await event in worker.events {
       switch event {
       case .catalog(let catalog, _):
@@ -40,11 +43,13 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
           throw PlaybackFailure.invalidValue
         }
         let track = tracks[trackIndex]
-        worker.selectAudio(AudioSelectionCommand(trackID: track.id, dualMono: mode, revision: 1))
+        worker.selectAudio(
+          AudioSelectionCommand(trackID: track.id, dualMono: mode, revision: 1))
       case .media(let media, _) where media.kind == .audio:
         inputAssertEqual(media.audioRevision, 1)
         let format = try XCTUnwrap(CMSampleBufferGetFormatDescription(media.sample))
-        let actualChannels = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee
+        let actualChannels = CMAudioFormatDescriptionGetStreamBasicDescription(format)?
+          .pointee
           .mChannelsPerFrame
         if channels == nil || channels == actualChannels { result.append(media) }
       case .failed(let failure, _): XCTFail("native worker failed \(failure)")
@@ -111,7 +116,8 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
 
   func testSelectSecondAudioTrackUsesItsNativePackets() async throws {
     let frames = try await audio(
-      root.appendingPathComponent(".local/fixtures/p5-multi-audio.ts"), mode: .default, count: 16,
+      root.appendingPathComponent(".local/fixtures/p5-multi-audio.ts"), mode: .default,
+      count: 16,
       trackIndex: 1)
     inputAssertEqual(Set(frames.map(\.trackID)), [0x102])
   }
@@ -125,7 +131,11 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
     var accepted = 0
     for frame in frames {
       let result = output.enqueueAudio(frame.sample, epoch: 1)
-      if result == .accepted { accepted += 1 } else { inputAssertEqual(result, .backpressure) }
+      if result == .accepted {
+        accepted += 1
+      } else {
+        inputAssertEqual(result, .backpressure)
+      }
     }
     XCTAssertGreaterThan(accepted, 0)
     output.setRate(1, at: .invalid)
@@ -138,11 +148,14 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
     var captions: CaptionTimeline?
     var image: CaptionImage?
     var events = 0
-    worker.start(source: .file(try fixture("broadcast_surround")), serviceID: nil, generation: 1)
+    worker.start(
+      source: try PreparedSource(.file(try fixture("broadcast_surround"))), purpose: .prepare,
+      serviceID: nil, generation: 1)
     for await event in worker.events {
       if case .captions(let timeline, _) = event { captions = timeline }
       if case .media(let media, _) = event, let captions, captions.stats.fed > 0 {
-        let time = PlaybackTime(CMSampleBufferGetPresentationTimeStamp(media.sample), epoch: 0)
+        let time = PlaybackTime(
+          CMSampleBufferGetPresentationTimeStamp(media.sample), epoch: 0)
         let rendered = try await captions.render(at: time)
         if !rendered.regions.isEmpty { image = rendered }
       }

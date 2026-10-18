@@ -97,7 +97,7 @@ def build_slice(destination, prefix, root, log, jobs):
          '-install_name', f'@rpath/{BRIDGE}.framework/{BRIDGE}',
          '-I', source / 'include', '-I', ROOT / 'core/src', '-I', ROOT / 'deinterlace/include',
          '-I', prefix / 'include', *sorted(source.glob('*.mm')),
-         '-L', root / 'core', '-lkirino_core', '-L', root / 'deinterlace', '-lKirinoDeinterlace',
+         '-L', root / 'core', '-lkirino_core', '-lkirino_analysis', '-L', root / 'deinterlace', '-lKirinoDeinterlace',
          '-L', prefix / 'lib', '-lavutil', '-lswscale', '-lswresample',
          '-framework', 'Foundation', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
          '-framework', 'AudioToolbox', '-o', binary], log)

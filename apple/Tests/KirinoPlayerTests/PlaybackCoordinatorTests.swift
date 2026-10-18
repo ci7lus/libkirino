@@ -80,7 +80,8 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     _ = await session.receive(
       .media(
         OwnedMedia(
-          sample: sample, kind: .video, trackID: 100, nativeEpoch: 0, formatID: 1, bytes: 12288),
+          sample: sample, kind: .video, trackID: 100, nativeEpoch: 0, formatID: 1,
+          bytes: 12288),
         generation: generation))
     backend.autoComplete = false
     let playing = Task { try await session.play() }
@@ -98,18 +99,21 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     let backend = FakeOutput()
     backend.autoComplete = true
     let worker = FakeMediaWorker(kinds: [.video])
-    let session = PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker })
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { worker })
     _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
     let generation = await session.generation
     _ = await session.receive(
       .media(
         OwnedMedia(
-          sample: try SyntheticSamples.video(), kind: .video, trackID: 100, nativeEpoch: 0,
+          sample: try SyntheticSamples.video(), kind: .video, trackID: 100,
+          nativeEpoch: 0,
           formatID: 1, bytes: 12288), generation: generation))
     backend.autoComplete = false
     let playing = Task { try await session.play() }
     inputAssertTrue(await backend.waitForFlush())
-    let returned = expectation(description: "concurrent pump returns without taking pending media")
+    let returned = expectation(
+      description: "concurrent pump returns without taking pending media")
     let duplicate = Task {
       _ = await session.pump()
       returned.fulfill()
@@ -132,7 +136,9 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     ] {
       let worker = MediaWorker()
       worker.start(
-        source: .file(root.appendingPathComponent(".local/fixtures/\(fixture).ts")), serviceID: nil,
+        source: try PreparedSource(
+          .file(root.appendingPathComponent(".local/fixtures/\(fixture).ts"))),
+        purpose: .prepare, serviceID: nil,
         generation: 41)
       var videos = 0
       var audioSamples = 0
@@ -194,7 +200,8 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
           if first == nil { first = position.cmTime }
           let suppliedVideo = await session.deliveredVideoFrames
           let suppliedAudio = await session.deliveredAudioSamples
-          if CMTimeGetSeconds(CMTimeSubtract(position.cmTime, first!)) >= 0.05 && suppliedVideo > 0
+          if CMTimeGetSeconds(CMTimeSubtract(position.cmTime, first!)) >= 0.05
+            && suppliedVideo > 0
             && suppliedAudio > 0
           {
             advanced.fulfill()
@@ -255,7 +262,9 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
     worker.start(
-      source: .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")), serviceID: nil,
+      source: try PreparedSource(
+        .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))),
+      purpose: .prepare, serviceID: nil,
       generation: 9)
     var iterator = worker.events.makeAsyncIterator()
     guard case .catalog = await iterator.next() else {

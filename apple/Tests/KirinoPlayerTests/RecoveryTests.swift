@@ -6,6 +6,30 @@ import XCTest
 @testable import KirinoPlayer
 
 final class RecoveryTests: XCTestCase, @unchecked Sendable {
+  func testCapabilityUpdatesRejectOlderGeneration() async throws {
+    let first = FakeMediaWorker()
+    let second = FakeMediaWorker()
+    let factory = RecoveryWorkers([first, second])
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { factory.next() })
+    let source = PlaybackSource.file(URL(fileURLWithPath: "/fixture"))
+    let original = try await session.prepare(source)
+    let oldGeneration = await session.generation
+    let update = InputCapabilitySnapshot(
+      sourceID: original.sourceID, revision: 2, finite: true,
+      reopenable: true, byteLength: 200000, byteSeek: .unavailable, timeSeek: .unavailable,
+      knownTimeRange: nil, identityEvidence: original.capabilities.identityEvidence,
+      evidence: .unobserved)
+    _ = await session.receive(.capabilities(update, generation: oldGeneration))
+    inputAssertEqual(await session.inputCapabilities, update)
+    let current = try await session.prepare(source)
+    inputAssertTrue(original.sourceID != current.sourceID)
+    _ = await session.receive(.capabilities(update, generation: oldGeneration))
+    _ = await session.receive(.capabilities(update, generation: await session.generation))
+    inputAssertEqual(await session.inputCapabilities, current.capabilities)
+    XCTAssertNil(current.capabilities.knownTimeRange)
+    await session.stop()
+  }
   @OutputActor private func output() -> (AppleOutput, FakeOutput) {
     let backend = FakeOutput()
     backend.autoComplete = true
@@ -13,7 +37,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
   }
   private func media(_ seconds: Int64) throws -> OwnedMedia {
     OwnedMedia(
-      sample: try SyntheticSamples.video(at: CMTime(value: seconds, timescale: 1)), kind: .video,
+      sample: try SyntheticSamples.video(at: CMTime(value: seconds, timescale: 1)),
+      kind: .video,
       trackID: 100, nativeEpoch: 1, formatID: 1, bytes: 12288)
   }
 
@@ -108,13 +133,15 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
-    let segment = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let segment = try Data(
+      contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
     let body = (0..<20).reduce(into: Data()) { value, _ in value.append(segment) }
     let server = try HTTPFixtureServer(.ignored, body: body)
     defer { server.stop() }
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
-    let catalog = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let catalog = try await session.prepare(
+      .http(HTTPRequest(url: server.url, kind: .recording)))
     inputAssertFalse(catalog.seekable)
     let generation = await session.generation
     do {
@@ -217,7 +244,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
       FakeMediaWorker(kinds: [.video]), FakeMediaWorker(kinds: [.video]),
     ])
     let (output, _) = await output()
-    let session = PlaybackSession(output: output, limits: limits, workerFactory: { factory.next() })
+    let session = PlaybackSession(
+      output: output, limits: limits, workerFactory: { factory.next() })
     _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
     let epoch = await session.epoch
     let completed = expectation(
@@ -252,10 +280,12 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await session.state, .ended)
     await session.stop()
     let limitedWorker = FakeMediaWorker(kinds: [.video])
-    let limited = PlaybackSession(output: output, limits: limits, workerFactory: { limitedWorker })
+    let limited = PlaybackSession(
+      output: output, limits: limits, workerFactory: { limitedWorker })
     _ = try await limited.prepare(.file(URL(fileURLWithPath: "/fixture")))
     let tooLarge = OwnedMedia(
-      sample: try SyntheticSamples.video(), kind: .video, trackID: 100, nativeEpoch: 0, formatID: 1,
+      sample: try SyntheticSamples.video(), kind: .video, trackID: 100, nativeEpoch: 0,
+      formatID: 1,
       bytes: 16385)
     _ = await limited.receive(.media(tooLarge, generation: await limited.generation))
     inputAssertEqual(await limited.state, .failed)
@@ -297,13 +327,15 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     if let firstVideo = backend.videoPTS.first {
       XCTAssertGreaterThanOrEqual(CMTimeGetSeconds(firstVideo), 1.8 - 0.04)
     }
-    inputAssertTrue(backend.audioPTS.allSatisfy { CMTimeGetSeconds($0) > 1.8 - 1024.0 / 48000.0 })
+    inputAssertTrue(
+      backend.audioPTS.allSatisfy { CMTimeGetSeconds($0) > 1.8 - 1024.0 / 48000.0 })
     await session.stop()
   }
 
   func testRepeatedSeekCanUsePositionFromSamePreparedSource() async throws {
     let factory = RecoveryWorkers([
-      FakeMediaWorker(kinds: [.video]), FakeMediaWorker(kinds: [.video], firstMedia: try media(2)),
+      FakeMediaWorker(kinds: [.video]),
+      FakeMediaWorker(kinds: [.video], firstMedia: try media(2)),
       FakeMediaWorker(kinds: [.video], firstMedia: try media(3)),
     ])
     let (output, _) = await output()
@@ -311,7 +343,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
     let original = await session.epoch
     _ = try await session.seek(to: PlaybackTime(value: 2, timescale: 1, epoch: original))
-    let result = try await session.seek(to: PlaybackTime(value: 3, timescale: 1, epoch: original))
+    let result = try await session.seek(
+      to: PlaybackTime(value: 3, timescale: 1, epoch: original))
     inputAssertEqual(result.actual.value, 3)
     await session.stop()
   }
@@ -343,7 +376,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
-    let data = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let data = try Data(
+      contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
     let server = try HTTPFixtureServer(.delayed, body: data)
     defer { server.stop() }
     let worker = MediaWorker()
@@ -372,7 +406,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
-    let segment = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let segment = try Data(
+      contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
     let data = (0..<20).reduce(into: Data()) { value, _ in value.append(segment) }
     let server = try HTTPFixtureServer(
       .rangeDelayed, body: data, initialBytes: 4096, stallRange: 131072..<262144)

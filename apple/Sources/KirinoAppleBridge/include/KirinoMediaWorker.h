@@ -13,6 +13,9 @@ typedef struct KirinoAppleMedia KirinoAppleMedia;
 typedef struct {
   KirinoDemuxConfig demux;
   KirinoDecodeConfig decode;
+  /* Optional independent validated reader, borrowed only during open. */
+  const KirinoSource *time_probe_source;
+  KirinoRecordingProbeConfig time_probe;
   uint64_t worker_generation;
   bool seek_enabled;
   KirinoTime seek;
@@ -35,6 +38,7 @@ KirinoStatus kirino_apple_worker_open(const KirinoSource *, const KirinoAppleWor
                                       KirinoAppleWorker **);
 KirinoMediaCatalog *kirino_apple_worker_media_catalog(const KirinoAppleWorker *);
 uint64_t kirino_apple_worker_media_catalog_revision(const KirinoAppleWorker *);
+void kirino_apple_worker_time_info(const KirinoAppleWorker *, KirinoRecordingTimeInfo *);
 /* Same dedicated worker as next; these never start media decoding. */
 void kirino_apple_worker_input_info(const KirinoAppleWorker *, KirinoInputInfo *);
 KirinoStatus kirino_apple_worker_query_analysis(const KirinoAppleWorker *,

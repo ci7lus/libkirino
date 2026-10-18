@@ -29,8 +29,11 @@ InputReader::~InputReader() {
 }
 
 void InputReader::set_status(KirinoStatus value) noexcept {
-  auto expected = KIRINO_OK;
-  terminal.compare_exchange_strong(expected, value);
+  auto expected = terminal.load();
+  while (expected == KIRINO_OK || (value == KIRINO_SOURCE_CHANGED && expected == KIRINO_END)) {
+    if (terminal.compare_exchange_weak(expected, value))
+      return;
+  }
 }
 
 void InputReader::begin(uint64_t byte_count, uint64_t read_count, uint32_t milliseconds) {

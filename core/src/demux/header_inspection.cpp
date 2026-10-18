@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "adts_inspection.hpp"
 #include "demux_internal.hpp"
 #include <chrono>
 #include <map>
@@ -38,16 +39,11 @@ struct Parser {
 };
 
 void aac_header(AVCodecParameters &p, const AVPacket &packet) {
-  auto *b = packet.data;
-  if (packet.size < 7 || b[0] != 0xff || (b[1] & 0xf6) != 0xf0)
+  auto header = kirino::demux::inspect_adts({packet.data, size_t(packet.size)});
+  if (!header)
     return;
-  const int rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000,
-                       22050, 16000, 12000, 11025, 8000,  7350};
-  unsigned frequency = (b[2] >> 2) & 15, config = ((b[2] & 1) << 2) | (b[3] >> 6);
-  unsigned length = ((b[3] & 3) << 11) | (b[4] << 3) | (b[5] >> 5);
-  if (frequency >= std::size(rates) || length < 7 || length > unsigned(packet.size))
-    return;
-  p.sample_rate = rates[frequency];
+  p.sample_rate = int(header->sample_rate);
+  auto config = header->channel_config;
   const uint64_t masks[] = {0,
                             AV_CH_LAYOUT_MONO,
                             AV_CH_LAYOUT_STEREO,
@@ -77,10 +73,13 @@ KirinoStatus KirinoDemux::inspect_headers() {
     int rc = av_read_frame(format, packet.get());
     if (io.interrupted())
       return io.status();
-    if (rc == AVERROR_EOF)
+    if (rc == AVERROR_EOF) {
+      timing.media_ended = true;
       break;
+    }
     if (rc < 0)
       return error(rc);
+    observe_timing(*packet);
     auto *stream = format->streams[packet->stream_index];
     auto &p = *stream->codecpar;
     if (observed.insert(packet->stream_index).second)

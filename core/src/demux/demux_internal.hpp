@@ -3,6 +3,7 @@
 #include "catalog/catalog_internal.hpp"
 #include "io/source_internal.hpp"
 #include "kirino/demux.h"
+#include "timing/recording_observation.hpp"
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -62,6 +63,12 @@ struct KirinoDemux {
   int media_pmt_pid = -1, media_pmt_version = -1;
   size_t media_program_count = 0;
   std::array<unsigned, 256> media_program_indexes{};
+  kirino::timing::RecordingObservation timing;
+  std::optional<KirinoRecordingTimeInfo> probed_time;
+  mutable std::optional<KirinoRecordingTimeInfo> time_cache;
+  bool timing_inspection = false;
+  void observe_timing(const AVPacket &);
+  KirinoRecordingTimeInfo recording_time_info() const;
   int64_t catalog_position = -1;
   uint64_t media_next_boundary = UINT64_MAX;
   std::shared_ptr<const kirino::analysis::Content> media_programs;

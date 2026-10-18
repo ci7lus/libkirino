@@ -6,6 +6,26 @@ import XCTest
 @testable import KirinoPlayer
 
 final class InputTests: XCTestCase, @unchecked Sendable {
+  func testDurationReaderPreservesPrimaryCapabilities() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data([1, 2, 3]).write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let prepared = try PreparedSource(.file(url))
+    let primary = try await prepared.open(purpose: .prepare)
+    defer { primary.driver.cancel() }
+    var format = KirinoInputInfo()
+    format.source.value = primary.sourceID.value
+    format.state = KIRINO_INPUT_IDENTIFIED
+    format.inner = KIRINO_INNER_TS
+    let before = prepared.capabilities(for: primary, format: format)
+    let probe = try await prepared.open(purpose: .durationProbe)
+    defer { probe.driver.cancel() }
+    inputAssertEqual(primary.sourceID, probe.sourceID)
+    XCTAssertNotEqual(primary.observation.acquisitionEpoch, probe.observation.acquisitionEpoch)
+    inputAssertEqual(prepared.capabilities(for: primary), before)
+    _ = prepared.capabilities(for: probe)
+    inputAssertEqual(prepared.capabilities(for: primary), before)
+  }
   func testPreparedRejectsSameLengthFileModification() async throws {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try Data([1, 2, 3]).write(to: url)

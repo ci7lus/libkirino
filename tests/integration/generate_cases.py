@@ -66,6 +66,7 @@ def generate():
         '-streamid', '0:256', '-streamid', '1:258', '-streamid', '2:257',
         '-muxdelay', '0', '-f', 'mpegts', str(OUTPUT / 'two-video.ts')],
         check=True, timeout=45)
+    encode(tool, 'duration-vbr', seconds=20, width=640)
     steady = encode(tool, 'steady', seconds=4)
     first = encode(tool, 'first')
     joins = {

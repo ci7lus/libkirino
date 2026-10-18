@@ -925,6 +925,7 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
       !source->retain || !source->release)
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
+    const auto started = std::chrono::steady_clock::now();
     const auto config = requested ? *requested : KirinoAppleWorkerConfig{};
     auto worker = std::make_unique<KirinoAppleWorker>();
     worker->generation = config.worker_generation;
@@ -943,6 +944,19 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
     if (status != KIRINO_OK)
       return status;
     worker->demux.reset(demux);
+    if (config.time_probe_source) {
+      auto probe = config.time_probe;
+      const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - started)
+                               .count();
+      const auto budget = std::min(probe.max_milliseconds ? probe.max_milliseconds : 1000u, 1000u);
+      if (elapsed < budget) {
+        probe.max_milliseconds = budget - uint32_t(elapsed);
+        const auto result = kirino_demux_probe_time_info(demux, config.time_probe_source, &probe);
+        if (result == KIRINO_SOURCE_CHANGED || result == KIRINO_CANCELLED)
+          return result;
+      }
+    }
     if (config.seek_enabled) {
       if (!config.seek.valid || config.seek.timescale <= 0 || config.seek.value < 0)
         return KIRINO_INVALID_DATA;
@@ -1146,6 +1160,11 @@ extern "C" CMSampleBufferRef kirino_apple_media_sample(const KirinoAppleMedia *m
 }
 
 extern "C" void kirino_apple_media_release(KirinoAppleMedia *media) { delete media; }
+
+extern "C" void kirino_apple_worker_time_info(const KirinoAppleWorker *worker,
+                                              KirinoRecordingTimeInfo *out) {
+  kirino_demux_time_info(worker ? worker->demux.get() : nullptr, out);
+}
 
 extern "C" void kirino_apple_worker_input_info(const KirinoAppleWorker *worker,
                                                KirinoInputInfo *out) {

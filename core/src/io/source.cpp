@@ -117,6 +117,19 @@ int64_t SourceIO::physical_position(int64_t logical) const noexcept {
   return -1;
 }
 
+bool SourceIO::whole_resource_read() const noexcept {
+  auto capabilities = info();
+  if (!capabilities.finite || !capabilities.length_known || origin || !linear ||
+      reader->status() != KIRINO_END)
+    return false;
+  for (size_t n = 0; n < mapping_count; ++n) {
+    const auto &m = mappings[(mapping_head + n) % mappings.size()];
+    if (!m.logical && !m.physical && m.size == capabilities.length)
+      return true;
+  }
+  return false;
+}
+
 int64_t SourceIO::seek(int64_t offset, int whence) noexcept {
   if (interrupted())
     return AVERROR_EXIT;

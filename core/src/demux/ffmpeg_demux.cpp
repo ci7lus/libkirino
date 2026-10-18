@@ -210,7 +210,8 @@ KirinoStatus KirinoDemux::initialize() {
   if (result < 0)
     return io.status() == KIRINO_END ? KIRINO_END : error(result);
   if (config.inspection == KIRINO_INSPECTION_HEADERS_ONLY) {
-    format->flags |= AVFMT_FLAG_NOPARSE;
+    if (!timing_inspection)
+      format->flags |= AVFMT_FLAG_NOPARSE;
     auto status = inspect_headers();
     if (status != KIRINO_OK)
       return status;
@@ -266,8 +267,12 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
   uint64_t skipped = 0;
   for (;;) {
     auto rc = av_read_frame(format, packet->native);
-    if (rc < 0)
+    if (rc < 0) {
+      if (rc == AVERROR_EOF)
+        timing.media_ended = true;
       return error(rc);
+    }
+    timing.media_ended = false;
     if (io.interrupted())
       return io.status();
     auto *program = selected();
@@ -294,6 +299,7 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
         }
         decode_times[stream->id] = now;
       }
+      observe_timing(*native);
       packet->view = {selected_service,
                       stream->id,
                       codec_id(stream->codecpar->codec_id),
@@ -381,6 +387,7 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
     return KIRINO_UNSUPPORTED;
   if (!requested.valid || requested.timescale <= 0 || requested.value < 0)
     return KIRINO_INVALID_DATA;
+  timing.sought = true;
   Operation operation(io, config.max_recovery_bytes, config.max_recovery_milliseconds);
   auto target = av_rescale_q(requested.value, AVRational{1, requested.timescale}, AV_TIME_BASE_Q);
   io.programs()->preparing_programs = true;

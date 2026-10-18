@@ -6,6 +6,21 @@ import XCTest
 @testable import KirinoPlayer
 
 final class HTTPInputTests: XCTestCase, @unchecked Sendable {
+  func testUnverifiedOrIgnoredRangeDoesNotOpenDurationConnection() async throws {
+    for mode in [HTTPFixtureServer.Mode.noValidator, .ignored] {
+      let server = try HTTPFixtureServer(mode, size: 8192)
+      defer { server.stop() }
+      let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+      let primary = try await prepared.open(purpose: .prepare)
+      defer { primary.driver.cancel() }
+      do {
+        let probe = try await prepared.open(purpose: .durationProbe)
+        probe.driver.cancel()
+        XCTFail("duration opened without verified seekable identity")
+      } catch { inputAssertEqual(error as? InputFailure, .unsupported) }
+      inputAssertEqual(server.requests.count, 1)
+    }
+  }
   func testPreparedRecordingChecksFreshConnections() async throws {
     for mode in [HTTPFixtureServer.Mode.reopenChanged, .reopenLength, .reopenIgnored] {
       let server = try HTTPFixtureServer(mode, size: 8192)

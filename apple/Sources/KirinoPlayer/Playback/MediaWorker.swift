@@ -37,6 +37,14 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private let limits: PlaybackLimits
   private var input: (any InputDriver)?
   private var task: Task<Void, Never>?
+  private struct TimingTimeout: Error {}
+  private struct TimingInput {
+    let opened: OpenedInput
+    let deadline: ContinuousClock.Instant
+  }
+  private var pendingTiming: TimingInput?
+  private var activeTiming: (any InputDriver)?
+  private var timingOpenFailure: KirinoRecordingTimeReason?
   private var cancelled = false
   private var reachedEnd = false
   var hasReachedEnd: Bool { lock.withLock { reachedEnd } }
@@ -76,7 +84,13 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     }
     task = Task {
       let opened: Result<OpenedInput, Error>
-      do { opened = .success(try await source.open(purpose: purpose)) } catch {
+      do {
+        let primary = try await source.open(purpose: purpose)
+        lock.withLock { input = primary.driver }
+        try await prepareTimingInput(source, primary: primary)
+        opened = .success(primary)
+      } catch {
+        lock.withLock { input }?.cancel()
         opened = .failure(error)
       }
       await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -119,15 +133,108 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     lock.lock()
     cancelled = true
     let driver = input
+    let probe = pendingTiming?.opened.driver
+    pendingTiming = nil
+    let activeProbe = activeTiming
     let task = task
     lock.broadcast()
     lock.unlock()
     driver?.cancel()
+    probe?.cancel()
+    activeProbe?.cancel()
     events.cancel()
     task?.cancel()
   }
   func join() async { await lock.withLock { task }?.value }
   deinit { cancel() }
+
+  private func prepareTimingInput(_ prepared: PreparedSource, primary: OpenedInput) async throws {
+    let raw = primary.driver.capabilities
+    guard raw.finite, raw.seekable, raw.length != nil,
+      primary.identityEvidence.confidence == .verified, !isCancelled
+    else { return }
+    let deadline = ContinuousClock.now + .seconds(1)
+    do {
+      let opened = try await withThrowingTaskGroup(of: OpenedInput.self) { group in
+        group.addTask { try await prepared.open(purpose: .durationProbe) }
+        group.addTask {
+          try await Task.sleep(until: deadline, clock: .continuous)
+          throw TimingTimeout()
+        }
+        defer { group.cancelAll() }
+        return try await group.next()!
+      }
+      let stored = lock.withLock {
+        guard !cancelled, ContinuousClock.now < deadline else { return false }
+        pendingTiming = TimingInput(opened: opened, deadline: deadline)
+        return true
+      }
+      if !stored {
+        opened.driver.cancel()
+        if !isCancelled { lock.withLock { timingOpenFailure = KIRINO_TIME_DEADLINE } }
+      }
+    } catch InputFailure.sourceChanged { throw InputFailure.sourceChanged } catch {
+      if isCancelled || Task.isCancelled { throw InputFailure.cancelled }
+      lock.withLock {
+        timingOpenFailure =
+          error is TimingTimeout ? KIRINO_TIME_DEADLINE : KIRINO_TIME_IO_FAILURE
+      }
+    }
+  }
+  private func recordingTime(_ worker: OpaquePointer) -> KirinoRecordingTimeInfo {
+    var value = KirinoRecordingTimeInfo()
+    kirino_apple_worker_time_info(worker, &value)
+    if value.confidence == KIRINO_DURATION_UNKNOWN,
+      value.reason == KIRINO_TIME_INCOMPLETE || value.reason == KIRINO_TIME_NO_TIMESTAMPS,
+      let reason = lock.withLock({ timingOpenFailure })
+    {
+      value.reason = reason
+      value.probe_status = reason == KIRINO_TIME_DEADLINE ? KIRINO_LIMIT : KIRINO_IO_ERROR
+    }
+    return value
+  }
+  private func openNative(
+    _ source: inout KirinoSource, config: inout KirinoAppleWorkerConfig,
+    worker: inout OpaquePointer?
+  ) throws -> KirinoStatus {
+    let pending = lock.withLock {
+      let result = pendingTiming
+      pendingTiming = nil
+      activeTiming = result?.opened.driver
+      return result
+    }
+    defer {
+      pending?.opened.driver.cancel()
+      lock.withLock { activeTiming = nil }
+    }
+    guard let pending else { return kirino_apple_worker_open(&source, &config, &worker) }
+    guard ContinuousClock.now < pending.deadline else {
+      lock.withLock { timingOpenFailure = KIRINO_TIME_DEADLINE }
+      return kirino_apple_worker_open(&source, &config, &worker)
+    }
+    let native = try NativeInput(pending.opened.driver)
+    var probe = native.source
+    let remaining = ContinuousClock.now.duration(to: pending.deadline).components
+    let ms = remaining.seconds * 1000 + remaining.attoseconds / 1_000_000_000_000_000
+    guard ms > 0 else { return kirino_apple_worker_open(&source, &config, &worker) }
+    config.time_probe.observer = pending.opened.analysis.handle
+    config.time_probe.identity_verified = true
+    config.time_probe.max_milliseconds = UInt32(min(1000, ms))
+    let status = withUnsafePointer(to: &probe) { pointer in
+      config.time_probe_source = pointer
+      defer {
+        config.time_probe_source = nil
+        withExtendedLifetime(native) {}
+      }
+      return kirino_apple_worker_open(&source, &config, &worker)
+    }
+    if let worker, ContinuousClock.now >= pending.deadline {
+      var result = KirinoRecordingTimeInfo()
+      kirino_apple_worker_time_info(worker, &result)
+      if result.read_count == 0 { lock.withLock { timingOpenFailure = KIRINO_TIME_DEADLINE } }
+    }
+    return status
+  }
 
   private func run(
     opened: OpenedInput, prepared: PreparedSource, serviceID: UInt16?, generation: UInt64,
@@ -155,7 +262,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           value: seekTo.value, timescale: seekTo.timescale, epoch: 0, valid: seekTo.valid)
       }
       var worker: OpaquePointer?
-      let openStatus = kirino_apple_worker_open(&source, &config, &worker)
+      let openStatus = try openNative(&source, config: &config, worker: &worker)
       guard openStatus == KIRINO_OK, let worker else {
         if !isCancelled {
           _ = events.send(
@@ -174,7 +281,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       }
       var format = KirinoInputInfo()
       kirino_apple_worker_input_info(worker, &format)
-      var capabilities = prepared.capabilities(for: opened, format: format)
+      var time = recordingTime(worker)
+      var capabilities = prepared.capabilities(for: opened, format: format, time: time)
       let summary = copyCatalog(catalog, capabilities: capabilities)
       kirino_media_catalog_release(catalog)
       guard events.send(.catalog(summary, generation: generation)) else { return }
@@ -273,7 +381,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         lock.withLock { reachedEnd = false }
         let status = kirino_apple_worker_next(worker, &raw)
         defer { if let raw { kirino_apple_media_release(raw) } }
-        let currentCapabilities = prepared.capabilities(for: opened, format: format)
+        time = recordingTime(worker)
+        let currentCapabilities = prepared.capabilities(
+          for: opened, format: format, time: time)
         if currentCapabilities != capabilities {
           capabilities = currentCapabilities
           guard events.send(.capabilities(capabilities, generation: generation)) else {

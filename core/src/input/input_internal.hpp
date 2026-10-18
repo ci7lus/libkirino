@@ -48,6 +48,8 @@ public:
 
   uint64_t read_count() const noexcept { return reads; }
 
+  uint64_t byte_count() const noexcept { return bytes; }
+
 private:
   KirinoSource source;
   std::atomic<KirinoStatus> terminal{KIRINO_OK};

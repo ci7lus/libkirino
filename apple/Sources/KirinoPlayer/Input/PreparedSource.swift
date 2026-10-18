@@ -27,7 +27,9 @@ public struct InputIdentityEvidence: Sendable, Equatable {
   public let basis: Basis
 }
 public struct SeekTimeRange: Sendable, Equatable {
-  public enum Evidence: Sendable, Equatable { case containerTiming, boundedEndpoints, index }
+  public enum Evidence: Sendable, Equatable {
+    case containerTiming, boundedEndpoints, observedMedia, index
+  }
   public let evidence: Evidence
   public let start: PlaybackTime
   public let end: PlaybackTime
@@ -46,6 +48,26 @@ public struct InputCapabilitySnapshot: Sendable, Equatable {
   public let knownTimeRange: SeekTimeRange?
   public let identityEvidence: InputIdentityEvidence
   public let evidence: InputCapabilityEvidence
+  public let recordingTime: RecordingTimeInformation?
+  init(
+    sourceID: PlaybackSourceID, revision: UInt64, finite: Bool, reopenable: Bool,
+    byteLength: UInt64?, byteSeek: CapabilityAvailability, timeSeek: CapabilityAvailability,
+    knownTimeRange: SeekTimeRange?, identityEvidence: InputIdentityEvidence,
+    evidence: InputCapabilityEvidence, recordingTime: RecordingTimeInformation? = nil
+  ) {
+    self.sourceID = sourceID
+    self.revision = revision
+    self.finite = finite
+    self.reopenable = reopenable
+    self.byteLength = byteLength
+    self.byteSeek = byteSeek
+    self.timeSeek = timeSeek
+    self.knownTimeRange = knownTimeRange
+    self.identityEvidence = identityEvidence
+    self.evidence = evidence
+    self.recordingTime = recordingTime
+  }
+
 }
 
 enum OpenPurpose: Sendable { case prepare, recordingSeek, liveReconnect, durationProbe }
@@ -86,6 +108,7 @@ struct OpenedInput: Sendable {
   let analysis: NativeAnalysis
   let identityEvidence: InputIdentityEvidence
   let connection: UInt64
+  let isPrimary: Bool
   var sourceID: PlaybackSourceID { identity.id }
   var observation: AcquisitionIdentity { analysis.initialObservation }
 }
@@ -98,6 +121,7 @@ final class PreparedSource: @unchecked Sendable {
   private var connection: UInt64 = 0
   private var latestCapabilities: InputCapabilitySnapshot?
   private var latestFormat: KirinoInputInfo?
+  private var latestTime: RecordingTimeInformation?
   private var baseline: InputWitness?
   init(_ source: PlaybackSource, serviceID: UInt16? = nil, capacity: Int = 65536) throws {
     self.source = source
@@ -124,8 +148,15 @@ final class PreparedSource: @unchecked Sendable {
           throw InputFailure.unsupported
         }
       }
-      connection += 1
-      latestFormat = nil
+      if purpose == .durationProbe {
+        guard baseline?.evidence.confidence == .verified else {
+          throw InputFailure.unsupported
+        }
+      } else {
+        connection += 1
+        latestFormat = nil
+        latestTime = nil
+      }
       return (identity, connection, isLive ? nil : baseline)
     }
     let driver: any InputDriver
@@ -154,23 +185,34 @@ final class PreparedSource: @unchecked Sendable {
       }
       return OpenedInput(
         driver: driver, identity: owner.0, analysis: analysis,
-        identityEvidence: evidence, connection: owner.1)
+        identityEvidence: evidence, connection: owner.1,
+        isPrimary: purpose != .durationProbe)
     } catch {
       driver.cancel()
       throw error
     }
   }
-  func capabilities(for opened: OpenedInput, format: KirinoInputInfo? = nil)
+  func capabilities(
+    for opened: OpenedInput, format: KirinoInputInfo? = nil,
+    time: KirinoRecordingTimeInfo? = nil
+  )
     -> InputCapabilitySnapshot
   {
     lock.withLock {
+      let primary = opened.isPrimary && opened.connection == connection
       let raw = opened.driver.capabilities
-      if opened.connection == connection, let format,
+      if primary, let time, time.source.value == opened.sourceID.value,
+        latestTime?.revision != time.revision || latestTime?.sourceID != opened.sourceID
+      {
+        latestTime = RecordingTimeInformation(time)
+      }
+      let recordingTime = primary ? latestTime : nil
+      if primary, let format,
         format.source.value == opened.sourceID.value
       {
         latestFormat = format
       }
-      let observed = format ?? (opened.connection == connection ? latestFormat : nil)
+      let observed = format ?? (primary ? latestFormat : nil)
       let timeSeek: CapabilityAvailability
       if let observed, observed.source.value == opened.sourceID.value,
         observed.state == KIRINO_INPUT_IDENTIFIED
@@ -192,17 +234,19 @@ final class PreparedSource: @unchecked Sendable {
         sourceID: opened.sourceID, revision: revision, finite: raw.finite,
         reopenable: true, byteLength: raw.length,
         byteSeek: raw.seekable ? .available : .unavailable,
-        timeSeek: timeSeek, knownTimeRange: nil, identityEvidence: opened.identityEvidence,
-        evidence: basis)
+        timeSeek: timeSeek, knownTimeRange: recordingTime?.knownSeekRange,
+        identityEvidence: opened.identityEvidence,
+        evidence: basis, recordingTime: recordingTime)
       if next != latestCapabilities {
         next = InputCapabilitySnapshot(
           sourceID: next.sourceID, revision: revision + 1, finite: next.finite,
           reopenable: next.reopenable, byteLength: next.byteLength,
           byteSeek: next.byteSeek,
           timeSeek: next.timeSeek, knownTimeRange: next.knownTimeRange,
-          identityEvidence: next.identityEvidence, evidence: next.evidence)
+          identityEvidence: next.identityEvidence, evidence: next.evidence,
+          recordingTime: next.recordingTime)
       }
-      if opened.connection == connection { latestCapabilities = next }
+      if primary { latestCapabilities = next }
       return next
     }
   }

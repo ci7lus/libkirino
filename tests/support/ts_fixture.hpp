@@ -158,7 +158,7 @@ struct MemorySource {
   bool finite = true, seekable = true;
   std::atomic<bool> cancelled{false};
   std::atomic<int> references{1};
-  size_t read_calls = 0;
+  size_t read_calls = 0, seek_calls = 0;
 
   explicit MemorySource(Bytes input) : bytes(std::move(input)) {}
 
@@ -183,6 +183,7 @@ struct MemorySource {
             },
             [](void *c, int64_t offset, KirinoSeekWhence origin) {
               auto &s = *static_cast<MemorySource *>(c);
+              ++s.seek_calls;
               if (!s.seekable)
                 return KirinoSeekResult{KIRINO_UNSUPPORTED, 0};
               int64_t base = origin == KIRINO_SEEK_SET   ? 0

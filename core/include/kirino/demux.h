@@ -4,6 +4,7 @@
 #include "kirino/analysis.h"
 #include "kirino/catalog.h"
 #include "kirino/source.h"
+#include "kirino/timing.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -42,6 +43,13 @@ typedef struct {
  * handles are owned by the caller; immutable views last until final release. */
 KirinoStatus kirino_demux_open(const KirinoSource *, const KirinoDemuxConfig *, KirinoDemux **);
 KirinoStatus kirino_demux_next(KirinoDemux *, KirinoPacket **);
+/* Fixed-size query: no I/O, parse or allocation. */
+KirinoStatus kirino_demux_time_info(const KirinoDemux *, KirinoRecordingTimeInfo *);
+/* Probe through a separate validated reader, preserving playback input/epoch.
+ * An optional observer must have this source identity and a different handle.
+ */
+KirinoStatus kirino_demux_probe_time_info(KirinoDemux *, const KirinoSource *,
+                                          const KirinoRecordingProbeConfig *);
 KirinoStatus kirino_demux_seek(KirinoDemux *, KirinoTime, KirinoTime *);
 KirinoStatus kirino_demux_catalog(KirinoDemux *, KirinoCatalog **);
 KirinoStatus kirino_demux_media_catalog(KirinoDemux *, KirinoMediaCatalog **);

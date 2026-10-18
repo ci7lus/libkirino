@@ -25,6 +25,10 @@ public:
   void set_status(KirinoStatus) noexcept;
   void attach(const KirinoSource &, KirinoAnalysis *, uint64_t first_offset);
   int64_t physical_position(int64_t logical) const noexcept;
+  bool whole_resource_read() const noexcept;
+
+  uint64_t physical_cursor() const noexcept { return cursor; }
+
   KirinoAnalysis *programs() const noexcept;
 
   KirinoSource original_source() const noexcept { return original; }

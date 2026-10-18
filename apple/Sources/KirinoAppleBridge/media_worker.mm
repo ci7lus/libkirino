@@ -840,10 +840,12 @@ struct KirinoAppleWorker {
         auto status = kirino_demux_next(demux.get(), &raw);
         Packet packet(raw, kirino_packet_release);
         if (status == KIRINO_OK) {
+          kirino_packet_retain(raw);
+          Packet observed(raw, kirino_packet_release);
           auto updated = update_pipeline(packet);
           if (updated != KIRINO_OK)
             return updated;
-          remember(raw);
+          remember(observed.get());
           if (replacement || !packet)
             continue;
           const auto &view = *kirino_packet_view(raw);

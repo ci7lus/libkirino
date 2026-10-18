@@ -13,6 +13,24 @@ import XCTest
 #endif
 
 final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
+  @MainActor func testCoverCanBecomeReadyAfterOneSecond() async throws {
+    let readiness = LateCoverReadiness()
+    let mailbox = CaptionPresentationMailbox(
+      apply: { _ in }, coverIsReady: { readiness.ready })
+    let scope = CaptionScope(generation: 1, revision: 1)
+    mailbox.update(scope)
+    defer { mailbox.update(CaptionScope(generation: 2, revision: 0)) }
+    mailbox.holdFrozen(
+      FrozenCoverFrame(sample: try SyntheticSamples.video()), scope: scope)
+    try await Task.sleep(for: .milliseconds(1150))
+    XCTAssertFalse(mailbox.isCoverReady)
+    readiness.ready = true
+    let deadline = ContinuousClock.now + .milliseconds(500)
+    while !mailbox.isCoverReady && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertTrue(mailbox.isCoverReady)
+  }
   private let scope = PresentationScope(
     sourceID: PlaybackSourceID(value: 7), generation: 2, epoch: 3)
   private let captionScope = CaptionScope(generation: 2, revision: 4)
@@ -508,4 +526,8 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(kirino_caption_render(captions, time, 960, 540, &image), KIRINO_OK)
     return CaptionImage(adopting: try XCTUnwrap(image))
   }
+}
+
+@MainActor private final class LateCoverReadiness {
+  var ready = false
 }

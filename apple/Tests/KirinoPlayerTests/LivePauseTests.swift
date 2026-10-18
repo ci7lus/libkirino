@@ -7,6 +7,41 @@ import XCTest
 @testable import KirinoPlayer
 
 final class LivePauseTests: XCTestCase, @unchecked Sendable {
+  @OutputActor func testSupersededVideoSelectionCannotReleaseLaterPauseFreeze() async throws {
+    let worker = FakeMediaWorker(kinds: [.video], finite: false, seekable: false)
+    let output = Self.output()
+    let session = PlaybackSession(output: output, workerFactory: { worker })
+    _ = try await session.prepare(
+      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+    let generation = await session.generation
+    let media = try Self.frame(generation: generation, value: 40)
+    _ = await session.receive(.media(media, generation: generation))
+    try await session.play()
+    await OutputActor.run { (output.backend as! FakeOutput).displayedSample = media.sample }
+    await MainActor.run {}
+    await session.pause()
+    let frozen = await session.presentationInformation()
+    XCTAssertTrue(frozen.frozen)
+    await OutputActor.run { (output.backend as! FakeOutput).autoComplete = false }
+    let selection = Task { try await session.selectVideo(.disabled) }
+    inputAssertTrue(await (output.backend as! FakeOutput).waitForFlush())
+    let reconnect = Task { try? await session.play() }
+    await waitUntil { await session.state == .preparing }
+    let pause = Task { await session.pause() }
+    await waitUntil { await session.state == .paused }
+    await OutputActor.run {
+      let backend = output.backend as! FakeOutput
+      backend.autoComplete = true
+      backend.completeFlush()
+    }
+    try await selection.value
+    await reconnect.value
+    await pause.value
+    let current = await session.presentationInformation()
+    XCTAssertTrue(current.frozen)
+    XCTAssertEqual(current.identity, frozen.identity)
+    await session.stop()
+  }
   private var root: URL {
     URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()

@@ -126,6 +126,13 @@ def generate():
     joins['join_remove_audio'] = first + remux('second-video', OUTPUT / 'first.ts', ['-map', '0:v'], 1, 2)
     joins['join_add_track'] = first + remux('second-extra-audio', OUTPUT / 'first.ts',
                                            ['-map', '0:v', '-map', '0:a', '-map', '0:a'], 1, 2)
+    extra = packets(joins['join_add_track'][len(first):])
+    unselected = [p for p in extra if pid(p) == 0x102]
+    remaining = [p for p in extra if pid(p) != 0x102]
+    pmt = next(i for i, p in enumerate(remaining) if pid(p) == 0x1000)
+    assert unselected and unselected[0][1] & 0x40
+    extra = remaining[:pmt + 1] + unselected + remaining[pmt + 1:]
+    joins['join_unselected_first'] = first + b''.join(extra)
     for case in manifest['cases']:
         recipe = case['recipe']
         mutations = []

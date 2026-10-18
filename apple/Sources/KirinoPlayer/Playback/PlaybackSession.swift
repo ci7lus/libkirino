@@ -93,6 +93,7 @@ public actor PlaybackSession {
   public func serviceInformation() async -> ServiceInformationSnapshot {
     let token = generation
     let p = informationPublication()
+    if p?.si == nil { run?.worker.requestInformation() }
     publishInformationNotice()
     let result = await informationExecutor.services(p)
     guard token == generation else {
@@ -199,6 +200,9 @@ public actor PlaybackSession {
     let token = generation
     let (receipt, proof) = await presentedReceipt()
     let p = receipt.frozen ? frozenInformation : informationPublication()
+    if !receipt.frozen, p?.si == nil || p?.clock == nil {
+      run?.worker.requestInformation()
+    }
     let service = receipt.frozen ? frozenService : catalog?.serviceID
     let value = await informationExecutor.project(
       proof, identity: receipt.identity, publication: p, service: service,
@@ -501,6 +505,7 @@ public actor PlaybackSession {
     refreshIntent()
     let token = generation
     _ = await output.flushVideo(keepingClock: true, revision: .max)
+    guard token == generation, revision == videoIntent.revision else { return }
     if holdingFrozen {
       holdingFrozen = false
       captionPresentation.cancelTransition()

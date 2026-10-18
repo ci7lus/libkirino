@@ -12,9 +12,13 @@ protocol MediaWorking: AnyObject, Sendable {
   func join() async
   func selectAudio(_ command: AudioSelectionCommand)
   func selectVideo(_ command: VideoSelectionCommand)
+  func requestInformation()
 }
 
-extension MediaWorking { var information: InformationMailbox? { nil } }
+extension MediaWorking {
+  var information: InformationMailbox? { nil }
+  func requestInformation() {}
+}
 
 extension PlaybackFailure {
   var diagnostic: PlaybackDiagnostic {
@@ -54,6 +58,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   var hasReachedEnd: Bool { lock.withLock { reachedEnd } }
   private var audioSelection: AudioSelectionCommand?
   private var videoSelection: VideoSelectionCommand?
+  private var informationRequested = false
   init(limits: PlaybackLimits = PlaybackLimits()) { self.limits = limits }
   private var isCancelled: Bool { lock.withLock { cancelled } }
   var waitingReaders: Int { (lock.withLock { input } as? HTTPInput)?.waitingReaders ?? 0 }
@@ -70,6 +75,16 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   func selectVideo(_ command: VideoSelectionCommand) {
     let driver = lock.withLock {
       videoSelection = command
+      lock.broadcast()
+      return input
+    }
+    events.wake()
+    driver?.interrupt()
+  }
+
+  func requestInformation() {
+    let driver = lock.withLock {
+      informationRequested = true
       lock.broadcast()
       return input
     }
@@ -317,6 +332,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       var attemptedSI = false
       var attemptedClock = false
       var lastInformation = ContinuousClock.now - .seconds(1)
+      var lastSIAttempt = lastInformation
+      var lastClockAttempt = lastInformation
       func publishInformation(force: Bool = false) {
         var q = KirinoAcquisitionSummary()
         guard kirino_apple_worker_query_analysis(worker, &q) == KIRINO_OK else { return }
@@ -329,8 +346,12 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         guard force || changed || lastInformation.duration(to: .now) >= .milliseconds(100)
         else { return }
         lastInformation = .now
-        if changed {
+        if changed
+          || retainedSI == nil
+            && lastSIAttempt.duration(to: .now) >= .milliseconds(100)
+        {
           attemptedSI = true
+          lastSIAttempt = .now
           var p: OpaquePointer?
           retainedSI =
             kirino_apple_worker_analysis_snapshot(worker, 0, &p) == KIRINO_OK
@@ -338,8 +359,11 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         }
         if !attemptedClock
           || q.clock_mapping_revision != lastSummary.clock_mapping_revision
+          || retainedClock == nil
+            && lastClockAttempt.duration(to: .now) >= .milliseconds(100)
         {
           attemptedClock = true
+          lastClockAttempt = .now
           var p: OpaquePointer?
           retainedClock =
             kirino_analysis_clock_publication(opened.analysis.handle, &p) == KIRINO_OK
@@ -375,8 +399,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         }
       }
       func processSelections() {
-        publishInformation()
         while !isCancelled {
+          lock.withLock { informationRequested = false }
+          publishInformation()
           let command = lock.withLock { audioSelection }
           if let command, command != handled {
             handled = command
@@ -419,9 +444,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           guard kirino_apple_worker_waiting_for_selection(worker) else { return }
           kirino_apple_worker_suspend_read_deadline(worker, true)
           lock.lock()
-          while !cancelled && audioSelection == handled && videoSelection == handledVideo {
-            lock.wait()
-          }
+          while !cancelled && !informationRequested && audioSelection == handled
+            && videoSelection == handledVideo
+          { lock.wait() }
           lock.unlock()
           kirino_apple_worker_suspend_read_deadline(worker, false)
         }

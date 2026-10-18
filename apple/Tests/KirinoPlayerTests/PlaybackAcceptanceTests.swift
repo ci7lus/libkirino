@@ -177,8 +177,11 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     var result = Observation()
     var checkedEpochs: Set<UInt64> = []
     var timeline: CaptionTimeline?
-    let topologyCase = ["pmt_caption", "pmt_add_audio", "pmt_remove_audio", "pmt_add_track"]
-      .contains(id)
+    let topologyCase = [
+      "pmt_caption", "pmt_add_audio", "pmt_remove_audio", "pmt_add_track",
+      "pmt_unselected_first",
+    ]
+    .contains(id)
     let server = topologyCase ? try HTTPFixtureServer(.ignored, body: bytes) : nil
     defer { server?.stop() }
     let source: PlaybackSource =
@@ -321,6 +324,14 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       "replacement catalog was not published")
     XCTAssertGreaterThan(
       result.tsCatalogPIDs.count, 1, "catalog change was not delivered after prepare")
+  }
+
+  func testPMTFirstUnselectedPacketRemainsOwned() async throws {
+    let result = try await collect("pmt_unselected_first")
+    XCTAssertTrue(result.tsCatalogPIDs.contains { $0.contains(0x102) })
+    XCTAssertEqual(result.frames.filter { $0.kind == "video" }.count, 240)
+    XCTAssertGreaterThan(result.frames.filter { $0.tsPID == 0x101 && $0.pts > 2.5 }.count, 0)
+    XCTAssertFalse(result.frames.contains { $0.tsPID == 0x102 })
   }
 
   func testPMTCaptionPIDClearsOldAndDisplaysNewTimeline() async throws {

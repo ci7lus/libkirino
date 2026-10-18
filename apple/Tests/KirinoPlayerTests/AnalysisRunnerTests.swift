@@ -8,6 +8,15 @@ import XCTest
 final class AnalysisRunnerTests: XCTestCase, @unchecked Sendable {
   private let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+  func testOmittedMediaViewsReportLimited() async throws {
+    let result = try await AnalysisRunner.run(
+      source: .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")),
+      request: AnalysisRequest(information: [.tracks], maxSnapshots: 1))
+    XCTAssertTrue(result.omitted.contains(.tracks))
+    let tracks = await result.trackInformation()
+    XCTAssertTrue(tracks.tracks.isEmpty)
+    XCTAssertEqual(tracks.state, .limited)
+  }
   func testIndependentFileHeaderAndDurationRequests() async throws {
     let headers = try await AnalysisRunner.run(
       source: .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")),

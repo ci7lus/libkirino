@@ -18,6 +18,7 @@
     {"id": "pmt_caption", "recipe": "join_caption_pid", "expected": "recover_av"},
     {"id": "pmt_add_audio", "recipe": "join_add_audio", "expected": "recover_av"},
     {"id": "pmt_remove_audio", "recipe": "join_remove_audio", "expected": "recover_av"},
-    {"id": "pmt_add_track", "recipe": "join_add_track", "expected": "recover_av"}
+    {"id": "pmt_add_track", "recipe": "join_add_track", "expected": "recover_av"},
+    {"id": "pmt_unselected_first", "recipe": "join_unselected_first", "expected": "recover_av"}
   ]
 }

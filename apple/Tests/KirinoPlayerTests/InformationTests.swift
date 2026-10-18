@@ -193,6 +193,80 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     let recovered = await executor.services(p)
     inputAssertEqual(recovered.programs.first?.shortEvents.first?.language, "eng")
   }
+  @OutputActor func testNativeSnapshotRetriesAfterRetainedQuotaReturns() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let bytes = try Data(
+      contentsOf: root.appendingPathComponent(".local/fixtures/p3-audio-only.ts"))
+    var fixture = InformationFixture()
+    fixture.events()
+    let body = bytes + fixture.data + bytes.suffix(188 * 20)
+    let server = try HTTPFixtureServer(
+      .persistentDelayed, body: body, initialBytes: bytes.count)
+    defer { server.stop() }
+    let worker = MediaWorker()
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { worker })
+    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    try await session.play()
+    let deadline = ContinuousClock.now + .seconds(3)
+    while worker.waitingReaders == 0 && ContinuousClock.now < deadline { await Task.yield() }
+    inputAssertEqual(worker.waitingReaders, 1)
+    let initial = try XCTUnwrap(worker.information?.latest())
+    let si = try XCTUnwrap(initial.si?.handle)
+    let clock = try XCTUnwrap(initial.clock?.handle)
+    let service = try XCTUnwrap(kirino_si_snapshot_view(si)?.pointee.services).pointee.id
+    var leases: [OpaquePointer] = []
+    defer {
+      for lease in leases { kirino_program_projection_release(lease) }
+    }
+    while true {
+      var p: OpaquePointer?
+      guard kirino_program_project_publication(si, clock, service, .init(), &p) == KIRINO_OK
+      else {
+        break
+      }
+      leases.append(try XCTUnwrap(p))
+    }
+    XCTAssertGreaterThan(leases.count, 0)
+    server.releaseDelayedBodies()
+    try await Task.sleep(for: .milliseconds(200))
+    try await session.selectAudio(.automatic)
+    let failed = ContinuousClock.now + .seconds(3)
+    while ContinuousClock.now < failed {
+      if let p = worker.information?.latest(),
+        p.summary.state_revision != initial.summary.state_revision,
+        p.si == nil
+      {
+        break
+      }
+      await Task.yield()
+    }
+    let refused = try XCTUnwrap(worker.information?.latest())
+    XCTAssertNil(refused.si)
+    XCTAssertNil(refused.clock)
+    for lease in leases { kirino_program_projection_release(lease) }
+    leases.removeAll()
+    let recovery = ContinuousClock.now + .seconds(3)
+    while (worker.information?.latest()?.si == nil
+      || worker.information?.latest()?.clock == nil)
+      && ContinuousClock.now < recovery
+    {
+      _ = await session.serviceInformation()
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let recovered = try XCTUnwrap(worker.information?.latest())
+    XCTAssertNotNil(recovered.si)
+    XCTAssertNotNil(recovered.clock)
+    XCTAssertEqual(
+      recovered.summary.typed_content_revision, refused.summary.typed_content_revision)
+    XCTAssertEqual(
+      recovered.summary.clock_mapping_revision, refused.summary.clock_mapping_revision)
+    await session.stop()
+  }
+
   @OutputActor func testOptionalSIExhaustionAndUnconsumedUpdatesDoNotStopPCMOrControl()
     async throws
   {

@@ -175,7 +175,9 @@ actor InformationExecutor {
     let empty = TrackInformationSnapshot(
       observation: result.observation, revision: 0, tracks: [], audioSelection: .initial,
       videoSelection: .initialVideo,
-      state: result.unsupported.intersection(.media).isEmpty ? .unobserved : .unsupported)
+      state: !result.unsupported.intersection(.media).isEmpty
+        ? .unsupported
+        : !result.omitted.intersection(.media).isEmpty ? .limited : .unobserved)
     guard let handle = result.handle, let view = kirino_analysis_result_view(handle)?.pointee,
       let media = view.media, let v = kirino_media_catalog_view(media)?.pointee
     else { return empty }

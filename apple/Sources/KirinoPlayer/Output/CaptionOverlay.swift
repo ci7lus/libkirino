@@ -57,6 +57,7 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
   private var pendingControl: Command?
   private var coverRevision: UInt64 = 0
   private var coverReady = false
+  private var coverProbe: Task<Void, Never>?
   private var completedTransition: CaptionScope?
   private var lifecycle: UInt64 = 0
   private var scheduled = false
@@ -92,11 +93,14 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
     self.apply = apply
     self.coverIsReady = coverIsReady
   }
+  deinit { coverProbe?.cancel() }
   var isCoverReady: Bool { lock.withLock { coverReady } }
   func holdFrozen(_ frame: FrozenCoverFrame, scope: CaptionScope) {
     lock.withLock {
       guard self.scope == scope else { return }
       coverRevision &+= 1
+      coverProbe?.cancel()
+      coverProbe = nil
       coverReady = false
       completedTransition = nil
       pendingControl = .holdFrozen(frame, scope)
@@ -112,6 +116,8 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
       sealed = true
       pending = nil
       coverRevision &+= 1
+      coverProbe?.cancel()
+      coverProbe = nil
       coverReady = false
       completedTransition = nil
       pendingControl = .restoreFrozen(frame, caption, scope)
@@ -138,6 +144,8 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
       self.scope = scope
       lifecycle &+= 1
       coverRevision &+= 1
+      coverProbe?.cancel()
+      coverProbe = nil
       pendingControl = nil
       coverReady = false
       completedTransition = nil
@@ -204,16 +212,29 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
   }
   @MainActor private func probeCover() {
     let request = lock.withLock { coverRevision }
-    Task { @MainActor [self] in
-      let deadline = ContinuousClock.now + .seconds(1)
-      while ContinuousClock.now < deadline {
-        guard lock.withLock({ request == coverRevision }) else { return }
-        if coverIsReady() {
-          lock.withLock { if request == coverRevision { coverReady = true } }
-          return
-        }
-        try? await Task.sleep(for: .milliseconds(1))
+    let task = Task { @MainActor [weak self] in
+      let initial = ContinuousClock.now + .seconds(1)
+      while !Task.isCancelled {
+        if self?.checkCover(request: request) != false { return }
+        do {
+          try await Task.sleep(
+            for: .milliseconds(ContinuousClock.now < initial ? 16 : 100))
+        } catch { return }
       }
+    }
+    lock.withLock {
+      coverProbe?.cancel()
+      if request == coverRevision { coverProbe = task } else { task.cancel() }
+    }
+  }
+  @MainActor private func checkCover(request: UInt64) -> Bool {
+    guard lock.withLock({ request == coverRevision }) else { return true }
+    guard coverIsReady() else { return false }
+    return lock.withLock {
+      guard request == coverRevision else { return true }
+      coverReady = true
+      coverProbe = nil
+      return true
     }
   }
   private struct Application {

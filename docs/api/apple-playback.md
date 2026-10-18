@@ -26,6 +26,7 @@ TSのサービス識別情報が一致し、対応するコンポーネントタ
 
 ## 情報の照会と購読
 
+`inputInformation()`、`trackInformation()`、`serviceInformation()`、`presentedProgramInformation()`は、所有権を持つ不変の値を返します。  
 プレイヤーを起動せずに観測した区間と時刻を取得するには、独立した`AnalysisResult.clockInformation()`を使います。
 <a name="caption-output"></a>
 

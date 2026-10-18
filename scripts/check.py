@@ -49,9 +49,9 @@ def native(args, report):
         package = ROOT / 'apple/Package.swift'
         if not package.exists():
             raise RuntimeError('UNPERFORMED: Apple package does not exist')
-        if args.case in {'FrameBridgeTests', 'PlaybackCoordinatorTests', 'RecoveryTests', 'PlaybackControlsTests', 'FrozenPresentationTests', 'LivePauseTests'}:
+        if args.case in {'FrameBridgeTests', 'PlaybackCoordinatorTests', 'RecoveryTests', 'PlaybackControlsTests', 'FrozenPresentationTests', 'LivePauseTests', 'NativeClockTests'}:
             logged([sys.executable, ROOT / 'tests/probes/generate_apple_fixtures.py'], report / 'fixtures.log')
-        if args.case in {'PlaybackAcceptanceTests', 'LivePauseTests'}:
+        if args.case in {'PlaybackAcceptanceTests', 'LivePauseTests', 'AnalysisRunnerTests'}:
             logged([sys.executable, ROOT / 'tests/integration/generate_cases.py'], report / 'fixtures.log')
         text = logged(['swift', 'test', '--package-path', package.parent, '--scratch-path', ROOT / '.local/build/apple', '--filter', rf'\.{re.escape(args.case)}/'], report / 'swift.log')
         matches = re.findall(r'Executed (\d+) tests?, with (\d+) tests? skipped and (\d+) failures?', text)

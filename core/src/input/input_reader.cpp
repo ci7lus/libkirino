@@ -41,6 +41,7 @@ void InputReader::begin(uint64_t byte_count, uint64_t read_count, uint32_t milli
   bytes = reads = 0;
   byte_limit = byte_count;
   read_limit = read_count;
+  limit = ReadLimit::none;
   budget_active = true;
   remaining = std::chrono::milliseconds(milliseconds);
   deadline = std::chrono::steady_clock::now() + remaining;
@@ -113,7 +114,7 @@ void InputReader::watch() noexcept {
         }))
       continue;
     armed = false;
-    set_status(KIRINO_LIMIT);
+    set_limit(ReadLimit::deadline);
     lock.unlock();
     try {
       source.cancel(source.context);
@@ -131,7 +132,7 @@ KirinoReadResult InputReader::read(uint8_t *buffer, size_t capacity) noexcept {
       if (!buffer || !capacity)
         return {KIRINO_INVALID_DATA, 0, 0};
       if (budget_active && (bytes >= byte_limit || reads >= read_limit)) {
-        set_status(KIRINO_LIMIT);
+        set_limit(bytes >= byte_limit ? ReadLimit::bytes : ReadLimit::reads);
         return {KIRINO_LIMIT, 0, 0};
       }
       auto count =

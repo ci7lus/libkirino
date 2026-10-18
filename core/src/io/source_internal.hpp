@@ -23,7 +23,8 @@ public:
   KirinoStatus status() const noexcept;
   KirinoSourceInfo info() const noexcept;
   void set_status(KirinoStatus) noexcept;
-  void attach(const KirinoSource &, KirinoAnalysis *, uint64_t first_offset);
+  void attach(const KirinoSource &, KirinoAnalysis *, uint64_t first_offset,
+              bool shared_budget = false);
   int64_t physical_position(int64_t logical) const noexcept;
   bool whole_resource_read() const noexcept;
 

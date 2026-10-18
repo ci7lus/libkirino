@@ -24,6 +24,7 @@ struct KirinoSourceIdentity {
 };
 
 namespace kirino {
+enum class ReadLimit { none, bytes, reads, deadline };
 KirinoStatus next_acquisition(KirinoSourceIdentity &, KirinoObservationID &) noexcept;
 
 class InputReader {
@@ -50,9 +51,19 @@ public:
 
   uint64_t byte_count() const noexcept { return bytes; }
 
+  ReadLimit limit_reason() const noexcept { return limit.load(); }
+
 private:
   KirinoSource source;
   std::atomic<KirinoStatus> terminal{KIRINO_OK};
+  std::atomic<ReadLimit> limit{ReadLimit::none};
+
+  void set_limit(ReadLimit reason) noexcept {
+    auto expected = ReadLimit::none;
+    limit.compare_exchange_strong(expected, reason);
+    set_status(KIRINO_LIMIT);
+  }
+
   uint64_t bytes = 0, reads = 0, byte_limit = 0, read_limit = 0;
   bool budget_active = false;
   std::mutex mutex;

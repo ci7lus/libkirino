@@ -92,16 +92,16 @@ bool compatible(const kirino::analysis::Content &content, AVFormatContext *forma
   }
   return false;
 }
-
-KirinoDemux::StreamShape shape(const AVStream &s) {
-  const auto &p = *s.codecpar;
-  return {{{s.id, p.codec_id, p.format, p.width, p.height, p.sample_aspect_ratio.num,
-            p.sample_aspect_ratio.den, p.color_primaries, p.color_trc, p.color_space, p.color_range,
-            p.sample_rate, p.ch_layout.nb_channels, p.ch_layout.order,
-            p.ch_layout.order == AV_CHANNEL_ORDER_NATIVE ? int64_t(p.ch_layout.u.mask) : 0,
-            s.time_base.num, s.time_base.den}}};
-}
 } // namespace
+
+std::array<int64_t, 17> kirino::catalog::stream_shape(const AVStream &s) {
+  const auto &p = *s.codecpar;
+  return {{s.id, p.codec_id, p.format, p.width, p.height, p.sample_aspect_ratio.num,
+           p.sample_aspect_ratio.den, p.color_primaries, p.color_trc, p.color_space, p.color_range,
+           p.sample_rate, p.ch_layout.nb_channels, p.ch_layout.order,
+           p.ch_layout.order == AV_CHANNEL_ORDER_NATIVE ? int64_t(p.ch_layout.u.mask) : 0,
+           s.time_base.num, s.time_base.den}};
+}
 
 void kirino::catalog::enrich(KirinoMediaTrackView &t, const AVCodecParameters &p,
                              KirinoMetadataEvidence evidence) {
@@ -170,7 +170,7 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
                    media_shape_count == format->nb_streams &&
                    (catalog_position < 0 || uint64_t(catalog_position) < media_next_boundary);
   for (unsigned i = 0; unchanged && i < format->nb_streams; ++i)
-    unchanged = media_shapes[i] == shape(*format->streams[i]);
+    unchanged = media_shapes[i] == kirino::catalog::stream_shape(*format->streams[i]);
   if (unchanged) {
     kirino_media_catalog_retain(media_cache.get());
     return media_cache.get();
@@ -228,7 +228,7 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
   bool same_shape =
       same_program && media_shape_count == format->nb_streams && media_service == selected_service;
   for (unsigned i = 0; same_shape && i < format->nb_streams; ++i)
-    same_shape = media_shapes[i] == shape(*format->streams[i]);
+    same_shape = media_shapes[i] == kirino::catalog::stream_shape(*format->streams[i]);
   auto record = [&] {
     media_si_revision = programs->media_content_revision;
     media_acquisition = programs->summary.observation.acquisition_epoch;
@@ -240,7 +240,7 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
     media_program_count = program->nb_stream_indexes;
     std::copy_n(program->stream_index, media_program_count, media_program_indexes.begin());
     for (unsigned i = 0; i < format->nb_streams; ++i)
-      media_shapes[i] = shape(*format->streams[i]);
+      media_shapes[i] = kirino::catalog::stream_shape(*format->streams[i]);
   };
   if (same_shape && content == media_programs) {
     record();

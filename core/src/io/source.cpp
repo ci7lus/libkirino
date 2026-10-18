@@ -14,11 +14,12 @@ SourceIO::SourceIO(const KirinoSource &source)
 
 SourceIO::~SourceIO() = default;
 
-void SourceIO::attach(const KirinoSource &source, KirinoAnalysis *analysis, uint64_t first_offset) {
+void SourceIO::attach(const KirinoSource &source, KirinoAnalysis *analysis, uint64_t first_offset,
+                      bool shared_budget) {
   if (first_offset > uint64_t(INT64_MAX))
     throw kirino::api::Error{KIRINO_LIMIT};
   auto next_reader = std::make_unique<InputReader>(source);
-  auto next_observer = std::make_unique<TSObserver>(analysis, true);
+  auto next_observer = std::make_unique<TSObserver>(analysis, true, shared_budget);
   reader = std::move(next_reader);
   observer = std::move(next_observer);
   origin = cursor = first_offset;

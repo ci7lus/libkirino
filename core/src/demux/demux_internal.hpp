@@ -18,6 +18,14 @@ struct Content;
 struct Budget;
 } // namespace kirino::analysis
 
+namespace kirino::demux {
+struct HeaderInspection;
+
+struct HeaderInspectionDeleter {
+  void operator()(HeaderInspection *) const;
+};
+} // namespace kirino::demux
+
 struct KirinoPacket {
   std::atomic<unsigned> references{1};
   AVPacket *native = nullptr;
@@ -51,12 +59,7 @@ struct KirinoDemux {
   std::unique_ptr<KirinoPacket> pending;
   std::unique_ptr<KirinoMediaCatalog, decltype(&kirino_media_catalog_release)> media_cache{
       nullptr, kirino_media_catalog_release};
-
-  struct StreamShape {
-    std::array<int64_t, 17> fields{};
-    bool operator==(const StreamShape &) const = default;
-  };
-
+  using StreamShape = std::array<int64_t, 17>;
   std::array<StreamShape, 256> media_shapes;
   size_t media_shape_count = 0;
   uint64_t media_si_revision = 0, media_acquisition = 0, media_revision = 0;
@@ -68,6 +71,9 @@ struct KirinoDemux {
   std::optional<KirinoRecordingTimeInfo> probed_time;
   mutable std::optional<KirinoRecordingTimeInfo> time_cache;
   bool timing_inspection = false;
+  bool share_analysis_budget = false;
+  size_t header_initial_packets = 4096;
+  std::unique_ptr<kirino::demux::HeaderInspection, kirino::demux::HeaderInspectionDeleter> headers;
   void observe_timing(const AVPacket &);
   KirinoRecordingTimeInfo recording_time_info() const;
   int64_t catalog_position = -1;
@@ -84,6 +90,8 @@ struct KirinoDemux {
   bool catalog_changed(const KirinoCatalog &) const noexcept;
   KirinoMediaCatalog *media_catalog();
   KirinoStatus inspect_headers();
+  KirinoStatus inspect_header_packet();
+  KirinoStatus read_header_packet();
   KirinoStatus error(int) const noexcept;
 
 private:

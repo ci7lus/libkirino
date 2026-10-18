@@ -168,7 +168,8 @@ KirinoStatus KirinoDemux::initialize() {
       kirino::timing::clock_attempt(*analysis,
                                     [&](auto &clock) { clock.select(config.service_id); });
   }
-  io.attach(kirino_input_source(input.get()), analysis.get(), info.observed_begin);
+  io.attach(kirino_input_source(input.get()), analysis.get(), info.observed_begin,
+            share_analysis_budget);
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                            std::chrono::steady_clock::now() - started)
                            .count();

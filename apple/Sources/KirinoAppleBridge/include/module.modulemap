@@ -3,5 +3,6 @@ module KirinoAppleBridge {
     header "KirinoFrameBridge.h"
     header "KirinoMediaWorker.h"
     header "KirinoCaptions.h"
+    header "KirinoInformation.h"
     export *
 }

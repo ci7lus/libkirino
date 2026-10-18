@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+
+public struct AnalysisInformation: OptionSet, Sendable, Hashable {
+  public let rawValue: UInt32
+  public init(rawValue: UInt32) { self.rawValue = rawValue }
+  public static let input = Self(rawValue: UInt32(KIRINO_INFO_INPUT))
+  public static let pat = Self(rawValue: UInt32(KIRINO_INFO_PAT))
+  public static let pmt = Self(rawValue: UInt32(KIRINO_INFO_PMT))
+  public static let services = Self(rawValue: UInt32(KIRINO_INFO_SERVICES))
+  public static let events = Self(rawValue: UInt32(KIRINO_INFO_EVENTS))
+  public static let broadcastTime = Self(rawValue: UInt32(KIRINO_INFO_BROADCAST_TIME))
+  public static let clockMapping = Self(rawValue: UInt32(KIRINO_INFO_CLOCK_MAPPING))
+  public static let tracks = Self(rawValue: UInt32(KIRINO_INFO_TRACKS))
+  public static let codecHeaders = Self(rawValue: UInt32(KIRINO_INFO_CODEC_HEADERS))
+  public static let duration = Self(rawValue: UInt32(KIRINO_INFO_DURATION))
+  static let media: Self = [.tracks, .codecHeaders, .duration]
+}
+public struct AnalysisRequest: Sendable {
+  public let information: AnalysisInformation
+  public let serviceID: UInt16?
+  public let maxInputBytes, maxReads: UInt64
+  public let maxRetainedBytes, maxSnapshots: Int
+  public let deadline: Duration
+  public init(
+    information: AnalysisInformation, serviceID: UInt16? = nil,
+    maxInputBytes: UInt64 = 64 * 1024 * 1024, maxReads: UInt64 = 65536,
+    maxRetainedBytes: Int = 16 * 1024 * 1024, maxSnapshots: Int = 32,
+    deadline: Duration = .seconds(5)
+  ) {
+    self.information = information
+    self.serviceID = serviceID
+    self.maxInputBytes = maxInputBytes
+    self.maxReads = maxReads
+    self.maxRetainedBytes = maxRetainedBytes
+    self.maxSnapshots = maxSnapshots
+    self.deadline = deadline
+  }
+  func native(milliseconds: UInt32) -> KirinoAnalysisRequest {
+    var r = KirinoAnalysisRequest()
+    r.information = information.rawValue
+    r.service_id = serviceID ?? 0
+    r.max_input_bytes = maxInputBytes
+    r.max_reads = maxReads
+    r.max_retained_bytes = maxRetainedBytes
+    r.max_snapshots = maxSnapshots
+    r.max_milliseconds = milliseconds
+    return r
+  }
+}
+public enum AnalysisTermination: Sendable, Equatable {
+  case satisfied, eof, byteLimit, readLimit, retainedLimit, deadline, cancelled
+  case ioFailure, unsupported, invalidInput, noMemory, sourceChanged
+  init(_ value: KirinoAnalysisRunEnd) {
+    switch value {
+    case KIRINO_RUN_SATISFIED: self = .satisfied
+    case KIRINO_RUN_EOF: self = .eof
+    case KIRINO_RUN_BYTE_LIMIT: self = .byteLimit
+    case KIRINO_RUN_READ_LIMIT: self = .readLimit
+    case KIRINO_RUN_RETAIN_LIMIT: self = .retainedLimit
+    case KIRINO_RUN_DEADLINE: self = .deadline
+    case KIRINO_RUN_CANCELLED: self = .cancelled
+    case KIRINO_RUN_UNSUPPORTED: self = .unsupported
+    case KIRINO_RUN_INVALID_INPUT: self = .invalidInput
+    case KIRINO_RUN_NO_MEMORY: self = .noMemory
+    case KIRINO_RUN_SOURCE_CHANGED: self = .sourceChanged
+    default: self = .ioFailure
+    }
+  }
+}
+public enum AnalysisFailure: Error, Sendable, Equatable {
+  case invalidRequest
+  case nativeStatus(Int32)
+}
+public struct InputFormatInformation: Sendable, Equatable {
+  public enum Outer: UInt32, Sendable { case unknown, ts188, ts192, ts204, tlv }
+  public enum Inner: UInt32, Sendable { case unknown, ts, mmt }
+  public enum State: UInt32, Sendable { case unobserved, insufficient, identified, unrecognized }
+  public enum End: UInt32, Sendable {
+    case none, eof, byteLimit, readLimit, deadline, cancelled, ioFailure
+  }
+  public let sourceID: PlaybackSourceID
+  public let outer: Outer
+  public let inner: Inner
+  public let state: State
+  public let classificationEnd: End
+  public let candidateMask: UInt32
+  public let innerReasons, identificationProfiles: UInt32
+  public let hintMismatch: Bool
+  public let observedBegin, observedEnd, observedBytes: UInt64
+  init(_ v: KirinoInputInfo) {
+    sourceID = PlaybackSourceID(value: v.source.value)
+    outer = Outer(rawValue: v.outer.rawValue) ?? .unknown
+    inner = Inner(rawValue: v.inner.rawValue) ?? .unknown
+    state = State(rawValue: v.state.rawValue) ?? .unrecognized
+    classificationEnd = End(rawValue: v.end_reason.rawValue) ?? .ioFailure
+    candidateMask = v.candidate_mask
+    innerReasons = v.inner_reason
+    identificationProfiles = v.identification_profiles
+    hintMismatch = v.hint_mismatch
+    observedBegin = v.observed_begin
+    observedEnd = v.observed_end
+    observedBytes = v.observed_bytes
+  }
+}
+public final class AnalysisResult: @unchecked Sendable {
+  let handle: OpaquePointer?
+  public let termination: AnalysisTermination
+  public let requested, available, unsupported, omitted: AnalysisInformation
+  public let format: InputFormatInformation
+  public let observation: AcquisitionIdentity?
+  public let recordingTime: RecordingTimeInformation?
+  public let inputBytes, readCount: UInt64
+  public let retainedBytes: Int
+  public let elapsed: Duration
+  public let serviceCount, eventCount, trackCount: Int
+  init(
+    adopting handle: OpaquePointer?, request: AnalysisInformation,
+    termination: AnalysisTermination? = nil, elapsed: Duration
+  ) {
+    self.handle = handle
+    let view = handle.flatMap { kirino_analysis_result_view($0)?.pointee }
+    let state = view?.state ?? KirinoAnalysisRunState()
+    self.termination = termination ?? AnalysisTermination(state.end)
+    requested = request
+    available = AnalysisInformation(rawValue: state.satisfied)
+    unsupported = AnalysisInformation(rawValue: state.unsupported)
+    omitted = AnalysisInformation(rawValue: view?.omitted ?? 0)
+    format = InputFormatInformation(state.format)
+    observation =
+      state.acquisition.observation.acquisition_epoch == 0
+      ? nil : AcquisitionIdentity(state.acquisition.observation)
+    recordingTime =
+      request.contains(.duration) && state.media_backend_started
+      ? RecordingTimeInformation(state.recording_time) : nil
+    inputBytes = state.source_bytes
+    readCount = state.source_reads
+    retainedBytes = state.retained_bytes
+    self.elapsed = elapsed
+    let si = view?.si.flatMap { kirino_si_snapshot_view($0)?.pointee }
+    serviceCount = si?.service_count ?? 0
+    eventCount = si?.event_count ?? 0
+    trackCount = view?.media.flatMap { kirino_media_catalog_view($0)?.pointee.track_count } ?? 0
+  }
+  deinit { if let handle { kirino_analysis_result_release(handle) } }
+}
+public enum AnalysisRunner {
+  public static func run(source: PlaybackSource, request: AnalysisRequest) async throws
+    -> AnalysisResult
+  {
+    let started = ContinuousClock.now
+    let driver: any InputDriver
+    switch source {
+    case .file(let url): driver = FileInput(url: url)
+    case .http(let r): driver = HTTPInput(request: r)
+    }
+    return try await run(driver: driver, request: request, started: started)
+  }
+  static func run(
+    driver: any InputDriver, request: AnalysisRequest,
+    started: ContinuousClock.Instant = .now
+  ) async throws -> AnalysisResult {
+    guard !request.information.isEmpty, request.information.rawValue & ~UInt32(1023) == 0,
+      request.maxRetainedBytes >= 0, request.maxSnapshots >= 0, request.deadline > .zero,
+      request.deadline <= .milliseconds(Int64(UInt32.max))
+    else {
+      throw AnalysisFailure.invalidRequest
+    }
+    let operation = AnalysisOperation(driver: driver)
+    let deadline = started + request.deadline
+    let timer = Task {
+      do {
+        try await Task.sleep(until: deadline, clock: .continuous)
+        operation.cancel(.deadline)
+      } catch {}
+    }
+    defer { timer.cancel() }
+    return try await withTaskCancellationHandler {
+      if Task.isCancelled { operation.cancel(.cancelled) }
+      return try await operation.run(request, started: started, deadline: deadline)
+    } onCancel: {
+      operation.cancel(.cancelled)
+    }
+  }
+}
+private final class AnalysisOperation: @unchecked Sendable {
+  private enum Stage {
+    case opening(Task<InputCapabilities, Error>?)
+    case native(OpaquePointer)
+    case finished
+  }
+  private let lock = NSLock()
+  private let queue = DispatchQueue(label: "org.libkirino.analysis-runner")
+  private let driver: any InputDriver
+  private var stage = Stage.opening(nil)
+  private var interrupted: AnalysisTermination?
+  init(driver: any InputDriver) { self.driver = driver }
+  private var reason: AnalysisTermination? { lock.withLock { interrupted } }
+  func cancel(_ reason: AnalysisTermination) {
+    let active = lock.withLock { () -> Bool in
+      if case .finished = stage { return false }
+      guard interrupted == nil else { return false }
+      interrupted = reason
+      switch stage {
+      case .opening(let task): task?.cancel()
+      case .native(let run): kirino_analysis_run_cancel(run)
+      case .finished: break
+      }
+      return true
+    }
+    if active { driver.cancel() }
+  }
+  private func finish() -> AnalysisTermination? {
+    lock.withLock {
+      stage = .finished
+      return interrupted
+    }
+  }
+  func run(
+    _ request: AnalysisRequest, started: ContinuousClock.Instant,
+    deadline: ContinuousClock.Instant
+  ) async throws -> AnalysisResult {
+    defer { driver.cancel() }
+    let opening = Task { [driver] in try await driver.open() }
+    lock.withLock {
+      stage = .opening(opening)
+      if interrupted != nil { opening.cancel() }
+    }
+    do { _ = try await opening.value } catch {
+      let cause =
+        finish()
+        ?? ((error as? InputFailure) == .sourceChanged
+          ? .sourceChanged : error is CancellationError ? .cancelled : .ioFailure)
+      return AnalysisResult(
+        adopting: nil, request: request.information, termination: cause,
+        elapsed: started.duration(to: .now))
+    }
+    return try await withCheckedThrowingContinuation {
+      (done: CheckedContinuation<AnalysisResult, Error>) in
+      queue.async { [self] in
+        do {
+          if ContinuousClock.now >= deadline { cancel(.deadline) }
+          if let reason {
+            _ = finish()
+            done.resume(
+              returning: AnalysisResult(
+                adopting: nil, request: request.information, termination: reason,
+                elapsed: started.duration(to: .now)))
+            return
+          }
+          let remaining = ContinuousClock.now.duration(to: deadline).components
+          let milliseconds: Int64
+          if remaining.seconds >= Int64(UInt32.max) / 1000 {
+            milliseconds = Int64(UInt32.max)
+          } else {
+            milliseconds =
+              remaining.seconds * 1000 + remaining.attoseconds / 1_000_000_000_000_000
+          }
+          guard milliseconds > 0 else {
+            cancel(.deadline)
+            let cause = finish()
+            done.resume(
+              returning: AnalysisResult(
+                adopting: nil, request: request.information,
+                termination: cause ?? .deadline, elapsed: started.duration(to: .now)
+              ))
+            return
+          }
+          let native = try NativeInput(driver)
+          var source = native.source
+          var r = request.native(milliseconds: UInt32(milliseconds))
+          var raw: OpaquePointer?
+          let status =
+            request.information.intersection(.media).isEmpty
+            ? kirino_analysis_run_create(&source, &r, &raw)
+            : kirino_media_analysis_run_create(&source, &r, &raw)
+          guard status == KIRINO_OK, let run = raw else {
+            throw AnalysisFailure.nativeStatus(Int32(status.rawValue))
+          }
+          defer {
+            _ = finish()
+            kirino_analysis_run_destroy(run)
+            withExtendedLifetime(native) {}
+          }
+          lock.withLock {
+            stage = .native(run)
+            if interrupted != nil { kirino_analysis_run_cancel(run) }
+          }
+          while true {
+            let status = kirino_analysis_run_step(run)
+            guard status == KIRINO_OK else {
+              throw AnalysisFailure.nativeStatus(Int32(status.rawValue))
+            }
+            var state = KirinoAnalysisRunState()
+            guard kirino_analysis_run_query(run, &state) == KIRINO_OK else {
+              throw AnalysisFailure.nativeStatus(Int32(KIRINO_INVALID_DATA.rawValue))
+            }
+            if state.end != KIRINO_RUN_ACTIVE { break }
+          }
+          let cause = finish()
+          var result: OpaquePointer?
+          let statusResult = kirino_analysis_run_result(run, &result)
+          guard statusResult == KIRINO_OK, let result else {
+            throw AnalysisFailure.nativeStatus(Int32(statusResult.rawValue))
+          }
+          done.resume(
+            returning: AnalysisResult(
+              adopting: result, request: request.information, termination: cause,
+              elapsed: started.duration(to: .now)))
+        } catch {
+          _ = finish()
+          done.resume(throwing: error)
+        }
+      }
+    }
+  }
+}

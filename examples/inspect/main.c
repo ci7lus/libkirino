@@ -1,15 +1,17 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
-#include <kirino/analysis.h>
-#include <kirino/caption.h>
-#include <kirino/decode.h>
-#include <kirino/demux.h>
+#include <kirino/analysis_runner.h>
+#include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 static volatile sig_atomic_t interrupted;
 
 static void cancel(int signo) { interrupted = signo; }
@@ -28,23 +30,17 @@ static const char *state(KirinoSIState s) {
   return "invalid";
 }
 
-static int ready(const KirinoAcquisitionSummary *v) {
-  return v->pat.state == KIRINO_ACQUISITION_AVAILABLE &&
-         v->pmt.state == KIRINO_ACQUISITION_AVAILABLE &&
-         v->services.state == KIRINO_ACQUISITION_AVAILABLE &&
-         (v->events.state == KIRINO_ACQUISITION_AVAILABLE ||
-          v->events.state == KIRINO_ACQUISITION_ABSENT) &&
-         v->clock.state == KIRINO_ACQUISITION_AVAILABLE;
-}
-
-static void summary(FILE *f, const char *reason, const KirinoSISnapshotView *v) {
+static void summary(FILE *f, const char *reason, const KirinoSISnapshotView *v,
+                    const KirinoInputInfo *format) {
   fprintf(f,
           "{\"reason\":\"%s\",\"pat\":\"%s\",\"pmt\":\"%s\",\"sdt\":\"%s\","
           "\"eit\":\"%s\",\"time\":\"%s\",\"services\":%zu,\"events\":%zu,"
-          "\"input_bytes\":%" PRIu64 "}\n",
+          "\"input_bytes\":%" PRIu64
+          ",\"outer\":%u,\"inner\":%u,\"format_state\":%u,\"inner_reason\":%u}\n",
           reason, state(v->pat_state), state(v->pmt_state), state(v->sdt_state),
           state(v->eit_state), state(v->time_state), v->service_count, v->event_count,
-          v->input_bytes);
+          v->input_bytes, (unsigned)format->outer, (unsigned)format->inner, (unsigned)format->state,
+          format->inner_reason);
 }
 
 static void string(FILE *f, const char *p, size_t n) {
@@ -98,6 +94,52 @@ static void details(FILE *f, const char *reason, const KirinoSISnapshotView *v) 
   fputs("]}\n", f);
 }
 
+typedef struct {
+  int fd;
+  bool finite;
+  uint64_t length, position;
+  _Atomic bool cancelled;
+  _Atomic unsigned references;
+} InputFile;
+
+static KirinoSourceInfo file_info(void *p) {
+  InputFile *s = p;
+  return (KirinoSourceInfo){s->finite, false, s->finite, s->length};
+}
+
+static KirinoReadResult file_read(void *p, uint8_t *out, size_t capacity) {
+  InputFile *s = p;
+  for (;;) {
+    if (interrupted || atomic_load(&s->cancelled))
+      return (KirinoReadResult){KIRINO_CANCELLED, 0, s->position};
+    struct pollfd ready = {s->fd, POLLIN, 0};
+    int rc = poll(&ready, 1, 20);
+    if (rc < 0) {
+      if (errno == EINTR)
+        continue;
+      return (KirinoReadResult){KIRINO_IO_ERROR, 0, s->position};
+    }
+    if (!rc)
+      continue;
+    ssize_t n = read(s->fd, out, capacity);
+    if (n > 0) {
+      uint64_t pos = s->position;
+      s->position += (size_t)n;
+      return (KirinoReadResult){KIRINO_OK, (size_t)n, pos};
+    }
+    if (!n)
+      return (KirinoReadResult){s->finite ? KIRINO_END : KIRINO_IO_ERROR, 0, s->position};
+    if (errno != EAGAIN && errno != EINTR)
+      return (KirinoReadResult){KIRINO_IO_ERROR, 0, s->position};
+  }
+}
+
+static void file_cancel(void *p) { atomic_store(&((InputFile *)p)->cancelled, true); }
+
+static void file_retain(void *p) { atomic_fetch_add(&((InputFile *)p)->references, 1); }
+
+static void file_release(void *p) { atomic_fetch_sub(&((InputFile *)p)->references, 1); }
+
 int main(int argc, char **argv) {
   const char *input = NULL, *output = NULL, *max = NULL;
   for (int i = 1; i < argc; ++i) {
@@ -133,81 +175,82 @@ int main(int argc, char **argv) {
     fputs("signal setup failed\n", stderr);
     return 2;
   }
-  KirinoAnalysisConfig config = {0};
-  config.max_input_bytes = cap;
-  KirinoAnalysis *analysis = NULL;
-  KirinoSISnapshot *snapshot = NULL;
-  if (kirino_analysis_create(&config, &analysis) != KIRINO_OK) {
-    fputs("analysis creation failed\n", stderr);
-    return 2;
-  }
-  FILE *file = fopen(input, "rb");
-  if (!file) {
-    kirino_analysis_destroy(analysis);
+  InputFile file = {.fd = open(input, O_RDONLY | O_NONBLOCK | O_CLOEXEC)};
+  struct stat attributes;
+  if (file.fd < 0 || fstat(file.fd, &attributes)) {
+    if (file.fd >= 0)
+      close(file.fd);
     fputs("input open failed\n", stderr);
     return 2;
   }
-  uint64_t total = 0;
-  const char *reason = "eof";
-  int result = 0;
-  for (;;) {
-    if (interrupted) {
-      reason = "cancelled";
-      result = 128 + interrupted;
-      break;
-    }
-    if (total == cap) {
-      reason = "limit";
-      result = 3;
-      break;
-    }
-    unsigned char buffer[188];
-    size_t want = cap - total < sizeof(buffer) ? (size_t)(cap - total) : sizeof(buffer);
-    errno = 0;
-    size_t count = fread(buffer, 1, want, file);
-    if (count) {
-      KirinoStatus status = kirino_analysis_feed(analysis, buffer, count, total);
-      total += count;
-      if (status != KIRINO_OK) {
-        reason = status == KIRINO_LIMIT ? "limit" : "error";
-        result = status == KIRINO_LIMIT ? 3 : 2;
-        break;
-      }
-      KirinoAcquisitionSummary acquisition;
-      if (kirino_analysis_query(analysis, &acquisition) != KIRINO_OK) {
-        reason = "error";
-        result = 2;
-        break;
-      }
-      if (ready(&acquisition)) {
-        reason = "ready";
-        break;
-      }
-    }
-    if (interrupted) {
-      reason = "cancelled";
-      result = 128 + interrupted;
-      break;
-    }
-    if (count < want) {
-      if (ferror(file)) {
-        reason = "error";
-        result = 2;
-      }
-      break;
-    }
-  }
-  fclose(file);
-  kirino_analysis_finish(analysis);
-  kirino_si_snapshot_release(snapshot);
-  snapshot = NULL;
-  KirinoStatus status = kirino_analysis_snapshot(analysis, 0, &snapshot);
-  kirino_analysis_destroy(analysis);
+  file.finite = S_ISREG(attributes.st_mode) && attributes.st_size >= 0;
+  file.length = file.finite ? (uint64_t)attributes.st_size : 0;
+  KirinoSource source = {&file, file_info, file_read, NULL, file_cancel, file_retain, file_release};
+  KirinoAnalysisRequest request = {0};
+  request.information = KIRINO_INFO_PAT | KIRINO_INFO_PMT | KIRINO_INFO_SERVICES |
+                        KIRINO_INFO_EVENTS | KIRINO_INFO_BROADCAST_TIME;
+  request.max_input_bytes = cap;
+  KirinoAnalysisRun *run = NULL;
+  KirinoAnalysisResult *snapshot = NULL;
+  KirinoStatus status = kirino_analysis_run_create(&source, &request, &run);
   if (status != KIRINO_OK) {
+    close(file.fd);
+    fputs("analysis creation failed\n", stderr);
+    return 2;
+  }
+  KirinoAnalysisRunState acquisition = {0};
+  do {
+    if (interrupted)
+      kirino_analysis_run_cancel(run);
+    status = kirino_analysis_run_step(run);
+    if (status != KIRINO_OK)
+      break;
+    status = kirino_analysis_run_query(run, &acquisition);
+  } while (status == KIRINO_OK && acquisition.end == KIRINO_RUN_ACTIVE);
+  if (status == KIRINO_OK)
+    status = kirino_analysis_run_result(run, &snapshot);
+  kirino_analysis_run_destroy(run);
+  close(file.fd);
+  if (status != KIRINO_OK || !snapshot) {
     fputs("snapshot failed\n", stderr);
     return 2;
   }
-  const KirinoSISnapshotView *view = kirino_si_snapshot_view(snapshot);
+  const KirinoAnalysisResultView *result_view = kirino_analysis_result_view(snapshot);
+  const KirinoSISnapshotView *view = kirino_si_snapshot_view(result_view->si);
+  if (!view) {
+    kirino_analysis_result_release(snapshot);
+    fputs("snapshot storage limit\n", stderr);
+    return 3;
+  }
+  const char *reason = "error";
+  int result = 2;
+  switch (acquisition.end) {
+  case KIRINO_RUN_SATISFIED:
+    reason = "ready";
+    result = 0;
+    break;
+  case KIRINO_RUN_EOF:
+    reason = "eof";
+    result = 0;
+    break;
+  case KIRINO_RUN_BYTE_LIMIT:
+  case KIRINO_RUN_READ_LIMIT:
+  case KIRINO_RUN_RETAIN_LIMIT:
+  case KIRINO_RUN_DEADLINE:
+    reason = "limit";
+    result = 3;
+    break;
+  case KIRINO_RUN_CANCELLED:
+    reason = "cancelled";
+    result = interrupted ? 128 + interrupted : 130;
+    break;
+  case KIRINO_RUN_UNSUPPORTED:
+    reason = "unsupported";
+    result = 4;
+    break;
+  default:
+    break;
+  }
   if (output) {
     FILE *out = fopen(output, "wx");
     if (!out) {
@@ -226,9 +269,9 @@ int main(int argc, char **argv) {
       }
     }
   }
-  summary(stdout, reason, view);
+  summary(stdout, reason, view, &result_view->state.format);
   if (ferror(stdout))
     result = 2;
-  kirino_si_snapshot_release(snapshot);
+  kirino_analysis_result_release(snapshot);
   return result;
 }

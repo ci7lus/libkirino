@@ -10,7 +10,7 @@ namespace kirino {
 // operation, define acquisition boundaries.
 class TSObserver {
 public:
-  explicit TSObserver(KirinoAnalysis *, bool playback = false);
+  explicit TSObserver(KirinoAnalysis *, bool playback = false, bool shared_budget = false);
 
   KirinoAnalysis *programs() const noexcept { return critical.get(); }
 

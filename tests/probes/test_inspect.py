@@ -33,7 +33,7 @@ def fixture():
     sdt = section(0x42, 42, bytes.fromhex('0007ff0064ff8008') + bytes([0x48, 6, 1, 0, 3, 0x0e, 0x41, 0x42]))
     def eit(number):
         return section(0x4e, 100, bytes.fromhex('002a0007014e') + struct.pack('>H', 1000+number) + bytes.fromhex('9e8b09000000300080094d07') + b'jpn' + bytes([2, 0x0e, 0x50+number, 0]), number, 1)
-    return b''.join([packet(0, pat), packet(0x100, pmt), packet(0x11, sdt), packet(0x12, eit(0)), packet(0x12, eit(1), 1), packet(0x14, bytes.fromhex('7070059e8b090000'))])
+    return b''.join([packet(0, pat), packet(0x100, pmt), packet(0x11, sdt), packet(0x1fff,b''), packet(0x1fff,b''), packet(0x12, eit(0)), packet(0x12, eit(1), 1), packet(0x14, bytes.fromhex('7070059e8b090000'))])
 
 
 def main():
@@ -69,7 +69,7 @@ def main():
         assert absent.returncode == 0 and json.loads(absent.stdout)['reason'] == 'ready', absent.stdout
         assert json.loads(absent.stdout)['events'] == 0
         source.write_bytes(fixture())
-        partial = run(188*3)
+        partial = run(188*5)
         assert partial.returncode == 3, partial.stdout+partial.stderr
         bounded = json.loads(partial.stdout)
         assert bounded['reason'] == 'limit' and bounded['services'] == 1 and bounded['eit'] == 'missing', bounded
@@ -86,6 +86,11 @@ def main():
         source.write_bytes(packet(0, section(0,42,bytes.fromhex('0064e100')))*3)
         eof = run(100000)
         assert eof.returncode == 0 and json.loads(eof.stdout)['reason'] == 'eof'
+        source.write_bytes(bytes.fromhex('7ffe00030102037fff0002ffff7fff0002ffff'))
+        unsupported = run(100000)
+        assert unsupported.returncode == 4, unsupported.stdout+unsupported.stderr
+        classified = json.loads(unsupported.stdout)
+        assert classified['reason'] == 'unsupported' and classified['outer'] == 4, classified
         missing = run(1000, input=root/'absent.ts')
         assert missing.returncode == 2 and str(root) not in missing.stderr+missing.stdout
         fifo = root/'stream.ts'

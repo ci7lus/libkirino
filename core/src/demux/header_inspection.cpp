@@ -58,69 +58,110 @@ void aac_header(AVCodecParameters &p, const AVPacket &packet) {
 }
 } // namespace
 
+namespace kirino::demux {
+struct HeaderInspection {
+  std::map<int, std::unique_ptr<Parser>> parsers;
+  std::set<int> observed;
+  std::unique_ptr<AVPacket, void (*)(AVPacket *)> packet{av_packet_alloc(),
+                                                         [](AVPacket *p) { av_packet_free(&p); }};
+  bool ended = false;
+
+  HeaderInspection() {
+    if (!packet)
+      throw std::bad_alloc{};
+  }
+};
+
+void HeaderInspectionDeleter::operator()(HeaderInspection *p) const { delete p; }
+} // namespace kirino::demux
+
+KirinoStatus KirinoDemux::read_header_packet() {
+  if (!headers)
+    headers.reset(new kirino::demux::HeaderInspection);
+  auto &h = *headers;
+  if (h.ended)
+    return KIRINO_END;
+  auto *packet = h.packet.get();
+  av_packet_unref(packet);
+  int rc = av_read_frame(format, packet);
+  if (io.interrupted())
+    return io.status();
+  if (rc == AVERROR_EOF) {
+    timing.media_ended = true;
+    h.ended = true;
+    return KIRINO_END;
+  }
+  if (rc < 0)
+    return error(rc);
+  observe_timing(*packet);
+  auto *stream = format->streams[packet->stream_index];
+  auto &p = *stream->codecpar;
+  if (h.observed.insert(packet->stream_index).second)
+    clear_metadata(p);
+  if (p.codec_id == AV_CODEC_ID_AAC)
+    aac_header(p, *packet);
+  if ((p.codec_id == AV_CODEC_ID_H264 || p.codec_id == AV_CODEC_ID_MPEG2VIDEO) &&
+      packet->size <= 1024 * 1024) {
+    auto found = h.parsers.find(packet->stream_index);
+    if (found == h.parsers.end()) {
+      if (h.parsers.size() >= 256)
+        return KIRINO_LIMIT;
+      found = h.parsers.emplace(packet->stream_index, std::make_unique<Parser>(p)).first;
+    }
+    auto &parser = *found->second;
+    if (parser.parser) {
+      int remaining = packet->size;
+      const uint8_t *cursor = packet->data;
+      while (remaining > 0) {
+        uint8_t *out = nullptr;
+        int size = 0;
+        int used = av_parser_parse2(parser.parser, parser.context, &out, &size, cursor, remaining,
+                                    packet->pts, packet->dts, packet->pos);
+        if (used < 0 || used > remaining)
+          return KIRINO_INVALID_DATA;
+        if (parser.parser->width > 0 && parser.parser->height > 0) {
+          parser.context->width = parser.parser->width;
+          parser.context->height = parser.parser->height;
+          avcodec_parameters_from_context(&p, parser.context);
+        }
+        if (!used)
+          break;
+        cursor += used;
+        remaining -= used;
+      }
+    }
+  }
+  av_packet_unref(packet);
+  return KIRINO_OK;
+}
+
+KirinoStatus KirinoDemux::inspect_header_packet() {
+  io.begin(config.max_recovery_bytes, config.max_recovery_milliseconds);
+
+  struct End {
+    kirino::SourceIO &io;
+
+    ~End() { io.end(); }
+  } end{io};
+
+  return read_header_packet();
+}
+
 KirinoStatus KirinoDemux::inspect_headers() {
   const auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(config.max_prepare_milliseconds / 2);
-  std::map<int, std::unique_ptr<Parser>> parsers;
-  std::set<int> observed;
-  std::unique_ptr<AVPacket, void (*)(AVPacket *)> packet(av_packet_alloc(),
-                                                         [](AVPacket *p) { av_packet_free(&p); });
-  if (!packet)
-    return KIRINO_NO_MEMORY;
-  for (size_t count = 0; count < 4096 && std::chrono::steady_clock::now() < deadline; ++count) {
+  for (size_t count = 0;
+       count < header_initial_packets && std::chrono::steady_clock::now() < deadline; ++count) {
     if (uint64_t(std::max<int64_t>(0, avio->bytes_read)) + 32768 >= config.max_prepare_bytes)
       break;
-    int rc = av_read_frame(format, packet.get());
-    if (io.interrupted())
-      return io.status();
-    if (rc == AVERROR_EOF) {
-      timing.media_ended = true;
+    auto status = read_header_packet();
+    if (status == KIRINO_END)
       break;
-    }
-    if (rc < 0)
-      return error(rc);
-    observe_timing(*packet);
-    auto *stream = format->streams[packet->stream_index];
-    auto &p = *stream->codecpar;
-    if (observed.insert(packet->stream_index).second)
-      clear_metadata(p);
-    if (p.codec_id == AV_CODEC_ID_AAC)
-      aac_header(p, *packet);
-    if ((p.codec_id == AV_CODEC_ID_H264 || p.codec_id == AV_CODEC_ID_MPEG2VIDEO) &&
-        packet->size <= 1024 * 1024) {
-      auto found = parsers.find(packet->stream_index);
-      if (found == parsers.end()) {
-        if (parsers.size() >= 256)
-          return KIRINO_LIMIT;
-        found = parsers.emplace(packet->stream_index, std::make_unique<Parser>(p)).first;
-      }
-      auto &parser = *found->second;
-      if (parser.parser) {
-        int remaining = packet->size;
-        const uint8_t *cursor = packet->data;
-        while (remaining > 0) {
-          uint8_t *out = nullptr;
-          int size = 0;
-          int used = av_parser_parse2(parser.parser, parser.context, &out, &size, cursor, remaining,
-                                      packet->pts, packet->dts, packet->pos);
-          if (used < 0 || used > remaining)
-            return KIRINO_INVALID_DATA;
-          if (parser.parser->width > 0 && parser.parser->height > 0) {
-            parser.context->width = parser.parser->width;
-            parser.context->height = parser.parser->height;
-            avcodec_parameters_from_context(&p, parser.context);
-          }
-          if (!used)
-            break;
-          cursor += used;
-          remaining -= used;
-        }
-      }
-    }
-    av_packet_unref(packet.get());
+    if (status != KIRINO_OK)
+      return status;
   }
   for (unsigned i = 0; i < format->nb_streams; ++i)
-    if (!observed.contains(int(i)))
+    if (!headers || !headers->observed.contains(int(i)))
       clear_metadata(*format->streams[i]->codecpar);
   catalog_position = io.physical_position(avio_tell(avio));
   for (unsigned i = 0; i < format->nb_programs; ++i) {

@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+import XCTest
+
+@testable import KirinoPlayer
+
+final class AnalysisRunnerTests: XCTestCase, @unchecked Sendable {
+  private let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+  func testIndependentFileHeaderAndDurationRequests() async throws {
+    let headers = try await AnalysisRunner.run(
+      source: .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")),
+      request: AnalysisRequest(information: [.tracks, .codecHeaders]))
+    inputAssertEqual(headers.termination, .satisfied)
+    inputAssertEqual(headers.format.outer, .ts188)
+    inputAssertEqual(headers.trackCount, 2)
+    XCTAssertNotNil(headers.observation)
+    let duration = try await AnalysisRunner.run(
+      source: .file(root.appendingPathComponent(".local/acceptance/steady.ts")),
+      request: AnalysisRequest(information: [.duration]))
+    inputAssertEqual(duration.termination, .satisfied)
+    inputAssertEqual(duration.recordingTime?.confidence, .confirmed)
+    XCTAssertNotNil(duration.recordingTime?.duration)
+  }
+  func testHTTPHeaderDeadlineAndMissingFileReturnReasonedResults() async throws {
+    let began = ContinuousClock.now
+    let request = HTTPRequest(
+      url: URL(string: "http://127.0.0.1:1/analysis")!, kind: .live,
+      headers: {
+        try await Task.sleep(for: .seconds(3))
+        return [:]
+      })
+    let result = try await AnalysisRunner.run(
+      source: .http(request),
+      request: .init(information: [.services], deadline: .milliseconds(40)))
+    inputAssertEqual(result.termination, .deadline)
+    XCTAssertLessThan(began.duration(to: .now), .seconds(1))
+    let missing = try await AnalysisRunner.run(
+      source: .file(root.appendingPathComponent(".local/no-analysis-source.ts")),
+      request: .init(information: [.events]))
+    inputAssertEqual(missing.termination, .ioFailure)
+    inputAssertEqual(missing.eventCount, 0)
+  }
+  private final class SlowOpen: InputDriver, @unchecked Sendable {
+    let lock = NSLock()
+    var cancelled = false
+    var capabilities: InputCapabilities { .init(finite: false, seekable: false, length: nil) }
+    func open() async throws -> InputCapabilities {
+      try await Task.sleep(for: .seconds(3))
+      return capabilities
+    }
+    func read(_ maximum: Int) -> InputRead { .failure(.ioError) }
+    func seek(_ offset: Int64, whence: KirinoSeekWhence) -> KirinoSeekResult {
+      .init(status: KIRINO_UNSUPPORTED, actual_offset: -1)
+    }
+    func cancel() { lock.withLock { cancelled = true } }
+  }
+  func testDeadlineIncludesOpenAndJoinsIt() async throws {
+    let driver = SlowOpen()
+    let started = ContinuousClock.now
+    let result = try await AnalysisRunner.run(
+      driver: driver, request: .init(information: [.services], deadline: .milliseconds(25)))
+    inputAssertEqual(result.termination, .deadline)
+    inputAssertEqual(result.format.state, .unobserved)
+    XCTAssertLessThan(started.duration(to: .now), .seconds(1))
+    XCTAssertTrue(driver.lock.withLock { driver.cancelled })
+  }
+  private final class StreamingInput: InputDriver, @unchecked Sendable {
+    let buffer = InputBuffer(capacity: 16384)
+    var capabilities: InputCapabilities { .init(finite: false, seekable: false, length: nil) }
+    func open() async throws -> InputCapabilities { capabilities }
+    func read(_ maximum: Int) -> InputRead { buffer.read(maximum) }
+    func seek(_ offset: Int64, whence: KirinoSeekWhence) -> KirinoSeekResult {
+      .init(status: KIRINO_UNSUPPORTED, actual_offset: -1)
+    }
+    func cancel() { buffer.cancel() }
+  }
+  func testBlockedNativeDeadlineReturnsOwnedPartialResultAfterJoin() async throws {
+    let driver = StreamingInput()
+    let prefix = try Data(
+      contentsOf: root.appendingPathComponent(".local/acceptance/steady.ts")
+    ).prefix(8192)
+    let appended = await driver.buffer.append(Data(prefix))
+    XCTAssertTrue(appended)
+    let result = try await AnalysisRunner.run(
+      driver: driver, request: .init(information: [.events], deadline: .milliseconds(100)))
+    inputAssertEqual(result.termination, .deadline)
+    XCTAssertGreaterThan(result.serviceCount, 0)
+    inputAssertEqual(driver.buffer.waitingReaders, 0)
+    inputAssertEqual(result.format.outer, .ts188)
+  }
+  func testCancelUnblocksNativeReadBeforeReturningPartialResult() async throws {
+    let driver = StreamingInput()
+    let prefix = try Data(
+      contentsOf: root.appendingPathComponent(".local/acceptance/steady.ts")
+    ).prefix(8192)
+    let appended = await driver.buffer.append(Data(prefix))
+    XCTAssertTrue(appended)
+    let task = Task {
+      try await AnalysisRunner.run(driver: driver, request: .init(information: [.events]))
+    }
+    for _ in 0..<1000 where driver.buffer.waitingReaders == 0 {
+      try await Task.sleep(for: .milliseconds(1))
+    }
+    XCTAssertGreaterThan(driver.buffer.waitingReaders, 0)
+    task.cancel()
+    let result = try await task.value
+    inputAssertEqual(result.termination, .cancelled)
+    inputAssertEqual(driver.buffer.waitingReaders, 0)
+    XCTAssertGreaterThan(result.serviceCount, 0)
+  }
+}

@@ -48,6 +48,7 @@ struct OutputHistory: Sendable {
     samples.append(sample)
     peakBytes = max(peakBytes, bytes)
   }
+  mutating func removeVideo() { samples.removeAll { $0.kind == .video } }
   mutating func removeAudio() { samples.removeAll { $0.kind == .audio } }
   mutating func clear() {
     samples.removeAll()

@@ -54,6 +54,18 @@ def generate():
         raise RuntimeError('UNPERFORMED: ffmpeg fixture encoder missing')
     OUTPUT.mkdir(parents=True, exist_ok=True)
     manifest = json.loads((ROOT / 'tests/integration/acceptance_manifest.json').read_text())
+    subprocess.run([tool, '-v', 'error', '-nostdin', '-y',
+        '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=60000/1001',
+        '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=60000/1001',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+        '-t', '3', '-map', '0:v', '-map', '1:v', '-map', '2:a',
+        '-filter:v:0', 'tinterlace=mode=interleave_top',
+        '-filter:v:1', 'tinterlace=mode=interleave_top', '-c:v', 'mpeg2video',
+        '-q:v', '5', '-g', '12', '-flags', '+ilme+ildct', '-field_order', 'tt',
+        '-c:a', 'aac', '-ac', '2', '-mpegts_service_id', '1',
+        '-streamid', '0:256', '-streamid', '1:258', '-streamid', '2:257',
+        '-muxdelay', '0', '-f', 'mpegts', str(OUTPUT / 'two-video.ts')],
+        check=True, timeout=45)
     steady = encode(tool, 'steady', seconds=4)
     first = encode(tool, 'first')
     joins = {
@@ -68,6 +80,33 @@ def generate():
     spec = importlib.util.spec_from_file_location('apple_fixtures', ROOT / 'tests/probes/generate_apple_fixtures.py')
     captions = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(captions)
+    def with_tags(data):
+        result = bytearray()
+        for packet in packets(data):
+            if pid(packet) == 0x1000 and packet[1] & 0x40:
+                start = payload_start(packet)
+                start += packet[start] + 1
+                length = ((packet[start + 1] & 15) << 8) | packet[start + 2]
+                section = packet[start:start + 3 + length - 4]
+                pos = 12 + (((section[10] & 15) << 8) | section[11])
+                tagged = section[:pos]
+                while pos < len(section):
+                    size = ((section[pos + 3] & 15) << 8) | section[pos + 4]
+                    entry = section[pos:pos + 5 + size]
+                    entry[3] = 0xf0 | ((size + 3) >> 8)
+                    entry[4] = (size + 3) & 255
+                    entry += bytes([0x52, 1, 0x20 if entry[0] == 0x0f else 0x10])
+                    tagged += entry
+                    pos += 5 + size
+                length = len(tagged) + 1
+                tagged[1] = 0xb0 | (length >> 8); tagged[2] = length & 255
+                tagged += captions.checksum(tagged, 32, 0x04c11db7, 0xffffffff)
+                if len(tagged) > 188 - start: raise ValueError('tagged PMT too large')
+                packet[start:] = tagged + bytes([255]) * (188 - start - len(tagged))
+            result += packet
+        return result
+    (OUTPUT / 'live-tagged-a.ts').write_bytes(with_tags(first))
+    (OUTPUT / 'live-tagged-b.ts').write_bytes(with_tags(encode(tool, 'live-new-pids', first_pid=512)))
     captions.add_captions(OUTPUT / 'steady.ts', OUTPUT / 'caption-base.ts')
     encode(tool, 'second-caption-base', offset=2, version=1)
     second = OUTPUT / 'second-caption-base.ts'

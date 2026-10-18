@@ -96,6 +96,7 @@ typedef struct {
   const uint8_t *payload;
   size_t payload_size;
   int64_t physical_offset; /* -1 when unavailable */
+  bool random_access;
 } KirinoPacketView;
 typedef struct KirinoPacket KirinoPacket;
 typedef struct KirinoCatalog KirinoCatalog;

@@ -52,7 +52,7 @@ func waitForAudioSelection(
 }
 extension WorkerEvents {
   func consumeSelectionResults(
-    onResult: @escaping @Sendable (AudioSelectionResult) -> Void = { _ in }
+    onResult: @escaping @Sendable (TrackSelectionResult) -> Void = { _ in }
   ) -> Task<Void, Never> {
     Task { [self] in
       for await event in selections {

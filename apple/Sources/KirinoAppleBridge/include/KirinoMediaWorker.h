@@ -24,7 +24,7 @@ typedef struct {
   KirinoMediaKind kind;
   KirinoTrackID track_id;
   int32_t ts_pid;
-  uint64_t epoch, format_id, audio_revision;
+  uint64_t epoch, format_id, audio_revision, video_revision;
   size_t byte_count;
 } KirinoAppleMediaView;
 
@@ -79,6 +79,15 @@ typedef struct {
 } KirinoAudioSelectionCommand;
 
 typedef struct {
+  KirinoTrackSelectionMode mode;
+  KirinoSourceID source;
+  KirinoTrackID track;
+  uint64_t revision;
+  KirinoTime position;
+  KirinoSelectionReason unavailable_reason;
+} KirinoVideoSelectionCommand;
+
+typedef struct {
   KirinoSourceID source;
   uint64_t requested_revision, applied_revision, media_revision;
   KirinoTrackID applied_track;
@@ -92,6 +101,10 @@ KirinoStatus kirino_apple_worker_select_audio(KirinoAppleWorker *,
                                               const KirinoAudioSelectionCommand *,
                                               KirinoSelectionResult *);
 void kirino_apple_worker_audio_selection(const KirinoAppleWorker *, KirinoSelectionResult *);
+KirinoStatus kirino_apple_worker_select_video(KirinoAppleWorker *,
+                                              const KirinoVideoSelectionCommand *,
+                                              KirinoSelectionResult *);
+void kirino_apple_worker_video_selection(const KirinoAppleWorker *, KirinoSelectionResult *);
 bool kirino_apple_worker_waiting_for_selection(const KirinoAppleWorker *);
 void kirino_apple_worker_suspend_read_deadline(KirinoAppleWorker *, bool);
 void kirino_apple_worker_destroy(KirinoAppleWorker *);

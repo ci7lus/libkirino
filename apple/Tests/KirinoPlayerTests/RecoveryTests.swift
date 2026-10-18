@@ -317,12 +317,9 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(backend.rate, 0)
     inputAssertEqual(output.audioEpoch, output.videoEpoch)
     try await session.play()
-    let drained = expectation(description: "seeked native A/V drains")
-    Task {
-      await reopened.join()
-      drained.fulfill()
-    }
-    await fulfillment(of: [drained], timeout: 2)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !reopened.hasReachedEnd && ContinuousClock.now < deadline { await Task.yield() }
+    inputAssertTrue(reopened.hasReachedEnd)
     let video = await session.deliveredVideoFrames
     let audio = await session.deliveredAudioSamples
     XCTAssertGreaterThan(video, 0)
@@ -365,12 +362,9 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(catalog.tsServiceID, 2)
     inputAssertEqual(catalog.tracks.map(\.kind), [.audio])
     try await session.play()
-    let ended = expectation(description: "selected audio-only program drains")
-    Task {
-      await worker.join()
-      ended.fulfill()
-    }
-    await fulfillment(of: [ended], timeout: 2)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !worker.hasReachedEnd && ContinuousClock.now < deadline { await Task.yield() }
+    inputAssertTrue(worker.hasReachedEnd)
     inputAssertEqual(await session.deliveredVideoFrames, 0)
     inputAssertEqual(await session.deliveredAudioSamples, 49152)
     await session.stop()

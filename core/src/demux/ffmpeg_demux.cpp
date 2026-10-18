@@ -304,7 +304,8 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
                       (native->flags & AV_PKT_FLAG_CORRUPT) != 0,
                       native->data,
                       static_cast<size_t>(native->size),
-                      native->pos};
+                      native->pos,
+                      (native->flags & AV_PKT_FLAG_KEY) != 0};
       *output = packet.release();
       return KIRINO_OK;
     }

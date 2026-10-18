@@ -13,6 +13,9 @@ import KirinoAppleBridge
   private var failed = false
   private var revision: UInt64 = 0
   private var audioSelectionRevision: UInt64 = 0
+  private var videoSelectionRevision: UInt64 = 0
+  private var videoBlocked = false
+  private var videoFlushSerial: UInt64 = 0
   private var physicalFlush: Task<Bool, Never>?
   private var frozen: FrozenVideo?
   var currentTime: CMTime { backend.currentTime }
@@ -96,6 +99,7 @@ import KirinoAppleBridge
     precondition(time.isNumeric)
     revision &+= 1
     let request = revision
+    let videoSerial = videoFlushSerial
     blocked = true
     backend.setRate(0, at: .invalid)
     if let previous = physicalFlush { _ = await previous.value }
@@ -118,12 +122,16 @@ import KirinoAppleBridge
     if !preservingFrozen { frozen = nil }
     failed = false
     blocked = false
+    if videoSerial == videoFlushSerial { videoBlocked = false }
     return true
   }
-  func enqueueVideo(_ sample: CMSampleBuffer, epoch: UInt64) -> EnqueueResult {
+  func enqueueVideo(_ sample: CMSampleBuffer, epoch: UInt64, revision: UInt64 = 0)
+    -> EnqueueResult
+  {
     guard !failed else { return .failed }
     guard !blocked else { return .backpressure }
-    guard epoch == videoEpoch else { return .stale }
+    guard epoch == videoEpoch, revision == videoSelectionRevision else { return .stale }
+    guard !videoBlocked else { return .backpressure }
     return backend.enqueueVideo(sample)
   }
   func enqueueAudio(_ sample: CMSampleBuffer, epoch: UInt64, revision: UInt64 = 0)
@@ -134,6 +142,28 @@ import KirinoAppleBridge
     guard epoch == audioEpoch else { return .stale }
     guard revision == audioSelectionRevision else { return .stale }
     return backend.enqueueAudio(sample)
+  }
+  @discardableResult func flushVideo(keepingClock: Bool, revision selection: UInt64 = 0) async
+    -> Bool
+  {
+    videoFlushSerial &+= 1
+    let serial = videoFlushSerial
+    let global = revision
+    videoSelectionRevision = selection
+    videoBlocked = true
+    if !keepingClock { backend.setRate(0, at: .invalid) }
+    let earlier = physicalFlush
+    let task = Task { @OutputActor [backend] in
+      if let earlier { _ = await earlier.value }
+      return await backend.flushVideo()
+    }
+    physicalFlush = task
+    let result = await task.value
+    guard serial == videoFlushSerial, global == revision else { return false }
+    physicalFlush = nil
+    videoBlocked = false
+    if !result { continuation.yield(.failed(code: -1)) }
+    return result
   }
   func flushAudio(revision: UInt64) {
     audioSelectionRevision = revision

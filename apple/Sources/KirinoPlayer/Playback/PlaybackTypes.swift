@@ -116,6 +116,7 @@ public enum PlaybackEvent: Sendable, Equatable {
   case diagnostic(PlaybackDiagnostic)
   case position(PlaybackTime)
   case audioSelection(SelectionSnapshot)
+  case videoSelection(SelectionSnapshot)
 }
 
 final class OwnedMedia: @unchecked Sendable {
@@ -126,10 +127,11 @@ final class OwnedMedia: @unchecked Sendable {
   let formatID: UInt64
   let bytes: Int
   let audioRevision: UInt64
+  let videoRevision: UInt64
   init(
     sample: CMSampleBuffer, kind: PlaybackTrack.Kind, trackID: PlaybackTrackID,
     nativeEpoch: UInt64,
-    formatID: UInt64, bytes: Int, audioRevision: UInt64 = 0
+    formatID: UInt64, bytes: Int, audioRevision: UInt64 = 0, videoRevision: UInt64 = 0
   ) {
     self.sample = sample
     self.kind = kind
@@ -138,25 +140,28 @@ final class OwnedMedia: @unchecked Sendable {
     self.formatID = formatID
     self.bytes = bytes
     self.audioRevision = audioRevision
+    self.videoRevision = videoRevision
   }
 }
 
 enum WorkerEvent: Sendable {
-  case audioSelection(AudioSelectionResult, generation: UInt64)
+  case audioSelection(TrackSelectionResult, generation: UInt64)
+  case videoSelection(TrackSelectionResult, generation: UInt64)
   case captions(CaptionTimeline?, generation: UInt64)
   case catalog(PlaybackCatalog, generation: UInt64)
   case capabilities(InputCapabilitySnapshot, generation: UInt64)
   case media(OwnedMedia, generation: UInt64)
   case diagnostic(PlaybackDiagnostic, generation: UInt64)
   case failed(PlaybackFailure, generation: UInt64)
-  case ended(generation: UInt64)
+  case ended(generation: UInt64, audioRevision: UInt64? = nil, videoRevision: UInt64? = nil)
   var generation: UInt64 {
     switch self {
-    case .audioSelection(_, let generation), .captions(_, let generation),
+    case .videoSelection(_, let generation), .audioSelection(_, let generation),
+      .captions(_, let generation),
       .catalog(_, let generation),
       .capabilities(_, let generation), .media(_, let generation),
       .diagnostic(_, let generation),
-      .failed(_, let generation), .ended(let generation):
+      .failed(_, let generation), .ended(let generation, _, _):
       generation
     }
   }

@@ -10,6 +10,7 @@ protocol MediaWorking: AnyObject, Sendable {
   func cancel()
   func join() async
   func selectAudio(_ command: AudioSelectionCommand)
+  func selectVideo(_ command: VideoSelectionCommand)
 }
 
 extension PlaybackFailure {
@@ -37,13 +38,26 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private var input: (any InputDriver)?
   private var task: Task<Void, Never>?
   private var cancelled = false
+  private var reachedEnd = false
+  var hasReachedEnd: Bool { lock.withLock { reachedEnd } }
   private var audioSelection: AudioSelectionCommand?
+  private var videoSelection: VideoSelectionCommand?
   init(limits: PlaybackLimits = PlaybackLimits()) { self.limits = limits }
   private var isCancelled: Bool { lock.withLock { cancelled } }
   var waitingReaders: Int { (lock.withLock { input } as? HTTPInput)?.waitingReaders ?? 0 }
   func selectAudio(_ command: AudioSelectionCommand) {
     let driver = lock.withLock {
       audioSelection = command
+      lock.broadcast()
+      return input
+    }
+    events.wake()
+    driver?.interrupt()
+  }
+
+  func selectVideo(_ command: VideoSelectionCommand) {
+    let driver = lock.withLock {
+      videoSelection = command
       lock.broadcast()
       return input
     }
@@ -172,11 +186,20 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         guard events.send(.captions(captions, generation: generation)) else { return }
       }
       var handled: AudioSelectionCommand?
-      var lastResult: AudioSelectionResult?
+      var handledVideo: VideoSelectionCommand?
+      var lastVideoResult: TrackSelectionResult?
+      var lastResult: TrackSelectionResult?
       func publishSelection() {
+        var video = KirinoSelectionResult()
+        kirino_apple_worker_video_selection(worker, &video)
+        let copiedVideo = TrackSelectionResult(video)
+        if copiedVideo != lastVideoResult {
+          lastVideoResult = copiedVideo
+          _ = events.selections.send(.videoSelection(copiedVideo, generation: generation))
+        }
         var result = KirinoSelectionResult()
         kirino_apple_worker_audio_selection(worker, &result)
-        let copied = AudioSelectionResult(result)
+        let copied = TrackSelectionResult(result)
         if copied != lastResult {
           lastResult = copied
           _ = events.selections.send(.audioSelection(copied, generation: generation))
@@ -193,7 +216,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             if status == KIRINO_OK {
               publishSelection()
             } else {
-              let rejected = AudioSelectionResult(
+              let rejected = TrackSelectionResult(
                 sourceID: command.sourceID,
                 requestRevision: command.requestRevision,
                 appliedRevision: command.requestRevision,
@@ -203,10 +226,32 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                 .audioSelection(rejected, generation: generation))
             }
           }
+          let videoCommand = lock.withLock { videoSelection }
+          if let videoCommand, videoCommand != handledVideo {
+            handledVideo = videoCommand
+            var request = videoCommand.native
+            var result = KirinoSelectionResult()
+            let status = kirino_apple_worker_select_video(worker, &request, &result)
+            if status == KIRINO_OK {
+              publishSelection()
+            } else {
+              let rejected = TrackSelectionResult(
+                sourceID: videoCommand.sourceID,
+                requestRevision: videoCommand.requestRevision,
+                appliedRevision: videoCommand.requestRevision,
+                outputRevision: lastVideoResult?.outputRevision ?? 0,
+                appliedTrack: nil,
+                availability: .unavailable, reason: .unsupported)
+              _ = events.selections.send(
+                .videoSelection(rejected, generation: generation))
+            }
+          }
           guard kirino_apple_worker_waiting_for_selection(worker) else { return }
           kirino_apple_worker_suspend_read_deadline(worker, true)
           lock.lock()
-          while !cancelled && audioSelection == handled { lock.wait() }
+          while !cancelled && audioSelection == handled && videoSelection == handledVideo {
+            lock.wait()
+          }
           lock.unlock()
           kirino_apple_worker_suspend_read_deadline(worker, false)
         }
@@ -225,6 +270,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         processSelections()
         if isCancelled { return }
         var raw: OpaquePointer?
+        lock.withLock { reachedEnd = false }
         let status = kirino_apple_worker_next(worker, &raw)
         defer { if let raw { kirino_apple_media_release(raw) } }
         let currentCapabilities = prepared.capabilities(for: opened, format: format)
@@ -275,7 +321,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
               sample: sample, kind: view.kind == KIRINO_MEDIA_VIDEO ? .video : .audio,
               trackID: PlaybackTrackID(view.track_id), nativeEpoch: view.epoch,
               formatID: view.format_id,
-              bytes: view.byte_count, audioRevision: view.audio_revision)
+              bytes: view.byte_count, audioRevision: view.audio_revision,
+              videoRevision: view.video_revision)
           }
           guard let media else { throw InputFailure.ioError }
           guard events.send(.media(media, generation: generation)) else { return }
@@ -290,7 +337,28 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           else { return }
         } else {
           if status == KIRINO_END {
-            _ = events.send(.ended(generation: generation))
+            lock.withLock { reachedEnd = true }
+            let endedAudio = lastResult?.outputRevision
+            let endedVideo = lastVideoResult?.outputRevision
+            guard
+              events.send(
+                .ended(
+                  generation: generation, audioRevision: endedAudio,
+                  videoRevision: endedVideo))
+            else { return }
+            if endedAudio != lastResult?.outputRevision
+              || endedVideo != lastVideoResult?.outputRevision
+            {
+              continue
+            }
+            kirino_apple_worker_suspend_read_deadline(worker, true)
+            lock.lock()
+            while !cancelled && audioSelection == handled
+              && videoSelection == handledVideo
+            { lock.wait() }
+            lock.unlock()
+            kirino_apple_worker_suspend_read_deadline(worker, false)
+            continue
           } else if !isCancelled {
             _ = events.send(.failed(failure(status), generation: generation))
           }

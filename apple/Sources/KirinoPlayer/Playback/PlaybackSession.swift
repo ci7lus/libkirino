@@ -65,9 +65,13 @@ public actor PlaybackSession {
   private let intent = PlaybackIntent()
   private var playbackRate: Double = 1
   private var audioRevision: UInt64 = 0
-  private var audioIntent = AudioSelectionIntent.automatic
+  private var audioIntent = TrackSelectionIntent.automatic
   public private(set) var audioSelectionSnapshot = SelectionSnapshot.initial
   private var audioAccepted = false
+  private var videoRevision: UInt64 = 0
+  private var videoIntent = TrackSelectionIntent.automaticVideo
+  public private(set) var videoSelectionSnapshot = SelectionSnapshot.initialVideo
+  private var videoAccepted = false
   private var preparing: CheckedContinuation<PlaybackCatalog, Error>?
   private var seeking: Seeking?
   private var source: PreparedSource?
@@ -81,7 +85,11 @@ public actor PlaybackSession {
   private var nativeEpoch: UInt64?
   private var inputEnded = false
   private var terminalFailure: PlaybackFailure?
-  private var lastEnd = CMTime.invalid
+  private var audioEnd = CMTime.invalid, videoEnd = CMTime.invalid
+  private var lastEnd: CMTime {
+    [audioAccepted ? audioEnd : .invalid, videoAccepted ? videoEnd : .invalid]
+      .filter(\.isNumeric).max { CMTimeCompare($0, $1) < 0 } ?? .invalid
+  }
   private var pumping = false
   private var pumpRequested = false
   private enum PumpStepResult { case progress, backpressure, stopped }
@@ -233,7 +241,7 @@ public actor PlaybackSession {
   {
     guard let catalog, source != nil else { throw PlaybackFailure.invalidState }
     let revision = audioIntent.revision + 1
-    audioIntent = try AudioSelectionIntent(
+    audioIntent = try TrackSelectionIntent(
       requested: selection, dualMono: dualMono,
       revision: revision, catalog: catalog)
     audioSelectionSnapshot = SelectionSnapshot(
@@ -258,16 +266,63 @@ public actor PlaybackSession {
     run?.worker.selectAudio(audioIntent.resolve(in: catalog, position: position))
     wake.signal()
   }
+  public func selectVideo(_ selection: TrackSelection) async throws {
+    guard let catalog, source != nil else { throw PlaybackFailure.invalidState }
+    let revision = videoIntent.revision + 1
+    videoIntent = try TrackSelectionIntent(
+      requested: selection, dualMono: .default,
+      revision: revision, catalog: catalog, kind: .video)
+    videoSelectionSnapshot = SelectionSnapshot(
+      requested: selection, dualMono: nil,
+      requestedRevision: revision, appliedRevision: videoSelectionSnapshot.appliedRevision,
+      appliedTrack: videoSelectionSnapshot.appliedTrack, availability: .pending, reason: nil)
+    videoAccepted = false
+    videoRevision = .max
+    clearVideo()
+    if !audioAccepted { startup = .waitingForMedia }
+    continuation.yield(.videoSelection(videoSelectionSnapshot))
+    refreshIntent()
+    let token = generation
+    _ = await output.flushVideo(keepingClock: true, revision: .max)
+    if holdingFrozen {
+      holdingFrozen = false
+      captionPresentation.cancelTransition()
+      captionPresentation.update(captionScope)
+      await output.releaseFrozen()
+    }
+    await applyRate()
+    let position = PlaybackTime(await output.currentTime, epoch: epoch)
+    guard token == generation, revision == videoIntent.revision else { return }
+    run?.worker.selectVideo(
+      VideoSelectionCommand(videoIntent.resolve(in: catalog, position: position)))
+    wake.signal()
+  }
+  private func acceptsVideo(_ media: OwnedMedia) -> Bool {
+    videoAccepted && media.videoRevision == videoRevision
+      && media.trackID == videoSelectionSnapshot.appliedTrack
+  }
+  private func accepts(_ media: OwnedMedia) -> Bool {
+    media.kind == .audio ? acceptsAudio(media) : acceptsVideo(media)
+  }
+  private func clearVideo() {
+    pending.removeVideo()
+    history.removeVideo()
+    replay.removeAll { $0.kind == .video }
+    videoEnd = .invalid
+  }
   private func acceptsAudio(_ media: OwnedMedia) -> Bool {
     audioAccepted && media.audioRevision == audioRevision
       && media.trackID == audioSelectionSnapshot.appliedTrack
   }
   private func clearAudio() {
+    audioEnd = .invalid
     pending.removeAudio()
     history.removeAudio()
     replay.removeAll { $0.kind == .audio }
   }
-  private var hasVideoOutput: Bool { catalog?.tracks.contains { $0.kind == .video } == true }
+  private var hasVideoOutput: Bool {
+    videoAccepted && videoSelectionSnapshot.availability == .available
+  }
   private var hasEffectiveOutput: Bool {
     hasVideoOutput || (audioAccepted && audioSelectionSnapshot.availability == .available)
   }
@@ -292,6 +347,13 @@ public actor PlaybackSession {
     consumer = nil
     selectionConsumer?.cancel()
     selectionConsumer = nil
+    videoAccepted = false
+    videoRevision = .max
+    videoSelectionSnapshot = SelectionSnapshot(
+      requested: videoIntent.requested, dualMono: nil,
+      requestedRevision: videoIntent.revision,
+      appliedRevision: videoSelectionSnapshot.appliedRevision,
+      appliedTrack: nil, availability: .pending, reason: nil)
     audioAccepted = false
     audioRevision = .max
     audioSelectionSnapshot = SelectionSnapshot(
@@ -324,7 +386,8 @@ public actor PlaybackSession {
     nativeEpoch = nil
     inputEnded = false
     terminalFailure = nil
-    lastEnd = .invalid
+    audioEnd = .invalid
+    videoEnd = .invalid
     setState(state)
     let earlier = retirement
     let joined = Task { [weak self] in
@@ -368,6 +431,10 @@ public actor PlaybackSession {
     catalog = nil
     audioRevision = 0
     audioIntent = .automatic
+    videoIntent = .automaticVideo
+    videoSelectionSnapshot = .initialVideo
+    videoAccepted = false
+    videoRevision = 0
     audioSelectionSnapshot = .initial
     audioAccepted = false
     resetStatistics()
@@ -549,6 +616,10 @@ public actor PlaybackSession {
     source = nil
     catalog = nil
     audioIntent = .automatic
+    videoIntent = .automaticVideo
+    videoSelectionSnapshot = .initialVideo
+    videoAccepted = false
+    videoRevision = 0
     audioSelectionSnapshot = .initial
     guard token == generation else { return }
     await applyRate()
@@ -720,6 +791,7 @@ public actor PlaybackSession {
         audioRevision == .max || result.outputRevision >= audioRevision
       else { return true }
       let token = generation
+      if audioRevision != result.outputRevision { inputEnded = false }
       audioAccepted = false
       audioRevision = result.outputRevision
       clearAudio()
@@ -738,6 +810,54 @@ public actor PlaybackSession {
       refreshIntent()
       await applyRate()
       completePrepareIfReady()
+      if hasEffectiveOutput {
+        if state == .buffering { setState(.playing) }
+        if state == .playing {
+          startTimer()
+          _ = await pump()
+        }
+      } else {
+        timer?.cancel()
+        timer = nil
+        if state == .buffering { setState(.playing) }
+      }
+      wake.signal()
+    case .videoSelection(let result, _):
+      guard let catalog, result.sourceID == catalog.sourceID,
+        result.requestRevision == videoIntent.revision,
+        videoRevision == .max || result.outputRevision >= videoRevision
+      else { return true }
+      let token = generation
+      if videoRevision != result.outputRevision { inputEnded = false }
+      videoAccepted = false
+      videoRevision = result.outputRevision
+      clearVideo()
+      _ = await output.flushVideo(keepingClock: true, revision: result.outputRevision)
+      guard token == generation, result.requestRevision == videoIntent.revision,
+        videoRevision == result.outputRevision
+      else { return true }
+      videoSelectionSnapshot = SelectionSnapshot(
+        requested: videoIntent.requested, dualMono: nil,
+        requestedRevision: videoIntent.revision, appliedRevision: result.appliedRevision,
+        appliedTrack: result.appliedTrack, availability: result.availability,
+        reason: result.reason)
+      videoAccepted = result.availability == .available
+      if startup != .running { resetStartup() }
+      continuation.yield(.videoSelection(videoSelectionSnapshot))
+      refreshIntent()
+      await applyRate()
+      completePrepareIfReady()
+      if hasEffectiveOutput {
+        if state == .buffering { setState(.playing) }
+        if state == .playing {
+          startTimer()
+          _ = await pump()
+        }
+      } else {
+        timer?.cancel()
+        timer = nil
+        if state == .buffering { setState(.playing) }
+      }
       wake.signal()
     case .capabilities(let capabilities, _):
       guard let catalog, catalog.sourceID == capabilities.sourceID,
@@ -767,8 +887,10 @@ public actor PlaybackSession {
       let position = PlaybackTime(await output.currentTime, epoch: epoch)
       guard token == generation else { return true }
       run?.worker.selectAudio(audioIntent.resolve(in: catalog, position: position))
+      run?.worker.selectVideo(
+        VideoSelectionCommand(videoIntent.resolve(in: catalog, position: position)))
     case .media(let media, _):
-      if media.kind == .audio && !acceptsAudio(media) {
+      if !accepts(media) {
         return true
       }
       guard
@@ -782,7 +904,7 @@ public actor PlaybackSession {
       let total = media.bytes + pending.bytes
       peakPendingBytes = max(peakPendingBytes, total)
       guard await adoptNativeEpoch(media), event.generation == generation else { return true }
-      if media.kind == .audio && !acceptsAudio(media) {
+      if !accepts(media) {
         return true
       }
       guard pending.canAppend(media) else {
@@ -815,7 +937,10 @@ public actor PlaybackSession {
       } else {
         fail(failure)
       }
-    case .ended:
+    case .ended(_, let endedAudio, let endedVideo):
+      guard endedAudio == nil || endedAudio == audioRevision,
+        endedVideo == nil || endedVideo == videoRevision
+      else { return true }
       inputEnded = true
       if startup == .waitingForAudio { startup = .waitingForMedia }
       if seeking != nil {
@@ -847,7 +972,8 @@ public actor PlaybackSession {
     pending.clear()
     history.clear()
     replay.removeAll()
-    lastEnd = .invalid
+    audioEnd = .invalid
+    videoEnd = .invalid
     outputRecovering = true
     anchored = false
     resetStartup()
@@ -870,7 +996,8 @@ public actor PlaybackSession {
 
   private func completePrepareIfReady() {
     guard state == .preparing, seeking == nil, let catalog,
-      audioSelectionSnapshot.availability != .pending
+      audioSelectionSnapshot.availability != .pending,
+      videoSelectionSnapshot.availability != .pending
     else { return }
     operationDeadline?.cancel()
     operationDeadline = nil
@@ -938,6 +1065,7 @@ public actor PlaybackSession {
 
   private func pumpStep() async -> PumpStepResult {
     guard state == .playing, !outputRecovering else { return .progress }
+    guard hasEffectiveOutput else { return .stopped }
     let token = generation
     let outputEpoch = epoch
     let presentation = await output.observePresentation()
@@ -997,6 +1125,26 @@ public actor PlaybackSession {
       wake.signal()
       return .progress
     }
+    guard accepts(media) else {
+      _ = pending.remove(media)
+      replay.removeAll { $0 === media }
+      return .progress
+    }
+    if media.kind == .video, media.videoRevision > 0, anchored {
+      let position = await output.currentTime
+      guard token == generation, outputEpoch == epoch, acceptsVideo(media) else {
+        return .progress
+      }
+      let end = CMTimeAdd(
+        CMSampleBufferGetPresentationTimeStamp(media.sample),
+        CMSampleBufferGetDuration(media.sample))
+      if position.isNumeric, end.isNumeric, CMTimeCompare(end, position) <= 0 {
+        _ = pending.remove(media)
+        replay.removeAll { $0 === media }
+        wake.signal()
+        return .progress
+      }
+    }
     let replaying = replay.contains { $0 === media }
     guard replaying || history.canAppend(media) else { return .backpressure }
     let pts = CMSampleBufferGetPresentationTimeStamp(media.sample)
@@ -1024,11 +1172,11 @@ public actor PlaybackSession {
     let result =
       await
       (media.kind == .video
-      ? output.enqueueVideo(media.sample, epoch: epoch)
+      ? output.enqueueVideo(media.sample, epoch: epoch, revision: media.videoRevision)
       : output.enqueueAudio(media.sample, epoch: epoch, revision: media.audioRevision))
     guard token == generation else { return .stopped }
     guard outputEpoch == epoch else { return .progress }
-    if media.kind == .audio && !acceptsAudio(media) {
+    if !accepts(media) {
       return .progress
     }
     switch result {
@@ -1050,7 +1198,11 @@ public actor PlaybackSession {
         deliveredAudioSamples += CMSampleBufferGetNumSamples(media.sample)
       }
       let end = CMTimeAdd(pts, CMSampleBufferGetDuration(media.sample))
-      if !lastEnd.isNumeric || CMTimeCompare(end, lastEnd) > 0 { lastEnd = end }
+      if media.kind == .audio {
+        if !audioEnd.isNumeric || CMTimeCompare(end, audioEnd) > 0 { audioEnd = end }
+      } else if !videoEnd.isNumeric || CMTimeCompare(end, videoEnd) > 0 {
+        videoEnd = end
+      }
       await applyRate()
       wake.signal()
     case .backpressure: return .backpressure

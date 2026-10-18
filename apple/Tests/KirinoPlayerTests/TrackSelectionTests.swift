@@ -33,7 +33,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
   func testReconnectResolvesTagAndKeepsOriginalRequest() throws {
     let old = catalog(source: 10, tags: [0x10, 0x11])
     let requested = old.tracks[1].id
-    let intent = try AudioSelectionIntent(
+    let intent = try TrackSelectionIntent(
       requested: .specified(requested), dualMono: .sub, revision: 9, catalog: old)
     let next = catalog(source: 11, tags: [0x10, 0x11], pids: [300, 400])
     let command = intent.resolve(in: next, position: PlaybackTime(value: 5, timescale: 1))
@@ -47,7 +47,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
   func testReconnectRequiresUniqueTagAndSameService() throws {
     for tags: [UInt8?] in [[nil], [0x10]] {
       let old = catalog(source: 10, tags: tags)
-      let intent = try AudioSelectionIntent(
+      let intent = try TrackSelectionIntent(
         requested: .specified(old.tracks[0].id), dualMono: .default, revision: 1,
         catalog: old)
       let next = catalog(source: 11, tags: [0x10, 0x10])
@@ -56,7 +56,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
         .unavailable(tags[0] == nil ? .missingIdentity : .ambiguousIdentity))
     }
     let old = catalog(source: 10, tags: [0x10])
-    let intent = try AudioSelectionIntent(
+    let intent = try TrackSelectionIntent(
       requested: .specified(old.tracks[0].id), dualMono: .default, revision: 1, catalog: old)
     inputAssertEqual(
       intent.resolve(
@@ -67,7 +67,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
 
   func testRemovedIDDoesNotMatchSameSourceReplacementTag() throws {
     let old = catalog(source: 10, tags: [0x10, 0x11])
-    let intent = try AudioSelectionIntent(
+    let intent = try TrackSelectionIntent(
       requested: .specified(old.tracks[1].id), dualMono: .main, revision: 1, catalog: old)
     let next = catalog(source: 10, tags: [0x11])
     inputAssertEqual(
@@ -97,7 +97,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
     try await session.selectAudio(.specified(.fixture(101)), dualMono: .sub)
     _ = await session.receive(
       .audioSelection(
-        AudioSelectionResult(
+        TrackSelectionResult(
           sourceID: prepared.sourceID, requestRevision: 1, appliedRevision: 1,
           outputRevision: 7, appliedTrack: .fixture(101), availability: .available,
           reason: nil),
@@ -105,7 +105,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await session.audioSelectionSnapshot.availability, .pending)
     _ = await session.receive(
       .audioSelection(
-        AudioSelectionResult(
+        TrackSelectionResult(
           sourceID: prepared.sourceID, requestRevision: 2, appliedRevision: 2,
           outputRevision: 8, appliedTrack: .fixture(101), availability: .available,
           reason: nil),

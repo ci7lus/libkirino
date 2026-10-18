@@ -141,7 +141,9 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     let catalog = try await session.prepare(.file(file))
     inputAssertTrue(catalog.tracks.contains { $0.kind == .caption })
     try await session.play()
-    await worker.join()
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !worker.hasReachedEnd && ContinuousClock.now < deadline { await Task.yield() }
+    inputAssertTrue(worker.hasReachedEnd)
     await session.pause()
     inputAssertEqual(await session.captionDecodeCount, 3)
     let hiddenRenders = await session.captionRenderCount

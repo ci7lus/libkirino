@@ -164,6 +164,12 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     audio.volume = volume
     audio.isMuted = muted
   }
+  func flushVideo() async -> Bool {
+    let gate = FlushCompletion()
+    return await gate.wait { done in
+      video.flush(removingDisplayedImage: true, completionHandler: done)
+    }
+  }
   func flushAudio() { audio.flush() }
   func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool {
     audio.flush()

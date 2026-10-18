@@ -41,6 +41,23 @@ import IOSurface
     return OutputPresentation(
       clock: currentTime, videoWasDisplayed: displayedSample != nil, surfaceID: surface)
   }
+  func flushVideo() async -> Bool {
+    physicalFlushCount += 1
+    pendingVideoCount = 0
+    displayedSample = nil
+    isFlushing = true
+    let notify = started
+    started = nil
+    notify?(true)
+    let result: Bool
+    if autoComplete {
+      result = flushSucceeds
+    } else {
+      result = await withCheckedContinuation { completion = $0 }
+    }
+    isFlushing = false
+    return result
+  }
   func flushAudio() { audioFlushCount += 1 }
   var onEvent: (@OutputActor (OutputEvent) -> Void)?
   var autoComplete = false

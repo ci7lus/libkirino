@@ -35,9 +35,11 @@ struct PendingMedia {
     bytes -= samples.remove(at: index).bytes
     return true
   }
-  mutating func removeAudio() {
+  mutating func removeVideo() { remove(kind: .video) }
+  mutating func removeAudio() { remove(kind: .audio) }
+  private mutating func remove(kind: PlaybackTrack.Kind) {
     samples.removeAll {
-      guard $0.kind == .audio else { return false }
+      guard $0.kind == kind else { return false }
       bytes -= $0.bytes
       return true
     }

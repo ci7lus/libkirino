@@ -16,18 +16,22 @@ public enum SelectionReason: Sendable, Equatable {
 }
 public struct SelectionSnapshot: Sendable, Equatable {
   public let requested: TrackSelection
-  public let dualMono: DualMonoSelection
+  public let dualMono: DualMonoSelection?
   public let requestedRevision: UInt64
   public let appliedRevision: UInt64
   public let appliedTrack: PlaybackTrackID?
   public let availability: SelectionAvailability
   public let reason: SelectionReason?
+  static let initialVideo = SelectionSnapshot(
+    requested: .automatic, dualMono: nil,
+    requestedRevision: 0, appliedRevision: 0, appliedTrack: nil, availability: .pending,
+    reason: nil)
   static let initial = SelectionSnapshot(
     requested: .automatic, dualMono: .default, requestedRevision: 0, appliedRevision: 0,
     appliedTrack: nil, availability: .pending, reason: nil)
 }
 
-enum ResolvedAudioTarget: Sendable, Equatable {
+enum ResolvedTrackTarget: Sendable, Equatable {
   case automatic
   case specified(PlaybackTrackID)
   case disabled
@@ -36,11 +40,11 @@ enum ResolvedAudioTarget: Sendable, Equatable {
 struct AudioSelectionCommand: Sendable, Equatable {
   let sourceID: PlaybackSourceID
   let requestRevision: UInt64
-  let target: ResolvedAudioTarget
+  let target: ResolvedTrackTarget
   let dualMono: DualMonoSelection
   let position: PlaybackTime
 }
-struct AudioSelectionResult: Sendable, Equatable {
+struct TrackSelectionResult: Sendable, Equatable {
   let sourceID: PlaybackSourceID
   let requestRevision: UInt64
   let appliedRevision: UInt64
@@ -49,18 +53,21 @@ struct AudioSelectionResult: Sendable, Equatable {
   let availability: SelectionAvailability
   let reason: SelectionReason?
 }
-struct AudioSelectionIntent: Sendable {
+struct TrackSelectionIntent: Sendable {
   private struct Reference: Sendable {
     let sourceID: PlaybackSourceID
     let tag: UInt8?
     let ts: TSTrackInformation?
   }
+  let kind: PlaybackTrack.Kind
   let requested: TrackSelection
   let dualMono: DualMonoSelection
   let revision: UInt64
   private let reference: Reference?
-  static let automatic = AudioSelectionIntent()
-  private init() {
+  static let automatic = TrackSelectionIntent()
+  static let automaticVideo = TrackSelectionIntent(kind: .video)
+  private init(kind: PlaybackTrack.Kind = .audio) {
+    self.kind = kind
     requested = .automatic
     dualMono = .default
     revision = 0
@@ -68,13 +75,14 @@ struct AudioSelectionIntent: Sendable {
   }
   init(
     requested: TrackSelection, dualMono: DualMonoSelection, revision: UInt64,
-    catalog: PlaybackCatalog
+    catalog: PlaybackCatalog, kind: PlaybackTrack.Kind = .audio
   ) throws {
+    self.kind = kind
     self.requested = requested
     self.dualMono = dualMono
     self.revision = revision
     if case .specified(let id) = requested {
-      guard let track = catalog.tracks.first(where: { $0.id == id && $0.kind == .audio })
+      guard let track = catalog.tracks.first(where: { $0.id == id && $0.kind == kind })
       else {
         throw PlaybackFailure.invalidValue
       }
@@ -84,18 +92,18 @@ struct AudioSelectionIntent: Sendable {
     }
   }
   func resolve(in catalog: PlaybackCatalog, position: PlaybackTime) -> AudioSelectionCommand {
-    let target: ResolvedAudioTarget
+    let target: ResolvedTrackTarget
     switch requested {
     case .automatic: target = .automatic
     case .disabled: target = .disabled
     case .specified(let original):
       if reference?.sourceID == catalog.sourceID {
         target =
-          catalog.tracks.contains { $0.id == original && $0.kind == .audio }
+          catalog.tracks.contains { $0.id == original && $0.kind == kind }
           ? .specified(original) : .unavailable(.trackMissing)
       } else if let reference, let ts = reference.ts {
         let serviceTracks = catalog.tracks.filter {
-          guard $0.kind == .audio, let candidate = $0.ts else { return false }
+          guard $0.kind == kind, let candidate = $0.ts else { return false }
           return candidate.transportStreamID == ts.transportStreamID
             && candidate.serviceID == ts.serviceID
             && (ts.originalNetworkID == nil
@@ -156,7 +164,7 @@ extension AudioSelectionCommand {
     return command
   }
 }
-extension AudioSelectionResult {
+extension TrackSelectionResult {
   init(_ value: KirinoSelectionResult) {
     sourceID = PlaybackSourceID(value: value.source.value)
     requestRevision = value.requested_revision
@@ -177,5 +185,28 @@ extension AudioSelectionResult {
     case KIRINO_SELECTION_ALIGNMENT_LIMIT: reason = .alignmentLimit
     default: reason = nil
     }
+  }
+}
+
+struct VideoSelectionCommand: Sendable, Equatable {
+  let sourceID: PlaybackSourceID
+  let requestRevision: UInt64
+  let target: ResolvedTrackTarget
+  let position: PlaybackTime
+  init(_ command: AudioSelectionCommand) {
+    sourceID = command.sourceID
+    requestRevision = command.requestRevision
+    target = command.target
+    position = command.position
+  }
+  var native: KirinoVideoSelectionCommand {
+    let common = AudioSelectionCommand(
+      sourceID: sourceID, requestRevision: requestRevision,
+      target: target, dualMono: .default, position: position
+    ).native
+    return KirinoVideoSelectionCommand(
+      mode: common.mode, source: common.source,
+      track: common.track, revision: common.revision, position: common.position,
+      unavailable_reason: common.unavailable_reason)
   }
 }

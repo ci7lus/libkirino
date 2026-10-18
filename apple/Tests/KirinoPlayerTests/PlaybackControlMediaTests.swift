@@ -190,7 +190,7 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
 
 private final class NativeAudioAcknowledgement: @unchecked Sendable {
   private let lock = NSLock()
-  private var stored: AudioSelectionResult?
-  var result: AudioSelectionResult? { lock.withLock { stored } }
-  func record(_ value: AudioSelectionResult) { lock.withLock { stored = value } }
+  private var stored: TrackSelectionResult?
+  var result: TrackSelectionResult? { lock.withLock { stored } }
+  func record(_ value: TrackSelectionResult) { lock.withLock { stored = value } }
 }

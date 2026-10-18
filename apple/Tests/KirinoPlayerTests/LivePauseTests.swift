@@ -61,6 +61,40 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
+  func testReconnectResolvesBothOriginalSelectionsWithChangedPIDs() async throws {
+    let first = try Data(
+      contentsOf: root.appendingPathComponent(".local/acceptance/live-tagged-a.ts"))
+    let second = try Data(
+      contentsOf: root.appendingPathComponent(".local/acceptance/live-tagged-b.ts"))
+    let server = try HTTPFixtureServer(.persistent, body: first, reconnectBody: second)
+    defer { server.stop() }
+    let session = PlaybackSession(output: await Self.output(), workerFactory: { MediaWorker() })
+    let original = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    let audio = try XCTUnwrap(original.tracks.first { $0.kind == .audio })
+    let video = try XCTUnwrap(original.tracks.first { $0.kind == .video })
+    try await session.selectAudio(.specified(audio.id), dualMono: .main)
+    try await session.selectVideo(.specified(video.id))
+    await waitUntil { await session.videoSelectionSnapshot.appliedRevision == 1 }
+    await waitForAudioSelection(session, revision: 1)
+    try await session.play()
+    await session.pause()
+    try await session.play()
+    let appliedAudio = await session.audioSelectionSnapshot
+    let appliedVideo = await session.videoSelectionSnapshot
+    let source = await session.inputCapabilities?.sourceID
+    inputAssertEqual(appliedAudio.requested, .specified(audio.id))
+    inputAssertEqual(appliedVideo.requested, .specified(video.id))
+    inputAssertEqual(appliedAudio.availability, .available)
+    inputAssertEqual(appliedVideo.availability, .available)
+    inputAssertEqual(appliedAudio.appliedTrack?.sourceID, source)
+    inputAssertEqual(appliedVideo.appliedTrack?.sourceID, source)
+    XCTAssertNotEqual(source, original.sourceID)
+    XCTAssertNotEqual(appliedAudio.appliedTrack, audio.id)
+    XCTAssertNotEqual(appliedVideo.appliedTrack, video.id)
+    inputAssertEqual(server.requests.count, 2)
+    await session.stop()
+  }
+
   func testPauseDuringReconnectRejectsLateOpenSuccessAndPlayCanRetry() async throws {
     let body = try Data(
       contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
@@ -237,7 +271,9 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     CVBufferSetAttachment(
       CMSampleBufferGetImageBuffer(frame.sample)!, "org.libkirino.presentation" as CFString,
       ["workerGeneration": NSNumber(value: generation)] as CFDictionary, .shouldPropagate)
-    return frame
+    return OwnedMedia(
+      sample: frame.sample, kind: .video, trackID: .fixture(100),
+      nativeEpoch: frame.nativeEpoch, formatID: frame.formatID, bytes: frame.bytes)
   }
 
   private func waitUntil(_ condition: @escaping @Sendable () async -> Bool) async {

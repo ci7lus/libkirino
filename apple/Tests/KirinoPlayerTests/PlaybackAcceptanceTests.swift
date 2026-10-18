@@ -190,7 +190,7 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     defer { selectionDrain.cancel() }
     for await event in worker.events {
       switch event {
-      case .capabilities, .audioSelection: break
+      case .capabilities, .audioSelection, .videoSelection: break
       case .catalog(let catalog, _):
         result.tsCatalogPIDs.append(
           catalog.tracks.compactMap { $0.ts.map { Int32($0.pid) } })
@@ -371,13 +371,9 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       .file(root.appendingPathComponent(".local/acceptance/pts_backward.ts")))
     let initialEpoch = await session.epoch
     try await session.play()
-    let finished = expectation(
-      description: "worker crosses discontinuity and reaches finite EOF")
-    let joining = Task {
-      await worker.join()
-      finished.fulfill()
-    }
-    await fulfillment(of: [finished], timeout: 2)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !worker.hasReachedEnd && ContinuousClock.now < deadline { await Task.yield() }
+    inputAssertTrue(worker.hasReachedEnd)
     let epoch = await session.epoch
     XCTAssertGreaterThan(epoch, initialEpoch)
     inputAssertEqual(output.videoEpoch, epoch)
@@ -398,7 +394,6 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     inputAssertTrue(await session.peakPendingBytes <= 64 * 1024 * 1024)
     inputAssertTrue(await session.peakRetainedOutputBytes <= 64 * 1024 * 1024)
     await session.stop()
-    await joining.value
   }
 
   @OutputActor func testHTTPStallResumesReceivedContinuationAndDrainsLiveEnd() async throws {

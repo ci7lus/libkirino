@@ -8,10 +8,13 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   private let kinds: [PlaybackTrack.Kind]
   private let finite: Bool
   private let seekable: Bool
-  private let lock = NSLock()
+  private let lock = NSCondition()
+  private var initialAudioAcknowledged = false, initialVideoAcknowledged = false
   private var cancelled = false
   private var preparedCatalog: PlaybackCatalog?
   private var selection: AudioSelectionCommand?
+  private var videoSelection: VideoSelectionCommand?
+  var latestVideoSelection: VideoSelectionCommand? { lock.withLock { videoSelection } }
   var automaticallyAcknowledgeSelection = true
   var latestAudioSelection: AudioSelectionCommand? { lock.withLock { selection } }
   private(set) var startedGeneration: UInt64 = 0
@@ -61,7 +64,13 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
         _ = events.send(.failed(.unavailableService, generation: generation))
       } else {
         if events.send(.catalog(catalog, generation: generation)), let firstMedia {
-          if events.send(.media(firstMedia, generation: generation)) {
+          lock.lock()
+          while !cancelled && (!initialAudioAcknowledged || !initialVideoAcknowledged) {
+            lock.wait()
+          }
+          let stopped = cancelled
+          lock.unlock()
+          if !stopped && events.send(.media(firstMedia, generation: generation)) {
             onMediaAccepted?()
           }
         }
@@ -69,7 +78,10 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
     }
   }
   func cancel() {
-    lock.withLock { cancelled = true }
+    lock.withLock {
+      cancelled = true
+      lock.broadcast()
+    }
     events.cancel()
   }
   func join() async { await onJoin?() }
@@ -102,13 +114,59 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
       state = .unavailable
       reason = why
     }
-    let result = AudioSelectionResult(
+    let result = TrackSelectionResult(
       sourceID: command.sourceID,
       requestRevision: command.requestRevision, appliedRevision: command.requestRevision,
       outputRevision: command.requestRevision, appliedTrack: track, availability: state,
       reason: reason)
     DispatchQueue.global().async { [self] in
       _ = events.selections.send(.audioSelection(result, generation: startedGeneration))
+      lock.withLock {
+        initialAudioAcknowledged = true
+        lock.broadcast()
+      }
+    }
+  }
+  func selectVideo(_ command: VideoSelectionCommand) {
+    let catalog = lock.withLock {
+      videoSelection = command
+      return preparedCatalog
+    }
+    guard let catalog, automaticallyAcknowledgeSelection || command.requestRevision == 0 else {
+      return
+    }
+    let track: PlaybackTrackID?
+    let state: SelectionAvailability
+    let reason: SelectionReason?
+    switch command.target {
+    case .automatic:
+      track = catalog.tracks.first { $0.kind == .video }?.id
+      state = track == nil ? .unavailable : .available
+      reason = track == nil ? .trackMissing : nil
+    case .specified(let id):
+      track = id
+      state = .available
+      reason = nil
+    case .disabled:
+      track = nil
+      state = .disabled
+      reason = nil
+    case .unavailable(let why):
+      track = nil
+      state = .unavailable
+      reason = why
+    }
+    let result = TrackSelectionResult(
+      sourceID: command.sourceID,
+      requestRevision: command.requestRevision, appliedRevision: command.requestRevision,
+      outputRevision: command.requestRevision, appliedTrack: track, availability: state,
+      reason: reason)
+    DispatchQueue.global().async { [self] in
+      _ = events.selections.send(.videoSelection(result, generation: startedGeneration))
+      lock.withLock {
+        initialVideoAcknowledged = true
+        lock.broadcast()
+      }
     }
   }
 }

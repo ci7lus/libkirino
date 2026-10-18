@@ -9,6 +9,7 @@ final class HTTPFixtureServer: @unchecked Sendable {
       reopenIgnored, noValidator, persistent, persistentDelayed
   }
   let body: Data
+  private let reconnectBody: Data?
   private let mode: Mode
   private let redirect: URL?
   private let initialBytes: Int
@@ -28,8 +29,9 @@ final class HTTPFixtureServer: @unchecked Sendable {
 
   init(
     _ mode: Mode, size: Int = 512 * 1024, redirect: URL? = nil, body: Data? = nil,
-    initialBytes: Int = 4096, stallRange: Range<Int>? = nil
+    initialBytes: Int = 4096, stallRange: Range<Int>? = nil, reconnectBody: Data? = nil
   ) throws {
+    self.reconnectBody = reconnectBody
     self.mode = mode
     self.redirect = redirect
     self.initialBytes = initialBytes
@@ -115,6 +117,9 @@ final class HTTPFixtureServer: @unchecked Sendable {
   }
 
   private func respond(_ connection: NWConnection, request: String) {
+    let body = lock.withLock {
+      requestHeaders.count > 1 ? (reconnectBody ?? self.body) : self.body
+    }
     if mode == .persistentDelayed {
       let prefix = body.prefix(initialBytes)
       lock.withLock { delayedBodies.append((connection, Data(body.dropFirst(prefix.count)))) }

@@ -203,6 +203,14 @@ void KirinoAnalysis::refresh_state() {
   for (size_t i = 0; i < items.size(); ++i) {
     *items[i] = acquisition(states[i]);
     items[i]->reasons |= reasons[i];
+    if (stale_kinds & (1u << i))
+      items[i]->state = KIRINO_ACQUISITION_STALE;
+    if (limited_kinds & (1u << i)) {
+      items[i]->reasons |= KIRINO_ACQUISITION_REASON_LIMIT;
+      if (items[i]->state == KIRINO_ACQUISITION_UNOBSERVED ||
+          items[i]->state == KIRINO_ACQUISITION_AVAILABLE)
+        items[i]->state = KIRINO_ACQUISITION_PARTIAL;
+    }
   }
   next.finished = finished;
   next.terminal_status = terminal;

@@ -671,3 +671,19 @@ extern "C" CMSampleBufferRef kirino_apple_media_sample(const KirinoAppleMedia *m
 }
 
 extern "C" void kirino_apple_media_release(KirinoAppleMedia *media) { delete media; }
+
+extern "C" void kirino_apple_worker_input_info(const KirinoAppleWorker *worker,
+                                               KirinoInputInfo *out) {
+  kirino_demux_input_info(worker ? worker->demux.get() : nullptr, out);
+}
+
+extern "C" KirinoStatus kirino_apple_worker_query_analysis(const KirinoAppleWorker *worker,
+                                                           KirinoAcquisitionSummary *out) {
+  return kirino_demux_query_analysis(worker ? worker->demux.get() : nullptr, out);
+}
+
+extern "C" KirinoStatus kirino_apple_worker_analysis_snapshot(KirinoAppleWorker *worker,
+                                                              uint32_t flags,
+                                                              KirinoSISnapshot **out) {
+  return kirino_demux_analysis_snapshot(worker ? worker->demux.get() : nullptr, flags, out);
+}

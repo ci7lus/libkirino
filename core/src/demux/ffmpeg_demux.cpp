@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "demux/demux_internal.hpp"
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <new>
 
@@ -108,7 +109,56 @@ AVProgram *KirinoDemux::selected() const noexcept {
 }
 
 KirinoStatus KirinoDemux::initialize() {
-  Operation operation(io, config.max_prepare_bytes, config.max_prepare_milliseconds);
+  const auto started = std::chrono::steady_clock::now();
+  if (config.input) {
+    kirino_input_retain(config.input);
+    input.reset(config.input);
+  } else {
+    KirinoInputConfig probe{};
+    probe.max_probe_bytes = std::min<uint64_t>(config.max_prepare_bytes, 256 * 1024);
+    probe.max_probe_milliseconds = config.max_prepare_milliseconds;
+    if (config.observer)
+      probe.identity = kirino_analysis_identity(config.observer);
+    auto source = io.original_source();
+    KirinoInput *created = nullptr;
+    auto status = kirino_input_create(&source, &probe, &created);
+    if (status != KIRINO_OK)
+      return status;
+    input.reset(created);
+  }
+  auto probed = kirino_input_probe(input.get());
+  KirinoInputInfo info{};
+  kirino_input_info(input.get(), &info);
+  if (probed != KIRINO_OK)
+    return probed == KIRINO_END && info.observed_bytes ? KIRINO_UNSUPPORTED : probed;
+  if (kirino_demux_input_support(&info) != KIRINO_DEMUX_INPUT_SUPPORTED)
+    return KIRINO_UNSUPPORTED;
+  if (config.observer) {
+    KirinoAcquisitionSummary summary{};
+    auto status = kirino_analysis_query(config.observer, &summary);
+    if (status != KIRINO_OK || summary.observation.source.value != info.source.value)
+      return KIRINO_INVALID_DATA;
+    kirino_analysis_retain(config.observer);
+    analysis.reset(config.observer);
+  } else {
+    KirinoAnalysisConfig requested{};
+    requested.identity = input->identity;
+    requested.service_id = config.service_id;
+    requested.mode = KIRINO_ANALYSIS_CONTINUOUS;
+    KirinoAnalysis *created = nullptr;
+    auto status = kirino_analysis_create(&requested, &created);
+    if (status != KIRINO_OK)
+      return status;
+    analysis.reset(created);
+  }
+  io.attach(kirino_input_source(input.get()), analysis.get());
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - started)
+                           .count();
+  if (elapsed >= config.max_prepare_milliseconds)
+    return KIRINO_LIMIT;
+  Operation operation(io, config.max_prepare_bytes,
+                      config.max_prepare_milliseconds - uint32_t(elapsed));
   auto *buffer = static_cast<unsigned char *>(av_malloc(32768));
   if (!buffer)
     return KIRINO_NO_MEMORY;
@@ -136,7 +186,8 @@ KirinoStatus KirinoDemux::initialize() {
   format->probesize =
       static_cast<int64_t>(std::clamp<uint64_t>(config.max_prepare_bytes / 4, 32, 1024 * 1024));
   // Media readiness must not wait for sparse unrelated data/subtitle streams.
-  // Keep the caller's wall-clock/byte limits, with a short media probe interval.
+  // Keep the caller's wall-clock/byte limits, with a short media probe
+  // interval.
   format->max_analyze_duration =
       static_cast<int64_t>(std::min(config.max_prepare_milliseconds, 500u)) * 1000;
   format->duration_probesize =

@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "si/ts_observer.hpp"
+#include "si_fixture.hpp"
+#include <iostream>
+using namespace si_test;
+
+static KirinoAcquisitionSummary query(KirinoAnalysis *a) {
+  KirinoAcquisitionSummary q{};
+  CHECK_EQ(kirino_analysis_query(a, &q), KIRINO_OK);
+  return q;
+}
+
+static void physical_intervals_and_partial_sections() {
+  KirinoAnalysisConfig config{};
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  auto a = analysis(&config);
+  kirino::TSObserver observer(a.get());
+  Input i;
+  i.add(0, pat());
+  i.add(0x100, pmt());
+  i.add(0x11, sdt());
+  CHECK_EQ(observer.observe(i.bytes, 500), KIRINO_OK);
+  auto first = query(a.get());
+  CHECK_EQ(first.services.state, KIRINO_ACQUISITION_AVAILABLE);
+  auto old = snapshot(a.get());
+  auto long_sdt = sdt(1, Bytes(180, 0xa2));
+  auto fragment = packet(0x11, 1, true, std::span(long_sdt).first(183));
+  CHECK_EQ(observer.observe(fragment, 500 + i.bytes.size()), KIRINO_OK);
+  CHECK_EQ(query(a.get()).services.state, KIRINO_ACQUISITION_PARTIAL);
+  CHECK_EQ(observer.seek(9000), KIRINO_OK);
+  auto second = query(a.get());
+  CHECK_EQ(second.observation.source.value, first.observation.source.value);
+  CHECK_GT(second.observation.acquisition_epoch, first.observation.acquisition_epoch);
+  CHECK_EQ(second.services.state, KIRINO_ACQUISITION_UNOBSERVED);
+  auto tail = packet(0x11, 2, false, std::span(long_sdt).subspan(183));
+  CHECK_EQ(observer.observe(tail, 9000), KIRINO_OK);
+  CHECK_EQ(query(a.get()).services.state, KIRINO_ACQUISITION_UNOBSERVED);
+  // A reread at the same physical offset starts another acquisition.
+  CHECK_EQ(observer.observe(i.bytes, 9000), KIRINO_OK);
+  auto third = query(a.get());
+  CHECK_GT(third.observation.acquisition_epoch, second.observation.acquisition_epoch);
+  CHECK_EQ(third.services.state, KIRINO_ACQUISITION_AVAILABLE);
+  // A successful seek is an explicit boundary even at the expected offset.
+  CHECK_EQ(observer.seek(9000 + i.bytes.size()), KIRINO_OK);
+  CHECK_GT(query(a.get()).observation.acquisition_epoch, third.observation.acquisition_epoch);
+  a.reset();
+  CHECK_EQ(view(old).services[0].name.raw[1], 'A');
+}
+
+static void continuous_input_exceeds_finite_budget() {
+  KirinoAnalysisConfig config{};
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  auto live = analysis(&config), finite = analysis();
+  Input block;
+  for (size_t n = 0; n < 128; ++n)
+    block.add(0x1fff, {});
+  const uint64_t bound = 64 * 1024 * 1024 + block.bytes.size();
+  KirinoStatus finite_status = KIRINO_OK;
+  for (uint64_t offset = 0; offset < bound; offset += block.bytes.size()) {
+    CHECK_EQ(kirino_analysis_feed(live.get(), block.bytes.data(), block.bytes.size(), offset),
+             KIRINO_OK);
+    if (finite_status == KIRINO_OK)
+      finite_status =
+          kirino_analysis_feed(finite.get(), block.bytes.data(), block.bytes.size(), offset);
+  }
+  CHECK_EQ(finite_status, KIRINO_LIMIT);
+  CHECK(!query(live.get()).finished);
+  CHECK_EQ(kirino_analysis_begin_epoch(finite.get(), 0, nullptr), KIRINO_UNSUPPORTED);
+}
+
+static void bounded_observer_and_retained_generations() {
+  KirinoAnalysisConfig config{};
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  config.max_sections = 2;
+  config.max_parsed_bytes = 4096;
+  auto a = analysis(&config);
+  Input initial;
+  initial.add(0, pat());
+  initial.add(0x100, pmt());
+  initial.pad();
+  feed(a.get(), initial);
+  auto retained = snapshot(a.get());
+  uint64_t offset = initial.bytes.size();
+  for (unsigned n = 1; n <= 100; ++n) {
+    Input next;
+    next.cc[0] = n;
+    next.add(0, pat(n & 31));
+    CHECK_EQ(kirino_analysis_feed(a.get(), next.bytes.data(), next.bytes.size(), offset),
+             KIRINO_OK);
+    offset += next.bytes.size();
+  }
+  CHECK(!query(a.get()).finished);
+  CHECK_EQ(view(retained).service_count, 1);
+  KirinoAnalysisProgress p{};
+  CHECK_EQ(kirino_analysis_progress(a.get(), &p), KIRINO_OK);
+  CHECK_LE(p.retained_parsed_bytes, config.max_parsed_bytes);
+  CHECK(query(a.get()).pmt.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
+  CHECK_EQ(query(a.get()).pmt.state, KIRINO_ACQUISITION_STALE);
+}
+
+static void unknown_codec_does_not_block_si() {
+  auto a = analysis();
+  Input i;
+  i.add(0, pat());
+  i.add(0x100, section(2, 100, 0, 0, 0, {0xe1, 1, 0xf0, 0, 0x99, 0xe1, 1, 0xf0, 0}));
+  i.add(0x11, sdt());
+  feed(a.get(), i);
+  auto s = snapshot(a.get());
+  CHECK_EQ(query(a.get()).pmt.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(view(s).services[0].components[0].stream_type, 0x99);
+}
+
+int main() {
+  physical_intervals_and_partial_sections();
+  continuous_input_exceeds_finite_budget();
+  bounded_observer_and_retained_generations();
+  unknown_codec_does_not_block_si();
+  std::cout << "si_observer: 4/4 passed\n";
+}

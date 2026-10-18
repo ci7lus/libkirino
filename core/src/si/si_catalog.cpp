@@ -202,6 +202,8 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
         true};
     clock_offset = observed.source_offset;
     clock_sequence = sequence;
+    limited_kinds &= ~(1u << 4);
+    stale_kinds &= ~(1u << 4);
     ++summary.content_revision;
     changed(false);
     return;
@@ -277,5 +279,8 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   t.published = std::move(t.pending);
   t.pending.clear();
   t.published_version = version;
+  unsigned kind = id == 0 ? 0 : id == 2 ? 1 : id == 0x42 ? 2 : 3;
+  limited_kinds &= ~(1u << kind);
+  stale_kinds &= ~(1u << kind);
   changed(true);
 }

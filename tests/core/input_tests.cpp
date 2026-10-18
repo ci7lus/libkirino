@@ -2,6 +2,7 @@
 #include "check.hpp"
 #include "demux/demux_internal.hpp"
 #include "kirino/demux.h"
+#include "si_fixture.hpp"
 #include "ts_fixture.hpp"
 #include <atomic>
 #include <chrono>
@@ -204,6 +205,107 @@ void demux_cancel_wakes_active_read() {
   CHECK_EQ(stream.memory.references, 1);
 }
 
+void prefix_observed_once_and_actual_seek() {
+  si_test::Input bytes;
+  bytes.add(0, si_test::pat());
+  bytes.add(0x100, si_test::pmt());
+  bytes.add(0x11, si_test::sdt());
+  bytes.add(0x1fff, {});
+  bytes.add(0x1fff, {});
+  fixture::MemorySource memory(bytes.bytes);
+  auto source = memory.source();
+  KirinoInput *input = nullptr;
+  CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> owner(input, kirino_input_release);
+  CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
+  KirinoAnalysisConfig config{};
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  config.identity = input->identity;
+  auto analysis = si_test::analysis(&config);
+  kirino::SourceIO io(source);
+  io.attach(kirino_input_source(input), analysis.get());
+  KirinoAnalysisProgress p{};
+  CHECK_EQ(kirino_analysis_progress(analysis.get(), &p), KIRINO_OK);
+  CHECK_EQ(p.input_bytes, 0);
+  std::array<uint8_t, 4096> out;
+  int count = io.read(out.data(), int(out.size()));
+  CHECK_EQ(count, bytes.bytes.size());
+  CHECK(std::equal(bytes.bytes.begin(), bytes.bytes.end(), out.begin()));
+  CHECK_EQ(kirino_analysis_progress(analysis.get(), &p), KIRINO_OK);
+  CHECK_EQ(p.input_bytes, bytes.bytes.size());
+  auto first = p.observation;
+  CHECK_EQ(io.seek(188, SEEK_SET), 188);
+  CHECK_EQ(kirino_analysis_progress(analysis.get(), &p), KIRINO_OK);
+  CHECK_EQ(p.observation.source.value, first.source.value);
+  CHECK_GT(p.observation.acquisition_epoch, first.acquisition_epoch);
+  CHECK_EQ(p.input_bytes, 0);
+  CHECK_GT(io.read(out.data(), int(out.size())), 0);
+  auto before_size_query = p.observation.acquisition_epoch;
+  CHECK_EQ(io.seek(0, AVSEEK_SIZE), bytes.bytes.size());
+  CHECK_EQ(kirino_analysis_progress(analysis.get(), &p), KIRINO_OK);
+  CHECK_EQ(p.observation.acquisition_epoch, before_size_query);
+}
+
+void non_ts_has_no_backend() {
+  fixture::Bytes bytes;
+  for (unsigned n = 0; n < 3; ++n)
+    bytes.insert(bytes.end(), {0x7f, 0xff, 0, 1, 0xff});
+  fixture::MemorySource memory(std::move(bytes));
+  auto source = memory.source();
+  KirinoDemux demux(source, nullptr);
+  CHECK_EQ(demux.initialize(), KIRINO_UNSUPPORTED);
+  CHECK(!demux.format);
+  CHECK(!demux.avio);
+  KirinoInputInfo info{};
+  kirino_demux_input_info(&demux, &info);
+  CHECK_EQ(info.outer, KIRINO_OUTER_TLV);
+  CHECK_EQ(kirino_demux_input_support(&info), KIRINO_DEMUX_TRANSPORT_UNSUPPORTED);
+}
+
+void live_reads_continue_after_si_budget() {
+  fixture::MemorySource memory(fixture::multiplex(false));
+  memory.finite = false;
+  memory.seekable = false;
+  auto source = memory.source();
+  KirinoAnalysisConfig observer_config{};
+  observer_config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  observer_config.max_parsed_bytes = 128;
+  auto observer = si_test::analysis(&observer_config);
+  KirinoDemuxConfig config{};
+  config.observer = observer.get();
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
+  for (unsigned n = 0; n < 20; ++n) {
+    KirinoPacket *packet = nullptr;
+    CHECK_EQ(kirino_demux_next(raw, &packet), KIRINO_OK);
+    CHECK_GT(kirino_packet_view(packet)->payload_size, 0);
+    kirino_packet_release(packet);
+  }
+  KirinoAcquisitionSummary q{};
+  CHECK_EQ(kirino_analysis_query(observer.get(), &q), KIRINO_OK);
+  CHECK(!q.finished);
+  CHECK(q.pat.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
+}
+
+void public_seek_starts_acquisition() {
+  fixture::MemorySource memory(fixture::multiplex(false));
+  auto source = memory.source();
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, nullptr, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
+  KirinoAcquisitionSummary before{}, after{};
+  CHECK_EQ(kirino_demux_query_analysis(raw, &before), KIRINO_OK);
+  CHECK(before.observation.source.value != 0);
+  // FFmpeg's finite duration probe already made physical seeks.
+  CHECK_GT(before.observation.acquisition_epoch, 1);
+  KirinoTime actual{};
+  CHECK_EQ(kirino_demux_seek(raw, {1, 1, 0, true}, &actual), KIRINO_OK);
+  CHECK_EQ(kirino_demux_query_analysis(raw, &after), KIRINO_OK);
+  CHECK_EQ(after.observation.source.value, before.observation.source.value);
+  CHECK_GT(after.observation.acquisition_epoch, before.observation.acquisition_epoch);
+}
+
 } // namespace
 
 int main() {
@@ -214,7 +316,11 @@ int main() {
     empty_finite_eof();
     demux_cancel_wakes_active_read();
     error_classification_after_eof();
-    std::cout << "PASS input 6\n";
+    prefix_observed_once_and_actual_seek();
+    non_ts_has_no_backend();
+    live_reads_continue_after_si_budget();
+    public_seek_starts_acquisition();
+    std::cout << "PASS input 10\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

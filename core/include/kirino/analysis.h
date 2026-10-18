@@ -50,9 +50,12 @@ typedef struct {
   uint64_t input_bytes, next_offset, sequence, invalid_sections;
   uint64_t clock_observed_offset, clock_observation_sequence;
   size_t retained_wire_bytes, retained_parsed_bytes, snapshot_bytes, outstanding_snapshots;
+  uint64_t discarded_input_bytes, evicted_sections;
 } KirinoAnalysisProgress;
 
 enum { KIRINO_SNAPSHOT_RAW = 1u };
+
+typedef enum { KIRINO_ANALYSIS_FINITE, KIRINO_ANALYSIS_CONTINUOUS } KirinoAnalysisMode;
 
 typedef struct {
   uint16_t service_id;             /* 0 observes all services. */
@@ -63,6 +66,7 @@ typedef struct {
   size_t max_parsed_bytes;         /* Shared parsed nodes and view arrays. */
   size_t max_snapshots, max_snapshot_bytes; /* Outstanding distinct handles
      and all shared snapshot storage. Zero selects each default. */
+  KirinoAnalysisMode mode;
 } KirinoAnalysisConfig;
 
 typedef struct {
@@ -137,8 +141,10 @@ typedef struct {
 
 /* Single-threaded feed/snapshot/finish per handle. Feed contiguous physical
  * bytes of 188/192/204-byte TS, beginning at any offset. Discontinuities
- * require a new handle. Local section corruption is counted and discarded, not
- * fatal. LIMIT is terminal; finish preserves partial acquisition at EOF. No
+ * require a new handle in finite mode, or begin_epoch in continuous mode.
+ * Local corruption is counted and discarded. Finite LIMIT is terminal;
+ * continuous storage pressure drops SI observations and reports missing/stale
+ * acquisition while transport reads continue. finish preserves partial EOF. No
  * I/O, media decoder, GPU or playback clock is created by these functions. */
 KirinoStatus kirino_analysis_create(const KirinoAnalysisConfig *, KirinoAnalysis **);
 KirinoStatus kirino_analysis_feed(KirinoAnalysis *, const uint8_t *, size_t, uint64_t offset);
@@ -147,6 +153,11 @@ KirinoStatus kirino_analysis_query(const KirinoAnalysis *, KirinoAcquisitionSumm
 KirinoStatus kirino_analysis_progress(const KirinoAnalysis *, KirinoAnalysisProgress *);
 KirinoStatus kirino_analysis_snapshot(KirinoAnalysis *, uint32_t flags, KirinoSISnapshot **);
 KirinoStatus kirino_analysis_finish(KirinoAnalysis *);
+KirinoStatus kirino_analysis_begin_epoch(KirinoAnalysis *, uint64_t first_offset,
+                                         KirinoObservationID *);
+void kirino_analysis_retain(KirinoAnalysis *);
+/* Borrowed owner, valid until this handle's final destroy. */
+KirinoSourceIdentity *kirino_analysis_identity(const KirinoAnalysis *);
 void kirino_analysis_destroy(KirinoAnalysis *);
 /* Every view pointer is immutable and valid until the last snapshot release.
  * A retained snapshot survives later feeds and destruction of its analysis. */

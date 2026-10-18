@@ -30,6 +30,10 @@ struct KirinoCatalog {
 struct KirinoDemux {
   kirino::SourceIO io;
   KirinoDemuxConfig config;
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input{nullptr,
+                                                                      kirino_input_release};
+  std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> analysis{
+      nullptr, kirino_analysis_destroy};
   AVFormatContext *format = nullptr;
   AVIOContext *avio = nullptr;
   uint16_t selected_service = 0;

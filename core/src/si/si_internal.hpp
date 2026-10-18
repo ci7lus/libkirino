@@ -116,6 +116,7 @@ struct KirinoSISnapshot {
 };
 
 struct KirinoAnalysis {
+  std::atomic<size_t> references{1};
   KirinoAnalysisConfig config;
   KirinoSourceIdentity *identity = nullptr;
   KirinoAcquisitionSummary summary{};
@@ -129,6 +130,8 @@ struct KirinoAnalysis {
   uint64_t front_offset = 0, next_offset = 0, input_bytes = 0, invalid_sections = 0, sequence = 0,
            clock_offset = 0, clock_sequence = 0, roster_revision = 0;
   KirinoTime broadcast_time{};
+  uint32_t limited_kinds = 0, stale_kinds = 0;
+  uint64_t discarded_input_bytes = 0, evicted_sections = 0;
   size_t stride = 0, skip = 0, catalog_sections = 0;
   uint64_t collection_revision = 0;
   bool has_offset = false, finished = false;
@@ -142,6 +145,9 @@ struct KirinoAnalysis {
   size_t section_count() const;
   void enforce_limits() const;
   void refresh_state();
+  void begin_epoch(uint64_t, KirinoObservationID *);
+  void reclaim(unsigned stage);
+  void discard_input(size_t remaining);
   void changed(bool content);
   void pump(bool eof = false);
   void observe(std::span<const uint8_t>, uint64_t);

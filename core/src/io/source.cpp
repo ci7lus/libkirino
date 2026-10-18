@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "io/source_internal.hpp"
+#include "si/ts_observer.hpp"
 extern "C" {
 #include <libavformat/avio.h>
 #include <libavutil/error.h>
@@ -7,34 +8,49 @@ extern "C" {
 #include <cstdio>
 
 namespace kirino {
-SourceIO::SourceIO(const KirinoSource &source) : reader(source) {}
+SourceIO::SourceIO(const KirinoSource &source)
+    : original(source), reader(std::make_unique<InputReader>(source)) {}
 
 SourceIO::~SourceIO() = default;
 
-void SourceIO::begin(uint64_t bytes, uint32_t milliseconds) {
-  reader.begin(bytes, UINT64_MAX, milliseconds);
+void SourceIO::attach(const KirinoSource &source, KirinoAnalysis *analysis) {
+  auto next_reader = std::make_unique<InputReader>(source);
+  auto next_observer = std::make_unique<TSObserver>(analysis);
+  reader = std::move(next_reader);
+  observer = std::move(next_observer);
 }
 
-void SourceIO::end() { reader.end(); }
+void SourceIO::begin(uint64_t bytes, uint32_t milliseconds) {
+  reader->begin(bytes, UINT64_MAX, milliseconds);
+}
 
-void SourceIO::cancel() noexcept { reader.cancel(); }
+void SourceIO::end() { reader->end(); }
 
-void SourceIO::seek_completed() noexcept { reader.seek_completed(); }
+void SourceIO::cancel() noexcept { reader->cancel(); }
 
-bool SourceIO::interrupted() const noexcept { return reader.interrupted(); }
+void SourceIO::seek_completed() noexcept {
+  reader->seek_completed();
+  if (observer)
+    (void)observer->seek(cursor);
+}
 
-KirinoStatus SourceIO::status() const noexcept { return reader.status(); }
+bool SourceIO::interrupted() const noexcept { return reader->interrupted(); }
 
-KirinoSourceInfo SourceIO::info() const noexcept { return reader.info(); }
+KirinoStatus SourceIO::status() const noexcept { return reader->status(); }
 
-void SourceIO::set_status(KirinoStatus status) noexcept { reader.set_status(status); }
+KirinoSourceInfo SourceIO::info() const noexcept { return reader->info(); }
+
+void SourceIO::set_status(KirinoStatus status) noexcept { reader->set_status(status); }
 
 int SourceIO::read(uint8_t *buffer, int capacity) noexcept {
   if (capacity <= 0)
     return AVERROR(EINVAL);
-  auto result = reader.read(buffer, size_t(capacity));
+  auto result = reader->read(buffer, size_t(capacity));
   switch (result.status) {
   case KIRINO_OK:
+    cursor = result.physical_offset + result.count;
+    if (observer)
+      (void)observer->observe({buffer, result.count}, result.physical_offset);
     return int(result.count);
   case KIRINO_END:
     return AVERROR_EOF;
@@ -69,11 +85,14 @@ int64_t SourceIO::seek(int64_t offset, int whence) noexcept {
     origin = KIRINO_SEEK_END;
   else
     return AVERROR(EINVAL);
-  auto result = reader.seek(offset, origin);
+  auto result = reader->seek(offset, origin);
   if (result.status == KIRINO_UNSUPPORTED)
     return AVERROR(ENOSYS);
   if (result.status != KIRINO_OK)
     return AVERROR(EIO);
+  cursor = uint64_t(result.actual_offset);
+  if (observer)
+    (void)observer->seek(cursor);
   return result.actual_offset;
 }
 } // namespace kirino

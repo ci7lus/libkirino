@@ -50,23 +50,34 @@ KirinoStatus kirino_analysis_feed(KirinoAnalysis *a, const uint8_t *data, size_t
       a->front_offset = offset;
       a->next_offset = offset;
     }
-    for (size_t n = 0; n < size;) {
-      if (a->input_bytes == a->config.max_input_bytes)
-        throw kirino::analysis::Limit{};
-      auto retained = a->retained_bytes();
-      if (retained >= a->config.max_bytes)
-        throw kirino::analysis::Limit{};
-      size_t target = a->stride ? 188 : 409;
-      size_t count = std::min({size - n, target - a->framing.size(), a->config.max_bytes - retained,
-                               size_t(std::min<uint64_t>(a->config.max_input_bytes - a->input_bytes,
-                                                         std::numeric_limits<size_t>::max()))});
-      for (size_t i = 0; i < count; ++i)
-        a->framing.push_back(data[n + i]);
-      a->input_bytes += count;
-      a->next_offset += count;
-      n += count;
-      a->pump();
-      a->enforce_limits();
+    size_t n = 0;
+    try {
+      for (; n < size;) {
+        bool finite = a->config.mode == KIRINO_ANALYSIS_FINITE;
+        if (finite && a->input_bytes == a->config.max_input_bytes)
+          throw kirino::analysis::Limit{};
+        auto retained = a->retained_bytes();
+        if (retained >= a->config.max_bytes)
+          throw kirino::analysis::Limit{};
+        size_t target = a->stride ? 188 : 409;
+        size_t input_left =
+            finite
+                ? size_t(std::min<uint64_t>(a->config.max_input_bytes - a->input_bytes, SIZE_MAX))
+                : SIZE_MAX;
+        size_t count = std::min(
+            {size - n, target - a->framing.size(), a->config.max_bytes - retained, input_left});
+        for (size_t i = 0; i < count; ++i)
+          a->framing.push_back(data[n + i]);
+        a->input_bytes += std::min(uint64_t(count), UINT64_MAX - a->input_bytes);
+        a->next_offset += count;
+        n += count;
+        a->pump();
+        a->enforce_limits();
+      }
+    } catch (const kirino::analysis::Limit &) {
+      if (a->config.mode == KIRINO_ANALYSIS_FINITE)
+        throw;
+      a->discard_input(size - n);
     }
     return KIRINO_OK;
   });
@@ -85,7 +96,8 @@ KirinoStatus kirino_analysis_progress(const KirinoAnalysis *a, KirinoAnalysisPro
   auto usage = a->budget->usage();
   *out = {a->summary.observation, a->input_bytes,  a->next_offset,    a->sequence,
           a->invalid_sections,    a->clock_offset, a->clock_sequence, a->retained_bytes(),
-          usage.parsed,           usage.storage,   usage.handles};
+          usage.parsed,           usage.storage,   usage.handles,     a->discarded_input_bytes,
+          a->evicted_sections};
   return KIRINO_OK;
 }
 
@@ -115,7 +127,31 @@ KirinoStatus kirino_analysis_finish(KirinoAnalysis *a) {
   });
 }
 
-void kirino_analysis_destroy(KirinoAnalysis *a) { delete a; }
+KirinoStatus kirino_analysis_begin_epoch(KirinoAnalysis *a, uint64_t offset,
+                                         KirinoObservationID *out) {
+  if (!a)
+    return KIRINO_INVALID_DATA;
+  if (a->config.mode != KIRINO_ANALYSIS_CONTINUOUS)
+    return KIRINO_UNSUPPORTED;
+  return boundary(nullptr, [&] {
+    a->begin_epoch(offset, out);
+    return KIRINO_OK;
+  });
+}
+
+void kirino_analysis_retain(KirinoAnalysis *a) {
+  if (a)
+    ++a->references;
+}
+
+KirinoSourceIdentity *kirino_analysis_identity(const KirinoAnalysis *a) {
+  return a ? a->identity : nullptr;
+}
+
+void kirino_analysis_destroy(KirinoAnalysis *a) {
+  if (a && --a->references == 0)
+    delete a;
+}
 
 const KirinoSISnapshotView *kirino_si_snapshot_view(const KirinoSISnapshot *s) {
   return s ? &s->view : nullptr;

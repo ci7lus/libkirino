@@ -86,3 +86,30 @@ extern "C" void kirino_catalog_release(KirinoCatalog *p) {
   if (p && p->references.fetch_sub(1, std::memory_order_acq_rel) == 1)
     delete p;
 }
+
+extern "C" void kirino_demux_input_info(const KirinoDemux *demux, KirinoInputInfo *out) {
+  if (out)
+    kirino_input_info(demux ? demux->input.get() : nullptr, out);
+}
+
+extern "C" KirinoDemuxInputSupport kirino_demux_input_support(const KirinoInputInfo *info) {
+  if (!info || info->state == KIRINO_INPUT_UNOBSERVED || info->state == KIRINO_INPUT_INSUFFICIENT)
+    return KIRINO_DEMUX_INPUT_UNOBSERVED;
+  if (info->state != KIRINO_INPUT_IDENTIFIED)
+    return KIRINO_DEMUX_INPUT_UNRECOGNIZED;
+  if (info->outer != KIRINO_OUTER_TS188 && info->outer != KIRINO_OUTER_TS192 &&
+      info->outer != KIRINO_OUTER_TS204)
+    return KIRINO_DEMUX_TRANSPORT_UNSUPPORTED;
+  return info->inner == KIRINO_INNER_TS ? KIRINO_DEMUX_INPUT_SUPPORTED
+                                        : KIRINO_DEMUX_INNER_UNSUPPORTED;
+}
+
+extern "C" KirinoStatus kirino_demux_query_analysis(const KirinoDemux *demux,
+                                                    KirinoAcquisitionSummary *out) {
+  return kirino_analysis_query(demux ? demux->analysis.get() : nullptr, out);
+}
+
+extern "C" KirinoStatus kirino_demux_analysis_snapshot(KirinoDemux *demux, uint32_t flags,
+                                                       KirinoSISnapshot **out) {
+  return kirino_analysis_snapshot(demux ? demux->analysis.get() : nullptr, flags, out);
+}

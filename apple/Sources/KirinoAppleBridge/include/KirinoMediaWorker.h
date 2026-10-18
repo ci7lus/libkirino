@@ -34,6 +34,12 @@ KirinoStatus kirino_apple_worker_open(const KirinoSource *, const KirinoAppleWor
                                       KirinoAppleWorker **);
 KirinoCatalog *kirino_apple_worker_catalog(const KirinoAppleWorker *);
 uint64_t kirino_apple_worker_catalog_revision(const KirinoAppleWorker *);
+/* Same dedicated worker as next; these never start media decoding. */
+void kirino_apple_worker_input_info(const KirinoAppleWorker *, KirinoInputInfo *);
+KirinoStatus kirino_apple_worker_query_analysis(const KirinoAppleWorker *,
+                                                KirinoAcquisitionSummary *);
+KirinoStatus kirino_apple_worker_analysis_snapshot(KirinoAppleWorker *, uint32_t flags,
+                                                   KirinoSISnapshot **);
 /* Transfers a reference, independent of the worker lifetime. */
 KirinoAppleCaptions *kirino_apple_worker_captions(const KirinoAppleWorker *);
 KirinoStatus kirino_apple_worker_next(KirinoAppleWorker *, KirinoAppleMedia **);

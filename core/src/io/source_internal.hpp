@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "input/input_internal.hpp"
+#include <kirino/analysis.h>
+#include <memory>
 
 namespace kirino {
+class TSObserver;
+
 class SourceIO {
 public:
   explicit SourceIO(const KirinoSource &);
@@ -17,8 +21,14 @@ public:
   KirinoStatus status() const noexcept;
   KirinoSourceInfo info() const noexcept;
   void set_status(KirinoStatus) noexcept;
+  void attach(const KirinoSource &, KirinoAnalysis *);
+
+  KirinoSource original_source() const noexcept { return original; }
 
 private:
-  InputReader reader;
+  KirinoSource original;
+  std::unique_ptr<InputReader> reader;
+  std::unique_ptr<TSObserver> observer;
+  uint64_t cursor = 0;
 };
 } // namespace kirino

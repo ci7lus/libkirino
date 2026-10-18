@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #ifndef KIRINO_DEMUX_H
 #define KIRINO_DEMUX_H
+#include "kirino/analysis.h"
 #include "kirino/source.h"
 #ifdef __cplusplus
 extern "C" {
@@ -11,12 +12,23 @@ extern "C" {
  */
 typedef struct KirinoDemux KirinoDemux;
 
+typedef enum {
+  KIRINO_DEMUX_INPUT_SUPPORTED,
+  KIRINO_DEMUX_INPUT_UNOBSERVED,
+  KIRINO_DEMUX_INPUT_UNRECOGNIZED,
+  KIRINO_DEMUX_TRANSPORT_UNSUPPORTED,
+  KIRINO_DEMUX_INNER_UNSUPPORTED
+} KirinoDemuxInputSupport;
+
 /* Zero values choose bounded defaults. service_id=0 selects the first playable
  * program in PAT order; broadcast service IDs are nonzero. */
 typedef struct {
   uint16_t service_id;
   uint64_t max_prepare_bytes, max_recovery_bytes;
   uint32_t max_prepare_milliseconds, max_recovery_milliseconds;
+  KirinoInput *input;       /* Optional classified input; retained. */
+  KirinoAnalysis *observer; /* Optional continuous observer; retained.
+     It must belong to the same source identity as input. */
 } KirinoDemuxConfig;
 
 /* Single worker per handle; only cancel may run concurrently. Open retains the
@@ -27,9 +39,14 @@ KirinoStatus kirino_demux_open(const KirinoSource *, const KirinoDemuxConfig *, 
 KirinoStatus kirino_demux_next(KirinoDemux *, KirinoPacket **);
 KirinoStatus kirino_demux_seek(KirinoDemux *, KirinoTime, KirinoTime *);
 KirinoStatus kirino_demux_catalog(KirinoDemux *, KirinoCatalog **);
+KirinoDemuxInputSupport kirino_demux_input_support(const KirinoInputInfo *);
+void kirino_demux_input_info(const KirinoDemux *, KirinoInputInfo *);
+KirinoStatus kirino_demux_query_analysis(const KirinoDemux *, KirinoAcquisitionSummary *);
+KirinoStatus kirino_demux_analysis_snapshot(KirinoDemux *, uint32_t flags, KirinoSISnapshot **);
 /* Compare selected-service track membership, kind, codec, time base and epoch
  * with an owned snapshot, without allocating. Codec payload/format changes are
- * handled by the decoder. Call on the same worker after next. NULL is changed. */
+ * handled by the decoder. Call on the same worker after next. NULL is changed.
+ */
 bool kirino_demux_catalog_changed(const KirinoDemux *, const KirinoCatalog *);
 void kirino_demux_cancel(KirinoDemux *);
 void kirino_demux_destroy(KirinoDemux *);

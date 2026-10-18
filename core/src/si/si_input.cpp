@@ -7,6 +7,8 @@ using namespace kirino::analysis;
 
 KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c)
     : config(c), assembler({188, 4096, 260, 16}) {
+  if (config.mode != KIRINO_ANALYSIS_FINITE && config.mode != KIRINO_ANALYSIS_CONTINUOUS)
+    throw kirino::api::Error{KIRINO_INVALID_DATA};
   if (!config.max_bytes)
     config.max_bytes = 1024 * 1024;
   if (!config.max_sections)
@@ -129,8 +131,29 @@ void KirinoAnalysis::observe(std::span<const uint8_t> packet, uint64_t offset) {
     throw Limit{};
   if (result.status == S::malformed)
     ++invalid_sections;
-  for (const auto &section : result.sections)
-    accept(section);
+  for (const auto &section : result.sections) {
+    for (unsigned stage = 0;; ++stage) {
+      try {
+        accept(section);
+        break;
+      } catch (const Limit &) {
+        if (config.mode == KIRINO_ANALYSIS_FINITE)
+          throw;
+        if (stage == 3) {
+          auto id = std::to_integer<uint8_t>(section.bytes[0]);
+          unsigned kind = id == 0                      ? 0
+                          : id == 2                    ? 1
+                          : id == 0x42                 ? 2
+                          : (id == 0x4e || id == 0x4f) ? 3
+                                                       : 4;
+          limited_kinds |= 1u << kind;
+          refresh_state();
+          break;
+        }
+        reclaim(stage);
+      }
+    }
+  }
   uint16_t pid = uint16_t(((packet[1] & 31) << 8) | packet[2]);
   auto fragment = assembler.partial_section(pid);
   std::optional<unsigned> kind;
@@ -161,4 +184,102 @@ void KirinoAnalysis::observe(std::span<const uint8_t> packet, uint64_t offset) {
     partial_kinds.erase(found);
     refresh_state();
   }
+}
+
+void KirinoAnalysis::begin_epoch(uint64_t offset, KirinoObservationID *out) {
+  KirinoObservationID next{};
+  auto status = kirino::next_acquisition(*identity, next);
+  if (status != KIRINO_OK)
+    throw kirino::api::Error{status};
+  for (auto pid : pmt_pids)
+    assembler.unsubscribe(pid);
+  assembler.reset();
+  pmt_pids.clear();
+  tables.clear();
+  current_pat.reset();
+  partial_kinds.clear();
+  framing.clear();
+  stride = skip = catalog_sections = 0;
+  content_cache.reset();
+  typed_roster_cache.reset();
+  raw_roster_cache.reset();
+  ++collection_revision;
+  ++roster_revision;
+  summary = {};
+  summary.observation = next;
+  front_offset = next_offset = offset;
+  has_offset = true;
+  input_bytes = invalid_sections = sequence = clock_offset = clock_sequence = 0;
+  discarded_input_bytes = evicted_sections = 0;
+  limited_kinds = stale_kinds = 0;
+  broadcast_time = {};
+  finished = false;
+  terminal = KIRINO_OK;
+  if (out)
+    *out = next;
+}
+
+void KirinoAnalysis::reclaim(unsigned stage) {
+  bool content = false, any = false;
+  for (auto it = tables.begin(); it != tables.end();) {
+    auto &[key, t] = *it;
+    if (stage == 0) {
+      if (!t.pending.empty()) {
+        evicted_sections += t.pending.size();
+        unsigned kind = key.id == 0                          ? 0
+                        : key.id == 2                        ? 1
+                        : key.id == 0x42                     ? 2
+                        : (key.id == 0x4e || key.id == 0x4f) ? 3
+                                                             : 4;
+        limited_kinds |= 1u << kind;
+        t.pending.clear();
+        any = true;
+      }
+      ++it;
+      continue;
+    }
+    bool unused = (key.id == 0 && (!current_pat || key != *current_pat)) ||
+                  (key.id == 2 && !pmt_pids.contains(key.pid)) ||
+                  ((key.id == 2 || key.id == 0x4e || key.id == 0x4f) && config.service_id &&
+                   key.extension != config.service_id);
+    if (stage == 1 && !unused) {
+      ++it;
+      continue;
+    }
+    unsigned kind = key.id == 0                          ? 0
+                    : key.id == 2                        ? 1
+                    : key.id == 0x42                     ? 2
+                    : (key.id == 0x4e || key.id == 0x4f) ? 3
+                                                         : 4;
+    limited_kinds |= 1u << kind;
+    if (!t.published.empty()) {
+      stale_kinds |= 1u << kind;
+      content = true;
+    }
+    evicted_sections += t.published.size() + t.pending.size();
+    if (current_pat && key == *current_pat)
+      current_pat.reset();
+    it = tables.erase(it);
+    any = true;
+  }
+  if (any)
+    changed(content);
+  else
+    refresh_state();
+}
+
+void KirinoAnalysis::discard_input(size_t remaining) {
+  // SI backpressure never blocks transport delivery. Drop the unfinished
+  // observation interval and reacquire from the next sync boundary.
+  discarded_input_bytes +=
+      std::min(uint64_t(remaining + framing.size()), UINT64_MAX - discarded_input_bytes);
+  input_bytes += std::min(uint64_t(remaining), UINT64_MAX - input_bytes);
+  next_offset += remaining;
+  front_offset = next_offset;
+  framing.clear();
+  assembler.reset();
+  partial_kinds.clear();
+  stride = skip = 0;
+  limited_kinds |= 31;
+  refresh_state();
 }

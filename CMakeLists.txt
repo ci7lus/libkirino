@@ -8,6 +8,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 include(CTest)
 option(KIRINO_ANALYSIS_ONLY "Build standalone SI analysis without media dependencies" OFF)
+# Apple iconv is a separate system library. A static-library try-compile in
+# an iOS cross build cannot establish that libSystem exports its functions.
+if(APPLE)
+  set(Iconv_IS_BUILT_IN FALSE)
+endif()
 find_package(Iconv REQUIRED)
 set(KIRINO_ANALYSIS_SOURCES core/src/analysis/analysis_runner.cpp core/src/timing/media_clock.cpp core/src/timing/ts_clock_observer.cpp core/src/timing/program_projection.cpp core/src/timing/clock_map.cpp core/src/timing/timestamp_domain.cpp core/src/api/analysis_api.cpp
   core/src/catalog/identities.cpp core/src/catalog/catalog_views.cpp

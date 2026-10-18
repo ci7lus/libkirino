@@ -13,7 +13,10 @@ import SwiftUI
   var volume = 1.0
   var live = false
   var catalog: PlaybackCatalog?
-  var inputSummary = "", selectionSummary = "", receivedSummary = "", shownSummary = ""
+  var inputSummary = ""
+  var selectionSummary = ""
+  var receivedSummary = ""
+  var shownSummary = ""
   var receivedRevision: InformationStamp?
   private func refreshInformation(_ session: PlaybackSession) async {
     let input = await session.inputInformation()

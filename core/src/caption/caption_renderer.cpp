@@ -4,53 +4,41 @@
 #include <limits>
 using namespace aribcaption;
 
-KirinoStatus KirinoCaption::render(KirinoTime now, int w, int h, KirinoCaptionImage &out) {
-  if (now.epoch != config.epoch)
-    return KIRINO_CANCELLED;
-  int64_t pts = 0;
-  if (!kirino::caption::milliseconds(now, pts) || w <= 0 || h <= 0)
+KirinoStatus KirinoCaptionRenderer::render(const KirinoCaptionSnapshot &snapshot,
+                                           const KirinoCaptionRenderRequest &request,
+                                           KirinoCaptionImage &out) {
+  int w = request.width, h = request.height;
+  if (w <= 0 || h <= 0)
     return KIRINO_INVALID_DATA;
-  if (w > 1920 || h > 1080 || uint64_t(w) * uint64_t(h) > 1920 * 1080)
+  if (w > config.max_width || h > config.max_height ||
+      uint64_t(w) * uint64_t(h) > config.max_pixels)
     return KIRINO_LIMIT;
-  out.view.epoch = config.epoch;
+  const auto &s = snapshot.view;
+  auto budget = snapshot.reservation->budget;
+  out.reservation = std::make_unique<kirino::caption::Charge>(budget, sizeof(out), 0, 0, 1);
+  out.view.epoch = s.epoch;
+  out.view.document_serial = s.document_serial;
+  out.view.selection_revision = s.selection_revision;
+  out.view.render_revision = request.render_revision;
+  out.view.font_revision = request.font_revision;
   out.view.width = w;
   out.view.height = h;
-  out.view.start.epoch = out.view.end.epoch = config.epoch;
-  size_t index = 0;
-  Document *chosen = nullptr;
-  for (size_t i = 0; i < timeline.size(); ++i) {
-    if (timeline[i].caption->pts > pts)
-      break;
-    chosen = &timeline[i];
-    index = i;
+  out.view.start = s.start;
+  out.view.end = s.end;
+  out.view.language = s.language;
+  if (plane != s.plane) {
+    renderer = Renderer(context);
+    if (!renderer.Initialize(s.plane == KIRINO_CAPTION_PLANE_SUPERIMPOSE ? CaptionType::kSuperimpose
+                                                                         : CaptionType::kCaption))
+      return KIRINO_UNSUPPORTED;
+    plane = s.plane;
   }
-  if (!chosen)
+  renderer.Flush();
+  if (s.state != KIRINO_CAPTION_AVAILABLE || !snapshot.document)
     return KIRINO_OK;
-  const auto &caption = *chosen->caption;
-  int64_t end = INT64_MAX;
-  if (caption.wait_duration != DURATION_INDEFINITE) {
-    if (caption.wait_duration < 0 || caption.pts > INT64_MAX - caption.wait_duration)
-      return KIRINO_INVALID_DATA;
-    end = caption.pts + caption.wait_duration;
-  }
-  if (index + 1 < timeline.size())
-    end = std::min(end, timeline[index + 1].caption->pts);
-  out.view.start = {caption.pts, 1000, config.epoch, true};
-  out.view.end = {end, 1000, config.epoch, end != INT64_MAX};
-  out.view.language = caption.iso6392_language_code;
-  auto evict = [&] {
-    while (index > 0) {
-      retained -= timeline.front().charge;
-      timeline.pop_front();
-      --index;
-    }
-  };
-  if (pts >= end || caption.regions.empty()) {
-    renderer.Flush();
-    rendered_serial = 0;
-    evict();
-    return KIRINO_OK;
-  }
+  const auto &caption = *snapshot.document->caption;
+  size_t image_limit = std::min(config.max_image_bytes, snapshot.max_image_bytes);
+  size_t region_limit = std::min(config.max_regions, snapshot.max_regions);
   size_t estimate = 0;
   for (const auto &r : caption.regions) {
     if (r.width < 0 || r.height < 0)
@@ -58,33 +46,38 @@ KirinoStatus KirinoCaption::render(KirinoTime now, int w, int h, KirinoCaptionIm
     auto rw = uint64_t(std::ceil(double(r.width) * w / caption.plane_width)) + 32;
     auto rh = uint64_t(std::ceil(double(r.height) * h / caption.plane_height)) + 32;
     auto bytes = rw * rh * 4;
-    if (bytes > config.max_image_bytes || estimate > config.max_image_bytes - bytes)
+    if (bytes > image_limit || estimate > image_limit - bytes)
       return KIRINO_LIMIT;
-    estimate += bytes;
+    estimate += size_t(bytes);
   }
-  if (w != width || h != height || rendered_serial != chosen->serial) {
-    renderer.Flush();
-    rendered_serial = 0;
-    if (!renderer.SetFrameSize(w, h) || !renderer.AppendCaption(caption))
-      return KIRINO_INVALID_DATA;
-    width = w;
-    height = h;
-    rendered_serial = chosen->serial;
-  }
-  auto status = renderer.Render(pts, out.result);
+  auto workspace = std::make_unique<kirino::caption::Charge>(
+      budget, snapshot.document->reservation->documents, 0, estimate);
+  out.payload_reservation = std::make_unique<kirino::caption::Charge>(
+      budget, 2 * caption.regions.size() * (sizeof(KirinoCaptionRegionView) + sizeof(Image)), 0,
+      estimate);
+
+  struct Flush {
+    Renderer &renderer;
+
+    ~Flush() { renderer.Flush(); }
+  } cleanup{renderer};
+
+  if (!renderer.SetFrameSize(w, h) || !renderer.AppendCaption(caption))
+    return KIRINO_INVALID_DATA;
+  auto status = renderer.Render(caption.pts, out.result);
   if (status == RenderStatus::kError)
     return KIRINO_INVALID_DATA;
   if (status == RenderStatus::kNoImage)
     return KIRINO_OK;
-  if (out.result.images.size() > config.max_regions)
+  if (out.result.images.size() > region_limit)
     return KIRINO_LIMIT;
   size_t bytes = 0;
   for (const auto &i : out.result.images) {
-    if (i.width < 0 || i.height < 0 || i.stride < i.width * 4 ||
-        i.pixel_format != PixelFormat::kRGBA8888 || uint64_t(i.stride) * i.height > i.bitmap.size())
+    if (i.width < 0 || i.height < 0 || int64_t(i.stride) < int64_t(i.width) * 4 ||
+        i.pixel_format != PixelFormat::kRGBA8888 ||
+        uint64_t(i.stride) * uint64_t(i.height) > i.bitmap.size())
       return KIRINO_INVALID_DATA;
-    if (i.bitmap.size() > config.max_image_bytes ||
-        bytes > config.max_image_bytes - i.bitmap.size())
+    if (i.bitmap.size() > estimate || bytes > estimate - i.bitmap.size())
       return KIRINO_LIMIT;
     bytes += i.bitmap.size();
     out.regions.push_back(
@@ -92,8 +85,5 @@ KirinoStatus KirinoCaption::render(KirinoTime now, int w, int h, KirinoCaptionIm
   }
   out.view.regions = out.regions.data();
   out.view.region_count = out.regions.size();
-  // Retain the current document for repeat renders; past documents cannot
-  // reappear.
-  evict();
   return KIRINO_OK;
 }

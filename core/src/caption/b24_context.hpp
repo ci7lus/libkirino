@@ -51,6 +51,37 @@ struct Group {
   std::vector<uint8_t> body;
 };
 
+struct TimeControl {
+  uint8_t mode = 0;
+  int64_t milliseconds = 0;
+  bool has_clock = false;
+};
+
+inline bool time_control(const Group &g, TimeControl &out) {
+  if (g.body.empty())
+    return false;
+  out.mode = g.body[0] >> 6;
+  if (out.mode == 3)
+    return false;
+  bool management = (g.id & 15) == 0;
+  out.has_clock = management ? out.mode == 2 : out.mode != 0;
+  if (!out.has_clock)
+    return true;
+  if (g.body.size() < 6)
+    return false;
+  const auto *p = g.body.data() + 1;
+  for (unsigned i = 0; i < 5; ++i)
+    if ((p[i] >> 4) > 9 || (i < 4 && (p[i] & 15) > 9))
+      return false;
+  auto decimal = [](uint8_t x) { return (x >> 4) * 10 + (x & 15); };
+  auto hour = decimal(p[0]), minute = decimal(p[1]), second = decimal(p[2]);
+  if ((!management && hour >= 24) || minute >= 60 || second >= 60)
+    return false;
+  out.milliseconds =
+      ((int64_t(hour) * 60 + minute) * 60 + second) * 1000 + decimal(p[3]) * 10 + (p[4] >> 4);
+  return true;
+}
+
 struct Assembly {
   uint8_t id = 0, version = 0, last = 0, next = 0;
   bool active = false;
@@ -295,6 +326,9 @@ inline bool parse(const Group &group, Languages &catalog, size_t &loop,
   if (b.empty())
     return false;
   unsigned tmd = b[0] >> 6;
+  TimeControl control;
+  if (!time_control(group, control))
+    return false;
   bool management = (group.id & 0xf) == 0;
   size_t offset = 1 + ((management ? tmd == 2 : tmd == 1 || tmd == 2) ? 5 : 0);
   if (offset > b.size())

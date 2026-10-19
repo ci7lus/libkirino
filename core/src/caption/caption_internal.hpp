@@ -1,47 +1,105 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "b24_context.hpp"
-#include "kirino/caption.h"
+#include "caption_budget.hpp"
 #include <aribcaption/context.hpp>
 #include <aribcaption/decoder.hpp>
 #include <aribcaption/renderer.hpp>
+#include <array>
 #include <atomic>
 #include <deque>
 #include <memory>
 
+namespace kirino::caption {
+struct Document {
+  std::shared_ptr<Charge> reservation;
+  uint64_t serial = 0;
+  uint8_t tag = 0;
+  bool text_complete = true;
+  KirinoCaptionTimeBasis time_basis = KIRINO_CAPTION_TIME_PES;
+  int64_t start_lower = 0, start_upper = 0;
+  std::shared_ptr<const aribcaption::Caption> caption;
+};
+
+bool milliseconds(KirinoTime, int64_t &) noexcept;
+size_t charge(const aribcaption::Caption &) noexcept;
+} // namespace kirino::caption
+
+struct KirinoCaptionSnapshot {
+  std::atomic<size_t> references{1};
+  std::unique_ptr<kirino::caption::Charge> reservation;
+  KirinoCaptionSnapshotView view{};
+  std::array<KirinoCaptionLanguageView, 8> languages{};
+  std::shared_ptr<const kirino::caption::Document> document;
+  size_t max_image_bytes = 0, max_regions = 0;
+};
+
 struct KirinoCaptionImage {
-  std::atomic<unsigned> references{1};
+  std::atomic<size_t> references{1};
+  std::unique_ptr<kirino::caption::Charge> reservation;
+  std::unique_ptr<kirino::caption::Charge> payload_reservation;
   KirinoCaptionImageView view{};
   aribcaption::RenderResult result;
   std::vector<KirinoCaptionRegionView> regions;
 };
 
+struct KirinoCaptionRenderer {
+  KirinoCaptionRenderConfig config{};
+  aribcaption::Context context;
+  aribcaption::Renderer renderer;
+  KirinoCaptionPlane plane = KIRINO_CAPTION_PLANE_CAPTION;
+
+  explicit KirinoCaptionRenderer(KirinoCaptionRenderConfig c) : config(c), renderer(context) {}
+
+  KirinoStatus render(const KirinoCaptionSnapshot &, const KirinoCaptionRenderRequest &,
+                      KirinoCaptionImage &);
+};
+
 struct KirinoCaption {
-  struct Document {
-    uint64_t serial;
-    size_t charge;
-    std::unique_ptr<aribcaption::Caption> caption;
+  struct ResolvedTime {
+    int64_t lower = 0, upper = 0;
+    KirinoCaptionTimeBasis basis = KIRINO_CAPTION_TIME_PES;
+  };
+
+  struct Pending {
+    std::shared_ptr<kirino::caption::Charge> reservation;
+    uint64_t serial = 0;
+    uint8_t tag = 0;
+    KirinoTime detected{};
+    int64_t physical_offset = -1;
+    kirino_b24::TimeControl control{};
+    std::optional<int64_t> offset_ms;
+    std::shared_ptr<const KirinoClockEvidence> anchor;
+    KirinoClockStamp anchor_stamp{};
+    std::shared_ptr<aribcaption::Caption> caption;
   };
 
   KirinoCaptionConfig config;
+  kirino::caption::Budget budget;
+  std::unique_ptr<kirino::caption::Charge> context_reservation;
   aribcaption::Context context;
-  std::unique_ptr<aribcaption::Decoder> decoder;
-  aribcaption::Renderer renderer;
+  std::array<std::unique_ptr<aribcaption::Decoder>, 8> decoders;
   kirino_b24::State state;
-  std::deque<Document> timeline;
+  std::array<std::deque<std::shared_ptr<const kirino::caption::Document>>, 8> timeline;
+  std::deque<Pending> pending;
+  std::optional<int64_t> offset_ms;
   size_t retained = 0;
-  uint64_t serial = 0, rendered_serial = 0;
-  int width = 0, height = 0;
+  uint64_t serial = 0;
   KirinoTime assembly_pts{};
+  int64_t assembly_offset = -1;
   explicit KirinoCaption(KirinoCaptionConfig);
   KirinoStatus initialize();
-  KirinoStatus feed(const KirinoPacketView &);
-  KirinoStatus render(KirinoTime, int, int, KirinoCaptionImage &);
+  KirinoStatus feed(const KirinoPacketView &, const KirinoCaptionFeedClock *);
+  KirinoStatus select(const KirinoCaptionSelection &, KirinoTime, KirinoCaptionSnapshot &);
+  KirinoStatus update_clock(const KirinoCaptionFeedClock *);
+  KirinoStatus publish_ready(const KirinoCaptionFeedClock *);
+  std::optional<ResolvedTime> resolve_time(const Pending &, const KirinoCaptionFeedClock *) const;
   void reset(uint64_t);
-  std::unique_ptr<aribcaption::Decoder> stage(const kirino_b24::State &);
-};
+  std::unique_ptr<aribcaption::Decoder> stage(const kirino_b24::State &, uint8_t);
 
-namespace kirino::caption {
-bool milliseconds(KirinoTime, int64_t &) noexcept;
-size_t charge(const aribcaption::Caption &) noexcept;
-} // namespace kirino::caption
+  uint32_t kind() const { return config.plane == KIRINO_CAPTION_PLANE_SUPERIMPOSE ? 1 : 0; }
+
+  aribcaption::CaptionType caption_type() const {
+    return kind() ? aribcaption::CaptionType::kSuperimpose : aribcaption::CaptionType::kCaption;
+  }
+};

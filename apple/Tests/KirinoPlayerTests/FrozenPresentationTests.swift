@@ -523,7 +523,18 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
     defer { kirino_caption_destroy(captions) }
     var image: OpaquePointer?
     let time = KirinoTime(value: 1, timescale: 1, epoch: 0, valid: true)
-    XCTAssertEqual(kirino_caption_render(captions, time, 960, 540, &image), KIRINO_OK)
+    var snapshot: OpaquePointer?
+    XCTAssertEqual(kirino_caption_select(captions, nil, time, &snapshot), KIRINO_OK)
+    let selected = try XCTUnwrap(snapshot)
+    defer { kirino_caption_snapshot_release(selected) }
+    var renderer: OpaquePointer?
+    XCTAssertEqual(kirino_caption_renderer_create(nil, &renderer), KIRINO_OK)
+    let raster = try XCTUnwrap(renderer)
+    defer { kirino_caption_renderer_destroy(raster) }
+    var request = KirinoCaptionRenderRequest()
+    request.width = 960
+    request.height = 540
+    XCTAssertEqual(kirino_caption_snapshot_render(raster, selected, &request, &image), KIRINO_OK)
     return CaptionImage(adopting: try XCTUnwrap(image))
   }
 }

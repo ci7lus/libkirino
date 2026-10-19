@@ -1,0 +1,44 @@
+# libaribcaption 1.1.2, ISC file notices preserved.
+# Distinguish an undefined DRCS replacement from a literal Geta Mark.
+--- a/include/aribcaption/caption.hpp
++++ b/include/aribcaption/caption.hpp
+@@ -218,7 +218,8 @@
+ enum CaptionFlags : uint8_t {
+     kCaptionFlagsDefault = 0,
+     kCaptionFlagsClearScreen = 1u << 0,     ///< Screen should be cleared before the caption presentation
+-    kCaptionFlagsWaitDuration =  1u << 1    ///< The caption has a determined duration
++    kCaptionFlagsWaitDuration =  1u << 1,   ///< The caption has a determined duration
++    kCaptionFlagsIncompleteText = 1u << 2   ///< A missing DRCS was replaced by a Geta Mark
+ };
+ 
+ /**
+--- a/include/aribcaption/caption.h
++++ b/include/aribcaption/caption.h
+@@ -248,7 +248,8 @@
+ typedef enum aribcc_captionflags_t {
+     ARIBCC_CAPTIONFLAGS_DEFAULT = 0,
+     ARIBCC_CAPTIONFLAGS_CLEARSCREEN = 1u << 0,     ///< Screen should be cleared before the caption presentation
+-    ARIBCC_CAPTIONFLAGS_WAITDURATION =  1u << 1    ///< The caption has a determined duration
++    ARIBCC_CAPTIONFLAGS_WAITDURATION =  1u << 1,   ///< The caption has a determined duration
++    ARIBCC_CAPTIONFLAGS_INCOMPLETETEXT = 1u << 2   ///< A missing DRCS was replaced by a Geta Mark
+ } aribcc_captionflags_t;
+ 
+ /**
+--- a/src/decoder/decoder_impl.cpp
++++ b/src/decoder/decoder_impl.cpp
+@@ -1295,6 +1295,7 @@
+         auto iter = drcs_map.find(key);
+         if (iter == drcs_map.end()) {
+             // Unfindable DRCS character, insert Geta Mark instead
++            caption_->flags = static_cast<CaptionFlags>(caption_->flags | kCaptionFlagsIncompleteText);
+             PushCharacter(0x3013);
+         } else {
+             DRCS& drcs = iter->second;
+@@ -1320,6 +1321,7 @@
+         auto iter = drcs_maps_[0].find(static_cast<uint16_t>(ucs4));
+         if (iter == drcs_maps_[0].end()) {
+             // Unfindable DRCS character, insert Geta Mark instead
++            caption_->flags = static_cast<CaptionFlags>(caption_->flags | kCaptionFlagsIncompleteText);
+             PushCharacter(0x3013);
+         } else {
+             PushDRCSCharacter(ucs4, iter->second);

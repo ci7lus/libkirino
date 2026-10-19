@@ -432,7 +432,24 @@ struct KirinoAppleWorker {
       if (track.service_id != view.selected_service_id || track.kind != KIRINO_MEDIA_CAPTION)
         continue;
       KirinoAppleCaptions *raw = nullptr;
-      if (kirino_apple_captions_create(view.epoch, &raw) == KIRINO_OK) {
+      const auto &current = *kirino_media_catalog_view(common.get());
+      KirinoCaptionConfig config{};
+      config.epoch = view.epoch;
+      config.source = current.source;
+      config.observation = current.observation;
+      config.component = track_identity(current, track.service_id, track.track_id);
+      config.max_input_bytes = 256 * 1024;
+      config.max_retained_bytes = 4 * 1024 * 1024;
+      config.max_captions = 128;
+      config.max_image_bytes = 8 * 1024 * 1024;
+      config.max_regions = 128;
+      for (size_t n = 0; n < current.track_count; ++n)
+        if (current.tracks[n].id.value == config.component.value) {
+          config.plane = current.tracks[n].caption_plane;
+          config.has_caption_timing = current.tracks[n].has_caption_timing;
+          config.caption_timing = current.tracks[n].caption_timing;
+        }
+      if (kirino_apple_captions_create(&config, &raw) == KIRINO_OK) {
         captions.reset(raw);
         caption_track = track.track_id;
         caption_identity = track_identity(*kirino_media_catalog_view(common.get()),

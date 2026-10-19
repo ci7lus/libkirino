@@ -5,3 +5,4 @@
 | パッチ（適用順） | 対象と動作 |
 | --- | --- |
 | [0001-premultiply-region-canvas-fills](0001-premultiply-region-canvas-fills.patch) | 字幕領域の塗りつぶしでは、RGBの各成分にアルファを乗算してRGBAバッファーに書き込みます。 |
+| [0002-report-missing-drcs-text](0002-report-missing-drcs-text.patch) | 未定義のDRCSを下駄記号に置き換えた場合はフラグを付け、字幕本文に含まれる通常のU+3013と区別します。 |

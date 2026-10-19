@@ -43,6 +43,28 @@ inline Bytes statement(Bytes text = {0x1c, 0x44, 0x44, 0x0e, 0x81, 0x41}, uint8_
   return group(id, b);
 }
 
+inline Bytes bitmap_statement(uint8_t id = 1) {
+  Bytes drcs{1, 0x41, 0x21, 1, 0, 0, 8, 8, 255, 255, 255, 255, 255, 255, 255, 255};
+  Bytes text{0x1b, 0x28, 0x20, 0x41, 0x21};
+  Bytes units{0x1f, 0x30, 0, 0, uint8_t(drcs.size())};
+  units.insert(units.end(), drcs.begin(), drcs.end());
+  units.insert(units.end(), {0x1f, 0x20, 0, 0, uint8_t(text.size())});
+  units.insert(units.end(), text.begin(), text.end());
+  Bytes body{0, 0, 0, uint8_t(units.size())};
+  body.insert(body.end(), units.begin(), units.end());
+  return group(id, body);
+}
+
+inline Bytes image_bytes(const KirinoCaptionImage *image) {
+  Bytes out;
+  const auto &view = *kirino_caption_image_view(image);
+  for (size_t n = 0; n < view.region_count; ++n) {
+    const auto &region = view.regions[n];
+    out.insert(out.end(), region.rgba, region.rgba + region.size);
+  }
+  return out;
+}
+
 inline KirinoStatus feed(KirinoCaption *c, const Bytes &b, int64_t pts = 1000, uint64_t epoch = 0) {
   KirinoPacket p;
   p.view.codec = KIRINO_CODEC_ARIB_CAPTION;
@@ -50,7 +72,7 @@ inline KirinoStatus feed(KirinoCaption *c, const Bytes &b, int64_t pts = 1000, u
   p.view.pts = {pts, 1000, epoch, true};
   p.view.payload = b.data();
   p.view.payload_size = b.size();
-  return kirino_caption_feed(c, &p);
+  return kirino_caption_feed_at(c, &p, nullptr);
 }
 
 using Caption = std::unique_ptr<KirinoCaption, decltype(&kirino_caption_destroy)>;
@@ -63,10 +85,31 @@ inline Caption create(const KirinoCaptionConfig *config = nullptr) {
   return {p, kirino_caption_destroy};
 }
 
+inline KirinoStatus raster_at(KirinoCaption *c, KirinoTime at, int width, int height,
+                              KirinoCaptionImage **out) {
+  *out = nullptr;
+  KirinoCaptionSnapshot *s = nullptr;
+  auto status = kirino_caption_select(c, nullptr, at, &s);
+  if (status != KIRINO_OK)
+    return status;
+  std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)> snapshot(
+      s, kirino_caption_snapshot_release);
+  KirinoCaptionRenderer *r = nullptr;
+  status = kirino_caption_renderer_create(nullptr, &r);
+  if (status != KIRINO_OK)
+    return status;
+  std::unique_ptr<KirinoCaptionRenderer, decltype(&kirino_caption_renderer_destroy)> renderer(
+      r, kirino_caption_renderer_destroy);
+  KirinoCaptionRenderRequest request{};
+  request.width = width;
+  request.height = height;
+  return kirino_caption_snapshot_render(r, s, &request, out);
+}
+
 inline Image render(KirinoCaption *c, int64_t pts = 1000, int width = 960, int height = 540,
                     uint64_t epoch = 0) {
   KirinoCaptionImage *p = nullptr;
-  CHECK_EQ(kirino_caption_render(c, {pts, 1000, epoch, true}, width, height, &p), KIRINO_OK);
+  CHECK_EQ(raster_at(c, {pts, 1000, epoch, true}, width, height, &p), KIRINO_OK);
   CHECK(p);
   return {p, kirino_caption_image_release};
 }

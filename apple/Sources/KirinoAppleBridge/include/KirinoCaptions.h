@@ -12,8 +12,8 @@ typedef struct {
   KirinoStatus last_status;
 } KirinoAppleCaptionStats;
 
-/* Feed and render serialize this independently retained C5 track. */
-KirinoStatus kirino_apple_captions_create(uint64_t epoch, KirinoAppleCaptions **);
+/* Feed and snapshot capture serialize independently of raster. */
+KirinoStatus kirino_apple_captions_create(const KirinoCaptionConfig *, KirinoAppleCaptions **);
 KirinoStatus kirino_apple_captions_feed(KirinoAppleCaptions *, const KirinoPacket *);
 KirinoStatus kirino_apple_captions_render(KirinoAppleCaptions *, KirinoTime, int32_t width,
                                           int32_t height, KirinoCaptionImage **);

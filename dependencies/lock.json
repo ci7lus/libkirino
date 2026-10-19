@@ -66,6 +66,10 @@
         {
           "path": "dependencies/patches/libaribcaption/0001-premultiply-region-canvas-fills.patch",
           "sha256": "93f92a499f5d7d8fb5b5e2723177ca3cdf613594f6bf280527e2791084fc3cbf"
+        },
+        {
+          "path": "dependencies/patches/libaribcaption/0002-report-missing-drcs-text.patch",
+          "sha256": "9f3a75b430b2afdd1e8da8f97642137e918df70382a8fe27c72fec0a070005a9"
         }
       ],
       "configure": [

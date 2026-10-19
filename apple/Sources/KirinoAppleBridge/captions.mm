@@ -8,28 +8,35 @@
 struct KirinoAppleCaptions {
   std::atomic<unsigned> references{1};
   std::mutex mutex;
+  std::mutex raster_mutex;
   KirinoCaption *caption = nullptr;
+  KirinoCaptionRenderer *renderer = nullptr;
   uint64_t epoch;
   KirinoAppleCaptionStats stats{};
 
-  ~KirinoAppleCaptions() { kirino_caption_destroy(caption); }
+  ~KirinoAppleCaptions() {
+    kirino_caption_renderer_destroy(renderer);
+    kirino_caption_destroy(caption);
+  }
 };
 
-extern "C" KirinoStatus kirino_apple_captions_create(uint64_t epoch, KirinoAppleCaptions **out) {
+extern "C" KirinoStatus kirino_apple_captions_create(const KirinoCaptionConfig *config,
+                                                     KirinoAppleCaptions **out) {
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
+  if (!config)
+    return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
     auto store = std::make_unique<KirinoAppleCaptions>();
-    store->epoch = epoch;
-    KirinoCaptionConfig config{};
-    config.epoch = epoch;
-    config.max_input_bytes = 256 * 1024;
-    config.max_retained_bytes = 4 * 1024 * 1024;
-    config.max_captions = 128;
-    config.max_image_bytes = 8 * 1024 * 1024;
-    config.max_regions = 128;
-    auto status = kirino_caption_create(&config, &store->caption);
+    store->epoch = config->epoch;
+    auto status = kirino_caption_create(config, &store->caption);
+    if (status == KIRINO_OK) {
+      KirinoCaptionRenderConfig render_config{};
+      render_config.max_regions = config->max_regions;
+      render_config.max_image_bytes = config->max_image_bytes;
+      status = kirino_caption_renderer_create(&render_config, &store->renderer);
+    }
     if (status == KIRINO_OK)
       *out = store.release();
     return status;
@@ -41,7 +48,7 @@ extern "C" KirinoStatus kirino_apple_captions_feed(KirinoAppleCaptions *store,
   if (!store || !packet)
     return KIRINO_INVALID_DATA;
   std::lock_guard lock(store->mutex);
-  auto status = kirino_caption_feed(store->caption, packet);
+  auto status = kirino_caption_feed_at(store->caption, packet, nullptr);
   if (status == KIRINO_OK)
     ++store->stats.fed;
   else {
@@ -59,9 +66,21 @@ extern "C" KirinoStatus kirino_apple_captions_render(KirinoAppleCaptions *store,
   *out = nullptr;
   if (!store)
     return KIRINO_INVALID_DATA;
-  std::lock_guard lock(store->mutex);
   time.epoch = store->epoch;
-  return kirino_caption_render(store->caption, time, width, height, out);
+  KirinoCaptionSnapshot *raw = nullptr;
+  {
+    std::lock_guard lock(store->mutex);
+    auto status = kirino_caption_select(store->caption, nullptr, time, &raw);
+    if (status != KIRINO_OK)
+      return status;
+  }
+  std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)> snapshot(
+      raw, kirino_caption_snapshot_release);
+  KirinoCaptionRenderRequest request{};
+  request.width = width;
+  request.height = height;
+  std::lock_guard raster_lock(store->raster_mutex);
+  return kirino_caption_snapshot_render(store->renderer, raw, &request, out);
 }
 
 extern "C" KirinoAppleCaptionStats kirino_apple_captions_stats(KirinoAppleCaptions *store) {

@@ -108,6 +108,8 @@ def generate():
         return result
     (OUTPUT / 'live-tagged-a.ts').write_bytes(with_tags(first))
     (OUTPUT / 'live-tagged-b.ts').write_bytes(with_tags(encode(tool, 'live-new-pids', first_pid=512)))
+    captions.add_group_two(OUTPUT / 'steady.ts', OUTPUT / 'caption-two-planes.ts')
+    joins['two_caption_planes'] = (OUTPUT / 'caption-two-planes.ts').read_bytes()
     captions.add_captions(OUTPUT / 'steady.ts', OUTPUT / 'caption-base.ts')
     encode(tool, 'second-caption-base', offset=2, version=1)
     second = OUTPUT / 'second-caption-base.ts'
@@ -139,7 +141,9 @@ def generate():
         data = steady
         if recipe in joins:
             data = joins[recipe]
-            if recipe == 'wrap':
+            if recipe == 'two_caption_planes':
+                mutations.append({'operation': 'synthetic_caption_and_superimpose', 'languages': 2})
+            elif recipe == 'wrap':
                 mutations.append({'operation': 'timestamp_offset', 'seconds': (1 << 33) / 90000 - 2})
             else:
                 mutations.append({'operation': recipe, 'offset': len(first), 'before_seconds': 2})

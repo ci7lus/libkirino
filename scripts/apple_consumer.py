@@ -104,6 +104,15 @@ def embed(app, executable, libraries, macos, identity):
     return frameworks
 
 
+def copy_playback_probe(consumer, spec):
+    sources = sorted(p for p in (ROOT / 'examples/playback-probe').glob('*.swift')
+                     if p.name != 'Package.swift')
+    for source in sources:
+        shutil.copy2(source, consumer / source.name)
+    return spec.replace('sources: [Shared, macOS]',
+                        'sources: ' + json.dumps([source.name for source in sources]))
+
+
 def build(args):
     started = time.monotonic()
     destination = args.destination
@@ -138,8 +147,7 @@ def build(args):
     spec = (consumer / 'project.yml').read_text().replace(
         '../../apple', json.dumps(os.path.relpath(package or ROOT / 'apple', consumer)))
     if args.playback_seconds:
-        shutil.copy2(ROOT / 'examples/playback-probe/main.swift', consumer / 'main.swift')
-        spec = spec.replace('sources: [Shared, macOS]', 'sources: [main.swift]')
+        spec = copy_playback_probe(consumer, spec)
     (consumer / 'project.yml').write_text(spec)
     project = consumer / 'KirinoExample.xcodeproj'
     run([tool, 'generate', '--spec', consumer / 'project.yml'], log, env)

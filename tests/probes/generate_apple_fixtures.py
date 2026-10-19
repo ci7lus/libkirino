@@ -82,6 +82,50 @@ def add_captions(source, destination, track_id=0x130, offset_milliseconds=0, sup
     destination.write_bytes(result)
 
 
+def add_group_two(source, destination):
+    temporary = destination.with_suffix('.caption.ts')
+    add_captions(source, temporary)
+    add_captions(temporary, destination, track_id=0x131, superimpose=True)
+    temporary.unlink()
+    packets = destination.read_bytes()
+    output = bytearray()
+    counters = {0x130: 0, 0x131: 0}
+    last = None
+    sequence = 0
+    management = caption_group(0, bytes([0, 2, 0]) + b'jpn\x80' + bytes([0x20]) + b'eng\x80\x00\x00\x00')
+    def emit(pid, payload, milliseconds):
+        output.extend(caption_packet(payload, milliseconds, counters[pid], pid, pid == 0x131))
+        counters[pid] = (counters[pid] + 1) & 15
+    for offset in range(0, len(packets), 188):
+        packet = packets[offset:offset + 188]
+        pid = ((packet[1] & 31) << 8) | packet[2]
+        if pid in counters:
+            continue
+        output.extend(packet)
+        if not (packet[3] & 0x20 and packet[4] >= 7 and packet[5] & 0x10):
+            continue
+        p = packet[6:12]
+        milliseconds = ((p[0] << 25) | (p[1] << 17) | (p[2] << 9) | (p[3] << 1) | (p[4] >> 7)) // 90
+        if last is not None and milliseconds - last < 500:
+            continue
+        for plane in counters:
+            emit(plane, management, milliseconds + 700)
+            for tag in [0, 1]:
+                text = bytes([0x0c, 0x1c, 0x44, 0x44, 0x0e, 0x41 + (sequence + tag) % 26])
+                units = bytes([0x1f, 0x20]) + len(text).to_bytes(3, 'big') + text
+                if sequence % 4 == 2 and tag == 0:
+                    drcs = bytes([1, 0x41, 0x21, 1, 0, 0, 8, 8]) + bytes([255]) * 8
+                    text = bytes([0x0c, 0x1b, 0x28, 0x20, 0x41, 0x21])
+                    units = bytes([0x1f, 0x30]) + len(drcs).to_bytes(3, 'big') + drcs
+                    units += bytes([0x1f, 0x20]) + len(text).to_bytes(3, 'big') + text
+                if sequence % 8 == 7:
+                    units = bytes([0x1f, 0x20, 0, 0, 1, 0x0c])
+                emit(plane, caption_group(tag + 1, bytes([0]) + len(units).to_bytes(3, 'big') + units), milliseconds + 700)
+        last = milliseconds
+        sequence += 1
+    destination.write_bytes(output)
+
+
 def generate():
     tool = shutil.which('ffmpeg')
     if not tool:
@@ -128,6 +172,14 @@ def generate():
         subprocess.run([str(x) for x in [tool, '-v', 'error', '-nostdin', '-y',
                          *arguments, '-f', 'mpegts', output / f'{name}.ts']], check=True,
                        stdout=subprocess.DEVNULL, timeout=20)
+    group_two = output / 'group2-base.ts'
+    if not group_two.is_file():
+        subprocess.run([tool, '-v', 'error', '-nostdin', '-y', '-f', 'lavfi', '-i',
+                        'testsrc2=size=720x480:rate=25', '-f', 'lavfi', '-i',
+                        'sine=frequency=440:sample_rate=48000', '-t', '12', '-vf', 'setsar=8/9',
+                        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '48000',
+                        '-ac', '2', '-f', 'mpegts', str(group_two)], check=True, timeout=60)
+    add_group_two(group_two, output / 'group2-captions.ts')
     add_captions(base, output / 'p5-captions.ts')
     add_captions(base, output / 'p5-drcs.ts', bitmap=True)
     add_captions(base, output / 'p5-expiring.ts', finite=True)

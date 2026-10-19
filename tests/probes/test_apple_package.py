@@ -47,6 +47,17 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(marker.read_text(), 'keep this source')
             self.assertFalse(args.build_root.exists())
 
+    def test_playback_consumer_copies_all_probe_sources(self):
+        import apple_consumer
+        with tempfile.TemporaryDirectory() as folder:
+            consumer = Path(folder)
+            spec = apple_consumer.copy_playback_probe(consumer, 'sources: [Shared, macOS]')
+            expected = {p.name for p in (ROOT / 'examples/playback-probe').glob('*.swift')
+                        if p.name != 'Package.swift'}
+            self.assertIn('CaptionProbe.swift', expected)
+            self.assertEqual({p.name for p in consumer.glob('*.swift')}, expected)
+            self.assertEqual(set(json.loads(spec.removeprefix('sources: '))), expected)
+
     def test_closure_rejects_missing_library(self):
         import apple_package
         (ROOT / '.local/tmp').mkdir(parents=True, exist_ok=True)

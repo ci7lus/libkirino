@@ -380,3 +380,79 @@ private actor CaptionReconnectAttempts {
     return [:]
   }
 }
+
+extension CaptionResourceTests {
+  func testInternalImageAdmissionSharesTwoDisplaySlotsAndWakesLatestPending() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let time = PlaybackTime(value: 3000, timescale: 1000)
+    let scope = CaptionScope(generation: 1, revision: 1)
+    let component = try XCTUnwrap(
+      CaptionSettings().selectedComponent(in: catalog.tracks, plane: .caption))
+    let doc = try XCTUnwrap(
+      timeline.select(
+        component: component, plane: .caption, at: time, settings: .init(), revision: 0))
+    let gate = CaptionRasterGate()
+    let recorder = CaptionResultRecorder()
+    let coordinator = CaptionCoordinator(
+      raster: { doc, request, fonts in
+        await gate.enter()
+        return try await doc.render(request: request, fonts: fonts)
+      }, apply: { await recorder.append($0) })
+    let one = Task {
+      try await coordinator.renderImage(
+        document: doc, target: CaptionTarget(pixelWidth: 960, pixelHeight: 540),
+        fonts: .init())
+    }
+    let two = Task {
+      try await coordinator.renderImage(
+        document: doc, target: CaptionTarget(pixelWidth: 960, pixelHeight: 540),
+        fonts: .init())
+    }
+    var deadline = ContinuousClock.now + .seconds(2)
+    while await gate.count < 2 && ContinuousClock.now < deadline { await Task.yield() }
+    do {
+      _ = try await coordinator.renderImage(
+        document: doc, target: CaptionTarget(pixelWidth: 960, pixelHeight: 540),
+        fonts: .init())
+      XCTFail("third raster admitted")
+    } catch { XCTAssertEqual(error as? PlaybackFailure, .limit) }
+    await coordinator.request(timeline: timeline, catalog: catalog, at: time, scope: scope)
+    let blocked = await coordinator.jobUsage
+    XCTAssertEqual(blocked.running, 2)
+    XCTAssertEqual(blocked.pending, 2)
+    await gate.release()
+    _ = try await one.value
+    _ = try await two.value
+    deadline = ContinuousClock.now + .seconds(2)
+    while await gate.count < 4 && ContinuousClock.now < deadline { await Task.yield() }
+    inputAssertEqual(await gate.count, 4)
+    await gate.release()
+    deadline = ContinuousClock.now + .seconds(2)
+    while await coordinator.jobUsage.running > 0 && ContinuousClock.now < deadline {
+      await Task.yield()
+    }
+    inputAssertEqual(await recorder.results.count, 2)
+    inputAssertEqual(await coordinator.jobUsage.running, 0)
+  }
+}
+
+extension CaptionResourceTests {
+  func testRichFixtureBothLanguageTagsSelectAndRaster() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("group2-captions")
+    for plane in [CaptionPlane.caption, .superimpose] {
+      let component = try XCTUnwrap(
+        CaptionSettings().selectedComponent(in: catalog.tracks, plane: plane))
+      for tag: UInt8 in [0, 1] {
+        let doc = try XCTUnwrap(
+          timeline.select(
+            component: component, plane: plane,
+            at: PlaybackTime(value: 12000, timescale: 1000),
+            settings: CaptionSettings(language: .tag(tag)), revision: 1))
+        XCTAssertEqual(doc.state, .available, "\(plane) tag\(tag)")
+        _ = try await doc.render(
+          request: CaptionTarget(pixelWidth: 3840, pixelHeight: 2160).request,
+          fonts: .init())
+      }
+    }
+  }
+}

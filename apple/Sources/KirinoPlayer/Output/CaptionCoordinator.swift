@@ -132,8 +132,9 @@ actor CaptionCoordinator {
     var render: UInt64 = 0
     var font: UInt64 = 0
   }
+  private let admission = CaptionRasterAdmission()
   private let budget: CaptionBudget?
-  var jobUsage: (running: Int, pending: Int) { (running.count, pending.count) }
+  var jobUsage: (running: Int, pending: Int) { (admission.running, pending.count) }
   private var targets: [CaptionOutputID: CaptionTarget] = [:]
   private var targetRevisions: [CaptionOutputID: UInt64] = [:]
   private var configurations: [CaptionPlane: Configuration] = [:]
@@ -165,6 +166,7 @@ actor CaptionCoordinator {
     self.raster = raster
     self.didConfirm = didConfirm
     budget?.observe { [weak self] in await self?.capacityDidChange() }
+    admission.observeRelease { [weak self] in await self?.schedule() }
   }
   func setSettings(_ value: CaptionSettings, plane: CaptionPlane) -> (
     selection: UInt64, render: UInt64, font: UInt64
@@ -381,16 +383,29 @@ actor CaptionCoordinator {
       for plane in [CaptionPlane.caption, .superimpose] {
         let slot = Slot(output: output, plane: plane)
         guard running.count < 2, running[slot] == nil,
-          let request = pending.removeValue(forKey: slot)
+          let request = pending[slot], let permit = admission.acquire()
         else { continue }
+        pending[slot] = nil
         running[slot] = request.key
         let job = Job(request)
-        Task { [self, job] in
+        Task { [self, job, permit] in
           let result = await perform(job)
           await completed(result, slot: slot)
+          withExtendedLifetime(permit) {}
         }
       }
     }
+  }
+  func renderImage(document: CaptionDocument, target: CaptionTarget, fonts: CaptionFontSettings)
+    async throws -> CaptionImage
+  {
+    guard target.isValid, fonts.isValid else { throw PlaybackFailure.invalidValue }
+    try Task.checkCancellation()
+    guard let permit = admission.acquire() else { throw PlaybackFailure.limit }
+    defer { withExtendedLifetime(permit) {} }
+    let image = try await raster(document, target.request, fonts)
+    try Task.checkCancellation()
+    return image
   }
   private func perform(_ job: Job) async -> CaptionRenderResult {
     defer { job.document = nil }

@@ -1578,6 +1578,15 @@ public actor PlaybackSession {
         at: PlaybackTime(position, epoch: epoch), scope: captionScope)
     }
   }
+  func renderCaptionImage(
+    _ plane: AppliedCaptionPlane, target: CaptionTarget, fonts: CaptionFontSettings
+  ) async throws -> CaptionImage? {
+    guard plane.state == .available, plane.visible, let document = plane.document else {
+      return nil
+    }
+    return try await captionCoordinator.renderImage(
+      document: document, target: target, fonts: fonts)
+  }
   public func captionResourceUsage() async -> CaptionResourceUsage {
     let jobs = await captionCoordinator.jobUsage
     return CaptionResourceUsage(

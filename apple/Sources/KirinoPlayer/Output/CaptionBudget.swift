@@ -2,7 +2,7 @@
 import Foundation
 import KirinoAppleBridge
 
-private final class CaptionCapacityEvents: @unchecked Sendable {
+final class CaptionCapacityEvents: @unchecked Sendable {
   private let lock = NSLock()
   private var observer: (@Sendable () async -> Void)?
   private var scheduled = false
@@ -103,5 +103,29 @@ public struct CaptionResourceUsage: Sendable {
     peakGPUBytes = 0
     runningJobs = running
     pendingJobs = pending
+  }
+}
+
+final class CaptionRasterAdmission: @unchecked Sendable {
+  private let lock = NSLock()
+  private var active = 0
+  private let events = CaptionCapacityEvents()
+  var running: Int { lock.withLock { active } }
+  func observeRelease(_ action: @escaping @Sendable () async -> Void) { events.observe(action) }
+  func acquire() -> Permit? {
+    lock.withLock {
+      guard active < 2 else { return nil }
+      active += 1
+      return Permit(self)
+    }
+  }
+  private func release() {
+    lock.withLock { active -= 1 }
+    events.changed()
+  }
+  final class Permit: Sendable {
+    private let owner: CaptionRasterAdmission
+    fileprivate init(_ owner: CaptionRasterAdmission) { self.owner = owner }
+    deinit { owner.release() }
   }
 }

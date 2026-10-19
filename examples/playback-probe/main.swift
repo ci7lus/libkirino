@@ -7,6 +7,8 @@ import KirinoPlayer
 import MachO
 
 struct Options {
+  let scenario: String
+  let gain: Float
   let fixture: URL
   let duration: Double
   let report: URL
@@ -36,11 +38,18 @@ struct Options {
       throw NSError(domain: "PlaybackProbe", code: 2)
     }
     audible = audio == "audible"
-    let scenario = values["--scenario"] ?? "playback"
-    guard ["playback", "live-pause"].contains(scenario) else {
+    scenario = values["--scenario"] ?? "playback"
+    if let value = values["--gain"], Float(value) == nil {
       throw NSError(domain: "PlaybackProbe", code: 2)
     }
-    if scenario == "live-pause" {
+    gain = values["--gain"].flatMap(Float.init) ?? 1
+    guard gain.isFinite, (0...2).contains(gain) else {
+      throw NSError(domain: "PlaybackProbe", code: 2)
+    }
+    guard ["playback", "live-pause", "captions"].contains(scenario) else {
+      throw NSError(domain: "PlaybackProbe", code: 2)
+    }
+    if scenario == "live-pause" || (scenario == "captions" && values["--live-url"] != nil) {
       guard let address = values["--live-url"], let url = URL(string: address),
         ["http", "https"].contains(url.scheme)
       else { throw NSError(domain: "PlaybackProbe", code: 2) }
@@ -266,6 +275,24 @@ func residentBytes() -> UInt64? {
     self.window = window
   }
   private func run() async {
+    if options.scenario == "captions" {
+      exitCode =
+        await runCaptionProbe(
+          options: options,
+          show: { session in
+            self.show(session)
+            return self.window!
+          }) ? 0 : 1
+      finished = true
+      NSApplication.shared.stop(nil)
+      if let event = NSEvent.otherEvent(
+        with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
+        windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0)
+      {
+        NSApplication.shared.postEvent(event, atStart: false)
+      }
+      return
+    }
     if let liveURL = options.liveURL {
       await runLivePause(liveURL)
       return
@@ -286,6 +313,7 @@ func residentBytes() -> UInt64? {
       current.audioOutput =
         options.audible ? "audible requested; external verification required" : "muted"
       await session.setMuted(!options.audible)
+      try await session.setVolume(options.gain)
       _ = try await session.prepare(.file(options.fixture))
       show(session)
       try await session.play()

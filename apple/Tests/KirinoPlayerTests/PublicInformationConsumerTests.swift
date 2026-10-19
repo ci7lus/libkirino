@@ -19,6 +19,39 @@ final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
     await session.stop()
     XCTAssertEqual(caption.captionPlane, .caption)
   }
+  func testPublicCaptionControlsAndOwnedCurrentValues() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let session = await PlaybackSession()
+    var notifications = session.informationUpdates().makeAsyncIterator()
+    _ = try await session.prepare(
+      .file(root.appendingPathComponent(".local/fixtures/group2-captions.ts")))
+    try await session.setVolume(2)
+    try await session.setCaptionSettings(CaptionSettings(language: .tag(0)), for: .caption)
+    try await session.setCaptionSettings(CaptionSettings(language: .tag(1)), for: .superimpose)
+    try await session.setCaptionTarget(CaptionTarget(pixelWidth: 3840, pixelHeight: 2160))
+    try await session.play()
+    var receipt = await session.captionInformation()
+    let deadline = ContinuousClock.now + .seconds(6)
+    while (receipt.caption.state != .available || receipt.superimpose.state != .available)
+      && ContinuousClock.now < deadline
+    {
+      try await Task.sleep(for: .milliseconds(10))
+      receipt = await session.captionInformation()
+    }
+    XCTAssertEqual(receipt.caption.state, .available)
+    XCTAssertEqual(
+      receipt.superimpose.state, .available, "\(String(describing: receipt.superimpose.failure))")
+    XCTAssertEqual(receipt.image?.size, CGSize(width: 3840, height: 2160))
+    let notice = await notifications.next()
+    XCTAssertNotNil(notice)
+    await session.stop()
+    XCTAssertEqual(receipt.caption.languageTag, 0)
+    XCTAssertEqual(receipt.superimpose.languageTag, 1)
+    let pip = await session.captionInformation(output: .pictureInPicture)
+    XCTAssertEqual(pip.output, .pictureInPicture)
+    XCTAssertEqual(pip.sequence, 0)
+  }
   func testEmptyPublicSessionHasReasonedOwnedInformation() async {
     let session = await PlaybackSession()
     let normalCaption = await session.captionInformation()

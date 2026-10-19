@@ -10,6 +10,8 @@ import SwiftUI
   var captionGeometryError: String?
   var muted = false
   var captions = true
+  var superimpose = true
+  var captionSummary = ""
   var rate = 1.0
   var volume = 1.0
   var live = false
@@ -66,6 +68,9 @@ import SwiftUI
       || previous?.revisions.program != update.revisions.program
       || previous?.revisions.tracks != update.revisions.tracks
     {
+      let caption = await session.captionInformation()
+      captionSummary =
+        "Caption: \(caption.caption.text ?? String(describing: caption.caption.state)); superimpose: \(caption.superimpose.text ?? String(describing: caption.superimpose.state))"
       let shown = await session.presentedProgramInformation()
       shownSummary =
         "Displayed (\(shown.state)): "
@@ -90,6 +95,12 @@ import SwiftUI
     }
     await session.stop()
     self.session = nil
+  }
+
+  func setVisible(_ visible: Bool, plane: CaptionPlane) async {
+    do {
+      try await session?.setCaptionSettings(CaptionSettings(visible: visible), for: plane)
+    } catch { status = String(describing: error) }
   }
 
   func prepare() async {
@@ -128,6 +139,7 @@ struct PlayerView: View {
       Text(model.selectionSummary).font(.caption)
       Text(model.receivedSummary).font(.caption)
       Text(model.shownSummary).font(.caption)
+      Text(model.captionSummary).font(.caption)
       HStack {
         Button("Open / Play") { Task { await model.prepare() } }
         Button("Pause") { Task { await model.session?.pause() } }
@@ -139,13 +151,19 @@ struct PlayerView: View {
           .onChange(of: model.muted) { _, value in
             Task { await model.session?.setMuted(value) }
           }
-        Toggle("Captions", isOn: $model.captions)
-          .onChange(of: model.captions) { _, value in
-            Task { await model.session?.setCaptionsVisible(value) }
-          }
         Slider(value: $model.volume, in: 0...2)
           .onChange(of: model.volume) { _, value in
             Task { try? await model.session?.setVolume(Float(value)) }
+          }
+      }
+      HStack {
+        Toggle("Captions", isOn: $model.captions)
+          .onChange(of: model.captions) { _, value in
+            Task { await model.setVisible(value, plane: .caption) }
+          }
+        Toggle("Superimpose", isOn: $model.superimpose)
+          .onChange(of: model.superimpose) { _, value in
+            Task { await model.setVisible(value, plane: .superimpose) }
           }
       }
       Picker("Rate (recording)", selection: $model.rate) {

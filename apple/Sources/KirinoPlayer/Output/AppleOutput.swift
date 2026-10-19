@@ -11,6 +11,8 @@ import KirinoAppleBridge
   private(set) var videoEpoch: UInt64 = 0
   private var blocked = false
   private var failed = false
+  private(set) var gain: Float = 1
+  private(set) var nonfiniteAudioSamples: UInt64 = 0
   private var revision: UInt64 = 0
   private var audioSelectionRevision: UInt64 = 0
   private var videoSelectionRevision: UInt64 = 0
@@ -134,14 +136,27 @@ import KirinoAppleBridge
     guard !videoBlocked else { return .backpressure }
     return backend.enqueueVideo(sample)
   }
-  func enqueueAudio(_ sample: CMSampleBuffer, epoch: UInt64, revision: UInt64 = 0)
+  func enqueueAudio(
+    _ sample: CMSampleBuffer, epoch: UInt64, revision: UInt64 = 0,
+    maxCopyBytes: Int = 32 * 1024 * 1024
+  )
     -> EnqueueResult
   {
     guard !failed else { return .failed }
     guard !blocked else { return .backpressure }
     guard epoch == audioEpoch else { return .stale }
     guard revision == audioSelectionRevision else { return .stale }
-    return backend.enqueueAudio(sample)
+    var transformed: Unmanaged<CMSampleBuffer>?
+    var nonfinite: UInt64 = 0
+    let status = kirino_apple_audio_copy_with_gain(
+      sample, gain, max(0, maxCopyBytes), &transformed, &nonfinite)
+    guard status == KIRINO_OK, let transformed else {
+      return status == KIRINO_LIMIT ? .backpressure : .failed
+    }
+    let copy = transformed.takeRetainedValue()
+    let result = backend.enqueueAudio(copy)
+    if result == .accepted { nonfiniteAudioSamples &+= nonfinite }
+    return result
   }
   @discardableResult func flushVideo(keepingClock: Bool, revision selection: UInt64 = 0) async
     -> Bool
@@ -170,8 +185,9 @@ import KirinoAppleBridge
     backend.flushAudio()
   }
   func setVolume(_ volume: Float, muted: Bool) {
-    precondition(volume.isFinite && (0...1).contains(volume))
-    backend.setVolume(volume, muted: muted)
+    precondition(volume.isFinite && (0...2).contains(volume))
+    gain = volume
+    backend.setVolume(1, muted: muted)
   }
   private func receive(_ event: OutputEvent) {
     revision &+= 1  // invalidate an in-flight flush before its completion can reopen supply

@@ -11,6 +11,11 @@ extern "C" {
 /* Each successful call transfers one retained CF object. */
 KirinoStatus kirino_apple_copy_pixel_buffer(const KirinoFrame *, CVPixelBufferRef *);
 KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *, CMSampleBufferRef *);
+/* Packed native-endian PCM. max_bytes bounds the new payload and timing
+ * workspace; the source and its format remain unchanged. Nonfinite float
+ * samples become zero. Values above unity clip to the sample range. */
+KirinoStatus kirino_apple_audio_copy_with_gain(CMSampleBufferRef, float gain, size_t max_bytes,
+                                               CMSampleBufferRef *, uint64_t *nonfinite_count);
 /* Independent YUV storage, without decoder frame leases. */
 KirinoStatus kirino_apple_copy_video_sample(CMSampleBufferRef, size_t max_bytes,
                                             CMSampleBufferRef *, size_t *bytes);

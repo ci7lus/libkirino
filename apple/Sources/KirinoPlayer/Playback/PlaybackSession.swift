@@ -386,6 +386,7 @@ public actor PlaybackSession {
     let token = generation
     let timeline = epoch
     let presentation = await output.observePresentation()
+    let sanitizedAudio = await output.nonfiniteAudioSamples
     await reconcileFrozenPresentation(presentation, generation: token)
     let frozen = holdingFrozen ? await output.frozenVideo : nil
     let coherent = token == generation && timeline == epoch
@@ -401,7 +402,8 @@ public actor PlaybackSession {
     return PlaybackObservation(
       state: state, generation: generation, epoch: epoch, nativeEpoch: nativeEpoch,
       position: PlaybackTime(clock, epoch: epoch), videoFrames: deliveredVideoFrames,
-      audioSamples: deliveredAudioSamples, peakPendingBytes: peakPendingBytes,
+      audioSamples: deliveredAudioSamples, nonfiniteAudioSamples: sanitizedAudio,
+      peakPendingBytes: peakPendingBytes,
       retainedOutputBytes: history.bytes + (frozen?.bytes ?? 0),
       peakRetainedOutputBytes: max(history.peakBytes, frozen?.bytes ?? 0),
       activeWorkers: activeWorkers, diagnostics: diagnosticCount, limitsReached: limitCount,
@@ -447,7 +449,7 @@ public actor PlaybackSession {
     await applyRate()
   }
   public func setVolume(_ value: Float) async throws {
-    guard value.isFinite, (0...1).contains(value) else { throw PlaybackFailure.invalidValue }
+    guard value.isFinite, (0...2).contains(value) else { throw PlaybackFailure.invalidValue }
     intent.update(volume: value)
     await applyVolume()
   }
@@ -1485,7 +1487,10 @@ public actor PlaybackSession {
       await
       (media.kind == .video
       ? output.enqueueVideo(media.sample, epoch: epoch, revision: media.videoRevision)
-      : output.enqueueAudio(media.sample, epoch: epoch, revision: media.audioRevision))
+      : output.enqueueAudio(
+        media.sample, epoch: epoch, revision: media.audioRevision,
+        maxCopyBytes: history.maxBytes - history.bytes
+          + (replaying ? media.bytes : -media.bytes)))
     guard token == generation else { return .stopped }
     guard outputEpoch == epoch else { return .progress }
     if !accepts(media) {

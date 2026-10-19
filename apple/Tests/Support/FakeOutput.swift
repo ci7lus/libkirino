@@ -9,6 +9,7 @@ import IOSurface
   var currentTime = CMTime.zero
   var rate: Double = 0
   var onRate: (@OutputActor (Double) -> Void)?
+  var onAudioSample: (@OutputActor (CMSampleBuffer) -> Void)?
   var onAudioAccepted: (@Sendable () -> Void)?
   private(set) var savedVolume: Float = 1
   private(set) var muted = false
@@ -85,6 +86,7 @@ import IOSurface
   }
   func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult {
     if audioResult == .accepted {
+      onAudioSample?(sample)
       audioPTS.append(CMSampleBufferGetPresentationTimeStamp(sample))
       mediaKinds.append(.audio)
       onAudioAccepted?()

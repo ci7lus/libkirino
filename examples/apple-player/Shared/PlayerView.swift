@@ -143,7 +143,7 @@ struct PlayerView: View {
           .onChange(of: model.captions) { _, value in
             Task { await model.session?.setCaptionsVisible(value) }
           }
-        Slider(value: $model.volume, in: 0...1)
+        Slider(value: $model.volume, in: 0...2)
           .onChange(of: model.volume) { _, value in
             Task { try? await model.session?.setVolume(Float(value)) }
           }

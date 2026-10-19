@@ -24,20 +24,22 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     let (session, backend, _) = setup()
     try await session.setVolume(0.4)
     await session.setMuted(true)
-    inputAssertEqual(backend.savedVolume, 0.4)
+    inputAssertEqual(backend.savedVolume, 1)
     inputAssertEqual(backend.outputVolume, 0)
     try await session.setVolume(0.2)
     inputAssertEqual(backend.outputVolume, 0)
     await session.setMuted(false)
-    inputAssertEqual(backend.outputVolume, 0.2)
-    for value: Float in [-1, 1.1, .nan, .infinity] {
+    inputAssertEqual(backend.outputVolume, 1)
+    for value: Float in [-1, 2.01, .nan, -.infinity, .infinity] {
       do {
         try await session.setVolume(value)
         XCTFail("invalid volume accepted")
       } catch { inputAssertEqual(error as? PlaybackFailure, .invalidValue) }
     }
+    try await session.setVolume(1.1)
+    try await session.setVolume(2)
     _ = try await session.prepare(source)
-    inputAssertEqual(backend.savedVolume, 0.2)
+    inputAssertEqual(backend.savedVolume, 1)
     await session.stop()
   }
 

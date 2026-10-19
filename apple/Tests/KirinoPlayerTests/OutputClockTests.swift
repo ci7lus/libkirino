@@ -93,12 +93,12 @@ import XCTest
     XCTAssertTrue(driver.audio.isMuted)
     driver.setRate(1, at: .invalid)
     XCTAssertFalse(driver.audio.isMuted)
-    XCTAssertEqual(driver.audio.volume, 0.5)
+    XCTAssertEqual(driver.audio.volume, 1)
     driver.setVolume(0.25, muted: true)
     driver.setRate(0, at: .invalid)
     driver.setRate(1, at: .invalid)
     XCTAssertTrue(driver.audio.isMuted)
-    XCTAssertEqual(driver.audio.volume, 0.25)
+    XCTAssertEqual(driver.audio.volume, 1)
   }
   func testRealAppleClockPausesAndReanchors() async throws {
     let surface = await VideoSurface()

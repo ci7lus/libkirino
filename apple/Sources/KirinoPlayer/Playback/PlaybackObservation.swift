@@ -9,6 +9,7 @@ public struct PlaybackObservation: Sendable, Codable {
   public let position: PlaybackTime
   public let videoFrames: Int
   public let audioSamples: Int
+  public let nonfiniteAudioSamples: UInt64
   public let peakPendingBytes: Int
   public let retainedOutputBytes: Int
   public let peakRetainedOutputBytes: Int

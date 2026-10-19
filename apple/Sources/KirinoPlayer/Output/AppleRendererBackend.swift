@@ -177,7 +177,7 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     return audio.status == .failed ? .failed : .accepted
   }
   func setVolume(_ volume: Float, muted: Bool) {
-    audio.volume = volume
+    audio.volume = 1
     requestedMute = muted
     applyMute()
   }

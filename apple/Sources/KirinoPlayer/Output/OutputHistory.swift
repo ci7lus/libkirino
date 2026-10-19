@@ -9,7 +9,14 @@ struct OutputHistory: Sendable {
   private(set) var peakBytes = 0
   let maxFrames: Int
   let maxBytes: Int
-  var bytes: Int { samples.reduce(0) { $0 + $1.bytes } }
+  // Reserve one supply copy beside each original PCM sample. History keeps
+  // only the original; renderer ownership and transient gain work use this
+  // conservative headroom until that interval leaves history.
+  private func cost(_ sample: OwnedMedia) -> Int {
+    guard sample.kind == .audio else { return sample.bytes }
+    return sample.bytes <= Int.max / 2 ? sample.bytes * 2 : Int.max
+  }
+  var bytes: Int { samples.reduce(0) { $0 + cost($1) } }
   static func matches(_ sample: OwnedMedia, surfaceID: UInt32) -> Bool {
     guard sample.kind == .video, let image = CMSampleBufferGetImageBuffer(sample.sample),
       let surface = CVPixelBufferGetIOSurface(image)?.takeUnretainedValue()
@@ -42,7 +49,7 @@ struct OutputHistory: Sendable {
     }
   }
   func canAppend(_ sample: OwnedMedia) -> Bool {
-    samples.count < maxFrames && sample.bytes <= maxBytes - bytes
+    samples.count < maxFrames && cost(sample) <= maxBytes - bytes
   }
   mutating func append(_ sample: OwnedMedia) {
     samples.append(sample)

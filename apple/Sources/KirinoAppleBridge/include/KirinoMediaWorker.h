@@ -22,6 +22,7 @@ typedef struct {
   KirinoTime seek;
   uint32_t seek_preroll_milliseconds;
   size_t max_kd_frames, max_kd_bytes;
+  KirinoCaptionBudget *caption_budget; /* Borrowed at open; worker retains. */
 } KirinoAppleWorkerConfig;
 
 typedef struct {

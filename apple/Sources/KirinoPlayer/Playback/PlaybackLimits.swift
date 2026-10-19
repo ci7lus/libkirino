@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 struct PlaybackLimits: Sendable {
+  let maxCaptionDocumentBytes, maxCaptionSnapshots, maxCaptionImageBytes, maxCaptionImages: Int
+  let maxCaptionGPUBytes = 128 * 1024 * 1024
   let maxMediaBytes: Int
   let maxPendingMedia = 32
   let maxPendingBytes: Int
@@ -15,11 +17,20 @@ struct PlaybackLimits: Sendable {
   let maxRetainedOutputBytes: Int
   let seekPrerollMilliseconds: UInt32 = 2000
   init(
+    maxCaptionDocumentBytes: Int = 16 * 1024 * 1024, maxCaptionSnapshots: Int = 32,
+    maxCaptionImageBytes: Int = 512 * 1024 * 1024, maxCaptionImages: Int = 32,
     maxMediaBytes: Int = 32 * 1024 * 1024, maxPendingBytes: Int = 64 * 1024 * 1024,
     maxPrepareMilliseconds: UInt32 = 5000, maxRecoveryMilliseconds: UInt32 = 5000,
     maxRecoveryBytes: UInt64 = 8 * 1024 * 1024,
     maxRetainedOutputFrames: Int = 256, maxRetainedOutputBytes: Int = 64 * 1024 * 1024
   ) {
+    precondition(
+      maxCaptionDocumentBytes > 0 && maxCaptionSnapshots > 0 && maxCaptionImageBytes > 0
+        && maxCaptionImages > 0)
+    self.maxCaptionDocumentBytes = maxCaptionDocumentBytes
+    self.maxCaptionSnapshots = maxCaptionSnapshots
+    self.maxCaptionImageBytes = maxCaptionImageBytes
+    self.maxCaptionImages = maxCaptionImages
     precondition(maxMediaBytes > 0 && maxMediaBytes <= Int.max / 2)
     precondition(maxPendingBytes >= 2 * maxMediaBytes)
     self.maxMediaBytes = maxMediaBytes

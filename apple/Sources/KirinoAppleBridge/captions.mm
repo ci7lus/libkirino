@@ -1,9 +1,70 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "KirinoCaptions.h"
 #include "api/status_boundary.hpp"
+#import <Foundation/Foundation.h>
 #include <atomic>
 #include <memory>
 #include <mutex>
+@interface KCaptionRegionData : NSData {
+  KirinoCaptionImage *_image;
+  size_t _index;
+}
+- (instancetype)initWithImage:(KirinoCaptionImage *)image index:(size_t)index;
+@end
+@implementation KCaptionRegionData
+
+- (instancetype)initWithImage:(KirinoCaptionImage *)image index:(size_t)index {
+  self = [super init];
+  if (self) {
+    _image = image;
+    _index = index;
+    kirino_caption_image_retain(image);
+  }
+  return self;
+}
+
+- (const void *)bytes {
+  return kirino_caption_image_view(_image)->regions[_index].rgba;
+}
+
+- (NSUInteger)length {
+  return kirino_caption_image_view(_image)->regions[_index].size;
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+  return self;
+}
+
+- (void)dealloc {
+  kirino_caption_image_release(_image);
+}
+
+@end
+
+extern "C" CGImageRef kirino_apple_caption_copy_region_image(KirinoCaptionImage *image,
+                                                             size_t index) {
+  const auto *view = kirino_caption_image_view(image);
+  if (!view || index >= view->region_count)
+    return nullptr;
+  const auto &r = view->regions[index];
+  if (!r.rgba || r.width <= 0 || r.height <= 0 || r.stride < size_t(r.width) * 4 ||
+      uint64_t(r.stride) * uint64_t(r.height) > r.size)
+    return nullptr;
+  @autoreleasepool {
+    KCaptionRegionData *data = [[KCaptionRegionData alloc] initWithImage:image index:index];
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGImageRef result = provider && space ? CGImageCreate(r.width, r.height, 8, 32, r.stride, space,
+                                                          kCGImageAlphaPremultipliedLast, provider,
+                                                          nullptr, true, kCGRenderingIntentDefault)
+                                          : nullptr;
+    if (space)
+      CGColorSpaceRelease(space);
+    if (provider)
+      CGDataProviderRelease(provider);
+    return result;
+  }
+}
 
 struct KirinoAppleCaptions {
   std::atomic<unsigned> references{1};

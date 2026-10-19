@@ -15,6 +15,37 @@ struct CaptionRequestKey: Sendable, Equatable {
   let fontRevision: UInt64
   let documentSerial: UInt64
   let visible: Bool
+  let documentState: CaptionDisplayState
+  let documentEnd: PlaybackTime
+  let managementRevision: UInt64
+  let nativeEpoch: UInt64
+  init(
+    source: PlaybackSourceID, observation: AcquisitionIdentity, scope: CaptionScope,
+    epoch: UInt64,
+    component: PlaybackTrackID?, plane: CaptionPlane, output: CaptionOutputID,
+    selectionRevision: UInt64, renderRevision: UInt64, fontRevision: UInt64,
+    documentSerial: UInt64, visible: Bool, documentState: CaptionDisplayState = .unobserved,
+    documentEnd: PlaybackTime = .invalid, managementRevision: UInt64 = 0,
+    nativeEpoch: UInt64 = 0
+  ) {
+    self.source = source
+    self.observation = observation
+    self.scope = scope
+    self.epoch = epoch
+    self.component = component
+    self.plane = plane
+    self.output = output
+    self.selectionRevision = selectionRevision
+    self.renderRevision = renderRevision
+    self.fontRevision = fontRevision
+    self.documentSerial = documentSerial
+    self.visible = visible
+    self.documentState = documentState
+    self.documentEnd = documentEnd
+    self.managementRevision = managementRevision
+    self.nativeEpoch = nativeEpoch
+  }
+
 }
 struct CaptionRenderResult: Sendable {
   let key: CaptionRequestKey
@@ -35,6 +66,65 @@ actor CaptionCoordinator {
     let time: PlaybackTime
     let fonts: CaptionFontSettings
     let raster: KirinoCaptionRenderRequest
+    var frozen = false
+  }
+  private final class Job: @unchecked Sendable {
+    let key: CaptionRequestKey
+    var document: CaptionDocument?
+    let time: PlaybackTime
+    let fonts: CaptionFontSettings
+    let raster: KirinoCaptionRenderRequest
+    let frozen: Bool
+    init(_ r: Request) {
+      key = r.key
+      document = r.document
+      time = r.time
+      fonts = r.fonts
+      raster = r.raster
+      frozen = r.frozen
+    }
+  }
+  private struct Capacity {
+    let documents, snapshots, imageBytes, images: Int
+    init(_ value: KirinoCaptionUsage) {
+      documents = value.document_bytes
+      snapshots = value.snapshots
+      imageBytes = value.image_bytes
+      images = value.images
+    }
+    func improves(_ old: Self) -> Bool {
+      documents < old.documents || snapshots < old.snapshots || imageBytes < old.imageBytes
+        || images < old.images
+    }
+  }
+  private struct Failure {
+    let key: CaptionRequestKey
+    let capacity: Capacity?
+  }
+  private struct Input {
+    let timeline: CaptionTimeline?
+    let catalog: PlaybackCatalog
+    let time: PlaybackTime
+    let scope: CaptionScope
+    let output: CaptionOutputID
+  }
+  private struct FrozenPlane {
+    let document: CaptionDocument?
+    let component: PlaybackTrackID?
+    let selection: UInt64
+    let state: CaptionDisplayState
+    init(_ plane: AppliedCaptionPlane) {
+      document = plane.document
+      component = plane.component
+      selection = plane.selectionRevision
+      state = plane.state
+    }
+  }
+  private struct FrozenInput {
+    let planes: [CaptionPlane: FrozenPlane]
+    let identity: PresentationIdentity
+    let time: PlaybackTime
+    let scope: CaptionScope
   }
   private struct Configuration {
     var settings = CaptionSettings()
@@ -42,11 +132,18 @@ actor CaptionCoordinator {
     var render: UInt64 = 0
     var font: UInt64 = 0
   }
+  private let budget: CaptionBudget?
+  var jobUsage: (running: Int, pending: Int) { (running.count, pending.count) }
   private var targets: [CaptionOutputID: CaptionTarget] = [:]
   private var targetRevisions: [CaptionOutputID: UInt64] = [:]
   private var configurations: [CaptionPlane: Configuration] = [:]
   private var pending: [Slot: Request] = [:]
-  private var running: Set<Slot> = []
+  private var running: [Slot: CaptionRequestKey] = [:]
+  private var failures: [Slot: Failure] = [:]
+  private var successful: [Slot: CaptionRequestKey] = [:]
+  private var latestInputs: [CaptionOutputID: Input] = [:]
+  private var latestFrozen: FrozenInput?
+  private var minimumGeneration: UInt64 = 0
   private var desired: [Slot: CaptionRequestKey] = [:]
   private var appliedOutputs: [CaptionOutputID: AppliedCaptionSnapshot] = [:]
   private var confirmedResults: [CaptionOutputID: [CaptionPlane: CaptionRenderResult]] = [:]
@@ -56,20 +153,26 @@ actor CaptionCoordinator {
     @Sendable (CaptionDocument, KirinoCaptionRenderRequest, CaptionFontSettings) async throws ->
       CaptionImage
   init(
+    budget: CaptionBudget? = nil,
     raster:
       @escaping @Sendable (CaptionDocument, KirinoCaptionRenderRequest, CaptionFontSettings)
       async throws -> CaptionImage = { try await $0.render(request: $1, fonts: $2) },
     didConfirm: @escaping @Sendable () -> Void = {},
     apply: @escaping @Sendable (CaptionRenderResult) async -> Void
   ) {
+    self.budget = budget
     self.apply = apply
     self.raster = raster
     self.didConfirm = didConfirm
+    budget?.observe { [weak self] in await self?.capacityDidChange() }
   }
   func setSettings(_ value: CaptionSettings, plane: CaptionPlane) -> (
     selection: UInt64, render: UInt64, font: UInt64
   ) {
     var config = configurations[plane] ?? Configuration()
+    guard value != config.settings else {
+      return (config.selection, config.render, config.font)
+    }
     if value.component != config.settings.component
       || value.language != config.settings.language
     {
@@ -99,14 +202,45 @@ actor CaptionCoordinator {
     }
     return true
   }
-  func invalidate() {
-    desired.removeAll()
-    pending.removeAll()
+  func invalidate(beforeGeneration: UInt64 = .max) {
+    minimumGeneration = max(minimumGeneration, beforeGeneration)
+    desired = desired.filter { $0.value.scope.generation >= minimumGeneration }
+    pending = pending.filter { $0.value.key.scope.generation >= minimumGeneration }
+    failures = failures.filter { $0.value.key.scope.generation >= minimumGeneration }
+    successful = successful.filter { $0.value.scope.generation >= minimumGeneration }
+    if let input = latestFrozen, input.scope.generation < minimumGeneration {
+      latestFrozen = nil
+    }
+    appliedOutputs = appliedOutputs.filter { $0.value.scope.generation >= minimumGeneration }
+    confirmedResults = confirmedResults.filter { appliedOutputs[$0.key] != nil }
+    latestInputs = latestInputs.filter { $0.value.scope.generation >= minimumGeneration }
+  }
+  private var capacity: Capacity? { budget.map { Capacity($0.usage) } }
+  private func recovered(_ failure: Failure) -> Bool {
+    guard let current = capacity, let previous = failure.capacity else { return false }
+    return current.improves(previous)
+  }
+  private func capacityDidChange() async {
+    let outputs = Set(failures.filter { recovered($0.value) }.map { $0.key.output })
+    for output in [CaptionOutputID.normal, .pictureInPicture] where outputs.contains(output) {
+      if output == .normal, let input = latestFrozen {
+        await requestFrozen(input)
+      } else if let input = latestInputs[output] {
+        await request(
+          timeline: input.timeline, catalog: input.catalog, at: input.time,
+          scope: input.scope, output: output)
+      }
+    }
   }
   func request(
     timeline: CaptionTimeline?, catalog: PlaybackCatalog, at time: PlaybackTime,
     scope: CaptionScope, output: CaptionOutputID = .normal
   ) async {
+    guard scope.generation >= minimumGeneration else { return }
+    if scope.generation > minimumGeneration { invalidate(beforeGeneration: scope.generation) }
+    if output == .normal { latestFrozen = nil }
+    latestInputs[output] = Input(
+      timeline: timeline, catalog: catalog, time: time, scope: scope, output: output)
     timeline?.advance(at: time)
     for plane in [CaptionPlane.caption, .superimpose] {
       let config = configurations[plane] ?? Configuration()
@@ -120,15 +254,38 @@ actor CaptionCoordinator {
             revision: config.selection)
         }
       } catch { failure = CaptionFailure(error) }
+      if let doc = document,
+        doc.source != catalog.sourceID || doc.observation != catalog.observation
+          || doc.component != component || doc.plane != plane
+      {
+        document = nil
+      }
+      let missing: CaptionDisplayState =
+        component != nil || config.settings.component != .automatic ? .pending : .unobserved
+      let state: CaptionDisplayState =
+        !config.settings.visible
+        ? .hidden : failure != nil ? .failed : document?.state ?? missing
       let key = CaptionRequestKey(
         source: catalog.sourceID, observation: catalog.observation,
         scope: scope, epoch: time.epoch, component: component, plane: plane, output: output,
         selectionRevision: config.selection,
         renderRevision: config.render &+ (targetRevisions[output] ?? 0),
         fontRevision: config.font, documentSerial: document?.serial ?? 0,
-        visible: config.settings.visible)
+        visible: config.settings.visible, documentState: state,
+        documentEnd: document?.end ?? .invalid,
+        managementRevision: document?.managementRevision ?? 0,
+        nativeEpoch: document?.nativeEpoch ?? 0)
       let slot = Slot(output: output, plane: plane)
       desired[slot] = key
+      if let previous = failures[slot], previous.key == key, !recovered(previous) {
+        pending[slot] = nil
+        continue
+      }
+      if successful[slot] == key || running[slot] == key {
+        pending[slot] = nil
+        continue
+      }
+      failures[slot] = nil
       if let document, document.state == .available, config.settings.visible, failure == nil {
         var raster = (targets[output] ?? CaptionTarget(pixelWidth: 960, pixelHeight: 540))
           .request
@@ -139,14 +296,82 @@ actor CaptionCoordinator {
           raster: raster)
       } else {
         pending[slot] = nil
-        let missing: CaptionDisplayState =
-          config.settings.component == .automatic ? .unobserved : .pending
+        if failure != nil {
+          failures[slot] = Failure(key: key, capacity: capacity)
+          successful[slot] = nil
+        } else {
+          successful[slot] = key
+        }
         await apply(
           CaptionRenderResult(
-            key: key, document: document, image: nil, position: time,
-            state: !config.settings.visible
-              ? .hidden : failure != nil ? .failed : document?.state ?? missing,
-            failure: failure))
+            key: key, document: failure == nil ? document : nil,
+            image: nil, position: time, state: state, failure: failure))
+      }
+    }
+    schedule()
+  }
+  func requestFrozen(
+    _ receipt: AppliedCaptionSnapshot, identity: PresentationIdentity, scope: CaptionScope
+  ) async {
+    await requestFrozen(
+      FrozenInput(
+        planes: [
+          .caption: FrozenPlane(receipt.caption),
+          .superimpose: FrozenPlane(receipt.superimpose),
+        ], identity: identity,
+        time: receipt.position ?? identity.pts, scope: scope))
+  }
+  private func requestFrozen(_ input: FrozenInput) async {
+    guard input.scope.generation >= minimumGeneration else { return }
+    if input.scope.generation > minimumGeneration {
+      invalidate(beforeGeneration: input.scope.generation)
+    }
+    latestFrozen = input
+    latestInputs[.normal] = nil
+    for plane in [CaptionPlane.caption, .superimpose] {
+      guard let old = input.planes[plane] else { continue }
+      let config = configurations[plane] ?? Configuration()
+      let document = old.document
+      let state: CaptionDisplayState =
+        !config.settings.visible ? .hidden : document?.state ?? old.state
+      let key = CaptionRequestKey(
+        source: input.identity.scope.sourceID,
+        observation: document?.observation
+          ?? .init(source: input.identity.scope.sourceID, acquisitionEpoch: 0),
+        scope: input.scope, epoch: input.identity.scope.epoch, component: old.component,
+        plane: plane, output: .normal, selectionRevision: old.selection,
+        renderRevision: config.render &+ (targetRevisions[.normal] ?? 0),
+        fontRevision: config.font,
+        documentSerial: document?.serial ?? 0, visible: config.settings.visible,
+        documentState: state, documentEnd: document?.end ?? .invalid,
+        managementRevision: document?.managementRevision ?? 0,
+        nativeEpoch: document?.nativeEpoch ?? 0)
+      let slot = Slot(output: .normal, plane: plane)
+      desired[slot] = key
+      if let failure = failures[slot], failure.key == key, !recovered(failure) {
+        pending[slot] = nil
+        continue
+      }
+      if successful[slot] == key || running[slot] == key {
+        pending[slot] = nil
+        continue
+      }
+      failures[slot] = nil
+      if let document, document.state == .available, config.settings.visible {
+        var raster = (targets[.normal] ?? CaptionTarget(pixelWidth: 960, pixelHeight: 540))
+          .request
+        raster.render_revision = key.renderRevision
+        raster.font_revision = key.fontRevision
+        pending[slot] = Request(
+          key: key, document: document, time: input.time, fonts: config.settings.fonts,
+          raster: raster, frozen: true)
+      } else {
+        pending[slot] = nil
+        successful[slot] = key
+        await apply(
+          CaptionRenderResult(
+            key: key, document: document, image: nil, position: input.time,
+            state: state, failure: nil))
       }
     }
     schedule()
@@ -155,34 +380,47 @@ actor CaptionCoordinator {
     for output in [CaptionOutputID.normal, .pictureInPicture] {
       for plane in [CaptionPlane.caption, .superimpose] {
         let slot = Slot(output: output, plane: plane)
-        guard running.count < 2, !running.contains(slot),
+        guard running.count < 2, running[slot] == nil,
           let request = pending.removeValue(forKey: slot)
         else { continue }
-        running.insert(slot)
-        Task { [self] in
-          let result: CaptionRenderResult
-          do {
-            let image = try await raster(
-              request.document, request.raster, request.fonts)
-            result = CaptionRenderResult(
-              key: request.key, document: request.document, image: image,
-              position: request.time, state: .available, failure: nil)
-          } catch {
-            result = CaptionRenderResult(
-              key: request.key, document: request.document, image: nil,
-              position: request.time, state: .failed,
-              failure: CaptionFailure(error))
-          }
+        running[slot] = request.key
+        let job = Job(request)
+        Task { [self, job] in
+          let result = await perform(job)
           await completed(result, slot: slot)
         }
       }
     }
   }
+  private func perform(_ job: Job) async -> CaptionRenderResult {
+    defer { job.document = nil }
+    do {
+      guard let document = job.document else { throw PlaybackFailure.cancelled }
+      let image = try await raster(document, job.raster, job.fonts)
+      return CaptionRenderResult(
+        key: job.key, document: document, image: image, position: job.time,
+        state: .available, failure: nil)
+    } catch {
+      return CaptionRenderResult(
+        key: job.key, document: job.frozen ? job.document : nil, image: nil,
+        position: job.time, state: .failed, failure: CaptionFailure(error))
+    }
+  }
   private func completed(_ result: CaptionRenderResult, slot: Slot) async {
-    running.remove(slot)
-    if desired[slot] == result.key { await apply(result) }
+    if desired[slot] == result.key {
+      if result.failure != nil {
+        failures[slot] = Failure(key: result.key, capacity: capacity)
+        successful[slot] = nil
+      } else {
+        successful[slot] = result.key
+        failures[slot] = nil
+      }
+      await apply(result)
+    }
+    running[slot] = nil
     schedule()
   }
+
 }
 
 extension CaptionCoordinator {
@@ -202,7 +440,8 @@ extension CaptionCoordinator {
     guard output == .pictureInPicture, key.output == output, desired[slot] == key,
       identity.scope.sourceID == key.source,
       identity.scope.generation == key.scope.generation,
-      identity.scope.epoch == key.epoch, result.document?.nativeEpoch == identity.nativeEpoch
+      identity.scope.epoch == key.epoch,
+      result.document == nil || result.document?.nativeEpoch == identity.nativeEpoch
     else { return false }
     var results = confirmedResults[output] ?? [:]
     results[key.plane] = result

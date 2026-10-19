@@ -298,6 +298,47 @@ static void retained_snapshot_limit_recovers_after_release() {
   kirino_caption_snapshot_release(second);
 }
 
+static void ten_thousand_document_updates_keep_retained_pixels() {
+  KirinoCaptionBudgetConfig limits{1u << 20, 2, 64u << 20, 2};
+  KirinoCaptionBudget *budget = nullptr;
+  CHECK_EQ(kirino_caption_budget_create(&limits, &budget), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionBudget, decltype(&kirino_caption_budget_release)> owned(
+      budget, kirino_caption_budget_release);
+  {
+    KirinoCaptionConfig config{};
+    config.budget = budget;
+    auto c = create(&config);
+    display(c.get());
+    KirinoCaptionSnapshot *first = nullptr;
+    CHECK_EQ(kirino_caption_select(c.get(), nullptr, {1000, 1000, 0, true}, &first), KIRINO_OK);
+    std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)> retained(
+        first, kirino_caption_snapshot_release);
+    auto image = render(c.get());
+    auto pixels = image_bytes(image.get());
+    uint64_t serial = kirino_caption_snapshot_view(first)->document_serial;
+    for (int n = 1; n <= 10000; ++n) {
+      const int64_t time = 1000 + n;
+      CHECK_EQ(feed(c.get(), statement({0x0c, 0x0e, uint8_t(0x41 + n % 26)}), time), KIRINO_OK);
+      KirinoCaptionSnapshot *next = nullptr;
+      CHECK_EQ(kirino_caption_select(c.get(), nullptr, {time, 1000, 0, true}, &next), KIRINO_OK);
+      CHECK_GT(kirino_caption_snapshot_view(next)->document_serial, serial);
+      serial = kirino_caption_snapshot_view(next)->document_serial;
+      kirino_caption_snapshot_release(next);
+    }
+    CHECK_EQ(image_bytes(image.get()), pixels);
+    auto usage = kirino_caption_budget_usage(budget);
+    CHECK(usage.peak_document_bytes <= limits.max_document_bytes);
+    CHECK(usage.peak_snapshots <= limits.max_snapshots);
+    CHECK(usage.peak_image_bytes <= limits.max_image_bytes);
+    CHECK(usage.peak_images <= limits.max_images);
+  }
+  auto usage = kirino_caption_budget_usage(budget);
+  CHECK_EQ(usage.document_bytes, 0u);
+  CHECK_EQ(usage.snapshots, 0u);
+  CHECK_EQ(usage.image_bytes, 0u);
+  CHECK_EQ(usage.images, 0u);
+}
+
 static void missing_drcs_is_not_complete_text() {
   auto c = create();
   CHECK_EQ(feed(c.get(), management()), KIRINO_OK);
@@ -829,6 +870,8 @@ int main() {
             snapshot_survives_read_ahead_reset_destroy},
            {"retained_snapshot_limit_recovers_after_release",
             retained_snapshot_limit_recovers_after_release},
+           {"ten_thousand_document_updates_keep_retained_pixels",
+            ten_thousand_document_updates_keep_retained_pixels},
            {"missing_drcs_is_not_complete_text", missing_drcs_is_not_complete_text},
            {"independent_plane_language_state", independent_plane_language_state},
            {"superimpose_free_real_offset_and_midnight", superimpose_free_real_offset_and_midnight},

@@ -2,6 +2,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import KirinoAppleBridge
 
 public actor PlaybackSession {
   private struct Run: Sendable {
@@ -26,6 +27,7 @@ public actor PlaybackSession {
         frozenInformation = nil
         frozenService = nil
         frozenProgram = nil
+        captionResults.removeAll()
       }
     }
   }
@@ -235,6 +237,7 @@ public actor PlaybackSession {
   private var captionClockRequest: CMTime?
   private var captionPump: Task<Void, Never>?
   private lazy var captionCoordinator = CaptionCoordinator(
+    budget: captionBudget,
     didConfirm: { [hub = informationNotifications] in hub.presentationChanged() },
     apply: { [weak self] result in await self?.applyCaption(result) })
   private let captionPresentation: CaptionPresentationMailbox
@@ -243,6 +246,7 @@ public actor PlaybackSession {
   }
   private let workerFactory: @Sendable () -> any MediaWorking
   private let limits: PlaybackLimits
+  private let captionBudget: CaptionBudget?
   private let recovery: RecoveryPolicy
   private var run: Run?
   private var retirement: Task<Void, Never>?
@@ -317,6 +321,7 @@ public actor PlaybackSession {
   public init() async {
     let chosen = PlaybackLimits()
     limits = chosen
+    captionBudget = CaptionBudget(limits: chosen)
     pending = PendingMedia(limits: chosen)
     recovery = RecoveryPolicy(limits: chosen)
     history = OutputHistory(
@@ -353,6 +358,7 @@ public actor PlaybackSession {
       apply: { $0.apply(to: overlay) },
       didApply: { [hub = informationNotifications] in hub.presentationChanged() })
     self.limits = limits
+    captionBudget = CaptionBudget(limits: limits)
     pending = PendingMedia(limits: limits)
     recovery = RecoveryPolicy(limits: limits)
     history = OutputHistory(
@@ -437,7 +443,8 @@ public actor PlaybackSession {
       let video = await output.frozenVideo, case .available = video.presentation
     {
       guard token == generation else { return }
-      captionPresentation.transition(to: captionScope)
+      let next = CaptionScope(generation: generation, revision: captionRevision &+ 1)
+      if captionPresentation.transition(to: next) { captionRevision &+= 1 }
     }
   }
   public func setRate(_ value: Double) async throws {
@@ -561,13 +568,14 @@ public actor PlaybackSession {
   }
   public func setCaptionSettings(_ value: CaptionSettings, for plane: CaptionPlane) async throws {
     guard value.isValid else { throw PlaybackFailure.invalidValue }
+    guard value != (captionSettings[plane] ?? CaptionSettings()) else { return }
     captionSettings[plane] = value
     captionRevision &+= 1
     let scope = captionScope
     captionPresentation.revise(scope)
     let revisions = await captionCoordinator.setSettings(value, plane: plane)
     guard scope == captionScope else { return }
-    if let catalog {
+    if !holdingFrozen, let catalog {
       let component = value.selectedComponent(in: catalog.tracks, plane: plane)
       let key = CaptionRequestKey(
         source: catalog.sourceID, observation: catalog.observation, scope: scope,
@@ -582,7 +590,7 @@ public actor PlaybackSession {
       captionPresentation.presentPlanes(
         Array(captionResults.values), at: position, scope: scope,
         identity: captionPresentation.appliedCaption?.identity)
-    } else {
+    } else if !holdingFrozen {
       captionPresentation.clear(scope: scope)
     }
     let visible = [CaptionPlane.caption, .superimpose].contains {
@@ -646,6 +654,9 @@ public actor PlaybackSession {
     outputRecovering = false
     captions = nil
     captionResults.removeAll()
+    Task { [captionCoordinator, token = generation] in
+      await captionCoordinator.invalidate(beforeGeneration: token)
+    }
     captionClockRequest = nil
     captionRevision &+= 1
     if presentation == .clear {
@@ -780,6 +791,7 @@ public actor PlaybackSession {
     seekTo: PlaybackTime?
   ) {
     let current = workerFactory()
+    current.configureCaptionBudget(captionBudget)
     run = Run(worker: current, generation: generation)
     activeGenerations.insert(generation)
     activeWorkers = activeGenerations.count
@@ -1540,11 +1552,37 @@ public actor PlaybackSession {
     defer { captionPump = nil }
     while let position = captionClockRequest {
       captionClockRequest = nil
+      if holdingFrozen {
+        let token = generation
+        if let video = await output.frozenVideo,
+          case .available(let frame) = video.presentation, token == generation,
+          holdingFrozen
+        {
+          if captionResults.isEmpty {
+            let time = frame.caption.position ?? frame.identity.pts
+            captionResults[.caption] = frame.caption.caption.result(
+              plane: .caption, identity: frame.identity, scope: captionScope,
+              position: time)
+            captionResults[.superimpose] = frame.caption.superimpose.result(
+              plane: .superimpose, identity: frame.identity, scope: captionScope,
+              position: time)
+          }
+          await captionCoordinator.requestFrozen(
+            frame.caption, identity: frame.identity, scope: captionScope)
+        }
+        continue
+      }
       guard let catalog else { continue }
       await captionCoordinator.request(
         timeline: captions, catalog: catalog,
         at: PlaybackTime(position, epoch: epoch), scope: captionScope)
     }
+  }
+  public func captionResourceUsage() async -> CaptionResourceUsage {
+    let jobs = await captionCoordinator.jobUsage
+    return CaptionResourceUsage(
+      native: captionBudget?.usage ?? KirinoCaptionUsage(), running: jobs.running,
+      pending: jobs.pending)
   }
   public func captionInformation(output: CaptionOutputID = .normal) async
     -> AppliedCaptionSnapshot
@@ -1558,15 +1596,21 @@ public actor PlaybackSession {
   }
   private func applyCaption(_ result: CaptionRenderResult) async {
     let identity = await presentedReceipt().0.identity
-    guard result.key.output == .normal, result.key.scope == captionScope,
-      result.key.epoch == epoch,
-      result.key.source == catalog?.sourceID, result.key.observation == catalog?.observation
-    else { return }
+    guard result.key.output == .normal, result.key.scope == captionScope else { return }
+    if holdingFrozen {
+      guard let identity, identity.scope.sourceID == result.key.source,
+        identity.scope.epoch == result.key.epoch
+      else { return }
+    } else {
+      guard result.key.epoch == epoch, result.key.source == catalog?.sourceID,
+        result.key.observation == catalog?.observation
+      else { return }
+    }
     captionRenderCount += 1
     captionResults[result.key.plane] = result
     captionPresentation.presentPlanes(
       Array(captionResults.values), at: result.position, scope: captionScope,
-      identity: identity)
+      identity: identity, frozen: holdingFrozen)
     if let failure = result.failure {
       continuation.yield(
         .diagnostic(

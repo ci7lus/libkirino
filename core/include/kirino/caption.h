@@ -33,6 +33,13 @@ typedef struct {
   size_t peak_document_bytes, peak_snapshots, peak_image_bytes, peak_images;
 } KirinoCaptionUsage;
 
+typedef struct {
+  void *context;
+  void (*retain)(void *);
+  void (*release)(void *);
+  void (*capacity_changed)(void *);
+} KirinoCaptionBudgetObserver;
+
 /* Zero limits select defaults. One serialized handle owns one component/plane.
  * Views and their shared payload remain charged until their last owner dies. */
 typedef struct {
@@ -144,6 +151,10 @@ KirinoStatus kirino_caption_budget_create(const KirinoCaptionBudgetConfig *,
 void kirino_caption_budget_retain(KirinoCaptionBudget *);
 void kirino_caption_budget_release(KirinoCaptionBudget *);
 KirinoCaptionUsage kirino_caption_budget_usage(const KirinoCaptionBudget *);
+/* One owned observer. Callbacks run outside the budget lock, must not block,
+ * and only announce released capacity. A null observer removes it. */
+KirinoStatus kirino_caption_budget_set_observer(KirinoCaptionBudget *,
+                                                const KirinoCaptionBudgetObserver *);
 KirinoStatus kirino_caption_feed_at(KirinoCaption *, const KirinoPacket *,
                                     const KirinoCaptionFeedClock *);
 KirinoStatus kirino_caption_update_clock(KirinoCaption *, const KirinoCaptionFeedClock *);

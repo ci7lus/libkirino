@@ -39,12 +39,15 @@ final class CaptionSelectionTests: XCTestCase {
 }
 
 extension CaptionSelectionTests {
-  static func fixtureTimeline(_ file: String = "p5-captions") async throws -> (
-    CaptionTimeline, PlaybackCatalog
-  ) {
+  static func fixtureTimeline(_ file: String = "p5-captions", budget: CaptionBudget? = nil)
+    async throws -> (
+      CaptionTimeline, PlaybackCatalog
+    )
+  {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let worker = MediaWorker()
+    worker.configureCaptionBudget(budget)
     worker.start(
       source: try PreparedSource(
         .file(root.appendingPathComponent(".local/fixtures/\(file).ts"))),

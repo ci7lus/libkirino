@@ -9,19 +9,22 @@ struct FrozenCoverFrame: @unchecked Sendable {
 private final class FrozenCaptionReceipt: @unchecked Sendable {
   private let lock = NSLock()
   private var applied: AppliedCaptionSnapshot?
-  private var mailbox: CaptionPresentationMailbox?
+  private let mailbox: CaptionPresentationMailbox
+  private let identity: PresentationIdentity
   private let scope: CaptionScope
-  init(_ mailbox: CaptionPresentationMailbox, scope: CaptionScope) {
+  init(_ mailbox: CaptionPresentationMailbox, scope: CaptionScope, identity: PresentationIdentity) {
+    self.identity = identity
     self.mailbox = mailbox
     self.scope = scope
   }
   var snapshot: AppliedCaptionSnapshot? {
     lock.withLock {
-      if let applied { return applied }
-      guard let value = mailbox?.frozenCaption(scope: scope) else { return nil }
-      applied = value
-      mailbox = nil
-      return value
+      if let current = mailbox.appliedCaption, current.identity == identity {
+        applied = current
+      } else if applied == nil, let initial = mailbox.frozenCaption(scope: scope) {
+        applied = initial.identifying(identity)
+      }
+      return applied
     }
   }
 }
@@ -81,6 +84,11 @@ public struct AppliedCaptionSnapshot: Sendable {
       superimpose: AppliedCaptionPlane(result: results.first { $0.key.plane == .superimpose })
     )
   }
+  func identifying(_ identity: PresentationIdentity) -> Self {
+    Self(
+      scope: scope, sequence: sequence, image: image, position: position, output: output,
+      identity: identity, caption: caption, superimpose: superimpose)
+  }
   func scoped(_ scope: CaptionScope, sequence: UInt64) -> Self {
     Self(
       scope: scope, sequence: sequence, image: image, position: position, output: output,
@@ -138,7 +146,7 @@ struct FrozenVideo: @unchecked Sendable {
     self.identity = identity
     self.captions = captions
     self.captionScope = captionScope
-    receipt = FrozenCaptionReceipt(captions, scope: captionScope)
+    receipt = FrozenCaptionReceipt(captions, scope: captionScope, identity: identity)
   }
   var presentation: FrozenPresentationResult {
     guard let caption = receipt.snapshot else {

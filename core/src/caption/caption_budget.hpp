@@ -7,11 +7,26 @@
 #include <memory>
 #include <mutex>
 
+struct CaptionBudgetObserver {
+  KirinoCaptionBudgetObserver value;
+
+  explicit CaptionBudgetObserver(KirinoCaptionBudgetObserver v) : value(v) {
+    if (value.retain)
+      value.retain(value.context);
+  }
+
+  ~CaptionBudgetObserver() {
+    if (value.release)
+      value.release(value.context);
+  }
+};
+
 struct KirinoCaptionBudget {
   std::atomic<size_t> refs{1};
   mutable std::mutex mutex;
   KirinoCaptionBudgetConfig limits{};
   KirinoCaptionUsage usage{};
+  std::shared_ptr<CaptionBudgetObserver> observer;
 };
 
 namespace kirino::caption {
@@ -45,12 +60,19 @@ struct Charge {
   }
 
   ~Charge() {
-    std::lock_guard lock(budget->mutex);
-    auto &u = budget->usage;
-    u.document_bytes -= documents;
-    u.snapshots -= snapshots;
-    u.image_bytes -= image_bytes;
-    u.images -= images;
+    std::shared_ptr<CaptionBudgetObserver> observer;
+    {
+      std::lock_guard lock(budget->mutex);
+      auto &u = budget->usage;
+      u.document_bytes -= documents;
+      u.snapshots -= snapshots;
+      u.image_bytes -= image_bytes;
+      u.images -= images;
+      if (documents || snapshots || image_bytes || images)
+        observer = budget->observer;
+    }
+    if (observer)
+      observer->value.capacity_changed(observer->value.context);
   }
 
   Charge(const Charge &) = delete;

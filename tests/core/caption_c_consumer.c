@@ -2,6 +2,21 @@
 #include "kirino/caption.h"
 #include <stdio.h>
 
+struct ObserverState {
+  KirinoCaptionBudget *budget;
+  unsigned refs, notifications;
+};
+
+static void observer_retain(void *p) { ((struct ObserverState *)p)->refs++; }
+
+static void observer_release(void *p) { ((struct ObserverState *)p)->refs--; }
+
+static void observer_notify(void *p) {
+  struct ObserverState *state = p;
+  (void)kirino_caption_budget_usage(state->budget);
+  state->notifications++;
+}
+
 int main(void) {
   KirinoCaptionConfig foreign = {.source = {1}, .observation = {{2}, 1}};
   KirinoCaption *invalid = NULL;
@@ -13,6 +28,11 @@ int main(void) {
   KirinoCaptionBudgetConfig limits = {.max_snapshots = 1, .max_images = 1};
   if (kirino_caption_budget_create(&limits, &budget) != KIRINO_OK)
     return 1;
+  struct ObserverState state = {budget, 0, 0};
+  KirinoCaptionBudgetObserver observer = {&state, observer_retain, observer_release,
+                                          observer_notify};
+  if (kirino_caption_budget_set_observer(budget, &observer) != KIRINO_OK || state.refs != 1)
+    return 12;
   KirinoCaptionConfig config = {.epoch = 7, .budget = budget};
   KirinoCaption *caption = NULL;
   if (kirino_caption_create(&config, &caption) != KIRINO_OK)
@@ -49,6 +69,9 @@ int main(void) {
   KirinoCaptionUsage usage = kirino_caption_budget_usage(budget);
   if (usage.document_bytes || usage.snapshots || usage.image_bytes || usage.images)
     return 9;
+  if (!state.notifications || kirino_caption_budget_set_observer(budget, NULL) != KIRINO_OK ||
+      state.refs)
+    return 13;
   kirino_caption_budget_release(budget);
   puts("PASS owned C caption snapshots and budget release");
   return 0;

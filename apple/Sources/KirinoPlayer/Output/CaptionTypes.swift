@@ -85,6 +85,7 @@ final class CaptionDocument: @unchecked Sendable {
   let start: PlaybackTime
   let end: PlaybackTime
   let nativeEpoch: UInt64
+  let managementRevision: UInt64
   init(adopting native: OpaquePointer) {
     self.native = native
     let v = kirino_caption_snapshot_view(native)!.pointee
@@ -116,6 +117,7 @@ final class CaptionDocument: @unchecked Sendable {
             count: v.text_size),
           as: UTF8.self)
       } ?? ""
+    managementRevision = v.management_revision
     textComplete = v.text_complete
     nativeEpoch = v.epoch
     start = PlaybackTime(
@@ -248,6 +250,25 @@ public struct AppliedCaptionPlane: Sendable {
     documentSerial = old.documentSerial
     failure = old.failure
     document = old.document
+  }
+  func result(
+    plane: CaptionPlane, identity: PresentationIdentity, scope: CaptionScope,
+    position: PlaybackTime
+  ) -> CaptionRenderResult {
+    CaptionRenderResult(
+      key: CaptionRequestKey(
+        source: identity.scope.sourceID,
+        observation: document?.observation
+          ?? AcquisitionIdentity(source: identity.scope.sourceID, acquisitionEpoch: 0),
+        scope: scope, epoch: identity.scope.epoch, component: component, plane: plane,
+        output: .normal,
+        selectionRevision: selectionRevision, renderRevision: renderRevision,
+        fontRevision: fontRevision,
+        documentSerial: documentSerial, visible: visible, documentState: state,
+        documentEnd: end,
+        managementRevision: document?.managementRevision ?? 0,
+        nativeEpoch: document?.nativeEpoch ?? 0),
+      document: document, image: image, position: position, state: state, failure: failure)
   }
   func hiding() -> Self { Self(self, visible: false) }
 }

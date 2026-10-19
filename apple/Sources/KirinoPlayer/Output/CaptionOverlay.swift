@@ -147,11 +147,18 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
       schedule()
     }
   }
-  func transition(to scope: CaptionScope) {
+  @discardableResult
+  func transition(to scope: CaptionScope) -> Bool {
     lock.withLock {
-      guard sealed, coverReady, pendingControl == nil else { return }
+      guard sealed, coverReady, pendingControl == nil, completedTransition == nil else {
+        return false
+      }
+      lifecycle &+= 1
+      permit.update(scope)
+      pending = nil
       pendingControl = .transition(scope)
       schedule()
+      return true
     }
   }
   func transitionCompleted(generation: UInt64) -> Bool {
@@ -159,7 +166,11 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
   }
   func cancelTransition() {
     lock.withLock {
-      if case .transition = pendingControl { pendingControl = nil }
+      if case .transition = pendingControl {
+        pendingControl = nil
+        lifecycle &+= 1
+        permit.update(scope)
+      }
     }
   }
   func update(_ scope: CaptionScope) {
@@ -189,9 +200,9 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
   func clear(scope: CaptionScope) { submit(.clear(scope)) }
   func presentPlanes(
     _ results: [CaptionRenderResult], at time: PlaybackTime, scope: CaptionScope,
-    identity: PresentationIdentity?
+    identity: PresentationIdentity?, frozen: Bool = false
   ) {
-    submit(.planes(results, time, scope, identity, permit))
+    submit(.planes(results, time, scope, identity, permit), frozen: frozen)
   }
   func present(_ image: CaptionImage?, at time: PlaybackTime, scope: CaptionScope) {
     submit(.present(image, time, scope, permit))
@@ -202,9 +213,9 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
       schedule()
     }
   }
-  private func submit(_ command: Command) {
+  private func submit(_ command: Command, frozen: Bool = false) {
     lock.withLock {
-      guard command.scope == scope, !sealed else { return }
+      guard command.scope == scope, !sealed || frozen else { return }
       pending = command
       schedule()
     }
@@ -302,13 +313,18 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
         return nil
       }
       pending = nil
-      guard command.scope == scope, !sealed else { return nil }
+      guard command.scope == scope else { return nil }
       inFlight = true
       return Application(command: command, lifecycle: lifecycle)
     }
   }
 }
 
+private final class NativeCaptionImage: @unchecked Sendable {
+  let pointer: OpaquePointer
+  init(adopting pointer: OpaquePointer) { self.pointer = pointer }
+  deinit { kirino_caption_image_release(pointer) }
+}
 public final class CaptionImage: @unchecked Sendable {
   public struct Region: Sendable {
     public let rect: CGRect
@@ -318,8 +334,10 @@ public final class CaptionImage: @unchecked Sendable {
   public let end: PlaybackTime
   public let size: CGSize
   public let regions: [Region]
+  private let nativeImage: NativeCaptionImage?
   init?(combining images: [CaptionImage], canvas: CGSize? = nil) {
     guard let first = images.first else { return nil }
+    nativeImage = nil
     start = first.start
     end = first.end
     let canvasSize = canvas ?? first.size
@@ -337,7 +355,7 @@ public final class CaptionImage: @unchecked Sendable {
     }
   }
   init(adopting native: OpaquePointer) {
-    defer { kirino_caption_image_release(native) }
+    nativeImage = NativeCaptionImage(adopting: native)
     let view = kirino_caption_image_view(native)!.pointee
     start = PlaybackTime(
       value: view.start.value, timescale: view.start.timescale, epoch: view.epoch,
@@ -346,24 +364,18 @@ public final class CaptionImage: @unchecked Sendable {
       value: view.end.value, timescale: view.end.timescale, epoch: view.epoch,
       valid: view.end.valid)
     size = CGSize(width: Int(view.width), height: Int(view.height))
-    regions = UnsafeBufferPointer(start: view.regions, count: view.region_count).compactMap {
-      region in
-      let bytes = Data(bytes: region.rgba!, count: region.size) as CFData
-      guard let provider = CGDataProvider(data: bytes),
-        let image = CGImage(
-          width: Int(region.width), height: Int(region.height), bitsPerComponent: 8,
-          bitsPerPixel: 32, bytesPerRow: region.stride,
-          space: CGColorSpaceCreateDeviceRGB(),
-          bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-          provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
-        )
-      else { return nil }
-      return Region(
-        rect: CGRect(
-          x: Int(region.x), y: Int(region.y), width: Int(region.width),
-          height: Int(region.height)),
-        image: image)
-    }
+    regions = UnsafeBufferPointer(start: view.regions, count: view.region_count).enumerated()
+      .compactMap {
+        index, region in
+        guard let image = kirino_apple_caption_copy_region_image(native, index) else {
+          return nil
+        }
+        return Region(
+          rect: CGRect(
+            x: Int(region.x), y: Int(region.y), width: Int(region.width),
+            height: Int(region.height)),
+          image: image)
+      }
   }
 }
 

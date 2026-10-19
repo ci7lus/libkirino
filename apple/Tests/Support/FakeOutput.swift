@@ -9,6 +9,7 @@ import IOSurface
   var currentTime = CMTime.zero
   var rate: Double = 0
   var onRate: (@OutputActor (Double) -> Void)?
+  var onVideoSample: (@OutputActor (CMSampleBuffer) -> Void)?
   var onAudioSample: (@OutputActor (CMSampleBuffer) -> Void)?
   var onAudioAccepted: (@Sendable () -> Void)?
   private(set) var savedVolume: Float = 1
@@ -78,6 +79,7 @@ import IOSurface
   }
   func enqueueVideo(_ sample: CMSampleBuffer) -> EnqueueResult {
     if videoResult == .accepted {
+      onVideoSample?(sample)
       pendingVideoCount += 1
       videoPTS.append(CMSampleBufferGetPresentationTimeStamp(sample))
       mediaKinds.append(.video)

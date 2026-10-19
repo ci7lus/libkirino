@@ -38,6 +38,7 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
     self.seekable = seekable
   }
 
+  func configureCaptionBudget(_ budget: CaptionBudget?) {}
   func start(
     source: PreparedSource, purpose: OpenPurpose, serviceID: UInt16?, generation: UInt64,
     seekTo: PlaybackTime? = nil

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #ifndef KIRINO_APPLE_CAPTIONS_H
 #define KIRINO_APPLE_CAPTIONS_H
+#include <CoreGraphics/CGImage.h>
 #include <kirino/caption.h>
 #ifdef __cplusplus
 extern "C" {
@@ -27,6 +28,9 @@ KirinoStatus kirino_apple_captions_render(KirinoAppleCaptions *, KirinoTime, int
 KirinoAppleCaptionStats kirino_apple_captions_stats(KirinoAppleCaptions *);
 void kirino_apple_captions_retain(KirinoAppleCaptions *);
 void kirino_apple_captions_release(KirinoAppleCaptions *);
+/* Provider retains the native image and its payload reservation; no pixel copy.
+ */
+CGImageRef kirino_apple_caption_copy_region_image(KirinoCaptionImage *, size_t) CF_RETURNS_RETAINED;
 #ifdef __cplusplus
 }
 #endif

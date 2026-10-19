@@ -1029,6 +1029,10 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
     const auto config = requested ? *requested : KirinoAppleWorkerConfig{};
     auto worker = std::make_unique<KirinoAppleWorker>();
     worker->generation = config.worker_generation;
+    if (config.caption_budget) {
+      kirino_caption_budget_retain(config.caption_budget);
+      worker->caption_budget.reset(config.caption_budget);
+    }
     worker->audio_recovery_bytes =
         config.demux.max_recovery_bytes ? config.demux.max_recovery_bytes : 8 * 1024 * 1024;
     worker->audio_recovery_milliseconds =

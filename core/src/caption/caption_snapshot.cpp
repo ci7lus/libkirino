@@ -1,7 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "caption_internal.hpp"
 #include <limits>
+#include <utility>
 using kirino::api::boundary;
+
+extern "C" KirinoStatus
+kirino_caption_budget_set_observer(KirinoCaptionBudget *b,
+                                   const KirinoCaptionBudgetObserver *value) {
+  if (!b || (value && (!value->capacity_changed || bool(value->retain) != bool(value->release) ||
+                       (value->context && !value->retain))))
+    return KIRINO_INVALID_DATA;
+  return boundary([&] {
+    auto next = value ? std::make_shared<CaptionBudgetObserver>(*value) : nullptr;
+    std::shared_ptr<CaptionBudgetObserver> old;
+    {
+      std::lock_guard lock(b->mutex);
+      old = std::exchange(b->observer, std::move(next));
+    }
+    return KIRINO_OK;
+  });
+}
 
 extern "C" KirinoStatus kirino_caption_budget_create(const KirinoCaptionBudgetConfig *config,
                                                      KirinoCaptionBudget **out) {

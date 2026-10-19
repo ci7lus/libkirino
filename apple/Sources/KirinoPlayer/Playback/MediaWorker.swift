@@ -13,6 +13,7 @@ protocol MediaWorking: AnyObject, Sendable {
   func selectAudio(_ command: AudioSelectionCommand)
   func selectVideo(_ command: VideoSelectionCommand)
   func requestInformation()
+  func configureCaptionBudget(_ budget: CaptionBudget?)
 }
 
 extension MediaWorking {
@@ -43,6 +44,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private let lock = NSCondition()
   private let queue = DispatchQueue(label: "org.libkirino.media-worker")
   private let limits: PlaybackLimits
+  private var captionBudget: CaptionBudget?
   private var input: (any InputDriver)?
   private var task: Task<Void, Never>?
   private struct TimingTimeout: Error {}
@@ -82,6 +84,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     driver?.interrupt()
   }
 
+  func configureCaptionBudget(_ budget: CaptionBudget?) {
+    lock.withLock { if task == nil { captionBudget = budget } }
+  }
   func requestInformation() {
     let driver = lock.withLock {
       informationRequested = true
@@ -263,6 +268,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       let native = try NativeInput(opened.driver)
       var source = native.source
       var config = KirinoAppleWorkerConfig()
+      config.caption_budget = captionBudget?.native
       config.worker_generation = generation
       config.demux.service_id = serviceID ?? 0
       config.demux.observer = opened.analysis.handle

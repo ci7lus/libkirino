@@ -9,7 +9,7 @@ public enum PlaybackState: Sendable, Equatable, Codable {
 public enum DualMonoSelection: Sendable, Equatable {
   case `default`, main, sub
 }
-public enum CaptionPlane: Sendable, Equatable {
+public enum CaptionPlane: Sendable, Hashable {
   case caption, superimpose
   init?(_ value: KirinoCaptionPlane) {
     switch value {

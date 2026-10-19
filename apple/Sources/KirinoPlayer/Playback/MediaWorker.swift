@@ -371,10 +371,11 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       publishInformation(force: true)
       defer { publishInformation(force: true) }
       guard events.send(.catalog(summary, generation: generation)) else { return }
-      var captionHandle = kirino_apple_worker_captions(worker)
-      var captions = captionHandle.map {
-        CaptionTimeline(adopting: $0)
+      var captionHandles = (0..<kirino_apple_worker_caption_count(worker)).compactMap {
+        kirino_apple_worker_caption_at(worker, $0)
       }
+      var captions: CaptionTimeline? =
+        captionHandles.isEmpty ? nil : CaptionTimeline(adopting: captionHandles)
       if let captions {
         guard events.send(.captions(captions, generation: generation)) else { return }
       }
@@ -486,12 +487,14 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           let updated = copyCatalog(catalog, capabilities: capabilities)
           kirino_media_catalog_release(catalog)
           guard events.send(.catalog(updated, generation: generation)) else { return }
-          let nextCaption = kirino_apple_worker_captions(worker)
-          if nextCaption == captionHandle {
-            if let nextCaption { kirino_apple_captions_release(nextCaption) }
+          let next = (0..<kirino_apple_worker_caption_count(worker)).compactMap {
+            kirino_apple_worker_caption_at(worker, $0)
+          }
+          if next == captionHandles {
+            for handle in next { kirino_apple_captions_release(handle) }
           } else {
-            captionHandle = nextCaption
-            captions = nextCaption.map { CaptionTimeline(adopting: $0) }
+            captionHandles = next
+            captions = next.isEmpty ? nil : CaptionTimeline(adopting: next)
             rejectedCaptions = 0
             guard events.send(.captions(captions, generation: generation)) else {
               return

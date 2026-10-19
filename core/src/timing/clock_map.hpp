@@ -230,6 +230,7 @@ public:
   KirinoClockSnapshot *snapshot();
   KirinoClockPublication *publication();
   std::shared_ptr<const KirinoClockEvidence> packet_evidence(uint64_t, uint16_t, uint64_t) const;
+  KirinoTime observation_time(uint64_t offset, const KirinoClockEvidence &) const;
 };
 
 template <class F> void clock_attempt(KirinoAnalysis &a, F &&f) {

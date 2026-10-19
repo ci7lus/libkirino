@@ -12,6 +12,7 @@ struct KirinoAppleCaptions {
   KirinoCaption *caption = nullptr;
   KirinoCaptionRenderer *renderer = nullptr;
   uint64_t epoch;
+  KirinoCaptionConfig config{};
   KirinoAppleCaptionStats stats{};
 
   ~KirinoAppleCaptions() {
@@ -30,6 +31,8 @@ extern "C" KirinoStatus kirino_apple_captions_create(const KirinoCaptionConfig *
   return kirino::api::boundary([&] {
     auto store = std::make_unique<KirinoAppleCaptions>();
     store->epoch = config->epoch;
+    store->config = *config;
+    store->config.budget = nullptr;
     auto status = kirino_caption_create(config, &store->caption);
     if (status == KIRINO_OK) {
       KirinoCaptionRenderConfig render_config{};
@@ -45,10 +48,16 @@ extern "C" KirinoStatus kirino_apple_captions_create(const KirinoCaptionConfig *
 
 extern "C" KirinoStatus kirino_apple_captions_feed(KirinoAppleCaptions *store,
                                                    const KirinoPacket *packet) {
+  return kirino_apple_captions_feed_at(store, packet, nullptr);
+}
+
+extern "C" KirinoStatus kirino_apple_captions_feed_at(KirinoAppleCaptions *store,
+                                                      const KirinoPacket *packet,
+                                                      const KirinoCaptionFeedClock *clock) {
   if (!store || !packet)
     return KIRINO_INVALID_DATA;
   std::lock_guard lock(store->mutex);
-  auto status = kirino_caption_feed_at(store->caption, packet, nullptr);
+  auto status = kirino_caption_feed_at(store->caption, packet, clock);
   if (status == KIRINO_OK)
     ++store->stats.fed;
   else {
@@ -56,6 +65,28 @@ extern "C" KirinoStatus kirino_apple_captions_feed(KirinoAppleCaptions *store,
     ++store->stats.rejected;
   }
   return status;
+}
+
+extern "C" KirinoStatus kirino_apple_captions_update_clock(KirinoAppleCaptions *s,
+                                                           const KirinoCaptionFeedClock *c) {
+  if (!s)
+    return KIRINO_INVALID_DATA;
+  std::lock_guard lock(s->mutex);
+  return kirino_caption_update_clock(s->caption, c);
+}
+
+extern "C" KirinoCaptionConfig kirino_apple_captions_identity(KirinoAppleCaptions *s) {
+  return s ? s->config : KirinoCaptionConfig{};
+}
+
+extern "C" KirinoStatus kirino_apple_captions_select(KirinoAppleCaptions *s,
+                                                     const KirinoCaptionSelection *selection,
+                                                     KirinoTime time, KirinoCaptionSnapshot **out) {
+  if (!s || !out)
+    return KIRINO_INVALID_DATA;
+  time.epoch = s->epoch;
+  std::lock_guard lock(s->mutex);
+  return kirino_caption_select(s->caption, selection, time, out);
 }
 
 extern "C" KirinoStatus kirino_apple_captions_render(KirinoAppleCaptions *store, KirinoTime time,

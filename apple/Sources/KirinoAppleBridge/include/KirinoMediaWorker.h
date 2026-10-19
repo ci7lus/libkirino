@@ -48,7 +48,8 @@ KirinoStatus kirino_apple_worker_analysis_snapshot(KirinoAppleWorker *, uint32_t
                                                    KirinoSISnapshot **);
 /* Transfers a reference, independent of the worker lifetime. */
 KirinoStatus kirino_apple_worker_clock_snapshot(KirinoAppleWorker *, KirinoClockSnapshot **);
-KirinoAppleCaptions *kirino_apple_worker_captions(const KirinoAppleWorker *);
+size_t kirino_apple_worker_caption_count(const KirinoAppleWorker *);
+KirinoAppleCaptions *kirino_apple_worker_caption_at(const KirinoAppleWorker *, size_t);
 KirinoStatus kirino_apple_worker_next(KirinoAppleWorker *, KirinoAppleMedia **);
 
 typedef enum {

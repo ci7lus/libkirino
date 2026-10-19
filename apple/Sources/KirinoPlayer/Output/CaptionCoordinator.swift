@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+
+struct CaptionRequestKey: Sendable, Equatable {
+  let source: PlaybackSourceID
+  let observation: AcquisitionIdentity
+  let scope: CaptionScope
+  let epoch: UInt64
+  let component: PlaybackTrackID?
+  let plane: CaptionPlane
+  let output: CaptionOutputID
+  let selectionRevision: UInt64
+  let renderRevision: UInt64
+  let fontRevision: UInt64
+  let documentSerial: UInt64
+  let visible: Bool
+}
+struct CaptionRenderResult: Sendable {
+  let key: CaptionRequestKey
+  let document: CaptionDocument?
+  let image: CaptionImage?
+  let position: PlaybackTime
+  let state: CaptionDisplayState
+  let failure: CaptionFailure?
+}
+actor CaptionCoordinator {
+  private struct Slot: Hashable {
+    let output: CaptionOutputID
+    let plane: CaptionPlane
+  }
+  private struct Request: Sendable {
+    let key: CaptionRequestKey
+    let document: CaptionDocument
+    let time: PlaybackTime
+    let fonts: CaptionFontSettings
+    let raster: KirinoCaptionRenderRequest
+  }
+  private struct Configuration {
+    var settings = CaptionSettings()
+    var selection: UInt64 = 0
+    var render: UInt64 = 0
+    var font: UInt64 = 0
+  }
+  private var configurations: [CaptionPlane: Configuration] = [:]
+  private var pending: [Slot: Request] = [:]
+  private var running: Set<Slot> = []
+  private var desired: [Slot: CaptionRequestKey] = [:]
+  private let apply: @Sendable (CaptionRenderResult) async -> Void
+  private let raster:
+    @Sendable (CaptionDocument, KirinoCaptionRenderRequest, CaptionFontSettings) async throws ->
+      CaptionImage
+  init(
+    raster:
+      @escaping @Sendable (CaptionDocument, KirinoCaptionRenderRequest, CaptionFontSettings)
+      async throws -> CaptionImage = { try await $0.render(request: $1, fonts: $2) },
+    apply: @escaping @Sendable (CaptionRenderResult) async -> Void
+  ) {
+    self.apply = apply
+    self.raster = raster
+  }
+  func setSettings(_ value: CaptionSettings, plane: CaptionPlane) {
+    var config = configurations[plane] ?? Configuration()
+    if value.component != config.settings.component
+      || value.language != config.settings.language
+    {
+      config.selection &+= 1
+    }
+    if value.fonts != config.settings.fonts { config.font &+= 1 }
+    if value != config.settings { config.render &+= 1 }
+    config.settings = value
+    configurations[plane] = config
+    for output in [CaptionOutputID.normal, .pictureInPicture] {
+      let slot = Slot(output: output, plane: plane)
+      desired[slot] = nil
+      pending[slot] = nil
+    }
+  }
+  func invalidate() {
+    desired.removeAll()
+    pending.removeAll()
+  }
+  func request(
+    timeline: CaptionTimeline?, catalog: PlaybackCatalog, at time: PlaybackTime,
+    scope: CaptionScope, output: CaptionOutputID = .normal
+  ) async {
+    timeline?.advance(at: time)
+    for plane in [CaptionPlane.caption, .superimpose] {
+      let config = configurations[plane] ?? Configuration()
+      let component = config.settings.selectedComponent(in: catalog.tracks, plane: plane)
+      var document: CaptionDocument?
+      var failure: CaptionFailure?
+      do {
+        if let component {
+          document = try timeline?.select(
+            component: component, plane: plane, at: time, settings: config.settings,
+            revision: config.selection)
+        }
+      } catch { failure = (error as? PlaybackFailure) == .limit ? .limit : .renderFailed }
+      let key = CaptionRequestKey(
+        source: catalog.sourceID, observation: catalog.observation,
+        scope: scope, epoch: time.epoch, component: component, plane: plane, output: output,
+        selectionRevision: config.selection, renderRevision: config.render,
+        fontRevision: config.font, documentSerial: document?.serial ?? 0,
+        visible: config.settings.visible)
+      let slot = Slot(output: output, plane: plane)
+      desired[slot] = key
+      if let document, document.state == .available, config.settings.visible, failure == nil {
+        var raster = KirinoCaptionRenderRequest()
+        raster.width = 960
+        raster.height = 540
+        raster.render_revision = config.render
+        raster.font_revision = config.font
+        pending[slot] = Request(
+          key: key, document: document, time: time, fonts: config.settings.fonts,
+          raster: raster)
+      } else {
+        pending[slot] = nil
+        let missing: CaptionDisplayState =
+          config.settings.component == .automatic ? .unobserved : .pending
+        await apply(
+          CaptionRenderResult(
+            key: key, document: document, image: nil, position: time,
+            state: !config.settings.visible
+              ? .hidden : failure != nil ? .failed : document?.state ?? missing,
+            failure: failure))
+      }
+    }
+    schedule()
+  }
+  private func schedule() {
+    for output in [CaptionOutputID.normal, .pictureInPicture] {
+      for plane in [CaptionPlane.caption, .superimpose] {
+        let slot = Slot(output: output, plane: plane)
+        guard running.count < 2, !running.contains(slot),
+          let request = pending.removeValue(forKey: slot)
+        else { continue }
+        running.insert(slot)
+        Task { [self] in
+          let result: CaptionRenderResult
+          do {
+            let image = try await raster(
+              request.document, request.raster, request.fonts)
+            result = CaptionRenderResult(
+              key: request.key, document: request.document, image: image,
+              position: request.time, state: .available, failure: nil)
+          } catch {
+            result = CaptionRenderResult(
+              key: request.key, document: request.document, image: nil,
+              position: request.time, state: .failed,
+              failure: (error as? PlaybackFailure) == .limit ? .limit : .renderFailed)
+          }
+          await completed(result, slot: slot)
+        }
+      }
+    }
+  }
+  private func completed(_ result: CaptionRenderResult, slot: Slot) async {
+    running.remove(slot)
+    if desired[slot] == result.key { await apply(result) }
+    schedule()
+  }
+}

@@ -2,6 +2,7 @@
 #include "KirinoMediaWorker.h"
 #include "api/frame_internal.hpp"
 #include "api/status_boundary.hpp"
+#include "demux/demux_internal.hpp"
 #include "kirino_deinterlace.h"
 #include "timing/clock_map.hpp"
 #import <Foundation/Foundation.h>
@@ -291,10 +292,19 @@ struct KirinoAppleWorker {
   uint64_t audio_recovery_bytes = 8 * 1024 * 1024;
   uint32_t audio_recovery_milliseconds = 5000;
 
-  Owned<KirinoAppleCaptions, kirino_apple_captions_release> captions{nullptr,
-                                                                     kirino_apple_captions_release};
-  int32_t caption_track = -1;
-  KirinoTrackID caption_identity{};
+  struct CaptionStore {
+    int32_t pid;
+    KirinoTrackID identity;
+    KirinoCaptionPlane plane;
+    Owned<KirinoAppleCaptions, kirino_apple_captions_release> handle;
+  };
+
+  std::vector<CaptionStore> caption_stores;
+  Owned<KirinoCaptionBudget, kirino_caption_budget_release> caption_budget{
+      nullptr, kirino_caption_budget_release};
+  std::shared_ptr<const KirinoClockEvidence> caption_clock;
+  std::deque<int64_t> pending_caption_offsets;
+
   Packet pending_packet{nullptr, kirino_packet_release};
   size_t packet_decoder = 0;
   Owned<KDProcessor, kd_destroy> kd{nullptr, kd_destroy};
@@ -423,40 +433,101 @@ struct KirinoAppleWorker {
   }
 
   void reset_captions() {
-    captions.reset();
-    caption_track = -1;
-    caption_identity = {};
-    const auto &view = *kirino_catalog_view(catalog.get());
-    for (size_t i = 0; i < view.track_count; ++i) {
-      const auto &track = view.tracks[i];
-      if (track.service_id != view.selected_service_id || track.kind != KIRINO_MEDIA_CAPTION)
+    const auto &legacy = *kirino_catalog_view(catalog.get());
+    const auto &current = *kirino_media_catalog_view(common.get());
+    if (!caption_budget) {
+      KirinoCaptionBudget *raw = nullptr;
+      if (kirino_caption_budget_create(nullptr, &raw) == KIRINO_OK)
+        caption_budget.reset(raw);
+    }
+    auto old = std::move(caption_stores);
+    caption_stores.clear();
+    for (size_t n = 0; n < current.track_count && caption_stores.size() < 16; ++n) {
+      const auto &track = current.tracks[n];
+      if (track.caption_plane == KIRINO_CAPTION_PLANE_UNKNOWN ||
+          track.format != KIRINO_TRACK_FORMAT_TS ||
+          track.ts.service_id != legacy.selected_service_id)
         continue;
-      KirinoAppleCaptions *raw = nullptr;
-      const auto &current = *kirino_media_catalog_view(common.get());
+      auto found = std::find_if(old.begin(), old.end(), [&](auto &entry) {
+        return same_identity(entry.identity, track.id) && entry.plane == track.caption_plane;
+      });
+      if (found != old.end() &&
+          kirino_apple_captions_identity(found->handle.get()).epoch == legacy.epoch &&
+          kirino_apple_captions_identity(found->handle.get()).observation.acquisition_epoch ==
+              current.observation.acquisition_epoch &&
+          kirino_apple_captions_identity(found->handle.get()).has_caption_timing ==
+              track.has_caption_timing &&
+          kirino_apple_captions_identity(found->handle.get()).caption_timing ==
+              track.caption_timing) {
+        caption_stores.push_back(std::move(*found));
+        continue;
+      }
       KirinoCaptionConfig config{};
-      config.epoch = view.epoch;
+      config.epoch = legacy.epoch;
       config.source = current.source;
       config.observation = current.observation;
-      config.component = track_identity(current, track.service_id, track.track_id);
-      config.max_input_bytes = 256 * 1024;
-      config.max_retained_bytes = 4 * 1024 * 1024;
+      config.component = track.id;
+      config.plane = track.caption_plane;
+      config.has_caption_timing = track.has_caption_timing;
+      config.caption_timing = track.caption_timing;
+      config.budget = caption_budget.get();
       config.max_captions = 128;
-      config.max_image_bytes = 8 * 1024 * 1024;
-      config.max_regions = 128;
-      for (size_t n = 0; n < current.track_count; ++n)
-        if (current.tracks[n].id.value == config.component.value) {
-          config.plane = current.tracks[n].caption_plane;
-          config.has_caption_timing = current.tracks[n].has_caption_timing;
-          config.caption_timing = current.tracks[n].caption_timing;
-        }
-      if (kirino_apple_captions_create(&config, &raw) == KIRINO_OK) {
-        captions.reset(raw);
-        caption_track = track.track_id;
-        caption_identity = track_identity(*kirino_media_catalog_view(common.get()),
-                                          track.service_id, track.track_id);
-      }
-      break;
+      config.max_input_bytes = 256 * 1024;
+      config.max_regions = 64;
+      KirinoAppleCaptions *raw = nullptr;
+      if (caption_budget && kirino_apple_captions_create(&config, &raw) == KIRINO_OK)
+        caption_stores.push_back(
+            {track.ts.pid, track.id, track.caption_plane, {raw, kirino_apple_captions_release}});
     }
+  }
+
+  void observe_captions(const KirinoPacket *packet) {
+    if (packet->clock &&
+        packet->clock->sid == kirino_catalog_view(catalog.get())->selected_service_id)
+      caption_clock = packet->clock;
+    const auto &v = *kirino_packet_view(packet);
+    Owned<KirinoClockPublication, kirino_clock_publication_release> publication(
+        nullptr, kirino_clock_publication_release);
+    KirinoClockPublication *raw = nullptr;
+    if (kirino_demux_clock_publication(demux.get(), &raw) == KIRINO_OK)
+      publication.reset(raw);
+    const auto &current = *kirino_media_catalog_view(common.get());
+    auto make_clock = [&](int64_t offset) {
+      KirinoCaptionFeedClock clock{};
+      clock.observation = current.observation;
+      clock.physical_offset = offset;
+      clock.publication = publication.get();
+      if (caption_clock && offset >= 0 && demux->analysis->clocks) {
+        clock.detection_time =
+            demux->analysis->clocks->observation_time(uint64_t(offset), *caption_clock);
+        clock.anchor = kirino::timing::evidence_stamp(caption_clock);
+        if (clock.detection_time.valid)
+          clock.anchor.time = clock.detection_time;
+      }
+      return clock;
+    };
+    for (auto &entry : caption_stores)
+      if (entry.pid == v.track_id) {
+        auto clock = make_clock(v.physical_offset);
+        kirino_apple_captions_feed_at(entry.handle.get(), packet, &clock);
+        if (entry.plane == KIRINO_CAPTION_PLANE_SUPERIMPOSE && !clock.detection_time.valid &&
+            v.physical_offset >= 0) {
+          if (pending_caption_offsets.size() < 128)
+            pending_caption_offsets.push_back(v.physical_offset);
+        }
+      }
+    for (auto it = pending_caption_offsets.begin(); it != pending_caption_offsets.end();) {
+      auto clock = make_clock(*it);
+      for (auto &entry : caption_stores)
+        kirino_apple_captions_update_clock(entry.handle.get(), &clock);
+      if (clock.detection_time.valid)
+        it = pending_caption_offsets.erase(it);
+      else
+        ++it;
+    }
+    auto clock = make_clock(v.physical_offset);
+    for (auto &entry : caption_stores)
+      kirino_apple_captions_update_clock(entry.handle.get(), &clock);
   }
 
   KirinoStatus update_pipeline(Packet &packet) {
@@ -465,14 +536,23 @@ struct KirinoAppleWorker {
     auto refreshed = refresh_common();
     if (refreshed != KIRINO_OK)
       return refreshed;
+    const auto &information = *kirino_media_catalog_view(common.get());
+    if (std::any_of(caption_stores.begin(), caption_stores.end(), [&](auto &entry) {
+          return kirino_apple_captions_identity(entry.handle.get()).observation.acquisition_epoch !=
+                 information.observation.acquisition_epoch;
+        })) {
+      caption_clock.reset();
+      pending_caption_offsets.clear();
+      reset_captions();
+    }
     bool changed_identity = std::any_of(decoders.begin(), decoders.end(), [&](const auto &slot) {
       return !same_identity(slot.public_id, track_identity(*kirino_media_catalog_view(common.get()),
                                                            view.service_id, slot.id));
     });
-    if (caption_track >= 0 &&
-        !same_identity(caption_identity, track_identity(*kirino_media_catalog_view(common.get()),
-                                                        view.service_id, caption_track)))
-      changed_identity = true;
+    for (auto &entry : caption_stores)
+      if (!same_identity(entry.identity, track_identity(*kirino_media_catalog_view(common.get()),
+                                                        view.service_id, entry.pid)))
+        changed_identity = true;
     if (!changed_identity && !kirino_demux_catalog_changed(demux.get(), catalog.get()))
       return KIRINO_OK;
     KirinoCatalog *raw = nullptr;
@@ -513,8 +593,6 @@ struct KirinoAppleWorker {
   }
 
   void install_replacement() {
-    const auto old_caption = caption_track;
-    const auto old_epoch = decode_config.epoch;
     for (auto &slot : decoders)
       if (preserve_decoder(slot))
         replacement->decoders.push_back(std::move(slot));
@@ -548,20 +626,9 @@ struct KirinoAppleWorker {
       intervals.clear();
     }
     const auto &view = *kirino_catalog_view(catalog.get());
-    int32_t next_caption = -1;
-    for (size_t i = 0; i < view.track_count; ++i)
-      if (view.tracks[i].service_id == view.selected_service_id &&
-          view.tracks[i].kind == KIRINO_MEDIA_CAPTION) {
-        next_caption = view.tracks[i].track_id;
-        break;
-      }
-    if (old_caption != next_caption || old_epoch != decode_config.epoch ||
-        !same_identity(caption_identity, track_identity(*kirino_media_catalog_view(common.get()),
-                                                        view.selected_service_id, next_caption)))
-      reset_captions();
-    if (pending_packet && kirino_packet_view(pending_packet.get())->track_id == caption_track &&
-        captions)
-      kirino_apple_captions_feed(captions.get(), pending_packet.get());
+    reset_captions();
+    if (pending_packet)
+      observe_captions(pending_packet.get());
     auto slot = std::find_if(decoders.begin(), decoders.end(), [&](const auto &s) {
       return s.id == kirino_packet_view(pending_packet.get())->track_id;
     });
@@ -866,8 +933,7 @@ struct KirinoAppleWorker {
           if (replacement || !packet)
             continue;
           const auto &view = *kirino_packet_view(raw);
-          if (view.track_id == caption_track && captions)
-            kirino_apple_captions_feed(captions.get(), raw);
+          observe_captions(raw);
           for (size_t i = 0; i < decoders.size(); ++i)
             if (decoders[i].id == view.track_id) {
               packet_decoder = i;
@@ -1058,10 +1124,15 @@ extern "C" KirinoStatus kirino_apple_worker_next(KirinoAppleWorker *worker,
 
 extern "C" void kirino_apple_worker_destroy(KirinoAppleWorker *worker) { delete worker; }
 
-extern "C" KirinoAppleCaptions *kirino_apple_worker_captions(const KirinoAppleWorker *worker) {
-  auto captions = worker ? worker->captions.get() : nullptr;
-  kirino_apple_captions_retain(captions);
-  return captions;
+extern "C" size_t kirino_apple_worker_caption_count(const KirinoAppleWorker *w) {
+  return w ? w->caption_stores.size() : 0;
+}
+
+extern "C" KirinoAppleCaptions *kirino_apple_worker_caption_at(const KirinoAppleWorker *w,
+                                                               size_t n) {
+  auto *c = w && n < w->caption_stores.size() ? w->caption_stores[n].handle.get() : nullptr;
+  kirino_apple_captions_retain(c);
+  return c;
 }
 
 extern "C" uint64_t kirino_apple_worker_media_catalog_revision(const KirinoAppleWorker *worker) {

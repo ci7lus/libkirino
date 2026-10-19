@@ -574,6 +574,31 @@ ClockJournal::packet_evidence(uint64_t offset, uint16_t pid, uint64_t pts) const
   }
   return found;
 }
+
+KirinoTime ClockJournal::observation_time(uint64_t offset, const KirinoClockEvidence &e) const {
+  const auto *root = e.origin ? e.origin.get() : &e;
+  if (root->journal != journal ||
+      e.point.observation.source.value != analysis.summary.observation.source.value ||
+      e.point.observation.acquisition_epoch != analysis.summary.observation.acquisition_epoch)
+    return {};
+  const PCRPoint *before = nullptr, *after = nullptr;
+  for (size_t n = 0; n < recent_count; ++n) {
+    const auto &p = recent_pcr[n];
+    if (p.interval != e.point.interval_id)
+      continue;
+    if (p.offset <= offset && (!before || p.offset > before->offset))
+      before = &p;
+    if (p.offset >= offset && (!after || p.offset < after->offset))
+      after = &p;
+  }
+  int64_t native = 0;
+  if (!before || !after || after->time < before->time ||
+      !checked_sub(after->time, e.clock_offset_us, native))
+    return {};
+  auto result = micros(native);
+  result.epoch = e.native_epoch;
+  return result;
+}
 } // namespace kirino::timing
 
 extern "C" KirinoStatus kirino_analysis_clock_snapshot(KirinoAnalysis *a,

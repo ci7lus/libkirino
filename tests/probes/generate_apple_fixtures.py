@@ -22,16 +22,19 @@ def caption_group(identifier, body):
     return b'\x80\xff\xf0' + group + checksum(group, 16, 0x1021)
 
 
-def caption_packet(payload, milliseconds, counter, track_id=0x130):
+def caption_packet(payload, milliseconds, counter, track_id=0x130, superimpose=False):
     value = milliseconds * 90
     pts = bytes([0x21 | ((value >> 29) & 0x0e), (value >> 22) & 255,
                  ((value >> 14) & 0xfe) | 1, (value >> 7) & 255, ((value << 1) & 0xfe) | 1])
     pes = b'\x00\x00\x01\xbd' + (8 + len(payload)).to_bytes(2, 'big') + b'\x80\x80\x05' + pts + payload
+    if superimpose:
+        payload = bytes([0x81]) + payload[1:]
+        pes = b'\x00\x00\x01\xbf' + len(payload).to_bytes(2, 'big') + payload
     padding = 183 - len(pes)
     return bytes([0x47, 0x40 | (track_id >> 8), track_id & 255, 0x30 | counter, padding, 0]) + bytes([255]) * (padding - 1) + pes
 
 
-def add_captions(source, destination, track_id=0x130, offset_milliseconds=0):
+def add_captions(source, destination, track_id=0x130, offset_milliseconds=0, superimpose=False):
     # Synthetic B24 management/statement and B10 PMT descriptors.
     management = caption_group(0, bytes([0, 1, 0, 106, 112, 110, 0x80, 0, 0, 0]))
     def statement(letter):
@@ -39,6 +42,7 @@ def add_captions(source, destination, track_id=0x130, offset_milliseconds=0):
         return caption_group(1, bytes([0, 0, 0, 5 + len(text), 0x1f, 0x20, 0, 0, len(text)]) + text)
     result = bytearray()
     inserted = False
+    super_counter = 3
     data = source.read_bytes()
     for offset in range(0, len(data), 188):
         packet = bytearray(data[offset:offset + 188])
@@ -48,18 +52,23 @@ def add_captions(source, destination, track_id=0x130, offset_milliseconds=0):
             start += packet[start] + 1
             size = ((packet[start + 1] & 15) << 8) | packet[start + 2]
             section = packet[start:start + 3 + size - 4]
-            section += bytes([6, 0xe0 | (track_id >> 8), track_id & 255, 0xf0, 7, 0x52, 1, 0x30, 0xfd, 2, 0, 8])
+            descriptors = bytes([0x52, 1, 0x38 if superimpose else 0x30, 0xfd, 3, 0, 8, 0x3c if superimpose else 0x3d])
+            section += bytes([6, 0xe0 | (track_id >> 8), track_id & 255, 0xf0, len(descriptors)]) + descriptors
             size = len(section) + 1
             section[1] = 0xb0 | (size >> 8)
             section[2] = size & 255
             section += checksum(section, 32, 0x04c11db7, 0xffffffff)
             packet[start:] = section + bytes([255]) * (188 - start - len(section))
         result += packet
-        if pid == 0x1000 and not inserted:
-            result += caption_packet(management, 1000 + offset_milliseconds, 0, track_id)
-            result += caption_packet(statement(0x41), 1400 + offset_milliseconds, 1, track_id)
-            result += caption_packet(statement(0x42), 2000 + offset_milliseconds, 2, track_id)
+        trigger = (packet[3] & 0x20 and packet[4] > 0 and packet[5] & 0x10) if superimpose else pid == 0x1000
+        if trigger and not inserted:
+            result += caption_packet(management, 1000 + offset_milliseconds, 0, track_id, superimpose)
+            result += caption_packet(statement(0x41), 1400 + offset_milliseconds, 1, track_id, superimpose)
+            result += caption_packet(statement(0x42), 2000 + offset_milliseconds, 2, track_id, superimpose)
             inserted = True
+        elif trigger and inserted and superimpose:
+            result += caption_packet(statement(0x41 + super_counter % 20), 0, super_counter & 15, track_id, True)
+            super_counter += 1
     if not inserted:
         raise RuntimeError('synthetic base PMT not found')
     destination.write_bytes(result)
@@ -112,6 +121,7 @@ def generate():
                          *arguments, '-f', 'mpegts', output / f'{name}.ts']], check=True,
                        stdout=subprocess.DEVNULL, timeout=20)
     add_captions(base, output / 'p5-captions.ts')
+    add_captions(output / 'p5-captions.ts', output / 'p5-two-planes.ts', track_id=0x131, superimpose=True)
 
 
 if __name__ == '__main__':

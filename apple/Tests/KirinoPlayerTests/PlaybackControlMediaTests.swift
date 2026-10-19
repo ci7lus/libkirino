@@ -176,6 +176,7 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
       }
       worker.events.acknowledge()
       events += 1
+      if case .ended = event { break }
       if image != nil || events >= 10000 { break }
     }
     worker.cancel()

@@ -229,15 +229,14 @@ public actor PlaybackSession {
   private let videoSurface: VideoSurface?
   @MainActor public let captionOverlay: CaptionOverlay
   private var captions: CaptionTimeline?
-  private var captionsVisible = true
+  private var captionSettings: [CaptionPlane: CaptionSettings] = [:]
   private var captionRevision: UInt64 = 0
-  private struct CaptionRequest {
-    let timeline: CaptionTimeline
-    let time: PlaybackTime
-    let scope: CaptionScope
+  private var captionResults: [CaptionPlane: CaptionRenderResult] = [:]
+  private var captionClockRequest: CMTime?
+  private var captionPump: Task<Void, Never>?
+  private lazy var captionCoordinator = CaptionCoordinator { [weak self] result in
+    await self?.applyCaption(result)
   }
-  private var captionRequest: CaptionRequest?
-  private var captionRenderTask: Task<Void, Never>?
   private let captionPresentation: CaptionPresentationMailbox
   private var captionScope: CaptionScope {
     CaptionScope(generation: generation, revision: captionRevision)
@@ -373,7 +372,6 @@ public actor PlaybackSession {
     timer?.cancel()
     operationDeadline?.cancel()
     outputMonitor?.cancel()
-    captionRenderTask?.cancel()
     wake.signal()
     continuation.finish()
   }
@@ -548,10 +546,22 @@ public actor PlaybackSession {
   private var hasEffectiveOutput: Bool {
     hasVideoOutput || (audioAccepted && audioSelectionSnapshot.availability == .available)
   }
+  public func setCaptionSettings(_ value: CaptionSettings, for plane: CaptionPlane) async throws {
+    guard value.isValid else { throw PlaybackFailure.invalidValue }
+    captionSettings[plane] = value
+    captionRevision &+= 1
+    captionResults[plane] = nil
+    captionPresentation.update(captionScope)
+    await captionCoordinator.setSettings(value, plane: plane)
+    requestCaptions(at: await output.currentTime)
+  }
   public func setCaptionsVisible(_ value: Bool) async {
-    captionsVisible = value
+    for plane in [CaptionPlane.caption, .superimpose] {
+      var settings = captionSettings[plane] ?? CaptionSettings()
+      settings.visible = value
+      try? await setCaptionSettings(settings, for: plane)
+    }
     captionPresentation.setVisible(value)
-    if value { requestCaptions(at: await output.currentTime) }
   }
   var captionDecodeCount: UInt64 { captions?.stats.fed ?? 0 }
   var peakRetainedOutputBytes: Int { history.peakBytes }
@@ -599,8 +609,9 @@ public actor PlaybackSession {
     replay.removeAll()
     outputRecovering = false
     captions = nil
+    captionResults.removeAll()
+    captionClockRequest = nil
     captionRevision &+= 1
-    captionRequest = nil
     if presentation == .clear {
       holdingFrozen = false
       captionPresentation.update(captionScope)
@@ -1115,7 +1126,6 @@ public actor PlaybackSession {
     case .captions(let timeline, _):
       captions = timeline
       captionRevision &+= 1
-      captionRequest = nil
       if !holdingFrozen { captionPresentation.update(captionScope) }
     case .catalog(let catalog, _):
       guard
@@ -1234,7 +1244,6 @@ public actor PlaybackSession {
     anchored = false
     resetStartup()
     captionRevision &+= 1
-    captionRequest = nil
     if !holdingFrozen { captionPresentation.update(captionScope) }
     refreshIntent()
     await applyRate()
@@ -1482,29 +1491,34 @@ public actor PlaybackSession {
   }
 
   private func requestCaptions(at position: CMTime) {
-    guard let captions, position.isNumeric else { return }
-    captionRequest = CaptionRequest(
-      timeline: captions, time: PlaybackTime(position, epoch: epoch), scope: captionScope)
-    guard captionRenderTask == nil else { return }
-    captionRenderTask = Task { [weak self] in await self?.renderCaptions() }
+    guard position.isNumeric else { return }
+    captionClockRequest = position
+    guard captionPump == nil else { return }
+    captionPump = Task { [weak self] in await self?.pumpCaptions() }
   }
-  private func renderCaptions() async {
-    defer { captionRenderTask = nil }
-    while let request = captionRequest, !Task.isCancelled {
-      captionRequest = nil
-      captionRenderCount += 1
-      do {
-        let image = try await request.timeline.render(at: request.time)
-        guard request.scope == captionScope, request.time.epoch == epoch else { continue }
-        if captionsVisible {
-          captionPresentation.present(image, at: request.time, scope: request.scope)
-        }
-      } catch {
-        guard request.scope == captionScope, request.time.epoch == epoch else { continue }
-        continuation.yield(
-          .diagnostic((error as? PlaybackFailure ?? .failed(code: -1)).diagnostic))
-        captionPresentation.clear(scope: captionScope)
-      }
+  private func pumpCaptions() async {
+    defer { captionPump = nil }
+    while let position = captionClockRequest {
+      captionClockRequest = nil
+      guard let catalog else { continue }
+      await captionCoordinator.request(
+        timeline: captions, catalog: catalog,
+        at: PlaybackTime(position, epoch: epoch), scope: captionScope)
+    }
+  }
+  private func applyCaption(_ result: CaptionRenderResult) {
+    guard result.key.scope == captionScope, result.key.epoch == epoch,
+      result.key.source == catalog?.sourceID, result.key.observation == catalog?.observation
+    else { return }
+    captionRenderCount += 1
+    captionResults[result.key.plane] = result
+    let ordered = [CaptionPlane.caption, .superimpose].compactMap { captionResults[$0]?.image }
+    let image = CaptionImage(combining: ordered)
+    captionPresentation.present(image, at: result.position, scope: captionScope)
+    if let failure = result.failure {
+      continuation.yield(
+        .diagnostic(
+          (failure == .limit ? PlaybackFailure.limit : .failed(code: -1)).diagnostic))
     }
   }
 

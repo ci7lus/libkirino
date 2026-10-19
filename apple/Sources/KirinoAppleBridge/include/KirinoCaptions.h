@@ -15,6 +15,13 @@ typedef struct {
 /* Feed and snapshot capture serialize independently of raster. */
 KirinoStatus kirino_apple_captions_create(const KirinoCaptionConfig *, KirinoAppleCaptions **);
 KirinoStatus kirino_apple_captions_feed(KirinoAppleCaptions *, const KirinoPacket *);
+KirinoStatus kirino_apple_captions_feed_at(KirinoAppleCaptions *, const KirinoPacket *,
+                                           const KirinoCaptionFeedClock *);
+KirinoStatus kirino_apple_captions_update_clock(KirinoAppleCaptions *,
+                                                const KirinoCaptionFeedClock *);
+KirinoStatus kirino_apple_captions_select(KirinoAppleCaptions *, const KirinoCaptionSelection *,
+                                          KirinoTime, KirinoCaptionSnapshot **);
+KirinoCaptionConfig kirino_apple_captions_identity(KirinoAppleCaptions *);
 KirinoStatus kirino_apple_captions_render(KirinoAppleCaptions *, KirinoTime, int32_t width,
                                           int32_t height, KirinoCaptionImage **);
 KirinoAppleCaptionStats kirino_apple_captions_stats(KirinoAppleCaptions *);

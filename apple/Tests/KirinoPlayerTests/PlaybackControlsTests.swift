@@ -162,8 +162,8 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     XCTAssertGreaterThan(saved?.regions.count ?? 0, 0)
     inputAssertEqual(saved?.start.value, 1400)
     await session.setCaptionsVisible(false)
-    await waitForCaption(session) { !$0.isVisible && $0.image === saved }
-    inputAssertTrue(await session.captionOverlay.image === saved)
+    await waitForCaption(session) { !$0.isVisible && $0.image == nil }
+    inputAssertTrue(await session.captionOverlay.image == nil)
     backend.currentTime = CMTime(value: 2100, timescale: 1000)
     await session.setCaptionsVisible(true)
     await waitForCaption(session) { $0.image?.start.value == 2000 }

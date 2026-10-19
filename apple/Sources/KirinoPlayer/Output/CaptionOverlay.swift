@@ -274,6 +274,13 @@ public final class CaptionImage: @unchecked Sendable {
   public let end: PlaybackTime
   public let size: CGSize
   public let regions: [Region]
+  init?(combining images: [CaptionImage]) {
+    guard let first = images.first else { return nil }
+    start = first.start
+    end = first.end
+    size = first.size
+    regions = images.flatMap(\.regions)
+  }
   init(adopting native: OpaquePointer) {
     defer { kirino_caption_image_release(native) }
     let view = kirino_caption_image_view(native)!.pointee
@@ -305,32 +312,73 @@ public final class CaptionImage: @unchecked Sendable {
   }
 }
 
-final class CaptionTimeline: @unchecked Sendable {
-  private let native: OpaquePointer
-  private let queue = DispatchQueue(label: "org.libkirino.caption-render")
-  init(adopting native: OpaquePointer) { self.native = native }
+final class CaptionStore: @unchecked Sendable {
+  let native: OpaquePointer
+  let config: KirinoCaptionConfig
+  init(adopting native: OpaquePointer) {
+    self.native = native
+    config = kirino_apple_captions_identity(native)
+  }
   deinit { kirino_apple_captions_release(native) }
-  var stats: KirinoAppleCaptionStats { kirino_apple_captions_stats(native) }
+  var component: PlaybackTrackID { PlaybackTrackID(config.component) }
+  var plane: CaptionPlane { CaptionPlane(config.plane)! }
+  func select(at time: PlaybackTime, settings: CaptionSettings, revision: UInt64) throws
+    -> CaptionDocument
+  {
+    var selection = KirinoCaptionSelection()
+    selection.component = config.component
+    selection.plane = config.plane
+    selection.revision = revision
+    if case .tag(let tag) = settings.language {
+      selection.has_language_tag = true
+      selection.language_tag = tag
+    }
+    var snapshot: OpaquePointer?
+    let status = kirino_apple_captions_select(
+      native, &selection,
+      KirinoTime(
+        value: time.value, timescale: time.timescale, epoch: config.epoch, valid: time.valid
+      ),
+      &snapshot)
+    guard status == KIRINO_OK, let snapshot else {
+      throw status == KIRINO_LIMIT
+        ? PlaybackFailure.limit : .failed(code: Int32(status.rawValue))
+    }
+    return CaptionDocument(adopting: snapshot)
+  }
+}
+final class CaptionTimeline: @unchecked Sendable {
+  let stores: [CaptionStore]
+  init(adopting native: [OpaquePointer]) { stores = native.map { CaptionStore(adopting: $0) } }
+  var stats: KirinoAppleCaptionStats {
+    stores.reduce(into: KirinoAppleCaptionStats()) { total, store in
+      let next = kirino_apple_captions_stats(store.native)
+      total.fed += next.fed
+      total.rejected += next.rejected
+      if next.rejected > 0 { total.last_status = next.last_status }
+    }
+  }
+  func select(
+    component: PlaybackTrackID, plane: CaptionPlane, at time: PlaybackTime,
+    settings: CaptionSettings, revision: UInt64
+  ) throws -> CaptionDocument? {
+    try stores.first { $0.component == component && $0.plane == plane }?.select(
+      at: time, settings: settings, revision: revision)
+  }
+  func advance(at time: PlaybackTime) {
+    for store in stores {
+      _ = try? store.select(at: time, settings: CaptionSettings(), revision: 0)
+    }
+  }
   func render(at time: PlaybackTime, width: Int32 = 960, height: Int32 = 540) async throws
     -> CaptionImage
   {
-    try await withCheckedThrowingContinuation { continuation in
-      queue.async { [self] in
-        var image: OpaquePointer?
-        let now = KirinoTime(
-          value: time.value, timescale: time.timescale, epoch: 0, valid: time.valid)
-        let status = kirino_apple_captions_render(native, now, width, height, &image)
-        if status == KIRINO_OK, let image {
-          continuation.resume(returning: CaptionImage(adopting: image))
-        } else {
-          let failure =
-            status == KIRINO_LIMIT
-            ? PlaybackFailure.limit
-            : PlaybackFailure.failed(code: Int32(status.rawValue))
-          continuation.resume(throwing: failure)
-        }
-      }
-    }
+    guard let store = stores.first else { throw PlaybackFailure.invalidValue }
+    let document = try store.select(at: time, settings: CaptionSettings(), revision: 0)
+    var request = KirinoCaptionRenderRequest()
+    request.width = width
+    request.height = height
+    return try await document.render(request: request, fonts: .init())
   }
 }
 

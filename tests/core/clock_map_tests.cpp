@@ -4,6 +4,27 @@
 #include <iostream>
 using namespace clock_test;
 
+static void packet_observation_uses_bracketing_pcr() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  auto offset = s.pes(904500);
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto c = snapshot_clock(a.get());
+  const auto &v = *kirino_clock_snapshot_view(c.get());
+  const auto &e = *v.points[0].stamp.evidence;
+  auto time = a->clocks->observation_time(offset, e);
+  CHECK(time.valid);
+  CHECK_EQ(time.value, v.intervals[0].end.value);
+  CHECK(!a->clocks->observation_time(0, e).valid);
+  CHECK(!a->clocks->observation_time(s.bytes.size(), e).valid);
+  auto foreign = analysis_clock();
+  feed(foreign.get(), s);
+  CHECK(!foreign->clocks->observation_time(offset, e).valid);
+}
+
 static void bracketed_utc_has_bounds_and_physical_evidence() {
   for (size_t stride : {188, 192, 204}) {
     auto a = analysis_clock();
@@ -427,6 +448,7 @@ static void resource_start_utc_needs_an_observed_origin_clock() {
 }
 
 int main() {
+  packet_observation_uses_bracketing_pcr();
   try {
     bracketed_utc_has_bounds_and_physical_evidence();
     no_anchor_or_extrapolation();

@@ -8,17 +8,27 @@ public struct CaptionScope: Sendable, Equatable {
   public let generation: UInt64
   public let revision: UInt64
 }
+final class CaptionApplicationPermit: @unchecked Sendable {
+  private let lock = NSLock()
+  private var scope = CaptionScope(generation: 0, revision: 0)
+  func update(_ value: CaptionScope) { lock.withLock { scope = value } }
+  func accepts(_ value: CaptionScope) -> Bool { lock.withLock { scope == value } }
+}
 final class CaptionPresentationMailbox: @unchecked Sendable {
   enum Command: Sendable {
     case clear(CaptionScope)
-    case present(CaptionImage?, PlaybackTime, CaptionScope)
+    case present(CaptionImage?, PlaybackTime, CaptionScope, CaptionApplicationPermit)
+    case planes(
+      [CaptionRenderResult], PlaybackTime, CaptionScope, PresentationIdentity?,
+      CaptionApplicationPermit)
     case visibility(Bool, CaptionScope)
     case holdFrozen(FrozenCoverFrame, CaptionScope)
     case restoreFrozen(FrozenCoverFrame, AppliedCaptionSnapshot, CaptionScope)
     case transition(CaptionScope)
     var scope: CaptionScope {
       switch self {
-      case .clear(let scope), .present(_, _, let scope), .visibility(_, let scope),
+      case .clear(let scope), .present(_, _, let scope, _), .planes(_, _, let scope, _, _),
+        .visibility(_, let scope),
         .holdFrozen(_, let scope), .restoreFrozen(_, _, let scope), .transition(let scope):
         return scope
       }
@@ -31,11 +41,22 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
       case .clear(let scope), .transition(let scope):
         overlay.clear(generation: scope.generation)
         surface?.releaseCover()
-      case .present(let image, let time, let scope):
+      case .present(let image, let time, let scope, let permit):
+        guard permit.accepts(scope) else { return }
         if overlay.generation != scope.generation {
           overlay.clear(generation: scope.generation)
         }
         overlay.present(image, at: time, generation: scope.generation)
+      case .planes(let results, let time, let scope, _, let permit):
+        guard permit.accepts(scope) else { return }
+        if overlay.generation != scope.generation {
+          overlay.clear(generation: scope.generation)
+        }
+        let images = [CaptionPlane.caption, .superimpose].compactMap { plane in
+          results.first { $0.key.plane == plane }?.image
+        }
+        overlay.present(
+          CaptionImage(combining: images), at: time, generation: scope.generation)
       case .visibility(let visible, _): overlay.setVisible(visible)
       case .holdFrozen(let frame, _): surface?.hold(frame)
       case .restoreFrozen(let frame, let caption, let scope):
@@ -47,6 +68,7 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
       }
     }
   }
+  private let permit = CaptionApplicationPermit()
   private let didApply: @Sendable () -> Void
   private let apply: @MainActor @Sendable (Command) -> Void
   private let coverIsReady: @MainActor @Sendable () -> Bool
@@ -113,6 +135,7 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
     lock.withLock {
       lifecycle &+= 1
       self.scope = scope
+      permit.update(scope)
       sealed = true
       pending = nil
       coverRevision &+= 1
@@ -142,6 +165,7 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
   func update(_ scope: CaptionScope) {
     lock.withLock {
       self.scope = scope
+      permit.update(scope)
       lifecycle &+= 1
       coverRevision &+= 1
       coverProbe?.cancel()
@@ -154,9 +178,23 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
       schedule()
     }
   }
+  func revise(_ scope: CaptionScope) {
+    lock.withLock {
+      self.scope = scope
+      permit.update(scope)
+      lifecycle &+= 1
+      pending = nil
+    }
+  }
   func clear(scope: CaptionScope) { submit(.clear(scope)) }
+  func presentPlanes(
+    _ results: [CaptionRenderResult], at time: PlaybackTime, scope: CaptionScope,
+    identity: PresentationIdentity?
+  ) {
+    submit(.planes(results, time, scope, identity, permit))
+  }
   func present(_ image: CaptionImage?, at time: PlaybackTime, scope: CaptionScope) {
-    submit(.present(image, time, scope))
+    submit(.present(image, time, scope, permit))
   }
   func setVisible(_ visible: Bool) {
     lock.withLock {
@@ -182,8 +220,10 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
       apply(command)
       lock.withLock {
         inFlight = false
+        guard application.lifecycle == lifecycle else { return }
         if application.lifecycle == lifecycle, case .transition(let next) = command {
           scope = next
+          permit.update(next)
           sealed = false
           coverReady = false
           completedTransition = next
@@ -193,14 +233,18 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
         case .clear(let scope), .transition(let scope):
           applied = AppliedCaptionSnapshot(
             scope: scope, sequence: sequence, image: nil, position: nil)
-        case .present(let image, let position, let scope):
+        case .present(let image, let position, let scope, _):
           applied = AppliedCaptionSnapshot(
             scope: scope, sequence: sequence, image: image, position: position)
-        case .restoreFrozen(_, let caption, let scope):
+        case .planes(let results, let time, let scope, let identity, _):
           applied = AppliedCaptionSnapshot(
-            scope: scope, sequence: sequence,
-            image: caption.image, position: caption.position)
-        case .visibility, .holdFrozen: break
+            scope: scope, sequence: sequence, results: results, position: time,
+            identity: identity)
+        case .restoreFrozen(_, let caption, let scope):
+          applied = caption.scoped(scope, sequence: sequence)
+        case .visibility(let visible, _):
+          if !visible { applied = applied?.hiding(sequence: sequence) }
+        case .holdFrozen: break
         }
       }
       didApply()

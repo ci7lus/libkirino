@@ -187,7 +187,7 @@ public actor PlaybackSession {
     return (
       PresentationSnapshot(
         identity: id, frozen: false,
-        caption: caption?.scope == captionScope ? caption : nil, unavailable: nil,
+        caption: caption?.scope.generation == generation ? caption : nil, unavailable: nil,
         position: receiptPosition),
       media.clockProof
     )
@@ -234,9 +234,9 @@ public actor PlaybackSession {
   private var captionResults: [CaptionPlane: CaptionRenderResult] = [:]
   private var captionClockRequest: CMTime?
   private var captionPump: Task<Void, Never>?
-  private lazy var captionCoordinator = CaptionCoordinator { [weak self] result in
-    await self?.applyCaption(result)
-  }
+  private lazy var captionCoordinator = CaptionCoordinator(
+    didConfirm: { [hub = informationNotifications] in hub.presentationChanged() },
+    apply: { [weak self] result in await self?.applyCaption(result) })
   private let captionPresentation: CaptionPresentationMailbox
   private var captionScope: CaptionScope {
     CaptionScope(generation: generation, revision: captionRevision)
@@ -550,9 +550,32 @@ public actor PlaybackSession {
     guard value.isValid else { throw PlaybackFailure.invalidValue }
     captionSettings[plane] = value
     captionRevision &+= 1
-    captionResults[plane] = nil
-    captionPresentation.update(captionScope)
-    await captionCoordinator.setSettings(value, plane: plane)
+    let scope = captionScope
+    captionPresentation.revise(scope)
+    let revisions = await captionCoordinator.setSettings(value, plane: plane)
+    guard scope == captionScope else { return }
+    if let catalog {
+      let component = value.selectedComponent(in: catalog.tracks, plane: plane)
+      let key = CaptionRequestKey(
+        source: catalog.sourceID, observation: catalog.observation, scope: scope,
+        epoch: epoch, component: component, plane: plane, output: .normal,
+        selectionRevision: revisions.selection, renderRevision: revisions.render,
+        fontRevision: revisions.font, documentSerial: 0, visible: value.visible)
+      let position = PlaybackTime(await output.currentTime, epoch: epoch)
+      guard scope == captionScope else { return }
+      captionResults[plane] = CaptionRenderResult(
+        key: key, document: nil, image: nil, position: position,
+        state: value.visible ? .pending : .hidden, failure: nil)
+      captionPresentation.presentPlanes(
+        Array(captionResults.values), at: position, scope: scope,
+        identity: captionPresentation.appliedCaption?.identity)
+    } else {
+      captionPresentation.clear(scope: scope)
+    }
+    let visible = [CaptionPlane.caption, .superimpose].contains {
+      captionSettings[$0]?.visible ?? true
+    }
+    captionPresentation.setVisible(visible)
     requestCaptions(at: await output.currentTime)
   }
   public func setCaptionsVisible(_ value: Bool) async {
@@ -1125,6 +1148,7 @@ public actor PlaybackSession {
       continuation.yield(.capabilities(capabilities))
     case .captions(let timeline, _):
       captions = timeline
+      captionResults.removeAll()
       captionRevision &+= 1
       if !holdingFrozen { captionPresentation.update(captionScope) }
     case .catalog(let catalog, _):
@@ -1506,15 +1530,27 @@ public actor PlaybackSession {
         at: PlaybackTime(position, epoch: epoch), scope: captionScope)
     }
   }
-  private func applyCaption(_ result: CaptionRenderResult) {
-    guard result.key.scope == captionScope, result.key.epoch == epoch,
+  public func captionInformation(output: CaptionOutputID = .normal) async
+    -> AppliedCaptionSnapshot
+  {
+    if output == .pictureInPicture {
+      return await captionCoordinator.information(output: output, scope: captionScope)
+    }
+    if holdingFrozen, let receipt = await presentedReceipt().0.caption { return receipt }
+    return captionPresentation.appliedCaption
+      ?? AppliedCaptionSnapshot(scope: captionScope, sequence: 0, image: nil, position: nil)
+  }
+  private func applyCaption(_ result: CaptionRenderResult) async {
+    let identity = await presentedReceipt().0.identity
+    guard result.key.output == .normal, result.key.scope == captionScope,
+      result.key.epoch == epoch,
       result.key.source == catalog?.sourceID, result.key.observation == catalog?.observation
     else { return }
     captionRenderCount += 1
     captionResults[result.key.plane] = result
-    let ordered = [CaptionPlane.caption, .superimpose].compactMap { captionResults[$0]?.image }
-    let image = CaptionImage(combining: ordered)
-    captionPresentation.present(image, at: result.position, scope: captionScope)
+    captionPresentation.presentPlanes(
+      Array(captionResults.values), at: result.position, scope: captionScope,
+      identity: identity)
     if let failure = result.failure {
       continuation.yield(
         .diagnostic(

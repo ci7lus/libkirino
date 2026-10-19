@@ -46,6 +46,9 @@ actor CaptionCoordinator {
   private var pending: [Slot: Request] = [:]
   private var running: Set<Slot> = []
   private var desired: [Slot: CaptionRequestKey] = [:]
+  private var appliedOutputs: [CaptionOutputID: AppliedCaptionSnapshot] = [:]
+  private var confirmedResults: [CaptionOutputID: [CaptionPlane: CaptionRenderResult]] = [:]
+  private let didConfirm: @Sendable () -> Void
   private let apply: @Sendable (CaptionRenderResult) async -> Void
   private let raster:
     @Sendable (CaptionDocument, KirinoCaptionRenderRequest, CaptionFontSettings) async throws ->
@@ -54,12 +57,16 @@ actor CaptionCoordinator {
     raster:
       @escaping @Sendable (CaptionDocument, KirinoCaptionRenderRequest, CaptionFontSettings)
       async throws -> CaptionImage = { try await $0.render(request: $1, fonts: $2) },
+    didConfirm: @escaping @Sendable () -> Void = {},
     apply: @escaping @Sendable (CaptionRenderResult) async -> Void
   ) {
     self.apply = apply
     self.raster = raster
+    self.didConfirm = didConfirm
   }
-  func setSettings(_ value: CaptionSettings, plane: CaptionPlane) {
+  func setSettings(_ value: CaptionSettings, plane: CaptionPlane) -> (
+    selection: UInt64, render: UInt64, font: UInt64
+  ) {
     var config = configurations[plane] ?? Configuration()
     if value.component != config.settings.component
       || value.language != config.settings.language
@@ -75,6 +82,7 @@ actor CaptionCoordinator {
       desired[slot] = nil
       pending[slot] = nil
     }
+    return (config.selection, config.render, config.font)
   }
   func invalidate() {
     desired.removeAll()
@@ -96,7 +104,7 @@ actor CaptionCoordinator {
             component: component, plane: plane, at: time, settings: config.settings,
             revision: config.selection)
         }
-      } catch { failure = (error as? PlaybackFailure) == .limit ? .limit : .renderFailed }
+      } catch { failure = CaptionFailure(error) }
       let key = CaptionRequestKey(
         source: catalog.sourceID, observation: catalog.observation,
         scope: scope, epoch: time.epoch, component: component, plane: plane, output: output,
@@ -148,7 +156,7 @@ actor CaptionCoordinator {
             result = CaptionRenderResult(
               key: request.key, document: request.document, image: nil,
               position: request.time, state: .failed,
-              failure: (error as? PlaybackFailure) == .limit ? .limit : .renderFailed)
+              failure: CaptionFailure(error))
           }
           await completed(result, slot: slot)
         }
@@ -159,5 +167,36 @@ actor CaptionCoordinator {
     running.remove(slot)
     if desired[slot] == result.key { await apply(result) }
     schedule()
+  }
+}
+
+extension CaptionCoordinator {
+  func information(output: CaptionOutputID, scope: CaptionScope) -> AppliedCaptionSnapshot {
+    if let receipt = appliedOutputs[output], receipt.scope.generation == scope.generation {
+      return receipt
+    }
+    return AppliedCaptionSnapshot(
+      scope: scope, sequence: 0, image: nil, position: nil, output: output)
+  }
+  @discardableResult
+  func confirmApplied(
+    _ result: CaptionRenderResult, identity: PresentationIdentity, output: CaptionOutputID
+  ) -> Bool {
+    let key = result.key
+    let slot = Slot(output: output, plane: key.plane)
+    guard output == .pictureInPicture, key.output == output, desired[slot] == key,
+      identity.scope.sourceID == key.source,
+      identity.scope.generation == key.scope.generation,
+      identity.scope.epoch == key.epoch, result.document?.nativeEpoch == identity.nativeEpoch
+    else { return false }
+    var results = confirmedResults[output] ?? [:]
+    results[key.plane] = result
+    confirmedResults[output] = results
+    let sequence = (appliedOutputs[output]?.sequence ?? 0) &+ 1
+    appliedOutputs[output] = AppliedCaptionSnapshot(
+      scope: key.scope, sequence: sequence, results: Array(results.values),
+      position: result.position, output: output, identity: identity)
+    didConfirm()
+    return true
   }
 }

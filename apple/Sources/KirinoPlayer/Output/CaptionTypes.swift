@@ -60,6 +60,15 @@ public enum CaptionDisplayState: Sendable, Equatable {
   case unobserved, pending, absent, hidden, available, failed
 }
 public enum CaptionFailure: Sendable, Equatable { case limit, unsupported, renderFailed }
+extension CaptionFailure {
+  init(_ error: Error) {
+    switch error as? PlaybackFailure {
+    case .limit: self = .limit
+    case .unsupported, .failed(code: Int32(KIRINO_UNSUPPORTED.rawValue)): self = .unsupported
+    default: self = .renderFailed
+    }
+  }
+}
 
 final class CaptionDocument: @unchecked Sendable {
   let native: OpaquePointer
@@ -183,4 +192,62 @@ extension CaptionDocument {
       }
     }
   }
+}
+
+public struct AppliedCaptionPlane: Sendable {
+  public let state: CaptionDisplayState
+  public let visible: Bool
+  public let image: CaptionImage?
+  public let text: String?
+  public let textComplete: Bool
+  public let start: PlaybackTime
+  public let end: PlaybackTime
+  public let component: PlaybackTrackID?
+  public let languageTag: UInt8?
+  public let language: String?
+  public let selectionRevision: UInt64
+  public let renderRevision: UInt64
+  public let fontRevision: UInt64
+  public let documentSerial: UInt64
+  public let failure: CaptionFailure?
+  let document: CaptionDocument?
+  static let unobserved = AppliedCaptionPlane()
+  init(result: CaptionRenderResult? = nil) {
+    let doc = result?.document
+    state = result?.state ?? .unobserved
+    visible = result?.key.visible ?? true
+    image = result?.image
+    text = state == .available ? doc?.text : nil
+    textComplete = doc?.textComplete ?? false
+    start = doc?.start ?? .invalid
+    end = doc?.end ?? .invalid
+    component = result?.key.component
+    languageTag = doc?.languageTag
+    language = doc?.language
+    selectionRevision = result?.key.selectionRevision ?? 0
+    renderRevision = result?.key.renderRevision ?? 0
+    fontRevision = result?.key.fontRevision ?? 0
+    documentSerial = doc?.serial ?? 0
+    failure = result?.failure
+    document = doc
+  }
+  private init(_ old: Self, visible: Bool) {
+    state = visible ? old.state : .hidden
+    self.visible = visible
+    image = visible ? old.image : nil
+    text = visible ? old.text : nil
+    textComplete = old.textComplete
+    start = old.start
+    end = old.end
+    component = old.component
+    languageTag = old.languageTag
+    language = old.language
+    selectionRevision = old.selectionRevision
+    renderRevision = old.renderRevision
+    fontRevision = old.fontRevision
+    documentSerial = old.documentSerial
+    failure = old.failure
+    document = old.document
+  }
+  func hiding() -> Self { Self(self, visible: false) }
 }

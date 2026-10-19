@@ -43,8 +43,52 @@ public struct PresentationIdentity: Sendable, Equatable {
 public struct AppliedCaptionSnapshot: Sendable {
   public let scope: CaptionScope
   public let sequence: UInt64
+  public let output: CaptionOutputID
+  public let identity: PresentationIdentity?
+  public let caption: AppliedCaptionPlane
+  public let superimpose: AppliedCaptionPlane
   public let image: CaptionImage?
   public let position: PlaybackTime?
+  init(
+    scope: CaptionScope, sequence: UInt64, image: CaptionImage?, position: PlaybackTime?,
+    output: CaptionOutputID = .normal, identity: PresentationIdentity? = nil,
+    caption: AppliedCaptionPlane = .unobserved, superimpose: AppliedCaptionPlane = .unobserved
+  ) {
+    self.scope = scope
+    self.sequence = sequence
+    self.image = image
+    self.position = position
+    self.output = output
+    self.identity = identity
+    self.caption = caption
+    self.superimpose = superimpose
+  }
+  init(
+    scope: CaptionScope, sequence: UInt64, results: [CaptionRenderResult],
+    position: PlaybackTime,
+    output: CaptionOutputID = .normal, identity: PresentationIdentity? = nil
+  ) {
+    self.init(
+      scope: scope, sequence: sequence,
+      image: CaptionImage(
+        combining: [CaptionPlane.caption, .superimpose].compactMap { plane in
+          results.first { $0.key.plane == plane }?.image
+        }), position: position,
+      output: output, identity: identity,
+      caption: AppliedCaptionPlane(result: results.first { $0.key.plane == .caption }),
+      superimpose: AppliedCaptionPlane(result: results.first { $0.key.plane == .superimpose })
+    )
+  }
+  func scoped(_ scope: CaptionScope, sequence: UInt64) -> Self {
+    Self(
+      scope: scope, sequence: sequence, image: image, position: position, output: output,
+      identity: identity, caption: caption, superimpose: superimpose)
+  }
+  func hiding(sequence: UInt64) -> Self {
+    Self(
+      scope: scope, sequence: sequence, image: nil, position: position, output: output,
+      identity: identity, caption: caption.hiding(), superimpose: superimpose.hiding())
+  }
 }
 
 public enum FrozenPresentationUnavailable: Sendable, Equatable {

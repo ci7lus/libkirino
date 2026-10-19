@@ -34,11 +34,17 @@ def caption_packet(payload, milliseconds, counter, track_id=0x130, superimpose=F
     return bytes([0x47, 0x40 | (track_id >> 8), track_id & 255, 0x30 | counter, padding, 0]) + bytes([255]) * (padding - 1) + pes
 
 
-def add_captions(source, destination, track_id=0x130, offset_milliseconds=0, superimpose=False):
+def add_captions(source, destination, track_id=0x130, offset_milliseconds=0, superimpose=False, bitmap=False):
     # Synthetic B24 management/statement and B10 PMT descriptors.
     management = caption_group(0, bytes([0, 1, 0, 106, 112, 110, 0x80, 0, 0, 0]))
     def statement(letter):
         text = bytes([0x1c, 0x44, 0x44, 0x0e, letter])
+        if bitmap:
+            drcs = bytes([1, 0x41, 0x21, 1, 0, 0, 8, 8]) + bytes([255]) * 8
+            text = bytes([0x1b, 0x28, 0x20, 0x41, 0x21])
+            units = bytes([0x1f, 0x30]) + len(drcs).to_bytes(3, 'big') + drcs
+            units += bytes([0x1f, 0x20]) + len(text).to_bytes(3, 'big') + text
+            return caption_group(1, bytes([0]) + len(units).to_bytes(3, 'big') + units)
         return caption_group(1, bytes([0, 0, 0, 5 + len(text), 0x1f, 0x20, 0, 0, len(text)]) + text)
     result = bytearray()
     inserted = False
@@ -121,6 +127,7 @@ def generate():
                          *arguments, '-f', 'mpegts', output / f'{name}.ts']], check=True,
                        stdout=subprocess.DEVNULL, timeout=20)
     add_captions(base, output / 'p5-captions.ts')
+    add_captions(base, output / 'p5-drcs.ts', bitmap=True)
     add_captions(output / 'p5-captions.ts', output / 'p5-two-planes.ts', track_id=0x131, superimpose=True)
 
 

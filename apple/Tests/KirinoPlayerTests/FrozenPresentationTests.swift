@@ -211,9 +211,9 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
     guard case .available(let frozen) = completed else {
       return XCTFail("settled caption was unavailable")
     }
-    XCTAssertTrue(frozen.caption.image === image)
+    XCTAssertNil(frozen.caption.image, "obsolete in-flight image must not become frozen state")
     let actuallyApplied = await overlay.image
-    XCTAssertTrue(actuallyApplied === image)
+    XCTAssertNil(actuallyApplied)
   }
 
   func testStopSerializesPhysicalReplacementAndRejectsItsLateResult() async throws {
@@ -534,7 +534,8 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
     var request = KirinoCaptionRenderRequest()
     request.width = 960
     request.height = 540
-    XCTAssertEqual(kirino_caption_snapshot_render(raster, selected, &request, &image), KIRINO_OK)
+    XCTAssertEqual(
+      kirino_caption_snapshot_render(raster, selected, &request, &image), KIRINO_OK)
     return CaptionImage(adopting: try XCTUnwrap(image))
   }
 }

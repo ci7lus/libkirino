@@ -47,6 +47,12 @@ struct KirinoAnalysisRun {
   void finish(KirinoAnalysisRunEnd, KirinoStatus);
   void outcome(KirinoStatus);
   void settle();
+
+  bool past_deadline() const {
+    return std::chrono::steady_clock::now() - started >=
+           std::chrono::milliseconds(request.max_milliseconds);
+  }
+
   KirinoStatus step();
   KirinoAnalysisRunState query() const;
   KirinoAnalysisResult *result();
@@ -178,6 +184,9 @@ KirinoAnalysisRunState KirinoAnalysisRun::query() const {
   if (out.end == KIRINO_RUN_ACTIVE && reader.interrupted()) {
     out.status = reader.status();
     out.end = end_for(out.status, reader.limit_reason());
+  } else if (out.end == KIRINO_RUN_ACTIVE && past_deadline()) {
+    out.status = KIRINO_LIMIT;
+    out.end = KIRINO_RUN_DEADLINE;
   }
   return out;
 }
@@ -188,6 +197,9 @@ void KirinoAnalysisRun::finish(KirinoAnalysisRunEnd end, KirinoStatus status) {
   if (end == KIRINO_RUN_SATISFIED && reader.interrupted()) {
     status = reader.status();
     end = end_for(status, reader.limit_reason());
+  } else if (end == KIRINO_RUN_SATISFIED && past_deadline()) {
+    status = KIRINO_LIMIT;
+    end = KIRINO_RUN_DEADLINE;
   }
   state.end = end;
   state.status = status;
@@ -217,6 +229,8 @@ void KirinoAnalysisRun::outcome(KirinoStatus status) {
 void KirinoAnalysisRun::settle() {
   if (state.end == KIRINO_RUN_ACTIVE && reader.interrupted())
     outcome(reader.status());
+  else if (state.end == KIRINO_RUN_ACTIVE && past_deadline())
+    finish(KIRINO_RUN_DEADLINE, KIRINO_LIMIT);
 }
 
 void KirinoAnalysisRun::update() {

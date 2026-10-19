@@ -91,6 +91,23 @@ static void limits_and_partial_eof() {
   }
 }
 
+static void idle_query_observes_absolute_deadline() {
+  for (unsigned n = 0; n < 8; ++n) {
+    input_test::Source source(input_test::ts());
+    KirinoAnalysisRequest request{};
+    request.information = KIRINO_INFO_SERVICES;
+    request.max_milliseconds = 1;
+    auto r = create(source, request);
+    KirinoAnalysisRunState observed{};
+    do {
+      observed = state(r.get());
+    } while (observed.elapsed_milliseconds < 1);
+    CHECK_EQ(observed.end, KIRINO_RUN_DEADLINE);
+    CHECK_EQ(kirino_analysis_run_step(r.get()), KIRINO_OK);
+    CHECK_EQ(source.reads.load(), 0u);
+  }
+}
+
 static void blocking_deadline_cancel_and_idle() {
   for (bool cancel : {false, true}) {
     input_test::Source source;
@@ -288,13 +305,14 @@ int main() {
   try {
     si_request_and_owned_result();
     limits_and_partial_eof();
+    idle_query_observes_absolute_deadline();
     blocking_deadline_cancel_and_idle();
     unsupported_formats_and_masks();
     unknown_codec_and_no_per_packet_snapshots();
     retained_limit_preserves_terminal_envelope();
     source_failures_are_distinct();
     changing_result_keeps_the_old_publication();
-    std::cout << "analysis_runner: 8/8 passed\n";
+    std::cout << "analysis_runner: 9/9 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

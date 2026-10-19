@@ -1,0 +1,18 @@
+# FFmpeg 9.0.2, LGPL-2.1-or-later. Preserve upstream file notices.
+# ARIB TR-B14 Version 6.7-E1, Volume 2 fascicle 3 Part 1, 4.2.8.1/4.2.8.5.
+diff --git a/libavformat/mpegts.c b/libavformat/mpegts.c
+--- a/libavformat/mpegts.c
++++ b/libavformat/mpegts.c
+@@ -2412,9 +2412,9 @@
+             switch (data_component_id) {
+             case 0x0008:
+-                // [0x30..0x37] are component tags utilized for
+-                // non-mobile captioning service ("profile A").
++                // Profile A uses [0x30..0x37] for captions and
++                // [0x38..0x3f] for superimposes.
+                 if (actual_component_tag >= 0x30 &&
+-                    actual_component_tag <= 0x37) {
++                    actual_component_tag <= 0x3f) {
+                     picked_profile = AV_PROFILE_ARIB_PROFILE_A;
+                 }
+                 break;

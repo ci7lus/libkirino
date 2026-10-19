@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
 import Foundation
+import KirinoAppleBridge
 
 public enum PlaybackState: Sendable, Equatable, Codable {
   case idle, preparing, ready, playing, paused, buffering, ended, failed
 }
 public enum DualMonoSelection: Sendable, Equatable {
   case `default`, main, sub
+}
+public enum CaptionPlane: Sendable, Equatable {
+  case caption, superimpose
+  init?(_ value: KirinoCaptionPlane) {
+    switch value {
+    case KIRINO_CAPTION_PLANE_CAPTION: self = .caption
+    case KIRINO_CAPTION_PLANE_SUPERIMPOSE: self = .superimpose
+    default: return nil
+    }
+  }
 }
 public struct PlaybackTime: Sendable, Equatable, Codable {
   public let value: Int64
@@ -33,6 +44,9 @@ public struct PlaybackTrack: Sendable, Equatable {
   public let kind: Kind
   public let codec: Codec
   public let componentTag: UInt8?
+  public let captionPlane: CaptionPlane?
+  public let dataComponentID: UInt16?
+  public let captionTiming: UInt8?
   public let languages: [TrackLanguage]
   public let audio: TrackAudioMetadata?
   public let video: TrackVideoMetadata?
@@ -43,7 +57,8 @@ public struct PlaybackTrack: Sendable, Equatable {
   public let ts: TSTrackInformation?
   init(
     id: PlaybackTrackID, kind: Kind, codec: Codec, observedOffset: UInt64 = 0,
-    componentTag: UInt8? = nil,
+    componentTag: UInt8? = nil, captionPlane: CaptionPlane? = nil,
+    dataComponentID: UInt16? = nil, captionTiming: UInt8? = nil,
     languages: [TrackLanguage] = [], audio: TrackAudioMetadata? = nil,
     video: TrackVideoMetadata? = nil,
     demux: TrackCapability = TrackCapability(), decode: TrackCapability = TrackCapability(),
@@ -54,6 +69,9 @@ public struct PlaybackTrack: Sendable, Equatable {
     self.kind = kind
     self.codec = codec
     self.componentTag = componentTag
+    self.captionPlane = captionPlane
+    self.dataComponentID = dataComponentID
+    self.captionTiming = captionTiming
     self.observedOffset = observedOffset
     self.languages = languages
     self.audio = audio

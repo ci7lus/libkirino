@@ -87,6 +87,9 @@ typedef struct {
   uint8_t stream_type;
   bool has_component_tag;
   uint8_t component_tag;
+  bool has_data_component_id, has_caption_timing;
+  uint16_t data_component_id;
+  uint8_t caption_timing;
   KirinoTrackID id; /* Zero if this publication has no retained identity proof. */
   uint64_t observed_offset;
   const KirinoLanguageView *languages;

@@ -48,6 +48,12 @@ typedef struct {
 } KirinoObservationID;
 
 typedef enum {
+  KIRINO_CAPTION_PLANE_UNKNOWN,
+  KIRINO_CAPTION_PLANE_CAPTION,
+  KIRINO_CAPTION_PLANE_SUPERIMPOSE
+} KirinoCaptionPlane;
+
+typedef enum {
   KIRINO_CODEC_UNKNOWN,
   KIRINO_CODEC_MPEG2VIDEO,
   KIRINO_CODEC_H264,

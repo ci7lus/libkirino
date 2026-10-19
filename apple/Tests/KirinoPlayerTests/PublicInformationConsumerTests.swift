@@ -4,6 +4,21 @@ import KirinoPlayer
 import XCTest
 
 final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
+  func testCaptionTrackReportsPlaneAndComponentIdentity() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let session = await PlaybackSession()
+    let catalog = try await session.prepare(
+      .file(root.appendingPathComponent(".local/fixtures/p5-captions.ts")))
+    let caption = try XCTUnwrap(catalog.tracks.first { $0.kind == .caption })
+    XCTAssertEqual(caption.captionPlane, .caption)
+    XCTAssertEqual(caption.dataComponentID, 8)
+    XCTAssertEqual(caption.componentTag, 0x30)
+    XCTAssertEqual(caption.id.sourceID, catalog.sourceID)
+    XCTAssertNil(caption.captionTiming)
+    await session.stop()
+    XCTAssertEqual(caption.captionPlane, .caption)
+  }
   func testEmptyPublicSessionHasReasonedOwnedInformation() async {
     let session = await PlaybackSession()
     let input = await session.inputInformation()

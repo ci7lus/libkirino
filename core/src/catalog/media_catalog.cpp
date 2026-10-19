@@ -267,6 +267,20 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
       t.kind = kind(component.stream_type);
       t.has_component_tag = component.has_component_tag;
       t.component_tag = component.component_tag;
+      t.has_data_component_id = component.has_data_component_id;
+      t.data_component_id = component.data_component_id;
+      t.has_caption_timing = component.has_caption_timing;
+      t.caption_timing = component.caption_timing;
+      if (component.stream_type == 6 && component.has_data_component_id &&
+          component.data_component_id == 0x0008 && component.has_component_tag) {
+        if (component.component_tag >= 0x30 && component.component_tag <= 0x37 &&
+            (!component.has_caption_timing || component.caption_timing == 1))
+          t.caption_plane = KIRINO_CAPTION_PLANE_CAPTION;
+        if (component.component_tag >= 0x38 && component.component_tag <= 0x3f &&
+            (!component.has_caption_timing || component.caption_timing == 0 ||
+             component.caption_timing == 2))
+          t.caption_plane = KIRINO_CAPTION_PLANE_SUPERIMPOSE;
+      }
       t.format = KIRINO_TRACK_FORMAT_TS;
       t.ts = {service.original_network_id,
               service.transport_stream_id,

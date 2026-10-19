@@ -168,6 +168,7 @@ struct ProgramMapComponent {
   std::optional<std::uint8_t> component_id;
   std::uint8_t stream_type = 0;
   std::optional<std::uint16_t> data_component_id;
+  std::optional<std::uint8_t> caption_timing;
   std::optional<AdditionalAribBXMLInfo> bxml_info;
   std::vector<KirinoLanguageView> languages;
   std::optional<std::uint8_t> audio_component_type;

@@ -262,6 +262,10 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
             component.stream_type = c.stream_type;
             component.has_component_tag = c.component_id.has_value();
             component.component_tag = c.component_id.value_or(0);
+            component.has_data_component_id = c.data_component_id.has_value();
+            component.data_component_id = c.data_component_id.value_or(0);
+            component.has_caption_timing = c.caption_timing.has_value();
+            component.caption_timing = c.caption_timing.value_or(0);
             if (t.identities) {
               if (!service.id.value)
                 service.id = t.identities->service;

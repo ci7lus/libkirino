@@ -76,6 +76,8 @@ int main(int argc, char **argv) {
         belongs = true;
     if (!belongs)
       return 7;
+    if (t->kind != KIRINO_MEDIA_CAPTION && t->caption_plane != KIRINO_CAPTION_PLANE_UNKNOWN)
+      return 8;
   }
   kirino_media_catalog_retain(catalog);
   kirino_media_catalog_release(catalog);

@@ -613,6 +613,8 @@ TSSectionStatus parse_program_map_section(std::span<const std::byte> section,
           if (length < 2u || component.data_component_id)
             return TSSectionStatus::malformed;
           component.data_component_id = u16(section.data() + pos);
+          if (*component.data_component_id == 0x0008u && length >= 3u)
+            component.caption_timing = u8(section[pos + 2u]) & 3u;
           if (*component.data_component_id == 0x0007u || *component.data_component_id == 0x000bu ||
               *component.data_component_id == 0x000cu || *component.data_component_id == 0x000du) {
             AdditionalAribBXMLInfo bxml;

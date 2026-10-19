@@ -208,6 +208,8 @@ public struct ServiceComponentInformation: Sendable {
   public let pid: UInt16
   public let streamType: UInt8
   public let componentTag: UInt8?
+  public let dataComponentID: UInt16?
+  public let captionTiming: UInt8?
   public let languages: [TrackLanguage]
   public let declaredAudioLayout: TrackAudioMetadata.Layout
   public let mainComponent: Bool?
@@ -219,6 +221,8 @@ public struct ServiceComponentInformation: Sendable {
     pid = v.pid
     streamType = v.stream_type
     componentTag = v.has_component_tag ? v.component_tag : nil
+    dataComponentID = v.has_data_component_id ? v.data_component_id : nil
+    captionTiming = v.has_caption_timing ? v.caption_timing : nil
     languages = buffer(v.languages, v.language_count).map(TrackLanguage.init)
     declaredAudioLayout = TrackAudioMetadata.Layout(v.declared_audio_layout)
     mainComponent = v.has_main_component ? v.main_component : nil

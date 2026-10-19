@@ -148,6 +148,42 @@ static void headers_without_decoding() {
   CHECK_EQ(after.receives, before.receives);
 }
 
+static void caption_plane_declarations() {
+  si_test::Input input;
+  input.add(0, fixture::pat());
+  input.add(0x1000, fixture::pmt_tracks(100, 0x100, 0,
+                                        {{0x1b, 0x100, {}},
+                                         {6, 0x120, {0x52, 1, 0x30, 0xfd, 3, 0, 8, 0x3d}},
+                                         {6, 0x121, {0x52, 1, 0x38, 0xfd, 3, 0, 8, 0x3c}},
+                                         {6, 0x122, {0x52, 1, 0x39, 0xfd, 3, 0, 8, 0x3e}},
+                                         {6, 0x123, {0x52, 1, 0x40, 0xfd, 3, 0, 8, 0x3c}},
+                                         {6, 0x124, {0xfd, 3, 0, 8, 0x3c}},
+                                         {6, 0x125, {0x52, 1, 0x3a}},
+                                         {6, 0x126, {0x52, 1, 0x3b, 0xfd, 3, 0, 8, 0x3d}},
+                                         {6, 0x127, {0x52, 1, 0x3c, 0xfd, 3, 0, 0x12, 0x3c}}}));
+  while (input.bytes.size() < 5 * 188)
+    input.add(0x1fff, {});
+  fixture::MemorySource memory(input.bytes);
+  auto source = memory.source();
+  KirinoDemuxConfig config{};
+  config.service_id = 100;
+  config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  Demux demux(raw, kirino_demux_destroy);
+  auto owned = catalog(raw);
+  const auto &v = *kirino_media_catalog_view(owned.get());
+  CHECK_EQ(v.track_count, 9);
+  const KirinoCaptionPlane expected[] = {
+      KIRINO_CAPTION_PLANE_UNKNOWN,     KIRINO_CAPTION_PLANE_CAPTION,
+      KIRINO_CAPTION_PLANE_SUPERIMPOSE, KIRINO_CAPTION_PLANE_SUPERIMPOSE,
+      KIRINO_CAPTION_PLANE_UNKNOWN,     KIRINO_CAPTION_PLANE_UNKNOWN,
+      KIRINO_CAPTION_PLANE_UNKNOWN,     KIRINO_CAPTION_PLANE_UNKNOWN,
+      KIRINO_CAPTION_PLANE_UNKNOWN};
+  for (size_t n = 0; n < v.track_count; ++n)
+    CHECK_EQ(v.tracks[n].caption_plane, expected[n]);
+}
+
 static void declarations_and_unknown_headers() {
   si_test::Input input;
   input.add(0, fixture::pat());
@@ -334,6 +370,7 @@ int main() {
     accepted_roster_and_metadata();
     headers_without_decoding();
     declarations_and_unknown_headers();
+    caption_plane_declarations();
     identities_across_observers_and_epochs();
     observer_limit_recovers_after_release();
     std::cout << "PASS catalog\n";

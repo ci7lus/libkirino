@@ -172,7 +172,7 @@ static void oversized_character() {
   CHECK_GT(kirino_caption_image_view(render(c.get(), 2000).get())->region_count, 0);
 }
 
-static void public_demux_payload() {
+static void demux_payload(bool superimpose) {
   auto source = fixture::baseline();
   Bytes ts;
   std::array<uint8_t, 8192> counters{};
@@ -195,12 +195,16 @@ static void public_demux_payload() {
     packet(pid, true, b);
   };
   auto pes = [&](Bytes payload) {
-    Bytes b{0, 0, 1, 0xbd};
-    fixture::word(b, payload.size() + 8);
-    b.insert(b.end(), {0x80, 0x80, 5});
-    uint64_t pts = 90000;
-    b.insert(b.end(), {uint8_t(0x21 | ((pts >> 29) & 14)), uint8_t(pts >> 22),
-                       uint8_t((pts >> 14) | 1), uint8_t(pts >> 7), uint8_t((pts << 1) | 1)});
+    Bytes b{0, 0, 1, uint8_t(superimpose ? 0xbf : 0xbd)};
+    fixture::word(b, payload.size() + (superimpose ? 0 : 8));
+    if (superimpose) {
+      payload[0] = 0x81;
+    } else {
+      b.insert(b.end(), {0x80, 0x80, 5});
+      uint64_t pts = 90000;
+      b.insert(b.end(), {uint8_t(0x21 | ((pts >> 29) & 14)), uint8_t(pts >> 22),
+                         uint8_t((pts >> 14) | 1), uint8_t(pts >> 7), uint8_t((pts << 1) | 1)});
+    }
     b.insert(b.end(), payload.begin(), payload.end());
     packet(0x120, true, b);
   };
@@ -215,8 +219,29 @@ static void public_demux_payload() {
       Bytes b;
       fixture::word(b, 0xe100);
       fixture::word(b, 0xf000);
-      b.insert(b.end(), {2,    0xe1, 0,    0xf0, 0,    0x0f, 0xe1, 1,    0xf0, 0, 6,
-                         0xe1, 0x20, 0xf0, 7,    0x52, 1,    0x30, 0xfd, 2,    0, 8});
+      b.insert(b.end(), {2,
+                         0xe1,
+                         0,
+                         0xf0,
+                         0,
+                         0x0f,
+                         0xe1,
+                         1,
+                         0xf0,
+                         0,
+                         6,
+                         0xe1,
+                         0x20,
+                         0xf0,
+                         8,
+                         0x52,
+                         1,
+                         uint8_t(superimpose ? 0x38 : 0x30),
+                         0xfd,
+                         3,
+                         0,
+                         8,
+                         uint8_t(superimpose ? 0x3c : 0x3d)});
       psi(0x1000, fixture::section(2, 1, 0, b));
       if (counters[0x120] == 0) {
         pes(management());
@@ -230,6 +255,19 @@ static void public_demux_payload() {
   KirinoDemux *raw = nullptr;
   CHECK_EQ(kirino_demux_open(&input, nullptr, &raw), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> d(raw, kirino_demux_destroy);
+  KirinoMediaCatalog *catalog = nullptr;
+  CHECK_EQ(kirino_demux_media_catalog(raw, &catalog), KIRINO_OK);
+  std::unique_ptr<KirinoMediaCatalog, decltype(&kirino_media_catalog_release)> owned_catalog(
+      catalog, kirino_media_catalog_release);
+  const auto &tracks = *kirino_media_catalog_view(catalog);
+  auto track = std::find_if(tracks.tracks, tracks.tracks + tracks.track_count,
+                            [](const auto &t) { return t.ts.pid == 0x120; });
+  CHECK(track != tracks.tracks + tracks.track_count);
+  CHECK_EQ(track->caption_plane,
+           superimpose ? KIRINO_CAPTION_PLANE_SUPERIMPOSE : KIRINO_CAPTION_PLANE_CAPTION);
+  CHECK(track->has_caption_timing);
+  CHECK_EQ(track->caption_timing, superimpose ? 0 : 1);
+  CHECK_EQ(track->id.source.value, tracks.source.value);
   auto c = create();
   size_t captions = 0;
   for (;;) {
@@ -243,17 +281,26 @@ static void public_demux_payload() {
     if (v->codec != KIRINO_CODEC_ARIB_CAPTION)
       continue;
     CHECK_EQ(v->track_id, 0x120);
-    CHECK(v->pts.valid);
-    CHECK_EQ(v->pts.value * 1000 / v->pts.timescale, 1000);
+    CHECK_EQ(v->pts.valid, !superimpose);
+    if (!superimpose)
+      CHECK_EQ(v->pts.value * 1000 / v->pts.timescale, 1000);
     auto expected = captions ? statement() : management();
+    if (superimpose)
+      expected[0] = 0x81;
     CHECK_EQ(v->payload_size, expected.size());
     CHECK(std::equal(expected.begin(), expected.end(), v->payload));
-    CHECK_EQ(kirino_caption_feed(c.get(), p), KIRINO_OK);
+    if (!superimpose)
+      CHECK_EQ(kirino_caption_feed(c.get(), p), KIRINO_OK);
     ++captions;
   }
   CHECK_EQ(captions, 2);
-  CHECK_GT(kirino_caption_image_view(render(c.get()).get())->region_count, 0);
+  if (!superimpose)
+    CHECK_GT(kirino_caption_image_view(render(c.get()).get())->region_count, 0);
 }
+
+static void public_demux_payload() { demux_payload(false); }
+
+static void superimpose_demux_without_pts() { demux_payload(true); }
 
 int main() {
   int failures = 0;
@@ -264,6 +311,7 @@ int main() {
            {"premultiplication", colors_and_premultiplication},
            {"limits", limits},
            {"public_demux_payload", public_demux_payload},
+           {"superimpose_demux_without_pts", superimpose_demux_without_pts},
            {"clear_releases_history", clear_releases_history},
            {"partial_context_limit", partial_context_limit},
            {"replacement_fragment_time", replacement_fragment_time},

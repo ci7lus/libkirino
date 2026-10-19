@@ -81,6 +81,10 @@ typedef struct {
   KirinoCodec codec;
   bool has_component_tag;
   uint8_t component_tag;
+  KirinoCaptionPlane caption_plane;
+  bool has_data_component_id, has_caption_timing;
+  uint16_t data_component_id;
+  uint8_t caption_timing; /* PMT Timing, not the statement's TMD. */
   const KirinoLanguageView *languages;
   size_t language_count;
   KirinoAudioMetadata audio;

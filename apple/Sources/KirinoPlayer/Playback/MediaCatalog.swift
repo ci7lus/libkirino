@@ -184,6 +184,9 @@ extension PlaybackTrack {
       id: PlaybackTrackID(value.id), kind: kind, codec: codec,
       observedOffset: value.observed_offset,
       componentTag: value.has_component_tag ? value.component_tag : nil,
+      captionPlane: CaptionPlane(value.caption_plane),
+      dataComponentID: value.has_data_component_id ? value.data_component_id : nil,
+      captionTiming: value.has_caption_timing ? value.caption_timing : nil,
       languages: UnsafeBufferPointer(start: value.languages, count: value.language_count).map(
         TrackLanguage.init),
       audio: kind == .audio ? TrackAudioMetadata(value.audio) : nil,

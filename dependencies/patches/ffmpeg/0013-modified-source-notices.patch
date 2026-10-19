@@ -30,3 +30,11 @@
  /*
   * Copyright (C) 2006-2011 Michael Niedermayer <michaelni@gmx.at>
   *               2010      James Darnley <james.darnley@gmail.com>
+--- a/libavformat/mpegts.c
++++ b/libavformat/mpegts.c
+@@ -1,3 +1,5 @@
++/* Modified by the libkirino project: 2026-10-19. */
++
+ /*
+  * MPEG-2 transport stream (aka DVB) demuxer
+  * Copyright (c) 2002-2003 Fabrice Bellard

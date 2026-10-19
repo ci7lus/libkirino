@@ -218,6 +218,42 @@ void service_details_keep_scope_and_network_identity() {
   CHECK_EQ(text(v.service_details[0].name), "Ａ");
   CHECK_EQ(text(v.service_details[1].name), "Ｏ");
 }
+
+void caption_component_timing_is_owned() {
+  auto a = analysis();
+  Input i;
+  i.add(0, pat());
+  Bytes body{0xe1, 0x20, 0xf0, 0};
+  auto component = [&](uint8_t pid, Bytes descriptors) {
+    append(body, {6, 0xe1, pid, 0xf0, uint8_t(descriptors.size())});
+    append(body, descriptors);
+  };
+  component(0x20, {0x52, 1, 0x30, 0xfd, 3, 0, 8, 0x3d});
+  component(0x21, {0x52, 1, 0x38, 0xfd, 3, 0, 8, 0x3c});
+  component(0x22, {0x52, 1, 0x39, 0xfd, 3, 0, 8, 0x3e});
+  component(0x23, {0x52, 1, 0x3a, 0xfd, 2, 0, 8});
+  component(0x24, {0xfd, 3, 0, 0x12, 0x3f});
+  i.add(0x100, section(2, 100, 0, 0, 0, body));
+  i.pad();
+  feed(a.get(), i);
+  auto s = snapshot(a.get());
+  a.reset();
+  const auto &v = view(s);
+  CHECK_EQ(v.service_count, 1u);
+  CHECK_EQ(v.services[0].component_count, 5u);
+  const auto *c = v.services[0].components;
+  for (unsigned n = 0; n < 4; ++n) {
+    CHECK(c[n].has_data_component_id);
+    CHECK_EQ(c[n].data_component_id, 8);
+    CHECK_EQ(c[n].has_caption_timing, n < 3);
+  }
+  CHECK_EQ(c[0].caption_timing, 1);
+  CHECK_EQ(c[1].caption_timing, 0);
+  CHECK_EQ(c[2].caption_timing, 2);
+  CHECK(c[4].has_data_component_id);
+  CHECK_EQ(c[4].data_component_id, 0x12);
+  CHECK(!c[4].has_caption_timing);
+}
 } // namespace
 
 int main() {
@@ -226,5 +262,6 @@ int main() {
   absence_requires_complete_receipt_and_preserves_old_version();
   actual_other_and_unchanged_work();
   service_details_keep_scope_and_network_identity();
-  std::cout << "si_information: 5/5 cases passed\n";
+  caption_component_timing_is_owned();
+  std::cout << "si_information: 6/6 cases passed\n";
 }

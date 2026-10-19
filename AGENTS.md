@@ -5,6 +5,8 @@
 1. `git status --short`と`git log -8 --oneline`を確認する。他者の変更を巻き戻さず、混在するcheckoutでbranch切替・stash・checkoutをしない。指示なくworktreeを作成したりbranchを移動したりしない。
 2. [対応表](docs/support-matrix.md)、[開発と試験](docs/development.md)、依頼に対応するコード・試験を読む。実装済みと検証済みを区別する。
 3. `git rev-parse --path-format=absolute --git-common-dir`の出力の親を元checkoutとして、その`.local/agent/project-context.md`を読む。そこから再利用許諾の確定・訂正記録、参照先、task記録へ進む。
+4. 過去の引き継ぎは元checkoutの`.local/agent/worktree-archives/*/handoff.md`も探す。親ディレクトリ名が`.tmp-`で始まるものは除く。該当する`handoff.md`があれば先に読み、相対パスは元checkout、コードは記録の適用commitを基準に解決する。
+
 コミット外資料がなければ不足を報告し、その資料に依存する判断だけを保留する。公開コードで可能な作業は続け、ホーム全体を探索しない。古いメモより現在の依頼・コード・確定済み設計を優先する。
 
 ## 作業と記録の分離

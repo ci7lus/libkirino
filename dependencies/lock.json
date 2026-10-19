@@ -74,6 +74,10 @@
         {
           "path": "dependencies/patches/libaribcaption/0003-coretext-font-fallback.patch",
           "sha256": "b6b64f00c4b14da745fa34321b6de5fcab04d40a15b9554afd9eec02b4ea16bc"
+        },
+        {
+          "path": "dependencies/patches/libaribcaption/0004-apple-default-wide-glyph-fallback.patch",
+          "sha256": "df5205065fce7ea9d68008707d44d76807587b63905685a47b682787f53024f0"
         }
       ],
       "configure": [

@@ -1,0 +1,14 @@
+--- a/src/renderer/renderer_impl.cpp
++++ b/src/renderer/renderer_impl.cpp
+@@ -41,7 +41,11 @@
+ 
+ void RendererImpl::LoadDefaultFontFamilies() {
+     // Font face for default language (0)
++#if defined(__APPLE__)
++    language_font_family_[0] = { "sans-serif", "Hiragino Sans" };
++#else
+     language_font_family_[0] = { "sans-serif" };
++#endif
+ 
+     // Default fonts for Japanese (jpn)
+     std::vector<std::string> jpn_default_font_family;

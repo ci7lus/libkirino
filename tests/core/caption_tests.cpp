@@ -405,6 +405,18 @@ static void independent_plane_language_state() {
     CHECK_EQ(j.language, 0x6a706e);
     CHECK_EQ(e.language, 0x656e67);
     CHECK_EQ(e.language_tag, 4);
+    KirinoCaptionRenderer *renderer = nullptr;
+    CHECK_EQ(kirino_caption_renderer_create(nullptr, &renderer), KIRINO_OK);
+    KirinoCaptionRenderRequest request{};
+    request.width = 3840;
+    request.height = 2160;
+    KirinoCaptionImage *rendered = nullptr;
+    auto status = kirino_caption_snapshot_render(renderer, english.get(), &request, &rendered);
+    kirino_caption_renderer_destroy(renderer);
+    CHECK_EQ(status, KIRINO_OK);
+    Image english_image(rendered, kirino_caption_image_release);
+    CHECK_GT(kirino_caption_image_view(rendered)->region_count, 0);
+
     CHECK(e.management_observed);
     CHECK_EQ(e.language_count, 2);
     CHECK_EQ(e.languages[0].tag, 0);

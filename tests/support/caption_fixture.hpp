@@ -38,7 +38,9 @@ inline Bytes group(uint8_t id, Bytes body, uint8_t version = 0, uint8_t link = 0
 inline Bytes management() { return group(0, {0, 1, 0, 'j', 'p', 'n', 0x80, 0, 0, 0}); }
 
 inline Bytes statement(Bytes text = {0x1c, 0x44, 0x44, 0x0e, 0x81, 0x41}, uint8_t id = 1) {
-  Bytes b{0, 0, 0, uint8_t(5 + text.size()), 0x1f, 0x20, 0, 0, uint8_t(text.size())};
+  const auto size = text.size(), loop = size + 5;
+  Bytes b{0,    uint8_t(loop >> 16), uint8_t(loop >> 8), uint8_t(loop), 0x1f,
+          0x20, uint8_t(size >> 16), uint8_t(size >> 8), uint8_t(size)};
   b.insert(b.end(), text.begin(), text.end());
   return group(id, b);
 }

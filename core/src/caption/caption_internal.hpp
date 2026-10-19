@@ -44,13 +44,19 @@ struct KirinoCaptionImage {
 };
 
 struct KirinoCaptionRenderer {
+  using FontList = std::vector<std::string>;
   KirinoCaptionRenderConfig config{};
+  FontList common_fonts;
+  FontList applied_fonts;
+  std::vector<std::pair<uint32_t, FontList>> language_fonts;
+  size_t missing_families = 0, missing_glyphs = 0;
   aribcaption::Context context;
   aribcaption::Renderer renderer;
   KirinoCaptionPlane plane = KIRINO_CAPTION_PLANE_CAPTION;
 
   explicit KirinoCaptionRenderer(KirinoCaptionRenderConfig c) : config(c), renderer(context) {}
 
+  KirinoStatus set_fonts(const KirinoCaptionFonts &);
   KirinoStatus render(const KirinoCaptionSnapshot &, const KirinoCaptionRenderRequest &,
                       KirinoCaptionImage &);
 };

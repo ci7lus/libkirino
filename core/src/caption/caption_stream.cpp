@@ -77,7 +77,7 @@ KirinoCaption::KirinoCaption(KirinoCaptionConfig requested) : config(requested) 
   if (!config.max_captions)
     config.max_captions = 64;
   if (!config.max_image_bytes)
-    config.max_image_bytes = 16 * 1024 * 1024;
+    config.max_image_bytes = 64 * 1024 * 1024;
   if (!config.max_regions)
     config.max_regions = 64;
   if (config.plane == KIRINO_CAPTION_PLANE_UNKNOWN)

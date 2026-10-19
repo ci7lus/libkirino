@@ -85,24 +85,34 @@ KirinoStatus kirino_caption_renderer_create(const KirinoCaptionRenderConfig *con
     if (c.max_width < 0 || c.max_height < 0)
       return KIRINO_INVALID_DATA;
     if (!c.max_width)
-      c.max_width = 1920;
+      c.max_width = 4096;
     if (!c.max_height)
-      c.max_height = 1080;
+      c.max_height = 4096;
     if (!c.max_pixels)
-      c.max_pixels = 1920 * 1080;
+      c.max_pixels = 4096 * 2160;
     if (!c.max_image_bytes)
-      c.max_image_bytes = 16 * 1024 * 1024;
+      c.max_image_bytes = 64 * 1024 * 1024;
     if (!c.max_regions)
       c.max_regions = 64;
     auto r = std::make_unique<KirinoCaptionRenderer>(c);
     if (!r->renderer.Initialize())
       return KIRINO_UNSUPPORTED;
+    auto status = r->set_fonts(c.fonts);
+    if (status != KIRINO_OK)
+      return status;
     *out = r.release();
     return KIRINO_OK;
   });
 }
 
 void kirino_caption_renderer_destroy(KirinoCaptionRenderer *r) { delete r; }
+
+KirinoStatus kirino_caption_renderer_set_fonts(KirinoCaptionRenderer *r,
+                                               const KirinoCaptionFonts *fonts) {
+  if (!r)
+    return KIRINO_INVALID_DATA;
+  return boundary([&] { return r->set_fonts(fonts ? *fonts : KirinoCaptionFonts{}); });
+}
 
 KirinoStatus kirino_caption_snapshot_render(KirinoCaptionRenderer *r,
                                             const KirinoCaptionSnapshot *s,

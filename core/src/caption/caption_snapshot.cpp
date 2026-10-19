@@ -17,7 +17,7 @@ extern "C" KirinoStatus kirino_caption_budget_create(const KirinoCaptionBudgetCo
     if (!l.max_snapshots)
       l.max_snapshots = 32;
     if (!l.max_image_bytes)
-      l.max_image_bytes = 256 * 1024 * 1024;
+      l.max_image_bytes = 512 * 1024 * 1024;
     if (!l.max_images)
       l.max_images = 32;
     *out = b.release();

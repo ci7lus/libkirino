@@ -1,0 +1,62 @@
+--- a/src/renderer/font_provider_coretext.cpp
++++ b/src/renderer/font_provider_coretext.cpp
+@@ -68,13 +68,9 @@
+         }
+     }
+ 
+-    if (font_name == "Hiragino Sans") {
+-#if TARGET_OS_IPHONE
+-        font_name = "Hiragino Sans W3";  // iOS
+-#else
+-        font_name = "Hiragino Sans W4";  // macOS
+-#endif
+-    }
++    // Accept legacy style aliases while requesting the actual family.
++    if (font_name == "Hiragino Sans W3" || font_name == "Hiragino Sans W4")
++        font_name = "Hiragino Sans";
+ 
+     return font_name;
+ }
+@@ -117,6 +113,13 @@
+     ScopedCFRef<CTFontRef> ct_font(CTFontCreateWithFontDescriptor(descriptor_for_find.get(), 0, nullptr));
+     if (!ct_font) {
+         log_->e("CoreText: CTFontCreateWithFontDescriptor() returned with NULL");
++        return Err(FontProviderError::kFontNotFound);
++    }
++
++    // CoreText can silently substitute an unrelated family for a missing one.
++    ScopedCFRef<CFStringRef> actual_family(CTFontCopyFamilyName(ct_font.get()));
++    if (!actual_family || cfstr::CFStringToStdString(actual_family.get()) != converted_font) {
++        log_->w("CoreText: family unavailable: %s", converted_font.c_str());
+         return Err(FontProviderError::kFontNotFound);
+     }
+ 
+--- a/src/renderer/text_renderer_coretext.hpp
++++ b/src/renderer/text_renderer_coretext.hpp
+@@ -72,6 +72,7 @@
+ 
+     ScopedCFRef<CTFontRef> main_ctfont_;
+     ScopedCFRef<CTFontRef> fallback_ctfont_;
++    uint32_t fallback_codepoint_ = 0;
+ 
+     int main_ctfont_pixel_height_ = 0;
+     int fallback_ctfont_pixel_height_ = 0;
+--- a/src/renderer/text_renderer_coretext.cpp
++++ b/src/renderer/text_renderer_coretext.cpp
+@@ -163,7 +163,7 @@
+ 
+         bool reset_sized_fallback = false;
+         // Missing glyph, check fallback CTFont
+-        if (!fallback_ctfont_ || !CTFontGetGlyphsForCharacters(fallback_ctfont_.get(),
++        if (!fallback_ctfont_ || fallback_codepoint_ != ucs4 || !CTFontGetGlyphsForCharacters(fallback_ctfont_.get(),
+                                                                reinterpret_cast<UniChar*>(utf16.data()),
+                                                                glyphs,
+                                                                static_cast<CFIndex>(codeunit_count))) {
+@@ -176,6 +176,7 @@
+             }
+             std::pair<ScopedCFRef<CTFontRef>, size_t>& pair = result.value();
+             fallback_ctfont_ = std::move(pair.first);
++            fallback_codepoint_ = ucs4;
+             reset_sized_fallback = true;
+         }
+ 

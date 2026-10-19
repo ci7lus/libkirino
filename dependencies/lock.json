@@ -70,6 +70,10 @@
         {
           "path": "dependencies/patches/libaribcaption/0002-report-missing-drcs-text.patch",
           "sha256": "9f3a75b430b2afdd1e8da8f97642137e918df70382a8fe27c72fec0a070005a9"
+        },
+        {
+          "path": "dependencies/patches/libaribcaption/0003-coretext-font-fallback.patch",
+          "sha256": "b6b64f00c4b14da745fa34321b6de5fcab04d40a15b9554afd9eec02b4ea16bc"
         }
       ],
       "configure": [

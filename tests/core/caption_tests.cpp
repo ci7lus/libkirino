@@ -2,8 +2,235 @@
 #include "caption_fixture.hpp"
 #include "clock_fixture.hpp"
 #include <functional>
+#include <future>
 #include <iostream>
 using namespace caption_fixture;
+
+static void same_snapshot_4k_and_video_raster() {
+  auto c = create();
+  display(c.get());
+  KirinoCaptionSnapshot *s = nullptr;
+  CHECK_EQ(kirino_caption_select(c.get(), nullptr, {1000, 1000, 0, true}, &s), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)> snapshot(
+      s, kirino_caption_snapshot_release);
+  KirinoCaptionRenderer *r = nullptr;
+  CHECK_EQ(kirino_caption_renderer_create(nullptr, &r), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionRenderer, decltype(&kirino_caption_renderer_destroy)> renderer(
+      r, kirino_caption_renderer_destroy);
+  std::vector<Image> retained;
+  for (auto size : {std::pair{3840, 2160}, {1440, 1080}, {3840, 2160}}) {
+    KirinoCaptionRenderRequest request{};
+    request.width = size.first;
+    request.height = size.second;
+    KirinoCaptionImage *image = nullptr;
+    CHECK_EQ(kirino_caption_snapshot_render(r, s, &request, &image), KIRINO_OK);
+    retained.emplace_back(image, kirino_caption_image_release);
+    auto *v = kirino_caption_image_view(image);
+    CHECK_EQ(v->width, size.first);
+    CHECK_EQ(v->height, size.second);
+    CHECK_GT(v->region_count, 0);
+    for (size_t n = 0; n < v->region_count; ++n)
+      for (size_t p = 0; p < v->regions[n].size; p += 4) {
+        const auto *pixel = v->regions[n].rgba + p;
+        CHECK(pixel[0] <= pixel[3]);
+        CHECK(pixel[1] <= pixel[3]);
+        CHECK(pixel[2] <= pixel[3]);
+      }
+  }
+  CHECK_EQ(image_bytes(retained[0].get()), image_bytes(retained[2].get()));
+  CHECK_EQ(kirino_caption_image_view(retained[0].get())->document_serial,
+           kirino_caption_snapshot_view(s)->document_serial);
+  KirinoCaptionRenderRequest request{};
+  request.width = 3840;
+  request.height = 2160;
+  request.video_x = 480;
+  request.video_y = 0;
+  request.video_width = 2880;
+  request.video_height = 2160;
+  KirinoCaptionImage *image = nullptr;
+  CHECK_EQ(kirino_caption_snapshot_render(r, s, &request, &image), KIRINO_OK);
+  Image letterbox(image, kirino_caption_image_release);
+  const auto &a = kirino_caption_image_view(retained[0].get())->regions[0];
+  const auto &b = kirino_caption_image_view(image)->regions[0];
+  CHECK_GT(b.x, a.x);
+  CHECK(b.width < a.width);
+}
+
+static void canvas_limits_and_overflow() {
+  auto c = create();
+  display(c.get());
+  KirinoCaptionSnapshot *s = nullptr;
+  CHECK_EQ(kirino_caption_select(c.get(), nullptr, {1000, 1000, 0, true}, &s), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)> snapshot(
+      s, kirino_caption_snapshot_release);
+  KirinoCaptionRenderer *r = nullptr;
+  CHECK_EQ(kirino_caption_renderer_create(nullptr, &r), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionRenderer, decltype(&kirino_caption_renderer_destroy)> renderer(
+      r, kirino_caption_renderer_destroy);
+  for (auto size : {std::pair{0, 540}, {-1, 540}, {INT32_MAX, INT32_MAX}, {4096, 4096}}) {
+    KirinoCaptionRenderRequest request{};
+    request.width = size.first;
+    request.height = size.second;
+    KirinoCaptionImage *image = nullptr;
+    CHECK(kirino_caption_snapshot_render(r, s, &request, &image) != KIRINO_OK);
+    CHECK(!image);
+  }
+  KirinoCaptionRenderRequest request{};
+  request.width = 960;
+  request.height = 540;
+  request.video_x = INT32_MAX;
+  request.video_width = INT32_MAX;
+  request.video_height = 540;
+  KirinoCaptionImage *image = nullptr;
+  CHECK_EQ(kirino_caption_snapshot_render(r, s, &request, &image), KIRINO_INVALID_DATA);
+  CHECK(!image);
+}
+
+static void font_priority_and_default_restore() {
+  auto c = create();
+  CHECK_EQ(feed(c.get(), management()), KIRINO_OK);
+  CHECK_EQ(feed(c.get(), statement({0x0e, 0x41, 0x42})), KIRINO_OK);
+  KirinoCaptionSnapshot *s = nullptr;
+  CHECK_EQ(kirino_caption_select(c.get(), nullptr, {1000, 1000, 0, true}, &s), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)> snapshot(
+      s, kirino_caption_snapshot_release);
+  KirinoCaptionRenderer *r = nullptr;
+  CHECK_EQ(kirino_caption_renderer_create(nullptr, &r), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionRenderer, decltype(&kirino_caption_renderer_destroy)> renderer(
+      r, kirino_caption_renderer_destroy);
+  auto draw = [&] {
+    KirinoCaptionRenderRequest q{};
+    q.width = 960;
+    q.height = 540;
+    KirinoCaptionImage *i = nullptr;
+    auto status = kirino_caption_snapshot_render(r, s, &q, &i);
+    CHECK_EQ(status, KIRINO_OK);
+    return Image(i, kirino_caption_image_release);
+  };
+  auto original = draw();
+  const char *available[] = {"Hiragino Maru Gothic ProN"};
+  KirinoCaptionFonts fonts{};
+  fonts.common = {available, 1};
+  CHECK_EQ(kirino_caption_renderer_set_fonts(r, &fonts), KIRINO_OK);
+  auto expected = draw();
+  const char *missing[] = {"Kirino-Deliberately-Missing-Family", "Hiragino Maru Gothic ProN"};
+  fonts.common = {missing, 2};
+  CHECK_EQ(kirino_caption_renderer_set_fonts(r, &fonts), KIRINO_OK);
+  auto fallback = draw();
+  CHECK_GT(kirino_caption_image_view(fallback.get())->missing_font_families, 0);
+  CHECK_EQ(image_bytes(expected.get()), image_bytes(fallback.get()));
+  CHECK_EQ(kirino_caption_renderer_set_fonts(r, nullptr), KIRINO_OK);
+  auto restored = draw();
+  CHECK_EQ(image_bytes(original.get()), image_bytes(restored.get()));
+  const char *generic[] = {"sans-serif"};
+  fonts.common = {generic, 1};
+  CHECK_EQ(kirino_caption_renderer_set_fonts(r, &fonts), KIRINO_OK);
+  auto alias = draw();
+  CHECK_GT(kirino_caption_image_view(alias.get())->region_count, 0);
+}
+
+static void shared_4k_budget_overlap() {
+  KirinoCaptionBudget *budget = nullptr;
+  CHECK_EQ(kirino_caption_budget_create(nullptr, &budget), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionBudget, decltype(&kirino_caption_budget_release)> owned(
+      budget, kirino_caption_budget_release);
+  std::vector<Caption> producers;
+  using Snapshot =
+      std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)>;
+  std::vector<Snapshot> snapshots;
+  Bytes text;
+  for (unsigned y = 0; y < 10; ++y) {
+    text.insert(text.end(), {0x1c, uint8_t(0x40 + y), 0x40, 0x0e});
+    for (unsigned x = 0; x < 30; ++x)
+      text.push_back(0x41);
+  }
+  for (auto plane : {KIRINO_CAPTION_PLANE_CAPTION, KIRINO_CAPTION_PLANE_SUPERIMPOSE}) {
+    KirinoCaptionConfig config{};
+    config.budget = budget;
+    config.plane = plane;
+    producers.push_back(create(&config));
+    auto m = management(), b = statement(text);
+    if (plane == KIRINO_CAPTION_PLANE_SUPERIMPOSE)
+      m[0] = b[0] = 0x81;
+    CHECK_EQ(feed(producers.back().get(), m), KIRINO_OK);
+    CHECK_EQ(feed(producers.back().get(), b), KIRINO_OK);
+    KirinoCaptionSnapshot *s = nullptr;
+    CHECK_EQ(kirino_caption_select(producers.back().get(), nullptr, {1000, 1000, 0, true}, &s),
+             KIRINO_OK);
+    snapshots.emplace_back(s, kirino_caption_snapshot_release);
+  }
+  std::vector<Image> images;
+  for (unsigned pass = 0; pass < 4; ++pass) {
+    auto draw = [&](size_t plane) {
+      KirinoCaptionRenderer *r = nullptr;
+      CHECK_EQ(kirino_caption_renderer_create(nullptr, &r), KIRINO_OK);
+      std::unique_ptr<KirinoCaptionRenderer, decltype(&kirino_caption_renderer_destroy)> renderer(
+          r, kirino_caption_renderer_destroy);
+      KirinoCaptionRenderRequest request{};
+      request.width = pass == 1 ? 1440 : 3840;
+      request.height = pass == 1 ? 1080 : 2160;
+      KirinoCaptionImage *i = nullptr;
+      CHECK_EQ(kirino_caption_snapshot_render(r, snapshots[plane].get(), &request, &i), KIRINO_OK);
+      Image image(i, kirino_caption_image_release);
+      CHECK_GT(image_bytes(i).size(), 1000000u);
+      return image;
+    };
+    auto first = std::async(std::launch::async, draw, 0),
+         second = std::async(std::launch::async, draw, 1);
+    images.push_back(first.get());
+    images.push_back(second.get());
+  }
+  auto usage = kirino_caption_budget_usage(budget);
+  CHECK_EQ(usage.images, 8u);
+  CHECK(usage.peak_image_bytes <= 512 * 1024 * 1024u);
+  std::cout << "BUDGET document=" << usage.peak_document_bytes
+            << " image=" << usage.peak_image_bytes << " retained=" << usage.image_bytes
+            << " images=" << usage.peak_images << "\n";
+  images.clear();
+  snapshots.clear();
+  producers.clear();
+  usage = kirino_caption_budget_usage(budget);
+  CHECK_EQ(usage.document_bytes, 0u);
+  CHECK_EQ(usage.image_bytes, 0u);
+  CHECK_EQ(usage.images, 0u);
+  CHECK_EQ(usage.snapshots, 0u);
+}
+
+static void font_fallback_rechecks_priority_per_glyph() {
+  auto draw = [](bool prefix) {
+    auto c = create();
+    CHECK_EQ(feed(c.get(), group(0, {0, 1, 0, 'j', 'p', 'n', 0x84, 0, 0, 0})), KIRINO_OK);
+    Bytes text;
+    if (prefix)
+      text = {0x1c, 0x40, 0x40, 0xe6, 0x97, 0xa5};
+    text.insert(text.end(), {0x1c, 0x44, 0x44, 0xce, 0xb2});
+    CHECK_EQ(feed(c.get(), statement(text)), KIRINO_OK);
+    KirinoCaptionSnapshot *s = nullptr;
+    CHECK_EQ(kirino_caption_select(c.get(), nullptr, {1000, 1000, 0, true}, &s), KIRINO_OK);
+    std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)> snapshot(
+        s, kirino_caption_snapshot_release);
+    const char *families[] = {"Zapf Dingbats", "Arial", "Hiragino Sans"};
+    KirinoCaptionRenderConfig config{};
+    config.fonts.common = {families, 3};
+    KirinoCaptionRenderer *r = nullptr;
+    CHECK_EQ(kirino_caption_renderer_create(&config, &r), KIRINO_OK);
+    std::unique_ptr<KirinoCaptionRenderer, decltype(&kirino_caption_renderer_destroy)> renderer(
+        r, kirino_caption_renderer_destroy);
+    KirinoCaptionRenderRequest q{};
+    q.width = 960;
+    q.height = 540;
+    KirinoCaptionImage *i = nullptr;
+    CHECK_EQ(kirino_caption_snapshot_render(r, s, &q, &i), KIRINO_OK);
+    return Image(i, kirino_caption_image_release);
+  };
+  auto expected = draw(false), after_kanji = draw(true);
+  auto &a = *kirino_caption_image_view(expected.get()),
+       &b = *kirino_caption_image_view(after_kanji.get());
+  CHECK_EQ(a.region_count, 1u);
+  CHECK_EQ(b.region_count, 2u);
+  CHECK_EQ(a.regions[0].size, b.regions[1].size);
+  CHECK(std::equal(a.regions[0].rgba, a.regions[0].rgba + a.regions[0].size, b.regions[1].rgba));
+}
 
 static void snapshot_survives_read_ahead_reset_destroy() {
   auto c = create();
@@ -593,6 +820,11 @@ int main() {
   int failures = 0;
   for (auto &[name, test] : std::vector<std::pair<const char *, std::function<void()>>>{
            {"timeline_ownership", timeline_ownership},
+           {"same_snapshot_4k_and_video_raster", same_snapshot_4k_and_video_raster},
+           {"canvas_limits_and_overflow", canvas_limits_and_overflow},
+           {"font_priority_and_default_restore", font_priority_and_default_restore},
+           {"shared_4k_budget_overlap", shared_4k_budget_overlap},
+           {"font_fallback_rechecks_priority_per_glyph", font_fallback_rechecks_priority_per_glyph},
            {"snapshot_survives_read_ahead_reset_destroy",
             snapshot_survives_read_ahead_reset_destroy},
            {"retained_snapshot_limit_recovers_after_release",

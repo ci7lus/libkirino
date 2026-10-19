@@ -1,8 +1,58 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "caption_internal.hpp"
 #include <cmath>
+#include <cstring>
 #include <limits>
 using namespace aribcaption;
+
+KirinoStatus KirinoCaptionRenderer::set_fonts(const KirinoCaptionFonts &fonts) {
+  auto copy = [](KirinoCaptionFontList list, FontList &out) {
+    if (list.family_count > 16 || (list.family_count && !list.families))
+      return false;
+    for (size_t n = 0; n < list.family_count; ++n) {
+      if (!list.families[n])
+        return false;
+      size_t len = strnlen(list.families[n], 256);
+      if (!len || len > 255)
+        return false;
+      out.emplace_back(list.families[n], len);
+    }
+    return true;
+  };
+  FontList common;
+  std::vector<std::pair<uint32_t, FontList>> languages;
+  if (!copy(fonts.common, common) || fonts.language_count > 8 ||
+      (fonts.language_count && !fonts.languages))
+    return KIRINO_INVALID_DATA;
+  for (size_t n = 0; n < fonts.language_count; ++n) {
+    auto &entry = fonts.languages[n];
+    if (!entry.language)
+      return KIRINO_INVALID_DATA;
+    if (std::any_of(languages.begin(), languages.end(),
+                    [&](auto &e) { return e.first == entry.language; }))
+      return KIRINO_INVALID_DATA;
+    FontList list;
+    if (!copy(entry.fonts, list))
+      return KIRINO_INVALID_DATA;
+    languages.emplace_back(entry.language, std::move(list));
+  }
+  Renderer next(context);
+  if (!next.Initialize(plane == KIRINO_CAPTION_PLANE_SUPERIMPOSE ? CaptionType::kSuperimpose
+                                                                 : CaptionType::kCaption))
+    return KIRINO_UNSUPPORTED;
+  renderer = std::move(next);
+  common_fonts = std::move(common);
+  language_fonts = std::move(languages);
+  applied_fonts.clear();
+  config.fonts = {};
+  context.SetLogcatCallback([this](LogLevel, const char *message) {
+    if (std::strstr(message, "family unavailable"))
+      ++missing_families;
+    if (std::strstr(message, "doesn't contain U+"))
+      ++missing_glyphs;
+  });
+  return KIRINO_OK;
+}
 
 KirinoStatus KirinoCaptionRenderer::render(const KirinoCaptionSnapshot &snapshot,
                                            const KirinoCaptionRenderRequest &request,
@@ -13,6 +63,20 @@ KirinoStatus KirinoCaptionRenderer::render(const KirinoCaptionSnapshot &snapshot
   if (w > config.max_width || h > config.max_height ||
       uint64_t(w) * uint64_t(h) > config.max_pixels)
     return KIRINO_LIMIT;
+  int vx = 0, vy = 0, vw = w, vh = h;
+  if (request.video_width || request.video_height || request.video_x || request.video_y) {
+    vx = request.video_x;
+    vy = request.video_y;
+    vw = request.video_width;
+    vh = request.video_height;
+    if (vw <= 0 || vh <= 0 || int64_t(vx) + vw > INT32_MAX || int64_t(vy) + vh > INT32_MAX ||
+        int64_t(w) - vx - vw < INT32_MIN || int64_t(h) - vy - vh < INT32_MIN)
+      return KIRINO_INVALID_DATA;
+    if (vw > config.max_width || vh > config.max_height ||
+        uint64_t(vw) * uint64_t(vh) > config.max_pixels ||
+        std::abs(int64_t(vx)) > config.max_width || std::abs(int64_t(vy)) > config.max_height)
+      return KIRINO_LIMIT;
+  }
   const auto &s = snapshot.view;
   auto budget = snapshot.reservation->budget;
   out.reservation = std::make_unique<kirino::caption::Charge>(budget, sizeof(out), 0, 0, 1);
@@ -32,8 +96,10 @@ KirinoStatus KirinoCaptionRenderer::render(const KirinoCaptionSnapshot &snapshot
                                                                          : CaptionType::kCaption))
       return KIRINO_UNSUPPORTED;
     plane = s.plane;
+    applied_fonts.clear();
   }
   renderer.Flush();
+  missing_families = missing_glyphs = 0;
   if (s.state != KIRINO_CAPTION_AVAILABLE || !snapshot.document)
     return KIRINO_OK;
   const auto &caption = *snapshot.document->caption;
@@ -43,8 +109,8 @@ KirinoStatus KirinoCaptionRenderer::render(const KirinoCaptionSnapshot &snapshot
   for (const auto &r : caption.regions) {
     if (r.width < 0 || r.height < 0)
       return KIRINO_INVALID_DATA;
-    auto rw = uint64_t(std::ceil(double(r.width) * w / caption.plane_width)) + 32;
-    auto rh = uint64_t(std::ceil(double(r.height) * h / caption.plane_height)) + 32;
+    auto rw = uint64_t(std::ceil(double(r.width) * vw / caption.plane_width)) + 32;
+    auto rh = uint64_t(std::ceil(double(r.height) * vh / caption.plane_height)) + 32;
     auto bytes = rw * rh * 4;
     if (bytes > image_limit || estimate > image_limit - bytes)
       return KIRINO_LIMIT;
@@ -62,9 +128,25 @@ KirinoStatus KirinoCaptionRenderer::render(const KirinoCaptionSnapshot &snapshot
     ~Flush() { renderer.Flush(); }
   } cleanup{renderer};
 
-  if (!renderer.SetFrameSize(w, h) || !renderer.AppendCaption(caption))
+  auto fonts = std::find_if(language_fonts.begin(), language_fonts.end(),
+                            [&](auto &e) { return e.first == s.language; });
+  const auto &families =
+      fonts != language_fonts.end() && !fonts->second.empty() ? fonts->second : common_fonts;
+  if (families != applied_fonts) {
+    renderer = Renderer(context);
+    if (!renderer.Initialize(plane == KIRINO_CAPTION_PLANE_SUPERIMPOSE ? CaptionType::kSuperimpose
+                                                                       : CaptionType::kCaption))
+      return KIRINO_UNSUPPORTED;
+    if (!families.empty() && !renderer.SetDefaultFontFamily(families, true))
+      return KIRINO_INVALID_DATA;
+    applied_fonts = families;
+  }
+  if (!renderer.SetFrameSize(w, h) || !renderer.SetMargins(vy, h - vy - vh, vx, w - vx - vw) ||
+      !renderer.AppendCaption(caption))
     return KIRINO_INVALID_DATA;
   auto status = renderer.Render(caption.pts, out.result);
+  out.view.missing_font_families = missing_families;
+  out.view.missing_font_glyphs = missing_glyphs;
   if (status == RenderStatus::kError)
     return KIRINO_INVALID_DATA;
   if (status == RenderStatus::kNoImage)
@@ -80,8 +162,8 @@ KirinoStatus KirinoCaptionRenderer::render(const KirinoCaptionSnapshot &snapshot
     if (i.bitmap.size() > estimate || bytes > estimate - i.bitmap.size())
       return KIRINO_LIMIT;
     bytes += i.bitmap.size();
-    out.regions.push_back(
-        {i.dst_x, i.dst_y, i.width, i.height, size_t(i.stride), i.bitmap.size(), i.bitmap.data()});
+    out.regions.push_back({i.dst_x + vx, i.dst_y + vy, i.width, i.height, size_t(i.stride),
+                           i.bitmap.size(), i.bitmap.data()});
   }
   out.view.regions = out.regions.data();
   out.view.region_count = out.regions.size();

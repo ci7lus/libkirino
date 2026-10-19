@@ -93,8 +93,26 @@ typedef struct {
 } KirinoCaptionSnapshotView;
 
 typedef struct {
+  const char *const *families;
+  size_t family_count;
+} KirinoCaptionFontList;
+
+typedef struct {
+  uint32_t language;
+  KirinoCaptionFontList fonts;
+} KirinoCaptionLanguageFonts;
+
+typedef struct {
+  KirinoCaptionFontList common;
+  const KirinoCaptionLanguageFonts *languages;
+  size_t language_count;
+} KirinoCaptionFonts;
+
+typedef struct {
   int32_t max_width, max_height;
   size_t max_pixels, max_image_bytes, max_regions;
+  KirinoCaptionFonts fonts; /* Copied; at most eight languages, 16 families/list,
+               255 UTF-8 bytes/family. Empty restores defaults. */
 } KirinoCaptionRenderConfig;
 
 typedef struct {
@@ -115,6 +133,7 @@ typedef struct {
   KirinoTime start, end; /* end.valid=false for an indefinite interval */
   int32_t width, height;
   uint32_t language; /* ISO 639-2, packed as three bytes; zero unknown */
+  size_t missing_font_families, missing_font_glyphs;
   const KirinoCaptionRegionView *regions;
   size_t region_count;
 } KirinoCaptionImageView;
@@ -141,6 +160,7 @@ KirinoStatus kirino_caption_renderer_create(const KirinoCaptionRenderConfig *,
 /* Serialize each renderer independently. Rendering never advances a producer.
  */
 void kirino_caption_renderer_destroy(KirinoCaptionRenderer *);
+KirinoStatus kirino_caption_renderer_set_fonts(KirinoCaptionRenderer *, const KirinoCaptionFonts *);
 KirinoStatus kirino_caption_snapshot_render(KirinoCaptionRenderer *, const KirinoCaptionSnapshot *,
                                             const KirinoCaptionRenderRequest *,
                                             KirinoCaptionImage **);

@@ -7,6 +7,7 @@ import SwiftUI
   var session: PlaybackSession?
   var input = ""
   var status = "idle"
+  var captionGeometryError: String?
   var muted = false
   var captions = true
   var rate = 1.0
@@ -114,10 +115,15 @@ struct PlayerView: View {
         .textFieldStyle(.roundedBorder)
       Toggle("HTTP live", isOn: $model.live)
       if let session = model.session {
-        VideoSurface(session: session).aspectRatio(16 / 9, contentMode: .fit).background(
+        VideoSurface(
+          session: session,
+          video: model.catalog?.tracks.first { $0.kind == .video }?.video,
+          onGeometryFailure: { model.captionGeometryError = $0 }
+        ).aspectRatio(16 / 9, contentMode: .fit).background(
           .black)
       }
       Text(model.status)
+      if let error = model.captionGeometryError { Text(error).font(.caption) }
       Text(model.inputSummary).font(.caption)
       Text(model.selectionSummary).font(.caption)
       Text(model.receivedSummary).font(.caption)
@@ -153,14 +159,54 @@ struct PlayerView: View {
   }
 }
 
+@MainActor private func requestCaptionGeometry(
+  session: PlaybackSession, bounds: CGRect, scale: CGFloat,
+  video: TrackVideoMetadata?, failure: @escaping @MainActor (String?) -> Void
+) -> Task<Void, Never>? {
+  guard bounds.width > 0, bounds.height > 0 else { return nil }
+  do {
+    let size =
+      video?.width.flatMap { width in
+        video?.height.map { CGSize(width: Int(width), height: Int($0)) }
+      } ?? bounds.size
+    let target = try CaptionGeometry.forDisplay(
+      pointSize: bounds.size, backingScale: scale, videoSize: size,
+      sarNumerator: video?.sarNumerator ?? 1, sarDenominator: video?.sarDenominator ?? 1)
+    return Task {
+      do {
+        try await session.setCaptionTarget(target, for: .normal)
+        if !Task.isCancelled { failure(nil) }
+      } catch { if !Task.isCancelled { failure(String(describing: error)) } }
+    }
+  } catch {
+    failure(String(describing: error))
+    return nil
+  }
+}
+
 #if os(macOS)
   private struct VideoSurface: NSViewRepresentable {
     let session: PlaybackSession
-    func makeNSView(context: Context) -> Surface { Surface(session: session) }
-    func updateNSView(_ view: Surface, context: Context) {}
+    let video: TrackVideoMetadata?
+    let onGeometryFailure: @MainActor (String?) -> Void
+    func makeNSView(context: Context) -> Surface {
+      Surface(session: session, video: video, onGeometryFailure: onGeometryFailure)
+    }
+    func updateNSView(_ view: Surface, context: Context) {
+      view.video = video
+      view.needsLayout = true
+    }
     final class Surface: NSView {
       let session: PlaybackSession
-      init(session: PlaybackSession) {
+      var video: TrackVideoMetadata?
+      let onGeometryFailure: @MainActor (String?) -> Void
+      private var targetTask: Task<Void, Never>?
+      init(
+        session: PlaybackSession, video: TrackVideoMetadata?,
+        onGeometryFailure: @escaping @MainActor (String?) -> Void
+      ) {
+        self.video = video
+        self.onGeometryFailure = onGeometryFailure
         self.session = session
         super.init(frame: .zero)
         wantsLayer = true
@@ -168,21 +214,44 @@ struct PlayerView: View {
         layer?.addSublayer(session.captionOverlay.layer)
       }
       required init?(coder: NSCoder) { nil }
+      override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsLayout = true
+      }
       override func layout() {
         super.layout()
         session.displayLayer?.frame = bounds
         session.captionOverlay.layout(in: bounds)
+        targetTask?.cancel()
+        targetTask = requestCaptionGeometry(
+          session: session, bounds: bounds, scale: window?.backingScaleFactor ?? 1,
+          video: video, failure: onGeometryFailure)
       }
     }
   }
 #else
   private struct VideoSurface: UIViewRepresentable {
     let session: PlaybackSession
-    func makeUIView(context: Context) -> Surface { Surface(session: session) }
-    func updateUIView(_ view: Surface, context: Context) {}
+    let video: TrackVideoMetadata?
+    let onGeometryFailure: @MainActor (String?) -> Void
+    func makeUIView(context: Context) -> Surface {
+      Surface(session: session, video: video, onGeometryFailure: onGeometryFailure)
+    }
+    func updateUIView(_ view: Surface, context: Context) {
+      view.video = video
+      view.setNeedsLayout()
+    }
     final class Surface: UIView {
       let session: PlaybackSession
-      init(session: PlaybackSession) {
+      var video: TrackVideoMetadata?
+      let onGeometryFailure: @MainActor (String?) -> Void
+      private var targetTask: Task<Void, Never>?
+      init(
+        session: PlaybackSession, video: TrackVideoMetadata?,
+        onGeometryFailure: @escaping @MainActor (String?) -> Void
+      ) {
+        self.video = video
+        self.onGeometryFailure = onGeometryFailure
         self.session = session
         super.init(frame: .zero)
         if let display = session.displayLayer { layer.addSublayer(display) }
@@ -193,6 +262,11 @@ struct PlayerView: View {
         super.layoutSubviews()
         session.displayLayer?.frame = bounds
         session.captionOverlay.layout(in: bounds)
+        targetTask?.cancel()
+        targetTask = requestCaptionGeometry(
+          session: session, bounds: bounds,
+          scale: window?.screen.scale ?? traitCollection.displayScale, video: video,
+          failure: onGeometryFailure)
       }
     }
   }

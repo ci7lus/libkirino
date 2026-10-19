@@ -546,6 +546,17 @@ public actor PlaybackSession {
   private var hasEffectiveOutput: Bool {
     hasVideoOutput || (audioAccepted && audioSelectionSnapshot.availability == .available)
   }
+  public func setCaptionTarget(_ target: CaptionTarget, for outputID: CaptionOutputID = .normal)
+    async throws
+  {
+    guard !Task.isCancelled else { return }
+    let changed = try await captionCoordinator.setTarget(target, output: outputID)
+    guard changed, outputID == .normal else { return }
+    captionRevision &+= 1
+    captionPresentation.revise(captionScope)
+    await videoSurface?.setGeometry(mode: target.mode)
+    requestCaptions(at: await output.currentTime)
+  }
   public func setCaptionSettings(_ value: CaptionSettings, for plane: CaptionPlane) async throws {
     guard value.isValid else { throw PlaybackFailure.invalidValue }
     captionSettings[plane] = value

@@ -115,7 +115,7 @@ extension CaptionSelectionTests {
 
 }
 
-private actor CaptionRasterGate {
+actor CaptionRasterGate {
   var count = 0
   var peak = 0
   private var waiting: [CheckedContinuation<Void, Never>] = []
@@ -130,7 +130,7 @@ private actor CaptionRasterGate {
     for waiter in all { waiter.resume() }
   }
 }
-private actor CaptionResultRecorder {
+actor CaptionResultRecorder {
   var results: [CaptionRenderResult] = []
   func append(_ result: CaptionRenderResult) { results.append(result) }
 }

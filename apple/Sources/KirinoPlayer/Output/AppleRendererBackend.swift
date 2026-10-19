@@ -68,6 +68,13 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
   nonisolated let renderer: VideoRendererHandle
   private var heldSurface: UInt32?
   init() { renderer = VideoRendererHandle(presentationLayer.sampleBufferRenderer) }
+  func setGeometry(mode: CaptionFit) {
+    let gravity: AVLayerVideoGravity = mode == .fill ? .resizeAspectFill : .resizeAspect
+    if presentationLayer.videoGravity != gravity { presentationLayer.videoGravity = gravity }
+    if presentationLayer.cover.videoGravity != gravity {
+      presentationLayer.cover.videoGravity = gravity
+    }
+  }
   func hold(_ frame: FrozenCoverFrame) {
     let cover = presentationLayer.cover
     cover.frame = layer.bounds

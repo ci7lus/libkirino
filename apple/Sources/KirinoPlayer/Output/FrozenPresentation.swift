@@ -73,7 +73,9 @@ public struct AppliedCaptionSnapshot: Sendable {
       image: CaptionImage(
         combining: [CaptionPlane.caption, .superimpose].compactMap { plane in
           results.first { $0.key.plane == plane }?.image
-        }), position: position,
+        },
+        canvas: results.max { $0.key.scope.revision < $1.key.scope.revision }?.image?.size),
+      position: position,
       output: output, identity: identity,
       caption: AppliedCaptionPlane(result: results.first { $0.key.plane == .caption }),
       superimpose: AppliedCaptionPlane(result: results.first { $0.key.plane == .superimpose })

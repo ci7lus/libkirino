@@ -318,12 +318,23 @@ public final class CaptionImage: @unchecked Sendable {
   public let end: PlaybackTime
   public let size: CGSize
   public let regions: [Region]
-  init?(combining images: [CaptionImage]) {
+  init?(combining images: [CaptionImage], canvas: CGSize? = nil) {
     guard let first = images.first else { return nil }
     start = first.start
     end = first.end
-    size = first.size
-    regions = images.flatMap(\.regions)
+    let canvasSize = canvas ?? first.size
+    size = canvasSize
+    regions = images.flatMap { image in
+      image.regions.map { region in
+        Region(
+          rect: CGRect(
+            x: region.rect.minX * canvasSize.width / image.size.width,
+            y: region.rect.minY * canvasSize.height / image.size.height,
+            width: region.rect.width * canvasSize.width / image.size.width,
+            height: region.rect.height * canvasSize.height / image.size.height),
+          image: region.image)
+      }
+    }
   }
   init(adopting native: OpaquePointer) {
     defer { kirino_caption_image_release(native) }

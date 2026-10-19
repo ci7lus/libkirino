@@ -42,6 +42,8 @@ actor CaptionCoordinator {
     var render: UInt64 = 0
     var font: UInt64 = 0
   }
+  private var targets: [CaptionOutputID: CaptionTarget] = [:]
+  private var targetRevisions: [CaptionOutputID: UInt64] = [:]
   private var configurations: [CaptionPlane: Configuration] = [:]
   private var pending: [Slot: Request] = [:]
   private var running: Set<Slot> = []
@@ -84,6 +86,19 @@ actor CaptionCoordinator {
     }
     return (config.selection, config.render, config.font)
   }
+  @discardableResult
+  func setTarget(_ target: CaptionTarget, output: CaptionOutputID) throws -> Bool {
+    guard target.isValid else { throw PlaybackFailure.invalidValue }
+    guard targets[output] != target else { return false }
+    targets[output] = target
+    targetRevisions[output, default: 0] &+= 1
+    for plane in [CaptionPlane.caption, .superimpose] {
+      let slot = Slot(output: output, plane: plane)
+      desired[slot] = nil
+      pending[slot] = nil
+    }
+    return true
+  }
   func invalidate() {
     desired.removeAll()
     pending.removeAll()
@@ -108,16 +123,16 @@ actor CaptionCoordinator {
       let key = CaptionRequestKey(
         source: catalog.sourceID, observation: catalog.observation,
         scope: scope, epoch: time.epoch, component: component, plane: plane, output: output,
-        selectionRevision: config.selection, renderRevision: config.render,
+        selectionRevision: config.selection,
+        renderRevision: config.render &+ (targetRevisions[output] ?? 0),
         fontRevision: config.font, documentSerial: document?.serial ?? 0,
         visible: config.settings.visible)
       let slot = Slot(output: output, plane: plane)
       desired[slot] = key
       if let document, document.state == .available, config.settings.visible, failure == nil {
-        var raster = KirinoCaptionRenderRequest()
-        raster.width = 960
-        raster.height = 540
-        raster.render_revision = config.render
+        var raster = (targets[output] ?? CaptionTarget(pixelWidth: 960, pixelHeight: 540))
+          .request
+        raster.render_revision = key.renderRevision
         raster.font_revision = config.font
         pending[slot] = Request(
           key: key, document: document, time: time, fonts: config.settings.fonts,

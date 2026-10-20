@@ -31,7 +31,7 @@ final class NativeClockTests: XCTestCase, @unchecked Sendable {
           var ended = false
           for _ in 0..<10000 {
             var media: OpaquePointer?
-            let status = kirino_apple_worker_next(worker, &media)
+            let status = receiveNextNativeMedia(worker, &media)
             if let media { held.append(media) }
             if status == KIRINO_END {
               ended = true

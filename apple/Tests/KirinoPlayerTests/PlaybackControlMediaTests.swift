@@ -66,7 +66,7 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
       case .failed(let failure, _): XCTFail("native worker failed \(failure)")
       default: break
       }
-      worker.events.acknowledge()
+      worker.events.acknowledgeUnstaged(event)
       observed += 1
       if result.count >= count || observed >= 10000 { break }
     }
@@ -174,7 +174,7 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
         let rendered = try await captions.render(at: time)
         if !rendered.regions.isEmpty { image = rendered }
       }
-      worker.events.acknowledge()
+      worker.events.acknowledgeUnstaged(event)
       events += 1
       if case .ended = event { break }
       if image != nil || events >= 10000 { break }

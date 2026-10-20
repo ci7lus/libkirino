@@ -4,6 +4,8 @@ struct PlaybackLimits: Sendable {
   let maxCaptionGPUBytes = 128 * 1024 * 1024
   let maxMediaBytes: Int
   let maxPendingMedia = 32
+  var pendingBytesPerKind: Int { maxPendingBytes / 2 }
+  func pendingCount(_ kind: PlaybackTrack.Kind) -> Int { kind == .audio ? 127 : 31 }
   let maxPendingBytes: Int
   let inputBufferBytes = 64 * 1024
   let maxPrepareBytes: UInt64 = 16 * 1024 * 1024

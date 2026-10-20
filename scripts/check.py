@@ -49,7 +49,7 @@ def native(args, report):
         package = ROOT / 'apple/Package.swift'
         if not package.exists():
             raise RuntimeError('UNPERFORMED: Apple package does not exist')
-        if args.case in {'FrameBridgeTests', 'PlaybackCoordinatorTests', 'RecoveryTests', 'PlaybackControlsTests', 'FrozenPresentationTests', 'LivePauseTests', 'NativeClockTests', 'InformationTests'}:
+        if args.case in {'FrameBridgeTests', 'AudioDeliveryTests', 'PlaybackCoordinatorTests', 'RecoveryTests', 'PlaybackControlsTests', 'FrozenPresentationTests', 'LivePauseTests', 'NativeClockTests', 'InformationTests'}:
             logged([sys.executable, ROOT / 'tests/probes/generate_apple_fixtures.py'], report / 'fixtures.log')
         if args.case in {'PlaybackAcceptanceTests', 'LivePauseTests', 'AnalysisRunnerTests'}:
             logged([sys.executable, ROOT / 'tests/integration/generate_cases.py'], report / 'fixtures.log')
@@ -93,7 +93,7 @@ def validate_playback_report(data, duration):
     bounds = (data.get('stalePresentationSamples', -1) == 0
               and data.get('limitsReached', -1) == 0
               and 0 <= data.get('peakPendingBytes', -1) <= 64 * 1024 * 1024
-              and 0 <= data.get('peakRetainedOutputBytes', -1) <= 64 * 1024 * 1024)
+              and 0 <= data.get('peakRetainedOutputBytes', -1) <= 128 * 1024 * 1024)
     if not completed or not work or not bounds or data.get('histogram', {}).get('samples', 0) < 100:
         raise RuntimeError('UNPERFORMED or failed playback: duration, timing, work, identity or bounds')
     return 1

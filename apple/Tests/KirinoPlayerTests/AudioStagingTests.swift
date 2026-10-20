@@ -152,6 +152,106 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
+  private func progress(_ generation: UInt64, bytes: UInt64 = 0, audioDrained: Bool = false)
+    -> WorkerEvent
+  {
+    .progress(
+      WorkerProgress(
+        epoch: 0, audioDrained: audioDrained, videoDrained: false,
+        inputBytes: bytes, audioRevision: 0, videoRevision: 0,
+        videoOverflows: 0), generation: generation)
+  }
+  @OutputActor func testTemporaryMissingAudioRejoinsWithoutSelection() async throws {
+    let limits = PlaybackLimits(maxRecoveryBytes: 1024)
+    let (session, backend, generation) = try await setup(limits: limits)
+    _ = await session.receive(progress(generation))
+    _ = await session.receive(.media(try media(.video, at: 1), generation: generation))
+    _ = await session.receive(.media(try media(.audio, at: 1), generation: generation))
+    try await session.play()
+    backend.currentTime = CMTime(value: 12, timescale: 10)
+    _ = await session.pump()
+    inputAssertEqual(await session.state, .buffering)
+    _ = await session.receive(progress(generation, bytes: 2048))
+    _ = await session.receive(.media(try media(.video, at: 3), generation: generation))
+    inputAssertEqual(await session.state, .playing)
+    XCTAssertEqual(backend.rate, 1)
+    _ = await session.receive(.media(try media(.audio, at: 0), generation: generation))
+    _ = await session.receive(.media(try media(.audio, at: 4), generation: generation))
+    XCTAssertEqual(
+      backend.audioPTS, [CMTime(value: 1, timescale: 1), CMTime(value: 4, timescale: 1)])
+    inputAssertEqual(await session.audioSelectionSnapshot.requestedRevision, 0)
+    backend.currentTime = CMTime(value: 42, timescale: 10)
+    _ = await session.pump()
+    inputAssertEqual(await session.state, .buffering)
+    await session.stop()
+  }
+  @OutputActor func testAudioEOFReleasesBarrierWithVideoPending() async throws {
+    let (session, backend, generation) = try await setup()
+    _ = await session.receive(.media(try media(.video, at: 5), generation: generation))
+    try await session.play()
+    XCTAssertEqual(backend.rate, 0)
+    XCTAssertTrue(backend.videoPTS.isEmpty)
+    _ = await session.receive(progress(generation, audioDrained: true))
+    XCTAssertEqual(backend.videoPTS, [CMTime(value: 5, timescale: 1)])
+    XCTAssertEqual(backend.rate, 1)
+    await session.stop()
+  }
+  @OutputActor func testAudioEOFCannotRunPastBackpressuredTailPCM() async throws {
+    let (session, backend, generation) = try await setup()
+    _ = await session.receive(.media(try media(.audio, at: 1), generation: generation))
+    _ = await session.receive(.media(try media(.video, at: 5), generation: generation))
+    try await session.play()
+    backend.currentTime = CMTime(value: 12, timescale: 10)
+    backend.audioResult = .backpressure
+    _ = await session.receive(.media(try media(.audio, at: 2), generation: generation))
+    _ = await session.receive(progress(generation, audioDrained: true))
+    inputAssertEqual(await session.state, .buffering)
+    XCTAssertEqual(backend.rate, 0)
+    _ = await session.receive(.ended(generation: generation))
+    inputAssertEqual(await session.state, .buffering)
+    XCTAssertEqual(backend.rate, 0)
+    backend.audioResult = .accepted
+    _ = await session.pump()
+    await waitUntil { backend.audioPTS.count == 2 }
+    XCTAssertEqual(
+      backend.audioPTS, [CMTime(value: 1, timescale: 1), CMTime(value: 2, timescale: 1)])
+    XCTAssertEqual(backend.rate, 1)
+    await session.stop()
+  }
+
+  @OutputActor func testActiveUnderflowDeadlineExcludesPauseAndRendererWait() async throws {
+    let limits = PlaybackLimits(maxRecoveryMilliseconds: 30)
+    let (session, backend, generation) = try await setup(limits: limits)
+    _ = await session.receive(.media(try media(.video, at: 1), generation: generation))
+    _ = await session.receive(.media(try media(.audio, at: 1), generation: generation))
+    try await session.play()
+    backend.currentTime = CMTime(value: 12, timescale: 10)
+    _ = await session.pump()
+    await session.pause()
+    try await Task.sleep(for: .milliseconds(50))
+    try await session.play()
+    _ = await session.receive(.media(try media(.video, at: 3), generation: generation))
+    inputAssertEqual(await session.state, .buffering)
+    XCTAssertEqual(backend.rate, 0)
+    backend.audioResult = .backpressure
+    _ = await session.receive(.media(try media(.audio, at: 4), generation: generation))
+    try await Task.sleep(for: .milliseconds(50))
+    _ = await session.pump()
+    XCTAssertEqual(backend.rate, 0)
+    backend.audioResult = .accepted
+    _ = await session.pump()
+    XCTAssertEqual(backend.rate, 1)
+    backend.currentTime = CMTime(value: 42, timescale: 10)
+    _ = await session.pump()
+    try await Task.sleep(for: .milliseconds(50))
+    _ = await session.receive(.media(try media(.video, at: 6), generation: generation))
+    _ = await session.pump()
+    await waitUntil { await session.state == .playing }
+    inputAssertEqual(await session.state, .playing)
+    XCTAssertEqual(backend.rate, 1)
+    await session.stop()
+  }
+
   @OutputActor func testStartupEnqueuesAudioBeforePositiveClockAndUsesEarliestPTS() async throws {
     let (session, backend, generation) = try await setup()
     inputAssertTrue(

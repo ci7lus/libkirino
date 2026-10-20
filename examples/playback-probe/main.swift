@@ -414,7 +414,7 @@ func residentBytes() -> UInt64? {
             userInfo: [NSLocalizedDescriptionKey: "playback failed"])
         }
         if observation.limitsReached > 0 || observation.peakPendingBytes > 64 * 1024 * 1024
-          || observation.peakRetainedOutputBytes > 64 * 1024 * 1024
+          || observation.peakRetainedOutputBytes > 128 * 1024 * 1024
         {
           throw NSError(
             domain: "PlaybackProbe", code: 1,

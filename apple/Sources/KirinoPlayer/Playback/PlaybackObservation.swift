@@ -26,6 +26,21 @@ public struct PlaybackObservation: Sendable, Codable {
   public let displayedSourceID: PlaybackSourceID?
   public let pendingMediaBytes: Int
   public let retainedAudioBytes: Int
+  public let nativeProducedAudioBuffers: UInt64
+  public let nativeProducedVideoFrames: UInt64
+  public let nativeDiscardedVideoOffers: UInt64
+  public let nativeInvalidData: UInt64
+  public let nativeVideoOverflows: UInt64
+  public let nativeVideoRecoveryLimits: UInt64
+  public let droppedVideoFrames: Int
+  public let expiredAudioBuffers: Int
+  public let temporaryAudioMissingEpisodes: Int
+  public let peakAudioStagingBytes: Int
+  public let peakVideoStagingBytes: Int
+  public let peakNativeAudioPacketBytes: Int
+  public let peakNativeVideoPacketBytes: Int
+  public let peakNativeAudioPacketCount: Int
+  public let peakNativeVideoPacketCount: Int
 }
 
 struct DisplayedVideo: Sendable {

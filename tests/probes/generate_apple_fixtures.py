@@ -156,6 +156,31 @@ def add_clock_recovery(source, destination):
     destination.write_bytes(result)
 
 
+def delay_initial_pmt(source, destination):
+    packets = [source.read_bytes()[n:n + 188] for n in range(0, source.stat().st_size, 188)]
+    result = bytearray()
+    pmt = None
+    audio_starts = 0
+    inserted = False
+    for packet in packets:
+        pid = ((packet[1] & 31) << 8) | packet[2]
+        if pid == 0x1000 and not inserted:
+            if pmt is None:
+                pmt = packet
+            continue
+        if pid == 0x101 and packet[1] & 0x40:
+            audio_starts += 1
+            if audio_starts == 2:
+                if pmt is None:
+                    raise RuntimeError('initial PMT not found')
+                result.extend(pmt)
+                inserted = True
+        result.extend(packet)
+    if not inserted:
+        raise RuntimeError('two AAC PES packets required')
+    destination.write_bytes(result)
+
+
 def generate():
     tool = shutil.which('ffmpeg')
     if not tool:
@@ -183,6 +208,11 @@ def generate():
                         '-ac', str(channels), '-f', 'mpegts', str(destination)],
                        check=True, stdout=subprocess.DEVNULL, timeout=20)
     commands = {
+        'audio-delivery-interlaced': ['-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=60000/1001',
+                                      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+                                      '-t', '2', '-vf', 'tinterlace=mode=interleave_top',
+                                      '-c:v', 'mpeg2video', '-flags', '+ilme+ildct', '-field_order', 'tt',
+                                      '-c:a', 'aac', '-ar', '48000', '-ac', '2'],
         'audio-delivery': ['-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=25',
                            '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
                            '-t', '2', '-c:v', 'libx264', '-bf', '0', '-pix_fmt', 'yuv420p',
@@ -206,6 +236,7 @@ def generate():
         subprocess.run([str(x) for x in [tool, '-v', 'error', '-nostdin', '-y',
                          *arguments, '-f', 'mpegts', output / f'{name}.ts']], check=True,
                        stdout=subprocess.DEVNULL, timeout=20)
+    delay_initial_pmt(output / 'audio-delivery.ts', output / 'audio-delayed-pmt.ts')
     group_two = output / 'group2-base.ts'
     if not group_two.is_file():
         subprocess.run([tool, '-v', 'error', '-nostdin', '-y', '-f', 'lavfi', '-i',

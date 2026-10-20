@@ -193,7 +193,7 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     defer { selectionDrain.cancel() }
     for await event in worker.events {
       switch event {
-      case .capabilities, .audioSelection, .videoSelection: break
+      case .progress, .capabilities, .audioSelection, .videoSelection: break
       case .catalog(let catalog, _):
         result.tsCatalogPIDs.append(
           catalog.tracks.compactMap { $0.ts.map { Int32($0.pid) } })
@@ -269,7 +269,7 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       case .failed(let failure, _): result.failure = String(describing: failure)
       case .ended: result.ended = true
       }
-      worker.events.acknowledge()
+      worker.events.acknowledgeUnstaged(event)
       if result.ended || result.failure != nil || result.frames.count >= 4096 { break }
     }
     worker.cancel()

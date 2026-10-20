@@ -149,13 +149,16 @@ final class OwnedMedia: @unchecked Sendable {
   let audioCopyFailure: PlaybackFailure?
   let audioRevision: UInt64
   let videoRevision: UInt64
+  private let staging: MediaReservation?
+  func releaseStaging() { staging?.release() }
   init(
     sample: CMSampleBuffer, kind: PlaybackTrack.Kind, trackID: PlaybackTrackID,
     nativeEpoch: UInt64,
     formatID: UInt64, bytes: Int, audioRevision: UInt64 = 0, videoRevision: UInt64 = 0,
-    clockProof: NativeClockProof? = nil
+    clockProof: NativeClockProof? = nil, staging: MediaReservation? = nil
   ) {
     self.sample = sample
+    self.staging = staging
     self.clockProof = clockProof
     self.kind = kind
     self.trackID = trackID
@@ -182,7 +185,34 @@ final class OwnedMedia: @unchecked Sendable {
   }
 }
 
+struct WorkerMetrics: Sendable, Equatable {
+  let producedAudioBuffers, producedVideoFrames, discardedVideoOffers: UInt64
+  let invalidData, videoRecoveryLimits: UInt64
+  let peakAudioPacketBytes, peakVideoPacketBytes: Int
+  let peakAudioPacketCount, peakVideoPacketCount: Int
+  init(_ native: KirinoAppleStepView = KirinoAppleStepView()) {
+    producedAudioBuffers = native.produced_audio_buffers
+    producedVideoFrames = native.produced_video_frames
+    discardedVideoOffers = native.discarded_video_offers
+    invalidData = native.invalid_data
+    videoRecoveryLimits = native.video_recovery_limits
+    peakAudioPacketBytes = native.peak_audio_packet_bytes
+    peakVideoPacketBytes = native.peak_video_packet_bytes
+    peakAudioPacketCount = native.peak_audio_packet_count
+    peakVideoPacketCount = native.peak_video_packet_count
+  }
+}
+struct WorkerProgress: Sendable {
+  let epoch: UInt64
+  let audioDrained, videoDrained: Bool
+  let inputBytes: UInt64
+  let audioRevision, videoRevision: UInt64
+  let videoOverflows: UInt64
+  var metrics = WorkerMetrics()
+  var epochStart = PlaybackTime.invalid
+}
 enum WorkerEvent: Sendable {
+  case progress(WorkerProgress, generation: UInt64)
   case audioSelection(TrackSelectionResult, generation: UInt64)
   case videoSelection(TrackSelectionResult, generation: UInt64)
   case captions(CaptionTimeline?, generation: UInt64)
@@ -194,7 +224,8 @@ enum WorkerEvent: Sendable {
   case ended(generation: UInt64, audioRevision: UInt64? = nil, videoRevision: UInt64? = nil)
   var generation: UInt64 {
     switch self {
-    case .videoSelection(_, let generation), .audioSelection(_, let generation),
+    case .progress(_, let generation), .videoSelection(_, let generation),
+      .audioSelection(_, let generation),
       .captions(_, let generation),
       .catalog(_, let generation),
       .capabilities(_, let generation), .media(_, let generation),

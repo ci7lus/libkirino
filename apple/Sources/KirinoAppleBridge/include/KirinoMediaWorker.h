@@ -22,6 +22,7 @@ typedef struct {
   KirinoTime seek;
   uint32_t seek_preroll_milliseconds;
   size_t max_kd_frames, max_kd_bytes;
+  size_t max_video_packet_bytes, max_audio_packet_bytes, max_packet_count;
   KirinoCaptionBudget *caption_budget; /* Borrowed at open; worker retains. */
 } KirinoAppleWorkerConfig;
 
@@ -34,14 +35,14 @@ typedef struct {
 } KirinoAppleMediaView;
 
 /* All calls on one dedicated worker. Cancellation uses the retained source.
- * next transfers one owned media, or returns a distinct terminal/recovery code.
+ * step publishes stable converted offers; receive transfers only that offer.
  */
 KirinoStatus kirino_apple_worker_open(const KirinoSource *, const KirinoAppleWorkerConfig *,
                                       KirinoAppleWorker **);
 KirinoMediaCatalog *kirino_apple_worker_media_catalog(const KirinoAppleWorker *);
 uint64_t kirino_apple_worker_media_catalog_revision(const KirinoAppleWorker *);
 void kirino_apple_worker_time_info(const KirinoAppleWorker *, KirinoRecordingTimeInfo *);
-/* Same dedicated worker as next; these never start media decoding. */
+/* Same dedicated worker as step; these never start media decoding. */
 void kirino_apple_worker_input_info(const KirinoAppleWorker *, KirinoInputInfo *);
 KirinoStatus kirino_apple_worker_query_analysis(const KirinoAppleWorker *,
                                                 KirinoAcquisitionSummary *);
@@ -51,7 +52,39 @@ KirinoStatus kirino_apple_worker_analysis_snapshot(KirinoAppleWorker *, uint32_t
 KirinoStatus kirino_apple_worker_clock_snapshot(KirinoAppleWorker *, KirinoClockSnapshot **);
 size_t kirino_apple_worker_caption_count(const KirinoAppleWorker *);
 KirinoAppleCaptions *kirino_apple_worker_caption_at(const KirinoAppleWorker *, size_t);
-KirinoStatus kirino_apple_worker_next(KirinoAppleWorker *, KirinoAppleMedia **);
+
+typedef struct {
+  bool audio, video;
+  KirinoTime position;
+} KirinoAppleDemand;
+
+typedef struct {
+  bool available;
+  uint64_t sequence;
+  KirinoAppleMediaView media;
+  KirinoTime pts, duration;
+} KirinoAppleMediaOffer;
+
+typedef struct {
+  uint64_t epoch;
+  KirinoAppleMediaOffer audio, video;
+  bool audio_drained, video_drained;
+  uint64_t input_bytes, video_overflows;
+  uint64_t produced_audio_buffers, produced_video_frames, discarded_video_offers;
+  uint64_t invalid_data, video_recovery_limits;
+  KirinoTime epoch_start;
+  bool pending_video_input;
+  size_t kd_intervals;
+  size_t audio_packet_bytes, video_packet_bytes;
+  size_t peak_audio_packet_bytes, peak_video_packet_bytes;
+  size_t audio_packet_count, video_packet_count;
+  size_t peak_audio_packet_count, peak_video_packet_count;
+} KirinoAppleStepView;
+
+KirinoStatus kirino_apple_worker_step(KirinoAppleWorker *, const KirinoAppleDemand *,
+                                      KirinoAppleStepView *);
+KirinoStatus kirino_apple_worker_receive(KirinoAppleWorker *, KirinoMediaKind, uint64_t sequence,
+                                         KirinoAppleMedia **);
 
 typedef enum {
   KIRINO_SELECT_AUTOMATIC,

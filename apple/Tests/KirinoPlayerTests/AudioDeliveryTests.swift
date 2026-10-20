@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
 import Foundation
+import KirinoAppleBridge
 import XCTest
 
 @testable import KirinoPlayer
@@ -12,7 +13,7 @@ final class AudioDeliveryTests: XCTestCase, @unchecked Sendable {
       .appendingPathComponent(".local/fixtures/audio-delivery.ts")
   }
 
-  private func referenceMedia() async throws -> [OwnedMedia] {
+  private func referenceMedia(_ input: URL? = nil) async throws -> [OwnedMedia] {
     let worker = MediaWorker()
     let selections = worker.events.consumeSelectionResults()
     let finished = expectation(description: "reference worker decodes finite A/V fixture")
@@ -22,13 +23,13 @@ final class AudioDeliveryTests: XCTestCase, @unchecked Sendable {
         switch event {
         case .media(let media, _): samples.append(media)
         case .ended:
-          worker.events.acknowledge()
+          worker.events.acknowledgeUnstaged(event)
           finished.fulfill()
           return samples
         case .failed(let failure, _): XCTFail("reference worker failed \(failure)")
         default: break
         }
-        worker.events.acknowledge()
+        worker.events.acknowledgeUnstaged(event)
       }
       return samples
     }
@@ -38,13 +39,25 @@ final class AudioDeliveryTests: XCTestCase, @unchecked Sendable {
       consumer.cancel()
     }
     worker.start(
-      source: try PreparedSource(.file(fixture)), purpose: .prepare, serviceID: nil,
+      source: try PreparedSource(.file(input ?? fixture)), purpose: .prepare, serviceID: nil,
       generation: 1)
     await fulfillment(of: [finished], timeout: 3)
     worker.cancel()
     selections.cancel()
     await worker.join()
     return await consumer.value
+  }
+
+  func testInitialDelayedPMTPreservesValidAACPrefix() async throws {
+    let regular = try await referenceMedia().filter { $0.kind == .audio }
+    let delayed = try await referenceMedia(
+      fixture.deletingLastPathComponent().appendingPathComponent("audio-delayed-pmt.ts")
+    ).filter { $0.kind == .audio }
+    XCTAssertEqual(delayed.count, 95)
+    XCTAssertEqual(delayed.reduce(0) { $0 + CMSampleBufferGetNumSamples($1.sample) }, 97280)
+    XCTAssertEqual(
+      delayed.map { CMSampleBufferGetPresentationTimeStamp($0.sample) },
+      regular.map { CMSampleBufferGetPresentationTimeStamp($0.sample) })
   }
 
   @OutputActor func testNativeWorkerAudioProgressesPastFullVideoStaging() async throws {
@@ -80,7 +93,8 @@ final class AudioDeliveryTests: XCTestCase, @unchecked Sendable {
       "Later AAC must reach the renderer while video remains backpressured")
     XCTAssertEqual(audioFrames, expectedAudioFrames)
     XCTAssertTrue(backend.videoPTS.isEmpty)
-    XCTAssertEqual(Set(backend.audioPTS.map { CMTimeGetSeconds($0) }).count, backend.audioPTS.count)
+    XCTAssertEqual(
+      Set(backend.audioPTS.map { CMTimeGetSeconds($0) }).count, backend.audioPTS.count)
     let blocked = await session.observation()
     XCTAssertLessThanOrEqual(blocked.peakPendingBytes, limits.maxPendingBytes)
     XCTAssertLessThanOrEqual(blocked.peakRetainedOutputBytes, limits.maxRetainedOutputBytes)
@@ -90,13 +104,15 @@ final class AudioDeliveryTests: XCTestCase, @unchecked Sendable {
     _ = await session.pump()
     let drainDeadline = ContinuousClock.now + .seconds(2)
     while (backend.videoPTS.count < expectedVideoPTS.count
-      || backend.audioPTS.count < expectedAudioPTS.count) && ContinuousClock.now < drainDeadline
+      || backend.audioPTS.count < expectedAudioPTS.count)
+      && ContinuousClock.now < drainDeadline
     {
       try await Task.sleep(for: .milliseconds(5))
     }
     XCTAssertEqual(
       backend.videoPTS, expectedVideoPTS, "Blocked pictures must be preserved in order")
-    XCTAssertEqual(backend.audioPTS, expectedAudioPTS, "Every decoded PCM buffer must appear once")
+    XCTAssertEqual(
+      backend.audioPTS, expectedAudioPTS, "Every decoded PCM buffer must appear once")
     XCTAssertEqual(audioFrames, expectedAudioFrames)
     let drained = await session.observation()
     XCTAssertEqual(drained.limitsReached, 0)

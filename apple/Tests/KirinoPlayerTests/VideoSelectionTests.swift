@@ -104,7 +104,7 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
         case .failed(let failure, _): XCTFail("worker failed: \(failure)")
         default: break
         }
-        worker.events.acknowledge()
+        worker.events.acknowledgeUnstaged(event)
         if ends == 2 {
           XCTAssertGreaterThan(videos, 0)
           finished.fulfill()
@@ -252,7 +252,7 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
           var ended = false
           for _ in 0..<10000 {
             var media: OpaquePointer?
-            let status = kirino_apple_worker_next(worker, &media)
+            let status = receiveNextNativeMedia(worker, &media)
             if let media {
               inputAssertEqual(
                 kirino_apple_media_view(media)!.pointee.kind, KIRINO_MEDIA_AUDIO)
@@ -275,7 +275,7 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
           var videos = 0
           for _ in 0..<10000 {
             var media: OpaquePointer?
-            let status = kirino_apple_worker_next(worker, &media)
+            let status = receiveNextNativeMedia(worker, &media)
             if let media {
               let view = kirino_apple_media_view(media)!.pointee
               inputAssertEqual(view.kind, KIRINO_MEDIA_VIDEO)
@@ -315,7 +315,7 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
       var samples = 0
       for _ in 0..<20000 {
         var media: OpaquePointer?
-        let status = kirino_apple_worker_next(worker, &media)
+        let status = receiveNextNativeMedia(worker, &media)
         if let media {
           if kirino_apple_media_view(media)!.pointee.kind == KIRINO_MEDIA_AUDIO {
             samples += CMSampleBufferGetNumSamples(kirino_apple_media_sample(media)!)
@@ -346,7 +346,7 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
       var previousAudio = CMTime.invalid
       for _ in 0..<20000 {
         var raw: OpaquePointer?
-        let status = kirino_apple_worker_next(worker, &raw)
+        let status = receiveNextNativeMedia(worker, &raw)
         if let raw {
           let media = kirino_apple_media_view(raw)!.pointee
           let sample = kirino_apple_media_sample(raw)!
@@ -411,7 +411,7 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
         var laterVideo = false
         for _ in 0..<20000 {
           var raw: OpaquePointer?
-          let status = kirino_apple_worker_next(worker, &raw)
+          let status = receiveNextNativeMedia(worker, &raw)
           var result = KirinoSelectionResult()
           kirino_apple_worker_video_selection(worker, &result)
           if result.applied_track.value != first.applied_track.value {
@@ -448,7 +448,7 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
       var last = CMTime.zero
       for _ in 0..<10000 {
         var raw: OpaquePointer?
-        let status = kirino_apple_worker_next(worker, &raw)
+        let status = receiveNextNativeMedia(worker, &raw)
         if let raw {
           if kirino_apple_media_view(raw)!.pointee.kind == KIRINO_MEDIA_VIDEO {
             let sample = kirino_apple_media_sample(raw)!
@@ -475,7 +475,7 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
       inputAssertEqual(kirino_apple_worker_select_video(worker, &command, &result), KIRINO_OK)
       for _ in 0..<10000 {
         var raw: OpaquePointer?
-        let status = kirino_apple_worker_next(worker, &raw)
+        let status = receiveNextNativeMedia(worker, &raw)
         if let raw {
           XCTFail("video past the recording end")
           kirino_apple_media_release(raw)

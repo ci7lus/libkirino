@@ -170,7 +170,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
         case .failed(let failure, _): XCTFail("worker failed \(failure)")
         default: break
         }
-        worker.events.acknowledge()
+        worker.events.acknowledgeUnstaged(event)
         if ended { break }
       }
       worker.cancel()
@@ -279,11 +279,15 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
       return
     }
     worker.events.acknowledge()
-    guard case .media = await iterator.next() else {
-      XCTFail("media missing")
-      worker.cancel()
-      return
+    var receivedMedia = false
+    while let event = await iterator.next() {
+      if case .media = event {
+        receivedMedia = true
+        break
+      }
+      worker.events.acknowledgeUnstaged(event)
     }
+    XCTAssertTrue(receivedMedia)
     worker.cancel()
     let joined = expectation(description: "dedicated worker joined after delivery cancellation")
     Task {

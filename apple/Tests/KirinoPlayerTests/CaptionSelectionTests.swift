@@ -62,7 +62,7 @@ extension CaptionSelectionTests {
     for await event in worker.events {
       if case .captions(let next, _) = event { timeline = next }
       if case .catalog(let next, _) = event { catalog = next }
-      worker.events.acknowledge()
+      worker.events.acknowledgeUnstaged(event)
       if case .ended = event { break }
       if case .failed(let error, _) = event { throw error }
     }
@@ -231,7 +231,7 @@ extension CaptionSelectionTests {
           pcmAtStall = pcm
         }
       }
-      worker.events.acknowledge()
+      worker.events.acknowledgeUnstaged(event)
       if case .ended = event { break }
       if case .failed(let error, _) = event {
         await gate.release()

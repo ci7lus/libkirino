@@ -16,7 +16,7 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
     let received = expectation(description: "recording time catalog")
     let consumer = Task {
       for await event in worker.events {
-        worker.events.acknowledge()
+        worker.events.acknowledgeUnstaged(event)
         switch event {
         case .catalog(let catalog, _):
           let value = try XCTUnwrap(catalog.capabilities.recordingTime)
@@ -100,7 +100,7 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
       let worker = MediaWorker()
       let consumer = Task {
         for await event in worker.events {
-          worker.events.acknowledge()
+          worker.events.acknowledgeUnstaged(event)
           if case .catalog(let value, _) = event {
             XCTAssertEqual(value.capabilities.recordingTime?.confidence, .unknown)
             XCTAssertEqual(value.capabilities.recordingTime?.reason, .deadline)
@@ -131,7 +131,7 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
     let failed = expectation(description: "validated probe source changed")
     let consumer = Task {
       for await event in worker.events {
-        worker.events.acknowledge()
+        worker.events.acknowledgeUnstaged(event)
         if case .failed(let failure, _) = event {
           XCTAssertEqual(failure, .sourceChanged)
           failed.fulfill()

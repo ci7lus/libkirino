@@ -39,7 +39,7 @@ extension PlaybackFailure {
 }
 
 final class MediaWorker: MediaWorking, @unchecked Sendable {
-  let events = WorkerEvents()
+  let events: WorkerEvents
   let information: InformationMailbox? = InformationMailbox()
   private let lock = NSCondition()
   private let queue = DispatchQueue(label: "org.libkirino.media-worker")
@@ -61,7 +61,10 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private var audioSelection: AudioSelectionCommand?
   private var videoSelection: VideoSelectionCommand?
   private var informationRequested = false
-  init(limits: PlaybackLimits = PlaybackLimits()) { self.limits = limits }
+  init(limits: PlaybackLimits = PlaybackLimits()) {
+    self.limits = limits
+    events = WorkerEvents(limits: limits)
+  }
   private var isCancelled: Bool { lock.withLock { cancelled } }
   var waitingReaders: Int { (lock.withLock { input } as? HTTPInput)?.waitingReaders ?? 0 }
   func selectAudio(_ command: AudioSelectionCommand) {
@@ -468,13 +471,20 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       publishSelection()
       var rejectedCaptions: UInt64 = 0
       var catalogRevision = kirino_apple_worker_media_catalog_revision(worker)
+      var lastProgress: WorkerProgress?
       while !isCancelled {
         processSelections()
         if isCancelled { return }
-        var raw: OpaquePointer?
+        var view = KirinoAppleStepView()
+        let position = events.admission.position
+        var demand = KirinoAppleDemand(
+          audio: events.admission.wants(.audio), video: events.admission.wants(.video),
+          position: KirinoTime(
+            value: position.value, timescale: position.timescale,
+            epoch: position.epoch, valid: position.valid))
         lock.withLock { reachedEnd = false }
-        let status = kirino_apple_worker_next(worker, &raw)
-        defer { if let raw { kirino_apple_media_release(raw) } }
+        kirino_apple_worker_suspend_read_deadline(worker, !demand.audio && !demand.video)
+        let status = kirino_apple_worker_step(worker, &demand, &view)
         time = recordingTime(worker)
         let currentCapabilities = prepared.capabilities(
           for: opened, format: format, time: time)
@@ -518,22 +528,68 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         }
         publishInformation(force: status == KIRINO_END || status == KIRINO_OK)
         publishSelection()
-        if status == KIRINO_AGAIN { continue }
-        if status == KIRINO_OK, let raw {
-          let media: OwnedMedia? = autoreleasepool {
-            guard let sample = kirino_apple_media_sample(raw),
-              let view = kirino_apple_media_view(raw)?.pointee
-            else { return nil }
-            return OwnedMedia(
-              sample: sample, kind: view.kind == KIRINO_MEDIA_VIDEO ? .video : .audio,
-              trackID: PlaybackTrackID(view.track_id), nativeEpoch: view.epoch,
-              formatID: view.format_id,
-              bytes: view.byte_count, audioRevision: view.audio_revision,
-              videoRevision: view.video_revision,
-              clockProof: NativeClockProof(media: raw))
+        let progress = WorkerProgress(
+          epoch: view.epoch, audioDrained: view.audio_drained,
+          videoDrained: view.video_drained, inputBytes: view.input_bytes,
+          audioRevision: lastResult?.outputRevision ?? 0,
+          videoRevision: lastVideoResult?.outputRevision ?? 0,
+          videoOverflows: view.video_overflows, metrics: WorkerMetrics(view),
+          epochStart: PlaybackTime(
+            value: view.epoch_start.value,
+            timescale: view.epoch_start.timescale,
+            epoch: view.epoch, valid: view.epoch_start.valid))
+        if lastProgress == nil || lastProgress!.epoch != progress.epoch
+          || lastProgress!.audioDrained != progress.audioDrained
+          || lastProgress!.videoDrained != progress.videoDrained
+          || lastProgress!.videoOverflows != progress.videoOverflows
+          || lastProgress!.inputBytes != progress.inputBytes
+          || lastProgress!.metrics != progress.metrics
+        {
+          guard events.send(.progress(progress, generation: generation)) else { return }
+          lastProgress = progress
+        }
+        var transferred = false
+        for offer in [view.audio, view.video] where offer.available {
+          let kind: PlaybackTrack.Kind =
+            offer.media.kind == KIRINO_MEDIA_AUDIO ? .audio : .video
+          let key = MediaDeliveryKey(
+            generation: generation, epoch: offer.media.epoch,
+            revision: kind == .audio
+              ? offer.media.audio_revision : offer.media.video_revision,
+            sequence: offer.sequence, kind: kind)
+          guard
+            let reservation = events.admission.reserve(
+              key, bytes: offer.media.byte_count)
+          else { continue }
+          var raw: OpaquePointer?
+          let received = kirino_apple_worker_receive(
+            worker, offer.media.kind, offer.sequence, &raw)
+          guard received == KIRINO_OK, let raw else {
+            reservation.release()
+            continue
           }
-          guard let media else { throw InputFailure.ioError }
+          defer { kirino_apple_media_release(raw) }
+          let media: OwnedMedia? = autoreleasepool {
+            guard let sample = kirino_apple_media_sample(raw) else { return nil }
+            return OwnedMedia(
+              sample: sample, kind: kind,
+              trackID: PlaybackTrackID(offer.media.track_id),
+              nativeEpoch: offer.media.epoch,
+              formatID: offer.media.format_id, bytes: offer.media.byte_count,
+              audioRevision: offer.media.audio_revision,
+              videoRevision: offer.media.video_revision,
+              clockProof: NativeClockProof(media: raw), staging: reservation)
+          }
+          guard let media else {
+            reservation.release()
+            throw InputFailure.ioError
+          }
           guard events.send(.media(media, generation: generation)) else { return }
+          transferred = true
+        }
+        if status == KIRINO_AGAIN || status == KIRINO_OK {
+          if !transferred { events.admission.wait() }
+          continue
         } else if status == KIRINO_INVALID_DATA {
           guard
             events.send(
@@ -695,8 +751,11 @@ class AcknowledgedEvents<Element: Sendable>: AsyncSequence, @unchecked Sendable 
   }
 }
 final class WorkerEvents: AcknowledgedEvents<WorkerEvent>, @unchecked Sendable {
+  let admission: MediaAdmission
+  init(limits: PlaybackLimits = PlaybackLimits()) { admission = MediaAdmission(limits: limits) }
   let selections = AcknowledgedEvents<WorkerEvent>()
   override func cancel() {
+    admission.cancel()
     selections.cancel()
     super.cancel()
   }

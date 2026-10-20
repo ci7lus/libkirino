@@ -24,6 +24,7 @@ public actor PlaybackSession {
   private var holdingFrozen = false {
     didSet {
       if !holdingFrozen {
+        history.reserveFrozenVideo(bytes: 0)
         frozenInformation = nil
         frozenService = nil
         frozenProgram = nil
@@ -225,6 +226,10 @@ public actor PlaybackSession {
   private(set) var automaticReconnectCount = 0
   private(set) var outputEventCount = 0
   private(set) var captionRenderCount = 0
+  private var nativeMetrics = WorkerMetrics()
+  private var nativeVideoOverflows: UInt64 = 0
+  private var droppedVideoFrames = 0, expiredAudioBuffers = 0, temporaryAudioMissingEpisodes = 0
+  private var peakAudioStagingBytes = 0, peakVideoStagingBytes = 0
   private var diagnosticCount = 0
   private var limitCount = 0
   private let output: AppleOutput
@@ -247,7 +252,6 @@ public actor PlaybackSession {
   private let workerFactory: @Sendable () -> any MediaWorking
   private let limits: PlaybackLimits
   private let captionBudget: CaptionBudget?
-  private let recovery: RecoveryPolicy
   private var run: Run?
   private var retirement: Task<Void, Never>?
   private var activeGenerations: Set<UInt64> = []
@@ -302,11 +306,15 @@ public actor PlaybackSession {
   private var anchored = false
   private var nativeEpoch: UInt64?
   private var inputEnded = false
+  private var audioSupply = TrackSupply(), videoSupply = TrackSupply()
+  private var acquisitionBytes: UInt64 = 0
   private var terminalFailure: PlaybackFailure?
-  private var audioEnd = CMTime.invalid, videoEnd = CMTime.invalid
   private var lastEnd: CMTime {
-    [audioAccepted ? audioEnd : .invalid, videoAccepted ? videoEnd : .invalid]
-      .filter(\.isNumeric).max { CMTimeCompare($0, $1) < 0 } ?? .invalid
+    [
+      audioAccepted ? audioSupply.submittedEnd : .invalid,
+      videoAccepted ? videoSupply.submittedEnd : .invalid,
+    ]
+    .filter(\.isNumeric).max { CMTimeCompare($0, $1) < 0 } ?? .invalid
   }
   private var pumping = false
   private var pumpRequested = false
@@ -323,7 +331,6 @@ public actor PlaybackSession {
     limits = chosen
     captionBudget = CaptionBudget(limits: chosen)
     pending = PendingMedia(limits: chosen)
-    recovery = RecoveryPolicy(limits: chosen)
     history = OutputHistory(
       maxFrames: chosen.maxRetainedOutputFrames, maxBytes: chosen.maxRetainedOutputBytes)
     let surface = await VideoSurface()
@@ -360,7 +367,6 @@ public actor PlaybackSession {
     self.limits = limits
     captionBudget = CaptionBudget(limits: limits)
     pending = PendingMedia(limits: limits)
-    recovery = RecoveryPolicy(limits: limits)
     history = OutputHistory(
       maxFrames: limits.maxRetainedOutputFrames, maxBytes: limits.maxRetainedOutputBytes)
     self.workerFactory = workerFactory
@@ -409,9 +415,9 @@ public actor PlaybackSession {
       state: state, generation: generation, epoch: epoch, nativeEpoch: nativeEpoch,
       position: PlaybackTime(clock, epoch: epoch), videoFrames: deliveredVideoFrames,
       audioSamples: deliveredAudioSamples, nonfiniteAudioSamples: sanitizedAudio,
-      peakPendingBytes: peakPendingBytes,
-      retainedOutputBytes: history.bytes + (frozen?.bytes ?? 0),
-      peakRetainedOutputBytes: max(history.peakBytes, frozen?.bytes ?? 0),
+      peakPendingBytes: max(peakPendingBytes, run?.worker.events.admission.peakBytes ?? 0),
+      retainedOutputBytes: history.bytes,
+      peakRetainedOutputBytes: history.peakBytes,
       activeWorkers: activeWorkers, diagnostics: diagnosticCount, limitsReached: limitCount,
       videoWasDisplayed: coherent && (frozen != nil || presentation.videoWasDisplayed),
       displayedVideoPTS: coherent
@@ -428,7 +434,23 @@ public actor PlaybackSession {
       displayedSourceID: coherent
         ? (frozen?.identity.scope.sourceID ?? (displayed != nil ? catalog?.sourceID : nil))
         : nil,
-      pendingMediaBytes: pending.bytes, retainedAudioBytes: retainedAudioBytes)
+      pendingMediaBytes: pending.bytes, retainedAudioBytes: retainedAudioBytes,
+      nativeProducedAudioBuffers: nativeMetrics.producedAudioBuffers,
+      nativeProducedVideoFrames: nativeMetrics.producedVideoFrames,
+      nativeDiscardedVideoOffers: nativeMetrics.discardedVideoOffers,
+      nativeInvalidData: nativeMetrics.invalidData,
+      nativeVideoOverflows: nativeVideoOverflows,
+      nativeVideoRecoveryLimits: nativeMetrics.videoRecoveryLimits,
+      droppedVideoFrames: droppedVideoFrames, expiredAudioBuffers: expiredAudioBuffers,
+      temporaryAudioMissingEpisodes: temporaryAudioMissingEpisodes,
+      peakAudioStagingBytes: max(
+        peakAudioStagingBytes, run?.worker.events.admission.peakAudioBytes ?? 0),
+      peakVideoStagingBytes: max(
+        peakVideoStagingBytes, run?.worker.events.admission.peakVideoBytes ?? 0),
+      peakNativeAudioPacketBytes: nativeMetrics.peakAudioPacketBytes,
+      peakNativeVideoPacketBytes: nativeMetrics.peakVideoPacketBytes,
+      peakNativeAudioPacketCount: nativeMetrics.peakAudioPacketCount,
+      peakNativeVideoPacketCount: nativeMetrics.peakVideoPacketCount)
   }
   private func reconcileFrozenPresentation(
     _ presentation: OutputPresentation, generation token: UInt64
@@ -537,14 +559,14 @@ public actor PlaybackSession {
     pending.removeVideo()
     history.removeVideo()
     replay.removeAll { $0.kind == .video }
-    videoEnd = .invalid
+    videoSupply.submittedEnd = .invalid
   }
   private func acceptsAudio(_ media: OwnedMedia) -> Bool {
     audioAccepted && media.audioRevision == audioRevision
       && media.trackID == audioSelectionSnapshot.appliedTrack
   }
   private func clearAudio() {
-    audioEnd = .invalid
+    audioSupply.submittedEnd = .invalid
     pending.removeAudio()
     history.removeAudio()
     replay.removeAll { $0.kind == .audio }
@@ -667,9 +689,11 @@ public actor PlaybackSession {
     startup = .waitingForMedia
     nativeEpoch = nil
     inputEnded = false
+    audioSupply = TrackSupply()
+    videoSupply = TrackSupply()
     terminalFailure = nil
-    audioEnd = .invalid
-    videoEnd = .invalid
+    audioSupply.submittedEnd = .invalid
+    videoSupply.submittedEnd = .invalid
     setState(state)
     let earlier = retirement
     let joined = Task { [weak self] in
@@ -690,6 +714,13 @@ public actor PlaybackSession {
     deliveredVideoFrames = 0
     deliveredAudioSamples = 0
     peakPendingBytes = 0
+    peakAudioStagingBytes = 0
+    peakVideoStagingBytes = 0
+    nativeMetrics = WorkerMetrics()
+    nativeVideoOverflows = 0
+    droppedVideoFrames = 0
+    expiredAudioBuffers = 0
+    temporaryAudioMissingEpisodes = 0
   }
 
   public func prepare(_ source: PlaybackSource, service: PlaybackServiceSelector = .automatic)
@@ -792,6 +823,8 @@ public actor PlaybackSession {
   ) {
     let current = workerFactory()
     current.configureCaptionBudget(captionBudget)
+    current.events.admission.accept(
+      generation: generation, epoch: nil, audio: audioRevision, video: videoRevision)
     run = Run(worker: current, generation: generation)
     activeGenerations.insert(generation)
     activeWorkers = activeGenerations.count
@@ -962,6 +995,7 @@ public actor PlaybackSession {
       holdingFrozen = await output.frozenVideo != nil
     }
     if let video = await output.frozenVideo {
+      history.reserveFrozenVideo(bytes: video.bytes)
       switch video.presentation {
       case .available(let frame):
         captionPresentation.restoreFrozen(
@@ -1089,8 +1123,45 @@ public actor PlaybackSession {
   }
 
   func receive(_ event: WorkerEvent) async -> Bool {
-    guard event.generation == generation else { return true }
+    guard event.generation == generation else {
+      if case .media(let media, _) = event { media.releaseStaging() }
+      return true
+    }
     switch event {
+    case .progress(let progress, _):
+      acquisitionBytes = progress.inputBytes
+      if let previous = nativeEpoch, progress.epoch < previous { return true }
+      if nativeEpoch != progress.epoch {
+        let position =
+          progress.epochStart.valid
+          ? progress.epochStart.cmTime : await output.currentTime
+        _ = await adoptNativeEpoch(progress.epoch, at: position)
+      }
+      if progress.audioRevision == audioRevision, progress.audioDrained {
+        audioSupply.phase = .drained
+      }
+      if progress.videoRevision == videoRevision, progress.videoDrained {
+        videoSupply.phase = .drained
+      }
+      let overflows = progress.videoOverflows > nativeVideoOverflows
+      let recoveryLimit =
+        progress.metrics.videoRecoveryLimits > nativeMetrics.videoRecoveryLimits
+      nativeMetrics = progress.metrics
+      nativeVideoOverflows = progress.videoOverflows
+      if overflows || recoveryLimit {
+        let diagnostic = PlaybackDiagnostic(
+          code: Int32(KIRINO_LIMIT.rawValue),
+          recoverable: true, limitReached: true)
+        diagnosticCount += 1
+        limitCount += 1
+        continuation.yield(.diagnostic(diagnostic))
+      }
+      publishAdmission()
+      updateAudioSearch()
+      if audioSupply.phase == .drained && !hasPendingAudio && startup == .waitingForAudio {
+        startup = .waitingForMedia
+      }
+      if state == .playing || state == .buffering { _ = await pump() }
     case .audioSelection(let result, _):
       guard let catalog, result.sourceID == catalog.sourceID,
         result.requestRevision == audioIntent.revision,
@@ -1100,6 +1171,7 @@ public actor PlaybackSession {
       if audioRevision != result.outputRevision { inputEnded = false }
       audioAccepted = false
       audioRevision = result.outputRevision
+      audioSupply = TrackSupply()
       clearAudio()
       await output.flushAudio(revision: result.outputRevision)
       guard token == generation, result.requestRevision == audioIntent.revision,
@@ -1111,6 +1183,7 @@ public actor PlaybackSession {
         appliedTrack: result.appliedTrack, availability: result.availability,
         reason: result.reason)
       audioAccepted = result.availability == .available
+      publishAdmission()
       if startup != .running { resetStartup() }
       continuation.yield(.audioSelection(audioSelectionSnapshot))
       refreshIntent()
@@ -1137,6 +1210,7 @@ public actor PlaybackSession {
       if videoRevision != result.outputRevision { inputEnded = false }
       videoAccepted = false
       videoRevision = result.outputRevision
+      videoSupply = TrackSupply()
       clearVideo()
       _ = await output.flushVideo(keepingClock: true, revision: result.outputRevision)
       guard token == generation, result.requestRevision == videoIntent.revision,
@@ -1148,6 +1222,7 @@ public actor PlaybackSession {
         appliedTrack: result.appliedTrack, availability: result.availability,
         reason: result.reason)
       videoAccepted = result.availability == .available
+      publishAdmission()
       if startup != .running { resetStartup() }
       continuation.yield(.videoSelection(videoSelectionSnapshot))
       refreshIntent()
@@ -1196,6 +1271,7 @@ public actor PlaybackSession {
       run?.worker.selectVideo(
         VideoSelectionCommand(videoIntent.resolve(in: catalog, position: position)))
     case .media(let media, _):
+      defer { if !pending.contains(media) { media.releaseStaging() } }
       if !accepts(media) {
         return true
       }
@@ -1208,8 +1284,18 @@ public actor PlaybackSession {
         return true
       }
       let total = media.bytes + pending.bytes
-      peakPendingBytes = max(peakPendingBytes, total)
-      guard await adoptNativeEpoch(media), event.generation == generation else { return true }
+      peakPendingBytes = max(
+        peakPendingBytes, total, run?.worker.events.admission.peakBytes ?? 0)
+      peakAudioStagingBytes = max(
+        peakAudioStagingBytes, run?.worker.events.admission.peakAudioBytes ?? 0)
+      peakVideoStagingBytes = max(
+        peakVideoStagingBytes, run?.worker.events.admission.peakVideoBytes ?? 0)
+      guard
+        await adoptNativeEpoch(
+          media.nativeEpoch, at: CMSampleBufferGetPresentationTimeStamp(media.sample)),
+        event.generation == generation
+      else { return true }
+      publishAdmission()
       if !accepts(media) {
         return true
       }
@@ -1220,7 +1306,10 @@ public actor PlaybackSession {
         else {
           return true
         }
-        if videoIsLate(media, at: position) { return true }
+        if videoIsLate(media, at: position) {
+          droppedVideoFrames += 1
+          return true
+        }
       }
       guard pending.canAppend(media) else {
         if startup == .waitingForAudio {
@@ -1233,9 +1322,6 @@ public actor PlaybackSession {
       if seeking != nil {
         await finishSeekIfReady()
       } else {
-        if state == .buffering, recovery.canResume(pendingFrames: pending.count) {
-          setState(.playing)
-        }
         _ = await pump()
       }
     case .diagnostic(let diagnostic, _):
@@ -1257,26 +1343,33 @@ public actor PlaybackSession {
         endedVideo == nil || endedVideo == videoRevision
       else { return true }
       inputEnded = true
-      if startup == .waitingForAudio { startup = .waitingForMedia }
+      audioSupply.phase = .drained
+      videoSupply.phase = .drained
+      if startup == .waitingForAudio && !hasPendingAudio { startup = .waitingForMedia }
       if seeking != nil {
         if pending.isEmpty { fail(.failed(code: 2)) } else { await finishSeekIfReady() }
         return true
       }
-      if state == .buffering { setState(.playing) }
       _ = await pump()
     }
     return true
   }
 
-  private func adoptNativeEpoch(_ media: OwnedMedia) async -> Bool {
+  private func publishAdmission() {
+    run?.worker.events.admission.accept(
+      generation: generation, epoch: nativeEpoch, audio: audioRevision, video: videoRevision)
+  }
+
+  private func adoptNativeEpoch(_ incoming: UInt64, at position: CMTime) async -> Bool {
     guard let previous = nativeEpoch else {
-      nativeEpoch = media.nativeEpoch
+      nativeEpoch = incoming
+      publishAdmission()
       return true
     }
-    guard media.nativeEpoch >= previous else { return false }
-    guard media.nativeEpoch != previous else { return true }
-    nativeEpoch = media.nativeEpoch
-    let position = CMSampleBufferGetPresentationTimeStamp(media.sample)
+    guard incoming >= previous else { return false }
+    guard incoming != previous else { return true }
+    nativeEpoch = incoming
+    publishAdmission()
     guard position.isNumeric else {
       fail(.invalidValue)
       return false
@@ -1287,8 +1380,10 @@ public actor PlaybackSession {
     pending.clear()
     history.clear()
     replay.removeAll()
-    audioEnd = .invalid
-    videoEnd = .invalid
+    audioSupply.submittedEnd = .invalid
+    videoSupply.submittedEnd = .invalid
+    audioSupply = TrackSupply()
+    videoSupply = TrackSupply()
     outputRecovering = true
     anchored = false
     resetStartup()
@@ -1372,18 +1467,19 @@ public actor PlaybackSession {
         if !pumpRequested { return true }
       case .progress: break
       }
-    } while (!pending.isEmpty || !replay.isEmpty) && state == .playing
+    } while (!pending.isEmpty || !replay.isEmpty) && (state == .playing || state == .buffering)
       && !outputRecovering
     return state == .playing || state == .buffering
   }
 
   private func pumpStep() async -> PumpStepResult {
-    guard state == .playing, !outputRecovering else { return .progress }
+    guard state == .playing || state == .buffering, !outputRecovering else { return .progress }
     guard hasEffectiveOutput else { return .stopped }
     let token = generation
     let outputEpoch = epoch
     let presentation = await output.observePresentation()
     let currentPosition = presentation.clock
+    run?.worker.events.admission.updatePosition(PlaybackTime(currentPosition, epoch: epoch))
     guard token == generation, outputEpoch == epoch else { return .progress }
     await reconcileFrozenPresentation(presentation, generation: token)
     guard token == generation else { return .stopped }
@@ -1411,7 +1507,7 @@ public actor PlaybackSession {
       }
     }
     let position = await output.currentTime
-    guard token == generation, state == .playing else { return .stopped }
+    guard token == generation, state == .playing || state == .buffering else { return .stopped }
     continuation.yield(.position(PlaybackTime(position, epoch: epoch)))
     requestCaptions(at: position)
     guard token == generation else { return .stopped }
@@ -1426,14 +1522,62 @@ public actor PlaybackSession {
       }
       return .stopped
     }
-    if recovery.starved(
-      at: position, suppliedEnd: lastEnd, pendingFrames: pending.count + replay.count,
-      terminal: inputEnded)
-    {
-      setState(.buffering)
+    let audioGates = audioAccepted && (audioSupply.gatesClock || hasPendingAudio)
+    let supplied =
+      audioGates
+      ? audioSupply.submittedEnd
+      : videoAccepted ? videoSupply.submittedEnd : audioSupply.submittedEnd
+    let exhausted =
+      position.isNumeric && supplied.isNumeric && CMTimeCompare(position, supplied) >= 0
+    if exhausted && (!inputEnded || audioGates && hasPendingAudio) {
+      if state != .buffering {
+        setState(.buffering)
+        await applyRate()
+      }
+    } else if state == .buffering && (supplied.isNumeric || audioSupply.phase == .drained) {
+      setState(.playing)
       await applyRate()
     }
+    updateAudioSearch()
+    if state == .playing { await applyRate() }
     return backpressured ? .backpressure : .progress
+  }
+
+  private var hasPendingAudio: Bool {
+    pending.first(.audio) != nil || replay.contains { $0.kind == .audio }
+  }
+
+  private func updateAudioSearch() {
+    guard seeking == nil, audioAccepted, audioSupply.gatesClock,
+      startup == .waitingForAudio || state == .buffering
+    else {
+      audioSupply.search?.lastTick = nil
+      return
+    }
+    if audioSupply.search == nil {
+      audioSupply.search = AcquisitionEpisode(firstByte: acquisitionBytes)
+    }
+    let acquiring =
+      (state == .playing || state == .buffering)
+      && pending.first(.audio) == nil && !replay.contains { $0.kind == .audio }
+    audioSupply.search?.update(at: .now, acquiring: acquiring)
+    guard let search = audioSupply.search else { return }
+    let bytes = acquisitionBytes - min(acquisitionBytes, search.firstByte)
+    guard
+      acquiring
+        && (bytes >= limits.maxRecoveryBytes
+          || search.active >= .milliseconds(limits.maxRecoveryMilliseconds))
+    else { return }
+    audioSupply.phase = .temporarilyMissing
+    temporaryAudioMissingEpisodes += 1
+    audioSupply.search = nil
+    if startup == .waitingForAudio { startup = .waitingForMedia }
+    if state == .buffering { setState(.playing) }
+    let diagnostic = PlaybackDiagnostic(
+      code: Int32(KIRINO_LIMIT.rawValue), recoverable: true, limitReached: true)
+    diagnosticCount += 1
+    limitCount += 1
+    continuation.yield(.diagnostic(diagnostic))
   }
 
   private func videoIsLate(_ media: OwnedMedia, at position: CMTime) -> Bool {
@@ -1447,9 +1591,21 @@ public actor PlaybackSession {
     async
     -> PumpStepResult
   {
-    guard token == generation, state == .playing else { return .stopped }
+    guard token == generation, state == .playing || state == .buffering else { return .stopped }
     guard outputEpoch == epoch, !outputRecovering else { return .progress }
+    if media.kind == .audio, audioSupply.phase == .temporarilyMissing, anchored {
+      let position = await output.currentTime
+      guard token == generation, outputEpoch == epoch else { return .progress }
+      if videoIsLate(media, at: position) {
+        expiredAudioBuffers += 1
+        _ = pending.remove(media)
+        replay.removeAll { $0 === media }
+        wake.signal()
+        return .progress
+      }
+    }
     if media.kind == .video, holdingFrozen, !captionPresentation.isCoverReady {
+      droppedVideoFrames += 1
       _ = pending.remove(media)
       wake.signal()
       return .progress
@@ -1465,6 +1621,7 @@ public actor PlaybackSession {
         return .progress
       }
       if videoIsLate(media, at: position) {
+        droppedVideoFrames += 1
         _ = pending.remove(media)
         replay.removeAll { $0 === media }
         wake.signal()
@@ -1487,7 +1644,9 @@ public actor PlaybackSession {
       let selectionRevision = audioRevision
       let flushed = await output.beginEpoch(
         at: first, epoch: epoch, preservingFrozen: holdingFrozen)
-      guard token == generation, state == .playing else { return .stopped }
+      guard token == generation, state == .playing || state == .buffering else {
+        return .stopped
+      }
       guard outputEpoch == epoch, selectionRevision == audioRevision, canAnchor else {
         return .progress
       }
@@ -1527,6 +1686,9 @@ public actor PlaybackSession {
         history.append(media)
       }
       if startup == .waitingForMedia || media.kind == .audio { startup = .running }
+      if media.kind == .audio {
+        if state == .buffering { setState(.playing) }
+      }
       refreshIntent()
       if media.kind == .video {
         deliveredVideoFrames += 1
@@ -1535,9 +1697,9 @@ public actor PlaybackSession {
       }
       let end = CMTimeAdd(pts, CMSampleBufferGetDuration(media.sample))
       if media.kind == .audio {
-        if !audioEnd.isNumeric || CMTimeCompare(end, audioEnd) > 0 { audioEnd = end }
-      } else if !videoEnd.isNumeric || CMTimeCompare(end, videoEnd) > 0 {
-        videoEnd = end
+        audioSupply.submit(until: end)
+      } else {
+        videoSupply.submit(until: end)
       }
       await applyRate()
       wake.signal()
@@ -1666,6 +1828,7 @@ public actor PlaybackSession {
     }
   }
   private func refreshIntent() {
+    if state != .playing && state != .buffering { audioSupply.search?.lastTick = nil }
     intent.update(
       rate: state == .playing && anchored && startup == .running && !outputRecovering
         && hasEffectiveOutput

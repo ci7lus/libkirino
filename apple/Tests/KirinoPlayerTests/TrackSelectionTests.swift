@@ -201,7 +201,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
       var gotAudio = false
       for _ in 0..<1000 {
         var raw: OpaquePointer?
-        let status = kirino_apple_worker_next(worker, &raw)
+        let status = receiveNextNativeMedia(worker, &raw)
         defer { if let raw { kirino_apple_media_release(raw) } }
         if let raw {
           let sample = kirino_apple_media_sample(raw)!
@@ -243,7 +243,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
       var previousRevision = result.media_revision
       for _ in 0..<10000 {
         var raw: OpaquePointer?
-        let status = kirino_apple_worker_next(worker, &raw)
+        let status = receiveNextNativeMedia(worker, &raw)
         defer { if let raw { kirino_apple_media_release(raw) } }
         kirino_apple_worker_audio_selection(worker, &result)
         if result.state == KIRINO_SELECTION_UNAVAILABLE {
@@ -282,7 +282,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
       var newAudio = false
       for _ in 0..<10000 {
         var raw: OpaquePointer?
-        let status = kirino_apple_worker_next(worker, &raw)
+        let status = receiveNextNativeMedia(worker, &raw)
         defer { if let raw { kirino_apple_media_release(raw) } }
         var result = KirinoSelectionResult()
         kirino_apple_worker_audio_selection(worker, &result)
@@ -348,7 +348,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
       var audio = 0
       for _ in 0..<10000 {
         var raw: OpaquePointer?
-        let status = kirino_apple_worker_next(worker, &raw)
+        let status = receiveNextNativeMedia(worker, &raw)
         defer { if let raw { kirino_apple_media_release(raw) } }
         if let raw {
           if kirino_apple_media_view(raw)!.pointee.kind == KIRINO_MEDIA_VIDEO {
@@ -423,7 +423,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
       case .failed(let failure, _): XCTFail("control interrupted native input: \(failure)")
       default: break
       }
-      worker.events.acknowledge()
+      worker.events.acknowledgeUnstaged(event)
       if ended { break }
     }
     try await change.value
@@ -463,7 +463,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
         heldVideo = media
         break
       }
-      worker.events.acknowledge()
+      worker.events.acknowledgeUnstaged(event)
     }
     let held = try XCTUnwrap(heldVideo)
     let pts = CMSampleBufferGetPresentationTimeStamp(held.sample)
@@ -474,6 +474,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
     await fulfillment(of: [result], timeout: 1)
     inputAssertEqual(CMSampleBufferGetPresentationTimeStamp(held.sample), pts)
     XCTAssertNotNil(CMSampleBufferGetImageBuffer(held.sample))
+    held.releaseStaging()
     worker.events.acknowledge()
     worker.cancel()
     await worker.join()

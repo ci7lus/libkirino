@@ -7,6 +7,7 @@ import IOSurface
 struct OutputHistory: Sendable {
   private(set) var samples: [OwnedMedia] = []
   private(set) var peakBytes = 0
+  private(set) var frozenVideoBytes = 0
   let maxFrames: Int
   let maxBytes: Int
   enum Admission {
@@ -17,7 +18,12 @@ struct OutputHistory: Sendable {
     let (total, overflow) = sample.bytes.addingReportingOverflow(sample.audioCopyBytes)
     return overflow ? Int.max : total
   }
-  var bytes: Int { samples.reduce(0) { $0 + reservedBytes($1) } }
+  var bytes: Int { samples.reduce(frozenVideoBytes) { $0 + reservedBytes($1) } }
+  mutating func reserveFrozenVideo(bytes: Int) {
+    precondition(bytes >= 0 && bytes <= maxBytes)
+    frozenVideoBytes = bytes
+    peakBytes = max(peakBytes, self.bytes)
+  }
   static func matches(_ sample: OwnedMedia, surfaceID: UInt32) -> Bool {
     guard sample.kind == .video, let image = CMSampleBufferGetImageBuffer(sample.sample),
       let surface = CVPixelBufferGetIOSurface(image)?.takeUnretainedValue()
@@ -53,7 +59,15 @@ struct OutputHistory: Sendable {
     if let failure = sample.audioCopyFailure { return .impossible(failure) }
     let reservation = reservedBytes(sample)
     guard reservation <= maxBytes else { return .impossible(.limit) }
-    return samples.count < maxFrames && reservation <= maxBytes - bytes ? .available : .full
+    let lane = samples.filter { $0.kind == sample.kind }
+    let frozenBytes = sample.kind == .video ? frozenVideoBytes : 0
+    let frozenCount = frozenBytes > 0 ? 1 : 0
+    guard reservation <= maxBytes - frozenBytes, frozenCount < maxFrames else {
+      return .impossible(.limit)
+    }
+    let used = lane.reduce(frozenBytes) { $0 + reservedBytes($1) }
+    return lane.count < maxFrames - frozenCount && reservation <= maxBytes - used
+      ? .available : .full
   }
   mutating func append(_ sample: OwnedMedia) {
     samples.append(sample)
@@ -63,6 +77,6 @@ struct OutputHistory: Sendable {
   mutating func removeAudio() { samples.removeAll { $0.kind == .audio } }
   mutating func clear() {
     samples.removeAll()
-    peakBytes = 0
+    peakBytes = frozenVideoBytes
   }
 }

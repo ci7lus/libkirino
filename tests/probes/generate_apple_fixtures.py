@@ -183,6 +183,10 @@ def generate():
                         '-ac', str(channels), '-f', 'mpegts', str(destination)],
                        check=True, stdout=subprocess.DEVNULL, timeout=20)
     commands = {
+        'audio-delivery': ['-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=25',
+                           '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+                           '-t', '2', '-c:v', 'libx264', '-bf', '0', '-pix_fmt', 'yuv420p',
+                           '-c:a', 'aac', '-ar', '48000', '-ac', '2'],
         'p3-audio-only': ['-i', base, '-map', '0:a:0', '-c', 'copy'],
         'p3-video-only': ['-i', base, '-map', '0:v:0', '-c', 'copy'],
         'p3-interlaced': ['-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=60000/1001',

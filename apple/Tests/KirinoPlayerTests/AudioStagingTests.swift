@@ -109,6 +109,49 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
+  @OutputActor func testFutureVideoDoesNotHideAudioUnderflow() async throws {
+    let (session, backend, generation) = try await setup()
+    backend.videoResult = .backpressure
+    _ = await session.receive(.media(try media(.video, at: 5), generation: generation))
+    _ = await session.receive(.media(try media(.audio, at: 1), generation: generation))
+    try await session.play()
+    XCTAssertEqual(backend.audioPTS, [CMTime(value: 1, timescale: 1)])
+    XCTAssertEqual(backend.rate, 1)
+    backend.currentTime = CMTime(value: 12, timescale: 10)
+    _ = await session.pump()
+    inputAssertEqual(await session.state, .buffering)
+    XCTAssertEqual(backend.rate, 0, "Unsubmitted future video cannot cover exhausted PCM")
+    XCTAssertTrue(backend.videoPTS.isEmpty)
+    await session.stop()
+  }
+
+  @OutputActor func testFutureAudioPTSResumesOriginalGap() async throws {
+    let (session, backend, generation) = try await setup()
+    _ = await session.receive(.media(try media(.audio, at: 1), generation: generation))
+    try await session.play()
+    backend.currentTime = CMTime(value: 12, timescale: 10)
+    _ = await session.pump()
+    inputAssertEqual(await session.state, .buffering)
+    XCTAssertEqual(backend.rate, 0)
+    backend.audioResult = .backpressure
+    _ = await session.receive(.media(try media(.audio, at: 4), generation: generation))
+    XCTAssertEqual(backend.rate, 0, "Rejected future PCM must not restart the common clock")
+    inputAssertEqual(await session.state, .buffering)
+    backend.audioResult = .accepted
+    _ = await session.pump()
+    await waitUntil { backend.audioPTS.count == 2 }
+    inputAssertEqual(await session.state, .playing)
+    XCTAssertEqual(backend.rate, 1)
+    XCTAssertEqual(backend.currentTime, CMTime(value: 12, timescale: 10))
+    XCTAssertEqual(
+      backend.audioPTS, [CMTime(value: 1, timescale: 1), CMTime(value: 4, timescale: 1)])
+    backend.currentTime = CMTime(value: 3, timescale: 1)
+    _ = await session.pump()
+    inputAssertEqual(await session.state, .playing)
+    XCTAssertEqual(backend.rate, 1, "Submitted future PCM preserves the original source gap")
+    await session.stop()
+  }
+
   @OutputActor func testStartupEnqueuesAudioBeforePositiveClockAndUsesEarliestPTS() async throws {
     let (session, backend, generation) = try await setup()
     inputAssertTrue(

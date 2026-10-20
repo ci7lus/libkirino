@@ -15,14 +15,42 @@ import SwiftUI
   var rate = 1.0
   var volume = 1.0
   var live = false
-  var catalog: PlaybackCatalog?
+  var catalog: PlaybackCatalog? {
+    didSet { refreshReceivedSummary() }
+  }
   var inputSummary = ""
   var selectionSummary = ""
   var receivedSummary = ""
   var shownSummary = ""
   var receivedRevision: InformationStamp?
   private var receivedState: InformationState?
+  private var receivedInformation: ServiceInformationSnapshot?
   private var informationUpdate: InformationUpdate?
+  private func refreshReceivedSummary() {
+    let label = "Received selected service p/f: "
+    guard let received = receivedInformation, let catalog,
+      received.stamp.observation?.source == catalog.sourceID,
+      let service = received.services.first(where: { $0.actual && $0.id == catalog.serviceID })
+    else {
+      receivedSummary = label + "unknown"
+      return
+    }
+    let programs = received.programs.filter {
+      $0.actual && $0.transportStreamID == service.transportStreamID
+        && $0.serviceID == service.serviceID
+        && (service.originalNetworkID == nil
+          || $0.originalNetworkID == service.originalNetworkID)
+    }
+    receivedSummary =
+      label
+      + [false, true].map { following in
+        let names = programs.filter { $0.following == following }.flatMap {
+          $0.shortEvents.map { "\($0.language): \($0.name.utf8)" }
+        }.joined(separator: " / ")
+        return "\(following ? "Following" : "Current"): \(names.isEmpty ? "unknown" : names)"
+      }.joined(separator: " / ")
+  }
+
   private func refreshInformation(_ session: PlaybackSession, update: InformationUpdate) async {
     let previous = informationUpdate
     let scopeChanged = previous == nil || previous?.observation != update.observation
@@ -56,11 +84,8 @@ import SwiftUI
       if received.stamp != receivedRevision || received.state != receivedState {
         receivedRevision = received.stamp
         receivedState = received.state
-        receivedSummary =
-          "Received: "
-          + received.programs.flatMap {
-            $0.shortEvents.map { "\($0.language): \($0.name.utf8)" }
-          }.joined(separator: " / ")
+        receivedInformation = received
+        refreshReceivedSummary()
       }
     }
     if scopeChanged || previous?.revisions.presentation != update.revisions.presentation

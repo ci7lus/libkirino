@@ -1,4 +1,5 @@
 /.local/
+.build/
 __pycache__/
 
 /examples/apple-player/KirinoExample.xcodeproj/

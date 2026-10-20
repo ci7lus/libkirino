@@ -52,11 +52,9 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
         if overlay.generation != scope.generation {
           overlay.clear(generation: scope.generation)
         }
-        let images = [CaptionPlane.caption, .superimpose].compactMap { plane in
-          results.first { $0.key.plane == plane }?.image
-        }
         overlay.present(
-          CaptionImage(combining: images), at: time, generation: scope.generation)
+          AppliedCaptionSnapshot.composite(results), at: time,
+          generation: scope.generation)
       case .visibility(let visible, _): overlay.setVisible(visible)
       case .holdFrozen(let frame, _): surface?.hold(frame)
       case .restoreFrozen(let frame, let caption, let scope):

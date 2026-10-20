@@ -66,6 +66,13 @@ public struct AppliedCaptionSnapshot: Sendable {
     self.caption = caption
     self.superimpose = superimpose
   }
+  static func composite(_ results: [CaptionRenderResult]) -> CaptionImage? {
+    CaptionImage(
+      combining: [CaptionPlane.caption, .superimpose].compactMap { plane in
+        results.first { $0.key.plane == plane }?.image
+      },
+      canvas: results.max { $0.key.scope.revision < $1.key.scope.revision }?.image?.size)
+  }
   init(
     scope: CaptionScope, sequence: UInt64, results: [CaptionRenderResult],
     position: PlaybackTime,
@@ -73,11 +80,7 @@ public struct AppliedCaptionSnapshot: Sendable {
   ) {
     self.init(
       scope: scope, sequence: sequence,
-      image: CaptionImage(
-        combining: [CaptionPlane.caption, .superimpose].compactMap { plane in
-          results.first { $0.key.plane == plane }?.image
-        },
-        canvas: results.max { $0.key.scope.revision < $1.key.scope.revision }?.image?.size),
+      image: Self.composite(results),
       position: position,
       output: output, identity: identity,
       caption: AppliedCaptionPlane(result: results.first { $0.key.plane == .caption }),

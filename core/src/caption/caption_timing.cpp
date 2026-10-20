@@ -91,8 +91,44 @@ KirinoCaption::resolve_time(const Pending &item, const KirinoCaptionFeedClock *c
 
 KirinoStatus KirinoCaption::publish_ready(const KirinoCaptionFeedClock *clock) {
   for (auto it = pending.begin(); it != pending.end();) {
+    if (kind() && it->control.mode != 0 && !it->anchor && clock &&
+        clock->physical_offset == it->physical_offset && clock->anchor.evidence) {
+      const auto &e = *clock->anchor.evidence;
+      const auto *root = e.origin ? e.origin.get() : &e;
+      if (same(e.point.observation, config.observation) && e.native_epoch == config.epoch &&
+          clock->anchor.native_epoch == e.native_epoch &&
+          clock->anchor.presentation_epoch == e.presentation_epoch &&
+          clock->anchor.time.epoch == e.point.stamp.time.epoch &&
+          (!clock->publication || root->journal == clock->publication->journal)) {
+        it->anchor = e.shared_from_this();
+        it->anchor_stamp = clock->anchor;
+      }
+    }
     auto resolved = resolve_time(*it, clock);
     if (!resolved) {
+      bool lost_observation =
+          it->control.mode == 0 && !it->detected.valid && it->physical_offset >= 0 && clock &&
+          clock->publication && clock->publication->observation_floor &&
+          uint64_t(it->physical_offset) < *clock->publication->observation_floor;
+      bool lost_anchor = false;
+      if (it->anchor && clock && clock->publication) {
+        const auto &publication = *clock->publication;
+        const auto &root = it->anchor->origin ? *it->anchor->origin : *it->anchor;
+        lost_anchor = root.journal == publication.journal &&
+                      publication.first_serial <= publication.last_serial &&
+                      root.retained_serial < publication.first_serial;
+      }
+      if (kind() && (lost_observation || lost_anchor)) {
+        retained -= it->reservation->documents;
+        {
+          std::lock_guard lock(budget->mutex);
+          auto &count = budget->usage.discarded_pending_statements;
+          if (count != UINT64_MAX)
+            ++count;
+        }
+        it = pending.erase(it);
+        continue;
+      }
       ++it;
       continue;
     }

@@ -76,6 +76,7 @@ struct KirinoClockPublication {
   std::atomic<size_t> refs{1};
   KirinoObservationID observation{};
   uint64_t revision = 0, first_serial = 1, last_serial = 0;
+  std::optional<uint64_t> observation_floor;
   bool source_origin_proven = false;
   KirinoTime recording_start_lower{}, recording_start_upper{};
   std::shared_ptr<const KirinoClockJournalIdentity> journal;

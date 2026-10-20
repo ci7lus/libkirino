@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
 import Foundation
+import KirinoAppleBridge
 import XCTest
 
 @testable import KirinoPlayer
@@ -37,6 +38,52 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
       bytes: bytes, audioRevision: audioRevision)
   }
 
+  @OutputActor func testImpossibleGainWorkspaceFailsWithoutStartupRetry() async throws {
+    for gain: Float in [0, 0.5, 1, 2] {
+      let limits = PlaybackLimits(maxMediaBytes: 8192, maxRetainedOutputBytes: 16384)
+      let (session, backend, generation) = try await setup(kinds: [.audio], limits: limits)
+      let sample = try AudioGainTests.pcm(
+        Array(repeating: Float(0.25), count: 2048), flags: kAudioFormatFlagIsFloat,
+        bits: 32, channels: 2)
+      let audio = OwnedMedia(
+        sample: sample, kind: .audio, trackID: .fixture(100), nativeEpoch: 0,
+        formatID: 1, bytes: 8192)
+      _ = await session.receive(.media(audio, generation: generation))
+      try await session.setVolume(gain)
+      try await session.play()
+      await waitUntil { await session.state == .failed }
+      inputAssertEqual(await session.state, .failed)
+      XCTAssertTrue(backend.audioPTS.isEmpty)
+      XCTAssertEqual(backend.rate, 0)
+      await session.stop()
+    }
+  }
+  @OutputActor func testGainWorkspaceFitsAdmittedHistoryAndRecovery() async throws {
+    for gain: Float in [0, 0.5, 1, 2] {
+      let sample = try AudioGainTests.pcm(
+        Array(repeating: Float(0.25), count: 2048), flags: kAudioFormatFlagIsFloat,
+        bits: 32, channels: 2)
+      var copyBytes = 0
+      XCTAssertEqual(kirino_apple_audio_copy_cost(sample, &copyBytes), KIRINO_OK)
+      let exactBudget = 8192 + copyBytes
+      let limits = PlaybackLimits(maxMediaBytes: 8192, maxRetainedOutputBytes: exactBudget)
+      let (session, backend, generation) = try await setup(kinds: [.audio], limits: limits)
+      let audio = OwnedMedia(
+        sample: sample, kind: .audio, trackID: .fixture(100), nativeEpoch: 0,
+        formatID: 1, bytes: 8192)
+      _ = await session.receive(.media(audio, generation: generation))
+      try await session.setVolume(gain)
+      try await session.play()
+      await waitUntil { backend.audioPTS.count == 1 }
+      XCTAssertEqual(backend.audioPTS.count, 1)
+      inputAssertEqual(await session.observation().retainedOutputBytes, exactBudget)
+      let epoch = await session.epoch
+      backend.onEvent?(.routeChanged)
+      await waitUntil { await session.epoch > epoch && backend.audioPTS.count == 2 }
+      XCTAssertEqual(backend.audioPTS.count, 2)
+      await session.stop()
+    }
+  }
   @OutputActor func testAudioDrainsWhileEarlierVideoIsBlockedWithoutDuplicates() async throws {
     let (session, backend, generation) = try await setup()
     backend.videoResult = .backpressure

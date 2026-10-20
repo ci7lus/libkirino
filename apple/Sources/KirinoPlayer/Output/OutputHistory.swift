@@ -9,14 +9,15 @@ struct OutputHistory: Sendable {
   private(set) var peakBytes = 0
   let maxFrames: Int
   let maxBytes: Int
-  // Reserve one supply copy beside each original PCM sample. History keeps
-  // only the original; renderer ownership and transient gain work use this
-  // conservative headroom until that interval leaves history.
-  private func cost(_ sample: OwnedMedia) -> Int {
-    guard sample.kind == .audio else { return sample.bytes }
-    return sample.bytes <= Int.max / 2 ? sample.bytes * 2 : Int.max
+  enum Admission {
+    case available, full
+    case impossible(PlaybackFailure)
   }
-  var bytes: Int { samples.reduce(0) { $0 + cost($1) } }
+  private func reservedBytes(_ sample: OwnedMedia) -> Int {
+    let (total, overflow) = sample.bytes.addingReportingOverflow(sample.audioCopyBytes)
+    return overflow ? Int.max : total
+  }
+  var bytes: Int { samples.reduce(0) { $0 + reservedBytes($1) } }
   static func matches(_ sample: OwnedMedia, surfaceID: UInt32) -> Bool {
     guard sample.kind == .video, let image = CMSampleBufferGetImageBuffer(sample.sample),
       let surface = CVPixelBufferGetIOSurface(image)?.takeUnretainedValue()
@@ -48,8 +49,11 @@ struct OutputHistory: Sendable {
       return end.isNumeric && CMTimeCompare(end, position) <= 0
     }
   }
-  func canAppend(_ sample: OwnedMedia) -> Bool {
-    samples.count < maxFrames && cost(sample) <= maxBytes - bytes
+  func admission(_ sample: OwnedMedia) -> Admission {
+    if let failure = sample.audioCopyFailure { return .impossible(failure) }
+    let reservation = reservedBytes(sample)
+    guard reservation <= maxBytes else { return .impossible(.limit) }
+    return samples.count < maxFrames && reservation <= maxBytes - bytes ? .available : .full
   }
   mutating func append(_ sample: OwnedMedia) {
     samples.append(sample)

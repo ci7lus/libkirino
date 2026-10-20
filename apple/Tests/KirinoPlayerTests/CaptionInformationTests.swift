@@ -15,14 +15,15 @@ private final class CaptionApplicationGate: @unchecked Sendable {
   }
 }
 final class CaptionInformationTests: XCTestCase, @unchecked Sendable {
-  private func wait(_ condition: () -> Bool) async {
+  private func wait(_ condition: @Sendable () -> Bool) async {
     let deadline = ContinuousClock.now + .seconds(2)
     while !condition() && ContinuousClock.now < deadline { await Task.yield() }
     XCTAssertTrue(condition())
   }
   static func result(
     plane: CaptionPlane = .caption, state: CaptionDisplayState = .available,
-    scope: CaptionScope = CaptionScope(generation: 1, revision: 1)
+    scope: CaptionScope = CaptionScope(generation: 1, revision: 1),
+    width: Int32 = 960, height: Int32 = 540
   ) async throws -> CaptionRenderResult {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
     let component = try XCTUnwrap(
@@ -33,8 +34,8 @@ final class CaptionInformationTests: XCTestCase, @unchecked Sendable {
         component: component, plane: plane, at: time, settings: CaptionSettings(),
         revision: 1))
     var request = KirinoCaptionRenderRequest()
-    request.width = 960
-    request.height = 540
+    request.width = width
+    request.height = height
     let image = try await doc.render(request: request, fonts: .init())
     return CaptionRenderResult(
       key: CaptionRequestKey(
@@ -96,6 +97,25 @@ final class CaptionInformationTests: XCTestCase, @unchecked Sendable {
       XCTAssertNil(mailbox.appliedCaption?.caption.image)
       if state == .failed { XCTAssertEqual(mailbox.appliedCaption?.caption.failure, .limit) }
     }
+  }
+  @MainActor func testMixedAspectSuperimposeCompletionMatchesAppliedComposite() async throws {
+    let older = CaptionScope(generation: 1, revision: 1)
+    let latest = CaptionScope(generation: 1, revision: 2)
+    let caption = try await Self.result(scope: older)
+    let superimpose = try await Self.result(
+      plane: .superimpose, scope: latest, width: 640, height: 480)
+    let overlay = CaptionOverlay()
+    let mailbox = CaptionPresentationMailbox { $0.apply(to: overlay) }
+    mailbox.update(latest)
+    await wait { mailbox.appliedCaption != nil }
+    mailbox.presentPlanes(
+      [caption, superimpose], at: superimpose.position, scope: latest, identity: nil)
+    await wait { mailbox.appliedCaption?.superimpose.state == .available }
+    let applied = try XCTUnwrap(mailbox.appliedCaption?.image)
+    let actual = try XCTUnwrap(overlay.image)
+    XCTAssertEqual(applied.size, CGSize(width: 640, height: 480))
+    XCTAssertEqual(actual.size, applied.size)
+    XCTAssertEqual(actual.regions.map(\.rect), applied.regions.map(\.rect))
   }
   func testImageJobCannotPublishCurrentCaption() async throws {
     let overlay = CaptionOverlay()

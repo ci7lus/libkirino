@@ -1472,7 +1472,15 @@ public actor PlaybackSession {
       }
     }
     let replaying = replay.contains { $0 === media }
-    guard replaying || history.canAppend(media) else { return .backpressure }
+    if !replaying {
+      switch history.admission(media) {
+      case .impossible(let failure):
+        fail(failure)
+        return .stopped
+      case .full: return .backpressure
+      case .available: break
+      }
+    }
     let pts = CMSampleBufferGetPresentationTimeStamp(media.sample)
     if !anchored {
       guard canAnchor, let first = pending.firstPTS else { return .backpressure }
@@ -1501,8 +1509,7 @@ public actor PlaybackSession {
       ? output.enqueueVideo(media.sample, epoch: epoch, revision: media.videoRevision)
       : output.enqueueAudio(
         media.sample, epoch: epoch, revision: media.audioRevision,
-        maxCopyBytes: history.maxBytes - history.bytes
-          + (replaying ? media.bytes : -media.bytes)))
+        maxCopyBytes: media.audioCopyBytes))
     guard token == generation else { return .stopped }
     guard outputEpoch == epoch else { return .progress }
     if !accepts(media) {

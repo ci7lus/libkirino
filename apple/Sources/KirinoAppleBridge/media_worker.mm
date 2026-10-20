@@ -506,25 +506,32 @@ struct KirinoAppleWorker {
       }
       return clock;
     };
+    for (auto it = pending_caption_offsets.begin(); it != pending_caption_offsets.end();) {
+      auto clock = make_clock(*it);
+      for (auto &entry : caption_stores)
+        kirino_apple_captions_update_clock(entry.handle.get(), &clock);
+      if (clock.detection_time.valid ||
+          (publication && publication->observation_floor && *it >= 0 &&
+           uint64_t(*it) < *publication->observation_floor))
+        it = pending_caption_offsets.erase(it);
+      else
+        ++it;
+    }
+    auto current_clock = make_clock(v.physical_offset);
+    for (auto &entry : caption_stores)
+      kirino_apple_captions_update_clock(entry.handle.get(), &current_clock);
     for (auto &entry : caption_stores)
       if (entry.pid == v.track_id) {
         auto clock = make_clock(v.physical_offset);
         kirino_apple_captions_feed_at(entry.handle.get(), packet, &clock);
         if (entry.plane == KIRINO_CAPTION_PLANE_SUPERIMPOSE && !clock.detection_time.valid &&
             v.physical_offset >= 0) {
-          if (pending_caption_offsets.size() < 128)
+          if (pending_caption_offsets.size() < 128 &&
+              std::find(pending_caption_offsets.begin(), pending_caption_offsets.end(),
+                        v.physical_offset) == pending_caption_offsets.end())
             pending_caption_offsets.push_back(v.physical_offset);
         }
       }
-    for (auto it = pending_caption_offsets.begin(); it != pending_caption_offsets.end();) {
-      auto clock = make_clock(*it);
-      for (auto &entry : caption_stores)
-        kirino_apple_captions_update_clock(entry.handle.get(), &clock);
-      if (clock.detection_time.valid)
-        it = pending_caption_offsets.erase(it);
-      else
-        ++it;
-    }
     auto clock = make_clock(v.physical_offset);
     for (auto &entry : caption_stores)
       kirino_apple_captions_update_clock(entry.handle.get(), &clock);

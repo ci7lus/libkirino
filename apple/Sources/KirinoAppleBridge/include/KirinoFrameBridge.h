@@ -11,6 +11,9 @@ extern "C" {
 /* Each successful call transfers one retained CF object. */
 KirinoStatus kirino_apple_copy_pixel_buffer(const KirinoFrame *, CVPixelBufferRef *);
 KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *, CMSampleBufferRef *);
+/* Worst-case new payload plus timing/size workspace, independent of gain.
+ * Performs no payload allocation. The immutable source must match supply. */
+KirinoStatus kirino_apple_audio_copy_cost(CMSampleBufferRef, size_t *bytes);
 /* Packed native-endian PCM. max_bytes bounds the new payload and timing
  * workspace; the source and its format remain unchanged. Nonfinite float
  * samples become zero. Values above unity clip to the sample range. */

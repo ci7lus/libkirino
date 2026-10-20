@@ -89,7 +89,9 @@ public struct CaptionResourceUsage: Sendable {
   public let peakGPUBytes: Int
   public let runningJobs: Int
   public let pendingJobs: Int
+  public let discardedPendingStatements: UInt64
   init(native: KirinoCaptionUsage, running: Int, pending: Int) {
+    discardedPendingStatements = native.discarded_pending_statements
     documentBytes = native.document_bytes
     snapshots = native.snapshots
     imageBytes = native.image_bytes

@@ -151,7 +151,7 @@ import KirinoAppleBridge
     let status = kirino_apple_audio_copy_with_gain(
       sample, gain, max(0, maxCopyBytes), &transformed, &nonfinite)
     guard status == KIRINO_OK, let transformed else {
-      return status == KIRINO_LIMIT ? .backpressure : .failed
+      return .failed
     }
     let copy = transformed.takeRetainedValue()
     let result = backend.enqueueAudio(copy)

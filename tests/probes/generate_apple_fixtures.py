@@ -126,6 +126,36 @@ def add_group_two(source, destination):
     destination.write_bytes(output)
 
 
+def add_clock_recovery(source, destination):
+    result = bytearray()
+    counter = 0
+    inserted = False
+    def append(packet):
+        nonlocal counter
+        packet = bytearray(packet)
+        pid = ((packet[1] & 31) << 8) | packet[2]
+        if pid == 0x131 and packet[3] & 0x10:
+            packet[3] = (packet[3] & 0xf0) | counter
+            counter = (counter + 1) & 15
+        result.extend(packet)
+    data = source.read_bytes()
+    for at in range(0, len(data), 188):
+        packet = data[at:at + 188]
+        append(packet)
+        pid = ((packet[1] & 31) << 8) | packet[2]
+        if pid == 0x1000 and not inserted:
+            append(caption_packet(caption_group(0, b'\x00\x01\x00jpn\x80\x00\x00\x00'), 0, 0, 0x131, True))
+            for _ in range(129):
+                text = b'\x0c\x0eA'
+                units = b'\x1f\x20' + len(text).to_bytes(3, 'big') + text
+                body = b'\x00' + len(units).to_bytes(3, 'big') + units
+                append(caption_packet(caption_group(1, body), 0, 0, 0x131, True))
+            inserted = True
+    if not inserted:
+        raise RuntimeError('synthetic PMT not found')
+    destination.write_bytes(result)
+
+
 def generate():
     tool = shutil.which('ffmpeg')
     if not tool:
@@ -180,6 +210,7 @@ def generate():
                         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '48000',
                         '-ac', '2', '-f', 'mpegts', str(group_two)], check=True, timeout=60)
     add_group_two(group_two, output / 'group2-captions.ts')
+    add_clock_recovery(output / 'group2-captions.ts', output / 'p5-clock-recovery.ts')
     add_captions(base, output / 'p5-captions.ts')
     add_captions(base, output / 'p5-drcs.ts', bitmap=True)
     add_captions(base, output / 'p5-expiring.ts', finite=True)

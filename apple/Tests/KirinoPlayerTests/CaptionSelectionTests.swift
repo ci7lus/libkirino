@@ -91,6 +91,19 @@ extension CaptionSelectionTests {
         component: foreign, plane: .caption, at: document.start, settings: settings,
         revision: 4))
   }
+  func testMissingInitialPCRDoesNotPoisonLaterSuperimposes() async throws {
+    let (timeline, catalog) = try await Self.fixtureTimeline("p5-clock-recovery")
+    let component = try XCTUnwrap(
+      CaptionSettings().selectedComponent(in: catalog.tracks, plane: .superimpose))
+    let document = try XCTUnwrap(
+      timeline.select(
+        component: component, plane: .superimpose,
+        at: PlaybackTime(value: 3000, timescale: 1000),
+        settings: CaptionSettings(), revision: 1))
+    XCTAssertEqual(document.state, .available)
+    XCTAssertTrue(document.start.valid)
+    XCTAssertFalse(document.text.isEmpty)
+  }
   func testNoPTSPrivateStreamTwoReachesIndependentSuperimposeStore() async throws {
     let (timeline, catalog) = try await Self.fixtureTimeline("p5-two-planes")
     XCTAssertEqual(timeline.stores.count, 2)

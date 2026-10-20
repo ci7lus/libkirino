@@ -145,6 +145,8 @@ final class OwnedMedia: @unchecked Sendable {
   let nativeEpoch: UInt64
   let formatID: UInt64
   let bytes: Int
+  let audioCopyBytes: Int
+  let audioCopyFailure: PlaybackFailure?
   let audioRevision: UInt64
   let videoRevision: UInt64
   init(
@@ -160,6 +162,21 @@ final class OwnedMedia: @unchecked Sendable {
     self.nativeEpoch = nativeEpoch
     self.formatID = formatID
     self.bytes = bytes
+    if kind == .audio {
+      var cost = 0
+      let status = kirino_apple_audio_copy_cost(sample, &cost)
+      audioCopyBytes = cost
+      audioCopyFailure =
+        status == KIRINO_OK
+        ? nil
+        : status == KIRINO_LIMIT
+          ? .limit
+          : status == KIRINO_UNSUPPORTED
+            ? .unsupported : .failed(code: Int32(status.rawValue))
+    } else {
+      audioCopyBytes = 0
+      audioCopyFailure = nil
+    }
     self.audioRevision = audioRevision
     self.videoRevision = videoRevision
   }

@@ -96,6 +96,52 @@ final class AudioGainTests: XCTestCase, @unchecked Sendable {
     let (zero, _) = try Self.gain(source, 0)
     XCTAssertEqual(try Self.values(zero, as: Float.self), [0, 0, 0])
   }
+  func testCopyCostIncludesEveryTimingEntryAndBoundsAllocation() throws {
+    let source = try Self.pcm([Float(0.25), -0.75], flags: kAudioFormatFlagIsFloat, bits: 32)
+    let timings = (0..<2).map { index in
+      CMSampleTimingInfo(
+        duration: CMTime(value: 1, timescale: 48000),
+        presentationTimeStamp: CMTime(value: 336000 + Int64(index), timescale: 48000),
+        decodeTimeStamp: .invalid)
+    }
+    var replacement: CMSampleBuffer?
+    XCTAssertEqual(
+      timings.withUnsafeBufferPointer {
+        CMSampleBufferCreateCopyWithNewTiming(
+          allocator: nil, sampleBuffer: source, sampleTimingEntryCount: $0.count,
+          sampleTimingArray: $0.baseAddress!, sampleBufferOut: &replacement)
+      }, noErr)
+    let sample = try XCTUnwrap(replacement)
+    var timingCount = 0
+    var sizeCount = 0
+    var cost = 0
+    _ = CMSampleBufferGetSampleTimingInfoArray(
+      sample, entryCount: 0, arrayToFill: nil, entriesNeededOut: &timingCount)
+    _ = CMSampleBufferGetSampleSizeArray(
+      sample, entryCount: 0, arrayToFill: nil, entriesNeededOut: &sizeCount)
+    XCTAssertEqual(timingCount, 2)
+    XCTAssertEqual(kirino_apple_audio_copy_cost(sample, &cost), KIRINO_OK)
+    XCTAssertEqual(
+      cost,
+      8 + timingCount * MemoryLayout<CMSampleTimingInfo>.stride + sizeCount
+        * MemoryLayout<Int>.stride)
+    let original = try Self.bytes(sample)
+    for gain: Float in [0, 0.5, 1, 2] {
+      let copy = try Self.gain(sample, gain, maxBytes: cost).0
+      XCTAssertEqual(
+        CMSampleBufferGetPresentationTimeStamp(copy),
+        CMSampleBufferGetPresentationTimeStamp(sample))
+      XCTAssertEqual(try Self.bytes(sample), original)
+      if gain != 1 {
+        var output: Unmanaged<CMSampleBuffer>?
+        var count: UInt64 = 0
+        XCTAssertEqual(
+          kirino_apple_audio_copy_with_gain(sample, gain, cost - 1, &output, &count),
+          KIRINO_LIMIT)
+        XCTAssertNil(output)
+      }
+    }
+  }
   func testChannelDescriptionsAndDoublePrecisionRemainOwned() throws {
     let source = try Self.pcm(
       [Double(0.75), -0.75, 0.25, -0.25], flags: kAudioFormatFlagIsFloat, bits: 64,

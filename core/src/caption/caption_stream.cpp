@@ -161,6 +161,11 @@ KirinoStatus KirinoCaption::feed(const KirinoPacketView &p, const KirinoCaptionF
     state.assembly.discard();
     return KIRINO_INVALID_DATA;
   }
+  if (clock) {
+    auto status = update_clock(clock);
+    if (status != KIRINO_OK)
+      return status;
+  }
   KirinoTime admitted = p.pts;
   if (kind() && !admitted.valid && clock)
     admitted = clock->detection_time;

@@ -58,7 +58,88 @@ uint64_t samples(uint8_t *data, size_t count, const AudioStreamBasicDescription 
     return process<int16_t>(data, count, gain, modify);
   return process<int32_t>(data, count, gain, modify);
 }
+
+struct AudioCopyLayout {
+  CMFormatDescriptionRef format;
+  const AudioStreamBasicDescription *format_info;
+  CMBlockBufferRef block;
+  CMItemCount frames;
+  size_t bytes, sample_count;
+  CMItemCount timing_count, size_count;
+  size_t copy_bytes;
+};
+
+KirinoStatus inspect_audio_copy(CMSampleBufferRef source, AudioCopyLayout &out) {
+  if (!source || !CMSampleBufferIsValid(source) || !CMSampleBufferDataIsReady(source))
+    return KIRINO_INVALID_DATA;
+  auto format = CMSampleBufferGetFormatDescription(source);
+  if (!format || CMFormatDescriptionGetMediaType(format) != kCMMediaType_Audio)
+    return KIRINO_UNSUPPORTED;
+  const auto *a = CMAudioFormatDescriptionGetStreamBasicDescription(format);
+  if (!a || a->mFormatID != kAudioFormatLinearPCM ||
+      !(a->mFormatFlags & kAudioFormatFlagIsPacked) ||
+      (a->mFormatFlags & (kAudioFormatFlagIsNonInterleaved | kAudioFormatFlagIsBigEndian |
+                          kAudioFormatFlagIsAlignedHigh)) ||
+      !std::isfinite(a->mSampleRate) || a->mSampleRate <= 0 || !a->mChannelsPerFrame ||
+      a->mFramesPerPacket != 1)
+    return KIRINO_UNSUPPORTED;
+  bool floating = a->mFormatFlags & kAudioFormatFlagIsFloat,
+       signed_integer = a->mFormatFlags & kAudioFormatFlagIsSignedInteger;
+  if ((floating && (signed_integer || (a->mBitsPerChannel != 32 && a->mBitsPerChannel != 64))) ||
+      (!floating && ((signed_integer && a->mBitsPerChannel != 16 && a->mBitsPerChannel != 32) ||
+                     (!signed_integer && a->mBitsPerChannel != 8))))
+    return KIRINO_UNSUPPORTED;
+  const auto bytes_per_sample = a->mBitsPerChannel / 8;
+  if (uint64_t(a->mChannelsPerFrame) * bytes_per_sample != a->mBytesPerFrame ||
+      a->mBytesPerPacket != a->mBytesPerFrame)
+    return KIRINO_UNSUPPORTED;
+  auto frames = CMSampleBufferGetNumSamples(source);
+  if (frames <= 0 || uint64_t(frames) > SIZE_MAX / a->mBytesPerFrame)
+    return KIRINO_INVALID_DATA;
+  const size_t bytes = size_t(frames) * a->mBytesPerFrame, count = bytes / bytes_per_sample;
+  auto block = CMSampleBufferGetDataBuffer(source);
+  if (!block || CMBlockBufferGetDataLength(block) != bytes)
+    return KIRINO_INVALID_DATA;
+  CMItemCount timings_needed = 0, sizes_needed = 0;
+  auto status = CMSampleBufferGetSampleTimingInfoArray(source, 0, nullptr, &timings_needed);
+  if (status != noErr && status != kCMSampleBufferError_ArrayTooSmall)
+    return KIRINO_INVALID_DATA;
+  status = CMSampleBufferGetSampleSizeArray(source, 0, nullptr, &sizes_needed);
+  if (status != noErr && status != kCMSampleBufferError_ArrayTooSmall)
+    return KIRINO_INVALID_DATA;
+  size_t remaining = SIZE_MAX - bytes;
+  if (timings_needed < 0 || sizes_needed < 0 ||
+      uint64_t(timings_needed) > remaining / sizeof(CMSampleTimingInfo))
+    return KIRINO_LIMIT;
+  remaining -= size_t(timings_needed) * sizeof(CMSampleTimingInfo);
+  if (uint64_t(sizes_needed) > remaining / sizeof(size_t))
+    return KIRINO_LIMIT;
+  out = {format,
+         a,
+         block,
+         frames,
+         bytes,
+         count,
+         timings_needed,
+         sizes_needed,
+         bytes + size_t(timings_needed) * sizeof(CMSampleTimingInfo) +
+             size_t(sizes_needed) * sizeof(size_t)};
+  return KIRINO_OK;
+}
 } // namespace
+
+extern "C" KirinoStatus kirino_apple_audio_copy_cost(CMSampleBufferRef source, size_t *out) {
+  if (!out)
+    return KIRINO_INVALID_DATA;
+  *out = 0;
+  return kirino::api::boundary([&] {
+    AudioCopyLayout layout{};
+    auto status = inspect_audio_copy(source, layout);
+    if (status == KIRINO_OK)
+      *out = layout.copy_bytes;
+    return status;
+  });
+}
 
 extern "C" KirinoStatus kirino_apple_audio_copy_with_gain(CMSampleBufferRef source, float gain,
                                                           size_t max_bytes, CMSampleBufferRef *out,
@@ -71,34 +152,16 @@ extern "C" KirinoStatus kirino_apple_audio_copy_with_gain(CMSampleBufferRef sour
       !CMSampleBufferDataIsReady(source) || !std::isfinite(gain) || gain < 0 || gain > 2)
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
-    auto format = CMSampleBufferGetFormatDescription(source);
-    if (!format || CMFormatDescriptionGetMediaType(format) != kCMMediaType_Audio)
-      return KIRINO_UNSUPPORTED;
-    const auto *a = CMAudioFormatDescriptionGetStreamBasicDescription(format);
-    if (!a || a->mFormatID != kAudioFormatLinearPCM ||
-        !(a->mFormatFlags & kAudioFormatFlagIsPacked) ||
-        (a->mFormatFlags & (kAudioFormatFlagIsNonInterleaved | kAudioFormatFlagIsBigEndian |
-                            kAudioFormatFlagIsAlignedHigh)) ||
-        !std::isfinite(a->mSampleRate) || a->mSampleRate <= 0 || !a->mChannelsPerFrame ||
-        a->mFramesPerPacket != 1)
-      return KIRINO_UNSUPPORTED;
-    bool floating = a->mFormatFlags & kAudioFormatFlagIsFloat,
-         signed_integer = a->mFormatFlags & kAudioFormatFlagIsSignedInteger;
-    if ((floating && (signed_integer || (a->mBitsPerChannel != 32 && a->mBitsPerChannel != 64))) ||
-        (!floating && ((signed_integer && a->mBitsPerChannel != 16 && a->mBitsPerChannel != 32) ||
-                       (!signed_integer && a->mBitsPerChannel != 8))))
-      return KIRINO_UNSUPPORTED;
-    const auto bytes_per_sample = a->mBitsPerChannel / 8;
-    if (uint64_t(a->mChannelsPerFrame) * bytes_per_sample != a->mBytesPerFrame ||
-        a->mBytesPerPacket != a->mBytesPerFrame)
-      return KIRINO_UNSUPPORTED;
-    auto frames = CMSampleBufferGetNumSamples(source);
-    if (frames <= 0 || uint64_t(frames) > SIZE_MAX / a->mBytesPerFrame)
-      return KIRINO_INVALID_DATA;
-    const size_t bytes = size_t(frames) * a->mBytesPerFrame, count = bytes / bytes_per_sample;
-    auto block = CMSampleBufferGetDataBuffer(source);
-    if (!block || CMBlockBufferGetDataLength(block) != bytes)
-      return KIRINO_INVALID_DATA;
+    AudioCopyLayout layout{};
+    auto status = inspect_audio_copy(source, layout);
+    if (status != KIRINO_OK)
+      return status;
+    const auto format = layout.format;
+    const auto *a = layout.format_info;
+    auto block = layout.block;
+    auto frames = layout.frames;
+    auto bytes = layout.bytes, count = layout.sample_count;
+    const bool floating = a->mFormatFlags & kAudioFormatFlagIsFloat;
     if (bytes > max_bytes)
       return KIRINO_LIMIT;
     char *original = nullptr;
@@ -112,19 +175,8 @@ extern "C" KirinoStatus kirino_apple_audio_copy_with_gain(CMSampleBufferRef sour
       *out = source;
       return KIRINO_OK;
     }
-    CMItemCount timings_needed = 0, sizes_needed = 0;
-    auto status = CMSampleBufferGetSampleTimingInfoArray(source, 0, nullptr, &timings_needed);
-    if (status != noErr && status != kCMSampleBufferError_ArrayTooSmall)
-      return KIRINO_INVALID_DATA;
-    status = CMSampleBufferGetSampleSizeArray(source, 0, nullptr, &sizes_needed);
-    if (status != noErr && status != kCMSampleBufferError_ArrayTooSmall)
-      return KIRINO_INVALID_DATA;
-    size_t remaining = max_bytes - bytes;
-    if (timings_needed < 0 || sizes_needed < 0 ||
-        uint64_t(timings_needed) > remaining / sizeof(CMSampleTimingInfo))
-      return KIRINO_LIMIT;
-    remaining -= size_t(timings_needed) * sizeof(CMSampleTimingInfo);
-    if (uint64_t(sizes_needed) > remaining / sizeof(size_t))
+    const auto timings_needed = layout.timing_count, sizes_needed = layout.size_count;
+    if (layout.copy_bytes > max_bytes)
       return KIRINO_LIMIT;
     std::vector<CMSampleTimingInfo> timing(size_t(timings_needed), CMSampleTimingInfo{});
     std::vector<size_t> sizes(size_t(sizes_needed), 0);

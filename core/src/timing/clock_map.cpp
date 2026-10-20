@@ -524,6 +524,11 @@ KirinoClockPublication *ClockJournal::publication() {
   out->observation = analysis.summary.observation;
   out->revision = revision;
   out->journal = journal;
+  for (size_t n = 0; n < recent_count; ++n) {
+    auto offset = recent_pcr[(recent_head + n) % recent_pcr.size()].offset;
+    if (!out->observation_floor || offset < *out->observation_floor)
+      out->observation_floor = offset;
+  }
   out->budget = analysis.budget;
   if (!points.empty()) {
     out->first_serial = points.front()->retained_serial;

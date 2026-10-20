@@ -31,6 +31,7 @@ typedef struct {
 typedef struct {
   size_t document_bytes, snapshots, image_bytes, images;
   size_t peak_document_bytes, peak_snapshots, peak_image_bytes, peak_images;
+  uint64_t discarded_pending_statements;
 } KirinoCaptionUsage;
 
 typedef struct {

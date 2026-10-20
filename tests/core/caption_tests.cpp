@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "caption_fixture.hpp"
 #include "clock_fixture.hpp"
+#include "timing/clock_map.hpp"
 #include <functional>
 #include <future>
 #include <iostream>
@@ -430,6 +431,156 @@ static void independent_plane_language_state() {
     CHECK_EQ(kirino_caption_snapshot_view(english.get())->state, KIRINO_CAPTION_AVAILABLE);
     CHECK_GT(kirino_caption_image_view(render(c.get()).get())->region_count, 0);
   }
+}
+
+static void superimpose_pending_clock_recovers_without_reset() {
+  auto analysis = clock_test::analysis_clock();
+  clock_test::Stream stream;
+  stream.headers();
+  stream.pcr(900000);
+  auto offset = stream.pes(904500);
+  stream.utc(1);
+  stream.pcr(909000);
+  si_test::feed(analysis.get(), stream);
+  auto clocks = clock_test::snapshot_clock(analysis.get());
+  const auto &view = *kirino_clock_snapshot_view(clocks.get());
+  KirinoClockPublication *publication = nullptr;
+  CHECK_EQ(kirino_analysis_clock_publication(analysis.get(), &publication), KIRINO_OK);
+  std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> owned(
+      publication, kirino_clock_publication_release);
+  KirinoCaptionBudget *budget = nullptr;
+  CHECK_EQ(kirino_caption_budget_create(nullptr, &budget), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionBudget, decltype(&kirino_caption_budget_release)> budget_owner(
+      budget, kirino_caption_budget_release);
+  KirinoCaptionConfig config{};
+  config.budget = budget;
+  config.plane = KIRINO_CAPTION_PLANE_SUPERIMPOSE;
+  config.source = view.observation.source;
+  config.observation = view.observation;
+  config.component = {config.source, 99};
+  config.max_captions = 2;
+  auto c = create(&config);
+  auto admit = [&](Bytes bytes, int64_t physical, const KirinoCaptionFeedClock *clock = nullptr) {
+    bytes[0] = 0x81;
+    KirinoPacket packet;
+    packet.view.codec = KIRINO_CODEC_ARIB_CAPTION;
+    packet.view.payload = bytes.data();
+    packet.view.payload_size = bytes.size();
+    packet.view.physical_offset = physical;
+    return kirino_caption_feed_at(c.get(), &packet, clock);
+  };
+  CHECK_EQ(admit(management(), 0), KIRINO_OK);
+  CHECK_EQ(admit(statement(), 1), KIRINO_OK);
+  CHECK_EQ(admit(statement(), 2), KIRINO_OK);
+  auto before = kirino_caption_budget_usage(budget).document_bytes;
+  KirinoCaptionFeedClock clock{};
+  clock.observation = config.observation;
+  clock.physical_offset = int64_t(offset);
+  clock.publication = publication;
+  clock.detection_time = {10050, 1000, 0, true};
+  CHECK_EQ(admit(statement(), int64_t(offset), &clock), KIRINO_OK);
+  auto usage = kirino_caption_budget_usage(budget);
+  CHECK_EQ(usage.discarded_pending_statements, 2u);
+  CHECK(usage.document_bytes < before);
+  CHECK_EQ(kirino_caption_update_clock(c.get(), &clock), KIRINO_OK);
+  CHECK_EQ(kirino_caption_budget_usage(budget).discarded_pending_statements, 2u);
+  KirinoCaptionSnapshot *raw = nullptr;
+  CHECK_EQ(kirino_caption_select(c.get(), nullptr, {11000, 1000, 0, true}, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)> snapshot(
+      raw, kirino_caption_snapshot_release);
+  CHECK_EQ(kirino_caption_snapshot_view(raw)->state, KIRINO_CAPTION_AVAILABLE);
+  CHECK_EQ(kirino_caption_snapshot_view(raw)->start.value, 10050);
+  snapshot.reset();
+  kirino_caption_reset(c.get(), 0);
+  CHECK_EQ(admit(management(), 0), KIRINO_OK);
+  auto floor = *publication->observation_floor;
+  CHECK_EQ(admit(statement(), int64_t(floor)), KIRINO_OK);
+  CHECK_EQ(admit(statement(), -1), KIRINO_OK);
+  auto pending_clock = clock;
+  pending_clock.physical_offset = -99;
+  pending_clock.detection_time = {};
+  CHECK_EQ(kirino_caption_update_clock(c.get(), &pending_clock), KIRINO_OK);
+  CHECK_EQ(kirino_caption_budget_usage(budget).discarded_pending_statements, 2u);
+  CHECK_EQ(admit(statement(), int64_t(offset), &clock), KIRINO_LIMIT);
+}
+
+static void superimpose_late_anchor_remains_owned() {
+  auto analysis = clock_test::analysis_clock();
+  clock_test::Stream stream;
+  stream.headers();
+  stream.pcr(900000);
+  auto offset = stream.pes(904500);
+  stream.utc(1);
+  stream.pcr(909000);
+  si_test::feed(analysis.get(), stream);
+  auto clocks = clock_test::snapshot_clock(analysis.get());
+  const auto &view = *kirino_clock_snapshot_view(clocks.get());
+  KirinoClockPublication *publication = nullptr;
+  CHECK_EQ(kirino_analysis_clock_publication(analysis.get(), &publication), KIRINO_OK);
+  std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> owned(
+      publication, kirino_clock_publication_release);
+  KirinoCaptionConfig config{};
+  config.plane = KIRINO_CAPTION_PLANE_SUPERIMPOSE;
+  config.source = view.observation.source;
+  config.observation = view.observation;
+  config.component = {config.source, 99};
+  config.max_captions = 1;
+  auto c = create(&config);
+  auto admit = [&](Bytes bytes, const KirinoCaptionFeedClock *feed_clock = nullptr) {
+    bytes[0] = 0x81;
+    KirinoPacket packet;
+    packet.view.codec = KIRINO_CODEC_ARIB_CAPTION;
+    packet.view.payload = bytes.data();
+    packet.view.payload_size = bytes.size();
+    packet.view.physical_offset = int64_t(offset);
+    return kirino_caption_feed_at(c.get(), &packet, feed_clock);
+  };
+  CHECK_EQ(admit(management()), KIRINO_OK);
+  auto data = statement();
+  Bytes body(data.begin() + 8, data.end() - 2);
+  body[0] = 0x40;
+  body.insert(body.begin() + 1, {0x09, 0, 0x02, 0, 0});
+  CHECK_EQ(admit(group(1, body)), KIRINO_OK);
+  KirinoCaptionFeedClock clock{};
+  clock.observation = config.observation;
+  clock.physical_offset = int64_t(offset);
+  clock.publication = publication;
+  clock.anchor = view.points[0].stamp;
+  CHECK_EQ(kirino_caption_update_clock(c.get(), &clock), KIRINO_OK);
+  clock_test::Stream continuation;
+  continuation.cc = stream.cc;
+  for (unsigned n = 1; n <= 40; ++n)
+    continuation.pcr(909000 + n * 9000);
+  si_test::feed(analysis.get(), continuation, stream.bytes.size());
+  KirinoClockPublication *updated = nullptr;
+  CHECK_EQ(kirino_analysis_clock_publication(analysis.get(), &updated), KIRINO_OK);
+  std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> latest(
+      updated, kirino_clock_publication_release);
+  clock.publication = updated;
+  clock.physical_offset += 188;
+  CHECK_EQ(kirino_caption_update_clock(c.get(), &clock), KIRINO_OK);
+  KirinoCaptionSnapshot *raw = nullptr;
+  CHECK_EQ(kirino_caption_select(c.get(), nullptr, {11200, 1000, 0, true}, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)> snapshot(
+      raw, kirino_caption_snapshot_release);
+  CHECK_EQ(kirino_caption_snapshot_view(raw)->state, KIRINO_CAPTION_AVAILABLE);
+  snapshot.reset();
+  kirino_caption_reset(c.get(), 0);
+  CHECK_EQ(admit(management()), KIRINO_OK);
+  CHECK_EQ(admit(group(1, body)), KIRINO_OK);
+  clock.physical_offset = int64_t(offset);
+  clock.publication = publication;
+  CHECK_EQ(kirino_caption_update_clock(c.get(), &clock), KIRINO_OK);
+  KirinoClockPublication evicted;
+  evicted.observation = publication->observation;
+  evicted.journal = publication->journal;
+  evicted.first_serial = publication->last_serial + 1;
+  evicted.last_serial = evicted.first_serial;
+  evicted.intervals = publication->intervals;
+  clock.publication = &evicted;
+  CHECK_EQ(kirino_caption_update_clock(c.get(), &clock), KIRINO_OK);
+  clock.detection_time = {12000, 1000, 0, true};
+  CHECK_EQ(admit(statement(), &clock), KIRINO_OK);
 }
 
 static void superimpose_free_real_offset_and_midnight() {
@@ -886,6 +1037,9 @@ int main() {
             ten_thousand_document_updates_keep_retained_pixels},
            {"missing_drcs_is_not_complete_text", missing_drcs_is_not_complete_text},
            {"independent_plane_language_state", independent_plane_language_state},
+           {"superimpose_pending_clock_recovers_without_reset",
+            superimpose_pending_clock_recovers_without_reset},
+           {"superimpose_late_anchor_remains_owned", superimpose_late_anchor_remains_owned},
            {"superimpose_free_real_offset_and_midnight", superimpose_free_real_offset_and_midnight},
            {"advance_reclaims_unselected_language_history",
             advance_reclaims_unselected_language_history},

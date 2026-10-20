@@ -4,6 +4,31 @@
 #include <iostream>
 using namespace clock_test;
 
+static void publication_preserves_retained_pcr_floor() {
+  auto a = analysis_clock();
+  auto publication = [&] {
+    KirinoClockPublication *raw = nullptr;
+    CHECK_EQ(kirino_analysis_clock_publication(a.get(), &raw), KIRINO_OK);
+    return std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)>(
+        raw, kirino_clock_publication_release);
+  };
+  CHECK(!publication()->observation_floor);
+  Stream s;
+  s.headers();
+  auto first = s.bytes.size() + 6;
+  s.pcr(900000);
+  feed(a.get(), s);
+  auto retained = publication();
+  CHECK_EQ(*retained->observation_floor, first);
+  Stream more;
+  more.cc = s.cc;
+  for (unsigned n = 1; n <= 40; ++n)
+    more.pcr(900000 + n * 9000);
+  feed(a.get(), more, s.bytes.size());
+  CHECK(*publication()->observation_floor > first);
+  CHECK_EQ(*retained->observation_floor, first);
+}
+
 static void packet_observation_uses_bracketing_pcr() {
   auto a = analysis_clock();
   Stream s;
@@ -450,6 +475,7 @@ static void resource_start_utc_needs_an_observed_origin_clock() {
 int main() {
   packet_observation_uses_bracketing_pcr();
   try {
+    publication_preserves_retained_pcr_floor();
     bracketed_utc_has_bounds_and_physical_evidence();
     no_anchor_or_extrapolation();
     wrap_and_discontinuity();
@@ -463,7 +489,7 @@ int main() {
     exact_half_wrap_pts_has_no_unique_clock_domain();
     interval_and_pf_caps_preserve_owned_old_values();
     resource_start_utc_needs_an_observed_origin_clock();
-    std::cout << "clock_map: 13/13 passed\n";
+    std::cout << "clock_map: 15/15 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

@@ -17,4 +17,4 @@ python3 scripts/apple_consumer.py build \
   --package .local/packages/KirinoPlayer \
   --build-root .local/build/package-consumer
 
-echo 'Launch: open .local/build/package-consumer/xcode/Build/Products/Debug/KirinoMac.app'
+echo 'Launch: open .local/build/package-consumer/xcode/Build/Products/Debug/KirinoTest.app'

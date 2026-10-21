@@ -9,6 +9,8 @@ settings:
     SWIFT_VERSION: '6.0'
     CLANG_CXX_LANGUAGE_STANDARD: c++20
     GENERATE_INFOPLIST_FILE: YES
+    PRODUCT_NAME: KirinoTest
+    PRODUCT_BUNDLE_IDENTIFIER: io.github.ci7lus.libkirino.test
     CODE_SIGNING_ALLOWED: NO
     LD_RUNPATH_SEARCH_PATHS: '$(inherited) @executable_path/../Frameworks @executable_path/Frameworks'
 targets:
@@ -19,8 +21,6 @@ targets:
     sources: [Shared, macOS]
     dependencies:
       - package: KirinoPlayer
-    settings:
-      PRODUCT_BUNDLE_IDENTIFIER: org.libkirino.example.mac
   KirinoIOS:
     type: application
     platform: iOS
@@ -29,6 +29,5 @@ targets:
     dependencies:
       - package: KirinoPlayer
     settings:
-      PRODUCT_BUNDLE_IDENTIFIER: org.libkirino.example.ios
       TARGETED_DEVICE_FAMILY: '1,2'
       INFOPLIST_KEY_UILaunchScreen_Generation: YES

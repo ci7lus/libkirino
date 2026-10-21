@@ -161,7 +161,7 @@ def build(args):
          '-jobs', str(args.jobs), 'ARCHS=arm64', *signing, 'build'], log, env)
     xcode_seconds = time.monotonic() - xcode_started
     product_dir = 'Debug' if macos else f'Debug-{sdk}'
-    app = root / f'xcode/Build/Products/{product_dir}/{scheme}.app'
+    app = root / f'xcode/Build/Products/{product_dir}/KirinoTest.app'
     info = app / ('Contents/Info.plist' if macos else 'Info.plist')
     metadata = plistlib.loads(info.read_bytes())
     executable = app / ('Contents/MacOS' if macos else '') / metadata['CFBundleExecutable']

@@ -1,14 +1,14 @@
 # 開発と試験
 
-KirinoMacはファイル・HTTP入力を使ってKirinoPlayerを操作するサンプルアプリです。入力形式と機能の組み合わせは[対応表](support-matrix.md)を参照してください。以下のコマンドはリポジトリのルートで実行します。
+KirinoTestはファイル・HTTP入力を使ってKirinoPlayerを操作するサンプルアプリです。入力形式と機能の組み合わせは[対応表](support-matrix.md)を参照してください。以下のコマンドはリポジトリのルートで実行します。
 
 ## サンプルアプリを起動する
 
-Apple SiliconのMacでは次のコマンドでSDKとアプリをビルドし、KirinoMacを開きます。
+Apple SiliconのMacでは次のコマンドでSDKとアプリをビルドし、KirinoTestを開きます。
 
 ```sh
 ./scripts/build_macos_app.sh
-open .local/build/package-consumer/xcode/Build/Products/Debug/KirinoMac.app
+open .local/build/package-consumer/xcode/Build/Products/Debug/KirinoTest.app
 ```
 
 ## 変更に対応する試験を実行する

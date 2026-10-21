@@ -29,6 +29,8 @@ def verify_prefix(prefix, destination):
     record = json.loads((prefix / 'manifest.json').read_text())
     if record['identity']['destination'] != destination:
         raise ValueError('dependency destination mismatch')
+    if record['identity'].get('lock') != json.loads((ROOT / 'dependencies/lock.json').read_text()):
+        raise ValueError('dependency lock mismatch')
     for item in record['files']:
         file = prefix / item['path']
         if not file.is_file() or digest(file) != item['sha256']:

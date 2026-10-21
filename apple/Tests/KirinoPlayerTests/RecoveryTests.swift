@@ -282,8 +282,9 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await session.state, .ended)
     await session.stop()
     let limitedWorker = FakeMediaWorker(kinds: [.video])
+    let (limitedOutput, _) = self.output()
     let limited = PlaybackSession(
-      output: output, limits: limits, workerFactory: { limitedWorker })
+      output: limitedOutput, limits: limits, workerFactory: { limitedWorker })
     _ = try await limited.prepare(.file(URL(fileURLWithPath: "/fixture")))
     let tooLarge = OwnedMedia(
       sample: try SyntheticSamples.video(), kind: .video, trackID: .fixture(100),

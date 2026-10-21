@@ -1,8 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 import AppKit
+import CryptoKit
 import Foundation
 import ImageIO
 import KirinoPlayer
+
+private struct CapturedImageEvidence: Encodable {
+  let source: PlaybackSourceID
+  let generation, epoch: UInt64
+  let sampleID: VideoSampleIdentity?
+  let pts: PlaybackTime
+  let videoObservation: VideoObservationStamp
+  let captionObservation: VideoObservationStamp?
+  let captionSequence: UInt64?
+  let encodedSHA256: String?
+}
 
 private struct ImageCaptureProbeReport: Encodable {
   let scenario = "image-capture"
@@ -15,6 +27,9 @@ private struct ImageCaptureProbeReport: Encodable {
   var audioBefore = 0, audioAfter = 0
   var peakImageBytes = 0
   var dimensions: [[Int]] = []
+  var images: [CapturedImageEvidence] = []
+  var peakPiPBytes = 0, peakPiPGPUBytes = 0
+  var stoppedCaptureUnavailable = false
 }
 
 @MainActor func runImageCaptureProbe(options: Options, show: (PlaybackSession) -> NSWindow) async
@@ -51,6 +66,19 @@ private struct ImageCaptureProbeReport: Encodable {
           throw NSError(domain: "ImageCaptureProbe", code: 2)
         }
       }
+      let metadata = captured.metadata
+      report.images.append(
+        CapturedImageEvidence(
+          source: metadata.identity.scope.sourceID,
+          generation: metadata.identity.scope.generation,
+          epoch: metadata.identity.scope.epoch,
+          sampleID: metadata.identity.sampleID, pts: metadata.identity.pts,
+          videoObservation: metadata.videoObservation,
+          captionObservation: metadata.captionObservation,
+          captionSequence: captured.captions?.sequence,
+          encodedSHA256: captured.encodedData.map {
+            SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined()
+          }))
       held.append(captured)
       report.captures += 1
       report.dimensions.append([captured.image.width, captured.image.height])
@@ -61,7 +89,13 @@ private struct ImageCaptureProbeReport: Encodable {
     } catch ImageCaptureFailure.busy { report.resultLimitRejected = true }
     report.audioAfter = await session.observation().audioSamples
     report.peakImageBytes = await session.presentationResourceUsage().peakImageBytes
+    let usage = await session.presentationResourceUsage()
+    report.peakPiPBytes = usage.peakPiPBytes
+    report.peakPiPGPUBytes = usage.peakPiPGPUBytes
     await session.stop()
+    do { _ = try await session.captureImage() } catch ImageCaptureFailure.unavailable {
+      report.stoppedCaptureUnavailable = true
+    }
     report.retainedAfterStop = held.allSatisfy {
       $0.image.width > 0 && $0.image.dataProvider != nil
     }
@@ -69,7 +103,8 @@ private struct ImageCaptureProbeReport: Encodable {
     try await Task.sleep(for: .milliseconds(100))
     report.releasedOwners = await session.presentationResourceUsage().imageOwners
     guard report.captures == 4, report.resultLimitRejected, report.retainedAfterStop,
-      report.releasedOwners == 0, report.audioAfter > report.audioBefore
+      report.releasedOwners == 0, report.audioAfter > report.audioBefore,
+      report.stoppedCaptureUnavailable
     else {
       throw NSError(domain: "ImageCaptureProbe", code: 3)
     }

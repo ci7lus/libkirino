@@ -628,6 +628,103 @@ extension PiPOutputTests {
     XCTAssertEqual(receipt.caption.state, .available)
     XCTAssertEqual(receipt.superimpose.state, .available)
   }
+  @OutputActor func testPausedCaptionConfigurationRerendersOwnedUnburnedFrame() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.onPiPVideoSample = { backend.pipDisplayedSample = $0 }
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let captions = CaptionCoordinator(apply: { _ in })
+    let branch = PiPVideoBranch(output: output, captions: captions)
+    await branch.setEnabled(true)
+    let scope = PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8)
+    await branch.offer(
+      try media(1, time: 3, catalog: catalog, timeline: timeline), scope: scope,
+      captionScope: CaptionScope(generation: 4, revision: 0), timeline: timeline,
+      catalog: catalog)
+    try await wait {
+      await branch.pump()
+      return backend.pipVideoPTS.count == 1
+    }
+    await branch.freeze()
+    backend.currentTime = CMTime(seconds: 100, preferredTimescale: 600)
+    _ = await captions.setSettings(CaptionSettings(visible: false), plane: .caption)
+    _ = await captions.setSettings(CaptionSettings(visible: false), plane: .superimpose)
+    await branch.recover(
+      scope: scope, captionScope: CaptionScope(generation: 4, revision: 1),
+      timeline: timeline, catalog: catalog, videoRevision: 0, position: backend.currentTime,
+      force: true, stationary: true)
+    try await wait {
+      await branch.pump()
+      return backend.pipVideoPTS.count == 2
+    }
+    await branch.pump()
+    guard case .available(let observed) = await branch.observation() else {
+      XCTFail("No redraw")
+      return
+    }
+    XCTAssertEqual(observed.identity.sampleID?.serial, 1)
+    let receipt = await captions.information(
+      output: .pictureInPicture, scope: CaptionScope(generation: 4, revision: 1))
+    XCTAssertEqual(receipt.caption.state, .hidden)
+    XCTAssertEqual(receipt.superimpose.state, .hidden)
+  }
+
+  @OutputActor func testEnablingPiPWhileRecordingPausedSeedsOneAlreadyDecodedFrame() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.onPiPVideoSample = { backend.pipDisplayedSample = $0 }
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend),
+      workerFactory: { FakeMediaWorker(kinds: [.video], sourceScopedIdentities: true) })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let generation = await session.generation
+    let sample = try ImageSamples.video()
+    let media = OwnedMedia(
+      sample: sample, kind: .video, trackID: try XCTUnwrap(catalog.tracks.first?.id),
+      nativeEpoch: 0,
+      formatID: 1, bytes: 12288, workerGeneration: generation,
+      sampleID: VideoSampleIdentity(serial: 1, decodedFrameSerial: 1, outputIndex: 0))
+    _ = await session.receive(.media(media, generation: generation))
+    try await session.play()
+    var timing = CMSampleTimingInfo(
+      duration: CMTime(value: 1, timescale: 30),
+      presentationTimeStamp: CMTime(value: 1, timescale: 1), decodeTimeStamp: .invalid)
+    var future: CMSampleBuffer?
+    XCTAssertEqual(
+      CMSampleBufferCreateCopyWithNewTiming(
+        allocator: nil, sampleBuffer: sample,
+        sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &future),
+      noErr)
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: try XCTUnwrap(future), kind: .video,
+          trackID: try XCTUnwrap(catalog.tracks.first?.id), nativeEpoch: 0, formatID: 1,
+          bytes: 12288,
+          workerGeneration: generation,
+          sampleID: VideoSampleIdentity(serial: 2, decodedFrameSerial: 2, outputIndex: 0)),
+        generation: generation))
+    await session.pause()
+    let before = await session.observation()
+    await session.setPictureInPictureEnabled(true)
+    try await wait { !backend.pipVideoPTS.isEmpty }
+    XCTAssertEqual(backend.pipVideoPTS.first, .zero)
+    let displayed = try XCTUnwrap(backend.pipDisplayedSample)
+    let attachments =
+      CMSampleBufferGetSampleAttachmentsArray(displayed, createIfNecessary: false)
+      as? [[String: Any]]
+    XCTAssertEqual(
+      attachments?.first?[kCMSampleAttachmentKey_DisplayImmediately as String] as? Bool, true)
+    let after = await session.observation()
+    XCTAssertEqual(after.videoFrames, before.videoFrames)
+    XCTAssertEqual(after.audioSamples, before.audioSamples)
+    XCTAssertEqual(after.generation, before.generation)
+    inputAssertEqual(await session.state, .paused)
+    await session.stop()
+  }
+
 }
 private actor PiPGPUCompletions {
   private(set) var count = 0

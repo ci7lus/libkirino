@@ -85,7 +85,9 @@ import XCTest
     audio.sendRoute(route())
     try await wait { observer.latest?.route?.revision ?? 0 > 0 }
     audio.send(.ended(shouldResume: true))
-    try await wait { observer.latest?.state == .resumable }
+    try await wait {
+      observer.latest?.state == .resumable && observer.latest?.suppression == .manualPolicy
+    }
     inputAssertEqual(await session.state, .paused)
     XCTAssertEqual(observer.latest?.suppression, .manualPolicy)
     observer.stopObserving()

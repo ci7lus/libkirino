@@ -220,6 +220,10 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
       kind: .video, trackID: .fixture(100), nativeEpoch: 0, formatID: 1, bytes: 1024,
       videoRevision: 2)
     _ = await session.receive(.media(late, generation: generation))
+    let drained = ContinuousClock.now + .seconds(1)
+    while await session.pendingMediaBytes != 0, ContinuousClock.now < drained {
+      await Task.yield()
+    }
     inputAssertEqual(backend.videoPTS.count, 0)
     inputAssertEqual(await session.pendingMediaBytes, 0)
     await session.stop()

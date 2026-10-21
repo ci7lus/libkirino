@@ -11,7 +11,12 @@ actor PiPVideoBranch {
     let identity: PresentationIdentity
     let plan: PiPCaptionPlan
     let selection: UInt64
-    init(_ media: OwnedMedia, identity: PresentationIdentity, plan: PiPCaptionPlan) {
+    let stationary: Bool
+    init(
+      _ media: OwnedMedia, identity: PresentationIdentity, plan: PiPCaptionPlan,
+      stationary: Bool = false
+    ) {
+      self.stationary = stationary
       selection = media.videoRevision
       self.media = media
       self.identity = identity
@@ -19,8 +24,9 @@ actor PiPVideoBranch {
     }
     init(
       source: DisplayImageSource, identity: PresentationIdentity, plan: PiPCaptionPlan,
-      selection: UInt64
+      selection: UInt64, stationary: Bool = false
     ) {
+      self.stationary = stationary
       ownedSource = source
       self.identity = identity
       self.plan = plan
@@ -52,6 +58,7 @@ actor PiPVideoBranch {
     let video: CompositedVideo
     let results: [CaptionRenderResult]
     let selection: UInt64
+    let stationary: Bool
     var surface: UInt32? {
       CMSampleBufferGetImageBuffer(video.sample)
         .flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }
@@ -145,7 +152,7 @@ actor PiPVideoBranch {
   }
   func offer(
     _ media: OwnedMedia, scope: PresentationScope, captionScope: CaptionScope,
-    timeline: CaptionTimeline?, catalog: PlaybackCatalog
+    timeline: CaptionTimeline?, catalog: PlaybackCatalog, stationary: Bool = false
   ) async {
     guard active, media.kind == .video, let sampleID = media.sampleID,
       media.workerGeneration == scope.generation, media.trackID.sourceID == scope.sourceID,
@@ -187,24 +194,30 @@ actor PiPVideoBranch {
       return
     }
     if pending != nil { dropped += 1 }
-    pending = Job(media, identity: identity, plan: plan)
+    pending = Job(media, identity: identity, plan: plan, stationary: stationary)
     launch()
     await capacity(running.count < limits.maxPiPInFlight || pending == nil)
   }
   func recover(
     scope: PresentationScope, captionScope: CaptionScope,
     timeline: CaptionTimeline?, catalog: PlaybackCatalog, videoRevision: UInt64,
-    position: CMTime, force: Bool = false
+    position: CMTime, force: Bool = false, stationary: Bool = false
   ) async {
     guard force || self.scope != scope else { return }
-    let sources = (history + Array(ready.values)).filter {
+    let scope = stationary ? frozen?.video.identity.scope ?? scope : scope
+    let observed = stationary ? await observedFrame()?.0 : nil
+    let candidates = (history + Array(ready.values)).filter {
       $0.selection == videoRevision && $0.video.identity.scope.generation == scope.generation
-        && CMTimeCompare(
-          CMTimeAdd($0.video.identity.pts.cmTime, $0.video.identity.duration.cmTime),
-          position) > 0
+        && (stationary
+          || CMTimeCompare(
+            CMTimeAdd($0.video.identity.pts.cmTime, $0.video.identity.duration.cmTime),
+            position) > 0)
     }.sorted { CMTimeCompare($0.video.identity.pts.cmTime, $1.video.identity.pts.cmTime) < 0 }
       .map(\.source)
+    let still = observed?.source ?? frozen?.source ?? candidates.last
+    let sources = stationary ? still.map { [$0] } ?? [] : candidates
     await clear()
+    if force { _ = await output.flushPictureInPicture() }
     self.scope = scope
     let token = revision
     for source in sources {
@@ -229,7 +242,9 @@ actor PiPVideoBranch {
           pixelHeight: Int32(CVPixelBufferGetHeight(source.pixelBuffer))))
       guard token == revision else { return }
       if pending != nil { dropped += 1 }
-      pending = Job(source: owned, identity: identity, plan: plan, selection: videoRevision)
+      pending = Job(
+        source: owned, identity: identity, plan: plan, selection: videoRevision,
+        stationary: stationary)
       launch()
     }
     await capacity(active && (running.count < limits.maxPiPInFlight || pending == nil))
@@ -265,11 +280,19 @@ actor PiPVideoBranch {
           let video = try await compositor.compose(
             sample: source.sample,
             identity: job.identity, captions: receipt)
+          if job.stationary {
+            if let array = CMSampleBufferGetSampleAttachmentsArray(
+              video.sample, createIfNecessary: true) as? [NSMutableDictionary]
+            {
+              array.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
+            }
+          }
           if token == revision { lastFailure = nil }
           await completed(
             id, token: token,
             frame: Frame(
-              source: source, video: video, results: results, selection: job.selection
+              source: source, video: video, results: results,
+              selection: job.selection, stationary: job.stationary
             ))
         } catch {
           if token == revision { lastFailure = Self.failure(error) }
@@ -311,7 +334,8 @@ actor PiPVideoBranch {
     defer { pumping = false }
     if let (frame, _) = await observedFrame() {
       displayedSurface = frame.surface
-      _ = await confirm(frame)
+      let receipt = await confirm(frame)
+      if frozen?.video.identity == frame.video.identity { frozenCaption = receipt }
       let pts = frame.video.identity.pts.cmTime
       history.removeAll { CMTimeCompare($0.video.identity.pts.cmTime, pts) < 0 }
     }
@@ -326,7 +350,9 @@ actor PiPVideoBranch {
       guard token == revision else { return }
       let end = CMTimeAdd(
         frame.video.identity.pts.cmTime, frame.video.identity.duration.cmTime)
-      let late = position.isNumeric && end.isNumeric && CMTimeCompare(end, position) <= 0
+      let late =
+        !frame.stationary && position.isNumeric && end.isNumeric
+        && CMTimeCompare(end, position) <= 0
       let current = await captions.videoResultsAreCurrent(frame.results)
       guard token == revision else { return }
       let older =
@@ -346,6 +372,10 @@ actor PiPVideoBranch {
         lastEnqueued = frame.video.identity.pts.cmTime
         submittedEnd = end
         history.append(frame)
+        if frame.stationary {
+          frozen = frame
+          frozenCaption = nil
+        }
         while history.count > limits.maxPiPRetainedFrames,
           let remove = history.firstIndex(where: { $0.surface != displayedSurface })
         {

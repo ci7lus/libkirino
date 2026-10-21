@@ -612,7 +612,24 @@ public actor PlaybackSession {
     pipEnabled = enabled
     await pipBranch.setEnabled(enabled)
     run?.worker.events.admission.configurePiP(enabled: enabled, ready: pipReady)
+    let token = generation
+    let position = await output.currentTime
+    guard token == generation, pipEnabled == enabled else { return }
+    let candidates = history.samples.filter { $0.kind == .video && acceptsVideo($0) }
+    let seed =
+      candidates.last(where: {
+        CMTimeCompare(CMSampleBufferGetPresentationTimeStamp($0.sample), position) <= 0
+      }) ?? candidates.first
+    if enabled, let catalog, let seed {
+      await pipBranch.offer(
+        seed,
+        scope: PresentationScope(
+          sourceID: catalog.sourceID, generation: generation, epoch: epoch),
+        captionScope: captionScope, timeline: captions, catalog: catalog,
+        stationary: state != .playing && state != .buffering)
+    }
   }
+
   private func pipCapacityChanged(_ ready: Bool) {
     pipReady = ready
     run?.worker.events.admission.configurePiP(enabled: pipEnabled, ready: ready)
@@ -974,13 +991,23 @@ public actor PlaybackSession {
     let changed = try await captionCoordinator.setTarget(target, output: outputID)
     guard changed else { return }
     if outputID == .pictureInPicture {
-      await pipBranch.configurationChanged()
+      await refreshPiPConfiguration()
       return
     }
     captionRevision &+= 1
     captionPresentation.revise(captionScope)
     await videoSurface?.setGeometry(mode: target.mode)
     requestCaptions(at: await output.currentTime)
+  }
+  private func refreshPiPConfiguration() async {
+    guard pipEnabled, let catalog else { return }
+    await pipBranch.recover(
+      scope: PresentationScope(
+        sourceID: catalog.sourceID, generation: generation, epoch: epoch),
+      captionScope: captionScope, timeline: captions, catalog: catalog,
+      videoRevision: videoRevision,
+      position: await output.currentTime, force: true,
+      stationary: state != .playing && state != .buffering)
   }
   public func setCaptionSettings(_ value: CaptionSettings, for plane: CaptionPlane) async throws {
     guard value.isValid else { throw PlaybackFailure.invalidValue }
@@ -990,7 +1017,7 @@ public actor PlaybackSession {
     let scope = captionScope
     captionPresentation.revise(scope)
     let revisions = await captionCoordinator.setSettings(value, plane: plane)
-    if pipEnabled { await pipBranch.configurationChanged() }
+    if pipEnabled { await refreshPiPConfiguration() }
     guard scope == captionScope else { return }
     if !holdingFrozen, let catalog {
       let component = value.selectedComponent(in: catalog.tracks, plane: plane)
@@ -1324,6 +1351,14 @@ public actor PlaybackSession {
       return
     }
     guard state == .ready || state == .paused else { throw PlaybackFailure.invalidState }
+    if pipEnabled, let catalog {
+      await pipBranch.recover(
+        scope: PresentationScope(
+          sourceID: catalog.sourceID, generation: generation, epoch: epoch),
+        captionScope: captionScope, timeline: captions, catalog: catalog,
+        videoRevision: videoRevision,
+        position: await output.currentTime)
+    }
     setState(.playing)
     if anchored { await applyRate() }
     startTimer()
@@ -1871,18 +1906,6 @@ public actor PlaybackSession {
         media.releasePiPStaging()
       }
       if !media.normalStaged { return true }
-      if media.kind == .video, anchored {
-        let outputEpoch = epoch
-        let position = await output.currentTime
-        guard outputEpoch == epoch, event.generation == generation, acceptsVideo(media)
-        else {
-          return true
-        }
-        if videoIsLate(media, at: position) {
-          droppedVideoFrames += 1
-          return true
-        }
-      }
       guard pending.canAppend(media) else {
         if startup == .waitingForAudio {
           startup = .waitingForMedia

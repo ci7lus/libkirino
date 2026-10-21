@@ -31,3 +31,7 @@ targets:
     settings:
       TARGETED_DEVICE_FAMILY: '1,2'
       INFOPLIST_KEY_UILaunchScreen_Generation: YES
+    info:
+      path: KirinoIOS-Info.plist
+      properties:
+        UIBackgroundModes: [audio]

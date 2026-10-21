@@ -2,6 +2,7 @@
 import AVFoundation
 import KirinoPlayer
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor @Observable final class PlayerModel {
   var session: PlaybackSession?
@@ -15,6 +16,25 @@ import SwiftUI
   var rate = 1.0
   var volume = 1.0
   var live = false
+  var imageDocument: SnapshotDocument?
+  var exportImage = false
+  #if os(iOS)
+    var pip: PictureInPictureAdapter?
+    var audioSession: AudioSessionAdapter?
+    var pipStatus = "unavailable"
+    var audioStatus = "inactive"
+  #endif
+
+  func captureImage() async {
+    guard let session else { return }
+    do {
+      let image = try await session.captureImage(ImageCaptureRequest(encoding: .png))
+      guard let data = image.encodedData else { return }
+      imageDocument = SnapshotDocument(data: data)
+      exportImage = true
+    } catch { status = String(describing: error) }
+  }
+
   var catalog: PlaybackCatalog? {
     didSet { refreshReceivedSummary() }
   }
@@ -30,7 +50,8 @@ import SwiftUI
     let label = "Received selected service p/f: "
     guard let received = receivedInformation, let catalog,
       received.stamp.observation?.source == catalog.sourceID,
-      let service = received.services.first(where: { $0.actual && $0.id == catalog.serviceID })
+      let service = received.services.first(where: { $0.actual && $0.id == catalog.serviceID }
+      )
     else {
       receivedSummary = label + "unknown"
       return
@@ -47,7 +68,8 @@ import SwiftUI
         let names = programs.filter { $0.following == following }.flatMap {
           $0.shortEvents.map { "\($0.language): \($0.name.utf8)" }
         }.joined(separator: " / ")
-        return "\(following ? "Following" : "Current"): \(names.isEmpty ? "unknown" : names)"
+        return
+          "\(following ? "Following" : "Current"): \(names.isEmpty ? "unknown" : names)"
       }.joined(separator: " / ")
   }
 
@@ -107,7 +129,32 @@ import SwiftUI
 
   func start() async {
     let session = await PlaybackSession()
+    guard self.session == nil else { return }
     self.session = session
+    #if os(iOS)
+      let pip = PictureInPictureAdapter(session: session)
+      pip.restoreUserInterface = { await SampleAudioSession.restoreWindow() }
+      self.pip = pip
+      let audio = AudioSessionAdapter(
+        session: session,
+        audioSession: SampleAudioSession.session, policy: .manual)
+      audio.prepareForResume = { (try? SampleAudioSession.activate()) != nil }
+      audio.startObserving()
+      self.audioSession = audio
+      let pipUpdates = Task {
+        for await update in pip.updates() { pipStatus = String(describing: update.state) }
+      }
+      let audioUpdates = Task {
+        for await update in audio.updates() {
+          audioStatus =
+            "\(update.state) / route accepted \(update.routeAccepted) / \(update.multichannelDeclaration)"
+        }
+      }
+      defer {
+        pipUpdates.cancel()
+        audioUpdates.cancel()
+      }
+    #endif
     let information = Task {
       for await update in session.informationUpdates() {
         await refreshInformation(session, update: update)
@@ -118,8 +165,7 @@ import SwiftUI
       if case .state(let value) = event { status = String(describing: value) }
       if case .catalog(let value) = event { catalog = value }
     }
-    await session.stop()
-    self.session = nil
+
   }
 
   func setVisible(_ visible: Bool, plane: CaptionPlane) async {
@@ -137,6 +183,9 @@ import SwiftUI
       } else {
         source = .file(URL(fileURLWithPath: input))
       }
+      #if os(iOS)
+        try SampleAudioSession.activate()
+      #endif
       catalog = try await session.prepare(source)
       try await session.play()
     } catch { status = String(describing: error) }
@@ -172,6 +221,27 @@ struct PlayerView: View {
         Button("Stop") { Task { await model.session?.stop() } }
       }
       HStack {
+        Button("Save PNG") { Task { await model.captureImage() } }
+        #if os(iOS)
+          Button("Start PiP") {
+            Task {
+              do { try await model.pip?.start() } catch {
+                model.pipStatus = String(describing: error)
+              }
+            }
+          }
+          Button("End PiP") { Task { await model.pip?.stop() } }
+          Button("Declare multichannel") {
+            do { try model.audioSession?.configureMultichannel(true) } catch {
+              model.audioStatus = String(describing: error)
+            }
+          }
+        #endif
+      }
+      #if os(iOS)
+        Text("PiP: \(model.pipStatus); audio: \(model.audioStatus)").font(.caption)
+      #endif
+      HStack {
         Toggle("Mute", isOn: $model.muted)
           .onChange(of: model.muted) { _, value in
             Task { await model.session?.setMuted(value) }
@@ -199,6 +269,13 @@ struct PlayerView: View {
         Task { try? await model.session?.setRate(value) }
       }
     }.padding().task { await model.start() }
+      .fileExporter(
+        isPresented: $model.exportImage, document: model.imageDocument,
+        contentType: .png, defaultFilename: "kirino-frame"
+      ) { result in
+        if case .failure(let error) = result { model.status = String(describing: error) }
+        model.imageDocument = nil
+      }
   }
 }
 
@@ -314,3 +391,18 @@ struct PlayerView: View {
     }
   }
 #endif
+
+struct SnapshotDocument: FileDocument {
+  static var readableContentTypes: [UTType] { [.png] }
+  let data: Data
+  init(data: Data) { self.data = data }
+  init(configuration: ReadConfiguration) throws {
+    guard let data = configuration.file.regularFileContents else {
+      throw CocoaError(.fileReadCorruptFile)
+    }
+    self.data = data
+  }
+  func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+    FileWrapper(regularFileWithContents: data)
+  }
+}

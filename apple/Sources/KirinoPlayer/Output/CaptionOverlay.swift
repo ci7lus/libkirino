@@ -87,6 +87,28 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
   private var applied: AppliedCaptionSnapshot?
   var appliedCaption: AppliedCaptionSnapshot? { lock.withLock { applied } }
   var captionIsApplying: Bool { lock.withLock { inFlight } }
+  struct CaptureSnapshot: Sendable {
+    let receipt: AppliedCaptionSnapshot?
+    let stamp: VideoObservationStamp
+    let lifecycle: UInt64
+    let isApplying: Bool
+    func matches(_ other: Self) -> Bool {
+      !isApplying && !other.isApplying && lifecycle == other.lifecycle
+        && stamp.revision == other.stamp.revision
+    }
+  }
+  func captureSnapshot() -> CaptureSnapshot {
+    lock.withLock {
+      CaptureSnapshot(
+        receipt: applied,
+        stamp: VideoObservationStamp(
+          revision: sequence,
+          uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds),
+        lifecycle: lifecycle,
+        isApplying: inFlight || pending != nil || pendingVisibility != nil
+          || pendingControl != nil)
+    }
+  }
   func seal(scope: CaptionScope) {
     lock.withLock {
       guard scope == self.scope else { return }

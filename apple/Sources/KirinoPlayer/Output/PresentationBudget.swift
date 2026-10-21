@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+
+final class PresentationBudget: @unchecked Sendable {
+  struct Usage: Sendable {
+    let owners: Int
+    let bytes: Int
+    let peakBytes: Int
+  }
+  private let lock = NSLock()
+  let maxOwners: Int
+  let maxBytes: Int
+  private var owners = 0, bytes = 0, peakBytes = 0
+  init(maxOwners: Int = 4, maxBytes: Int = 128 * 1024 * 1024) {
+    precondition(maxOwners > 0 && maxBytes > 0)
+    self.maxOwners = maxOwners
+    self.maxBytes = maxBytes
+  }
+  var usage: Usage { lock.withLock { Usage(owners: owners, bytes: bytes, peakBytes: peakBytes) } }
+  func reserve(bytes count: Int) throws -> PresentationLease {
+    try lock.withLock {
+      guard count > 0, count <= maxBytes, bytes <= maxBytes - count else {
+        throw ImageCaptureFailure.limit
+      }
+      guard owners < maxOwners else { throw ImageCaptureFailure.busy }
+      bytes += count
+      owners += 1
+      peakBytes = max(peakBytes, bytes)
+      return PresentationLease(budget: self, bytes: count)
+    }
+  }
+  fileprivate func adjust(from old: Int, to new: Int) throws {
+    try lock.withLock {
+      guard new > 0, new <= maxBytes, bytes - old <= maxBytes - new else {
+        throw ImageCaptureFailure.limit
+      }
+      bytes = bytes - old + new
+      peakBytes = max(peakBytes, bytes)
+    }
+  }
+  fileprivate func refund(_ count: Int) {
+    lock.withLock {
+      bytes -= count
+      owners -= 1
+    }
+  }
+}
+
+final class PresentationLease: NSObject, @unchecked Sendable {
+  static var attachmentKey: CFString { "org.libkirino.private.presentation-lease" as CFString }
+  private let budget: PresentationBudget
+  private let lock = NSLock()
+  private var bytes: Int
+  fileprivate init(budget: PresentationBudget, bytes: Int) {
+    self.budget = budget
+    self.bytes = bytes
+  }
+  func adjust(to actual: Int) throws {
+    try lock.withLock {
+      try budget.adjust(from: bytes, to: actual)
+      bytes = actual
+    }
+  }
+  deinit { budget.refund(bytes) }
+}

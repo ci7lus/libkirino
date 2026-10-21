@@ -236,6 +236,55 @@ public actor PlaybackSession {
       scope: scope, output: outputID)
   }
 
+  func acquireImageSource(output outputID: CaptionOutputID, includeCaptions: Bool) async throws
+    -> DisplayImageSource
+  {
+    let token = generation
+    let timeline = epoch
+    guard source != nil, state != .idle, state != .failed else {
+      throw ImageCaptureFailure.unavailable(.noDisplayedVideo)
+    }
+    let acquired = try await ImageCapture.acquire(
+      includeCaptions: includeCaptions,
+      mailbox: captionPresentation, budget: presentationBudget,
+      isCurrent: { [self] in await imageAcquisitionIsCurrent(token, timeline: timeline) },
+      observe: { [self] in
+        try await imageObservation(output: outputID)
+      }
+    )
+    guard token == generation, timeline == epoch, state != .idle else {
+      throw ImageCaptureFailure.stale
+    }
+    return acquired
+  }
+  private func imageAcquisitionIsCurrent(_ token: UInt64, timeline: UInt64) -> Bool {
+    token == generation && timeline == epoch && state != .idle && state != .failed
+  }
+  private func imageObservation(output outputID: CaptionOutputID) async throws -> ObservedVideo {
+    if outputID == .normal, holdingFrozen, let video = await output.frozenVideo,
+      let pixel = CMSampleBufferGetImageBuffer(video.sample)
+    {
+      return ObservedVideo(
+        pixelBuffer: pixel, sample: video.sample, identity: video.identity,
+        output: outputID,
+        stamp: VideoObservationStamp(
+          revision: generation,
+          uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds))
+    }
+    switch await observeDisplayedVideo(output: outputID) {
+    case .available(let video): return video
+    case .unavailable(let reason):
+      switch reason {
+      case .stale: throw ImageCaptureFailure.stale
+      case .noDisplayedVideo: throw ImageCaptureFailure.unavailable(.noDisplayedVideo)
+      case .runningObservationUnavailable:
+        throw ImageCaptureFailure.unavailable(.runningObservationUnavailable)
+      case .ambiguousSample: throw ImageCaptureFailure.unavailable(.ambiguousSample)
+      case .rendererFailed: throw ImageCaptureFailure.unavailable(.outputUnavailable)
+      }
+    }
+  }
+
   public func presentationInformation() async -> PresentationSnapshot {
     await presentedReceipt().0
   }
@@ -273,6 +322,7 @@ public actor PlaybackSession {
   private var peakAudioStagingBytes = 0, peakVideoStagingBytes = 0
   private var diagnosticCount = 0
   private var limitCount = 0
+  private let presentationBudget = PresentationBudget()
   private let output: AppleOutput
   private let videoSurface: VideoSurface?
   @MainActor public let captionOverlay: CaptionOverlay

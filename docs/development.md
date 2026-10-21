@@ -2,13 +2,13 @@
 
 KirinoMacはファイル・HTTP入力を使ってKirinoPlayerを操作するサンプルアプリです。入力形式と機能の組み合わせは[対応表](support-matrix.md)を参照してください。以下のコマンドはリポジトリのルートで実行します。
 
-## サンプルアプリをビルドする
+## サンプルアプリを起動する
 
-Apple SiliconのMacでは、次のコマンドで依存ライブラリとサンプルアプリをビルドします。
+Apple SiliconのMacでは次のコマンドでSDKとアプリをビルドし、KirinoMacを開きます。
 
 ```sh
-python3 scripts/dependencies.py build --destination macos-arm64 --verify
-python3 scripts/apple_consumer.py build --destination macos-arm64 --deps-prefix .local/prefix/macos-arm64
+./scripts/build_macos_app.sh
+open .local/build/package-consumer/xcode/Build/Products/Debug/KirinoMac.app
 ```
 
 ## 変更に対応する試験を実行する

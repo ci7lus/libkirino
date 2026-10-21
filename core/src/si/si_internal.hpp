@@ -11,6 +11,12 @@
 #include <kirino/analysis.h>
 #include <kirino/timing.h>
 
+namespace kirino::broadcast {
+class BroadcastLease;
+struct CatalogContent;
+} // namespace kirino::broadcast
+struct KirinoBroadcast;
+
 namespace kirino::timing {
 class ClockJournal;
 struct PFHistory;
@@ -168,6 +174,13 @@ struct KirinoSISnapshot {
 struct KirinoAnalysis {
   std::atomic<size_t> references{1};
   KirinoAnalysisConfig config;
+  KirinoBroadcast *broadcast = nullptr;
+  std::map<uint16_t, std::unique_ptr<kirino::broadcast::BroadcastLease>> broadcast_pids;
+  std::shared_ptr<const kirino::broadcast::CatalogContent> broadcast_subscription_content;
+  uint64_t broadcast_subscription_generation = UINT64_MAX;
+  size_t broadcast_retained = 0;
+  std::set<uint16_t> broadcast_subscriptions;
+  void update_broadcast_subscriptions();
   std::unique_ptr<kirino::timing::ClockJournal> clocks;
   KirinoSourceIdentity *identity = nullptr;
   // The paired program plane writes this handle's one roster lease.

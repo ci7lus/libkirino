@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "broadcast/collector.hpp"
 #include "catalog/catalog_internal.hpp"
 #include "input/input_internal.hpp"
 #include "si_internal.hpp"
@@ -8,7 +9,7 @@
 using namespace kirino::analysis;
 
 KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c, KirinoAnalysis *borrowed)
-    : config(c), assembler({188, 4096, 260, 16}) {
+    : config(c), assembler({188, 4096, 405, 16}) {
   programs_only = borrowed != nullptr;
   owns_roster = !borrowed;
   if (config.mode != KIRINO_ANALYSIS_FINITE && config.mode != KIRINO_ANALYSIS_CONTINUOUS)
@@ -71,13 +72,15 @@ KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c, KirinoAnalysis *borrowed)
 }
 
 KirinoAnalysis::~KirinoAnalysis() {
+  if (broadcast)
+    (void)kirino_analysis_set_broadcast(this, nullptr, nullptr);
   if (owns_roster)
     identity->catalog->detach(roster_owner);
   kirino_source_identity_release(identity);
 }
 
 size_t KirinoAnalysis::retained_bytes() const {
-  return budget->usage().wire + framing.size() + assembler.retained_bytes();
+  return budget->usage().wire + framing.size() + assembler.retained_bytes() - broadcast_retained;
 }
 
 size_t KirinoAnalysis::section_count() const { return catalog_sections; }
@@ -135,6 +138,9 @@ void KirinoAnalysis::pump(bool eof) {
       stride = 0;
       kirino::timing::clock_attempt(*this, [](auto &clock) { clock.discontinuity(); });
       assembler.reset();
+      broadcast_retained = 0;
+      if (broadcast)
+        broadcast->note_gap(KIRINO_ACQUISITION_REASON_INCOMPLETE);
       partial_kinds.clear();
       refresh_state();
       continue;
@@ -157,10 +163,21 @@ void KirinoAnalysis::observe(std::span<const uint8_t> packet, uint64_t offset) {
   ++sequence;
   kirino::timing::clock_attempt(*this,
                                 [&](auto &clock) { clock.observe(packet, offset, sequence); });
+  update_broadcast_subscriptions();
+  auto packet_pid = uint16_t(((packet[1] & 31) << 8) | packet[2]);
+  auto old_retained =
+      broadcast_pids.contains(packet_pid) ? assembler.retained_bytes(packet_pid) : 0;
   auto result = assembler.feed_packet(bytes(packet), offset);
+  if (broadcast_pids.contains(packet_pid))
+    broadcast_retained = broadcast_retained - old_retained + assembler.retained_bytes(packet_pid);
   using S = kirino::broadcast::TSSectionStatus;
-  if (result.status == S::capacity_exceeded)
+  if (result.status == S::capacity_exceeded) {
+    if (broadcast && broadcast_pids.contains(packet_pid)) {
+      broadcast->note_gap(KIRINO_ACQUISITION_REASON_LIMIT);
+      return;
+    }
     throw Limit{};
+  }
   if (result.status == S::malformed)
     ++invalid_sections;
   for (const auto &section : result.sections) {
@@ -186,6 +203,40 @@ void KirinoAnalysis::observe(std::span<const uint8_t> packet, uint64_t offset) {
       }
     }
   }
+  if (broadcast)
+    for (const auto &section : result.sections) {
+      std::shared_ptr<const SectionData> receipt;
+      if (section.bytes.size() >= 8) {
+        auto id = std::to_integer<uint8_t>(section.bytes[0]);
+        auto ext = uint16_t((std::to_integer<uint16_t>(section.bytes[3]) << 8) |
+                            std::to_integer<uint16_t>(section.bytes[4]));
+        auto key = TableKey{section.pid, ext, 0, 0, id};
+        if (id == 0x42 && section.bytes.size() >= 11) {
+          key.tsid = ext;
+          key.onid = uint16_t((std::to_integer<uint16_t>(section.bytes[8]) << 8) |
+                              std::to_integer<uint16_t>(section.bytes[9]));
+        }
+        auto table = tables.find(key);
+        if (table != tables.end()) {
+          auto number = std::to_integer<uint8_t>(section.bytes[6]);
+          for (auto *parts : {&table->second.published, &table->second.pending}) {
+            auto found = parts->find(number);
+            if (found != parts->end() && found->second.raw() == section.bytes) {
+              receipt = found->second.data;
+              break;
+            }
+          }
+        }
+      }
+      KirinoServiceID service{};
+      if (section.bytes.size() >= 8 && std::to_integer<uint8_t>(section.bytes[0]) == 2 &&
+          current_pat) {
+        auto sid = uint16_t((std::to_integer<uint16_t>(section.bytes[3]) << 8) |
+                            std::to_integer<uint16_t>(section.bytes[4]));
+        service = identity->catalog->service(roster_owner, {current_pat->extension, sid});
+      }
+      broadcast->enqueue(section, std::move(receipt), service);
+    }
   uint16_t pid = uint16_t(((packet[1] & 31) << 8) | packet[2]);
   auto fragment = assembler.partial_section(pid);
   std::optional<unsigned> kind;
@@ -231,6 +282,9 @@ void KirinoAnalysis::begin_epoch(uint64_t offset, KirinoObservationID *out) {
 }
 
 void KirinoAnalysis::reset_epoch(uint64_t offset, KirinoObservationID next) {
+  if (broadcast)
+    broadcast->reset(next);
+  broadcast_retained = 0;
   for (auto pid : pmt_pids)
     assembler.unsubscribe(pid);
   assembler.reset();
@@ -323,8 +377,78 @@ void KirinoAnalysis::discard_input(size_t remaining) {
   front_offset = next_offset;
   framing.clear();
   assembler.reset();
+  broadcast_retained = 0;
+  if (broadcast)
+    broadcast->note_gap(KIRINO_ACQUISITION_REASON_INCOMPLETE);
   partial_kinds.clear();
   stride = skip = 0;
   limited_kinds |= 31;
   refresh_state();
+}
+
+void KirinoAnalysis::update_broadcast_subscriptions() {
+  using namespace kirino::broadcast;
+  std::set<uint16_t> desired;
+  std::shared_ptr<const CatalogContent> content;
+  uint64_t generation = 0;
+  if (broadcast) {
+    auto root = broadcast->load_publication();
+    std::lock_guard lock(broadcast->ingress_mutex);
+    generation = broadcast->generation;
+    content = root->catalog;
+    if (broadcast_subscription_content == content &&
+        broadcast_subscription_generation == generation)
+      return;
+    auto mask = broadcast->request.mask;
+    if (mask)
+      desired.insert(0x24);
+    if (mask & KIRINO_BROADCAST_RAW)
+      desired.insert(broadcast->request.raw_pids.begin(), broadcast->request.raw_pids.end());
+    if (mask && content) {
+      desired.insert(content->pmt_pids.begin(), content->pmt_pids.end());
+      for (auto &[id, service] : content->service_index) {
+        (void)id;
+        desired.insert(service->view.pmt_pid);
+        if (mask & (KIRINO_BROADCAST_RESOURCES | KIRINO_BROADCAST_EVENTS))
+          for (auto &c : service->components)
+            desired.insert(c.pid);
+      }
+    }
+  }
+  auto si_owned = [&](uint16_t pid) {
+    return pid == 0 || pid == 0x11 || pid == 0x12 || pid == 0x14 || pmt_pids.contains(pid);
+  };
+  for (auto it = broadcast_pids.begin(); it != broadcast_pids.end();) {
+    if (!desired.contains(it->first) || si_owned(it->first)) {
+      broadcast_retained -= assembler.retained_bytes(it->first);
+      if (!si_owned(it->first))
+        assembler.unsubscribe(it->first);
+      it = broadcast_pids.erase(it);
+    } else
+      ++it;
+  }
+  bool subscribed_all = true;
+  if (broadcast)
+    for (auto pid : desired) {
+      if (si_owned(pid) || broadcast_pids.contains(pid))
+        continue;
+      try {
+        auto lease = broadcast->budget->reserve(assembler.maximum_pid_storage());
+        auto status = assembler.subscribe(pid);
+        if (status != TSSectionStatus::accepted && status != TSSectionStatus::duplicate)
+          throw kirino::api::Error{KIRINO_LIMIT};
+        broadcast_pids.emplace(pid, std::move(lease));
+        broadcast_retained += assembler.retained_bytes(pid);
+      } catch (const kirino::api::Error &error) {
+        if (error.status != KIRINO_LIMIT)
+          throw;
+        std::lock_guard lock(broadcast->ingress_mutex);
+        broadcast->gap_locked(KIRINO_ACQUISITION_REASON_LIMIT);
+        ++broadcast->diagnostics.ingress_dropped;
+        subscribed_all = false;
+      }
+    }
+  broadcast_subscription_content = std::move(content);
+  broadcast_subscription_generation = subscribed_all ? generation : UINT64_MAX;
+  broadcast_subscriptions = std::move(desired);
 }

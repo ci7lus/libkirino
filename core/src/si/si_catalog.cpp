@@ -312,14 +312,19 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
       throw Limit{};
     for (auto pid : pmt_pids)
       if (!selected.contains(pid)) {
-        assembler.unsubscribe(pid);
+        if (!broadcast_subscriptions.contains(pid))
+          assembler.unsubscribe(pid);
         partial_kinds.erase(pid);
       }
     for (auto pid : selected)
-      if (!pmt_pids.contains(pid) &&
-          assembler.subscribe(pid) != broadcast::TSSectionStatus::accepted)
-        throw Limit{};
+      if (!pmt_pids.contains(pid)) {
+        auto status = assembler.subscribe(pid);
+        if (status != broadcast::TSSectionStatus::accepted &&
+            status != broadcast::TSSectionStatus::duplicate)
+          throw Limit{};
+      }
     pmt_pids = std::move(selected);
+    broadcast_subscription_generation = UINT64_MAX;
     current_pat = key;
     if (!program_authority)
       identity->catalog->pat(roster_owner, key.extension, catalog.snapshot()->programs);

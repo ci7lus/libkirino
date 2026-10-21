@@ -30,11 +30,13 @@
 | --- | --- |
 | TS・MMTの入力判定 | ARIB STD-B32 3.5版第3部3.3〜3.7節、STD-B60 1.14-E1版6.3.2節・6.4.1.1節 |
 | TSの取得範囲 | ARIB STD-B31 2.2版表3-4、STD-B20 3.0版、TR-B14 6.9版第4巻30.3.1節、TR-B15 6.8版第1部第4巻30.3.1節・12.4〜12.6節 |
+| BIT・データカルーセル | ARIB STD-B10 5.7版第2部5.2.13節・6.2.14節・6.2.36節・6.2.43節、STD-B24 6.4-E1版第2部9.1.2節、ISO/IEC 13818-6、RFC 1950 |
 
 ## 組み込みの参照先
 
 - [コアC API](api/core.md)
 - [Apple入力API](api/apple-input.md)
 - [Apple再生API](api/apple-playback.md)
+- [TSデータ放送](guides/ts-broadcast-data.md)
 - [開発・試験・Finder拡張のビルド](development.md)
 - [SDKの再ビルド](../packaging/REBUILD.md)

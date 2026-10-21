@@ -8,6 +8,7 @@ enum class Work {
   text_decode,
   raw_copy,
   collection_build,
+  index_build,
   assembly,
   clock_snapshot,
   clock_publication
@@ -15,13 +16,16 @@ enum class Work {
 #ifdef KIRINO_SI_TEST_WORK
 struct WorkCounts {
   size_t parse = 0, text_decode = 0, raw_copy = 0, collection_build = 0, assembly = 0,
-         clock_snapshot = 0, clock_publication = 0;
+         clock_snapshot = 0, clock_publication = 0, index_build = 0;
 };
 
 inline thread_local WorkCounts work_counts;
 
 inline void count_work(Work kind, size_t n = 1) {
   switch (kind) {
+  case Work::index_build:
+    work_counts.index_build += n;
+    break;
   case Work::parse:
     work_counts.parse += n;
     break;

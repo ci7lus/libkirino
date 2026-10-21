@@ -2,6 +2,7 @@
 #pragma once
 
 #include "kirino/catalog.h"
+#include "table_parser.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -108,6 +109,17 @@ public:
                                                 std::uint64_t source_offset) noexcept;
   void reset() noexcept;
 
+  [[nodiscard]] std::size_t maximum_pid_storage() const noexcept {
+    return limits_.max_section_bytes + sizeof(PIDState) + 64;
+  }
+
+  [[nodiscard]] std::size_t retained_bytes(uint16_t pid) const noexcept {
+    auto it = pids_.find(pid);
+    if (it == pids_.end())
+      return 0;
+    return it->second.partial.size() + (it->second.has_previous_packet ? 188u : 0u);
+  }
+
   [[nodiscard]] std::size_t retained_bytes() const noexcept { return retained_bytes_; }
 
   [[nodiscard]] std::span<const std::byte> partial_section(std::uint16_t pid) const noexcept {
@@ -162,6 +174,11 @@ struct AdditionalAribBXMLInfo {
   std::vector<std::byte> raw;
 };
 
+struct ProgramMapDescriptor {
+  uint8_t tag = 0;
+  std::vector<std::byte> payload;
+};
+
 struct ProgramMapComponent {
   std::uint16_t pmt_pid = 0;
   std::uint16_t elementary_pid = 0;
@@ -170,6 +187,8 @@ struct ProgramMapComponent {
   std::optional<std::uint16_t> data_component_id;
   std::optional<std::uint8_t> caption_timing;
   std::optional<AdditionalAribBXMLInfo> bxml_info;
+  std::optional<si::DataContentInfo> data_content_info;
+  std::vector<ProgramMapDescriptor> descriptors;
   std::vector<KirinoLanguageView> languages;
   std::optional<std::uint8_t> audio_component_type;
   std::optional<bool> main_component;
@@ -183,6 +202,7 @@ struct ProgramMapSection {
   std::uint8_t last_section_number = 0;
   std::uint16_t pcr_pid = 0x1fff;
   std::vector<ProgramMapComponent> components;
+  std::vector<ProgramMapDescriptor> descriptors;
 };
 
 struct ProgramMapLimits {

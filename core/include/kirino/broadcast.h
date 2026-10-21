@@ -1,0 +1,201 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#ifndef KIRINO_BROADCAST_H
+#define KIRINO_BROADCAST_H
+#include "analysis.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct KirinoBroadcast KirinoBroadcast;
+typedef struct KirinoBroadcastSnapshot KirinoBroadcastSnapshot;
+
+enum {
+  KIRINO_BROADCAST_CATALOG = 1u,
+  KIRINO_BROADCAST_RAW = 2u,
+  KIRINO_BROADCAST_RESOURCES = 4u,
+  KIRINO_BROADCAST_EVENTS = 8u
+};
+
+typedef struct {
+  size_t max_retained_bytes, max_handles;
+  size_t max_ingress_sections, max_ingress_bytes, max_process_sections;
+  size_t max_services, max_components, max_modules, max_blocks_per_module;
+  size_t max_wire_module_bytes, max_expanded_module_bytes, max_metadata_bytes;
+  size_t max_resources, max_module_resources, max_multipart_depth;
+  size_t max_raw_sections, max_raw_bytes, max_raw_page_sections, max_raw_page_bytes;
+  size_t max_events, max_event_bytes, max_dedupe_records, max_dedupe_bytes;
+  size_t max_changes, max_reservations, max_waiters, max_copied_bytes;
+  size_t max_subscribers, max_subscriber_events, max_subscriber_bytes;
+} KirinoBroadcastLimits;
+
+typedef struct {
+  uint32_t mask;
+  const uint16_t *services;
+  size_t service_count;
+  const uint8_t *component_tags;
+  size_t component_count;
+  const uint16_t *raw_pids;
+  size_t raw_pid_count;
+} KirinoBroadcastRequest;
+
+typedef struct {
+  KirinoObservationID observation;
+  uint64_t content_revision, state_revision, request_revision;
+} KirinoBroadcastStamp;
+
+typedef struct {
+  KirinoBroadcastStamp stamp;
+  uint32_t requested_mask, observed_mask;
+  KirinoAcquisitionItem catalog, resources, events;
+  uint64_t publication_sequence, progress_revision, diagnostic_revision;
+  uint64_t ingress_gaps;
+  size_t retained_bytes, outstanding_handles;
+} KirinoBroadcastSummary;
+
+typedef struct {
+  uint64_t accepted_sections, invalid_sections, duplicate_sections;
+  uint64_t carousel_sections, ingress_dropped;
+  uint64_t revision;
+} KirinoBroadcastDiagnostics;
+
+typedef struct {
+  uint8_t tag;
+  const uint8_t *bytes;
+  size_t size;
+} KirinoBroadcastDescriptorView;
+
+typedef struct {
+  bool present, entry_point, has_entry_info, has_carousel_info;
+  uint8_t transmission_format, data_event_id, start_priority;
+  bool event_section, on_demand_retrieval, file_storable;
+  bool auto_start, use_xml, default_version, independent, style_for_tv;
+  uint8_t document_resolution;
+  uint16_t bml_major_version, bml_minor_version;
+  bool has_bxml_version;
+  uint16_t bxml_major_version, bxml_minor_version;
+} KirinoBroadcastBXMLView;
+
+typedef struct {
+  uint8_t component_tag;
+  bool stored, event_section;
+  bool has_component_size, has_transaction_id, has_timeout_dii, has_leak_rate;
+  uint32_t component_size, transaction_id, timeout_dii, leak_rate;
+  bool has_data_event_count, has_module_count, has_resource_count, has_compressed_size;
+  uint32_t data_event_count, module_count, resource_count, compressed_size;
+} KirinoBroadcastCarouselView;
+
+typedef struct {
+  bool present, valid, has_selector, selector_parsed;
+  uint16_t data_component_id;
+  uint8_t entry_component;
+  const uint8_t *selector_bytes;
+  size_t selector_size;
+  uint32_t selector_issues;
+  uint8_t transmission_format, document_resolution;
+  bool auto_start, use_xml, default_version, independent, style_for_tv;
+  bool has_bml_version, has_bxml_version;
+  uint16_t bml_major_version, bml_minor_version, bxml_major_version, bxml_minor_version;
+  const KirinoBroadcastCarouselView *carousels;
+  size_t carousel_count;
+} KirinoBroadcastDataContentView;
+
+typedef struct {
+  KirinoServiceID service;
+  uint16_t service_id, pmt_pid, pid;
+  uint8_t stream_type, pmt_version;
+  bool has_component_tag, has_data_component_id;
+  uint8_t component_tag;
+  uint16_t data_component_id;
+  KirinoBroadcastBXMLView bxml;
+  KirinoBroadcastDataContentView data_content;
+  const KirinoBroadcastDescriptorView *descriptors;
+  size_t descriptor_count;
+} KirinoBroadcastComponentView;
+
+typedef struct {
+  uint16_t service_id, pmt_pid;
+  bool has_original_network_id;
+  uint16_t original_network_id;
+  uint8_t version;
+  const KirinoBroadcastComponentView *components;
+  size_t component_count;
+  const KirinoBroadcastDescriptorView *descriptors;
+  size_t descriptor_count;
+} KirinoBroadcastServiceView;
+
+typedef struct {
+  uint16_t service_id;
+  uint8_t service_type;
+} KirinoBroadcastBITServiceView;
+
+typedef struct {
+  uint16_t original_network_id;
+  uint8_t broadcaster_id;
+} KirinoBroadcastAffiliationView;
+
+typedef struct {
+  uint16_t descriptor_ordinal;
+  uint8_t broadcaster_type;
+  bool layout_decoded, has_terrestrial_id;
+  uint16_t terrestrial_id;
+  const uint8_t *affiliation_ids;
+  size_t affiliation_count;
+  const KirinoBroadcastAffiliationView *broadcasters;
+  size_t broadcaster_count;
+  const uint8_t *private_bytes;
+  size_t private_size;
+} KirinoBroadcastTerrestrialView;
+
+typedef struct {
+  uint8_t broadcaster_id;
+  bool has_name;
+  KirinoSITextView name;
+  const KirinoBroadcastDescriptorView *descriptors;
+  size_t descriptor_count;
+  const KirinoBroadcastBITServiceView *services;
+  size_t service_count;
+  const KirinoBroadcastTerrestrialView *terrestrial;
+  size_t terrestrial_count;
+  uint32_t issues;
+} KirinoBroadcastBroadcasterView;
+
+typedef struct {
+  uint16_t original_network_id;
+  uint8_t version;
+  bool broadcast_view_propriety;
+  const KirinoBroadcastBroadcasterView *broadcasters;
+  size_t broadcaster_count;
+  const KirinoBroadcastDescriptorView *network_descriptors;
+  size_t network_descriptor_count;
+} KirinoBroadcastBITView;
+
+typedef struct {
+  KirinoBroadcastStamp stamp;
+  uint32_t requested_mask, observed_mask;
+  KirinoAcquisitionItem catalog;
+  const KirinoBroadcastServiceView *services;
+  size_t service_count;
+  const KirinoBroadcastBITView *bits;
+  size_t bit_count;
+} KirinoBroadcastSnapshotView;
+
+/* Zero limits select defaults. No input, thread or media backend is started. */
+KirinoStatus kirino_broadcast_create(const KirinoBroadcastLimits *, KirinoBroadcast **);
+void kirino_broadcast_retain(KirinoBroadcast *);
+void kirino_broadcast_release(KirinoBroadcast *);
+/* Analysis is a serial writer. It retains the collector while attached.
+   A collector can be attached to one analysis at a time. NULL detaches. */
+KirinoStatus kirino_analysis_set_broadcast(KirinoAnalysis *, KirinoBroadcast *,
+                                           const KirinoBroadcastRequest *);
+KirinoStatus kirino_broadcast_process(KirinoBroadcast *, size_t max_sections);
+KirinoStatus kirino_broadcast_query(const KirinoBroadcast *, KirinoBroadcastSummary *);
+KirinoStatus kirino_broadcast_diagnostics(const KirinoBroadcast *, KirinoBroadcastDiagnostics *);
+/* Same content shares immutable collections; acquisition state may differ. */
+KirinoStatus kirino_broadcast_snapshot(KirinoBroadcast *, uint64_t known_content_revision,
+                                       KirinoBroadcastSnapshot **);
+void kirino_broadcast_snapshot_retain(KirinoBroadcastSnapshot *);
+void kirino_broadcast_snapshot_release(KirinoBroadcastSnapshot *);
+const KirinoBroadcastSnapshotView *kirino_broadcast_snapshot_view(const KirinoBroadcastSnapshot *);
+#ifdef __cplusplus
+}
+#endif
+#endif

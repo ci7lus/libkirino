@@ -277,6 +277,7 @@ TSSectionFeedResult TSSectionExtractor::feed_packet(std::span<const std::byte> p
             return false;
           }
           state.expected_size = length + 3u;
+          state.partial.reserve(*state.expected_size);
         }
         const auto need = *state.expected_size - state.partial.size();
         const auto count = std::min(need, bytes.size() - pos);
@@ -544,6 +545,11 @@ TSSectionStatus parse_program_map_section(std::span<const std::byte> section,
       program_descriptor_pos += 2u;
       if (descriptor_length > program_descriptor_end - program_descriptor_pos)
         return TSSectionStatus::malformed;
+      value.descriptors.push_back(
+          {u8(section[program_descriptor_pos - 2]),
+           {section.begin() + static_cast<std::ptrdiff_t>(program_descriptor_pos),
+            section.begin() +
+                static_cast<std::ptrdiff_t>(program_descriptor_pos + descriptor_length)}});
       program_descriptor_pos += descriptor_length;
     }
     std::size_t pos = program_descriptor_end;
@@ -575,6 +581,13 @@ TSSectionStatus parse_program_map_section(std::span<const std::byte> section,
         pos += 2u;
         if (length > end - pos)
           return TSSectionStatus::malformed;
+        component.descriptors.push_back(
+            {tag,
+             {section.begin() + static_cast<std::ptrdiff_t>(pos),
+              section.begin() + static_cast<std::ptrdiff_t>(pos + length)}});
+        if (tag == 0xc7u && !component.data_content_info)
+          component.data_content_info =
+              si::parse_data_content_descriptor(section.subspan(pos, length));
         if (tag == 0x52u) {
           if (length != 1u || stream_identifier_seen ||
               (component.component_id && *component.component_id != u8(section[pos])))

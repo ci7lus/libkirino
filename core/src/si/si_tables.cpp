@@ -1932,6 +1932,20 @@ AribString decode_arib(std::span<const std::byte> bytes, std::size_t max_utf8_by
   return decode_arib_impl(bytes, max_utf8_bytes);
 }
 
+std::optional<DataContentInfo>
+parse_data_content_descriptor(std::span<const std::byte> payload) noexcept {
+  try {
+    Descriptor parsed;
+    parsed.tag = 0xc7;
+    ParseStatus status;
+    if (!parse_descriptor(parsed, payload.data(), payload.size(), {}, status))
+      return std::nullopt;
+    return std::move(parsed.data_content_info);
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
 bool parse_audio_component(std::span<const std::byte> payload, Descriptor &out) noexcept {
   try {
     Descriptor parsed;

@@ -258,6 +258,9 @@ struct DataContentInfo final {
   std::optional<DataContentSelectorInfo> selector_info;
 };
 
+[[nodiscard]] std::optional<DataContentInfo>
+    parse_data_content_descriptor(std::span<const std::byte>) noexcept;
+
 struct Descriptor final {
   std::uint8_t tag = 0;
   std::vector<std::byte> payload;

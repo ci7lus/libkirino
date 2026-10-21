@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "budget.hpp"
+
+namespace kirino::broadcast {
+std::unique_ptr<BroadcastLease> BroadcastBudget::reserve(size_t bytes, const void *owner) {
+  auto lease = std::make_unique<BroadcastLease>();
+  if (!owner)
+    owner = lease.get();
+  auto self = shared_from_this();
+  std::lock_guard lock(mutex_);
+  if (handles_ >= max_handles_)
+    throw api::Error{KIRINO_LIMIT};
+  auto found = retained_.find(owner);
+  if (found != retained_.end()) {
+    if (found->second.bytes != bytes)
+      throw api::Error{KIRINO_INVALID_DATA};
+    ++found->second.handles;
+  } else {
+    if (bytes > max_bytes_ - bytes_)
+      throw api::Error{KIRINO_LIMIT};
+    retained_.emplace(owner, Entry{bytes, 1, false});
+    bytes_ += bytes;
+  }
+  ++handles_;
+  lease->budget_ = std::move(self);
+  lease->owner_ = owner;
+  return lease;
+}
+
+void BroadcastBudget::release(const void *owner) noexcept {
+  std::lock_guard lock(mutex_);
+  auto found = retained_.find(owner);
+  --handles_;
+  if (--found->second.handles == 0) {
+    bytes_ -= found->second.bytes;
+    if (found->second.metadata)
+      metadata_ -= found->second.bytes;
+    retained_.erase(found);
+  }
+}
+
+size_t BroadcastBudget::retained_bytes() const {
+  std::lock_guard lock(mutex_);
+  return bytes_;
+}
+
+size_t BroadcastBudget::handle_count() const {
+  std::lock_guard lock(mutex_);
+  return handles_;
+}
+
+BroadcastLease::~BroadcastLease() {
+  if (budget_)
+    budget_->release(owner_);
+}
+
+void BroadcastLease::resize(size_t bytes) { budget_->resize(owner_, bytes); }
+
+void BroadcastLease::commit_metadata(size_t bytes) { budget_->resize(owner_, bytes, true); }
+
+void BroadcastBudget::resize(const void *owner, size_t bytes, std::optional<bool> category) {
+  std::lock_guard lock(mutex_);
+  auto &entry = retained_.at(owner);
+  if (entry.handles != 1)
+    throw api::Error{KIRINO_INVALID_DATA};
+  if (bytes > max_bytes_ - (bytes_ - entry.bytes))
+    throw api::Error{KIRINO_LIMIT};
+  bool metadata = category.value_or(entry.metadata);
+  auto old_metadata = entry.metadata ? entry.bytes : 0;
+  if (metadata && bytes > max_metadata_ - (metadata_ - old_metadata))
+    throw api::Error{KIRINO_LIMIT};
+  metadata_ = metadata_ - old_metadata + (metadata ? bytes : 0);
+  bytes_ = bytes_ - entry.bytes + bytes;
+  entry.bytes = bytes;
+  entry.metadata = metadata;
+}
+} // namespace kirino::broadcast

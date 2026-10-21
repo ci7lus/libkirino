@@ -14,7 +14,7 @@ if(APPLE)
   set(Iconv_IS_BUILT_IN FALSE)
 endif()
 find_package(Iconv REQUIRED)
-set(KIRINO_ANALYSIS_SOURCES core/src/analysis/analysis_runner.cpp core/src/timing/media_clock.cpp core/src/timing/ts_clock_observer.cpp core/src/timing/program_projection.cpp core/src/timing/clock_map.cpp core/src/timing/timestamp_domain.cpp core/src/api/analysis_api.cpp
+set(KIRINO_ANALYSIS_SOURCES core/src/broadcast/catalog.cpp core/src/broadcast/collector.cpp core/src/broadcast/bit_parser.cpp core/src/broadcast/budget.cpp core/src/api/broadcast_api.cpp core/src/analysis/analysis_runner.cpp core/src/timing/media_clock.cpp core/src/timing/ts_clock_observer.cpp core/src/timing/program_projection.cpp core/src/timing/clock_map.cpp core/src/timing/timestamp_domain.cpp core/src/api/analysis_api.cpp
   core/src/catalog/identities.cpp core/src/catalog/catalog_views.cpp
   core/src/input/input_probe.cpp core/src/input/input_reader.cpp core/src/input/input_identity.cpp
   core/src/si/section_assembler.cpp core/src/si/ts_observer.cpp core/src/si/si_input.cpp core/src/si/si_catalog.cpp
@@ -41,6 +41,19 @@ if(BUILD_TESTING)
     add_test(NAME ${clock_case} COMMAND ${clock_case}_tests)
     set_tests_properties(${clock_case} PROPERTIES TIMEOUT 30)
   endforeach()
+  add_executable(broadcast_catalog_tests tests/core/broadcast_catalog_tests.cpp)
+  target_include_directories(broadcast_catalog_tests PRIVATE tests/support core/src)
+  target_compile_definitions(broadcast_catalog_tests PRIVATE KIRINO_SI_TEST_WORK=1)
+  target_link_libraries(broadcast_catalog_tests PRIVATE kirino_analysis_test)
+  add_test(NAME broadcast_catalog COMMAND broadcast_catalog_tests)
+  add_executable(broadcast_budget_tests tests/core/broadcast_budget_tests.cpp)
+  target_include_directories(broadcast_budget_tests PRIVATE tests/support core/src)
+  target_link_libraries(broadcast_budget_tests PRIVATE kirino_analysis_test)
+  add_test(NAME broadcast_budget COMMAND broadcast_budget_tests)
+  add_executable(broadcast_bit_tests tests/core/broadcast_bit_tests.cpp)
+  target_include_directories(broadcast_bit_tests PRIVATE tests/support core/src)
+  target_link_libraries(broadcast_bit_tests PRIVATE kirino_analysis_test)
+  add_test(NAME broadcast_bit COMMAND broadcast_bit_tests)
   add_executable(analysis_runner_tests tests/core/analysis_runner_tests.cpp)
   target_include_directories(analysis_runner_tests PRIVATE tests/support core/src)
   target_link_libraries(analysis_runner_tests PRIVATE kirino_analysis_test)

@@ -81,6 +81,7 @@ public:
 struct KirinoBroadcastEventPage {
   std::atomic<size_t> references{1};
   KirinoBroadcastEventPageView view{};
+  std::shared_ptr<kirino::broadcast::BroadcastBudget> budget;
   std::vector<KirinoBroadcastEventView> events;
   std::vector<std::shared_ptr<const kirino::broadcast::EventRecord>> owners;
   std::unique_ptr<kirino::broadcast::BroadcastLease> lease;
@@ -89,6 +90,7 @@ struct KirinoBroadcastEventPage {
 struct KirinoBroadcastBaseline {
   std::atomic<size_t> references{1};
   KirinoBroadcastBaselineView view{};
+  std::shared_ptr<kirino::broadcast::BroadcastBudget> budget;
   KirinoBroadcastSnapshotView catalog_view{};
   std::shared_ptr<const kirino::broadcast::CatalogContent> catalog;
   std::vector<kirino::broadcast::BaselineNPT> reference_values;

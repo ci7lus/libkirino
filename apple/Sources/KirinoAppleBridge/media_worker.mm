@@ -1687,3 +1687,54 @@ extern "C" KirinoStatus kirino_apple_worker_set_broadcast(KirinoAppleWorker *wor
                                                           const KirinoBroadcastRequest *request) {
   return kirino_demux_set_broadcast(worker ? worker->demux.get() : nullptr, collector, request);
 }
+
+extern "C" KirinoStatus
+kirino_owned_clock_proof_broadcast(const KirinoOwnedClockProof *p, const KirinoSISnapshot *si,
+                                   const KirinoClockPublication *clock, KirinoServiceID service,
+                                   KirinoTrackID track, uint64_t native, uint64_t presentation,
+                                   KirinoTime time, KirinoBroadcastPresentedClock *out) {
+  if (!out)
+    return KIRINO_INVALID_DATA;
+  *out = {};
+  KirinoProgramProjection *raw = nullptr;
+  auto status = kirino_owned_clock_proof_project(p, si, clock, service, track, native, presentation,
+                                                 time, &raw);
+  if (status != KIRINO_OK)
+    return status;
+  Owned<KirinoProgramProjection, kirino_program_projection_release> projection(
+      raw, kirino_program_projection_release);
+  const auto *v = kirino_program_projection_view(raw);
+  int64_t requested = 0, delta = 0, source = 0;
+  if (!p || !v || !v->valid_begin.valid || !v->valid_end.valid || !time.valid ||
+      time.timescale <= 0 ||
+      !kirino::time::rescale_to_microseconds(time.value, {1, uint32_t(time.timescale)},
+                                             requested) ||
+      requested < v->valid_begin.value || requested > v->valid_end.value ||
+      !kirino::timing::checked_add(requested, p->clock->clock_offset_us, source) ||
+      !kirino::timing::checked_sub(
+          source, (p->clock->origin ? p->clock->origin : p->clock)->point.stamp.time.value, delta))
+    return KIRINO_OK;
+  int64_t delta_ticks = 0;
+  if (!kirino::time::rescale_to_microseconds(delta, {9, 100000000}, delta_ticks))
+    return KIRINO_OK;
+  out->observation = v->observation;
+  out->service = service;
+  out->source_offset = p->clock->point.physical_offset;
+  out->stc_90khz = (p->clock->raw_pts + uint64_t(delta_ticks)) & ((uint64_t(1) << 33) - 1);
+  auto interval =
+      std::lower_bound(clock->intervals.begin(), clock->intervals.end(), v->interval_id,
+                       [](const auto &item, uint64_t id) { return item->state.view.id < id; });
+  if (interval != clock->intervals.end() && (*interval)->state.view.id == v->interval_id)
+    out->interval_first_pcr_offset = (*interval)->state.view.first_pcr_offset;
+  out->recording_origin_proven = v->source_origin_proven;
+  if (v->source_origin_proven)
+    out->recording_position = kirino::timing::micros(source);
+  out->utc_lower = v->utc_lower;
+  out->utc_upper = v->utc_upper;
+  if (v->present)
+    out->program_start_utc = v->present->start_time;
+  kirino_clock_publication_recording_start(clock, &out->recording_start_lower,
+                                           &out->recording_start_upper);
+  out->valid = true;
+  return KIRINO_OK;
+}

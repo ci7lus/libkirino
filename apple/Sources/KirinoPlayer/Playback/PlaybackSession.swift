@@ -34,6 +34,40 @@ public actor PlaybackSession {
   }
   private let informationExecutor = InformationExecutor()
   private let broadcastExecutor = BroadcastExecutor()
+  private let broadcastEventCoordinator = BroadcastEventCoordinator()
+  public func broadcastEvents() async throws -> BroadcastEventSubscription {
+    guard broadcastRequest.information.contains(.events) else {
+      throw BroadcastAccessError.disabled
+    }
+    return try await broadcastEventCoordinator.subscribe(broadcastControl, epoch: epoch) {
+      [weak self] in
+      await self?.broadcastPresentationClock()
+    }
+  }
+  private func broadcastPresentationClock() async -> BroadcastPresentationClock? {
+    let token = generation
+    let (receipt, proof) = await presentedReceipt()
+    let p = informationPublication()
+    guard let identity = receipt.identity, let proof, let p, let si = p.si, let clock = p.clock,
+      let service = catalog?.serviceID, token == generation
+    else { return nil }
+    let position = receipt.position ?? identity.pts
+    var time = position.native
+    time.epoch = identity.nativeEpoch
+    let view = await broadcastExecutor.presentationClock(
+      proof: proof, si: si, clock: clock, service: service, identity: identity, time: time)
+    guard token == generation, let view, view.valid else { return nil }
+    return BroadcastPresentationClock(
+      observation: AcquisitionIdentity(view.observation), presentationEpoch: epoch,
+      service: service, position: position, sourceOffset: view.source_offset,
+      recordingPosition: PlaybackTime(view.recording_position), stc90kHz: view.stc_90khz,
+      utcLower: PlaybackTime(view.utc_lower), utcUpper: PlaybackTime(view.utc_upper),
+      paused: receipt.frozen || state != .playing && state != .buffering,
+      recordingStartLower: PlaybackTime(view.recording_start_lower),
+      recordingStartUpper: PlaybackTime(view.recording_start_upper),
+      programStartUTC: PlaybackTime(view.program_start_utc),
+      intervalFirstPCROffset: view.interval_first_pcr_offset)
+  }
   private let broadcastControl = BroadcastControl()
   private var broadcastRequest = BroadcastRequest.disabled
   public func setBroadcastRequest(_ request: BroadcastRequest) async {
@@ -349,7 +383,9 @@ public actor PlaybackSession {
 
   public private(set) var state = PlaybackState.idle
   private(set) var generation: UInt64 = 0
-  private(set) var epoch: UInt64 = 0
+  private(set) var epoch: UInt64 = 0 {
+    didSet { if oldValue != epoch { broadcastControl.invalidatePresentation() } }
+  }
   private(set) var acceptedStaleEvents = 0
   private(set) var deliveredVideoFrames = 0
   private(set) var deliveredAudioSamples = 0

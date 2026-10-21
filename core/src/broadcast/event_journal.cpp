@@ -38,6 +38,8 @@ KirinoBroadcastEventView event_view(const EventRecord &record, size_t index) {
   out.group_id = record.group;
   out.version = record.version;
   out.sequence = record.first_sequence + index;
+  out.section_first_sequence = record.first_sequence;
+  out.section_last_sequence = record.last_sequence;
   out.has_source_offset = record.context.source_offset.has_value();
   out.source_offset = record.context.source_offset.value_or(0);
   out.has_completion_source_offset = record.context.completion_source_offset.has_value();

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "collector.hpp"
 #include "event_journal.hpp"
+#include "resource_access.hpp"
 using namespace kirino::broadcast;
 
 namespace {
@@ -70,6 +71,7 @@ KirinoStatus kirino_broadcast_events(KirinoBroadcast *b, const KirinoBroadcastCu
         page->view.gap.reasons |= scope_change(*b, observation, request);
       }
     }
+    page->budget = b->budget;
     *out = page.release();
     return KIRINO_OK;
   });
@@ -136,9 +138,22 @@ KirinoStatus kirino_broadcast_resynchronize(KirinoBroadcast *b, KirinoBroadcastB
       if (b->generation != request || b->loss_generation != loss)
         baseline->view.state = KIRINO_BROADCAST_ACCESS_STALE;
     }
+    baseline->budget = b->budget;
     *out = baseline.release();
     return KIRINO_OK;
   });
+}
+
+KirinoStatus kirino_broadcast_event_page_reserve_copied_bytes(const KirinoBroadcastEventPage *p,
+                                                              size_t bytes,
+                                                              KirinoInformationBytes **out) {
+  return reserve_copy(p ? p->budget : nullptr, bytes, out);
+}
+
+KirinoStatus kirino_broadcast_baseline_reserve_copied_bytes(const KirinoBroadcastBaseline *p,
+                                                            size_t bytes,
+                                                            KirinoInformationBytes **out) {
+  return reserve_copy(p ? p->budget : nullptr, bytes, out);
 }
 
 void kirino_broadcast_event_page_retain(KirinoBroadcastEventPage *p) {

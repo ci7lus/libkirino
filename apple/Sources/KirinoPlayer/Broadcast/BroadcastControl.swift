@@ -39,9 +39,26 @@ final class BroadcastControl: @unchecked Sendable {
   private var failure: BroadcastAccessError?
   private var token: UInt64 = 0
   private var pump: BroadcastPump?
+  private struct EventConsumer { weak var mailbox: BroadcastEventMailbox? }
+  private var eventConsumers: [EventConsumer] = []
+  func registerEvents(_ mailbox: BroadcastEventMailbox, token: UInt64) throws {
+    try lock.withLock {
+      guard active, ready, token == self.token else { throw BroadcastAccessError.stale }
+      eventConsumers.removeAll { $0.mailbox == nil || $0.mailbox!.isCancelled }
+      guard eventConsumers.count < 8 else { throw BroadcastAccessError.limited }
+      eventConsumers.append(EventConsumer(mailbox: mailbox))
+    }
+  }
+  func invalidatePresentation() { lock.withLock { invalidateEvents() } }
+  private func invalidateEvents() {
+    var value = KirinoBroadcastGap()
+    value.reasons = UInt32(KIRINO_BROADCAST_GAP_SOURCE_CHANGED)
+    for consumer in eventConsumers { consumer.mailbox?.enqueue(.gap(BroadcastGap(value))) }
+  }
   init(collector: NativeBroadcastCollector? = nil) { self.collector = collector }
   func begin(_ request: BroadcastRequest) -> BroadcastCommand {
     lock.withLock {
+      invalidateEvents()
       token &+= 1
       active = !request.information.isEmpty
       ready = false
@@ -71,6 +88,7 @@ final class BroadcastControl: @unchecked Sendable {
   func retire(_ command: BroadcastCommand) {
     lock.withLock {
       if command.token == token {
+        invalidateEvents()
         active = false
         ready = false
         token &+= 1
@@ -80,6 +98,7 @@ final class BroadcastControl: @unchecked Sendable {
   }
   func disable() {
     lock.withLock {
+      invalidateEvents()
       active = false
       ready = false
       token &+= 1
@@ -92,6 +111,12 @@ final class BroadcastControl: @unchecked Sendable {
       if let failure { throw failure }
       guard ready, let collector else { throw BroadcastAccessError.pending }
       return (collector, token)
+    }
+  }
+  func withCurrent<T>(_ receipt: UInt64, _ body: () throws -> T) throws -> T {
+    try lock.withLock {
+      guard active, ready, receipt == token else { throw BroadcastAccessError.stale }
+      return try body()
     }
   }
   func validate(_ receipt: UInt64) throws {

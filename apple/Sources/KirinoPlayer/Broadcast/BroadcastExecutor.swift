@@ -96,6 +96,19 @@ private final class NativeBroadcastWait: @unchecked Sendable {
   func cancel() { kirino_broadcast_wait_cancel(handle) }
 }
 actor BroadcastExecutor {
+  func presentationClock(
+    proof: NativeClockProof, si: NativeSIInformation, clock: NativeCorrelation,
+    service: PlaybackServiceID, identity: PresentationIdentity, time: KirinoTime
+  ) -> KirinoBroadcastPresentedClock? {
+    var view = KirinoBroadcastPresentedClock()
+    let status = kirino_owned_clock_proof_broadcast(
+      proof.handle, si.handle, clock.handle,
+      KirinoServiceID(
+        source: KirinoSourceID(value: service.sourceID.value), value: service.value),
+      identity.trackID.native,
+      identity.nativeEpoch, identity.scope.epoch, time, &view)
+    return status == KIRINO_OK ? view : nil
+  }
   nonisolated let work = BroadcastWorkCounter()
   private nonisolated let admission = BroadcastAdmission()
   private var cache = BroadcastMetadataCache()

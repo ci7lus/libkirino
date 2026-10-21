@@ -159,6 +159,7 @@ typedef struct {
   uint16_t pid, group_id, descriptor_ordinal;
   uint8_t component_tag, data_event_id, version;
   uint64_t sequence;
+  uint64_t section_first_sequence, section_last_sequence;
   bool has_source_offset, has_completion_source_offset;
   uint64_t source_offset, completion_source_offset;
   KirinoBroadcastEventTimeView time;
@@ -200,6 +201,10 @@ typedef struct {
    retained history; a loss remains explicit until atomic resynchronization. */
 KirinoStatus kirino_broadcast_events(KirinoBroadcast *, const KirinoBroadcastCursor *,
                                      size_t max_events, KirinoBroadcastEventPage **);
+KirinoStatus kirino_broadcast_event_page_reserve_copied_bytes(const KirinoBroadcastEventPage *,
+                                                              size_t, KirinoInformationBytes **);
+KirinoStatus kirino_broadcast_baseline_reserve_copied_bytes(const KirinoBroadcastBaseline *, size_t,
+                                                            KirinoInformationBytes **);
 void kirino_broadcast_event_page_retain(KirinoBroadcastEventPage *);
 void kirino_broadcast_event_page_release(KirinoBroadcastEventPage *);
 const KirinoBroadcastEventPageView *

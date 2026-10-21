@@ -170,6 +170,22 @@ KirinoStatus kirino_apple_worker_clock_publication(KirinoAppleWorker *, KirinoCl
 typedef struct KirinoOwnedClockProof KirinoOwnedClockProof;
 KirinoStatus kirino_apple_media_detach_clock_proof(const KirinoAppleMedia *,
                                                    KirinoOwnedClockProof **);
+
+typedef struct {
+  KirinoObservationID observation;
+  KirinoServiceID service;
+  uint64_t source_offset, stc_90khz, interval_first_pcr_offset;
+  KirinoTime recording_position, utc_lower, utc_upper;
+  KirinoTime recording_start_lower, recording_start_upper, program_start_utc;
+  bool valid, recording_origin_proven;
+} KirinoBroadcastPresentedClock;
+
+KirinoStatus kirino_owned_clock_proof_broadcast(const KirinoOwnedClockProof *,
+                                                const KirinoSISnapshot *,
+                                                const KirinoClockPublication *, KirinoServiceID,
+                                                KirinoTrackID, uint64_t native_epoch,
+                                                uint64_t presentation_epoch, KirinoTime,
+                                                KirinoBroadcastPresentedClock *);
 void kirino_owned_clock_proof_release(KirinoOwnedClockProof *);
 KirinoStatus kirino_owned_clock_proof_project(const KirinoOwnedClockProof *,
                                               const KirinoSISnapshot *,

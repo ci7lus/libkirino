@@ -123,6 +123,8 @@ final class NativeClockTests: XCTestCase, @unchecked Sendable {
           }
           held.removeAll()
           var detachedKinds: Set<UInt32> = []
+          var broadcastKinds: Set<UInt32> = []
+          var clockedKinds: Set<UInt32> = []
           for (proof, v, t) in detached {
             defer { kirino_owned_clock_proof_release(proof) }
             var projected: OpaquePointer?
@@ -133,6 +135,30 @@ final class NativeClockTests: XCTestCase, @unchecked Sendable {
             let result = try XCTUnwrap(kirino_program_projection_view(projected))
               .pointee
             kirino_program_projection_release(projected)
+            var broadcast = KirinoBroadcastPresentedClock()
+            inputAssertEqual(
+              kirino_owned_clock_proof_broadcast(
+                proof, si, compact, service, v.track_id, v.epoch, 55, t, &broadcast),
+              KIRINO_OK)
+            if result.reason == KIRINO_PROJECTION_NO_UTC {
+              clockedKinds.insert(v.kind.rawValue)
+              XCTAssertTrue(broadcast.valid)
+            }
+            if broadcast.valid {
+              broadcastKinds.insert(v.kind.rawValue)
+              inputAssertEqual(
+                broadcast.observation.source.value, service.source.value)
+              inputAssertEqual(broadcast.service.value, service.value)
+              XCTAssertLessThan(broadcast.stc_90khz, 1 << 33)
+            }
+            var foreign = t
+            foreign.epoch += 1
+            var rejected = KirinoBroadcastPresentedClock()
+            inputAssertEqual(
+              kirino_owned_clock_proof_broadcast(
+                proof, si, compact, service, v.track_id, v.epoch, 55, foreign,
+                &rejected), KIRINO_OK)
+            XCTAssertFalse(rejected.valid)
             if result.track.value != 0 {
               detachedKinds.insert(v.kind.rawValue)
               inputAssertEqual(result.native_epoch, v.epoch)
@@ -143,6 +169,7 @@ final class NativeClockTests: XCTestCase, @unchecked Sendable {
             }
           }
           inputAssertEqual(detachedKinds, kinds)
+          inputAssertEqual(broadcastKinds, clockedKinds)
           inputAssertEqual(proved, kinds)
           done.resume()
         } catch { done.resume(throwing: error) }

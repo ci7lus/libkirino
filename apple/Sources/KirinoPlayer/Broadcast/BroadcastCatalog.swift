@@ -4,6 +4,7 @@ import KirinoAppleBridge
 
 final class NativeBroadcastCatalog: @unchecked Sendable {
   let handle: OpaquePointer
+  private let isBaseline: Bool
   let view: KirinoBroadcastSnapshotView
   private let overhead: InformationStorage
   init(retaining handle: OpaquePointer) throws {
@@ -13,12 +14,34 @@ final class NativeBroadcastCatalog: @unchecked Sendable {
     overhead = InformationStorage(adopting: lease)
     kirino_broadcast_snapshot_retain(handle)
     self.handle = handle
+    isBaseline = false
     view = kirino_broadcast_snapshot_view(handle)!.pointee
   }
-  deinit { kirino_broadcast_snapshot_release(handle) }
+  init(baseline handle: OpaquePointer) throws {
+    var lease: OpaquePointer?
+    try broadcastStatus(kirino_broadcast_baseline_reserve_copied_bytes(handle, 512, &lease))
+    guard let lease, let view = kirino_broadcast_baseline_view(handle)?.pointee.catalog else {
+      throw BroadcastAccessError.limited
+    }
+    overhead = InformationStorage(adopting: lease)
+    kirino_broadcast_baseline_retain(handle)
+    self.handle = handle
+    isBaseline = true
+    self.view = view.pointee
+  }
+  deinit {
+    if isBaseline {
+      kirino_broadcast_baseline_release(handle)
+    } else {
+      kirino_broadcast_snapshot_release(handle)
+    }
+  }
   func reserve(_ count: Int) throws -> InformationStorage {
     var lease: OpaquePointer?
-    try broadcastStatus(kirino_broadcast_snapshot_reserve_copied_bytes(handle, count, &lease))
+    try broadcastStatus(
+      isBaseline
+        ? kirino_broadcast_baseline_reserve_copied_bytes(handle, count, &lease)
+        : kirino_broadcast_snapshot_reserve_copied_bytes(handle, count, &lease))
     guard let lease else { throw BroadcastAccessError.limited }
     return InformationStorage(adopting: lease)
   }

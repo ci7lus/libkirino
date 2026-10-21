@@ -8,6 +8,7 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   let information: InformationMailbox? = InformationMailbox()
   private let kinds: [PlaybackTrack.Kind]
   private let finite: Bool
+  private let sourceScopedIdentities: Bool
   private let seekable: Bool
   private let lock = NSCondition()
   private var initialAudioAcknowledged = false, initialVideoAcknowledged = false
@@ -28,8 +29,9 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   init(
     kinds: [PlaybackTrack.Kind] = [.video, .audio], finite: Bool = true, seekable: Bool = true,
     firstMedia: OwnedMedia? = nil, onJoin: (@Sendable () async -> Void)? = nil,
-    startFailure: PlaybackFailure? = nil
+    startFailure: PlaybackFailure? = nil, sourceScopedIdentities: Bool = false
   ) {
+    self.sourceScopedIdentities = sourceScopedIdentities
     self.firstMedia = firstMedia
     self.onJoin = onJoin
     self.startFailure = startFailure
@@ -54,9 +56,14 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
       identityEvidence: InputIdentityEvidence(confidence: .uncertain, basis: .none),
       evidence: .unobserved)
     let catalog = PlaybackCatalog(
-      serviceID: .fixture(1),
+      serviceID: sourceScopedIdentities
+        ? PlaybackServiceID(sourceID: source.sourceID, value: (1 << 32) + 1) : .fixture(1),
       tracks: kinds.enumerated().map {
-        PlaybackTrack(id: .fixture($0.offset + 100), kind: $0.element, codec: .unknown)
+        PlaybackTrack(
+          id: sourceScopedIdentities
+            ? PlaybackTrackID(
+              sourceID: source.sourceID, value: UInt64($0.offset + 100) + (1 << 32))
+            : .fixture($0.offset + 100), kind: $0.element, codec: .unknown)
       }, capabilities: capabilities)
     lock.withLock { preparedCatalog = catalog }
     DispatchQueue.global().async { [self] in

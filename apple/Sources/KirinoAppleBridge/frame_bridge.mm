@@ -42,6 +42,15 @@ template <auto StringForCode, auto CodeForString> static CFStringRef colour(int3
 }
 
 static void metadata(CVPixelBufferRef pixel, const KirinoFrameView &v) {
+  NSDictionary *source = @{
+    @"primaries" : @(v.colour_primaries),
+    @"transfer" : @(v.colour_transfer),
+    @"matrix" : @(v.colour_matrix),
+    @"range" : @(v.colour_range)
+  };
+  CVBufferSetAttachment(pixel, CFSTR("org.libkirino.video-format"),
+                        (__bridge CFDictionaryRef)source, kCVAttachmentMode_ShouldPropagate);
+
   const struct {
     CFStringRef key;
     CFStringRef value;

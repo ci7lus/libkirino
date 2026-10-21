@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MPL-2.0
+import AppKit
+import Foundation
+import ImageIO
+import KirinoPlayer
+
+private struct ImageCaptureProbeReport: Encodable {
+  let scenario = "image-capture"
+  var status = "running"
+  var failure: String?
+  var captures = 0
+  var resultLimitRejected = false
+  var releasedOwners = -1
+  var retainedAfterStop = false
+  var audioBefore = 0, audioAfter = 0
+  var peakImageBytes = 0
+  var dimensions: [[Int]] = []
+}
+
+@MainActor func runImageCaptureProbe(options: Options, show: (PlaybackSession) -> NSWindow) async
+  -> Bool
+{
+  var report = ImageCaptureProbeReport()
+  let session = await PlaybackSession()
+  var held: [CapturedImage] = []
+  do {
+    _ = try await session.prepare(.file(options.fixture))
+    await session.setMuted(true)
+    let window = show(session)
+    defer { window.orderOut(nil) }
+    try await session.play()
+    let deadline = ContinuousClock.now + .seconds(3)
+    while ContinuousClock.now < deadline {
+      let observation = await session.observation()
+      if observation.rendererRate == 1, observation.displayedSampleID != nil { break }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    report.audioBefore = await session.observation().audioSamples
+    for index in 0..<4 {
+      let encoding: ImageEncoding? = index == 0 ? .png : index == 1 ? .jpeg(quality: 1) : nil
+      let captured = try await session.captureImage(ImageCaptureRequest(encoding: encoding))
+      guard captured.metadata.identity.sampleID != nil,
+        captured.metadata.outputColorSpace == "sRGB"
+      else {
+        throw NSError(domain: "ImageCaptureProbe", code: 1)
+      }
+      if let data = captured.encodedData {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+          CGImageSourceCreateImageAtIndex(source, 0, nil) != nil
+        else {
+          throw NSError(domain: "ImageCaptureProbe", code: 2)
+        }
+      }
+      held.append(captured)
+      report.captures += 1
+      report.dimensions.append([captured.image.width, captured.image.height])
+      try await Task.sleep(for: .milliseconds(40))
+    }
+    do {
+      _ = try await session.captureImage()
+    } catch ImageCaptureFailure.busy { report.resultLimitRejected = true }
+    report.audioAfter = await session.observation().audioSamples
+    report.peakImageBytes = await session.presentationResourceUsage().peakImageBytes
+    await session.stop()
+    report.retainedAfterStop = held.allSatisfy {
+      $0.image.width > 0 && $0.image.dataProvider != nil
+    }
+    held.removeAll()
+    try await Task.sleep(for: .milliseconds(100))
+    report.releasedOwners = await session.presentationResourceUsage().imageOwners
+    guard report.captures == 4, report.resultLimitRejected, report.retainedAfterStop,
+      report.releasedOwners == 0, report.audioAfter > report.audioBefore
+    else {
+      throw NSError(domain: "ImageCaptureProbe", code: 3)
+    }
+    report.status = "completed"
+  } catch {
+    report.failure = String(describing: error)
+    report.status = "failed"
+    await session.stop()
+  }
+  do {
+    try FileManager.default.createDirectory(
+      at: options.report.deletingLastPathComponent(),
+      withIntermediateDirectories: true)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    try encoder.encode(report).write(to: options.report, options: .atomic)
+  } catch { return false }
+  return report.status == "completed"
+}

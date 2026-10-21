@@ -210,6 +210,13 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
       inputAssertEqual(
         CVBufferCopyAttachment(pixel, kCVImageBufferColorPrimariesKey, nil) as? String,
         kCVImageBufferColorPrimaries_ITU_R_709_2 as String)
+      let original =
+        CVBufferCopyAttachment(pixel, "org.libkirino.video-format" as CFString, nil)
+        as? [String: NSNumber]
+      inputAssertEqual(original?["primaries"]?.int32Value, view.colour_primaries)
+      inputAssertEqual(original?["transfer"]?.int32Value, view.colour_transfer)
+      inputAssertEqual(original?["matrix"]?.int32Value, view.colour_matrix)
+      inputAssertEqual(original?["range"]?.uint32Value, view.colour_range.rawValue)
       inputAssertEqual(
         CVBufferCopyAttachment(pixel, kCVImageBufferTransferFunctionKey, nil) as? String,
         kCVImageBufferTransferFunction_ITU_R_709_2 as String)

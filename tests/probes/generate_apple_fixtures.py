@@ -208,6 +208,13 @@ def generate():
                         '-ac', str(channels), '-f', 'mpegts', str(destination)],
                        check=True, stdout=subprocess.DEVNULL, timeout=20)
     commands = {
+        'group3-images': ['-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=30',
+                          '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+                          '-t', '8', '-vf',
+                          'setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709',
+                          '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '30', '-pix_fmt', 'yuv420p',
+                          '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
+                          '-color_range', 'tv', '-c:a', 'aac', '-ar', '48000', '-ac', '2'],
         'audio-delivery-interlaced': ['-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=60000/1001',
                                       '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
                                       '-t', '2', '-vf', 'tinterlace=mode=interleave_top',

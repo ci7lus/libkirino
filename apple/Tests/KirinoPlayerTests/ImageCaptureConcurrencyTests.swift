@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreMedia
+import Foundation
+import XCTest
+
+@testable import KirinoPlayer
+
+private final class ImageRenderGate: @unchecked Sendable {
+  let entered = DispatchSemaphore(value: 0)
+  let release = DispatchSemaphore(value: 0)
+  func waitForEntry() -> DispatchTimeoutResult { entered.wait(timeout: .now() + 2) }
+  func render(_ source: DisplayImageSource, _ encoding: ImageEncoding?) throws -> CapturedImage {
+    let result = try ImageCapture.render(source, encoding: encoding)
+    entered.signal()
+    _ = release.wait(timeout: .now() + 3)
+    return result
+  }
+}
+
+final class ImageCaptureConcurrencyTests: XCTestCase, @unchecked Sendable {
+  @OutputActor private func setup(_ gate: ImageRenderGate) async throws -> (
+    PlaybackSession, FakeOutput, PlaybackCatalog
+  ) {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend),
+      imageRenderer: { try gate.render($0, $1) },
+      workerFactory: { FakeMediaWorker(sourceScopedIdentities: true) })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let generation = await session.generation
+    let sample = try ImageSamples.video()
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: sample, kind: .video,
+          trackID: catalog.tracks.first { $0.kind == .video }!.id, nativeEpoch: 0,
+          formatID: 1, bytes: 8192, workerGeneration: generation,
+          sampleID: VideoSampleIdentity(serial: 1, decodedFrameSerial: 1, outputIndex: 0)),
+        generation: generation))
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: try SyntheticSamples.audio(), kind: .audio,
+          trackID: catalog.tracks.first { $0.kind == .audio }!.id, nativeEpoch: 0,
+          formatID: 1, bytes: 19200), generation: generation))
+    try await session.play()
+    backend.displayedSample = sample
+    return (session, backend, catalog)
+  }
+  private func wait(_ gate: ImageRenderGate) async {
+    let status = await Task.detached { gate.waitForEntry() }.value
+    XCTAssertEqual(status, .success)
+  }
+  func testCancelDuringNoncancelableWorkDropsDeliveryAndReleasesBudget() async throws {
+    let gate = ImageRenderGate()
+    let (session, _, _) = try await setup(gate)
+    let task = Task {
+      try await session.captureImage(.init(includeCaptions: false, encoding: .png))
+    }
+    await wait(gate)
+    task.cancel()
+    gate.release.signal()
+    do {
+      _ = try await task.value
+      XCTFail("Cancelled job delivered")
+    } catch { XCTAssertEqual(error as? ImageCaptureFailure, .cancelled) }
+    inputAssertEqual(await session.presentationResourceUsage().imageJobs, 0)
+    inputAssertEqual(await session.presentationResourceUsage().imageOwners, 0)
+    await session.stop()
+  }
+  func testStopDropsLateResultWhileAudioAndControlsContinue() async throws {
+    let gate = ImageRenderGate()
+    let (session, backend, catalog) = try await setup(gate)
+    let task = Task {
+      try await session.captureImage(.init(includeCaptions: false, encoding: .png))
+    }
+    await wait(gate)
+    let before = await OutputActor.run { backend.audioPTS.count }
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: try SyntheticSamples.audio(at: CMTime(value: 1, timescale: 10)),
+          kind: .audio,
+          trackID: catalog.tracks.first { $0.kind == .audio }!.id, nativeEpoch: 0,
+          formatID: 1, bytes: 19200), generation: await session.generation))
+    let after = await OutputActor.run { backend.audioPTS.count }
+    XCTAssertGreaterThan(after, before)
+    await session.pause()
+    inputAssertEqual(await session.state, .paused)
+    await session.stop()
+    inputAssertEqual(await session.state, .idle)
+    gate.release.signal()
+    do {
+      _ = try await task.value
+      XCTFail("Old job delivered after stop")
+    } catch { XCTAssertEqual(error as? ImageCaptureFailure, .stale) }
+    inputAssertEqual(await session.presentationResourceUsage().imageOwners, 0)
+  }
+  func testPublicAdmissionRejectsThirdJobWithoutQueue() async throws {
+    let gate = ImageRenderGate()
+    let (session, _, _) = try await setup(gate)
+    let a = Task { try await session.captureImage(.init(includeCaptions: false)) }
+    let b = Task { try await session.captureImage(.init(includeCaptions: false)) }
+    await wait(gate)
+    await wait(gate)
+    do {
+      _ = try await session.captureImage()
+      XCTFail("Third job queued")
+    } catch { XCTAssertEqual(error as? ImageCaptureFailure, .busy) }
+    a.cancel()
+    b.cancel()
+    gate.release.signal()
+    gate.release.signal()
+    _ = try? await a.value
+    _ = try? await b.value
+    inputAssertEqual(await session.presentationResourceUsage().imageJobs, 0)
+    await session.stop()
+  }
+  func testSourceReplacementRejectsLateCapture() async throws {
+    let gate = ImageRenderGate()
+    let (session, _, _) = try await setup(gate)
+    let capture = Task { try await session.captureImage(.init(includeCaptions: false)) }
+    await wait(gate)
+    _ = try await session.prepare(.file(URL(fileURLWithPath: "/replacement")))
+    gate.release.signal()
+    do {
+      _ = try await capture.value
+      XCTFail("Old-source image delivered")
+    } catch { XCTAssertEqual(error as? ImageCaptureFailure, .stale) }
+    await session.stop()
+  }
+  func testSeekRejectsLateCapture() async throws {
+    let gate = ImageRenderGate()
+    let (session, _, _) = try await setup(gate)
+    let generation = await session.generation
+    let capture = Task { try await session.captureImage(.init(includeCaptions: false)) }
+    await wait(gate)
+    let seek = Task { try await session.seek(to: PlaybackTime(value: 0, timescale: 1)) }
+    let deadline = ContinuousClock.now + .seconds(1)
+    while await session.generation == generation && ContinuousClock.now < deadline {
+      await Task.yield()
+    }
+    inputAssertTrue(await session.generation > generation)
+    gate.release.signal()
+    do {
+      _ = try await capture.value
+      XCTFail("Pre-seek image delivered")
+    } catch { XCTAssertEqual(error as? ImageCaptureFailure, .stale) }
+    await session.stop()
+    _ = try? await seek.value
+  }
+}

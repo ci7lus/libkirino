@@ -1,10 +1,107 @@
 // SPDX-License-Identifier: MPL-2.0
+import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
 import KirinoAppleBridge
 
 enum ImageCapture {
+  static func render(_ source: DisplayImageSource, encoding: ImageEncoding?) throws
+    -> CapturedImage
+  {
+    return try autoreleasepool {
+      try ImageCaptureRequest(encoding: encoding).validate()
+      if Task.isCancelled { throw ImageCaptureFailure.cancelled }
+      let pixel = source.pixelBuffer
+      let (metadata, numerator, denominator) = try ImageVideoMetadata.read(pixel)
+      guard let description = CMSampleBufferGetFormatDescription(source.sample) else {
+        throw ImageCaptureFailure.unsupportedPixelFormat
+      }
+      let aperture = CMVideoFormatDescriptionGetCleanAperture(
+        description, originIsAtTopLeft: true)
+      let bounds = CGRect(
+        x: 0, y: 0, width: CVPixelBufferGetWidth(pixel),
+        height: CVPixelBufferGetHeight(pixel))
+      guard aperture.minX.isFinite, aperture.minY.isFinite, bounds.contains(aperture) else {
+        throw ImageCaptureFailure.invalidRequest
+      }
+      let layout = try ImageOutputLayout.make(
+        aperture: aperture,
+        sarNumerator: numerator, sarDenominator: denominator)
+      let capacity = encoding == nil ? 0 : ImageEncoder.capacity(for: layout)
+      try source.lease.adjust(
+        to: CVPixelBufferGetDataSize(pixel) + layout.byteCount * 2 + capacity)
+      guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+        throw ImageCaptureFailure.unsupportedColorMetadata
+      }
+      let raster = try ImageRasterOwner(count: layout.byteCount, lease: source.lease)
+      var image = CIImage(cvPixelBuffer: pixel)
+      if let captions = source.captions?.image, captions.size.width > 0,
+        captions.size.height > 0
+      {
+        let sar = Double(numerator) / Double(denominator)
+        let squareWidth = bounds.width * sar
+        let scale = min(
+          squareWidth / captions.size.width, bounds.height / captions.size.height)
+        let origin = CGPoint(
+          x: (squareWidth - captions.size.width * scale) / 2,
+          y: (bounds.height - captions.size.height * scale) / 2)
+        for region in captions.regions {
+          let overlay = CIImage(cgImage: region.image, options: [.colorSpace: colorSpace])
+            .transformed(
+              by: CGAffineTransform(
+                scaleX: region.rect.width * scale / sar
+                  / Double(region.image.width),
+                y: region.rect.height * scale / Double(region.image.height))
+            )
+            .transformed(
+              by: CGAffineTransform(
+                translationX: (origin.x + region.rect.minX * scale) / sar,
+                y: bounds.height - origin.y - region.rect.maxY * scale))
+          image = overlay.composited(over: image)
+        }
+      }
+      let crop = CGRect(
+        x: aperture.minX, y: bounds.height - aperture.maxY,
+        width: aperture.width, height: aperture.height)
+      image = image.cropped(to: crop)
+        .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
+        .transformed(
+          by: CGAffineTransform(
+            scaleX: Double(layout.width) / crop.width,
+            y: Double(layout.height) / crop.height))
+      let context = CIContext(options: [
+        .cacheIntermediates: false,
+        .workingColorSpace: colorSpace, .outputColorSpace: colorSpace,
+      ])
+      let destination = CIRenderDestination(
+        bitmapData: raster.pointer, width: layout.width,
+        height: layout.height, bytesPerRow: layout.rowBytes, format: .RGBA8)
+      destination.colorSpace = colorSpace
+      destination.alphaMode = .premultiplied
+      do {
+        let task = try context.startTask(toRender: image, to: destination)
+        _ = try task.waitUntilCompleted()
+      } catch { throw ImageCaptureFailure.encodingFailed }
+      let output = try raster.image(layout: layout, colorSpace: colorSpace)
+      if Task.isCancelled { throw ImageCaptureFailure.cancelled }
+      let data = try encoding.map {
+        try ImageEncoder.encode(
+          output, encoding: $0,
+          capacity: capacity, lease: source.lease)
+      }
+      if Task.isCancelled { throw ImageCaptureFailure.cancelled }
+      return CapturedImage(
+        image: output, encodedData: data,
+        metadata: CapturedImageMetadata(
+          identity: source.identity, output: source.output,
+          videoObservation: source.videoObservation,
+          captionObservation: source.captionObservation,
+          pixelWidth: layout.width, pixelHeight: layout.height,
+          sourceVideoMetadata: metadata,
+          cleanAperture: aperture, outputColorSpace: "sRGB"), captions: source.captions)
+    }
+  }
   static func copy(
     _ observed: ObservedVideo, captions: AppliedCaptionSnapshot?,
     captionObservation: VideoObservationStamp? = nil, budget: PresentationBudget

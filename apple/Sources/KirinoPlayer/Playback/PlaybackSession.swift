@@ -236,6 +236,32 @@ public actor PlaybackSession {
       scope: scope, output: outputID)
   }
 
+  public func captureImage(_ request: ImageCaptureRequest = .init()) async throws -> CapturedImage {
+    try request.validate()
+    if Task.isCancelled { throw ImageCaptureFailure.cancelled }
+    let job = try presentationBudget.reserveJob()
+    defer { withExtendedLifetime(job) {} }
+    let token = generation
+    let timeline = epoch
+    let source = try await acquireImageSource(
+      output: request.output, includeCaptions: request.includeCaptions)
+    let task = Task.detached { [imageRenderer] in try imageRenderer(source, request.encoding) }
+    let result = try await withTaskCancellationHandler(
+      operation: { try await task.value },
+      onCancel: { task.cancel() })
+    if Task.isCancelled { throw ImageCaptureFailure.cancelled }
+    guard imageAcquisitionIsCurrent(token, timeline: timeline) else {
+      throw ImageCaptureFailure.stale
+    }
+    return result
+  }
+  public func presentationResourceUsage() -> PresentationResourceUsage {
+    let usage = presentationBudget.usage
+    return PresentationResourceUsage(
+      imageJobs: usage.jobs, imageOwners: usage.owners,
+      imageBytes: usage.bytes, peakImageBytes: usage.peakBytes)
+  }
+
   func acquireImageSource(output outputID: CaptionOutputID, includeCaptions: Bool) async throws
     -> DisplayImageSource
   {
@@ -261,6 +287,7 @@ public actor PlaybackSession {
     token == generation && timeline == epoch && state != .idle && state != .failed
   }
   private func imageObservation(output outputID: CaptionOutputID) async throws -> ObservedVideo {
+    guard outputID == .normal else { throw ImageCaptureFailure.unavailable(.outputUnavailable) }
     if outputID == .normal, holdingFrozen, let video = await output.frozenVideo,
       let pixel = CMSampleBufferGetImageBuffer(video.sample)
     {
@@ -323,6 +350,7 @@ public actor PlaybackSession {
   private var diagnosticCount = 0
   private var limitCount = 0
   private let presentationBudget = PresentationBudget()
+  private let imageRenderer: @Sendable (DisplayImageSource, ImageEncoding?) throws -> CapturedImage
   private let output: AppleOutput
   private let videoSurface: VideoSurface?
   @MainActor public let captionOverlay: CaptionOverlay
@@ -418,6 +446,7 @@ public actor PlaybackSession {
   private let continuation: AsyncStream<PlaybackEvent>.Continuation
 
   public init() async {
+    imageRenderer = { try ImageCapture.render($0, encoding: $1) }
     let chosen = PlaybackLimits()
     limits = chosen
     captionBudget = CaptionBudget(limits: chosen)
@@ -446,8 +475,13 @@ public actor PlaybackSession {
 
   init(
     output: AppleOutput, limits: PlaybackLimits = PlaybackLimits(),
+    imageRenderer:
+      @escaping @Sendable (DisplayImageSource, ImageEncoding?) throws -> CapturedImage = {
+        try ImageCapture.render($0, encoding: $1)
+      },
     workerFactory: @escaping @Sendable () -> any MediaWorking
   ) {
+    self.imageRenderer = imageRenderer
     self.output = output
     videoSurface = nil
     let overlay = CaptionOverlay()

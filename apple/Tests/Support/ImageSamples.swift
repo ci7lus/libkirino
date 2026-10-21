@@ -3,11 +3,14 @@ import CoreMedia
 import CoreVideo
 
 enum ImageSamples {
-  static func video(width: Int = 64, height: Int = 48, luma: UInt8 = 100) throws -> CMSampleBuffer {
+  static func video(
+    width: Int = 64, height: Int = 48, luma: UInt8 = 100,
+    pixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+  ) throws -> CMSampleBuffer {
     var buffer: CVPixelBuffer?
     let status = CVPixelBufferCreate(
       nil, width, height,
-      kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+      pixelFormat,
       [
         kCVPixelBufferIOSurfacePropertiesKey: [:],
         kCVPixelBufferMetalCompatibilityKey: true,

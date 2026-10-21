@@ -25,6 +25,9 @@ private struct DisplayObservationProbeReport: Encodable {
   if options.scenario == "captions" {
     return await runCaptionProbe(options: options, show: show)
   }
+  if options.scenario == "image-capture" {
+    return await runImageCaptureProbe(options: options, show: show)
+  }
   return await runDisplayObservationProbe(options: options, show: show)
 }
 

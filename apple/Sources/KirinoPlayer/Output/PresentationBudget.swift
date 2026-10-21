@@ -3,6 +3,7 @@ import Foundation
 
 final class PresentationBudget: @unchecked Sendable {
   struct Usage: Sendable {
+    let jobs: Int
     let owners: Int
     let bytes: Int
     let peakBytes: Int
@@ -10,13 +11,23 @@ final class PresentationBudget: @unchecked Sendable {
   private let lock = NSLock()
   let maxOwners: Int
   let maxBytes: Int
-  private var owners = 0, bytes = 0, peakBytes = 0
+  private var owners = 0, bytes = 0, peakBytes = 0, jobs = 0
   init(maxOwners: Int = 4, maxBytes: Int = 128 * 1024 * 1024) {
     precondition(maxOwners > 0 && maxBytes > 0)
     self.maxOwners = maxOwners
     self.maxBytes = maxBytes
   }
-  var usage: Usage { lock.withLock { Usage(owners: owners, bytes: bytes, peakBytes: peakBytes) } }
+  var usage: Usage {
+    lock.withLock { Usage(jobs: jobs, owners: owners, bytes: bytes, peakBytes: peakBytes) }
+  }
+  func reserveJob() throws -> ImageJobReservation {
+    try lock.withLock {
+      guard jobs < 2 else { throw ImageCaptureFailure.busy }
+      jobs += 1
+      return ImageJobReservation(budget: self)
+    }
+  }
+  fileprivate func releaseJob() { lock.withLock { jobs -= 1 } }
   func reserve(bytes count: Int) throws -> PresentationLease {
     try lock.withLock {
       guard count > 0, count <= maxBytes, bytes <= maxBytes - count else {
@@ -44,6 +55,12 @@ final class PresentationBudget: @unchecked Sendable {
       owners -= 1
     }
   }
+}
+
+final class ImageJobReservation: @unchecked Sendable {
+  private let budget: PresentationBudget
+  fileprivate init(budget: PresentationBudget) { self.budget = budget }
+  deinit { budget.releaseJob() }
 }
 
 final class PresentationLease: NSObject, @unchecked Sendable {

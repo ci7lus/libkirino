@@ -379,6 +379,79 @@ public actor PlaybackSession {
     budget: captionBudget,
     didConfirm: { [hub = informationNotifications] in hub.presentationChanged() },
     apply: { [weak self] result in await self?.applyCaption(result) })
+  private var sourceIncarnation: UInt64 = 0
+  private var pipBinding: UUID?
+  func connectPictureInPicture(
+    _ handle: VideoRendererHandle, binding: UUID,
+    sourceIncarnation expected: UInt64
+  ) async throws {
+    guard source != nil, sourceIncarnation == expected, pipBinding == nil else {
+      throw PictureInPictureFailure.notPossible
+    }
+    pipBinding = binding
+    let attached = await output.attachPictureInPicture(handle)
+    guard attached, pipBinding == binding, sourceIncarnation == expected else {
+      await disconnectPictureInPicture(binding: binding)
+      throw PictureInPictureFailure.cancelled
+    }
+    await setPictureInPictureEnabled(true)
+  }
+  func disconnectPictureInPicture(binding: UUID) async {
+    guard pipBinding == binding else { return }
+    pipBinding = nil
+    await setPictureInPictureEnabled(false)
+    _ = await output.attachPictureInPicture(nil)
+  }
+  func pictureInPicturePlaybackSnapshot() async -> PictureInPicturePlaybackSnapshot {
+    let token = generation
+    let incarnation = sourceIncarnation
+    let position = PlaybackTime(await output.currentTime, epoch: epoch)
+    let hasFrozen = await pipBranch.hasFrozen
+    let failure = await pipBranch.lastFailure
+    let submitted = await pipBranch.submittedEnd.isNumeric
+    let observed = await pipBranch.observation()
+    let hasObserved: Bool
+    if case .available = observed { hasObserved = true } else { hasObserved = false }
+    let coherent = token == generation && incarnation == sourceIncarnation
+    let range = PictureInPictureRange.make(
+      hasContent: coherent && source != nil
+        && state != .idle && state != .failed && (hasVideoOutput || hasFrozen),
+      live: source?.isLive ?? false, known: catalog?.capabilities.knownTimeRange,
+      current: position)
+    return PictureInPicturePlaybackSnapshot(
+      sourceIncarnation: incarnation, generation: token,
+      paused: !coherent || state != .playing && state != .buffering, range: range,
+      capabilityRevision: catalog?.capabilities.revision ?? 0, failure: failure,
+      hasSource: coherent && source != nil && state != .idle && state != .failed,
+      submittedVideo: coherent && submitted, observedVideo: coherent && hasObserved)
+  }
+  func pictureInPictureSetPlaying(_ playing: Bool, sourceIncarnation expected: UInt64) async {
+    guard sourceIncarnation == expected, source != nil else { return }
+    if playing { try? await play() } else { await pause() }
+  }
+  func pictureInPictureSkip(
+    _ interval: CMTime, sourceIncarnation expected: UInt64,
+    capabilityRevision: UInt64
+  ) async -> Bool {
+    guard interval.isNumeric, sourceIncarnation == expected, let catalog,
+      catalog.capabilities.revision == capabilityRevision,
+      catalog.capabilities.timeSeek == .available,
+      let range = catalog.capabilities.knownTimeRange
+    else { return false }
+    let token = generation
+    let position = await output.currentTime
+    guard token == generation, sourceIncarnation == expected,
+      self.catalog?.capabilities.revision == capabilityRevision
+    else { return false }
+    let target = CMTimeAdd(position, interval)
+    guard target.isNumeric, CMTimeCompare(target, range.start.cmTime) >= 0,
+      CMTimeCompare(target, range.end.cmTime) < 0
+    else { return false }
+    do {
+      _ = try await seek(to: PlaybackTime(target, epoch: epoch))
+      return sourceIncarnation == expected
+    } catch { return false }
+  }
   private var pipEnabled = false
   private var pipReady = true
   private lazy var pipBranch = PiPVideoBranch(
@@ -393,7 +466,7 @@ public actor PlaybackSession {
     pipReady = ready
     run?.worker.events.admission.configurePiP(enabled: pipEnabled, ready: ready)
   }
-  func pictureInPictureFailure() async -> String? { await pipBranch.lastFailure }
+  func pictureInPictureFailure() async -> PictureInPictureFailure? { await pipBranch.lastFailure }
   func pictureInPictureUsage() async -> PiPVideoBranch.Usage { await pipBranch.usage }
   private let captionPresentation: CaptionPresentationMailbox
   private var captionScope: CaptionScope {
@@ -904,6 +977,8 @@ public actor PlaybackSession {
     if serviceID == 0 { throw PlaybackFailure.invalidValue }
     let prepared = try PreparedSource(
       source, serviceID: serviceID, capacity: limits.inputBufferBytes)
+    if sourceIncarnation < .max { sourceIncarnation += 1 }
+    let oldPiPBinding = pipBinding
     liveReconnect?.task.cancel()
     liveReconnect = nil
     livePause = nil
@@ -928,6 +1003,8 @@ public actor PlaybackSession {
     audioSelectionSnapshot = .initial
     audioAccepted = false
     resetStatistics()
+    guard token == generation else { throw PlaybackFailure.cancelled }
+    if let oldPiPBinding { await disconnectPictureInPicture(binding: oldPiPBinding) }
     guard token == generation else { throw PlaybackFailure.cancelled }
     await applyRate()
     await joined.value
@@ -1110,6 +1187,8 @@ public actor PlaybackSession {
     await applyRate()
   }
   public func stop() async {
+    if sourceIncarnation < .max { sourceIncarnation += 1 }
+    let oldPiPBinding = pipBinding
     commandIntent = .stopped
     livePhase = nil
     liveReconnect?.task.cancel()
@@ -1128,6 +1207,8 @@ public actor PlaybackSession {
     videoAccepted = false
     videoRevision = 0
     audioSelectionSnapshot = .initial
+    guard token == generation else { return }
+    if let oldPiPBinding { await disconnectPictureInPicture(binding: oldPiPBinding) }
     guard token == generation else { return }
     await applyRate()
     await joined.value

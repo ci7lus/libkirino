@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
 import CoreVideo
+import Foundation
 import KirinoAppleBridge
 
 @OutputActor final class AppleOutput: OutputClock {
@@ -147,8 +148,23 @@ import KirinoAppleBridge
     }
     return backend.enqueueVideo(sample, output: output)
   }
+  private var pipAttachment: Task<Bool, Never>?
+  private var pipAttachmentID: UUID?
   func attachPictureInPicture(_ handle: VideoRendererHandle?) async -> Bool {
-    await backend.attachPictureInPicture(handle)
+    let earlier = pipAttachment
+    let id = UUID()
+    pipAttachmentID = id
+    let task = Task { @OutputActor [backend] in
+      if let earlier { _ = await earlier.value }
+      return await backend.attachPictureInPicture(handle)
+    }
+    pipAttachment = task
+    let result = await task.value
+    if pipAttachmentID == id {
+      pipAttachment = nil
+      pipAttachmentID = nil
+    }
+    return result
   }
   func flushPictureInPicture() async -> Bool {
     pipFlushSerial &+= 1

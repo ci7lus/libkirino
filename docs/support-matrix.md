@@ -27,6 +27,7 @@
 | 機能 | 対応状況 | 条件・制約 |
 |---|---|---|
 | 通常表示・画像取得 | 対応 | Metalによる表示とPNG/JPEG取得。画像とジョブの保持量に上限があります。 |
+| Picture in Picture | 条件付き | iOSのPiP。OSの利用条件、音声セッション、アプリの構成が必要です。 |
 
 ## 実装が参照する放送・符号化規格
 
@@ -42,5 +43,6 @@
 - [Apple入力API](api/apple-input.md)
 - [Apple再生API](api/apple-playback.md)
 - [TSデータ放送](guides/ts-broadcast-data.md)
+- [Picture in Picture](guides/picture-in-picture.md)
 - [開発・試験・Finder拡張のビルド](development.md)
 - [SDKの再ビルド](../packaging/REBUILD.md)

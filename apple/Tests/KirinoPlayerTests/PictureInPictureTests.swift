@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreMedia
+import XCTest
+
+@testable import KirinoPlayer
+
+@MainActor final class PictureInPictureTests: XCTestCase {
+  private func wait(_ predicate: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(1)
+    while !predicate(), ContinuousClock.now < deadline { await Task.yield() }
+    XCTAssertTrue(predicate())
+  }
+  func testStartCompletesOnlyOnDidStart() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    let start = Task { try await lifecycle.start() }
+    try await wait { lifecycle.state == .starting }
+    XCTAssertEqual(factory.controllers[0].starts, 1)
+    factory.controllers[0].didStart()
+    try await start.value
+    XCTAssertEqual(lifecycle.state, .active)
+    factory.controllers[0].didStop()
+    XCTAssertEqual(lifecycle.state, .ready)
+  }
+  func testLateStartAfterStopCannotReactivate() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    let start = Task { try await lifecycle.start() }
+    try await wait { lifecycle.state == .starting }
+    let controller = factory.controllers[0]
+    let stop = Task { await lifecycle.stop() }
+    try await wait { lifecycle.state == .stopping }
+    controller.didStart()
+    XCTAssertEqual(lifecycle.state, .stopping)
+    XCTAssertGreaterThanOrEqual(controller.stops, 2)
+    controller.didStop()
+    await stop.value
+    do {
+      try await start.value
+      XCTFail("Cancelled start completed")
+    } catch { XCTAssertEqual(error as? PictureInPictureFailure, .cancelled) }
+    XCTAssertEqual(lifecycle.state, .ready)
+  }
+  func testOldControllerCallbackCannotCompleteNewStart() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    let first = Task { try await lifecycle.start() }
+    try await wait { lifecycle.state == .starting }
+    let old = factory.controllers[0]
+    old.fail()
+    do {
+      try await first.value
+      XCTFail("Failed start completed")
+    } catch {}
+    let second = Task { try await lifecycle.start() }
+    try await wait { factory.controllers.count == 2 && lifecycle.state == .starting }
+    old.didStart()
+    old.didStop()
+    old.fail()
+    XCTAssertEqual(lifecycle.state, .starting)
+    factory.controllers[1].didStart()
+    try await second.value
+    XCTAssertEqual(lifecycle.state, .active)
+    factory.controllers[1].didStop()
+  }
+  func testStartFailureKeepsNormalPlayback() async throws {
+    let factory = FakePictureInPictureFactory()
+    let session = try await fakeSession()
+    var retired = 0
+    let lifecycle = PictureInPictureLifecycle(
+      supported: true, factory: { factory.make($0) },
+      retire: {
+        retired += 1
+        await session.setPictureInPictureEnabled(false)
+      })
+    let start = Task { try await lifecycle.start() }
+    try await wait { lifecycle.state == .starting }
+    factory.controllers[0].fail()
+    do {
+      try await start.value
+      XCTFail("Failed start completed")
+    } catch { XCTAssertEqual(error as? PictureInPictureFailure, .startFailed) }
+    XCTAssertEqual(lifecycle.state, .failed)
+    try await wait { retired == 1 }
+    inputAssertEqual(await session.state, .playing)
+    inputAssertEqual(await session.activeWorkers, 1)
+    await session.stop()
+  }
+  func testStopIsIdempotent() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    await lifecycle.stop()
+    let start = Task { try await lifecycle.start() }
+    try await wait { lifecycle.state == .starting }
+    let controller = factory.controllers[0]
+    controller.didStart()
+    try await start.value
+    let first = Task { await lifecycle.stop() }
+    let second = Task { await lifecycle.stop() }
+    try await wait { lifecycle.state == .stopping }
+    controller.didStop()
+    await first.value
+    await second.value
+    await lifecycle.stop()
+    XCTAssertEqual(controller.stops, 1)
+  }
+}
+
+extension PictureInPictureTests {
+  func testUnknownDurationIsNotZeroRangeAndSkipCompletesOnce() async throws {
+    let current = PlaybackTime(value: 8, timescale: 1)
+    XCTAssertFalse(
+      PictureInPictureRange.make(
+        hasContent: true, live: false,
+        known: nil, current: current
+      ).isValid)
+    let live = PictureInPictureRange.make(
+      hasContent: true, live: true, known: nil, current: current)
+    XCTAssertTrue(live.duration.isPositiveInfinity)
+    let known = SeekTimeRange(
+      evidence: .containerTiming,
+      start: PlaybackTime(value: 7, timescale: 1), end: PlaybackTime(value: 12, timescale: 1))
+    XCTAssertEqual(
+      PictureInPictureRange.make(
+        hasContent: true, live: false,
+        known: known, current: current),
+      CMTimeRange(
+        start: CMTime(value: 7, timescale: 1), duration: CMTime(value: 5, timescale: 1)))
+    XCTAssertFalse(
+      PictureInPictureRange.make(
+        hasContent: true, live: false,
+        known: known, current: known.end
+      ).isValid)
+    XCTAssertFalse(
+      PictureInPictureRange.make(
+        hasContent: false, live: true,
+        known: nil, current: current
+      ).isValid)
+    var completions: [Bool] = []
+    let completion = PictureInPictureCompletion(timeout: .milliseconds(20)) {
+      completions.append($0)
+    }
+    completion.finish(true)
+    completion.finish(false)
+    try await Task.sleep(for: .milliseconds(30))
+    XCTAssertEqual(completions, [true])
+  }
+  func testTimeoutsAndInvalidationResolveCallbacksOnce() async throws {
+    var completions: [Bool] = []
+    let completion = PictureInPictureCompletion(timeout: .milliseconds(10)) {
+      completions.append($0)
+    }
+    try await Task.sleep(for: .milliseconds(30))
+    completion.finish(true)
+    XCTAssertEqual(completions, [false])
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(
+      supported: true, timeout: .milliseconds(10), factory: { factory.make($0) })
+    do {
+      try await lifecycle.start()
+      XCTFail("No didStart completed start")
+    } catch { XCTAssertEqual(error as? PictureInPictureFailure, .timeout) }
+    XCTAssertEqual(lifecycle.state, .failed)
+    factory.controllers[0].didStart()
+    XCTAssertEqual(lifecycle.state, .failed)
+  }
+  func testQueriesInvalidateAndSubscribersAreBounded() async throws {
+    let cache = PictureInPictureQueryCache()
+    cache.update(paused: false, range: CMTimeRange(start: .zero, duration: .positiveInfinity))
+    XCTAssertFalse(cache.paused)
+    XCTAssertTrue(cache.range.duration.isPositiveInfinity)
+    cache.invalidate()
+    cache.update(paused: false, range: CMTimeRange(start: .zero, duration: .positiveInfinity))
+    XCTAssertTrue(cache.paused)
+    XCTAssertFalse(cache.range.isValid)
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(
+      supported: true, operationRevision: .max, factory: { factory.make($0) })
+    var streams = (0..<8).map { _ in lifecycle.updates() }
+    var overflow = lifecycle.updates().makeAsyncIterator()
+    let extra = await overflow.next()
+    XCTAssertNil(extra)
+    do {
+      try await lifecycle.start()
+      XCTFail("Operation revision wrapped")
+    } catch {}
+    XCTAssertEqual(lifecycle.operationRevision, .max)
+    XCTAssertTrue(factory.controllers.isEmpty)
+    streams.removeAll()
+  }
+}
+
+extension PictureInPictureTests {
+  private func fakeSession() async throws -> PlaybackSession {
+    let output = await OutputActor.run {
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      return AppleOutput(backend: backend)
+    }
+    let session = PlaybackSession(output: output, workerFactory: { FakeMediaWorker() })
+    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture.ts")))
+    try await session.play()
+    return session
+  }
+  func testBackgroundAndPiPExitPreserveApplicationIntent() async throws {
+    let session = try await fakeSession()
+    await session.setPictureInPictureEnabled(true)
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(
+      supported: true, factory: { factory.make($0) },
+      retire: { await session.setPictureInPictureEnabled(false) })
+    let start = Task { try await lifecycle.start() }
+    try await wait { lifecycle.state == .starting }
+    factory.controllers[0].didStart()
+    try await start.value
+    factory.controllers[0].didStop()
+    inputAssertEqual(await session.state, .playing)
+    inputAssertEqual(await session.activeWorkers, 1)
+    await session.stop()
+  }
+  func testCapabilityChangesDuringSkip() async throws {
+    let session = try await fakeSession()
+    let snapshot = await session.pictureInPicturePlaybackSnapshot()
+    let available = await session.inputCapabilities
+    let capabilities = try XCTUnwrap(available)
+    let generation = await session.generation
+    let changed = InputCapabilitySnapshot(
+      sourceID: capabilities.sourceID,
+      revision: capabilities.revision + 1, finite: true, reopenable: true,
+      byteLength: capabilities.byteLength, byteSeek: .available, timeSeek: .available,
+      knownTimeRange: SeekTimeRange(
+        evidence: .containerTiming,
+        start: PlaybackTime(value: 0, timescale: 1),
+        end: PlaybackTime(value: 10, timescale: 1)),
+      identityEvidence: capabilities.identityEvidence, evidence: capabilities.evidence)
+    _ = await session.receive(.capabilities(changed, generation: generation))
+    inputAssertFalse(
+      await session.pictureInPictureSkip(
+        CMTime(value: 1, timescale: 1),
+        sourceIncarnation: snapshot.sourceIncarnation,
+        capabilityRevision: snapshot.capabilityRevision))
+    inputAssertEqual(await session.generation, generation)
+    await session.stop()
+    await session.pictureInPictureSetPlaying(
+      true, sourceIncarnation: snapshot.sourceIncarnation)
+    inputAssertEqual(await session.state, .idle)
+  }
+  func testLivePlayPauseUsesFreshHeadersAndStopsReceiver() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let body = try Data(
+      contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let server = try HTTPFixtureServer(.persistent, body: body)
+    defer { server.stop() }
+    let headers = PictureInPictureHeaders()
+    let output = await OutputActor.run {
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      return AppleOutput(backend: backend)
+    }
+    let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    _ = try await session.prepare(
+      .http(
+        HTTPRequest(
+          url: server.url, kind: .live,
+          headers: { ["X-Attempt": String(await headers.next())] })))
+    let incarnation = await session.pictureInPicturePlaybackSnapshot().sourceIncarnation
+    await session.pictureInPictureSetPlaying(true, sourceIncarnation: incarnation)
+    await session.pictureInPictureSetPlaying(false, sourceIncarnation: incarnation)
+    inputAssertEqual(await session.activeWorkers, 0)
+    XCTAssertEqual(server.activeConnections, 0)
+    await session.pictureInPictureSetPlaying(true, sourceIncarnation: incarnation)
+    inputAssertEqual(await session.state, .playing)
+    XCTAssertEqual(server.requests.count, 2)
+    XCTAssertTrue(server.requests[0].contains("X-Attempt: 1"))
+    if server.requests.count > 1 { XCTAssertTrue(server.requests[1].contains("X-Attempt: 2")) }
+    await session.stop()
+  }
+}
+private actor PictureInPictureHeaders {
+  private var count = 0
+  func next() -> Int {
+    count += 1
+    return count
+  }
+}
+
+extension PictureInPictureTests {
+  func testCancelledPreparationRetiresLateController() async throws {
+    let factory = FakePictureInPictureFactory()
+    let gate = PictureInPicturePreparationGate()
+    let lifecycle = PictureInPictureLifecycle(
+      supported: true,
+      factory: { callbacks in
+        await gate.wait()
+        return factory.make(callbacks)
+      })
+    let start = Task { try await lifecycle.start() }
+    try await wait { lifecycle.state == .preparing && gate.entered }
+    await lifecycle.stop()
+    gate.open()
+    try await wait { factory.controllers.first?.invalidated == true }
+    XCTAssertTrue(factory.controllers[0].retired)
+    do {
+      try await start.value
+      XCTFail("Cancelled preparation started")
+    } catch {}
+    XCTAssertEqual(lifecycle.state, .ready)
+  }
+  func testPossibilityChangeStartsOnlyCurrentController() async throws {
+    let factory = FakePictureInPictureFactory()
+    factory.possible = false
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    let start = Task { try await lifecycle.start() }
+    try await wait { factory.controllers.count == 1 && lifecycle.state == .preparing }
+    let controller = factory.controllers[0]
+    XCTAssertEqual(controller.starts, 0)
+    controller.possible = true
+    controller.callbacks.event(controller, .possibleChanged)
+    XCTAssertEqual(lifecycle.state, .starting)
+    controller.didStart()
+    try await start.value
+    controller.didStop()
+  }
+  func testObservationUnavailableRequiresContinuousActiveDeadline() {
+    var gate = PictureInPictureObservationGate()
+    let now = ContinuousClock.now
+    XCTAssertNil(gate.check(active: true, submitted: true, observed: false, at: now))
+    XCTAssertNil(
+      gate.check(active: true, submitted: true, observed: false, at: now + .seconds(4)))
+    XCTAssertNil(
+      gate.check(active: true, submitted: true, observed: true, at: now + .seconds(4)))
+    XCTAssertNil(
+      gate.check(active: true, submitted: true, observed: false, at: now + .seconds(5)))
+    XCTAssertEqual(
+      gate.check(active: true, submitted: true, observed: false, at: now + .seconds(10)),
+      .observationUnavailable)
+    XCTAssertNil(
+      gate.check(active: false, submitted: true, observed: false, at: now + .seconds(11)))
+  }
+}
+@MainActor private final class PictureInPicturePreparationGate {
+  private var continuation: CheckedContinuation<Void, Never>?
+  private(set) var entered = false
+  func wait() async {
+    entered = true
+    await withCheckedContinuation { continuation = $0 }
+  }
+  func open() {
+    continuation?.resume()
+    continuation = nil
+  }
+}

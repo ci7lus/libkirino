@@ -67,7 +67,7 @@ actor PiPVideoBranch {
   private var lastOffered: VideoSampleIdentity?
   private var confirmed: PresentationIdentity?
   private var dropped = 0
-  private(set) var lastFailure: String?
+  private(set) var lastFailure: PictureInPictureFailure?
   private var pumping = false
   private var lastEnqueued = CMTime.invalid
   private var displayedSurface: UInt32?
@@ -214,10 +214,26 @@ actor PiPVideoBranch {
               source: source, video: video, results: results, selection: job.selection
             ))
         } catch {
-          if token == revision { lastFailure = String(describing: error) }
+          if token == revision { lastFailure = Self.failure(error) }
           await completed(id, token: token, frame: nil)
         }
       }
+    }
+  }
+  private static func failure(_ error: Error) -> PictureInPictureFailure? {
+    if error is CancellationError || error as? PlaybackFailure == .cancelled
+      || error as? YUVCompositionFailure == .cancelled
+    {
+      return nil
+    }
+    if let caption = error as? PiPCaptionRasterFailure {
+      return caption.failure == .limit ? .resourceLimit : .startFailed
+    }
+    switch error as? YUVCompositionFailure {
+    case .unsupportedPixelFormat, .unsupportedColorMetadata: return .unsupportedPixelFormat
+    case .resourceLimit: return .resourceLimit
+    case .gpuUnavailable: return .notSupported
+    default: return .startFailed
     }
   }
   private func completed(_ id: UUID, token: UInt64, frame: Frame?) async {

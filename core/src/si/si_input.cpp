@@ -390,11 +390,13 @@ void KirinoAnalysis::update_broadcast_subscriptions() {
   using namespace kirino::broadcast;
   std::set<uint16_t> desired;
   std::shared_ptr<const CatalogContent> content;
+  std::shared_ptr<BroadcastBudget> current_budget;
   uint64_t generation = 0;
   if (broadcast) {
     auto root = broadcast->load_publication();
     std::lock_guard lock(broadcast->ingress_mutex);
     generation = broadcast->generation;
+    current_budget = broadcast->budget;
     content = root->catalog;
     if (broadcast_subscription_content == content &&
         broadcast_subscription_generation == generation)
@@ -419,7 +421,8 @@ void KirinoAnalysis::update_broadcast_subscriptions() {
     return pid == 0 || pid == 0x11 || pid == 0x12 || pid == 0x14 || pmt_pids.contains(pid);
   };
   for (auto it = broadcast_pids.begin(); it != broadcast_pids.end();) {
-    if (!desired.contains(it->first) || si_owned(it->first)) {
+    if (broadcast_subscription_budget != current_budget || !desired.contains(it->first) ||
+        si_owned(it->first)) {
       broadcast_retained -= assembler.retained_bytes(it->first);
       if (!si_owned(it->first))
         assembler.unsubscribe(it->first);
@@ -442,12 +445,14 @@ void KirinoAnalysis::update_broadcast_subscriptions() {
       } catch (const kirino::api::Error &error) {
         if (error.status != KIRINO_LIMIT)
           throw;
+        assembler.unsubscribe(pid);
         std::lock_guard lock(broadcast->ingress_mutex);
         broadcast->gap_locked(KIRINO_ACQUISITION_REASON_LIMIT);
         ++broadcast->diagnostics.ingress_dropped;
         subscribed_all = false;
       }
     }
+  broadcast_subscription_budget = std::move(current_budget);
   broadcast_subscription_content = std::move(content);
   broadcast_subscription_generation = subscribed_all ? generation : UINT64_MAX;
   broadcast_subscriptions = std::move(desired);

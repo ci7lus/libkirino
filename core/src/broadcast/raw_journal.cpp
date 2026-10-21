@@ -48,20 +48,22 @@ std::optional<RawLoss> validate_raw(std::span<const std::byte> bytes, RawSection
       position += count;
     }
   } else {
-    const bool mpeg = id == 0x00u || id == 0x02u;
+    const bool dsmcc = id >= 0x3b && id <= 0x3d;
+    const bool mpeg = id == 0x00u || id == 0x02u || dsmcc;
     if ((u8(bytes[1]) & 0xf0u) != (mpeg ? 0xb0u : 0xf0u))
       return RawLoss::unsupported_header;
     // STD-B10 Part 2 section envelopes: EIT and BIT allow 4093;
     // PAT/PMT, NIT/BAT/SDT and TOT allow 1021. Payloads remain raw.
-    const bool extended = (id >= 0x4eu && id <= 0x6fu) || id == 0xc4u;
-    const std::size_t minimum = id == 0x00u                                   ? 12u
+    const bool extended = dsmcc || (id >= 0x4eu && id <= 0x6fu) || id == 0xc4u;
+    const std::size_t minimum = dsmcc                                         ? 12u
+                                : id == 0x00u                                 ? 12u
                                 : id == 0x02u                                 ? 16u
                                 : (id == 0x40u || id == 0x41u || id == 0x4au) ? 16u
                                 : (id == 0x42u || id == 0x46u)                ? 15u
                                 : id == 0xc4u                                 ? 14u
                                                                               : 18u;
     if (length > (extended ? 4093u : 1021u) || bytes.size() < minimum ||
-        (u8(bytes[5]) & 0xc0u) != 0xc0u || u8(bytes[6]) > u8(bytes[7]))
+        (!dsmcc && (u8(bytes[5]) & 0xc0u) != 0xc0u) || u8(bytes[6]) > u8(bytes[7]))
       return RawLoss::malformed;
     out.table_id_extension = static_cast<std::uint16_t>((u8(bytes[3]) << 8u) | u8(bytes[4]));
     out.version = static_cast<std::uint8_t>((u8(bytes[5]) >> 1u) & 31u);
@@ -76,8 +78,9 @@ std::optional<RawLoss> validate_raw(std::span<const std::byte> bytes, RawSection
 }
 
 bool raw_table_supported(std::uint8_t id) noexcept {
-  return id == 0x00u || id == 0x02u || id == 0x40u || id == 0x41u || id == 0x42u || id == 0x46u ||
-         id == 0x4au || (id >= 0x4eu && id <= 0x6fu) || id == 0x70u || id == 0x73u || id == 0xc4u;
+  return (id >= 0x3b && id <= 0x3d) || id == 0x00u || id == 0x02u || id == 0x40u || id == 0x41u ||
+         id == 0x42u || id == 0x46u || id == 0x4au || (id >= 0x4eu && id <= 0x6fu) || id == 0x70u ||
+         id == 0x73u || id == 0xc4u;
 }
 
 RawJournal::RawJournal(std::shared_ptr<BroadcastBudget> budget, KirinoBroadcastLimits limits,

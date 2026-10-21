@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "carousel.hpp"
 #include "catalog.hpp"
 #include "raw_journal.hpp"
 #include <atomic>
@@ -7,6 +8,7 @@
 
 namespace kirino::broadcast {
 struct Ingress {
+  bool accepted = false;
   TSSectionObservation section;
   KirinoServiceID service{};
   std::shared_ptr<const analysis::SectionData> receipt;
@@ -51,6 +53,24 @@ struct KirinoBroadcast {
 
   std::unique_ptr<kirino::broadcast::Catalog> catalog;
   std::shared_ptr<kirino::broadcast::RawJournal> raw;
+  using CarouselKey = std::tuple<uint64_t, uint8_t, uint16_t>;
+
+  struct CarouselEntry {
+    kirino::broadcast::ComponentContext context;
+    std::unique_ptr<kirino::broadcast::Carousel> state;
+    std::unique_ptr<kirino::broadcast::BroadcastLease> lease;
+  };
+
+  std::map<CarouselKey, CarouselEntry> carousels;
+  std::map<uint16_t, std::vector<CarouselEntry *>> carousel_routes;
+  std::shared_ptr<const kirino::broadcast::CatalogContent> carousel_catalog;
+  size_t carousel_modules = 0;
+  uint64_t broadcast_content_revision = 0, broadcast_progress_revision = 0;
+  uint64_t processed_catalog_revision = 0;
+  KirinoAcquisitionItem broadcast_resource_state{};
+  void refresh_carousels(KirinoObservationID, uint64_t);
+  bool process_carousel(kirino::broadcast::Ingress &, KirinoBroadcastStamp,
+                        KirinoBroadcastDiagnostics &);
   explicit KirinoBroadcast(KirinoBroadcastLimits);
   void configure(KirinoObservationID, kirino::broadcast::CatalogRequest);
   void reset(KirinoObservationID);

@@ -41,7 +41,8 @@ KirinoBroadcastLimits normalized(KirinoBroadcastLimits l) {
   DEFAULT(max_subscriber_bytes, 256 * 1024);
 #undef DEFAULT
   if (l.max_services > 16 || l.max_components > 64 || l.max_ingress_sections > 65536 ||
-      l.max_raw_page_sections > 65536 || l.max_services > SIZE_MAX / 1024 ||
+      l.max_modules > 65536 || l.max_blocks_per_module > 65536 || l.max_raw_page_sections > 65536 ||
+      l.max_services > SIZE_MAX / 1024 ||
       l.max_components > SIZE_MAX / (sizeof(KirinoBroadcastComponentView) + 256))
     throw kirino::api::Error{KIRINO_LIMIT};
   return l;
@@ -151,6 +152,8 @@ KirinoStatus kirino_broadcast_query(const KirinoBroadcast *b, KirinoBroadcastSum
       auto root = b->load_publication();
       *out = root->summary;
       if (root->loss_generation != b->loss_generation && b->request.mask) {
+        if (b->request.mask & KIRINO_BROADCAST_RESOURCES)
+          out->resources = {KIRINO_ACQUISITION_STALE, b->gap_reasons};
         if (b->request.mask & KIRINO_BROADCAST_RAW)
           out->raw = {KIRINO_ACQUISITION_STALE, b->gap_reasons};
         if (b->request.mask & KIRINO_BROADCAST_CATALOG)

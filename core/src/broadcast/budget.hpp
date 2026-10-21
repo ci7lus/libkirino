@@ -46,6 +46,9 @@ public:
   std::unique_ptr<BroadcastLease> reserve(size_t bytes, const void *owner = nullptr,
                                           bool public_handle = false);
   size_t retained_bytes() const;
+
+  size_t max_bytes() const { return max_bytes_; }
+
   size_t handle_count() const;
 };
 } // namespace kirino::broadcast

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "broadcast/raw_journal.hpp"
 #include "broadcast_fixture.hpp"
+#include "carousel_fixture.hpp"
 #include <iostream>
 using namespace broadcast_test;
 using namespace kirino::broadcast;
@@ -69,6 +70,37 @@ static void raw_cursor_gap_and_completeness() {
   }
 }
 
+static void replacement_rejects_old_cursor_and_uses_its_budget() {
+  auto a = analysis();
+  auto first = collector();
+  uint16_t pid = 0x30;
+  KirinoBroadcastRequest demand{};
+  demand.mask = KIRINO_BROADCAST_RAW;
+  demand.raw_pids = &pid;
+  demand.raw_pid_count = 1;
+  CHECK_EQ(kirino_analysis_set_broadcast(a.get(), first.get(), &demand), KIRINO_OK);
+  process(first.get());
+  KirinoRawRequest request{};
+  request.max_sections = 1;
+  request.max_bytes = 1024;
+  KirinoRawPage *page = nullptr;
+  CHECK_EQ(kirino_broadcast_raw(first.get(), &request, &page), KIRINO_OK);
+  request.cursor = kirino_raw_page_view(page)->next_cursor;
+  request.has_cursor = true;
+  kirino_raw_page_release(page);
+  auto second = collector();
+  CHECK_EQ(kirino_analysis_set_broadcast(a.get(), second.get(), &demand), KIRINO_OK);
+  process(second.get());
+  CHECK_EQ(kirino_broadcast_raw(second.get(), &request, &page), KIRINO_OK);
+  CHECK_EQ(kirino_raw_page_view(page)->end, KIRINO_RAW_STALE);
+  kirino_raw_page_release(page);
+  KirinoBroadcastLimits limits{};
+  limits.max_retained_bytes = 1024;
+  auto limited = collector(&limits);
+  CHECK_EQ(kirino_analysis_set_broadcast(a.get(), limited.get(), &demand), KIRINO_OK);
+  CHECK_GT(query(limited.get()).ingress_gaps, 0);
+}
+
 static void internal_history_is_not_public_handle_count() {
   KirinoBroadcastLimits limits{};
   limits.max_raw_sections = 512;
@@ -95,6 +127,7 @@ static void internal_history_is_not_public_handle_count() {
 
 int main() {
   try {
+    replacement_rejects_old_cursor_and_uses_its_budget();
     raw_cursor_gap_and_completeness();
     internal_history_is_not_public_handle_count();
     KirinoBroadcastLimits limits{};
@@ -150,6 +183,16 @@ int main() {
     CHECK(last->view.gap.reasons & KIRINO_BROADCAST_GAP_EVICTED);
     request.cursor = last->view.next_cursor;
     CHECK_EQ(raw.read(request)->view.gap.reasons, 0);
+    auto payload = std::array{std::byte{1}};
+    auto dsmcc = carousel_test::dii(payload, 1);
+    Bytes dsmcc_bytes;
+    for (auto value : dsmcc)
+      dsmcc_bytes.push_back(std::to_integer<uint8_t>(value));
+    CHECK(raw.append(observed(0x150, dsmcc_bytes, 800)));
+    auto dsmcc_sequence = raw.sequence();
+    dsmcc_bytes.back() ^= 1;
+    CHECK(!raw.append(observed(0x150, dsmcc_bytes, 1000)));
+    CHECK_EQ(raw.sequence(), dsmcc_sequence);
     auto bad_crc = pat();
     bad_crc.back() ^= 1;
     auto previous = raw.sequence();

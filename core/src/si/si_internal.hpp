@@ -13,6 +13,7 @@
 
 namespace kirino::broadcast {
 class BroadcastLease;
+class BroadcastBudget;
 struct CatalogContent;
 } // namespace kirino::broadcast
 struct KirinoBroadcast;
@@ -177,6 +178,7 @@ struct KirinoAnalysis {
   KirinoBroadcast *broadcast = nullptr;
   std::map<uint16_t, std::unique_ptr<kirino::broadcast::BroadcastLease>> broadcast_pids;
   std::shared_ptr<const kirino::broadcast::CatalogContent> broadcast_subscription_content;
+  std::shared_ptr<kirino::broadcast::BroadcastBudget> broadcast_subscription_budget;
   uint64_t broadcast_subscription_generation = UINT64_MAX;
   size_t broadcast_retained = 0;
   std::set<uint16_t> broadcast_subscriptions;

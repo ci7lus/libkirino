@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreMedia
+import CoreVideo
+import Foundation
+import IOSurface
+
+actor PiPVideoBranch {
+  private final class Job: @unchecked Sendable {
+    var media: OwnedMedia?
+    let identity: PresentationIdentity
+    let plan: PiPCaptionPlan
+    let selection: UInt64
+    init(_ media: OwnedMedia, identity: PresentationIdentity, plan: PiPCaptionPlan) {
+      selection = media.videoRevision
+      self.media = media
+      self.identity = identity
+      self.plan = plan
+    }
+    func copy(budget: PresentationBudget) throws -> DisplayImageSource {
+      guard let media, let pixel = CMSampleBufferGetImageBuffer(media.sample) else {
+        throw ImageCaptureFailure.unsupportedPixelFormat
+      }
+      defer {
+        media.releasePiPStaging()
+        self.media = nil
+      }
+      return try ImageCapture.copy(
+        ObservedVideo(
+          pixelBuffer: pixel, sample: media.sample,
+          identity: identity, output: .pictureInPicture,
+          stamp: VideoObservationStamp(revision: 0, uptimeNanoseconds: 0)),
+        captions: nil, budget: budget)
+    }
+    deinit { media?.releasePiPStaging() }
+  }
+  private struct Frame: Sendable {
+    let source: DisplayImageSource
+    let video: CompositedVideo
+    let results: [CaptionRenderResult]
+    let selection: UInt64
+    var surface: UInt32? {
+      CMSampleBufferGetImageBuffer(video.sample)
+        .flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }
+        .map { IOSurfaceGetID($0) }
+    }
+  }
+  struct Usage: Sendable {
+    let running, pending, retained, yuvBytes, peakYUVBytes, gpuBytes, peakGPUBytes, dropped: Int
+  }
+  private let output: AppleOutput
+  private let captions: CaptionCoordinator
+  private let budget: PresentationBudget
+  private let limits: PlaybackLimits
+  private let composer: @Sendable (PresentationBudget) async throws -> YUVCaptionCompositor
+  private let capacity: @Sendable (Bool) async -> Void
+  private var compositor: YUVCaptionCompositor?
+  private var active = false
+  private var revision: UInt64 = 0
+  private var scope: PresentationScope?
+  private var running: [UUID: Task<Void, Never>] = [:]
+  private var ready: [UUID: Frame] = [:]
+  private var pending: Job?
+  private var history: [Frame] = []
+  private var frozen: Frame?
+  private var frozenCaption: AppliedCaptionSnapshot?
+  private var nativeTarget: CaptionTarget?
+  private var lastOffered: VideoSampleIdentity?
+  private var confirmed: PresentationIdentity?
+  private var dropped = 0
+  private(set) var lastFailure: String?
+  private var pumping = false
+  private var lastEnqueued = CMTime.invalid
+  private var displayedSurface: UInt32?
+  private(set) var submittedEnd = CMTime.invalid
+  init(
+    output: AppleOutput, captions: CaptionCoordinator,
+    limits: PlaybackLimits = PlaybackLimits(),
+    composer: @escaping @Sendable (PresentationBudget) async throws -> YUVCaptionCompositor = {
+      try await YUVCaptionCompositor.make(outputBudget: $0)
+    }, capacity: @escaping @Sendable (Bool) async -> Void = { _ in }
+  ) {
+    self.limits = limits
+    budget = PresentationBudget(maxOwners: 32, maxBytes: limits.maxPiPYUVBytes)
+    self.output = output
+    self.captions = captions
+    self.composer = composer
+    self.capacity = capacity
+  }
+  func setEnabled(_ enabled: Bool) async {
+    active = enabled
+    if !enabled { await clear() }
+    await capacity(enabled)
+  }
+  func invalidate(beforeGeneration: UInt64, preservingDisplayed: Bool = false) async {
+    guard scope == nil || scope!.generation < beforeGeneration else { return }
+    if preservingDisplayed, frozen == nil { await freeze() }
+    await clear(preservingFrozen: preservingDisplayed)
+  }
+  var hasFrozen: Bool { frozen != nil }
+  func reset() async { await clear() }
+  func freeze() async {
+    guard let (frame, _) = await observedFrame() else { return }
+    frozen = frame
+    frozenCaption = await confirm(frame)
+  }
+  func configurationChanged() async {
+    await clear()
+    _ = await output.flushPictureInPicture()
+    await capacity(active)
+  }
+  private func clear(preservingFrozen: Bool = false) async {
+    revision &+= 1
+    pending = nil
+    ready.removeAll()
+    history.removeAll()
+    for task in running.values { task.cancel() }
+    // Running jobs remain charged until their noncancelable GPU work completes.
+    scope = nil
+    lastOffered = nil
+    confirmed = nil
+    lastEnqueued = .invalid
+    submittedEnd = .invalid
+    displayedSurface = nil
+    if !preservingFrozen {
+      frozen = nil
+      frozenCaption = nil
+    }
+    lastFailure = nil
+    await capacity(active && running.count < limits.maxPiPInFlight)
+  }
+  func offer(
+    _ media: OwnedMedia, scope: PresentationScope, captionScope: CaptionScope,
+    timeline: CaptionTimeline?, catalog: PlaybackCatalog
+  ) async {
+    guard active, media.kind == .video, let sampleID = media.sampleID,
+      media.workerGeneration == scope.generation, media.trackID.sourceID == scope.sourceID,
+      let pixel = CMSampleBufferGetImageBuffer(media.sample)
+    else {
+      media.releasePiPStaging()
+      return
+    }
+    if self.scope != scope {
+      await clear()
+      self.scope = scope
+    }
+    guard sampleID != lastOffered else {
+      media.releasePiPStaging()
+      return
+    }
+    lastOffered = sampleID
+    let identity = PresentationIdentity(
+      scope: scope, nativeEpoch: media.nativeEpoch,
+      sampleID: sampleID, trackID: media.trackID,
+      pts: PlaybackTime(
+        CMSampleBufferGetPresentationTimeStamp(media.sample), epoch: scope.epoch),
+      duration: PlaybackTime(CMSampleBufferGetDuration(media.sample), epoch: scope.epoch))
+    let target = CaptionTarget(
+      pixelWidth: Int32(CVPixelBufferGetWidth(pixel)),
+      pixelHeight: Int32(CVPixelBufferGetHeight(pixel)))
+    if let previous = nativeTarget, previous != target {
+      await clear()
+      self.scope = scope
+      _ = await output.flushPictureInPicture()
+    }
+    nativeTarget = target
+    let token = revision
+    let plan = await captions.videoPlan(
+      timeline: timeline, catalog: catalog, identity: identity,
+      scope: captionScope, target: target)
+    guard token == revision, active, self.scope == scope else {
+      media.releasePiPStaging()
+      return
+    }
+    if pending != nil { dropped += 1 }
+    pending = Job(media, identity: identity, plan: plan)
+    launch()
+    await capacity(running.count < limits.maxPiPInFlight || pending == nil)
+  }
+  private func launch() {
+    while active, running.count < limits.maxPiPInFlight, let job = pending {
+      pending = nil
+      let id = UUID()
+      let token = revision
+      running[id] = Task { [self, job, budget, captions, composer] in
+        do {
+          let source = try await Task.detached { try job.copy(budget: budget) }.value
+          try Task.checkCancellation()
+          let compositor: YUVCaptionCompositor
+          if let current = self.compositor {
+            compositor = current
+          } else {
+            let made = try await composer(budget)
+            compositor = self.compositor ?? made
+            self.compositor = compositor
+          }
+          let results = await captions.renderVideoPlan(job.plan)
+          guard await captions.videoResultsAreCurrent(results) else {
+            throw PlaybackFailure.cancelled
+          }
+          if let failure = results.compactMap({ $0.failure }).first {
+            throw PiPCaptionRasterFailure(failure: failure)
+          }
+          let receipt = AppliedCaptionSnapshot(
+            scope: job.plan.results[0].key.scope,
+            sequence: 0, results: results, position: job.identity.pts,
+            output: .pictureInPicture, identity: job.identity)
+          let video = try await compositor.compose(
+            sample: source.sample,
+            identity: job.identity, captions: receipt)
+          if token == revision { lastFailure = nil }
+          await completed(
+            id, token: token,
+            frame: Frame(
+              source: source, video: video, results: results, selection: job.selection
+            ))
+        } catch {
+          if token == revision { lastFailure = String(describing: error) }
+          await completed(id, token: token, frame: nil)
+        }
+      }
+    }
+  }
+  private func completed(_ id: UUID, token: UInt64, frame: Frame?) async {
+    guard token == revision, active, let frame else {
+      running[id] = nil
+      dropped += 1
+      launch()
+      await capacity(active && (running.count < limits.maxPiPInFlight || pending == nil))
+      return
+    }
+    ready[id] = frame
+    await pump()
+  }
+  func pump() async {
+    guard active, !pumping else { return }
+    pumping = true
+    defer { pumping = false }
+    if let (frame, _) = await observedFrame() {
+      displayedSurface = frame.surface
+      _ = await confirm(frame)
+      let pts = frame.video.identity.pts.cmTime
+      history.removeAll { CMTimeCompare($0.video.identity.pts.cmTime, pts) < 0 }
+    }
+    let token = revision
+    let sorted = ready.sorted {
+      CMTimeCompare($0.value.video.identity.pts.cmTime, $1.value.video.identity.pts.cmTime)
+        < 0
+    }
+    for (id, frame) in sorted {
+      guard token == revision else { return }
+      let position = await output.currentTime
+      guard token == revision else { return }
+      let end = CMTimeAdd(
+        frame.video.identity.pts.cmTime, frame.video.identity.duration.cmTime)
+      let late = position.isNumeric && end.isNumeric && CMTimeCompare(end, position) <= 0
+      let current = await captions.videoResultsAreCurrent(frame.results)
+      guard token == revision else { return }
+      let older =
+        lastEnqueued.isNumeric
+        && CMTimeCompare(frame.video.identity.pts.cmTime, lastEnqueued) <= 0
+      if !current || late || older {
+        finish(id, dropped: true)
+        continue
+      }
+      if await output.videoEpoch < frame.video.identity.scope.epoch { continue }
+      let result = await output.enqueueVideo(
+        frame.video.sample, output: .pictureInPicture,
+        epoch: frame.video.identity.scope.epoch, revision: frame.selection)
+      guard token == revision else { return }
+      switch result {
+      case .accepted:
+        lastEnqueued = frame.video.identity.pts.cmTime
+        submittedEnd = end
+        history.append(frame)
+        while history.count > limits.maxPiPRetainedFrames,
+          let remove = history.firstIndex(where: { $0.surface != displayedSurface })
+        {
+          history.remove(at: remove)
+        }
+        finish(id, dropped: false)
+      case .backpressure: break
+      case .stale, .failed: finish(id, dropped: true)
+      }
+    }
+    launch()
+    await capacity(active && (running.count < limits.maxPiPInFlight || pending == nil))
+  }
+  private func finish(_ id: UUID, dropped: Bool) {
+    ready[id] = nil
+    running[id] = nil
+    if dropped { self.dropped += 1 }
+  }
+  private func confirm(_ frame: Frame) async -> AppliedCaptionSnapshot? {
+    let token = revision
+    if frame.video.identity != confirmed {
+      guard await captions.confirmApplied(frame.results, identity: frame.video.identity),
+        token == revision
+      else { return nil }
+      confirmed = frame.video.identity
+    }
+    let receipt = await captions.information(
+      output: .pictureInPicture, scope: frame.video.captions.scope)
+    return token == revision && receipt.identity == frame.video.identity ? receipt : nil
+  }
+  private func observedFrame() async -> (Frame, OutputPresentation)? {
+    let observed = await output.observePresentation(output: .pictureInPicture)
+    guard !observed.failed, let surface = observed.surfaceID else { return nil }
+    let frames = frozen.map { [$0] } ?? history
+    let matches = frames.filter { $0.surface == surface }
+    guard matches.count == 1 else { return nil }
+    return (matches[0], observed)
+  }
+  func observation() async -> DisplayObservationResult {
+    guard let (frame, observed) = await observedFrame(), let pixel = observed.pixelBuffer else {
+      return .unavailable(.noDisplayedVideo)
+    }
+    return .available(
+      ObservedVideo(
+        pixelBuffer: pixel, sample: frame.video.sample,
+        identity: frame.video.identity, output: .pictureInPicture, stamp: observed.stamp))
+  }
+  func captionInformation(scope: CaptionScope) async -> AppliedCaptionSnapshot? {
+    if let frozenCaption {
+      return frozenCaption.scoped(scope, sequence: frozenCaption.sequence)
+    }
+    await pump()
+    return nil
+  }
+  func capture(includeCaptions: Bool, budget: PresentationBudget) async throws
+    -> DisplayImageSource
+  {
+    for _ in 0..<2 {
+      guard let (frame, observed) = await observedFrame(), let pixel = observed.pixelBuffer
+      else {
+        throw ImageCaptureFailure.unavailable(.noDisplayedVideo)
+      }
+      let token = revision
+      let receipt: AppliedCaptionSnapshot?
+      if frozen?.video.identity == frame.video.identity {
+        receipt = frozenCaption
+      } else {
+        receipt = await confirm(frame)
+      }
+      if includeCaptions, receipt == nil {
+        throw ImageCaptureFailure.unavailable(.captionUnobserved)
+      }
+      let captionStamp = receipt.map {
+        VideoObservationStamp(
+          revision: $0.sequence,
+          uptimeNanoseconds: observed.stamp.uptimeNanoseconds)
+      }
+      let sample = includeCaptions ? frame.video.sample : frame.source.sample
+      let input = ObservedVideo(
+        pixelBuffer: includeCaptions ? pixel : frame.source.pixelBuffer,
+        sample: sample, identity: frame.video.identity, output: .pictureInPicture,
+        stamp: observed.stamp)
+      let source = try await Task.detached {
+        try ImageCapture.copy(
+          input, captions: includeCaptions ? receipt : nil,
+          captionObservation: includeCaptions ? captionStamp : nil, budget: budget,
+          captionsAreBurned: includeCaptions)
+      }.value
+      if token == revision, let (after, _) = await observedFrame(),
+        after.video.identity == frame.video.identity
+      {
+        return source
+      }
+    }
+    throw ImageCaptureFailure.unavailable(.captionApplying)
+  }
+  var usage: Usage {
+    Usage(
+      running: running.count, pending: pending == nil ? 0 : 1, retained: history.count,
+      yuvBytes: budget.usage.bytes, peakYUVBytes: budget.usage.peakBytes,
+      gpuBytes: compositor?.gpuUsage.bytes ?? 0,
+      peakGPUBytes: compositor?.gpuUsage.peakBytes ?? 0, dropped: dropped)
+  }
+}
+
+private struct PiPCaptionRasterFailure: Error {
+  let failure: CaptionFailure
+}

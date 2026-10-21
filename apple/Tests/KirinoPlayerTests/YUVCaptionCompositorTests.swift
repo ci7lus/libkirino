@@ -20,6 +20,24 @@ final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
       scope: CaptionScope(generation: 1, revision: 1), sequence: 1,
       image: image, position: .invalid)
   }
+  func testCaptionlessYUVDoesNotRequireColorConversionMetadata() async throws {
+    let compositor = try await YUVCaptionCompositor.make()
+    let sample = try YUVReference.sample(depth: 8, full: false, matrix: 1)
+    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+    CVBufferRemoveAttachment(pixel, kCVImageBufferYCbCrMatrixKey)
+    let empty = AppliedCaptionSnapshot(
+      scope: CaptionScope(generation: 1, revision: 0),
+      sequence: 0, image: nil, position: nil, output: .pictureInPicture)
+    let result = try await compositor.compose(
+      sample: sample, identity: identity, captions: empty)
+    XCTAssertNil(result.gpuSeconds)
+    for plane in 0..<2 {
+      XCTAssertEqual(
+        try YUVReference.codes(result.sample, plane: plane, depth: 8),
+        try YUVReference.codes(sample, plane: plane, depth: 8))
+    }
+  }
+
   func testNV12And10BitMatrixRangeAlphaAndChromaEdges() async throws {
     let compositor = try await YUVCaptionCompositor.make()
     for depth in [8, 10] {

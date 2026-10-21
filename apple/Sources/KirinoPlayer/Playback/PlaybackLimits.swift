@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 struct PlaybackLimits: Sendable {
   let maxCaptionDocumentBytes, maxCaptionSnapshots, maxCaptionImageBytes, maxCaptionImages: Int
+  let maxPiPInFlight = 2
+  let maxPiPPending = 1
+  let maxPiPYUVBytes = 64 * 1024 * 1024
+  let maxPiPRetainedFrames = 8
   let maxCaptionGPUBytes = 128 * 1024 * 1024
   let maxMediaBytes: Int
   let maxPendingMedia = 32

@@ -19,14 +19,15 @@ import IOSurface
   var currentTime: CMTime { get }
   var onEvent: (@OutputActor (OutputEvent) -> Void)? { get set }
   func setRate(_ rate: Double, at: CMTime)
-  func enqueueVideo(_ sample: CMSampleBuffer) -> EnqueueResult
+  func enqueueVideo(_ sample: CMSampleBuffer, output: CaptionOutputID) -> EnqueueResult
   func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult
   func setVolume(_ volume: Float, muted: Bool)
   func flush(at: CMTime, preservingDisplayedImage: Bool) async -> Bool
-  func flushVideo() async -> Bool
+  func flushVideo(output: CaptionOutputID) async -> Bool
+  func attachPictureInPicture(_ handle: VideoRendererHandle?) async -> Bool
   func flushAudio()
   func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool
-  func observePresentation() -> OutputPresentation
+  func observePresentation(output: CaptionOutputID) -> OutputPresentation
 }
 struct OutputPresentation: @unchecked Sendable {
   let clock: CMTime
@@ -38,12 +39,5 @@ struct OutputPresentation: @unchecked Sendable {
   var surfaceID: UInt32? {
     pixelBuffer.flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }
       .map { IOSurfaceGetID($0) }
-  }
-}
-extension OutputBackend {
-  func observePresentation() -> OutputPresentation {
-    OutputPresentation(
-      clock: currentTime, pixelBuffer: nil, rate: 0, failed: false,
-      stamp: VideoObservationStamp(revision: 0, uptimeNanoseconds: 0))
   }
 }

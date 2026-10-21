@@ -19,7 +19,7 @@ private final class NotificationTokens: @unchecked Sendable {
 @OutputActor private final class FlushCompletion {
   private var continuation: CheckedContinuation<Bool, Never>?
   private var timeout: Task<Void, Never>?
-  func wait(_ start: (@escaping @Sendable () -> Void) -> Void) async -> Bool {
+  func wait(_ start: (@escaping @Sendable (Bool) -> Void) -> Void) async -> Bool {
     await withCheckedContinuation { continuation in
       self.continuation = continuation
       timeout = Task { @OutputActor [weak self] in
@@ -27,7 +27,7 @@ private final class NotificationTokens: @unchecked Sendable {
         guard !Task.isCancelled else { return }
         self?.finish(false)
       }
-      start { [weak self] in Task { @OutputActor in self?.finish(true) } }
+      start { [weak self] success in Task { @OutputActor in self?.finish(success) } }
     }
   }
   private func finish(_ success: Bool) {
@@ -104,6 +104,7 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
   let audio = AVSampleBufferAudioRenderer()
   let synchronizer = AVSampleBufferRenderSynchronizer()
   let video: AVSampleBufferVideoRenderer
+  private var pip: AVSampleBufferVideoRenderer?
   var onEvent: (@OutputActor (OutputEvent) -> Void)?
   var currentTime: CMTime { synchronizer.currentTime() }
   private let notifications = NotificationTokens()
@@ -149,6 +150,22 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
       Task { @OutputActor in self?.onEvent?(.failed(code: code)) }
     }
   }
+  func attachPictureInPicture(_ handle: VideoRendererHandle?) async -> Bool {
+    if let old = pip {
+      guard await flushVideo(output: .pictureInPicture) else { return false }
+      let removal = FlushCompletion()
+      let removed = await removal.wait { done in
+        synchronizer.removeRenderer(old, at: .invalid, completionHandler: done)
+      }
+      guard removed else { return false }
+      pip = nil
+    }
+    if let handle {
+      pip = handle.renderer
+      synchronizer.addRenderer(handle.renderer)
+    }
+    return true
+  }
   func setRate(_ rate: Double, at time: CMTime) {
     running = rate > 0
     applyMute()
@@ -160,7 +177,8 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     }
     synchronizer.setRate(Float(rate), time: time)
   }
-  func enqueueVideo(_ sample: CMSampleBuffer) -> EnqueueResult {
+  func enqueueVideo(_ sample: CMSampleBuffer, output: CaptionOutputID) -> EnqueueResult {
+    guard let video = output == .normal ? video : pip else { return .stale }
     guard valid(sample, mediaType: kCMMediaType_Video), video.status != .failed else {
       return .failed
     }
@@ -225,10 +243,11 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     #endif
     return seconds.isFinite ? min(1, max(0, seconds)) : 0
   }
-  func flushVideo() async -> Bool {
+  func flushVideo(output: CaptionOutputID) async -> Bool {
+    guard let video = output == .normal ? video : pip else { return true }
     let gate = FlushCompletion()
     return await gate.wait { done in
-      video.flush(removingDisplayedImage: true, completionHandler: done)
+      video.flush(removingDisplayedImage: true, completionHandler: { done(true) })
     }
   }
   func flushAudio() { audio.flush() }
@@ -237,7 +256,7 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     let gate = FlushCompletion()
     guard
       await gate.wait({ done in
-        video.flush(removingDisplayedImage: false, completionHandler: done)
+        video.flush(removingDisplayedImage: false, completionHandler: { done(true) })
       })
     else {
       return false
@@ -252,31 +271,41 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     video.enqueue(sample)
     let deadline = ContinuousClock.now + .seconds(1)
     while ContinuousClock.now < deadline {
-      if observePresentation().surfaceID == IOSurfaceGetID(expected) { return true }
+      if observePresentation(output: .normal).surfaceID == IOSurfaceGetID(expected) {
+        return true
+      }
       if video.status == .failed { return false }
       try? await Task.sleep(for: .milliseconds(1))
     }
     return false
   }
   private var observationRevision: UInt64 = 0
-  func observePresentation() -> OutputPresentation {
-    let buffer = video.displayedPixelBuffer()
+  func observePresentation(output: CaptionOutputID) -> OutputPresentation {
+    let renderer = output == .normal ? video : pip
+    let buffer = renderer?.displayedPixelBuffer()
     let clock = currentTime
     observationRevision &+= 1
     return OutputPresentation(
       clock: clock, pixelBuffer: buffer,
-      rate: Float(CMTimebaseGetRate(video.timebase)), failed: video.status == .failed,
+      rate: renderer.map { Float(CMTimebaseGetRate($0.timebase)) } ?? 0,
+      failed: renderer?.status == .failed,
       stamp: VideoObservationStamp(
         revision: observationRevision,
         uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds))
   }
   func flush(at time: CMTime, preservingDisplayedImage: Bool = false) async -> Bool {
     audio.flush()
+    let pipFlushed =
+      preservingDisplayedImage ? true : await flushVideo(output: .pictureInPicture)
     let gate = FlushCompletion()
     let flushed = await gate.wait { done in
-      video.flush(removingDisplayedImage: !preservingDisplayedImage, completionHandler: done)
+      video.flush(
+        removingDisplayedImage: !preservingDisplayedImage, completionHandler: { done(true) }
+      )
     }
-    guard flushed, audio.status != .failed, video.status != .failed else { return false }
+    guard flushed, pipFlushed, audio.status != .failed, video.status != .failed else {
+      return false
+    }
     synchronizer.setRate(0, time: time)
     let deadline = ContinuousClock.now + .seconds(1)
     while ContinuousClock.now < deadline {

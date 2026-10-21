@@ -22,11 +22,13 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
     }
     inputAssertEqual(backend.physicalFlushCount, 2)
     let sample = try SyntheticSamples.video()
-    inputAssertEqual(output.enqueueVideo(sample, epoch: 1, revision: 1), .backpressure)
+    inputAssertEqual(
+      output.enqueueVideo(sample, output: .normal, epoch: 1, revision: 1), .backpressure)
     inputAssertEqual(output.enqueueAudio(try SyntheticSamples.audio(), epoch: 1), .accepted)
     backend.completeFlush()
     inputAssertTrue(await video.value)
-    inputAssertEqual(output.enqueueVideo(sample, epoch: 1, revision: 1), .accepted)
+    inputAssertEqual(
+      output.enqueueVideo(sample, output: .normal, epoch: 1, revision: 1), .accepted)
   }
 
   @OutputActor func testBothDisabledSuspendStalledReadAndRemainCancellable() async throws {
@@ -172,7 +174,8 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(backend.currentTime, CMTime(value: 10, timescale: 1))
     backend.completeFlush()
     inputAssertTrue(await flushing.value)
-    inputAssertEqual(output.enqueueVideo(sample, epoch: 1, revision: 8), .stale)
+    inputAssertEqual(
+      output.enqueueVideo(sample, output: .normal, epoch: 1, revision: 8), .stale)
   }
 
   @OutputActor func testIndependentSelectionAndBothDisabledKeepClockPosition() async throws {

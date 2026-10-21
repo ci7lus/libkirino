@@ -147,7 +147,7 @@ actor CaptionCoordinator {
   private var minimumGeneration: UInt64 = 0
   private var desired: [Slot: CaptionRequestKey] = [:]
   private var appliedOutputs: [CaptionOutputID: AppliedCaptionSnapshot] = [:]
-  private var confirmedResults: [CaptionOutputID: [CaptionPlane: CaptionRenderResult]] = [:]
+  private var videoRasterCache: [CaptionPlane: CaptionRenderResult] = [:]
   private let didConfirm: @Sendable () -> Void
   private let apply: @Sendable (CaptionRenderResult) async -> Void
   private let raster:
@@ -214,7 +214,9 @@ actor CaptionCoordinator {
       latestFrozen = nil
     }
     appliedOutputs = appliedOutputs.filter { $0.value.scope.generation >= minimumGeneration }
-    confirmedResults = confirmedResults.filter { appliedOutputs[$0.key] != nil }
+    videoRasterCache = videoRasterCache.filter {
+      $0.value.key.scope.generation >= minimumGeneration
+    }
     latestInputs = latestInputs.filter { $0.value.scope.generation >= minimumGeneration }
   }
   private var capacity: Capacity? { budget.map { Capacity($0.usage) } }
@@ -446,26 +448,131 @@ extension CaptionCoordinator {
     return AppliedCaptionSnapshot(
       scope: scope, sequence: 0, image: nil, position: nil, output: output)
   }
+  func videoPlan(
+    timeline: CaptionTimeline?, catalog: PlaybackCatalog, identity: PresentationIdentity,
+    scope: CaptionScope, target: CaptionTarget
+  ) -> PiPCaptionPlan {
+    _ = try? setTarget(target, output: .pictureInPicture)
+    let time = identity.pts
+    let results = [CaptionPlane.caption, .superimpose].map { plane in
+      let config = configurations[plane] ?? Configuration()
+      let component = config.settings.selectedComponent(in: catalog.tracks, plane: plane)
+      var document: CaptionDocument?
+      var failure: CaptionFailure?
+      do {
+        if let component {
+          document = try timeline?.select(
+            component: component, plane: plane, at: time,
+            settings: config.settings, revision: config.selection)
+        }
+      } catch { failure = CaptionFailure(error) }
+      if let doc = document,
+        doc.source != catalog.sourceID
+          || doc.observation != catalog.observation
+          || doc.nativeEpoch != identity.nativeEpoch
+      {
+        document = nil
+      }
+      let state: CaptionDisplayState =
+        !config.settings.visible
+        ? .hidden
+        : failure != nil
+          ? .failed
+          : document?.state
+            ?? (component != nil ? .pending : .unobserved)
+      let key = CaptionRequestKey(
+        source: catalog.sourceID, observation: catalog.observation,
+        scope: scope, epoch: time.epoch, component: component, plane: plane,
+        output: .pictureInPicture, selectionRevision: config.selection,
+        renderRevision: config.render &+ (targetRevisions[.pictureInPicture] ?? 0),
+        fontRevision: config.font, documentSerial: document?.serial ?? 0,
+        visible: config.settings.visible, documentState: state,
+        documentEnd: document?.end ?? .invalid,
+        managementRevision: document?.managementRevision ?? 0,
+        nativeEpoch: document?.nativeEpoch ?? 0)
+      return CaptionRenderResult(
+        key: key, document: document, image: nil,
+        position: time, state: state, failure: failure)
+    }
+    return PiPCaptionPlan(
+      results: results, target: target,
+      fonts: Dictionary(
+        uniqueKeysWithValues: [CaptionPlane.caption, .superimpose].map {
+          ($0, (configurations[$0] ?? Configuration()).settings.fonts)
+        }))
+  }
+  func renderVideoPlan(_ plan: PiPCaptionPlan) async -> [CaptionRenderResult] {
+    var results: [CaptionRenderResult] = []
+    for selected in plan.results {
+      guard videoKeyIsCurrent(selected.key), !Task.isCancelled else { return [] }
+      if let cached = videoRasterCache[selected.key.plane], cached.key == selected.key {
+        results.append(
+          CaptionRenderResult(
+            key: selected.key, document: selected.document,
+            image: cached.image, position: selected.position, state: cached.state,
+            failure: nil))
+        continue
+      }
+      guard selected.state == .available, let document = selected.document else {
+        results.append(selected)
+        continue
+      }
+      do {
+        guard let permit = admission.acquire() else { throw PlaybackFailure.limit }
+        var request = plan.target.request
+        request.render_revision = selected.key.renderRevision
+        request.font_revision = selected.key.fontRevision
+        let image = try await raster(document, request, plan.fonts[selected.key.plane]!)
+        withExtendedLifetime(permit) {}
+        guard videoKeyIsCurrent(selected.key), !Task.isCancelled else { return [] }
+        let result = CaptionRenderResult(
+          key: selected.key, document: document, image: image,
+          position: selected.position, state: .available, failure: nil)
+        videoRasterCache[selected.key.plane] = result
+        results.append(result)
+      } catch {
+        results.append(
+          CaptionRenderResult(
+            key: selected.key, document: document, image: nil,
+            position: selected.position, state: .failed, failure: CaptionFailure(error))
+        )
+      }
+    }
+    return results
+  }
+  private func videoKeyIsCurrent(_ key: CaptionRequestKey) -> Bool {
+    let config = configurations[key.plane] ?? Configuration()
+    return key.output == .pictureInPicture && key.scope.generation >= minimumGeneration
+      && key.selectionRevision == config.selection && key.fontRevision == config.font
+      && key.renderRevision == config.render &+ (targetRevisions[.pictureInPicture] ?? 0)
+      && key.visible == config.settings.visible
+  }
+  func videoResultsAreCurrent(_ results: [CaptionRenderResult]) -> Bool {
+    results.count == 2 && Set(results.map { $0.key.plane }).count == 2
+      && results.allSatisfy { videoKeyIsCurrent($0.key) }
+  }
   @discardableResult
-  func confirmApplied(
-    _ result: CaptionRenderResult, identity: PresentationIdentity, output: CaptionOutputID
-  ) -> Bool {
-    let key = result.key
-    let slot = Slot(output: output, plane: key.plane)
-    guard output == .pictureInPicture, key.output == output, desired[slot] == key,
-      identity.scope.sourceID == key.source,
-      identity.scope.generation == key.scope.generation,
-      identity.scope.epoch == key.epoch,
-      result.document == nil || result.document?.nativeEpoch == identity.nativeEpoch
+  func confirmApplied(_ results: [CaptionRenderResult], identity: PresentationIdentity) -> Bool {
+    guard identity.sampleID != nil, videoResultsAreCurrent(results),
+      results.allSatisfy({ result in
+        let key = result.key
+        return identity.scope.sourceID == key.source
+          && identity.scope.generation == key.scope.generation
+          && identity.scope.epoch == key.epoch
+          && (result.document == nil
+            || result.document?.nativeEpoch == identity.nativeEpoch)
+      }), let first = results.first
     else { return false }
-    var results = confirmedResults[output] ?? [:]
-    results[key.plane] = result
-    confirmedResults[output] = results
-    let sequence = (appliedOutputs[output]?.sequence ?? 0) &+ 1
-    appliedOutputs[output] = AppliedCaptionSnapshot(
-      scope: key.scope, sequence: sequence, results: Array(results.values),
-      position: result.position, output: output, identity: identity)
+    let sequence = (appliedOutputs[.pictureInPicture]?.sequence ?? 0) &+ 1
+    appliedOutputs[.pictureInPicture] = AppliedCaptionSnapshot(
+      scope: first.key.scope, sequence: sequence, results: results,
+      position: identity.pts, output: .pictureInPicture, identity: identity)
     didConfirm()
     return true
   }
+}
+struct PiPCaptionPlan: Sendable {
+  let results: [CaptionRenderResult]
+  let target: CaptionTarget
+  let fonts: [CaptionPlane: CaptionFontSettings]
 }

@@ -36,7 +36,8 @@ enum ImageCapture {
       }
       let raster = try ImageRasterOwner(count: layout.byteCount, lease: source.lease)
       var image = CIImage(cvPixelBuffer: pixel)
-      if let captions = source.captions?.image, captions.size.width > 0,
+      if !source.captionsAreBurned, let captions = source.captions?.image,
+        captions.size.width > 0,
         captions.size.height > 0
       {
         let sar = Double(numerator) / Double(denominator)
@@ -104,7 +105,8 @@ enum ImageCapture {
   }
   static func copy(
     _ observed: ObservedVideo, captions: AppliedCaptionSnapshot?,
-    captionObservation: VideoObservationStamp? = nil, budget: PresentationBudget
+    captionObservation: VideoObservationStamp? = nil, budget: PresentationBudget,
+    captionsAreBurned: Bool = false
   ) throws -> DisplayImageSource {
     let estimate = CVPixelBufferGetDataSize(observed.pixelBuffer)
     let lease = try budget.reserve(bytes: estimate)
@@ -122,7 +124,8 @@ enum ImageCapture {
     CVBufferSetAttachment(pixel, PresentationLease.attachmentKey, lease, .shouldNotPropagate)
     return DisplayImageSource(
       sample: sample, pixelBuffer: pixel, observed: observed,
-      captions: captions, captionObservation: captionObservation, lease: lease)
+      captions: captions, captionObservation: captionObservation, lease: lease,
+      captionsAreBurned: captionsAreBurned)
   }
 
   static func acquire(

@@ -61,7 +61,7 @@ import Foundation
           let audio = try SyntheticSamples.audio(frames: 96000)
           let video = try SyntheticSamples.video()
           guard output.enqueueAudio(audio, epoch: epoch) == .accepted,
-            output.enqueueVideo(video, epoch: epoch) == .accepted
+            output.enqueueVideo(video, output: .normal, epoch: epoch) == .accepted
           else { throw ProbeError.enqueueFailed }
           output.setRate(rate, at: .zero)
           let deadline = ContinuousClock.now + .seconds(2)

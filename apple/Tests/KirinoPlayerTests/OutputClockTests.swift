@@ -19,15 +19,15 @@ import XCTest
       return
     }
     XCTAssertEqual(output.enqueueAudio(audio, epoch: 2), .backpressure)
-    XCTAssertEqual(output.enqueueVideo(video, epoch: 2), .backpressure)
+    XCTAssertEqual(output.enqueueVideo(video, output: .normal, epoch: 2), .backpressure)
     fake.completeFlush()
     _ = await job.value
     XCTAssertEqual(output.audioEpoch, output.videoEpoch)
     XCTAssertEqual(output.audioEpoch, 2)
     XCTAssertEqual(output.enqueueAudio(audio, epoch: 2), .accepted)
-    XCTAssertEqual(output.enqueueVideo(video, epoch: 2), .accepted)
+    XCTAssertEqual(output.enqueueVideo(video, output: .normal, epoch: 2), .accepted)
     XCTAssertEqual(output.enqueueAudio(audio, epoch: 0), .stale)
-    XCTAssertEqual(output.enqueueVideo(video, epoch: 0), .stale)
+    XCTAssertEqual(output.enqueueVideo(video, output: .normal, epoch: 0), .stale)
   }
   func testFailedFlushNeverAcceptsNewSamples() async throws {
     let fake = FakeOutput()
@@ -42,7 +42,7 @@ import XCTest
     }
     fake.completeFlush(false)
     _ = await job.value
-    XCTAssertEqual(controlled.enqueueVideo(sample, epoch: 1), .failed)
+    XCTAssertEqual(controlled.enqueueVideo(sample, output: .normal, epoch: 1), .failed)
   }
   func testAutomaticFlushStopsCommonClockAndBlocksBoth() async throws {
     let fake = FakeOutput()
@@ -55,7 +55,7 @@ import XCTest
     let video = try SyntheticSamples.video()
     XCTAssertEqual(fake.rate, 0)
     XCTAssertEqual(output.enqueueAudio(audio, epoch: 0), .backpressure)
-    XCTAssertEqual(output.enqueueVideo(video, epoch: 0), .backpressure)
+    XCTAssertEqual(output.enqueueVideo(video, output: .normal, epoch: 0), .backpressure)
   }
   func testRealAppleRendererBypassesPitchCorrectionAtUnityRate() async {
     let surface = await VideoSurface()
@@ -110,7 +110,8 @@ import XCTest
     XCTAssertEqual(driver.audio.audioTimePitchAlgorithm, .varispeed)
     XCTAssertEqual(
       output.enqueueAudio(try SyntheticSamples.audio(frames: 96000), epoch: 0), .accepted)
-    XCTAssertEqual(output.enqueueVideo(try SyntheticSamples.video(), epoch: 0), .accepted)
+    XCTAssertEqual(
+      output.enqueueVideo(try SyntheticSamples.video(), output: .normal, epoch: 0), .accepted)
     output.setRate(1, at: .zero)
     let deadline = ContinuousClock.now + .seconds(2)
     while CMTimeGetSeconds(output.currentTime) < 0.02 && ContinuousClock.now < deadline {
@@ -141,7 +142,9 @@ import XCTest
     fake.onEvent?(.routeChanged)
     fake.completeFlush()
     _ = await job.value
-    XCTAssertEqual(output.enqueueVideo(try SyntheticSamples.video(), epoch: 4), .backpressure)
+    XCTAssertEqual(
+      output.enqueueVideo(try SyntheticSamples.video(), output: .normal, epoch: 4),
+      .backpressure)
     XCTAssertEqual(output.audioEpoch, 0)
     XCTAssertEqual(output.videoEpoch, 0)
   }

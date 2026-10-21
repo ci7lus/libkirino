@@ -16,6 +16,10 @@ import IOSurface
   private(set) var muted = false
   var outputVolume: Float { muted ? 0 : savedVolume }
   private(set) var audioFlushCount = 0
+  var pipDisplayedSample: CMSampleBuffer?
+  var onPiPVideoSample: (@OutputActor (CMSampleBuffer) -> Void)?
+  var pipVideoResult = EnqueueResult.accepted
+  private(set) var pipVideoPTS: [CMTime] = []
   var displayedSample: CMSampleBuffer?
   var pendingVideoCount = 0
   var holdReplacement = false
@@ -36,17 +40,23 @@ import IOSurface
     return true
   }
   private var observationRevision: UInt64 = 0
-  func observePresentation() -> OutputPresentation {
+  func observePresentation(output: CaptionOutputID) -> OutputPresentation {
     observationRevision &+= 1
     return OutputPresentation(
       clock: currentTime,
-      pixelBuffer: displayedSample.flatMap { CMSampleBufferGetImageBuffer($0) },
+      pixelBuffer: (output == .normal ? displayedSample : pipDisplayedSample).flatMap {
+        CMSampleBufferGetImageBuffer($0)
+      },
       rate: Float(rate), failed: false,
       stamp: VideoObservationStamp(
         revision: observationRevision,
         uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds))
   }
-  func flushVideo() async -> Bool {
+  func flushVideo(output: CaptionOutputID) async -> Bool {
+    if output == .pictureInPicture {
+      pipDisplayedSample = nil
+      return true
+    }
     physicalFlushCount += 1
     pendingVideoCount = 0
     displayedSample = nil
@@ -63,6 +73,7 @@ import IOSurface
     isFlushing = false
     return result
   }
+  func attachPictureInPicture(_ handle: VideoRendererHandle?) async -> Bool { true }
   func flushAudio() { audioFlushCount += 1 }
   var onEvent: (@OutputActor (OutputEvent) -> Void)?
   var autoComplete = false
@@ -80,7 +91,14 @@ import IOSurface
     if time.isNumeric { currentTime = time }
     onRate?(rate)
   }
-  func enqueueVideo(_ sample: CMSampleBuffer) -> EnqueueResult {
+  func enqueueVideo(_ sample: CMSampleBuffer, output: CaptionOutputID) -> EnqueueResult {
+    if output == .pictureInPicture {
+      if pipVideoResult == .accepted {
+        pipVideoPTS.append(CMSampleBufferGetPresentationTimeStamp(sample))
+        onPiPVideoSample?(sample)
+      }
+      return pipVideoResult
+    }
     if videoResult == .accepted {
       onVideoSample?(sample)
       pendingVideoCount += 1
@@ -104,6 +122,7 @@ import IOSurface
   }
   func flush(at time: CMTime, preservingDisplayedImage: Bool = false) async -> Bool {
     physicalFlushCount += 1
+    pipDisplayedSample = nil
     pendingVideoCount = 0
     if !preservingDisplayedImage { displayedSample = nil }
     isFlushing = true

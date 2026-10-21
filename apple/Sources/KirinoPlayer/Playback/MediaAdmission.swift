@@ -10,8 +10,12 @@ final class MediaReservation: @unchecked Sendable {
   private let ledger: MediaAdmission
   private let lock = NSLock()
   private var active = true
+  private var pipActive: Bool
+  let normal: Bool
   let key: MediaDeliveryKey
-  fileprivate init(_ ledger: MediaAdmission, key: MediaDeliveryKey) {
+  fileprivate init(_ ledger: MediaAdmission, key: MediaDeliveryKey, normal: Bool, pip: Bool) {
+    self.normal = normal
+    pipActive = pip
     self.ledger = ledger
     self.key = key
   }
@@ -21,9 +25,20 @@ final class MediaReservation: @unchecked Sendable {
       active = false
       return wasActive
     }
-    if release { ledger.release(key) }
+    if release && normal { ledger.release(key) }
   }
-  deinit { release() }
+  func releasePiP() {
+    let release = lock.withLock {
+      let previous = pipActive
+      pipActive = false
+      return previous
+    }
+    if release { ledger.releasePiP(key) }
+  }
+  deinit {
+    release()
+    releasePiP()
+  }
 }
 
 final class MediaAdmission: @unchecked Sendable {
@@ -34,6 +49,17 @@ final class MediaAdmission: @unchecked Sendable {
   private var audioRevision: UInt64 = 0, videoRevision: UInt64 = 0
   private var reservations: [MediaDeliveryKey: Int] = [:]
   private var closed = false
+  private var pipEnabled = false
+  private var pipReady = true
+  private var pipReservations: [MediaDeliveryKey: Int] = [:]
+  func configurePiP(enabled: Bool, ready: Bool = true) {
+    condition.withLock {
+      pipEnabled = enabled
+      pipReady = ready
+      if !enabled { pipReservations.removeAll() }
+      condition.broadcast()
+    }
+  }
   private var playbackPosition = PlaybackTime.invalid
   func updatePosition(_ position: PlaybackTime) {
     condition.withLock { playbackPosition = position }
@@ -65,6 +91,7 @@ final class MediaAdmission: @unchecked Sendable {
       audioRevision = audio
       videoRevision = video
       reservations = reservations.filter { matches($0.key) }
+      pipReservations = pipReservations.filter { matches($0.key) }
       condition.broadcast()
     }
   }
@@ -78,26 +105,45 @@ final class MediaAdmission: @unchecked Sendable {
         reservations[key] == nil
       else { return nil }
       let used = occupancy(key.kind)
-      guard used.count < limits.pendingCount(key.kind),
-        bytes <= limits.pendingBytesPerKind - used.bytes
-      else { return nil }
-      reservations[key] = bytes
+      let normal =
+        used.count < limits.pendingCount(key.kind)
+        && bytes <= limits.pendingBytesPerKind - used.bytes
+      let pip =
+        key.kind == .video && pipEnabled && pipReady
+        && pipReservations[key] == nil
+        && pipReservations.count < limits.maxPiPInFlight + limits.maxPiPPending
+        && bytes <= limits.maxPiPYUVBytes - pipReservations.values.reduce(0, +)
+      guard normal || pip else { return nil }
+      if normal { reservations[key] = bytes }
+      if pip { pipReservations[key] = bytes }
       highBytes = max(highBytes, reservations.values.reduce(0, +))
       highAudioBytes = max(highAudioBytes, occupancy(.audio).bytes)
       highVideoBytes = max(highVideoBytes, occupancy(.video).bytes)
-      return MediaReservation(self, key: key)
+      return MediaReservation(self, key: key, normal: normal, pip: pip)
     }
   }
   func wants(_ kind: PlaybackTrack.Kind) -> Bool {
     condition.withLock {
       let used = occupancy(kind)
-      return !closed && used.count < limits.pendingCount(kind)
+      let normal =
+        used.count < limits.pendingCount(kind)
         && used.bytes < limits.pendingBytesPerKind
+      let pip =
+        kind == .video && pipEnabled && pipReady
+        && pipReservations.count < limits.maxPiPInFlight + limits.maxPiPPending
+        && pipReservations.values.reduce(0, +) < limits.maxPiPYUVBytes
+      return !closed && (normal || pip)
     }
   }
   fileprivate func release(_ key: MediaDeliveryKey) {
     condition.withLock {
       reservations.removeValue(forKey: key)
+      condition.broadcast()
+    }
+  }
+  fileprivate func releasePiP(_ key: MediaDeliveryKey) {
+    condition.withLock {
+      pipReservations.removeValue(forKey: key)
       condition.broadcast()
     }
   }
@@ -110,6 +156,7 @@ final class MediaAdmission: @unchecked Sendable {
     condition.withLock {
       closed = true
       reservations.removeAll()
+      pipReservations.removeAll()
       condition.broadcast()
     }
   }

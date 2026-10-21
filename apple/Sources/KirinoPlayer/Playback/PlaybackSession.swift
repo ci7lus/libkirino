@@ -163,7 +163,7 @@ public actor PlaybackSession {
     }
     let token = generation
     let pe = epoch
-    let observed = await output.observePresentation()
+    let observed = await output.observePresentation(output: .normal)
     guard token == generation, pe == epoch else {
       return (
         PresentationSnapshot(
@@ -222,12 +222,13 @@ public actor PlaybackSession {
     )
   }
   func observeDisplayedVideo(output outputID: CaptionOutputID) async -> DisplayObservationResult {
-    guard outputID == .normal, let catalog else {
+    if outputID == .pictureInPicture { return await pipBranch.observation() }
+    guard let catalog else {
       return .unavailable(.noDisplayedVideo)
     }
     let scope = PresentationScope(
       sourceID: catalog.sourceID, generation: generation, epoch: epoch)
-    let observed = await output.observePresentation()
+    let observed = await output.observePresentation(output: .normal)
     guard scope.generation == generation, scope.epoch == epoch,
       self.catalog?.sourceID == scope.sourceID
     else { return .unavailable(.stale) }
@@ -255,11 +256,16 @@ public actor PlaybackSession {
     }
     return result
   }
-  public func presentationResourceUsage() -> PresentationResourceUsage {
+  public func presentationResourceUsage() async -> PresentationResourceUsage {
+    let pip = await pipBranch.usage
     let usage = presentationBudget.usage
     return PresentationResourceUsage(
       imageJobs: usage.jobs, imageOwners: usage.owners,
-      imageBytes: usage.bytes, peakImageBytes: usage.peakBytes)
+      imageBytes: usage.bytes, peakImageBytes: usage.peakBytes,
+      pipPending: pip.pending, pipInFlight: pip.running, pipBytes: pip.yuvBytes,
+      peakPiPBytes: pip.peakYUVBytes,
+      pipGPUBytes: pip.gpuBytes, peakPiPGPUBytes: pip.peakGPUBytes,
+      pipDroppedFrames: UInt64(pip.dropped))
   }
 
   func acquireImageSource(output outputID: CaptionOutputID, includeCaptions: Bool) async throws
@@ -269,6 +275,15 @@ public actor PlaybackSession {
     let timeline = epoch
     guard source != nil, state != .idle, state != .failed else {
       throw ImageCaptureFailure.unavailable(.noDisplayedVideo)
+    }
+    if outputID == .pictureInPicture {
+      guard pipEnabled else { throw ImageCaptureFailure.unavailable(.outputUnavailable) }
+      let source = try await pipBranch.capture(
+        includeCaptions: includeCaptions, budget: presentationBudget)
+      guard imageAcquisitionIsCurrent(token, timeline: timeline) else {
+        throw ImageCaptureFailure.stale
+      }
+      return source
     }
     let acquired = try await ImageCapture.acquire(
       includeCaptions: includeCaptions,
@@ -364,6 +379,22 @@ public actor PlaybackSession {
     budget: captionBudget,
     didConfirm: { [hub = informationNotifications] in hub.presentationChanged() },
     apply: { [weak self] result in await self?.applyCaption(result) })
+  private var pipEnabled = false
+  private var pipReady = true
+  private lazy var pipBranch = PiPVideoBranch(
+    output: output, captions: captionCoordinator, limits: limits,
+    capacity: { [weak self] ready in await self?.pipCapacityChanged(ready) })
+  func setPictureInPictureEnabled(_ enabled: Bool) async {
+    pipEnabled = enabled
+    await pipBranch.setEnabled(enabled)
+    run?.worker.events.admission.configurePiP(enabled: enabled, ready: pipReady)
+  }
+  private func pipCapacityChanged(_ ready: Bool) {
+    pipReady = ready
+    run?.worker.events.admission.configurePiP(enabled: pipEnabled, ready: ready)
+  }
+  func pictureInPictureFailure() async -> String? { await pipBranch.lastFailure }
+  func pictureInPictureUsage() async -> PiPVideoBranch.Usage { await pipBranch.usage }
   private let captionPresentation: CaptionPresentationMailbox
   private var captionScope: CaptionScope {
     CaptionScope(generation: generation, revision: captionRevision)
@@ -428,10 +459,12 @@ public actor PlaybackSession {
   private var audioSupply = TrackSupply(), videoSupply = TrackSupply()
   private var acquisitionBytes: UInt64 = 0
   private var terminalFailure: PlaybackFailure?
+  private var pipSubmittedEnd = CMTime.invalid
   private var lastEnd: CMTime {
     [
       audioAccepted ? audioSupply.submittedEnd : .invalid,
       videoAccepted ? videoSupply.submittedEnd : .invalid,
+      pipEnabled && videoAccepted ? pipSubmittedEnd : .invalid,
     ]
     .filter(\.isNumeric).max { CMTimeCompare($0, $1) < 0 } ?? .invalid
   }
@@ -522,7 +555,7 @@ public actor PlaybackSession {
   public func observation() async -> PlaybackObservation {
     let token = generation
     let timeline = epoch
-    let presentation = await output.observePresentation()
+    let presentation = await output.observePresentation(output: .normal)
     let sanitizedAudio = await output.nonfiniteAudioSamples
     await reconcileFrozenPresentation(presentation, generation: token)
     let frozen = holdingFrozen ? await output.frozenVideo : nil
@@ -711,7 +744,11 @@ public actor PlaybackSession {
   {
     guard !Task.isCancelled else { return }
     let changed = try await captionCoordinator.setTarget(target, output: outputID)
-    guard changed, outputID == .normal else { return }
+    guard changed else { return }
+    if outputID == .pictureInPicture {
+      await pipBranch.configurationChanged()
+      return
+    }
     captionRevision &+= 1
     captionPresentation.revise(captionScope)
     await videoSurface?.setGeometry(mode: target.mode)
@@ -725,6 +762,7 @@ public actor PlaybackSession {
     let scope = captionScope
     captionPresentation.revise(scope)
     let revisions = await captionCoordinator.setSettings(value, plane: plane)
+    if pipEnabled { await pipBranch.configurationChanged() }
     guard scope == captionScope else { return }
     if !holdingFrozen, let catalog {
       let component = value.selectedComponent(in: catalog.tracks, plane: plane)
@@ -767,6 +805,10 @@ public actor PlaybackSession {
   ) -> (UInt64, Task<Void, Never>) {
     generation &+= 1
     epoch &+= 1
+    Task { [pipBranch, generation] in
+      await pipBranch.invalidate(
+        beforeGeneration: generation, preservingDisplayed: presentation == .preserveFrozen)
+    }
     let previous = run
     broadcastControl.disable()
     run = nil
@@ -821,6 +863,7 @@ public actor PlaybackSession {
     inputEnded = false
     audioSupply = TrackSupply()
     videoSupply = TrackSupply()
+    pipSubmittedEnd = .invalid
     terminalFailure = nil
     audioSupply.submittedEnd = .invalid
     videoSupply.submittedEnd = .invalid
@@ -956,6 +999,7 @@ public actor PlaybackSession {
     current.configureBroadcast(broadcastControl.begin(broadcastRequest))
     current.events.admission.accept(
       generation: generation, epoch: nil, audio: audioRevision, video: videoRevision)
+    current.events.admission.configurePiP(enabled: pipEnabled, ready: pipReady)
     run = Run(worker: current, generation: generation)
     activeGenerations.insert(generation)
     activeWorkers = activeGenerations.count
@@ -1112,6 +1156,9 @@ public actor PlaybackSession {
       frozenService = catalog?.serviceID
       frozenProgram = nil
     }
+    if pipEnabled { await pipBranch.freeze() }
+    let pipHasFrozen = await pipBranch.hasFrozen
+    await output.markPictureInPictureFrozen(pipHasFrozen)
     let candidates = history.samples + pending.videoCandidates
     captionPresentation.cancelTransition()
     livePhase = .suspended
@@ -1143,7 +1190,7 @@ public actor PlaybackSession {
     guard token == generation else { return }
     _ = await output.beginEpoch(
       at: position.isNumeric ? position : .zero, epoch: epoch,
-      preservingFrozen: holdingFrozen)
+      preservingFrozen: holdingFrozen || pipHasFrozen)
     await joined.value
     guard token == generation else { return }
     setState(.paused)
@@ -1342,7 +1389,9 @@ public actor PlaybackSession {
       videoAccepted = false
       videoRevision = result.outputRevision
       videoSupply = TrackSupply()
+      pipSubmittedEnd = .invalid
       clearVideo()
+      if pipEnabled { await pipBranch.reset() }
       _ = await output.flushVideo(keepingClock: true, revision: result.outputRevision)
       guard token == generation, result.requestRevision == videoIntent.revision,
         videoRevision == result.outputRevision
@@ -1430,7 +1479,18 @@ public actor PlaybackSession {
       if !accepts(media) {
         return true
       }
-      if media.kind == .video, media.videoRevision > 0, anchored {
+      if media.kind == .video, pipEnabled, let catalog {
+        await pipBranch.offer(
+          media,
+          scope: PresentationScope(
+            sourceID: catalog.sourceID, generation: generation, epoch: epoch),
+          captionScope: captionScope, timeline: captions, catalog: catalog)
+        guard event.generation == generation, accepts(media) else { return true }
+      } else {
+        media.releasePiPStaging()
+      }
+      if !media.normalStaged { return true }
+      if media.kind == .video, anchored {
         let outputEpoch = epoch
         let position = await output.currentTime
         guard outputEpoch == epoch, event.generation == generation, acceptsVideo(media)
@@ -1507,6 +1567,7 @@ public actor PlaybackSession {
     }
     let token = generation
     epoch &+= 1
+    if pipEnabled { await pipBranch.reset() }
     let nextEpoch = epoch
     pending.clear()
     history.clear()
@@ -1515,6 +1576,7 @@ public actor PlaybackSession {
     videoSupply.submittedEnd = .invalid
     audioSupply = TrackSupply()
     videoSupply = TrackSupply()
+    pipSubmittedEnd = .invalid
     outputRecovering = true
     anchored = false
     resetStartup()
@@ -1608,7 +1670,14 @@ public actor PlaybackSession {
     guard hasEffectiveOutput else { return .stopped }
     let token = generation
     let outputEpoch = epoch
-    let presentation = await output.observePresentation()
+    if pipEnabled {
+      await pipBranch.pump()
+      let end = await pipBranch.submittedEnd
+      guard token == generation, outputEpoch == epoch else { return .progress }
+      pipSubmittedEnd = end
+    }
+    guard token == generation, outputEpoch == epoch else { return .progress }
+    let presentation = await output.observePresentation(output: .normal)
     let currentPosition = presentation.clock
     run?.worker.events.admission.updatePosition(PlaybackTime(currentPosition, epoch: epoch))
     guard token == generation, outputEpoch == epoch else { return .progress }
@@ -1653,11 +1722,23 @@ public actor PlaybackSession {
       }
       return .stopped
     }
+    let pipEnd = pipEnabled ? pipSubmittedEnd : CMTime.invalid
+    if pipEnd.isNumeric {
+      if startup == .waitingForMedia {
+        startup = .running
+        refreshIntent()
+      }
+    }
+    let videoEnd =
+      pipEnd.isNumeric
+        && (!videoSupply.submittedEnd.isNumeric
+          || CMTimeCompare(pipEnd, videoSupply.submittedEnd) > 0)
+      ? pipEnd : videoSupply.submittedEnd
     let audioGates = audioAccepted && (audioSupply.gatesClock || hasPendingAudio)
     let supplied =
       audioGates
       ? audioSupply.submittedEnd
-      : videoAccepted ? videoSupply.submittedEnd : audioSupply.submittedEnd
+      : videoAccepted ? videoEnd : audioSupply.submittedEnd
     let exhausted =
       position.isNumeric && supplied.isNumeric && CMTimeCompare(position, supplied) >= 0
     if exhausted && (!inputEnded || audioGates && hasPendingAudio) {
@@ -1746,7 +1827,7 @@ public actor PlaybackSession {
       replay.removeAll { $0 === media }
       return .progress
     }
-    if media.kind == .video, media.videoRevision > 0, anchored {
+    if media.kind == .video, anchored {
       let position = await output.currentTime
       guard token == generation, outputEpoch == epoch, acceptsVideo(media) else {
         return .progress
@@ -1796,7 +1877,8 @@ public actor PlaybackSession {
     let result =
       await
       (media.kind == .video
-      ? output.enqueueVideo(media.sample, epoch: epoch, revision: media.videoRevision)
+      ? output.enqueueVideo(
+        media.sample, output: .normal, epoch: epoch, revision: media.videoRevision)
       : output.enqueueAudio(
         media.sample, epoch: epoch, revision: media.audioRevision,
         maxCopyBytes: media.audioCopyBytes))
@@ -1897,6 +1979,9 @@ public actor PlaybackSession {
     -> AppliedCaptionSnapshot
   {
     if output == .pictureInPicture {
+      if let frozen = await pipBranch.captionInformation(scope: captionScope) {
+        return frozen
+      }
       return await captionCoordinator.information(output: output, scope: captionScope)
     }
     if holdingFrozen, let receipt = await presentedReceipt().0.caption { return receipt }

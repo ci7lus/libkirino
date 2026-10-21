@@ -153,7 +153,9 @@ final class OwnedMedia: @unchecked Sendable {
   let workerGeneration: UInt64?
   let sampleID: VideoSampleIdentity?
   private let staging: MediaReservation?
+  var normalStaged: Bool { staging?.normal ?? true }
   func releaseStaging() { staging?.release() }
+  func releasePiPStaging() { staging?.releasePiP() }
   init(
     sample: CMSampleBuffer, kind: PlaybackTrack.Kind, trackID: PlaybackTrackID,
     nativeEpoch: UInt64,

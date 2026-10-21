@@ -40,7 +40,7 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
     let b = try Self.frame(value: 180, pts: 2)
     let (output, backend) = await Self.output(displaying: a)
     let mailbox = await captions()
-    let queued = await output.enqueueVideo(b.sample, epoch: 0)
+    let queued = await output.enqueueVideo(b.sample, output: .normal, epoch: 0)
     XCTAssertEqual(queued, .accepted)
     let result = await output.freezeDisplayed(
       scope: scope, candidates: [a, b], captions: mailbox, captionScope: captionScope,
@@ -143,7 +143,9 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
     guard case .unavailable(.limit) = result else {
       return XCTFail("copy exceeded its reservation")
     }
-    let surface = await OutputActor.run { backend.observePresentation().surfaceID }
+    let surface = await OutputActor.run {
+      backend.observePresentation(output: .normal).surfaceID
+    }
     XCTAssertEqual(surface, Self.surface(frame.sample))
   }
 
@@ -307,19 +309,19 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
       }
       XCTAssertNotNil(lease, "the hardware sample had no native decoder lease")
       let original = Self.surface(a!.sample)
-      let enqueued = await output.enqueueVideo(a!.sample, epoch: 3)
+      let enqueued = await output.enqueueVideo(a!.sample, output: .normal, epoch: 3)
       XCTAssertEqual(enqueued, .accepted)
       await output.setRate(1, at: anchor)
       try await Task.sleep(for: .milliseconds(100))
       await output.setRate(0, at: .invalid)
-      var observed = await output.observePresentation()
+      var observed = await output.observePresentation(output: .normal)
       for _ in 0..<200 where observed.surfaceID != original {
         try await Task.sleep(for: .milliseconds(10))
-        observed = await output.observePresentation()
+        observed = await output.observePresentation(output: .normal)
       }
       XCTAssertEqual(observed.surfaceID, original, "the real renderer never displayed A")
       let b = try Self.frame(value: 180, pts: 10)
-      let queued = await output.enqueueVideo(b.sample, epoch: 3)
+      let queued = await output.enqueueVideo(b.sample, output: .normal, epoch: 3)
       XCTAssertEqual(queued, .accepted)
       let overlay = CaptionOverlay()
       let mailbox = CaptionPresentationMailbox(
@@ -343,7 +345,7 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
       var heldObservations = 0
       for _ in 0..<10 {
         try await Task.sleep(for: .milliseconds(20))
-        let held = await output.observePresentation()
+        let held = await output.observePresentation(output: .normal)
         XCTAssertEqual(held.surfaceID, copied)
         if held.surfaceID == copied { heldObservations += 1 }
       }
@@ -352,7 +354,7 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
       await OutputActor.run { output.backend.setRate(1, at: CMTime(value: 11, timescale: 1)) }
       try await Task.sleep(for: .milliseconds(100))
       await output.setRate(0, at: .invalid)
-      let afterQueuedTime = await output.observePresentation()
+      let afterQueuedTime = await output.observePresentation(output: .normal)
       XCTAssertEqual(afterQueuedTime.surfaceID, copied, "pending B survived the freeze flush")
       mailbox.holdFrozen(FrozenCoverFrame(sample: frozen.sample), scope: captionScope)
       let coverDeadline = ContinuousClock.now + .seconds(1)
@@ -362,12 +364,12 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
       XCTAssertTrue(mailbox.isCoverReady, "the YUV cover was never presented")
       let next = try Self.frame(value: 180, pts: 20)
       await OutputActor.run {
-        _ = output.backend.enqueueVideo(next.sample)
+        _ = output.backend.enqueueVideo(next.sample, output: .normal)
         output.backend.setRate(1, at: CMTime(value: 20, timescale: 1))
       }
       try await Task.sleep(for: .milliseconds(100))
       await output.setRate(0, at: .invalid)
-      let nextDisplay = await output.observePresentation()
+      let nextDisplay = await output.observePresentation(output: .normal)
       XCTAssertEqual(nextDisplay.surfaceID, Self.surface(next.sample))
       XCTAssertTrue(surface.coverIsReady, "new video escaped the frozen cover")
       XCTAssertTrue(

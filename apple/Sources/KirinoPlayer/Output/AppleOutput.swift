@@ -17,11 +17,17 @@ import KirinoAppleBridge
   private var audioSelectionRevision: UInt64 = 0
   private var videoSelectionRevision: UInt64 = 0
   private var videoBlocked = false
+  private var pipBlocked = false
+  private var pipFlushSerial: UInt64 = 0
+  private var pipFrozen = false
+  func markPictureInPictureFrozen(_ value: Bool) { pipFrozen = value }
   private var videoFlushSerial: UInt64 = 0
   private var physicalFlush: Task<Bool, Never>?
   private var frozen: FrozenVideo?
   var currentTime: CMTime { backend.currentTime }
-  func observePresentation() -> OutputPresentation { backend.observePresentation() }
+  func observePresentation(output: CaptionOutputID) -> OutputPresentation {
+    backend.observePresentation(output: output)
+  }
 
   func freezeDisplayed(
     scope: PresentationScope, candidates: [OwnedMedia],
@@ -34,7 +40,7 @@ import KirinoAppleBridge
     backend.flushAudio()
     if let previous = physicalFlush { _ = await previous.value }
     guard request == revision else { return .unavailable(.rendererFailed) }
-    let observed = backend.observePresentation()
+    let observed = backend.observePresentation(output: .normal)
     guard observed.videoWasDisplayed, let surface = observed.surfaceID else {
       return .unavailable(.noDisplayedVideo)
     }
@@ -105,7 +111,8 @@ import KirinoAppleBridge
     guard request == revision else { return false }
     let task = Task { @OutputActor [backend] in
       await backend.flush(
-        at: time, preservingDisplayedImage: preservingFrozen && frozen != nil)
+        at: time, preservingDisplayedImage: preservingFrozen && (frozen != nil || pipFrozen)
+      )
     }
     physicalFlush = task
     let success = await task.value
@@ -118,20 +125,39 @@ import KirinoAppleBridge
     }
     audioEpoch = epoch
     videoEpoch = epoch
-    if !preservingFrozen { frozen = nil }
+    if !preservingFrozen {
+      frozen = nil
+      pipFrozen = false
+    }
     failed = false
     blocked = false
     if videoSerial == videoFlushSerial { videoBlocked = false }
     return true
   }
-  func enqueueVideo(_ sample: CMSampleBuffer, epoch: UInt64, revision: UInt64 = 0)
+  func enqueueVideo(
+    _ sample: CMSampleBuffer, output: CaptionOutputID, epoch: UInt64, revision: UInt64 = 0
+  )
     -> EnqueueResult
   {
     guard !failed else { return .failed }
     guard !blocked else { return .backpressure }
     guard epoch == videoEpoch, revision == videoSelectionRevision else { return .stale }
-    guard !videoBlocked else { return .backpressure }
-    return backend.enqueueVideo(sample)
+    guard !videoBlocked, output != .pictureInPicture || !pipBlocked else {
+      return .backpressure
+    }
+    return backend.enqueueVideo(sample, output: output)
+  }
+  func attachPictureInPicture(_ handle: VideoRendererHandle?) async -> Bool {
+    await backend.attachPictureInPicture(handle)
+  }
+  func flushPictureInPicture() async -> Bool {
+    pipFlushSerial &+= 1
+    let serial = pipFlushSerial
+    pipBlocked = true
+    let success = await backend.flushVideo(output: .pictureInPicture)
+    guard serial == pipFlushSerial else { return false }
+    pipBlocked = false
+    return success
   }
   func enqueueAudio(
     _ sample: CMSampleBuffer, epoch: UInt64, revision: UInt64 = 0,
@@ -167,7 +193,9 @@ import KirinoAppleBridge
     let earlier = physicalFlush
     let task = Task { @OutputActor [backend] in
       if let earlier { _ = await earlier.value }
-      return await backend.flushVideo()
+      let normal = await backend.flushVideo(output: .normal)
+      let pip = await backend.flushVideo(output: .pictureInPicture)
+      return normal && pip
     }
     physicalFlush = task
     let result = await task.value

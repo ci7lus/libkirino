@@ -88,23 +88,25 @@ final class YUVCaptionCompositor: @unchecked Sendable {
   var outputUsage: PresentationBudget.Usage { outputBudget.usage }
   var gpuUsage: PresentationBudget.Usage { gpuBudget.usage }
   private init(
-    pipelines: YUVPipelines, outputLimit: Int, gpuLimit: Int,
+    pipelines: YUVPipelines, outputBudget: PresentationBudget?, outputLimit: Int, gpuLimit: Int,
     beforeEncode: @escaping @Sendable (any MTLCommandBuffer) -> Void,
     afterGPU: @escaping @Sendable () async throws -> Void
   ) {
     self.pipelines = pipelines
-    outputBudget = PresentationBudget(maxOwners: 256, maxBytes: outputLimit)
+    self.outputBudget =
+      outputBudget ?? PresentationBudget(maxOwners: 256, maxBytes: outputLimit)
     gpuBudget = PresentationBudget(maxOwners: 2, maxBytes: gpuLimit)
     self.afterGPU = afterGPU
     self.beforeEncode = beforeEncode
   }
   static func make(
+    outputBudget: PresentationBudget? = nil,
     outputLimit: Int = 64 * 1024 * 1024, gpuLimit: Int = 128 * 1024 * 1024,
     beforeEncode: @escaping @Sendable (any MTLCommandBuffer) -> Void = { _ in },
     afterGPU: @escaping @Sendable () async throws -> Void = {}
   ) async throws -> YUVCaptionCompositor {
     try await YUVCaptionCompositor(
-      pipelines: initialization.value, outputLimit: outputLimit,
+      pipelines: initialization.value, outputBudget: outputBudget, outputLimit: outputLimit,
       gpuLimit: gpuLimit, beforeEncode: beforeEncode, afterGPU: afterGPU)
   }
 
@@ -118,7 +120,6 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     else {
       throw YUVCompositionFailure.unsupportedPixelFormat
     }
-    let parameters = try Self.parameters(source)
     let width = CVPixelBufferGetWidth(source)
     let height = CVPixelBufferGetHeight(source)
     guard width > 0, height > 0, width <= 3840, height <= 2160 else {
@@ -140,6 +141,7 @@ final class YUVCaptionCompositor: @unchecked Sendable {
         sample: destination, identity: identity, captions: captions, gpuSeconds: nil,
         textures: [])
     }
+    let parameters = try Self.parameters(source)
     let (command, resources) = try autoreleasepool {
       try encode(
         source: sample, destination: destination, image: image,

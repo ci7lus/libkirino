@@ -56,6 +56,8 @@ public final class CapturedImage: @unchecked Sendable {
 }
 public struct PresentationResourceUsage: Sendable {
   public let imageJobs, imageOwners, imageBytes, peakImageBytes: Int
+  public let pipPending, pipInFlight, pipBytes, peakPiPBytes, pipGPUBytes, peakPiPGPUBytes: Int
+  public let pipDroppedFrames: UInt64
 }
 
 public enum ImageCaptureUnavailable: Sendable, Equatable {
@@ -78,11 +80,13 @@ final class DisplayImageSource: @unchecked Sendable {
   let captions: AppliedCaptionSnapshot?
   let captionObservation: VideoObservationStamp?
   let lease: PresentationLease
+  let captionsAreBurned: Bool
   init(
     sample: CMSampleBuffer, pixelBuffer: CVPixelBuffer, observed: ObservedVideo,
     captions: AppliedCaptionSnapshot?, captionObservation: VideoObservationStamp?,
-    lease: PresentationLease
+    lease: PresentationLease, captionsAreBurned: Bool = false
   ) {
+    self.captionsAreBurned = captionsAreBurned
     self.sample = sample
     self.pixelBuffer = pixelBuffer
     identity = observed.identity

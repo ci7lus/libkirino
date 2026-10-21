@@ -35,13 +35,16 @@ import IOSurface
     replacing = false
     return true
   }
+  private var observationRevision: UInt64 = 0
   func observePresentation() -> OutputPresentation {
-    let surface = displayedSample.flatMap { CMSampleBufferGetImageBuffer($0) }
-      .flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }.map {
-        IOSurfaceGetID($0)
-      }
+    observationRevision &+= 1
     return OutputPresentation(
-      clock: currentTime, videoWasDisplayed: displayedSample != nil, surfaceID: surface)
+      clock: currentTime,
+      pixelBuffer: displayedSample.flatMap { CMSampleBufferGetImageBuffer($0) },
+      rate: Float(rate), failed: false,
+      stamp: VideoObservationStamp(
+        revision: observationRevision,
+        uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds))
   }
   func flushVideo() async -> Bool {
     physicalFlushCount += 1

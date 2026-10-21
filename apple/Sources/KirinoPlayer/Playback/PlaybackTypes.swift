@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
+import CoreVideo
 import Foundation
 import KirinoAppleBridge
 
@@ -149,15 +150,25 @@ final class OwnedMedia: @unchecked Sendable {
   let audioCopyFailure: PlaybackFailure?
   let audioRevision: UInt64
   let videoRevision: UInt64
+  let workerGeneration: UInt64?
+  let sampleID: VideoSampleIdentity?
   private let staging: MediaReservation?
   func releaseStaging() { staging?.release() }
   init(
     sample: CMSampleBuffer, kind: PlaybackTrack.Kind, trackID: PlaybackTrackID,
     nativeEpoch: UInt64,
     formatID: UInt64, bytes: Int, audioRevision: UInt64 = 0, videoRevision: UInt64 = 0,
+    workerGeneration: UInt64? = nil, sampleID: VideoSampleIdentity? = nil,
     clockProof: NativeClockProof? = nil, staging: MediaReservation? = nil
   ) {
     self.sample = sample
+    self.sampleID = sampleID
+    let image = CMSampleBufferGetImageBuffer(sample)
+    let metadata = image.flatMap {
+      CVBufferCopyAttachment($0, "org.libkirino.presentation" as CFString, nil)
+        as? [String: NSNumber]
+    }
+    self.workerGeneration = workerGeneration ?? metadata?["workerGeneration"]?.uint64Value
     self.staging = staging
     self.clockProof = clockProof
     self.kind = kind

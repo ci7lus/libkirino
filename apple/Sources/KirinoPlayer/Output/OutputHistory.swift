@@ -31,17 +31,21 @@ struct OutputHistory: Sendable {
     return IOSurfaceGetID(surface) == surfaceID
   }
   func displayedVideo(on surfaceID: UInt32) -> DisplayedVideo? {
-    guard let sample = samples.first(where: { Self.matches($0, surfaceID: surfaceID) }),
-      let image = CMSampleBufferGetImageBuffer(sample.sample),
-      let metadata = CVBufferCopyAttachment(
-        image, "org.libkirino.presentation" as CFString, nil)
-        as? [String: NSNumber],
-      let generation = metadata["workerGeneration"]?.uint64Value
+    guard let sample = Self.uniqueVideo(in: samples, on: surfaceID),
+      let generation = sample.workerGeneration
     else { return nil }
     return DisplayedVideo(
       pts: CMSampleBufferGetPresentationTimeStamp(sample.sample),
       duration: CMSampleBufferGetDuration(sample.sample), generation: generation,
-      nativeEpoch: sample.nativeEpoch)
+      nativeEpoch: sample.nativeEpoch, sampleID: sample.sampleID)
+  }
+  static func uniqueVideo(in samples: [OwnedMedia], on surfaceID: UInt32) -> OwnedMedia? {
+    var match: OwnedMedia?
+    for sample in samples where matches(sample, surfaceID: surfaceID) {
+      guard match == nil else { return nil }
+      match = sample
+    }
+    return match
   }
   mutating func trim(at position: CMTime, protecting surfaceID: UInt32? = nil) {
     let protected = surfaceID.flatMap { id in

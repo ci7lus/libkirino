@@ -35,9 +35,16 @@ public struct PresentationScope: Sendable, Equatable {
   public let epoch: UInt64
 }
 
+public struct VideoSampleIdentity: Sendable, Equatable, Hashable, Codable {
+  public let serial: UInt64
+  public let decodedFrameSerial: UInt64
+  public let outputIndex: UInt8
+}
+
 public struct PresentationIdentity: Sendable, Equatable {
   public let scope: PresentationScope
   public let nativeEpoch: UInt64
+  public let sampleID: VideoSampleIdentity?
   public let trackID: PlaybackTrackID
   public let pts: PlaybackTime
   public let duration: PlaybackTime

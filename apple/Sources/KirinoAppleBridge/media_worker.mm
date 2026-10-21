@@ -270,6 +270,8 @@ struct VideoInterval {
   KirinoTrackID identity;
   uint64_t revision;
   std::shared_ptr<const KirinoClockEvidence> clock;
+  uint64_t frame_serial;
+  uint8_t output_index;
 };
 
 struct MeteredSource {
@@ -365,6 +367,7 @@ struct KirinoAppleWorker {
   std::deque<int64_t> pending_caption_offsets;
 
   uint64_t sequence = 0, video_overflows = 0;
+  uint64_t video_sample_serial = 0, video_frame_serial = 0;
   uint64_t produced_audio_buffers = 0, produced_video_frames = 0, discarded_video_offers = 0;
   uint64_t invalid_data = 0, video_recovery_limits = 0;
   KirinoTime position{};
@@ -746,7 +749,9 @@ struct KirinoAppleWorker {
                             int32_t track, uint64_t format, KirinoTrackID identity,
                             uint64_t revision,
                             const std::shared_ptr<const KirinoClockEvidence> &clock,
-                            KirinoAppleMedia **out) {
+                            uint64_t frame_serial, uint8_t output_index, KirinoAppleMedia **out) {
+    if (video_sample_serial == UINT64_MAX)
+      return KIRINO_LIMIT;
     if (!CMTIME_IS_NUMERIC(pts) || !CMTIME_IS_NUMERIC(duration) ||
         CMTimeCompare(duration, kCMTimeZero) <= 0)
       return KIRINO_INVALID_DATA;
@@ -792,7 +797,10 @@ struct KirinoAppleWorker {
                    format,
                    0,
                    revision,
-                   CVPixelBufferGetDataSize(pixel)};
+                   CVPixelBufferGetDataSize(pixel),
+                   ++video_sample_serial,
+                   frame_serial,
+                   output_index};
     if (clock && same_identity(clock->point.track, identity))
       media->clock = kirino::timing::bind_media_clock(
           clock, {pts.value, pts.timescale, epoch, true},
@@ -815,9 +823,13 @@ struct KirinoAppleWorker {
         CMTimeCompare(frame.pts, intervals.front().end) >= 0)
       return KIRINO_IO_ERROR;
     auto interval = intervals.front();
-    auto result =
-        video_sample(frame.buffer, frame.pts, frame.duration, frame.epoch, interval.track,
-                     interval.format, interval.identity, interval.revision, interval.clock, out);
+    if (interval.output_index > 2)
+      return KIRINO_IO_ERROR;
+    if (interval.output_index != 0)
+      ++intervals.front().output_index;
+    auto result = video_sample(frame.buffer, frame.pts, frame.duration, frame.epoch, interval.track,
+                               interval.format, interval.identity, interval.revision,
+                               interval.clock, interval.frame_serial, interval.output_index, out);
     if (CMTimeCompare(CMTimeAdd(frame.pts, frame.duration), interval.end) == 0)
       intervals.pop_front();
     return result;
@@ -874,11 +886,15 @@ struct KirinoAppleWorker {
       pending_pixel = nullptr;
       return KIRINO_LIMIT;
     }
+    if (video_frame_serial == UINT64_MAX)
+      return KIRINO_LIMIT;
+    const auto frame_serial = ++video_frame_serial;
     auto pts = CMTimeMake(view.pts.value, view.pts.timescale);
     auto duration = CMTimeMake(view.duration.value, view.duration.timescale);
     if (view.field_order == KIRINO_FIELD_PROGRESSIVE && !kd) {
-      auto result = video_sample(pending_pixel, pts, duration, view.epoch, track, view.format_id,
-                                 slot->public_id, slot->media_revision, frame->clock, out);
+      auto result =
+          video_sample(pending_pixel, pts, duration, view.epoch, track, view.format_id,
+                       slot->public_id, slot->media_revision, frame->clock, frame_serial, 0, out);
       CVPixelBufferRelease(pending_pixel);
       pending_pixel = nullptr;
       return result;
@@ -902,7 +918,9 @@ struct KirinoAppleWorker {
                         view.format_id,
                         slot->public_id,
                         slot->media_revision,
-                        frame->clock};
+                        frame->clock,
+                        frame_serial,
+                        static_cast<uint8_t>(order == KD_PROGRESSIVE ? 0 : 1)};
     return KIRINO_AGAIN;
   }
 

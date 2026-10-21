@@ -16,6 +16,11 @@ public struct PlaybackObservation: Sendable, Codable {
   public let activeWorkers: Int
   public let diagnostics: Int
   public let limitsReached: Int
+  public let rendererRate: Float
+  public let rendererFailed: Bool
+  public let rawDisplayedSurfaceID: UInt32?
+  public let displayedSampleID: VideoSampleIdentity?
+  public let observationStamp: VideoObservationStamp
   public let videoWasDisplayed: Bool
   public let displayedVideoPTS: PlaybackTime?
   public let displayedVideoDuration: PlaybackTime?
@@ -48,4 +53,5 @@ struct DisplayedVideo: Sendable {
   let duration: CMTime
   let generation: UInt64
   let nativeEpoch: UInt64
+  let sampleID: VideoSampleIdentity?
 }

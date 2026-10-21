@@ -39,12 +39,8 @@ import KirinoAppleBridge
       return .unavailable(.noDisplayedVideo)
     }
     guard
-      let media = candidates.first(where: { OutputHistory.matches($0, surfaceID: surface) }),
-      let image = CMSampleBufferGetImageBuffer(media.sample),
-      let metadata = CVBufferCopyAttachment(
-        image, "org.libkirino.presentation" as CFString, nil)
-        as? [String: NSNumber],
-      metadata["workerGeneration"]?.uint64Value == scope.generation
+      let media = OutputHistory.uniqueVideo(in: candidates, on: surface),
+      media.workerGeneration == scope.generation
     else { return .unavailable(.unknownSurface) }
     var copy: Unmanaged<CMSampleBuffer>?
     var bytes = 0
@@ -54,7 +50,8 @@ import KirinoAppleBridge
     }
     captions.seal(scope: captionScope)
     let identity = PresentationIdentity(
-      scope: scope, nativeEpoch: media.nativeEpoch, trackID: media.trackID,
+      scope: scope, nativeEpoch: media.nativeEpoch, sampleID: media.sampleID,
+      trackID: media.trackID,
       pts: PlaybackTime(
         CMSampleBufferGetPresentationTimeStamp(media.sample), epoch: scope.epoch),
       duration: PlaybackTime(CMSampleBufferGetDuration(media.sample), epoch: scope.epoch))

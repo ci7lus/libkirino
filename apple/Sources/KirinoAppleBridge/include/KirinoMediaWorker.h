@@ -32,6 +32,10 @@ typedef struct {
   int32_t ts_pid;
   uint64_t epoch, format_id, audio_revision, video_revision;
   size_t byte_count;
+  /* Worker-scoped video identity, stable through offer retries. Audio is zero.
+   * Output index is 0 for progressive, 1/2 for deinterlaced fields. */
+  uint64_t video_sample_serial, video_frame_serial;
+  uint8_t video_output_index;
 } KirinoAppleMediaView;
 
 /* All calls on one dedicated worker. Cancellation uses the retained source.

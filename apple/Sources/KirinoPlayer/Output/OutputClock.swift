@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
+import CoreVideo
+import IOSurface
 
 @globalActor actor OutputActor {
   static let shared = OutputActor()
@@ -26,13 +28,22 @@ import CoreMedia
   func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool
   func observePresentation() -> OutputPresentation
 }
-struct OutputPresentation: Sendable {
+struct OutputPresentation: @unchecked Sendable {
   let clock: CMTime
-  let videoWasDisplayed: Bool
-  let surfaceID: UInt32?
+  let pixelBuffer: CVPixelBuffer?
+  let rate: Float
+  let failed: Bool
+  let stamp: VideoObservationStamp
+  var videoWasDisplayed: Bool { pixelBuffer != nil }
+  var surfaceID: UInt32? {
+    pixelBuffer.flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }
+      .map { IOSurfaceGetID($0) }
+  }
 }
 extension OutputBackend {
   func observePresentation() -> OutputPresentation {
-    OutputPresentation(clock: currentTime, videoWasDisplayed: false, surfaceID: nil)
+    OutputPresentation(
+      clock: currentTime, pixelBuffer: nil, rate: 0, failed: false,
+      stamp: VideoObservationStamp(revision: 0, uptimeNanoseconds: 0))
   }
 }

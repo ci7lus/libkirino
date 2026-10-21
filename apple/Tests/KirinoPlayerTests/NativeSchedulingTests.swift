@@ -74,6 +74,12 @@ final class NativeSchedulingTests: XCTestCase, @unchecked Sendable {
         if view.video.available {
           if let held {
             XCTAssertEqual(view.video.sequence, held.sequence)
+            XCTAssertEqual(
+              view.video.media.video_sample_serial, held.media.video_sample_serial)
+            XCTAssertEqual(
+              view.video.media.video_frame_serial, held.media.video_frame_serial)
+            XCTAssertEqual(
+              view.video.media.video_output_index, held.media.video_output_index)
           } else {
             held = view.video
           }
@@ -112,6 +118,10 @@ final class NativeSchedulingTests: XCTestCase, @unchecked Sendable {
         kirino_apple_worker_receive(worker, KIRINO_MEDIA_VIDEO, offer.sequence, &raw),
         KIRINO_OK)
       if let raw {
+        let delivered = try XCTUnwrap(kirino_apple_media_view(raw)).pointee
+        XCTAssertEqual(delivered.video_sample_serial, offer.media.video_sample_serial)
+        XCTAssertEqual(delivered.video_frame_serial, offer.media.video_frame_serial)
+        XCTAssertEqual(delivered.video_output_index, offer.media.video_output_index)
         restored.append(
           CMSampleBufferGetPresentationTimeStamp(kirino_apple_media_sample(raw)!))
         kirino_apple_media_release(raw)

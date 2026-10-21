@@ -258,14 +258,17 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     }
     return false
   }
+  private var observationRevision: UInt64 = 0
   func observePresentation() -> OutputPresentation {
     let buffer = video.displayedPixelBuffer()
     let clock = currentTime
-    let surfaceID = buffer.flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }.map {
-      IOSurfaceGetID($0)
-    }
+    observationRevision &+= 1
     return OutputPresentation(
-      clock: clock, videoWasDisplayed: buffer != nil, surfaceID: surfaceID)
+      clock: clock, pixelBuffer: buffer,
+      rate: Float(CMTimebaseGetRate(video.timebase)), failed: video.status == .failed,
+      stamp: VideoObservationStamp(
+        revision: observationRevision,
+        uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds))
   }
   func flush(at time: CMTime, preservingDisplayedImage: Bool = false) async -> Bool {
     audio.flush()

@@ -173,7 +173,7 @@ public actor PlaybackSession {
     let media: OwnedMedia?
     var receiptPosition: PlaybackTime?
     if let surface = observed.surfaceID, observed.videoWasDisplayed {
-      media = history.samples.first { OutputHistory.matches($0, surfaceID: surface) }
+      media = OutputHistory.uniqueVideo(in: history.samples, on: surface)
     } else if videoSelectionSnapshot.appliedTrack == nil {
       let time = await output.currentTime
       guard token == generation, pe == epoch else {
@@ -199,23 +199,17 @@ public actor PlaybackSession {
           identity: nil, frozen: false, caption: nil, unavailable: .noDisplayedVideo), nil
       )
     }
-    if media.kind == .video {
-      guard let image = CMSampleBufferGetImageBuffer(media.sample),
-        let metadata = CVBufferCopyAttachment(
-          image, "org.libkirino.presentation" as CFString, nil) as? [String: NSNumber],
-        metadata["workerGeneration"]?.uint64Value == generation
-      else {
-        return (
-          PresentationSnapshot(
-            identity: nil, frozen: false, caption: nil, unavailable: .unknownSurface),
-          nil
-        )
-      }
+    if media.kind == .video && media.workerGeneration != generation {
+      return (
+        PresentationSnapshot(
+          identity: nil, frozen: false, caption: nil,
+          unavailable: .unknownSurface), nil
+      )
     }
     let id = PresentationIdentity(
       scope: PresentationScope(
         sourceID: catalog.sourceID, generation: generation, epoch: epoch),
-      nativeEpoch: media.nativeEpoch, trackID: media.trackID,
+      nativeEpoch: media.nativeEpoch, sampleID: media.sampleID, trackID: media.trackID,
       pts: PlaybackTime(CMSampleBufferGetPresentationTimeStamp(media.sample), epoch: epoch),
       duration: PlaybackTime(CMSampleBufferGetDuration(media.sample), epoch: epoch))
     let caption = captionPresentation.appliedCaption
@@ -227,6 +221,21 @@ public actor PlaybackSession {
       media.clockProof
     )
   }
+  func observeDisplayedVideo(output outputID: CaptionOutputID) async -> DisplayObservationResult {
+    guard outputID == .normal, let catalog else {
+      return .unavailable(.noDisplayedVideo)
+    }
+    let scope = PresentationScope(
+      sourceID: catalog.sourceID, generation: generation, epoch: epoch)
+    let observed = await output.observePresentation()
+    guard scope.generation == generation, scope.epoch == epoch,
+      self.catalog?.sourceID == scope.sourceID
+    else { return .unavailable(.stale) }
+    return DisplayObservation.resolve(
+      observed, candidates: history.samples,
+      scope: scope, output: outputID)
+  }
+
   public func presentationInformation() async -> PresentationSnapshot {
     await presentedReceipt().0
   }
@@ -451,6 +460,10 @@ public actor PlaybackSession {
       retainedOutputBytes: history.bytes,
       peakRetainedOutputBytes: history.peakBytes,
       activeWorkers: activeWorkers, diagnostics: diagnosticCount, limitsReached: limitCount,
+      rendererRate: presentation.rate, rendererFailed: presentation.failed,
+      rawDisplayedSurfaceID: coherent ? presentation.surfaceID : nil,
+      displayedSampleID: coherent ? frozen?.identity.sampleID ?? displayed?.sampleID : nil,
+      observationStamp: presentation.stamp,
       videoWasDisplayed: coherent && (frozen != nil || presentation.videoWasDisplayed),
       displayedVideoPTS: coherent
         ? (frozen?.identity.pts ?? displayed.map { PlaybackTime($0.pts, epoch: epoch) })

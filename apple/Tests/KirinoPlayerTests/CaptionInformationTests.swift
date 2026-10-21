@@ -173,7 +173,7 @@ extension CaptionInformationTests {
     let result = try XCTUnwrap(recorded.first { $0.key.plane == .caption })
     let identity = PresentationIdentity(
       scope: PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8),
-      nativeEpoch: try XCTUnwrap(result.document).nativeEpoch,
+      nativeEpoch: try XCTUnwrap(result.document).nativeEpoch, sampleID: nil,
       trackID: try XCTUnwrap(result.key.component), pts: time, duration: .invalid)
     let initial = await coordinator.information(output: .pictureInPicture, scope: scope)
     XCTAssertEqual(initial.sequence, 0)
@@ -187,7 +187,9 @@ extension CaptionInformationTests {
     let foreign = PresentationIdentity(
       scope: PresentationScope(
         sourceID: PlaybackSourceID(value: catalog.sourceID.value + 1), generation: 4,
-        epoch: 8), nativeEpoch: identity.nativeEpoch, trackID: identity.trackID, pts: time,
+        epoch: 8), nativeEpoch: identity.nativeEpoch, sampleID: nil,
+      trackID: identity.trackID,
+      pts: time,
       duration: .invalid)
     inputAssertFalse(
       await coordinator.confirmApplied(result, identity: foreign, output: .pictureInPicture))

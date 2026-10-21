@@ -55,6 +55,22 @@ final class NativeClockTests: XCTestCase, @unchecked Sendable {
           defer { kirino_clock_publication_release(compact) }
           kirino_apple_worker_destroy(worker)
           worker = nil
+          let videos = held.compactMap { kirino_apple_media_view($0)?.pointee }
+            .filter { $0.kind == KIRINO_MEDIA_VIDEO }
+          XCTAssertFalse(videos.isEmpty)
+          XCTAssertEqual(Set(videos.map(\.video_sample_serial)).count, videos.count)
+          XCTAssertTrue(
+            videos.allSatisfy {
+              $0.video_sample_serial > 0 && $0.video_frame_serial > 0
+            })
+          if filename == "p3-interlaced" {
+            let frames = Dictionary(grouping: videos, by: \.video_frame_serial)
+            XCTAssertTrue(
+              frames.values.contains { $0.map(\.video_output_index) == [1, 2] })
+            XCTAssertTrue(videos.allSatisfy { [1, 2].contains($0.video_output_index) })
+          } else {
+            XCTAssertTrue(videos.allSatisfy { $0.video_output_index == 0 })
+          }
           var proved: Set<UInt32> = []
           for media in held {
             let view = kirino_apple_media_view(media)!.pointee

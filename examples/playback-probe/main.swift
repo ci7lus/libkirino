@@ -46,7 +46,8 @@ struct Options {
     guard gain.isFinite, (0...2).contains(gain) else {
       throw NSError(domain: "PlaybackProbe", code: 2)
     }
-    guard ["playback", "live-pause", "captions"].contains(scenario) else {
+    guard ["playback", "live-pause", "captions", "display-observation"].contains(scenario)
+    else {
       throw NSError(domain: "PlaybackProbe", code: 2)
     }
     if scenario == "live-pause" || (scenario == "captions" && values["--live-url"] != nil) {
@@ -275,9 +276,9 @@ func residentBytes() -> UInt64? {
     self.window = window
   }
   private func run() async {
-    if options.scenario == "captions" {
+    if options.scenario == "captions" || options.scenario == "display-observation" {
       exitCode =
-        await runCaptionProbe(
+        await runPresentationScenario(
           options: options,
           show: { session in
             self.show(session)

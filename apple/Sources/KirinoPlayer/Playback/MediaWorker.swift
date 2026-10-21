@@ -621,6 +621,12 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
               formatID: offer.media.format_id, bytes: offer.media.byte_count,
               audioRevision: offer.media.audio_revision,
               videoRevision: offer.media.video_revision,
+              workerGeneration: generation,
+              sampleID: kind == .video
+                ? VideoSampleIdentity(
+                  serial: offer.media.video_sample_serial,
+                  decodedFrameSerial: offer.media.video_frame_serial,
+                  outputIndex: offer.media.video_output_index) : nil,
               clockProof: NativeClockProof(media: raw), staging: reservation)
           }
           guard let media else {

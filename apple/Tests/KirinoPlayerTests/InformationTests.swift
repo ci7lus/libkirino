@@ -122,7 +122,7 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     let identity = PresentationIdentity(
       scope: PresentationScope(
         sourceID: try XCTUnwrap(p.stamp.observation?.source), generation: 1, epoch: 55),
-      nativeEpoch: 1, trackID: .fixture(100),
+      nativeEpoch: 1, sampleID: nil, trackID: .fixture(100),
       pts: PlaybackTime(value: 0, timescale: 1, epoch: 55),
       duration: PlaybackTime(value: 1, timescale: 25, epoch: 55))
     let result = SIValueProjector.projection(value, si: si, identity: identity, stamp: p.stamp)

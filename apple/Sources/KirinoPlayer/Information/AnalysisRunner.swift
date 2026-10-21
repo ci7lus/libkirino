@@ -17,6 +17,7 @@ public struct AnalysisInformation: OptionSet, Sendable, Hashable {
   public static let duration = Self(rawValue: UInt32(KIRINO_INFO_DURATION))
   public static let applications = Self(rawValue: UInt32(KIRINO_INFO_APPLICATIONS))
   public static let rawSI = Self(rawValue: UInt32(KIRINO_INFO_RAW_SI))
+  public static let dataEvents = Self(rawValue: UInt32(KIRINO_INFO_DATA_EVENTS))
   static let media: Self = [.tracks, .codecHeaders, .duration]
 }
 public struct AnalysisRequest: Sendable {
@@ -205,7 +206,8 @@ public enum AnalysisRunner {
     driver: any InputDriver, request: AnalysisRequest,
     started: ContinuousClock.Instant = .now
   ) async throws -> AnalysisResult {
-    guard !request.information.isEmpty, request.information.rawValue & ~UInt32(4095) == 0,
+    guard !request.information.isEmpty,
+      request.information.rawValue & ~UInt32(KIRINO_INFO_ALL) == 0,
       request.rawPIDs.count <= 64, request.rawPIDs.allSatisfy({ $0 < 0x1fff }),
       request.maxRawSections > 0, request.maxRawSections <= 64, request.maxRawBytes > 0,
       request.maxRetainedBytes >= 0, request.maxSnapshots >= 0, request.deadline > .zero,

@@ -496,6 +496,7 @@ void Catalog::publish() {
       for (const auto &c : node->components)
         next->pids.push_back(c.pid);
     }
+    next->component_count = component_count;
     for (const auto &[key, t] : tables_) {
       if (std::get<1>(key) != 0xc4 || t.published.empty())
         continue;

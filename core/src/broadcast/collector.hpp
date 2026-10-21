@@ -9,6 +9,7 @@
 #include <list>
 
 namespace kirino::broadcast {
+class EventJournal;
 struct WaitControl;
 
 struct Ingress {
@@ -59,6 +60,7 @@ struct KirinoBroadcast {
 
   std::unique_ptr<kirino::broadcast::Catalog> catalog;
   std::shared_ptr<kirino::broadcast::RawJournal> raw;
+  std::shared_ptr<kirino::broadcast::EventJournal> events;
   using CarouselKey = std::tuple<uint64_t, uint8_t, uint16_t>;
 
   struct ResourceCounts {
@@ -85,7 +87,10 @@ struct KirinoBroadcast {
   void build_module_resources(CarouselEntry &,
                               std::shared_ptr<const kirino::broadcast::CompletedModule>);
   KirinoAcquisitionItem resource_state() const;
+  KirinoAcquisitionItem event_state() const;
   void refresh_carousels(KirinoObservationID, uint64_t);
+  bool process_event(kirino::broadcast::Ingress &, KirinoBroadcastStamp,
+                     KirinoBroadcastDiagnostics &);
   bool process_carousel(kirino::broadcast::Ingress &, KirinoBroadcastStamp,
                         KirinoBroadcastDiagnostics &);
   explicit KirinoBroadcast(KirinoBroadcastLimits);

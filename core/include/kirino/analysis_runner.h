@@ -23,7 +23,13 @@ enum {
   KIRINO_INFO_DURATION = 512u,
   KIRINO_INFO_APPLICATIONS = 1024u,
   KIRINO_INFO_RAW_SI = 2048u,
-  KIRINO_INFO_RESOURCES = 4096u
+  KIRINO_INFO_RESOURCES = 4096u,
+  KIRINO_INFO_DATA_EVENTS = 8192u,
+  KIRINO_INFO_ALL = KIRINO_INFO_INPUT | KIRINO_INFO_PAT | KIRINO_INFO_PMT | KIRINO_INFO_SERVICES |
+                    KIRINO_INFO_EVENTS | KIRINO_INFO_BROADCAST_TIME | KIRINO_INFO_CLOCK_MAPPING |
+                    KIRINO_INFO_TRACKS | KIRINO_INFO_CODEC_HEADERS | KIRINO_INFO_DURATION |
+                    KIRINO_INFO_APPLICATIONS | KIRINO_INFO_RAW_SI | KIRINO_INFO_RESOURCES |
+                    KIRINO_INFO_DATA_EVENTS
 };
 
 typedef enum {
@@ -89,6 +95,8 @@ typedef struct {
   const KirinoMediaCatalog *media;
   const KirinoBroadcastSnapshot *broadcast;
   const KirinoRawPage *raw;
+  const KirinoBroadcastEventPage *data_events;
+  const KirinoBroadcastBaseline *broadcast_baseline;
   const KirinoAnalysisModuleView *modules;
   size_t module_count;
   uint32_t omitted; /* Requested views omitted because retained storage is full. */

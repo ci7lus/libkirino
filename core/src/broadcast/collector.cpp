@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "collector.hpp"
 #include "api/monotonic_id.hpp"
+#include "event_journal.hpp"
 #include <algorithm>
 using namespace kirino::broadcast;
 
@@ -109,8 +110,8 @@ KirinoAcquisitionItem KirinoBroadcast::resource_state() const {
     return {carousels.empty() ? KIRINO_ACQUISITION_UNOBSERVED : KIRINO_ACQUISITION_STALE,
             KIRINO_ACQUISITION_REASON_INCOMPLETE};
   if (carousels.empty())
-    return {catalog->content->pids.empty() ? KIRINO_ACQUISITION_ABSENT
-                                           : KIRINO_ACQUISITION_UNSUPPORTED,
+    return {catalog->content->component_count == 0 ? KIRINO_ACQUISITION_ABSENT
+                                                   : KIRINO_ACQUISITION_UNSUPPORTED,
             0};
   bool complete = true, observed = false, unsupported = false;
   uint32_t reasons = 0;
@@ -187,6 +188,15 @@ void KirinoBroadcast::refresh_carousels(KirinoObservationID id, uint64_t revisio
     (void)key;
     carousel_routes[entry.context.pid].push_back(&entry);
   }
+  if (events) {
+    std::array<ComponentContext, 64> contexts;
+    size_t count = 0;
+    for (const auto &[key, entry] : carousels) {
+      (void)key;
+      contexts[count++] = entry.context;
+    }
+    events->retain_components(std::span(contexts).first(count));
+  }
   carousel_catalog = catalog->content;
 }
 
@@ -247,6 +257,63 @@ bool KirinoBroadcast::process_carousel(Ingress &item, KirinoBroadcastStamp stamp
   if (attempted)
     ++delta.carousel_sections;
   return state_changed;
+}
+
+KirinoAcquisitionItem KirinoBroadcast::event_state() const {
+  if (!events || !catalog)
+    return {};
+  if (carousel_catalog != catalog->content)
+    return {KIRINO_ACQUISITION_STALE, KIRINO_ACQUISITION_REASON_LIMIT};
+  if (!catalog->current_components())
+    return {carousels.empty() ? KIRINO_ACQUISITION_UNOBSERVED : KIRINO_ACQUISITION_STALE,
+            KIRINO_ACQUISITION_REASON_INCOMPLETE};
+  if (carousels.empty())
+    return {catalog->content->component_count == 0 ? KIRINO_ACQUISITION_ABSENT
+                                                   : KIRINO_ACQUISITION_UNSUPPORTED,
+            0};
+  return events->coverage(carousels.size());
+}
+
+bool KirinoBroadcast::process_event(Ingress &item, KirinoBroadcastStamp stamp,
+                                    KirinoBroadcastDiagnostics &delta) {
+  if (item.section.bytes.empty() || item.section.bytes[0] != std::byte{0x3d})
+    return false;
+  auto route = carousel_routes.find(item.section.pid);
+  if (route == carousel_routes.end())
+    return false;
+  bool changed = false;
+  for (auto entry : route->second) {
+    if (!catalog->current_service(entry->context.service_id))
+      continue;
+    auto context = entry->context;
+    context.source_offset = item.section.source_offset;
+    context.completion_source_offset = item.section.completion_source_offset;
+    auto sequence = events->sequence(), loss = events->loss_revision();
+    auto quality = events->coverage(carousels.size());
+    CarouselStatus status;
+    try {
+      status = events->accept(item.section.bytes, context, stamp);
+    } catch (const kirino::api::Error &error) {
+      if (error.status != KIRINO_LIMIT)
+        throw;
+      events->note_loss(KIRINO_BROADCAST_GAP_OVERFLOW);
+      status = CarouselStatus::capacity_exceeded;
+    }
+    if (status == CarouselStatus::accepted || status == CarouselStatus::duplicate)
+      item.accepted = true;
+    if (status == CarouselStatus::duplicate)
+      ++delta.duplicate_sections;
+    if (status == CarouselStatus::malformed || status == CarouselStatus::conflict ||
+        status == CarouselStatus::crc_mismatch)
+      ++delta.invalid_sections;
+    if (status == CarouselStatus::capacity_exceeded)
+      ++delta.ingress_dropped;
+    auto next = events->coverage(carousels.size());
+    changed |= sequence != events->sequence() || loss != events->loss_revision() ||
+               next.state != quality.state || next.reasons != quality.reasons;
+  }
+  ++delta.carousel_sections;
+  return changed;
 }
 
 KirinoBroadcast::KirinoBroadcast(KirinoBroadcastLimits l)
@@ -325,7 +392,8 @@ void KirinoBroadcast::enqueue(const TSSectionObservation &section,
       (request.raw_pids.empty() ||
        std::binary_search(request.raw_pids.begin(), request.raw_pids.end(), section.pid));
   bool carousel_section =
-      (request.mask & KIRINO_BROADCAST_RESOURCES) && (table == 0x3b || table == 0x3c);
+      ((request.mask & KIRINO_BROADCAST_RESOURCES) && (table == 0x3b || table == 0x3c)) ||
+      ((request.mask & KIRINO_BROADCAST_EVENTS) && table == 0x3d);
   if (!(wants_catalog && catalog_section) && !raw_section && !carousel_section)
     return;
   if (section.gap_before)
@@ -387,6 +455,7 @@ void KirinoBroadcast::process(size_t max_sections) {
   if (processed_generation != token) {
     catalog.reset();
     raw.reset();
+    events.reset();
     carousels.clear();
     carousel_routes.clear();
     carousel_catalog.reset();
@@ -396,9 +465,14 @@ void KirinoBroadcast::process(size_t max_sections) {
     raw = (current.mask & KIRINO_BROADCAST_RAW)
               ? std::make_shared<RawJournal>(budget, limits, id, token)
               : nullptr;
+    events = (current.mask & KIRINO_BROADCAST_EVENTS)
+                 ? std::make_shared<EventJournal>(budget, limits, id, token)
+                 : nullptr;
     processed_generation = token;
   }
   if (gap) {
+    if (events)
+      events->gap(KIRINO_BROADCAST_GAP_TRANSPORT);
     bool withdrawn = false;
     for (auto &[key, entry] : carousels) {
       withdrawn |= entry.state->module_list().has_dii;
@@ -459,12 +533,16 @@ void KirinoBroadcast::process(size_t max_sections) {
     processed_catalog_revision = catalog->revision;
   }
   bool carousel_state_changed = false;
-  if (current.mask & KIRINO_BROADCAST_RESOURCES) {
+  if (current.mask & (KIRINO_BROADCAST_RESOURCES | KIRINO_BROADCAST_EVENTS)) {
     try {
       refresh_carousels(id, token);
-      for (auto &item : work)
-        carousel_state_changed |=
-            process_carousel(item, {id, broadcast_content_revision, state_serial, token}, delta);
+      for (auto &item : work) {
+        auto stamp = KirinoBroadcastStamp{id, broadcast_content_revision, state_serial, token};
+        if (current.mask & KIRINO_BROADCAST_RESOURCES)
+          carousel_state_changed |= process_carousel(item, stamp, delta);
+        if (events)
+          carousel_state_changed |= process_event(item, stamp, delta);
+      }
     } catch (const kirino::api::Error &error) {
       if (error.status != KIRINO_LIMIT)
         throw;
@@ -498,6 +576,15 @@ void KirinoBroadcast::process(size_t max_sections) {
   if (root->summary.resources.state == KIRINO_ACQUISITION_AVAILABLE ||
       root->summary.resources.state == KIRINO_ACQUISITION_ABSENT)
     root->summary.observed_mask |= KIRINO_BROADCAST_RESOURCES;
+  if (events) {
+    root->summary.events = event_state();
+    root->summary.event_sequence = events->sequence();
+    root->summary.event_loss_revision = events->loss_revision();
+    root->summary.event_loss_reasons = events->loss_reasons();
+    if (root->summary.events.state == KIRINO_ACQUISITION_AVAILABLE ||
+        root->summary.events.state == KIRINO_ACQUISITION_ABSENT)
+      root->summary.observed_mask |= KIRINO_BROADCAST_EVENTS;
+  }
   root->summary.requested_mask = current.mask;
   root->summary.catalog = catalog->state;
   if (raw) {
@@ -532,6 +619,7 @@ void KirinoBroadcast::process(size_t max_sections) {
   };
   bool state_changed = acquisition_changed(root->summary.resources, old->summary.resources) ||
                        acquisition_changed(root->summary.raw, old->summary.raw) ||
+                       acquisition_changed(root->summary.events, old->summary.events) ||
                        carousel_state_changed || catalog_state_revision != catalog->state_revision;
   if (state_changed) {
     ++state_serial;
@@ -541,6 +629,8 @@ void KirinoBroadcast::process(size_t max_sections) {
   root->loss_generation = loss_token;
   root->summary.publication_sequence = old->summary.publication_sequence;
   if (old->summary.stamp.content_revision != broadcast_content_revision || state_changed ||
+      root->summary.event_sequence != old->summary.event_sequence ||
+      root->summary.event_loss_revision != old->summary.event_loss_revision ||
       old->summary.progress_revision != broadcast_progress_revision)
     ++root->summary.publication_sequence;
   root->summary.diagnostic_revision = diagnostics.revision;

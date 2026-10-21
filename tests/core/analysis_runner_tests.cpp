@@ -32,6 +32,45 @@ static void drive(KirinoAnalysisRun *r) {
   CHECK(state(r).end != KIRINO_RUN_ACTIVE);
 }
 
+static void runner_observes_complete_event_section() {
+  for (bool empty : {false, true}) {
+    broadcast_test::Input bytes;
+    bytes.add(0, broadcast_test::pat());
+    bytes.add(0x100, broadcast_test::data_pmt());
+    bytes.add(0x11, broadcast_test::sdt());
+    bytes.add(0x24, broadcast_test::bit());
+    std::vector<std::byte> descriptor;
+    if (!empty)
+      for (uint8_t value : {0x40, 12, 0x12, 0x30, 2, 0, 0, 0, 0, 1, 7, 0, 9, 0xaa})
+        descriptor.push_back(std::byte(value));
+    auto wire = carousel_test::es_section(2, 0x123, descriptor);
+    si_test::Bytes converted;
+    for (auto value : wire)
+      converted.push_back(std::to_integer<uint8_t>(value));
+    for (size_t i = 0; i < 8; ++i)
+      bytes.add(0x150, converted);
+    input_test::Source source(bytes.bytes);
+    source.chunk = 188;
+    KirinoAnalysisRequest request{};
+    request.information = KIRINO_INFO_DATA_EVENTS;
+    auto run = create(source, request);
+    drive(run.get());
+    CHECK_EQ(state(run.get()).end, KIRINO_RUN_SATISFIED);
+    CHECK(!state(run.get()).media_backend_started);
+    KirinoAnalysisResult *result = nullptr;
+    CHECK_EQ(kirino_analysis_run_result(run.get(), &result), KIRINO_OK);
+    run.reset();
+    auto view = kirino_analysis_result_view(result);
+    CHECK(view->data_events && view->broadcast_baseline);
+    CHECK(!view->media && !view->si && !view->raw);
+    auto events = kirino_broadcast_event_page_view(view->data_events);
+    CHECK_EQ(events->event_count, empty ? 0 : 1);
+    CHECK_EQ(events->coverage.state, KIRINO_ACQUISITION_AVAILABLE);
+    CHECK_EQ(kirino_broadcast_baseline_view(view->broadcast_baseline)->npt_reference_count, 0);
+    kirino_analysis_result_release(result);
+  }
+}
+
 static void runner_resources_pin_first_dii() {
   for (bool stale : {false, true}) {
     broadcast_test::Input bytes;
@@ -418,6 +457,7 @@ static void changing_result_keeps_the_old_publication() {
 
 int main() {
   try {
+    runner_observes_complete_event_section();
     runner_resources_pin_first_dii();
     runner_broadcast_without_media();
     si_request_and_owned_result();

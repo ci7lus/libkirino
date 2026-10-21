@@ -13,6 +13,14 @@ final class AnalysisRunnerTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(AnalysisTermination(KIRINO_RUN_SOURCE_CHANGED), .sourceChanged)
     XCTAssertNotEqual(AnalysisTermination(KIRINO_RUN_STALE), .sourceChanged)
   }
+  func testDataEventsWithoutComponentsUsesAnalysisFactory() async throws {
+    let request = AnalysisRequest(information: [.dataEvents])
+    XCTAssertEqual(request.native(milliseconds: 1000).information, UInt32(KIRINO_INFO_DATA_EVENTS))
+    let result = try await AnalysisRunner.run(
+      source: .file(root.appendingPathComponent(".local/acceptance/steady.ts")), request: request)
+    inputAssertEqual(result.termination, .satisfied)
+    inputAssertEqual(result.trackCount, 0)
+  }
   func testRawRequestUsesAnalysisFactory() async throws {
     let request = AnalysisRequest(information: [.rawSI], rawPIDs: [0], maxRawSections: 1)
     let native = request.native(milliseconds: 1000)

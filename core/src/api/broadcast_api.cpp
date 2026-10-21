@@ -117,6 +117,8 @@ KirinoStatus kirino_broadcast_query(const KirinoBroadcast *b, KirinoBroadcastSum
       if (root->loss_generation != b->loss_generation && b->request.mask) {
         if (b->request.mask & KIRINO_BROADCAST_RESOURCES)
           out->resources = {KIRINO_ACQUISITION_STALE, b->gap_reasons};
+        if (b->request.mask & KIRINO_BROADCAST_EVENTS)
+          out->events = {KIRINO_ACQUISITION_STALE, b->gap_reasons};
         if (b->request.mask & KIRINO_BROADCAST_RAW)
           out->raw = {KIRINO_ACQUISITION_STALE, b->gap_reasons};
         if (b->request.mask & KIRINO_BROADCAST_CATALOG)

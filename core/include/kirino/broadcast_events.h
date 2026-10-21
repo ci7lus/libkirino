@@ -88,7 +88,97 @@ typedef struct {
   size_t section_count;
   uint64_t diagnostic_revision;
 } KirinoRawPageView;
+typedef struct KirinoBroadcastEventPage KirinoBroadcastEventPage;
+typedef struct KirinoBroadcastBaseline KirinoBroadcastBaseline;
 
+typedef enum {
+  KIRINO_BROADCAST_EVENT_SEMANTIC,
+  KIRINO_BROADCAST_EVENT_NPT_REFERENCE
+} KirinoBroadcastEventKind;
+
+typedef enum {
+  KIRINO_BROADCAST_TIME_IMMEDIATE,
+  KIRINO_BROADCAST_TIME_UTC_JST_MJD,
+  KIRINO_BROADCAST_TIME_NPT,
+  KIRINO_BROADCAST_TIME_RELATIVE,
+  KIRINO_BROADCAST_TIME_UNKNOWN
+} KirinoBroadcastEventTimeKind;
+
+typedef struct {
+  KirinoBroadcastEventTimeKind kind;
+  uint8_t raw_mode;
+  uint64_t raw_value;
+  const uint8_t *raw_bytes;
+  size_t raw_size;
+} KirinoBroadcastEventTimeView;
+
+typedef struct {
+  uint8_t content_id;
+  bool post_discontinuity;
+  uint64_t stc_reference_90khz;
+  int64_t npt_reference;
+  int16_t scale_numerator, scale_denominator;
+} KirinoBroadcastNPTView;
+
+typedef struct {
+  KirinoBroadcastEventKind kind;
+  KirinoBroadcastStamp stamp;
+  KirinoServiceID service;
+  uint16_t pid, group_id, descriptor_ordinal;
+  uint8_t component_tag, data_event_id, version;
+  uint64_t sequence;
+  bool has_source_offset, has_completion_source_offset;
+  uint64_t source_offset, completion_source_offset;
+  KirinoBroadcastEventTimeView time;
+  uint8_t message_type;
+  uint16_t message_id;
+  const uint8_t *private_bytes;
+  size_t private_size;
+  KirinoBroadcastNPTView npt;
+} KirinoBroadcastEventView;
+
+typedef enum {
+  KIRINO_BROADCAST_EVENT_PAGE_END,
+  KIRINO_BROADCAST_EVENT_COUNT_LIMIT,
+  KIRINO_BROADCAST_EVENT_STALE,
+  KIRINO_BROADCAST_EVENT_DISABLED
+} KirinoBroadcastEventPageEnd;
+
+typedef struct {
+  KirinoBroadcastCursor next_cursor;
+  KirinoBroadcastGap gap;
+  KirinoAcquisitionItem coverage;
+  KirinoBroadcastEventPageEnd end;
+  bool has_more;
+  const KirinoBroadcastEventView *events;
+  size_t event_count;
+} KirinoBroadcastEventPageView;
+
+typedef struct {
+  KirinoBroadcastStamp stamp;
+  KirinoBroadcastCursor cursor;
+  KirinoAcquisitionItem coverage;
+  const KirinoBroadcastSnapshotView *catalog;
+  const KirinoBroadcastEventView *npt_references;
+  size_t npt_reference_count;
+  KirinoBroadcastAccessState state;
+} KirinoBroadcastBaselineView;
+
+/* Pages contain owned observations in descriptor order. A null cursor starts
+   retained history; a loss remains explicit until atomic resynchronization. */
+KirinoStatus kirino_broadcast_events(KirinoBroadcast *, const KirinoBroadcastCursor *,
+                                     size_t max_events, KirinoBroadcastEventPage **);
+void kirino_broadcast_event_page_retain(KirinoBroadcastEventPage *);
+void kirino_broadcast_event_page_release(KirinoBroadcastEventPage *);
+const KirinoBroadcastEventPageView *
+kirino_broadcast_event_page_view(const KirinoBroadcastEventPage *);
+/* Captures current catalog/NPT evidence and a future cursor in one transaction.
+   The baseline contains no historical semantic operations. Views are borrowed
+   from this owner and remain readable after producer destruction. */
+KirinoStatus kirino_broadcast_resynchronize(KirinoBroadcast *, KirinoBroadcastBaseline **);
+void kirino_broadcast_baseline_retain(KirinoBroadcastBaseline *);
+void kirino_broadcast_baseline_release(KirinoBroadcastBaseline *);
+const KirinoBroadcastBaselineView *kirino_broadcast_baseline_view(const KirinoBroadcastBaseline *);
 /* Same monotonic clock domain as deadline_uptime_ns; zero deadline is unset. */
 uint64_t kirino_broadcast_uptime_ns(void);
 /* Nonblocking. Zero item/byte budgets do not skip a matching observation.

@@ -60,6 +60,7 @@ struct CatalogContent {
   std::vector<KirinoBroadcastServiceView> services;
   std::vector<KirinoBroadcastBITView> bits;
   std::vector<uint16_t> pids, pmt_pids;
+  size_t component_count = 0;
   std::unique_ptr<BroadcastLease> lease;
 };
 

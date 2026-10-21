@@ -21,6 +21,10 @@ struct KirinoAnalysisResult {
   RunOwned<KirinoRawPage, kirino_raw_page_release> raw{nullptr, kirino_raw_page_release};
   std::vector<RunOwned<KirinoModuleBundle, kirino_module_bundle_release>> modules;
   std::vector<KirinoAnalysisModuleView> module_views;
+  RunOwned<KirinoBroadcastEventPage, kirino_broadcast_event_page_release> data_events{
+      nullptr, kirino_broadcast_event_page_release};
+  RunOwned<KirinoBroadcastBaseline, kirino_broadcast_baseline_release> broadcast_baseline{
+      nullptr, kirino_broadcast_baseline_release};
   std::unique_ptr<Reservation> reservation;
 };
 
@@ -50,7 +54,7 @@ struct KirinoAnalysisRun {
       nullptr, kirino_analysis_result_release};
   uint64_t cache_content = UINT64_MAX, cache_state = 0, cache_clock = 0, cache_media = 0,
            cache_broadcast_content = 0, cache_broadcast_state = 0, cache_raw_sequence = 0,
-           cache_raw_loss = 0;
+           cache_raw_loss = 0, cache_event_sequence = 0, cache_event_loss = 0;
   KirinoAnalysisRunEnd cache_end = KIRINO_RUN_ACTIVE;
   bool classified = false;
   explicit KirinoAnalysisRun(const KirinoSource &, KirinoAnalysisRequest, MediaInspector);
@@ -82,7 +86,7 @@ struct KirinoAnalysisRun {
 };
 
 namespace {
-constexpr uint32_t all_information = 8191;
+constexpr uint32_t all_information = KIRINO_INFO_ALL;
 
 bool ready(KirinoAcquisitionItem i) {
   return i.state == KIRINO_ACQUISITION_AVAILABLE || i.state == KIRINO_ACQUISITION_ABSENT;
@@ -149,7 +153,8 @@ KirinoAnalysisRun::KirinoAnalysisRun(const KirinoSource &source, KirinoAnalysisR
   if (!request.max_snapshots)
     request.max_snapshots = 32;
   const bool wants_broadcast =
-      request.information & (KIRINO_INFO_APPLICATIONS | KIRINO_INFO_RAW_SI | KIRINO_INFO_RESOURCES);
+      request.information & (KIRINO_INFO_APPLICATIONS | KIRINO_INFO_RAW_SI | KIRINO_INFO_RESOURCES |
+                             KIRINO_INFO_DATA_EVENTS);
   const size_t analysis_limit =
       wants_broadcast ? request.max_retained_bytes / 2 : request.max_retained_bytes;
   auto copy_filter = [](auto pointer, size_t count, auto &out, size_t maximum) {
@@ -190,7 +195,8 @@ KirinoAnalysisRun::KirinoAnalysisRun(const KirinoSource &source, KirinoAnalysisR
     request.broadcast.mask =
         ((request.information & KIRINO_INFO_APPLICATIONS) ? KIRINO_BROADCAST_CATALOG : 0) |
         ((request.information & KIRINO_INFO_RAW_SI) ? KIRINO_BROADCAST_RAW : 0) |
-        ((request.information & KIRINO_INFO_RESOURCES) ? KIRINO_BROADCAST_RESOURCES : 0);
+        ((request.information & KIRINO_INFO_RESOURCES) ? KIRINO_BROADCAST_RESOURCES : 0) |
+        ((request.information & KIRINO_INFO_DATA_EVENTS) ? KIRINO_BROADCAST_EVENTS : 0);
     if (!request.raw_request.max_sections)
       request.raw_request.max_sections = 64;
     if (!request.raw_request.max_bytes)
@@ -419,7 +425,8 @@ void KirinoAnalysisRun::update() {
     media.query(media.context, &state);
   if (broadcast) {
     kirino_broadcast_query(broadcast.get(), &state.broadcast);
-    if ((state.broadcast.raw.reasons | state.broadcast.catalog.reasons) &
+    if ((state.broadcast.raw.reasons | state.broadcast.catalog.reasons |
+         state.broadcast.events.reasons) &
         KIRINO_ACQUISITION_REASON_LIMIT)
       broadcast_limited = true;
     if ((request.information & KIRINO_INFO_RAW_SI) && !raw_satisfied && !past_deadline() &&
@@ -446,7 +453,7 @@ void KirinoAnalysisRun::update() {
   if (raw)
     state.raw_end = kirino_raw_page_view(raw.get())->end;
   uint32_t satisfied = state.format.state == KIRINO_INPUT_IDENTIFIED ? KIRINO_INFO_INPUT : 0;
-  const std::array<std::pair<uint32_t, KirinoAcquisitionItem>, 10> items{
+  const std::array<std::pair<uint32_t, KirinoAcquisitionItem>, 11> items{
       {{KIRINO_INFO_PAT, state.acquisition.pat},
        {KIRINO_INFO_PMT, state.acquisition.pmt},
        {KIRINO_INFO_SERVICES, state.acquisition.services},
@@ -456,7 +463,8 @@ void KirinoAnalysisRun::update() {
        {KIRINO_INFO_TRACKS, state.tracks},
        {KIRINO_INFO_CODEC_HEADERS, state.codec_headers},
        {KIRINO_INFO_DURATION, state.duration},
-       {KIRINO_INFO_APPLICATIONS, state.broadcast.catalog}}};
+       {KIRINO_INFO_APPLICATIONS, state.broadcast.catalog},
+       {KIRINO_INFO_DATA_EVENTS, state.broadcast.events}}};
   state.unsupported = 0;
   for (auto [bit, item] : items) {
     if (ready(item))
@@ -573,7 +581,9 @@ KirinoAnalysisResult *KirinoAnalysisRun::result() {
       cache_clock == state.acquisition.clock_mapping_revision && cache_media == media_revision &&
       cache_end == state.end && cache_broadcast_content == state.broadcast.stamp.content_revision &&
       cache_broadcast_state == state.broadcast.stamp.state_revision &&
-      cache_raw_sequence == raw_sequence && cache_raw_loss == raw_loss) {
+      cache_raw_sequence == raw_sequence && cache_raw_loss == raw_loss &&
+      cache_event_sequence == state.broadcast.event_sequence &&
+      cache_event_loss == state.broadcast.event_loss_revision) {
     kirino_analysis_result_retain(cache.get());
     return cache.get();
   }
@@ -623,6 +633,20 @@ KirinoAnalysisResult *KirinoAnalysisRun::result() {
     }
     result->view.modules = result->module_views.data();
     result->view.module_count = result->module_views.size();
+    if (request.information & KIRINO_INFO_DATA_EVENTS) {
+      KirinoBroadcastEventPage *events = nullptr;
+      status = kirino_broadcast_events(broadcast.get(), nullptr, 2048, &events);
+      if (status != KIRINO_OK)
+        throw kirino::api::Error{status};
+      result->data_events.reset(events);
+      result->view.data_events = events;
+      KirinoBroadcastBaseline *baseline = nullptr;
+      status = kirino_broadcast_resynchronize(broadcast.get(), &baseline);
+      if (status != KIRINO_OK)
+        throw kirino::api::Error{status};
+      result->broadcast_baseline.reset(baseline);
+      result->view.broadcast_baseline = baseline;
+    }
     if (raw) {
       kirino_raw_page_retain(raw.get());
       result->raw.reset(raw.get());
@@ -656,6 +680,8 @@ KirinoAnalysisResult *KirinoAnalysisRun::result() {
   cache_broadcast_state = state.broadcast.stamp.state_revision;
   cache_raw_sequence = raw_sequence;
   cache_raw_loss = raw_loss;
+  cache_event_sequence = state.broadcast.event_sequence;
+  cache_event_loss = state.broadcast.event_loss_revision;
   cache.reset(result.release());
   kirino_analysis_result_retain(cache.get());
   return cache.get();

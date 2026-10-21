@@ -208,6 +208,12 @@ def generate():
                         '-ac', str(channels), '-f', 'mpegts', str(destination)],
                        check=True, stdout=subprocess.DEVNULL, timeout=20)
     commands = {
+        'group3-1080i': ['-f', 'lavfi', '-i', 'testsrc2=size=1920x1080:rate=60000/1001',
+                         '-t', '0.5', '-vf',
+                         'tinterlace=mode=interleave_top,setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709',
+                         '-c:v', 'mpeg2video', '-flags', '+ilme+ildct', '-field_order', 'tt',
+                         '-b:v', '12M', '-pix_fmt', 'yuv420p', '-color_primaries', 'bt709',
+                         '-color_trc', 'bt709', '-colorspace', 'bt709', '-color_range', 'tv'],
         'group3-images': ['-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=30',
                           '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
                           '-t', '8', '-vf',

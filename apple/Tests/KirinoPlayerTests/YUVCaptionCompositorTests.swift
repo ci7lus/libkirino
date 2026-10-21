@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreMedia
+import CoreVideo
+import Metal
+import XCTest
+
+@testable import KirinoPlayer
+
+final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
+  private var identity: PresentationIdentity {
+    let source = PlaybackSourceID(value: 7)
+    return PresentationIdentity(
+      scope: PresentationScope(sourceID: source, generation: 1, epoch: 0),
+      nativeEpoch: 0,
+      sampleID: VideoSampleIdentity(serial: 1, decodedFrameSerial: 1, outputIndex: 0),
+      trackID: PlaybackTrackID(sourceID: source, value: 1), pts: .invalid, duration: .invalid)
+  }
+  private func captions(_ image: CaptionImage?) -> AppliedCaptionSnapshot {
+    AppliedCaptionSnapshot(
+      scope: CaptionScope(generation: 1, revision: 1), sequence: 1,
+      image: image, position: .invalid)
+  }
+  func testNV12And10BitMatrixRangeAlphaAndChromaEdges() async throws {
+    let compositor = try await YUVCaptionCompositor.make()
+    for depth in [8, 10] {
+      for full in [false, true] {
+        for matrix in [1, 6] {
+          let sample = try YUVReference.sample(depth: depth, full: full, matrix: matrix)
+          let result = try await compositor.compose(
+            sample: sample, identity: identity,
+            captions: captions(YUVReference.overlay()))
+          for plane in 0..<2 {
+            let actual = try YUVReference.codes(
+              result.sample, plane: plane, depth: depth)
+            let expected = YUVReference.expected(
+              depth: depth, full: full, matrix: matrix, plane: plane)
+            XCTAssertEqual(actual.count, expected.count)
+            XCTAssertLessThanOrEqual(
+              zip(actual, expected).map { abs($0 - $1) }.max() ?? Int.max, 1,
+              "depth=\(depth), full=\(full), matrix=\(matrix), plane=\(plane)")
+          }
+          XCTAssertEqual(
+            try YUVReference.codes(sample, plane: 0, depth: depth),
+            Array(repeating: depth == 10 ? 400 : 100, count: 48))
+        }
+      }
+    }
+  }
+  func testNoCaptionReturnsUnmodifiedYUVAndScheduledTiming() async throws {
+    let compositor = try await YUVCaptionCompositor.make()
+    let sample = try YUVReference.sample(depth: 8, full: false, matrix: 1)
+    let originalPixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+    CVBufferSetAttachment(
+      originalPixel, kCVImageBufferPixelAspectRatioKey,
+      [
+        kCVImageBufferPixelAspectRatioHorizontalSpacingKey: 4,
+        kCVImageBufferPixelAspectRatioVerticalSpacingKey: 3,
+      ] as CFDictionary, .shouldPropagate)
+    let result = try await compositor.compose(
+      sample: sample, identity: identity, captions: captions(nil))
+    let outputPixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(result.sample))
+    XCTAssertEqual(result.identity, identity)
+    XCTAssertEqual(
+      CVPixelBufferGetPixelFormatType(outputPixel),
+      CVPixelBufferGetPixelFormatType(originalPixel))
+    XCTAssertEqual(
+      CVBufferCopyAttachment(outputPixel, kCVImageBufferPixelAspectRatioKey, nil)
+        as? [String: Int],
+      CVBufferCopyAttachment(originalPixel, kCVImageBufferPixelAspectRatioKey, nil)
+        as? [String: Int])
+    XCTAssertEqual(
+      CMSampleBufferGetPresentationTimeStamp(result.sample),
+      CMSampleBufferGetPresentationTimeStamp(sample))
+    XCTAssertEqual(CMSampleBufferGetDuration(result.sample), CMSampleBufferGetDuration(sample))
+    XCTAssertEqual(
+      try YUVReference.codes(result.sample, plane: 0, depth: 8),
+      try YUVReference.codes(sample, plane: 0, depth: 8))
+    let attachments =
+      CMSampleBufferGetSampleAttachmentsArray(result.sample, createIfNecessary: false)
+      as? [[String: Any]]
+    XCTAssertNil(attachments?.first?[kCMSampleAttachmentKey_DisplayImmediately as String])
+  }
+  func testUnsupportedMatrixNeverFallsBackToRGB() async throws {
+    let compositor = try await YUVCaptionCompositor.make()
+    let sample = try YUVReference.sample(depth: 8, full: false, matrix: 1)
+    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+    CVBufferRemoveAttachment(pixel, kCVImageBufferYCbCrMatrixKey)
+    do {
+      _ = try await compositor.compose(
+        sample: sample, identity: identity, captions: captions(YUVReference.overlay()))
+      XCTFail("Unknown matrix was accepted")
+    } catch { XCTAssertEqual(error as? YUVCompositionFailure, .unsupportedColorMetadata) }
+  }
+  func testOffscreenRegionsClipAndKeepTenBitShiftCoding() async throws {
+    let compositor = try await YUVCaptionCompositor.make()
+    let sample = try YUVReference.sample(depth: 10, full: false, matrix: 1)
+    let result = try await compositor.compose(
+      sample: sample, identity: identity,
+      captions: captions(YUVReference.overlay(offset: CGPoint(x: -2, y: -1))))
+    for plane in 0..<2 {
+      let actual = try YUVReference.codes(result.sample, plane: plane, depth: 10)
+      let expected = YUVReference.expected(
+        depth: 10, full: false, matrix: 1, plane: plane, offset: (-2, -1))
+      XCTAssertLessThanOrEqual(zip(actual, expected).map { abs($0 - $1) }.max() ?? Int.max, 1)
+    }
+    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(result.sample))
+    CVPixelBufferLockBaseAddress(pixel, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
+    for plane in 0..<2 {
+      let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixel, plane))
+        .assumingMemoryBound(to: UInt16.self)
+      let count =
+        CVPixelBufferGetBytesPerRowOfPlane(pixel, plane)
+        * CVPixelBufferGetHeightOfPlane(pixel, plane) / 2
+      XCTAssertTrue((0..<count).allSatisfy { base[$0] & 63 == 0 })
+    }
+    XCTAssertEqual(result.textures.count, 5)
+    XCTAssertTrue(
+      result.textures.filter { $0.purpose != "captionRGBA" }.allSatisfy {
+        $0.pixelFormat == MTLPixelFormat.r16Unorm.rawValue
+          || $0.pixelFormat == MTLPixelFormat.rg16Unorm.rawValue
+      })
+  }
+  private func until(_ condition: @Sendable () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !condition() && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(1))
+    }
+    XCTAssertTrue(condition())
+  }
+  func testGPUCancellationRetainsReservationsUntilActualCompletion() async throws {
+    let gate = try YUVGPUEventGate()
+    defer { gate.open() }
+    let compositor = try await YUVCaptionCompositor.make(beforeEncode: { gate.hold($0) })
+    let sample = try YUVReference.sample(depth: 8, full: false, matrix: 1)
+    let identity = identity
+    let caption = try captions(YUVReference.overlay())
+    let task = Task {
+      try await compositor.compose(sample: sample, identity: identity, captions: caption)
+    }
+    try await until { gate.count == 1 }
+    task.cancel()
+    XCTAssertEqual(compositor.gpuUsage.owners, 1)
+    XCTAssertGreaterThan(compositor.gpuUsage.bytes, 0)
+    XCTAssertEqual(compositor.outputUsage.owners, 1)
+    gate.open()
+    do {
+      _ = try await task.value
+      XCTFail("Cancelled GPU result delivered")
+    } catch { XCTAssertEqual(error as? YUVCompositionFailure, .cancelled) }
+    try await until { compositor.gpuUsage.bytes == 0 && compositor.outputUsage.bytes == 0 }
+  }
+  func testTwoInflightAndByteLimits() async throws {
+    let gate = try YUVGPUEventGate()
+    defer { gate.open() }
+    let compositor = try await YUVCaptionCompositor.make(beforeEncode: { gate.hold($0) })
+    let sample = try YUVReference.sample(depth: 8, full: false, matrix: 1)
+    let identity = identity
+    let caption = try captions(YUVReference.overlay())
+    let shared = FrozenCoverFrame(sample: sample)
+    let a = Task {
+      try await compositor.compose(
+        sample: shared.sample, identity: identity, captions: caption)
+    }
+    let b = Task {
+      try await compositor.compose(
+        sample: shared.sample, identity: identity, captions: caption)
+    }
+    try await until { gate.count == 2 }
+    do {
+      _ = try await compositor.compose(sample: sample, identity: identity, captions: caption)
+      XCTFail("Third GPU job exceeded admission")
+    } catch { XCTAssertEqual(error as? YUVCompositionFailure, .resourceLimit) }
+    XCTAssertEqual(compositor.gpuUsage.owners, 2)
+    gate.open()
+    _ = try await a.value
+    _ = try await b.value
+    try await until { compositor.gpuUsage.bytes == 0 }
+    XCTAssertGreaterThan(compositor.gpuUsage.peakBytes, 0)
+    let tiny = try await YUVCaptionCompositor.make(gpuLimit: 1)
+    do {
+      _ = try await tiny.compose(sample: sample, identity: identity, captions: caption)
+      XCTFail("GPU allocation exceeded byte reservation")
+    } catch { XCTAssertEqual(error as? YUVCompositionFailure, .resourceLimit) }
+    XCTAssertEqual(tiny.gpuUsage.bytes, 0)
+    XCTAssertEqual(tiny.outputUsage.bytes, 0)
+  }
+  func testInjectedGPUFailureReleasesResourcesWithoutPublishingSample() async throws {
+    let compositor = try await YUVCaptionCompositor.make(afterGPU: {
+      throw YUVCompositionFailure.gpuFailure
+    })
+    let sample = try YUVReference.sample(depth: 8, full: false, matrix: 1)
+    do {
+      _ = try await compositor.compose(
+        sample: sample, identity: identity, captions: captions(YUVReference.overlay()))
+      XCTFail("Failed GPU job published a sample")
+    } catch { XCTAssertEqual(error as? YUVCompositionFailure, .gpuFailure) }
+    try await until { compositor.gpuUsage.bytes == 0 && compositor.outputUsage.bytes == 0 }
+  }
+}
+
+private final class YUVGPUEventGate: @unchecked Sendable {
+  private let event: any MTLSharedEvent
+  private let lock = NSLock()
+  private var submitted = 0
+  var count: Int { lock.withLock { submitted } }
+  init() throws {
+    let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+    event = try XCTUnwrap(device.makeSharedEvent())
+  }
+  func hold(_ command: any MTLCommandBuffer) {
+    command.encodeWaitForEvent(event, value: 1)
+    lock.withLock { submitted += 1 }
+  }
+  func open() { event.signaledValue = 1 }
+}

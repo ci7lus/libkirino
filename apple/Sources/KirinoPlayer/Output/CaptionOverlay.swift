@@ -355,14 +355,17 @@ public final class CaptionImage: @unchecked Sendable {
   public let size: CGSize
   public let regions: [Region]
   private let nativeImage: NativeCaptionImage?
-  init?(combining images: [CaptionImage], canvas: CGSize? = nil) {
-    guard let first = images.first else { return nil }
+  init(start: PlaybackTime, end: PlaybackTime, size: CGSize, regions: [Region]) {
     nativeImage = nil
-    start = first.start
-    end = first.end
+    self.start = start
+    self.end = end
+    self.size = size
+    self.regions = regions
+  }
+  convenience init?(combining images: [CaptionImage], canvas: CGSize? = nil) {
+    guard let first = images.first else { return nil }
     let canvasSize = canvas ?? first.size
-    size = canvasSize
-    regions = images.flatMap { image in
+    let regions = images.flatMap { image in
       image.regions.map { region in
         Region(
           rect: CGRect(
@@ -373,6 +376,7 @@ public final class CaptionImage: @unchecked Sendable {
           image: region.image)
       }
     }
+    self.init(start: first.start, end: first.end, size: canvasSize, regions: regions)
   }
   init(adopting native: OpaquePointer) {
     nativeImage = NativeCaptionImage(adopting: native)

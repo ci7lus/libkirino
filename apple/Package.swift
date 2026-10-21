@@ -33,7 +33,9 @@ let package = Package(
         ]), .linkedFramework("Foundation"), .linkedFramework("CoreVideo"),
         .linkedFramework("CoreMedia"),
       ]),
-    .target(name: "KirinoPlayer", dependencies: ["KirinoAppleBridge"]),
+    .target(
+      name: "KirinoPlayer", dependencies: ["KirinoAppleBridge"],
+      resources: [.copy("Output/Shaders")]),
     .testTarget(
       name: "KirinoPlayerTests", dependencies: ["KirinoPlayer", "KirinoAppleBridge"],
       path: "Tests"),

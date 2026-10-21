@@ -153,7 +153,8 @@ let package = Package(
 {binaries}
     .target(
       name: "KirinoPlayer",
-      dependencies: {dependencies}),
+      dependencies: {dependencies},
+      resources: [.copy("Output/Shaders")]),
   ]
 )
 '''

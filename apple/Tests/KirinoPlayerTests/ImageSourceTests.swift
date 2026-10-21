@@ -177,13 +177,29 @@ final class ImageSourceTests: XCTestCase, @unchecked Sendable {
       let layer = try XCTUnwrap(session!.displayLayer)
       layer.frame = window.contentView!.bounds
       window.contentView?.layer?.addSublayer(layer)
+      window.level = .floating
+      window.center()
       window.orderFrontRegardless()
       defer { window.orderOut(nil) }
       try await session!.play()
       let deadline = ContinuousClock.now + .seconds(3)
+      var last = await session!.observation()
       while ContinuousClock.now < deadline {
-        if await session!.observation().displayedSampleID != nil { break }
+        last = await session!.observation()
+        if last.displayedSampleID != nil { break }
         try await Task.sleep(for: .milliseconds(20))
+      }
+      if last.displayedSampleID == nil {
+        let directory = root.appendingPathComponent(".local/reports")
+        try FileManager.default.createDirectory(
+          at: directory, withIntermediateDirectories: true)
+        let evidence = ImageSourceDisplayEvidence(
+          visible: window.isVisible,
+          occluded: !window.occlusionState.contains(.visible),
+          screenAvailable: window.screen != nil,
+          observation: last)
+        try JSONEncoder().encode(evidence).write(
+          to: directory.appendingPathComponent("image-source-display-failure.json"))
       }
       let source = try await session!.acquireImageSource(
         output: .normal, includeCaptions: false)
@@ -195,6 +211,13 @@ final class ImageSourceTests: XCTestCase, @unchecked Sendable {
     }
   #endif
 }
+
+#if os(macOS)
+  private struct ImageSourceDisplayEvidence: Encodable {
+    let visible, occluded, screenAvailable: Bool
+    let observation: PlaybackObservation
+  }
+#endif
 
 private actor ImageObservationCounter {
   private(set) var count = 0

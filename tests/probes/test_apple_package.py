@@ -22,6 +22,19 @@ class PackageTests(unittest.TestCase):
                                 ROOT / '.swift-format', '--assume-filename', 'Package.swift', '-'],
                                input=apple_package.package_manifest(targets), text=True, check=True)
 
+    def test_source_and_generated_packages_copy_shader_resources(self):
+        import apple_package
+        with tempfile.TemporaryDirectory() as folder:
+            generated = Path(folder)
+            (generated / 'Package.swift').write_text(apple_package.package_manifest([]))
+            for root in [ROOT / 'apple', generated]:
+                result = subprocess.check_output(
+                    ['swift', 'package', '--package-path', root, 'dump-package'], text=True)
+                target = next(t for t in json.loads(result)['targets'] if t['name'] == 'KirinoPlayer')
+                self.assertEqual(target['resources'], [{'path': 'Output/Shaders', 'rule': {'copy': {}}}])
+            shader = ROOT / 'apple/Sources/KirinoPlayer/Output/Shaders/YUVCaption.metal'
+            self.assertTrue(shader.is_file())
+
     def test_output_paths_do_not_overwrite_or_nest_the_package(self):
         import apple_package
         (ROOT / '.local/tmp').mkdir(parents=True, exist_ok=True)

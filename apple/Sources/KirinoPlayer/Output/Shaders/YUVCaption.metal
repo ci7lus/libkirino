@@ -7,6 +7,7 @@ struct CaptionYUVParameters {
     float4 cb;
     float4 cr;
     float4 offsets;
+    float4 chromaSiting;
 };
 
 kernel void caption_luma(texture2d<float, access::read> source [[texture(0)]],
@@ -34,17 +35,15 @@ kernel void caption_chroma(texture2d<float, access::read> source [[texture(0)]],
                            uint2 position [[thread_position_in_grid]]) {
     if (position.x >= destination.get_width() || position.y >= destination.get_height()) return;
     float4 caption = 0;
-    float count = 0;
-    for (uint y = 0; y < 2; ++y) {
-        for (uint x = 0; x < 2; ++x) {
-            uint2 pixel = position * 2 + uint2(x, y);
-            if (pixel.x < overlay.get_width() && pixel.y < overlay.get_height()) {
-                caption += overlay.read(pixel);
-                count += 1;
-            }
+    const bool left = p.chromaSiting.x == 0;
+    for (int y = 0; y < 2; ++y) {
+        for (int x = left ? -1 : 0; x < 2; ++x) {
+            int2 pixel = int2(position * 2) + int2(x, y);
+            pixel = clamp(pixel, int2(0), int2(overlay.get_width() - 1, overlay.get_height() - 1));
+            float weight = left ? (x == 0 ? 0.5f : 0.25f) : 0.5f;
+            caption += overlay.read(uint2(pixel)) * weight * 0.5f;
         }
     }
-    caption /= count;
     float2 original = source.read(position).rg;
     if (caption.a == 0) {
         destination.write(float4(original, 0, 0), position);

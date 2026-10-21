@@ -20,6 +20,37 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
   }
   private var source: PlaybackSource { .file(URL(fileURLWithPath: "/fixture")) }
 
+  func testPiPPlayCannotOverwriteStopOrPauseWhileAwaitingOutput() async throws {
+    for stop in [true, false] {
+      let (session, _, _) = await setup(kinds: [.audio])
+      _ = try await session.prepare(source)
+      try await session.play()
+      await session.pause()
+      await session.setPictureInPictureEnabled(true)
+      let previous = await session.userOperationRevision
+      let hold = ControlOutputHold()
+      let blocker = Task { @OutputActor in hold.block() }
+      defer { hold.release() }
+      let deadline = ContinuousClock.now + .seconds(2)
+      while !hold.hasEntered, ContinuousClock.now < deadline { await Task.yield() }
+      let play = Task { try await session.play() }
+      while await session.userOperationRevision == previous, ContinuousClock.now < deadline {
+        await Task.yield()
+      }
+      let control = Task { if stop { await session.stop() } else { await session.pause() } }
+      while await session.userOperationRevision < previous + 2, ContinuousClock.now < deadline {
+        await Task.yield()
+      }
+      inputAssertEqual(await session.userOperationRevision, previous + 2)
+      hold.release()
+      await blocker.value
+      _ = try? await play.value
+      await control.value
+      inputAssertEqual(await session.state, stop ? PlaybackState.idle : .paused)
+      await session.stop()
+    }
+  }
+
   @OutputActor func testVolumeAndMuteRemainIndependent() async throws {
     let (session, backend, _) = setup()
     try await session.setVolume(0.4)
@@ -314,4 +345,16 @@ private final class ControlsWorkers: @unchecked Sendable {
   private var workers: [any MediaWorking]
   init(_ workers: [any MediaWorking]) { self.workers = workers }
   func next() -> any MediaWorking { lock.withLock { workers.removeFirst() } }
+}
+
+private final class ControlOutputHold: @unchecked Sendable {
+  private let lock = NSLock()
+  private let semaphore = DispatchSemaphore(value: 0)
+  private var entered = false
+  var hasEntered: Bool { lock.withLock { entered } }
+  func block() {
+    lock.withLock { entered = true }
+    semaphore.wait()
+  }
+  func release() { semaphore.signal() }
 }

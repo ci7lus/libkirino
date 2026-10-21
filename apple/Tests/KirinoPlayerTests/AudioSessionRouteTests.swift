@@ -119,6 +119,64 @@ import XCTest
     await session.setAudioSpatializationPolicy(.multichannel)
     XCTAssertEqual(backend.audio.allowedAudioSpatializationFormats, .multichannel)
   }
+  func testReplacingPendingObserverRejectsLateOldDecision() async throws {
+    let (session, audio, oldObserver, output, backend) = try await observer()
+    let decision = AudioRouteDecisionGate()
+    oldObserver.acceptRoute = { _ in
+      await decision.wait()
+      return false
+    }
+    audio.sendRoute(route())
+    try await wait { await decision.entered }
+    try await wait {
+      let epoch = await session.epoch
+      return await output.videoEpoch == epoch
+    }
+    let replacement = AudioSessionObservation(
+      session: session, audioSession: FakeAudioSession())
+    replacement.startObserving()
+    try await wait { replacement.latest?.routeAccepted == true }
+    await decision.open()
+    await OutputActor.run { output.setRate(1, at: .invalid) }
+    inputAssertEqual(await backend.rate, 1)
+    XCTAssertEqual(replacement.latest?.routeAccepted, true)
+    let pcm = try AudioGainTests.pcm([Float(0.25)], flags: kAudioFormatFlagIsFloat, bits: 32)
+    let epoch = await output.audioEpoch
+    inputAssertEqual(await output.enqueueAudio(pcm, epoch: epoch), .accepted)
+    replacement.stopObserving()
+    oldObserver.stopObserving()
+    await session.stop()
+  }
+
+  func testReplacingRejectedObserverClearsRouteGate() async throws {
+    let (session, audio, oldObserver, output, backend) = try await observer()
+    oldObserver.acceptRoute = { _ in false }
+    audio.sendRoute(route())
+    try await wait {
+      let state = await session.state
+      return oldObserver.latest?.routeAccepted == false && state == .paused
+    }
+    try await wait {
+      let actual = await output.videoEpoch
+      let expected = await session.epoch
+      return actual == expected
+    }
+    let replacement = AudioSessionObservation(
+      session: session, audioSession: FakeAudioSession())
+    replacement.startObserving()
+    try await wait { replacement.latest != nil }
+    XCTAssertEqual(replacement.latest?.routeAccepted, true)
+    await OutputActor.run { output.setRate(1, at: .invalid) }
+    inputAssertEqual(await backend.rate, 1)
+    let pcm = try AudioGainTests.pcm([Float(0.25)], flags: kAudioFormatFlagIsFloat, bits: 32)
+    let epoch = await output.audioEpoch
+    inputAssertEqual(await output.enqueueAudio(pcm, epoch: epoch), .accepted)
+    inputAssertEqual(await backend.audioPTS.count, 1)
+    replacement.stopObserving()
+    oldObserver.stopObserving()
+    await session.stop()
+  }
+
 }
 private actor AudioRouteDecisionGate {
   private var continuation: CheckedContinuation<Void, Never>?

@@ -108,9 +108,11 @@ enum YUVReference {
           coefficient = kr
         } else {
           let column = (x / 2) * 2
-          a =
-            (alpha(column, y * 2) + alpha(column + 1, y * 2)
-              + alpha(column, y * 2 + 1) + alpha(column + 1, y * 2 + 1)) / 4
+          a = (-1...1).reduce(0.0) { sum, dx in
+            let x = min(7, max(0, column + dx))
+            let weight = dx == 0 ? 0.5 : 0.25
+            return sum + weight * (alpha(x, y * 2) + alpha(x, y * 2 + 1)) / 2
+          }
           coefficient = x % 2 == 0 ? -kr / (2 * (1 - kb)) : 0.5
         }
         return Int(

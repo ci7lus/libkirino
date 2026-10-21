@@ -375,6 +375,9 @@ actor PiPVideoBranch {
         if frame.stationary {
           frozen = frame
           frozenCaption = nil
+        } else {
+          frozen = nil
+          frozenCaption = nil
         }
         while history.count > limits.maxPiPRetainedFrames,
           let remove = history.firstIndex(where: { $0.surface != displayedSurface })

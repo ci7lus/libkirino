@@ -725,6 +725,43 @@ extension PiPOutputTests {
     await session.stop()
   }
 
+  @OutputActor func testMovingObservationAfterStationaryResume() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.onPiPVideoSample = { backend.pipDisplayedSample = $0 }
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let captions = CaptionCoordinator(apply: { _ in })
+    let branch = PiPVideoBranch(output: output, captions: captions)
+    await branch.setEnabled(true)
+    let scope = PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8)
+    let captionScope = CaptionScope(generation: 4, revision: 0)
+    await branch.offer(
+      try media(1, time: 3, catalog: catalog, timeline: timeline),
+      scope: scope, captionScope: captionScope, timeline: timeline, catalog: catalog,
+      stationary: true)
+    try await wait {
+      await branch.pump()
+      return backend.pipVideoPTS.count == 1
+    }
+    await branch.recover(
+      scope: scope, captionScope: captionScope, timeline: timeline,
+      catalog: catalog, videoRevision: 0, position: backend.currentTime)
+    await branch.offer(
+      try media(2, time: 3.5, catalog: catalog, timeline: timeline),
+      scope: scope, captionScope: captionScope, timeline: timeline, catalog: catalog)
+    try await wait {
+      await branch.pump()
+      return backend.pipVideoPTS.count == 2
+    }
+    guard case .available(let observed) = await branch.observation() else {
+      XCTFail("Moving sample was submitted/displayed but observation stayed on frozen sample")
+      return
+    }
+    XCTAssertEqual(observed.identity.sampleID?.serial, 2)
+  }
+
 }
 private actor PiPGPUCompletions {
   private(set) var count = 0

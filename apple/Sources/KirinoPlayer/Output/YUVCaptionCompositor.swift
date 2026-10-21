@@ -54,7 +54,7 @@ private final class YUVPipelines: @unchecked Sendable {
 }
 
 private struct CaptionYUVParameters {
-  let y, cb, cr, offsets: SIMD4<Float>
+  let y, cb, cr, offsets, chromaSiting: SIMD4<Float>
 }
 private final class YUVGPUResources: @unchecked Sendable {
   let source, destination: CMSampleBuffer
@@ -230,7 +230,9 @@ final class YUVCaptionCompositor: @unchecked Sendable {
         -kr / (2 * (1 - kb)), -kg / (2 * (1 - kb)), 0.5, full ? maximum : 224 * multiplier),
       cr: SIMD4(0.5, -kg / (2 * (1 - kr)), -kb / (2 * (1 - kr)), 0),
       offsets: SIMD4(
-        full ? 0 : 16 * multiplier, 128 * multiplier, ten ? 65535 / 64 : 255, maximum))
+        full ? 0 : 16 * multiplier, 128 * multiplier, ten ? 65535 / 64 : 255, maximum),
+      chromaSiting: SIMD4(
+        location == kCVImageBufferChromaLocation_Left as String ? 0 : 0.5, 0, 0, 0))
   }
 
   private func copy(_ sample: CMSampleBuffer, source: CVPixelBuffer) throws -> CMSampleBuffer {

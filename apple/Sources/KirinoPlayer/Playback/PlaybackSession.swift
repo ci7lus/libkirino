@@ -410,11 +410,17 @@ public actor PlaybackSession {
   func registerAudioSession(_ registration: AudioSessionRegistration) async {
     guard registration.scope.isValid else { return }
     audioRegistration?.scope.invalidate()
+    if audioRoute.pending != nil { outputRecovering = false }
+    audioRoute.invalidate()
+    audioRouteGateRevision += 1
+    let gateRevision = audioRouteGateRevision
     audioRegistration = registration
     registration.scope.update(source: sourceIncarnation)
     audioInterruption = AudioInterruptionCoordinator()
     audioRoute = AudioRouteCoordinator(snapshot: registration.routeSnapshot())
+    refreshIntent()
     await output.setManagedAudioRoutes(true)
+    await output.setRouteBlocked(false, revision: gateRevision)
     emitAudioSessionUpdate()
   }
   func unregisterAudioSession(_ observer: UUID) async {
@@ -1351,6 +1357,9 @@ public actor PlaybackSession {
       return
     }
     guard state == .ready || state == .paused else { throw PlaybackFailure.invalidState }
+    let token = generation
+    let incarnation = sourceIncarnation
+    let operation = userOperationRevision
     if pipEnabled, let catalog {
       await pipBranch.recover(
         scope: PresentationScope(
@@ -1359,6 +1368,10 @@ public actor PlaybackSession {
         videoRevision: videoRevision,
         position: await output.currentTime)
     }
+    guard token == generation, incarnation == sourceIncarnation,
+      operation == userOperationRevision,
+      commandIntent == .playing, !audioInterruption.blocksOutput, !audioRoute.blocksOutput
+    else { throw PlaybackFailure.cancelled }
     setState(.playing)
     if anchored { await applyRate() }
     startTimer()

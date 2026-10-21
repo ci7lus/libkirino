@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Metal
@@ -20,6 +21,58 @@ final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
       scope: CaptionScope(generation: 1, revision: 1), sequence: 1,
       image: image, position: .invalid)
   }
+  func testLeftAndCenterChromaUseTheirOwnHorizontalPhaseAtSharpEdges() async throws {
+    let compositor = try await YUVCaptionCompositor.make()
+    for depth in [8, 10] {
+      for column in [0, 1, 3, 7] {
+        let bytes = Data(
+          (0..<48).flatMap { index -> [UInt8] in
+            let alpha: UInt8 = index % 8 == column ? 255 : 0
+            return [alpha, 0, 0, alpha]
+          })
+        let provider = CGDataProvider(data: bytes as CFData)!
+        let image = CGImage(
+          width: 8, height: 6, bitsPerComponent: 8, bitsPerPixel: 32,
+          bytesPerRow: 32, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+          bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+          provider: provider, decode: nil, shouldInterpolate: false,
+          intent: .defaultIntent)!
+        let overlay = CaptionImage(
+          start: .invalid, end: .invalid, size: CGSize(width: 8, height: 6),
+          regions: [.init(rect: CGRect(x: 0, y: 0, width: 8, height: 6), image: image)])
+        for left in [true, false] {
+          let sample = try YUVReference.sample(depth: depth, full: false, matrix: 1)
+          let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+          CVBufferSetAttachment(
+            pixel, kCVImageBufferChromaLocationTopFieldKey,
+            left
+              ? kCVImageBufferChromaLocation_Left
+              : kCVImageBufferChromaLocation_Center, .shouldPropagate)
+          let result = try await compositor.compose(
+            sample: sample, identity: identity, captions: captions(overlay))
+          let codes = try YUVReference.codes(result.sample, plane: 1, depth: depth)
+          let scale = depth == 10 ? 4.0 : 1.0
+          for cell in 0..<4 {
+            // Left: symmetric triangle at x=2*cell. Center: box at x=2*cell+0.5.
+            let taps: [(Int, Double)] =
+              left ? [(-1, 0.25), (0, 0.5), (1, 0.25)] : [(0, 0.5), (1, 0.5)]
+            let alpha = taps.reduce(0.0) { sum, tap in
+              sum + (min(7, max(0, cell * 2 + tap.0)) == column ? tap.1 : 0)
+            }
+            for channel in 0..<2 {
+              let coefficient = channel == 0 ? -0.2126 / (2 * (1 - 0.0722)) : 0.5
+              let expected = Int(
+                (128 * scale + coefficient * 224 * scale * alpha).rounded())
+              XCTAssertLessThanOrEqual(
+                abs(codes[cell * 2 + channel] - expected), 1,
+                "depth=\(depth) left=\(left) column=\(column) cell=\(cell)")
+            }
+          }
+        }
+      }
+    }
+  }
+
   func testCaptionlessYUVDoesNotRequireColorConversionMetadata() async throws {
     let compositor = try await YUVCaptionCompositor.make()
     let sample = try YUVReference.sample(depth: 8, full: false, matrix: 1)

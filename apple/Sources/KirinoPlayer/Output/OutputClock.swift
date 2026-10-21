@@ -21,6 +21,7 @@ import IOSurface
   func setRate(_ rate: Double, at: CMTime)
   func enqueueVideo(_ sample: CMSampleBuffer, output: CaptionOutputID) -> EnqueueResult
   func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult
+  func setAudioSpatializationPolicy(_ policy: AudioSpatializationPolicy)
   func setVolume(_ volume: Float, muted: Bool)
   func flush(at: CMTime, preservingDisplayedImage: Bool) async -> Bool
   func flushVideo(output: CaptionOutputID) async -> Bool

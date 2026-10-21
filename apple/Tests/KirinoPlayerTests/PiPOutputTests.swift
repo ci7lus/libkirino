@@ -537,3 +537,99 @@ private final class PiPRasterFault: @unchecked Sendable {
   var fails: Bool { lock.withLock { failure } }
   func recover() { lock.withLock { failure = false } }
 }
+
+extension PiPOutputTests {
+  @OutputActor func testCompletedBackpressuredJobsReturnSlotsOnConfigurationFlush() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.pipVideoResult = .backpressure
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let counter = PiPGPUCompletions()
+    let branch = PiPVideoBranch(
+      output: output, captions: CaptionCoordinator(apply: { _ in }),
+      composer: {
+        try await YUVCaptionCompositor.make(
+          outputBudget: $0, afterGPU: { await counter.finished() })
+      })
+    await branch.setEnabled(true)
+    let scope = PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8)
+    for serial in 1...2 {
+      await branch.offer(
+        try media(
+          UInt64(serial), time: 3 + Double(serial) / 10,
+          catalog: catalog, timeline: timeline), scope: scope,
+        captionScope: CaptionScope(generation: 4, revision: 0), timeline: timeline,
+        catalog: catalog)
+    }
+    try await wait {
+      let count = await counter.count
+      let bytes = await branch.usage.gpuBytes
+      return count == 2 && bytes == 0
+    }
+    try await Task.sleep(for: .milliseconds(20))
+    await branch.configurationChanged()
+    backend.pipVideoResult = .accepted
+    await branch.offer(
+      try media(3, time: 3.4, catalog: catalog, timeline: timeline), scope: scope,
+      captionScope: CaptionScope(generation: 4, revision: 0), timeline: timeline,
+      catalog: catalog)
+    try await wait {
+      await branch.pump()
+      return backend.pipVideoPTS.count == 1
+    }
+  }
+  @OutputActor func testPiPOwnedFramesRecoverAfterRouteEpochFlush() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.onPiPVideoSample = { backend.pipDisplayedSample = $0 }
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let captions = CaptionCoordinator(apply: { _ in })
+    let branch = PiPVideoBranch(output: output, captions: captions)
+    await branch.setEnabled(true)
+    await branch.offer(
+      try media(1, time: 3, catalog: catalog, timeline: timeline),
+      scope: PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8),
+      captionScope: CaptionScope(generation: 4, revision: 0), timeline: timeline,
+      catalog: catalog)
+    try await wait {
+      await branch.pump()
+      return backend.pipVideoPTS.count == 1
+    }
+    await branch.pump()
+    inputAssertTrue(await output.flush(at: .zero, epoch: 9))
+    await branch.recover(
+      scope: PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 9),
+      captionScope: CaptionScope(generation: 4, revision: 0), timeline: timeline,
+      catalog: catalog,
+      videoRevision: 0, position: .zero)
+    await branch.recover(
+      scope: PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 9),
+      captionScope: CaptionScope(generation: 4, revision: 0), timeline: timeline,
+      catalog: catalog,
+      videoRevision: 0, position: .zero)
+    try await wait {
+      await branch.pump()
+      return backend.pipVideoPTS.count == 2
+    }
+    await branch.pump()
+    guard case .available(let observed) = await branch.observation() else {
+      XCTFail("PiP lost route recovery")
+      return
+    }
+    XCTAssertEqual(observed.identity.scope.epoch, 9)
+    XCTAssertEqual(observed.identity.sampleID?.serial, 1)
+    let receipt = await captions.information(
+      output: .pictureInPicture, scope: CaptionScope(generation: 4, revision: 0))
+    XCTAssertEqual(receipt.identity, observed.identity)
+    XCTAssertEqual(receipt.caption.state, .available)
+    XCTAssertEqual(receipt.superimpose.state, .available)
+  }
+}
+private actor PiPGPUCompletions {
+  private(set) var count = 0
+  func finished() { count += 1 }
+}

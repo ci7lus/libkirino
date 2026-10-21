@@ -6,7 +6,10 @@ import XCTest
 @testable import KirinoPlayer
 
 final class AudioGainTests: XCTestCase, @unchecked Sendable {
-  static func pcm<T>(_ values: [T], flags: AudioFormatFlags, bits: UInt32, channels: UInt32 = 1)
+  static func pcm<T>(
+    _ values: [T], flags: AudioFormatFlags, bits: UInt32, channels: UInt32 = 1,
+    layoutTag: AudioChannelLayoutTag? = nil
+  )
     throws
     -> CMSampleBuffer
   {
@@ -18,7 +21,8 @@ final class AudioGainTests: XCTestCase, @unchecked Sendable {
       mReserved: 0)
     var layout = AudioChannelLayout()
     layout.mChannelLayoutTag =
-      channels == 2 ? kAudioChannelLayoutTag_Stereo : kAudioChannelLayoutTag_Mono
+      layoutTag
+      ?? (channels == 2 ? kAudioChannelLayoutTag_Stereo : kAudioChannelLayoutTag_Mono)
     var format: CMAudioFormatDescription?
     var status = CMAudioFormatDescriptionCreate(
       allocator: nil, asbd: &asbd, layoutSize: MemoryLayout<AudioChannelLayout>.size,

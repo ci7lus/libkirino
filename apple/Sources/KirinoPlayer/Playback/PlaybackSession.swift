@@ -380,6 +380,20 @@ public actor PlaybackSession {
     didConfirm: { [hub = informationNotifications] in hub.presentationChanged() },
     apply: { [weak self] result in await self?.applyCaption(result) })
   public private(set) var userOperationRevision: UInt64 = 0
+  private var audioRoute = AudioRouteCoordinator()
+  private var audioRouteGateRevision: UInt64 = 0
+  private var currentAudioFormat: CMFormatDescription?
+  private var currentPCMLayout = TrackAudioMetadata.Layout.unknown
+  public private(set) var audioSpatializationPolicy = AudioSpatializationPolicy.multichannel
+  public func setAudioSpatializationPolicy(_ policy: AudioSpatializationPolicy) async {
+    audioSpatializationPolicy = policy
+    await output.setAudioSpatializationPolicy(policy)
+    emitAudioSessionUpdate()
+  }
+  func audioDeclarationChanged(_ observer: UUID) {
+    guard audioRegistration?.scope.observer == observer else { return }
+    emitAudioSessionUpdate()
+  }
   private var audioRegistration: AudioSessionRegistration?
   private var audioInterruption = AudioInterruptionCoordinator()
   var audioInterruptionState: AudioInterruptionState { audioInterruption.state }
@@ -390,38 +404,61 @@ public actor PlaybackSession {
   private func advanceSourceIncarnation() {
     if sourceIncarnation < .max { sourceIncarnation += 1 }
     audioRegistration?.scope.update(source: sourceIncarnation)
+    audioRoute.invalidate()
+    audioRouteGateRevision += 1
   }
-  func registerAudioSession(_ registration: AudioSessionRegistration) {
+  func registerAudioSession(_ registration: AudioSessionRegistration) async {
     guard registration.scope.isValid else { return }
     audioRegistration?.scope.invalidate()
     audioRegistration = registration
     registration.scope.update(source: sourceIncarnation)
     audioInterruption = AudioInterruptionCoordinator()
+    audioRoute = AudioRouteCoordinator(snapshot: registration.routeSnapshot())
+    await output.setManagedAudioRoutes(true)
     emitAudioSessionUpdate()
   }
-  func unregisterAudioSession(_ observer: UUID) {
+  func unregisterAudioSession(_ observer: UUID) async {
     guard audioRegistration?.scope.observer == observer else { return }
     audioRegistration?.scope.invalidate()
     audioRegistration = nil
     audioInterruption = AudioInterruptionCoordinator()
+    audioRoute.invalidate()
+    audioRoute = AudioRouteCoordinator()
+    audioRouteGateRevision += 1
+    await output.setManagedAudioRoutes(false)
+    await output.setRouteBlocked(false, revision: audioRouteGateRevision)
     refreshIntent()
   }
   private func emitAudioSessionUpdate() {
     guard let registration = audioRegistration else { return }
+    let catalogLayout = catalog?.tracks.first(where: {
+      $0.id == audioSelectionSnapshot.appliedTrack
+    })?.audio?.layout
+    let layout =
+      catalogLayout == nil || catalogLayout == .unknown ? currentPCMLayout : catalogLayout!
     registration.emit(
       AudioSessionUpdate(
         state: audioInterruption.state,
         shouldResume: audioInterruption.shouldResume, policy: registration.policy,
-        canResume: audioInterruption.canResume, suppression: audioInterruption.suppression,
+        canResume: audioInterruption.canResume && !audioRoute.blocksOutput,
+        suppression: audioRoute.accepted ? audioInterruption.suppression : .routeRejected,
         sourceID: catalog?.sourceID ?? source?.sourceID,
-        userOperationRevision: userOperationRevision, routeRevision: 0,
-        wasSuspended: audioInterruption.wasSuspended))
+        userOperationRevision: userOperationRevision,
+        routeRevision: audioRoute.snapshot?.revision ?? 0,
+        wasSuspended: audioInterruption.wasSuspended, route: audioRoute.snapshot,
+        routeAccepted: !audioRoute.blocksOutput,
+        inputLayout: layout,
+        multichannelDeclaration: registration.declaration.snapshot,
+        spatializationPolicy: audioSpatializationPolicy))
   }
   func handleAudioSessionEvent(_ event: AudioSessionEvent) async {
     guard let registration = audioRegistration,
       registration.scope.observer == event.observer
     else { return }
     switch event.signal {
+    case .routeChanged(let route, let reevaluate):
+      guard event.sourceIncarnation == sourceIncarnation else { return }
+      beginAudioRoute(route, reevaluate: reevaluate, registration: registration)
     case .began(let wasSuspended):
       guard event.sourceIncarnation == sourceIncarnation else { return }
       let wasPlaying =
@@ -457,10 +494,15 @@ public actor PlaybackSession {
     guard let registration = audioRegistration,
       audioInterruption.episode?.token == token, audioInterruption.state == .resumable
     else { return }
+    guard audioRoute.pending == nil else {
+      emitAudioSessionUpdate()
+      return
+    }
     func denial() -> AudioResumeSuppression? {
       audioInterruption.denial(
         policy: registration.policy, source: sourceIncarnation,
-        operation: userOperationRevision, playingIntent: commandIntent == .playing)
+        operation: userOperationRevision, playingIntent: commandIntent == .playing,
+        routeAccepted: audioRoute.accepted)
     }
     audioInterruption.suppression = denial()
     audioInterruption.canResume = audioInterruption.suppression == nil
@@ -912,6 +954,8 @@ public actor PlaybackSession {
       && media.trackID == audioSelectionSnapshot.appliedTrack
   }
   private func clearAudio() {
+    currentAudioFormat = nil
+    currentPCMLayout = .unknown
     audioSupply.submittedEnd = .invalid
     pending.removeAudio()
     history.removeAudio()
@@ -1028,6 +1072,8 @@ public actor PlaybackSession {
     seeking = nil
     pending.clear()
     history.clear()
+    currentAudioFormat = nil
+    currentPCMLayout = .unknown
     replay.removeAll()
     outputRecovering = false
     captions = nil
@@ -1118,6 +1164,7 @@ public actor PlaybackSession {
     guard token == generation else { throw PlaybackFailure.cancelled }
     if let oldPiPBinding { await disconnectPictureInPicture(binding: oldPiPBinding) }
     guard token == generation else { throw PlaybackFailure.cancelled }
+    await output.setRouteBlocked(audioRoute.blocksOutput, revision: audioRouteGateRevision)
     await applyRate()
     await joined.value
     guard token == generation else { throw PlaybackFailure.cancelled }
@@ -1253,7 +1300,7 @@ public actor PlaybackSession {
   public func play() async throws {
     recordUserOperation()
     commandIntent = .playing
-    guard !audioInterruption.blocksOutput else { return }
+    guard !audioInterruption.blocksOutput, !audioRoute.blocksOutput else { return }
     try await playPlayback()
   }
   private func playPlayback() async throws {
@@ -1333,6 +1380,7 @@ public actor PlaybackSession {
     guard token == generation else { return }
     if let oldPiPBinding { await disconnectPictureInPicture(binding: oldPiPBinding) }
     guard token == generation else { return }
+    await output.setRouteBlocked(audioRoute.blocksOutput, revision: audioRouteGateRevision)
     await applyRate()
     await joined.value
     guard token == generation else { return }
@@ -1447,6 +1495,121 @@ public actor PlaybackSession {
     await pause()
   }
 
+  private func beginAudioRoute(
+    _ incoming: AudioRouteSnapshot, reevaluate: Bool,
+    registration: AudioSessionRegistration
+  ) {
+    guard state != .idle, incoming.revision > (audioRoute.snapshot?.revision ?? 0) else {
+      return
+    }
+    let same = audioRoute.snapshot?.sameOutput(as: incoming) ?? false
+    let gainsReason = incoming.reason != 0 && audioRoute.snapshot?.reason != incoming.reason
+    let snapshot = same ? incoming.fillingMetadata(from: audioRoute.snapshot!) : incoming
+    if same, !reevaluate, !gainsReason {
+      audioRoute.snapshot = snapshot
+      emitAudioSessionUpdate()
+      return
+    }
+    let token = UUID()
+    let sourceToken = sourceIncarnation
+    audioRoute.snapshot = snapshot
+    audioRoute.pending = token
+    audioRouteGateRevision += 1
+    let gateRevision = audioRouteGateRevision
+    if !same || audioRoute.recovery == nil {
+      audioRoute.resumePlaying =
+        commandIntent == .playing && (state == .playing || state == .buffering)
+      audioRoute.resumeOperation = userOperationRevision
+      startAudioRouteRecovery()
+    }
+    refreshIntent()
+    emitAudioSessionUpdate()
+    Task { [self] in
+      await output.setRouteBlocked(true, revision: gateRevision)
+      let accepted = await registration.acceptRoute(snapshot)
+      guard audioRoute.pending == token, sourceIncarnation == sourceToken,
+        audioRegistration?.scope.observer == registration.scope.observer
+      else { return }
+      if let actual = registration.routeSnapshot(), !actual.sameOutput(as: snapshot),
+        let tagged = registration.scope.event(.routeChanged(actual)),
+        case .routeChanged(let current, let reevaluate) = tagged.signal
+      {
+        beginAudioRoute(current, reevaluate: reevaluate, registration: registration)
+        return
+      }
+      if !accepted {
+        audioRoute.pending = nil
+        audioRoute.accepted = false
+        outputRecovering = false
+        refreshIntent()
+        emitAudioSessionUpdate()
+        await pausePlayback()
+        if let episode = audioInterruption.episode, audioInterruption.state == .resumable {
+          await finishAudioInterruption(episode.token)
+        }
+        return
+      }
+      while let recovery = audioRoute.recovery {
+        let recoveryEpoch = audioRoute.recoveryEpoch
+        let success = await recovery.value
+        guard audioRoute.pending == token, sourceIncarnation == sourceToken,
+          audioRegistration?.scope.observer == registration.scope.observer
+        else { return }
+        if recoveryEpoch != audioRoute.recoveryEpoch { continue }
+        if !success, generation == audioRoute.recoveryGeneration {
+          fail(.failed(code: -1))
+          return
+        }
+        break
+      }
+      audioRoute.pending = nil
+      audioRoute.accepted = true
+      outputRecovering = false
+      await output.setRouteBlocked(false, revision: gateRevision)
+      guard sourceIncarnation == sourceToken, !audioRoute.blocksOutput else { return }
+      if pipEnabled, let catalog, state == .playing || state == .buffering {
+        await pipBranch.recover(
+          scope: PresentationScope(
+            sourceID: catalog.sourceID, generation: generation, epoch: epoch),
+          captionScope: captionScope, timeline: captions, catalog: catalog,
+          videoRevision: videoRevision,
+          position: await output.currentTime)
+      }
+      refreshIntent()
+      if let episode = audioInterruption.episode, audioInterruption.state == .resumable {
+        await finishAudioInterruption(episode.token)
+      } else if audioRoute.resumePlaying, audioRoute.resumeOperation == userOperationRevision,
+        commandIntent == .playing, state == .paused, audioInterruption.state == .inactive
+      {
+        try? await playPlayback()
+      } else {
+        _ = await pump()
+      }
+      emitAudioSessionUpdate()
+    }
+  }
+  private func startAudioRouteRecovery() {
+    epoch += 1
+    let token = generation
+    let recoveryEpoch = epoch
+    let gateRevision = audioRouteGateRevision
+    audioRoute.recoveryGeneration = token
+    audioRoute.recoveryEpoch = recoveryEpoch
+    outputRecovering = true
+    refreshIntent()
+    audioRoute.recovery = Task { [self] in
+      guard token == generation, recoveryEpoch == epoch else { return false }
+      await output.setRouteBlocked(true, revision: gateRevision)
+      let observed = await output.observePresentation(output: .normal)
+      guard token == generation, recoveryEpoch == epoch else { return false }
+      let position = !anchored ? pending.firstPTS ?? observed.clock : observed.clock
+      guard position.isNumeric else { return false }
+      history.trim(at: position, protecting: observed.surfaceID)
+      replay = history.samples
+      return await output.beginEpoch(
+        at: position, epoch: recoveryEpoch, preservingFrozen: holdingFrozen)
+    }
+  }
   private func monitorOutput() {
     guard outputMonitor == nil else { return }
     let output = output
@@ -1459,6 +1622,20 @@ public actor PlaybackSession {
   }
   private func receiveOutput(_ event: OutputEvent) async {
     outputEventCount += 1
+    if event == .routeChanged, let registration = audioRegistration,
+      let route = registration.routeSnapshot(),
+      let tagged = registration.scope.event(.routeChanged(route))
+    {
+      if case .routeChanged(let snapshot, let reevaluate) = tagged.signal {
+        beginAudioRoute(snapshot, reevaluate: reevaluate, registration: registration)
+      }
+      return
+    }
+    if audioRoute.pending != nil {
+      if case .automaticFlush = event { startAudioRouteRecovery() }
+      if case .failed(let code) = event { fail(.failed(code: Int32(clamping: code))) }
+      return
+    }
     guard state != .idle else { return }
     if case .failed(let code) = event {
       fail(.failed(code: Int32(clamping: code)))
@@ -2044,6 +2221,13 @@ public actor PlaybackSession {
         return .progress
       }
     }
+    if media.kind == .audio, let format = CMSampleBufferGetFormatDescription(media.sample),
+      let previous = currentAudioFormat,
+      !CMFormatDescriptionEqual(previous, otherFormatDescription: format)
+    {
+      history.removeAudio()
+      replay.removeAll { $0.kind == .audio }
+    }
     let replaying = replay.contains { $0 === media }
     if !replaying {
       switch history.admission(media) {
@@ -2100,6 +2284,10 @@ public actor PlaybackSession {
         replay.remove(at: index)
       } else {
         guard pending.remove(media) else { return .progress }
+        if media.kind == .audio {
+          currentAudioFormat = CMSampleBufferGetFormatDescription(media.sample)
+          currentPCMLayout = OutputSamples.layout(media.sample)
+        }
         history.append(media)
       }
       if startup == .waitingForMedia || media.kind == .audio { startup = .running }
@@ -2251,7 +2439,7 @@ public actor PlaybackSession {
     if state != .playing && state != .buffering { audioSupply.search?.lastTick = nil }
     intent.update(
       rate: state == .playing && anchored && startup == .running && !outputRecovering
-        && !audioInterruption.blocksOutput
+        && !audioInterruption.blocksOutput && !audioRoute.blocksOutput
         && hasEffectiveOutput
         ? playbackRate : 0
     )

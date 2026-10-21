@@ -240,6 +240,7 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(backend.rate, 0)
     backend.audioResult = .accepted
     _ = await session.pump()
+    await waitUntil { backend.rate == 1 }
     XCTAssertEqual(backend.rate, 1)
     backend.currentTime = CMTime(value: 42, timescale: 10)
     _ = await session.pump()
@@ -248,6 +249,7 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     _ = await session.pump()
     await waitUntil { await session.state == .playing }
     inputAssertEqual(await session.state, .playing)
+    await waitUntil { backend.rate == 1 }
     XCTAssertEqual(backend.rate, 1)
     await session.stop()
   }

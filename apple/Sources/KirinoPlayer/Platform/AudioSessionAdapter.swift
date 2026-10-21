@@ -15,7 +15,12 @@ import Foundation
   }
 }
 @MainActor protocol AudioSessionAccess: AnyObject {
-  func observeInterruptions(_ handler: @escaping @Sendable (AudioInterruptionSignal) -> Void)
+  var supportsMultichannelContent: Bool { get }
+  func setSupportsMultichannelContent(_ enabled: Bool) throws
+  var routeSnapshot: @Sendable () -> AudioRouteSnapshot? { get }
+  func observeRoutes(_ handler: @escaping @Sendable (AudioRouteSnapshot) -> Void)
+    -> AudioSessionSubscription
+  func observeInterruptions(_ handler: @escaping @Sendable (AudioSessionSignal) -> Void)
     -> AudioSessionSubscription
 }
 @MainActor final class AudioSessionObservation {
@@ -23,6 +28,14 @@ import Foundation
   private let audioSession: any AudioSessionAccess
   let policy: AudioInterruptionPolicy
   var prepareForResume: (@MainActor @Sendable () async -> Bool)?
+  private let declaration = AudioDeclarationState()
+  var multichannelDeclaration: AudioMultichannelDeclaration { declaration.snapshot }
+  var acceptRoute: (@MainActor @Sendable (AudioRouteSnapshot) async -> Bool)? {
+    didSet {
+      if latest?.routeAccepted == false { reevaluateRoute() }
+    }
+  }
+  private var routeSubscription: AudioSessionSubscription?
   private var scope: AudioSessionObservationScope?
   private var setup: Task<Void, Never>?
   private var subscription: AudioSessionSubscription?
@@ -53,16 +66,51 @@ import Foundation
               guard self?.scope?.observer == scope.observer else { return }
               self?.publish(update)
             }
-          }))
-      guard self.scope?.observer == scope.observer, !Task.isCancelled else {
+          }, routeSnapshot: audioSession.routeSnapshot,
+          acceptRoute: { [weak self] route in await self?.evaluateRoute(route) ?? false },
+          declaration: declaration))
+      guard self.scope?.observer == scope.observer, scope.isValid, !Task.isCancelled else {
         await session.unregisterAudioSession(scope.observer)
         return
+      }
+      routeSubscription = audioSession.observeRoutes { [session, scope] route in
+        guard let event = scope.event(.routeChanged(route)) else { return }
+        Task { await session.handleAudioSessionEvent(event) }
       }
       subscription = audioSession.observeInterruptions { [session, scope] signal in
         guard let event = scope.event(signal) else { return }
         Task { await session.handleAudioSessionEvent(event) }
       }
     }
+  }
+  private func evaluateRoute(_ route: AudioRouteSnapshot) async -> Bool {
+    await acceptRoute?(route) ?? true
+  }
+  private func reevaluateRoute() {
+    guard let scope, let route = audioSession.routeSnapshot(),
+      let event = scope.event(.routeChanged(route, reevaluate: true))
+    else { return }
+    Task { [session] in await session.handleAudioSessionEvent(event) }
+  }
+  func configureMultichannel(_ enabled: Bool) throws {
+    do {
+      if audioSession.supportsMultichannelContent != enabled {
+        try audioSession.setSupportsMultichannelContent(enabled)
+      }
+      guard audioSession.supportsMultichannelContent == enabled else {
+        throw PlaybackFailure.failed(code: -1)
+      }
+      declaration.update(.declared(enabled))
+    } catch {
+      declaration.update(.failed)
+      notifyDeclaration()
+      throw error
+    }
+    notifyDeclaration()
+  }
+  private func notifyDeclaration() {
+    guard let scope else { return }
+    Task { [session] in await session.audioDeclarationChanged(scope.observer) }
   }
   private func activate() async -> Bool { await prepareForResume?() ?? false }
   func stopObserving() {
@@ -73,6 +121,8 @@ import Foundation
     setup = nil
     subscription?.cancel()
     subscription = nil
+    routeSubscription?.cancel()
+    routeSubscription = nil
     if let latest { publish(latest.inactive()) }
     Task { [session] in await session.unregisterAudioSession(old.observer) }
   }
@@ -101,9 +151,11 @@ import Foundation
     for subscriber in subscribers.values { subscriber.finish() }
     let scope = scope
     let subscription = subscription
+    let routeSubscription = routeSubscription
     let session = session
     Task { @MainActor in
       subscription?.cancel()
+      routeSubscription?.cancel()
       if let scope { await session.unregisterAudioSession(scope.observer) }
     }
   }
@@ -112,10 +164,49 @@ import Foundation
 #if os(iOS)
   import AVFAudio
 
+  private final class SystemAudioRouteReader: Sendable {
+    private let session: AVAudioSession
+    init(_ session: AVAudioSession) { self.session = session }
+    func snapshot(reason: UInt = 0, previous: [String]? = nil) -> AudioRouteSnapshot {
+      let outputs = session.currentRoute.outputs
+      return AudioRouteSnapshot(
+        revision: 0, reason: reason,
+        outputPorts: outputs.map { $0.portType.rawValue }, previousOutputPorts: previous,
+        outputChannels: session.outputNumberOfChannels, sampleRate: session.sampleRate,
+        spatialAudioEnabled: outputs.contains { $0.isSpatialAudioEnabled },
+        outputUIDs: outputs.map(\.uid))
+    }
+  }
   @MainActor private final class SystemAudioSession: AudioSessionAccess {
     let session: AVAudioSession
-    init(_ session: AVAudioSession) { self.session = session }
-    func observeInterruptions(_ handler: @escaping @Sendable (AudioInterruptionSignal) -> Void)
+    private let reader: SystemAudioRouteReader
+    init(_ session: AVAudioSession) {
+      self.session = session
+      reader = SystemAudioRouteReader(session)
+    }
+    var supportsMultichannelContent: Bool { session.supportsMultichannelContent }
+    func setSupportsMultichannelContent(_ enabled: Bool) throws {
+      try session.setSupportsMultichannelContent(enabled)
+    }
+    var routeSnapshot: @Sendable () -> AudioRouteSnapshot? { { [reader] in reader.snapshot() } }
+    func observeRoutes(_ handler: @escaping @Sendable (AudioRouteSnapshot) -> Void)
+      -> AudioSessionSubscription
+    {
+      let center = NotificationCenter.default
+      let token = center.addObserver(
+        forName: AVAudioSession.routeChangeNotification,
+        object: session, queue: nil
+      ) { [reader] notification in
+        let reason =
+          notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 0
+        let previous =
+          (notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey]
+          as? AVAudioSessionRouteDescription)?.outputs.map { $0.portType.rawValue }
+        handler(reader.snapshot(reason: reason, previous: previous))
+      }
+      return AudioSessionSubscription { center.removeObserver(token) }
+    }
+    func observeInterruptions(_ handler: @escaping @Sendable (AudioSessionSignal) -> Void)
       -> AudioSessionSubscription
     {
       let center = NotificationCenter.default
@@ -147,6 +238,13 @@ import Foundation
   }
   @MainActor public final class AudioSessionAdapter {
     private let observation: AudioSessionObservation
+    public var acceptRoute: (@MainActor @Sendable (AudioRouteSnapshot) async -> Bool)? {
+      get { observation.acceptRoute }
+      set { observation.acceptRoute = newValue }
+    }
+    public func configureMultichannel(_ enabled: Bool) throws {
+      try observation.configureMultichannel(enabled)
+    }
     public var prepareForResume: (@MainActor @Sendable () async -> Bool)? {
       get { observation.prepareForResume }
       set { observation.prepareForResume = newValue }

@@ -116,6 +116,10 @@ import IOSurface
     }
     return audioResult
   }
+  private(set) var spatializationPolicy = AudioSpatializationPolicy.multichannel
+  func setAudioSpatializationPolicy(_ policy: AudioSpatializationPolicy) {
+    spatializationPolicy = policy
+  }
   func setVolume(_ volume: Float, muted: Bool) {
     savedVolume = volume
     self.muted = muted

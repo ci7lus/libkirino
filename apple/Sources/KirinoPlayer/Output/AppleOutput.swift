@@ -11,10 +11,24 @@ import KirinoAppleBridge
   private(set) var audioEpoch: UInt64 = 0
   private(set) var videoEpoch: UInt64 = 0
   private var blocked = false
+  private var routeBlocked = false
+  private var managedAudioRoutes = false
+  func setManagedAudioRoutes(_ value: Bool) { managedAudioRoutes = value }
+  private var routeGateRevision: UInt64 = 0
+  func setRouteBlocked(_ value: Bool, revision: UInt64) {
+    guard revision >= routeGateRevision else { return }
+    routeGateRevision = revision
+    routeBlocked = value
+    if value { backend.setRate(0, at: .invalid) }
+  }
+  func setAudioSpatializationPolicy(_ policy: AudioSpatializationPolicy) {
+    backend.setAudioSpatializationPolicy(policy)
+  }
   private var failed = false
   private(set) var gain: Float = 1
   private(set) var nonfiniteAudioSamples: UInt64 = 0
   private var revision: UInt64 = 0
+  private var requestedEpoch: UInt64 = 0
   private var audioSelectionRevision: UInt64 = 0
   private var videoSelectionRevision: UInt64 = 0
   private var videoBlocked = false
@@ -95,13 +109,15 @@ import KirinoAppleBridge
 
   func setRate(_ rate: Double, at time: CMTime) {
     precondition(rate.isFinite && rate >= 0 && rate <= 2)
-    guard !failed, rate == 0 || !blocked else { return }
+    guard !failed, rate == 0 || !blocked && !routeBlocked else { return }
     backend.setRate(rate, at: time)
   }
   @discardableResult func flush(at time: CMTime, epoch: UInt64) async -> Bool {
     await beginEpoch(at: time, epoch: epoch, preservingFrozen: false)
   }
   func beginEpoch(at time: CMTime, epoch: UInt64, preservingFrozen: Bool) async -> Bool {
+    guard epoch >= requestedEpoch else { return false }
+    requestedEpoch = epoch
     precondition(time.isNumeric)
     revision &+= 1
     let request = revision
@@ -141,7 +157,7 @@ import KirinoAppleBridge
     -> EnqueueResult
   {
     guard !failed else { return .failed }
-    guard !blocked else { return .backpressure }
+    guard !blocked, !routeBlocked else { return .backpressure }
     guard epoch == videoEpoch, revision == videoSelectionRevision else { return .stale }
     guard !videoBlocked, output != .pictureInPicture || !pipBlocked else {
       return .backpressure
@@ -182,7 +198,7 @@ import KirinoAppleBridge
     -> EnqueueResult
   {
     guard !failed else { return .failed }
-    guard !blocked else { return .backpressure }
+    guard !blocked, !routeBlocked else { return .backpressure }
     guard epoch == audioEpoch else { return .stale }
     guard revision == audioSelectionRevision else { return .stale }
     var transformed: Unmanaged<CMSampleBuffer>?
@@ -231,6 +247,10 @@ import KirinoAppleBridge
     backend.setVolume(1, muted: muted)
   }
   private func receive(_ event: OutputEvent) {
+    if managedAudioRoutes, event == .routeChanged {
+      continuation.yield(event)
+      return
+    }
     revision &+= 1  // invalidate an in-flight flush before its completion can reopen supply
     switch event {
     case .automaticFlush, .routeChanged:

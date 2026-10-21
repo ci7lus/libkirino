@@ -118,6 +118,7 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     synchronizer.addRenderer(audio)
     synchronizer.addRenderer(video)
     synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
+    setAudioSpatializationPolicy(.multichannel)
     audio.audioTimePitchAlgorithm = .varispeed
     audio.isMuted = true
     let center = NotificationCenter.default
@@ -193,6 +194,9 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     guard audio.isReadyForMoreMediaData else { return .backpressure }
     audio.enqueue(sample)
     return audio.status == .failed ? .failed : .accepted
+  }
+  func setAudioSpatializationPolicy(_ policy: AudioSpatializationPolicy) {
+    audio.allowedAudioSpatializationFormats = policy == .multichannel ? .multichannel : []
   }
   func setVolume(_ volume: Float, muted: Bool) {
     audio.volume = 1

@@ -7,6 +7,7 @@ import IOSurface
 actor PiPVideoBranch {
   private final class Job: @unchecked Sendable {
     var media: OwnedMedia?
+    var ownedSource: DisplayImageSource?
     let identity: PresentationIdentity
     let plan: PiPCaptionPlan
     let selection: UInt64
@@ -16,7 +17,20 @@ actor PiPVideoBranch {
       self.identity = identity
       self.plan = plan
     }
+    init(
+      source: DisplayImageSource, identity: PresentationIdentity, plan: PiPCaptionPlan,
+      selection: UInt64
+    ) {
+      ownedSource = source
+      self.identity = identity
+      self.plan = plan
+      self.selection = selection
+    }
     func copy(budget: PresentationBudget) throws -> DisplayImageSource {
+      if let ownedSource {
+        self.ownedSource = nil
+        return ownedSource
+      }
       guard let media, let pixel = CMSampleBufferGetImageBuffer(media.sample) else {
         throw ImageCaptureFailure.unsupportedPixelFormat
       }
@@ -111,6 +125,7 @@ actor PiPVideoBranch {
   private func clear(preservingFrozen: Bool = false) async {
     revision &+= 1
     pending = nil
+    for id in ready.keys { running[id] = nil }
     ready.removeAll()
     history.removeAll()
     for task in running.values { task.cancel() }
@@ -175,6 +190,49 @@ actor PiPVideoBranch {
     pending = Job(media, identity: identity, plan: plan)
     launch()
     await capacity(running.count < limits.maxPiPInFlight || pending == nil)
+  }
+  func recover(
+    scope: PresentationScope, captionScope: CaptionScope,
+    timeline: CaptionTimeline?, catalog: PlaybackCatalog, videoRevision: UInt64,
+    position: CMTime, force: Bool = false
+  ) async {
+    guard force || self.scope != scope else { return }
+    let sources = (history + Array(ready.values)).filter {
+      $0.selection == videoRevision && $0.video.identity.scope.generation == scope.generation
+        && CMTimeCompare(
+          CMTimeAdd($0.video.identity.pts.cmTime, $0.video.identity.duration.cmTime),
+          position) > 0
+    }.sorted { CMTimeCompare($0.video.identity.pts.cmTime, $1.video.identity.pts.cmTime) < 0 }
+      .map(\.source)
+    await clear()
+    self.scope = scope
+    let token = revision
+    for source in sources {
+      guard token == revision, active else { return }
+      let old = source.identity
+      let identity = PresentationIdentity(
+        scope: scope, nativeEpoch: old.nativeEpoch,
+        sampleID: old.sampleID, trackID: old.trackID,
+        pts: PlaybackTime(old.pts.cmTime, epoch: scope.epoch),
+        duration: PlaybackTime(old.duration.cmTime, epoch: scope.epoch))
+      let observed = ObservedVideo(
+        pixelBuffer: source.pixelBuffer, sample: source.sample,
+        identity: identity, output: .pictureInPicture, stamp: source.videoObservation)
+      let owned = DisplayImageSource(
+        sample: source.sample, pixelBuffer: source.pixelBuffer,
+        observed: observed, captions: nil, captionObservation: nil, lease: source.lease)
+      let plan = await captions.videoPlan(
+        timeline: timeline, catalog: catalog, identity: identity,
+        scope: captionScope,
+        target: CaptionTarget(
+          pixelWidth: Int32(CVPixelBufferGetWidth(source.pixelBuffer)),
+          pixelHeight: Int32(CVPixelBufferGetHeight(source.pixelBuffer))))
+      guard token == revision else { return }
+      if pending != nil { dropped += 1 }
+      pending = Job(source: owned, identity: identity, plan: plan, selection: videoRevision)
+      launch()
+    }
+    await capacity(active && (running.count < limits.maxPiPInFlight || pending == nil))
   }
   private func launch() {
     while active, running.count < limits.maxPiPInFlight, let job = pending {

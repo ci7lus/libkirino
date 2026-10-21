@@ -224,7 +224,8 @@ extension AudioInterruptionTests {
     await session.registerAudioSession(
       AudioSessionRegistration(
         scope: old, policy: .resumeIfUnchanged,
-        prepareForResume: { true }, emit: { _ in }))
+        prepareForResume: { true }, emit: { _ in }, routeSnapshot: { nil },
+        acceptRoute: { _ in true }, declaration: AudioDeclarationState()))
     audio.send(.began(wasSuspended: false))
     try await wait { await session.audioInterruptionState == .suspended }
     observer.stopObserving()

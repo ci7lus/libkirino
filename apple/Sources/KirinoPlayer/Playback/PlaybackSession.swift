@@ -379,6 +379,115 @@ public actor PlaybackSession {
     budget: captionBudget,
     didConfirm: { [hub = informationNotifications] in hub.presentationChanged() },
     apply: { [weak self] result in await self?.applyCaption(result) })
+  public private(set) var userOperationRevision: UInt64 = 0
+  private var audioRegistration: AudioSessionRegistration?
+  private var audioInterruption = AudioInterruptionCoordinator()
+  var audioInterruptionState: AudioInterruptionState { audioInterruption.state }
+  private func recordUserOperation() {
+    if userOperationRevision < .max { userOperationRevision += 1 }
+    audioInterruption.userOperation()
+  }
+  private func advanceSourceIncarnation() {
+    if sourceIncarnation < .max { sourceIncarnation += 1 }
+    audioRegistration?.scope.update(source: sourceIncarnation)
+  }
+  func registerAudioSession(_ registration: AudioSessionRegistration) {
+    guard registration.scope.isValid else { return }
+    audioRegistration?.scope.invalidate()
+    audioRegistration = registration
+    registration.scope.update(source: sourceIncarnation)
+    audioInterruption = AudioInterruptionCoordinator()
+    emitAudioSessionUpdate()
+  }
+  func unregisterAudioSession(_ observer: UUID) {
+    guard audioRegistration?.scope.observer == observer else { return }
+    audioRegistration?.scope.invalidate()
+    audioRegistration = nil
+    audioInterruption = AudioInterruptionCoordinator()
+    refreshIntent()
+  }
+  private func emitAudioSessionUpdate() {
+    guard let registration = audioRegistration else { return }
+    registration.emit(
+      AudioSessionUpdate(
+        state: audioInterruption.state,
+        shouldResume: audioInterruption.shouldResume, policy: registration.policy,
+        canResume: audioInterruption.canResume, suppression: audioInterruption.suppression,
+        sourceID: catalog?.sourceID ?? source?.sourceID,
+        userOperationRevision: userOperationRevision, routeRevision: 0,
+        wasSuspended: audioInterruption.wasSuspended))
+  }
+  func handleAudioSessionEvent(_ event: AudioSessionEvent) async {
+    guard let registration = audioRegistration,
+      registration.scope.observer == event.observer
+    else { return }
+    switch event.signal {
+    case .began(let wasSuspended):
+      guard event.sourceIncarnation == sourceIncarnation else { return }
+      let wasPlaying =
+        commandIntent == .playing
+        && (state == .playing || state == .buffering || liveReconnect != nil)
+      guard
+        let token = audioInterruption.begin(
+          source: sourceIncarnation,
+          operation: userOperationRevision, wasPlaying: wasPlaying,
+          wasSuspended: wasSuspended)
+      else { return }
+      refreshIntent()
+      emitAudioSessionUpdate()
+      await applyRate()
+      await pausePlayback()
+      guard audioRegistration?.scope.observer == event.observer,
+        audioInterruption.episode?.token == token
+      else { return }
+      let finish = audioInterruption.suspended(token)
+      emitAudioSessionUpdate()
+      if finish { await finishAudioInterruption(token) }
+    case .ended(let shouldResume):
+      guard
+        event.sourceIncarnation == sourceIncarnation
+          || event.sourceIncarnation == audioInterruption.episode?.source
+      else { return }
+      guard audioInterruption.end(shouldResume), let token = audioInterruption.episode?.token
+      else { return }
+      await finishAudioInterruption(token)
+    }
+  }
+  private func finishAudioInterruption(_ token: UUID) async {
+    guard let registration = audioRegistration,
+      audioInterruption.episode?.token == token, audioInterruption.state == .resumable
+    else { return }
+    func denial() -> AudioResumeSuppression? {
+      audioInterruption.denial(
+        policy: registration.policy, source: sourceIncarnation,
+        operation: userOperationRevision, playingIntent: commandIntent == .playing)
+    }
+    audioInterruption.suppression = denial()
+    audioInterruption.canResume = audioInterruption.suppression == nil
+    emitAudioSessionUpdate()
+    guard audioInterruption.canResume else { return }
+    let activated = await registration.prepareForResume()
+    guard audioRegistration?.scope.observer == registration.scope.observer,
+      audioInterruption.episode?.token == token, audioInterruption.state == .resumable
+    else { return }
+    audioInterruption.suppression = denial() ?? (activated ? nil : .activationFailed)
+    audioInterruption.canResume = audioInterruption.suppression == nil
+    guard audioInterruption.canResume else {
+      emitAudioSessionUpdate()
+      return
+    }
+    audioInterruption.state = .inactive
+    refreshIntent()
+    do { try await playPlayback() } catch { audioInterruption.canResume = false }
+    if audioInterruption.episode?.token == token {
+      audioInterruption.canResume = false
+      if let suppressed = denial() {
+        audioInterruption.suppression = suppressed
+        audioInterruption.canResume = false
+      }
+      emitAudioSessionUpdate()
+    }
+  }
   private var sourceIncarnation: UInt64 = 0
   private var pipBinding: UUID?
   func connectPictureInPicture(
@@ -724,6 +833,7 @@ public actor PlaybackSession {
   public func selectAudio(_ selection: TrackSelection, dualMono: DualMonoSelection = .default)
     async throws
   {
+    recordUserOperation()
     guard let catalog, source != nil else { throw PlaybackFailure.invalidState }
     let revision = audioIntent.revision + 1
     audioIntent = try TrackSelectionIntent(
@@ -752,6 +862,7 @@ public actor PlaybackSession {
     wake.signal()
   }
   public func selectVideo(_ selection: TrackSelection) async throws {
+    recordUserOperation()
     guard let catalog, source != nil else { throw PlaybackFailure.invalidState }
     let revision = videoIntent.revision + 1
     videoIntent = try TrackSelectionIntent(
@@ -973,11 +1084,12 @@ public actor PlaybackSession {
     async throws
     -> PlaybackCatalog
   {
+    recordUserOperation()
     let serviceID = service.tsServiceID
     if serviceID == 0 { throw PlaybackFailure.invalidValue }
     let prepared = try PreparedSource(
       source, serviceID: serviceID, capacity: limits.inputBufferBytes)
-    if sourceIncarnation < .max { sourceIncarnation += 1 }
+    advanceSourceIncarnation()
     let oldPiPBinding = pipBinding
     liveReconnect?.task.cancel()
     liveReconnect = nil
@@ -1028,6 +1140,7 @@ public actor PlaybackSession {
   }
 
   public func seek(to requested: PlaybackTime) async throws -> SeekResult {
+    recordUserOperation()
     guard let source, let catalog else { throw PlaybackFailure.invalidState }
     guard catalog.finite, catalog.seekable else { throw PlaybackFailure.unsupported }
     guard requested.valid, requested.value >= 0,
@@ -1138,7 +1251,12 @@ public actor PlaybackSession {
   }
 
   public func play() async throws {
+    recordUserOperation()
     commandIntent = .playing
+    guard !audioInterruption.blocksOutput else { return }
+    try await playPlayback()
+  }
+  private func playPlayback() async throws {
     if source?.isLive == true {
       if let pause = livePause { await pause.task.value }
       guard commandIntent == .playing else { throw PlaybackFailure.cancelled }
@@ -1166,7 +1284,11 @@ public actor PlaybackSession {
     wake.signal()
   }
   public func pause() async {
+    recordUserOperation()
     commandIntent = .paused
+    await pausePlayback()
+  }
+  private func pausePlayback() async {
     if source?.isLive == true {
       if let pause = livePause { return await pause.task.value }
       let id = UUID()
@@ -1187,7 +1309,8 @@ public actor PlaybackSession {
     await applyRate()
   }
   public func stop() async {
-    if sourceIncarnation < .max { sourceIncarnation += 1 }
+    recordUserOperation()
+    advanceSourceIncarnation()
     let oldPiPBinding = pipBinding
     commandIntent = .stopped
     livePhase = nil
@@ -2128,6 +2251,7 @@ public actor PlaybackSession {
     if state != .playing && state != .buffering { audioSupply.search?.lastTick = nil }
     intent.update(
       rate: state == .playing && anchored && startup == .running && !outputRecovering
+        && !audioInterruption.blocksOutput
         && hasEffectiveOutput
         ? playbackRate : 0
     )

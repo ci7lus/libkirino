@@ -94,6 +94,7 @@ public:
                          KirinoServiceID);
   bool requested_service(uint16_t) const;
   bool current_service(uint16_t) const;
+  bool current_components() const;
   bool requested_component(uint8_t) const;
   void publish();
   void gap(uint32_t reasons = KIRINO_ACQUISITION_REASON_LIMIT);

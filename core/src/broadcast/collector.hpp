@@ -2,6 +2,7 @@
 #pragma once
 #include "carousel.hpp"
 #include "catalog.hpp"
+#include "module_resources.hpp"
 #include "raw_journal.hpp"
 #include <atomic>
 #include <deque>
@@ -55,19 +56,30 @@ struct KirinoBroadcast {
   std::shared_ptr<kirino::broadcast::RawJournal> raw;
   using CarouselKey = std::tuple<uint64_t, uint8_t, uint16_t>;
 
+  struct ResourceCounts {
+    size_t ready = 0, unsupported = 0, invalid = 0, limited = 0, resources = 0;
+  };
+
   struct CarouselEntry {
     kirino::broadcast::ComponentContext context;
     std::unique_ptr<kirino::broadcast::Carousel> state;
+    std::map<uint16_t, std::shared_ptr<const kirino::broadcast::PublishedModule>> resources;
+    ResourceCounts counts;
+    uint32_t wire_fault_reasons = 0;
     std::unique_ptr<kirino::broadcast::BroadcastLease> lease;
   };
 
   std::map<CarouselKey, CarouselEntry> carousels;
   std::map<uint16_t, std::vector<CarouselEntry *>> carousel_routes;
   std::shared_ptr<const kirino::broadcast::CatalogContent> carousel_catalog;
-  size_t carousel_modules = 0;
+  size_t carousel_modules = 0, published_resource_count = 0;
   uint64_t broadcast_content_revision = 0, broadcast_progress_revision = 0;
   uint64_t processed_catalog_revision = 0;
-  KirinoAcquisitionItem broadcast_resource_state{};
+  void count_resources(CarouselEntry &, const kirino::broadcast::PublishedModule &, bool add);
+  void prune_resources(CarouselEntry &, std::optional<uint16_t>);
+  void build_module_resources(CarouselEntry &,
+                              std::shared_ptr<const kirino::broadcast::CompletedModule>);
+  KirinoAcquisitionItem resource_state() const;
   void refresh_carousels(KirinoObservationID, uint64_t);
   bool process_carousel(kirino::broadcast::Ingress &, KirinoBroadcastStamp,
                         KirinoBroadcastDiagnostics &);

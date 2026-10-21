@@ -1,53 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "broadcast/collector.hpp"
+#include "broadcast/limits.hpp"
 #include "broadcast/raw_journal.hpp"
 #include <algorithm>
 using namespace kirino::broadcast;
 
 namespace {
-KirinoBroadcastLimits normalized(KirinoBroadcastLimits l) {
-#define DEFAULT(name, value)                                                                       \
-  if (!l.name)                                                                                     \
-  l.name = value
-  DEFAULT(max_retained_bytes, 64 * 1024 * 1024);
-  DEFAULT(max_handles, 128);
-  DEFAULT(max_ingress_sections, 256);
-  DEFAULT(max_ingress_bytes, 1024 * 1024);
-  DEFAULT(max_process_sections, 32);
-  DEFAULT(max_services, 16);
-  DEFAULT(max_components, 64);
-  DEFAULT(max_modules, 256);
-  DEFAULT(max_blocks_per_module, 4096);
-  DEFAULT(max_wire_module_bytes, 4 * 1024 * 1024);
-  DEFAULT(max_expanded_module_bytes, 4 * 1024 * 1024);
-  DEFAULT(max_metadata_bytes, 8 * 1024 * 1024);
-  DEFAULT(max_resources, 4096);
-  DEFAULT(max_module_resources, 1024);
-  DEFAULT(max_multipart_depth, 8);
-  DEFAULT(max_raw_sections, 512);
-  DEFAULT(max_raw_bytes, 2 * 1024 * 1024);
-  DEFAULT(max_raw_page_sections, 64);
-  DEFAULT(max_raw_page_bytes, 256 * 1024);
-  DEFAULT(max_events, 2048);
-  DEFAULT(max_event_bytes, 2 * 1024 * 1024);
-  DEFAULT(max_dedupe_records, 2048);
-  DEFAULT(max_dedupe_bytes, 2 * 1024 * 1024);
-  DEFAULT(max_changes, 256);
-  DEFAULT(max_reservations, 8);
-  DEFAULT(max_waiters, 8);
-  DEFAULT(max_copied_bytes, 16 * 1024 * 1024);
-  DEFAULT(max_subscribers, 8);
-  DEFAULT(max_subscriber_events, 256);
-  DEFAULT(max_subscriber_bytes, 256 * 1024);
-#undef DEFAULT
-  if (l.max_services > 16 || l.max_components > 64 || l.max_ingress_sections > 65536 ||
-      l.max_modules > 65536 || l.max_blocks_per_module > 65536 || l.max_raw_page_sections > 65536 ||
-      l.max_services > SIZE_MAX / 1024 ||
-      l.max_components > SIZE_MAX / (sizeof(KirinoBroadcastComponentView) + 256))
-    throw kirino::api::Error{KIRINO_LIMIT};
-  return l;
-}
-
 template <class T> std::vector<T> filter(const T *p, size_t count, size_t max) {
   if ((!p && count) || count > max)
     throw kirino::api::Error{KIRINO_INVALID_DATA};
@@ -66,7 +24,7 @@ KirinoStatus kirino_broadcast_create(const KirinoBroadcastLimits *limits, Kirino
     return KIRINO_INVALID_DATA;
   *out = nullptr;
   return kirino::api::boundary([&] {
-    *out = new KirinoBroadcast(normalized(limits ? *limits : KirinoBroadcastLimits{}));
+    *out = new KirinoBroadcast(normalize_limits(limits ? *limits : KirinoBroadcastLimits{}));
     return KIRINO_OK;
   });
 }
@@ -137,10 +95,15 @@ KirinoStatus kirino_analysis_set_broadcast(KirinoAnalysis *a, KirinoBroadcast *b
 KirinoStatus kirino_broadcast_process(KirinoBroadcast *b, size_t count) {
   if (!b)
     return KIRINO_INVALID_DATA;
-  return kirino::api::boundary([&] {
-    b->process(count);
-    return KIRINO_OK;
-  });
+  return kirino::api::boundary(
+      [&] {
+        b->process(count);
+        return KIRINO_OK;
+      },
+      [&](KirinoStatus status) noexcept {
+        if (status == KIRINO_LIMIT || status == KIRINO_NO_MEMORY)
+          b->note_gap(KIRINO_ACQUISITION_REASON_LIMIT);
+      });
 }
 
 KirinoStatus kirino_broadcast_query(const KirinoBroadcast *b, KirinoBroadcastSummary *out) {

@@ -14,6 +14,11 @@ struct ModuleKey {
   auto operator<=>(const ModuleKey &) const = default;
 };
 
+struct ModuleCompression {
+  uint8_t method = 0;
+  uint32_t original_size = 0;
+};
+
 struct CompletedModule {
   ModuleKey key;
   KirinoBroadcastStamp stamp{};
@@ -21,8 +26,7 @@ struct CompletedModule {
   ComponentContext context;
   std::optional<uint64_t> completion_source_offset;
   std::vector<std::byte> wire;
-  uint8_t compression = 0xff;
-  std::optional<uint32_t> original_size;
+  std::optional<ModuleCompression> compression;
   std::unique_ptr<BroadcastLease> lease;
 };
 
@@ -78,7 +82,7 @@ class Carousel {
   std::optional<uint32_t> download_id_;
   size_t inflight_block_metadata_bytes_ = 0;
   size_t received_bytes_ = 0, received_block_count_ = 0;
-  size_t retained_bytes_ = 0;
+  size_t retained_bytes_ = 0, completed_count_ = 0;
   uint64_t revision_ = 0, roster_revision_ = 0;
   uint64_t content_revision_ = 0, progress_revision_ = 0;
   bool gap_ = false;
@@ -114,6 +118,8 @@ public:
   uint64_t content_revision() const { return content_revision_; }
 
   uint64_t progress_revision() const { return progress_revision_; }
+
+  size_t completed_count() const { return completed_count_; }
 
   size_t received_bytes() const { return received_bytes_; }
 

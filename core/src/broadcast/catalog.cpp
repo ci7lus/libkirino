@@ -127,6 +127,21 @@ Catalog::Catalog(std::shared_ptr<BroadcastBudget> budget, KirinoBroadcastLimits 
   content = std::move(empty);
 }
 
+bool Catalog::current_components() const {
+  if (!pat_complete_ || !tsid_)
+    return false;
+  auto pat = tables_.find({0, 0, *tsid_});
+  if (pat == tables_.end() || pat->second.published.empty() || !pat->second.pending.empty() ||
+      pat->second.invalid || pat->second.conflict)
+    return false;
+  for (const auto &[service, pid] : routes_) {
+    (void)pid;
+    if (!current_service(service))
+      return false;
+  }
+  return true;
+}
+
 bool Catalog::current_service(uint16_t service) const {
   if (!pat_complete_ || !tsid_)
     return false;

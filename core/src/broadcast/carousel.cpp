@@ -71,7 +71,7 @@ void Carousel::gap() {
   modules_.clear();
   roster_lease_.reset();
   received_bytes_ = received_block_count_ = inflight_block_metadata_bytes_ = 0;
-  retained_bytes_ = 0;
+  retained_bytes_ = completed_count_ = 0;
   download_id_.reset();
   module_list_ = {};
   module_list_.dii_state = BMLDIIState::reset_after_gap;
@@ -266,7 +266,7 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
       if (!parse_descriptors(info.descriptor_bytes, compression, original_size,
                              &observed_info.declared_type, &observed_info.declared_name))
         return malformed_dii();
-      if (compression == 0xff) {
+      if (!original_size) {
         compression = shared_compression;
         original_size = shared_original_size;
       }
@@ -377,11 +377,13 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
     received_block_count_ = next_received_blocks;
     inflight_block_metadata_bytes_ = next_received_blocks * received_block_node_metadata_cost();
     roster_lease_ = std::move(staged_lease);
-    retained_bytes_ = 0;
+    retained_bytes_ = completed_count_ = 0;
     for (const auto &[id, module] : modules_) {
       (void)id;
-      if (module.completed)
+      if (module.completed) {
+        ++completed_count_;
         retained_bytes_ += module.completed->wire.capacity();
+      }
     }
     gap_ = unknown_size_count != 0 || preserved_conflict;
     next_module_list.gap = gap_;
@@ -499,6 +501,7 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
       if (module.completed) {
         retained_bytes_ -= module.completed->wire.capacity();
         module.completed.reset();
+        --completed_count_;
         ++content_revision_;
       }
       ++progress_revision_;
@@ -587,8 +590,8 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
   }
   auto result = std::make_shared<CompletedModule>();
   result->info = module.info;
-  result->compression = module.compression;
-  result->original_size = module.original_size;
+  if (module.original_size)
+    result->compression = ModuleCompression{module.compression, *module.original_size};
   result->context = context;
   result->context.source_offset = module.source_offset;
   result->completion_source_offset = context.completion_source_offset;
@@ -614,6 +617,7 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
     return module_result(CarouselStatus::malformed, CarouselDiagnosticReason::invalid_block_length);
   result->lease = std::move(lease);
   module.completed = std::move(result);
+  ++completed_count_;
   module.published = true;
   retained_bytes_ += module.completed->wire.capacity();
   ++content_revision_;

@@ -132,6 +132,26 @@ ChangeSet Carousel::accept(const ParseResult &parsed, const KirinoBroadcastStamp
   return change;
 }
 
+std::optional<ModuleKey> Carousel::module_key(uint16_t id) const {
+  auto found = modules_.find(id);
+  if (!scope_ || found == modules_.end())
+    return std::nullopt;
+  const auto &c = *scope_;
+  const auto &m = found->second;
+  return ModuleKey{c.observation.source.value,
+                   c.observation.acquisition_epoch,
+                   c.request_revision,
+                   c.service.value,
+                   m.generation,
+                   m.download_id,
+                   m.transaction_id,
+                   m.pid,
+                   m.info.module_id,
+                   m.component_id.value_or(0),
+                   m.data_event_id,
+                   m.info.module_version};
+}
+
 CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroadcastStamp &stamp) {
   const auto &context = parsed.context;
   auto scope_key = [](const ComponentContext &c) {
@@ -418,48 +438,29 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
     return CarouselStatus::stale;
   }
   auto &module = it->second;
-  const auto module_result = [this, &module](CarouselStatus value, CarouselDiagnosticReason reason,
-                                             std::optional<CarouselCapacityEvidence> evidence =
-                                                 std::nullopt) noexcept {
-    last_diagnostic_reason_ = reason;
-    if (value == CarouselStatus::duplicate || value == CarouselStatus::stale ||
-        value == CarouselStatus::malformed || value == CarouselStatus::conflict)
-      return value;
-    if (module.last_status != value || module.last_reason != reason)
-      ++progress_revision_;
-    module.last_status = value;
-    module.last_reason = reason;
-    if (value == CarouselStatus::capacity_exceeded) {
-      module.last_capacity = evidence;
-      last_capacity_ = evidence;
-      if (retryable_completion_capacity_reason(reason))
-        module.completion_capacity_failed = true;
-    } else {
-      module.last_capacity.reset();
-    }
-    last_diagnostic_reason_ = reason;
-    return value;
-  };
   if (module.size_unknown) {
     gap_ = true;
     module_list_.gap = true;
-    return module_result(CarouselStatus::incomplete, CarouselDiagnosticReason::unknown_size);
+    return record_status(module, CarouselStatus::incomplete,
+                         CarouselDiagnosticReason::unknown_size);
   }
   if ((context.data_event_id && *context.data_event_id != 0x0f &&
        *context.data_event_id != module.data_event_id) ||
       (context.component_id && module.component_id &&
        *context.component_id != *module.component_id) ||
       (context.carousel_id && module.carousel_id && *context.carousel_id != *module.carousel_id))
-    return module_result(CarouselStatus::conflict,
+    return record_status(module, CarouselStatus::conflict,
                          CarouselDiagnosticReason::data_event_id_mismatch);
   if (ddb.module_version != module.info.module_version)
-    return module_result(CarouselStatus::stale, CarouselDiagnosticReason::module_version_mismatch);
+    return record_status(module, CarouselStatus::stale,
+                         CarouselDiagnosticReason::module_version_mismatch);
   if (ddb.block_number >= module.expected_block_count)
-    return module_result(CarouselStatus::malformed, CarouselDiagnosticReason::invalid_block_number);
+    return record_status(module, CarouselStatus::malformed,
+                         CarouselDiagnosticReason::invalid_block_number);
   const auto expected_last_section =
       static_cast<std::uint8_t>(std::min<std::uint32_t>(module.expected_block_count - 1u, 0xffu));
   if (ddb.last_section_number != expected_last_section)
-    return module_result(CarouselStatus::conflict,
+    return record_status(module, CarouselStatus::conflict,
                          CarouselDiagnosticReason::block_sequence_mismatch);
   const auto expected = ddb.block_number + 1u == module.expected_block_count
                             ? static_cast<std::size_t>(module.info.module_size) -
@@ -486,7 +487,8 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
           last_diagnostic_reason_ = module.last_reason;
           last_capacity_ = module.last_capacity;
         } else
-          return module_result(CarouselStatus::duplicate, CarouselDiagnosticReason::duplicate);
+          return record_status(module, CarouselStatus::duplicate,
+                               CarouselDiagnosticReason::duplicate);
         return CarouselStatus::duplicate;
       }
     } else {
@@ -511,24 +513,24 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
     }
   }
   if (module.published)
-    return module_result(CarouselStatus::duplicate, CarouselDiagnosticReason::duplicate);
+    return record_status(module, CarouselStatus::duplicate, CarouselDiagnosticReason::duplicate);
   if (!retry_completed_module) {
     if (ddb.bytes.size() != expected)
-      return module_result(CarouselStatus::malformed,
+      return record_status(module, CarouselStatus::malformed,
                            CarouselDiagnosticReason::invalid_block_length);
     const auto projected_module_bytes = saturated_add(module.bytes, ddb.bytes.size());
     if (projected_module_bytes > limits_.max_module_bytes) {
       gap_ = true;
       module_list_.gap = true;
-      return module_result(
-          CarouselStatus::capacity_exceeded, CarouselDiagnosticReason::module_size_limit,
+      return record_status(
+          module, CarouselStatus::capacity_exceeded, CarouselDiagnosticReason::module_size_limit,
           capacity_evidence(module.bytes, projected_module_bytes, limits_.max_module_bytes));
     }
     if (received_block_count_ >= limits_.max_inflight_blocks) {
       gap_ = true;
       module_list_.gap = true;
-      return module_result(
-          CarouselStatus::capacity_exceeded, CarouselDiagnosticReason::inflight_block_limit,
+      return record_status(
+          module, CarouselStatus::capacity_exceeded, CarouselDiagnosticReason::inflight_block_limit,
           capacity_evidence(received_block_count_, saturated_add(received_block_count_, 1u),
                             limits_.max_inflight_blocks));
     }
@@ -536,8 +538,8 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
     if (projected_inflight_bytes > limits_.max_inflight_bytes) {
       gap_ = true;
       module_list_.gap = true;
-      return module_result(
-          CarouselStatus::capacity_exceeded, CarouselDiagnosticReason::inflight_byte_limit,
+      return record_status(
+          module, CarouselStatus::capacity_exceeded, CarouselDiagnosticReason::inflight_byte_limit,
           capacity_evidence(received_bytes_, projected_inflight_bytes, limits_.max_inflight_bytes));
     }
     const auto node_metadata = received_block_node_metadata_cost();
@@ -548,31 +550,63 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
     if (projected_working > limits_.max_working_bytes) {
       gap_ = true;
       module_list_.gap = true;
-      return module_result(
-          CarouselStatus::capacity_exceeded, CarouselDiagnosticReason::working_byte_limit,
+      return record_status(
+          module, CarouselStatus::capacity_exceeded, CarouselDiagnosticReason::working_byte_limit,
           capacity_evidence(current_working, projected_working, limits_.max_working_bytes));
     }
     auto block_lease = budget_->reserve(ddb.bytes.size() + node_metadata);
     Block block{ddb.bytes, std::move(block_lease)};
     const auto inserted = module.blocks.emplace(ddb.block_number, std::move(block)).second;
     if (!inserted)
-      return module_result(CarouselStatus::duplicate, CarouselDiagnosticReason::duplicate);
+      return record_status(module, CarouselStatus::duplicate, CarouselDiagnosticReason::duplicate);
     module.bytes += ddb.bytes.size();
     received_bytes_ += ddb.bytes.size();
     ++received_block_count_;
     inflight_block_metadata_bytes_ += node_metadata;
     ++progress_revision_;
   }
+  if (module.blocks.size() == module.expected_block_count)
+    module.completion_source_offset = context.completion_source_offset;
+  return complete_module(module, context, stamp);
+}
+
+CarouselStatus Carousel::record_status(ModuleState &module, CarouselStatus value,
+                                       CarouselDiagnosticReason reason,
+                                       std::optional<CarouselCapacityEvidence> evidence) {
+  last_diagnostic_reason_ = reason;
+  if (value == CarouselStatus::duplicate || value == CarouselStatus::stale ||
+      value == CarouselStatus::malformed || value == CarouselStatus::conflict)
+    return value;
+  if (module.last_status != value || module.last_reason != reason)
+    ++progress_revision_;
+  module.last_status = value;
+  module.last_reason = reason;
+  if (value == CarouselStatus::capacity_exceeded) {
+    module.last_capacity = evidence;
+    last_capacity_ = evidence;
+    if (retryable_completion_capacity_reason(reason))
+      module.completion_capacity_failed = true;
+  } else {
+    module.last_capacity.reset();
+  }
+  last_diagnostic_reason_ = reason;
+  return value;
+}
+
+CarouselStatus Carousel::complete_module(ModuleState &module, const ComponentContext &context,
+                                         const KirinoBroadcastStamp &stamp) {
   if (module.blocks.size() != module.expected_block_count) {
-    return module_result(CarouselStatus::incomplete, CarouselDiagnosticReason::incomplete);
+    return record_status(module, CarouselStatus::incomplete, CarouselDiagnosticReason::incomplete);
   }
   module.completion_capacity_failed = false;
   if (module.conflict)
-    return module_result(CarouselStatus::conflict, CarouselDiagnosticReason::block_conflict);
+    return record_status(module, CarouselStatus::conflict,
+                         CarouselDiagnosticReason::block_conflict);
   if (module.bytes != module.info.module_size) {
     gap_ = true;
     module_list_.gap = true;
-    return module_result(CarouselStatus::malformed, CarouselDiagnosticReason::invalid_block_length);
+    return record_status(module, CarouselStatus::malformed,
+                         CarouselDiagnosticReason::invalid_block_length);
   }
 
   const auto required = completion_cost(module);
@@ -582,7 +616,7 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
   } catch (const api::Error &e) {
     if (e.status != KIRINO_LIMIT)
       throw;
-    return module_result(CarouselStatus::capacity_exceeded,
+    return record_status(module, CarouselStatus::capacity_exceeded,
                          CarouselDiagnosticReason::retained_byte_limit,
                          capacity_evidence(budget_->retained_bytes(),
                                            saturated_add(budget_->retained_bytes(), required),
@@ -594,34 +628,44 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
     result->compression = ModuleCompression{module.compression, *module.original_size};
   result->context = context;
   result->context.source_offset = module.source_offset;
-  result->completion_source_offset = context.completion_source_offset;
+  result->completion_source_offset = module.completion_source_offset;
   result->stamp = stamp;
-  result->key = {context.observation.source.value,
-                 context.observation.acquisition_epoch,
-                 context.request_revision,
-                 context.service.value,
-                 module.generation,
-                 module.download_id,
-                 module.transaction_id,
-                 module.pid,
-                 module.info.module_id,
-                 module.component_id.value_or(0),
-                 module.data_event_id,
-                 module.info.module_version};
+  result->key = *module_key(module.info.module_id);
   result->wire.reserve(module.bytes);
   for (const auto &[number, block] : module.blocks) {
     (void)number;
     result->wire.insert(result->wire.end(), block.bytes.begin(), block.bytes.end());
   }
   if (result->wire.size() != module.info.module_size)
-    return module_result(CarouselStatus::malformed, CarouselDiagnosticReason::invalid_block_length);
+    return record_status(module, CarouselStatus::malformed,
+                         CarouselDiagnosticReason::invalid_block_length);
   result->lease = std::move(lease);
   module.completed = std::move(result);
   ++completed_count_;
   module.published = true;
   retained_bytes_ += module.completed->wire.capacity();
   ++content_revision_;
-  return module_result(CarouselStatus::complete, CarouselDiagnosticReason::accepted);
+  return record_status(module, CarouselStatus::complete, CarouselDiagnosticReason::accepted);
+}
+
+ChangeSet Carousel::retry_completion(uint16_t id, const KirinoBroadcastStamp &stamp) {
+  ChangeSet change;
+  change.module_id = id;
+  auto found = modules_.find(id);
+  if (found == modules_.end() || !scope_) {
+    change.status = CarouselStatus::stale;
+    return change;
+  }
+  auto &module = found->second;
+  if (!module.completed && module.completion_capacity_failed &&
+      module.blocks.size() == module.expected_block_count) {
+    auto content = content_revision_, progress = progress_revision_;
+    change.status = complete_module(module, *scope_, stamp);
+    change.content_changed = content != content_revision_;
+    change.progress_changed = progress != progress_revision_;
+  }
+  change.completed = module.completed;
+  return change;
 }
 
 std::shared_ptr<const CompletedModule> Carousel::completed(uint16_t id) const {

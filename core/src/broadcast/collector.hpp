@@ -6,8 +6,11 @@
 #include "raw_journal.hpp"
 #include <atomic>
 #include <deque>
+#include <list>
 
 namespace kirino::broadcast {
+struct WaitControl;
+
 struct Ingress {
   bool accepted = false;
   TSSectionObservation section;
@@ -41,6 +44,8 @@ struct KirinoBroadcast {
   uint64_t loss_generation = 0, state_serial = 0, catalog_state_revision = 0;
   void gap_locked(uint32_t);
   void note_gap(uint32_t);
+  std::list<std::weak_ptr<kirino::broadcast::WaitControl>> waiters;
+  void invalidate_waiters(KirinoBroadcastAccessState);
   KirinoBroadcastDiagnostics diagnostics{};
   std::shared_ptr<const kirino::broadcast::Publication> publication;
 

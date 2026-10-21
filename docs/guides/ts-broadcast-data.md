@@ -45,8 +45,26 @@ BITの対象はARIB STD-B10 Version 5.7 Part 2の5.2.13節、6.2.14・6.2.36・6
 PMTのデータコンポーネントはARIB STD-B24 Version 6.4-E1に対応する解析を使います。  
 この範囲の解析を、すべての放送プロファイルへの適合と扱わないでください。
 
+## 完全なDIIとモジュールを取得する
+
+1. DII項目の`KirinoModuleKey`を使うか、`kirino_broadcast_module_key`で現在のキーを求めます。
+2. `kirino_broadcast_acquire_module`の戻りステータスと`KirinoModuleResult.state`を確認します。
+3. `AVAILABLE`の所有済みbundleから`kirino_module_bundle_resource`で資源を取得します。
+4. `kirino_resource_bytes`のバイト列を利用し、resourceとbundleをそれぞれ解放します。
+
+ドメイン上の未取得・失効・上限などは、関数が`OK`でもbundleがnullで返ります。  
+`kirino_broadcast_wait_begin`は待機制御ハンドルを作り、`wait_poll`は入力I/Oを行いません。  
+入力とprocessを別途進めてください。期限ゼロは5000 ms、最大30000 msです。  
+終端のpollを繰り返して`AVAILABLE`を得るたび、bundleの所有参照を1つ解放する必要があります。  
+
 ## イベント、NPT、生セクション
 
 `kirino_broadcast_raw`は完成したセクションのノンブロッキングなページ取得です。  
 カーソルは観測、要求、フィルターに結び付きます。既知のCRC付き形式は正しいCRCを要求し、TDTはCRCなし、不明なテーブルは未検査を示します。未完成や必須CRC不正のデータを完全な観測として返しません。  
 ページ末尾、期限、欠損、未観測、確定した不在は区別してください。切り詰めた基準の欠損は、すべての基準ページを新たな欠損なしで読み終えるまで残ります。
+
+## 所有権と資源の上限
+
+資源要求には1〜256個の一意なmodule selectorが必要です。最初のDII識別情報を固定するため、途中で対象が変わると`STALE`で終了し、取得済みbundleを部分結果として保持します。  
+BMLの文書遷移、イベント購読、通信先の検証、Hybridcastへの切り替えは、その結果を受け取る利用側で実装します。  
+EOFや上限到達までに取得できなかった本文を、空の正常な文書として実行してはいけません。

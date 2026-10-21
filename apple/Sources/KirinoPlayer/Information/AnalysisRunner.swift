@@ -61,7 +61,7 @@ public struct AnalysisRequest: Sendable {
 }
 public enum AnalysisTermination: Sendable, Equatable {
   case satisfied, eof, byteLimit, readLimit, retainedLimit, deadline, cancelled
-  case ioFailure, unsupported, invalidInput, noMemory, sourceChanged
+  case ioFailure, unsupported, invalidInput, noMemory, sourceChanged, stale
   init(_ value: KirinoAnalysisRunEnd) {
     switch value {
     case KIRINO_RUN_SATISFIED: self = .satisfied
@@ -75,6 +75,7 @@ public enum AnalysisTermination: Sendable, Equatable {
     case KIRINO_RUN_INVALID_INPUT: self = .invalidInput
     case KIRINO_RUN_NO_MEMORY: self = .noMemory
     case KIRINO_RUN_SOURCE_CHANGED: self = .sourceChanged
+    case KIRINO_RUN_STALE: self = .stale
     default: self = .ioFailure
     }
   }

@@ -22,7 +22,8 @@ enum {
   KIRINO_INFO_CODEC_HEADERS = 256u,
   KIRINO_INFO_DURATION = 512u,
   KIRINO_INFO_APPLICATIONS = 1024u,
-  KIRINO_INFO_RAW_SI = 2048u
+  KIRINO_INFO_RAW_SI = 2048u,
+  KIRINO_INFO_RESOURCES = 4096u
 };
 
 typedef enum {
@@ -38,7 +39,8 @@ typedef enum {
   KIRINO_RUN_UNSUPPORTED,
   KIRINO_RUN_INVALID_INPUT,
   KIRINO_RUN_NO_MEMORY,
-  KIRINO_RUN_SOURCE_CHANGED
+  KIRINO_RUN_SOURCE_CHANGED,
+  KIRINO_RUN_STALE
 } KirinoAnalysisRunEnd;
 
 typedef struct {
@@ -50,6 +52,8 @@ typedef struct {
   KirinoBroadcastRequest broadcast;
   KirinoBroadcastLimits broadcast_limits;
   KirinoRawRequest raw_request;
+  const KirinoModuleSelector *modules;
+  size_t module_count;
 } KirinoAnalysisRequest;
 
 typedef struct {
@@ -71,18 +75,31 @@ typedef struct {
 } KirinoAnalysisRunState;
 
 typedef struct {
+  KirinoModuleSelector selector;
+  bool has_key;
+  KirinoModuleKey key;
+  KirinoBroadcastAccessState state;
+  const KirinoModuleBundle *bundle;
+} KirinoAnalysisModuleView;
+
+typedef struct {
   KirinoAnalysisRunState state;
   const KirinoSISnapshot *si;
   const KirinoClockSnapshot *clock;
   const KirinoMediaCatalog *media;
   const KirinoBroadcastSnapshot *broadcast;
   const KirinoRawPage *raw;
+  const KirinoAnalysisModuleView *modules;
+  size_t module_count;
   uint32_t omitted; /* Requested views omitted because retained storage is full. */
 } KirinoAnalysisResultView;
 
 /* Already-open source. All operations are serialized except cancel. Zero
  * budgets choose 64 MiB /65536 reads /5000 ms /16 MiB retained /32 handles.
- * Applications/raw use the optional collector without starting media. Their
+ * Applications/raw/resources use the optional collector without starting media.
+ * Resource requests require 1..256 unique module selectors. The first observed
+ * DII identity is fixed per selector; a later change terminates STALE and keeps
+ * already acquired bundles in the partial result. Their
  * filters are copied during create. Retained storage is partitioned equally
  * between the analysis and broadcast ledgers; exhaustion of either is a limit.
  * Raw zero budgets choose 64 sections/256 KiB. The section target must fit the

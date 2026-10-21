@@ -8,6 +8,11 @@ import XCTest
 final class AnalysisRunnerTests: XCTestCase, @unchecked Sendable {
   private let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+  func testStaleTerminationIsDistinctFromSourceChange() {
+    XCTAssertEqual(AnalysisTermination(KIRINO_RUN_STALE), .stale)
+    XCTAssertEqual(AnalysisTermination(KIRINO_RUN_SOURCE_CHANGED), .sourceChanged)
+    XCTAssertNotEqual(AnalysisTermination(KIRINO_RUN_STALE), .sourceChanged)
+  }
   func testRawRequestUsesAnalysisFactory() async throws {
     let request = AnalysisRequest(information: [.rawSI], rawPIDs: [0], maxRawSections: 1)
     let native = request.native(milliseconds: 1000)

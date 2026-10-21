@@ -179,7 +179,95 @@ typedef struct {
   const KirinoBroadcastBITView *bits;
   size_t bit_count;
 } KirinoBroadcastSnapshotView;
+typedef struct KirinoModuleBundle KirinoModuleBundle;
+typedef struct KirinoResource KirinoResource;
+typedef struct KirinoBroadcastWait KirinoBroadcastWait;
 
+typedef struct {
+  KirinoObservationID observation;
+  KirinoServiceID service;
+  uint64_t request_revision, module_revision;
+  uint32_t download_id, transaction_id;
+  uint16_t pid, module_id;
+  uint8_t component_tag, data_event_id, wire_version;
+} KirinoModuleKey;
+
+typedef struct {
+  uint16_t service_id, module_id;
+  uint8_t component_tag;
+} KirinoModuleSelector;
+
+typedef enum {
+  KIRINO_BROADCAST_ACCESS_AVAILABLE,
+  KIRINO_BROADCAST_ACCESS_PENDING,
+  KIRINO_BROADCAST_ACCESS_STALE,
+  KIRINO_BROADCAST_ACCESS_LIMITED,
+  KIRINO_BROADCAST_ACCESS_UNSUPPORTED,
+  KIRINO_BROADCAST_ACCESS_CANCELLED,
+  KIRINO_BROADCAST_ACCESS_DEADLINE,
+  KIRINO_BROADCAST_ACCESS_DISABLED
+} KirinoBroadcastAccessState;
+
+typedef struct {
+  KirinoBroadcastAccessState state;
+  uint32_t reason;
+  KirinoModuleBundle *bundle;
+} KirinoModuleResult;
+
+typedef struct {
+  const char *bytes;
+  size_t size;
+  bool present;
+} KirinoBroadcastStringView;
+
+typedef struct {
+  KirinoBroadcastStringView name, value;
+} KirinoResourceParameterView;
+
+typedef struct {
+  KirinoModuleKey module;
+  size_t ordinal, byte_count;
+  KirinoBroadcastStringView content_type, content_location, locator;
+  const KirinoResourceParameterView *parameters;
+  size_t parameter_count;
+} KirinoResourceView;
+
+typedef struct {
+  KirinoModuleKey key;
+  const KirinoResourceView *resources;
+  size_t resource_count;
+} KirinoModuleBundleView;
+
+/* Find the current DII identity, including a module whose blocks are pending.
+ */
+KirinoStatus kirino_broadcast_module_key(KirinoBroadcast *, const KirinoModuleSelector *,
+                                         KirinoModuleKey *);
+/* A successful transaction reserves one group handle and all member wrappers.
+   Resource handles retain that group; they require no further admission.
+   Domain failures return OK with a null bundle. Output bundle is owned. */
+KirinoStatus kirino_broadcast_acquire_module(KirinoBroadcast *, const KirinoModuleKey *,
+                                             KirinoModuleResult *);
+void kirino_module_bundle_retain(KirinoModuleBundle *);
+void kirino_module_bundle_release(KirinoModuleBundle *);
+const KirinoModuleBundleView *kirino_module_bundle_view(const KirinoModuleBundle *);
+KirinoStatus kirino_module_bundle_resource(const KirinoModuleBundle *, size_t, KirinoResource **);
+void kirino_resource_retain(KirinoResource *);
+void kirino_resource_release(KirinoResource *);
+const KirinoResourceView *kirino_resource_view(const KirinoResource *);
+KirinoStatus kirino_resource_bytes(const KirinoResource *, const uint8_t **, size_t *);
+KirinoStatus kirino_module_bundle_reserve_copied_bytes(const KirinoModuleBundle *, size_t,
+                                                       KirinoInformationBytes **);
+/* Wait control owners use max_waiters and retained bytes, independently of the
+   max_handles limit for retained data owners. A one-handle limit permits a
+   wait to acquire one bundle. Zero timeout means 5000ms; maximum 30000ms.
+   Poll performs no source I/O.
+   Terminal poll is repeatable. Each available result owns a bundle reference.
+ */
+KirinoStatus kirino_broadcast_wait_begin(KirinoBroadcast *, const KirinoModuleKey *,
+                                         uint32_t timeout_ms, KirinoBroadcastWait **);
+KirinoStatus kirino_broadcast_wait_poll(KirinoBroadcastWait *, KirinoModuleResult *);
+void kirino_broadcast_wait_cancel(KirinoBroadcastWait *);
+void kirino_broadcast_wait_release(KirinoBroadcastWait *);
 /* Zero limits select defaults. No input, thread or media backend is started. */
 KirinoStatus kirino_broadcast_create(const KirinoBroadcastLimits *, KirinoBroadcast **);
 void kirino_broadcast_retain(KirinoBroadcast *);

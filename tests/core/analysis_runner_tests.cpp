@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "broadcast_fixture.hpp"
+#include "carousel_fixture.hpp"
 #include "clock_fixture.hpp"
 #include "input_probe_fixture.hpp"
 #include "si/si_work.hpp"
@@ -29,6 +30,57 @@ static void drive(KirinoAnalysisRun *r) {
   for (int i = 0; i < 10000 && state(r).end == KIRINO_RUN_ACTIVE; ++i)
     CHECK_EQ(kirino_analysis_run_step(r), KIRINO_OK);
   CHECK(state(r).end != KIRINO_RUN_ACTIVE);
+}
+
+static void runner_resources_pin_first_dii() {
+  for (bool stale : {false, true}) {
+    broadcast_test::Input bytes;
+    bytes.add(0, broadcast_test::pat());
+    bytes.add(0x100, broadcast_test::data_pmt());
+    bytes.add(0x11, broadcast_test::sdt());
+    bytes.add(0x24, broadcast_test::bit());
+    std::array<std::byte, 3> payload{std::byte{'o'}, std::byte{'n'}, std::byte{'e'}};
+    auto add = [&](const auto &wire) {
+      si_test::Bytes converted;
+      for (auto byte : wire)
+        converted.push_back(std::to_integer<uint8_t>(byte));
+      bytes.add(0x150, converted);
+    };
+    for (size_t i = 0; i < 4; ++i) {
+      add(carousel_test::dii(payload, 3, 1));
+      add(carousel_test::ddb(0, payload, 1, 0));
+    }
+    if (stale)
+      add(carousel_test::dii(payload, 3, 2));
+    input_test::Source source(bytes.bytes);
+    source.chunk = 188;
+    KirinoModuleSelector selector{100, 7, 0x40};
+    KirinoAnalysisRequest request{};
+    request.information = KIRINO_INFO_RESOURCES | (stale ? KIRINO_INFO_RAW_SI : 0);
+    request.modules = &selector;
+    request.module_count = 1;
+    auto run = create(source, request);
+    selector.module_id = 999;
+    drive(run.get());
+    CHECK_EQ(state(run.get()).end, stale ? KIRINO_RUN_STALE : KIRINO_RUN_SATISFIED);
+    CHECK(!state(run.get()).media_backend_started);
+    KirinoAnalysisResult *result = nullptr;
+    CHECK_EQ(kirino_analysis_run_result(run.get(), &result), KIRINO_OK);
+    run.reset();
+    auto view = kirino_analysis_result_view(result);
+    CHECK_EQ(view->module_count, 1);
+    CHECK(view->modules[0].has_key);
+    CHECK(view->modules[0].bundle);
+    CHECK_EQ(view->modules[0].key.wire_version, 1);
+    KirinoResource *resource = nullptr;
+    CHECK_EQ(kirino_module_bundle_resource(view->modules[0].bundle, 0, &resource), KIRINO_OK);
+    kirino_analysis_result_release(result);
+    const uint8_t *body = nullptr;
+    size_t count = 0;
+    CHECK_EQ(kirino_resource_bytes(resource, &body, &count), KIRINO_OK);
+    CHECK_EQ(std::string(reinterpret_cast<const char *>(body), count), "one");
+    kirino_resource_release(resource);
+  }
 }
 
 static void runner_broadcast_without_media() {
@@ -366,6 +418,7 @@ static void changing_result_keeps_the_old_publication() {
 
 int main() {
   try {
+    runner_resources_pin_first_dii();
     runner_broadcast_without_media();
     si_request_and_owned_result();
     limits_and_partial_eof();

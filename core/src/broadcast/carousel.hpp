@@ -55,7 +55,7 @@ class Carousel {
     std::optional<uint32_t> carousel_id;
     std::optional<uint8_t> component_id;
     uint16_t pid = 0;
-    std::optional<uint64_t> source_offset;
+    std::optional<uint64_t> source_offset, completion_source_offset;
     uint8_t data_event_id = 0;
     uint16_t block_size = 0;
     uint32_t expected_block_count = 0;
@@ -88,6 +88,10 @@ class Carousel {
   bool gap_ = false;
   CarouselDiagnosticReason last_diagnostic_reason_ = CarouselDiagnosticReason::none;
   std::optional<CarouselCapacityEvidence> last_capacity_;
+  CarouselStatus record_status(ModuleState &, CarouselStatus, CarouselDiagnosticReason,
+                               std::optional<CarouselCapacityEvidence> = std::nullopt);
+  CarouselStatus complete_module(ModuleState &, const ComponentContext &,
+                                 const KirinoBroadcastStamp &);
   CarouselStatus accept_impl(const ParseResult &, const KirinoBroadcastStamp &);
 
   static size_t completion_cost(const ModuleState &module) {
@@ -104,6 +108,7 @@ public:
   ChangeSet ingest(std::span<const std::byte>, const ComponentContext &,
                    const KirinoBroadcastStamp & = {});
   ChangeSet accept(const ParseResult &, const KirinoBroadcastStamp &);
+  ChangeSet retry_completion(uint16_t, const KirinoBroadcastStamp &);
 
   void set_module_limit(size_t count) { limits_.max_modules = count; }
 
@@ -112,6 +117,7 @@ public:
 
   const ModuleListSnapshot &module_list() const { return module_list_; }
 
+  std::optional<ModuleKey> module_key(uint16_t module_id) const;
   OwnedModuleProgress progress(uint16_t module_id, size_t max_missing = 64) const;
   std::shared_ptr<const CompletedModule> completed(uint16_t module_id) const;
 

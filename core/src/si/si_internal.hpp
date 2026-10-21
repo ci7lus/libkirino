@@ -156,6 +156,7 @@ KirinoSIState table_state(const Table &);
 } // namespace kirino::analysis
 
 struct KirinoInformationBytes {
+  std::shared_ptr<kirino::broadcast::BroadcastLease> broadcast_lease;
   std::unique_ptr<kirino::analysis::Reservation> reservation;
 };
 

@@ -251,7 +251,8 @@ bool KirinoBroadcast::process_carousel(Ingress &item, KirinoBroadcastStamp stamp
 
 KirinoBroadcast::KirinoBroadcast(KirinoBroadcastLimits l)
     : limits(l), budget(std::make_shared<BroadcastBudget>(l.max_retained_bytes, l.max_handles,
-                                                          l.max_metadata_bytes)) {
+                                                          l.max_metadata_bytes, l.max_reservations,
+                                                          l.max_waiters, l.max_copied_bytes)) {
   publish(std::make_shared<Publication>());
 }
 
@@ -264,6 +265,9 @@ void KirinoBroadcast::configure(KirinoObservationID id, CatalogRequest next) {
       throw kirino::api::Error{KIRINO_LIMIT};
     observation = id;
     request = std::move(next);
+    invalidate_waiters(request.mask & KIRINO_BROADCAST_RESOURCES
+                           ? KIRINO_BROADCAST_ACCESS_STALE
+                           : KIRINO_BROADCAST_ACCESS_DISABLED);
     retired.swap(ingress);
     previous_retired.swap(retired_ingress);
     ingress_bytes = 0;
@@ -289,6 +293,7 @@ void KirinoBroadcast::reset(KirinoObservationID id) {
 void KirinoBroadcast::gap_locked(uint32_t reason) {
   if (!request.mask)
     return;
+  invalidate_waiters(KIRINO_BROADCAST_ACCESS_STALE);
   pending_gap = true;
   gap_reasons |= reason;
   ++loss_generation;

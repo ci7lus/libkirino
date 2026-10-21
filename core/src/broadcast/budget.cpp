@@ -3,13 +3,17 @@
 
 namespace kirino::broadcast {
 std::unique_ptr<BroadcastLease> BroadcastBudget::reserve(size_t bytes, const void *owner,
-                                                         bool public_handle) {
+                                                         bool public_handle, LeaseKind kind) {
   auto lease = std::make_unique<BroadcastLease>();
   if (!owner)
     owner = lease.get();
   auto self = shared_from_this();
   std::lock_guard lock(mutex_);
   if (public_handle && handles_ >= max_handles_)
+    throw api::Error{KIRINO_LIMIT};
+  if ((kind == LeaseKind::reservation && reservations_ >= max_reservations_) ||
+      (kind == LeaseKind::waiter && waiters_ >= max_waiters_) ||
+      (kind == LeaseKind::copied_bytes && bytes > max_copied_ - copied_))
     throw api::Error{KIRINO_LIMIT};
   auto found = retained_.find(owner);
   if (found != retained_.end()) {
@@ -24,23 +28,41 @@ std::unique_ptr<BroadcastLease> BroadcastBudget::reserve(size_t bytes, const voi
   }
   if (public_handle)
     ++handles_;
+  if (kind == LeaseKind::reservation)
+    ++reservations_;
+  if (kind == LeaseKind::waiter)
+    ++waiters_;
+  if (kind == LeaseKind::copied_bytes)
+    copied_ += bytes;
+  lease->kind_ = kind;
   lease->public_handle_ = public_handle;
   lease->budget_ = std::move(self);
   lease->owner_ = owner;
   return lease;
 }
 
-void BroadcastBudget::release(const void *owner, bool public_handle) noexcept {
+void BroadcastBudget::release(const void *owner, bool public_handle, LeaseKind kind) noexcept {
   std::lock_guard lock(mutex_);
   auto found = retained_.find(owner);
   if (public_handle)
     --handles_;
+  if (kind == LeaseKind::reservation)
+    --reservations_;
+  if (kind == LeaseKind::waiter)
+    --waiters_;
+  if (kind == LeaseKind::copied_bytes)
+    copied_ -= found->second.bytes;
   if (--found->second.handles == 0) {
     bytes_ -= found->second.bytes;
     if (found->second.metadata)
       metadata_ -= found->second.bytes;
     retained_.erase(found);
   }
+}
+
+size_t BroadcastBudget::metadata_bytes() const {
+  std::lock_guard lock(mutex_);
+  return metadata_;
 }
 
 size_t BroadcastBudget::retained_bytes() const {
@@ -55,7 +77,7 @@ size_t BroadcastBudget::handle_count() const {
 
 BroadcastLease::~BroadcastLease() {
   if (budget_)
-    budget_->release(owner_, public_handle_);
+    budget_->release(owner_, public_handle_, kind_);
 }
 
 void BroadcastLease::resize(size_t bytes) { budget_->resize(owner_, bytes); }

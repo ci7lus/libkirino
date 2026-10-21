@@ -39,6 +39,38 @@ typedef struct {
   uint64_t first_lost_sequence, last_lost_sequence;
   uint64_t first_available_sequence, last_available_sequence;
 } KirinoBroadcastGap;
+typedef struct KirinoBroadcastDelta KirinoBroadcastDelta;
+
+typedef struct {
+  KirinoModuleKey key;
+  KirinoBroadcastAccessState state;
+  uint32_t reasons;
+  uint64_t metadata_revision;
+  size_t resource_count;
+  bool deleted;
+} KirinoBroadcastModuleChange;
+
+typedef struct {
+  KirinoBroadcastSummary summary;
+  KirinoBroadcastCursor next_cursor;
+  KirinoBroadcastGap gap;
+  bool resync_required, catalog_changed;
+  const KirinoBroadcastSnapshotView *catalog;
+  const KirinoBroadcastModuleChange *modules;
+  size_t module_count;
+} KirinoBroadcastDeltaView;
+
+/* NULL cursor requests an atomic current roster/catalog and future cursor.
+   A supplied cursor reads bounded changes. Gaps require an explicit full read;
+   returning that cursor to changes does not acknowledge a gap. */
+KirinoStatus kirino_broadcast_changes(KirinoBroadcast *, const KirinoBroadcastCursor *,
+                                      KirinoBroadcastDelta **);
+void kirino_broadcast_delta_retain(KirinoBroadcastDelta *);
+void kirino_broadcast_delta_release(KirinoBroadcastDelta *);
+const KirinoBroadcastDeltaView *kirino_broadcast_delta_view(const KirinoBroadcastDelta *);
+const KirinoBroadcastSnapshot *kirino_broadcast_delta_catalog(const KirinoBroadcastDelta *);
+KirinoStatus kirino_broadcast_delta_reserve_copied_bytes(const KirinoBroadcastDelta *, size_t,
+                                                         KirinoInformationBytes **);
 
 typedef enum {
   KIRINO_RAW_INTEGRITY_CHECKED,

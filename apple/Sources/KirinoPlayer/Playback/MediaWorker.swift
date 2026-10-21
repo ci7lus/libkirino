@@ -13,12 +13,14 @@ protocol MediaWorking: AnyObject, Sendable {
   func selectAudio(_ command: AudioSelectionCommand)
   func selectVideo(_ command: VideoSelectionCommand)
   func requestInformation()
+  func configureBroadcast(_ command: BroadcastCommand)
   func configureCaptionBudget(_ budget: CaptionBudget?)
 }
 
 extension MediaWorking {
   var information: InformationMailbox? { nil }
   func requestInformation() {}
+  func configureBroadcast(_ command: BroadcastCommand) {}
 }
 
 extension PlaybackFailure {
@@ -61,6 +63,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private var audioSelection: AudioSelectionCommand?
   private var videoSelection: VideoSelectionCommand?
   private var informationRequested = false
+  private var broadcastCommand: BroadcastCommand?
   init(limits: PlaybackLimits = PlaybackLimits()) {
     self.limits = limits
     events = WorkerEvents(limits: limits)
@@ -93,6 +96,16 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   func requestInformation() {
     let driver = lock.withLock {
       informationRequested = true
+      lock.broadcast()
+      return input
+    }
+    events.wake()
+    driver?.interrupt()
+  }
+
+  func configureBroadcast(_ command: BroadcastCommand) {
+    let driver = lock.withLock {
+      broadcastCommand = command
       lock.broadcast()
       return input
     }
@@ -160,12 +173,14 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     lock.lock()
     cancelled = true
     let driver = input
+    let broadcast = broadcastCommand
     let probe = pendingTiming?.opened.driver
     pendingTiming = nil
     let activeProbe = activeTiming
     let task = task
     lock.broadcast()
     lock.unlock()
+    if let broadcast { broadcast.control.retire(broadcast) }
     driver?.cancel()
     probe?.cancel()
     activeProbe?.cancel()
@@ -268,6 +283,22 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     seekTo: PlaybackTime?
   ) {
     do {
+      var handledBroadcast: UInt64 = 0
+      if let command = lock.withLock({ broadcastCommand }) {
+        let collector = command.control.native(for: command)
+        let request = command.request.valid ? command.request : .disabled
+        let status = request.withNative {
+          kirino_analysis_set_broadcast(opened.analysis.handle, collector?.handle, &$0)
+        }
+        command.control.publish(command, status: status)
+        handledBroadcast = command.token
+      }
+      defer {
+        _ = kirino_analysis_set_broadcast(opened.analysis.handle, nil, nil)
+        if let command = lock.withLock({ broadcastCommand }) {
+          command.control.retire(command)
+        }
+      }
       let native = try NativeInput(opened.driver)
       var source = native.source
       var config = KirinoAppleWorkerConfig()
@@ -411,6 +442,17 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       func processSelections() {
         while !isCancelled {
           lock.withLock { informationRequested = false }
+          if let command = lock.withLock({ broadcastCommand }),
+            command.token != handledBroadcast
+          {
+            let collector = command.control.native(for: command)
+            let request = command.request.valid ? command.request : .disabled
+            let status = request.withNative {
+              kirino_apple_worker_set_broadcast(worker, collector?.handle, &$0)
+            }
+            command.control.publish(command, status: status)
+            handledBroadcast = command.token
+          }
           publishInformation()
           let command = lock.withLock { audioSelection }
           if let command, command != handled {
@@ -456,6 +498,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           lock.lock()
           while !cancelled && !informationRequested && audioSelection == handled
             && videoSelection == handledVideo
+            && (broadcastCommand?.token ?? 0) == handledBroadcast
           { lock.wait() }
           lock.unlock()
           kirino_apple_worker_suspend_read_deadline(worker, false)

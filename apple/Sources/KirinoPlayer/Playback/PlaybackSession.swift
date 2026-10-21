@@ -33,6 +33,38 @@ public actor PlaybackSession {
     }
   }
   private let informationExecutor = InformationExecutor()
+  private let broadcastExecutor = BroadcastExecutor()
+  private let broadcastControl = BroadcastControl()
+  private var broadcastRequest = BroadcastRequest.disabled
+  public func setBroadcastRequest(_ request: BroadcastRequest) async {
+    guard request != broadcastRequest else { return }
+    broadcastRequest = request
+    if let run {
+      run.worker.configureBroadcast(broadcastControl.begin(request))
+    } else {
+      broadcastControl.disable()
+    }
+  }
+  public func broadcastSnapshot() async throws -> BroadcastSnapshot {
+    let token = generation
+    let value = try await broadcastExecutor.snapshot(broadcastControl)
+    guard token == generation else { throw BroadcastAccessError.stale }
+    return value
+  }
+  public func broadcastChanges(after cursor: BroadcastCursor) async throws -> BroadcastDelta {
+    let token = generation
+    let value = try await broadcastExecutor.changes(broadcastControl, after: cursor)
+    guard token == generation else { throw BroadcastAccessError.stale }
+    return value
+  }
+  public func module(_ key: BroadcastModuleKey, timeout: Duration = .seconds(5)) async throws
+    -> BroadcastModuleSnapshot
+  {
+    let token = generation
+    let value = try await broadcastExecutor.module(broadcastControl, key: key, timeout: timeout)
+    guard token == generation else { throw BroadcastAccessError.stale }
+    return value
+  }
   private nonisolated let informationNotifications = InformationUpdates()
   private var notifiedPresentation: PlaybackTime?
   private var informationPresentationRevision: UInt64 = 0
@@ -639,6 +671,7 @@ public actor PlaybackSession {
     generation &+= 1
     epoch &+= 1
     let previous = run
+    broadcastControl.disable()
     run = nil
     previous?.worker.cancel()
     consumer?.cancel()
@@ -823,6 +856,7 @@ public actor PlaybackSession {
   ) {
     let current = workerFactory()
     current.configureCaptionBudget(captionBudget)
+    current.configureBroadcast(broadcastControl.begin(broadcastRequest))
     current.events.admission.accept(
       generation: generation, epoch: nil, audio: audioRevision, video: videoRevision)
     run = Run(worker: current, generation: generation)

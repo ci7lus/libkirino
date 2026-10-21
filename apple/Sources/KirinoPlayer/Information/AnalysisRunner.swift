@@ -17,8 +17,22 @@ public struct AnalysisInformation: OptionSet, Sendable, Hashable {
   public static let duration = Self(rawValue: UInt32(KIRINO_INFO_DURATION))
   public static let applications = Self(rawValue: UInt32(KIRINO_INFO_APPLICATIONS))
   public static let rawSI = Self(rawValue: UInt32(KIRINO_INFO_RAW_SI))
+  public static let resources = Self(rawValue: UInt32(KIRINO_INFO_RESOURCES))
   public static let dataEvents = Self(rawValue: UInt32(KIRINO_INFO_DATA_EVENTS))
   static let media: Self = [.tracks, .codecHeaders, .duration]
+}
+public struct BroadcastModuleSelector: Sendable, Hashable {
+  public let serviceID, moduleID: UInt16
+  public let componentTag: UInt8
+  public init(serviceID: UInt16, componentTag: UInt8, moduleID: UInt16) {
+    self.serviceID = serviceID
+    self.componentTag = componentTag
+    self.moduleID = moduleID
+  }
+  var native: KirinoModuleSelector {
+    KirinoModuleSelector(
+      service_id: serviceID, module_id: moduleID, component_tag: componentTag)
+  }
 }
 public struct AnalysisRequest: Sendable {
   public let information: AnalysisInformation
@@ -26,6 +40,7 @@ public struct AnalysisRequest: Sendable {
   public let maxInputBytes, maxReads: UInt64
   public let maxRetainedBytes, maxSnapshots: Int
   public let rawPIDs: [UInt16]
+  public let modules: [BroadcastModuleSelector]
   public let maxRawSections, maxRawBytes: Int
   public let deadline: Duration
   public init(
@@ -33,7 +48,8 @@ public struct AnalysisRequest: Sendable {
     maxInputBytes: UInt64 = 64 * 1024 * 1024, maxReads: UInt64 = 65536,
     maxRetainedBytes: Int = 16 * 1024 * 1024, maxSnapshots: Int = 32,
     deadline: Duration = .seconds(5), rawPIDs: [UInt16] = [],
-    maxRawSections: Int = 64, maxRawBytes: Int = 256 * 1024
+    maxRawSections: Int = 64, maxRawBytes: Int = 256 * 1024,
+    modules: [BroadcastModuleSelector] = []
   ) {
     self.information = information
     self.serviceID = serviceID
@@ -43,6 +59,7 @@ public struct AnalysisRequest: Sendable {
     self.maxSnapshots = maxSnapshots
     self.deadline = deadline
     self.rawPIDs = rawPIDs
+    self.modules = modules
     self.maxRawSections = maxRawSections
     self.maxRawBytes = maxRawBytes
   }
@@ -188,6 +205,13 @@ public final class AnalysisResult: @unchecked Sendable {
       time: RecordingTimeInformation(state.recording_time), si: native, clock: nil)
     return await informationExecutor.services(publication)
   }
+  private let broadcastExecutor = BroadcastExecutor()
+  public func broadcastSnapshot() async throws -> BroadcastSnapshot {
+    try await broadcastExecutor.analysisSnapshot(self)
+  }
+  public func module(_ key: BroadcastModuleKey) async throws -> BroadcastModuleSnapshot {
+    try await broadcastExecutor.analysisModule(self, key: key)
+  }
   deinit { if let handle { kirino_analysis_result_release(handle) } }
 }
 public enum AnalysisRunner {
@@ -208,6 +232,9 @@ public enum AnalysisRunner {
   ) async throws -> AnalysisResult {
     guard !request.information.isEmpty,
       request.information.rawValue & ~UInt32(KIRINO_INFO_ALL) == 0,
+      !request.information.contains(.resources)
+        || (!request.modules.isEmpty && request.modules.count <= 256
+          && Set(request.modules).count == request.modules.count),
       request.rawPIDs.count <= 64, request.rawPIDs.allSatisfy({ $0 < 0x1fff }),
       request.maxRawSections > 0, request.maxRawSections <= 64, request.maxRawBytes > 0,
       request.maxRetainedBytes >= 0, request.maxSnapshots >= 0, request.deadline > .zero,
@@ -322,9 +349,13 @@ private final class AnalysisOperation: @unchecked Sendable {
           let status = request.rawPIDs.withUnsafeBufferPointer { pids in
             r.broadcast.raw_pids = pids.baseAddress
             r.broadcast.raw_pid_count = pids.count
-            return request.information.intersection(.media).isEmpty
-              ? kirino_analysis_run_create(&source, &r, &raw)
-              : kirino_media_analysis_run_create(&source, &r, &raw)
+            return request.modules.map(\.native).withUnsafeBufferPointer { modules in
+              r.modules = modules.baseAddress
+              r.module_count = modules.count
+              return request.information.intersection(.media).isEmpty
+                ? kirino_analysis_run_create(&source, &r, &raw)
+                : kirino_media_analysis_run_create(&source, &r, &raw)
+            }
           }
           guard status == KIRINO_OK, let run = raw else {
             throw AnalysisFailure.nativeStatus(Int32(status.rawValue))

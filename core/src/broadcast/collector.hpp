@@ -23,8 +23,15 @@ struct Ingress {
 struct Publication {
   KirinoBroadcastSummary summary{};
   std::shared_ptr<const CatalogContent> catalog;
+  uint64_t catalog_revision = 0;
   std::shared_ptr<RawJournal> raw;
   uint64_t loss_generation = 0;
+};
+
+struct ModuleChangeRecord {
+  KirinoBroadcastModuleChange module{};
+  uint64_t sequence = 0;
+  bool catalog = false;
 };
 } // namespace kirino::broadcast
 
@@ -47,6 +54,7 @@ struct KirinoBroadcast {
   void note_gap(uint32_t);
   std::list<std::weak_ptr<kirino::broadcast::WaitControl>> waiters;
   void invalidate_waiters(KirinoBroadcastAccessState);
+  void revalidate_waiters();
   KirinoBroadcastDiagnostics diagnostics{};
   std::shared_ptr<const kirino::broadcast::Publication> publication;
 
@@ -72,6 +80,9 @@ struct KirinoBroadcast {
     std::unique_ptr<kirino::broadcast::Carousel> state;
     std::map<uint16_t, std::shared_ptr<const kirino::broadcast::PublishedModule>> resources;
     ResourceCounts counts;
+    bool current = false;
+    std::map<uint16_t, kirino::broadcast::ModuleKey> announced;
+    std::unique_ptr<kirino::broadcast::BroadcastLease> announced_lease;
     uint32_t wire_fault_reasons = 0;
     std::unique_ptr<kirino::broadcast::BroadcastLease> lease;
   };
@@ -82,6 +93,15 @@ struct KirinoBroadcast {
   size_t carousel_modules = 0, published_resource_count = 0;
   uint64_t broadcast_content_revision = 0, broadcast_progress_revision = 0;
   uint64_t processed_catalog_revision = 0;
+  std::vector<kirino::broadcast::ModuleChangeRecord> changes;
+  std::unique_ptr<kirino::broadcast::BroadcastLease> changes_lease;
+  size_t change_head = 0;
+  uint64_t next_change = 1, change_loss = 0;
+  KirinoBroadcastModuleChange module_summary(const kirino::broadcast::ModuleKey &) const;
+  void record_change(const kirino::broadcast::ModuleKey &, bool deleted = false);
+  void record_catalog_change();
+  void append_change(kirino::broadcast::ModuleChangeRecord);
+  void announce_roster(CarouselEntry &, bool state_changed);
   void count_resources(CarouselEntry &, const kirino::broadcast::PublishedModule &, bool add);
   void prune_resources(CarouselEntry &, std::optional<uint16_t>);
   void build_module_resources(CarouselEntry &,
@@ -105,5 +125,16 @@ struct KirinoBroadcastSnapshot {
   std::atomic<size_t> references{1};
   KirinoBroadcastSnapshotView view{};
   std::shared_ptr<const kirino::broadcast::CatalogContent> content;
+  std::shared_ptr<kirino::broadcast::BroadcastBudget> budget;
+  std::unique_ptr<kirino::broadcast::BroadcastLease> lease;
+};
+
+struct KirinoBroadcastDelta {
+  std::atomic<size_t> references{1};
+  KirinoBroadcastDeltaView view{};
+  std::vector<KirinoBroadcastModuleChange> modules;
+  std::unique_ptr<KirinoBroadcastSnapshot, decltype(&kirino_broadcast_snapshot_release)> catalog{
+      nullptr, kirino_broadcast_snapshot_release};
+  std::shared_ptr<kirino::broadcast::BroadcastBudget> budget;
   std::unique_ptr<kirino::broadcast::BroadcastLease> lease;
 };

@@ -406,6 +406,37 @@ void KirinoAnalysis::update_broadcast_subscriptions() {
       desired.insert(0x24);
     if (mask & KIRINO_BROADCAST_RAW)
       desired.insert(broadcast->request.raw_pids.begin(), broadcast->request.raw_pids.end());
+    // The collector publishes asynchronously. Subscribe from the already
+    // accepted PMT before the next packet, including within one feed call.
+    if (mask & (KIRINO_BROADCAST_RESOURCES | KIRINO_BROADCAST_EVENTS)) {
+      for (const auto &[key, table] : tables) {
+        if (key.id != 2 || !pmt_pids.contains(key.pid) || table.invalid || table.conflict)
+          continue;
+        if (!broadcast->request.services.empty() &&
+            !std::binary_search(broadcast->request.services.begin(),
+                                broadcast->request.services.end(), key.extension))
+          continue;
+        for (const auto &[number, section] : table.published) {
+          (void)number;
+          const auto &pmt = std::get<ProgramMapSection>(section.data->parsed);
+          for (const auto &component : pmt.components) {
+            if (!component.component_id || !component.bxml_info ||
+                !component.bxml_info->carousel_info)
+              continue;
+            if (!broadcast->request.components.empty() &&
+                !std::binary_search(broadcast->request.components.begin(),
+                                    broadcast->request.components.end(), *component.component_id))
+              continue;
+            if (desired.size() >=
+                broadcast->limits.max_components + broadcast->limits.max_services + 65) {
+              broadcast->gap_locked(KIRINO_ACQUISITION_REASON_LIMIT);
+              break;
+            }
+            desired.insert(component.elementary_pid);
+          }
+        }
+      }
+    }
     if (mask && content) {
       desired.insert(content->pmt_pids.begin(), content->pmt_pids.end());
       for (auto &[id, service] : content->service_index) {

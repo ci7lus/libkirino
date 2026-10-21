@@ -121,6 +121,11 @@ public:
   OwnedModuleProgress progress(uint16_t module_id, size_t max_missing = 64) const;
   std::shared_ptr<const CompletedModule> completed(uint16_t module_id) const;
 
+  bool conflicted(uint16_t id) const {
+    auto found = modules_.find(id);
+    return found != modules_.end() && found->second.conflict;
+  }
+
   uint64_t content_revision() const { return content_revision_; }
 
   uint64_t progress_revision() const { return progress_revision_; }

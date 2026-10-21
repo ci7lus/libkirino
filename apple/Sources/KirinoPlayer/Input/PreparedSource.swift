@@ -5,7 +5,7 @@ import KirinoAppleBridge
 public struct PlaybackSourceID: Sendable, Hashable, Codable {
   public let value: UInt64
 }
-public struct AcquisitionIdentity: Sendable, Equatable, Codable {
+public struct AcquisitionIdentity: Sendable, Hashable, Codable {
   public let source: PlaybackSourceID
   public let acquisitionEpoch: UInt64
   init(source: PlaybackSourceID, acquisitionEpoch: UInt64) {

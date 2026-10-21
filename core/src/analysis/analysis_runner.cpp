@@ -11,6 +11,7 @@ template <class T, auto Release> using RunOwned = std::unique_ptr<T, decltype(Re
 struct KirinoAnalysisResult {
   std::atomic<size_t> refs{1};
   KirinoAnalysisResultView view{};
+  std::shared_ptr<kirino::broadcast::BroadcastBudget> broadcast_budget;
   RunOwned<KirinoSISnapshot, kirino_si_snapshot_release> si{nullptr, kirino_si_snapshot_release};
   RunOwned<KirinoClockSnapshot, kirino_clock_snapshot_release> clock{nullptr,
                                                                      kirino_clock_snapshot_release};
@@ -272,6 +273,7 @@ KirinoAnalysisRun::KirinoAnalysisRun(const KirinoSource &source, KirinoAnalysisR
     if (status != KIRINO_OK)
       throw kirino::api::Error{status};
     broadcast.reset(b);
+    terminal_envelope->broadcast_budget = b->budget;
     status = kirino_analysis_set_broadcast(a, b, &request.broadcast);
     if (status != KIRINO_OK)
       throw kirino::api::Error{status};
@@ -589,6 +591,7 @@ KirinoAnalysisResult *KirinoAnalysisRun::result() {
   }
   cache.reset();
   auto result = std::make_unique<KirinoAnalysisResult>();
+  result->broadcast_budget = broadcast ? broadcast->budget : nullptr;
   try {
     result->reservation = std::make_unique<Reservation>(
         analysis->budget,
@@ -761,4 +764,10 @@ extern "C" KirinoStatus kirino_analysis_result_reserve_copied_bytes(const Kirino
                                                                     size_t bytes,
                                                                     KirinoInformationBytes **out) {
   return reserve_copied_bytes(r ? r->reservation->budget : nullptr, bytes, out);
+}
+
+extern "C" KirinoStatus
+kirino_analysis_result_reserve_broadcast_copied_bytes(const KirinoAnalysisResult *r, size_t bytes,
+                                                      KirinoInformationBytes **out) {
+  return kirino::broadcast::reserve_copy(r ? r->broadcast_budget : nullptr, bytes, out);
 }

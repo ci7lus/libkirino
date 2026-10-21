@@ -133,6 +133,10 @@ void kirino_analysis_result_retain(KirinoAnalysisResult *);
 KirinoStatus kirino_analysis_result_reserve_copied_bytes(const KirinoAnalysisResult *, size_t,
                                                          KirinoInformationBytes **);
 void kirino_analysis_result_release(KirinoAnalysisResult *);
+/* Broadcast copies share the collector's copied-byte and retained-byte caps. */
+KirinoStatus kirino_analysis_result_reserve_broadcast_copied_bytes(const KirinoAnalysisResult *,
+                                                                   size_t,
+                                                                   KirinoInformationBytes **);
 #ifdef __cplusplus
 }
 #endif

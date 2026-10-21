@@ -176,12 +176,14 @@ typedef struct {
   KirinoBroadcastStamp stamp;
   uint32_t requested_mask, observed_mask;
   KirinoAcquisitionItem catalog;
+  uint64_t catalog_revision;
   const KirinoBroadcastServiceView *services;
   size_t service_count;
   const KirinoBroadcastBITView *bits;
   size_t bit_count;
 } KirinoBroadcastSnapshotView;
 typedef struct KirinoModuleBundle KirinoModuleBundle;
+typedef struct KirinoModuleMetadata KirinoModuleMetadata;
 typedef struct KirinoResource KirinoResource;
 typedef struct KirinoBroadcastWait KirinoBroadcastWait;
 
@@ -238,8 +240,25 @@ typedef struct {
   KirinoModuleKey key;
   const KirinoResourceView *resources;
   size_t resource_count;
+  uint64_t metadata_revision;
 } KirinoModuleBundleView;
 
+typedef struct {
+  KirinoBroadcastAccessState state;
+  uint32_t reasons;
+  KirinoModuleMetadata *metadata;
+} KirinoModuleMetadataResult;
+
+/* Metadata owners retain descriptors and their index, without pinning body
+   buffers. The view has the same complete membership as an acquired bundle. */
+KirinoStatus kirino_broadcast_module_metadata(KirinoBroadcast *, const KirinoModuleKey *,
+                                              KirinoModuleMetadataResult *);
+KirinoStatus kirino_module_bundle_metadata(const KirinoModuleBundle *, KirinoModuleMetadata **);
+void kirino_module_metadata_retain(KirinoModuleMetadata *);
+void kirino_module_metadata_release(KirinoModuleMetadata *);
+const KirinoModuleBundleView *kirino_module_metadata_view(const KirinoModuleMetadata *);
+KirinoStatus kirino_module_metadata_reserve_copied_bytes(const KirinoModuleMetadata *, size_t,
+                                                         KirinoInformationBytes **);
 /* Find the current DII identity, including a module whose blocks are pending.
  */
 KirinoStatus kirino_broadcast_module_key(KirinoBroadcast *, const KirinoModuleSelector *,
@@ -287,6 +306,8 @@ KirinoStatus kirino_broadcast_snapshot(KirinoBroadcast *, uint64_t known_content
 void kirino_broadcast_snapshot_retain(KirinoBroadcastSnapshot *);
 void kirino_broadcast_snapshot_release(KirinoBroadcastSnapshot *);
 const KirinoBroadcastSnapshotView *kirino_broadcast_snapshot_view(const KirinoBroadcastSnapshot *);
+KirinoStatus kirino_broadcast_snapshot_reserve_copied_bytes(const KirinoBroadcastSnapshot *, size_t,
+                                                            KirinoInformationBytes **);
 #ifdef __cplusplus
 }
 #endif

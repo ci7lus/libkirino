@@ -5,6 +5,22 @@
 using namespace kirino::broadcast;
 
 namespace kirino::broadcast {
+KirinoStatus reserve_copy(const std::shared_ptr<BroadcastBudget> &budget, size_t bytes,
+                          KirinoInformationBytes **out) {
+  if (!out)
+    return KIRINO_INVALID_DATA;
+  *out = nullptr;
+  if (!budget || bytes > SIZE_MAX - sizeof(KirinoInformationBytes) - 64)
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    auto value = std::make_unique<KirinoInformationBytes>();
+    value->broadcast_lease = budget->reserve(bytes + sizeof(KirinoInformationBytes) + 64, nullptr,
+                                             false, LeaseKind::copied_bytes);
+    *out = value.release();
+    return KIRINO_OK;
+  });
+}
+
 KirinoModuleKey public_key(const ModuleKey &k) {
   return {{{k.source}, k.epoch},
           {{k.source}, k.service},
@@ -54,38 +70,55 @@ KirinoBroadcastAccessState current_scope(KirinoBroadcast &b, const KirinoModuleK
   return KIRINO_BROADCAST_ACCESS_AVAILABLE;
 }
 
+std::shared_ptr<const ResourceProjection>
+make_projection(KirinoBroadcast &b, std::shared_ptr<const ModuleMetadata> metadata) {
+  if (auto shared = metadata->projection.lock())
+    return shared;
+  auto n = metadata->resources.size();
+  size_t params = 0;
+  for (const auto &r : metadata->resources)
+    params += r.content_type_parameters.size();
+  auto lease = b.budget->reserve(sizeof(ResourceProjection) + 128 + n * sizeof(KirinoResourceView) +
+                                 params * sizeof(KirinoResourceParameterView));
+  auto projection = std::make_shared<ResourceProjection>();
+  projection->budget = b.budget;
+  projection->metadata = std::move(metadata);
+  projection->views.reserve(n);
+  projection->parameters.reserve(params);
+  projection->view.key = public_key(projection->metadata->key);
+  projection->view.metadata_revision = projection->metadata->revision;
+  for (const auto &r : projection->metadata->resources) {
+    auto begin = projection->parameters.size();
+    for (const auto &[name, value] : r.content_type_parameters)
+      projection->parameters.push_back({text(name), text(value)});
+    projection->views.push_back(
+        {projection->view.key, r.ordinal, r.length, text(r.content_type), text(r.content_location),
+         text(r.locator),
+         r.content_type_parameters.empty() ? nullptr : projection->parameters.data() + begin,
+         r.content_type_parameters.size()});
+  }
+  projection->view.resources = projection->views.data();
+  projection->view.resource_count = n;
+  lease->commit_metadata(sizeof(ResourceProjection) + 128 + n * sizeof(KirinoResourceView) +
+                         params * sizeof(KirinoResourceParameterView));
+  projection->lease = std::move(lease);
+  projection->metadata->projection = projection;
+  return projection;
+}
+
 std::unique_ptr<KirinoModuleBundle> make_bundle(KirinoBroadcast &b,
                                                 std::shared_ptr<const ModuleContent> content) {
   auto n = content->metadata->resources.size();
-  size_t params = 0;
-  for (const auto &r : content->metadata->resources)
-    params += r.content_type_parameters.size();
-  auto lease = b.budget->reserve(sizeof(KirinoModuleBundle) + 128 +
-                                     n * (sizeof(KirinoResource) + sizeof(KirinoResourceView)) +
-                                     params * sizeof(KirinoResourceParameterView),
+  auto lease = b.budget->reserve(sizeof(KirinoModuleBundle) + 128 + n * sizeof(KirinoResource),
                                  nullptr, true);
   auto bundle = std::make_unique<KirinoModuleBundle>();
   bundle->lease = std::move(lease);
   bundle->budget = b.budget;
+  bundle->projection = make_projection(b, content->metadata);
   bundle->content = std::move(content);
   bundle->resources = std::make_unique<KirinoResource[]>(n);
-  bundle->views.reserve(n);
-  bundle->parameters.reserve(params);
-  bundle->view.key = public_key(bundle->content->metadata->key);
-  for (const auto &r : bundle->content->metadata->resources) {
-    auto begin = bundle->parameters.size();
-    for (const auto &[name, value] : r.content_type_parameters)
-      bundle->parameters.push_back({text(name), text(value)});
-    auto &slot = bundle->resources[r.ordinal];
-    slot = {bundle.get(), r.ordinal};
-    bundle->views.push_back(
-        {bundle->view.key, r.ordinal, r.length, text(r.content_type), text(r.content_location),
-         text(r.locator),
-         r.content_type_parameters.empty() ? nullptr : bundle->parameters.data() + begin,
-         r.content_type_parameters.size()});
-  }
-  bundle->view.resources = bundle->views.data();
-  bundle->view.resource_count = n;
+  for (size_t i = 0; i < n; ++i)
+    bundle->resources[i] = {bundle.get(), i};
   return bundle;
 }
 
@@ -172,6 +205,11 @@ KirinoStatus kirino_broadcast_acquire_module(KirinoBroadcast *b, const KirinoMod
       out->state = KIRINO_BROADCAST_ACCESS_STALE;
       return KIRINO_OK;
     }
+    if (entry.state->conflicted(key->module_id)) {
+      out->state = KIRINO_BROADCAST_ACCESS_STALE;
+      out->reason = KIRINO_ACQUISITION_REASON_CONFLICT;
+      return KIRINO_OK;
+    }
     try {
       auto transaction = b->budget->reserve(64, nullptr, false, LeaseKind::reservation);
       auto completion =
@@ -195,7 +233,11 @@ KirinoStatus kirino_broadcast_acquire_module(KirinoBroadcast *b, const KirinoMod
       if (retry)
         b->build_module_resources(entry, wire);
       auto result = entry.resources.at(key->module_id);
-      out->reason = uint32_t(result->outcome.reason);
+      out->reason = result->outcome.status == ResourceBuildStatus::malformed
+                        ? KIRINO_ACQUISITION_REASON_INVALID
+                    : result->outcome.status == ResourceBuildStatus::capacity_exceeded
+                        ? KIRINO_ACQUISITION_REASON_LIMIT
+                        : 0;
       std::unique_ptr<KirinoModuleBundle> bundle;
       bool admission_limited = false;
       try {
@@ -244,7 +286,7 @@ void kirino_module_bundle_release(KirinoModuleBundle *p) {
 }
 
 const KirinoModuleBundleView *kirino_module_bundle_view(const KirinoModuleBundle *p) {
-  return p ? &p->view : nullptr;
+  return p ? &p->projection->view : nullptr;
 }
 
 KirinoStatus kirino_module_bundle_resource(const KirinoModuleBundle *p, size_t ordinal,
@@ -252,7 +294,7 @@ KirinoStatus kirino_module_bundle_resource(const KirinoModuleBundle *p, size_t o
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
-  if (!p || ordinal >= p->view.resource_count)
+  if (!p || ordinal >= p->projection->view.resource_count)
     return KIRINO_INVALID_DATA;
   auto result = &p->resources[ordinal];
   kirino_module_bundle_retain(result->bundle);
@@ -271,7 +313,7 @@ void kirino_resource_release(KirinoResource *p) {
 }
 
 const KirinoResourceView *kirino_resource_view(const KirinoResource *p) {
-  return p ? &p->bundle->views[p->ordinal] : nullptr;
+  return p ? &p->bundle->projection->views[p->ordinal] : nullptr;
 }
 
 KirinoStatus kirino_resource_bytes(const KirinoResource *p, const uint8_t **out, size_t *count) {
@@ -289,19 +331,7 @@ KirinoStatus kirino_resource_bytes(const KirinoResource *p, const uint8_t **out,
 
 KirinoStatus kirino_module_bundle_reserve_copied_bytes(const KirinoModuleBundle *p, size_t count,
                                                        KirinoInformationBytes **out) {
-  if (!out)
-    return KIRINO_INVALID_DATA;
-  *out = nullptr;
-  if (!p || count > SIZE_MAX - sizeof(KirinoInformationBytes) - 64)
-    return KIRINO_INVALID_DATA;
-  return kirino::api::boundary([&] {
-    auto lease = p->budget->reserve(count + sizeof(KirinoInformationBytes) + 64, nullptr, false,
-                                    LeaseKind::copied_bytes);
-    auto value = std::make_unique<KirinoInformationBytes>();
-    value->broadcast_lease = std::move(lease);
-    *out = value.release();
-    return KIRINO_OK;
-  });
+  return reserve_copy(p ? p->budget : nullptr, count, out);
 }
 }
 
@@ -310,6 +340,22 @@ void KirinoBroadcast::invalidate_waiters(KirinoBroadcastAccessState state) {
     if (auto control = weak.lock())
       control->invalidate(state);
   waiters.clear();
+}
+
+void KirinoBroadcast::revalidate_waiters() {
+  std::erase_if(waiters, [&](const auto &weak) {
+    auto control = weak.lock();
+    if (!control)
+      return true;
+    const auto &key = control->key;
+    auto found = carousels.find({key.service, key.component, key.pid});
+    if (found == carousels.end() || found->second.state->module_key(key.module_id) != key ||
+        found->second.state->conflicted(key.module_id) ||
+        found->second.state->module_list().dii_state != BMLDIIState::accepted ||
+        !catalog->current_service(found->second.context.service_id))
+      control->invalidate(KIRINO_BROADCAST_ACCESS_STALE);
+    return control->invalidated.load() != KIRINO_BROADCAST_ACCESS_PENDING;
+  });
 }
 
 KirinoBroadcastWait::~KirinoBroadcastWait() {
@@ -341,6 +387,7 @@ KirinoStatus kirino_broadcast_wait_begin(KirinoBroadcast *b, const KirinoModuleK
     auto wait = std::make_unique<KirinoBroadcastWait>();
     wait->storage = std::move(storage);
     wait->control = std::make_shared<WaitControl>();
+    wait->control->key = internal_key(*key);
     wait->control->quota = std::move(quota);
     wait->key = *key;
     wait->deadline = start + uint64_t(timeout ? timeout : 5000) * 1000000;
@@ -418,4 +465,75 @@ void kirino_broadcast_wait_cancel(KirinoBroadcastWait *p) {
 }
 
 void kirino_broadcast_wait_release(KirinoBroadcastWait *p) { delete p; }
+}
+extern "C" {
+KirinoStatus kirino_broadcast_module_metadata(KirinoBroadcast *b, const KirinoModuleKey *key,
+                                              KirinoModuleMetadataResult *out) {
+  if (!out)
+    return KIRINO_INVALID_DATA;
+  *out = {KIRINO_BROADCAST_ACCESS_PENDING, 0, nullptr};
+  if (!b || !key)
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    std::lock_guard serial(b->process_mutex);
+    {
+      std::lock_guard control(b->ingress_mutex);
+      out->state = current_scope(*b, *key);
+      if (out->state != KIRINO_BROADCAST_ACCESS_AVAILABLE)
+        return KIRINO_OK;
+    }
+    auto summary = b->module_summary(internal_key(*key));
+    out->state = summary.state;
+    out->reasons = summary.reasons;
+    if (out->state != KIRINO_BROADCAST_ACCESS_AVAILABLE)
+      return KIRINO_OK;
+    auto &entry = b->carousels.at({key->service.value, key->component_tag, key->pid});
+    auto lease = b->budget->reserve(sizeof(KirinoModuleMetadata) + 64, nullptr, true);
+    auto value = std::make_unique<KirinoModuleMetadata>();
+    value->projection =
+        make_projection(*b, entry.resources.at(key->module_id)->outcome.content->metadata);
+    value->lease = std::move(lease);
+    std::lock_guard control(b->ingress_mutex);
+    out->state = current_scope(*b, *key);
+    if (out->state == KIRINO_BROADCAST_ACCESS_AVAILABLE)
+      out->metadata = value.release();
+    return KIRINO_OK;
+  });
+}
+
+void kirino_module_metadata_retain(KirinoModuleMetadata *p) {
+  if (p)
+    ++p->references;
+}
+
+void kirino_module_metadata_release(KirinoModuleMetadata *p) {
+  if (p && --p->references == 0)
+    delete p;
+}
+
+const KirinoModuleBundleView *kirino_module_metadata_view(const KirinoModuleMetadata *p) {
+  return p ? &p->projection->view : nullptr;
+}
+
+KirinoStatus kirino_module_metadata_reserve_copied_bytes(const KirinoModuleMetadata *p,
+                                                         size_t count,
+                                                         KirinoInformationBytes **out) {
+  return reserve_copy(p ? p->projection->budget : nullptr, count, out);
+}
+}
+
+extern "C" KirinoStatus kirino_module_bundle_metadata(const KirinoModuleBundle *p,
+                                                      KirinoModuleMetadata **out) {
+  if (!out)
+    return KIRINO_INVALID_DATA;
+  *out = nullptr;
+  if (!p)
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    auto value = std::make_unique<KirinoModuleMetadata>();
+    value->lease = p->budget->reserve(sizeof(KirinoModuleMetadata) + 64, nullptr, true);
+    value->projection = p->projection;
+    *out = value.release();
+    return KIRINO_OK;
+  });
 }

@@ -1663,3 +1663,9 @@ extern "C" KirinoStatus kirino_apple_worker_clock_publication(KirinoAppleWorker 
                                                               KirinoClockPublication **out) {
   return kirino_demux_clock_publication(w ? w->demux.get() : nullptr, out);
 }
+
+extern "C" KirinoStatus kirino_apple_worker_set_broadcast(KirinoAppleWorker *worker,
+                                                          KirinoBroadcast *collector,
+                                                          const KirinoBroadcastRequest *request) {
+  return kirino_demux_set_broadcast(worker ? worker->demux.get() : nullptr, collector, request);
+}

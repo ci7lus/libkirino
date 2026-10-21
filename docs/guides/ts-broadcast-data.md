@@ -57,6 +57,7 @@ PMTのデータコンポーネントはARIB STD-B24 Version 6.4-E1に対応す�
 `kirino_broadcast_wait_begin`は待機制御ハンドルを作り、`wait_poll`は入力I/Oを行いません。  
 入力とprocessを別途進めてください。期限ゼロは5000 ms、最大30000 msです。  
 終端のpollを繰り返して`AVAILABLE`を得るたび、bundleの所有参照を1つ解放する必要があります。  
+一覧だけ保持するならmodule metadataを使うと本文を固定せずに済みます。
 
 ## イベント、NPT、生セクション
 

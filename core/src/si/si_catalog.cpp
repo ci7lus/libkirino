@@ -352,6 +352,8 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   t.identities = std::move(proofs);
   t.pending.clear();
   t.published_version = version;
+  if (id == 2)
+    broadcast_subscription_generation = UINT64_MAX;
   unsigned kind = id == 0 ? 0 : id == 2 ? 1 : (id == 0x42 || id == 0x46) ? 2 : 3;
   limited_kinds &= ~(1u << kind);
   stale_kinds &= ~(1u << kind);

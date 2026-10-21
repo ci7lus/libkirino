@@ -2,6 +2,7 @@
 #include "broadcast/collector.hpp"
 #include "broadcast/limits.hpp"
 #include "broadcast/raw_journal.hpp"
+#include "broadcast/resource_access.hpp"
 #include <algorithm>
 using namespace kirino::broadcast;
 
@@ -43,6 +44,8 @@ KirinoStatus kirino_analysis_set_broadcast(KirinoAnalysis *a, KirinoBroadcast *b
                                            const KirinoBroadcastRequest *r) {
   if (!a || (b && !r))
     return KIRINO_INVALID_DATA;
+  if (!b && !a->broadcast)
+    return KIRINO_OK;
   bool claimed = false;
   return kirino::api::boundary(
       [&] {
@@ -154,10 +157,12 @@ KirinoStatus kirino_broadcast_snapshot(KirinoBroadcast *b, uint64_t,
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
     auto s = std::make_unique<KirinoBroadcastSnapshot>();
+    s->budget = b->budget;
     s->lease = b->budget->reserve(sizeof(KirinoBroadcastSnapshot), nullptr, true);
     std::lock_guard lock(b->ingress_mutex);
     auto root = b->load_publication();
     s->content = root->catalog;
+    s->view.catalog_revision = root->catalog_revision;
     s->view.stamp = root->summary.stamp;
     s->view.requested_mask = root->summary.requested_mask;
     s->view.observed_mask = root->summary.observed_mask;
@@ -272,4 +277,147 @@ void kirino_raw_page_release(KirinoRawPage *p) {
 const KirinoRawPageView *kirino_raw_page_view(const KirinoRawPage *p) {
   return p ? &p->view : nullptr;
 }
+}
+extern "C" {
+KirinoStatus kirino_broadcast_changes(KirinoBroadcast *b, const KirinoBroadcastCursor *cursor,
+                                      KirinoBroadcastDelta **out) {
+  if (!out)
+    return KIRINO_INVALID_DATA;
+  *out = nullptr;
+  if (!b || (cursor &&
+             (cursor->journal != KIRINO_BROADCAST_CHANGE_JOURNAL || cursor->filter_identity != 0)))
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    std::lock_guard serial(b->process_mutex);
+    auto delta = std::make_unique<KirinoBroadcastDelta>();
+    delta->budget = b->budget;
+    bool current;
+    {
+      std::lock_guard control(b->ingress_mutex);
+      auto root = b->load_publication();
+      delta->view.summary = root->summary;
+      current =
+          b->processed_generation == b->generation && root->loss_generation == b->loss_generation;
+      delta->view.next_cursor = {
+          b->observation, b->generation, KIRINO_BROADCAST_CHANGE_JOURNAL, b->next_change, 0,
+          b->change_loss, false};
+      if (!b->request.mask)
+        delta->view.gap.reasons |= KIRINO_BROADCAST_GAP_DISABLED;
+      if (!current && b->request.mask)
+        delta->view.gap.reasons |= KIRINO_BROADCAST_GAP_TRANSPORT;
+    }
+    auto &view = delta->view;
+    auto query_status = kirino_broadcast_query(b, &view.summary);
+    if (query_status != KIRINO_OK)
+      return query_status;
+    auto first = b->changes.empty() ? b->next_change : b->changes[b->change_head].sequence;
+    view.gap.first_available_sequence = first;
+    view.gap.last_available_sequence = b->next_change - 1;
+    if (cursor) {
+      const auto &scope = view.next_cursor;
+      if (cursor->observation.source.value != scope.observation.source.value ||
+          cursor->observation.acquisition_epoch != scope.observation.acquisition_epoch)
+        view.gap.reasons |= KIRINO_BROADCAST_GAP_SOURCE_CHANGED;
+      if (cursor->request_revision != scope.request_revision)
+        view.gap.reasons |= KIRINO_BROADCAST_GAP_REQUEST_CHANGED;
+      if (cursor->loss_revision != scope.loss_revision || cursor->resynchronizing)
+        view.gap.reasons |= KIRINO_BROADCAST_GAP_OVERFLOW;
+      if (!view.gap.reasons && (cursor->next_sequence > b->next_change || !cursor->next_sequence))
+        return KIRINO_INVALID_DATA;
+      if (cursor->next_sequence < first) {
+        view.gap.reasons |= KIRINO_BROADCAST_GAP_EVICTED;
+        view.gap.has_lost_range = true;
+        view.gap.first_lost_sequence = cursor->next_sequence;
+        view.gap.last_lost_sequence = first - 1;
+      }
+    }
+    view.resync_required = view.gap.reasons != 0;
+    view.next_cursor.resynchronizing = view.resync_required;
+    size_t capacity =
+        view.resync_required ? 0
+        : cursor ? std::min<uint64_t>(b->changes.size(), b->next_change - cursor->next_sequence)
+                 : (current ? b->carousel_modules : 0);
+    delta->lease = b->budget->reserve(sizeof(KirinoBroadcastDelta) +
+                                          capacity * sizeof(KirinoBroadcastModuleChange) + 64,
+                                      nullptr, true);
+    delta->modules.reserve(capacity);
+    if (!view.resync_required) {
+      if (!cursor) {
+        view.catalog_changed = true;
+        for (const auto &[scope, entry] : b->carousels) {
+          (void)scope;
+          for (const auto &info : entry.state->module_list().modules)
+            if (auto key = entry.state->module_key(info.module_id))
+              delta->modules.push_back(b->module_summary(*key));
+        }
+      } else {
+        for (size_t i = 0; i < b->changes.size(); ++i) {
+          const auto &record = b->changes[(b->change_head + i) % b->changes.size()];
+          if (record.sequence < cursor->next_sequence)
+            continue;
+          if (record.catalog)
+            view.catalog_changed = true;
+          else
+            delta->modules.push_back(record.module);
+        }
+      }
+      if (view.catalog_changed) {
+        KirinoBroadcastSnapshot *catalog = nullptr;
+        auto status = kirino_broadcast_snapshot(b, 0, &catalog);
+        if (status != KIRINO_OK)
+          return status;
+        delta->catalog.reset(catalog);
+        view.catalog = kirino_broadcast_snapshot_view(catalog);
+      }
+    }
+    {
+      std::lock_guard control(b->ingress_mutex);
+      if (b->generation != view.next_cursor.request_revision ||
+          b->load_publication()->loss_generation != b->loss_generation) {
+        delta->modules.clear();
+        view.catalog = nullptr;
+        delta->catalog.reset();
+        view.resync_required = view.next_cursor.resynchronizing = true;
+        view.gap.reasons |= b->generation != view.next_cursor.request_revision
+                                ? KIRINO_BROADCAST_GAP_REQUEST_CHANGED
+                                : KIRINO_BROADCAST_GAP_TRANSPORT;
+      }
+    }
+    view.modules = delta->modules.data();
+    view.module_count = delta->modules.size();
+    *out = delta.release();
+    return KIRINO_OK;
+  });
+}
+
+void kirino_broadcast_delta_retain(KirinoBroadcastDelta *p) {
+  if (p)
+    ++p->references;
+}
+
+void kirino_broadcast_delta_release(KirinoBroadcastDelta *p) {
+  if (p && --p->references == 0)
+    delete p;
+}
+
+const KirinoBroadcastDeltaView *kirino_broadcast_delta_view(const KirinoBroadcastDelta *p) {
+  return p ? &p->view : nullptr;
+}
+
+KirinoStatus kirino_broadcast_delta_reserve_copied_bytes(const KirinoBroadcastDelta *p,
+                                                         size_t bytes,
+                                                         KirinoInformationBytes **out) {
+  return reserve_copy(p ? p->budget : nullptr, bytes, out);
+}
+}
+
+extern "C" KirinoStatus
+kirino_broadcast_snapshot_reserve_copied_bytes(const KirinoBroadcastSnapshot *p, size_t bytes,
+                                               KirinoInformationBytes **out) {
+  return reserve_copy(p ? p->budget : nullptr, bytes, out);
+}
+
+extern "C" const KirinoBroadcastSnapshot *
+kirino_broadcast_delta_catalog(const KirinoBroadcastDelta *p) {
+  return p ? p->catalog.get() : nullptr;
 }

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <future>
 #include <iostream>
+#include <kirino/broadcast_events.h>
 #include <thread>
 using namespace broadcast_test;
 
@@ -185,11 +186,17 @@ static void wait_limits_cancel_deadline_and_disable() {
   input.roster(2);
   CHECK_EQ(kirino_broadcast_wait_poll(waits[1], &result), KIRINO_OK);
   CHECK_EQ(result.state, KIRINO_BROADCAST_ACCESS_STALE);
+  auto current = input.key();
+  KirinoBroadcastWait *disabled = nullptr;
+  CHECK_EQ(kirino_broadcast_wait_begin(input.b.get(), &current, 0, &disabled), KIRINO_OK);
   attach(input.a.get(), input.b.get(), 0);
   for (size_t i = 2; i < waits.size(); ++i) {
     CHECK_EQ(kirino_broadcast_wait_poll(waits[i], &result), KIRINO_OK);
-    CHECK_EQ(result.state, KIRINO_BROADCAST_ACCESS_DISABLED);
+    CHECK_EQ(result.state, KIRINO_BROADCAST_ACCESS_STALE);
   }
+  CHECK_EQ(kirino_broadcast_wait_poll(disabled, &result), KIRINO_OK);
+  CHECK_EQ(result.state, KIRINO_BROADCAST_ACCESS_DISABLED);
+  kirino_broadcast_wait_release(disabled);
   for (auto wait : waits)
     kirino_broadcast_wait_release(wait);
   CHECK_EQ(query(input.b.get()).outstanding_handles, before.outstanding_handles);
@@ -336,7 +343,170 @@ static void update_acquisition_stress() {
   writer.get();
 }
 
+static void roster_change_recovers_wait_quota_before_poll() {
+  KirinoBroadcastLimits limits{};
+  limits.max_waiters = 1;
+  AccessInput input(&limits);
+  input.roster();
+  auto old_key = input.key();
+  KirinoBroadcastWait *old = nullptr;
+  CHECK_EQ(kirino_broadcast_wait_begin(input.b.get(), &old_key, 0, &old), KIRINO_OK);
+  input.roster(2);
+  auto key = input.key();
+  KirinoBroadcastWait *next = nullptr;
+  CHECK_EQ(kirino_broadcast_wait_begin(input.b.get(), &key, 0, &next), KIRINO_OK);
+  KirinoModuleResult result{};
+  CHECK_EQ(kirino_broadcast_wait_poll(old, &result), KIRINO_OK);
+  CHECK_EQ(result.state, KIRINO_BROADCAST_ACCESS_STALE);
+  kirino_broadcast_wait_release(old);
+  kirino_broadcast_wait_release(next);
+}
+
+static void conflict_invalidates_pending_access() {
+  AccessInput input;
+  input.roster();
+  input.body();
+  auto key = input.key();
+  KirinoBroadcastWait *wait = nullptr;
+  CHECK_EQ(kirino_broadcast_wait_begin(input.b.get(), &key, 0, &wait), KIRINO_OK);
+  input.payload[0] = std::byte{'t'};
+  input.body();
+  KirinoModuleResult result{};
+  CHECK_EQ(kirino_broadcast_wait_poll(wait, &result), KIRINO_OK);
+  CHECK_EQ(result.state, KIRINO_BROADCAST_ACCESS_STALE);
+  kirino_broadcast_wait_release(wait);
+}
+
+static void partial_pmt_notifies_module_invalidation() {
+  AccessInput input;
+  input.roster();
+  input.body();
+  KirinoBroadcastDelta *delta = nullptr;
+  CHECK_EQ(kirino_broadcast_changes(input.b.get(), nullptr, &delta), KIRINO_OK);
+  auto cursor = kirino_broadcast_delta_view(delta)->next_cursor;
+  kirino_broadcast_delta_release(delta);
+  Input changed;
+  changed.cc[0x100] = 1;
+  changed.add(0x100, data_pmt(1, 0, 1));
+  feed(input.a.get(), changed, input.offset);
+  process(input.b.get());
+  CHECK_EQ(kirino_broadcast_changes(input.b.get(), &cursor, &delta), KIRINO_OK);
+  auto view = kirino_broadcast_delta_view(delta);
+  CHECK_EQ(view->module_count, 1);
+  CHECK_EQ(view->modules[0].state, KIRINO_BROADCAST_ACCESS_STALE);
+  kirino_broadcast_delta_release(delta);
+}
+
+static void change_history_requires_explicit_resynchronization() {
+  KirinoBroadcastLimits limits{};
+  limits.max_changes = 2;
+  AccessInput input(&limits);
+  KirinoBroadcastDelta *delta = nullptr;
+  CHECK_EQ(kirino_broadcast_changes(input.b.get(), nullptr, &delta), KIRINO_OK);
+  auto cursor = kirino_broadcast_delta_view(delta)->next_cursor;
+  kirino_broadcast_delta_release(delta);
+  for (uint8_t version = 1; version < 5; ++version) {
+    input.roster(version);
+    input.body(version);
+  }
+  CHECK_EQ(kirino_broadcast_changes(input.b.get(), &cursor, &delta), KIRINO_OK);
+  auto view = kirino_broadcast_delta_view(delta);
+  CHECK(view->resync_required);
+  CHECK(view->gap.has_lost_range);
+  cursor = view->next_cursor;
+  kirino_broadcast_delta_release(delta);
+  CHECK_EQ(kirino_broadcast_changes(input.b.get(), &cursor, &delta), KIRINO_OK);
+  CHECK(kirino_broadcast_delta_view(delta)->resync_required);
+  kirino_broadcast_delta_release(delta);
+  CHECK_EQ(kirino_broadcast_changes(input.b.get(), nullptr, &delta), KIRINO_OK);
+  view = kirino_broadcast_delta_view(delta);
+  CHECK(!view->resync_required);
+  CHECK_EQ(view->module_count, 1);
+  cursor = view->next_cursor;
+  kirino_broadcast_delta_release(delta);
+  CHECK_EQ(kirino_broadcast_changes(input.b.get(), &cursor, &delta), KIRINO_OK);
+  CHECK(!kirino_broadcast_delta_view(delta)->resync_required);
+  CHECK_EQ(kirino_broadcast_delta_view(delta)->module_count, 0);
+  kirino_broadcast_delta_release(delta);
+}
+
+static void pending_loss_is_visible_in_delta() {
+  AccessInput input;
+  input.roster();
+  input.body();
+  input.b->note_gap(KIRINO_ACQUISITION_REASON_LIMIT);
+  KirinoBroadcastDelta *delta = nullptr;
+  CHECK_EQ(kirino_broadcast_changes(input.b.get(), nullptr, &delta), KIRINO_OK);
+  auto view = kirino_broadcast_delta_view(delta);
+  CHECK(view->resync_required);
+  CHECK_EQ(view->summary.resources.state, KIRINO_ACQUISITION_STALE);
+  CHECK(!(view->gap.reasons & KIRINO_BROADCAST_GAP_REQUEST_CHANGED));
+  kirino_broadcast_delta_release(delta);
+}
+
+static void rejected_journal_metadata_does_not_retain_uncharged_storage() {
+  KirinoBroadcastLimits limits{};
+  limits.max_metadata_bytes = 1;
+  auto b = collector(&limits);
+  b->record_catalog_change();
+  CHECK(b->change_loss != 0);
+  CHECK(b->changes.capacity() * sizeof(kirino::broadcast::ModuleChangeRecord) <=
+        b->budget->retained_bytes());
+}
+
 int main() {
+  rejected_journal_metadata_does_not_retain_uncharged_storage();
+  pending_loss_is_visible_in_delta();
+  partial_pmt_notifies_module_invalidation();
+  change_history_requires_explicit_resynchronization();
+  conflict_invalidates_pending_access();
+  {
+    AccessInput input;
+    input.roster();
+    input.body();
+    auto key = input.key();
+    KirinoModuleMetadataResult result{};
+    CHECK_EQ(kirino_broadcast_module_metadata(input.b.get(), &key, &result), KIRINO_OK);
+    CHECK_EQ(result.state, KIRINO_BROADCAST_ACCESS_AVAILABLE);
+    CHECK(result.metadata);
+    auto metadata = result.metadata;
+    auto bundle = acquire(input.b.get(), key);
+    CHECK_EQ(kirino_module_metadata_view(metadata), kirino_module_bundle_view(bundle.get()));
+    auto wire = input.b->carousels.begin()->second.resources.at(7)->module;
+    std::weak_ptr<const kirino::broadcast::CompletedModule> weak = wire;
+    wire.reset();
+    bundle.reset();
+    input.a.reset();
+    input.b.reset();
+    CHECK(weak.expired());
+    CHECK_EQ(kirino_module_metadata_view(metadata)->resource_count, 1);
+    CHECK_EQ(kirino_module_metadata_view(metadata)->resources[0].byte_count, 3);
+    kirino_module_metadata_release(metadata);
+  }
+  {
+    AccessInput input;
+    input.roster();
+    KirinoBroadcastDelta *delta = nullptr;
+    CHECK_EQ(kirino_broadcast_changes(input.b.get(), nullptr, &delta), KIRINO_OK);
+    CHECK(delta);
+    auto view = kirino_broadcast_delta_view(delta);
+    CHECK_EQ(view->module_count, 1);
+    CHECK_EQ(view->modules[0].state, KIRINO_BROADCAST_ACCESS_PENDING);
+    auto cursor = view->next_cursor;
+    kirino_broadcast_delta_release(delta);
+    input.body();
+    CHECK_EQ(kirino_broadcast_changes(input.b.get(), &cursor, &delta), KIRINO_OK);
+    view = kirino_broadcast_delta_view(delta);
+    CHECK(!view->resync_required);
+    CHECK_EQ(view->module_count, 1);
+    CHECK_EQ(view->modules[0].state, KIRINO_BROADCAST_ACCESS_AVAILABLE);
+    cursor = view->next_cursor;
+    kirino_broadcast_delta_release(delta);
+    CHECK_EQ(kirino_broadcast_changes(input.b.get(), &cursor, &delta), KIRINO_OK);
+    CHECK_EQ(kirino_broadcast_delta_view(delta)->module_count, 0);
+    kirino_broadcast_delta_release(delta);
+  }
+  roster_change_recovers_wait_quota_before_poll();
   disable_recovers_wait_quota_before_poll();
   wire_completion_retries_without_new_ddb();
   capacity_retry_publishes_without_ingress();

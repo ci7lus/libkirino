@@ -3,5 +3,6 @@
 #define KIRINO_INFORMATION_H
 #include "kirino/analysis.h"
 #include "kirino/analysis_runner.h"
+#include "kirino/broadcast_events.h"
 #include "kirino/timing.h"
 #endif

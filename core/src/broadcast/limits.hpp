@@ -39,9 +39,9 @@ inline KirinoBroadcastLimits normalize_limits(KirinoBroadcastLimits l) {
   DEFAULT(max_subscriber_events, 256);
   DEFAULT(max_subscriber_bytes, 256 * 1024);
 #undef DEFAULT
-  if (l.max_services > 16 || l.max_components > 64 || l.max_ingress_sections > 65536 ||
-      l.max_modules > 65536 || l.max_blocks_per_module > 65536 || l.max_raw_page_sections > 65536 ||
-      l.max_services > SIZE_MAX / 1024 ||
+  if (l.max_changes > 65536 || l.max_services > 16 || l.max_components > 64 ||
+      l.max_ingress_sections > 65536 || l.max_modules > 65536 || l.max_blocks_per_module > 65536 ||
+      l.max_raw_page_sections > 65536 || l.max_services > SIZE_MAX / 1024 ||
       l.max_components > SIZE_MAX / (sizeof(KirinoBroadcastComponentView) + 256))
     throw kirino::api::Error{KIRINO_LIMIT};
   return l;

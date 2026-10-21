@@ -2,6 +2,7 @@
 #ifndef KIRINO_DEMUX_H
 #define KIRINO_DEMUX_H
 #include "kirino/analysis.h"
+#include "kirino/broadcast.h"
 #include "kirino/catalog.h"
 #include "kirino/source.h"
 #include "kirino/timing.h"
@@ -63,6 +64,8 @@ KirinoStatus kirino_demux_media_catalog(KirinoDemux *, KirinoMediaCatalog **);
 KirinoDemuxInputSupport kirino_demux_input_support(const KirinoInputInfo *);
 void kirino_demux_input_info(const KirinoDemux *, KirinoInputInfo *);
 KirinoStatus kirino_demux_query_analysis(const KirinoDemux *, KirinoAcquisitionSummary *);
+KirinoStatus kirino_demux_set_broadcast(KirinoDemux *, KirinoBroadcast *,
+                                        const KirinoBroadcastRequest *);
 KirinoStatus kirino_demux_analysis_snapshot(KirinoDemux *, uint32_t flags, KirinoSISnapshot **);
 /* Compare selected-service track membership, kind, codec, time base and epoch
  * with an owned snapshot, without allocating. Codec payload/format changes are

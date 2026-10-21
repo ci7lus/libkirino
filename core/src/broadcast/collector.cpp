@@ -2,6 +2,7 @@
 #include "collector.hpp"
 #include "api/monotonic_id.hpp"
 #include "event_journal.hpp"
+#include "resource_access.hpp"
 #include <algorithm>
 using namespace kirino::broadcast;
 
@@ -32,6 +33,109 @@ auto component_scope(const ComponentContext &c) {
                     c.carousel_id};
 }
 } // namespace
+
+KirinoBroadcastModuleChange KirinoBroadcast::module_summary(const ModuleKey &key) const {
+  KirinoBroadcastModuleChange result{};
+  result.key = public_key(key);
+  result.state = KIRINO_BROADCAST_ACCESS_STALE;
+  auto found = carousels.find({key.service, key.component, key.pid});
+  if (found == carousels.end() || found->second.state->module_key(key.module_id) != key) {
+    result.deleted = true;
+    return result;
+  }
+  const auto &entry = found->second;
+  if (entry.state->module_list().dii_state != BMLDIIState::accepted ||
+      !catalog->current_service(entry.context.service_id))
+    return result;
+  if (entry.state->conflicted(key.module_id)) {
+    result.reasons = KIRINO_ACQUISITION_REASON_CONFLICT;
+    return result;
+  }
+  result.state = KIRINO_BROADCAST_ACCESS_PENDING;
+  auto record = entry.resources.find(key.module_id);
+  if (record == entry.resources.end())
+    return result;
+  const auto &outcome = record->second->outcome;
+  if (outcome.content) {
+    result.state = KIRINO_BROADCAST_ACCESS_AVAILABLE;
+    result.metadata_revision = outcome.content->metadata->revision;
+    result.resource_count = outcome.content->metadata->resources.size();
+  } else if (outcome.status == ResourceBuildStatus::capacity_exceeded) {
+    result.state = KIRINO_BROADCAST_ACCESS_LIMITED;
+    result.reasons = KIRINO_ACQUISITION_REASON_LIMIT;
+  } else {
+    result.state = KIRINO_BROADCAST_ACCESS_UNSUPPORTED;
+    if (outcome.status == ResourceBuildStatus::malformed)
+      result.reasons = KIRINO_ACQUISITION_REASON_INVALID;
+  }
+  return result;
+}
+
+void KirinoBroadcast::append_change(ModuleChangeRecord record) {
+  try {
+    if (next_change == UINT64_MAX)
+      throw kirino::api::Error{KIRINO_LIMIT};
+    if (!changes_lease) {
+      auto lease = budget->reserve(limits.max_changes * sizeof(ModuleChangeRecord) + 64);
+      lease->commit_metadata(limits.max_changes * sizeof(ModuleChangeRecord) + 64);
+      changes.reserve(limits.max_changes);
+      changes_lease = std::move(lease);
+    }
+    record.sequence = next_change++;
+    if (changes.size() < limits.max_changes)
+      changes.push_back(record);
+    else {
+      changes[change_head] = record;
+      change_head = (change_head + 1) % changes.size();
+    }
+  } catch (const kirino::api::Error &error) {
+    if (error.status != KIRINO_LIMIT)
+      throw;
+    ++change_loss;
+  }
+}
+
+void KirinoBroadcast::record_change(const ModuleKey &key, bool deleted) {
+  auto value = module_summary(key);
+  if (deleted) {
+    value.deleted = true;
+    value.state = KIRINO_BROADCAST_ACCESS_STALE;
+    value.metadata_revision = 0;
+    value.resource_count = 0;
+  }
+  append_change({value});
+}
+
+void KirinoBroadcast::record_catalog_change() { append_change({{}, 0, true}); }
+
+void KirinoBroadcast::announce_roster(CarouselEntry &entry, bool state_changed) {
+  try {
+    const auto &roster = entry.state->module_list();
+    auto lease = budget->reserve(roster.modules.size() * (sizeof(ModuleKey) + 96) + 64);
+    std::map<uint16_t, ModuleKey> next;
+    for (const auto &info : roster.modules)
+      if (auto key = entry.state->module_key(info.module_id))
+        next.emplace(info.module_id, *key);
+    for (const auto &[id, key] : entry.announced) {
+      auto found = next.find(id);
+      if (found == next.end() || found->second != key)
+        record_change(key, true);
+    }
+    for (const auto &[id, key] : next) {
+      auto old = entry.announced.find(id);
+      if (old == entry.announced.end() || old->second != key || state_changed ||
+          roster.dii_state != BMLDIIState::accepted)
+        record_change(key);
+    }
+    lease->commit_metadata(roster.modules.size() * (sizeof(ModuleKey) + 96) + 64);
+    entry.announced = std::move(next);
+    entry.announced_lease = std::move(lease);
+  } catch (const kirino::api::Error &error) {
+    if (error.status != KIRINO_LIMIT)
+      throw;
+    ++change_loss;
+  }
+}
 
 void KirinoBroadcast::count_resources(CarouselEntry &entry, const PublishedModule &module,
                                       bool add) {
@@ -99,6 +203,7 @@ void KirinoBroadcast::build_module_resources(CarouselEntry &entry,
   count_resources(entry, *item->second, true);
   if (result->outcome.content)
     ++broadcast_content_revision;
+  record_change(result->module->key);
 }
 
 KirinoAcquisitionItem KirinoBroadcast::resource_state() const {
@@ -167,6 +272,10 @@ void KirinoBroadcast::refresh_carousels(KirinoObservationID id, uint64_t revisio
     auto next = desired.find(it->first);
     if (next == desired.end() ||
         component_scope(next->second) != component_scope(it->second.context)) {
+      for (const auto &[id, key] : it->second.announced) {
+        (void)id;
+        record_change(key, true);
+      }
       carousel_modules -= it->second.state->module_list().modules.size();
       published_resource_count -= it->second.counts.resources;
       it = carousels.erase(it);
@@ -240,8 +349,15 @@ bool KirinoBroadcast::process_carousel(Ingress &item, KirinoBroadcastStamp stamp
       entry->wire_fault_reasons |= KIRINO_ACQUISITION_REASON_INVALID;
     if (change.content_changed)
       prune_resources(*entry, table == 0x3b ? std::nullopt : std::optional(change.module_id));
+    if (table == 0x3b && (change.content_changed || change.state_changed))
+      announce_roster(*entry, change.state_changed);
     if (change.completed)
       build_module_resources(*entry, change.completed);
+    else if (table == 0x3c &&
+             (change.content_changed ||
+              (change.status == CarouselStatus::conflict && change.progress_changed)))
+      if (auto key = state.module_key(change.module_id))
+        record_change(*key);
     state_changed |= change.state_changed;
     if (change.status == CarouselStatus::accepted || change.status == CarouselStatus::incomplete ||
         change.status == CarouselStatus::complete || change.status == CarouselStatus::duplicate)
@@ -457,6 +573,10 @@ void KirinoBroadcast::process(size_t max_sections) {
     raw.reset();
     events.reset();
     carousels.clear();
+    changes.clear();
+    change_head = 0;
+    next_change = 1;
+    change_loss = 0;
     carousel_routes.clear();
     carousel_catalog.reset();
     carousel_modules = published_resource_count = 0;
@@ -471,6 +591,7 @@ void KirinoBroadcast::process(size_t max_sections) {
     processed_generation = token;
   }
   if (gap) {
+    ++change_loss;
     if (events)
       events->gap(KIRINO_BROADCAST_GAP_TRANSPORT);
     bool withdrawn = false;
@@ -478,6 +599,8 @@ void KirinoBroadcast::process(size_t max_sections) {
       withdrawn |= entry.state->module_list().has_dii;
       (void)key;
       entry.state->gap();
+      entry.announced.clear();
+      entry.announced_lease.reset();
       entry.resources.clear();
       entry.counts = {};
       entry.wire_fault_reasons = reasons | KIRINO_ACQUISITION_REASON_INCOMPLETE;
@@ -531,11 +654,26 @@ void KirinoBroadcast::process(size_t max_sections) {
   if (processed_catalog_revision != catalog->revision) {
     ++broadcast_content_revision;
     processed_catalog_revision = catalog->revision;
+    record_catalog_change();
   }
   bool carousel_state_changed = false;
   if (current.mask & (KIRINO_BROADCAST_RESOURCES | KIRINO_BROADCAST_EVENTS)) {
     try {
       refresh_carousels(id, token);
+      if (catalog_state_revision != catalog->state_revision) {
+        record_catalog_change();
+        for (auto &[scope, entry] : carousels) {
+          (void)scope;
+          bool current = catalog->current_service(entry.context.service_id);
+          if (entry.current == current)
+            continue;
+          entry.current = current;
+          for (const auto &[module, key] : entry.announced) {
+            (void)module;
+            record_change(key);
+          }
+        }
+      }
       for (auto &item : work) {
         auto stamp = KirinoBroadcastStamp{id, broadcast_content_revision, state_serial, token};
         if (current.mask & KIRINO_BROADCAST_RESOURCES)
@@ -568,6 +706,7 @@ void KirinoBroadcast::process(size_t max_sections) {
   }
   auto root = std::make_shared<Publication>();
   root->catalog = catalog->content;
+  root->catalog_revision = catalog->revision;
   root->raw = raw;
   root->summary.stamp = {id, broadcast_content_revision, catalog->state_revision, token};
   root->summary.progress_revision = broadcast_progress_revision;
@@ -613,6 +752,7 @@ void KirinoBroadcast::process(size_t max_sections) {
     ++diagnostics.revision;
   if (generation != token || loss_generation != loss_token)
     return;
+  revalidate_waiters();
   auto old = load_publication();
   auto acquisition_changed = [](KirinoAcquisitionItem a, KirinoAcquisitionItem b) {
     return a.state != b.state || a.reasons != b.reasons;

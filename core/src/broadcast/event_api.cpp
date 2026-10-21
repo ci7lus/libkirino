@@ -111,6 +111,7 @@ KirinoStatus kirino_broadcast_resynchronize(KirinoBroadcast *b, KirinoBroadcastB
                               root->summary.requested_mask,
                               root->summary.observed_mask,
                               root->summary.catalog,
+                              root->catalog_revision,
                               root->catalog ? root->catalog->services.data() : nullptr,
                               root->catalog ? root->catalog->services.size() : 0,
                               root->catalog ? root->catalog->bits.data() : nullptr,

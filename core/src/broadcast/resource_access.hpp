@@ -5,8 +5,20 @@
 namespace kirino::broadcast {
 KirinoModuleKey public_key(const ModuleKey &);
 ModuleKey internal_key(const KirinoModuleKey &);
+KirinoStatus reserve_copy(const std::shared_ptr<BroadcastBudget> &, size_t,
+                          KirinoInformationBytes **);
+
+struct ResourceProjection {
+  KirinoModuleBundleView view{};
+  std::shared_ptr<const ModuleMetadata> metadata;
+  std::shared_ptr<BroadcastBudget> budget;
+  std::unique_ptr<BroadcastLease> lease;
+  std::vector<KirinoResourceView> views;
+  std::vector<KirinoResourceParameterView> parameters;
+};
 
 struct WaitControl {
+  ModuleKey key;
   std::atomic<KirinoBroadcastAccessState> invalidated{KIRINO_BROADCAST_ACCESS_PENDING};
   std::shared_ptr<BroadcastLease> quota;
 
@@ -24,13 +36,17 @@ struct KirinoResource {
 
 struct KirinoModuleBundle {
   std::atomic<size_t> references{1};
-  KirinoModuleBundleView view{};
+  std::shared_ptr<const kirino::broadcast::ResourceProjection> projection;
   std::shared_ptr<const kirino::broadcast::ModuleContent> content;
   std::shared_ptr<kirino::broadcast::BroadcastBudget> budget;
   std::unique_ptr<kirino::broadcast::BroadcastLease> lease;
   std::unique_ptr<KirinoResource[]> resources;
-  std::vector<KirinoResourceView> views;
-  std::vector<KirinoResourceParameterView> parameters;
+};
+
+struct KirinoModuleMetadata {
+  std::atomic<size_t> references{1};
+  std::shared_ptr<const kirino::broadcast::ResourceProjection> projection;
+  std::unique_ptr<kirino::broadcast::BroadcastLease> lease;
 };
 
 struct KirinoBroadcastWait {

@@ -138,3 +138,8 @@ extern "C" KirinoStatus kirino_demux_analysis_snapshot(KirinoDemux *demux, uint3
                                                        KirinoSISnapshot **out) {
   return kirino_analysis_snapshot(demux ? demux->analysis.get() : nullptr, flags, out);
 }
+
+extern "C" KirinoStatus kirino_demux_set_broadcast(KirinoDemux *demux, KirinoBroadcast *collector,
+                                                   const KirinoBroadcastRequest *request) {
+  return kirino_analysis_set_broadcast(demux ? demux->analysis.get() : nullptr, collector, request);
+}

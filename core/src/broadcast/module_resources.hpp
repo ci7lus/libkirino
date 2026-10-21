@@ -27,8 +27,10 @@ struct ExpandedModuleBuffer {
   std::vector<std::byte> bytes;
   std::unique_ptr<BroadcastLease> lease;
 };
+struct ResourceProjection;
 
 struct ModuleMetadata {
+  mutable std::weak_ptr<const ResourceProjection> projection;
   uint64_t revision = 0;
   ModuleKey key;
   ModuleInfo info;

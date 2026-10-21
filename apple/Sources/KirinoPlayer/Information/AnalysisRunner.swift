@@ -15,6 +15,8 @@ public struct AnalysisInformation: OptionSet, Sendable, Hashable {
   public static let tracks = Self(rawValue: UInt32(KIRINO_INFO_TRACKS))
   public static let codecHeaders = Self(rawValue: UInt32(KIRINO_INFO_CODEC_HEADERS))
   public static let duration = Self(rawValue: UInt32(KIRINO_INFO_DURATION))
+  public static let applications = Self(rawValue: UInt32(KIRINO_INFO_APPLICATIONS))
+  public static let rawSI = Self(rawValue: UInt32(KIRINO_INFO_RAW_SI))
   static let media: Self = [.tracks, .codecHeaders, .duration]
 }
 public struct AnalysisRequest: Sendable {
@@ -22,12 +24,15 @@ public struct AnalysisRequest: Sendable {
   public let serviceID: UInt16?
   public let maxInputBytes, maxReads: UInt64
   public let maxRetainedBytes, maxSnapshots: Int
+  public let rawPIDs: [UInt16]
+  public let maxRawSections, maxRawBytes: Int
   public let deadline: Duration
   public init(
     information: AnalysisInformation, serviceID: UInt16? = nil,
     maxInputBytes: UInt64 = 64 * 1024 * 1024, maxReads: UInt64 = 65536,
     maxRetainedBytes: Int = 16 * 1024 * 1024, maxSnapshots: Int = 32,
-    deadline: Duration = .seconds(5)
+    deadline: Duration = .seconds(5), rawPIDs: [UInt16] = [],
+    maxRawSections: Int = 64, maxRawBytes: Int = 256 * 1024
   ) {
     self.information = information
     self.serviceID = serviceID
@@ -36,6 +41,9 @@ public struct AnalysisRequest: Sendable {
     self.maxRetainedBytes = maxRetainedBytes
     self.maxSnapshots = maxSnapshots
     self.deadline = deadline
+    self.rawPIDs = rawPIDs
+    self.maxRawSections = maxRawSections
+    self.maxRawBytes = maxRawBytes
   }
   func native(milliseconds: UInt32) -> KirinoAnalysisRequest {
     var r = KirinoAnalysisRequest()
@@ -46,6 +54,8 @@ public struct AnalysisRequest: Sendable {
     r.max_retained_bytes = maxRetainedBytes
     r.max_snapshots = maxSnapshots
     r.max_milliseconds = milliseconds
+    r.raw_request.max_sections = maxRawSections
+    r.raw_request.max_bytes = maxRawBytes
     return r
   }
 }
@@ -194,7 +204,9 @@ public enum AnalysisRunner {
     driver: any InputDriver, request: AnalysisRequest,
     started: ContinuousClock.Instant = .now
   ) async throws -> AnalysisResult {
-    guard !request.information.isEmpty, request.information.rawValue & ~UInt32(1023) == 0,
+    guard !request.information.isEmpty, request.information.rawValue & ~UInt32(4095) == 0,
+      request.rawPIDs.count <= 64, request.rawPIDs.allSatisfy({ $0 < 0x1fff }),
+      request.maxRawSections > 0, request.maxRawSections <= 64, request.maxRawBytes > 0,
       request.maxRetainedBytes >= 0, request.maxSnapshots >= 0, request.deadline > .zero,
       request.deadline <= .milliseconds(Int64(UInt32.max))
     else {
@@ -304,10 +316,13 @@ private final class AnalysisOperation: @unchecked Sendable {
           var source = native.source
           var r = request.native(milliseconds: UInt32(milliseconds))
           var raw: OpaquePointer?
-          let status =
-            request.information.intersection(.media).isEmpty
-            ? kirino_analysis_run_create(&source, &r, &raw)
-            : kirino_media_analysis_run_create(&source, &r, &raw)
+          let status = request.rawPIDs.withUnsafeBufferPointer { pids in
+            r.broadcast.raw_pids = pids.baseAddress
+            r.broadcast.raw_pid_count = pids.count
+            return request.information.intersection(.media).isEmpty
+              ? kirino_analysis_run_create(&source, &r, &raw)
+              : kirino_media_analysis_run_create(&source, &r, &raw)
+          }
           guard status == KIRINO_OK, let run = raw else {
             throw AnalysisFailure.nativeStatus(Int32(status.rawValue))
           }

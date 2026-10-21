@@ -45,7 +45,9 @@ typedef struct {
 typedef struct {
   KirinoBroadcastStamp stamp;
   uint32_t requested_mask, observed_mask;
-  KirinoAcquisitionItem catalog, resources, events;
+  KirinoAcquisitionItem catalog, resources, events, raw;
+  uint64_t raw_sequence, raw_diagnostic_revision;
+  uint32_t raw_loss_reasons;
   uint64_t publication_sequence, progress_revision, diagnostic_revision;
   uint64_t ingress_gaps;
   size_t retained_bytes, outstanding_handles;

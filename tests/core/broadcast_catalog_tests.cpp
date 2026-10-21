@@ -191,12 +191,13 @@ static void entry_versions_and_selector_are_distinct() {
   CHECK_EQ(c.bxml.bml_major_version, 1);
 }
 
-static void broadcast_limit_does_not_fail_si() {
+static void broadcast_limit_does_not_fail_si(bool metadata = false) {
   KirinoAnalysisConfig config{};
   config.max_bytes = 1024;
   auto a = analysis(&config);
   KirinoBroadcastLimits limits{};
-  limits.max_retained_bytes = 1024;
+  limits.max_retained_bytes = metadata ? 64 * 1024 * 1024 : 1024;
+  limits.max_metadata_bytes = metadata ? 512 : 8 * 1024 * 1024;
   auto b = collector(&limits);
   attach(a.get(), b.get());
   Input initial;
@@ -212,7 +213,7 @@ static void broadcast_limit_does_not_fail_si() {
   auto q = query(b.get());
   CHECK_EQ(q.catalog.state, KIRINO_ACQUISITION_STALE);
   CHECK(q.catalog.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
-  CHECK_LE(q.retained_bytes, 1024);
+  CHECK_LE(q.retained_bytes, limits.max_retained_bytes);
 }
 
 static void overflow_cannot_publish_pre_gap_completeness() {
@@ -318,6 +319,7 @@ int main() {
     pending_pat_is_not_current_complete();
     entry_versions_and_selector_are_distinct();
     broadcast_limit_does_not_fail_si();
+    broadcast_limit_does_not_fail_si(true);
     overflow_cannot_publish_pre_gap_completeness();
     additional_service_does_not_change_si_scope();
     next_table_and_empty_complete_roster();

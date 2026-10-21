@@ -8,8 +8,8 @@ int main() {
   try {
     auto budget = std::make_shared<BroadcastBudget>(1024, 3);
     int owner = 0;
-    auto first = budget->reserve(768, &owner);
-    auto second = budget->reserve(768, &owner);
+    auto first = budget->reserve(768, &owner, true);
+    auto second = budget->reserve(768, &owner, true);
     CHECK_EQ(budget->retained_bytes(), 768);
     CHECK_EQ(budget->handle_count(), 2);
     bool limited = false;
@@ -19,10 +19,10 @@ int main() {
       limited = e.status == KIRINO_LIMIT;
     }
     CHECK(limited);
-    auto third = budget->reserve(256);
+    auto third = budget->reserve(256, nullptr, true);
     limited = false;
     try {
-      auto rejected = budget->reserve(0);
+      auto rejected = budget->reserve(0, nullptr, true);
     } catch (const kirino::api::Error &e) {
       limited = e.status == KIRINO_LIMIT;
     }

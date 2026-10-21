@@ -8,6 +8,20 @@ import XCTest
 final class AnalysisRunnerTests: XCTestCase, @unchecked Sendable {
   private let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+  func testRawRequestUsesAnalysisFactory() async throws {
+    let request = AnalysisRequest(information: [.rawSI], rawPIDs: [0], maxRawSections: 1)
+    let native = request.native(milliseconds: 1000)
+    XCTAssertEqual(native.information, UInt32(KIRINO_INFO_RAW_SI))
+    XCTAssertEqual(native.raw_request.max_sections, 1)
+    XCTAssertEqual(native.raw_request.max_bytes, 256 * 1024)
+    let result = try await AnalysisRunner.run(
+      source: .file(root.appendingPathComponent(".local/acceptance/steady.ts")),
+      request: request)
+    inputAssertEqual(result.termination, .satisfied)
+    inputAssertEqual(result.trackCount, 0)
+    inputAssertEqual(result.serviceCount, 0)
+    inputAssertEqual(result.format.outer, .ts188)
+  }
   func testOmittedMediaViewsReportLimited() async throws {
     let result = try await AnalysisRunner.run(
       source: .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")),

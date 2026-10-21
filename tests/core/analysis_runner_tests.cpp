@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "broadcast_fixture.hpp"
 #include "clock_fixture.hpp"
 #include "input_probe_fixture.hpp"
 #include "si/si_work.hpp"
@@ -28,6 +29,66 @@ static void drive(KirinoAnalysisRun *r) {
   for (int i = 0; i < 10000 && state(r).end == KIRINO_RUN_ACTIVE; ++i)
     CHECK_EQ(kirino_analysis_run_step(r), KIRINO_OK);
   CHECK(state(r).end != KIRINO_RUN_ACTIVE);
+}
+
+static void runner_broadcast_without_media() {
+  broadcast_test::Input bytes;
+  bytes.add(0, broadcast_test::pat());
+  bytes.add(0x100, broadcast_test::data_pmt());
+  bytes.add(0x11, broadcast_test::sdt());
+  for (int i = 0; i < 5; ++i)
+    bytes.add(0x24, broadcast_test::bit());
+  input_test::Source source(bytes.bytes);
+  KirinoAnalysisRequest request{};
+  request.information = KIRINO_INFO_APPLICATIONS;
+  uint16_t service = 100;
+  request.broadcast.services = &service;
+  request.broadcast.service_count = 1;
+  auto run = create(source, request);
+  service = 999;
+  drive(run.get());
+  auto q = state(run.get());
+  CHECK_EQ(q.end, KIRINO_RUN_SATISFIED);
+  CHECK(!q.media_backend_started);
+  CHECK_EQ(q.broadcast.catalog.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(q.broadcast.raw.state, KIRINO_ACQUISITION_UNOBSERVED);
+  KirinoAnalysisResult *result = nullptr;
+  CHECK_EQ(kirino_analysis_run_result(run.get(), &result), KIRINO_OK);
+  run.reset();
+  auto view = kirino_analysis_result_view(result);
+  CHECK(view->broadcast);
+  CHECK(!view->si && !view->media && !view->raw);
+  CHECK_EQ(kirino_broadcast_snapshot_view(view->broadcast)->services[0].service_id, 100);
+  kirino_analysis_result_release(result);
+  input_test::Source limited(bytes.bytes);
+  request = {};
+  request.information = KIRINO_INFO_RAW_SI;
+  request.broadcast_limits.max_raw_bytes = 1;
+  auto limited_run = create(limited, request);
+  drive(limited_run.get());
+  CHECK_EQ(state(limited_run.get()).end, KIRINO_RUN_RETAIN_LIMIT);
+  CHECK_LE(state(limited_run.get()).retained_bytes, 16 * 1024 * 1024);
+  for (bool cancel : {false, true}) {
+    input_test::Source pending(bytes.bytes);
+    request = {};
+    request.information = KIRINO_INFO_RAW_SI;
+    request.raw_request.max_sections = 32;
+    if (!cancel)
+      request.raw_request.deadline_uptime_ns = kirino_broadcast_uptime_ns() - 1;
+    auto r = create(pending, request);
+    if (cancel) {
+      CHECK_EQ(kirino_analysis_run_step(r.get()), KIRINO_OK);
+      CHECK_GT(state(r.get()).broadcast.raw_sequence, 0);
+      kirino_analysis_run_cancel(r.get());
+    }
+    drive(r.get());
+    CHECK_EQ(state(r.get()).end, cancel ? KIRINO_RUN_CANCELLED : KIRINO_RUN_DEADLINE);
+    CHECK_EQ(kirino_analysis_run_result(r.get(), &result), KIRINO_OK);
+    auto raw = kirino_raw_page_view(kirino_analysis_result_view(result)->raw);
+    CHECK(raw);
+    CHECK_EQ(raw->section_count > 0, cancel);
+    kirino_analysis_result_release(result);
+  }
 }
 
 static void si_request_and_owned_result() {
@@ -153,7 +214,7 @@ static void unsupported_formats_and_masks() {
     input_test::pad_tlv(b);
     input_test::Source source(b);
     KirinoAnalysisRequest request{};
-    request.information = KIRINO_INFO_SERVICES;
+    request.information = KIRINO_INFO_SERVICES | KIRINO_INFO_APPLICATIONS | KIRINO_INFO_RAW_SI;
     auto r = create(source, request);
     auto count = kirino::analysis::work_counts.parse;
     drive(r.get());
@@ -162,6 +223,8 @@ static void unsupported_formats_and_masks() {
     CHECK_EQ(q.format.outer, KIRINO_OUTER_TLV);
     CHECK_EQ(q.format.inner, mmt ? KIRINO_INNER_MMT : KIRINO_INNER_UNKNOWN);
     CHECK_EQ(kirino::analysis::work_counts.parse, count);
+    CHECK_EQ(q.broadcast.raw_sequence, 0);
+    CHECK_EQ(q.broadcast.observed_mask, 0);
   }
   input_test::Source source;
   auto callbacks = source.callbacks();
@@ -303,6 +366,7 @@ static void changing_result_keeps_the_old_publication() {
 
 int main() {
   try {
+    runner_broadcast_without_media();
     si_request_and_owned_result();
     limits_and_partial_eof();
     idle_query_observes_absolute_deadline();

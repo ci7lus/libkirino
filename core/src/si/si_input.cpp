@@ -400,7 +400,7 @@ void KirinoAnalysis::update_broadcast_subscriptions() {
         broadcast_subscription_generation == generation)
       return;
     auto mask = broadcast->request.mask;
-    if (mask)
+    if (mask & (KIRINO_BROADCAST_CATALOG | KIRINO_BROADCAST_RESOURCES | KIRINO_BROADCAST_EVENTS))
       desired.insert(0x24);
     if (mask & KIRINO_BROADCAST_RAW)
       desired.insert(broadcast->request.raw_pids.begin(), broadcast->request.raw_pids.end());

@@ -4,7 +4,8 @@
 using namespace kirino::broadcast;
 
 KirinoBroadcast::KirinoBroadcast(KirinoBroadcastLimits l)
-    : limits(l), budget(std::make_shared<BroadcastBudget>(l.max_retained_bytes, l.max_handles)) {
+    : limits(l), budget(std::make_shared<BroadcastBudget>(l.max_retained_bytes, l.max_handles,
+                                                          l.max_metadata_bytes)) {
   publish(std::make_shared<Publication>());
 }
 
@@ -67,7 +68,13 @@ void KirinoBroadcast::enqueue(const TSSectionObservation &section,
     return;
   auto table = std::to_integer<uint8_t>(section.bytes[0]);
   bool catalog_section = table == 0 || table == 2 || table == 0x42 || table == 0xc4;
-  if (!catalog_section)
+  bool wants_catalog = request.mask & (KIRINO_BROADCAST_CATALOG | KIRINO_BROADCAST_RESOURCES |
+                                       KIRINO_BROADCAST_EVENTS);
+  bool raw_section =
+      (request.mask & KIRINO_BROADCAST_RAW) &&
+      (request.raw_pids.empty() ||
+       std::binary_search(request.raw_pids.begin(), request.raw_pids.end(), section.pid));
+  if (!(wants_catalog && catalog_section) && !raw_section)
     return;
   if (section.gap_before)
     gap_locked(KIRINO_ACQUISITION_REASON_INCOMPLETE);
@@ -127,23 +134,45 @@ void KirinoBroadcast::process(size_t max_sections) {
     return;
   if (processed_generation != token) {
     catalog = std::make_unique<Catalog>(budget, limits, current);
+    raw = (current.mask & KIRINO_BROADCAST_RAW)
+              ? std::make_shared<RawJournal>(budget, limits, id, token)
+              : nullptr;
     processed_generation = token;
   }
-  if (gap)
-    catalog->gap(reasons);
+  if (gap) {
+    if (current.mask & KIRINO_BROADCAST_CATALOG)
+      catalog->gap(reasons);
+    if (raw)
+      raw->note_loss((reasons & KIRINO_ACQUISITION_REASON_LIMIT) ? RawLoss::capacity
+                                                                 : RawLoss::transport);
+  }
   KirinoBroadcastDiagnostics delta{};
   for (auto &item : work) {
     try {
-      auto status = catalog->accept(item.section, std::move(item.receipt), item.service);
-      ++delta.accepted_sections;
-      if (status == TSSectionStatus::duplicate)
-        ++delta.duplicate_sections;
-      else if (status == TSSectionStatus::malformed || status == TSSectionStatus::conflict)
-        ++delta.invalid_sections;
+      bool accepted = false;
+      if (current.mask &
+          (KIRINO_BROADCAST_CATALOG | KIRINO_BROADCAST_RESOURCES | KIRINO_BROADCAST_EVENTS)) {
+        auto status = catalog->accept(item.section, std::move(item.receipt), item.service);
+        accepted = status == TSSectionStatus::accepted || status == TSSectionStatus::incomplete ||
+                   status == TSSectionStatus::duplicate;
+        if (status == TSSectionStatus::duplicate)
+          ++delta.duplicate_sections;
+        else if (status == TSSectionStatus::malformed || status == TSSectionStatus::conflict)
+          ++delta.invalid_sections;
+      }
+      if (raw &&
+          (current.raw_pids.empty() ||
+           std::binary_search(current.raw_pids.begin(), current.raw_pids.end(), item.section.pid)))
+        accepted |= raw->append(std::move(item.section));
+      if (accepted)
+        ++delta.accepted_sections;
     } catch (const kirino::api::Error &error) {
       if (error.status != KIRINO_LIMIT)
         throw;
-      catalog->gap();
+      if (current.mask & KIRINO_BROADCAST_CATALOG)
+        catalog->gap();
+      if (raw)
+        raw->note_loss(RawLoss::capacity);
       ++delta.ingress_dropped;
     }
   }
@@ -157,9 +186,23 @@ void KirinoBroadcast::process(size_t max_sections) {
   }
   auto root = std::make_shared<Publication>();
   root->catalog = catalog->content;
+  root->raw = raw;
   root->summary.stamp = {id, catalog->revision, catalog->state_revision, token};
   root->summary.requested_mask = current.mask;
   root->summary.catalog = catalog->state;
+  if (raw) {
+    auto stats = raw->stats();
+    root->summary.raw_sequence = stats.sequence;
+    root->summary.raw_diagnostic_revision = stats.loss_revision;
+    root->summary.raw_loss_reasons = stats.losses;
+    root->summary.raw.state = stats.losses ? KIRINO_ACQUISITION_PARTIAL
+                                           : (stats.sequence ? KIRINO_ACQUISITION_AVAILABLE
+                                                             : KIRINO_ACQUISITION_UNOBSERVED);
+    if (stats.losses & KIRINO_BROADCAST_GAP_OVERFLOW)
+      root->summary.raw.reasons |= KIRINO_ACQUISITION_REASON_LIMIT;
+    if (stats.sequence)
+      root->summary.observed_mask |= KIRINO_BROADCAST_RAW;
+  }
   if (catalog->state.state == KIRINO_ACQUISITION_AVAILABLE ||
       catalog->state.state == KIRINO_ACQUISITION_ABSENT)
     root->summary.observed_mask |= KIRINO_BROADCAST_CATALOG;

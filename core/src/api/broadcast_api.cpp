@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "broadcast/collector.hpp"
+#include "broadcast/raw_journal.hpp"
 #include <algorithm>
 using namespace kirino::broadcast;
 
@@ -40,7 +41,7 @@ KirinoBroadcastLimits normalized(KirinoBroadcastLimits l) {
   DEFAULT(max_subscriber_bytes, 256 * 1024);
 #undef DEFAULT
   if (l.max_services > 16 || l.max_components > 64 || l.max_ingress_sections > 65536 ||
-      l.max_services > SIZE_MAX / 1024 ||
+      l.max_raw_page_sections > 65536 || l.max_services > SIZE_MAX / 1024 ||
       l.max_components > SIZE_MAX / (sizeof(KirinoBroadcastComponentView) + 256))
     throw kirino::api::Error{KIRINO_LIMIT};
   return l;
@@ -150,8 +151,11 @@ KirinoStatus kirino_broadcast_query(const KirinoBroadcast *b, KirinoBroadcastSum
       auto root = b->load_publication();
       *out = root->summary;
       if (root->loss_generation != b->loss_generation && b->request.mask) {
-        out->catalog = {KIRINO_ACQUISITION_STALE,
-                        b->gap_reasons | KIRINO_ACQUISITION_REASON_INCOMPLETE};
+        if (b->request.mask & KIRINO_BROADCAST_RAW)
+          out->raw = {KIRINO_ACQUISITION_STALE, b->gap_reasons};
+        if (b->request.mask & KIRINO_BROADCAST_CATALOG)
+          out->catalog = {KIRINO_ACQUISITION_STALE,
+                          b->gap_reasons | KIRINO_ACQUISITION_REASON_INCOMPLETE};
         out->stamp.state_revision = b->state_serial;
       }
       out->ingress_gaps = b->diagnostics.ingress_dropped;
@@ -182,7 +186,7 @@ KirinoStatus kirino_broadcast_snapshot(KirinoBroadcast *b, uint64_t,
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
     auto s = std::make_unique<KirinoBroadcastSnapshot>();
-    s->lease = b->budget->reserve(sizeof(KirinoBroadcastSnapshot));
+    s->lease = b->budget->reserve(sizeof(KirinoBroadcastSnapshot), nullptr, true);
     std::lock_guard lock(b->ingress_mutex);
     auto root = b->load_publication();
     s->content = root->catalog;
@@ -190,7 +194,8 @@ KirinoStatus kirino_broadcast_snapshot(KirinoBroadcast *b, uint64_t,
     s->view.requested_mask = root->summary.requested_mask;
     s->view.observed_mask = root->summary.observed_mask;
     s->view.catalog = root->summary.catalog;
-    if (root->loss_generation != b->loss_generation && b->request.mask) {
+    if (root->loss_generation != b->loss_generation &&
+        (b->request.mask & KIRINO_BROADCAST_CATALOG)) {
       s->view.catalog = {KIRINO_ACQUISITION_STALE,
                          b->gap_reasons | KIRINO_ACQUISITION_REASON_INCOMPLETE};
       s->view.stamp.state_revision = b->state_serial;
@@ -218,6 +223,85 @@ void kirino_broadcast_snapshot_release(KirinoBroadcastSnapshot *p) {
 
 const KirinoBroadcastSnapshotView *
 kirino_broadcast_snapshot_view(const KirinoBroadcastSnapshot *p) {
+  return p ? &p->view : nullptr;
+}
+
+KirinoStatus kirino_broadcast_raw(KirinoBroadcast *b, const KirinoRawRequest *r,
+                                  KirinoRawPage **out) {
+  if (!out)
+    return KIRINO_INVALID_DATA;
+  *out = nullptr;
+  if (!b || !r || (r->has_pid && r->pid >= 0x1fff))
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    std::shared_ptr<RawJournal> journal;
+    KirinoObservationID observation;
+    uint64_t generation;
+    bool enabled;
+    {
+      std::lock_guard lock(b->ingress_mutex);
+      journal = b->load_publication()->raw;
+      observation = b->observation;
+      generation = b->generation;
+      enabled = (b->request.mask & KIRINO_BROADCAST_RAW) != 0;
+    }
+    std::unique_ptr<KirinoRawPage> page;
+    if (enabled && journal)
+      page = journal->read(*r);
+    else {
+      page = std::make_unique<KirinoRawPage>();
+      page->lease = b->budget->reserve(sizeof(KirinoRawPage), nullptr, true);
+      page->view.next_cursor.observation = observation;
+      page->view.next_cursor.request_revision = generation;
+      page->view.next_cursor.journal = KIRINO_BROADCAST_RAW_JOURNAL;
+      page->view.next_cursor.next_sequence = 1;
+      page->view.next_cursor.filter_identity = raw_filter_identity(*r);
+      page->view.coverage.state = KIRINO_ACQUISITION_UNOBSERVED;
+      page->view.gap.first_available_sequence = 1;
+      page->view.end = enabled ? KIRINO_RAW_PAGE_END : KIRINO_RAW_DISABLED;
+      if (!enabled)
+        page->view.gap.reasons = KIRINO_BROADCAST_GAP_DISABLED;
+      if (enabled && r->deadline_uptime_ns && kirino_broadcast_uptime_ns() >= r->deadline_uptime_ns)
+        page->view.end = KIRINO_RAW_DEADLINE;
+    }
+    if (r->has_cursor && !r->resynchronize && !journal) {
+      auto foreign = raw_cursor_gap(r->cursor, observation, generation, raw_filter_identity(*r));
+      if (foreign) {
+        page->view.end = KIRINO_RAW_STALE;
+        page->view.coverage.state = KIRINO_ACQUISITION_STALE;
+        page->view.gap.reasons |= foreign;
+      } else if (r->cursor.next_sequence != 1 || r->cursor.loss_revision)
+        return KIRINO_INVALID_DATA;
+    }
+    {
+      std::lock_guard lock(b->ingress_mutex);
+      if (b->generation != generation) {
+        page->view.section_count = 0;
+        page->view.sections = nullptr;
+        page->view.end = KIRINO_RAW_STALE;
+        page->view.coverage = {KIRINO_ACQUISITION_STALE, 0};
+        page->view.gap.reasons |= KIRINO_BROADCAST_GAP_REQUEST_CHANGED;
+      } else if (b->load_publication()->loss_generation != b->loss_generation && enabled) {
+        page->view.gap.reasons |= KIRINO_BROADCAST_GAP_OVERFLOW;
+        page->view.coverage = {KIRINO_ACQUISITION_PARTIAL, 0};
+      }
+    }
+    *out = page.release();
+    return KIRINO_OK;
+  });
+}
+
+void kirino_raw_page_retain(KirinoRawPage *p) {
+  if (p)
+    ++p->references;
+}
+
+void kirino_raw_page_release(KirinoRawPage *p) {
+  if (p && --p->references == 0)
+    delete p;
+}
+
+const KirinoRawPageView *kirino_raw_page_view(const KirinoRawPage *p) {
   return p ? &p->view : nullptr;
 }
 }

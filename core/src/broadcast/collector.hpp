@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "catalog.hpp"
+#include "raw_journal.hpp"
 #include <atomic>
 #include <deque>
 
@@ -15,6 +16,7 @@ struct Ingress {
 struct Publication {
   KirinoBroadcastSummary summary{};
   std::shared_ptr<const CatalogContent> catalog;
+  std::shared_ptr<RawJournal> raw;
   uint64_t loss_generation = 0;
 };
 } // namespace kirino::broadcast
@@ -48,6 +50,7 @@ struct KirinoBroadcast {
   }
 
   std::unique_ptr<kirino::broadcast::Catalog> catalog;
+  std::shared_ptr<kirino::broadcast::RawJournal> raw;
   explicit KirinoBroadcast(KirinoBroadcastLimits);
   void configure(KirinoObservationID, kirino::broadcast::CatalogRequest);
   void reset(KirinoObservationID);

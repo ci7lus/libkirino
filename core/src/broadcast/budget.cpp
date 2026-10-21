@@ -2,13 +2,14 @@
 #include "budget.hpp"
 
 namespace kirino::broadcast {
-std::unique_ptr<BroadcastLease> BroadcastBudget::reserve(size_t bytes, const void *owner) {
+std::unique_ptr<BroadcastLease> BroadcastBudget::reserve(size_t bytes, const void *owner,
+                                                         bool public_handle) {
   auto lease = std::make_unique<BroadcastLease>();
   if (!owner)
     owner = lease.get();
   auto self = shared_from_this();
   std::lock_guard lock(mutex_);
-  if (handles_ >= max_handles_)
+  if (public_handle && handles_ >= max_handles_)
     throw api::Error{KIRINO_LIMIT};
   auto found = retained_.find(owner);
   if (found != retained_.end()) {
@@ -21,16 +22,19 @@ std::unique_ptr<BroadcastLease> BroadcastBudget::reserve(size_t bytes, const voi
     retained_.emplace(owner, Entry{bytes, 1, false});
     bytes_ += bytes;
   }
-  ++handles_;
+  if (public_handle)
+    ++handles_;
+  lease->public_handle_ = public_handle;
   lease->budget_ = std::move(self);
   lease->owner_ = owner;
   return lease;
 }
 
-void BroadcastBudget::release(const void *owner) noexcept {
+void BroadcastBudget::release(const void *owner, bool public_handle) noexcept {
   std::lock_guard lock(mutex_);
   auto found = retained_.find(owner);
-  --handles_;
+  if (public_handle)
+    --handles_;
   if (--found->second.handles == 0) {
     bytes_ -= found->second.bytes;
     if (found->second.metadata)
@@ -51,7 +55,7 @@ size_t BroadcastBudget::handle_count() const {
 
 BroadcastLease::~BroadcastLease() {
   if (budget_)
-    budget_->release(owner_);
+    budget_->release(owner_, public_handle_);
 }
 
 void BroadcastLease::resize(size_t bytes) { budget_->resize(owner_, bytes); }

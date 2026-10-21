@@ -14,7 +14,7 @@ if(APPLE)
   set(Iconv_IS_BUILT_IN FALSE)
 endif()
 find_package(Iconv REQUIRED)
-set(KIRINO_ANALYSIS_SOURCES core/src/broadcast/catalog.cpp core/src/broadcast/collector.cpp core/src/broadcast/bit_parser.cpp core/src/broadcast/budget.cpp core/src/api/broadcast_api.cpp core/src/analysis/analysis_runner.cpp core/src/timing/media_clock.cpp core/src/timing/ts_clock_observer.cpp core/src/timing/program_projection.cpp core/src/timing/clock_map.cpp core/src/timing/timestamp_domain.cpp core/src/api/analysis_api.cpp
+set(KIRINO_ANALYSIS_SOURCES core/src/broadcast/raw_journal.cpp core/src/broadcast/catalog.cpp core/src/broadcast/collector.cpp core/src/broadcast/bit_parser.cpp core/src/broadcast/budget.cpp core/src/api/broadcast_api.cpp core/src/analysis/analysis_runner.cpp core/src/timing/media_clock.cpp core/src/timing/ts_clock_observer.cpp core/src/timing/program_projection.cpp core/src/timing/clock_map.cpp core/src/timing/timestamp_domain.cpp core/src/api/analysis_api.cpp
   core/src/catalog/identities.cpp core/src/catalog/catalog_views.cpp
   core/src/input/input_probe.cpp core/src/input/input_reader.cpp core/src/input/input_identity.cpp
   core/src/si/section_assembler.cpp core/src/si/ts_observer.cpp core/src/si/si_input.cpp core/src/si/si_catalog.cpp
@@ -41,6 +41,14 @@ if(BUILD_TESTING)
     add_test(NAME ${clock_case} COMMAND ${clock_case}_tests)
     set_tests_properties(${clock_case} PROPERTIES TIMEOUT 30)
   endforeach()
+  add_executable(broadcast_c_consumer tests/core/broadcast_c_consumer.c)
+  target_link_libraries(broadcast_c_consumer PRIVATE kirino_analysis)
+  target_compile_options(broadcast_c_consumer PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME broadcast_c_consumer COMMAND broadcast_c_consumer)
+  add_executable(broadcast_raw_tests tests/core/broadcast_raw_tests.cpp)
+  target_include_directories(broadcast_raw_tests PRIVATE tests/support core/src)
+  target_link_libraries(broadcast_raw_tests PRIVATE kirino_analysis_test)
+  add_test(NAME broadcast_raw COMMAND broadcast_raw_tests)
   add_executable(broadcast_catalog_tests tests/core/broadcast_catalog_tests.cpp)
   target_include_directories(broadcast_catalog_tests PRIVATE tests/support core/src)
   target_compile_definitions(broadcast_catalog_tests PRIVATE KIRINO_SI_TEST_WORK=1)

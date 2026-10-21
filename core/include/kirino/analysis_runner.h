@@ -2,6 +2,7 @@
 #ifndef KIRINO_ANALYSIS_RUNNER_H
 #define KIRINO_ANALYSIS_RUNNER_H
 #include "analysis.h"
+#include "broadcast_events.h"
 #include "timing.h"
 #ifdef __cplusplus
 extern "C" {
@@ -19,7 +20,9 @@ enum {
   KIRINO_INFO_CLOCK_MAPPING = 64u,
   KIRINO_INFO_TRACKS = 128u,
   KIRINO_INFO_CODEC_HEADERS = 256u,
-  KIRINO_INFO_DURATION = 512u
+  KIRINO_INFO_DURATION = 512u,
+  KIRINO_INFO_APPLICATIONS = 1024u,
+  KIRINO_INFO_RAW_SI = 2048u
 };
 
 typedef enum {
@@ -44,6 +47,9 @@ typedef struct {
   uint64_t max_input_bytes, max_reads;
   uint32_t max_milliseconds;
   size_t max_retained_bytes, max_snapshots;
+  KirinoBroadcastRequest broadcast;
+  KirinoBroadcastLimits broadcast_limits;
+  KirinoRawRequest raw_request;
 } KirinoAnalysisRequest;
 
 typedef struct {
@@ -60,6 +66,8 @@ typedef struct {
   bool media_backend_started;
   size_t retained_bytes;
   uint32_t elapsed_milliseconds;
+  KirinoBroadcastSummary broadcast;
+  KirinoRawPageEnd raw_end;
 } KirinoAnalysisRunState;
 
 typedef struct {
@@ -67,11 +75,18 @@ typedef struct {
   const KirinoSISnapshot *si;
   const KirinoClockSnapshot *clock;
   const KirinoMediaCatalog *media;
+  const KirinoBroadcastSnapshot *broadcast;
+  const KirinoRawPage *raw;
   uint32_t omitted; /* Requested views omitted because retained storage is full. */
 } KirinoAnalysisResultView;
 
 /* Already-open source. All operations are serialized except cancel. Zero
  * budgets choose 64 MiB /65536 reads /5000 ms /16 MiB retained /32 handles.
+ * Applications/raw use the optional collector without starting media. Their
+ * filters are copied during create. Retained storage is partitioned equally
+ * between the analysis and broadcast ledgers; exhaustion of either is a limit.
+ * Raw zero budgets choose 64 sections/256 KiB. The section target must fit the
+ * configured page count. Byte caps can return a partial page at RETAIN_LIMIT.
  * Only the explicit media factory accepts track/header/duration requests.
  * step returns OK for ordinary terminal outcomes; inspect state.end/status.
  * Terminal step is idempotent. Deadline includes idle time after create.

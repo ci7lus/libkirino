@@ -65,10 +65,12 @@ KirinoReadResult KirinoDVRReader::read(uint8_t *bytes, size_t maximum) {
       return {KIRINO_OK, count, at};
     }
     if (owner->finished || owner->window.state == KIRINO_DVR_SEALED) {
-      reason = owner->reason == KIRINO_DVR_CANCELLED      ? KIRINO_DVR_CANCELLED
-               : owner->reason == KIRINO_DVR_LIMIT        ? KIRINO_DVR_LIMIT
-               : owner->reason == KIRINO_DVR_INPUT_FAILED ? KIRINO_DVR_INPUT_FAILED
-                                                          : KIRINO_DVR_INPUT_ENDED;
+      auto end_reason =
+          owner->window.state == KIRINO_DVR_SEALED ? owner->window.reason : owner->reason;
+      reason = end_reason == KIRINO_DVR_CANCELLED      ? KIRINO_DVR_CANCELLED
+               : end_reason == KIRINO_DVR_LIMIT        ? KIRINO_DVR_LIMIT
+               : end_reason == KIRINO_DVR_INPUT_FAILED ? KIRINO_DVR_INPUT_FAILED
+                                                       : KIRINO_DVR_INPUT_ENDED;
       auto status = reason == KIRINO_DVR_CANCELLED      ? KIRINO_CANCELLED
                     : reason == KIRINO_DVR_LIMIT        ? KIRINO_LIMIT
                     : reason == KIRINO_DVR_INPUT_FAILED ? KIRINO_IO_ERROR

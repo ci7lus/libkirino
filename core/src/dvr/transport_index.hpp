@@ -82,6 +82,7 @@ class TransportIndex {
 
   std::deque<Boundary> boundaries_;
   uint64_t current_offset_ = 0;
+  bool protected_window_ = false;
   void table(const analysis::TableKey &, const analysis::Table &, uint8_t, uint64_t, uint64_t);
   void boundary(Program &);
   void complete(Program &, uint16_t pid, Track &, uint64_t end);
@@ -99,6 +100,8 @@ public:
 
   size_t resident_bytes() const;
 
+  void protect_window(bool enabled) { protected_window_ = enabled; }
+
   uint64_t revision() const { return revision_; }
 
   std::vector<KirinoDVRRange> ranges(uint64_t begin = 0, uint64_t end = UINT64_MAX) const;
@@ -106,6 +109,8 @@ public:
   const AccessPoint *access_point(const KirinoDVRPosition &, uint64_t begin, uint64_t end) const;
   uint64_t boundary_end(KirinoServiceID, uint64_t epoch, uint64_t end) const;
   uint64_t playable_end(uint64_t begin, uint64_t end) const;
+  bool history_intervals(const KirinoDVRPosition &, uint64_t begin, uint64_t end,
+                         std::vector<KirinoTSSavedRange> &, size_t maximum) const;
   std::optional<uint64_t> resolve_raw(uint64_t) const;
 };
 } // namespace kirino::dvr

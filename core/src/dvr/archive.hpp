@@ -9,9 +9,11 @@
 
 namespace kirino::dvr {
 class TransportIndex;
+struct RecordingIngress;
 
 struct WriteControl {
-  std::atomic<bool> cancelled{false};
+  std::atomic<bool> cancelled{false}, terminal{false};
+  std::shared_ptr<RecordingIngress> recording;
 };
 } // namespace kirino::dvr
 
@@ -23,13 +25,15 @@ struct KirinoDVR : kirino::transport::PacketSink {
   std::map<uint64_t, std::shared_ptr<kirino::dvr::WriteControl>> jobs;
   KirinoDVRWindowResult window{};
   KirinoSourceIdentity *identity = nullptr;
+  KirinoObservationID normalization_observation{};
   std::shared_ptr<kirino::dvr::Budget> budget;
   std::shared_ptr<kirino::dvr::Lease> control;
   std::unique_ptr<kirino::dvr::BytePageRing> store;
   std::unique_ptr<kirino::transport::TSFramer> framer;
   std::unique_ptr<kirino::dvr::TransportIndex> index;
   std::shared_ptr<kirino::dvr::Budget> snapshots, readers, export_pins;
-  mutable std::mutex mutex;
+  std::shared_ptr<std::mutex> receive_mutex = std::make_shared<std::mutex>();
+  std::mutex &mutex = *receive_mutex;
   std::condition_variable changed;
   bool finished = false;
   KirinoDVRReason reason = KIRINO_DVR_PENDING;
@@ -40,6 +44,7 @@ struct KirinoDVR : kirino::transport::PacketSink {
   uint64_t read_begin() const;
   uint64_t read_end() const;
   void seal_future();
+  void seal_history(KirinoDVRReason, uint64_t end);
 };
 
 struct KirinoDVRBytes {

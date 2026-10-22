@@ -9,6 +9,7 @@ struct KirinoTSWriteResult {
   std::atomic<size_t> references{1};
   std::shared_ptr<kirino::dvr::Lease> lease;
   std::string destination;
+  std::vector<KirinoTSSavedRange> saved_ranges;
   KirinoTSWriteResultView view{};
 };
 
@@ -33,6 +34,10 @@ struct KirinoTSWriteJob {
 };
 
 namespace kirino::dvr {
+KirinoStatus admit_write_locked(KirinoDVR *, const KirinoDVRRange *, const char *,
+                                const KirinoTSWriteOptions *, const FileOps &, uint64_t begin,
+                                uint64_t end, const AccessPoint *,
+                                std::shared_ptr<RecordingIngress>, KirinoTSWriteJob **);
 KirinoStatus export_create(KirinoDVR *, const KirinoDVRRange *, const char *,
                            const KirinoTSWriteOptions *, const FileOps &, KirinoTSWriteJob **);
-}
+} // namespace kirino::dvr

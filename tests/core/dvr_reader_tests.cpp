@@ -285,6 +285,27 @@ void test_slow_reader_fails_without_stopping_other_consumers() {
   kirino_dvr_release(d);
 }
 
+void test_later_recording_source_failure_does_not_change_sealed_dvr_eof() {
+  auto d = create(reader_limits(188 * 32, 0));
+  Stream s;
+  initial(s);
+  size_t at = 0;
+  append(d, s, at);
+  auto pos = d->index->points().back().position;
+  KirinoDVRWindowResult w{};
+  CHECK_EQ(kirino_dvr_enter(d, &pos, &w), KIRINO_OK);
+  KirinoDVRReaderResult out{};
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out), KIRINO_OK);
+  CHECK(out.reader);
+  CHECK_EQ(kirino_dvr_finish(d, KIRINO_DVR_INPUT_FAILED), KIRINO_OK);
+  auto src = kirino_dvr_reader_source(out.reader);
+  Bytes data(20000);
+  CHECK_EQ(src.read(src.context, data.data(), data.size()).status, KIRINO_OK);
+  CHECK_EQ(src.read(src.context, data.data(), data.size()).status, KIRINO_END);
+  kirino_dvr_reader_release(out.reader);
+  kirino_dvr_release(d);
+}
+
 int main() {
   try {
     test_fixed_window_preserves_past_and_counts_existing_lookahead();
@@ -297,7 +318,8 @@ int main() {
     test_bootstrap_before_epoch_boundary_is_not_admitted();
     test_zero_capacity_returns_disabled();
     test_slow_reader_fails_without_stopping_other_consumers();
-    std::cout << "dvr_reader: 10 passed\n";
+    test_later_recording_source_failure_does_not_change_sealed_dvr_eof();
+    std::cout << "dvr_reader: 11 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

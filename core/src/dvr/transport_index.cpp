@@ -79,9 +79,10 @@ void TransportIndex::table(const analysis::TableKey &key, const analysis::Table 
           current.emplace(service, pid);
     }
     for (auto it = programs_.begin(); it != programs_.end();) {
-      if (!current.contains(it->first) || current.at(it->first) != it->second.pmt_pid)
+      if (!current.contains(it->first) || current.at(it->first) != it->second.pmt_pid) {
+        boundary(it->second);
         it = programs_.erase(it);
-      else
+      } else
         ++it;
     }
     for (auto [service, pid] : current) {
@@ -133,8 +134,8 @@ void TransportIndex::table(const analysis::TableKey &key, const analysis::Table 
 void TransportIndex::boundary(Program &p) {
   if (p.epoch == UINT64_MAX)
     throw api::Error{KIRINO_LIMIT};
-  while (boundaries_.size() >= limits_.max_index_entries)
-    boundaries_.pop_front();
+  if (boundaries_.size() >= limits_.max_index_entries)
+    throw api::Error{KIRINO_LIMIT};
   boundaries_.push_back(
       {p.service, p.epoch, current_offset_, metadata_->reserve(sizeof(Boundary) + 64)});
   ++p.epoch;
@@ -206,6 +207,8 @@ void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint
   if (bootstrap < std::max(retained_begin_, program.epoch_start) ||
       pes.offset - bootstrap > limits_.max_bootstrap_bytes)
     return;
+  if (protected_window_ && points_.size() >= limits_.max_index_entries)
+    throw api::Error{KIRINO_LIMIT};
   while (points_.size() >= limits_.max_index_entries)
     points_.pop_front();
   auto charge = metadata_->reserve(sizeof(AccessPoint) + 64);
@@ -372,6 +375,28 @@ uint64_t TransportIndex::playable_end(uint64_t begin, uint64_t end) const {
     if (p.bootstrap_begin >= begin && p.end_offset <= end)
       result = std::max(result, p.end_offset);
   return result;
+}
+
+bool TransportIndex::history_intervals(const KirinoDVRPosition &start, uint64_t begin, uint64_t end,
+                                       std::vector<KirinoTSSavedRange> &out, size_t maximum) const {
+  out.clear();
+  auto epoch = start.timeline_epoch;
+  auto append = [&](uint64_t limit) {
+    if (begin == limit)
+      return true;
+    if (out.size() == maximum)
+      return false;
+    out.push_back({source_, epoch, begin, limit, false, {}});
+    begin = limit;
+    return true;
+  };
+  for (const auto &b : boundaries_)
+    if (b.service.value == start.service.value && b.offset >= begin && b.offset < end) {
+      if (!append(b.offset))
+        return false;
+      epoch = b.epoch + 1;
+    }
+  return append(end);
 }
 
 std::optional<uint64_t> TransportIndex::resolve_raw(uint64_t raw) const {

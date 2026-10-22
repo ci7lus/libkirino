@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "export_job.hpp"
 #include "api/monotonic_id.hpp"
+#include "recording_job.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -55,48 +56,71 @@ KirinoStatus export_create(KirinoDVR *d, const KirinoDVRRange *range, const char
     return KIRINO_UNSUPPORTED;
   if (d->jobs.size() >= d->limits.max_jobs)
     return KIRINO_LIMIT;
+  return admit_write_locked(d, range, path, options, ops, rap->bootstrap_begin, end_offset, rap, {},
+                            out);
+}
+
+KirinoStatus admit_write_locked(KirinoDVR *d, const KirinoDVRRange *range, const char *path,
+                                const KirinoTSWriteOptions *options, const FileOps &ops,
+                                uint64_t begin_offset, uint64_t end_offset, const AccessPoint *rap,
+                                std::shared_ptr<RecordingIngress> ingress, KirinoTSWriteJob **out) {
   return api::boundary([&] {
-    auto pin_capacity = d->store->pin_capacity(rap->bootstrap_begin, end_offset);
+    auto pin_capacity =
+        begin_offset < end_offset ? d->store->pin_capacity(begin_offset, end_offset) : 0;
     auto pin = d->export_pins->reserve(pin_capacity);
-    auto chunk = size_t(std::min(uint64_t(65424), d->limits.max_writer_queue_bytes / 188 * 188));
-    if (!chunk)
+    auto chunk =
+        begin_offset < end_offset
+            ? size_t(std::min(uint64_t(65424), d->limits.max_writer_queue_bytes / 188 * 188))
+            : 0;
+    if (begin_offset < end_offset && !chunk)
       return KIRINO_LIMIT;
     auto metadata = sizeof(KirinoTSWriteJob) + chunk + sizeof(TSWriter) +
-                    (end_offset - rap->bootstrap_begin) / (188 * 64) * sizeof(PageSlice) +
-                    2 * sizeof(PageSlice) + d->index->points().size() * sizeof(AccessPoint);
+                    (end_offset - begin_offset) / (188 * 64) * sizeof(PageSlice) +
+                    2 * sizeof(PageSlice) +
+                    (d->index ? d->index->points().size() : 0) * sizeof(AccessPoint);
     auto allocation =
         d->budget->reserve(sizeof(KirinoTSWriteJob) + sizeof(TSWriter) + sizeof(WriteControl) + 64);
     auto buffer_allocation =
         d->budget->reserve(metadata - sizeof(KirinoTSWriteJob) - sizeof(TSWriter));
-    auto result_allocation =
-        d->budget->reserve(sizeof(KirinoTSWriteResult) + std::strlen(path) + 1);
+    auto saved_capacity = ingress ? ingress->max_ranges : 1;
+    auto result_allocation = d->budget->reserve(sizeof(KirinoTSWriteResult) + std::strlen(path) +
+                                                1 + saved_capacity * sizeof(KirinoTSSavedRange));
     auto job = std::make_unique<KirinoTSWriteJob>();
     auto result = std::make_unique<KirinoTSWriteResult>();
     result->lease = std::move(result_allocation);
     result->destination = path;
+    result->saved_ranges.reserve(saved_capacity);
     if (!api::allocate_monotonic(next_job_id, result->view.job_id))
       return KIRINO_LIMIT;
-    result->view.requested_range = *range;
-    result->view.actual_range = {rap->position, rap->position};
-    result->view.begin_offset = rap->bootstrap_begin;
+    result->view.source_observation = d->normalization_observation;
+    if (range)
+      result->view.requested_range = *range;
+    if (rap)
+      result->view.actual_range = {rap->position, rap->position};
+    result->view.bootstrap_reason = rap ? KIRINO_DVR_AVAILABLE : KIRINO_DVR_INSUFFICIENT_BOOTSTRAP;
+    result->view.recording = bool(ingress);
+    result->view.live_edge = ingress && !rap;
+    result->view.begin_offset = begin_offset;
     result->view.destination = result->destination.c_str();
     job->lease = std::move(allocation);
     job->buffer_lease = std::move(buffer_allocation);
     job->pin_quota = std::move(pin);
     job->scratch.resize(chunk);
-    job->receipts.reserve(d->index->points().size());
-    for (const auto &p : d->index->points())
-      if (p.position.service.value == begin.service.value &&
-          p.position.timeline_epoch == begin.timeline_epoch && p.end_offset <= end_offset &&
-          p.pes_offset >= rap->pes_offset)
-        job->receipts.push_back(p);
+    job->receipts.reserve((d->index ? d->index->points().size() : 0));
+    if (d->index)
+      for (const auto &p : d->index->points())
+        if ((!range || p.position.service.value == range->begin.service.value) &&
+            p.end_offset <= end_offset && p.pes_offset >= begin_offset)
+          job->receipts.push_back(p);
     job->writer = std::make_unique<TSWriter>(ops);
-    job->cursor = rap->bootstrap_begin;
+    job->cursor = begin_offset;
     job->end_offset = end_offset;
     job->options = options ? *options : KirinoTSWriteOptions{};
+    job->control->recording = std::move(ingress);
     d->jobs.emplace(result->view.job_id, job->control);
     try {
-      job->pages = d->store->pin(job->cursor, end_offset);
+      if (begin_offset < end_offset)
+        job->pages = d->store->pin(job->cursor, end_offset);
     } catch (...) {
       d->jobs.erase(result->view.job_id);
       throw;
@@ -123,34 +147,90 @@ KirinoTSWriteJob::~KirinoTSWriteJob() {
 void KirinoTSWriteJob::finish(KirinoTSWriteEnd end, int error) {
   if (terminal)
     return;
+  auto ingress = control->recording;
+  if (ingress) {
+    std::lock_guard lock(ingress->mutex);
+    if ((end == KIRINO_TS_CANCELLED || end == KIRINO_TS_FINISHED) && ingress->ended &&
+        (ingress->end == KIRINO_TS_QUEUE_LIMIT || ingress->end == KIRINO_TS_INPUT_FAILED))
+      end = ingress->end;
+    if (!ingress->ended) {
+      ingress->ended = true;
+      ingress->end = end;
+    }
+  }
   auto &view = result->view;
   view.end = end;
   view.io_errno = error;
   writer->finish(view, options.synchronize_to_storage);
   view.end_offset = view.begin_offset + view.complete_packet_bytes;
+  bool mixed_time = false;
   for (const auto &p : receipts)
     if (p.end_offset <= view.end_offset) {
+      if (p.position.timeline_epoch != view.actual_range.begin.timeline_epoch)
+        mixed_time = true;
       view.has_actual_range = true;
-      if (view.actual_range.end.pts90k <= p.position.pts90k) {
+      if (view.actual_range.end.pts90k <= p.position.pts90k && p.position.pts90k < INT64_MAX) {
         view.actual_range.end = p.position;
         ++view.actual_range.end.pts90k;
       }
     }
+  if (mixed_time)
+    view.has_actual_range = false;
   view.partial_file =
       view.destination_created && view.end != KIRINO_TS_COMPLETED && view.end != KIRINO_TS_FINISHED;
   {
     std::lock_guard lock(owner->mutex);
+    if (ingress) {
+      std::lock_guard ingress_lock(ingress->mutex);
+      auto accepted = ingress->accepted_end - ingress->initial_begin;
+      view.unsaved_accepted_bytes =
+          accepted > view.complete_packet_bytes ? accepted - view.complete_packet_bytes : 0;
+      for (auto interval : ingress->intervals) {
+        interval.end_offset = std::min(interval.end_offset, view.end_offset);
+        if (interval.begin_offset >= interval.end_offset)
+          continue;
+        for (const auto &p : receipts)
+          if (p.pes_offset >= interval.begin_offset && p.end_offset <= interval.end_offset) {
+            if (!interval.has_observed_time)
+              interval.observed_time = {p.position, p.position};
+            interval.has_observed_time = true;
+            if (p.position.pts90k < interval.observed_time.begin.pts90k)
+              interval.observed_time.begin = p.position;
+            if (p.position.pts90k >= interval.observed_time.end.pts90k &&
+                p.position.pts90k < INT64_MAX) {
+              interval.observed_time.end = p.position;
+              ++interval.observed_time.end.pts90k;
+            }
+          }
+        result->saved_ranges.push_back(interval);
+      }
+    } else if (view.complete_packet_bytes) {
+      result->saved_ranges.push_back({view.requested_range.begin.source,
+                                      view.requested_range.begin.timeline_epoch, view.begin_offset,
+                                      view.end_offset, view.has_actual_range, view.actual_range});
+    }
+    if (ingress && (result->saved_ranges.size() > 1 || view.end_offset > end_offset))
+      view.has_actual_range = false;
+    view.saved_ranges = result->saved_ranges.data();
+    view.saved_range_count = result->saved_ranges.size();
     for (auto &page : pages)
       kirino::dvr::BytePageRing::unpin(page);
     pages.clear();
     pin_quota.reset();
     owner->jobs.erase(result->view.job_id);
+    if (!owner->store && owner->jobs.empty()) {
+      owner->framer.reset();
+      owner->control.reset();
+    }
   }
   std::vector<kirino::dvr::PageSlice>().swap(pages);
   std::vector<kirino::dvr::AccessPoint>().swap(receipts);
   std::vector<uint8_t>().swap(scratch);
+  if (ingress)
+    ingress->release_storage();
   buffer_lease.reset();
   terminal = true;
+  control->terminal = true;
   auto previous_owner = owner;
   owner = nullptr;
   kirino_dvr_release(previous_owner);
@@ -171,6 +251,36 @@ KirinoStatus KirinoTSWriteJob::step() {
       return KIRINO_END;
     }
     opened = true;
+  }
+  if (control->recording && cursor == end_offset) {
+    auto ingress = control->recording;
+    std::span<const uint8_t> bytes;
+    bool ended;
+    KirinoTSWriteEnd end;
+    bytes = ingress->peek();
+    {
+      std::lock_guard queue_lock(ingress->mutex);
+      ended = ingress->ended;
+      end = ingress->end;
+    }
+    if (bytes.empty()) {
+      if (ended) {
+        finish(end);
+        return KIRINO_END;
+      }
+      return KIRINO_AGAIN;
+    }
+    auto error = writer->write(bytes, control->cancelled);
+    if (error) {
+      finish(error == ECANCELED ? KIRINO_TS_CANCELLED : KIRINO_TS_WRITE_FAILED, error);
+      return KIRINO_END;
+    }
+    ingress->acknowledge(bytes.size());
+    if (control->cancelled) {
+      finish(KIRINO_TS_CANCELLED);
+      return KIRINO_END;
+    }
+    return KIRINO_OK;
   }
   auto n = size_t(std::min(uint64_t(scratch.size()), end_offset - cursor));
   size_t copied = 0;
@@ -205,7 +315,7 @@ KirinoStatus KirinoTSWriteJob::step() {
     finish(KIRINO_TS_CANCELLED);
     return KIRINO_END;
   }
-  if (cursor == end_offset) {
+  if (cursor == end_offset && !control->recording) {
     finish(KIRINO_TS_COMPLETED);
     return KIRINO_END;
   }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "api/status_boundary.hpp"
 #include "dvr/archive.hpp"
+#include "dvr/recording_job.hpp"
 #include "dvr/transport_index.hpp"
 extern "C" {
 KirinoStatus kirino_dvr_create(KirinoSourceIdentity *identity, const KirinoDVRLimits *limits,
@@ -35,6 +36,11 @@ KirinoStatus kirino_dvr_feed(KirinoDVR *d, const uint8_t *bytes, size_t size, ui
           return;
         d->finished = true;
         d->reason = status == KIRINO_LIMIT ? KIRINO_DVR_LIMIT : KIRINO_DVR_INPUT_FAILED;
+        for (auto &[id, job] : d->jobs) {
+          (void)id;
+          if (job->recording)
+            job->recording->finish(KIRINO_TS_INPUT_FAILED);
+        }
         d->changed.notify_all();
       });
 }
@@ -50,6 +56,12 @@ KirinoStatus kirino_dvr_finish(KirinoDVR *d, KirinoDVRReason reason) {
         d->framer->feed({}, d->framer->next_offset(), true, *d);
       d->finished = true;
       d->reason = reason;
+      for (auto &[id, job] : d->jobs) {
+        (void)id;
+        if (job->recording)
+          job->recording->finish(reason == KIRINO_DVR_INPUT_FAILED ? KIRINO_TS_INPUT_FAILED
+                                                                   : KIRINO_TS_INPUT_ENDED);
+      }
       d->changed.notify_all();
     }
     return KIRINO_OK;
@@ -122,6 +134,7 @@ KirinoStatus kirino_dvr_enter(KirinoDVR *d, const KirinoDVRPosition *pos,
                anchor + future,
                std::min(d->store->end(), anchor + future),
                0};
+  d->index->protect_window(true);
   d->window.playable_end = d->index->playable_end(d->read_begin(), d->read_end());
   if (d->store->end() >= d->window.limit_offset)
     d->seal_future();
@@ -135,6 +148,8 @@ KirinoStatus kirino_dvr_resume_rolling(KirinoDVR *d) {
   std::lock_guard lock(d->mutex);
   if (d->window.state == KIRINO_DVR_SEALED)
     return KIRINO_END;
+  if (d->index)
+    d->index->protect_window(false);
   d->window = {};
   d->reason = d->store ? KIRINO_DVR_AVAILABLE : KIRINO_DVR_DISABLED;
   return KIRINO_OK;

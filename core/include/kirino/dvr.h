@@ -129,7 +129,29 @@ typedef enum {
 } KirinoTSWriteEnd;
 
 typedef struct {
+  KirinoSourceID source;
+  uint64_t transport_epoch, begin_offset, end_offset;
+  bool has_observed_time;
+  KirinoDVRRange observed_time;
+} KirinoTSSavedRange;
+
+typedef enum { KIRINO_DVR_RECORD_LIVE_EDGE, KIRINO_DVR_RECORD_POSITION } KirinoDVRRecordingKind;
+
+typedef struct {
+  KirinoDVRRecordingKind kind;
+  KirinoDVRPosition position;
+} KirinoDVRRecordingStart;
+
+typedef struct {
   uint64_t job_id;
+  /** Normalized packet acquisition; independent of SI observer acquisitions. */
+  KirinoObservationID source_observation;
+  bool recording, live_edge;
+  /** Original bootstrap proven at admission; live-edge bytes may lack it. */
+  KirinoDVRReason bootstrap_reason;
+  uint64_t unsaved_accepted_bytes;
+  const KirinoTSSavedRange *saved_ranges;
+  size_t saved_range_count;
   KirinoDVRRange requested_range, actual_range;
   bool has_actual_range;
   uint64_t begin_offset, end_offset, complete_packet_bytes, file_size;
@@ -142,6 +164,9 @@ typedef struct {
 
 KirinoStatus kirino_dvr_export_create(KirinoDVR *, const KirinoDVRRange *, const char *,
                                       const KirinoTSWriteOptions *, KirinoTSWriteJob **);
+KirinoStatus kirino_dvr_record_create(KirinoDVR *, const KirinoDVRRecordingStart *, const char *,
+                                      const KirinoTSWriteOptions *, KirinoTSWriteJob **);
+KirinoStatus kirino_ts_write_job_finish(KirinoTSWriteJob *);
 KirinoStatus kirino_ts_write_job_step(KirinoTSWriteJob *);
 void kirino_ts_write_job_cancel(KirinoTSWriteJob *);
 KirinoStatus kirino_ts_write_job_result(KirinoTSWriteJob *, KirinoTSWriteResult **);

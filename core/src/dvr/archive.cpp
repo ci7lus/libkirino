@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "archive.hpp"
 #include "api/monotonic_id.hpp"
+#include "input/input_internal.hpp"
+#include "recording_job.hpp"
 #include "transport_index.hpp"
 #include <algorithm>
 
@@ -48,6 +50,11 @@ KirinoDVR::KirinoDVR(KirinoSourceIdentity *source, KirinoDVRLimits l)
       throw kirino::api::Error{status};
   }
   try {
+    if (capacity) {
+      auto status = kirino::next_acquisition(*identity, normalization_observation);
+      if (status != KIRINO_OK)
+        throw kirino::api::Error{status};
+    }
     if (capacity)
       index = std::make_unique<kirino::dvr::TransportIndex>(identity, id, l, budget);
   } catch (...) {
@@ -63,14 +70,29 @@ void KirinoDVR::packet(std::span<const uint8_t> bytes, uint64_t raw, size_t stri
   if (received_end > UINT64_MAX - bytes.size())
     throw kirino::api::Error{KIRINO_LIMIT};
   received_end += bytes.size();
+  for (auto &[id, job] : jobs) {
+    (void)id;
+    if (job->recording && !job->cancelled)
+      job->recording->append(bytes, offset);
+  }
+  if (!store)
+    return;
   if (window.state == KIRINO_DVR_SEALED)
     return;
   if (window.state == KIRINO_DVR_ACTIVE && offset >= window.limit_offset) {
     seal_future();
     return;
   }
-  store->append(bytes, offset);
-  index->observe(bytes, offset, raw, stride, store->begin());
+  try {
+    store->append(bytes, offset);
+    index->observe(bytes, offset, raw, stride, store->begin());
+  } catch (const kirino::api::Error &error) {
+    seal_history(error.status == KIRINO_LIMIT ? KIRINO_DVR_LIMIT : KIRINO_DVR_INPUT_FAILED, offset);
+    return;
+  } catch (const std::bad_alloc &) {
+    seal_history(KIRINO_DVR_LIMIT, offset);
+    return;
+  }
   reason = KIRINO_DVR_AVAILABLE;
   if (window.state == KIRINO_DVR_ACTIVE) {
     window.accepted_end = store->end();
@@ -81,9 +103,19 @@ void KirinoDVR::packet(std::span<const uint8_t> bytes, uint64_t raw, size_t stri
 }
 
 void KirinoDVR::gap(uint64_t) {
-  reason = KIRINO_DVR_TIMELINE_BOUNDARY;
-  if (index)
-    index->gap(store->end());
+  if (index && window.state != KIRINO_DVR_SEALED) {
+    reason = KIRINO_DVR_TIMELINE_BOUNDARY;
+    try {
+      index->gap(store->end());
+    } catch (const kirino::api::Error &) {
+      seal_history(KIRINO_DVR_LIMIT, store->end());
+    }
+  }
+  for (auto &[id, job] : jobs) {
+    (void)id;
+    if (job->recording)
+      job->recording->gap();
+  }
 }
 
 uint64_t KirinoDVR::read_begin() const {
@@ -106,5 +138,17 @@ void KirinoDVR::seal_future() {
   window.accepted_end = read_end();
   window.playable_end = index->playable_end(read_begin(), read_end());
   reason = KIRINO_DVR_FUTURE_LIMIT;
+  changed.notify_all();
+}
+
+void KirinoDVR::seal_history(KirinoDVRReason why, uint64_t end) {
+  auto begin = read_begin();
+  window.state = KIRINO_DVR_SEALED;
+  window.reason = why;
+  window.begin_offset = begin;
+  window.limit_offset = end;
+  window.accepted_end = read_end();
+  window.playable_end = index->playable_end(read_begin(), read_end());
+  reason = why;
   changed.notify_all();
 }

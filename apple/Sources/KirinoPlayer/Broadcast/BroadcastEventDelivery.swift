@@ -189,7 +189,8 @@ enum BroadcastEventProjector {
         var delta = (value & (modulus - 1)) - Int64(target)
         if delta > modulus / 2 { delta -= modulus }
         if delta < -modulus / 2 { delta += modulus }
-        return (ref.scaleNumerator < 0 ? delta <= 0 : delta >= 0) ? .due : .pending
+        let descending = Int32(ref.scaleNumerator) * Int32(ref.scaleDenominator) < 0
+        return (descending ? delta <= 0 : delta >= 0) ? .due : .pending
       case .pending: return .pending
       case .unsupported: return .unsupported
       }

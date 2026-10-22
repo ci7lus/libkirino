@@ -27,7 +27,11 @@ private func convertEvent(_ value: KirinoBroadcastEventView, storage: Informatio
     ? .init(
       contentID: value.npt.content_id, postDiscontinuity: value.npt.post_discontinuity,
       stcReference90kHz: value.npt.stc_reference_90khz, nptReference: value.npt.npt_reference,
-      scaleNumerator: value.npt.scale_numerator, scaleDenominator: value.npt.scale_denominator
+      scaleNumerator: value.npt.scale_numerator,
+      scaleDenominator: value.npt.scale_denominator,
+      completionSourceOffset: value.has_completion_source_offset
+        ? value.completion_source_offset : nil,
+      storage: storage
     ) : nil
   return ObservedBroadcastEvent(
     observation: AcquisitionIdentity(value.stamp.observation),

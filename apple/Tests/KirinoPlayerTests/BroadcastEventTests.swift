@@ -14,6 +14,12 @@ final class BroadcastEventTests: XCTestCase, @unchecked Sendable {
     func advanceOffset() { lock.withLock { value.sourceOffset = UInt64.max } }
     func replace(_ clock: BroadcastPresentationClock) { lock.withLock { value = clock } }
   }
+  private final class DeliveryReceipt: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completed = false
+    var isComplete: Bool { lock.withLock { completed } }
+    func complete() { lock.withLock { completed = true } }
+  }
   private let observation = AcquisitionIdentity(
     KirinoObservationID(source: .init(value: 42), acquisition_epoch: 1))
   private func clock(_ seconds: Int64, paused: Bool = false, offset: UInt64 = 100)
@@ -394,11 +400,18 @@ final class BroadcastEventTests: XCTestCase, @unchecked Sendable {
       try sendNPTOperation(fixture)
       evidence.sourceOffset = UInt64.max
       box.replace(evidence)
-      let premature = await nextDelivery(subscription)
-      XCTAssertNil(premature, "post-discontinuity reference used before a later PCR interval")
+      let receipt = DeliveryReceipt()
+      let next = Task {
+        let value = await self.nextDelivery(subscription)
+        receipt.complete()
+        return value
+      }
+      try await Task.sleep(for: .milliseconds(50))
+      XCTAssertFalse(
+        receipt.isComplete, "post-discontinuity reference used before a later PCR interval")
       evidence.intervalFirstPCROffset = UInt64.max
       box.replace(evidence)
-      guard case .events(let values) = await nextDelivery(subscription) else {
+      guard case .events(let values) = await next.value else {
         await subscription.cancel()
         control.disable()
         XCTFail("later PCR interval did not release NPT operation, baseline=\(inBaseline)")

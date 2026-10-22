@@ -8,9 +8,17 @@
 namespace kirino::dvr {
 struct Page {
   std::shared_ptr<Lease> lease;
+  std::shared_ptr<Lease> replacement;
+  size_t pins = 0;
   const size_t size;
   std::unique_ptr<uint8_t[]> data;
-  Page(size_t bytes, const std::shared_ptr<Budget> &budget);
+  Page(size_t bytes, const std::shared_ptr<Budget> &budget, std::shared_ptr<Lease> credit = {});
+};
+
+struct PageSlice {
+  std::shared_ptr<Page> page;
+  size_t offset, count;
+  uint64_t logical_offset;
 };
 
 class BytePageRing {
@@ -29,6 +37,9 @@ public:
   void append(std::span<const uint8_t>, uint64_t absolute_offset);
   size_t copy(uint64_t absolute_offset, std::span<uint8_t>) const;
   std::shared_ptr<const Page> page_at(uint64_t absolute_offset) const;
+  size_t pin_capacity(uint64_t begin, uint64_t end) const;
+  std::vector<PageSlice> pin(uint64_t begin, uint64_t end);
+  static void unpin(PageSlice &);
 
   uint64_t begin() const { return begin_; }
 

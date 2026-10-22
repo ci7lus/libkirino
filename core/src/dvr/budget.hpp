@@ -19,6 +19,7 @@ class Lease {
 
 public:
   ~Lease();
+  void commit();
   Lease(const Lease &) = delete;
   Lease &operator=(const Lease &) = delete;
 };

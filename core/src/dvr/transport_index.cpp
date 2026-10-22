@@ -340,6 +340,7 @@ const AccessPoint *TransportIndex::find(const KirinoDVRPosition &pos) const {
   for (const auto &p : points_)
     if (p.position.dvr_id == pos.dvr_id && p.position.source.value == pos.source.value &&
         p.position.service.value == pos.service.value &&
+        p.position.service.source.value == pos.service.source.value &&
         p.position.timeline_epoch == pos.timeline_epoch && p.position.pts90k == pos.pts90k &&
         p.pes_offset == pos.pes_offset)
       return &p;

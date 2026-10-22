@@ -5,16 +5,22 @@
 #include "transport/ts_framer.hpp"
 #include <atomic>
 #include <condition_variable>
+#include <map>
 
 namespace kirino::dvr {
 class TransportIndex;
-}
+
+struct WriteControl {
+  std::atomic<bool> cancelled{false};
+};
+} // namespace kirino::dvr
 
 struct KirinoDVR : kirino::transport::PacketSink {
   std::atomic<size_t> references{1};
   KirinoDVRLimits limits;
   uint64_t id = 0, received_end = 0;
   size_t reader_count = 0;
+  std::map<uint64_t, std::shared_ptr<kirino::dvr::WriteControl>> jobs;
   KirinoDVRWindowResult window{};
   KirinoSourceIdentity *identity = nullptr;
   std::shared_ptr<kirino::dvr::Budget> budget;
@@ -22,7 +28,7 @@ struct KirinoDVR : kirino::transport::PacketSink {
   std::unique_ptr<kirino::dvr::BytePageRing> store;
   std::unique_ptr<kirino::transport::TSFramer> framer;
   std::unique_ptr<kirino::dvr::TransportIndex> index;
-  std::shared_ptr<kirino::dvr::Budget> snapshots, readers;
+  std::shared_ptr<kirino::dvr::Budget> snapshots, readers, export_pins;
   mutable std::mutex mutex;
   std::condition_variable changed;
   bool finished = false;

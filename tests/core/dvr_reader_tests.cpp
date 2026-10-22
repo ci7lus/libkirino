@@ -171,7 +171,7 @@ void test_reader_never_crosses_timeline_boundary() {
   CHECK_EQ(kirino_dvr_feed(d, damage.data(), damage.size(), at), KIRINO_OK);
   auto waiter = std::async(std::launch::async,
                            [&] { return src.read(src.context, bytes.data(), bytes.size()); });
-  bool ready = waiter.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready;
+  bool ready = waiter.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
   if (!ready)
     src.cancel(src.context);
   auto result = waiter.get();

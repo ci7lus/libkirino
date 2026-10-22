@@ -64,6 +64,10 @@ void kirino_dvr_cancel(KirinoDVR *d) {
     d->finished = true;
     d->reason = KIRINO_DVR_CANCELLED;
   }
+  for (auto &[id, job] : d->jobs) {
+    (void)id;
+    job->cancelled = true;
+  }
   d->changed.notify_all();
 }
 

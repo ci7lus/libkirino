@@ -11,6 +11,8 @@ typedef struct KirinoDVR KirinoDVR;
 typedef struct KirinoDVRBytes KirinoDVRBytes;
 typedef struct KirinoDVRSnapshot KirinoDVRSnapshot;
 typedef struct KirinoDVRReader KirinoDVRReader;
+typedef struct KirinoTSWriteJob KirinoTSWriteJob;
+typedef struct KirinoTSWriteResult KirinoTSWriteResult;
 
 typedef enum {
   KIRINO_DVR_AVAILABLE,
@@ -107,6 +109,47 @@ void kirino_dvr_snapshot_retain(KirinoDVRSnapshot *);
 void kirino_dvr_snapshot_release(KirinoDVRSnapshot *);
 KirinoStatus kirino_dvr_position(const KirinoDVRSnapshot *, size_t range_index, KirinoTime,
                                  KirinoDVRPosition *);
+
+typedef struct {
+  bool synchronize_to_storage;
+} KirinoTSWriteOptions;
+
+typedef enum {
+  KIRINO_TS_COMPLETED,
+  KIRINO_TS_FINISHED,
+  KIRINO_TS_CANCELLED,
+  KIRINO_TS_INPUT_ENDED,
+  KIRINO_TS_INPUT_FAILED,
+  KIRINO_TS_QUEUE_LIMIT,
+  KIRINO_TS_OPEN_FAILED,
+  KIRINO_TS_WRITE_FAILED,
+  KIRINO_TS_FLUSH_FAILED,
+  KIRINO_TS_CLOSE_FAILED,
+  KIRINO_TS_STORAGE_SYNC_FAILED
+} KirinoTSWriteEnd;
+
+typedef struct {
+  uint64_t job_id;
+  KirinoDVRRange requested_range, actual_range;
+  bool has_actual_range;
+  uint64_t begin_offset, end_offset, complete_packet_bytes, file_size;
+  bool destination_created, partial_file;
+  KirinoTSWriteEnd end;
+  int io_errno, flush_errno, close_errno, sync_errno;
+  bool flush_completed, close_completed, storage_sync_completed;
+  const char *destination;
+} KirinoTSWriteResultView;
+
+KirinoStatus kirino_dvr_export_create(KirinoDVR *, const KirinoDVRRange *, const char *,
+                                      const KirinoTSWriteOptions *, KirinoTSWriteJob **);
+KirinoStatus kirino_ts_write_job_step(KirinoTSWriteJob *);
+void kirino_ts_write_job_cancel(KirinoTSWriteJob *);
+KirinoStatus kirino_ts_write_job_result(KirinoTSWriteJob *, KirinoTSWriteResult **);
+void kirino_ts_write_job_retain(KirinoTSWriteJob *);
+void kirino_ts_write_job_release(KirinoTSWriteJob *);
+const KirinoTSWriteResultView *kirino_ts_write_result_view(const KirinoTSWriteResult *);
+void kirino_ts_write_result_retain(KirinoTSWriteResult *);
+void kirino_ts_write_result_release(KirinoTSWriteResult *);
 
 /* Limits count retained page capacity, not a duration or a process RSS limit.
  * A zero past limit disables history regardless of the future limit. */

@@ -31,6 +31,7 @@ KirinoDVR::KirinoDVR(KirinoSourceIdentity *source, KirinoDVRLimits l)
   auto capacity = kirino::dvr::history_capacity(l);
   snapshots = std::make_shared<kirino::dvr::Budget>(size_t(l.max_snapshot_bytes));
   readers = std::make_shared<kirino::dvr::Budget>(size_t(l.max_reader_bytes));
+  export_pins = std::make_shared<kirino::dvr::Budget>(size_t(l.max_export_pin_bytes));
   if (capacity) {
     control = budget->reserve(sizeof(KirinoDVR) + sizeof(kirino::transport::TSFramer));
     store = std::make_unique<kirino::dvr::BytePageRing>(capacity, budget);

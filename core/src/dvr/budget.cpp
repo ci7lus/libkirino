@@ -31,6 +31,14 @@ size_t Budget::storage() const {
   return used_ - reserved_;
 }
 
+void Lease::commit() {
+  std::lock_guard lock(budget_->mutex_);
+  if (kind_ == LeaseKind::reservation) {
+    budget_->reserved_ -= bytes_;
+    kind_ = LeaseKind::storage;
+  }
+}
+
 Lease::~Lease() {
   std::lock_guard lock(budget_->mutex_);
   budget_->used_ -= bytes_;

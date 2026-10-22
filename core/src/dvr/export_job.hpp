@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include "archive.hpp"
+#include "transport_index.hpp"
+#include "ts_writer.hpp"
+#include <string>
+
+struct KirinoTSWriteResult {
+  std::atomic<size_t> references{1};
+  std::shared_ptr<kirino::dvr::Lease> lease;
+  std::string destination;
+  KirinoTSWriteResultView view{};
+};
+
+struct KirinoTSWriteJob {
+  std::atomic<size_t> references{1};
+  std::shared_ptr<kirino::dvr::WriteControl> control =
+      std::make_shared<kirino::dvr::WriteControl>();
+  std::mutex io;
+  KirinoDVR *owner = nullptr;
+  std::shared_ptr<kirino::dvr::Lease> lease, buffer_lease, pin_quota;
+  std::unique_ptr<kirino::dvr::TSWriter> writer;
+  KirinoTSWriteResult *result = nullptr;
+  std::vector<kirino::dvr::PageSlice> pages;
+  std::vector<kirino::dvr::AccessPoint> receipts;
+  std::vector<uint8_t> scratch;
+  uint64_t cursor = 0, end_offset = 0;
+  bool opened = false, terminal = false;
+  KirinoTSWriteOptions options{};
+  ~KirinoTSWriteJob();
+  KirinoStatus step();
+  void finish(KirinoTSWriteEnd, int error = 0);
+};
+
+namespace kirino::dvr {
+KirinoStatus export_create(KirinoDVR *, const KirinoDVRRange *, const char *,
+                           const KirinoTSWriteOptions *, const FileOps &, KirinoTSWriteJob **);
+}

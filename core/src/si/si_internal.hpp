@@ -5,6 +5,7 @@
 #include "detail/table_parser.hpp"
 #include "detail/time_table.hpp"
 #include "si_work.hpp"
+#include "transport/ts_framer.hpp"
 #include <atomic>
 #include <compare>
 #include <deque>
@@ -195,14 +196,14 @@ struct KirinoAnalysis {
   std::set<uint16_t> pmt_pids;
   std::map<kirino::analysis::TableKey, kirino::analysis::Table> tables;
   std::optional<kirino::analysis::TableKey> current_pat;
-  std::deque<uint8_t> framing;
+  kirino::transport::TSFramer framer;
   std::map<uint16_t, unsigned> partial_kinds;
-  uint64_t front_offset = 0, next_offset = 0, input_bytes = 0, invalid_sections = 0, sequence = 0,
-           clock_offset = 0, clock_sequence = 0, roster_revision = 0;
+  uint64_t next_offset = 0, input_bytes = 0, invalid_sections = 0, sequence = 0, clock_offset = 0,
+           clock_sequence = 0, roster_revision = 0;
   KirinoTime broadcast_time{};
   uint32_t limited_kinds = 0, stale_kinds = 0;
   uint64_t discarded_input_bytes = 0, evicted_sections = 0;
-  size_t stride = 0, skip = 0, catalog_sections = 0;
+  size_t catalog_sections = 0;
   uint64_t collection_revision = 0;
   uint64_t media_content_revision = 0;
   uint64_t roster_owner = 0;
@@ -228,6 +229,7 @@ struct KirinoAnalysis {
   void discard_input(size_t remaining);
   void changed(bool content);
   void pump(bool eof = false);
+  void feed_framing(std::span<const uint8_t>, uint64_t, bool eof = false);
   void observe(std::span<const uint8_t>, uint64_t);
   void accept(const kirino::broadcast::TSSectionObservation &);
   KirinoSISnapshot *snapshot(uint32_t flags);

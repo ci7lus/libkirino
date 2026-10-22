@@ -80,7 +80,8 @@ KirinoAnalysis::~KirinoAnalysis() {
 }
 
 size_t KirinoAnalysis::retained_bytes() const {
-  return budget->usage().wire + framing.size() + assembler.retained_bytes() - broadcast_retained;
+  return budget->usage().wire + framer.buffered_bytes() + assembler.retained_bytes() -
+         broadcast_retained;
 }
 
 size_t KirinoAnalysis::section_count() const { return catalog_sections; }
@@ -90,72 +91,31 @@ void KirinoAnalysis::enforce_limits() const {
     throw Limit{};
 }
 
-void KirinoAnalysis::pump(bool eof) {
-  for (;;) {
-    if (skip) {
-      auto count = std::min(skip, framing.size());
-      for (size_t i = 0; i < count; ++i)
-        framing.pop_front();
-      skip -= count;
-      front_offset += count;
-      if (skip)
-        return;
+void KirinoAnalysis::feed_framing(std::span<const uint8_t> bytes, uint64_t offset, bool eof) {
+  struct Sink final : kirino::transport::PacketSink {
+    KirinoAnalysis &analysis;
+
+    explicit Sink(KirinoAnalysis &a) : analysis(a) {}
+
+    void packet(std::span<const uint8_t> bytes, uint64_t offset, size_t) override {
+      analysis.observe(bytes, offset);
     }
-    if (framing.empty())
-      return;
-    if (!stride) {
-      if (framing.front() != 0x47) {
-        framing.pop_front();
-        ++front_offset;
-        continue;
-      }
-      for (size_t candidate : {188, 192, 204})
-        if (framing.size() > 2 * candidate && framing[candidate] == 0x47 &&
-            framing[2 * candidate] == 0x47) {
-          stride = candidate;
-          break;
-        }
-      if (!stride && eof && framing.size() >= 188) {
-        for (size_t candidate : {188, 192, 204})
-          if (framing.size() > candidate && framing[candidate] == 0x47) {
-            stride = candidate;
-            break;
-          }
-        if (!stride && framing.size() < 376)
-          stride = 188;
-      }
-      if (!stride) {
-        if (framing.size() < 409)
-          return;
-        framing.pop_front();
-        ++front_offset;
-        continue;
-      }
+
+    void gap(uint64_t) override {
+      kirino::timing::clock_attempt(analysis, [](auto &clock) { clock.discontinuity(); });
+      analysis.assembler.reset();
+      analysis.broadcast_retained = 0;
+      if (analysis.broadcast)
+        analysis.broadcast->note_gap(KIRINO_ACQUISITION_REASON_INCOMPLETE);
+      analysis.partial_kinds.clear();
+      analysis.refresh_state();
     }
-    if (framing.size() < 188)
-      return;
-    if (framing.front() != 0x47) {
-      stride = 0;
-      kirino::timing::clock_attempt(*this, [](auto &clock) { clock.discontinuity(); });
-      assembler.reset();
-      broadcast_retained = 0;
-      if (broadcast)
-        broadcast->note_gap(KIRINO_ACQUISITION_REASON_INCOMPLETE);
-      partial_kinds.clear();
-      refresh_state();
-      continue;
-    }
-    std::array<uint8_t, 188> packet;
-    for (size_t i = 0; i < 188; ++i) {
-      packet[i] = framing.front();
-      framing.pop_front();
-    }
-    auto offset = front_offset;
-    front_offset += 188;
-    skip = stride - 188;
-    observe(packet, offset);
-  }
+  } sink(*this);
+
+  framer.feed(bytes, offset, eof, sink);
 }
+
+void KirinoAnalysis::pump(bool eof) { feed_framing({}, next_offset, eof); }
 
 void KirinoAnalysis::observe(std::span<const uint8_t> packet, uint64_t offset) {
   if (sequence == UINT64_MAX)
@@ -292,8 +252,8 @@ void KirinoAnalysis::reset_epoch(uint64_t offset, KirinoObservationID next) {
   tables.clear();
   current_pat.reset();
   partial_kinds.clear();
-  framing.clear();
-  stride = skip = catalog_sections = 0;
+  framer.clear();
+  catalog_sections = 0;
   content_cache.reset();
   program_cache.reset();
   typed_roster_cache.reset();
@@ -307,7 +267,7 @@ void KirinoAnalysis::reset_epoch(uint64_t offset, KirinoObservationID next) {
   if (config.observe_clock && !programs_only && !clocks)
     summary.clock_mapping = {KIRINO_ACQUISITION_STALE, KIRINO_ACQUISITION_REASON_LIMIT};
   kirino::timing::clock_attempt(*this, [&](auto &clock) { clock.reset(offset); });
-  front_offset = next_offset = offset;
+  next_offset = offset;
   has_offset = true;
   input_bytes = invalid_sections = sequence = clock_offset = clock_sequence = 0;
   discarded_input_bytes = evicted_sections = 0;
@@ -371,17 +331,15 @@ void KirinoAnalysis::discard_input(size_t remaining) {
   // observation interval and reacquire from the next sync boundary.
   kirino::timing::clock_attempt(*this, [](auto &clock) { clock.pressure(); });
   discarded_input_bytes +=
-      std::min(uint64_t(remaining + framing.size()), UINT64_MAX - discarded_input_bytes);
+      std::min(uint64_t(remaining + framer.buffered_bytes()), UINT64_MAX - discarded_input_bytes);
   input_bytes += std::min(uint64_t(remaining), UINT64_MAX - input_bytes);
   next_offset += remaining;
-  front_offset = next_offset;
-  framing.clear();
+  framer.clear();
   assembler.reset();
   broadcast_retained = 0;
   if (broadcast)
     broadcast->note_gap(KIRINO_ACQUISITION_REASON_INCOMPLETE);
   partial_kinds.clear();
-  stride = skip = 0;
   limited_kinds |= 31;
   refresh_state();
 }

@@ -13,7 +13,7 @@ template <class F> KirinoStatus boundary(KirinoAnalysis *a, F &&run) noexcept {
     a->terminal = status;
     a->finished = true;
     if (status == KIRINO_LIMIT) {
-      a->framing.clear();
+      a->framer.clear();
       a->assembler.reset();
       a->partial_kinds.clear();
     }
@@ -54,7 +54,6 @@ KirinoStatus kirino_analysis_feed(KirinoAnalysis *a, const uint8_t *data, size_t
     if (!a->has_offset) {
       kirino::timing::clock_attempt(*a, [&](auto &clock) { clock.first_offset(offset); });
       a->has_offset = true;
-      a->front_offset = offset;
       a->next_offset = offset;
     }
     size_t n = 0;
@@ -66,19 +65,16 @@ KirinoStatus kirino_analysis_feed(KirinoAnalysis *a, const uint8_t *data, size_t
         auto retained = a->retained_bytes();
         if (retained >= a->config.max_bytes)
           throw kirino::analysis::Limit{};
-        size_t target = a->stride ? 188 : 409;
         size_t input_left =
             finite
                 ? size_t(std::min<uint64_t>(a->config.max_input_bytes - a->input_bytes, SIZE_MAX))
                 : SIZE_MAX;
         size_t count = std::min(
-            {size - n, target - a->framing.size(), a->config.max_bytes - retained, input_left});
-        for (size_t i = 0; i < count; ++i)
-          a->framing.push_back(data[n + i]);
+            {size - n, a->framer.input_capacity(), a->config.max_bytes - retained, input_left});
         a->input_bytes += std::min(uint64_t(count), UINT64_MAX - a->input_bytes);
         a->next_offset += count;
         n += count;
-        a->pump();
+        a->feed_framing({data + n - count, count}, a->next_offset - count);
         a->enforce_limits();
       }
     } catch (const kirino::analysis::Limit &) {
@@ -127,7 +123,7 @@ KirinoStatus kirino_analysis_finish(KirinoAnalysis *a) {
     return a->terminal;
   return boundary(a, [&] {
     a->pump(true);
-    a->framing.clear();
+    a->framer.clear();
     a->finished = true;
     a->refresh_state();
     return KIRINO_OK;

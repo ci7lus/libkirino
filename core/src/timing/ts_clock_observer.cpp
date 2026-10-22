@@ -405,7 +405,7 @@ void ClockJournal::observe(std::span<const uint8_t> packet, uint64_t offset, uin
   const bool first = !first_packet;
   if (!first_packet) {
     first_packet = true;
-    if (origin && offset != (analysis.stride == 192 ? 4u : 0u)) {
+    if (origin && offset != (analysis.framer.stride() == 192 ? 4u : 0u)) {
       origin = false;
       changed();
     }

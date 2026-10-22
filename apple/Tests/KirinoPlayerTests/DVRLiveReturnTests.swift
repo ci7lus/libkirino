@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreMedia
+import Foundation
+import KirinoAppleBridge
+import XCTest
+
+@testable import KirinoPlayer
+
+final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
+  func testCatchUpKeepsCurrentWorkerAndUsesPresentationInsteadOfEnqueue() async throws {
+    let h = try await DVRPlaybackHarness()
+    addTeardownBlock {
+      await h.session.stop()
+      _ = await h.dvr.cancel()
+      h.server.stop()
+    }
+    try await h.session.play()
+    let ready = ContinuousClock.now + .seconds(3)
+    while await h.session.presentationInformation().identity == nil, ContinuousClock.now < ready {
+      await Task.yield()
+    }
+    let snapshot = try await h.session.enterDVR(h.dvr)
+    let shelf = await OutputActor.run { DVRPresentationShelf() }
+    await OutputActor.run {
+      let backend = h.output.backend as! FakeOutput
+      backend.onVideoSample = { [weak backend] sample in
+        shelf.append(sample)
+        if backend?.displayedSample == nil {
+          backend?.displayedSample = sample
+          backend?.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
+        }
+      }
+    }
+    _ = try await h.session.seekDVR(to: try XCTUnwrap(snapshot.ranges.first?.begin))
+    let before = await h.session.presentationInformation()
+    let epoch = await h.session.epoch
+    let task = Task { try await h.session.returnToLive(mode: .catchUp(rate: 2)) }
+    let accelerated = ContinuousClock.now + .seconds(2)
+    while await OutputActor.run({ (h.output.backend as! FakeOutput).rate }) != 2,
+      ContinuousClock.now < accelerated
+    { try await Task.sleep(for: .milliseconds(5)) }
+    inputAssertEqual(await OutputActor.run { (h.output.backend as! FakeOutput).rate }, 2)
+    try await Task.sleep(for: .milliseconds(60))
+    let parked = await h.session.presentationInformation()
+    XCTAssertEqual(parked.position, before.position)
+    inputAssertEqual(try await h.dvr.snapshot().window, .active)
+    let deadline = ContinuousClock.now + .seconds(5)
+    while try await h.dvr.snapshot().window == .active, ContinuousClock.now < deadline {
+      await OutputActor.run { shelf.displayNext(on: h.output.backend as! FakeOutput) }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    if try await h.dvr.snapshot().window == .active { task.cancel() }
+    let result = try await task.value
+    XCTAssertEqual(result.reason, .caughtUp)
+    XCTAssertEqual(result.mode, .catchUp(rate: 2))
+    XCTAssertNotNil(result.actual)
+    inputAssertEqual(await h.session.epoch, epoch)
+    XCTAssertEqual(h.server.requests.count, 1)
+    inputAssertEqual(await OutputActor.run { (h.output.backend as! FakeOutput).rate }, 1)
+    inputAssertEqual(try await h.dvr.snapshot().window, .rolling)
+    let after = await h.session.presentationInformation()
+    XCTAssertEqual(after.identity?.scope.generation, before.identity?.scope.generation)
+  }
+  func testCancellationAndReplacementCannotRestoreOldRate() async throws {
+    let h = try await DVRPlaybackHarness()
+    addTeardownBlock {
+      await h.session.stop()
+      _ = await h.dvr.cancel()
+      h.server.stop()
+    }
+    try await h.session.play()
+    let deadline = ContinuousClock.now + .seconds(3)
+    while await h.session.presentationInformation().identity == nil, ContinuousClock.now < deadline
+    { await Task.yield() }
+    let snapshot = try await h.session.enterDVR(h.dvr)
+    await OutputActor.run {
+      let backend = h.output.backend as! FakeOutput
+      backend.onVideoSample = { [weak backend] sample in
+        if backend?.displayedSample == nil {
+          backend?.displayedSample = sample
+          backend?.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
+        }
+      }
+    }
+    _ = try await h.session.seekDVR(to: try XCTUnwrap(snapshot.ranges.first?.begin))
+    let first = Task { try await h.session.returnToLive(mode: .catchUp(rate: 2)) }
+    try await Task.sleep(for: .milliseconds(50))
+    let second = Task { try await h.session.returnToLive(mode: .catchUp(rate: 1.5)) }
+    do {
+      _ = try await first.value
+      XCTFail("replaced operation completed")
+    } catch { XCTAssertEqual(error as? PlaybackFailure, .dvr(.cancelled)) }
+    try await Task.sleep(for: .milliseconds(50))
+    inputAssertEqual(await OutputActor.run { (h.output.backend as! FakeOutput).rate }, 1.5)
+    second.cancel()
+    do {
+      _ = try await second.value
+      XCTFail("cancelled operation completed")
+    } catch { XCTAssertEqual(error as? PlaybackFailure, .dvr(.cancelled)) }
+    inputAssertEqual(await OutputActor.run { (h.output.backend as! FakeOutput).rate }, 1)
+    XCTAssertEqual(h.server.requests.count, 1)
+  }
+  func testSealedDisablesCatchUpWhileRecordingKeepsReception() async throws {
+    let h = try await DVRPlaybackHarness(futureBytes: 0)
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+      UUID().uuidString + ".ts")
+    addTeardownBlock {
+      await h.session.stop()
+      _ = await h.dvr.cancel()
+      h.server.stop()
+      try? FileManager.default.removeItem(at: url)
+    }
+    let job = try await h.dvr.record(from: .liveEdge, to: url)
+    try await h.session.play()
+    let deadline = ContinuousClock.now + .seconds(3)
+    while await h.session.presentationInformation().identity == nil, ContinuousClock.now < deadline
+    { await Task.yield() }
+    _ = try await h.session.enterDVR(h.dvr)
+    let before = await h.input.statistics()
+    do {
+      _ = try await h.session.returnToLive(mode: .catchUp(rate: 2))
+      XCTFail("sealed catchUp")
+    } catch { XCTAssertEqual(error as? PlaybackFailure, .dvr(.rejected(.futureLimit))) }
+    h.server.sendLive(h.data)
+    try await Task.sleep(for: .milliseconds(50))
+    inputAssertEqual(await h.input.statistics().connectionRevision, before.connectionRevision)
+    inputAssertEqual(try await h.dvr.snapshot().window, .sealed)
+    XCTAssertEqual(h.server.requests.count, 1)
+    try await job.finish()
+    let result = await job.result()
+    XCTAssertGreaterThan(result.completePacketBytes, 0)
+  }
+  func testPausedCatchUpReadmitsFrozenPositionWithoutJoiningRawLive() async throws {
+    let h = try await DVRPlaybackHarness()
+    addTeardownBlock {
+      await h.session.stop()
+      _ = await h.dvr.cancel()
+      h.server.stop()
+    }
+    try await h.session.play()
+    let deadline = ContinuousClock.now + .seconds(3)
+    while await h.session.presentationInformation().identity == nil, ContinuousClock.now < deadline
+    { await Task.yield() }
+    let snapshot = try await h.session.enterDVR(h.dvr)
+    _ = try await h.session.seekDVR(to: try XCTUnwrap(snapshot.ranges.first?.begin))
+    await h.session.pause()
+    let frozen = await h.session.presentationInformation()
+    let task = Task { try await h.session.returnToLive(mode: .catchUp(rate: 2)) }
+    try await Task.sleep(for: .milliseconds(100))
+    task.cancel()
+    _ = try? await task.value
+    let after = await h.session.presentationInformation()
+    XCTAssertEqual(after.identity?.scope.sourceID, frozen.identity?.scope.sourceID)
+    XCTAssertEqual(h.server.requests.count, 1)
+    inputAssertTrue(await h.session.state != .failed)
+  }
+  func testCatchUpRateValidation() throws {
+    for rate in [Double.nan, .infinity, -.infinity, 0, 1, -1, 2.01] {
+      XCTAssertThrowsError(try DVRReturnMode.catchUp(rate: rate).validatedRate())
+    }
+    XCTAssertEqual(try DVRReturnMode.catchUp(rate: 2).validatedRate(), 2)
+    XCTAssertEqual(try DVRReturnMode.catchUp(rate: 1.5).validatedRate(), 1.5)
+    XCTAssertEqual(try DVRReturnMode.immediate.validatedRate(), 1)
+  }
+  func testPresentationToleranceUsesBoundedCadence() {
+    XCTAssertEqual(DVRReturnPolicy.tolerance(videoDuration: CMTime(value: 1, timescale: 30)), 12000)
+    XCTAssertEqual(DVRReturnPolicy.tolerance(videoDuration: CMTime(value: 1, timescale: 120)), 9000)
+    XCTAssertEqual(DVRReturnPolicy.tolerance(videoDuration: CMTime(value: 1, timescale: 2)), 45000)
+    XCTAssertEqual(DVRReturnPolicy.tolerance(videoDuration: nil), 22500)
+  }
+}
+
+@OutputActor private final class DVRPresentationShelf {
+  private var samples: [CMSampleBuffer] = []
+  func append(_ sample: CMSampleBuffer) {
+    if samples.count < 64 { samples.append(sample) }
+  }
+  func displayNext(on backend: FakeOutput) {
+    guard !samples.isEmpty else { return }
+    let sample = samples.removeFirst()
+    backend.displayedSample = sample
+    backend.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
+  }
+}

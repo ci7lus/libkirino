@@ -46,6 +46,8 @@ class TransportIndex {
     PESProbe pes;
     CodecProbe codec;
     std::optional<uint8_t> cc;
+    std::optional<uint64_t> bootstrap;
+    uint64_t pes_bootstrap = UINT64_MAX;
     std::array<uint8_t, 188> previous{};
     bool has_previous = false;
     std::shared_ptr<Lease> lease;
@@ -111,6 +113,8 @@ public:
   const AccessPoint *find(const KirinoDVRPosition &) const;
   const AccessPoint *access_point(const KirinoDVRPosition &, uint64_t begin, uint64_t end) const;
   uint64_t boundary_end(KirinoServiceID, uint64_t epoch, uint64_t end) const;
+  std::optional<std::pair<KirinoDVRPosition, KirinoDVRPosition>>
+  selected_edge(const KirinoDVRPlaybackSelection &, uint64_t begin, uint64_t end) const;
   uint64_t playable_end(uint64_t begin, uint64_t end) const;
   bool history_intervals(const KirinoDVRPosition &, uint64_t begin, uint64_t end,
                          std::vector<KirinoTSSavedRange> &, size_t maximum) const;

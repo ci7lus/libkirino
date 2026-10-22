@@ -28,6 +28,14 @@ public actor DVRSession {
     guard case .idle = lifecycle else { throw DVRFailure.invalidOperation }
     self.input = input
     lifecycle = .starting
+    do { try await input.registerDVR(self) } catch {
+      lifecycle = .failed
+      throw error
+    }
+    guard case .starting = lifecycle, !Task.isCancelled else {
+      await input.unregisterDVR(self)
+      throw DVRFailure.cancelled
+    }
     guard configuration.buffers.pastBufferBytes > 0 else {
       lifecycle = .receiving
       return
@@ -45,6 +53,7 @@ public actor DVRSession {
       launch(scope, lease: lease)
       lifecycle = .receiving
     } catch {
+      await input.unregisterDVR(self)
       if case .starting = lifecycle { lifecycle = .failed }
       throw error
     }
@@ -131,6 +140,7 @@ public actor DVRSession {
   public func finish() async throws -> DVRSnapshot {
     if case .idle = lifecycle { throw DVRFailure.invalidOperation }
     lifecycle = .finishing
+    await input?.unregisterDVR(self)
     await stopPendingCapture()
     if let receiver, let input {
       await input.detach(receiver.lease, drain: true)
@@ -147,6 +157,7 @@ public actor DVRSession {
   }
   public func cancel() async -> DVRCancellationResult {
     lifecycle = .cancelling
+    await input?.unregisterDVR(self)
     await stopPendingCapture()
     if let native { kirino_dvr_cancel(native.handle) }
     receiver?.cancel()
@@ -305,8 +316,9 @@ public actor DVRSession {
     var window = KirinoDVRWindowResult()
     try checkDVR(kirino_dvr_window(native.handle, &window))
     if window.state != KIRINO_DVR_SEALED && captureActive {
-      try checkDVR(kirino_dvr_resume_rolling(native.handle))
-      return
+      let status = kirino_dvr_resume_rolling(native.handle)
+      if status == KIRINO_OK { return }
+      if status != KIRINO_END { try checkDVR(status) }
     }
     lifecycle = .starting
     do {

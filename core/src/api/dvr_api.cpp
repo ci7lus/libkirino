@@ -3,6 +3,50 @@
 #include "dvr/archive.hpp"
 #include "dvr/recording_job.hpp"
 #include "dvr/transport_index.hpp"
+
+namespace {
+KirinoStatus edge_locked(KirinoDVR *d, const KirinoDVRPlaybackSelection &selection,
+                         KirinoDVREdgeResult &out) {
+  out = {KIRINO_DVR_POSITION_UNAVAILABLE, {}, {}, false};
+  if (!d->index) {
+    out.reason = KIRINO_DVR_DISABLED;
+    return KIRINO_OK;
+  }
+  const auto &scope = selection.scope;
+  if (scope.dvr_id != d->id || scope.source.value != kirino_source_identity_id(d->identity).value ||
+      scope.service.source.value != scope.source.value || !scope.service.value ||
+      !scope.timeline_epoch || scope.index_revision > d->index->revision()) {
+    out.reason = KIRINO_DVR_STALE_IDENTITY;
+    return KIRINO_OK;
+  }
+  if (d->window.state == KIRINO_DVR_SEALED) {
+    out.reason = d->window.reason;
+    return KIRINO_OK;
+  }
+  if (d->finished) {
+    out.reason = d->reason;
+    return KIRINO_OK;
+  }
+  if ((selection.has_video && selection.video_pid >= 8191) ||
+      (selection.has_audio && selection.audio_pid >= 8191) ||
+      (selection.has_video && selection.has_audio && selection.video_pid == selection.audio_pid))
+    return KIRINO_INVALID_DATA;
+  if (!selection.has_video && !selection.has_audio)
+    return KIRINO_OK;
+  if (d->index->boundary_end(scope.service, scope.timeline_epoch, UINT64_MAX) != UINT64_MAX) {
+    out.reason = KIRINO_DVR_TIMELINE_BOUNDARY;
+    return KIRINO_OK;
+  }
+  auto edge = d->index->selected_edge(selection, d->read_begin(), d->read_end());
+  if (edge) {
+    out.reason = KIRINO_DVR_AVAILABLE;
+    out.begin = edge->first;
+    out.edge = edge->second;
+  }
+  return KIRINO_OK;
+}
+} // namespace
+
 extern "C" {
 KirinoStatus kirino_dvr_create(KirinoSourceIdentity *identity, const KirinoDVRLimits *limits,
                                KirinoDVR **out) {
@@ -181,6 +225,41 @@ KirinoStatus kirino_dvr_resolve_source_position(KirinoDVR *d, const KirinoDVRSou
       out->position = p.position;
       break;
     }
+  return KIRINO_OK;
+}
+
+KirinoStatus kirino_dvr_live_edge(KirinoDVR *d, const KirinoDVRPlaybackSelection *selection,
+                                  KirinoDVREdgeResult *out) {
+  if (!d || !selection || !out)
+    return KIRINO_INVALID_DATA;
+  std::lock_guard lock(d->mutex);
+  return edge_locked(d, *selection, *out);
+}
+
+KirinoStatus kirino_dvr_complete_catch_up(KirinoDVR *d, const KirinoDVRPlaybackSelection *selection,
+                                          int64_t current, int64_t tolerance,
+                                          KirinoDVREdgeResult *out) {
+  if (!d || !selection || !out || tolerance < 0 || tolerance > 45000)
+    return KIRINO_INVALID_DATA;
+  std::lock_guard lock(d->mutex);
+  auto status = edge_locked(d, *selection, *out);
+  if (status != KIRINO_OK || out->reason != KIRINO_DVR_AVAILABLE)
+    return status;
+  if (__int128(current) < __int128(out->begin.pts90k) - tolerance) {
+    out->reason = KIRINO_DVR_POSITION_EVICTED;
+    return KIRINO_OK;
+  }
+  auto gap = __int128(out->edge.pts90k) - current;
+  if (gap < -__int128(tolerance)) {
+    out->reason = KIRINO_DVR_POSITION_UNAVAILABLE;
+    return KIRINO_OK;
+  }
+  if (gap <= tolerance) {
+    d->index->protect_window(false);
+    d->window = {};
+    d->reason = KIRINO_DVR_AVAILABLE;
+    out->completed = true;
+  }
   return KIRINO_OK;
 }
 

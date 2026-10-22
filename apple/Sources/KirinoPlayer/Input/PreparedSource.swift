@@ -161,6 +161,10 @@ final class PreparedSource: @unchecked Sendable {
     identity = dvr.scope.identity
   }
   var isDVR: Bool { lock.withLock { dvrActive } }
+  func associatedDVR() async -> DVRSession? {
+    if let currentDVR { return currentDVR.owner }
+    return await sharedLive?.registeredDVR()
+  }
   var currentDVR: DVRPlaybackSource? { lock.withLock { dvrActive ? dvr : nil } }
   var receptionScope: DVRReceptionScope? {
     lock.withLock {

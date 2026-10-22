@@ -40,6 +40,13 @@ private final class LiveConnection: @unchecked Sendable {
 
 public actor LiveInputSession {
   let request: HTTPRequest
+  private weak var dvr: DVRSession?
+  func registerDVR(_ owner: DVRSession) throws {
+    guard dvr == nil || dvr === owner else { throw DVRFailure.invalidOperation }
+    dvr = owner
+  }
+  func registeredDVR() -> DVRSession? { dvr }
+  func unregisterDVR(_ owner: DVRSession) { if dvr === owner { dvr = nil } }
   private let configuration: LiveInputConfiguration
   nonisolated let budget: LiveInputBudget
   private var connection: LiveConnection?

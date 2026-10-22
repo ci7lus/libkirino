@@ -98,6 +98,24 @@ typedef struct {
 KirinoStatus kirino_dvr_resolve_source_position(KirinoDVR *, const KirinoDVRSourcePosition *,
                                                 KirinoDVRPositionResult *);
 KirinoStatus kirino_dvr_clear(KirinoDVR *, bool preserve_reception);
+
+typedef struct {
+  KirinoDVRPosition scope;
+  bool has_video, has_audio;
+  uint16_t video_pid, audio_pid;
+} KirinoDVRPlaybackSelection;
+
+typedef struct {
+  KirinoDVRReason reason;
+  KirinoDVRPosition begin, edge;
+  bool completed;
+} KirinoDVREdgeResult;
+
+KirinoStatus kirino_dvr_live_edge(KirinoDVR *, const KirinoDVRPlaybackSelection *,
+                                  KirinoDVREdgeResult *);
+KirinoStatus kirino_dvr_complete_catch_up(KirinoDVR *, const KirinoDVRPlaybackSelection *,
+                                          int64_t current_pts90k, int64_t tolerance90k,
+                                          KirinoDVREdgeResult *);
 KirinoStatus kirino_dvr_enter(KirinoDVR *, const KirinoDVRPosition *, KirinoDVRWindowResult *);
 KirinoStatus kirino_dvr_resume_rolling(KirinoDVR *);
 KirinoStatus kirino_dvr_reader_create(KirinoDVR *, const KirinoDVRPosition *,

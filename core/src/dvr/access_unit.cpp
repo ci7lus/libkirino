@@ -80,8 +80,10 @@ bool valid_pce(std::span<const uint8_t> frame) {
 }
 } // namespace
 
-AccessProof CodecProbe::inspect(uint8_t type, std::span<const uint8_t> bytes, uint64_t offset) {
+AccessProof CodecProbe::inspect(uint8_t type, std::span<const uint8_t> bytes, uint64_t offset,
+                                uint64_t transport_bootstrap) {
   AccessProof proof;
+  const auto context = std::min(offset, transport_bootstrap);
   if (type == 0x0f) {
     if (bytes.size() < 7 || bytes[0] != 0xff || (bytes[1] & 0xf6) != 0xf0 ||
         ((bytes[2] >> 2) & 15) >= 13 || (bytes[6] & 3))
@@ -93,11 +95,11 @@ AccessProof CodecProbe::inspect(uint8_t type, std::span<const uint8_t> bytes, ui
     auto channels = (bytes[2] & 1) << 2 | bytes[3] >> 6;
     if (!channels) {
       if (valid_pce(bytes.subspan(header, size - header)))
-        pce_ = offset;
+        pce_ = context;
       if (!pce_)
         return proof;
     }
-    return {true, channels ? offset : *pce_};
+    return {true, channels ? context : *pce_};
   }
   for (size_t i = 0; i + 4 < bytes.size();) {
     if (bytes[i] || bytes[i + 1] || bytes[i + 2] != 1) {
@@ -114,7 +116,7 @@ AccessProof CodecProbe::inspect(uint8_t type, std::span<const uint8_t> bytes, ui
     auto nal = bytes.subspan(at, std::min(size_t(2048), end - at));
     if (type == 0x02) {
       if (nal[0] == 0xb3 && nal.size() >= 8)
-        sequence_ = offset;
+        sequence_ = context;
       if (nal[0] == 0 && nal.size() >= 3 && ((nal[2] >> 3) & 7) == 1 && sequence_)
         proof = {true, *sequence_};
     } else if (type == 0x1b && !nal.empty()) {
@@ -126,13 +128,13 @@ AccessProof CodecProbe::inspect(uint8_t type, std::span<const uint8_t> bytes, ui
           break;
         auto id = r.ue();
         if (id && *id < sps_.size())
-          sps_[*id] = {true, 0, offset};
+          sps_[*id] = {true, 0, context};
         break;
       }
       case 8: {
         auto id = r.ue(), parent = r.ue();
         if (id && parent && *id < pps_.size() && *parent < sps_.size())
-          pps_[*id] = {true, *parent, offset};
+          pps_[*id] = {true, *parent, context};
         break;
       }
       case 5: {

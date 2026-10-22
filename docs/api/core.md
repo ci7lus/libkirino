@@ -190,4 +190,5 @@ static KirinoStatus send_packet(KirinoDecoder *decoder, const KirinoPacket *pack
 映像のstrideは行あたりのバイト数、PCMのstrideは1サンプル進むバイト数です。  
 プレーナーPCMでは1チャンネル分、インターリーブPCMでは全チャンネル分になります。  
 ハードウェアフレームにはCPUプレーンがなく、ネイティブ画像へのアクセスにはAppleアダプターを使います。  
-チャンネル数だけでスピーカー配置を推定しないでください。
+チャンネル数だけでスピーカー配置を推定しないでください。  
+TSの放送データは[TSガイド](../guides/ts-broadcast-data.md)、MMTのアプリケーション制御と資源はMMTガイド、履歴と保存は[DVRガイド](../guides/dvr.md)を参照してください。

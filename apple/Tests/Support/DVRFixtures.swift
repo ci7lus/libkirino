@@ -1,5 +1,8 @@
+import CoreMedia
 // SPDX-License-Identifier: MPL-2.0
 import Foundation
+
+@testable import KirinoPlayer
 
 actor DVRHeaderGate {
   private var pending: CheckedContinuation<Void, Never>?
@@ -54,4 +57,58 @@ func dvrTransport() -> Data {
     fixture.data.append(contentsOf: packet)
   }
   return fixture.data
+}
+
+final class DVRPlaybackHarness: @unchecked Sendable {
+  let server: HTTPFixtureServer
+  let input: LiveInputSession
+  let dvr: DVRSession
+  let session: PlaybackSession
+  let output: AppleOutput
+  let data: Data
+  let headerGate: DVRHeaderGate
+  init(futureBytes: Int = 4 * 1024 * 1024, fixture: String = "avc-stereo") async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    data = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/\(fixture).ts"))
+    server = try HTTPFixtureServer(.persistent, body: data)
+    let gate = DVRHeaderGate()
+    headerGate = gate
+    input = try LiveInputSession(
+      request: HTTPRequest(
+        url: server.url, kind: .live,
+        headers: { await gate.headers() }),
+      configuration: .init(
+        maxTotalBytes: 128 * 1024 * 1024,
+        liveReaderBytes: 4 * 1024 * 1024, dvrIngressBytes: 4 * 1024 * 1024))
+    var limits = DVRResourceLimits(maxTotalBytes: 64 * 1024 * 1024)
+    limits.indexBytes = 8 * 1024 * 1024
+    dvr = try DVRSession(
+      configuration: .init(
+        buffers: .init(
+          pastBufferBytes: data.count + 188,
+          futureBufferBytes: futureBytes), resourceLimits: limits))
+    let output = await OutputActor.run {
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      backend.onVideoSample = { [weak backend] sample in
+        backend?.displayedSample = sample
+        backend?.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
+      }
+      return AppleOutput(backend: backend)
+    }
+    self.output = output
+    session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    let input = input
+    let dvr = dvr
+    let session = session
+    async let capture: Void = dvr.start(input)
+    async let playback = session.prepare(input)
+    let deadline = ContinuousClock.now + .seconds(3)
+    while await input.statistics().reservedBytes < 72 * 1024 * 1024, ContinuousClock.now < deadline
+    { await Task.yield() }
+    await gate.release()
+    _ = try await (capture, playback)
+  }
 }

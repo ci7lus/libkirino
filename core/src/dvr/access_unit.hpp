@@ -37,7 +37,8 @@ class CodecProbe {
   std::optional<uint64_t> sequence_, pce_;
 
 public:
-  AccessProof inspect(uint8_t stream_type, std::span<const uint8_t> payload, uint64_t pes_offset);
+  AccessProof inspect(uint8_t stream_type, std::span<const uint8_t> payload, uint64_t pes_offset,
+                      uint64_t transport_bootstrap);
 
   void reset() { *this = CodecProbe{}; }
 };

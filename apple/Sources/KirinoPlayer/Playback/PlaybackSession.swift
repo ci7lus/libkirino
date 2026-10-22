@@ -446,6 +446,17 @@ public actor PlaybackSession {
   private func recordUserOperation() {
     if userOperationRevision < .max { userOperationRevision += 1 }
     audioInterruption.userOperation()
+    if let current = dvrReturnProgress, dvrReturnID != nil {
+      dvrReturnNotices.publish(
+        DVRReturnProgress(
+          operationID: current.operationID, mode: current.mode, phase: .cancelled,
+          requested: current.requested, current: current.current, edge: current.edge,
+          sourceGap: current.sourceGap, effectiveRate: 1, failure: .cancelled))
+    }
+    dvrReturnID = nil
+    dvrTemporaryRate = nil
+    dvrPlaybackMode = .history
+    refreshIntent()
   }
   private func advanceSourceIncarnation() {
     if sourceIncarnation < .max { sourceIncarnation += 1 }
@@ -706,6 +717,14 @@ public actor PlaybackSession {
   private let wake = PlaybackWake()
   private let intent = PlaybackIntent()
   private var playbackRate: Double = 1
+  private var dvrTemporaryRate: Double?
+  private var dvrReturnID: UUID?
+  private var dvrPlaybackMode = DVRPlaybackMode.history
+  private var dvrReturnProgress: DVRReturnProgress?
+  private nonisolated let dvrReturnNotices = DVRReturnUpdates()
+  public nonisolated func dvrReturnUpdates() -> AsyncStream<DVRReturnProgress> {
+    dvrReturnNotices.stream()
+  }
   private var audioRevision: UInt64 = 0
   private var audioIntent = TrackSelectionIntent.automatic
   public private(set) var audioSelectionSnapshot = SelectionSnapshot.initial {
@@ -1305,6 +1324,9 @@ public actor PlaybackSession {
   }
   public func enterDVR(_ dvr: DVRSession) async throws -> DVRSnapshot {
     recordUserOperation()
+    return try await enterDVRImpl(dvr)
+  }
+  private func enterDVRImpl(_ dvr: DVRSession) async throws -> DVRSnapshot {
     let operation = userOperationRevision
     do {
       // Admit provenance before interrupting playback, then anchor its frozen receipt.
@@ -1333,6 +1355,11 @@ public actor PlaybackSession {
   }
   public func playDVR(_ dvr: DVRSession, at position: DVRPosition) async throws -> DVRSeekResult {
     recordUserOperation()
+    return try await playDVRImpl(dvr, at: position)
+  }
+  private func playDVRImpl(_ dvr: DVRSession, at position: DVRPosition) async throws
+    -> DVRSeekResult
+  {
     let operation = userOperationRevision
     let payload: DVRPlaybackSource
     do { payload = try await dvr.playbackSource(at: position) } catch let failure as DVRFailure {
@@ -1379,14 +1406,206 @@ public actor PlaybackSession {
     guard let payload = source?.currentDVR else { throw PlaybackFailure.invalidState }
     return try await playDVR(payload.owner, at: position)
   }
-  public func returnToLive() async throws {
-    guard source?.currentDVR != nil else { throw PlaybackFailure.invalidState }
+  @discardableResult
+  public func returnToLive(mode: DVRReturnMode = .immediate) async throws -> DVRReturnResult {
+    let rate: Double
+    do { rate = try mode.validatedRate() } catch let failure as DVRFailure {
+      throw PlaybackFailure.dvr(failure)
+    }
     recordUserOperation()
+    let id = UUID()
     let operation = userOperationRevision
-    await pauseLive()
-    guard operation == userOperationRevision else { throw PlaybackFailure.cancelled }
-    commandIntent = .playing
-    try await reconnectLive()
+    dvrReturnID = id
+    var requested: DVRPosition?
+    publishDVRReturn(id, mode: mode, phase: .starting)
+    do {
+      if mode == .immediate {
+        guard source?.currentDVR != nil else {
+          guard source?.isLive == true else { throw PlaybackFailure.invalidState }
+          finishDVRReturn(id, mode: mode, requested: nil, actual: nil)
+          return DVRReturnResult(mode: mode, requested: nil, actual: nil, reason: .alreadyLive)
+        }
+        requested = try? await currentDVRPosition()
+        await pauseLive()
+        try checkDVRReturn(id, operation: operation)
+        commandIntent = .playing
+        try await reconnectLive()
+        try checkDVRReturn(id, operation: operation)
+        finishDVRReturn(id, mode: mode, requested: requested, actual: nil)
+        return DVRReturnResult(mode: mode, requested: requested, actual: nil, reason: .jumped)
+      }
+      if source?.currentDVR == nil {
+        guard let owner = await source?.associatedDVR() else {
+          throw DVRFailure.rejected(DVRReason(KIRINO_DVR_DISABLED))
+        }
+        _ = try await enterDVRImpl(owner)
+        try checkDVRReturn(id, operation: operation)
+      }
+      guard let initial = source?.currentDVR else { throw DVRFailure.unavailable }
+      var window = KirinoDVRWindowResult()
+      try checkDVR(kirino_dvr_window(initial.scope.handle, &window))
+      if window.state == KIRINO_DVR_SEALED { throw DVRFailure.rejected(DVRReason(window.reason)) }
+      guard audioIntent.requested != .disabled || videoIntent.requested != .disabled else {
+        throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE))
+      }
+      if state == .paused {
+        let position = try await initial.owner.resolvePresentedPosition(
+          presentedDVRSourcePosition())
+        _ = try await playDVRImpl(initial.owner, at: position)
+        try checkDVRReturn(id, operation: operation)
+      }
+      guard let payload = source?.currentDVR, hasEffectiveOutput else {
+        throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE))
+      }
+      let token = generation
+      let presentationEpoch = epoch
+      let audioRevision = audioSelectionSnapshot.appliedRevision
+      let videoRevision = videoSelectionSnapshot.appliedRevision
+      var selection = KirinoDVRPlaybackSelection()
+      selection.scope = payload.requested.native
+      if let pid = catalog?.tracks.first(where: { $0.id == videoSelectionSnapshot.appliedTrack })?
+        .ts?.pid
+      {
+        selection.has_video = true
+        selection.video_pid = pid
+      }
+      if let pid = catalog?.tracks.first(where: { $0.id == audioSelectionSnapshot.appliedTrack })?
+        .ts?.pid
+      {
+        selection.has_audio = true
+        selection.audio_pid = pid
+      }
+      requested = try await currentDVRPosition()
+      dvrTemporaryRate = rate
+      dvrPlaybackMode = .catchingUp(id, rate)
+      refreshIntent()
+      await applyRate()
+      while true {
+        try checkDVRReturn(id, operation: operation)
+        guard token == generation, presentationEpoch == epoch,
+          audioRevision == audioSelectionSnapshot.appliedRevision,
+          videoRevision == videoSelectionSnapshot.appliedRevision
+        else { throw DVRFailure.cancelled }
+        if let terminalFailure { throw terminalFailure }
+        let (receipt, _) = await presentedReceipt()
+        try checkDVRReturn(id, operation: operation)
+        guard let current = dvrPosition(receipt, payload: payload), !receipt.frozen else {
+          throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE))
+        }
+        var edge = KirinoDVREdgeResult()
+        try checkDVR(kirino_dvr_live_edge(payload.scope.handle, &selection, &edge))
+        guard edge.reason == KIRINO_DVR_AVAILABLE else {
+          throw DVRFailure.rejected(DVRReason(edge.reason))
+        }
+        let tolerance = DVRReturnPolicy.tolerance(
+          videoDuration: selection.has_video ? receipt.identity?.duration.cmTime : nil)
+        let (gap, overflow) = edge.edge.pts90k.subtractingReportingOverflow(current.native.pts90k)
+        guard !overflow else {
+          throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE))
+        }
+        publishDVRReturn(
+          id, mode: mode, phase: .catchingUp, requested: requested,
+          current: current, edge: DVRPosition(edge.edge), gap: max(0, gap))
+        let (distanceFromBegin, beginOverflow) = current.native.pts90k.subtractingReportingOverflow(
+          edge.begin.pts90k)
+        guard !beginOverflow, distanceFromBegin >= -tolerance else {
+          throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_EVICTED))
+        }
+        if gap <= tolerance {
+          try checkDVR(
+            kirino_dvr_complete_catch_up(
+              payload.scope.handle, &selection,
+              current.native.pts90k, tolerance, &edge))
+          guard edge.reason == KIRINO_DVR_AVAILABLE else {
+            throw DVRFailure.rejected(DVRReason(edge.reason))
+          }
+          if edge.completed {
+            finishDVRReturn(id, mode: mode, requested: requested, actual: current)
+            await applyRate()
+            return DVRReturnResult(
+              mode: mode, requested: requested, actual: current, reason: .caughtUp)
+          }
+        }
+        try await Task.sleep(for: .milliseconds(10))
+      }
+    } catch {
+      let failure: DVRFailure
+      if error is CancellationError {
+        failure = .cancelled
+      } else if let value = error as? DVRFailure {
+        failure = value
+      } else if case .dvr(let value) = error as? PlaybackFailure {
+        failure = value
+      } else if error as? PlaybackFailure == .cancelled {
+        failure = .cancelled
+      } else {
+        failure = .inputFailed
+      }
+      if dvrReturnID == id {
+        dvrTemporaryRate = nil
+        dvrReturnID = nil
+        dvrPlaybackMode = .history
+        refreshIntent()
+        publishDVRReturn(
+          id, mode: mode, phase: failure == .cancelled ? .cancelled : .failed,
+          requested: requested, failure: failure)
+        await applyRate()
+      }
+      throw PlaybackFailure.dvr(failure)
+    }
+  }
+  private func checkDVRReturn(_ id: UUID, operation: UInt64) throws {
+    guard dvrReturnID == id, operation == userOperationRevision, !Task.isCancelled else {
+      throw DVRFailure.cancelled
+    }
+  }
+  private func dvrPosition(_ receipt: PresentationSnapshot, payload: DVRPlaybackSource)
+    -> DVRPosition?
+  {
+    guard receipt.unavailable == nil, let identity = receipt.identity,
+      identity.scope.generation == generation, identity.scope.epoch == epoch,
+      identity.scope.sourceID == payload.scope.identity.id,
+      let time = receipt.position, time.valid
+    else { return nil }
+    let ticks = CMTimeConvertScale(time.cmTime, timescale: 90000, method: .default)
+    guard ticks.isNumeric else { return nil }
+    var position = payload.requested.native
+    position.pts90k = ticks.value
+    position.pes_offset = UInt64.max
+    return DVRPosition(position)
+  }
+  private func currentDVRPosition() async throws -> DVRPosition {
+    guard let payload = source?.currentDVR,
+      let position = dvrPosition(await presentedReceipt().0, payload: payload)
+    else {
+      throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE))
+    }
+    return position
+  }
+  private func publishDVRReturn(
+    _ id: UUID, mode: DVRReturnMode, phase: DVRReturnProgress.Phase,
+    requested: DVRPosition? = nil, current: DVRPosition? = nil, edge: DVRPosition? = nil,
+    gap: Int64? = nil, failure: DVRFailure? = nil
+  ) {
+    let progress = DVRReturnProgress(
+      operationID: id, mode: mode, phase: phase,
+      requested: requested, current: current, edge: edge,
+      sourceGap: gap.map {
+        PlaybackTime(value: $0, timescale: 90000, epoch: edge?.time.epoch ?? 0)
+      },
+      effectiveRate: intent.rate, failure: failure)
+    dvrReturnProgress = progress
+    dvrReturnNotices.publish(progress)
+  }
+  private func finishDVRReturn(
+    _ id: UUID, mode: DVRReturnMode, requested: DVRPosition?, actual: DVRPosition?
+  ) {
+    guard dvrReturnID == id else { return }
+    dvrTemporaryRate = nil
+    dvrReturnID = nil
+    dvrPlaybackMode = .followingLive
+    refreshIntent()
+    publishDVRReturn(id, mode: mode, phase: .completed, requested: requested, current: actual)
   }
   private func captureFirstDVRPresentation() async {
     guard source?.isDVR == true, dvrFirstPresented == nil else { return }
@@ -2686,7 +2905,7 @@ public actor PlaybackSession {
       rate: state == .playing && anchored && startup == .running && !outputRecovering
         && !audioInterruption.blocksOutput && !audioRoute.blocksOutput
         && hasEffectiveOutput
-        ? playbackRate : 0
+        ? (dvrTemporaryRate ?? playbackRate) : 0
     )
   }
   private func setState(_ value: PlaybackState) {

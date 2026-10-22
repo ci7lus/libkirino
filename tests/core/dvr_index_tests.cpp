@@ -5,10 +5,11 @@
 #include <iostream>
 using namespace dvr_test;
 
-KirinoDVR *make_dvr(size_t packets = 128) {
+KirinoDVR *make_dvr(size_t packets = 128, size_t future_packets = 0) {
   KirinoDVRLimits l{};
   l.max_total_bytes = 4 * 1024 * 1024;
   l.max_past_bytes = packets * 188;
+  l.max_future_bytes = future_packets * 188;
   l.max_index_bytes = 1024 * 1024;
   l.max_index_entries = 128;
   l.max_bootstrap_bytes = 65536;
@@ -348,6 +349,104 @@ void test_audio_rap_cannot_replace_video_bootstrap() {
   kirino_dvr_release(d);
 }
 
+void test_selected_edge_requires_both_completed_tracks() {
+  auto d = make_dvr();
+  Stream s;
+  s.add(0, si_test::pat());
+  s.add(0x100, si_test::section(2, 100, 0, 0, 0,
+                                {0xe1, 1, 0xf0, 0, 2, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0}));
+  s.pcr(90000);
+  s.pes(90000, mpeg2());
+  s.pcr(120000);
+  s.pes(120000, pce_adts(), 0x102);
+  s.pcr(180000);
+  s.pes(180000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  KirinoDVRPlaybackSelection selection{d->index->points().back().position, true, true, 0x101,
+                                       0x102};
+  KirinoDVREdgeResult result{};
+  CHECK_EQ(kirino_dvr_live_edge(d, &selection, &result), KIRINO_OK);
+  CHECK_EQ(result.reason, KIRINO_DVR_AVAILABLE);
+  CHECK_EQ(result.edge.pts90k, 120000);
+  selection.has_audio = false;
+  CHECK_EQ(kirino_dvr_live_edge(d, &selection, &result), KIRINO_OK);
+  CHECK_EQ(result.edge.pts90k, 180000);
+  selection.has_audio = true;
+  selection.has_video = false;
+  CHECK_EQ(kirino_dvr_live_edge(d, &selection, &result), KIRINO_OK);
+  CHECK_EQ(result.edge.pts90k, 120000);
+  selection.has_audio = false;
+  CHECK_EQ(kirino_dvr_live_edge(d, &selection, &result), KIRINO_OK);
+  CHECK_EQ(result.reason, KIRINO_DVR_POSITION_UNAVAILABLE);
+  ++selection.scope.source.value;
+  CHECK_EQ(kirino_dvr_live_edge(d, &selection, &result), KIRINO_OK);
+  CHECK_EQ(result.reason, KIRINO_DVR_STALE_IDENTITY);
+  kirino_dvr_release(d);
+}
+
+void test_future_limit_and_catch_up_completion_are_serialized() {
+  for (bool seal_first : {false, true}) {
+    auto d = make_dvr(128, 4);
+    Stream s;
+    for (unsigned n = 0; n < 4; ++n) {
+      s.headers();
+      s.pcr(90000 + n * 9000);
+      s.pes(90000 + n * 9000, mpeg2());
+    }
+    size_t used = 0;
+    feed(d, s, used);
+    auto position = d->index->points().back().position;
+    KirinoDVRWindowResult window{};
+    CHECK_EQ(kirino_dvr_enter(d, &position, &window), KIRINO_OK);
+    CHECK_EQ(window.state, KIRINO_DVR_ACTIVE);
+    KirinoDVRPlaybackSelection selection{position, true, false, 0x101, 0};
+    KirinoDVREdgeResult edge{};
+    auto receive = [&] {
+      for (unsigned n = 4; n < 8; ++n) {
+        s.headers();
+        s.pcr(90000 + n * 9000);
+        s.pes(90000 + n * 9000, mpeg2());
+      }
+      feed(d, s, used);
+    };
+    if (seal_first)
+      receive();
+    CHECK_EQ(kirino_dvr_complete_catch_up(d, &selection, position.pts90k, 22500, &edge), KIRINO_OK);
+    CHECK_EQ(edge.completed, !seal_first);
+    CHECK_EQ(edge.reason, seal_first ? KIRINO_DVR_FUTURE_LIMIT : KIRINO_DVR_AVAILABLE);
+    if (!seal_first) {
+      receive();
+      CHECK_EQ(d->window.state, KIRINO_DVR_ROLLING);
+      CHECK_EQ(d->window.reason, KIRINO_DVR_AVAILABLE);
+    }
+    kirino_dvr_release(d);
+  }
+}
+
+void test_video_rap_retains_original_audio_pce() {
+  auto d = make_dvr();
+  Stream s;
+  s.add(0, si_test::pat());
+  auto pmt = si_test::section(2, 100, 0, 0, 0,
+                              {0xe1, 1, 0xf0, 0, 2, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0});
+  s.add(0x100, pmt);
+  s.pcr(90000);
+  auto pce = s.pes(90000, pce_adts(), 0x102);
+  s.pes(90000, mpeg2());
+  s.add(0, si_test::pat());
+  s.add(0x100, pmt);
+  s.pcr(180000);
+  s.pes(180000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  const auto &point = d->index->points().back();
+  CHECK(point.video);
+  CHECK_LE(point.bootstrap_begin, pce);
+  CHECK_EQ(point.bootstrap_begin, 0u);
+  kirino_dvr_release(d);
+}
+
 int main() {
   try {
     test_repeated_complete_tables_replace_evicted_bootstrap_occurrence();
@@ -366,7 +465,10 @@ int main() {
     test_split_pmt_occurrence_includes_all_original_packets();
     test_retained_snapshot_quota_recovers_after_release();
     test_audio_rap_cannot_replace_video_bootstrap();
-    std::cout << "dvr_index: 16 passed\n";
+    test_selected_edge_requires_both_completed_tracks();
+    test_future_limit_and_catch_up_completion_are_serialized();
+    test_video_rap_retains_original_audio_pce();
+    std::cout << "dvr_index: 19 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

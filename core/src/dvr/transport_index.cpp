@@ -147,6 +147,7 @@ void TransportIndex::boundary(Program &p) {
     (void)pid;
     t->pes = {};
     t->codec.reset();
+    t->bootstrap.reset();
     t->cc.reset();
     t->has_previous = false;
   }
@@ -186,7 +187,9 @@ std::optional<int64_t> TransportIndex::timestamp(Program &p, uint64_t raw) {
 
 void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint64_t end) {
   auto &pes = track.pes;
-  auto proof = track.codec.inspect(track.type, pes.payload(), pes.offset);
+  if (track.pes_bootstrap == UINT64_MAX)
+    return;
+  auto proof = track.codec.inspect(track.type, pes.payload(), pes.offset, track.pes_bootstrap);
   if (!pes.pts || !program.pcr || !program.pcr_offset || !pat_.complete(retained_begin_) ||
       !program.pmt.complete(retained_begin_))
     return;
@@ -202,8 +205,15 @@ void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint
       return;
     proof.bootstrap_offset = rap->bootstrap_begin;
   }
+  if (proof.random_access)
+    track.bootstrap = proof.bootstrap_offset;
   auto bootstrap = std::min(
       {pat_.begin(), program.pmt.begin(), proof.bootstrap_offset, *program.pcr_offset, pes.offset});
+  for (const auto &[track_pid, candidate] : program.tracks) {
+    (void)track_pid;
+    if (candidate->bootstrap)
+      bootstrap = std::min(bootstrap, *candidate->bootstrap);
+  }
   if (bootstrap < std::max(retained_begin_, program.epoch_start) ||
       pes.offset - bootstrap > limits_.max_bootstrap_bytes)
     return;
@@ -310,6 +320,9 @@ void TransportIndex::observe(std::span<const uint8_t> packet, uint64_t offset, u
         complete(program, pid, track, offset);
       }
       track.pes.begin(offset);
+      track.pes_bootstrap = pat_.complete(retained_begin_) && program.pmt.complete(retained_begin_)
+                                ? std::min(pat_.begin(), program.pmt.begin())
+                                : UINT64_MAX;
     }
     if (track.pes.append(packet.subspan(at)))
       complete(program, pid, track, offset + 188);
@@ -371,6 +384,41 @@ uint64_t TransportIndex::boundary_end(KirinoServiceID service, uint64_t epoch, u
     if (b.service.value == service.value && b.epoch == epoch)
       end = std::min(end, b.offset);
   return end;
+}
+
+std::optional<std::pair<KirinoDVRPosition, KirinoDVRPosition>>
+TransportIndex::selected_edge(const KirinoDVRPlaybackSelection &selection, uint64_t begin,
+                              uint64_t end) const {
+  std::optional<std::pair<KirinoDVRPosition, KirinoDVRPosition>> result;
+  auto include = [&](uint16_t pid, bool video) {
+    const AccessPoint *first = nullptr, *last = nullptr;
+    for (const auto &p : points_)
+      if (p.position.service.value == selection.scope.service.value &&
+          p.position.timeline_epoch == selection.scope.timeline_epoch && p.pid == pid &&
+          p.video == video && p.bootstrap_begin >= begin && p.end_offset <= end) {
+        if (p.random_access && (!first || p.position.pts90k < first->position.pts90k))
+          first = &p;
+        if (!last || p.position.pts90k > last->position.pts90k)
+          last = &p;
+      }
+    if (!first || !last)
+      return false;
+    if (!result)
+      result = std::pair{first->position, last->position};
+    else {
+      if (first->position.pts90k > result->first.pts90k)
+        result->first = first->position;
+      if (last->position.pts90k < result->second.pts90k)
+        result->second = last->position;
+    }
+    return true;
+  };
+  if ((selection.has_video && !include(selection.video_pid, true)) ||
+      (selection.has_audio && !include(selection.audio_pid, false)))
+    return {};
+  if (result && result->first.pts90k > result->second.pts90k)
+    return {};
+  return result;
 }
 
 uint64_t TransportIndex::playable_end(uint64_t begin, uint64_t end) const {

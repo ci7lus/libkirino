@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreMedia
+import Foundation
+
+public enum DVRReturnMode: Sendable, Equatable {
+  case immediate
+  case catchUp(rate: Double)
+  func validatedRate() throws -> Double {
+    if case .catchUp(let rate) = self {
+      guard rate.isFinite, rate > 1, rate <= 2 else { throw DVRFailure.invalidConfiguration }
+      return rate
+    }
+    return 1
+  }
+}
+public struct DVRReturnResult: Sendable {
+  public enum Reason: Sendable { case alreadyLive, jumped, caughtUp }
+  public let mode: DVRReturnMode
+  public let requested, actual: DVRPosition?
+  public let reason: Reason
+}
+public struct DVRReturnProgress: Sendable {
+  public enum Phase: Sendable { case starting, catchingUp, completed, cancelled, failed }
+  public let operationID: UUID
+  public let mode: DVRReturnMode
+  public let phase: Phase
+  public let requested, current, edge: DVRPosition?
+  public let sourceGap: PlaybackTime?
+  public let effectiveRate: Double
+  public let failure: DVRFailure?
+}
+enum DVRPlaybackMode {
+  case history
+  case catchingUp(UUID, Double)
+  case followingLive
+}
+enum DVRReturnPolicy {
+  static func tolerance(videoDuration: CMTime?) -> Int64 {
+    guard let duration = videoDuration, duration.isNumeric, duration.seconds > 0 else {
+      return 22500
+    }
+    return Int64((duration.seconds * 4 * 90000).rounded().clamped(to: 9000...45000))
+  }
+}
+extension Double {
+  fileprivate func clamped(to range: ClosedRange<Double>) -> Double {
+    min(range.upperBound, max(range.lowerBound, self))
+  }
+}
+final class DVRReturnUpdates: @unchecked Sendable {
+  private let lock = NSLock()
+  private var subscribers: [UUID: AsyncStream<DVRReturnProgress>.Continuation] = [:]
+  private var latest: DVRReturnProgress?
+  func stream() -> AsyncStream<DVRReturnProgress> {
+    let pair = AsyncStream.makeStream(
+      of: DVRReturnProgress.self, bufferingPolicy: .bufferingNewest(1))
+    let id = UUID()
+    lock.withLock {
+      guard subscribers.count < 8 else {
+        pair.continuation.finish()
+        return
+      }
+      subscribers[id] = pair.continuation
+      if let latest { pair.continuation.yield(latest) }
+    }
+    pair.continuation.onTermination = { [weak self] _ in self?.remove(id) }
+    return pair.stream
+  }
+  private func remove(_ id: UUID) { lock.withLock { _ = subscribers.removeValue(forKey: id) } }
+  func publish(_ value: DVRReturnProgress) {
+    lock.withLock {
+      latest = value
+      for continuation in subscribers.values { continuation.yield(value) }
+    }
+  }
+  deinit { for continuation in subscribers.values { continuation.finish() } }
+}

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #ifndef KIRINO_INPUT_BRIDGE_H
 #define KIRINO_INPUT_BRIDGE_H
+#include "kirino/dvr.h"
 #include "kirino/source.h"
 #ifdef __cplusplus
 extern "C" {

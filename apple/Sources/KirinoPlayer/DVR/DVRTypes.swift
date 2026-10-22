@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+
+public enum DVRFailure: Error, Sendable, Equatable {
+  case invalidConfiguration, invalidOperation, limit, unavailable, cancelled, inputFailed
+}
+public struct PlaybackBufferConfiguration: Sendable, Equatable {
+  public let pastBufferBytes, futureBufferBytes: Int
+  public init(pastBufferBytes: Int, futureBufferBytes: Int) {
+    self.pastBufferBytes = pastBufferBytes
+    self.futureBufferBytes = futureBufferBytes
+  }
+}
+public struct DVRResourceLimits: Sendable {
+  public var maxTotalBytes: Int
+  public var indexBytes = 2 * 1024 * 1024
+  public var indexEntries = 8192
+  public var bootstrapBytes = 1024 * 1024
+  public var readers = 4
+  public var readerBytes = 262144
+  public var jobs = 4
+  public var exportPinBytes = 16 * 1024 * 1024
+  public var writerQueueBytes = 1024 * 1024
+  public var snapshotBytes = 2 * 1024 * 1024
+  public init(maxTotalBytes: Int = 128 * 1024 * 1024) { self.maxTotalBytes = maxTotalBytes }
+}
+public struct DVRConfiguration: Sendable {
+  public let buffers: PlaybackBufferConfiguration
+  public let resourceLimits: DVRResourceLimits
+  public init(buffers: PlaybackBufferConfiguration, resourceLimits: DVRResourceLimits = .init()) {
+    self.buffers = buffers
+    self.resourceLimits = resourceLimits
+  }
+  var native: KirinoDVRLimits {
+    get throws {
+      let p = buffers.pastBufferBytes
+      let f = buffers.futureBufferBytes
+      let l = resourceLimits
+      let values = [
+        p, f, l.maxTotalBytes, l.indexBytes, l.indexEntries, l.bootstrapBytes,
+        l.readers, l.readerBytes, l.jobs, l.exportPinBytes, l.writerQueueBytes, l.snapshotBytes,
+      ]
+      guard values.allSatisfy({ $0 >= 0 }), l.maxTotalBytes > 0,
+        p == 0 || p >= 188, f == 0 || f >= 188,
+        p <= Int.max - f, p == 0 || p + f <= l.maxTotalBytes
+      else {
+        throw DVRFailure.invalidConfiguration
+      }
+      return KirinoDVRLimits(
+        max_total_bytes: UInt64(l.maxTotalBytes), max_past_bytes: UInt64(p),
+        max_future_bytes: UInt64(f), max_index_bytes: UInt64(l.indexBytes),
+        max_index_entries: UInt64(l.indexEntries), max_bootstrap_bytes: UInt64(l.bootstrapBytes),
+        max_readers: UInt64(l.readers), max_reader_bytes: UInt64(l.readerBytes),
+        max_jobs: UInt64(l.jobs),
+        max_export_pin_bytes: UInt64(l.exportPinBytes),
+        max_writer_queue_bytes: UInt64(l.writerQueueBytes),
+        max_snapshot_bytes: UInt64(l.snapshotBytes))
+    }
+  }
+}
+public enum DVRAvailability: Sendable { case disabled, enabled }
+public enum DVRLifecycle: Sendable {
+  case idle, starting, receiving, finishing, finished, cancelling, cancelled, failed
+}
+public enum DVRWindowState: Sendable { case rolling, active, sealed }
+public struct DVRReason: RawRepresentable, Sendable, Equatable {
+  public let rawValue: UInt32
+  public init(rawValue: UInt32) { self.rawValue = rawValue }
+  init(_ reason: KirinoDVRReason) { rawValue = reason.rawValue }
+  public static let available = Self(KIRINO_DVR_AVAILABLE)
+  public static let disabled = Self(KIRINO_DVR_DISABLED)
+  public static let futureLimit = Self(KIRINO_DVR_FUTURE_LIMIT)
+  public static let insufficientBootstrap = Self(KIRINO_DVR_INSUFFICIENT_BOOTSTRAP)
+}
+public struct DVRPosition: @unchecked Sendable, Equatable {
+  let native: KirinoDVRPosition
+  init(_ native: KirinoDVRPosition) { self.native = native }
+  public var sourceID: PlaybackSourceID { .init(value: native.source.value) }
+  public var time: PlaybackTime {
+    .init(value: native.pts90k, timescale: 90000, epoch: native.timeline_epoch)
+  }
+  public static func == (a: Self, b: Self) -> Bool {
+    a.native.dvr_id == b.native.dvr_id && a.native.source.value == b.native.source.value
+      && a.native.timeline_epoch == b.native.timeline_epoch
+      && a.native.service.value == b.native.service.value && a.native.pts90k == b.native.pts90k
+      && a.native.pes_offset == b.native.pes_offset
+      && a.native.index_revision == b.native.index_revision
+  }
+}
+public struct DVRRange: Sendable, Equatable {
+  public let begin, end: DVRPosition
+  init(_ value: KirinoDVRRange) {
+    begin = .init(value.begin)
+    end = .init(value.end)
+  }
+  var native: KirinoDVRRange { .init(begin: begin.native, end: end.native) }
+}
+public struct DVRClockBinding: @unchecked Sendable {
+  let native: KirinoDVRClockBinding
+  init(_ native: KirinoDVRClockBinding) { self.native = native }
+}
+public struct DVRSnapshot: Sendable {
+  let owner: NativeDVRSnapshot?
+  public let availability: DVRAvailability
+  public let lifecycle: DVRLifecycle
+  public let window: DVRWindowState
+  public let reason: DVRReason
+  public let ranges: [DVRRange]
+  public let rangesComplete: Bool
+  public let retainedBegin, retainedEnd, usedBytes, reservedBytes, peakBytes: UInt64
+  public func position(in rangeIndex: Int, at time: PlaybackTime) throws -> DVRPosition {
+    guard let owner, rangeIndex >= 0, rangeIndex < ranges.count else {
+      throw DVRFailure.unavailable
+    }
+    var value = KirinoDVRPosition()
+    let t = KirinoTime(
+      value: time.value, timescale: time.timescale, epoch: time.epoch, valid: time.valid)
+    try checkDVR(kirino_dvr_position(owner.handle, rangeIndex, t, &value))
+    return DVRPosition(value)
+  }
+}
+public enum DVRRecordingStart: Sendable {
+  case liveEdge
+  case position(DVRPosition)
+}
+public struct TSWriteOptions: Sendable {
+  public let synchronizeToStorage: Bool
+  public init(synchronizeToStorage: Bool = false) {
+    self.synchronizeToStorage = synchronizeToStorage
+  }
+}
+public struct DVRCancellationResult: Sendable {
+  public let snapshot: DVRSnapshot
+  public let jobs: [TSWriteResult]
+}
+func checkDVR(_ status: KirinoStatus) throws {
+  switch status {
+  case KIRINO_OK: return
+  case KIRINO_LIMIT, KIRINO_NO_MEMORY: throw DVRFailure.limit
+  case KIRINO_CANCELLED: throw DVRFailure.cancelled
+  case KIRINO_INVALID_DATA: throw DVRFailure.invalidOperation
+  default: throw DVRFailure.unavailable
+  }
+}

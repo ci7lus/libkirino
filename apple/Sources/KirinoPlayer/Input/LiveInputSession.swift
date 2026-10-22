@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+
+public struct LiveInputConfiguration: Sendable {
+  public let maxTotalBytes, inputBufferBytes, liveReaderBytes, dvrIngressBytes: Int
+  public init(
+    maxTotalBytes: Int, inputBufferBytes: Int = 65536,
+    liveReaderBytes: Int = 262144, dvrIngressBytes: Int = 262144
+  ) {
+    self.maxTotalBytes = maxTotalBytes
+    self.inputBufferBytes = inputBufferBytes
+    self.liveReaderBytes = liveReaderBytes
+    self.dvrIngressBytes = dvrIngressBytes
+  }
+}
+public struct LiveInputStatistics: Sendable {
+  public let activeHTTPRequests: Int
+  public let connectionRevision: UInt64
+  public let residentBytes, reservedBytes, peakBytes: Int
+  public let subscriberQueueBytes: Int
+}
+private final class LiveConnection: @unchecked Sendable {
+  let input: HTTPInput
+  let identity: SourceIdentity
+  let fanout = LiveInputFanout()
+  let reservation: LiveInputReservation
+  let revision: UInt64
+  var opening: Task<InputCapabilities, Error>?
+  var pump: Task<Void, Never>?
+  init(
+    request: HTTPRequest, configuration: LiveInputConfiguration,
+    budget: LiveInputBudget, revision: UInt64
+  ) throws {
+    reservation = try budget.reserve(configuration.inputBufferBytes)
+    input = HTTPInput(request: request, capacity: configuration.inputBufferBytes)
+    identity = try SourceIdentity()
+    self.revision = revision
+  }
+}
+
+public actor LiveInputSession {
+  let request: HTTPRequest
+  private let configuration: LiveInputConfiguration
+  nonisolated let budget: LiveInputBudget
+  private var connection: LiveConnection?
+  private var closing: Task<Void, Never>?
+  private var subscribers: [UUID: (LiveInputKind, LiveInputReservation)] = [:]
+  private var revision: UInt64 = 0
+  public init(request: HTTPRequest, configuration: LiveInputConfiguration) throws {
+    guard request.kind == .live, configuration.maxTotalBytes > 0,
+      configuration.inputBufferBytes > 0, configuration.liveReaderBytes > 0,
+      configuration.dvrIngressBytes > 0,
+      configuration.inputBufferBytes <= configuration.maxTotalBytes,
+      configuration.liveReaderBytes <= configuration.maxTotalBytes,
+      configuration.dvrIngressBytes <= configuration.maxTotalBytes
+    else {
+      throw InputFailure.invalidRequest
+    }
+    self.request = request
+    self.configuration = configuration
+    budget = LiveInputBudget(configuration.maxTotalBytes)
+  }
+  func attach(_ kind: LiveInputKind) async throws -> LiveInputLease {
+    let id = UUID()
+    return try await withTaskCancellationHandler {
+      try await attach(kind, id: id)
+    } onCancel: {
+      Task { await self.detach(id) }
+    }
+  }
+  private func attach(_ kind: LiveInputKind, id: UUID) async throws -> LiveInputLease {
+    await closing?.value
+    guard !Task.isCancelled else { throw InputFailure.cancelled }
+    guard !subscribers.values.contains(where: { $0.0 == kind }) else {
+      throw InputFailure.invalidRequest
+    }
+    let capacity =
+      kind == .livePlayback ? configuration.liveReaderBytes : configuration.dvrIngressBytes
+    let reservation = try budget.reserve(capacity)
+    if connection == nil {
+      guard revision < UInt64.max else { throw InputFailure.noMemory }
+      revision += 1
+      connection = try LiveConnection(
+        request: request, configuration: configuration,
+        budget: budget, revision: revision)
+    }
+    let current = connection!
+    let queue = current.fanout.add(id, capacity: capacity)
+    let offset = queue.position
+    subscribers[id] = (kind, reservation)
+    if current.opening == nil {
+      current.opening = Task { try await current.input.open() }
+    }
+    do {
+      let capabilities = try await current.opening!.value
+      guard !Task.isCancelled, subscribers[id] != nil, connection === current else {
+        throw InputFailure.cancelled
+      }
+      if current.pump == nil {
+        current.pump = Task {
+          await withCheckedContinuation { continuation in
+            DispatchQueue(label: "io.github.ci7lus.libkirino.live-receive").async {
+              while true {
+                switch current.input.read(4096) {
+                case .bytes(let data, let offset): current.fanout.publish(data, offset: offset)
+                case .control: continue
+                case .end:
+                  current.fanout.finish()
+                  continuation.resume()
+                  return
+                case .failure(let error):
+                  current.fanout.finish(error)
+                  continuation.resume()
+                  return
+                }
+              }
+            }
+          }
+        }
+      }
+      let driver = SharedLiveInput(
+        queue: queue, owner: self, id: id,
+        capabilities: capabilities, witness: current.input.identityWitness, reservation: reservation
+      )
+      return LiveInputLease(
+        id: id, kind: kind, receptionID: current.revision,
+        connectionRevision: current.revision, sourceID: current.identity.id,
+        startOffset: offset, identity: current.identity, driver: driver)
+    } catch {
+      await detach(id)
+      throw error
+    }
+  }
+  func detach(_ lease: LiveInputLease, drain: Bool = false) async {
+    await detach(lease.id, drain: drain)
+  }
+  func detach(_ id: UUID, drain: Bool = false) async {
+    guard subscribers.removeValue(forKey: id) != nil else {
+      await closing?.value
+      return
+    }
+    connection?.fanout.remove(id, drain: drain)
+    guard subscribers.isEmpty, let old = connection else { return }
+    connection = nil
+    old.input.cancel()
+    let joined = Task {
+      _ = try? await old.opening?.value
+      await old.pump?.value
+      await old.input.join()
+      withExtendedLifetime(old.reservation) {}
+    }
+    closing = joined
+    await joined.value
+  }
+  public func statistics() -> LiveInputStatistics {
+    let counts = budget.statistics
+    return LiveInputStatistics(
+      activeHTTPRequests: connection == nil ? 0 : 1,
+      connectionRevision: revision, residentBytes: counts.resident, reservedBytes: counts.used,
+      peakBytes: counts.peak, subscriberQueueBytes: connection?.fanout.bufferedBytes ?? 0)
+  }
+}

@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+import XCTest
+
+@testable import KirinoPlayer
+
+final class DVRSessionTests: XCTestCase, @unchecked Sendable {
+  func testPastBytesZeroDisablesDVRButNotExplicitRecording() async throws {
+    let server = try HTTPFixtureServer(.persistentDelayed, size: 32768, initialBytes: 4096)
+    defer { server.stop() }
+    let input = try LiveInputSession(
+      request: HTTPRequest(url: server.url, kind: .live),
+      configuration: .init(maxTotalBytes: 8 * 1024 * 1024))
+    let dvr = try DVRSession(
+      configuration: .init(
+        buffers: .init(pastBufferBytes: 0, futureBufferBytes: 1880),
+        resourceLimits: .init(maxTotalBytes: 4 * 1024 * 1024)))
+    try await dvr.start(input)
+    XCTAssertEqual(server.requests.count, 0)
+    inputAssertEqual(await input.statistics().reservedBytes, 0)
+    let snapshot = try await dvr.snapshot()
+    XCTAssertTrue(snapshot.ranges.isEmpty)
+    XCTAssertEqual(snapshot.reason, .disabled)
+    let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: path) }
+    let job = try await dvr.record(from: .liveEdge, to: path)
+    XCTAssertEqual(server.requests.count, 1)
+    server.releaseDelayedBodies()
+    try await job.finish()
+    let result = await job.result()
+    XCTAssertTrue(result.recording)
+    let final = try await dvr.finish()
+    XCTAssertEqual(final.reason, .disabled)
+    inputAssertEqual(await input.statistics().activeHTTPRequests, 0)
+  }
+  func testInvalidAndOverflowConfiguration() throws {
+    for buffers in [
+      PlaybackBufferConfiguration(pastBufferBytes: -1, futureBufferBytes: 0),
+      .init(pastBufferBytes: 1, futureBufferBytes: 188),
+      .init(pastBufferBytes: Int.max, futureBufferBytes: 188),
+    ] {
+      XCTAssertThrowsError(try DVRSession(configuration: .init(buffers: buffers)))
+    }
+  }
+  func testDVRFinishDoesNotCloseLivePlayback() async throws {
+    let server = try HTTPFixtureServer(.persistentDelayed, body: dvrTransport())
+    defer { server.stop() }
+    let input = try LiveInputSession(
+      request: HTTPRequest(url: server.url, kind: .live),
+      configuration: .init(maxTotalBytes: 8 * 1024 * 1024))
+    let playback = try await input.attach(.livePlayback)
+    let dvr = try DVRSession(
+      configuration: .init(
+        buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 188 * 64),
+        resourceLimits: .init(maxTotalBytes: 4 * 1024 * 1024)))
+    try await dvr.start(input)
+    XCTAssertEqual(server.requests.count, 1)
+    _ = try await dvr.finish()
+    inputAssertEqual(await input.statistics().activeHTTPRequests, 1)
+    server.releaseDelayedBodies()
+    guard case .bytes = await InputTestDriver.read(playback.driver) else {
+      return XCTFail("playback ended")
+    }
+    await input.detach(playback)
+  }
+  func testFutureLimitClosesHTTPWithoutRecording() async throws {
+    let server = try HTTPFixtureServer(.persistentDelayed, body: dvrTransport())
+    defer { server.stop() }
+    let input = try LiveInputSession(
+      request: HTTPRequest(url: server.url, kind: .live),
+      configuration: .init(maxTotalBytes: 8 * 1024 * 1024))
+    let dvr = try DVRSession(
+      configuration: .init(
+        buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 0),
+        resourceLimits: .init(maxTotalBytes: 4 * 1024 * 1024)))
+    try await dvr.start(input)
+    var snapshot = try await dvr.snapshot()
+    let deadline = ContinuousClock.now + .seconds(2)
+    while snapshot.ranges.isEmpty, ContinuousClock.now < deadline {
+      await Task.yield()
+      snapshot = try await dvr.snapshot()
+    }
+    let position = try XCTUnwrap(snapshot.ranges.first?.begin)
+    let native = await dvr.native
+    let scope = try XCTUnwrap(native)
+    var pos = position.native
+    var window = KirinoDVRWindowResult()
+    XCTAssertEqual(kirino_dvr_enter(scope.handle, &pos, &window), KIRINO_OK)
+    server.releaseDelayedBodies()
+    while await input.statistics().activeHTTPRequests != 0, ContinuousClock.now < deadline {
+      await Task.yield()
+    }
+    inputAssertEqual(await input.statistics().activeHTTPRequests, 0)
+    let final = try await dvr.snapshot()
+    XCTAssertEqual(final.reason, .futureLimit)
+    _ = await dvr.cancel()
+  }
+
+  func testCancelJoinsPendingCaptureOpen() async throws {
+    let gate = DVRHeaderGate()
+    let server = try HTTPFixtureServer(.persistent, body: dvrTransport())
+    defer { server.stop() }
+    let input = try LiveInputSession(
+      request: HTTPRequest(
+        url: server.url, kind: .live,
+        headers: { await gate.headers() }), configuration: .init(maxTotalBytes: 8 * 1024 * 1024))
+    let dvr = try DVRSession(
+      configuration: .init(
+        buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 188 * 64),
+        resourceLimits: .init(maxTotalBytes: 4 * 1024 * 1024)))
+    let starting = Task { try await dvr.start(input) }
+    while await gate.calls == 0 { await Task.yield() }
+    let cancellation = Task { await dvr.cancel() }
+    for _ in 0..<100 { await Task.yield() }
+    inputAssertEqual(await input.statistics().activeHTTPRequests, 0)
+    await gate.release()
+    _ = await cancellation.value
+    do {
+      try await starting.value
+      XCTFail("cancelled start succeeded")
+    } catch {}
+    inputAssertEqual(await input.statistics().activeHTTPRequests, 0)
+  }
+
+  func testPlaybackAndDVRUseOneHTTPRequestInBothStartOrders() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let body = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    for dvrFirst in [true, false] {
+      let server = try HTTPFixtureServer(.persistent, body: body)
+      defer { server.stop() }
+      let gate = DVRHeaderGate()
+      let input = try LiveInputSession(
+        request: HTTPRequest(
+          url: server.url, kind: .live,
+          headers: { await gate.headers() }),
+        configuration: .init(
+          maxTotalBytes: 32 * 1024 * 1024,
+          liveReaderBytes: 4 * 1024 * 1024, dvrIngressBytes: 4 * 1024 * 1024))
+      let dvr = try DVRSession(
+        configuration: .init(
+          buffers: .init(pastBufferBytes: 524288, futureBufferBytes: 524288),
+          resourceLimits: .init(maxTotalBytes: 16 * 1024 * 1024)))
+      let output = await OutputActor.run {
+        let backend = FakeOutput()
+        backend.autoComplete = true
+        return AppleOutput(backend: backend)
+      }
+      let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+      let startingDVR: Task<Void, Error>
+      let preparing: Task<PlaybackCatalog, Error>
+      if dvrFirst {
+        startingDVR = Task { try await dvr.start(input) }
+        while await gate.calls == 0 { await Task.yield() }
+        preparing = Task { try await session.prepare(input) }
+      } else {
+        preparing = Task { try await session.prepare(input) }
+        while await gate.calls == 0 { await Task.yield() }
+        startingDVR = Task { try await dvr.start(input) }
+      }
+      let deadline = ContinuousClock.now + .seconds(3)
+      while await input.statistics().reservedBytes < 24 * 1024 * 1024,
+        ContinuousClock.now < deadline
+      {
+        await Task.yield()
+      }
+      await gate.release()
+      try await startingDVR.value
+      _ = try await preparing.value
+      XCTAssertEqual(server.requests.count, 1)
+      inputAssertEqual(await gate.calls, 1)
+      await session.pause()
+      inputAssertEqual(await input.statistics().activeHTTPRequests, 1)
+      _ = try await dvr.finish()
+      inputAssertEqual(await input.statistics().activeHTTPRequests, 0)
+      await session.stop()
+    }
+  }
+
+  func testFutureLimitKeepsRecordingOnSameConnection() async throws {
+    let server = try HTTPFixtureServer(.persistentDelayed, body: dvrTransport())
+    defer { server.stop() }
+    let input = try LiveInputSession(
+      request: HTTPRequest(url: server.url, kind: .live),
+      configuration: .init(maxTotalBytes: 16 * 1024 * 1024))
+    let dvr = try DVRSession(
+      configuration: .init(
+        buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 0),
+        resourceLimits: .init(maxTotalBytes: 8 * 1024 * 1024)))
+    try await dvr.start(input)
+    var snapshot = try await dvr.snapshot()
+    let deadline = ContinuousClock.now + .seconds(3)
+    while snapshot.ranges.isEmpty, ContinuousClock.now < deadline {
+      await Task.yield()
+      snapshot = try await dvr.snapshot()
+    }
+    let position = try XCTUnwrap(snapshot.ranges.first?.begin)
+    let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer {
+      if FileManager.default.fileExists(atPath: path.path) {
+        try? FileManager.default.removeItem(at: path)
+      }
+    }
+    let job = try await dvr.record(from: .liveEdge, to: path)
+    let native = await dvr.native
+    let scope = try XCTUnwrap(native)
+    var pos = position.native
+    var window = KirinoDVRWindowResult()
+    XCTAssertEqual(kirino_dvr_enter(scope.handle, &pos, &window), KIRINO_OK)
+    let retained = try await dvr.snapshot().retainedEnd
+    server.releaseDelayedBodies()
+    var saved = 0
+    while saved == 0, ContinuousClock.now < deadline {
+      if FileManager.default.fileExists(atPath: path.path) {
+        saved = (try Data(contentsOf: path)).count
+      }
+      await Task.yield()
+    }
+    XCTAssertGreaterThan(saved, 0)
+    inputAssertEqual(await input.statistics().activeHTTPRequests, 1)
+    inputAssertEqual(try await dvr.snapshot().retainedEnd, retained)
+    XCTAssertEqual(server.requests.count, 1)
+    try await job.finish()
+    let result = await job.result()
+    XCTAssertEqual(result.end, .finished)
+    XCTAssertGreaterThan(result.completePacketBytes, 0)
+    inputAssertEqual(await input.statistics().activeHTTPRequests, 0)
+    _ = await dvr.cancel()
+  }
+
+}

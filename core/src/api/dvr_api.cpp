@@ -17,12 +17,49 @@ KirinoStatus kirino_dvr_create(KirinoSourceIdentity *identity, const KirinoDVRLi
   });
 }
 
+KirinoSourceIdentity *kirino_dvr_identity(KirinoDVR *d) { return d ? d->identity : nullptr; }
+
+KirinoStatus kirino_dvr_window(KirinoDVR *d, KirinoDVRWindowResult *out) {
+  if (!d || !out)
+    return KIRINO_INVALID_DATA;
+  std::lock_guard lock(d->mutex);
+  *out = d->window;
+  return KIRINO_OK;
+}
+
+KirinoStatus kirino_dvr_memory_usage(KirinoDVR *d, KirinoDVRMemoryUsage *out) {
+  if (!d || !out)
+    return KIRINO_INVALID_DATA;
+  std::lock_guard lock(d->mutex);
+  *out = {d->budget->storage() + (d->index ? d->index->resident_bytes() : 0), d->budget->used(),
+          d->budget->peak()};
+  return KIRINO_OK;
+}
+
+KirinoStatus kirino_dvr_bind_source(KirinoDVR *d, KirinoSourceID raw, uint64_t reception,
+                                    uint64_t revision) {
+  if (!d || !raw.value || !reception || !revision)
+    return KIRINO_INVALID_DATA;
+  std::lock_guard lock(d->mutex);
+  if (d->fed || d->raw_source.value) {
+    return d->raw_source.value == raw.value && d->reception_id == reception &&
+                   d->connection_revision == revision
+               ? KIRINO_OK
+               : KIRINO_INVALID_DATA;
+  }
+  d->raw_source = raw;
+  d->reception_id = reception;
+  d->connection_revision = revision;
+  return KIRINO_OK;
+}
+
 KirinoStatus kirino_dvr_feed(KirinoDVR *d, const uint8_t *bytes, size_t size, uint64_t offset) {
   if (!d || (!bytes && size) || size > UINT64_MAX - offset)
     return KIRINO_INVALID_DATA;
   std::lock_guard lock(d->mutex);
   if (d->finished)
     return d->reason == KIRINO_DVR_CANCELLED ? KIRINO_CANCELLED : KIRINO_END;
+  d->fed = d->fed || size;
   if (!d->framer)
     return KIRINO_OK;
   return kirino::api::boundary(
@@ -187,7 +224,8 @@ KirinoStatus kirino_dvr_snapshot(KirinoDVR *d, KirinoDVRSnapshot **out) {
                       d->budget->storage() + (d->index ? d->index->resident_bytes() : 0),
                       d->budget->used(),
                       d->budget->peak(),
-                      d->window};
+                      d->window,
+                      bool(d->store)};
     *out = snapshot.release();
     return KIRINO_OK;
   });

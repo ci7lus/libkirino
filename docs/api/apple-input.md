@@ -22,3 +22,11 @@ KirinoPlayerは`PlaybackSource.file(URL)`と`PlaybackSource.http(HTTPRequest)`�
 `InputCapabilitySnapshot.recordingTime`は再生時間の確度、観測した範囲の両端、判定理由、プローブのカウンターを保持します。`knownTimeRange`に値が入るのは、観測した時刻を利用できる場合だけです。  
 入力の同一性を確認できたシーク可能な録画を準備する際は、時刻確認用の独立した読み手を1つ開く場合があります。  
 入力の同一性が不明な場合、Rangeが無視された場合、ライブ入力の場合は時刻確認のためのリクエストを追加しません。この読み手が主接続の能力リビジョンや取得エポックを変えることはありません。
+
+<a name="shared-live-reception-and-remote-history"></a>
+
+## ライブ受信の共有とリモート履歴
+
+明示的に作った`LiveInputSession`は1つの受信処理に対応します。受信を共有する単位はURLに関わらずインスタンスです。`PlaybackSession.prepare`と`DVRSession.start`には同じハンドルを渡してください。  
+再生の一時停止や停止で再生側の利用者が離れ、DVRの完了や取り消しで録画側の利用者が離れます。  
+受信を閉じるのは最後の利用者が離れたときです。処理が遅い利用者のキューには上限があり、失敗は利用者ごとに扱います。

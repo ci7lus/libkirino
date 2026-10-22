@@ -61,11 +61,13 @@ protocol InputDriver: AnyObject, Sendable {
   func seek(_ offset: Int64, whence: KirinoSeekWhence) -> KirinoSeekResult
   func cancel()
   func interrupt()
+  func join() async
 }
 
 extension InputDriver {
   var identityWitness: InputWitness { .unobserved }
   func interrupt() {}
+  func join() async {}
 }
 
 func inputSeekPosition(_ offset: Int64, whence: KirinoSeekWhence, cursor: UInt64, length: UInt64)

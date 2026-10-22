@@ -101,6 +101,7 @@ typedef struct {
   bool finished;
   uint64_t used_bytes, reserved_bytes, peak_bytes;
   KirinoDVRWindowResult window;
+  bool history_enabled;
 } KirinoDVRSnapshotView;
 
 KirinoStatus kirino_dvr_snapshot(KirinoDVR *, KirinoDVRSnapshot **);
@@ -179,6 +180,16 @@ void kirino_ts_write_result_release(KirinoTSWriteResult *);
 /* Limits count retained page capacity, not a duration or a process RSS limit.
  * A zero past limit disables history regardless of the future limit. */
 KirinoStatus kirino_dvr_create(KirinoSourceIdentity *, const KirinoDVRLimits *, KirinoDVR **);
+KirinoSourceIdentity *kirino_dvr_identity(KirinoDVR *); /* Borrowed, immutable. */
+KirinoStatus kirino_dvr_window(KirinoDVR *, KirinoDVRWindowResult *);
+
+typedef struct {
+  uint64_t used_bytes, reserved_bytes, peak_bytes;
+} KirinoDVRMemoryUsage;
+
+KirinoStatus kirino_dvr_memory_usage(KirinoDVR *, KirinoDVRMemoryUsage *);
+KirinoStatus kirino_dvr_bind_source(KirinoDVR *, KirinoSourceID raw_source, uint64_t reception_id,
+                                    uint64_t connection_revision);
 KirinoStatus kirino_dvr_feed(KirinoDVR *, const uint8_t *, size_t, uint64_t source_offset);
 KirinoStatus kirino_dvr_finish(KirinoDVR *, KirinoDVRReason);
 void kirino_dvr_cancel(KirinoDVR *);

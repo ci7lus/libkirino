@@ -8,6 +8,17 @@
 
 `export(_:to:options:)`は既に保持した範囲を書き出し、`record(from:to:options:)`はライブ端または指定した履歴位置から録画を続けます。保存前に範囲と資源を予約し、既存ファイルは上書きしません。履歴から受信中の録画へ移る位置は一度だけ固定します。
 
+```swift
+func saveRange(
+    dvr: DVRSession, range: DVRRange, destination: URL
+) async throws -> TSWriteResult {
+    let job = try await dvr.export(
+        range, to: destination,
+        options: TSWriteOptions(synchronizeToStorage: true))
+    return await job.result()
+}
+```
+
 ## C APIで組み込む
 
 宣言は[`kirino/dvr.h`](../../core/include/kirino/dvr.h)、入力と解析の契約は[コアC API](../api/core.md)を参照してください。

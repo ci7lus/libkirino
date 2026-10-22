@@ -1220,6 +1220,22 @@ public actor PlaybackSession {
     if serviceID == 0 { throw PlaybackFailure.invalidValue }
     let prepared = try PreparedSource(
       source, serviceID: serviceID, capacity: limits.inputBufferBytes)
+    return try await prepare(prepared, serviceID: serviceID)
+  }
+
+  public func prepare(_ input: LiveInputSession, service: PlaybackServiceSelector = .automatic)
+    async throws -> PlaybackCatalog
+  {
+    recordUserOperation()
+    let serviceID = service.tsServiceID
+    if serviceID == 0 { throw PlaybackFailure.invalidValue }
+    return try await prepare(
+      PreparedSource(sharedLive: input, serviceID: serviceID), serviceID: serviceID)
+  }
+
+  private func prepare(_ prepared: PreparedSource, serviceID: UInt16?) async throws
+    -> PlaybackCatalog
+  {
     advanceSourceIncarnation()
     let oldPiPBinding = pipBinding
     liveReconnect?.task.cancel()

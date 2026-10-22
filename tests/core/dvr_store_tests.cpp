@@ -167,6 +167,20 @@ void test_ring_pages_preserve_exact_bytes_across_many_wraps() {
   CHECK_LE(budget->peak(), 100000u);
 }
 
+void test_bound_scope_is_immutable_after_first_feed() {
+  auto l = limits();
+  KirinoDVR *d = nullptr;
+  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d), KIRINO_OK);
+  CHECK(kirino_dvr_identity(d));
+  KirinoDVRWindowResult window{};
+  CHECK_EQ(kirino_dvr_window(d, &window), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_bind_source(d, KirinoSourceID{12}, 3, 4), KIRINO_OK);
+  auto bytes = transport(188, 4);
+  CHECK_EQ(kirino_dvr_feed(d, bytes.data(), bytes.size(), 0), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_bind_source(d, KirinoSourceID{13}, 3, 4), KIRINO_INVALID_DATA);
+  kirino_dvr_release(d);
+}
+
 int main() {
   try {
     test_wrappers_fragmented_input_preserve_every_pid();
@@ -176,7 +190,8 @@ int main() {
     test_partial_packet_and_sync_gap();
     test_finish_flushes_short_input_and_rejects_terminal_feed();
     test_ring_pages_preserve_exact_bytes_across_many_wraps();
-    std::cout << "dvr_store: 7 passed\n";
+    test_bound_scope_is_immutable_after_first_feed();
+    std::cout << "dvr_store: 8 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

@@ -82,6 +82,11 @@ final class SourceIdentity: @unchecked Sendable {
     handle = result
     id = PlaybackSourceID(value: kirino_source_identity_id(result).value)
   }
+  init(retaining handle: OpaquePointer) {
+    kirino_source_identity_retain(handle)
+    self.handle = handle
+    id = PlaybackSourceID(value: kirino_source_identity_id(handle).value)
+  }
   deinit { kirino_source_identity_release(handle) }
 }
 final class NativeAnalysis: @unchecked Sendable {
@@ -116,6 +121,7 @@ struct OpenedInput: Sendable {
 final class PreparedSource: @unchecked Sendable {
   let source: PlaybackSource
   private let capacity: Int
+  private let sharedLive: LiveInputSession?
   private let serviceID: UInt16?
   private let lock = NSLock()
   private var identity: SourceIdentity
@@ -125,8 +131,16 @@ final class PreparedSource: @unchecked Sendable {
   private var latestTime: RecordingTimeInformation?
   private var baseline: InputWitness?
   init(_ source: PlaybackSource, serviceID: UInt16? = nil, capacity: Int = 65536) throws {
+    sharedLive = nil
     self.source = source
     self.capacity = capacity
+    self.serviceID = serviceID
+    identity = try SourceIdentity()
+  }
+  init(sharedLive: LiveInputSession, serviceID: UInt16? = nil) throws {
+    source = .http(sharedLive.request)
+    self.sharedLive = sharedLive
+    capacity = 0
     self.serviceID = serviceID
     identity = try SourceIdentity()
   }
@@ -137,6 +151,26 @@ final class PreparedSource: @unchecked Sendable {
   var sourceID: PlaybackSourceID { lock.withLock { identity.id } }
   func open(purpose: OpenPurpose) async throws -> OpenedInput {
     guard !Task.isCancelled else { throw InputFailure.cancelled }
+    if let sharedLive {
+      let lease = try await sharedLive.attach(.livePlayback)
+      do {
+        let analysis = try NativeAnalysis(identity: lease.identity, serviceID: serviceID)
+        lock.withLock {
+          identity = lease.identity
+          connection = lease.connectionRevision
+          latestFormat = nil
+          latestTime = nil
+        }
+        return OpenedInput(
+          driver: lease.driver, identity: lease.identity, analysis: analysis,
+          identityEvidence: lease.driver.identityWitness.evidence,
+          connection: lease.connectionRevision, isPrimary: true)
+      } catch {
+        lease.driver.cancel()
+        await lease.driver.join()
+        throw error
+      }
+    }
     let owner = try lock.withLock { () throws -> (SourceIdentity, UInt64, InputWitness?) in
       guard connection < UInt64.max else { throw InputFailure.noMemory }
       if purpose == .liveReconnect {
@@ -191,6 +225,7 @@ final class PreparedSource: @unchecked Sendable {
         isPrimary: purpose != .durationProbe)
     } catch {
       driver.cancel()
+      await driver.join()
       throw error
     }
   }

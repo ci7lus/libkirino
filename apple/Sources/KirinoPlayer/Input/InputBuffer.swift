@@ -52,6 +52,30 @@ final class InputBuffer: @unchecked Sendable {
     return true
   }
 
+  var bufferedBytes: Int { condition.withLock { count } }
+
+  // Fan-out never suspends the shared receiver on one subscriber's queue.
+  func appendWithoutWaiting(_ data: Data) -> Bool {
+    condition.withLock {
+      guard case .running = state else { return false }
+      guard data.count <= storage.count - count else {
+        state = .failed(.noMemory)
+        condition.broadcast()
+        return false
+      }
+      data.withUnsafeBytes { raw in
+        let bytes = raw.bindMemory(to: UInt8.self)
+        for index in 0..<data.count {
+          storage[(head + count + index) % storage.count] = bytes[index]
+        }
+      }
+      count += data.count
+      peak = max(peak, count)
+      condition.broadcast()
+      return true
+    }
+  }
+
   func waitForSpace() async -> Bool {
     await withCheckedContinuation { continuation in
       condition.lock()

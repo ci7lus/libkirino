@@ -187,7 +187,10 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     events.cancel()
     task?.cancel()
   }
-  func join() async { await lock.withLock { task }?.value }
+  func join() async {
+    await lock.withLock { task }?.value
+    await lock.withLock { input }?.join()
+  }
   deinit { cancel() }
 
   private func prepareTimingInput(_ prepared: PreparedSource, primary: OpenedInput) async throws {

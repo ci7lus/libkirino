@@ -35,6 +35,9 @@ struct KirinoDVR : kirino::transport::PacketSink {
   std::shared_ptr<std::mutex> receive_mutex = std::make_shared<std::mutex>();
   std::mutex &mutex = *receive_mutex;
   std::condition_variable changed;
+  KirinoSourceID raw_source{};
+  uint64_t reception_id = 0, connection_revision = 0;
+  bool fed = false;
   bool finished = false;
   KirinoDVRReason reason = KIRINO_DVR_PENDING;
   explicit KirinoDVR(KirinoSourceIdentity *, KirinoDVRLimits);

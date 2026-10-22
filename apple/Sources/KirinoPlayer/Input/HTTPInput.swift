@@ -21,6 +21,7 @@ final class HTTPInput: InputDriver, @unchecked Sendable {
   }
   func cancel() { connection.cancel() }
   func interrupt() { connection.interrupt() }
+  func join() async { await connection.join() }
   deinit { connection.cancel() }
 }
 
@@ -174,9 +175,13 @@ private final class HTTPConnection: @unchecked Sendable {
     networkTask = nil
     if position == length {
       target.finish()
-      producer = nil
+      producer = Task { await oldProducer?.value }
     } else {
-      producer = Task { await self.pump(buffer: target, revision: token, offset: position) }
+      producer = Task {
+        await oldProducer?.value
+        guard !Task.isCancelled else { return }
+        await self.pump(buffer: target, revision: token, offset: position)
+      }
     }
     lock.unlock()
     oldBuffer.cancel()
@@ -194,13 +199,17 @@ private final class HTTPConnection: @unchecked Sendable {
     let target = buffer
     let task = producer
     let transport = networkTask
-    producer = nil
     networkTask = nil
     lock.unlock()
     target.cancel()
     task?.cancel()
     transport?.cancel()
     opening?.resume(throwing: InputFailure.cancelled)
+  }
+
+  func join() async {
+    let task = lock.withLock { producer }
+    await task?.value
   }
 
   private func current(_ token: UInt64) -> Bool { lock.withLock { token == revision } }

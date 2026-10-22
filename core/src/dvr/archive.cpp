@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "archive.hpp"
+#include "api/monotonic_id.hpp"
+#include "transport_index.hpp"
+
+namespace {
+std::atomic<uint64_t> next_dvr_id{1};
+}
 
 namespace kirino::dvr {
 static size_t history_capacity(const KirinoDVRLimits &limits) {
@@ -19,7 +25,10 @@ static size_t history_capacity(const KirinoDVRLimits &limits) {
 
 KirinoDVR::KirinoDVR(KirinoSourceIdentity *source, KirinoDVRLimits l)
     : limits(l), budget(std::make_shared<kirino::dvr::Budget>(size_t(l.max_total_bytes))) {
+  if (!kirino::api::allocate_monotonic(next_dvr_id, id))
+    throw kirino::api::Error{KIRINO_LIMIT};
   auto capacity = kirino::dvr::history_capacity(l);
+  snapshots = std::make_shared<kirino::dvr::Budget>(size_t(l.max_snapshot_bytes));
   if (capacity) {
     control = budget->reserve(sizeof(KirinoDVR) + sizeof(kirino::transport::TSFramer));
     store = std::make_unique<kirino::dvr::BytePageRing>(capacity, budget);
@@ -35,13 +44,26 @@ KirinoDVR::KirinoDVR(KirinoSourceIdentity *source, KirinoDVRLimits l)
     if (status != KIRINO_OK)
       throw kirino::api::Error{status};
   }
+  try {
+    if (capacity)
+      index = std::make_unique<kirino::dvr::TransportIndex>(identity, id, l, budget);
+  } catch (...) {
+    kirino_source_identity_release(identity);
+    throw;
+  }
 }
 
 KirinoDVR::~KirinoDVR() { kirino_source_identity_release(identity); }
 
-void KirinoDVR::packet(std::span<const uint8_t> bytes, uint64_t, size_t) {
-  store->append(bytes, store->end());
+void KirinoDVR::packet(std::span<const uint8_t> bytes, uint64_t raw, size_t stride) {
+  auto offset = store->end();
+  store->append(bytes, offset);
+  index->observe(bytes, offset, raw, stride, store->begin());
   reason = KIRINO_DVR_AVAILABLE;
 }
 
-void KirinoDVR::gap(uint64_t) { reason = KIRINO_DVR_TIMELINE_BOUNDARY; }
+void KirinoDVR::gap(uint64_t) {
+  reason = KIRINO_DVR_TIMELINE_BOUNDARY;
+  if (index)
+    index->gap();
+}

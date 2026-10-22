@@ -5,14 +5,17 @@
 #include <mutex>
 
 namespace kirino::dvr {
+enum class LeaseKind { storage, reservation };
 class Budget;
 
 class Lease {
   friend class Budget;
   std::shared_ptr<Budget> budget_;
   size_t bytes_;
+  LeaseKind kind_;
 
-  Lease(std::shared_ptr<Budget> budget, size_t bytes) : budget_(std::move(budget)), bytes_(bytes) {}
+  Lease(std::shared_ptr<Budget> budget, size_t bytes, LeaseKind kind)
+      : budget_(std::move(budget)), bytes_(bytes), kind_(kind) {}
 
 public:
   ~Lease();
@@ -24,13 +27,14 @@ class Budget : public std::enable_shared_from_this<Budget> {
   friend class Lease;
   const size_t maximum_;
   mutable std::mutex mutex_;
-  size_t used_ = 0, peak_ = 0;
+  size_t used_ = 0, reserved_ = 0, peak_ = 0;
 
 public:
   explicit Budget(size_t maximum) : maximum_(maximum) {}
 
-  std::shared_ptr<Lease> reserve(size_t);
+  std::shared_ptr<Lease> reserve(size_t, LeaseKind = LeaseKind::storage);
   size_t used() const;
   size_t peak() const;
+  size_t storage() const;
 };
 } // namespace kirino::dvr

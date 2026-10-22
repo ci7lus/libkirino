@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "access_unit.hpp"
+#include <algorithm>
+#include <vector>
+
+namespace kirino::dvr {
+std::optional<uint32_t> BitReader::read(unsigned n) {
+  if (n > 32 || bit_ > bytes_.size() * 8 || n > bytes_.size() * 8 - bit_)
+    return {};
+  uint32_t result = 0;
+  while (n--) {
+    result = (result << 1) | ((bytes_[bit_ / 8] >> (7 - bit_ % 8)) & 1);
+    ++bit_;
+  }
+  return result;
+}
+
+bool BitReader::skip(size_t n) {
+  if (bit_ > bytes_.size() * 8 || n > bytes_.size() * 8 - bit_)
+    return false;
+  bit_ += n;
+  return true;
+}
+
+std::optional<uint32_t> BitReader::ue() {
+  unsigned zeros = 0;
+  for (;;) {
+    auto bit = read(1);
+    if (!bit)
+      return {};
+    if (*bit)
+      break;
+    if (++zeros > 31)
+      return {};
+  }
+  auto suffix = read(zeros);
+  if (!suffix)
+    return {};
+  return uint32_t(((uint64_t(1) << zeros) - 1) + *suffix);
+}
+
+namespace {
+std::vector<uint8_t> rbsp(std::span<const uint8_t> nal) {
+  std::vector<uint8_t> bytes;
+  unsigned zeros = 0;
+  for (auto b : nal.subspan(1)) {
+    if (zeros >= 2 && b == 3) {
+      zeros = 0;
+      continue;
+    }
+    bytes.push_back(b);
+    zeros = b == 0 ? zeros + 1 : 0;
+  }
+  return bytes;
+}
+
+bool valid_pce(std::span<const uint8_t> frame) {
+  BitReader r(frame);
+  auto id = r.read(3);
+  if (!id || *id != 5 || !r.read(4) || !r.read(2) || !r.read(4))
+    return false;
+  auto front = r.read(4), side = r.read(4), back = r.read(4), lfe = r.read(2), assoc = r.read(3),
+       cc = r.read(4);
+  if (!front || !side || !back || !lfe || !assoc || !cc)
+    return false;
+  auto mono = r.read(1);
+  if (!mono || (*mono && !r.read(4)))
+    return false;
+  auto stereo = r.read(1);
+  if (!stereo || (*stereo && !r.read(4)))
+    return false;
+  auto matrix = r.read(1);
+  if (!matrix || (*matrix && !r.read(3)))
+    return false;
+  if (!r.skip((*front + *side + *back) * 5 + *lfe * 4 + *assoc * 4 + *cc * 5))
+    return false;
+  r.align();
+  auto comment = r.read(8);
+  return comment && r.skip(*comment * 8);
+}
+} // namespace
+
+AccessProof CodecProbe::inspect(uint8_t type, std::span<const uint8_t> bytes, uint64_t offset) {
+  AccessProof proof;
+  if (type == 0x0f) {
+    if (bytes.size() < 7 || bytes[0] != 0xff || (bytes[1] & 0xf6) != 0xf0 ||
+        ((bytes[2] >> 2) & 15) >= 13 || (bytes[6] & 3))
+      return proof;
+    auto size = size_t((bytes[3] & 3) << 11 | bytes[4] << 3 | bytes[5] >> 5);
+    size_t header = bytes[1] & 1 ? 7 : 9;
+    if (size <= header || size > bytes.size())
+      return proof;
+    auto channels = (bytes[2] & 1) << 2 | bytes[3] >> 6;
+    if (!channels) {
+      if (valid_pce(bytes.subspan(header, size - header)))
+        pce_ = offset;
+      if (!pce_)
+        return proof;
+    }
+    return {true, channels ? offset : *pce_};
+  }
+  for (size_t i = 0; i + 4 < bytes.size();) {
+    if (bytes[i] || bytes[i + 1] || bytes[i + 2] != 1) {
+      ++i;
+      continue;
+    }
+    auto at = i + 3;
+    auto end = at + 1;
+    while (end + 3 <= bytes.size() &&
+           !(bytes[end] == 0 && bytes[end + 1] == 0 && bytes[end + 2] == 1))
+      ++end;
+    if (end + 3 > bytes.size())
+      end = bytes.size();
+    auto nal = bytes.subspan(at, std::min(size_t(2048), end - at));
+    if (type == 0x02) {
+      if (nal[0] == 0xb3 && nal.size() >= 8)
+        sequence_ = offset;
+      if (nal[0] == 0 && nal.size() >= 3 && ((nal[2] >> 3) & 7) == 1 && sequence_)
+        proof = {true, *sequence_};
+    } else if (type == 0x1b && !nal.empty()) {
+      auto data = rbsp(nal);
+      BitReader r(data);
+      switch (nal[0] & 31) {
+      case 7: {
+        if (!r.skip(24))
+          break;
+        auto id = r.ue();
+        if (id && *id < sps_.size())
+          sps_[*id] = {true, 0, offset};
+        break;
+      }
+      case 8: {
+        auto id = r.ue(), parent = r.ue();
+        if (id && parent && *id < pps_.size() && *parent < sps_.size())
+          pps_[*id] = {true, *parent, offset};
+        break;
+      }
+      case 5: {
+        auto first = r.ue(), slice = r.ue(), id = r.ue();
+        if (first && slice && id && *slice <= 9 && *id < pps_.size()) {
+          const auto &pps = pps_[*id];
+          if (pps.present && sps_[pps.parent].present)
+            proof = {true, std::min(pps.offset, sps_[pps.parent].offset)};
+        }
+        break;
+      }
+      default:
+        break;
+      }
+    }
+    i = end;
+  }
+  return proof;
+}
+
+void PESProbe::begin(uint64_t at) {
+  *this = PESProbe{};
+  active = true;
+  offset = at;
+}
+
+bool PESProbe::append(std::span<const uint8_t> bytes) {
+  if (!active || completed)
+    return false;
+  auto count = std::min(bytes.size(), prefix.size() - stored);
+  std::copy_n(bytes.begin(), count, prefix.begin() + stored);
+  stored += count;
+  if (bytes.size() > SIZE_MAX - received) {
+    active = false;
+    return false;
+  }
+  received += bytes.size();
+  if (stored < 9)
+    return false;
+  if (prefix[0] || prefix[1] || prefix[2] != 1 || (prefix[6] & 0xc0) != 0x80) {
+    active = false;
+    return false;
+  }
+  auto length = size_t(prefix[4] << 8 | prefix[5]);
+  if (length)
+    expected = length + 6;
+  payload_offset = 9 + prefix[8];
+  if (expected && *expected < payload_offset) {
+    active = false;
+    return false;
+  }
+  if (stored >= payload_offset && (prefix[7] & 0x80) && prefix[8] >= 5) {
+    auto p = prefix.data() + 9;
+    if ((p[0] & 1) && (p[2] & 1) && (p[4] & 1) &&
+        (p[0] >> 4) == ((prefix[7] & 0xc0) == 0xc0 ? 3 : 2))
+      pts = uint64_t((p[0] >> 1) & 7) << 30 | uint64_t(p[1]) << 22 | uint64_t(p[2] >> 1) << 15 |
+            uint64_t(p[3]) << 7 | p[4] >> 1;
+  }
+  if (expected && received >= *expected) {
+    completed = true;
+    return true;
+  }
+  return false;
+}
+
+std::span<const uint8_t> PESProbe::payload() const {
+  auto end = std::min(stored, expected.value_or(stored));
+  return payload_offset <= end ? std::span(prefix).subspan(payload_offset, end - payload_offset)
+                               : std::span<const uint8_t>{};
+}
+} // namespace kirino::dvr

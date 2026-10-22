@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "api/status_boundary.hpp"
 #include "dvr/archive.hpp"
+#include "dvr/transport_index.hpp"
 extern "C" {
 KirinoStatus kirino_dvr_create(KirinoSourceIdentity *identity, const KirinoDVRLimits *limits,
                                KirinoDVR **out) {
@@ -79,6 +80,72 @@ KirinoStatus kirino_dvr_reserve_bytes(KirinoDVR *d, size_t size, KirinoDVRBytes 
     *out = new KirinoDVRBytes{1, std::move(lease)};
     return KIRINO_OK;
   });
+}
+
+KirinoStatus kirino_dvr_snapshot(KirinoDVR *d, KirinoDVRSnapshot **out) {
+  if (!out)
+    return KIRINO_INVALID_DATA;
+  *out = nullptr;
+  if (!d)
+    return KIRINO_INVALID_DATA;
+  std::lock_guard lock(d->mutex);
+  return kirino::api::boundary([&] {
+    auto count = d->index ? d->index->points().size() : 0;
+    if (count > (SIZE_MAX - sizeof(KirinoDVRSnapshot)) / sizeof(KirinoDVRRange))
+      return KIRINO_LIMIT;
+    auto bytes = sizeof(KirinoDVRSnapshot) + count * sizeof(KirinoDVRRange);
+    auto parent = d->budget->reserve(bytes);
+    auto quota = d->snapshots->reserve(bytes);
+    auto ranges = d->index ? d->index->ranges() : std::vector<KirinoDVRRange>{};
+    auto snapshot = std::make_unique<KirinoDVRSnapshot>();
+    snapshot->parent_lease = std::move(parent);
+    snapshot->snapshot_lease = std::move(quota);
+    snapshot->ranges = std::move(ranges);
+    snapshot->view = {d->id,
+                      kirino_source_identity_id(d->identity),
+                      d->index ? d->index->revision() : 0,
+                      d->store ? d->store->begin() : 0,
+                      d->store ? d->store->end() : 0,
+                      snapshot->ranges.data(),
+                      snapshot->ranges.size(),
+                      d->reason,
+                      d->finished,
+                      d->budget->storage() + (d->index ? d->index->resident_bytes() : 0),
+                      d->budget->used(),
+                      d->budget->peak()};
+    *out = snapshot.release();
+    return KIRINO_OK;
+  });
+}
+
+const KirinoDVRSnapshotView *kirino_dvr_snapshot_view(const KirinoDVRSnapshot *s) {
+  return s ? &s->view : nullptr;
+}
+
+void kirino_dvr_snapshot_retain(KirinoDVRSnapshot *s) {
+  if (s)
+    ++s->references;
+}
+
+void kirino_dvr_snapshot_release(KirinoDVRSnapshot *s) {
+  if (s && --s->references == 0)
+    delete s;
+}
+
+KirinoStatus kirino_dvr_position(const KirinoDVRSnapshot *s, size_t index, KirinoTime time,
+                                 KirinoDVRPosition *out) {
+  if (!s || !out || index >= s->ranges.size() || !time.valid || time.timescale <= 0)
+    return KIRINO_INVALID_DATA;
+  const auto &range = s->ranges[index];
+  if (time.epoch && time.epoch != range.begin.timeline_epoch)
+    return KIRINO_INVALID_DATA;
+  auto ticks = __int128(time.value) * 90000 / time.timescale;
+  if (ticks < range.begin.pts90k || ticks >= range.end.pts90k)
+    return KIRINO_INVALID_DATA;
+  *out = range.begin;
+  out->pts90k = int64_t(ticks);
+  out->index_revision = s->view.index_revision;
+  return KIRINO_OK;
 }
 
 void kirino_dvr_bytes_retain(KirinoDVRBytes *b) {

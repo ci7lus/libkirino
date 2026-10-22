@@ -3,13 +3,15 @@
 #include <algorithm>
 
 namespace kirino::dvr {
-std::shared_ptr<Lease> Budget::reserve(size_t bytes) {
-  auto result = std::shared_ptr<Lease>(new Lease(shared_from_this(), 0));
+std::shared_ptr<Lease> Budget::reserve(size_t bytes, LeaseKind kind) {
+  auto result = std::shared_ptr<Lease>(new Lease(shared_from_this(), 0, kind));
   std::lock_guard lock(mutex_);
   if (bytes > maximum_ - used_)
     throw api::Error{KIRINO_LIMIT};
   result->bytes_ = bytes;
   used_ += bytes;
+  if (kind == LeaseKind::reservation)
+    reserved_ += bytes;
   peak_ = std::max(peak_, used_);
   return result;
 }
@@ -24,8 +26,15 @@ size_t Budget::peak() const {
   return peak_;
 }
 
+size_t Budget::storage() const {
+  std::lock_guard lock(mutex_);
+  return used_ - reserved_;
+}
+
 Lease::~Lease() {
   std::lock_guard lock(budget_->mutex_);
   budget_->used_ -= bytes_;
+  if (kind_ == LeaseKind::reservation)
+    budget_->reserved_ -= bytes_;
 }
 } // namespace kirino::dvr

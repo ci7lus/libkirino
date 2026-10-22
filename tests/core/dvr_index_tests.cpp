@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "dvr/archive.hpp"
+#include "dvr/transport_index.hpp"
+#include "dvr_fixture.hpp"
+#include <iostream>
+using namespace dvr_test;
+
+KirinoDVR *make_dvr(size_t packets = 128) {
+  KirinoDVRLimits l{};
+  l.max_total_bytes = 4 * 1024 * 1024;
+  l.max_past_bytes = packets * 188;
+  l.max_index_bytes = 1024 * 1024;
+  l.max_index_entries = 128;
+  l.max_bootstrap_bytes = 65536;
+  l.max_snapshot_bytes = 65536;
+  l.max_readers = 4;
+  l.max_reader_bytes = 65536;
+  l.max_jobs = 4;
+  l.max_export_pin_bytes = 65536;
+  l.max_writer_queue_bytes = 65536;
+  KirinoDVR *d = nullptr;
+  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d), KIRINO_OK);
+  return d;
+}
+
+using Snapshot = std::unique_ptr<KirinoDVRSnapshot, decltype(&kirino_dvr_snapshot_release)>;
+
+Snapshot snapshot(KirinoDVR *d) {
+  KirinoDVRSnapshot *s = nullptr;
+  CHECK_EQ(kirino_dvr_snapshot(d, &s), KIRINO_OK);
+  return {s, kirino_dvr_snapshot_release};
+}
+
+void feed(KirinoDVR *d, const Stream &s, size_t &offset) {
+  CHECK_EQ(kirino_dvr_feed(d, s.bytes.data() + offset, s.bytes.size() - offset, offset), KIRINO_OK);
+  offset = s.bytes.size();
+}
+
+void test_repeated_complete_tables_replace_evicted_bootstrap_occurrence() {
+  auto d = make_dvr(12);
+  Stream s;
+  s.headers();
+  s.pcr(90000);
+  s.pes(90000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  auto first = snapshot(d);
+  CHECK_GT(kirino_dvr_snapshot_view(first.get())->range_count, 0u);
+  for (unsigned n = 0; n < 5; ++n) {
+    s.headers();
+    s.pcr(180000 + n * 90000);
+    s.pes(180000 + n * 90000, mpeg2());
+    feed(d, s, used);
+  }
+  auto current = snapshot(d);
+  auto view = kirino_dvr_snapshot_view(current.get());
+  CHECK_GT(view->retained_begin, 0u);
+  CHECK_GT(view->range_count, 0u);
+  CHECK_LE(d->index->points().back().bootstrap_begin, d->index->points().back().pes_offset);
+  CHECK(d->index->points().back().bootstrap_begin >= view->retained_begin);
+  CHECK_GT(kirino_dvr_snapshot_view(first.get())->range_count, 0u);
+  kirino_dvr_release(d);
+}
+
+void test_wrap_reordered_pts_and_discontinuity_ranges() {
+  auto d = make_dvr();
+  Stream s;
+  s.headers();
+  s.pcr((1ULL << 33) - 90000);
+  s.pes((1ULL << 33) - 90000, mpeg2());
+  s.pes(90000, mpeg2());
+  s.pes(45000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  const auto &points = d->index->points();
+  CHECK_EQ(points.size(), 3u);
+  CHECK_EQ(points[0].position.timeline_epoch, points[1].position.timeline_epoch);
+  CHECK_GT(points[1].position.pts90k, points[0].position.pts90k);
+  CHECK(points[2].position.pts90k < points[1].position.pts90k);
+  auto v = snapshot(d);
+  KirinoDVRPosition pos{};
+  CHECK_EQ(kirino_dvr_position(v.get(), 0, {90000, 90000, 0, true}, &pos), KIRINO_INVALID_DATA);
+  kirino_dvr_release(d);
+}
+
+void test_unproven_final_pes_is_not_a_seek_point() {
+  auto d = make_dvr();
+  Stream s;
+  s.headers();
+  s.pcr(90000);
+  s.pes(90000, mpeg2(), 0x101, true);
+  size_t used = 0;
+  feed(d, s, used);
+  CHECK_EQ(d->index->points().size(), 0u);
+  CHECK_EQ(kirino_dvr_finish(d, KIRINO_DVR_INPUT_ENDED), KIRINO_OK);
+  CHECK_EQ(d->index->points().size(), 0u);
+  kirino_dvr_release(d);
+}
+
+void test_open_gop_preroll_does_not_present_unresolved_leading_b_frames() {
+  auto d = make_dvr();
+  Stream s;
+  s.headers();
+  s.pcr(90000);
+  s.pes(90000, mpeg2(false));
+  size_t used = 0;
+  feed(d, s, used);
+  auto v = snapshot(d);
+  CHECK_GT(kirino_dvr_snapshot_view(v.get())->range_count, 0u);
+  CHECK(d->index->points().front().position.pts90k >= 90000);
+  kirino_dvr_release(d);
+}
+
+void test_mpeg2_h264_aac_bootstrap_uses_original_packets() {
+  for (auto type : {uint8_t(0x02), uint8_t(0x1b), uint8_t(0x0f)}) {
+    auto d = make_dvr();
+    Stream s;
+    s.headers(0, type);
+    s.pcr(90000);
+    Bytes payload = type == 0x02   ? mpeg2()
+                    : type == 0x1b ? Bytes{0, 0, 1,    0x67, 66, 0, 30, 0x80, 0,
+                                           0, 1, 0x68, 0xc0, 0,  0, 1,  0x65, 0xb8}
+                                   : Bytes{0xff, 0xf1, 0x4c, 0x80, 0x01, 0x1f, 0xfc, 0xe0};
+    auto at = s.pes(90000, payload);
+    size_t used = 0;
+    feed(d, s, used);
+    CHECK_EQ(d->index->points().size(), 1u);
+    CHECK(d->index->points().front().random_access);
+    CHECK_EQ(d->index->points().front().pes_offset, at);
+    CHECK_EQ(d->index->points().front().bootstrap_begin, 0u);
+    Bytes retained(s.bytes.size());
+    CHECK_EQ(d->store->copy(0, retained), retained.size());
+    CHECK_EQ(retained, s.bytes);
+    kirino_dvr_release(d);
+  }
+}
+
+void test_non_rap_complete_pes_extends_playable_range() {
+  auto d = make_dvr();
+  Stream s;
+  s.headers();
+  s.pcr(90000);
+  s.pes(90000, mpeg2());
+  s.pes(180000, Bytes{0, 0, 1, 0, 0, 0x17, 0xff, 0xf8});
+  size_t used = 0;
+  feed(d, s, used);
+  auto snap = snapshot(d);
+  const auto *v = kirino_dvr_snapshot_view(snap.get());
+  CHECK_EQ(v->range_count, 1u);
+  CHECK_GT(v->ranges[0].end.pts90k, 180000);
+  CHECK_EQ(d->index->points().size(), 2u);
+  CHECK(!d->index->points().back().random_access);
+  kirino_dvr_release(d);
+}
+
+void test_cc_gap_and_scrambled_pes_do_not_join_old_clock() {
+  auto d = make_dvr();
+  Stream s;
+  s.headers();
+  s.pcr(90000);
+  s.pes(90000, mpeg2());
+  s.cc[0x101] += 2;
+  s.pes(180000, mpeg2());
+  s.pcr(270000);
+  auto invalid = s.pes(270000, mpeg2());
+  s.bytes[invalid + 3] |= 0x80;
+  s.pcr(360000);
+  s.pes(360000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  CHECK_EQ(d->index->points().size(), 2u);
+  CHECK(d->index->points()[0].position.timeline_epoch !=
+        d->index->points()[1].position.timeline_epoch);
+  kirino_dvr_release(d);
+}
+
+void test_pce_original_packet_is_part_of_later_audio_bootstrap() {
+  auto d = make_dvr();
+  Stream s;
+  s.headers(0, 0x0f);
+  s.pcr(90000);
+  auto pce_at = s.pes(90000, pce_adts());
+  s.pes(180000, Bytes{0xff, 0xf1, 0x4c, 0, 0x01, 0x1f, 0xfc, 0xe0});
+  size_t used = 0;
+  feed(d, s, used);
+  CHECK_EQ(d->index->points().size(), 2u);
+  CHECK_LE(d->index->points().back().bootstrap_begin, pce_at);
+  kirino_dvr_release(d);
+}
+
+void test_same_version_table_reuses_parsed_owner_and_reports_new_offsets() {
+  auto a = si_test::analysis();
+  std::vector<const kirino::analysis::SectionData *> owners;
+  std::vector<uint64_t> offsets;
+  a->program_table_receipt = [&](const auto &key, const auto &table, auto n, auto begin, auto end) {
+    if (key.id != 0)
+      return;
+    CHECK_GT(end, begin);
+    owners.push_back(table.published.at(n).data.get());
+    offsets.push_back(begin);
+  };
+  Stream s;
+  s.headers();
+  s.headers();
+  CHECK_EQ(kirino_analysis_feed(a.get(), s.bytes.data(), s.bytes.size(), 0), KIRINO_OK);
+  CHECK_EQ(kirino_analysis_finish(a.get()), KIRINO_OK);
+  CHECK_EQ(owners.size(), 2u);
+  CHECK_EQ(owners[0], owners[1]);
+  CHECK_GT(offsets[1], offsets[0]);
+}
+
+void test_bad_crc_and_split_pes_never_invent_bootstrap() {
+  auto d = make_dvr();
+  Stream s;
+  auto pat = si_test::pat();
+  pat.back() ^= 1;
+  s.add(0, pat);
+  s.add(0x100, si_test::pmt());
+  s.pcr(90000);
+  s.pes(90000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  CHECK_EQ(d->index->points().size(), 0u);
+  s.headers();
+  s.pcr(180000);
+  auto data = mpeg2();
+  data.insert(data.end(), 500, 0x55);
+  s.pes(180000, data);
+  feed(d, s, used);
+  CHECK_EQ(d->index->points().size(), 1u);
+  kirino_dvr_release(d);
+}
+
+void test_snapshot_distinguishes_reserved_index_from_resident_bytes() {
+  auto d = make_dvr();
+  auto s = snapshot(d);
+  auto v = kirino_dvr_snapshot_view(s.get());
+  CHECK(v->used_bytes < v->reserved_bytes);
+  CHECK_LE(v->reserved_bytes, 4u * 1024 * 1024);
+  kirino_dvr_release(d);
+}
+
+void test_multisection_pat_waits_for_complete_matching_version() {
+  auto d = make_dvr();
+  Stream s;
+  auto first = si_test::section(0, 42, 0, 0, 1, {0, 100, 0xe1, 0});
+  auto last = si_test::section(0, 42, 0, 1, 1, {});
+  s.add(0, first);
+  s.add(0x100, si_test::pmt());
+  s.pcr(90000);
+  s.pes(90000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  CHECK_EQ(d->index->points().size(), 0u);
+  s.add(0, last);
+  auto table = si_test::pmt();
+  table[12] = 2;
+  table.resize(table.size() - 4);
+  si_test::checksum(table);
+  s.add(0x100, table);
+  s.pcr(180000);
+  s.pes(180000, mpeg2());
+  feed(d, s, used);
+  CHECK_EQ(d->index->points().size(), 1u);
+  kirino_dvr_release(d);
+}
+
+void test_disabled_dvr_builds_no_history_index() {
+  auto d = make_dvr();
+  auto limits = d->limits;
+  kirino_dvr_release(d);
+  limits.max_past_bytes = 0;
+  limits.max_future_bytes = 188 * 10;
+  CHECK_EQ(kirino_dvr_create(nullptr, &limits, &d), KIRINO_OK);
+  Stream s;
+  s.headers();
+  s.pcr(90000);
+  s.pes(90000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  CHECK(d->index == nullptr);
+  auto snap = snapshot(d);
+  CHECK_EQ(kirino_dvr_snapshot_view(snap.get())->reason, KIRINO_DVR_DISABLED);
+  CHECK_EQ(kirino_dvr_snapshot_view(snap.get())->range_count, 0u);
+  kirino_dvr_release(d);
+}
+
+void test_split_pmt_occurrence_includes_all_original_packets() {
+  auto d = make_dvr();
+  Stream s;
+  s.add(0, si_test::pat());
+  Bytes body{0xe1, 1, 0xf0, 200, 0x80, 198};
+  body.insert(body.end(), 198, 0x55);
+  Bytes stream{2, 0xe1, 1, 0xf0, 0};
+  body.insert(body.end(), stream.begin(), stream.end());
+  s.add(0x100, si_test::section(2, 100, 0, 0, 0, body));
+  s.pcr(90000);
+  s.pes(90000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  CHECK_EQ(d->index->points().size(), 1u);
+  CHECK_EQ(d->index->points().front().bootstrap_begin, 0u);
+  CHECK_EQ(d->index->points().front().pes_offset, 4u * 188);
+  kirino_dvr_release(d);
+}
+
+void test_retained_snapshot_quota_recovers_after_release() {
+  auto d = make_dvr();
+  std::vector<Snapshot> held;
+  bool limited = false;
+  for (unsigned n = 0; n < 1000; ++n) {
+    KirinoDVRSnapshot *out = nullptr;
+    auto status = kirino_dvr_snapshot(d, &out);
+    if (status == KIRINO_LIMIT) {
+      CHECK_EQ(out, nullptr);
+      limited = true;
+      break;
+    }
+    CHECK_EQ(status, KIRINO_OK);
+    held.emplace_back(out, kirino_dvr_snapshot_release);
+  }
+  CHECK(limited);
+  held.clear();
+  auto next = snapshot(d);
+  CHECK(next != nullptr);
+  kirino_dvr_release(d);
+}
+
+int main() {
+  try {
+    test_repeated_complete_tables_replace_evicted_bootstrap_occurrence();
+    test_wrap_reordered_pts_and_discontinuity_ranges();
+    test_unproven_final_pes_is_not_a_seek_point();
+    test_open_gop_preroll_does_not_present_unresolved_leading_b_frames();
+    test_mpeg2_h264_aac_bootstrap_uses_original_packets();
+    test_non_rap_complete_pes_extends_playable_range();
+    test_cc_gap_and_scrambled_pes_do_not_join_old_clock();
+    test_pce_original_packet_is_part_of_later_audio_bootstrap();
+    test_same_version_table_reuses_parsed_owner_and_reports_new_offsets();
+    test_bad_crc_and_split_pes_never_invent_bootstrap();
+    test_snapshot_distinguishes_reserved_index_from_resident_bytes();
+    test_multisection_pat_waits_for_complete_matching_version();
+    test_disabled_dvr_builds_no_history_index();
+    test_split_pmt_occurrence_includes_all_original_packets();
+    test_retained_snapshot_quota_recovers_after_release();
+    std::cout << "dvr_index: 15 passed\n";
+  } catch (const std::exception &e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+  }
+}

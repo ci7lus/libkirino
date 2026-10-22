@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "transport_index.hpp"
+#include "catalog/catalog_internal.hpp"
+#include "input/input_internal.hpp"
+#include <algorithm>
+
+namespace kirino::dvr {
+size_t TransportIndex::resident_bytes() const {
+  return metadata_->storage() + analysis_->budget->usage().storage;
+}
+
+bool ProgramTableReceipt::complete(uint64_t retained) const {
+  if (parts.size() != size_t(last) + 1)
+    return false;
+  for (const auto &[n, part] : parts)
+    if (n > last || part.begin < retained)
+      return false;
+  return true;
+}
+
+uint64_t ProgramTableReceipt::begin() const {
+  uint64_t result = UINT64_MAX;
+  for (const auto &[n, p] : parts) {
+    (void)n;
+    result = std::min(result, p.begin);
+  }
+  return result;
+}
+
+TransportIndex::TransportIndex(KirinoSourceIdentity *identity, uint64_t id,
+                               const KirinoDVRLimits &limits, std::shared_ptr<Budget> budget)
+    : limits_(limits), dvr_id_(id), source_(kirino_source_identity_id(identity)),
+      parent_(std::move(budget)),
+      metadata_(std::make_shared<Budget>(size_t(limits.max_index_bytes))) {
+  if (!limits.max_index_bytes || !limits.max_index_entries || !limits.max_snapshot_bytes)
+    throw api::Error{KIRINO_INVALID_DATA};
+  allocation_ = parent_->reserve(size_t(limits.max_index_bytes), LeaseKind::reservation);
+  auto analysis_limit = std::min(size_t(limits.max_index_bytes / 2), size_t(65536));
+  if (analysis_limit < 1024)
+    throw api::Error{KIRINO_LIMIT};
+  analysis_allocation_ = metadata_->reserve(analysis_limit, LeaseKind::reservation);
+  control_allocation_ = metadata_->reserve(sizeof(KirinoAnalysis) + sizeof(TransportIndex));
+  KirinoAnalysisConfig config{};
+  config.identity = identity;
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  config.max_bytes = analysis_limit / 2;
+  config.max_parsed_bytes = analysis_limit / 2;
+  config.max_snapshot_bytes = analysis_limit;
+  config.max_sections = std::min(uint64_t(256), limits.max_index_entries);
+  analysis_ = std::make_unique<KirinoAnalysis>(config);
+  analysis_->programs_only = true;
+  for (auto pid : {0x11, 0x12, 0x14})
+    analysis_->assembler.unsubscribe(uint16_t(pid));
+  analysis_->program_table_receipt = [this](const auto &key, const auto &t, auto n, auto begin,
+                                            auto end) { table(key, t, n, begin, end); };
+}
+
+void TransportIndex::table(const analysis::TableKey &key, const analysis::Table &table, uint8_t n,
+                           uint64_t begin, uint64_t end) {
+  auto update = [&](ProgramTableReceipt &receipt) {
+    if (receipt.parts.empty() || receipt.version != table.published_version) {
+      receipt.parts.clear();
+      receipt.version = table.published_version;
+    }
+    receipt.last = uint8_t(table.published.size() - 1);
+    const auto &node = table.published.at(n).data;
+    receipt.parts[n] = {node, begin / 188 * 188, (end + 187) / 188 * 188};
+  };
+  if (key.id == 0) {
+    update(pat_);
+    if (!pat_.complete(retained_begin_))
+      return;
+    std::map<uint16_t, uint16_t> current;
+    for (const auto &[number, part] : pat_.parts) {
+      (void)number;
+      const auto &section = std::get<broadcast::ProgramAssociationSection>(part.parsed->parsed);
+      for (auto [service, pid] : section.programs)
+        if (service)
+          current.emplace(service, pid);
+    }
+    for (auto it = programs_.begin(); it != programs_.end();) {
+      if (!current.contains(it->first) || current.at(it->first) != it->second.pmt_pid)
+        it = programs_.erase(it);
+      else
+        ++it;
+    }
+    for (auto [service, pid] : current) {
+      if (programs_.contains(service))
+        continue;
+      if (programs_.size() >= limits_.max_index_entries)
+        throw api::Error{KIRINO_LIMIT};
+      Program p;
+      p.lease = metadata_->reserve(sizeof(Program) + 128);
+      p.pmt_pid = pid;
+      p.service =
+          analysis_->identity->catalog->service(analysis_->roster_owner, {key.extension, service});
+      programs_.emplace(service, std::move(p));
+    }
+  } else if (key.id == 2) {
+    auto it = programs_.find(key.extension);
+    if (it == programs_.end() || it->second.pmt_pid != key.pid)
+      return;
+    auto &program = it->second;
+    auto changed = !program.pmt.parts.empty() && program.pmt.version != table.published_version;
+    if (changed)
+      boundary(program);
+    update(program.pmt);
+    if (!program.pmt.complete(retained_begin_))
+      return;
+    std::map<uint16_t, uint8_t> streams;
+    for (const auto &[number, part] : program.pmt.parts) {
+      (void)number;
+      const auto &section = std::get<broadcast::ProgramMapSection>(part.parsed->parsed);
+      program.pcr_pid = section.pcr_pid;
+      for (const auto &c : section.components)
+        if (c.stream_type == 0x02 || c.stream_type == 0x1b || c.stream_type == 0x0f)
+          streams.emplace(c.elementary_pid, c.stream_type);
+    }
+    for (auto track = program.tracks.begin(); track != program.tracks.end();)
+      if (!streams.contains(track->first) || streams.at(track->first) != track->second->type)
+        track = program.tracks.erase(track);
+      else
+        ++track;
+    for (auto [pid, type] : streams)
+      if (!program.tracks.contains(pid)) {
+        if (program.tracks.size() >= limits_.max_index_entries)
+          throw api::Error{KIRINO_LIMIT};
+        program.tracks.emplace(pid, std::make_unique<Track>(type, metadata_));
+      }
+  }
+}
+
+void TransportIndex::boundary(Program &p) {
+  if (p.epoch == UINT64_MAX)
+    throw api::Error{KIRINO_LIMIT};
+  ++p.epoch;
+  p.clock.reset();
+  p.pcr.reset();
+  p.pcr_offset.reset();
+  for (auto &[pid, t] : p.tracks) {
+    (void)pid;
+    t->pes = {};
+    t->codec.reset();
+    t->cc.reset();
+    t->has_previous = false;
+  }
+}
+
+void TransportIndex::gap() {
+  for (auto &[sid, program] : programs_) {
+    (void)sid;
+    boundary(program);
+  }
+  pat_.parts.clear();
+  for (auto &[sid, program] : programs_) {
+    (void)sid;
+    program.pmt.parts.clear();
+  }
+  ++revision_;
+}
+
+std::optional<int64_t> TransportIndex::timestamp(Program &p, uint64_t raw) {
+  if (p.pcr) {
+    auto delta = (raw - *p.pcr) & ((1ULL << 33) - 1);
+    if (delta == (1ULL << 32))
+      return {};
+  }
+  time::TimestampOutput out;
+  if (p.clock.normalize({int64_t(raw), {}, {}, false}, out) != time::NormalizeStatus::ok)
+    return {};
+  return out.pts_ticks;
+}
+
+void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint64_t end) {
+  auto &pes = track.pes;
+  auto proof = track.codec.inspect(track.type, pes.payload(), pes.offset);
+  if (!pes.pts || !program.pcr || !program.pcr_offset || !pat_.complete(retained_begin_) ||
+      !program.pmt.complete(retained_begin_))
+    return;
+  auto pts = timestamp(program, *pes.pts);
+  if (!pts)
+    return;
+  if (!proof.random_access) {
+    auto rap = std::find_if(points_.rbegin(), points_.rend(), [&](const auto &p) {
+      return p.position.service.value == program.service.value &&
+             p.position.timeline_epoch == program.epoch && p.pid == pid && p.random_access;
+    });
+    if (rap == points_.rend())
+      return;
+    proof.bootstrap_offset = rap->bootstrap_begin;
+  }
+  auto bootstrap = std::min(
+      {pat_.begin(), program.pmt.begin(), proof.bootstrap_offset, *program.pcr_offset, pes.offset});
+  if (bootstrap < retained_begin_ || pes.offset - bootstrap > limits_.max_bootstrap_bytes)
+    return;
+  while (points_.size() >= limits_.max_index_entries)
+    points_.pop_front();
+  auto charge = metadata_->reserve(sizeof(AccessPoint) + 64);
+  points_.push_back({{dvr_id_, source_, program.epoch, program.service, *pts, ++revision_},
+                     uint16_t(0),
+                     pid,
+                     pes.offset,
+                     end,
+                     bootstrap,
+                     *pes.pts,
+                     *program.pcr_offset,
+                     *program.pcr,
+                     program.expanded_pcr,
+                     proof.random_access,
+                     std::move(charge)});
+  for (const auto &[sid, p] : programs_)
+    if (&p == &program)
+      points_.back().ts_service_id = sid;
+}
+
+void TransportIndex::trim(uint64_t begin) {
+  retained_begin_ = begin;
+  std::erase_if(points_, [&](const auto &p) { return p.bootstrap_begin < begin; });
+  while (!spans_.empty() && spans_.front().normalized_begin + spans_.front().count * 188 <= begin)
+    spans_.pop_front();
+}
+
+void TransportIndex::observe(std::span<const uint8_t> packet, uint64_t offset, uint64_t raw,
+                             size_t stride, uint64_t retained_begin) {
+  trim(retained_begin);
+  if (!spans_.empty() && spans_.back().stride == stride &&
+      spans_.back().raw_begin + spans_.back().count * stride == raw)
+    ++spans_.back().count;
+  else {
+    if (spans_.size() >= limits_.max_index_entries)
+      throw api::Error{KIRINO_LIMIT};
+    spans_.push_back({raw, offset, 1, stride, metadata_->reserve(sizeof(RawSpan) + 64)});
+  }
+  auto status = kirino_analysis_feed(analysis_.get(), packet.data(), packet.size(), offset);
+  if (status != KIRINO_OK)
+    throw api::Error{status};
+  // The shared framer is already synchronized, so consume this packet now.
+  analysis_->pump(true);
+  auto pid = uint16_t((packet[1] & 31) << 8 | packet[2]);
+  bool has_payload = (packet[3] & 0x10) != 0;
+  bool discontinuity = false;
+  size_t at = 4;
+  if (packet[3] & 0x20) {
+    auto size = size_t(packet[4]);
+    if (size > 183) {
+      gap();
+      return;
+    }
+    at = 5 + size;
+    discontinuity = size && (packet[5] & 0x80);
+  }
+  for (auto &[sid, program] : programs_) {
+    (void)sid;
+    if (discontinuity && (pid == program.pcr_pid || program.tracks.contains(pid)))
+      boundary(program);
+    if (pid == program.pcr_pid && (packet[3] & 0x20) && packet[4] >= 7 && (packet[5] & 0x10)) {
+      uint64_t raw_pcr = uint64_t(packet[6]) << 25 | uint64_t(packet[7]) << 17 |
+                         uint64_t(packet[8]) << 9 | uint64_t(packet[9]) << 1 | packet[10] >> 7;
+      auto value = timestamp(program, raw_pcr);
+      if (value) {
+        program.pcr = raw_pcr;
+        program.expanded_pcr = *value;
+        program.pcr_offset = offset;
+      }
+    }
+    auto found = program.tracks.find(pid);
+    if (found == program.tracks.end() || !has_payload || at >= 188)
+      continue;
+    auto &track = *found->second;
+    auto cc = uint8_t(packet[3] & 15);
+    if (track.cc && cc == *track.cc && track.has_previous &&
+        std::equal(packet.begin(), packet.end(), track.previous.begin()))
+      continue;
+    if ((packet[1] & 0x80) || (packet[3] & 0xc0)) {
+      boundary(program);
+      continue;
+    }
+    if (track.cc && cc != ((*track.cc + 1) & 15))
+      boundary(program);
+    track.cc = cc;
+    std::copy(packet.begin(), packet.end(), track.previous.begin());
+    track.has_previous = true;
+    if (packet[1] & 0x40) {
+      if (track.pes.active && !track.pes.completed && !track.pes.expected && track.pes.pts) {
+        track.pes.completed = true;
+        complete(program, pid, track, offset);
+      }
+      track.pes.begin(offset);
+    }
+    if (track.pes.append(packet.subspan(at)))
+      complete(program, pid, track, offset + 188);
+  }
+}
+
+std::vector<KirinoDVRRange> TransportIndex::ranges() const {
+  std::vector<KirinoDVRRange> result;
+  result.reserve(points_.size());
+  for (const auto &point : points_) {
+    auto found = std::find_if(result.begin(), result.end(), [&](const auto &r) {
+      return r.begin.service.value == point.position.service.value &&
+             r.begin.timeline_epoch == point.position.timeline_epoch;
+    });
+    auto end = point.position;
+    if (end.pts90k == INT64_MAX)
+      continue;
+    ++end.pts90k;
+    if (found == result.end()) {
+      if (point.random_access)
+        result.push_back({point.position, end});
+    } else {
+      if (point.position.pts90k < found->begin.pts90k)
+        found->begin = point.position;
+      if (end.pts90k > found->end.pts90k)
+        found->end = end;
+    }
+  }
+  return result;
+}
+
+std::optional<uint64_t> TransportIndex::resolve_raw(uint64_t raw) const {
+  for (const auto &span : spans_)
+    if (raw >= span.raw_begin && (raw - span.raw_begin) % span.stride == 0 &&
+        (raw - span.raw_begin) / span.stride < span.count) {
+      auto offset = span.normalized_begin + (raw - span.raw_begin) / span.stride * 188;
+      if (offset >= retained_begin_)
+        return offset;
+    }
+  return {};
+}
+} // namespace kirino::dvr

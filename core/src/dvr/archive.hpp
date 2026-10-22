@@ -6,14 +6,21 @@
 #include <atomic>
 #include <condition_variable>
 
+namespace kirino::dvr {
+class TransportIndex;
+}
+
 struct KirinoDVR : kirino::transport::PacketSink {
   std::atomic<size_t> references{1};
   KirinoDVRLimits limits;
+  uint64_t id = 0;
   KirinoSourceIdentity *identity = nullptr;
   std::shared_ptr<kirino::dvr::Budget> budget;
   std::shared_ptr<kirino::dvr::Lease> control;
   std::unique_ptr<kirino::dvr::BytePageRing> store;
   std::unique_ptr<kirino::transport::TSFramer> framer;
+  std::unique_ptr<kirino::dvr::TransportIndex> index;
+  std::shared_ptr<kirino::dvr::Budget> snapshots;
   mutable std::mutex mutex;
   std::condition_variable changed;
   bool finished = false;
@@ -27,4 +34,11 @@ struct KirinoDVR : kirino::transport::PacketSink {
 struct KirinoDVRBytes {
   std::atomic<size_t> references{1};
   std::shared_ptr<kirino::dvr::Lease> lease;
+};
+
+struct KirinoDVRSnapshot {
+  std::atomic<size_t> references{1};
+  std::shared_ptr<kirino::dvr::Lease> parent_lease, snapshot_lease;
+  std::vector<KirinoDVRRange> ranges;
+  KirinoDVRSnapshotView view{};
 };

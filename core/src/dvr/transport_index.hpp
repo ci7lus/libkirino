@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include "access_unit.hpp"
+#include "budget.hpp"
+#include "kirino/dvr.h"
+#include "si/si_internal.hpp"
+#include "timing/timestamp_domain.hpp"
+#include <deque>
+
+namespace kirino::dvr {
+struct ProgramTableReceipt {
+  uint8_t version = 0, last = 0;
+
+  struct Part {
+    std::shared_ptr<const analysis::SectionData> parsed;
+    uint64_t begin, end;
+  };
+
+  std::map<uint8_t, Part> parts;
+  bool complete(uint64_t retained_begin) const;
+  uint64_t begin() const;
+};
+
+struct AccessPoint {
+  KirinoDVRPosition position;
+  uint16_t ts_service_id, pid;
+  uint64_t pes_offset, end_offset, bootstrap_begin;
+  uint64_t raw_pts, pcr_offset, raw_pcr;
+  int64_t expanded_pcr;
+  bool random_access;
+  std::shared_ptr<Lease> lease;
+};
+
+struct RawSpan {
+  uint64_t raw_begin, normalized_begin, count;
+  size_t stride;
+  std::shared_ptr<Lease> lease;
+};
+
+class TransportIndex {
+  struct Track {
+    uint8_t type;
+    PESProbe pes;
+    CodecProbe codec;
+    std::optional<uint8_t> cc;
+    std::array<uint8_t, 188> previous{};
+    bool has_previous = false;
+    std::shared_ptr<Lease> lease;
+
+    Track(uint8_t t, const std::shared_ptr<Budget> &b)
+        : type(t), lease(b->reserve(sizeof(Track))) {}
+  };
+
+  struct Program {
+    KirinoServiceID service{};
+    uint16_t pmt_pid = 0, pcr_pid = 0x1fff;
+    uint64_t epoch = 1;
+    ProgramTableReceipt pmt;
+    time::TimestampNormalizer clock{{{1, 90000}, 33}};
+    std::optional<uint64_t> pcr, pcr_offset;
+    int64_t expanded_pcr = 0;
+    std::map<uint16_t, std::unique_ptr<Track>> tracks;
+    std::shared_ptr<Lease> lease;
+  };
+
+  KirinoDVRLimits limits_;
+  uint64_t dvr_id_, revision_ = 0, retained_begin_ = 0;
+  KirinoSourceID source_;
+  std::shared_ptr<Budget> parent_, metadata_;
+  std::shared_ptr<Lease> allocation_, analysis_allocation_, control_allocation_;
+  std::unique_ptr<KirinoAnalysis> analysis_;
+  ProgramTableReceipt pat_;
+  std::map<uint16_t, Program> programs_;
+  std::deque<AccessPoint> points_;
+  std::deque<RawSpan> spans_;
+  void table(const analysis::TableKey &, const analysis::Table &, uint8_t, uint64_t, uint64_t);
+  void boundary(Program &);
+  void complete(Program &, uint16_t pid, Track &, uint64_t end);
+  std::optional<int64_t> timestamp(Program &, uint64_t);
+
+public:
+  TransportIndex(KirinoSourceIdentity *, uint64_t dvr_id, const KirinoDVRLimits &,
+                 std::shared_ptr<Budget>);
+  void observe(std::span<const uint8_t>, uint64_t normalized_offset, uint64_t raw_offset,
+               size_t stride, uint64_t retained_begin);
+  void gap();
+  void trim(uint64_t retained_begin);
+
+  const std::deque<AccessPoint> &points() const { return points_; }
+
+  size_t resident_bytes() const;
+
+  uint64_t revision() const { return revision_; }
+
+  std::vector<KirinoDVRRange> ranges() const;
+  std::optional<uint64_t> resolve_raw(uint64_t) const;
+};
+} // namespace kirino::dvr

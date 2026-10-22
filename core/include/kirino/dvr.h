@@ -8,6 +8,7 @@ extern "C" {
 
 typedef struct KirinoDVR KirinoDVR;
 typedef struct KirinoDVRBytes KirinoDVRBytes;
+typedef struct KirinoDVRSnapshot KirinoDVRSnapshot;
 
 typedef enum {
   KIRINO_DVR_AVAILABLE,
@@ -34,6 +35,37 @@ typedef struct {
   uint64_t max_readers, max_reader_bytes, max_jobs, max_export_pin_bytes;
   uint64_t max_writer_queue_bytes, max_snapshot_bytes;
 } KirinoDVRLimits;
+
+typedef struct {
+  uint64_t dvr_id;
+  KirinoSourceID source;
+  uint64_t timeline_epoch;
+  KirinoServiceID service;
+  int64_t pts90k;
+  uint64_t index_revision;
+} KirinoDVRPosition;
+
+typedef struct {
+  KirinoDVRPosition begin, end;
+} KirinoDVRRange;
+
+typedef struct {
+  uint64_t dvr_id;
+  KirinoSourceID source;
+  uint64_t index_revision, retained_begin, retained_end;
+  const KirinoDVRRange *ranges;
+  size_t range_count;
+  KirinoDVRReason reason;
+  bool finished;
+  uint64_t used_bytes, reserved_bytes, peak_bytes;
+} KirinoDVRSnapshotView;
+
+KirinoStatus kirino_dvr_snapshot(KirinoDVR *, KirinoDVRSnapshot **);
+const KirinoDVRSnapshotView *kirino_dvr_snapshot_view(const KirinoDVRSnapshot *);
+void kirino_dvr_snapshot_retain(KirinoDVRSnapshot *);
+void kirino_dvr_snapshot_release(KirinoDVRSnapshot *);
+KirinoStatus kirino_dvr_position(const KirinoDVRSnapshot *, size_t range_index, KirinoTime,
+                                 KirinoDVRPosition *);
 
 /* Limits count retained page capacity, not a duration or a process RSS limit.
  * A zero past limit disables history regardless of the future limit. */

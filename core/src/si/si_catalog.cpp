@@ -143,6 +143,9 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
         t.invalid = false;
         changed(false);
       }
+      if ((id == 0 || id == 2) && program_table_receipt)
+        program_table_receipt(key, t, number, observed.source_offset,
+                              observed.completion_source_offset);
       if (id == 0x4e)
         kirino::timing::clock_attempt(
             *this, [&](auto &clock) { clock.reobserve_pf(key, observed.source_offset, number); });
@@ -278,7 +281,8 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
     t.invalid = false;
   }
   t.invalid = t.conflict;
-  t.pending.emplace(number, Section{std::move(node), observed.source_offset, events});
+  t.pending.emplace(number, Section{std::move(node), observed.source_offset, events,
+                                    observed.completion_source_offset});
   changed(false);
   if (t.pending.size() != size_t(t.last) + 1 || t.conflict)
     return;
@@ -352,6 +356,10 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   t.identities = std::move(proofs);
   t.pending.clear();
   t.published_version = version;
+  if ((id == 0 || id == 2) && program_table_receipt)
+    for (const auto &[n, section] : t.published)
+      program_table_receipt(key, t, n, section.offset, section.completion_offset);
+
   if (id == 2)
     broadcast_subscription_generation = UINT64_MAX;
   unsigned kind = id == 0 ? 0 : id == 2 ? 1 : (id == 0x42 || id == 0x46) ? 2 : 3;

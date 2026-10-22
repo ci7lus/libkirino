@@ -9,6 +9,7 @@
 #include <atomic>
 #include <compare>
 #include <deque>
+#include <functional>
 #include <kirino/analysis.h>
 #include <kirino/timing.h>
 
@@ -91,6 +92,7 @@ struct Section {
   std::shared_ptr<const SectionData> data;
   uint64_t offset = 0;
   size_t events = 0;
+  uint64_t completion_offset = 0;
 
   const std::vector<std::byte> &raw() const { return data->raw; }
 };
@@ -196,6 +198,9 @@ struct KirinoAnalysis {
   std::set<uint16_t> pmt_pids;
   std::map<kirino::analysis::TableKey, kirino::analysis::Table> tables;
   std::optional<kirino::analysis::TableKey> current_pat;
+  std::function<void(const kirino::analysis::TableKey &, const kirino::analysis::Table &, uint8_t,
+                     uint64_t, uint64_t)>
+      program_table_receipt;
   kirino::transport::TSFramer framer;
   std::map<uint16_t, unsigned> partial_kinds;
   uint64_t next_offset = 0, input_bytes = 0, invalid_sections = 0, sequence = 0, clock_offset = 0,

@@ -403,6 +403,7 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
       try await nativeFile(".local/acceptance/pmt.ts") { worker in
         var first = KirinoSelectionResult()
         kirino_apple_worker_video_selection(worker, &first)
+        var controlRevision = first.media_revision
         if specified {
           var command = KirinoVideoSelectionCommand()
           command.source = first.source
@@ -412,15 +413,33 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
           var result = KirinoSelectionResult()
           inputAssertEqual(
             kirino_apple_worker_select_video(worker, &command, &result), KIRINO_OK)
+          controlRevision = result.media_revision
         }
         var changed = false
         var laterAudio = false
-        var laterVideo = false
+        var oldVideo = false
+        var successorVideo = false
         for _ in 0..<20000 {
           var raw: OpaquePointer?
           let status = receiveNextNativeMedia(worker, &raw)
           var result = KirinoSelectionResult()
           kirino_apple_worker_video_selection(worker, &result)
+          inputAssertEqual(result.requested_revision, specified ? 1 : 0)
+          inputAssertEqual(result.media_revision, controlRevision)
+          if let raw {
+            let media = kirino_apple_media_view(raw)!.pointee
+            if media.kind == KIRINO_MEDIA_VIDEO {
+              inputAssertEqual(media.track_id.source.value, first.source.value)
+              inputAssertEqual(media.video_revision, controlRevision)
+              if media.track_id.value == first.applied_track.value {
+                oldVideo = true
+              } else {
+                successorVideo = true
+                inputAssertFalse(specified)
+                inputAssertEqual(media.track_id.value, result.applied_track.value)
+              }
+            }
+          }
           if result.applied_track.value != first.applied_track.value {
             changed = true
             inputAssertEqual(
@@ -429,14 +448,10 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
             inputAssertEqual(
               result.reason,
               specified ? KIRINO_SELECTION_TRACK_MISSING : KIRINO_SELECTION_NO_REASON)
-            XCTAssertGreaterThan(result.media_revision, first.media_revision)
             if let raw {
               let media = kirino_apple_media_view(raw)!.pointee
               if media.kind == KIRINO_MEDIA_AUDIO {
                 laterAudio = true
-              } else {
-                laterVideo = true
-                inputAssertEqual(media.video_revision, result.media_revision)
               }
             }
           }
@@ -445,7 +460,8 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
         }
         inputAssertTrue(changed)
         inputAssertTrue(laterAudio)
-        inputAssertEqual(laterVideo, !specified)
+        inputAssertTrue(oldVideo)
+        inputAssertEqual(successorVideo, !specified)
       }
     }
   }

@@ -40,6 +40,8 @@ static size_t packet_cost(const KirinoPacket *packet) {
     cost += bytes;
     return true;
   };
+  if (packet->run && !add(packet->run->owned_bytes))
+    return SIZE_MAX;
   if (!add(packet->view.payload_size))
     return SIZE_MAX;
   if (packet->native) {
@@ -71,6 +73,11 @@ struct DecoderSlot {
   KirinoCodec codec;
   int32_t time_base_num, time_base_den;
   bool drain_sent = false, ended = false;
+  uint64_t run_id = 0;
+  bool input_closed = false;
+  int64_t successor_offset = -1;
+  KirinoTrackView definition{};
+  std::vector<uint8_t> configuration;
 };
 
 struct PipelineReplacement {
@@ -325,6 +332,8 @@ struct KirinoAppleWorker {
   Owned<KirinoDemux, kirino_demux_destroy> demux{nullptr, kirino_demux_destroy};
   Owned<KirinoCatalog, kirino_catalog_release> catalog{nullptr, kirino_catalog_release};
   std::vector<DecoderSlot> decoders;
+  std::deque<DecoderSlot> queued_runs;
+  uint64_t late_run_bytes = 0;
   KirinoDecodeConfig decode_config{};
   std::unique_ptr<PipelineReplacement> replacement;
   Owned<KirinoMediaCatalog, kirino_media_catalog_release> common{nullptr,
@@ -416,7 +425,8 @@ struct KirinoAppleWorker {
       packet_bytes -= packet_cost(packets.front().packet.get());
       packets.pop_front();
     }
-    auto id = track_identity(*kirino_media_catalog_view(common.get()), v.service_id, v.track_id);
+    const auto *binding = kirino_packet_run(packet);
+    auto id = binding ? binding->identity : KirinoTrackID{};
     if (!id.value)
       return;
     kirino_packet_retain(packet);
@@ -469,6 +479,9 @@ struct KirinoAppleWorker {
       for (const auto &slot : decoders)
         if (slot.id == pid && slot.kind == kind)
           return true;
+      for (const auto &slot : queued_runs)
+        if (slot.id == pid && slot.kind == kind)
+          return true;
       if (replacement)
         for (const auto &slot : replacement->decoders)
           if (slot.id == pid && slot.kind == kind)
@@ -483,6 +496,7 @@ struct KirinoAppleWorker {
           std::erase(replacement->preserved, slot.id);
       std::erase_if(replacement->decoders, [=](auto &s) { return s.kind == kind; });
     }
+    std::erase_if(queued_runs, [=](auto &s) { return s.kind == kind; });
     std::erase_if(decoders, [=](auto &s) { return s.kind == kind; });
     if (kind == KIRINO_MEDIA_VIDEO) {
       if (pending_pixel)
@@ -632,6 +646,25 @@ struct KirinoAppleWorker {
     auto status = kirino_demux_catalog(demux.get(), &raw);
     if (status != KIRINO_OK)
       return status;
+    if (!changed_epoch) {
+      const auto &current = *kirino_catalog_view(raw);
+      auto preserve_absent = [&](KirinoMediaKind kind, const KirinoAudioSelectionCommand &command) {
+        return !lane(kind) && same_selected_track(*kirino_catalog_view(catalog.get()),
+                                                  *kirino_media_catalog_view(previous_common.get()),
+                                                  current, information, command, kind);
+      };
+      if (!preserve_absent(KIRINO_MEDIA_AUDIO, audio_command))
+        choose_track(current, information, audio_command, KIRINO_MEDIA_AUDIO, audio_result);
+      if (!preserve_absent(KIRINO_MEDIA_VIDEO, video_command))
+        choose_track(current, information, video_command, KIRINO_MEDIA_VIDEO, video_result);
+      catalog.reset(raw);
+      audio_result.media_revision = audio_revision;
+      video_result.media_revision = video_revision;
+      reset_captions();
+      return KIRINO_OK;
+    }
+    remove_kind(KIRINO_MEDIA_AUDIO);
+    remove_kind(KIRINO_MEDIA_VIDEO);
     auto next = std::make_unique<PipelineReplacement>();
     next->catalog.reset(raw);
     const auto &catalog = *kirino_catalog_view(raw);
@@ -957,32 +990,279 @@ struct KirinoAppleWorker {
     kd_draining = kd_ended = kd_format_reset = false;
   }
 
+  static void bind_run(DecoderSlot &slot, const KirinoDemuxRunView &run) {
+    slot.run_id = run.run_id;
+    slot.public_id = run.identity;
+    slot.definition = run.track;
+    if (run.track.codec_config_size)
+      slot.configuration.assign(run.track.codec_config,
+                                run.track.codec_config + run.track.codec_config_size);
+    slot.definition.codec_config = slot.configuration.data();
+    slot.id = run.track.track_id;
+    slot.kind = run.track.kind;
+    slot.codec = run.track.codec;
+    slot.time_base_num = run.track.time_base_num;
+    slot.time_base_den = run.track.time_base_den;
+    slot.membership_offset = run.observed_offset;
+  }
+
+  KirinoStatus start_run(DecoderSlot &slot) {
+    slot.decoder.reset();
+    auto config = decode_config;
+    config.aac_selection = audio_command.dual_mono;
+    slot.definition.codec_config = slot.configuration.data();
+    KirinoDecoder *raw = nullptr;
+    auto status = kirino_decoder_create(&slot.definition, &config, &raw);
+    if (status == KIRINO_OK)
+      slot.decoder.reset(raw);
+    return status;
+  }
+
+  size_t compressed_bytes(KirinoMediaKind kind, size_t *count = nullptr) {
+    size_t total = 0, packets = 0;
+    auto add = [&](const DecoderSlot &slot) {
+      if (slot.kind != kind)
+        return;
+      total += slot.packet_bytes + slot.configuration.capacity();
+      packets += slot.packets.size();
+    };
+    for (const auto &s : decoders)
+      add(s);
+    for (const auto &s : queued_runs)
+      add(s);
+    const auto runs = kirino_demux_run_count(demux.get());
+    for (size_t n = 0; n < runs; ++n) {
+      KirinoDemuxRunView run{};
+      KirinoDemuxRunBufferInfo info{};
+      if (kirino_demux_run_at(demux.get(), n, &run) == KIRINO_OK && run.track.kind == kind &&
+          kirino_demux_run_buffer_info(demux.get(), run.run_id, &info) == KIRINO_OK)
+        total += info.buffered_bytes + info.configuration_bytes;
+    }
+    if (count)
+      *count = packets;
+    return total;
+  }
+
+  KirinoStatus recover_video_backlog() {
+    auto *active = lane(KIRINO_MEDIA_VIDEO);
+    auto chosen = std::find_if(queued_runs.rbegin(), queued_runs.rend(), [&](const auto &s) {
+      return s.kind == KIRINO_MEDIA_VIDEO && same_identity(s.public_id, video_result.applied_track);
+    });
+    if (chosen == queued_runs.rend()) {
+      if (!active)
+        return KIRINO_LIMIT;
+      recover_video(*active);
+      std::erase_if(queued_runs, [](auto &s) { return s.kind == KIRINO_MEDIA_VIDEO; });
+      return KIRINO_OK;
+    }
+    DecoderSlot next = std::move(*chosen);
+    if (active && active->ready)
+      ++discarded_video_offers;
+    remove_kind(KIRINO_MEDIA_VIDEO);
+    auto status = start_run(next);
+    if (status != KIRINO_OK)
+      return status;
+    recover_video(next);
+    decoders.push_back(std::move(next));
+    return KIRINO_OK;
+  }
+
+  KirinoStatus maintain_runs() {
+    uint64_t late = 0;
+    auto status = kirino_demux_retirement_late_bytes(demux.get(), &late);
+    if (status != KIRINO_OK)
+      return status;
+    if (late > late_run_bytes)
+      ++invalid_data;
+    late_run_bytes = late;
+    KirinoDemuxRunEnd end{};
+    for (;;) {
+      status = kirino_demux_poll_run_end(demux.get(), &end);
+      if (status == KIRINO_AGAIN)
+        break;
+      if (status != KIRINO_OK)
+        return status;
+      auto close = [&](DecoderSlot &slot) {
+        if (slot.run_id == end.run_id)
+          slot.input_closed = true;
+      };
+      for (auto &slot : decoders)
+        close(slot);
+      for (auto &slot : queued_runs)
+        close(slot);
+      if (end.reason == KIRINO_RUN_END_AMBIGUOUS_REUSE)
+        ++invalid_data;
+    }
+    for (auto kind : {KIRINO_MEDIA_AUDIO, KIRINO_MEDIA_VIDEO}) {
+      size_t count = 0;
+      auto used = compressed_bytes(kind, &count);
+      const size_t limit = kind == KIRINO_MEDIA_AUDIO ? audio_packet_limit : video_packet_limit;
+      const auto runs = kirino_demux_run_count(demux.get());
+      size_t open = 0;
+      for (size_t n = 0; n < runs; ++n) {
+        KirinoDemuxRunView run{};
+        KirinoDemuxRunBufferInfo info{};
+        if (kirino_demux_run_at(demux.get(), n, &run) != KIRINO_OK || run.track.kind != kind)
+          continue;
+        status = kirino_demux_run_buffer_info(demux.get(), run.run_id, &info);
+        if (status != KIRINO_OK)
+          return status;
+        if (!info.input_closed)
+          ++open;
+      }
+      if (kind == KIRINO_MEDIA_VIDEO && (used > limit || count > lane_packet_count ||
+                                         open * 64 * 1024 > limit - std::min(used, limit))) {
+        status = recover_video_backlog();
+        if (status != KIRINO_OK)
+          return status;
+        used = compressed_bytes(kind, &count);
+      }
+      if (used > limit || count > lane_packet_count)
+        return KIRINO_LIMIT;
+      for (size_t n = 0; n < runs; ++n) {
+        KirinoDemuxRunView run{};
+        KirinoDemuxRunBufferInfo info{};
+        if (kirino_demux_run_at(demux.get(), n, &run) != KIRINO_OK || run.track.kind != kind)
+          continue;
+        status = kirino_demux_run_buffer_info(demux.get(), run.run_id, &info);
+        if (status != KIRINO_OK)
+          return status;
+        int64_t successor_offset = -1;
+        for (const auto &s : decoders)
+          if (s.run_id == run.run_id)
+            successor_offset = s.successor_offset;
+        for (const auto &s : queued_runs)
+          if (s.run_id == run.run_id)
+            successor_offset = s.successor_offset;
+        if (info.retired && !info.sealing && !info.input_closed) {
+          const bool successor = successor_offset >= 0 &&
+                                 info.consumed_offset >= successor_offset &&
+                                 info.consumed_offset - successor_offset >= 64 * 1024;
+          const bool limited =
+              info.acquisition_milliseconds >= audio_recovery_milliseconds ||
+              (info.retirement_offset >= 0 && info.consumed_offset >= info.retirement_offset &&
+               uint64_t(info.consumed_offset - info.retirement_offset) >= audio_recovery_bytes);
+          if (successor || limited) {
+            status = kirino_demux_seal_run(demux.get(), run.run_id);
+            if (status != KIRINO_OK)
+              return status;
+          }
+        }
+        if (!info.input_closed && open) {
+          const auto allowance =
+              info.configuration_bytes + info.buffered_bytes + (limit - used) / open;
+          if (allowance < info.configuration_bytes + 64 * 1024)
+            return KIRINO_LIMIT;
+          status = kirino_demux_set_run_buffer_limit(demux.get(), run.run_id, allowance);
+          if (status != KIRINO_OK)
+            return status;
+        }
+      }
+    }
+    return KIRINO_OK;
+  }
+
+  KirinoStatus promote_runs() {
+    for (auto kind : {KIRINO_MEDIA_AUDIO, KIRINO_MEDIA_VIDEO}) {
+      auto *active = lane(kind);
+      const bool complete = active && active->ended && active->packets.empty() && !active->ready &&
+                            (kind != KIRINO_MEDIA_VIDEO || (!pending_pixel && (!kd || kd_ended)));
+      if (active && !complete)
+        continue;
+      auto next = std::find_if(queued_runs.begin(), queued_runs.end(),
+                               [=](const auto &s) { return s.kind == kind; });
+      if (next == queued_runs.end())
+        continue;
+      std::erase_if(decoders, [=](auto &s) { return s.kind == kind; });
+      auto status = start_run(*next);
+      if (status != KIRINO_OK)
+        return status;
+      if (kind == KIRINO_MEDIA_VIDEO) {
+        kd.reset();
+        intervals.clear();
+        kd_draining = kd_ended = kd_format_reset = false;
+      }
+      decoders.push_back(std::move(*next));
+      queued_runs.erase(next);
+    }
+    return KIRINO_OK;
+  }
+
   KirinoStatus route(Packet packet) {
     const auto &view = *kirino_packet_view(packet.get());
-    const auto cost = packet_cost(packet.get());
-    if (cost > replay_limit)
-      return KIRINO_LIMIT;
-    auto it = std::find_if(decoders.begin(), decoders.end(),
-                           [&](auto &s) { return s.id == view.track_id; });
-    if (it == decoders.end())
+    const auto *run = kirino_packet_run(packet.get());
+    if (!run || (run->track.kind != KIRINO_MEDIA_AUDIO && run->track.kind != KIRINO_MEDIA_VIDEO))
       return KIRINO_OK;
-    auto &slot = *it;
-    const auto limit = slot.kind == KIRINO_MEDIA_VIDEO ? video_packet_limit : audio_packet_limit;
-    if (cost > limit)
-      return KIRINO_LIMIT;
-    if (slot.packets.size() >= lane_packet_count || cost > limit - slot.packet_bytes) {
-      if (slot.kind != KIRINO_MEDIA_VIDEO)
-        return KIRINO_LIMIT;
-      recover_video(slot);
+    auto *slot = lane(run->track.kind);
+    if (slot && !slot->run_id && same_identity(slot->public_id, run->identity)) {
+      bind_run(*slot, *run);
+      KirinoDemuxRunBufferInfo info{};
+      auto status = kirino_demux_run_buffer_info(demux.get(), run->run_id, &info);
+      if (status != KIRINO_OK)
+        return status;
+      slot->input_closed = info.input_closed;
+      status = start_run(*slot);
+      if (status != KIRINO_OK)
+        return status;
     }
-    slot.packet_bytes += cost;
-    slot.packets.push_back(std::move(packet));
+    DecoderSlot *target = slot && slot->run_id == run->run_id ? slot : nullptr;
+    for (auto &s : queued_runs)
+      if (s.run_id == run->run_id)
+        target = &s;
+    if (!target) {
+      const auto &selection = run->track.kind == KIRINO_MEDIA_AUDIO ? audio_result : video_result;
+      if (selection.state != KIRINO_SELECTION_AVAILABLE ||
+          !same_identity(selection.applied_track, run->identity))
+        return KIRINO_OK;
+      if (queued_runs.size() >= 256)
+        return KIRINO_LIMIT;
+      KirinoDemuxRunBufferInfo info{};
+      auto status = kirino_demux_run_buffer_info(demux.get(), run->run_id, &info);
+      if (status != KIRINO_OK)
+        return status;
+      auto successor = [&](DecoderSlot &old) {
+        if (old.kind == run->track.kind && old.run_id != run->run_id && old.successor_offset < 0)
+          old.successor_offset = info.consumed_offset;
+      };
+      for (auto &s : decoders)
+        successor(s);
+      for (auto &s : queued_runs)
+        successor(s);
+      DecoderSlot next;
+      bind_run(next, *run);
+      next.input_closed = info.input_closed;
+      next.media_revision = run->track.kind == KIRINO_MEDIA_AUDIO ? audio_revision : video_revision;
+      next.minimum_offset = -1;
+      queued_runs.push_back(std::move(next));
+      target = &queued_runs.back();
+    }
+    const auto cost = packet_cost(packet.get());
+    const auto limit =
+        run->track.kind == KIRINO_MEDIA_VIDEO ? video_packet_limit : audio_packet_limit;
+    size_t count = 0;
+    auto used = compressed_bytes(run->track.kind, &count);
+    if (cost > limit || used > limit - cost || count >= lane_packet_count) {
+      if (run->track.kind != KIRINO_MEDIA_VIDEO || cost > limit)
+        return KIRINO_LIMIT;
+      auto status = recover_video_backlog();
+      if (status != KIRINO_OK)
+        return status;
+      target = lane(KIRINO_MEDIA_VIDEO);
+      if (target->run_id != run->run_id)
+        return KIRINO_OK;
+      count = 0;
+      used = compressed_bytes(KIRINO_MEDIA_VIDEO, &count);
+      if (used > limit - cost || count >= lane_packet_count)
+        return KIRINO_LIMIT;
+    }
+    target->packet_bytes += cost;
+    target->packets.push_back(std::move(packet));
     auto &peak =
-        slot.kind == KIRINO_MEDIA_AUDIO ? peak_audio_packet_bytes : peak_video_packet_bytes;
-    peak = std::max(peak, slot.packet_bytes);
+        run->track.kind == KIRINO_MEDIA_AUDIO ? peak_audio_packet_bytes : peak_video_packet_bytes;
     auto &peak_count =
-        slot.kind == KIRINO_MEDIA_AUDIO ? peak_audio_packet_count : peak_video_packet_count;
-    peak_count = std::max(peak_count, slot.packets.size());
+        run->track.kind == KIRINO_MEDIA_AUDIO ? peak_audio_packet_count : peak_video_packet_count;
+    peak = std::max(peak, compressed_bytes(run->track.kind));
+    peak_count = std::max(peak_count, count + 1);
     return KIRINO_OK;
   }
 
@@ -1015,9 +1295,12 @@ struct KirinoAppleWorker {
 
   bool drained(KirinoMediaKind kind) {
     auto *slot = lane(kind);
-    return !slot ||
-           (slot->ended && replay_packets.empty() && slot->packets.empty() && !slot->ready &&
-            (kind != KIRINO_MEDIA_VIDEO || (!pending_pixel && (!kd || kd_ended))));
+    const bool queued = std::any_of(queued_runs.begin(), queued_runs.end(),
+                                    [=](const auto &s) { return s.kind == kind; });
+    return !queued &&
+           (!slot ||
+            (slot->ended && replay_packets.empty() && slot->packets.empty() && !slot->ready &&
+             (kind != KIRINO_MEDIA_VIDEO || (!pending_pixel && (!kd || kd_ended)))));
   }
 
   KirinoStatus advance(DecoderSlot &slot) {
@@ -1096,7 +1379,7 @@ struct KirinoAppleWorker {
       }
       return status;
     }
-    if (terminal != KIRINO_AGAIN && !slot.drain_sent) {
+    if ((slot.input_closed || terminal != KIRINO_AGAIN) && !slot.drain_sent) {
       auto status = kirino_decoder_drain(slot.decoder.get());
       if (status == KIRINO_OK || status == KIRINO_END)
         slot.drain_sent = true;
@@ -1121,6 +1404,12 @@ struct KirinoAppleWorker {
     const auto audio_sequence = initial_audio && initial_audio->ready ? initial_audio->sequence : 0;
     const auto video_sequence = initial_video && initial_video->ready ? initial_video->sequence : 0;
     for (unsigned work = 0; work < 256; ++work) {
+      auto run_status = maintain_runs();
+      if (run_status != KIRINO_OK)
+        return run_status;
+      run_status = promote_runs();
+      if (run_status != KIRINO_OK)
+        return run_status;
       if (!replay_packets.empty()) {
         auto packet = std::move(replay_packets.front());
         replay_packets.pop_front();
@@ -1181,8 +1470,10 @@ struct KirinoAppleWorker {
         return KIRINO_OK;
       if (drained(KIRINO_MEDIA_AUDIO) && drained(KIRINO_MEDIA_VIDEO) && terminal != KIRINO_AGAIN)
         return terminal;
-      const bool need_audio = demand.audio && audio && !audio->ready && !audio->ended;
-      const bool need_video = demand.video && video && !video->ready && !video->ended;
+      const bool need_audio = demand.audio && (!audio || !audio->ready) &&
+                              (audio || audio_result.state == KIRINO_SELECTION_AVAILABLE);
+      const bool need_video = demand.video && (!video || !video->ready) &&
+                              (video || video_result.state == KIRINO_SELECTION_AVAILABLE);
       if (!need_audio && !need_video)
         return KIRINO_AGAIN;
       if (progress)
@@ -1259,6 +1550,8 @@ struct KirinoAppleWorker {
       offer.duration = {duration.value, duration.timescale, out.epoch,
                         CMTIME_IS_NUMERIC(duration) != 0};
     }
+    out.audio_packet_bytes = compressed_bytes(KIRINO_MEDIA_AUDIO, &out.audio_packet_count);
+    out.video_packet_bytes = compressed_bytes(KIRINO_MEDIA_VIDEO, &out.video_packet_count);
   }
 };
 
@@ -1436,6 +1729,11 @@ static KirinoStatus select_track(KirinoAppleWorker *worker,
         worker->replacement ? worker->replacement->catalog.get() : worker->catalog.get());
     auto &revision = kind == KIRINO_MEDIA_AUDIO ? worker->audio_revision : worker->video_revision;
     auto &intent = kind == KIRINO_MEDIA_AUDIO ? worker->audio_command : worker->video_command;
+    if (command->revision == intent.revision && command->mode == intent.mode &&
+        same_identity(command->track, intent.track) && command->dual_mono == intent.dual_mono) {
+      *out = kind == KIRINO_MEDIA_AUDIO ? worker->audio_result : worker->video_result;
+      return KIRINO_OK;
+    }
     KirinoSelectionResult result{};
     auto track = choose_track(catalog, common, *command, kind, result);
     auto &slots = worker->replacement ? worker->replacement->decoders : worker->decoders;
@@ -1452,22 +1750,22 @@ static KirinoStatus select_track(KirinoAppleWorker *worker,
     auto config = worker->decode_config;
     config.epoch = catalog.epoch;
     config.aac_selection = command->dual_mono;
-    if (track && !unchanged) {
-      auto status = create_slot(*track, common, config, revision + 1, next);
-      if (status != KIRINO_OK) {
-        result.state = KIRINO_SELECTION_UNAVAILABLE;
-        result.reason = KIRINO_SELECTION_UNSUPPORTED;
-        result.applied_track = {};
-        track = nullptr;
-      }
-      if (track && worker->initial_admission && !CMTIME_IS_NUMERIC(worker->seek_target))
-        next.minimum_offset = -1;
-      if (track && command->position.valid && command->position.timescale > 0)
-        next.minimum_time = CMTimeMake(command->position.value, command->position.timescale);
-    }
     if (!unchanged) {
       ++revision;
       worker->remove_kind(kind);
+      if (track) {
+        auto status = create_slot(*track, common, config, revision, next);
+        if (status != KIRINO_OK) {
+          result.state = KIRINO_SELECTION_UNAVAILABLE;
+          result.reason = KIRINO_SELECTION_UNSUPPORTED;
+          result.applied_track = {};
+          track = nullptr;
+        }
+        if (track && worker->initial_admission && !CMTIME_IS_NUMERIC(worker->seek_target))
+          next.minimum_offset = -1;
+        if (track && command->position.valid && command->position.timescale > 0)
+          next.minimum_time = CMTimeMake(command->position.value, command->position.timescale);
+      }
       if (track) {
         next.alignment_offset = worker->input.total;
         next.alignment_started = std::chrono::steady_clock::now();

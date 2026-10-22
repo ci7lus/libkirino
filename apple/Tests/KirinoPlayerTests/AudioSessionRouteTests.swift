@@ -293,7 +293,7 @@ private final class AudioRoutePCMRecorder: @unchecked Sendable {
 }
 
 extension AudioSessionRouteTests {
-  func testInputFormatTransitionPrunesOldReplayButRouteKeepsSurroundPCM() async throws {
+  func testInputFormatTransitionPreservesValidReplayAndRouteKeepsSurroundPCM() async throws {
     let (session, audio, observer, _, backend) = try await observer()
     let recorder = AudioRoutePCMRecorder()
     await OutputActor.run { backend.onAudioSample = { recorder.record($0) } }
@@ -324,9 +324,11 @@ extension AudioSessionRouteTests {
     try await wait { recorder.values.count == 3 }
     try observer.configureMultichannel(true)
     audio.sendRoute(route(channels: 2))
-    try await wait { recorder.values.count == 4 }
-    XCTAssertEqual(recorder.values.map(\.count), [6, 2, 6, 6])
-    XCTAssertEqual(recorder.values[3], Array(repeating: Float(0.3), count: 6))
+    try await wait { recorder.values.count == 6 }
+    XCTAssertEqual(recorder.values.map(\.count), [6, 2, 6, 6, 2, 6])
+    XCTAssertEqual(recorder.values[3], Array(repeating: Float(0.1), count: 6))
+    XCTAssertEqual(recorder.values[4], Array(repeating: Float(0.2), count: 2))
+    XCTAssertEqual(recorder.values[5], Array(repeating: Float(0.3), count: 6))
     try await wait { observer.latest?.inputLayout == .surround51 }
     XCTAssertEqual(observer.latest?.route?.outputChannels, 2)
     XCTAssertEqual(observer.latest?.multichannelDeclaration, .declared(true))

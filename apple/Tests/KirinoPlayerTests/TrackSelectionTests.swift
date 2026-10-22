@@ -240,12 +240,20 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
       inputAssertEqual(kirino_apple_worker_select_audio(worker, &command, &result), KIRINO_OK)
       var unavailable = false
       var laterVideo = false
-      var previousRevision = result.media_revision
+      let controlRevision = result.media_revision
       for _ in 0..<10000 {
         var raw: OpaquePointer?
         let status = receiveNextNativeMedia(worker, &raw)
         defer { if let raw { kirino_apple_media_release(raw) } }
         kirino_apple_worker_audio_selection(worker, &result)
+        if let raw {
+          let media = kirino_apple_media_view(raw)!.pointee
+          if media.kind == KIRINO_MEDIA_AUDIO {
+            inputAssertEqual(media.track_id.source.value, track.id.source.value)
+            inputAssertEqual(media.track_id.value, track.id.value)
+            inputAssertEqual(media.audio_revision, controlRevision)
+          }
+        }
         if result.state == KIRINO_SELECTION_UNAVAILABLE {
           unavailable = true
           let current = try XCTUnwrap(kirino_apple_worker_media_catalog(worker))
@@ -256,12 +264,9 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
           kirino_media_catalog_release(current)
           inputAssertEqual(result.requested_revision, 1)
           inputAssertEqual(result.reason, KIRINO_SELECTION_TRACK_MISSING)
-          XCTAssertGreaterThanOrEqual(result.media_revision, previousRevision)
-          previousRevision = result.media_revision
+          inputAssertEqual(result.media_revision, controlRevision)
           inputAssertEqual(result.applied_track.value, 0)
-          if let raw {
-            inputAssertEqual(
-              kirino_apple_media_view(raw)!.pointee.kind, KIRINO_MEDIA_VIDEO)
+          if let raw, kirino_apple_media_view(raw)!.pointee.kind == KIRINO_MEDIA_VIDEO {
             laterVideo = true
           }
         }
@@ -273,7 +278,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
       inputAssertTrue(laterVideo)
     }
   }
-  func testNativeAutomaticRetargetHasIndependentOutputRevision() async throws {
+  func testNativeAutomaticRetargetKeepsControlRevision() async throws {
     try await nativeFile(".local/acceptance/pmt.ts") { worker in
       var first = KirinoSelectionResult()
       kirino_apple_worker_audio_selection(worker, &first)
@@ -287,18 +292,19 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
         var result = KirinoSelectionResult()
         kirino_apple_worker_audio_selection(worker, &result)
         inputAssertEqual(result.requested_revision, 0)
+        inputAssertEqual(result.media_revision, first.media_revision)
         if result.applied_track.value != first.applied_track.value {
           retargeted = true
-          XCTAssertGreaterThan(result.media_revision, first.media_revision)
         }
         if let raw, kirino_apple_media_view(raw)!.pointee.kind == KIRINO_MEDIA_AUDIO {
           let view = kirino_apple_media_view(raw)!.pointee
+          inputAssertEqual(view.track_id.source.value, first.source.value)
+          inputAssertEqual(view.audio_revision, first.media_revision)
           if view.track_id.value == first.applied_track.value {
             oldAudio = true
-            inputAssertEqual(view.audio_revision, first.media_revision)
           } else {
             newAudio = true
-            inputAssertEqual(view.audio_revision, result.media_revision)
+            inputAssertEqual(view.track_id.value, result.applied_track.value)
           }
         }
         if status == KIRINO_END { break }

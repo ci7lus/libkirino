@@ -178,6 +178,52 @@ final class NativeSchedulingTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  func testVideoBackpressureAcrossPMTOverflowPreservesCompleteAudio() async throws {
+    let reference = try await native(path: "acceptance/pmt.ts") { worker in
+      var pts: [CMTime] = []
+      for _ in 0..<20000 {
+        var raw: OpaquePointer?
+        let status = receiveNextNativeMedia(worker, &raw)
+        if let raw {
+          if kirino_apple_media_view(raw)!.pointee.kind == KIRINO_MEDIA_AUDIO {
+            pts.append(CMSampleBufferGetPresentationTimeStamp(kirino_apple_media_sample(raw)!))
+          }
+          kirino_apple_media_release(raw)
+        }
+        if status == KIRINO_END { break }
+      }
+      return pts
+    }
+    XCTAssertGreaterThan(reference.count, 100)
+    try await native(packetCount: 64, path: "acceptance/pmt.ts") { worker in
+      var demand = KirinoAppleDemand(audio: true, video: false, position: KirinoTime())
+      var actual: [CMTime] = []
+      var final = KirinoAppleStepView()
+      for _ in 0..<20000 {
+        let status = kirino_apple_worker_step(worker, &demand, &final)
+        guard status == KIRINO_OK || status == KIRINO_AGAIN || status == KIRINO_END else {
+          XCTFail("video backpressure terminated audio: \(status.rawValue)")
+          break
+        }
+        if final.audio.available {
+          var raw: OpaquePointer?
+          XCTAssertEqual(
+            kirino_apple_worker_receive(
+              worker, KIRINO_MEDIA_AUDIO,
+              final.audio.sequence, &raw), KIRINO_OK)
+          let media = try XCTUnwrap(raw)
+          actual.append(CMSampleBufferGetPresentationTimeStamp(kirino_apple_media_sample(media)!))
+          kirino_apple_media_release(media)
+        }
+        if final.audio_drained { break }
+      }
+      XCTAssertTrue(final.audio_drained)
+      XCTAssertGreaterThan(final.video_overflows, 0)
+      XCTAssertLessThanOrEqual(final.peak_video_packet_count, 64)
+      XCTAssertEqual(actual, reference)
+    }
+  }
+
   func testTinyVideoPacketBudgetRecoversOnlyVideoAndPreservesAAC() async throws {
     try await native(packetCount: 2, recoveryMilliseconds: 10) { worker in
       var demand = KirinoAppleDemand(

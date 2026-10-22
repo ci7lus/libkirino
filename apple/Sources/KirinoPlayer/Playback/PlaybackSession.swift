@@ -429,7 +429,6 @@ public actor PlaybackSession {
   public private(set) var userOperationRevision: UInt64 = 0
   private var audioRoute = AudioRouteCoordinator()
   private var audioRouteGateRevision: UInt64 = 0
-  private var currentAudioFormat: CMFormatDescription?
   private var currentPCMLayout = TrackAudioMetadata.Layout.unknown
   public private(set) var audioSpatializationPolicy = AudioSpatializationPolicy.multichannel
   public func setAudioSpatializationPolicy(_ policy: AudioSpatializationPolicy) async {
@@ -702,7 +701,7 @@ public actor PlaybackSession {
   private var consumer: Task<Void, Never>?
   private var selectionConsumer: Task<Void, Never>?
   private var informationConsumer: Task<Void, Never>?
-  private var timer: Task<Void, Never>?
+  private var timer: (id: UUID, task: Task<Void, Never>)?
   private var operationDeadline: Task<Void, Never>?
   private let wake = PlaybackWake()
   private let intent = PlaybackIntent()
@@ -717,7 +716,13 @@ public actor PlaybackSession {
       }
     }
   }
-  private var audioAccepted = false
+  // Automatic handovers change track identity without revoking the source/control permit.
+  private struct TrackOutputPermit {
+    let sourceID: PlaybackSourceID
+    let revision: UInt64
+  }
+  private var audioPermit: TrackOutputPermit?
+  private var audioAccepted: Bool { audioPermit != nil }
   private var videoRevision: UInt64 = 0
   private var videoIntent = TrackSelectionIntent.automaticVideo
   public private(set) var videoSelectionSnapshot = SelectionSnapshot.initialVideo {
@@ -728,7 +733,8 @@ public actor PlaybackSession {
       }
     }
   }
-  private var videoAccepted = false
+  private var videoPermit: TrackOutputPermit?
+  private var videoAccepted: Bool { videoPermit != nil }
   private var preparing: CheckedContinuation<PlaybackCatalog, Error>?
   private var seeking: Seeking?
   private var source: PreparedSource?
@@ -833,7 +839,7 @@ public actor PlaybackSession {
     consumer?.cancel()
     selectionConsumer?.cancel()
     informationConsumer?.cancel()
-    timer?.cancel()
+    timer?.task.cancel()
     operationDeadline?.cancel()
     outputMonitor?.cancel()
     wake.signal()
@@ -946,6 +952,7 @@ public actor PlaybackSession {
     async throws
   {
     recordUserOperation()
+    defer { reconcileMonitor() }
     guard let catalog, source != nil else { throw PlaybackFailure.invalidState }
     let revision = audioIntent.revision + 1
     audioIntent = try TrackSelectionIntent(
@@ -955,7 +962,7 @@ public actor PlaybackSession {
       requested: selection, dualMono: dualMono, requestedRevision: revision,
       appliedRevision: audioSelectionSnapshot.appliedRevision,
       appliedTrack: audioSelectionSnapshot.appliedTrack, availability: .pending, reason: nil)
-    audioAccepted = false
+    audioPermit = nil
     audioRevision = .max
     clearAudio()
     if startup != .running {
@@ -975,6 +982,7 @@ public actor PlaybackSession {
   }
   public func selectVideo(_ selection: TrackSelection) async throws {
     recordUserOperation()
+    defer { reconcileMonitor() }
     guard let catalog, source != nil else { throw PlaybackFailure.invalidState }
     let revision = videoIntent.revision + 1
     videoIntent = try TrackSelectionIntent(
@@ -984,7 +992,7 @@ public actor PlaybackSession {
       requested: selection, dualMono: nil,
       requestedRevision: revision, appliedRevision: videoSelectionSnapshot.appliedRevision,
       appliedTrack: videoSelectionSnapshot.appliedTrack, availability: .pending, reason: nil)
-    videoAccepted = false
+    videoPermit = nil
     videoRevision = .max
     clearVideo()
     if !audioAccepted { startup = .waitingForMedia }
@@ -1007,8 +1015,8 @@ public actor PlaybackSession {
     wake.signal()
   }
   private func acceptsVideo(_ media: OwnedMedia) -> Bool {
-    videoAccepted && media.videoRevision == videoRevision
-      && media.trackID == videoSelectionSnapshot.appliedTrack
+    guard let permit = videoPermit else { return false }
+    return media.videoRevision == permit.revision && media.trackID.sourceID == permit.sourceID
   }
   private func accepts(_ media: OwnedMedia) -> Bool {
     media.kind == .audio ? acceptsAudio(media) : acceptsVideo(media)
@@ -1020,11 +1028,10 @@ public actor PlaybackSession {
     videoSupply.submittedEnd = .invalid
   }
   private func acceptsAudio(_ media: OwnedMedia) -> Bool {
-    audioAccepted && media.audioRevision == audioRevision
-      && media.trackID == audioSelectionSnapshot.appliedTrack
+    guard let permit = audioPermit else { return false }
+    return media.audioRevision == permit.revision && media.trackID.sourceID == permit.sourceID
   }
   private func clearAudio() {
-    currentAudioFormat = nil
     currentPCMLayout = .unknown
     audioSupply.submittedEnd = .invalid
     pending.removeAudio()
@@ -1032,10 +1039,10 @@ public actor PlaybackSession {
     replay.removeAll { $0.kind == .audio }
   }
   private var hasVideoOutput: Bool {
-    videoAccepted && videoSelectionSnapshot.availability == .available
+    videoAccepted
   }
   private var hasEffectiveOutput: Bool {
-    hasVideoOutput || (audioAccepted && audioSelectionSnapshot.availability == .available)
+    hasVideoOutput || audioAccepted
   }
   public func setCaptionTarget(_ target: CaptionTarget, for outputID: CaptionOutputID = .normal)
     async throws
@@ -1127,22 +1134,21 @@ public actor PlaybackSession {
     selectionConsumer = nil
     informationConsumer?.cancel()
     informationConsumer = nil
-    videoAccepted = false
+    videoPermit = nil
     videoRevision = .max
     videoSelectionSnapshot = SelectionSnapshot(
       requested: videoIntent.requested, dualMono: nil,
       requestedRevision: videoIntent.revision,
       appliedRevision: videoSelectionSnapshot.appliedRevision,
       appliedTrack: nil, availability: .pending, reason: nil)
-    audioAccepted = false
+    audioPermit = nil
     audioRevision = .max
     audioSelectionSnapshot = SelectionSnapshot(
       requested: audioIntent.requested,
       dualMono: audioIntent.dualMono, requestedRevision: audioIntent.revision,
       appliedRevision: audioSelectionSnapshot.appliedRevision,
       appliedTrack: nil, availability: .pending, reason: nil)
-    timer?.cancel()
-    timer = nil
+    stopMonitor()
     operationDeadline?.cancel()
     operationDeadline = nil
     wake.signal()
@@ -1152,7 +1158,6 @@ public actor PlaybackSession {
     seeking = nil
     pending.clear()
     history.clear()
-    currentAudioFormat = nil
     currentPCMLayout = .unknown
     replay.removeAll()
     outputRecovering = false
@@ -1236,10 +1241,10 @@ public actor PlaybackSession {
     audioIntent = .automatic
     videoIntent = .automaticVideo
     videoSelectionSnapshot = .initialVideo
-    videoAccepted = false
+    videoPermit = nil
     videoRevision = 0
     audioSelectionSnapshot = .initial
-    audioAccepted = false
+    audioPermit = nil
     resetStatistics()
     guard token == generation else { throw PlaybackFailure.cancelled }
     if let oldPiPBinding { await disconnectPictureInPicture(binding: oldPiPBinding) }
@@ -1421,7 +1426,7 @@ public actor PlaybackSession {
     else { throw PlaybackFailure.cancelled }
     setState(.playing)
     if anchored { await applyRate() }
-    startTimer()
+    reconcileMonitor()
     _ = await pump()
     wake.signal()
   }
@@ -1446,8 +1451,7 @@ public actor PlaybackSession {
     }
     guard state == .playing || state == .buffering else { return }
     setState(.paused)
-    timer?.cancel()
-    timer = nil
+    stopMonitor()
     await applyRate()
   }
   public func stop() async {
@@ -1469,7 +1473,7 @@ public actor PlaybackSession {
     audioIntent = .automatic
     videoIntent = .automaticVideo
     videoSelectionSnapshot = .initialVideo
-    videoAccepted = false
+    videoPermit = nil
     videoRevision = 0
     audioSelectionSnapshot = .initial
     guard token == generation else { return }
@@ -1580,7 +1584,7 @@ public actor PlaybackSession {
     }
     livePhase = .connected
     setState(.playing)
-    startTimer()
+    reconcileMonitor()
     _ = await pump()
     wake.signal()
   }
@@ -1765,15 +1769,44 @@ public actor PlaybackSession {
     wake.signal()
   }
 
-  private func startTimer() {
-    guard timer == nil else { return }
-    let interval = limits.monitorMilliseconds
-    timer = Task { [weak self] in
-      while !Task.isCancelled {
-        try? await Task.sleep(for: .milliseconds(interval))
-        guard !Task.isCancelled, await self?.pump() == true else { return }
-      }
+  private var shouldMonitor: Bool {
+    (state == .playing || state == .buffering)
+      && (audioIntent.requested != .disabled || videoIntent.requested != .disabled)
+  }
+
+  private func stopMonitor() {
+    timer?.task.cancel()
+    timer = nil
+  }
+
+  private func reconcileMonitor() {
+    guard shouldMonitor else {
+      stopMonitor()
+      return
     }
+    guard timer == nil else { return }
+    let id = UUID()
+    let interval = limits.monitorMilliseconds
+    let task = Task { [weak self] in
+      while !Task.isCancelled {
+        do { try await Task.sleep(for: .milliseconds(interval)) } catch { break }
+        guard !Task.isCancelled, await self?.monitorStep(id: id) == true else { break }
+      }
+      await self?.monitorFinished(id: id)
+    }
+    timer = (id, task)
+  }
+
+  private func monitorStep(id: UUID) async -> Bool {
+    guard timer?.id == id, shouldMonitor else { return false }
+    _ = await pump()
+    return timer?.id == id && shouldMonitor
+  }
+
+  private func monitorFinished(id: UUID) {
+    guard timer?.id == id else { return }
+    timer = nil
+    reconcileMonitor()
   }
 
   func receive(_ event: WorkerEvent) async -> Bool {
@@ -1822,12 +1855,18 @@ public actor PlaybackSession {
         audioRevision == .max || result.outputRevision >= audioRevision
       else { return true }
       let token = generation
-      if audioRevision != result.outputRevision { inputEnded = false }
-      audioAccepted = false
-      audioRevision = result.outputRevision
-      audioSupply = TrackSupply()
-      clearAudio()
-      await output.flushAudio(revision: result.outputRevision)
+      let preserving =
+        audioRevision == result.outputRevision
+        && audioSelectionSnapshot.appliedRevision == result.requestRevision
+        && audioSelectionSnapshot.availability != .pending
+      if !preserving {
+        if audioRevision != result.outputRevision { inputEnded = false }
+        audioPermit = nil
+        audioRevision = result.outputRevision
+        audioSupply = TrackSupply()
+        clearAudio()
+        await output.flushAudio(revision: result.outputRevision)
+      }
       guard token == generation, result.requestRevision == audioIntent.revision,
         audioRevision == result.outputRevision
       else { return true }
@@ -1836,24 +1875,21 @@ public actor PlaybackSession {
         requestedRevision: audioIntent.revision, appliedRevision: result.appliedRevision,
         appliedTrack: result.appliedTrack, availability: result.availability,
         reason: result.reason)
-      audioAccepted = result.availability == .available
+      if result.availability == .available, let track = result.appliedTrack {
+        audioPermit = TrackOutputPermit(
+          sourceID: track.sourceID, revision: result.outputRevision)
+      } else if !preserving {
+        audioPermit = nil
+      }
       publishAdmission()
-      if startup != .running { resetStartup() }
+      if !preserving, startup != .running { resetStartup() }
       continuation.yield(.audioSelection(audioSelectionSnapshot))
       refreshIntent()
       await applyRate()
       completePrepareIfReady()
-      if hasEffectiveOutput {
-        if state == .buffering { setState(.playing) }
-        if state == .playing {
-          startTimer()
-          _ = await pump()
-        }
-      } else {
-        timer?.cancel()
-        timer = nil
-        if state == .buffering { setState(.playing) }
-      }
+      if !preserving, state == .buffering { setState(.playing) }
+      reconcileMonitor()
+      if hasEffectiveOutput, state == .playing || state == .buffering { _ = await pump() }
       wake.signal()
     case .videoSelection(let result, _):
       guard let catalog, result.sourceID == catalog.sourceID,
@@ -1861,14 +1897,20 @@ public actor PlaybackSession {
         videoRevision == .max || result.outputRevision >= videoRevision
       else { return true }
       let token = generation
-      if videoRevision != result.outputRevision { inputEnded = false }
-      videoAccepted = false
-      videoRevision = result.outputRevision
-      videoSupply = TrackSupply()
-      pipSubmittedEnd = .invalid
-      clearVideo()
-      if pipEnabled { await pipBranch.reset() }
-      _ = await output.flushVideo(keepingClock: true, revision: result.outputRevision)
+      let preserving =
+        videoRevision == result.outputRevision
+        && videoSelectionSnapshot.appliedRevision == result.requestRevision
+        && videoSelectionSnapshot.availability != .pending
+      if !preserving {
+        if videoRevision != result.outputRevision { inputEnded = false }
+        videoPermit = nil
+        videoRevision = result.outputRevision
+        videoSupply = TrackSupply()
+        pipSubmittedEnd = .invalid
+        clearVideo()
+        if pipEnabled { await pipBranch.reset() }
+        _ = await output.flushVideo(keepingClock: true, revision: result.outputRevision)
+      }
       guard token == generation, result.requestRevision == videoIntent.revision,
         videoRevision == result.outputRevision
       else { return true }
@@ -1877,24 +1919,21 @@ public actor PlaybackSession {
         requestedRevision: videoIntent.revision, appliedRevision: result.appliedRevision,
         appliedTrack: result.appliedTrack, availability: result.availability,
         reason: result.reason)
-      videoAccepted = result.availability == .available
+      if result.availability == .available, let track = result.appliedTrack {
+        videoPermit = TrackOutputPermit(
+          sourceID: track.sourceID, revision: result.outputRevision)
+      } else if !preserving {
+        videoPermit = nil
+      }
       publishAdmission()
-      if startup != .running { resetStartup() }
+      if !preserving, startup != .running { resetStartup() }
       continuation.yield(.videoSelection(videoSelectionSnapshot))
       refreshIntent()
       await applyRate()
       completePrepareIfReady()
-      if hasEffectiveOutput {
-        if state == .buffering { setState(.playing) }
-        if state == .playing {
-          startTimer()
-          _ = await pump()
-        }
-      } else {
-        timer?.cancel()
-        timer = nil
-        if state == .buffering { setState(.playing) }
-      }
+      if !preserving, state == .buffering { setState(.playing) }
+      reconcileMonitor()
+      if hasEffectiveOutput, state == .playing || state == .buffering { _ = await pump() }
       wake.signal()
     case .capabilities(let capabilities, _):
       guard let catalog, catalog.sourceID == capabilities.sourceID,
@@ -2102,7 +2141,7 @@ public actor PlaybackSession {
     let result = SeekResult(requested: seek.requested, actual: PlaybackTime(pts, epoch: epoch))
     seek.completion?.resume(returning: result)
     if seek.resume {
-      startTimer()
+      reconcileMonitor()
       _ = await pump()
     }
     wake.signal()
@@ -2304,13 +2343,6 @@ public actor PlaybackSession {
         return .progress
       }
     }
-    if media.kind == .audio, let format = CMSampleBufferGetFormatDescription(media.sample),
-      let previous = currentAudioFormat,
-      !CMFormatDescriptionEqual(previous, otherFormatDescription: format)
-    {
-      history.removeAudio()
-      replay.removeAll { $0.kind == .audio }
-    }
     let replaying = replay.contains { $0 === media }
     if !replaying {
       switch history.admission(media) {
@@ -2368,7 +2400,6 @@ public actor PlaybackSession {
       } else {
         guard pending.remove(media) else { return .progress }
         if media.kind == .audio {
-          currentAudioFormat = CMSampleBufferGetFormatDescription(media.sample)
           currentPCMLayout = OutputSamples.layout(media.sample)
         }
         history.append(media)
@@ -2531,6 +2562,7 @@ public actor PlaybackSession {
     publishInformationNotice()
     state = value
     refreshIntent()
+    reconcileMonitor()
     continuation.yield(.state(value))
   }
 }

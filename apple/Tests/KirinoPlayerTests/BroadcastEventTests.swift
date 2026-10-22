@@ -12,6 +12,7 @@ final class BroadcastEventTests: XCTestCase, @unchecked Sendable {
     init(_ value: BroadcastPresentationClock) { self.value = value }
     func current() -> BroadcastPresentationClock { lock.withLock { value } }
     func advanceOffset() { lock.withLock { value.sourceOffset = UInt64.max } }
+    func replace(_ clock: BroadcastPresentationClock) { lock.withLock { value = clock } }
   }
   private let observation = AcquisitionIdentity(
     KirinoObservationID(source: .init(value: 42), acquisition_epoch: 1))
@@ -295,6 +296,155 @@ final class BroadcastEventTests: XCTestCase, @unchecked Sendable {
       BroadcastEventProjector.due(
         wrapped, clock: evidence, references: [BroadcastNPTScope(wrapped): [0: negative]]),
       .due)
+  }
+
+  func testSignedScaleDirectionUsesNumeratorAndDenominator() {
+    for numerator: Int16 in [-1, 1] {
+      for denominator: Int16 in [-1, 1] {
+        let descending = (numerator < 0) != (denominator < 0)
+        let operation = event(time: .npt(descending ? 810000 : 990000))
+        let reference = BroadcastNPTReference(
+          contentID: 0, postDiscontinuity: false, stcReference90kHz: 900000,
+          nptReference: 900000, scaleNumerator: numerator,
+          scaleDenominator: denominator)
+        let references = [BroadcastNPTScope(operation): [UInt8(0): reference]]
+        XCTAssertEqual(
+          BroadcastEventProjector.due(
+            operation, clock: clock(10), references: references),
+          .pending, "scale \(numerator)/\(denominator) delivered early")
+        XCTAssertEqual(
+          BroadcastEventProjector.due(
+            operation, clock: clock(11), references: references),
+          .due, "scale \(numerator)/\(denominator) missed target")
+        XCTAssertEqual(
+          BroadcastEventProjector.due(
+            operation, clock: clock(12), references: references),
+          .due)
+      }
+    }
+  }
+
+  private func sendReference(_ fixture: BroadcastFixture, postDiscontinuity: Bool) throws {
+    let descriptor: [UInt8] = [
+      0x17, 18, postDiscontinuity ? 0x80 : 0, 0, 0, 13, 187, 160,
+      0, 0, 0, 0, 0, 13, 187, 160, 0, 1, 0, 1,
+    ]
+    fixture.packets.add(0x150, InformationFixture.section(0x3d, 0x123, descriptor))
+    try fixture.flush()
+  }
+
+  private func sendNPTOperation(_ fixture: BroadcastFixture) throws {
+    let descriptor: [UInt8] = [
+      0x40, 12, 0x12, 0x40, 2, 0, 0, 13, 187, 160, 7, 0, 9, 0xaa,
+    ]
+    fixture.packets.add(0x150, InformationFixture.section(0x3d, 0x124, descriptor))
+    try fixture.flush()
+  }
+
+  private func nativeClock(_ fixture: BroadcastFixture, control: BroadcastControl) async throws
+    -> BroadcastPresentationClock
+  {
+    var summary = KirinoBroadcastSummary()
+    try broadcastStatus(kirino_broadcast_query(fixture.collector, &summary))
+    let snapshot = try await BroadcastExecutor().snapshot(control)
+    let service = try XCTUnwrap(snapshot.catalog?.services.first?.components.first?.service)
+    return BroadcastPresentationClock(
+      observation: AcquisitionIdentity(summary.stamp.observation), presentationEpoch: 3,
+      service: service, position: .init(value: 10, timescale: 1), sourceOffset: 0,
+      recordingPosition: .invalid, stc90kHz: 900000, utcLower: .invalid, utcUpper: .invalid,
+      paused: false)
+  }
+
+  private func nextDelivery(_ subscription: BroadcastEventSubscription) async
+    -> BroadcastEventDelivery?
+  {
+    let next = Task {
+      var iterator = subscription.updates.makeAsyncIterator()
+      return await iterator.next()
+    }
+    let timeout = Task {
+      try? await Task.sleep(for: .milliseconds(300))
+      next.cancel()
+    }
+    let value = await next.value
+    timeout.cancel()
+    return value
+  }
+
+  func testNativePostDiscontinuityReferenceFromBaselineAndJournal() async throws {
+    for inBaseline in [true, false] {
+      let fixture = try BroadcastFixture()
+      let control = fixture.control()
+      try fixture.configure(.init(information: [.catalog, .events]), control: control)
+      try fixture.headers()
+      if inBaseline { try sendReference(fixture, postDiscontinuity: true) }
+      var evidence = try await nativeClock(fixture, control: control)
+      let box = ClockBox(evidence)
+      let coordinator = BroadcastEventCoordinator()
+      let subscription = try await coordinator.subscribe(
+        control, epoch: 3, clock: { box.current() })
+      if inBaseline {
+        let baseline = try await subscription.resynchronize()
+        let observed = try XCTUnwrap(baseline.nptReferences.first)
+        XCTAssertEqual(
+          observed.npt?.completionSourceOffset, observed.completionSourceOffset)
+      }
+      try await Task.sleep(for: .milliseconds(30))
+      if !inBaseline { try sendReference(fixture, postDiscontinuity: true) }
+      try sendNPTOperation(fixture)
+      evidence.sourceOffset = UInt64.max
+      box.replace(evidence)
+      let premature = await nextDelivery(subscription)
+      XCTAssertNil(premature, "post-discontinuity reference used before a later PCR interval")
+      evidence.intervalFirstPCROffset = UInt64.max
+      box.replace(evidence)
+      guard case .events(let values) = await nextDelivery(subscription) else {
+        await subscription.cancel()
+        control.disable()
+        XCTFail("later PCR interval did not release NPT operation, baseline=\(inBaseline)")
+        continue
+      }
+      XCTAssertEqual(values.map(\.event.messageID), [9])
+      await subscription.cancel()
+      control.disable()
+    }
+  }
+
+  private func consumeNPTOperation(_ subscription: BroadcastEventSubscription) async {
+    guard case .events(let values) = await nextDelivery(subscription) else {
+      return XCTFail("retained NPT reference did not schedule the operation")
+    }
+    XCTAssertEqual(values.map(\.event.messageID), [9])
+  }
+
+  func testNativeJournalNPTReferenceRetainsAndReleasesCopyReservation() async throws {
+    let fixture = try BroadcastFixture()
+    let control = fixture.control()
+    try fixture.configure(.init(information: [.catalog, .events]), control: control)
+    try fixture.headers()
+    var evidence = try await nativeClock(fixture, control: control)
+    let box = ClockBox(evidence)
+    let coordinator = BroadcastEventCoordinator()
+    let subscription = try await coordinator.subscribe(
+      control, epoch: 3, clock: { box.current() })
+    try await Task.sleep(for: .milliseconds(30))
+    var before = KirinoBroadcastWork()
+    try broadcastStatus(kirino_broadcast_work(fixture.collector, &before))
+    try sendReference(fixture, postDiscontinuity: false)
+    evidence.sourceOffset = UInt64.max
+    box.replace(evidence)
+    try await Task.sleep(for: .milliseconds(100))
+    try sendNPTOperation(fixture)
+    await consumeNPTOperation(subscription)
+    try await Task.sleep(for: .milliseconds(30))
+    var held = KirinoBroadcastWork()
+    try broadcastStatus(kirino_broadcast_work(fixture.collector, &held))
+    XCTAssertGreaterThan(held.retention.copied_bytes, before.retention.copied_bytes)
+    await subscription.cancel()
+    var released = KirinoBroadcastWork()
+    try broadcastStatus(kirino_broadcast_work(fixture.collector, &released))
+    XCTAssertLessThan(released.retention.copied_bytes, held.retention.copied_bytes)
+    control.disable()
   }
 
 }

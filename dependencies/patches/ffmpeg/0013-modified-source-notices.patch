@@ -1,3 +1,19 @@
+--- a/libavcodec/parser.c
++++ b/libavcodec/parser.c
+@@ -1,3 +1,5 @@
++/* Modified by the libkirino project: 2026-10-22. */
++
+ /*
+  * Audio and Video frame extraction
+  * Copyright (c) 2003 Fabrice Bellard
+--- a/libavcodec/parser.h
++++ b/libavcodec/parser.h
+@@ -1,3 +1,5 @@
++/* Modified by the libkirino project: 2026-10-22. */
++
+ /*
+  * AVCodecParser prototypes and definitions
+  * Copyright (c) 2003 Fabrice Bellard
 --- a/libavfilter/metal/vf_yadif_videotoolbox.metal
 +++ b/libavfilter/metal/vf_yadif_videotoolbox.metal
 @@ -1,3 +1,5 @@
@@ -30,11 +46,51 @@
  /*
   * Copyright (C) 2006-2011 Michael Niedermayer <michaelni@gmx.at>
   *               2010      James Darnley <james.darnley@gmail.com>
+--- a/libavformat/avformat.h
++++ b/libavformat/avformat.h
+@@ -1,3 +1,5 @@
++/* Modified by the libkirino project: 2026-10-22. */
++
+ /*
+  * copyright (c) 2001 Fabrice Bellard
+  *
+--- a/libavformat/demux.c
++++ b/libavformat/demux.c
+@@ -1,3 +1,5 @@
++/* Modified by the libkirino project: 2026-10-22. */
++
+ /*
+  * Core demuxing component
+  * Copyright (c) 2000, 2001, 2002 Fabrice Bellard
+--- a/libavformat/internal.h
++++ b/libavformat/internal.h
+@@ -1,3 +1,5 @@
++/* Modified by the libkirino project: 2026-10-22. */
++
+ /*
+  * copyright (c) 2001 Fabrice Bellard
+  *
 --- a/libavformat/mpegts.c
 +++ b/libavformat/mpegts.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-19. */
++/* Modified by the libkirino project: 2026-10-19, 2026-10-22. */
 +
  /*
   * MPEG-2 transport stream (aka DVB) demuxer
   * Copyright (c) 2002-2003 Fabrice Bellard
+--- a/libavformat/mpegts.h
++++ b/libavformat/mpegts.h
+@@ -1,3 +1,5 @@
++/* Modified by the libkirino project: 2026-10-22. */
++
+ /*
+  * MPEG-2 transport stream defines
+  * Copyright (c) 2003 Fabrice Bellard
+--- a/libavformat/seek.c
++++ b/libavformat/seek.c
+@@ -1,3 +1,5 @@
++/* Modified by the libkirino project: 2026-10-22. */
++
+ /*
+  * Seeking and index-related functions
+  * Copyright (c) 2000, 2001, 2002 Fabrice Bellard

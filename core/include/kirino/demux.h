@@ -48,6 +48,68 @@ KirinoStatus kirino_demux_open(const KirinoSource *, const KirinoDemuxConfig *, 
 KirinoStatus kirino_demux_open_with_input_info(const KirinoSource *, const KirinoDemuxConfig *,
                                                KirinoDemux **, KirinoInputInfo *);
 KirinoStatus kirino_demux_next(KirinoDemux *, KirinoPacket **);
+
+/* Immutable compressed-media incarnation. The view and codec bytes are borrowed
+ * from the packet and survive seek and demux destruction until packet release.
+ */
+typedef struct {
+  uint64_t run_id;
+  KirinoTrackID identity;
+  KirinoTrackView track;
+  uint64_t epoch;
+  uint64_t observed_offset;
+} KirinoDemuxRunView;
+
+const KirinoDemuxRunView *kirino_packet_run(const KirinoPacket *);
+
+typedef enum {
+  KIRINO_RUN_END_PMT_CUTOFF,
+  KIRINO_RUN_END_SOURCE_END,
+  KIRINO_RUN_END_SEEK_INVALIDATION,
+  KIRINO_RUN_END_LIMIT,
+  KIRINO_RUN_END_AMBIGUOUS_REUSE
+} KirinoDemuxRunEndReason;
+
+typedef struct {
+  uint64_t run_id;
+  KirinoTrackID identity;
+  uint64_t epoch;
+  KirinoDemuxRunEndReason reason;
+  int64_t cutoff_offset; /* Consumed source position, -1 when unavailable. */
+} KirinoDemuxRunEnd;
+
+typedef struct {
+  uint64_t configuration_bytes; /* Descriptor plus retained codec allocation. */
+  uint64_t buffered_bytes, late_bytes_after_cutoff;
+  int64_t consumed_offset;           /* FFmpeg consumed position; excludes AVIO read-ahead. */
+  int64_t retirement_offset;         /* Consumed position at first retirement. */
+  uint64_t acquisition_milliseconds; /* Active reads since retirement. */
+  bool retired, sealing, input_closed;
+} KirinoDemuxRunBufferInfo;
+
+/* Only retired runs may be sealed. This explicitly cuts off future ingress;
+ * it is a bounded policy decision, not proof that no old media exists later.
+ * next delivers the retained PES/parser tail before poll_run_end reports
+ * closure. All functions share the demux worker. No zero-payload media markers
+ * are used. */
+/* Fixed worker inventory, without I/O or allocation. Includes open bindings
+ * and closed bindings still owned by compressed packets. A run_at view's codec
+ * bytes are borrowed until the next inventory query or demux mutation. */
+size_t kirino_demux_run_count(KirinoDemux *);
+KirinoStatus kirino_demux_run_at(KirinoDemux *, size_t index, KirinoDemuxRunView *);
+/* Saturated cumulative discarded late payload, including closed bindings
+ * whose packet/config owners have already been released. Seek resets it. */
+KirinoStatus kirino_demux_retirement_late_bytes(KirinoDemux *, uint64_t *);
+KirinoStatus kirino_demux_seal_run(KirinoDemux *, uint64_t run_id);
+KirinoStatus kirino_demux_poll_run_end(KirinoDemux *, KirinoDemuxRunEnd *);
+/* Payload and configuration ownership must be charged to the caller's shared
+ * compressed-media budget. late_bytes_after_cutoff is a saturated diagnostic;
+ * callers must inspect it while acquiring subsequent input. */
+/* Sets this run's share of the common compressed budget, including its
+ * configuration_bytes. KIRINO_LIMIT means existing ownership exceeds it. */
+KirinoStatus kirino_demux_set_run_buffer_limit(KirinoDemux *, uint64_t run_id, uint64_t max_bytes);
+KirinoStatus kirino_demux_run_buffer_info(KirinoDemux *, uint64_t run_id,
+                                          KirinoDemuxRunBufferInfo *);
 KirinoClockStamp kirino_packet_clock_stamp(const KirinoPacket *);
 KirinoStatus kirino_demux_clock_snapshot(KirinoDemux *, KirinoClockSnapshot **);
 KirinoStatus kirino_demux_clock_publication(KirinoDemux *, KirinoClockPublication **);

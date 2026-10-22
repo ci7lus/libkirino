@@ -10,6 +10,8 @@ extern "C" {
 }
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <deque>
 #include <memory>
 #include <vector>
 
@@ -26,10 +28,34 @@ struct HeaderInspectionDeleter {
 };
 } // namespace kirino::demux
 
+namespace kirino::demux {
+struct RunBudget {
+  std::atomic<size_t> bytes{0};
+};
+
+struct Run {
+  KirinoDemuxRunView view{};
+  std::vector<uint8_t> configuration;
+  unsigned stream_index = 0;
+  bool retired = false, sealing = false, closed = false;
+  int64_t cutoff_offset = -1, retirement_offset = -1;
+  KirinoDemuxRunEndReason end_reason = KIRINO_RUN_END_SOURCE_END;
+  uint64_t retirement_acquisition = 0;
+  std::shared_ptr<RunBudget> budget;
+  size_t owned_bytes = 0;
+
+  ~Run() {
+    if (budget)
+      budget->bytes.fetch_sub(owned_bytes, std::memory_order_relaxed);
+  }
+};
+} // namespace kirino::demux
+
 struct KirinoPacket {
   std::atomic<unsigned> references{1};
   AVPacket *native = nullptr;
   KirinoPacketView view{};
+  std::shared_ptr<const kirino::demux::Run> run;
   std::shared_ptr<const KirinoClockEvidence> clock;
 
   ~KirinoPacket() { av_packet_free(&native); }
@@ -80,6 +106,39 @@ struct KirinoDemux {
   uint64_t media_next_boundary = UINT64_MAX;
   std::shared_ptr<const kirino::analysis::Content> media_programs;
   KirinoObservationID media_programs_observation{};
+  std::shared_ptr<kirino::demux::RunBudget> run_budget =
+      std::make_shared<kirino::demux::RunBudget>();
+  std::vector<std::shared_ptr<kirino::demux::Run>> runs;
+
+  struct ClosedRun {
+    uint64_t id;
+    unsigned stream_index;
+    bool recyclable;
+    std::weak_ptr<const kirino::demux::Run> owner;
+  };
+
+  std::vector<ClosedRun> closed_runs;
+  std::shared_ptr<const kirino::demux::Run> inventory_owner;
+  std::deque<KirinoDemuxRunEnd> run_ends;
+  uint64_t next_run_id = 1, acquisition_nanoseconds = 0, late_counter_origin = 0;
+  std::optional<std::chrono::steady_clock::time_point> acquiring_since;
+  bool acquisition_suspended = false, acquisition_active = false;
+  void acquire_begin();
+  void acquire_end();
+  void suspend_acquisition(bool);
+  uint64_t acquisition_elapsed() const;
+  void refresh_runs();
+  std::shared_ptr<kirino::demux::Run> packet_run(const AVPacket &);
+  void close_run(kirino::demux::Run &, KirinoDemuxRunEndReason);
+  void release_closed_run(uint64_t);
+  void collect_closed_runs();
+  size_t run_count();
+  KirinoStatus run_at(size_t, KirinoDemuxRunView *);
+  KirinoStatus seal_run(uint64_t);
+  KirinoStatus run_buffer_info(uint64_t, KirinoDemuxRunBufferInfo *);
+  KirinoStatus set_run_buffer_limit(uint64_t, uint64_t);
+  int read_sealed_packet(AVPacket *);
+  void invalidate_runs(KirinoDemuxRunEndReason);
   explicit KirinoDemux(const KirinoSource &, const KirinoDemuxConfig *);
   ~KirinoDemux();
   KirinoStatus initialize();

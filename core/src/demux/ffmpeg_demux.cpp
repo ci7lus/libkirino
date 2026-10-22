@@ -95,6 +95,8 @@ KirinoDemux::~KirinoDemux() {
 }
 
 KirinoStatus KirinoDemux::error(int result) const noexcept {
+  if (result == AVERROR(ENOBUFS))
+    return KIRINO_LIMIT;
   if (result == AVERROR(ENOMEM))
     return KIRINO_NO_MEMORY;
   auto state = io.status();
@@ -268,61 +270,81 @@ KirinoStatus KirinoDemux::next(KirinoPacket **output) {
 }
 
 KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
+  if (timing.media_ended)
+    return KIRINO_END;
   auto packet = std::make_unique<KirinoPacket>();
   packet->native = av_packet_alloc();
   if (!packet->native)
     return KIRINO_NO_MEMORY;
   uint64_t skipped = 0;
   for (;;) {
-    auto rc = av_read_frame(format, packet->native);
+    // Stream probing can rewind input with a roster from its later scan.
+    // Establish the initial binding after the first actual playback read.
+    if (!runs.empty())
+      refresh_runs();
+    auto rc = read_sealed_packet(packet->native);
+    if (rc == AVERROR(EAGAIN)) {
+      acquire_begin();
+      rc = av_read_frame(format, packet->native);
+      acquire_end();
+    }
     if (rc < 0) {
-      if (rc == AVERROR_EOF)
+      if (rc == AVERROR_EOF) {
         timing.media_ended = true;
+        for (auto &run : runs) {
+          run->cutoff_offset = io.physical_position(avio_tell(avio));
+          close_run(*run, KIRINO_RUN_END_SOURCE_END);
+        }
+      }
       return error(rc);
     }
     timing.media_ended = false;
     if (io.interrupted())
       return io.status();
-    auto *program = selected();
-    bool belongs =
-        program && program->nb_stream_indexes > 0 &&
-        std::find(program->stream_index, program->stream_index + program->nb_stream_indexes,
-                  static_cast<unsigned>(packet->native->stream_index)) !=
-            program->stream_index + program->nb_stream_indexes;
+    catalog_position =
+        std::max(io.physical_position(packet->native->pos), io.physical_position(avio_tell(avio)));
+    refresh_runs();
+    auto run = packet_run(*packet->native);
     auto *stream = format->streams[packet->native->stream_index];
-    if (belongs && codec_id(stream->codecpar->codec_id) != KIRINO_CODEC_UNKNOWN) {
+    if (run) {
       auto *native = packet->native;
-      catalog_position =
-          std::max(io.physical_position(native->pos), io.physical_position(avio_tell(avio)));
-      auto type = kind(stream->codecpar->codec_id);
+      const auto &track = run->view.track;
+      const auto base = AVRational{track.time_base_num, track.time_base_den};
+      auto type = track.kind;
       auto stamp = native->dts != AV_NOPTS_VALUE ? native->dts : native->pts;
       if ((type == KIRINO_MEDIA_VIDEO || type == KIRINO_MEDIA_AUDIO) && stamp != AV_NOPTS_VALUE &&
           stream->id >= 0 && stream->id < 8192) {
-        auto now = av_rescale_q(stamp, stream->time_base, AVRational{1, 1000000});
+        auto now = av_rescale_q(stamp, base, AVRational{1, 1000000});
         auto previous = decode_times[stream->id];
         if (previous != AV_NOPTS_VALUE && now < previous &&
             uint64_t(previous) - uint64_t(now) > 1000000) {
           ++epoch;
+          invalidate_runs(KIRINO_RUN_END_SEEK_INVALIDATION);
+          refresh_runs();
+          run = packet_run(*native);
+          if (!run)
+            return KIRINO_INVALID_DATA;
           decode_times.fill(AV_NOPTS_VALUE);
         }
         decode_times[stream->id] = now;
       }
       observe_timing(*native);
-      packet->view = {selected_service,
-                      stream->id,
-                      codec_id(stream->codecpar->codec_id),
-                      time_value(native->pts, stream->time_base, epoch),
-                      time_value(native->dts, stream->time_base, epoch),
-                      time_value(native->duration > 0 ? native->duration : AV_NOPTS_VALUE,
-                                 stream->time_base, epoch),
-                      epoch,
-                      (native->flags & AV_PKT_FLAG_CORRUPT) != 0,
-                      native->data,
-                      static_cast<size_t>(native->size),
-                      io.physical_position(native->pos),
-                      (native->flags & AV_PKT_FLAG_KEY) != 0};
+      packet->view = {
+          selected_service,
+          stream->id,
+          run->view.track.codec,
+          time_value(native->pts, base, epoch),
+          time_value(native->dts, base, epoch),
+          time_value(native->duration > 0 ? native->duration : AV_NOPTS_VALUE, base, epoch),
+          epoch,
+          (native->flags & AV_PKT_FLAG_CORRUPT) != 0,
+          native->data,
+          static_cast<size_t>(native->size),
+          io.physical_position(native->pos),
+          (native->flags & AV_PKT_FLAG_KEY) != 0};
+      packet->run = run;
       if (analysis->clocks && packet->view.physical_offset >= 0 && native->pts != AV_NOPTS_VALUE &&
-          stream->time_base.num == 1 && stream->time_base.den == 90000) {
+          base.num == 1 && base.den == 90000) {
         auto root = analysis->clocks->packet_evidence(
             uint64_t(packet->view.physical_offset), uint16_t(stream->id),
             uint64_t(native->pts) & ((uint64_t(1) << 33) - 1));
@@ -414,6 +436,8 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
   avformat_flush(format);
   io.seek_completed();
   ++epoch;
+  timing.media_ended = false;
+  invalidate_runs(KIRINO_RUN_END_SEEK_INVALIDATION);
   pending.reset();
   decode_times.fill(AV_NOPTS_VALUE);
   KirinoPacket *first = nullptr;
@@ -430,6 +454,8 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
 }
 
 extern "C" void kirino_demux_suspend_read_deadline(KirinoDemux *demux, bool suspended) {
-  if (demux)
+  if (demux) {
+    demux->suspend_acquisition(suspended);
     demux->io.suspend_deadline(suspended);
+  }
 }

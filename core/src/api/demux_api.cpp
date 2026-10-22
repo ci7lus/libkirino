@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "api/status_boundary.hpp"
 #include "demux/demux_internal.hpp"
+#include <algorithm>
 using kirino::api::boundary;
 #include "timing/clock_map.hpp"
 
@@ -142,4 +143,71 @@ extern "C" KirinoStatus kirino_demux_analysis_snapshot(KirinoDemux *demux, uint3
 extern "C" KirinoStatus kirino_demux_set_broadcast(KirinoDemux *demux, KirinoBroadcast *collector,
                                                    const KirinoBroadcastRequest *request) {
   return kirino_analysis_set_broadcast(demux ? demux->analysis.get() : nullptr, collector, request);
+}
+
+extern "C" const KirinoDemuxRunView *kirino_packet_run(const KirinoPacket *p) {
+  return p && p->run ? &p->run->view : nullptr;
+}
+
+extern "C" KirinoStatus kirino_demux_seal_run(KirinoDemux *demux, uint64_t id) {
+  if (!demux || !id)
+    return KIRINO_INVALID_DATA;
+  return boundary([&] { return demux->seal_run(id); });
+}
+
+extern "C" KirinoStatus kirino_demux_poll_run_end(KirinoDemux *demux, KirinoDemuxRunEnd *out) {
+  if (out)
+    *out = {};
+  if (!demux || !out)
+    return KIRINO_INVALID_DATA;
+  if (demux->run_ends.empty())
+    return KIRINO_AGAIN;
+  return boundary([&] {
+    const auto event = demux->run_ends.front();
+    demux->release_closed_run(event.run_id);
+    *out = event;
+    demux->run_ends.pop_front();
+    return KIRINO_OK;
+  });
+}
+
+extern "C" KirinoStatus kirino_demux_run_buffer_info(KirinoDemux *demux, uint64_t id,
+                                                     KirinoDemuxRunBufferInfo *out) {
+  if (out)
+    *out = {};
+  if (!demux || !out || !id)
+    return KIRINO_INVALID_DATA;
+  return boundary([&] { return demux->run_buffer_info(id, out); });
+}
+
+extern "C" KirinoStatus kirino_demux_set_run_buffer_limit(KirinoDemux *demux, uint64_t id,
+                                                          uint64_t max_bytes) {
+  if (!demux || !id)
+    return KIRINO_INVALID_DATA;
+  return boundary([&] { return demux->set_run_buffer_limit(id, max_bytes); });
+}
+
+extern "C" size_t kirino_demux_run_count(KirinoDemux *demux) {
+  return demux ? demux->run_count() : 0;
+}
+
+extern "C" KirinoStatus kirino_demux_run_at(KirinoDemux *demux, size_t index,
+                                            KirinoDemuxRunView *out) {
+  if (out)
+    *out = {};
+  return demux && out ? demux->run_at(index, out) : KIRINO_INVALID_DATA;
+}
+
+extern "C" KirinoStatus kirino_demux_retirement_late_bytes(KirinoDemux *demux, uint64_t *out) {
+  if (out)
+    *out = 0;
+  if (!demux || !out)
+    return KIRINO_INVALID_DATA;
+  int64_t buffered = 0, late = 0;
+  auto result = avformat_stream_retirement_status(demux->format, -1, &buffered, &late);
+  if (result < 0)
+    return demux->error(result);
+  const auto total = uint64_t(std::max<int64_t>(late, 0));
+  *out = total >= demux->late_counter_origin ? total - demux->late_counter_origin : total;
+  return KIRINO_OK;
 }

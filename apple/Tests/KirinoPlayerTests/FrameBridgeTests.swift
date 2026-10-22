@@ -195,6 +195,28 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  func testImageCopyUsesImmutableSampleColourInsteadOfChangedPixelAttachments() throws {
+    let sample = try ImageSamples.video()
+    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+    let unspecified = "ColorPrimaries#2" as CFString
+    CVBufferSetAttachment(pixel, kCVImageBufferColorPrimariesKey, unspecified, .shouldPropagate)
+    CVBufferSetAttachment(
+      pixel, "org.libkirino.video-format" as CFString,
+      ["primaries": 1, "transfer": 1, "matrix": 1, "range": 1] as CFDictionary, .shouldPropagate)
+    var copied: Unmanaged<CMSampleBuffer>?
+    var bytes = 0
+    XCTAssertEqual(kirino_apple_copy_video_sample(sample, 65536, &copied, &bytes), KIRINO_OK)
+    let image = try XCTUnwrap(
+      CMSampleBufferGetImageBuffer(try XCTUnwrap(copied?.takeRetainedValue())))
+    let (metadata, _, _) = try ImageVideoMetadata.read(image)
+    XCTAssertEqual(metadata.colorPrimaries, 1)
+    XCTAssertEqual(metadata.transferCharacteristics, 1)
+    XCTAssertEqual(metadata.matrixCoefficients, 1)
+    XCTAssertEqual(
+      CVBufferCopyAttachment(pixel, kCVImageBufferColorPrimariesKey, nil) as? String,
+      unspecified as String)
+  }
+
   func testKnownSDRColourAndNonSquarePixels() async throws {
     for hardware in [false, true] {
       let decoded = try await Self.frame("p3-colour", kind: KIRINO_MEDIA_VIDEO, hardware: hardware)

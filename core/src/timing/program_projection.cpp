@@ -130,11 +130,16 @@ static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoCloc
     v.reason = KIRINO_PROJECTION_NO_PROGRAM;
     if (!si->pf_history)
       return finish();
+    int64_t source_time = 0;
+    if (!checked_add(requested, e.clock_offset_us, source_time))
+      return finish();
     std::optional<uint16_t> applicable_onid;
     for (const auto &p : si->pf_history->publications) {
       if (same(p->observation, e.point.observation) && p->service.value == service.value &&
-          p->sid == e.sid && p->tsid == e.tsid && (!e.onid || p->onid == *e.onid) &&
-          p->offset <= root->point.physical_offset) {
+          p->service.source.value == service.source.value && p->sid == e.sid && p->tsid == e.tsid &&
+          (!e.onid || p->onid == *e.onid) && p->receive_upper_us &&
+          ((p->interval_id == interval->view.id && *p->receive_upper_us <= source_time) ||
+           (p->interval_id < interval->view.id && p->offset < interval->view.first_pcr_offset))) {
         if (!e.onid && applicable_onid && *applicable_onid != p->onid) {
           v.state = KIRINO_PROJECTION_AMBIGUOUS;
           v.reason = KIRINO_PROJECTION_CONFLICT;
@@ -167,7 +172,19 @@ static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoCloc
       if (p.actual && p.original_network_id == publication.onid &&
           p.transport_stream_id == publication.tsid && p.service_id == publication.sid &&
           p.has_publication && p.observed_offset > publication.offset &&
-          p.observed_offset <= root->point.physical_offset) {
+          !std::any_of(si->pf_history->publications.begin(), si->pf_history->publications.end(),
+                       [&](const auto &retained) {
+                         return same(retained->observation, e.point.observation) &&
+                                retained->service.value == service.value &&
+                                retained->service.source.value == service.source.value &&
+                                retained->onid == publication.onid &&
+                                retained->tsid == publication.tsid &&
+                                retained->sid == publication.sid &&
+                                (retained->offset == p.observed_offset ||
+                                 std::find(retained->section_offsets.begin(),
+                                           retained->section_offsets.end(),
+                                           p.observed_offset) != retained->section_offsets.end());
+                       })) {
         v.state = KIRINO_PROJECTION_STALE;
         v.reason = KIRINO_PROJECTION_EVICTED;
         return finish();

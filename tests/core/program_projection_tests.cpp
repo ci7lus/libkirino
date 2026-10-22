@@ -122,6 +122,206 @@ static void prior_interval_program_remains_a_service_baseline() {
   CHECK_EQ(kirino_program_projection_view(p.get())->state, KIRINO_PROJECTION_KNOWN);
 }
 
+static void startup_activation_does_not_change_retained_si() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.program();
+  feed(a.get(), s);
+  auto before = snapshot(a.get());
+  Stream tail;
+  tail.cc = s.cc;
+  tail.pcr(900000);
+  tail.pes(904500);
+  tail.utc();
+  tail.pcr(909000);
+  feed(a.get(), tail, s.bytes.size());
+  auto clock = snapshot_clock(a.get());
+  auto current = snapshot(a.get());
+  auto old = project_point(before.get(), clock.get(), 0);
+  CHECK_EQ(kirino_program_projection_view(old.get())->state, KIRINO_PROJECTION_UNKNOWN);
+  auto p = project_point(current.get(), clock.get(), 0);
+  CHECK_EQ(kirino_program_projection_view(p.get())->state, KIRINO_PROJECTION_KNOWN);
+}
+
+static void pending_program_does_not_activate_after_a_clock_break() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.program();
+  feed(a.get(), s);
+  a->clocks->discontinuity();
+  Stream tail;
+  tail.cc = s.cc;
+  tail.pcr(900000);
+  tail.pes(904500);
+  tail.utc();
+  tail.pcr(909000);
+  feed(a.get(), tail, s.bytes.size());
+  auto clock = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  auto p = project_point(si.get(), clock.get(), 0);
+  CHECK_EQ(kirino_program_projection_view(p.get())->state, KIRINO_PROJECTION_UNKNOWN);
+  Stream fresh;
+  fresh.cc = tail.cc;
+  fresh.program();
+  fresh.pcr(918000);
+  fresh.pes(922500);
+  fresh.pcr(927000);
+  feed(a.get(), fresh, s.bytes.size() + tail.bytes.size());
+  clock = snapshot_clock(a.get());
+  si = snapshot(a.get());
+  p = project_point(si.get(), clock.get(), 1);
+  CHECK_EQ(kirino_program_projection_view(p.get())->state, KIRINO_PROJECTION_KNOWN);
+}
+
+static void empty_publication_waits_for_receive_time() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.program();
+  s.pcr(900000);
+  s.pes(904500);
+  s.utc();
+  s.pcr(909000);
+  for (uint8_t n : {0, 1})
+    s.add(0x12, section(0x4e, 100, 1, n, 1, {0, 42, 0, 7, 1, 0x4e}));
+  s.pes(913500);
+  s.pcr(918000);
+  s.pes(922500);
+  s.pcr(927000);
+  feed(a.get(), s);
+  auto clock = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  auto before = project_point(si.get(), clock.get(), 1);
+  CHECK_EQ(kirino_program_projection_view(before.get())->state, KIRINO_PROJECTION_KNOWN);
+  auto after = project_point(si.get(), clock.get(), 2);
+  CHECK_EQ(kirino_program_projection_view(after.get())->state, KIRINO_PROJECTION_ABSENT);
+}
+
+static void missing_replacement_history_remains_stale() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.program();
+  s.pcr(900000);
+  s.pes(922500);
+  s.utc();
+  s.pcr(909000);
+  s.program(1, 'N');
+  s.pcr(918000);
+  s.pcr(927000);
+  feed(a.get(), s);
+  auto clock = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  CHECK_EQ(si->pf_history->publications.size(), 2u);
+  auto lost = std::make_shared<kirino::timing::PFHistory>();
+  lost->publications.push_back(si->pf_history->publications.front());
+  si->pf_history = std::move(lost);
+  auto p = project_point(si.get(), clock.get(), 0);
+  CHECK_EQ(kirino_program_projection_view(p.get())->state, KIRINO_PROJECTION_STALE);
+}
+
+static void split_eit_uses_already_observed_right_pcr() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(913500);
+  s.utc();
+  s.add(0x12, eit());
+  auto following = eit(1);
+  following[19] = 0x30;
+  following.resize(following.size() - 4);
+  following.push_back(0xfe);
+  following.push_back(180);
+  following.resize(following.size() + 180, 0);
+  following[25] = 191;
+  const auto length = following.size() + 1;
+  following[1] = uint8_t(0xb0 | (length >> 8));
+  following[2] = uint8_t(length);
+  checksum(following);
+  auto first = packet(0x12, s.cc[0x12]++, true, std::span(following).first(183));
+  s.bytes.insert(s.bytes.end(), first.begin(), first.end());
+  s.pcr(909000);
+  auto rest = packet(0x12, s.cc[0x12]++, false, std::span(following).subspan(183));
+  s.bytes.insert(s.bytes.end(), rest.begin(), rest.end());
+  s.pcr(918000);
+  feed(a.get(), s);
+  auto clock = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  CHECK_EQ(view(si).event_count, 2u);
+  auto p = project_point(si.get(), clock.get(), 0);
+  CHECK_EQ(kirino_program_projection_view(p.get())->state, KIRINO_PROJECTION_KNOWN);
+}
+
+static void native_field_uses_requested_source_time_for_activation() {
+  using namespace kirino::timing;
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(882000);
+  s.pes(891000);
+  s.program();
+  s.utc();
+  s.pcr(909000);
+  s.pcr(927000);
+  feed(a.get(), s);
+  auto clock = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  auto root = clock->evidence[0];
+  auto packet = bind_packet_clock(root, {100, 1000, 7, true}, {400, 1000, 7, true}, 7);
+  auto frame = bind_media_clock(packet, {100, 1000, 7, true}, {400, 1000, 7, true}, 7, 0, true);
+  CHECK(frame);
+  for (int start : {200, 400}) {
+    auto field = bind_media_clock(frame, {start, 1000, 7, true}, {20, 1000, 7, true}, 7, 55);
+    CHECK(field);
+    KirinoProgramProjection *out = nullptr;
+    CHECK_EQ(kirino_program_project(si.get(), clock.get(), root->point.service,
+                                    evidence_stamp(field), &out),
+             KIRINO_OK);
+    Projection p(out, kirino_program_projection_release);
+    CHECK_EQ(kirino_program_projection_view(p.get())->state,
+             start == 200 ? KIRINO_PROJECTION_UNKNOWN : KIRINO_PROJECTION_KNOWN);
+  }
+}
+
+static void activation_quota_refusal_preserves_owners_and_reacquires() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.program();
+  feed(a.get(), s);
+  auto held_si = snapshot(a.get());
+  auto held_clock = snapshot_clock(a.get());
+  const auto storage_limit = a->budget->max_storage;
+  a->budget->max_storage = a->budget->usage().storage;
+  Stream next;
+  next.cc = s.cc;
+  next.pcr(909000);
+  feed(a.get(), next, s.bytes.size());
+  a->budget->max_storage = storage_limit;
+  auto lost = snapshot(a.get());
+  CHECK(lost->pf_history->publications.empty());
+  CHECK_EQ(lost->pf_history->evicted_services.size(), 1u);
+  CHECK_EQ(held_si->pf_history->publications.size(), 1u);
+  CHECK_EQ(view(held_si).events[0].event_id, 1000u);
+  Stream recovery;
+  recovery.cc = next.cc;
+  recovery.pcr(918000);
+  recovery.program();
+  recovery.pcr(927000);
+  recovery.pes(927000);
+  recovery.utc();
+  recovery.pcr(936000);
+  feed(a.get(), recovery, s.bytes.size() + next.bytes.size());
+  auto clock = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  auto p = project_point(si.get(), clock.get(), 0);
+  CHECK_EQ(kirino_program_projection_view(p.get())->state, KIRINO_PROJECTION_KNOWN);
+}
+
 static void observed_program_survives_future_eit_and_producer_destruction() {
   auto a = analysis_clock();
   Stream s;
@@ -327,7 +527,7 @@ static void readded_service_requires_fresh_pf_observation() {
   Stream fresh;
   fresh.cc = next.cc;
   fresh.program();
-  fresh.pes(907000);
+  fresh.pes(918000);
   fresh.pcr(918000);
   feed(a.get(), fresh, s.bytes.size() + next.bytes.size());
   c = snapshot_clock(a.get());
@@ -498,6 +698,13 @@ int main() {
     future_revision_waits_for_its_pcr_receive_time();
     pending_program_activation_preserves_old_snapshots();
     prior_interval_program_remains_a_service_baseline();
+    startup_activation_does_not_change_retained_si();
+    pending_program_does_not_activate_after_a_clock_break();
+    empty_publication_waits_for_receive_time();
+    missing_replacement_history_remains_stale();
+    split_eit_uses_already_observed_right_pcr();
+    native_field_uses_requested_source_time_for_activation();
+    activation_quota_refusal_preserves_owners_and_reacquires();
     compact_publication_is_exact_and_owned();
     compact_rejects_fifo_interval_eviction_and_foreign_journal();
     observed_program_survives_future_eit_and_producer_destruction();
@@ -507,7 +714,7 @@ int main() {
     seek_requires_new_clock_evidence();
     readded_service_requires_fresh_pf_observation();
     owned_native_extent_and_presentation_epochs();
-    std::cout << "program_projection: 13/13 passed\n";
+    std::cout << "program_projection: 20/20 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

@@ -22,6 +22,9 @@ struct PFPublication {
   uint16_t tsid = 0, onid = 0, sid = 0;
   KirinoServiceID service{};
   uint64_t offset = 0, sequence = 0;
+  uint64_t interval_id = 0, clock_generation = 0;
+  std::optional<int64_t> receive_upper_us;
+  std::array<std::optional<uint64_t>, 2> section_offsets;
   uint8_t version = 0;
   std::shared_ptr<const kirino::analysis::Content> content;
   std::unique_ptr<Reservation> reservation;
@@ -187,6 +190,7 @@ class ClockJournal {
   void drop_anchor();
   std::optional<uint16_t> selected_sid;
   std::deque<std::shared_ptr<const PFPublication>> pf;
+  uint64_t pf_generation = 0;
   std::shared_ptr<const PFHistory> history_cache;
   std::array<KirinoServiceID, 256> evicted_pf_services{};
   size_t evicted_pf_count = 0;
@@ -199,6 +203,8 @@ class ClockJournal {
       nullptr, kirino_clock_snapshot_release};
   void changed();
   void invalidate_history();
+  std::optional<int64_t> pf_receive_time(uint64_t, uint64_t) const;
+  void resolve_pf();
   void ensure_interval();
   void observe_pcr(uint64_t, uint16_t, uint64_t);
   void observe_pes(std::span<const uint8_t>, uint64_t, uint64_t, uint64_t, uint16_t, uint8_t, bool);

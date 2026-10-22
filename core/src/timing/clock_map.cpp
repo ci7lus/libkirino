@@ -118,6 +118,11 @@ void ClockJournal::ensure_interval() {
 }
 
 void ClockJournal::discontinuity() {
+  if (pf_generation == UINT64_MAX)
+    throw Limit{};
+  ++pf_generation;
+  repeat_pf_sections = {};
+  repeat_pf_mask = 0;
   has_break = true;
   origin_pcr.reset();
   origin_clock.reset();
@@ -154,6 +159,13 @@ void ClockJournal::discontinuity() {
 }
 
 void ClockJournal::pressure() {
+  if (pf_generation == UINT64_MAX)
+    throw Limit{};
+  ++pf_generation;
+  repeat_pf_sections = {};
+  repeat_pf_mask = 0;
+  while (drop_pf()) {
+  }
   origin_pcr.reset();
   origin_clock.reset();
   points.clear();
@@ -375,6 +387,8 @@ void ClockJournal::reobserve_pf(const TableKey &key, uint64_t offset, uint8_t nu
     wanted |= uint8_t(1u << n);
   }
   for (const auto &old : pf) {
+    if (!old->receive_upper_us && old->clock_generation != pf_generation)
+      continue;
     if (old->service.value != proof.value || old->service.source.value != proof.source.value ||
         old->tsid != key.tsid || old->onid != key.onid || old->sid != key.extension ||
         old->version != table.published_version)
@@ -407,6 +421,7 @@ void ClockJournal::remember_pf(const TableKey &key, uint64_t offset) {
   const auto proof = pf_service(key, offset);
   if (!proof.value)
     return;
+  ensure_interval();
   const auto version = analysis.tables.at(key).published_version;
   for (const auto &old : pf)
     if (old->service.value == proof.value && old->service.source.value == proof.source.value &&
@@ -428,6 +443,13 @@ void ClockJournal::remember_pf(const TableKey &key, uint64_t offset) {
       value->offset = offset;
       value->sequence = analysis.sequence;
       value->version = version;
+      for (const auto &[number, section] : analysis.tables.at(key).published)
+        if (number < value->section_offsets.size())
+          value->section_offsets[number] = section.offset;
+      value->interval_id = intervals.back().state.view.id;
+      value->clock_generation = pf_generation;
+      if (proof.value == service.value && proof.source.value == service.source.value)
+        value->receive_upper_us = pf_receive_time(offset, value->interval_id);
       value->content = analysis.pf_content(key);
       value->reservation = std::make_unique<Reservation>(
           analysis.budget, Usage{0, sizeof(PFPublication) + 64, sizeof(PFPublication) + 64, 0});
@@ -438,6 +460,46 @@ void ClockJournal::remember_pf(const TableKey &key, uint64_t offset) {
       if (!drop_pf())
         throw;
     }
+  }
+}
+
+std::optional<int64_t> ClockJournal::pf_receive_time(uint64_t offset, uint64_t interval) const {
+  const PCRPoint *right = nullptr;
+  for (size_t n = 0; n < recent_count; ++n) {
+    const auto &p = recent_pcr[(recent_head + n) % recent_pcr.size()];
+    if (p.interval == interval && p.offset >= offset && (!right || p.offset < right->offset))
+      right = &p;
+  }
+  return right ? std::optional<int64_t>(right->time) : std::nullopt;
+}
+
+void ClockJournal::resolve_pf() {
+  for (auto &old : pf) {
+    if (old->receive_upper_us || old->clock_generation != pf_generation ||
+        old->service.value != service.value || old->service.source.value != service.source.value)
+      continue;
+    auto upper = pf_receive_time(old->offset, old->interval_id);
+    if (!upper)
+      continue;
+    auto value = std::make_shared<PFPublication>();
+    value->observation = old->observation;
+    value->tsid = old->tsid;
+    value->onid = old->onid;
+    value->sid = old->sid;
+    value->service = old->service;
+    value->offset = old->offset;
+    value->sequence = old->sequence;
+    value->version = old->version;
+    value->interval_id = old->interval_id;
+    value->clock_generation = old->clock_generation;
+    value->receive_upper_us = upper;
+    value->section_offsets = old->section_offsets;
+    value->content = old->content;
+    value->reservation = std::make_unique<Reservation>(
+        analysis.budget, Usage{0, sizeof(PFPublication) + 64, sizeof(PFPublication) + 64, 0});
+    invalidate_history();
+    old = std::move(value);
+    changed();
   }
 }
 

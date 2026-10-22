@@ -183,6 +183,7 @@ void ClockJournal::configure() {
       last_pcr_raw = origin_pcr->raw;
       for (size_t n = 0; n < recent_count; ++n)
         recent_pcr[(recent_head + n) % recent_pcr.size()].interval = state.view.id;
+      resolve_pf();
     } else
       recent_count = recent_head = 0;
     origin_pcr.reset();
@@ -265,6 +266,7 @@ void ClockJournal::observe_pcr(uint64_t base, uint16_t ext, uint64_t offset) {
     --recent_count;
   }
   recent_pcr[(recent_head + recent_count++) % recent_pcr.size()] = right;
+  resolve_pf();
   for (auto it = pending_utc.begin(); it != pending_utc.end();) {
     if (it->interval == right.interval && it->offset < right.offset) {
       finish_utc(*it, right);

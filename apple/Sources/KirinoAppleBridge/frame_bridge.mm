@@ -268,6 +268,17 @@ extern "C" KirinoStatus kirino_apple_copy_video_sample(CMSampleBufferRef source,
       CVPixelBufferUnlockBaseAddress(copy.value, 0);
       CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
       CVBufferPropagateAttachments(image, copy.value);
+      auto source_description = CMSampleBufferGetFormatDescription(source);
+      for (auto key : {kCMFormatDescriptionExtension_ColorPrimaries,
+                       kCMFormatDescriptionExtension_TransferFunction,
+                       kCMFormatDescriptionExtension_YCbCrMatrix}) {
+        auto value = CMFormatDescriptionGetExtension(source_description, key);
+        if (value)
+          CVBufferSetAttachment(copy.value, key, value, kCVAttachmentMode_ShouldPropagate);
+        else
+          CVBufferRemoveAttachment(copy.value, key);
+      }
+      CVBufferRemoveAttachment(copy.value, kCVImageBufferCGColorSpaceKey);
       CFGuard<CMVideoFormatDescriptionRef> description;
       if (CMVideoFormatDescriptionCreateForImageBuffer(nullptr, copy.value, &description.value) !=
           noErr)

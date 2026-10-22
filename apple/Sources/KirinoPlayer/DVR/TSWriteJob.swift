@@ -67,7 +67,6 @@ public actor TSWriteJob {
         if status == KIRINO_AGAIN { try? await Task.sleep(for: .milliseconds(5)) }
       }
       var result: OpaquePointer?
-      // A terminal step always publishes an owned result.
       precondition(kirino_ts_write_job_result(native.handle, &result) == KIRINO_OK)
       let value = TSWriteResult(owner: NativeWriteResult(handle: result!, scope: native.scope))
       await onCompletion()

@@ -37,6 +37,7 @@ public struct SeekTimeRange: Sendable, Equatable {
 public enum InputCapabilityEvidence: Sendable, Equatable {
   case unobserved, fileAttributes, validatedHTTPRange, httpResponse
 }
+public enum RecordingCacheState: Sendable, Equatable { case inactive, hit, miss }
 public struct InputCapabilitySnapshot: Sendable, Equatable {
   public let sourceID: PlaybackSourceID
   public let revision: UInt64
@@ -49,11 +50,13 @@ public struct InputCapabilitySnapshot: Sendable, Equatable {
   public let identityEvidence: InputIdentityEvidence
   public let evidence: InputCapabilityEvidence
   public let recordingTime: RecordingTimeInformation?
+  public let recordingCache: RecordingCacheState
   init(
     sourceID: PlaybackSourceID, revision: UInt64, finite: Bool, reopenable: Bool,
     byteLength: UInt64?, byteSeek: CapabilityAvailability, timeSeek: CapabilityAvailability,
     knownTimeRange: SeekTimeRange?, identityEvidence: InputIdentityEvidence,
-    evidence: InputCapabilityEvidence, recordingTime: RecordingTimeInformation? = nil
+    evidence: InputCapabilityEvidence, recordingTime: RecordingTimeInformation? = nil,
+    recordingCache: RecordingCacheState = .inactive
   ) {
     self.sourceID = sourceID
     self.revision = revision
@@ -66,6 +69,7 @@ public struct InputCapabilitySnapshot: Sendable, Equatable {
     self.identityEvidence = identityEvidence
     self.evidence = evidence
     self.recordingTime = recordingTime
+    self.recordingCache = recordingCache
   }
 
 }
@@ -136,6 +140,7 @@ final class PreparedSource: @unchecked Sendable {
   private var latestFormat: KirinoInputInfo?
   private var latestTime: RecordingTimeInformation?
   private var baseline: InputWitness?
+  private var recordingCache = RecordingCacheState.inactive
   init(
     _ source: PlaybackSource, serviceID: UInt16? = nil, capacity: Int = 65536,
     buffering: DVRConfiguration? = nil
@@ -234,8 +239,10 @@ final class PreparedSource: @unchecked Sendable {
         case .hit(let hit, _) = try await remoteRecording.makeReader(at: seekTo)
       {
         opened = hit
+        lock.withLock { recordingCache = .hit }
       } else {
         opened = try await remoteRecording.openFresh()
+        lock.withLock { recordingCache = purpose == .recordingSeek ? .miss : .inactive }
       }
       lock.withLock {
         connection = opened.connection
@@ -352,7 +359,7 @@ final class PreparedSource: @unchecked Sendable {
         byteSeek: raw.seekable ? .available : .unavailable,
         timeSeek: timeSeek, knownTimeRange: recordingTime?.knownSeekRange,
         identityEvidence: opened.identityEvidence,
-        evidence: basis, recordingTime: recordingTime)
+        evidence: basis, recordingTime: recordingTime, recordingCache: recordingCache)
       if next != latestCapabilities {
         next = InputCapabilitySnapshot(
           sourceID: next.sourceID, revision: revision + 1, finite: next.finite,
@@ -360,7 +367,7 @@ final class PreparedSource: @unchecked Sendable {
           byteSeek: next.byteSeek,
           timeSeek: next.timeSeek, knownTimeRange: next.knownTimeRange,
           identityEvidence: next.identityEvidence, evidence: next.evidence,
-          recordingTime: next.recordingTime)
+          recordingTime: next.recordingTime, recordingCache: next.recordingCache)
       }
       if primary { latestCapabilities = next }
       return next

@@ -54,7 +54,6 @@ final class InputBuffer: @unchecked Sendable {
 
   var bufferedBytes: Int { condition.withLock { count } }
 
-  // Fan-out never suspends the shared receiver on one subscriber's queue.
   func appendWithoutWaiting(_ data: Data) -> Bool {
     condition.withLock {
       guard case .running = state else { return false }

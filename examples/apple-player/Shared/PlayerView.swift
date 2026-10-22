@@ -18,6 +18,24 @@ import UniformTypeIdentifiers
   var rate = 1.0
   var volume = 1.0
   var live = false
+  var pastBufferBytes =
+    UserDefaults.standard.object(forKey: "dvr.pastBytes") as? Int ?? 16 * 1024 * 1024
+  {
+    didSet { UserDefaults.standard.set(pastBufferBytes, forKey: "dvr.pastBytes") }
+  }
+  var futureBufferBytes =
+    UserDefaults.standard.object(forKey: "dvr.futureBytes") as? Int ?? 8 * 1024 * 1024
+  {
+    didSet { UserDefaults.standard.set(futureBufferBytes, forKey: "dvr.futureBytes") }
+  }
+  var dvrSnapshot: DVRSnapshot?
+  var selectedDVRRange = 0
+  var catchUpReturn = false
+  var chooseTSFolder = false
+  var saveRecording = false
+  var recordingJob: TSWriteJob?
+  var storageSummary = ""
+
   var imageDocument: SnapshotDocument?
   var exportImage = false
   #if os(iOS)
@@ -161,6 +179,7 @@ import UniformTypeIdentifiers
     let information = Task {
       for await update in session.informationUpdates() {
         await refreshInformation(session, update: update)
+        await refreshDVR()
       }
     }
     let broadcast = Task {
@@ -216,7 +235,11 @@ import UniformTypeIdentifiers
       #if os(iOS)
         try SampleAudioSession.activate()
       #endif
-      catalog = try await session.prepare(source)
+      catalog = try await session.prepare(
+        source,
+        buffering: PlaybackBufferConfiguration(
+          pastBufferBytes: pastBufferBytes, futureBufferBytes: futureBufferBytes))
+      await refreshDVR()
       try await session.play()
     } catch { status = String(describing: error) }
   }
@@ -225,82 +248,85 @@ import UniformTypeIdentifiers
 struct PlayerView: View {
   @State private var model = PlayerModel()
   var body: some View {
-    VStack {
-      TextField("Decrypted TS file path or HTTP URL", text: $model.input)
-        .textFieldStyle(.roundedBorder)
-      Toggle("HTTP live", isOn: $model.live)
-      if let session = model.session {
-        VideoSurface(
-          session: session,
-          video: model.catalog?.tracks.first { $0.kind == .video }?.video,
-          onGeometryFailure: { model.captionGeometryError = $0 }
-        ).aspectRatio(16 / 9, contentMode: .fit).background(
-          .black)
-      }
-      Text(model.status)
-      if let error = model.captionGeometryError { Text(error).font(.caption) }
-      Text(model.inputSummary).font(.caption)
-      Text(model.selectionSummary).font(.caption)
-      Text(model.receivedSummary).font(.caption)
-      Text(model.shownSummary).font(.caption)
-      Text(model.broadcastSummary)
-      Text("Presented broadcast events: \(model.presentedBroadcastEvents)")
-      Text(model.captionSummary).font(.caption)
-      HStack {
-        Button("Open / Play") { Task { await model.prepare() } }
-        Button("Pause") { Task { await model.session?.pause() } }
-        Button("Resume") { Task { try? await model.session?.play() } }
-        Button("Stop") { Task { await model.session?.stop() } }
-      }
-      HStack {
-        Button("Save PNG") { Task { await model.captureImage() } }
-        #if os(iOS)
-          Button("Start PiP") {
-            Task {
-              do { try await model.pip?.start() } catch {
-                model.pipStatus = String(describing: error)
+    ScrollView {
+      VStack {
+        TextField("Decrypted TS file path or HTTP URL", text: $model.input)
+          .textFieldStyle(.roundedBorder)
+        Toggle("HTTP live", isOn: $model.live)
+        if let session = model.session {
+          VideoSurface(
+            session: session,
+            video: model.catalog?.tracks.first { $0.kind == .video }?.video,
+            onGeometryFailure: { model.captionGeometryError = $0 }
+          ).aspectRatio(16 / 9, contentMode: .fit).background(
+            .black)
+        }
+        DVRControls(model: model)
+        Text(model.status)
+        if let error = model.captionGeometryError { Text(error).font(.caption) }
+        Text(model.inputSummary).font(.caption)
+        Text(model.selectionSummary).font(.caption)
+        Text(model.receivedSummary).font(.caption)
+        Text(model.shownSummary).font(.caption)
+        Text(model.broadcastSummary)
+        Text("Presented broadcast events: \(model.presentedBroadcastEvents)")
+        Text(model.captionSummary).font(.caption)
+        HStack {
+          Button("Open / Play") { Task { await model.prepare() } }
+          Button("Pause") { Task { await model.session?.pause() } }
+          Button("Resume") { Task { try? await model.session?.play() } }
+          Button("Stop") { Task { await model.session?.stop() } }
+        }
+        HStack {
+          Button("Save PNG") { Task { await model.captureImage() } }
+          #if os(iOS)
+            Button("Start PiP") {
+              Task {
+                do { try await model.pip?.start() } catch {
+                  model.pipStatus = String(describing: error)
+                }
               }
             }
-          }
-          Button("End PiP") { Task { await model.pip?.stop() } }
-          Button("Declare multichannel") {
-            do { try model.audioSession?.configureMultichannel(true) } catch {
-              model.audioStatus = String(describing: error)
+            Button("End PiP") { Task { await model.pip?.stop() } }
+            Button("Declare multichannel") {
+              do { try model.audioSession?.configureMultichannel(true) } catch {
+                model.audioStatus = String(describing: error)
+              }
             }
-          }
-        #endif
-      }
-      #if os(iOS)
-        Text("PiP: \(model.pipStatus); audio: \(model.audioStatus)").font(.caption)
-      #endif
-      HStack {
-        Toggle("Mute", isOn: $model.muted)
-          .onChange(of: model.muted) { _, value in
-            Task { await model.session?.setMuted(value) }
-          }
-        Slider(value: $model.volume, in: 0...2)
-          .onChange(of: model.volume) { _, value in
-            Task { try? await model.session?.setVolume(Float(value)) }
-          }
-      }
-      HStack {
-        Toggle("Captions", isOn: $model.captions)
-          .onChange(of: model.captions) { _, value in
-            Task { await model.setVisible(value, plane: .caption) }
-          }
-        Toggle("Superimpose", isOn: $model.superimpose)
-          .onChange(of: model.superimpose) { _, value in
-            Task { await model.setVisible(value, plane: .superimpose) }
-          }
-      }
-      Picker("Rate (recording)", selection: $model.rate) {
-        ForEach([0.5, 1.0, 1.5, 2.0], id: \.self) {
-          Text("\($0, specifier: "%.1f")×").tag($0)
+          #endif
         }
-      }.disabled(model.live).onChange(of: model.rate) { _, value in
-        Task { try? await model.session?.setRate(value) }
-      }
-    }.padding().task { await model.start() }
+        #if os(iOS)
+          Text("PiP: \(model.pipStatus); audio: \(model.audioStatus)").font(.caption)
+        #endif
+        HStack {
+          Toggle("Mute", isOn: $model.muted)
+            .onChange(of: model.muted) { _, value in
+              Task { await model.session?.setMuted(value) }
+            }
+          Slider(value: $model.volume, in: 0...2)
+            .onChange(of: model.volume) { _, value in
+              Task { try? await model.session?.setVolume(Float(value)) }
+            }
+        }
+        HStack {
+          Toggle("Captions", isOn: $model.captions)
+            .onChange(of: model.captions) { _, value in
+              Task { await model.setVisible(value, plane: .caption) }
+            }
+          Toggle("Superimpose", isOn: $model.superimpose)
+            .onChange(of: model.superimpose) { _, value in
+              Task { await model.setVisible(value, plane: .superimpose) }
+            }
+        }
+        Picker("Rate (recording)", selection: $model.rate) {
+          ForEach([0.5, 1.0, 1.5, 2.0], id: \.self) {
+            Text("\($0, specifier: "%.1f")×").tag($0)
+          }
+        }.disabled(model.live).onChange(of: model.rate) { _, value in
+          Task { try? await model.session?.setRate(value) }
+        }
+      }.padding()
+    }.task { await model.start() }
       .fileExporter(
         isPresented: $model.exportImage, document: model.imageDocument,
         contentType: .png, defaultFilename: "kirino-frame"

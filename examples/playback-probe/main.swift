@@ -8,6 +8,7 @@ import MachO
 
 struct Options {
   let scenario: String
+  let dvrScenario: String?
   let broadcastMode: String
   let gain: Float
   let fixture: URL
@@ -39,7 +40,11 @@ struct Options {
       throw NSError(domain: "PlaybackProbe", code: 2)
     }
     audible = audio == "audible"
-    scenario = values["--scenario"] ?? "playback"
+    dvrScenario = values["--dvr-scenario"]
+    if let dvrScenario, !["immediate", "catch-up", "sealed"].contains(dvrScenario) {
+      throw NSError(domain: "PlaybackProbe", code: 2)
+    }
+    scenario = dvrScenario == nil ? values["--scenario"] ?? "playback" : "dvr"
     broadcastMode = values["--broadcast-mode"] ?? "collection"
     guard ["collection", "metadata", "bodies", "isolation"].contains(broadcastMode) else {
       throw NSError(domain: "PlaybackProbe", code: 2)
@@ -54,13 +59,15 @@ struct Options {
     guard
       [
         "playback", "live-pause", "captions", "display-observation", "image-capture",
-        "broadcast-data", "broadcast-observation",
+        "broadcast-data", "broadcast-observation", "dvr",
       ].contains(
         scenario)
     else {
       throw NSError(domain: "PlaybackProbe", code: 2)
     }
-    if scenario == "live-pause" || (scenario == "captions" && values["--live-url"] != nil) {
+    if scenario == "live-pause" || scenario == "dvr"
+      || (scenario == "captions" && values["--live-url"] != nil)
+    {
       guard let address = values["--live-url"], let url = URL(string: address),
         ["http", "https"].contains(url.scheme)
       else { throw NSError(domain: "PlaybackProbe", code: 2) }
@@ -288,7 +295,7 @@ func residentBytes() -> UInt64? {
   private func run() async {
     if [
       "captions", "display-observation", "image-capture", "broadcast-data",
-      "broadcast-observation",
+      "broadcast-observation", "dvr",
     ].contains(
       options.scenario)
     {

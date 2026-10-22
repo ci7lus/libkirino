@@ -23,6 +23,49 @@ final class PublicDVRConsumerTests: XCTestCase, @unchecked Sendable {
     let result = await dvr.cancel()
     XCTAssertEqual(result.snapshot.availability, .disabled)
   }
+  func testPublicConsumerExportsAndRetainsResultsAfterCancellation() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let original = try Data(
+      contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let server = try HTTPFixtureServer(.persistent, body: original)
+    defer { server.stop() }
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let input = try LiveInputSession(
+      request: HTTPRequest(url: server.url, kind: .live),
+      configuration: LiveInputConfiguration(
+        maxTotalBytes: 96 * 1024 * 1024,
+        dvrIngressBytes: 4 * 1024 * 1024))
+    var limits = DVRResourceLimits(maxTotalBytes: 64 * 1024 * 1024)
+    limits.indexBytes = 8 * 1024 * 1024
+    let owner = try DVRSession(
+      configuration: DVRConfiguration(
+        buffers: PlaybackBufferConfiguration(
+          pastBufferBytes: original.count + 188, futureBufferBytes: 188 * 64),
+        resourceLimits: limits))
+    try await owner.start(input)
+    let deadline = ContinuousClock.now + .seconds(3)
+    while try await owner.snapshot().ranges.isEmpty, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    _ = try await owner.finish()
+    let snapshot = try await owner.snapshot()
+    let range = try XCTUnwrap(snapshot.ranges.first)
+    let position = try snapshot.position(in: 0, at: range.begin.time)
+    XCTAssertEqual(position.sourceID, range.begin.sourceID)
+    let job = try await owner.export(range, to: folder.appendingPathComponent("export.ts"))
+    let result = await job.result()
+    XCTAssertEqual(result.end, .completed)
+    XCTAssertTrue(result.flushCompleted && result.closeCompleted)
+    let cancellation = await owner.cancel()
+    XCTAssertEqual(cancellation.snapshot.lifecycle, .cancelled)
+    XCTAssertEqual(try Data(contentsOf: result.destination).count, Int(result.completePacketBytes))
+    XCTAssertGreaterThan(result.fileSize, 0)
+    XCTAssertEqual(result.sourceObservation.source, range.begin.sourceID)
+    XCTAssertEqual(server.requests.count, 1)
+  }
   private func controls(
     _ session: PlaybackSession, dvr: DVRSession, position: DVRPosition,
     range: DVRRange, destination: URL
@@ -32,7 +75,9 @@ final class PublicDVRConsumerTests: XCTestCase, @unchecked Sendable {
     let _: DVRPosition = result.accessPoint
     let _: PlaybackTime = result.actual.time
     _ = try await session.seekDVR(to: position)
-    try await session.returnToLive()
+    let _: DVRReturnResult = try await session.returnToLive(mode: .immediate)
+    let _: DVRReturnResult = try await session.returnToLive(mode: .catchUp(rate: 2))
+    let _: AsyncStream<DVRReturnProgress> = session.dvrReturnUpdates()
     let job = try await dvr.export(range, to: destination, options: TSWriteOptions())
     await job.cancel()
     let saved = await job.result()

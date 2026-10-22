@@ -22,6 +22,16 @@ class PackageTests(unittest.TestCase):
                                 ROOT / '.swift-format', '--assume-filename', 'Package.swift', '-'],
                                input=apple_package.package_manifest(targets), text=True, check=True)
 
+    def test_framework_exports_public_dvr_header(self):
+        import apple_package
+        with tempfile.TemporaryDirectory() as folder:
+            framework = Path(folder)
+            apple_package.bridge_headers(framework)
+            header = framework / 'Headers/dvr.h'
+            self.assertIn('kirino_remote_cache_reader_create', header.read_text())
+            self.assertIn('kirino_dvr_complete_catch_up', header.read_text())
+            self.assertNotIn('"kirino/', header.read_text())
+
     def test_source_and_generated_packages_copy_shader_resources(self):
         import apple_package
         with tempfile.TemporaryDirectory() as folder:

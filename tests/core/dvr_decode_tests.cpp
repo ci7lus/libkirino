@@ -2,6 +2,7 @@
 #include "dvr_writer_fixture.hpp"
 #include "kirino/decode.h"
 #include "kirino/demux.h"
+#include "ts_fixture.hpp"
 #include <iostream>
 #include <map>
 using namespace dvr_test;
@@ -93,7 +94,7 @@ void test_positioned_packets_decode_in_admitted_clock_without_changing_ts() {
   KirinoDemux *demux = nullptr;
   CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> input(demux, kirino_demux_destroy);
-  binding = {}; // open must copy the caller's binding.
+  binding = {};
   KirinoCatalog *catalog = nullptr;
   CHECK_EQ(kirino_demux_catalog(demux, &catalog), KIRINO_OK);
   std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)> retained(
@@ -160,10 +161,136 @@ void test_positioned_packets_decode_in_admitted_clock_without_changing_ts() {
   CHECK_EQ(unchanged, bytes);
 }
 
+struct DecodedArtifact {
+  size_t video = 0, samples = 0;
+  uint64_t pcm_hash = 14695981039346656037ULL;
+  std::vector<std::array<int64_t, 3>> times;
+  bool operator==(const DecodedArtifact &) const = default;
+};
+
+DecodedArtifact decode_artifact(Bytes bytes) {
+  fixture::MemorySource memory(std::move(bytes));
+  auto source = memory.source();
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, nullptr, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
+  KirinoCatalog *catalog = nullptr;
+  CHECK_EQ(kirino_demux_catalog(raw, &catalog), KIRINO_OK);
+  std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)> held(catalog,
+                                                                         kirino_catalog_release);
+  std::map<int32_t, std::unique_ptr<KirinoDecoder, decltype(&kirino_decoder_destroy)>> decoders;
+  auto view = kirino_catalog_view(catalog);
+  KirinoDecodeConfig config{};
+  config.video_path = KIRINO_DECODE_SOFTWARE;
+  for (size_t n = 0; n < view->track_count; ++n) {
+    const auto &track = view->tracks[n];
+    if (track.kind != KIRINO_MEDIA_VIDEO && track.kind != KIRINO_MEDIA_AUDIO)
+      continue;
+    KirinoDecoder *d = nullptr;
+    CHECK_EQ(kirino_decoder_create(&track, &config, &d), KIRINO_OK);
+    decoders.emplace(track.track_id, decltype(decoders)::mapped_type(d, kirino_decoder_destroy));
+  }
+  DecodedArtifact result;
+  auto receive = [&](KirinoDecoder *d) {
+    for (;;) {
+      KirinoFrame *f = nullptr;
+      auto s = kirino_decoder_receive(d, &f);
+      if (s == KIRINO_END || s == KIRINO_AGAIN)
+        break;
+      CHECK_EQ(s, KIRINO_OK);
+      const auto *v = kirino_frame_view(f);
+      CHECK(v->pts.valid);
+      result.times.push_back({v->kind, v->pts.value, v->pts.timescale});
+      if (v->kind == KIRINO_MEDIA_VIDEO)
+        ++result.video;
+      else {
+        result.samples += v->sample_count;
+        for (size_t channel = 0; channel < v->plane_count; ++channel)
+          for (size_t i = 0; i < v->sample_count * sizeof(float); ++i)
+            result.pcm_hash = (result.pcm_hash ^ v->planes[channel].data[i]) * 1099511628211ULL;
+      }
+      kirino_frame_release(f);
+    }
+  };
+  for (;;) {
+    KirinoPacket *p = nullptr;
+    auto s = kirino_demux_next(raw, &p);
+    if (s == KIRINO_END)
+      break;
+    CHECK_EQ(s, KIRINO_OK);
+    auto found = decoders.find(kirino_packet_view(p)->track_id);
+    if (found != decoders.end()) {
+      s = kirino_decoder_send(found->second.get(), p);
+      if (s == KIRINO_AGAIN) {
+        receive(found->second.get());
+        s = kirino_decoder_send(found->second.get(), p);
+      }
+      CHECK_EQ(s, KIRINO_OK);
+      receive(found->second.get());
+    }
+    kirino_packet_release(p);
+  }
+  for (auto &[id, d] : decoders) {
+    (void)id;
+    auto s = kirino_decoder_drain(d.get());
+    while (s == KIRINO_AGAIN) {
+      receive(d.get());
+      s = kirino_decoder_drain(d.get());
+    }
+    CHECK(s == KIRINO_OK || s == KIRINO_END);
+    receive(d.get());
+  }
+  return result;
+}
+
+void test_stored_artifact_matches_complete_pcm_video_and_timestamps() {
+  std::ifstream file(std::string(KIRINO_TEST_ROOT) + "/.local/fixtures/avc-stereo.ts",
+                     std::ios::binary);
+  CHECK(file.good());
+  Bytes original{std::istreambuf_iterator<char>(file), {}};
+  auto baseline = decode_artifact(original);
+  CHECK_GT(baseline.video, 0u);
+  CHECK_GT(baseline.samples, 0u);
+  auto limits = write_limits();
+  limits.max_total_bytes = 64 * 1024 * 1024;
+  limits.max_past_bytes = original.size() + 188;
+  limits.max_index_bytes = 8 * 1024 * 1024;
+  limits.max_index_entries = 16384;
+  limits.max_export_pin_bytes = 16 * 1024 * 1024;
+  KirinoDVR *d = nullptr;
+  CHECK_EQ(kirino_dvr_create(nullptr, &limits, &d), KIRINO_OK);
+  for (size_t offset = 0; offset < original.size();) {
+    auto count = std::min(size_t(65424), original.size() - offset);
+    CHECK_EQ(kirino_dvr_feed(d, original.data() + offset, count, offset), KIRINO_OK);
+    offset += count;
+  }
+  KirinoDVRSnapshot *s = nullptr;
+  CHECK_EQ(kirino_dvr_snapshot(d, &s), KIRINO_OK);
+  auto view = kirino_dvr_snapshot_view(s);
+  CHECK_GT(view->range_count, 0u);
+  Directory directory;
+  KirinoTSWriteJob *job = nullptr;
+  CHECK_EQ(kirino_dvr_export_create(d, &view->ranges[0], directory.file().c_str(), nullptr, &job),
+           KIRINO_OK);
+  auto result = drain(job);
+  auto saved = read_file(directory.file());
+  auto stored = kirino_ts_write_result_view(result);
+  CHECK_EQ(saved,
+           Bytes(original.begin() + stored->begin_offset, original.begin() + stored->end_offset));
+  CHECK_EQ(decode_artifact(saved), baseline);
+  std::cout << "stored artifact: video=" << baseline.video << " audio_samples=" << baseline.samples
+            << " pcm_hash=" << baseline.pcm_hash << '\n';
+  kirino_ts_write_result_release(result);
+  kirino_ts_write_job_release(job);
+  kirino_dvr_snapshot_release(s);
+  kirino_dvr_release(d);
+}
+
 int main() {
   try {
     test_positioned_packets_decode_in_admitted_clock_without_changing_ts();
-    std::cout << "dvr_decode: 1 passed\n";
+    test_stored_artifact_matches_complete_pcm_video_and_timestamps();
+    std::cout << "dvr_decode: 2 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

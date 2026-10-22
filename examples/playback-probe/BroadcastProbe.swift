@@ -144,6 +144,7 @@ private func elapsedMilliseconds(_ begin: ContinuousClock.Instant) -> Double {
 @MainActor func runSpecializedScenario(options: Options, show: (PlaybackSession) -> NSWindow) async
   -> Bool
 {
+  if options.scenario == "dvr" { return await runDVRScenario(options: options, show: show) }
   if options.scenario == "broadcast-observation" {
     return await runBroadcastObservation(options: options, show: show)
   }

@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MPL-2.0
+import AppKit
+import CryptoKit
+import Foundation
+import KirinoPlayer
+
+@MainActor func runDVRScenario(options: Options, show: (PlaybackSession) -> NSWindow) async -> Bool
+{
+  var report: [String: Any] = [
+    "schema": 1, "scenario": "dvr", "status": "running",
+    "mode": options.dvrScenario ?? "immediate", "pid": ProcessInfo.processInfo.processIdentifier,
+    "audibleRequested": options.audible, "physicalDisplayCapture": false,
+    "processAudioCapture": false,
+  ]
+  let session = await PlaybackSession()
+  func save(_ phase: String) throws {
+    report["phase"] = phase
+    try FileManager.default.createDirectory(
+      at: options.report.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+      .write(to: options.report, options: .atomic)
+  }
+  func position(_ p: DVRPosition) -> [String: Any] {
+    [
+      "source": p.sourceID.value, "pts": p.time.value, "timescale": p.time.timescale,
+      "timelineEpoch": p.time.epoch,
+    ]
+  }
+  do {
+    report["sourceSHA256"] = SHA256.hash(data: try Data(contentsOf: options.fixture)).map {
+      String(format: "%02x", $0)
+    }.joined()
+    guard let url = options.liveURL else { throw PlaybackFailure.invalidValue }
+    await session.setMuted(!options.audible)
+    try await session.setVolume(options.gain)
+    let window = show(session)
+    report["windowID"] = window.windowNumber
+    let buffers = PlaybackBufferConfiguration(
+      pastBufferBytes: 16 * 1024 * 1024,
+      futureBufferBytes: options.dvrScenario == "sealed" ? 0 : 8 * 1024 * 1024)
+    _ = try await session.prepare(.http(HTTPRequest(url: url, kind: .live)), buffering: buffers)
+    guard let owner = await session.dvrSession else { throw DVRFailure.unavailable }
+    try await session.play()
+    let deadline = ContinuousClock.now + .seconds(8)
+    while ContinuousClock.now < deadline {
+      let shown = await session.presentationInformation()
+      if shown.identity != nil && shown.unavailable == nil { break }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    guard await session.presentationInformation().identity != nil else {
+      throw DVRFailure.unavailable
+    }
+    try save("live")
+    try await Task.sleep(for: .seconds(options.beforePauseDelay))
+    let snapshot = try await session.enterDVR(owner)
+    let frozen = await session.presentationInformation()
+    guard frozen.frozen, let frozenIdentity = frozen.identity else { throw DVRFailure.unavailable }
+    report["frozenGeneration"] = frozenIdentity.scope.generation
+    report["frozenPTS"] = frozenIdentity.pts.value
+    report["window"] = String(describing: snapshot.window)
+    report["reason"] = snapshot.reason.rawValue
+    report["peakBytes"] = snapshot.peakBytes
+    try save("frozen")
+    try await Task.sleep(for: .seconds(options.duration))
+    guard let range = snapshot.ranges.first else { throw DVRFailure.unavailable }
+    let savedURL = options.report.deletingPathExtension().appendingPathExtension("ts")
+    let export = try await owner.export(range, to: savedURL)
+    let saved = await export.result()
+    guard saved.end == .completed, saved.completePacketBytes > 0 else {
+      throw DVRFailure.inputFailed
+    }
+    report["savedFile"] = savedURL.lastPathComponent
+    report["savedBytes"] = saved.completePacketBytes
+    report["request"] = position(range.begin)
+    report["resultSource"] = saved.sourceObservation.source.value
+    report["savedBootstrapReason"] = saved.bootstrapReason.rawValue
+    let played = try await session.playDVR(owner, at: range.begin)
+    report["historyRequested"] = position(played.requested)
+    report["historyActual"] = position(played.actual)
+    report["historyEpoch"] = played.presentationEpoch
+    try save("history")
+    try await Task.sleep(for: .seconds(options.duration))
+    if options.dvrScenario == "sealed" {
+      do {
+        _ = try await session.returnToLive(mode: .catchUp(rate: 2))
+        throw DVRFailure.invalidOperation
+      } catch PlaybackFailure.dvr(.rejected(.futureLimit)) {
+        report["sealedCatchUpRejected"] = true
+      }
+    }
+    let returned = try await withThrowingTaskGroup(of: DVRReturnResult.self) { group in
+      group.addTask {
+        try await session.returnToLive(
+          mode: options.dvrScenario == "catch-up" ? .catchUp(rate: 2) : .immediate)
+      }
+      group.addTask {
+        try await Task.sleep(for: .seconds(30))
+        throw DVRFailure.limit
+      }
+      defer { group.cancelAll() }
+      return try await group.next()!
+    }
+    report["returnReason"] = String(describing: returned.reason)
+    if let actual = returned.actual { report["returnActual"] = position(actual) }
+    try save("returned")
+    try await Task.sleep(for: .seconds(options.duration))
+    report["displayedVideoFrames"] = await session.observation().videoFrames
+    report["finalPeakBytes"] = try await owner.snapshot().peakBytes
+    report["maxTotalBytes"] = 128 * 1024 * 1024
+    await session.stop()
+    report["status"] = "completed"
+    try save("stopped")
+    return true
+  } catch {
+    report["status"] = "failed"
+    report["failure"] = String(describing: error)
+    await session.stop()
+    try? save("failed")
+    return false
+  }
+}

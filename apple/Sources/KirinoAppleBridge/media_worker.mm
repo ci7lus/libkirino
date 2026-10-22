@@ -66,6 +66,7 @@ struct DecoderSlot {
   std::chrono::steady_clock::time_point alignment_started{};
   bool needs_random_access = false;
   bool recovering = false, recovery_limited = false;
+  bool needs_positioned_provenance = false;
   int64_t minimum_offset = -1;
   uint64_t membership_offset = 0;
   bool has_start = false;
@@ -1270,6 +1271,8 @@ struct KirinoAppleWorker {
     Media media(raw, kirino_apple_media_release);
     if (!media || media->view.byte_count > media_limit)
       return KIRINO_LIMIT;
+    if (slot.needs_positioned_provenance && !media->clock)
+      return KIRINO_AGAIN;
     if (CMTIME_IS_NUMERIC(seek_target)) {
       auto pending = std::find(seek_pending_tracks.begin(), seek_pending_tracks.end(), slot.id);
       if (pending != seek_pending_tracks.end()) {
@@ -1284,6 +1287,7 @@ struct KirinoAppleWorker {
         }
       }
     }
+    slot.needs_positioned_provenance = false;
     if (slot.kind == KIRINO_MEDIA_AUDIO)
       ++produced_audio_buffers;
     else
@@ -1659,6 +1663,9 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
                            worker->video_result, {}, worker->decoders);
     if (status != KIRINO_OK)
       return status;
+    if (config.start_mode == KIRINO_APPLE_START_POSITIONED_DVR)
+      for (auto &slot : worker->decoders)
+        slot.needs_positioned_provenance = true;
     worker->reset_captions();
     if (config.start_mode != KIRINO_APPLE_START_NORMAL) {
       for (const auto &slot : worker->decoders)
@@ -1957,6 +1964,24 @@ extern "C" KirinoStatus kirino_apple_media_detach_clock_proof(const KirinoAppleM
     *out = p.release();
     return KIRINO_OK;
   });
+}
+
+extern "C" KirinoStatus kirino_owned_clock_proof_source_position(const KirinoOwnedClockProof *p,
+                                                                 KirinoDVRSourcePosition *out) {
+  if (!p || !out)
+    return KIRINO_INVALID_DATA;
+  *out = {};
+  if (!p->clock)
+    return KIRINO_UNSUPPORTED;
+  const auto &root = p->clock->origin ? p->clock->origin : p->clock;
+  if (!root->point.observation.source.value || !root->point.observation.acquisition_epoch ||
+      !root->sid)
+    return KIRINO_UNSUPPORTED;
+  out->raw_observation = root->point.observation;
+  out->ts_service_id = root->sid;
+  out->pes_offset = root->point.physical_offset;
+  out->raw_pts90k = root->raw_pts;
+  return KIRINO_OK;
 }
 
 extern "C" void kirino_owned_clock_proof_release(KirinoOwnedClockProof *p) { delete p; }

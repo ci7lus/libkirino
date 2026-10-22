@@ -29,4 +29,6 @@ KirinoPlayerは`PlaybackSource.file(URL)`と`PlaybackSource.http(HTTPRequest)`�
 
 明示的に作った`LiveInputSession`は1つの受信処理に対応します。受信を共有する単位はURLに関わらずインスタンスです。`PlaybackSession.prepare`と`DVRSession.start`には同じハンドルを渡してください。  
 再生の一時停止や停止で再生側の利用者が離れ、DVRの完了や取り消しで録画側の利用者が離れます。  
-受信を閉じるのは最後の利用者が離れたときです。処理が遅い利用者のキューには上限があり、失敗は利用者ごとに扱います。
+受信を閉じるのは最後の利用者が離れたときです。処理が遅い利用者のキューには上限があり、失敗は利用者ごとに扱います。  
+
+`prepare(_:buffering:resourceLimits:service:)`はHTTPライブ向けにこれらの所有者を作り、自身が所有する`dvrSession`を公開します。停止または入力の差し替えで、内部の所有者を終了します。

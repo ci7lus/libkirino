@@ -83,12 +83,28 @@ typedef struct {
   KirinoDVRClockBinding clock;
 } KirinoDVRReaderResult;
 
+typedef struct {
+  uint64_t reception_id, connection_revision;
+  KirinoObservationID raw_observation;
+  uint16_t ts_service_id;
+  uint64_t pes_offset, raw_pts90k;
+} KirinoDVRSourcePosition;
+
+typedef struct {
+  KirinoDVRReason reason;
+  KirinoDVRPosition position;
+} KirinoDVRPositionResult;
+
+KirinoStatus kirino_dvr_resolve_source_position(KirinoDVR *, const KirinoDVRSourcePosition *,
+                                                KirinoDVRPositionResult *);
+KirinoStatus kirino_dvr_clear(KirinoDVR *, bool preserve_reception);
 KirinoStatus kirino_dvr_enter(KirinoDVR *, const KirinoDVRPosition *, KirinoDVRWindowResult *);
 KirinoStatus kirino_dvr_resume_rolling(KirinoDVR *);
 KirinoStatus kirino_dvr_reader_create(KirinoDVR *, const KirinoDVRPosition *,
                                       KirinoDVRReaderResult *);
 KirinoSource kirino_dvr_reader_source(KirinoDVRReader *); /* Borrowed callbacks. */
 KirinoDVRReason kirino_dvr_reader_reason(const KirinoDVRReader *);
+void kirino_dvr_reader_interrupt(KirinoDVRReader *);
 void kirino_dvr_reader_retain(KirinoDVRReader *);
 void kirino_dvr_reader_release(KirinoDVRReader *);
 

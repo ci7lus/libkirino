@@ -84,6 +84,14 @@ final class HTTPFixtureServer: @unchecked Sendable {
       }
     }
   }
+  func sendLive(_ data: Data) {
+    let peers = lock.withLock { connections }
+    queue.async {
+      for connection in peers {
+        connection.send(content: data, completion: .contentProcessed { _ in })
+      }
+    }
+  }
   func disconnect() {
     lock.withLock {
       for connection in connections { connection.cancel() }

@@ -21,6 +21,13 @@ BytePageRing::BytePageRing(size_t capacity, std::shared_ptr<Budget> budget)
   pages_.resize(slots);
 }
 
+void BytePageRing::start_at(uint64_t offset) {
+  if (started_)
+    throw api::Error{KIRINO_INVALID_DATA};
+  origin_ = begin_ = end_ = offset;
+  started_ = true;
+}
+
 void BytePageRing::append(std::span<const uint8_t> bytes, uint64_t offset) {
   if (bytes.size() > UINT64_MAX - offset || (started_ && offset != end_))
     throw api::Error{KIRINO_INVALID_DATA};

@@ -21,6 +21,15 @@ final class NativeClockProof: @unchecked Sendable {
     }
     handle = p
   }
+  func dvrPosition(scope: DVRReceptionScope, at time: PlaybackTime?) throws
+    -> DVRPresentedSourcePosition
+  {
+    var result = KirinoDVRSourcePosition()
+    try checkDVR(kirino_owned_clock_proof_source_position(handle, &result))
+    result.reception_id = scope.receptionID
+    result.connection_revision = scope.connectionRevision
+    return DVRPresentedSourcePosition(result, presentationTime: time)
+  }
   deinit { kirino_owned_clock_proof_release(handle) }
 }
 struct NativeInformationPublication: @unchecked Sendable {

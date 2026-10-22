@@ -9,6 +9,8 @@
 | 独自入力コールバック | 対応 | 非対応 | C APIで読み取り・取消・必要に応じたシークを提供します。 |
 | CAS・暗号解除 | 非対応 | 非対応 | ライブラリーにCAS処理は含まれません。 |
 
+DVRの固定範囲、容量、ライブ復帰と保存結果は[DVRガイド](guides/dvr.md)、入力の同一性と能力は[Apple入力API](api/apple-input.md)を参照してください。
+
 ## 映像・音声・字幕
 
 | 機能 | 対応状況 | 条件・制約 |
@@ -43,6 +45,7 @@
 - [コアC API](api/core.md)
 - [Apple入力API](api/apple-input.md)
 - [Apple再生API](api/apple-playback.md)
+- [DVR](guides/dvr.md)
 - [TSデータ放送](guides/ts-broadcast-data.md)
 - [Picture in Picture](guides/picture-in-picture.md)
 - [開発・試験・Finder拡張のビルド](development.md)

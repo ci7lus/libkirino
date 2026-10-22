@@ -738,6 +738,8 @@ public actor PlaybackSession {
   private var preparing: CheckedContinuation<PlaybackCatalog, Error>?
   private var seeking: Seeking?
   private var source: PreparedSource?
+  private var dvrFirstPresented:
+    (generation: UInt64, snapshot: PresentationSnapshot, proof: NativeClockProof)?
   private var serviceID: UInt16?
   private var sourceEpochFloor: UInt64 = 0
   private var catalog: PlaybackCatalog? {
@@ -1157,6 +1159,7 @@ public actor PlaybackSession {
     seeking?.completion?.resume(throwing: PlaybackFailure.cancelled)
     seeking = nil
     pending.clear()
+    dvrFirstPresented = nil
     history.clear()
     currentPCMLayout = .unknown
     replay.removeAll()
@@ -1285,6 +1288,117 @@ public actor PlaybackSession {
             generation: token, seekTo: nil)
         }
       }, onCancel: { [weak self] in Task { await self?.cancelOperation(token) } })
+  }
+
+  public func presentedDVRSourcePosition() async throws -> DVRPresentedSourcePosition {
+    let token = generation
+    let (receipt, proof) = await presentedReceipt()
+    guard token == generation, receipt.unavailable == nil, let identity = receipt.identity,
+      let proof, let reception = source?.receptionScope,
+      identity.scope.sourceID == catalog?.sourceID
+    else {
+      throw PlaybackFailure.dvr(.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE)))
+    }
+    do { return try proof.dvrPosition(scope: reception, at: receipt.position) } catch let failure
+      as DVRFailure
+    { throw PlaybackFailure.dvr(failure) }
+  }
+  public func enterDVR(_ dvr: DVRSession) async throws -> DVRSnapshot {
+    recordUserOperation()
+    let operation = userOperationRevision
+    do {
+      // Admit provenance before interrupting playback, then anchor its frozen receipt.
+      _ = try await dvr.resolvePresentedPosition(presentedDVRSourcePosition())
+      guard operation == userOperationRevision, !Task.isCancelled else {
+        throw PlaybackFailure.cancelled
+      }
+      await pauseLive()
+      guard operation == userOperationRevision, !Task.isCancelled else {
+        throw PlaybackFailure.cancelled
+      }
+      commandIntent = .paused
+      let frozen = try await presentedDVRSourcePosition()
+      let position = try await dvr.resolvePresentedPosition(frozen)
+      guard operation == userOperationRevision, !Task.isCancelled else {
+        throw PlaybackFailure.cancelled
+      }
+      let snapshot = try await dvr.enter(at: position)
+      let payload = try await dvr.playbackSource(at: position)
+      guard operation == userOperationRevision, !Task.isCancelled else {
+        throw PlaybackFailure.cancelled
+      }
+      source = PreparedSource(dvr: payload)
+      return snapshot
+    } catch let failure as DVRFailure { throw PlaybackFailure.dvr(failure) }
+  }
+  public func playDVR(_ dvr: DVRSession, at position: DVRPosition) async throws -> DVRSeekResult {
+    recordUserOperation()
+    let operation = userOperationRevision
+    let payload: DVRPlaybackSource
+    do { payload = try await dvr.playbackSource(at: position) } catch let failure as DVRFailure {
+      throw PlaybackFailure.dvr(failure)
+    }
+    guard operation == userOperationRevision, !Task.isCancelled else {
+      throw PlaybackFailure.cancelled
+    }
+    if source?.isLive == true { await pauseLive() }
+    guard operation == userOperationRevision, !Task.isCancelled else {
+      throw PlaybackFailure.cancelled
+    }
+    source = PreparedSource(dvr: payload)
+    serviceID = payload.clock.native.ts_service_id
+    commandIntent = .playing
+    try await reconnectLive(purpose: .dvrPlayback)
+    let token = generation
+    let presentationEpoch = epoch
+    let deadline = ContinuousClock.now + .milliseconds(Int(limits.maxPrepareMilliseconds))
+    while ContinuousClock.now < deadline {
+      guard token == generation, presentationEpoch == epoch, !Task.isCancelled else {
+        throw PlaybackFailure.cancelled
+      }
+      await captureFirstDVRPresentation()
+      if let first = dvrFirstPresented, first.generation == token {
+        do {
+          let proof = try first.proof.dvrPosition(
+            scope: payload.reception, at: first.snapshot.position)
+          let actual = try await dvr.resolvePresentedPosition(proof)
+          guard token == generation, presentationEpoch == epoch else {
+            throw PlaybackFailure.cancelled
+          }
+          return DVRSeekResult(
+            requested: position, accessPoint: payload.accessPoint,
+            actual: actual, presentationEpoch: presentationEpoch)
+        } catch let failure as DVRFailure { throw PlaybackFailure.dvr(failure) }
+      }
+      if let terminalFailure { throw terminalFailure }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    throw PlaybackFailure.dvr(.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE)))
+  }
+  public func seekDVR(to position: DVRPosition) async throws -> DVRSeekResult {
+    guard let payload = source?.currentDVR else { throw PlaybackFailure.invalidState }
+    return try await playDVR(payload.owner, at: position)
+  }
+  public func returnToLive() async throws {
+    guard source?.currentDVR != nil else { throw PlaybackFailure.invalidState }
+    recordUserOperation()
+    let operation = userOperationRevision
+    await pauseLive()
+    guard operation == userOperationRevision else { throw PlaybackFailure.cancelled }
+    commandIntent = .playing
+    try await reconnectLive()
+  }
+  private func captureFirstDVRPresentation() async {
+    guard source?.isDVR == true, dvrFirstPresented == nil else { return }
+    let token = generation
+    let presentationEpoch = epoch
+    let (receipt, proof) = await presentedReceipt()
+    guard token == generation, presentationEpoch == epoch, dvrFirstPresented == nil,
+      !receipt.frozen, receipt.unavailable == nil, let proof, let identity = receipt.identity,
+      identity.scope.generation == token, identity.scope.epoch == presentationEpoch,
+      identity.scope.sourceID == catalog?.sourceID
+    else { return }
+    dvrFirstPresented = (token, receipt, proof)
   }
 
   public func seek(to requested: PlaybackTime) async throws -> SeekResult {
@@ -1563,7 +1677,7 @@ public actor PlaybackSession {
     setState(.paused)
   }
 
-  private func reconnectLive() async throws {
+  private func reconnectLive(purpose: OpenPurpose = .liveReconnect) async throws {
     guard let source, source.isLive, commandIntent == .playing else {
       throw PlaybackFailure.cancelled
     }
@@ -1591,7 +1705,7 @@ public actor PlaybackSession {
           (completion: CheckedContinuation<PlaybackCatalog, Error>) in
           preparing = completion
           launch(
-            source: source, purpose: .liveReconnect, serviceID: serviceID,
+            source: source, purpose: purpose, serviceID: serviceID,
             generation: token, seekTo: nil)
         }
       }, onCancel: { [weak self] in Task { await self?.cancelReconnect(token) } })
@@ -2437,6 +2551,7 @@ public actor PlaybackSession {
         videoSupply.submit(until: end)
       }
       await applyRate()
+      await captureFirstDVRPresentation()
       wake.signal()
     case .backpressure: return .backpressure
     case .failed, .stale:

@@ -143,6 +143,47 @@ KirinoStatus kirino_dvr_reserve_bytes(KirinoDVR *d, size_t size, KirinoDVRBytes 
   });
 }
 
+KirinoStatus kirino_dvr_clear(KirinoDVR *d, bool preserve_reception) {
+  if (!d)
+    return KIRINO_INVALID_DATA;
+  std::lock_guard lock(d->mutex);
+  return d->clear(preserve_reception);
+}
+
+KirinoStatus kirino_dvr_resolve_source_position(KirinoDVR *d, const KirinoDVRSourcePosition *proof,
+                                                KirinoDVRPositionResult *out) {
+  if (!d || !proof || !out)
+    return KIRINO_INVALID_DATA;
+  *out = {KIRINO_DVR_POSITION_UNAVAILABLE, {}};
+  std::lock_guard lock(d->mutex);
+  if (!d->index) {
+    out->reason = KIRINO_DVR_DISABLED;
+    return KIRINO_OK;
+  }
+  const auto source = proof->raw_observation.source.value;
+  const bool normalized = source == kirino_source_identity_id(d->identity).value;
+  if (!source || !proof->reception_id || !proof->connection_revision ||
+      (!normalized && source != d->raw_source.value) || !proof->raw_observation.acquisition_epoch ||
+      proof->reception_id != d->reception_id ||
+      proof->connection_revision != d->connection_revision) {
+    out->reason = KIRINO_DVR_STALE_IDENTITY;
+    return KIRINO_OK;
+  }
+  auto offset = normalized ? std::optional<uint64_t>(proof->pes_offset)
+                           : d->index->resolve_raw(proof->pes_offset);
+  if (!offset)
+    return KIRINO_OK;
+  for (const auto &p : d->index->points())
+    if (p.pes_offset == *offset && p.raw_pts == proof->raw_pts90k &&
+        p.ts_service_id == proof->ts_service_id && p.bootstrap_begin >= d->read_begin() &&
+        p.end_offset <= d->read_end()) {
+      out->reason = KIRINO_DVR_AVAILABLE;
+      out->position = p.position;
+      break;
+    }
+  return KIRINO_OK;
+}
+
 KirinoStatus kirino_dvr_enter(KirinoDVR *d, const KirinoDVRPosition *pos,
                               KirinoDVRWindowResult *out) {
   if (!d || !pos || !out)
@@ -164,6 +205,12 @@ KirinoStatus kirino_dvr_enter(KirinoDVR *d, const KirinoDVRPosition *pos,
   auto past = d->limits.max_past_bytes / 188 * 188;
   if (anchor > UINT64_MAX - future)
     return KIRINO_INVALID_DATA;
+  const auto lower = std::max(d->store->begin(), anchor > past ? anchor - past : 0);
+  const auto upper = std::min(d->store->end(), anchor + future);
+  if (!d->index->access_point(*pos, lower, upper)) {
+    out->reason = KIRINO_DVR_INSUFFICIENT_BOOTSTRAP;
+    return KIRINO_OK;
+  }
   d->window = {KIRINO_DVR_AVAILABLE,
                KIRINO_DVR_ACTIVE,
                *pos,

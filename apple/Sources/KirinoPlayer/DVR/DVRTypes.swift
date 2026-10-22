@@ -4,6 +4,7 @@ import KirinoAppleBridge
 
 public enum DVRFailure: Error, Sendable, Equatable {
   case invalidConfiguration, invalidOperation, limit, unavailable, cancelled, inputFailed
+  case rejected(DVRReason)
 }
 public struct PlaybackBufferConfiguration: Sendable, Equatable {
   public let pastBufferBytes, futureBufferBytes: Int

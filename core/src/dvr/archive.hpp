@@ -46,6 +46,7 @@ struct KirinoDVR : kirino::transport::PacketSink {
   void gap(uint64_t) override;
   uint64_t read_begin() const;
   uint64_t read_end() const;
+  KirinoStatus clear(bool preserve_reception);
   void seal_future();
   void seal_history(KirinoDVRReason, uint64_t end);
 };

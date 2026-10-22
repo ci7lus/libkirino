@@ -34,6 +34,7 @@ class BytePageRing {
 
 public:
   BytePageRing(size_t capacity, std::shared_ptr<Budget>);
+  void start_at(uint64_t offset);
   void append(std::span<const uint8_t>, uint64_t absolute_offset);
   size_t copy(uint64_t absolute_offset, std::span<uint8_t>) const;
   std::shared_ptr<const Page> page_at(uint64_t absolute_offset) const;

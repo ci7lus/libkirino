@@ -42,9 +42,17 @@ KirinoReadResult KirinoDVRReader::read(uint8_t *bytes, size_t maximum) {
     return {KIRINO_INVALID_DATA, 0, cursor};
   std::unique_lock lock(owner->mutex);
   for (;;) {
+    if (clock.dvr_id != owner->id) {
+      reason = KIRINO_DVR_STALE_IDENTITY;
+      return {KIRINO_SOURCE_CHANGED, 0, cursor};
+    }
     if (cancelled || (owner->finished && owner->reason == KIRINO_DVR_CANCELLED)) {
       reason = KIRINO_DVR_CANCELLED;
       return {KIRINO_CANCELLED, 0, cursor};
+    }
+    if (interrupted) {
+      interrupted = false;
+      return {KIRINO_AGAIN, 0, cursor};
     }
     if (cursor < owner->read_begin()) {
       reason = KIRINO_DVR_POSITION_EVICTED;
@@ -83,6 +91,8 @@ KirinoReadResult KirinoDVRReader::read(uint8_t *bytes, size_t maximum) {
 
 KirinoSeekResult KirinoDVRReader::seek(int64_t offset, KirinoSeekWhence whence) {
   std::lock_guard lock(owner->mutex);
+  if (clock.dvr_id != owner->id)
+    return {KIRINO_SOURCE_CHANGED, -1};
   if (cancelled)
     return {KIRINO_CANCELLED, -1};
   auto end =
@@ -196,6 +206,14 @@ KirinoDVRReason kirino_dvr_reader_reason(const KirinoDVRReader *r) {
     return KIRINO_DVR_POSITION_UNAVAILABLE;
   std::lock_guard lock(r->owner->mutex);
   return r->reason;
+}
+
+void kirino_dvr_reader_interrupt(KirinoDVRReader *r) {
+  if (!r)
+    return;
+  std::lock_guard lock(r->owner->mutex);
+  r->interrupted = true;
+  r->owner->changed.notify_all();
 }
 
 void kirino_dvr_reader_retain(KirinoDVRReader *r) {

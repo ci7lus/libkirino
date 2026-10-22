@@ -152,3 +152,37 @@ void KirinoDVR::seal_history(KirinoDVRReason why, uint64_t end) {
   reason = why;
   changed.notify_all();
 }
+
+KirinoStatus KirinoDVR::clear(bool preserve_reception) {
+  if (!store)
+    return KIRINO_UNSUPPORTED;
+  return kirino::api::boundary([&] {
+    uint64_t next = 0;
+    if (!kirino::api::allocate_monotonic(next_dvr_id, next))
+      return KIRINO_LIMIT;
+    auto ring = std::make_unique<kirino::dvr::BytePageRing>(store->capacity_bytes(), budget);
+    ring->start_at(received_end);
+    auto next_index = std::make_unique<kirino::dvr::TransportIndex>(identity, next, limits, budget);
+    KirinoObservationID observation = normalization_observation;
+    if (!preserve_reception) {
+      auto status = kirino::next_acquisition(*identity, observation);
+      if (status != KIRINO_OK)
+        return status;
+    }
+    id = next;
+    store = std::move(ring);
+    index = std::move(next_index);
+    window = {};
+    normalization_observation = observation;
+    reason = KIRINO_DVR_PENDING;
+    if (!preserve_reception) {
+      framer->clear();
+      fed = false;
+      raw_source = {};
+      reception_id = connection_revision = 0;
+      finished = false;
+    }
+    changed.notify_all();
+    return KIRINO_OK;
+  });
+}

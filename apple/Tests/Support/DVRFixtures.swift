@@ -10,6 +10,7 @@ actor DVRHeaderGate {
     if !released { await withCheckedContinuation { pending = $0 } }
     return ["X-Open": String(calls)]
   }
+  func blockNext() { released = false }
   func release() {
     released = true
     pending?.resume()

@@ -70,7 +70,9 @@ public struct InputCapabilitySnapshot: Sendable, Equatable {
 
 }
 
-enum OpenPurpose: Sendable { case prepare, recordingSeek, liveReconnect, durationProbe }
+enum OpenPurpose: Sendable {
+  case prepare, recordingSeek, liveReconnect, durationProbe, dvrPlayback
+}
 final class SourceIdentity: @unchecked Sendable {
   let handle: OpaquePointer
   let id: PlaybackSourceID
@@ -123,6 +125,8 @@ final class PreparedSource: @unchecked Sendable {
   let source: PlaybackSource
   private let capacity: Int
   private let sharedLive: LiveInputSession?
+  private let dvr: DVRPlaybackSource?
+  private var dvrActive = false
   private let serviceID: UInt16?
   private let lock = NSLock()
   private var identity: SourceIdentity
@@ -133,6 +137,7 @@ final class PreparedSource: @unchecked Sendable {
   private var baseline: InputWitness?
   init(_ source: PlaybackSource, serviceID: UInt16? = nil, capacity: Int = 65536) throws {
     sharedLive = nil
+    dvr = nil
     self.source = source
     self.capacity = capacity
     self.serviceID = serviceID
@@ -140,10 +145,29 @@ final class PreparedSource: @unchecked Sendable {
   }
   init(sharedLive: LiveInputSession, serviceID: UInt16? = nil) throws {
     source = .http(sharedLive.request)
+    dvr = nil
     self.sharedLive = sharedLive
     capacity = 0
     self.serviceID = serviceID
     identity = try SourceIdentity()
+  }
+  init(dvr: DVRPlaybackSource) {
+    self.dvr = dvr
+    dvrActive = true
+    sharedLive = dvr.input
+    source = .http(dvr.input.request)
+    capacity = 0
+    serviceID = dvr.clock.native.ts_service_id
+    identity = dvr.scope.identity
+  }
+  var isDVR: Bool { lock.withLock { dvrActive } }
+  var currentDVR: DVRPlaybackSource? { lock.withLock { dvrActive ? dvr : nil } }
+  var receptionScope: DVRReceptionScope? {
+    lock.withLock {
+      if dvrActive { return dvr?.reception }
+      return sharedLive != nil && connection > 0
+        ? DVRReceptionScope(receptionID: connection, connectionRevision: connection) : nil
+    }
   }
   var isLive: Bool {
     if case .http(let request) = source { return request.kind == .live }
@@ -152,6 +176,18 @@ final class PreparedSource: @unchecked Sendable {
   var sourceID: PlaybackSourceID { lock.withLock { identity.id } }
   func open(purpose: OpenPurpose) async throws -> OpenedInput {
     guard !Task.isCancelled else { throw InputFailure.cancelled }
+    if let playback = currentDVR {
+      if purpose == .liveReconnect {
+        try await playback.owner.prepareLiveReturn()
+        guard !Task.isCancelled else { throw InputFailure.cancelled }
+        lock.withLock { dvrActive = false }
+      } else {
+        guard purpose == .dvrPlayback else { throw InputFailure.unsupported }
+        let opened = try playback.open()
+        lock.withLock { connection = opened.connection }
+        return opened
+      }
+    }
     if let sharedLive {
       let lease = try await sharedLive.attach(.livePlayback)
       do {
@@ -238,6 +274,12 @@ final class PreparedSource: @unchecked Sendable {
   {
     lock.withLock {
       let primary = opened.isPrimary && opened.connection == connection
+      if dvrActive {
+        return InputCapabilitySnapshot(
+          sourceID: opened.sourceID, revision: 1, finite: false,
+          reopenable: true, byteLength: nil, byteSeek: .unavailable, timeSeek: .unavailable,
+          knownTimeRange: nil, identityEvidence: opened.identityEvidence, evidence: .unobserved)
+      }
       let raw = opened.driver.capabilities
       if primary, let time, time.source.value == opened.sourceID.value,
         latestTime?.revision != time.revision || latestTime?.sourceID != opened.sourceID

@@ -192,6 +192,9 @@ KirinoStatus kirino_owned_clock_proof_broadcast(const KirinoOwnedClockProof *,
                                                 KirinoTrackID, uint64_t native_epoch,
                                                 uint64_t presentation_epoch, KirinoTime,
                                                 KirinoBroadcastPresentedClock *);
+/* Exact original PES provenance; reception/revision are filled by the owner. */
+KirinoStatus kirino_owned_clock_proof_source_position(const KirinoOwnedClockProof *,
+                                                      KirinoDVRSourcePosition *);
 void kirino_owned_clock_proof_release(KirinoOwnedClockProof *);
 KirinoStatus kirino_owned_clock_proof_project(const KirinoOwnedClockProof *,
                                               const KirinoSISnapshot *,

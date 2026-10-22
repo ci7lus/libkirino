@@ -32,6 +32,9 @@ extension PlaybackFailure {
     case .limit: code = KIRINO_LIMIT
     case .invalidState, .invalidValue: code = KIRINO_INVALID_DATA
     case .sourceChanged: code = KIRINO_SOURCE_CHANGED
+    case .dvr(let value):
+      code =
+        value == .limit ? KIRINO_LIMIT : value == .cancelled ? KIRINO_CANCELLED : KIRINO_UNSUPPORTED
     case .failed(let value):
       return PlaybackDiagnostic(code: value, recoverable: false, limitReached: false)
     }
@@ -152,14 +155,18 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           case .failure(let error):
             guard !isCancelled else { return }
             let failure: PlaybackFailure
-            switch error as? InputFailure {
-            case .cancelled: failure = .cancelled
-            case .sourceChanged: failure = .sourceChanged
-            case .unsupported: failure = .unsupported
-            default:
-              failure =
-                error is CancellationError
-                ? .cancelled : .failed(code: Int32(KIRINO_IO_ERROR.rawValue))
+            if let dvr = error as? DVRFailure {
+              failure = .dvr(dvr)
+            } else {
+              switch error as? InputFailure {
+              case .cancelled: failure = .cancelled
+              case .sourceChanged: failure = .sourceChanged
+              case .unsupported: failure = .unsupported
+              default:
+                failure =
+                  error is CancellationError
+                  ? .cancelled : .failed(code: Int32(KIRINO_IO_ERROR.rawValue))
+              }
             }
             _ = events.send(.failed(failure, generation: generation))
           }
@@ -194,6 +201,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   deinit { cancel() }
 
   private func prepareTimingInput(_ prepared: PreparedSource, primary: OpenedInput) async throws {
+    guard !prepared.isDVR else { return }
     let raw = primary.driver.capabilities
     guard raw.finite, raw.seekable, raw.length != nil,
       primary.identityEvidence.confidence == .verified, !isCancelled
@@ -351,7 +359,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
               capabilities: capabilities))
           _ = events.send(
             .failed(
-              failure(openStatus, requestedService: seekTo == nil ? serviceID : nil),
+              failure(
+                openStatus, requestedService: seekTo == nil ? serviceID : nil,
+                dvr: prepared.currentDVR),
               generation: generation))
         }
         return
@@ -684,7 +694,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             kirino_apple_worker_suspend_read_deadline(worker, false)
             continue
           } else if !isCancelled {
-            _ = events.send(.failed(failure(status), generation: generation))
+            _ = events.send(
+              .failed(failure(status, dvr: prepared.currentDVR), generation: generation))
           }
           return
         }
@@ -697,8 +708,17 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     }
   }
 
-  private func failure(_ status: KirinoStatus, requestedService: UInt16? = nil) -> PlaybackFailure {
-    switch status {
+  private func failure(
+    _ status: KirinoStatus, requestedService: UInt16? = nil,
+    dvr: DVRPlaybackSource? = nil
+  ) -> PlaybackFailure {
+    if let dvr {
+      let reason = kirino_dvr_reader_reason(dvr.reader.handle)
+      if reason != KIRINO_DVR_AVAILABLE { return .dvr(.rejected(DVRReason(reason))) }
+      return .dvr(
+        status == KIRINO_LIMIT ? .limit : status == KIRINO_CANCELLED ? .cancelled : .inputFailed)
+    }
+    return switch status {
     case KIRINO_CANCELLED: .cancelled
     case KIRINO_SOURCE_CHANGED: .sourceChanged
     case KIRINO_UNSUPPORTED: requestedService == nil ? .unsupported : .unavailableService

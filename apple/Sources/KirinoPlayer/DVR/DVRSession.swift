@@ -8,7 +8,9 @@ public actor DVRSession {
   private var input: LiveInputSession?
   private var receiver: DVRReceiver?
   private var pendingCapture: Task<LiveInputLease, Error>?
+  private var pendingCaptureID: UUID?
   private var captureActive = false
+  private var reception: DVRReceptionScope?
   private var lifecycle = DVRLifecycle.idle
   private var jobs: [UUID: TSWriteJob] = [:]
   public init(configuration: DVRConfiguration) throws {
@@ -48,8 +50,29 @@ public actor DVRSession {
     }
   }
   private func acquireCapture(_ input: LiveInputSession) async throws -> LiveInputLease {
-    if pendingCapture == nil { pendingCapture = Task { try await input.attach(.captureFeed) } }
-    return try await pendingCapture!.value
+    if pendingCapture == nil {
+      pendingCaptureID = UUID()
+      pendingCapture = Task { try await input.attach(.captureFeed) }
+    }
+    let id = pendingCaptureID
+    let task = pendingCapture!
+    do {
+      return try await withTaskCancellationHandler {
+        try await task.value
+      } onCancel: {
+        Task { await self.cancelStartingCapture(id) }
+      }
+    } catch {
+      if pendingCaptureID == id {
+        pendingCapture = nil
+        pendingCaptureID = nil
+      }
+      throw error
+    }
+  }
+  private func cancelStartingCapture(_ id: UUID?) {
+    guard pendingCaptureID == id, case .starting = lifecycle else { return }
+    pendingCapture?.cancel()
   }
   private func stopPendingCapture() async {
     let pending = pendingCapture
@@ -68,6 +91,8 @@ public actor DVRSession {
   }
   private func launch(_ scope: NativeDVRScope, lease: LiveInputLease) {
     captureActive = true
+    reception = DVRReceptionScope(
+      receptionID: lease.receptionID, connectionRevision: lease.connectionRevision)
     receiver = DVRReceiver(
       scope: scope, lease: lease,
       sealed: { [weak self] in await self?.historySealed() ?? false },
@@ -234,4 +259,86 @@ public actor DVRSession {
       if configuration.buffers.pastBufferBytes == 0 { native = nil }
     }
   }
+  func playbackSource(at position: DVRPosition) throws -> DVRPlaybackSource {
+    guard let native, let input, let reception else { throw DVRFailure.unavailable }
+    var request = position.native
+    var result = KirinoDVRReaderResult()
+    try checkDVR(kirino_dvr_reader_create(native.handle, &request, &result))
+    guard let reader = result.reader else { throw DVRFailure.rejected(DVRReason(result.reason)) }
+    return DVRPlaybackSource(
+      owner: self, input: input, scope: native,
+      reader: NativeDVRReader(handle: reader, scope: native), requested: position,
+      accessPoint: DVRPosition(result.access_point), clock: DVRClockBinding(result.clock),
+      reception: reception)
+  }
+  public func resolvePresentedPosition(_ proof: DVRPresentedSourcePosition) throws -> DVRPosition {
+    guard let native else { throw DVRFailure.unavailable }
+    var request = proof.native
+    var result = KirinoDVRPositionResult()
+    try checkDVR(kirino_dvr_resolve_source_position(native.handle, &request, &result))
+    guard result.reason == KIRINO_DVR_AVAILABLE else {
+      throw DVRFailure.rejected(DVRReason(result.reason))
+    }
+    return DVRPosition(result.position)
+  }
+  func enter(at position: DVRPosition) async throws -> DVRSnapshot {
+    guard let native else { throw DVRFailure.unavailable }
+    var request = position.native
+    var result = KirinoDVRWindowResult()
+    try checkDVR(kirino_dvr_enter(native.handle, &request, &result))
+    guard result.reason == KIRINO_DVR_AVAILABLE || result.reason == KIRINO_DVR_FUTURE_LIMIT else {
+      throw DVRFailure.rejected(DVRReason(result.reason))
+    }
+    if result.state == KIRINO_DVR_SEALED && !jobs.values.contains(where: { $0.recording }) {
+      captureActive = false
+      receiver?.cancel()
+      await receiver?.join()
+      receiver = nil
+    }
+    return try snapshot()
+  }
+  func prepareLiveReturn() async throws {
+    guard let native, let input else { throw DVRFailure.unavailable }
+    if case .starting = lifecycle { throw DVRFailure.invalidOperation }
+    if case .cancelling = lifecycle { throw DVRFailure.cancelled }
+    if case .cancelled = lifecycle { throw DVRFailure.cancelled }
+    var window = KirinoDVRWindowResult()
+    try checkDVR(kirino_dvr_window(native.handle, &window))
+    if window.state != KIRINO_DVR_SEALED && captureActive {
+      try checkDVR(kirino_dvr_resume_rolling(native.handle))
+      return
+    }
+    lifecycle = .starting
+    do {
+      let preserve = captureActive && jobs.values.contains(where: { $0.recording })
+      if !preserve {
+        receiver?.cancel()
+        await receiver?.join()
+        guard case .starting = lifecycle else { throw DVRFailure.cancelled }
+        receiver = nil
+        captureActive = false
+      }
+      try checkDVR(kirino_dvr_clear(native.handle, preserve))
+      if !captureActive {
+        let lease = try await acquireCapture(input)
+        pendingCapture = nil
+        guard case .starting = lifecycle, !Task.isCancelled else {
+          await input.detach(lease)
+          throw DVRFailure.cancelled
+        }
+        do {
+          try bind(native, lease: lease)
+          launch(native, lease: lease)
+        } catch {
+          await input.detach(lease)
+          throw error
+        }
+      }
+      lifecycle = .receiving
+    } catch {
+      if case .starting = lifecycle { lifecycle = .failed }
+      throw error
+    }
+  }
+
 }

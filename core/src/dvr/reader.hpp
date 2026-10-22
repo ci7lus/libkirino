@@ -9,7 +9,7 @@ struct KirinoDVRReader {
   KirinoDVRClockBinding clock;
   uint64_t cursor;
   KirinoDVRReason reason = KIRINO_DVR_AVAILABLE;
-  bool cancelled = false;
+  bool cancelled = false, interrupted = false;
   std::shared_ptr<kirino::dvr::Lease> parent_lease, reader_lease;
   KirinoDVRReader(KirinoDVR *, KirinoDVRPosition, KirinoDVRClockBinding);
   ~KirinoDVRReader();

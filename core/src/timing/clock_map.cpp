@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "clock_map.hpp"
 #include "catalog/catalog_internal.hpp"
+#include "dvr_clock.hpp"
 #include "input/input_internal.hpp"
 #include <algorithm>
 #include <cstring>
@@ -117,6 +118,24 @@ void ClockJournal::ensure_interval() {
   changed();
 }
 
+bool ClockJournal::seed_dvr(const KirinoDVRClockBinding &binding) {
+  if (analysis.input_bytes ||
+      !kirino::time::valid_dvr_clock(binding, kirino_source_identity_id(analysis.identity),
+                                     analysis.config.service_id))
+    return false;
+  dvr_seed = binding;
+  selected_sid = binding.ts_service_id;
+  seed_pcr_time();
+  return true;
+}
+
+void ClockJournal::seed_pcr_time() {
+  if (!dvr_seed)
+    return;
+  kirino::time::TimestampOutput out;
+  (void)pcr_time.normalize({dvr_seed->expanded_pcr90k, {}, {}, false}, out);
+}
+
 void ClockJournal::discontinuity() {
   if (pf_generation == UINT64_MAX)
     throw Limit{};
@@ -131,6 +150,7 @@ void ClockJournal::discontinuity() {
   pes.clear();
   last_pcr_raw.reset();
   pcr_time.reset();
+  seed_pcr_time();
   recent_count = recent_head = 0;
   if (!intervals.empty() && !intervals.back().state.has_pcr) {
     ensure_interval();
@@ -175,6 +195,7 @@ void ClockJournal::pressure() {
   pes.clear();
   last_pcr_raw.reset();
   pcr_time.reset();
+  seed_pcr_time();
   recent_count = recent_head = 0;
   available = false;
   limited = true;
@@ -209,6 +230,9 @@ void ClockJournal::reset(uint64_t offset) {
   has_break = limited = available = false;
   last_pcr_raw.reset();
   pcr_time.reset();
+  if (dvr_seed && offset > dvr_seed->bootstrap_begin)
+    dvr_seed.reset();
+  seed_pcr_time();
   recent_count = recent_head = 0;
   changed();
 }

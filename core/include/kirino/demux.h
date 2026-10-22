@@ -4,6 +4,7 @@
 #include "kirino/analysis.h"
 #include "kirino/broadcast.h"
 #include "kirino/catalog.h"
+#include "kirino/dvr.h"
 #include "kirino/source.h"
 #include "kirino/timing.h"
 #ifdef __cplusplus
@@ -36,6 +37,9 @@ typedef struct {
      It must belong to the same source identity as input. Its optional SI
      budgets and finish state do not limit playback program acquisition. */
   KirinoInspectionMode inspection;
+  /* Obtained from an admitted positioned reader of this source/service.
+   * Copied during open. The caller supplies the admitted timeline scope. */
+  const KirinoDVRClockBinding *dvr_clock;
 } KirinoDemuxConfig;
 
 /* Single worker per handle; only cancel may run concurrently. Open retains the

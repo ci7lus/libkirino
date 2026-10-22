@@ -27,7 +27,10 @@ struct AccessPoint {
   uint64_t pes_offset, end_offset, bootstrap_begin;
   uint64_t raw_pts, pcr_offset, raw_pcr;
   int64_t expanded_pcr;
-  bool random_access;
+  bool random_access, video, requires_video;
+
+  bool playback_accessible() const { return random_access && (!requires_video || video); }
+
   std::shared_ptr<Lease> lease;
 };
 

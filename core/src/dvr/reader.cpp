@@ -160,7 +160,8 @@ KirinoStatus kirino_dvr_reader_create(KirinoDVR *d, const KirinoDVRPosition *p,
                                      rap->pcr_offset,
                                      rap->raw_pcr,
                                      rap->expanded_pcr,
-                                     p->pts90k};
+                                     p->pts90k,
+                                     rap->ts_service_id};
   auto status = kirino::api::boundary([&] {
     out->reader = new KirinoDVRReader(d, *p, clock);
     out->access_point = rap->position;

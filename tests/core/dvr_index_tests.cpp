@@ -327,6 +327,27 @@ void test_retained_snapshot_quota_recovers_after_release() {
   kirino_dvr_release(d);
 }
 
+void test_audio_rap_cannot_replace_video_bootstrap() {
+  auto d = make_dvr();
+  Stream s;
+  s.add(0, si_test::pat());
+  s.add(0x100, si_test::section(2, 100, 0, 0, 0,
+                                {0xe1, 1, 0xf0, 0, 2, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0}));
+  s.pcr(90000);
+  auto video = s.pes(90000, mpeg2());
+  s.pcr(180000);
+  s.pes(180000, pce_adts(), 0x102);
+  size_t fed = 0;
+  feed(d, s, fed);
+  CHECK_GT(d->index->points().size(), 1u);
+  auto requested = d->index->points().back().position;
+  auto point = d->index->access_point(requested, d->read_begin(), d->read_end());
+  CHECK(point);
+  CHECK_EQ(point->pes_offset, video);
+  CHECK_EQ(point->pid, 0x101);
+  kirino_dvr_release(d);
+}
+
 int main() {
   try {
     test_repeated_complete_tables_replace_evicted_bootstrap_occurrence();
@@ -344,7 +365,8 @@ int main() {
     test_disabled_dvr_builds_no_history_index();
     test_split_pmt_occurrence_includes_all_original_packets();
     test_retained_snapshot_quota_recovers_after_release();
-    std::cout << "dvr_index: 15 passed\n";
+    test_audio_rap_cannot_replace_video_bootstrap();
+    std::cout << "dvr_index: 16 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

@@ -224,6 +224,10 @@ void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint
        *program.pcr,
        program.expanded_pcr,
        proof.random_access,
+       track.type == 2 || track.type == 0x1b,
+       std::any_of(
+           program.tracks.begin(), program.tracks.end(),
+           [](const auto &entry) { return entry.second->type == 2 || entry.second->type == 0x1b; }),
        std::move(charge)});
   for (const auto &[sid, p] : programs_)
     if (&p == &program)
@@ -327,10 +331,10 @@ std::vector<KirinoDVRRange> TransportIndex::ranges(uint64_t begin, uint64_t end_
       continue;
     ++end.pts90k;
     if (found == result.end()) {
-      if (point.random_access)
+      if (point.playback_accessible())
         result.push_back({point.position, end});
     } else {
-      if (point.position.pts90k < found->begin.pts90k)
+      if (point.playback_accessible() && point.position.pts90k < found->begin.pts90k)
         found->begin = point.position;
       if (end.pts90k > found->end.pts90k)
         found->end = end;
@@ -354,7 +358,7 @@ const AccessPoint *TransportIndex::access_point(const KirinoDVRPosition &pos, ui
                                                 uint64_t end) const {
   const AccessPoint *best = nullptr;
   for (const auto &p : points_)
-    if (p.random_access && p.position.service.value == pos.service.value &&
+    if (p.playback_accessible() && p.position.service.value == pos.service.value &&
         p.position.timeline_epoch == pos.timeline_epoch && p.position.pts90k <= pos.pts90k &&
         p.bootstrap_begin >= begin && p.end_offset <= end &&
         (!best || p.position.pts90k > best->position.pts90k))

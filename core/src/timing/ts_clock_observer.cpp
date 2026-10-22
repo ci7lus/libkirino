@@ -418,6 +418,10 @@ void ClockJournal::observe(std::span<const uint8_t> packet, uint64_t offset, uin
     if (first && origin && pcr) {
       origin_pcr.emplace();
       origin_pcr->pid = pid;
+      if (dvr_seed) {
+        kirino::time::TimestampOutput out;
+        (void)origin_pcr->time.normalize({dvr_seed->expanded_pcr90k, {}, {}, false}, out);
+      }
     }
     if (!origin_pcr || origin_pcr->pid != pid)
       return;

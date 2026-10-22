@@ -67,6 +67,10 @@ struct Operation {
 
 KirinoDemux::KirinoDemux(const KirinoSource &source, const KirinoDemuxConfig *requested)
     : io(source), config(requested ? *requested : KirinoDemuxConfig{}) {
+  if (config.dvr_clock) {
+    dvr_binding = *config.dvr_clock;
+    config.dvr_clock = nullptr;
+  }
   decode_times.fill(AV_NOPTS_VALUE);
   KirinoAnalysisConfig catalog_limits{};
   catalog_limits.max_parsed_bytes = catalog_limits.max_snapshot_bytes = 16 * 1024 * 1024;
@@ -148,6 +152,14 @@ KirinoStatus KirinoDemux::initialize() {
     return probed == KIRINO_END && info.observed_bytes ? KIRINO_UNSUPPORTED : probed;
   if (kirino_demux_input_support(&info) != KIRINO_DEMUX_INPUT_SUPPORTED)
     return KIRINO_UNSUPPORTED;
+  if (dvr_binding) {
+    if (info.inner != KIRINO_INNER_TS ||
+        !kirino::time::valid_dvr_clock(*dvr_binding, info.source, config.service_id) ||
+        info.observed_begin != dvr_binding->bootstrap_begin)
+      return KIRINO_INVALID_DATA;
+    config.service_id = dvr_binding->ts_service_id;
+    dvr_time.emplace(*dvr_binding);
+  }
   if (config.observer) {
     KirinoAcquisitionSummary summary{};
     auto status = kirino_analysis_query(config.observer, &summary);
@@ -170,6 +182,8 @@ KirinoStatus KirinoDemux::initialize() {
       kirino::timing::clock_attempt(*analysis,
                                     [&](auto &clock) { clock.select(config.service_id); });
   }
+  if (dvr_binding && (!analysis->clocks || !analysis->clocks->seed_dvr(*dvr_binding)))
+    return KIRINO_INVALID_DATA;
   io.attach(kirino_input_source(input.get()), analysis.get(), info.observed_begin,
             share_analysis_budget);
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -311,6 +325,22 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
       const auto &track = run->view.track;
       const auto base = AVRational{track.time_base_num, track.time_base_den};
       auto type = track.kind;
+      if (dvr_time && track.service_id == dvr_binding->ts_service_id) {
+        if (base.num != 1 || base.den != 90000)
+          return KIRINO_UNSUPPORTED;
+        kirino::time::TimestampInput stamp;
+        if (native->pts != AV_NOPTS_VALUE)
+          stamp.pts_ticks = native->pts;
+        if (native->dts != AV_NOPTS_VALUE)
+          stamp.dts_ticks = native->dts;
+        if (native->duration > 0)
+          stamp.duration_ticks = native->duration;
+        kirino::time::TimestampOutput mapped;
+        if (dvr_time->normalize(stamp, mapped) != kirino::time::NormalizeStatus::ok)
+          return KIRINO_INVALID_DATA;
+        native->pts = mapped.pts_ticks.value_or(AV_NOPTS_VALUE);
+        native->dts = mapped.dts_ticks.value_or(AV_NOPTS_VALUE);
+      }
       auto stamp = native->dts != AV_NOPTS_VALUE ? native->dts : native->pts;
       if ((type == KIRINO_MEDIA_VIDEO || type == KIRINO_MEDIA_AUDIO) && stamp != AV_NOPTS_VALUE &&
           stream->id >= 0 && stream->id < 8192) {

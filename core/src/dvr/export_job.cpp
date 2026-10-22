@@ -39,7 +39,7 @@ KirinoStatus export_create(KirinoDVR *d, const KirinoDVRRange *range, const char
     if (p.position.service.value == begin.service.value &&
         p.position.timeline_epoch == begin.timeline_epoch && p.bootstrap_begin >= d->read_begin() &&
         p.end_offset <= d->read_end()) {
-      if (p.random_access)
+      if (p.playback_accessible())
         first = std::min(first, p.position.pts90k);
       if (p.position.pts90k < INT64_MAX)
         last = std::max(last, p.position.pts90k + 1);

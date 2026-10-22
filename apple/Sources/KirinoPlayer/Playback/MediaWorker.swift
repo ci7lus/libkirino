@@ -318,7 +318,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       config.max_kd_frames = limits.maxKDFrames
       config.max_kd_bytes = limits.maxKDBytes
       if let seekTo {
-        config.seek_enabled = true
+        config.start_mode = KIRINO_APPLE_START_RECORDING_SEEK
         config.seek_preroll_milliseconds = limits.seekPrerollMilliseconds
         config.seek = KirinoTime(
           value: seekTo.value, timescale: seekTo.timescale, epoch: 0, valid: seekTo.valid)
@@ -328,6 +328,14 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       let openStatus = try withUnsafeMutablePointer(to: &inputResult) { pointer in
         config.input_result = pointer
         defer { config.input_result = nil }
+        if var clock = opened.dvrClock?.native {
+          config.start_mode = KIRINO_APPLE_START_POSITIONED_DVR
+          return try withUnsafePointer(to: &clock) {
+            config.demux.dvr_clock = $0
+            defer { config.demux.dvr_clock = nil }
+            return try openNative(&source, config: &config, worker: &worker)
+          }
+        }
         return try openNative(&source, config: &config, worker: &worker)
       }
       guard openStatus == KIRINO_OK, let worker else {

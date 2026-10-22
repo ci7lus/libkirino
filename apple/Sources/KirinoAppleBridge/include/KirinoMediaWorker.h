@@ -10,6 +10,12 @@ extern "C" {
 typedef struct KirinoAppleWorker KirinoAppleWorker;
 typedef struct KirinoAppleMedia KirinoAppleMedia;
 
+typedef enum {
+  KIRINO_APPLE_START_NORMAL,
+  KIRINO_APPLE_START_RECORDING_SEEK,
+  KIRINO_APPLE_START_POSITIONED_DVR
+} KirinoAppleStartMode;
+
 typedef struct {
   KirinoDemuxConfig demux;
   KirinoDecodeConfig decode;
@@ -18,7 +24,7 @@ typedef struct {
   KirinoRecordingProbeConfig time_probe;
   KirinoInputInfo *input_result; /* Borrowed output only during open, including failure. */
   uint64_t worker_generation;
-  bool seek_enabled;
+  KirinoAppleStartMode start_mode;
   KirinoTime seek;
   uint32_t seek_preroll_milliseconds;
   size_t max_kd_frames, max_kd_bytes;

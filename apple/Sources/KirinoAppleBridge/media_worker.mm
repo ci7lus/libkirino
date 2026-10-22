@@ -1567,6 +1567,12 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
   return kirino::api::boundary([&] {
     const auto started = std::chrono::steady_clock::now();
     const auto config = requested ? *requested : KirinoAppleWorkerConfig{};
+    if (config.start_mode != KIRINO_APPLE_START_NORMAL &&
+        config.start_mode != KIRINO_APPLE_START_RECORDING_SEEK &&
+        config.start_mode != KIRINO_APPLE_START_POSITIONED_DVR)
+      return KIRINO_INVALID_DATA;
+    if (config.start_mode == KIRINO_APPLE_START_POSITIONED_DVR && !config.demux.dvr_clock)
+      return KIRINO_INVALID_DATA;
     auto worker = std::make_unique<KirinoAppleWorker>();
     worker->generation = config.worker_generation;
     if (config.caption_budget) {
@@ -1613,7 +1619,7 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
           return result;
       }
     }
-    if (config.seek_enabled) {
+    if (config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK) {
       if (!config.seek.valid || config.seek.timescale <= 0 || config.seek.value < 0)
         return KIRINO_INVALID_DATA;
       worker->seek_target = CMTimeMake(config.seek.value, config.seek.timescale);
@@ -1629,6 +1635,12 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
       status = kirino_demux_seek(demux, target, &actual);
       if (status != KIRINO_OK)
         return status;
+    }
+    if (config.start_mode == KIRINO_APPLE_START_POSITIONED_DVR) {
+      worker->seek_target = CMTimeMake(config.demux.dvr_clock->target_pts90k, 90000);
+      worker->input.limit =
+          config.demux.max_recovery_bytes ? config.demux.max_recovery_bytes : 8 * 1024 * 1024;
+      worker->input.bytes = 0;
     }
     KirinoCatalog *catalog = nullptr;
     status = kirino_demux_catalog(demux, &catalog);
@@ -1648,7 +1660,7 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
     if (status != KIRINO_OK)
       return status;
     worker->reset_captions();
-    if (config.seek_enabled) {
+    if (config.start_mode != KIRINO_APPLE_START_NORMAL) {
       for (const auto &slot : worker->decoders)
         worker->seek_pending_tracks.push_back(slot.id);
     } else {

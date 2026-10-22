@@ -3,6 +3,7 @@
 #include "catalog/catalog_internal.hpp"
 #include "io/source_internal.hpp"
 #include "kirino/demux.h"
+#include "timing/dvr_clock.hpp"
 #include "timing/recording_observation.hpp"
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -72,6 +73,8 @@ struct KirinoCatalog {
 struct KirinoDemux {
   kirino::SourceIO io;
   KirinoDemuxConfig config;
+  std::optional<KirinoDVRClockBinding> dvr_binding;
+  std::optional<kirino::time::DVRClock> dvr_time;
   std::shared_ptr<kirino::analysis::Budget> catalog_budget;
   std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input{nullptr,
                                                                       kirino_input_release};

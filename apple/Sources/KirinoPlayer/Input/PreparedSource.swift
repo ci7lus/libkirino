@@ -115,6 +115,7 @@ struct OpenedInput: Sendable {
   let identityEvidence: InputIdentityEvidence
   let connection: UInt64
   let isPrimary: Bool
+  var dvrClock: DVRClockBinding? = nil
   var sourceID: PlaybackSourceID { identity.id }
   var observation: AcquisitionIdentity { analysis.initialObservation }
 }

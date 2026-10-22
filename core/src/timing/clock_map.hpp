@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "kirino/dvr.h"
 #include "kirino/timing.h"
 #include "si/si_internal.hpp"
 #include "timestamp_domain.hpp"
@@ -166,6 +167,8 @@ class ClockJournal {
   bool available = false;
   kirino::time::TimestampNormalizer pcr_time{{{1, 90000}, 33}};
   std::optional<uint64_t> last_pcr_raw;
+  std::optional<KirinoDVRClockBinding> dvr_seed;
+  void seed_pcr_time();
 
   struct PCRPoint {
     uint64_t interval = 0, offset = 0;
@@ -213,6 +216,7 @@ class ClockJournal {
 
 public:
   explicit ClockJournal(KirinoAnalysis &);
+  bool seed_dvr(const KirinoDVRClockBinding &);
   void configure();
 
   void select(uint16_t value) {

@@ -73,6 +73,7 @@ typedef struct {
   uint64_t timeline_epoch, bootstrap_begin, bootstrap_end, pcr_offset;
   uint64_t raw_pcr90k;
   int64_t expanded_pcr90k, target_pts90k;
+  uint16_t ts_service_id;
 } KirinoDVRClockBinding;
 
 typedef struct {

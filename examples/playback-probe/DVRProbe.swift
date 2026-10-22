@@ -12,9 +12,12 @@ import KirinoPlayer
     "audibleRequested": options.audible, "physicalDisplayCapture": false,
     "processAudioCapture": false,
   ]
+  var phases: [[String: Any]] = []
   let session = await PlaybackSession()
   func save(_ phase: String) throws {
     report["phase"] = phase
+    phases.append(["phase": phase, "uptimeSeconds": ProcessInfo.processInfo.systemUptime])
+    report["phaseEvents"] = phases
     try FileManager.default.createDirectory(
       at: options.report.deletingLastPathComponent(), withIntermediateDirectories: true)
     try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
@@ -88,6 +91,9 @@ import KirinoPlayer
         report["sealedCatchUpRejected"] = true
       }
     }
+    report["beforeReturn"] = try JSONSerialization.jsonObject(
+      with: JSONEncoder().encode(await session.observation()))
+    try save("returning")
     let returned = try await withThrowingTaskGroup(of: DVRReturnResult.self) { group in
       group.addTask {
         try await session.returnToLive(
@@ -101,6 +107,8 @@ import KirinoPlayer
       return try await group.next()!
     }
     report["returnReason"] = String(describing: returned.reason)
+    report["afterReturn"] = try JSONSerialization.jsonObject(
+      with: JSONEncoder().encode(await session.observation()))
     if let actual = returned.actual { report["returnActual"] = position(actual) }
     try save("returned")
     try await Task.sleep(for: .seconds(options.duration))
@@ -114,6 +122,8 @@ import KirinoPlayer
   } catch {
     report["status"] = "failed"
     report["failure"] = String(describing: error)
+    report["failureObservation"] = try? JSONSerialization.jsonObject(
+      with: JSONEncoder().encode(await session.observation()))
     await session.stop()
     try? save("failed")
     return false

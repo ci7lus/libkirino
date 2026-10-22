@@ -366,7 +366,8 @@ struct Main {
     log("SCREENSHOT_FINISHED window=\(windowID)")
   }
 
-  static func main() async {
+  @MainActor static func main() async {
+    _ = NSApplication.shared
     let supplied = Array(CommandLine.arguments.dropFirst())
     let arguments = supplied
     if arguments == ["--help"] || arguments == ["-h"] {

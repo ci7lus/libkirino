@@ -3,6 +3,124 @@
 #include "timing/clock_map.hpp"
 #include <iostream>
 using namespace clock_test;
+using Projection =
+    std::unique_ptr<KirinoProgramProjection, decltype(&kirino_program_projection_release)>;
+
+static Projection project_point(KirinoSISnapshot *si, KirinoClockSnapshot *clock, size_t index,
+                                KirinoClockPublication *compact = nullptr) {
+  const auto &point = kirino_clock_snapshot_view(clock)->points[index];
+  KirinoProgramProjection *out = nullptr;
+  auto status =
+      compact ? kirino_program_project_publication(si, compact, point.service, point.stamp, &out)
+              : kirino_program_project(si, clock, point.service, point.stamp, &out);
+  CHECK_EQ(status, KIRINO_OK);
+  CHECK(out);
+  return {out, kirino_program_projection_release};
+}
+
+static void reordered_pes_use_presentation_time_for_program_applicability() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(918000);
+  s.program();
+  s.utc();
+  s.pcr(909000);
+  s.pes(913500);
+  s.pes(922500);
+  s.pcr(927000);
+  feed(a.get(), s);
+  auto clock = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  KirinoClockPublication *compact = nullptr;
+  CHECK_EQ(kirino_analysis_clock_publication(a.get(), &compact), KIRINO_OK);
+  std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> publication(
+      compact, kirino_clock_publication_release);
+  for (auto owner : {static_cast<KirinoClockPublication *>(nullptr), compact}) {
+    for (size_t index : {1u, 0u, 2u}) {
+      auto p = project_point(si.get(), clock.get(), index, owner);
+      const auto &v = *kirino_program_projection_view(p.get());
+      if (v.state != KIRINO_PROJECTION_KNOWN)
+        throw std::runtime_error("reordered program expected known, got state=" +
+                                 std::to_string(v.state) + " reason=" + std::to_string(v.reason));
+      CHECK_EQ(v.present->version, 0u);
+    }
+  }
+}
+
+static void future_revision_waits_for_its_pcr_receive_time() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.program();
+  s.pcr(900000);
+  s.pes(904500);
+  s.utc();
+  s.pcr(909000);
+  s.program(1, 'N');
+  s.pes(913500);
+  s.pcr(918000);
+  s.pes(918000);
+  s.pes(922500);
+  s.pcr(927000);
+  feed(a.get(), s);
+  auto clock = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  for (size_t index = 0; index < 4; ++index) {
+    auto p = project_point(si.get(), clock.get(), index);
+    const auto &v = *kirino_program_projection_view(p.get());
+    CHECK_EQ(v.state, KIRINO_PROJECTION_KNOWN);
+    CHECK_EQ(v.present->version, index < 2 ? 0u : 1u);
+  }
+}
+
+static void pending_program_activation_preserves_old_snapshots() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(918000);
+  s.program();
+  s.utc();
+  feed(a.get(), s);
+  auto before = snapshot(a.get());
+  Stream tail;
+  tail.cc = s.cc;
+  tail.pcr(909000);
+  tail.pcr(927000);
+  feed(a.get(), tail, s.bytes.size());
+  auto clock = snapshot_clock(a.get());
+  auto current = snapshot(a.get());
+  auto old = project_point(before.get(), clock.get(), 0);
+  CHECK_EQ(kirino_program_projection_view(old.get())->state, KIRINO_PROJECTION_UNKNOWN);
+  auto p = project_point(current.get(), clock.get(), 0);
+  CHECK_EQ(kirino_program_projection_view(p.get())->state, KIRINO_PROJECTION_KNOWN);
+  a.reset();
+  current.reset();
+  clock.reset();
+  CHECK_EQ(kirino_program_projection_view(p.get())->present->version, 0u);
+}
+
+static void prior_interval_program_remains_a_service_baseline() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.program();
+  s.pcr(900000);
+  s.pes(904500);
+  s.utc();
+  s.pcr(909000);
+  s.pcr(1800000, 0, true);
+  s.pes(1804500);
+  s.utc();
+  s.pcr(1809000);
+  feed(a.get(), s);
+  auto clock = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  auto p = project_point(si.get(), clock.get(), 1);
+  CHECK_EQ(kirino_program_projection_view(p.get())->state, KIRINO_PROJECTION_KNOWN);
+}
 
 static void observed_program_survives_future_eit_and_producer_destruction() {
   auto a = analysis_clock();
@@ -376,6 +494,10 @@ static void compact_rejects_fifo_interval_eviction_and_foreign_journal() {
 
 int main() {
   try {
+    reordered_pes_use_presentation_time_for_program_applicability();
+    future_revision_waits_for_its_pcr_receive_time();
+    pending_program_activation_preserves_old_snapshots();
+    prior_interval_program_remains_a_service_baseline();
     compact_publication_is_exact_and_owned();
     compact_rejects_fifo_interval_eviction_and_foreign_journal();
     observed_program_survives_future_eit_and_producer_destruction();
@@ -385,7 +507,7 @@ int main() {
     seek_requires_new_clock_evidence();
     readded_service_requires_fresh_pf_observation();
     owned_native_extent_and_presentation_epochs();
-    std::cout << "program_projection: 9/9 passed\n";
+    std::cout << "program_projection: 13/13 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

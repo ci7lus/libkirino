@@ -2,6 +2,7 @@
 #ifndef KIRINO_DVR_H
 #define KIRINO_DVR_H
 #include "kirino/input.h"
+#include "kirino/source.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -9,6 +10,7 @@ extern "C" {
 typedef struct KirinoDVR KirinoDVR;
 typedef struct KirinoDVRBytes KirinoDVRBytes;
 typedef struct KirinoDVRSnapshot KirinoDVRSnapshot;
+typedef struct KirinoDVRReader KirinoDVRReader;
 
 typedef enum {
   KIRINO_DVR_AVAILABLE,
@@ -43,11 +45,49 @@ typedef struct {
   KirinoServiceID service;
   int64_t pts90k;
   uint64_t index_revision;
+  uint64_t pes_offset; /* UINT64_MAX for a time-only seek request. */
 } KirinoDVRPosition;
 
 typedef struct {
   KirinoDVRPosition begin, end;
 } KirinoDVRRange;
+
+typedef enum { KIRINO_DVR_ROLLING, KIRINO_DVR_ACTIVE, KIRINO_DVR_SEALED } KirinoDVRWindowState;
+
+typedef struct {
+  KirinoDVRReason reason;
+  KirinoDVRWindowState state;
+  KirinoDVRPosition anchor;
+  uint64_t begin_offset, limit_offset, accepted_end, playable_end;
+} KirinoDVRWindowResult;
+
+typedef enum { KIRINO_DVR_NORMALIZED_TS, KIRINO_DVR_RAW_HTTP } KirinoDVRCoordinateKind;
+
+typedef struct {
+  KirinoDVRCoordinateKind coordinate_kind;
+  uint64_t dvr_id;
+  KirinoSourceID source;
+  KirinoServiceID service;
+  uint64_t timeline_epoch, bootstrap_begin, bootstrap_end, pcr_offset;
+  uint64_t raw_pcr90k;
+  int64_t expanded_pcr90k, target_pts90k;
+} KirinoDVRClockBinding;
+
+typedef struct {
+  KirinoDVRReason reason;
+  KirinoDVRReader *reader; /* Owned when non-NULL. */
+  KirinoDVRPosition requested, access_point;
+  KirinoDVRClockBinding clock;
+} KirinoDVRReaderResult;
+
+KirinoStatus kirino_dvr_enter(KirinoDVR *, const KirinoDVRPosition *, KirinoDVRWindowResult *);
+KirinoStatus kirino_dvr_resume_rolling(KirinoDVR *);
+KirinoStatus kirino_dvr_reader_create(KirinoDVR *, const KirinoDVRPosition *,
+                                      KirinoDVRReaderResult *);
+KirinoSource kirino_dvr_reader_source(KirinoDVRReader *); /* Borrowed callbacks. */
+KirinoDVRReason kirino_dvr_reader_reason(const KirinoDVRReader *);
+void kirino_dvr_reader_retain(KirinoDVRReader *);
+void kirino_dvr_reader_release(KirinoDVRReader *);
 
 typedef struct {
   uint64_t dvr_id;
@@ -58,6 +98,7 @@ typedef struct {
   KirinoDVRReason reason;
   bool finished;
   uint64_t used_bytes, reserved_bytes, peak_bytes;
+  KirinoDVRWindowResult window;
 } KirinoDVRSnapshotView;
 
 KirinoStatus kirino_dvr_snapshot(KirinoDVR *, KirinoDVRSnapshot **);

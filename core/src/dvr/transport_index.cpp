@@ -133,7 +133,12 @@ void TransportIndex::table(const analysis::TableKey &key, const analysis::Table 
 void TransportIndex::boundary(Program &p) {
   if (p.epoch == UINT64_MAX)
     throw api::Error{KIRINO_LIMIT};
+  while (boundaries_.size() >= limits_.max_index_entries)
+    boundaries_.pop_front();
+  boundaries_.push_back(
+      {p.service, p.epoch, current_offset_, metadata_->reserve(sizeof(Boundary) + 64)});
   ++p.epoch;
+  p.epoch_start = current_offset_;
   p.clock.reset();
   p.pcr.reset();
   p.pcr_offset.reset();
@@ -146,10 +151,17 @@ void TransportIndex::boundary(Program &p) {
   }
 }
 
-void TransportIndex::gap() {
+void TransportIndex::gap(uint64_t offset) {
+  current_offset_ = offset;
   for (auto &[sid, program] : programs_) {
     (void)sid;
     boundary(program);
+  }
+  analysis_->assembler.reset();
+  analysis_->partial_kinds.clear();
+  for (auto &[key, table] : analysis_->tables) {
+    (void)key;
+    table.pending.clear();
   }
   pat_.parts.clear();
   for (auto &[sid, program] : programs_) {
@@ -191,23 +203,25 @@ void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint
   }
   auto bootstrap = std::min(
       {pat_.begin(), program.pmt.begin(), proof.bootstrap_offset, *program.pcr_offset, pes.offset});
-  if (bootstrap < retained_begin_ || pes.offset - bootstrap > limits_.max_bootstrap_bytes)
+  if (bootstrap < std::max(retained_begin_, program.epoch_start) ||
+      pes.offset - bootstrap > limits_.max_bootstrap_bytes)
     return;
   while (points_.size() >= limits_.max_index_entries)
     points_.pop_front();
   auto charge = metadata_->reserve(sizeof(AccessPoint) + 64);
-  points_.push_back({{dvr_id_, source_, program.epoch, program.service, *pts, ++revision_},
-                     uint16_t(0),
-                     pid,
-                     pes.offset,
-                     end,
-                     bootstrap,
-                     *pes.pts,
-                     *program.pcr_offset,
-                     *program.pcr,
-                     program.expanded_pcr,
-                     proof.random_access,
-                     std::move(charge)});
+  points_.push_back(
+      {{dvr_id_, source_, program.epoch, program.service, *pts, ++revision_, pes.offset},
+       uint16_t(0),
+       pid,
+       pes.offset,
+       end,
+       bootstrap,
+       *pes.pts,
+       *program.pcr_offset,
+       *program.pcr,
+       program.expanded_pcr,
+       proof.random_access,
+       std::move(charge)});
   for (const auto &[sid, p] : programs_)
     if (&p == &program)
       points_.back().ts_service_id = sid;
@@ -215,6 +229,8 @@ void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint
 
 void TransportIndex::trim(uint64_t begin) {
   retained_begin_ = begin;
+  while (!boundaries_.empty() && boundaries_.front().offset < begin)
+    boundaries_.pop_front();
   std::erase_if(points_, [&](const auto &p) { return p.bootstrap_begin < begin; });
   while (!spans_.empty() && spans_.front().normalized_begin + spans_.front().count * 188 <= begin)
     spans_.pop_front();
@@ -222,6 +238,7 @@ void TransportIndex::trim(uint64_t begin) {
 
 void TransportIndex::observe(std::span<const uint8_t> packet, uint64_t offset, uint64_t raw,
                              size_t stride, uint64_t retained_begin) {
+  current_offset_ = offset;
   trim(retained_begin);
   if (!spans_.empty() && spans_.back().stride == stride &&
       spans_.back().raw_begin + spans_.back().count * stride == raw)
@@ -243,7 +260,7 @@ void TransportIndex::observe(std::span<const uint8_t> packet, uint64_t offset, u
   if (packet[3] & 0x20) {
     auto size = size_t(packet[4]);
     if (size > 183) {
-      gap();
+      gap(offset);
       return;
     }
     at = 5 + size;
@@ -292,10 +309,12 @@ void TransportIndex::observe(std::span<const uint8_t> packet, uint64_t offset, u
   }
 }
 
-std::vector<KirinoDVRRange> TransportIndex::ranges() const {
+std::vector<KirinoDVRRange> TransportIndex::ranges(uint64_t begin, uint64_t end_offset) const {
   std::vector<KirinoDVRRange> result;
   result.reserve(points_.size());
   for (const auto &point : points_) {
+    if (point.bootstrap_begin < begin || point.end_offset > end_offset)
+      continue;
     auto found = std::find_if(result.begin(), result.end(), [&](const auto &r) {
       return r.begin.service.value == point.position.service.value &&
              r.begin.timeline_epoch == point.position.timeline_epoch;
@@ -314,6 +333,43 @@ std::vector<KirinoDVRRange> TransportIndex::ranges() const {
         found->end = end;
     }
   }
+  return result;
+}
+
+const AccessPoint *TransportIndex::find(const KirinoDVRPosition &pos) const {
+  for (const auto &p : points_)
+    if (p.position.dvr_id == pos.dvr_id && p.position.source.value == pos.source.value &&
+        p.position.service.value == pos.service.value &&
+        p.position.timeline_epoch == pos.timeline_epoch && p.position.pts90k == pos.pts90k &&
+        p.pes_offset == pos.pes_offset)
+      return &p;
+  return nullptr;
+}
+
+const AccessPoint *TransportIndex::access_point(const KirinoDVRPosition &pos, uint64_t begin,
+                                                uint64_t end) const {
+  const AccessPoint *best = nullptr;
+  for (const auto &p : points_)
+    if (p.random_access && p.position.service.value == pos.service.value &&
+        p.position.timeline_epoch == pos.timeline_epoch && p.position.pts90k <= pos.pts90k &&
+        p.bootstrap_begin >= begin && p.end_offset <= end &&
+        (!best || p.position.pts90k > best->position.pts90k))
+      best = &p;
+  return best;
+}
+
+uint64_t TransportIndex::boundary_end(KirinoServiceID service, uint64_t epoch, uint64_t end) const {
+  for (const auto &b : boundaries_)
+    if (b.service.value == service.value && b.epoch == epoch)
+      end = std::min(end, b.offset);
+  return end;
+}
+
+uint64_t TransportIndex::playable_end(uint64_t begin, uint64_t end) const {
+  uint64_t result = begin;
+  for (const auto &p : points_)
+    if (p.bootstrap_begin >= begin && p.end_offset <= end)
+      result = std::max(result, p.end_offset);
   return result;
 }
 

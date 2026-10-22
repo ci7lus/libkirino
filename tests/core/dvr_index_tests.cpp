@@ -164,6 +164,7 @@ void test_cc_gap_and_scrambled_pes_do_not_join_old_clock() {
   s.pcr(270000);
   auto invalid = s.pes(270000, mpeg2());
   s.bytes[invalid + 3] |= 0x80;
+  s.headers();
   s.pcr(360000);
   s.pes(360000, mpeg2());
   size_t used = 0;

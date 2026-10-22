@@ -2,6 +2,7 @@
 #include "archive.hpp"
 #include "api/monotonic_id.hpp"
 #include "transport_index.hpp"
+#include <algorithm>
 
 namespace {
 std::atomic<uint64_t> next_dvr_id{1};
@@ -29,6 +30,7 @@ KirinoDVR::KirinoDVR(KirinoSourceIdentity *source, KirinoDVRLimits l)
     throw kirino::api::Error{KIRINO_LIMIT};
   auto capacity = kirino::dvr::history_capacity(l);
   snapshots = std::make_shared<kirino::dvr::Budget>(size_t(l.max_snapshot_bytes));
+  readers = std::make_shared<kirino::dvr::Budget>(size_t(l.max_reader_bytes));
   if (capacity) {
     control = budget->reserve(sizeof(KirinoDVR) + sizeof(kirino::transport::TSFramer));
     store = std::make_unique<kirino::dvr::BytePageRing>(capacity, budget);
@@ -56,14 +58,52 @@ KirinoDVR::KirinoDVR(KirinoSourceIdentity *source, KirinoDVRLimits l)
 KirinoDVR::~KirinoDVR() { kirino_source_identity_release(identity); }
 
 void KirinoDVR::packet(std::span<const uint8_t> bytes, uint64_t raw, size_t stride) {
-  auto offset = store->end();
+  auto offset = received_end;
+  if (received_end > UINT64_MAX - bytes.size())
+    throw kirino::api::Error{KIRINO_LIMIT};
+  received_end += bytes.size();
+  if (window.state == KIRINO_DVR_SEALED)
+    return;
+  if (window.state == KIRINO_DVR_ACTIVE && offset >= window.limit_offset) {
+    seal_future();
+    return;
+  }
   store->append(bytes, offset);
   index->observe(bytes, offset, raw, stride, store->begin());
   reason = KIRINO_DVR_AVAILABLE;
+  if (window.state == KIRINO_DVR_ACTIVE) {
+    window.accepted_end = store->end();
+    window.playable_end = index->playable_end(read_begin(), read_end());
+    if (window.accepted_end >= window.limit_offset)
+      seal_future();
+  }
 }
 
 void KirinoDVR::gap(uint64_t) {
   reason = KIRINO_DVR_TIMELINE_BOUNDARY;
   if (index)
-    index->gap();
+    index->gap(store->end());
+}
+
+uint64_t KirinoDVR::read_begin() const {
+  if (!store)
+    return 0;
+  return window.state == KIRINO_DVR_ROLLING ? store->begin()
+                                            : std::max(store->begin(), window.begin_offset);
+}
+
+uint64_t KirinoDVR::read_end() const {
+  if (!store)
+    return 0;
+  return window.state == KIRINO_DVR_ROLLING ? store->end()
+                                            : std::min(store->end(), window.limit_offset);
+}
+
+void KirinoDVR::seal_future() {
+  window.state = KIRINO_DVR_SEALED;
+  window.reason = KIRINO_DVR_FUTURE_LIMIT;
+  window.accepted_end = read_end();
+  window.playable_end = index->playable_end(read_begin(), read_end());
+  reason = KIRINO_DVR_FUTURE_LIMIT;
+  changed.notify_all();
 }

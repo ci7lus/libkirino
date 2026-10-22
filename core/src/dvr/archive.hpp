@@ -13,14 +13,16 @@ class TransportIndex;
 struct KirinoDVR : kirino::transport::PacketSink {
   std::atomic<size_t> references{1};
   KirinoDVRLimits limits;
-  uint64_t id = 0;
+  uint64_t id = 0, received_end = 0;
+  size_t reader_count = 0;
+  KirinoDVRWindowResult window{};
   KirinoSourceIdentity *identity = nullptr;
   std::shared_ptr<kirino::dvr::Budget> budget;
   std::shared_ptr<kirino::dvr::Lease> control;
   std::unique_ptr<kirino::dvr::BytePageRing> store;
   std::unique_ptr<kirino::transport::TSFramer> framer;
   std::unique_ptr<kirino::dvr::TransportIndex> index;
-  std::shared_ptr<kirino::dvr::Budget> snapshots;
+  std::shared_ptr<kirino::dvr::Budget> snapshots, readers;
   mutable std::mutex mutex;
   std::condition_variable changed;
   bool finished = false;
@@ -29,6 +31,9 @@ struct KirinoDVR : kirino::transport::PacketSink {
   ~KirinoDVR();
   void packet(std::span<const uint8_t>, uint64_t, size_t) override;
   void gap(uint64_t) override;
+  uint64_t read_begin() const;
+  uint64_t read_end() const;
+  void seal_future();
 };
 
 struct KirinoDVRBytes {

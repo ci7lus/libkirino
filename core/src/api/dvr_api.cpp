@@ -24,11 +24,19 @@ KirinoStatus kirino_dvr_feed(KirinoDVR *d, const uint8_t *bytes, size_t size, ui
     return d->reason == KIRINO_DVR_CANCELLED ? KIRINO_CANCELLED : KIRINO_END;
   if (!d->framer)
     return KIRINO_OK;
-  return kirino::api::boundary([&] {
-    d->framer->feed({bytes, size}, offset, false, *d);
-    d->changed.notify_all();
-    return KIRINO_OK;
-  });
+  return kirino::api::boundary(
+      [&] {
+        d->framer->feed({bytes, size}, offset, false, *d);
+        d->changed.notify_all();
+        return KIRINO_OK;
+      },
+      [d](KirinoStatus status) noexcept {
+        if (status == KIRINO_INVALID_DATA)
+          return;
+        d->finished = true;
+        d->reason = status == KIRINO_LIMIT ? KIRINO_DVR_LIMIT : KIRINO_DVR_INPUT_FAILED;
+        d->changed.notify_all();
+      });
 }
 
 KirinoStatus kirino_dvr_finish(KirinoDVR *d, KirinoDVRReason reason) {
@@ -82,6 +90,52 @@ KirinoStatus kirino_dvr_reserve_bytes(KirinoDVR *d, size_t size, KirinoDVRBytes 
   });
 }
 
+KirinoStatus kirino_dvr_enter(KirinoDVR *d, const KirinoDVRPosition *pos,
+                              KirinoDVRWindowResult *out) {
+  if (!d || !pos || !out)
+    return KIRINO_INVALID_DATA;
+  *out = {};
+  out->reason = KIRINO_DVR_POSITION_UNAVAILABLE;
+  std::lock_guard lock(d->mutex);
+  if (!d->index) {
+    out->reason = KIRINO_DVR_DISABLED;
+    return KIRINO_OK;
+  }
+  if (d->window.state != KIRINO_DVR_ROLLING)
+    return KIRINO_INVALID_DATA;
+  auto p = d->index->find(*pos);
+  if (!p)
+    return KIRINO_OK;
+  auto anchor = p->end_offset;
+  auto future = d->limits.max_future_bytes / 188 * 188;
+  auto past = d->limits.max_past_bytes / 188 * 188;
+  if (anchor > UINT64_MAX - future)
+    return KIRINO_INVALID_DATA;
+  d->window = {KIRINO_DVR_AVAILABLE,
+               KIRINO_DVR_ACTIVE,
+               *pos,
+               std::max(d->store->begin(), anchor > past ? anchor - past : 0),
+               anchor + future,
+               std::min(d->store->end(), anchor + future),
+               0};
+  d->window.playable_end = d->index->playable_end(d->read_begin(), d->read_end());
+  if (d->store->end() >= d->window.limit_offset)
+    d->seal_future();
+  *out = d->window;
+  return KIRINO_OK;
+}
+
+KirinoStatus kirino_dvr_resume_rolling(KirinoDVR *d) {
+  if (!d)
+    return KIRINO_INVALID_DATA;
+  std::lock_guard lock(d->mutex);
+  if (d->window.state == KIRINO_DVR_SEALED)
+    return KIRINO_END;
+  d->window = {};
+  d->reason = d->store ? KIRINO_DVR_AVAILABLE : KIRINO_DVR_DISABLED;
+  return KIRINO_OK;
+}
+
 KirinoStatus kirino_dvr_snapshot(KirinoDVR *d, KirinoDVRSnapshot **out) {
   if (!out)
     return KIRINO_INVALID_DATA;
@@ -96,7 +150,8 @@ KirinoStatus kirino_dvr_snapshot(KirinoDVR *d, KirinoDVRSnapshot **out) {
     auto bytes = sizeof(KirinoDVRSnapshot) + count * sizeof(KirinoDVRRange);
     auto parent = d->budget->reserve(bytes);
     auto quota = d->snapshots->reserve(bytes);
-    auto ranges = d->index ? d->index->ranges() : std::vector<KirinoDVRRange>{};
+    auto ranges =
+        d->index ? d->index->ranges(d->read_begin(), d->read_end()) : std::vector<KirinoDVRRange>{};
     auto snapshot = std::make_unique<KirinoDVRSnapshot>();
     snapshot->parent_lease = std::move(parent);
     snapshot->snapshot_lease = std::move(quota);
@@ -104,15 +159,16 @@ KirinoStatus kirino_dvr_snapshot(KirinoDVR *d, KirinoDVRSnapshot **out) {
     snapshot->view = {d->id,
                       kirino_source_identity_id(d->identity),
                       d->index ? d->index->revision() : 0,
-                      d->store ? d->store->begin() : 0,
-                      d->store ? d->store->end() : 0,
+                      d->read_begin(),
+                      d->read_end(),
                       snapshot->ranges.data(),
                       snapshot->ranges.size(),
                       d->reason,
                       d->finished,
                       d->budget->storage() + (d->index ? d->index->resident_bytes() : 0),
                       d->budget->used(),
-                      d->budget->peak()};
+                      d->budget->peak(),
+                      d->window};
     *out = snapshot.release();
     return KIRINO_OK;
   });
@@ -144,6 +200,7 @@ KirinoStatus kirino_dvr_position(const KirinoDVRSnapshot *s, size_t index, Kirin
     return KIRINO_INVALID_DATA;
   *out = range.begin;
   out->pts90k = int64_t(ticks);
+  out->pes_offset = UINT64_MAX;
   out->index_revision = s->view.index_revision;
   return KIRINO_OK;
 }

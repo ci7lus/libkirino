@@ -54,7 +54,7 @@ class TransportIndex {
   struct Program {
     KirinoServiceID service{};
     uint16_t pmt_pid = 0, pcr_pid = 0x1fff;
-    uint64_t epoch = 1;
+    uint64_t epoch = 1, epoch_start = 0;
     ProgramTableReceipt pmt;
     time::TimestampNormalizer clock{{{1, 90000}, 33}};
     std::optional<uint64_t> pcr, pcr_offset;
@@ -73,6 +73,15 @@ class TransportIndex {
   std::map<uint16_t, Program> programs_;
   std::deque<AccessPoint> points_;
   std::deque<RawSpan> spans_;
+
+  struct Boundary {
+    KirinoServiceID service;
+    uint64_t epoch, offset;
+    std::shared_ptr<Lease> lease;
+  };
+
+  std::deque<Boundary> boundaries_;
+  uint64_t current_offset_ = 0;
   void table(const analysis::TableKey &, const analysis::Table &, uint8_t, uint64_t, uint64_t);
   void boundary(Program &);
   void complete(Program &, uint16_t pid, Track &, uint64_t end);
@@ -83,7 +92,7 @@ public:
                  std::shared_ptr<Budget>);
   void observe(std::span<const uint8_t>, uint64_t normalized_offset, uint64_t raw_offset,
                size_t stride, uint64_t retained_begin);
-  void gap();
+  void gap(uint64_t offset);
   void trim(uint64_t retained_begin);
 
   const std::deque<AccessPoint> &points() const { return points_; }
@@ -92,7 +101,11 @@ public:
 
   uint64_t revision() const { return revision_; }
 
-  std::vector<KirinoDVRRange> ranges() const;
+  std::vector<KirinoDVRRange> ranges(uint64_t begin = 0, uint64_t end = UINT64_MAX) const;
+  const AccessPoint *find(const KirinoDVRPosition &) const;
+  const AccessPoint *access_point(const KirinoDVRPosition &, uint64_t begin, uint64_t end) const;
+  uint64_t boundary_end(KirinoServiceID, uint64_t epoch, uint64_t end) const;
+  uint64_t playable_end(uint64_t begin, uint64_t end) const;
   std::optional<uint64_t> resolve_raw(uint64_t) const;
 };
 } // namespace kirino::dvr

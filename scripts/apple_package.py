@@ -50,6 +50,9 @@ def bridge_headers(framework):
     for file in [*source.glob('*.h'), *(ROOT / 'core/include/kirino').glob('*.h')]:
         content = re.sub(r'(["<])kirino/', r'\1KirinoAppleBridge/', file.read_text())
         (headers / file.name).write_text(content)
+    for required in ['broadcast.h', 'broadcast_events.h', 'analysis.h']:
+        if not (headers / required).is_file():
+            raise ValueError(f'missing public header: {required}')
     modules = framework / 'Modules'
     modules.mkdir()
     (modules / 'module.modulemap').write_text(

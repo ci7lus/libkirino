@@ -31,6 +31,10 @@ def verify_prefix(prefix, destination):
         raise ValueError('dependency destination mismatch')
     if record['identity'].get('lock') != json.loads((ROOT / 'dependencies/lock.json').read_text()):
         raise ValueError('dependency lock mismatch')
+    for dependency in record['identity']['lock']['dependencies'].values():
+        for patch in dependency['patches']:
+            if digest(ROOT / patch['path']) != patch['sha256']:
+                raise ValueError(f'changed dependency patch: {patch["path"]}')
     for item in record['files']:
         file = prefix / item['path']
         if not file.is_file() or digest(file) != item['sha256']:

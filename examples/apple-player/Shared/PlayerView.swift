@@ -13,6 +13,8 @@ import UniformTypeIdentifiers
   var captions = true
   var superimpose = true
   var captionSummary = ""
+  var broadcastSummary = "Broadcast data: idle"
+  var presentedBroadcastEvents = 0
   var rate = 1.0
   var volume = 1.0
   var live = false
@@ -131,6 +133,7 @@ import UniformTypeIdentifiers
     let session = await PlaybackSession()
     guard self.session == nil else { return }
     self.session = session
+    await session.setBroadcastRequest(.init(information: [.catalog, .resources, .events]))
     #if os(iOS)
       let pip = PictureInPictureAdapter(session: session)
       pip.restoreUserInterface = { await SampleAudioSession.restoreWindow() }
@@ -160,7 +163,34 @@ import UniformTypeIdentifiers
         await refreshInformation(session, update: update)
       }
     }
-    defer { information.cancel() }
+    let broadcast = Task {
+      while !Task.isCancelled {
+        if let value = try? await session.broadcastSnapshot() {
+          broadcastSummary =
+            "Broadcast data: \(value.modules.count) modules, \(value.modules.reduce(0) { $0 + $1.resources.count }) resources"
+        }
+        try? await Task.sleep(for: .seconds(1))
+      }
+    }
+    let presentation = Task {
+      while !Task.isCancelled {
+        do {
+          let subscription = try await session.broadcastEvents()
+          defer { Task { await subscription.cancel() } }
+          for await update in subscription.updates {
+            switch update {
+            case .events(let values): presentedBroadcastEvents += values.count
+            case .gap: _ = try await subscription.resynchronize()
+            }
+          }
+        } catch { try? await Task.sleep(for: .seconds(1)) }
+      }
+    }
+    defer {
+      information.cancel()
+      broadcast.cancel()
+      presentation.cancel()
+    }
     for await event in await session.events() {
       if case .state(let value) = event { status = String(describing: value) }
       if case .catalog(let value) = event { catalog = value }
@@ -213,6 +243,8 @@ struct PlayerView: View {
       Text(model.selectionSummary).font(.caption)
       Text(model.receivedSummary).font(.caption)
       Text(model.shownSummary).font(.caption)
+      Text(model.broadcastSummary)
+      Text("Presented broadcast events: \(model.presentedBroadcastEvents)")
       Text(model.captionSummary).font(.caption)
       HStack {
         Button("Open / Play") { Task { await model.prepare() } }

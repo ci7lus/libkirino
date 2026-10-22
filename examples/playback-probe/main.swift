@@ -54,7 +54,7 @@ struct Options {
     guard
       [
         "playback", "live-pause", "captions", "display-observation", "image-capture",
-        "broadcast-data",
+        "broadcast-data", "broadcast-observation",
       ].contains(
         scenario)
     else {
@@ -286,7 +286,10 @@ func residentBytes() -> UInt64? {
     self.window = window
   }
   private func run() async {
-    if ["captions", "display-observation", "image-capture", "broadcast-data"].contains(
+    if [
+      "captions", "display-observation", "image-capture", "broadcast-data",
+      "broadcast-observation",
+    ].contains(
       options.scenario)
     {
       exitCode =

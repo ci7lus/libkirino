@@ -144,8 +144,108 @@ private func elapsedMilliseconds(_ begin: ContinuousClock.Instant) -> Double {
 @MainActor func runSpecializedScenario(options: Options, show: (PlaybackSession) -> NSWindow) async
   -> Bool
 {
+  if options.scenario == "broadcast-observation" {
+    return await runBroadcastObservation(options: options, show: show)
+  }
   if options.scenario == "broadcast-data" {
     return await runBroadcastProbe(options: options, show: show)
   }
   return await runPresentationScenario(options: options, show: show)
+}
+
+private struct BroadcastObservationReport: Encodable {
+  let schema = 1
+  let scenario = "broadcast-observation"
+  let inputPolicy = "repeated-finite-source"
+  let presentationEvidence = "supply-and-common-clock; physical-display-and-sound-unverified"
+  let sourceSHA256: String
+  let runtimeStart: [RuntimeImage]
+  var runtimeEnd: [RuntimeImage] = []
+  var sourceUnchanged = false
+  var elapsedSeconds = 0.0
+  var status = "running"
+  var failure: String?
+  var replays = 0, samples = 0
+  var audioFrames: Int64 = 0
+  var videoFrames = 0
+  var clockAdvances = 0
+  var peakChargedBytes: UInt64 = 0
+  var peakModules: UInt64 = 0, peakResources: UInt64 = 0
+  var latest: BroadcastWorkStatistics?
+}
+@MainActor private func runBroadcastObservation(
+  options: Options, show: (PlaybackSession) -> NSWindow
+) async -> Bool {
+  let session = await PlaybackSession()
+  var report = BroadcastObservationReport(
+    sourceSHA256: (try? sourceHash(options.fixture)) ?? "",
+    runtimeStart: (try? runtimeImages()) ?? [])
+  let begin = ContinuousClock.now
+  func save() throws {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    try encoder.encode(report).write(to: options.report, options: .atomic)
+  }
+  do {
+    await session.setBroadcastRequest(.init(information: [.catalog, .resources, .events]))
+    await session.setMuted(!options.audible)
+    _ = try await session.prepare(.file(options.fixture))
+    let window = show(session)
+    window.level = .normal
+    window.orderBack(nil)
+    try await session.play()
+    var previous = await session.observation()
+    var lastSave = ContinuousClock.now
+    while elapsedMilliseconds(begin) < options.duration * 1000 {
+      try await Task.sleep(for: .milliseconds(100))
+      let current = await session.observation()
+      report.elapsedSeconds = elapsedMilliseconds(begin) / 1000
+      report.samples += 1
+      if current.generation == previous.generation {
+        report.audioFrames += Int64(max(0, current.audioSamples - previous.audioSamples))
+        report.videoFrames += max(0, current.videoFrames - previous.videoFrames)
+        if current.position.valid, previous.position.valid,
+          Double(current.position.value) / Double(current.position.timescale) > Double(
+            previous.position.value) / Double(previous.position.timescale)
+        {
+          report.clockAdvances += 1
+        }
+      }
+      let statistics = try await session.broadcastStatistics()
+      report.latest = statistics
+      report.peakChargedBytes = max(
+        report.peakChargedBytes, statistics.retained["totalChargedBytes"] ?? 0)
+      report.peakModules = max(report.peakModules, statistics.scope["moduleCount"] ?? 0)
+      report.peakResources = max(report.peakResources, statistics.scope["resourceCount"] ?? 0)
+      guard report.peakChargedBytes <= 64 * 1024 * 1024, current.limitsReached == 0,
+        current.state != .failed
+      else {
+        throw NSError(domain: "BroadcastObservation", code: 1)
+      }
+      if current.state == .ended {
+        report.replays += 1
+        _ = try await session.prepare(.file(options.fixture))
+        try await session.play()
+        previous = await session.observation()
+      } else {
+        previous = current
+      }
+      if lastSave.duration(to: .now) >= .seconds(10) {
+        try save()
+        lastSave = .now
+      }
+    }
+    report.runtimeEnd = try runtimeImages()
+    report.sourceUnchanged = try sourceHash(options.fixture) == report.sourceSHA256
+    guard report.sourceUnchanged, report.audioFrames > 0, report.clockAdvances > 0 else {
+      throw NSError(domain: "BroadcastObservation", code: 2)
+    }
+    report.status = "completed"
+  } catch {
+    report.status = "failed"
+    report.failure = String(describing: error)
+  }
+  await session.stop()
+  do { try save() } catch { return false }
+  return report.status == "completed"
 }

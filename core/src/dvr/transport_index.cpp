@@ -451,6 +451,26 @@ bool TransportIndex::history_intervals(const KirinoDVRPosition &start, uint64_t 
   return append(end);
 }
 
+std::optional<std::pair<uint64_t, size_t>> TransportIndex::raw_packet(uint64_t offset) const {
+  for (const auto &s : spans_)
+    if (offset >= s.normalized_begin && (offset - s.normalized_begin) % 188 == 0 &&
+        (offset - s.normalized_begin) / 188 < s.count)
+      return std::pair{s.raw_begin + (offset - s.normalized_begin) / 188 * s.stride, s.stride};
+  return {};
+}
+
+uint64_t TransportIndex::retained_normalized(uint64_t raw_begin, uint64_t fallback) const {
+  for (const auto &s : spans_) {
+    auto prefix = s.raw_begin - (s.stride == 192 ? 4 : 0);
+    auto skip = raw_begin > prefix
+                    ? (raw_begin - prefix) / s.stride + ((raw_begin - prefix) % s.stride != 0)
+                    : 0;
+    if (skip < s.count)
+      return s.normalized_begin + skip * 188;
+  }
+  return fallback;
+}
+
 std::optional<uint64_t> TransportIndex::resolve_raw(uint64_t raw) const {
   for (const auto &span : spans_)
     if (raw >= span.raw_begin && (raw - span.raw_begin) % span.stride == 0 &&

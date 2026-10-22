@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "dvr/remote_cache.hpp"
+#include "dvr_fixture.hpp"
+#include "timing/dvr_clock.hpp"
+#include <iostream>
+using namespace dvr_test;
+
+void test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive() {
+  for (size_t stride : {188, 192, 204}) {
+    KirinoDVRLimits limits{};
+    limits.max_total_bytes = 8 * 1024 * 1024;
+    limits.max_index_bytes = 2 * 1024 * 1024;
+    limits.max_index_entries = 1024;
+    limits.max_snapshot_bytes = 65536;
+    limits.max_bootstrap_bytes = 65536;
+    limits.max_readers = 4;
+    limits.max_reader_bytes = 65536;
+    KirinoRemoteCache *cache = nullptr;
+    CHECK_EQ(kirino_remote_cache_create(nullptr, 188 * 128, &limits, &cache), KIRINO_OK);
+    Stream stream;
+    for (unsigned n = 0; n < 8; ++n) {
+      stream.headers();
+      stream.pcr(90000 + n * 9000);
+      stream.pes(90000 + n * 9000, mpeg2());
+    }
+    auto raw = clock_test::wrap(stream.bytes, stride);
+    CHECK_EQ(kirino_remote_cache_feed(cache, raw.data(), raw.size(), 0), KIRINO_OK);
+    KirinoDVRReaderResult result{};
+    CHECK_EQ(kirino_remote_cache_reader_create(cache, {108000, 90000, 0, true}, &result),
+             KIRINO_OK);
+    CHECK_EQ(result.reason, KIRINO_DVR_AVAILABLE);
+    CHECK(result.reader);
+    CHECK_EQ(result.clock.coordinate_kind, KIRINO_DVR_RAW_HTTP);
+    CHECK(kirino::time::valid_dvr_clock(result.clock, result.clock.source, 100));
+    auto source = kirino_dvr_reader_source(result.reader);
+    Bytes replay(raw.size());
+    size_t count = 0;
+    for (;;) {
+      auto read = source.read(source.context, replay.data() + count, replay.size() - count);
+      if (read.status == KIRINO_END)
+        break;
+      CHECK_EQ(read.status, KIRINO_OK);
+      count += read.count;
+      if (count == replay.size())
+        break;
+    }
+    replay.resize(count);
+    CHECK_EQ(replay, Bytes(raw.begin() + result.clock.bootstrap_begin, raw.end()));
+    CHECK_EQ(source.seek(source.context, result.clock.bootstrap_begin, KIRINO_SEEK_SET).status,
+             KIRINO_OK);
+    Bytes more(188 * 128, 0xff);
+    CHECK_EQ(kirino_remote_cache_feed(cache, more.data(), more.size(), raw.size()), KIRINO_OK);
+    Bytes pinned(replay.size());
+    auto read = source.read(source.context, pinned.data(), pinned.size());
+    pinned.resize(read.count);
+    CHECK_EQ(pinned, Bytes(replay.begin(), replay.begin() + pinned.size()));
+    kirino_dvr_reader_release(result.reader);
+    kirino_remote_cache_release(cache);
+  }
+}
+
+void test_past_only_capacity_and_independent_reader_cancellation() {
+  KirinoDVRLimits limits{};
+  limits.max_total_bytes = 8 * 1024 * 1024;
+  limits.max_index_bytes = 2 * 1024 * 1024;
+  limits.max_index_entries = 1024;
+  limits.max_snapshot_bytes = 65536;
+  limits.max_bootstrap_bytes = 65536;
+  limits.max_readers = 4;
+  limits.max_reader_bytes = 65536;
+  limits.max_future_bytes = 188 * 32;
+  for (uint64_t past : {uint64_t(0), uint64_t(188 * 64 + 1)}) {
+    KirinoRemoteCache *cache = nullptr;
+    CHECK_EQ(kirino_remote_cache_create(nullptr, past, &limits, &cache), KIRINO_OK);
+    CHECK_EQ(cache->limits.max_future_bytes, 0u);
+    CHECK_EQ(bool(cache->ring), past != 0);
+    if (cache->ring)
+      CHECK_EQ(cache->ring->capacity_bytes(), 188 * 64u);
+    Stream s;
+    for (unsigned n = 0; n < 5; ++n) {
+      s.headers();
+      s.pcr(90000 + n * 9000);
+      s.pes(90000 + n * 9000, mpeg2());
+    }
+    CHECK_EQ(kirino_remote_cache_feed(cache, s.bytes.data(), s.bytes.size(), 0), KIRINO_OK);
+    KirinoDVRReaderResult reader{};
+    CHECK_EQ(kirino_remote_cache_reader_create(cache, {108000, 90000, 0, true}, &reader),
+             KIRINO_OK);
+    if (!past)
+      CHECK_EQ(reader.reason, KIRINO_DVR_DISABLED);
+    else {
+      CHECK(reader.reader);
+      auto source = kirino_dvr_reader_source(reader.reader);
+      source.cancel(source.context);
+      uint8_t bytes[188];
+      CHECK_EQ(source.read(source.context, bytes, 188).status, KIRINO_CANCELLED);
+      auto offset = s.bytes.size();
+      s.headers();
+      s.pcr(140000);
+      s.pes(140000, mpeg2());
+      CHECK_EQ(
+          kirino_remote_cache_feed(cache, s.bytes.data() + offset, s.bytes.size() - offset, offset),
+          KIRINO_OK);
+      KirinoDVRMemoryUsage usage{};
+      CHECK_EQ(kirino_remote_cache_memory_usage(cache, &usage), KIRINO_OK);
+      CHECK_LE(usage.peak_bytes, limits.max_total_bytes);
+      kirino_dvr_reader_release(reader.reader);
+    }
+    kirino_remote_cache_release(cache);
+  }
+}
+
+int main() {
+  try {
+    test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive();
+    test_past_only_capacity_and_independent_reader_cancellation();
+    std::cout << "remote_cache: 2 passed\n";
+  } catch (const std::exception &e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+  }
+}

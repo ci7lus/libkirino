@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+
+final class RemoteRecordingInput: @unchecked Sendable {
+  let cache: RemoteRecordingCache
+  private let request: HTTPRequest
+  private let capacity: Int
+  private let lock = NSLock()
+  private var input: HTTPInput?
+  private var closed = false
+  private var tail: UInt64 = 0
+  private var baseline: HTTPIdentityWitness?
+  private var revision: UInt64 = 0
+  private let serviceID: UInt16?
+  init(
+    request: HTTPRequest, identity: SourceIdentity, configuration: DVRConfiguration,
+    capacity: Int, serviceID: UInt16?
+  ) throws {
+    self.request = request
+    self.capacity = capacity
+    self.serviceID = serviceID
+    cache = try RemoteRecordingCache(identity: identity, configuration: configuration)
+  }
+  func openFresh() async throws -> OpenedInput {
+    let old = lock.withLock { input }
+    old?.cancel()
+    await old?.join()
+    let driver = try lock.withLock { () throws -> HTTPInput in
+      guard !closed else { throw InputFailure.cancelled }
+      let driver = HTTPInput(request: request, capacity: capacity, expected: baseline)
+      input = driver
+      tail = 0
+      revision += 1
+      return driver
+    }
+    do {
+      _ = try await withTaskCancellationHandler {
+        try await driver.open()
+      } onCancel: {
+        driver.cancel()
+      }
+      guard !Task.isCancelled else { throw InputFailure.cancelled }
+      lock.withLock { if case .http(let witness) = driver.identityWitness { baseline = witness } }
+      return try opened(reader: RemoteRecordingReader(owner: self, cursor: 0), clock: nil)
+    } catch {
+      driver.cancel()
+      await driver.join()
+      throw error
+    }
+  }
+  func makeReader(at time: PlaybackTime) async throws -> RecordingCacheAdmission {
+    let witness = lock.withLock { baseline }
+    guard witness?.rangeValidated == true, self.witness.evidence.confidence == .verified,
+      let reader = try cache.admit(at: time)
+    else { return .miss }
+    let source = reader.source
+    let end = source.info!(source.context).length
+    guard lock.withLock({ input != nil && tail == end }) else { return .miss }
+    let driver = RemoteRecordingReader(
+      owner: self, cursor: reader.clock.native.bootstrap_begin, replay: reader)
+    return .hit(try opened(reader: driver, clock: reader.clock), reader.clock)
+  }
+  private func opened(reader: RemoteRecordingReader, clock: DVRClockBinding?) throws -> OpenedInput
+  {
+    let analysis = try NativeAnalysis(identity: cache.identity, serviceID: serviceID)
+    return OpenedInput(
+      driver: reader, identity: cache.identity, analysis: analysis,
+      identityEvidence: reader.identityWitness.evidence, connection: lock.withLock { revision },
+      isPrimary: true, dvrClock: clock)
+  }
+  var capabilities: InputCapabilities {
+    lock.withLock { input?.capabilities ?? .init(finite: true, seekable: false, length: nil) }
+  }
+  var witness: InputWitness { lock.withLock { input?.identityWitness ?? .unobserved } }
+  func read(at cursor: UInt64, maximum: Int) -> InputRead {
+    let (input, tail) = lock.withLock { (self.input, self.tail) }
+    guard let input else { return .failure(.cancelled) }
+    if cursor < tail {
+      return cache.copy(at: cursor, maximum: maximum) ?? .failure(.ioError)
+    }
+    guard cursor == tail else { return .failure(.invalidRequest) }
+    let result = input.read(min(maximum, 4096))
+    if case .bytes(let data, let offset) = result {
+      cache.feed(data, at: offset)
+      lock.withLock { self.tail = offset + UInt64(data.count) }
+    }
+    return result
+  }
+  func seek(_ offset: Int64, whence: KirinoSeekWhence, cursor: UInt64) -> KirinoSeekResult {
+    let (input, tail) = lock.withLock { (self.input, self.tail) }
+    guard let input, let length = input.capabilities.length,
+      let position = inputSeekPosition(offset, whence: whence, cursor: cursor, length: length)
+    else {
+      return KirinoSeekResult(status: KIRINO_UNSUPPORTED, actual_offset: -1)
+    }
+    if position == tail || cache.copy(at: position, maximum: 1) != nil {
+      return KirinoSeekResult(status: KIRINO_OK, actual_offset: Int64(position))
+    }
+    let result = input.seek(Int64(position), whence: KIRINO_SEEK_SET)
+    if result.status == KIRINO_OK { lock.withLock { self.tail = UInt64(result.actual_offset) } }
+    return result
+  }
+  func interrupt() { lock.withLock { input }?.interrupt() }
+  func close() async {
+    let input = lock.withLock {
+      closed = true
+      let old = self.input
+      self.input = nil
+      return old
+    }
+    kirino_remote_cache_cancel(cache.handle)
+    input?.cancel()
+    await input?.join()
+  }
+  deinit { input?.cancel() }
+}
+private final class RemoteRecordingReader: InputDriver, @unchecked Sendable {
+  private let owner: RemoteRecordingInput
+  private let lock = NSLock()
+  private var cursor: UInt64
+  private var cancelled = false
+  private var replay: RemoteCacheReader?
+  init(owner: RemoteRecordingInput, cursor: UInt64, replay: RemoteCacheReader? = nil) {
+    self.owner = owner
+    self.cursor = cursor
+    self.replay = replay
+  }
+  var capabilities: InputCapabilities { owner.capabilities }
+  var identityWitness: InputWitness { owner.witness }
+  func open() async throws -> InputCapabilities { capabilities }
+  func read(_ maximum: Int) -> InputRead {
+    guard maximum > 0 else { return .failure(.invalidRequest) }
+    let (cancelled, cursor, replay) = lock.withLock { (self.cancelled, self.cursor, self.replay) }
+    guard !cancelled else { return .failure(.cancelled) }
+    var result = replay?.read(maximum) ?? owner.read(at: cursor, maximum: maximum)
+    if replay != nil, result == .end {
+      lock.withLock { self.replay = nil }
+      result = owner.read(at: cursor, maximum: maximum)
+    }
+    return lock.withLock {
+      guard !self.cancelled else { return .failure(.cancelled) }
+      if case .bytes(let data, let offset) = result { self.cursor = offset + UInt64(data.count) }
+      return result
+    }
+  }
+  func seek(_ offset: Int64, whence: KirinoSeekWhence) -> KirinoSeekResult {
+    lock.withLock {
+      guard !cancelled else { return .init(status: KIRINO_CANCELLED, actual_offset: -1) }
+      let result =
+        replay.map { $0.source.seek!($0.source.context, offset, whence) }
+        ?? owner.seek(offset, whence: whence, cursor: cursor)
+      if result.status == KIRINO_OK { cursor = UInt64(result.actual_offset) }
+      return result
+    }
+  }
+  func cancel() {
+    lock.withLock {
+      cancelled = true
+      if let replay { replay.source.cancel?(replay.source.context) }
+    }
+    owner.interrupt()
+  }
+  func interrupt() {
+    lock.withLock { if let replay { kirino_dvr_reader_interrupt(replay.handle) } }
+    owner.interrupt()
+  }
+}

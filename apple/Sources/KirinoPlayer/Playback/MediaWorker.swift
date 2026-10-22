@@ -128,7 +128,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     task = Task {
       let opened: Result<OpenedInput, Error>
       do {
-        let primary = try await source.open(purpose: purpose)
+        let primary = try await source.open(purpose: purpose, seekTo: seekTo)
         lock.withLock { input = primary.driver }
         try await prepareTimingInput(source, primary: primary)
         opened = .success(primary)
@@ -201,7 +201,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   deinit { cancel() }
 
   private func prepareTimingInput(_ prepared: PreparedSource, primary: OpenedInput) async throws {
-    guard !prepared.isDVR else { return }
+    guard !prepared.isDVR, primary.dvrClock == nil else { return }
     let raw = primary.driver.capabilities
     guard raw.finite, raw.seekable, raw.length != nil,
       primary.identityEvidence.confidence == .verified, !isCancelled

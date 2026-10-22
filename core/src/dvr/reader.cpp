@@ -19,6 +19,8 @@ KirinoDVRReader::KirinoDVRReader(KirinoDVR *d, KirinoDVRPosition p, KirinoDVRClo
 }
 
 KirinoDVRReader::~KirinoDVRReader() {
+  if (remote)
+    return;
   {
     std::lock_guard lock(owner->mutex);
     --owner->reader_count;
@@ -27,6 +29,8 @@ KirinoDVRReader::~KirinoDVRReader() {
 }
 
 KirinoSourceInfo KirinoDVRReader::info() const {
+  if (remote)
+    return remote->info();
   std::lock_guard lock(owner->mutex);
   bool finite = owner->finished || owner->window.state == KIRINO_DVR_SEALED;
   auto boundary =
@@ -38,6 +42,8 @@ KirinoSourceInfo KirinoDVRReader::info() const {
 }
 
 KirinoReadResult KirinoDVRReader::read(uint8_t *bytes, size_t maximum) {
+  if (remote)
+    return remote->read(bytes, maximum);
   if (!bytes || !maximum)
     return {KIRINO_INVALID_DATA, 0, cursor};
   std::unique_lock lock(owner->mutex);
@@ -90,6 +96,8 @@ KirinoReadResult KirinoDVRReader::read(uint8_t *bytes, size_t maximum) {
 }
 
 KirinoSeekResult KirinoDVRReader::seek(int64_t offset, KirinoSeekWhence whence) {
+  if (remote)
+    return remote->seek(offset, whence);
   std::lock_guard lock(owner->mutex);
   if (clock.dvr_id != owner->id)
     return {KIRINO_SOURCE_CHANGED, -1};
@@ -117,6 +125,12 @@ KirinoSeekResult KirinoDVRReader::seek(int64_t offset, KirinoSeekWhence whence) 
 }
 
 void KirinoDVRReader::cancel() {
+  if (remote) {
+    std::lock_guard lock(remote->owner->mutex);
+    remote->cancelled = true;
+    remote->reason = KIRINO_DVR_CANCELLED;
+    return;
+  }
   std::lock_guard lock(owner->mutex);
   cancelled = true;
   reason = KIRINO_DVR_CANCELLED;
@@ -204,6 +218,10 @@ KirinoSource kirino_dvr_reader_source(KirinoDVRReader *r) {
 KirinoDVRReason kirino_dvr_reader_reason(const KirinoDVRReader *r) {
   if (!r)
     return KIRINO_DVR_POSITION_UNAVAILABLE;
+  if (r->remote) {
+    std::lock_guard lock(r->remote->owner->mutex);
+    return r->remote->reason;
+  }
   std::lock_guard lock(r->owner->mutex);
   return r->reason;
 }
@@ -211,6 +229,11 @@ KirinoDVRReason kirino_dvr_reader_reason(const KirinoDVRReader *r) {
 void kirino_dvr_reader_interrupt(KirinoDVRReader *r) {
   if (!r)
     return;
+  if (r->remote) {
+    std::lock_guard lock(r->remote->owner->mutex);
+    r->remote->interrupted = true;
+    return;
+  }
   std::lock_guard lock(r->owner->mutex);
   r->interrupted = true;
   r->owner->changed.notify_all();

@@ -125,6 +125,7 @@ final class PreparedSource: @unchecked Sendable {
   let source: PlaybackSource
   private let capacity: Int
   private let sharedLive: LiveInputSession?
+  private let remoteRecording: RemoteRecordingInput?
   private let dvr: DVRPlaybackSource?
   private var dvrActive = false
   private let serviceID: UInt16?
@@ -135,16 +136,30 @@ final class PreparedSource: @unchecked Sendable {
   private var latestFormat: KirinoInputInfo?
   private var latestTime: RecordingTimeInformation?
   private var baseline: InputWitness?
-  init(_ source: PlaybackSource, serviceID: UInt16? = nil, capacity: Int = 65536) throws {
+  init(
+    _ source: PlaybackSource, serviceID: UInt16? = nil, capacity: Int = 65536,
+    buffering: DVRConfiguration? = nil
+  ) throws {
     sharedLive = nil
     dvr = nil
     self.source = source
     self.capacity = capacity
     self.serviceID = serviceID
-    identity = try SourceIdentity()
+    let identity = try SourceIdentity()
+    self.identity = identity
+    if case .http(let request) = source, request.kind == .recording,
+      let buffering, buffering.buffers.pastBufferBytes > 0
+    {
+      remoteRecording = try RemoteRecordingInput(
+        request: request, identity: identity,
+        configuration: buffering, capacity: capacity, serviceID: serviceID)
+    } else {
+      remoteRecording = nil
+    }
   }
   init(sharedLive: LiveInputSession, serviceID: UInt16? = nil) throws {
     source = .http(sharedLive.request)
+    remoteRecording = nil
     dvr = nil
     self.sharedLive = sharedLive
     capacity = 0
@@ -153,6 +168,7 @@ final class PreparedSource: @unchecked Sendable {
   }
   init(dvr: DVRPlaybackSource) {
     self.dvr = dvr
+    remoteRecording = nil
     dvrActive = true
     sharedLive = dvr.input
     source = .http(dvr.input.request)
@@ -178,7 +194,7 @@ final class PreparedSource: @unchecked Sendable {
     return false
   }
   var sourceID: PlaybackSourceID { lock.withLock { identity.id } }
-  func open(purpose: OpenPurpose) async throws -> OpenedInput {
+  func open(purpose: OpenPurpose, seekTo: PlaybackTime? = nil) async throws -> OpenedInput {
     guard !Task.isCancelled else { throw InputFailure.cancelled }
     if let playback = currentDVR {
       if purpose == .liveReconnect {
@@ -211,6 +227,21 @@ final class PreparedSource: @unchecked Sendable {
         await lease.driver.join()
         throw error
       }
+    }
+    if let remoteRecording, purpose != .durationProbe {
+      let opened: OpenedInput
+      if purpose == .recordingSeek, let seekTo,
+        case .hit(let hit, _) = try await remoteRecording.makeReader(at: seekTo)
+      {
+        opened = hit
+      } else {
+        opened = try await remoteRecording.openFresh()
+      }
+      lock.withLock {
+        connection = opened.connection
+        if baseline == nil { baseline = opened.driver.identityWitness }
+      }
+      return opened
     }
     let owner = try lock.withLock { () throws -> (SourceIdentity, UInt64, InputWitness?) in
       guard connection < UInt64.max else { throw InputFailure.noMemory }
@@ -270,6 +301,7 @@ final class PreparedSource: @unchecked Sendable {
       throw error
     }
   }
+  func shutdown() async { await remoteRecording?.close() }
   func capabilities(
     for opened: OpenedInput, format: KirinoInputInfo? = nil,
     time: KirinoRecordingTimeInfo? = nil

@@ -1245,6 +1245,48 @@ public actor PlaybackSession {
     return try await prepare(prepared, serviceID: serviceID)
   }
 
+  public private(set) var dvrSession: DVRSession?
+  public func prepare(
+    _ source: PlaybackSource, buffering: PlaybackBufferConfiguration,
+    resourceLimits: DVRResourceLimits = .init(), service: PlaybackServiceSelector = .automatic
+  )
+    async throws -> PlaybackCatalog
+  {
+    recordUserOperation()
+    guard service.tsServiceID != 0 else { throw PlaybackFailure.invalidValue }
+    let configuration = DVRConfiguration(buffers: buffering, resourceLimits: resourceLimits)
+    _ = try configuration.native
+    if case .http(let request) = source, request.kind == .live, buffering.pastBufferBytes > 0 {
+      let queueBytes = max(
+        limits.inputBufferBytes, min(4 * 1024 * 1024, resourceLimits.maxTotalBytes / 16))
+      let (parent, overflow) = resourceLimits.maxTotalBytes.addingReportingOverflow(
+        queueBytes * 2 + limits.inputBufferBytes)
+      guard !overflow else { throw DVRFailure.invalidConfiguration }
+      let input = try LiveInputSession(
+        request: request,
+        configuration: .init(
+          maxTotalBytes: parent,
+          inputBufferBytes: limits.inputBufferBytes, liveReaderBytes: queueBytes,
+          dvrIngressBytes: queueBytes))
+      let owner = try DVRSession(configuration: configuration)
+      let prepared = try PreparedSource(sharedLive: input, serviceID: service.tsServiceID)
+      do {
+        async let capture: Void = owner.start(input)
+        async let catalog = prepare(prepared, serviceID: service.tsServiceID, ownedDVR: owner)
+        let (_, result) = try await (capture, catalog)
+        return result
+      } catch {
+        _ = await owner.cancel()
+        throw error
+      }
+    }
+    return try await prepare(
+      PreparedSource(
+        source, serviceID: service.tsServiceID,
+        capacity: limits.inputBufferBytes, buffering: configuration), serviceID: service.tsServiceID
+    )
+  }
+
   public func prepare(_ input: LiveInputSession, service: PlaybackServiceSelector = .automatic)
     async throws -> PlaybackCatalog
   {
@@ -1255,9 +1297,12 @@ public actor PlaybackSession {
       PreparedSource(sharedLive: input, serviceID: serviceID), serviceID: serviceID)
   }
 
-  private func prepare(_ prepared: PreparedSource, serviceID: UInt16?) async throws
-    -> PlaybackCatalog
+  private func prepare(_ prepared: PreparedSource, serviceID: UInt16?, ownedDVR: DVRSession? = nil)
+    async throws -> PlaybackCatalog
   {
+    let previousSource = source
+    let previousDVR = dvrSession
+    dvrSession = ownedDVR
     advanceSourceIncarnation()
     let oldPiPBinding = pipBinding
     liveReconnect?.task.cancel()
@@ -1290,6 +1335,8 @@ public actor PlaybackSession {
     await output.setRouteBlocked(audioRoute.blocksOutput, revision: audioRouteGateRevision)
     await applyRate()
     await joined.value
+    await previousSource?.shutdown()
+    if let previousDVR { _ = await previousDVR.cancel() }
     guard token == generation else { throw PlaybackFailure.cancelled }
     await output.flushAudio(revision: audioRevision)
     let flushed = await output.flush(at: .zero, epoch: epoch)
@@ -1805,6 +1852,9 @@ public actor PlaybackSession {
   }
   public func stop() async {
     recordUserOperation()
+    let previousSource = source
+    let previousDVR = dvrSession
+    dvrSession = nil
     advanceSourceIncarnation()
     let oldPiPBinding = pipBinding
     commandIntent = .stopped
@@ -1831,6 +1881,8 @@ public actor PlaybackSession {
     await output.setRouteBlocked(audioRoute.blocksOutput, revision: audioRouteGateRevision)
     await applyRate()
     await joined.value
+    await previousSource?.shutdown()
+    if let previousDVR { _ = await previousDVR.cancel() }
     guard token == generation else { return }
     await output.flush(at: .zero, epoch: epoch)
     await informationExecutor.reset()

@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 typedef struct KirinoDVR KirinoDVR;
+typedef struct KirinoRemoteCache KirinoRemoteCache;
 typedef struct KirinoDVRBytes KirinoDVRBytes;
 typedef struct KirinoDVRSnapshot KirinoDVRSnapshot;
 typedef struct KirinoDVRReader KirinoDVRReader;
@@ -111,6 +112,17 @@ typedef struct {
   bool completed;
 } KirinoDVREdgeResult;
 
+KirinoStatus kirino_remote_cache_create(KirinoSourceIdentity *, uint64_t past_bytes,
+                                        const KirinoDVRLimits *, KirinoRemoteCache **);
+void kirino_remote_cache_retain(KirinoRemoteCache *);
+void kirino_remote_cache_release(KirinoRemoteCache *);
+void kirino_remote_cache_cancel(KirinoRemoteCache *);
+KirinoStatus kirino_remote_cache_feed(KirinoRemoteCache *, const uint8_t *, size_t,
+                                      uint64_t raw_offset);
+KirinoStatus kirino_remote_cache_reader_create(KirinoRemoteCache *, KirinoTime,
+                                               KirinoDVRReaderResult *);
+KirinoReadResult kirino_remote_cache_copy(KirinoRemoteCache *, uint64_t raw_offset, uint8_t *,
+                                          size_t);
 KirinoStatus kirino_dvr_live_edge(KirinoDVR *, const KirinoDVRPlaybackSelection *,
                                   KirinoDVREdgeResult *);
 KirinoStatus kirino_dvr_complete_catch_up(KirinoDVR *, const KirinoDVRPlaybackSelection *,
@@ -223,6 +235,7 @@ typedef struct {
 } KirinoDVRMemoryUsage;
 
 KirinoStatus kirino_dvr_memory_usage(KirinoDVR *, KirinoDVRMemoryUsage *);
+KirinoStatus kirino_remote_cache_memory_usage(KirinoRemoteCache *, KirinoDVRMemoryUsage *);
 KirinoStatus kirino_dvr_bind_source(KirinoDVR *, KirinoSourceID raw_source, uint64_t reception_id,
                                     uint64_t connection_revision);
 KirinoStatus kirino_dvr_feed(KirinoDVR *, const uint8_t *, size_t, uint64_t source_offset);

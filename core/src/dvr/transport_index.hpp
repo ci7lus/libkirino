@@ -118,6 +118,8 @@ public:
   uint64_t playable_end(uint64_t begin, uint64_t end) const;
   bool history_intervals(const KirinoDVRPosition &, uint64_t begin, uint64_t end,
                          std::vector<KirinoTSSavedRange> &, size_t maximum) const;
+  std::optional<std::pair<uint64_t, size_t>> raw_packet(uint64_t normalized) const;
+  uint64_t retained_normalized(uint64_t raw_begin, uint64_t fallback) const;
   std::optional<uint64_t> resolve_raw(uint64_t) const;
 };
 } // namespace kirino::dvr

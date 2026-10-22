@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "archive.hpp"
+#include "remote_cache.hpp"
 
 struct KirinoDVRReader {
   std::atomic<size_t> references{1};
-  KirinoDVR *owner;
+  KirinoDVR *owner = nullptr;
+  std::unique_ptr<kirino::dvr::RemoteReader> remote;
   KirinoDVRPosition requested;
   KirinoDVRClockBinding clock;
   uint64_t cursor;
@@ -12,6 +14,9 @@ struct KirinoDVRReader {
   bool cancelled = false, interrupted = false;
   std::shared_ptr<kirino::dvr::Lease> parent_lease, reader_lease;
   KirinoDVRReader(KirinoDVR *, KirinoDVRPosition, KirinoDVRClockBinding);
+
+  explicit KirinoDVRReader(std::unique_ptr<kirino::dvr::RemoteReader> r) : remote(std::move(r)) {}
+
   ~KirinoDVRReader();
   KirinoReadResult read(uint8_t *, size_t);
   KirinoSeekResult seek(int64_t, KirinoSeekWhence);

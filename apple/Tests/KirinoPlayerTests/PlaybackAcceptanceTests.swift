@@ -312,6 +312,17 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     XCTAssertGreaterThan(result.frames.filter { $0.width == 640 && $0.pts > 2.25 }.count, 0)
   }
 
+  func testPMTChangePreservesCompleteOldAndNewVideoFields() async throws {
+    let result = try await collect("pmt")
+    XCTAssertEqual(
+      result.frames.filter { $0.kind == "video" && $0.tsPID == 0x100 }.count, 120,
+      "old PMT video fields must drain before successor production")
+    XCTAssertEqual(
+      result.frames.filter { $0.kind == "video" && $0.tsPID == 0x200 }.count, 120,
+      "new PMT video fields must remain complete")
+    XCTAssertTrue(result.ended)
+  }
+
   func testPMTChangeSelectsNewNativePIDs() async throws {
     let result = try await collect("pmt")
     for id: Int32 in [0x200, 0x201] {

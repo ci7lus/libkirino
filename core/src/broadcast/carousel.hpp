@@ -34,6 +34,7 @@ struct ChangeSet {
   CarouselStatus status = CarouselStatus::incomplete;
   bool content_changed = false, progress_changed = false, state_changed = false;
   uint16_t module_id = 0;
+  std::vector<uint16_t> changed_modules;
   std::shared_ptr<const CompletedModule> completed;
 };
 
@@ -74,6 +75,9 @@ class Carousel {
 
   std::shared_ptr<BroadcastBudget> budget_;
   CarouselLimits limits_;
+  std::vector<std::byte> accepted_dii_wire_;
+  std::unique_ptr<BroadcastLease> accepted_dii_lease_;
+  uint64_t cached_roster_revision_ = 0;
   std::optional<ComponentContext> scope_;
   std::map<uint16_t, ModuleState> modules_;
   std::unique_ptr<BroadcastLease> roster_lease_;
@@ -92,7 +96,7 @@ class Carousel {
                                std::optional<CarouselCapacityEvidence> = std::nullopt);
   CarouselStatus complete_module(ModuleState &, const ComponentContext &,
                                  const KirinoBroadcastStamp &);
-  CarouselStatus accept_impl(const ParseResult &, const KirinoBroadcastStamp &);
+  CarouselStatus accept_impl(const ParseResult &, const KirinoBroadcastStamp &, ChangeSet &);
 
   static size_t completion_cost(const ModuleState &module) {
     return sizeof(CompletedModule) + 128 + module.info.descriptor_bytes.capacity() * 3 +

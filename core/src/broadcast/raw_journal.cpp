@@ -115,7 +115,7 @@ bool RawJournal::append(TSSectionObservation section) {
     note_loss(RawLoss::capacity);
     return false;
   }
-  owned->lease = budget_->reserve(cost);
+  owned->lease = budget_->reserve(cost, nullptr, false, LeaseKind::storage, LeaseCategory::raw);
   owned->bytes = std::move(section.bytes);
   auto &v = owned->view;
   v.pid = section.pid;

@@ -88,6 +88,9 @@ make_projection(KirinoBroadcast &b, std::shared_ptr<const ModuleMetadata> metada
   projection->view.key = public_key(projection->metadata->key);
   projection->view.metadata_revision = projection->metadata->revision;
   for (const auto &r : projection->metadata->resources) {
+    kirino::analysis::count_work(kirino::analysis::Work::resource_metadata_copies);
+    kirino::analysis::count_work(kirino::analysis::Work::resource_metadata_copy_bytes,
+                                 sizeof(KirinoResourceView));
     auto begin = projection->parameters.size();
     for (const auto &[name, value] : r.content_type_parameters)
       projection->parameters.push_back({text(name), text(value)});
@@ -151,6 +154,7 @@ KirinoStatus kirino_broadcast_module_key(KirinoBroadcast *b, const KirinoModuleS
   *out = {};
   return kirino::api::boundary([&] {
     std::lock_guard serial(b->process_mutex);
+    BroadcastWorkScope measured{b->work_counters};
     std::lock_guard control(b->ingress_mutex);
     if (!(b->request.mask & KIRINO_BROADCAST_RESOURCES) ||
         b->generation != b->processed_generation ||
@@ -180,6 +184,7 @@ KirinoStatus kirino_broadcast_acquire_module(KirinoBroadcast *b, const KirinoMod
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
     std::lock_guard serial(b->process_mutex);
+    BroadcastWorkScope measured{b->work_counters};
     uint64_t loss;
     {
       std::lock_guard control(b->ingress_mutex);
@@ -476,6 +481,7 @@ KirinoStatus kirino_broadcast_module_metadata(KirinoBroadcast *b, const KirinoMo
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
     std::lock_guard serial(b->process_mutex);
+    BroadcastWorkScope measured{b->work_counters};
     {
       std::lock_guard control(b->ingress_mutex);
       out->state = current_scope(*b, *key);

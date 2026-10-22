@@ -4,6 +4,7 @@
 #include "event_journal.hpp"
 #include "resource_access.hpp"
 #include <algorithm>
+#include <chrono>
 using namespace kirino::broadcast;
 
 namespace {
@@ -168,18 +169,23 @@ void KirinoBroadcast::count_resources(CarouselEntry &entry, const PublishedModul
 }
 
 void KirinoBroadcast::prune_resources(CarouselEntry &entry, std::optional<uint16_t> id) {
-  for (auto it = entry.resources.begin(); it != entry.resources.end();) {
-    if (id && it->first != *id) {
-      ++it;
-      continue;
-    }
+  auto check = [&](auto it) {
+    kirino::analysis::count_work(kirino::analysis::Work::module_visits);
+    kirino::analysis::count_work(kirino::analysis::Work::resource_comparisons);
     auto current = entry.state->completed(it->first);
     if (!current || current->key != it->second->module->key) {
       count_resources(entry, *it->second, false);
-      it = entry.resources.erase(it);
-    } else
-      ++it;
+      return entry.resources.erase(it);
+    }
+    return std::next(it);
+  };
+  if (id) {
+    if (auto found = entry.resources.find(*id); found != entry.resources.end())
+      check(found);
+    return;
   }
+  for (auto it = entry.resources.begin(); it != entry.resources.end();)
+    it = check(it);
 }
 
 void KirinoBroadcast::build_module_resources(CarouselEntry &entry,
@@ -195,6 +201,7 @@ void KirinoBroadcast::build_module_resources(CarouselEntry &entry,
   auto old_count = found == entry.resources.end() ? 0 : found->second->resource_count();
   effective.max_module_resources = std::min(
       limits.max_module_resources, limits.max_resources - (published_resource_count - old_count));
+  kirino::analysis::count_work(kirino::analysis::Work::module_visits);
   result->outcome = build_resources(result->module, *budget, effective);
   if (found != entry.resources.end())
     count_resources(entry, *found->second, false);
@@ -347,8 +354,13 @@ bool KirinoBroadcast::process_carousel(Ingress &item, KirinoBroadcastStamp stamp
                           change.status == CarouselStatus::crc_mismatch ||
                           change.status == CarouselStatus::conflict))
       entry->wire_fault_reasons |= KIRINO_ACQUISITION_REASON_INVALID;
-    if (change.content_changed)
-      prune_resources(*entry, table == 0x3b ? std::nullopt : std::optional(change.module_id));
+    if (change.content_changed) {
+      if (table == 0x3b) {
+        for (auto id : change.changed_modules)
+          prune_resources(*entry, id);
+      } else
+        prune_resources(*entry, change.module_id);
+    }
     if (table == 0x3b && (change.content_changed || change.state_changed))
       announce_roster(*entry, change.state_changed);
     if (change.completed)
@@ -494,6 +506,28 @@ void KirinoBroadcast::note_gap(uint32_t reason) {
 void KirinoBroadcast::enqueue(const TSSectionObservation &section,
                               std::shared_ptr<const kirino::analysis::SectionData> receipt,
                               KirinoServiceID service) {
+  struct Measure {
+    KirinoBroadcast &owner;
+    std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+
+    ~Measure() {
+      auto nanos = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - begin)
+                                .count());
+      constexpr uint64_t bounds[] = {1000, 10000, 100000, 500000, 1000000, 2000000, 5000000};
+      size_t bin = 0;
+      while (bin < 7 && nanos > bounds[bin])
+        ++bin;
+      owner.handoff_bins[bin].fetch_add(1, std::memory_order_relaxed);
+      owner.handoff_calls.fetch_add(1, std::memory_order_relaxed);
+      owner.handoff_total_ns.fetch_add(nanos, std::memory_order_relaxed);
+      auto maximum = owner.handoff_max_ns.load(std::memory_order_relaxed);
+      while (maximum < nanos && !owner.handoff_max_ns.compare_exchange_weak(
+                                    maximum, nanos, std::memory_order_relaxed)) {
+      }
+    }
+  } measured{*this};
+
   std::lock_guard lock(ingress_mutex);
   if (!request.mask)
     return;
@@ -514,20 +548,35 @@ void KirinoBroadcast::enqueue(const TSSectionObservation &section,
     return;
   if (section.gap_before)
     gap_locked(KIRINO_ACQUISITION_REASON_INCOMPLETE);
-  auto drop = [&] {
+  auto drop = [&](int kind) {
+    if (kind == 0)
+      ++diagnostics.ingress_retired_drops;
+    else if (kind == 1)
+      ++diagnostics.ingress_capacity_drops;
+    else
+      ++diagnostics.ingress_budget_drops;
+    diagnostics.last_drop_epoch = observation.acquisition_epoch;
+    diagnostics.last_drop_offset = section.source_offset;
     ++diagnostics.ingress_dropped;
     ++diagnostics.revision;
     gap_locked(KIRINO_ACQUISITION_REASON_LIMIT);
   };
-  if (!retired_ingress.empty() || ingress.size() >= limits.max_ingress_sections ||
+  if (!retired_ingress.empty()) {
+    drop(0);
+    return;
+  }
+  if (ingress.size() >= limits.max_ingress_sections ||
       section.bytes.size() > limits.max_ingress_bytes - ingress_bytes) {
-    drop();
+    drop(1);
     return;
   }
   try {
     Ingress item;
-    item.lease = budget->reserve(sizeof(Ingress) + section.bytes.size());
+    item.lease = budget->reserve(sizeof(Ingress) + section.bytes.size(), nullptr, false,
+                                 LeaseKind::storage, LeaseCategory::ingress);
     item.section = section;
+    handoff_bytes.fetch_add(section.bytes.size(), std::memory_order_relaxed);
+    kirino::analysis::count_work(kirino::analysis::Work::ingress_copy_bytes, section.bytes.size());
     item.service = service;
     item.receipt = std::move(receipt);
     ingress.push_back(std::move(item));
@@ -535,14 +584,15 @@ void KirinoBroadcast::enqueue(const TSSectionObservation &section,
   } catch (const kirino::api::Error &error) {
     if (error.status != KIRINO_LIMIT)
       throw;
-    drop();
+    drop(2);
   } catch (const std::bad_alloc &) {
-    drop();
+    drop(2);
   }
 }
 
 void KirinoBroadcast::process(size_t max_sections) {
   std::lock_guard writer(process_mutex);
+  BroadcastWorkScope measured{work_counters};
   std::deque<Ingress> work, retired;
   CatalogRequest current;
   KirinoObservationID id;

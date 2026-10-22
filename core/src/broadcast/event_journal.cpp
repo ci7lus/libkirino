@@ -95,7 +95,7 @@ CarouselStatus EventJournal::accept(std::span<const std::byte> wire,
     loss_reasons_ |= KIRINO_BROADCAST_GAP_OVERFLOW;
     return CarouselStatus::capacity_exceeded;
   }
-  auto work = budget_->reserve(required);
+  auto work = budget_->reserve(required, nullptr, false, LeaseKind::storage, LeaseCategory::event);
   work->commit_metadata(required);
   auto parsed = parse_dsmcc(wire, context);
   if (parsed.status != CarouselStatus::accepted || parsed.message.kind != CarouselMessageKind::es) {
@@ -199,7 +199,8 @@ CarouselStatus EventJournal::accept(std::span<const std::byte> wire,
         auto cost = record_bytes(*record);
         if (count > limits_.max_events || cost > limits_.max_event_bytes)
           throw api::Error{KIRINO_LIMIT};
-        record->lease = budget_->reserve(cost);
+        record->lease =
+            budget_->reserve(cost, nullptr, false, LeaseKind::storage, LeaseCategory::event);
         record->lease->commit_metadata(cost);
         history_.push_back(record);
         event_count_ += count;

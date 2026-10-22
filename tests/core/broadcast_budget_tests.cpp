@@ -57,6 +57,31 @@ int main() {
     work->commit_metadata(128);
     auto wire = categorized->reserve(896);
     CHECK_EQ(categorized->retained_bytes(), 1024);
+    {
+      auto measured = std::make_shared<BroadcastBudget>(4096, 8, 4096, 8, 8, 1024);
+      auto wire_charge =
+          measured->reserve(128, nullptr, false, LeaseKind::storage, LeaseCategory::wire);
+      wire_charge->resize(256);
+      wire_charge->commit_metadata(256);
+      auto metadata_charge = measured->reserve(64);
+      metadata_charge->commit_metadata(64);
+      auto copied_charge = measured->reserve(32, nullptr, false, LeaseKind::copied_bytes);
+      auto usage = measured->usage();
+      CHECK_EQ(usage.wire_bytes, 256);
+      CHECK_EQ(usage.metadata_storage_bytes, 64);
+      CHECK_EQ(usage.metadata_bytes, 320);
+      CHECK_EQ(usage.copied_bytes, 32);
+      CHECK_EQ(usage.retained_bytes, 352);
+      CHECK_EQ(usage.control_bytes + usage.metadata_storage_bytes + usage.wire_bytes +
+                   usage.expanded_bytes + usage.ingress_bytes + usage.raw_bytes +
+                   usage.event_bytes + usage.copied_bytes,
+               usage.retained_bytes);
+      copied_charge.reset();
+      metadata_charge.reset();
+      wire_charge.reset();
+      CHECK_EQ(measured->usage().retained_bytes, 0);
+      CHECK_EQ(measured->usage().wire_bytes, 0);
+    }
     std::cout << "Broadcast owner budget checks passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

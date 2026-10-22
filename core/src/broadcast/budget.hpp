@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "api/status_boundary.hpp"
+#include <array>
+#include <kirino/broadcast.h>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -8,6 +10,7 @@
 
 namespace kirino::broadcast {
 enum class LeaseKind { storage, reservation, waiter, copied_bytes };
+enum class LeaseCategory { control, metadata, wire, expanded, ingress, raw, event, copied };
 class BroadcastBudget;
 
 class BroadcastLease {
@@ -36,9 +39,11 @@ class BroadcastBudget : public std::enable_shared_from_this<BroadcastBudget> {
   struct Entry {
     size_t bytes, handles;
     bool metadata = false;
+    LeaseCategory category = LeaseCategory::control;
   };
 
   std::unordered_map<const void *, Entry> retained_;
+  std::array<size_t, 8> categories_{};
   size_t bytes_ = 0, handles_ = 0, metadata_ = 0;
   void release(const void *, bool public_handle, LeaseKind) noexcept;
   void resize(const void *, size_t, std::optional<bool> metadata = std::nullopt);
@@ -52,7 +57,9 @@ public:
 
   std::unique_ptr<BroadcastLease> reserve(size_t bytes, const void *owner = nullptr,
                                           bool public_handle = false,
-                                          LeaseKind kind = LeaseKind::storage);
+                                          LeaseKind kind = LeaseKind::storage,
+                                          LeaseCategory category = LeaseCategory::control);
+  KirinoBroadcastRetention usage() const;
   size_t metadata_bytes() const;
   size_t retained_bytes() const;
 

@@ -8,6 +8,7 @@ import MachO
 
 struct Options {
   let scenario: String
+  let broadcastMode: String
   let gain: Float
   let fixture: URL
   let duration: Double
@@ -39,6 +40,10 @@ struct Options {
     }
     audible = audio == "audible"
     scenario = values["--scenario"] ?? "playback"
+    broadcastMode = values["--broadcast-mode"] ?? "collection"
+    guard ["collection", "metadata", "bodies", "isolation"].contains(broadcastMode) else {
+      throw NSError(domain: "PlaybackProbe", code: 2)
+    }
     if let value = values["--gain"], Float(value) == nil {
       throw NSError(domain: "PlaybackProbe", code: 2)
     }
@@ -47,7 +52,10 @@ struct Options {
       throw NSError(domain: "PlaybackProbe", code: 2)
     }
     guard
-      ["playback", "live-pause", "captions", "display-observation", "image-capture"].contains(
+      [
+        "playback", "live-pause", "captions", "display-observation", "image-capture",
+        "broadcast-data",
+      ].contains(
         scenario)
     else {
       throw NSError(domain: "PlaybackProbe", code: 2)
@@ -278,9 +286,11 @@ func residentBytes() -> UInt64? {
     self.window = window
   }
   private func run() async {
-    if ["captions", "display-observation", "image-capture"].contains(options.scenario) {
+    if ["captions", "display-observation", "image-capture", "broadcast-data"].contains(
+      options.scenario)
+    {
       exitCode =
-        await runPresentationScenario(
+        await runSpecializedScenario(
           options: options,
           show: { session in
             self.show(session)

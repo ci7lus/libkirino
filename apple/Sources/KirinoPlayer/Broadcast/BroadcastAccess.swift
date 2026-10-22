@@ -45,6 +45,10 @@ struct BroadcastWork: Sendable, Equatable {
   var bodyCopyBytes: UInt64 = 0
   var metadataCopyBytes: UInt64 = 0
   var cacheHits: UInt64 = 0
+  var cacheKeyHashTargets: UInt64 = 0
+  var cacheKeyEqualityTargets: UInt64 = 0
+  var queueWait = BroadcastLatency()
+  var coordinatorHandling = BroadcastLatency()
 }
 final class BroadcastWorkCounter: @unchecked Sendable {
   private let lock = NSLock()
@@ -57,6 +61,10 @@ final class BroadcastWorkCounter: @unchecked Sendable {
       work.metadataCopyBytes &+= UInt64(bytes)
     }
   }
+  func hashedKey() { lock.withLock { work.cacheKeyHashTargets &+= 1 } }
+  func comparedKey() { lock.withLock { work.cacheKeyEqualityTargets &+= 1 } }
+  func queued(_ nanos: UInt64) { lock.withLock { work.queueWait.record(nanos) } }
+  func coordinated(_ nanos: UInt64) { lock.withLock { work.coordinatorHandling.record(nanos) } }
   func hit() { lock.withLock { work.cacheHits &+= 1 } }
 }
 final class NativeBroadcastBundle: @unchecked Sendable {
@@ -97,18 +105,23 @@ struct BroadcastResourceIndex: Sendable {
     let ordinal: Int
     var ambiguous: Bool
   }
-  private var values: [BroadcastResourceKey: Selected] = [:]
+  private let work: BroadcastWorkCounter
+  init(work: BroadcastWorkCounter = BroadcastWorkCounter()) { self.work = work }
+  private func measured(_ key: BroadcastResourceKey) -> BroadcastMeasuredKey<BroadcastResourceKey> {
+    .init(value: key, work: work)
+  }
+  private var values: [BroadcastMeasuredKey<BroadcastResourceKey>: Selected] = [:]
   mutating func insert(_ ordinal: Int, for descriptor: BroadcastResourceMetadata) {
-    if var selected = values[descriptor.key] {
+    if var selected = values[measured(descriptor.key)] {
       selected.ambiguous = true
-      values[descriptor.key] = selected
+      values[measured(descriptor.key)] = selected
     } else {
-      values[descriptor.key] = Selected(
+      values[measured(descriptor.key)] = Selected(
         descriptor: descriptor, ordinal: ordinal, ambiguous: false)
     }
   }
   func ordinal(for descriptor: BroadcastResourceMetadata) -> Int? {
-    guard let selected = values[descriptor.key], !selected.ambiguous,
+    guard let selected = values[measured(descriptor.key)], !selected.ambiguous,
       selected.descriptor == descriptor
     else { return nil }
     return selected.ordinal
@@ -161,7 +174,7 @@ final class BroadcastMetadataStorage: Sendable {
     }
     var copied: [BroadcastResourceMetadata] = []
     copied.reserveCapacity(native.count)
-    var lookup = BroadcastResourceIndex()
+    var lookup = BroadcastResourceIndex(work: work)
     for value in native {
       guard BroadcastModuleKey(value.module) == key else { throw BroadcastAccessError.stale }
       let parameters = UnsafeBufferPointer(

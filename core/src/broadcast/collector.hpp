@@ -4,6 +4,7 @@
 #include "catalog.hpp"
 #include "module_resources.hpp"
 #include "raw_journal.hpp"
+#include "work.hpp"
 #include <atomic>
 #include <deque>
 #include <list>
@@ -40,6 +41,10 @@ struct KirinoBroadcast {
   KirinoBroadcastLimits limits;
   std::shared_ptr<kirino::broadcast::BroadcastBudget> budget;
   mutable std::mutex ingress_mutex;
+  KirinoBroadcastWorkCounters work_counters{};
+  std::array<std::atomic<uint64_t>, 8> handoff_bins{};
+  std::atomic<uint64_t> handoff_bytes{0};
+  std::atomic<uint64_t> handoff_calls{0}, handoff_total_ns{0}, handoff_max_ns{0};
   std::mutex process_mutex;
   KirinoAnalysis *attached = nullptr;
   kirino::broadcast::CatalogRequest request;

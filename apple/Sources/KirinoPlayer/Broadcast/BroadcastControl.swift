@@ -20,8 +20,8 @@ private final class BroadcastPump {
   let timer: DispatchSourceTimer
   init(_ collector: NativeBroadcastCollector) {
     timer = DispatchSource.makeTimerSource(
-      queue: DispatchQueue(label: "org.libkirino.broadcast-collector"))
-    timer.schedule(deadline: .now(), repeating: .milliseconds(10))
+      queue: DispatchQueue(label: "org.libkirino.broadcast-collector", qos: .userInitiated))
+    timer.schedule(deadline: .now(), repeating: .milliseconds(1))
     timer.setEventHandler { _ = kirino_broadcast_process(collector.handle, 0) }
     timer.resume()
   }
@@ -69,6 +69,7 @@ final class BroadcastControl: @unchecked Sendable {
           failure = error as? BroadcastAccessError ?? .limited
         }
       }
+      if active, failure == nil, let collector { pump = BroadcastPump(collector) }
       return BroadcastCommand(control: self, request: request, token: token)
     }
   }
@@ -82,7 +83,7 @@ final class BroadcastControl: @unchecked Sendable {
         failure = status == KIRINO_LIMIT ? .limited : .nativeStatus(Int32(status.rawValue))
       }
       ready = failure == nil && active
-      if ready, let collector { pump = BroadcastPump(collector) }
+      if !ready { pump = nil }
     }
   }
   func retire(_ command: BroadcastCommand) {
@@ -104,6 +105,9 @@ final class BroadcastControl: @unchecked Sendable {
       token &+= 1
       pump = nil
     }
+  }
+  func diagnostics() -> (NativeBroadcastCollector, Bool)? {
+    lock.withLock { collector.map { ($0, active && ready) } }
   }
   func current() throws -> (NativeBroadcastCollector, UInt64) {
     try lock.withLock {

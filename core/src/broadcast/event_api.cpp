@@ -28,6 +28,7 @@ KirinoStatus kirino_broadcast_events(KirinoBroadcast *b, const KirinoBroadcastCu
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
     std::lock_guard serial(b->process_mutex);
+    BroadcastWorkScope measured{b->work_counters};
     KirinoObservationID observation;
     uint64_t request, loss;
     bool enabled, ready;
@@ -85,6 +86,7 @@ KirinoStatus kirino_broadcast_resynchronize(KirinoBroadcast *b, KirinoBroadcastB
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
     std::lock_guard serial(b->process_mutex);
+    BroadcastWorkScope measured{b->work_counters};
     uint64_t request, loss;
     bool enabled, ready;
     KirinoObservationID observation;

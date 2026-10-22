@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "carousel.hpp"
 #include "api/monotonic_id.hpp"
+#include "si/si_work.hpp"
 #include <algorithm>
 #include <tuple>
 
@@ -89,6 +90,32 @@ void Carousel::reset() {
 ChangeSet Carousel::ingest(std::span<const std::byte> wire, const ComponentContext &context,
                            const KirinoBroadcastStamp &stamp) {
   try {
+    auto scope_key = [](const ComponentContext &c) {
+      return std::tuple{c.observation.source.value,
+                        c.observation.acquisition_epoch,
+                        c.request_revision,
+                        c.service.value,
+                        c.pid,
+                        c.component_id,
+                        c.carousel_id,
+                        c.data_event_id};
+    };
+    if (!context.continuity_gap && !gap_ && scope_ && scope_key(*scope_) == scope_key(context) &&
+        module_list_.dii_state == BMLDIIState::accepted &&
+        cached_roster_revision_ == roster_revision_ && !accepted_dii_wire_.empty() &&
+        wire.size() == accepted_dii_wire_.size()) {
+      const auto mismatch = std::mismatch(wire.begin(), wire.end(), accepted_dii_wire_.begin());
+      kirino::analysis::count_work(kirino::analysis::Work::cache_equal_items);
+      kirino::analysis::count_work(kirino::analysis::Work::cache_equal_bytes,
+                                   size_t(mismatch.first - wire.begin()) +
+                                       (mismatch.first != wire.end()));
+      if (mismatch.first == wire.end()) {
+        last_diagnostic_reason_ = CarouselDiagnosticReason::duplicate;
+        ChangeSet duplicate;
+        duplicate.status = CarouselStatus::accepted;
+        return duplicate;
+      }
+    }
     if (wire.size() > limits_.max_section_bytes) {
       ParseResult rejected;
       rejected.context = context;
@@ -96,7 +123,22 @@ ChangeSet Carousel::ingest(std::span<const std::byte> wire, const ComponentConte
       return accept(rejected, stamp);
     }
     auto work = budget_->reserve(sizeof(ParseResult) + 512 + wire.size() * 24);
-    return accept(parse_dsmcc(wire, context, limits_), stamp);
+    auto result = accept(parse_dsmcc(wire, context, limits_, PayloadOwnership::borrowed), stamp);
+    if (!wire.empty() && wire.front() == std::byte{0x3b} &&
+        result.status == CarouselStatus::accepted) {
+      try {
+        auto lease = budget_->reserve(sizeof(accepted_dii_wire_) + wire.size());
+        lease->commit_metadata(sizeof(accepted_dii_wire_) + wire.size());
+        std::vector<std::byte> copied(wire.begin(), wire.end());
+        accepted_dii_wire_ = std::move(copied);
+        accepted_dii_lease_ = std::move(lease);
+        cached_roster_revision_ = roster_revision_;
+      } catch (const api::Error &error) {
+        if (error.status != KIRINO_LIMIT)
+          throw;
+      }
+    }
+    return result;
   } catch (const api::Error &e) {
     if (e.status != KIRINO_LIMIT)
       throw;
@@ -113,7 +155,7 @@ ChangeSet Carousel::accept(const ParseResult &parsed, const KirinoBroadcastStamp
   auto before_state = std::tuple{module_list_.dii_state, gap_};
   ChangeSet change;
   try {
-    change.status = accept_impl(parsed, stamp);
+    change.status = accept_impl(parsed, stamp, change);
   } catch (const api::Error &e) {
     if (e.status != KIRINO_LIMIT)
       throw;
@@ -152,7 +194,8 @@ std::optional<ModuleKey> Carousel::module_key(uint16_t id) const {
                    m.info.module_version};
 }
 
-CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroadcastStamp &stamp) {
+CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroadcastStamp &stamp,
+                                     ChangeSet &change) {
   const auto &context = parsed.context;
   auto scope_key = [](const ComponentContext &c) {
     return std::tuple{c.observation.source.value,
@@ -224,6 +267,7 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
     staged_roster_metadata =
         saturated_add(staged_roster_metadata, dii.modules.size() * sizeof(ModuleInfo));
     for (const auto &info : dii.modules) {
+      kirino::analysis::count_work(kirino::analysis::Work::roster_visits);
       staged_roster_metadata = saturated_add(staged_roster_metadata,
                                              info.descriptor_bytes.size() * 3u +
                                                  sizeof(ModuleState) + sizeof(ModuleInfo) + 512u);
@@ -272,6 +316,10 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
     next_module_list.transaction_id = dii.transaction_id;
     next_module_list.block_size = dii.block_size;
     next_module_list.private_descriptor_bytes = dii.private_descriptor_bytes;
+    kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copies,
+                                 dii.modules.size());
+    kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copy_bytes,
+                                 dii.modules.size() * sizeof(ModuleInfo));
     next_module_list.modules = dii.modules;
     std::sort(
         next_module_list.modules.begin(), next_module_list.modules.end(),
@@ -280,6 +328,7 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
     std::size_t unknown_size_count = 0;
     bool preserved_conflict = false;
     for (const auto &info : dii.modules) {
+      kirino::analysis::count_work(kirino::analysis::Work::roster_visits);
       std::uint8_t compression = 0xff;
       std::optional<std::uint32_t> original_size;
       ModuleInfo observed_info = info;
@@ -315,7 +364,6 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
             module_list_.carousel_id == context.carousel_id &&
             module_list_.private_descriptor_bytes == dii.private_descriptor_bytes &&
             download_id_ == dii.download_id &&
-            previous->second.transaction_id == dii.transaction_id &&
             previous->second.info.module_version == info.module_version &&
             previous->second.info.module_size == 0 &&
             previous->second.info.descriptor_bytes == info.descriptor_bytes &&
@@ -339,7 +387,6 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
           module_list_.pid == context.pid && module_list_.component_id == context.component_id &&
           module_list_.carousel_id == context.carousel_id &&
           module_list_.private_descriptor_bytes == dii.private_descriptor_bytes &&
-          previous->second.transaction_id == dii.transaction_id &&
           previous->second.info.module_version == info.module_version &&
           previous->second.info.module_size == info.module_size &&
           previous->second.info.descriptor_bytes == info.descriptor_bytes &&
@@ -354,6 +401,14 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
       replacement.emplace(info.module_id, std::move(state));
     }
     staged_lease->commit_metadata(staged_roster_metadata);
+    for (const auto &[id, state] : modules_) {
+      (void)state;
+      if (!replacement.contains(id))
+        change.changed_modules.push_back(id);
+    }
+    for (const auto &[id, state] : replacement)
+      if (!state.preserve_pending)
+        change.changed_modules.push_back(id);
     for (auto &[id, state] : replacement) {
       if (!state.preserve_pending)
         continue;
@@ -362,7 +417,6 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
           module_list_.pid == context.pid && module_list_.component_id == context.component_id &&
           module_list_.carousel_id == context.carousel_id &&
           module_list_.private_descriptor_bytes == dii.private_descriptor_bytes &&
-          previous->second.transaction_id == dii.transaction_id &&
           previous->second.info.module_version == state.info.module_version &&
           previous->second.info.module_size == state.info.module_size &&
           previous->second.info.descriptor_bytes == state.info.descriptor_bytes &&
@@ -428,6 +482,7 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
     return CarouselStatus::unsupported;
   }
   const auto &ddb = *message.ddb;
+  const auto data = ddb.bytes();
   if (!download_id_ || *download_id_ != ddb.download_id) {
     last_diagnostic_reason_ = CarouselDiagnosticReason::unknown_download;
     return CarouselStatus::stale;
@@ -469,7 +524,8 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
   const auto slot = module.blocks.find(ddb.block_number);
   bool retry_completed_module = false;
   if (slot != module.blocks.end()) {
-    if (slot->second.bytes == ddb.bytes) {
+    if (std::equal(slot->second.bytes.begin(), slot->second.bytes.end(), data.begin(),
+                   data.end())) {
       const bool all_blocks_received = module.blocks.size() == module.expected_block_count;
       if (!module.published && all_blocks_received &&
           (module.retry_after_dii_change ||
@@ -515,10 +571,10 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
   if (module.published)
     return record_status(module, CarouselStatus::duplicate, CarouselDiagnosticReason::duplicate);
   if (!retry_completed_module) {
-    if (ddb.bytes.size() != expected)
+    if (data.size() != expected)
       return record_status(module, CarouselStatus::malformed,
                            CarouselDiagnosticReason::invalid_block_length);
-    const auto projected_module_bytes = saturated_add(module.bytes, ddb.bytes.size());
+    const auto projected_module_bytes = saturated_add(module.bytes, data.size());
     if (projected_module_bytes > limits_.max_module_bytes) {
       gap_ = true;
       module_list_.gap = true;
@@ -534,7 +590,7 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
           capacity_evidence(received_block_count_, saturated_add(received_block_count_, 1u),
                             limits_.max_inflight_blocks));
     }
-    const auto projected_inflight_bytes = saturated_add(received_bytes_, ddb.bytes.size());
+    const auto projected_inflight_bytes = saturated_add(received_bytes_, data.size());
     if (projected_inflight_bytes > limits_.max_inflight_bytes) {
       gap_ = true;
       module_list_.gap = true;
@@ -546,7 +602,7 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
     auto current_working = saturated_add(received_bytes_, inflight_block_metadata_bytes_);
     current_working = saturated_add(current_working, retained_bytes_);
     const auto projected_working =
-        saturated_add(current_working, saturated_add(ddb.bytes.size() * 2u, node_metadata));
+        saturated_add(current_working, saturated_add(data.size() * 2u, node_metadata));
     if (projected_working > limits_.max_working_bytes) {
       gap_ = true;
       module_list_.gap = true;
@@ -554,13 +610,15 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
           module, CarouselStatus::capacity_exceeded, CarouselDiagnosticReason::working_byte_limit,
           capacity_evidence(current_working, projected_working, limits_.max_working_bytes));
     }
-    auto block_lease = budget_->reserve(ddb.bytes.size() + node_metadata);
-    Block block{ddb.bytes, std::move(block_lease)};
+    auto block_lease = budget_->reserve(data.size() + node_metadata, nullptr, false,
+                                        LeaseKind::storage, LeaseCategory::wire);
+    Block block{std::vector<std::byte>(data.begin(), data.end()), std::move(block_lease)};
+    kirino::analysis::count_work(kirino::analysis::Work::assembly_copy_bytes, data.size());
     const auto inserted = module.blocks.emplace(ddb.block_number, std::move(block)).second;
     if (!inserted)
       return record_status(module, CarouselStatus::duplicate, CarouselDiagnosticReason::duplicate);
-    module.bytes += ddb.bytes.size();
-    received_bytes_ += ddb.bytes.size();
+    module.bytes += data.size();
+    received_bytes_ += data.size();
     ++received_block_count_;
     inflight_block_metadata_bytes_ += node_metadata;
     ++progress_revision_;
@@ -612,7 +670,7 @@ CarouselStatus Carousel::complete_module(ModuleState &module, const ComponentCon
   const auto required = completion_cost(module);
   std::unique_ptr<BroadcastLease> lease;
   try {
-    lease = budget_->reserve(required);
+    lease = budget_->reserve(required, nullptr, false, LeaseKind::storage, LeaseCategory::wire);
   } catch (const api::Error &e) {
     if (e.status != KIRINO_LIMIT)
       throw;
@@ -634,6 +692,7 @@ CarouselStatus Carousel::complete_module(ModuleState &module, const ComponentCon
   result->wire.reserve(module.bytes);
   for (const auto &[number, block] : module.blocks) {
     (void)number;
+    kirino::analysis::count_work(kirino::analysis::Work::assembly_copy_bytes, block.bytes.size());
     result->wire.insert(result->wire.end(), block.bytes.begin(), block.bytes.end());
   }
   if (result->wire.size() != module.info.module_size)

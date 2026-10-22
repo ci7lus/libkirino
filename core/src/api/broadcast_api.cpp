@@ -289,6 +289,7 @@ KirinoStatus kirino_broadcast_changes(KirinoBroadcast *b, const KirinoBroadcastC
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
     std::lock_guard serial(b->process_mutex);
+    BroadcastWorkScope measured{b->work_counters};
     auto delta = std::make_unique<KirinoBroadcastDelta>();
     delta->budget = b->budget;
     bool current;
@@ -341,6 +342,8 @@ KirinoStatus kirino_broadcast_changes(KirinoBroadcast *b, const KirinoBroadcastC
                                           capacity * sizeof(KirinoBroadcastModuleChange) + 64,
                                       nullptr, true);
     delta->modules.reserve(capacity);
+    kirino::analysis::count_work(cursor ? kirino::analysis::Work::delta_reads
+                                        : kirino::analysis::Work::full_reads);
     if (!view.resync_required) {
       if (!cursor) {
         view.catalog_changed = true;
@@ -351,7 +354,12 @@ KirinoStatus kirino_broadcast_changes(KirinoBroadcast *b, const KirinoBroadcastC
               delta->modules.push_back(b->module_summary(*key));
         }
       } else {
-        for (size_t i = 0; i < b->changes.size(); ++i) {
+        const auto first =
+            b->changes.empty() ? b->next_change : b->changes[b->change_head].sequence;
+        const auto begin = size_t(std::min<uint64_t>(
+            b->changes.size(), cursor->next_sequence > first ? cursor->next_sequence - first : 0));
+        for (size_t i = begin; i < b->changes.size(); ++i) {
+          kirino::analysis::count_work(kirino::analysis::Work::change_visits);
           const auto &record = b->changes[(b->change_head + i) % b->changes.size()];
           if (record.sequence < cursor->next_sequence)
             continue;
@@ -420,4 +428,31 @@ kirino_broadcast_snapshot_reserve_copied_bytes(const KirinoBroadcastSnapshot *p,
 extern "C" const KirinoBroadcastSnapshot *
 kirino_broadcast_delta_catalog(const KirinoBroadcastDelta *p) {
   return p ? p->catalog.get() : nullptr;
+}
+
+extern "C" KirinoStatus kirino_broadcast_work(KirinoBroadcast *b, KirinoBroadcastWork *out) {
+  if (!b || !out)
+    return KIRINO_INVALID_DATA;
+  std::lock_guard serial(b->process_mutex);
+  *out = {};
+  out->counters = b->work_counters;
+  out->retention = b->budget->usage();
+  kirino_broadcast_query(b, &out->summary);
+  out->module_count = b->carousel_modules;
+  out->resource_count = b->published_resource_count;
+  out->counters.ingress_copy_bytes = b->handoff_bytes.load();
+  out->handoff_calls = b->handoff_calls.load();
+  out->handoff_total_ns = b->handoff_total_ns.load();
+  out->handoff_max_ns = b->handoff_max_ns.load();
+  constexpr uint64_t bounds[] = {1000, 10000, 100000, 500000, 1000000, 2000000, 5000000};
+  uint64_t seen = 0;
+  out->handoff_p99_upper_ns = out->handoff_max_ns;
+  for (size_t i = 0; i < 7; ++i) {
+    seen += b->handoff_bins[i].load();
+    if (seen >= (out->handoff_calls * 99 + 99) / 100) {
+      out->handoff_p99_upper_ns = bounds[i];
+      break;
+    }
+  }
+  return KIRINO_OK;
 }

@@ -21,7 +21,12 @@ struct BroadcastMetadataCache {
     var access: UInt64
   }
   private var scope: BroadcastCacheScope?
-  private var entries: [BroadcastModuleKey: Entry] = [:]
+  private let work: BroadcastWorkCounter
+  init(work: BroadcastWorkCounter = BroadcastWorkCounter()) { self.work = work }
+  private func measured(_ key: BroadcastModuleKey) -> BroadcastMeasuredKey<BroadcastModuleKey> {
+    .init(value: key, work: work)
+  }
+  private var entries: [BroadcastMeasuredKey<BroadcastModuleKey>: Entry] = [:]
   private var access: UInt64 = 0
   var count: Int { entries.count }
   mutating func activate(_ scope: BroadcastCacheScope) {
@@ -30,12 +35,14 @@ struct BroadcastMetadataCache {
     self.scope = scope
   }
   mutating func remove(_ keys: [BroadcastModuleKey]) {
-    for key in keys { entries.removeValue(forKey: key) }
+    for key in keys { entries.removeValue(forKey: measured(key)) }
   }
   mutating func prune(_ active: Set<BroadcastModuleKey>) {
-    entries = entries.filter { active.contains($0.key) }
+    entries = entries.filter { active.contains($0.key.value) }
   }
-  func cached(_ key: BroadcastModuleKey) -> BroadcastMetadataStorage? { entries[key]?.storage }
+  func cached(_ key: BroadcastModuleKey) -> BroadcastMetadataStorage? {
+    entries[measured(key)]?.storage
+  }
   mutating func metadata(_ owner: NativeBroadcastBundle) throws -> BroadcastMetadataStorage {
     guard let view = kirino_module_bundle_view(owner.handle) else {
       throw BroadcastAccessError.stale
@@ -43,9 +50,9 @@ struct BroadcastMetadataCache {
     let key = BroadcastModuleKey(view.pointee.key)
     guard scope == BroadcastCacheScope(key) else { throw BroadcastAccessError.stale }
     access &+= 1
-    if var cached = entries[key] {
+    if var cached = entries[measured(key)] {
       cached.access = access
-      entries[key] = cached
+      entries[measured(key)] = cached
       owner.work.hit()
       return cached.storage
     }
@@ -60,9 +67,9 @@ struct BroadcastMetadataCache {
     let key = BroadcastModuleKey(view.pointee.key)
     guard scope == BroadcastCacheScope(key) else { throw BroadcastAccessError.stale }
     access &+= 1
-    if var cached = entries[key] {
+    if var cached = entries[measured(key)] {
       cached.access = access
-      entries[key] = cached
+      entries[measured(key)] = cached
       work.hit()
       return cached.storage
     }
@@ -72,7 +79,7 @@ struct BroadcastMetadataCache {
     {
       entries.removeValue(forKey: oldest)
     }
-    entries[key] = Entry(storage: value, native: native, access: access)
+    entries[measured(key)] = Entry(storage: value, native: native, access: access)
     return value
   }
 }
@@ -109,24 +116,36 @@ actor BroadcastExecutor {
       identity.nativeEpoch, identity.scope.epoch, time, &view)
     return status == KIRINO_OK ? view : nil
   }
-  nonisolated let work = BroadcastWorkCounter()
+  nonisolated let work: BroadcastWorkCounter
+  init() {
+    let work = BroadcastWorkCounter()
+    self.work = work
+    cache = BroadcastMetadataCache(work: work)
+  }
   private nonisolated let admission = BroadcastAdmission()
-  private var cache = BroadcastMetadataCache()
+  private var cache: BroadcastMetadataCache
   private var scope: BroadcastCacheScope?
   private var catalog: BroadcastCatalog?
   private var full: BroadcastSnapshot?
   private var publicationOrder: UInt64 = 0
+  nonisolated func statistics(_ control: BroadcastControl) async throws -> BroadcastWorkStatistics {
+    guard admission.enter() else { throw BroadcastAccessError.limited }
+    defer { admission.leave() }
+    return try await readStatistics(control)
+  }
   nonisolated func snapshot(_ control: BroadcastControl) async throws -> BroadcastSnapshot {
     guard admission.enter() else { throw BroadcastAccessError.limited }
     defer { admission.leave() }
-    return try await read(control, cursor: nil).snapshot
+    return try await read(control, cursor: nil, queuedAt: DispatchTime.now().uptimeNanoseconds)
+      .snapshot
   }
   nonisolated func changes(_ control: BroadcastControl, after cursor: BroadcastCursor)
     async throws -> BroadcastDelta
   {
     guard admission.enter() else { throw BroadcastAccessError.limited }
     defer { admission.leave() }
-    return try await read(control, cursor: cursor)
+    return try await read(
+      control, cursor: cursor, queuedAt: DispatchTime.now().uptimeNanoseconds)
   }
   private func activate(_ stamp: BroadcastStamp) {
     let next = BroadcastCacheScope(
@@ -134,7 +153,7 @@ actor BroadcastExecutor {
     guard scope != next else { return }
     full = nil
     catalog = nil
-    cache = BroadcastMetadataCache()
+    cache = BroadcastMetadataCache(work: work)
     scope = next
     cache.activate(next)
     publicationOrder &+= 1
@@ -149,9 +168,11 @@ actor BroadcastExecutor {
       throw BroadcastAccessError.stale
     }
   }
-  private func read(_ control: BroadcastControl, cursor: BroadcastCursor?) throws
+  private func read(_ control: BroadcastControl, cursor: BroadcastCursor?, queuedAt: UInt64)
+    throws
     -> BroadcastDelta
   {
+    work.queued(DispatchTime.now().uptimeNanoseconds - queuedAt)
     let (collector, token) = try control.current()
     let query = try summary(collector)
     let stamp = BroadcastStamp(query.stamp)
@@ -198,7 +219,7 @@ actor BroadcastExecutor {
       cache.prune(Set(native.filter { !$0.deleted }.map { BroadcastModuleKey($0.key) }))
     }
     if view.resync_required {
-      cache = BroadcastMetadataCache()
+      cache = BroadcastMetadataCache(work: work)
       cache.activate(scope!)
       catalog = nil
     }

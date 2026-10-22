@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace kirino::broadcast {
@@ -170,6 +171,8 @@ struct DownloadInfo {
   std::optional<bool> return_to_entry_flag;
 };
 
+enum class PayloadOwnership { owned, borrowed };
+
 struct DownloadBlock {
   std::uint16_t table_id_extension = 0;
   std::uint8_t table_version = 0;
@@ -179,7 +182,13 @@ struct DownloadBlock {
   std::uint16_t module_id = 0;
   std::uint8_t module_version = 0;
   std::uint16_t block_number = 0;
-  std::vector<std::byte> bytes;
+  std::variant<std::vector<std::byte>, std::span<const std::byte>> payload;
+
+  std::span<const std::byte> bytes() const {
+    if (auto owned = std::get_if<std::vector<std::byte>>(&payload))
+      return *owned;
+    return std::get<std::span<const std::byte>>(payload);
+  }
 };
 
 struct CarouselCoverage {
@@ -291,10 +300,10 @@ struct ParsedCarouselMessage {
 
 /// Parses one complete ARIB DSM-CC section. Section length and MPEG-2 CRC are
 /// checked before any DSM-CC message fields are trusted.
-[[nodiscard]] CarouselStatus parse_ts_dsmcc_section(std::span<const std::byte> section,
-                                                    const TransportContext &context,
-                                                    ParsedCarouselMessage &out,
-                                                    const CarouselLimits &limits = {}) noexcept;
+[[nodiscard]] CarouselStatus
+parse_ts_dsmcc_section(std::span<const std::byte> section, const TransportContext &context,
+                       ParsedCarouselMessage &out, const CarouselLimits &limits = {},
+                       PayloadOwnership = PayloadOwnership::owned) noexcept;
 
 /// Parse one STD-B24 general_event_descriptor (tag 0x40). Time values are
 /// retained in their native mode; this does not invent an NPT/UTC mapping.
@@ -320,7 +329,7 @@ struct ParseResult {
 };
 
 ParseResult parse_dsmcc(std::span<const std::byte>, const ComponentContext &,
-                        const CarouselLimits & = {});
+                        const CarouselLimits & = {}, PayloadOwnership = PayloadOwnership::owned);
 bool parse_module_descriptors(std::span<const std::byte>, uint8_t &, std::optional<uint32_t> &,
                               std::optional<std::string> *, std::optional<std::string> *);
 } // namespace kirino::broadcast

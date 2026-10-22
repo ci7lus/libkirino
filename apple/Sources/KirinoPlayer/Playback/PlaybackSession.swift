@@ -71,6 +71,8 @@ public actor PlaybackSession {
   private let broadcastControl = BroadcastControl()
   private var broadcastRequest = BroadcastRequest.disabled
   public func setBroadcastRequest(_ request: BroadcastRequest) async {
+    let begin = DispatchTime.now().uptimeNanoseconds
+    defer { broadcastExecutor.work.coordinated(DispatchTime.now().uptimeNanoseconds - begin) }
     guard request != broadcastRequest else { return }
     broadcastRequest = request
     if let run {
@@ -79,9 +81,18 @@ public actor PlaybackSession {
       broadcastControl.disable()
     }
   }
+  public func broadcastStatistics() async throws -> BroadcastWorkStatistics {
+    try await broadcastExecutor.statistics(broadcastControl)
+  }
   public func broadcastSnapshot() async throws -> BroadcastSnapshot {
+    let begin = DispatchTime.now().uptimeNanoseconds
     let token = generation
+    broadcastExecutor.work.coordinated(DispatchTime.now().uptimeNanoseconds - begin)
     let value = try await broadcastExecutor.snapshot(broadcastControl)
+    let finished = DispatchTime.now().uptimeNanoseconds
+    defer {
+      broadcastExecutor.work.coordinated(DispatchTime.now().uptimeNanoseconds - finished)
+    }
     guard token == generation else { throw BroadcastAccessError.stale }
     return value
   }

@@ -10,8 +10,8 @@ inline KirinoBroadcastLimits normalize_limits(KirinoBroadcastLimits l) {
   l.name = value
   DEFAULT(max_retained_bytes, 64 * 1024 * 1024);
   DEFAULT(max_handles, 128);
-  DEFAULT(max_ingress_sections, 256);
-  DEFAULT(max_ingress_bytes, 1024 * 1024);
+  DEFAULT(max_ingress_sections, 2048);
+  DEFAULT(max_ingress_bytes, 4 * 1024 * 1024);
   DEFAULT(max_process_sections, 32);
   DEFAULT(max_services, 16);
   DEFAULT(max_components, 64);

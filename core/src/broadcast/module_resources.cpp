@@ -2,6 +2,7 @@
 #include "module_resources.hpp"
 #include "api/monotonic_id.hpp"
 #include "si/detail/storage_cost.hpp"
+#include "si/si_work.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -429,10 +430,12 @@ ResourceBuildResult build_resources(std::shared_ptr<const CompletedModule> modul
     content->bytes = content->module->wire;
     if (content->module->compression) {
       auto expanded = std::make_shared<ExpandedModuleBuffer>();
-      expanded->lease = budget.reserve(sizeof(ExpandedModuleBuffer) + 64 + decoded_size);
+      expanded->lease = budget.reserve(sizeof(ExpandedModuleBuffer) + 64 + decoded_size, nullptr,
+                                       false, LeaseKind::storage, LeaseCategory::expanded);
       expanded->bytes.resize(decoded_size);
       InflateWorkspace allocation;
-      auto workspace = budget.reserve(allocation.limit + sizeof(InflateWorkspace));
+      auto workspace = budget.reserve(allocation.limit + sizeof(InflateWorkspace), nullptr, false,
+                                      LeaseKind::storage, LeaseCategory::expanded);
       z_stream stream{};
       stream.zalloc = InflateWorkspace::allocate;
       stream.zfree = InflateWorkspace::release;
@@ -472,6 +475,7 @@ ResourceBuildResult build_resources(std::shared_ptr<const CompletedModule> modul
                                    (content->module->info.declared_name
                                         ? content->module->info.declared_name->size() * 16
                                         : 0)));
+    kirino::analysis::count_work(kirino::analysis::Work::collection_build);
     auto metadata = std::make_shared<ModuleMetadata>();
     metadata->lease = budget.reserve(metadata_work);
     metadata->key = content->module->key;
@@ -549,6 +553,7 @@ ResourceBuildResult build_resources(std::shared_ptr<const CompletedModule> modul
           out.reason = CarouselDiagnosticReason::resource_count_limit;
           return false;
         }
+        kirino::analysis::count_work(kirino::analysis::Work::resource_descriptor_builds);
         ResourceMetadata row;
         row.ordinal = metadata->resources.size();
         row.offset = entity.body.empty() ? 0 : size_t(entity.body.data() - content->bytes.data());
@@ -563,8 +568,11 @@ ResourceBuildResult build_resources(std::shared_ptr<const CompletedModule> modul
         row.locator =
             row.content_location ? row.content_location : content->module->info.declared_name;
         opaque |= entity.status == EntityStatus::opaque;
-        if (row.locator)
+        if (row.locator) {
+          if (metadata->locator_index.empty())
+            ++kirino::analysis::work_counts.index_build;
           metadata->locator_index[*row.locator].push_back(row.ordinal);
+        }
         metadata->resources.push_back(std::move(row));
         return true;
       };

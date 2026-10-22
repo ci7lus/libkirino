@@ -28,6 +28,38 @@ typedef struct {
 } KirinoBroadcastLimits;
 
 typedef struct {
+  uint64_t parse;
+  uint64_t text_decode;
+  uint64_t raw_copy;
+  uint64_t collection_build;
+  uint64_t index_build;
+  uint64_t assembly;
+  uint64_t clock_snapshot;
+  uint64_t clock_publication;
+  uint64_t module_metadata_copies;
+  uint64_t module_metadata_copy_bytes;
+  uint64_t resource_metadata_copies;
+  uint64_t resource_metadata_copy_bytes;
+  uint64_t resource_comparisons;
+  uint64_t module_visits;
+  uint64_t roster_visits;
+  uint64_t change_visits;
+  uint64_t cache_equal_items;
+  uint64_t cache_equal_bytes;
+  uint64_t body_copy_bytes, assembly_copy_bytes, ingress_copy_bytes;
+  uint64_t full_reads;
+  uint64_t delta_reads;
+  uint64_t resource_descriptor_builds;
+} KirinoBroadcastWorkCounters;
+
+typedef struct {
+  size_t retained_bytes, metadata_bytes, copied_bytes, storage_bytes;
+  size_t handles, reservations, waiters;
+  size_t control_bytes, metadata_storage_bytes, wire_bytes, expanded_bytes;
+  size_t ingress_bytes, raw_bytes, event_bytes;
+} KirinoBroadcastRetention;
+
+typedef struct {
   uint32_t mask;
   const uint16_t *services;
   size_t service_count;
@@ -56,8 +88,20 @@ typedef struct {
 } KirinoBroadcastSummary;
 
 typedef struct {
+  KirinoBroadcastWorkCounters counters;
+  KirinoBroadcastRetention retention;
+  KirinoBroadcastSummary summary;
+  size_t module_count, resource_count;
+  uint64_t handoff_calls, handoff_total_ns, handoff_max_ns, handoff_p99_upper_ns;
+} KirinoBroadcastWork;
+
+KirinoStatus kirino_broadcast_work(KirinoBroadcast *, KirinoBroadcastWork *);
+
+typedef struct {
   uint64_t accepted_sections, invalid_sections, duplicate_sections;
   uint64_t carousel_sections, ingress_dropped;
+  uint64_t ingress_retired_drops, ingress_capacity_drops, ingress_budget_drops;
+  uint64_t last_drop_epoch, last_drop_offset;
   uint64_t revision;
 } KirinoBroadcastDiagnostics;
 

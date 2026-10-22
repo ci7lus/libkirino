@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "dsmcc_parser.hpp"
 #include "si/detail/section_crc.hpp"
+#include "si/si_work.hpp"
 #include <algorithm>
 #include <set>
 
@@ -93,7 +94,9 @@ bool parse_module_descriptors(std::span<const std::byte> data, std::uint8_t &com
 
 CarouselStatus parse_ts_dsmcc_section(std::span<const std::byte> section,
                                       const TransportContext &context, ParsedCarouselMessage &out,
-                                      const CarouselLimits &limits) noexcept {
+                                      const CarouselLimits &limits,
+                                      PayloadOwnership ownership) noexcept {
+  kirino::analysis::count_work(kirino::analysis::Work::parse);
   out = {};
   try {
     const auto capacity = [&out](CarouselDiagnosticReason reason, std::size_t observed = 0,
@@ -375,8 +378,13 @@ CarouselStatus parse_ts_dsmcc_section(std::span<const std::byte> section,
         out.diagnostic_reason = CarouselDiagnosticReason::block_sequence_mismatch;
         return CarouselStatus::conflict;
       }
-      ddb.bytes.assign(body.begin() + 6, body.end());
-      if (ddb.bytes.empty())
+      if (ownership == PayloadOwnership::borrowed)
+        ddb.payload = body.subspan(6);
+      else {
+        ddb.payload = std::vector<std::byte>(body.begin() + 6, body.end());
+        kirino::analysis::count_work(kirino::analysis::Work::raw_copy);
+      }
+      if (ddb.bytes().empty())
         return CarouselStatus::malformed;
       out.table_id_extension = table_id_extension;
       out.section_version = section_version;
@@ -476,12 +484,12 @@ CarouselStatus parse_general_event_descriptor(std::span<const std::byte> d,
 }
 
 ParseResult parse_dsmcc(std::span<const std::byte> section, const ComponentContext &context,
-                        const CarouselLimits &limits) {
+                        const CarouselLimits &limits, PayloadOwnership ownership) {
   ParseResult result;
   result.context = context;
   result.wire_size = section.size();
   result.table_id = section.empty() ? 0 : std::to_integer<uint8_t>(section[0]);
-  result.status = parse_ts_dsmcc_section(section, context, result.message, limits);
+  result.status = parse_ts_dsmcc_section(section, context, result.message, limits, ownership);
   return result;
 }
 } // namespace kirino::broadcast

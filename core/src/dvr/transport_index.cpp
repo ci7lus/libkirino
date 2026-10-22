@@ -58,8 +58,9 @@ TransportIndex::TransportIndex(KirinoSourceIdentity *identity, uint64_t id,
 void TransportIndex::table(const analysis::TableKey &key, const analysis::Table &table, uint8_t n,
                            uint64_t begin, uint64_t end) {
   auto update = [&](ProgramTableReceipt &receipt) {
-    if (receipt.parts.empty() || receipt.version != table.published_version) {
+    if (receipt.parts.empty() || receipt.key != key || receipt.version != table.published_version) {
       receipt.parts.clear();
+      receipt.key = key;
       receipt.version = table.published_version;
     }
     receipt.last = uint8_t(table.published.size() - 1);
@@ -67,6 +68,13 @@ void TransportIndex::table(const analysis::TableKey &key, const analysis::Table 
     receipt.parts[n] = {node, begin / 188 * 188, (end + 187) / 188 * 188};
   };
   if (key.id == 0) {
+    if (pat_.key && *pat_.key != key) {
+      for (auto &[service, program] : programs_) {
+        (void)service;
+        boundary(program);
+      }
+      programs_.clear();
+    }
     update(pat_);
     if (!pat_.complete(retained_begin_))
       return;

@@ -8,6 +8,15 @@ import XCTest
 
 final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
   func testCatchUpKeepsCurrentWorkerAndUsesPresentationInsteadOfEnqueue() async throws {
+    try await checkCatchUp(outputFlush: false)
+  }
+  func testCatchUpSurvivesOutputFlushInSameNativeTimeline() async throws {
+    try await checkCatchUp(outputFlush: true)
+  }
+  func testCatchUpSurvivesOutputFlushDuringRateApplication() async throws {
+    try await checkCatchUp(outputFlush: true, flushOnRate: true)
+  }
+  private func checkCatchUp(outputFlush: Bool, flushOnRate: Bool = false) async throws {
     let h = try await DVRPlaybackHarness()
     addTeardownBlock {
       await h.session.stop()
@@ -34,15 +43,35 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
     _ = try await h.session.seekDVR(to: try XCTUnwrap(snapshot.ranges.first?.begin))
     let before = await h.session.presentationInformation()
     let epoch = await h.session.epoch
+    if flushOnRate {
+      await OutputActor.run {
+        let backend = h.output.backend as! FakeOutput
+        backend.onRate = { [weak backend] rate in
+          guard rate == 2, let backend, !shelf.flushed else { return }
+          shelf.flushed = true
+          shelf.clear()
+          backend.onEvent?(.automaticFlush(at: backend.currentTime))
+        }
+      }
+    }
     let task = Task { try await h.session.returnToLive(mode: .catchUp(rate: 2)) }
     let accelerated = ContinuousClock.now + .seconds(2)
     while await OutputActor.run({ (h.output.backend as! FakeOutput).rate }) != 2,
       ContinuousClock.now < accelerated
     { try await Task.sleep(for: .milliseconds(5)) }
     inputAssertEqual(await OutputActor.run { (h.output.backend as! FakeOutput).rate }, 2)
+    if outputFlush && !flushOnRate {
+      await OutputActor.run {
+        let backend = h.output.backend as! FakeOutput
+        shelf.clear()
+        backend.onEvent?(.automaticFlush(at: backend.currentTime))
+      }
+      let recovered = ContinuousClock.now + .seconds(1)
+      while await h.session.epoch == epoch, ContinuousClock.now < recovered { await Task.yield() }
+    }
     try await Task.sleep(for: .milliseconds(60))
     let parked = await h.session.presentationInformation()
-    XCTAssertEqual(parked.position, before.position)
+    XCTAssertEqual(parked.position?.value, before.position?.value)
     inputAssertEqual(try await h.dvr.snapshot().window, .active)
     let deadline = ContinuousClock.now + .seconds(5)
     while try await h.dvr.snapshot().window == .active, ContinuousClock.now < deadline {
@@ -54,7 +83,11 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(result.reason, .caughtUp)
     XCTAssertEqual(result.mode, .catchUp(rate: 2))
     XCTAssertNotNil(result.actual)
-    inputAssertEqual(await h.session.epoch, epoch)
+    if outputFlush {
+      inputAssertTrue(await h.session.epoch > epoch)
+    } else {
+      inputAssertEqual(await h.session.epoch, epoch)
+    }
     XCTAssertEqual(h.server.requests.count, 1)
     inputAssertEqual(await OutputActor.run { (h.output.backend as! FakeOutput).rate }, 1)
     inputAssertEqual(try await h.dvr.snapshot().window, .rolling)
@@ -172,13 +205,19 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
 
 @OutputActor private final class DVRPresentationShelf {
   private var samples: [CMSampleBuffer] = []
+  var flushed = false
   func append(_ sample: CMSampleBuffer) {
     if samples.count < 64 { samples.append(sample) }
   }
+  func clear() { samples.removeAll() }
   func displayNext(on backend: FakeOutput) {
-    guard !samples.isEmpty else { return }
-    let sample = samples.removeFirst()
-    backend.displayedSample = sample
-    backend.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
+    while !samples.isEmpty {
+      let sample = samples.removeFirst()
+      let time = CMSampleBufferGetPresentationTimeStamp(sample)
+      guard CMTimeCompare(time, backend.currentTime) > 0 else { continue }
+      backend.displayedSample = sample
+      backend.currentTime = time
+      return
+    }
   }
 }

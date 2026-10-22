@@ -447,6 +447,39 @@ void test_video_rap_retains_original_audio_pce() {
   kirino_dvr_release(d);
 }
 
+void test_pat_transport_identity_never_reuses_service_or_bootstrap() {
+  auto d = make_dvr(128, 32);
+  Stream s;
+  s.headers();
+  s.pcr(90000);
+  s.pes(90000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  auto before = d->index->points().back();
+  auto boundary = used;
+  s.add(0, si_test::section(0, 43, 0, 0, 0, {0, 100, 0xe1, 0}));
+  auto pmt = si_test::pmt();
+  pmt[12] = 2;
+  pmt.resize(pmt.size() - 4);
+  si_test::checksum(pmt);
+  s.add(0x100, pmt);
+  s.pcr(180000);
+  s.pes(180000, mpeg2());
+  feed(d, s, used);
+  auto after = d->index->points().back();
+  CHECK(before.position.service.value != after.position.service.value);
+  CHECK_EQ(
+      d->index->boundary_end(before.position.service, before.position.timeline_epoch, UINT64_MAX),
+      boundary);
+  CHECK(after.bootstrap_begin >= boundary);
+  CHECK_EQ(d->index->ranges().size(), 2u);
+  KirinoDVRPlaybackSelection selection{before.position, true, false, 0x101, 0};
+  KirinoDVREdgeResult edge{};
+  CHECK_EQ(kirino_dvr_live_edge(d, &selection, &edge), KIRINO_OK);
+  CHECK_EQ(edge.reason, KIRINO_DVR_TIMELINE_BOUNDARY);
+  kirino_dvr_release(d);
+}
+
 int main() {
   try {
     test_repeated_complete_tables_replace_evicted_bootstrap_occurrence();
@@ -466,9 +499,10 @@ int main() {
     test_retained_snapshot_quota_recovers_after_release();
     test_audio_rap_cannot_replace_video_bootstrap();
     test_selected_edge_requires_both_completed_tracks();
+    test_pat_transport_identity_never_reuses_service_or_bootstrap();
     test_future_limit_and_catch_up_completion_are_serialized();
     test_video_rap_retains_original_audio_pce();
-    std::cout << "dvr_index: 19 passed\n";
+    std::cout << "dvr_index: 20 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

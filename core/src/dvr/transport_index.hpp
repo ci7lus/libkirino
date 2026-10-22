@@ -9,6 +9,7 @@
 
 namespace kirino::dvr {
 struct ProgramTableReceipt {
+  std::optional<analysis::TableKey> key;
   uint8_t version = 0, last = 0;
 
   struct Part {

@@ -1376,7 +1376,6 @@ public actor PlaybackSession {
   private func enterDVRImpl(_ dvr: DVRSession) async throws -> DVRSnapshot {
     let operation = userOperationRevision
     do {
-      // Admit provenance before interrupting playback, then anchor its frozen receipt.
       _ = try await dvr.resolvePresentedPosition(presentedDVRSourcePosition())
       guard operation == userOperationRevision, !Task.isCancelled else {
         throw PlaybackFailure.cancelled
@@ -1505,7 +1504,7 @@ public actor PlaybackSession {
         throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE))
       }
       let token = generation
-      let presentationEpoch = epoch
+      let inputEpoch = nativeEpoch
       let audioRevision = audioSelectionSnapshot.appliedRevision
       let videoRevision = videoSelectionSnapshot.appliedRevision
       var selection = KirinoDVRPlaybackSelection()
@@ -1525,20 +1524,46 @@ public actor PlaybackSession {
       requested = try await currentDVRPosition()
       dvrTemporaryRate = rate
       dvrPlaybackMode = .catchingUp(id, rate)
+      var outputEpoch = epoch
+      var recoveryDeadline: ContinuousClock.Instant?
       refreshIntent()
       await applyRate()
       while true {
         try checkDVRReturn(id, operation: operation)
-        guard token == generation, presentationEpoch == epoch,
+        guard token == generation,
           audioRevision == audioSelectionSnapshot.appliedRevision,
           videoRevision == videoSelectionSnapshot.appliedRevision
         else { throw DVRFailure.cancelled }
+        guard nativeEpoch == inputEpoch else {
+          throw DVRFailure.rejected(DVRReason(KIRINO_DVR_TIMELINE_BOUNDARY))
+        }
+        if outputEpoch != epoch {
+          outputEpoch = epoch
+          recoveryDeadline = .now + .milliseconds(Int(limits.maxRecoveryMilliseconds))
+        }
+        if outputRecovering {
+          guard let recoveryDeadline, ContinuousClock.now < recoveryDeadline else {
+            throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE))
+          }
+          try await Task.sleep(for: .milliseconds(10))
+          continue
+        }
         if let terminalFailure { throw terminalFailure }
+        let observedEpoch = epoch
         let (receipt, _) = await presentedReceipt()
         try checkDVRReturn(id, operation: operation)
+        if observedEpoch != epoch || outputRecovering {
+          try await Task.sleep(for: .milliseconds(10))
+          continue
+        }
         guard let current = dvrPosition(receipt, payload: payload), !receipt.frozen else {
+          if let recoveryDeadline, ContinuousClock.now < recoveryDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+            continue
+          }
           throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE))
         }
+        recoveryDeadline = nil
         var edge = KirinoDVREdgeResult()
         try checkDVR(kirino_dvr_live_edge(payload.scope.handle, &selection, &edge))
         guard edge.reason == KIRINO_DVR_AVAILABLE else {
@@ -1558,7 +1583,7 @@ public actor PlaybackSession {
         guard !beginOverflow, distanceFromBegin >= -tolerance else {
           throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_EVICTED))
         }
-        if gap <= tolerance {
+        if gap >= -tolerance && gap <= tolerance {
           try checkDVR(
             kirino_dvr_complete_catch_up(
               payload.scope.handle, &selection,

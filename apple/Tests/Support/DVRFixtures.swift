@@ -93,8 +93,10 @@ final class DVRPlaybackHarness: @unchecked Sendable {
       let backend = FakeOutput()
       backend.autoComplete = true
       backend.onVideoSample = { [weak backend] sample in
-        backend?.displayedSample = sample
-        backend?.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
+        guard let backend else { return }
+        backend.displayedSample = sample
+        let time = CMSampleBufferGetPresentationTimeStamp(sample)
+        if CMTimeCompare(time, backend.currentTime) > 0 { backend.currentTime = time }
       }
       return AppleOutput(backend: backend)
     }

@@ -55,6 +55,7 @@ KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c, KirinoAnalysis *borrowed)
     roster_owner = summary.observation.acquisition_epoch;
     owner->catalog->attach(roster_owner);
   }
+  recording_origin.initialize(summary.observation, config.service_id, budget);
   try {
     if (config.observe_clock && !programs_only) {
       try {

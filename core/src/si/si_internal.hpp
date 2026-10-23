@@ -5,6 +5,7 @@
 #include "detail/table_parser.hpp"
 #include "detail/time_table.hpp"
 #include "si_work.hpp"
+#include "timing/recording_origin.hpp"
 #include "transport/ts_framer.hpp"
 #include <atomic>
 #include <compare>
@@ -179,6 +180,7 @@ struct KirinoSISnapshot {
 struct KirinoAnalysis {
   std::atomic<size_t> references{1};
   KirinoAnalysisConfig config;
+  kirino::timing::RecordingOriginState recording_origin;
   KirinoBroadcast *broadcast = nullptr;
   std::map<uint16_t, std::unique_ptr<kirino::broadcast::BroadcastLease>> broadcast_pids;
   std::shared_ptr<const kirino::broadcast::CatalogContent> broadcast_subscription_content;

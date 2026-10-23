@@ -35,12 +35,7 @@ final class InputBuffer: @unchecked Sendable {
       let written = condition.withLock { () -> Int in
         guard case .running = state else { return 0 }
         let size = min(data.count - consumed, storage.count - count)
-        data.withUnsafeBytes { raw in
-          let bytes = raw.bindMemory(to: UInt8.self)
-          for index in 0..<size {
-            storage[(head + count + index) % storage.count] = bytes[consumed + index]
-          }
-        }
+        copyIn(data, offset: consumed, length: size)
         count += size
         peak = max(peak, count)
         condition.broadcast()
@@ -62,16 +57,28 @@ final class InputBuffer: @unchecked Sendable {
         condition.broadcast()
         return false
       }
-      data.withUnsafeBytes { raw in
-        let bytes = raw.bindMemory(to: UInt8.self)
-        for index in 0..<data.count {
-          storage[(head + count + index) % storage.count] = bytes[index]
-        }
-      }
+      copyIn(data, offset: 0, length: data.count)
       count += data.count
       peak = max(peak, count)
       condition.broadcast()
       return true
+    }
+  }
+
+  private func copyIn(_ data: Data, offset: Int, length: Int) {
+    guard length > 0 else { return }
+    let tail = (head + count) % storage.count
+    let first = min(length, storage.count - tail)
+    data.withUnsafeBytes { source in
+      storage.withUnsafeMutableBytes { destination in
+        destination.baseAddress!.advanced(by: tail).copyMemory(
+          from: source.baseAddress!.advanced(by: offset), byteCount: first)
+        if first < length {
+          destination.baseAddress!.copyMemory(
+            from: source.baseAddress!.advanced(by: offset + first),
+            byteCount: length - first)
+        }
+      }
     }
   }
 
@@ -121,10 +128,18 @@ final class InputBuffer: @unchecked Sendable {
       }
     }
     let size = min(maximum, count)
+    let first = min(size, storage.count - head)
+    let startIndex = head
     var bytes = Data(count: size)
-    bytes.withUnsafeMutableBytes { raw in
-      let target = raw.bindMemory(to: UInt8.self)
-      for index in 0..<size { target[index] = storage[(head + index) % storage.count] }
+    storage.withUnsafeBytes { source in
+      bytes.withUnsafeMutableBytes { destination in
+        destination.baseAddress!.copyMemory(
+          from: source.baseAddress!.advanced(by: startIndex), byteCount: first)
+        if first < size {
+          destination.baseAddress!.advanced(by: first).copyMemory(
+            from: source.baseAddress!, byteCount: size - first)
+        }
+      }
     }
     let start = offset
     offset += UInt64(size)

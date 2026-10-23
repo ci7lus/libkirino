@@ -127,6 +127,7 @@ struct OpenedInput: Sendable {
 }
 final class PreparedSource: @unchecked Sendable {
   let source: PlaybackSource
+  private let connectionTimeout: TimeInterval
   private let capacity: Int
   private let sharedLive: LiveInputSession?
   private let remoteRecording: RemoteRecordingInput?
@@ -143,8 +144,9 @@ final class PreparedSource: @unchecked Sendable {
   private var recordingCache = RecordingCacheState.inactive
   init(
     _ source: PlaybackSource, serviceID: UInt16? = nil, capacity: Int = 65536,
-    buffering: DVRConfiguration? = nil
+    buffering: DVRConfiguration? = nil, connectionTimeout: TimeInterval = 60
   ) throws {
+    self.connectionTimeout = connectionTimeout
     sharedLive = nil
     dvr = nil
     self.source = source
@@ -157,12 +159,14 @@ final class PreparedSource: @unchecked Sendable {
     {
       remoteRecording = try RemoteRecordingInput(
         request: request, identity: identity,
-        configuration: buffering, capacity: capacity, serviceID: serviceID)
+        configuration: buffering, capacity: capacity, serviceID: serviceID,
+        connectionTimeout: connectionTimeout)
     } else {
       remoteRecording = nil
     }
   }
   init(sharedLive: LiveInputSession, serviceID: UInt16? = nil) throws {
+    connectionTimeout = 60
     source = .http(sharedLive.request)
     remoteRecording = nil
     dvr = nil
@@ -172,6 +176,7 @@ final class PreparedSource: @unchecked Sendable {
     identity = try SourceIdentity()
   }
   init(dvr: DVRPlaybackSource) {
+    connectionTimeout = 60
     self.dvr = dvr
     remoteRecording = nil
     dvrActive = true
@@ -279,7 +284,9 @@ final class PreparedSource: @unchecked Sendable {
     case .http(let request):
       let expected: HTTPIdentityWitness?
       if case .http(let witness) = owner.2 { expected = witness } else { expected = nil }
-      driver = HTTPInput(request: request, capacity: capacity, expected: expected)
+      driver = HTTPInput(
+        request: request, capacity: capacity, expected: expected,
+        connectionTimeout: connectionTimeout)
     }
     do {
       _ = try await driver.open()

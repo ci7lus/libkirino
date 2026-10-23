@@ -5,6 +5,7 @@ import KirinoAppleBridge
 final class RemoteRecordingInput: @unchecked Sendable {
   let cache: RemoteRecordingCache
   private let request: HTTPRequest
+  private let connectionTimeout: TimeInterval
   private let capacity: Int
   private let lock = NSLock()
   private var input: HTTPInput?
@@ -15,8 +16,9 @@ final class RemoteRecordingInput: @unchecked Sendable {
   private let serviceID: UInt16?
   init(
     request: HTTPRequest, identity: SourceIdentity, configuration: DVRConfiguration,
-    capacity: Int, serviceID: UInt16?
+    capacity: Int, serviceID: UInt16?, connectionTimeout: TimeInterval = 60
   ) throws {
+    self.connectionTimeout = connectionTimeout
     self.request = request
     self.capacity = capacity
     self.serviceID = serviceID
@@ -28,7 +30,9 @@ final class RemoteRecordingInput: @unchecked Sendable {
     await old?.join()
     let driver = try lock.withLock { () throws -> HTTPInput in
       guard !closed else { throw InputFailure.cancelled }
-      let driver = HTTPInput(request: request, capacity: capacity, expected: baseline)
+      let driver = HTTPInput(
+        request: request, capacity: capacity, expected: baseline,
+        connectionTimeout: connectionTimeout)
       input = driver
       tail = 0
       revision += 1

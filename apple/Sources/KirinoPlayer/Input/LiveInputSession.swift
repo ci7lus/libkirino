@@ -29,10 +29,12 @@ private final class LiveConnection: @unchecked Sendable {
   var pump: Task<Void, Never>?
   init(
     request: HTTPRequest, configuration: LiveInputConfiguration,
-    budget: LiveInputBudget, revision: UInt64
+    budget: LiveInputBudget, revision: UInt64, connectionTimeout: TimeInterval
   ) throws {
     reservation = try budget.reserve(configuration.inputBufferBytes)
-    input = HTTPInput(request: request, capacity: configuration.inputBufferBytes)
+    input = HTTPInput(
+      request: request, capacity: configuration.inputBufferBytes,
+      connectionTimeout: connectionTimeout)
     identity = try SourceIdentity()
     self.revision = revision
   }
@@ -47,6 +49,7 @@ public actor LiveInputSession {
   }
   func registeredDVR() -> DVRSession? { dvr }
   func unregisterDVR(_ owner: DVRSession) { if dvr === owner { dvr = nil } }
+  private let connectionTimeout: TimeInterval
   private let configuration: LiveInputConfiguration
   nonisolated let budget: LiveInputBudget
   private var connection: LiveConnection?
@@ -54,6 +57,12 @@ public actor LiveInputSession {
   private var subscribers: [UUID: (LiveInputKind, LiveInputReservation)] = [:]
   private var revision: UInt64 = 0
   public init(request: HTTPRequest, configuration: LiveInputConfiguration) throws {
+    try self.init(request: request, configuration: configuration, connectionTimeout: 60)
+  }
+  init(
+    request: HTTPRequest, configuration: LiveInputConfiguration, connectionTimeout: TimeInterval
+  ) throws {
+    self.connectionTimeout = connectionTimeout
     guard request.kind == .live, configuration.maxTotalBytes > 0,
       configuration.inputBufferBytes > 0, configuration.liveReaderBytes > 0,
       configuration.dvrIngressBytes > 0,
@@ -89,7 +98,7 @@ public actor LiveInputSession {
       revision += 1
       connection = try LiveConnection(
         request: request, configuration: configuration,
-        budget: budget, revision: revision)
+        budget: budget, revision: revision, connectionTimeout: connectionTimeout)
     }
     let current = connection!
     let queue = current.fanout.add(id, capacity: capacity)

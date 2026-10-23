@@ -22,11 +22,22 @@ struct PlaybackLimits: Sendable {
   let maxRetainedOutputFrames: Int
   let maxRetainedOutputBytes: Int
   let seekPrerollMilliseconds: UInt32 = 2000
+  init(connectionTimeout: Duration) {
+    precondition(
+      connectionTimeout >= .milliseconds(1)
+        && connectionTimeout <= .milliseconds(Int64(UInt32.max)))
+    let parts = connectionTimeout.components
+    let milliseconds =
+      parts.seconds * 1000
+      + parts.attoseconds / 1_000_000_000_000_000
+      + (parts.attoseconds % 1_000_000_000_000_000 == 0 ? 0 : 1)
+    self.init(maxPrepareMilliseconds: UInt32(milliseconds))
+  }
   init(
     maxCaptionDocumentBytes: Int = 16 * 1024 * 1024, maxCaptionSnapshots: Int = 32,
     maxCaptionImageBytes: Int = 512 * 1024 * 1024, maxCaptionImages: Int = 32,
     maxMediaBytes: Int = 32 * 1024 * 1024, maxPendingBytes: Int = 64 * 1024 * 1024,
-    maxPrepareMilliseconds: UInt32 = 5000, maxRecoveryMilliseconds: UInt32 = 5000,
+    maxPrepareMilliseconds: UInt32 = 60000, maxRecoveryMilliseconds: UInt32 = 5000,
     maxRecoveryBytes: UInt64 = 8 * 1024 * 1024,
     maxRetainedOutputFrames: Int = 256, maxRetainedOutputBytes: Int = 64 * 1024 * 1024
   ) {

@@ -813,9 +813,9 @@ public actor PlaybackSession {
   private let eventStream: AsyncStream<PlaybackEvent>
   private let continuation: AsyncStream<PlaybackEvent>.Continuation
 
-  public init() async {
+  public init(connectionTimeout: Duration = .seconds(60)) async {
     imageRenderer = { try ImageCapture.render($0, encoding: $1) }
-    let chosen = PlaybackLimits()
+    let chosen = PlaybackLimits(connectionTimeout: connectionTimeout)
     limits = chosen
     captionBudget = CaptionBudget(limits: chosen)
     pending = PendingMedia(limits: chosen)
@@ -1262,7 +1262,8 @@ public actor PlaybackSession {
     let serviceID = service.tsServiceID
     if serviceID == 0 { throw PlaybackFailure.invalidValue }
     let prepared = try PreparedSource(
-      source, serviceID: serviceID, capacity: limits.inputBufferBytes)
+      source, serviceID: serviceID, capacity: limits.inputBufferBytes,
+      connectionTimeout: Double(limits.maxPrepareMilliseconds) / 1000)
     return try await prepare(prepared, serviceID: serviceID)
   }
 
@@ -1288,7 +1289,8 @@ public actor PlaybackSession {
         configuration: .init(
           maxTotalBytes: parent,
           inputBufferBytes: limits.inputBufferBytes, liveReaderBytes: queueBytes,
-          dvrIngressBytes: queueBytes))
+          dvrIngressBytes: queueBytes),
+        connectionTimeout: Double(limits.maxPrepareMilliseconds) / 1000)
       let owner = try DVRSession(configuration: configuration)
       let prepared = try PreparedSource(sharedLive: input, serviceID: service.tsServiceID)
       do {
@@ -1304,8 +1306,9 @@ public actor PlaybackSession {
     return try await prepare(
       PreparedSource(
         source, serviceID: service.tsServiceID,
-        capacity: limits.inputBufferBytes, buffering: configuration), serviceID: service.tsServiceID
-    )
+        capacity: limits.inputBufferBytes, buffering: configuration,
+        connectionTimeout: Double(limits.maxPrepareMilliseconds) / 1000),
+      serviceID: service.tsServiceID)
   }
 
   public func prepare(_ input: LiveInputSession, service: PlaybackServiceSelector = .automatic)

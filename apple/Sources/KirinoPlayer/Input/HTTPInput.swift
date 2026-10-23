@@ -6,8 +6,13 @@ final class HTTPInput: InputDriver, @unchecked Sendable {
   // The producer owns its connection, never this facade. Last source release
   // therefore cancels a producer even while its queue is full.
   private let connection: HTTPConnection
-  init(request: HTTPRequest, capacity: Int = 65536, expected: HTTPIdentityWitness? = nil) {
-    connection = HTTPConnection(request: request, capacity: capacity, expected: expected)
+  init(
+    request: HTTPRequest, capacity: Int = 65536, expected: HTTPIdentityWitness? = nil,
+    connectionTimeout: TimeInterval = 60
+  ) {
+    connection = HTTPConnection(
+      request: request, capacity: capacity, expected: expected, connectionTimeout: connectionTimeout
+    )
   }
   var capabilities: InputCapabilities { connection.capabilities }
   var identityWitness: InputWitness { connection.identityWitness }
@@ -65,6 +70,7 @@ private final class HTTPConnection: @unchecked Sendable {
   private let lock = NSLock()
   private let request: HTTPRequest
   private let capacity: Int
+  private let requestTimeout: TimeInterval
   private let session: URLSession
   private let delegate = HTTPRedirectDelegate()
   private var phase = Phase.idle
@@ -80,8 +86,13 @@ private final class HTTPConnection: @unchecked Sendable {
   private static let rangeBytes: UInt64 = 65536
   private static let batchBytes = 4096
 
-  init(request: HTTPRequest, capacity: Int, expected: HTTPIdentityWitness?) {
+  init(
+    request: HTTPRequest, capacity: Int, expected: HTTPIdentityWitness?,
+    connectionTimeout: TimeInterval
+  ) {
     precondition(capacity > 0)
+    // Short setup budgets expire through the session deadline and report .limit.
+    requestTimeout = max(60, connectionTimeout)
     self.request = request
     self.capacity = capacity
     buffer = InputBuffer(capacity: capacity)
@@ -91,6 +102,9 @@ private final class HTTPConnection: @unchecked Sendable {
     validator = expected?.validator
     representationURL = expected?.representationURL
     let configuration = URLSessionConfiguration.ephemeral
+    configuration.timeoutIntervalForRequest = requestTimeout
+    configuration.timeoutIntervalForResource = max(
+      configuration.timeoutIntervalForResource, connectionTimeout)
     configuration.urlCache = nil
     configuration.httpCookieStorage = nil
     configuration.urlCredentialStorage = nil
@@ -256,7 +270,7 @@ private final class HTTPConnection: @unchecked Sendable {
           as InputFailure
         { throw error } catch { throw InputFailure.ioError }
         guard current(token), !Task.isCancelled else { return }
-        var urlRequest = URLRequest(url: request.url)
+        var urlRequest = URLRequest(url: request.url, timeoutInterval: requestTimeout)
         applyingHTTPHeaders(headers, to: &urlRequest)
         urlRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let end = min(UInt64(Int64.max), position + Self.rangeBytes - 1)

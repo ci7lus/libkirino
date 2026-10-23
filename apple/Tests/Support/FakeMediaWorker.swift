@@ -24,13 +24,16 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   var onMediaAccepted: (@Sendable () -> Void)?
   private let firstMedia: OwnedMedia?
   private let onJoin: (@Sendable () async -> Void)?
+  private let startDelay: TimeInterval
   private let startFailure: PlaybackFailure?
 
   init(
     kinds: [PlaybackTrack.Kind] = [.video, .audio], finite: Bool = true, seekable: Bool = true,
     firstMedia: OwnedMedia? = nil, onJoin: (@Sendable () async -> Void)? = nil,
-    startFailure: PlaybackFailure? = nil, sourceScopedIdentities: Bool = false
+    startFailure: PlaybackFailure? = nil, sourceScopedIdentities: Bool = false,
+    startDelay: TimeInterval = 0
   ) {
+    self.startDelay = startDelay
     self.sourceScopedIdentities = sourceScopedIdentities
     self.firstMedia = firstMedia
     self.onJoin = onJoin
@@ -66,7 +69,7 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
             : .fixture($0.offset + 100), kind: $0.element, codec: .unknown)
       }, capabilities: capabilities)
     lock.withLock { preparedCatalog = catalog }
-    DispatchQueue.global().async { [self] in
+    DispatchQueue.global().asyncAfter(deadline: .now() + startDelay) { [self] in
       if let startFailure {
         _ = events.send(.failed(startFailure, generation: generation))
       } else if let serviceID, serviceID != 1 {

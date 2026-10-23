@@ -199,6 +199,36 @@ static void invalid_and_overflow_observations() {
   CHECK(!query(a.get()).has_anchor);
 }
 
+static void degraded_publication_restores_original_evidence_after_seed() {
+  auto a = analysis_clock();
+  auto &r = a->recording_origin;
+  auto v = query(a.get());
+  KirinoServiceID service{v.source, 42};
+  r.observe_head_media(
+      {v.source, service, 100, 0x101, 1, 0, {10, 1, 0, true}, v.continuity_identity, true});
+  r.observe_tot({v.source, service, 500, {100, 1, 0, true}, v.continuity_identity, true});
+  r.observe_clock_relation(
+      {v.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, v.continuity_identity});
+  auto before = query(a.get());
+  CHECK(before.estimated_utc.valid);
+  r.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+  auto p = publication(a.get());
+  KirinoAnalysisConfig config{};
+  config.service_id = 100;
+  config.identity = kirino_analysis_identity(a.get());
+  auto b = analysis(&config);
+  CHECK_EQ(kirino_analysis_seed_recording_origin(b.get(), p.get()), KIRINO_OK);
+  auto &next = b->recording_origin;
+  next.observe_tot({v.source, service, 500, {100, 1, 0, true}, v.continuity_identity + 1, false});
+  next.observe_clock_relation(
+      {v.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, v.continuity_identity + 1});
+  auto restored = query(b.get());
+  CHECK_EQ(restored.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+  CHECK_EQ(restored.estimated_utc.value, before.estimated_utc.value);
+  CHECK_EQ(restored.lower_utc.value, before.lower_utc.value);
+  CHECK_EQ(restored.upper_utc.value, before.upper_utc.value);
+}
+
 int main() {
   query_unobserved_is_owned_and_has_no_io();
   seed_rejects_foreign_source_service_and_feed_started();
@@ -209,4 +239,5 @@ int main() {
   headers_before_first_pcr_allow_media_origin();
   wrap_and_service_membership_scope();
   invalid_and_overflow_observations();
+  degraded_publication_restores_original_evidence_after_seed();
 }

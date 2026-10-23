@@ -275,14 +275,16 @@ void ClockJournal::refresh_available() {
 
 void ClockJournal::utc(const std::shared_ptr<const SectionData> &section, uint64_t offset,
                        uint8_t table) {
-  if (table == 0x73 && origin && !has_break && !intervals.empty())
+  if (table == 0x73 &&
+      ((origin && !has_break) || analysis.recording_origin.view().estimated_utc.valid) &&
+      !intervals.empty())
     analysis.recording_origin.observe_tot(
         {analysis.summary.observation.source,
          service,
          offset,
          {std::get<kirino::si::TotSnapshot>(section->parsed).unix_time_seconds, 1, 0, true},
          origin_continuity(),
-         true});
+         origin && !has_break});
   if (intervals.empty() || !intervals.back().state.has_pcr)
     return;
   std::optional<PCRPoint> left, right;

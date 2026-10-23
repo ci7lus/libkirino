@@ -291,6 +291,7 @@ final class PreparedSource: @unchecked Sendable {
       if purpose == .liveReconnect {
         guard isLive else { throw InputFailure.invalidRequest }
         identity = try SourceIdentity()
+        retainedOrigin = nil
       }
       if purpose == .recordingSeek || purpose == .durationProbe {
         guard !isLive, let baseline else { throw InputFailure.unsupported }

@@ -14,6 +14,7 @@ struct Reservation;
 struct KirinoRecordingOrigin {
   std::atomic<size_t> references{1};
   KirinoRecordingOriginView view{};
+  KirinoTime anchor_utc{}, established_lower{}, established_upper{};
   std::unique_ptr<kirino::analysis::Reservation> reservation;
   ~KirinoRecordingOrigin();
 };
@@ -58,10 +59,16 @@ class RecordingOriginState {
     KirinoTime time{};
   };
 
-  std::array<Component, 256> components_{};
-  size_t component_count_ = 0;
+  struct HeadComponents {
+    std::array<Component, 256> values{};
+    size_t count = 0;
+    std::unique_ptr<analysis::Reservation> reservation;
+  };
+
+  std::unique_ptr<HeadComponents> head_;
   std::optional<TOTObservation> anchor_;
   std::optional<ClockRelation> relation_;
+  std::optional<uint64_t> revalidated_continuity_;
   KirinoTime established_lower_{}, established_upper_{};
   void resolve();
   void changed() noexcept;
@@ -77,7 +84,7 @@ public:
   void observe_tot(const TOTObservation &);
   void observe_clock_relation(const ClockRelation &);
   void lose_continuity(KirinoRecordingOriginReason);
-  void seed(const KirinoRecordingOriginView &);
+  void seed(const KirinoRecordingOrigin &);
   KirinoRecordingOrigin *publication();
 };
 } // namespace kirino::timing

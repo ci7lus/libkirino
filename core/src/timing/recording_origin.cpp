@@ -25,12 +25,20 @@ void RecordingOriginState::initialize(KirinoObservationID id, uint16_t service,
   }
 }
 
-void RecordingOriginState::seed(const KirinoRecordingOriginView &view) {
+void RecordingOriginState::seed(const KirinoRecordingOrigin &publication) {
+  const auto &view = publication.view;
   kirino_recording_origin_release(publication_);
   publication_ = nullptr;
   view_ = view;
-  established_lower_ = view.lower_utc;
-  established_upper_ = view.upper_utc;
+  established_lower_ = publication.established_lower;
+  established_upper_ = publication.established_upper;
+  if (publication.anchor_utc.valid)
+    anchor_ = TOTObservation{view.source,
+                             view.service,
+                             view.first_anchor_offset,
+                             publication.anchor_utc,
+                             view.continuity_identity,
+                             view.head_coverage};
 }
 
 KirinoRecordingOrigin *RecordingOriginState::publication() {
@@ -45,6 +53,9 @@ KirinoRecordingOrigin *RecordingOriginState::publication() {
       budget_,
       analysis::Usage{0, 0, sizeof(KirinoRecordingOrigin) + sizeof(analysis::Reservation), 1});
   p->view = view_;
+  p->anchor_utc = anchor_ ? anchor_->utc : KirinoTime{};
+  p->established_lower = established_lower_.valid ? established_lower_ : view_.lower_utc;
+  p->established_upper = established_upper_.valid ? established_upper_ : view_.upper_utc;
   publication_ = p.release();
   kirino_recording_origin_retain(publication_);
   return publication_;
@@ -75,8 +86,21 @@ void RecordingOriginState::observe_head_media(const HeadMediaObservation &o) {
   if (!reservation_ || o.source.value != view_.source.value || !o.head_coverage ||
       !same_service(view_.service, o.service) || view_.media_origin.valid ||
       (view_.ts_service_id && o.ts_service_id != view_.ts_service_id) || !o.component_count ||
-      o.component_count > components_.size() || !microseconds(o.time))
+      o.component_count > 256 || !microseconds(o.time))
     return;
+  if (!head_) {
+    try {
+      auto head = std::make_unique<HeadComponents>();
+      head->reservation = std::make_unique<analysis::Reservation>(
+          budget_, analysis::Usage{0, sizeof(HeadComponents), sizeof(HeadComponents), 0});
+      head_ = std::move(head);
+    } catch (const analysis::Limit &) {
+      lose_continuity(KIRINO_RECORDING_REASON_LIMIT);
+      return;
+    }
+  }
+  auto &components_ = head_->values;
+  auto &component_count_ = head_->count;
   view_.service = o.service;
   view_.ts_service_id = o.ts_service_id;
   view_.head_coverage = true;
@@ -102,10 +126,16 @@ void RecordingOriginState::observe_head_media(const HeadMediaObservation &o) {
 }
 
 void RecordingOriginState::observe_tot(const TOTObservation &o) {
-  if (!reservation_ || o.source.value != view_.source.value || !o.head_coverage ||
+  if (!reservation_ || o.source.value != view_.source.value ||
       !same_service(view_.service, o.service) || !microseconds(o.utc))
     return;
-  if (view_.has_anchor)
+  if (view_.has_anchor) {
+    if (view_.estimated_utc.valid && anchor_ && o.physical_offset == view_.first_anchor_offset &&
+        microseconds(o.utc) == microseconds(anchor_->utc))
+      revalidated_continuity_ = o.continuity_identity;
+    return;
+  }
+  if (!o.head_coverage)
     return;
   view_.service = o.service;
   anchor_ = o;
@@ -123,7 +153,8 @@ void RecordingOriginState::observe_clock_relation(const ClockRelation &o) {
   if (o.source.value != view_.source.value || !same_service(view_.service, o.service) ||
       !view_.has_anchor || o.physical_offset != view_.first_anchor_offset)
     return;
-  if (anchor_ && o.continuity_identity != anchor_->continuity_identity)
+  if (anchor_ && o.continuity_identity != anchor_->continuity_identity &&
+      revalidated_continuity_ != o.continuity_identity)
     return;
   // A seed can restore only its original interval; a new seek interval cannot.
   if (!anchor_ && o.continuity_identity != view_.continuity_identity)
@@ -135,6 +166,7 @@ void RecordingOriginState::observe_clock_relation(const ClockRelation &o) {
 void RecordingOriginState::lose_continuity(KirinoRecordingOriginReason reason) {
   if (view_.reason == reason && !view_.lower_utc.valid)
     return;
+  revalidated_continuity_.reset();
   view_.lower_utc = {};
   view_.upper_utc = {};
   view_.reason = reason;
@@ -146,7 +178,7 @@ void RecordingOriginState::lose_continuity(KirinoRecordingOriginReason reason) {
     view_.precision = KIRINO_RECORDING_PRECISION_UNKNOWN;
     // Neither a later first PTS nor a later TOT proves the missing head.
     if (!view_.media_origin.valid)
-      component_count_ = 0;
+      head_.reset();
   }
   changed();
 }
@@ -155,7 +187,14 @@ void RecordingOriginState::resolve() {
   if (!relation_ || !view_.media_origin.valid)
     return;
   if (view_.estimated_utc.valid) {
-    if (relation_->continuity_identity == view_.continuity_identity && established_lower_.valid &&
+    const auto utc = anchor_ ? microseconds(anchor_->utc) : std::nullopt;
+    const auto lo = microseconds(relation_->lower), hi = microseconds(relation_->upper),
+               origin = microseconds(view_.media_origin);
+    const bool same_bounds = utc && lo && hi && origin && established_lower_.valid &&
+                             established_upper_.valid &&
+                             __int128(*utc) - *hi + *origin == established_lower_.value &&
+                             __int128(*utc) + 1000000 - *lo + *origin == established_upper_.value;
+    if (same_bounds &&
         (!view_.lower_utc.valid || view_.precision != KIRINO_RECORDING_PRECISION_BOUNDED)) {
       view_.lower_utc = established_lower_;
       view_.upper_utc = established_upper_;

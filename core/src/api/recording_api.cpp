@@ -30,7 +30,7 @@ KirinoStatus kirino_analysis_seed_recording_origin(KirinoAnalysis *a,
     return KIRINO_SOURCE_CHANGED;
   if (a->config.service_id && p->view.ts_service_id != a->config.service_id)
     return KIRINO_INVALID_DATA;
-  a->recording_origin.seed(p->view);
+  a->recording_origin.seed(*p);
   return KIRINO_OK;
 }
 

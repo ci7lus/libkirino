@@ -139,8 +139,33 @@ public enum PlaybackEvent: Sendable, Equatable {
   case videoSelection(SelectionSnapshot)
 }
 
+struct MediaSourceStamp: Sendable, Equatable {
+  let sourceID: UInt64
+  let observationEpoch: UInt64
+  let offset: Int64
+  let workerGeneration: UInt64
+  let nativeEpoch: UInt64
+  let trackRevision: UInt64
+  let pts: PlaybackTime
+  let duration: PlaybackTime
+  init(
+    _ native: KirinoSourcePosition, workerGeneration: UInt64, nativeEpoch: UInt64,
+    trackRevision: UInt64, pts: PlaybackTime, duration: PlaybackTime
+  ) {
+    sourceID = native.observation.source.value
+    observationEpoch = native.observation.acquisition_epoch
+    offset = native.physical_offset
+    self.workerGeneration = workerGeneration
+    self.nativeEpoch = nativeEpoch
+    self.trackRevision = trackRevision
+    self.pts = pts
+    self.duration = duration
+  }
+}
+
 final class OwnedMedia: @unchecked Sendable {
   let sample: CMSampleBuffer
+  let sourceStamp: MediaSourceStamp?
   let clockProof: NativeClockProof?
   let captionGeometry: CaptionVideoGeometry?
   let kind: PlaybackTrack.Kind
@@ -163,7 +188,8 @@ final class OwnedMedia: @unchecked Sendable {
     nativeEpoch: UInt64,
     formatID: UInt64, bytes: Int, audioRevision: UInt64 = 0, videoRevision: UInt64 = 0,
     workerGeneration: UInt64? = nil, sampleID: VideoSampleIdentity? = nil,
-    clockProof: NativeClockProof? = nil, staging: MediaReservation? = nil
+    clockProof: NativeClockProof? = nil, sourceStamp: MediaSourceStamp? = nil,
+    staging: MediaReservation? = nil
   ) {
     self.sample = sample
     captionGeometry = kind == .video ? CaptionVideoGeometry.read(sample) : nil
@@ -176,6 +202,7 @@ final class OwnedMedia: @unchecked Sendable {
     self.workerGeneration = workerGeneration ?? metadata?["workerGeneration"]?.uint64Value
     self.staging = staging
     self.clockProof = clockProof
+    self.sourceStamp = sourceStamp
     self.kind = kind
     self.trackID = trackID
     self.nativeEpoch = nativeEpoch

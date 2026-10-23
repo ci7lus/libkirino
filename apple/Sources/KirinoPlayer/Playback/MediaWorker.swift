@@ -654,7 +654,19 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                   serial: offer.media.video_sample_serial,
                   decodedFrameSerial: offer.media.video_frame_serial,
                   outputIndex: offer.media.video_output_index) : nil,
-              clockProof: NativeClockProof(media: raw), staging: reservation)
+              clockProof: NativeClockProof(media: raw),
+              sourceStamp: MediaSourceStamp(
+                offer.media.source_position,
+                workerGeneration: generation, nativeEpoch: offer.media.epoch,
+                trackRevision: kind == .video
+                  ? offer.media.video_revision : offer.media.audio_revision,
+                pts: PlaybackTime(
+                  value: offer.pts.value, timescale: offer.pts.timescale, epoch: offer.media.epoch,
+                  valid: offer.pts.valid),
+                duration: PlaybackTime(
+                  value: offer.duration.value, timescale: offer.duration.timescale,
+                  epoch: offer.media.epoch, valid: offer.duration.valid)),
+              staging: reservation)
           }
           guard let media else {
             reservation.release()

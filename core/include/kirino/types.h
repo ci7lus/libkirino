@@ -47,6 +47,11 @@ typedef struct {
   uint64_t acquisition_epoch;
 } KirinoObservationID;
 
+typedef struct {
+  KirinoObservationID observation;
+  int64_t physical_offset; /* Negative or source zero means unknown. */
+} KirinoSourcePosition;
+
 typedef enum {
   KIRINO_CAPTION_PLANE_UNKNOWN,
   KIRINO_CAPTION_PLANE_CAPTION,

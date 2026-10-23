@@ -373,6 +373,7 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
           io.physical_position(native->pos),
           (native->flags & AV_PKT_FLAG_KEY) != 0};
       packet->run = run;
+      packet->observation = analysis->summary.observation;
       if (analysis->clocks && packet->view.physical_offset >= 0 && native->pts != AV_NOPTS_VALUE &&
           base.num == 1 && base.den == 90000) {
         auto root = analysis->clocks->packet_evidence(

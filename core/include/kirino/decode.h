@@ -89,6 +89,7 @@ typedef struct {
 
 typedef struct {
   KirinoMediaKind kind;
+  KirinoSourcePosition source_position;
   KirinoTime pts, duration, source_pts, source_dts, source_duration;
   uint64_t epoch, format_id;
   bool pts_estimated, duration_estimated;

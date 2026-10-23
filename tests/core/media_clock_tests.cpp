@@ -8,7 +8,7 @@
 template <class T, auto Release> using Owned = std::unique_ptr<T, decltype(Release)>;
 using Frame = Owned<KirinoFrame, kirino_frame_release>;
 
-static void owned_provenance(const char *name) {
+static void owned_provenance(const char *name, bool clock_enabled = true) {
   std::ifstream file(std::string(KIRINO_TEST_ROOT) + "/.local/fixtures/" + name + ".ts",
                      std::ios::binary);
   CHECK(file.good());
@@ -16,7 +16,7 @@ static void owned_provenance(const char *name) {
   auto source = input.source();
   KirinoAnalysisConfig config{};
   config.mode = KIRINO_ANALYSIS_CONTINUOUS;
-  config.observe_clock = true;
+  config.observe_clock = clock_enabled;
   KirinoAnalysis *a = nullptr;
   CHECK_EQ(kirino_analysis_create(&config, &a), KIRINO_OK);
   Owned<KirinoAnalysis, kirino_analysis_destroy> analysis(a, kirino_analysis_destroy);
@@ -50,6 +50,10 @@ static void owned_provenance(const char *name) {
       CHECK_EQ(status, KIRINO_OK);
       Frame frame(f, kirino_frame_release);
       ++frames;
+      const auto position = kirino_frame_view(f)->source_position;
+      CHECK(position.observation.source.value != 0);
+      CHECK(position.physical_offset >= 0);
+      CHECK(size_t(position.physical_offset) < input.bytes.size());
       auto stamp = kirino_frame_clock_stamp(f);
       if (stamp.evidence) {
         ++proved_frames;
@@ -87,6 +91,12 @@ static void owned_provenance(const char *name) {
   }
   std::cout << name << " packets=" << packets << " proved=" << proved_packets
             << " frames=" << frames << " proved=" << proved_frames << '\n';
+  if (!clock_enabled) {
+    CHECK_EQ(proved_packets, 0u);
+    CHECK_EQ(proved_frames, 0u);
+    CHECK_GT(frames, 0u);
+    return;
+  }
   CHECK_GT(proved_packets, 0u);
   CHECK_GT(proved_frames, 0u);
   CHECK_EQ(proved_frames, proved_packets);
@@ -121,6 +131,7 @@ static void owned_provenance(const char *name) {
 
 int main() {
   try {
+    owned_provenance("mpeg2-mono", false);
     owned_provenance("mpeg2-mono");
     owned_provenance("avc-stereo");
     std::cout << "media_clock: 2/2 passed\n";

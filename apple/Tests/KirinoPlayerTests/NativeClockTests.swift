@@ -71,6 +71,16 @@ final class NativeClockTests: XCTestCase, @unchecked Sendable {
           } else {
             XCTAssertTrue(videos.allSatisfy { $0.video_output_index == 0 })
           }
+          XCTAssertTrue(
+            videos.allSatisfy {
+              $0.source_position.observation.source.value > 0
+                && $0.source_position.physical_offset >= 0
+            })
+          if filename == "p3-interlaced" {
+            for fields in Dictionary(grouping: videos, by: \.video_frame_serial).values {
+              XCTAssertEqual(Set(fields.map { $0.source_position.physical_offset }).count, 1)
+            }
+          }
           var proved: Set<UInt32> = []
           for media in held {
             let view = kirino_apple_media_view(media)!.pointee

@@ -56,6 +56,10 @@ struct KirinoPacket {
   std::atomic<unsigned> references{1};
   AVPacket *native = nullptr;
   KirinoPacketView view{};
+  KirinoObservationID observation{};
+
+  KirinoSourcePosition source_position() const { return {observation, view.physical_offset}; }
+
   std::shared_ptr<const kirino::demux::Run> run;
   std::shared_ptr<const KirinoClockEvidence> clock;
 

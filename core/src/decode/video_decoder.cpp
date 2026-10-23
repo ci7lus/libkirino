@@ -263,7 +263,8 @@ KirinoStatus KirinoDecoder::send(const KirinoPacket *packet) {
   raw->time_base = base;
   av_buffer_unref(&raw->opaque_ref);
   auto metadata = std::make_unique<PacketTime>(
-      PacketTime{packet->view.pts, packet->view.dts, packet->view.duration, epoch, packet->clock});
+      PacketTime{packet->view.pts, packet->view.dts, packet->view.duration, epoch,
+                 packet->source_position(), packet->clock});
   raw->opaque_ref = av_buffer_create(
       reinterpret_cast<uint8_t *>(metadata.get()), sizeof(PacketTime),
       [](void *, uint8_t *data) { delete reinterpret_cast<PacketTime *>(data); }, nullptr, 0);
@@ -287,11 +288,13 @@ void KirinoDecoder::timing(KirinoFrame &output) {
   auto base = frame->time_base.num > 0 && frame->time_base.den > 0 ? frame->time_base
                                                                    : context->pkt_timebase;
   v.epoch = epoch;
+  v.source_position = {{}, -1};
   std::shared_ptr<const KirinoClockEvidence> evidence;
   if (frame->opaque_ref && frame->opaque_ref->size >= sizeof(PacketTime)) {
     const auto &metadata = *reinterpret_cast<const PacketTime *>(frame->opaque_ref->data);
     if (metadata.epoch != epoch)
       throw Error{KIRINO_CANCELLED};
+    v.source_position = metadata.source_position;
     v.source_pts = metadata.pts;
     v.source_dts = metadata.dts;
     v.source_duration = metadata.duration;

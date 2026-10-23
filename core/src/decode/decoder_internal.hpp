@@ -20,6 +20,7 @@ using Error = kirino::api::Error;
 struct PacketTime {
   KirinoTime pts, dts, duration;
   uint64_t epoch;
+  KirinoSourcePosition source_position;
   std::shared_ptr<const KirinoClockEvidence> clock;
 };
 

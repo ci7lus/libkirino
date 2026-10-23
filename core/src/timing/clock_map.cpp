@@ -88,6 +88,8 @@ void ClockJournal::changed() {
 }
 
 void ClockJournal::first_offset(uint64_t offset) {
+  if (offset)
+    analysis.recording_origin.lose_continuity(KIRINO_RECORDING_REASON_HEAD_MISSING);
   if (!origin_set) {
     origin_set = true;
     origin = offset == 0;
@@ -137,6 +139,8 @@ void ClockJournal::seed_pcr_time() {
 }
 
 void ClockJournal::discontinuity() {
+  analysis.recording_origin.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+  head_pts_count = 0;
   if (pf_generation == UINT64_MAX)
     throw Limit{};
   ++pf_generation;
@@ -179,6 +183,8 @@ void ClockJournal::discontinuity() {
 }
 
 void ClockJournal::pressure() {
+  analysis.recording_origin.lose_continuity(KIRINO_RECORDING_REASON_LIMIT);
+  head_pts_count = 0;
   if (pf_generation == UINT64_MAX)
     throw Limit{};
   ++pf_generation;
@@ -204,6 +210,8 @@ void ClockJournal::pressure() {
 }
 
 void ClockJournal::reset(uint64_t offset) {
+  analysis.recording_origin.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+  head_pts_count = 0;
   origin_pcr.reset();
   origin_clock.reset();
   origin_interval = 0;
@@ -267,6 +275,14 @@ void ClockJournal::refresh_available() {
 
 void ClockJournal::utc(const std::shared_ptr<const SectionData> &section, uint64_t offset,
                        uint8_t table) {
+  if (table == 0x73 && origin && !has_break && !intervals.empty())
+    analysis.recording_origin.observe_tot(
+        {analysis.summary.observation.source,
+         service,
+         offset,
+         {std::get<kirino::si::TotSnapshot>(section->parsed).unix_time_seconds, 1, 0, true},
+         origin_continuity(),
+         true});
   if (intervals.empty() || !intervals.back().state.has_pcr)
     return;
   std::optional<PCRPoint> left, right;
@@ -575,6 +591,7 @@ KirinoClockSnapshot *ClockJournal::snapshot() {
   out->reservation = std::make_unique<Reservation>(analysis.budget, Usage{0, bytes, bytes, 1});
   auto &v = out->view;
   v.observation = analysis.summary.observation;
+  v.recording_origin = analysis.recording_origin.view();
   v.revision = revision;
   v.acquisition = acquisition();
   v.origin_observed = origin;

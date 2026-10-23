@@ -92,6 +92,7 @@ typedef struct {
   KirinoAnalysisRunState state;
   const KirinoSISnapshot *si;
   const KirinoClockSnapshot *clock;
+  const KirinoRecordingOrigin *recording_origin;
   const KirinoMediaCatalog *media;
   const KirinoBroadcastSnapshot *broadcast;
   const KirinoRawPage *raw;

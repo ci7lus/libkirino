@@ -12,6 +12,8 @@ struct KirinoAnalysisResult {
   std::atomic<size_t> refs{1};
   KirinoAnalysisResultView view{};
   std::shared_ptr<kirino::broadcast::BroadcastBudget> broadcast_budget;
+  RunOwned<KirinoRecordingOrigin, kirino_recording_origin_release> origin{
+      nullptr, kirino_recording_origin_release};
   RunOwned<KirinoSISnapshot, kirino_si_snapshot_release> si{nullptr, kirino_si_snapshot_release};
   RunOwned<KirinoClockSnapshot, kirino_clock_snapshot_release> clock{nullptr,
                                                                      kirino_clock_snapshot_release};
@@ -616,6 +618,12 @@ KirinoAnalysisResult *KirinoAnalysisRun::result() {
         throw kirino::api::Error{status};
       result->clock.reset(c);
       result->view.clock = c;
+      KirinoRecordingOrigin *origin = nullptr;
+      status = kirino_analysis_recording_origin(analysis.get(), &origin);
+      if (status != KIRINO_OK)
+        throw kirino::api::Error{status};
+      result->origin.reset(origin);
+      result->view.recording_origin = origin;
     }
     if (broadcast && (request.information & KIRINO_INFO_APPLICATIONS)) {
       KirinoBroadcastSnapshot *b = nullptr;

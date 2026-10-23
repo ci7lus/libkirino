@@ -141,9 +141,10 @@ class ClockJournal {
   struct Track {
     uint16_t pid = 0;
     KirinoTrackID id{};
+    bool media = false;
 
     bool operator==(const Track &other) const {
-      return pid == other.pid && id.value == other.id.value;
+      return pid == other.pid && id.value == other.id.value && media == other.media;
     }
   };
 
@@ -156,6 +157,20 @@ class ClockJournal {
   std::map<uint16_t, PES> pes;
   std::array<Track, 256> tracks{};
   size_t track_count = 0;
+
+  struct HeadPTS {
+    uint16_t pid = 0;
+    uint64_t pts = 0, offset = 0;
+  };
+
+  std::array<HeadPTS, 256> head_pts{};
+  size_t head_pts_count = 0;
+  void resolve_head_pts();
+
+  uint64_t origin_continuity() const {
+    return (analysis.summary.observation.acquisition_epoch << 32) | serial;
+  }
+
   uint16_t sid = 0, tsid = 0, pcr_pid = 0x1fff;
   std::optional<uint16_t> onid;
   KirinoServiceID service{};

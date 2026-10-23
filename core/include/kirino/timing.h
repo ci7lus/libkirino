@@ -2,6 +2,7 @@
 #ifndef KIRINO_TIMING_H
 #define KIRINO_TIMING_H
 #include "analysis.h"
+#include "recording.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -139,6 +140,7 @@ typedef struct {
   size_t point_count;
   bool origin_observed;
   KirinoTime recording_start_utc_lower, recording_start_utc_upper;
+  KirinoRecordingOriginView recording_origin;
 } KirinoClockSnapshotView;
 
 typedef struct {

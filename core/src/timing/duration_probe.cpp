@@ -226,6 +226,11 @@ KirinoRecordingTimeInfo KirinoDemux::recording_time_info() const {
       last = std::max(last, t.last_end);
       all_times &= t.complete_times;
     }
+  // Duration and playback use the same head-media zero when it is established.
+  KirinoRecordingOriginView origin{};
+  if (analysis && kirino_analysis_query_recording_origin(analysis.get(), &origin) == KIRINO_OK &&
+      origin.media_origin.valid)
+    first = origin.media_origin.value;
   out.reason = KIRINO_TIME_NO_TIMESTAMPS;
   if (first != INT64_MAX && last > first) {
     out.observed_start = micros(first);

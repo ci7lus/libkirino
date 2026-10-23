@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "clock_fixture.hpp"
+#include "si/si_internal.hpp"
+#include "timing/clock_map.hpp"
 #include <kirino/recording.h>
 using namespace clock_test;
 using Origin = std::unique_ptr<KirinoRecordingOrigin, decltype(&kirino_recording_origin_release)>;
@@ -64,8 +66,147 @@ static void shared_publication_budget() {
   CHECK_EQ(v.source.value, kirino_recording_origin_view(p.get())->source.value);
 }
 
+static KirinoRecordingOriginView query(KirinoAnalysis *a) {
+  KirinoRecordingOriginView v{};
+  CHECK_EQ(kirino_analysis_query_recording_origin(a, &v), KIRINO_OK);
+  return v;
+}
+
+static void late_tot_resolves_without_duration() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(904500);
+  s.pes(906000, 0x102);
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto before = query(a.get());
+  CHECK(before.media_origin.valid);
+  CHECK(!before.estimated_utc.valid);
+  Stream more;
+  more.cc = s.cc;
+  more.utc();
+  more.pcr(918000);
+  feed(a.get(), more, s.bytes.size());
+  auto v = query(a.get());
+  CHECK(v.estimated_utc.valid);
+  CHECK(v.head_coverage);
+  CHECK_EQ(v.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+  CHECK_EQ(v.media_origin.value, 10050000);
+  auto first = v.first_anchor_offset;
+  Stream later;
+  later.cc = more.cc;
+  later.utc(2);
+  later.pcr(927000);
+  feed(a.get(), later, s.bytes.size() + more.bytes.size());
+  CHECK_EQ(query(a.get()).estimated_utc.value, v.estimated_utc.value);
+  CHECK_EQ(query(a.get()).first_anchor_offset, first);
+  a->clocks->discontinuity();
+  auto degraded = query(a.get());
+  CHECK_EQ(degraded.estimated_utc.value, v.estimated_utc.value);
+  CHECK_EQ(degraded.precision, KIRINO_RECORDING_PRECISION_DEGRADED);
+  CHECK(!degraded.lower_utc.valid && !degraded.upper_utc.valid);
+}
+
+static void interval_arithmetic_pending_and_restoration() {
+  auto a = analysis_clock();
+  auto &r = a->recording_origin;
+  auto v = query(a.get());
+  KirinoServiceID service{v.source, 42};
+  kirino::timing::HeadMediaObservation head{
+      v.source, service, 100, 0x101, 1, 0, {100, 10, 0, true}, v.continuity_identity, true};
+  r.observe_head_media(head);
+  kirino::timing::TOTObservation tot{
+      v.source, service, 500, {100, 1, 0, true}, v.continuity_identity, true};
+  r.observe_tot(tot);
+  CHECK(!query(a.get()).estimated_utc.valid);
+  kirino::timing::ClockRelation relation{
+      v.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, v.continuity_identity};
+  r.observe_clock_relation(relation);
+  auto before = query(a.get());
+  CHECK_EQ(before.lower_utc.value, 87500000);
+  CHECK_EQ(before.upper_utc.value, 88700000);
+  CHECK_EQ(before.estimated_utc.value, 88100000);
+  r.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+  auto degraded = query(a.get());
+  CHECK_EQ(degraded.estimated_utc.value, before.estimated_utc.value);
+  CHECK_EQ(degraded.precision, KIRINO_RECORDING_PRECISION_DEGRADED);
+  CHECK(!degraded.lower_utc.valid && !degraded.upper_utc.valid);
+  r.observe_clock_relation(relation);
+  CHECK_EQ(query(a.get()).precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+  CHECK_EQ(query(a.get()).estimated_utc.value, before.estimated_utc.value);
+}
+
+static void probe_tail_does_not_claim_head() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(904500);
+  s.pes(906000, 0x102);
+  s.utc();
+  s.pcr(909000);
+  feed(a.get(), s, 10000);
+  auto v = query(a.get());
+  CHECK(!v.media_origin.valid && !v.estimated_utc.valid);
+}
+
+static void headers_before_first_pcr_allow_media_origin() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pes(904500);
+  s.pes(906000, 0x102);
+  s.pcr(900000);
+  s.utc();
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto v = query(a.get());
+  CHECK(v.media_origin.valid && v.estimated_utc.valid);
+  CHECK_EQ(v.media_origin.value, 10050000);
+}
+
+static void wrap_and_service_membership_scope() {
+  for (auto stride : {188, 192, 204}) {
+    auto a = analysis_clock();
+    Stream s;
+    s.headers();
+    s.pcr((uint64_t(1) << 33) - 9000);
+    s.pes(4500);
+    s.utc();
+    s.pcr(9000);
+    auto bytes = wrap(s.bytes, stride);
+    CHECK_EQ(kirino_analysis_feed(a.get(), bytes.data(), bytes.size(), 0), KIRINO_OK);
+    CHECK(query(a.get()).estimated_utc.valid);
+    CHECK(query(a.get()).media_origin.value > 90000000000LL);
+  }
+}
+
+static void invalid_and_overflow_observations() {
+  auto a = analysis_clock();
+  auto &r = a->recording_origin;
+  auto v = query(a.get());
+  KirinoServiceID service{v.source, 42};
+  r.observe_head_media(
+      {v.source, service, 101, 0x101, 1, 0, {1, 1, 0, true}, v.continuity_identity, true});
+  CHECK(!query(a.get()).media_origin.valid);
+  r.observe_head_media(
+      {v.source, service, 100, 0x101, 1, 0, {1, 1, 0, true}, v.continuity_identity, true});
+  r.observe_tot({v.source, service, 500, {100, 1, 0, false}, v.continuity_identity, true});
+  CHECK(!query(a.get()).has_anchor);
+  r.observe_tot({v.source, service, 500, {INT64_MAX, 1, 0, true}, v.continuity_identity, true});
+  CHECK(!query(a.get()).has_anchor);
+}
+
 int main() {
   query_unobserved_is_owned_and_has_no_io();
   seed_rejects_foreign_source_service_and_feed_started();
   shared_publication_budget();
+  late_tot_resolves_without_duration();
+  interval_arithmetic_pending_and_restoration();
+  probe_tail_does_not_claim_head();
+  headers_before_first_pcr_allow_media_origin();
+  wrap_and_service_membership_scope();
+  invalid_and_overflow_observations();
 }

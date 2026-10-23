@@ -131,7 +131,10 @@ void ClockJournal::configure() {
         retire();
         return;
       }
-      next[count++] = {component.elementary_pid, id};
+      const auto type = component.stream_type;
+      const bool media = type == 1 || type == 2 || type == 0x1b || type == 0x24 || type == 3 ||
+                         type == 4 || type == 0x0f || type == 0x11;
+      next[count++] = {component.elementary_pid, id, media};
     }
   }
   std::optional<uint16_t> next_onid;
@@ -205,6 +208,9 @@ void ClockJournal::finish_utc(const PendingUTC &p, const PCRPoint &right) {
       !checked_add(utc, 1000000, upper) || !checked_sub(utc, right.time, low_offset) ||
       !checked_sub(upper, p.before, high_offset))
     return;
+  analysis.recording_origin.observe_clock_relation(
+      {analysis.summary.observation.source, service, p.offset, micros(p.before), micros(right.time),
+       (analysis.summary.observation.acquisition_epoch << 32) | p.interval});
   cache.reset();
   while (anchors.size() >= 4096)
     drop_anchor();
@@ -260,6 +266,7 @@ void ClockJournal::observe_pcr(uint64_t base, uint16_t ext, uint64_t offset) {
   state.view.end = micros(us);
   state.view.last_pcr_offset = offset;
   last_pcr_raw = base;
+  resolve_head_pts();
   PCRPoint right{state.view.id, offset, us};
   if (recent_count == recent_pcr.size()) {
     recent_head = (recent_head + 1) % recent_pcr.size();
@@ -295,6 +302,15 @@ void ClockJournal::publish_pts(PES &header, uint16_t pid) {
   auto pts = read_stamp(9, flags == 3 ? 0x31 : 0x21);
   if (!pts || (flags == 3 && !read_stamp(14, 0x11)))
     return;
+  if (origin && !has_break && head_pts_count < head_pts.size()) {
+    const auto track = std::find_if(tracks.begin(), tracks.begin() + track_count,
+                                    [&](auto t) { return t.pid == pid && t.media; });
+    const auto previous = std::find_if(head_pts.begin(), head_pts.begin() + head_pts_count,
+                                       [&](auto t) { return t.pid == pid; });
+    if (track != tracks.begin() + track_count && previous == head_pts.begin() + head_pts_count)
+      head_pts[head_pts_count++] = {pid, *pts, header.offset};
+    resolve_head_pts();
+  }
   if (intervals.empty() || !intervals.back().state.has_pcr)
     return;
   if (last_pcr_raw && ((*pts - *last_pcr_raw) & ((uint64_t(1) << 33) - 1)) == (uint64_t(1) << 32))
@@ -498,4 +514,22 @@ void ClockJournal::observe(std::span<const uint8_t> packet, uint64_t offset, uin
   if ((control & 1) && pos < 188)
     observe_pes(packet.subspan(pos), offset, offset + pos, sequence, pid, packet[3] & 15,
                 (packet[1] & 0x40) != 0);
+}
+
+void ClockJournal::resolve_head_pts() {
+  if (!origin || has_break || !last_pcr_raw || intervals.empty())
+    return;
+  const auto count = size_t(
+      std::count_if(tracks.begin(), tracks.begin() + track_count, [](auto t) { return t.media; }));
+  for (size_t i = 0; i < head_pts_count; ++i) {
+    auto normalizer = pcr_time;
+    kirino::time::TimestampOutput out;
+    if (normalizer.normalize({int64_t(head_pts[i].pts), {}, {}, false}, out) !=
+            kirino::time::NormalizeStatus::ok ||
+        !out.pts_us)
+      continue;
+    analysis.recording_origin.observe_head_media({analysis.summary.observation.source, service, sid,
+                                                  head_pts[i].pid, count, head_pts[i].offset,
+                                                  micros(*out.pts_us), origin_continuity(), true});
+  }
 }

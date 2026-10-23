@@ -186,6 +186,53 @@ static void endpoints_are_estimated_for_vbr() {
   CHECK(seconds > 19.8 && seconds < 20.2);
 }
 
+static void seeking_preserves_estimated_recording_range() {
+  fixture::MemorySource playback(bytes("duration-vbr.ts"));
+  auto demux = open(playback);
+  fixture::MemorySource separate(bytes("duration-vbr.ts"));
+  auto source = separate.source();
+  KirinoRecordingProbeConfig config{};
+  config.service_id = 1;
+  config.identity_verified = true;
+  CHECK_EQ(kirino_demux_probe_time_info(demux.get(), &source, &config), KIRINO_OK);
+  KirinoRecordingTimeInfo initial{};
+  CHECK_EQ(kirino_demux_time_info(demux.get(), &initial), KIRINO_OK);
+  CHECK_EQ(initial.confidence, KIRINO_DURATION_ESTIMATED);
+  CHECK(initial.known_seek_range);
+  CHECK_GT(initial.observed_start.value, 0);
+  auto read_packets = [&] {
+    for (int i = 0; i < 64; ++i) {
+      KirinoPacket *packet = nullptr;
+      CHECK_EQ(kirino_demux_next(demux.get(), &packet), KIRINO_OK);
+      kirino_packet_release(packet);
+    }
+  };
+  read_packets();
+  auto previous_position = double(initial.observed_start.value) / initial.observed_start.timescale;
+  for (int seconds : {12, 2}) {
+    auto target = initial.observed_start;
+    target.value += int64_t(seconds) * target.timescale;
+    KirinoTime actual{};
+    CHECK_EQ(kirino_demux_seek(demux.get(), target, &actual), KIRINO_OK);
+    CHECK(actual.valid);
+    auto position = double(actual.value) / actual.timescale;
+    CHECK(seconds == 12 ? position > previous_position : position < previous_position);
+    previous_position = position;
+    read_packets();
+    KirinoRecordingTimeInfo after{};
+    CHECK_EQ(kirino_demux_time_info(demux.get(), &after), KIRINO_OK);
+    std::cout << "seek " << seconds << "s: actual=" << position
+              << " confidence=" << after.confidence << " known_range=" << after.known_seek_range
+              << " reason=" << after.reason << std::endl;
+    CHECK_EQ(after.confidence, KIRINO_DURATION_ESTIMATED);
+    CHECK(after.known_seek_range);
+    CHECK_EQ(after.observed_start.value, initial.observed_start.value);
+    CHECK_EQ(after.observed_end.value, initial.observed_end.value);
+    CHECK_EQ(after.duration.value, initial.duration.value);
+    CHECK(!after.complete_input);
+  }
+}
+
 static void budget_and_unverified_input_do_not_make_time() {
   fixture::MemorySource input(bytes("duration-vbr.ts"));
   auto source = input.source();
@@ -346,10 +393,11 @@ int main() {
     same_pcr_does_not_join_new_pid_timestamps();
     declared_unobserved_media_does_not_confirm_complete_time();
     endpoints_are_estimated_for_vbr();
+    seeking_preserves_estimated_recording_range();
     budget_and_unverified_input_do_not_make_time();
     independent_probe_preserves_playback_observation();
     deadline_cancel_and_changed_identity();
-    std::cout << "duration: 10/10 cases passed\n";
+    std::cout << "duration: 11/11 cases passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

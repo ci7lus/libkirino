@@ -466,6 +466,12 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
   avformat_flush(format);
   io.seek_completed();
   ++epoch;
+  for (auto &stream : timing.streams) {
+    if (stream.normalizer)
+      stream.normalizer->reset();
+    stream.previous_dts = INT64_MIN;
+    stream.native_epoch = epoch;
+  }
   timing.media_ended = false;
   invalidate_runs(KIRINO_RUN_END_SEEK_INVALIDATION);
   pending.reset();

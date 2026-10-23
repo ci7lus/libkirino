@@ -41,7 +41,7 @@ final class CaptionGeometryTests: XCTestCase, @unchecked Sendable {
         pixelWidth: 960, pixelHeight: 540,
         videoRect: CGRect(x: CGFloat.nan, y: 0, width: 960, height: 540)
       ).isValid)
-    XCTAssertFalse(CaptionTarget(pixelWidth: 960, pixelHeight: 540, sarNumerator: 0).isValid)
+
   }
 }
 
@@ -51,6 +51,7 @@ extension CaptionGeometryTests {
     let gate = CaptionRasterGate()
     let recorder = CaptionResultRecorder()
     let coordinator = CaptionCoordinator(
+      initialGeometry: .ready(CaptionTarget(pixelWidth: 960, pixelHeight: 540)),
       raster: { doc, request, fonts in
         await gate.enter()
         return try await doc.render(request: request, fonts: fonts)
@@ -131,8 +132,9 @@ extension CaptionGeometryTests {
     await session.pause()
     backend.currentTime = CMTime(value: 1500, timescale: 1000)
     let starts = factory.count
-    try await session.setCaptionTarget(
-      CaptionTarget(pixelWidth: 3840, pixelHeight: 2160), for: .normal)
+    try await session.setCaptionResolution(
+      .fixed(
+        CaptionTarget(pixelWidth: 3840, pixelHeight: 2160)))
     let renderDeadline = ContinuousClock.now + .seconds(2)
     var info = await session.captionInformation()
     while info.caption.image?.size != CGSize(width: 3840, height: 2160)
@@ -145,7 +147,8 @@ extension CaptionGeometryTests {
     XCTAssertEqual(factory.count, starts)
     XCTAssertEqual(backend.currentTime, CMTime(value: 1500, timescale: 1000))
     do {
-      try await session.setCaptionTarget(CaptionTarget(pixelWidth: 0, pixelHeight: 540))
+      try await session.setCaptionResolution(
+        .fixed(CaptionTarget(pixelWidth: 0, pixelHeight: 540)))
       XCTFail("invalid target accepted")
     } catch {}
     let unchanged = await session.captionInformation()

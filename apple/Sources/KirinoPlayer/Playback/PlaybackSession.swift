@@ -419,8 +419,15 @@ public actor PlaybackSession {
   private let videoSurface: VideoSurface?
   @MainActor public let captionOverlay: CaptionOverlay
   private var captions: CaptionTimeline?
+  public private(set) var captionResolution = CaptionResolution.video
+  public private(set) var videoFit = CaptionFit.fit
+  nonisolated let captionDisplayRegistration = CaptionDisplayRegistration()
+  private(set) var captionDisplayGeometry: CaptionDisplayGeometry?
+  private var captionDisplayRevision: UInt64 = 0
+  private var resolvedCaptionGeometry = CaptionResolutionAvailability.pending
   private var captionSettings: [CaptionPlane: CaptionSettings] = [:]
   private var captionRevision: UInt64 = 0
+  private var normalCaptionGeometryRevision: UInt64 = 0
   private var captionResults: [CaptionPlane: CaptionRenderResult] = [:]
   private var captionClockRequest: CMTime?
   private var captionPump: Task<Void, Never>?
@@ -700,7 +707,7 @@ public actor PlaybackSession {
         seed,
         scope: PresentationScope(
           sourceID: catalog.sourceID, generation: generation, epoch: epoch),
-        captionScope: captionScope, timeline: captions, catalog: catalog,
+        captionScope: pipCaptionScope, timeline: captions, catalog: catalog,
         stationary: state != .playing && state != .buffering)
     }
   }
@@ -713,6 +720,10 @@ public actor PlaybackSession {
   func pictureInPictureUsage() async -> PiPVideoBranch.Usage { await pipBranch.usage }
   private let captionPresentation: CaptionPresentationMailbox
   private var captionScope: CaptionScope {
+    CaptionScope(
+      generation: generation, revision: captionRevision &+ normalCaptionGeometryRevision)
+  }
+  private var pipCaptionScope: CaptionScope {
     CaptionScope(generation: generation, revision: captionRevision)
   }
   private let workerFactory: @Sendable () -> any MediaWorking
@@ -962,7 +973,7 @@ public actor PlaybackSession {
       let video = await output.frozenVideo, case .available = video.presentation
     {
       guard token == generation else { return }
-      let next = CaptionScope(generation: generation, revision: captionRevision &+ 1)
+      let next = CaptionScope(generation: generation, revision: captionScope.revision &+ 1)
       if captionPresentation.transition(to: next) { captionRevision &+= 1 }
     }
   }
@@ -1027,13 +1038,14 @@ public actor PlaybackSession {
       requested: selection, dualMono: nil,
       requestedRevision: revision, appliedRevision: videoSelectionSnapshot.appliedRevision,
       appliedTrack: videoSelectionSnapshot.appliedTrack, availability: .pending, reason: nil)
+    let token = generation
     videoPermit = nil
     videoRevision = .max
-    clearVideo()
+    await clearVideo()
+    guard token == generation, revision == videoIntent.revision else { return }
     if !audioAccepted { startup = .waitingForMedia }
     continuation.yield(.videoSelection(videoSelectionSnapshot))
     refreshIntent()
-    let token = generation
     _ = await output.flushVideo(keepingClock: true, revision: .max)
     guard token == generation, revision == videoIntent.revision else { return }
     if holdingFrozen {
@@ -1060,11 +1072,13 @@ public actor PlaybackSession {
   private func accepts(_ media: OwnedMedia) -> Bool {
     media.kind == .audio ? acceptsAudio(media) : acceptsVideo(media)
   }
-  private func clearVideo() {
+  private func clearVideo() async {
     pending.removeVideo()
     history.removeVideo()
     replay.removeAll { $0.kind == .video }
     videoSupply.submittedEnd = .invalid
+    await resolveCaptionGeometry(
+      video: nil, at: captionPresentation.appliedCaption?.position ?? .invalid)
   }
   private func acceptsAudio(_ media: OwnedMedia) -> Bool {
     guard let permit = audioPermit else { return false }
@@ -1083,27 +1097,92 @@ public actor PlaybackSession {
   private var hasEffectiveOutput: Bool {
     hasVideoOutput || audioAccepted
   }
-  public func setCaptionTarget(_ target: CaptionTarget, for outputID: CaptionOutputID = .normal)
-    async throws
-  {
-    guard !Task.isCancelled else { return }
-    let changed = try await captionCoordinator.setTarget(target, output: outputID)
-    guard changed else { return }
-    if outputID == .pictureInPicture {
-      await refreshPiPConfiguration()
-      return
-    }
-    captionRevision &+= 1
-    captionPresentation.revise(captionScope)
-    await videoSurface?.setGeometry(mode: target.mode)
+  public func setCaptionResolution(_ value: CaptionResolution) async throws {
+    if case .fixed(let target) = value, !target.isValid { throw PlaybackFailure.invalidValue }
+    guard value != captionResolution else { return }
+    captionResolution = value
     requestCaptions(at: await output.currentTime)
+  }
+  public func setVideoFit(_ value: CaptionFit) async {
+    guard value != videoFit else { return }
+    videoFit = value
+    await videoSurface?.setGeometry(mode: value)
+    requestCaptions(at: await output.currentTime)
+  }
+  func updateCaptionDisplay(token: UInt64, sequence: UInt64, geometry: CaptionDisplayGeometry?)
+    async
+  {
+    guard
+      captionDisplayRegistration.publish(token: token, sequence: sequence, geometry: geometry)
+    else { return }
+    await synchronizeCaptionDisplay()
+  }
+  func synchronizeCaptionDisplay() async {
+    let value = captionDisplayRegistration.snapshot
+    guard value.revision > captionDisplayRevision else { return }
+    captionDisplayRevision = value.revision
+    guard value.geometry != captionDisplayGeometry else { return }
+    captionDisplayGeometry = value.geometry
+    requestCaptions(at: await output.currentTime)
+  }
+  private func resolveCaptionGeometry(
+    video: CaptionVideoGeometry?, at position: PlaybackTime,
+    identity: PresentationIdentity? = nil
+  ) async {
+    let value = CaptionResolutionResolver.resolve(
+      resolution: captionResolution, fit: videoFit, video: video,
+      display: captionDisplayGeometry)
+    guard value != resolvedCaptionGeometry else { return }
+    let rasterChanged = value.raster != resolvedCaptionGeometry.raster
+    resolvedCaptionGeometry = value
+    if rasterChanged {
+      normalCaptionGeometryRevision &+= 1
+      captionPresentation.revise(captionScope)
+      captionResults = captionResults.mapValues { result in
+        let old = result.key
+        let state: CaptionDisplayState
+        let failure: CaptionFailure?
+        switch value {
+        case .failed(let reason):
+          state = old.visible ? .failed : .hidden
+          failure = reason
+        default:
+          state = old.visible ? .pending : .hidden
+          failure = nil
+        }
+        let key = CaptionRequestKey(
+          source: old.source, observation: old.observation, scope: captionScope,
+          epoch: old.epoch,
+          component: old.component, plane: old.plane, output: .normal,
+          selectionRevision: old.selectionRevision, renderRevision: old.renderRevision,
+          fontRevision: old.fontRevision, documentSerial: old.documentSerial,
+          visible: old.visible,
+          documentState: state, documentEnd: old.documentEnd,
+          managementRevision: old.managementRevision, nativeEpoch: old.nativeEpoch)
+        return CaptionRenderResult(
+          key: key, document: result.document, image: nil, position: position,
+          state: state,
+          failure: failure)
+      }
+      let scope = captionScope
+      await captionCoordinator.setGeometry(value.raster)
+      guard scope == captionScope else { return }
+    }
+    guard value == resolvedCaptionGeometry else { return }
+    captionPresentation.presentPlanes(
+      Array(captionResults.values), at: position, scope: captionScope, identity: identity,
+      frozen: holdingFrozen, geometry: readyCaptionGeometry)
+  }
+  private var readyCaptionGeometry: ResolvedCaptionGeometry? {
+    if case .ready(let value) = resolvedCaptionGeometry { return value }
+    return nil
   }
   private func refreshPiPConfiguration() async {
     guard pipEnabled, let catalog else { return }
     await pipBranch.recover(
       scope: PresentationScope(
         sourceID: catalog.sourceID, generation: generation, epoch: epoch),
-      captionScope: captionScope, timeline: captions, catalog: catalog,
+      captionScope: pipCaptionScope, timeline: captions, catalog: catalog,
       videoRevision: videoRevision,
       position: await output.currentTime, force: true,
       stationary: state != .playing && state != .buffering)
@@ -1132,7 +1211,8 @@ public actor PlaybackSession {
         state: value.visible ? .pending : .hidden, failure: nil)
       captionPresentation.presentPlanes(
         Array(captionResults.values), at: position, scope: scope,
-        identity: captionPresentation.appliedCaption?.identity)
+        identity: captionPresentation.appliedCaption?.identity,
+        geometry: readyCaptionGeometry)
     } else if !holdingFrozen {
       captionPresentation.clear(scope: scope)
     }
@@ -1866,7 +1946,7 @@ public actor PlaybackSession {
       await pipBranch.recover(
         scope: PresentationScope(
           sourceID: catalog.sourceID, generation: generation, epoch: epoch),
-        captionScope: captionScope, timeline: captions, catalog: catalog,
+        captionScope: pipCaptionScope, timeline: captions, catalog: catalog,
         videoRevision: videoRevision,
         position: await output.currentTime)
     }
@@ -2125,7 +2205,7 @@ public actor PlaybackSession {
         await pipBranch.recover(
           scope: PresentationScope(
             sourceID: catalog.sourceID, generation: generation, epoch: epoch),
-          captionScope: captionScope, timeline: captions, catalog: catalog,
+          captionScope: pipCaptionScope, timeline: captions, catalog: catalog,
           videoRevision: videoRevision,
           position: await output.currentTime)
       }
@@ -2362,7 +2442,10 @@ public actor PlaybackSession {
         videoRevision = result.outputRevision
         videoSupply = TrackSupply()
         pipSubmittedEnd = .invalid
-        clearVideo()
+        await clearVideo()
+        guard token == generation, result.requestRevision == videoIntent.revision,
+          videoRevision == result.outputRevision
+        else { return true }
         if pipEnabled { await pipBranch.reset() }
         _ = await output.flushVideo(keepingClock: true, revision: result.outputRevision)
       }
@@ -2454,7 +2537,7 @@ public actor PlaybackSession {
           media,
           scope: PresentationScope(
             sourceID: catalog.sourceID, generation: generation, epoch: epoch),
-          captionScope: captionScope, timeline: captions, catalog: catalog)
+          captionScope: pipCaptionScope, timeline: captions, catalog: catalog)
         guard event.generation == generation, accepts(media) else { return true }
       } else {
         media.releasePiPStaging()
@@ -2926,12 +3009,25 @@ public actor PlaybackSession {
               plane: .superimpose, identity: frame.identity, scope: captionScope,
               position: time)
           }
+          await resolveCaptionGeometry(
+            video: CaptionVideoGeometry.read(frame.sample),
+            at: frame.caption.position ?? frame.identity.pts, identity: frame.identity)
+          guard token == generation, holdingFrozen else { continue }
           await captionCoordinator.requestFrozen(
             frame.caption, identity: frame.identity, scope: captionScope)
         }
         continue
       }
       guard let catalog else { continue }
+      let token = generation
+      let video = nativeEpoch.flatMap { native in
+        history.captionVideo(
+          at: position, source: catalog.sourceID, generation: generation,
+          nativeEpoch: native,
+          videoRevision: videoRevision)?.geometry
+      }
+      await resolveCaptionGeometry(video: video, at: PlaybackTime(position, epoch: epoch))
+      guard token == generation, !holdingFrozen else { continue }
       await captionCoordinator.request(
         timeline: captions, catalog: catalog,
         at: PlaybackTime(position, epoch: epoch), scope: captionScope)
@@ -2956,10 +3052,10 @@ public actor PlaybackSession {
     -> AppliedCaptionSnapshot
   {
     if output == .pictureInPicture {
-      if let frozen = await pipBranch.captionInformation(scope: captionScope) {
+      if let frozen = await pipBranch.captionInformation(scope: pipCaptionScope) {
         return frozen
       }
-      return await captionCoordinator.information(output: output, scope: captionScope)
+      return await captionCoordinator.information(output: output, scope: pipCaptionScope)
     }
     if holdingFrozen, let receipt = await presentedReceipt().0.caption { return receipt }
     return captionPresentation.appliedCaption
@@ -2981,7 +3077,7 @@ public actor PlaybackSession {
     captionResults[result.key.plane] = result
     captionPresentation.presentPlanes(
       Array(captionResults.values), at: result.position, scope: captionScope,
-      identity: identity, frozen: holdingFrozen)
+      identity: identity, frozen: holdingFrozen, geometry: readyCaptionGeometry)
     if let failure = result.failure {
       continuation.yield(
         .diagnostic(

@@ -459,6 +459,32 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual(image.size.width, Double(width))
     }
   }
+  func testNormalGeometryUnavailableDoesNotInvalidatePiPRaster() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let captions = CaptionCoordinator(apply: { _ in })
+    let input = try media(1, time: 3, catalog: catalog, timeline: timeline)
+    let identity = PresentationIdentity(
+      scope: PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8),
+      nativeEpoch: input.nativeEpoch, sampleID: input.sampleID, trackID: input.trackID,
+      pts: PlaybackTime(value: 3000, timescale: 1000, epoch: 8), duration: .invalid)
+    let scope = CaptionScope(generation: 4, revision: 0)
+    let target = CaptionTarget(pixelWidth: 960, pixelHeight: 540)
+    let plan = await captions.videoPlan(
+      timeline: timeline, catalog: catalog, identity: identity, scope: scope, target: target)
+    let first = await captions.renderVideoPlan(plan)
+    let image = try XCTUnwrap(first.first { $0.key.plane == .caption }?.image)
+    for geometry in [
+      CaptionRasterGeometry.pending, .failed(.limit),
+      .ready(.init(pixelWidth: 1920, pixelHeight: 1080)),
+    ] {
+      await captions.setGeometry(geometry)
+      let next = await captions.videoPlan(
+        timeline: timeline, catalog: catalog, identity: identity, scope: scope,
+        target: target)
+      let rendered = await captions.renderVideoPlan(next)
+      XCTAssertTrue(rendered.first { $0.key.plane == .caption }?.image === image)
+    }
+  }
   @OutputActor func testPiPCaptionsUseSquarePixelsFromEachDecodedSample() async throws {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
     let backend = FakeOutput()

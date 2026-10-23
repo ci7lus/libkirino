@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import CoreGraphics
+import Foundation
+
+#if os(macOS)
+  import AppKit
+  private typealias CaptionHostView = NSView
+#else
+  import UIKit
+  private typealias CaptionHostView = UIView
+#endif
+
+final class CaptionDisplayRegistration: @unchecked Sendable {
+  private let lock = NSLock()
+  private var serial: UInt64 = 0
+  private var token: UInt64?
+  private var sequence: UInt64 = 0
+  private var revision: UInt64 = 0
+  private var geometry: CaptionDisplayGeometry?
+  var snapshot: (revision: UInt64, geometry: CaptionDisplayGeometry?) {
+    lock.withLock { (revision, geometry) }
+  }
+  func reserve() -> UInt64 {
+    lock.withLock {
+      serial &+= 1
+      token = serial
+      sequence = 0
+      geometry = nil
+      revision &+= 1
+      return serial
+    }
+  }
+  @discardableResult func revoke(_ value: UInt64) -> Bool {
+    lock.withLock {
+      guard token == value else { return false }
+      token = nil
+      geometry = nil
+      revision &+= 1
+      return true
+    }
+  }
+  @discardableResult func publish(
+    token value: UInt64, sequence next: UInt64, geometry valueGeometry: CaptionDisplayGeometry?
+  ) -> Bool {
+    lock.withLock {
+      guard token == value, next > sequence else { return false }
+      sequence = next
+      geometry = valueGeometry
+      revision &+= 1
+      return true
+    }
+  }
+}
+private final class CaptionDisplayLease: @unchecked Sendable {
+  let registration: CaptionDisplayRegistration
+  let token: UInt64
+  init(_ registration: CaptionDisplayRegistration) {
+    self.registration = registration
+    token = registration.reserve()
+  }
+  func revoke() { registration.revoke(token) }
+  deinit { revoke() }
+}
+
+@MainActor public final class CaptionDisplayBinding {
+  private weak var session: PlaybackSession?
+  private weak var host: CaptionHostView?
+  private var tracker: CaptionTrackingView?
+  private var lease: CaptionDisplayLease?
+  private var sequence: UInt64 = 0
+  private var scheduled = false
+  #if os(macOS)
+    public convenience init(session: PlaybackSession, view: NSView) {
+      self.init(session: session, host: view)
+    }
+    public func attach(to view: NSView) { connect(to: view) }
+  #else
+    public convenience init(session: PlaybackSession, view: UIView) {
+      self.init(session: session, host: view)
+    }
+    public func attach(to view: UIView) { connect(to: view) }
+  #endif
+  private init(session: PlaybackSession, host: CaptionHostView) {
+    self.session = session
+    connect(to: host)
+  }
+  public func detach() {
+    lease?.revoke()
+    lease = nil
+    tracker?.removeFromSuperview()
+    tracker = nil
+    host = nil
+    notifySession()
+  }
+  private func connect(to view: CaptionHostView) {
+    detach()
+    guard let session else { return }
+    host = view
+    lease = CaptionDisplayLease(session.captionDisplayRegistration)
+    sequence = 0
+    let tracking = CaptionTrackingView(frame: view.bounds)
+    tracking.changed = { [weak self] in self?.report() }
+    tracker = tracking
+    view.addSubview(tracking)
+    #if os(macOS)
+      tracking.autoresizingMask = [.width, .height]
+    #else
+      tracking.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    #endif
+    report()
+  }
+  private func report() {
+    guard let host, let lease else { return }
+    let geometry: CaptionDisplayGeometry?
+    #if os(macOS)
+      geometry = host.window.map {
+        CaptionDisplayGeometry(
+          pointSize: host.bounds.size, backingScale: $0.backingScaleFactor)
+      }
+    #else
+      geometry = host.window.map { _ in
+        CaptionDisplayGeometry(
+          pointSize: host.bounds.size, backingScale: host.traitCollection.displayScale)
+      }
+    #endif
+    sequence &+= 1
+    guard lease.registration.publish(token: lease.token, sequence: sequence, geometry: geometry)
+    else { return }
+    notifySession()
+  }
+  private func notifySession() {
+    guard !scheduled else { return }
+    scheduled = true
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer { self.scheduled = false }
+      while let session = self.session {
+        let revision = session.captionDisplayRegistration.snapshot.revision
+        await session.synchronizeCaptionDisplay()
+        if session.captionDisplayRegistration.snapshot.revision == revision { break }
+      }
+    }
+  }
+  deinit {
+    lease?.revoke()
+    let tracking = tracker
+    let target = session
+    Task { @MainActor [weak target] in
+      tracking?.changed = nil
+      tracking?.removeFromSuperview()
+      await target?.synchronizeCaptionDisplay()
+    }
+  }
+}
+
+#if os(macOS)
+  @MainActor private final class CaptionTrackingView: NSView {
+    var changed: (() -> Void)?
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func isAccessibilityElement() -> Bool { false }
+    override func layout() {
+      super.layout()
+      changed?()
+    }
+    override func setFrameSize(_ newSize: NSSize) {
+      super.setFrameSize(newSize)
+      changed?()
+    }
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      changed?()
+    }
+    override func viewDidChangeBackingProperties() {
+      super.viewDidChangeBackingProperties()
+      changed?()
+    }
+  }
+#else
+  @MainActor private final class CaptionTrackingView: UIView {
+    var changed: (() -> Void)?
+    override init(frame: CGRect) {
+      super.init(frame: frame)
+      isUserInteractionEnabled = false
+      isAccessibilityElement = false
+      registerForTraitChanges([UITraitDisplayScale.self]) {
+        (view: CaptionTrackingView, _: UITraitCollection) in view.changed?()
+      }
+    }
+    required init?(coder: NSCoder) { nil }
+    override func layoutSubviews() {
+      super.layoutSubviews()
+      changed?()
+    }
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      changed?()
+    }
+  }
+#endif

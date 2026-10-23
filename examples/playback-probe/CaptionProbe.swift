@@ -99,7 +99,7 @@ private func captionProbeError(_ reason: String) -> NSError {
     let fit = try CaptionGeometry.forDisplay(
       pointSize: CGSize(width: 1920, height: 1080), backingScale: 2,
       videoSize: CGSize(width: 720, height: 480), sarNumerator: 8, sarDenominator: 9)
-    try await session.setCaptionTarget(fit)
+    try await session.setCaptionResolution(.fixed(fit))
     try await session.play()
     while report.activeSeconds < options.duration {
       try Task.checkCancellation()
@@ -233,10 +233,12 @@ private func captionProbeError(_ reason: String) -> NSError {
           pointSize: CGSize(width: 960, height: 540), backingScale: 2,
           videoSize: CGSize(width: 720, height: 480), sarNumerator: 8, sarDenominator: 9,
           mode: .fill)
-        try await session.setCaptionTarget(fill)
+        try await session.setCaptionResolution(.fixed(fill))
+        await session.setVideoFit(.fill)
         report.actions.append("fill")
       } else if active > 6, !report.actions.contains("4k") {
-        try await session.setCaptionTarget(fit)
+        try await session.setCaptionResolution(.fixed(fit))
+        await session.setVideoFit(.fit)
         report.actions.append("4k")
       } else if active > 7, !report.actions.contains("restore") {
         fonts = CaptionFontSettings()

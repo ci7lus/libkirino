@@ -142,6 +142,7 @@ public enum PlaybackEvent: Sendable, Equatable {
 final class OwnedMedia: @unchecked Sendable {
   let sample: CMSampleBuffer
   let clockProof: NativeClockProof?
+  let captionGeometry: CaptionVideoGeometry?
   let kind: PlaybackTrack.Kind
   let trackID: PlaybackTrackID
   let nativeEpoch: UInt64
@@ -165,6 +166,7 @@ final class OwnedMedia: @unchecked Sendable {
     clockProof: NativeClockProof? = nil, staging: MediaReservation? = nil
   ) {
     self.sample = sample
+    captionGeometry = kind == .video ? CaptionVideoGeometry.read(sample) : nil
     self.sampleID = sampleID
     let image = CMSampleBufferGetImageBuffer(sample)
     let metadata = image.flatMap {

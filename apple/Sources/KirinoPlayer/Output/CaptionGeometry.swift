@@ -8,26 +8,18 @@ public struct CaptionTarget: Sendable, Equatable {
   public let pixelWidth: Int32
   public let pixelHeight: Int32
   public let videoRect: CGRect
-  public let sarNumerator: Int32
-  public let sarDenominator: Int32
-  public let mode: CaptionFit
   public init(
-    pixelWidth: Int32, pixelHeight: Int32, videoRect: CGRect? = nil,
-    sarNumerator: Int32 = 1, sarDenominator: Int32 = 1, mode: CaptionFit = .fit
+    pixelWidth: Int32, pixelHeight: Int32, videoRect: CGRect? = nil
   ) {
     self.pixelWidth = pixelWidth
     self.pixelHeight = pixelHeight
     self.videoRect =
       videoRect ?? CGRect(x: 0, y: 0, width: Int(pixelWidth), height: Int(pixelHeight))
-    self.sarNumerator = sarNumerator
-    self.sarDenominator = sarDenominator
-    self.mode = mode
   }
   var isValid: Bool {
     let r = videoRect
     return pixelWidth > 0 && pixelHeight > 0 && pixelWidth <= 4096 && pixelHeight <= 4096
       && Int64(pixelWidth) * Int64(pixelHeight) <= 4096 * 2160
-      && sarNumerator > 0 && sarDenominator > 0
       && [r.origin.x, r.origin.y, r.width, r.height].allSatisfy {
         $0.isFinite && $0 == $0.rounded()
       }
@@ -71,8 +63,7 @@ public enum CaptionGeometry {
       x: ((width - rw) / 2).rounded(), y: ((height - rh) / 2).rounded(), width: rw, height: rh
     )
     let target = CaptionTarget(
-      pixelWidth: Int32(width), pixelHeight: Int32(height), videoRect: rect,
-      sarNumerator: sarNumerator, sarDenominator: sarDenominator, mode: mode)
+      pixelWidth: Int32(width), pixelHeight: Int32(height), videoRect: rect)
     guard target.isValid else { throw PlaybackFailure.limit }
     return target
   }

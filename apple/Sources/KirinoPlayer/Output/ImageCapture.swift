@@ -40,25 +40,31 @@ enum ImageCapture {
         captions.size.width > 0,
         captions.size.height > 0
       {
-        let sar = Double(numerator) / Double(denominator)
-        let squareWidth = bounds.width * sar
-        let scale = min(
-          squareWidth / captions.size.width, bounds.height / captions.size.height)
-        let origin = CGPoint(
-          x: (squareWidth - captions.size.width * scale) / 2,
-          y: (bounds.height - captions.size.height * scale) / 2)
+        let videoRect: CGRect
+        if let target = source.captions?.geometry?.target {
+          videoRect = target.videoRect
+        } else {
+          let squareWidth = bounds.width * Double(numerator) / Double(denominator)
+          let scale = min(
+            squareWidth / captions.size.width, bounds.height / captions.size.height)
+          videoRect = CGRect(
+            x: -(squareWidth - captions.size.width * scale) / (2 * scale),
+            y: -(bounds.height - captions.size.height * scale) / (2 * scale),
+            width: squareWidth / scale, height: bounds.height / scale)
+        }
+        let scaleX = bounds.width / videoRect.width
+        let scaleY = bounds.height / videoRect.height
         for region in captions.regions {
           let overlay = CIImage(cgImage: region.image, options: [.colorSpace: colorSpace])
             .transformed(
               by: CGAffineTransform(
-                scaleX: region.rect.width * scale / sar
-                  / Double(region.image.width),
-                y: region.rect.height * scale / Double(region.image.height))
+                scaleX: region.rect.width * scaleX / Double(region.image.width),
+                y: region.rect.height * scaleY / Double(region.image.height))
             )
             .transformed(
               by: CGAffineTransform(
-                translationX: (origin.x + region.rect.minX * scale) / sar,
-                y: bounds.height - origin.y - region.rect.maxY * scale))
+                translationX: (region.rect.minX - videoRect.minX) * scaleX,
+                y: bounds.height - (region.rect.maxY - videoRect.minY) * scaleY))
           image = overlay.composited(over: image)
         }
       }

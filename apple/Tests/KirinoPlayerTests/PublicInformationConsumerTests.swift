@@ -29,7 +29,8 @@ final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
     try await session.setVolume(2)
     try await session.setCaptionSettings(CaptionSettings(language: .tag(0)), for: .caption)
     try await session.setCaptionSettings(CaptionSettings(language: .tag(1)), for: .superimpose)
-    try await session.setCaptionTarget(CaptionTarget(pixelWidth: 3840, pixelHeight: 2160))
+    try await session.setCaptionResolution(
+      .fixed(CaptionTarget(pixelWidth: 3840, pixelHeight: 2160)))
     try await session.play()
     var receipt = await session.captionInformation()
     let deadline = ContinuousClock.now + .seconds(6)

@@ -160,7 +160,9 @@ extension CaptionInformationTests {
   func testPiPRequiresMatchingObservedIdentityAndKeepsItsOwnReceipt() async throws {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
     let recorder = CaptionResultRecorderForInformation()
-    let coordinator = CaptionCoordinator(apply: { await recorder.append($0) })
+    let coordinator = CaptionCoordinator(
+      initialGeometry: .ready(CaptionTarget(pixelWidth: 960, pixelHeight: 540)),
+      apply: { await recorder.append($0) })
     let scope = CaptionScope(generation: 4, revision: 1)
     let time = PlaybackTime(value: 3000, timescale: 1000, epoch: 8)
     await coordinator.request(

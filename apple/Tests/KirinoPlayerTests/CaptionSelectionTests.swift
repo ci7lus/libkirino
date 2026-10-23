@@ -156,6 +156,7 @@ extension CaptionSelectionTests {
     let gate = CaptionRasterGate()
     let recorder = CaptionResultRecorder()
     let coordinator = CaptionCoordinator(
+      initialGeometry: .ready(CaptionTarget(pixelWidth: 960, pixelHeight: 540)),
       raster: { document, request, fonts in
         await gate.enter()
         return try await document.render(request: request, fonts: fonts)
@@ -194,6 +195,7 @@ extension CaptionSelectionTests {
     let worker = MediaWorker()
     let gate = CaptionRasterGate()
     let coordinator = CaptionCoordinator(
+      initialGeometry: .ready(CaptionTarget(pixelWidth: 960, pixelHeight: 540)),
       raster: { doc, request, fonts in
         await gate.enter()
         return try await doc.render(request: request, fonts: fonts)

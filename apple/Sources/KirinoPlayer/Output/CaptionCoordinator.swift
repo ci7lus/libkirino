@@ -135,7 +135,7 @@ actor CaptionCoordinator {
   private let admission = CaptionRasterAdmission()
   private let budget: CaptionBudget?
   var jobUsage: (running: Int, pending: Int) { (admission.running, pending.count) }
-  private var targets: [CaptionOutputID: CaptionTarget] = [:]
+  private var geometries: [CaptionOutputID: CaptionRasterGeometry] = [:]
   private var targetRevisions: [CaptionOutputID: UInt64] = [:]
   private var configurations: [CaptionPlane: Configuration] = [:]
   private var pending: [Slot: Request] = [:]
@@ -154,6 +154,7 @@ actor CaptionCoordinator {
     @Sendable (CaptionDocument, KirinoCaptionRenderRequest, CaptionFontSettings) async throws ->
       CaptionImage
   init(
+    initialGeometry: CaptionRasterGeometry = .pending,
     budget: CaptionBudget? = nil,
     raster:
       @escaping @Sendable (CaptionDocument, KirinoCaptionRenderRequest, CaptionFontSettings)
@@ -161,6 +162,7 @@ actor CaptionCoordinator {
     didConfirm: @escaping @Sendable () -> Void = {},
     apply: @escaping @Sendable (CaptionRenderResult) async -> Void
   ) {
+    geometries = [.normal: initialGeometry, .pictureInPicture: initialGeometry]
     self.budget = budget
     self.apply = apply
     self.raster = raster
@@ -194,8 +196,12 @@ actor CaptionCoordinator {
   @discardableResult
   func setTarget(_ target: CaptionTarget, output: CaptionOutputID) throws -> Bool {
     guard target.isValid else { throw PlaybackFailure.invalidValue }
-    guard targets[output] != target else { return false }
-    targets[output] = target
+    return setGeometry(.ready(target), output: output)
+  }
+  @discardableResult
+  func setGeometry(_ value: CaptionRasterGeometry, output: CaptionOutputID = .normal) -> Bool {
+    guard geometries[output] != value else { return false }
+    geometries[output] = value
     targetRevisions[output, default: 0] &+= 1
     for plane in [CaptionPlane.caption, .superimpose] {
       let slot = Slot(output: output, plane: plane)
@@ -266,9 +272,19 @@ actor CaptionCoordinator {
       }
       let missing: CaptionDisplayState =
         component != nil || config.settings.component != .automatic ? .pending : .unobserved
-      let state: CaptionDisplayState =
+      var state: CaptionDisplayState =
         !config.settings.visible
         ? .hidden : failure != nil ? .failed : document?.state ?? missing
+      let geometry = geometries[output] ?? .pending
+      if config.settings.visible {
+        switch geometry {
+        case .pending: state = .pending
+        case .failed(let reason):
+          state = .failed
+          failure = reason
+        case .ready: break
+        }
+      }
       let key = CaptionRequestKey(
         source: catalog.sourceID, observation: catalog.observation,
         scope: scope, epoch: time.epoch, component: component, plane: plane, output: output,
@@ -290,9 +306,10 @@ actor CaptionCoordinator {
         continue
       }
       failures[slot] = nil
-      if let document, document.state == .available, config.settings.visible, failure == nil {
-        var raster = (targets[output] ?? CaptionTarget(pixelWidth: 960, pixelHeight: 540))
-          .request
+      if let document, document.state == .available, config.settings.visible, failure == nil,
+        case .ready(let target) = geometry
+      {
+        var raster = target.request
         raster.render_revision = key.renderRevision
         raster.font_revision = config.font
         pending[slot] = Request(
@@ -308,7 +325,7 @@ actor CaptionCoordinator {
         }
         await apply(
           CaptionRenderResult(
-            key: key, document: failure == nil ? document : nil,
+            key: key, document: document,
             image: nil, position: time, state: state, failure: failure))
       }
     }
@@ -336,8 +353,19 @@ actor CaptionCoordinator {
       guard let old = input.planes[plane] else { continue }
       let config = configurations[plane] ?? Configuration()
       let document = old.document
-      let state: CaptionDisplayState =
+      var state: CaptionDisplayState =
         !config.settings.visible ? .hidden : document?.state ?? old.state
+      let geometry = geometries[.normal] ?? .pending
+      var geometryFailure: CaptionFailure?
+      if config.settings.visible {
+        switch geometry {
+        case .pending: state = .pending
+        case .failed(let reason):
+          state = .failed
+          geometryFailure = reason
+        case .ready: break
+        }
+      }
       let key = CaptionRequestKey(
         source: input.identity.scope.sourceID,
         observation: document?.observation
@@ -361,9 +389,10 @@ actor CaptionCoordinator {
         continue
       }
       failures[slot] = nil
-      if let document, document.state == .available, config.settings.visible {
-        var raster = (targets[.normal] ?? CaptionTarget(pixelWidth: 960, pixelHeight: 540))
-          .request
+      if let document, document.state == .available, config.settings.visible,
+        case .ready(let target) = geometry
+      {
+        var raster = target.request
         raster.render_revision = key.renderRevision
         raster.font_revision = key.fontRevision
         pending[slot] = Request(
@@ -375,7 +404,7 @@ actor CaptionCoordinator {
         await apply(
           CaptionRenderResult(
             key: key, document: document, image: nil, position: input.time,
-            state: state, failure: nil))
+            state: state, failure: geometryFailure))
       }
     }
     schedule()

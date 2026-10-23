@@ -43,6 +43,7 @@ final class CaptionResourceTests: XCTestCase, @unchecked Sendable {
     let calls = CaptionAttemptCounter()
     let recorder = CaptionResultRecorder()
     let coordinator = CaptionCoordinator(
+      initialGeometry: .ready(CaptionTarget(pixelWidth: 960, pixelHeight: 540)),
       raster: { _, _, _ in
         await calls.increment()
         throw PlaybackFailure.limit
@@ -88,6 +89,7 @@ extension CaptionResourceTests {
     let gate = CaptionRasterGate()
     let recorder = CaptionResultRecorder()
     let coordinator = CaptionCoordinator(
+      initialGeometry: .ready(CaptionTarget(pixelWidth: 960, pixelHeight: 540)),
       raster: { doc, request, fonts in
         await gate.enter()
         return try await doc.render(request: request, fonts: fonts)
@@ -129,6 +131,7 @@ extension CaptionResourceTests {
     let calls = CaptionAttemptCounter()
     let recorder = CaptionResultRecorder()
     let coordinator = CaptionCoordinator(
+      initialGeometry: .ready(CaptionTarget(pixelWidth: 960, pixelHeight: 540)),
       budget: budget,
       raster: { doc, request, fonts in
         await calls.increment()
@@ -165,6 +168,7 @@ extension CaptionResourceTests {
     let gate = CaptionRasterGate()
     let recorder = CaptionResultRecorder()
     let coordinator = CaptionCoordinator(
+      initialGeometry: .ready(CaptionTarget(pixelWidth: 960, pixelHeight: 540)),
       budget: budget,
       raster: { doc, request, fonts in
         await gate.enter()
@@ -296,8 +300,31 @@ extension CaptionResourceTests {
     XCTAssertEqual(shown.caption.state, .available)
     XCTAssertEqual(shown.caption.documentSerial, original.caption.documentSerial)
     XCTAssertEqual(shown.caption.text, original.caption.text)
+    try await session.setCaptionResolution(.display)
+    var geometryPending = await session.captionInformation()
+    let pendingDeadline = ContinuousClock.now + .seconds(2)
+    while geometryPending.caption.state != .pending && ContinuousClock.now < pendingDeadline {
+      await Task.yield()
+      geometryPending = await session.captionInformation()
+    }
+    XCTAssertEqual(geometryPending.caption.state, .pending)
+    XCTAssertEqual(geometryPending.superimpose.state, .pending)
+    XCTAssertNil(geometryPending.image)
+    XCTAssertEqual(geometryPending.caption.documentSerial, original.caption.documentSerial)
+    XCTAssertEqual(geometryPending.identity, frozen.identity)
+    try await session.setCaptionResolution(.video)
+    let videoRecoveryDeadline = ContinuousClock.now + .seconds(2)
+    while geometryPending.caption.state != .available
+      && ContinuousClock.now < videoRecoveryDeadline
+    {
+      await Task.yield()
+      geometryPending = await session.captionInformation()
+    }
+    XCTAssertEqual(geometryPending.caption.image?.size, CGSize(width: 64, height: 48))
+    XCTAssertEqual(geometryPending.caption.documentSerial, original.caption.documentSerial)
     let retained = shown
-    try await session.setCaptionTarget(CaptionTarget(pixelWidth: 3840, pixelHeight: 2160))
+    try await session.setCaptionResolution(
+      .fixed(CaptionTarget(pixelWidth: 3840, pixelHeight: 2160)))
     var resized = await session.captionInformation()
     let resizeDeadline = ContinuousClock.now + .seconds(3)
     while resized.caption.image?.size != CGSize(width: 3840, height: 2160)
@@ -308,7 +335,7 @@ extension CaptionResourceTests {
     }
     XCTAssertEqual(resized.caption.image?.size, CGSize(width: 3840, height: 2160))
     XCTAssertEqual(resized.caption.documentSerial, original.caption.documentSerial)
-    XCTAssertEqual(retained.caption.image?.size, CGSize(width: 960, height: 540))
+    XCTAssertEqual(retained.caption.image?.size, CGSize(width: 64, height: 48))
     XCTAssertEqual(resized.identity, frozen.identity)
     do {
       try await session.play()
@@ -394,6 +421,7 @@ extension CaptionResourceTests {
     let gate = CaptionRasterGate()
     let recorder = CaptionResultRecorder()
     let coordinator = CaptionCoordinator(
+      initialGeometry: .ready(CaptionTarget(pixelWidth: 960, pixelHeight: 540)),
       raster: { doc, request, fonts in
         await gate.enter()
         return try await doc.render(request: request, fonts: fonts)

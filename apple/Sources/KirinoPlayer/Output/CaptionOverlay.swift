@@ -20,14 +20,14 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
     case present(CaptionImage?, PlaybackTime, CaptionScope, CaptionApplicationPermit)
     case planes(
       [CaptionRenderResult], PlaybackTime, CaptionScope, PresentationIdentity?,
-      CaptionApplicationPermit)
+      CaptionApplicationPermit, ResolvedCaptionGeometry?)
     case visibility(Bool, CaptionScope)
     case holdFrozen(FrozenCoverFrame, CaptionScope)
     case restoreFrozen(FrozenCoverFrame, AppliedCaptionSnapshot, CaptionScope)
     case transition(CaptionScope)
     var scope: CaptionScope {
       switch self {
-      case .clear(let scope), .present(_, _, let scope, _), .planes(_, _, let scope, _, _),
+      case .clear(let scope), .present(_, _, let scope, _), .planes(_, _, let scope, _, _, _),
         .visibility(_, let scope),
         .holdFrozen(_, let scope), .restoreFrozen(_, _, let scope), .transition(let scope):
         return scope
@@ -47,20 +47,23 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
           overlay.clear(generation: scope.generation)
         }
         overlay.present(image, at: time, generation: scope.generation)
-      case .planes(let results, let time, let scope, _, let permit):
+      case .planes(let results, let time, let scope, _, let permit, let geometry):
         guard permit.accepts(scope) else { return }
+        if let geometry { surface?.setGeometry(mode: geometry.presentation.fit) }
         if overlay.generation != scope.generation {
           overlay.clear(generation: scope.generation)
         }
         overlay.present(
           AppliedCaptionSnapshot.composite(results), at: time,
-          generation: scope.generation)
+          generation: scope.generation, presentation: geometry?.presentation)
       case .visibility(let visible, _): overlay.setVisible(visible)
       case .holdFrozen(let frame, _): surface?.hold(frame)
       case .restoreFrozen(let frame, let caption, let scope):
         overlay.clear(generation: scope.generation)
         if let position = caption.position {
-          overlay.present(caption.image, at: position, generation: scope.generation)
+          overlay.present(
+            caption.image, at: position, generation: scope.generation,
+            presentation: caption.geometry?.presentation)
         }
         surface?.hold(frame)
       }
@@ -220,9 +223,10 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
   func clear(scope: CaptionScope) { submit(.clear(scope)) }
   func presentPlanes(
     _ results: [CaptionRenderResult], at time: PlaybackTime, scope: CaptionScope,
-    identity: PresentationIdentity?, frozen: Bool = false
+    identity: PresentationIdentity?, frozen: Bool = false,
+    geometry: ResolvedCaptionGeometry? = nil
   ) {
-    submit(.planes(results, time, scope, identity, permit), frozen: frozen)
+    submit(.planes(results, time, scope, identity, permit, geometry), frozen: frozen)
   }
   func present(_ image: CaptionImage?, at time: PlaybackTime, scope: CaptionScope) {
     submit(.present(image, time, scope, permit))
@@ -267,10 +271,10 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
         case .present(let image, let position, let scope, _):
           applied = AppliedCaptionSnapshot(
             scope: scope, sequence: sequence, image: image, position: position)
-        case .planes(let results, let time, let scope, let identity, _):
+        case .planes(let results, let time, let scope, let identity, _, let geometry):
           applied = AppliedCaptionSnapshot(
             scope: scope, sequence: sequence, results: results, position: time,
-            identity: identity)
+            identity: identity, geometry: geometry)
         case .restoreFrozen(_, let caption, let scope):
           applied = caption.scoped(scope, sequence: sequence)
         case .visibility(let visible, _):
@@ -476,6 +480,7 @@ final class CaptionTimeline: @unchecked Sendable {
 @MainActor public final class CaptionOverlay {
   private lazy var rootLayer = CALayer()
   public var layer: CALayer { rootLayer }
+  private var presentation = CaptionPresentationGeometry()
   public private(set) var image: CaptionImage?
   public private(set) var position: PlaybackTime?
   public private(set) var generation: UInt64 = 0
@@ -490,8 +495,15 @@ final class CaptionTimeline: @unchecked Sendable {
     layer.sublayers = nil
   }
   public func present(_ image: CaptionImage?, at time: PlaybackTime, generation: UInt64) {
+    present(image, at: time, generation: generation, presentation: nil)
+  }
+  func present(
+    _ image: CaptionImage?, at time: PlaybackTime, generation: UInt64,
+    presentation: CaptionPresentationGeometry?
+  ) {
     guard generation == self.generation else { return }
     self.image = image
+    self.presentation = presentation ?? CaptionPresentationGeometry()
     position = time
     layout(in: layer.bounds)
   }
@@ -504,18 +516,22 @@ final class CaptionTimeline: @unchecked Sendable {
     layer.bounds = CGRect(origin: .zero, size: bounds.size)
     layer.sublayers = nil
     if let image, image.size.width > 0, image.size.height > 0 {
-      let scale = min(bounds.width / image.size.width, bounds.height / image.size.height)
-      let origin = CGPoint(
-        x: (bounds.width - image.size.width * scale) / 2,
-        y: (bounds.height - image.size.height * scale) / 2)
-      layer.sublayers = image.regions.map { region in
+      let frame = presentation.frame(in: bounds.size, raster: image.size)
+      let clip = presentation.clip(in: bounds.size, raster: image.size)
+      let container = CALayer()
+      container.frame = clip
+      container.masksToBounds = true
+      container.sublayers = image.regions.map { region in
         let child = CALayer()
         child.contents = region.image
         child.frame = CGRect(
-          x: origin.x + region.rect.minX * scale, y: origin.y + region.rect.minY * scale,
-          width: region.rect.width * scale, height: region.rect.height * scale)
+          x: frame.minX - clip.minX + region.rect.minX * frame.width / image.size.width,
+          y: frame.minY - clip.minY + region.rect.minY * frame.height / image.size.height,
+          width: region.rect.width * frame.width / image.size.width,
+          height: region.rect.height * frame.height / image.size.height)
         return child
       }
+      layer.sublayers = [container]
     }
     CATransaction.commit()
   }

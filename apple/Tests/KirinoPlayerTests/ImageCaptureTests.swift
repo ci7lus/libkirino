@@ -112,6 +112,36 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       XCTAssertNotNil(captured.encodedData)
     }
   }
+  func testDisplayRasterExportsThroughItsCodedVideoRect() throws {
+    let space = CGColorSpaceCreateDeviceRGB()
+    let context = try XCTUnwrap(
+      CGContext(
+        data: nil, width: 16, height: 12, bitsPerComponent: 8, bytesPerRow: 64,
+        space: space,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: 16, height: 12))
+    let red = try XCTUnwrap(context.makeImage())
+    let image = CaptionImage(
+      start: .invalid, end: .invalid, size: CGSize(width: 128, height: 128),
+      regions: [.init(rect: CGRect(x: 32, y: 40, width: 32, height: 24), image: red)])
+    let geometry = ResolvedCaptionGeometry(
+      target: CaptionTarget(
+        pixelWidth: 128, pixelHeight: 128,
+        videoRect: CGRect(x: 0, y: 16, width: 128, height: 96)),
+      presentation: .init(viewportCanvas: true))
+    let receipt = AppliedCaptionSnapshot(
+      scope: CaptionScope(generation: 1, revision: 1), sequence: 1, image: image,
+      position: nil,
+      geometry: geometry)
+    let actual = try ImageCapture.render(source(captions: receipt), encoding: nil).image
+    let bytes = try rgba(actual)
+    let offset = (14 * 64 + 18) * 4
+    XCTAssertGreaterThan(bytes[offset], 240)
+    XCTAssertLessThan(bytes[offset + 1], 60)
+    let above = (5 * 64 + 18) * 4
+    XCTAssertLessThan(bytes[above], 200)
+  }
   func testRetainedResultsLimitAndReleaseRecovery() throws {
     let budget = PresentationBudget(maxOwners: 4, maxBytes: 16 << 20)
     var held: [CapturedImage] = []

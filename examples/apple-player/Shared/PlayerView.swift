@@ -36,6 +36,7 @@ import UniformTypeIdentifiers
   var saveRecording = false
   var recordingJob: TSWriteJob?
   var storageSummary = ""
+  var recordingSeek = RecordingSeekTimeline()
 
   var imageDocument: SnapshotDocument?
   var exportImage = false
@@ -221,6 +222,7 @@ import UniformTypeIdentifiers
     for await event in await session.events() {
       if case .state(let value) = event { playbackState = value }
       if case .catalog(let value) = event { catalog = value }
+      recordingSeek.receive(event)
     }
 
   }
@@ -234,6 +236,7 @@ import UniformTypeIdentifiers
   func prepare() async {
     guard let session else { return }
     status = ""
+    recordingSeek = RecordingSeekTimeline(state: .preparing)
     do {
       let source: PlaybackSource
       if let url = URL(string: input), ["https", "http"].contains(url.scheme) {
@@ -298,6 +301,7 @@ struct PlayerView: View {
           }.aspectRatio(16 / 9, contentMode: .fit).background(
             .black)
         }
+        SeekControls(model: model)
         DVRControls(model: model)
         Text(String(describing: model.playbackState))
         Text(model.status).font(.caption)
@@ -313,7 +317,7 @@ struct PlayerView: View {
           Button("Open / Play") { Task { await model.prepare() } }
           Button("Pause") { Task { await model.session?.pause() } }
           Button("Resume") { Task { try? await model.session?.play() } }
-          Button("Stop") { Task { await model.session?.stop() } }
+          Button("Stop") { Task { await model.stopPlayback() } }
         }
         HStack {
           Button("Save PNG") { Task { await model.captureImage() } }

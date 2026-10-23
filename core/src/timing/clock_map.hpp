@@ -178,7 +178,8 @@ class ClockJournal {
   std::shared_ptr<const KirinoClockJournalIdentity> journal;
   std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)>
       publication_cache{nullptr, kirino_clock_publication_release};
-  bool first_packet = false, origin = false, origin_set = false, has_break = false, limited = false;
+  bool first_packet = false, origin = false, origin_set = false, has_break = false,
+       origin_continuity_lost = false, limited = false;
   bool available = false;
   kirino::time::TimestampNormalizer pcr_time{{{1, 90000}, 33}};
   std::optional<uint64_t> last_pcr_raw;

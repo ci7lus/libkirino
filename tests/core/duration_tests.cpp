@@ -176,14 +176,16 @@ static void declared_unobserved_media_does_not_confirm_complete_time() {
 }
 
 static void endpoints_are_estimated_for_vbr() {
-  auto t = probe("duration-vbr.ts", KIRINO_DURATION_ESTIMATED);
-  CHECK(t.duration.valid);
-  CHECK(!t.complete_input);
-  CHECK(t.known_seek_range);
-  CHECK_EQ(t.basis, KIRINO_TIME_BOUNDED_ENDPOINTS);
-  CHECK(t.tail_observation.acquisition_epoch != t.head_observation.acquisition_epoch);
-  auto seconds = double(t.duration.value) / t.duration.timescale;
-  CHECK(seconds > 19.8 && seconds < 20.2);
+  for (auto name : {"duration-vbr.ts", "duration-wrap.ts"}) {
+    auto t = probe(name, KIRINO_DURATION_ESTIMATED);
+    CHECK(t.duration.valid);
+    CHECK(!t.complete_input);
+    CHECK(t.known_seek_range);
+    CHECK_EQ(t.basis, KIRINO_TIME_BOUNDED_ENDPOINTS);
+    CHECK(t.tail_observation.acquisition_epoch != t.head_observation.acquisition_epoch);
+    auto seconds = double(t.duration.value) / t.duration.timescale;
+    CHECK(seconds > 19.8 && seconds < 20.2);
+  }
 }
 
 static void seeking_preserves_estimated_recording_range() {

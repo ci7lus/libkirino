@@ -2459,6 +2459,7 @@ public actor PlaybackSession {
     switch event {
     case .seekPrepared(let start, _):
       if case .sample(let stamp) = start { decodedSeekStart = stamp }
+      if seeking != nil { await finishSeekIfReady() }
     case .progress(let progress, _):
       acquisitionBytes = progress.inputBytes
       if let previous = nativeEpoch, progress.epoch < previous { return true }
@@ -2768,7 +2769,8 @@ public actor PlaybackSession {
     startup != .waitingForAudio || pending.first(.audio) != nil
   }
   private func finishSeekIfReady() async {
-    guard canAnchor, let pts = decodedSeekStart?.pts.cmTime ?? pending.firstPTS else { return }
+    guard canAnchor, let start = decodedSeekStart, seeking != nil else { return }
+    let pts = start.pts.cmTime
     let token = generation
     let outputEpoch = epoch
     let selectionRevision = audioRevision

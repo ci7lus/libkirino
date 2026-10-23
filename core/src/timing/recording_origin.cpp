@@ -84,7 +84,7 @@ void RecordingOriginState::changed() noexcept {
 
 void RecordingOriginState::observe_head_media(const HeadMediaObservation &o) {
   if (!reservation_ || o.source.value != view_.source.value || !o.head_coverage ||
-      !same_service(view_.service, o.service) || view_.media_origin.valid ||
+      !same_service(view_.service, o.service) ||
       (view_.ts_service_id && o.ts_service_id != view_.ts_service_id) || !o.component_count ||
       o.component_count > 256 || !microseconds(o.time))
     return;
@@ -99,6 +99,13 @@ void RecordingOriginState::observe_head_media(const HeadMediaObservation &o) {
       return;
     }
   }
+  if (head_->continuity != o.continuity_identity) {
+    head_->continuity = o.continuity_identity;
+    head_->count = 0;
+    head_->complete = false;
+  }
+  if (head_->complete)
+    return;
   auto &components_ = head_->values;
   auto &component_count_ = head_->count;
   view_.service = o.service;
@@ -111,15 +118,26 @@ void RecordingOriginState::observe_head_media(const HeadMediaObservation &o) {
       return;
     components_[component_count_++] = {o.pid, o.time};
   }
-  view_.state = KIRINO_RECORDING_ORIGIN_PENDING;
-  view_.reason = KIRINO_RECORDING_REASON_ORIGIN_PENDING;
+  if (!view_.media_origin.valid) {
+    view_.state = KIRINO_RECORDING_ORIGIN_PENDING;
+    view_.reason = KIRINO_RECORDING_REASON_ORIGIN_PENDING;
+  }
   if (component_count_ == o.component_count) {
     int64_t first = INT64_MAX;
     for (size_t i = 0; i < component_count_; ++i)
       first = std::min(first, *microseconds(components_[i].time));
+    head_->complete = true;
+    if (view_.media_origin.valid && microseconds(view_.media_origin) != first) {
+      lose_continuity(KIRINO_RECORDING_REASON_CONFLICT);
+      return;
+    }
     view_.media_origin = time_us(first);
-    view_.continuity_identity = o.continuity_identity;
-    view_.reason = KIRINO_RECORDING_REASON_NO_TOT;
+    if (!view_.estimated_utc.valid) {
+      view_.continuity_identity = o.continuity_identity;
+      view_.state = KIRINO_RECORDING_ORIGIN_PENDING;
+      view_.reason = view_.has_anchor ? KIRINO_RECORDING_REASON_MAPPING_PENDING
+                                      : KIRINO_RECORDING_REASON_NO_TOT;
+    }
   }
   changed();
   resolve();
@@ -130,7 +148,7 @@ void RecordingOriginState::observe_tot(const TOTObservation &o) {
       !same_service(view_.service, o.service) || !microseconds(o.utc))
     return;
   if (view_.has_anchor) {
-    if (view_.estimated_utc.valid && anchor_ && o.physical_offset == view_.first_anchor_offset &&
+    if (anchor_ && o.physical_offset == view_.first_anchor_offset &&
         microseconds(o.utc) == microseconds(anchor_->utc))
       revalidated_continuity_ = o.continuity_identity;
     return;
@@ -167,6 +185,7 @@ void RecordingOriginState::lose_continuity(KirinoRecordingOriginReason reason) {
   if (view_.reason == reason && !view_.lower_utc.valid)
     return;
   revalidated_continuity_.reset();
+  relation_.reset();
   view_.lower_utc = {};
   view_.upper_utc = {};
   view_.reason = reason;
@@ -204,7 +223,8 @@ void RecordingOriginState::resolve() {
     }
     return;
   }
-  if (!anchor_ || anchor_->continuity_identity != view_.continuity_identity)
+  if (!anchor_ || (anchor_->continuity_identity != view_.continuity_identity &&
+                   revalidated_continuity_ != view_.continuity_identity))
     return;
   auto utc = microseconds(anchor_->utc), lo = microseconds(relation_->lower),
        hi = microseconds(relation_->upper), origin = microseconds(view_.media_origin);

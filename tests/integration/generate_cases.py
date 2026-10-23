@@ -90,6 +90,7 @@ def generate():
         '-muxdelay', '0', '-f', 'mpegts', str(OUTPUT / 'two-video.ts')],
         check=True, timeout=45)
     encode(tool, 'duration-vbr', seconds=20, width=640)
+    encode(tool, 'duration-wrap', seconds=20, width=640, offset=(1 << 33) / 90000 - 2)
     steady = encode(tool, 'steady', seconds=4)
     first = encode(tool, 'first')
     joins = {

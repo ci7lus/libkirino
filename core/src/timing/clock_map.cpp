@@ -146,7 +146,7 @@ void ClockJournal::discontinuity() {
   ++pf_generation;
   repeat_pf_sections = {};
   repeat_pf_mask = 0;
-  has_break = true;
+  has_break = origin_continuity_lost = true;
   origin_pcr.reset();
   origin_clock.reset();
   available = false;
@@ -205,7 +205,7 @@ void ClockJournal::pressure() {
   recent_count = recent_head = 0;
   available = false;
   limited = true;
-  has_break = true;
+  has_break = origin_continuity_lost = true;
   changed();
 }
 
@@ -235,7 +235,7 @@ void ClockJournal::reset(uint64_t offset) {
   origin_set = false;
   first_packet = false;
   first_offset(offset);
-  has_break = limited = available = false;
+  has_break = origin_continuity_lost = limited = available = false;
   last_pcr_raw.reset();
   pcr_time.reset();
   if (dvr_seed && offset > dvr_seed->bootstrap_begin)
@@ -276,7 +276,8 @@ void ClockJournal::refresh_available() {
 void ClockJournal::utc(const std::shared_ptr<const SectionData> &section, uint64_t offset,
                        uint8_t table) {
   if (table == 0x73 &&
-      ((origin && !has_break) || analysis.recording_origin.view().estimated_utc.valid) &&
+      ((origin && !origin_continuity_lost) ||
+       analysis.recording_origin.view().estimated_utc.valid) &&
       !intervals.empty())
     analysis.recording_origin.observe_tot(
         {analysis.summary.observation.source,
@@ -284,7 +285,7 @@ void ClockJournal::utc(const std::shared_ptr<const SectionData> &section, uint64
          offset,
          {std::get<kirino::si::TotSnapshot>(section->parsed).unix_time_seconds, 1, 0, true},
          origin_continuity(),
-         origin && !has_break});
+         origin && !origin_continuity_lost});
   if (intervals.empty() || !intervals.back().state.has_pcr)
     return;
   std::optional<PCRPoint> left, right;

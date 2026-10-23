@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "clock_fixture.hpp"
 #include "kirino/demux.h"
 #include "ts_fixture.hpp"
 #include <iostream>
+#include <kirino/recording.h>
 #include <memory>
 using Demux = std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)>;
 using Packet = std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)>;
@@ -557,6 +559,74 @@ void byte_seek_bounds_and_cancel() {
   CHECK(m.read_calls - before <= 2);
 }
 
+void wrapped_packets_and_seeks_share_source_origin() {
+  std::ifstream f(std::string(KIRINO_TEST_ROOT) + "/.local/acceptance/wrap.ts", std::ios::binary);
+  CHECK(f.good());
+  fixture::MemorySource memory({std::istreambuf_iterator<char>(f), {}});
+  KirinoAnalysisConfig ac{};
+  ac.service_id = 1;
+  ac.observe_clock = true;
+  ac.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  auto a = clock_test::analysis(&ac);
+  auto source = memory.source();
+  KirinoDemuxConfig config{};
+  config.service_id = 1;
+  config.observer = a.get();
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  Demux d(raw, kirino_demux_destroy);
+  KirinoPacket *packet = nullptr;
+  CHECK_EQ(kirino_demux_next(d.get(), &packet), KIRINO_OK);
+  Packet owned(packet, kirino_packet_release);
+  KirinoRecordingOriginView origin{};
+  CHECK_EQ(kirino_analysis_query_recording_origin(a.get(), &origin), KIRINO_OK);
+  CHECK(origin.media_origin.valid);
+  const auto pts = kirino_packet_view(packet)->pts;
+  const auto seconds = double(pts.value) / pts.timescale;
+  const auto start = double(origin.media_origin.value) / origin.media_origin.timescale;
+  CHECK(seconds >= start - 0.1 && seconds < start + 1);
+  auto target = origin.media_origin;
+  target.value += target.timescale;
+  KirinoTime actual{};
+  CHECK_EQ(kirino_demux_seek(d.get(), target, &actual), KIRINO_OK);
+  CHECK(actual.valid);
+  CHECK(double(actual.value) / actual.timescale >= start - 0.1);
+}
+
+void late_tot_survives_probe_rewind() {
+  std::ifstream f(std::string(KIRINO_TEST_ROOT) + "/.local/acceptance/byte-seek-vbr.ts",
+                  std::ios::binary);
+  CHECK(f.good());
+  fixture::Bytes bytes{std::istreambuf_iterator<char>(f), {}};
+  clock_test::Stream tot;
+  tot.utc(5);
+  auto at = (bytes.size() * 8 / 10 / 188) * 188;
+  bytes.insert(bytes.begin() + at, tot.bytes.begin(), tot.bytes.end());
+  fixture::MemorySource memory(std::move(bytes));
+  auto source = memory.source();
+  KirinoAnalysisConfig ac{};
+  ac.service_id = 1;
+  ac.observe_clock = true;
+  ac.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  auto a = clock_test::analysis(&ac);
+  KirinoDemuxConfig c{};
+  c.service_id = 1;
+  c.observer = a.get();
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &c, &raw), KIRINO_OK);
+  Demux d(raw, kirino_demux_destroy);
+  KirinoStatus status = KIRINO_OK;
+  while (status == KIRINO_OK) {
+    KirinoPacket *p = nullptr;
+    status = kirino_demux_next(d.get(), &p);
+    kirino_packet_release(p);
+  }
+  CHECK_EQ(status, KIRINO_END);
+  KirinoRecordingOriginView v{};
+  CHECK_EQ(kirino_analysis_query_recording_origin(a.get(), &v), KIRINO_OK);
+  CHECK(v.estimated_utc.valid);
+}
+
 int main() {
   try {
     for (auto size : {188, 192, 204})
@@ -567,6 +637,8 @@ int main() {
     scoped_run_end_follows_sealed_tail();
     late_ingress_after_explicit_cutoff_is_reported();
     repeated_closed_runs_release_inventory_and_stream_slots();
+    wrapped_packets_and_seeks_share_source_origin();
+    late_tot_survives_probe_rewind();
     default_pat_order();
     byte_seek_rejects_nonlinear_bootstrap();
     byte_seek_bounds_and_cancel();
@@ -578,7 +650,7 @@ int main() {
     disconnect_is_not_finite_eof();
     backward_timestamp_epoch();
     nonzero_physical_origin_preserves_catalog_and_packet_coordinates();
-    std::cout << "PASS demux 16\n";
+    std::cout << "PASS demux\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

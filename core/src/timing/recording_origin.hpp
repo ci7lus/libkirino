@@ -62,6 +62,8 @@ class RecordingOriginState {
   struct HeadComponents {
     std::array<Component, 256> values{};
     size_t count = 0;
+    uint64_t continuity = 0;
+    bool complete = false;
     std::unique_ptr<analysis::Reservation> reservation;
   };
 

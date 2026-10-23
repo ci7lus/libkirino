@@ -110,6 +110,8 @@ struct KirinoDemux {
   bool share_analysis_budget = false;
   size_t header_initial_packets = 4096;
   std::unique_ptr<kirino::demux::HeaderInspection, kirino::demux::HeaderInspectionDeleter> headers;
+  std::optional<int64_t> timestamp_offset90k;
+  KirinoStatus map_packet_time(AVPacket &);
   void observe_timing(const AVPacket &);
   KirinoRecordingTimeInfo recording_time_info() const;
   int64_t catalog_position = -1;

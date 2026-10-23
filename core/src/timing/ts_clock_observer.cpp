@@ -302,7 +302,7 @@ void ClockJournal::publish_pts(PES &header, uint16_t pid) {
   auto pts = read_stamp(9, flags == 3 ? 0x31 : 0x21);
   if (!pts || (flags == 3 && !read_stamp(14, 0x11)))
     return;
-  if (origin && !has_break && head_pts_count < head_pts.size()) {
+  if (origin && !origin_continuity_lost && head_pts_count < head_pts.size()) {
     const auto track = std::find_if(tracks.begin(), tracks.begin() + track_count,
                                     [&](auto t) { return t.pid == pid && t.media; });
     const auto previous = std::find_if(head_pts.begin(), head_pts.begin() + head_pts_count,
@@ -452,7 +452,7 @@ void ClockJournal::observe(std::span<const uint8_t> packet, uint64_t offset, uin
         (pcr && candidate.raw &&
          ((pcr->base - *candidate.raw) & ((uint64_t(1) << 33) - 1)) >= (uint64_t(1) << 32)) ||
         ((control & 2) && packet[4] && (packet[5] & 0x10) && !pcr)) {
-      has_break = true;
+      has_break = origin_continuity_lost = true;
       analysis.recording_origin.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
       origin_pcr.reset();
       recent_count = recent_head = 0;
@@ -519,7 +519,7 @@ void ClockJournal::observe(std::span<const uint8_t> packet, uint64_t offset, uin
 }
 
 void ClockJournal::resolve_head_pts() {
-  if (!origin || has_break || !last_pcr_raw || intervals.empty())
+  if (!origin || origin_continuity_lost || !last_pcr_raw || intervals.empty())
     return;
   const auto count = size_t(
       std::count_if(tracks.begin(), tracks.begin() + track_count, [](auto t) { return t.media; }));

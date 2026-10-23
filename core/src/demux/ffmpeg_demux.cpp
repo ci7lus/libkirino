@@ -288,6 +288,58 @@ KirinoStatus KirinoDemux::next(KirinoPacket **output) {
   return read_packet(output);
 }
 
+KirinoStatus KirinoDemux::map_packet_time(AVPacket &packet) {
+  if (dvr_time)
+    return KIRINO_OK;
+  auto *stream = format->streams[packet.stream_index];
+  if (stream->time_base.num != 1 || stream->time_base.den != 90000)
+    return KIRINO_OK;
+  const auto wanted = selected_service ? selected_service : config.service_id;
+  bool member = false;
+  for (unsigned i = 0; i < format->nb_programs; ++i) {
+    auto *p = format->programs[i];
+    if ((!wanted || p->program_num == wanted) &&
+        std::find(p->stream_index, p->stream_index + p->nb_stream_indexes,
+                  unsigned(packet.stream_index)) != p->stream_index + p->nb_stream_indexes)
+      member = true;
+  }
+  if (!member)
+    return KIRINO_OK;
+  constexpr int64_t period = int64_t(1) << 33;
+  if (!timestamp_offset90k) {
+    if (stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO &&
+        stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
+      return KIRINO_OK;
+    // Keep one source coordinate across FFmpeg's signed wrap cycle and seeks.
+    const auto first = packet.pts != AV_NOPTS_VALUE ? packet.pts : packet.dts;
+    if (first == AV_NOPTS_VALUE)
+      return KIRINO_OK;
+    int64_t offset = first < 0 && first > -period ? period : 0;
+    KirinoRecordingOriginView origin{};
+    if (analysis && kirino_analysis_query_recording_origin(analysis.get(), &origin) == KIRINO_OK &&
+        origin.media_origin.valid) {
+      const __int128 delta = __int128(origin.media_origin.value) * 90000 -
+                             __int128(first) * origin.media_origin.timescale;
+      const __int128 cycle = __int128(period) * origin.media_origin.timescale;
+      const __int128 cycles = (delta >= 0 ? delta + cycle / 2 : delta - cycle / 2) / cycle;
+      const __int128 mapped = cycles * period;
+      if (mapped < INT64_MIN || mapped > INT64_MAX)
+        return KIRINO_INVALID_DATA;
+      offset = int64_t(mapped);
+    }
+    timestamp_offset90k = offset;
+  }
+  for (auto *value : {&packet.pts, &packet.dts}) {
+    if (*value == AV_NOPTS_VALUE)
+      continue;
+    const __int128 mapped = __int128(*value) + *timestamp_offset90k;
+    if (mapped <= INT64_MIN || mapped > INT64_MAX)
+      return KIRINO_INVALID_DATA;
+    *value = int64_t(mapped);
+  }
+  return KIRINO_OK;
+}
+
 KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
   if (timing.media_ended)
     return KIRINO_END;
@@ -346,6 +398,9 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
         native->pts = mapped.pts_ticks.value_or(AV_NOPTS_VALUE);
         native->dts = mapped.dts_ticks.value_or(AV_NOPTS_VALUE);
       }
+      const auto mapped = map_packet_time(*native);
+      if (mapped != KIRINO_OK)
+        return mapped;
       auto stamp = native->dts != AV_NOPTS_VALUE ? native->dts : native->pts;
       if ((type == KIRINO_MEDIA_VIDEO || type == KIRINO_MEDIA_AUDIO) && stamp != AV_NOPTS_VALUE &&
           stream->id >= 0 && stream->id < 8192) {
@@ -465,6 +520,13 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
   timing.sought = true;
   Operation operation(io, config.max_recovery_bytes, config.max_recovery_milliseconds);
   auto target = av_rescale_q(requested.value, AVRational{1, requested.timescale}, AV_TIME_BASE_Q);
+  if (timestamp_offset90k) {
+    const auto offset = av_rescale_q(*timestamp_offset90k, AVRational{1, 90000}, AV_TIME_BASE_Q);
+    const __int128 mapped = __int128(target) - offset;
+    if (mapped < INT64_MIN || mapped > INT64_MAX)
+      return KIRINO_INVALID_DATA;
+    target = int64_t(mapped);
+  }
   io.programs()->preparing_programs = true;
   auto rc = avformat_seek_file(format, -1, INT64_MIN, target, target, AVSEEK_FLAG_BACKWARD);
   if (rc < 0)

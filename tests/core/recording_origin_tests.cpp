@@ -229,7 +229,57 @@ static void degraded_publication_restores_original_evidence_after_seed() {
   CHECK_EQ(restored.upper_utc.value, before.upper_utc.value);
 }
 
+static void replayed_head_resolves_first_late_tot() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(904500);
+  s.pes(906000, 0x102);
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto before = query(a.get());
+  CHECK(before.media_origin.valid);
+  CHECK_EQ(kirino_analysis_begin_epoch(a.get(), 0, nullptr), KIRINO_OK);
+  Stream replay;
+  replay.headers();
+  replay.pcr(900000);
+  replay.pes(904500);
+  replay.pes(906000, 0x102);
+  replay.pcr(909000);
+  replay.utc();
+  replay.pcr(918000);
+  feed(a.get(), replay);
+  auto after = query(a.get());
+  CHECK_EQ(after.media_origin.value, before.media_origin.value);
+  CHECK_EQ(after.origin_identity, before.origin_identity);
+  CHECK(after.estimated_utc.valid);
+  CHECK_EQ(after.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+}
+
+static void first_tot_after_rolling_history_eviction() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(904500);
+  s.pes(906000, 0x102);
+  for (int n = 1; n <= 4100; ++n) {
+    s.pcr(900000 + n * 9000);
+    s.pes(904500 + n * 9000);
+  }
+  s.utc();
+  s.pcr(900000 + 4101 * 9000);
+  feed(a.get(), s);
+  auto v = query(a.get());
+  CHECK(v.media_origin.valid);
+  CHECK(v.estimated_utc.valid);
+  CHECK_EQ(v.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+}
+
 int main() {
+  replayed_head_resolves_first_late_tot();
+  first_tot_after_rolling_history_eviction();
   query_unobserved_is_owned_and_has_no_io();
   seed_rejects_foreign_source_service_and_feed_started();
   shared_publication_budget();

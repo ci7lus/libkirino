@@ -1,3 +1,4 @@
+import CoreMedia
 // SPDX-License-Identifier: MPL-2.0
 import Foundation
 import KirinoAppleBridge
@@ -87,6 +88,19 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
           }
           let stopped = cancelled
           lock.unlock()
+          if !stopped, seek != nil, firstMedia.kind == (kinds.contains(.video) ? .video : .audio) {
+            let stamp =
+              firstMedia.sourceStamp
+              ?? MediaSourceStamp(
+                KirinoSourcePosition(),
+                workerGeneration: generation, nativeEpoch: firstMedia.nativeEpoch, trackRevision: 0,
+                pts: PlaybackTime(
+                  CMSampleBufferGetPresentationTimeStamp(firstMedia.sample),
+                  epoch: firstMedia.nativeEpoch),
+                duration: PlaybackTime(
+                  CMSampleBufferGetDuration(firstMedia.sample), epoch: firstMedia.nativeEpoch))
+            _ = events.send(.seekPrepared(.sample(stamp), generation: generation))
+          }
           if !stopped && events.send(.media(firstMedia, generation: generation)) {
             onMediaAccepted?()
           }

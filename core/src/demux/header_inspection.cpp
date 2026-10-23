@@ -93,6 +93,9 @@ KirinoStatus KirinoDemux::read_header_packet() {
   }
   if (rc < 0)
     return error(rc);
+  const auto mapped = map_packet_time(*packet);
+  if (mapped != KIRINO_OK)
+    return mapped;
   observe_timing(*packet);
   auto *stream = format->streams[packet->stream_index];
   auto &p = *stream->codecpar;

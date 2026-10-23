@@ -16,6 +16,21 @@ final class ByteSeekTests: XCTestCase {
     }
     XCTAssertThrowsError(try byteSeekOffset(fraction: 0, length: 0))
   }
+  func testWrappedMediaKeepsElapsedAndTimeSeekInSourceCoordinates() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let output = await AppleOutput(backend: backend)
+    let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    _ = try await session.prepare(.file(root.appendingPathComponent(".local/acceptance/wrap.ts")))
+    let result = try await session.seek(toElapsed: PlaybackTime(value: 1, timescale: 1))
+    let elapsed = try XCTUnwrap(result.actual.elapsed)
+    XCTAssertGreaterThanOrEqual(elapsed.cmTime.seconds, 0.5)
+    XCTAssertLessThan(elapsed.cmTime.seconds, 2)
+    await session.stop()
+  }
+
   func testVBRFractionSeekUsesRangeAndActualSample() async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

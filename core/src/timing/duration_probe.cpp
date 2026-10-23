@@ -340,6 +340,7 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
     auto callbacks = budget.source();
     using Members = decltype(kirino::timing::RecordingObservation::members);
     Members head_members{}, tail_members{};
+    std::optional<int64_t> timestamp_offset90k;
     auto phase = [&](uint64_t cap, uint64_t read_end, KirinoRecordingTimeInfo &value, int &pcr,
                      Members &members) {
       budget.phase_begin = budget.reader.byte_count();
@@ -357,6 +358,7 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
       config.max_prepare_bytes = cap;
       config.max_prepare_milliseconds = ms - uint32_t(elapsed) + 50;
       auto demux = std::make_unique<KirinoDemux>(callbacks, &config);
+      demux->timestamp_offset90k = timestamp_offset90k;
       demux->timing_inspection = true;
       auto status = kirino::api::boundary([&] { return demux->initialize(); });
       if (status == KIRINO_OK) {
@@ -376,6 +378,7 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
             status = KIRINO_LIMIT;
         }
       }
+      timestamp_offset90k = demux->timestamp_offset90k;
       value = demux->recording_time_info();
       if (status == KIRINO_LIMIT && demux->input) {
         KirinoInputInfo classification{};

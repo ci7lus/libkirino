@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
 import Foundation
+import KirinoAppleBridge
 import XCTest
 
 @testable import KirinoPlayer
@@ -40,6 +41,36 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
       sample: try SyntheticSamples.video(at: CMTime(value: seconds, timescale: 1)),
       kind: .video,
       trackID: .fixture(100), nativeEpoch: 1, formatID: 1, bytes: 12288)
+  }
+
+  func testTimeSeekWaitsForNativeReadinessAfterAudioArrives() async throws {
+    let audio = OwnedMedia(
+      sample: try SyntheticSamples.audio(at: CMTime(value: 4, timescale: 1)),
+      kind: .audio, trackID: .fixture(101), nativeEpoch: 1, formatID: 1, bytes: 4096)
+    let replacement = FakeMediaWorker(firstMedia: audio)
+    let accepted = expectation(description: "audio accepted before readiness")
+    replacement.onMediaAccepted = { accepted.fulfill() }
+    let factory = RecoveryWorkers([FakeMediaWorker(), replacement])
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { factory.next() })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let seek = Task { try await session.seek(toElapsed: PlaybackTime(value: 5, timescale: 1)) }
+    await fulfillment(of: [accepted], timeout: 1)
+    inputAssertEqual(await session.state, .preparing)
+    var source = KirinoSourcePosition()
+    source.observation.source.value = catalog.sourceID.value
+    source.observation.acquisition_epoch = 1
+    source.physical_offset = 50000
+    let stamp = MediaSourceStamp(
+      source, workerGeneration: replacement.startedGeneration,
+      nativeEpoch: 1, trackRevision: 0, pts: PlaybackTime(value: 5, timescale: 1),
+      duration: PlaybackTime(value: 1, timescale: 30))
+    _ = await session.receive(
+      .seekPrepared(.sample(stamp), generation: replacement.startedGeneration))
+    let result = try await seek.value
+    XCTAssertEqual(result.actual.mediaTime.cmTime.seconds, 5)
+    XCTAssertEqual(result.actual.bytePosition?.offset, 50000)
+    await session.stop()
   }
 
   func testLatestSeekWins() async throws {

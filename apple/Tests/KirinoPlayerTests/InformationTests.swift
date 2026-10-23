@@ -46,7 +46,7 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
       .file(root.appendingPathComponent(".local/fixtures/p3-audio-only.ts")))
     let worker = MediaWorker()
     worker.start(
-      source: prepared, purpose: .prepare, serviceID: nil, generation: 17, seekTo: nil)
+      source: prepared, purpose: .prepare, serviceID: nil, generation: 17, seek: nil)
     var events = worker.events.makeAsyncIterator()
     let event = await events.next()
     let information = worker.information?.latest()
@@ -410,7 +410,7 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(clock.points.first?.state, .known)
     inputAssertEqual(result.broadcastTime?.value, 1)
     XCTAssertTrue(clock.originObserved)
-    XCTAssertNil(clock.recordingStartUTCLower)
+    XCTAssertNil(clock.recordingStart.estimatedDate)
   }
   @OutputActor func testAudioReceiptUsesCoveredRendererPositionAndRejectsUncoveredClock()
     async throws

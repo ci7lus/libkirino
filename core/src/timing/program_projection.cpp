@@ -114,7 +114,8 @@ static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoCloc
       v.valid_begin.epoch = v.valid_end.epoch = e.native_epoch;
     }
     v.source_origin_proven =
-        clock ? clock->view.recording_start_utc_lower.valid : compact->source_origin_proven;
+        clock ? clock->view.recording_origin.precision == KIRINO_RECORDING_PRECISION_BOUNDED
+              : compact->source_origin_proven;
     auto mapped = project_clock(e, &*interval, requested);
     v.state = mapped.state;
     v.reason = mapped.reason;

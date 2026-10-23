@@ -39,11 +39,15 @@ struct NativeInformationPublication: @unchecked Sendable {
   let time: RecordingTimeInformation
   let si: NativeSIInformation?
   let clock: NativeCorrelation?
+  let origin: NativeRecordingOrigin?
+  let recordingStart: RecordingStartInformation
+  let connection: UInt64
   let capabilities: InputCapabilitySnapshot?
   init(
     generation: UInt64, summary: KirinoAcquisitionSummary, format: InputFormatInformation,
     time: RecordingTimeInformation, si: NativeSIInformation?, clock: NativeCorrelation?,
-    capabilities: InputCapabilitySnapshot? = nil
+    capabilities: InputCapabilitySnapshot? = nil, origin: NativeRecordingOrigin? = nil,
+    recordingStart: RecordingStartInformation = .unobserved, connection: UInt64 = 0
   ) {
     self.generation = generation
     self.summary = summary
@@ -52,15 +56,9 @@ struct NativeInformationPublication: @unchecked Sendable {
     self.si = si
     self.clock = clock
     self.capabilities = capabilities
-  }
-  var recordingStartUTC: (PlaybackTime, PlaybackTime)? {
-    guard let clock else { return nil }
-    var lower = KirinoTime()
-    var upper = KirinoTime()
-    guard kirino_clock_publication_recording_start(clock.handle, &lower, &upper) else {
-      return nil
-    }
-    return (PlaybackTime(lower), PlaybackTime(upper))
+    self.origin = origin
+    self.recordingStart = recordingStart
+    self.connection = connection
   }
   var stamp: InformationStamp { InformationStamp(summary) }
 }

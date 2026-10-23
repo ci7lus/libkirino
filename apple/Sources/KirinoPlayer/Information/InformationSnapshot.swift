@@ -35,7 +35,7 @@ public struct InputInformationSnapshot: Sendable {
   public let format: InputFormatInformation?
   public let capabilities: InputCapabilitySnapshot?
   public let recordingTime: RecordingTimeInformation?
-  public let recordingStartUTCLower, recordingStartUTCUpper: PlaybackTime?
+  public let recordingStart: RecordingStartInformation
 }
 public struct TrackInformationSnapshot: Sendable {
   public let state: InformationState

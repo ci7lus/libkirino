@@ -259,12 +259,14 @@ final class BroadcastEventTests: XCTestCase, @unchecked Sendable {
   }
   func testModeSpecificOriginsAndRelativeProgramTime() throws {
     var evidence = clock(10)
-    evidence.recordingStartLower = .init(value: 2000, timescale: 1)
-    evidence.recordingStartUpper = .init(value: 2000, timescale: 1)
+    var start = KirinoRecordingOriginView()
+    start.precision = KIRINO_RECORDING_PRECISION_BOUNDED
+    start.estimated_utc = KirinoTime(value: 2000, timescale: 1, epoch: 0, valid: true)
+    evidence.recordingStart = RecordingStartInformation(start)
     evidence.programStartUTC = .init(value: 1000, timescale: 1)
     XCTAssertEqual(
       BroadcastEventProjector.due(
-        event(time: .recordingUTC(.init(value: 2010, timescale: 1))), clock: evidence,
+        event(time: .recordingUTC(.init(value: 1010, timescale: 1))), clock: evidence,
         references: [:]), .due)
     XCTAssertEqual(
       BroadcastEventProjector.due(

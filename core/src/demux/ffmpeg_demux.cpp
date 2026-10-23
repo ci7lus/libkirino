@@ -182,6 +182,11 @@ KirinoStatus KirinoDemux::initialize() {
       kirino::timing::clock_attempt(*analysis,
                                     [&](auto &clock) { clock.select(config.service_id); });
   }
+  if (config.recording_origin && !config.observer) {
+    auto status = kirino_analysis_seed_recording_origin(analysis.get(), config.recording_origin);
+    if (status != KIRINO_OK)
+      return status;
+  }
   if (dvr_binding && (!analysis->clocks || !analysis->clocks->seed_dvr(*dvr_binding)))
     return KIRINO_INVALID_DATA;
   io.attach(kirino_input_source(input.get()), analysis.get(), info.observed_begin,

@@ -82,7 +82,7 @@ struct KirinoClockPublication {
   uint64_t revision = 0, first_serial = 1, last_serial = 0;
   std::optional<uint64_t> observation_floor;
   bool source_origin_proven = false;
-  KirinoTime recording_start_lower{}, recording_start_upper{};
+  KirinoRecordingOriginView recording_origin{};
   std::shared_ptr<const KirinoClockJournalIdentity> journal;
   std::vector<std::shared_ptr<const KirinoPublishedInterval>> intervals;
   std::shared_ptr<kirino::analysis::Budget> budget;

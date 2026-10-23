@@ -46,7 +46,7 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   func configureCaptionBudget(_ budget: CaptionBudget?) {}
   func start(
     source: PreparedSource, purpose: OpenPurpose, serviceID: UInt16?, generation: UInt64,
-    seekTo: PlaybackTime? = nil
+    seek: RecordingSeekTarget? = nil
   ) {
     startedGeneration = generation
     onStart?()

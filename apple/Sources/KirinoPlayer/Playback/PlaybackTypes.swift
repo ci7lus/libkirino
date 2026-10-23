@@ -254,7 +254,12 @@ struct WorkerProgress: Sendable {
   var metrics = WorkerMetrics()
   var epochStart = PlaybackTime.invalid
 }
+enum WorkerSeekStart: Sendable {
+  case sample(MediaSourceStamp)
+  case end
+}
 enum WorkerEvent: Sendable {
+  case seekPrepared(WorkerSeekStart, generation: UInt64)
   case progress(WorkerProgress, generation: UInt64)
   case audioSelection(TrackSelectionResult, generation: UInt64)
   case videoSelection(TrackSelectionResult, generation: UInt64)
@@ -267,7 +272,8 @@ enum WorkerEvent: Sendable {
   case ended(generation: UInt64, audioRevision: UInt64? = nil, videoRevision: UInt64? = nil)
   var generation: UInt64 {
     switch self {
-    case .progress(_, let generation), .videoSelection(_, let generation),
+    case .seekPrepared(_, let generation), .progress(_, let generation),
+      .videoSelection(_, let generation),
       .audioSelection(_, let generation),
       .captions(_, let generation),
       .catalog(_, let generation),

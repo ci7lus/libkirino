@@ -601,17 +601,6 @@ KirinoClockSnapshot *ClockJournal::snapshot() {
   v.anchor_count = out->anchors.size();
   v.points = out->points.data();
   v.point_count = out->points.size();
-  if (origin && !has_break && origin_clock) {
-    auto i = std::find_if(out->states.begin(), out->states.end(),
-                          [&](const auto &s) { return s.view.id == origin_interval; });
-    int64_t lower = 0, upper = 0;
-    if (i != out->states.end() && i->has_utc && !i->ambiguous &&
-        checked_add(*origin_clock, i->utc_lower_offset, lower) &&
-        checked_add(*origin_clock, i->utc_upper_offset, upper)) {
-      v.recording_start_utc_lower = micros(lower);
-      v.recording_start_utc_upper = micros(upper);
-    }
-  }
   cache.reset(out.release());
   kirino_clock_snapshot_retain(cache.get());
   return cache.get();
@@ -650,17 +639,9 @@ KirinoClockPublication *ClockJournal::publication() {
       i.published = std::move(node);
     }
     out->intervals.push_back(i.published);
-    if (origin && !has_break && origin_clock && i.state.view.id == origin_interval &&
-        i.state.has_utc && !i.state.ambiguous) {
-      int64_t l = 0, u = 0;
-      out->source_origin_proven = checked_add(*origin_clock, i.state.utc_lower_offset, l) &&
-                                  checked_add(*origin_clock, i.state.utc_upper_offset, u);
-      if (out->source_origin_proven) {
-        out->recording_start_lower = micros(l);
-        out->recording_start_upper = micros(u);
-      }
-    }
   }
+  out->recording_origin = analysis.recording_origin.view();
+  out->source_origin_proven = out->recording_origin.precision == KIRINO_RECORDING_PRECISION_BOUNDED;
   out->reservation = std::make_unique<Reservation>(
       analysis.budget,
       Usage{0, 0, sizeof(*out) + 64 + out->intervals.capacity() * sizeof(out->intervals[0]), 1});
@@ -769,11 +750,7 @@ extern "C" void kirino_clock_publication_release(KirinoClockPublication *p) {
     delete p;
 }
 
-extern "C" bool kirino_clock_publication_recording_start(const KirinoClockPublication *p,
-                                                         KirinoTime *lower, KirinoTime *upper) {
-  if (lower)
-    *lower = p ? p->recording_start_lower : KirinoTime{};
-  if (upper)
-    *upper = p ? p->recording_start_upper : KirinoTime{};
-  return p && p->source_origin_proven;
+extern "C" const KirinoRecordingOriginView *
+kirino_clock_publication_recording_origin(const KirinoClockPublication *p) {
+  return p ? &p->recording_origin : nullptr;
 }

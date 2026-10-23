@@ -22,7 +22,9 @@ final class NativeSeekBudgetTests: XCTestCase {
     var source = input.source
     var config = KirinoAppleWorkerConfig()
     config.start_mode = KIRINO_APPLE_START_RECORDING_SEEK
-    config.seek = KirinoTime(value: target, timescale: 1000, epoch: 0, valid: true)
+    config.seek_target.kind = KIRINO_APPLE_SEEK_MEDIA_TIME
+    config.seek_target.media_time = KirinoTime(
+      value: target, timescale: 1000, epoch: 0, valid: true)
     config.seek_preroll_milliseconds = 2000
     config.demux.max_recovery_bytes = budget
     var worker: OpaquePointer?

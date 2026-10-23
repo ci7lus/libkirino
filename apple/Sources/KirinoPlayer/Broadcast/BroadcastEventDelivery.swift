@@ -109,8 +109,7 @@ struct BroadcastPresentationClock: Sendable {
   let stc90kHz: UInt64?
   let utcLower, utcUpper: PlaybackTime
   let paused: Bool
-  var recordingStartLower: PlaybackTime = .invalid
-  var recordingStartUpper: PlaybackTime = .invalid
+  var recordingStart: RecordingStartInformation = .unobserved
   var programStartUTC: PlaybackTime = .invalid
   var intervalFirstPCROffset: UInt64 = 0
 }
@@ -157,13 +156,10 @@ enum BroadcastEventProjector {
     case .immediate: return .due
     case .recordingPosition(let target): return reached(target, clock.recordingPosition)
     case .recordingUTC(let target):
-      guard clock.recordingStartUpper.valid, clock.recordingPosition.valid else {
+      guard clock.recordingStart.precision == .bounded, clock.utcLower.valid else {
         return .pending
       }
-      let current = PlaybackTime(
-        CMTimeAdd(clock.recordingStartLower.cmTime, clock.recordingPosition.cmTime),
-        epoch: 0)
-      return reached(target, current)
+      return reached(target, clock.utcLower)
     case .broadcastUTC(let target): return reached(target, clock.utcLower)
     case .npt(let target):
       guard let stc = clock.stc90kHz, let values = references[BroadcastNPTScope(event)],

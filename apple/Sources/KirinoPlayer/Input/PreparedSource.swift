@@ -98,7 +98,10 @@ final class SourceIdentity: @unchecked Sendable {
 final class NativeAnalysis: @unchecked Sendable {
   let handle: OpaquePointer
   let initialObservation: AcquisitionIdentity
-  init(identity: SourceIdentity, serviceID: UInt16?, observeClock: Bool = true) throws {
+  init(
+    identity: SourceIdentity, serviceID: UInt16?, observeClock: Bool = true,
+    origin: NativeRecordingOrigin? = nil
+  ) throws {
     var config = KirinoAnalysisConfig()
     config.identity = identity.handle
     config.mode = KIRINO_ANALYSIS_CONTINUOUS
@@ -108,9 +111,23 @@ final class NativeAnalysis: @unchecked Sendable {
     let status = kirino_analysis_create(&config, &result)
     guard status == KIRINO_OK, let result else { throw InputFailure.noMemory }
     handle = result
+    if let origin {
+      let seeded = kirino_analysis_seed_recording_origin(result, origin.handle)
+      guard seeded == KIRINO_OK else {
+        kirino_analysis_destroy(result)
+        throw InputFailure.invalidRequest
+      }
+    }
     var summary = KirinoAcquisitionSummary()
     kirino_analysis_query(result, &summary)
     initialObservation = AcquisitionIdentity(summary.observation)
+  }
+  var recordingOrigin: NativeRecordingOrigin? { NativeRecordingOrigin(analysis: handle) }
+  func seed(_ origin: NativeRecordingOrigin?) throws {
+    guard let origin else { return }
+    guard kirino_analysis_seed_recording_origin(handle, origin.handle) == KIRINO_OK else {
+      throw InputFailure.invalidRequest
+    }
   }
   deinit { kirino_analysis_destroy(handle) }
 }
@@ -139,6 +156,7 @@ final class PreparedSource: @unchecked Sendable {
   private var connection: UInt64 = 0
   private var latestCapabilities: InputCapabilitySnapshot?
   private var latestFormat: KirinoInputInfo?
+  private var retainedOrigin: NativeRecordingOrigin?
   private var latestTime: RecordingTimeInformation?
   private var baseline: InputWitness?
   private var recordingCache = RecordingCacheState.inactive
@@ -204,7 +222,19 @@ final class PreparedSource: @unchecked Sendable {
     return false
   }
   var sourceID: PlaybackSourceID { lock.withLock { identity.id } }
-  func open(purpose: OpenPurpose, seekTo: PlaybackTime? = nil) async throws -> OpenedInput {
+  func adoptRecordingOrigin(_ origin: NativeRecordingOrigin, connection expected: UInt64) -> Bool {
+    lock.withLock {
+      guard expected == connection, origin.information.sourceID == identity.id,
+        retainedOrigin == nil || origin.information.revision >= retainedOrigin!.information.revision
+      else { return false }
+      retainedOrigin = origin
+      return true
+    }
+  }
+  var recordingStart: RecordingStartInformation {
+    lock.withLock { retainedOrigin?.information ?? .unobserved }
+  }
+  func open(purpose: OpenPurpose, seek: RecordingSeekTarget? = nil) async throws -> OpenedInput {
     guard !Task.isCancelled else { throw InputFailure.cancelled }
     if let playback = currentDVR {
       if purpose == .liveReconnect {
@@ -240,7 +270,7 @@ final class PreparedSource: @unchecked Sendable {
     }
     if let remoteRecording, purpose != .durationProbe {
       let opened: OpenedInput
-      if purpose == .recordingSeek, let seekTo,
+      if purpose == .recordingSeek, case .mediaTime(let seekTo) = seek,
         case .hit(let hit, _) = try await remoteRecording.makeReader(at: seekTo)
       {
         opened = hit
@@ -249,6 +279,7 @@ final class PreparedSource: @unchecked Sendable {
         opened = try await remoteRecording.openFresh()
         lock.withLock { recordingCache = purpose == .recordingSeek ? .miss : .inactive }
       }
+      try opened.analysis.seed(lock.withLock { retainedOrigin })
       lock.withLock {
         connection = opened.connection
         if baseline == nil { baseline = opened.driver.identityWitness }
@@ -300,7 +331,8 @@ final class PreparedSource: @unchecked Sendable {
         evidence = witness.evidence
       }
       let analysis = try NativeAnalysis(
-        identity: owner.0, serviceID: serviceID, observeClock: purpose != .durationProbe)
+        identity: owner.0, serviceID: serviceID, observeClock: purpose != .durationProbe,
+        origin: purpose == .durationProbe ? nil : lock.withLock { retainedOrigin })
       try lock.withLock {
         guard owner.1 == connection else { throw InputFailure.cancelled }
         if baseline == nil, !isLive { baseline = witness }

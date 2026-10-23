@@ -139,7 +139,6 @@ typedef struct {
   const KirinoClockPointView *points;
   size_t point_count;
   bool origin_observed;
-  KirinoTime recording_start_utc_lower, recording_start_utc_upper;
   KirinoRecordingOriginView recording_origin;
 } KirinoClockSnapshotView;
 
@@ -171,8 +170,8 @@ typedef struct KirinoClockPublication KirinoClockPublication;
 KirinoStatus kirino_analysis_clock_publication(KirinoAnalysis *, KirinoClockPublication **);
 void kirino_clock_publication_retain(KirinoClockPublication *);
 void kirino_clock_publication_release(KirinoClockPublication *);
-bool kirino_clock_publication_recording_start(const KirinoClockPublication *, KirinoTime *lower,
-                                              KirinoTime *upper);
+const KirinoRecordingOriginView *
+kirino_clock_publication_recording_origin(const KirinoClockPublication *);
 KirinoStatus kirino_program_project_publication(const KirinoSISnapshot *,
                                                 const KirinoClockPublication *, KirinoServiceID,
                                                 KirinoClockStamp, KirinoProgramProjection **);

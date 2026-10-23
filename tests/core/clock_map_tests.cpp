@@ -70,7 +70,7 @@ static void bracketed_utc_has_bounds_and_physical_evidence() {
     CHECK_EQ(p.utc_upper.value, 2050000);
     CHECK(p.utc_lower.valid);
     CHECK_EQ(p.state, KIRINO_PROJECTION_KNOWN);
-    CHECK(!v.recording_start_utc_lower.valid);
+    CHECK(!v.recording_origin.lower_utc.valid);
     CHECK_EQ(v.interval_count, 1u);
     CHECK_EQ(v.anchor_count, 1u);
     auto saved = p.stamp;
@@ -430,7 +430,7 @@ static void resource_start_utc_needs_an_observed_origin_clock() {
     feed(a.get(), s);
     auto c = snapshot_clock(a.get());
     CHECK(kirino_clock_snapshot_view(c.get())->origin_observed);
-    CHECK(!kirino_clock_snapshot_view(c.get())->recording_start_utc_lower.valid);
+    CHECK(kirino_clock_snapshot_view(c.get())->recording_origin.lower_utc.valid);
   }
   {
     auto a = analysis_clock();
@@ -444,15 +444,15 @@ static void resource_start_utc_needs_an_observed_origin_clock() {
     feed(a.get(), s);
     auto c = snapshot_clock(a.get());
     auto &v = *kirino_clock_snapshot_view(c.get());
-    CHECK(v.recording_start_utc_lower.valid);
-    CHECK_EQ(v.recording_start_utc_lower.value, 900000);
-    CHECK_EQ(v.recording_start_utc_upper.value, 2000000);
+    CHECK(v.recording_origin.lower_utc.valid);
+    CHECK_EQ(v.recording_origin.lower_utc.value, 950000);
+    CHECK_EQ(v.recording_origin.upper_utc.value, 2050000);
     KirinoClockPublication *publication = nullptr;
     CHECK_EQ(kirino_analysis_clock_publication(a.get(), &publication), KIRINO_OK);
-    KirinoTime lower{}, upper{};
-    CHECK(kirino_clock_publication_recording_start(publication, &lower, &upper));
-    CHECK_EQ(lower.value, v.recording_start_utc_lower.value);
-    CHECK_EQ(upper.value, v.recording_start_utc_upper.value);
+    const auto *start = kirino_clock_publication_recording_origin(publication);
+    CHECK(start->estimated_utc.valid);
+    CHECK_EQ(start->lower_utc.value, v.recording_origin.lower_utc.value);
+    CHECK_EQ(start->upper_utc.value, v.recording_origin.upper_utc.value);
     kirino_clock_publication_release(publication);
     CHECK_EQ(v.intervals[0].first_pcr_offset, 6u);
   }
@@ -468,7 +468,7 @@ static void resource_start_utc_needs_an_observed_origin_clock() {
     s.pcr(18000);
     feed(a.get(), s);
     auto c = snapshot_clock(a.get());
-    CHECK(!kirino_clock_snapshot_view(c.get())->recording_start_utc_lower.valid);
+    CHECK(!kirino_clock_snapshot_view(c.get())->recording_origin.lower_utc.valid);
   }
 }
 

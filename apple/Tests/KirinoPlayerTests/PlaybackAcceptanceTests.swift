@@ -193,6 +193,7 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     defer { selectionDrain.cancel() }
     for await event in worker.events {
       switch event {
+      case .seekPrepared: break
       case .progress, .capabilities, .audioSelection, .videoSelection: break
       case .catalog(let catalog, _):
         result.tsCatalogPIDs.append(

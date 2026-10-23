@@ -48,7 +48,7 @@ public final class ClockInformationSnapshot: Sendable {
   public let state: InformationState
   public let reasons: UInt32
   public let originObserved: Bool
-  public let recordingStartUTCLower, recordingStartUTCUpper: PlaybackTime?
+  public let recordingStart: RecordingStartInformation
   public let intervals: [ObservedClockInterval]
   public let anchors: [BroadcastClockWitness]
   public let points: [ObservedClockPoint]
@@ -56,7 +56,7 @@ public final class ClockInformationSnapshot: Sendable {
   init(
     observation: AcquisitionIdentity?, revision: UInt64 = 0, state: InformationState,
     reasons: UInt32 = 0, originObserved: Bool = false,
-    recordingStartUTCLower: PlaybackTime? = nil, recordingStartUTCUpper: PlaybackTime? = nil,
+    recordingStart: RecordingStartInformation = .unobserved,
     intervals: [ObservedClockInterval] = [], anchors: [BroadcastClockWitness] = [],
     points: [ObservedClockPoint] = [], storage: InformationStorage? = nil
   ) {
@@ -65,8 +65,7 @@ public final class ClockInformationSnapshot: Sendable {
     self.state = state
     self.reasons = reasons
     self.originObserved = originObserved
-    self.recordingStartUTCLower = recordingStartUTCLower
-    self.recordingStartUTCUpper = recordingStartUTCUpper
+    self.recordingStart = recordingStart
     self.intervals = intervals
     self.anchors = anchors
     self.points = points
@@ -95,10 +94,7 @@ extension InformationExecutor {
       observation: AcquisitionIdentity(v.observation), revision: v.revision,
       state: InformationState(v.acquisition), reasons: v.acquisition.reasons,
       originObserved: v.origin_observed,
-      recordingStartUTCLower: v.recording_start_utc_lower.valid
-        ? PlaybackTime(v.recording_start_utc_lower) : nil,
-      recordingStartUTCUpper: v.recording_start_utc_upper.valid
-        ? PlaybackTime(v.recording_start_utc_upper) : nil,
+      recordingStart: RecordingStartInformation(v.recording_origin),
       intervals: buffer(v.intervals, v.interval_count).map(ObservedClockInterval.init),
       anchors: buffer(v.anchors, v.anchor_count).map(BroadcastClockWitness.init),
       points: buffer(v.points, v.point_count).map(ObservedClockPoint.init),

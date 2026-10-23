@@ -452,6 +452,8 @@ void ClockJournal::observe(std::span<const uint8_t> packet, uint64_t offset, uin
         (pcr && candidate.raw &&
          ((pcr->base - *candidate.raw) & ((uint64_t(1) << 33) - 1)) >= (uint64_t(1) << 32)) ||
         ((control & 2) && packet[4] && (packet[5] & 0x10) && !pcr)) {
+      has_break = true;
+      analysis.recording_origin.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
       origin_pcr.reset();
       recent_count = recent_head = 0;
       return;

@@ -7,7 +7,7 @@ protocol MediaWorking: AnyObject, Sendable {
   var information: InformationMailbox? { get }
   func start(
     source: PreparedSource, purpose: OpenPurpose, serviceID: UInt16?, generation: UInt64,
-    seekTo: PlaybackTime?)
+    seek: RecordingSeekTarget?)
   func cancel()
   func join() async
   func selectAudio(_ command: AudioSelectionCommand)
@@ -118,7 +118,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
 
   func start(
     source: PreparedSource, purpose: OpenPurpose, serviceID: UInt16?, generation: UInt64,
-    seekTo: PlaybackTime? = nil
+    seek: RecordingSeekTarget? = nil
   ) {
     lock.lock()
     guard task == nil, !cancelled else {
@@ -128,7 +128,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     task = Task {
       let opened: Result<OpenedInput, Error>
       do {
-        let primary = try await source.open(purpose: purpose, seekTo: seekTo)
+        let primary = try await source.open(purpose: purpose, seek: seek)
         lock.withLock { input = primary.driver }
         try await prepareTimingInput(source, primary: primary)
         opened = .success(primary)
@@ -151,7 +151,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             }
             run(
               opened: opened, prepared: source, serviceID: serviceID,
-              generation: generation, seekTo: seekTo)
+              generation: generation, seek: seek)
           case .failure(let error):
             guard !isCancelled else { return }
             let failure: PlaybackFailure
@@ -291,7 +291,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
 
   private func run(
     opened: OpenedInput, prepared: PreparedSource, serviceID: UInt16?, generation: UInt64,
-    seekTo: PlaybackTime?
+    seek: RecordingSeekTarget?
   ) {
     do {
       var handledBroadcast: UInt64 = 0
@@ -325,11 +325,18 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       config.decode.max_frame_bytes = limits.maxMediaBytes
       config.max_kd_frames = limits.maxKDFrames
       config.max_kd_bytes = limits.maxKDBytes
-      if let seekTo {
+      if let seek {
         config.start_mode = KIRINO_APPLE_START_RECORDING_SEEK
         config.seek_preroll_milliseconds = limits.seekPrerollMilliseconds
-        config.seek = KirinoTime(
-          value: seekTo.value, timescale: seekTo.timescale, epoch: 0, valid: seekTo.valid)
+        switch seek {
+        case .mediaTime(let time):
+          config.seek_target.kind = KIRINO_APPLE_SEEK_MEDIA_TIME
+          config.seek_target.media_time = KirinoTime(
+            value: time.value, timescale: time.timescale, epoch: 0, valid: time.valid)
+        case .byteOffset(let offset):
+          config.seek_target.kind = KIRINO_APPLE_SEEK_PHYSICAL_BYTE
+          config.seek_target.physical_byte = offset
+        }
       }
       var worker: OpaquePointer?
       var inputResult = KirinoInputInfo()
@@ -356,11 +363,17 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
               generation: generation, summary: q,
               format: InputFormatInformation(inputResult),
               time: RecordingTimeInformation(.init()), si: nil, clock: nil,
-              capabilities: capabilities))
+              capabilities: capabilities,
+              origin: NativeRecordingOrigin(analysis: opened.analysis.handle),
+              recordingStart: {
+                var v = KirinoRecordingOriginView()
+                kirino_analysis_query_recording_origin(opened.analysis.handle, &v)
+                return RecordingStartInformation(v)
+              }(), connection: opened.connection))
           _ = events.send(
             .failed(
               failure(
-                openStatus, requestedService: seekTo == nil ? serviceID : nil,
+                openStatus, requestedService: seek == nil ? serviceID : nil,
                 dvr: prepared.currentDVR),
               generation: generation))
         }
@@ -427,8 +440,15 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           NativeInformationPublication(
             generation: generation, summary: q, format: InputFormatInformation(format),
             time: RecordingTimeInformation(time), si: retainedSI, clock: retainedClock,
-            capabilities: capabilities))
+            capabilities: capabilities,
+            origin: NativeRecordingOrigin(analysis: opened.analysis.handle),
+            recordingStart: {
+              var v = KirinoRecordingOriginView()
+              kirino_analysis_query_recording_origin(opened.analysis.handle, &v)
+              return RecordingStartInformation(v)
+            }(), connection: opened.connection))
       }
+      var sentSeekStart = false
       publishInformation(force: true)
       defer { publishInformation(force: true) }
       guard events.send(.catalog(summary, generation: generation)) else { return }
@@ -549,6 +569,18 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         lock.withLock { reachedEnd = false }
         kirino_apple_worker_suspend_read_deadline(worker, !demand.audio && !demand.video)
         let status = kirino_apple_worker_step(worker, &demand, &view)
+        if !sentSeekStart && view.seek_start.kind == KIRINO_APPLE_SEEK_SAMPLE {
+          let start = view.seek_start
+          sentSeekStart = true
+          _ = events.send(
+            .seekPrepared(
+              .sample(
+                MediaSourceStamp(
+                  start.source_position,
+                  workerGeneration: generation, nativeEpoch: view.epoch,
+                  trackRevision: start.track_revision, pts: PlaybackTime(start.pts),
+                  duration: PlaybackTime(start.duration))), generation: generation))
+        }
         time = recordingTime(worker)
         let currentCapabilities = prepared.capabilities(
           for: opened, format: format, time: time)

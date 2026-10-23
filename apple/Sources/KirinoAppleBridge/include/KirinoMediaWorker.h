@@ -16,6 +16,34 @@ typedef enum {
   KIRINO_APPLE_START_POSITIONED_DVR
 } KirinoAppleStartMode;
 
+typedef enum {
+  KIRINO_APPLE_SEEK_NONE,
+  KIRINO_APPLE_SEEK_MEDIA_TIME,
+  KIRINO_APPLE_SEEK_PHYSICAL_BYTE
+} KirinoAppleSeekKind;
+
+typedef struct {
+  KirinoAppleSeekKind kind;
+
+  union {
+    KirinoTime media_time;
+    uint64_t physical_byte;
+  };
+} KirinoAppleSeekTarget;
+
+typedef enum {
+  KIRINO_APPLE_SEEK_PENDING,
+  KIRINO_APPLE_SEEK_SAMPLE,
+  KIRINO_APPLE_SEEK_END
+} KirinoAppleSeekStartKind;
+
+typedef struct {
+  KirinoAppleSeekStartKind kind;
+  KirinoTime pts, duration;
+  KirinoSourcePosition source_position;
+  uint64_t track_revision;
+} KirinoAppleSeekStart;
+
 typedef struct {
   KirinoDemuxConfig demux;
   KirinoDecodeConfig decode;
@@ -25,7 +53,7 @@ typedef struct {
   KirinoInputInfo *input_result; /* Borrowed output only during open, including failure. */
   uint64_t worker_generation;
   KirinoAppleStartMode start_mode;
-  KirinoTime seek;
+  KirinoAppleSeekTarget seek_target;
   uint32_t seek_preroll_milliseconds;
   size_t max_kd_frames, max_kd_bytes;
   size_t max_video_packet_bytes, max_audio_packet_bytes, max_packet_count;
@@ -86,6 +114,7 @@ typedef struct {
   uint64_t produced_audio_buffers, produced_video_frames, discarded_video_offers;
   uint64_t invalid_data, video_recovery_limits;
   KirinoTime epoch_start;
+  KirinoAppleSeekStart seek_start;
   bool pending_video_input;
   size_t kd_intervals;
   size_t audio_packet_bytes, video_packet_bytes;
@@ -183,7 +212,8 @@ typedef struct {
   KirinoServiceID service;
   uint64_t source_offset, stc_90khz, interval_first_pcr_offset;
   KirinoTime recording_position, utc_lower, utc_upper;
-  KirinoTime recording_start_lower, recording_start_upper, program_start_utc;
+  KirinoRecordingOriginView recording_start;
+  KirinoTime program_start_utc;
   bool valid, recording_origin_proven;
 } KirinoBroadcastPresentedClock;
 

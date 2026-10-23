@@ -331,6 +331,8 @@ struct MeteredSource {
 struct KirinoAppleWorker {
   // This context outlives demux and forwards its retain to the original source.
   MeteredSource input;
+  std::optional<uint64_t> byte_target;
+  KirinoAppleSeekStart seek_start{};
   Owned<KirinoDemux, kirino_demux_destroy> demux{nullptr, kirino_demux_destroy};
   Owned<KirinoCatalog, kirino_catalog_release> catalog{nullptr, kirino_catalog_release};
   std::vector<DecoderSlot> decoders;
@@ -1279,6 +1281,15 @@ struct KirinoAppleWorker {
       return KIRINO_LIMIT;
     if (slot.needs_positioned_provenance && !media->clock)
       return KIRINO_AGAIN;
+    const bool primary =
+        slot.kind == (lane(KIRINO_MEDIA_VIDEO) ? KIRINO_MEDIA_VIDEO : KIRINO_MEDIA_AUDIO);
+    if (byte_target && seek_start.kind == KIRINO_APPLE_SEEK_PENDING) {
+      const auto pos = media->view.source_position;
+      if (!primary || pos.observation.source.value == 0 || pos.physical_offset < 0 ||
+          uint64_t(pos.physical_offset) < *byte_target)
+        return KIRINO_AGAIN;
+      seek_target = CMSampleBufferGetPresentationTimeStamp(media->sample);
+    }
     if (CMTIME_IS_NUMERIC(seek_target)) {
       auto pending = std::find(seek_pending_tracks.begin(), seek_pending_tracks.end(), slot.id);
       if (pending != seek_pending_tracks.end()) {
@@ -1286,10 +1297,22 @@ struct KirinoAppleWorker {
                                    CMSampleBufferGetDuration(media->sample));
         if (CMTimeCompare(end, seek_target) <= 0)
           return KIRINO_AGAIN;
+        if (primary && seek_start.kind == KIRINO_APPLE_SEEK_PENDING) {
+          auto pts = CMSampleBufferGetPresentationTimeStamp(media->sample);
+          auto duration = CMSampleBufferGetDuration(media->sample);
+          seek_start = {KIRINO_APPLE_SEEK_SAMPLE,
+                        {pts.value, pts.timescale, media->view.epoch, true},
+                        {duration.value, duration.timescale, media->view.epoch,
+                         bool(CMTIME_IS_NUMERIC(duration))},
+                        media->view.source_position,
+                        slot.media_revision};
+        }
         seek_pending_tracks.erase(pending);
         if (seek_pending_tracks.empty()) {
           seek_target = kCMTimeInvalid;
           input.limit = 0;
+          if (byte_target)
+            demux->io.end_byte_seek();
         }
       }
     }
@@ -1532,6 +1555,8 @@ struct KirinoAppleWorker {
     out.invalid_data = invalid_data;
     out.video_recovery_limits = video_recovery_limits;
     out.epoch_start = epoch_start;
+    if (seek_pending_tracks.empty())
+      out.seek_start = seek_start;
     out.pending_video_input = pending_pixel != nullptr;
     out.kd_intervals = intervals.size();
     out.peak_audio_packet_count = peak_audio_packet_count;
@@ -1629,10 +1654,13 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
           return result;
       }
     }
-    if (config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK) {
-      if (!config.seek.valid || config.seek.timescale <= 0 || config.seek.value < 0)
+    if (config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK &&
+        config.seek_target.kind == KIRINO_APPLE_SEEK_MEDIA_TIME) {
+      if (!config.seek_target.media_time.valid || config.seek_target.media_time.timescale <= 0 ||
+          config.seek_target.media_time.value < 0)
         return KIRINO_INVALID_DATA;
-      worker->seek_target = CMTimeMake(config.seek.value, config.seek.timescale);
+      worker->seek_target =
+          CMTimeMake(config.seek_target.media_time.value, config.seek_target.media_time.timescale);
       auto preroll =
           CMTimeSubtract(worker->seek_target, CMTimeMake(config.seek_preroll_milliseconds, 1000));
       if (CMTimeCompare(preroll, kCMTimeZero) < 0)
@@ -1647,6 +1675,17 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
         return status;
       // Position lookup and forward preroll each retain their own read bound.
       worker->input.bytes = 0;
+    }
+    if (config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK &&
+        config.seek_target.kind == KIRINO_APPLE_SEEK_PHYSICAL_BYTE) {
+      worker->byte_target = config.seek_target.physical_byte;
+      worker->input.limit = demux->config.max_recovery_bytes;
+      worker->input.bytes = 0;
+      demux->byte_seek_preroll = true;
+      KirinoByteSeekResult result{};
+      status = kirino_demux_seek_byte(demux, *worker->byte_target, &result);
+      if (status != KIRINO_OK)
+        return status;
     }
     if (config.start_mode == KIRINO_APPLE_START_POSITIONED_DVR) {
       worker->seek_target = CMTimeMake(config.demux.dvr_clock->target_pts90k, 90000);
@@ -1701,6 +1740,9 @@ extern "C" KirinoStatus kirino_apple_worker_step(KirinoAppleWorker *worker,
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
     auto status = worker->step(*demand);
+    if (status == KIRINO_END && worker->byte_target &&
+        worker->seek_start.kind == KIRINO_APPLE_SEEK_PENDING)
+      return KIRINO_INVALID_DATA;
     if (status == KIRINO_INVALID_DATA)
       ++worker->invalid_data;
     auto metadata = worker->refresh_common();
@@ -2070,14 +2112,16 @@ kirino_owned_clock_proof_broadcast(const KirinoOwnedClockProof *p, const KirinoS
   if (interval != clock->intervals.end() && (*interval)->state.view.id == v->interval_id)
     out->interval_first_pcr_offset = (*interval)->state.view.first_pcr_offset;
   out->recording_origin_proven = v->source_origin_proven;
-  if (v->source_origin_proven)
-    out->recording_position = kirino::timing::micros(source);
+  if (v->source_origin_proven && clock->recording_origin.media_origin.valid) {
+    int64_t elapsed = 0;
+    if (kirino::timing::checked_sub(source, clock->recording_origin.media_origin.value, elapsed))
+      out->recording_position = kirino::timing::micros(elapsed);
+  }
   out->utc_lower = v->utc_lower;
   out->utc_upper = v->utc_upper;
   if (v->present)
     out->program_start_utc = v->present->start_time;
-  kirino_clock_publication_recording_start(clock, &out->recording_start_lower,
-                                           &out->recording_start_upper);
+  out->recording_start = clock->recording_origin;
   out->valid = true;
   return KIRINO_OK;
 }

@@ -9,6 +9,7 @@ public actor PlaybackSession {
     let worker: any MediaWorking
     let generation: UInt64
   }
+  private var decodedSeekStart: MediaSourceStamp?
   private struct Seeking {
     let requested: PlaybackTime
     var resume: Bool
@@ -65,8 +66,7 @@ public actor PlaybackSession {
       recordingPosition: PlaybackTime(view.recording_position), stc90kHz: view.stc_90khz,
       utcLower: PlaybackTime(view.utc_lower), utcUpper: PlaybackTime(view.utc_upper),
       paused: receipt.frozen || state != .playing && state != .buffering,
-      recordingStartLower: PlaybackTime(view.recording_start_lower),
-      recordingStartUpper: PlaybackTime(view.recording_start_upper),
+      recordingStart: RecordingStartInformation(view.recording_start),
       programStartUTC: PlaybackTime(view.program_start_utc),
       intervalFirstPCROffset: view.interval_first_pcr_offset)
   }
@@ -130,6 +130,7 @@ public actor PlaybackSession {
     } else {
       guard p.stamp.observation?.source == source?.sourceID else { return nil }
     }
+    if let origin = p.origin { _ = source?.adoptRecordingOrigin(origin, connection: p.connection) }
     receivedInformation = p
     return p
   }
@@ -152,12 +153,11 @@ public actor PlaybackSession {
   public func inputInformation() async -> InputInformationSnapshot {
     publishInformationNotice()
     let p = informationPublication()
-    let start = p?.recordingStartUTC
     return InputInformationSnapshot(
       stamp: p?.stamp ?? InformationStamp(), state: p == nil ? .unobserved : .available,
       format: p?.format, capabilities: p?.capabilities ?? catalog?.capabilities,
-      recordingTime: p?.time, recordingStartUTCLower: start?.0,
-      recordingStartUTCUpper: start?.1)
+      recordingTime: p?.time,
+      recordingStart: p?.recordingStart ?? source?.recordingStart ?? .unobserved)
   }
   public func trackInformation() async -> TrackInformationSnapshot {
     publishInformationNotice()
@@ -1455,7 +1455,7 @@ public actor PlaybackSession {
           preparing = completion
           launch(
             source: prepared, purpose: .prepare, serviceID: serviceID,
-            generation: token, seekTo: nil)
+            generation: token, seek: nil)
         }
       }, onCancel: { [weak self] in Task { await self?.cancelOperation(token) } })
   }
@@ -1836,14 +1836,14 @@ public actor PlaybackSession {
           seeking?.completion = completion
           launch(
             source: source, purpose: .recordingSeek, serviceID: selected,
-            generation: token, seekTo: requested)
+            generation: token, seek: .mediaTime(requested))
         }
       }, onCancel: { [weak self] in Task { await self?.cancelOperation(token) } })
   }
 
   private func launch(
     source: PreparedSource, purpose: OpenPurpose, serviceID: UInt16?, generation: UInt64,
-    seekTo: PlaybackTime?
+    seek: RecordingSeekTarget?
   ) {
     let current = workerFactory()
     current.configureCaptionBudget(captionBudget)
@@ -1894,9 +1894,9 @@ public actor PlaybackSession {
     }
     current.start(
       source: source, purpose: purpose, serviceID: serviceID, generation: generation,
-      seekTo: seekTo)
+      seek: seek)
     let milliseconds =
-      seekTo == nil ? limits.maxPrepareMilliseconds : limits.maxRecoveryMilliseconds
+      seek == nil ? limits.maxPrepareMilliseconds : limits.maxRecoveryMilliseconds
     operationDeadline = Task { [weak self] in
       try? await Task.sleep(for: .milliseconds(milliseconds))
       guard !Task.isCancelled else { return }
@@ -2111,7 +2111,7 @@ public actor PlaybackSession {
           preparing = completion
           launch(
             source: source, purpose: purpose, serviceID: serviceID,
-            generation: token, seekTo: nil)
+            generation: token, seek: nil)
         }
       }, onCancel: { [weak self] in Task { await self?.cancelReconnect(token) } })
     guard token == generation, commandIntent == .playing, livePhase == .reconnecting else {
@@ -2350,6 +2350,8 @@ public actor PlaybackSession {
       return true
     }
     switch event {
+    case .seekPrepared(let start, _):
+      if case .sample(let stamp) = start { decodedSeekStart = stamp }
     case .progress(let progress, _):
       acquisitionBytes = progress.inputBytes
       if let previous = nativeEpoch, progress.epoch < previous { return true }

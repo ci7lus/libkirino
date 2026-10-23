@@ -40,6 +40,7 @@ typedef struct {
   /* Obtained from an admitted positioned reader of this source/service.
    * Copied during open. The caller supplies the admitted timeline scope. */
   const KirinoDVRClockBinding *dvr_clock;
+  const KirinoRecordingOrigin *recording_origin; /* Seed internal analysis before feed. */
 } KirinoDemuxConfig;
 
 /* Single worker per handle; only cancel may run concurrently. Open retains the

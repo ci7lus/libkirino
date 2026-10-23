@@ -6,6 +6,14 @@ import IOSurface
 
 struct OutputHistory: Sendable {
   private(set) var samples: [OwnedMedia] = []
+  private var lastVideoPosition: MediaSourceStamp?
+  private var lastAudioPosition: MediaSourceStamp?
+  func sourceStamp(at clock: CMTime, kind: PlaybackTrack.Kind) -> MediaSourceStamp? {
+    (samples.filter { $0.kind == kind }.compactMap(\.sourceStamp)
+      + [kind == .video ? lastVideoPosition : lastAudioPosition].compactMap { $0 })
+      .filter { $0.pts.valid && CMTimeCompare($0.pts.cmTime, clock) <= 0 }
+      .max { CMTimeCompare($0.pts.cmTime, $1.pts.cmTime) < 0 }
+  }
   private var lastCaptionVideo: CaptionVideoRecord?
   private(set) var peakBytes = 0
   private(set) var frozenVideoBytes = 0
@@ -53,6 +61,10 @@ struct OutputHistory: Sendable {
     return match
   }
   mutating func trim(at position: CMTime, protecting surfaceID: UInt32? = nil) {
+    if position.isNumeric {
+      lastVideoPosition = sourceStamp(at: position, kind: .video)
+      lastAudioPosition = sourceStamp(at: position, kind: .audio)
+    }
     let eligible = samples.compactMap(CaptionVideoRecord.init).filter {
       CMTimeCompare($0.pts, position) <= 0
     }
@@ -101,10 +113,16 @@ struct OutputHistory: Sendable {
   }
   mutating func removeVideo() {
     samples.removeAll { $0.kind == .video }
+    lastVideoPosition = nil
     lastCaptionVideo = nil
   }
-  mutating func removeAudio() { samples.removeAll { $0.kind == .audio } }
+  mutating func removeAudio() {
+    samples.removeAll { $0.kind == .audio }
+    lastAudioPosition = nil
+  }
   mutating func clear() {
+    lastVideoPosition = nil
+    lastAudioPosition = nil
     samples.removeAll()
     lastCaptionVideo = nil
     peakBytes = frozenVideoBytes

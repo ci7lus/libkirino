@@ -9,6 +9,35 @@ public actor PlaybackSession {
     let worker: any MediaWorking
     let generation: UInt64
   }
+  private var positionTracker = PlaybackPositionTracker()
+  private let positionNotifications = PositionUpdates()
+  private var positionClock = PlaybackTime.invalid
+  private func publishPosition(_ publication: NativeInformationPublication? = nil) {
+    let p = publication ?? receivedInformation
+    let kind: PlaybackTrack.Kind? = hasVideoOutput ? .video : audioAccepted ? .audio : nil
+    let scope = PositionScope(
+      source: source?.sourceID ?? catalog?.sourceID, generation: generation,
+      epoch: epoch, nativeEpoch: nativeEpoch ?? 0,
+      trackRevision: kind == .video ? videoRevision : audioRevision, kind: kind)
+    let stamp = kind.flatMap { history.sourceStamp(at: positionClock.cmTime, kind: $0) }
+    let before = positionTracker.current.revision
+    let value = positionTracker.update(
+      clock: anchored ? positionClock : .invalid, sample: stamp,
+      origin: p?.recordingStart ?? source?.recordingStart ?? .unobserved,
+      capabilities: p?.capabilities ?? catalog?.capabilities, scope: scope, state: state)
+    if value.revision != before { positionNotifications.publish(value) }
+  }
+  public func position() async -> PlaybackPositionSnapshot {
+    let token = generation
+    let clock = await output.currentTime
+    if token == generation { positionClock = PlaybackTime(clock, epoch: epoch) }
+    publishPosition(informationPublication())
+    return positionTracker.current
+  }
+  public func positionUpdates() async throws -> AsyncStream<PlaybackPositionSnapshot> {
+    _ = await position()
+    return try positionNotifications.stream(initial: positionTracker.current)
+  }
   private var decodedSeekStart: MediaSourceStamp?
   private struct Seeking {
     let requested: PlaybackTime
@@ -136,6 +165,7 @@ public actor PlaybackSession {
   }
   private func publishInformationNotice() {
     let p = informationPublication()
+    publishPosition(p)
     informationNotifications.publish(
       observation: p?.stamp.observation ?? catalog?.observation,
       revisions: InformationRevisions(
@@ -2730,6 +2760,7 @@ public actor PlaybackSession {
     guard token == generation, outputEpoch == epoch else { return .progress }
     let presentation = await output.observePresentation(output: .normal)
     let currentPosition = presentation.clock
+    positionClock = PlaybackTime(currentPosition, epoch: epoch)
     run?.worker.events.admission.updatePosition(
       anchored ? PlaybackTime(currentPosition, epoch: epoch) : .invalid)
     guard token == generation, outputEpoch == epoch else { return .progress }
@@ -3133,6 +3164,8 @@ public actor PlaybackSession {
   private func setState(_ value: PlaybackState) {
     publishInformationNotice()
     state = value
+    if value == .preparing || value == .idle || value == .failed { positionClock = .invalid }
+    publishPosition()
     run?.worker.events.admission.setRefilling(value == .buffering)
     refreshIntent()
     reconcileMonitor()

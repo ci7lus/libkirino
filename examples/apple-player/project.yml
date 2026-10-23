@@ -21,6 +21,11 @@ targets:
     sources: [Shared, macOS]
     dependencies:
       - package: KirinoPlayer
+    info:
+      path: KirinoMac-Info.plist
+      properties:
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
   KirinoIOS:
     type: application
     platform: iOS
@@ -34,4 +39,6 @@ targets:
     info:
       path: KirinoIOS-Info.plist
       properties:
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
         UIBackgroundModes: [audio]

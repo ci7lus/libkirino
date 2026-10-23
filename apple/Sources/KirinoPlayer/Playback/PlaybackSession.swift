@@ -1466,7 +1466,7 @@ public actor PlaybackSession {
     publishDVRReturn(id, mode: mode, phase: .starting)
     do {
       if mode == .immediate {
-        guard source?.currentDVR != nil else {
+        guard source?.currentDVR != nil || livePhase == .suspended else {
           guard source?.isLive == true else { throw PlaybackFailure.invalidState }
           finishDVRReturn(id, mode: mode, requested: nil, actual: nil)
           return DVRReturnResult(mode: mode, requested: nil, actual: nil, reason: .alreadyLive)

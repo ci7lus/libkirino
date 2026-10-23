@@ -15,11 +15,13 @@ extension PlayerModel {
   }
   func enterDVR() async {
     guard let session, let owner = await session.dvrSession else { return }
-    do { dvrSnapshot = try await session.enterDVR(owner) } catch {
-      status = String(describing: error)
-    }
+    do {
+      dvrSnapshot = try await session.enterDVR(owner)
+      status = "DVR paused"
+    } catch { status = String(describing: error) }
   }
   func playDVRRange() async {
+    await refreshDVR()
     guard let session, let owner = await session.dvrSession,
       let snapshot = dvrSnapshot, snapshot.ranges.indices.contains(selectedDVRRange)
     else { return }
@@ -28,10 +30,9 @@ extension PlayerModel {
       status = "DVR at \(Double(result.actual.time.value) / Double(result.actual.time.timescale)) s"
     } catch { status = String(describing: error) }
   }
-  func returnLive() async {
+  func returnLive(_ mode: DVRReturnMode) async {
     do {
-      let result = try await session?.returnToLive(
-        mode: catchUpReturn ? .catchUp(rate: 2) : .immediate)
+      let result = try await session?.returnToLive(mode: mode)
       status = "Live return: \(String(describing: result?.reason))"
     } catch { status = String(describing: error) }
     await refreshDVR()
@@ -47,6 +48,7 @@ extension PlayerModel {
         job = try await owner.record(from: .liveEdge, to: destination)
         recordingJob = job
       } else {
+        await refreshDVR()
         guard let snapshot = dvrSnapshot, snapshot.ranges.indices.contains(selectedDVRRange) else {
           return
         }
@@ -71,7 +73,7 @@ struct DVRControls: View {
       }.textFieldStyle(.roundedBorder)
       if let snapshot = model.dvrSnapshot {
         Text(
-          "DVR: \(String(describing: snapshot.window)); reason \(snapshot.reason.rawValue); \(snapshot.usedBytes) bytes + \(snapshot.reservedBytes) reserved"
+          "DVR: \(String(describing: snapshot.window)); reason \(snapshot.reason.rawValue); \(snapshot.usedBytes) resident bytes, \(snapshot.reservedBytes) charged"
         )
         Picker("Stored range", selection: $model.selectedDVRRange) {
           ForEach(snapshot.ranges.indices, id: \.self) { index in
@@ -83,19 +85,16 @@ struct DVRControls: View {
             .disabled(snapshot.window != .rolling)
           Button("Play stored range") { Task { await model.playDVRRange() } }
             .disabled(snapshot.ranges.isEmpty)
-          Button("Finish DVR") {
-            Task {
-              _ = try? await model.session?.dvrSession?.finish()
-              await model.refreshDVR()
-            }
-          }
+          Button("Finish DVR") { Task { await model.returnLive(.immediate) } }
         }
         Picker("Live return", selection: $model.catchUpReturn) {
           Text("Immediate").tag(false)
           Text("Catch up 2×").tag(true)
         }.pickerStyle(.segmented)
-        Button("Return to live") { Task { await model.returnLive() } }
-          .disabled(snapshot.window == .sealed && model.catchUpReturn)
+        Button("Return to live") {
+          Task { await model.returnLive(model.catchUpReturn ? .catchUp(rate: 2) : .immediate) }
+        }
+        .disabled(snapshot.window == .sealed && model.catchUpReturn)
         HStack {
           Button("Export range TS") {
             model.saveRecording = false

@@ -7,7 +7,8 @@ import UniformTypeIdentifiers
 @MainActor @Observable final class PlayerModel {
   var session: PlaybackSession?
   var input = ""
-  var status = "idle"
+  var status = ""
+  var playbackState = PlaybackState.idle
   var captionGeometryError: String?
   var muted = false
   var captions = true
@@ -19,12 +20,12 @@ import UniformTypeIdentifiers
   var volume = 1.0
   var live = false
   var pastBufferBytes =
-    UserDefaults.standard.object(forKey: "dvr.pastBytes") as? Int ?? 16 * 1024 * 1024
+    UserDefaults.standard.object(forKey: "dvr.pastBytes") as? Int ?? 64 * 1024 * 1024
   {
     didSet { UserDefaults.standard.set(pastBufferBytes, forKey: "dvr.pastBytes") }
   }
   var futureBufferBytes =
-    UserDefaults.standard.object(forKey: "dvr.futureBytes") as? Int ?? 8 * 1024 * 1024
+    UserDefaults.standard.object(forKey: "dvr.futureBytes") as? Int ?? 64 * 1024 * 1024
   {
     didSet { UserDefaults.standard.set(futureBufferBytes, forKey: "dvr.futureBytes") }
   }
@@ -184,6 +185,8 @@ import UniformTypeIdentifiers
     }
     let broadcast = Task {
       while !Task.isCancelled {
+        playbackState = await session.state
+        await refreshDVR()
         if let value = try? await session.broadcastSnapshot() {
           broadcastSummary =
             "Broadcast data: \(value.modules.count) modules, \(value.modules.reduce(0) { $0 + $1.resources.count }) resources"
@@ -211,7 +214,7 @@ import UniformTypeIdentifiers
       presentation.cancel()
     }
     for await event in await session.events() {
-      if case .state(let value) = event { status = String(describing: value) }
+      if case .state(let value) = event { playbackState = value }
       if case .catalog(let value) = event { catalog = value }
     }
 
@@ -225,6 +228,7 @@ import UniformTypeIdentifiers
 
   func prepare() async {
     guard let session else { return }
+    status = ""
     do {
       let source: PlaybackSource
       if let url = URL(string: input), ["https", "http"].contains(url.scheme) {
@@ -235,10 +239,17 @@ import UniformTypeIdentifiers
       #if os(iOS)
         try SampleAudioSession.activate()
       #endif
+      var resourceLimits = DVRResourceLimits(maxTotalBytes: 384 * 1024 * 1024)
+      resourceLimits.exportPinBytes = 128 * 1024 * 1024
+      resourceLimits.bootstrapBytes = 8 * 1024 * 1024
+      resourceLimits.indexBytes = 8 * 1024 * 1024
+      resourceLimits.indexEntries = 32768
+      resourceLimits.snapshotBytes = 8 * 1024 * 1024
       catalog = try await session.prepare(
         source,
         buffering: PlaybackBufferConfiguration(
-          pastBufferBytes: pastBufferBytes, futureBufferBytes: futureBufferBytes))
+          pastBufferBytes: pastBufferBytes, futureBufferBytes: futureBufferBytes),
+        resourceLimits: resourceLimits)
       await refreshDVR()
       try await session.play()
     } catch { status = String(describing: error) }
@@ -262,7 +273,8 @@ struct PlayerView: View {
             .black)
         }
         DVRControls(model: model)
-        Text(model.status)
+        Text(String(describing: model.playbackState))
+        Text(model.status).font(.caption)
         if let error = model.captionGeometryError { Text(error).font(.caption) }
         Text(model.inputSummary).font(.caption)
         Text(model.selectionSummary).font(.caption)

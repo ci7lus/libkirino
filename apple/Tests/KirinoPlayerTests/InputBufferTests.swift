@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import XCTest
+
+@testable import KirinoPlayer
+
+final class InputBufferTests: XCTestCase, @unchecked Sendable {
+  func testWrappedReadsPreserveBytesAndPhysicalOffsets() async {
+    for consumed in 0...8 {
+      for appended in 0...consumed {
+        let queue = InputBuffer(capacity: 8, offset: 100)
+        inputAssertTrue(await queue.append(Data([0, 1, 2, 3, 4, 5, 6, 7])))
+        if consumed > 0 {
+          inputAssertEqual(
+            queue.read(consumed), .bytes(Data((0..<consumed).map(UInt8.init)), offset: 100))
+        }
+        inputAssertTrue(queue.appendWithoutWaiting(Data((8..<(8 + appended)).map(UInt8.init))))
+        queue.finish()
+        if consumed < 8 || appended > 0 {
+          inputAssertEqual(
+            queue.read(16),
+            .bytes(
+              Data((consumed..<(8 + appended)).map(UInt8.init)), offset: UInt64(100 + consumed)))
+        }
+        inputAssertEqual(queue.read(1), .end)
+        XCTAssertLessThanOrEqual(queue.peakBytes, 8)
+      }
+    }
+  }
+
+  func testAsyncAppendWrapsAfterPartialRead() async {
+    let queue = InputBuffer(capacity: 8)
+    inputAssertTrue(await queue.append(Data([0, 1, 2, 3, 4, 5])))
+    inputAssertEqual(queue.read(4), .bytes(Data([0, 1, 2, 3]), offset: 0))
+    inputAssertTrue(await queue.append(Data([6, 7, 8, 9, 10, 11])))
+    inputAssertEqual(queue.read(8), .bytes(Data([4, 5, 6, 7, 8, 9, 10, 11]), offset: 4))
+  }
+
+  func testAsyncAppendResumesWithUnreadSourceTail() async {
+    let queue = InputBuffer(capacity: 8)
+    inputAssertTrue(await queue.append(Data([0, 1, 2, 3, 4, 5])))
+    inputAssertEqual(queue.read(4), .bytes(Data([0, 1, 2, 3]), offset: 0))
+    let producer = Task { await queue.append(Data([6, 7, 8, 9, 10, 11, 12, 13, 14, 15])) }
+    let deadline = ContinuousClock.now + .seconds(2)
+    while queue.bufferedBytes < 8, ContinuousClock.now < deadline { await Task.yield() }
+    inputAssertEqual(queue.bufferedBytes, 8)
+    inputAssertEqual(queue.read(8), .bytes(Data([4, 5, 6, 7, 8, 9, 10, 11]), offset: 4))
+    inputAssertTrue(await producer.value)
+    inputAssertEqual(queue.read(4), .bytes(Data([12, 13, 14, 15]), offset: 12))
+  }
+
+  func testTransportCopiesKeepUpWithBroadcastInput() async {
+    let input = InputBuffer(capacity: 65536)
+    let playback = InputBuffer(capacity: 262144)
+    let capture = InputBuffer(capacity: 262144)
+    let packet = Data((0..<4096).map { UInt8($0 % 251) })
+    let start = ContinuousClock.now
+    for batch in 0..<2048 {
+      inputAssertTrue(await input.append(packet))
+      guard case .bytes(let received, let offset) = input.read(4096) else {
+        return XCTFail("transport lost data")
+      }
+      inputAssertEqual(offset, UInt64(batch * 4096))
+      for subscriber in [playback, capture] {
+        inputAssertTrue(subscriber.appendWithoutWaiting(received))
+        inputAssertEqual(subscriber.read(4096), .bytes(packet, offset: offset))
+      }
+    }
+    XCTAssertLessThan(
+      start.duration(to: .now), .seconds(4),
+      "8 MiB through live playback and capture must stay ahead of broadcast arrival")
+  }
+}

@@ -217,9 +217,7 @@ import UniformTypeIdentifiers
     }
     let positions = Task {
       do {
-        for await value in try await session.positionUpdates() {
-          recordingSeek.position = value.mediaTime
-        }
+        for await value in try await session.positionUpdates() { recordingSeek.receive(value) }
       } catch { status = String(describing: error) }
     }
     defer {
@@ -231,7 +229,6 @@ import UniformTypeIdentifiers
     for await event in await session.events() {
       if case .state(let value) = event { playbackState = value }
       if case .catalog(let value) = event { catalog = value }
-      recordingSeek.receive(event)
     }
 
   }

@@ -6,108 +6,85 @@ import SwiftUI
 
 struct RecordingSeekTimeline {
   enum Interaction { case following, draft, dragging, seeking }
-
-  let generation = UUID()
+  enum Mode: String, CaseIterable {
+    case time = "Time"
+    case bytes = "Bytes"
+  }
+  var generation = UUID()
   var state: PlaybackState = .idle
-  var capabilities: InputCapabilitySnapshot?
-  var position = PlaybackTime.invalid
+  var snapshot: PlaybackPositionSnapshot?
+  var mode = Mode.time
   var interaction = Interaction.following
   var draftSeconds = 0.0
-
-  private var range: (start: CMTime, end: CMTime, duration: Double)? {
-    guard let known = capabilities?.knownTimeRange,
-      known.start.valid, known.end.valid
-    else { return nil }
-    let start = CMTime(value: known.start.value, timescale: known.start.timescale)
-    let end = CMTime(value: known.end.value, timescale: known.end.timescale)
-    let duration = CMTimeGetSeconds(CMTimeSubtract(end, start))
-    guard start.isNumeric, end.isNumeric, start.value >= 0,
-      duration.isFinite, duration > 0
-    else { return nil }
-    return (start, end, duration)
+  var duration: Double {
+    snapshot?.recordingTime?.duration.map { Double($0.value) / Double($0.timescale) } ?? 0
   }
-
-  var duration: Double { range?.duration ?? 0 }
-  var elapsed: Double {
-    guard let range, position.valid else { return 0 }
-    let time = CMTime(value: position.value, timescale: position.timescale)
-    let elapsed = CMTimeGetSeconds(CMTimeSubtract(time, range.start))
-    return elapsed.isFinite ? min(max(elapsed, 0), range.duration) : 0
-  }
+  var elapsed: Double { snapshot?.elapsed.map { Double($0.value) / Double($0.timescale) } ?? 0 }
+  var upper: Double { mode == .bytes ? 1 : max(0, duration) }
   var selectedSeconds: Double {
-    interaction == .following ? elapsed : min(max(draftSeconds, 0), duration)
+    interaction == .following
+      ? (mode == .bytes ? snapshot?.bytePosition?.fraction ?? 0 : elapsed)
+      : min(max(draftSeconds, 0), upper)
+  }
+  var timeSeekAvailable: Bool {
+    snapshot?.seekCapabilities.elapsed == .available && snapshot?.elapsed != nil
   }
   var canSeek: Bool {
-    guard capabilities?.finite == true, capabilities?.timeSeek == .available,
-      range != nil, interaction != .seeking
-    else { return false }
-    switch state {
-    case .ready, .playing, .paused, .buffering, .ended: return true
-    case .idle, .preparing, .failed: return false
-    }
+    guard interaction != .seeking else { return false }
+    return mode == .bytes
+      ? snapshot?.seekCapabilities.byteFraction == .available
+      : snapshot?.seekCapabilities.elapsed == .available && duration > 0
   }
   var unavailableReason: String? {
-    guard let capabilities else { return "Seek is available after opening a recording." }
-    if !capabilities.finite { return "Live input uses the DVR controls below." }
-    if capabilities.timeSeek != .available { return "Time seeking is unavailable for this input." }
-    if range == nil { return "The seekable time range is not known yet." }
+    guard let snapshot else { return "Open a recording to seek." }
+    let capability =
+      mode == .bytes ? snapshot.seekCapabilities.byteFraction : snapshot.seekCapabilities.elapsed
+    if capability != .available {
+      return mode == .bytes
+        ? "Byte seeking is unavailable for this input."
+        : "Time seeking is unavailable for this input."
+    }
+    if mode == .time && duration <= 0 { return "The recording duration is not known yet." }
     return nil
   }
-
-  mutating func receive(_ event: PlaybackEvent) {
-    switch event {
-    case .state(let state):
-      if state == .idle || state == .failed {
-        self = RecordingSeekTimeline(state: state)
-      } else {
-        self.state = state
-      }
-    case .catalog(let catalog): updateCapabilities(catalog.capabilities)
-    case .capabilities(let capabilities): updateCapabilities(capabilities)
-    default: break
+  mutating func receive(_ value: PlaybackPositionSnapshot) {
+    if snapshot?.sourceID != value.sourceID {
+      generation = UUID()
+      interaction = .following
     }
+    snapshot = value
+    state = value.state
   }
-
-  private mutating func updateCapabilities(_ capabilities: InputCapabilitySnapshot) {
-    if let previous = self.capabilities, previous.sourceID != capabilities.sourceID {
-      self = RecordingSeekTimeline(state: state)
-    }
-    self.capabilities = capabilities
-  }
-
-  mutating func updateDraft(_ seconds: Double) {
-    guard canSeek, seconds.isFinite else { return }
-    draftSeconds = min(max(seconds, 0), duration)
+  mutating func updateDraft(_ value: Double) {
+    guard canSeek, value.isFinite else { return }
+    draftSeconds = min(max(value, 0), upper)
     if interaction != .dragging { interaction = .draft }
   }
-
   func target(at seconds: Double) -> PlaybackTime? {
-    guard let range, seconds.isFinite else { return nil }
-    let offset = CMTime(seconds: min(max(seconds, 0), range.duration), preferredTimescale: 90_000)
-    var target = CMTimeAdd(range.start, offset)
-    guard target.isNumeric else { return nil }
-    if CMTimeCompare(target, range.end) >= 0 {
-      let tick = CMTime(value: 1, timescale: max(range.start.timescale, range.end.timescale))
-      target = CMTimeSubtract(range.end, tick)
-    }
-    if CMTimeCompare(target, range.start) < 0 { target = range.start }
-    guard target.isNumeric, CMTimeCompare(target, range.end) < 0 else { return nil }
-    return PlaybackTime(value: target.value, timescale: target.timescale)
+    guard seconds.isFinite else { return nil }
+    let time = CMTime(seconds: max(0, min(seconds, duration.nextDown)), preferredTimescale: 90000)
+    guard time.isNumeric else { return nil }
+    return PlaybackTime(value: time.value, timescale: time.timescale)
   }
 }
-
 extension PlayerModel {
-  func seekRecording(to seconds: Double) async {
-    guard let session, recordingSeek.canSeek,
-      let target = recordingSeek.target(at: seconds)
-    else { return }
+  func seekRecording(to value: Double) async {
+    guard let session, recordingSeek.canSeek else { return }
     let generation = recordingSeek.generation
-    recordingSeek.draftSeconds = seconds
+    let mode = recordingSeek.mode
+    recordingSeek.draftSeconds = value
     recordingSeek.interaction = .seeking
     do {
-      let result = try await session.seek(toElapsed: target)
+      let actual: PlaybackPositionSnapshot
+      if mode == .bytes {
+        actual = try await session.seek(toByteFraction: value).actual
+      } else if let target = recordingSeek.target(at: value) {
+        actual = try await session.seek(toElapsed: target).actual
+      } else {
+        return
+      }
       guard recordingSeek.generation == generation else { return }
-      recordingSeek.position = result.actual.mediaTime
+      recordingSeek.receive(actual)
       recordingSeek.interaction = .following
     } catch {
       guard recordingSeek.generation == generation else { return }
@@ -115,7 +92,18 @@ extension PlayerModel {
       status = String(describing: error)
     }
   }
-
+  func skipRecording(seconds: Double) async {
+    guard let session, recordingSeek.timeSeekAvailable else { return }
+    do {
+      let target = max(0, recordingSeek.elapsed + seconds)
+      let time = CMTime(seconds: target, preferredTimescale: 90000)
+      guard time.isNumeric else { return }
+      let actual = try await session.seek(
+        toElapsed: PlaybackTime(value: time.value, timescale: time.timescale)
+      ).actual
+      recordingSeek.receive(actual)
+    } catch { status = String(describing: error) }
+  }
   func stopPlayback() async {
     recordingSeek = RecordingSeekTimeline()
     await session?.stop()
@@ -127,18 +115,24 @@ struct SeekControls: View {
 
   var body: some View {
     VStack(alignment: .leading) {
+      Picker("Seek by", selection: $model.recordingSeek.mode) {
+        ForEach(RecordingSeekTimeline.Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+      }.pickerStyle(.segmented)
+        .onChange(of: model.recordingSeek.mode) { model.recordingSeek.interaction = .following }
+      RecordingStartDetails(information: model.recordingSeek.snapshot?.recordingStart)
+      HStack {
+        Button("−10 s") { Task { await model.skipRecording(seconds: -10) } }
+        Button("+10 s") { Task { await model.skipRecording(seconds: 10) } }
+      }.disabled(!model.recordingSeek.timeSeekAvailable)
       if let reason = model.recordingSeek.unavailableReason {
         Text(reason).font(.caption)
       } else {
         HStack {
-          Button("−10 s") {
-            Task { await model.seekRecording(to: model.recordingSeek.elapsed - 10) }
-          }
           Slider(
             value: Binding(
               get: { model.recordingSeek.selectedSeconds },
               set: { model.recordingSeek.updateDraft($0) }),
-            in: 0...model.recordingSeek.duration,
+            in: 0...max(model.recordingSeek.upper, 0.000001),
             onEditingChanged: { editing in
               if editing {
                 model.recordingSeek.draftSeconds = model.recordingSeek.selectedSeconds
@@ -150,16 +144,15 @@ struct SeekControls: View {
               }
             }
           ).accessibilityLabel("Recording position")
-          Button("+10 s") {
-            Task { await model.seekRecording(to: model.recordingSeek.elapsed + 10) }
-          }
           Button("Seek") {
             let target = model.recordingSeek.selectedSeconds
             Task { await model.seekRecording(to: target) }
           }
         }.disabled(!model.recordingSeek.canSeek)
         Text(
-          "\(timeLabel(model.recordingSeek.selectedSeconds)) / \(timeLabel(model.recordingSeek.duration))"
+          model.recordingSeek.mode == .bytes
+            ? String(format: "%.2f %%", model.recordingSeek.selectedSeconds * 100)
+            : "\(timeLabel(model.recordingSeek.selectedSeconds)) / \(timeLabel(model.recordingSeek.duration))"
         )
         .monospacedDigit().font(.caption)
         if model.recordingSeek.interaction == .seeking {

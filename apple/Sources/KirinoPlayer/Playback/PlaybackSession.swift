@@ -2657,6 +2657,7 @@ public actor PlaybackSession {
     publishInformationNotice()
     history.trim(at: currentPosition, protecting: presentation.surfaceID)
     var backpressured = false
+    var audioBackpressured = false
     let audio = replay.first { $0.kind == .audio } ?? pending.first(.audio)
     let video = replay.first { $0.kind == .video } ?? pending.first(.video)
     supply: for media in [audio, video].compactMap({ $0 }) {
@@ -2666,6 +2667,7 @@ public actor PlaybackSession {
         break supply
       case .backpressure:
         backpressured = true
+        if media.kind == .audio { audioBackpressured = true }
         if startup == .waitingForAudio { break supply }
       case .stopped: return .stopped
       }
@@ -2705,12 +2707,19 @@ public actor PlaybackSession {
       : videoAccepted ? videoEnd : audioSupply.submittedEnd
     let exhausted =
       position.isNumeric && supplied.isNumeric && CMTimeCompare(position, supplied) >= 0
+    let audioRecoveryReady =
+      !audioGates || !position.isNumeric || !supplied.isNumeric
+      || CMTimeCompare(
+        CMTimeSubtract(supplied, position), CMTime(value: 250, timescale: 1000)) >= 0
+      || audioBackpressured || inputEnded || audioSupply.phase == .drained
     if exhausted && (!inputEnded || audioGates && hasPendingAudio) {
       if state != .buffering {
         setState(.buffering)
         await applyRate()
       }
-    } else if state == .buffering && (supplied.isNumeric || audioSupply.phase == .drained) {
+    } else if state == .buffering && (supplied.isNumeric || audioSupply.phase == .drained)
+      && audioRecoveryReady
+    {
       setState(.playing)
       await applyRate()
     }
@@ -2866,9 +2875,6 @@ public actor PlaybackSession {
         history.append(media)
       }
       if startup == .waitingForMedia || media.kind == .audio { startup = .running }
-      if media.kind == .audio {
-        if state == .buffering { setState(.playing) }
-      }
       refreshIntent()
       if media.kind == .video {
         deliveredVideoFrames += 1

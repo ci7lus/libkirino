@@ -51,6 +51,24 @@ struct ImageOutputLayout {
 }
 
 enum ImageVideoMetadata {
+  static func pixelAspectRatio(_ pixel: CVPixelBuffer) throws -> (UInt64, UInt64) {
+    var numerator: UInt64 = 1
+    var denominator: UInt64 = 1
+    if let sar = CVBufferCopyAttachment(pixel, kCVImageBufferPixelAspectRatioKey, nil)
+      as? [String: NSNumber]
+    {
+      guard let n = sar[kCVImageBufferPixelAspectRatioHorizontalSpacingKey as String],
+        let d = sar[kCVImageBufferPixelAspectRatioVerticalSpacingKey as String],
+        n.doubleValue.isFinite, d.doubleValue.isFinite,
+        n.doubleValue >= 1, d.doubleValue >= 1,
+        n.doubleValue <= Double(Int32.max), d.doubleValue <= Double(Int32.max),
+        n.doubleValue.rounded() == n.doubleValue, d.doubleValue.rounded() == d.doubleValue
+      else { throw ImageCaptureFailure.invalidRequest }
+      numerator = n.uint64Value
+      denominator = d.uint64Value
+    }
+    return (numerator, denominator)
+  }
   static func read(_ pixel: CVPixelBuffer) throws -> (TrackVideoMetadata, UInt64, UInt64) {
     let raw =
       CVBufferCopyAttachment(pixel, "org.libkirino.video-format" as CFString, nil)
@@ -83,21 +101,7 @@ enum ImageVideoMetadata {
     if let original = raw?["range"], original.uint8Value != range {
       throw ImageCaptureFailure.unsupportedColorMetadata
     }
-    var numerator: UInt64 = 1
-    var denominator: UInt64 = 1
-    if let sar = CVBufferCopyAttachment(pixel, kCVImageBufferPixelAspectRatioKey, nil)
-      as? [String: NSNumber]
-    {
-      guard let n = sar[kCVImageBufferPixelAspectRatioHorizontalSpacingKey as String],
-        let d = sar[kCVImageBufferPixelAspectRatioVerticalSpacingKey as String],
-        n.doubleValue.isFinite, d.doubleValue.isFinite,
-        n.doubleValue >= 1, d.doubleValue >= 1,
-        n.doubleValue <= Double(Int32.max), d.doubleValue <= Double(Int32.max),
-        n.doubleValue.rounded() == n.doubleValue, d.doubleValue.rounded() == d.doubleValue
-      else { throw ImageCaptureFailure.invalidRequest }
-      numerator = n.uint64Value
-      denominator = d.uint64Value
-    }
+    let (numerator, denominator) = try pixelAspectRatio(pixel)
     var metadata = KirinoVideoMetadata()
     metadata.width = Int32(CVPixelBufferGetWidth(pixel))
     metadata.height = Int32(CVPixelBufferGetHeight(pixel))

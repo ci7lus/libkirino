@@ -127,7 +127,8 @@ final class AutomaticTransitionTests: XCTestCase, @unchecked Sendable {
           generation: generation, epoch: 0, revision: 1,
           sequence: UInt64(seconds * 2 + (kind == .audio ? 0 : 1)), kind: kind)
         let reservation = try XCTUnwrap(
-          worker.events.admission.reserve(key, bytes: 19200))
+          worker.events.admission.reserve(
+            key, bytes: 19200, presentationTime: .invalid, duration: .invalid))
         _ = await session.receive(
           .media(
             try media(

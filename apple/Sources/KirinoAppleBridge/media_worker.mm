@@ -1639,6 +1639,8 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
       status = kirino_demux_seek(demux, target, &actual);
       if (status != KIRINO_OK)
         return status;
+      // Position lookup and forward preroll each retain their own read bound.
+      worker->input.bytes = 0;
     }
     if (config.start_mode == KIRINO_APPLE_START_POSITIONED_DVR) {
       worker->seek_target = CMTimeMake(config.demux.dvr_clock->target_pts90k, 90000);

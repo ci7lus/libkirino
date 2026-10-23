@@ -12,6 +12,8 @@ public actor PlaybackSession {
   private struct Seeking {
     let requested: PlaybackTime
     var resume: Bool
+    let range: SeekTimeRange?
+    let hasVideo: Bool
     var completion: CheckedContinuation<SeekResult, Error>?
   }
   private enum LivePhase { case connected, suspended, reconnecting, failed }
@@ -619,24 +621,32 @@ public actor PlaybackSession {
   func pictureInPicturePlaybackSnapshot() async -> PictureInPicturePlaybackSnapshot {
     let token = generation
     let incarnation = sourceIncarnation
-    let position = PlaybackTime(await output.currentTime, epoch: epoch)
+    let timeline = epoch
+    let position = PlaybackTime(await output.currentTime, epoch: timeline)
     let hasFrozen = await pipBranch.hasFrozen
     let failure = await pipBranch.lastFailure
     let submitted = await pipBranch.submittedEnd.isNumeric
     let observed = await pipBranch.observation()
     let hasObserved: Bool
     if case .available = observed { hasObserved = true } else { hasObserved = false }
-    let coherent = token == generation && incarnation == sourceIncarnation
+    let coherent = token == generation && incarnation == sourceIncarnation && timeline == epoch
     let range = PictureInPictureRange.make(
       hasContent: coherent && source != nil
-        && state != .idle && state != .failed && (hasVideoOutput || hasFrozen),
-      live: source?.isLive ?? false, known: catalog?.capabilities.knownTimeRange,
+        && state != .idle && state != .failed
+        && (((seeking?.hasVideo ?? hasVideoOutput) && videoIntent.requested != .disabled)
+          || hasFrozen),
+      live: source?.isLive ?? false,
+      known: seeking?.range ?? catalog?.capabilities.knownTimeRange,
       current: position)
     return PictureInPicturePlaybackSnapshot(
-      sourceIncarnation: incarnation, generation: token,
-      paused: !coherent || state != .playing && state != .buffering, range: range,
+      sourceIncarnation: incarnation, generation: token, epoch: timeline,
+      effectiveRate: intent.rate,
+      paused: !(seeking?.resume ?? (state == .playing || state == .buffering)),
+      ended: coherent && state == .ended, range: range,
       capabilityRevision: catalog?.capabilities.revision ?? 0, failure: failure,
-      hasSource: coherent && source != nil && state != .idle && state != .failed,
+      coherent: coherent,
+      hasSource: incarnation == sourceIncarnation && source != nil
+        && state != .idle && state != .failed,
       submittedVideo: coherent && submitted, observedVideo: coherent && hasObserved)
   }
   func pictureInPictureSetPlaying(_ playing: Bool, sourceIncarnation expected: UInt64) async {
@@ -646,25 +656,27 @@ public actor PlaybackSession {
   func pictureInPictureSkip(
     _ interval: CMTime, sourceIncarnation expected: UInt64,
     capabilityRevision: UInt64
-  ) async -> Bool {
+  ) async -> PictureInPictureSeekReceipt? {
     guard interval.isNumeric, sourceIncarnation == expected, let catalog,
       catalog.capabilities.revision == capabilityRevision,
       catalog.capabilities.timeSeek == .available,
       let range = catalog.capabilities.knownTimeRange
-    else { return false }
+    else { return nil }
     let token = generation
     let position = await output.currentTime
     guard token == generation, sourceIncarnation == expected,
       self.catalog?.capabilities.revision == capabilityRevision
-    else { return false }
+    else { return nil }
     let target = CMTimeAdd(position, interval)
     guard target.isNumeric, CMTimeCompare(target, range.start.cmTime) >= 0,
       CMTimeCompare(target, range.end.cmTime) < 0
-    else { return false }
+    else { return nil }
     do {
-      _ = try await seek(to: PlaybackTime(target, epoch: epoch))
-      return sourceIncarnation == expected
-    } catch { return false }
+      let result = try await seek(to: PlaybackTime(target, epoch: epoch))
+      guard sourceIncarnation == expected, result.actual.epoch == epoch else { return nil }
+      return PictureInPictureSeekReceipt(
+        sourceIncarnation: expected, generation: generation, epoch: epoch)
+    } catch { return nil }
   }
   private var pipEnabled = false
   private var pipReady = true
@@ -756,6 +768,7 @@ public actor PlaybackSession {
   private var videoAccepted: Bool { videoPermit != nil }
   private var preparing: CheckedContinuation<PlaybackCatalog, Error>?
   private var seeking: Seeking?
+  private var completingSeek: CheckedContinuation<SeekResult, Error>?
   private var source: PreparedSource?
   private var dvrFirstPresented:
     (generation: UInt64, snapshot: PresentationSnapshot, proof: NativeClockProof)?
@@ -790,6 +803,7 @@ public actor PlaybackSession {
     .filter(\.isNumeric).max { CMTimeCompare($0, $1) < 0 } ?? .invalid
   }
   private var pumping = false
+  private let pumpFinished = PlaybackWake()
   private var pumpRequested = false
   private enum PumpStepResult { case progress, backpressure, stopped }
   private var history: OutputHistory
@@ -996,7 +1010,7 @@ public actor PlaybackSession {
     let token = generation
     await output.flushAudio(revision: .max)
     await applyRate()
-    let position = PlaybackTime(await output.currentTime, epoch: epoch)
+    let position = await trackSelectionPosition()
     guard token == generation, revision == audioIntent.revision else { return }
     run?.worker.selectAudio(audioIntent.resolve(in: catalog, position: position))
     wake.signal()
@@ -1029,11 +1043,15 @@ public actor PlaybackSession {
       await output.releaseFrozen()
     }
     await applyRate()
-    let position = PlaybackTime(await output.currentTime, epoch: epoch)
+    let position = await trackSelectionPosition()
     guard token == generation, revision == videoIntent.revision else { return }
     run?.worker.selectVideo(
       VideoSelectionCommand(videoIntent.resolve(in: catalog, position: position)))
     wake.signal()
+  }
+  private func trackSelectionPosition() async -> PlaybackTime {
+    if let seeking { return seeking.requested }
+    return PlaybackTime(await output.currentTime, epoch: epoch)
   }
   private func acceptsVideo(_ media: OwnedMedia) -> Bool {
     guard let permit = videoPermit else { return false }
@@ -1177,6 +1195,9 @@ public actor PlaybackSession {
     preparing = nil
     seeking?.completion?.resume(throwing: PlaybackFailure.cancelled)
     seeking = nil
+    completingSeek?.resume(throwing: PlaybackFailure.cancelled)
+    completingSeek = nil
+    pumpFinished.signal()
     pending.clear()
     dvrFirstPresented = nil
     history.clear()
@@ -1708,15 +1729,19 @@ public actor PlaybackSession {
       throw PlaybackFailure.invalidState
     }
     let resume = seeking?.resume ?? (state == .playing || state == .buffering)
+    let range = seeking?.range ?? catalog.capabilities.knownTimeRange
+    let hasVideo = seeking?.hasVideo ?? hasVideoOutput
     let selected = serviceID
     let (token, joined) = beginOperation(.preparing)
-    seeking = Seeking(requested: requested, resume: resume)
+    seeking = Seeking(requested: requested, resume: resume, range: range, hasVideo: hasVideo)
     resetStatistics()
     guard token == generation else { throw PlaybackFailure.cancelled }
     await applyRate()
     await joined.value
     guard token == generation else { throw PlaybackFailure.cancelled }
-    let flushed = await output.flush(at: .zero, epoch: epoch)
+    let position = await output.currentTime
+    guard token == generation else { throw PlaybackFailure.cancelled }
+    let flushed = await output.flush(at: position, epoch: epoch)
     guard token == generation else { throw PlaybackFailure.cancelled }
     guard flushed else {
       fail(.failed(code: -1))
@@ -1743,6 +1768,7 @@ public actor PlaybackSession {
     current.events.admission.accept(
       generation: generation, epoch: nil, audio: audioRevision, video: videoRevision)
     current.events.admission.configurePiP(enabled: pipEnabled, ready: pipReady)
+    current.events.admission.setRefilling(state == .buffering)
     run = Run(worker: current, generation: generation)
     activeGenerations.insert(generation)
     activeWorkers = activeGenerations.count
@@ -2386,7 +2412,7 @@ public actor PlaybackSession {
       if !catalog.finite { playbackRate = 1 }
       continuation.yield(.catalog(catalog))
       let token = generation
-      let position = PlaybackTime(await output.currentTime, epoch: epoch)
+      let position = await trackSelectionPosition()
       guard token == generation else { return true }
       run?.worker.selectAudio(audioIntent.resolve(in: catalog, position: position))
       run?.worker.selectVideo(
@@ -2560,16 +2586,21 @@ public actor PlaybackSession {
       return
     }
     seeking = nil
+    completingSeek = seek.completion
     operationDeadline?.cancel()
     operationDeadline = nil
     anchored = true
     setState(seek.resume ? .playing : .paused)
     let result = SeekResult(requested: seek.requested, actual: PlaybackTime(pts, epoch: epoch))
-    seek.completion?.resume(returning: result)
-    if seek.resume {
-      reconcileMonitor()
-      _ = await pump()
+    while pumping, token == generation, completingSeek != nil {
+      let stamp = pumpFinished.stamp
+      await pumpFinished.wait(after: stamp)
     }
+    guard token == generation, completingSeek != nil else { return }
+    if state == .playing || state == .buffering { _ = await pump() }
+    guard token == generation, let completion = completingSeek else { return }
+    completingSeek = nil
+    completion.resume(returning: result)
     wake.signal()
   }
 
@@ -2580,7 +2611,10 @@ public actor PlaybackSession {
       return true
     }
     pumping = true
-    defer { pumping = false }
+    defer {
+      pumping = false
+      pumpFinished.signal()
+    }
     repeat {
       pumpRequested = false
       switch await pumpStep() {
@@ -2608,7 +2642,8 @@ public actor PlaybackSession {
     guard token == generation, outputEpoch == epoch else { return .progress }
     let presentation = await output.observePresentation(output: .normal)
     let currentPosition = presentation.clock
-    run?.worker.events.admission.updatePosition(PlaybackTime(currentPosition, epoch: epoch))
+    run?.worker.events.admission.updatePosition(
+      anchored ? PlaybackTime(currentPosition, epoch: epoch) : .invalid)
     guard token == generation, outputEpoch == epoch else { return .progress }
     await reconcileFrozenPresentation(presentation, generation: token)
     guard token == generation else { return .stopped }
@@ -2962,6 +2997,9 @@ public actor PlaybackSession {
     preparing = nil
     seeking?.completion?.resume(throwing: failure)
     seeking = nil
+    completingSeek?.resume(throwing: failure)
+    completingSeek = nil
+    pumpFinished.signal()
   }
   private func applyRate() async {
     let intent = intent
@@ -2988,6 +3026,7 @@ public actor PlaybackSession {
   private func setState(_ value: PlaybackState) {
     publishInformationNotice()
     state = value
+    run?.worker.events.admission.setRefilling(value == .buffering)
     refreshIntent()
     reconcileMonitor()
     continuation.yield(.state(value))

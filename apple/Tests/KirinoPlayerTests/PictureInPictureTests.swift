@@ -29,7 +29,8 @@ import XCTest
     try await wait { lifecycle.state == .starting }
     let controller = factory.controllers[0]
     let stop = Task { await lifecycle.stop() }
-    try await wait { lifecycle.state == .stopping }
+    try await wait { controller.stops == 1 }
+    XCTAssertEqual(lifecycle.state, .stopping)
     controller.didStart()
     XCTAssertEqual(lifecycle.state, .stopping)
     XCTAssertGreaterThanOrEqual(controller.stops, 2)
@@ -97,7 +98,8 @@ import XCTest
     try await start.value
     let first = Task { await lifecycle.stop() }
     let second = Task { await lifecycle.stop() }
-    try await wait { lifecycle.state == .stopping }
+    try await wait { controller.stops == 1 }
+    XCTAssertEqual(lifecycle.state, .stopping)
     controller.didStop()
     await first.value
     await second.value
@@ -238,7 +240,7 @@ extension PictureInPictureTests {
       await session.pictureInPictureSkip(
         CMTime(value: 1, timescale: 1),
         sourceIncarnation: snapshot.sourceIncarnation,
-        capabilityRevision: snapshot.capabilityRevision))
+        capabilityRevision: snapshot.capabilityRevision) != nil)
     inputAssertEqual(await session.generation, generation)
     await session.stop()
     await session.pictureInPictureSetPlaying(
@@ -350,5 +352,156 @@ extension PictureInPictureTests {
   func open() {
     continuation?.resume()
     continuation = nil
+  }
+}
+
+#if os(iOS)
+  import AVFoundation
+  import UIKit
+
+  extension PictureInPictureTests {
+    func testSourceViewOwnsGeometryAndRetiresOnlyItsLayer() {
+      let parent = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+      let source = PictureInPictureSourceView(frame: parent.bounds)
+      parent.addSubview(source)
+      let display = AVSampleBufferDisplayLayer()
+      XCTAssertTrue(source.host(display))
+      XCTAssertEqual(display.frame, source.bounds)
+      XCTAssertFalse(source.isReady(for: display), "An unattached view has no active scene")
+      XCTAssertFalse(source.host(AVSampleBufferDisplayLayer()))
+      source.bounds.size = CGSize(width: 640, height: 360)
+      source.setNeedsLayout()
+      source.layoutIfNeeded()
+      XCTAssertEqual(display.frame, source.bounds)
+      source.unhost(AVSampleBufferDisplayLayer())
+      XCTAssertNotNil(display.superlayer)
+      source.unhost(display)
+      XCTAssertNil(display.superlayer)
+      XCTAssertTrue(source.superview === parent)
+      XCTAssertTrue(source.host(display))
+      source.unhost(display)
+    }
+  }
+#endif
+
+extension PictureInPictureTests {
+  func testPlaybackEndStopsActiveOrStartingNormallyAndOnlyOnce() async throws {
+    for active in [false, true] {
+      let factory = FakePictureInPictureFactory()
+      let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+      let start = Task { try await lifecycle.start() }
+      try await wait { lifecycle.state == .starting }
+      let controller = factory.controllers[0]
+      if active {
+        controller.didStart()
+        try await start.value
+      }
+      controller.callbacks.event(controller, .playbackEnded)
+      controller.callbacks.event(controller, .playbackEnded)
+      try await wait { controller.stops == 1 }
+      XCTAssertEqual(lifecycle.state, .stopping)
+      XCTAssertNil(lifecycle.failure)
+      controller.didStop()
+      _ = try? await start.value
+      XCTAssertEqual(lifecycle.state, .ready)
+      XCTAssertNil(lifecycle.failure)
+      let next = Task { try await lifecycle.start() }
+      try await wait { factory.controllers.count == 2 && lifecycle.state == .starting }
+      controller.callbacks.event(controller, .playbackEnded)
+      XCTAssertEqual(lifecycle.state, .starting)
+      let successor = factory.controllers[1]
+      successor.didStart()
+      try await next.value
+      successor.didStop()
+    }
+  }
+  func testPlaybackEndInsideFactoryNeverStartsControllerOrFails() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true, timeout: .milliseconds(100)) {
+      callbacks in
+      let controller = factory.make(callbacks)
+      callbacks.event(controller, .playbackEnded)
+      return controller
+    }
+    do {
+      try await lifecycle.start()
+      XCTFail("Ended preparation must not start PiP")
+    } catch { XCTAssertEqual(error as? PictureInPictureFailure, .cancelled) }
+    await lifecycle.stop()
+    XCTAssertEqual(lifecycle.state, .ready)
+    XCTAssertNil(lifecycle.failure)
+    XCTAssertEqual(factory.controllers[0].starts, 0)
+    XCTAssertTrue(factory.controllers[0].retired)
+  }
+}
+
+extension PictureInPictureTests {
+  func testPlaybackEndWhileWaitingForPossibilityDoesNotWaitForNativeStop() async throws {
+    let factory = FakePictureInPictureFactory()
+    factory.possible = false
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    let start = Task { try await lifecycle.start() }
+    try await wait { factory.controllers.count == 1 }
+    let controller = factory.controllers[0]
+    XCTAssertEqual(lifecycle.state, .preparing)
+    controller.callbacks.event(controller, .playbackEnded)
+    await lifecycle.stop()
+    _ = try? await start.value
+    XCTAssertEqual(lifecycle.state, .ready)
+    XCTAssertNil(lifecycle.failure)
+    XCTAssertEqual(controller.starts, 0)
+    XCTAssertEqual(controller.stops, 1)
+    XCTAssertTrue(controller.retired)
+  }
+  func testOnlyPlaybackEndMarksSnapshotEnded() async throws {
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let worker = FakeMediaWorker(kinds: [.audio])
+    let session = PlaybackSession(
+      output: await AppleOutput(backend: backend), workerFactory: { worker })
+    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    inputAssertFalse(await session.pictureInPicturePlaybackSnapshot().ended)
+    try await session.play()
+    await session.pause()
+    inputAssertFalse(await session.pictureInPicturePlaybackSnapshot().ended)
+    _ = await session.receive(.ended(generation: await session.generation))
+    inputAssertFalse(await session.pictureInPicturePlaybackSnapshot().ended)
+    try await session.play()
+    inputAssertEqual(await session.state, .ended)
+    let ended = await session.pictureInPicturePlaybackSnapshot()
+    XCTAssertTrue(ended.coherent)
+    XCTAssertTrue(ended.ended)
+    XCTAssertTrue(ended.hasSource)
+    await session.stop()
+    inputAssertFalse(await session.pictureInPicturePlaybackSnapshot().ended)
+  }
+}
+
+extension PictureInPictureTests {
+  func testPlaybackEndBeforeFactoryErrorRemainsNormalStop() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true) { callbacks in
+      let controller = factory.make(callbacks)
+      callbacks.event(controller, .playbackEnded)
+      throw PictureInPictureFailure.cancelled
+    }
+    _ = try? await lifecycle.start()
+    await lifecycle.stop()
+    XCTAssertEqual(lifecycle.state, .ready)
+    XCTAssertNil(lifecycle.failure)
+  }
+  func testPlaybackEndDuringNativeStartFailureRemainsNormalStop() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    let start = Task { try await lifecycle.start() }
+    try await wait { lifecycle.state == .starting }
+    let controller = factory.controllers[0]
+    controller.callbacks.event(controller, .playbackEnded)
+    try await wait { controller.stops == 1 }
+    controller.fail()
+    _ = try? await start.value
+    await lifecycle.stop()
+    XCTAssertEqual(lifecycle.state, .ready)
+    XCTAssertNil(lifecycle.failure)
   }
 }

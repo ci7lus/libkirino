@@ -40,8 +40,10 @@ import UniformTypeIdentifiers
   var imageDocument: SnapshotDocument?
   var exportImage = false
   #if os(iOS)
+    let pipSourceView = PictureInPictureSourceView(frame: .zero)
     var pip: PictureInPictureAdapter?
     var audioSession: AudioSessionAdapter?
+    var pipState = PictureInPictureState.unavailable
     var pipStatus = "unavailable"
     var audioStatus = "inactive"
   #endif
@@ -154,7 +156,7 @@ import UniformTypeIdentifiers
     self.session = session
     await session.setBroadcastRequest(.init(information: [.catalog, .resources, .events]))
     #if os(iOS)
-      let pip = PictureInPictureAdapter(session: session)
+      let pip = PictureInPictureAdapter(session: session, sourceView: pipSourceView)
       pip.restoreUserInterface = { await SampleAudioSession.restoreWindow() }
       self.pip = pip
       let audio = AudioSessionAdapter(
@@ -164,7 +166,10 @@ import UniformTypeIdentifiers
       audio.startObserving()
       self.audioSession = audio
       let pipUpdates = Task {
-        for await update in pip.updates() { pipStatus = String(describing: update.state) }
+        for await update in pip.updates() {
+          pipState = update.state
+          pipStatus = String(describing: update.state)
+        }
       }
       let audioUpdates = Task {
         for await update in audio.updates() {
@@ -269,7 +274,28 @@ struct PlayerView: View {
             session: session,
             video: model.catalog?.tracks.first { $0.kind == .video }?.video,
             onGeometryFailure: { model.captionGeometryError = $0 }
-          ).aspectRatio(16 / 9, contentMode: .fit).background(
+          ).background {
+            #if os(iOS)
+              PiPSourceSurface(view: model.pipSourceView)
+            #endif
+          }.overlay {
+            #if os(iOS)
+              if model.pipState == .active {
+                Color.black.overlay {
+                  VStack(spacing: 12) {
+                    Image(systemName: "pip")
+                      .font(.system(size: 36))
+                    Text("Playing in Picture in Picture")
+                      .font(.subheadline)
+                  }
+                  .foregroundStyle(.gray)
+                  .multilineTextAlignment(.center)
+                  .padding()
+                  .accessibilityElement(children: .combine)
+                }
+              }
+            #endif
+          }.aspectRatio(16 / 9, contentMode: .fit).background(
             .black)
         }
         DVRControls(model: model)
@@ -420,6 +446,11 @@ struct PlayerView: View {
     }
   }
 #else
+  private struct PiPSourceSurface: UIViewRepresentable {
+    let view: PictureInPictureSourceView
+    func makeUIView(context: Context) -> PictureInPictureSourceView { view }
+    func updateUIView(_ view: PictureInPictureSourceView, context: Context) {}
+  }
   private struct VideoSurface: UIViewRepresentable {
     let session: PlaybackSession
     let video: TrackVideoMetadata?
@@ -444,6 +475,8 @@ struct PlayerView: View {
         self.onGeometryFailure = onGeometryFailure
         self.session = session
         super.init(frame: .zero)
+        backgroundColor = .black
+        isOpaque = true
         if let display = session.displayLayer { layer.addSublayer(display) }
         layer.addSublayer(session.captionOverlay.layer)
       }

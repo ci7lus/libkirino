@@ -6,7 +6,15 @@ import IOSurface
 @testable import KirinoPlayer
 
 @OutputActor final class FakeOutput: OutputBackend {
-  var currentTime = CMTime.zero
+  private var time = CMTime.zero
+  var onCurrentTime: (@OutputActor () -> Void)?
+  var currentTime: CMTime {
+    get {
+      onCurrentTime?()
+      return time
+    }
+    set { time = newValue }
+  }
   var rate: Double = 0
   var onRate: (@OutputActor (Double) -> Void)?
   var onVideoSample: (@OutputActor (CMSampleBuffer) -> Void)?

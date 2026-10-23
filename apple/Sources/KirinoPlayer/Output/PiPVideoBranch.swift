@@ -176,9 +176,14 @@ actor PiPVideoBranch {
       pts: PlaybackTime(
         CMSampleBufferGetPresentationTimeStamp(media.sample), epoch: scope.epoch),
       duration: PlaybackTime(CMSampleBufferGetDuration(media.sample), epoch: scope.epoch))
-    let target = CaptionTarget(
-      pixelWidth: Int32(CVPixelBufferGetWidth(pixel)),
-      pixelHeight: Int32(CVPixelBufferGetHeight(pixel)))
+    let target: CaptionTarget
+    do {
+      target = try Self.captionTarget(pixel)
+    } catch {
+      media.releasePiPStaging()
+      lastFailure = Self.failure(error)
+      return
+    }
     if let previous = nativeTarget, previous != target {
       await clear()
       self.scope = scope
@@ -234,12 +239,17 @@ actor PiPVideoBranch {
       let owned = DisplayImageSource(
         sample: source.sample, pixelBuffer: source.pixelBuffer,
         observed: observed, captions: nil, captionObservation: nil, lease: source.lease)
+      let target: CaptionTarget
+      do {
+        target = try Self.captionTarget(source.pixelBuffer)
+      } catch {
+        lastFailure = Self.failure(error)
+        return
+      }
+      nativeTarget = target
       let plan = await captions.videoPlan(
         timeline: timeline, catalog: catalog, identity: identity,
-        scope: captionScope,
-        target: CaptionTarget(
-          pixelWidth: Int32(CVPixelBufferGetWidth(source.pixelBuffer)),
-          pixelHeight: Int32(CVPixelBufferGetHeight(source.pixelBuffer))))
+        scope: captionScope, target: target)
       guard token == revision else { return }
       if pending != nil { dropped += 1 }
       pending = Job(
@@ -248,6 +258,18 @@ actor PiPVideoBranch {
       launch()
     }
     await capacity(active && (running.count < limits.maxPiPInFlight || pending == nil))
+  }
+  private static func captionTarget(_ pixel: CVPixelBuffer) throws -> CaptionTarget {
+    let (numerator, denominator) = try ImageVideoMetadata.pixelAspectRatio(pixel)
+    // The compositor maps this square-pixel canvas back to the complete coded buffer.
+    // Clean aperture cropping and the original SAR remain properties of the video sample.
+    let layout = try ImageOutputLayout.make(
+      width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel),
+      sarNumerator: numerator, sarDenominator: denominator)
+    let target = CaptionTarget(
+      pixelWidth: Int32(layout.width), pixelHeight: Int32(layout.height))
+    guard target.isValid else { throw YUVCompositionFailure.resourceLimit }
+    return target
   }
   private func launch() {
     while active, running.count < limits.maxPiPInFlight, let job = pending {

@@ -623,7 +623,13 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             sequence: offer.sequence, kind: kind)
           guard
             let reservation = events.admission.reserve(
-              key, bytes: offer.media.byte_count)
+              key, bytes: offer.media.byte_count,
+              presentationTime: PlaybackTime(
+                value: offer.pts.value, timescale: offer.pts.timescale,
+                epoch: offer.media.epoch, valid: offer.pts.valid),
+              duration: PlaybackTime(
+                value: offer.duration.value, timescale: offer.duration.timescale,
+                epoch: offer.media.epoch, valid: offer.duration.valid))
           else { continue }
           var raw: OpaquePointer?
           let received = kirino_apple_worker_receive(

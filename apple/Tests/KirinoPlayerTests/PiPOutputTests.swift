@@ -13,6 +13,23 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       .deletingLastPathComponent().deletingLastPathComponent()
       .appendingPathComponent(".local/fixtures/audio-delivery.ts")
   }
+  @OutputActor private func advancingClock(_ backend: FakeOutput) -> Task<Void, Never> {
+    Task { @OutputActor in
+      var previous = ContinuousClock.now
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .milliseconds(5))
+        let now = ContinuousClock.now
+        let elapsed = previous.duration(to: now).components
+        previous = now
+        if backend.rate > 0 {
+          let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+          backend.currentTime = CMTimeAdd(
+            backend.currentTime,
+            CMTime(seconds: seconds * backend.rate, preferredTimescale: 90000))
+        }
+      }
+    }
+  }
   @OutputActor private func exercise(blocked: CaptionOutputID) async throws {
     let backend = FakeOutput()
     backend.autoComplete = true
@@ -28,6 +45,8 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
     await session.setPictureInPictureEnabled(true)
     _ = try await session.prepare(.file(fixture))
     try await session.play()
+    let clock = advancingClock(backend)
+    defer { clock.cancel() }
     let deadline = ContinuousClock.now + .seconds(4)
     while (backend.audioPTS.count < 95
       || (blocked == .normal ? backend.pipVideoPTS.count : backend.videoPTS.count) < 10)
@@ -59,6 +78,116 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
     await session.stop()
     XCTAssertNil(backend.pipDisplayedSample)
     inputAssertEqual(await session.activeWorkers, 0)
+  }
+  @OutputActor func testDelayedFirstVideoOfferCanBootstrapPiPClock() async throws {
+    for audioDisabled in [false, true] {
+      let worker = FakeMediaWorker(kinds: audioDisabled ? [.video, .audio] : [.video])
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      let session = PlaybackSession(
+        output: AppleOutput(backend: backend), workerFactory: { worker })
+      await session.setPictureInPictureEnabled(true)
+      _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+      if audioDisabled { try await session.selectAudio(.disabled) }
+      let generation = await session.generation
+      _ = await session.receive(
+        .progress(
+          WorkerProgress(
+            epoch: 0, audioDrained: false, videoDrained: false,
+            inputBytes: 0, audioRevision: 0, videoRevision: 0, videoOverflows: 0),
+          generation: generation))
+      try await session.play()
+      _ = await session.pump()
+      XCTAssertEqual(backend.rate, 0)
+      let key = MediaDeliveryKey(
+        generation: generation, epoch: 0, revision: 0,
+        sequence: 1, kind: .video)
+      let reservation = try XCTUnwrap(
+        worker.events.admission.reserve(
+          key, bytes: 12288, presentationTime: PlaybackTime(value: 5, timescale: 1),
+          duration: PlaybackTime(value: 1, timescale: 30)))
+      let video = OwnedMedia(
+        sample: try SyntheticSamples.video(at: CMTime(value: 5, timescale: 1)),
+        kind: .video, trackID: .fixture(100), nativeEpoch: 0, formatID: 1,
+        bytes: 12288, staging: reservation)
+      _ = await session.receive(.media(video, generation: generation))
+      try await wait { backend.rate == 1 }
+      XCTAssertEqual(backend.videoPTS, [CMTime(value: 5, timescale: 1)])
+      _ = await session.pump()
+      XCTAssertTrue(worker.events.admission.position.valid)
+      XCTAssertNil(
+        worker.events.admission.reserve(
+          MediaDeliveryKey(
+            generation: generation, epoch: 0, revision: 0,
+            sequence: 2, kind: .video), bytes: 12288,
+          presentationTime: PlaybackTime(value: 6, timescale: 1),
+          duration: PlaybackTime(value: 1, timescale: 30)))
+      await session.stop()
+    }
+  }
+  @OutputActor func testBufferingRefillsVideoGapWithPiPBeforeAndAfterAudioDrains() async throws {
+    for withAudio in [false, true] {
+      let worker = FakeMediaWorker(kinds: withAudio ? [.video, .audio] : [.video])
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      let session = PlaybackSession(
+        output: AppleOutput(backend: backend), workerFactory: { worker })
+      await session.setPictureInPictureEnabled(true)
+      _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+      let generation = await session.generation
+      func video(_ second: Int64, staging: MediaReservation? = nil) throws -> OwnedMedia {
+        OwnedMedia(
+          sample: try SyntheticSamples.video(at: CMTime(value: second, timescale: 1)),
+          kind: .video, trackID: .fixture(100), nativeEpoch: 0, formatID: 1,
+          bytes: 12288, staging: staging)
+      }
+      _ = await session.receive(.media(try video(1), generation: generation))
+      if withAudio {
+        let audio = OwnedMedia(
+          sample: try SyntheticSamples.audio(at: CMTime(value: 1, timescale: 1)),
+          kind: .audio, trackID: .fixture(101), nativeEpoch: 0, formatID: 1, bytes: 19200)
+        _ = await session.receive(.media(audio, generation: generation))
+      }
+      try await session.play()
+      if withAudio {
+        _ = await session.receive(
+          .progress(
+            WorkerProgress(
+              epoch: 0, audioDrained: true, videoDrained: false,
+              inputBytes: 0, audioRevision: 0, videoRevision: 0, videoOverflows: 0),
+            generation: generation))
+      }
+      backend.currentTime = CMTime(value: 12, timescale: 10)
+      _ = await session.pump()
+      inputAssertEqual(await session.state, .buffering)
+      XCTAssertEqual(backend.rate, 0)
+      let key = MediaDeliveryKey(
+        generation: generation, epoch: 0, revision: 0,
+        sequence: 2, kind: .video)
+      let reservation = try XCTUnwrap(
+        worker.events.admission.reserve(
+          key, bytes: 12288, presentationTime: PlaybackTime(value: 4, timescale: 1),
+          duration: PlaybackTime(value: 1, timescale: 30)))
+      _ = await session.receive(
+        .media(try video(4, staging: reservation), generation: generation))
+      try await wait { backend.videoPTS.count == 2 }
+      inputAssertEqual(await session.state, .playing)
+      XCTAssertEqual(backend.rate, 1)
+      await session.pause()
+      XCTAssertNil(
+        worker.events.admission.reserve(
+          MediaDeliveryKey(
+            generation: generation, epoch: 0, revision: 0,
+            sequence: 3, kind: .video), bytes: 12288,
+          presentationTime: PlaybackTime(value: 5, timescale: 1),
+          duration: PlaybackTime(value: 1, timescale: 30)))
+      try await session.play()
+      _ = await session.receive(.ended(generation: generation))
+      backend.currentTime = CMTime(value: 5, timescale: 1)
+      _ = await session.pump()
+      inputAssertEqual(await session.state, .ended)
+      await session.stop()
+    }
   }
   @OutputActor func testBlockedPiPDoesNotBlockNormalVideoOrPCM() async throws {
     try await exercise(blocked: .pictureInPicture)
@@ -92,6 +221,8 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
           fixture.deletingLastPathComponent()
             .appendingPathComponent("audio-delivery-interlaced.ts")))
       try await session.play()
+      let clock = advancingClock(backend)
+      defer { clock.cancel() }
       try await wait { worker.hasReachedEnd }
       let observation = await session.observation()
       production.append(
@@ -162,10 +293,18 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
   }
   private func media(
     _ serial: UInt64, time: Double, catalog: PlaybackCatalog,
-    timeline: CaptionTimeline, generation: UInt64 = 4, selection: UInt64 = 0
+    timeline: CaptionTimeline, generation: UInt64 = 4, selection: UInt64 = 0,
+    width: Int = 960, height: Int = 540, sarNumerator: Int = 1, sarDenominator: Int = 1
   ) throws -> OwnedMedia {
-    let sample = try ImageSamples.video(width: 960, height: 540)
+    let sample = try ImageSamples.video(width: width, height: height)
     let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+    CVBufferSetAttachment(
+      pixel, kCVImageBufferPixelAspectRatioKey,
+      [
+        kCVImageBufferPixelAspectRatioHorizontalSpacingKey: sarNumerator,
+        kCVImageBufferPixelAspectRatioVerticalSpacingKey: sarDenominator,
+      ] as CFDictionary,
+      .shouldPropagate)
     CVBufferSetAttachment(
       pixel, kCVImageBufferChromaLocationTopFieldKey,
       kCVImageBufferChromaLocation_Left, .shouldPropagate)
@@ -173,12 +312,16 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       duration: CMTime(value: 1, timescale: 2),
       presentationTimeStamp: CMTime(seconds: time, preferredTimescale: 1000),
       decodeTimeStamp: .invalid)
+    var description: CMVideoFormatDescription?
+    XCTAssertEqual(
+      CMVideoFormatDescriptionCreateForImageBuffer(
+        allocator: nil, imageBuffer: pixel, formatDescriptionOut: &description), noErr)
     var retimed: CMSampleBuffer?
     XCTAssertEqual(
-      CMSampleBufferCreateCopyWithNewTiming(
-        allocator: nil, sampleBuffer: sample,
-        sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &retimed),
-      noErr)
+      CMSampleBufferCreateReadyWithImageBuffer(
+        allocator: nil, imageBuffer: pixel,
+        formatDescription: try XCTUnwrap(description), sampleTiming: &timing,
+        sampleBufferOut: &retimed), noErr)
     let component = try XCTUnwrap(catalog.tracks.first { $0.captionPlane == .caption }?.id)
     let doc = try XCTUnwrap(
       timeline.select(
@@ -314,6 +457,57 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       let results = await captions.renderVideoPlan(plan)
       let image = try XCTUnwrap(results.first { $0.key.plane == .caption }?.image)
       XCTAssertEqual(image.size.width, Double(width))
+    }
+  }
+  @OutputActor func testPiPCaptionsUseSquarePixelsFromEachDecodedSample() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.onPiPVideoSample = { backend.pipDisplayedSample = $0 }
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let captions = CaptionCoordinator(apply: { _ in })
+    let branch = PiPVideoBranch(output: output, captions: captions)
+    await branch.setEnabled(true)
+    let scope = PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8)
+    let captionScope = CaptionScope(generation: 4, revision: 0)
+    // Include a same-coded-size SAR transition so cached targets cannot hide a format change.
+    for (index, geometry) in [
+      (1440, 1080, 4, 3, 1920), (1440, 1080, 1, 1, 1440),
+      (720, 480, 8, 9, 640),
+    ].enumerated() {
+      let (width, height, numerator, denominator, squareWidth) = geometry
+      await branch.offer(
+        try media(
+          UInt64(index + 1), time: 3 + Double(index) / 10,
+          catalog: catalog, timeline: timeline, width: width, height: height,
+          sarNumerator: numerator, sarDenominator: denominator),
+        scope: scope, captionScope: captionScope, timeline: timeline, catalog: catalog)
+      try await wait {
+        await branch.pump()
+        return backend.pipVideoPTS.count == index * 2 + 1
+      }
+      let original = try XCTUnwrap(backend.pipDisplayedSample)
+      let originalPixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(original))
+      XCTAssertEqual(CVPixelBufferGetWidth(originalPixel), width)
+      let (_, actualNumerator, actualDenominator) = try ImageVideoMetadata.read(originalPixel)
+      XCTAssertEqual(actualNumerator, UInt64(numerator))
+      XCTAssertEqual(actualDenominator, UInt64(denominator))
+      let description = try XCTUnwrap(CMSampleBufferGetFormatDescription(original))
+      let displayed = CMVideoFormatDescriptionGetPresentationDimensions(
+        description, usePixelAspectRatio: true, useCleanAperture: true)
+      XCTAssertEqual(displayed, CGSize(width: squareWidth, height: height))
+      var receipt = await captions.information(output: .pictureInPicture, scope: captionScope)
+      XCTAssertEqual(receipt.image?.size, CGSize(width: squareWidth, height: height))
+      await branch.recover(
+        scope: scope, captionScope: captionScope, timeline: timeline, catalog: catalog,
+        videoRevision: 0, position: backend.currentTime, force: true, stationary: true)
+      try await wait {
+        await branch.pump()
+        return backend.pipVideoPTS.count == index * 2 + 2
+      }
+      receipt = await captions.information(output: .pictureInPicture, scope: captionScope)
+      XCTAssertEqual(receipt.image?.size, CGSize(width: squareWidth, height: height))
     }
   }
   @OutputActor func testLateGPUOutputDropsAndNextSampleRecovers() async throws {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import CoreMedia
 import Foundation
 
 struct MediaDeliveryKey: Hashable, Sendable {
@@ -51,6 +52,13 @@ final class MediaAdmission: @unchecked Sendable {
   private var closed = false
   private var pipEnabled = false
   private var pipReady = true
+  private var refilling = false
+  func setRefilling(_ value: Bool) {
+    condition.withLock {
+      refilling = value
+      condition.broadcast()
+    }
+  }
   private var pipReservations: [MediaDeliveryKey: Int] = [:]
   func configurePiP(enabled: Bool, ready: Bool = true) {
     condition.withLock {
@@ -86,6 +94,9 @@ final class MediaAdmission: @unchecked Sendable {
         highAudioBytes = 0
         highVideoBytes = 0
       }
+      if self.generation != generation || self.epoch != epoch {
+        playbackPosition = .invalid
+      }
       self.generation = generation
       self.epoch = epoch
       audioRevision = audio
@@ -99,10 +110,17 @@ final class MediaAdmission: @unchecked Sendable {
     key.generation == generation && key.epoch == epoch
       && key.revision == (key.kind == .audio ? audioRevision : videoRevision)
   }
-  func reserve(_ key: MediaDeliveryKey, bytes: Int) -> MediaReservation? {
+  func reserve(
+    _ key: MediaDeliveryKey, bytes: Int,
+    presentationTime: PlaybackTime, duration: PlaybackTime
+  ) -> MediaReservation? {
     condition.withLock {
       guard !closed, matches(key), bytes >= 0, bytes <= limits.maxMediaBytes,
         reservations[key] == nil
+      else { return nil }
+      guard
+        key.kind != .video || !pipEnabled || refilling
+          || permitsVideoReceive(presentationTime, duration: duration)
       else { return nil }
       let used = occupancy(key.kind)
       let normal =
@@ -113,7 +131,9 @@ final class MediaAdmission: @unchecked Sendable {
         && pipReservations[key] == nil
         && pipReservations.count < limits.maxPiPInFlight + limits.maxPiPPending
         && bytes <= limits.maxPiPYUVBytes - pipReservations.values.reduce(0, +)
-      guard normal || pip else { return nil }
+      guard normal || pip else {
+        return nil
+      }
       if normal { reservations[key] = bytes }
       if pip { pipReservations[key] = bytes }
       highBytes = max(highBytes, reservations.values.reduce(0, +))
@@ -121,6 +141,14 @@ final class MediaAdmission: @unchecked Sendable {
       highVideoBytes = max(highVideoBytes, occupancy(.video).bytes)
       return MediaReservation(self, key: key, normal: normal, pip: pip)
     }
+  }
+  private func permitsVideoReceive(_ pts: PlaybackTime, duration: PlaybackTime) -> Bool {
+    guard playbackPosition.valid else { return true }
+    guard pts.valid else { return false }
+    let lead =
+      duration.valid && CMTimeCompare(duration.cmTime, .zero) > 0
+      ? CMTimeMultiply(duration.cmTime, multiplier: Int32(limits.maxPiPInFlight)) : .zero
+    return CMTimeCompare(pts.cmTime, CMTimeAdd(playbackPosition.cmTime, lead)) <= 0
   }
   func wants(_ kind: PlaybackTrack.Kind) -> Bool {
     condition.withLock {

@@ -15,7 +15,7 @@ public struct PictureInPictureUpdate: Sendable, Equatable {
   public let failure: PictureInPictureFailure?
 }
 enum PictureInPictureControllerEvent: Sendable {
-  case possibleChanged, didStart, didStop
+  case possibleChanged, didStart, didStop, playbackEnded
   case failed(PictureInPictureFailure)
 }
 struct PictureInPictureCallbacks: Sendable {
@@ -131,7 +131,7 @@ struct PictureInPictureCallbacks: Sendable {
             self.controller = controller
             beginIfPossible()
           } catch {
-            guard incarnation == id else { return }
+            guard incarnation == id, !stoppingRequested else { return }
             fail(error as? PictureInPictureFailure ?? .startFailed)
           }
         }
@@ -167,6 +167,7 @@ struct PictureInPictureCallbacks: Sendable {
       return
     }
     switch event {
+    case .playbackEnded: _ = requestStop()
     case .possibleChanged: beginIfPossible()
     case .didStart:
       guard state == .starting, !stoppingRequested else {
@@ -179,19 +180,18 @@ struct PictureInPictureCallbacks: Sendable {
       startCompletion = nil
     case .didStop:
       finishStop()
-    case .failed(let failure): fail(failure)
+    case .failed(let failure):
+      if stoppingRequested { finishStop() } else { fail(failure) }
     }
   }
   func stop() async {
-    if let stopTask {
-      await stopTask.value
-      await retirement?.value
-      return
-    }
-    guard incarnation != nil else {
-      await retirement?.value
-      return
-    }
+    await requestStop()?.value
+    await retirement?.value
+  }
+  private func requestStop() -> Task<Void, Never>? {
+    if let stopTask { return stopTask }
+    guard let id = incarnation else { return nil }
+    let wasPreparing = state == .preparing
     if operationRevision < .max { operationRevision += 1 }
     stoppingRequested = true
     startCompletion?.resume(throwing: PictureInPictureFailure.cancelled)
@@ -199,11 +199,17 @@ struct PictureInPictureCallbacks: Sendable {
     prepareTask?.cancel()
     prepareTask = nil
     timeoutTask?.cancel()
+    setState(.stopping)
     let task = Task { [self] in
+      guard incarnation == id else { return }
       await withCheckedContinuation { continuation in
         stopCompletion = continuation
-        setState(.stopping)
         guard let controller else {
+          finishStop()
+          return
+        }
+        if wasPreparing {
+          controller.stop()
           finishStop()
           return
         }
@@ -212,8 +218,7 @@ struct PictureInPictureCallbacks: Sendable {
       }
     }
     stopTask = task
-    await task.value
-    await retirement?.value
+    return task
   }
   private func finishStop() {
     stoppingRequested = false
@@ -324,6 +329,7 @@ final class PictureInPictureQueryCache: @unchecked Sendable {
       self?.finish(false)
     }
   }
+  var isPending: Bool { handler != nil }
   func finish(_ success: Bool) {
     let callback = handler
     handler = nil
@@ -357,21 +363,64 @@ struct PictureInPictureObservationGate {
 struct PictureInPicturePlaybackSnapshot: Sendable {
   let sourceIncarnation: UInt64
   let generation: UInt64
+  let epoch: UInt64
+  let effectiveRate: Double
   let paused: Bool
+  let ended: Bool
   let range: CMTimeRange
   let capabilityRevision: UInt64
   let failure: PictureInPictureFailure?
+  let coherent: Bool
   let hasSource: Bool
   let submittedVideo: Bool
   let observedVideo: Bool
 }
 
+struct PictureInPictureSeekReceipt: Sendable {
+  let sourceIncarnation: UInt64
+  let generation: UInt64
+  let epoch: UInt64
+}
+@MainActor enum PictureInPictureSeekBarrier {
+  static func complete(
+    _ receipt: PictureInPictureSeekReceipt?, completion: PictureInPictureCompletion,
+    isCurrent: () -> Bool,
+    snapshot: () async -> PictureInPicturePlaybackSnapshot,
+    actualRate: () -> Double
+  ) async {
+    guard let receipt else {
+      completion.finish(false)
+      return
+    }
+    while completion.isPending, isCurrent(), !Task.isCancelled {
+      let current = await snapshot()
+      guard completion.isPending, isCurrent(), !Task.isCancelled else { break }
+      guard current.hasSource, current.sourceIncarnation == receipt.sourceIncarnation else {
+        break
+      }
+      if current.coherent {
+        guard current.generation == receipt.generation, current.epoch == receipt.epoch,
+          current.failure == nil
+        else { break }
+        if abs(actualRate() - current.effectiveRate) < 0.00001 {
+          completion.finish(true)
+          return
+        }
+      }
+      do { try await Task.sleep(for: .milliseconds(20)) } catch { break }
+    }
+    completion.finish(false)
+  }
+}
+
 #if os(iOS)
   import AVFoundation
   import AVKit
+  import UIKit
 
   @MainActor public final class PictureInPictureAdapter {
     private let session: PlaybackSession
+    private let sourceView: PictureInPictureSourceView
     private lazy var lifecycle = PictureInPictureLifecycle(
       supported: AVPictureInPictureController.isPictureInPictureSupported(),
       factory: { [weak self] callbacks in
@@ -386,7 +435,7 @@ struct PictureInPicturePlaybackSnapshot: Sendable {
         throw PictureInPictureFailure.notPossible
       }
       let controller = NativePictureInPictureController(
-        session: session,
+        session: session, sourceView: sourceView,
         sourceIncarnation: snapshot.sourceIncarnation, callbacks: callbacks,
         restore: { [weak self] in await self?.restoreUserInterface?() ?? false })
       do {
@@ -399,14 +448,21 @@ struct PictureInPicturePlaybackSnapshot: Sendable {
       }
     }
     public var restoreUserInterface: (@MainActor @Sendable () async -> Bool)?
-    public init(session: PlaybackSession) { self.session = session }
+    public init(session: PlaybackSession, sourceView: PictureInPictureSourceView) {
+      self.session = session
+      self.sourceView = sourceView
+    }
     public var state: PictureInPictureState { lifecycle.state }
     public func updates() -> AsyncStream<PictureInPictureUpdate> { lifecycle.updates() }
     public func start() async throws {
-      let source = await session.pictureInPicturePlaybackSnapshot().sourceIncarnation
+      let initial = await session.pictureInPicturePlaybackSnapshot()
+      guard initial.hasSource, !initial.ended else {
+        throw PictureInPictureFailure.notPossible
+      }
+      let source = initial.sourceIncarnation
       try await lifecycle.start()
       let current = await session.pictureInPicturePlaybackSnapshot()
-      guard current.hasSource, current.sourceIncarnation == source else {
+      guard current.hasSource, !current.ended, current.sourceIncarnation == source else {
         await lifecycle.stop()
         throw PictureInPictureFailure.cancelled
       }
@@ -429,7 +485,9 @@ struct PictureInPicturePlaybackSnapshot: Sendable {
     private let binding = UUID()
     private let callbacks: PictureInPictureCallbacks
     private let restore: @MainActor @Sendable () async -> Bool
+    private let sourceView: PictureInPictureSourceView
     private let layer = AVSampleBufferDisplayLayer()
+    private var lastPossible = false
     nonisolated private let cache = PictureInPictureQueryCache()
     private var system: AVPictureInPictureController!
     private var possibleObservation: NSKeyValueObservation?
@@ -440,12 +498,13 @@ struct PictureInPicturePlaybackSnapshot: Sendable {
     private var capabilityRevision: UInt64 = 0
     private var observationGate = PictureInPictureObservationGate()
     init(
-      session: PlaybackSession, sourceIncarnation: UInt64,
+      session: PlaybackSession, sourceView: PictureInPictureSourceView, sourceIncarnation: UInt64,
       callbacks: PictureInPictureCallbacks,
       restore: @escaping @MainActor @Sendable () async -> Bool
     ) {
       self.session = session
       self.sourceIncarnation = sourceIncarnation
+      self.sourceView = sourceView
       self.callbacks = callbacks
       self.restore = restore
       super.init()
@@ -462,6 +521,7 @@ struct PictureInPicturePlaybackSnapshot: Sendable {
       }
     }
     func prepare() async throws {
+      guard sourceView.host(layer) else { throw PictureInPictureFailure.notPossible }
       try await session.connectPictureInPicture(
         VideoRendererHandle(layer.sampleBufferRenderer),
         binding: binding, sourceIncarnation: sourceIncarnation)
@@ -470,6 +530,7 @@ struct PictureInPicturePlaybackSnapshot: Sendable {
         throw PictureInPictureFailure.cancelled
       }
       await refresh()
+      guard callbacks.isCurrent(), !invalidated else { return }
       monitor = Task { [weak self] in
         while !Task.isCancelled {
           await self?.refresh()
@@ -479,9 +540,14 @@ struct PictureInPicturePlaybackSnapshot: Sendable {
     }
     private func refresh() async {
       let snapshot = await session.pictureInPicturePlaybackSnapshot()
-      guard !invalidated else { return }
+      guard !invalidated, callbacks.isCurrent() else { return }
       guard snapshot.hasSource, snapshot.sourceIncarnation == sourceIncarnation else {
         callbacks.event(self, .failed(.cancelled))
+        return
+      }
+      guard snapshot.coherent else { return }
+      if snapshot.ended {
+        callbacks.event(self, .playbackEnded)
         return
       }
       if let failure = snapshot.failure {
@@ -499,8 +565,16 @@ struct PictureInPicturePlaybackSnapshot: Sendable {
       if cache.update(paused: snapshot.paused, range: snapshot.range) {
         system.invalidatePlaybackState()
       }
+      let ready = possible
+      if ready != lastPossible {
+        lastPossible = ready
+        callbacks.event(self, .possibleChanged)
+      }
     }
-    var possible: Bool { !invalidated && system.isPictureInPicturePossible }
+    var possible: Bool {
+      !invalidated && sourceView.isReady(for: layer)
+        && layer.isReadyForDisplay && system.isPictureInPicturePossible
+    }
     func start() {
       guard !invalidated else { return }
       system.startPictureInPicture()
@@ -520,6 +594,7 @@ struct PictureInPicturePlaybackSnapshot: Sendable {
       system.stopPictureInPicture()
       system.delegate = nil
       system.contentSource = nil
+      sourceView.unhost(layer)
       cleanup = Task { [session, binding] in
         await session.disconnectPictureInPicture(binding: binding)
       }
@@ -597,7 +672,13 @@ struct PictureInPicturePlaybackSnapshot: Sendable {
         let result = await session.pictureInPictureSkip(
           skipInterval, sourceIncarnation: sourceIncarnation,
           capabilityRevision: capabilityRevision)
-        once.finish(result)
+        await PictureInPictureSeekBarrier.complete(
+          result, completion: once,
+          isCurrent: { !self.invalidated && self.callbacks.isCurrent() },
+          snapshot: { await self.session.pictureInPicturePlaybackSnapshot() },
+          actualRate: {
+            CMTimebaseGetRate(self.layer.sampleBufferRenderer.timebase)
+          })
         await refresh()
       }
     }

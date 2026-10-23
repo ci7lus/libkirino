@@ -137,6 +137,30 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await h.session.state, .playing)
     inputAssertEqual(try await h.dvr.snapshot().window, .rolling)
   }
+  func testImmediateLiveReturnResumesPausedLiveWithoutDVRReader() async throws {
+    let h = try await DVRPlaybackHarness()
+    addTeardownBlock {
+      await h.session.stop()
+      _ = await h.dvr.cancel()
+      h.server.stop()
+    }
+    try await h.session.play()
+    await waitForPresentation(h.session)
+    await h.session.pause()
+    let revision = await h.input.statistics().connectionRevision
+    let returning = Task { try await h.session.returnToLive() }
+    let deadline = ContinuousClock.now + .seconds(1)
+    while await h.input.statistics().reservedBytes < 72 * 1024 * 1024,
+      ContinuousClock.now < deadline
+    { await Task.yield() }
+    h.server.sendLive(h.data)
+    let result = try await returning.value
+    XCTAssertEqual(result.reason, .jumped)
+    inputAssertEqual(await h.session.state, .playing)
+    inputAssertEqual(await h.input.statistics().connectionRevision, revision)
+    XCTAssertEqual(h.server.requests.count, 1)
+  }
+
   func testSealedExitClearsTokensAndStartsFreshReception() async throws {
     let h = try await DVRPlaybackHarness(futureBytes: 0)
     addTeardownBlock {

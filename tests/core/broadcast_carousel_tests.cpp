@@ -23,6 +23,28 @@ static ComponentContext component_context() {
   return c;
 }
 
+static void completion_counts_module_metadata_deep_copy() {
+  using namespace kirino::analysis;
+  auto budget = std::make_shared<BroadcastBudget>(64 * 1024 * 1024, 128);
+  Carousel carousel(budget);
+  const std::array body{std::byte{'x'}};
+  std::vector<std::byte> descriptors{std::byte{1}, std::byte{10}};
+  for (char c : std::string_view("text/plain"))
+    descriptors.push_back(std::byte(c));
+  descriptors.insert(descriptors.end(), {std::byte{2}, std::byte{5}});
+  for (char c : std::string_view("index"))
+    descriptors.push_back(std::byte(c));
+  const auto context = component_context();
+  CHECK_EQ(carousel.ingest(dii(body, 1, 1, descriptors), context).status, CarouselStatus::accepted);
+  const auto before = work_counts;
+  CHECK_EQ(carousel.ingest(ddb(0, body, 1, 0), context).status, CarouselStatus::complete);
+  CHECK_EQ(carousel.completed(7)->info.declared_type.value(), "text/plain");
+  CHECK_EQ(carousel.completed(7)->info.declared_name.value(), "index");
+  CHECK_EQ(work_counts.module_metadata_copy_bytes - before.module_metadata_copy_bytes,
+           sizeof(ModuleInfo) + descriptors.size() + 10 + 5);
+  CHECK_EQ(work_counts.module_metadata_copies - before.module_metadata_copies, 1);
+}
+
 static void roster_and_progress_baseline() {
   auto budget = std::make_shared<BroadcastBudget>(64 * 1024 * 1024, 128);
   auto context = component_context();
@@ -262,6 +284,7 @@ static void collector_routes_selected_carousel() {
 
 int main() {
   try {
+    completion_counts_module_metadata_deep_copy();
     module_identity_survives_recreation();
     collector_routes_selected_carousel();
     retained_capacity_retry();

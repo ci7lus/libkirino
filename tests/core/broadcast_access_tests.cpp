@@ -2,6 +2,7 @@
 #include "broadcast/collector.hpp"
 #include "broadcast_fixture.hpp"
 #include "carousel_fixture.hpp"
+#include "si/si_work.hpp"
 #include <chrono>
 #include <future>
 #include <iostream>
@@ -61,6 +62,28 @@ static Bundle acquire(KirinoBroadcast *b, const KirinoModuleKey &key) {
   CHECK_EQ(result.state, KIRINO_BROADCAST_ACCESS_AVAILABLE);
   CHECK(result.bundle);
   return {result.bundle, kirino_module_bundle_release};
+}
+
+static void projection_copy_bytes_include_parameter_rows() {
+  using namespace kirino::analysis;
+  AccessInput input;
+  const std::string entity = "Content-Type: text/plain; charset=utf-8; note=brief\r\n\r\nbody";
+  std::vector<std::byte> bytes;
+  for (char c : entity)
+    bytes.push_back(std::byte(c));
+  input.section(carousel_test::dii(bytes, bytes.size()));
+  input.section(carousel_test::ddb(0, bytes, 1, 0));
+  const auto before = work_counts;
+  auto bundle = acquire(input.b.get(), input.key());
+  const auto *view = kirino_module_bundle_view(bundle.get());
+  CHECK_EQ(view->resource_count, 1);
+  CHECK_EQ(view->resources[0].parameter_count, 2);
+  CHECK_EQ(work_counts.resource_metadata_copies - before.resource_metadata_copies, 1);
+  CHECK_EQ(work_counts.resource_metadata_copy_bytes - before.resource_metadata_copy_bytes,
+           sizeof(KirinoResourceView) + 2 * sizeof(KirinoResourceParameterView));
+  auto shared = acquire(input.b.get(), input.key());
+  CHECK_EQ(work_counts.resource_metadata_copy_bytes - before.resource_metadata_copy_bytes,
+           sizeof(KirinoResourceView) + 2 * sizeof(KirinoResourceParameterView));
 }
 
 static void retained_body_survives_epoch_and_owner() {
@@ -455,6 +478,7 @@ static void rejected_journal_metadata_does_not_retain_uncharged_storage() {
 }
 
 int main() {
+  projection_copy_bytes_include_parameter_rows();
   rejected_journal_metadata_does_not_retain_uncharged_storage();
   pending_loss_is_visible_in_delta();
   partial_pmt_notifies_module_invalidation();

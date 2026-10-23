@@ -4,6 +4,7 @@
 #include "broadcast/module_resources.hpp"
 #include "broadcast_fixture.hpp"
 #include "carousel_fixture.hpp"
+#include "si/si_work.hpp"
 #include "si_fixture.hpp"
 #include <iostream>
 #include <zlib.h>
@@ -24,6 +25,23 @@ static std::shared_ptr<CompletedModule> completed(std::vector<std::byte> bytes,
   out->info.module_size = bytes.size();
   out->wire = std::move(bytes);
   return out;
+}
+
+static void publication_counts_module_metadata_deep_copy() {
+  using namespace kirino::analysis;
+  auto budget = std::make_shared<BroadcastBudget>(64 * 1024 * 1024, 128);
+  auto module = completed(wire("body"), budget);
+  module->info.descriptor_bytes = wire("descriptor");
+  module->info.declared_type = "text/plain; charset=utf-8; note=brief";
+  module->info.declared_name = "index";
+  const auto before = work_counts;
+  auto result = build_resources(module, *budget, normalize_limits({}));
+  CHECK(result.content);
+  CHECK_EQ(result.content->metadata->resources.size(), 1);
+  CHECK_EQ(result.content->metadata->resources[0].content_type_parameters.size(), 2);
+  CHECK_EQ(work_counts.module_metadata_copy_bytes - before.module_metadata_copy_bytes,
+           sizeof(ModuleInfo) + 10 + 37 + 5);
+  CHECK_EQ(work_counts.module_metadata_copies - before.module_metadata_copies, 1);
 }
 
 static void mime_and_inflate_baseline() {
@@ -338,6 +356,7 @@ static void processor_limit_invalidates_publication() {
 
 int main() {
   try {
+    publication_counts_module_metadata_deep_copy();
     processor_limit_invalidates_publication();
     collector_publishes_resources_atomically();
     metadata_does_not_pin_body();

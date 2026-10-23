@@ -8,6 +8,32 @@
 using namespace broadcast_test;
 using namespace kirino::analysis;
 
+static void roster_copy_bytes_include_descriptors_and_declared_text() {
+  using namespace kirino::broadcast;
+  auto budget = std::make_shared<BroadcastBudget>(64 * 1024 * 1024, 128);
+  Carousel carousel(budget);
+  ComponentContext context;
+  context.pid = 0x150;
+  context.data_event_id = 0xf;
+  const std::array body{std::byte{'x'}};
+  std::vector<std::byte> descriptors{std::byte{1}, std::byte{10}};
+  for (char c : std::string_view("text/plain"))
+    descriptors.push_back(std::byte(c));
+  descriptors.insert(descriptors.end(), {std::byte{2}, std::byte{5}});
+  for (char c : std::string_view("index"))
+    descriptors.push_back(std::byte(c));
+  const std::array private_descriptors{std::byte{0x7f}, std::byte{2}, std::byte{0x10},
+                                       std::byte{0x20}};
+  const auto before = work_counts;
+  CHECK_EQ(
+      carousel.ingest(carousel_test::dii(body, 1, 1, descriptors, {}, private_descriptors), context)
+          .status,
+      CarouselStatus::accepted);
+  CHECK_EQ(work_counts.module_metadata_copy_bytes - before.module_metadata_copy_bytes,
+           2 * sizeof(ModuleInfo) + 2 * descriptors.size() + private_descriptors.size() + 10 + 5);
+  CHECK_EQ(work_counts.module_metadata_copies - before.module_metadata_copies, 2);
+}
+
 static void broadcast_work_is_content_scoped() {
   auto a = analysis();
   auto b = collector();
@@ -47,7 +73,9 @@ static void broadcast_work_is_content_scoped() {
     send(ddb);
   }
   CHECK_EQ(work_counts.module_metadata_copies, before.module_metadata_copies);
+  CHECK_EQ(work_counts.module_metadata_copy_bytes, before.module_metadata_copy_bytes);
   CHECK_EQ(work_counts.resource_metadata_copies, before.resource_metadata_copies);
+  CHECK_EQ(work_counts.resource_metadata_copy_bytes, before.resource_metadata_copy_bytes);
   CHECK_EQ(work_counts.body_copy_bytes, before.body_copy_bytes);
   KirinoBroadcastDelta *baseline = nullptr;
   CHECK_EQ(kirino_broadcast_changes(b.get(), nullptr, &baseline), KIRINO_OK);
@@ -64,6 +92,8 @@ static void broadcast_work_is_content_scoped() {
   CHECK_EQ(work_counts.change_visits, before.change_visits);
   CHECK_EQ(work_counts.module_visits, before.module_visits);
   CHECK_EQ(work_counts.resource_metadata_copies, before.resource_metadata_copies);
+  CHECK_EQ(work_counts.module_metadata_copy_bytes, before.module_metadata_copy_bytes);
+  CHECK_EQ(work_counts.resource_metadata_copy_bytes, before.resource_metadata_copy_bytes);
   KirinoModuleSelector selector{100, 7, 0x40};
   KirinoModuleKey old{}, next{};
   CHECK_EQ(kirino_broadcast_module_key(b.get(), &selector, &old), KIRINO_OK);
@@ -102,7 +132,9 @@ static void progress_and_diagnostics_do_not_copy_metadata() {
     CHECK(!change.content_changed);
   }
   CHECK_EQ(work_counts.module_metadata_copies, before.module_metadata_copies);
+  CHECK_EQ(work_counts.module_metadata_copy_bytes, before.module_metadata_copy_bytes);
   CHECK_EQ(work_counts.resource_metadata_copies, before.resource_metadata_copies);
+  CHECK_EQ(work_counts.resource_metadata_copy_bytes, before.resource_metadata_copy_bytes);
   CHECK_EQ(work_counts.body_copy_bytes, before.body_copy_bytes);
   CHECK_EQ(work_counts.assembly_copy_bytes - before.assembly_copy_bytes, 10000);
   roster.back() ^= std::byte{1};
@@ -110,7 +142,9 @@ static void progress_and_diagnostics_do_not_copy_metadata() {
   for (int i = 0; i < 10000; ++i)
     CHECK_EQ(carousel.ingest(roster, context).status, CarouselStatus::crc_mismatch);
   CHECK_EQ(work_counts.module_metadata_copies, before.module_metadata_copies);
+  CHECK_EQ(work_counts.module_metadata_copy_bytes, before.module_metadata_copy_bytes);
   CHECK_EQ(work_counts.resource_metadata_copies, before.resource_metadata_copies);
+  CHECK_EQ(work_counts.resource_metadata_copy_bytes, before.resource_metadata_copy_bytes);
   CHECK_EQ(work_counts.body_copy_bytes, before.body_copy_bytes);
 }
 
@@ -179,6 +213,7 @@ static void default_ingress_accepts_declared_burst() {
 }
 
 int main() {
+  roster_copy_bytes_include_descriptors_and_declared_text();
   broadcast_work_is_content_scoped();
   progress_and_diagnostics_do_not_copy_metadata();
   fresh_epoch_does_not_wait_for_retired_storage();

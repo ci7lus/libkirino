@@ -64,7 +64,6 @@ struct RecordingSeekTimeline {
       }
     case .catalog(let catalog): updateCapabilities(catalog.capabilities)
     case .capabilities(let capabilities): updateCapabilities(capabilities)
-    case .position(let position): self.position = position
     default: break
     }
   }
@@ -106,9 +105,9 @@ extension PlayerModel {
     recordingSeek.draftSeconds = seconds
     recordingSeek.interaction = .seeking
     do {
-      let result = try await session.seek(to: target)
+      let result = try await session.seek(toElapsed: target)
       guard recordingSeek.generation == generation else { return }
-      recordingSeek.position = result.actual
+      recordingSeek.position = result.actual.mediaTime
       recordingSeek.interaction = .following
     } catch {
       guard recordingSeek.generation == generation else { return }

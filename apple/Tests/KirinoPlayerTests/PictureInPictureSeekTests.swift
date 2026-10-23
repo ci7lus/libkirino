@@ -44,7 +44,7 @@ extension PictureInPictureSeekTests {
     }
     let snapshot = Task { await session.pictureInPicturePlaybackSnapshot() }
     await fulfillment(of: [gate.entered], timeout: 1)
-    let seek = Task { try await session.seek(to: PlaybackTime(value: 5, timescale: 1)) }
+    let seek = Task { try await session.seek(toElapsed: PlaybackTime(value: 5, timescale: 1)) }
     let deadline = ContinuousClock.now + .seconds(1)
     while await session.state != .preparing, ContinuousClock.now < deadline {
       await Task.yield()
@@ -83,7 +83,7 @@ extension PictureInPictureSeekTests {
       sourceID: catalog.sourceID, revision: 2, finite: true, reopenable: true,
       byteLength: catalog.capabilities.byteLength, byteSeek: .available, timeSeek: .available,
       knownTimeRange: known, identityEvidence: catalog.capabilities.identityEvidence,
-      evidence: catalog.capabilities.evidence)
+      evidence: catalog.capabilities.evidence, recordingTime: catalog.capabilities.recordingTime)
     _ = await session.receive(.capabilities(capabilities, generation: await session.generation))
     await OutputActor.run { backend.currentTime = CMTime(value: 20, timescale: 1) }
     try await session.play()
@@ -91,7 +91,7 @@ extension PictureInPictureSeekTests {
     XCTAssertTrue(initial.range.isValid)
     XCTAssertFalse(initial.paused)
     await OutputActor.run { backend.autoComplete = false }
-    let seek = Task { try await session.seek(to: PlaybackTime(value: 15, timescale: 1)) }
+    let seek = Task { try await session.seek(toElapsed: PlaybackTime(value: 15, timescale: 1)) }
     inputAssertTrue(await backend.waitForFlush())
     let preparing = await session.pictureInPicturePlaybackSnapshot()
     inputAssertEqual(await session.state, .preparing)
@@ -159,7 +159,7 @@ extension PictureInPictureSeekTests {
         evidence: .containerTiming, start: PlaybackTime(value: 0, timescale: 1),
         end: PlaybackTime(value: 30, timescale: 1)),
       identityEvidence: catalog.capabilities.identityEvidence,
-      evidence: catalog.capabilities.evidence)
+      evidence: catalog.capabilities.evidence, recordingTime: catalog.capabilities.recordingTime)
     _ = await session.receive(.capabilities(capabilities, generation: await session.generation))
     try await session.play()
     let snapshot = await session.pictureInPicturePlaybackSnapshot()
@@ -226,7 +226,7 @@ extension PictureInPictureSeekTests {
       await fulfillment(of: [gate.entered], timeout: 1)
       let replacement = Task {
         if supersede {
-          _ = try? await session.seek(to: PlaybackTime(value: 8, timescale: 1))
+          _ = try? await session.seek(toElapsed: PlaybackTime(value: 8, timescale: 1))
         } else {
           await session.stop()
         }
@@ -275,7 +275,7 @@ extension PictureInPictureSeekTests {
     let finished = expectation(description: "held seek fails")
     let seeking = Task {
       do {
-        _ = try await session.seek(to: PlaybackTime(value: 5, timescale: 1))
+        _ = try await session.seek(toElapsed: PlaybackTime(value: 5, timescale: 1))
         XCTFail("Failed output completed seek successfully")
       } catch { XCTAssertEqual(error as? PlaybackFailure, .limit) }
       finished.fulfill()

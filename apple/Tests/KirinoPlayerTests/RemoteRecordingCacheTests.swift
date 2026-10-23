@@ -93,7 +93,8 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     let position = try XCTUnwrap(observed.position)
     let requests = server.requests.count
     let oldEpoch = await session.epoch
-    _ = try await session.seek(to: position)
+    let snapshot = await session.position()
+    _ = try await session.seek(toElapsed: try XCTUnwrap(snapshot.elapsed))
     XCTAssertEqual(server.requests.count, requests)
     inputAssertEqual(await session.inputCapabilities?.recordingCache, .hit)
     inputAssertTrue(await session.epoch > oldEpoch)

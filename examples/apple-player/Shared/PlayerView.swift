@@ -215,10 +215,18 @@ import UniformTypeIdentifiers
         } catch { try? await Task.sleep(for: .seconds(1)) }
       }
     }
+    let positions = Task {
+      do {
+        for await value in try await session.positionUpdates() {
+          recordingSeek.position = value.mediaTime
+        }
+      } catch { status = String(describing: error) }
+    }
     defer {
       information.cancel()
       broadcast.cancel()
       presentation.cancel()
+      positions.cancel()
     }
     for await event in await session.events() {
       if case .state(let value) = event { playbackState = value }

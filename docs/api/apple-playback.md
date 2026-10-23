@@ -85,6 +85,16 @@ KDの形式が変わると、残りを排出してリセットし、未消費の
 `position()`は、同じソース、世代、提示エポックに属する`PlaybackPositionSnapshot`を返します。経過時間`elapsed`、録画時間`recordingTime`、時間割合`timeFraction`、物理バイト位置`bytePosition`、録画開始日時`recordingStart`、`seekCapabilities`をまとめて取得できます。未知の値は`nil`であり、0を未取得の代用にしません。  
 時間割合とバイト割合は独立しています。可変ビットレートの入力では、一方から他方を求めないでください。バイト割合の分母は外装を含む入力リソース全体の長さです。現在位置は再生時計に対応するサンプルの元PES位置であり、先読みリーダーの位置ではありません。映像が有効なら映像、無効なら音声を使います。同じPES位置が続いたり、提示順によって少し後退したりする場合があります。
 
+```swift
+let position = await session.position()
+if case .available = position.seekCapabilities.byteFraction {
+    let result = try await session.seek(toByteFraction: 0.5)
+    print(result.requestedOffset, result.actual.bytePosition as Any)
+}
+```
+
+`seek(toByteFraction:)`は有限入力、正の既知の全長、確認済みのバイトシーク能力を必要とし、録画長やUTCは必要ありません。0以上1以下の有限値を受け付け、1未満では`floor(割合 × 全長)`を要求位置とします。割合1は終端へ移り、状態を`.ended`にします。ランダムアクセスポイントと初期化情報を探すため、実際の開始位置は要求位置の前後へずれる場合があります。結果の`requestedFraction`、`requestedOffset`、`actual`を区別してください。  
+
 ## 録画のシーク
 
 HTTP応答がRangeを無視する場合はシークできません。  

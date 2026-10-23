@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import Foundation
+import KirinoAppleBridge
 
 @testable import KirinoPlayer
 
@@ -50,6 +51,10 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   ) {
     startedGeneration = generation
     onStart?()
+    var nativeTime = KirinoRecordingTimeInfo()
+    nativeTime.source.value = source.sourceID.value
+    nativeTime.observed_start = KirinoTime(value: 0, timescale: 1, epoch: 0, valid: true)
+    nativeTime.origin_observed = true
     let capabilities = InputCapabilitySnapshot(
       sourceID: source.sourceID, revision: 1, finite: finite,
       reopenable: true, byteLength: finite ? 100000 : nil,
@@ -57,7 +62,7 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
       timeSeek: seekable ? .available : .unavailable,
       knownTimeRange: nil,
       identityEvidence: InputIdentityEvidence(confidence: .uncertain, basis: .none),
-      evidence: .unobserved)
+      evidence: .unobserved, recordingTime: RecordingTimeInformation(nativeTime))
     let catalog = PlaybackCatalog(
       serviceID: sourceScopedIdentities
         ? PlaybackServiceID(sourceID: source.sourceID, value: (1 << 32) + 1) : .fixture(1),

@@ -196,11 +196,12 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
     let advanced = expectation(description: "common output clock advances after media supply")
-    let stream = await session.events()
+    let stream = try await session.positionUpdates()
     let monitoring = Task {
       var first: CMTime?
-      for await event in stream {
-        if case .position(let position) = event, position.valid {
+      for await snapshot in stream {
+        let position = snapshot.mediaTime
+        if position.valid {
           if first == nil { first = position.cmTime }
           let suppliedVideo = await session.deliveredVideoFrames
           let suppliedAudio = await session.deliveredAudioSamples

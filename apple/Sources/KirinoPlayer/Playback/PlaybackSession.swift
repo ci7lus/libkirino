@@ -12,9 +12,12 @@ public actor PlaybackSession {
   private var positionTracker = PlaybackPositionTracker()
   private let positionNotifications = PositionUpdates()
   private var positionClock = PlaybackTime.invalid
-  private func publishPosition(_ publication: NativeInformationPublication? = nil) {
+  private func publishPosition(
+    _ publication: NativeInformationPublication? = nil, sampleOverride: MediaSourceStamp? = nil
+  ) {
     let p = publication ?? receivedInformation
-    let kind: PlaybackTrack.Kind? = hasVideoOutput ? .video : audioAccepted ? .audio : nil
+    let kind: PlaybackTrack.Kind? =
+      hasVideoOutput ? .video : audioAccepted ? .audio : state == .ended ? enabledSeekKind : nil
     let scope = PositionScope(
       source: source?.sourceID ?? catalog?.sourceID, generation: generation,
       epoch: epoch, nativeEpoch: nativeEpoch ?? 0,
@@ -22,7 +25,7 @@ public actor PlaybackSession {
     let stamp = kind.flatMap { history.sourceStamp(at: positionClock.cmTime, kind: $0) }
     let before = positionTracker.current.revision
     let value = positionTracker.update(
-      clock: anchored ? positionClock : .invalid, sample: stamp,
+      clock: anchored ? positionClock : .invalid, sample: sampleOverride ?? stamp,
       origin: p?.recordingStart ?? source?.recordingStart ?? .unobserved,
       capabilities: p?.capabilities ?? catalog?.capabilities, scope: scope, state: state)
     if value.revision != before { positionNotifications.publish(value) }
@@ -709,7 +712,7 @@ public actor PlaybackSession {
       CMTimeCompare(target, range.end.cmTime) < 0
     else { return nil }
     do {
-      let result = try await seek(to: PlaybackTime(target, epoch: epoch))
+      let result = try await seekMediaTime(PlaybackTime(target, epoch: 0))
       guard sourceIncarnation == expected, result.actual.epoch == epoch else { return nil }
       return PictureInPictureSeekReceipt(
         sourceIncarnation: expected, generation: generation, epoch: epoch)
@@ -1826,14 +1829,66 @@ public actor PlaybackSession {
     dvrFirstPresented = (token, receipt, proof)
   }
 
-  public func seek(to requested: PlaybackTime) async throws -> SeekResult {
+  private var enabledSeekKind: PlaybackTrack.Kind? {
+    if videoIntent.requested != .disabled,
+      catalog?.tracks.contains(where: { $0.kind == .video }) == true
+    {
+      return .video
+    }
+    if audioIntent.requested != .disabled,
+      catalog?.tracks.contains(where: { $0.kind == .audio }) == true
+    {
+      return .audio
+    }
+    return nil
+  }
+  public func seek(toElapsed requested: PlaybackTime) async throws -> SeekResult {
+    guard source != nil, catalog != nil else { throw PlaybackFailure.invalidState }
+    guard requested.valid, requested.timescale > 0, requested.value >= 0, requested.epoch == 0
+    else { throw PlaybackFailure.invalidValue }
+    let info = informationPublication()
+    guard
+      let origin = info?.recordingStart.mediaOrigin ?? source?.recordingStart.mediaOrigin
+        ?? catalog?.capabilities.recordingTime.flatMap({
+          $0.originObserved ? $0.observedStart : nil
+        })
+    else { throw PlaybackFailure.unsupported }
+    let media = CMTimeAdd(origin.cmTime, requested.cmTime)
+    guard media.isNumeric else { throw PlaybackFailure.invalidValue }
+    return try await performSeek(.mediaTime(PlaybackTime(media, epoch: 0)), requested: requested)
+  }
+  public func seek(toByteFraction fraction: Double) async throws -> ByteSeekResult {
+    guard fraction.isFinite, fraction >= 0, fraction <= 1 else {
+      throw PlaybackFailure.invalidValue
+    }
+    guard let caps = catalog?.capabilities, caps.finite, caps.byteSeek == .available,
+      let length = caps.byteLength
+    else { throw PlaybackFailure.unsupported }
+    let offset = try byteSeekOffset(fraction: fraction, length: length)
+    let result = try await performSeek(
+      .byteOffset(offset), requested: .invalid, endOfInput: fraction == 1)
+    return ByteSeekResult(
+      requestedFraction: fraction, requestedOffset: offset, actual: result.actual)
+  }
+  private func seekMediaTime(_ requested: PlaybackTime) async throws -> SeekResult {
+    try await performSeek(.mediaTime(requested), requested: requested)
+  }
+  private func performSeek(
+    _ target: RecordingSeekTarget, requested: PlaybackTime, endOfInput: Bool = false
+  ) async throws -> SeekResult {
     recordUserOperation()
     guard let source, let catalog else { throw PlaybackFailure.invalidState }
     guard catalog.finite, catalog.seekable else { throw PlaybackFailure.unsupported }
-    guard requested.valid, requested.value >= 0,
-      requested.epoch == 0
-        || (requested.epoch >= sourceEpochFloor && requested.epoch <= epoch)
-    else { throw PlaybackFailure.invalidValue }
+    guard enabledSeekKind != nil else { throw PlaybackFailure.unsupported }
+    if case .mediaTime(let media) = target {
+      guard media.valid, media.value >= 0 else { throw PlaybackFailure.invalidValue }
+      if let range = catalog.capabilities.knownTimeRange,
+        CMTimeCompare(media.cmTime, range.start.cmTime) < 0
+          || CMTimeCompare(media.cmTime, range.end.cmTime) >= 0
+      {
+        throw PlaybackFailure.invalidValue
+      }
+    }
     guard
       state == .ready || state == .playing || state == .paused || state == .buffering
         || state == .ended
@@ -1846,6 +1901,7 @@ public actor PlaybackSession {
     let hasVideo = seeking?.hasVideo ?? hasVideoOutput
     let selected = serviceID
     let (token, joined) = beginOperation(.preparing)
+    decodedSeekStart = nil
     seeking = Seeking(requested: requested, resume: resume, range: range, hasVideo: hasVideo)
     resetStatistics()
     guard token == generation else { throw PlaybackFailure.cancelled }
@@ -1860,13 +1916,34 @@ public actor PlaybackSession {
       fail(.failed(code: -1))
       throw PlaybackFailure.failed(code: -1)
     }
+    if endOfInput {
+      do {
+        let opened = try await source.open(purpose: .recordingSeek, seek: target)
+        opened.driver.cancel()
+        await opened.driver.join()
+        guard token == generation else { throw PlaybackFailure.cancelled }
+        guard !Task.isCancelled else {
+          await cancelOperation(token)
+          throw PlaybackFailure.cancelled
+        }
+        seeking = nil
+        setState(.ended)
+        publishPosition()
+        return SeekResult(requested: requested, actual: positionTracker.current)
+      } catch {
+        if token == generation && state != .idle {
+          fail(error as? PlaybackFailure ?? .sourceChanged)
+        }
+        throw error
+      }
+    }
     return try await withTaskCancellationHandler(
       operation: {
         try await withCheckedThrowingContinuation { completion in
           seeking?.completion = completion
           launch(
             source: source, purpose: .recordingSeek, serviceID: selected,
-            generation: token, seek: .mediaTime(requested))
+            generation: token, seek: target)
         }
       }, onCancel: { [weak self] in Task { await self?.cancelOperation(token) } })
   }
@@ -2691,7 +2768,7 @@ public actor PlaybackSession {
     startup != .waitingForAudio || pending.first(.audio) != nil
   }
   private func finishSeekIfReady() async {
-    guard canAnchor, let pts = pending.firstPTS else { return }
+    guard canAnchor, let pts = decodedSeekStart?.pts.cmTime ?? pending.firstPTS else { return }
     let token = generation
     let outputEpoch = epoch
     let selectionRevision = audioRevision
@@ -2708,8 +2785,10 @@ public actor PlaybackSession {
     operationDeadline?.cancel()
     operationDeadline = nil
     anchored = true
+    positionClock = PlaybackTime(pts, epoch: epoch)
     setState(seek.resume ? .playing : .paused)
-    let result = SeekResult(requested: seek.requested, actual: PlaybackTime(pts, epoch: epoch))
+    publishPosition(informationPublication(), sampleOverride: decodedSeekStart)
+    let result = SeekResult(requested: seek.requested, actual: positionTracker.current)
     while pumping, token == generation, completingSeek != nil {
       let stamp = pumpFinished.stamp
       await pumpFinished.wait(after: stamp)
@@ -2793,7 +2872,8 @@ public actor PlaybackSession {
     }
     let position = await output.currentTime
     guard token == generation, state == .playing || state == .buffering else { return .stopped }
-    continuation.yield(.position(PlaybackTime(position, epoch: epoch)))
+    positionClock = PlaybackTime(position, epoch: epoch)
+    publishPosition()
     requestCaptions(at: position)
     guard token == generation else { return .stopped }
     if inputEnded, pending.isEmpty, replay.isEmpty,

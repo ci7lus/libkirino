@@ -122,7 +122,7 @@ public enum PlaybackFailure: Error, Sendable, Equatable {
 }
 public struct SeekResult: Sendable, Equatable {
   public let requested: PlaybackTime
-  public let actual: PlaybackTime
+  public let actual: PlaybackPositionSnapshot
 }
 public struct PlaybackDiagnostic: Sendable, Equatable {
   public let code: Int32
@@ -134,7 +134,6 @@ public enum PlaybackEvent: Sendable, Equatable {
   case catalog(PlaybackCatalog)
   case capabilities(InputCapabilitySnapshot)
   case diagnostic(PlaybackDiagnostic)
-  case position(PlaybackTime)
   case audioSelection(SelectionSnapshot)
   case videoSelection(SelectionSnapshot)
 }

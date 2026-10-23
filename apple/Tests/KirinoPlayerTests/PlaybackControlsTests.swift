@@ -203,7 +203,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await session.captionOverlay.image?.start.value, 2000)
     inputAssertEqual(await session.captionDecodeCount, 3)
     let before = saved?.regions.first?.image.dataProvider?.data as Data?
-    _ = try await session.seek(to: PlaybackTime(value: 1800, timescale: 1000))
+    _ = try await session.seek(toElapsed: PlaybackTime(value: 400, timescale: 1000))
     await waitForCaption(session) { $0.image == nil && $0.position == nil }
     inputAssertEqual(await session.captionOverlay.image?.regions.count ?? 0, 0)
     await session.stop()

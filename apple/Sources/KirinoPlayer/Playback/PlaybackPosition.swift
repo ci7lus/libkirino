@@ -33,3 +33,19 @@ public struct PlaybackPositionSnapshot: Sendable, Equatable {
   public let seekCapabilities: PlaybackSeekCapabilities
 }
 public enum PlaybackPositionSubscriptionError: Error, Sendable { case subscriberLimit }
+
+public struct ByteSeekResult: Sendable, Equatable {
+  public let requestedFraction: Double
+  public let requestedOffset: UInt64
+  public let actual: PlaybackPositionSnapshot
+}
+func byteSeekOffset(fraction: Double, length: UInt64) throws -> UInt64 {
+  guard fraction.isFinite, fraction >= 0, fraction <= 1, length > 0 else {
+    throw PlaybackFailure.invalidValue
+  }
+  guard length <= UInt64(Int64.max) else { throw PlaybackFailure.unsupported }
+  if fraction == 1 { return length }
+  let value = (fraction * Double(length)).rounded(.down)
+  if value >= Double(length) { return length - 1 }
+  return min(UInt64(value), length - 1)
+}

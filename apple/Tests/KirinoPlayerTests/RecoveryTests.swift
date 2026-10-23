@@ -54,15 +54,15 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
     let epoch = await session.epoch
     let older = Task {
-      try await session.seek(to: PlaybackTime(value: 2, timescale: 1, epoch: epoch))
+      try await session.seek(toElapsed: PlaybackTime(value: 2, timescale: 1))
     }
     await fulfillment(of: [started], timeout: 1)
-    let result = try await session.seek(to: PlaybackTime(value: 5, timescale: 1, epoch: epoch))
+    let result = try await session.seek(toElapsed: PlaybackTime(value: 5, timescale: 1))
     do {
       _ = try await older.value
       XCTFail("older seek completed")
     } catch { inputAssertEqual(error as? PlaybackFailure, .cancelled) }
-    inputAssertEqual(result.actual.value, 5)
+    inputAssertEqual(result.actual.mediaTime.value, 5)
     inputAssertEqual(await session.generation, latest.startedGeneration)
     inputAssertEqual(await session.state, .paused)
     _ = await session.receive(.media(try media(2), generation: superseded.startedGeneration))
@@ -146,7 +146,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let generation = await session.generation
     do {
       _ = try await session.seek(
-        to: PlaybackTime(value: 2, timescale: 1, epoch: await session.epoch))
+        toElapsed: PlaybackTime(value: 2, timescale: 1))
       XCTFail("ignored Range became seekable")
     } catch { inputAssertEqual(error as? PlaybackFailure, .unsupported) }
     inputAssertEqual(await session.generation, generation)
@@ -254,7 +254,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
       description: "seek completes when decoded media never becomes ready")
     let seeking = Task {
       do {
-        _ = try await session.seek(to: PlaybackTime(value: 2, timescale: 1, epoch: epoch))
+        _ = try await session.seek(toElapsed: PlaybackTime(value: 2, timescale: 1))
         XCTFail("seek deadline ignored")
       } catch { inputAssertEqual(error as? PlaybackFailure, .limit) }
       completed.fulfill()
@@ -309,12 +309,12 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
       .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")))
     let oldEpoch = await session.epoch
     let result = try await session.seek(
-      to: PlaybackTime(value: 1800, timescale: 1000, epoch: oldEpoch))
-    inputAssertTrue(result.actual.valid)
+      toElapsed: PlaybackTime(value: 400, timescale: 1000))
+    inputAssertTrue(result.actual.mediaTime.valid)
     inputAssertEqual(result.actual.epoch, await session.epoch)
     XCTAssertNotEqual(result.actual.epoch, oldEpoch)
     inputAssertEqual(await session.state, .paused)
-    inputAssertEqual(backend.currentTime, result.actual.cmTime)
+    inputAssertEqual(backend.currentTime, result.actual.mediaTime.cmTime)
     inputAssertEqual(backend.rate, 0)
     inputAssertEqual(output.audioEpoch, output.videoEpoch)
     try await session.play()
@@ -343,10 +343,10 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(output: output, workerFactory: { factory.next() })
     _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
     let original = await session.epoch
-    _ = try await session.seek(to: PlaybackTime(value: 2, timescale: 1, epoch: original))
+    _ = try await session.seek(toElapsed: PlaybackTime(value: 2, timescale: 1))
     let result = try await session.seek(
-      to: PlaybackTime(value: 3, timescale: 1, epoch: original))
-    inputAssertEqual(result.actual.value, 3)
+      toElapsed: PlaybackTime(value: 3, timescale: 1))
+    inputAssertEqual(result.actual.mediaTime.value, 3)
     await session.stop()
   }
 
@@ -422,8 +422,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     while original.waitingReaders == 0 && ContinuousClock.now < deadline { await Task.yield() }
     XCTAssertGreaterThan(original.waitingReaders, 0)
     await session.pause()
-    let result = try await session.seek(to: PlaybackTime(value: 1800, timescale: 1000))
-    inputAssertTrue(result.actual.valid)
+    let result = try await session.seek(toElapsed: PlaybackTime(value: 400, timescale: 1000))
+    inputAssertTrue(result.actual.mediaTime.valid)
     inputAssertEqual(original.waitingReaders, 0)
     inputAssertEqual(await session.state, .paused)
     await session.stop()
@@ -441,7 +441,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     _ = try await session.prepare(
       .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")))
     do {
-      _ = try await session.seek(to: PlaybackTime(value: 1800, timescale: 1000))
+      _ = try await session.seek(toElapsed: PlaybackTime(value: 400, timescale: 1000))
       XCTFail("raw seek budget ignored")
     } catch { inputAssertEqual(error as? PlaybackFailure, .limit) }
     inputAssertEqual(await session.state, .failed)

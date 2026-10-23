@@ -245,7 +245,7 @@ private func captionProbeError(_ reason: String) -> NSError {
         try await session.setCaptionSettings(CaptionSettings(), for: .caption)
         report.actions.append("restore")
       } else if active > 8, options.liveURL == nil, !report.actions.contains("seek") {
-        _ = try await session.seek(to: PlaybackTime(value: 5000, timescale: 1000))
+        _ = try await session.seek(toElapsed: PlaybackTime(value: 5000, timescale: 1000))
         report.actions.append("seek")
       }
       if observation.state == .failed { throw captionProbeError("playback failed") }

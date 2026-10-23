@@ -89,6 +89,7 @@ class TransportIndex {
   std::deque<Boundary> boundaries_;
   uint64_t current_offset_ = 0;
   bool protected_window_ = false;
+  uint64_t minimum_bootstrap_ = UINT64_MAX;
   void table(const analysis::TableKey &, const analysis::Table &, uint8_t, uint64_t, uint64_t);
   void boundary(Program &);
   void complete(Program &, uint16_t pid, Track &, uint64_t end);

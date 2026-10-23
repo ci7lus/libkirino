@@ -96,7 +96,6 @@ void KirinoDVR::packet(std::span<const uint8_t> bytes, uint64_t raw, size_t stri
   reason = KIRINO_DVR_AVAILABLE;
   if (window.state == KIRINO_DVR_ACTIVE) {
     window.accepted_end = store->end();
-    window.playable_end = index->playable_end(read_begin(), read_end());
     if (window.accepted_end >= window.limit_offset)
       seal_future();
   }

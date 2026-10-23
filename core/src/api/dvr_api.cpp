@@ -67,6 +67,8 @@ KirinoStatus kirino_dvr_window(KirinoDVR *d, KirinoDVRWindowResult *out) {
   if (!d || !out)
     return KIRINO_INVALID_DATA;
   std::lock_guard lock(d->mutex);
+  if (d->window.state == KIRINO_DVR_ACTIVE)
+    d->window.playable_end = d->index->playable_end(d->read_begin(), d->read_end());
   *out = d->window;
   return KIRINO_OK;
 }
@@ -338,6 +340,8 @@ KirinoStatus kirino_dvr_snapshot(KirinoDVR *d, KirinoDVRSnapshot **out) {
     snapshot->parent_lease = std::move(parent);
     snapshot->snapshot_lease = std::move(quota);
     snapshot->ranges = std::move(ranges);
+    if (d->window.state == KIRINO_DVR_ACTIVE)
+      d->window.playable_end = d->index->playable_end(d->read_begin(), d->read_end());
     snapshot->view = {d->id,
                       kirino_source_identity_id(d->identity),
                       d->index ? d->index->revision() : 0,

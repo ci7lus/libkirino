@@ -480,6 +480,78 @@ void test_pat_transport_identity_never_reuses_service_or_bootstrap() {
   kirino_dvr_release(d);
 }
 
+void test_trim_matches_bootstrap_filter_after_append_and_empty() {
+  auto d = make_dvr(1024);
+  Stream s;
+  size_t used = 0;
+  for (unsigned batch = 0; batch < 3; ++batch) {
+    for (unsigned n = 0; n < 12; ++n) {
+      auto pts = 90000 + (batch * 12 + n) * 9000;
+      s.headers();
+      s.pcr(pts);
+      s.pes(pts, n % 3 ? Bytes{0, 0, 1, 0, 0, 0x17, 0xff, 0xf8} : mpeg2());
+    }
+    feed(d, s, used);
+    auto expected = d->index->points();
+    CHECK(!expected.empty());
+    for (uint64_t begin = batch ? expected.front().bootstrap_begin : 0; begin <= used;
+         begin += 188) {
+      std::erase_if(expected, [&](const auto &p) { return p.bootstrap_begin < begin; });
+      d->index->trim(begin);
+      CHECK_EQ(d->index->points().size(), expected.size());
+      for (size_t i = 0; i < expected.size(); ++i)
+        CHECK_EQ(d->index->points()[i].pes_offset, expected[i].pes_offset);
+    }
+    CHECK(d->index->points().empty());
+  }
+  kirino_dvr_release(d);
+}
+
+void test_active_window_observations_report_latest_completed_pes() {
+  auto d = make_dvr(64, 64);
+  Stream s;
+  size_t used = 0;
+  s.headers();
+  s.pcr(90000);
+  s.pes(90000, mpeg2());
+  feed(d, s, used);
+  auto pos = d->index->points().back().position;
+  KirinoDVRWindowResult window{};
+  CHECK_EQ(kirino_dvr_enter(d, &pos, &window), KIRINO_OK);
+  auto before = window.playable_end;
+  s.pes(99000, mpeg2());
+  feed(d, s, used);
+  auto check = [&] {
+    auto expected = d->index->playable_end(d->read_begin(), d->read_end());
+    CHECK_EQ(kirino_dvr_window(d, &window), KIRINO_OK);
+    CHECK_EQ(window.playable_end, expected);
+    auto saved = snapshot(d);
+    CHECK_EQ(kirino_dvr_snapshot_view(saved.get())->window.playable_end, expected);
+  };
+  check();
+  CHECK_GT(window.playable_end, before);
+  s.pes(102000, mpeg2());
+  feed(d, s, used);
+  {
+    auto saved = snapshot(d);
+    auto expected = d->index->playable_end(d->read_begin(), d->read_end());
+    CHECK_EQ(kirino_dvr_snapshot_view(saved.get())->window.playable_end, expected);
+    CHECK_GT(expected, window.playable_end);
+  }
+  check();
+  before = window.playable_end;
+  s.pes(108000, mpeg2(), 0x101, true);
+  feed(d, s, used);
+  check();
+  CHECK_EQ(window.playable_end, before);
+  for (unsigned n = 0; n < 70; ++n)
+    s.add(0x1fff, {});
+  feed(d, s, used);
+  check();
+  CHECK_EQ(window.state, KIRINO_DVR_SEALED);
+  kirino_dvr_release(d);
+}
+
 int main() {
   try {
     test_repeated_complete_tables_replace_evicted_bootstrap_occurrence();
@@ -502,7 +574,9 @@ int main() {
     test_pat_transport_identity_never_reuses_service_or_bootstrap();
     test_future_limit_and_catch_up_completion_are_serialized();
     test_video_rap_retains_original_audio_pce();
-    std::cout << "dvr_index: 20 passed\n";
+    test_trim_matches_bootstrap_filter_after_append_and_empty();
+    test_active_window_observations_report_latest_completed_pes();
+    std::cout << "dvr_index: 22 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

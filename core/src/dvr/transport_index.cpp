@@ -247,6 +247,7 @@ void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint
            program.tracks.begin(), program.tracks.end(),
            [](const auto &entry) { return entry.second->type == 2 || entry.second->type == 0x1b; }),
        std::move(charge)});
+  minimum_bootstrap_ = std::min(minimum_bootstrap_, bootstrap);
   for (const auto &[sid, p] : programs_)
     if (&p == &program)
       points_.back().ts_service_id = sid;
@@ -256,7 +257,15 @@ void TransportIndex::trim(uint64_t begin) {
   retained_begin_ = begin;
   while (!boundaries_.empty() && boundaries_.front().offset < begin)
     boundaries_.pop_front();
-  std::erase_if(points_, [&](const auto &p) { return p.bootstrap_begin < begin; });
+  if (begin > minimum_bootstrap_) {
+    minimum_bootstrap_ = UINT64_MAX;
+    std::erase_if(points_, [&](const auto &p) {
+      if (p.bootstrap_begin < begin)
+        return true;
+      minimum_bootstrap_ = std::min(minimum_bootstrap_, p.bootstrap_begin);
+      return false;
+    });
+  }
   while (!spans_.empty() && spans_.front().normalized_begin + spans_.front().count * 188 <= begin)
     spans_.pop_front();
 }

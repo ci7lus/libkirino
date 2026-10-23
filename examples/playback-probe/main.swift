@@ -46,7 +46,8 @@ struct Options {
     }
     scenario = dvrScenario == nil ? values["--scenario"] ?? "playback" : "dvr"
     broadcastMode = values["--broadcast-mode"] ?? "collection"
-    guard ["collection", "metadata", "bodies", "isolation"].contains(broadcastMode) else {
+    guard ["collection", "metadata", "bodies", "isolation", "continuity"].contains(broadcastMode)
+    else {
       throw NSError(domain: "PlaybackProbe", code: 2)
     }
     if let value = values["--gain"], Float(value) == nil {

@@ -480,6 +480,9 @@ ResourceBuildResult build_resources(std::shared_ptr<const CompletedModule> modul
     metadata->lease = budget.reserve(metadata_work);
     metadata->key = content->module->key;
     metadata->info = content->module->info;
+    kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copies);
+    kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copy_bytes,
+                                 module_info_copy_bytes(content->module->info));
     metadata->context = content->module->context;
     CarouselLimits parser_limits;
     parser_limits.max_resource_bytes = limits.max_expanded_module_bytes;

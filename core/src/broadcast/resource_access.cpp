@@ -90,7 +90,9 @@ make_projection(KirinoBroadcast &b, std::shared_ptr<const ModuleMetadata> metada
   for (const auto &r : projection->metadata->resources) {
     kirino::analysis::count_work(kirino::analysis::Work::resource_metadata_copies);
     kirino::analysis::count_work(kirino::analysis::Work::resource_metadata_copy_bytes,
-                                 sizeof(KirinoResourceView));
+                                 sizeof(KirinoResourceView) +
+                                     r.content_type_parameters.size() *
+                                         sizeof(KirinoResourceParameterView));
     auto begin = projection->parameters.size();
     for (const auto &[name, value] : r.content_type_parameters)
       projection->parameters.push_back({text(name), text(value)});

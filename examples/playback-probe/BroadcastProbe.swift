@@ -29,6 +29,13 @@ private struct BroadcastProbeReport: Encodable {
   var cancelMilliseconds: Double?
   var oldEpochAcquisitions = 0
   var observedGap = false
+  var windowID = 0
+  var runtimeEnd: [RuntimeImage] = []
+  var sourceUnchanged = false
+  var ended = false
+  var acquisitionCycles = 0
+  var displayedObservations = 0
+  var peakChargedBytes: UInt64 = 0
 }
 private func elapsedMilliseconds(_ begin: ContinuousClock.Instant) -> Double {
   let value = begin.duration(to: .now).components
@@ -38,6 +45,9 @@ private func elapsedMilliseconds(_ begin: ContinuousClock.Instant) -> Double {
 @MainActor func runBroadcastProbe(options: Options, show: (PlaybackSession) -> NSWindow) async
   -> Bool
 {
+  if options.broadcastMode == "continuity" {
+    return await runBroadcastContinuity(options: options, show: show)
+  }
   var report = BroadcastProbeReport(
     mode: options.broadcastMode,
     sourceSHA256: (try? sourceHash(options.fixture)) ?? "", audible: options.audible)
@@ -138,6 +148,98 @@ private func elapsedMilliseconds(_ begin: ContinuousClock.Instant) -> Double {
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     try encoder.encode(report).write(to: options.report, options: .atomic)
   } catch { return false }
+  return report.status == "completed"
+}
+
+@MainActor private func runBroadcastContinuity(
+  options: Options, show: (PlaybackSession) -> NSWindow
+) async -> Bool {
+  var report = BroadcastProbeReport(
+    mode: "continuity", sourceSHA256: (try? sourceHash(options.fixture)) ?? "",
+    audible: options.audible)
+  let session = await PlaybackSession()
+  let encoder = JSONEncoder()
+  encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+  func publish() throws {
+    try encoder.encode(report).write(to: options.report, options: .atomic)
+  }
+  do {
+    guard options.audible else { throw CocoaError(.validationMissingMandatoryProperty) }
+    report.runtimeImages = try runtimeImages()
+    await session.setBroadcastRequest(.init(information: [.catalog, .resources]))
+    await session.setMuted(false)
+    _ = try await session.prepare(.file(options.fixture))
+    let window = show(session)
+    report.windowID = window.windowNumber
+    report.status = "ready"
+    try publish()
+    let gate = options.report.deletingPathExtension().appendingPathExtension("go")
+    let readyDeadline = ContinuousClock.now + .seconds(20)
+    while !FileManager.default.fileExists(atPath: gate.path) {
+      guard ContinuousClock.now < readyDeadline else { throw CocoaError(.fileReadUnknown) }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    try await session.play()
+    report.status = "running"
+    let deadline = ContinuousClock.now + .seconds(options.duration)
+    var previousPTS: PlaybackTime?
+    while ContinuousClock.now < deadline {
+      let state = await session.state
+      guard state != .failed else { throw CocoaError(.fileReadCorruptFile) }
+      let observation = await session.observation()
+      if let pts = observation.displayedVideoPTS, pts != previousPTS {
+        report.displayedObservations += 1
+        previousPTS = pts
+      }
+      let statistics = try await session.broadcastStatistics()
+      report.peakChargedBytes = max(
+        report.peakChargedBytes, statistics.retained["totalChargedBytes"] ?? 0)
+      if statistics.scope["resourceCount"] == 2048,
+        statistics.scope["resourcesAvailable"] == 1
+      {
+        let snapshot = try await session.broadcastSnapshot()
+        for module in snapshot.modules {
+          let acquired = try await session.module(module.key)
+          for resource in acquired.resources {
+            let body = try resource.copyBody()
+            guard body.count == 1024 else { throw CocoaError(.fileReadCorruptFile) }
+            if report.acquisitionCycles == 0 {
+              report.bodyByteCounts.append(body.count)
+              report.bodyHashes.append(
+                SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined())
+            }
+          }
+        }
+        report.acquisitionCycles += 1
+      }
+      if state == .ended {
+        report.ended = true
+        break
+      }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    guard report.ended, report.acquisitionCycles > 1 else {
+      throw CocoaError(.fileReadUnknown)
+    }
+    report.audioFramesAfter = Int64(await session.observation().audioSamples)
+    report.final = try await session.broadcastStatistics()
+    report.runtimeEnd = try runtimeImages()
+    report.sourceUnchanged = try sourceHash(options.fixture) == report.sourceSHA256
+    report.status = "completed"
+    try publish()
+    let finish = options.report.deletingPathExtension().appendingPathExtension("finish")
+    let finishDeadline = ContinuousClock.now + .seconds(20)
+    while !FileManager.default.fileExists(atPath: finish.path),
+      ContinuousClock.now < finishDeadline
+    {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+  } catch {
+    report.status = "failed"
+    report.failure = String(describing: error)
+    try? publish()
+  }
+  await session.stop()
   return report.status == "completed"
 }
 

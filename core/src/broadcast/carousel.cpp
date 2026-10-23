@@ -316,11 +316,14 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
     next_module_list.transaction_id = dii.transaction_id;
     next_module_list.block_size = dii.block_size;
     next_module_list.private_descriptor_bytes = dii.private_descriptor_bytes;
+    kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copy_bytes,
+                                 dii.private_descriptor_bytes.size());
+    next_module_list.modules = dii.modules;
     kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copies,
                                  dii.modules.size());
-    kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copy_bytes,
-                                 dii.modules.size() * sizeof(ModuleInfo));
-    next_module_list.modules = dii.modules;
+    for (const auto &info : dii.modules)
+      kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copy_bytes,
+                                   module_info_copy_bytes(info));
     std::sort(
         next_module_list.modules.begin(), next_module_list.modules.end(),
         [](const ModuleInfo &lhs, const ModuleInfo &rhs) { return lhs.module_id < rhs.module_id; });
@@ -332,8 +335,16 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
       std::uint8_t compression = 0xff;
       std::optional<std::uint32_t> original_size;
       ModuleInfo observed_info = info;
-      if (!parse_descriptors(info.descriptor_bytes, compression, original_size,
-                             &observed_info.declared_type, &observed_info.declared_name))
+      kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copies);
+      kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copy_bytes,
+                                   module_info_copy_bytes(info));
+      const bool valid_descriptors =
+          parse_descriptors(info.descriptor_bytes, compression, original_size,
+                            &observed_info.declared_type, &observed_info.declared_name);
+      kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copy_bytes,
+                                   module_info_copy_bytes(observed_info) -
+                                       module_info_copy_bytes(info));
+      if (!valid_descriptors)
         return malformed_dii();
       if (!original_size) {
         compression = shared_compression;
@@ -682,6 +693,9 @@ CarouselStatus Carousel::complete_module(ModuleState &module, const ComponentCon
   }
   auto result = std::make_shared<CompletedModule>();
   result->info = module.info;
+  kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copies);
+  kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copy_bytes,
+                               module_info_copy_bytes(module.info));
   if (module.original_size)
     result->compression = ModuleCompression{module.compression, *module.original_size};
   result->context = context;

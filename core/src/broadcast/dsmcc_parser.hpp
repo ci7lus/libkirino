@@ -160,6 +160,12 @@ struct ModuleInfo {
   std::optional<std::string> declared_name;
 };
 
+inline std::size_t module_info_copy_bytes(const ModuleInfo &info) noexcept {
+  return sizeof(ModuleInfo) + info.descriptor_bytes.size() +
+         (info.declared_type ? info.declared_type->size() : 0) +
+         (info.declared_name ? info.declared_name->size() : 0);
+}
+
 struct DownloadInfo {
   std::uint16_t table_id_extension = 0;
   std::uint32_t transaction_id = 0;

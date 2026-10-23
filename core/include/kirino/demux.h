@@ -124,6 +124,15 @@ KirinoStatus kirino_demux_time_info(const KirinoDemux *, KirinoRecordingTimeInfo
  */
 KirinoStatus kirino_demux_probe_time_info(KirinoDemux *, const KirinoSource *,
                                           const KirinoRecordingProbeConfig *);
+
+typedef struct {
+  uint64_t requested_offset, seek_offset;
+  KirinoTime first_packet_time;
+} KirinoByteSeekResult;
+
+/* Full finite resource, physical bytes including TS wrappers. Bounded lookup
+   may start before requested_offset; decoded playback chooses its own start. */
+KirinoStatus kirino_demux_seek_byte(KirinoDemux *, uint64_t, KirinoByteSeekResult *);
 KirinoStatus kirino_demux_seek(KirinoDemux *, KirinoTime, KirinoTime *);
 KirinoStatus kirino_demux_catalog(KirinoDemux *, KirinoCatalog **);
 KirinoStatus kirino_demux_media_catalog(KirinoDemux *, KirinoMediaCatalog **);

@@ -239,7 +239,7 @@ endforeach()
 unset(aribcaption_DIR CACHE)
 find_package(aribcaption CONFIG REQUIRED PATHS "${KIRINO_DEPS_PREFIX}/lib/cmake/aribcaption" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
 add_library(kirino_core SHARED
-  core/src/analysis/media_inspector.cpp core/src/timing/duration_probe.cpp core/src/api/demux_api.cpp core/src/api/decode_api.cpp core/src/api/caption_api.cpp core/src/catalog/media_catalog.cpp core/src/io/source.cpp core/src/demux/ffmpeg_demux.cpp core/src/demux/run_binding.cpp core/src/decode/video_decoder.cpp core/src/decode/audio_decoder.cpp)
+  core/src/analysis/media_inspector.cpp core/src/timing/duration_probe.cpp core/src/api/demux_api.cpp core/src/api/decode_api.cpp core/src/api/caption_api.cpp core/src/catalog/media_catalog.cpp core/src/io/source.cpp core/src/demux/byte_seek.cpp core/src/demux/ffmpeg_demux.cpp core/src/demux/run_binding.cpp core/src/decode/video_decoder.cpp core/src/decode/audio_decoder.cpp)
 target_include_directories(kirino_core PUBLIC core/include PRIVATE core/src)
 target_sources(kirino_core PRIVATE core/src/caption/caption_stream.cpp core/src/caption/caption_renderer.cpp core/src/caption/caption_snapshot.cpp core/src/caption/caption_timing.cpp core/src/demux/header_inspection.cpp)
 target_link_libraries(kirino_core PRIVATE kirino_analysis FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil aribcaption::aribcaption)

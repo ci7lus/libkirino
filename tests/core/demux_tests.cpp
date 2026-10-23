@@ -481,6 +481,82 @@ void repeated_closed_runs_release_inventory_and_stream_slots() {
             << " peak live bindings, " << packets << " packets\n";
 }
 
+void byte_seek_uses_physical_coordinates() {
+  for (auto stride : {188, 192, 204}) {
+    fixture::MemorySource memory(fixture::wrapping(fixture::multiplex(false), stride));
+    auto d = open(memory);
+    const uint64_t target = memory.bytes.size() * 3 / 4;
+    KirinoByteSeekResult actual{};
+    CHECK_EQ(kirino_demux_seek_byte(d.get(), target, &actual), KIRINO_OK);
+    CHECK_EQ(actual.requested_offset, target);
+    CHECK(actual.seek_offset <= target);
+    KirinoPacket *p = nullptr;
+    CHECK_EQ(kirino_demux_next(d.get(), &p), KIRINO_OK);
+    Packet packet(p, kirino_packet_release);
+    CHECK(kirino_packet_view(p)->physical_offset >= int64_t(actual.seek_offset));
+    CHECK_EQ(kirino_packet_view(p)->epoch, 1u);
+    CHECK(actual.first_packet_time.valid);
+  }
+}
+
+void byte_seek_observes_underlying_failure() {
+  fixture::MemorySource memory(fixture::multiplex(false));
+  auto source = memory.source();
+  auto original = source.seek;
+  source.seek = [](void *p, int64_t, KirinoSeekWhence) {
+    auto &s = *static_cast<fixture::MemorySource *>(p);
+    ++s.seek_calls;
+    return KirinoSeekResult{KIRINO_IO_ERROR, int64_t(s.position)};
+  };
+  KirinoDemux *raw = nullptr;
+  KirinoDemuxConfig c{};
+  c.service_id = 100;
+  // Open through a working source, then reject actual movement.
+  source.seek = original;
+  CHECK_EQ(kirino_demux_open(&source, &c, &raw), KIRINO_OK);
+  Demux d(raw, kirino_demux_destroy);
+  memory.seekable = false;
+  KirinoByteSeekResult result{};
+  CHECK_EQ(kirino_demux_seek_byte(d.get(), 10000, &result), KIRINO_UNSUPPORTED);
+  memory.seekable = true;
+  memory.fail_seek = true;
+  CHECK_EQ(kirino_demux_seek_byte(d.get(), 10000, &result), KIRINO_IO_ERROR);
+  fixture::MemorySource other(fixture::multiplex(false));
+  auto cancelled = open(other);
+  kirino_demux_cancel(cancelled.get());
+  CHECK_EQ(kirino_demux_seek_byte(cancelled.get(), 10000, &result), KIRINO_CANCELLED);
+}
+
+void byte_seek_rejects_nonlinear_bootstrap() {
+  fixture::OffsetSource offset(fixture::multiplex(false), 5000);
+  auto source = offset.source();
+  KirinoDemux *raw = nullptr;
+  KirinoDemuxConfig c{};
+  c.service_id = 100;
+  CHECK_EQ(kirino_demux_open(&source, &c, &raw), KIRINO_OK);
+  Demux d(raw, kirino_demux_destroy);
+  KirinoByteSeekResult result{};
+  CHECK_EQ(kirino_demux_seek_byte(d.get(), 8000, &result), KIRINO_UNSUPPORTED);
+}
+
+void byte_seek_bounds_and_cancel() {
+  std::ifstream f(std::string(KIRINO_TEST_ROOT) + "/.local/acceptance/byte-seek-vbr.ts",
+                  std::ios::binary);
+  CHECK(f.good());
+  fixture::MemorySource m({std::istreambuf_iterator<char>(f), {}});
+  auto source = m.source();
+  KirinoDemuxConfig c{};
+  c.service_id = 1;
+  c.max_recovery_bytes = 1;
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &c, &raw), KIRINO_OK);
+  Demux d(raw, kirino_demux_destroy);
+  KirinoByteSeekResult result{};
+  auto before = m.read_calls;
+  CHECK_EQ(kirino_demux_seek_byte(d.get(), m.bytes.size() / 2, &result), KIRINO_LIMIT);
+  CHECK(m.read_calls - before <= 2);
+}
+
 int main() {
   try {
     for (auto size : {188, 192, 204})
@@ -492,6 +568,10 @@ int main() {
     late_ingress_after_explicit_cutoff_is_reported();
     repeated_closed_runs_release_inventory_and_stream_slots();
     default_pat_order();
+    byte_seek_rejects_nonlinear_bootstrap();
+    byte_seek_bounds_and_cancel();
+    byte_seek_uses_physical_coordinates();
+    byte_seek_observes_underlying_failure();
     seek_and_retained_outputs();
     cancel_and_nonseekable();
     missing_metadata_is_bounded();

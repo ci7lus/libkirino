@@ -155,7 +155,7 @@ inline Bytes wrapping(const Bytes &ts, size_t size) {
 struct MemorySource {
   Bytes bytes;
   size_t position = 0;
-  bool finite = true, seekable = true;
+  bool finite = true, seekable = true, fail_seek = false;
   std::atomic<bool> cancelled{false};
   std::atomic<int> references{1};
   size_t read_calls = 0, seek_calls = 0;
@@ -184,6 +184,8 @@ struct MemorySource {
             [](void *c, int64_t offset, KirinoSeekWhence origin) {
               auto &s = *static_cast<MemorySource *>(c);
               ++s.seek_calls;
+              if (s.fail_seek)
+                return KirinoSeekResult{KIRINO_IO_ERROR, int64_t(s.position)};
               if (!s.seekable)
                 return KirinoSeekResult{KIRINO_UNSUPPORTED, 0};
               int64_t base = origin == KIRINO_SEEK_SET   ? 0

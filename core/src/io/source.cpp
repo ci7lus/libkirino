@@ -33,10 +33,24 @@ KirinoAnalysis *SourceIO::programs() const noexcept {
 }
 
 void SourceIO::begin(uint64_t bytes, uint32_t milliseconds) {
-  reader->begin(bytes, UINT64_MAX, milliseconds);
+  if (!byte_budget)
+    reader->begin(bytes, UINT64_MAX, milliseconds);
 }
 
-void SourceIO::end() { reader->end(); }
+void SourceIO::end() {
+  if (!byte_budget)
+    reader->end();
+}
+
+void SourceIO::begin_byte_seek(uint64_t bytes, uint32_t milliseconds) {
+  byte_budget = true;
+  reader->begin(bytes, 4096, milliseconds);
+}
+
+void SourceIO::end_byte_seek() {
+  byte_budget = false;
+  reader->end();
+}
 
 void SourceIO::cancel() noexcept { reader->cancel(); }
 
@@ -159,12 +173,18 @@ int64_t SourceIO::seek(int64_t offset, int whence) noexcept {
     physical = int64_t(origin + uint64_t(logical));
   if (physical < 0)
     return AVERROR(ENOSYS);
+  ++seeks;
   auto result = reader->seek(physical, KIRINO_SEEK_SET);
+  seek_status = result.status;
   if (result.status == KIRINO_UNSUPPORTED)
     return AVERROR(ENOSYS);
   if (result.status != KIRINO_OK || result.actual_offset < int64_t(origin) ||
       (!linear && result.actual_offset != physical))
     return AVERROR(EIO);
+  if (result.actual_offset != physical) {
+    seek_status = KIRINO_IO_ERROR;
+    return AVERROR(EIO);
+  }
   cursor = uint64_t(result.actual_offset);
   logical_cursor = linear ? cursor - origin : uint64_t(logical);
   remember(logical_cursor, cursor, 0);

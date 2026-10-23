@@ -211,3 +211,12 @@ extern "C" KirinoStatus kirino_demux_retirement_late_bytes(KirinoDemux *demux, u
   *out = total >= demux->late_counter_origin ? total - demux->late_counter_origin : total;
   return KIRINO_OK;
 }
+
+extern "C" KirinoStatus kirino_demux_seek_byte(KirinoDemux *d, uint64_t offset,
+                                               KirinoByteSeekResult *out) {
+  if (out)
+    *out = {};
+  if (!d || !out)
+    return KIRINO_INVALID_DATA;
+  return boundary([&] { return d->seek_byte(offset, out); });
+}

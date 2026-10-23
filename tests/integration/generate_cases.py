@@ -48,11 +48,34 @@ def encode(tool, name, seconds=2, width=320, channels=1, offset=0, first_pid=256
     return file.read_bytes()
 
 
+def byte_seek_fixture(data, name):
+    source = packets(data)
+    out = bytearray()
+    points = []
+    times = [timestamp(p) for p in source if pid(p) == 256 and timestamp(p) is not None]
+    first, last = min(times), max(times)
+    for index, p in enumerate(source):
+        t = timestamp(p) if pid(p) == 256 else None
+        if t is not None:
+            points.append({'offset': len(out), 'time': t, 'time_fraction': (t-first)/(last-first)})
+        out += p
+        if index < len(source)//3:
+            out += bytes([0x47,0x1f,0xff,0x10] + [255]*184) * 12
+    for point in points:
+        point['byte_fraction'] = point['offset']/len(out)
+    if not any(abs(p['byte_fraction']-p['time_fraction']) >= .1 for p in points):
+        raise AssertionError('byte fixture does not distinguish byte and time coordinates')
+    (OUTPUT / f'{name}.ts').write_bytes(out)
+    (OUTPUT / f'{name}.json').write_text(json.dumps({'size': len(out), 'points': points}, indent=2)+'\n')
+
+
 def generate():
     tool = shutil.which('ffmpeg')
     if not tool:
         raise RuntimeError('UNPERFORMED: ffmpeg fixture encoder missing')
     OUTPUT.mkdir(parents=True, exist_ok=True)
+    byte_seek_fixture(encode(tool, 'byte-seek-base', seconds=6), 'byte-seek-vbr')
+    byte_seek_fixture(encode(tool, 'byte-seek-offset-base', seconds=6, offset=37), 'byte-seek-vbr-offset')
     manifest = json.loads((ROOT / 'tests/integration/acceptance_manifest.json').read_text())
     subprocess.run([tool, '-v', 'error', '-nostdin', '-y',
         '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=60000/1001',

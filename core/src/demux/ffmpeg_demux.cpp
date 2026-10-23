@@ -466,17 +466,7 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
     return error(rc);
   avformat_flush(format);
   io.seek_completed();
-  ++epoch;
-  for (auto &stream : timing.streams) {
-    if (stream.normalizer)
-      stream.normalizer->reset();
-    stream.previous_dts = INT64_MIN;
-    stream.native_epoch = epoch;
-  }
-  timing.media_ended = false;
-  invalidate_runs(KIRINO_RUN_END_SEEK_INVALIDATION);
-  pending.reset();
-  decode_times.fill(AV_NOPTS_VALUE);
+  invalidate_seek();
   KirinoPacket *first = nullptr;
   auto status = read_packet(&first);
   if (status != KIRINO_OK)
@@ -495,4 +485,18 @@ extern "C" void kirino_demux_suspend_read_deadline(KirinoDemux *demux, bool susp
     demux->suspend_acquisition(suspended);
     demux->io.suspend_deadline(suspended);
   }
+}
+
+void KirinoDemux::invalidate_seek() {
+  ++epoch;
+  for (auto &stream : timing.streams) {
+    if (stream.normalizer)
+      stream.normalizer->reset();
+    stream.previous_dts = INT64_MIN;
+    stream.native_epoch = epoch;
+  }
+  timing.media_ended = false;
+  invalidate_runs(KIRINO_RUN_END_SEEK_INVALIDATION);
+  pending.reset();
+  decode_times.fill(AV_NOPTS_VALUE);
 }

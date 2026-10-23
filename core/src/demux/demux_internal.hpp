@@ -77,6 +77,9 @@ struct KirinoCatalog {
 struct KirinoDemux {
   kirino::SourceIO io;
   KirinoDemuxConfig config;
+  bool byte_seek_preroll = false;
+  KirinoStatus seek_byte(uint64_t, KirinoByteSeekResult *);
+  void invalidate_seek();
   std::optional<KirinoDVRClockBinding> dvr_binding;
   std::optional<kirino::time::DVRClock> dvr_time;
   std::shared_ptr<kirino::analysis::Budget> catalog_budget;

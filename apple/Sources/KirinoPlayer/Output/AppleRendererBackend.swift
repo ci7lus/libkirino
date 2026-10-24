@@ -112,8 +112,22 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
   private var videoObservation: NSKeyValueObservation?
   private var running = false
   private var requestedMute = false
+  @OutputActor private final class AudioFormatTransition {
+    let description: CMFormatDescription
+    var result: Bool?
+    init(_ description: CMFormatDescription) { self.description = description }
+  }
+  private var acceptedAudioFormat: CMFormatDescription?
+  private var audioFormatTransition: AudioFormatTransition?
+  private let flushAudioFromSourceTime:
+    (@OutputActor (CMTime, @escaping @Sendable (Bool) -> Void) -> Void)?
 
-  init(video handle: VideoRendererHandle) {
+  init(
+    video handle: VideoRendererHandle,
+    flushAudioFromSourceTime: (@OutputActor (CMTime, @escaping @Sendable (Bool) -> Void) -> Void)? =
+      nil
+  ) {
+    self.flushAudioFromSourceTime = flushAudioFromSourceTime
     self.video = handle.renderer
     synchronizer.addRenderer(audio)
     synchronizer.addRenderer(video)
@@ -188,12 +202,41 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     return video.status == .failed ? .failed : .accepted
   }
   func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult {
-    guard valid(sample, mediaType: kCMMediaType_Audio), audio.status != .failed else {
-      return .failed
+    guard valid(sample, mediaType: kCMMediaType_Audio), audio.status != .failed,
+      let description = CMSampleBufferGetFormatDescription(sample),
+      CMSampleBufferGetPresentationTimeStamp(sample).isNumeric
+    else { return .failed }
+    if let transition = audioFormatTransition {
+      guard transition.result != nil else { return .backpressure }
+      if !CMFormatDescriptionEqual(transition.description, otherFormatDescription: description) {
+        audioFormatTransition = nil
+      }
+    }
+    if audioFormatTransition == nil, let acceptedAudioFormat,
+      !CMFormatDescriptionEqual(acceptedAudioFormat, otherFormatDescription: description)
+    {
+      let transition = AudioFormatTransition(description)
+      audioFormatTransition = transition
+      let completion: @Sendable (Bool) -> Void = { [weak self] result in
+        Task { @OutputActor in
+          guard let self, self.audioFormatTransition === transition else { return }
+          transition.result = result
+        }
+      }
+      let time = CMSampleBufferGetPresentationTimeStamp(sample)
+      if let flushAudioFromSourceTime {
+        flushAudioFromSourceTime(time, completion)
+      } else {
+        audio.flush(fromSourceTime: time, completionHandler: completion)
+      }
+      return .backpressure
     }
     guard audio.isReadyForMoreMediaData else { return .backpressure }
     audio.enqueue(sample)
-    return audio.status == .failed ? .failed : .accepted
+    guard audio.status != .failed else { return .failed }
+    acceptedAudioFormat = description
+    audioFormatTransition = nil
+    return .accepted
   }
   func setAudioSpatializationPolicy(_ policy: AudioSpatializationPolicy) {
     audio.allowedAudioSpatializationFormats = policy == .multichannel ? .multichannel : []
@@ -255,9 +298,13 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
         removingDisplayedImage: !preservingDisplayedImage, completionHandler: { done(true) })
     }
   }
-  func flushAudio() { audio.flush() }
-  func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool {
+  func flushAudio() {
+    acceptedAudioFormat = nil
+    audioFormatTransition = nil
     audio.flush()
+  }
+  func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool {
+    flushAudio()
     let gate = FlushCompletion()
     guard
       await gate.wait({ done in
@@ -299,7 +346,7 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
         uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds))
   }
   func flush(at time: CMTime, preservingDisplayedImage: Bool = false) async -> Bool {
-    audio.flush()
+    flushAudio()
     let pipFlushed =
       preservingDisplayedImage ? true : await flushVideo(output: .pictureInPicture)
     let gate = FlushCompletion()

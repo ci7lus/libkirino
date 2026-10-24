@@ -8,3 +8,4 @@
 | [0002-report-missing-drcs-text](0002-report-missing-drcs-text.patch) | 未定義のDRCSを下駄記号に置き換えた場合はフラグを付け、字幕本文に含まれる通常のU+3013と区別します。 |
 | [0003-coretext-font-fallback](0003-coretext-font-fallback.patch) | CoreTextで指定されたフォントファミリーを照合し、文字ごとに設定順でフォールバック候補を選びます。 |
 | [0004-apple-default-wide-glyph-fallback](0004-apple-default-wide-glyph-fallback.patch) | Apple環境では、日本語以外の既定のサンセリフに続く候補にHiragino Sansを使います。 |
+| [0005-coretext-replace-msz-halfwidth-glyphs](0005-coretext-replace-msz-halfwidth-glyphs.patch) | 中型文字（MSZ）の半角置換にOpenTypeの`hwid`を使います。選んだフォントの字形がセル幅に収まる場合に適用します。CoreTextの半角パッチの作者はci7lusです。 |

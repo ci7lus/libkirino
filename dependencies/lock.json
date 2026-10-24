@@ -82,6 +82,10 @@
         {
           "path": "dependencies/patches/libaribcaption/0004-apple-default-wide-glyph-fallback.patch",
           "sha256": "df5205065fce7ea9d68008707d44d76807587b63905685a47b682787f53024f0"
+        },
+        {
+          "path": "dependencies/patches/libaribcaption/0005-coretext-replace-msz-halfwidth-glyphs.patch",
+          "sha256": "e0d6b88dee3612a438c861aaeaaae54050fdc2492effefe1f4dad21e0a2f61a4"
         }
       ],
       "configure": [

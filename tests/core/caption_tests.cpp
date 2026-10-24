@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "caption/caption_internal.hpp"
 #include "caption_fixture.hpp"
 #include "clock_fixture.hpp"
 #include "timing/clock_map.hpp"
@@ -6,6 +7,56 @@
 #include <future>
 #include <iostream>
 using namespace caption_fixture;
+
+static void msz_alphanumerics_fit_cell() {
+  for (const char *family : {"Hiragino Sans", "Hiragino Maru Gothic ProN"}) {
+    for (int scale : {1, 2}) {
+      for (uint8_t glyph : Bytes{'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '%', 'W'}) {
+        auto c = create();
+        CHECK_EQ(feed(c.get(), management()), KIRINO_OK);
+        CHECK_EQ(feed(c.get(), statement({0x1c, 0x44, 0x44, 0x0e, 0x89, 0x86, glyph, 0x20})),
+                 KIRINO_OK);
+        KirinoCaptionSnapshot *s = nullptr;
+        CHECK_EQ(kirino_caption_select(c.get(), nullptr, {1000, 1000, 0, true}, &s), KIRINO_OK);
+        std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)> snapshot(
+            s, kirino_caption_snapshot_release);
+        CHECK_EQ(std::string(s->view.text, s->view.text_size), std::string(1, char(glyph)) + " ");
+        const auto &caption = *s->document->caption;
+        const auto &ch = caption.regions[0].chars[0];
+        CHECK_EQ(ch.char_horizontal_scale, 0.5f);
+        CHECK_EQ(ch.char_vertical_scale, 1.0f);
+        aribcaption::Context context;
+        aribcaption::Renderer renderer(context);
+        CHECK(renderer.Initialize());
+        CHECK(renderer.SetDefaultFontFamily({family}, true));
+        // Keep the trailing cell clear so its background cannot hide overflow.
+        renderer.SetForceNoBackground(true);
+        renderer.SetForceStrokeText(false);
+        CHECK(renderer.SetFrameSize(960 * scale, 540 * scale));
+        CHECK(renderer.AppendCaption(caption));
+        aribcaption::RenderResult result;
+        CHECK_EQ(renderer.Render(1000, result), aribcaption::RenderStatus::kGotImage);
+        int left = INT32_MAX, right = -1;
+        for (const auto &image : result.images)
+          for (int y = 0; y < image.height; ++y)
+            for (int x = 0; x < image.width; ++x) {
+              const auto *p = image.bitmap.data() + y * image.stride + x * 4;
+              if (p[0] < 30 && p[1] > 100 && p[2] > 100) {
+                left = std::min(left, x + image.dst_x);
+                right = std::max(right, x + image.dst_x);
+              }
+            }
+        CHECK_GT(right, left);
+        if (left < ch.x * scale || right >= (ch.x + ch.section_width()) * scale)
+          throw std::runtime_error(std::string(family) + " MSZ " + char(glyph) +
+                                   " scale=" + std::to_string(scale) +
+                                   " ink=" + std::to_string(left) + ".." + std::to_string(right) +
+                                   " exceeds cell=" + std::to_string(ch.x * scale) + ".." +
+                                   std::to_string((ch.x + ch.section_width()) * scale - 1));
+      }
+    }
+  }
+}
 
 static void same_snapshot_4k_and_video_raster() {
   auto c = create();
@@ -1023,6 +1074,7 @@ static void superimpose_demux_without_pts() { demux_payload(true); }
 int main() {
   int failures = 0;
   for (auto &[name, test] : std::vector<std::pair<const char *, std::function<void()>>>{
+           {"msz_alphanumerics_fit_cell", msz_alphanumerics_fit_cell},
            {"timeline_ownership", timeline_ownership},
            {"same_snapshot_4k_and_video_raster", same_snapshot_4k_and_video_raster},
            {"canvas_limits_and_overflow", canvas_limits_and_overflow},

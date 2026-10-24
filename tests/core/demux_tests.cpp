@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "clock_fixture.hpp"
+#include "demux/demux_internal.hpp"
 #include "kirino/demux.h"
 #include "ts_fixture.hpp"
 #include <iostream>
@@ -98,6 +99,56 @@ void seek_and_retained_outputs() {
   CHECK_EQ(kirino_catalog_view(raw)->track_count, count);
   CHECK_GT(count, 0);
   CHECK_EQ(memory.references, 1);
+}
+
+void reacquire_program_after_search() {
+  for (auto outcome : {KIRINO_OK, KIRINO_LIMIT, KIRINO_CANCELLED}) {
+    std::ifstream file(std::string(KIRINO_TEST_ROOT) + "/.local/acceptance/duration-vbr.ts",
+                       std::ios::binary);
+    CHECK(file.good());
+    fixture::MemorySource memory(fixture::Bytes{std::istreambuf_iterator<char>(file), {}});
+    auto demux = open(memory, 1);
+    KirinoPacket *first = nullptr;
+    CHECK_EQ(kirino_demux_next(demux.get(), &first), KIRINO_OK);
+    Packet retained(first, kirino_packet_release);
+    for (size_t offset = ((memory.position + 187) / 188) * 188; offset + 188 <= memory.bytes.size();
+         offset += 188) {
+      auto *packet = memory.bytes.data() + offset;
+      if ((((packet[1] & 31) << 8) | packet[2]) != 0x1000 || !(packet[1] & 0x40))
+        continue;
+      size_t payload = 4 + ((packet[3] & 0x20) ? packet[4] + 1 : 0);
+      auto *section = packet + payload + packet[payload] + 1;
+      const auto length = 3 + ((section[1] & 15) << 8) + section[2];
+      section[5] = (section[5] & 0xc1) | 2;
+      fixture::Bytes prefix(section, section + length - 4);
+      const auto crc = fixture::crc(prefix);
+      for (unsigned i = 0; i < 4; ++i)
+        section[length - 4 + i] = crc >> (24 - i * 8);
+    }
+    // A timestamp search can leave FFmpeg with a PMT version from another
+    // input position before the sequential observer reacquires the local PMT.
+    for (unsigned i = 0; i < demux->format->nb_programs; ++i)
+      if (demux->format->programs[i]->program_num == 1)
+        demux->format->programs[i]->pmt_version = 1;
+    if (outcome == KIRINO_LIMIT)
+      demux->config.max_recovery_bytes = 1;
+    if (outcome == KIRINO_CANCELLED)
+      kirino_demux_cancel(demux.get());
+    KirinoPacket *next = nullptr;
+    CHECK_EQ(kirino_demux_next(demux.get(), &next), outcome);
+    Packet packet(next, kirino_packet_release);
+    if (outcome == KIRINO_OK) {
+      CHECK(packet);
+      CHECK_EQ(kirino_packet_view(next)->service_id, 1);
+      CHECK_GT(kirino_packet_view(next)->payload_size, 0);
+      KirinoMediaCatalog *catalog = nullptr;
+      CHECK_EQ(kirino_demux_media_catalog(demux.get(), &catalog), KIRINO_OK);
+      CHECK_GT(kirino_media_catalog_view(catalog)->track_count, 0);
+      kirino_media_catalog_release(catalog);
+    } else {
+      CHECK_EQ(next, nullptr);
+    }
+  }
 }
 
 void cancel_and_nonseekable() {
@@ -645,6 +696,7 @@ int main() {
     byte_seek_uses_physical_coordinates();
     byte_seek_observes_underlying_failure();
     seek_and_retained_outputs();
+    reacquire_program_after_search();
     cancel_and_nonseekable();
     missing_metadata_is_bounded();
     disconnect_is_not_finite_eof();

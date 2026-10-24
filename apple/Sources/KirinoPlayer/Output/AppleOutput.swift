@@ -186,7 +186,8 @@ import KirinoAppleBridge
     pipFlushSerial &+= 1
     let serial = pipFlushSerial
     pipBlocked = true
-    let success = await backend.flushVideo(output: .pictureInPicture)
+    let success = await backend.flushVideo(
+      output: .pictureInPicture, preservingDisplayedImage: false)
     guard serial == pipFlushSerial else { return false }
     pipBlocked = false
     return success
@@ -213,7 +214,9 @@ import KirinoAppleBridge
     if result == .accepted { nonfiniteAudioSamples &+= nonfinite }
     return result
   }
-  @discardableResult func flushVideo(keepingClock: Bool, revision selection: UInt64 = 0) async
+  @discardableResult func flushVideo(
+    keepingClock: Bool, revision selection: UInt64 = 0, preservingFrozen: Bool = false
+  ) async
     -> Bool
   {
     videoFlushSerial &+= 1
@@ -223,10 +226,11 @@ import KirinoAppleBridge
     videoBlocked = true
     if !keepingClock { backend.setRate(0, at: .invalid) }
     let earlier = physicalFlush
+    let preserve = preservingFrozen && frozen != nil
     let task = Task { @OutputActor [backend] in
       if let earlier { _ = await earlier.value }
-      let normal = await backend.flushVideo(output: .normal)
-      let pip = await backend.flushVideo(output: .pictureInPicture)
+      let normal = await backend.flushVideo(output: .normal, preservingDisplayedImage: preserve)
+      let pip = await backend.flushVideo(output: .pictureInPicture, preservingDisplayedImage: false)
       return normal && pip
     }
     physicalFlush = task

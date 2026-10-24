@@ -24,7 +24,7 @@ import IOSurface
   func setAudioSpatializationPolicy(_ policy: AudioSpatializationPolicy)
   func setVolume(_ volume: Float, muted: Bool)
   func flush(at: CMTime, preservingDisplayedImage: Bool) async -> Bool
-  func flushVideo(output: CaptionOutputID) async -> Bool
+  func flushVideo(output: CaptionOutputID, preservingDisplayedImage: Bool) async -> Bool
   func attachPictureInPicture(_ handle: VideoRendererHandle?) async -> Bool
   func flushAudio()
   func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool

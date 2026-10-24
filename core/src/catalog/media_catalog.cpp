@@ -224,7 +224,7 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
     observation = media_programs_observation;
     observed_offset = media_cache->view.observed_offset;
   } else
-    throw kirino::api::Error{KIRINO_LIMIT};
+    throw kirino::api::Error{ambiguous ? KIRINO_LIMIT : KIRINO_AGAIN};
   bool same_shape =
       same_program && media_shape_count == format->nb_streams && media_service == selected_service;
   for (unsigned i = 0; same_shape && i < format->nb_streams; ++i)

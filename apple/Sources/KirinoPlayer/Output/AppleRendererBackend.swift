@@ -247,11 +247,12 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     #endif
     return seconds.isFinite ? min(1, max(0, seconds)) : 0
   }
-  func flushVideo(output: CaptionOutputID) async -> Bool {
+  func flushVideo(output: CaptionOutputID, preservingDisplayedImage: Bool = false) async -> Bool {
     guard let video = output == .normal ? video : pip else { return true }
     let gate = FlushCompletion()
     return await gate.wait { done in
-      video.flush(removingDisplayedImage: true, completionHandler: { done(true) })
+      video.flush(
+        removingDisplayedImage: !preservingDisplayedImage, completionHandler: { done(true) })
     }
   }
   func flushAudio() { audio.flush() }

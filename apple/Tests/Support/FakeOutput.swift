@@ -60,14 +60,14 @@ import IOSurface
         revision: observationRevision,
         uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds))
   }
-  func flushVideo(output: CaptionOutputID) async -> Bool {
+  func flushVideo(output: CaptionOutputID, preservingDisplayedImage: Bool = false) async -> Bool {
     if output == .pictureInPicture {
       pipDisplayedSample = nil
       return true
     }
     physicalFlushCount += 1
     pendingVideoCount = 0
-    displayedSample = nil
+    if !preservingDisplayedImage { displayedSample = nil }
     isFlushing = true
     let notify = started
     started = nil

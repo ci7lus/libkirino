@@ -348,11 +348,21 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
   if (!packet->native)
     return KIRINO_NO_MEMORY;
   uint64_t skipped = 0;
+  auto refresh = [&] {
+    try {
+      refresh_runs();
+      return true;
+    } catch (const kirino::api::Error &error) {
+      if (error.status != KIRINO_AGAIN)
+        throw;
+      return false;
+    }
+  };
   for (;;) {
     // Stream probing can rewind input with a roster from its later scan.
     // Establish the initial binding after the first actual playback read.
     if (!runs.empty())
-      refresh_runs();
+      refresh();
     auto rc = read_sealed_packet(packet->native);
     if (rc == AVERROR(EAGAIN)) {
       acquire_begin();
@@ -374,8 +384,7 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
       return io.status();
     catalog_position =
         std::max(io.physical_position(packet->native->pos), io.physical_position(avio_tell(avio)));
-    refresh_runs();
-    auto run = packet_run(*packet->native);
+    auto run = refresh() ? packet_run(*packet->native) : nullptr;
     auto *stream = format->streams[packet->native->stream_index];
     if (run) {
       auto *native = packet->native;

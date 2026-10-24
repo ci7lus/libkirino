@@ -859,8 +859,15 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
       let result = try await seeking.value
       inputAssertEqual(result.actual.mediaTime.cmTime, CMTime(value: 5, timescale: 1))
       inputAssertEqual(await session.state, resume ? .playing : .paused)
-      if !resume { try await session.play() }
-      inputAssertEqual(backend.mediaKinds.first, .audio)
+      if resume {
+        inputAssertEqual(backend.mediaKinds.first, .audio)
+      } else {
+        inputAssertEqual(backend.videoPTS, [CMTime(value: 5, timescale: 1)])
+        inputAssertTrue(backend.audioPTS.isEmpty)
+        inputAssertEqual(backend.rate, 0)
+        try await session.play()
+        inputAssertEqual(backend.mediaKinds, [.video, .audio])
+      }
       inputAssertEqual(backend.rate, 1)
       await session.stop()
     }

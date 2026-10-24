@@ -56,6 +56,7 @@ public actor PlaybackSession {
   private var commandIntent = CommandIntent.stopped
   private var livePause: (id: UUID, task: Task<Void, Never>)?
   private var liveReconnect: (id: UUID, task: Task<Void, Error>)?
+  private var presentationFreeze: Task<Void, Never>?
   private var holdingFrozen = false {
     didSet {
       if !holdingFrozen {
@@ -1002,8 +1003,7 @@ public actor PlaybackSession {
       captionPresentation.update(captionScope)
       await output.releaseFrozen()
     } else if presentation.surfaceID.flatMap({ history.displayedVideo(on: $0) })?.generation
-      == token,
-      let video = await output.frozenVideo, case .available = video.presentation
+      == token
     {
       guard token == generation else { return }
       let next = CaptionScope(generation: generation, revision: captionScope.revision &+ 1)
@@ -1308,6 +1308,7 @@ public actor PlaybackSession {
     preparing = nil
     seeking?.completion?.resume(throwing: PlaybackFailure.cancelled)
     seeking = nil
+    decodedSeekStart = nil
     completingSeek?.resume(throwing: PlaybackFailure.cancelled)
     completingSeek = nil
     pumpFinished.signal()
@@ -1325,6 +1326,8 @@ public actor PlaybackSession {
     captionClockRequest = nil
     captionRevision &+= 1
     if presentation == .clear {
+      presentationFreeze?.cancel()
+      presentationFreeze = nil
       holdingFrozen = false
       captionPresentation.update(captionScope)
     }
@@ -1900,9 +1903,10 @@ public actor PlaybackSession {
     let range = seeking?.range ?? catalog.capabilities.knownTimeRange
     let hasVideo = seeking?.hasVideo ?? hasVideoOutput
     let selected = serviceID
-    let (token, joined) = beginOperation(.preparing)
-    decodedSeekStart = nil
-    seeking = Seeking(requested: requested, resume: resume, range: range, hasVideo: hasVideo)
+    let (token, joined) = try await beginPreservingPresentationOperation(
+      .preparing,
+      seek: Seeking(requested: requested, resume: resume, range: range, hasVideo: hasVideo))
+    guard token == generation else { throw PlaybackFailure.cancelled }
     resetStatistics()
     guard token == generation else { throw PlaybackFailure.cancelled }
     await applyRate()
@@ -1910,7 +1914,8 @@ public actor PlaybackSession {
     guard token == generation else { throw PlaybackFailure.cancelled }
     let position = await output.currentTime
     guard token == generation else { throw PlaybackFailure.cancelled }
-    let flushed = await output.flush(at: position, epoch: epoch)
+    let flushed = await output.beginEpoch(
+      at: position, epoch: epoch, preservingFrozen: holdingFrozen)
     guard token == generation else { throw PlaybackFailure.cancelled }
     guard flushed else {
       fail(.failed(code: -1))
@@ -2088,7 +2093,6 @@ public actor PlaybackSession {
     }
     guard state == .playing || state == .buffering else { return }
     setState(.paused)
-    stopMonitor()
     await applyRate()
   }
   public func stop() async {
@@ -2129,43 +2133,46 @@ public actor PlaybackSession {
     await informationExecutor.reset()
   }
 
-  private func pauseLive() async {
-    guard let source, source.isLive else { return }
-    if livePhase == .suspended {
-      await retirement?.value
-      return
-    }
-    if holdingFrozen, captionPresentation.transitionCompleted(generation: generation) {
+  private func beginPreservingPresentationOperation(
+    _ state: PlaybackState, seek: Seeking? = nil
+  ) async throws -> (UInt64, Task<Void, Never>) {
+    guard let source else { throw PlaybackFailure.cancelled }
+    let releasePrevious =
+      holdingFrozen && captionPresentation.transitionCompleted(generation: generation)
+    if releasePrevious {
       holdingFrozen = false
       captionPresentation.update(captionScope)
-      await output.releaseFrozen()
     }
-    let oldScope = PresentationScope(
-      sourceID: catalog?.sourceID ?? source.sourceID,
-      generation: generation, epoch: epoch)
-    let oldCaptionScope = captionScope
-    if !holdingFrozen {
+    if !holdingFrozen, presentationFreeze == nil {
       frozenInformation = informationPublication()
       frozenService = catalog?.serviceID
       frozenProgram = nil
+      let scope = PresentationScope(
+        sourceID: catalog?.sourceID ?? source.sourceID, generation: generation, epoch: epoch)
+      let candidates = history.samples + pending.videoCandidates
+      let captions = captionPresentation
+      let captionScope = captionScope
+      let output = output
+      let maxBytes = limits.maxMediaBytes
+      presentationFreeze = Task { @OutputActor in
+        guard !Task.isCancelled else { return }
+        if releasePrevious { output.releaseFrozen() }
+        _ = await output.freezeDisplayed(
+          scope: scope, candidates: candidates, captions: captions,
+          captionScope: captionScope, maxBytes: maxBytes)
+      }
     }
-    if pipEnabled { await pipBranch.freeze() }
-    let pipHasFrozen = await pipBranch.hasFrozen
-    await output.markPictureInPictureFrozen(pipHasFrozen)
-    let candidates = history.samples + pending.videoCandidates
     captionPresentation.cancelTransition()
-    livePhase = .suspended
-    let (token, joined) = beginOperation(.paused, presentation: .preserveFrozen)
+    let (token, joined) = beginOperation(state, presentation: .preserveFrozen)
+    seeking = seek
     await applyRate()
-    if !holdingFrozen {
-      _ = await output.freezeDisplayed(
-        scope: oldScope, candidates: candidates,
-        captions: captionPresentation, captionScope: oldCaptionScope,
-        maxBytes: limits.maxMediaBytes)
-      guard token == generation else { return }
-      holdingFrozen = await output.frozenVideo != nil
-    }
-    if let video = await output.frozenVideo {
+    await presentationFreeze?.value
+    guard token == generation else { throw PlaybackFailure.cancelled }
+    presentationFreeze = nil
+    let frozen = await output.frozenVideo
+    guard token == generation else { throw PlaybackFailure.cancelled }
+    holdingFrozen = frozen != nil
+    if let video = frozen {
       history.reserveFrozenVideo(bytes: video.bytes)
       switch video.presentation {
       case .available(let frame):
@@ -2179,6 +2186,24 @@ public actor PlaybackSession {
     } else {
       captionPresentation.update(captionScope)
     }
+    return (token, joined)
+  }
+
+  private func pauseLive() async {
+    guard let source, source.isLive else { return }
+    if livePhase == .suspended {
+      await retirement?.value
+      return
+    }
+    if pipEnabled { await pipBranch.freeze() }
+    let pipHasFrozen = await pipBranch.hasFrozen
+    await output.markPictureInPictureFrozen(pipHasFrozen)
+    livePhase = .suspended
+    guard let (token, joined) = try? await beginPreservingPresentationOperation(.paused) else {
+      return
+    }
+    guard token == generation else { return }
+    await applyRate()
     let position = await output.currentTime
     guard token == generation else { return }
     _ = await output.beginEpoch(
@@ -2411,8 +2436,16 @@ public actor PlaybackSession {
     wake.signal()
   }
 
+  private var pausedSeekVideo: Bool {
+    state == .paused && decodedSeekStart != nil && hasVideoOutput
+      && !videoSupply.submittedEnd.isNumeric
+  }
+  private var canPump: Bool {
+    state == .playing || state == .buffering || pausedSeekVideo
+      || state == .paused && source?.isLive == false && holdingFrozen
+  }
   private var shouldMonitor: Bool {
-    (state == .playing || state == .buffering)
+    canPump
       && (audioIntent.requested != .disabled || videoIntent.requested != .disabled)
   }
 
@@ -2557,7 +2590,9 @@ public actor PlaybackSession {
           videoRevision == result.outputRevision
         else { return true }
         if pipEnabled { await pipBranch.reset() }
-        _ = await output.flushVideo(keepingClock: true, revision: result.outputRevision)
+        _ = await output.flushVideo(
+          keepingClock: true, revision: result.outputRevision,
+          preservingFrozen: holdingFrozen && source?.isLive == false)
       }
       guard token == generation, result.requestRevision == videoIntent.revision,
         videoRevision == result.outputRevision
@@ -2774,7 +2809,8 @@ public actor PlaybackSession {
     let token = generation
     let outputEpoch = epoch
     let selectionRevision = audioRevision
-    let flushed = await output.flush(at: pts, epoch: outputEpoch)
+    let flushed = await output.beginEpoch(
+      at: pts, epoch: outputEpoch, preservingFrozen: holdingFrozen)
     guard token == generation, outputEpoch == epoch, selectionRevision == audioRevision,
       canAnchor, let seek = seeking
     else { return }
@@ -2796,7 +2832,7 @@ public actor PlaybackSession {
       await pumpFinished.wait(after: stamp)
     }
     guard token == generation, completingSeek != nil else { return }
-    if state == .playing || state == .buffering { _ = await pump() }
+    _ = await pump()
     guard token == generation, let completion = completingSeek else { return }
     completingSeek = nil
     completion.resume(returning: result)
@@ -2804,7 +2840,7 @@ public actor PlaybackSession {
   }
 
   func pump() async -> Bool {
-    guard state == .playing || state == .buffering else { return false }
+    guard canPump else { return false }
     guard !pumping else {
       pumpRequested = true
       return true
@@ -2822,13 +2858,13 @@ public actor PlaybackSession {
         if !pumpRequested { return true }
       case .progress: break
       }
-    } while (!pending.isEmpty || !replay.isEmpty) && (state == .playing || state == .buffering)
+    } while (!pending.isEmpty || !replay.isEmpty) && canPump
       && !outputRecovering
-    return state == .playing || state == .buffering
+    return canPump
   }
 
   private func pumpStep() async -> PumpStepResult {
-    guard state == .playing || state == .buffering, !outputRecovering else { return .progress }
+    guard canPump, !outputRecovering else { return .stopped }
     guard hasEffectiveOutput else { return .stopped }
     let token = generation
     let outputEpoch = epoch
@@ -2856,9 +2892,10 @@ public actor PlaybackSession {
     }
     publishInformationNotice()
     history.trim(at: currentPosition, protecting: presentation.surfaceID)
+    if state == .paused && !pausedSeekVideo { return .backpressure }
     var backpressured = false
     var audioBackpressured = false
-    let audio = replay.first { $0.kind == .audio } ?? pending.first(.audio)
+    let audio = state == .paused ? nil : replay.first { $0.kind == .audio } ?? pending.first(.audio)
     let video = replay.first { $0.kind == .video } ?? pending.first(.video)
     supply: for media in [audio, video].compactMap({ $0 }) {
       switch await supplyMedia(media, generation: token, outputEpoch: outputEpoch) {
@@ -2873,11 +2910,12 @@ public actor PlaybackSession {
       }
     }
     let position = await output.currentTime
-    guard token == generation, state == .playing || state == .buffering else { return .stopped }
+    guard token == generation, canPump || state == .paused else { return .stopped }
     positionClock = PlaybackTime(position, epoch: epoch)
     publishPosition()
     requestCaptions(at: position)
     guard token == generation else { return .stopped }
+    if state == .paused { return .backpressure }
     if inputEnded, pending.isEmpty, replay.isEmpty,
       !lastEnd.isNumeric || CMTimeCompare(position, lastEnd) >= 0
     {
@@ -2977,7 +3015,7 @@ public actor PlaybackSession {
     async
     -> PumpStepResult
   {
-    guard token == generation, state == .playing || state == .buffering else { return .stopped }
+    guard token == generation, canPump else { return .stopped }
     guard outputEpoch == epoch, !outputRecovering else { return .progress }
     if media.kind == .audio, audioSupply.phase == .temporarilyMissing, anchored {
       let position = await output.currentTime
@@ -2991,6 +3029,7 @@ public actor PlaybackSession {
       }
     }
     if media.kind == .video, holdingFrozen, !captionPresentation.isCoverReady {
+      if state == .paused { return .backpressure }
       droppedVideoFrames += 1
       _ = pending.remove(media)
       wake.signal()
@@ -3030,7 +3069,7 @@ public actor PlaybackSession {
       let selectionRevision = audioRevision
       let flushed = await output.beginEpoch(
         at: first, epoch: epoch, preservingFrozen: holdingFrozen)
-      guard token == generation, state == .playing || state == .buffering else {
+      guard token == generation, canPump else {
         return .stopped
       }
       guard outputEpoch == epoch, selectionRevision == audioRevision, canAnchor else {
@@ -3078,6 +3117,7 @@ public actor PlaybackSession {
       if startup == .waitingForMedia || media.kind == .audio { startup = .running }
       refreshIntent()
       if media.kind == .video {
+        decodedSeekStart = nil
         deliveredVideoFrames += 1
       } else {
         deliveredAudioSamples += CMSampleBufferGetNumSamples(media.sample)
@@ -3201,6 +3241,12 @@ public actor PlaybackSession {
   }
 
   private func fail(_ failure: PlaybackFailure) {
+    if source?.isLive == false, holdingFrozen {
+      holdingFrozen = false
+      captionPresentation.update(captionScope)
+      let token = generation
+      Task { [weak self] in await self?.releaseFailedRecordingPresentation(generation: token) }
+    }
     if source?.isLive == true { livePhase = .failed }
     diagnosticCount += 1
     if failure == .limit { limitCount += 1 }
@@ -3221,6 +3267,11 @@ public actor PlaybackSession {
     completingSeek = nil
     pumpFinished.signal()
   }
+  private func releaseFailedRecordingPresentation(generation token: UInt64) async {
+    guard token == generation, state == .failed else { return }
+    await output.releaseFrozen()
+  }
+
   private func applyRate() async {
     let intent = intent
     let output = output

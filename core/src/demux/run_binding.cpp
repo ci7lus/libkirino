@@ -178,6 +178,8 @@ void KirinoDemux::release_closed_run(uint64_t id) {
 }
 
 void KirinoDemux::invalidate_runs(KirinoDemuxRunEndReason reason) {
+  audio_headers = {};
+  ++audio_header_revision;
   int64_t buffered = 0, late = 0;
   if (avformat_stream_retirement_status(format, -1, &buffered, &late) >= 0)
     late_counter_origin = uint64_t(std::max<int64_t>(late, 0));

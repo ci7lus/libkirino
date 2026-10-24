@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "aac_catalog_fixture.hpp"
 #include "decoder_entry_probe.h"
+#include "demux/demux_internal.hpp"
 #include "kirino/decode.h"
 #include "kirino/demux.h"
 #include "si_fixture.hpp"
@@ -14,6 +16,192 @@ static Catalog catalog(KirinoDemux *demux) {
   CHECK_EQ(kirino_demux_media_catalog(demux, &out), KIRINO_OK);
   CHECK(out);
   return {out, kirino_media_catalog_release};
+}
+
+static void dual_mono_pce_headers() {
+  const auto before = kirino_test_decoder_entries();
+  fixture::MemorySource memory(aac_fixture::transport({aac_fixture::pce()}));
+  auto source = memory.source();
+  KirinoDemuxConfig config{};
+  config.service_id = 100;
+  config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  Demux demux(raw, kirino_demux_destroy);
+  auto result = catalog(raw);
+  const auto &view = *kirino_media_catalog_view(result.get());
+  CHECK_EQ(view.track_count, 1);
+  CHECK_EQ(view.tracks[0].audio.layout, KIRINO_AUDIO_DUAL_MONO);
+  CHECK_EQ(view.tracks[0].audio.declared_layout, KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  CHECK_EQ(view.tracks[0].audio.channels, 2);
+  CHECK_EQ(view.tracks[0].audio.evidence, KIRINO_EVIDENCE_HEADER);
+  const auto after = kirino_test_decoder_entries();
+  CHECK_EQ(after.opens, before.opens);
+  CHECK_EQ(after.sends, before.sends);
+  CHECK_EQ(after.receives, before.receives);
+}
+
+static void aac_header_evidence_boundaries() {
+  using namespace aac_fixture;
+  using kirino::demux::AacHeaderState;
+  for (auto layout : {Layout::dual, Layout::stereo, Layout::surround, Layout::duplicate}) {
+    AacHeaderState state;
+    state.observe(pce(layout));
+    CHECK_EQ(state.presentation.layout, layout == Layout::dual       ? KIRINO_AUDIO_DUAL_MONO
+                                        : layout == Layout::stereo   ? KIRINO_AUDIO_STEREO
+                                        : layout == Layout::surround ? KIRINO_AUDIO_SURROUND_5_1
+                                                                     : KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  }
+  for (bool crc : {false, true}) {
+    AacHeaderState state;
+    state.observe(pce(Layout::dual, true, crc));
+    CHECK_EQ(state.presentation.layout, KIRINO_AUDIO_DUAL_MONO);
+  }
+  AacHeaderState state;
+  state.observe(adts({0xe0}));
+  CHECK_EQ(state.presentation.layout, KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  state.observe(pce());
+  CHECK_EQ(state.presentation.mask, 0);
+  state.observe(adts({0xe0}));
+  CHECK_EQ(state.presentation.layout, KIRINO_AUDIO_DUAL_MONO);
+  state.observe(pce(Layout::duplicate));
+  CHECK_EQ(state.presentation.layout, KIRINO_AUDIO_DUAL_MONO);
+  state.observe(adts({0xe0}, 2));
+  CHECK_EQ(state.presentation.layout, KIRINO_AUDIO_STEREO);
+  state.observe(adts({0xe0}));
+  CHECK_EQ(state.presentation.layout, KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  state.observe(pce());
+  state.observe(adts({0xe0}, 0, 3));
+  CHECK_EQ(state.presentation.layout, KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  CHECK_EQ(state.presentation.sample_rate, 48000);
+  state.observe(pce());
+  auto changed_profile = adts({0xe0});
+  changed_profile[2] &= 0x3f;
+  state.observe(changed_profile);
+  CHECK_EQ(state.presentation.layout, KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  auto behind_audio = pce();
+  behind_audio.erase(behind_audio.begin(), behind_audio.begin() + 7);
+  behind_audio.insert(behind_audio.begin(), 0);
+  state.observe(adts(behind_audio));
+  CHECK_EQ(state.presentation.layout, KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  auto truncated = pce();
+  truncated.pop_back();
+  state.observe(truncated);
+  CHECK_EQ(state.presentation.layout, KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  state.observe(adts({0xa0}));
+  CHECK_EQ(state.presentation.layout, KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  auto mismatch = pce();
+  mismatch[2] = 0x4c;
+  state.observe(mismatch);
+  CHECK_EQ(state.presentation.layout, KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  auto concatenated = adts({0xe0}, 2);
+  auto dual = pce();
+  concatenated.insert(concatenated.end(), dual.begin(), dual.end());
+  state.observe(concatenated);
+  CHECK_EQ(state.presentation.layout, KIRINO_AUDIO_DUAL_MONO);
+}
+
+static void audio_metadata_revisions_without_track_changes() {
+  using namespace aac_fixture;
+  const auto before = kirino_test_decoder_entries();
+  fixture::MemorySource memory(
+      transport({adts({0xe0}), pce(), adts({0xe0}), adts({0xe0}, 2), adts({0xe0})}));
+  auto source = memory.source();
+  KirinoDemuxConfig config{};
+  config.service_id = 100;
+  config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
+  Demux demux(new KirinoDemux(source, &config), kirino_demux_destroy);
+  demux->header_initial_packets = 1;
+  CHECK_EQ(demux->initialize(), KIRINO_OK);
+  auto unknown = catalog(demux.get());
+  const auto &original = *kirino_media_catalog_view(unknown.get());
+  CHECK_EQ(original.tracks[0].audio.layout, KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  CHECK_EQ(demux->inspect_header_packet(), KIRINO_OK);
+  auto dual = catalog(demux.get());
+  const auto &v = *kirino_media_catalog_view(dual.get());
+  CHECK_EQ(v.tracks[0].id.value, original.tracks[0].id.value);
+  CHECK_EQ(v.tracks[0].id.source.value, original.tracks[0].id.source.value);
+  CHECK_EQ(v.tracks[0].audio.layout, KIRINO_AUDIO_DUAL_MONO);
+  CHECK_GT(v.revision, original.revision);
+  CHECK_EQ(original.tracks[0].audio.layout, KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  CHECK_EQ(demux->inspect_header_packet(), KIRINO_OK);
+  auto retained = catalog(demux.get());
+  CHECK_EQ(retained.get(), dual.get());
+  CHECK_EQ(demux->inspect_header_packet(), KIRINO_OK);
+  auto stereo = catalog(demux.get());
+  CHECK_EQ(kirino_media_catalog_view(stereo.get())->tracks[0].id.value, v.tracks[0].id.value);
+  CHECK_EQ(kirino_media_catalog_view(stereo.get())->tracks[0].audio.layout, KIRINO_AUDIO_STEREO);
+  CHECK_GT(kirino_media_catalog_view(stereo.get())->revision, v.revision);
+  CHECK_EQ(v.tracks[0].audio.layout, KIRINO_AUDIO_DUAL_MONO);
+  CHECK_EQ(demux->inspect_header_packet(), KIRINO_OK);
+  auto reset = catalog(demux.get());
+  CHECK_EQ(kirino_media_catalog_view(reset.get())->tracks[0].audio.layout,
+           KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  auto frame = pce();
+  AVPacket packet{};
+  packet.data = frame.data();
+  packet.size = int(frame.size());
+  const auto *parameters = demux->format->streams[0]->codecpar;
+  const auto native_channels = parameters->ch_layout.nb_channels;
+  const auto native_rate = parameters->sample_rate;
+  demux->observe_audio_header(v.tracks[0].id, packet);
+  CHECK_EQ(parameters->ch_layout.nb_channels, native_channels);
+  CHECK_EQ(parameters->sample_rate, native_rate);
+  auto semantic = catalog(demux.get());
+  CHECK_EQ(kirino_media_catalog_view(semantic.get())->tracks[0].audio.layout,
+           KIRINO_AUDIO_DUAL_MONO);
+  CHECK_GT(kirino_media_catalog_view(semantic.get())->revision,
+           kirino_media_catalog_view(reset.get())->revision);
+  CHECK_EQ(kirino_media_catalog_view(reset.get())->tracks[0].audio.layout,
+           KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  const auto after = kirino_test_decoder_entries();
+  CHECK_EQ(after.opens, before.opens);
+  CHECK_EQ(after.sends, before.sends);
+  CHECK_EQ(after.receives, before.receives);
+}
+
+static void audio_headers_do_not_follow_reused_pid() {
+  using namespace aac_fixture;
+  fixture::MemorySource memory(transport({pce(), adts({0xe0}), adts({0xe0})}, true));
+  auto source = memory.source();
+  KirinoDemuxConfig config{};
+  config.service_id = 100;
+  config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
+  Demux demux(new KirinoDemux(source, &config), kirino_demux_destroy);
+  demux->header_initial_packets = 1;
+  CHECK_EQ(demux->initialize(), KIRINO_OK);
+  auto first = catalog(demux.get());
+  const auto &old = kirino_media_catalog_view(first.get())->tracks[0];
+  CHECK_EQ(old.audio.layout, KIRINO_AUDIO_DUAL_MONO);
+  CHECK_EQ(demux->inspect_header_packet(), KIRINO_OK);
+  CHECK_EQ(demux->inspect_header_packet(), KIRINO_OK);
+  auto second = catalog(demux.get());
+  const auto &current = kirino_media_catalog_view(second.get())->tracks[0];
+  CHECK_EQ(old.ts.pid, current.ts.pid);
+  CHECK(old.id.value != current.id.value);
+  CHECK_EQ(current.audio.layout, KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  CHECK_EQ(old.audio.layout, KIRINO_AUDIO_DUAL_MONO);
+}
+
+static void audio_headers_reset_at_epoch_boundary() {
+  using namespace aac_fixture;
+  fixture::MemorySource memory(transport({pce(), adts({0xe0})}));
+  auto source = memory.source();
+  KirinoDemuxConfig config{};
+  config.service_id = 100;
+  config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
+  Demux demux(new KirinoDemux(source, &config), kirino_demux_destroy);
+  demux->header_initial_packets = 1;
+  CHECK_EQ(demux->initialize(), KIRINO_OK);
+  auto first = catalog(demux.get());
+  CHECK_EQ(kirino_media_catalog_view(first.get())->tracks[0].audio.layout, KIRINO_AUDIO_DUAL_MONO);
+  ++demux->epoch;
+  demux->invalidate_runs(KIRINO_RUN_END_SEEK_INVALIDATION);
+  CHECK_EQ(demux->inspect_header_packet(), KIRINO_OK);
+  auto current = catalog(demux.get());
+  CHECK_EQ(kirino_media_catalog_view(current.get())->tracks[0].audio.layout,
+           KIRINO_AUDIO_LAYOUT_UNKNOWN);
+  CHECK_EQ(kirino_media_catalog_view(first.get())->tracks[0].audio.layout, KIRINO_AUDIO_DUAL_MONO);
 }
 
 static void opaque_owned_catalog() {
@@ -364,6 +552,11 @@ static void si_consumer_quotas_do_not_starve_playback_catalog() {
 
 int main() {
   try {
+    dual_mono_pce_headers();
+    aac_header_evidence_boundaries();
+    audio_metadata_revisions_without_track_changes();
+    audio_headers_do_not_follow_reused_pid();
+    audio_headers_reset_at_epoch_boundary();
     decoder_trace_positive_control();
     si_consumer_quotas_do_not_starve_playback_catalog();
     opaque_owned_catalog();

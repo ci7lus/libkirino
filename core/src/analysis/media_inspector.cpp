@@ -12,7 +12,7 @@ struct Inspector {
   KirinoAnalysisRunState observed{};
   std::array<KirinoDemux::StreamShape, 256> shapes{};
   size_t shape_count = 0;
-  uint64_t si_revision = 0;
+  uint64_t si_revision = 0, audio_header_revision = 0;
   bool prepared = false;
 
   KirinoStatus step(KirinoInput *input, KirinoAnalysis *analysis,
@@ -49,7 +49,9 @@ struct Inspector {
 
   void refresh() {
     auto &d = *demux;
-    bool changed = shape_count != d.format->nb_streams;
+    bool changed =
+        shape_count != d.format->nb_streams || audio_header_revision != d.audio_header_revision;
+    audio_header_revision = d.audio_header_revision;
     if (d.format->nb_streams > shapes.size())
       throw Limit{};
     for (unsigned i = 0; i < d.format->nb_streams; ++i) {

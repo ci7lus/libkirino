@@ -37,25 +37,6 @@ struct Parser {
     avcodec_free_context(&context);
   }
 };
-
-void aac_header(AVCodecParameters &p, const AVPacket &packet) {
-  auto header = kirino::demux::inspect_adts({packet.data, size_t(packet.size)});
-  if (!header)
-    return;
-  p.sample_rate = int(header->sample_rate);
-  auto config = header->channel_config;
-  const uint64_t masks[] = {0,
-                            AV_CH_LAYOUT_MONO,
-                            AV_CH_LAYOUT_STEREO,
-                            AV_CH_LAYOUT_SURROUND,
-                            AV_CH_LAYOUT_4POINT0,
-                            AV_CH_LAYOUT_5POINT0_BACK,
-                            AV_CH_LAYOUT_5POINT1_BACK};
-  if (config && config < std::size(masks)) {
-    av_channel_layout_uninit(&p.ch_layout);
-    av_channel_layout_from_mask(&p.ch_layout, masks[config]);
-  }
-}
 } // namespace
 
 namespace kirino::demux {
@@ -93,6 +74,7 @@ KirinoStatus KirinoDemux::read_header_packet() {
   }
   if (rc < 0)
     return error(rc);
+  catalog_position = io.physical_position(packet->pos);
   const auto mapped = map_packet_time(*packet);
   if (mapped != KIRINO_OK)
     return mapped;
@@ -101,8 +83,7 @@ KirinoStatus KirinoDemux::read_header_packet() {
   auto &p = *stream->codecpar;
   if (h.observed.insert(packet->stream_index).second)
     clear_metadata(p);
-  if (p.codec_id == AV_CODEC_ID_AAC)
-    aac_header(p, *packet);
+  observe_header_audio(*packet);
   if ((p.codec_id == AV_CODEC_ID_H264 || p.codec_id == AV_CODEC_ID_MPEG2VIDEO) &&
       packet->size <= 1024 * 1024) {
     auto found = h.parsers.find(packet->stream_index);

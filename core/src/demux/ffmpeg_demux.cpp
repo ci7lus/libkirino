@@ -427,6 +427,8 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
         }
         decode_times[stream->id] = now;
       }
+      if (run->view.track.codec == KIRINO_CODEC_AAC && !run->retired)
+        observe_audio_header(run->view.identity, *native);
       observe_timing(*native);
       packet->view = {
           selected_service,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "aac_presentation.hpp"
 #include "catalog/catalog_internal.hpp"
 #include "io/source_internal.hpp"
 #include "kirino/demux.h"
@@ -99,6 +100,10 @@ struct KirinoDemux {
   std::array<StreamShape, 256> media_shapes;
   size_t media_shape_count = 0;
   uint64_t media_si_revision = 0, media_acquisition = 0, media_revision = 0;
+  std::array<kirino::demux::AacTrackHeader, 256> audio_headers{};
+  uint64_t audio_header_revision = 0, media_audio_header_revision = 0;
+  const kirino::demux::AacPresentation *observe_audio_header(KirinoTrackID, const AVPacket &);
+  void observe_header_audio(const AVPacket &);
   uint16_t media_service = 0;
   int media_pmt_pid = -1, media_pmt_version = -1;
   size_t media_program_count = 0;

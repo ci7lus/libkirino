@@ -167,6 +167,7 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
   bool unchanged = media_cache && media_si_revision == programs->media_content_revision &&
                    media_acquisition == programs->summary.observation.acquisition_epoch &&
                    same_program && media_service == selected_service &&
+                   media_audio_header_revision == audio_header_revision &&
                    media_shape_count == format->nb_streams &&
                    (catalog_position < 0 || uint64_t(catalog_position) < media_next_boundary);
   for (unsigned i = 0; unchanged && i < format->nb_streams; ++i)
@@ -225,11 +226,13 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
     observed_offset = media_cache->view.observed_offset;
   } else
     throw kirino::api::Error{ambiguous ? KIRINO_LIMIT : KIRINO_AGAIN};
-  bool same_shape =
-      same_program && media_shape_count == format->nb_streams && media_service == selected_service;
+  bool same_shape = same_program && media_shape_count == format->nb_streams &&
+                    media_service == selected_service &&
+                    media_audio_header_revision == audio_header_revision;
   for (unsigned i = 0; same_shape && i < format->nb_streams; ++i)
     same_shape = media_shapes[i] == kirino::catalog::stream_shape(*format->streams[i]);
   auto record = [&] {
+    media_audio_header_revision = audio_header_revision;
     media_si_revision = programs->media_content_revision;
     media_acquisition = programs->summary.observation.acquisition_epoch;
     media_service = selected_service;
@@ -246,6 +249,18 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
     record();
     kirino_media_catalog_retain(media_cache.get());
     return media_cache.get();
+  }
+  for (auto &header : audio_headers) {
+    if (!header.id.value)
+      continue;
+    bool retained = false;
+    for (const auto &service : content->services)
+      for (size_t n = 0; n < service.component_count; ++n) {
+        const auto id = service.components[n].id;
+        retained |= header.id.value == id.value && header.id.source.value == id.source.value;
+      }
+    if (!retained || header.epoch != epoch)
+      header = {};
   }
   auto out = std::make_unique<KirinoMediaCatalog>();
   for (const auto &service : content->services) {
@@ -310,6 +325,18 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
                                 config.inspection == KIRINO_INSPECTION_HEADERS_ONLY
                                     ? KIRINO_EVIDENCE_HEADER
                                     : KIRINO_EVIDENCE_BACKEND);
+      if (matching && t.codec == KIRINO_CODEC_AAC)
+        for (const auto &header : audio_headers)
+          if (header.id.source.value == t.id.source.value && header.id.value == t.id.value &&
+              header.epoch == epoch) {
+            const auto &p = header.state.presentation;
+            t.audio.layout = p.layout;
+            t.audio.channels = p.channels;
+            t.audio.sample_rate = p.sample_rate;
+            t.audio.channel_mask = p.mask;
+            t.audio.evidence = KIRINO_EVIDENCE_HEADER;
+            break;
+          }
       if (t.codec == KIRINO_CODEC_UNKNOWN) {
         t.demux = t.decode = t.output =
             t.selection = {KIRINO_CAPABILITY_UNSUPPORTED, KIRINO_CAPABILITY_REASON_UNKNOWN_CODEC};
@@ -348,6 +375,84 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
   record();
   kirino_media_catalog_retain(media_cache.get());
   return media_cache.get();
+}
+
+const kirino::demux::AacPresentation *KirinoDemux::observe_audio_header(KirinoTrackID id,
+                                                                        const AVPacket &packet) {
+  if (packet.size <= 0 || (packet.flags & AV_PKT_FLAG_CORRUPT))
+    return nullptr;
+  auto found = std::find_if(audio_headers.begin(), audio_headers.end(), [&](const auto &entry) {
+    return entry.id.value == id.value && entry.id.source.value == id.source.value &&
+           entry.epoch == epoch;
+  });
+  if (found == audio_headers.end()) {
+    found = std::find_if(audio_headers.begin(), audio_headers.end(), [&](const auto &entry) {
+      return !entry.id.value || entry.epoch != epoch;
+    });
+    if (found == audio_headers.end())
+      throw kirino::api::Error{KIRINO_LIMIT};
+    *found = {id, epoch, {}};
+  }
+  const auto previous = found->state.presentation;
+  found->state.observe({packet.data, size_t(packet.size)});
+  if (previous != found->state.presentation)
+    ++audio_header_revision;
+  if (!found->state.presentation.sample_rate) {
+    *found = {};
+    return nullptr;
+  }
+  return &found->state.presentation;
+}
+
+void KirinoDemux::observe_header_audio(const AVPacket &packet) {
+  auto *stream = format->streams[packet.stream_index];
+  if (stream->codecpar->codec_id != AV_CODEC_ID_AAC)
+    return;
+  const auto saved_service = selected_service;
+
+  struct Restore {
+    KirinoDemux &demux;
+    uint16_t service;
+
+    ~Restore() { demux.selected_service = service; }
+  } restore{*this, saved_service};
+
+  catalog_position = io.physical_position(packet.pos);
+  if (catalog_position < 0)
+    return;
+  for (unsigned i = 0; i < format->nb_programs; ++i) {
+    const auto *program = format->programs[i];
+    if (config.service_id && config.service_id != program->program_num)
+      continue;
+    if (std::find(program->stream_index, program->stream_index + program->nb_stream_indexes,
+                  unsigned(packet.stream_index)) ==
+        program->stream_index + program->nb_stream_indexes)
+      continue;
+    selected_service = uint16_t(program->program_num);
+    try {
+      std::unique_ptr<KirinoMediaCatalog, decltype(&kirino_media_catalog_release)> current(
+          media_catalog(), kirino_media_catalog_release);
+      if (current->view.observed_offset > uint64_t(catalog_position))
+        continue;
+      for (const auto &track : current->tracks)
+        if (track.ts.service_id == selected_service && track.ts.pid == stream->id &&
+            track.codec == KIRINO_CODEC_AAC) {
+          if (const auto *header = observe_audio_header(track.id, packet)) {
+            auto &parameters = *stream->codecpar;
+            parameters.sample_rate = int(header->sample_rate);
+            av_channel_layout_uninit(&parameters.ch_layout);
+            if (header->mask)
+              av_channel_layout_from_mask(&parameters.ch_layout, header->mask);
+            else
+              parameters.ch_layout.nb_channels = int(header->channels);
+          }
+          break;
+        }
+    } catch (const kirino::api::Error &error) {
+      if (error.status != KIRINO_AGAIN)
+        throw;
+    }
+  }
 }
 
 extern "C" KirinoStatus kirino_demux_media_catalog(KirinoDemux *demux, KirinoMediaCatalog **out) {

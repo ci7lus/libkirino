@@ -32,6 +32,7 @@ public struct PlaybackPositionSnapshot: Sendable, Equatable {
   public let bytePosition: PlaybackBytePosition?
   public let recordingStart: RecordingStartInformation
   public let seekCapabilities: PlaybackSeekCapabilities
+  public internal(set) var knownTimeRange: SeekTimeRange? = nil
 }
 public enum PlaybackPositionSubscriptionError: Error, Sendable { case subscriberLimit }
 

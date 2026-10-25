@@ -49,6 +49,9 @@ extension PlaybackSession {
   public func observeInformation(_ interests: Set<InformationInterest>) async throws
     -> InformationObservation
   {
+    if interests.contains(.progress), !informationObservations.interests.contains(.progress) {
+      positionPublication = PositionPublication()
+    }
     let scope = observationSignature().scope
     let id = try informationObservations.register(interests: interests, scope: scope)
     if informationInvalidationConsumer == nil {
@@ -93,11 +96,13 @@ extension PlaybackSession {
       informationLastSignature = nil
     }
   }
-  func informationProgressChanged(_ position: PlaybackPositionSnapshot) {
+  func informationProgressChanged(_ position: PlaybackPositionSnapshot, immediate: Bool = false) {
     guard informationObservations.count > 0 else { return }
-    if informationObservations.interests.contains(.progress) {
+    if informationObservations.interests.contains(.progress),
+      let value = positionPublication.consider(position, now: .now, immediate: immediate)
+    {
       informationObservations.commit(
-        scope: observationSignature().scope, values: [.progress(position)])
+        scope: observationSignature().scope, values: [.progress(value)])
     }
     informationChanged()
   }
@@ -128,7 +133,12 @@ extension PlaybackSession {
           .acquisitionDetails(
             SemanticInformation.acquisition(inputs.publication?.summary ?? .init())))
       }
-      if wanted.contains(.progress) { values.append(.progress(observationPosition)) }
+      if wanted.contains(.progress) {
+        let value =
+          positionPublication.consider(observationPosition, now: .now)
+          ?? positionPublication.current!
+        values.append(.progress(value))
+      }
       if wanted.contains(.services) {
         values.append(.services(await observationExecutor.serviceContent(inputs.publication)))
       }

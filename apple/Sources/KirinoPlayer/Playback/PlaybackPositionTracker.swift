@@ -90,6 +90,7 @@ struct PlaybackPositionTracker {
       seekCapabilities: .init(
         elapsed: available(false), byteFraction: available(true),
         approximateElapsed: approximateElapsed))
+    value.knownTimeRange = caps?.knownTimeRange
     if value != current {
       value.revision &+= 1
       current = value

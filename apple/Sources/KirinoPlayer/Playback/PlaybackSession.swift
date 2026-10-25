@@ -47,7 +47,7 @@ public actor PlaybackSession {
   private var positionClock = PlaybackTime.invalid
   private func publishPosition(
     _ publication: NativeInformationPublication? = nil, sampleOverride: MediaSourceStamp? = nil,
-    notify: Bool = true
+    notify: Bool = true, immediate: Bool = false
   ) {
     let p = publication ?? receivedInformation
     let kind: PlaybackTrack.Kind? =
@@ -65,7 +65,7 @@ public actor PlaybackSession {
       approximateElapsed: ApproximateSeekPlanner.availability(recordingSeekContext()))
     if notify, value.revision != before {
       positionNotifications.publish(value)
-      informationProgressChanged(value)
+      informationProgressChanged(value, immediate: immediate)
     }
   }
   public func position() async -> PlaybackPositionSnapshot {
@@ -107,6 +107,7 @@ public actor PlaybackSession {
     }
   }
   private let informationExecutor = InformationExecutor()
+  var positionPublication = PositionPublication()
   var informationObservations = InformationObservationState()
   var informationReconciliation: Task<Void, Never>?
   var informationInvalidationConsumer: Task<Void, Never>?
@@ -2994,7 +2995,7 @@ public actor PlaybackSession {
     anchored = true
     positionClock = PlaybackTime(pts, epoch: epoch)
     setState(seek.resume ? .playing : .paused)
-    publishPosition(informationPublication(), sampleOverride: decodedSeekStart)
+    publishPosition(informationPublication(), sampleOverride: decodedSeekStart, immediate: true)
     let result = SeekResult(requested: seek.requested, actual: positionTracker.current)
     while pumping, token == generation, completingSeek != nil {
       let stamp = pumpFinished.stamp

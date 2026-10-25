@@ -140,6 +140,20 @@ final class InformationObservationSessionTests: XCTestCase, @unchecked Sendable 
     for value in held { await value.cancel() }
     await session.stop()
   }
+  func testInvalidationsCanBeReattachedAfterCancellation() async throws {
+    let hub = InformationInvalidations()
+    let stream = hub.changes
+    let waiting = Task {
+      var iterator = stream.makeAsyncIterator()
+      return await iterator.next()
+    }
+    waiting.cancel()
+    _ = await waiting.value
+    var next = hub.changes.makeAsyncIterator()
+    hub.signal()
+    let update = await next.next()
+    XCTAssertNotNil(update)
+  }
   func testLimitRecoveryWithoutPumpRetry() async throws {
     var config = KirinoAnalysisConfig()
     config.mode = KIRINO_ANALYSIS_CONTINUOUS

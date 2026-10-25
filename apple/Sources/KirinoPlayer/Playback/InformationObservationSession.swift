@@ -5,18 +5,25 @@ import KirinoAppleBridge
 final class InformationInvalidations: @unchecked Sendable {
   private let lock = NSLock()
   private var serial: UInt64 = 0
-  let changes: AsyncStream<Void>
-  private let continuation: AsyncStream<Void>.Continuation
-  init() {
+  private var continuation: AsyncStream<Void>.Continuation?
+  var changes: AsyncStream<Void> {
     let pair = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
-    changes = pair.stream
-    continuation = pair.continuation
+    let previous = lock.withLock {
+      let old = continuation
+      continuation = pair.continuation
+      return old
+    }
+    previous?.finish()
+    return pair.stream
   }
-  deinit { continuation.finish() }
+  deinit { continuation?.finish() }
   var revision: UInt64 { lock.withLock { serial } }
   func signal() {
-    lock.withLock { serial &+= 1 }
-    continuation.yield(())
+    let target = lock.withLock {
+      serial &+= 1
+      return continuation
+    }
+    target?.yield(())
   }
 }
 

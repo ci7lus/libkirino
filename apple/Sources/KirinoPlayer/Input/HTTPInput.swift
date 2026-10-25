@@ -58,6 +58,10 @@ final class HTTPInput: InputDriver, @unchecked Sendable {
   deinit { connection.cancel() }
 }
 
+private struct HTTPTransferInterruption: Error {
+  let acceptedBytes: UInt64
+}
+
 private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   private let buffer: InputBuffer
   private let validateResponse: @Sendable (HTTPURLResponse) throws -> UInt64?
@@ -69,6 +73,7 @@ private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked S
   private var session: URLSession!
   private var task: URLSessionDataTask!
   private var expectedBytes: UInt64?
+  private var responseValidated = false
   private var received: UInt64 = 0
   private var failure: InputFailure?
 
@@ -120,6 +125,7 @@ private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked S
       guard !lock.withLock({ cancelled }) else { throw InputFailure.cancelled }
       guard let response = response as? HTTPURLResponse else { throw InputFailure.ioError }
       expectedBytes = try validateResponse(response)
+      responseValidated = true
       completionHandler(.allow)
     } catch {
       failure = error as? InputFailure ?? .ioError
@@ -154,7 +160,15 @@ private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked S
       outcome = .failure(InputFailure.cancelled)
     } else if let failure {
       outcome = .failure(failure)
-    } else if error != nil || expectedBytes.map({ received != $0 }) == true {
+    } else if let expectedBytes, received == expectedBytes {
+      outcome = .success(())
+    } else if responseValidated
+      && (error == nil && expectedBytes != nil
+        || (error as? URLError).map({ [.networkConnectionLost, .timedOut].contains($0.code) })
+          == true)
+    {
+      outcome = .failure(HTTPTransferInterruption(acceptedBytes: received))
+    } else if error != nil {
       outcome = .failure(InputFailure.ioError)
     } else {
       outcome = .success(())
@@ -412,42 +426,59 @@ private final class HTTPConnection: @unchecked Sendable {
   }
 
   private func pump(buffer: InputBuffer, revision token: UInt64, offset: UInt64) async {
+    var attemptOffset = offset
+    var lastRecoveryPosition: UInt64?
     do {
-      let headers: [String: String]
-      do { headers = try validatedHTTPHeaders(try await request.headers()) } catch let error
-        as InputFailure
-      { throw error } catch { throw InputFailure.ioError }
-      guard current(token), !Task.isCancelled else { return }
-      var urlRequest = URLRequest(url: request.url, timeoutInterval: requestTimeout)
-      applyingHTTPHeaders(headers, to: &urlRequest)
-      urlRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-      if request.kind == .recording {
-        let end = rangeEnd.map(String.init) ?? ""
-        urlRequest.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range")
-        if let validator = lock.withLock({ validator }) {
-          urlRequest.setValue(validator.value, forHTTPHeaderField: "If-Range")
+      while current(token), !Task.isCancelled {
+        let headers: [String: String]
+        do { headers = try validatedHTTPHeaders(try await request.headers()) } catch let error
+          as InputFailure
+        { throw error } catch { throw InputFailure.ioError }
+        guard current(token), !Task.isCancelled else { return }
+        var urlRequest = URLRequest(url: request.url, timeoutInterval: requestTimeout)
+        applyingHTTPHeaders(headers, to: &urlRequest)
+        urlRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if request.kind == .recording {
+          let end = rangeEnd.map(String.init) ?? ""
+          urlRequest.setValue("bytes=\(attemptOffset)-\(end)", forHTTPHeaderField: "Range")
+          if let validator = lock.withLock({ validator }) {
+            urlRequest.setValue(validator.value, forHTTPHeaderField: "If-Range")
+          }
         }
+        let transfer = HTTPTransfer(
+          configuration: configuration, request: urlRequest, buffer: buffer,
+          validateResponse: { [self, attemptOffset] response in
+            let plan = try validate(response, offset: attemptOffset, end: rangeEnd)
+            guard current(token) else { throw InputFailure.cancelled }
+            publishOpen(plan, response: response, token: token)
+            return plan.bodyBytes
+          }, didReceiveBytes: { [self] count in lock.withLock { fetched += count } })
+        let accepted = lock.withLock { () -> Bool in
+          guard token == revision, !Task.isCancelled else { return false }
+          self.transfer = transfer
+          return true
+        }
+        defer {
+          lock.withLock { if self.transfer === transfer { self.transfer = nil } }
+        }
+        if !accepted { transfer.cancel() }
+        do { try await transfer.run() } catch let interruption as HTTPTransferInterruption {
+          guard current(token), !Task.isCancelled else { return }
+          let known = capabilities
+          let position = buffer.position
+          guard request.kind == .recording, rangeEnd == nil, known.seekable,
+            let length = known.length, attemptOffset < length,
+            interruption.acceptedBytes < length - attemptOffset,
+            lastRecoveryPosition.map({ position > $0 }) ?? true
+          else { throw InputFailure.ioError }
+          attemptOffset += interruption.acceptedBytes
+          lastRecoveryPosition = position
+          continue
+        }
+        guard current(token), !Task.isCancelled else { return }
+        buffer.finish(request.kind == .live ? .ioError : nil)
+        return
       }
-      let transfer = HTTPTransfer(
-        configuration: configuration, request: urlRequest, buffer: buffer,
-        validateResponse: { [self] response in
-          let plan = try validate(response, offset: offset, end: rangeEnd)
-          guard current(token) else { throw InputFailure.cancelled }
-          publishOpen(plan, response: response, token: token)
-          return plan.bodyBytes
-        }, didReceiveBytes: { [self] count in lock.withLock { fetched += count } })
-      let accepted = lock.withLock { () -> Bool in
-        guard token == revision else { return false }
-        self.transfer = transfer
-        return true
-      }
-      defer {
-        lock.withLock { if self.transfer === transfer { self.transfer = nil } }
-      }
-      if !accepted { transfer.cancel() }
-      try await transfer.run()
-      guard current(token) else { return }
-      buffer.finish(request.kind == .live ? .ioError : nil)
     } catch {
       if current(token) { fail(error as? InputFailure ?? .ioError, buffer: buffer, token: token) }
     }

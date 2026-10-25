@@ -7,6 +7,55 @@ import XCTest
 @testable import KirinoPlayer
 
 final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
+  func testDiscontinuousElapsedSeekIsRejectedBeforeFlushAndByteSeekRemainsAvailable() async throws {
+    let first = FakeMediaWorker(kinds: [.video])
+    let workers = RecordingPresentationWorkers([
+      first,
+      FakeMediaWorker(
+        kinds: [.video], firstMedia: try FrozenPresentationTests.frame(value: 180, pts: 10)),
+    ])
+    let (output, backend) = await Self.output()
+    let session = PlaybackSession(output: output, workerFactory: { workers.next() })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    var summary = KirinoAcquisitionSummary()
+    summary.observation = .init(source: .init(value: catalog.sourceID.value), acquisition_epoch: 1)
+    var nativeTime = KirinoRecordingTimeInfo()
+    nativeTime.source.value = catalog.sourceID.value
+    nativeTime.media_timeline_discontinuous = true
+    nativeTime.origin_observed = true
+    nativeTime.observed_start = .init(value: 0, timescale: 1, epoch: 0, valid: true)
+    let time = RecordingTimeInformation(nativeTime)
+    let caps = catalog.capabilities
+    let capabilities = InputCapabilitySnapshot(
+      sourceID: caps.sourceID, revision: caps.revision + 1,
+      finite: caps.finite, reopenable: caps.reopenable, byteLength: caps.byteLength,
+      byteSeek: caps.byteSeek, timeSeek: caps.timeSeek, knownTimeRange: caps.knownTimeRange,
+      identityEvidence: caps.identityEvidence, evidence: caps.evidence, recordingTime: time)
+    first.information?.publish(
+      NativeInformationPublication(
+        generation: await session.generation,
+        summary: summary, format: InputFormatInformation(.init()), time: time,
+        si: nil, clock: nil, capabilities: capabilities))
+    let before = await session.position()
+    let flushes = await backend.physicalFlushCount
+    do {
+      _ = try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1))
+      XCTFail("discontinuous elapsed seek succeeded")
+    } catch { inputAssertEqual(error as? PlaybackFailure, .unsupported) }
+    let after = await session.position()
+    XCTAssertEqual(after.epoch, before.epoch)
+    XCTAssertEqual(after.state, before.state)
+    inputAssertEqual(await backend.physicalFlushCount, flushes)
+    XCTAssertEqual(workers.count, 1)
+    if after.state == .ready {
+      let result = try await session.seek(toByteFraction: 0.5)
+      XCTAssertEqual(result.actual.state, .paused)
+      XCTAssertEqual(result.requestedOffset, 50000)
+      XCTAssertEqual(result.actual.seekCapabilities.byteFraction, .available)
+    }
+    await session.stop()
+  }
+
   func testPlayingSeekKeepsDisplayedPictureUntilReplacementDisplays() async throws {
     try await checkSeek(paused: false)
   }

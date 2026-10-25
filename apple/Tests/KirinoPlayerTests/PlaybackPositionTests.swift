@@ -19,6 +19,82 @@ final class PlaybackPositionTests: XCTestCase, @unchecked Sendable {
   private let scope = PositionScope(
     source: .init(value: 1), generation: 2, epoch: 3, nativeEpoch: 3, trackRevision: 1, kind: .video
   )
+  private func capabilities(
+    discontinuous: Bool = false, knownDuration: Bool = false,
+    originObserved: Bool = true
+  ) -> InputCapabilitySnapshot {
+    var time = KirinoRecordingTimeInfo()
+    time.source.value = 1
+    time.reason = knownDuration ? KIRINO_TIME_NO_REASON : KIRINO_TIME_DISCONTINUITY
+    time.media_timeline_discontinuous = discontinuous
+    time.origin_observed = originObserved
+    time.observed_start = .init(value: 5, timescale: 1, epoch: 0, valid: true)
+    if knownDuration { time.duration = .init(value: 20, timescale: 1, epoch: 0, valid: true) }
+    return InputCapabilitySnapshot(
+      sourceID: .init(value: 1), revision: 1, finite: true,
+      reopenable: true, byteLength: 1000, byteSeek: .available, timeSeek: .available,
+      knownTimeRange: nil, identityEvidence: .init(confidence: .uncertain, basis: .none),
+      evidence: .fileAttributes, recordingTime: RecordingTimeInformation(time))
+  }
+  func testUnknownDurationDoesNotHideElapsedOrBytePosition() throws {
+    var tracker = PlaybackPositionTracker()
+    let value = tracker.update(
+      clock: .init(value: 10, timescale: 1, epoch: 3), sample: stamp(400),
+      origin: .unobserved, capabilities: capabilities(), scope: scope, state: .playing)
+    XCTAssertEqual(value.recordingTime?.reason, .discontinuity)
+    XCTAssertEqual(try XCTUnwrap(value.elapsed).cmTime.seconds, 5)
+    XCTAssertNil(value.recordingTime?.duration)
+    XCTAssertNil(value.timeFraction)
+    XCTAssertEqual(value.seekCapabilities.elapsed, .available)
+    XCTAssertEqual(value.seekCapabilities.byteFraction, .available)
+    XCTAssertEqual(value.bytePosition?.offset, 400)
+    XCTAssertEqual(value.bytePosition?.fraction, 0.4)
+  }
+  func testCurrentTimelineDiscontinuityHidesElapsedAndKeepsBytePosition() {
+    var tracker = PlaybackPositionTracker()
+    var origin = KirinoRecordingOriginView()
+    origin.source.value = 1
+    origin.media_origin = .init(value: 5, timescale: 1, epoch: 0, valid: true)
+    let value = tracker.update(
+      clock: .init(value: 10, timescale: 1, epoch: 3), sample: stamp(400),
+      origin: RecordingStartInformation(origin),
+      capabilities: capabilities(discontinuous: true, knownDuration: true), scope: scope,
+      state: .playing)
+    XCTAssertEqual(value.recordingTime?.reason, .some(.none))
+    XCTAssertNil(value.elapsed)
+    XCTAssertNil(value.timeFraction)
+    XCTAssertEqual(value.seekCapabilities.elapsed, .unavailable(.timeSeekUnavailable))
+    XCTAssertEqual(value.seekCapabilities.byteFraction, .available)
+    XCTAssertEqual(value.bytePosition?.offset, 400)
+    XCTAssertEqual(value.bytePosition?.fraction, 0.4)
+  }
+  func testMissingMediaOriginDoesNotInventZeroElapsed() {
+    var tracker = PlaybackPositionTracker()
+    let value = tracker.update(
+      clock: .init(value: 10, timescale: 1, epoch: 3), sample: stamp(400),
+      origin: .unobserved, capabilities: capabilities(originObserved: false), scope: scope,
+      state: .playing)
+    XCTAssertNil(value.elapsed)
+    XCTAssertNil(value.timeFraction)
+    XCTAssertEqual(value.seekCapabilities.elapsed, .unavailable(.originUnknown))
+    XCTAssertEqual(value.seekCapabilities.byteFraction, .available)
+    XCTAssertEqual(value.bytePosition?.offset, 400)
+  }
+  func testDegradedRecordingStartDoesNotHideElapsedAfterSeek() throws {
+    var tracker = PlaybackPositionTracker()
+    var origin = KirinoRecordingOriginView()
+    origin.source.value = 1
+    origin.media_origin = .init(value: 5, timescale: 1, epoch: 0, valid: true)
+    origin.precision = KIRINO_RECORDING_PRECISION_DEGRADED
+    origin.reason = KIRINO_RECORDING_REASON_CONTINUITY_LOST
+    let value = tracker.update(
+      clock: .init(value: 10, timescale: 1, epoch: 3), sample: stamp(400),
+      origin: RecordingStartInformation(origin), capabilities: capabilities(), scope: scope,
+      state: .paused)
+    XCTAssertEqual(try XCTUnwrap(value.elapsed).cmTime.seconds, 5)
+    XCTAssertEqual(value.seekCapabilities.elapsed, .available)
+    XCTAssertEqual(value.seekCapabilities.byteFraction, .available)
+  }
   func testReadAheadDoesNotAdvancePositionAndGapHoldsValue() {
     var tracker = PlaybackPositionTracker()
     let first = tracker.update(

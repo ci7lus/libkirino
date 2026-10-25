@@ -1850,6 +1850,8 @@ public actor PlaybackSession {
     guard requested.valid, requested.timescale > 0, requested.value >= 0, requested.epoch == 0
     else { throw PlaybackFailure.invalidValue }
     let info = informationPublication()
+    let time = info?.capabilities?.recordingTime ?? catalog?.capabilities.recordingTime
+    guard time?.mediaTimelineDiscontinuous != true else { throw PlaybackFailure.unsupported }
     guard
       let origin = info?.recordingStart.mediaOrigin ?? source?.recordingStart.mediaOrigin
         ?? catalog?.capabilities.recordingTime.flatMap({

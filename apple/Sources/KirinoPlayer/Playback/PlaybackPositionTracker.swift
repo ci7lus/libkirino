@@ -30,8 +30,9 @@ struct PlaybackPositionTracker {
     let start = hasSource && origin.sourceID == next.source ? origin : .unobserved
     let time = caps?.recordingTime
     let zero = start.mediaOrigin ?? (time?.originObserved == true ? time?.observedStart : nil)
+    let comparable = time?.mediaTimelineDiscontinuous != true
     var elapsed: PlaybackTime?
-    if media.valid, let zero, zero.valid, time?.reason != .discontinuity {
+    if media.valid, let zero, zero.valid, comparable {
       let delta = CMTimeSubtract(media.cmTime, zero.cmTime)
       if delta.isNumeric && CMTimeCompare(delta, .zero) >= 0 {
         elapsed = PlaybackTime(delta, epoch: 0)
@@ -74,7 +75,8 @@ struct PlaybackPositionTracker {
         guard length <= UInt64(Int64.max) else { return .unavailable(.unrepresentable) }
         return caps.byteSeek == .available ? .available : .unavailable(.byteSeekUnavailable)
       }
-      guard zero != nil else { return .unavailable(.originUnknown) }
+      guard let zero, zero.valid else { return .unavailable(.originUnknown) }
+      guard comparable else { return .unavailable(.timeSeekUnavailable) }
       return caps.timeSeek == .available ? .available : .unavailable(.timeSeekUnavailable)
     }
     var value = PlaybackPositionSnapshot(

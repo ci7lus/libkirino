@@ -14,16 +14,17 @@ struct RecordingSeekTimeline {
   var state: PlaybackState = .idle
   var snapshot: PlaybackPositionSnapshot?
   var mode = Mode.time
+  var modeWasChosen = false
   var interaction = Interaction.following
   var draftSeconds = 0.0
   var duration: Double {
     snapshot?.recordingTime?.duration.map { Double($0.value) / Double($0.timescale) } ?? 0
   }
-  var elapsed: Double { snapshot?.elapsed.map { Double($0.value) / Double($0.timescale) } ?? 0 }
+  var elapsed: Double? { snapshot?.elapsed.map { Double($0.value) / Double($0.timescale) } }
   var upper: Double { mode == .bytes ? 1 : max(0, duration) }
   var selectedSeconds: Double {
     interaction == .following
-      ? (mode == .bytes ? snapshot?.bytePosition?.fraction ?? 0 : elapsed)
+      ? (mode == .bytes ? snapshot?.bytePosition?.fraction ?? 0 : elapsed ?? 0)
       : min(max(draftSeconds, 0), upper)
   }
   var timeSeekAvailable: Bool {
@@ -51,9 +52,24 @@ struct RecordingSeekTimeline {
     if snapshot?.sourceID != value.sourceID {
       generation = UUID()
       interaction = .following
+      modeWasChosen = false
     }
     snapshot = value
     state = value.state
+    if !modeWasChosen, interaction == .following,
+      state != .idle, state != .preparing, state != .failed
+    {
+      if duration > 0, value.seekCapabilities.elapsed == .available {
+        mode = .time
+      } else if value.seekCapabilities.byteFraction == .available {
+        mode = .bytes
+      }
+    }
+  }
+  mutating func selectMode(_ value: Mode) {
+    mode = value
+    modeWasChosen = true
+    interaction = .following
   }
   mutating func updateDraft(_ value: Double) {
     guard canSeek, value.isFinite else { return }
@@ -93,9 +109,11 @@ extension PlayerModel {
     }
   }
   func skipRecording(seconds: Double) async {
-    guard let session, recordingSeek.timeSeekAvailable else { return }
+    guard let session, recordingSeek.timeSeekAvailable, let elapsed = recordingSeek.elapsed else {
+      return
+    }
     do {
-      let target = max(0, recordingSeek.elapsed + seconds)
+      let target = max(0, elapsed + seconds)
       let time = CMTime(seconds: target, preferredTimescale: 90000)
       guard time.isNumeric else { return }
       let actual = try await session.seek(
@@ -115,10 +133,14 @@ struct SeekControls: View {
 
   var body: some View {
     VStack(alignment: .leading) {
-      Picker("Seek by", selection: $model.recordingSeek.mode) {
+      Picker(
+        "Seek by",
+        selection: Binding(
+          get: { model.recordingSeek.mode },
+          set: { model.recordingSeek.selectMode($0) })
+      ) {
         ForEach(RecordingSeekTimeline.Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
       }.pickerStyle(.segmented)
-        .onChange(of: model.recordingSeek.mode) { model.recordingSeek.interaction = .following }
       RecordingStartDetails(information: model.recordingSeek.snapshot?.recordingStart)
       HStack {
         Button("−10 s") { Task { await model.skipRecording(seconds: -10) } }
@@ -149,26 +171,37 @@ struct SeekControls: View {
             Task { await model.seekRecording(to: target) }
           }
         }.disabled(!model.recordingSeek.canSeek)
-        Text(
-          model.recordingSeek.mode == .bytes
-            ? String(format: "%.2f %%", model.recordingSeek.selectedSeconds * 100)
-            : "\(timeLabel(model.recordingSeek.selectedSeconds)) / \(timeLabel(model.recordingSeek.duration))"
-        )
-        .monospacedDigit().font(.caption)
+        if model.recordingSeek.mode == .bytes {
+          Text(
+            model.recordingSeek.interaction != .following
+              || model.recordingSeek.snapshot?.bytePosition?.fraction != nil
+              ? String(format: "%.2f %%", model.recordingSeek.selectedSeconds * 100)
+              : "Byte position is not available yet."
+          )
+          .monospacedDigit().font(.caption)
+        } else if model.recordingSeek.interaction != .following {
+          Text("Seek to \(timeLabel(model.recordingSeek.selectedSeconds))")
+            .monospacedDigit().font(.caption)
+        }
         if model.recordingSeek.interaction == .seeking {
           Text("Seeking…").font(.caption)
         }
       }
+      Text(
+        "\(timeLabel(model.recordingSeek.elapsed)) / \(timeLabel(model.recordingSeek.duration > 0 ? model.recordingSeek.duration : nil))"
+      )
+      .monospacedDigit().font(.caption)
     }
   }
 
-  private func timeLabel(_ seconds: Double) -> String {
+  private func timeLabel(_ seconds: Double?) -> String {
+    guard let seconds, seconds.isFinite else { return "unknown" }
     let rounded = max(seconds, 0).rounded(.down)
     let hours = (rounded / 3600).rounded(.down)
     let minutes = (rounded.truncatingRemainder(dividingBy: 3600) / 60).rounded(.down)
-    let seconds = rounded.truncatingRemainder(dividingBy: 60)
+    let remainder = rounded.truncatingRemainder(dividingBy: 60)
     return hours > 0
-      ? String(format: "%.0f:%02.0f:%02.0f", hours, minutes, seconds)
-      : String(format: "%.0f:%02.0f", minutes, seconds)
+      ? String(format: "%.0f:%02.0f:%02.0f", hours, minutes, remainder)
+      : String(format: "%.0f:%02.0f", minutes, remainder)
   }
 }

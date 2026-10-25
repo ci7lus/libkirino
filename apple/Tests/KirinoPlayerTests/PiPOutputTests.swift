@@ -867,7 +867,12 @@ extension PiPOutputTests {
       await branch.pump()
       return backend.pipVideoPTS.count == 1
     }
+    let active = await branch.captionReceipt(scope: CaptionScope(generation: 4, revision: 0))
+    XCTAssertFalse(active.frozen)
     await branch.freeze()
+    let frozen = await branch.captionReceipt(scope: CaptionScope(generation: 4, revision: 0))
+    XCTAssertTrue(frozen.frozen)
+    XCTAssertNotNil(frozen.caption)
     backend.currentTime = CMTime(seconds: 100, preferredTimescale: 600)
     _ = await captions.setSettings(CaptionSettings(visible: false), plane: .caption)
     _ = await captions.setSettings(CaptionSettings(visible: false), plane: .superimpose)

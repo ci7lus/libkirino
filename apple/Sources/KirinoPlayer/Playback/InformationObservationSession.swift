@@ -176,11 +176,12 @@ extension PlaybackSession {
         }
       }
       if wanted.contains(.caption(.pictureInPicture)) {
-        let caption = await captionInformation(output: .pictureInPicture)
+        let receipt = await observationPiPCaption()
         values.append(
           .caption(
             .pictureInPicture,
-            SemanticInformation.caption(caption, output: .pictureInPicture)))
+            SemanticInformation.caption(
+              receipt.caption, output: .pictureInPicture, frozen: receipt.frozen)))
       }
       let latest = observationSignature()
       guard !Task.isCancelled, latest.scope == scope,

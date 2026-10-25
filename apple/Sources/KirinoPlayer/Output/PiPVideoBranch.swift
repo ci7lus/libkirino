@@ -448,12 +448,13 @@ actor PiPVideoBranch {
         pixelBuffer: pixel, sample: frame.video.sample,
         identity: frame.video.identity, output: .pictureInPicture, stamp: observed.stamp))
   }
-  func captionInformation(scope: CaptionScope) async -> AppliedCaptionSnapshot? {
+  func captionReceipt(scope: CaptionScope) async -> (caption: AppliedCaptionSnapshot?, frozen: Bool)
+  {
     if let frozenCaption {
-      return frozenCaption.scoped(scope, sequence: frozenCaption.sequence)
+      return (frozenCaption.scoped(scope, sequence: frozenCaption.sequence), frozen != nil)
     }
     await pump()
-    return nil
+    return (nil, frozen != nil)
   }
   func capture(includeCaptions: Bool, budget: PresentationBudget) async throws
     -> DisplayImageSource

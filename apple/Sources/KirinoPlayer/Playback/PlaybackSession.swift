@@ -136,6 +136,14 @@ public actor PlaybackSession {
       frozenPublication: frozenInformation, frozenService: frozenService,
       frozenProgram: frozenProgram)
   }
+  func observationPiPCaption() async -> (caption: AppliedCaptionSnapshot, frozen: Bool) {
+    let receipt = await pipBranch.captionReceipt(scope: pipCaptionScope)
+    let caption =
+      if let caption = receipt.caption { caption } else {
+        await captionCoordinator.information(output: .pictureInPicture, scope: pipCaptionScope)
+      }
+    return (caption, receipt.frozen)
+  }
   func observationPresentation() async -> (PresentationSnapshot, NativeClockProof?) {
     await presentedReceipt()
   }
@@ -3357,7 +3365,7 @@ public actor PlaybackSession {
     -> AppliedCaptionSnapshot
   {
     if output == .pictureInPicture {
-      if let frozen = await pipBranch.captionInformation(scope: pipCaptionScope) {
+      if let frozen = await pipBranch.captionReceipt(scope: pipCaptionScope).caption {
         return frozen
       }
       return await captionCoordinator.information(output: output, scope: pipCaptionScope)

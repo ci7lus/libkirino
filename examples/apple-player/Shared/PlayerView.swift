@@ -5,6 +5,9 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor @Observable final class PlayerModel {
+  @ObservationIgnored var performanceUIUpdates = 0
+  @ObservationIgnored var performanceInformationUpdates = 0
+  @ObservationIgnored var performancePositionUpdates = 0
   var session: PlaybackSession?
   var input = ""
   var status = ""
@@ -98,6 +101,8 @@ import UniformTypeIdentifiers
   }
 
   private func refreshInformation(_ session: PlaybackSession, update: InformationUpdate) async {
+    performanceInformationUpdates += 1
+    performanceUIUpdates += 1
     let previous = informationUpdate
     let scopeChanged = previous == nil || previous?.observation != update.observation
     if scopeChanged || previous?.revisions.input != update.revisions.input
@@ -217,14 +222,22 @@ import UniformTypeIdentifiers
     }
     let positions = Task {
       do {
-        for await value in try await session.positionUpdates() { recordingSeek.receive(value) }
+        for await value in try await session.positionUpdates() {
+          performancePositionUpdates += 1
+          performanceUIUpdates += 1
+          recordingSeek.receive(value)
+        }
       } catch { status = String(describing: error) }
+    }
+    let performance = Task {
+      await PlaybackPerformanceRun.runIfRequested(model: self, session: session)
     }
     defer {
       information.cancel()
       broadcast.cancel()
       presentation.cancel()
       positions.cancel()
+      performance.cancel()
     }
     for await event in await session.events() {
       if case .state(let value) = event { playbackState = value }

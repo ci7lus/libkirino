@@ -139,7 +139,7 @@ def build(args):
     else:
         env.update(KIRINO_DEPS_PREFIX=str(prefix), KIRINO_CORE_BUILD=str(root / 'core'),
                    KIRINO_DEINTERLACE_BUILD=str(root / 'deinterlace'))
-        build_native(destination, prefix, root, log, args.jobs)
+        build_native(destination, prefix, root, log, args.jobs, args.configuration)
     native_seconds = time.monotonic() - started
     tool = shutil.which('xcodegen')
     required = json.loads((ROOT / 'dependencies/lock.json').read_text())['tools']['xcodegen']['version']
@@ -162,11 +162,11 @@ def build(args):
     xcode_started = time.monotonic()
     signing = (['CODE_SIGNING_ALLOWED=YES', f'DEVELOPMENT_TEAM={args.development_team}',
                 'CODE_SIGN_STYLE=Automatic'] if args.development_team else ['CODE_SIGNING_ALLOWED=NO'])
-    run(['xcodebuild', '-project', project, '-scheme', scheme, '-configuration', 'Debug',
+    run(['xcodebuild', '-project', project, '-scheme', scheme, '-configuration', args.configuration,
          '-destination', f'generic/platform={generic}', '-derivedDataPath', root / 'xcode',
          '-jobs', str(args.jobs), 'ARCHS=arm64', *signing, 'build'], log, env)
     xcode_seconds = time.monotonic() - xcode_started
-    product_dir = 'Debug' if macos else f'Debug-{sdk}'
+    product_dir = args.configuration if macos else f'{args.configuration}-{sdk}'
     app = root / f'xcode/Build/Products/{product_dir}/KirinoTest.app'
     info = app / ('Contents/Info.plist' if macos else 'Info.plist')
     metadata = plistlib.loads(info.read_bytes())
@@ -209,7 +209,7 @@ def build(args):
             raise ValueError(f'wrong target/minimum OS: {binary.name}')
     subprocess.run(['codesign', '--force', '--sign', identity, *entitlements, app], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    record = {'destination': destination, 'app': str(app), 'executable': str(executable),
+    record = {'destination': destination, 'configuration': args.configuration, 'app': str(app), 'executable': str(executable),
               'inputMode': 'package' if package else 'source',
               'packageProvenanceSHA256' if package else 'dependencyManifestSHA256': manifest_hash,
               'nativeSeconds': native_seconds,
@@ -278,6 +278,7 @@ def main():
     parser.add_argument('--development-team')
     parser.add_argument('--device', help='install and execute the development check on this physical device')
     parser.add_argument('--jobs', type=int, default=4)
+    parser.add_argument('--configuration', choices=['Debug', 'Release'], default='Debug')
     args = parser.parse_args()
     if args.playback_seconds is not None and (not args.package or args.destination != 'macos-arm64'
             or not args.fixture or not 0 < args.playback_seconds <= 86400):

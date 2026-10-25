@@ -180,6 +180,73 @@ extension CaptionResolutionTests {
     XCTAssertEqual(geometry.sarNumerator, 4)
     XCTAssertEqual(geometry.width, 64)
   }
+
+  func testDeferredCaptionRequestKeepsItsFormatAfterHistoryTrim() throws {
+    let source = PlaybackSourceID(value: 9)
+    let track = PlaybackTrackID(sourceID: source, value: 1)
+    let scope = CaptionScope(generation: 3, revision: 5)
+    var history = OutputHistory(maxFrames: 4, maxBytes: 100000)
+    weak var first: OwnedMedia?
+    weak var second: OwnedMedia?
+    do {
+      let media = OwnedMedia(
+        sample: try SyntheticSamples.video(at: CMTime(value: 1, timescale: 1)),
+        kind: .video, trackID: track, nativeEpoch: 4, formatID: 1, bytes: 64 * 48 * 4,
+        videoRevision: 2, workerGeneration: 3)
+      first = media
+      history.append(media)
+    }
+    do {
+      let sample = try SyntheticSamples.video(at: CMTime(value: 2, timescale: 1))
+      let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+      CVBufferSetAttachment(
+        pixel, kCVImageBufferPixelAspectRatioKey,
+        [
+          kCVImageBufferPixelAspectRatioHorizontalSpacingKey: 2,
+          kCVImageBufferPixelAspectRatioVerticalSpacingKey: 1,
+        ] as CFDictionary, .shouldPropagate)
+      let media = OwnedMedia(
+        sample: sample, kind: .video, trackID: track, nativeEpoch: 4,
+        formatID: 2, bytes: 64 * 48 * 4, videoRevision: 2, workerGeneration: 3)
+      second = media
+      history.append(media)
+    }
+    func request(_ value: Int64) -> PlaybackSession.CaptionClockRequest {
+      PlaybackSession.CaptionClockRequest(
+        position: PlaybackTime(value: value, timescale: 2, epoch: 6), source: source,
+        scope: scope, nativeEpoch: 4, videoRevision: 2, history: history)
+    }
+    let beforeFirst = request(1)
+    let beforeChange = request(3)
+    let afterChange = request(5)
+    history.trim(at: CMTime(value: 3, timescale: 1))
+    XCTAssertTrue(history.samples.isEmpty)
+    XCTAssertNil(first)
+    XCTAssertNil(second)
+    XCTAssertNil(beforeFirst.video)
+    XCTAssertNil(
+      history.captionVideo(
+        at: beforeChange.position.cmTime, source: source, generation: 3,
+        nativeEpoch: 4, videoRevision: 2))
+    XCTAssertEqual(try ready(.video, beforeChange.video).target.pixelWidth, 64)
+    XCTAssertEqual(try ready(.video, afterChange.video).target.pixelWidth, 128)
+    XCTAssertTrue(
+      beforeChange.matches(scope: scope, epoch: 6, nativeEpoch: 4, videoRevision: 2))
+    XCTAssertFalse(
+      beforeChange.matches(
+        scope: .init(generation: 4, revision: 5), epoch: 6, nativeEpoch: 4,
+        videoRevision: 2))
+    XCTAssertFalse(
+      beforeChange.matches(
+        scope: .init(generation: 3, revision: 6), epoch: 6, nativeEpoch: 4,
+        videoRevision: 2))
+    XCTAssertFalse(
+      beforeChange.matches(scope: scope, epoch: 7, nativeEpoch: 4, videoRevision: 2))
+    XCTAssertFalse(
+      beforeChange.matches(scope: scope, epoch: 6, nativeEpoch: 5, videoRevision: 2))
+    XCTAssertFalse(
+      beforeChange.matches(scope: scope, epoch: 6, nativeEpoch: 4, videoRevision: 3))
+  }
 }
 
 extension CaptionResolutionTests {

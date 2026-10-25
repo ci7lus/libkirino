@@ -5,6 +5,39 @@ import Foundation
 import KirinoAppleBridge
 
 public actor PlaybackSession {
+  struct CaptionClockRequest: Sendable {
+    let position: PlaybackTime
+    let scope: CaptionScope
+    let nativeEpoch: UInt64?
+    let videoRevision: UInt64
+    let video: CaptionVideoGeometry?
+
+    init(
+      position: PlaybackTime, source: PlaybackSourceID?, scope: CaptionScope,
+      nativeEpoch: UInt64?, videoRevision: UInt64, history: OutputHistory
+    ) {
+      self.position = position
+      self.scope = scope
+      self.nativeEpoch = nativeEpoch
+      self.videoRevision = videoRevision
+      if let source, let nativeEpoch {
+        video =
+          history.captionVideo(
+            at: position.cmTime, source: source, generation: scope.generation,
+            nativeEpoch: nativeEpoch, videoRevision: videoRevision)?.geometry
+      } else {
+        video = nil
+      }
+    }
+
+    func matches(
+      scope: CaptionScope, epoch: UInt64, nativeEpoch: UInt64?, videoRevision: UInt64
+    ) -> Bool {
+      self.scope == scope && position.epoch == epoch && self.nativeEpoch == nativeEpoch
+        && self.videoRevision == videoRevision
+    }
+  }
+
   private struct Run: Sendable {
     let worker: any MediaWorking
     let generation: UInt64
@@ -465,7 +498,7 @@ public actor PlaybackSession {
   private var captionRevision: UInt64 = 0
   private var normalCaptionGeometryRevision: UInt64 = 0
   private var captionResults: [CaptionPlane: CaptionRenderResult] = [:]
-  private var captionClockRequest: CMTime?
+  private var captionClockRequest: CaptionClockRequest?
   private var captionPump: Task<Void, Never>?
   private lazy var captionCoordinator = CaptionCoordinator(
     budget: captionBudget,
@@ -3219,19 +3252,30 @@ public actor PlaybackSession {
 
   private func requestCaptions(at position: CMTime) {
     guard position.isNumeric else { return }
-    captionClockRequest = position
+    captionClockRequest = CaptionClockRequest(
+      position: PlaybackTime(position, epoch: epoch), source: catalog?.sourceID,
+      scope: pipCaptionScope, nativeEpoch: nativeEpoch, videoRevision: videoRevision,
+      history: history)
     guard captionPump == nil else { return }
     captionPump = Task { [weak self] in await self?.pumpCaptions() }
   }
   private func pumpCaptions() async {
     defer { captionPump = nil }
-    while let position = captionClockRequest {
+    while let request = captionClockRequest {
       captionClockRequest = nil
+      guard
+        request.matches(
+          scope: pipCaptionScope, epoch: epoch, nativeEpoch: nativeEpoch,
+          videoRevision: videoRevision)
+      else { continue }
       if holdingFrozen {
         let token = generation
         if let video = await output.frozenVideo,
           case .available(let frame) = video.presentation, token == generation,
-          holdingFrozen
+          holdingFrozen,
+          request.matches(
+            scope: pipCaptionScope, epoch: epoch, nativeEpoch: nativeEpoch,
+            videoRevision: videoRevision)
         {
           if captionResults.isEmpty {
             let time = frame.caption.position ?? frame.identity.pts
@@ -3245,25 +3289,26 @@ public actor PlaybackSession {
           await resolveCaptionGeometry(
             video: CaptionVideoGeometry.read(frame.sample),
             at: frame.caption.position ?? frame.identity.pts, identity: frame.identity)
-          guard token == generation, holdingFrozen else { continue }
+          guard token == generation, holdingFrozen,
+            request.matches(
+              scope: pipCaptionScope, epoch: epoch, nativeEpoch: nativeEpoch,
+              videoRevision: videoRevision)
+          else { continue }
           await captionCoordinator.requestFrozen(
             frame.caption, identity: frame.identity, scope: captionScope)
         }
         continue
       }
       guard let catalog else { continue }
-      let token = generation
-      let video = nativeEpoch.flatMap { native in
-        history.captionVideo(
-          at: position, source: catalog.sourceID, generation: generation,
-          nativeEpoch: native,
-          videoRevision: videoRevision)?.geometry
-      }
-      await resolveCaptionGeometry(video: video, at: PlaybackTime(position, epoch: epoch))
-      guard token == generation, !holdingFrozen else { continue }
+      await resolveCaptionGeometry(video: request.video, at: request.position)
+      guard !holdingFrozen,
+        request.matches(
+          scope: pipCaptionScope, epoch: epoch, nativeEpoch: nativeEpoch,
+          videoRevision: videoRevision)
+      else { continue }
       await captionCoordinator.request(
         timeline: captions, catalog: catalog,
-        at: PlaybackTime(position, epoch: epoch), scope: captionScope)
+        at: request.position, scope: captionScope)
     }
   }
   func renderCaptionImage(

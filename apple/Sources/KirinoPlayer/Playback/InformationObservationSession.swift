@@ -175,7 +175,11 @@ extension PlaybackSession {
             .pictureInPicture,
             SemanticInformation.caption(caption, output: .pictureInPicture)))
       }
-      guard !Task.isCancelled, observationSignature().scope == scope else {
+      let latest = observationSignature()
+      guard !Task.isCancelled, latest.scope == scope,
+        latest.tracks == inputs.signature.tracks, latest.state == inputs.signature.state,
+        latest.input == inputs.signature.input, latest.content == inputs.signature.content
+      else {
         informationDirty = informationObservations.count > 0
         continue
       }

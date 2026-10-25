@@ -13,6 +13,7 @@ import KirinoPlayer
     let diagnostics, limits: Int
     let rendererFailed, videoDisplayed, audioCoversClock: Bool
     let uiUpdates, informationUpdates, positionUpdates: Int
+    let informationWork: InformationWorkStatistics
   }
   struct Report: Encodable {
     var status = "running"
@@ -71,7 +72,8 @@ import KirinoPlayer
             audioCoversClock: observation.audioCoversClock,
             uiUpdates: model.performanceUIUpdates,
             informationUpdates: model.performanceInformationUpdates,
-            positionUpdates: model.performancePositionUpdates))
+            positionUpdates: model.performancePositionUpdates,
+            informationWork: observation.informationWork))
         if observation.state == .failed || observation.state == .ended { break }
       }
       report.sourceUnchanged = before == (try hash(source))

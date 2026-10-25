@@ -40,13 +40,21 @@ def validate_run(data, returncode, *, seconds, warmup):
     wall = last['wall'] - first['wall']
     if wall < seconds - warmup - 1.25:
         raise ValueError('insufficient steady duration')
-    return {'cpuPercent': (last['cpuSeconds'] - first['cpuSeconds']) / wall * 100,
+    result = {'cpuPercent': (last['cpuSeconds'] - first['cpuSeconds']) / wall * 100,
             'steadySeconds': wall, 'videoFrames': last['videoFrames'] - first['videoFrames'],
             'audioSamples': last['audioSamples'] - first['audioSamples'],
             'clockAdvance': last['clockSeconds'] - first['clockSeconds'],
             'samples': len(steady), 'uiUpdates': last.get('uiUpdates'),
             'informationUpdates': last.get('informationUpdates'),
             'positionUpdates': last.get('positionUpdates')}
+    for key in ('uiUpdates', 'informationUpdates', 'positionUpdates'):
+        if key in first and key in last:
+            result[key + 'PerSecond'] = (last[key] - first[key]) / wall
+    if 'informationWork' in first and 'informationWork' in last:
+        result['informationWorkPerSecond'] = {
+            key: (last['informationWork'][key] - value) / wall
+            for key, value in first['informationWork'].items()}
+    return result
 
 
 def summarize(runs):

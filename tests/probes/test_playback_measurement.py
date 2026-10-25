@@ -40,6 +40,19 @@ class PlaybackMeasurementTests(unittest.TestCase):
         self.assertEqual(MEASURE.summarize(values),
                          {'runs': 5, 'medianCPUPercent': 28, 'minCPUPercent': 20, 'maxCPUPercent': 40})
 
+    def test_rates_use_steady_deltas_and_older_reports_remain_readable(self):
+        data = report()
+        for row in data['samples']:
+            n = row['wall']
+            row.update(uiUpdates=100 + n * 4, informationUpdates=50 + n * 3,
+                       positionUpdates=10 + n,
+                       informationWork={'deliveries': 50 + n * 3, 'programProjections': n * 60})
+        measured = MEASURE.validate_run(data, 0, seconds=6, warmup=2)
+        self.assertEqual(measured['positionUpdatesPerSecond'], 1)
+        self.assertEqual(measured['informationWorkPerSecond']['programProjections'], 60)
+        self.assertNotIn('informationWorkPerSecond',
+                         MEASURE.validate_run(report(), 0, seconds=6, warmup=2))
+
     def test_rejects_nonfinite_or_reversed_measurements(self):
         for field, value in [('cpuSeconds', float('nan')), ('wall', float('inf')),
                              ('cpuSeconds', -1), ('wall', 1), ('clockSeconds', None)]:

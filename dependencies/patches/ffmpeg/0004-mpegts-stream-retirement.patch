@@ -4,10 +4,10 @@
 # Public extension is maintained locally and has not been submitted upstream.
 --- a/libavcodec/parser.c
 +++ b/libavcodec/parser.c
-@@ -210,6 +210,41 @@
+@@ -210,6 +210,43 @@
      }
  }
- 
+
 +static ParseContext *retirement_parse_context(const AVCodecParserContext *s)
 +{
 +    switch (s->parser->codec_ids[0]) {
@@ -34,56 +34,71 @@
 +    return pc->buffer_size;
 +}
 +
-+int avpriv_parser_set_buffer_limit(AVCodecParserContext *s, int64_t limit)
++int avpriv_parser_set_buffer_admission(AVCodecParserContext *s,
++    int (*admit)(void *, int64_t, int64_t), void *opaque)
 +{
 +    ParseContext *pc = retirement_parse_context(s);
 +    if (!pc)
 +        return AVERROR(ENOSYS);
-+    pc->buffer_limit = limit;
++    pc->buffer_admission = admit;
++    pc->buffer_admission_opaque = opaque;
 +    return 0;
 +}
 +
  int ff_combine_frame(ParseContext *pc, int next,
                       const uint8_t **buf, int *buf_size)
  {
-@@ -232,6 +267,13 @@
+@@ -232,6 +269,24 @@
          next = 0;
- 
+
      pc->last_index = pc->index;
 +
-+    if (pc->buffer_limit &&
-+        (int64_t)pc->index + (next == END_NOT_FOUND ? *buf_size : FFMAX(next, 0)) +
-+        AV_INPUT_BUFFER_PADDING_SIZE > pc->buffer_limit) {
-+        pc->buffer_limit_exceeded = 1;
-+        return AVERROR(ENOBUFS);
++    if (pc->buffer_admission) {
++        int64_t capacity = pc->buffer_size;
++        int64_t output = next == END_NOT_FOUND ? 0 : (int64_t)pc->index + next;
++        if (next == END_NOT_FOUND || pc->index) {
++            int64_t request = (int64_t)pc->index +
++                (next == END_NOT_FOUND ? *buf_size : next) + AV_INPUT_BUFFER_PADDING_SIZE;
++            /* av_fast_realloc grows by m + m/16 + 32. Account retained
++             * capacity on no-growth calls, and both combine-frame branches. */
++            if (request > capacity)
++                capacity = request + request / 16 + 32;
++        }
++        if (pc->buffer_admission(pc->buffer_admission_opaque, capacity,
++                                 FFMAX(output, 0)) < 0) {
++            pc->buffer_limit_exceeded = 1;
++            return AVERROR(ENOBUFS);
++        }
 +    }
- 
+
      /* copy into buffer end return */
      if (next == END_NOT_FOUND) {
 --- a/libavcodec/parser.h
 +++ b/libavcodec/parser.h
-@@ -34,6 +34,8 @@
+@@ -34,6 +34,9 @@
      int frame_start_found;
      int overread;               ///< the number of bytes which where irreversibly read from the next frame
      int overread_index;         ///< the index into ParseContext.buffer of the overread bytes
-+    int64_t buffer_limit;
++    int (*buffer_admission)(void *, int64_t, int64_t);
++    void *buffer_admission_opaque;
 +    int buffer_limit_exceeded;
      uint64_t state64;           ///< contains the last 8 bytes in MSB order
  } ParseContext;
- 
-@@ -55,4 +57,7 @@
+
+@@ -55,4 +58,8 @@
   */
  void ff_fetch_timestamp(AVCodecParserContext *s, int off, int remove, int fuzzy);
- 
+
 +int64_t avpriv_parser_buffer_size(const AVCodecParserContext *s);
-+int avpriv_parser_set_buffer_limit(AVCodecParserContext *s, int64_t limit);
++int avpriv_parser_set_buffer_admission(AVCodecParserContext *s,
++    int (*admit)(void *, int64_t, int64_t), void *opaque);
 +
  #endif /* AVCODEC_PARSER_H */
 --- a/libavformat/avformat.h
 +++ b/libavformat/avformat.h
-@@ -2393,6 +2393,58 @@
+@@ -2393,6 +2393,72 @@
  int av_read_frame(AVFormatContext *s, AVPacket *pkt);
- 
+
  /**
 + * Seal one MPEG-TS PES stream at the caller's explicit input cutoff.
 + *
@@ -103,7 +118,21 @@
 +int avformat_seal_stream(AVFormatContext *s, int stream_index, AVPacket *pkt);
 +
 +/**
-+ * Return a conservative compressed-buffer charge, including PES/parser storage,
++ * Install a synchronous MPEG-TS compressed-allocation admission callback.
++ * projected_charge conservatively covers all streams of this media kind,
++ * including the pending allocation, detached input and output-copy staging.
++ * Nonnegative accepts; a negative AVERROR rejects terminally. The callback
++ * may release caller-owned packets, but must not call into this context.
++ * Install before open to cover probing and newly discovered streams. NULL
++ * removes the callback. The aggregate 8 MiB audio/16 MiB other-kind default
++ * bounds and explicit per-stream limits remain enforced independently.
++ */
++int avformat_set_compressed_buffer_admission(AVFormatContext *s,
++    int (*admit)(void *opaque, enum AVMediaType kind, int64_t projected_charge),
++    void *opaque);
++
++/**
++ * Return a conservative compressed-buffer charge, including PES/parser/probe storage,
 + * format queues, packet bookkeeping and reserved seal staging, plus the number
 + * of late TS payload bytes discarded for this stream incarnation. Index -1
 + * returns zero charge and the aggregate late counter, which survives recycling.
@@ -147,7 +176,7 @@
  #include "packet_internal.h"
  #include "libavcodec/raw.h"
 +#include "libavcodec/parser.h"
- 
+
  #include "avformat.h"
  #include "avformat_internal.h"
 @@ -48,6 +49,7 @@
@@ -156,9 +185,94 @@
  #include "internal.h"
 +#include "mpegts.h"
  #include "url.h"
- 
+
  static int64_t wrap_timestamp(const AVStream *st, int64_t timestamp)
-@@ -1175,6 +1177,122 @@
+@@ -145,8 +147,19 @@
+                 if (sti->request_probe > score &&
+                     st->codecpar->codec_id != fmt_id_type[i].id)
+                     continue;
++                enum AVCodecID old_id = st->codecpar->codec_id;
++                enum AVMediaType old_type = st->codecpar->codec_type;
++                int ret = 0;
+                 st->codecpar->codec_id   = fmt_id_type[i].id;
+                 st->codecpar->codec_type = fmt_id_type[i].type;
++                if (s->iformat->name && !strcmp(s->iformat->name, "mpegts") &&
++                    ff_mpegts_retirement_buffer_size(s, st->index) >= 0)
++                    ret = ff_mpegts_admit_buffer(s, st->index, 0);
++                if (ret < 0) {
++                    st->codecpar->codec_id = old_id;
++                    st->codecpar->codec_type = old_type;
++                    return ret;
++                }
+                 sti->need_context_update = 1;
+                 return score;
+             }
+@@ -433,7 +446,15 @@
+         --sti->probe_packets;
+
+         if (pkt) {
+-            uint8_t *new_buf = av_realloc(pd->buf, pd->buf_size+pkt->size+AVPROBE_PADDING_SIZE);
++            uint8_t *new_buf;
++            if (s->iformat->name && !strcmp(s->iformat->name, "mpegts") &&
++                    ff_mpegts_retirement_buffer_size(s, st->index) >= 0) {
++                int ret = ff_mpegts_admit_buffer(s, st->index,
++                    4LL * (pkt->size + AVPROBE_PADDING_SIZE));
++                if (ret < 0)
++                    return ret;
++            }
++            new_buf = av_realloc(pd->buf, pd->buf_size+pkt->size+AVPROBE_PADDING_SIZE);
+             if (!new_buf) {
+                 av_log(s, AV_LOG_WARNING,
+                        "Failed to reallocate probe buffer for stream %d\n",
+@@ -458,6 +479,8 @@
+
+         if (end || av_log2(pd->buf_size) != av_log2(pd->buf_size - pkt->size)) {
+             int score = set_codec_from_probe_data(s, st, pd);
++            if (score < 0)
++                return score;
+             if (    (st->codecpar->codec_id != AV_CODEC_ID_NONE && score > AVPROBE_SCORE_STREAM_RETRY)
+                 || end) {
+                 pd->buf_size = 0;
+@@ -598,6 +621,18 @@
+     st  = s->streams[pkt->stream_index];
+     sti = ffstream(st);
+
++    if (s->iformat->name && !strcmp(s->iformat->name, "mpegts") &&
++                    ff_mpegts_retirement_buffer_size(s, st->index) >= 0) {
++        int64_t bytes = (pkt->buf ? pkt->buf->size : pkt->size + AV_INPUT_BUFFER_PADDING_SIZE) +
++                         (int64_t)sizeof(PacketListEntry);
++        for (int i = 0; i < pkt->side_data_elems; i++)
++            bytes += sizeof(*pkt->side_data) + pkt->side_data[i].size;
++        err = ff_mpegts_admit_buffer(s, st->index, 4 * bytes);
++        if (err < 0) {
++            av_packet_unref(pkt);
++            return err;
++        }
++    }
+     update_timestamps(s, st, pkt);
+
+     if (sti->request_probe <= 0 && allow_passthrough && !fci->raw_packet_buffer.head)
+@@ -644,6 +679,8 @@
+     for (;;) {
+         PacketListEntry *pktl = fci->raw_packet_buffer.head;
+
++        if (fci->fc.compressed_buffer_error)
++            return fci->fc.compressed_buffer_error;
+         if (pktl) {
+             AVStream *const st = s->streams[pktl->pkt.stream_index];
+             if (fci->raw_packet_buffer_size >= s->probesize)
+@@ -657,6 +694,10 @@
+         }
+
+         err = ffifmt(s->iformat)->read_packet(s, pkt);
++        if (fci->fc.compressed_buffer_error) {
++            av_packet_unref(pkt);
++            return fci->fc.compressed_buffer_error;
++        }
+         if (err < 0) {
+             av_packet_unref(pkt);
+
+@@ -1175,6 +1216,206 @@
   * @param pkt   Packet to parse; must not be NULL.
   * @param flush Indicates whether to flush. If set, pkt must be blank.
   */
@@ -216,7 +330,8 @@
 +    queued = retirement_queue_size(&fci->fc.packet_buffer, stream_index) +
 +             retirement_queue_size(&fci->parse_queue, stream_index) +
 +             retirement_queue_size(&fci->raw_packet_buffer, stream_index);
-+    retained = pes + parser + queued;
++    retained = pes + parser + queued +
++        (sti->probe_data.buf ? sti->probe_data.buf_size + AVPROBE_PADDING_SIZE : 0);
 +    *buffered_bytes = retained ? 4 * retained + 16384 : 0;
 +    *late_bytes = sti->retirement_late_bytes;
 +    return 0;
@@ -258,6 +373,89 @@
 +    return 0;
 +}
 +
++int avformat_set_compressed_buffer_admission(AVFormatContext *s,
++    int (*admit)(void *, enum AVMediaType, int64_t), void *opaque)
++{
++    if (!s)
++        return AVERROR(EINVAL);
++    ff_fc_internal(s)->fc.compressed_buffer_admission = admit;
++    ff_fc_internal(s)->fc.compressed_buffer_admission_opaque = opaque;
++    return 0;
++}
++
++static int retirement_admit_buffer(AVFormatContext *s, int stream_index, int64_t extra)
++{
++    AVStream *st = s->streams[stream_index];
++    FFFormatContext *fc = &ff_fc_internal(s)->fc;
++    int64_t total = 0, own = 0;
++    int64_t limit = st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO ?
++                    8 * 1024 * 1024 : 16 * 1024 * 1024;
++    if (extra < 0 || extra > limit)
++        return AVERROR(ENOBUFS);
++    for (unsigned i = 0; i < s->nb_streams; i++) {
++        int64_t charge, late;
++        int ret;
++        if (s->streams[i]->codecpar->codec_type != st->codecpar->codec_type)
++            continue;
++        if (ff_mpegts_retirement_buffer_size(s, i) == AVERROR(ENOSYS))
++            continue;
++        ret = avformat_stream_retirement_status(s, i, &charge, &late);
++        if (ret < 0)
++            return ret;
++        if (i == stream_index)
++            own = charge;
++        if (charge > limit - total)
++            return AVERROR(ENOBUFS);
++        total += charge;
++    }
++    /* Reserve metadata even for a stream's first allocation. The 4x charge
++     * covers old/new realloc coexistence; input and output are additionally
++     * charged here until ownership enters a visible format queue. */
++    if (!own)
++        extra += 16384;
++    if (extra > limit - total || own + extra > retirement_limit(st))
++        return AVERROR(ENOBUFS);
++    return fc->compressed_buffer_admission ?
++        fc->compressed_buffer_admission(fc->compressed_buffer_admission_opaque,
++                                        st->codecpar->codec_type, total + extra) : 0;
++}
++
++int ff_mpegts_admit_buffer(AVFormatContext *s, int stream_index, int64_t extra)
++{
++    FFFormatContext *fc = &ff_fc_internal(s)->fc;
++    int ret;
++    if (fc->compressed_buffer_error)
++        return fc->compressed_buffer_error;
++    ret = retirement_admit_buffer(s, stream_index, extra);
++    if (ret < 0)
++        fc->compressed_buffer_error = ret;
++    return ret;
++}
++
++typedef struct RetirementParserAdmission {
++    AVFormatContext *format;
++    AVPacket *input;
++    int stream_index;
++} RetirementParserAdmission;
++
++static int retirement_parser_admit(void *opaque, int64_t capacity, int64_t output)
++{
++    RetirementParserAdmission *admission = opaque;
++    AVPacket *pkt = admission->input;
++    int64_t old = avpriv_parser_buffer_size(ffstream(
++        admission->format->streams[admission->stream_index])->parser);
++    int64_t input = pkt->buf ? pkt->buf->size : pkt->size + AV_INPUT_BUFFER_PADDING_SIZE;
++    int64_t extra;
++    if (old < 0 || capacity < 0 || capacity > INT_MAX || output > INT_MAX)
++        return ff_mpegts_admit_buffer(admission->format, admission->stream_index, INT64_MAX);
++    extra = FFMAX(capacity - old, 0) + input;
++    if (output)
++        extra += output + AV_INPUT_BUFFER_PADDING_SIZE + sizeof(PacketListEntry);
++    for (int i = 0; i < pkt->side_data_elems; i++)
++        extra += sizeof(*pkt->side_data) + pkt->side_data[i].size;
++    return ff_mpegts_admit_buffer(admission->format, admission->stream_index, 4 * extra);
++}
++
 +static int retirement_queue_take(PacketList *list, int stream_index, AVPacket *pkt)
 +{
 +    PacketListEntry *previous = NULL;
@@ -281,24 +479,20 @@
  static int parse_packet(AVFormatContext *s, AVPacket *pkt,
                          int stream_index, int flush)
  {
-@@ -1217,10 +1335,24 @@
+@@ -1217,10 +1458,20 @@
          int64_t next_dts = pkt->dts;
          int len;
- 
-+        if (s->iformat->name && !strcmp(s->iformat->name, "mpegts")) {
-+            int64_t charge, late;
-+            ret = avformat_stream_retirement_status(s, stream_index, &charge, &late);
-+            if (ret == AVERROR(ENOBUFS) ||
-+                (ret >= 0 && charge + 4LL * (size + AV_INPUT_BUFFER_PADDING_SIZE) > retirement_limit(st))) {
-+                ret = AVERROR(ENOBUFS);
-+                goto fail;
-+            }
-+            avpriv_parser_set_buffer_limit(sti->parser, retirement_limit(st) / 16);
-+        }
+
++        RetirementParserAdmission admission = {s, pkt, stream_index};
++        const int bounded = s->iformat->name && !strcmp(s->iformat->name, "mpegts");
++        if (bounded)
++            avpriv_parser_set_buffer_admission(sti->parser, retirement_parser_admit, &admission);
          len = av_parser_parse2(sti->parser, sti->avctx,
                                 &out_pkt->data, &out_pkt->size, data, size,
                                 pkt->pts, pkt->dts, pkt->pos);
- 
+
++        if (bounded)
++            avpriv_parser_set_buffer_admission(sti->parser, NULL, NULL);
 +        if (avpriv_parser_buffer_size(sti->parser) == AVERROR(ENOBUFS)) {
 +            ret = AVERROR(ENOBUFS);
 +            goto fail;
@@ -306,10 +500,23 @@
          pkt->pts = pkt->dts = AV_NOPTS_VALUE;
          pkt->pos = -1;
          /* increment read pointer */
-@@ -1331,6 +1463,62 @@
+@@ -1251,6 +1502,12 @@
+         if (!out_pkt->size)
+             continue;
+
++        if (bounded) {
++            ret = retirement_parser_admit(&admission,
++                avpriv_parser_buffer_size(sti->parser), out_pkt->size);
++            if (ret < 0)
++                goto fail;
++        }
+         if (pkt->buf && out_pkt->data == pkt->data) {
+             /* reference pkt->buf only when out_pkt->data is guaranteed to point
+              * to data in it and not in the parser's internal buffer. */
+@@ -1331,6 +1588,64 @@
      return ret;
  }
- 
+
 +int avformat_seal_stream(AVFormatContext *s, int stream_index, AVPacket *pkt)
 +{
 +#if CONFIG_MPEGTS_DEMUXER
@@ -319,6 +526,8 @@
 +    int ret;
 +    if (stream_index < 0 || !pkt || (pkt->data || pkt->side_data_elems))
 +        return AVERROR(EINVAL);
++    if (ff_fc_internal(s)->fc.compressed_buffer_error)
++        return ff_fc_internal(s)->fc.compressed_buffer_error;
 +    ret = avformat_stream_retirement_status(s, stream_index, &retained, &late);
 +    if (ret < 0)
 +        return ret;
@@ -369,7 +578,16 @@
  static int64_t ts_to_samples(AVStream *st, int64_t ts)
  {
      return av_rescale(ts, st->time_base.num * st->codecpar->sample_rate, st->time_base.den);
-@@ -1399,7 +1587,7 @@
+@@ -1392,6 +1707,8 @@
+     int ret, got_packet = 0;
+     AVDictionary *metadata = NULL;
+
++    if (si->compressed_buffer_error)
++        return si->compressed_buffer_error;
+     while (!got_packet && !fci->parse_queue.head) {
+         AVStream *st;
+         FFStream *sti;
+@@ -1399,7 +1716,7 @@
          /* read next packet */
          ret = ff_read_packet(s, pkt);
          if (ret < 0) {
@@ -378,12 +596,72 @@
                  return ret;
              /* flush the parsers */
              for (unsigned i = 0; i < s->nb_streams; i++) {
+@@ -1582,6 +1899,10 @@
+     if (ret == AVERROR_EOF && s->pb && s->pb->error < 0 && s->pb->error != AVERROR(EAGAIN))
+         ret = s->pb->error;
+
++    if (si->compressed_buffer_error) {
++        av_packet_unref(pkt);
++        return si->compressed_buffer_error;
++    }
+     return ret;
+ }
+
+@@ -1593,6 +1914,8 @@
+     int ret;
+     AVStream *st;
+
++    if (si->compressed_buffer_error)
++        return si->compressed_buffer_error;
+     if (!genpts) {
+         ret = si->packet_buffer.head
+               ? ff_packet_list_get(&si->packet_buffer, pkt)
+@@ -1677,6 +2000,10 @@
+     if (is_relative(pkt->pts))
+         pkt->pts -= RELATIVE_TS_BASE;
+
++    if (si->compressed_buffer_error) {
++        av_packet_unref(pkt);
++        return si->compressed_buffer_error;
++    }
+     return ret;
+ }
+
+@@ -2630,6 +2957,8 @@
+     int64_t probesize = ic->probesize;
+     int eof_reached = 0;
+
++    if (si->compressed_buffer_error)
++        return si->compressed_buffer_error;
+     flush_codecs = probesize > 0;
+
+     av_opt_set_int(ic, "skip_clear", 1, AV_OPT_SEARCH_CHILDREN);
+@@ -3216,7 +3545,7 @@
+         av_log(ic, AV_LOG_DEBUG, "After avformat_find_stream_info() pos: %"PRId64" bytes read:%"PRId64" seeks:%d frames:%d\n",
+                avio_tell(ic->pb), ctx->bytes_read, ctx->seek_count, count);
+     }
+-    return ret;
++    return si->compressed_buffer_error ? si->compressed_buffer_error : ret;
+
+ unref_then_goto_end:
+     av_packet_unref(pkt1);
 --- a/libavformat/internal.h
 +++ b/libavformat/internal.h
-@@ -125,6 +125,13 @@
+@@ -66,6 +66,10 @@
+      * The public context.
+      */
+     AVFormatContext pub;
++    int (*compressed_buffer_admission)(void *, enum AVMediaType, int64_t);
++    void *compressed_buffer_admission_opaque;
++    int compressed_buffer_error;
++
+
+     /**
+      * Whether the timestamp shift offset has already been determined.
+@@ -125,6 +129,13 @@
      return (FFFormatContext*)s;
  }
- 
+
 +enum FFStreamInputState {
 +    FF_STREAM_INPUT_OPEN,
 +    FF_STREAM_INPUT_SEALING,
@@ -394,14 +672,14 @@
  typedef struct FFStream {
      /**
       * The public context.
-@@ -313,6 +320,9 @@
+@@ -313,6 +324,9 @@
      /* av_read_frame() support */
      enum AVStreamParseType need_parsing;
      struct AVCodecParserContext *parser;
 +    enum FFStreamInputState retirement_state;
 +    int64_t retirement_late_bytes;
 +    int64_t retirement_buffer_limit;
- 
+
      /**
       * The generic code uses this as a temporary packet
 --- a/libavformat/mpegts.c
@@ -417,17 +695,17 @@
 @@ -196,8 +197,8 @@
      MpegTSFilter *pids[NB_PID_MAX];
      int current_pid;
- 
+
 +    int64_t retirement_late_bytes;
      AVStream *epg_stream;
 -    AVBufferPool* pools[32];
  };
- 
+
  #define MPEGTS_OPTIONS \
 @@ -1208,18 +1209,6 @@
      return (get_bits_count(&gb) + 7) >> 3;
  }
- 
+
 -static AVBufferRef *buffer_pool_get(MpegTSContext *ts, int size)
 -{
 -    int index = av_log2(size + AV_INPUT_BUFFER_PADDING_SIZE);
@@ -444,7 +722,7 @@
  static int mpegts_push_data(MpegTSFilter *filter,
                              const uint8_t *buf, int buf_size, int is_start,
 @@ -1232,6 +1221,14 @@
- 
+
      if (!ts->pkt)
          return 0;
 +    if (pes->st && ffstream(pes->st)->retirement_state) {
@@ -455,24 +733,24 @@
 +                                         INT64_MAX - ts->retirement_late_bytes);
 +        return 0;
 +    }
- 
+
      if (is_start) {
          if (pes->state == MPEGTS_PAYLOAD && pes->data_index > 0) {
 @@ -1488,7 +1485,17 @@
                  }
- 
+
                  if (!pes->buffer) {
 -                    pes->buffer = buffer_pool_get(ts, max_packet_size);
-+                    int64_t charge, late;
-+                    int64_t limit = ffstream(pes->st)->retirement_buffer_limit;
-+                    if (!limit)
-+                        limit = pes->st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO ?
-+                                8 * 1024 * 1024 : 16 * 1024 * 1024;
-+                    ret = avformat_stream_retirement_status(pes->stream, pes->st->index,
-+                                                           &charge, &late);
-+                    if (ret == AVERROR(ENOBUFS) ||
-+                        (ret >= 0 && charge + 8LL * (max_packet_size + AV_INPUT_BUFFER_PADDING_SIZE) > limit))
-+                        return AVERROR(ENOBUFS);
++                    int64_t capacity = max_packet_size + AV_INPUT_BUFFER_PADDING_SIZE;
++                    int64_t pending = ts->pkt->buf ? ts->pkt->buf->size : ts->pkt->size;
++                    int64_t extra = 4 * (capacity + FFMAX(capacity, pending));
++                    /* A start packet may detach the previous, larger PES
++                     * before allocating this incarnation's next buffer. */
++                    for (int i = 0; i < ts->pkt->side_data_elems; i++)
++                        extra += 4 * (sizeof(*ts->pkt->side_data) + ts->pkt->side_data[i].size);
++                    ret = ff_mpegts_admit_buffer(pes->stream, pes->st->index, extra);
++                    if (ret < 0)
++                        return ret;
 +                    pes->buffer = av_buffer_alloc(max_packet_size + AV_INPUT_BUFFER_PADDING_SIZE);
                      if (!pes->buffer)
                          return AVERROR(ENOMEM);
@@ -480,7 +758,7 @@
 @@ -2737,6 +2744,29 @@
      }
  }
- 
+
 +static int recycle_retired_stream(PESContext *pes, AVStream *old)
 +{
 +    AVFormatContext *s = pes->stream;
@@ -534,10 +812,21 @@
              if (ts->merge_pmt_versions && !pes->st) {
                  st = find_matching_stream(ts, pid, h->id, stream_identifier, i, &old_program);
                  if (st) {
-@@ -3695,6 +3745,56 @@
+@@ -2946,6 +2996,10 @@
+                                             pes->sub_st->index);
+                 pes->sub_st->codecpar->codec_tag = st->codecpar->codec_tag;
+             }
++        }
++        if (pes && ff_mpegts_admit_buffer(ts->stream, st->index, 0) < 0) {
++            ts->stop_parse = 1;
++            goto out;
+         }
+         p = desc_list_end;
+     }
+@@ -3695,6 +3749,56 @@
      return 0;
  }
- 
+
 +static PESContext *retirement_pes(AVFormatContext *s, int stream_index)
 +{
 +    MpegTSContext *ts;
@@ -591,7 +880,7 @@
  static int mpegts_read_packet(AVFormatContext *s, AVPacket *pkt)
  {
      MpegTSContext *ts = s->priv_data;
-@@ -3703,6 +3803,8 @@
+@@ -3703,6 +3807,8 @@
      pkt->size = -1;
      ts->pkt = pkt;
      ret = handle_packets(ts, 0);
@@ -600,22 +889,23 @@
      if (ret < 0) {
          av_packet_unref(ts->pkt);
          /* flush pes data left */
-@@ -3730,9 +3832,6 @@
+@@ -3730,9 +3836,6 @@
      int i;
- 
+
      clear_programs(ts);
 -
 -    for (i = 0; i < FF_ARRAY_ELEMS(ts->pools); i++)
 -        av_buffer_pool_uninit(&ts->pools[i]);
- 
+
      for (i = 0; i < NB_PID_MAX; i++)
          if (ts->pids[i])
 --- a/libavformat/mpegts.h
 +++ b/libavformat/mpegts.h
-@@ -304,4 +304,8 @@
+@@ -304,4 +304,9 @@
   */
  int ff_check_h264_startcode(AVFormatContext *s, const AVStream *st, const AVPacket *pkt);
- 
+
++int ff_mpegts_admit_buffer(AVFormatContext *s, int stream_index, int64_t extra);
 +int ff_mpegts_retirement_packet(AVFormatContext *s, int stream_index, AVPacket *pkt);
 +int64_t ff_mpegts_retirement_buffer_size(AVFormatContext *s, int stream_index);
 +int64_t ff_mpegts_retirement_late_bytes(AVFormatContext *s);

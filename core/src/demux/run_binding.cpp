@@ -49,12 +49,16 @@ uint8_t stream_type(KirinoCodec c) {
 }
 
 std::shared_ptr<kirino::demux::Run>
-make_run(uint64_t id, const AVStream &stream, KirinoTrackID identity, uint16_t service,
-         uint64_t epoch, uint64_t offset, const std::shared_ptr<kirino::demux::RunBudget> &budget) {
-  auto run = std::make_shared<kirino::demux::Run>();
+make_run(KirinoDemux &demux, const AVPacket *packet, uint64_t id, const AVStream &stream,
+         KirinoTrackID identity, uint16_t service, uint64_t epoch, uint64_t offset,
+         const std::shared_ptr<kirino::demux::RunBudget> &budget) {
   auto &parameters = *stream.codecpar;
   if (parameters.extradata_size < 0 || parameters.extradata_size > 1024 * 1024)
     throw kirino::api::Error{KIRINO_LIMIT};
+  const auto admitted = demux.admit_run_storage(stream, packet);
+  if (admitted != KIRINO_OK)
+    throw kirino::api::Error{admitted};
+  auto run = std::make_shared<kirino::demux::Run>();
   if (parameters.extradata_size)
     run->configuration.assign(parameters.extradata,
                               parameters.extradata + parameters.extradata_size);
@@ -190,7 +194,31 @@ void KirinoDemux::invalidate_runs(KirinoDemuxRunEndReason reason) {
   inventory_owner.reset();
 }
 
-void KirinoDemux::refresh_runs() {
+KirinoStatus KirinoDemux::admit_run_storage(const AVStream &stream, const AVPacket *packet) {
+  if (!config.buffer_admission)
+    return KIRINO_OK;
+  uint64_t buffered = 0;
+  for (unsigned i = 0; i < format->nb_streams; ++i) {
+    if (format->streams[i]->codecpar->codec_type != stream.codecpar->codec_type)
+      continue;
+    int64_t bytes = 0, late = 0;
+    const auto result = avformat_stream_retirement_status(format, i, &bytes, &late);
+    if (result < 0)
+      return error(result);
+    if (bytes < 0 || uint64_t(bytes) > UINT64_MAX - buffered)
+      return KIRINO_LIMIT;
+    buffered += uint64_t(bytes);
+  }
+  const auto run_bytes = sizeof(kirino::demux::Run) + uint64_t(stream.codecpar->extradata_size);
+  const auto *incoming = packet && packet->size > 0 &&
+                                 format->streams[packet->stream_index]->codecpar->codec_type ==
+                                     stream.codecpar->codec_type
+                             ? packet
+                             : nullptr;
+  return admit_buffer(kind(codec(stream.codecpar->codec_id)), buffered, run_bytes, incoming);
+}
+
+void KirinoDemux::refresh_runs(const AVPacket *packet) {
   collect_closed_runs();
   auto *current = media_catalog();
   std::unique_ptr<KirinoMediaCatalog, decltype(&kirino_media_catalog_release)> catalog(
@@ -232,8 +260,8 @@ void KirinoDemux::refresh_runs() {
     if (!found) {
       if (runs.size() >= 256)
         throw kirino::api::Error{KIRINO_LIMIT};
-      runs.push_back(make_run(next_run_id++, *stream, track->id, selected_service, epoch,
-                              track->observed_offset, run_budget));
+      runs.push_back(make_run(*this, packet, next_run_id++, *stream, track->id, selected_service,
+                              epoch, track->observed_offset, run_budget));
       retained.push_back(true);
     }
   }
@@ -296,8 +324,8 @@ std::shared_ptr<kirino::demux::Run> KirinoDemux::packet_run(const AVPacket &pack
       return {};
   if (runs.size() >= 256)
     throw kirino::api::Error{KIRINO_LIMIT};
-  auto run =
-      make_run(next_run_id++, *stream, identity, selected_service, epoch, observed, run_budget);
+  auto run = make_run(*this, &packet, next_run_id++, *stream, identity, selected_service, epoch,
+                      observed, run_budget);
   run->retired = true;
   run->retirement_acquisition = acquisition_elapsed();
   run->retirement_offset = io.physical_position(avio_tell(avio));

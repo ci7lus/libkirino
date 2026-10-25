@@ -390,6 +390,9 @@ struct KirinoAppleWorker {
   KirinoTime epoch_start{};
   size_t video_packet_limit = 16 * 1024 * 1024, audio_packet_limit = 8 * 1024 * 1024;
   size_t lane_packet_count = 4096;
+  bool storage_video_recovery = false;
+  void *parent_buffer_admission_context = nullptr;
+  KirinoStatus (*parent_buffer_admission)(void *, KirinoMediaKind, uint64_t) = nullptr;
   size_t peak_audio_packet_count = 0, peak_video_packet_count = 0;
   bool deadline_suspended = false;
   std::chrono::steady_clock::time_point suspended_at{};
@@ -1035,7 +1038,7 @@ struct KirinoAppleWorker {
     return status;
   }
 
-  size_t compressed_bytes(KirinoMediaKind kind, size_t *count = nullptr) {
+  size_t queued_bytes(KirinoMediaKind kind, size_t *count = nullptr) const {
     size_t total = 0, packets = 0;
     auto add = [&](const DecoderSlot &slot) {
       if (slot.kind != kind)
@@ -1047,6 +1050,42 @@ struct KirinoAppleWorker {
       add(s);
     for (const auto &s : queued_runs)
       add(s);
+    if (count)
+      *count = packets;
+    return total;
+  }
+
+  KirinoStatus admit_storage(KirinoMediaKind kind, uint64_t projected) {
+    if (parent_buffer_admission &&
+        parent_buffer_admission(parent_buffer_admission_context, kind, projected) != KIRINO_OK)
+      return KIRINO_LIMIT;
+    if (kind != KIRINO_MEDIA_AUDIO && kind != KIRINO_MEDIA_VIDEO)
+      return KIRINO_OK;
+    const auto limit = kind == KIRINO_MEDIA_AUDIO ? audio_packet_limit : video_packet_limit;
+    if (projected > limit)
+      return KIRINO_LIMIT;
+    if (queued_bytes(kind) <= limit - projected)
+      return KIRINO_OK;
+    if (kind != KIRINO_MEDIA_VIDEO)
+      return KIRINO_LIMIT;
+    // Admission runs inside FFmpeg. Release only external compressed packets;
+    // decoder/run recovery waits until demux has returned to this worker.
+    auto release = [&](DecoderSlot &slot) {
+      if (slot.kind == KIRINO_MEDIA_VIDEO && !slot.packets.empty()) {
+        slot.packets.clear();
+        slot.packet_bytes = 0;
+        storage_video_recovery = true;
+      }
+    };
+    for (auto &slot : decoders)
+      release(slot);
+    for (auto &slot : queued_runs)
+      release(slot);
+    return queued_bytes(kind) <= limit - projected ? KIRINO_OK : KIRINO_LIMIT;
+  }
+
+  size_t compressed_bytes(KirinoMediaKind kind, size_t *count = nullptr) {
+    auto total = queued_bytes(kind, count);
     const auto runs = kirino_demux_run_count(demux.get());
     for (size_t n = 0; n < runs; ++n) {
       KirinoDemuxRunView run{};
@@ -1055,8 +1094,6 @@ struct KirinoAppleWorker {
           kirino_demux_run_buffer_info(demux.get(), run.run_id, &info) == KIRINO_OK)
         total += info.buffered_bytes + info.configuration_bytes;
     }
-    if (count)
-      *count = packets;
     return total;
   }
 
@@ -1116,20 +1153,7 @@ struct KirinoAppleWorker {
       auto used = compressed_bytes(kind, &count);
       const size_t limit = kind == KIRINO_MEDIA_AUDIO ? audio_packet_limit : video_packet_limit;
       const auto runs = kirino_demux_run_count(demux.get());
-      size_t open = 0;
-      for (size_t n = 0; n < runs; ++n) {
-        KirinoDemuxRunView run{};
-        KirinoDemuxRunBufferInfo info{};
-        if (kirino_demux_run_at(demux.get(), n, &run) != KIRINO_OK || run.track.kind != kind)
-          continue;
-        status = kirino_demux_run_buffer_info(demux.get(), run.run_id, &info);
-        if (status != KIRINO_OK)
-          return status;
-        if (!info.input_closed)
-          ++open;
-      }
-      if (kind == KIRINO_MEDIA_VIDEO && (used > limit || count > lane_packet_count ||
-                                         open * 64 * 1024 > limit - std::min(used, limit))) {
+      if (kind == KIRINO_MEDIA_VIDEO && (used > limit || count > lane_packet_count)) {
         status = recover_video_backlog();
         if (status != KIRINO_OK)
           return status;
@@ -1166,15 +1190,6 @@ struct KirinoAppleWorker {
               return status;
             ++work_revision;
           }
-        }
-        if (!info.input_closed && open) {
-          const auto allowance =
-              info.configuration_bytes + info.buffered_bytes + (limit - used) / open;
-          if (allowance < info.configuration_bytes + 64 * 1024)
-            return KIRINO_LIMIT;
-          status = kirino_demux_set_run_buffer_limit(demux.get(), run.run_id, allowance);
-          if (status != KIRINO_OK)
-            return status;
         }
       }
     }
@@ -1458,6 +1473,12 @@ struct KirinoAppleWorker {
     const auto audio_sequence = initial_audio && initial_audio->ready ? initial_audio->sequence : 0;
     const auto video_sequence = initial_video && initial_video->ready ? initial_video->sequence : 0;
     for (unsigned work = 0; work < 256; ++work) {
+      if (storage_video_recovery) {
+        storage_video_recovery = false;
+        const auto recovered = recover_video_backlog();
+        if (recovered != KIRINO_OK)
+          return recovered;
+      }
       auto run_status = maintain_runs();
       if (run_status != KIRINO_OK)
         return run_status;
@@ -1537,6 +1558,12 @@ struct KirinoAppleWorker {
         KirinoPacket *raw = nullptr;
         auto status = kirino_demux_next(demux.get(), &raw);
         Packet packet(raw, kirino_packet_release);
+        if (storage_video_recovery) {
+          storage_video_recovery = false;
+          const auto recovered = recover_video_backlog();
+          if (recovered != KIRINO_OK)
+            return recovered;
+        }
         if (status == KIRINO_OK) {
           ++work_revision;
           if (packet_cost(raw) > replay_limit)
@@ -1730,8 +1757,15 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
         return KIRINO_IO_ERROR;
       worker->byte_target = requested;
     }
+    auto demux_config = config.demux;
+    worker->parent_buffer_admission_context = demux_config.buffer_admission_context;
+    worker->parent_buffer_admission = demux_config.buffer_admission;
+    demux_config.buffer_admission_context = worker.get();
+    demux_config.buffer_admission = [](void *context, KirinoMediaKind kind, uint64_t projected) {
+      return static_cast<KirinoAppleWorker *>(context)->admit_storage(kind, projected);
+    };
     auto status =
-        kirino_demux_open_with_input_info(&metered, &config.demux, &demux, config.input_result);
+        kirino_demux_open_with_input_info(&metered, &demux_config, &demux, config.input_result);
     if (status != KIRINO_OK)
       return status;
     worker->demux.reset(demux);

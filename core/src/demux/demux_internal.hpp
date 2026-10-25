@@ -150,7 +150,10 @@ struct KirinoDemux {
   void acquire_end();
   void suspend_acquisition(bool);
   uint64_t acquisition_elapsed() const;
-  void refresh_runs();
+  KirinoStatus admit_buffer(KirinoMediaKind, uint64_t bytes, uint64_t new_run_bytes = 0,
+                            const AVPacket *packet = nullptr);
+  KirinoStatus admit_run_storage(const AVStream &, const AVPacket *);
+  void refresh_runs(const AVPacket *packet = nullptr);
   std::shared_ptr<kirino::demux::Run> packet_run(const AVPacket &);
   void close_run(kirino::demux::Run &, KirinoDemuxRunEndReason);
   void release_closed_run(uint64_t);

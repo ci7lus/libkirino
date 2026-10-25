@@ -22,6 +22,59 @@ Demux open(fixture::MemorySource &memory, uint16_t service = 100) {
   return {demux, kirino_demux_destroy};
 }
 
+void compressed_storage_admission_covers_preparation_and_rejection() {
+  struct Admission {
+    bool accept = true;
+    size_t calls = 0, audio = 0, video = 0;
+    uint64_t peak = 0;
+  };
+
+  for (const bool accepted : {true, false}) {
+    fixture::MemorySource memory(fixture::multiplex(false));
+    auto source = memory.source();
+    Admission admission;
+    admission.accept = accepted;
+    KirinoDemuxConfig config{};
+    config.service_id = 100;
+    config.buffer_admission_context = &admission;
+    config.buffer_admission = [](void *context, KirinoMediaKind kind, uint64_t projected) {
+      auto &value = *static_cast<Admission *>(context);
+      ++value.calls;
+      value.audio += kind == KIRINO_MEDIA_AUDIO;
+      value.video += kind == KIRINO_MEDIA_VIDEO;
+      value.peak = std::max(value.peak, projected);
+      return value.accept ? KIRINO_OK : KIRINO_LIMIT;
+    };
+    KirinoDemux *raw = nullptr;
+    const auto status = kirino_demux_open(&source, &config, &raw);
+    Demux demux(raw, kirino_demux_destroy);
+    CHECK_GT(admission.calls, 0);
+    CHECK_GT(admission.peak, 0);
+    if (!accepted) {
+      CHECK_EQ(status, KIRINO_LIMIT);
+      CHECK(!demux);
+      CHECK_EQ(memory.references, 1);
+      continue;
+    }
+    CHECK_EQ(status, KIRINO_OK);
+    size_t packets = 0;
+    for (;;) {
+      KirinoPacket *packet = nullptr;
+      const auto next = kirino_demux_next(demux.get(), &packet);
+      Packet owned(packet, kirino_packet_release);
+      if (next == KIRINO_END)
+        break;
+      CHECK_EQ(next, KIRINO_OK);
+      CHECK(owned);
+      ++packets;
+      CHECK_LE(packets, 2000);
+    }
+    CHECK_GT(packets, 10);
+    CHECK_GT(admission.audio, 0);
+    CHECK_GT(admission.video, 0);
+  }
+}
+
 void packaging(size_t size, bool partial) {
   auto bytes = fixture::wrapping(fixture::multiplex(), size);
   if (partial)
@@ -691,6 +744,7 @@ int main() {
     wrapped_packets_and_seeks_share_source_origin();
     late_tot_survives_probe_rewind();
     default_pat_order();
+    compressed_storage_admission_covers_preparation_and_rejection();
     byte_seek_rejects_nonlinear_bootstrap();
     byte_seek_bounds_and_cancel();
     byte_seek_uses_physical_coordinates();

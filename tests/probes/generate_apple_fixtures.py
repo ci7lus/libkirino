@@ -3,6 +3,7 @@
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -263,6 +264,12 @@ def generate():
     add_captions(base, output / 'p5-drcs.ts', bitmap=True)
     add_captions(base, output / 'p5-expiring.ts', finite=True)
     add_captions(output / 'p5-captions.ts', output / 'p5-two-planes.ts', track_id=0x131, superimpose=True)
+
+
+    subprocess.run([sys.executable,
+                    str(ROOT / 'tests/probes/generate_compressed_budget_fixture.py'),
+                    str(output / 'compressed-budget-video.ts'), '--all-pictures'],
+                   check=True, timeout=120)
 
 
 if __name__ == '__main__':

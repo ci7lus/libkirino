@@ -183,7 +183,13 @@ int main(int argc, char **argv) {
         (path != "software" && path != "videotoolbox") ||
         (mono != "auto" && mono != "both" && mono != "main" && mono != "sub"))
       throw std::runtime_error("invalid probe arguments");
-    AVFormatContext *raw = nullptr;
+    AVFormatContext *raw = avformat_alloc_context();
+    if (!raw)
+      throw std::bad_alloc();
+    raw->probesize = 1024 * 1024;
+    raw->max_analyze_duration = 500000;
+    raw->duration_probesize = 256 * 1024;
+    raw->skip_estimate_duration_from_pts = 1;
     require(avformat_open_input(&raw, input.c_str(), nullptr, nullptr), "open input");
     std::unique_ptr<AVFormatContext, FormatDeleter> format(raw);
     require(avformat_find_stream_info(raw, nullptr), "stream info");

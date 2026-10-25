@@ -1,7 +1,7 @@
 --- a/libavcodec/parser.c
 +++ b/libavcodec/parser.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-22. */
++/* Modified by the libkirino project: 2026-10-22, 2026-10-26. */
 +
  /*
   * Audio and Video frame extraction
@@ -9,7 +9,7 @@
 --- a/libavcodec/parser.h
 +++ b/libavcodec/parser.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-22. */
++/* Modified by the libkirino project: 2026-10-22, 2026-10-26. */
 +
  /*
   * AVCodecParser prototypes and definitions
@@ -49,7 +49,7 @@
 --- a/libavformat/avformat.h
 +++ b/libavformat/avformat.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-22. */
++/* Modified by the libkirino project: 2026-10-22, 2026-10-26. */
 +
  /*
   * copyright (c) 2001 Fabrice Bellard
@@ -57,7 +57,7 @@
 --- a/libavformat/demux.c
 +++ b/libavformat/demux.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-22. */
++/* Modified by the libkirino project: 2026-10-22, 2026-10-26. */
 +
  /*
   * Core demuxing component
@@ -65,7 +65,7 @@
 --- a/libavformat/internal.h
 +++ b/libavformat/internal.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-22. */
++/* Modified by the libkirino project: 2026-10-22, 2026-10-26. */
 +
  /*
   * copyright (c) 2001 Fabrice Bellard
@@ -73,7 +73,7 @@
 --- a/libavformat/mpegts.c
 +++ b/libavformat/mpegts.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-19, 2026-10-22. */
++/* Modified by the libkirino project: 2026-10-19, 2026-10-22, 2026-10-26. */
 +
  /*
   * MPEG-2 transport stream (aka DVB) demuxer
@@ -81,7 +81,7 @@
 --- a/libavformat/mpegts.h
 +++ b/libavformat/mpegts.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-22. */
++/* Modified by the libkirino project: 2026-10-22, 2026-10-26. */
 +
  /*
   * MPEG-2 transport stream defines

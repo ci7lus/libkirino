@@ -14,6 +14,7 @@ final class NativeSchedulingTests: XCTestCase, @unchecked Sendable {
   }
   private func native<T: Sendable>(
     packetCount: Int = 0, recoveryMilliseconds: UInt32 = 0, path: String? = nil,
+    videoPacketBytes: Int = 0,
     _ body: @escaping @Sendable (OpaquePointer) throws -> T
   ) async throws -> T {
     let input = FileInput(
@@ -29,6 +30,7 @@ final class NativeSchedulingTests: XCTestCase, @unchecked Sendable {
           var source = reader.source
           var config = KirinoAppleWorkerConfig()
           config.max_packet_count = packetCount
+          config.max_video_packet_bytes = videoPacketBytes
           config.demux.max_recovery_milliseconds = recoveryMilliseconds
           var raw: OpaquePointer?
           XCTAssertEqual(kirino_apple_worker_open(&source, &config, &raw), KIRINO_OK)
@@ -138,6 +140,86 @@ final class NativeSchedulingTests: XCTestCase, @unchecked Sendable {
         if status == KIRINO_END { break }
       }
       XCTAssertEqual(restored, reference)
+    }
+  }
+  func testLargeFragmentedVideoUnderBytePressurePreservesCompleteAudio() async throws {
+    let path = "fixtures/compressed-budget-video.ts"
+    let reference = try await native(path: path) { worker in
+      var audio: [CMTime] = []
+      var ended = false
+      for _ in 0..<20000 {
+        var raw: OpaquePointer?
+        let status = receiveNextNativeMedia(worker, &raw)
+        if let raw {
+          if kirino_apple_media_view(raw)!.pointee.kind == KIRINO_MEDIA_AUDIO {
+            audio.append(
+              CMSampleBufferGetPresentationTimeStamp(
+                kirino_apple_media_sample(raw)!))
+          }
+          kirino_apple_media_release(raw)
+        }
+        if status == KIRINO_END {
+          ended = true
+          break
+        }
+        XCTAssertTrue(status == KIRINO_OK || status == KIRINO_AGAIN)
+      }
+      XCTAssertTrue(ended)
+      return audio
+    }
+    XCTAssertGreaterThan(reference.count, 40)
+    try await native(path: path, videoPacketBytes: 16 * 1024 * 1024) { worker in
+      var demand = KirinoAppleDemand(audio: true, video: false, position: KirinoTime())
+      var actual: [CMTime] = []
+      var final = KirinoAppleStepView()
+      for _ in 0..<20000 {
+        let status = kirino_apple_worker_step(worker, &demand, &final)
+        guard status == KIRINO_OK || status == KIRINO_AGAIN || status == KIRINO_END else {
+          XCTFail("large video assembly terminated audio: \(status.rawValue)")
+          break
+        }
+        if final.audio.available {
+          var raw: OpaquePointer?
+          XCTAssertEqual(
+            kirino_apple_worker_receive(
+              worker, KIRINO_MEDIA_AUDIO, final.audio.sequence, &raw), KIRINO_OK)
+          let media = try XCTUnwrap(raw)
+          actual.append(
+            CMSampleBufferGetPresentationTimeStamp(
+              kirino_apple_media_sample(media)!))
+          kirino_apple_media_release(media)
+        }
+        XCTAssertLessThanOrEqual(final.peak_video_packet_bytes, 16 * 1024 * 1024)
+        XCTAssertLessThanOrEqual(final.peak_audio_packet_bytes, 8 * 1024 * 1024)
+        if final.audio_drained { break }
+      }
+      XCTAssertTrue(final.audio_drained)
+      XCTAssertEqual(actual, reference)
+      XCTAssertGreaterThan(final.video_overflows, 0)
+      demand.audio = false
+      demand.video = true
+      var displayedOffers = 0
+      var ended = false
+      for _ in 0..<20000 {
+        let status = kirino_apple_worker_step(worker, &demand, &final)
+        if final.video.available {
+          var raw: OpaquePointer?
+          XCTAssertEqual(
+            kirino_apple_worker_receive(
+              worker, KIRINO_MEDIA_VIDEO, final.video.sequence, &raw), KIRINO_OK)
+          if let raw {
+            kirino_apple_media_release(raw)
+            displayedOffers += 1
+          }
+        }
+        if status == KIRINO_END {
+          ended = true
+          break
+        }
+        XCTAssertTrue(status == KIRINO_OK || status == KIRINO_AGAIN)
+      }
+      XCTAssertTrue(ended)
+      XCTAssertGreaterThan(displayedOffers, 0)
     }
   }
   func testUnchangedPMTPreservesUnavailableAudioSelection() async throws {

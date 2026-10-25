@@ -23,11 +23,11 @@
         },
         {
           "path": "dependencies/patches/ffmpeg/0004-mpegts-stream-retirement.patch",
-          "sha256": "877aa6ff1e270215d8cfdad726eb257a84db0a328197c60ed46f1240e3ba36b3"
+          "sha256": "70d4d2b278a3f9a77475979c93ebfc3b8d12def1c3ca618c388c24a804f71f5b"
         },
         {
           "path": "dependencies/patches/ffmpeg/0013-modified-source-notices.patch",
-          "sha256": "fe07530181679c714f3b54c9ee3a7c2de99d4331657a161c9fd7979d4d1a66a5"
+          "sha256": "eb581facc288b1a536162d6d4fe670b92bb94dec9758df822e88287efc8966fb"
         }
       ],
       "configure": [

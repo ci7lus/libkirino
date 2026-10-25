@@ -41,6 +41,14 @@ typedef struct {
    * Copied during open. The caller supplies the admitted timeline scope. */
   const KirinoDVRClockBinding *dvr_clock;
   const KirinoRecordingOrigin *recording_origin; /* Seed internal analysis before feed. */
+  /* Synchronous compressed-storage admission, including preparation and new
+   * streams. projected_bytes includes conservative FFmpeg peak storage and run
+   * ownership for this kind. Return OK to admit; any refusal becomes LIMIT.
+   * The callback may release caller-owned packets but must not reenter demux,
+   * read/seek the source, or retain the callback arguments. Context is borrowed
+   * through destroy, including failed open. */
+  void *buffer_admission_context;
+  KirinoStatus (*buffer_admission)(void *, KirinoMediaKind, uint64_t projected_bytes);
 } KirinoDemuxConfig;
 
 /* Single worker per handle; only cancel may run concurrently. Open retains the

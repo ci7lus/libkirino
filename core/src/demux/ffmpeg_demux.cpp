@@ -63,7 +63,56 @@ struct Operation {
 
   ~Operation() { io.end(); }
 };
+
+int admit_compressed_storage(void *opaque, AVMediaType native_kind, int64_t projected) {
+  auto &demux = *static_cast<KirinoDemux *>(opaque);
+  const auto media_kind = native_kind == AVMEDIA_TYPE_VIDEO      ? KIRINO_MEDIA_VIDEO
+                          : native_kind == AVMEDIA_TYPE_AUDIO    ? KIRINO_MEDIA_AUDIO
+                          : native_kind == AVMEDIA_TYPE_SUBTITLE ? KIRINO_MEDIA_CAPTION
+                                                                 : KIRINO_MEDIA_UNKNOWN;
+  if (projected < 0)
+    return AVERROR(ENOBUFS);
+  return demux.admit_buffer(media_kind, uint64_t(projected)) == KIRINO_OK ? 0 : AVERROR(ENOBUFS);
+}
 } // namespace
+
+KirinoStatus KirinoDemux::admit_buffer(KirinoMediaKind media_kind, uint64_t bytes,
+                                       uint64_t new_run_bytes, const AVPacket *packet) {
+  if (!config.buffer_admission)
+    return KIRINO_OK;
+  uint64_t packet_run_bytes = new_run_bytes;
+  auto add = [&](uint64_t value) {
+    if (value > UINT64_MAX - bytes)
+      return false;
+    bytes += value;
+    return true;
+  };
+  if (!add(new_run_bytes))
+    return KIRINO_LIMIT;
+  for (const auto &run : runs)
+    if (run->view.track.kind == media_kind) {
+      if (!add(run->owned_bytes))
+        return KIRINO_LIMIT;
+      if (!run->closed)
+        packet_run_bytes = std::max<uint64_t>(packet_run_bytes, run->owned_bytes);
+    }
+  for (const auto &closed : closed_runs)
+    if (const auto run = closed.owner.lock();
+        run && run->view.track.kind == media_kind && !add(run->owned_bytes))
+      return KIRINO_LIMIT;
+  if (packet) {
+    if (!add(packet->buf ? uint64_t(packet->buf->size) : uint64_t(packet->size)))
+      return KIRINO_LIMIT;
+    for (int i = 0; i < packet->side_data_elems; ++i)
+      if (!add(sizeof(AVPacketSideData)) || !add(packet->side_data[i].size))
+        return KIRINO_LIMIT;
+  }
+  if (!add(sizeof(KirinoPacket) + sizeof(AVPacket) + 64) || !add(packet_run_bytes))
+    return KIRINO_LIMIT;
+  return config.buffer_admission(config.buffer_admission_context, media_kind, bytes) == KIRINO_OK
+             ? KIRINO_OK
+             : KIRINO_LIMIT;
+}
 
 KirinoDemux::KirinoDemux(const KirinoSource &source, const KirinoDemuxConfig *requested)
     : io(source), config(requested ? *requested : KirinoDemuxConfig{}) {
@@ -221,6 +270,12 @@ KirinoStatus KirinoDemux::initialize() {
   format->flags |= AVFMT_FLAG_CUSTOM_IO;
   format->interrupt_callback = {
       [](void *c) { return static_cast<kirino::SourceIO *>(c)->interrupted() ? 1 : 0; }, &io};
+  if (config.buffer_admission) {
+    const auto status =
+        avformat_set_compressed_buffer_admission(format, admit_compressed_storage, this);
+    if (status < 0)
+      return error(status);
+  }
   // FFmpeg budgets compressed probe payload; AVIO budgets transport bytes,
   // including headers and retries. Leave headroom for sparse unknown PIDs.
   format->probesize =
@@ -233,6 +288,10 @@ KirinoStatus KirinoDemux::initialize() {
   format->duration_probesize =
       static_cast<int64_t>(std::min<uint64_t>(config.max_prepare_bytes / 8, 256 * 1024));
   format->skip_estimate_duration_from_pts = 1;
+  // Timing inspection consumes PES timestamps without waiting for codec guesses
+  // on PIDs encountered before their PAT/PMT in an endpoint window.
+  if (timing_inspection)
+    format->max_probe_packets = 1;
   auto result = avformat_open_input(&format, nullptr, av_find_input_format("mpegts"), nullptr);
   if (result < 0)
     return io.status() == KIRINO_END ? KIRINO_END : error(result);
@@ -352,7 +411,7 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
   uint64_t skipped = 0;
   auto refresh = [&] {
     try {
-      refresh_runs();
+      refresh_runs(packet->native);
       return true;
     } catch (const kirino::api::Error &error) {
       if (error.status != KIRINO_AGAIN)
@@ -421,7 +480,7 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
             uint64_t(previous) - uint64_t(now) > 1000000) {
           ++epoch;
           invalidate_runs(KIRINO_RUN_END_SEEK_INVALIDATION);
-          refresh_runs();
+          refresh_runs(packet->native);
           run = packet_run(*native);
           if (!run)
             return KIRINO_INVALID_DATA;

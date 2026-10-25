@@ -4,6 +4,41 @@ import KirinoPlayer
 import XCTest
 
 final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
+  func testResetReplacesAllRequestedDomains() async throws {
+    let session = await PlaybackSession()
+    let interests: Set<InformationInterest> = [
+      .input, .tracks, .services, .presentedProgram, .caption(.normal), .progress,
+    ]
+    let observation = try await session.observeInformation(interests)
+    var iterator = observation.makeAsyncIterator()
+    let first = try await iterator.next()
+    XCTAssertEqual(Set(first?.values.map(\.interest) ?? []), interests)
+    await session.stop()
+    let reset = try await iterator.next()
+    guard case .baseline = reset else { return XCTFail("reset must be a complete baseline") }
+    XCTAssertNotEqual(first?.scope, reset?.scope)
+    XCTAssertEqual(Set(reset?.values.map(\.interest) ?? []), interests)
+    XCTAssertNil(reset?.scope.sourceID)
+    await observation.cancel()
+  }
+  func testPublicConsumerAppliesOnlyChangedValues() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let session = await PlaybackSession()
+    _ = try await session.prepare(
+      .file(root.appendingPathComponent(".local/fixtures/p5-captions.ts")))
+    let observation = try await session.observeInformation([.tracks, .input])
+    var iterator = observation.makeAsyncIterator()
+    _ = try await iterator.next()
+    try await session.selectAudio(.disabled)
+    let changed = try await iterator.next()
+    XCTAssertEqual(changed?.values.map(\.interest), [.tracks])
+    let work = await session.informationWorkStatistics
+    XCTAssertEqual(work.programProjections, 0)
+    XCTAssertEqual(work.serviceMaterializations, 0)
+    await observation.cancel()
+    await session.stop()
+  }
   func testCaptionTrackReportsPlaneAndComponentIdentity() async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -23,7 +58,8 @@ final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let session = await PlaybackSession()
-    var notifications = session.informationUpdates().makeAsyncIterator()
+    let subscription = try await session.observeInformation([.caption(.normal)])
+    var notifications = subscription.makeAsyncIterator()
     _ = try await session.prepare(
       .file(root.appendingPathComponent(".local/fixtures/group2-captions.ts")))
     try await session.setVolume(2)
@@ -44,7 +80,7 @@ final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(
       receipt.superimpose.state, .available, "\(String(describing: receipt.superimpose.failure))")
     XCTAssertEqual(receipt.image?.size, CGSize(width: 3840, height: 2160))
-    let notice = await notifications.next()
+    let notice = try await notifications.next()
     XCTAssertNotNil(notice)
     await session.stop()
     XCTAssertEqual(receipt.caption.languageTag, 0)

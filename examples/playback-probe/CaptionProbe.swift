@@ -58,8 +58,11 @@ private func captionProbeError(_ reason: String) -> NSError {
     audible: options.audible)
   let session = await PlaybackSession()
   let notices = CaptionProbeNotices()
-  let updates = session.informationUpdates()
-  let observer = Task { for await _ in updates { await notices.changed() } }
+  let observer = Task {
+    let updates = try await session.observeInformation([.caption(.normal)])
+    defer { Task { await updates.cancel() } }
+    for try await _ in updates { await notices.changed() }
+  }
   defer { observer.cancel() }
   func save() throws {
     try FileManager.default.createDirectory(

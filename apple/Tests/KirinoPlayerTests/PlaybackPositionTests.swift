@@ -119,22 +119,18 @@ final class PlaybackPositionTests: XCTestCase, @unchecked Sendable {
       origin: .unobserved, capabilities: nil, scope: scope, state: .playing)
     XCTAssertNil(result.bytePosition)
   }
-  func testEightSubscribersAndNinthThrows() throws {
-    let updates = PositionUpdates()
-    let current = PlaybackPositionTracker().current
-    let streams = try (0..<8).map { _ in try updates.stream(initial: current) }
-    XCTAssertThrowsError(try updates.stream(initial: current))
-    withExtendedLifetime(streams) {}
-  }
   func testSubscriptionStartsWithAtomicCurrentValue() async throws {
     let output = await FakeOutput()
     let controlled = await AppleOutput(backend: output)
     let session = PlaybackSession(output: controlled, workerFactory: { FakeMediaWorker() })
-    let stream = try await session.positionUpdates()
+    let stream = try await session.observeInformation([.progress])
     var iterator = stream.makeAsyncIterator()
-    let first = await iterator.next()
-    XCTAssertEqual(first?.state, .idle)
-    XCTAssertNil(first?.sourceID)
+    let delivery = try await iterator.next()
+    guard case .progress(let first) = delivery?.values.first else {
+      return XCTFail("missing progress")
+    }
+    XCTAssertEqual(first.state, .idle)
+    XCTAssertNil(first.sourceID)
     let current = await session.position()
     XCTAssertEqual(first, current)
   }
@@ -164,18 +160,6 @@ final class PlaybackPositionTests: XCTestCase, @unchecked Sendable {
       scope: scope, state: .idle)
     XCTAssertNil(stopped.recordingStart.estimatedDate)
     XCTAssertNil(stopped.sourceID)
-  }
-  func testSlowSubscriberKeepsNewestOnly() async throws {
-    let updates = PositionUpdates()
-    var current = PlaybackPositionTracker().current
-    let stream = try updates.stream(initial: current)
-    for revision in 1...10 {
-      current.revision = UInt64(revision)
-      updates.publish(current)
-    }
-    var iterator = stream.makeAsyncIterator()
-    let result = await iterator.next()
-    XCTAssertEqual(result?.revision, 10)
   }
 
 }

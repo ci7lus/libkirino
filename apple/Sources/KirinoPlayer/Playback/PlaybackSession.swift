@@ -43,7 +43,6 @@ public actor PlaybackSession {
     let generation: UInt64
   }
   private var positionTracker = PlaybackPositionTracker()
-  private let positionNotifications = PositionUpdates()
   private var positionClock = PlaybackTime.invalid
   private func publishPosition(
     _ publication: NativeInformationPublication? = nil, sampleOverride: MediaSourceStamp? = nil,
@@ -64,7 +63,6 @@ public actor PlaybackSession {
       capabilities: p?.capabilities ?? catalog?.capabilities, scope: scope, state: state,
       approximateElapsed: ApproximateSeekPlanner.availability(recordingSeekContext()))
     if notify, value.revision != before {
-      positionNotifications.publish(value)
       informationProgressChanged(value, immediate: immediate)
     }
   }
@@ -74,10 +72,6 @@ public actor PlaybackSession {
     if token == generation { positionClock = PlaybackTime(clock, epoch: epoch) }
     publishPosition(informationPublication(), notify: false)
     return positionTracker.current
-  }
-  public func positionUpdates() async throws -> AsyncStream<PlaybackPositionSnapshot> {
-    _ = await position()
-    return try positionNotifications.stream(initial: positionTracker.current)
   }
   private var decodedSeekStart: MediaSourceStamp?
   private struct Seeking {
@@ -222,7 +216,6 @@ public actor PlaybackSession {
     guard token == generation else { throw BroadcastAccessError.stale }
     return value
   }
-  private nonisolated let informationNotifications = InformationUpdates()
   private var notifiedPresentation: PlaybackTime?
   private var informationPresentationRevision: UInt64 = 0
   private var informationTrackRevision: UInt64 = 0
@@ -248,19 +241,6 @@ public actor PlaybackSession {
     let p = informationPublication()
     publishPosition(p)
     informationChanged()
-    informationNotifications.publish(
-      observation: p?.stamp.observation ?? catalog?.observation,
-      revisions: InformationRevisions(
-        input: catalog?.capabilities.revision ?? 0,
-        tracks: informationTrackRevision,
-        serviceContent: p?.summary.typed_content_revision ?? 0,
-        serviceState: p?.summary.state_revision ?? 0,
-        clock: p?.summary.clock_mapping_revision ?? 0,
-        program: p?.summary.program_history_revision ?? 0,
-        presentation: informationPresentationRevision &+ epoch))
-  }
-  public nonisolated func informationUpdates() -> AsyncStream<InformationUpdate> {
-    informationNotifications.stream()
   }
   public func inputInformation() async -> InputInformationSnapshot { currentInputInformation() }
   private func currentInputInformation() -> InputInformationSnapshot {
@@ -545,11 +525,7 @@ public actor PlaybackSession {
   private var captionPump: Task<Void, Never>?
   private lazy var captionCoordinator = CaptionCoordinator(
     budget: captionBudget,
-    didConfirm: {
-      [hub = informationNotifications, invalidations = informationExecutor.invalidations] in
-      hub.presentationChanged()
-      invalidations.signal()
-    },
+    didConfirm: { [invalidations = informationExecutor.invalidations] in invalidations.signal() },
     apply: { [weak self] result in await self?.applyCaption(result) })
   public private(set) var userOperationRevision: UInt64 = 0
   private var audioRoute = AudioRouteCoordinator()
@@ -958,11 +934,7 @@ public actor PlaybackSession {
     captionPresentation = CaptionPresentationMailbox(
       apply: { $0.apply(to: overlay, surface: surface) },
       coverIsReady: { surface.coverIsReady },
-      didApply: {
-        [hub = informationNotifications, invalidations = informationExecutor.invalidations] in
-        hub.presentationChanged()
-        invalidations.signal()
-      })
+      didApply: { [invalidations = informationExecutor.invalidations] in invalidations.signal() })
     workerFactory = { MediaWorker(limits: chosen) }
     let stream = AsyncStream.makeStream(
       of: PlaybackEvent.self, bufferingPolicy: .bufferingNewest(32))
@@ -989,11 +961,7 @@ public actor PlaybackSession {
     captionOverlay = overlay
     captionPresentation = CaptionPresentationMailbox(
       apply: { $0.apply(to: overlay) },
-      didApply: {
-        [hub = informationNotifications, invalidations = informationExecutor.invalidations] in
-        hub.presentationChanged()
-        invalidations.signal()
-      })
+      didApply: { [invalidations = informationExecutor.invalidations] in invalidations.signal() })
     self.limits = limits
     captionBudget = CaptionBudget(limits: limits)
     pending = PendingMedia(limits: limits)

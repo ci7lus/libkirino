@@ -10,10 +10,14 @@ final class PublicPositionConsumerTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(value.seekCapabilities.approximateElapsed, .unavailable(.notPrepared))
     let mode: RecordingSeekMode = .approximate
     XCTAssertNotEqual(mode, .exact)
-    let updates: AsyncStream<PlaybackPositionSnapshot> = try await session.positionUpdates()
+    let updates: InformationObservation = try await session.observeInformation([.progress])
     var iterator = updates.makeAsyncIterator()
-    let first = await iterator.next()
-    XCTAssertEqual(first, value)
+    let first = try await iterator.next()
+    guard case .progress(let position) = first?.values.first else {
+      return XCTFail("missing progress")
+    }
+    XCTAssertEqual(position, value)
+    await updates.cancel()
     await session.stop()
   }
 }

@@ -13,6 +13,8 @@ struct RecordingSeekTimeline {
   var generation = UUID()
   var state: PlaybackState = .idle
   var snapshot: PlaybackPositionSnapshot?
+  var elapsedLabel = "unknown"
+  var durationLabel = "unknown"
   var mode = Mode.time
   var seekMode = RecordingSeekMode.exact
   var modeWasChosen = false
@@ -60,8 +62,14 @@ struct RecordingSeekTimeline {
       modeWasChosen = false
       seekMode = .exact
     }
+    let previousElapsed = elapsed?.rounded(.down)
+    let previousDuration = duration > 0 ? duration.rounded(.down) : nil
     snapshot = value
     state = value.state
+    if previousElapsed != elapsed?.rounded(.down) { elapsedLabel = recordingTimeLabel(elapsed) }
+    if previousDuration != (duration > 0 ? duration.rounded(.down) : nil) {
+      durationLabel = recordingTimeLabel(duration > 0 ? duration : nil)
+    }
     if !modeWasChosen, interaction == .following,
       state != .idle, state != .preparing, state != .failed
     {
@@ -193,28 +201,27 @@ struct SeekControls: View {
           )
           .monospacedDigit().font(.caption)
         } else if model.recordingSeek.interaction != .following {
-          Text("Seek to \(timeLabel(model.recordingSeek.selectedSeconds))")
+          Text("Seek to \(recordingTimeLabel(model.recordingSeek.selectedSeconds))")
             .monospacedDigit().font(.caption)
         }
         if model.recordingSeek.interaction == .seeking {
           Text("Seeking…").font(.caption)
         }
       }
-      Text(
-        "\(timeLabel(model.recordingSeek.elapsed)) / \(timeLabel(model.recordingSeek.duration > 0 ? model.recordingSeek.duration : nil))"
-      )
-      .monospacedDigit().font(.caption)
+      Text("\(model.recordingSeek.elapsedLabel) / \(model.recordingSeek.durationLabel)")
+        .monospacedDigit().font(.caption)
     }
   }
 
-  private func timeLabel(_ seconds: Double?) -> String {
-    guard let seconds, seconds.isFinite else { return "unknown" }
-    let rounded = max(seconds, 0).rounded(.down)
-    let hours = (rounded / 3600).rounded(.down)
-    let minutes = (rounded.truncatingRemainder(dividingBy: 3600) / 60).rounded(.down)
-    let remainder = rounded.truncatingRemainder(dividingBy: 60)
-    return hours > 0
-      ? String(format: "%.0f:%02.0f:%02.0f", hours, minutes, remainder)
-      : String(format: "%.0f:%02.0f", minutes, remainder)
-  }
+}
+
+private func recordingTimeLabel(_ seconds: Double?) -> String {
+  guard let seconds, seconds.isFinite else { return "unknown" }
+  let rounded = max(seconds, 0).rounded(.down)
+  let hours = (rounded / 3600).rounded(.down)
+  let minutes = (rounded.truncatingRemainder(dividingBy: 3600) / 60).rounded(.down)
+  let remainder = rounded.truncatingRemainder(dividingBy: 60)
+  return hours > 0
+    ? String(format: "%.0f:%02.0f:%02.0f", hours, minutes, remainder)
+    : String(format: "%.0f:%02.0f", minutes, remainder)
 }

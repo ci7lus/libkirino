@@ -69,14 +69,29 @@ import UniformTypeIdentifiers
   var selectionSummary = ""
   var receivedSummary = ""
   var shownSummary = ""
-  var receivedRevision: InformationStamp?
-  private var receivedState: InformationState?
-  private var receivedInformation: ServiceInformationSnapshot?
-  private var informationUpdate: InformationUpdate?
+  @ObservationIgnored private var informationScope: InformationScope?
+  @ObservationIgnored private var receivedInformation: ServiceContentValue?
+  @ObservationIgnored private var inputValue: InputInformationValue?
+  private func refreshInputSummary() {
+    guard let input = inputValue else { return }
+    let duration =
+      input.recordingTime?.duration.map {
+        String(format: "%.3f s", Double($0.value) / Double($0.timescale))
+      } ?? "unknown"
+    let range =
+      recordingSeek.snapshot?.knownTimeRange.map {
+        String(
+          format: "%.3f–%.3f s", Double($0.start.value) / Double($0.start.timescale),
+          Double($0.end.value) / Double($0.end.timescale))
+      } ?? "unknown"
+    let text =
+      "Input: \(String(describing: input.format?.outer)) / \(String(describing: input.format?.inner)); bytes \(input.byteLength.map(String.init) ?? "unknown"); duration \(duration) (\(String(describing: input.recordingTime?.confidence))); seek \(String(describing: input.timeSeek)), range \(range)"
+    if inputSummary != text { inputSummary = text }
+  }
   private func refreshReceivedSummary() {
     let label = "Received selected service p/f: "
     guard let received = receivedInformation, let catalog,
-      received.stamp.observation?.source == catalog.sourceID,
+      informationScope?.sourceID == catalog.sourceID,
       let service = received.services.first(where: { $0.actual && $0.id == catalog.serviceID }
       )
     else {
@@ -89,7 +104,7 @@ import UniformTypeIdentifiers
         && (service.originalNetworkID == nil
           || $0.originalNetworkID == service.originalNetworkID)
     }
-    receivedSummary =
+    let text =
       label
       + [false, true].map { following in
         let names = programs.filter { $0.following == following }.flatMap {
@@ -98,62 +113,43 @@ import UniformTypeIdentifiers
         return
           "\(following ? "Following" : "Current"): \(names.isEmpty ? "unknown" : names)"
       }.joined(separator: " / ")
+    if receivedSummary != text { receivedSummary = text }
   }
 
-  private func refreshInformation(_ session: PlaybackSession, update: InformationUpdate) async {
+  private func applyInformation(_ delivery: InformationDelivery) {
     performanceInformationUpdates += 1
     performanceUIUpdates += 1
-    let previous = informationUpdate
-    let scopeChanged = previous == nil || previous?.observation != update.observation
-    if scopeChanged || previous?.revisions.input != update.revisions.input
-      || previous?.revisions.clock != update.revisions.clock
-    {
-      let input = await session.inputInformation()
-      let duration =
-        input.recordingTime?.duration.map {
-          String(format: "%.3f s", Double($0.value) / Double($0.timescale))
-        } ?? "unknown"
-      let range =
-        input.capabilities?.knownTimeRange.map {
-          String(
-            format: "%.3f–%.3f s", Double($0.start.value) / Double($0.start.timescale),
-            Double($0.end.value) / Double($0.end.timescale))
-        } ?? "unknown"
-      inputSummary =
-        "Input: \(String(describing:input.format?.outer)) / \(String(describing:input.format?.inner)); bytes \(input.capabilities?.byteLength.map(String.init) ?? "unknown"); duration \(duration) (\(String(describing:input.recordingTime?.confidence))); seek \(String(describing:input.capabilities?.timeSeek)), range \(range)"
-    }
-    if scopeChanged || previous?.revisions.tracks != update.revisions.tracks {
-      let tracks = await session.trackInformation()
-      selectionSummary =
-        "Audio: \(tracks.audioSelection.requested) → \(String(describing:tracks.audioSelection.appliedTrack?.value)) (\(tracks.audioSelection.availability)); video: \(tracks.videoSelection.requested) → \(String(describing:tracks.videoSelection.appliedTrack?.value)) (\(tracks.videoSelection.availability))"
-    }
-    if scopeChanged || previous?.revisions.serviceContent != update.revisions.serviceContent
-      || previous?.revisions.serviceState != update.revisions.serviceState
-      || receivedState == .limited
-    {
-      let received = await session.serviceInformation()
-      if received.stamp != receivedRevision || received.state != receivedState {
-        receivedRevision = received.stamp
-        receivedState = received.state
+    informationScope = delivery.scope
+    for value in delivery.values {
+      switch value {
+      case .input(let input):
+        inputValue = input
+        refreshInputSummary()
+      case .tracks(let tracks):
+        let text =
+          "Audio: \(tracks.audioSelection.requested) → \(String(describing: tracks.audioSelection.appliedTrack?.value)) (\(tracks.audioSelection.availability)); video: \(tracks.videoSelection.requested) → \(String(describing: tracks.videoSelection.appliedTrack?.value)) (\(tracks.videoSelection.availability))"
+        if selectionSummary != text { selectionSummary = text }
+      case .services(let received):
         receivedInformation = received
         refreshReceivedSummary()
+      case .presentedProgram(let shown):
+        let text =
+          "Displayed (\(shown.state)): "
+          + (shown.present?.shortEvents.map {
+            "\($0.language): \($0.name.utf8)"
+          }.joined(separator: " / ") ?? "unknown")
+        if shownSummary != text { shownSummary = text }
+      case .caption(.normal, let caption):
+        let text =
+          "Caption: \(caption.caption.text ?? String(describing: caption.caption.state)); superimpose: \(caption.superimpose.text ?? String(describing: caption.superimpose.state))"
+        if captionSummary != text { captionSummary = text }
+      case .progress(let position):
+        performancePositionUpdates += 1
+        recordingSeek.receive(position)
+        refreshInputSummary()
+      case .caption(.pictureInPicture, _), .acquisitionDetails: break
       }
     }
-    if scopeChanged || previous?.revisions.presentation != update.revisions.presentation
-      || previous?.revisions.clock != update.revisions.clock
-      || previous?.revisions.program != update.revisions.program
-      || previous?.revisions.tracks != update.revisions.tracks
-    {
-      let caption = await session.captionInformation()
-      captionSummary =
-        "Caption: \(caption.caption.text ?? String(describing: caption.caption.state)); superimpose: \(caption.superimpose.text ?? String(describing: caption.superimpose.state))"
-      let shown = await session.presentedProgramInformation()
-      shownSummary =
-        "Displayed (\(shown.state)): "
-        + (shown.present?.shortEvents.map { "\($0.language): \($0.name.utf8)" }.joined(
-          separator: " / ") ?? "unknown")
-    }
-    informationUpdate = update
   }
 
   func start() async {
@@ -190,10 +186,13 @@ import UniformTypeIdentifiers
       }
     #endif
     let information = Task {
-      for await update in session.informationUpdates() {
-        await refreshInformation(session, update: update)
-        await refreshDVR()
-      }
+      do {
+        let observation = try await session.observeInformation([
+          .input, .tracks, .services, .presentedProgram, .caption(.normal), .progress,
+        ])
+        defer { Task { await observation.cancel() } }
+        for try await delivery in observation { applyInformation(delivery) }
+      } catch { status = String(describing: error) }
     }
     let broadcast = Task {
       while !Task.isCancelled {
@@ -220,15 +219,6 @@ import UniformTypeIdentifiers
         } catch { try? await Task.sleep(for: .seconds(1)) }
       }
     }
-    let positions = Task {
-      do {
-        for await value in try await session.positionUpdates() {
-          performancePositionUpdates += 1
-          performanceUIUpdates += 1
-          recordingSeek.receive(value)
-        }
-      } catch { status = String(describing: error) }
-    }
     let performance = Task {
       await PlaybackPerformanceRun.runIfRequested(model: self, session: session)
     }
@@ -236,7 +226,6 @@ import UniformTypeIdentifiers
       information.cancel()
       broadcast.cancel()
       presentation.cancel()
-      positions.cancel()
       performance.cancel()
     }
     for await event in await session.events() {

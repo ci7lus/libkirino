@@ -34,7 +34,6 @@ public struct PlaybackPositionSnapshot: Sendable, Equatable {
   public let seekCapabilities: PlaybackSeekCapabilities
   public internal(set) var knownTimeRange: SeekTimeRange? = nil
 }
-public enum PlaybackPositionSubscriptionError: Error, Sendable { case subscriberLimit }
 
 public struct ByteSeekResult: Sendable, Equatable {
   public let requestedFraction: Double

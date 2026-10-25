@@ -193,30 +193,6 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
       previous = value
     }
   }
-  func testSlowSubscriberCoalescesAllRevisionsAndHasFiniteSlots() async throws {
-    let hub = InformationUpdates()
-    let stream = hub.stream()
-    for i in 1...10000 {
-      hub.publish(
-        observation: nil,
-        revisions: InformationRevisions(
-          input: UInt64(i), tracks: UInt64(i), serviceContent: UInt64(i),
-          serviceState: UInt64(i), clock: UInt64(i), presentation: UInt64(i)))
-    }
-    var it = stream.makeAsyncIterator()
-    let latest = await it.next()
-    inputAssertEqual(latest?.sequence, 10000)
-    inputAssertEqual(latest?.revisions.serviceContent, 10000)
-    XCTAssertTrue(latest?.resynchronizationRequired ?? false)
-    var held: [AsyncStream<InformationUpdate>] = [stream]
-    for _ in 0..<7 { held.append(hub.stream()) }
-    var overflow = hub.stream().makeAsyncIterator()
-    let exceeded = await overflow.next()
-    let end = await overflow.next()
-    XCTAssertTrue(exceeded?.subscriberLimitReached ?? false)
-    XCTAssertNil(end)
-    withExtendedLifetime(held) {}
-  }
   func testRetainedCopyBudgetRejectsNewConversionWithoutBreakingOldValue() async throws {
     let a = try analysis()
     defer { kirino_analysis_destroy(a) }
@@ -334,8 +310,8 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    var streams: [AsyncStream<InformationUpdate>] = []
-    for _ in 0..<8 { streams.append(session.informationUpdates()) }
+    var streams: [InformationObservation] = []
+    for _ in 0..<8 { streams.append(try await session.observeInformation([.acquisitionDetails])) }
     _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(3)
@@ -447,16 +423,24 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
     let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/unused.ts")))
-    let updates = session.informationUpdates()
+    let updates = try await session.observeInformation([.acquisitionDetails])
     let observed = Task {
-      for await u in updates { if u.revisions.serviceContent == 100 { return true } }
+      for try await u in updates {
+        if u.values.contains(where: {
+          if case .acquisitionDetails(let v) = $0 { return v.services.state == .available }
+          return false
+        }) {
+          return true
+        }
+      }
       return false
     }
     var q = KirinoAcquisitionSummary()
     q.observation = KirinoObservationID(
       source: KirinoSourceID(value: catalog.sourceID.value),
-      acquisition_epoch: catalog.observation.acquisitionEpoch)
-    q.typed_content_revision = 100
+      acquisition_epoch: catalog.observation.acquisitionEpoch + 1)
+    q.services.state = KIRINO_ACQUISITION_AVAILABLE
+    q.state_revision = 100
     let generation = await session.generation
     worker.information?.publish(
       NativeInformationPublication(
@@ -464,7 +448,7 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
         time: RecordingTimeInformation(.init()), si: nil, clock: nil))
     try await Task.sleep(for: .milliseconds(200))
     observed.cancel()
-    inputAssertTrue(await observed.value)
+    inputAssertTrue(try await observed.value)
     await session.stop()
   }
   @OutputActor func testTrackRevisionIncludesAppliedAvailabilityAtUnchangedRequestRevision()

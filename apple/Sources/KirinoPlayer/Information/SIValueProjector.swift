@@ -19,6 +19,10 @@ private struct CopyPlan {
     add(t.raw_size)
     add(t.utf8_size * 3)
   }
+  mutating func content<T>(_ type: T.Type, count: Int) {
+    let (n, overflow) = count.multipliedReportingOverflow(by: MemoryLayout<T>.stride * 3 + 128)
+    add(overflow ? Int.max : n)
+  }
   mutating func item(_ i: KirinoSIExtendedItemView) {
     text(i.description)
     text(i.value)
@@ -26,6 +30,7 @@ private struct CopyPlan {
   }
   mutating func event(_ v: KirinoSIEventView) {
     add(MemoryLayout<BroadcastProgram>.stride * 3 + 256)
+    content(BroadcastProgramContent.self, count: 1)
     array(v.short_events, v.short_event_count)
     for i in buffer(v.short_events, v.short_event_count) {
       text(i.name)
@@ -63,6 +68,7 @@ enum SIValueProjector {
       && old?.stamp.contentRevision == stamp.contentRevision && old?.state != .limited
       && old?.programState != .limited
     if !shared {
+      plan.content(BroadcastServiceContent.self, count: v.service_details_count + v.service_count)
       plan.array(v.service_details, v.service_details_count)
       for s in buffer(v.service_details, v.service_details_count) {
         plan.text(s.provider)
@@ -75,6 +81,7 @@ enum SIValueProjector {
         for component in buffer(service.components, service.component_count) {
           plan.array(component.languages, component.language_count)
         }
+        plan.content(ServiceComponentContent.self, count: service.component_count)
       }
       for e in buffer(v.events, v.event_count) { plan.event(e) }
     }

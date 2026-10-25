@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreGraphics
+import Foundation
+import KirinoAppleBridge
+import XCTest
+
+@testable import KirinoPlayer
+
+final class SemanticInformationTests: XCTestCase {
+  private func program(
+    at pts: Int64, lower: Int64, upper: Int64,
+    reason: ProgramProjectionReason = .none
+  ) -> PresentedProgramInformation {
+    PresentedProgramInformation(
+      stamp: .init(), identity: nil, programAcquisition: .available,
+      programAcquisitionReasons: 0, state: .known, reason: reason,
+      presented: .init(value: pts, timescale: 1000),
+      utcLower: .init(value: lower, timescale: 1000),
+      utcUpper: .init(value: upper, timescale: 1000), utcUncertainty: .invalid,
+      validBegin: .init(value: 0, timescale: 1000, epoch: 1),
+      validEnd: .init(value: 60000, timescale: 1000, epoch: 1),
+      lowerUTCWitness: nil, upperUTCWitness: nil, programObservedOffset: 0,
+      sourceOriginProven: true, present: nil, following: nil)
+  }
+  func testEvidenceChangesDoNotChangeContent() {
+    var q = KirinoAcquisitionSummary()
+    let a = InputInformationSnapshot(
+      stamp: .init(q), state: .unobserved,
+      format: nil, capabilities: nil, recordingTime: nil, recordingStart: .unobserved)
+    q.content_revision = 100
+    q.state_revision = 101
+    q.clock_mapping_revision = 102
+    let b = InputInformationSnapshot(
+      stamp: .init(q), state: .unobserved,
+      format: nil, capabilities: nil, recordingTime: nil, recordingStart: .unobserved)
+    XCTAssertEqual(SemanticInformation.input(a), SemanticInformation.input(b))
+    let id = PlaybackTrackID(sourceID: PlaybackSourceID(value: 1), value: 2)
+    let first = PlaybackTrack(id: id, kind: .video, codec: .mpeg2, observedOffset: 10)
+    let next = PlaybackTrack(id: id, kind: .video, codec: .mpeg2, observedOffset: 100)
+    XCTAssertEqual(TrackContent(first), TrackContent(next))
+  }
+  func testClockOffsetsAndFixedValidityDoNotMoveWithPTS() {
+    let first = SemanticInformation.program(program(at: 1000, lower: 10000, upper: 11000))
+    let moved = SemanticInformation.program(program(at: 2000, lower: 11000, upper: 12000))
+    let tighter = SemanticInformation.program(program(at: 2000, lower: 11100, upper: 12000))
+    XCTAssertEqual(first, moved)
+    XCTAssertNotEqual(first, tighter)
+  }
+  func testSameTitleDoesNotHideQualitySelectionOrDescriptorChanges() throws {
+    XCTAssertNotEqual(
+      SemanticInformation.program(program(at: 1000, lower: 10000, upper: 11000)),
+      SemanticInformation.program(program(at: 1000, lower: 10000, upper: 11000, reason: .conflict)))
+    let pending = TrackSelectionValue(.initialVideo)
+    let disabled = SelectionSnapshot(
+      requested: .disabled, dualMono: nil,
+      requestedRevision: 1, appliedRevision: 1, appliedTrack: nil, availability: .disabled,
+      reason: nil)
+    XCTAssertNotEqual(pending, TrackSelectionValue(disabled))
+    var config = KirinoAnalysisConfig()
+    var analysis: OpaquePointer?
+    XCTAssertEqual(kirino_analysis_create(&config, &analysis), KIRINO_OK)
+    let a = try XCTUnwrap(analysis)
+    defer { kirino_analysis_destroy(a) }
+    var snapshot: OpaquePointer?
+    XCTAssertEqual(kirino_analysis_snapshot(a, 0, &snapshot), KIRINO_OK)
+    let si = try XCTUnwrap(snapshot)
+    defer { kirino_si_snapshot_release(si) }
+    let storage = try XCTUnwrap(InformationStorage(si: si, bytes: 4096))
+    func descriptor(_ bytes: [UInt8]) -> BroadcastDescriptor {
+      bytes.withUnsafeBufferPointer { b in
+        var v = KirinoSIDescriptorView()
+        v.tag = 0xf1
+        v.raw = b.baseAddress
+        v.raw_size = b.count
+        return BroadcastDescriptor(v, storage)
+      }
+    }
+    XCTAssertNotEqual(descriptor([1, 2, 3]), descriptor([1, 2, 4]))
+  }
+  func testSameCaptionTextDoesNotHidePlacementChanges() throws {
+    let bytes = Data([255, 0, 0, 255]) as CFData
+    let provider = try XCTUnwrap(CGDataProvider(data: bytes))
+    let pixel = try XCTUnwrap(
+      CGImage(
+        width: 1, height: 1, bitsPerComponent: 8,
+        bitsPerPixel: 32, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+        provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+    func value(x: CGFloat) -> CaptionInformationValue {
+      let image = CaptionImage(
+        start: .invalid, end: .invalid, size: CGSize(width: 10, height: 10),
+        regions: [.init(rect: CGRect(x: x, y: 0, width: 1, height: 1), image: pixel)])
+      let receipt = AppliedCaptionSnapshot(
+        scope: .init(generation: 1, revision: 0),
+        sequence: 1, image: image, position: nil)
+      return SemanticInformation.caption(receipt, output: .normal)
+    }
+    XCTAssertEqual(value(x: 0), value(x: 0))
+    XCTAssertNotEqual(value(x: 0), value(x: 1))
+  }
+  func testRetransmittedVersionAndOffsetsShareTheSameServiceContent() throws {
+    var config = KirinoAnalysisConfig()
+    config.mode = KIRINO_ANALYSIS_CONTINUOUS
+    var raw: OpaquePointer?
+    XCTAssertEqual(kirino_analysis_create(&config, &raw), KIRINO_OK)
+    let analysis = try XCTUnwrap(raw)
+    defer { kirino_analysis_destroy(analysis) }
+    var fixture = InformationFixture()
+    fixture.headers()
+    fixture.events()
+    XCTAssertEqual(fixture.feed(analysis, offset: 0), KIRINO_OK)
+    func snapshot() throws -> ServiceContentValue {
+      var handle: OpaquePointer?
+      XCTAssertEqual(kirino_analysis_snapshot(analysis, 0, &handle), KIRINO_OK)
+      let si = try XCTUnwrap(handle)
+      defer { kirino_si_snapshot_release(si) }
+      return SemanticInformation.services(SIValueProjector.services(si))
+    }
+    let before = try snapshot()
+    var next = InformationFixture()
+    next.continuity = fixture.continuity
+    next.events(version: 1)
+    XCTAssertEqual(next.feed(analysis, offset: UInt64(fixture.data.count)), KIRINO_OK)
+    let after = try snapshot()
+    XCTAssertFalse(before.programs.isEmpty)
+    XCTAssertEqual(before.programs, after.programs)
+    XCTAssertEqual(before.services, after.services)
+  }
+}

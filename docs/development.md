@@ -11,6 +11,15 @@ Apple SiliconのMacでは次のコマンドでSDKとアプリをビルドし、K
 open .local/build/package-consumer/xcode/Build/Products/Debug/KirinoTest.app
 ```
 
+## 再生情報の比較用コードを生成する
+
+`InformationContent.swift`は`PlaybackTypes.swift`と`InformationSnapshot.swift`の公開フィールドから生成します。生成と照合にはswift-format 602.0.0とリポジトリ直下の`.swift-format`を使います。通常のビルドには生成済みのファイルを使います。
+
+```sh
+python3 scripts/generate_information_content.py
+python3 scripts/generate_information_content.py --check
+```
+
 ## 変更に対応する試験を実行する
 
 個別に実行する場合は、macOS用の依存とコアを先にビルドします。下記はApple Silicon向けです。

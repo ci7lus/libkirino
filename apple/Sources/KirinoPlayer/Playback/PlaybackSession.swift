@@ -430,6 +430,7 @@ public actor PlaybackSession {
 
   public private(set) var state = PlaybackState.idle
   private(set) var generation: UInt64 = 0
+  private(set) var recordingSeekRate: RecordingSeekRate?
   private(set) var epoch: UInt64 = 0 {
     didSet { if oldValue != epoch { broadcastControl.invalidatePresentation() } }
   }
@@ -1270,6 +1271,7 @@ public actor PlaybackSession {
   private func beginOperation(
     _ state: PlaybackState, presentation: OperationPresentation = .clear
   ) -> (UInt64, Task<Void, Never>) {
+    recordingSeekRate = nil
     generation &+= 1
     epoch &+= 1
     Task { [pipBranch, generation] in
@@ -2510,6 +2512,18 @@ public actor PlaybackSession {
           ? progress.epochStart.cmTime : await output.currentTime
         _ = await adoptNativeEpoch(progress.epoch, at: position)
       }
+      if let rate = progress.seekRate, rate.scope.generation == generation,
+        rate.scope.nativeEpoch == nativeEpoch,
+        rate.scope.observation.source == source?.sourceID,
+        rate.value == nil
+          || (rate.scope.track
+            == (enabledSeekKind == .video
+              ? videoSelectionSnapshot.appliedTrack : audioSelectionSnapshot.appliedTrack)
+            && rate.scope.mediaRevision
+              == (enabledSeekKind == .video ? videoRevision : audioRevision))
+      {
+        recordingSeekRate = rate
+      }
       if progress.audioRevision == audioRevision, progress.audioDrained {
         audioSupply.phase = .drained
       }
@@ -2754,6 +2768,7 @@ public actor PlaybackSession {
     guard incoming >= previous else { return false }
     guard incoming != previous else { return true }
     nativeEpoch = incoming
+    recordingSeekRate = nil
     publishAdmission()
     guard position.isNumeric else {
       fail(.invalidValue)

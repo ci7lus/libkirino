@@ -645,6 +645,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         publishInformation(force: status == KIRINO_END || status == KIRINO_OK)
         publishSelection()
         let progress = WorkerProgress(
+          seekRate: RecordingSeekRate(view.seek_rate, generation: generation),
           epoch: view.epoch, audioDrained: view.audio_drained,
           videoDrained: view.video_drained, inputBytes: view.input_bytes,
           audioRevision: lastResult?.outputRevision ?? 0,
@@ -660,6 +661,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           || lastProgress!.videoOverflows != progress.videoOverflows
           || lastProgress!.inputBytes != progress.inputBytes
           || lastProgress!.metrics != progress.metrics
+          || lastProgress!.seekRate != progress.seekRate
         {
           guard events.send(.progress(progress, generation: generation)) else { return }
           lastProgress = progress

@@ -5,6 +5,7 @@
 #include "demux/demux_internal.hpp"
 #include "kirino_deinterlace.h"
 #include "timing/clock_map.hpp"
+#include "timing/seek_rate.hpp"
 #import <Foundation/Foundation.h>
 #include <algorithm>
 #include <chrono>
@@ -360,6 +361,7 @@ struct KirinoAppleWorker {
 
   uint64_t generation = 0;
   uint64_t work_revision = 0;
+  kirino::timing::SeekRateObserver seek_rate;
   bool initial_admission = true;
   KirinoAudioSelectionCommand audio_command{}, video_command{};
   KirinoSelectionResult audio_result{}, video_result{};
@@ -1545,6 +1547,7 @@ struct KirinoAppleWorker {
           auto updated = update_pipeline(packet);
           if (updated != KIRINO_OK)
             return updated;
+          observe_rate(observed.get());
           remember(observed.get());
           if (packet) {
             observe_captions(packet.get());
@@ -1566,9 +1569,62 @@ struct KirinoAppleWorker {
     return KIRINO_AGAIN;
   }
 
+  kirino::timing::SeekRateScope rate_scope() {
+    auto *primary = lane(KIRINO_MEDIA_VIDEO);
+    if (!primary)
+      primary = lane(KIRINO_MEDIA_AUDIO);
+    kirino::timing::SeekRateScope scope{};
+    if (common)
+      scope.observation = kirino_media_catalog_view(common.get())->observation;
+    scope.native_epoch = decode_config.epoch;
+    if (catalog)
+      scope.service_id = kirino_catalog_view(catalog.get())->selected_service_id;
+    if (primary) {
+      scope.track = primary->public_id;
+      scope.media_revision = primary->media_revision;
+    }
+    return scope;
+  }
+
+  void observe_rate(const KirinoPacket *packet) {
+    const auto scope = rate_scope();
+    const auto &view = *kirino_packet_view(packet);
+    if (same_identity(public_id(view.track_id), scope.track))
+      seek_rate.observe({scope, view.dts, view.pts, view.physical_offset});
+  }
+
   void view(KirinoAppleStepView &out) {
     out = {};
     out.epoch = decode_config.epoch;
+    const auto scope = rate_scope();
+    const auto previous = seek_rate.snapshot().scope;
+    if (scope.observation.source.value != previous.observation.source.value ||
+        scope.observation.acquisition_epoch != previous.observation.acquisition_epoch ||
+        scope.native_epoch != previous.native_epoch || scope.service_id != previous.service_id ||
+        !same_identity(scope.track, previous.track) ||
+        scope.media_revision != previous.media_revision)
+      seek_rate.reset(scope);
+    const auto rate = seek_rate.snapshot();
+    out.seek_rate = {rate.revision,
+                     scope.observation,
+                     scope.native_epoch,
+                     scope.service_id,
+                     scope.track,
+                     scope.media_revision,
+                     false,
+                     0,
+                     0,
+                     {},
+                     -1};
+    if (rate.value) {
+      out.seek_rate.available = true;
+      out.seek_rate.byte_delta = rate.value->byte_delta;
+      out.seek_rate.interval_us = rate.value->interval_us;
+      if (rate.value->anchor) {
+        out.seek_rate.anchor_pts = rate.value->anchor->pts;
+        out.seek_rate.anchor_offset = rate.value->anchor->physical_offset;
+      }
+    }
     out.input_bytes = input.total;
     out.video_overflows = video_overflows;
     out.produced_audio_buffers = produced_audio_buffers;

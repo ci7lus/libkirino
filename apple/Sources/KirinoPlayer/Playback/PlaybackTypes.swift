@@ -245,6 +245,7 @@ struct WorkerMetrics: Sendable, Equatable {
   }
 }
 struct WorkerProgress: Sendable {
+  var seekRate: RecordingSeekRate? = nil
   let epoch: UInt64
   let audioDrained, videoDrained: Bool
   let inputBytes: UInt64

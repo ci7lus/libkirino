@@ -112,7 +112,21 @@ typedef struct {
 } KirinoAppleMediaOffer;
 
 typedef struct {
+  uint64_t revision;
+  KirinoObservationID observation;
   uint64_t epoch;
+  uint16_t service_id;
+  KirinoTrackID track;
+  uint64_t media_revision;
+  bool available;
+  uint64_t byte_delta, interval_us;
+  KirinoTime anchor_pts;
+  int64_t anchor_offset;
+} KirinoAppleSeekRateInfo;
+
+typedef struct {
+  uint64_t epoch;
+  KirinoAppleSeekRateInfo seek_rate;
   KirinoAppleMediaOffer audio, video;
   bool audio_drained, video_drained;
   bool did_work;

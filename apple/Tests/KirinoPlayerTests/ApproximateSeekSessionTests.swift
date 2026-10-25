@@ -44,11 +44,14 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
   }
   func testOrdinaryPrepareDoesNotAdmitSeek() async throws {
     let worker = FakeMediaWorker(kinds: [.video])
-    worker.automaticallyAcknowledgeSelection = false
+    worker.automaticallyAcknowledgeInitialSelection = false
     let (output, backend) = await output()
     let session = PlaybackSession(output: output, workerFactory: { worker })
     let prepare = Task { try await session.prepare(.file(URL(fileURLWithPath: "/fixture"))) }
     await until { worker.latestVideoSelection != nil }
+    try await Task.sleep(for: .milliseconds(20))
+    inputAssertEqual(await session.state, .preparing)
+    inputAssertEqual(await session.videoSelectionSnapshot.availability, .pending)
     let generation = await session.generation
     let flushes = await backend.physicalFlushCount
     do {

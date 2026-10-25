@@ -20,6 +20,7 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   private var videoSelection: VideoSelectionCommand?
   var latestVideoSelection: VideoSelectionCommand? { lock.withLock { videoSelection } }
   var automaticallyAcknowledgeSelection = true
+  var automaticallyAcknowledgeInitialSelection = true
   var latestAudioSelection: AudioSelectionCommand? { lock.withLock { selection } }
   private(set) var startedGeneration: UInt64 = 0
   private(set) var startedSeek: RecordingSeekTarget?
@@ -123,7 +124,10 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
       selection = command
       return preparedCatalog
     }
-    guard let catalog, automaticallyAcknowledgeSelection || command.requestRevision == 0 else {
+    guard let catalog,
+      command.requestRevision == 0
+        ? automaticallyAcknowledgeInitialSelection : automaticallyAcknowledgeSelection
+    else {
       return
     }
     let track: PlaybackTrackID?
@@ -165,7 +169,10 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
       videoSelection = command
       return preparedCatalog
     }
-    guard let catalog, automaticallyAcknowledgeSelection || command.requestRevision == 0 else {
+    guard let catalog,
+      command.requestRevision == 0
+        ? automaticallyAcknowledgeInitialSelection : automaticallyAcknowledgeSelection
+    else {
       return
     }
     let track: PlaybackTrackID?

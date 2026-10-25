@@ -24,7 +24,7 @@ final class RemoteRecordingInput: @unchecked Sendable {
     self.serviceID = serviceID
     cache = try RemoteRecordingCache(identity: identity, configuration: configuration)
   }
-  func openFresh() async throws -> OpenedInput {
+  func openFresh(deferredUntilSeek: Bool = false) async throws -> OpenedInput {
     let old = lock.withLock { input }
     old?.cancel()
     await old?.join()
@@ -32,7 +32,7 @@ final class RemoteRecordingInput: @unchecked Sendable {
       guard !closed else { throw InputFailure.cancelled }
       let driver = HTTPInput(
         request: request, capacity: capacity, expected: baseline,
-        connectionTimeout: connectionTimeout)
+        connectionTimeout: connectionTimeout, deferredUntilSeek: deferredUntilSeek)
       input = driver
       tail = 0
       revision += 1
@@ -73,6 +73,7 @@ final class RemoteRecordingInput: @unchecked Sendable {
       identityEvidence: reader.identityWitness.evidence, connection: lock.withLock { revision },
       isPrimary: true, dvrClock: clock)
   }
+  var currentHTTPInput: HTTPInput? { lock.withLock { input } }
   var capabilities: InputCapabilities {
     lock.withLock { input?.capabilities ?? .init(finite: true, seekable: false, length: nil) }
   }
@@ -98,7 +99,7 @@ final class RemoteRecordingInput: @unchecked Sendable {
     else {
       return KirinoSeekResult(status: KIRINO_UNSUPPORTED, actual_offset: -1)
     }
-    if position == tail || cache.copy(at: position, maximum: 1) != nil {
+    if input.hasValidatedResponse, position == tail || cache.copy(at: position, maximum: 1) != nil {
       return KirinoSeekResult(status: KIRINO_OK, actual_offset: Int64(position))
     }
     let result = input.seek(Int64(position), whence: KIRINO_SEEK_SET)

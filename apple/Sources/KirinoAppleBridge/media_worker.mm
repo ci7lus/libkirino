@@ -1636,6 +1636,22 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
     if (config.max_kd_bytes)
       worker->kd_limits.max_pending_bytes = config.max_kd_bytes;
     KirinoDemux *demux = nullptr;
+    if (config.initialize_at_byte_seek && config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK &&
+        config.seek_target.kind == KIRINO_APPLE_SEEK_PHYSICAL_BYTE) {
+      const auto info = metered.info(metered.context);
+      const auto requested = config.seek_target.physical_byte;
+      if (!info.finite || !info.seekable || !info.length_known)
+        return KIRINO_UNSUPPORTED;
+      if (!info.length || requested >= info.length || info.length > uint64_t(INT64_MAX))
+        return KIRINO_INVALID_DATA;
+      const auto begin = kirino::demux::byte_seek_begin(requested, worker->audio_recovery_bytes);
+      const auto positioned = metered.seek(metered.context, int64_t(begin), KIRINO_SEEK_SET);
+      if (positioned.status != KIRINO_OK)
+        return positioned.status;
+      if (positioned.actual_offset != int64_t(begin))
+        return KIRINO_IO_ERROR;
+      worker->byte_target = requested;
+    }
     auto status =
         kirino_demux_open_with_input_info(&metered, &config.demux, &demux, config.input_result);
     if (status != KIRINO_OK)
@@ -1657,6 +1673,8 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
           return result;
       }
     }
+    if (config.initialization_complete)
+      config.initialization_complete(config.initialization_context);
     if (config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK &&
         config.seek_target.kind == KIRINO_APPLE_SEEK_MEDIA_TIME) {
       if (!config.seek_target.media_time.valid || config.seek_target.media_time.timescale <= 0 ||
@@ -1673,7 +1691,11 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
           config.demux.max_recovery_bytes ? config.demux.max_recovery_bytes : 8 * 1024 * 1024;
       worker->input.bytes = 0;
       KirinoTime actual{};
+      const auto direct = demux->avio->direct;
+      if (config.initialization_complete)
+        demux->avio->direct = 1;
       status = kirino_demux_seek(demux, target, &actual);
+      demux->avio->direct = direct;
       if (status != KIRINO_OK)
         return status;
       // Position lookup and forward preroll each retain their own read bound.
@@ -1681,14 +1703,22 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
     }
     if (config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK &&
         config.seek_target.kind == KIRINO_APPLE_SEEK_PHYSICAL_BYTE) {
-      worker->byte_target = config.seek_target.physical_byte;
-      worker->input.limit = demux->config.max_recovery_bytes;
-      worker->input.bytes = 0;
       demux->byte_seek_preroll = true;
-      KirinoByteSeekResult result{};
-      status = kirino_demux_seek_byte(demux, *worker->byte_target, &result);
-      if (status != KIRINO_OK)
-        return status;
+      if (config.initialize_at_byte_seek) {
+        worker->input.limit = demux->config.max_recovery_bytes;
+        worker->input.bytes = 0;
+        demux->timing.sought = true;
+        demux->io.begin_byte_seek(demux->config.max_recovery_bytes,
+                                  demux->config.max_recovery_milliseconds);
+      } else {
+        worker->byte_target = config.seek_target.physical_byte;
+        worker->input.limit = demux->config.max_recovery_bytes;
+        worker->input.bytes = 0;
+        KirinoByteSeekResult result{};
+        status = kirino_demux_seek_byte(demux, *worker->byte_target, &result);
+        if (status != KIRINO_OK)
+          return status;
+      }
     }
     if (config.start_mode == KIRINO_APPLE_START_POSITIONED_DVR) {
       worker->seek_target = CMTimeMake(config.demux.dvr_clock->target_pts90k, 90000);

@@ -14,8 +14,7 @@ KirinoStatus KirinoDemux::seek_byte(uint64_t requested, KirinoByteSeekResult *ou
   if (requested >= info.length || requested > uint64_t(INT64_MAX) ||
       info.length > uint64_t(INT64_MAX))
     return KIRINO_INVALID_DATA;
-  const auto back = std::min<uint64_t>(4 * 1024 * 1024, config.max_recovery_bytes / 2);
-  const auto begin = requested > back ? requested - back : 0;
+  const auto begin = kirino::demux::byte_seek_begin(requested, config.max_recovery_bytes);
   io.begin_byte_seek(config.max_recovery_bytes, config.max_recovery_milliseconds);
 
   struct BudgetEnd {

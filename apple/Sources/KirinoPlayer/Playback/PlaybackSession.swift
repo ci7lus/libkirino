@@ -190,7 +190,7 @@ public actor PlaybackSession {
     return InputInformationSnapshot(
       stamp: p?.stamp ?? InformationStamp(), state: p == nil ? .unobserved : .available,
       format: p?.format, capabilities: p?.capabilities ?? catalog?.capabilities,
-      recordingTime: p?.time,
+      recordingTime: p?.capabilities?.recordingTime ?? p?.time,
       recordingStart: p?.recordingStart ?? source?.recordingStart ?? .unobserved)
   }
   public func trackInformation() async -> TrackInformationSnapshot {
@@ -1923,7 +1923,7 @@ public actor PlaybackSession {
     }
     if endOfInput {
       do {
-        let opened = try await source.open(purpose: .recordingSeek, seek: target)
+        let opened = try await source.open(purpose: .recordingSeek)
         opened.driver.cancel()
         await opened.driver.join()
         guard token == generation else { throw PlaybackFailure.cancelled }

@@ -10,6 +10,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 }
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -23,6 +24,10 @@ struct Budget;
 } // namespace kirino::analysis
 
 namespace kirino::demux {
+inline uint64_t byte_seek_begin(uint64_t requested, uint64_t recovery_bytes) {
+  const auto back = std::min<uint64_t>(4 * 1024 * 1024, recovery_bytes / 2);
+  return requested > back ? requested - back : 0;
+}
 struct HeaderInspection;
 
 struct HeaderInspectionDeleter {

@@ -5,6 +5,44 @@ import XCTest
 @testable import KirinoPlayer
 
 final class InputBufferTests: XCTestCase, @unchecked Sendable {
+  func testMinimumReadWaitsAndClampsToCapacityAndMaximum() async {
+    let queue = InputBuffer(capacity: 8)
+    inputAssertTrue(await queue.append(Data([0, 1])))
+    let reading = Task.detached { queue.read(32, minimum: 32) }
+    let deadline = ContinuousClock.now + .seconds(2)
+    while queue.waitingReaders == 0, ContinuousClock.now < deadline { await Task.yield() }
+    XCTAssertEqual(queue.waitingReaders, 1)
+    inputAssertTrue(await queue.append(Data([2, 3, 4, 5, 6, 7])))
+    inputAssertEqual(await reading.value, .bytes(Data(0..<8), offset: 0))
+    inputAssertTrue(await queue.append(Data([8, 9, 10])))
+    inputAssertEqual(queue.read(2, minimum: 8), .bytes(Data([8, 9]), offset: 8))
+    queue.finish()
+    inputAssertEqual(queue.read(32, minimum: 32), .bytes(Data([10]), offset: 10))
+    inputAssertEqual(queue.read(32, minimum: 32), .end)
+    XCTAssertLessThanOrEqual(queue.peakBytes, 8)
+  }
+
+  func testMinimumReadInterruptRetainsPartialBytesAndCancellationUnblocks() async {
+    for cancel in [false, true] {
+      let queue = InputBuffer(capacity: 8, offset: 100)
+      inputAssertTrue(await queue.append(Data([1, 2])))
+      let reading = Task.detached { queue.read(8, minimum: 8) }
+      let deadline = ContinuousClock.now + .seconds(2)
+      while queue.waitingReaders == 0, ContinuousClock.now < deadline { await Task.yield() }
+      XCTAssertEqual(queue.waitingReaders, 1)
+      if cancel {
+        queue.cancel()
+        inputAssertEqual(await reading.value, .failure(.cancelled))
+      } else {
+        queue.interrupt()
+        inputAssertEqual(await reading.value, .control)
+        queue.finish(.ioError)
+        inputAssertEqual(queue.read(8, minimum: 8), .bytes(Data([1, 2]), offset: 100))
+        inputAssertEqual(queue.read(8, minimum: 8), .failure(.ioError))
+      }
+    }
+  }
+
   func testWrappedReadsPreserveBytesAndPhysicalOffsets() async {
     for consumed in 0...8 {
       for appended in 0...consumed {

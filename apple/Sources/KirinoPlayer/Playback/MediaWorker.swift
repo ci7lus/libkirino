@@ -128,9 +128,12 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     task = Task {
       let opened: Result<OpenedInput, Error>
       do {
-        let primary = try await source.open(purpose: purpose, seek: seek)
+        let primary = try await source.open(
+          purpose: purpose, seek: seek,
+          initializationByteLimit: Int(
+            limits.maxPrepareBytes + min(limits.maxPrepareBytes, 256 * 1024)))
         lock.withLock { input = primary.driver }
-        try await prepareTimingInput(source, primary: primary)
+        if purpose != .recordingSeek { try await prepareTimingInput(source, primary: primary) }
         opened = .success(primary)
       } catch {
         lock.withLock { input }?.cancel()
@@ -203,13 +206,17 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private func prepareTimingInput(_ prepared: PreparedSource, primary: OpenedInput) async throws {
     guard !prepared.isDVR, primary.dvrClock == nil else { return }
     let raw = primary.driver.capabilities
-    guard raw.finite, raw.seekable, raw.length != nil,
-      primary.identityEvidence.confidence == .verified, !isCancelled
+    guard raw.finite, raw.seekable, raw.length != nil, !isCancelled
     else { return }
-    let deadline = ContinuousClock.now + .seconds(1)
+    let deadline =
+      ContinuousClock.now
+      + .milliseconds(
+        Int(
+          min(
+            limits.maxPrepareMilliseconds, UInt32(KIRINO_RECORDING_PROBE_MILLISECONDS))))
     do {
       let opened = try await withThrowingTaskGroup(of: OpenedInput.self) { group in
-        group.addTask { try await prepared.open(purpose: .durationProbe) }
+        group.addTask { try await prepared.openDurationProbe(for: primary) }
         group.addTask {
           try await Task.sleep(until: deadline, clock: .continuous)
           throw TimingTimeout()
@@ -272,7 +279,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     guard ms > 0 else { return kirino_apple_worker_open(&source, &config, &worker) }
     config.time_probe.observer = pending.opened.analysis.handle
     config.time_probe.source_consistency_checked = true
-    config.time_probe.max_milliseconds = UInt32(min(1000, ms))
+    config.time_probe.max_milliseconds = UInt32(min(Int64(KIRINO_RECORDING_PROBE_MILLISECONDS), ms))
     let status = withUnsafePointer(to: &probe) { pointer in
       config.time_probe_source = pointer
       defer {
@@ -313,6 +320,14 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       let native = try NativeInput(opened.driver)
       var source = native.source
       var config = KirinoAppleWorkerConfig()
+      if case .http = prepared.source, opened.dvrClock == nil {
+        native.onInitializationComplete = { prepared.finishInitialization(for: opened) }
+        config.initialization_context = Unmanaged.passUnretained(native).toOpaque()
+        config.initialization_complete = { context in
+          Unmanaged<NativeInput>.fromOpaque(context!).takeUnretainedValue()
+            .onInitializationComplete?()
+        }
+      }
       config.caption_budget = captionBudget?.native
       config.worker_generation = generation
       config.demux.service_id = serviceID ?? 0
@@ -336,11 +351,13 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         case .byteOffset(let offset):
           config.seek_target.kind = KIRINO_APPLE_SEEK_PHYSICAL_BYTE
           config.seek_target.physical_byte = offset
+          if case .http = prepared.source { config.initialize_at_byte_seek = true }
         }
       }
       var worker: OpaquePointer?
       var inputResult = KirinoInputInfo()
       let openStatus = try withUnsafeMutablePointer(to: &inputResult) { pointer in
+        defer { prepared.finishInitialization(for: opened) }
         config.input_result = pointer
         defer { config.input_result = nil }
         if var clock = opened.dvrClock?.native {

@@ -7,6 +7,55 @@ import XCTest
 @testable import KirinoPlayer
 
 final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
+  func testDeferredReopenValidatesResponseBeforeUsingOldCache() async throws {
+    let data = dvrTransport()
+    let server = try HTTPFixtureServer(.reopenChanged, body: data)
+    defer { server.stop() }
+    let owner = try RemoteRecordingInput(
+      request: HTTPRequest(url: server.url, kind: .recording),
+      identity: SourceIdentity(),
+      configuration: .init(
+        buffers: .init(
+          pastBufferBytes: data.count * 2, futureBufferBytes: 188 * 32)),
+      capacity: 4096, serviceID: nil)
+    let first = try await owner.openFresh()
+    _ = try readToEnd(first.driver)
+    first.driver.cancel()
+    let next = try await owner.openFresh(deferredUntilSeek: true)
+    XCTAssertEqual(next.driver.seek(Int64(data.count), whence: KIRINO_SEEK_SET).status, KIRINO_OK)
+    XCTAssertEqual(next.driver.seek(0, whence: KIRINO_SEEK_SET).status, KIRINO_OK)
+    XCTAssertEqual(next.driver.read(188), .failure(.sourceChanged))
+    await owner.close()
+  }
+  func testCachedWorkerOwnsTimePublicationWhenConnectionIsReused() async throws {
+    let data = dvrTransport()
+    let server = try HTTPFixtureServer(.range, body: data)
+    defer { server.stop() }
+    let prepared = try PreparedSource(
+      .http(HTTPRequest(url: server.url, kind: .recording)),
+      buffering: .init(buffers: .init(pastBufferBytes: data.count * 2, futureBufferBytes: 188 * 32))
+    )
+    let first = try await prepared.open(purpose: .prepare)
+    _ = try readToEnd(first.driver)
+    first.driver.cancel()
+    let replay = try await prepared.open(
+      purpose: .recordingSeek,
+      seek: .mediaTime(.init(value: 3, timescale: 1)))
+    defer { replay.driver.cancel() }
+    XCTAssertEqual(replay.connection, first.connection)
+    XCTAssertNotEqual(replay.observation, first.observation)
+    var time = KirinoRecordingTimeInfo()
+    time.source.value = replay.sourceID.value
+    time.revision = 1
+    time.media_timeline_discontinuous = true
+    let current = prepared.capabilities(for: replay, time: time)
+    XCTAssertEqual(current.recordingTime?.mediaTimelineDiscontinuous, true)
+    time.revision = 2
+    time.media_timeline_discontinuous = false
+    _ = prepared.capabilities(for: first, time: time)
+    XCTAssertEqual(prepared.capabilities(for: replay), current)
+    await prepared.shutdown()
+  }
   func testCacheReplayJoinsReceiverExactlyOnceWithoutOpeningAgain() async throws {
     let data = dvrTransport()
     let server = try HTTPFixtureServer(.range, body: data)
@@ -99,6 +148,72 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await session.inputCapabilities?.recordingCache, .hit)
     inputAssertTrue(await session.epoch > oldEpoch)
     inputAssertTrue(await session.state != .failed)
+  }
+  func testCachedBackwardSeekRetainsMeasuredRecordingDuration() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let data = try Data(
+      contentsOf: root.appendingPathComponent(".local/acceptance/duration-vbr.ts"))
+    let server = try HTTPFixtureServer(.range, body: data)
+    let output = await OutputActor.run {
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      backend.onVideoSample = { [weak backend] sample in
+        backend?.displayedSample = sample
+        backend?.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
+      }
+      return AppleOutput(backend: backend)
+    }
+    let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    addTeardownBlock {
+      await session.stop()
+      server.stop()
+    }
+    _ = try await session.prepare(
+      .http(HTTPRequest(url: server.url, kind: .recording)),
+      buffering: .init(pastBufferBytes: data.count * 2, futureBufferBytes: data.count))
+    try await session.play()
+    let deadline = ContinuousClock.now + .seconds(5)
+    while ContinuousClock.now < deadline {
+      if let elapsed = await session.position().elapsed,
+        Double(elapsed.value) / Double(elapsed.timescale) >= 2
+      {
+        break
+      }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    await session.pause()
+    let before = await session.position()
+    let measured = try XCTUnwrap(before.recordingTime)
+    XCTAssertEqual(measured.confidence, .estimated)
+    let duration = try XCTUnwrap(measured.duration)
+    let range = try XCTUnwrap(measured.knownSeekRange)
+    let elapsed = try XCTUnwrap(before.elapsed)
+    XCTAssertGreaterThanOrEqual(Double(elapsed.value) / Double(elapsed.timescale), 2)
+    let requests = server.requests.count
+    let target = PlaybackTime(
+      value: elapsed.value - Int64(elapsed.timescale), timescale: elapsed.timescale)
+    _ = try await session.seek(toElapsed: target)
+    let after = await session.position()
+    let current = try XCTUnwrap(after.recordingTime)
+    XCTAssertEqual(server.requests.count, requests)
+    inputAssertEqual(await session.inputCapabilities?.recordingCache, .hit)
+    XCTAssertEqual(after.sourceID, before.sourceID)
+    XCTAssertEqual(current.duration, duration)
+    XCTAssertEqual(current.knownSeekRange, range)
+    XCTAssertEqual(current.confidence, measured.confidence)
+    XCTAssertFalse(current.mediaTimelineDiscontinuous)
+    XCTAssertNotNil(after.elapsed)
+    let information = await session.inputInformation()
+    XCTAssertEqual(information.recordingTime, information.capabilities?.recordingTime)
+    XCTAssertEqual(information.recordingTime?.duration, duration)
+    _ = try await session.seek(toElapsed: target)
+    let repeated = await session.position()
+    XCTAssertEqual(server.requests.count, requests)
+    XCTAssertEqual(repeated.recordingTime?.duration, duration)
+    XCTAssertEqual(repeated.recordingTime?.knownSeekRange, range)
+    XCTAssertFalse(try XCTUnwrap(repeated.recordingTime).mediaTimelineDiscontinuous)
+    XCTAssertNotNil(repeated.elapsed)
   }
   func testLocalFileAndPastZeroExposeNoDVRSession() async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

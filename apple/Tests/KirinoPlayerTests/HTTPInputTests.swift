@@ -6,20 +6,18 @@ import XCTest
 @testable import KirinoPlayer
 
 final class HTTPInputTests: XCTestCase, @unchecked Sendable {
-  func testUnverifiedOrIgnoredRangeDoesNotOpenDurationConnection() async throws {
-    for mode in [HTTPFixtureServer.Mode.noValidator, .ignored] {
-      let server = try HTTPFixtureServer(mode, size: 8192)
-      defer { server.stop() }
-      let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
-      let primary = try await prepared.open(purpose: .prepare)
-      defer { primary.driver.cancel() }
-      do {
-        let probe = try await prepared.open(purpose: .durationProbe)
-        probe.driver.cancel()
-        XCTFail("duration opened without verified seekable identity")
-      } catch { inputAssertEqual(error as? InputFailure, .unsupported) }
-      inputAssertEqual(server.requests.count, 1)
-    }
+  func testIgnoredRangeDoesNotOpenDurationConnection() async throws {
+    let server = try HTTPFixtureServer(.ignored, size: 8192)
+    defer { server.stop() }
+    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let primary = try await prepared.open(purpose: .prepare)
+    defer { primary.driver.cancel() }
+    do {
+      let probe = try await prepared.open(purpose: .durationProbe)
+      probe.driver.cancel()
+      XCTFail("duration opened without validated Range support")
+    } catch { inputAssertEqual(error as? InputFailure, .unsupported) }
+    inputAssertEqual(server.requests.count, 1)
   }
   func testPreparedRecordingChecksFreshConnections() async throws {
     for mode in [HTTPFixtureServer.Mode.reopenChanged, .reopenLength, .reopenIgnored] {
@@ -98,6 +96,86 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
       server.requests.contains { $0.lowercased().contains("if-range: \"fixture-v1\"") })
   }
 
+  func testSequentialRecordingUsesOneOpenEndedRequest() async throws {
+    let server = try HTTPFixtureServer(.range, size: 2 * 1024 * 1024 + 31)
+    defer { server.stop() }
+    let input = HTTPInput(request: HTTPRequest(url: server.url, kind: .recording))
+    defer { input.cancel() }
+    _ = try await input.open()
+    let (bytes, error) = await InputTestDriver.drain(input)
+    XCTAssertNil(error)
+    XCTAssertEqual(bytes, server.body)
+    XCTAssertEqual(server.requests.count, 1)
+    XCTAssertTrue(server.requests[0].lowercased().contains("range: bytes=0-\r\n"))
+    XCTAssertLessThanOrEqual(input.peakBufferBytes, 65536)
+  }
+
+  func testBoundedTailStartsAtOffsetWithoutOpeningHead() async throws {
+    let server = try HTTPFixtureServer(.range, size: 1024 * 1024)
+    defer { server.stop() }
+    let input = HTTPInput(
+      request: HTTPRequest(url: server.url, kind: .recording),
+      startOffset: 900000, rangeEnd: 999999)
+    defer { input.cancel() }
+    let capabilities = try await input.open()
+    XCTAssertEqual(capabilities.length, UInt64(server.body.count))
+    inputAssertEqual(
+      await InputTestDriver.read(input, maximum: 13),
+      .bytes(server.body.subdata(in: 900000..<900013), offset: 900000))
+    let (bytes, error) = await InputTestDriver.drain(input)
+    XCTAssertNil(error)
+    XCTAssertEqual(bytes, server.body.subdata(in: 900013..<1_000_000))
+    XCTAssertEqual(server.requests.count, 1)
+    XCTAssertTrue(server.requests[0].lowercased().contains("range: bytes=900000-999999\r\n"))
+  }
+
+  func testBoundedTailRejectsIgnoredRangeWithoutExposure() async throws {
+    let server = try HTTPFixtureServer(.ignored)
+    defer { server.stop() }
+    let input = HTTPInput(
+      request: HTTPRequest(url: server.url, kind: .recording),
+      startOffset: 4096, rangeEnd: 8191)
+    defer { input.cancel() }
+    do {
+      _ = try await input.open()
+      XCTFail("ignored tail range accepted")
+    } catch { inputAssertEqual(error as? InputFailure, .ioError) }
+    inputAssertEqual(await InputTestDriver.read(input), .failure(.ioError))
+    await input.join()
+    XCTAssertEqual(server.requests.count, 1)
+  }
+
+  func testOpenEndedRecordingExposesPrefixBeforeResponseCompletes() async throws {
+    let server = try HTTPFixtureServer(.rangeDelayed, size: 2 * 1024 * 1024)
+    defer { server.stop() }
+    let input = HTTPInput(request: HTTPRequest(url: server.url, kind: .recording))
+    _ = try await input.open()
+    inputAssertEqual(await InputTestDriver.read(input), .bytes(server.body.prefix(4096), offset: 0))
+    XCTAssertEqual(server.requests.count, 1)
+    input.cancel()
+    await input.join()
+    inputAssertEqual(await InputTestDriver.read(input), .failure(.cancelled))
+  }
+
+  func testCancelJoinsWhileDelegateWaitsForFullRing() async throws {
+    let server = try HTTPFixtureServer(.range, size: 2 * 1024 * 1024)
+    defer { server.stop() }
+    let input = HTTPInput(request: HTTPRequest(url: server.url, kind: .recording), capacity: 4096)
+    _ = try await input.open()
+    let deadline = ContinuousClock.now + .seconds(2)
+    while input.peakBufferBytes < 4096, ContinuousClock.now < deadline { await Task.yield() }
+    XCTAssertEqual(input.peakBufferBytes, 4096)
+    let joined = expectation(description: "full-ring producer joined")
+    input.cancel()
+    Task {
+      await input.join()
+      joined.fulfill()
+    }
+    await fulfillment(of: [joined], timeout: 2)
+    inputAssertEqual(await InputTestDriver.read(input), .failure(.cancelled))
+    XCTAssertEqual(server.requests.count, 1)
+  }
+
   func testRangeIgnoredStaysStreamingAndBounded() async throws {
     let server = try HTTPFixtureServer(.ignored, size: 2 * 1024 * 1024)
     defer { server.stop() }
@@ -148,8 +226,20 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  func testOverlongRangeExposesOnlyValidatedPrefixThenFails() async throws {
+    let server = try HTTPFixtureServer(.overlongRange, size: 8192)
+    defer { server.stop() }
+    let input = HTTPInput(request: HTTPRequest(url: server.url, kind: .recording))
+    defer { input.cancel() }
+    _ = try await input.open()
+    let (bytes, error) = await InputTestDriver.drain(input)
+    XCTAssertEqual(bytes, server.body)
+    inputAssertEqual(error, .ioError)
+    await input.join()
+  }
+
   func testInvalidRangesAndHeadersFailBeforeExposure() async throws {
-    for mode in [HTTPFixtureServer.Mode.wrongRange, .unsatisfied] {
+    for mode in [HTTPFixtureServer.Mode.wrongRange, .shortRange, .unsatisfied] {
       let server = try HTTPFixtureServer(mode)
       let input = HTTPInput(request: HTTPRequest(url: server.url, kind: .recording))
       do {
@@ -280,8 +370,11 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
         }))
     defer { input.cancel() }
     _ = try await input.open()
+    inputAssertEqual(
+      await InputTestDriver.read(input, maximum: 13), .bytes(server.body.prefix(13), offset: 0))
+    inputAssertEqual(input.seek(65536, whence: KIRINO_SEEK_SET).actual_offset, 65536)
     let (bytes, error) = await InputTestDriver.drain(input)
-    inputAssertEqual(bytes, server.body.prefix(65536))
+    inputAssertTrue(bytes.isEmpty)
     inputAssertEqual(error, .sourceChanged)
     inputAssertEqual(server.requests.count, 2)
     inputAssertTrue(server.requests[0].lowercased().contains("x-fixture-token: 1"))
@@ -326,7 +419,7 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
     inputAssertTrue(
       redirect.requests[0].lowercased().contains("x-fixture-token: fixture-secret"))
     inputAssertFalse(target.requests[0].lowercased().contains("x-fixture-token:"))
-    inputAssertTrue(target.requests[0].lowercased().contains("range: bytes=0-65535"))
+    inputAssertTrue(target.requests[0].lowercased().contains("range: bytes=0-"))
   }
 }
 

@@ -1,10 +1,231 @@
 import Foundation
+import KirinoAppleBridge
 // SPDX-License-Identifier: MPL-2.0
 import XCTest
 
 @testable import KirinoPlayer
 
 final class ByteSeekTests: XCTestCase {
+  func testUncachedHTTPByteSeekStartsOneTargetStream() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let data = try Data(
+      contentsOf: root.appendingPathComponent(".local/acceptance/duration-vbr.ts"))
+    for (mode, pastBytes, packetSize) in [
+      (HTTPFixtureServer.Mode.range, 0, 188), (.range, 188 * 64, 188),
+      (.noValidator, 0, 188), (.noValidator, 188 * 64, 188),
+      (.range, 0, 192), (.range, 188 * 64, 204),
+    ] {
+      var wrapped = Data()
+      if packetSize != 188 {
+        for offset in stride(from: 0, to: data.count, by: 188) {
+          if packetSize == 192 { wrapped.append(Data(repeating: 0, count: 4)) }
+          wrapped.append(data.subdata(in: offset..<(offset + 188)))
+          if packetSize == 204 { wrapped.append(Data(repeating: 0, count: 16)) }
+        }
+      }
+      let server = try HTTPFixtureServer(mode, body: packetSize == 188 ? data : wrapped)
+      let backend = await FakeOutput()
+      await OutputActor.run { backend.autoComplete = true }
+      let output = await AppleOutput(backend: backend)
+      let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+      addTeardownBlock {
+        await session.stop()
+        server.stop()
+      }
+      let catalog = try await session.prepare(
+        .http(HTTPRequest(url: server.url, kind: .recording)),
+        buffering: .init(pastBufferBytes: pastBytes, futureBufferBytes: 65536))
+      let measured = try XCTUnwrap(catalog.capabilities.recordingTime?.duration)
+      if mode == .noValidator {
+        XCTAssertEqual(catalog.capabilities.identityEvidence.confidence, .uncertain)
+      }
+      for fraction in [0.8, 0] {
+        let before = server.requests.count
+        let result = try await session.seek(toByteFraction: fraction)
+        let begin =
+          result.requestedOffset > 4 * 1024 * 1024
+          ? result.requestedOffset - 4 * 1024 * 1024 : 0
+        let ranges = server.requests.dropFirst(before).compactMap { request in
+          request.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("range:") }?
+            .lowercased()
+        }
+        XCTAssertEqual(
+          ranges, ["range: bytes=\(begin)-"], "pastBytes=\(pastBytes), packetSize=\(packetSize)")
+        XCTAssertGreaterThanOrEqual(
+          try XCTUnwrap(result.actual.bytePosition?.offset), result.requestedOffset)
+        XCTAssertEqual(result.actual.recordingTime?.duration, measured)
+      }
+      await session.stop()
+      server.stop()
+    }
+  }
+  func testDirectHTTPSeekRejectsChangedTargetBeforeReady() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let data = try Data(
+      contentsOf: root.appendingPathComponent(".local/acceptance/duration-vbr.ts"))
+    for (pastBytes, elapsed) in [
+      (0, Optional<Int>.none), (188 * 64, nil), (0, 12), (188 * 64, 12), (0, 0),
+    ] {
+      let server = try HTTPFixtureServer(.reopenChanged, body: data)
+      let backend = await FakeOutput()
+      await OutputActor.run { backend.autoComplete = true }
+      let output = await AppleOutput(backend: backend)
+      let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+      addTeardownBlock {
+        await session.stop()
+        server.stop()
+      }
+      let calls = HeaderCalls()
+      let request = HTTPRequest(
+        url: server.url, kind: .recording,
+        headers: {
+          if await calls.next() == 2 { throw InputFailure.unsupported }
+          return [:]
+        })
+      _ = try await session.prepare(
+        .http(request),
+        buffering: .init(pastBufferBytes: pastBytes, futureBufferBytes: 65536))
+      let before = server.requests.count
+      do {
+        if let elapsed {
+          _ = try await session.seek(toElapsed: .init(value: Int64(elapsed), timescale: 1))
+        } else {
+          _ = try await session.seek(toByteFraction: 0.8)
+        }
+        XCTFail("changed target accepted")
+      } catch let failure as PlaybackFailure { XCTAssertEqual(failure, .sourceChanged) }
+      XCTAssertEqual(server.requests.count, before + 1)
+      await session.stop()
+      server.stop()
+    }
+  }
+  func testByteAndExactEndSeeksValidateFreshResponse() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let data = try Data(
+      contentsOf: root.appendingPathComponent(".local/acceptance/duration-vbr.ts"))
+    let redirect = try HTTPFixtureServer(.noValidator, body: data)
+    defer { redirect.stop() }
+    for mode in [
+      HTTPFixtureServer.Mode.range, .reopenChanged, .reopenLength, .noValidator, .reopenRedirect,
+    ] {
+      for pastBytes in [0, 188 * 64] {
+        for fraction in [0.8, 1.0] {
+          let server = try HTTPFixtureServer(
+            mode, redirect: redirect.url, body: data,
+            reconnectBody: mode == .noValidator ? data + Data(repeating: 0, count: 188) : nil)
+          let backend = await FakeOutput()
+          await OutputActor.run { backend.autoComplete = true }
+          let session = await PlaybackSession(
+            output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+          let calls = HeaderCalls()
+          let request = HTTPRequest(
+            url: server.url, kind: .recording,
+            headers: {
+              if await calls.next() == 2 { throw InputFailure.unsupported }
+              return [:]
+            })
+          _ = try await session.prepare(
+            .http(request), buffering: .init(pastBufferBytes: pastBytes, futureBufferBytes: 65536))
+          let before = server.requests.count
+          do {
+            let result = try await session.seek(toByteFraction: fraction)
+            XCTAssertEqual(mode, .range)
+            XCTAssertEqual(result.actual.state, fraction == 1 ? .ended : .paused)
+          } catch {
+            XCTAssertNotEqual(mode, .range)
+            XCTAssertTrue(
+              (error as? InputFailure) == .sourceChanged
+                || (error as? PlaybackFailure) == .sourceChanged)
+          }
+          XCTAssertEqual(server.requests.count, before + 1)
+          await session.stop()
+          server.stop()
+        }
+      }
+    }
+  }
+
+  func testUncachedHTTPTimeSeekReusesInitializationPrefix() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let data = try Data(
+      contentsOf: root.appendingPathComponent(".local/acceptance/duration-vbr.ts"))
+    for pastBytes in [0, 188 * 64] {
+      let server = try HTTPFixtureServer(.range, body: data)
+      let backend = await FakeOutput()
+      await OutputActor.run { backend.autoComplete = true }
+      let output = await AppleOutput(backend: backend)
+      let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+      addTeardownBlock {
+        await session.stop()
+        server.stop()
+      }
+      _ = try await session.prepare(
+        .http(HTTPRequest(url: server.url, kind: .recording)),
+        buffering: .init(pastBufferBytes: pastBytes, futureBufferBytes: 65536))
+      let before = server.requests.count
+      let result = try await session.seek(toElapsed: .init(value: 12, timescale: 1))
+      let ranges = server.requests.dropFirst(before).compactMap { request in
+        request.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("range:") }?
+          .lowercased()
+      }
+      XCTAssertFalse(ranges.isEmpty)
+      XCTAssertEqual(ranges.filter { $0 == "range: bytes=0-" }.count, 1, "\(ranges)")
+      XCTAssertTrue(ranges.allSatisfy { $0.hasSuffix("-") }, "\(ranges)")
+      XCTAssertGreaterThanOrEqual(try XCTUnwrap(result.actual.elapsed).cmTime.seconds, 11.9)
+      await session.stop()
+      server.stop()
+    }
+  }
+  func testTimeSeekFinishesNativeInitializationBeforeOpeningNetwork() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let data = try Data(
+      contentsOf: root.appendingPathComponent(".local/acceptance/duration-vbr.ts"))
+    let server = try HTTPFixtureServer(.range, body: data)
+    defer { server.stop() }
+    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    for target in [Optional<PlaybackTime>.none, .init(value: 12, timescale: 1)] {
+      let before = server.requests.count
+      let opened = try await prepared.open(
+        purpose: target == nil ? .prepare : .recordingSeek,
+        seek: target.map { .mediaTime($0) })
+      let native = try NativeInput(opened.driver)
+      var input = native.source
+      var config = KirinoAppleWorkerConfig()
+      config.demux.observer = opened.analysis.handle
+      if let target {
+        config.start_mode = KIRINO_APPLE_START_RECORDING_SEEK
+        config.seek_target.kind = KIRINO_APPLE_SEEK_MEDIA_TIME
+        config.seek_target.media_time = KirinoTime(
+          value: target.value,
+          timescale: target.timescale, epoch: 0, valid: true)
+      }
+      var completed = false
+      native.onInitializationComplete = {
+        if target != nil { XCTAssertEqual(server.requests.count, before) }
+        completed = true
+        prepared.finishInitialization(for: opened)
+      }
+      config.initialization_context = Unmanaged.passUnretained(native).toOpaque()
+      config.initialization_complete = { context in
+        Unmanaged<NativeInput>.fromOpaque(context!).takeUnretainedValue()
+          .onInitializationComplete?()
+      }
+      var worker: OpaquePointer?
+      let status = kirino_apple_worker_open(&input, &config, &worker)
+      XCTAssertEqual(status, KIRINO_OK)
+      XCTAssertTrue(completed)
+      if let worker { kirino_apple_worker_destroy(worker) }
+      withExtendedLifetime(native) {}
+      opened.driver.cancel()
+      await opened.driver.join()
+    }
+    await prepared.shutdown()
+  }
   func testFractionBoundsAndRounding() throws {
     XCTAssertEqual(try byteSeekOffset(fraction: 0, length: 1), 0)
     XCTAssertEqual(try byteSeekOffset(fraction: 1.nextDown, length: 1), 0)
@@ -31,7 +252,14 @@ final class ByteSeekTests: XCTestCase {
     await session.stop()
   }
 
-  func testVBRFractionSeekUsesRangeAndActualSample() async throws {
+  private actor HeaderCalls {
+    private var count = 0
+    func next() -> Int {
+      count += 1
+      return count
+    }
+  }
+  func testVBRFractionSeekWithUnknownDurationUsesRangeAndActualSample() async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let data = try Data(
@@ -42,8 +270,23 @@ final class ByteSeekTests: XCTestCase {
     await OutputActor.run { backend.autoComplete = true }
     let output = await AppleOutput(backend: backend)
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
-    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let calls = HeaderCalls()
+    let request = HTTPRequest(
+      url: server.url, kind: .recording,
+      headers: {
+        if await calls.next() == 2 { throw InputFailure.unsupported }
+        return [:]
+      })
+    _ = try await session.prepare(.http(request))
+    let prepared = await session.position()
+    XCTAssertNil(prepared.recordingTime?.duration)
+    XCTAssertEqual(prepared.recordingTime?.reason, .unsupportedInput)
+    XCTAssertEqual(prepared.seekCapabilities.byteFraction, .available)
     let result = try await session.seek(toByteFraction: 0.5667777)
+    XCTAssertNotNil(result.actual.elapsed)
+    XCTAssertNil(result.actual.timeFraction)
+    XCTAssertEqual(result.actual.recordingTime?.mediaTimelineDiscontinuous, false)
+    XCTAssertEqual(result.actual.seekCapabilities.byteFraction, .available)
     XCTAssertEqual(result.requestedOffset, UInt64((0.5667777 * Double(data.count)).rounded(.down)))
     XCTAssertGreaterThanOrEqual(
       try XCTUnwrap(result.actual.bytePosition?.offset), result.requestedOffset)

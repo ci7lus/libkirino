@@ -95,6 +95,7 @@ private final class InputContext: @unchecked Sendable {
 }
 
 final class NativeInput: @unchecked Sendable {
+  var onInitializationComplete: (() -> Void)?
   private let context: InputContext
   var onControl: (() -> Void)? {
     get { context.control }

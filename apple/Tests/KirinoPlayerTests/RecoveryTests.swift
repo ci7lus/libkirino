@@ -436,13 +436,12 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
-    let segment = try Data(
-      contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
-    let data = (0..<20).reduce(into: Data()) { value, _ in value.append(segment) }
+    let data = try Data(
+      contentsOf: root.appendingPathComponent(".local/acceptance/duration-vbr.ts"))
     let server = try HTTPFixtureServer(
-      .rangeDelayed, body: data, initialBytes: 4096, stallRange: 131072..<262144)
+      .rangeDelayed, body: data, initialBytes: 4096, stallRange: 524288..<1_048_576)
     defer { server.stop() }
-    let original = MediaWorker()
+    let original = MediaWorker(limits: .init(maxPrepareMilliseconds: 1000))
     let fresh = MediaWorker()
     let factory = RecoveryWorkers([original, fresh])
     let (output, _) = await output()

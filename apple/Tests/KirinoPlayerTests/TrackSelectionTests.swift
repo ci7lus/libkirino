@@ -371,7 +371,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
     let server = try HTTPFixtureServer(
       .rangeDelayed, body: bytes, initialBytes: 32769, stallRange: 262144..<327680)
     defer { server.stop() }
-    let worker = MediaWorker()
+    let worker = MediaWorker(limits: .init(maxPrepareMilliseconds: 1000))
     let receivedSource = SelectionSourceBox()
     let controls = Task {
       for await event in worker.events.selections {

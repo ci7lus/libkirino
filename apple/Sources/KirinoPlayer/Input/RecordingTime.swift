@@ -1,6 +1,50 @@
 // SPDX-License-Identifier: MPL-2.0
 import KirinoAppleBridge
 
+struct RecordingTimeState {
+  private var measurement: KirinoRecordingTimeInfo?
+  private var revision: UInt64 = 0
+  private(set) var latest: RecordingTimeInformation?
+
+  mutating func beginObservation(retainingMeasurement: Bool) {
+    latest = nil
+    if !retainingMeasurement { measurement = nil }
+  }
+
+  mutating func update(_ current: KirinoRecordingTimeInfo, sourceConsistent: Bool) {
+    if !sourceConsistent || measurement?.source.value != current.source.value
+      || current.reason == KIRINO_TIME_SOURCE_CHANGED
+    {
+      measurement = nil
+    }
+    if current.media_timeline_discontinuous,
+      measurement?.confidence == KIRINO_DURATION_ESTIMATED
+    {
+      measurement = nil
+    }
+    if sourceConsistent, current.duration.valid,
+      current.reason != KIRINO_TIME_SOURCE_CHANGED,
+      measurement == nil || current.confidence.rawValue >= measurement!.confidence.rawValue
+    {
+      measurement = current
+    }
+    var selected = current
+    if let measurement, measurement.confidence.rawValue >= current.confidence.rawValue {
+      selected = measurement
+      selected.media_timeline_discontinuous = current.media_timeline_discontinuous
+      selected.time_seek_supported = current.time_seek_supported
+      selected.known_seek_range = measurement.known_seek_range && current.time_seek_supported
+    }
+    selected.revision = revision
+    let next = RecordingTimeInformation(selected)
+    if next != latest {
+      revision += 1
+      selected.revision = revision
+      latest = RecordingTimeInformation(selected)
+    }
+  }
+}
+
 public struct RecordingTimeInformation: Sendable, Equatable {
   public enum Confidence: Sendable, Equatable { case unknown, estimated, confirmed }
   public enum Basis: Sendable, Equatable { case none, continuousMedia, boundedEndpoints }
@@ -19,6 +63,9 @@ public struct RecordingTimeInformation: Sendable, Equatable {
   public let confidence: Confidence
   public let basis: Basis
   public let reason: Reason
+  /// True when current playback timestamps cannot be compared with the recording origin.
+  /// This is independent of the reason that total duration is unknown.
+  public let mediaTimelineDiscontinuous: Bool
   public let originObserved: Bool
   public let completeInput: Bool
   public let observedBegin: UInt64
@@ -64,6 +111,7 @@ public struct RecordingTimeInformation: Sendable, Equatable {
     case KIRINO_TIME_RESOURCE_LIMIT: reason = .resourceLimit
     default: reason = .ioFailure
     }
+    mediaTimelineDiscontinuous = native.media_timeline_discontinuous
     originObserved = native.origin_observed
     completeInput = native.complete_input
     observedBegin = native.observed_begin

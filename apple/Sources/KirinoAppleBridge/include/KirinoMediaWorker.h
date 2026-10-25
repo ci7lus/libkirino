@@ -53,6 +53,9 @@ typedef struct {
   KirinoInputInfo *input_result; /* Borrowed output only during open, including failure. */
   uint64_t worker_generation;
   KirinoAppleStartMode start_mode;
+  bool initialize_at_byte_seek;
+  void *initialization_context;
+  void (*initialization_complete)(void *);
   KirinoAppleSeekTarget seek_target;
   uint32_t seek_preroll_milliseconds;
   size_t max_kd_frames, max_kd_bytes;

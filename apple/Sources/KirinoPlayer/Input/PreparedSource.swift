@@ -157,8 +157,12 @@ final class PreparedSource: @unchecked Sendable {
   private var latestCapabilities: InputCapabilitySnapshot?
   private var latestFormat: KirinoInputInfo?
   private var retainedOrigin: NativeRecordingOrigin?
-  private var latestTime: RecordingTimeInformation?
+  private var timeState = RecordingTimeState()
+  private var primaryObservation: AcquisitionIdentity?
   private var baseline: InputWitness?
+  private var primaryHTTP: HTTPInput?
+  private var durationProbeConnection: UInt64?
+  private var initializationPrefix: Data?
   private var recordingCache = RecordingCacheState.inactive
   init(
     _ source: PlaybackSource, serviceID: UInt16? = nil, capacity: Int = 65536,
@@ -234,8 +238,70 @@ final class PreparedSource: @unchecked Sendable {
   var recordingStart: RecordingStartInformation {
     lock.withLock { retainedOrigin?.information ?? .unobserved }
   }
-  func open(purpose: OpenPurpose, seek: RecordingSeekTarget? = nil) async throws -> OpenedInput {
+  func openDurationProbe(for primary: OpenedInput) async throws -> OpenedInput {
+    let current = lock.withLock {
+      primary.isPrimary && primary.connection == connection
+        && primary.observation == primaryObservation
+    }
+    guard current else { throw InputFailure.cancelled }
+    return try await open(purpose: .durationProbe)
+  }
+  func finishInitialization(for opened: OpenedInput) {
+    let primary = lock.withLock {
+      opened.isPrimary && opened.connection == connection
+        && opened.observation == primaryObservation ? primaryHTTP : nil
+    }
+    if let prefix = primary?.recordingBootstrap?.finishInitialization(), !prefix.isEmpty {
+      lock.withLock {
+        if opened.connection == connection, initializationPrefix == nil {
+          initializationPrefix = prefix
+        }
+      }
+    }
+  }
+  private func installBootstrap(_ primary: HTTPInput, deferred: Bool, byteLimit: Int, prefix: Data?)
+    throws
+  {
+    guard case .http(let request) = source, request.kind == .recording,
+      primary.capabilities.seekable, let length = primary.capabilities.length,
+      length > 0, length <= UInt64(Int64.max),
+      case .http(let expected) = primary.identityWitness
+    else { return }
+    let capacity = self.capacity
+    let timeout = connectionTimeout
+    let bootstrap = try HTTPRecordingBootstrap(
+      input: primary,
+      initialOffset: deferred && prefix == nil ? nil : 0, maximumInitializationBytes: byteLimit,
+      initializationPrefix: prefix
+    ) { start, end in
+      HTTPInput(
+        request: request, capacity: capacity, expected: expected,
+        connectionTimeout: timeout, coalescingReads: true,
+        startOffset: start, rangeEnd: end)
+    }
+    primary.installRecordingBootstrap(bootstrap)
+  }
+  func open(
+    purpose: OpenPurpose, seek: RecordingSeekTarget? = nil,
+    initializationByteLimit: Int = 16 * 1024 * 1024 + 256 * 1024
+  ) async throws -> OpenedInput {
     guard !Task.isCancelled else { throw InputFailure.cancelled }
+    let prefix: Data?
+    if purpose == .recordingSeek, case .mediaTime = seek {
+      prefix = lock.withLock {
+        baseline?.evidence.confidence == .verified ? initializationPrefix : nil
+      }
+    } else {
+      prefix = nil
+    }
+    let deferredUntilSeek: Bool
+    if prefix != nil {
+      deferredUntilSeek = true
+    } else if purpose == .recordingSeek, case .byteOffset = seek {
+      deferredUntilSeek = true
+    } else {
+      deferredUntilSeek = false
+    }
     if let playback = currentDVR {
       if purpose == .liveReconnect {
         try await playback.owner.prepareLiveReturn()
@@ -256,7 +322,8 @@ final class PreparedSource: @unchecked Sendable {
           identity = lease.identity
           connection = lease.connectionRevision
           latestFormat = nil
-          latestTime = nil
+          timeState.beginObservation(retainingMeasurement: false)
+          primaryObservation = analysis.initialObservation
         }
         return OpenedInput(
           driver: lease.driver, identity: lease.identity, analysis: analysis,
@@ -276,13 +343,22 @@ final class PreparedSource: @unchecked Sendable {
         opened = hit
         lock.withLock { recordingCache = .hit }
       } else {
-        opened = try await remoteRecording.openFresh()
+        opened = try await remoteRecording.openFresh(deferredUntilSeek: deferredUntilSeek)
+        if let primary = remoteRecording.currentHTTPInput {
+          try installBootstrap(
+            primary, deferred: deferredUntilSeek, byteLimit: initializationByteLimit, prefix: prefix
+          )
+        }
         lock.withLock { recordingCache = purpose == .recordingSeek ? .miss : .inactive }
       }
       try opened.analysis.seed(lock.withLock { retainedOrigin })
       lock.withLock {
         connection = opened.connection
+        primaryObservation = opened.observation
+        latestFormat = nil
+        timeState.beginObservation(retainingMeasurement: true)
         if baseline == nil { baseline = opened.driver.identityWitness }
+        primaryHTTP = remoteRecording.currentHTTPInput
       }
       return opened
     }
@@ -299,16 +375,29 @@ final class PreparedSource: @unchecked Sendable {
           throw InputFailure.unsupported
         }
       }
-      if purpose == .durationProbe {
-        guard baseline?.evidence.confidence == .verified else {
-          throw InputFailure.unsupported
-        }
-      } else {
+      if purpose != .durationProbe {
         connection += 1
         latestFormat = nil
-        latestTime = nil
+        primaryObservation = nil
+        timeState.beginObservation(retainingMeasurement: !isLive)
       }
       return (identity, connection, isLive ? nil : baseline)
+    }
+    if purpose == .durationProbe, case .http = source {
+      let primary = try lock.withLock { () throws -> HTTPInput in
+        guard owner.1 == connection, let primaryHTTP,
+          durationProbeConnection != connection
+        else { throw InputFailure.unsupported }
+        durationProbeConnection = connection
+        return primaryHTTP
+      }
+      guard let bootstrap = primary.recordingBootstrap else { throw InputFailure.unsupported }
+      let analysis = try NativeAnalysis(
+        identity: owner.0, serviceID: serviceID, observeClock: false)
+      return OpenedInput(
+        driver: try bootstrap.makeProbe(), identity: owner.0,
+        analysis: analysis, identityEvidence: primary.identityWitness.evidence,
+        connection: owner.1, isPrimary: false)
     }
     let driver: any InputDriver
     switch source {
@@ -318,13 +407,18 @@ final class PreparedSource: @unchecked Sendable {
       if case .http(let witness) = owner.2 { expected = witness } else { expected = nil }
       driver = HTTPInput(
         request: request, capacity: capacity, expected: expected,
-        connectionTimeout: connectionTimeout)
+        connectionTimeout: connectionTimeout, coalescingReads: purpose == .durationProbe,
+        deferredUntilSeek: deferredUntilSeek)
     }
     do {
       _ = try await driver.open()
       guard !Task.isCancelled else { throw InputFailure.cancelled }
       let witness = driver.identityWitness
       try owner.2?.validate(reopening: witness)
+      if let primary = driver as? HTTPInput {
+        try installBootstrap(
+          primary, deferred: deferredUntilSeek, byteLimit: initializationByteLimit, prefix: prefix)
+      }
       let evidence: InputIdentityEvidence
       if let previous = owner.2, previous.evidence.confidence == .uncertain {
         evidence = previous.evidence
@@ -337,6 +431,10 @@ final class PreparedSource: @unchecked Sendable {
       try lock.withLock {
         guard owner.1 == connection else { throw InputFailure.cancelled }
         if baseline == nil, !isLive { baseline = witness }
+        if purpose != .durationProbe {
+          primaryObservation = analysis.initialObservation
+          primaryHTTP = driver as? HTTPInput
+        }
       }
       return OpenedInput(
         driver: driver, identity: owner.0, analysis: analysis,
@@ -356,7 +454,9 @@ final class PreparedSource: @unchecked Sendable {
     -> InputCapabilitySnapshot
   {
     lock.withLock {
-      let primary = opened.isPrimary && opened.connection == connection
+      let primary =
+        opened.isPrimary && opened.connection == connection
+        && opened.observation == primaryObservation
       if dvrActive {
         return InputCapabilitySnapshot(
           sourceID: opened.sourceID, revision: 1, finite: false,
@@ -364,12 +464,13 @@ final class PreparedSource: @unchecked Sendable {
           knownTimeRange: nil, identityEvidence: opened.identityEvidence, evidence: .unobserved)
       }
       let raw = opened.driver.capabilities
+      let responseValidated = primaryHTTP?.hasValidatedResponse ?? true
       if primary, let time, time.source.value == opened.sourceID.value,
-        latestTime?.revision != time.revision || latestTime?.sourceID != opened.sourceID
+        responseValidated || time.reason == KIRINO_TIME_SOURCE_CHANGED
       {
-        latestTime = RecordingTimeInformation(time)
+        timeState.update(time, sourceConsistent: !isLive && responseValidated)
       }
-      let recordingTime = primary ? latestTime : nil
+      let recordingTime = primary && responseValidated ? timeState.latest : nil
       if primary, let format,
         format.source.value == opened.sourceID.value
       {

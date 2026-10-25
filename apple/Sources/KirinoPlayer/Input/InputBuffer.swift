@@ -27,7 +27,7 @@ final class InputBuffer: @unchecked Sendable {
     self.offset = offset
   }
 
-  // A single async producer suspends here; only read() blocks an OS worker.
+  // Async producers suspend here rather than blocking their executor.
   func append(_ data: Data) async -> Bool {
     var consumed = 0
     while consumed < data.count {
@@ -43,6 +43,27 @@ final class InputBuffer: @unchecked Sendable {
       }
       guard written > 0 else { return false }
       consumed += written
+    }
+    return true
+  }
+
+  // URLSession's dedicated serial delegate queue may block under backpressure.
+  func appendBlocking(_ data: Data) -> Bool {
+    condition.lock()
+    defer { condition.unlock() }
+    var consumed = 0
+    while consumed < data.count {
+      while count == storage.count {
+        guard case .running = state else { return false }
+        condition.wait()
+      }
+      guard case .running = state else { return false }
+      let size = min(data.count - consumed, storage.count - count)
+      copyIn(data, offset: consumed, length: size)
+      consumed += size
+      count += size
+      peak = max(peak, count)
+      condition.broadcast()
     }
     return true
   }
@@ -101,16 +122,20 @@ final class InputBuffer: @unchecked Sendable {
     }
   }
 
-  func read(_ maximum: Int) -> InputRead {
-    guard maximum > 0 else { return .failure(.invalidRequest) }
+  func read(_ maximum: Int, minimum: Int = 1) -> InputRead {
+    guard maximum > 0, minimum > 0 else { return .failure(.invalidRequest) }
     condition.lock()
+    let required = min(maximum, minimum, storage.count)
     while true {
       if controlPending {
         controlPending = false
         condition.unlock()
         return .control
       }
-      if count > 0 { break }
+      if count > 0 {
+        guard case .running = state else { break }
+        if count >= required { break }
+      }
       switch state {
       case .running:
         readers += 1
@@ -145,6 +170,7 @@ final class InputBuffer: @unchecked Sendable {
     offset += UInt64(size)
     head = (head + size) % storage.count
     count -= size
+    condition.broadcast()
     let waiter = capacityWaiter
     capacityWaiter = nil
     condition.unlock()

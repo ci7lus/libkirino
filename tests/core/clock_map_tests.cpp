@@ -83,6 +83,46 @@ static void bracketed_utc_has_bounds_and_physical_evidence() {
   }
 }
 
+static void pcr_reserved_bits_do_not_discard_clock_evidence() {
+  for (uint8_t reserved : {0x00, 0x2a, 0x7e}) {
+    auto a = analysis_clock();
+    Stream s;
+    auto pcr = [&](uint64_t base, bool discontinuity = false) {
+      const auto offset = s.pcr(base, 299, discontinuity);
+      s.bytes[offset + 10] = (s.bytes[offset + 10] & 0x81) | reserved;
+    };
+    s.headers();
+    pcr(900001);
+    s.pes(904500);
+    s.utc();
+    pcr(909001);
+    feed(a.get(), s);
+    auto c = snapshot_clock(a.get());
+    const auto &v = *kirino_clock_snapshot_view(c.get());
+    CHECK_EQ(v.interval_count, 1u);
+    CHECK_EQ(v.anchor_count, 1u);
+    CHECK_EQ(v.point_count, 1u);
+    CHECK_EQ(v.intervals[0].begin.value, 10000022);
+    CHECK_EQ(v.intervals[0].end.value, 10100022);
+    CHECK_EQ(v.points[0].state, KIRINO_PROJECTION_KNOWN);
+    CHECK_EQ(v.points[0].utc_lower.value, 949978);
+    CHECK_EQ(v.points[0].utc_upper.value, 2049978);
+    CHECK(v.recording_origin.lower_utc.valid);
+    const auto offset = s.bytes.size();
+    pcr(918001, true);
+    s.pes(920000);
+    pcr(927001);
+    CHECK_EQ(
+        kirino_analysis_feed(a.get(), s.bytes.data() + offset, s.bytes.size() - offset, offset),
+        KIRINO_OK);
+    c = snapshot_clock(a.get());
+    const auto &after = *kirino_clock_snapshot_view(c.get());
+    CHECK_EQ(after.interval_count, 2u);
+    CHECK_EQ(after.points[after.point_count - 1].reason, KIRINO_PROJECTION_NO_UTC);
+    CHECK(!after.points[after.point_count - 1].utc_lower.valid);
+  }
+}
+
 static void no_anchor_or_extrapolation() {
   auto a = analysis_clock();
   Stream s;
@@ -477,6 +517,7 @@ int main() {
   try {
     publication_preserves_retained_pcr_floor();
     bracketed_utc_has_bounds_and_physical_evidence();
+    pcr_reserved_bits_do_not_discard_clock_evidence();
     no_anchor_or_extrapolation();
     wrap_and_discontinuity();
     split_pes_retains_the_actual_pts_field_position();
@@ -489,7 +530,7 @@ int main() {
     exact_half_wrap_pts_has_no_unique_clock_domain();
     interval_and_pf_caps_preserve_owned_old_values();
     resource_start_utc_needs_an_observed_origin_clock();
-    std::cout << "clock_map: 15/15 passed\n";
+    std::cout << "clock_map: 16/16 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

@@ -13,7 +13,7 @@ struct WirePCR {
 };
 
 std::optional<WirePCR> read_pcr(std::span<const uint8_t> p) {
-  if (!(p[3] & 0x20) || p[4] < 7 || p[4] > 183 || !(p[5] & 0x10) || (p[10] & 0x7e) != 0x7e)
+  if (!(p[3] & 0x20) || p[4] < 7 || p[4] > 183 || !(p[5] & 0x10))
     return {};
   auto extension = uint16_t(((p[10] & 1) << 8) | p[11]);
   if (extension >= 300)

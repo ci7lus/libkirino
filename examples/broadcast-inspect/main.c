@@ -254,6 +254,32 @@ int main(int argc, char **argv) {
         fprintf(out, "{\"serviceID\":%u,\"pid\":%u,\"componentTag\":%u}",
                 catalog->services[i].service_id, component->pid, component->component_tag);
       }
+  fputs("],\"diis\":[", out);
+  for (size_t i = 0; i < view->dii_count; ++i) {
+    const KirinoBroadcastDIIComponentView *dii = &view->diis[i];
+    if (i)
+      fputc(',', out);
+    fprintf(out,
+            "{\"serviceID\":%u,\"pid\":%u,\"componentTag\":%u,"
+            "\"state\":%u,\"reasons\":%u,\"hasDII\":%s,"
+            "\"contentRevision\":%" PRIu64 ",\"downloadID\":%u,"
+            "\"transactionID\":%u,\"dataEventID\":%u,\"blockSize\":%u,"
+            "\"returnToEntryFlag\":%s,\"modules\":[",
+            dii->service_id, dii->pid, dii->component_tag, dii->acquisition.state,
+            dii->acquisition.reasons, dii->has_dii ? "true" : "false", dii->content_revision,
+            dii->download_id, dii->transaction_id, dii->data_event_id, dii->block_size,
+            !dii->has_return_to_entry_flag ? "null"
+            : dii->return_to_entry_flag    ? "true"
+                                           : "false");
+    for (size_t j = 0; j < dii->module_count; ++j) {
+      const KirinoBroadcastDIIModuleView *module = &dii->modules[j];
+      if (j)
+        fputc(',', out);
+      fprintf(out, "{\"moduleID\":%u,\"version\":%u,\"declaredSize\":%u}", module->key.module_id,
+              module->key.wire_version, module->declared_size);
+    }
+    fputs("]}", out);
+  }
   fputs("],\"modules\":[", out);
   size_t bodies = 0;
   bool acquisition_failed = false;

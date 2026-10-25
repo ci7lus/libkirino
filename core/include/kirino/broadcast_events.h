@@ -51,6 +51,27 @@ typedef struct {
 } KirinoBroadcastModuleChange;
 
 typedef struct {
+  KirinoModuleKey key;
+  uint32_t declared_size; /* Transmitted wire size; zero means unknown. */
+} KirinoBroadcastDIIModuleView;
+
+typedef struct {
+  KirinoObservationID observation;
+  KirinoServiceID service;
+  uint64_t request_revision, content_revision;
+  uint16_t service_id, pid;
+  uint8_t component_tag;
+  KirinoAcquisitionItem acquisition;
+  bool has_dii, deleted;
+  uint32_t download_id, transaction_id;
+  uint8_t data_event_id;
+  uint16_t block_size;
+  bool has_return_to_entry_flag, return_to_entry_flag;
+  const KirinoBroadcastDIIModuleView *modules;
+  size_t module_count;
+} KirinoBroadcastDIIComponentView;
+
+typedef struct {
   KirinoBroadcastSummary summary;
   KirinoBroadcastCursor next_cursor;
   KirinoBroadcastGap gap;
@@ -58,6 +79,13 @@ typedef struct {
   const KirinoBroadcastSnapshotView *catalog;
   const KirinoBroadcastModuleChange *modules;
   size_t module_count;
+  /* Borrowed from this delta owner. A full read includes unobserved components;
+     changes coalesce each touched component into its complete current roster.
+     These are replacement snapshots, not ordered DII history. AVAILABLE with
+     has_dii means accepted membership, independently of body progress. A deleted
+     component is distinct from an accepted DII with zero modules. */
+  const KirinoBroadcastDIIComponentView *diis;
+  size_t dii_count;
 } KirinoBroadcastDeltaView;
 
 /* NULL cursor requests an atomic current roster/catalog and future cursor.

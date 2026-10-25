@@ -338,17 +338,28 @@ KirinoStatus kirino_broadcast_changes(KirinoBroadcast *b, const KirinoBroadcastC
         view.resync_required ? 0
         : cursor ? std::min<uint64_t>(b->changes.size(), b->next_change - cursor->next_sequence)
                  : (current ? b->carousel_modules : 0);
-    delta->lease = b->budget->reserve(sizeof(KirinoBroadcastDelta) +
-                                          capacity * sizeof(KirinoBroadcastModuleChange) + 64,
-                                      nullptr, true);
+    const size_t dii_capacity = view.resync_required ? 0 : cursor ? 0 : b->carousels.size();
+    delta->lease = b->budget->reserve(
+        sizeof(KirinoBroadcastDelta) + capacity * sizeof(KirinoBroadcastModuleChange) +
+            dii_capacity * (sizeof(KirinoBroadcastDIIComponentView) +
+                            sizeof(std::shared_ptr<const DIIProjection>)) +
+            64,
+        nullptr, true);
     delta->modules.reserve(capacity);
+    delta->diis.reserve(dii_capacity);
+    delta->dii_owners.reserve(dii_capacity);
+    std::map<KirinoBroadcast::CarouselKey, DIIIdentity> touched_diis;
+    std::unique_ptr<BroadcastLease> dii_workspace;
     kirino::analysis::count_work(cursor ? kirino::analysis::Work::delta_reads
                                         : kirino::analysis::Work::full_reads);
     if (!view.resync_required) {
       if (!cursor) {
         view.catalog_changed = true;
-        for (const auto &[scope, entry] : b->carousels) {
+        for (auto &[scope, entry] : b->carousels) {
           (void)scope;
+          auto dii = b->project_dii(entry);
+          delta->diis.push_back(dii->view);
+          delta->dii_owners.push_back(std::move(dii));
           for (const auto &info : entry.state->module_list().modules)
             if (auto key = entry.state->module_key(info.module_id))
               delta->modules.push_back(b->module_summary(*key));
@@ -365,8 +376,46 @@ KirinoStatus kirino_broadcast_changes(KirinoBroadcast *b, const KirinoBroadcastC
             continue;
           if (record.catalog)
             view.catalog_changed = true;
-          else
+          else if (record.dii) {
+            const auto &id = *record.dii;
+            KirinoBroadcast::CarouselKey key{id.service.value, id.component_tag, id.pid};
+            if (!touched_diis.contains(key)) {
+              const auto bytes =
+                  (touched_diis.size() + 1) * (sizeof(decltype(touched_diis)::value_type) + 96);
+              if (dii_workspace)
+                dii_workspace->resize(bytes);
+              else
+                dii_workspace = b->budget->reserve(bytes);
+            }
+            touched_diis.insert_or_assign(key, id);
+          } else
             delta->modules.push_back(record.module);
+        }
+        delta->lease->resize(sizeof(KirinoBroadcastDelta) +
+                             capacity * sizeof(KirinoBroadcastModuleChange) +
+                             touched_diis.size() * (sizeof(KirinoBroadcastDIIComponentView) +
+                                                    sizeof(std::shared_ptr<const DIIProjection>)) +
+                             64);
+        delta->diis.reserve(touched_diis.size());
+        delta->dii_owners.reserve(touched_diis.size());
+        for (const auto &[key, identity] : touched_diis) {
+          auto entry = b->carousels.find(key);
+          if (entry != b->carousels.end()) {
+            auto dii = b->project_dii(entry->second);
+            delta->diis.push_back(dii->view);
+            delta->dii_owners.push_back(std::move(dii));
+          } else {
+            KirinoBroadcastDIIComponentView deleted{};
+            deleted.observation = view.next_cursor.observation;
+            deleted.request_revision = view.next_cursor.request_revision;
+            deleted.service = identity.service;
+            deleted.service_id = identity.service_id;
+            deleted.pid = identity.pid;
+            deleted.component_tag = identity.component_tag;
+            deleted.deleted = true;
+            deleted.acquisition = {KIRINO_ACQUISITION_STALE, KIRINO_ACQUISITION_REASON_INCOMPLETE};
+            delta->diis.push_back(deleted);
+          }
         }
       }
       if (view.catalog_changed) {
@@ -383,6 +432,8 @@ KirinoStatus kirino_broadcast_changes(KirinoBroadcast *b, const KirinoBroadcastC
       if (b->generation != view.next_cursor.request_revision ||
           b->load_publication()->loss_generation != b->loss_generation) {
         delta->modules.clear();
+        delta->diis.clear();
+        delta->dii_owners.clear();
         view.catalog = nullptr;
         delta->catalog.reset();
         view.resync_required = view.next_cursor.resynchronizing = true;
@@ -393,6 +444,8 @@ KirinoStatus kirino_broadcast_changes(KirinoBroadcast *b, const KirinoBroadcastC
     }
     view.modules = delta->modules.data();
     view.module_count = delta->modules.size();
+    view.diis = delta->diis.data();
+    view.dii_count = delta->diis.size();
     *out = delta.release();
     return KIRINO_OK;
   });

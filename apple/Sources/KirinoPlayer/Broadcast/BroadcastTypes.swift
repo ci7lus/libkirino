@@ -254,6 +254,8 @@ public struct BroadcastSnapshot: Sendable {
   public let catalogState, resourceState, eventState, rawState: InformationState
   public let catalog: BroadcastCatalog?
   public let modules: BroadcastCollection<BroadcastModuleMetadataSnapshot>
+  /// Full reads include all components; deltas include complete changed components.
+  public let diis: BroadcastCollection<BroadcastDIISnapshot>
   public let cursor: BroadcastCursor
   public let gap: BroadcastGap
   public let requiresResynchronization: Bool
@@ -262,6 +264,8 @@ public struct BroadcastSnapshot: Sendable {
 public struct BroadcastDelta: Sendable {
   public let snapshot: BroadcastSnapshot
   public let deletedModules: BroadcastCollection<BroadcastModuleKey>
+  /// Component deletion is distinct from an accepted DII with no modules.
+  public let deletedDIIs: BroadcastCollection<BroadcastDIIIdentity>
 }
 /// An immutable view of an owned collection. Iteration does not copy native
 /// payloads; map/Array conversion is an explicit consumer allocation.

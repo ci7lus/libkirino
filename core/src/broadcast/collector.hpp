@@ -29,10 +29,23 @@ struct Publication {
   uint64_t loss_generation = 0;
 };
 
+struct DIIIdentity {
+  KirinoServiceID service{};
+  uint16_t service_id = 0, pid = 0;
+  uint8_t component_tag = 0;
+};
+
+struct DIIProjection {
+  KirinoBroadcastDIIComponentView view{};
+  std::vector<KirinoBroadcastDIIModuleView> modules;
+  std::unique_ptr<BroadcastLease> lease;
+};
+
 struct ModuleChangeRecord {
   KirinoBroadcastModuleChange module{};
   uint64_t sequence = 0;
   bool catalog = false;
+  std::optional<DIIIdentity> dii;
 };
 } // namespace kirino::broadcast
 
@@ -89,6 +102,9 @@ struct KirinoBroadcast {
     std::map<uint16_t, kirino::broadcast::ModuleKey> announced;
     std::unique_ptr<kirino::broadcast::BroadcastLease> announced_lease;
     uint32_t wire_fault_reasons = 0;
+    uint32_t dii_fault_reasons = 0;
+    uint64_t dii_content_revision = 0;
+    std::shared_ptr<const kirino::broadcast::DIIProjection> dii_projection;
     std::unique_ptr<kirino::broadcast::BroadcastLease> lease;
   };
 
@@ -105,6 +121,8 @@ struct KirinoBroadcast {
   KirinoBroadcastModuleChange module_summary(const kirino::broadcast::ModuleKey &) const;
   void record_change(const kirino::broadcast::ModuleKey &, bool deleted = false);
   void record_catalog_change();
+  void record_dii_change(CarouselEntry &);
+  std::shared_ptr<const kirino::broadcast::DIIProjection> project_dii(CarouselEntry &);
   void append_change(kirino::broadcast::ModuleChangeRecord);
   void announce_roster(CarouselEntry &, bool state_changed);
   void count_resources(CarouselEntry &, const kirino::broadcast::PublishedModule &, bool add);
@@ -138,6 +156,8 @@ struct KirinoBroadcastDelta {
   std::atomic<size_t> references{1};
   KirinoBroadcastDeltaView view{};
   std::vector<KirinoBroadcastModuleChange> modules;
+  std::vector<KirinoBroadcastDIIComponentView> diis;
+  std::vector<std::shared_ptr<const kirino::broadcast::DIIProjection>> dii_owners;
   std::unique_ptr<KirinoBroadcastSnapshot, decltype(&kirino_broadcast_snapshot_release)> catalog{
       nullptr, kirino_broadcast_snapshot_release};
   std::shared_ptr<kirino::broadcast::BroadcastBudget> budget;

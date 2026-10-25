@@ -199,6 +199,12 @@ final class BroadcastAccessTests: XCTestCase, @unchecked Sendable {
     let snapshot = try await result.broadcastSnapshot()
     XCTAssertEqual(snapshot.catalog?.services.first?.serviceID, 100)
     XCTAssertEqual(snapshot.modules.count, 1)
+    XCTAssertEqual(snapshot.diis.count, 1)
+    XCTAssertTrue(snapshot.diis[0].hasDII)
+    XCTAssertEqual(snapshot.diis[0].state, .available)
+    XCTAssertEqual(
+      snapshot.diis[0].modules[0].declaredSize,
+      UInt32("Content-Type: text/plain\r\n\r\none".utf8.count))
     let key = try XCTUnwrap(snapshot.modules.first?.key)
     let module = try await result.module(key)
     let resource = try XCTUnwrap(module.resources.first)

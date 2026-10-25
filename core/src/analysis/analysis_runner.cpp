@@ -21,6 +21,8 @@ struct KirinoAnalysisResult {
                                                                    kirino_media_catalog_release};
   RunOwned<KirinoBroadcastSnapshot, kirino_broadcast_snapshot_release> broadcast{
       nullptr, kirino_broadcast_snapshot_release};
+  RunOwned<KirinoBroadcastDelta, kirino_broadcast_delta_release> broadcast_changes{
+      nullptr, kirino_broadcast_delta_release};
   RunOwned<KirinoRawPage, kirino_raw_page_release> raw{nullptr, kirino_raw_page_release};
   std::vector<RunOwned<KirinoModuleBundle, kirino_module_bundle_release>> modules;
   std::vector<KirinoAnalysisModuleView> module_views;
@@ -625,9 +627,25 @@ KirinoAnalysisResult *KirinoAnalysisRun::result() {
       result->origin.reset(origin);
       result->view.recording_origin = origin;
     }
+    if (broadcast &&
+        (request.broadcast.mask & (KIRINO_BROADCAST_RESOURCES | KIRINO_BROADCAST_EVENTS))) {
+      KirinoBroadcastDelta *changes = nullptr;
+      status = kirino_broadcast_changes(broadcast.get(), nullptr, &changes);
+      if (status != KIRINO_OK)
+        throw kirino::api::Error{status};
+      result->broadcast_changes.reset(changes);
+      result->view.broadcast_changes = changes;
+    }
     if (broadcast && (request.information & KIRINO_INFO_APPLICATIONS)) {
       KirinoBroadcastSnapshot *b = nullptr;
-      status = kirino_broadcast_snapshot(broadcast.get(), 0, &b);
+      if (result->broadcast_changes) {
+        b = const_cast<KirinoBroadcastSnapshot *>(
+            kirino_broadcast_delta_catalog(result->broadcast_changes.get()));
+        kirino_broadcast_snapshot_retain(b);
+        status = KIRINO_OK;
+      } else {
+        status = kirino_broadcast_snapshot(broadcast.get(), 0, &b);
+      }
       if (status != KIRINO_OK)
         throw kirino::api::Error{status};
       result->broadcast.reset(b);

@@ -104,10 +104,75 @@ void KirinoBroadcast::record_change(const ModuleKey &key, bool deleted) {
     value.metadata_revision = 0;
     value.resource_count = 0;
   }
-  append_change({value});
+  ModuleChangeRecord record;
+  record.module = value;
+  append_change(std::move(record));
 }
 
-void KirinoBroadcast::record_catalog_change() { append_change({{}, 0, true}); }
+void KirinoBroadcast::record_catalog_change() {
+  ModuleChangeRecord record;
+  record.catalog = true;
+  append_change(std::move(record));
+}
+
+void KirinoBroadcast::record_dii_change(CarouselEntry &entry) {
+  ModuleChangeRecord record;
+  record.dii = DIIIdentity{entry.context.service, entry.context.service_id, entry.context.pid,
+                           entry.context.component_id.value_or(0)};
+  entry.dii_projection.reset();
+  append_change(std::move(record));
+}
+
+std::shared_ptr<const DIIProjection> KirinoBroadcast::project_dii(CarouselEntry &entry) {
+  if (entry.dii_projection)
+    return entry.dii_projection;
+  const auto &roster = entry.state->module_list();
+  auto result = std::make_shared<DIIProjection>();
+  const auto bytes =
+      sizeof(DIIProjection) + 64 + roster.modules.size() * sizeof(KirinoBroadcastDIIModuleView);
+  result->lease = budget->reserve(bytes);
+  result->modules.reserve(roster.modules.size());
+  auto &view = result->view;
+  view.observation = entry.context.observation;
+  view.request_revision = entry.context.request_revision;
+  view.service = entry.context.service;
+  view.service_id = entry.context.service_id;
+  view.pid = entry.context.pid;
+  view.component_tag = entry.context.component_id.value_or(0);
+  view.content_revision = entry.dii_content_revision;
+  view.has_dii = roster.has_dii;
+  view.download_id = roster.download_id;
+  view.transaction_id = roster.transaction_id;
+  view.data_event_id = roster.data_event_id;
+  view.block_size = roster.block_size;
+  view.has_return_to_entry_flag = roster.return_to_entry_flag.has_value();
+  view.return_to_entry_flag = roster.return_to_entry_flag.value_or(false);
+  uint32_t reasons = entry.dii_fault_reasons;
+  if (roster.dii_state == BMLDIIState::rejected)
+    reasons |= KIRINO_ACQUISITION_REASON_INVALID;
+  if (roster.dii_state == BMLDIIState::reset_after_gap ||
+      !catalog->current_service(entry.context.service_id))
+    reasons |= KIRINO_ACQUISITION_REASON_INCOMPLETE;
+  view.acquisition = {reasons          ? KIRINO_ACQUISITION_STALE
+                      : roster.has_dii ? KIRINO_ACQUISITION_AVAILABLE
+                                       : KIRINO_ACQUISITION_UNOBSERVED,
+                      reasons};
+  for (const auto &info : roster.modules) {
+    auto key = entry.state->module_key(info.module_id);
+    if (!key)
+      throw kirino::api::Error{KIRINO_INVALID_DATA};
+    result->modules.push_back({public_key(*key), info.module_size});
+  }
+  view.modules = result->modules.data();
+  view.module_count = result->modules.size();
+  result->lease->commit_metadata(sizeof(DIIProjection) + 64 +
+                                 result->modules.capacity() * sizeof(KirinoBroadcastDIIModuleView));
+  kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copies,
+                               result->modules.size());
+  kirino::analysis::count_work(kirino::analysis::Work::module_metadata_copy_bytes, bytes);
+  entry.dii_projection = result;
+  return result;
+}
 
 void KirinoBroadcast::announce_roster(CarouselEntry &entry, bool state_changed) {
   try {
@@ -279,6 +344,7 @@ void KirinoBroadcast::refresh_carousels(KirinoObservationID id, uint64_t revisio
     auto next = desired.find(it->first);
     if (next == desired.end() ||
         component_scope(next->second) != component_scope(it->second.context)) {
+      record_dii_change(it->second);
       for (const auto &[id, key] : it->second.announced) {
         (void)id;
         record_change(key, true);
@@ -295,9 +361,11 @@ void KirinoBroadcast::refresh_carousels(KirinoObservationID id, uint64_t revisio
     CarouselEntry entry;
     entry.lease = budget->reserve(sizeof(CarouselEntry) + sizeof(Carousel) + 256);
     entry.context = context;
+    entry.dii_content_revision = ++broadcast_content_revision;
     entry.state = std::make_unique<Carousel>(budget, carousel_limits(limits));
     entry.lease->commit_metadata(sizeof(CarouselEntry) + sizeof(Carousel) + 256);
-    carousels.emplace(key, std::move(entry));
+    auto inserted = carousels.emplace(key, std::move(entry));
+    record_dii_change(inserted.first->second);
   }
   carousel_routes.clear();
   for (auto &[key, entry] : carousels) {
@@ -344,6 +412,26 @@ bool KirinoBroadcast::process_carousel(Ingress &item, KirinoBroadcastStamp stamp
       ++broadcast_content_revision;
     if (change.progress_changed)
       ++broadcast_progress_revision;
+    if (table == 0x3b) {
+      auto previous = entry->dii_fault_reasons;
+      if (change.status == CarouselStatus::capacity_exceeded)
+        entry->dii_fault_reasons = KIRINO_ACQUISITION_REASON_LIMIT;
+      else if (change.status == CarouselStatus::malformed ||
+               change.status == CarouselStatus::crc_mismatch ||
+               change.status == CarouselStatus::conflict)
+        entry->dii_fault_reasons = KIRINO_ACQUISITION_REASON_INVALID;
+      else if (change.status == CarouselStatus::accepted ||
+               change.status == CarouselStatus::duplicate ||
+               (change.status == CarouselStatus::incomplete &&
+                state.module_list().dii_state == BMLDIIState::accepted))
+        entry->dii_fault_reasons = 0;
+      if (change.content_changed)
+        entry->dii_content_revision = broadcast_content_revision;
+      if (change.content_changed || change.state_changed || previous != entry->dii_fault_reasons) {
+        record_dii_change(*entry);
+        state_changed = true;
+      }
+    }
     if (table == 0x3b && state.module_list().dii_state == BMLDIIState::accepted)
       entry->wire_fault_reasons = state.reason() == CarouselDiagnosticReason::block_conflict
                                       ? KIRINO_ACQUISITION_REASON_CONFLICT
@@ -654,6 +742,8 @@ void KirinoBroadcast::process(size_t max_sections) {
       entry.resources.clear();
       entry.counts = {};
       entry.wire_fault_reasons = reasons | KIRINO_ACQUISITION_REASON_INCOMPLETE;
+      entry.dii_fault_reasons = KIRINO_ACQUISITION_REASON_INCOMPLETE;
+      entry.dii_projection.reset();
     }
     carousel_modules = published_resource_count = 0;
     if (!carousels.empty()) {
@@ -718,6 +808,7 @@ void KirinoBroadcast::process(size_t max_sections) {
           if (entry.current == current)
             continue;
           entry.current = current;
+          record_dii_change(entry);
           for (const auto &[module, key] : entry.announced) {
             (void)module;
             record_change(key);

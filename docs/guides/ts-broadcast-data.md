@@ -48,6 +48,13 @@ PMTのデータコンポーネントはARIB STD-B24 Version 6.4-E1に対応す�
 
 ## 完全なDIIとモジュールを取得する
 
+`kirino_broadcast_changes`は変更のあったコンポーネントごとに、現在の完全なDII一覧を返します。  
+nullカーソルは全件の取得です。削除は削除マーカーになります。差分は操作履歴ではないので、個々のモジュール変更を足し合わせて完全なDIIを推測しないでください。  
+`has_dii`と取得状態を確認します。有効な空のDIIは`AVAILABLE`で項目ゼロ、未観測は`has_dii`が偽です。  
+伝送サイズが不明な場合の`declared_size`はゼロであり、展開後の本文長ではありません。  
+`return_to_entry_flag`は存在しない場合と明示的なfalseを区別します。  
+モジュールの取得は次の順に行います。
+
 1. DII項目の`KirinoModuleKey`を使うか、`kirino_broadcast_module_key`で現在のキーを求めます。
 2. `kirino_broadcast_acquire_module`の戻りステータスと`KirinoModuleResult.state`を確認します。
 3. `AVAILABLE`の所有済みbundleから`kirino_module_bundle_resource`で資源を取得します。

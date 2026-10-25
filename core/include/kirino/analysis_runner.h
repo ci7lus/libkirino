@@ -95,6 +95,8 @@ typedef struct {
   const KirinoRecordingOrigin *recording_origin;
   const KirinoMediaCatalog *media;
   const KirinoBroadcastSnapshot *broadcast;
+  /* Owned full DII/module observation borrowed from this result. */
+  const KirinoBroadcastDelta *broadcast_changes;
   const KirinoRawPage *raw;
   const KirinoBroadcastEventPage *data_events;
   const KirinoBroadcastBaseline *broadcast_baseline;

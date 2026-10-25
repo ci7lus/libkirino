@@ -180,7 +180,9 @@ actor BroadcastExecutor {
     if cursor == nil, let full, full.stamp == stamp {
       try control.validate(token)
       work.hit()
-      return BroadcastDelta(snapshot: full, deletedModules: BroadcastCollection([]))
+      return BroadcastDelta(
+        snapshot: full, deletedModules: BroadcastCollection([]),
+        deletedDIIs: BroadcastCollection([]))
     }
     full = nil
     publicationOrder &+= 1
@@ -212,6 +214,7 @@ actor BroadcastExecutor {
     try broadcastStatus(kirino_broadcast_delta_reserve_copied_bytes(raw, bytes, &lease))
     guard let lease else { throw BroadcastAccessError.limited }
     let storage = InformationStorage(adopting: lease)
+    let (diis, deletedDIIs) = try NativeBroadcastDIIs.collections(raw)
     let removed = native.filter { $0.deleted || $0.state != KIRINO_BROADCAST_ACCESS_AVAILABLE }
       .map { BroadcastModuleKey($0.key) }
     cache.remove(removed)
@@ -269,6 +272,7 @@ actor BroadcastExecutor {
       eventState: InformationState(view.summary.events),
       rawState: InformationState(view.summary.raw), catalog: catalog,
       modules: BroadcastCollection(modules, storage: storage),
+      diis: diis,
       cursor: BroadcastCursor(native: view.next_cursor), gap: BroadcastGap(view.gap),
       requiresResynchronization: view.resync_required, storage: storage)
     try control.validate(token)
@@ -276,7 +280,8 @@ actor BroadcastExecutor {
     guard order == publicationOrder else { throw BroadcastAccessError.stale }
     if cursor == nil { full = result }
     return BroadcastDelta(
-      snapshot: result, deletedModules: BroadcastCollection(deleted, storage: storage))
+      snapshot: result, deletedModules: BroadcastCollection(deleted, storage: storage),
+      deletedDIIs: deletedDIIs)
   }
   nonisolated func module(_ control: BroadcastControl, key: BroadcastModuleKey, timeout: Duration)
     async throws -> BroadcastModuleSnapshot
@@ -366,6 +371,7 @@ extension BroadcastExecutor {
           * (MemoryLayout<BroadcastModuleMetadataSnapshot>.stride + 64), &lease))
     guard let lease else { throw BroadcastAccessError.limited }
     let storage = InformationStorage(adopting: lease)
+    let (diis, _) = try NativeBroadcastDIIs.collections(view.broadcast_changes)
     var modules: [BroadcastModuleMetadataSnapshot] = []
     for module in UnsafeBufferPointer(start: view.modules, count: view.module_count)
     where module.has_key {
@@ -384,10 +390,15 @@ extension BroadcastExecutor {
           metadataRevision: revision, resourceCount: resources.count,
           resources: BroadcastCollection(resources)))
     }
-    let cursor = KirinoBroadcastCursor(
-      observation: state.stamp.observation, request_revision: state.stamp.request_revision,
-      journal: KIRINO_BROADCAST_CHANGE_JOURNAL, next_sequence: 1, filter_identity: 0,
-      loss_revision: 0, resynchronizing: false)
+    let changes = view.broadcast_changes.flatMap {
+      kirino_broadcast_delta_view($0)?.pointee
+    }
+    let cursor =
+      changes?.next_cursor
+      ?? KirinoBroadcastCursor(
+        observation: state.stamp.observation, request_revision: state.stamp.request_revision,
+        journal: KIRINO_BROADCAST_CHANGE_JOURNAL, next_sequence: 1, filter_identity: 0,
+        loss_revision: 0, resynchronizing: false)
     func stateFor(_ flag: AnalysisInformation, _ item: KirinoAcquisitionItem)
       -> InformationState
     {
@@ -401,9 +412,10 @@ extension BroadcastExecutor {
       catalogState: stateFor(.applications, state.catalog),
       resourceState: stateFor(.resources, state.resources),
       eventState: stateFor(.dataEvents, state.events), rawState: stateFor(.rawSI, state.raw),
-      catalog: catalog, modules: BroadcastCollection(modules, storage: storage),
-      cursor: BroadcastCursor(native: cursor), gap: BroadcastGap(KirinoBroadcastGap()),
-      requiresResynchronization: false, storage: storage)
+      catalog: catalog, modules: BroadcastCollection(modules, storage: storage), diis: diis,
+      cursor: BroadcastCursor(native: cursor),
+      gap: BroadcastGap(changes?.gap ?? KirinoBroadcastGap()),
+      requiresResynchronization: changes?.resync_required ?? false, storage: storage)
     full = snapshot
     return snapshot
   }

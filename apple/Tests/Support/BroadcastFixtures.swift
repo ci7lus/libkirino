@@ -112,21 +112,27 @@ final class BroadcastFixture {
     let id: UInt16
     let bytes: [UInt8]
     var version: UInt8 = 1
+    var declaredSize: UInt32? = nil
   }
-  func roster(_ modules: [Module]) throws {
+  func roster(_ modules: [Module], returnToEntryFlag: Bool? = nil) throws {
     var body =
       Self.u32(0x2000_0001) + Self.u16(2048) + [0, 0] + Self.u32(0) + Self.u32(1_000_000)
       + Self.u16(2) + Self.u16(0) + Self.u16(modules.count)
     for module in modules {
       body +=
-        Self.u16(Int(module.id)) + Self.u32(UInt32(module.bytes.count)) + [
+        Self.u16(Int(module.id)) + Self.u32(module.declaredSize ?? UInt32(module.bytes.count)) + [
           module.version, 0,
         ]
     }
-    body += Self.u16(0)
+    let descriptor: [UInt8] = returnToEntryFlag.map { [0xf0, 1, $0 ? 0x80 : 0] } ?? []
+    body += Self.u16(descriptor.count) + descriptor
     packets.add(
       0x150, Self.section(0x3b, message: 0x1002, transaction: 0x8000_0005, body: body, ext: 5)
     )
+    try flush()
+  }
+  func removeCarousel() throws {
+    packets.add(0x100, InformationFixture.section(2, 100, [0xe1, 1, 0xf0, 0], version: 1))
     try flush()
   }
   func load(_ bytes: [UInt8], version: UInt8 = 1, module: UInt16 = 7) throws {

@@ -46,6 +46,7 @@ public struct PlaybackObservation: Sendable, Codable {
   public let peakNativeVideoPacketBytes: Int
   public let peakNativeAudioPacketCount: Int
   public let peakNativeVideoPacketCount: Int
+  public let informationWork: InformationWorkStatistics
 }
 
 struct DisplayedVideo: Sendable {

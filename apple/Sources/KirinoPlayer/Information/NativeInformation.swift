@@ -100,6 +100,18 @@ private final class InformationAdmission: @unchecked Sendable {
   func leave() { lock.withLock { active -= 1 } }
 }
 actor InformationExecutor {
+  nonisolated let invalidations = InformationInvalidations()
+  private(set) var workStatistics = InformationWorkStatistics()
+  private var content: (ServiceInformationSnapshot, ServiceContentValue)?
+  func serviceContent(_ publication: NativeInformationPublication?) -> ServiceContentValue {
+    let raw = convertServices(publication)
+    if let content, content.0 === raw { return content.1 }
+    let value = SemanticInformation.services(raw)
+    workStatistics.serviceMaterializations &+= 1
+    content = (raw, value)
+    return value
+  }
+
   private nonisolated let admission = InformationAdmission()
   nonisolated func clock(_ result: AnalysisResult) async -> ClockInformationSnapshot {
     guard admission.enter() else {
@@ -130,23 +142,33 @@ actor InformationExecutor {
   }
   func reset() {
     cached = nil
+    content = nil
+    serviceKey = nil
     projected = nil
     cachedTracks = nil
     cachedClock = nil
   }
+  private struct ServiceKey: Equatable {
+    let observation: AcquisitionIdentity?
+    let content: UInt64
+    let services, events: AcquisitionValue
+  }
+  private var serviceKey: ServiceKey?
   private var cached: ServiceInformationSnapshot?
   private(set) var conversions: UInt64 = 0
   private func convertServices(_ p: NativeInformationPublication?) -> ServiceInformationSnapshot {
     guard let p else { return .init() }
-    if let cached,
-      cached.stamp
-        == InformationStamp(p.summary, contentRevision: p.summary.typed_content_revision)
-    {
+    let key = ServiceKey(
+      observation: p.stamp.observation, content: p.summary.typed_content_revision,
+      services: .init(state: .init(p.summary.services), reasons: p.summary.services.reasons),
+      events: .init(state: .init(p.summary.events), reasons: p.summary.events.reasons))
+    if let cached, serviceKey == key {
       if cached.state != .limited && cached.programState != .limited { return cached }
       if let si = p.si, kirino_si_available_copied_bytes(si.handle) < cached.minimumCopyBytes {
         return cached
       }
     }
+    serviceKey = key
     if p.format.outer == .tlv {
       let value = ServiceInformationSnapshot(
         stamp: p.stamp, state: .unsupported, programState: .unsupported)
@@ -156,7 +178,9 @@ actor InformationExecutor {
     guard let si = p.si else {
       return .init(stamp: p.stamp, state: .limited, programState: .limited)
     }
-    let next = SIValueProjector.services(si.handle, sharing: cached)
+    let next = SIValueProjector.services(
+      si.handle, sharing: cached,
+      onRelease: { [invalidations] in invalidations.signal() })
     if next.state != .limited && next.programState != .limited
       && (cached?.state == .limited || cached?.programState == .limited
         || cached?.stamp.observation != next.stamp.observation
@@ -234,6 +258,7 @@ actor InformationExecutor {
         return c.1
       }
     }
+    workStatistics.programProjections &+= 1
     var out: OpaquePointer?
     var time = key.time.native
     time.epoch = identity.nativeEpoch
@@ -249,7 +274,7 @@ actor InformationExecutor {
     defer { kirino_program_projection_release(out) }
     let result = SIValueProjector.projection(
       kirino_program_projection_view(out)!.pointee, si: si.handle, identity: identity,
-      stamp: p.stamp)
+      stamp: p.stamp, onRelease: { [invalidations] in invalidations.signal() })
     projected = (key, result.0, result.1)
     return result.0
   }

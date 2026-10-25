@@ -46,7 +46,8 @@ public actor PlaybackSession {
   private let positionNotifications = PositionUpdates()
   private var positionClock = PlaybackTime.invalid
   private func publishPosition(
-    _ publication: NativeInformationPublication? = nil, sampleOverride: MediaSourceStamp? = nil
+    _ publication: NativeInformationPublication? = nil, sampleOverride: MediaSourceStamp? = nil,
+    notify: Bool = true
   ) {
     let p = publication ?? receivedInformation
     let kind: PlaybackTrack.Kind? =
@@ -62,13 +63,16 @@ public actor PlaybackSession {
       origin: p?.recordingStart ?? source?.recordingStart ?? .unobserved,
       capabilities: p?.capabilities ?? catalog?.capabilities, scope: scope, state: state,
       approximateElapsed: ApproximateSeekPlanner.availability(recordingSeekContext()))
-    if value.revision != before { positionNotifications.publish(value) }
+    if notify, value.revision != before {
+      positionNotifications.publish(value)
+      informationProgressChanged(value)
+    }
   }
   public func position() async -> PlaybackPositionSnapshot {
     let token = generation
     let clock = await output.currentTime
     if token == generation { positionClock = PlaybackTime(clock, epoch: epoch) }
-    publishPosition(informationPublication())
+    publishPosition(informationPublication(), notify: false)
     return positionTracker.current
   }
   public func positionUpdates() async throws -> AsyncStream<PlaybackPositionSnapshot> {
@@ -103,6 +107,44 @@ public actor PlaybackSession {
     }
   }
   private let informationExecutor = InformationExecutor()
+  var informationObservations = InformationObservationState()
+  var informationReconciliation: Task<Void, Never>?
+  var informationInvalidationConsumer: Task<Void, Never>?
+  var informationLastSignature: InformationObservationSignature?
+  var informationDirty = false
+  var informationJob: UUID?
+  var observationExecutor: InformationExecutor { informationExecutor }
+  var observationPosition: PlaybackPositionSnapshot { positionTracker.current }
+  var observationCurrentCaption: AppliedCaptionSnapshot {
+    captionPresentation.appliedCaption
+      ?? AppliedCaptionSnapshot(scope: captionScope, sequence: 0, image: nil, position: nil)
+  }
+  func observationSignature() -> InformationObservationSignature {
+    let p = informationPublication()
+    return .init(
+      scope: .init(
+        sourceID: source?.sourceID ?? catalog?.sourceID,
+        generation: generation, epoch: epoch,
+        acquisitionEpoch: p?.stamp.observation?.acquisitionEpoch ?? catalog?.observation
+          .acquisitionEpoch ?? 0),
+      state: state, input: p?.capabilities?.revision ?? catalog?.capabilities.revision ?? 0,
+      tracks: informationTrackRevision, content: p?.summary.typed_content_revision ?? 0,
+      acquisition: p?.summary.state_revision ?? 0, clock: p?.summary.clock_mapping_revision ?? 0,
+      history: p?.summary.program_history_revision ?? 0,
+      caption: informationExecutor.invalidations.revision, displayed: notifiedPresentation)
+  }
+  func observationInputs() -> InformationObservationInputs {
+    .init(
+      signature: observationSignature(), publication: informationPublication(),
+      input: currentInputInformation(), tracks: currentTrackInformation(),
+      service: catalog?.serviceID,
+      frozenPublication: frozenInformation, frozenService: frozenService,
+      frozenProgram: frozenProgram)
+  }
+  func observationPresentation() async -> (PresentationSnapshot, NativeClockProof?) {
+    await presentedReceipt()
+  }
+
   private let broadcastExecutor = BroadcastExecutor()
   private let broadcastEventCoordinator = BroadcastEventCoordinator()
   public func broadcastEvents() async throws -> BroadcastEventSubscription {
@@ -204,6 +246,7 @@ public actor PlaybackSession {
   private func publishInformationNotice() {
     let p = informationPublication()
     publishPosition(p)
+    informationChanged()
     informationNotifications.publish(
       observation: p?.stamp.observation ?? catalog?.observation,
       revisions: InformationRevisions(
@@ -218,8 +261,8 @@ public actor PlaybackSession {
   public nonisolated func informationUpdates() -> AsyncStream<InformationUpdate> {
     informationNotifications.stream()
   }
-  public func inputInformation() async -> InputInformationSnapshot {
-    publishInformationNotice()
+  public func inputInformation() async -> InputInformationSnapshot { currentInputInformation() }
+  private func currentInputInformation() -> InputInformationSnapshot {
     let p = informationPublication()
     return InputInformationSnapshot(
       stamp: p?.stamp ?? InformationStamp(), state: p == nil ? .unobserved : .available,
@@ -227,8 +270,8 @@ public actor PlaybackSession {
       recordingTime: p?.capabilities?.recordingTime ?? p?.time,
       recordingStart: p?.recordingStart ?? source?.recordingStart ?? .unobserved)
   }
-  public func trackInformation() async -> TrackInformationSnapshot {
-    publishInformationNotice()
+  public func trackInformation() async -> TrackInformationSnapshot { currentTrackInformation() }
+  private func currentTrackInformation() -> TrackInformationSnapshot {
     let availability: InformationState =
       catalog != nil
       ? .available
@@ -244,7 +287,6 @@ public actor PlaybackSession {
     let token = generation
     let p = informationPublication()
     if p?.si == nil { run?.worker.requestInformation() }
-    publishInformationNotice()
     let result = await informationExecutor.services(p)
     guard token == generation else {
       return ServiceInformationSnapshot(state: .stale, programState: .stale)
@@ -502,7 +544,11 @@ public actor PlaybackSession {
   private var captionPump: Task<Void, Never>?
   private lazy var captionCoordinator = CaptionCoordinator(
     budget: captionBudget,
-    didConfirm: { [hub = informationNotifications] in hub.presentationChanged() },
+    didConfirm: {
+      [hub = informationNotifications, invalidations = informationExecutor.invalidations] in
+      hub.presentationChanged()
+      invalidations.signal()
+    },
     apply: { [weak self] result in await self?.applyCaption(result) })
   public private(set) var userOperationRevision: UInt64 = 0
   private var audioRoute = AudioRouteCoordinator()
@@ -911,7 +957,11 @@ public actor PlaybackSession {
     captionPresentation = CaptionPresentationMailbox(
       apply: { $0.apply(to: overlay, surface: surface) },
       coverIsReady: { surface.coverIsReady },
-      didApply: { [hub = informationNotifications] in hub.presentationChanged() })
+      didApply: {
+        [hub = informationNotifications, invalidations = informationExecutor.invalidations] in
+        hub.presentationChanged()
+        invalidations.signal()
+      })
     workerFactory = { MediaWorker(limits: chosen) }
     let stream = AsyncStream.makeStream(
       of: PlaybackEvent.self, bufferingPolicy: .bufferingNewest(32))
@@ -938,7 +988,11 @@ public actor PlaybackSession {
     captionOverlay = overlay
     captionPresentation = CaptionPresentationMailbox(
       apply: { $0.apply(to: overlay) },
-      didApply: { [hub = informationNotifications] in hub.presentationChanged() })
+      didApply: {
+        [hub = informationNotifications, invalidations = informationExecutor.invalidations] in
+        hub.presentationChanged()
+        invalidations.signal()
+      })
     self.limits = limits
     captionBudget = CaptionBudget(limits: limits)
     pending = PendingMedia(limits: limits)
@@ -952,6 +1006,9 @@ public actor PlaybackSession {
   }
 
   deinit {
+    informationReconciliation?.cancel()
+    informationInvalidationConsumer?.cancel()
+    informationObservations.cancelAll()
     run?.worker.cancel()
     consumer?.cancel()
     selectionConsumer?.cancel()
@@ -1029,7 +1086,8 @@ public actor PlaybackSession {
       peakNativeAudioPacketBytes: nativeMetrics.peakAudioPacketBytes,
       peakNativeVideoPacketBytes: nativeMetrics.peakVideoPacketBytes,
       peakNativeAudioPacketCount: nativeMetrics.peakAudioPacketCount,
-      peakNativeVideoPacketCount: nativeMetrics.peakVideoPacketCount)
+      peakNativeVideoPacketCount: nativeMetrics.peakVideoPacketCount,
+      informationWork: await informationWorkStatistics)
   }
   private func reconcileFrozenPresentation(
     _ presentation: OutputPresentation, generation token: UInt64

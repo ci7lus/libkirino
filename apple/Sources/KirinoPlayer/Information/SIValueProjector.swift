@@ -56,7 +56,10 @@ private struct CopyPlan {
   }
 }
 enum SIValueProjector {
-  static func services(_ si: OpaquePointer, sharing old: ServiceInformationSnapshot? = nil)
+  static func services(
+    _ si: OpaquePointer, sharing old: ServiceInformationSnapshot? = nil,
+    onRelease: (@Sendable () -> Void)? = nil
+  )
     -> ServiceInformationSnapshot
   {
     guard let v = kirino_si_snapshot_view(si)?.pointee else { return .init() }
@@ -86,7 +89,7 @@ enum SIValueProjector {
       for e in buffer(v.events, v.event_count) { plan.event(e) }
     }
     plan.array(v.programs, v.program_count)
-    guard let storage = InformationStorage(si: si, bytes: plan.bytes) else {
+    guard let storage = InformationStorage(si: si, bytes: plan.bytes, onRelease: onRelease) else {
       return .init(
         stamp: stamp, state: .limited, programState: .limited,
         minimumCopyBytes: plan.bytes + 128)
@@ -159,12 +162,12 @@ enum SIValueProjector {
   }
   static func projection(
     _ value: KirinoProgramProjectionView, si: OpaquePointer, identity: PresentationIdentity,
-    stamp: InformationStamp
+    stamp: InformationStamp, onRelease: (@Sendable () -> Void)? = nil
   ) -> (PresentedProgramInformation, Int) {
     var plan = CopyPlan()
     if let e = value.present { plan.event(e.pointee) }
     if let e = value.following { plan.event(e.pointee) }
-    guard let storage = InformationStorage(si: si, bytes: plan.bytes) else {
+    guard let storage = InformationStorage(si: si, bytes: plan.bytes, onRelease: onRelease) else {
       return (
         .unknown(
           identity, stamp: stamp, reason: .limit),

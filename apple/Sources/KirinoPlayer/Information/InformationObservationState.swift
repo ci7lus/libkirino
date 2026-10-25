@@ -15,6 +15,9 @@ struct InformationObservationState: Sendable {
   private(set) var scope: InformationScope?
   private var current: [InformationInterest: Cell] = [:]
   private var slots: [UUID: Slot] = [:]
+  private(set) var deliveries: UInt64 = 0
+  private(set) var committedValues: UInt64 = 0
+  private(set) var suppressedValues: UInt64 = 0
   var count: Int { slots.count }
   var interests: Set<InformationInterest> {
     slots.values.reduce(into: []) { $0.formUnion($1.interests) }
@@ -43,8 +46,12 @@ struct InformationObservationState: Sendable {
     if self.scope != scope { reset(scope) }
     let wanted = interests
     for value in values where wanted.contains(value.interest) {
-      if let old = current[value.interest], SemanticInformation.equal(old.value, value) { continue }
+      if let old = current[value.interest], SemanticInformation.equal(old.value, value) {
+        suppressedValues &+= 1
+        continue
+      }
       current[value.interest] = Cell(value)
+      committedValues &+= 1
     }
     for id in Array(slots.keys) {
       guard let waiter = slots[id]?.waiter else { continue }
@@ -79,8 +86,13 @@ struct InformationObservationState: Sendable {
     }
     slot.deliveredScope = scope
     slots[id] = slot
-    if baseline { return .baseline(.init(scope: scope, values: values)) }
-    return values.isEmpty ? nil : .changes(.init(scope: scope, values: values))
+    if baseline {
+      deliveries &+= 1
+      return .baseline(.init(scope: scope, values: values))
+    }
+    guard !values.isEmpty else { return nil }
+    deliveries &+= 1
+    return .changes(.init(scope: scope, values: values))
   }
   mutating func park(id: UUID, waiter: CheckedContinuation<InformationDelivery?, Error>) throws {
     guard slots[id] != nil else {

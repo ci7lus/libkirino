@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+
+final class InformationInvalidations: @unchecked Sendable {
+  private let lock = NSLock()
+  private var serial: UInt64 = 0
+  let changes: AsyncStream<Void>
+  private let continuation: AsyncStream<Void>.Continuation
+  init() {
+    let pair = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    changes = pair.stream
+    continuation = pair.continuation
+  }
+  deinit { continuation.finish() }
+  var revision: UInt64 { lock.withLock { serial } }
+  func signal() {
+    lock.withLock { serial &+= 1 }
+    continuation.yield(())
+  }
+}
+
+public struct InformationWorkStatistics: Sendable, Codable, Equatable {
+  public internal(set) var deliveries: UInt64 = 0
+  public internal(set) var committedValues: UInt64 = 0
+  public internal(set) var suppressedValues: UInt64 = 0
+  public internal(set) var serviceMaterializations: UInt64 = 0
+  public internal(set) var programProjections: UInt64 = 0
+}
+
+struct InformationObservationSignature: Sendable, Equatable {
+  let scope: InformationScope
+  let state: PlaybackState
+  let input, tracks, content, acquisition, clock, history, caption: UInt64
+  let displayed: PlaybackTime?
+}
+struct InformationObservationInputs: Sendable {
+  let signature: InformationObservationSignature
+  let publication: NativeInformationPublication?
+  let input: InputInformationSnapshot
+  let tracks: TrackInformationSnapshot
+  let service: PlaybackServiceID?
+  let frozenPublication: NativeInformationPublication?
+  let frozenService: PlaybackServiceID?
+  let frozenProgram: PresentedProgramInformation?
+}
+
+extension PlaybackSession {
+  public func observeInformation(_ interests: Set<InformationInterest>) async throws
+    -> InformationObservation
+  {
+    let scope = observationSignature().scope
+    let id = try informationObservations.register(interests: interests, scope: scope)
+    if informationInvalidationConsumer == nil {
+      let changes = observationExecutor.invalidations.changes
+      informationInvalidationConsumer = Task { [weak self] in
+        for await _ in changes {
+          guard !Task.isCancelled else { return }
+          await self?.informationChanged(force: true)
+        }
+      }
+    }
+    informationChanged(force: true)
+    return InformationObservation(
+      next: { [weak self] in
+        try await withCheckedThrowingContinuation { continuation in
+          Task { [weak self] in
+            guard let self else {
+              continuation.resume(returning: nil)
+              return
+            }
+            await self.installInformationWaiter(id: id, waiter: continuation)
+          }
+        }
+      }, cancel: { [weak self] in await self?.cancelInformation(id: id) })
+  }
+  private func installInformationWaiter(
+    id: UUID,
+    waiter: CheckedContinuation<InformationDelivery?, Error>
+  ) {
+    do { try informationObservations.park(id: id, waiter: waiter) } catch {
+      waiter.resume(throwing: error)
+    }
+  }
+  func cancelInformation(id: UUID) {
+    informationObservations.cancel(id: id)
+    if informationObservations.count == 0 {
+      informationReconciliation?.cancel()
+      informationReconciliation = nil
+      informationJob = nil
+      informationInvalidationConsumer?.cancel()
+      informationInvalidationConsumer = nil
+      informationLastSignature = nil
+    }
+  }
+  func informationProgressChanged(_ position: PlaybackPositionSnapshot) {
+    guard informationObservations.count > 0 else { return }
+    if informationObservations.interests.contains(.progress) {
+      informationObservations.commit(
+        scope: observationSignature().scope, values: [.progress(position)])
+    }
+    informationChanged()
+  }
+  func informationChanged(force: Bool = false) {
+    guard informationObservations.count > 0 else { return }
+    let signature = observationSignature()
+    guard force || signature != informationLastSignature else { return }
+    informationLastSignature = signature
+    informationDirty = true
+    guard informationReconciliation == nil else { return }
+    let job = UUID()
+    informationJob = job
+    informationReconciliation = Task { [weak self] in await self?.reconcileInformation(job: job) }
+  }
+  private func reconcileInformation(job: UUID) async {
+    while informationDirty && !Task.isCancelled && informationObservations.count > 0 {
+      informationDirty = false
+      let wanted = informationObservations.interests
+      let inputs = observationInputs()
+      let scope = inputs.signature.scope
+      var values: [InformationValue] = []
+      if wanted.contains(.input) { values.append(.input(SemanticInformation.input(inputs.input))) }
+      if wanted.contains(.tracks) {
+        values.append(.tracks(SemanticInformation.tracks(inputs.tracks)))
+      }
+      if wanted.contains(.acquisitionDetails) {
+        values.append(
+          .acquisitionDetails(
+            SemanticInformation.acquisition(inputs.publication?.summary ?? .init())))
+      }
+      if wanted.contains(.progress) { values.append(.progress(observationPosition)) }
+      if wanted.contains(.services) {
+        values.append(.services(await observationExecutor.serviceContent(inputs.publication)))
+      }
+      let needsNormal = wanted.contains(.presentedProgram) || wanted.contains(.caption(.normal))
+      if needsNormal {
+        let (receipt, proof) = await observationPresentation()
+        if wanted.contains(.presentedProgram) {
+          let publication = receipt.frozen ? inputs.frozenPublication : inputs.publication
+          let service = receipt.frozen ? inputs.frozenService : inputs.service
+          let raw: PresentedProgramInformation
+          if receipt.frozen, let frozen = inputs.frozenProgram {
+            raw = frozen
+          } else {
+            raw = await observationExecutor.project(
+              proof, identity: receipt.identity,
+              publication: publication, service: service, at: receipt.position)
+          }
+          values.append(.presentedProgram(SemanticInformation.program(raw, frozen: receipt.frozen)))
+        }
+        if wanted.contains(.caption(.normal)) {
+          let caption = receipt.caption ?? observationCurrentCaption
+          values.append(
+            .caption(
+              .normal,
+              SemanticInformation.caption(
+                caption, output: .normal,
+                frozen: receipt.frozen)))
+        }
+      }
+      if wanted.contains(.caption(.pictureInPicture)) {
+        let caption = await captionInformation(output: .pictureInPicture)
+        values.append(
+          .caption(
+            .pictureInPicture,
+            SemanticInformation.caption(caption, output: .pictureInPicture)))
+      }
+      guard !Task.isCancelled, observationSignature().scope == scope else {
+        informationDirty = informationObservations.count > 0
+        continue
+      }
+      informationObservations.commit(scope: scope, values: values)
+    }
+    if informationJob == job {
+      informationReconciliation = nil
+      informationJob = nil
+    }
+  }
+  public var informationWorkStatistics: InformationWorkStatistics {
+    get async {
+      var result = await observationExecutor.workStatistics
+      result.deliveries = informationObservations.deliveries
+      result.committedValues = informationObservations.committedValues
+      result.suppressedValues = informationObservations.suppressedValues
+      return result
+    }
+  }
+}

@@ -60,15 +60,23 @@ public struct TrackInformationSnapshot: Sendable {
 }
 final class InformationStorage: @unchecked Sendable {
   let lease: OpaquePointer
-  init(adopting p: OpaquePointer) { lease = p }
-  init?(si: OpaquePointer, bytes: Int) {
+  private let onRelease: (@Sendable () -> Void)?
+  init(adopting p: OpaquePointer) {
+    lease = p
+    onRelease = nil
+  }
+  init?(si: OpaquePointer, bytes: Int, onRelease: (@Sendable () -> Void)? = nil) {
     var out: OpaquePointer?
     guard kirino_si_reserve_copied_bytes(si, bytes, &out) == KIRINO_OK, let out else {
       return nil
     }
     lease = out
+    self.onRelease = onRelease
   }
-  deinit { kirino_information_bytes_release(lease) }
+  deinit {
+    kirino_information_bytes_release(lease)
+    onRelease?()
+  }
 }
 public struct BroadcastText: Sendable {
   public let raw: Data

@@ -359,6 +359,7 @@ struct KirinoAppleWorker {
   }
 
   uint64_t generation = 0;
+  uint64_t work_revision = 0;
   bool initial_admission = true;
   KirinoAudioSelectionCommand audio_command{}, video_command{};
   KirinoSelectionResult audio_result{}, video_result{};
@@ -716,6 +717,7 @@ struct KirinoAppleWorker {
   }
 
   KirinoStatus install_replacement() {
+    ++work_revision;
     for (auto &slot : decoders)
       if (preserve_decoder(slot))
         replacement->decoders.push_back(std::move(slot));
@@ -853,10 +855,13 @@ struct KirinoAppleWorker {
     auto status = kd_receive(kd.get(), &raw);
     Owned<KDOutput, kd_output_release> output(raw, kd_output_release);
     if (status != KD_OK) {
-      if (status == KD_END)
+      if (status == KD_END && !kd_ended) {
         kd_ended = true;
+        ++work_revision;
+      }
       return kd_status(status);
     }
+    ++work_revision;
     const auto &frame = *kd_output_view(raw);
     if (intervals.empty() || CMTimeCompare(frame.pts, intervals.front().start) < 0 ||
         CMTimeCompare(frame.pts, intervals.front().end) >= 0)
@@ -973,6 +978,7 @@ struct KirinoAppleWorker {
   }
 
   void recover_video(DecoderSlot &slot) {
+    ++work_revision;
     ++video_overflows;
     if (slot.ready)
       ++discarded_video_offers;
@@ -1091,6 +1097,7 @@ struct KirinoAppleWorker {
         break;
       if (status != KIRINO_OK)
         return status;
+      ++work_revision;
       auto close = [&](DecoderSlot &slot) {
         if (slot.run_id == end.run_id)
           slot.input_closed = true;
@@ -1155,6 +1162,7 @@ struct KirinoAppleWorker {
             status = kirino_demux_seal_run(demux.get(), run.run_id);
             if (status != KIRINO_OK)
               return status;
+            ++work_revision;
           }
         }
         if (!info.input_closed && open) {
@@ -1191,6 +1199,7 @@ struct KirinoAppleWorker {
         intervals.clear();
         kd_draining = kd_ended = kd_format_reset = false;
       }
+      ++work_revision;
       decoders.push_back(std::move(*next));
       queued_runs.erase(next);
     }
@@ -1354,12 +1363,15 @@ struct KirinoAppleWorker {
             auto status = kd_drain(kd.get());
             if (status != KD_OK && status != KD_END && status != KD_AGAIN)
               return kd_status(status);
-            if (status != KD_AGAIN)
+            if (status != KD_AGAIN) {
               kd_draining = true;
+              ++work_revision;
+            }
           }
           if (!kd_ended)
             return KIRINO_AGAIN;
           kd_reset(kd.get(), pending_video.epoch);
+          ++work_revision;
           intervals.clear();
           kd_format_reset = kd_draining = kd_ended = false;
         }
@@ -1368,10 +1380,12 @@ struct KirinoAppleWorker {
         auto status = kd_send(kd.get(), &pending_video);
         if (status == KD_UNSUPPORTED && !pending_retried) {
           pending_retried = kd_format_reset = true;
+          ++work_revision;
           return KIRINO_AGAIN;
         }
         if (status != KD_OK)
           return kd_status(status);
+        ++work_revision;
         intervals.push_back(pending_interval);
         CVPixelBufferRelease(pending_pixel);
         pending_pixel = nullptr;
@@ -1382,9 +1396,11 @@ struct KirinoAppleWorker {
       KirinoFrame *raw = nullptr;
       auto status = kirino_decoder_receive(slot.decoder.get(), &raw);
       Frame frame(raw, kirino_frame_release);
-      if (status == KIRINO_END)
+      if (status == KIRINO_END) {
         slot.ended = true;
-      else if (status == KIRINO_OK) {
+        ++work_revision;
+      } else if (status == KIRINO_OK) {
+        ++work_revision;
         KirinoAppleMedia *media = nullptr;
         auto converted = convert(raw, slot.id, &media);
         if (converted == KIRINO_OK)
@@ -1407,6 +1423,7 @@ struct KirinoAppleWorker {
       }
       auto status = skip ? KIRINO_OK : kirino_decoder_send(slot.decoder.get(), packet.get());
       if (status != KIRINO_AGAIN) {
+        ++work_revision;
         slot.packet_bytes -= packet_cost(packet.get());
         slot.packets.pop_front();
       }
@@ -1414,16 +1431,18 @@ struct KirinoAppleWorker {
     }
     if ((slot.input_closed || terminal != KIRINO_AGAIN) && !slot.drain_sent) {
       auto status = kirino_decoder_drain(slot.decoder.get());
-      if (status == KIRINO_OK || status == KIRINO_END)
+      if (status == KIRINO_OK || status == KIRINO_END) {
         slot.drain_sent = true;
-      else if (status != KIRINO_AGAIN)
+        ++work_revision;
+      } else if (status != KIRINO_AGAIN)
         return status;
     }
     if (slot.kind == KIRINO_MEDIA_VIDEO && slot.ended && kd && !kd_draining) {
       auto status = kd_drain(kd.get());
-      if (status == KD_OK || status == KD_END)
+      if (status == KD_OK || status == KD_END) {
         kd_draining = true;
-      else if (status != KD_AGAIN)
+        ++work_revision;
+      } else if (status != KD_AGAIN)
         return kd_status(status);
     }
     return KIRINO_AGAIN;
@@ -1446,6 +1465,7 @@ struct KirinoAppleWorker {
       if (!replay_packets.empty()) {
         auto packet = std::move(replay_packets.front());
         replay_packets.pop_front();
+        ++work_revision;
         for (auto &slot : decoders)
           if (slot.id == packet->view.track_id)
             slot.replay_bytes += packet_cost(packet.get());
@@ -1516,6 +1536,7 @@ struct KirinoAppleWorker {
         auto status = kirino_demux_next(demux.get(), &raw);
         Packet packet(raw, kirino_packet_release);
         if (status == KIRINO_OK) {
+          ++work_revision;
           if (packet_cost(raw) > replay_limit)
             return KIRINO_LIMIT;
           kirino_packet_retain(raw);
@@ -1533,9 +1554,10 @@ struct KirinoAppleWorker {
           }
           if (epoch != decode_config.epoch)
             return KIRINO_AGAIN;
-        } else if (status == KIRINO_END || status == KIRINO_IO_ERROR)
+        } else if (status == KIRINO_END || status == KIRINO_IO_ERROR) {
           terminal = status;
-        else
+          ++work_revision;
+        } else
           return status;
       }
       if (std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(10))
@@ -1772,6 +1794,7 @@ extern "C" KirinoStatus kirino_apple_worker_step(KirinoAppleWorker *worker,
   if (!worker || !demand || !out)
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
+    const auto before_work = worker->work_revision;
     auto status = worker->step(*demand);
     if (status == KIRINO_END && worker->byte_target &&
         worker->seek_start.kind == KIRINO_APPLE_SEEK_PENDING)
@@ -1780,6 +1803,7 @@ extern "C" KirinoStatus kirino_apple_worker_step(KirinoAppleWorker *worker,
       ++worker->invalid_data;
     auto metadata = worker->refresh_common();
     worker->view(*out);
+    out->did_work = worker->work_revision != before_work;
     return metadata == KIRINO_OK ? status : metadata;
   });
 }

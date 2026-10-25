@@ -115,6 +115,7 @@ typedef struct {
   uint64_t epoch;
   KirinoAppleMediaOffer audio, video;
   bool audio_drained, video_drained;
+  bool did_work;
   uint64_t input_bytes, video_overflows;
   uint64_t produced_audio_buffers, produced_video_frames, discarded_video_offers;
   uint64_t invalid_data, video_recovery_limits;

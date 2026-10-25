@@ -728,7 +728,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           transferred = true
         }
         if status == KIRINO_AGAIN || status == KIRINO_OK {
-          if !transferred { events.admission.wait() }
+          if !transferred && !view.did_work { events.admission.wait() }
           continue
         } else if status == KIRINO_INVALID_DATA {
           guard

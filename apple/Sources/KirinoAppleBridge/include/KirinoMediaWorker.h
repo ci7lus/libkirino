@@ -58,6 +58,8 @@ typedef struct {
   void (*initialization_complete)(void *);
   KirinoAppleSeekTarget seek_target;
   uint32_t seek_preroll_milliseconds;
+  /* Zero uses the demux recovery allowance for position lookup. */
+  uint32_t seek_lookup_milliseconds;
   size_t max_kd_frames, max_kd_bytes;
   size_t max_video_packet_bytes, max_audio_packet_bytes, max_packet_count;
   KirinoCaptionBudget *caption_budget; /* Borrowed at open; worker retains. */

@@ -14,7 +14,11 @@ final class NativeSeekBudgetTests: XCTestCase {
     var video = false
   }
 
-  private func run(target: Int64, budget: UInt64) throws -> Result {
+  private func run(
+    target: Int64, budget: UInt64, lookupMilliseconds: UInt32 = 0,
+    recoveryMilliseconds: UInt32 = 0, lookupDelay: TimeInterval = 0,
+    cancelLookup: Bool = false, postOpenDelay: TimeInterval = 0
+  ) throws -> Result {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let input = SeekBudgetSource(
@@ -27,6 +31,20 @@ final class NativeSeekBudgetTests: XCTestCase {
       value: target, timescale: 1000, epoch: 0, valid: true)
     config.seek_preroll_milliseconds = 2000
     config.demux.max_recovery_bytes = budget
+    config.demux.max_recovery_milliseconds = recoveryMilliseconds
+    config.seek_lookup_milliseconds = lookupMilliseconds
+    if lookupDelay > 0 {
+      input.lookupDelay = lookupDelay
+      input.cancelLookup = cancelLookup
+      config.initialization_context = Unmanaged.passUnretained(input).toOpaque()
+      config.initialization_complete = { context in
+        let input = Unmanaged<SeekBudgetSource>.fromOpaque(context!).takeUnretainedValue()
+        input.armDelay(input.lookupDelay)
+        if input.cancelLookup {
+          DispatchQueue.global().asyncAfter(deadline: .now() + 0.03) { input.cancel() }
+        }
+      }
+    }
     var worker: OpaquePointer?
     var result = Result()
     result.openStatus = kirino_apple_worker_open(&source, &config, &worker)
@@ -34,6 +52,7 @@ final class NativeSeekBudgetTests: XCTestCase {
     guard let worker else { return result }
     defer { kirino_apple_worker_destroy(worker) }
     let openedBytes = input.totalBytes
+    input.armDelay(postOpenDelay)
     var demand = KirinoAppleDemand(audio: true, video: true, position: KirinoTime())
     for _ in 0..<4096 {
       var view = KirinoAppleStepView()
@@ -54,7 +73,7 @@ final class NativeSeekBudgetTests: XCTestCase {
           if offer.media.kind == KIRINO_MEDIA_VIDEO { result.video = true }
         }
       }
-      if result.audio && result.video { break }
+      if result.audio && result.video && postOpenDelay == 0 { break }
       if result.finalStatus != KIRINO_OK && result.finalStatus != KIRINO_AGAIN
         && result.finalStatus != KIRINO_INVALID_DATA
       {
@@ -65,17 +84,63 @@ final class NativeSeekBudgetTests: XCTestCase {
     return result
   }
 
+  func testLookupAllowanceSurvivesDelayBeyondRecoveryAllowance() throws {
+    let result = try run(
+      target: 6250, budget: 8 * 1024 * 1024, lookupMilliseconds: 1500,
+      recoveryMilliseconds: 50, lookupDelay: 0.2)
+    XCTAssertEqual(result.openStatus, KIRINO_OK)
+    XCTAssertTrue(result.audio)
+    XCTAssertTrue(result.video)
+  }
+
+  func testLookupWithoutOverrideRetainsRecoveryDeadline() throws {
+    let result = try run(
+      target: 6250, budget: 8 * 1024 * 1024,
+      recoveryMilliseconds: 50, lookupDelay: 0.2)
+    XCTAssertEqual(result.openStatus, KIRINO_LIMIT)
+  }
+
+  func testLookupOverrideStillExpires() throws {
+    let result = try run(
+      target: 6250, budget: 8 * 1024 * 1024, lookupMilliseconds: 50,
+      recoveryMilliseconds: 1500, lookupDelay: 0.2)
+    XCTAssertEqual(result.openStatus, KIRINO_LIMIT)
+  }
+
+  func testLookupOverrideStillAllowsCancellation() throws {
+    let result = try run(
+      target: 6250, budget: 8 * 1024 * 1024, lookupMilliseconds: 1500,
+      recoveryMilliseconds: 50, lookupDelay: 1, cancelLookup: true)
+    XCTAssertEqual(result.openStatus, KIRINO_CANCELLED)
+  }
+
+  func testLookupAllowanceDoesNotExtendSubsequentPacketReads() throws {
+    let result = try run(
+      target: 6250, budget: 8 * 1024 * 1024, lookupMilliseconds: 1500,
+      recoveryMilliseconds: 50, postOpenDelay: 0.2)
+    XCTAssertEqual(result.openStatus, KIRINO_OK)
+    XCTAssertEqual(result.finalStatus, KIRINO_LIMIT)
+  }
+
   func testSeekAndPrerollEachHaveTheirOwnBoundedReadBudget() throws {
+    try checkIndependentReadBudgets(lookupMilliseconds: 0)
+  }
+
+  func testSeekAndPrerollEachHaveTheirOwnBoundedReadBudgetWithLookupAllowance() throws {
+    try checkIndependentReadBudgets(lookupMilliseconds: 1500)
+  }
+
+  private func checkIndependentReadBudgets(lookupMilliseconds: UInt32) throws {
     let target: Int64 = 6250
     var budget: UInt64 = 512 * 1024
-    var result = try run(target: target, budget: budget)
+    var result = try run(target: target, budget: budget, lookupMilliseconds: lookupMilliseconds)
 
     // Encoders produce different byte counts. If both reads fit together, pick a
     // limit between the larger read and their sum to expose a shared counter.
     let total = result.seekBytes + result.prerollBytes
     if result.audio && result.video && total <= budget {
       budget = (max(result.seekBytes, result.prerollBytes) + total) / 2
-      result = try run(target: target, budget: budget)
+      result = try run(target: target, budget: budget, lookupMilliseconds: lookupMilliseconds)
     }
     XCTAssertEqual(result.openStatus, KIRINO_OK)
     XCTAssertTrue(result.audio)
@@ -95,6 +160,15 @@ final class NativeSeekBudgetTests: XCTestCase {
     XCTAssertFalse(result.video)
   }
 
+  func testSeekStillRejectsItsOwnReadBudgetOverrunWithLookupAllowance() throws {
+    let budget: UInt64 = 128 * 1024
+    let result = try run(target: 6250, budget: budget, lookupMilliseconds: 1500)
+    XCTAssertEqual(result.openStatus, KIRINO_LIMIT)
+    XCTAssertLessThanOrEqual(result.seekBytes, budget)
+    XCTAssertFalse(result.audio)
+    XCTAssertFalse(result.video)
+  }
+
   func testPrerollStillRejectsItsOwnReadBudgetOverrun() throws {
     let budget: UInt64 = 192 * 1024
     let result = try run(target: 8000, budget: budget)
@@ -105,15 +179,51 @@ final class NativeSeekBudgetTests: XCTestCase {
     XCTAssertFalse(result.audio)
     XCTAssertFalse(result.video)
   }
+
+  func testPrerollStillRejectsItsOwnReadBudgetOverrunWithLookupAllowance() throws {
+    let budget: UInt64 = 192 * 1024
+    let result = try run(target: 8000, budget: budget, lookupMilliseconds: 1500)
+    XCTAssertEqual(result.openStatus, KIRINO_OK)
+    XCTAssertLessThan(result.seekBytes, budget)
+    XCTAssertEqual(result.finalStatus, KIRINO_LIMIT)
+    XCTAssertEqual(result.prerollBytes, budget)
+    XCTAssertFalse(result.audio)
+    XCTAssertFalse(result.video)
+  }
 }
 
-private final class SeekBudgetSource {
+private final class SeekBudgetSource: @unchecked Sendable {
   private let data: Data
   private var offset = 0
   private var seekStartBytes: UInt64?
   private(set) var totalBytes: UInt64 = 0
   var seekBytes: UInt64 { seekStartBytes.map { totalBytes - $0 } ?? 0 }
-  private let lock = NSLock()
+  private let lock = NSCondition()
+  var lookupDelay: TimeInterval = 0
+  var cancelLookup = false
+  private var pendingDelay: TimeInterval = 0
+
+  func armDelay(_ delay: TimeInterval) {
+    lock.withLock { pendingDelay = delay }
+  }
+
+  func cancel() {
+    lock.lock()
+    cancelled = true
+    lock.broadcast()
+    lock.unlock()
+  }
+
+  private func awaitRead() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    let deadline = Date(timeIntervalSinceNow: pendingDelay)
+    pendingDelay = 0
+    while !cancelled && Date() < deadline {
+      _ = lock.wait(until: deadline)
+    }
+    return !cancelled
+  }
   private var cancelled = false
 
   init(data: Data) { self.data = data }
@@ -132,7 +242,7 @@ private final class SeekBudgetSource {
       },
       read: { context, bytes, capacity in
         let input = SeekBudgetSource.owner(context)
-        if input.lock.withLock({ input.cancelled }) {
+        if !input.awaitRead() {
           return KirinoReadResult(status: KIRINO_CANCELLED, count: 0, physical_offset: 0)
         }
         let count = min(capacity, input.data.count - input.offset)
@@ -164,7 +274,7 @@ private final class SeekBudgetSource {
       },
       cancel: { context in
         let input = SeekBudgetSource.owner(context)
-        input.lock.withLock { input.cancelled = true }
+        input.cancel()
       },
       retain: { context in
         _ = Unmanaged<SeekBudgetSource>.fromOpaque(context!).retain()

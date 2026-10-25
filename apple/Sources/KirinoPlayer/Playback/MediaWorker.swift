@@ -345,6 +345,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         config.seek_preroll_milliseconds = limits.seekPrerollMilliseconds
         switch seek {
         case .mediaTime(let time):
+          if case .http(let request) = prepared.source, request.kind == .recording {
+            config.seek_lookup_milliseconds = limits.maxPrepareMilliseconds
+          }
           config.seek_target.kind = KIRINO_APPLE_SEEK_MEDIA_TIME
           config.seek_target.media_time = KirinoTime(
             value: time.value, timescale: time.timescale, epoch: 0, valid: time.valid)

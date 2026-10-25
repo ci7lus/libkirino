@@ -521,7 +521,8 @@ bool KirinoDemux::catalog_changed(const KirinoCatalog &snapshot) const noexcept 
   return false;
 }
 
-KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
+KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual,
+                               uint32_t lookup_milliseconds) {
   if (config.inspection == KIRINO_INSPECTION_HEADERS_ONLY)
     return KIRINO_UNSUPPORTED;
   if (io.interrupted())
@@ -531,7 +532,8 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual) {
   if (!requested.valid || requested.timescale <= 0 || requested.value < 0)
     return KIRINO_INVALID_DATA;
   timing.sought = true;
-  Operation operation(io, config.max_recovery_bytes, config.max_recovery_milliseconds);
+  Operation operation(io, config.max_recovery_bytes,
+                      lookup_milliseconds ? lookup_milliseconds : config.max_recovery_milliseconds);
   auto target = av_rescale_q(requested.value, AVRational{1, requested.timescale}, AV_TIME_BASE_Q);
   if (timestamp_offset90k) {
     const auto offset = av_rescale_q(*timestamp_offset90k, AVRational{1, 90000}, AV_TIME_BASE_Q);

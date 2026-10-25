@@ -271,6 +271,104 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await session.activeWorkers, 0)
   }
 
+  func testHTTPRecordingSeeksAllowStartupBeyondRecoveryDeadline() async throws {
+    for byteSeek in [false, true] {
+      let limits = PlaybackLimits(maxPrepareMilliseconds: 1500, maxRecoveryMilliseconds: 80)
+      let factory = RecoveryWorkers([
+        FakeMediaWorker(kinds: [.video]),
+        FakeMediaWorker(kinds: [.video], firstMedia: try media(5), startDelay: 0.3),
+      ])
+      let (output, _) = await output()
+      let session = PlaybackSession(
+        output: output, limits: limits, workerFactory: { factory.next() })
+      addTeardownBlock { await session.stop() }
+      _ = try await session.prepare(
+        .http(
+          HTTPRequest(
+            url: URL(string: "https://fixture.invalid/recording")!, kind: .recording)))
+      do {
+        if byteSeek {
+          let result = try await session.seek(toByteFraction: 0.4)
+          XCTAssertEqual(result.actual.mediaTime.cmTime.seconds, 5)
+        } else {
+          let result = try await session.seek(toElapsed: PlaybackTime(value: 5, timescale: 1))
+          XCTAssertEqual(result.actual.mediaTime.cmTime.seconds, 5)
+        }
+        inputAssertEqual(await session.state, .paused)
+      } catch {
+        XCTFail(
+          "HTTP recording seek expired before its startup budget, byteSeek=\(byteSeek): \(error)")
+      }
+      await session.stop()
+      inputAssertEqual(await session.activeWorkers, 0)
+    }
+  }
+
+  func testStalledHTTPRecordingSeekExpiresWithinStartupBudget() async throws {
+    let limits = PlaybackLimits(maxPrepareMilliseconds: 600, maxRecoveryMilliseconds: 80)
+    let replacement = FakeMediaWorker(kinds: [.video])
+    let started = expectation(description: "HTTP recording seek started")
+    replacement.onStart = { started.fulfill() }
+    let factory = RecoveryWorkers([FakeMediaWorker(kinds: [.video]), replacement])
+    let (output, _) = await output()
+    let session = PlaybackSession(
+      output: output, limits: limits, workerFactory: { factory.next() })
+    addTeardownBlock { await session.stop() }
+    _ = try await session.prepare(
+      .http(
+        HTTPRequest(
+          url: URL(string: "https://fixture.invalid/recording")!, kind: .recording)))
+    let completed = expectation(description: "stalled HTTP recording seek expires")
+    let seeking = Task {
+      do {
+        _ = try await session.seek(toElapsed: PlaybackTime(value: 5, timescale: 1))
+        XCTFail("stalled seek completed")
+      } catch { inputAssertEqual(error as? PlaybackFailure, .limit) }
+      completed.fulfill()
+    }
+    await fulfillment(of: [started], timeout: 1)
+    try await Task.sleep(for: .milliseconds(200))
+    inputAssertEqual(await session.state, .preparing)
+    await fulfillment(of: [completed], timeout: 2)
+    inputAssertEqual(await session.state, .failed)
+    await session.stop()
+    await seeking.value
+    inputAssertEqual(await session.activeWorkers, 0)
+  }
+
+  func testHTTPRecordingSeekCancellationDoesNotWaitForStartupDeadline() async throws {
+    let limits = PlaybackLimits(maxPrepareMilliseconds: 1500, maxRecoveryMilliseconds: 80)
+    let replacement = FakeMediaWorker(kinds: [.video])
+    let started = expectation(description: "HTTP recording seek started")
+    replacement.onStart = { started.fulfill() }
+    let factory = RecoveryWorkers([FakeMediaWorker(kinds: [.video]), replacement])
+    let (output, _) = await output()
+    let session = PlaybackSession(
+      output: output, limits: limits, workerFactory: { factory.next() })
+    addTeardownBlock { await session.stop() }
+    _ = try await session.prepare(
+      .http(
+        HTTPRequest(
+          url: URL(string: "https://fixture.invalid/recording")!, kind: .recording)))
+    let completed = expectation(description: "HTTP recording seek cancelled")
+    let seeking = Task {
+      do {
+        _ = try await session.seek(toByteFraction: 0.4)
+        XCTFail("cancelled seek completed")
+      } catch { inputAssertEqual(error as? PlaybackFailure, .cancelled) }
+      completed.fulfill()
+    }
+    await fulfillment(of: [started], timeout: 1)
+    try await Task.sleep(for: .milliseconds(200))
+    inputAssertEqual(await session.state, .preparing)
+    seeking.cancel()
+    await fulfillment(of: [completed], timeout: 1)
+    await seeking.value
+    await session.stop()
+    inputAssertEqual(await session.state, .idle)
+    inputAssertEqual(await session.activeWorkers, 0)
+  }
+
   func testSeekDeadlineIncludesDecoderReadiness() async throws {
     let limits = PlaybackLimits(maxRecoveryMilliseconds: 100)
     let factory = RecoveryWorkers([

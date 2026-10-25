@@ -1694,7 +1694,7 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
       const auto direct = demux->avio->direct;
       if (config.initialization_complete)
         demux->avio->direct = 1;
-      status = kirino_demux_seek(demux, target, &actual);
+      status = demux->seek(target, &actual, config.seek_lookup_milliseconds);
       demux->avio->direct = direct;
       if (status != KIRINO_OK)
         return status;

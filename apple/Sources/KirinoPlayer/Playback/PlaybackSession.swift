@@ -2009,8 +2009,14 @@ public actor PlaybackSession {
     current.start(
       source: source, purpose: purpose, serviceID: serviceID, generation: generation,
       seek: seek)
-    let milliseconds =
-      seek == nil ? limits.maxPrepareMilliseconds : limits.maxRecoveryMilliseconds
+    let milliseconds: UInt32
+    if seek == nil {
+      milliseconds = limits.maxPrepareMilliseconds
+    } else if case .http(let request) = source.source, request.kind == .recording {
+      milliseconds = limits.maxPrepareMilliseconds
+    } else {
+      milliseconds = limits.maxRecoveryMilliseconds
+    }
     operationDeadline = Task { [weak self] in
       try? await Task.sleep(for: .milliseconds(milliseconds))
       guard !Task.isCancelled else { return }

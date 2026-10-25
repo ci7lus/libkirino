@@ -167,7 +167,7 @@ struct KirinoDemux {
   KirinoStatus initialize();
   KirinoStatus next(KirinoPacket **);
   KirinoStatus read_packet(KirinoPacket **);
-  KirinoStatus seek(KirinoTime, KirinoTime *);
+  KirinoStatus seek(KirinoTime, KirinoTime *, uint32_t lookup_milliseconds = 0);
   std::unique_ptr<KirinoCatalog> catalog() const;
   bool catalog_changed(const KirinoCatalog &) const noexcept;
   KirinoMediaCatalog *media_catalog();

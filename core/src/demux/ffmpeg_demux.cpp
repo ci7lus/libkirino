@@ -242,8 +242,10 @@ KirinoStatus KirinoDemux::initialize() {
     auto status = inspect_headers();
     if (status != KIRINO_OK)
       return status;
-    auto *initial = media_catalog();
-    kirino_media_catalog_release(initial);
+    if (catalog_inspection) {
+      auto *initial = media_catalog();
+      kirino_media_catalog_release(initial);
+    }
     io.programs()->preparing_programs = false;
     io.programs()->initial_programs.clear();
     return KIRINO_OK;

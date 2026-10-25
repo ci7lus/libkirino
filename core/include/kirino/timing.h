@@ -44,10 +44,23 @@ typedef struct {
   KirinoRecordingTimeBasis basis;
   KirinoRecordingTimeReason reason;
   bool known_seek_range, time_seek_supported, origin_observed, complete_input;
+  /* Current sequential observer has invalid or discontinuous media timing.
+   * Independent duration-probe failures and explicit seeks do not set this. */
+  bool media_timeline_discontinuous;
   uint64_t observed_begin, observed_end_offset, read_bytes, read_count;
   uint32_t elapsed_milliseconds;
   KirinoStatus probe_status;
 } KirinoRecordingTimeInfo;
+
+/* Shared bounded acquisition policy. Byte counts include supported TS framing;
+ * callback budget includes header rereads, separately from endpoint windows. */
+enum {
+  KIRINO_RECORDING_ENDPOINT_BYTES = 16 * 1024 * 1024,
+  KIRINO_RECORDING_PROBE_BYTES = 48 * 1024 * 1024,
+  KIRINO_RECORDING_PROBE_READS = 4096,
+  KIRINO_RECORDING_PROBE_MILLISECONDS = 30000,
+  KIRINO_RECORDING_COMPLETE_BYTES = 1024 * 1024
+};
 
 typedef struct {
   /* Optional fresh separate continuous observer. It must not be attached to
@@ -55,15 +68,17 @@ typedef struct {
    * epoch. */
   KirinoAnalysis *observer;
   uint16_t service_id;
-  /* Caller confirms that this separately opened reader matches its recording
-   * witness and reports SOURCE_CHANGED if that validation is lost. */
-  bool identity_verified;
+  /* Caller provides one finite recording and checks each response against its
+   * known URL, length and available validators, reporting SOURCE_CHANGED on
+   * mismatches. This does not require or assert a strong transport identity.
+   * Bounded endpoint confidence describes measured media timestamps only. */
+  bool source_consistency_checked;
   uint64_t max_bytes, max_reads;
   uint32_t max_milliseconds;
 } KirinoRecordingProbeConfig;
 
 /* Serialized caller-owned independent reader. No decoder or output is created.
- * Zero limits select 1 MiB /128 reads /1000 ms; larger limits are clamped.
+ * Zero limits select the shared policy above; larger limits are clamped.
  * Partial evidence is returned on LIMIT/EOF/error. Unknown is never zero time.
  */
 KirinoStatus kirino_recording_time_probe(const KirinoSource *, const KirinoRecordingProbeConfig *,

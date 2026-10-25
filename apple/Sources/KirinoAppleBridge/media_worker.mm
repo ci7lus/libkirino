@@ -1646,7 +1646,10 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
       const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now() - started)
                                .count();
-      const auto budget = std::min(probe.max_milliseconds ? probe.max_milliseconds : 1000u, 1000u);
+      const auto budget =
+          std::min(probe.max_milliseconds ? probe.max_milliseconds
+                                          : uint32_t(KIRINO_RECORDING_PROBE_MILLISECONDS),
+                   uint32_t(KIRINO_RECORDING_PROBE_MILLISECONDS));
       if (elapsed < budget) {
         probe.max_milliseconds = budget - uint32_t(elapsed);
         const auto result = kirino_demux_probe_time_info(demux, config.time_probe_source, &probe);

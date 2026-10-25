@@ -64,6 +64,7 @@ KirinoStatus KirinoDemux::read_header_packet() {
     return KIRINO_END;
   auto *packet = h.packet.get();
   av_packet_unref(packet);
+  ++header_packets_read;
   int rc = av_read_frame(format, packet);
   if (io.interrupted())
     return io.status();
@@ -83,7 +84,8 @@ KirinoStatus KirinoDemux::read_header_packet() {
   auto &p = *stream->codecpar;
   if (h.observed.insert(packet->stream_index).second)
     clear_metadata(p);
-  observe_header_audio(*packet);
+  if (catalog_inspection)
+    observe_header_audio(*packet);
   if ((p.codec_id == AV_CODEC_ID_H264 || p.codec_id == AV_CODEC_ID_MPEG2VIDEO) &&
       packet->size <= 1024 * 1024) {
     auto found = h.parsers.find(packet->stream_index);
@@ -143,6 +145,8 @@ KirinoStatus KirinoDemux::inspect_headers() {
       break;
     if (status != KIRINO_OK)
       return status;
+    if (timing_inspection && timing_endpoint_ready())
+      break;
   }
   for (unsigned i = 0; i < format->nb_streams; ++i)
     if (!headers || !headers->observed.contains(int(i)))

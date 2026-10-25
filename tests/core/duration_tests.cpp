@@ -81,7 +81,7 @@ static KirinoRecordingTimeInfo probe(const char *name, KirinoDurationConfidence 
   auto source = input.source();
   KirinoRecordingProbeConfig c{};
   c.service_id = 1;
-  c.identity_verified = true;
+  c.source_consistency_checked = true;
   auto before = kirino_test_decoder_entries();
   KirinoRecordingTimeInfo result{};
   auto status = kirino_recording_time_probe(&source, &c, &result);
@@ -96,8 +96,8 @@ static KirinoRecordingTimeInfo probe(const char *name, KirinoDurationConfidence 
             << " reads=" << result.read_count << std::endl;
   CHECK_EQ(status, KIRINO_OK);
   CHECK_EQ(result.confidence, expected);
-  CHECK_LE(result.read_bytes, 1024u * 1024u);
-  CHECK_LE(result.read_count, 128u);
+  CHECK_LE(result.read_bytes, uint64_t(KIRINO_RECORDING_PROBE_BYTES));
+  CHECK_LE(result.read_count, uint64_t(KIRINO_RECORDING_PROBE_READS));
   CHECK_LE(result.elapsed_milliseconds, 1100u);
   CHECK_EQ(input.references, 1);
   return result;
@@ -138,16 +138,56 @@ static void same_pcr_does_not_join_new_pid_timestamps() {
       section[size - 4 + b] = crc >> (24 - 8 * b);
   }
   input_bytes.insert(input_bytes.end(), second.begin(), second.end());
-  fixture::MemorySource input(std::move(input_bytes));
+  fixture::MemorySource input(input_bytes);
   auto source = input.source();
   KirinoRecordingProbeConfig config{};
-  config.identity_verified = true;
+  config.source_consistency_checked = true;
   config.service_id = 1;
   KirinoRecordingTimeInfo time{};
   CHECK_EQ(kirino_recording_time_probe(&source, &config, &time), KIRINO_OK);
   CHECK_EQ(time.confidence, KIRINO_DURATION_UNKNOWN);
   CHECK_EQ(time.reason, KIRINO_TIME_DISCONTINUITY);
   CHECK(!time.duration.valid);
+  fixture::MemorySource playback(bytes("steady.ts"));
+  auto demux = open(playback);
+  fixture::MemorySource separate(std::move(input_bytes));
+  auto separate_source = separate.source();
+  CHECK_EQ(kirino_demux_probe_time_info(demux.get(), &separate_source, &config), KIRINO_OK);
+  CHECK_EQ(kirino_demux_time_info(demux.get(), &time), KIRINO_OK);
+  CHECK_EQ(time.reason, KIRINO_TIME_DISCONTINUITY);
+  CHECK(!time.media_timeline_discontinuous);
+}
+
+static void current_media_regression_survives_independent_probe() {
+  fixture::MemorySource playback(bytes("pts_backward.ts"));
+  auto demux = open(playback);
+  fixture::MemorySource separate(bytes("steady.ts"));
+  auto source = separate.source();
+  KirinoRecordingProbeConfig config{};
+  config.source_consistency_checked = true;
+  CHECK_EQ(kirino_demux_probe_time_info(demux.get(), &source, &config), KIRINO_OK);
+  KirinoRecordingTimeInfo previous{};
+  CHECK_EQ(kirino_demux_time_info(demux.get(), &previous), KIRINO_OK);
+  CHECK(!previous.media_timeline_discontinuous);
+  bool observed = false;
+  KirinoStatus status = KIRINO_OK;
+  for (size_t n = 0; n < 10000 && status != KIRINO_END; ++n) {
+    KirinoPacket *packet = nullptr;
+    status = kirino_demux_next(demux.get(), &packet);
+    kirino_packet_release(packet);
+    CHECK(status == KIRINO_OK || status == KIRINO_AGAIN || status == KIRINO_END);
+    KirinoRecordingTimeInfo current{};
+    CHECK_EQ(kirino_demux_time_info(demux.get(), &current), KIRINO_OK);
+    if (current.media_timeline_discontinuous && !observed) {
+      CHECK_GT(current.revision, previous.revision);
+      observed = true;
+    }
+    previous = current;
+  }
+  std::cout << "current media regression discontinuous=" << previous.media_timeline_discontinuous
+            << " probe confidence=" << previous.confidence << std::endl;
+  CHECK_EQ(status, KIRINO_END);
+  CHECK(observed);
 }
 
 static void declared_unobserved_media_does_not_confirm_complete_time() {
@@ -166,7 +206,7 @@ static void declared_unobserved_media_does_not_confirm_complete_time() {
   fixture::MemorySource input(std::move(data));
   auto source = input.source();
   KirinoRecordingProbeConfig config{};
-  config.identity_verified = true;
+  config.source_consistency_checked = true;
   config.service_id = 1;
   KirinoRecordingTimeInfo result{};
   CHECK_EQ(kirino_recording_time_probe(&source, &config, &result), KIRINO_OK);
@@ -188,6 +228,490 @@ static void endpoints_are_estimated_for_vbr() {
   }
 }
 
+static fixture::Bytes changing_audio(bool added, bool unrelated = false,
+                                     const char *name = "duration-vbr.ts") {
+  auto original = bytes(name);
+  fixture::Bytes result;
+  for (size_t n = 0; n + 188 <= original.size(); n += 188) {
+    auto *packet = original.data() + n;
+    const auto pid = ((packet[1] & 31) << 8) | packet[2];
+    const bool second_half = n >= original.size() / 2;
+    const bool secondary = second_half == added;
+    if (pid == 0x1000 && (packet[1] & 0x40)) {
+      std::vector<fixture::Component> tracks{{0x02, 0x100, {}}, {0x0f, 0x101, {}}};
+      if (secondary)
+        tracks.push_back({0x0f, 0x102, {}});
+      auto pmt = fixture::pmt_tracks(1, 0x100, second_half, tracks);
+      auto replacement = si_test::packet(0x1000, packet[3] & 15, true, pmt);
+      result.insert(result.end(), replacement.begin(), replacement.end());
+    } else {
+      result.insert(result.end(), packet, packet + 188);
+      if (pid == 0x101 && secondary) {
+        fixture::Bytes copy(packet, packet + 188);
+        copy[2] = 0x02;
+        if (unrelated && (copy[1] & 0x40)) {
+          size_t payload = 4 + ((copy[3] & 0x20) ? copy[4] + 1 : 0);
+          CHECK_LE(payload + 14, copy.size());
+          auto *t = copy.data() + payload + 9;
+          uint64_t pts = (uint64_t(t[0] & 14) << 29) | (uint64_t(t[1]) << 22) |
+                         ((t[2] & 254) << 14) | (t[3] << 7) | (t[4] >> 1);
+          pts += 120 * 90000;
+          t[0] = (t[0] & 0xf1) | ((pts >> 29) & 14);
+          t[1] = pts >> 22;
+          t[2] = ((pts >> 14) & 254) | 1;
+          t[3] = pts >> 7;
+          t[4] = ((pts << 1) & 254) | 1;
+        }
+        result.insert(result.end(), copy.begin(), copy.end());
+      }
+    }
+  }
+  return result;
+}
+
+static KirinoRecordingTimeInfo probe_bytes(fixture::Bytes data, KirinoStatus expected = KIRINO_OK) {
+  fixture::MemorySource input(std::move(data));
+  auto source = input.source();
+  KirinoRecordingProbeConfig config{};
+  config.source_consistency_checked = true;
+  config.service_id = 1;
+  KirinoRecordingTimeInfo result{};
+  auto before = kirino_test_decoder_entries();
+  const auto status = kirino_recording_time_probe(&source, &config, &result);
+  auto after = kirino_test_decoder_entries();
+  std::cout << "changed roster status=" << status << " confidence=" << result.confidence
+            << " reason=" << result.reason
+            << " duration=" << double(result.duration.value) / 1000000 << std::endl;
+  CHECK_EQ(status, expected);
+  CHECK_EQ(after.opens, before.opens);
+  CHECK_EQ(after.sends, before.sends);
+  CHECK_EQ(after.receives, before.receives);
+  CHECK_LE(result.read_bytes, uint64_t(KIRINO_RECORDING_PROBE_BYTES));
+  CHECK_LE(result.read_count, uint64_t(KIRINO_RECORDING_PROBE_READS));
+  return result;
+}
+
+static void secondary_audio_changes_preserve_estimated_duration() {
+  for (bool added : {false, true}) {
+    auto result = probe_bytes(changing_audio(added, added));
+    CHECK_EQ(result.confidence, KIRINO_DURATION_ESTIMATED);
+    CHECK(result.known_seek_range);
+    CHECK(result.duration.valid);
+    const auto seconds = double(result.duration.value) / result.duration.timescale;
+    CHECK(seconds > 19.8 && seconds < 20.2);
+  }
+}
+
+static void tail_pmt_before_pat_needs_no_playback_catalog() {
+  auto data = bytes("duration-vbr.ts");
+  const auto tail = ((data.size() - 256 * 1024 + 187) / 188) * 188;
+  const auto null_packet = si_test::packet(0x1fff, 0, false, {});
+  for (size_t n = tail; n + 188 <= data.size(); n += 188) {
+    const auto pid = ((data[n + 1] & 31) << 8) | data[n + 2];
+    if (pid == 0 || pid == 0x1000)
+      std::copy(null_packet.begin(), null_packet.end(), data.begin() + n);
+  }
+  fixture::Bytes descriptors{0x80, 170};
+  descriptors.resize(172, 0);
+  si_test::Input tables;
+  tables.add(0x1000,
+             fixture::pmt_tracks(1, 0x100, 0, {{0x02, 0x100, descriptors}, {0x0f, 0x101, {}}}));
+  CHECK_GT(tables.bytes.size(), 188u);
+  tables.add(0, fixture::section(0, 1, 0, {0, 1, 0xf0, 0}));
+  std::copy(tables.bytes.begin(), tables.bytes.end(), data.begin() + tail);
+  auto result = probe_bytes(std::move(data));
+  CHECK_EQ(result.confidence, KIRINO_DURATION_ESTIMATED);
+  CHECK(result.known_seek_range);
+  const auto seconds = double(result.duration.value) / result.duration.timescale;
+  CHECK(seconds > 19.8 && seconds < 20.2);
+}
+
+static void sparse_tail_tables_need_the_larger_bounded_window() {
+  auto data = bytes("duration-vbr.ts");
+  const auto tail = ((data.size() - 512 * 1024) / 188) * 188;
+  const auto null_packet = si_test::packet(0x1fff, 0, false, {});
+  for (size_t n = tail; n + 188 <= data.size(); n += 188) {
+    const auto pid = ((data[n + 1] & 31) << 8) | data[n + 2];
+    if (pid == 0 || pid == 0x1000)
+      std::copy(null_packet.begin(), null_packet.end(), data.begin() + n);
+  }
+  // Keep the last endpoint independent from the initial tables even with the
+  // full ARIB acquisition window. Null packets do not fabricate media time.
+  fixture::Bytes padding;
+  while (padding.size() < 32 * 1024 * 1024)
+    padding.insert(padding.end(), null_packet.begin(), null_packet.end());
+  data.insert(data.begin() + tail, padding.begin(), padding.end());
+  auto missing = probe_bytes(data, KIRINO_INVALID_DATA);
+  CHECK_EQ(missing.confidence, KIRINO_DURATION_UNKNOWN);
+  CHECK_EQ(missing.reason, KIRINO_TIME_NO_TIMESTAMPS);
+  fixture::Bytes descriptors{0x80, 170};
+  descriptors.resize(172, 0);
+  si_test::Input pmt;
+  pmt.add(0x1000,
+          fixture::pmt_tracks(1, 0x100, 0, {{0x02, 0x100, descriptors}, {0x0f, 0x101, {}}}));
+  CHECK_EQ(pmt.bytes.size(), 2 * 188u);
+  auto place = [&](size_t distance, std::span<const uint8_t> packet) {
+    const auto offset = ((data.size() - distance) / 188) * 188;
+    std::copy(packet.begin(), packet.end(), data.begin() + offset);
+  };
+  const auto pat = fixture::section(0, 1, 0, {0, 1, 0xf0, 0});
+  place(8 * 1024 * 1024, si_test::packet(0, 0, true, pat));
+  place(100 * 1024, si_test::packet(0, 1, true, pat));
+  place(3 * 1024 * 1024, std::span(pmt.bytes).first(188));
+  place(20 * 1024, std::span(pmt.bytes).last(188));
+  auto result = probe_bytes(std::move(data));
+  CHECK_EQ(result.confidence, KIRINO_DURATION_ESTIMATED);
+  CHECK(result.duration.valid);
+  CHECK(result.observed_end_offset > tail + 500 * 1024);
+  const auto seconds = double(result.duration.value) / result.duration.timescale;
+  CHECK(seconds > 19.8 && seconds < 20.2);
+}
+
+static void overlapping_tail_accepts_audio_before_late_video() {
+  auto data = bytes("duration-vbr.ts");
+  bool video_started = false;
+  const auto null_packet = si_test::packet(0x1fff, 0, false, {});
+  for (size_t n = 0; n + 188 <= data.size(); n += 188) {
+    auto *packet = data.data() + n;
+    if ((((packet[1] & 31) << 8) | packet[2]) != 0x100)
+      continue;
+    const size_t payload = 4 + ((packet[3] & 0x20) ? packet[4] + 1 : 0);
+    if ((packet[1] & 0x40) && payload + 14 <= 188 && (packet[payload + 7] & 0x80)) {
+      const auto *t = packet + payload + 9;
+      const uint64_t pts = (uint64_t(t[0] & 14) << 29) | (uint64_t(t[1]) << 22) |
+                           (uint64_t(t[2] & 254) << 14) | (uint64_t(t[3]) << 7) | (t[4] >> 1);
+      video_started |= pts >= 3 * 90000;
+    }
+    if (!video_started)
+      std::copy(null_packet.begin(), null_packet.end(), packet);
+  }
+  CHECK(video_started);
+  const auto result = probe_bytes(std::move(data));
+  CHECK_EQ(result.confidence, KIRINO_DURATION_ESTIMATED);
+  CHECK(std::abs(double(result.duration.value) / result.duration.timescale - 20.032) < 0.1);
+}
+
+static void dense_tail_reaches_parsed_eof_with_all_packet_framings() {
+  fixture::Bytes data;
+  const auto pat = fixture::section(0, 1, 0, {0, 1, 0xf0, 0});
+  const auto pmt = fixture::pmt_tracks(1, 0x101, 0, {{0x0f, 0x101, {}}});
+  for (uint64_t n = 0; n < 7000; ++n) {
+    if (n % 20 == 0) {
+      for (auto packet :
+           {si_test::packet(0, n / 20, true, pat), si_test::packet(0x1000, n / 20, true, pmt)})
+        data.insert(data.end(), packet.begin(), packet.end());
+    }
+    const auto pts = n * 1920;
+    fixture::Bytes payload{0,
+                           0,
+                           1,
+                           0xc0,
+                           0,
+                           18,
+                           0x80,
+                           0x80,
+                           5,
+                           uint8_t(0x21 | ((pts >> 29) & 14)),
+                           uint8_t(pts >> 22),
+                           uint8_t(((pts >> 14) & 254) | 1),
+                           uint8_t(pts >> 7),
+                           uint8_t((pts << 1) | 1),
+                           0xff,
+                           0xf1,
+                           0x4c,
+                           0x80,
+                           1,
+                           0x5f,
+                           0xfc,
+                           0,
+                           0,
+                           0};
+    auto packet = si_test::packet(0x101, n, false, payload);
+    packet[1] |= 0x40; // PES starts directly, without the PSI pointer byte.
+    data.insert(data.end(), packet.begin(), packet.end());
+  }
+  CHECK_GT(data.size(), size_t(KIRINO_RECORDING_COMPLETE_BYTES));
+  for (size_t stride : {188, 192, 204}) {
+    auto wrapped = si_test::wrap(data, stride);
+    const auto length = wrapped.size();
+    const auto result = probe_bytes(std::move(wrapped));
+    CHECK_EQ(result.confidence, KIRINO_DURATION_ESTIMATED);
+    CHECK_EQ(result.observed_end_offset, length);
+    CHECK(std::abs(double(result.duration.value) / result.duration.timescale -
+                   7000.0 * 1024 / 48000) < 0.001);
+  }
+}
+
+static void playback_roster_change_retains_probed_range() {
+  auto data = changing_audio(false);
+  fixture::MemorySource playback(data);
+  auto demux = open(playback);
+  fixture::MemorySource separate(std::move(data));
+  auto source = separate.source();
+  KirinoRecordingProbeConfig config{};
+  config.source_consistency_checked = true;
+  CHECK_EQ(kirino_demux_probe_time_info(demux.get(), &source, &config), KIRINO_OK);
+  KirinoRecordingTimeInfo initial{};
+  CHECK_EQ(kirino_demux_time_info(demux.get(), &initial), KIRINO_OK);
+  CHECK_EQ(initial.confidence, KIRINO_DURATION_ESTIMATED);
+  KirinoStatus status = KIRINO_OK;
+  for (size_t n = 0; n < 10000 && status != KIRINO_END; ++n) {
+    KirinoPacket *packet = nullptr;
+    status = kirino_demux_next(demux.get(), &packet);
+    kirino_packet_release(packet);
+    CHECK(status == KIRINO_OK || status == KIRINO_AGAIN || status == KIRINO_END);
+    KirinoRecordingTimeInfo current{};
+    CHECK_EQ(kirino_demux_time_info(demux.get(), &current), KIRINO_OK);
+    CHECK_EQ(current.confidence, KIRINO_DURATION_ESTIMATED);
+    CHECK(current.known_seek_range);
+    CHECK_EQ(current.observed_start.value, initial.observed_start.value);
+    CHECK_EQ(current.observed_end.value, initial.observed_end.value);
+  }
+  CHECK_EQ(status, KIRINO_END);
+  CHECK(demux->timing.membership_changed);
+}
+
+static void changing_complete_roster_is_estimated() {
+  for (bool readded : {false, true}) {
+    auto data = changing_audio(false, false, "steady.ts");
+    if (readded) {
+      const auto pmt = fixture::pmt_tracks(
+          1, 0x100, 2, {{0x02, 0x100, {}}, {0x0f, 0x101, {}}, {0x0f, 0x102, {}}});
+      for (size_t n = ((data.size() * 3 / 4) / 188) * 188; n + 188 <= data.size(); n += 188) {
+        auto *packet = data.data() + n;
+        if ((((packet[1] & 31) << 8) | packet[2]) != 0x1000)
+          continue;
+        const auto replacement = si_test::packet(0x1000, packet[3] & 15, true, pmt);
+        std::copy(replacement.begin(), replacement.end(), packet);
+      }
+    }
+    auto result = probe_bytes(std::move(data));
+    CHECK(result.complete_input);
+    CHECK_EQ(result.confidence, KIRINO_DURATION_ESTIMATED);
+    CHECK(result.duration.valid);
+    CHECK(result.duration.value > 3900000 && result.duration.value < 4100000);
+  }
+  auto unrelated = probe_bytes(changing_audio(true, true, "steady.ts"));
+  CHECK_EQ(unrelated.confidence, KIRINO_DURATION_ESTIMATED);
+  CHECK(unrelated.duration.value > 3900000 && unrelated.duration.value < 4100000);
+  for (const auto name : {"pmt_add_audio.ts", "pmt_remove_audio.ts"})
+    CHECK(probe(name, KIRINO_DURATION_ESTIMATED).complete_input);
+}
+
+static void roster_change_preserves_head_and_requires_new_survivor_timestamp() {
+  fixture::MemorySource input(bytes("steady.ts"));
+  auto source = input.source();
+  KirinoDemuxConfig config{};
+  config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
+  config.service_id = 1;
+  Demux demux(new KirinoDemux(source, &config), kirino_demux_destroy);
+  demux->timing_inspection = true;
+  demux->catalog_inspection = false;
+  CHECK_EQ(demux->initialize(), KIRINO_OK);
+  KirinoStatus status = KIRINO_OK;
+  for (size_t n = 0; n < 10000 && status != KIRINO_END; ++n) {
+    status = demux->read_header_packet();
+    CHECK(status == KIRINO_OK || status == KIRINO_END);
+  }
+  CHECK_EQ(status, KIRINO_END);
+  const auto initial = demux->recording_time_info();
+  CHECK_EQ(initial.confidence, KIRINO_DURATION_CONFIRMED);
+  auto *program = demux->format->programs[0];
+  auto *added = avformat_new_stream(demux->format, nullptr);
+  CHECK(added);
+  added->id = 0x102;
+  added->time_base = {1, 90000};
+  added->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+  added->codecpar->codec_id = AV_CODEC_ID_AAC;
+  av_program_add_stream_index(demux->format, program->id, added->index);
+  AVPacket packet{};
+  packet.stream_index = added->index;
+  packet.pts = packet.dts = -90000;
+  packet.duration = 1920;
+  demux->observe_timing(packet);
+  const auto missing_survivor = demux->recording_time_info();
+  std::cout << "changed roster earlier clock first=" << missing_survivor.observed_start.value
+            << " expected=" << initial.observed_start.value << std::endl;
+  CHECK_EQ(missing_survivor.observed_start.value, initial.observed_start.value);
+  CHECK_EQ(missing_survivor.confidence, KIRINO_DURATION_UNKNOWN);
+  packet.stream_index = program->stream_index[0];
+  packet.pts = packet.dts = 5 * 90000;
+  packet.duration = 3003;
+  demux->observe_timing(packet);
+  const auto observed_survivor = demux->recording_time_info();
+  CHECK_EQ(observed_survivor.confidence, KIRINO_DURATION_ESTIMATED);
+  CHECK_EQ(observed_survivor.observed_start.value, initial.observed_start.value);
+  CHECK_EQ(observed_survivor.observed_end.value, 5033367);
+  CHECK_EQ(observed_survivor.duration.value, 5033367 - initial.observed_start.value);
+}
+
+static void complete_roster_requires_one_observed_survivor() {
+  const auto null_packet = si_test::packet(0x1fff, 0, false, {});
+  for (bool readded : {false, true}) {
+    const auto original = bytes("steady.ts");
+    fixture::Bytes data;
+    for (size_t n = 0; n + 188 <= original.size(); n += 188) {
+      fixture::Bytes packet(original.begin() + n, original.begin() + n + 188);
+      const auto pid = ((packet[1] & 31) << 8) | packet[2];
+      const auto phase = std::min<size_t>(2, n * 3 / original.size());
+      if (pid == 0x1000 && (packet[1] & 0x40)) {
+        std::vector<fixture::Component> tracks;
+        if (!phase || (phase == 2 && readded))
+          tracks.push_back({0x02, 0x100, {}});
+        if (phase < 2)
+          tracks.push_back({0x0f, 0x101, {}});
+        if (phase > 0)
+          tracks.push_back({0x0f, 0x102, {}});
+        packet = si_test::packet(0x1000, packet[3] & 15, true,
+                                 fixture::pmt_tracks(1, 0x100, phase, tracks));
+      } else if (pid == 0x100 && (phase == 1 || (phase == 2 && !readded))) {
+        packet = null_packet;
+      } else if (pid == 0x101 && phase == 2) {
+        packet[2] = 0x02;
+      }
+      data.insert(data.end(), packet.begin(), packet.end());
+      if (pid == 0x101 && phase == 1) {
+        packet[2] = 0x02;
+        data.insert(data.end(), packet.begin(), packet.end());
+      }
+    }
+    const auto result = probe_bytes(std::move(data));
+    CHECK(result.complete_input);
+    CHECK_EQ(result.confidence, KIRINO_DURATION_UNKNOWN);
+    CHECK(!result.duration.valid);
+    CHECK(!result.media_timeline_discontinuous);
+  }
+  {
+    auto data = bytes("steady.ts");
+    for (size_t n = 0; n + 188 <= data.size(); n += 188) {
+      auto *packet = data.data() + n;
+      const auto pid = ((packet[1] & 31) << 8) | packet[2];
+      const bool tail = n >= data.size() / 2;
+      if (pid == 0x1000 && (packet[1] & 0x40)) {
+        const uint16_t audio = tail ? 0x201 : 0x101;
+        const auto pmt =
+            fixture::pmt_tracks(1, 0x100, tail, {{0x02, 0x100, {}}, {0x0f, audio, {}}});
+        const auto replacement = si_test::packet(0x1000, packet[3] & 15, true, pmt);
+        std::copy(replacement.begin(), replacement.end(), packet);
+      } else if (pid == 0x100 && !tail) {
+        std::copy(null_packet.begin(), null_packet.end(), packet);
+      } else if (pid == 0x101 && tail) {
+        packet[1] = (packet[1] & 0xe0) | 2;
+      }
+    }
+    const auto result = probe_bytes(std::move(data));
+    CHECK(result.complete_input);
+    CHECK_EQ(result.confidence, KIRINO_DURATION_UNKNOWN);
+    CHECK(!result.duration.valid);
+    CHECK(!result.media_timeline_discontinuous);
+  }
+  const auto regression = probe_bytes(changing_audio(false, false, "pts_backward.ts"));
+  CHECK(regression.complete_input);
+  CHECK_EQ(regression.confidence, KIRINO_DURATION_UNKNOWN);
+  CHECK(regression.media_timeline_discontinuous);
+}
+
+static void incompatible_or_unobserved_endpoints_stay_unknown() {
+  for (const auto name : {"duration-vbr.ts", "steady.ts"}) {
+    enum class Change { disjoint, pcr, unobserved, codec };
+    for (const auto change : {Change::disjoint, Change::pcr, Change::unobserved, Change::codec}) {
+      auto data = bytes(name);
+      const bool replace = change == Change::disjoint || change == Change::unobserved;
+      for (size_t n = 0; n + 188 <= data.size(); n += 188) {
+        auto *packet = data.data() + n;
+        const auto pid = ((packet[1] & 31) << 8) | packet[2];
+        const bool tail = n >= data.size() / 2;
+        if (pid == 0x1000 && (packet[1] & 0x40)) {
+          const uint16_t video = tail && replace ? 0x200 : 0x100;
+          const uint16_t audio = tail && replace ? 0x201 : 0x101;
+          const uint8_t audio_type = tail && change == Change::codec ? 0x03 : 0x0f;
+          std::vector<fixture::Component> tracks{{0x02, video, {}}, {audio_type, audio, {}}};
+          if (change == Change::unobserved)
+            tracks.push_back({0x0f, 0x1f0, {}});
+          auto pmt =
+              fixture::pmt_tracks(1, tail && change == Change::pcr ? 0x101 : 0x100, tail, tracks);
+          auto replacement = si_test::packet(0x1000, packet[3] & 15, true, pmt);
+          std::copy(replacement.begin(), replacement.end(), packet);
+        } else if (tail && replace && (pid == 0x100 || pid == 0x101)) {
+          packet[1] = (packet[1] & 0xe0) | 2;
+        }
+      }
+      const auto result = probe_bytes(std::move(data));
+      CHECK_EQ(result.confidence, KIRINO_DURATION_UNKNOWN);
+      CHECK(!result.duration.valid);
+      CHECK(!result.known_seek_range);
+    }
+  }
+}
+
+static void disjoint_endpoints_reject_a_monotonic_earlier_tail() {
+  auto head = bytes("steady.ts");
+  const auto tail = head;
+  for (size_t n = 0; n + 188 <= head.size(); n += 188) {
+    auto *packet = head.data() + n;
+    const auto pid = ((packet[1] & 31) << 8) | packet[2];
+    if (pid != 0x100 && pid != 0x101)
+      continue;
+    if ((packet[3] & 0x20) && packet[4] >= 7 && (packet[5] & 0x10)) {
+      auto *p = packet + 6;
+      uint64_t pcr = (uint64_t(p[0]) << 25) | (uint64_t(p[1]) << 17) | (uint64_t(p[2]) << 9) |
+                     (uint64_t(p[3]) << 1) | (p[4] >> 7);
+      pcr = (pcr + 120 * 90000) & ((uint64_t(1) << 33) - 1);
+      p[0] = pcr >> 25;
+      p[1] = pcr >> 17;
+      p[2] = pcr >> 9;
+      p[3] = pcr >> 1;
+      p[4] = (p[4] & 127) | ((pcr & 1) << 7);
+    }
+    const size_t payload = 4 + ((packet[3] & 0x20) ? packet[4] + 1 : 0);
+    if (!(packet[1] & 0x40) || payload + 14 > 188 || !(packet[payload + 7] & 0x80))
+      continue;
+    auto *pes = packet + payload;
+    for (size_t i = 9; i < ((pes[7] & 0x40) ? 19u : 14u); i += 5) {
+      auto *t = pes + i;
+      uint64_t pts = (uint64_t(t[0] & 14) << 29) | (uint64_t(t[1]) << 22) |
+                     (uint64_t(t[2] & 254) << 14) | (uint64_t(t[3]) << 7) | (t[4] >> 1);
+      pts = (pts + 120 * 90000) & ((uint64_t(1) << 33) - 1);
+      t[0] = (t[0] & 0xf1) | ((pts >> 29) & 14);
+      t[1] = pts >> 22;
+      t[2] = ((pts >> 14) & 254) | 1;
+      t[3] = pts >> 7;
+      t[4] = (pts << 1) | 1;
+    }
+  }
+  const auto null_packet = si_test::packet(0x1fff, 0, false, {});
+  const auto padding_end = head.size() + 32 * 1024 * 1024;
+  while (head.size() < padding_end)
+    head.insert(head.end(), null_packet.begin(), null_packet.end());
+  head.insert(head.end(), tail.begin(), tail.end());
+  const auto result = probe_bytes(std::move(head));
+  CHECK_EQ(result.confidence, KIRINO_DURATION_UNKNOWN);
+  CHECK_EQ(result.reason, KIRINO_TIME_DISCONTINUITY);
+  CHECK(!result.duration.valid);
+}
+
+static void continuing_member_regression_is_not_hidden_by_other_tracks() {
+  auto data = changing_audio(false);
+  for (size_t n = ((data.size() / 2) / 188) * 188; n + 188 <= data.size(); n += 188) {
+    auto *packet = data.data() + n;
+    if ((((packet[1] & 31) << 8) | packet[2]) != 0x100 || !(packet[1] & 0x40))
+      continue;
+    const size_t payload = 4 + ((packet[3] & 0x20) ? packet[4] + 1 : 0);
+    CHECK_LE(payload + 19, 188u);
+    auto *pes = packet + payload;
+    CHECK(pes[7] & 0x80);
+    for (size_t t = 9; t < ((pes[7] & 0x40) ? 19u : 14u); t += 5) {
+      pes[t] &= 0xf1;
+      pes[t + 1] = pes[t + 3] = 0;
+      pes[t + 2] = pes[t + 4] = 1;
+    }
+  }
+  const auto result = probe_bytes(std::move(data));
+  CHECK_EQ(result.confidence, KIRINO_DURATION_UNKNOWN);
+  CHECK(!result.duration.valid);
+  CHECK(!result.known_seek_range);
+}
+
 static void seeking_preserves_estimated_recording_range() {
   fixture::MemorySource playback(bytes("duration-vbr.ts"));
   auto demux = open(playback);
@@ -195,7 +719,7 @@ static void seeking_preserves_estimated_recording_range() {
   auto source = separate.source();
   KirinoRecordingProbeConfig config{};
   config.service_id = 1;
-  config.identity_verified = true;
+  config.source_consistency_checked = true;
   CHECK_EQ(kirino_demux_probe_time_info(demux.get(), &source, &config), KIRINO_OK);
   KirinoRecordingTimeInfo initial{};
   CHECK_EQ(kirino_demux_time_info(demux.get(), &initial), KIRINO_OK);
@@ -232,6 +756,7 @@ static void seeking_preserves_estimated_recording_range() {
     CHECK_EQ(after.observed_end.value, initial.observed_end.value);
     CHECK_EQ(after.duration.value, initial.duration.value);
     CHECK(!after.complete_input);
+    CHECK(!after.media_timeline_discontinuous);
   }
 }
 
@@ -240,7 +765,7 @@ static void budget_and_unverified_input_do_not_make_time() {
   auto source = input.source();
   KirinoRecordingProbeConfig c{};
   c.service_id = 1;
-  c.identity_verified = true;
+  c.source_consistency_checked = true;
   c.max_bytes = 32768;
   c.max_reads = 2;
   KirinoRecordingTimeInfo t{};
@@ -260,7 +785,7 @@ static void budget_and_unverified_input_do_not_make_time() {
   fixture::MemorySource not_seekable(bytes("duration-vbr.ts"));
   not_seekable.seekable = false;
   other = not_seekable.source();
-  c.identity_verified = true;
+  c.source_consistency_checked = true;
   (void)kirino_recording_time_probe(&other, &c, &t);
   CHECK_EQ(not_seekable.seek_calls, 0u);
   CHECK(!t.duration.valid);
@@ -275,7 +800,7 @@ static void independent_probe_preserves_playback_observation() {
   fixture::MemorySource separate(bytes("steady.ts"));
   auto source = separate.source();
   KirinoRecordingProbeConfig c{};
-  c.identity_verified = true;
+  c.source_consistency_checked = true;
   c.service_id = 1;
   CHECK_EQ(kirino_demux_probe_time_info(d.get(), &source, &c), KIRINO_OK);
   kirino_demux_query_analysis(d.get(), &after);
@@ -352,7 +877,7 @@ static void deadline_cancel_and_changed_identity() {
     BlockingProbeSource input;
     auto source = input.source();
     KirinoRecordingProbeConfig c{};
-    c.identity_verified = true;
+    c.source_consistency_checked = true;
     c.max_milliseconds = deadline ? 50 : 1000;
     KirinoRecordingTimeInfo value{};
     auto started = std::chrono::steady_clock::now();
@@ -378,11 +903,14 @@ static void deadline_cancel_and_changed_identity() {
     return KirinoReadResult{KIRINO_SOURCE_CHANGED, 0, 0};
   };
   KirinoRecordingProbeConfig c{};
-  c.identity_verified = true;
+  c.source_consistency_checked = true;
   CHECK_EQ(kirino_demux_probe_time_info(d.get(), &source, &c), KIRINO_SOURCE_CHANGED);
   KirinoPacket *packet = nullptr;
   CHECK_EQ(kirino_demux_next(d.get(), &packet), KIRINO_SOURCE_CHANGED);
   CHECK(!packet);
+  KirinoRecordingTimeInfo changed{};
+  CHECK_EQ(kirino_demux_time_info(d.get(), &changed), KIRINO_OK);
+  CHECK(changed.media_timeline_discontinuous);
 }
 
 int main() {
@@ -393,13 +921,26 @@ int main() {
     read_ahead_eof_is_not_complete_media_observation();
     complete_and_wrap_evidence();
     same_pcr_does_not_join_new_pid_timestamps();
+    current_media_regression_survives_independent_probe();
     declared_unobserved_media_does_not_confirm_complete_time();
     endpoints_are_estimated_for_vbr();
+    secondary_audio_changes_preserve_estimated_duration();
+    tail_pmt_before_pat_needs_no_playback_catalog();
+    sparse_tail_tables_need_the_larger_bounded_window();
+    dense_tail_reaches_parsed_eof_with_all_packet_framings();
+    overlapping_tail_accepts_audio_before_late_video();
+    playback_roster_change_retains_probed_range();
+    changing_complete_roster_is_estimated();
+    roster_change_preserves_head_and_requires_new_survivor_timestamp();
+    complete_roster_requires_one_observed_survivor();
+    incompatible_or_unobserved_endpoints_stay_unknown();
+    continuing_member_regression_is_not_hidden_by_other_tracks();
+    disjoint_endpoints_reject_a_monotonic_earlier_tail();
     seeking_preserves_estimated_recording_range();
     budget_and_unverified_input_do_not_make_time();
     independent_probe_preserves_playback_observation();
     deadline_cancel_and_changed_identity();
-    std::cout << "duration: 11/11 cases passed\n";
+    std::cout << "duration: all cases passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

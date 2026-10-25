@@ -112,8 +112,9 @@ struct KirinoDemux {
   std::optional<KirinoRecordingTimeInfo> probed_time;
   mutable std::optional<KirinoRecordingTimeInfo> time_cache;
   bool timing_inspection = false;
+  bool catalog_inspection = true;
   bool share_analysis_budget = false;
-  size_t header_initial_packets = 4096;
+  size_t header_initial_packets = 4096, header_packets_read = 0;
   std::unique_ptr<kirino::demux::HeaderInspection, kirino::demux::HeaderInspectionDeleter> headers;
   std::optional<int64_t> timestamp_offset90k;
   KirinoStatus map_packet_time(AVPacket &);
@@ -168,6 +169,7 @@ struct KirinoDemux {
   KirinoStatus inspect_headers();
   KirinoStatus inspect_header_packet();
   KirinoStatus read_header_packet();
+  bool timing_endpoint_ready() const;
   KirinoStatus error(int) const noexcept;
 
 private:

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "aac_catalog_fixture.hpp"
 #include "decoder_entry_probe.h"
 #include "input_probe_fixture.hpp"
 #include "ts_fixture.hpp"
@@ -82,6 +83,30 @@ static void requested_headers() {
   CHECK_EQ(audio, 1u);
 }
 
+static void duration_request_preserves_dual_mono_headers() {
+  for (bool duration : {false, true}) {
+    fixture::MemorySource source(aac_fixture::transport({aac_fixture::pce()}));
+    KirinoAnalysisRequest request{};
+    request.information = KIRINO_INFO_TRACKS | KIRINO_INFO_CODEC_HEADERS;
+    if (duration)
+      request.information |= KIRINO_INFO_DURATION;
+    request.service_id = 100;
+    KirinoAnalysisRunState state{};
+    auto result = run(source.source(), request, state);
+    const auto *view = kirino_analysis_result_view(result.get());
+    CHECK(view->media);
+    const auto *media = kirino_media_catalog_view(view->media);
+    CHECK_EQ(media->track_count, 1u);
+    const auto &audio = media->tracks[0].audio;
+    std::cout << "duration requested=" << duration << " audio layout=" << audio.layout
+              << " channels=" << audio.channels << std::endl;
+    CHECK_EQ(audio.layout, KIRINO_AUDIO_DUAL_MONO);
+    CHECK_EQ(audio.channels, 2u);
+    CHECK_EQ(audio.sample_rate, 44100u);
+    CHECK_EQ(audio.evidence, KIRINO_EVIDENCE_HEADER);
+  }
+}
+
 static void sequential_duration_requires_packet_eof() {
   fixture::MemorySource s(load("steady", true));
   KirinoAnalysisRequest r{};
@@ -155,11 +180,12 @@ int main() {
   try {
     positive_control();
     requested_headers();
+    duration_request_preserves_dual_mono_headers();
     sequential_duration_requires_packet_eof();
     bounded_duration_does_not_seek_or_guess();
     unsupported_transport_never_starts_media();
     missing_media_timestamps_stay_unknown_at_eof();
-    std::cout << "media_analysis: 6/6 passed\n";
+    std::cout << "media_analysis: 7/7 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

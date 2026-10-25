@@ -271,7 +271,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     let ms = remaining.seconds * 1000 + remaining.attoseconds / 1_000_000_000_000_000
     guard ms > 0 else { return kirino_apple_worker_open(&source, &config, &worker) }
     config.time_probe.observer = pending.opened.analysis.handle
-    config.time_probe.identity_verified = true
+    config.time_probe.source_consistency_checked = true
     config.time_probe.max_milliseconds = UInt32(min(1000, ms))
     let status = withUnsafePointer(to: &probe) { pointer in
       config.time_probe_source = pointer

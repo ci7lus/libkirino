@@ -39,6 +39,68 @@ void audio_gap_and_damage() {
            11520); // Five lost AAC frames, six 1024-sample intervals at 48 kHz.
 }
 
+void truncated_pce_recovers_audio() {
+  auto input = at::input(path("mpeg2-mono"));
+  auto damaged = at::clone(input.packets[10].get());
+  fixture::Bytes bytes(20, 0);
+  size_t bit = 0;
+  auto put = [&](unsigned value, unsigned width) {
+    for (unsigned n = width; n > 0; --n, ++bit)
+      bytes[bit / 8] |= ((value >> (n - 1)) & 1) << (7 - bit % 8);
+  };
+  put(0xfff, 12); // ADTS syncword.
+  put(0, 1);
+  put(0, 2);
+  put(1, 1); // MPEG-4, layer zero, no CRC.
+  put(1, 2);
+  put(3, 4);
+  put(0, 1); // AAC-LC, 48 kHz, private bit.
+  put(0, 3);
+  put(0, 4); // Channel configuration supplied by PCE, flags.
+  put(20, 13);
+  put(0x7ff, 11);
+  put(0, 2); // Frame length, fullness, one RDB.
+  CHECK_EQ(bit, 56u);
+  put(5, 3);
+  put(0, 4); // ID_PCE and element_instance_tag.
+  put(1, 2);
+  put(3, 4); // AAC-LC and 48 kHz.
+  put(15, 4);
+  put(15, 4);
+  put(15, 4); // Front, side and back element counts.
+  put(3, 2);
+  put(7, 3);
+  put(15, 4); // LFE, associated data and coupling counts.
+  put(0, 3);  // No mixdown fields; the declared maps exceed the remaining bits.
+  av_packet_unref(damaged->native);
+  CHECK_EQ(av_new_packet(damaged->native, int(bytes.size())), 0);
+  std::copy(bytes.begin(), bytes.end(), damaged->native->data);
+  damaged->view.payload = damaged->native->data;
+  damaged->view.payload_size = bytes.size();
+  auto upstream = at::decoder(input);
+  CHECK_EQ(avcodec_send_packet(upstream->context, damaged->native), -1);
+  CHECK_EQ(kirino::decode::status(-1), KIRINO_IO_ERROR);
+  CHECK_EQ(kirino::decode::status(AVERROR(ENOMEM)), KIRINO_NO_MEMORY);
+  CHECK_EQ(kirino::decode::status(AVERROR_EXTERNAL), KIRINO_IO_ERROR);
+  CHECK_EQ(kirino::decode::status(AVERROR_BUG), KIRINO_IO_ERROR);
+  CHECK_EQ(kirino::decode::status(AVERROR_BUG2), KIRINO_IO_ERROR);
+  CHECK_EQ(kirino::decode::status(AVERROR(ENOSYS)), KIRINO_UNSUPPORTED);
+  CHECK_EQ(kirino::decode::status(AVERROR(ENOTSUP)), KIRINO_UNSUPPORTED);
+  CHECK_EQ(kirino::decode::status(AVERROR_PATCHWELCOME), KIRINO_UNSUPPORTED);
+  auto decoder = at::decoder(input);
+  at::Output output;
+  for (size_t n = 0; n < input.packets.size(); ++n)
+    at::send(decoder.get(), n == 10 ? damaged.get() : input.packets[n].get(), output);
+  at::finish(decoder.get(), output);
+  CHECK_EQ(output.errors, 1u);
+  CHECK_EQ(output.samples, 48128u);
+  CHECK_EQ(output.pts.size(), 47u);
+  const auto &before = output.pts[9], &after = output.pts[10];
+  CHECK_EQ(av_rescale_q(after.value, {1, after.timescale}, {1, 90000}) -
+               av_rescale_q(before.value, {1, before.timescale}, {1, 90000}),
+           3840);
+}
+
 void audio_format_and_epoch() {
   auto mono = at::input(path("mpeg2-mono")), stereo = at::input(path("avc-stereo"));
   auto decoder = at::decoder(mono);

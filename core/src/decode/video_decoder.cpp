@@ -81,6 +81,11 @@ KirinoStatus status(int value) {
   return KIRINO_INVALID_DATA;
 }
 
+static KirinoStatus coded_data_status(int value, KirinoCodec codec) {
+  // FFmpeg AAC reports a truncated PCE channel map as bare -1.
+  return codec == KIRINO_CODEC_AAC && value == -1 ? KIRINO_INVALID_DATA : status(value);
+}
+
 void describe_video(KirinoFrame &output, size_t maximum) {
   auto *frame = output.native;
   auto &v = output.view;
@@ -274,7 +279,7 @@ KirinoStatus KirinoDecoder::send(const KirinoPacket *packet) {
   auto value = avcodec_send_packet(context, raw);
   if (value >= 0)
     timestamps = candidate;
-  auto classified = status(value);
+  auto classified = coded_data_status(value, track.codec);
   if (classified == KIRINO_INVALID_DATA) {
     avcodec_flush_buffers(context);
     next_pts = {};
@@ -343,7 +348,7 @@ KirinoStatus KirinoDecoder::receive(KirinoFrame **result) {
     return KIRINO_NO_MEMORY;
   auto value = avcodec_receive_frame(context, output->native);
   if (value < 0) {
-    auto classified = status(value);
+    auto classified = coded_data_status(value, track.codec);
     if (classified == KIRINO_INVALID_DATA) {
       avcodec_flush_buffers(context);
       next_pts = {};

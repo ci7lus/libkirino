@@ -142,6 +142,7 @@ static Result decode(fixture::Bytes input, KirinoDecodeConfig config = {}) {
 }
 
 void audio_gap_and_damage();
+void truncated_pce_recovers_audio();
 void audio_format_and_epoch();
 void unknown_layout_and_colour();
 void dual_mono_selection(const std::string &);
@@ -179,6 +180,7 @@ int main(int argc, char **argv) {
            {"finite_decode", finite_decode},
            {"explicit_hardware", explicit_hardware},
            {"audio_gap_and_damage", audio_gap_and_damage},
+           {"truncated_pce_recovers_audio", truncated_pce_recovers_audio},
            {"audio_format_and_epoch", audio_format_and_epoch},
            {"unknown_layout_and_colour", unknown_layout_and_colour},
            {"stale_token_epoch", stale_token_epoch},

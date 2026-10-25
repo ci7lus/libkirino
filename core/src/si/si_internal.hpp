@@ -195,6 +195,7 @@ struct KirinoAnalysis {
   KirinoAnalysis *program_authority = nullptr;
   bool owns_roster = true, programs_only = false;
   KirinoAcquisitionSummary summary{};
+  KirinoAcquisitionItem published_services_state{}, published_events_state{};
   kirino::broadcast::TSSectionExtractor assembler;
   std::shared_ptr<kirino::analysis::Budget> budget;
   std::set<uint16_t> pmt_pids;
@@ -229,6 +230,7 @@ struct KirinoAnalysis {
   size_t retained_bytes() const;
   size_t section_count() const;
   void enforce_limits() const;
+  KirinoAcquisitionSummary state_summary(bool include_fragments) const;
   void refresh_state();
   void begin_epoch(uint64_t, KirinoObservationID *);
   void reset_epoch(uint64_t, KirinoObservationID);

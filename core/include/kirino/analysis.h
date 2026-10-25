@@ -260,6 +260,8 @@ typedef struct {
   bool finished;
   KirinoStatus terminal_status;
   KirinoAcquisitionSummary acquisition;
+  /* Retained table validity; excludes incomplete packet assembly. */
+  KirinoAcquisitionItem published_services, published_events;
 } KirinoSISnapshotView;
 
 /* Retained consumer copies share the same optional-information storage quota.

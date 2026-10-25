@@ -13,6 +13,7 @@ protocol MediaWorking: AnyObject, Sendable {
   func selectAudio(_ command: AudioSelectionCommand)
   func selectVideo(_ command: VideoSelectionCommand)
   func requestInformation()
+  func requestInformationRetry()
   func configureBroadcast(_ command: BroadcastCommand)
   func configureCaptionBudget(_ budget: CaptionBudget?)
 }
@@ -20,6 +21,7 @@ protocol MediaWorking: AnyObject, Sendable {
 extension MediaWorking {
   var information: InformationMailbox? { nil }
   func requestInformation() {}
+  func requestInformationRetry() { requestInformation() }
   func configureBroadcast(_ command: BroadcastCommand) {}
 }
 
@@ -66,6 +68,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private var audioSelection: AudioSelectionCommand?
   private var videoSelection: VideoSelectionCommand?
   private var informationRequested = false
+  private var informationRetry: DispatchWorkItem?
   private var broadcastCommand: BroadcastCommand?
   init(limits: PlaybackLimits = PlaybackLimits()) {
     self.limits = limits
@@ -95,6 +98,24 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
 
   func configureCaptionBudget(_ budget: CaptionBudget?) {
     lock.withLock { if task == nil { captionBudget = budget } }
+  }
+  func requestInformationRetry() {
+    let retry: DispatchWorkItem? = lock.withLock {
+      guard !cancelled, informationRetry == nil else { return nil }
+      let retry = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        let active = self.lock.withLock {
+          self.informationRetry = nil
+          return !self.cancelled
+        }
+        if active { self.requestInformation() }
+      }
+      informationRetry = retry
+      return retry
+    }
+    if let retry {
+      DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(110), execute: retry)
+    }
   }
   func requestInformation() {
     let driver = lock.withLock {
@@ -182,6 +203,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   func cancel() {
     lock.lock()
     cancelled = true
+    informationRetry?.cancel()
+    informationRetry = nil
     let driver = input
     let broadcast = broadcastCommand
     let probe = pendingTiming?.opened.driver

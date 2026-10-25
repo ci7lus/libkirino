@@ -40,6 +40,7 @@ struct InformationObservationSignature: Sendable, Equatable {
   let state: PlaybackState
   let input, tracks, content, acquisition, clock, history, caption: UInt64
   let displayed: PlaybackTime?
+  let materialization: UInt8
 }
 struct InformationObservationInputs: Sendable {
   let signature: InformationObservationSignature
@@ -117,6 +118,9 @@ extension PlaybackSession {
     guard informationObservations.count > 0 else { return }
     let signature = observationSignature()
     guard force || signature != informationLastSignature else { return }
+    if force || signature.materialization != informationLastSignature?.materialization {
+      requestObservationInformationRetry()
+    }
     informationLastSignature = signature
     informationDirty = true
     guard informationReconciliation == nil else { return }
@@ -133,18 +137,14 @@ extension PlaybackSession {
       var values: [InformationValue] = []
       if wanted.contains(.input) { values.append(.input(SemanticInformation.input(inputs.input))) }
       if wanted.contains(.tracks) {
-        values.append(.tracks(SemanticInformation.tracks(inputs.tracks)))
+        values.append(
+          .tracks(
+            await observationExecutor.trackContent(inputs.tracks, publication: inputs.publication)))
       }
       if wanted.contains(.acquisitionDetails) {
         values.append(
           .acquisitionDetails(
             SemanticInformation.acquisition(inputs.publication?.summary ?? .init())))
-      }
-      if wanted.contains(.progress) {
-        let value =
-          positionPublication.consider(observationPosition, now: .now)
-          ?? positionPublication.current!
-        values.append(.progress(value))
       }
       if wanted.contains(.services) {
         values.append(.services(await observationExecutor.serviceContent(inputs.publication)))
@@ -156,7 +156,7 @@ extension PlaybackSession {
           let publication = receipt.frozen ? inputs.frozenPublication : inputs.publication
           let service = receipt.frozen ? inputs.frozenService : inputs.service
           let raw: PresentedProgramInformation
-          if receipt.frozen, let frozen = inputs.frozenProgram {
+          if receipt.frozen, let frozen = inputs.frozenProgram, frozen.reason != .limit {
             raw = frozen
           } else {
             raw = await observationExecutor.project(
@@ -190,6 +190,12 @@ extension PlaybackSession {
       else {
         informationDirty = informationObservations.count > 0
         continue
+      }
+      if wanted.contains(.progress) {
+        let value =
+          positionPublication.consider(observationPosition, now: .now)
+          ?? positionPublication.current!
+        values.append(.progress(value))
       }
       informationObservations.commit(scope: scope, values: values)
     }

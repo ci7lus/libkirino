@@ -15,6 +15,9 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   private let lock = NSCondition()
   private var initialAudioAcknowledged = false, initialVideoAcknowledged = false
   private var cancelled = false
+  private var informationRequests = 0
+  var requestedInformationCount: Int { lock.withLock { informationRequests } }
+  func requestInformation() { lock.withLock { informationRequests += 1 } }
   private var preparedCatalog: PlaybackCatalog?
   private var selection: AudioSelectionCommand?
   private var videoSelection: VideoSelectionCommand?

@@ -277,12 +277,12 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     XCTAssertNil(refused.clock)
     for lease in leases { kirino_program_projection_release(lease) }
     leases.removeAll()
+    worker.requestInformationRetry()
     let recovery = ContinuousClock.now + .seconds(3)
     while (worker.information?.latest()?.si == nil
       || worker.information?.latest()?.clock == nil)
       && ContinuousClock.now < recovery
     {
-      _ = await session.serviceInformation()
       try await Task.sleep(for: .milliseconds(10))
     }
     let recovered = try XCTUnwrap(worker.information?.latest())

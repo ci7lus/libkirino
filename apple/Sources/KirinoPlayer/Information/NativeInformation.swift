@@ -106,12 +106,43 @@ actor InformationExecutor {
   func serviceContent(_ publication: NativeInformationPublication?) -> ServiceContentValue {
     let raw = convertServices(publication)
     if let content, content.0 === raw { return content.1 }
-    let value = SemanticInformation.services(raw)
+    let value = SemanticInformation.services(raw, sharing: content?.1)
     workStatistics.serviceMaterializations &+= 1
     content = (raw, value)
     return value
   }
 
+  private var trackContents:
+    (raw: [PlaybackTrack], content: [TrackContent], storage: InformationStorage)?
+  func trackContent(_ raw: TrackInformationSnapshot, publication: NativeInformationPublication?)
+    -> TrackInformationValue
+  {
+    if raw.tracks.isEmpty { return SemanticInformation.tracks(raw, contents: []) }
+    if let old = trackContents,
+      old.raw == raw.tracks
+        || (old.content.count == raw.tracks.count
+          && zip(old.content, raw.tracks).allSatisfy({ $0.0 == TrackContent($0.1) }))
+    {
+      trackContents = (raw.tracks, old.content, old.storage)
+      return SemanticInformation.tracks(raw, contents: old.content, storage: old.storage)
+    }
+    let (bytes, overflow) = raw.tracks.count.multipliedReportingOverflow(
+      by: MemoryLayout<TrackContent>.stride * 3 + 128)
+    let (total, sumOverflow) = bytes.addingReportingOverflow(4096)
+    guard !overflow, !sumOverflow, let si = publication?.si,
+      let storage = InformationStorage(
+        si: si.handle, bytes: total,
+        onRelease: { [invalidations] in invalidations.signal() })
+    else {
+      return .init(
+        state: .limited, tracks: [], audioSelection: .init(raw.audioSelection),
+        videoSelection: .init(raw.videoSelection))
+    }
+    let mapped = raw.tracks.map(TrackContent.init)
+    trackContents = (raw.tracks, mapped, storage)
+    let current = trackContents!
+    return SemanticInformation.tracks(raw, contents: current.content, storage: current.storage)
+  }
   private nonisolated let admission = InformationAdmission()
   nonisolated func clock(_ result: AnalysisResult) async -> ClockInformationSnapshot {
     guard admission.enter() else {
@@ -143,6 +174,7 @@ actor InformationExecutor {
   func reset() {
     cached = nil
     content = nil
+    trackContents = nil
     serviceKey = nil
     projected = nil
     cachedTracks = nil
@@ -151,17 +183,24 @@ actor InformationExecutor {
   private struct ServiceKey: Equatable {
     let observation: AcquisitionIdentity?
     let content: UInt64
-    let services, events: AcquisitionValue
+    let services, events, publishedServices, publishedEvents: AcquisitionValue
   }
   private var serviceKey: ServiceKey?
   private var cached: ServiceInformationSnapshot?
   private(set) var conversions: UInt64 = 0
   private func convertServices(_ p: NativeInformationPublication?) -> ServiceInformationSnapshot {
     guard let p else { return .init() }
+    let published = p.si.flatMap { kirino_si_snapshot_view($0.handle)?.pointee }
     let key = ServiceKey(
       observation: p.stamp.observation, content: p.summary.typed_content_revision,
       services: .init(state: .init(p.summary.services), reasons: p.summary.services.reasons),
-      events: .init(state: .init(p.summary.events), reasons: p.summary.events.reasons))
+      events: .init(state: .init(p.summary.events), reasons: p.summary.events.reasons),
+      publishedServices: .init(
+        state: .init(published?.published_services ?? .init()),
+        reasons: published?.published_services.reasons ?? 0),
+      publishedEvents: .init(
+        state: .init(published?.published_events ?? .init()),
+        reasons: published?.published_events.reasons ?? 0))
     if let cached, serviceKey == key {
       if cached.state != .limited && cached.programState != .limited { return cached }
       if let si = p.si, kirino_si_available_copied_bytes(si.handle) < cached.minimumCopyBytes {

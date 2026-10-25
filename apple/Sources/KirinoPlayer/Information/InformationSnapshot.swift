@@ -265,13 +265,25 @@ public final class ServiceInformationSnapshot: Sendable {
   public let programs: [BroadcastProgram]
   public let acquisitions: [BroadcastProgramAcquisition]
   private let storage: InformationStorage?
+  let publishedServices, publishedPrograms: AcquisitionValue
   let minimumCopyBytes: Int
   init(
     stamp: InformationStamp = .init(), state: InformationState = .unobserved,
     programState: InformationState = .unobserved, services: [BroadcastService] = [],
     programs: [BroadcastProgram] = [], acquisitions: [BroadcastProgramAcquisition] = [],
-    storage: InformationStorage? = nil, minimumCopyBytes: Int = 0
+    storage: InformationStorage? = nil, minimumCopyBytes: Int = 0,
+    publishedServices: AcquisitionValue? = nil, publishedPrograms: AcquisitionValue? = nil
   ) {
+    self.publishedServices =
+      publishedServices
+      ?? .init(
+        state: state,
+        reasons: state == .limited ? UInt32(KIRINO_ACQUISITION_REASON_LIMIT) : 0)
+    self.publishedPrograms =
+      publishedPrograms
+      ?? .init(
+        state: programState,
+        reasons: programState == .limited ? UInt32(KIRINO_ACQUISITION_REASON_LIMIT) : 0)
     self.minimumCopyBytes = minimumCopyBytes
     self.stamp = stamp
     self.state = state

@@ -158,7 +158,11 @@ enum SIValueProjector {
     return .init(
       stamp: stamp, state: InformationState(v.acquisition.services),
       programState: InformationState(v.acquisition.events), services: services,
-      programs: programs, acquisitions: acquisitions, storage: storage)
+      programs: programs, acquisitions: acquisitions, storage: storage,
+      publishedServices: .init(
+        state: .init(v.published_services), reasons: v.published_services.reasons),
+      publishedPrograms: .init(
+        state: .init(v.published_events), reasons: v.published_events.reasons))
   }
   static func projection(
     _ value: KirinoProgramProjectionView, si: OpaquePointer, identity: PresentationIdentity,

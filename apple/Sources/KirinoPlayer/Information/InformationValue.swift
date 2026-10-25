@@ -119,11 +119,51 @@ public struct TrackInformationValue: Sendable, Equatable {
   public let state: InformationState
   public let tracks: [TrackContent]
   public let audioSelection, videoSelection: TrackSelectionValue
+  private let storage: InformationStorage?
+  init(
+    state: InformationState, tracks: [TrackContent], audioSelection: TrackSelectionValue,
+    videoSelection: TrackSelectionValue, storage: InformationStorage? = nil
+  ) {
+    self.state = state
+    self.tracks = tracks
+    self.audioSelection = audioSelection
+    self.videoSelection = videoSelection
+    self.storage = storage
+  }
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.state == rhs.state && lhs.tracks == rhs.tracks
+      && lhs.audioSelection == rhs.audioSelection && lhs.videoSelection == rhs.videoSelection
+  }
 }
 public struct ServiceContentValue: Sendable, Equatable {
   public let state, programState: InformationState
+  public let stateReasons, programStateReasons: UInt32
   public let services: [BroadcastServiceContent]
   public let programs: [BroadcastProgramContent]
+  private let owner: ServiceInformationSnapshot
+  init(_ value: ServiceInformationSnapshot, sharing old: Self? = nil) {
+    owner = value
+    state = value.publishedServices.state
+    stateReasons = value.publishedServices.reasons
+    programState = value.publishedPrograms.state
+    programStateReasons = value.publishedPrograms.reasons
+    if let old, old.owner.stamp.observation == value.stamp.observation,
+      old.owner.stamp.contentRevision == value.stamp.contentRevision,
+      old.owner.state != .limited, old.owner.programState != .limited,
+      value.state != .limited, value.programState != .limited
+    {
+      services = old.services
+      programs = old.programs
+    } else {
+      services = value.services.map(BroadcastServiceContent.init)
+      programs = value.programs.map(BroadcastProgramContent.init)
+    }
+  }
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.state == rhs.state && lhs.programState == rhs.programState
+      && lhs.stateReasons == rhs.stateReasons && lhs.programStateReasons == rhs.programStateReasons
+      && lhs.services == rhs.services && lhs.programs == rhs.programs
+  }
 }
 public struct InformationProvenance: Sendable, Equatable {
   public let scope: PresentationScope

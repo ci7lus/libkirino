@@ -385,7 +385,7 @@ KirinoSIState table_state(const Table &t) {
 }
 } // namespace kirino::analysis
 
-void KirinoAnalysis::refresh_state() {
+KirinoAcquisitionSummary KirinoAnalysis::state_summary(bool include_fragments) const {
   std::array<KirinoSIState, 5> states{};
   std::array<uint32_t, 5> reasons{};
   for (const auto &[key, t] : tables) {
@@ -398,10 +398,11 @@ void KirinoAnalysis::refresh_state() {
     if (t.conflict)
       reasons[kind] |= KIRINO_ACQUISITION_REASON_CONFLICT;
   }
-  for (const auto &[pid, kind] : partial_kinds) {
-    (void)pid;
-    combine(states[kind], KIRINO_SI_PARTIAL);
-  }
+  if (include_fragments)
+    for (const auto &[pid, kind] : partial_kinds) {
+      (void)pid;
+      combine(states[kind], KIRINO_SI_PARTIAL);
+    }
   auto next = summary;
   std::array<KirinoAcquisitionItem *, 5> items{&next.pat, &next.pmt, &next.services, &next.events,
                                                &next.clock};
@@ -438,7 +439,17 @@ void KirinoAnalysis::refresh_state() {
   }
   next.finished = finished;
   next.terminal_status = terminal;
-  if (!equal(summary.pat, next.pat) || !equal(summary.pmt, next.pmt) ||
+  return next;
+}
+
+void KirinoAnalysis::refresh_state() {
+  auto next = state_summary(true);
+  const auto published = state_summary(false);
+  const bool publication_changed = !equal(published_services_state, published.services) ||
+                                   !equal(published_events_state, published.events);
+  published_services_state = published.services;
+  published_events_state = published.events;
+  if (publication_changed || !equal(summary.pat, next.pat) || !equal(summary.pmt, next.pmt) ||
       !equal(summary.services, next.services) || !equal(summary.events, next.events) ||
       !equal(summary.clock, next.clock) || summary.finished != next.finished ||
       summary.terminal_status != next.terminal_status) {
@@ -530,6 +541,8 @@ KirinoSISnapshot *KirinoAnalysis::snapshot(uint32_t flags) {
   v.section_count = roster->sections.size();
   v.pat_state = legacy(summary.pat);
   v.pmt_state = legacy(summary.pmt);
+  v.published_services = published_services_state;
+  v.published_events = published_events_state;
   v.sdt_state = legacy(summary.services);
   v.eit_state = legacy(summary.events);
   v.time_state = legacy(summary.clock);

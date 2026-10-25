@@ -126,7 +126,21 @@ public actor PlaybackSession {
       tracks: informationTrackRevision, content: p?.summary.typed_content_revision ?? 0,
       acquisition: p?.summary.state_revision ?? 0, clock: p?.summary.clock_mapping_revision ?? 0,
       history: p?.summary.program_history_revision ?? 0,
-      caption: informationExecutor.invalidations.revision, displayed: notifiedPresentation)
+      caption: informationExecutor.invalidations.revision, displayed: notifiedPresentation,
+      materialization: (p?.si != nil ? 1 : 0) | (p?.clock != nil ? 2 : 0))
+  }
+  func requestObservationInformationRetry() {
+    let interests = informationObservations.interests
+    guard
+      interests.contains(.services) || interests.contains(.tracks)
+        || interests.contains(.presentedProgram)
+    else { return }
+    let publication = informationPublication()
+    if publication?.si == nil
+      || (interests.contains(.presentedProgram) && publication?.clock == nil)
+    {
+      run?.worker.requestInformationRetry()
+    }
   }
   func observationInputs() -> InformationObservationInputs {
     .init(
@@ -477,7 +491,7 @@ public actor PlaybackSession {
     await presentedReceipt().0
   }
   public func presentedProgramInformation() async -> PresentedProgramInformation {
-    if holdingFrozen, let frozenProgram { return frozenProgram }
+    if holdingFrozen, let frozenProgram, frozenProgram.reason != .limit { return frozenProgram }
     let token = generation
     let (receipt, proof) = await presentedReceipt()
     let p = receipt.frozen ? frozenInformation : informationPublication()

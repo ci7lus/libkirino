@@ -263,6 +263,7 @@ void KirinoAnalysis::reset_epoch(uint64_t offset, KirinoObservationID next) {
   ++media_content_revision;
   ++roster_revision;
   summary = {};
+  published_services_state = published_events_state = {};
   summary.observation = next;
   summary.typed_content_revision = collection_revision;
   if (config.observe_clock && !programs_only && !clocks)

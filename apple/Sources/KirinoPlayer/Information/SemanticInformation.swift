@@ -14,16 +14,19 @@ enum SemanticInformation {
       recordingTime: value.recordingTime.map(RecordingTimeValue.init),
       recordingStart: RecordingStartValue(value.recordingStart))
   }
-  static func tracks(_ value: TrackInformationSnapshot) -> TrackInformationValue {
+  static func tracks(
+    _ value: TrackInformationSnapshot, contents: [TrackContent],
+    storage: InformationStorage? = nil
+  ) -> TrackInformationValue {
     .init(
-      state: value.state, tracks: value.tracks.map(TrackContent.init),
-      audioSelection: .init(value.audioSelection), videoSelection: .init(value.videoSelection))
+      state: value.state, tracks: contents,
+      audioSelection: .init(value.audioSelection), videoSelection: .init(value.videoSelection),
+      storage: storage)
   }
-  static func services(_ value: ServiceInformationSnapshot) -> ServiceContentValue {
-    .init(
-      state: value.state, programState: value.programState,
-      services: value.services.map(BroadcastServiceContent.init),
-      programs: value.programs.map(BroadcastProgramContent.init))
+  static func services(_ value: ServiceInformationSnapshot, sharing old: ServiceContentValue? = nil)
+    -> ServiceContentValue
+  {
+    ServiceContentValue(value, sharing: old)
   }
   static func offset(_ bound: PlaybackTime, from time: PlaybackTime) -> PlaybackTime? {
     guard bound.valid, time.valid else { return nil }

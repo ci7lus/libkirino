@@ -62,7 +62,7 @@ final class InformationObservationTests: XCTestCase, @unchecked Sendable {
       SemanticInformation.tracks(
         .init(
           observation: nil, revision: 0, tracks: [],
-          audioSelection: .initial, videoSelection: .initialVideo, state: state)))
+          audioSelection: .initial, videoSelection: .initialVideo, state: state), contents: []))
   }
   private func progress(_ seconds: Int64) -> InformationValue {
     var tracker = PlaybackPositionTracker()

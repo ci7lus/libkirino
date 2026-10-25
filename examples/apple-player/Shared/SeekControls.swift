@@ -14,6 +14,7 @@ struct RecordingSeekTimeline {
   var state: PlaybackState = .idle
   var snapshot: PlaybackPositionSnapshot?
   var mode = Mode.time
+  var seekMode = RecordingSeekMode.exact
   var modeWasChosen = false
   var interaction = Interaction.following
   var draftSeconds = 0.0
@@ -27,19 +28,23 @@ struct RecordingSeekTimeline {
       ? (mode == .bytes ? snapshot?.bytePosition?.fraction ?? 0 : elapsed ?? 0)
       : min(max(draftSeconds, 0), upper)
   }
-  var timeSeekAvailable: Bool {
-    snapshot?.seekCapabilities.elapsed == .available && snapshot?.elapsed != nil
+  var timeCapability: PlaybackSeekCapability? {
+    seekMode == .exact
+      ? snapshot?.seekCapabilities.elapsed : snapshot?.seekCapabilities.approximateElapsed
   }
+  var timeSeekAvailable: Bool { timeCapability == .available && snapshot?.elapsed != nil }
   var canSeek: Bool {
     guard interaction != .seeking else { return false }
     return mode == .bytes
       ? snapshot?.seekCapabilities.byteFraction == .available
-      : snapshot?.seekCapabilities.elapsed == .available && duration > 0
+      : timeCapability == .available && duration > 0
   }
   var unavailableReason: String? {
     guard let snapshot else { return "Open a recording to seek." }
-    let capability =
-      mode == .bytes ? snapshot.seekCapabilities.byteFraction : snapshot.seekCapabilities.elapsed
+    let capability = mode == .bytes ? snapshot.seekCapabilities.byteFraction : timeCapability
+    if mode == .time, capability == .unavailable(.approximationUnavailable) {
+      return "A measured byte rate or recording duration is not available."
+    }
     if capability != .available {
       return mode == .bytes
         ? "Byte seeking is unavailable for this input."
@@ -53,6 +58,7 @@ struct RecordingSeekTimeline {
       generation = UUID()
       interaction = .following
       modeWasChosen = false
+      seekMode = .exact
     }
     snapshot = value
     state = value.state
@@ -95,7 +101,7 @@ extension PlayerModel {
       if mode == .bytes {
         actual = try await session.seek(toByteFraction: value).actual
       } else if let target = recordingSeek.target(at: value) {
-        actual = try await session.seek(toElapsed: target).actual
+        actual = try await session.seek(toElapsed: target, mode: recordingSeek.seekMode).actual
       } else {
         return
       }
@@ -117,7 +123,8 @@ extension PlayerModel {
       let time = CMTime(seconds: target, preferredTimescale: 90000)
       guard time.isNumeric else { return }
       let actual = try await session.seek(
-        toElapsed: PlaybackTime(value: time.value, timescale: time.timescale)
+        toElapsed: PlaybackTime(value: time.value, timescale: time.timescale),
+        mode: recordingSeek.seekMode
       ).actual
       recordingSeek.receive(actual)
     } catch { status = String(describing: error) }
@@ -141,6 +148,12 @@ struct SeekControls: View {
       ) {
         ForEach(RecordingSeekTimeline.Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
       }.pickerStyle(.segmented)
+      if model.recordingSeek.mode == .time {
+        Picker("Time seek", selection: $model.recordingSeek.seekMode) {
+          Text("Exact").tag(RecordingSeekMode.exact)
+          Text("Approximate").tag(RecordingSeekMode.approximate)
+        }.pickerStyle(.segmented)
+      }
       RecordingStartDetails(information: model.recordingSeek.snapshot?.recordingStart)
       HStack {
         Button("−10 s") { Task { await model.skipRecording(seconds: -10) } }

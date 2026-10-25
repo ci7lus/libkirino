@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreMedia
+import Foundation
+import KirinoAppleBridge
+import XCTest
+
+@testable import KirinoPlayer
+
+final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
+  private func output() async -> (AppleOutput, FakeOutput) {
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    return (await AppleOutput(backend: backend), backend)
+  }
+  private func duration(_ session: PlaybackSession, catalog: PlaybackCatalog) async {
+    var time = KirinoRecordingTimeInfo()
+    time.source.value = catalog.sourceID.value
+    time.duration = .init(value: 200, timescale: 1, epoch: 0, valid: true)
+    time.confidence = KIRINO_DURATION_ESTIMATED
+    let c = catalog.capabilities
+    let caps = InputCapabilitySnapshot(
+      sourceID: c.sourceID, revision: c.revision + 1,
+      finite: true, reopenable: true, byteLength: 10000, byteSeek: .available,
+      timeSeek: .unavailable, knownTimeRange: nil, identityEvidence: c.identityEvidence,
+      evidence: c.evidence, recordingTime: RecordingTimeInformation(time))
+    _ = await session.receive(.capabilities(caps, generation: await session.generation))
+  }
+  func testUnavailableFailsBeforeChangingPlayback() async throws {
+    let first = FakeMediaWorker(kinds: [.video])
+    let (output, backend) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { first })
+    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let generation = await session.generation
+    let flushes = await backend.physicalFlushCount
+    let before = await session.position()
+    do {
+      _ = try await session.seek(toElapsed: .init(value: 10, timescale: 1), mode: .approximate)
+      XCTFail()
+    } catch { inputAssertEqual(error as? PlaybackFailure, .unsupported) }
+    inputAssertEqual(await session.generation, generation)
+    inputAssertEqual(await backend.physicalFlushCount, flushes)
+    inputAssertEqual(await session.state, before.state)
+    await session.stop()
+  }
+  func testOrdinaryPrepareDoesNotAdmitSeek() async throws {
+    let worker = FakeMediaWorker(kinds: [.video])
+    worker.automaticallyAcknowledgeSelection = false
+    let (output, backend) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { worker })
+    let prepare = Task { try await session.prepare(.file(URL(fileURLWithPath: "/fixture"))) }
+    await until { worker.latestVideoSelection != nil }
+    let generation = await session.generation
+    let flushes = await backend.physicalFlushCount
+    do {
+      _ = try await session.seek(toElapsed: .init(value: 0, timescale: 1), mode: .approximate)
+      XCTFail()
+    } catch { inputAssertEqual(error as? PlaybackFailure, .unsupported) }
+    inputAssertEqual(await session.generation, generation)
+    inputAssertEqual(await backend.physicalFlushCount, flushes)
+    await session.stop()
+    do {
+      _ = try await prepare.value
+      XCTFail()
+    } catch {}
+  }
+  func testDurationFallbackStartsByteSeekWithoutTimeCapability() async throws {
+    let next = FakeMediaWorker(
+      kinds: [.video], firstMedia: try FrozenPresentationTests.frame(value: 100, pts: 17))
+    let workers = ApproximateWorkers([FakeMediaWorker(kinds: [.video]), next])
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { workers.next() })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    await duration(session, catalog: catalog)
+    let capabilities = await session.position().seekCapabilities
+    XCTAssertEqual(capabilities.approximateElapsed, .available)
+    let result = try await session.seek(
+      toElapsed: .init(value: 15, timescale: 1), mode: .approximate)
+    XCTAssertEqual(next.startedSeek, .byteOffset(750))
+    XCTAssertEqual(result.requested.value, 15)
+    XCTAssertEqual(result.actual.mediaTime.cmTime.seconds, 17)
+    XCTAssertEqual(result.actual.state, .paused)
+    await session.stop()
+  }
+  func testSupersedingApproximationUsesDurationDuringPendingSeek() async throws {
+    let workers = ApproximateWorkers((0..<3).map { _ in FakeMediaWorker(kinds: [.video]) })
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { workers.next() })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    await duration(session, catalog: catalog)
+    let a = Task {
+      try await session.seek(toElapsed: .init(value: 10, timescale: 1), mode: .approximate)
+    }
+    await until { workers.count == 2 }
+    let b = Task {
+      try await session.seek(toElapsed: .init(value: 20, timescale: 1), mode: .approximate)
+    }
+    await until { workers.count == 3 && workers.last.startedSeek == .byteOffset(1000) }
+    do {
+      _ = try await a.value
+      XCTFail()
+    } catch { inputAssertEqual(error as? PlaybackFailure, .cancelled) }
+    XCTAssertEqual(workers.last.startedSeek, .byteOffset(1000))
+    await session.stop()
+    do {
+      _ = try await b.value
+      XCTFail()
+    } catch { inputAssertEqual(error as? PlaybackFailure, .cancelled) }
+  }
+  func testEndBeforeLandingFailsEvenWithoutMedia() async throws {
+    let workers = ApproximateWorkers([
+      FakeMediaWorker(kinds: [.video]), FakeMediaWorker(kinds: [.video]),
+    ])
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { workers.next() })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    await duration(session, catalog: catalog)
+    let seek = Task {
+      try await session.seek(toElapsed: .init(value: 10, timescale: 1), mode: .approximate)
+    }
+    await until { workers.count == 2 }
+    _ = await session.receive(.seekPrepared(.end, generation: await session.generation))
+    do {
+      _ = try await seek.value
+      XCTFail()
+    } catch {
+      inputAssertEqual(error as? PlaybackFailure, .failed(code: Int32(KIRINO_END.rawValue)))
+    }
+    await session.stop()
+  }
+  func testHTTPApproximationUsesOneRangeAndMeasuredLanding() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let data = try Data(
+      contentsOf: root.appendingPathComponent(".local/acceptance/duration-vbr.ts"))
+    let server = try HTTPFixtureServer(.range, body: data)
+    defer { server.stop() }
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    let catalog = try await session.prepare(.http(.init(url: server.url, kind: .recording)))
+    let measured = try XCTUnwrap(catalog.capabilities.recordingTime?.duration)
+    let before = server.requests.count
+    let result = try await session.seek(
+      toElapsed: .init(value: 12, timescale: 1), mode: .approximate)
+    XCTAssertEqual(server.requests.count, before + 1)
+    XCTAssertEqual(result.actual.recordingTime?.duration, measured)
+    XCTAssertTrue(try XCTUnwrap(result.actual.elapsed).valid)
+    XCTAssertNotEqual(result.actual.elapsed?.cmTime.seconds, 12)
+    XCTAssertGreaterThan(try XCTUnwrap(result.actual.bytePosition?.offset), 0)
+    await session.stop()
+  }
+  private func until(_ predicate: @escaping @Sendable () async -> Bool) async {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while ContinuousClock.now < deadline {
+      if await predicate() { return }
+      await Task.yield()
+    }
+    XCTFail("seek did not start")
+  }
+}
+private final class ApproximateWorkers: @unchecked Sendable {
+  private let lock = NSLock()
+  private let workers: [FakeMediaWorker]
+  private var index = 0
+  init(_ workers: [FakeMediaWorker]) { self.workers = workers }
+  var count: Int { lock.withLock { index } }
+  var last: FakeMediaWorker { lock.withLock { workers[index - 1] } }
+  func next() -> FakeMediaWorker {
+    lock.withLock {
+      defer { index += 1 }
+      return workers[index]
+    }
+  }
+}

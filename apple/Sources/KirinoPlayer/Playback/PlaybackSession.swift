@@ -27,7 +27,8 @@ public actor PlaybackSession {
     let value = positionTracker.update(
       clock: anchored ? positionClock : .invalid, sample: sampleOverride ?? stamp,
       origin: p?.recordingStart ?? source?.recordingStart ?? .unobserved,
-      capabilities: p?.capabilities ?? catalog?.capabilities, scope: scope, state: state)
+      capabilities: p?.capabilities ?? catalog?.capabilities, scope: scope, state: state,
+      approximateElapsed: ApproximateSeekPlanner.availability(recordingSeekContext()))
     if value.revision != before { positionNotifications.publish(value) }
   }
   public func position() async -> PlaybackPositionSnapshot {
@@ -788,6 +789,7 @@ public actor PlaybackSession {
   public private(set) var audioSelectionSnapshot = SelectionSnapshot.initial {
     didSet {
       if oldValue != audioSelectionSnapshot {
+        recordingSeekRate = nil
         informationTrackRevision &+= 1
         publishInformationNotice()
       }
@@ -805,6 +807,7 @@ public actor PlaybackSession {
   public private(set) var videoSelectionSnapshot = SelectionSnapshot.initialVideo {
     didSet {
       if oldValue != videoSelectionSnapshot {
+        recordingSeekRate = nil
         informationTrackRevision &+= 1
         publishInformationNotice()
       }
@@ -1847,7 +1850,49 @@ public actor PlaybackSession {
     }
     return nil
   }
-  public func seek(toElapsed requested: PlaybackTime) async throws -> SeekResult {
+  private var recordingSeekKind: PlaybackTrack.Kind? {
+    if videoSelectionSnapshot.availability == .available, videoSelectionSnapshot.appliedTrack != nil
+    {
+      return .video
+    }
+    if audioSelectionSnapshot.availability == .available, audioSelectionSnapshot.appliedTrack != nil
+    {
+      return .audio
+    }
+    return seeking != nil ? enabledSeekKind : nil
+  }
+  private func recordingSeekContext() -> ApproximateSeekContext {
+    let info = receivedInformation?.generation == generation ? receivedInformation : nil
+    let kind = recordingSeekKind
+    let selection = kind == .video ? videoSelectionSnapshot : audioSelectionSnapshot
+    let track =
+      selection.appliedTrack
+      ?? (seeking != nil ? catalog?.tracks.first { $0.kind == kind }?.id : nil)
+    let observation =
+      info?.stamp.observation ?? recordingSeekRate?.scope.observation ?? catalog?.observation
+    let scope: RecordingSeekScope? =
+      if let track, let observation {
+        RecordingSeekScope(
+          observation: observation, nativeEpoch: nativeEpoch ?? 0,
+          serviceID: serviceID ?? catalog?.tsServiceID ?? 0, track: track,
+          mediaRevision: kind == .video ? videoRevision : audioRevision, generation: generation)
+      } else { nil }
+    let anchor = kind.flatMap { history.sourceStamp(at: positionClock.cmTime, kind: $0) }
+    return ApproximateSeekContext(
+      scope: scope, state: state, seekInFlight: seeking != nil,
+      capabilities: info?.capabilities ?? catalog?.capabilities,
+      origin: info?.recordingStart ?? source?.recordingStart ?? .unobserved,
+      anchor: anchor, rate: recordingSeekRate)
+  }
+  public func seek(toElapsed requested: PlaybackTime, mode: RecordingSeekMode = .exact) async throws
+    -> SeekResult
+  {
+    if mode == .approximate {
+      _ = informationPublication()
+      let plan = try ApproximateSeekPlanner.plan(
+        toElapsed: requested, context: recordingSeekContext())
+      return try await performSeek(.byteOffset(plan.physicalOffset), requested: requested)
+    }
     guard source != nil, catalog != nil else { throw PlaybackFailure.invalidState }
     guard requested.valid, requested.timescale > 0, requested.value >= 0, requested.epoch == 0
     else { throw PlaybackFailure.invalidValue }
@@ -1885,7 +1930,12 @@ public actor PlaybackSession {
   ) async throws -> SeekResult {
     recordUserOperation()
     guard let source, let catalog else { throw PlaybackFailure.invalidState }
-    guard catalog.finite, catalog.seekable else { throw PlaybackFailure.unsupported }
+    guard catalog.finite else { throw PlaybackFailure.unsupported }
+    switch target {
+    case .mediaTime: guard catalog.seekable else { throw PlaybackFailure.unsupported }
+    case .byteOffset:
+      guard catalog.capabilities.byteSeek == .available else { throw PlaybackFailure.unsupported }
+    }
     guard enabledSeekKind != nil else { throw PlaybackFailure.unsupported }
     if case .mediaTime(let media) = target {
       guard media.valid, media.value >= 0 else { throw PlaybackFailure.invalidValue }
@@ -2501,6 +2551,10 @@ public actor PlaybackSession {
     }
     switch event {
     case .seekPrepared(let start, _):
+      if case .end = start, seeking != nil, decodedSeekStart == nil {
+        fail(.failed(code: Int32(KIRINO_END.rawValue)))
+        return false
+      }
       if case .sample(let stamp) = start { decodedSeekStart = stamp }
       if seeking != nil { await finishSeekIfReady() }
     case .progress(let progress, _):
@@ -2517,12 +2571,13 @@ public actor PlaybackSession {
         rate.scope.observation.source == source?.sourceID,
         rate.value == nil
           || (rate.scope.track
-            == (enabledSeekKind == .video
+            == (recordingSeekKind == .video
               ? videoSelectionSnapshot.appliedTrack : audioSelectionSnapshot.appliedTrack)
             && rate.scope.mediaRevision
-              == (enabledSeekKind == .video ? videoRevision : audioRevision))
+              == (recordingSeekKind == .video ? videoRevision : audioRevision))
       {
         recordingSeekRate = rate
+        publishPosition()
       }
       if progress.audioRevision == audioRevision, progress.audioDrained {
         audioSupply.phase = .drained

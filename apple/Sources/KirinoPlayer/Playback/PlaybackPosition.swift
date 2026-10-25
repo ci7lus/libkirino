@@ -11,13 +11,14 @@ public struct PlaybackBytePosition: Sendable, Equatable {
 public enum PlaybackSeekCapability: Sendable, Equatable {
   public enum Reason: Sendable {
     case notPrepared, liveInput, outputsDisabled, originUnknown, lengthUnknown, emptyInput
-    case timeSeekUnavailable, byteSeekUnavailable, unrepresentable, unsupportedFormat
+    case timeSeekUnavailable, byteSeekUnavailable, unrepresentable, unsupportedFormat,
+      approximationUnavailable
   }
   case available
   case unavailable(Reason)
 }
 public struct PlaybackSeekCapabilities: Sendable, Equatable {
-  public let elapsed, byteFraction: PlaybackSeekCapability
+  public let elapsed, byteFraction, approximateElapsed: PlaybackSeekCapability
 }
 public struct PlaybackPositionSnapshot: Sendable, Equatable {
   public let sourceID: PlaybackSourceID?

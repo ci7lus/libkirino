@@ -22,6 +22,7 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   var automaticallyAcknowledgeSelection = true
   var latestAudioSelection: AudioSelectionCommand? { lock.withLock { selection } }
   private(set) var startedGeneration: UInt64 = 0
+  private(set) var startedSeek: RecordingSeekTarget?
   var onStart: (@Sendable () -> Void)?
   var onMediaAccepted: (@Sendable () -> Void)?
   private let firstMedia: OwnedMedia?
@@ -51,6 +52,7 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
     seek: RecordingSeekTarget? = nil
   ) {
     startedGeneration = generation
+    startedSeek = seek
     onStart?()
     var nativeTime = KirinoRecordingTimeInfo()
     nativeTime.source.value = source.sourceID.value

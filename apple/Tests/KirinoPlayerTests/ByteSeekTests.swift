@@ -306,4 +306,33 @@ final class ByteSeekTests: XCTestCase {
     await session.stop()
   }
 
+  func testByteSeekWithoutPrimarySampleEndsInsteadOfRetryingCorruption() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    var data = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/group3-images.ts"))
+    var null = Data([0x47, 0x1f, 0xff, 0x10])
+    null.append(Data(repeating: 0xff, count: 184))
+    for _ in 0..<6000 { data.append(null) }
+    let server = try HTTPFixtureServer(.range, body: data)
+    defer { server.stop() }
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let output = await AppleOutput(backend: backend)
+    let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    _ = try await session.prepare(.http(.init(url: server.url, kind: .recording)))
+    let before = server.requests.count
+    let start = ContinuousClock.now
+    do {
+      _ = try await session.seek(toByteFraction: 0.98)
+      XCTFail("missing landing accepted")
+    } catch {
+      inputAssertEqual(error as? PlaybackFailure, .failed(code: Int32(KIRINO_END.rawValue)))
+    }
+    XCTAssertLessThan(start.duration(to: .now), .seconds(5))
+    XCTAssertEqual(server.requests.count, before + 1)
+    inputAssertEqual(await session.state, .failed)
+    await session.stop()
+  }
+
 }

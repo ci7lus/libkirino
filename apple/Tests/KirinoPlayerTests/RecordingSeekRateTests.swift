@@ -47,6 +47,11 @@ final class RecordingSeekRateTests: XCTestCase, @unchecked Sendable {
     native.track = try XCTUnwrap(catalog.tracks.first { $0.kind == .video }).id.native
     native.media_revision = 0
     native.revision = 1
+    native.available = true
+    native.byte_delta = 100
+    native.interval_us = 1_000_000
+    native.anchor_pts = .init(value: 10, timescale: 1, epoch: 1, valid: true)
+    native.anchor_offset = 1000
     let first = RecordingSeekRate(native, generation: generation)
     _ = await session.receive(
       .progress(
@@ -56,6 +61,7 @@ final class RecordingSeekRateTests: XCTestCase, @unchecked Sendable {
           audioRevision: 0, videoRevision: 0, videoOverflows: 0), generation: generation))
     inputAssertEqual(await session.recordingSeekRate, first)
     native.revision += 1
+    native.available = false
     let second = RecordingSeekRate(native, generation: generation)
     _ = await session.receive(
       .progress(

@@ -601,6 +601,10 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                   trackRevision: start.track_revision, pts: PlaybackTime(start.pts),
                   duration: PlaybackTime(start.duration))), generation: generation))
         }
+        if !sentSeekStart && view.seek_start.kind == KIRINO_APPLE_SEEK_END {
+          sentSeekStart = true
+          _ = events.send(.seekPrepared(.end, generation: generation))
+        }
         time = recordingTime(worker)
         let currentCapabilities = prepared.capabilities(
           for: opened, format: format, time: time)

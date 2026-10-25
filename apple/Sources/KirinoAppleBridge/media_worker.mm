@@ -1633,7 +1633,7 @@ struct KirinoAppleWorker {
     out.invalid_data = invalid_data;
     out.video_recovery_limits = video_recovery_limits;
     out.epoch_start = epoch_start;
-    if (seek_pending_tracks.empty())
+    if (seek_pending_tracks.empty() || seek_start.kind == KIRINO_APPLE_SEEK_END)
       out.seek_start = seek_start;
     out.pending_video_input = pending_pixel != nullptr;
     out.kd_intervals = intervals.size();
@@ -1854,7 +1854,7 @@ extern "C" KirinoStatus kirino_apple_worker_step(KirinoAppleWorker *worker,
     auto status = worker->step(*demand);
     if (status == KIRINO_END && worker->byte_target &&
         worker->seek_start.kind == KIRINO_APPLE_SEEK_PENDING)
-      return KIRINO_INVALID_DATA;
+      worker->seek_start.kind = KIRINO_APPLE_SEEK_END;
     if (status == KIRINO_INVALID_DATA)
       ++worker->invalid_data;
     auto metadata = worker->refresh_common();

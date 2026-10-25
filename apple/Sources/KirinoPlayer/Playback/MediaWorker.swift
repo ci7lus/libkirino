@@ -68,7 +68,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private var audioSelection: AudioSelectionCommand?
   private var videoSelection: VideoSelectionCommand?
   private var informationRequested = false
-  private var informationRetry: DispatchWorkItem?
+  private var informationRetry: (id: UUID, work: DispatchWorkItem)?
+  private var informationRetryDeadline = InformationRetryDeadline()
   private var broadcastCommand: BroadcastCommand?
   init(limits: PlaybackLimits = PlaybackLimits()) {
     self.limits = limits
@@ -101,21 +102,40 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   }
   func requestInformationRetry() {
     let retry: DispatchWorkItem? = lock.withLock {
-      guard !cancelled, informationRetry == nil else { return nil }
-      let retry = DispatchWorkItem { [weak self] in
-        guard let self else { return }
-        let active = self.lock.withLock {
-          self.informationRetry = nil
-          return !self.cancelled
-        }
-        if active { self.requestInformation() }
+      guard !cancelled, informationRetryDeadline.request(now: .now) else { return nil }
+      let id = UUID()
+      let work = makeInformationRetry(id: id)
+      informationRetry = (id, work)
+      return work
+    }
+    if let retry { enqueueInformationRetry(retry, delay: InformationRetryDeadline.minimumDelay) }
+  }
+  private func makeInformationRetry(id: UUID) -> DispatchWorkItem {
+    DispatchWorkItem { [weak self] in self?.performInformationRetry(id: id) }
+  }
+  private func performInformationRetry(id: UUID) {
+    var wake = false
+    let retry: (DispatchWorkItem, Duration)? = lock.withLock {
+      guard !cancelled, informationRetry?.id == id else { return nil }
+      switch informationRetryDeadline.take(now: .now) {
+      case .waiting(let delay):
+        let work = makeInformationRetry(id: id)
+        informationRetry = (id, work)
+        return (work, delay)
+      case .ready:
+        informationRetry = nil
+        wake = true
+      case .cancelled: informationRetry = nil
       }
-      informationRetry = retry
-      return retry
+      return nil
     }
-    if let retry {
-      DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(110), execute: retry)
-    }
+    if let (work, delay) = retry { enqueueInformationRetry(work, delay: delay) }
+    if wake { requestInformation() }
+  }
+  private func enqueueInformationRetry(_ work: DispatchWorkItem, delay: Duration) {
+    let parts = delay.components
+    let seconds = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+    DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: work)
   }
   func requestInformation() {
     let driver = lock.withLock {
@@ -203,8 +223,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   func cancel() {
     lock.lock()
     cancelled = true
-    informationRetry?.cancel()
+    informationRetry?.work.cancel()
     informationRetry = nil
+    informationRetryDeadline.cancel()
     let driver = input
     let broadcast = broadcastCommand
     let probe = pendingTiming?.opened.driver

@@ -62,6 +62,71 @@ final class InformationReviewTests: XCTestCase, @unchecked Sendable {
     held.removeAll()
     XCTAssertEqual(kirino_si_available_copied_bytes(si), before)
   }
+  func testRetryDeadlineFollowsLatestReleaseWithoutQueuingAnotherJob() {
+    var retry = InformationRetryDeadline()
+    let start = ContinuousClock.now
+    XCTAssertTrue(retry.request(now: start))
+    XCTAssertFalse(retry.request(now: start + .milliseconds(105)))
+    XCTAssertEqual(retry.take(now: start + .milliseconds(110)), .waiting(.milliseconds(105)))
+    XCTAssertEqual(retry.take(now: start + .milliseconds(215)), .ready)
+    XCTAssertEqual(retry.take(now: start + .milliseconds(216)), .cancelled)
+    XCTAssertTrue(retry.request(now: start + .milliseconds(300)))
+    retry.cancel()
+    XCTAssertEqual(retry.take(now: start + .seconds(1)), .cancelled)
+  }
+  func testLargeTrackReplacementDoesNotPinTheOldReservation() async throws {
+    let publication = try publication()
+    let executor = InformationExecutor()
+    let languages = (0..<700).map { _ in
+      var native = KirinoLanguageView()
+      native.code = (101, 110, 103)
+      return TrackLanguage(native)
+    }
+    func raw(_ id: Int) -> TrackInformationSnapshot {
+      .init(
+        observation: publication.stamp.observation, revision: UInt64(id),
+        tracks: [.init(id: .fixture(id), kind: .audio, codec: .aac, languages: languages)],
+        audioSelection: .initial, videoSelection: .initialVideo)
+    }
+    var first: TrackInformationValue? = await executor.trackContent(
+      raw(100), publication: publication)
+    XCTAssertEqual(first?.state, .available)
+    let refused = await executor.trackContent(raw(101), publication: publication)
+    XCTAssertEqual(refused.state, .limited)
+    first = nil
+    let recovered = await executor.trackContent(raw(101), publication: publication)
+    XCTAssertEqual(recovered.state, .available)
+    XCTAssertEqual(recovered.tracks.first?.languages.count, 700)
+  }
+  func testLargeTrackLanguageCatalogsReachQuotaAndRecover() async throws {
+    let publication = try publication()
+    let si = try XCTUnwrap(publication.si?.handle)
+    let before = kirino_si_available_copied_bytes(si)
+    let executor = InformationExecutor()
+    var held: [TrackInformationValue] = []
+    for index in 0..<20 {
+      let languages = (0..<128).map { n in
+        var native = KirinoLanguageView()
+        native.code = (101, 110, 103)
+        native.audio_type = UInt8(truncatingIfNeeded: n)
+        return TrackLanguage(native)
+      }
+      let track = PlaybackTrack(
+        id: .fixture(index + 100), kind: .audio, codec: .aac, languages: languages)
+      let raw = TrackInformationSnapshot(
+        observation: publication.stamp.observation, revision: UInt64(index),
+        tracks: [track], audioSelection: .initial, videoSelection: .initialVideo)
+      held.append(await executor.trackContent(raw, publication: publication))
+    }
+    let admitted = held.filter { $0.state == .available }.count
+    XCTAssertGreaterThan(admitted, 0)
+    XCTAssertLessThan(admitted, 10)
+    XCTAssertTrue(held.contains { $0.state == .limited })
+    XCTAssertEqual(held.first?.tracks.first?.languages.count, 128)
+    await executor.reset()
+    held.removeAll()
+    XCTAssertEqual(kirino_si_available_copied_bytes(si), before)
+  }
   func testSelectionOnlyTracksShareReservedArrayAndReleaseQuota() async throws {
     let publication = try publication()
     let si = try XCTUnwrap(publication.si?.handle)

@@ -128,12 +128,19 @@ actor InformationExecutor {
     }
     let (bytes, overflow) = raw.tracks.count.multipliedReportingOverflow(
       by: MemoryLayout<TrackContent>.stride * 3 + 128)
-    let (total, sumOverflow) = bytes.addingReportingOverflow(4096)
+    var (total, sumOverflow) = bytes.addingReportingOverflow(4096)
+    for track in raw.tracks {
+      let (languages, languageOverflow) = track.languages.count.multipliedReportingOverflow(by: 256)
+      let (next, additionOverflow) = total.addingReportingOverflow(languages)
+      total = next
+      sumOverflow = sumOverflow || languageOverflow || additionOverflow
+    }
     guard !overflow, !sumOverflow, let si = publication?.si,
       let storage = InformationStorage(
         si: si.handle, bytes: total,
         onRelease: { [invalidations] in invalidations.signal() })
     else {
+      trackContents = nil
       return .init(
         state: .limited, tracks: [], audioSelection: .init(raw.audioSelection),
         videoSelection: .init(raw.videoSelection))

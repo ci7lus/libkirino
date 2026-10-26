@@ -15,6 +15,7 @@ struct WaitControl;
 
 struct Ingress {
   bool accepted = false;
+  uint64_t loss_generation = 0;
   TSSectionObservation section;
   KirinoServiceID service{};
   std::shared_ptr<const analysis::SectionData> receipt;
@@ -63,7 +64,7 @@ struct KirinoBroadcast {
   kirino::broadcast::CatalogRequest request;
   KirinoObservationID observation{};
   uint64_t generation = 0, processed_generation = UINT64_MAX;
-  std::deque<kirino::broadcast::Ingress> ingress, retired_ingress;
+  std::deque<kirino::broadcast::Ingress> ingress;
   size_t ingress_bytes = 0;
   bool pending_gap = false;
   uint32_t gap_reasons = 0;

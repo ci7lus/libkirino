@@ -212,10 +212,178 @@ static void default_ingress_accepts_declared_burst() {
   CHECK_EQ(b->published_resource_count, 128);
 }
 
+struct GapInput {
+  Analysis a = analysis();
+  Broadcast b;
+  Input input;
+  uint64_t offset = 0;
+
+  explicit GapInput(const KirinoBroadcastLimits *limits = nullptr) : b(collector(limits)) {
+    attach(a.get(), b.get(), KIRINO_BROADCAST_CATALOG | KIRINO_BROADCAST_RESOURCES);
+    headers();
+    flush();
+    process(b.get());
+  }
+
+  void headers() {
+    input.add(0, pat());
+    input.add(0x100, data_pmt());
+  }
+
+  void section(const std::vector<std::byte> &wire) {
+    Bytes bytes;
+    for (auto byte : wire)
+      bytes.push_back(std::to_integer<uint8_t>(byte));
+    input.add(0x150, bytes);
+  }
+
+  void gap() {
+    Bytes incomplete(183, 0);
+    incomplete[0] = 0x3c;
+    incomplete[1] = 0xbf;
+    incomplete[2] = 0xfd;
+    input.add(0x150, incomplete);
+  }
+
+  void flush() {
+    while (input.bytes.size() % (16 * 188))
+      input.add(0x1fff, {});
+    feed(a.get(), input, offset);
+    offset += input.bytes.size();
+    input.bytes.clear();
+  }
+
+  auto read(const KirinoBroadcastCursor *cursor = nullptr) {
+    KirinoBroadcastDelta *out = nullptr;
+    CHECK_EQ(kirino_broadcast_changes(b.get(), cursor, &out), KIRINO_OK);
+    return std::unique_ptr<KirinoBroadcastDelta, decltype(&kirino_broadcast_delta_release)>(
+        out, kirino_broadcast_delta_release);
+  }
+
+  void available(std::span<const std::byte> body, uint8_t version = 1) {
+    auto full = read();
+    const auto *view = kirino_broadcast_delta_view(full.get());
+    CHECK_EQ(view->dii_count, 1);
+    CHECK(view->diis[0].has_dii);
+    CHECK_EQ(view->diis[0].acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
+    CHECK_EQ(view->diis[0].module_count, 1);
+    CHECK_EQ(view->diis[0].modules[0].key.wire_version, version);
+    KirinoModuleSelector selector{100, 7, 0x40};
+    KirinoModuleKey key{};
+    CHECK_EQ(kirino_broadcast_module_key(b.get(), &selector, &key), KIRINO_OK);
+    KirinoModuleResult result{};
+    CHECK_EQ(kirino_broadcast_acquire_module(b.get(), &key, &result), KIRINO_OK);
+    CHECK_EQ(result.state, KIRINO_BROADCAST_ACCESS_AVAILABLE);
+    CHECK(result.bundle);
+    CHECK_EQ(kirino_module_bundle_view(result.bundle)->resource_count, 1);
+    KirinoResource *resource = nullptr;
+    CHECK_EQ(kirino_module_bundle_resource(result.bundle, 0, &resource), KIRINO_OK);
+    const uint8_t *bytes = nullptr;
+    size_t count = 0;
+    CHECK_EQ(kirino_resource_bytes(resource, &bytes, &count), KIRINO_OK);
+    CHECK_EQ(count, body.size());
+    CHECK(std::equal(body.begin(), body.end(), bytes,
+                     [](std::byte a, uint8_t b) { return std::to_integer<uint8_t>(a) == b; }));
+    kirino_resource_release(resource);
+    kirino_module_bundle_release(result.bundle);
+  }
+};
+
+static void transport_gap_admits_sole_recovery_dii() {
+  const std::array body{std::byte{'x'}};
+  for (bool queued : {false, true}) {
+    for (unsigned gaps : {1u, 3u}) {
+      KirinoBroadcastLimits limits{};
+      limits.max_process_sections = 1;
+      GapInput source(&limits);
+      process(source.b.get());
+      auto baseline = source.read();
+      const auto cursor = kirino_broadcast_delta_view(baseline.get())->next_cursor;
+      if (queued)
+        source.input.add(0, pat());
+      for (unsigned i = 0; i < gaps; ++i) {
+        source.gap();
+        source.section(carousel_test::dii(body, 16, uint8_t(i + 1)));
+      }
+      source.headers();
+      source.section(carousel_test::dii(body, 16, uint8_t(gaps)));
+      source.flush();
+      const auto pending = query(source.b.get());
+      CHECK(pending.resources.reasons & KIRINO_ACQUISITION_REASON_INCOMPLETE);
+      CHECK_EQ(pending.resources.reasons & KIRINO_ACQUISITION_REASON_LIMIT, 0);
+      auto lost = source.read(&cursor);
+      CHECK(kirino_broadcast_delta_view(lost.get())->resync_required);
+      CHECK(kirino_broadcast_delta_view(lost.get())->gap.reasons & KIRINO_BROADCAST_GAP_TRANSPORT);
+      process(source.b.get());
+      if (queued || gaps > 1) {
+        auto first = source.read();
+        const auto *view = kirino_broadcast_delta_view(first.get());
+        CHECK_EQ(view->dii_count, 1);
+        CHECK(!view->diis[0].has_dii);
+      }
+      for (unsigned i = 0; i < gaps + 3; ++i)
+        process(source.b.get());
+      source.headers();
+      source.section(carousel_test::ddb(0, body, uint8_t(gaps), 0));
+      source.flush();
+      for (unsigned i = 0; i < 3; ++i)
+        process(source.b.get());
+      source.available(body, uint8_t(gaps));
+      KirinoBroadcastDiagnostics diagnostics{};
+      CHECK_EQ(kirino_broadcast_diagnostics(source.b.get(), &diagnostics), KIRINO_OK);
+      CHECK_EQ(diagnostics.ingress_dropped, 0);
+      CHECK_EQ(diagnostics.ingress_retired_drops, 0);
+      CHECK_EQ(diagnostics.ingress_capacity_drops, 0);
+      CHECK_EQ(diagnostics.ingress_budget_drops, 0);
+      CHECK_EQ(source.b->ingress_bytes, 0);
+      CHECK_EQ(query(source.b.get()).resources.reasons & KIRINO_ACQUISITION_REASON_LIMIT, 0);
+    }
+  }
+}
+
+static void transport_gap_keeps_physical_ingress_bounds() {
+  const std::array body{std::byte{'x'}};
+  const auto dii = carousel_test::dii(body, 16);
+  for (bool byte_limit : {false, true}) {
+    KirinoBroadcastLimits limits{};
+    limits.max_ingress_sections = byte_limit ? 16 : 3;
+    limits.max_ingress_bytes = byte_limit ? pat().size() + dii.size() : 4096;
+    GapInput source(&limits);
+    source.input.add(0, pat());
+    source.gap();
+    source.section(dii);
+    source.headers();
+    source.flush();
+    KirinoBroadcastDiagnostics diagnostics{};
+    CHECK_EQ(kirino_broadcast_diagnostics(source.b.get(), &diagnostics), KIRINO_OK);
+    CHECK_GT(diagnostics.ingress_capacity_drops, 0);
+    CHECK_EQ(diagnostics.ingress_dropped, diagnostics.ingress_capacity_drops);
+    CHECK_EQ(diagnostics.ingress_retired_drops, 0);
+    CHECK_EQ(diagnostics.ingress_budget_drops, 0);
+    CHECK(query(source.b.get()).resources.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
+    CHECK_LE(source.b->ingress_bytes, limits.max_ingress_bytes);
+    process(source.b.get());
+    CHECK_EQ(source.b->ingress_bytes, 0);
+    source.headers();
+    source.flush();
+    process(source.b.get());
+    source.section(dii);
+    source.flush();
+    process(source.b.get());
+    source.section(carousel_test::ddb(0, body, 1, 0));
+    source.flush();
+    process(source.b.get());
+    source.available(body);
+    CHECK_EQ(source.b->ingress_bytes, 0);
+  }
+}
+
 int main() {
   roster_copy_bytes_include_descriptors_and_declared_text();
   broadcast_work_is_content_scoped();
   progress_and_diagnostics_do_not_copy_metadata();
   fresh_epoch_does_not_wait_for_retired_storage();
   default_ingress_accepts_declared_burst();
+  transport_gap_admits_sole_recovery_dii();
+  transport_gap_keeps_physical_ingress_bounds();
 }

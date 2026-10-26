@@ -540,7 +540,7 @@ KirinoBroadcast::KirinoBroadcast(KirinoBroadcastLimits l)
 }
 
 void KirinoBroadcast::configure(KirinoObservationID id, CatalogRequest next) {
-  std::deque<Ingress> retired, previous_retired;
+  std::deque<Ingress> retired;
   auto root = std::make_shared<Publication>();
   {
     std::lock_guard lock(ingress_mutex);
@@ -552,7 +552,6 @@ void KirinoBroadcast::configure(KirinoObservationID id, CatalogRequest next) {
                            ? KIRINO_BROADCAST_ACCESS_STALE
                            : KIRINO_BROADCAST_ACCESS_DISABLED);
     retired.swap(ingress);
-    previous_retired.swap(retired_ingress);
     ingress_bytes = 0;
     pending_gap = false;
     gap_reasons = 0;
@@ -581,9 +580,6 @@ void KirinoBroadcast::gap_locked(uint32_t reason) {
   gap_reasons |= reason;
   ++loss_generation;
   ++state_serial;
-  if (retired_ingress.empty())
-    retired_ingress.swap(ingress);
-  ingress_bytes = 0;
 }
 
 void KirinoBroadcast::note_gap(uint32_t reason) {
@@ -636,30 +632,22 @@ void KirinoBroadcast::enqueue(const TSSectionObservation &section,
     return;
   if (section.gap_before)
     gap_locked(KIRINO_ACQUISITION_REASON_INCOMPLETE);
-  auto drop = [&](int kind) {
-    if (kind == 0)
-      ++diagnostics.ingress_retired_drops;
-    else if (kind == 1)
-      ++diagnostics.ingress_capacity_drops;
-    else
-      ++diagnostics.ingress_budget_drops;
+  auto drop = [&](uint64_t &counter) {
+    ++counter;
     diagnostics.last_drop_epoch = observation.acquisition_epoch;
     diagnostics.last_drop_offset = section.source_offset;
     ++diagnostics.ingress_dropped;
     ++diagnostics.revision;
     gap_locked(KIRINO_ACQUISITION_REASON_LIMIT);
   };
-  if (!retired_ingress.empty()) {
-    drop(0);
-    return;
-  }
   if (ingress.size() >= limits.max_ingress_sections ||
       section.bytes.size() > limits.max_ingress_bytes - ingress_bytes) {
-    drop(1);
+    drop(diagnostics.ingress_capacity_drops);
     return;
   }
   try {
     Ingress item;
+    item.loss_generation = loss_generation;
     item.lease = budget->reserve(sizeof(Ingress) + section.bytes.size(), nullptr, false,
                                  LeaseKind::storage, LeaseCategory::ingress);
     item.section = section;
@@ -672,16 +660,16 @@ void KirinoBroadcast::enqueue(const TSSectionObservation &section,
   } catch (const kirino::api::Error &error) {
     if (error.status != KIRINO_LIMIT)
       throw;
-    drop(2);
+    drop(diagnostics.ingress_budget_drops);
   } catch (const std::bad_alloc &) {
-    drop(2);
+    drop(diagnostics.ingress_budget_drops);
   }
 }
 
 void KirinoBroadcast::process(size_t max_sections) {
   std::lock_guard writer(process_mutex);
   BroadcastWorkScope measured{work_counters};
-  std::deque<Ingress> work, retired;
+  std::deque<Ingress> work;
   CatalogRequest current;
   KirinoObservationID id;
   uint64_t token, loss_token;
@@ -694,16 +682,18 @@ void KirinoBroadcast::process(size_t max_sections) {
     token = generation;
     loss_token = loss_generation;
     reasons = gap_reasons;
-    retired.swap(retired_ingress);
     gap = std::exchange(pending_gap, false);
     auto count = std::min({max_sections ? max_sections : limits.max_process_sections,
                            limits.max_process_sections, ingress.size()});
     for (size_t i = 0; i < count; ++i) {
-      ingress_bytes -= ingress.front().section.bytes.size();
+      const auto bytes = ingress.front().section.bytes.size();
       work.push_back(std::move(ingress.front()));
+      ingress_bytes -= bytes;
       ingress.pop_front();
     }
   }
+  std::erase_if(work,
+                [loss_token](const Ingress &item) { return item.loss_generation != loss_token; });
   if (work.empty() && !gap && processed_generation == token)
     return;
   if (processed_generation != token) {

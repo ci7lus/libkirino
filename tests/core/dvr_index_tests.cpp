@@ -588,6 +588,11 @@ void test_aac_adts_frame_spans_pes_boundaries() {
   check_aac_fragments(stereo_adts(1024, true), 400, 400);
 }
 
+void test_aac_large_pes_and_maximum_frames_keep_stream_provenance() {
+  check_aac_fragments(stereo_adts(), 3, 16384);
+  check_aac_fragments(stereo_adts(8191), 400, 400);
+}
+
 void test_aac_adts_header_spans_pes_boundaries() {
   for (size_t split = 1; split < 9; ++split)
     check_aac_fragments(stereo_adts(1024, true), split, 400);
@@ -739,7 +744,8 @@ int main() {
     test_aac_framing_obeys_fixed_budget();
     test_periodic_pce_and_video_rap_do_not_drop_completed_pes_receipts();
     test_aac_private_bit_does_not_change_frame_configuration();
-    std::cout << "dvr_index: 30 passed\n";
+    test_aac_large_pes_and_maximum_frames_keep_stream_provenance();
+    std::cout << "dvr_index: 31 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

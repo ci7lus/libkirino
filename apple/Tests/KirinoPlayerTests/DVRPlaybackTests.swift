@@ -83,6 +83,103 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  func testMainAudioSurvivesSealedReturnWithResetPTS() async throws {
+    try await checkSealedReturnAudio(.main)
+  }
+  func testSubAudioSurvivesSealedReturnWithResetPTS() async throws {
+    try await checkSealedReturnAudio(.sub)
+  }
+  func testRetainedAudioSurvivesSealedReturnWithContinuingPTS() async throws {
+    for selection in [DualMonoSelection.main, .sub] {
+      try await checkSealedReturnAudio(selection, timestampOffset: 20 * 90000)
+    }
+  }
+  private func checkSealedReturnAudio(
+    _ selection: DualMonoSelection, timestampOffset: UInt64? = nil
+  ) async throws {
+    let h = try await DVRPlaybackHarness(
+      futureBytes: 0, fixture: "mpeg2-mono", reconnectTimestampOffset: timestampOffset)
+    addTeardownBlock {
+      await h.session.stop()
+      _ = await h.dvr.cancel()
+      h.server.stop()
+    }
+    try await h.session.selectAudio(.automatic, dualMono: selection)
+    try await h.session.play()
+    await waitForPresentation(h.session)
+    let snapshot = try await h.session.enterDVR(h.dvr)
+    XCTAssertEqual(snapshot.window, .sealed)
+    let old = try XCTUnwrap(snapshot.ranges.first?.begin)
+    let before = await OutputActor.run {
+      let backend = h.output.backend as! FakeOutput
+      backend.currentTime = CMTimeAdd(backend.currentTime, CMTime(value: 12, timescale: 1))
+      return (audio: backend.audioPTS.count, video: backend.videoPTS.count)
+    }
+    let oldSource = await h.session.inputCapabilities?.sourceID
+    let oldRevision = await h.input.statistics().connectionRevision
+    let result = try await h.session.returnToLive()
+    XCTAssertEqual(result.reason, .jumped)
+    let resumed = await h.session.observation()
+    let deadline = ContinuousClock.now + .seconds(3)
+    while ContinuousClock.now < deadline {
+      let counts = await OutputActor.run {
+        let backend = h.output.backend as! FakeOutput
+        return (backend.audioPTS.count, backend.videoPTS.count)
+      }
+      let metrics = await h.session.observation()
+      if counts.0 > before.audio + 1 && counts.1 > before.video + 1,
+        metrics.nativeProducedAudioBuffers > resumed.nativeProducedAudioBuffers,
+        metrics.audioSamples > resumed.audioSamples
+      {
+        break
+      }
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let accepted = await OutputActor.run {
+      let backend = h.output.backend as! FakeOutput
+      return (
+        Array(backend.audioPTS.dropFirst(before.audio)),
+        Array(backend.videoPTS.dropFirst(before.video))
+      )
+    }
+    let observation = await h.session.observation()
+    XCTAssertGreaterThan(observation.nativeProducedAudioBuffers, resumed.nativeProducedAudioBuffers)
+    XCTAssertGreaterThan(observation.audioSamples, resumed.audioSamples)
+    print(
+      "sealed return \(selection), offset \(timestampOffset ?? 0), native audio \(resumed.nativeProducedAudioBuffers) -> \(observation.nativeProducedAudioBuffers), accepted samples \(resumed.audioSamples) -> \(observation.audioSamples)"
+    )
+    XCTAssertGreaterThan(
+      accepted.0.count, 1,
+      "retained \(selection) must generate and accept audio after fresh reception")
+    XCTAssertGreaterThan(accepted.1.count, 1)
+    if let first = accepted.0.first, let last = accepted.0.last {
+      XCTAssertGreaterThan(last.seconds, first.seconds)
+    }
+    if let first = accepted.1.first, let last = accepted.1.last {
+      XCTAssertGreaterThan(last.seconds, first.seconds)
+    }
+    if let first = accepted.0.first, let firstVideo = accepted.1.first {
+      XCTAssertLessThan(abs(first.seconds - firstVideo.seconds), 0.2)
+      XCTAssertGreaterThanOrEqual(first.seconds, Double(timestampOffset ?? 0) / 90000)
+    }
+    let selected = await h.session.audioSelectionSnapshot
+    XCTAssertEqual(selected.availability, .available)
+    XCTAssertEqual(selected.dualMono, selection)
+    let newSource = await h.session.inputCapabilities?.sourceID
+    XCTAssertNotEqual(newSource, oldSource)
+    XCTAssertEqual(selected.appliedTrack?.sourceID, newSource)
+    inputAssertEqual(await h.input.statistics().connectionRevision, oldRevision + 1)
+    XCTAssertEqual(h.server.requests.count, 2)
+    let presentation = await h.session.presentationInformation()
+    inputAssertEqual(presentation.identity?.scope.generation, await h.session.generation)
+    do {
+      _ = try await h.session.playDVR(h.dvr, at: old)
+      XCTFail("retired DVR token admitted")
+    } catch PlaybackFailure.dvr(.rejected(let reason)) {
+      XCTAssertEqual(reason.rawValue, KIRINO_DVR_STALE_IDENTITY.rawValue)
+    }
+  }
+
   func testLimitDiagnosticsIncludeDVRResourceLimit() {
     XCTAssertEqual(PlaybackFailure.limit.diagnostic.code, Int32(KIRINO_LIMIT.rawValue))
     XCTAssertTrue(PlaybackFailure.limit.diagnostic.limitReached)

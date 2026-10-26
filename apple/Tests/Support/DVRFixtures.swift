@@ -67,12 +67,19 @@ final class DVRPlaybackHarness: @unchecked Sendable {
   let output: AppleOutput
   let data: Data
   let headerGate: DVRHeaderGate
-  init(futureBytes: Int = 4 * 1024 * 1024, fixture: String = "avc-stereo") async throws {
+  init(
+    futureBytes: Int = 4 * 1024 * 1024, fixture: String = "avc-stereo",
+    reconnectTimestampOffset: UInt64? = nil
+  ) async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
-    data = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/\(fixture).ts"))
-    server = try HTTPFixtureServer(.persistent, body: data)
+    let fixtureData = try Data(
+      contentsOf: root.appendingPathComponent(".local/fixtures/\(fixture).ts"))
+    data = fixtureData
+    server = try HTTPFixtureServer(
+      .persistent, body: fixtureData,
+      reconnectBody: reconnectTimestampOffset.map { dvrShiftedTimestamps(fixtureData, ticks: $0) })
     let gate = DVRHeaderGate()
     headerGate = gate
     input = try LiveInputSession(
@@ -113,4 +120,50 @@ final class DVRPlaybackHarness: @unchecked Sendable {
     await gate.release()
     _ = try await (capture, playback)
   }
+}
+
+func dvrShiftedTimestamps(_ data: Data, ticks: UInt64) -> Data {
+  var bytes = [UInt8](data)
+  let mask: UInt64 = (1 << 33) - 1
+  func shift(_ start: Int) {
+    let value =
+      ((UInt64(bytes[start] & 14)) << 29)
+      | (UInt64(bytes[start + 1]) << 22) | (UInt64(bytes[start + 2] & 254) << 14)
+      | (UInt64(bytes[start + 3]) << 7) | UInt64(bytes[start + 4] >> 1)
+    let next = (value + ticks) & mask
+    bytes[start] = (bytes[start] & 0xf1) | UInt8((next >> 29) & 14)
+    bytes[start + 1] = UInt8(truncatingIfNeeded: next >> 22)
+    bytes[start + 2] = UInt8((next >> 14) & 254) | 1
+    bytes[start + 3] = UInt8(truncatingIfNeeded: next >> 7)
+    bytes[start + 4] = UInt8((next << 1) & 254) | 1
+  }
+  for start in stride(from: 0, through: bytes.count - 188, by: 188) {
+    guard bytes[start] == 0x47 else { continue }
+    let adaptation = (bytes[start + 3] >> 4) & 3
+    var payload = start + 4
+    if adaptation == 2 || adaptation == 3 {
+      let count = Int(bytes[start + 4])
+      if count >= 7, bytes[start + 5] & 0x10 != 0 {
+        let p = start + 6
+        let base =
+          (UInt64(bytes[p]) << 25) | (UInt64(bytes[p + 1]) << 17)
+          | (UInt64(bytes[p + 2]) << 9) | (UInt64(bytes[p + 3]) << 1) | UInt64(bytes[p + 4] >> 7)
+        let next = (base + ticks) & mask
+        bytes[p] = UInt8(truncatingIfNeeded: next >> 25)
+        bytes[p + 1] = UInt8(truncatingIfNeeded: next >> 17)
+        bytes[p + 2] = UInt8(truncatingIfNeeded: next >> 9)
+        bytes[p + 3] = UInt8(truncatingIfNeeded: next >> 1)
+        bytes[p + 4] = (bytes[p + 4] & 0x7f) | UInt8((next & 1) << 7)
+      }
+      payload += count + 1
+    }
+    guard adaptation == 1 || adaptation == 3, bytes[start + 1] & 0x40 != 0,
+      payload + 14 <= start + 188,
+      bytes[payload] == 0, bytes[payload + 1] == 0, bytes[payload + 2] == 1,
+      bytes[payload + 7] & 0x80 != 0
+    else { continue }
+    shift(payload + 9)
+    if bytes[payload + 7] & 0xc0 == 0xc0, payload + 19 <= start + 188 { shift(payload + 14) }
+  }
+  return Data(bytes)
 }

@@ -915,6 +915,7 @@ public actor PlaybackSession {
   private enum Startup { case waitingForAudio, waitingForMedia, running }
   private var startup = Startup.waitingForMedia
   private var anchored = false
+  private var sourceClockAnchored = false
   private var nativeEpoch: UInt64?
   private var inputEnded = false
   private var audioSupply = TrackSupply(), videoSupply = TrackSupply()
@@ -1183,6 +1184,13 @@ public actor PlaybackSession {
   }
   private func trackSelectionPosition() async -> PlaybackTime {
     if let seeking { return seeking.requested }
+    if !sourceClockAnchored, source?.isLive == true {
+      if let payload = source?.currentDVR {
+        return PlaybackTime(
+          value: payload.clock.native.target_pts90k, timescale: 90000, epoch: epoch)
+      }
+      return .invalid
+    }
     return PlaybackTime(await output.currentTime, epoch: epoch)
   }
   private func acceptsVideo(_ media: OwnedMedia) -> Bool {
@@ -1420,6 +1428,7 @@ public actor PlaybackSession {
       captionPresentation.update(captionScope)
     }
     anchored = false
+    sourceClockAnchored = false
     startup = .waitingForMedia
     nativeEpoch = nil
     inputEnded = false
@@ -2993,6 +3002,7 @@ public actor PlaybackSession {
     operationDeadline?.cancel()
     operationDeadline = nil
     anchored = true
+    sourceClockAnchored = true
     positionClock = PlaybackTime(pts, epoch: epoch)
     setState(seek.resume ? .playing : .paused)
     publishPosition(informationPublication(), sampleOverride: decodedSeekStart, immediate: true)
@@ -3255,6 +3265,7 @@ public actor PlaybackSession {
     }
     if !anchored {
       anchored = true
+      sourceClockAnchored = true
       refreshIntent()
     }
     let result =

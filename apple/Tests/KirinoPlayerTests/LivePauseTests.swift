@@ -69,6 +69,73 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
+  @OutputActor func testLiveSelectionWaitsForSourceClockAndRetainsEstablishedClock() async throws {
+    let worker = FakeMediaWorker(kinds: [.audio], finite: false)
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let session = PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker })
+    _ = try await session.prepare(
+      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+    XCTAssertEqual(worker.latestAudioSelection?.position.valid, false)
+    XCTAssertEqual(worker.latestVideoSelection?.position.valid, false)
+    try await session.selectAudio(.automatic, dualMono: .main)
+    XCTAssertEqual(worker.latestAudioSelection?.position.valid, false)
+    await waitForAudioSelection(session, revision: 1)
+    let generation = await session.generation
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: try SyntheticSamples.audio(at: CMTime(value: 5, timescale: 1)),
+          kind: .audio, trackID: .fixture(100), nativeEpoch: 0, formatID: 1, bytes: 19200,
+          audioRevision: 1), generation: generation))
+    try await session.play()
+    await waitUntil { await session.observation().audioSamples > 0 }
+    try await session.selectAudio(.disabled)
+    await waitForAudioSelection(session, revision: 2)
+    try await session.selectAudio(.automatic, dualMono: .sub)
+    XCTAssertEqual(worker.latestAudioSelection?.position.valid, true)
+    XCTAssertEqual(worker.latestAudioSelection?.position.cmTime.seconds, 5)
+    await session.stop()
+  }
+
+  func testMainAudioSurvivesPauseWithResetPTS() async throws {
+    try await checkPauseAudio(.main)
+  }
+  func testSubAudioSurvivesPauseWithResetPTS() async throws {
+    try await checkPauseAudio(.sub)
+  }
+  private func checkPauseAudio(_ selection: DualMonoSelection) async throws {
+    let body = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
+    let server = try HTTPFixtureServer(.persistent, body: body)
+    defer { server.stop() }
+    let output = await Self.output()
+    let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    addTeardownBlock { await session.stop() }
+    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    try await session.selectAudio(.automatic, dualMono: selection)
+    try await session.play()
+    let ready = ContinuousClock.now + .seconds(3)
+    while await session.observation().audioSamples == 0, ContinuousClock.now < ready {
+      await Task.yield()
+    }
+    let before = await session.observation().audioSamples
+    await session.pause()
+    await OutputActor.run {
+      (output.backend as! FakeOutput).currentTime = CMTime(value: 20, timescale: 1)
+    }
+    try await session.play()
+    let deadline = ContinuousClock.now + .seconds(3)
+    while await session.observation().audioSamples <= before, ContinuousClock.now < deadline {
+      await Task.yield()
+    }
+    let observation = await session.observation()
+    XCTAssertGreaterThan(observation.audioSamples, before)
+    XCTAssertGreaterThan(observation.nativeProducedAudioBuffers, 0)
+    inputAssertEqual(await session.audioSelectionSnapshot.availability, .available)
+    inputAssertEqual(await session.audioSelectionSnapshot.dualMono, selection)
+    XCTAssertEqual(server.requests.count, 2)
+  }
+
   func testPlayUsesFreshHeadersAndSourceAfterPause() async throws {
     let body = try Data(
       contentsOf: root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))
@@ -97,29 +164,48 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
   }
 
   func testReconnectResolvesBothOriginalSelectionsWithChangedPIDs() async throws {
+    for selection in [DualMonoSelection.main, .sub] {
+      try await checkReconnectSelectionsChangedPIDs(selection)
+    }
+  }
+  private func checkReconnectSelectionsChangedPIDs(_ selection: DualMonoSelection) async throws {
     let first = try Data(
       contentsOf: root.appendingPathComponent(".local/acceptance/live-tagged-a.ts"))
     let second = try Data(
       contentsOf: root.appendingPathComponent(".local/acceptance/live-tagged-b.ts"))
     let server = try HTTPFixtureServer(.persistent, body: first, reconnectBody: second)
     defer { server.stop() }
-    let session = PlaybackSession(output: await Self.output(), workerFactory: { MediaWorker() })
+    let output = await Self.output()
+    let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    addTeardownBlock { await session.stop() }
     let original = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
     let audio = try XCTUnwrap(original.tracks.first { $0.kind == .audio })
     let video = try XCTUnwrap(original.tracks.first { $0.kind == .video })
-    try await session.selectAudio(.specified(audio.id), dualMono: .main)
+    try await session.selectAudio(.specified(audio.id), dualMono: selection)
     try await session.selectVideo(.specified(video.id))
     await waitUntil { await session.videoSelectionSnapshot.appliedRevision == 1 }
     await waitForAudioSelection(session, revision: 1)
     try await session.play()
     await session.pause()
+    let before = await session.observation().audioSamples
+    await OutputActor.run {
+      (output.backend as! FakeOutput).currentTime = CMTime(value: 20, timescale: 1)
+    }
     try await session.play()
+    let deadline = ContinuousClock.now + .seconds(3)
+    while await session.observation().audioSamples <= before, ContinuousClock.now < deadline {
+      await Task.yield()
+    }
+    let metrics = await session.observation()
+    XCTAssertGreaterThan(metrics.audioSamples, before)
+    XCTAssertGreaterThan(metrics.nativeProducedAudioBuffers, 0)
     let appliedAudio = await session.audioSelectionSnapshot
     let appliedVideo = await session.videoSelectionSnapshot
     let source = await session.inputCapabilities?.sourceID
     inputAssertEqual(appliedAudio.requested, .specified(audio.id))
     inputAssertEqual(appliedVideo.requested, .specified(video.id))
     inputAssertEqual(appliedAudio.availability, .available)
+    inputAssertEqual(appliedAudio.dualMono, selection)
     inputAssertEqual(appliedVideo.availability, .available)
     inputAssertEqual(appliedAudio.appliedTrack?.sourceID, source)
     inputAssertEqual(appliedVideo.appliedTrack?.sourceID, source)

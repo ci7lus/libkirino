@@ -51,6 +51,7 @@ typedef struct {
   const KirinoSource *time_probe_source;
   KirinoRecordingProbeConfig time_probe;
   KirinoInputInfo *input_result; /* Borrowed output only during open, including failure. */
+  KirinoAppleFailureDetail *failure_result; /* Borrowed output during open. */
   uint64_t worker_generation;
   KirinoAppleStartMode start_mode;
   bool initialize_at_byte_seek;
@@ -127,6 +128,7 @@ typedef struct {
 typedef struct {
   uint64_t epoch;
   KirinoAppleSeekRateInfo seek_rate;
+  KirinoAppleFailureDetail failure;
   KirinoAppleMediaOffer audio, video;
   bool audio_drained, video_drained;
   bool did_work;

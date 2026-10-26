@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #ifndef KIRINO_FRAME_BRIDGE_H
 #define KIRINO_FRAME_BRIDGE_H
+#include "KirinoFailureDetail.h"
 #include "kirino/decode.h"
 #include "kirino/demux.h"
 #include <CoreMedia/CoreMedia.h>
@@ -9,8 +10,10 @@
 extern "C" {
 #endif
 /* Each successful call transfers one retained CF object. */
-KirinoStatus kirino_apple_copy_pixel_buffer(const KirinoFrame *, CVPixelBufferRef *);
-KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *, CMSampleBufferRef *);
+KirinoStatus kirino_apple_copy_pixel_buffer(const KirinoFrame *, CVPixelBufferRef *,
+                                            KirinoAppleFailureDetail *);
+KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *, CMSampleBufferRef *,
+                                            KirinoAppleFailureDetail *);
 /* Worst-case new payload plus timing/size workspace, independent of gain.
  * Performs no payload allocation. The immutable source must match supply. */
 KirinoStatus kirino_apple_audio_copy_cost(CMSampleBufferRef, size_t *bytes);

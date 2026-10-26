@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import KirinoAppleBridge
+import XCTest
+
+@testable import KirinoPlayer
+
+final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
+  func testEqualNumericCodesPreserveDifferentDiagnosticOrigins() async throws {
+    let native = PlaybackDiagnostic(
+      nativeStatus: KIRINO_NO_MEMORY,
+      origin: .workerStep, generation: 2)
+    let audio = PlaybackDiagnostic.platform(
+      NSError(domain: "AudioDomain", code: 8),
+      origin: .outputAudio, generation: 2)
+    let video = PlaybackDiagnostic.platform(
+      NSError(domain: "VideoDomain", code: 8),
+      origin: .outputVideo, generation: 2)
+    XCTAssertEqual(native.code, audio.code)
+    XCTAssertEqual(audio.code, video.code)
+    XCTAssertEqual(native.context?.nativeStatus, 8)
+    XCTAssertEqual(audio.context?.platformError, .nsError(domain: "AudioDomain", code: 8))
+    XCTAssertNil(audio.context?.nativeStatus)
+    XCTAssertEqual(video.origin, .outputVideo)
+    XCTAssertFalse(
+      PlaybackDiagnostic.platform(
+        NSError(domain: "AudioDomain", code: 7),
+        origin: .outputAudio, generation: 2
+      ).limitReached)
+  }
+
+  func testWorkerFailurePreservesNativeStatusAndGeneration() async throws {
+    let worker = FakeMediaWorker()
+    let output = await OutputActor.run {
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      return AppleOutput(backend: backend)
+    }
+    let session = PlaybackSession(output: output, workerFactory: { worker })
+    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let generation = await session.generation
+    let diagnostic = PlaybackDiagnostic(
+      nativeStatus: KIRINO_NO_MEMORY,
+      origin: .workerOpen, generation: generation)
+    var iterator = (await session.events()).makeAsyncIterator()
+    _ = await session.receive(
+      .failed(.failed(code: 8), generation: generation, diagnostic: diagnostic))
+    var observed: PlaybackDiagnostic?
+    while let event = await iterator.next() {
+      if case .diagnostic(let value) = event {
+        observed = value
+        break
+      }
+    }
+    XCTAssertEqual(observed, diagnostic)
+    XCTAssertEqual(observed?.context?.generation, generation)
+    await session.stop()
+  }
+
+  func testStepFailureAndMetadataFailureAreBothPreserved() {
+    var detail = KirinoAppleFailureDetail()
+    XCTAssertEqual(
+      kirino_apple_record_step_failure(KIRINO_IO_ERROR, KIRINO_LIMIT, &detail), KIRINO_IO_ERROR)
+    let diagnostic = PlaybackDiagnostic(detail, generation: 42)
+    XCTAssertEqual(diagnostic.code, Int32(KIRINO_IO_ERROR.rawValue))
+    XCTAssertEqual(diagnostic.context?.nativeStatus, Int32(KIRINO_IO_ERROR.rawValue))
+    XCTAssertEqual(diagnostic.context?.metadataStatus, Int32(KIRINO_LIMIT.rawValue))
+    XCTAssertEqual(diagnostic.context?.generation, 42)
+    XCTAssertEqual(diagnostic.origin, .workerStep)
+  }
+
+  func testNativeOpenFailureReachesPublishedDiagnostic() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data(repeating: 0, count: 8192).write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let output = await OutputActor.run {
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      return AppleOutput(backend: backend)
+    }
+    let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    let stream = await session.events()
+    do {
+      _ = try await session.prepare(.file(url))
+      XCTFail("invalid transport was admitted")
+    } catch {}
+    var iterator = stream.makeAsyncIterator()
+    var diagnostic: PlaybackDiagnostic?
+    while let event = await iterator.next() {
+      if case .diagnostic(let value) = event {
+        diagnostic = value
+        break
+      }
+    }
+    XCTAssertEqual(diagnostic?.origin, .workerOpen)
+    inputAssertEqual(diagnostic?.context?.generation, await session.generation)
+    XCTAssertEqual(diagnostic?.context?.nativeStatus, diagnostic?.code)
+    XCTAssertNotNil(diagnostic?.context?.nativeStatus)
+    print("native open published diagnostic \(String(describing: diagnostic))")
+    await session.stop()
+  }
+
+  func testNativeOpenWritesBorrowedFailureBeforeReturning() {
+    var detail = KirinoAppleFailureDetail()
+    var config = KirinoAppleWorkerConfig()
+    var worker: OpaquePointer?
+    let status = withUnsafeMutablePointer(to: &detail) {
+      config.failure_result = $0
+      return kirino_apple_worker_open(nil, &config, &worker)
+    }
+    XCTAssertEqual(status, KIRINO_INVALID_DATA)
+    XCTAssertEqual(detail.operation, KIRINO_APPLE_FAILURE_WORKER_OPEN)
+    XCTAssertEqual(detail.primary_status, status)
+    XCTAssertNil(worker)
+  }
+
+  func testRendererFailurePublishesOwnedPlatformContext() async throws {
+    for origin in [PlaybackDiagnosticOrigin.outputAudio, .outputVideo] {
+      let backend = await OutputActor.run {
+        let value = FakeOutput()
+        value.autoComplete = true
+        return value
+      }
+      let session = PlaybackSession(
+        output: await AppleOutput(backend: backend),
+        workerFactory: { FakeMediaWorker() })
+      _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+      let generation = await session.generation
+      let stream = await session.events()
+      let observed = Task<PlaybackDiagnostic?, Never> {
+        for await event in stream {
+          if case .diagnostic(let value) = event { return value }
+        }
+        return nil as PlaybackDiagnostic?
+      }
+      await OutputActor.run {
+        backend.onEvent?(
+          .failed(
+            code: 8, origin: origin,
+            platformError: .nsError(domain: "RendererDomain", code: 8)))
+      }
+      let diagnostic = await observed.value
+      XCTAssertEqual(diagnostic?.origin, origin)
+      XCTAssertEqual(diagnostic?.context?.generation, generation)
+      XCTAssertEqual(
+        diagnostic?.context?.platformError, .nsError(domain: "RendererDomain", code: 8))
+      XCTAssertNil(diagnostic?.context?.nativeStatus)
+      await session.stop()
+    }
+  }
+
+  func testRetiredWorkerFailureCannotFailCurrentGeneration() async throws {
+    let output = await OutputActor.run {
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      return AppleOutput(backend: backend)
+    }
+    let session = PlaybackSession(output: output, workerFactory: { FakeMediaWorker() })
+    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let old = await session.generation
+    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture2")))
+    _ = await session.receive(
+      .failed(
+        .failed(code: 8), generation: old,
+        diagnostic: PlaybackDiagnostic(
+          nativeStatus: KIRINO_NO_MEMORY,
+          origin: .workerStep, generation: old)))
+    inputAssertEqual(await session.state, .ready)
+    await session.stop()
+  }
+}

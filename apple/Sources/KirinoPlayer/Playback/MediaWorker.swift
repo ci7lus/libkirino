@@ -212,7 +212,14 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                   ? .cancelled : .failed(code: Int32(KIRINO_IO_ERROR.rawValue))
               }
             }
-            _ = events.send(.failed(failure, generation: generation))
+            _ = events.send(
+              .failed(
+                failure, generation: generation,
+                diagnostic: PlaybackDiagnostic(
+                  code: failure.diagnostic.code, recoverable: false,
+                  limitReached: failure.diagnostic.limitReached,
+                  origin: error is DVRFailure ? .dvrInput : .workerOpen,
+                  context: .init(generation: generation))))
           }
         }
       }
@@ -403,19 +410,24 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       }
       var worker: OpaquePointer?
       var inputResult = KirinoInputInfo()
-      let openStatus = try withUnsafeMutablePointer(to: &inputResult) { pointer in
-        defer { prepared.finishInitialization(for: opened) }
-        config.input_result = pointer
-        defer { config.input_result = nil }
-        if var clock = opened.dvrClock?.native {
-          config.start_mode = KIRINO_APPLE_START_POSITIONED_DVR
-          return try withUnsafePointer(to: &clock) {
-            config.demux.dvr_clock = $0
-            defer { config.demux.dvr_clock = nil }
-            return try openNative(&source, config: &config, worker: &worker)
+      var openFailure = KirinoAppleFailureDetail()
+      let openStatus = try withUnsafeMutablePointer(to: &openFailure) { failurePointer in
+        config.failure_result = failurePointer
+        defer { config.failure_result = nil }
+        return try withUnsafeMutablePointer(to: &inputResult) { pointer in
+          defer { prepared.finishInitialization(for: opened) }
+          config.input_result = pointer
+          defer { config.input_result = nil }
+          if var clock = opened.dvrClock?.native {
+            config.start_mode = KIRINO_APPLE_START_POSITIONED_DVR
+            return try withUnsafePointer(to: &clock) {
+              config.demux.dvr_clock = $0
+              defer { config.demux.dvr_clock = nil }
+              return try openNative(&source, config: &config, worker: &worker)
+            }
           }
+          return try openNative(&source, config: &config, worker: &worker)
         }
-        return try openNative(&source, config: &config, worker: &worker)
       }
       guard openStatus == KIRINO_OK, let worker else {
         if !isCancelled {
@@ -439,7 +451,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
               failure(
                 openStatus, requestedService: seek == nil ? serviceID : nil,
                 dvr: prepared.currentDVR),
-              generation: generation))
+              generation: generation,
+              diagnostic: PlaybackDiagnostic(openFailure, generation: generation)))
         }
         return
       }
@@ -815,7 +828,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             continue
           } else if !isCancelled {
             _ = events.send(
-              .failed(failure(status, dvr: prepared.currentDVR), generation: generation))
+              .failed(
+                failure(status, dvr: prepared.currentDVR), generation: generation,
+                diagnostic: PlaybackDiagnostic(view.failure, generation: generation)))
           }
           return
         }
@@ -823,7 +838,11 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     } catch {
       if !isCancelled {
         _ = events.send(
-          .failed(.failed(code: Int32(KIRINO_IO_ERROR.rawValue)), generation: generation))
+          .failed(
+            .failed(code: Int32(KIRINO_IO_ERROR.rawValue)), generation: generation,
+            diagnostic: PlaybackDiagnostic(
+              nativeStatus: KIRINO_IO_ERROR,
+              origin: .workerStep, generation: generation)))
       }
     }
   }

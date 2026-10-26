@@ -103,7 +103,7 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
                   requestRevision: 2, target: .automatic, dualMono: .default,
                   position: PlaybackTime(value: 1, timescale: 2))))
           }
-        case .failed(let failure, _): XCTFail("worker failed: \(failure)")
+        case .failed(let failure, _, _): XCTFail("worker failed: \(failure)")
         default: break
         }
         worker.events.acknowledgeUnstaged(event)

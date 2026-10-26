@@ -167,7 +167,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
             audioSamples += CMSampleBufferGetNumSamples(media.sample)
           }
         case .ended: ended = true
-        case .failed(let failure, _): XCTFail("worker failed \(failure)")
+        case .failed(let failure, _, _): XCTFail("worker failed \(failure)")
         default: break
         }
         worker.events.acknowledgeUnstaged(event)

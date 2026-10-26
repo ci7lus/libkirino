@@ -127,7 +127,7 @@ final class DualMonoCatalogTests: XCTestCase, @unchecked Sendable {
             }
           }
         }
-      case .failed(let failure, _): XCTFail("native dual-mono worker failed \(failure)")
+      case .failed(let failure, _, _): XCTFail("native dual-mono worker failed \(failure)")
       default: break
       }
       worker.events.acknowledgeUnstaged(event)
@@ -178,7 +178,7 @@ final class DualMonoCatalogTests: XCTestCase, @unchecked Sendable {
           stereoObserved = stereoObserved || track.audio?.layout == .stereo
         }
       case .media(let media, _) where media.kind == .audio: audioFrames += 1
-      case .failed(let failure, _): XCTFail("native stereo worker failed \(failure)")
+      case .failed(let failure, _, _): XCTFail("native stereo worker failed \(failure)")
       default: break
       }
       worker.events.acknowledgeUnstaged(event)

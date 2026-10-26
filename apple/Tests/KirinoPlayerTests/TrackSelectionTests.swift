@@ -426,7 +426,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
           audio += CMSampleBufferGetNumSamples(media.sample)
         }
       case .ended: ended = true
-      case .failed(let failure, _): XCTFail("control interrupted native input: \(failure)")
+      case .failed(let failure, _, _): XCTFail("control interrupted native input: \(failure)")
       default: break
       }
       worker.events.acknowledgeUnstaged(event)

@@ -7,7 +7,9 @@ enum EnqueueResult: Equatable, Sendable { case accepted, backpressure, stale, fa
 enum OutputEvent: Equatable, Sendable {
   case automaticFlush(at: CMTime?)
   case routeChanged
-  case failed(code: Int)
+  case failed(
+    code: Int, origin: PlaybackDiagnosticOrigin = .outputControl,
+    platformError: PlaybackPlatformError? = nil)
 }
 
 enum OutputSamples {

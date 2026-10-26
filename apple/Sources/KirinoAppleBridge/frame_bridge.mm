@@ -1,3 +1,4 @@
+#include "pixel_buffer.hpp"
 // SPDX-License-Identifier: MPL-2.0
 #include "KirinoFrameBridge.h"
 #include "api/frame_internal.hpp"
@@ -129,7 +130,10 @@ static void metadata(CVPixelBufferRef pixel, const KirinoFrameView &v) {
 }
 
 extern "C" KirinoStatus kirino_apple_copy_pixel_buffer(const KirinoFrame *frame,
-                                                       CVPixelBufferRef *out) {
+                                                       CVPixelBufferRef *out,
+                                                       KirinoAppleFailureDetail *failure) {
+  if (failure)
+    *failure = {};
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
@@ -144,10 +148,6 @@ extern "C" KirinoStatus kirino_apple_copy_pixel_buffer(const KirinoFrame *frame,
   return kirino::api::boundary([&] {
     @autoreleasepool {
       CFGuard<CVPixelBufferRef> pixel;
-      NSDictionary *attributes = @{
-        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
-        (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey : @YES
-      };
       if (v.hardware) {
         auto source = reinterpret_cast<CVPixelBufferRef>(native->data[3]);
         auto surface = source ? CVPixelBufferGetIOSurface(source) : nullptr;
@@ -158,10 +158,20 @@ extern "C" KirinoStatus kirino_apple_copy_pixel_buffer(const KirinoFrame *frame,
           kCVPixelBufferPixelFormatTypeKey : @(CVPixelBufferGetPixelFormatType(source)),
           (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey : @YES
         };
-        if (CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface,
-                                             (__bridge CFDictionaryRef)surface_attributes,
-                                             &pixel.value) != kCVReturnSuccess)
+        auto cv = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface,
+                                                   (__bridge CFDictionaryRef)surface_attributes,
+                                                   &pixel.value);
+        if (cv != kCVReturnSuccess) {
+          if (failure)
+            *failure = {KIRINO_APPLE_FAILURE_FRAME_CONVERSION,
+                        KIRINO_NO_MEMORY,
+                        KIRINO_OK,
+                        KIRINO_APPLE_PLATFORM_CORE_VIDEO,
+                        cv,
+                        false,
+                        true};
           return KIRINO_NO_MEMORY;
+        }
         CVBufferPropagateAttachments(source, pixel.value);
         KAppleFrameLease *lease = [KAppleFrameLease new];
         lease->frame = const_cast<KirinoFrame *>(frame);
@@ -172,10 +182,10 @@ extern "C" KirinoStatus kirino_apple_copy_pixel_buffer(const KirinoFrame *frame,
         auto format = v.colour_range == KIRINO_RANGE_FULL
                           ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
                           : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-        if (CVPixelBufferCreate(kCFAllocatorDefault, v.width, v.height, format,
-                                (__bridge CFDictionaryRef)attributes,
-                                &pixel.value) != kCVReturnSuccess)
-          return KIRINO_NO_MEMORY;
+        auto allocation =
+            kirino::apple::create_pixel_buffer(v.width, v.height, format, &pixel.value, failure);
+        if (allocation != KIRINO_OK)
+          return allocation;
         std::unique_ptr<SwsContext, decltype(&sws_freeContext)> context(
             sws_getContext(v.width, v.height, static_cast<AVPixelFormat>(native->format), v.width,
                            v.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr),
@@ -188,8 +198,18 @@ extern "C" KirinoStatus kirino_apple_copy_pixel_buffer(const KirinoFrame *frame,
         if (sws_setColorspaceDetails(context.get(), coefficients, range, coefficients, range, 0,
                                      1 << 16, 1 << 16) < 0)
           return KIRINO_UNSUPPORTED;
-        if (CVPixelBufferLockBaseAddress(pixel.value, 0) != kCVReturnSuccess)
+        auto cv = CVPixelBufferLockBaseAddress(pixel.value, 0);
+        if (cv != kCVReturnSuccess) {
+          if (failure)
+            *failure = {KIRINO_APPLE_FAILURE_FRAME_CONVERSION,
+                        KIRINO_IO_ERROR,
+                        KIRINO_OK,
+                        KIRINO_APPLE_PLATFORM_CORE_VIDEO,
+                        cv,
+                        false,
+                        true};
           return KIRINO_IO_ERROR;
+        }
         uint8_t *destination[] = {
             static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixel.value, 0)),
             static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixel.value, 1)), nullptr,
@@ -326,7 +346,21 @@ static AudioChannelLabel channel_label(KirinoAudioChannel channel) {
 }
 
 extern "C" KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *frame,
-                                                       CMSampleBufferRef *out) {
+                                                       CMSampleBufferRef *out,
+                                                       KirinoAppleFailureDetail *failure) {
+  if (failure)
+    *failure = {};
+  auto platform_failure = [&](OSStatus code, KirinoStatus status) {
+    if (failure)
+      *failure = {KIRINO_APPLE_FAILURE_FRAME_CONVERSION,
+                  status,
+                  KIRINO_OK,
+                  KIRINO_APPLE_PLATFORM_OS_STATUS,
+                  code,
+                  false,
+                  true};
+    return status;
+  };
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
@@ -371,23 +405,28 @@ extern "C" KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *frame,
     for (int i = 0; i < v.channels; ++i)
       layout->mChannelDescriptions[i].mChannelLabel = channel_label(v.channel_order[i]);
     CFGuard<CMAudioFormatDescriptionRef> format;
-    if (CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &asbd, layout_bytes.size(), layout, 0,
-                                       nullptr, nullptr, &format.value) != noErr)
-      return KIRINO_UNSUPPORTED;
+    auto platform = CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &asbd, layout_bytes.size(),
+                                                   layout, 0, nullptr, nullptr, &format.value);
+    if (platform != noErr)
+      return platform_failure(platform, KIRINO_UNSUPPORTED);
     CFGuard<CMBlockBufferRef> block;
-    if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, pcm.size(),
-                                           kCFAllocatorDefault, nullptr, 0, pcm.size(), 0,
-                                           &block.value) != noErr)
-      return KIRINO_NO_MEMORY;
-    if (CMBlockBufferReplaceDataBytes(pcm.data(), block.value, 0, pcm.size()) != noErr)
-      return KIRINO_IO_ERROR;
+    platform = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, pcm.size(),
+                                                  kCFAllocatorDefault, nullptr, 0, pcm.size(), 0,
+                                                  &block.value);
+    if (platform != noErr)
+      return platform_failure(platform, KIRINO_NO_MEMORY);
+    platform = CMBlockBufferReplaceDataBytes(pcm.data(), block.value, 0, pcm.size());
+    if (platform != noErr)
+      return platform_failure(platform, KIRINO_IO_ERROR);
     CMSampleTimingInfo timing{CMTimeMake(1, v.sample_rate),
                               CMTimeMake(v.pts.value, v.pts.timescale), kCMTimeInvalid};
     size_t sample_size = asbd.mBytesPerFrame;
     CFGuard<CMSampleBufferRef> sample;
-    if (CMSampleBufferCreateReady(kCFAllocatorDefault, block.value, format.value, v.sample_count, 1,
-                                  &timing, 1, &sample_size, &sample.value) != noErr)
-      return KIRINO_IO_ERROR;
+    platform =
+        CMSampleBufferCreateReady(kCFAllocatorDefault, block.value, format.value, v.sample_count, 1,
+                                  &timing, 1, &sample_size, &sample.value);
+    if (platform != noErr)
+      return platform_failure(platform, KIRINO_IO_ERROR);
     *out = sample.value;
     sample.value = nullptr;
     return KIRINO_OK;

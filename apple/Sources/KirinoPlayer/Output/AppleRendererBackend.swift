@@ -156,13 +156,27 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
       })
     audioObservation = audio.observe(\.status, options: [.new]) { [weak self] renderer, _ in
       guard renderer.status == .failed else { return }
-      let code = renderer.error.map { ($0 as NSError).code } ?? -1
-      Task { @OutputActor in self?.onEvent?(.failed(code: code)) }
+      let error = renderer.error.map { $0 as NSError }
+      let platform = error.map { PlaybackPlatformError.nsError(domain: $0.domain, code: $0.code) }
+      let code = error?.code ?? -1
+      Task { @OutputActor in
+        self?.onEvent?(
+          .failed(
+            code: code, origin: .outputAudio,
+            platformError: platform))
+      }
     }
     videoObservation = video.observe(\.status, options: [.new]) { [weak self] renderer, _ in
       guard renderer.status == .failed else { return }
-      let code = renderer.error.map { ($0 as NSError).code } ?? -1
-      Task { @OutputActor in self?.onEvent?(.failed(code: code)) }
+      let error = renderer.error.map { $0 as NSError }
+      let platform = error.map { PlaybackPlatformError.nsError(domain: $0.domain, code: $0.code) }
+      let code = error?.code ?? -1
+      Task { @OutputActor in
+        self?.onEvent?(
+          .failed(
+            code: code, origin: .outputVideo,
+            platformError: platform))
+      }
     }
   }
   func attachPictureInPicture(_ handle: VideoRendererHandle?) async -> Bool {

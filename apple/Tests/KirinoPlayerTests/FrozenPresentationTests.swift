@@ -406,7 +406,7 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
       "avc-stereo", kind: KIRINO_MEDIA_VIDEO, hardware: true)
     let view = kirino_frame_view(decoded.pointer)!.pointee
     var pixel: Unmanaged<CVPixelBuffer>?
-    XCTAssertEqual(kirino_apple_copy_pixel_buffer(decoded.pointer, &pixel), KIRINO_OK)
+    XCTAssertEqual(kirino_apple_copy_pixel_buffer(decoded.pointer, &pixel, nil), KIRINO_OK)
     let image = try XCTUnwrap(pixel?.takeRetainedValue())
     CVBufferSetAttachment(
       image, "org.libkirino.presentation" as CFString,

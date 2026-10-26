@@ -920,6 +920,7 @@ public actor PlaybackSession {
   private var audioSupply = TrackSupply(), videoSupply = TrackSupply()
   private var acquisitionBytes: UInt64 = 0
   private var terminalFailure: PlaybackFailure?
+  private var terminalDiagnostic: PlaybackDiagnostic?
   private var pipSubmittedEnd = CMTime.invalid
   private var lastEnd: CMTime {
     [
@@ -1426,6 +1427,7 @@ public actor PlaybackSession {
     videoSupply = TrackSupply()
     pipSubmittedEnd = .invalid
     terminalFailure = nil
+    terminalDiagnostic = nil
     audioSupply.submittedEnd = .invalid
     videoSupply.submittedEnd = .invalid
     setState(state)
@@ -2546,12 +2548,14 @@ public actor PlaybackSession {
     }
     if audioRoute.pending != nil {
       if case .automaticFlush = event { startAudioRouteRecovery() }
-      if case .failed(let code) = event { fail(.failed(code: Int32(clamping: code))) }
+      if case .failed(let code, let origin, let platform) = event {
+        failOutput(code: code, origin: origin, platform: platform)
+      }
       return
     }
     guard state != .idle else { return }
-    if case .failed(let code) = event {
-      fail(.failed(code: Int32(clamping: code)))
+    if case .failed(let code, let origin, let platform) = event {
+      failOutput(code: code, origin: origin, platform: platform)
       return
     }
     guard state == .playing || state == .paused || state == .buffering else { return }
@@ -2869,15 +2873,16 @@ public actor PlaybackSession {
       diagnosticCount += 1
       if diagnostic.limitReached { limitCount += 1 }
       continuation.yield(.diagnostic(diagnostic))
-    case .failed(let failure, _):
+    case .failed(let failure, _, let diagnostic):
       if seeking == nil, failure == .failed(code: 6), !pending.isEmpty || lastEnd.isNumeric {
         terminalFailure = failure
+        terminalDiagnostic = diagnostic
         inputEnded = true
         if startup == .waitingForAudio { startup = .waitingForMedia }
         if state == .buffering { setState(.playing) }
         _ = await pump()
       } else {
-        fail(failure)
+        fail(failure, diagnostic: diagnostic)
       }
     case .ended(_, let endedAudio, let endedVideo):
       guard endedAudio == nil || endedAudio == audioRevision,
@@ -3085,7 +3090,7 @@ public actor PlaybackSession {
       !lastEnd.isNumeric || CMTimeCompare(position, lastEnd) >= 0
     {
       if let failure = terminalFailure {
-        fail(failure)
+        fail(failure, diagnostic: terminalDiagnostic)
       } else {
         setState(.ended)
         await applyRate()
@@ -3417,7 +3422,16 @@ public actor PlaybackSession {
     }
   }
 
-  private func fail(_ failure: PlaybackFailure) {
+  private func failOutput(
+    code: Int, origin: PlaybackDiagnosticOrigin, platform: PlaybackPlatformError?
+  ) {
+    fail(
+      .failed(code: Int32(clamping: code)),
+      diagnostic: PlaybackDiagnostic(
+        code: Int32(clamping: code), recoverable: false, limitReached: false, origin: origin,
+        context: .init(generation: generation, platformError: platform)))
+  }
+  private func fail(_ failure: PlaybackFailure, diagnostic: PlaybackDiagnostic? = nil) {
     if source?.isLive == false, holdingFrozen {
       holdingFrozen = false
       captionPresentation.update(captionScope)
@@ -3426,13 +3440,19 @@ public actor PlaybackSession {
     }
     if source?.isLive == true { livePhase = .failed }
     diagnosticCount += 1
-    if failure == .limit { limitCount += 1 }
+    let diagnostic =
+      diagnostic
+      ?? PlaybackDiagnostic(
+        code: failure.diagnostic.code, recoverable: false,
+        limitReached: failure.diagnostic.limitReached, origin: .outputControl,
+        context: .init(generation: generation))
+    if diagnostic.limitReached { limitCount += 1 }
     operationDeadline?.cancel()
     operationDeadline = nil
     run?.worker.cancel()
     wake.signal()
     setState(.failed)
-    continuation.yield(.diagnostic(failure.diagnostic))
+    continuation.yield(.diagnostic(diagnostic))
     let output = output
     let intent = intent
     Task { @OutputActor in output.setRate(intent.rate, at: .invalid) }

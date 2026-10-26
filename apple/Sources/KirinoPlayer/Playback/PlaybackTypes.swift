@@ -128,6 +128,18 @@ public struct PlaybackDiagnostic: Sendable, Equatable {
   public let code: Int32
   public let recoverable: Bool
   public let limitReached: Bool
+  public let origin: PlaybackDiagnosticOrigin
+  public let context: PlaybackFailureContext?
+  public init(
+    code: Int32, recoverable: Bool, limitReached: Bool,
+    origin: PlaybackDiagnosticOrigin = .unknown, context: PlaybackFailureContext? = nil
+  ) {
+    self.code = code
+    self.recoverable = recoverable
+    self.limitReached = limitReached
+    self.origin = origin
+    self.context = context
+  }
 }
 public enum PlaybackEvent: Sendable, Equatable {
   case state(PlaybackState)
@@ -268,7 +280,7 @@ enum WorkerEvent: Sendable {
   case capabilities(InputCapabilitySnapshot, generation: UInt64)
   case media(OwnedMedia, generation: UInt64)
   case diagnostic(PlaybackDiagnostic, generation: UInt64)
-  case failed(PlaybackFailure, generation: UInt64)
+  case failed(PlaybackFailure, generation: UInt64, diagnostic: PlaybackDiagnostic? = nil)
   case ended(generation: UInt64, audioRevision: UInt64? = nil, videoRevision: UInt64? = nil)
   var generation: UInt64 {
     switch self {
@@ -279,7 +291,7 @@ enum WorkerEvent: Sendable {
       .catalog(_, let generation),
       .capabilities(_, let generation), .media(_, let generation),
       .diagnostic(_, let generation),
-      .failed(_, let generation), .ended(let generation, _, _):
+      .failed(_, let generation, _), .ended(let generation, _, _):
       generation
     }
   }

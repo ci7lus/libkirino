@@ -47,7 +47,7 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
           }
           received.fulfill()
           return
-        case .failed(let failure, _):
+        case .failed(let failure, _, _):
           XCTFail("worker failed: \(failure)")
           received.fulfill()
           return
@@ -368,7 +368,7 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
     let consumer = Task {
       for await event in worker.events {
         worker.events.acknowledgeUnstaged(event)
-        if case .failed(let failure, _) = event {
+        if case .failed(let failure, _, _) = event {
           XCTAssertEqual(failure, .sourceChanged)
           failed.fulfill()
           return

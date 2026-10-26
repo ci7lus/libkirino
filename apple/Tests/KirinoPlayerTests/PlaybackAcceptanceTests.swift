@@ -267,7 +267,7 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
             tsPID: trackPIDs[media.trackID],
             width: dimensions.width, channels: channels))
       case .diagnostic(let diagnostic, _): result.diagnostics.append(diagnostic.code)
-      case .failed(let failure, _): result.failure = String(describing: failure)
+      case .failed(let failure, _, _): result.failure = String(describing: failure)
       case .ended: result.ended = true
       }
       worker.events.acknowledgeUnstaged(event)

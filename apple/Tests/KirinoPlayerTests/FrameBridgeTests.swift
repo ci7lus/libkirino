@@ -106,7 +106,7 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
       var frame: DecodedFrame? = try await Self.frame(
         hardware ? "avc-stereo" : "mpeg2-mono", kind: KIRINO_MEDIA_VIDEO, hardware: hardware)
       var pixel: Unmanaged<CVPixelBuffer>?
-      let result = kirino_apple_copy_pixel_buffer(frame!.pointer, &pixel)
+      let result = kirino_apple_copy_pixel_buffer(frame!.pointer, &pixel, nil)
       inputAssertEqual(result, KIRINO_OK)
       guard let pixel else {
         XCTFail("no pixel output")
@@ -138,7 +138,7 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
         }
       }
       var sample: Unmanaged<CMSampleBuffer>?
-      inputAssertEqual(kirino_apple_copy_audio_sample(frame!.pointer, &sample), KIRINO_OK)
+      inputAssertEqual(kirino_apple_copy_audio_sample(frame!.pointer, &sample, nil), KIRINO_OK)
       guard let sample else {
         XCTFail("no PCM output")
         continue
@@ -171,7 +171,7 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
       let view = kirino_frame_view(decoded.pointer)!.pointee
       inputAssertEqual(view.colour_range, KIRINO_RANGE_FULL)
       var pixel: Unmanaged<CVPixelBuffer>?
-      inputAssertEqual(kirino_apple_copy_pixel_buffer(decoded.pointer, &pixel), KIRINO_OK)
+      inputAssertEqual(kirino_apple_copy_pixel_buffer(decoded.pointer, &pixel, nil), KIRINO_OK)
       let owned = try XCTUnwrap(pixel?.takeRetainedValue())
       inputAssertEqual(
         CVPixelBufferGetPixelFormatType(owned), kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
@@ -227,7 +227,7 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
       inputAssertEqual(view.sar_num, 4)
       inputAssertEqual(view.sar_den, 3)
       var output: Unmanaged<CVPixelBuffer>?
-      inputAssertEqual(kirino_apple_copy_pixel_buffer(decoded.pointer, &output), KIRINO_OK)
+      inputAssertEqual(kirino_apple_copy_pixel_buffer(decoded.pointer, &output, nil), KIRINO_OK)
       let pixel = try XCTUnwrap(output?.takeRetainedValue())
       inputAssertEqual(
         CVBufferCopyAttachment(pixel, kCVImageBufferColorPrimariesKey, nil) as? String,

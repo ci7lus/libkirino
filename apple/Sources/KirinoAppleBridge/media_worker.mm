@@ -330,6 +330,7 @@ struct MeteredSource {
 };
 
 struct KirinoAppleWorker {
+  KirinoAppleFailureDetail failure{};
   // This context outlives demux and forwards its retain to the original source.
   MeteredSource input;
   std::optional<uint64_t> byte_target;
@@ -826,15 +827,32 @@ struct KirinoAppleWorker {
     CVBufferSetAttachment(pixel, CFSTR("org.libkirino.presentation"),
                           (__bridge CFDictionaryRef)timing_info, kCVAttachmentMode_ShouldPropagate);
     CMVideoFormatDescriptionRef description = nullptr;
-    if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixel, &description) !=
-        noErr)
+    auto platform =
+        CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixel, &description);
+    if (platform != noErr) {
+      failure = {KIRINO_APPLE_FAILURE_FRAME_CONVERSION,
+                 KIRINO_UNSUPPORTED,
+                 KIRINO_OK,
+                 KIRINO_APPLE_PLATFORM_OS_STATUS,
+                 platform,
+                 false,
+                 true};
       return KIRINO_UNSUPPORTED;
+    }
     CMSampleTimingInfo timing{duration, pts, kCMTimeInvalid};
     auto status = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, pixel, description,
                                                            &timing, &media->sample);
     CFRelease(description);
-    if (status != noErr)
+    if (status != noErr) {
+      failure = {KIRINO_APPLE_FAILURE_FRAME_CONVERSION,
+                 KIRINO_IO_ERROR,
+                 KIRINO_OK,
+                 KIRINO_APPLE_PLATFORM_OS_STATUS,
+                 status,
+                 false,
+                 true};
       return KIRINO_IO_ERROR;
+    }
     media->view = {KIRINO_MEDIA_VIDEO,
                    identity,
                    track,
@@ -906,7 +924,7 @@ struct KirinoAppleWorker {
         slot->minimum_time = kCMTimeInvalid;
       }
       auto media = std::make_unique<KirinoAppleMedia>();
-      auto status = kirino_apple_copy_audio_sample(frame, &media->sample);
+      auto status = kirino_apple_copy_audio_sample(frame, &media->sample, &failure);
       if (status != KIRINO_OK)
         return status;
       media->view = {view.kind,
@@ -929,7 +947,7 @@ struct KirinoAppleWorker {
       return KIRINO_AGAIN;
     if (!view.pts.valid || !view.duration.valid)
       return KIRINO_INVALID_DATA;
-    auto status = kirino_apple_copy_pixel_buffer(frame, &pending_pixel);
+    auto status = kirino_apple_copy_pixel_buffer(frame, &pending_pixel, &failure);
     if (status != KIRINO_OK)
       return status;
     if (CVPixelBufferGetDataSize(pending_pixel) > media_limit) {
@@ -1698,13 +1716,21 @@ struct KirinoAppleWorker {
 extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
                                                  const KirinoAppleWorkerConfig *requested,
                                                  KirinoAppleWorker **out) {
+  auto *detail = requested ? requested->failure_result : nullptr;
+  if (detail)
+    *detail = {KIRINO_APPLE_FAILURE_WORKER_OPEN};
+  auto finish = [&](KirinoStatus status) {
+    if (detail)
+      detail->primary_status = status;
+    return status;
+  };
   if (!out)
-    return KIRINO_INVALID_DATA;
+    return finish(KIRINO_INVALID_DATA);
   *out = nullptr;
   if (!source || !source->info || !source->read || !source->seek || !source->cancel ||
       !source->retain || !source->release)
-    return KIRINO_INVALID_DATA;
-  return kirino::api::boundary([&] {
+    return finish(KIRINO_INVALID_DATA);
+  return finish(kirino::api::boundary([&] {
     const auto started = std::chrono::steady_clock::now();
     const auto config = requested ? *requested : KirinoAppleWorkerConfig{};
     if (config.start_mode != KIRINO_APPLE_START_NORMAL &&
@@ -1868,7 +1894,7 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
     }
     *out = worker.release();
     return KIRINO_OK;
-  });
+  }));
 }
 
 extern "C" KirinoMediaCatalog *kirino_apple_worker_media_catalog(const KirinoAppleWorker *worker) {
@@ -1881,10 +1907,16 @@ extern "C" KirinoMediaCatalog *kirino_apple_worker_media_catalog(const KirinoApp
 extern "C" KirinoStatus kirino_apple_worker_step(KirinoAppleWorker *worker,
                                                  const KirinoAppleDemand *demand,
                                                  KirinoAppleStepView *out) {
+  if (out) {
+    *out = {};
+    out->failure.operation = KIRINO_APPLE_FAILURE_WORKER_STEP;
+    out->failure.primary_status = KIRINO_INVALID_DATA;
+  }
   if (!worker || !demand || !out)
     return KIRINO_INVALID_DATA;
-  return kirino::api::boundary([&] {
+  auto result = kirino::api::boundary([&] {
     const auto before_work = worker->work_revision;
+    worker->failure = {};
     auto status = worker->step(*demand);
     if (status == KIRINO_END && worker->byte_target &&
         worker->seek_start.kind == KIRINO_APPLE_SEEK_PENDING)
@@ -1894,8 +1926,12 @@ extern "C" KirinoStatus kirino_apple_worker_step(KirinoAppleWorker *worker,
     auto metadata = worker->refresh_common();
     worker->view(*out);
     out->did_work = worker->work_revision != before_work;
-    return metadata == KIRINO_OK ? status : metadata;
+    out->failure = worker->failure;
+    return kirino_apple_record_step_failure(status, metadata, &out->failure);
   });
+  if (!out->failure.metadata_valid)
+    out->failure.primary_status = result;
+  return result;
 }
 
 extern "C" KirinoStatus kirino_apple_worker_receive(KirinoAppleWorker *worker, KirinoMediaKind kind,

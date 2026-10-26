@@ -237,12 +237,20 @@ void test_bootstrap_before_epoch_boundary_is_not_admitted() {
   s.pes(600000, mpeg2());
   append(d, s, at);
   auto newest = d->index->points().back().position;
-  CHECK(newest.pts90k < 600000);
+  KirinoDVRReaderResult unavailable{};
+  CHECK_EQ(kirino_dvr_reader_create(d, &newest, &unavailable), KIRINO_OK);
+  CHECK_EQ(unavailable.reason, KIRINO_DVR_INSUFFICIENT_BOOTSTRAP);
+  CHECK_EQ(unavailable.reader, nullptr);
   s.headers();
   s.pcr(690000);
   s.pes(690000, mpeg2());
   append(d, s, at);
   CHECK_EQ(d->index->points().back().position.pts90k, 690000);
+  KirinoDVRReaderResult resumed{};
+  CHECK_EQ(kirino_dvr_reader_create(d, &d->index->points().back().position, &resumed), KIRINO_OK);
+  CHECK_EQ(resumed.reason, KIRINO_DVR_AVAILABLE);
+  CHECK(resumed.reader);
+  kirino_dvr_reader_release(resumed.reader);
   kirino_dvr_release(d);
 }
 

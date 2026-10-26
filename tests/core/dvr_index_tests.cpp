@@ -5,14 +5,15 @@
 #include <iostream>
 using namespace dvr_test;
 
-KirinoDVR *make_dvr(size_t packets = 128, size_t future_packets = 0) {
+KirinoDVR *make_dvr(size_t packets = 128, size_t future_packets = 0,
+                    uint64_t bootstrap_bytes = 65536) {
   KirinoDVRLimits l{};
   l.max_total_bytes = 4 * 1024 * 1024;
   l.max_past_bytes = packets * 188;
   l.max_future_bytes = future_packets * 188;
   l.max_index_bytes = 1024 * 1024;
   l.max_index_entries = 128;
-  l.max_bootstrap_bytes = 65536;
+  l.max_bootstrap_bytes = bootstrap_bytes;
   l.max_snapshot_bytes = 65536;
   l.max_readers = 4;
   l.max_reader_bytes = 65536;
@@ -57,8 +58,8 @@ void test_repeated_complete_tables_replace_evicted_bootstrap_occurrence() {
   auto view = kirino_dvr_snapshot_view(current.get());
   CHECK_GT(view->retained_begin, 0u);
   CHECK_GT(view->range_count, 0u);
-  CHECK_LE(d->index->points().back().bootstrap_begin, d->index->points().back().pes_offset);
-  CHECK(d->index->points().back().bootstrap_begin >= view->retained_begin);
+  CHECK_LE(d->index->points().back().bootstrap->begin, d->index->points().back().pes_offset);
+  CHECK(d->index->points().back().bootstrap->begin >= view->retained_begin);
   CHECK_GT(kirino_dvr_snapshot_view(first.get())->range_count, 0u);
   kirino_dvr_release(d);
 }
@@ -126,9 +127,9 @@ void test_mpeg2_h264_aac_bootstrap_uses_original_packets() {
     size_t used = 0;
     feed(d, s, used);
     CHECK_EQ(d->index->points().size(), 1u);
-    CHECK(d->index->points().front().random_access);
+    CHECK(d->index->points().front().random_access());
     CHECK_EQ(d->index->points().front().pes_offset, at);
-    CHECK_EQ(d->index->points().front().bootstrap_begin, 0u);
+    CHECK_EQ(d->index->points().front().bootstrap->begin, 0u);
     Bytes retained(s.bytes.size());
     CHECK_EQ(d->store->copy(0, retained), retained.size());
     CHECK_EQ(retained, s.bytes);
@@ -150,7 +151,7 @@ void test_non_rap_complete_pes_extends_playable_range() {
   CHECK_EQ(v->range_count, 1u);
   CHECK_GT(v->ranges[0].end.pts90k, 180000);
   CHECK_EQ(d->index->points().size(), 2u);
-  CHECK(!d->index->points().back().random_access);
+  CHECK(!d->index->points().back().random_access());
   kirino_dvr_release(d);
 }
 
@@ -186,7 +187,7 @@ void test_pce_original_packet_is_part_of_later_audio_bootstrap() {
   size_t used = 0;
   feed(d, s, used);
   CHECK_EQ(d->index->points().size(), 2u);
-  CHECK_LE(d->index->points().back().bootstrap_begin, pce_at);
+  CHECK_LE(d->index->points().back().bootstrap->begin, pce_at);
   kirino_dvr_release(d);
 }
 
@@ -301,7 +302,7 @@ void test_split_pmt_occurrence_includes_all_original_packets() {
   size_t used = 0;
   feed(d, s, used);
   CHECK_EQ(d->index->points().size(), 1u);
-  CHECK_EQ(d->index->points().front().bootstrap_begin, 0u);
+  CHECK_EQ(d->index->points().front().bootstrap->begin, 0u);
   CHECK_EQ(d->index->points().front().pes_offset, 4u * 188);
   kirino_dvr_release(d);
 }
@@ -442,8 +443,8 @@ void test_video_rap_retains_original_audio_pce() {
   feed(d, s, used);
   const auto &point = d->index->points().back();
   CHECK(point.video);
-  CHECK_LE(point.bootstrap_begin, pce);
-  CHECK_EQ(point.bootstrap_begin, 0u);
+  CHECK_LE(point.bootstrap->begin, pce);
+  CHECK_EQ(point.bootstrap->begin, 0u);
   kirino_dvr_release(d);
 }
 
@@ -471,7 +472,7 @@ void test_pat_transport_identity_never_reuses_service_or_bootstrap() {
   CHECK_EQ(
       d->index->boundary_end(before.position.service, before.position.timeline_epoch, UINT64_MAX),
       boundary);
-  CHECK(after.bootstrap_begin >= boundary);
+  CHECK(after.bootstrap->begin >= boundary);
   CHECK_EQ(d->index->ranges().size(), 2u);
   KirinoDVRPlaybackSelection selection{before.position, true, false, 0x101, 0};
   KirinoDVREdgeResult edge{};
@@ -494,13 +495,18 @@ void test_trim_matches_bootstrap_filter_after_append_and_empty() {
     feed(d, s, used);
     auto expected = d->index->points();
     CHECK(!expected.empty());
-    for (uint64_t begin = batch ? expected.front().bootstrap_begin : 0; begin <= used;
+    for (uint64_t begin = batch ? expected.front().bootstrap->begin : 0; begin <= used;
          begin += 188) {
-      std::erase_if(expected, [&](const auto &p) { return p.bootstrap_begin < begin; });
+      std::erase_if(expected, [&](const auto &p) { return p.pes_offset < begin; });
+      for (auto &p : expected)
+        if (p.bootstrap && p.bootstrap->begin < begin)
+          p.bootstrap.reset();
       d->index->trim(begin);
       CHECK_EQ(d->index->points().size(), expected.size());
-      for (size_t i = 0; i < expected.size(); ++i)
+      for (size_t i = 0; i < expected.size(); ++i) {
         CHECK_EQ(d->index->points()[i].pes_offset, expected[i].pes_offset);
+        CHECK_EQ(d->index->points()[i].bootstrap.has_value(), expected[i].bootstrap.has_value());
+      }
     }
     CHECK(d->index->points().empty());
   }
@@ -552,6 +558,134 @@ void test_active_window_observations_report_latest_completed_pes() {
   kirino_dvr_release(d);
 }
 
+void check_aac_fragments(const Bytes &frame, size_t first, size_t chunk) {
+  auto d = make_dvr(4096);
+  Stream s;
+  Bytes elementary;
+  for (unsigned n = 0; n < 24; ++n)
+    elementary.insert(elementary.end(), frame.begin(), frame.end());
+  size_t cursor = 0, part = 0;
+  while (cursor < elementary.size()) {
+    auto count = std::min(elementary.size() - cursor, part ? chunk : first);
+    s.headers(0, 0x0f);
+    s.pcr(90000 + part * 1920);
+    s.pes(90000 + part * 1920,
+          Bytes(elementary.begin() + cursor, elementary.begin() + cursor + count));
+    cursor += count;
+    ++part;
+  }
+  size_t used = 0;
+  feed(d, s, used);
+  CHECK(!d->index->points().empty());
+  CHECK(d->index->points().back().random_access());
+  CHECK_GT(d->index->points().back().bootstrap->begin, s.bytes.size() / 2);
+  CHECK_LE(d->index->resident_bytes(), d->limits.max_index_bytes);
+  kirino_dvr_release(d);
+}
+
+void test_aac_adts_frame_spans_pes_boundaries() {
+  check_aac_fragments(stereo_adts(), 400, 400);
+  check_aac_fragments(stereo_adts(1024, true), 400, 400);
+}
+
+void test_aac_adts_header_spans_pes_boundaries() {
+  for (size_t split = 1; split < 9; ++split)
+    check_aac_fragments(stereo_adts(1024, true), split, 400);
+}
+
+void test_aac_pce_spans_pes_boundaries() { check_aac_fragments(pce_adts(), 3, 5); }
+
+void test_aac_partial_frame_is_discarded_on_gap() {
+  kirino::dvr::AACFrameProbe probe;
+  auto frame = stereo_adts();
+  probe.append(std::span(frame).first(512), {188, 0, 1});
+  probe.append(std::span(frame).subspan(512), {376, 188, 2});
+  CHECK(!probe.proof().random_access);
+  probe.append(frame, {564, 376, 2});
+  CHECK(!probe.proof().random_access);
+  probe.append(frame, {752, 564, 2});
+  CHECK(probe.proof().random_access);
+  CHECK_EQ(probe.proof().bootstrap_offset, 564u);
+  probe.append(Bytes(32, 0x55), {940, 752, 2});
+  CHECK(!probe.proof().random_access);
+  probe.append(frame, {1128, 940, 2});
+  CHECK(!probe.proof().random_access);
+  probe.append(frame, {1316, 1128, 2});
+  CHECK(probe.proof().random_access);
+}
+
+void test_aac_false_sync_and_partial_eof_do_not_create_proof() {
+  kirino::dvr::AACFrameProbe probe;
+  auto frame = stereo_adts();
+  auto invalid = frame;
+  invalid[2] |= 0x3c;
+  probe.append(invalid, {188, 0, 1});
+  CHECK(!probe.proof().random_access);
+  probe.append(frame, {376, 188, 1});
+  CHECK(!probe.proof().random_access);
+  probe.append(std::span(frame).first(100), {564, 376, 1});
+  CHECK(!probe.proof().random_access);
+  probe.append(std::span(frame).subspan(100), {752, 564, 1});
+  CHECK(probe.proof().random_access);
+  CHECK_EQ(probe.proof().bootstrap_offset, 376u);
+}
+
+void test_aac_framing_obeys_fixed_budget() {
+  auto d = make_dvr(4096);
+  Stream s;
+  auto frame = stereo_adts();
+  size_t cursor = 0, used = 0;
+  uint64_t received = 0;
+  for (unsigned n = 0; n < 19000; ++n) {
+    Bytes fragment;
+    fragment.reserve(400);
+    for (unsigned k = 0; k < 400; ++k) {
+      fragment.push_back(frame[cursor]);
+      cursor = (cursor + 1) % frame.size();
+    }
+    s.headers(0, 0x0f);
+    s.pcr(90000 + n * 1920);
+    s.pes(90000 + n * 1920, fragment);
+    if (n % 64 == 63 || n == 18999) {
+      CHECK_EQ(kirino_dvr_feed(d, s.bytes.data(), s.bytes.size(), received), KIRINO_OK);
+      received += s.bytes.size();
+      s.bytes.clear();
+    }
+  }
+  CHECK_GT(received, 20u * 1024 * 1024);
+  CHECK(!d->index->points().empty());
+  CHECK_GT(d->index->points().back().bootstrap->begin, received - 65536);
+  CHECK_LE(d->index->resident_bytes(), d->limits.max_index_bytes);
+  CHECK_LE(d->index->points().size(), d->limits.max_index_entries);
+  kirino_dvr_release(d);
+}
+
+void test_periodic_pce_and_video_rap_do_not_drop_completed_pes_receipts() {
+  auto d = make_dvr(4096, 0, 6 * 188);
+  Stream s;
+  size_t used = 0;
+  std::vector<uint64_t> offsets;
+  auto pmt = si_test::section(2, 100, 0, 0, 0,
+                              {0xe1, 1, 0xf0, 0, 2, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0});
+  for (unsigned n = 0; n < 8; ++n) {
+    auto pts = 90000 + n * 9000;
+    s.add(0, si_test::pat());
+    s.add(0x100, pmt);
+    s.pcr(pts);
+    offsets.push_back(s.pes(pts, pce_adts(), 0x102));
+    offsets.push_back(s.pes(pts, mpeg2()));
+    for (unsigned k = 0; k < 8; ++k)
+      s.add(0x1fff, {});
+    offsets.push_back(s.pes(pts + 3000, Bytes{0, 0, 1, 0, 0, 0x17, 0xff, 0xf8}));
+    offsets.push_back(s.pes(pts + 4000, Bytes{0xff, 0xf1, 0x4c, 0, 0x01, 0x1f, 0xfc, 0xe0}, 0x102));
+  }
+  feed(d, s, used);
+  CHECK_EQ(d->index->points().size(), 32u);
+  for (size_t n = 0; n < offsets.size(); ++n)
+    CHECK_EQ(d->index->points()[n].pes_offset, offsets[n]);
+  kirino_dvr_release(d);
+}
+
 int main() {
   try {
     test_repeated_complete_tables_replace_evicted_bootstrap_occurrence();
@@ -576,7 +710,14 @@ int main() {
     test_video_rap_retains_original_audio_pce();
     test_trim_matches_bootstrap_filter_after_append_and_empty();
     test_active_window_observations_report_latest_completed_pes();
-    std::cout << "dvr_index: 22 passed\n";
+    test_aac_adts_frame_spans_pes_boundaries();
+    test_aac_adts_header_spans_pes_boundaries();
+    test_aac_pce_spans_pes_boundaries();
+    test_aac_partial_frame_is_discarded_on_gap();
+    test_aac_false_sync_and_partial_eof_do_not_create_proof();
+    test_aac_framing_obeys_fixed_budget();
+    test_periodic_pce_and_video_rap_do_not_drop_completed_pes_receipts();
+    std::cout << "dvr_index: 29 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

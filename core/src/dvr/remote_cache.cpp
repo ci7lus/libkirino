@@ -244,9 +244,9 @@ KirinoStatus kirino_remote_cache_reader_create(KirinoRemoteCache *c, KirinoTime 
     auto rap = c->index->access_point(*target, 0, c->normalized);
     if (!rap)
       return KIRINO_OK;
-    auto first = c->index->raw_packet(rap->bootstrap_begin),
+    auto first = c->index->raw_packet(rap->bootstrap->begin),
          last = c->index->raw_packet(rap->end_offset - 188);
-    auto pcr = c->index->raw_packet(rap->pcr_offset);
+    auto pcr = c->index->raw_packet(rap->bootstrap->pcr_offset);
     if (!first || !last || !pcr)
       return KIRINO_OK;
     auto begin = first->first - (first->second == 192 ? 4 : 0);
@@ -274,8 +274,8 @@ KirinoStatus kirino_remote_cache_reader_create(KirinoRemoteCache *c, KirinoTime 
                   begin,
                   end,
                   pcr->first,
-                  rap->raw_pcr,
-                  rap->expanded_pcr,
+                  rap->bootstrap->raw_pcr,
+                  rap->bootstrap->expanded_pcr,
                   int64_t(ticks),
                   rap->ts_service_id};
     out->reason = KIRINO_DVR_AVAILABLE;

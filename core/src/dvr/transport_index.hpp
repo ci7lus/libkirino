@@ -22,15 +22,30 @@ struct ProgramTableReceipt {
   uint64_t begin() const;
 };
 
+struct BootstrapProof {
+  uint64_t begin, pcr_offset, raw_pcr;
+  int64_t expanded_pcr;
+  bool random_access;
+};
+
 struct AccessPoint {
   KirinoDVRPosition position;
   uint16_t ts_service_id, pid;
-  uint64_t pes_offset, end_offset, bootstrap_begin;
-  uint64_t raw_pts, pcr_offset, raw_pcr;
-  int64_t expanded_pcr;
-  bool random_access, video, requires_video;
+  uint64_t pes_offset, end_offset, raw_pts;
+  std::optional<BootstrapProof> bootstrap;
+  bool video, requires_video;
 
-  bool playback_accessible() const { return random_access && (!requires_video || video); }
+  bool retained(uint64_t begin, uint64_t end) const {
+    return pes_offset >= begin && end_offset <= end;
+  }
+
+  bool has_bootstrap(uint64_t begin, uint64_t end) const {
+    return bootstrap && bootstrap->begin >= begin && retained(begin, end);
+  }
+
+  bool random_access() const { return bootstrap && bootstrap->random_access; }
+
+  bool playback_accessible() const { return random_access() && (!requires_video || video); }
 
   std::shared_ptr<Lease> lease;
 };
@@ -89,7 +104,7 @@ class TransportIndex {
   std::deque<Boundary> boundaries_;
   uint64_t current_offset_ = 0;
   bool protected_window_ = false;
-  uint64_t minimum_bootstrap_ = UINT64_MAX;
+  uint64_t minimum_retained_ = UINT64_MAX;
   void table(const analysis::TableKey &, const analysis::Table &, uint8_t, uint64_t, uint64_t);
   void boundary(Program &);
   void complete(Program &, uint16_t pid, Track &, uint64_t end);

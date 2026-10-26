@@ -125,7 +125,7 @@ KirinoStatus record_create(KirinoDVR *d, const KirinoDVRRecordingStart *start, c
     rap = d->index->access_point(pos, d->read_begin(), d->read_end());
     if (!rap || d->read_end() != d->received_end)
       return KIRINO_UNSUPPORTED;
-    begin = rap->bootstrap_begin;
+    begin = rap->bootstrap->begin;
     request = {pos, pos};
   }
   return api::boundary([&] {

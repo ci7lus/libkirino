@@ -37,8 +37,8 @@ KirinoStatus export_create(KirinoDVR *d, const KirinoDVRRange *range, const char
   int64_t first = INT64_MAX, last = INT64_MIN;
   for (const auto &p : d->index->points())
     if (p.position.service.value == begin.service.value &&
-        p.position.timeline_epoch == begin.timeline_epoch && p.bootstrap_begin >= d->read_begin() &&
-        p.end_offset <= d->read_end()) {
+        p.position.timeline_epoch == begin.timeline_epoch &&
+        p.has_bootstrap(d->read_begin(), d->read_end())) {
       if (p.playback_accessible())
         first = std::min(first, p.position.pts90k);
       if (p.position.pts90k < INT64_MAX)
@@ -50,14 +50,14 @@ KirinoStatus export_create(KirinoDVR *d, const KirinoDVRRange *range, const char
   for (const auto &p : d->index->points())
     if (p.position.service.value == end.service.value &&
         p.position.timeline_epoch == end.timeline_epoch && p.position.pts90k < end.pts90k &&
-        p.end_offset <= d->read_end())
+        p.has_bootstrap(d->read_begin(), d->read_end()))
       end_offset = std::max(end_offset, p.end_offset);
   if (d->index->boundary_end(begin.service, begin.timeline_epoch, end_offset) < end_offset)
     return KIRINO_UNSUPPORTED;
   if (d->jobs.size() >= d->limits.max_jobs)
     return KIRINO_LIMIT;
-  return admit_write_locked(d, range, path, options, ops, rap->bootstrap_begin, end_offset, rap, {},
-                            out);
+  return admit_write_locked(d, range, path, options, ops, rap->bootstrap->begin, end_offset, rap,
+                            {}, out);
 }
 
 KirinoStatus admit_write_locked(KirinoDVR *d, const KirinoDVRRange *range, const char *path,

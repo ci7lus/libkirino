@@ -96,6 +96,22 @@ inline Bytes mpeg2(bool closed = true) {
 } // namespace dvr_test
 
 namespace dvr_test {
+inline Bytes stereo_adts(size_t size = 1024, bool crc = false) {
+  Bytes frame(size, 0x55);
+  frame[0] = 0xff;
+  frame[1] = crc ? 0xf0 : 0xf1;
+  frame[2] = 0x4c;
+  frame[3] = uint8_t(0x80 | ((size >> 11) & 3));
+  frame[4] = uint8_t(size >> 3);
+  frame[5] = uint8_t(((size & 7) << 5) | 0x1f);
+  frame[6] = 0xfc;
+  if (crc) {
+    frame[7] = 0;
+    frame[8] = 0;
+  }
+  return frame;
+}
+
 inline Bytes pce_adts() {
   Bytes bits;
   auto put = [&](unsigned value, unsigned count) {

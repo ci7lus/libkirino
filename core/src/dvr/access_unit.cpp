@@ -80,26 +80,97 @@ bool valid_pce(std::span<const uint8_t> frame) {
 }
 } // namespace
 
+std::optional<AACFrameProbe::Header> AACFrameProbe::parse(std::span<const uint8_t> bytes) {
+  if (bytes.size() < 7 || bytes[0] != 0xff || (bytes[1] & 0xf6) != 0xf0 ||
+      ((bytes[2] >> 2) & 15) >= 13 || (bytes[6] & 3))
+    return {};
+  auto size = size_t((bytes[3] & 3) << 11 | bytes[4] << 3 | bytes[5] >> 5);
+  auto header = size_t(bytes[1] & 1 ? 7 : 9);
+  if (size <= header || size > 8191)
+    return {};
+  return Header{size, header, uint16_t((bytes[1] & 8) << 8 | bytes[2] << 3 | bytes[3] >> 6),
+                uint8_t((bytes[2] & 1) << 2 | bytes[3] >> 6)};
+}
+
+void AACFrameProbe::accept(const Candidate &frame) {
+  if (format_ && *format_ != frame.header.format)
+    pce_.reset();
+  format_ = frame.header.format;
+  if (frame.pce)
+    pce_ = frame.context;
+  proof_ = frame.header.channels ? AccessProof{true, frame.context}
+           : pce_                ? AccessProof{true, std::min(frame.context, *pce_)}
+                                 : AccessProof{};
+}
+
+void AACFrameProbe::append(std::span<const uint8_t> bytes, AACFragmentContext context) {
+  if (epoch_ && *epoch_ != context.timeline_epoch)
+    *this = AACFrameProbe{};
+  epoch_ = context.timeline_epoch;
+  for (auto byte : bytes) {
+    if (!stored_ && byte != 0xff) {
+      synchronized_ = false;
+      candidate_.reset();
+      proof_ = {};
+      pce_.reset();
+      format_.reset();
+      continue;
+    }
+    if (stored_ < origins_.size())
+      origins_[stored_] = context;
+    frame_[stored_++] = byte;
+    if (!header_ && stored_ >= 7) {
+      header_ = parse({frame_.data(), stored_});
+      if (!header_) {
+        synchronized_ = false;
+        candidate_.reset();
+        proof_ = {};
+        pce_.reset();
+        format_.reset();
+        std::move(frame_.begin() + 1, frame_.begin() + stored_, frame_.begin());
+        std::move(origins_.begin() + 1, origins_.begin() + stored_, origins_.begin());
+        --stored_;
+        continue;
+      }
+    }
+    if (!header_ || stored_ < header_->size)
+      continue;
+    Candidate current{*header_, std::min(origins_[0].pes_offset, origins_[0].transport_bootstrap),
+                      !header_->channels && valid_pce({frame_.data() + header_->header,
+                                                       header_->size - header_->header})};
+    if (synchronized_ && format_ && *format_ == current.header.format)
+      accept(current);
+    else if (candidate_ && candidate_->header.format == current.header.format) {
+      accept(*candidate_);
+      accept(current);
+      synchronized_ = true;
+    } else {
+      if (format_ && *format_ != current.header.format) {
+        pce_.reset();
+        proof_ = {};
+        format_.reset();
+      }
+      synchronized_ = false;
+      candidate_ = current;
+    }
+    stored_ = 0;
+    header_.reset();
+  }
+}
+
+AccessProof AACFrameProbe::inspectPES(std::span<const uint8_t> bytes, uint64_t context) {
+  auto header = parse(bytes);
+  if (header && header->size == bytes.size())
+    accept({*header, context, !header->channels && valid_pce(bytes.subspan(header->header))});
+  return proof_;
+}
+
 AccessProof CodecProbe::inspect(uint8_t type, std::span<const uint8_t> bytes, uint64_t offset,
                                 uint64_t transport_bootstrap) {
   AccessProof proof;
   const auto context = std::min(offset, transport_bootstrap);
   if (type == 0x0f) {
-    if (bytes.size() < 7 || bytes[0] != 0xff || (bytes[1] & 0xf6) != 0xf0 ||
-        ((bytes[2] >> 2) & 15) >= 13 || (bytes[6] & 3))
-      return proof;
-    auto size = size_t((bytes[3] & 3) << 11 | bytes[4] << 3 | bytes[5] >> 5);
-    size_t header = bytes[1] & 1 ? 7 : 9;
-    if (size <= header || size > bytes.size())
-      return proof;
-    auto channels = (bytes[2] & 1) << 2 | bytes[3] >> 6;
-    if (!channels) {
-      if (valid_pce(bytes.subspan(header, size - header)))
-        pce_ = context;
-      if (!pce_)
-        return proof;
-    }
-    return {true, channels ? context : *pce_};
+    return aac_.inspectPES(bytes, context);
   }
   for (size_t i = 0; i + 4 < bytes.size();) {
     if (bytes[i] || bytes[i + 1] || bytes[i + 2] != 1) {

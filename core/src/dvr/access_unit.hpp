@@ -25,6 +25,42 @@ struct AccessProof {
   uint64_t bootstrap_offset = 0;
 };
 
+struct AACFragmentContext {
+  uint64_t pes_offset, transport_bootstrap, timeline_epoch;
+};
+
+class AACFrameProbe {
+  struct Header {
+    size_t size, header;
+    uint16_t format;
+    uint8_t channels;
+  };
+
+  struct Candidate {
+    Header header;
+    uint64_t context;
+    bool pce;
+  };
+
+  std::array<uint8_t, 8191> frame_{};
+  std::array<AACFragmentContext, 9> origins_{};
+  size_t stored_ = 0;
+  std::optional<Header> header_;
+  std::optional<Candidate> candidate_;
+  std::optional<uint64_t> pce_, epoch_;
+  std::optional<uint16_t> format_;
+  bool synchronized_ = false;
+  AccessProof proof_;
+  static std::optional<Header> parse(std::span<const uint8_t>);
+  void accept(const Candidate &);
+
+public:
+  void append(std::span<const uint8_t>, AACFragmentContext);
+  AccessProof inspectPES(std::span<const uint8_t>, uint64_t context);
+
+  AccessProof proof() const { return proof_; }
+};
+
 class CodecProbe {
   struct Parameter {
     bool present = false;
@@ -34,9 +70,16 @@ class CodecProbe {
 
   std::array<Parameter, 32> sps_{};
   std::array<Parameter, 256> pps_{};
-  std::optional<uint64_t> sequence_, pce_;
+  std::optional<uint64_t> sequence_;
+  AACFrameProbe aac_;
 
 public:
+  void appendAAC(std::span<const uint8_t> bytes, AACFragmentContext context) {
+    aac_.append(bytes, context);
+  }
+
+  AccessProof aacProof() const { return aac_.proof(); }
+
   AccessProof inspect(uint8_t stream_type, std::span<const uint8_t> payload, uint64_t pes_offset,
                       uint64_t transport_bootstrap);
 

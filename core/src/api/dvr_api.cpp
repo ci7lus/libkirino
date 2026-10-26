@@ -221,8 +221,7 @@ KirinoStatus kirino_dvr_resolve_source_position(KirinoDVR *d, const KirinoDVRSou
     return KIRINO_OK;
   for (const auto &p : d->index->points())
     if (p.pes_offset == *offset && p.raw_pts == proof->raw_pts90k &&
-        p.ts_service_id == proof->ts_service_id && p.bootstrap_begin >= d->read_begin() &&
-        p.end_offset <= d->read_end()) {
+        p.ts_service_id == proof->ts_service_id && p.retained(d->read_begin(), d->read_end())) {
       out->reason = KIRINO_DVR_AVAILABLE;
       out->position = p.position;
       break;

@@ -130,6 +130,115 @@ void test_reader_interrupt_at_tail_is_independent_of_cancel() {
   kirino_dvr_reader_release(result.reader);
 }
 
+void test_exact_presented_pes_resolves_when_its_rap_bootstrap_is_within_limit() {
+  auto limits = write_limits();
+  limits.max_bootstrap_bytes = 4 * 188;
+  KirinoDVR *d = nullptr;
+  CHECK_EQ(kirino_dvr_create(nullptr, &limits, &d), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_bind_source(d, {901}, 3, 4), KIRINO_OK);
+  Stream s;
+  s.headers();
+  s.pcr(90000);
+  auto rap = s.pes(90000, mpeg2());
+  for (unsigned n = 0; n < 8; ++n)
+    s.add(0x1fff, {});
+  auto target = s.pes(180000, Bytes{0, 0, 1, 0, 0, 0x17, 0xff, 0xf8});
+  CHECK_EQ(kirino_dvr_feed(d, s.bytes.data(), s.bytes.size(), 0), KIRINO_OK);
+  KirinoDVRSourcePosition proof{3, 4, {{901}, 1}, 100, target, 180000};
+  KirinoDVRPositionResult position{};
+  CHECK_EQ(kirino_dvr_resolve_source_position(d, &proof, &position), KIRINO_OK);
+  CHECK_EQ(position.reason, KIRINO_DVR_AVAILABLE);
+  CHECK_EQ(position.position.pes_offset, target);
+  KirinoDVRWindowResult window{};
+  CHECK_EQ(kirino_dvr_enter(d, &position.position, &window), KIRINO_OK);
+  CHECK_EQ(window.reason, KIRINO_DVR_AVAILABLE);
+  CHECK_EQ(window.anchor.pes_offset, target);
+  CHECK_EQ(window.limit_offset, (target + 188) + limits.max_future_bytes);
+  KirinoDVRReaderResult reader{};
+  CHECK_EQ(kirino_dvr_reader_create(d, &position.position, &reader), KIRINO_OK);
+  CHECK_EQ(reader.reason, KIRINO_DVR_AVAILABLE);
+  CHECK_EQ(reader.clock.bootstrap_end, rap + 188);
+  kirino_dvr_reader_release(reader.reader);
+  kirino_dvr_release(d);
+}
+
+void test_missing_bootstrap_resolves_receipt_but_rejects_playback() {
+  auto limits = write_limits();
+  KirinoDVR *d = nullptr;
+  CHECK_EQ(kirino_dvr_create(nullptr, &limits, &d), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_bind_source(d, {901}, 3, 4), KIRINO_OK);
+  Stream s;
+  s.headers();
+  s.pcr(90000);
+  auto target = s.pes(90000, Bytes{0, 0, 1, 0, 0, 0x17, 0xff, 0xf8});
+  CHECK_EQ(kirino_dvr_feed(d, s.bytes.data(), s.bytes.size(), 0), KIRINO_OK);
+  KirinoDVRSourcePosition proof{3, 4, {{901}, 1}, 100, target, 90000};
+  KirinoDVRPositionResult position{};
+  CHECK_EQ(kirino_dvr_resolve_source_position(d, &proof, &position), KIRINO_OK);
+  CHECK_EQ(position.reason, KIRINO_DVR_AVAILABLE);
+  KirinoDVRWindowResult window{};
+  CHECK_EQ(kirino_dvr_enter(d, &position.position, &window), KIRINO_OK);
+  CHECK_EQ(window.reason, KIRINO_DVR_INSUFFICIENT_BOOTSTRAP);
+  KirinoDVRReaderResult reader{};
+  CHECK_EQ(kirino_dvr_reader_create(d, &position.position, &reader), KIRINO_OK);
+  CHECK_EQ(reader.reason, KIRINO_DVR_INSUFFICIENT_BOOTSTRAP);
+  CHECK_EQ(reader.reader, nullptr);
+  CHECK(d->index->ranges().empty());
+  CHECK_EQ(d->index->playable_end(0, s.bytes.size()), 0u);
+  Directory dir;
+  KirinoDVRRange range{position.position, position.position};
+  ++range.end.pts90k;
+  KirinoTSWriteJob *job = nullptr;
+  CHECK_EQ(kirino_dvr_export_create(d, &range, dir.file().c_str(), nullptr, &job),
+           KIRINO_UNSUPPORTED);
+  CHECK_EQ(job, nullptr);
+  CHECK(!std::filesystem::exists(dir.file()));
+  KirinoDVRPlaybackSelection selection{position.position, true, false, 0x101, 0};
+  KirinoDVREdgeResult edge{};
+  CHECK_EQ(kirino_dvr_live_edge(d, &selection, &edge), KIRINO_OK);
+  CHECK_EQ(edge.reason, KIRINO_DVR_POSITION_UNAVAILABLE);
+  d->index->trim(target + 188);
+  CHECK(d->index->points().empty());
+  CHECK_EQ(kirino_dvr_resolve_source_position(d, &proof, &position), KIRINO_OK);
+  CHECK_EQ(position.reason, KIRINO_DVR_POSITION_UNAVAILABLE);
+  kirino_dvr_release(d);
+}
+
+void test_bootstrap_eviction_does_not_erase_retained_pes_receipt() {
+  Archive a;
+  auto point = a.handle->index->points().back();
+  a.handle->index->trim(point.pes_offset);
+  CHECK(a.handle->index->find(point.position));
+  CHECK(!a.handle->index->access_point(point.position, point.pes_offset, a.handle->read_end()));
+}
+
+void test_receipt_only_entries_obey_index_quota() {
+  for (bool protect : {false, true}) {
+    auto limits = write_limits();
+    limits.max_index_entries = 8;
+    KirinoDVR *d = nullptr;
+    CHECK_EQ(kirino_dvr_create(nullptr, &limits, &d), KIRINO_OK);
+    d->index->protect_window(protect);
+    Stream s;
+    s.headers();
+    s.pcr(90000);
+    for (unsigned n = 0; n < 12; ++n)
+      s.pes(90000 + n * 9000, Bytes{0, 0, 1, 0, 0, 0x17, 0xff, 0xf8});
+    auto status = kirino_dvr_feed(d, s.bytes.data(), s.bytes.size(), 0);
+    CHECK_EQ(status, KIRINO_OK);
+    CHECK_EQ(d->index->points().size(), 8u);
+    KirinoDVRWindowResult window{};
+    CHECK_EQ(kirino_dvr_window(d, &window), KIRINO_OK);
+    if (protect) {
+      CHECK_EQ(window.state, KIRINO_DVR_SEALED);
+      CHECK_EQ(window.reason, KIRINO_DVR_LIMIT);
+    } else
+      CHECK_EQ(window.state, KIRINO_DVR_ROLLING);
+    CHECK_LE(d->index->resident_bytes(), limits.max_index_bytes);
+    kirino_dvr_release(d);
+  }
+}
+
 int main() {
   try {
     test_presented_source_position_requires_exact_scope_and_pes();
@@ -137,7 +246,11 @@ int main() {
     test_clear_keeps_recording_cutoff_and_raw_reception();
     test_failed_clear_does_not_break_export_or_generation();
     test_reader_interrupt_at_tail_is_independent_of_cancel();
-    std::cout << "dvr_scope: 5 passed\n";
+    test_exact_presented_pes_resolves_when_its_rap_bootstrap_is_within_limit();
+    test_missing_bootstrap_resolves_receipt_but_rejects_playback();
+    test_bootstrap_eviction_does_not_erase_retained_pes_receipt();
+    test_receipt_only_entries_obey_index_quota();
+    std::cout << "dvr_scope: 9 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

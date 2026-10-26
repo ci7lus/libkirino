@@ -2,6 +2,7 @@
 #include "decoder_entry_probe.h"
 #include "demux/adts_inspection.hpp"
 #include "demux/demux_internal.hpp"
+#include "si/si_internal.hpp"
 #include "si_fixture.hpp"
 #include "ts_fixture.hpp"
 #include <cmath>
@@ -289,6 +290,254 @@ static KirinoRecordingTimeInfo probe_bytes(fixture::Bytes data, KirinoStatus exp
   CHECK_LE(result.read_bytes, uint64_t(KIRINO_RECORDING_PROBE_BYTES));
   CHECK_LE(result.read_count, uint64_t(KIRINO_RECORDING_PROBE_READS));
   return result;
+}
+
+struct TracedProbeSource {
+  fixture::MemorySource input;
+  std::vector<int64_t> tails;
+  KirinoStatus expansion_failure = KIRINO_OK;
+  bool block_expansion = false;
+  std::mutex mutex;
+  std::condition_variable changed;
+
+  explicit TracedProbeSource(fixture::Bytes data) : input(std::move(data)) {}
+
+  KirinoSource source() {
+    return {this,
+            [](void *p) {
+              auto s = static_cast<TracedProbeSource *>(p)->input.source();
+              return s.info(s.context);
+            },
+            [](void *p, uint8_t *out, size_t n) {
+              auto &self = *static_cast<TracedProbeSource *>(p);
+              if (self.block_expansion && self.tails.size() >= 2) {
+                std::unique_lock lock(self.mutex);
+                self.changed.wait(lock, [&] { return self.input.cancelled.load(); });
+              }
+              auto s = self.input.source();
+              return s.read(s.context, out, n);
+            },
+            [](void *p, int64_t offset, KirinoSeekWhence origin) {
+              auto &self = *static_cast<TracedProbeSource *>(p);
+              if (origin == KIRINO_SEEK_END && offset < 0)
+                self.tails.push_back(offset);
+              if (self.tails.size() == 2 && self.expansion_failure != KIRINO_OK)
+                return KirinoSeekResult{self.expansion_failure, -1};
+              auto s = self.input.source();
+              return s.seek(s.context, offset, origin);
+            },
+            [](void *p) {
+              auto &self = *static_cast<TracedProbeSource *>(p);
+              {
+                std::lock_guard lock(self.mutex);
+                auto s = self.input.source();
+                s.cancel(s.context);
+              }
+              self.changed.notify_all();
+            },
+            [](void *p) {
+              auto s = static_cast<TracedProbeSource *>(p)->input.source();
+              s.retain(s.context);
+            },
+            [](void *p) {
+              auto s = static_cast<TracedProbeSource *>(p)->input.source();
+              s.release(s.context);
+            }};
+  }
+};
+
+static void adaptive_tail_starts_at_one_mib() {
+  TracedProbeSource input(bytes("duration-vbr.ts"));
+  auto source = input.source();
+  KirinoRecordingProbeConfig config{};
+  config.service_id = 1;
+  config.source_consistency_checked = true;
+  KirinoRecordingTimeInfo time{};
+  CHECK_EQ(kirino_recording_time_probe(&source, &config, &time), KIRINO_OK);
+  CHECK_EQ(input.tails.size(), 1u);
+  CHECK_EQ(input.tails[0], -1024 * 1024);
+  CHECK_EQ(time.confidence, KIRINO_DURATION_ESTIMATED);
+}
+
+static fixture::Bytes adaptive_sparse_fixture(unsigned width,
+                                              const char *name = "duration-vbr.ts") {
+  auto data = bytes(name);
+  const auto tail = ((data.size() - 512 * 1024) / 188) * 188;
+  const auto null_packet = si_test::packet(0x1fff, 0, false, {});
+  for (size_t n = tail; n + 188 <= data.size(); n += 188) {
+    const auto pid = ((data[n + 1] & 31) << 8) | data[n + 2];
+    if (pid == 0 || pid == 0x1000)
+      std::copy(null_packet.begin(), null_packet.end(), data.begin() + n);
+  }
+  fixture::Bytes padding;
+  while (padding.size() < 16 * 1024 * 1024)
+    padding.insert(padding.end(), null_packet.begin(), null_packet.end());
+  data.insert(data.begin() + tail, padding.begin(), padding.end());
+  const auto at = ((data.size() - width * 1024 * 1024 + 128 * 1024) / 188) * 188;
+  si_test::Input tables;
+  tables.add(0, fixture::section(0, 1, 0, {0, 1, 0xf0, 0}));
+  tables.add(0x1000, fixture::pmt_tracks(1, 0x100, 0, {{0x02, 0x100, {}}, {0x0f, 0x101, {}}}));
+  std::copy(tables.bytes.begin(), tables.bytes.end(), data.begin() + at);
+  return data;
+}
+
+static void adaptive_tail_expands_for_sparse_pmt() {
+  for (unsigned width : {2u, 4u, 8u, 16u}) {
+    TracedProbeSource input(adaptive_sparse_fixture(width));
+    auto source = input.source();
+    KirinoRecordingProbeConfig config{};
+    config.service_id = 1;
+    config.source_consistency_checked = true;
+    KirinoRecordingTimeInfo time{};
+    CHECK_EQ(kirino_recording_time_probe(&source, &config, &time), KIRINO_OK);
+    std::vector<int64_t> expected;
+    for (unsigned n = 1; n <= width; n *= 2)
+      expected.push_back(-int64_t(n * 1024 * 1024));
+    CHECK(input.tails == expected);
+    CHECK_EQ(time.confidence, KIRINO_DURATION_ESTIMATED);
+    CHECK(time.duration.valid);
+    CHECK_GT(time.duration.value, 19 * 1000000);
+    CHECK_LE(time.read_bytes, uint64_t(KIRINO_RECORDING_PROBE_BYTES));
+    CHECK_LE(time.read_count, uint64_t(KIRINO_RECORDING_PROBE_READS));
+    CHECK(time.tail_observation.acquisition_epoch >=
+          time.head_observation.acquisition_epoch + expected.size());
+  }
+}
+
+static void adaptive_limits_are_aggregate() {
+  TracedProbeSource input(adaptive_sparse_fixture(16));
+  auto source = input.source();
+  KirinoRecordingProbeConfig config{};
+  config.service_id = 1;
+  config.source_consistency_checked = true;
+  config.max_bytes = 3 * 1024 * 1024;
+  KirinoRecordingTimeInfo time{};
+  CHECK_EQ(kirino_recording_time_probe(&source, &config, &time), KIRINO_LIMIT);
+  CHECK_EQ(time.confidence, KIRINO_DURATION_UNKNOWN);
+  CHECK_EQ(time.reason, KIRINO_TIME_BYTE_LIMIT);
+  CHECK_LE(time.read_bytes, config.max_bytes);
+  CHECK(input.tails.size() <= 2u);
+  for (const auto failure : {KIRINO_SOURCE_CHANGED, KIRINO_CANCELLED, KIRINO_IO_ERROR}) {
+    TracedProbeSource interrupted(adaptive_sparse_fixture(16));
+    interrupted.expansion_failure = failure;
+    auto source = interrupted.source();
+    config.max_bytes = 0;
+    CHECK_EQ(kirino_recording_time_probe(&source, &config, &time), failure);
+    CHECK_EQ(interrupted.tails.size(), 2u);
+    CHECK_EQ(time.confidence, KIRINO_DURATION_UNKNOWN);
+    CHECK(!time.duration.valid);
+  }
+}
+
+static void adaptive_retry_preserves_wrapped_timestamp_basis() {
+  TracedProbeSource input(adaptive_sparse_fixture(4, "duration-wrap.ts"));
+  auto source = input.source();
+  KirinoRecordingProbeConfig config{};
+  config.service_id = 1;
+  config.source_consistency_checked = true;
+  KirinoRecordingTimeInfo time{};
+  CHECK_EQ(kirino_recording_time_probe(&source, &config, &time), KIRINO_OK);
+  CHECK_EQ(time.confidence, KIRINO_DURATION_ESTIMATED);
+  CHECK_GT(time.observed_start.value, INT64_C(90000000000));
+  CHECK_GT(time.duration.value, 19 * 1000000);
+  CHECK(time.duration.value < 21 * 1000000);
+  CHECK((input.tails == std::vector<int64_t>{-1024 * 1024, -2 * 1024 * 1024, -4 * 1024 * 1024}));
+}
+
+static void adaptive_read_and_deadline_limits_are_aggregate() {
+  for (bool deadline : {false, true}) {
+    TracedProbeSource input(adaptive_sparse_fixture(16));
+    input.block_expansion = deadline;
+    auto source = input.source();
+    KirinoRecordingProbeConfig config{};
+    config.service_id = 1;
+    config.source_consistency_checked = true;
+    config.max_reads = deadline ? 0 : 160;
+    config.max_milliseconds = deadline ? 1000 : 0;
+    KirinoRecordingTimeInfo time{};
+    const auto started = std::chrono::steady_clock::now();
+    CHECK_EQ(kirino_recording_time_probe(&source, &config, &time), KIRINO_LIMIT);
+    CHECK_EQ(time.reason, deadline ? KIRINO_TIME_DEADLINE : KIRINO_TIME_READ_LIMIT);
+    CHECK_EQ(time.confidence, KIRINO_DURATION_UNKNOWN);
+    CHECK(input.tails.size() > 1);
+    if (deadline)
+      CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(3));
+    else
+      CHECK_EQ(time.read_count, 160u);
+    CHECK_EQ(input.input.references, 1);
+  }
+}
+
+static void adaptive_observed_discontinuity_is_not_retried_away() {
+  auto data = bytes("duration-vbr.ts");
+  for (size_t n = ((data.size() / 2) / 188) * 188; n + 188 <= data.size(); n += 188) {
+    auto *packet = data.data() + n;
+    if ((((packet[1] & 31) << 8) | packet[2]) != 0x1000 || !(packet[1] & 0x40))
+      continue;
+    const auto pmt = fixture::pmt_tracks(1, 0x101, 1, {{0x02, 0x100, {}}, {0x0f, 0x101, {}}});
+    const auto replacement = si_test::packet(0x1000, packet[3] & 15, true, pmt);
+    std::copy(replacement.begin(), replacement.end(), packet);
+  }
+  TracedProbeSource input(std::move(data));
+  auto source = input.source();
+  KirinoRecordingProbeConfig config{};
+  config.service_id = 1;
+  config.source_consistency_checked = true;
+  KirinoRecordingTimeInfo time{};
+  CHECK_EQ(kirino_recording_time_probe(&source, &config, &time), KIRINO_OK);
+  CHECK_EQ(time.reason, KIRINO_TIME_DISCONTINUITY);
+  CHECK_EQ(time.confidence, KIRINO_DURATION_UNKNOWN);
+  CHECK_EQ(input.tails.size(), 1u);
+}
+
+static void partial_roster_evidence_is_local_to_attempt() {
+  fixture::MemorySource input(bytes("steady.ts"));
+  auto source = input.source();
+  KirinoDemuxConfig config{};
+  config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
+  config.service_id = 1;
+  const auto create = [&] {
+    Demux demux(new KirinoDemux(source, &config), kirino_demux_destroy);
+    demux->timing_inspection = true;
+    demux->catalog_inspection = false;
+    CHECK_EQ(demux->initialize(), KIRINO_OK);
+    return demux;
+  };
+  auto demux = create();
+  fixture::Bytes descriptors{0x80, 170};
+  descriptors.resize(172);
+  si_test::Input partial;
+  partial.add(0x1000, fixture::pmt_tracks(1, 0x100, 1, {{0x0f, 0x200, descriptors}}));
+  CHECK_EQ(partial.bytes.size(), 2 * 188u);
+  CHECK_EQ(kirino_analysis_feed(demux->analysis.get(), partial.bytes.data(), 188,
+                                demux->analysis->next_offset),
+           KIRINO_OK);
+  auto *program = demux->format->programs[0];
+  auto *added = avformat_new_stream(demux->format, nullptr);
+  CHECK(added);
+  added->id = 0x200;
+  added->time_base = {1, 90000};
+  added->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+  added->codecpar->codec_id = AV_CODEC_ID_AAC;
+  program->nb_stream_indexes = 0;
+  program->pmt_version = 1;
+  av_program_add_stream_index(demux->format, program->id, added->index);
+  AVPacket packet{};
+  packet.stream_index = added->index;
+  packet.pts = packet.dts = 90000;
+  packet.duration = 1920;
+  packet.pos = int64_t(demux->analysis->next_offset);
+  demux->observe_timing(packet);
+  CHECK_EQ(demux->endpoint_failure, KirinoDemux::EndpointFailureEvidence::incomplete_roster);
+  demux.reset();
+  input.position = 0;
+  demux = create();
+  CHECK_EQ(demux->endpoint_failure, KirinoDemux::EndpointFailureEvidence::none);
+  KirinoStatus status = KIRINO_OK;
+  while (status == KIRINO_OK)
+    status = demux->read_header_packet();
+  CHECK_EQ(status, KIRINO_END);
+  CHECK_EQ(demux->recording_time_info().confidence, KIRINO_DURATION_CONFIRMED);
 }
 
 static void secondary_audio_changes_preserve_estimated_duration() {
@@ -644,9 +893,20 @@ static void incompatible_or_unobserved_endpoints_stay_unknown() {
   }
 }
 
-static void disjoint_endpoints_reject_a_monotonic_earlier_tail() {
+static void disjoint_endpoints_reject_a_monotonic_earlier_tail(bool descriptor_conflict = false) {
   auto head = bytes("steady.ts");
-  const auto tail = head;
+  auto tail = head;
+  if (descriptor_conflict) {
+    for (size_t n = ((tail.size() / 2) / 188) * 188; n + 188 <= tail.size(); n += 188) {
+      auto *packet = tail.data() + n;
+      if ((((packet[1] & 31) << 8) | packet[2]) != 0x1000 || !(packet[1] & 0x40))
+        continue;
+      const auto pmt =
+          fixture::pmt_tracks(1, 0x100, 0, {{0x02, 0x100, {0x80, 1, 0}}, {0x0f, 0x101, {}}});
+      const auto replacement = si_test::packet(0x1000, packet[3] & 15, true, pmt);
+      std::copy(replacement.begin(), replacement.end(), packet);
+    }
+  }
   for (size_t n = 0; n + 188 <= head.size(); n += 188) {
     auto *packet = head.data() + n;
     const auto pid = ((packet[1] & 31) << 8) | packet[2];
@@ -684,10 +944,17 @@ static void disjoint_endpoints_reject_a_monotonic_earlier_tail() {
   while (head.size() < padding_end)
     head.insert(head.end(), null_packet.begin(), null_packet.end());
   head.insert(head.end(), tail.begin(), tail.end());
-  const auto result = probe_bytes(std::move(head));
+  TracedProbeSource input(std::move(head));
+  auto source = input.source();
+  KirinoRecordingProbeConfig config{};
+  config.source_consistency_checked = true;
+  config.service_id = 1;
+  KirinoRecordingTimeInfo result{};
+  CHECK_EQ(kirino_recording_time_probe(&source, &config, &result), KIRINO_OK);
   CHECK_EQ(result.confidence, KIRINO_DURATION_UNKNOWN);
   CHECK_EQ(result.reason, KIRINO_TIME_DISCONTINUITY);
   CHECK(!result.duration.valid);
+  CHECK_EQ(input.tails.size(), 1u);
 }
 
 static void continuing_member_regression_is_not_hidden_by_other_tracks() {
@@ -916,6 +1183,18 @@ static void deadline_cancel_and_changed_identity() {
 int main() {
   try {
     positive_control();
+    const auto before_adaptive = kirino_test_decoder_entries();
+    adaptive_tail_starts_at_one_mib();
+    adaptive_tail_expands_for_sparse_pmt();
+    adaptive_limits_are_aggregate();
+    adaptive_observed_discontinuity_is_not_retried_away();
+    partial_roster_evidence_is_local_to_attempt();
+    adaptive_retry_preserves_wrapped_timestamp_basis();
+    adaptive_read_and_deadline_limits_are_aggregate();
+    const auto after_adaptive = kirino_test_decoder_entries();
+    CHECK_EQ(before_adaptive.opens, after_adaptive.opens);
+    CHECK_EQ(before_adaptive.sends, after_adaptive.sends);
+    CHECK_EQ(before_adaptive.receives, after_adaptive.receives);
     adts_boundaries_preserve_unknown_headers();
     query_is_cheap_and_duration_unknown_is_not_zero();
     read_ahead_eof_is_not_complete_media_observation();
@@ -936,6 +1215,7 @@ int main() {
     incompatible_or_unobserved_endpoints_stay_unknown();
     continuing_member_regression_is_not_hidden_by_other_tracks();
     disjoint_endpoints_reject_a_monotonic_earlier_tail();
+    disjoint_endpoints_reject_a_monotonic_earlier_tail(true);
     seeking_preserves_estimated_recording_range();
     budget_and_unverified_input_do_not_make_time();
     independent_probe_preserves_playback_observation();

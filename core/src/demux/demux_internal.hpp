@@ -117,6 +117,13 @@ struct KirinoDemux {
   std::optional<KirinoRecordingTimeInfo> probed_time;
   mutable std::optional<KirinoRecordingTimeInfo> time_cache;
   bool timing_inspection = false;
+  enum class EndpointFailureEvidence {
+    none,
+    incomplete_roster,
+    incompatible_roster,
+    timestamp_discontinuity
+  };
+  EndpointFailureEvidence endpoint_failure = EndpointFailureEvidence::none;
   bool catalog_inspection = true;
   bool share_analysis_budget = false;
   size_t header_initial_packets = 4096, header_packets_read = 0;

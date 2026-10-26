@@ -6,7 +6,7 @@ final class HTTPFixtureServer: @unchecked Sendable {
   enum Mode: Sendable {
     case range, rangeTruncated, disconnectBeforeHeaders, unauthorized, changed, ignored, truncated,
       delayed, headersOnly, wrongRange,
-      unsatisfied, live, redirect, rangeDelayed, reopenChanged, reopenLength,
+      unsatisfied, live, redirect, rangeDelayed, rangeOpenDelayed, reopenChanged, reopenLength,
       reopenIgnored, reopenRedirect, noValidator, persistent, persistentDelayed, shortRange,
       overlongRange
   }
@@ -14,6 +14,7 @@ final class HTTPFixtureServer: @unchecked Sendable {
   private let reconnectBody: Data?
   private let mode: Mode
   private let reopenMode: Mode?
+  private let responseModes: [Int: Mode]
   private let redirect: URL?
   private let initialBytes: Int
   private let stallRange: Range<Int>?
@@ -33,11 +34,12 @@ final class HTTPFixtureServer: @unchecked Sendable {
   init(
     _ mode: Mode, size: Int = 512 * 1024, redirect: URL? = nil, body: Data? = nil,
     initialBytes: Int = 4096, stallRange: Range<Int>? = nil, reconnectBody: Data? = nil,
-    reopenMode: Mode? = nil
+    reopenMode: Mode? = nil, responseModes: [Int: Mode] = [:]
   ) throws {
     self.reconnectBody = reconnectBody
     self.mode = mode
     self.reopenMode = reopenMode
+    self.responseModes = responseModes
     self.redirect = redirect
     self.initialBytes = initialBytes
     self.stallRange = stallRange
@@ -130,7 +132,10 @@ final class HTTPFixtureServer: @unchecked Sendable {
   }
 
   private func respond(_ connection: NWConnection, request: String) {
-    let mode = lock.withLock { requestHeaders.count > 1 ? (reopenMode ?? self.mode) : self.mode }
+    let mode = lock.withLock {
+      responseModes[requestHeaders.count]
+        ?? (requestHeaders.count > 1 ? (reopenMode ?? self.mode) : self.mode)
+    }
     if mode == .disconnectBeforeHeaders {
       connection.cancel()
       return
@@ -181,7 +186,7 @@ final class HTTPFixtureServer: @unchecked Sendable {
     let reopened = lock.withLock { requestHeaders.count > 1 }
     let supportsRange =
       mode == .range || mode == .rangeTruncated || mode == .changed || mode == .wrongRange
-      || mode == .rangeDelayed
+      || mode == .rangeDelayed || mode == .rangeOpenDelayed
       || mode == .reopenChanged || mode == .reopenLength || mode == .noValidator
       || mode == .reopenRedirect
       || mode == .shortRange || mode == .overlongRange
@@ -209,6 +214,10 @@ final class HTTPFixtureServer: @unchecked Sendable {
       ? "" : "Content-Length: \(payload.count)\r\n"
     let header =
       "HTTP/1.1 \(partial ? "206 Partial Content" : "200 OK")\r\n\(contentRange)\(contentLength)\(validator)Connection: close\r\n\r\n"
+    if mode == .rangeOpenDelayed {
+      lock.withLock { delayedBodies.append((connection, Data(header.utf8) + payload)) }
+      return
+    }
     let delayedRange = mode == .rangeDelayed && (stallRange?.overlaps(start..<(end + 1)) ?? true)
     let prefixCount =
       delayedRange

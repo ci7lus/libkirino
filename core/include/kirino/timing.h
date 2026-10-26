@@ -55,6 +55,7 @@ typedef struct {
 /* Shared bounded acquisition policy. Byte counts include supported TS framing;
  * callback budget includes header rereads, separately from endpoint windows. */
 enum {
+  KIRINO_RECORDING_INITIAL_TAIL_BYTES = 1024 * 1024,
   KIRINO_RECORDING_ENDPOINT_BYTES = 16 * 1024 * 1024,
   KIRINO_RECORDING_PROBE_BYTES = 48 * 1024 * 1024,
   KIRINO_RECORDING_PROBE_READS = 4096,

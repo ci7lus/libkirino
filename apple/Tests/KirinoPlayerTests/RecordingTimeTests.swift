@@ -82,6 +82,122 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
       server.requests.contains { $0.lowercased().contains("if-range: \"fixture-v1\"") })
     XCTAssertEqual(server.requests.count, 2)
     XCTAssertTrue(server.requests[0].lowercased().contains("range: bytes=0-\r\n"))
+    XCTAssertTrue(
+      server.requests[1].lowercased().contains(
+        "range: bytes=\(data.count - 1024 * 1024)-\(data.count - 1)\r\n"))
+  }
+
+  private func independentTime(_ driver: any InputDriver, bytes: UInt64 = 0) throws
+    -> KirinoRecordingTimeInfo
+  {
+    let native = try NativeInput(driver)
+    var source = native.source
+    var config = KirinoRecordingProbeConfig()
+    config.source_consistency_checked = true
+    config.service_id = 1
+    config.max_bytes = bytes
+    var result = KirinoRecordingTimeInfo()
+    _ = kirino_recording_time_probe(&source, &config, &result)
+    return result
+  }
+
+  private func sparseTailRecording() throws -> Data {
+    var data = try Data(
+      contentsOf: root.appendingPathComponent(".local/acceptance/duration-vbr.ts"))
+    var null = Data(repeating: 0xff, count: 188)
+    null.replaceSubrange(0..<4, with: [0x47, 0x1f, 0xff, 0x10])
+    func pid(_ offset: Int) -> Int { (Int(data[offset + 1] & 31) << 8) | Int(data[offset + 2]) }
+    let pat = try XCTUnwrap(stride(from: 0, to: data.count - 188, by: 188).first { pid($0) == 0 })
+    let pmt = try XCTUnwrap(
+      stride(from: 0, to: data.count - 188, by: 188).first { pid($0) == 0x1000 })
+    let tables = data.subdata(in: pat..<(pat + 188)) + data.subdata(in: pmt..<(pmt + 188))
+    let tail = ((data.count - 512 * 1024) / 188) * 188
+    for at in stride(from: tail, to: data.count - 188, by: 188) {
+      if pid(at) == 0 || pid(at) == 0x1000 { data.replaceSubrange(at..<(at + 188), with: null) }
+    }
+    var padding = Data()
+    for _ in 0..<(16 * 1024 * 1024 / 188 + 1) { padding.append(null) }
+    data.replaceSubrange(tail..<tail, with: padding)
+    let at = ((data.count - 3 * 1024 * 1024) / 188) * 188
+    data.replaceSubrange(at..<(at + tables.count), with: tables)
+    return data
+  }
+
+  func testAdaptiveHTTPDurationPreservesPlaybackHeadAndEvidence() async throws {
+    let data = try sparseTailRecording()
+    let server = try HTTPFixtureServer(.range, body: data)
+    defer { server.stop() }
+    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let primary = try await prepared.open(purpose: .prepare)
+    let probe = try await prepared.openDurationProbe(for: primary)
+    defer {
+      primary.driver.cancel()
+      probe.driver.cancel()
+    }
+    let time = try independentTime(probe.driver)
+    XCTAssertEqual(time.confidence, KIRINO_DURATION_ESTIMATED)
+    XCTAssertEqual(
+      Double(time.duration.value) / Double(time.duration.timescale), 20.032, accuracy: 0.1)
+    XCTAssertLessThanOrEqual(time.read_bytes, UInt64(KIRINO_RECORDING_PROBE_BYTES))
+    XCTAssertEqual(server.requests.count, 4)
+    var previous = 0
+    for (request, width) in zip(server.requests.dropFirst(), [1, 2, 4].map({ $0 * 1024 * 1024 })) {
+      XCTAssertTrue(
+        request.lowercased().contains(
+          "range: bytes=\(data.count - width)-\(data.count - previous - 1)\r\n"))
+      previous = width
+    }
+    probe.driver.cancel()
+    await probe.driver.join()
+    switch primary.driver.read(4096) {
+    case .bytes(let bytes, let offset):
+      XCTAssertEqual(offset, 0)
+      XCTAssertEqual(bytes, data.prefix(bytes.count))
+    default: XCTFail("probe disturbed primary prefix")
+    }
+    primary.driver.cancel()
+    await primary.driver.join()
+  }
+
+  func testAdaptiveProbeFailureDoesNotBreakPrimaryPlayback() async throws {
+    let data = try sparseTailRecording()
+    for mode in [HTTPFixtureServer.Mode.range, .rangeTruncated, .reopenChanged] {
+      let server = try HTTPFixtureServer(.range, body: data, responseModes: [3: mode])
+      defer { server.stop() }
+      let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+      let primary = try await prepared.open(purpose: .prepare)
+      let probe = try await prepared.openDurationProbe(for: primary)
+      defer {
+        primary.driver.cancel()
+        probe.driver.cancel()
+      }
+      let time = try independentTime(probe.driver, bytes: mode == .range ? 3 * 1024 * 1024 : 0)
+      XCTAssertEqual(time.confidence, KIRINO_DURATION_UNKNOWN)
+      XCTAssertFalse(time.duration.valid)
+      XCTAssertEqual(
+        time.reason,
+        mode == .range
+          ? KIRINO_TIME_BYTE_LIMIT
+          : mode == .reopenChanged ? KIRINO_TIME_SOURCE_CHANGED : KIRINO_TIME_IO_FAILURE)
+      probe.driver.cancel()
+      await probe.driver.join()
+      switch primary.driver.read(4096) {
+      case .bytes(let bytes, let offset):
+        XCTAssertEqual(offset, 0)
+        XCTAssertEqual(bytes, data.prefix(bytes.count))
+      default: XCTFail("optional failure cancelled primary")
+      }
+      primary.driver.cancel()
+      await primary.driver.join()
+    }
+  }
+
+  func testAdaptiveExpansionSourceChangeFailsPreparation() async throws {
+    let server = try HTTPFixtureServer(
+      .range, body: sparseTailRecording(),
+      responseModes: [3: .reopenChanged])
+    defer { server.stop() }
+    try await checkProbeSourceChange(server, expectedRequests: 3)
   }
   func testHTTPWithoutValidatorMeasuresEndpointsWithoutClaimingVerifiedIdentity() async throws {
     let data = try Data(
@@ -244,7 +360,9 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
       if cancel { XCTAssertEqual(server.requests.count, 1) }
     }
   }
-  private func checkProbeSourceChange(_ server: HTTPFixtureServer) async throws {
+  private func checkProbeSourceChange(_ server: HTTPFixtureServer, expectedRequests: Int = 2)
+    async throws
+  {
     let worker = MediaWorker()
     let failed = expectation(description: "validated probe source changed")
     let consumer = Task {
@@ -270,7 +388,7 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
     await worker.join()
     consumer.cancel()
     await consumer.value
-    XCTAssertEqual(server.requests.count, 2)
+    XCTAssertEqual(server.requests.count, expectedRequests)
   }
   func testProbeSourceChangeFailsPreparation() async throws {
     let data = try Data(

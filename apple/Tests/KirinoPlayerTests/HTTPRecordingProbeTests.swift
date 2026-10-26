@@ -21,17 +21,243 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
     return result
   }
 
-  func testProbeRateBurstRemainsBoundedAfterIdle() async throws {
-    let pacer = RecordingProbePacer()
-    for _ in 0..<2 {
-      try await Task.sleep(for: .milliseconds(100))
-      XCTAssertEqual(pacer.acquire(65536), 65536)
-      let started = ContinuousClock.now
-      XCTAssertEqual(pacer.acquire(65536), 65536)
-      XCTAssertGreaterThan(started.duration(to: .now), .milliseconds(20))
+  private func boundedRanges(_ requests: [String]) throws -> [Range<Int>] {
+    try requests.dropFirst().map { request in
+      let line = try XCTUnwrap(
+        request.components(separatedBy: "\r\n").first {
+          $0.lowercased().hasPrefix("range:")
+        })
+      let bounds = try XCTUnwrap(line.components(separatedBy: "=").last).split(separator: "-")
+      return try XCTUnwrap(Int(bounds[0]))..<(XCTUnwrap(Int(bounds[1])) + 1)
     }
-    pacer.cancel()
-    XCTAssertEqual(pacer.acquire(1), 0)
+  }
+
+  func testAdaptiveSuffixFetchesOnlyMissingIntervals() async throws {
+    let unit = 1024 * 1024
+    let server = try HTTPFixtureServer(.range, size: 20 * unit)
+    defer { server.stop() }
+    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let primary = try await prepared.open(purpose: .prepare)
+    let probe = try await prepared.openDurationProbe(for: primary)
+    defer {
+      probe.driver.cancel()
+      primary.driver.cancel()
+    }
+    XCTAssertEqual(try read(probe.driver, count: 65536), server.body.prefix(65536))
+    var previous = 0
+    var expected: [Range<Int>] = []
+    for width in [1, 2, 4, 8, 16].map({ $0 * unit }) {
+      let start = server.body.count - width
+      let seek = probe.driver.seek(-Int64(width), whence: KIRINO_SEEK_END)
+      guard seek.status == KIRINO_OK else {
+        return XCTFail("suffix expansion refused: \(seek.status)")
+      }
+      XCTAssertEqual(
+        try read(probe.driver, count: width, offset: UInt64(start)), server.body.suffix(width))
+      expected.append(start..<(server.body.count - previous))
+      previous = width
+    }
+    XCTAssertEqual(try boundedRanges(server.requests), expected)
+    XCTAssertEqual(expected.reduce(0) { $0 + $1.count }, 16 * unit)
+    for (index, range) in expected.enumerated() {
+      XCTAssertFalse(expected.prefix(index).contains { $0.overlaps(range) })
+    }
+    probe.driver.cancel()
+    await probe.driver.join()
+    XCTAssertEqual(try read(primary.driver, count: 65536), server.body.prefix(65536))
+    primary.driver.cancel()
+    await primary.driver.join()
+  }
+
+  func testGapResponseEndContinuesIntoRetainedSuffix() async throws {
+    let unit = 1024 * 1024
+    let server = try HTTPFixtureServer(.range, size: 4 * unit)
+    defer { server.stop() }
+    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let primary = try await prepared.open(purpose: .prepare)
+    let probe = try await prepared.openDurationProbe(for: primary)
+    defer {
+      probe.driver.cancel()
+      primary.driver.cancel()
+    }
+    XCTAssertEqual(probe.driver.seek(-Int64(unit), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+    XCTAssertEqual(
+      try read(probe.driver, count: unit, offset: UInt64(3 * unit)), server.body.suffix(unit))
+    let expanded = probe.driver.seek(-Int64(2 * unit), whence: KIRINO_SEEK_END)
+    guard expanded.status == KIRINO_OK else { return XCTFail("gap expansion refused") }
+    XCTAssertEqual(
+      try read(probe.driver, count: 2 * unit, offset: UInt64(2 * unit)),
+      server.body.suffix(2 * unit))
+    XCTAssertEqual(probe.driver.read(1), .end)
+    let requests = server.requests.count
+    for _ in 0..<2 {
+      XCTAssertEqual(probe.driver.seek(-Int64(2 * unit), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+      XCTAssertEqual(
+        try read(probe.driver, count: 2 * unit, offset: UInt64(2 * unit)),
+        server.body.suffix(2 * unit))
+    }
+    XCTAssertEqual(server.requests.count, requests)
+    XCTAssertEqual(try boundedRanges(server.requests), [3 * unit..<4 * unit, 2 * unit..<3 * unit])
+    probe.driver.cancel()
+    await probe.driver.join()
+    primary.driver.cancel()
+    await primary.driver.join()
+  }
+
+  func testExpansionDrainsPartialSuffixWithoutRefetch() async throws {
+    let unit = 1024 * 1024
+    let server = try HTTPFixtureServer(.range, size: 4 * unit)
+    defer { server.stop() }
+    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let primary = try await prepared.open(purpose: .prepare)
+    let probe = try await prepared.openDurationProbe(for: primary)
+    defer {
+      probe.driver.cancel()
+      primary.driver.cancel()
+    }
+    XCTAssertEqual(probe.driver.seek(-Int64(unit), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+    XCTAssertEqual(
+      try read(probe.driver, count: 4096, offset: UInt64(3 * unit)),
+      server.body.subdata(in: 3 * unit..<(3 * unit + 4096)))
+    XCTAssertEqual(probe.driver.seek(-Int64(2 * unit), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+    XCTAssertEqual(
+      try read(probe.driver, count: 2 * unit, offset: UInt64(2 * unit)),
+      server.body.suffix(2 * unit))
+    XCTAssertEqual(try boundedRanges(server.requests), [3 * unit..<4 * unit, 2 * unit..<3 * unit])
+    probe.driver.cancel()
+    await probe.driver.join()
+    primary.driver.cancel()
+    await primary.driver.join()
+  }
+
+  func testExpansionSourceChangeInvalidatesResult() async throws {
+    for mode in [
+      HTTPFixtureServer.Mode.reopenChanged, .wrongRange, .rangeTruncated, .overlongRange,
+    ] {
+      let unit = 1024 * 1024
+      let server = try HTTPFixtureServer(.range, size: 4 * unit, responseModes: [3: mode])
+      defer { server.stop() }
+      let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+      let primary = try await prepared.open(purpose: .prepare)
+      let probe = try await prepared.openDurationProbe(for: primary)
+      defer {
+        probe.driver.cancel()
+        primary.driver.cancel()
+      }
+      XCTAssertEqual(try read(probe.driver, count: 65536), server.body.prefix(65536))
+      XCTAssertEqual(probe.driver.seek(-Int64(unit), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+      XCTAssertEqual(
+        try read(probe.driver, count: unit, offset: UInt64(3 * unit)), server.body.suffix(unit))
+      XCTAssertEqual(probe.driver.seek(-Int64(2 * unit), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+      do {
+        _ = try read(probe.driver, count: 2 * unit, offset: UInt64(2 * unit))
+        XCTFail("invalid expansion was accepted")
+      } catch {
+        XCTAssertEqual(error as? InputFailure, mode == .reopenChanged ? .sourceChanged : .ioError)
+      }
+      XCTAssertNotEqual(
+        probe.driver.seek(-Int64(4 * unit), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+      XCTAssertEqual(server.requests.count, 3)
+      probe.driver.cancel()
+      await probe.driver.join()
+      XCTAssertEqual(try read(primary.driver, count: 65536), server.body.prefix(65536))
+      primary.driver.cancel()
+      await primary.driver.join()
+    }
+  }
+
+  func testOverlongPartialSuffixFailsBeforeExpansion() async throws {
+    let unit = 1024 * 1024
+    let server = try HTTPFixtureServer(.range, size: 4 * unit, responseModes: [2: .overlongRange])
+    defer { server.stop() }
+    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let primary = try await prepared.open(purpose: .prepare)
+    let probe = try await prepared.openDurationProbe(for: primary)
+    defer {
+      primary.driver.cancel()
+      probe.driver.cancel()
+    }
+    XCTAssertEqual(probe.driver.seek(-Int64(unit), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+    XCTAssertEqual(
+      try read(probe.driver, count: 4096, offset: UInt64(3 * unit)),
+      server.body.subdata(in: 3 * unit..<(3 * unit + 4096)))
+    XCTAssertEqual(
+      probe.driver.seek(-Int64(2 * unit), whence: KIRINO_SEEK_END).status, KIRINO_IO_ERROR)
+    XCTAssertEqual(server.requests.count, 2)
+    probe.driver.cancel()
+    await probe.driver.join()
+    primary.driver.cancel()
+    await primary.driver.join()
+  }
+
+  func testCancelledExpansionWakesBlockedRead() async throws {
+    let unit = 1024 * 1024
+    for mode in [HTTPFixtureServer.Mode.rangeDelayed, .rangeOpenDelayed] {
+      let server = try HTTPFixtureServer(
+        .range, size: 4 * unit,
+        responseModes: [3: mode])
+      defer { server.stop() }
+      let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+      let primary = try await prepared.open(purpose: .prepare)
+      let probe = try await prepared.openDurationProbe(for: primary)
+      defer {
+        probe.driver.cancel()
+        primary.driver.cancel()
+      }
+      XCTAssertEqual(try read(probe.driver, count: 65536), server.body.prefix(65536))
+      XCTAssertEqual(probe.driver.seek(-Int64(unit), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+      XCTAssertEqual(
+        try read(probe.driver, count: unit, offset: UInt64(3 * unit)), server.body.suffix(unit))
+      XCTAssertEqual(probe.driver.seek(-Int64(2 * unit), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+      let reading = Task.detached { probe.driver.read(65536) }
+      let deadline = ContinuousClock.now + .seconds(2)
+      while server.requests.count < 3, ContinuousClock.now < deadline { await Task.yield() }
+      XCTAssertEqual(server.requests.count, 3)
+      probe.driver.cancel()
+      inputAssertEqual(await reading.value, .failure(.cancelled))
+      await probe.driver.join()
+      XCTAssertEqual(try read(primary.driver, count: 65536), server.body.prefix(65536))
+      primary.driver.cancel()
+      await primary.driver.join()
+    }
+  }
+
+  func testHeadTailOverlapUsesRetainedHead() async throws {
+    for cached in [false, true] {
+      for mode in [HTTPFixtureServer.Mode.range, .noValidator] {
+        let server = try HTTPFixtureServer(mode, size: 1_200_000)
+        defer { server.stop() }
+        let prepared = try PreparedSource(
+          .http(HTTPRequest(url: server.url, kind: .recording)),
+          buffering: cached
+            ? .init(buffers: .init(pastBufferBytes: 1024 * 1024, futureBufferBytes: 65536)) : nil)
+        let primary = try await prepared.open(purpose: .prepare)
+        let probe = try await prepared.openDurationProbe(for: primary)
+        defer {
+          probe.driver.cancel()
+          primary.driver.cancel()
+        }
+        let head = 256 * 1024
+        XCTAssertEqual(try read(probe.driver, count: head), server.body.prefix(head))
+        let start = server.body.count - 1024 * 1024
+        XCTAssertEqual(
+          probe.driver.seek(-Int64(1024 * 1024), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+        XCTAssertEqual(
+          try read(probe.driver, count: 1024 * 1024, offset: UInt64(start)),
+          server.body.suffix(1024 * 1024))
+        for _ in 0..<2 {
+          XCTAssertEqual(
+            probe.driver.seek(-Int64(server.body.count), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+          XCTAssertEqual(try read(probe.driver, count: server.body.count), server.body)
+        }
+        XCTAssertEqual(try boundedRanges(server.requests), [head..<server.body.count])
+        probe.driver.cancel()
+        await probe.driver.join()
+        XCTAssertEqual(try read(primary.driver, count: head), server.body.prefix(head))
+        primary.driver.cancel()
+        await primary.driver.join()
+      }
+    }
   }
 
   func testProbeHeadReplayPreservesPrimaryBytesWithAndWithoutCache() async throws {
@@ -130,12 +356,14 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(try read(probe.driver, count: 65536), server.body.prefix(65536))
     XCTAssertEqual(
       probe.driver.seek(-Int64(server.body.count), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+    XCTAssertEqual(try read(probe.driver, count: server.body.count), server.body)
+    XCTAssertEqual(probe.driver.seek(0, whence: KIRINO_SEEK_SET).status, KIRINO_OK)
     XCTAssertEqual(try read(probe.driver, count: 65536), server.body.prefix(65536))
     XCTAssertEqual(probe.driver.seek(0, whence: KIRINO_SEEK_SET).status, KIRINO_OK)
     XCTAssertEqual(try read(probe.driver, count: 65536), server.body.prefix(65536))
     XCTAssertEqual(server.requests.count, 2)
     XCTAssertTrue(
-      server.requests[1].lowercased().contains("range: bytes=0-\(server.body.count - 1)\r\n"))
+      server.requests[1].lowercased().contains("range: bytes=65536-\(server.body.count - 1)\r\n"))
     probe.driver.cancel()
     await probe.driver.join()
     XCTAssertEqual(try read(primary.driver, count: 65536), server.body.prefix(65536))

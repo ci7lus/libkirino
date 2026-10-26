@@ -58,6 +58,68 @@ KirinoRecordingTimeReason failure_reason(KirinoStatus status) {
 
 using Member = kirino::timing::RecordingObservation::Member;
 using Members = decltype(kirino::timing::RecordingObservation::members);
+using EndpointFailure = KirinoDemux::EndpointFailureEvidence;
+enum class RosterEvidence { missing, partial, complete_current };
+
+RosterEvidence selected_roster_evidence(const KirinoAnalysis &analysis,
+                                        const AVFormatContext &format, const AVProgram &program,
+                                        int64_t position) {
+  if (!analysis.current_pat)
+    return RosterEvidence::missing;
+  const auto complete = [position](const kirino::analysis::Table &table) {
+    if (position < 0 || table.published.empty() || table.invalid || table.conflict ||
+        !table.pending.empty())
+      return false;
+    return std::all_of(table.published.begin(), table.published.end(),
+                       [position](const auto &section) {
+                         return section.second.completion_offset <= uint64_t(position);
+                       });
+  };
+  const auto pat = analysis.tables.find(*analysis.current_pat);
+  if (pat == analysis.tables.end() || !complete(pat->second))
+    return RosterEvidence::partial;
+  int pmt_pid = -1;
+  for (const auto &[number, section] : pat->second.published) {
+    const auto &value =
+        std::get<kirino::broadcast::ProgramAssociationSection>(section.data->parsed);
+    if (!value.current)
+      return RosterEvidence::partial;
+    for (auto [service, pid] : value.programs)
+      if (service == program.program_num)
+        pmt_pid = pid;
+  }
+  if (pmt_pid < 0 || pmt_pid != program.pmt_pid)
+    return RosterEvidence::partial;
+  bool found = false;
+  for (const auto &[key, table] : analysis.tables) {
+    if (key.id != 2 || key.pid != pmt_pid || key.extension != program.program_num)
+      continue;
+    if (!complete(table) || table.published_version != program.pmt_version)
+      return RosterEvidence::partial;
+    for (const auto &[number, section] : table.published) {
+      const auto &value = std::get<kirino::broadcast::ProgramMapSection>(section.data->parsed);
+      if (!value.current || value.pcr_pid != program.pcr_pid)
+        return RosterEvidence::partial;
+    }
+    found = true;
+  }
+  if (!found)
+    return RosterEvidence::partial;
+  for (unsigned i = 0; i < program.nb_stream_indexes; ++i) {
+    const auto *stream = format.streams[program.stream_index[i]];
+    const auto kind = stream->codecpar->codec_type;
+    if ((kind == AVMEDIA_TYPE_AUDIO || kind == AVMEDIA_TYPE_VIDEO) &&
+        (stream->codecpar->codec_id == AV_CODEC_ID_NONE || stream->time_base.num <= 0 ||
+         stream->time_base.den <= 0))
+      return RosterEvidence::partial;
+  }
+  return RosterEvidence::complete_current;
+}
+
+void note_endpoint_failure(KirinoDemux &demux, EndpointFailure evidence) {
+  if (demux.timing_inspection && evidence > demux.endpoint_failure)
+    demux.endpoint_failure = evidence;
+}
 
 bool compatible_members(uint16_t before_service, int before_pcr, std::span<const Member> before,
                         uint16_t after_service, int after_pcr, std::span<const Member> after) {
@@ -85,9 +147,13 @@ struct EndpointPhase {
   KirinoRecordingTimeInfo time{};
   uint16_t service = 0;
   int pcr = -1;
+  int pmt_subscription_hint = -1;
   Members members{};
   size_t member_count = 0;
   bool media_ended = false;
+  RosterEvidence roster_evidence = RosterEvidence::missing;
+  EndpointFailure failure = EndpointFailure::none;
+  std::optional<int64_t> timestamp_offset90k;
   std::array<std::optional<ObservedRange>, 256> observations{};
 
   std::span<const Member> roster() const { return std::span(members).first(member_count); }
@@ -116,7 +182,9 @@ EndpointJoin continuing_end(const EndpointPhase &head, const EndpointPhase &tail
         return next < previous && uint64_t(previous) - uint64_t(next) > 1000000;
       };
       if (regressed(overlaps ? before.first : before.end, after.first) ||
-          (overlaps && regressed(before.end, after.end)))
+          (overlaps && regressed(before.end, after.end)) ||
+          (before.last_physical_offset >= 0 &&
+           after.first_physical_offset > before.last_physical_offset && after.end < before.end))
         return {std::nullopt, true};
       result.end = result.end ? std::max(*result.end, after.end) : after.end;
     }
@@ -268,8 +336,15 @@ void KirinoDemux::observe_timing(const AVPacket &packet) {
     timing.membership_changed |= roster_changed;
     if (!compatible_members(timing.service, timing.pcr_pid,
                             std::span(timing.members).first(timing.member_count), service,
-                            program->pcr_pid, std::span(members).first(count)))
+                            program->pcr_pid, std::span(members).first(count))) {
       timing.discontinuous = true;
+      if (timing_inspection)
+        note_endpoint_failure(*this, selected_roster_evidence(*analysis, *format, *program,
+                                                              io.physical_position(packet.pos)) ==
+                                             RosterEvidence::complete_current
+                                         ? EndpointFailure::incompatible_roster
+                                         : EndpointFailure::incomplete_roster);
+    }
   }
   timing.members = members;
   timing.member_count = count;
@@ -290,17 +365,22 @@ void KirinoDemux::observe_timing(const AVPacket &packet) {
   if (packet.duration > 0)
     input.duration_ticks = packet.duration;
   input.discontinuity = t.seen && t.native_epoch != epoch;
-  if (input.discontinuity)
+  if (input.discontinuity) {
     timing.discontinuous = true;
+    note_endpoint_failure(*this, EndpointFailure::timestamp_discontinuity);
+  }
   kirino::time::TimestampOutput out;
   if (t.normalizer->normalize(input, out) != kirino::time::NormalizeStatus::ok) {
     timing.invalid = true;
+    note_endpoint_failure(*this, EndpointFailure::timestamp_discontinuity);
     return;
   }
   auto dts = out.dts_us ? out.dts_us : out.pts_us;
   if (dts && t.previous_dts != INT64_MIN && *dts < t.previous_dts &&
-      uint64_t(t.previous_dts) - uint64_t(*dts) > 1000000)
+      uint64_t(t.previous_dts) - uint64_t(*dts) > 1000000) {
     timing.discontinuous = true;
+    note_endpoint_failure(*this, EndpointFailure::timestamp_discontinuity);
+  }
   if (dts)
     t.previous_dts = *dts;
   t.service = service;
@@ -501,15 +581,14 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
     }
     ProbeSource budget(*source, bytes, reads, ms - uint32_t(setup));
     auto callbacks = budget.source();
-    std::optional<int64_t> timestamp_offset90k;
-    auto phase = [&](uint64_t cap, uint64_t read_end, bool stop_at_head, EndpointPhase &endpoint) {
+    auto phase = [&](uint64_t cap, uint64_t read_end, bool stop_at_head, EndpointPhase &endpoint,
+                     uint64_t window_end, std::optional<int64_t> timestamp_offset90k) {
       budget.phase_begin = budget.reader.byte_count();
       budget.phase_limit = cap;
       budget.phase_read_end = read_end;
       budget.phase_exhausted = false;
       budget.window_begin = budget.cursor;
-      budget.window_end = budget.cursor + std::min<uint64_t>(KIRINO_RECORDING_ENDPOINT_BYTES,
-                                                             source_info.length - budget.cursor);
+      budget.window_end = window_end;
       auto elapsed =
           std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
       if (elapsed >= ms)
@@ -546,7 +625,8 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
       if (demux->header_packets_read >= 65536 && status != KIRINO_END &&
           (status == KIRINO_OK || status == KIRINO_INVALID_DATA))
         status = KIRINO_LIMIT;
-      timestamp_offset90k = demux->timestamp_offset90k;
+      endpoint.timestamp_offset90k = demux->timestamp_offset90k;
+      endpoint.failure = demux->endpoint_failure;
       auto &value = endpoint.time;
       value = demux->recording_time_info();
       if (status == KIRINO_LIMIT && demux->input) {
@@ -575,63 +655,110 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
                                         observed.first_physical_offset,
                                         observed.last_physical_offset};
       }
+      int64_t last_position = -1;
+      for (size_t m = 0; m < endpoint.member_count; ++m)
+        if (endpoint.observations[m])
+          last_position = std::max(last_position, endpoint.observations[m]->last_physical_offset);
+      for (unsigned i = 0; demux->format && i < demux->format->nb_programs; ++i) {
+        const auto *program = demux->format->programs[i];
+        if (program->program_num == endpoint.service) {
+          endpoint.pmt_subscription_hint = program->pmt_pid;
+          endpoint.roster_evidence =
+              selected_roster_evidence(*c.observer, *demux->format, *program, last_position);
+        }
+      }
       return status;
     };
     EndpointPhase head_phase{}, tail_phase{};
     auto &head = head_phase.time;
-    auto &tail = tail_phase.time;
     const bool small = source_info.length <= KIRINO_RECORDING_COMPLETE_BYTES;
     const auto head_cap = small ? bytes : std::max<uint64_t>(1, bytes / 2);
-    auto status =
-        phase(head_cap, small ? reads : std::max<uint64_t>(1, reads / 2), !small, head_phase);
+    auto status = phase(
+        head_cap, small ? reads : std::max<uint64_t>(1, reads / 2), !small, head_phase,
+        std::min<uint64_t>(source_info.length, KIRINO_RECORDING_ENDPOINT_BYTES), std::nullopt);
     *out = head;
     bool endpoints = false;
     bool tail_missing_timestamps = false;
-    if (!small && (status == KIRINO_OK || status == KIRINO_LIMIT) && !budget.reader.interrupted() &&
-        budget.reader.byte_count() + 1 < bytes && budget.reader.read_count() + 1 < reads &&
-        head.observed_start.valid && head.origin_observed) {
-      auto allowance = bytes - budget.reader.byte_count();
-      // END-relative positioning explicitly activates the independent tail.
-      // Header-probe rewinds use SET and stay within their current endpoint.
-      auto tail_size =
-          std::min<uint64_t>(source_info.length, std::min<uint64_t>(KIRINO_RECORDING_ENDPOINT_BYTES,
-                                                                    allowance * 2 / 3));
-      auto offset = source_info.length - tail_size;
-      auto sought = budget.reader.seek(-int64_t(tail_size), KIRINO_SEEK_END);
-      if (sought.status == KIRINO_OK && sought.actual_offset == int64_t(offset)) {
+    if (!small && !head.complete_input && (status == KIRINO_OK || status == KIRINO_LIMIT) &&
+        !budget.reader.interrupted() && head.observed_start.valid && head.origin_observed &&
+        head.reason != KIRINO_TIME_DISCONTINUITY) {
+      const auto maximum = std::min<uint64_t>(source_info.length, KIRINO_RECORDING_ENDPOINT_BYTES);
+      auto tail_size = std::min<uint64_t>(maximum, KIRINO_RECORDING_INITIAL_TAIL_BYTES);
+      while (budget.reader.byte_count() < bytes && budget.reader.read_count() < reads) {
+        tail_missing_timestamps = false;
+        const auto offset = source_info.length - tail_size;
+        const auto sought = budget.reader.seek(-int64_t(tail_size), KIRINO_SEEK_END);
+        if (sought.status != KIRINO_OK || sought.actual_offset != int64_t(offset)) {
+          status = sought.status == KIRINO_OK ? KIRINO_INVALID_DATA : sought.status;
+          break;
+        }
         KirinoObservationID observation{};
-        auto epoch_status = kirino_analysis_begin_epoch(c.observer, offset, &observation);
+        const auto epoch_status = kirino_analysis_begin_epoch(c.observer, offset, &observation);
         if (epoch_status != KIRINO_OK)
           return epoch_status;
+        if (head_phase.pmt_subscription_hint >= 0 && head_phase.pmt_subscription_hint < 0x1fff) {
+          const auto subscribed =
+              c.observer->assembler.subscribe(uint16_t(head_phase.pmt_subscription_hint));
+          if (subscribed != kirino::broadcast::TSSectionStatus::accepted &&
+              subscribed != kirino::broadcast::TSSectionStatus::duplicate)
+            return KIRINO_LIMIT;
+          c.observer->pmt_pids.insert(uint16_t(head_phase.pmt_subscription_hint));
+        }
         budget.cursor = offset;
-        status = phase(allowance, reads, false, tail_phase);
+        tail_phase = {};
+        status = phase(bytes - budget.reader.byte_count(), reads, false, tail_phase,
+                       source_info.length, head_phase.timestamp_offset90k);
+        const auto &tail = tail_phase.time;
+        const auto source_status = budget.reader.status();
+        if (source_status != KIRINO_OK && source_status != KIRINO_END) {
+          status = source_status;
+          break;
+        }
+        if (status != KIRINO_OK && status != KIRINO_END && status != KIRINO_INVALID_DATA &&
+            status != KIRINO_UNSUPPORTED)
+          break;
+        if (tail_phase.failure >= EndpointFailure::incompatible_roster) {
+          out->reason = KIRINO_TIME_DISCONTINUITY;
+          break;
+        }
+        const bool complete_roster =
+            tail_phase.roster_evidence == RosterEvidence::complete_current &&
+            tail_phase.failure != EndpointFailure::incomplete_roster;
         const bool compatible =
+            tail_phase.failure != EndpointFailure::incomplete_roster &&
             compatible_members(head_phase.service, head_phase.pcr, head_phase.roster(),
                                tail_phase.service, tail_phase.pcr, tail_phase.roster());
         const auto joined = continuing_end(head_phase, tail_phase);
-        const auto end = joined.end;
-        tail_missing_timestamps =
-            !tail.observed_start.valid && (status == KIRINO_INVALID_DATA || status == KIRINO_END);
-        if ((!compatible && tail_phase.member_count) || joined.discontinuous ||
-            tail.reason == KIRINO_TIME_DISCONTINUITY)
+        tail_missing_timestamps = !tail.observed_start.valid;
+        if (joined.discontinuous ||
+            (complete_roster && ((!compatible && tail_phase.member_count) ||
+                                 tail.reason == KIRINO_TIME_DISCONTINUITY))) {
           out->reason = KIRINO_TIME_DISCONTINUITY;
-        if (status == KIRINO_END && tail_phase.media_ended && compatible && end &&
+          break;
+        }
+        if (status == KIRINO_END && tail_phase.media_ended && compatible && joined.end &&
             head.reason != KIRINO_TIME_DISCONTINUITY && tail.reason != KIRINO_TIME_DISCONTINUITY &&
-            span_between(head.observed_start.value, *end)) {
+            span_between(head.observed_start.value, *joined.end)) {
           *out = head;
-          out->observed_end = micros(*end);
+          out->observed_end = micros(*joined.end);
           out->observed_end_offset = tail.observed_end_offset;
           out->tail_observation = tail.head_observation;
-          out->duration = *span_between(head.observed_start.value, *end);
+          out->duration = *span_between(head.observed_start.value, *joined.end);
           out->confidence = KIRINO_DURATION_ESTIMATED;
           out->basis = KIRINO_TIME_BOUNDED_ENDPOINTS;
           out->reason = KIRINO_TIME_INCOMPLETE;
           out->complete_input = false;
           out->known_seek_range = head.time_seek_supported;
           endpoints = true;
+          break;
         }
-      } else
-        status = sought.status == KIRINO_OK ? KIRINO_INVALID_DATA : sought.status;
+        if (tail_size == maximum)
+          break;
+        tail_size = std::min(maximum, tail_size * 2);
+      }
+      if (!endpoints && out->reason != KIRINO_TIME_DISCONTINUITY &&
+          (budget.reader.byte_count() >= bytes || budget.reader.read_count() >= reads))
+        status = KIRINO_LIMIT;
     }
     if (!endpoints && out->confidence == KIRINO_DURATION_UNKNOWN &&
         out->reason != KIRINO_TIME_DISCONTINUITY)

@@ -171,6 +171,90 @@ static std::string nested_entity(size_t depth) {
          "--\r\n";
 }
 
+static void declared_multipart_exposes_named_resources() {
+  auto budget = std::make_shared<BroadcastBudget>(64 * 1024 * 1024, 128);
+  auto bytes = wire("Content-Type: multipart/mixed; boundary=files\r\n\r\n"
+                    "--files\r\nContent-Location: startup.bml\r\n"
+                    "Content-Type: text/X-arib-bml; charset=utf-8\r\n\r\n<bml/>\r\n"
+                    "--files\r\nContent-Location: image.png\r\n"
+                    "Content-Type: image/png\r\n\r\nimage\r\n--files--\r\n");
+  for (bool compressed : {false, true}) {
+    auto module = completed(compressed ? zipped_bytes(bytes) : bytes, budget);
+    module->info.declared_type = "MULTIPART/MIXED";
+    module->info.declared_name = "container";
+    if (compressed)
+      module->compression = ModuleCompression{0, uint32_t(bytes.size())};
+    auto result = build_resources(module, *budget, normalize_limits({}));
+    CHECK_EQ(result.status, ResourceBuildStatus::available);
+    CHECK(result.content);
+    const auto &metadata = *result.content->metadata;
+    CHECK_EQ(metadata.resources.size(), 2);
+    CHECK_EQ(metadata.locator_index.at("startup.bml")[0], 0);
+    CHECK_EQ(metadata.locator_index.at("image.png")[0], 1);
+    CHECK(!metadata.locator_index.contains("container"));
+    CHECK_EQ(metadata.resources[0].mapping, ResourceMapping::entity);
+    CHECK_EQ(metadata.resources[0].content_type, std::optional<std::string>("text/x-arib-bml"));
+    CHECK_EQ(metadata.resources[0].content_type_parameters[0].second, "utf-8");
+    CHECK_EQ(metadata.resources[1].content_type, std::optional<std::string>("image/png"));
+    CHECK_EQ(std::string(reinterpret_cast<const char *>(result.content->body(0).data()),
+                         result.content->body(0).size()),
+             "<bml/>");
+    CHECK_EQ(std::string(reinterpret_cast<const char *>(result.content->body(1).data()),
+                         result.content->body(1).size()),
+             "image");
+  }
+}
+
+static void declared_multipart_requires_a_complete_entity() {
+  auto budget = std::make_shared<BroadcastBudget>(64 * 1024 * 1024, 128);
+  for (std::string_view bytes : {"raw",
+                                 "--p\r\nContent-Location: startup.bml\r\n"
+                                 "Content-Type: text/plain\r\n\r\nbody\r\n--p--\r\n",
+                                 "Content-Type: multipart/mixed; boundary=p\r\nbody",
+                                 "Content-Type: multipart/mixed\r\n\r\nbody",
+                                 "Content-Type: multipart/mixed; boundary=\"p\r\n\r\nbody",
+                                 "Content-Type: text/plain\r\n\r\nbody",
+                                 "Content-Type: multipart/mixed; boundary=p\r\n\r\n"
+                                 "--p\r\nContent-Location: startup.bml\r\n"
+                                 "Content-Type: text/plain\r\n\r\nbody\r\n",
+                                 "Content-Type: multipart/mixed; boundary=p\r\n\r\n"
+                                 "--p\r\nContent-Location: startup.bml\r\n"
+                                 "Content-Type: text/plain\r\n\r\nbody\r\n"
+                                 "--p\r\nContent-Type: image/png\r\n\r\nimage\r\n--p--\r\n"}) {
+    auto module = completed(wire(bytes), budget);
+    module->info.declared_type = "multipart/mixed";
+    auto result = build_resources(module, *budget, normalize_limits({}));
+    CHECK_EQ(result.status, ResourceBuildStatus::malformed);
+    CHECK_EQ(result.reason, CarouselDiagnosticReason::entity_malformed);
+    CHECK(!result.content);
+  }
+}
+
+static void declared_multipart_obeys_entity_limits() {
+  auto budget = std::make_shared<BroadcastBudget>(64 * 1024 * 1024, 128);
+  auto limits = normalize_limits({});
+  limits.max_multipart_depth = 1;
+  auto build = [&](std::string_view bytes) {
+    auto module = completed(wire(bytes), budget);
+    module->info.declared_type = "multipart/mixed";
+    return build_resources(module, *budget, limits);
+  };
+  CHECK(build(nested_entity(1)).content);
+  auto too_deep = build(nested_entity(2));
+  CHECK_EQ(too_deep.status, ResourceBuildStatus::capacity_exceeded);
+  CHECK_EQ(too_deep.reason, CarouselDiagnosticReason::entity_depth_limit);
+  CHECK(!too_deep.content);
+  limits.max_module_resources = 1;
+  auto too_many = build("Content-Type: multipart/mixed; boundary=p\r\n\r\n"
+                        "--p\r\nContent-Location: startup.bml\r\n"
+                        "Content-Type: text/plain\r\n\r\nbody\r\n"
+                        "--p\r\nContent-Location: image.png\r\n"
+                        "Content-Type: image/png\r\n\r\nimage\r\n--p--\r\n");
+  CHECK_EQ(too_many.status, ResourceBuildStatus::capacity_exceeded);
+  CHECK_EQ(too_many.reason, CarouselDiagnosticReason::multipart_part_limit);
+  CHECK(!too_many.content);
+}
+
 static void multipart_is_transactional() {
   auto budget = std::make_shared<BroadcastBudget>(64 * 1024 * 1024, 128);
   auto limits = normalize_limits({});
@@ -363,6 +447,9 @@ int main() {
     mime_and_inflate_baseline();
     compressed_module_is_exact_and_bounded();
     multipart_is_transactional();
+    declared_multipart_exposes_named_resources();
+    declared_multipart_requires_a_complete_entity();
+    declared_multipart_obeys_entity_limits();
     std::cout << "broadcast resources baseline passed; zlib " << zlibVersion() << '\n';
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

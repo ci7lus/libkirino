@@ -496,7 +496,7 @@ ResourceBuildResult build_resources(std::shared_ptr<const CompletedModule> modul
     bool opaque = false;
     {
       BroadcastEntity root;
-      const bool direct = content->module->info.declared_type.has_value();
+      bool direct = content->module->info.declared_type.has_value();
       if (direct) {
         std::string type;
         bool capacity = false;
@@ -507,12 +507,20 @@ ResourceBuildResult build_resources(std::shared_ptr<const CompletedModule> modul
                                : ResourceBuildStatus::malformed,
                       capacity ? CarouselDiagnosticReason::entity_metadata_limit
                                : CarouselDiagnosticReason::entity_malformed);
-        root.status = EntityStatus::parsed;
-        root.content_type = std::move(type);
-        root.body = content->bytes;
-      } else {
+        direct = !type.starts_with("multipart/");
+        if (direct) {
+          root.status = EntityStatus::parsed;
+          root.content_type = std::move(type);
+          root.body = content->bytes;
+        }
+      }
+      if (!direct) {
         root = parse_entity(content->bytes, parser_limits, parser_budget, 0, reason, out.capacity,
                             parser_cap, CarouselDiagnosticReason::entity_metadata_limit, 0);
+        if (content->module->info.declared_type && root.status != EntityStatus::capacity_exceeded &&
+            (root.status != EntityStatus::parsed || !root.content_type ||
+             !root.content_type->starts_with("multipart/")))
+          return fail(ResourceBuildStatus::malformed, CarouselDiagnosticReason::entity_malformed);
         constexpr std::string_view header_prefix = "content-";
         const bool looks_like_header =
             content->bytes.size() >= header_prefix.size() &&

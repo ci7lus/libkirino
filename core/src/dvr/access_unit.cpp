@@ -88,7 +88,8 @@ std::optional<AACFrameProbe::Header> AACFrameProbe::parse(std::span<const uint8_
   auto header = size_t(bytes[1] & 1 ? 7 : 9);
   if (size <= header || size > 8191)
     return {};
-  return Header{size, header, uint16_t((bytes[1] & 8) << 8 | bytes[2] << 3 | bytes[3] >> 6),
+  return Header{size, header,
+                uint16_t((bytes[1] & 8) << 8 | (bytes[2] & 0xfd) << 3 | bytes[3] >> 6),
                 uint8_t((bytes[2] & 1) << 2 | bytes[3] >> 6)};
 }
 

@@ -129,7 +129,7 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
       let metrics = await h.session.observation()
       if counts.0 > before.audio + 1 && counts.1 > before.video + 1,
         metrics.nativeProducedAudioBuffers > resumed.nativeProducedAudioBuffers,
-        metrics.audioSamples > resumed.audioSamples
+        metrics.audioSamples > resumed.audioSamples, metrics.audioCoversClock
       {
         break
       }
@@ -158,9 +158,10 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
     if let first = accepted.1.first, let last = accepted.1.last {
       XCTAssertGreaterThan(last.seconds, first.seconds)
     }
+    XCTAssertTrue(observation.audioCoversClock)
     if let first = accepted.0.first, let firstVideo = accepted.1.first {
-      XCTAssertLessThan(abs(first.seconds - firstVideo.seconds), 0.2)
       XCTAssertGreaterThanOrEqual(first.seconds, Double(timestampOffset ?? 0) / 90000)
+      XCTAssertGreaterThanOrEqual(firstVideo.seconds, Double(timestampOffset ?? 0) / 90000)
     }
     let selected = await h.session.audioSelectionSnapshot
     XCTAssertEqual(selected.availability, .available)

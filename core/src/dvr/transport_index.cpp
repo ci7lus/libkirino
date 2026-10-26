@@ -195,8 +195,8 @@ std::optional<int64_t> TransportIndex::timestamp(Program &p, uint64_t raw) {
 
 void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint64_t end) {
   auto &pes = track.pes;
-  if (!pes.pts || !program.pcr || !program.pcr_offset || !pat_.complete(retained_begin_) ||
-      !program.pmt.complete(retained_begin_))
+  if (!pes.pts || !program.pcr || !program.pcr_offset || !pat_.complete(0) ||
+      !program.pmt.complete(0))
     return;
   auto pts = timestamp(program, *pes.pts);
   if (!pts)

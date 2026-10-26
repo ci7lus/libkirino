@@ -686,6 +686,27 @@ void test_periodic_pce_and_video_rap_do_not_drop_completed_pes_receipts() {
   kirino_dvr_release(d);
 }
 
+void test_aac_private_bit_does_not_change_frame_configuration() {
+  auto first = stereo_adts();
+  auto second = first;
+  second[2] ^= 2;
+  first.insert(first.end(), second.begin(), second.end());
+  check_aac_fragments(first, 400, 400);
+  auto pce = pce_adts();
+  auto next = pce;
+  next[2] ^= 2;
+  pce.insert(pce.end(), next.begin(), next.end());
+  check_aac_fragments(pce, 3, 5);
+  kirino::dvr::AACFrameProbe probe;
+  auto config = pce_adts();
+  probe.append(config, {188, 0, 1});
+  probe.append(config, {376, 188, 1});
+  CHECK(probe.proof().random_access);
+  probe.append(Bytes{0xff, 0xf1, 0x4e, 0, 0x01, 0x1f, 0xfc, 0xe0}, {564, 376, 1});
+  CHECK(probe.proof().random_access);
+  CHECK_EQ(probe.proof().bootstrap_offset, 188u);
+}
+
 int main() {
   try {
     test_repeated_complete_tables_replace_evicted_bootstrap_occurrence();
@@ -717,7 +738,8 @@ int main() {
     test_aac_false_sync_and_partial_eof_do_not_create_proof();
     test_aac_framing_obeys_fixed_budget();
     test_periodic_pce_and_video_rap_do_not_drop_completed_pes_receipts();
-    std::cout << "dvr_index: 29 passed\n";
+    test_aac_private_bit_does_not_change_frame_configuration();
+    std::cout << "dvr_index: 30 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "access_unit.hpp"
+#include "transport/pes_timestamp.hpp"
 #include <algorithm>
 #include <vector>
 
@@ -259,11 +260,7 @@ bool PESProbe::append(std::span<const uint8_t> bytes) {
     return false;
   }
   if (stored >= payload_offset && (prefix[7] & 0x80) && prefix[8] >= 5) {
-    auto p = prefix.data() + 9;
-    if ((p[0] & 1) && (p[2] & 1) && (p[4] & 1) &&
-        (p[0] >> 4) == ((prefix[7] & 0xc0) == 0xc0 ? 3 : 2))
-      pts = uint64_t((p[0] >> 1) & 7) << 30 | uint64_t(p[1]) << 22 | uint64_t(p[2] >> 1) << 15 |
-            uint64_t(p[3]) << 7 | p[4] >> 1;
+    pts = kirino::transport::read_pes_pts(std::span<const uint8_t, 5>(prefix.data() + 9, 5));
   }
   if (expected && received >= *expected) {
     completed = true;

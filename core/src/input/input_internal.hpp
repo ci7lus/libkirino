@@ -82,8 +82,8 @@ struct InputClassification {
   uint32_t candidates = 0, inner_reason = 0;
   size_t leading_bytes = 0, packets = 0;
 };
-
-InputClassification classify_input(std::span<const uint8_t>);
+enum class ProbeBoundary { more, finite_end };
+InputClassification classify_input(std::span<const uint8_t>, ProbeBoundary);
 } // namespace kirino
 
 struct KirinoInput {

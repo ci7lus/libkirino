@@ -154,6 +154,35 @@ void test_mpeg2_h264_aac_bootstrap_uses_original_packets() {
   }
 }
 
+void test_pts_prefix_tolerance_preserves_dvr_ranges_and_original_positions() {
+  for (unsigned prefix : {1u, 2u, 3u}) {
+    for (int bad_marker : {-1, 0, 2, 4}) {
+      auto d = make_dvr();
+      Stream s;
+      s.headers();
+      s.pcr(90000);
+      const auto at = s.pes(90000, mpeg2());
+      const auto payload = at + 5 + s.bytes[at + 4];
+      s.bytes[payload + 9] = uint8_t((s.bytes[payload + 9] & 15) | (prefix << 4));
+      if (bad_marker >= 0)
+        s.bytes[payload + 9 + bad_marker] &= 0xfe;
+      s.pcr(180000);
+      size_t used = 0;
+      feed(d, s, used);
+      CHECK_EQ(kirino_dvr_finish(d, KIRINO_DVR_INPUT_ENDED), KIRINO_OK);
+      auto snap = snapshot(d);
+      const auto *v = kirino_dvr_snapshot_view(snap.get());
+      CHECK_EQ(v->range_count, bad_marker < 0 ? 1u : 0u);
+      if (bad_marker < 0) {
+        CHECK_EQ(d->index->points().front().position.pts90k, 90000);
+        CHECK_EQ(d->index->points().front().pes_offset, at);
+        CHECK_EQ(d->index->points().front().bootstrap->begin, 0u);
+      }
+      kirino_dvr_release(d);
+    }
+  }
+}
+
 void test_non_rap_complete_pes_extends_playable_range() {
   auto d = make_dvr();
   Stream s;
@@ -737,6 +766,7 @@ int main() {
     test_unproven_final_pes_is_not_a_seek_point();
     test_open_gop_preroll_does_not_present_unresolved_leading_b_frames();
     test_mpeg2_h264_aac_bootstrap_uses_original_packets();
+    test_pts_prefix_tolerance_preserves_dvr_ranges_and_original_positions();
     test_non_rap_complete_pes_extends_playable_range();
     test_cc_gap_and_scrambled_pes_do_not_join_old_clock();
     test_pce_original_packet_is_part_of_later_audio_bootstrap();
@@ -763,7 +793,7 @@ int main() {
     test_periodic_pce_and_video_rap_do_not_drop_completed_pes_receipts();
     test_aac_private_bit_does_not_change_frame_configuration();
     test_aac_large_pes_and_maximum_frames_keep_stream_provenance();
-    std::cout << "dvr_index: 31 passed\n";
+    std::cout << "dvr_index: 33 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

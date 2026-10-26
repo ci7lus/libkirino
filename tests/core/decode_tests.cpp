@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "../../apple/Sources/KirinoAppleBridge/codec_recovery.hpp"
+#include "decode/decoder_internal.hpp"
 #include "ts_fixture.hpp"
 #include <functional>
 #include <iostream>
@@ -164,6 +166,310 @@ static void finite_decode() {
   CHECK(surround.layout == KIRINO_LAYOUT_5_1_BACK || surround.layout == KIRINO_LAYOUT_5_1_SIDE);
 }
 
+struct VideoRecoveryOutput {
+  size_t errors = 0;
+  std::vector<int64_t> pts;
+};
+
+static void damaged_h264_preserves_references() {
+  fixture::MemorySource memory(load("avc-stereo"));
+  auto source = memory.source();
+  KirinoDemux *raw_demux = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, nullptr, &raw_demux), KIRINO_OK);
+  Demux demux(raw_demux, kirino_demux_destroy);
+  KirinoCatalog *raw_catalog = nullptr;
+  CHECK_EQ(kirino_demux_catalog(raw_demux, &raw_catalog), KIRINO_OK);
+  Catalog catalog(raw_catalog, kirino_catalog_release);
+  auto *catalog_view = kirino_catalog_view(raw_catalog);
+  auto *track = std::find_if(catalog_view->tracks, catalog_view->tracks + catalog_view->track_count,
+                             [](const auto &t) { return t.codec == KIRINO_CODEC_H264; });
+  CHECK(track != catalog_view->tracks + catalog_view->track_count);
+  std::vector<Packet> packets;
+  for (;;) {
+    KirinoPacket *raw = nullptr;
+    auto status = kirino_demux_next(raw_demux, &raw);
+    if (status == KIRINO_END)
+      break;
+    CHECK_EQ(status, KIRINO_OK);
+    Packet packet(raw, kirino_packet_release);
+    if (packet->view.track_id == track->track_id)
+      packets.push_back(std::move(packet));
+  }
+  CHECK_EQ(packets.size(), 25u);
+  auto run = [&](bool direct, bool damage, uint64_t epoch, KirinoDecoder *d) {
+    VideoRecoveryOutput output;
+    auto collect = [&] {
+      for (unsigned attempt = 0;; ++attempt) {
+        CHECK_LE(attempt, 256u);
+        if (direct) {
+          auto *raw = av_frame_alloc();
+          CHECK(raw);
+          std::unique_ptr<AVFrame, void (*)(AVFrame *)> frame(
+              raw, [](AVFrame *f) { av_frame_free(&f); });
+          auto status = avcodec_receive_frame(d->context, raw);
+          if (status == AVERROR(EAGAIN) || status == AVERROR_EOF)
+            break;
+          if (status == AVERROR_INVALIDDATA) {
+            ++output.errors;
+            continue;
+          }
+          CHECK_EQ(status, 0);
+          CHECK(!(raw->flags & AV_FRAME_FLAG_CORRUPT));
+          CHECK(raw->pts != AV_NOPTS_VALUE);
+          output.pts.push_back(av_rescale_q(raw->pts, d->context->pkt_timebase, {1, 90000}));
+        } else {
+          KirinoFrame *raw = nullptr;
+          auto status = kirino_decoder_receive(d, &raw);
+          Frame frame(raw, kirino_frame_release);
+          if (status == KIRINO_AGAIN || status == KIRINO_END)
+            break;
+          if (status == KIRINO_INVALID_DATA) {
+            ++output.errors;
+            continue;
+          }
+          CHECK_EQ(status, KIRINO_OK);
+          const auto &view = *kirino_frame_view(raw);
+          CHECK(view.pts.valid);
+          CHECK_EQ(view.epoch, epoch);
+          CHECK_EQ(view.source_pts.epoch, epoch);
+          output.pts.push_back(av_rescale_q(view.pts.value, {1, view.pts.timescale}, {1, 90000}));
+        }
+      }
+    };
+    for (size_t i = 0; i < packets.size(); ++i) {
+      KirinoPacket packet;
+      packet.native = av_packet_clone(packets[i]->native);
+      CHECK(packet.native);
+      packet.view = packets[i]->view;
+      packet.view.epoch = epoch;
+      packet.view.pts.epoch = packet.view.dts.epoch = packet.view.duration.epoch = epoch;
+      if (damage && i == 10) {
+        CHECK_EQ(av_packet_make_writable(packet.native), 0);
+        std::fill_n(packet.native->data, packet.native->size, 0xff);
+      }
+      for (unsigned attempt = 0;; ++attempt) {
+        CHECK_LE(attempt, 256u);
+        if (direct) {
+          auto status = avcodec_send_packet(d->context, packet.native);
+          if (status == AVERROR(EAGAIN)) {
+            collect();
+            continue;
+          }
+          if (status == AVERROR_INVALIDDATA)
+            ++output.errors;
+          else
+            CHECK_EQ(status, 0);
+        } else {
+          auto status = kirino_decoder_send(d, &packet);
+          if (status == KIRINO_AGAIN) {
+            collect();
+            continue;
+          }
+          if (status == KIRINO_INVALID_DATA)
+            ++output.errors;
+          else
+            CHECK_EQ(status, KIRINO_OK);
+        }
+        break;
+      }
+      collect();
+    }
+    CHECK_EQ(direct ? avcodec_send_packet(d->context, nullptr) : int(kirino_decoder_drain(d)), 0);
+    collect();
+    return output;
+  };
+  auto create = [&] {
+    KirinoDecoder *raw = nullptr;
+    KirinoDecodeConfig config{};
+    config.video_path = KIRINO_DECODE_SOFTWARE;
+    CHECK_EQ(kirino_decoder_create(track, &config, &raw), KIRINO_OK);
+    return Decoder(raw, kirino_decoder_destroy);
+  };
+  auto reference = create();
+  auto expected = run(true, true, 0, reference.get());
+  CHECK_EQ(expected.errors, 1u);
+  CHECK_EQ(expected.pts.size(), 24u);
+  auto actual_decoder = create();
+  auto actual = run(false, true, 0, actual_decoder.get());
+  std::cout << "damaged H264 direct=" << expected.pts.size() << " libkirino=" << actual.pts.size()
+            << '\n';
+  CHECK_EQ(actual.errors, expected.errors);
+  CHECK_EQ(actual.pts, expected.pts);
+  kirino_decoder_reset(actual_decoder.get(), 7);
+  auto reset = run(false, false, 7, actual_decoder.get());
+  CHECK_EQ(reset.errors, 0u);
+  CHECK_EQ(reset.pts.size(), 25u);
+}
+
+static void codec_receive_error_advances_input() {
+  using namespace kirino::apple;
+  using namespace std::chrono_literals;
+  CodecRecovery pump;
+  std::vector<CodecOperation> calls;
+  auto call = [&](CodecOperation op) {
+    calls.push_back(op);
+    return CodecCallResult{op == CodecOperation::receive ? KIRINO_INVALID_DATA : KIRINO_OK, 1us};
+  };
+  CHECK_EQ(pump.advance(10, false, 1024, 5s, call).status, KIRINO_INVALID_DATA);
+  CHECK_EQ(calls.size(), 1u);
+  for (unsigned wait = 0; wait < 20; ++wait)
+    CHECK_EQ(pump.advance({}, false, 1024, 5s, call).status, KIRINO_AGAIN);
+  CHECK_EQ(calls.size(), 1u);
+  auto sent = pump.advance(10, false, 1024, 5s, call);
+  CHECK_EQ(sent.status, KIRINO_OK);
+  CHECK_EQ(sent.event, CodecEvent::packet);
+  CHECK_EQ(calls.back(), CodecOperation::send);
+}
+
+static void codec_fault_cycle_is_finite() {
+  using namespace kirino::apple;
+  using namespace std::chrono_literals;
+  CodecRecovery pump;
+  size_t sends = 0, receives = 0;
+  auto fault = [&](CodecOperation op) {
+    if (op == CodecOperation::send)
+      ++sends;
+    else
+      ++receives;
+    return CodecCallResult{op == CodecOperation::receive ? KIRINO_INVALID_DATA : KIRINO_AGAIN};
+  };
+  KirinoStatus status = KIRINO_OK;
+  for (unsigned step = 0; step < 300 && status != KIRINO_LIMIT; ++step) {
+    status = pump.advance(10, false, 100000, 5s, fault).status;
+    CHECK(status == KIRINO_INVALID_DATA || status == KIRINO_AGAIN || status == KIRINO_LIMIT);
+  }
+  CHECK_EQ(status, KIRINO_LIMIT);
+  CHECK_GT(sends, 0u);
+  CHECK_GT(receives, 0u);
+  CHECK_LE(sends + receives, 256u);
+}
+
+static void codec_active_recovery_budgets() {
+  using namespace kirino::apple;
+  using namespace std::chrono_literals;
+  auto damage = [](CodecOperation op) {
+    return CodecCallResult{op == CodecOperation::receive ? KIRINO_AGAIN : KIRINO_INVALID_DATA, 1ms};
+  };
+  CodecRecovery bytes;
+  CHECK_EQ(bytes.advance(10, false, 20, 5s, damage).status, KIRINO_INVALID_DATA);
+  CHECK_EQ(bytes.advance(10, false, 20, 5s, damage).status, KIRINO_LIMIT);
+  CodecRecovery active;
+  CHECK_EQ(active.advance(10, false, 10000, 3ms, damage).status, KIRINO_INVALID_DATA);
+  CHECK_EQ(active.advance(10, false, 10000, 3ms, damage).status, KIRINO_LIMIT);
+}
+
+static void codec_frame_and_packet_progress() {
+  using namespace kirino::apple;
+  using namespace std::chrono_literals;
+  CodecRecovery pump;
+  auto receive_error = [](CodecOperation) { return CodecCallResult{KIRINO_INVALID_DATA}; };
+  auto blocked = [](CodecOperation op) {
+    return CodecCallResult{op == CodecOperation::receive ? KIRINO_INVALID_DATA : KIRINO_AGAIN};
+  };
+  CHECK_EQ(pump.advance(10, false, 30, 3ms, receive_error).status, KIRINO_INVALID_DATA);
+  for (unsigned i = 0; i < 100; ++i)
+    CHECK(pump.advance(10, false, 30, 3ms, blocked).status != KIRINO_LIMIT);
+  auto sent = pump.advance(10, false, 30, 3ms, [](CodecOperation op) {
+    return CodecCallResult{op == CodecOperation::send ? KIRINO_OK : KIRINO_AGAIN};
+  });
+  CHECK_EQ(sent.event, CodecEvent::packet);
+  for (unsigned i = 0; i < 100; ++i)
+    CHECK(pump.advance(10, false, 30, 3ms, blocked).status != KIRINO_LIMIT);
+  auto frame = pump.advance(10, false, 30, 3ms, [](CodecOperation op) {
+    return CodecCallResult{op == CodecOperation::receive ? KIRINO_OK : KIRINO_AGAIN};
+  });
+  if (frame.event != CodecEvent::frame)
+    frame =
+        pump.advance(10, false, 30, 3ms, [](CodecOperation) { return CodecCallResult{KIRINO_OK}; });
+  CHECK_EQ(frame.event, CodecEvent::frame);
+  auto damage = [](CodecOperation op) {
+    return CodecCallResult{op == CodecOperation::receive ? KIRINO_AGAIN : KIRINO_INVALID_DATA, 1ms};
+  };
+  CHECK_EQ(pump.advance(10, false, 30, 3ms, damage).status, KIRINO_INVALID_DATA);
+}
+
+static void codec_drain_and_cancel() {
+  using namespace kirino::apple;
+  using namespace std::chrono_literals;
+  CodecRecovery pump;
+  CHECK_EQ(pump.advance({}, false, 1024, 5s,
+                        [](CodecOperation) { return CodecCallResult{KIRINO_INVALID_DATA}; })
+               .status,
+           KIRINO_INVALID_DATA);
+  size_t calls = 0;
+  auto cancelled = pump.advance(10, false, 1024, 5s, [&](CodecOperation) {
+    ++calls;
+    return CodecCallResult{KIRINO_CANCELLED};
+  });
+  CHECK_EQ(cancelled.status, KIRINO_CANCELLED);
+  CHECK_EQ(calls, 1u);
+  auto drain = pump.advance({}, true, 1024, 5s, [](CodecOperation op) {
+    CHECK_EQ(op, CodecOperation::drain);
+    return CodecCallResult{KIRINO_OK};
+  });
+  CHECK_EQ(drain.event, CodecEvent::drain);
+  CHECK(pump.drain_sent);
+  auto frame = pump.advance({}, true, 1024, 5s, [](CodecOperation op) {
+    CHECK_EQ(op, CodecOperation::receive);
+    return CodecCallResult{KIRINO_OK};
+  });
+  CHECK_EQ(frame.event, CodecEvent::frame);
+  CHECK_EQ(
+      pump.advance({}, true, 1024, 5s, [](CodecOperation) { return CodecCallResult{KIRINO_END}; })
+          .event,
+      CodecEvent::end);
+  CHECK(pump.ended);
+}
+
+static void codec_waits_preserve_recovery_and_fatal_errors() {
+  using namespace kirino::apple;
+  using namespace std::chrono_literals;
+  CodecRecovery pump;
+  auto damage = [](CodecOperation op) {
+    return CodecCallResult{op == CodecOperation::receive ? KIRINO_AGAIN : KIRINO_INVALID_DATA, 1us};
+  };
+  CHECK_EQ(pump.advance(10, false, 100, 1ms, damage).status, KIRINO_INVALID_DATA);
+  for (unsigned step = 0; step < 1000; ++step) {
+    CHECK_EQ(pump.advance({}, false, 100, 1ms,
+                          [](CodecOperation op) {
+                            CHECK_EQ(op, CodecOperation::receive);
+                            return CodecCallResult{KIRINO_AGAIN};
+                          })
+                 .status,
+             KIRINO_AGAIN);
+  }
+  for (auto fatal : {KIRINO_NO_MEMORY, KIRINO_UNSUPPORTED, KIRINO_IO_ERROR})
+    CHECK_EQ(pump.advance({}, false, 100, 1ms,
+                          [&](CodecOperation) { return CodecCallResult{fatal, 10s}; })
+                 .status,
+             fatal);
+  CHECK_EQ(pump.advance(10, false, 100, 1ms,
+                        [](CodecOperation op) {
+                          CHECK_EQ(op, CodecOperation::receive);
+                          return CodecCallResult{KIRINO_OK, 1us};
+                        })
+               .event,
+           CodecEvent::frame);
+}
+
+static void codec_drain_fault_cycle_is_finite() {
+  using namespace kirino::apple;
+  using namespace std::chrono_literals;
+  CodecRecovery pump;
+  size_t calls = 0;
+  KirinoStatus status = KIRINO_OK;
+  for (unsigned step = 0; step < 300 && status != KIRINO_LIMIT; ++step)
+    status = pump.advance({}, true, 1024, 5s,
+                          [&](CodecOperation op) {
+                            ++calls;
+                            return CodecCallResult{
+                                op == CodecOperation::receive ? KIRINO_INVALID_DATA : KIRINO_AGAIN};
+                          })
+                 .status;
+  CHECK_EQ(status, KIRINO_LIMIT);
+  CHECK_EQ(calls, 256u);
+}
+
 static void explicit_hardware() {
   KirinoDecodeConfig config{};
   config.video_path = KIRINO_DECODE_REQUIRE_HARDWARE;
@@ -178,6 +484,15 @@ int main(int argc, char **argv) {
   int failed = 0;
   for (const auto &[name, test] : std::vector<std::pair<const char *, std::function<void()>>>{
            {"finite_decode", finite_decode},
+           {"codec_receive_error_advances_input", codec_receive_error_advances_input},
+           {"codec_fault_cycle_is_finite", codec_fault_cycle_is_finite},
+           {"codec_active_recovery_budgets", codec_active_recovery_budgets},
+           {"codec_frame_and_packet_progress", codec_frame_and_packet_progress},
+           {"codec_drain_and_cancel", codec_drain_and_cancel},
+           {"codec_waits_preserve_recovery_and_fatal_errors",
+            codec_waits_preserve_recovery_and_fatal_errors},
+           {"codec_drain_fault_cycle_is_finite", codec_drain_fault_cycle_is_finite},
+           {"damaged_h264_preserves_references", damaged_h264_preserves_references},
            {"explicit_hardware", explicit_hardware},
            {"audio_gap_and_damage", audio_gap_and_damage},
            {"truncated_pce_recovers_audio", truncated_pce_recovers_audio},

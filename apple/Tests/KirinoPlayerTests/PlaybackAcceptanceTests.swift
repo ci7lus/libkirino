@@ -243,6 +243,11 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
           ? CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee
             .mChannelsPerFrame
             ?? 0 : 0
+        if id == "caption_si_crc", let timeline, media.kind == .video {
+          let image = try await timeline.render(
+            at: PlaybackTime(value: 1600, timescale: 1000))
+          result.captionBefore = !image.regions.isEmpty
+        }
         if id == "pmt_caption", let timeline, media.kind == .video {
           let seconds = CMTimeGetSeconds(
             CMSampleBufferGetPresentationTimeStamp(media.sample))
@@ -301,8 +306,9 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
           "\(id) \(kind) did not recover")
       }
       if id == "caption_si_crc" {
-        XCTAssertTrue(
-          result.diagnostics.contains(5), "caption error was not reported locally")
+        XCTAssertFalse(
+          result.diagnostics.contains(5), "caption CRC alone must not reject usable text")
+        XCTAssertTrue(result.captionBefore, "CRC-damaged caption body must remain usable")
       }
     }
   }

@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "broadcast/raw_journal.hpp"
+#include "si/detail/section_assembler.hpp"
+#include "si/detail/table_parser.hpp"
+#include "si/detail/time_table.hpp"
+#include "si/si_internal.hpp"
 #include "si/si_work.hpp"
 #include "si_fixture.hpp"
 #include <cstring>
@@ -254,14 +259,312 @@ void caption_component_timing_is_owned() {
   CHECK_EQ(c[4].data_component_id, 0x12);
   CHECK(!c[4].has_caption_timing);
 }
+
+std::span<const std::byte> wire_bytes(const Bytes &wire) {
+  return {reinterpret_cast<const std::byte *>(wire.data()), wire.size()};
+}
+
+void repair_crc(Bytes &wire) {
+  wire.resize(wire.size() - 4);
+  checksum(wire);
+}
+
+void opaque_versions_replace_complete_generations() {
+  using namespace kirino::broadcast;
+  ProgramAssociationCatalog pat_catalog;
+  ProgramMapCatalog pmt_catalog;
+  ProgramMapIdentity identity{7, 42, 100, 0x100};
+  auto a = analysis();
+  for (uint8_t version : {10, 9, 26, 11, 31, 0}) {
+    CHECK_EQ(pat_catalog.ingest(wire_bytes(pat(version))), TSSectionStatus::accepted);
+    CHECK_EQ(pat_catalog.snapshot()->version, version);
+    auto map = pmt();
+    map[5] = uint8_t(0xc1 | (version << 1));
+    repair_crc(map);
+    CHECK_EQ(pmt_catalog.ingest(identity, wire_bytes(map)), TSSectionStatus::accepted);
+    CHECK_EQ(pmt_catalog.snapshot()->version, version);
+    auto service = sdt(version);
+    a->accept({.pid = 0x11, .bytes = {wire_bytes(service).begin(), wire_bytes(service).end()}});
+    CHECK_EQ(a->tables.begin()->second.published_version, version);
+  }
+  auto part = [](uint8_t version, uint8_t number) {
+    return section(0, 42, version, number, 1, {0, uint8_t(100 + number), 0xe1, number});
+  };
+  CHECK_EQ(pat_catalog.ingest(wire_bytes(part(20, 0))), TSSectionStatus::incomplete);
+  CHECK_EQ(pat_catalog.snapshot()->version, 0);
+  CHECK_EQ(pat_catalog.ingest(wire_bytes(part(3, 1))), TSSectionStatus::incomplete);
+  CHECK_EQ(pat_catalog.snapshot()->version, 0);
+  CHECK_EQ(pat_catalog.ingest(wire_bytes(part(3, 0))), TSSectionStatus::accepted);
+  CHECK_EQ(pat_catalog.snapshot()->version, 3);
+  auto conflict = part(3, 0);
+  conflict[9] = 99;
+  repair_crc(conflict);
+  CHECK_EQ(pat_catalog.ingest(wire_bytes(conflict)), TSSectionStatus::conflict);
+  CHECK_EQ(pat_catalog.snapshot()->version, 3);
+}
+
+void map_versions_keep_old_complete_and_isolate_pending() {
+  using namespace kirino::broadcast;
+  ProgramMapCatalog catalog;
+  ProgramMapIdentity identity{7, 42, 100, 0x100};
+  auto part = [](uint8_t version, uint8_t number, uint8_t last) {
+    return section(2, 100, version, number, last,
+                   {0xe1, 1, 0xf0, 0, 0x1b, 0xe1, uint8_t(1 + number), 0xf0, 0});
+  };
+  for (uint8_t version : {10, 9, 26, 11}) {
+    CHECK_EQ(catalog.ingest(identity, wire_bytes(part(version, 0, 0))), TSSectionStatus::accepted);
+    CHECK_EQ(catalog.snapshot()->version, version);
+  }
+  CHECK_EQ(catalog.ingest(identity, wire_bytes(part(27, 0, 1))), TSSectionStatus::incomplete);
+  CHECK_EQ(catalog.ingest(identity, wire_bytes(part(8, 1, 1))), TSSectionStatus::incomplete);
+  CHECK_EQ(catalog.snapshot()->version, 11);
+  CHECK_EQ(catalog.ingest(identity, wire_bytes(part(11, 0, 0))), TSSectionStatus::duplicate);
+  CHECK_EQ(catalog.ingest(identity, wire_bytes(part(8, 0, 1))), TSSectionStatus::accepted);
+  CHECK_EQ(catalog.snapshot()->version, 8);
+  CHECK_EQ(catalog.snapshot()->components.size(), 2u);
+  auto bad = part(9, 0, 0);
+  bad.back() ^= 1;
+  CHECK_EQ(catalog.ingest(identity, wire_bytes(bad)), TSSectionStatus::malformed);
+  CHECK_EQ(catalog.snapshot()->version, 8);
+  auto next = part(9, 0, 0);
+  next[5] &= 0xfe;
+  repair_crc(next);
+  CHECK_EQ(catalog.ingest(identity, wire_bytes(next)), TSSectionStatus::unsupported);
+  CHECK_EQ(catalog.snapshot()->version, 8);
+  auto other = identity;
+  other.pmt_pid = 0x101;
+  CHECK_EQ(catalog.ingest(other, wire_bytes(part(8, 0, 0))), TSSectionStatus::accepted);
+  CHECK_EQ(catalog.snapshot()->identity, other);
+}
+
+void si_versions_isolate_pending_and_keep_neighbors() {
+  auto a = analysis();
+  auto accept = [&](Bytes wire) {
+    a->accept({.pid = 0x12, .bytes = {wire_bytes(wire).begin(), wire_bytes(wire).end()}});
+  };
+  for (uint8_t version : {10, 9, 26, 11}) {
+    accept(eit(0, version));
+    accept(eit(1, version));
+    CHECK_EQ(a->tables.begin()->second.published_version, version);
+  }
+  accept(eit(0, 27));
+  accept(eit(1, 8));
+  CHECK_EQ(a->tables.begin()->second.published_version, 11);
+  CHECK_EQ(a->tables.begin()->second.pending.size(), 1u);
+  accept(eit(0, 11));
+  CHECK_EQ(a->tables.begin()->second.pending.size(), 1u);
+  accept(eit(0, 8));
+  CHECK_EQ(a->tables.begin()->second.published_version, 8);
+  for (const auto &[number, section] : a->tables.begin()->second.published) {
+    (void)number;
+    CHECK_EQ(std::get<kirino::si::EitSnapshot>(section.data->parsed).version_number, 8);
+  }
+}
+
+void reserved_sdt_keeps_services() {
+  auto wire = sdt();
+  wire[10] = 0;
+  repair_crc(wire);
+  auto result = kirino::si::parse_sdt(wire_bytes(wire));
+  CHECK(result.valid());
+  CHECK_EQ(result.snapshot->services.size(), 1u);
+  CHECK(result.snapshot->services[0].service_name.has_value());
+  wire.back() ^= 1;
+  CHECK(!kirino::si::parse_sdt(wire_bytes(wire)).valid());
+}
+
+void raw_known_si_masks_reserved_fields() {
+  for (uint8_t id : {0x40, 0x41, 0x42, 0x46, 0x4a, 0x4e, 0x4f, 0x50, 0x6f}) {
+    auto wire = section(id, 42, 0, 0, 0, Bytes(6, 0));
+    wire[1] &= 0x8f;
+    wire[5] &= 0x3f;
+    repair_crc(wire);
+    kirino::broadcast::RawSection result;
+    CHECK(!kirino::broadcast::validate_raw(wire_bytes(wire), result));
+    wire[1] &= 0x7f;
+    repair_crc(wire);
+    CHECK(kirino::broadcast::validate_raw(wire_bytes(wire), result).has_value());
+  }
+  for (uint8_t id : {0xc4, 0x3b}) {
+    auto wire = section(id, 42, 0, 0, 0, Bytes(6, 0));
+    wire[1] &= 0x8f;
+    repair_crc(wire);
+    kirino::broadcast::RawSection result;
+    CHECK(kirino::broadcast::validate_raw(wire_bytes(wire), result).has_value());
+  }
+}
+
+void bounded_service_descriptor_keeps_neighbors() {
+  auto wire = sdt();
+  wire.insert(wire.end() - 4, 0xaa);
+  ++wire[2];
+  ++wire[15];
+  ++wire[17];
+  repair_crc(wire);
+  auto parsed = kirino::si::parse_sdt(wire_bytes(wire));
+  CHECK(parsed.valid());
+  CHECK(parsed.snapshot->services[0].service_name.has_value());
+  Bytes payload{0, 7,   0xff, 0,    100, 0xff, 0x80, 5, 0x48, 3, 1,    20, 0,
+                0, 101, 0xff, 0x80, 7,   0x48, 5,    1, 0,    2, 0x0e, 'Z'};
+  parsed = kirino::si::parse_sdt(wire_bytes(section(0x42, 42, 0, 0, 0, payload)));
+  CHECK(parsed.valid());
+  CHECK_EQ(parsed.snapshot->services.size(), 2u);
+  CHECK(!parsed.snapshot->services[0].service_name);
+  CHECK(parsed.snapshot->services[1].service_name.has_value());
+}
+
+void inconsistent_pf_topology_keeps_events() {
+  auto wire = eit();
+  wire[13] = 0;
+  repair_crc(wire);
+  auto result = kirino::si::parse_eit(wire_bytes(wire));
+  CHECK(result.valid());
+  CHECK_EQ(result.snapshot->events.size(), 1u);
+  CHECK(result.snapshot->partial);
+  CHECK(!result.snapshot->complete);
+  wire[6] = 2;
+  repair_crc(wire);
+  CHECK(!kirino::si::parse_eit(wire_bytes(wire)).valid());
+  wire = eit();
+  wire[0] = 0x50;
+  wire[12] = 0;
+  wire[13] = 0;
+  repair_crc(wire);
+  result = kirino::si::parse_eit(wire_bytes(wire));
+  CHECK(result.valid());
+  CHECK_EQ(result.snapshot->events.size(), 1u);
+  CHECK(result.snapshot->partial);
+  CHECK(!result.snapshot->complete);
+}
+
+void event_local_invalid_clock_and_long_duration() {
+  auto wire = eit();
+  wire[18] = 0x2a;
+  repair_crc(wire);
+  auto result = kirino::si::parse_eit(wire_bytes(wire));
+  CHECK(result.valid());
+  CHECK_EQ(result.snapshot->events[0].start_time.state, kirino::si::TimeState::unknown);
+  CHECK_EQ(result.snapshot->events[0].descriptors.size(), 1u);
+  auto neighbor = eit(1);
+  wire.insert(wire.end() - 4, neighbor.begin() + 14, neighbor.end() - 4);
+  auto length = wire.size() - 3;
+  wire[1] = uint8_t(0xb0 | (length >> 8));
+  wire[2] = uint8_t(length);
+  repair_crc(wire);
+  result = kirino::si::parse_eit(wire_bytes(wire));
+  CHECK(result.valid());
+  CHECK_EQ(result.snapshot->events.size(), 2u);
+  CHECK_EQ(result.snapshot->events[0].start_time.state, kirino::si::TimeState::unknown);
+  CHECK_EQ(result.snapshot->events[1].start_time.state, kirino::si::TimeState::valid);
+  wire = eit();
+  wire[21] = 0x49;
+  repair_crc(wire);
+  result = kirino::si::parse_eit(wire_bytes(wire));
+  CHECK(result.valid());
+  CHECK_EQ(result.snapshot->events[0].duration_seconds.value(), 49u * 3600u + 30u * 60u);
+  wire[21] = 0x2a;
+  repair_crc(wire);
+  result = kirino::si::parse_eit(wire_bytes(wire));
+  CHECK(result.valid());
+  CHECK(!result.snapshot->events[0].duration_seconds);
+}
+
+void bounded_event_descriptors_keep_typed_values() {
+  for (auto bytes : {descriptor(0x4d, {'j', 'p', 'n', 2, 0x0e, 'P', 0, 0xaa}),
+                     descriptor(0x50, {0xf2, 1, 1, 'j', 'p', 'n'}), descriptor(0x54, Bytes(16, 0)),
+                     descriptor(0x4e, {0, 'j', 'p', 'n', 0, 0, 0xaa}),
+                     descriptor(0x4e, {0x10, 'j', 'p', 'n', 0, 0})}) {
+    auto result = kirino::si::parse_eit(wire_bytes(information(bytes)));
+    CHECK(result.valid());
+    CHECK_EQ(result.snapshot->events[0].descriptors[0].support,
+             kirino::si::SupportStatus::supported);
+  }
+}
+
+void time_clock_independent_of_reserved_and_optional_fields() {
+  kirino::si::TotSnapshot value;
+  auto wire = tot();
+  wire[1] = 0;
+  wire[8] = 0;
+  repair_crc(wire);
+  CHECK_EQ(kirino::si::parse_tot(wire_bytes(wire), value), kirino::si::ParseStatus::ok);
+  auto expected = value.unix_time_seconds;
+  wire = tot();
+  wire.insert(wire.end() - 4, {0x58, 2, 0});
+  wire[2] += 3;
+  wire[9] = 3;
+  repair_crc(wire);
+  CHECK_EQ(kirino::si::parse_tot(wire_bytes(wire), value), kirino::si::ParseStatus::ok);
+  CHECK_EQ(value.unix_time_seconds, expected);
+  wire[5] = 0x2a;
+  repair_crc(wire);
+  CHECK_EQ(kirino::si::parse_tot(wire_bytes(wire), value), kirino::si::ParseStatus::malformed);
+  wire = tdt();
+  wire[1] = 0;
+  CHECK_EQ(kirino::si::parse_tdt(wire_bytes(wire), value), kirino::si::ParseStatus::ok);
+  auto a = analysis();
+  a->accept({.pid = 0x14, .bytes = {wire_bytes(wire).begin(), wire_bytes(wire).end()}});
+  CHECK(a->broadcast_time.valid);
+  wire[5] = 0x2a;
+  a->accept({.pid = 0x14, .bytes = {wire_bytes(wire).begin(), wire_bytes(wire).end()}});
+  CHECK_EQ(a->broadcast_time.value, expected);
+  wire = tot();
+  wire.back() ^= 1;
+  CHECK_EQ(kirino::si::parse_tot(wire_bytes(wire), value), kirino::si::ParseStatus::crc_mismatch);
+  wire = tot();
+  wire.pop_back();
+  CHECK_EQ(kirino::si::parse_tot(wire_bytes(wire), value), kirino::si::ParseStatus::truncated);
+}
+
+void known_arib_controls_keep_text() {
+  auto kanji = kirino::si::decode_arib(wire_bytes(Bytes{0x1b, 0x24, 0x42, 0x46, 0x7c}), 4096);
+  CHECK_EQ(kanji.decode_status, kirino::si::TextDecodeStatus::decoded);
+  CHECK_EQ(kanji.utf8.size(), 3u);
+  for (uint8_t control :
+       {0x00, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x18, 0x1e, 0x1f, 0x80, 0x87, 0x88}) {
+    auto text = kirino::si::decode_arib(wire_bytes(Bytes{0x0e, 'A', control, 'B'}), 4096);
+    CHECK_EQ(text.utf8.size(), 6u);
+    CHECK_EQ(text.decode_status, kirino::si::TextDecodeStatus::decoded_with_fallback);
+  }
+}
+
+void large_raw_sdt_matches_typed_capacity() {
+  Bytes payload{0, 7, 0xff};
+  for (uint8_t n = 0; n < 5; ++n) {
+    append(payload, {0, uint8_t(100 + n), 0xff, 0x81, 1, 0xee, 255});
+    append(payload, Bytes(255, 0));
+  }
+  auto wire = section(0x42, 42, 0, 0, 0, payload);
+  CHECK(kirino::si::parse_sdt(wire_bytes(wire)).valid());
+  kirino::broadcast::RawSection result;
+  CHECK(!kirino::broadcast::validate_raw(wire_bytes(wire), result));
+  auto oversized = section(0x42, 42, 0, 0, 0, Bytes(4090, 0));
+  CHECK(kirino::broadcast::validate_raw(wire_bytes(oversized), result).has_value());
+  kirino::si::ParseCaps caps;
+  caps.max_raw_bytes = 1024;
+  CHECK_EQ(kirino::si::parse_sdt(wire_bytes(wire), caps).status,
+           kirino::si::ParseStatus::capacity_exceeded);
+}
 } // namespace
 
 int main() {
+  opaque_versions_replace_complete_generations();
+  map_versions_keep_old_complete_and_isolate_pending();
+  si_versions_isolate_pending_and_keep_neighbors();
+  reserved_sdt_keeps_services();
+  raw_known_si_masks_reserved_fields();
+  bounded_service_descriptor_keeps_neighbors();
+  inconsistent_pf_topology_keeps_events();
+  event_local_invalid_clock_and_long_duration();
+  bounded_event_descriptors_keep_typed_values();
+  time_clock_independent_of_reserved_and_optional_fields();
+  known_arib_controls_keep_text();
+  large_raw_sdt_matches_typed_capacity();
   rich_views_and_ownership();
   incomplete_fragments_and_text();
   absence_requires_complete_receipt_and_preserves_old_version();
   actual_other_and_unchanged_work();
   service_details_keep_scope_and_network_identity();
   caption_component_timing_is_owned();
-  std::cout << "si_information: 6/6 cases passed\n";
+  std::cout << "si_information: 18/18 cases passed\n";
 }

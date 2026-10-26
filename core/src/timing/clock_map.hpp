@@ -4,9 +4,11 @@
 #include "kirino/timing.h"
 #include "si/si_internal.hpp"
 #include "timestamp_domain.hpp"
+#include <algorithm>
 #include <array>
 #include <deque>
 #include <map>
+#include <span>
 
 namespace kirino::timing {
 using kirino::analysis::Reservation;
@@ -128,12 +130,37 @@ class ClockJournal {
     uint8_t table = 0;
     std::unique_ptr<Reservation> reservation;
   };
+  enum class PayloadContinuity { next, duplicate, gap };
+
+  struct PayloadHistory {
+    std::array<uint8_t, 184> bytes{};
+    size_t size = 0;
+    int cc = -1;
+    bool start = false;
+
+    PayloadContinuity compare(std::span<const uint8_t> payload, int next_cc,
+                              bool next_start) const {
+      if (cc < 0)
+        return PayloadContinuity::next;
+      if (cc == next_cc && start == next_start && size == payload.size() &&
+          std::equal(payload.begin(), payload.end(), bytes.begin()))
+        return PayloadContinuity::duplicate;
+      return ((cc + 1) & 15) == next_cc ? PayloadContinuity::next : PayloadContinuity::gap;
+    }
+
+    void remember(std::span<const uint8_t> payload, int next_cc, bool next_start) {
+      std::copy(payload.begin(), payload.end(), bytes.begin());
+      size = payload.size();
+      cc = next_cc;
+      start = next_start;
+    }
+  };
 
   struct PES {
     std::array<uint8_t, 264> data{};
+    PayloadHistory continuity;
     size_t used = 0, wanted = 9;
     uint64_t offset = 0, pts_offset = 0, sequence = 0;
-    int cc = -1;
     bool active = false;
     std::unique_ptr<Reservation> reservation;
   };
@@ -199,7 +226,7 @@ class ClockJournal {
     PCRPoint first{}, last{};
     kirino::time::TimestampNormalizer time{{{1, 90000}, 33}};
     std::optional<uint64_t> raw;
-    int payload_cc = -1;
+    PayloadHistory continuity;
   };
 
   std::optional<OriginPCR> origin_pcr;

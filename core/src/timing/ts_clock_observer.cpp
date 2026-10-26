@@ -2,6 +2,7 @@
 #include "catalog/catalog_internal.hpp"
 #include "clock_map.hpp"
 #include "input/input_internal.hpp"
+#include "transport/pes_timestamp.hpp"
 #include <algorithm>
 using namespace kirino::timing;
 using namespace kirino::analysis;
@@ -290,16 +291,9 @@ void ClockJournal::publish_pts(PES &header, uint16_t pid) {
   auto flags = (b[7] >> 6) & 3;
   if (flags != 2 && flags != 3)
     return;
-  auto read_stamp = [&](size_t n) -> std::optional<uint64_t> {
-    if ((b[n] & 0xc1) != 1 || !(b[n + 2] & 1) || !(b[n + 4] & 1) || !(b[n] & 0x30) ||
-        (b[n] >> 5) > flags)
-      return {};
-    return (uint64_t((b[n] >> 1) & 7) << 30) | (uint64_t(b[n + 1]) << 22) |
-           (uint64_t(b[n + 2] >> 1) << 15) | (uint64_t(b[n + 3]) << 7) | (b[n + 4] >> 1);
-  };
   if (b[8] < 5)
     return;
-  auto pts = read_stamp(9);
+  auto pts = kirino::transport::read_pes_pts(std::span<const uint8_t, 5>(b.data() + 9, 5));
   if (!pts)
     return;
   if (origin && !origin_continuity_lost && head_pts_count < head_pts.size()) {
@@ -370,15 +364,8 @@ void ClockJournal::observe_pes(std::span<const uint8_t> payload, uint64_t offset
         analysis.budget, Usage{0, sizeof(PES) + 96, sizeof(PES) + 96, 0});
     found = pes.emplace(pid, std::move(value)).first;
   }
-  if (found->second.cc == cc)
-    return;
-  if (found->second.cc >= 0 && uint8_t((found->second.cc + 1) & 15) != cc) {
-    discontinuity();
-    observe_pes(payload, offset, payload_offset, sequence, pid, cc, start);
-    return;
-  }
   auto &h = found->second;
-  h.cc = cc;
+  h.continuity.remember(payload, cc, start);
   if (start) {
     h.used = 0;
     h.wanted = 9;
@@ -445,10 +432,14 @@ void ClockJournal::observe(std::span<const uint8_t> packet, uint64_t offset, uin
     auto control = (packet[3] >> 4) & 3;
     const bool flag = (control & 2) && packet[4] && (packet[5] & 0x80);
     const int cc = packet[3] & 15;
+    const size_t pos = (control & 2) ? 5 + packet[4] : 4;
+    const bool has_payload = (control & 1) && pos < packet.size();
+    const auto continuity =
+        has_payload ? candidate.continuity.compare(packet.subspan(pos), cc, (packet[1] & 0x40) != 0)
+                    : PayloadContinuity::next;
     if ((packet[1] & 0x80) || (packet[3] & 0xc0) || !control ||
         ((control & 2) && packet[4] > 183) || (!first && flag) ||
-        ((control & 1) && candidate.payload_cc >= 0 && cc != candidate.payload_cc &&
-         cc != ((candidate.payload_cc + 1) & 15)) ||
+        continuity == PayloadContinuity::gap ||
         (pcr && candidate.raw &&
          ((pcr->base - *candidate.raw) & ((uint64_t(1) << 33) - 1)) >= (uint64_t(1) << 32)) ||
         ((control & 2) && packet[4] && (packet[5] & 0x10) && !pcr)) {
@@ -458,8 +449,8 @@ void ClockJournal::observe(std::span<const uint8_t> packet, uint64_t offset, uin
       recent_count = recent_head = 0;
       return;
     }
-    if (control & 1)
-      candidate.payload_cc = cc;
+    if (has_payload)
+      candidate.continuity.remember(packet.subspan(pos), cc, (packet[1] & 0x40) != 0);
     if (!pcr)
       return;
     auto us = normalize_pcr(candidate.time, *pcr);
@@ -495,6 +486,7 @@ void ClockJournal::observe(std::span<const uint8_t> packet, uint64_t offset, uin
     return;
   }
   size_t pos = 4;
+  std::optional<WirePCR> pcr;
   if (control & 2) {
     auto length = packet[4];
     if (length > 183) {
@@ -505,15 +497,28 @@ void ClockJournal::observe(std::span<const uint8_t> packet, uint64_t offset, uin
     if (length && packet[5] & 0x80)
       discontinuity();
     if (length && (packet[5] & 0x10) && pid == pcr_pid) {
-      auto pcr = read_pcr(packet);
+      pcr = read_pcr(packet);
       if (!pcr) {
         discontinuity();
         return;
       }
-      observe_pcr(pcr->base, pcr->extension, offset + 6);
     }
   }
-  if ((control & 1) && pos < 188)
+  bool duplicate = false;
+  const bool has_payload = (control & 1) && pos < 188;
+  if (has_payload) {
+    auto previous = pes.find(pid);
+    if (previous != pes.end()) {
+      const auto continuity = previous->second.continuity.compare(
+          packet.subspan(pos), packet[3] & 15, (packet[1] & 0x40) != 0);
+      duplicate = continuity == PayloadContinuity::duplicate;
+      if (continuity == PayloadContinuity::gap)
+        discontinuity();
+    }
+  }
+  if (pcr)
+    observe_pcr(pcr->base, pcr->extension, offset + 6);
+  if (has_payload && !duplicate)
     observe_pes(packet.subspan(pos), offset, offset + pos, sequence, pid, packet[3] & 15,
                 (packet[1] & 0x40) != 0);
 }

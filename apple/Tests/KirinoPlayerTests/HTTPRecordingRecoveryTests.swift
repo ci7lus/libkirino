@@ -6,6 +6,163 @@ import XCTest
 @testable import KirinoPlayer
 
 final class HTTPRecordingRecoveryTests: XCTestCase, @unchecked Sendable {
+  func testInterruptedSegmentRecoversFromAcceptedByteAfterNormalSegment() async throws {
+    let server = try HTTPFixtureServer(
+      .shortRange, size: 32771,
+      responseModes: [2: .rangeTruncated], maximumRangeBytes: 8192)
+    defer { server.stop() }
+    let input = HTTPInput(request: .init(url: server.url, kind: .recording), capacity: 4096)
+    defer { input.cancel() }
+    _ = try await input.open()
+    let (bytes, failure) = await drain(input)
+    XCTAssertEqual(bytes, server.body)
+    XCTAssertNil(failure)
+    let starts = [0, 8192, 12288, 20480, 28672]
+    XCTAssertEqual(server.requests.count, starts.count)
+    for (request, start) in zip(server.requests, starts) {
+      XCTAssertTrue(request.lowercased().contains("range: bytes=\(start)-\r\n"))
+    }
+    XCTAssertEqual(server.bodyBytesSentByRequest.values.reduce(0, +), server.body.count)
+    XCTAssertEqual(input.bytesFetched, server.body.count)
+  }
+
+  func testCompletedShortSegmentsDoNotConsumeInterruptionRetryBudget() async throws {
+    let server = try HTTPFixtureServer(.shortRange, size: 32771)
+    defer { server.stop() }
+    let input = HTTPInput(request: .init(url: server.url, kind: .recording), capacity: 65536)
+    defer { input.cancel() }
+    _ = try await input.open()
+    let joined = expectation(description: "all segments complete without consumer reads")
+    Task {
+      await input.join()
+      joined.fulfill()
+    }
+    await fulfillment(of: [joined], timeout: 3)
+    let (bytes, failure) = await drain(input)
+    XCTAssertEqual(bytes, server.body)
+    XCTAssertNil(failure)
+    XCTAssertEqual(server.requests.count, 5)
+  }
+
+  func testEveryShortSegmentChecksIdentityAndRangeBeforeExposure() async throws {
+    let target = try HTTPFixtureServer(.range, size: 65536)
+    defer { target.stop() }
+    for mode in [
+      HTTPFixtureServer.Mode.reopenChanged, .reopenLength,
+      .redirect, .sameOriginRedirect, .wrongRange, .ignored, .nonAuthoritative,
+    ] {
+      let server = try HTTPFixtureServer(
+        .range, size: 65536, redirect: target.url,
+        responseModes: [3: mode], maximumRangeBytes: 8192)
+      defer { server.stop() }
+      let input = HTTPInput(request: .init(url: server.url, kind: .recording), capacity: 4096)
+      defer { input.cancel() }
+      _ = try await input.open()
+      let (bytes, failure) = await drain(input)
+      XCTAssertEqual(bytes, server.body.prefix(16384), "\(mode)")
+      inputAssertEqual(failure, mode == .wrongRange ? .ioError : .sourceChanged)
+      XCTAssertEqual(server.requests.count, mode == .sameOriginRedirect ? 4 : 3, "\(mode)")
+      inputAssertEqual(await InputTestDriver.read(input), .failure(failure ?? .ioError))
+      await input.join()
+    }
+    XCTAssertEqual(target.requests.count, 1)
+  }
+
+  func testShortSegmentMayOmitETagAfterMatchingStrongIfRange() async throws {
+    let server = try HTTPFixtureServer(
+      .range, size: 32771,
+      responseModes: [3: .conditionalRange], maximumRangeBytes: 8192)
+    defer { server.stop() }
+    let input = HTTPInput(request: .init(url: server.url, kind: .recording), capacity: 4096)
+    defer { input.cancel() }
+    _ = try await input.open()
+    let original = input.identityWitness
+    let (bytes, failure) = await drain(input)
+    XCTAssertNil(failure)
+    XCTAssertEqual(bytes, server.body)
+    XCTAssertEqual(input.identityWitness, original)
+    XCTAssertEqual(server.requests.count, 5)
+    for (index, request) in server.requests.enumerated() {
+      XCTAssertTrue(request.lowercased().contains("range: bytes=\(index * 8192)-\r\n"))
+      if index > 0 { XCTAssertTrue(request.lowercased().contains("if-range: \"fixture-v1\"\r\n")) }
+    }
+    XCTAssertEqual(input.bytesFetched, server.body.count)
+    XCTAssertEqual(server.bodyBytesSentByRequest.values.reduce(0, +), server.body.count)
+  }
+
+  func testExcessBodyAfterShortSegmentsPreservesTerminalFailure() async throws {
+    let server = try HTTPFixtureServer(
+      .range, size: 65536,
+      responseModes: [3: .overlongRange], maximumRangeBytes: 8192)
+    defer { server.stop() }
+    let input = HTTPInput(request: .init(url: server.url, kind: .recording), capacity: 4096)
+    defer { input.cancel() }
+    _ = try await input.open()
+    let first = await InputTestDriver.read(input, maximum: 13)
+    inputAssertEqual(first, .bytes(server.body.prefix(13), offset: 0))
+    let (bytes, failure) = await drain(input, startingAt: 13)
+    XCTAssertEqual(bytes, server.body.subdata(in: 13..<24576))
+    inputAssertEqual(failure, .ioError)
+    inputAssertEqual(await InputTestDriver.read(input), .failure(.ioError))
+    await input.join()
+    XCTAssertEqual(server.requests.count, 3)
+  }
+
+  func testCancelBetweenShortSegmentsPreventsNextRequest() async throws {
+    let server = try HTTPFixtureServer(.shortRange, size: 65536)
+    defer { server.stop() }
+    let headers = RecoveryHeaders(holdRecovery: true)
+    let input = HTTPInput(
+      request: .init(
+        url: server.url, kind: .recording,
+        headers: { await headers.next() }))
+    _ = try await input.open()
+    try await waitUntil { await headers.calls == 2 }
+    input.cancel()
+    await headers.release()
+    await input.join()
+    inputAssertEqual(await InputTestDriver.read(input), .failure(.cancelled))
+    XCTAssertEqual(server.requests.count, 1)
+  }
+
+  func testSeekBetweenShortSegmentsDiscardsOldCursor() async throws {
+    let server = try HTTPFixtureServer(.shortRange, size: 65536)
+    defer { server.stop() }
+    let headers = RecoveryHeaders(holdRecovery: true)
+    let input = HTTPInput(
+      request: .init(
+        url: server.url, kind: .recording,
+        headers: { await headers.next() }))
+    defer { input.cancel() }
+    _ = try await input.open()
+    try await waitUntil { await headers.calls == 2 }
+    XCTAssertEqual(input.seek(32768, whence: KIRINO_SEEK_SET).actual_offset, 32768)
+    await headers.release()
+    let (bytes, failure) = await drain(input, startingAt: 32768)
+    XCTAssertEqual(bytes, server.body.suffix(from: 32768))
+    XCTAssertNil(failure)
+    XCTAssertEqual(server.requests.count, 5)
+    XCTAssertFalse(server.requests.contains { $0.lowercased().contains("range: bytes=8192-") })
+    XCTAssertTrue(server.requests[1].lowercased().contains("authorization: bearer 3"))
+  }
+
+  func testShortSegmentCancellationJoinsWithFullBuffer() async throws {
+    let server = try HTTPFixtureServer(.shortRange, size: 65536)
+    defer { server.stop() }
+    let input = HTTPInput(request: .init(url: server.url, kind: .recording), capacity: 4096)
+    _ = try await input.open()
+    try await waitUntil { input.peakBufferBytes == 4096 }
+    input.cancel()
+    let joined = expectation(description: "cancelled short segment joined")
+    Task {
+      await input.join()
+      joined.fulfill()
+    }
+    await fulfillment(of: [joined], timeout: 3)
+    inputAssertEqual(await InputTestDriver.read(input), .failure(.cancelled))
+    XCTAssertEqual(server.requests.count, 1)
+  }
+
   func testFullRingDisconnectContinuesFromAcceptedBytes() async throws {
     let server = try HTTPFixtureServer(.rangeDelayed, size: 128 * 1024, initialBytes: 32768)
     defer { server.stop() }

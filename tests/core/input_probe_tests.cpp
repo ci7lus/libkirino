@@ -35,6 +35,80 @@ void leading_damage() {
   CHECK_EQ(input.info().leading_bytes, 9);
 }
 
+void packet_local_header_errors_do_not_hide_ts_framing() {
+  for (size_t stride : {188, 192, 204}) {
+    for (bool invalid_adaptation : {false, true}) {
+      auto bytes = ts(stride, 30);
+      for (size_t n = 4; n < 30; n += 5) {
+        auto at = n * stride + (stride == 192 ? 4 : 0);
+        bytes[at + 3] = invalid_adaptation ? 0x30 : 0;
+        if (invalid_adaptation)
+          bytes[at + 4] = 184;
+      }
+      for (size_t chunk : {7, 4096}) {
+        Source source(bytes);
+        source.chunk = chunk;
+        Input input(source);
+        CHECK_EQ(kirino_input_probe(input.handle), KIRINO_OK);
+        CHECK_EQ(input.info().outer, stride == 188   ? KIRINO_OUTER_TS188
+                                     : stride == 192 ? KIRINO_OUTER_TS192
+                                                     : KIRINO_OUTER_TS204);
+      }
+    }
+  }
+}
+
+void sustained_stride_resolves_a_short_competing_island() {
+  auto bytes = ts(188, 5);
+  append(bytes, Bytes(204, 0));
+  append(bytes, ts(192, 5));
+  append(bytes, Bytes(204, 0));
+  append(bytes, ts(188, 32));
+  Source source(bytes);
+  Input input(source);
+  CHECK_EQ(kirino_input_probe(input.handle), KIRINO_OK);
+  CHECK_EQ(input.info().outer, KIRINO_OUTER_TS188);
+  CHECK_EQ(input.info().leading_bytes, 5u * 188 + 5u * 192 + 408u);
+  auto reader = kirino_input_source(input.handle);
+  Bytes replayed;
+  uint8_t buffer[137];
+  for (;;) {
+    auto result = reader.read(reader.context, buffer, sizeof buffer);
+    if (result.status == KIRINO_END)
+      break;
+    CHECK_EQ(result.status, KIRINO_OK);
+    CHECK_EQ(result.physical_offset, replayed.size());
+    replayed.insert(replayed.end(), buffer, buffer + result.count);
+  }
+  CHECK_EQ(replayed, bytes);
+}
+
+void four_complete_packets_are_identified_only_at_finite_eof() {
+  for (size_t stride : {188, 192, 204}) {
+    for (size_t chunk : {7, 4096}) {
+      Source source(ts(stride, 4));
+      source.chunk = chunk;
+      Input input(source);
+      CHECK_EQ(kirino_input_probe(input.handle), KIRINO_OK);
+      CHECK_EQ(input.info().packet_count, 4u);
+      CHECK_EQ(input.info().outer, stride == 188   ? KIRINO_OUTER_TS188
+                                   : stride == 192 ? KIRINO_OUTER_TS192
+                                                   : KIRINO_OUTER_TS204);
+    }
+    Source live(ts(stride, 4));
+    live.finite = false;
+    Input input(live);
+    CHECK_EQ(kirino_input_probe(input.handle), KIRINO_IO_ERROR);
+  }
+  auto bytes = ts(188, 5);
+  append(bytes, Bytes(204, 0));
+  append(bytes, ts(192, 5));
+  Source ambiguous(bytes);
+  Input input(ambiguous);
+  CHECK_EQ(kirino_input_probe(input.handle), KIRINO_END);
+  CHECK_EQ(input.info().outer, KIRINO_OUTER_UNKNOWN);
+}
+
 void tlv_only() {
   Bytes bytes = tlv(0xfe, {1, 2, 3});
   pad_tlv(bytes);
@@ -157,7 +231,8 @@ void hints_do_not_override() {
 }
 
 void eof_and_false_sync() {
-  for (auto bytes : {Bytes{}, Bytes{0x47}, ts(188, 2), Bytes(1000, 0x47)}) {
+  for (auto bytes :
+       {Bytes{}, Bytes{0x47}, ts(188, 2), Bytes(940, 0x47), Bytes(1000, 0x47), Bytes(4096, 0x47)}) {
     Source source(bytes);
     Input input(source);
     CHECK_EQ(kirino_input_probe(input.handle), KIRINO_END);
@@ -332,28 +407,32 @@ void classification_is_stable() {
 }
 
 int main(int argc, char **argv) {
-  std::pair<const char *, void (*)()> cases[]{{"ts188_192_204_fragmented", ts_fragmentation},
-                                              {"leading_damage", leading_damage},
-                                              {"tlv_without_mmt", tlv_only},
-                                              {"tlv_with_mmt", udp_mmt},
-                                              {"compressed_mmt", compressed_mmt},
-                                              {"missing_context", missing_context},
-                                              {"malformed_inner", malformed_inner},
-                                              {"extension_bounds", extension_bounds},
-                                              {"context_eviction", context_eviction},
-                                              {"ambiguous_candidates", ambiguity},
-                                              {"hint_mismatch", hints_do_not_override},
-                                              {"short_eof_false_sync", eof_and_false_sync},
-                                              {"byte_read_limits", byte_read_limits},
-                                              {"nonseekable_prefix_once", prefix_once},
-                                              {"retained_reader", retained_reader},
-                                              {"deadline_cancel", deadline_cancel},
-                                              {"invalid_callback", malformed_callback},
-                                              {"source_identity", identity_ownership},
-                                              {"tlv_lengths_null", tlv_lengths_and_null_validation},
-                                              {"unsupported_profile", unsupported_inner_profile},
-                                              {"replay_seek_cancel", replay_seek_and_cancel},
-                                              {"stable_classification", classification_is_stable}};
+  std::pair<const char *, void (*)()> cases[]{
+      {"ts188_192_204_fragmented", ts_fragmentation},
+      {"leading_damage", leading_damage},
+      {"packet_local_errors", packet_local_header_errors_do_not_hide_ts_framing},
+      {"sustained_stride", sustained_stride_resolves_a_short_competing_island},
+      {"finite_four_packet_eof", four_complete_packets_are_identified_only_at_finite_eof},
+      {"tlv_without_mmt", tlv_only},
+      {"tlv_with_mmt", udp_mmt},
+      {"compressed_mmt", compressed_mmt},
+      {"missing_context", missing_context},
+      {"malformed_inner", malformed_inner},
+      {"extension_bounds", extension_bounds},
+      {"context_eviction", context_eviction},
+      {"ambiguous_candidates", ambiguity},
+      {"hint_mismatch", hints_do_not_override},
+      {"short_eof_false_sync", eof_and_false_sync},
+      {"byte_read_limits", byte_read_limits},
+      {"nonseekable_prefix_once", prefix_once},
+      {"retained_reader", retained_reader},
+      {"deadline_cancel", deadline_cancel},
+      {"invalid_callback", malformed_callback},
+      {"source_identity", identity_ownership},
+      {"tlv_lengths_null", tlv_lengths_and_null_validation},
+      {"unsupported_profile", unsupported_inner_profile},
+      {"replay_seek_cancel", replay_seek_and_cancel},
+      {"stable_classification", classification_is_stable}};
   size_t failed = 0, executed = 0;
   for (auto [name, run] : cases) {
     if (argc > 1 && std::string_view(name) != argv[1])

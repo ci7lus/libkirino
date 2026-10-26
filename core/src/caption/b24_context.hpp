@@ -29,6 +29,7 @@ struct Languages {
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <vector>
@@ -118,13 +119,13 @@ struct Assembly {
       clear();
       return KIRINO_ARIB_CAPTION_DECODE_ERROR;
     };
-    if (n < 10 || p[0] != (kind ? 0x81 : 0x80) || p[1] != 0xff)
+    if (n < 8 || p[0] != (kind ? 0x81 : 0x80) || p[1] != 0xff)
       return invalid();
     size_t start = 3 + (p[2] & 15);
-    if (start > n || n - start < 7)
+    if (start > n || n - start < 5)
       return invalid();
     size_t bytes = size_t(p[start + 3]) << 8 | p[start + 4];
-    if (bytes != n - start - 7 || crc(p + start, bytes + 7) != 0)
+    if (bytes > n - start - 5)
       return invalid();
     uint8_t dgi = p[start] >> 2, ver = p[start] & 3, link = p[start + 1], end = p[start + 2];
     if (!((dgi <= 8) || (dgi >= 0x20 && dgi <= 0x28)) || link > end)
@@ -299,46 +300,48 @@ inline bool drcs(const uint8_t *p, size_t n, uint8_t parameter,
   return offset == n;
 }
 
-inline bool units(const uint8_t *p, size_t n, bool management,
-                  std::vector<std::pair<uint32_t, std::vector<uint8_t>>> &definitions) {
+struct ParsedUnits {
+  std::vector<uint8_t> bytes;
+  std::vector<std::pair<uint32_t, std::vector<uint8_t>>> definitions;
+  bool complete = true;
+};
+
+inline bool units(const uint8_t *p, size_t n, bool management, ParsedUnits &out) {
   size_t offset = 0;
   while (offset < n) {
     if (n - offset < 5 || p[offset] != 0x1f)
       return false;
+    const auto begin = offset;
     uint8_t parameter = p[offset + 1];
     size_t bytes = u24(p + offset + 2);
     offset += 5;
     if (bytes > n - offset)
       return false;
-    if (management && (parameter == 0x28 || parameter == 0x2c || parameter == 0x35))
-      return false;
-    if ((parameter == 0x30 || parameter == 0x31) &&
-        !drcs(p + offset, bytes, parameter, definitions))
-      return false;
+    bool accepted = !(management && (parameter == 0x28 || parameter == 0x2c || parameter == 0x35));
+    if (parameter == 0x30 || parameter == 0x31) {
+      std::vector<std::pair<uint32_t, std::vector<uint8_t>>> candidate;
+      accepted = drcs(p + offset, bytes, parameter, candidate);
+      if (accepted)
+        out.definitions.insert(out.definitions.end(), std::make_move_iterator(candidate.begin()),
+                               std::make_move_iterator(candidate.end()));
+    }
+    if (accepted && bytes)
+      out.bytes.insert(out.bytes.end(), p + begin, p + offset + bytes);
+    out.complete &= accepted;
     offset += bytes;
   }
   return true;
 }
 
-inline bool parse(const Group &group, Languages &catalog, size_t &loop,
-                  std::vector<std::pair<uint32_t, std::vector<uint8_t>>> &definitions) {
+inline bool parse(const Group &group, Languages &catalog, size_t &loop, ParsedUnits &parsed) {
   const auto &b = group.body;
   if (b.empty())
     return false;
   unsigned tmd = b[0] >> 6;
-  TimeControl control;
-  if (!time_control(group, control))
-    return false;
   bool management = (group.id & 0xf) == 0;
   size_t offset = 1 + ((management ? tmd == 2 : tmd == 1 || tmd == 2) ? 5 : 0);
   if (offset > b.size())
     return false;
-  if (offset == 6) {
-    for (unsigned i = 1; i <= 5; ++i) {
-      if ((b[i] >> 4) > 9 || (i < 5 && (b[i] & 15) > 9))
-        return false;
-    }
-  }
   if (management) {
     if (offset == b.size())
       return false;
@@ -382,7 +385,7 @@ inline bool parse(const Group &group, Languages &catalog, size_t &loop,
   size_t bytes = u24(b.data() + offset);
   offset += 3;
   loop = offset;
-  return bytes == b.size() - offset && units(b.data() + offset, bytes, management, definitions);
+  return bytes <= b.size() - offset && units(b.data() + offset, bytes, management, parsed);
 }
 
 inline std::vector<uint8_t> packet(uint32_t kind, uint8_t id, const std::vector<uint8_t> &body) {
@@ -403,17 +406,6 @@ inline const Language *selected(const State &state) {
     if (state.catalog.languages[i].language_tag == state.catalog.selected_tag)
       return &state.catalog.languages[i];
   return nullptr;
-}
-
-inline std::vector<uint8_t> nonempty_units(const std::vector<uint8_t> &body, size_t loop) {
-  std::vector<uint8_t> out;
-  while (loop < body.size()) {
-    size_t size = u24(body.data() + loop + 2);
-    if (size)
-      out.insert(out.end(), body.begin() + loop, body.begin() + loop + 5 + size);
-    loop += 5 + size;
-  }
-  return out;
 }
 
 inline size_t context_bytes(const State &state) {

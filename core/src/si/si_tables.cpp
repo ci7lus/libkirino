@@ -342,7 +342,7 @@ AribString decode_arib_impl(std::span<const std::byte> bytes, std::size_t max_ut
       return std::nullopt;
     };
     const auto designate_two_byte = [](std::uint8_t f) -> std::optional<AribSet> {
-      if (f == 0x39)
+      if (f == 0x39 || f == 0x42)
         return AribSet::kanji1;
       if (f == 0x3a)
         return AribSet::kanji2;
@@ -550,6 +550,12 @@ AribString decode_arib_impl(std::span<const std::byte> bytes, std::size_t max_ut
         if (!append_utf8(value.utf8, '\n', max_utf8_bytes))
           return fail(TextDecodeStatus::capacity_exceeded);
         continue; // APR (TR-B14 line break)
+      }
+      if (b == 0x00 || b == 0x07 || (b >= 0x08 && b <= 0x0c) || b == 0x18 || b == 0x1e ||
+          b == 0x1f || (b >= 0x80 && b <= 0x88)) {
+        presentation_loss = true;
+        ++value.invalid_count;
+        continue;
       }
       if (b == 0x89 || b == 0x8a) {
         // MSZ/NSZ are presentation controls. Keep them in raw,
@@ -994,7 +1000,7 @@ bool parse_descriptor(Descriptor &d, const std::byte *p, std::size_t n, const Pa
     d.event_name = arib(p + 4, name_len, caps.max_decoded_arib_bytes);
     d.arib_bytes += name_len;
     const auto text_len = static_cast<std::size_t>(u8(p[4u + name_len]));
-    if (5u + name_len + text_len != n)
+    if (5u + name_len + text_len > n)
       return malformed();
     return text_field(d.text, p + 5u + name_len, text_len);
   }
@@ -1003,8 +1009,6 @@ bool parse_descriptor(Descriptor &d, const std::byte *p, std::size_t n, const Pa
       return malformed();
     d.descriptor_number = static_cast<std::uint8_t>(u8(p[0]) >> 4u);
     d.last_descriptor_number = static_cast<std::uint8_t>(u8(p[0]) & 0x0fu);
-    if (*d.descriptor_number > *d.last_descriptor_number)
-      return malformed();
     d.language = std::array<char, 3>{static_cast<char>(u8(p[1])), static_cast<char>(u8(p[2])),
                                      static_cast<char>(u8(p[3]))};
     const auto item_len = static_cast<std::size_t>(u8(p[4]));
@@ -1041,7 +1045,7 @@ bool parse_descriptor(Descriptor &d, const std::byte *p, std::size_t n, const Pa
     if (pos != end_items)
       return malformed();
     const auto text_len = static_cast<std::size_t>(u8(p[pos++]));
-    if (text_len != n - pos)
+    if (text_len > n - pos)
       return malformed();
     if (text_len > caps.max_arib_bytes) {
       failure = ParseStatus::capacity_exceeded;
@@ -1059,15 +1063,9 @@ bool parse_descriptor(Descriptor &d, const std::byte *p, std::size_t n, const Pa
     d.component_tag = u8(p[2]);
     d.language = std::array<char, 3>{static_cast<char>(u8(p[3])), static_cast<char>(u8(p[4])),
                                      static_cast<char>(u8(p[5]))};
-    if (*d.stream_content != 1) {
-      d.support = SupportStatus::malformed;
-      return true;
-    }
     return text_field(d.text, p + 6, n - 6);
   case 0x54: // content_descriptor
     if (n == 0 || (n % 2) != 0)
-      return malformed();
-    if (n > 14)
       return malformed();
     for (std::size_t i = 0; i < n; i += 2) {
       d.content_entries.push_back(ContentEntry{static_cast<std::uint8_t>(u8(p[i]) >> 4u),
@@ -1659,7 +1657,7 @@ void apply_profile(EitSnapshot &snapshot, EitProfile profile,
       profile == EitProfile::bs_tr_b15_v69 || profile == EitProfile::broadband_cs_tr_b15_v69;
   if (snapshot.table_kind == EitTableKind::present_following &&
       (snapshot.section_number > 1 || snapshot.last_section_number != 1 ||
-       snapshot.segment_last_section_number != 1))
+       snapshot.segment_last_section_number != 1 || snapshot.last_table_id != snapshot.table_id))
     warn(eit_profile_issue_present_following_range);
   if (!snapshot.current_next)
     warn(eit_profile_issue_current_next);
@@ -1672,6 +1670,8 @@ void apply_profile(EitSnapshot &snapshot, EitProfile profile,
     }
     const bool start_unknown = event.start_time.state == TimeState::unknown;
     const bool duration_unknown = event.duration_state == TimeState::unknown;
+    if (event.duration_seconds && *event.duration_seconds > 48u * 3600u)
+      warn(eit_profile_issue_time);
     if ((snapshot.table_kind == EitTableKind::schedule_basic ||
          snapshot.table_kind == EitTableKind::schedule_extended) &&
         (start_unknown || duration_unknown))
@@ -2001,24 +2001,8 @@ ParseResult parse_eit(std::span<const std::byte> section, ParseCaps caps, EitPro
     out.segment_last_section_number = u8(section[12]);
     out.last_table_id = u8(section[13]);
     const bool present_following = table == 0x4e || table == 0x4f;
-    const bool actual_table = table == 0x4e || (table >= 0x50 && table <= 0x5f);
-    if ((actual_table && (out.last_table_id < table || out.last_table_id > 0x5f)) ||
-        (!actual_table && (out.last_table_id < table || out.last_table_id > 0x6f)))
+    if (out.section_number > out.last_section_number)
       return {ParseStatus::invalid_syntax, std::nullopt};
-    if (present_following) {
-      if (out.last_table_id != table)
-        return {ParseStatus::invalid_syntax, std::nullopt};
-    } else {
-      const auto base = static_cast<std::uint8_t>(out.section_number & 0xf8u);
-      const auto segment_end = static_cast<std::uint8_t>(base + 7u);
-      if (out.section_number > out.last_section_number ||
-          out.section_number > out.segment_last_section_number ||
-          out.segment_last_section_number < base || out.segment_last_section_number > segment_end ||
-          out.segment_last_section_number > out.last_section_number ||
-          (out.last_section_number < segment_end &&
-           out.segment_last_section_number != out.last_section_number))
-        return {ParseStatus::invalid_syntax, std::nullopt};
-    }
     out.partial = true;
     out.complete = !out.partial;
     if (!copy_bytes(out.raw_section, section.data(), section.size(), caps.max_raw_bytes))
@@ -2036,7 +2020,7 @@ ParseResult parse_eit(std::span<const std::byte> section, ParseCaps caps, EitPro
       pos += 2;
       std::memcpy(event.raw_start_time.data(), section.data() + pos, 5);
       if (!parse_time(event.start_time, section.data() + pos))
-        return {ParseStatus::malformed, std::nullopt};
+        event.start_time = {};
       pos += 5;
       std::memcpy(event.raw_duration.data(), section.data() + pos, 3);
       if (all_ff(section.data() + pos, 3) && present_following) {
@@ -2048,11 +2032,12 @@ ParseResult parse_eit(std::span<const std::byte> section, ParseCaps caps, EitPro
       } else {
         std::uint8_t h, m, s;
         if (!bcd(u8(section[pos]), h) || !bcd(u8(section[pos + 1]), m) ||
-            !bcd(u8(section[pos + 2]), s) || m > 59 || s > 59 || h > 48 ||
-            (h == 48 && (m != 0 || s != 0)))
-          return {ParseStatus::malformed, std::nullopt};
-        event.duration_state = TimeState::valid;
-        event.duration_seconds = static_cast<std::uint32_t>(h) * 3600u + m * 60u + s;
+            !bcd(u8(section[pos + 2]), s) || m > 59 || s > 59) {
+          event.duration_state = TimeState::unknown;
+        } else {
+          event.duration_state = TimeState::valid;
+          event.duration_seconds = static_cast<std::uint32_t>(h) * 3600u + m * 60u + s;
+        }
       }
       pos += 3;
       const auto status = u8(section[pos++]);
@@ -2123,8 +2108,6 @@ SdtParseResult parse_sdt(std::span<const std::byte> section, ParseCaps caps,
       return {ParseStatus::invalid_section_length, std::nullopt};
     if (!equal_crc(section))
       return {ParseStatus::crc_mismatch, std::nullopt};
-    if ((u8(section[10]) & 0xf0u) != 0xf0u)
-      return {ParseStatus::invalid_syntax, std::nullopt};
 
     SdtSnapshot out;
     out.table_id = u8(section[0]);
@@ -2183,17 +2166,17 @@ SdtParseResult parse_sdt(std::span<const std::byte> section, ParseCaps caps,
           return {ParseStatus::capacity_exceeded, std::nullopt};
         descriptor_bytes += length;
         if (tag == 0x48) {
-          if (length < 3u)
-            return {ParseStatus::malformed, std::nullopt};
-          const auto provider_length = static_cast<std::size_t>(u8(section[pos + 1]));
-          if (provider_length > length - 2u)
-            return {ParseStatus::malformed, std::nullopt};
+          const auto provider_length =
+              length >= 3u ? static_cast<std::size_t>(u8(section[pos + 1])) : length;
           const auto name_length_pos = pos + 2u + provider_length;
-          if (name_length_pos >= pos + length)
-            return {ParseStatus::malformed, std::nullopt};
-          const auto name_length = static_cast<std::size_t>(u8(section[name_length_pos]));
-          if (name_length != (pos + length) - name_length_pos - 1u)
-            return {ParseStatus::malformed, std::nullopt};
+          const bool has_name_length = length >= 3u && provider_length <= length - 3u;
+          const auto name_length =
+              has_name_length ? static_cast<std::size_t>(u8(section[name_length_pos])) : length;
+          if (!has_name_length || name_length > pos + length - name_length_pos - 1u) {
+            pos += length;
+            ++descriptor_count;
+            continue;
+          }
           if (provider_length > caps.max_arib_bytes || name_length > caps.max_arib_bytes ||
               arib_bytes > caps.max_total_sdt_arib_bytes ||
               provider_length + name_length > caps.max_total_sdt_arib_bytes - arib_bytes)

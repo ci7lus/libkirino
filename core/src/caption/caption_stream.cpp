@@ -122,11 +122,11 @@ std::unique_ptr<Decoder> KirinoCaption::stage(const kirino_b24::State &s, uint8_
     body.push_back(uint8_t(language->format << 4 | language->tcs << 2 | language->rollup));
     kirino_b24::Languages unused{};
     size_t loop = 0;
-    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> definitions;
+    kirino_b24::ParsedUnits parsed;
     if (!kirino_b24::parse({s.catalog.management_group, s.catalog.management_version, s.management},
-                           unused, loop, definitions))
+                           unused, loop, parsed))
       return {};
-    auto settings = kirino_b24::nonempty_units(s.management, loop);
+    const auto &settings = parsed.bytes;
     body.insert(body.end(), {uint8_t(settings.size() >> 16), uint8_t(settings.size() >> 8),
                              uint8_t(settings.size())});
     body.insert(body.end(), settings.begin(), settings.end());
@@ -198,13 +198,16 @@ KirinoStatus KirinoCaption::feed(const KirinoPacketView &p, const KirinoCaptionF
                                                                        : KIRINO_INVALID_DATA;
   kirino_b24::Languages observed{};
   size_t loop = 0;
-  std::vector<std::pair<uint32_t, std::vector<uint8_t>>> definitions;
-  if (!kirino_b24::parse(group, observed, loop, definitions))
-    return KIRINO_INVALID_DATA;
-  kirino_b24::TimeControl control;
-  if (!kirino_b24::time_control(group, control))
+  kirino_b24::ParsedUnits parsed;
+  if (!kirino_b24::parse(group, observed, loop, parsed))
     return KIRINO_INVALID_DATA;
   bool management = (group.id & 15) == 0;
+  kirino_b24::TimeControl control;
+  if (!kirino_b24::time_control(group, control)) {
+    if (management || kind() || !kirino::caption::milliseconds(assembly_pts, pts))
+      return KIRINO_INVALID_DATA;
+    control = {};
+  }
   if (!management && !kind() && !kirino::caption::milliseconds(assembly_pts, pts))
     return KIRINO_INVALID_DATA;
   if (!management && kind() && config.has_caption_timing &&
@@ -214,14 +217,18 @@ KirinoStatus KirinoCaption::feed(const KirinoPacketView &p, const KirinoCaptionF
   unsigned tag = management ? 8 : (group.id & 15) - 1;
   if (!management && state.catalog.observed && (group.id & 0x20) != state.catalog.management_group)
     return KIRINO_OK;
+  std::vector<uint8_t> body(group.body.begin(), group.body.begin() + loop - 3);
+  body.insert(body.end(), {uint8_t(parsed.bytes.size() >> 16), uint8_t(parsed.bytes.size() >> 8),
+                           uint8_t(parsed.bytes.size())});
+  body.insert(body.end(), parsed.bytes.begin(), parsed.bytes.end());
   auto staged = state;
   if (management) {
     if (state.catalog.observed && state.catalog.management_group == group.id &&
         state.catalog.management_version == group.version)
-      return state.management == group.body ? KIRINO_OK : KIRINO_INVALID_DATA;
+      return state.management == body ? KIRINO_OK : KIRINO_INVALID_DATA;
     staged.definitions = {};
     staged.next_order = 1;
-    staged.management = group.body;
+    staged.management = body;
     for (unsigned i = 0; i < observed.language_count; ++i)
       if (observed.languages[i].supported) {
         observed.selected_tag = observed.languages[i].language_tag;
@@ -233,7 +240,7 @@ KirinoStatus KirinoCaption::feed(const KirinoPacketView &p, const KirinoCaptionF
     observed.catalog_revision = state.catalog.catalog_revision + 1;
     staged.catalog = observed;
   }
-  if (!kirino_b24::retain_definitions(staged, tag, definitions))
+  if (!kirino_b24::retain_definitions(staged, tag, parsed.definitions))
     return KIRINO_LIMIT;
   auto bytes = context_cost(staged);
   if (!kirino_b24::within_context_budget(staged) || bytes > config.max_retained_bytes ||
@@ -277,16 +284,11 @@ KirinoStatus KirinoCaption::feed(const KirinoPacketView &p, const KirinoCaptionF
     return KIRINO_UNSUPPORTED;
   if (!kirino::caption::milliseconds(assembly_pts, pts))
     pts = 0;
-  auto units = kirino_b24::nonempty_units(group.body, loop);
-  if (units.empty()) {
+  if (parsed.bytes.empty()) {
     state = std::move(staged);
     context_reservation = std::move(reservation);
     return KIRINO_OK;
   }
-  std::vector<uint8_t> body(group.body.begin(), group.body.begin() + loop - 3);
-  body.insert(body.end(),
-              {uint8_t(units.size() >> 16), uint8_t(units.size() >> 8), uint8_t(units.size())});
-  body.insert(body.end(), units.begin(), units.end());
   auto normalized = kirino_b24::packet(kind(), 1, body);
   DecodeResult decoded;
   auto status = decoder->Decode(normalized.data(), normalized.size(), pts, decoded);
@@ -295,6 +297,9 @@ KirinoStatus KirinoCaption::feed(const KirinoPacketView &p, const KirinoCaptionF
     return KIRINO_INVALID_DATA;
   }
   if (status == DecodeStatus::kGotCaption && decoded.caption) {
+    if (!parsed.complete)
+      decoded.caption->flags = aribcaption::CaptionFlags(decoded.caption->flags |
+                                                         aribcaption::kCaptionFlagsIncompleteText);
     auto size = kirino::caption::charge(*decoded.caption);
     if (decoded.caption->regions.size() > config.max_regions ||
         size > config.max_retained_bytes - bytes ||

@@ -2,6 +2,7 @@
 #include "clock_fixture.hpp"
 #include "timing/clock_map.hpp"
 #include <iostream>
+#include <kirino/recording.h>
 using namespace clock_test;
 
 static void publication_preserves_retained_pcr_floor() {
@@ -217,6 +218,105 @@ static void invalid_pts_markers_do_not_create_clock_evidence() {
   const auto &v = *kirino_clock_snapshot_view(c.get());
   CHECK_EQ(v.interval_count, 1u);
   CHECK_EQ(v.point_count, 0u);
+}
+
+static void repeated_cc_compares_payload_and_preserves_real_clock_gaps() {
+  for (bool changed : {false, true}) {
+    auto a = analysis_clock();
+    Stream s;
+    s.headers();
+    s.pcr(900000);
+    const auto first = s.pes(904500);
+    if (changed) {
+      const auto next = s.pes(906000);
+      s.bytes[next + 3] = s.bytes[first + 3];
+      s.cc[0x101] = 1;
+    } else {
+      Bytes repeated(s.bytes.begin() + first, s.bytes.begin() + first + 188);
+      s.bytes.insert(s.bytes.end(), repeated.begin(), repeated.end());
+    }
+    s.pcr(909000);
+    s.pes(913500);
+    s.pcr(918000);
+    feed(a.get(), s);
+    auto snap = snapshot_clock(a.get());
+    const auto &v = *kirino_clock_snapshot_view(snap.get());
+    CHECK_EQ(v.point_count, 2u);
+    CHECK_EQ(v.interval_count, changed ? 2u : 1u);
+    CHECK_EQ(v.points[0].physical_offset, first);
+    CHECK_EQ(v.points[0].interval_id == v.points[1].interval_id, !changed);
+    if (changed) {
+      CHECK(!v.recording_origin.lower_utc.valid);
+      CHECK_EQ(v.points[1].reason, KIRINO_PROJECTION_NO_UTC);
+    }
+  }
+}
+
+static void payload_continuity_is_checked_before_a_packet_pcr_anchors_utc() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  auto combined = [&](uint64_t pcr, uint64_t pts) {
+    Stream packet_source;
+    packet_source.pcr(pcr);
+    packet_source.pes(pts);
+    Bytes packet(packet_source.bytes.begin(), packet_source.bytes.begin() + 188);
+    packet[1] |= 0x40;
+    packet[3] = 0x30;
+    packet[4] = 7;
+    std::copy_n(packet_source.bytes.begin() + 192, 15, packet.begin() + 12);
+    const auto offset = s.bytes.size();
+    s.bytes.insert(s.bytes.end(), packet.begin(), packet.end());
+    return offset;
+  };
+  const auto first = combined(900900, 904500);
+  s.utc();
+  const auto gap = combined(909000, 913500);
+  feed(a.get(), s);
+  auto snap = snapshot_clock(a.get());
+  const auto &v = *kirino_clock_snapshot_view(snap.get());
+  CHECK_EQ(v.interval_count, 2u);
+  CHECK_EQ(v.anchor_count, 0u);
+  CHECK_EQ(v.intervals[0].last_pcr_offset, first + 6);
+  CHECK_EQ(v.intervals[1].first_pcr_offset, gap + 6);
+  CHECK_EQ(v.point_count, 2u);
+  CHECK(!v.points[0].utc_lower.valid);
+  CHECK(!v.points[1].utc_lower.valid);
+  CHECK(v.points[0].interval_id != v.points[1].interval_id);
+}
+
+static void pre_service_payload_gaps_cannot_certify_recording_head_utc() {
+  for (bool changed : {false, true}) {
+    auto a = analysis_clock();
+    Stream s;
+    auto combined = [&](uint64_t pcr, uint64_t pts) {
+      Stream source;
+      source.pcr(pcr);
+      source.pes(pts);
+      Bytes packet(source.bytes.begin(), source.bytes.begin() + 188);
+      packet[1] |= 0x40;
+      packet[3] = 0x30;
+      packet[4] = 7;
+      std::copy_n(source.bytes.begin() + 192, 15, packet.begin() + 12);
+      s.bytes.insert(s.bytes.end(), packet.begin(), packet.end());
+    };
+    combined(900000, 904500);
+    combined(changed ? 909000 : 900000, changed ? 913500 : 904500);
+    s.headers();
+    s.cc[0x101] = 1;
+    s.pes(918000);
+    s.pes(919500, 0x102);
+    s.utc();
+    s.pcr(927000);
+    feed(a.get(), s);
+    KirinoRecordingOriginView origin{};
+    CHECK_EQ(kirino_analysis_query_recording_origin(a.get(), &origin), KIRINO_OK);
+    CHECK_EQ(bool(origin.head_coverage), !changed);
+    CHECK_EQ(origin.media_origin.valid, !changed);
+    CHECK_EQ(origin.estimated_utc.valid, !changed);
+    CHECK_EQ(origin.lower_utc.valid, !changed);
+  }
 }
 
 static void duplicate_pid_keeps_the_first_track_clock() {
@@ -646,6 +746,9 @@ int main() {
     independent_pts_survives_unusable_dts();
     pts_prefixes_match_tolerant_pes_parsing();
     invalid_pts_markers_do_not_create_clock_evidence();
+    repeated_cc_compares_payload_and_preserves_real_clock_gaps();
+    payload_continuity_is_checked_before_a_packet_pcr_anchors_utc();
+    pre_service_payload_gaps_cannot_certify_recording_head_utc();
     duplicate_pid_keeps_the_first_track_clock();
     no_anchor_or_extrapolation();
     wrap_and_discontinuity();
@@ -659,7 +762,7 @@ int main() {
     exact_half_wrap_pts_has_no_unique_clock_domain();
     interval_and_pf_caps_preserve_owned_old_values();
     resource_start_utc_needs_an_observed_origin_clock();
-    std::cout << "clock_map: 21/21 passed\n";
+    std::cout << "clock_map: 24/24 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

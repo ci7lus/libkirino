@@ -6,6 +6,274 @@ import XCTest
 @testable import KirinoPlayer
 
 final class HTTPInputTests: XCTestCase, @unchecked Sendable {
+  func testTransportPayloadCountIncludesTransferDetachedBySeekAndCancel() async throws {
+    let server = try HTTPFixtureServer(.rangeDelayed, size: 32768, reopenMode: .range)
+    defer { server.stop() }
+    let input = HTTPInput(request: .init(url: server.url, kind: .recording))
+    _ = try await input.open()
+    inputAssertEqual(await InputTestDriver.read(input), .bytes(server.body.prefix(4096), offset: 0))
+    XCTAssertEqual(input.transportBytesReceived, 4096)
+    XCTAssertEqual(input.seek(8192, whence: KIRINO_SEEK_SET).actual_offset, 8192)
+    let (bytes, failure) = await InputTestDriver.drain(input)
+    await input.join()
+    XCTAssertNil(failure)
+    XCTAssertEqual(bytes, server.body.suffix(from: 8192))
+    XCTAssertEqual(input.transportBytesReceived, 4096 + 24576)
+    input.cancel()
+    await input.join()
+    XCTAssertEqual(input.transportBytesReceived, 4096 + 24576)
+
+    let cancelled = HTTPInput(request: .init(url: server.url, kind: .recording), capacity: 4096)
+    _ = try await cancelled.open()
+    _ = await InputTestDriver.read(cancelled)
+    let receivedBeforeCancel = cancelled.transportBytesReceived
+    XCTAssertGreaterThan(receivedBeforeCancel, 0)
+    cancelled.cancel()
+    await cancelled.join()
+    XCTAssertGreaterThanOrEqual(cancelled.transportBytesReceived, receivedBeforeCancel)
+  }
+
+  func testPreparedRecordingReopenRetainsStrongIdentityWithoutEchoedETag() async throws {
+    let server = try HTTPFixtureServer(.range, size: 8192, reopenMode: .conditionalRange)
+    defer { server.stop() }
+    let prepared = try PreparedSource(.http(.init(url: server.url, kind: .recording)))
+    let first = try await prepared.open(purpose: .prepare)
+    let original = first.driver.identityWitness
+    first.driver.cancel()
+    await first.driver.join()
+    let second = try await prepared.open(purpose: .recordingSeek)
+    defer { second.driver.cancel() }
+    XCTAssertEqual(second.sourceID, first.sourceID)
+    XCTAssertNotEqual(second.observation.acquisitionEpoch, first.observation.acquisitionEpoch)
+    XCTAssertEqual(second.driver.identityWitness, original)
+    XCTAssertEqual(second.identityEvidence, original.evidence)
+    XCTAssertEqual(second.identityEvidence.confidence, .verified)
+    let (bytes, failure) = await InputTestDriver.drain(second.driver)
+    XCTAssertNil(failure)
+    XCTAssertEqual(bytes, server.body)
+    XCTAssertEqual(server.requests.count, 2)
+    XCTAssertTrue(server.requests[1].lowercased().contains("if-range: \"fixture-v1\"\r\n"))
+  }
+
+  func testConditionalReopenPreservesIfRangeThroughRedirectToSameFinalURL() async throws {
+    let server = try HTTPFixtureServer(
+      .range, size: 8192,
+      responseModes: [1: .sameOriginRedirect, 3: .sameOriginRedirect, 4: .conditionalRange])
+    defer { server.stop() }
+    let prepared = try PreparedSource(.http(.init(url: server.url, kind: .recording)))
+    let first = try await prepared.open(purpose: .prepare)
+    let original = first.driver.identityWitness
+    first.driver.cancel()
+    await first.driver.join()
+    let second = try await prepared.open(purpose: .recordingSeek)
+    defer { second.driver.cancel() }
+    XCTAssertEqual(second.driver.identityWitness, original)
+    let (bytes, failure) = await InputTestDriver.drain(second.driver)
+    XCTAssertNil(failure)
+    XCTAssertEqual(bytes, server.body)
+    XCTAssertEqual(server.requests.count, 4)
+    XCTAssertTrue(server.requests[3].hasPrefix("GET /relocated HTTP/1.1\r\n"))
+    for request in server.requests.suffix(2) {
+      XCTAssertTrue(request.lowercased().contains("if-range: \"fixture-v1\"\r\n"))
+    }
+  }
+
+  func testConditionalReopenStillRejectsDifferentFinalURL() async throws {
+    let target = try HTTPFixtureServer(.conditionalRange, size: 8192)
+    let server = try HTTPFixtureServer(
+      .range, size: 8192, redirect: target.url, reopenMode: .redirect)
+    defer {
+      server.stop()
+      target.stop()
+    }
+    let prepared = try PreparedSource(.http(.init(url: server.url, kind: .recording)))
+    let first = try await prepared.open(purpose: .prepare)
+    first.driver.cancel()
+    await first.driver.join()
+    do {
+      let second = try await prepared.open(purpose: .recordingSeek)
+      second.driver.cancel()
+      XCTFail("matching conditional response changed the final resource URL")
+    } catch { inputAssertEqual(error as? InputFailure, .sourceChanged) }
+    XCTAssertEqual(server.requests.count, 2)
+    XCTAssertEqual(target.requests.count, 1)
+    XCTAssertTrue(target.requests[0].lowercased().contains("if-range: \"fixture-v1\"\r\n"))
+  }
+
+  func testMissingEchoStillRequiresStrongConditionalRequestAndSameKnownResource() async throws {
+    let strong = HTTPValidator(name: "ETag", value: "\"fixture-v1\"")
+    let date = HTTPValidator(name: "Last-Modified", value: "Wed, 21 Oct 2015 07:28:00 GMT")
+    for (kind, validator, hasURL) in [
+      (HTTPRequest.Kind.recording, date, true), (.live, strong, true), (.recording, strong, false),
+    ] {
+      let server = try HTTPFixtureServer(.noValidator, size: 8192)
+      defer { server.stop() }
+      let expected = HTTPIdentityWitness(
+        validator: validator, byteLength: 8192,
+        rangeValidated: true, representationURL: hasURL ? server.url : nil)
+      let input = HTTPInput(request: .init(url: server.url, kind: kind), expected: expected)
+      defer { input.cancel() }
+      do {
+        _ = try await input.open()
+        XCTFail("missing echo established an unproven identity")
+      } catch { inputAssertEqual(error as? InputFailure, .sourceChanged) }
+      XCTAssertEqual(input.bytesFetched, 0)
+      XCTAssertEqual(server.requests.count, 1)
+      if kind == .live {
+        XCTAssertFalse(server.requests[0].lowercased().contains("if-range:"))
+      } else {
+        XCTAssertTrue(server.requests[0].contains("If-Range: \(validator.value)\r\n"))
+      }
+      await input.join()
+    }
+  }
+
+  func testConditionalMissingEchoStillRejectsInvalidRangeLengthAndFallback() async throws {
+    for mode in [
+      HTTPFixtureServer.Mode.wrongRange, .rangeLengthMismatch, .rangePastEnd,
+      .reopenLength, .ignored, .nonAuthoritative,
+    ] {
+      let server = try HTTPFixtureServer(
+        .range, size: 8192, reopenMode: mode,
+        validatorHeaders: [2: ""])
+      defer { server.stop() }
+      let first = HTTPInput(request: .init(url: server.url, kind: .recording))
+      _ = try await first.open()
+      guard case .http(let original) = first.identityWitness else {
+        return XCTFail("no HTTP identity")
+      }
+      first.cancel()
+      await first.join()
+      let input = HTTPInput(
+        request: .init(url: server.url, kind: .recording), expected: original,
+        startOffset: 4096, rangeEnd: 6143)
+      defer { input.cancel() }
+      do {
+        _ = try await input.open()
+        XCTFail("invalid conditional response accepted: \(mode)")
+      } catch {
+        inputAssertEqual(
+          error as? InputFailure,
+          mode == .reopenLength || mode == .ignored || mode == .nonAuthoritative
+            ? .sourceChanged : .ioError)
+      }
+      XCTAssertEqual(input.bytesFetched, 0)
+      XCTAssertTrue(server.requests[1].lowercased().contains("if-range: \"fixture-v1\"\r\n"))
+      await input.join()
+    }
+  }
+
+  func testConditionalReopenRejectsChangedOrWeakEchoedETag() async throws {
+    for etag in ["\"fixture-v2\"", "W/\"fixture-v1\""] {
+      let server = try HTTPFixtureServer(
+        .range, size: 8192,
+        validatorHeaders: [2: "ETag: \(etag)\r\n"])
+      defer { server.stop() }
+      let prepared = try PreparedSource(.http(.init(url: server.url, kind: .recording)))
+      let first = try await prepared.open(purpose: .prepare)
+      first.driver.cancel()
+      await first.driver.join()
+      do {
+        let second = try await prepared.open(purpose: .recordingSeek)
+        second.driver.cancel()
+        XCTFail("contradictory ETag accepted")
+      } catch { inputAssertEqual(error as? InputFailure, .sourceChanged) }
+      XCTAssertEqual(server.requests.count, 2)
+      XCTAssertTrue(server.requests[1].lowercased().contains("if-range: \"fixture-v1\"\r\n"))
+    }
+  }
+
+  func testWeakInitialETagCannotBecomeVerifiedThroughMissingEcho() async throws {
+    let server = try HTTPFixtureServer(
+      .range, size: 8192, reopenMode: .noValidator,
+      validatorHeaders: [1: "ETag: W/\"fixture-v1\"\r\n"])
+    defer { server.stop() }
+    let prepared = try PreparedSource(.http(.init(url: server.url, kind: .recording)))
+    let first = try await prepared.open(purpose: .prepare)
+    XCTAssertEqual(first.identityEvidence.confidence, .uncertain)
+    first.driver.cancel()
+    await first.driver.join()
+    let second = try await prepared.open(purpose: .recordingSeek)
+    second.driver.cancel()
+    await second.driver.join()
+    XCTAssertEqual(second.identityEvidence.confidence, .uncertain)
+    XCTAssertFalse(server.requests[1].lowercased().contains("if-range:"))
+  }
+
+  func testShortSegmentsJoinAtAcceptedOffsetsUntilResourceEOF() async throws {
+    let server = try HTTPFixtureServer(.shortRange, size: 32771)
+    defer { server.stop() }
+    let input = HTTPInput(request: .init(url: server.url, kind: .recording), capacity: 4096)
+    defer { input.cancel() }
+    inputAssertEqual(try await input.open(), .init(finite: true, seekable: true, length: 32771))
+    var bytes = Data()
+    readLoop: while true {
+      switch await InputTestDriver.read(input, maximum: 997) {
+      case .bytes(let chunk, let offset):
+        XCTAssertEqual(offset, UInt64(bytes.count))
+        bytes.append(chunk)
+      case .end: break readLoop
+      case .control: continue
+      case .failure(let failure): return XCTFail("valid segment failed: \(failure)")
+      }
+      if bytes.count == server.body.count { break }
+    }
+    inputAssertEqual(await InputTestDriver.read(input), .end)
+    await input.join()
+    XCTAssertEqual(bytes, server.body)
+    XCTAssertEqual(server.requests.count, 5)
+    for (index, request) in server.requests.enumerated() {
+      XCTAssertTrue(request.lowercased().contains("range: bytes=\(index * 8192)-\r\n"))
+      if index > 0 { XCTAssertTrue(request.lowercased().contains("if-range: \"fixture-v1\"")) }
+    }
+    XCTAssertEqual(server.bodyBytesSentByRequest.values.reduce(0, +), server.body.count)
+    XCTAssertEqual(input.bytesFetched, server.body.count)
+    XCTAssertEqual(input.transportBytesReceived, Int64(server.body.count))
+    XCTAssertLessThanOrEqual(input.peakBufferBytes, 4096)
+  }
+
+  func testNonAuthoritativeBodyIsSequentialAndCannotSatisfyBoundedRange() async throws {
+    let server = try HTTPFixtureServer(.nonAuthoritative, size: 16387)
+    defer { server.stop() }
+    let input = HTTPInput(request: .init(url: server.url, kind: .recording))
+    defer { input.cancel() }
+    inputAssertEqual(try await input.open(), .init(finite: true, seekable: false, length: 16387))
+    let (bytes, failure) = await InputTestDriver.drain(input)
+    XCTAssertEqual(bytes, server.body)
+    XCTAssertNil(failure)
+    XCTAssertEqual(input.seek(1, whence: KIRINO_SEEK_SET).status, KIRINO_UNSUPPORTED)
+    let bounded = HTTPInput(
+      request: .init(url: server.url, kind: .recording),
+      startOffset: 4096, rangeEnd: 8191)
+    defer { bounded.cancel() }
+    do {
+      _ = try await bounded.open()
+      XCTFail("203 satisfied a bounded range")
+    } catch { inputAssertEqual(error as? InputFailure, .ioError) }
+    inputAssertEqual(await InputTestDriver.read(bounded), .failure(.ioError))
+    await input.join()
+    await bounded.join()
+  }
+
+  func testBoundedSegmentsRejectDeclaredOverrunAndLengthMismatch() async throws {
+    for mode in [HTTPFixtureServer.Mode.rangePastEnd, .rangeLengthMismatch] {
+      let server = try HTTPFixtureServer(mode, size: 16384)
+      defer { server.stop() }
+      let input = HTTPInput(
+        request: .init(url: server.url, kind: .recording),
+        startOffset: 4096, rangeEnd: 8191)
+      defer { input.cancel() }
+      do {
+        _ = try await input.open()
+        XCTFail("invalid bounded segment accepted")
+      } catch { inputAssertEqual(error as? InputFailure, .ioError) }
+      inputAssertEqual(await InputTestDriver.read(input), .failure(.ioError))
+      await input.join()
+      XCTAssertEqual(server.requests.count, 1)
+      XCTAssertEqual(input.bytesFetched, 0)
+    }
+  }
+
   func testIgnoredRangeDoesNotOpenDurationConnection() async throws {
     let server = try HTTPFixtureServer(.ignored, size: 8192)
     defer { server.stop() }
@@ -127,6 +395,8 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(bytes, server.body.subdata(in: 900013..<1_000_000))
     XCTAssertEqual(server.requests.count, 1)
     XCTAssertTrue(server.requests[0].lowercased().contains("range: bytes=900000-999999\r\n"))
+    await input.join()
+    XCTAssertEqual(input.transportBytesReceived, 100000)
   }
 
   func testBoundedTailRejectsIgnoredRangeWithoutExposure() async throws {
@@ -239,7 +509,7 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
   }
 
   func testInvalidRangesAndHeadersFailBeforeExposure() async throws {
-    for mode in [HTTPFixtureServer.Mode.wrongRange, .shortRange, .unsatisfied] {
+    for mode in [HTTPFixtureServer.Mode.wrongRange, .unsatisfied] {
       let server = try HTTPFixtureServer(mode)
       let input = HTTPInput(request: HTTPRequest(url: server.url, kind: .recording))
       do {

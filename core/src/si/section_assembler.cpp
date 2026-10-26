@@ -421,17 +421,8 @@ TSSectionStatus ProgramAssociationCatalog::ingest(std::span<const std::byte> wir
                  ? TSSectionStatus::duplicate
                  : TSSectionStatus::conflict;
     }
-    const auto is_newer = [](std::uint8_t candidate, std::uint8_t base) {
-      const auto delta = static_cast<std::uint8_t>((candidate - base) & 0x1fu);
-      return delta != 0u && delta < 16u;
-    };
-    if (snapshot_ && snapshot_->transport_stream_id == section.transport_stream_id &&
-        !is_newer(section.version, snapshot_->version))
-      return TSSectionStatus::stale;
     if (pending_version_ && pending_transport_stream_id_ == section.transport_stream_id &&
         *pending_version_ != section.version) {
-      if (!is_newer(section.version, *pending_version_))
-        return TSSectionStatus::stale;
       pending_version_.reset();
       pending_sections_.clear();
       pending_wire_sections_.clear();
@@ -674,17 +665,8 @@ TSSectionStatus ProgramMapCatalog::ingest(const ProgramMapIdentity &identity,
                  ? TSSectionStatus::duplicate
                  : TSSectionStatus::conflict;
     }
-    const auto is_newer = [](std::uint8_t candidate, std::uint8_t base) {
-      const auto delta = static_cast<std::uint8_t>((candidate - base) & 0x1fu);
-      return delta != 0 && delta < 16;
-    };
-    if (snapshot_ && snapshot_->identity == identity &&
-        !is_newer(section.version, snapshot_->version))
-      return TSSectionStatus::stale;
     if (pending_version_ && pending_identity_ && *pending_identity_ == identity &&
         *pending_version_ != section.version) {
-      if (!is_newer(section.version, *pending_version_))
-        return TSSectionStatus::stale;
       pending_version_.reset();
       pending_sections_.clear();
       pending_wire_sections_.clear();

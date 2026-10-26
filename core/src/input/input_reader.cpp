@@ -231,11 +231,31 @@ KirinoStatus KirinoInput::probe() {
 
   std::array<uint8_t, 4096> buffer{};
   KirinoStatus result = KIRINO_OK;
+  auto identify = [&](kirino::ProbeBoundary boundary) {
+    auto classified = kirino::classify_input(prefix, boundary);
+    info.candidate_mask = classified.candidates;
+    info.inner_reason = classified.inner_reason;
+    if (classified.outer == KIRINO_OUTER_UNKNOWN)
+      return false;
+    info.outer = classified.outer;
+    info.inner = classified.inner;
+    info.leading_bytes = classified.leading_bytes;
+    info.packet_count = classified.packets;
+    info.state = KIRINO_INPUT_IDENTIFIED;
+    info.hint_mismatch =
+        (config.hint_outer != KIRINO_OUTER_UNKNOWN && config.hint_outer != info.outer) ||
+        (config.hint_inner != KIRINO_INNER_UNKNOWN && info.inner != KIRINO_INNER_UNKNOWN &&
+         config.hint_inner != info.inner);
+    return true;
+  };
   while (true) {
     auto read = reader.read(buffer.data(),
                             size_t(std::min<uint64_t>(buffer.size(), limit - prefix.size())));
     if (read.status != KIRINO_OK) {
       result = read.status;
+      if (result == KIRINO_END && reader.info().finite &&
+          identify(kirino::ProbeBoundary::finite_end))
+        result = KIRINO_OK;
       break;
     }
     if (prefix.empty())
@@ -248,21 +268,8 @@ KirinoStatus KirinoInput::probe() {
     info.observed_end = read.physical_offset + read.count;
     info.observed_bytes = prefix.size();
     info.retained_bytes = prefix.size();
-    auto classified = kirino::classify_input(prefix);
-    info.candidate_mask = classified.candidates;
-    info.inner_reason = classified.inner_reason;
-    if (classified.outer != KIRINO_OUTER_UNKNOWN) {
-      info.outer = classified.outer;
-      info.inner = classified.inner;
-      info.leading_bytes = classified.leading_bytes;
-      info.packet_count = classified.packets;
-      info.state = KIRINO_INPUT_IDENTIFIED;
-      info.hint_mismatch =
-          (config.hint_outer != KIRINO_OUTER_UNKNOWN && config.hint_outer != info.outer) ||
-          (config.hint_inner != KIRINO_INNER_UNKNOWN && info.inner != KIRINO_INNER_UNKNOWN &&
-           config.hint_inner != info.inner);
+    if (identify(kirino::ProbeBoundary::more))
       break;
-    }
     if (prefix.size() == limit) {
       result = KIRINO_LIMIT;
       break;

@@ -280,10 +280,8 @@ KirinoStatus KirinoDecoder::send(const KirinoPacket *packet) {
   if (value >= 0)
     timestamps = candidate;
   auto classified = coded_data_status(value, track.codec);
-  if (classified == KIRINO_INVALID_DATA) {
-    avcodec_flush_buffers(context);
+  if (classified == KIRINO_INVALID_DATA)
     next_pts = {};
-  }
   return classified;
 }
 
@@ -349,14 +347,11 @@ KirinoStatus KirinoDecoder::receive(KirinoFrame **result) {
   auto value = avcodec_receive_frame(context, output->native);
   if (value < 0) {
     auto classified = coded_data_status(value, track.codec);
-    if (classified == KIRINO_INVALID_DATA) {
-      avcodec_flush_buffers(context);
+    if (classified == KIRINO_INVALID_DATA)
       next_pts = {};
-    }
     return classified;
   }
   if (output->native->flags & AV_FRAME_FLAG_CORRUPT) {
-    avcodec_flush_buffers(context);
     next_pts = {};
     return KIRINO_INVALID_DATA;
   }

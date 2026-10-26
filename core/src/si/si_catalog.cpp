@@ -14,11 +14,6 @@ uint16_t u16(std::span<const std::byte> b, size_t p) {
   return uint16_t((uint16_t(u8(b[p])) << 8) | u8(b[p + 1]));
 }
 
-bool newer(uint8_t a, uint8_t b) {
-  auto distance = (a - b) & 31;
-  return distance > 0 && distance < 16;
-}
-
 bool equal(const Section &s, std::span<const std::byte> wire) {
   return std::equal(wire.begin(), wire.end(), s.raw().begin(), s.raw().end());
 }
@@ -117,7 +112,7 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   };
   // Before reuse, independently validate declared extent, syntax and CRC.
   auto declared = size_t(((u8(input[1]) & 15) << 8) | u8(input[2])) + 3;
-  if (declared != input.size() || (id == 0x70 ? input.size() != 8 || u8(input[1]) != 0x70
+  if (declared != input.size() || (id == 0x70 ? input.size() != 8 || (u8(input[1]) & 0x80u) != 0
                                               : !broadcast::section_crc_valid(input))) {
     invalid();
     return;
@@ -151,12 +146,7 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
       return;
     }
   }
-  if (!time && !same_version_conflict && !t.published.empty() &&
-      !newer(version, t.published_version))
-    return;
   if (!time && !same_version_conflict && !t.pending.empty() && version != t.pending_version) {
-    if (!newer(version, t.pending_version))
-      return;
     t.pending.clear();
     t.conflict = false;
     changed(false);

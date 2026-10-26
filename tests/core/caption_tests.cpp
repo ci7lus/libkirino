@@ -813,15 +813,153 @@ static void timeline_ownership() {
   kirino_caption_image_release(saved);
 }
 
+static auto selected_caption(KirinoCaption *caption, int64_t pts = 1000) {
+  KirinoCaptionSnapshot *raw = nullptr;
+  CHECK_EQ(kirino_caption_select(caption, nullptr, {pts, 1000, 0, true}, &raw), KIRINO_OK);
+  return std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)>(
+      raw, kirino_caption_snapshot_release);
+}
+
+static void complete_caption_bodies_ignore_crc_and_bounded_trailing_bytes() {
+  for (unsigned variant = 0; variant < 5; ++variant) {
+    auto bytes = statement({0x0e, 0x41});
+    if (variant == 0)
+      bytes.back() ^= 1;
+    if (variant == 1)
+      bytes.resize(bytes.size() - 2);
+    if (variant == 2)
+      bytes.push_back(0xff);
+    if (variant == 3) {
+      Bytes body(bytes.begin() + 8, bytes.end() - 2);
+      body.push_back(0xff);
+      bytes = group(1, body);
+    }
+    aribcaption::Context context;
+    aribcaption::Decoder direct(context);
+    CHECK(direct.Initialize());
+    aribcaption::DecodeResult result;
+    auto management_data = management();
+    direct.Decode(management_data.data(), management_data.size(), 1000, result);
+    CHECK_EQ(direct.Decode(bytes.data(), bytes.size(), 1000, result),
+             aribcaption::DecodeStatus::kGotCaption);
+    CHECK_EQ(result.caption->text, "Ａ");
+    auto c = create();
+    CHECK_EQ(feed(c.get(), management_data), KIRINO_OK);
+    CHECK_EQ(feed(c.get(), bytes), KIRINO_OK);
+    auto selected = selected_caption(c.get());
+    auto v = kirino_caption_snapshot_view(selected.get());
+    CHECK_EQ(std::string(v->text, v->text_size), "Ａ");
+    CHECK_EQ(v->time_basis, KIRINO_CAPTION_TIME_PES);
+    CHECK_EQ(v->start.value, 1000);
+  }
+  auto c = create();
+  CHECK_EQ(feed(c.get(), management()), KIRINO_OK);
+  auto truncated = statement();
+  truncated.resize(truncated.size() - 3);
+  CHECK_EQ(feed(c.get(), truncated), KIRINO_INVALID_DATA);
+  auto whole = statement({0x0e, 0x41});
+  Bytes body(whole.begin() + 8, whole.end() - 2);
+  const auto split = body.size() / 2;
+  auto first = group(1, {body.begin(), body.begin() + split}, 0, 0, 1);
+  first.resize(first.size() - 2);
+  auto last = group(1, {body.begin() + split, body.end()}, 0, 1, 1);
+  last.back() ^= 1;
+  CHECK_EQ(feed(c.get(), first), KIRINO_OK);
+  CHECK_EQ(feed(c.get(), first), KIRINO_OK);
+  CHECK_EQ(feed(c.get(), last), KIRINO_OK);
+  const auto selected = selected_caption(c.get());
+  CHECK_EQ(std::string(selected->view.text, selected->view.text_size), "Ａ");
+}
+
+static void invalid_optional_drcs_cannot_suppress_text_or_leak_partial_definitions() {
+  for (bool partial_definition : {false, true}) {
+    auto c = create();
+    CHECK_EQ(feed(c.get(), management()), KIRINO_OK);
+    Bytes drcs{1};
+    if (partial_definition) {
+      drcs = {2, 0x41, 0x21, 1, 0, 0, 8, 8, 255, 255, 255, 255, 255, 255, 255, 255, 0x41};
+    }
+    Bytes units{0x1f, 0x30, 0, 0, uint8_t(drcs.size())};
+    units.insert(units.end(), drcs.begin(), drcs.end());
+    units.insert(units.end(), {0x1f, 0x20, 0, 0, 2, 0x0e, 0x41});
+    Bytes body{0, 0, 0, uint8_t(units.size())};
+    body.insert(body.end(), units.begin(), units.end());
+    CHECK_EQ(feed(c.get(), group(1, body)), KIRINO_OK);
+    auto selected = selected_caption(c.get());
+    CHECK_EQ(std::string(selected->view.text, selected->view.text_size), "Ａ");
+    CHECK(!selected->view.text_complete);
+    auto replay = c->stage(c->state, 0);
+    CHECK(replay);
+    auto glyph = statement({0x1b, 0x28, 0x20, 0x41, 0x21});
+    aribcaption::DecodeResult decoded;
+    CHECK_EQ(replay->Decode(glyph.data(), glyph.size(), 2000, decoded),
+             aribcaption::DecodeStatus::kGotCaption);
+    CHECK(decoded.caption->drcs_map.empty());
+  }
+}
+
+static void bounded_management_units_and_crc_preserve_replay() {
+  auto c = create();
+  auto original = management();
+  Bytes body(original.begin() + 8, original.end() - 2);
+  body.resize(body.size() - 3);
+  const auto bitmap = bitmap_statement();
+  Bytes definitions(bitmap.begin() + 12, bitmap.end() - 2);
+  definitions.resize(5 + definitions[4]);
+  Bytes units{0x1f, 0x28, 0, 0, 1, 0};
+  units.insert(units.end(), definitions.begin(), definitions.end());
+  body.insert(body.end(), {0, 0, uint8_t(units.size())});
+  body.insert(body.end(), units.begin(), units.end());
+  body.push_back(0xff);
+  auto data = group(0, body);
+  data.resize(data.size() - 2);
+  CHECK_EQ(feed(c.get(), data), KIRINO_OK);
+  auto replay = c->stage(c->state, 0);
+  CHECK(replay);
+  auto glyph = statement({0x1b, 0x28, 0x20, 0x41, 0x21});
+  aribcaption::DecodeResult decoded;
+  CHECK_EQ(replay->Decode(glyph.data(), glyph.size(), 1000, decoded),
+           aribcaption::DecodeStatus::kGotCaption);
+  CHECK_EQ(decoded.caption->drcs_map.size(), 1u);
+}
+
+static void ordinary_caption_timing_errors_fall_back_only_to_valid_pes() {
+  for (bool tmd3 : {false, true}) {
+    Bytes body{uint8_t(tmd3 ? 0xc0 : 0x40)};
+    if (!tmd3)
+      body.insert(body.end(), 5, 0xfa);
+    body.insert(body.end(), {0, 0, 7, 0x1f, 0x20, 0, 0, 2, 0x0e, 0x41});
+    auto data = group(1, body);
+    auto c = create();
+    CHECK_EQ(feed(c.get(), management()), KIRINO_OK);
+    CHECK_EQ(feed(c.get(), data), KIRINO_OK);
+    auto selected = selected_caption(c.get());
+    CHECK_EQ(std::string(selected->view.text, selected->view.text_size), "Ａ");
+    CHECK_EQ(selected->view.time_basis, KIRINO_CAPTION_TIME_PES);
+    CHECK_EQ(selected->view.start.value, 1000);
+    KirinoPacket packet;
+    packet.view.codec = KIRINO_CODEC_ARIB_CAPTION;
+    packet.view.payload = data.data();
+    packet.view.payload_size = data.size();
+    CHECK_EQ(kirino_caption_feed_at(c.get(), &packet, nullptr), KIRINO_INVALID_DATA);
+    KirinoCaptionConfig config{};
+    config.plane = KIRINO_CAPTION_PLANE_SUPERIMPOSE;
+    auto superimpose = create(&config);
+    data[0] = 0x81;
+    packet.view.pts = {1000, 1000, 0, true};
+    CHECK_EQ(kirino_caption_feed_at(superimpose.get(), &packet, nullptr), KIRINO_INVALID_DATA);
+  }
+}
+
 static void malformed_and_fragments() {
   auto c = create();
   display(c.get());
   auto bad = statement();
-  bad.pop_back();
+  bad.resize(bad.size() - 3);
   CHECK_EQ(feed(c.get(), bad), KIRINO_INVALID_DATA);
   bad = statement();
   bad.back() ^= 1;
-  CHECK_EQ(feed(c.get(), bad), KIRINO_INVALID_DATA);
+  CHECK_EQ(feed(c.get(), bad), KIRINO_OK);
   CHECK_GT(kirino_caption_image_view(render(c.get()).get())->region_count, 0);
   auto whole = statement();
   Bytes body(whole.begin() + 8, whole.end() - 2);
@@ -1096,6 +1234,12 @@ int main() {
            {"advance_reclaims_unselected_language_history",
             advance_reclaims_unselected_language_history},
            {"malformed_fragments", malformed_and_fragments},
+           {"complete_group_extent_crc",
+            complete_caption_bodies_ignore_crc_and_bounded_trailing_bytes},
+           {"optional_drcs_isolation",
+            invalid_optional_drcs_cannot_suppress_text_or_leak_partial_definitions},
+           {"management_optional_replay", bounded_management_units_and_crc_preserve_replay},
+           {"ordinary_timing_fallback", ordinary_caption_timing_errors_fall_back_only_to_valid_pes},
            {"language_drcs", language_and_drcs},
            {"premultiplication", colors_and_premultiplication},
            {"limits", limits},

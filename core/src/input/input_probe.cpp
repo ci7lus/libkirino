@@ -22,6 +22,31 @@ bool ts_packet(Bytes packet) {
   return adaptation && (!(adaptation & 2) || packet[4] <= 183);
 }
 
+struct TSEvidence {
+  size_t start = 0, packets = 0, usable_headers = 0;
+
+  auto score() const { return std::pair{packets, usable_headers}; }
+};
+
+TSEvidence ts_evidence(Bytes bytes, size_t stride, size_t skip) {
+  std::array<TSEvidence, 204> phases{};
+  TSEvidence best;
+  for (size_t start = 0; start <= bytes.size() && stride <= bytes.size() - start; ++start) {
+    auto &run = phases[start % stride];
+    if (bytes[start + skip] != 0x47) {
+      run = {};
+      continue;
+    }
+    if (!run.packets)
+      run.start = start;
+    ++run.packets;
+    run.usable_headers += ts_packet(bytes.subspan(start + skip, 188));
+    if (run.score() > best.score())
+      best = run;
+  }
+  return best;
+}
+
 bool tlv_type(uint8_t type) {
   return type == 1 || type == 2 || type == 3 || type == 0xfe || type == 0xff;
 }
@@ -230,7 +255,7 @@ public:
 } // namespace
 
 namespace kirino {
-InputClassification classify_input(std::span<const uint8_t> bytes) {
+InputClassification classify_input(std::span<const uint8_t> bytes, ProbeBoundary boundary) {
   InputClassification result;
   uint32_t complete = 0;
   auto identify = [&](KirinoInputOuter outer, KirinoInputInner inner, uint32_t mask, size_t start,
@@ -246,23 +271,31 @@ InputClassification classify_input(std::span<const uint8_t> bytes) {
       result.inner = KIRINO_INNER_UNKNOWN;
     }
   };
+  TSEvidence best;
+  uint32_t ts_winners = 0;
+  KirinoInputOuter ts_outer = KIRINO_OUTER_UNKNOWN;
   for (auto [stride, skip, outer, mask] :
        {std::tuple{188u, 0u, KIRINO_OUTER_TS188, KIRINO_CANDIDATE_TS188},
         std::tuple{192u, 4u, KIRINO_OUTER_TS192, KIRINO_CANDIDATE_TS192},
         std::tuple{204u, 0u, KIRINO_OUTER_TS204, KIRINO_CANDIDATE_TS204}}) {
-    for (size_t start = 0; start + skip + 4 <= bytes.size(); ++start) {
-      size_t count = 0;
-      while (count < 5 && start + (count + 1) * stride <= bytes.size() &&
-             ts_packet(bytes.subspan(start + count * stride + skip, 188)))
-        ++count;
-      if (count)
-        result.candidates |= mask;
-      if (count == 5) {
-        identify(outer, KIRINO_INNER_TS, mask, start, count);
-        break;
-      }
+    auto evidence = ts_evidence(bytes, stride, skip);
+    if (evidence.packets)
+      result.candidates |= mask;
+    const auto threshold = boundary == ProbeBoundary::finite_end ? 4u : 5u;
+    if (evidence.packets < threshold || !evidence.usable_headers)
+      continue;
+    if (evidence.score() > best.score()) {
+      best = evidence;
+      ts_winners = mask;
+      ts_outer = outer;
+    } else if (evidence.score() == best.score()) {
+      ts_winners |= mask;
     }
   }
+  if (std::popcount(ts_winners) == 1)
+    identify(ts_outer, KIRINO_INNER_TS, ts_winners, best.start, best.packets);
+  else
+    complete |= ts_winners;
   for (size_t start = 0; start + 4 <= bytes.size(); ++start) {
     if (bytes[start] != 0x7f || !tlv_type(bytes[start + 1]))
       continue;

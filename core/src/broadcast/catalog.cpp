@@ -12,11 +12,6 @@ uint8_t u8(std::byte b) { return std::to_integer<uint8_t>(b); }
 
 uint16_t u16(const std::byte *p) { return uint16_t((u8(p[0]) << 8) | u8(p[1])); }
 
-bool newer(uint8_t a, uint8_t b) {
-  auto n = (a - b) & 31;
-  return n && n < 16;
-}
-
 KirinoBroadcastBXMLView bxml_view(const AdditionalAribBXMLInfo &b) {
   KirinoBroadcastBXMLView v{};
   v.present = true;
@@ -214,11 +209,7 @@ TSSectionStatus Catalog::accept(const TSSectionObservation &input,
     ++state_revision;
     return TSSectionStatus::conflict;
   }
-  if (!prior.published.empty() && !newer(version, prior.version))
-    return TSSectionStatus::stale;
   if (!prior.pending.empty() && prior.pending_version != version) {
-    if (!newer(version, prior.pending_version))
-      return TSSectionStatus::stale;
     prior.pending.clear();
     prior.conflict = false;
   }

@@ -2,6 +2,7 @@
 #include "KirinoMediaWorker.h"
 #include "api/frame_internal.hpp"
 #include "api/status_boundary.hpp"
+#include "codec_recovery.hpp"
 #include "demux/demux_internal.hpp"
 #include "kirino_deinterlace.h"
 #include "timing/clock_map.hpp"
@@ -74,7 +75,8 @@ struct DecoderSlot {
   KirinoMediaKind kind;
   KirinoCodec codec;
   int32_t time_base_num, time_base_den;
-  bool drain_sent = false, ended = false;
+  kirino::apple::CodecRecovery codec_recovery;
+  bool ended = false;
   uint64_t run_id = 0;
   bool input_closed = false;
   int64_t successor_offset = -1;
@@ -1019,7 +1021,8 @@ struct KirinoAppleWorker {
       slot.minimum_time = CMTimeMake(position.value, position.timescale);
     slot.alignment_offset = input.total;
     slot.alignment_started = std::chrono::steady_clock::now();
-    slot.drain_sent = slot.ended = false;
+    slot.codec_recovery = {};
+    slot.ended = false;
     if (pending_pixel)
       CVPixelBufferRelease(pending_pixel);
     pending_pixel = nullptr;
@@ -1046,6 +1049,8 @@ struct KirinoAppleWorker {
 
   KirinoStatus start_run(DecoderSlot &slot) {
     slot.decoder.reset();
+    slot.codec_recovery = {};
+    slot.ended = false;
     auto config = decode_config;
     config.aac_selection = audio_command.dual_mono;
     slot.definition.codec_config = slot.configuration.data();
@@ -1427,51 +1432,69 @@ struct KirinoAppleWorker {
         return KIRINO_OK;
       }
     }
-    if (!slot.ended) {
-      KirinoFrame *raw = nullptr;
-      auto status = kirino_decoder_receive(slot.decoder.get(), &raw);
-      Frame frame(raw, kirino_frame_release);
-      if (status == KIRINO_END) {
-        slot.ended = true;
-        ++work_revision;
-      } else if (status == KIRINO_OK) {
-        ++work_revision;
-        KirinoAppleMedia *media = nullptr;
-        auto converted = convert(raw, slot.id, &media);
-        if (converted == KIRINO_OK)
-          return retain_offer(slot, media);
-        return converted;
-      } else if (status != KIRINO_AGAIN)
-        return status;
+    using namespace kirino::apple;
+    const bool has_packet = !slot.packets.empty();
+    const auto *packet_view = has_packet ? kirino_packet_view(slot.packets.front().get()) : nullptr;
+    const bool skip = packet_view && !slot.has_start &&
+                      (packet_view->physical_offset < slot.minimum_offset ||
+                       (slot.needs_random_access && !packet_view->random_access));
+    Frame frame(nullptr, kirino_frame_release);
+    auto outcome = slot.codec_recovery.advance(
+        has_packet ? std::optional<uint64_t>{skip ? 0 : packet_view->payload_size} : std::nullopt,
+        slot.input_closed || terminal != KIRINO_AGAIN, audio_recovery_bytes,
+        std::chrono::milliseconds(audio_recovery_milliseconds),
+        [&](CodecOperation operation) -> CodecCallResult {
+          if (demux->io.status() == KIRINO_CANCELLED)
+            return {KIRINO_CANCELLED};
+          if (operation == CodecOperation::send && skip)
+            return {KIRINO_OK};
+          const auto started = std::chrono::steady_clock::now();
+          KirinoStatus status;
+          switch (operation) {
+          case CodecOperation::receive: {
+            KirinoFrame *raw = nullptr;
+            status = kirino_decoder_receive(slot.decoder.get(), &raw);
+            frame.reset(raw);
+            break;
+          }
+          case CodecOperation::send:
+            slot.needs_random_access = false;
+            slot.has_start = true;
+            status = kirino_decoder_send(slot.decoder.get(), slot.packets.front().get());
+            break;
+          case CodecOperation::drain:
+            status = kirino_decoder_drain(slot.decoder.get());
+            break;
+          }
+          return {status, std::chrono::steady_clock::now() - started};
+        });
+    switch (outcome.event) {
+    case CodecEvent::frame: {
+      ++work_revision;
+      KirinoAppleMedia *media = nullptr;
+      auto converted = convert(frame.get(), slot.id, &media);
+      if (converted == KIRINO_OK)
+        return retain_offer(slot, media);
+      return converted;
     }
-    if (!slot.packets.empty()) {
-      auto &packet = slot.packets.front();
-      const auto &view = *kirino_packet_view(packet.get());
-      bool skip = false;
-      if (!slot.has_start) {
-        skip = view.physical_offset < slot.minimum_offset ||
-               (slot.needs_random_access && !view.random_access);
-        if (!skip) {
-          slot.needs_random_access = false;
-          slot.has_start = true;
-        }
-      }
-      auto status = skip ? KIRINO_OK : kirino_decoder_send(slot.decoder.get(), packet.get());
-      if (status != KIRINO_AGAIN) {
-        ++work_revision;
-        slot.packet_bytes -= packet_cost(packet.get());
-        slot.packets.pop_front();
-      }
-      return status;
+    case CodecEvent::packet:
+      ++work_revision;
+      slot.packet_bytes -= packet_cost(slot.packets.front().get());
+      slot.packets.pop_front();
+      return outcome.status;
+    case CodecEvent::end:
+      slot.ended = true;
+      ++work_revision;
+      break;
+    case CodecEvent::drain:
+      ++work_revision;
+      break;
+    case CodecEvent::none:
+      break;
     }
-    if ((slot.input_closed || terminal != KIRINO_AGAIN) && !slot.drain_sent) {
-      auto status = kirino_decoder_drain(slot.decoder.get());
-      if (status == KIRINO_OK || status == KIRINO_END) {
-        slot.drain_sent = true;
-        ++work_revision;
-      } else if (status != KIRINO_AGAIN)
-        return status;
-    }
+    if (outcome.status != KIRINO_OK && outcome.status != KIRINO_AGAIN &&
+        outcome.status != KIRINO_END)
+      return outcome.status;
     if (slot.kind == KIRINO_MEDIA_VIDEO && slot.ended && kd && !kd_draining) {
       auto status = kd_drain(kd.get());
       if (status == KD_OK || status == KD_END) {
@@ -1490,7 +1513,10 @@ struct KirinoAppleWorker {
     const auto *initial_audio = lane(KIRINO_MEDIA_AUDIO), *initial_video = lane(KIRINO_MEDIA_VIDEO);
     const auto audio_sequence = initial_audio && initial_audio->ready ? initial_audio->sequence : 0;
     const auto video_sequence = initial_video && initial_video->ready ? initial_video->sequence : 0;
-    for (unsigned work = 0; work < 256; ++work) {
+    static constexpr unsigned step_work_quantum = 256;
+    for (unsigned work = 0; work < step_work_quantum; ++work) {
+      if (demux->io.status() == KIRINO_CANCELLED)
+        return KIRINO_CANCELLED;
       if (storage_video_recovery) {
         storage_video_recovery = false;
         const auto recovered = recover_video_backlog();

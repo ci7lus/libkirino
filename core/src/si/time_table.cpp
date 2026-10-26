@@ -46,7 +46,7 @@ ParseStatus parse_tot(std::span<const std::byte> section, TotSnapshot &out) noex
 
   const auto length_field = static_cast<std::uint16_t>(
       (static_cast<std::uint16_t>(u8(section[1]) & 0x0fu) << 8u) | u8(section[2]));
-  if ((u8(section[1]) & 0xf0u) != 0x70u || length_field < 11u || length_field > 1021u)
+  if ((u8(section[1]) & 0x80u) != 0 || length_field < 11u || length_field > 1021u)
     return ParseStatus::invalid_section_length;
   const auto total = static_cast<std::size_t>(length_field) + 3u;
   if (section.size() < total)
@@ -55,27 +55,6 @@ ParseStatus parse_tot(std::span<const std::byte> section, TotSnapshot &out) noex
     return ParseStatus::invalid_section_length;
   if (!kirino::broadcast::section_crc_valid(section))
     return ParseStatus::crc_mismatch;
-
-  const auto descriptor_field = static_cast<std::uint16_t>(
-      (static_cast<std::uint16_t>(u8(section[8]) & 0x0fu) << 8u) | u8(section[9]));
-  if ((u8(section[8]) & 0xf0u) != 0xf0u)
-    return ParseStatus::malformed;
-  const auto descriptor_length = static_cast<std::size_t>(descriptor_field);
-  if (descriptor_length != static_cast<std::size_t>(length_field) - 11u)
-    return ParseStatus::invalid_section_length;
-  const auto descriptor_end = 10u + descriptor_length;
-  const auto crc_start = total - 4u;
-  if (descriptor_end != crc_start)
-    return ParseStatus::invalid_section_length;
-  for (auto offset = 10u; offset < descriptor_end;) {
-    if (descriptor_end - offset < 2u)
-      return ParseStatus::malformed;
-    const auto descriptor_size = static_cast<std::size_t>(u8(section[offset + 1u]));
-    offset += 2u;
-    if (descriptor_size > descriptor_end - offset)
-      return ParseStatus::malformed;
-    offset += descriptor_size;
-  }
 
   return parse_clock(section, out);
 }
@@ -86,7 +65,7 @@ ParseStatus parse_tdt(std::span<const std::byte> section, TotSnapshot &out) noex
     return ParseStatus::truncated;
   if (u8(section[0]) != 0x70u)
     return ParseStatus::invalid_table;
-  if (u8(section[1]) != 0x70u || u8(section[2]) != 5u)
+  if ((u8(section[1]) & 0x80u) != 0 || (u8(section[1]) & 0x0fu) != 0 || u8(section[2]) != 5u)
     return ParseStatus::invalid_section_length;
   if (section.size() < 8u)
     return ParseStatus::truncated;

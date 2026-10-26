@@ -379,8 +379,48 @@ static void next_table_and_empty_complete_roster() {
   CHECK_EQ(kirino_broadcast_snapshot_view(retained.get())->service_count, 1);
 }
 
+static void opaque_versions_replace_metadata_atomically() {
+  auto a = analysis();
+  auto b = collector();
+  attach(a.get(), b.get());
+  Input input;
+  uint64_t offset = 0;
+  for (uint8_t version : {10, 9, 26, 11, 31, 0}) {
+    input.bytes.clear();
+    input.add(0, pat(version));
+    input.add(0x100, data_pmt(version, 0, 0, uint8_t(0x40 + version)));
+    input.add(0x11, sdt(version, {0x0e, uint8_t('A' + version)}));
+    input.add(0x24, bit(7, version));
+    feed(a.get(), input, offset);
+    offset += input.bytes.size();
+    process(b.get());
+    auto result = snapshot(b.get());
+    const auto &v = *kirino_broadcast_snapshot_view(result.get());
+    CHECK_EQ(v.service_count, 1u);
+    CHECK_EQ(v.services[0].components[0].component_tag, uint8_t(0x40 + version));
+  }
+  input.bytes.clear();
+  input.add(0x100, data_pmt(20, 0, 1, 0x60, 0x150));
+  input.add(0x100, data_pmt(3, 1, 1, 0x61, 0x151));
+  feed(a.get(), input, offset);
+  offset += input.bytes.size();
+  process(b.get());
+  auto retained = snapshot(b.get());
+  CHECK_EQ(kirino_broadcast_snapshot_view(retained.get())->services[0].component_count, 1u);
+  input.bytes.clear();
+  input.add(0x100, data_pmt(3, 0, 1, 0x62, 0x150));
+  feed(a.get(), input, offset);
+  process(b.get());
+  auto completed = snapshot(b.get());
+  const auto &v = *kirino_broadcast_snapshot_view(completed.get());
+  CHECK_EQ(v.services[0].component_count, 2u);
+  CHECK_EQ(v.services[0].components[0].component_tag, 0x62);
+  CHECK_EQ(v.services[0].components[1].component_tag, 0x61);
+}
+
 int main() {
   try {
+    opaque_versions_replace_metadata_atomically();
     repeated_component_tags_keep_distinct_pids();
     repeated_pid_keeps_first_metadata_with_one_component_budget();
     repeated_pid_cannot_add_data_subscription_to_first_video_definition();

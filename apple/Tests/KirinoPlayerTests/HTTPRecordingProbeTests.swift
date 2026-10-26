@@ -32,6 +32,51 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  func testShortSegmentsFillOneMiBSuffixAndOnlyFetchExpansionGap() async throws {
+    let unit = 1024 * 1024
+    let segment = 128 * 1024
+    let server = try HTTPFixtureServer(.range, size: 4 * unit, maximumRangeBytes: segment)
+    defer { server.stop() }
+    let prepared = try PreparedSource(.http(.init(url: server.url, kind: .recording)))
+    let primary = try await prepared.open(purpose: .prepare)
+    defer { primary.driver.cancel() }
+    let probe = try await prepared.openDurationProbe(for: primary)
+    defer { probe.driver.cancel() }
+    XCTAssertEqual(probe.driver.seek(-Int64(unit), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+    XCTAssertEqual(
+      try read(probe.driver, count: unit, offset: UInt64(3 * unit)), server.body.suffix(unit))
+    XCTAssertEqual(probe.driver.read(1), .end)
+    let firstRequests = server.requests
+    XCTAssertTrue(
+      firstRequests[1].lowercased().contains("range: bytes=\(3 * unit)-\(4 * unit - 1)\r\n"))
+    XCTAssertEqual(firstRequests.count, 9)
+    XCTAssertEqual(probe.driver.seek(-Int64(2 * unit), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+    XCTAssertEqual(
+      try read(probe.driver, count: 2 * unit, offset: UInt64(2 * unit)),
+      server.body.suffix(2 * unit))
+    XCTAssertEqual(probe.driver.read(1), .end)
+    XCTAssertEqual(server.requests.count, 17)
+    let ranges = try boundedRanges(server.requests)
+    let expectedStarts =
+      Array(stride(from: 3 * unit, to: 4 * unit, by: segment))
+      + Array(stride(from: 2 * unit, to: 3 * unit, by: segment))
+    XCTAssertEqual(ranges.map(\.lowerBound), expectedStarts)
+    XCTAssertEqual(Array(ranges.prefix(8)).map(\.upperBound), Array(repeating: 4 * unit, count: 8))
+    XCTAssertEqual(Array(ranges.suffix(8)).map(\.upperBound), Array(repeating: 3 * unit, count: 8))
+    let sent = server.bodyBytesSentByRequest.filter { $0.key > 1 }.values.reduce(0, +)
+    XCTAssertEqual(sent, 2 * unit)
+    let requestCount = server.requests.count
+    XCTAssertEqual(probe.driver.seek(-Int64(2 * unit), whence: KIRINO_SEEK_END).status, KIRINO_OK)
+    XCTAssertEqual(
+      try read(probe.driver, count: 2 * unit, offset: UInt64(2 * unit)),
+      server.body.suffix(2 * unit))
+    XCTAssertEqual(server.requests.count, requestCount)
+    probe.driver.cancel()
+    await probe.driver.join()
+    primary.driver.cancel()
+    await primary.driver.join()
+  }
+
   func testAdaptiveSuffixFetchesOnlyMissingIntervals() async throws {
     let unit = 1024 * 1024
     let server = try HTTPFixtureServer(.range, size: 20 * unit)

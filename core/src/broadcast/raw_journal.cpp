@@ -18,45 +18,32 @@ std::optional<RawLoss> validate_raw(std::span<const std::byte> bytes, RawSection
     return RawLoss::malformed;
   const auto id = u8(bytes[0]);
   const bool program_table = id == 0x00u || id == 0x02u;
+  const bool known_si = id == 0x40u || id == 0x41u || id == 0x42u || id == 0x46u || id == 0x4au ||
+                        (id >= 0x4eu && id <= 0x6fu);
+  const bool time_table = id == 0x70u || id == 0x73u;
   const auto length = ((u8(bytes[1]) & 15u) << 8u) | u8(bytes[2]);
-  if ((!program_table && (u8(bytes[1]) & 0x30u) != 0x30u) || length + 3u != bytes.size())
+  if ((!program_table && !known_si && !time_table && (u8(bytes[1]) & 0x30u) != 0x30u) ||
+      length + 3u != bytes.size())
     return RawLoss::malformed;
   out.table_id = id;
   if (id == 0x70u || id == 0x73u) {
-    // TDT/TOT use reserved_future_use=1 and section_syntax_indicator=0.
-    if ((u8(bytes[1]) & 0xf0u) != 0x70u)
+    if ((u8(bytes[1]) & 0x80u) != 0)
       return RawLoss::unsupported_header;
     if (id == 0x70u) {
       if (length != 5u)
         return RawLoss::malformed;
       return std::nullopt;
     }
-    if (length > 1021u || bytes.size() < 14u || (u8(bytes[8]) & 0xf0u) != 0xf0u)
+    if (length > 1021u || bytes.size() < 14u)
       return RawLoss::malformed;
-    const auto descriptors = ((u8(bytes[8]) & 15u) << 8u) | u8(bytes[9]);
-    if (descriptors + 14u != bytes.size())
-      return RawLoss::malformed;
-    // Descriptor envelope only; neither civil time nor descriptor payload is
-    // decoded.
-    std::size_t position = 10u;
-    while (position < bytes.size() - 4u) {
-      if (bytes.size() - 4u - position < 2u)
-        return RawLoss::malformed;
-      const auto count = u8(bytes[position + 1u]);
-      position += 2u;
-      if (count > bytes.size() - 4u - position)
-        return RawLoss::malformed;
-      position += count;
-    }
   } else {
     const bool dsmcc = id >= 0x3b && id <= 0x3d;
     const bool mpeg = id == 0x00u || id == 0x02u || dsmcc;
-    if (program_table ? (u8(bytes[1]) & 0x80u) == 0
-                      : (u8(bytes[1]) & 0xf0u) != (mpeg ? 0xb0u : 0xf0u))
+    if ((program_table || known_si) ? (u8(bytes[1]) & 0x80u) == 0
+                                    : (u8(bytes[1]) & 0xf0u) != (mpeg ? 0xb0u : 0xf0u))
       return RawLoss::unsupported_header;
-    // STD-B10 Part 2 section envelopes: EIT and BIT allow 4093;
-    // PAT/PMT, NIT/BAT/SDT and TOT allow 1021. Payloads remain raw.
-    const bool extended = dsmcc || (id >= 0x4eu && id <= 0x6fu) || id == 0xc4u;
+    const bool extended =
+        dsmcc || (id >= 0x4eu && id <= 0x6fu) || id == 0xc4u || id == 0x42u || id == 0x46u;
     const std::size_t minimum = dsmcc                                         ? 12u
                                 : id == 0x00u                                 ? 12u
                                 : id == 0x02u                                 ? 16u
@@ -65,7 +52,7 @@ std::optional<RawLoss> validate_raw(std::span<const std::byte> bytes, RawSection
                                 : id == 0xc4u                                 ? 14u
                                                                               : 18u;
     if (length > (extended ? 4093u : 1021u) || bytes.size() < minimum ||
-        (!program_table && !dsmcc && (u8(bytes[5]) & 0xc0u) != 0xc0u) ||
+        (!program_table && !known_si && !dsmcc && (u8(bytes[5]) & 0xc0u) != 0xc0u) ||
         u8(bytes[6]) > u8(bytes[7]))
       return RawLoss::malformed;
     out.table_id_extension = static_cast<std::uint16_t>((u8(bytes[3]) << 8u) | u8(bytes[4]));

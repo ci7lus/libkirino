@@ -1917,13 +1917,13 @@ extern "C" KirinoStatus kirino_apple_worker_step(KirinoAppleWorker *worker,
   auto result = kirino::api::boundary([&] {
     const auto before_work = worker->work_revision;
     worker->failure = {};
-    auto status = worker->step(*demand);
+    auto status = kirino::api::boundary([&] { return worker->step(*demand); });
     if (status == KIRINO_END && worker->byte_target &&
         worker->seek_start.kind == KIRINO_APPLE_SEEK_PENDING)
       worker->seek_start.kind = KIRINO_APPLE_SEEK_END;
     if (status == KIRINO_INVALID_DATA)
       ++worker->invalid_data;
-    auto metadata = worker->refresh_common();
+    auto metadata = kirino::api::boundary([&] { return worker->refresh_common(); });
     worker->view(*out);
     out->did_work = worker->work_revision != before_work;
     out->failure = worker->failure;

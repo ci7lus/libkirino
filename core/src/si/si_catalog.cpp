@@ -117,9 +117,8 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   };
   // Before reuse, independently validate declared extent, syntax and CRC.
   auto declared = size_t(((u8(input[1]) & 15) << 8) | u8(input[2])) + 3;
-  if (declared != input.size() || (u8(input[1]) & 0x30) != 0x30 ||
-      (id == 0x70 ? input.size() != 8 || u8(input[1]) != 0x70
-                  : !broadcast::section_crc_valid(input))) {
+  if (declared != input.size() || (id == 0x70 ? input.size() != 8 || u8(input[1]) != 0x70
+                                              : !broadcast::section_crc_valid(input))) {
     invalid();
     return;
   }

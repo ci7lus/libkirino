@@ -1,8 +1,77 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "broadcast_fixture.hpp"
+#include "si/si_internal.hpp"
 #include "si/si_work.hpp"
 #include <iostream>
 using namespace broadcast_test;
+
+static void repeated_component_tags_keep_distinct_pids() {
+  auto a = analysis();
+  KirinoBroadcastLimits limits{};
+  limits.max_components = 2;
+  auto b = collector(&limits);
+  attach(a.get(), b.get());
+  Input input;
+  input.add(0, pat());
+  input.add(0x100, data_pmt(0, 0, 1, 0x40, 0x150));
+  input.add(0x100, data_pmt(0, 1, 1, 0x40, 0x151));
+  input.add(0x11, sdt());
+  input.add(0x24, bit());
+  feed(a.get(), input);
+  process(b.get());
+  CHECK_EQ(query(b.get()).catalog.state, KIRINO_ACQUISITION_AVAILABLE);
+  auto result = snapshot(b.get());
+  const auto &view = *kirino_broadcast_snapshot_view(result.get());
+  CHECK_EQ(view.service_count, 1);
+  CHECK_EQ(view.services[0].component_count, 2);
+  CHECK_EQ(view.services[0].components[0].pid, 0x150);
+  CHECK_EQ(view.services[0].components[1].pid, 0x151);
+  CHECK_EQ(view.services[0].components[0].component_tag, 0x40);
+  CHECK_EQ(view.services[0].components[1].component_tag, 0x40);
+}
+
+static void repeated_pid_keeps_first_metadata_with_one_component_budget() {
+  auto a = analysis();
+  KirinoBroadcastLimits limits{};
+  limits.max_components = 1;
+  auto b = collector(&limits);
+  attach(a.get(), b.get());
+  Input input;
+  input.add(0, pat());
+  input.add(0x100, data_pmt(0, 0, 1, 0x40));
+  input.add(0x100, data_pmt(0, 1, 1, 0x41));
+  input.add(0x11, sdt());
+  input.add(0x24, bit());
+  feed(a.get(), input);
+  process(b.get());
+  CHECK_EQ(query(b.get()).catalog.state, KIRINO_ACQUISITION_AVAILABLE);
+  auto result = snapshot(b.get());
+  const auto &view = *kirino_broadcast_snapshot_view(result.get());
+  CHECK_EQ(view.service_count, 1);
+  CHECK_EQ(view.services[0].component_count, 1);
+  CHECK_EQ(view.services[0].components[0].component_tag, 0x40);
+  CHECK_EQ(view.services[0].components[0].descriptor_count, 2);
+  CHECK_EQ(view.services[0].components[0].descriptors[0].bytes[0], 0x40);
+}
+
+static void repeated_pid_cannot_add_data_subscription_to_first_video_definition() {
+  auto a = analysis();
+  auto b = collector();
+  attach(a.get(), b.get(), KIRINO_BROADCAST_CATALOG | KIRINO_BROADCAST_RESOURCES);
+  Input input;
+  input.add(0, pat());
+  input.add(0x100, section(2, 100, 0, 0, 1, {0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 0x50, 0xf0, 0}));
+  input.add(0x100, data_pmt(0, 1, 1));
+  input.add(0x11, sdt());
+  input.add(0x24, bit());
+  feed(a.get(), input);
+  CHECK(!a->broadcast_pids.contains(0x150));
+  process(b.get());
+  auto result = snapshot(b.get());
+  const auto &view = *kirino_broadcast_snapshot_view(result.get());
+  CHECK_EQ(view.service_count, 1);
+  CHECK_EQ(view.services[0].component_count, 0);
+}
 
 static void catalog_complete_current_scope() {
   auto a = analysis();
@@ -312,6 +381,9 @@ static void next_table_and_empty_complete_roster() {
 
 int main() {
   try {
+    repeated_component_tags_keep_distinct_pids();
+    repeated_pid_keeps_first_metadata_with_one_component_budget();
+    repeated_pid_cannot_add_data_subscription_to_first_video_definition();
     catalog_complete_current_scope();
     same_content_has_no_collection_work();
     request_scope_is_not_absence();

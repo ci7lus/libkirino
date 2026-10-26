@@ -64,6 +64,23 @@ void test_repeated_complete_tables_replace_evicted_bootstrap_occurrence() {
   kirino_dvr_release(d);
 }
 
+void test_repeated_pid_cannot_turn_first_unsupported_stream_into_aac() {
+  auto d = make_dvr();
+  Stream s;
+  s.add(0, si_test::pat());
+  s.add(0x100, si_test::section(2, 100, 0, 0, 1,
+                                {0xe1, 1, 0xf0, 0, 2, 0xe1, 1, 0xf0, 0, 0x24, 0xe1, 2, 0xf0, 0}));
+  s.add(0x100, si_test::section(2, 100, 0, 1, 1, {0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0}));
+  s.pcr(90000);
+  s.pes(90000, stereo_adts(), 0x102);
+  s.pes(90000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  CHECK_EQ(d->index->points().size(), 1u);
+  CHECK_EQ(d->index->points().front().pid, 0x101);
+  kirino_dvr_release(d);
+}
+
 void test_wrap_reordered_pts_and_discontinuity_ranges() {
   auto d = make_dvr();
   Stream s;
@@ -714,6 +731,7 @@ void test_aac_private_bit_does_not_change_frame_configuration() {
 
 int main() {
   try {
+    test_repeated_pid_cannot_turn_first_unsupported_stream_into_aac();
     test_repeated_complete_tables_replace_evicted_bootstrap_occurrence();
     test_wrap_reordered_pts_and_discontinuity_ranges();
     test_unproven_final_pes_is_not_a_seek_point();

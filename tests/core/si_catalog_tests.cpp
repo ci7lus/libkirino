@@ -3,6 +3,253 @@
 #include <string_view>
 using namespace si_test;
 
+static void append_component(Bytes &payload, uint16_t pid, uint8_t type, const Bytes &descriptors) {
+  payload.push_back(type);
+  u16(payload, uint16_t(0xe000 | pid));
+  u16(payload, uint16_t(0xf000 | descriptors.size()));
+  payload.insert(payload.end(), descriptors.begin(), descriptors.end());
+}
+
+static Bytes compatibility_pmt(Bytes audio = {}, Bytes data = {}, Bytes video = {0x52, 1, 0x30}) {
+  Bytes payload{0xe1, 1, 0xf0, 0};
+  append_component(payload, 0x101, 0x1b, video);
+  append_component(payload, 0x102, 0x0f, audio);
+  append_component(payload, 0x103, 0x0d, data);
+  return section(2, 100, 0, 0, 0, payload);
+}
+
+static Snapshot compatibility_snapshot(const Bytes &pmt_wire, const Bytes &pat_wire = pat()) {
+  Input input;
+  input.add(0, pat_wire);
+  input.add(0x100, pmt_wire);
+  input.pad();
+  auto a = analysis();
+  feed(a.get(), input);
+  return snapshot(a.get());
+}
+
+static void check_compatibility_roster(const Snapshot &snapshot, const Bytes &pmt_wire) {
+  const auto &v = view(snapshot);
+  CHECK_EQ(v.service_count, 1u);
+  CHECK_EQ(v.pmt_state, KIRINO_SI_COMPLETE);
+  CHECK_EQ(v.services[0].component_count, 3u);
+  CHECK_EQ(v.services[0].components[0].pid, 0x101);
+  CHECK_EQ(v.services[0].components[1].pid, 0x102);
+  CHECK_EQ(v.services[0].components[2].pid, 0x103);
+  bool preserved = false;
+  for (size_t n = 0; n < v.section_count; ++n) {
+    const auto &raw = v.sections[n];
+    if (raw.table_id == 2)
+      preserved =
+          raw.raw_size == pmt_wire.size() && std::equal(pmt_wire.begin(), pmt_wire.end(), raw.raw);
+  }
+  CHECK(preserved);
+}
+
+static void replace_checksum(Bytes &wire) {
+  wire.resize(wire.size() - 4);
+  checksum(wire);
+}
+
+void program_table_reserved_fields_preserve_tracks() {
+  for (uint8_t bits : {0x00, 0x55, 0xff}) {
+    auto association = pat();
+    association[1] = uint8_t((association[1] & 0x8f) | (bits & 0x70));
+    association[5] = uint8_t((association[5] & 0x3f) | (bits & 0xc0));
+    association[10] = uint8_t((association[10] & 0x1f) | (bits & 0xe0));
+    replace_checksum(association);
+    auto map = compatibility_pmt();
+    map[1] = uint8_t((map[1] & 0x8f) | (bits & 0x70));
+    map[5] = uint8_t((map[5] & 0x3f) | (bits & 0xc0));
+    for (size_t offset : {8, 13, 21, 26})
+      map[offset] = uint8_t((map[offset] & 0x1f) | (bits & 0xe0));
+    for (size_t offset : {10, 15, 23, 28})
+      map[offset] = uint8_t((map[offset] & 0x0f) | (bits & 0xf0));
+    replace_checksum(map);
+    auto s = compatibility_snapshot(map, association);
+    check_compatibility_roster(s, map);
+    CHECK_EQ(view(s).pat_state, KIRINO_SI_COMPLETE);
+  }
+}
+
+void program_table_syntax_and_descriptor_bounds_remain_required() {
+  for (bool association : {false, true}) {
+    auto map = compatibility_pmt();
+    auto programs = pat();
+    auto &wire = association ? programs : map;
+    wire[1] &= 0x7f;
+    replace_checksum(wire);
+    auto s = compatibility_snapshot(map, programs);
+    CHECK(view(s).pmt_state != KIRINO_SI_COMPLETE);
+  }
+  auto s = compatibility_snapshot(compatibility_pmt({0x0a, 9, 'j'}));
+  CHECK(view(s).pmt_state != KIRINO_SI_COMPLETE);
+}
+
+void malformed_optional_pmt_descriptors_preserve_tracks() {
+  for (const auto &descriptors :
+       std::vector<Bytes>{{0x0a, 3, 'j', 'p', 'n'}, {0xc4, 1, 0}, {0x52, 0}}) {
+    const auto wire = compatibility_pmt(descriptors);
+    auto s = compatibility_snapshot(wire);
+    check_compatibility_roster(s, wire);
+    const auto &audio = view(s).services[0].components[1];
+    CHECK_EQ(audio.language_count, 0u);
+    CHECK(!audio.has_main_component);
+  }
+  for (const auto &descriptors : std::vector<Bytes>{{0xfd, 1, 0}, {0xfd, 3, 0, 0x0b, 0x20}}) {
+    const auto wire = compatibility_pmt({}, descriptors);
+    auto s = compatibility_snapshot(wire);
+    check_compatibility_roster(s, wire);
+    const auto &data = view(s).services[0].components[2];
+    CHECK_EQ(data.has_data_component_id, descriptors.size() >= 4);
+    if (data.has_data_component_id)
+      CHECK_EQ(data.data_component_id, 0x0b);
+  }
+}
+
+void iso639_trailing_bytes_preserve_complete_languages() {
+  for (size_t trailing = 1; trailing <= 3; ++trailing) {
+    Bytes descriptors{0x0a, uint8_t(4 + trailing), 'j', 'p', 'n', 2};
+    descriptors.insert(descriptors.end(), trailing, 0x99);
+    const auto wire = compatibility_pmt(descriptors);
+    auto s = compatibility_snapshot(wire);
+    check_compatibility_roster(s, wire);
+    const auto &audio = view(s).services[0].components[1];
+    CHECK_EQ(audio.language_count, 1u);
+    CHECK_EQ(audio.languages[0].code[0], 'j');
+    CHECK_EQ(audio.languages[0].code[1], 'p');
+    CHECK_EQ(audio.languages[0].code[2], 'n');
+    CHECK_EQ(audio.languages[0].audio_type, 2);
+  }
+}
+
+void repeated_pmt_descriptors_preserve_first_valid_metadata() {
+  {
+    const auto wire = compatibility_pmt({0x52, 2, 0x10, 0xff});
+    auto s = compatibility_snapshot(wire);
+    check_compatibility_roster(s, wire);
+    CHECK_EQ(view(s).services[0].components[1].component_tag, 0x10);
+  }
+  for (uint8_t next : {0x10, 0x11}) {
+    const auto wire = compatibility_pmt({0x52, 1, 0x10, 0x52, 1, next});
+    auto s = compatibility_snapshot(wire);
+    check_compatibility_roster(s, wire);
+    CHECK_EQ(view(s).services[0].components[1].component_tag, 0x10);
+  }
+  const Bytes audio{0xc4, 9, 0xf2, 3, 0x10, 0x0f, 0xff, 0x40, 'j', 'p', 'n'};
+  {
+    Bytes descriptors{0xc4, 1, 0};
+    descriptors.insert(descriptors.end(), audio.begin(), audio.end());
+    const auto wire = compatibility_pmt(descriptors);
+    auto s = compatibility_snapshot(wire);
+    check_compatibility_roster(s, wire);
+    CHECK(view(s).services[0].components[1].main_component);
+  }
+  for (bool identical : {false, true}) {
+    auto descriptors = audio;
+    auto next = audio;
+    if (!identical) {
+      next[7] = 0;
+      next[8] = 'e';
+      next[9] = 'n';
+      next[10] = 'g';
+    }
+    descriptors.insert(descriptors.end(), next.begin(), next.end());
+    const auto wire = compatibility_pmt(descriptors);
+    auto s = compatibility_snapshot(wire);
+    check_compatibility_roster(s, wire);
+    const auto &component = view(s).services[0].components[1];
+    CHECK(component.has_main_component);
+    CHECK(component.main_component);
+    CHECK_EQ(component.language_count, 1u);
+    CHECK_EQ(component.languages[0].code[0], 'j');
+  }
+  for (uint8_t next : {1, 2}) {
+    const auto wire = compatibility_pmt({}, {0xfd, 3, 0, 8, 1, 0xfd, 3, 0, 8, next});
+    auto s = compatibility_snapshot(wire);
+    check_compatibility_roster(s, wire);
+    const auto &component = view(s).services[0].components[2];
+    CHECK(component.has_data_component_id);
+    CHECK_EQ(component.data_component_id, 8);
+    CHECK_EQ(component.caption_timing, 1);
+  }
+  {
+    const auto wire = compatibility_pmt({}, {0xfd, 1, 0, 0xfd, 3, 0, 8, 1});
+    auto s = compatibility_snapshot(wire);
+    check_compatibility_roster(s, wire);
+    const auto &component = view(s).services[0].components[2];
+    CHECK_EQ(component.data_component_id, 8);
+    CHECK_EQ(component.caption_timing, 1);
+  }
+}
+
+void stream_identifier_precedes_audio_component_tag() {
+  const Bytes audio{0xc4, 9, 0xf2, 3, 0x10, 0x0f, 0xff, 0x40, 'j', 'p', 'n'};
+  const Bytes identifier{0x52, 1, 0x12};
+  for (bool audio_first : {false, true}) {
+    Bytes descriptors = audio_first ? audio : identifier;
+    const auto &last = audio_first ? identifier : audio;
+    descriptors.insert(descriptors.end(), last.begin(), last.end());
+    const auto wire = compatibility_pmt(descriptors);
+    auto s = compatibility_snapshot(wire);
+    check_compatibility_roster(s, wire);
+    const auto &component = view(s).services[0].components[1];
+    CHECK_EQ(component.component_tag, 0x12);
+    CHECK(component.main_component);
+  }
+  const auto wire = compatibility_pmt({0x52, 0, 0x52, 1, 0x12});
+  auto s = compatibility_snapshot(wire);
+  check_compatibility_roster(s, wire);
+  CHECK_EQ(view(s).services[0].components[1].component_tag, 0x12);
+}
+
+void repeated_component_tags_keep_distinct_track_identities() {
+  const auto wire = compatibility_pmt({0x52, 1, 0x30});
+  auto s = compatibility_snapshot(wire);
+  check_compatibility_roster(s, wire);
+  const auto &components = view(s).services[0].components;
+  CHECK(components[0].id.value);
+  CHECK(components[1].id.value);
+  CHECK(components[0].id.value != components[1].id.value);
+}
+
+void repeated_elementary_pids_preserve_first_definition() {
+  for (uint8_t later_type : {0x1b, 0x0f}) {
+    Bytes payload{0xe1, 1, 0xf0, 0};
+    append_component(payload, 0x101, 0x1b, {0x52, 1, 0x30});
+    append_component(payload, 0x101, later_type, {0x52, 1, 0x10});
+    append_component(payload, 0x102, 0x0f, {});
+    auto s = compatibility_snapshot(section(2, 100, 0, 0, 0, payload));
+    CHECK_EQ(view(s).pmt_state, KIRINO_SI_COMPLETE);
+    CHECK_EQ(view(s).services[0].component_count, 2u);
+    CHECK_EQ(view(s).services[0].components[0].pid, 0x101);
+    CHECK_EQ(view(s).services[0].components[0].stream_type, 0x1b);
+    CHECK_EQ(view(s).services[0].components[0].component_tag, 0x30);
+    CHECK_EQ(view(s).services[0].components[1].pid, 0x102);
+  }
+}
+
+void multisection_pmt_repeated_metadata_preserves_tracks() {
+  Bytes first{0xe1, 1, 0xf0, 0};
+  append_component(first, 0x101, 0x1b, {0x52, 1, 0x30});
+  Bytes last{0xe1, 1, 0xf0, 0};
+  append_component(last, 0x101, 0x0f, {});
+  append_component(last, 0x102, 0x0f, {0x52, 1, 0x30});
+  Input input;
+  input.add(0, pat());
+  input.add(0x100, section(2, 100, 0, 0, 1, first));
+  input.add(0x100, section(2, 100, 0, 1, 1, last));
+  auto a = analysis();
+  feed(a.get(), input);
+  auto s = snapshot(a.get());
+  CHECK_EQ(view(s).pmt_state, KIRINO_SI_COMPLETE);
+  const auto &service = view(s).services[0];
+  CHECK_EQ(service.component_count, 2u);
+  CHECK_EQ(service.components[0].stream_type, 0x1b);
+  CHECK_EQ(service.components[1].pid, 0x102);
+  CHECK(service.components[0].id.value != service.components[1].id.value);
+}
+
 void pat_conflict_test() {
   Input input;
   input.add(0, section(0, 42, 0, 0, 1, {0, 100, 0xe1, 0}));

@@ -268,8 +268,7 @@ TSSectionFeedResult TSSectionExtractor::feed_packet(std::span<const std::byte> p
             return true;
           const auto length = static_cast<std::size_t>(((u8(state.partial[1]) & 0x0fu) << 8u) |
                                                        u8(state.partial[2]));
-          if ((u8(state.partial[1]) & 0x30u) != 0x30u || length < 4u || length > 4093u ||
-              length + 3u > limits_.max_section_bytes) {
+          if (length < 4u || length > 4093u || length + 3u > limits_.max_section_bytes) {
             state.partial.clear();
             state.expected_size.reset();
             state.sticky_gap = true;
@@ -346,7 +345,7 @@ TSSectionStatus parse_program_association_section(std::span<const std::byte> sec
                                                   std::size_t max_section_bytes) noexcept {
   try {
     if (section.size() < 12u || section.size() > max_section_bytes || u8(section[0]) != 0x00u ||
-        (u8(section[1]) & 0xf0u) != 0xb0u)
+        (u8(section[1]) & 0x80u) == 0)
       return TSSectionStatus::malformed;
     const auto section_length =
         static_cast<std::size_t>(((u8(section[1]) & 0x0fu) << 8u) | u8(section[2]));
@@ -354,8 +353,7 @@ TSSectionStatus parse_program_association_section(std::span<const std::byte> sec
         !section_crc_valid(section))
       return TSSectionStatus::malformed;
     const auto version_byte = u8(section[5]);
-    if ((version_byte & 0xc0u) != 0xc0u || u8(section[6]) > u8(section[7]) ||
-        ((section.size() - 12u) % 4u) != 0u)
+    if (u8(section[6]) > u8(section[7]) || ((section.size() - 12u) % 4u) != 0u)
       return TSSectionStatus::malformed;
     kirino::analysis::count_work(kirino::analysis::Work::parse);
     ProgramAssociationSection value;
@@ -373,8 +371,6 @@ TSSectionStatus parse_program_association_section(std::span<const std::byte> sec
     for (std::size_t index = 0; index < entries; ++index) {
       const auto offset = 8u + index * 4u;
       const auto program = u16(section.data() + offset);
-      if ((u8(section[offset + 2u]) & 0xe0u) != 0xe0u)
-        return TSSectionStatus::malformed;
       const auto pid = static_cast<std::uint16_t>(((u8(section[offset + 2u]) & 0x1fu) << 8u) |
                                                   u8(section[offset + 3u]));
       if (program == 0u)
@@ -508,7 +504,7 @@ TSSectionStatus parse_program_map_section(std::span<const std::byte> section,
                                           const ProgramMapLimits &limits) noexcept {
   try {
     if (section.size() < 16u || section.size() > limits.max_section_bytes ||
-        u8(section[0]) != 0x02u || (u8(section[1]) & 0xf0u) != 0xb0u)
+        u8(section[0]) != 0x02u || (u8(section[1]) & 0x80u) == 0)
       return TSSectionStatus::malformed;
     const auto section_length =
         static_cast<std::size_t>(((u8(section[1]) & 0x0fu) << 8u) | u8(section[2]));
@@ -516,7 +512,7 @@ TSSectionStatus parse_program_map_section(std::span<const std::byte> section,
         !section_crc_valid(section))
       return TSSectionStatus::malformed;
     const auto version_byte = u8(section[5]);
-    if ((version_byte & 0xc0u) != 0xc0u || u8(section[6]) > u8(section[7]))
+    if (u8(section[6]) > u8(section[7]))
       return TSSectionStatus::malformed;
     kirino::analysis::count_work(kirino::analysis::Work::parse);
     ProgramMapSection value;
@@ -527,8 +523,6 @@ TSSectionStatus parse_program_map_section(std::span<const std::byte> section,
     value.last_section_number = u8(section[7]);
     if (!value.current)
       return TSSectionStatus::unsupported;
-    if ((u8(section[8]) & 0xe0u) != 0xe0u || (u8(section[10]) & 0xf0u) != 0xf0u)
-      return TSSectionStatus::malformed;
     value.pcr_pid = static_cast<std::uint16_t>(((u8(section[8]) & 0x1fu) << 8u) | u8(section[9]));
     const auto program_info_length =
         static_cast<std::size_t>(((u8(section[10]) & 0x0fu) << 8u) | u8(section[11]));
@@ -554,24 +548,26 @@ TSSectionStatus parse_program_map_section(std::span<const std::byte> section,
     }
     std::size_t pos = program_descriptor_end;
     std::set<std::uint16_t> pids;
-    std::set<std::uint8_t> component_ids;
     while (pos < crc_start) {
-      if (crc_start - pos < 5u || value.components.size() >= limits.max_components)
+      if (crc_start - pos < 5u)
         return TSSectionStatus::capacity_exceeded;
       ProgramMapComponent component;
       component.stream_type = u8(section[pos]);
-      if ((u8(section[pos + 1u]) & 0xe0u) != 0xe0u || (u8(section[pos + 3u]) & 0xf0u) != 0xf0u)
-        return TSSectionStatus::malformed;
       component.elementary_pid =
           static_cast<std::uint16_t>(((u8(section[pos + 1]) & 0x1fu) << 8u) | u8(section[pos + 2]));
       const auto info_length =
           static_cast<std::size_t>(((u8(section[pos + 3]) & 0x0fu) << 8u) | u8(section[pos + 4]));
       pos += 5u;
       if (component.elementary_pid == 0x1fffu || info_length > crc_start - pos ||
-          info_length > limits.max_descriptor_bytes ||
-          !pids.insert(component.elementary_pid).second)
+          info_length > limits.max_descriptor_bytes)
         return TSSectionStatus::malformed;
       const auto end = pos + info_length;
+      if (!pids.insert(component.elementary_pid).second) {
+        pos = end;
+        continue;
+      }
+      if (value.components.size() >= limits.max_components)
+        return TSSectionStatus::capacity_exceeded;
       bool stream_identifier_seen = false;
       while (pos < end) {
         if (end - pos < 2u)
@@ -589,42 +585,35 @@ TSSectionStatus parse_program_map_section(std::span<const std::byte> section,
           component.data_content_info =
               si::parse_data_content_descriptor(section.subspan(pos, length));
         if (tag == 0x52u) {
-          if (length != 1u || stream_identifier_seen ||
-              (component.component_id && *component.component_id != u8(section[pos])))
-            return TSSectionStatus::malformed;
-          stream_identifier_seen = true;
-          component.component_id = u8(section[pos]);
+          if (length && !stream_identifier_seen) {
+            stream_identifier_seen = true;
+            component.component_id = u8(section[pos]);
+          }
         } else if (tag == 0x0au) {
-          if (length % 4u)
-            return TSSectionStatus::malformed;
-          for (size_t i = 0; i < length; i += 4u)
+          for (size_t i = 0; i + 4u <= length; i += 4u)
             component.languages.push_back(
                 {{char(u8(section[pos + i])), char(u8(section[pos + i + 1])),
                   char(u8(section[pos + i + 2]))},
                  false,
                  u8(section[pos + i + 3])});
-        } else if (tag == 0xc4u) {
+        } else if (tag == 0xc4u && !component.audio_component_type) {
           kirino::si::Descriptor audio;
-          if (component.audio_component_type ||
-              !kirino::si::parse_audio_component(section.subspan(pos, length), audio))
-            return TSSectionStatus::malformed;
-          component.audio_component_type = audio.component_type;
-          component.main_component = audio.main_component_flag;
-          if (component.component_id && component.component_id != audio.component_tag)
-            return TSSectionStatus::malformed;
-          component.component_id = audio.component_tag;
-          if (audio.language)
-            component.languages.push_back(
-                {{(*audio.language)[0], (*audio.language)[1], (*audio.language)[2]}, false, 0});
-          if (audio.second_language)
-            component.languages.push_back(
-                {{(*audio.second_language)[0], (*audio.second_language)[1],
-                  (*audio.second_language)[2]},
-                 true,
-                 0});
-        } else if (tag == 0xfdu) {
-          if (length < 2u || component.data_component_id)
-            return TSSectionStatus::malformed;
+          if (kirino::si::parse_audio_component(section.subspan(pos, length), audio)) {
+            component.audio_component_type = audio.component_type;
+            component.main_component = audio.main_component_flag;
+            if (!stream_identifier_seen)
+              component.component_id = audio.component_tag;
+            if (audio.language)
+              component.languages.push_back(
+                  {{(*audio.language)[0], (*audio.language)[1], (*audio.language)[2]}, false, 0});
+            if (audio.second_language)
+              component.languages.push_back(
+                  {{(*audio.second_language)[0], (*audio.second_language)[1],
+                    (*audio.second_language)[2]},
+                   true,
+                   0});
+          }
+        } else if (tag == 0xfdu && length >= 2u && !component.data_component_id) {
           component.data_component_id = u16(section.data() + pos);
           if (*component.data_component_id == 0x0008u && length >= 3u)
             component.caption_timing = u8(section[pos + 2u]) & 3u;
@@ -632,15 +621,12 @@ TSSectionStatus parse_program_map_section(std::span<const std::byte> section,
               *component.data_component_id == 0x000cu || *component.data_component_id == 0x000du) {
             AdditionalAribBXMLInfo bxml;
             const auto parsed = parse_additional_bxml(section.subspan(pos + 2u, length - 2u), bxml);
-            if (parsed != TSSectionStatus::accepted)
-              return parsed;
-            component.bxml_info = std::move(bxml);
+            if (parsed == TSSectionStatus::accepted)
+              component.bxml_info = std::move(bxml);
           }
         }
         pos += length;
       }
-      if (component.component_id && !component_ids.insert(*component.component_id).second)
-        return TSSectionStatus::malformed;
       value.components.push_back(std::move(component));
     }
     out = std::move(value);
@@ -748,16 +734,12 @@ TSSectionStatus ProgramMapCatalog::ingest(const ProgramMapIdentity &identity,
       return TSSectionStatus::conflict;
     }
     std::set<std::uint16_t> elementary_pids;
-    std::set<std::uint8_t> component_ids;
     for (auto &part : pending_sections_) {
       for (auto &component : part->components) {
+        if (!elementary_pids.insert(component.elementary_pid).second)
+          continue;
         if (next.components.size() >= limits_.max_components)
           return TSSectionStatus::capacity_exceeded;
-        if (!elementary_pids.insert(component.elementary_pid).second ||
-            (component.component_id && !component_ids.insert(*component.component_id).second)) {
-          pending_conflict_ = true;
-          return TSSectionStatus::conflict;
-        }
         component.pmt_pid = identity.pmt_pid;
         next.components.push_back(component);
       }

@@ -275,7 +275,6 @@ TSSectionStatus Catalog::accept(const TSSectionObservation &input,
   // Validate all membership before replacing the last complete publication.
   if (id == 2) {
     std::set<uint16_t> pids;
-    std::set<uint8_t> tags;
     auto pcr = t.pending.begin()->second->get<ProgramMapSection>().pcr_pid;
     for (auto &[n, part] : t.pending) {
       (void)n;
@@ -285,8 +284,7 @@ TSSectionStatus Catalog::accept(const TSSectionObservation &input,
         return TSSectionStatus::conflict;
       }
       for (const auto &c : p.components)
-        if (pids.size() >= limits_.max_components || !pids.insert(c.elementary_pid).second ||
-            (c.component_id && !tags.insert(*c.component_id).second)) {
+        if (pids.insert(c.elementary_pid).second && pids.size() > limits_.max_components) {
           t.conflict = true;
           return TSSectionStatus::conflict;
         }
@@ -352,6 +350,7 @@ std::shared_ptr<const ServiceContent> Catalog::service_content(uint16_t id, cons
   s->view.has_original_network_id = onids_.contains(id);
   if (s->view.has_original_network_id)
     s->view.original_network_id = onids_.at(id);
+  std::set<uint16_t> pids;
   for (auto &[n, part] : t.published) {
     (void)n;
     s->sections.push_back(part);
@@ -359,7 +358,8 @@ std::shared_ptr<const ServiceContent> Catalog::service_content(uint16_t id, cons
       s->program_descriptors.push_back(
           {d.tag, reinterpret_cast<const uint8_t *>(d.payload.data()), d.payload.size()});
     for (const auto &c : part->get<ProgramMapSection>().components) {
-      if (!c.data_component_id || (c.component_id && !requested_component(*c.component_id)))
+      if (!pids.insert(c.elementary_pid).second || !c.data_component_id ||
+          (c.component_id && !requested_component(*c.component_id)))
         continue;
       KirinoBroadcastComponentView v{};
       v.service = part->service;

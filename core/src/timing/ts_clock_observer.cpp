@@ -16,8 +16,6 @@ std::optional<WirePCR> read_pcr(std::span<const uint8_t> p) {
   if (!(p[3] & 0x20) || p[4] < 7 || p[4] > 183 || !(p[5] & 0x10))
     return {};
   auto extension = uint16_t(((p[10] & 1) << 8) | p[11]);
-  if (extension >= 300)
-    return {};
   return WirePCR{(uint64_t(p[6]) << 25) | (uint64_t(p[7]) << 17) | (uint64_t(p[8]) << 9) |
                      (uint64_t(p[9]) << 1) | (p[10] >> 7),
                  extension};
@@ -114,6 +112,9 @@ void ClockJournal::configure() {
     }
     pcr = pmt.pcr_pid;
     for (const auto &component : pmt.components) {
+      if (std::any_of(next.begin(), next.begin() + count,
+                      [&](const auto &track) { return track.pid == component.elementary_pid; }))
+        continue;
       if (count == next.size())
         throw Limit{};
       KirinoTrackID id{};
@@ -238,8 +239,6 @@ void ClockJournal::finish_utc(const PendingUTC &p, const PCRPoint &right) {
 }
 
 void ClockJournal::observe_pcr(uint64_t base, uint16_t ext, uint64_t offset) {
-  if (ext >= 300)
-    return;
   const uint64_t mask = (uint64_t(1) << 33) - 1, half = uint64_t(1) << 32;
   if (last_pcr_raw) {
     auto delta = (base - *last_pcr_raw) & mask;
@@ -291,16 +290,17 @@ void ClockJournal::publish_pts(PES &header, uint16_t pid) {
   auto flags = (b[7] >> 6) & 3;
   if (flags != 2 && flags != 3)
     return;
-  auto read_stamp = [&](size_t n, uint8_t marker) -> std::optional<uint64_t> {
-    if ((b[n] & 0xf1) != marker || !(b[n + 2] & 1) || !(b[n + 4] & 1))
+  auto read_stamp = [&](size_t n) -> std::optional<uint64_t> {
+    if ((b[n] & 0xc1) != 1 || !(b[n + 2] & 1) || !(b[n + 4] & 1) || !(b[n] & 0x30) ||
+        (b[n] >> 5) > flags)
       return {};
     return (uint64_t((b[n] >> 1) & 7) << 30) | (uint64_t(b[n + 1]) << 22) |
            (uint64_t(b[n + 2] >> 1) << 15) | (uint64_t(b[n + 3]) << 7) | (b[n + 4] >> 1);
   };
-  if (b[8] < (flags == 3 ? 10 : 5))
+  if (b[8] < 5)
     return;
-  auto pts = read_stamp(9, flags == 3 ? 0x31 : 0x21);
-  if (!pts || (flags == 3 && !read_stamp(14, 0x11)))
+  auto pts = read_stamp(9);
+  if (!pts)
     return;
   if (origin && !origin_continuity_lost && head_pts_count < head_pts.size()) {
     const auto track = std::find_if(tracks.begin(), tracks.begin() + track_count,

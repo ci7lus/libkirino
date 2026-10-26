@@ -125,8 +125,34 @@ static void internal_history_is_not_public_handle_count() {
   CHECK_EQ(page->view.sections[0].sequence, 2);
 }
 
+static void program_table_header_variants_remain_available_as_raw() {
+  for (auto wire : {pat(), pmt()}) {
+    wire[1] = uint8_t((wire[1] & 0x8f) | 0x40);
+    wire[5] &= 0x3f;
+    wire.resize(wire.size() - 4);
+    checksum(wire);
+    KirinoBroadcastLimits limits{};
+    limits.max_raw_sections = 2;
+    limits.max_raw_bytes = 1024 * 1024;
+    limits.max_raw_page_sections = 64;
+    limits.max_raw_page_bytes = 256 * 1024;
+    auto budget = std::make_shared<BroadcastBudget>(4 * 1024 * 1024, 128);
+    RawJournal raw(budget, limits, {{1}, 2}, 3);
+    CHECK(raw.append(observed(wire[0] == 0 ? 0 : 0x100, wire, 10)));
+    KirinoRawRequest request{};
+    request.max_sections = 2;
+    request.max_bytes = 1024 * 1024;
+    auto page = raw.read(request);
+    CHECK_EQ(page->view.section_count, 1u);
+    CHECK_EQ(page->view.sections[0].integrity, KIRINO_RAW_INTEGRITY_CHECKED);
+    CHECK_EQ(page->view.sections[0].size, wire.size());
+    CHECK(std::equal(wire.begin(), wire.end(), page->view.sections[0].bytes));
+  }
+}
+
 int main() {
   try {
+    program_table_header_variants_remain_available_as_raw();
     replacement_rejects_old_cursor_and_uses_its_budget();
     raw_cursor_gap_and_completeness();
     internal_history_is_not_public_handle_count();

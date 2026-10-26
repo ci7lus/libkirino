@@ -376,12 +376,13 @@ void KirinoAnalysis::update_broadcast_subscriptions() {
             !std::binary_search(broadcast->request.services.begin(),
                                 broadcast->request.services.end(), key.extension))
           continue;
+        std::set<uint16_t> pids;
         for (const auto &[number, section] : table.published) {
           (void)number;
           const auto &pmt = std::get<ProgramMapSection>(section.data->parsed);
           for (const auto &component : pmt.components) {
-            if (!component.component_id || !component.bxml_info ||
-                !component.bxml_info->carousel_info)
+            if (!pids.insert(component.elementary_pid).second || !component.component_id ||
+                !component.bxml_info || !component.bxml_info->carousel_info)
               continue;
             if (!broadcast->request.components.empty() &&
                 !std::binary_search(broadcast->request.components.begin(),

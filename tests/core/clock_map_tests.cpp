@@ -123,6 +123,130 @@ static void pcr_reserved_bits_do_not_discard_clock_evidence() {
   }
 }
 
+static void full_pcr_extension_keeps_clock_evidence() {
+  for (auto [extension, expected_begin] :
+       {std::pair{300u, int64_t{10000011}}, std::pair{511u, int64_t{10000019}}}) {
+    auto a = analysis_clock();
+    Stream s;
+    s.headers();
+    s.pcr(900000, extension);
+    s.pes(904500);
+    s.utc();
+    s.pcr(909000, extension);
+    feed(a.get(), s);
+    auto c = snapshot_clock(a.get());
+    const auto &v = *kirino_clock_snapshot_view(c.get());
+    CHECK_EQ(v.interval_count, 1u);
+    CHECK_EQ(v.point_count, 1u);
+    CHECK_EQ(v.anchor_count, 1u);
+    CHECK_EQ(v.intervals[0].begin.value, expected_begin);
+    CHECK_EQ(v.intervals[0].end.value, expected_begin + 100000);
+    CHECK_EQ(v.points[0].state, KIRINO_PROJECTION_KNOWN);
+  }
+}
+
+static void independent_pts_survives_unusable_dts() {
+  for (bool missing_dts : {false, true}) {
+    auto a = analysis_clock();
+    Stream s;
+    s.headers();
+    s.pcr(900000);
+    auto offset = s.pes(904500);
+    auto *header = s.bytes.data() + offset + 4;
+    header[7] = 0xc0;
+    header[9] = (header[9] & 0x0f) | 0x30;
+    if (!missing_dts) {
+      header[5] = 14;
+      header[8] = 10;
+      std::copy_n(header + 9, 5, header + 14);
+      header[14] = (header[14] & 0x0f) | 0x10;
+      header[16] &= 0xfe;
+      header[19] = 0xaa;
+    }
+    s.utc();
+    s.pcr(909000);
+    feed(a.get(), s);
+    auto c = snapshot_clock(a.get());
+    const auto &v = *kirino_clock_snapshot_view(c.get());
+    CHECK_EQ(v.point_count, 1u);
+    CHECK_EQ(v.points[0].state, KIRINO_PROJECTION_KNOWN);
+    CHECK_EQ(v.points[0].physical_offset, offset);
+    CHECK_EQ(v.points[0].stamp.evidence->pts_offset, offset + 13);
+    CHECK_EQ(v.points[0].utc_lower.value, 950000);
+    CHECK_EQ(v.points[0].utc_upper.value, 2050000);
+  }
+}
+
+static void pts_prefixes_match_tolerant_pes_parsing() {
+  for (auto [flags, prefix] : {std::pair{0x80, 0x10}, std::pair{0x80, 0x30}, std::pair{0xc0, 0x10},
+                               std::pair{0xc0, 0x20}}) {
+    auto a = analysis_clock();
+    Stream s;
+    s.headers();
+    s.pcr(900000);
+    auto offset = s.pes(904500);
+    auto *header = s.bytes.data() + offset + 4;
+    header[7] = uint8_t(flags);
+    header[9] = uint8_t((header[9] & 0x0f) | prefix);
+    if (flags == 0xc0) {
+      header[5] = 14;
+      header[8] = 10;
+      std::copy_n(header + 9, 5, header + 14);
+      header[14] = (header[14] & 0x0f) | 0x10;
+      header[19] = 0xaa;
+    }
+    s.pcr(909000);
+    feed(a.get(), s);
+    auto c = snapshot_clock(a.get());
+    const auto &v = *kirino_clock_snapshot_view(c.get());
+    CHECK_EQ(v.point_count, 1u);
+    CHECK_EQ(v.points[0].physical_offset, offset);
+    CHECK_EQ(v.points[0].stamp.evidence->pts_offset, offset + 13);
+  }
+}
+
+static void invalid_pts_markers_do_not_create_clock_evidence() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(904500, 0x101, true);
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto c = snapshot_clock(a.get());
+  const auto &v = *kirino_clock_snapshot_view(c.get());
+  CHECK_EQ(v.interval_count, 1u);
+  CHECK_EQ(v.point_count, 0u);
+}
+
+static void duplicate_pid_keeps_the_first_track_clock() {
+  auto a = analysis_clock();
+  Stream s;
+  s.add(0, pat());
+  s.add(0x100, section(2, 100, 0, 0, 1, {0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0}));
+  s.add(0x100, section(2, 100, 0, 1, 1,
+                       {0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, 0}));
+  s.add(0x11, sdt());
+  s.pcr(900000);
+  s.pes(904500);
+  s.pcr(909000);
+  feed(a.get(), s);
+  auto si = snapshot(a.get());
+  CHECK_EQ(view(si).service_count, 1u);
+  const auto &service = view(si).services[0];
+  CHECK_EQ(service.component_count, 2u);
+  CHECK_EQ(service.components[0].pid, 0x101u);
+  CHECK_EQ(service.components[0].stream_type, 0x1bu);
+  CHECK(service.components[0].id.value);
+  auto clock = snapshot_clock(a.get());
+  const auto &v = *kirino_clock_snapshot_view(clock.get());
+  CHECK_EQ(v.point_count, 1u);
+  CHECK_EQ(v.points[0].track.value, service.components[0].id.value);
+  CHECK_EQ(v.points[0].track.source.value, service.components[0].id.source.value);
+  CHECK_EQ(v.intervals[0].begin.value, 10000000);
+  CHECK_EQ(v.intervals[0].end.value, 10100000);
+}
+
 static void no_anchor_or_extrapolation() {
   auto a = analysis_clock();
   Stream s;
@@ -518,6 +642,11 @@ int main() {
     publication_preserves_retained_pcr_floor();
     bracketed_utc_has_bounds_and_physical_evidence();
     pcr_reserved_bits_do_not_discard_clock_evidence();
+    full_pcr_extension_keeps_clock_evidence();
+    independent_pts_survives_unusable_dts();
+    pts_prefixes_match_tolerant_pes_parsing();
+    invalid_pts_markers_do_not_create_clock_evidence();
+    duplicate_pid_keeps_the_first_track_clock();
     no_anchor_or_extrapolation();
     wrap_and_discontinuity();
     split_pes_retains_the_actual_pts_field_position();
@@ -530,7 +659,7 @@ int main() {
     exact_half_wrap_pts_has_no_unique_clock_domain();
     interval_and_pf_caps_preserve_owned_old_values();
     resource_start_utc_needs_an_observed_origin_clock();
-    std::cout << "clock_map: 16/16 passed\n";
+    std::cout << "clock_map: 21/21 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

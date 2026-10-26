@@ -6,6 +6,15 @@ using namespace si_test;
 void catalog_tests();
 void text_tests();
 void pat_conflict_test();
+void program_table_reserved_fields_preserve_tracks();
+void program_table_syntax_and_descriptor_bounds_remain_required();
+void malformed_optional_pmt_descriptors_preserve_tracks();
+void iso639_trailing_bytes_preserve_complete_languages();
+void repeated_pmt_descriptors_preserve_first_valid_metadata();
+void stream_identifier_precedes_audio_component_tag();
+void repeated_component_tags_keep_distinct_track_identities();
+void repeated_elementary_pids_preserve_first_definition();
+void multisection_pmt_repeated_metadata_preserves_tracks();
 
 static void wrappers_and_offsets() {
   for (size_t stride : {188, 192, 204}) {
@@ -160,6 +169,24 @@ int main() {
            {"unfinished_section_is_partial", unfinished_section_is_partial},
            {"conflicting_version_stays_invalid", conflicting_version_stays_invalid},
            {"pat_conflict", pat_conflict_test},
+           {"program_table_reserved_fields_preserve_tracks",
+            program_table_reserved_fields_preserve_tracks},
+           {"program_table_syntax_and_descriptor_bounds_remain_required",
+            program_table_syntax_and_descriptor_bounds_remain_required},
+           {"malformed_optional_pmt_descriptors_preserve_tracks",
+            malformed_optional_pmt_descriptors_preserve_tracks},
+           {"iso639_trailing_bytes_preserve_complete_languages",
+            iso639_trailing_bytes_preserve_complete_languages},
+           {"repeated_pmt_descriptors_preserve_first_valid_metadata",
+            repeated_pmt_descriptors_preserve_first_valid_metadata},
+           {"stream_identifier_precedes_audio_component_tag",
+            stream_identifier_precedes_audio_component_tag},
+           {"repeated_component_tags_keep_distinct_track_identities",
+            repeated_component_tags_keep_distinct_track_identities},
+           {"repeated_elementary_pids_preserve_first_definition",
+            repeated_elementary_pids_preserve_first_definition},
+           {"multisection_pmt_repeated_metadata_preserves_tracks",
+            multisection_pmt_repeated_metadata_preserves_tracks},
            {"catalog", catalog_tests},
            {"text", text_tests}}) {
     try {

@@ -122,9 +122,12 @@ void TransportIndex::table(const analysis::TableKey &key, const analysis::Table 
       const auto &section = std::get<broadcast::ProgramMapSection>(part.parsed->parsed);
       program.pcr_pid = section.pcr_pid;
       for (const auto &c : section.components)
-        if (c.stream_type == 0x02 || c.stream_type == 0x1b || c.stream_type == 0x0f)
-          streams.emplace(c.elementary_pid, c.stream_type);
+        streams.emplace(c.elementary_pid, c.stream_type);
     }
+    std::erase_if(streams, [](const auto &stream) {
+      auto type = stream.second;
+      return type != 0x02 && type != 0x1b && type != 0x0f;
+    });
     for (auto track = program.tracks.begin(); track != program.tracks.end();)
       if (!streams.contains(track->first) || streams.at(track->first) != track->second->type)
         track = program.tracks.erase(track);

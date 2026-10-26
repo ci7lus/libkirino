@@ -5,6 +5,7 @@
 #include "timing/clock_map.hpp"
 #include <algorithm>
 #include <chrono>
+#include <set>
 #include <tuple>
 using namespace kirino::analysis;
 
@@ -250,6 +251,7 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
             }
         }
     auto &components = out->component_storage.emplace_back();
+    std::set<uint16_t> component_pids;
     for (const auto &[key, t] : a.tables)
       if (key.id == 2 && key.pid == pmt_pid && key.extension == sid)
         for (const auto &[n, s] : t.published) {
@@ -257,6 +259,8 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
           (void)n;
           const auto &pmt = std::get<broadcast::ProgramMapSection>(s.data->parsed);
           for (const auto &c : pmt.components) {
+            if (!component_pids.insert(c.elementary_pid).second)
+              continue;
             KirinoSIComponentView component{};
             component.pid = c.elementary_pid;
             component.stream_type = c.stream_type;

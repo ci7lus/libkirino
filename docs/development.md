@@ -11,6 +11,13 @@ Apple SiliconのMacでは次のコマンドでSDKとアプリをビルドし、K
 open .local/build/package-consumer/xcode/Build/Products/Debug/KirinoTest.app
 ```
 
+iPhoneで起動するには、開発用署名と`io.github.ci7lus.libkirino.test`に使用できるプロビジョニングプロファイルを用意します。デベロッパモードを有効にしてペアリングした端末を選んでください。次のスクリプトはその端末にサンプルアプリをインストールして起動します。
+
+```sh
+xcrun devicectl list devices
+./scripts/run_ios_app.sh --device DEVICE_ID --development-team TEAM_ID
+```
+
 ## 再生情報の比較用コードを生成する
 
 `InformationContent.swift`は`PlaybackTypes.swift`と`InformationSnapshot.swift`の公開フィールドから生成します。生成と照合にはswift-format 602.0.0とリポジトリ直下の`.swift-format`を使います。通常のビルドには生成済みのファイルを使います。

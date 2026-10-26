@@ -9,7 +9,10 @@ import UniformTypeIdentifiers
   @ObservationIgnored var performanceInformationUpdates = 0
   @ObservationIgnored var performancePositionUpdates = 0
   var session: PlaybackSession?
-  var input = ""
+  let input = SampleFileSelection()
+  var isOpeningInput = false
+  @ObservationIgnored var activeFile: SecurityScopedPlaybackFile?
+  @ObservationIgnored var inputOperationID = UUID()
   var status = ""
   var playbackState = PlaybackState.idle
   var displayCaptionResolution = false
@@ -232,7 +235,7 @@ import UniformTypeIdentifiers
       if case .state(let value) = event { playbackState = value }
       if case .catalog(let value) = event { catalog = value }
     }
-
+    await stopPlayback()
   }
 
   func setVisible(_ visible: Bool, plane: CaptionPlane) async {
@@ -242,15 +245,30 @@ import UniformTypeIdentifiers
   }
 
   func prepare() async {
-    guard let session else { return }
+    guard let session, !isOpeningInput else { return }
+    isOpeningInput = true
+    let operation = UUID()
+    inputOperationID = operation
+    let file = input.selectedFile
+    let previousFile = activeFile
+    let text = input.text
+    let isLive = live
+    defer {
+      withExtendedLifetime(previousFile) {}
+      withExtendedLifetime(file) {}
+      isOpeningInput = false
+    }
     status = ""
     recordingSeek = RecordingSeekTimeline(state: .preparing)
+    await session.stop()
+    guard inputOperationID == operation else { return }
+    activeFile = file
     do {
       let source: PlaybackSource
-      if let url = URL(string: input), ["https", "http"].contains(url.scheme) {
-        source = .http(HTTPRequest(url: url, kind: live ? .live : .recording))
+      if let url = URL(string: text), ["https", "http"].contains(url.scheme) {
+        source = .http(HTTPRequest(url: url, kind: isLive ? .live : .recording))
       } else {
-        source = .file(URL(fileURLWithPath: input))
+        source = .file(file?.url ?? URL(fileURLWithPath: text))
       }
       #if os(iOS)
         try SampleAudioSession.activate()
@@ -261,24 +279,51 @@ import UniformTypeIdentifiers
       resourceLimits.indexBytes = 8 * 1024 * 1024
       resourceLimits.indexEntries = 32768
       resourceLimits.snapshotBytes = 8 * 1024 * 1024
-      catalog = try await session.prepare(
+      let preparedCatalog = try await session.prepare(
         source,
         buffering: PlaybackBufferConfiguration(
           pastBufferBytes: pastBufferBytes, futureBufferBytes: futureBufferBytes),
         resourceLimits: resourceLimits)
+      guard inputOperationID == operation else { return }
+      catalog = preparedCatalog
       await refreshDVR()
+      guard inputOperationID == operation else { return }
       try await session.play()
-    } catch { status = String(describing: error) }
+    } catch {
+      guard inputOperationID == operation else { return }
+      status = String(describing: error)
+      await session.stop()
+      if inputOperationID == operation { activeFile = nil }
+    }
   }
 }
 
 struct PlayerView: View {
   @State private var model = PlayerModel()
+  @State private var chooseFile = false
   var body: some View {
+    @Bindable var input = model.input
     ScrollView {
       VStack {
-        TextField("Decrypted TS file path or HTTP URL", text: $model.input)
-          .textFieldStyle(.roundedBorder)
+        HStack {
+          TextField("Decrypted TS file path or HTTP URL", text: $input.text)
+            .textFieldStyle(.roundedBorder)
+          Button("Open File") { chooseFile = true }
+            .fixedSize()
+            .accessibilityIdentifier("choose-playback-file")
+        }
+        .fileImporter(isPresented: $chooseFile, allowedContentTypes: [.data]) { result in
+          switch result {
+          case .success(let url):
+            model.input.select(url)
+            model.live = false
+          case .failure(let error):
+            let cocoa = error as NSError
+            if cocoa.domain != NSCocoaErrorDomain || cocoa.code != NSUserCancelledError {
+              model.status = String(describing: error)
+            }
+          }
+        }
         Toggle("HTTP live", isOn: $model.live)
         if let session = model.session {
           VideoSurface(session: session).background {
@@ -318,6 +363,7 @@ struct PlayerView: View {
         Text(model.captionSummary).font(.caption)
         HStack {
           Button("Open / Play") { Task { await model.prepare() } }
+            .disabled(model.isOpeningInput)
           Button("Pause") { Task { await model.session?.pause() } }
           Button("Resume") { Task { try? await model.session?.play() } }
           Button("Stop") { Task { await model.stopPlayback() } }

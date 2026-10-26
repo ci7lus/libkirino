@@ -138,8 +138,13 @@ extension PlayerModel {
     } catch { status = String(describing: error) }
   }
   func stopPlayback() async {
+    let operation = UUID()
+    inputOperationID = operation
+    let file = activeFile
+    defer { withExtendedLifetime(file) {} }
     recordingSeek = RecordingSeekTimeline()
     await session?.stop()
+    if inputOperationID == operation { activeFile = nil }
   }
 }
 

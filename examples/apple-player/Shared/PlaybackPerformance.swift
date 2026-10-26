@@ -49,7 +49,7 @@ import KirinoPlayer
       else { throw CocoaError(.validationMissingMandatoryProperty) }
       let source = URL(fileURLWithPath: fixture)
       let before = try hash(source)
-      model.input = fixture
+      model.input.text = fixture
       model.live = false
       model.muted = true
       model.rate = 1

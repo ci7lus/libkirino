@@ -41,7 +41,7 @@ extension PlaybackFailure {
       return PlaybackDiagnostic(code: value, recoverable: false, limitReached: false)
     }
     return PlaybackDiagnostic(
-      code: Int32(code.rawValue), recoverable: false, limitReached: self == .limit)
+      code: Int32(code.rawValue), recoverable: false, limitReached: code == KIRINO_LIMIT)
   }
 }
 

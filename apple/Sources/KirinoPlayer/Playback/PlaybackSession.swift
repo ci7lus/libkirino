@@ -2367,7 +2367,12 @@ public actor PlaybackSession {
     guard token == generation, commandIntent == .playing else {
       throw PlaybackFailure.cancelled
     }
-    let position = await output.currentTime
+    let position: CMTime
+    if purpose == .dvrPlayback, let payload = source.currentDVR {
+      position = CMTime(value: payload.clock.native.target_pts90k, timescale: 90000)
+    } else {
+      position = await output.currentTime
+    }
     let flushed = await output.beginEpoch(
       at: position.isNumeric ? position : .zero, epoch: epoch,
       preservingFrozen: holdingFrozen)

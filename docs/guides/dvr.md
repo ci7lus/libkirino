@@ -35,6 +35,9 @@ func replayEarliestRetained(
 }
 ```
 
+`snapshot.ranges`は再開可能な時系列ごとの範囲です。保持バイト範囲全体がシーク可能とは限りません。`rangesComplete`が偽なら範囲一覧は完全ではなく、空配列だけで履歴なしとは判断できません。`snapshot.position(in:at:)`で位置を作り、履歴再生中は`seekDVR(to:)`で移動します。要求位置、デコード開始点`accessPoint`、実際の提示位置`actual`は区別します。  
+`DVRPosition`にはDVR・入力・サービス・時系列・索引の同一性が含まれます。秒数だけを保存して別の受信へ流用せず、範囲更新や復旧後には新しいスナップショットから取得してください。
+
 ## ライブへの復帰と封止
 
 | `returnToLive(mode:)`のモード | 動作 |

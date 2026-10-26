@@ -7,6 +7,94 @@ import XCTest
 @testable import KirinoPlayer
 
 final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
+  func testMainAudioSurvivesDVREntryAndBackwardSeekFromLaterClock() async throws {
+    try await checkRetainedAudioSelection(.main)
+  }
+
+  func testSubAudioSurvivesDVREntryAndBackwardSeekFromLaterClock() async throws {
+    try await checkRetainedAudioSelection(.sub)
+  }
+
+  private func checkRetainedAudioSelection(_ selection: DualMonoSelection) async throws {
+    let h = try await DVRPlaybackHarness()
+    addTeardownBlock {
+      await h.session.stop()
+      _ = await h.dvr.cancel()
+      h.server.stop()
+    }
+    try await h.session.selectAudio(.automatic, dualMono: selection)
+    try await h.session.play()
+    await waitForPresentation(h.session)
+    let snapshot = try await h.session.enterDVR(h.dvr)
+    let begin = try XCTUnwrap(snapshot.ranges.first?.begin)
+    let targets = try [36000, 18000].map { offset in
+      try snapshot.position(
+        in: 0, at: .init(value: begin.time.value + Int64(offset), timescale: 90000))
+    }
+    for (index, target) in targets.enumerated() {
+      let before = await OutputActor.run {
+        let backend = h.output.backend as! FakeOutput
+        backend.currentTime = CMTime(value: target.time.value + 900000, timescale: 90000)
+        return (audio: backend.audioPTS.count, video: backend.videoPTS.count)
+      }
+      let playing = Task {
+        if index == 0 { return try await h.session.playDVR(h.dvr, at: target) }
+        return try await h.session.seekDVR(to: target)
+      }
+      let timeout = Task {
+        try await Task.sleep(for: .seconds(3))
+        playing.cancel()
+      }
+      let result: DVRSeekResult
+      do {
+        result = try await playing.value
+      } catch {
+        timeout.cancel()
+        let audioCount = await OutputActor.run {
+          (h.output.backend as! FakeOutput).audioPTS.count - before.audio
+        }
+        XCTAssertGreaterThan(
+          audioCount, 0, "retained \(selection) must produce audio after DVR rewind")
+        XCTFail("DVR playback with retained \(selection) must land near its target: \(error)")
+        return
+      }
+      timeout.cancel()
+      XCTAssertEqual(result.requested, target)
+      XCTAssertGreaterThanOrEqual(result.actual.time.value, target.time.value)
+      XCTAssertLessThan(result.actual.time.value - target.time.value, 9000)
+      let deadline = ContinuousClock.now + .seconds(3)
+      while await OutputActor.run({ (h.output.backend as! FakeOutput).audioPTS.count })
+        <= before.audio,
+        ContinuousClock.now < deadline
+      { await Task.yield() }
+      let accepted = await OutputActor.run {
+        let backend = h.output.backend as! FakeOutput
+        return (
+          audio: Array(backend.audioPTS.dropFirst(before.audio)),
+          video: Array(backend.videoPTS.dropFirst(before.video))
+        )
+      }
+      XCTAssertFalse(
+        accepted.audio.isEmpty, "retained \(selection) must produce audio after DVR rewind")
+      XCTAssertFalse(accepted.video.isEmpty)
+      let firstAudio = try XCTUnwrap(accepted.audio.first)
+      XCTAssertLessThan(abs(firstAudio.seconds - Double(target.time.value) / 90000), 0.1)
+      inputAssertEqual(await h.session.audioSelectionSnapshot.dualMono, selection)
+    }
+  }
+
+  func testLimitDiagnosticsIncludeDVRResourceLimit() {
+    XCTAssertEqual(PlaybackFailure.limit.diagnostic.code, Int32(KIRINO_LIMIT.rawValue))
+    XCTAssertTrue(PlaybackFailure.limit.diagnostic.limitReached)
+    XCTAssertEqual(PlaybackFailure.dvr(.limit).diagnostic.code, Int32(KIRINO_LIMIT.rawValue))
+    XCTAssertTrue(PlaybackFailure.dvr(.limit).diagnostic.limitReached)
+    XCTAssertFalse(PlaybackFailure.dvr(.cancelled).diagnostic.limitReached)
+    XCTAssertFalse(PlaybackFailure.dvr(.unavailable).diagnostic.limitReached)
+    XCTAssertFalse(PlaybackFailure.unsupported.diagnostic.limitReached)
+    XCTAssertFalse(
+      PlaybackFailure.failed(code: Int32(KIRINO_LIMIT.rawValue)).diagnostic.limitReached)
+  }
+
   func testPlayDVRReturnsRequestedAndActuallyPresentedPosition() async throws {
     try await checkFile("avc-stereo")
   }

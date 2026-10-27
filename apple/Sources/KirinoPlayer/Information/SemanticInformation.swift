@@ -95,6 +95,7 @@ enum SemanticInformation {
     case (.tracks(let a), .tracks(let b)): return a == b
     case (.services(let a), .services(let b)): return a == b
     case (.presentedProgram(let a), .presentedProgram(let b)): return a == b
+    case (.captionContent(let a), .captionContent(let b)): return a == b
     case (.caption(let x, let a), .caption(let y, let b)): return x == y && a == b
     case (.acquisitionDetails(let a), .acquisitionDetails(let b)): return a == b
     case (.progress(var a), .progress(var b)):

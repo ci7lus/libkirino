@@ -4,6 +4,7 @@ import Foundation
 
 public enum InformationInterest: Hashable, Sendable {
   case input, tracks, services, presentedProgram, progress, acquisitionDetails
+  case captionContent
   case caption(CaptionOutputID)
 }
 public struct InformationScope: Sendable, Equatable {
@@ -39,6 +40,7 @@ public enum InformationValue: Sendable {
   case tracks(TrackInformationValue)
   case services(ServiceContentValue)
   case presentedProgram(PresentedProgramValue)
+  case captionContent(CaptionContentSnapshot)
   case caption(CaptionOutputID, CaptionInformationValue)
   case progress(PlaybackPositionSnapshot)
   case acquisitionDetails(AcquisitionDetailsValue)
@@ -48,6 +50,7 @@ public enum InformationValue: Sendable {
     case .tracks: .tracks
     case .services: .services
     case .presentedProgram: .presentedProgram
+    case .captionContent: .captionContent
     case .caption(let output, _): .caption(output)
     case .progress: .progress
     case .acquisitionDetails: .acquisitionDetails

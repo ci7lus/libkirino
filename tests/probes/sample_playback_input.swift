@@ -51,7 +51,37 @@ import KirinoPlayer
     await pendingPrepare.value
     let stoppedState = await session.state
     precondition(stoppedState == .idle && !model.isOpeningInput && model.activeFile == nil)
+    let captionModel = PlayerModel()
+    let observing = Task { await captionModel.start() }
+    let readyDeadline = ContinuousClock.now + .seconds(3)
+    while captionModel.session == nil, ContinuousClock.now < readyDeadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let captionSession = try requireSession(captionModel.session)
+    await captionSession.setMuted(true)
+    await captionModel.setVisible(false, plane: .caption)
+    captionModel.input.text = CommandLine.arguments[3]
+    await captionModel.prepare()
+    let captionDeadline = ContinuousClock.now + .seconds(3)
+    while !captionModel.captionSummary.contains("Caption: Ａ")
+      && !captionModel.captionSummary.contains("Caption: Ｂ"),
+      ContinuousClock.now < captionDeadline
+    {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let captionWasReceived =
+      captionModel.captionSummary.contains("Caption: Ａ")
+      || captionModel.captionSummary.contains("Caption: Ｂ")
+    await captionModel.stopPlayback()
+    observing.cancel()
+    await observing.value
+    precondition(captionWasReceived, "Sample caption text must update with caption display OFF")
     print(
       "PASS actual sample prepare, pause, selection, stop, reopen, failure and cancelled prepare")
+  }
+
+  static func requireSession(_ session: PlaybackSession?) throws -> PlaybackSession {
+    guard let session else { throw CocoaError(.coderInvalidValue) }
+    return session
   }
 }

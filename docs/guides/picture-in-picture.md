@@ -26,3 +26,9 @@ PiPの独立したYUV映像レイヤーは、サンプル時刻に対応する2�
 PiPが動作を始めて映像を供給した後、実際に表示したバッファーを5秒間続けて識別できなければ`observationUnavailable`を報告します。映像をキューに入れただけでは、字幕が適用されたことは確認できません。  
 PiPが失敗した場合はPiPの出力を終了し、通常再生は利用できる状態に保ちます。  
 対応OSと出力の制約は[対応範囲](../support-matrix.md)を参照してください。
+
+## 描画しない字幕の取得
+
+`await session.captionContent()`または`try await session.observeInformation([.captionContent])`で、字幕と文字スーパーのテキスト、言語、コンポーネント、時刻、選択、文書識別子を取得できます。画像やネイティブ文書は保持しません。通常出力が中断中でも、共通時計に従って更新します。  
+`available`、`absent`、`pending`、`unobserved`、`failed`は表示の可視性と独立した状態です。不完全なテキストは`textComplete`で確認します。ライブの一時停止中は`frozen == true`となり、固定した内容にも言語・コンポーネントの選択を反映できます。ワーカー終了だけで同じ内容をアプリの字幕履歴へ再登録しないでください。  
+表示した字幕の記録には`captionInformation(output:)`を使います。中断出力が保持する受領記録は過去の適用結果であり、現在表示中の証拠ではありません。[字幕出力](../api/apple-playback.md#caption-output)を参照してください。

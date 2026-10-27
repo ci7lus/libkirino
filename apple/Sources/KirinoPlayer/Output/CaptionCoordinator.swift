@@ -149,6 +149,7 @@ actor CaptionCoordinator {
   private var appliedOutputs: [CaptionOutputID: AppliedCaptionSnapshot] = [:]
   private var videoRasterCache: [CaptionPlane: CaptionRenderResult] = [:]
   private let didConfirm: @Sendable () -> Void
+  private let contentCapacityChanged: @Sendable () async -> Void
   private let apply: @Sendable (CaptionRenderResult) async -> Void
   private let raster:
     @Sendable (CaptionDocument, KirinoCaptionRenderRequest, CaptionFontSettings) async throws ->
@@ -160,6 +161,7 @@ actor CaptionCoordinator {
       @escaping @Sendable (CaptionDocument, KirinoCaptionRenderRequest, CaptionFontSettings)
       async throws -> CaptionImage = { try await $0.render(request: $1, fonts: $2) },
     didConfirm: @escaping @Sendable () -> Void = {},
+    contentCapacityChanged: @escaping @Sendable () async -> Void = {},
     apply: @escaping @Sendable (CaptionRenderResult) async -> Void
   ) {
     geometries = [.normal: initialGeometry, .pictureInPicture: initialGeometry]
@@ -167,6 +169,7 @@ actor CaptionCoordinator {
     self.apply = apply
     self.raster = raster
     self.didConfirm = didConfirm
+    self.contentCapacityChanged = contentCapacityChanged
     budget?.observe { [weak self] in await self?.capacityDidChange() }
     admission.observeRelease { [weak self] in await self?.schedule() }
   }
@@ -231,6 +234,7 @@ actor CaptionCoordinator {
     return current.improves(previous)
   }
   private func capacityDidChange() async {
+    await contentCapacityChanged()
     let outputs = Set(failures.filter { recovered($0.value) }.map { $0.key.output })
     for output in [CaptionOutputID.normal, .pictureInPicture] where outputs.contains(output) {
       if output == .normal, let input = latestFrozen {

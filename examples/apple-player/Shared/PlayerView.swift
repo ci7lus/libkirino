@@ -142,7 +142,7 @@ import UniformTypeIdentifiers
             "\($0.language): \($0.name.utf8)"
           }.joined(separator: " / ") ?? "unknown")
         if shownSummary != text { shownSummary = text }
-      case .caption(.normal, let caption):
+      case .captionContent(let caption):
         let text =
           "Caption: \(caption.caption.text ?? String(describing: caption.caption.state)); superimpose: \(caption.superimpose.text ?? String(describing: caption.superimpose.state))"
         if captionSummary != text { captionSummary = text }
@@ -150,7 +150,7 @@ import UniformTypeIdentifiers
         performancePositionUpdates += 1
         recordingSeek.receive(position)
         refreshInputSummary()
-      case .caption(.pictureInPicture, _), .acquisitionDetails: break
+      case .caption, .acquisitionDetails: break
       }
     }
   }
@@ -191,7 +191,7 @@ import UniformTypeIdentifiers
     let information = Task {
       do {
         let observation = try await session.observeInformation([
-          .input, .tracks, .services, .presentedProgram, .caption(.normal), .progress,
+          .input, .tracks, .services, .presentedProgram, .captionContent, .progress,
         ])
         defer { Task { await observation.cancel() } }
         for try await delivery in observation { applyInformation(delivery) }

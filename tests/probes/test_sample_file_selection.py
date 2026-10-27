@@ -25,7 +25,8 @@ class SampleFileSelectionTests(unittest.TestCase):
         products = ROOT / '.local/build/package-consumer/xcode/Build/Products/Debug'
         libraries = products / 'KirinoTest.app/Contents/MacOS'
         fixture = ROOT / '.local/fixtures/avc-stereo.ts'
-        if not (libraries / 'KirinoTest.debug.dylib').is_file() or not fixture.is_file():
+        captions = ROOT / '.local/fixtures/p5-captions.ts'
+        if not (libraries / 'KirinoTest.debug.dylib').is_file() or not fixture.is_file() or not captions.is_file():
             self.skipTest('Build the Debug macOS package consumer and generate Apple fixtures first')
         with tempfile.TemporaryDirectory(prefix='kirino-sample-playback-') as directory:
             executable = Path(directory) / 'model-tests'
@@ -56,7 +57,7 @@ class SampleFileSelectionTests(unittest.TestCase):
                 thread.start()
                 try:
                     result = subprocess.run([
-                        executable, fixture, f'http://127.0.0.1:{server.server_port}/stalled.ts',
+                        executable, fixture, f'http://127.0.0.1:{server.server_port}/stalled.ts', captions,
                     ], capture_output=True, text=True, timeout=60)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 finally:

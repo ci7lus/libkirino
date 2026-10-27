@@ -420,6 +420,15 @@ final class CaptionStore: @unchecked Sendable {
   func select(at time: PlaybackTime, settings: CaptionSettings, revision: UInt64) throws
     -> CaptionDocument
   {
+    try withSnapshot(at: time, settings: settings, revision: revision) { snapshot in
+      kirino_caption_snapshot_retain(snapshot)
+      return CaptionDocument(adopting: snapshot)
+    }
+  }
+  func withSnapshot<T>(
+    at time: PlaybackTime, settings: CaptionSettings, revision: UInt64,
+    _ body: (OpaquePointer) throws -> T
+  ) throws -> T {
     var selection = KirinoCaptionSelection()
     selection.component = config.component
     selection.plane = config.plane
@@ -439,7 +448,8 @@ final class CaptionStore: @unchecked Sendable {
       throw status == KIRINO_LIMIT
         ? PlaybackFailure.limit : .failed(code: Int32(status.rawValue))
     }
-    return CaptionDocument(adopting: snapshot)
+    defer { kirino_caption_snapshot_release(snapshot) }
+    return try body(snapshot)
   }
 }
 final class CaptionTimeline: @unchecked Sendable {

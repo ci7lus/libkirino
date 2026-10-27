@@ -130,6 +130,7 @@ extension InformationInterest {
     case .caption(.pictureInPicture): 5
     case .progress: 6
     case .acquisitionDetails: 7
+    case .captionContent: 8
     }
   }
 }

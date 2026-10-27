@@ -183,6 +183,9 @@ extension PlaybackSession {
             SemanticInformation.caption(
               receipt.caption, output: .pictureInPicture, frozen: receipt.frozen)))
       }
+      if wanted.contains(.captionContent) {
+        values.append(.captionContent(await captionContent()))
+      }
       let latest = observationSignature()
       guard !Task.isCancelled, latest.scope == scope,
         latest.tracks == inputs.signature.tracks, latest.state == inputs.signature.state,

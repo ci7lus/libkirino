@@ -116,6 +116,20 @@ public actor PlaybackSession {
   }
   func observationSignature() -> InformationObservationSignature {
     let p = informationPublication()
+    let contentRevision: UInt64
+    if informationObservations.interests.contains(.captionContent) {
+      if livePhase == .suspended, let frozen = pausedCaptionContent {
+        contentRevision = frozen.observationRevision(
+          settings: captionSettings, revisions: captionSelectionRevisions)
+      } else {
+        contentRevision = CaptionContentProjector.observationRevision(
+          timeline: captions, catalog: catalog,
+          at: positionClock, settings: captionSettings, revisions: captionSelectionRevisions,
+          expectedNativeEpoch: nativeEpoch)
+      }
+    } else {
+      contentRevision = 0
+    }
     return .init(
       scope: .init(
         sourceID: source?.sourceID ?? catalog?.sourceID,
@@ -126,7 +140,8 @@ public actor PlaybackSession {
       tracks: informationTrackRevision, content: p?.summary.typed_content_revision ?? 0,
       acquisition: p?.summary.state_revision ?? 0, clock: p?.summary.clock_mapping_revision ?? 0,
       history: p?.summary.program_history_revision ?? 0,
-      caption: informationExecutor.invalidations.revision, displayed: notifiedPresentation,
+      caption: informationExecutor.invalidations.revision &+ contentRevision,
+      displayed: notifiedPresentation,
       materialization: (p?.si != nil ? 1 : 0) | (p?.clock != nil ? 2 : 0))
   }
   func requestObservationInformationRetry() {
@@ -532,6 +547,11 @@ public actor PlaybackSession {
   private let output: AppleOutput
   private let videoSurface: VideoSurface?
   @MainActor public let captionOverlay: CaptionOverlay
+  private lazy var captionContentProjector = CaptionContentProjector(
+    limits: limits, budget: captionBudget)
+  private var captionContentSession = CaptionContentSession()
+  private var captionSelectionRevisions: [CaptionPlane: UInt64] = [:]
+  private var pausedCaptionContent: FrozenCaptionContent?
   private var captions: CaptionTimeline?
   public private(set) var captionResolution = CaptionResolution.video
   public private(set) var videoFit = CaptionFit.fit
@@ -548,6 +568,7 @@ public actor PlaybackSession {
   private lazy var captionCoordinator = CaptionCoordinator(
     budget: captionBudget,
     didConfirm: { [invalidations = informationExecutor.invalidations] in invalidations.signal() },
+    contentCapacityChanged: { [weak self] in await self?.captionContentCapacityChanged() },
     apply: { [weak self] result in await self?.applyCaption(result) })
   public private(set) var userOperationRevision: UInt64 = 0
   private var audioRoute = AudioRouteCoordinator()
@@ -1318,6 +1339,12 @@ public actor PlaybackSession {
   public func setCaptionSettings(_ value: CaptionSettings, for plane: CaptionPlane) async throws {
     guard value.isValid else { throw PlaybackFailure.invalidValue }
     guard value != (captionSettings[plane] ?? CaptionSettings()) else { return }
+    let oldContentSettings = captionSettings[plane] ?? CaptionSettings()
+    if oldContentSettings.component != value.component
+      || oldContentSettings.language != value.language
+    {
+      captionSelectionRevisions[plane, default: 0] &+= 1
+    }
     captionSettings[plane] = value
     captionRevision &+= 1
     let scope = captionScope
@@ -1415,6 +1442,9 @@ public actor PlaybackSession {
     replay.removeAll()
     outputRecovering = false
     captions = nil
+    captionContentProjector.reset()
+    captionContentSession.reset()
+    if livePhase != .suspended || state != .paused { pausedCaptionContent = nil }
     captionResults.removeAll()
     Task { [captionCoordinator, token = generation] in
       await captionCoordinator.invalidate(beforeGeneration: token)
@@ -2348,9 +2378,17 @@ public actor PlaybackSession {
       await retirement?.value
       return
     }
+    let contentGeneration = generation
+    let content = await captionContent()
+    guard contentGeneration == generation else { return }
+    pausedCaptionContent = FrozenCaptionContent(
+      timeline: captions, catalog: catalog, snapshot: content)
     if pipEnabled { await pipBranch.freeze() }
+    guard contentGeneration == generation else { return }
     let pipHasFrozen = await pipBranch.hasFrozen
+    guard contentGeneration == generation else { return }
     await output.markPictureInPictureFrozen(pipHasFrozen)
+    guard contentGeneration == generation else { return }
     livePhase = .suspended
     guard let (token, joined) = try? await beginPreservingPresentationOperation(.paused) else {
       return
@@ -3400,6 +3438,59 @@ public actor PlaybackSession {
     return CaptionResourceUsage(
       native: captionBudget?.usage ?? KirinoCaptionUsage(), running: jobs.running,
       pending: jobs.pending)
+  }
+  private func captionContentCapacityChanged() {
+    if captionContentProjector.retryIfCapacityImproved() { informationChanged(force: true) }
+  }
+  public func captionContent() async -> CaptionContentSnapshot {
+    if livePhase == .suspended, let frozen = pausedCaptionContent {
+      let planes = frozen.planes(
+        projector: captionContentProjector,
+        settings: captionSettings, revisions: captionSelectionRevisions)
+      return captionContentSession.snapshot(
+        provenance: frozen.provenance, clock: .paused,
+        position: frozen.position, caption: planes.caption, superimpose: planes.superimpose,
+        frozen: true)
+    }
+    let token = generation
+    let timelineEpoch = epoch
+    let native = nativeEpoch
+    let selection = captionSelectionRevisions
+    let position = await output.currentTime
+    // A source/seek/selection may change while sampling the shared output clock.
+    guard token == generation, timelineEpoch == epoch, native == nativeEpoch,
+      selection == captionSelectionRevisions
+    else {
+      return currentCaptionContent(at: .invalid)
+    }
+    return currentCaptionContent(at: PlaybackTime(position, epoch: epoch))
+  }
+  private func currentCaptionContent(at position: PlaybackTime) -> CaptionContentSnapshot {
+    let provenance = (source?.sourceID ?? catalog?.sourceID).map {
+      CaptionContentProvenance(
+        sourceID: $0,
+        observation: catalog?.sourceID == $0
+          ? catalog!.observation : AcquisitionIdentity(source: $0, acquisitionEpoch: 0),
+        generation: generation, epoch: epoch, nativeEpoch: nativeEpoch)
+    }
+    let clock = CaptionContentSession.clock(state, anchored: sourceClockAnchored)
+    let planes: CaptionContentProjector.Planes
+    if state == .idle {
+      let plane = CaptionContentPlane(state: .unobserved)
+      planes = .init(caption: plane, superimpose: plane)
+    } else if let catalog, sourceClockAnchored, position.valid,
+      provenance?.sourceID == catalog.sourceID
+    {
+      planes = captionContentProjector.select(
+        timeline: captions, catalog: catalog, at: position,
+        settings: captionSettings, revisions: captionSelectionRevisions,
+        expectedNativeEpoch: nativeEpoch)
+    } else {
+      planes = .init(caption: .init(state: .pending), superimpose: .init(state: .pending))
+    }
+    return captionContentSession.snapshot(
+      provenance: provenance, clock: clock, position: position,
+      caption: planes.caption, superimpose: planes.superimpose)
   }
   public func captionInformation(output: CaptionOutputID = .normal) async
     -> AppliedCaptionSnapshot

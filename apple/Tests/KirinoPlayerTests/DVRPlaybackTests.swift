@@ -94,8 +94,13 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
       try await checkSealedReturnAudio(selection, timestampOffset: 20 * 90000)
     }
   }
+  func testSealedReturnAudioCheckpointSurvivesLaterClockAdvance() async throws {
+    try await checkSealedReturnAudio(
+      .main, timestampOffset: 20 * 90000, advanceClockAfterProgress: true)
+  }
   private func checkSealedReturnAudio(
-    _ selection: DualMonoSelection, timestampOffset: UInt64? = nil
+    _ selection: DualMonoSelection, timestampOffset: UInt64? = nil,
+    advanceClockAfterProgress: Bool = false
   ) async throws {
     let h = try await DVRPlaybackHarness(
       futureBytes: 0, fixture: "mpeg2-mono", reconnectTimestampOffset: timestampOffset)
@@ -121,15 +126,16 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(result.reason, .jumped)
     let resumed = await h.session.observation()
     let deadline = ContinuousClock.now + .seconds(3)
+    var observation = resumed
     while ContinuousClock.now < deadline {
       let counts = await OutputActor.run {
         let backend = h.output.backend as! FakeOutput
         return (backend.audioPTS.count, backend.videoPTS.count)
       }
-      let metrics = await h.session.observation()
+      observation = await h.session.observation()
       if counts.0 > before.audio + 1 && counts.1 > before.video + 1,
-        metrics.nativeProducedAudioBuffers > resumed.nativeProducedAudioBuffers,
-        metrics.audioSamples > resumed.audioSamples, metrics.audioCoversClock
+        observation.nativeProducedAudioBuffers > resumed.nativeProducedAudioBuffers,
+        observation.audioSamples > resumed.audioSamples, observation.audioCoversClock
       {
         break
       }
@@ -142,7 +148,15 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
         Array(backend.videoPTS.dropFirst(before.video))
       )
     }
-    let observation = await h.session.observation()
+    if advanceClockAfterProgress {
+      await OutputActor.run {
+        let backend = h.output.backend as! FakeOutput
+        backend.currentTime = CMTimeAdd(backend.currentTime, CMTime(value: 3600, timescale: 1))
+      }
+      let later = await h.session.observation()
+      XCTAssertFalse(later.audioCoversClock)
+      XCTAssertNotEqual(later.position, observation.position)
+    }
     XCTAssertGreaterThan(observation.nativeProducedAudioBuffers, resumed.nativeProducedAudioBuffers)
     XCTAssertGreaterThan(observation.audioSamples, resumed.audioSamples)
     print(

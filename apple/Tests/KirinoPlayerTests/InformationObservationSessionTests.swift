@@ -67,7 +67,10 @@ final class InformationObservationSessionTests: XCTestCase, @unchecked Sendable 
     var iterator = observation.makeAsyncIterator()
     _ = try await iterator.next()
     let preparing = Task { try? await session.prepare(.file(URL(fileURLWithPath: "/unused.ts"))) }
-    try await Task.sleep(for: .milliseconds(5))
+    let deadline = ContinuousClock.now + .seconds(3)
+    while await session.state != .preparing, ContinuousClock.now < deadline { await Task.yield() }
+    let preparingState = await session.state
+    XCTAssertEqual(preparingState, .preparing)
     await session.stop()
     _ = await preparing.value
     let stopped = try await iterator.next()

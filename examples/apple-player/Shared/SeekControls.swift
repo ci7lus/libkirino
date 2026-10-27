@@ -143,6 +143,11 @@ extension PlayerModel {
     let file = activeFile
     defer { withExtendedLifetime(file) {} }
     recordingSeek = RecordingSeekTimeline()
+    #if os(iOS)
+      pip?.automaticallyStartsFromInline = false
+      await pip?.invalidate()
+      guard inputOperationID == operation else { return }
+    #endif
     await session?.stop()
     if inputOperationID == operation { activeFile = nil }
   }

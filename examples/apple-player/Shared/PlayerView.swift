@@ -52,6 +52,10 @@ import UniformTypeIdentifiers
     var audioSession: AudioSessionAdapter?
     var pipState = PictureInPictureState.unavailable
     var pipStatus = "unavailable"
+    var pipIsPossible = false
+    var automaticPiP = true
+    private var sceneIsActive = true
+    private var preparingPiPOperation: UUID?
     var audioStatus = "inactive"
   #endif
 
@@ -163,7 +167,10 @@ import UniformTypeIdentifiers
     await session.setBroadcastRequest(.init(information: [.catalog, .resources, .events]))
     #if os(iOS)
       let pip = PictureInPictureAdapter(session: session, sourceView: pipSourceView)
-      pip.restoreUserInterface = { await SampleAudioSession.restoreWindow() }
+      pip.restoreUserInterface = { [weak self] in
+        guard let self else { return false }
+        return await SampleAudioSession.restoreWindow(sourceView: self.pipSourceView)
+      }
       self.pip = pip
       let audio = AudioSessionAdapter(
         session: session,
@@ -174,7 +181,13 @@ import UniformTypeIdentifiers
       let pipUpdates = Task {
         for await update in pip.updates() {
           pipState = update.state
+          pipIsPossible = update.isPossible
           pipStatus = String(describing: update.state)
+          if CommandLine.arguments.contains("--sample-fixture") {
+            print(
+              "[KirinoTest PiP] t=\(Date().timeIntervalSince1970) state=\(update.state) possible=\(update.isPossible) automaticPolicy=\(automaticPiP) adapterAutomatic=\(pip.automaticallyStartsFromInline) sceneActive=\(sceneIsActive) failure=\(String(describing: update.failure))"
+            )
+          }
         }
       }
       let audioUpdates = Task {
@@ -231,9 +244,30 @@ import UniformTypeIdentifiers
       presentation.cancel()
       performance.cancel()
     }
+    if let flag = CommandLine.arguments.firstIndex(of: "--sample-fixture"),
+      flag + 1 < CommandLine.arguments.count
+    {
+      input.text = URL.documentsDirectory.appending(path: CommandLine.arguments[flag + 1]).path
+      muted = true
+      await session.setMuted(true)
+      await prepare()
+    }
     for await event in await session.events() {
       if case .state(let value) = event { playbackState = value }
       if case .catalog(let value) = event { catalog = value }
+      if CommandLine.arguments.contains("--sample-fixture") {
+        switch event {
+        case .state(let value):
+          let observation = await session.observation()
+          let activity = await session.outputActivity()
+          print(
+            "[KirinoTest Playback] t=\(Date().timeIntervalSince1970) state=\(value) clock=\(observation.position) normal=\(activity.activity) video=\(observation.videoFrames) nativeVideo=\(observation.nativeProducedVideoFrames) rendererFailed=\(observation.rendererFailed)"
+          )
+        case .diagnostic(let diagnostic):
+          print("[KirinoTest Diagnostic] t=\(Date().timeIntervalSince1970) \(diagnostic)")
+        default: break
+        }
+      }
     }
     await stopPlayback()
   }
@@ -243,6 +277,50 @@ import UniformTypeIdentifiers
       try await session?.setCaptionSettings(CaptionSettings(visible: visible), for: plane)
     } catch { status = String(describing: error) }
   }
+
+  #if os(iOS)
+    func scenePhaseChanged(_ phase: ScenePhase) async {
+      sceneIsActive = phase == .active
+      if CommandLine.arguments.contains("--sample-fixture") {
+        print(
+          "[KirinoTest PiP scene] t=\(Date().timeIntervalSince1970) phase=\(phase) automaticPolicy=\(automaticPiP) adapterAutomatic=\(pip?.automaticallyStartsFromInline ?? false)"
+        )
+      }
+      // An inactive scene still supplies the visible Home/PiP transition.
+      await pip?.setInlinePresentationVisible(phase != .background)
+      if sceneIsActive { await preparePiPIfNeeded() }
+    }
+
+    func automaticPiPChanged() async {
+      pip?.automaticallyStartsFromInline = automaticPiP
+      if automaticPiP { await preparePiPIfNeeded() }
+    }
+
+    private func preparePiPIfNeeded() async {
+      guard sceneIsActive, automaticPiP,
+        let session, let pip
+      else { return }
+      let operation = inputOperationID
+      guard preparingPiPOperation != operation else { return }
+      preparingPiPOperation = operation
+      defer {
+        if preparingPiPOperation == operation { preparingPiPOperation = nil }
+      }
+      let state = await session.state
+      if CommandLine.arguments.contains("--sample-fixture") {
+        print(
+          "[KirinoTest PiP prepare] t=\(Date().timeIntervalSince1970) playback=\(state) sceneActive=\(sceneIsActive) automaticPolicy=\(automaticPiP) currentInput=\(inputOperationID == operation)"
+        )
+      }
+      guard inputOperationID == operation, sceneIsActive, automaticPiP,
+        state == .playing || state == .paused
+      else { return }
+      pip.automaticallyStartsFromInline = automaticPiP
+      do { try await pip.prepare() } catch {
+        if inputOperationID == operation { pipStatus = String(describing: error) }
+      }
+    }
+  #endif
 
   func prepare() async {
     guard let session, !isOpeningInput else { return }
@@ -260,6 +338,11 @@ import UniformTypeIdentifiers
     }
     status = ""
     recordingSeek = RecordingSeekTimeline(state: .preparing)
+    #if os(iOS)
+      pip?.automaticallyStartsFromInline = false
+      await pip?.invalidate()
+      guard inputOperationID == operation else { return }
+    #endif
     await session.stop()
     guard inputOperationID == operation else { return }
     activeFile = file
@@ -289,6 +372,9 @@ import UniformTypeIdentifiers
       await refreshDVR()
       guard inputOperationID == operation else { return }
       try await session.play()
+      #if os(iOS)
+        if inputOperationID == operation { await preparePiPIfNeeded() }
+      #endif
     } catch {
       guard inputOperationID == operation else { return }
       status = String(describing: error)
@@ -301,6 +387,7 @@ import UniformTypeIdentifiers
 struct PlayerView: View {
   @State private var model = PlayerModel()
   @State private var chooseFile = false
+  @Environment(\.scenePhase) private var scenePhase
   var body: some View {
     @Bindable var input = model.input
     ScrollView {
@@ -325,6 +412,13 @@ struct PlayerView: View {
           }
         }
         Toggle("HTTP live", isOn: $model.live)
+        HStack {
+          Button("Open / Play") { Task { await model.prepare() } }
+            .disabled(model.isOpeningInput)
+          Button("Pause") { Task { await model.session?.pause() } }
+          Button("Resume") { Task { try? await model.session?.play() } }
+          Button("Stop") { Task { await model.stopPlayback() } }
+        }
         if let session = model.session {
           VideoSurface(session: session).background {
             #if os(iOS)
@@ -362,13 +456,6 @@ struct PlayerView: View {
         Text("Presented broadcast events: \(model.presentedBroadcastEvents)")
         Text(model.captionSummary).font(.caption)
         HStack {
-          Button("Open / Play") { Task { await model.prepare() } }
-            .disabled(model.isOpeningInput)
-          Button("Pause") { Task { await model.session?.pause() } }
-          Button("Resume") { Task { try? await model.session?.play() } }
-          Button("Stop") { Task { await model.stopPlayback() } }
-        }
-        HStack {
           Button("Save PNG") { Task { await model.captureImage() } }
           #if os(iOS)
             Button("Start PiP") {
@@ -379,6 +466,10 @@ struct PlayerView: View {
               }
             }
             Button("End PiP") { Task { await model.pip?.stop() } }
+            Toggle("Automatic PiP", isOn: $model.automaticPiP)
+              .onChange(of: model.automaticPiP) { _, _ in
+                Task { await model.automaticPiPChanged() }
+              }
             Button("Declare multichannel") {
               do { try model.audioSession?.configureMultichannel(true) } catch {
                 model.audioStatus = String(describing: error)
@@ -387,7 +478,9 @@ struct PlayerView: View {
           #endif
         }
         #if os(iOS)
-          Text("PiP: \(model.pipStatus); audio: \(model.audioStatus)").font(.caption)
+          Text(
+            "PiP: \(model.pipStatus); possible: \(model.pipIsPossible); audio: \(model.audioStatus)"
+          ).font(.caption)
         #endif
         HStack {
           Toggle("Mute", isOn: $model.muted)
@@ -430,6 +523,11 @@ struct PlayerView: View {
         }
       }.padding()
     }.task { await model.start() }
+      .onChange(of: scenePhase, initial: true) { _, phase in
+        #if os(iOS)
+          Task { await model.scenePhaseChanged(phase) }
+        #endif
+      }
       .fileExporter(
         isPresented: $model.exportImage, document: model.imageDocument,
         contentType: .png, defaultFilename: "kirino-frame"

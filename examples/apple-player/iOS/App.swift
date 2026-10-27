@@ -14,13 +14,19 @@ import UIKit
     try session.setCategory(.playback, mode: .moviePlayback)
     try session.setActive(true)
   }
-  static func restoreWindow() async -> Bool {
-    if UIApplication.shared.applicationState == .active { return true }
-    UIApplication.shared.requestSceneSessionActivation(nil, userActivity: nil, options: nil)
-    let deadline = ContinuousClock.now + .seconds(3)
-    while UIApplication.shared.applicationState != .active, ContinuousClock.now < deadline {
-      try? await Task.sleep(for: .milliseconds(50))
+  static func restoreWindow(sourceView: UIView) async -> Bool {
+    guard let scene = sourceView.window?.windowScene else { return false }
+    if scene.activationState != .foregroundActive {
+      UIApplication.shared.requestSceneSessionActivation(
+        scene.session, userActivity: nil, options: nil)
     }
-    return UIApplication.shared.applicationState == .active
+    let deadline = ContinuousClock.now + .seconds(3)
+    while scene.activationState != .foregroundActive, ContinuousClock.now < deadline {
+      do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
+    }
+    sourceView.superview?.layoutIfNeeded()
+    return sourceView.window?.windowScene === scene
+      && scene.activationState == .foregroundActive
+      && sourceView.bounds.width > 0 && sourceView.bounds.height > 0
   }
 }

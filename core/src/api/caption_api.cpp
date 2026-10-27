@@ -55,6 +55,33 @@ KirinoStatus kirino_caption_select(KirinoCaption *c, const KirinoCaptionSelectio
   });
 }
 
+KirinoStatus kirino_caption_content_cursor(KirinoCaption *c,
+                                           const KirinoCaptionSelection *selection, KirinoTime time,
+                                           KirinoCaptionContentCursor *out) {
+  if (!out)
+    return KIRINO_INVALID_DATA;
+  *out = {};
+  if (!c || (selection && selection->has_language_tag && selection->language_tag > 7))
+    return KIRINO_INVALID_DATA;
+  return boundary([&] {
+    KirinoCaptionSnapshot snapshot;
+    auto status = c->select(selection ? *selection : KirinoCaptionSelection{}, time, snapshot,
+                            false, &out->next_change);
+    if (status == KIRINO_OK) {
+      out->revision = c->content_revision;
+      out->document_serial = snapshot.view.document_serial;
+      out->state = snapshot.view.state;
+    }
+    return status;
+  });
+}
+
+KirinoStatus kirino_caption_advance(KirinoCaption *c, KirinoTime time) {
+  if (!c)
+    return KIRINO_INVALID_DATA;
+  return boundary([&] { return c->advance(time); });
+}
+
 KirinoStatus kirino_caption_update_clock(KirinoCaption *c, const KirinoCaptionFeedClock *clock) {
   if (!c || !clock)
     return KIRINO_INVALID_DATA;

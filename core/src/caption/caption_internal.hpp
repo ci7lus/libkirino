@@ -91,12 +91,16 @@ struct KirinoCaption {
   std::optional<int64_t> offset_ms;
   size_t retained = 0;
   uint64_t serial = 0;
+  uint64_t content_revision = 1;
   KirinoTime assembly_pts{};
+  KirinoTime watermark{};
   int64_t assembly_offset = -1;
   explicit KirinoCaption(KirinoCaptionConfig);
   KirinoStatus initialize();
   KirinoStatus feed(const KirinoPacketView &, const KirinoCaptionFeedClock *);
-  KirinoStatus select(const KirinoCaptionSelection &, KirinoTime, KirinoCaptionSnapshot &);
+  KirinoStatus select(const KirinoCaptionSelection &, KirinoTime, KirinoCaptionSnapshot &,
+                      bool reserve = true, KirinoTime *next_change = nullptr) const;
+  KirinoStatus advance(KirinoTime);
   KirinoStatus update_clock(const KirinoCaptionFeedClock *);
   KirinoStatus publish_ready(const KirinoCaptionFeedClock *);
   std::optional<ResolvedTime> resolve_time(const Pending &, const KirinoCaptionFeedClock *) const;

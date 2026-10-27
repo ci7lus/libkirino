@@ -251,7 +251,6 @@ actor CaptionCoordinator {
     if output == .normal { latestFrozen = nil }
     latestInputs[output] = Input(
       timeline: timeline, catalog: catalog, time: time, scope: scope, output: output)
-    timeline?.advance(at: time)
     for plane in [CaptionPlane.caption, .superimpose] {
       let config = configurations[plane] ?? Configuration()
       let component = config.settings.selectedComponent(in: catalog.tracks, plane: plane)

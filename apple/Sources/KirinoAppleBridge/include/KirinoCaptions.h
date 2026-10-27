@@ -9,7 +9,7 @@ extern "C" {
 typedef struct KirinoAppleCaptions KirinoAppleCaptions;
 
 typedef struct {
-  uint64_t fed, rejected;
+  uint64_t fed, rejected, selections;
   KirinoStatus last_status;
 } KirinoAppleCaptionStats;
 
@@ -22,6 +22,11 @@ KirinoStatus kirino_apple_captions_update_clock(KirinoAppleCaptions *,
                                                 const KirinoCaptionFeedClock *);
 KirinoStatus kirino_apple_captions_select(KirinoAppleCaptions *, const KirinoCaptionSelection *,
                                           KirinoTime, KirinoCaptionSnapshot **);
+KirinoStatus kirino_apple_captions_content_cursor(KirinoAppleCaptions *,
+                                                  const KirinoCaptionSelection *, KirinoTime,
+                                                  KirinoCaptionContentCursor *);
+/* The caller supplies the store's native epoch and common playback time. */
+KirinoStatus kirino_apple_captions_advance(KirinoAppleCaptions *, KirinoTime);
 KirinoCaptionConfig kirino_apple_captions_identity(KirinoAppleCaptions *);
 KirinoStatus kirino_apple_captions_render(KirinoAppleCaptions *, KirinoTime, int32_t width,
                                           int32_t height, KirinoCaptionImage **);

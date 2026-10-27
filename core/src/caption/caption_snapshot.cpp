@@ -4,6 +4,34 @@
 #include <utility>
 using kirino::api::boundary;
 
+struct KirinoCaptionMetadataReservation {
+  kirino::caption::Charge charge;
+
+  KirinoCaptionMetadataReservation(kirino::caption::Budget budget, size_t bytes)
+      : charge(std::move(budget), bytes + sizeof(*this), 1) {}
+};
+
+extern "C" KirinoStatus
+kirino_caption_budget_reserve_metadata(KirinoCaptionBudget *budget, size_t bytes,
+                                       KirinoCaptionMetadataReservation **out) {
+  if (!out)
+    return KIRINO_INVALID_DATA;
+  *out = nullptr;
+  if (!budget || bytes > SIZE_MAX - sizeof(KirinoCaptionMetadataReservation))
+    return KIRINO_INVALID_DATA;
+  return boundary([&] {
+    *out = std::make_unique<KirinoCaptionMetadataReservation>(kirino::caption::share_budget(budget),
+                                                              bytes)
+               .release();
+    return KIRINO_OK;
+  });
+}
+
+extern "C" void
+kirino_caption_metadata_reservation_release(KirinoCaptionMetadataReservation *reservation) {
+  delete reservation;
+}
+
 extern "C" KirinoStatus
 kirino_caption_budget_set_observer(KirinoCaptionBudget *b,
                                    const KirinoCaptionBudgetObserver *value) {
@@ -60,8 +88,28 @@ extern "C" KirinoCaptionUsage kirino_caption_budget_usage(const KirinoCaptionBud
   return b->usage;
 }
 
+KirinoStatus KirinoCaption::advance(KirinoTime at) {
+  if (at.epoch != config.epoch)
+    return KIRINO_CANCELLED;
+  int64_t pts = 0;
+  if (!kirino::caption::milliseconds(at, pts))
+    return KIRINO_INVALID_DATA;
+  if (watermark.valid &&
+      __int128(at.value) * watermark.timescale < __int128(watermark.value) * at.timescale)
+    return KIRINO_CANCELLED;
+  watermark = at;
+  for (auto &items : timeline)
+    while (items.size() > 1 && items[1]->caption->pts <= pts) {
+      retained -= items.front()->reservation->documents;
+      items.pop_front();
+      ++content_revision;
+    }
+  return KIRINO_OK;
+}
+
 KirinoStatus KirinoCaption::select(const KirinoCaptionSelection &selection, KirinoTime at,
-                                   KirinoCaptionSnapshot &out) {
+                                   KirinoCaptionSnapshot &out, bool reserve,
+                                   KirinoTime *next_change) const {
   if (at.epoch != config.epoch)
     return KIRINO_CANCELLED;
   if (selection.component.value &&
@@ -73,12 +121,10 @@ KirinoStatus KirinoCaption::select(const KirinoCaptionSelection &selection, Kiri
   int64_t pts = 0;
   if (!kirino::caption::milliseconds(at, pts))
     return KIRINO_INVALID_DATA;
-  for (auto &items : timeline)
-    while (items.size() > 1 && items[1]->caption->pts <= pts) {
-      retained -= items.front()->reservation->documents;
-      items.pop_front();
-    }
-  out.reservation = std::make_unique<kirino::caption::Charge>(budget, sizeof(out), 1);
+  if (reserve)
+    out.reservation = std::make_unique<kirino::caption::Charge>(budget, sizeof(out), 1);
+  if (next_change)
+    *next_change = {0, 1000, config.epoch, false};
   auto &v = out.view;
   v.source = config.source;
   v.observation = config.observation;
@@ -123,8 +169,11 @@ KirinoStatus KirinoCaption::select(const KirinoCaptionSelection &selection, Kiri
     chosen = true;
   }
   if (!chosen) {
-    if (!items.empty())
+    if (!items.empty()) {
       v.state = KIRINO_CAPTION_ABSENT;
+      if (next_change)
+        *next_change = {items.front()->caption->pts, 1000, config.epoch, true};
+    }
     return KIRINO_OK;
   }
   out.document = items[index];
@@ -138,6 +187,12 @@ KirinoStatus KirinoCaption::select(const KirinoCaptionSelection &selection, Kiri
   }
   if (index + 1 < items.size())
     end = std::min(end, items[index + 1]->caption->pts);
+  if (next_change) {
+    int64_t next = end > pts ? end : INT64_MAX;
+    if (index + 1 < items.size())
+      next = std::min(next, items[index + 1]->caption->pts);
+    *next_change = {next, 1000, config.epoch, next != INT64_MAX};
+  }
   v.document_serial = doc.serial;
   v.start = {caption.pts, 1000, config.epoch, true};
   v.start_lower = {doc.start_lower, 1000, config.epoch, true};

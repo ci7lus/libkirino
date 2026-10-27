@@ -460,9 +460,13 @@ final class CaptionTimeline: @unchecked Sendable {
     try stores.first { $0.component == component && $0.plane == plane }?.select(
       at: time, settings: settings, revision: revision)
   }
-  func advance(at time: PlaybackTime) {
-    for store in stores {
-      _ = try? store.select(at: time, settings: CaptionSettings(), revision: 0)
+  func advance(at time: PlaybackTime, nativeEpoch: UInt64? = nil) {
+    for store in stores where nativeEpoch == nil || store.config.epoch == nativeEpoch {
+      _ = kirino_apple_captions_advance(
+        store.native,
+        KirinoTime(
+          value: time.value, timescale: time.timescale, epoch: store.config.epoch,
+          valid: time.valid))
     }
   }
   func render(at time: PlaybackTime, width: Int32 = 960, height: Int32 = 540) async throws

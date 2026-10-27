@@ -8,6 +8,128 @@
 #include <iostream>
 using namespace caption_fixture;
 
+static void content_cursor_tracks_boundaries_without_snapshot_capacity() {
+  KirinoCaptionBudgetConfig limits{1u << 20, 1, 1u << 20, 1};
+  KirinoCaptionBudget *budget = nullptr;
+  CHECK_EQ(kirino_caption_budget_create(&limits, &budget), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionBudget, decltype(&kirino_caption_budget_release)> owned(
+      budget, kirino_caption_budget_release);
+  KirinoCaptionConfig config{};
+  config.budget = budget;
+  auto c = create(&config);
+  CHECK_EQ(feed(c.get(), management()), KIRINO_OK);
+  CHECK_EQ(feed(c.get(), statement(), 1250), KIRINO_OK);
+  CHECK_EQ(feed(c.get(), statement({0x0c}), 1750), KIRINO_OK);
+  KirinoCaptionMetadataReservation *held = nullptr;
+  CHECK_EQ(kirino_caption_budget_reserve_metadata(budget, 1, &held), KIRINO_OK);
+  auto cursor = [&](int64_t at) {
+    KirinoCaptionContentCursor out{};
+    CHECK_EQ(kirino_caption_content_cursor(c.get(), nullptr, {at, 1000, 0, true}, &out), KIRINO_OK);
+    return out;
+  };
+  auto before = cursor(1000);
+  CHECK_EQ(before.state, KIRINO_CAPTION_ABSENT);
+  CHECK(before.next_change.valid);
+  CHECK_EQ(before.next_change.value, 1250);
+  auto current = cursor(1250);
+  CHECK_EQ(current.state, KIRINO_CAPTION_AVAILABLE);
+  CHECK_EQ(current.next_change.value, 1750);
+  for (int n = 0; n < 20; ++n) {
+    CHECK_EQ(kirino_caption_advance(c.get(), {1250 + n, 1000, 0, true}), KIRINO_OK);
+    CHECK_EQ(cursor(1250 + n).revision, current.revision);
+    KirinoCaptionFeedClock clock{};
+    clock.detection_time = {1250 + n, 1000, 0, true};
+    CHECK_EQ(kirino_caption_update_clock(c.get(), &clock), KIRINO_OK);
+    CHECK_EQ(cursor(1250 + n).revision, current.revision);
+  }
+  auto clear = cursor(1750);
+  CHECK_EQ(clear.state, KIRINO_CAPTION_ABSENT);
+  CHECK(!clear.next_change.valid);
+  CHECK_EQ(kirino_caption_advance(c.get(), {1750, 1000, 0, true}), KIRINO_OK);
+  CHECK(cursor(1750).revision != current.revision);
+  CHECK_EQ(kirino_caption_budget_usage(budget).snapshots, 1u);
+  kirino_caption_metadata_reservation_release(held);
+  kirino_caption_reset(c.get(), 2);
+  KirinoCaptionContentCursor reset{};
+  CHECK_EQ(kirino_caption_content_cursor(c.get(), nullptr, {0, 1000, 2, true}, &reset), KIRINO_OK);
+  CHECK(reset.revision != clear.revision);
+  CHECK_EQ(reset.state, KIRINO_CAPTION_UNOBSERVED);
+  CHECK_EQ(kirino_caption_content_cursor(c.get(), nullptr, {0, 1000, 0, true}, &reset),
+           KIRINO_CANCELLED);
+}
+
+static void content_cursor_includes_timed_end_and_selection_scope() {
+  auto c = create();
+  display(c.get());
+  // A bounded duration is decoded by TIME followed by a wait count.
+  CHECK_EQ(feed(c.get(), statement({0x0e, 0x41, 0x9d, 0x20, 0x45}), 1500), KIRINO_OK);
+  KirinoCaptionSnapshot *raw = nullptr;
+  CHECK_EQ(kirino_caption_select(c.get(), nullptr, {1500, 1000, 0, true}, &raw), KIRINO_OK);
+  auto end = kirino_caption_snapshot_view(raw)->end;
+  CHECK(end.valid);
+  CHECK_GT(end.value, 1500);
+  KirinoCaptionContentCursor cursor{};
+  CHECK_EQ(kirino_caption_content_cursor(c.get(), nullptr, {1500, 1000, 0, true}, &cursor),
+           KIRINO_OK);
+  CHECK(cursor.next_change.valid);
+  CHECK_EQ(cursor.next_change.value, end.value);
+  CHECK_EQ(kirino_caption_content_cursor(c.get(), nullptr, end, &cursor), KIRINO_OK);
+  CHECK_EQ(cursor.state, KIRINO_CAPTION_ABSENT);
+  CHECK(!cursor.next_change.valid);
+  KirinoCaptionSelection selection{};
+  selection.has_language_tag = true;
+  selection.language_tag = 4;
+  CHECK_EQ(kirino_caption_content_cursor(c.get(), &selection, {1500, 1000, 0, true}, &cursor),
+           KIRINO_OK);
+  CHECK_EQ(cursor.state, KIRINO_CAPTION_PENDING);
+  CHECK(!cursor.next_change.valid);
+  selection.language_tag = 8;
+  CHECK_EQ(kirino_caption_content_cursor(c.get(), &selection, {1500, 1000, 0, true}, &cursor),
+           KIRINO_INVALID_DATA);
+  kirino_caption_snapshot_release(raw);
+}
+
+static void metadata_and_native_snapshots_share_one_budget() {
+  KirinoCaptionBudgetConfig limits{1u << 20, 1, 1u << 20, 1};
+  KirinoCaptionBudget *budget = nullptr;
+  CHECK_EQ(kirino_caption_budget_create(&limits, &budget), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionBudget, decltype(&kirino_caption_budget_release)> owned(
+      budget, kirino_caption_budget_release);
+  KirinoCaptionConfig config{};
+  config.budget = budget;
+  auto caption = create(&config);
+  display(caption.get());
+  const auto before = kirino_caption_budget_usage(budget);
+  KirinoCaptionSnapshot *snapshot = nullptr;
+  CHECK_EQ(kirino_caption_select(caption.get(), nullptr, {1000, 1000, 0, true}, &snapshot),
+           KIRINO_OK);
+  KirinoCaptionMetadataReservation *metadata = nullptr;
+  CHECK_EQ(kirino_caption_budget_reserve_metadata(budget, 128, &metadata), KIRINO_LIMIT);
+  CHECK(!metadata);
+  kirino_caption_snapshot_release(snapshot);
+  CHECK_EQ(kirino_caption_budget_reserve_metadata(budget, 128, &metadata), KIRINO_OK);
+  CHECK(metadata);
+  auto usage = kirino_caption_budget_usage(budget);
+  CHECK_EQ(usage.snapshots, 1u);
+  CHECK(usage.document_bytes >= before.document_bytes + 128);
+  snapshot = nullptr;
+  CHECK_EQ(kirino_caption_select(caption.get(), nullptr, {1000, 1000, 0, true}, &snapshot),
+           KIRINO_LIMIT);
+  CHECK(!snapshot);
+  kirino_caption_metadata_reservation_release(metadata);
+  usage = kirino_caption_budget_usage(budget);
+  CHECK_EQ(usage.snapshots, 0u);
+  CHECK_EQ(usage.document_bytes, before.document_bytes);
+  CHECK_EQ(kirino_caption_budget_reserve_metadata(budget, SIZE_MAX, &metadata),
+           KIRINO_INVALID_DATA);
+  CHECK(!metadata);
+  CHECK_EQ(kirino_caption_budget_reserve_metadata(nullptr, 0, &metadata), KIRINO_INVALID_DATA);
+  CHECK_EQ(kirino_caption_budget_reserve_metadata(budget, 128, &metadata), KIRINO_OK);
+  caption.reset();
+  owned.reset();
+  kirino_caption_metadata_reservation_release(metadata);
+}
+
 static void msz_alphanumerics_fit_cell() {
   for (const char *family : {"Hiragino Sans", "Hiragino Maru Gothic ProN"}) {
     for (int scale : {1, 2}) {
@@ -306,6 +428,7 @@ static void snapshot_survives_read_ahead_reset_destroy() {
   const auto original_pixels = image_bytes(render(c.get()).get());
   CHECK_EQ(feed(c.get(), statement({0x0e, 0x42}), 2000), KIRINO_OK);
   auto future = render(c.get(), 2000);
+  CHECK_EQ(kirino_caption_advance(c.get(), {2000, 1000, 0, true}), KIRINO_OK);
   kirino_caption_reset(c.get(), 7);
   c.reset();
   CHECK_EQ(v->document_serial, serial);
@@ -371,6 +494,7 @@ static void ten_thousand_document_updates_keep_retained_pixels() {
     for (int n = 1; n <= 10000; ++n) {
       const int64_t time = 1000 + n;
       CHECK_EQ(feed(c.get(), statement({0x0c, 0x0e, uint8_t(0x41 + n % 26)}), time), KIRINO_OK);
+      CHECK_EQ(kirino_caption_advance(c.get(), {time, 1000, 0, true}), KIRINO_OK);
       KirinoCaptionSnapshot *next = nullptr;
       CHECK_EQ(kirino_caption_select(c.get(), nullptr, {time, 1000, 0, true}, &next), KIRINO_OK);
       CHECK_GT(kirino_caption_snapshot_view(next)->document_serial, serial);
@@ -771,7 +895,139 @@ static void advance_reclaims_unselected_language_history() {
   CHECK_EQ(feed(c.get(), statement({0x0e, 0x42}, 5), 1000), KIRINO_OK);
   CHECK_EQ(feed(c.get(), statement({0x0e, 0x43}, 5), 2000), KIRINO_OK);
   auto current = render(c.get(), 2000);
+  CHECK_EQ(feed(c.get(), statement({0x0e, 0x44}, 5), 3000), KIRINO_LIMIT);
+  CHECK_EQ(kirino_caption_advance(c.get(), {2000, 1000, 0, true}), KIRINO_OK);
   CHECK_EQ(feed(c.get(), statement({0x0e, 0x44}, 5), 3000), KIRINO_OK);
+}
+
+static void future_selection_preserves_current_documents() {
+  for (auto plane : {KIRINO_CAPTION_PLANE_CAPTION, KIRINO_CAPTION_PLANE_SUPERIMPOSE}) {
+    KirinoCaptionConfig config{};
+    config.plane = plane;
+    auto c = create(&config);
+    auto packet = [&](Bytes bytes, int64_t pts) {
+      if (plane == KIRINO_CAPTION_PLANE_SUPERIMPOSE)
+        bytes[0] = 0x81;
+      CHECK_EQ(feed(c.get(), bytes, pts), KIRINO_OK);
+    };
+    auto select = [&](uint8_t tag, int64_t pts) {
+      KirinoCaptionSelection selection{};
+      selection.has_language_tag = true;
+      selection.language_tag = tag;
+      KirinoCaptionSnapshot *raw = nullptr;
+      CHECK_EQ(kirino_caption_select(c.get(), &selection, {pts, 1000, 0, true}, &raw), KIRINO_OK);
+      return std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)>(
+          raw, kirino_caption_snapshot_release);
+    };
+    packet(group(0, {0, 2, 0, 'j', 'p', 'n', 0x80, 0x80, 'e', 'n', 'g', 0x80, 0, 0, 0}), 1000);
+    packet(statement({0x0c, 0x0e, 0x41}, 1), 1000);
+    packet(statement({0x0c, 0x0e, 0x42}, 5), 1000);
+    auto saved = select(0, 1000);
+    const auto serial = kirino_caption_snapshot_view(saved.get())->document_serial;
+    packet(statement({0x0c, 0x0e, 0x43}, 1), 2000);
+    packet(statement({0x0c}, 5), 2500);
+    auto future = select(0, 3000);
+    CHECK_EQ(kirino_caption_snapshot_view(future.get())->start.value, 2000);
+    for (uint8_t tag : {0, 4}) {
+      auto current = select(tag, 1500);
+      const auto &view = *kirino_caption_snapshot_view(current.get());
+      if (view.start.value != 1000)
+        throw std::runtime_error("current caption start expected 1000, got " +
+                                 std::to_string(view.start.value));
+      CHECK_EQ(view.state, KIRINO_CAPTION_AVAILABLE);
+      CHECK_EQ(view.language, tag == 0 ? 0x6a706eu : 0x656e67u);
+      CHECK_EQ(std::string(view.text, view.text_size), tag == 0 ? "Ａ" : "Ｂ");
+      CHECK_EQ(view.end.value, tag == 0 ? 2000 : 2500);
+    }
+    CHECK_EQ(kirino_caption_snapshot_view(saved.get())->document_serial, serial);
+    CHECK_EQ(std::string(kirino_caption_snapshot_view(saved.get())->text,
+                         kirino_caption_snapshot_view(saved.get())->text_size),
+             "Ａ");
+    CHECK(!kirino_caption_snapshot_view(saved.get())->end.valid);
+  }
+}
+
+static void future_selection_cannot_reclaim_document_capacity() {
+  KirinoCaptionConfig config{};
+  config.max_captions = 2;
+  auto c = create(&config);
+  display(c.get());
+  CHECK_EQ(feed(c.get(), statement({0x0c, 0x0e, 0x42}), 2000), KIRINO_OK);
+  KirinoCaptionSnapshot *raw = nullptr;
+  CHECK_EQ(kirino_caption_select(c.get(), nullptr, {3000, 1000, 0, true}, &raw), KIRINO_OK);
+  kirino_caption_snapshot_release(raw);
+  const auto status = feed(c.get(), statement({0x0c, 0x0e, 0x43}), 3000);
+  if (status != KIRINO_LIMIT)
+    throw std::runtime_error("future selection must preserve document capacity, "
+                             "expected LIMIT, got " +
+                             std::to_string(status));
+  CHECK_EQ(kirino_caption_advance(c.get(), {2000, 1000, 0, true}), KIRINO_OK);
+  CHECK_EQ(feed(c.get(), statement({0x0c, 0x0e, 0x43}), 3000), KIRINO_OK);
+}
+
+static void clock_watermark_rejects_invalid_stale_and_backward_times() {
+  auto c = create();
+  display(c.get());
+  CHECK_EQ(feed(c.get(), statement({0x0c, 0x0e, 0x42}), 2000), KIRINO_OK);
+  CHECK_EQ(feed(c.get(), statement({0x0c, 0x0e, 0x43}), 3000), KIRINO_OK);
+  CHECK_EQ(kirino_caption_advance(nullptr, {4000, 1000, 0, true}), KIRINO_INVALID_DATA);
+  for (auto time : {KirinoTime{4000, 1000, 0, false}, KirinoTime{4000, 0, 0, true},
+                    KirinoTime{4000, -1, 0, true}, KirinoTime{INT64_MAX, 1, 0, true}})
+    CHECK_EQ(kirino_caption_advance(c.get(), time), KIRINO_INVALID_DATA);
+  CHECK_EQ(kirino_caption_advance(c.get(), {4000, 1000, 7, true}), KIRINO_CANCELLED);
+  auto before = render(c.get(), 1000);
+  CHECK_EQ(kirino_caption_image_view(before.get())->start.value, 1000);
+  CHECK_EQ(kirino_caption_advance(c.get(), {2000001, 1000000, 0, true}), KIRINO_OK);
+  CHECK_EQ(kirino_caption_advance(c.get(), {2000, 1000, 0, true}), KIRINO_CANCELLED);
+  CHECK_EQ(kirino_caption_advance(c.get(), {4000002, 2000000, 0, true}), KIRINO_OK);
+  CHECK_EQ(kirino_caption_advance(c.get(), {4000, 1000, 0, false}), KIRINO_INVALID_DATA);
+  CHECK_EQ(kirino_caption_advance(c.get(), {4000, 1000, 7, true}), KIRINO_CANCELLED);
+  auto current = render(c.get(), 2500);
+  CHECK_EQ(kirino_caption_image_view(current.get())->start.value, 2000);
+  kirino_caption_reset(c.get(), 7);
+  CHECK_EQ(feed(c.get(), management(), 1000, 7), KIRINO_OK);
+  CHECK_EQ(feed(c.get(), statement(), 1000, 7), KIRINO_OK);
+  CHECK_EQ(kirino_caption_advance(c.get(), {1000, 1000, 7, true}), KIRINO_OK);
+  CHECK_EQ(kirino_caption_advance(c.get(), {4000, 1000, 0, true}), KIRINO_CANCELLED);
+  auto reset = render(c.get(), 1000, 960, 540, 7);
+  CHECK_GT(kirino_caption_image_view(reset.get())->region_count, 0);
+}
+
+static void non_destructive_selection_respects_document_byte_limits() {
+  for (bool shared_limit : {false, true}) {
+    KirinoCaptionBudgetConfig limits{};
+    limits.max_document_bytes = shared_limit ? 32768 : 1u << 20;
+    KirinoCaptionBudget *budget = nullptr;
+    CHECK_EQ(kirino_caption_budget_create(&limits, &budget), KIRINO_OK);
+    std::unique_ptr<KirinoCaptionBudget, decltype(&kirino_caption_budget_release)> owner(
+        budget, kirino_caption_budget_release);
+    KirinoCaptionConfig config{};
+    config.budget = budget;
+    config.max_captions = 128;
+    config.max_retained_bytes = shared_limit ? 1u << 20 : 32768;
+    auto c = create(&config);
+    display(c.get());
+    int64_t last = 1000;
+    KirinoStatus status = KIRINO_OK;
+    for (int n = 1; n < 127 && status == KIRINO_OK; ++n) {
+      status = feed(c.get(), statement({0x0c, 0x0e, 0x42}), 1000 + n);
+      if (status == KIRINO_OK)
+        last = 1000 + n;
+    }
+    CHECK_EQ(status, KIRINO_LIMIT);
+    CHECK_GT(last, 1000);
+    const auto bytes = kirino_caption_budget_usage(budget).document_bytes;
+    {
+      KirinoCaptionSnapshot *raw = nullptr;
+      CHECK_EQ(kirino_caption_select(c.get(), nullptr, {last, 1000, 0, true}, &raw), KIRINO_OK);
+      kirino_caption_snapshot_release(raw);
+    }
+    CHECK_EQ(kirino_caption_budget_usage(budget).document_bytes, bytes);
+    CHECK_EQ(feed(c.get(), statement({0x0c, 0x0e, 0x43}), last + 1), KIRINO_LIMIT);
+    CHECK_EQ(kirino_caption_advance(c.get(), {last, 1000, 0, true}), KIRINO_OK);
+    CHECK_GT(bytes, kirino_caption_budget_usage(budget).document_bytes);
+    CHECK_EQ(feed(c.get(), statement({0x0c, 0x0e, 0x43}), last + 1), KIRINO_OK);
+  }
 }
 
 static void timeline_ownership() {
@@ -1045,6 +1301,7 @@ static void clear_releases_history() {
   display(c.get());
   CHECK_EQ(feed(c.get(), statement({0x0c}), 2000), KIRINO_OK);
   CHECK_EQ(kirino_caption_image_view(render(c.get(), 2000).get())->region_count, 0);
+  CHECK_EQ(kirino_caption_advance(c.get(), {2000, 1000, 0, true}), KIRINO_OK);
   CHECK_EQ(feed(c.get(), statement(), 3000), KIRINO_OK);
 }
 
@@ -1212,6 +1469,12 @@ static void superimpose_demux_without_pts() { demux_payload(true); }
 int main() {
   int failures = 0;
   for (auto &[name, test] : std::vector<std::pair<const char *, std::function<void()>>>{
+           {"content_cursor_tracks_boundaries_without_snapshot_capacity",
+            content_cursor_tracks_boundaries_without_snapshot_capacity},
+           {"content_cursor_includes_timed_end_and_selection_scope",
+            content_cursor_includes_timed_end_and_selection_scope},
+           {"metadata_and_native_snapshots_share_one_budget",
+            metadata_and_native_snapshots_share_one_budget},
            {"msz_alphanumerics_fit_cell", msz_alphanumerics_fit_cell},
            {"timeline_ownership", timeline_ownership},
            {"same_snapshot_4k_and_video_raster", same_snapshot_4k_and_video_raster},
@@ -1233,6 +1496,14 @@ int main() {
            {"superimpose_free_real_offset_and_midnight", superimpose_free_real_offset_and_midnight},
            {"advance_reclaims_unselected_language_history",
             advance_reclaims_unselected_language_history},
+           {"future_selection_preserves_current_documents",
+            future_selection_preserves_current_documents},
+           {"future_selection_cannot_reclaim_document_capacity",
+            future_selection_cannot_reclaim_document_capacity},
+           {"clock_watermark_rejects_invalid_stale_and_backward_times",
+            clock_watermark_rejects_invalid_stale_and_backward_times},
+           {"non_destructive_selection_respects_document_byte_limits",
+            non_destructive_selection_respects_document_byte_limits},
            {"malformed_fragments", malformed_and_fragments},
            {"complete_group_extent_crc",
             complete_caption_bodies_ignore_crc_and_bounded_trailing_bytes},

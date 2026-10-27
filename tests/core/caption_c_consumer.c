@@ -38,6 +38,11 @@ int main(void) {
   if (kirino_caption_create(&config, &caption) != KIRINO_OK)
     return 2;
   KirinoTime now = {1000, 1000, 7, true};
+  KirinoTime future = {2000, 1000, 7, true};
+  if (kirino_caption_advance(caption, future) != KIRINO_OK ||
+      kirino_caption_advance(caption, now) != KIRINO_CANCELLED ||
+      kirino_caption_advance(NULL, now) != KIRINO_INVALID_DATA)
+    return 14;
   KirinoCaptionSnapshot *saved = NULL, *refused = NULL;
   if (kirino_caption_select(caption, NULL, now, &saved) != KIRINO_OK || !saved)
     return 3;
@@ -46,6 +51,10 @@ int main(void) {
   kirino_caption_snapshot_retain(saved);
   kirino_caption_snapshot_release(saved);
   kirino_caption_reset(caption, 8);
+  now.epoch = 8;
+  if (kirino_caption_advance(caption, now) != KIRINO_OK ||
+      kirino_caption_advance(caption, future) != KIRINO_CANCELLED)
+    return 15;
   kirino_caption_destroy(caption);
   const KirinoCaptionSnapshotView *view = kirino_caption_snapshot_view(saved);
   if (!view || view->epoch != 7 || view->state != KIRINO_CAPTION_UNOBSERVED || view->text_size)

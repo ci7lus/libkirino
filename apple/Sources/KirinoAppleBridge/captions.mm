@@ -95,12 +95,6 @@ extern "C" KirinoStatus kirino_apple_captions_create(const KirinoCaptionConfig *
     store->config = *config;
     store->config.budget = nullptr;
     auto status = kirino_caption_create(config, &store->caption);
-    if (status == KIRINO_OK) {
-      KirinoCaptionRenderConfig render_config{};
-      render_config.max_regions = config->max_regions;
-      render_config.max_image_bytes = config->max_image_bytes;
-      status = kirino_caption_renderer_create(&render_config, &store->renderer);
-    }
     if (status == KIRINO_OK)
       *out = store.release();
     return status;
@@ -147,7 +141,25 @@ extern "C" KirinoStatus kirino_apple_captions_select(KirinoAppleCaptions *s,
     return KIRINO_INVALID_DATA;
   time.epoch = s->epoch;
   std::lock_guard lock(s->mutex);
+  ++s->stats.selections;
   return kirino_caption_select(s->caption, selection, time, out);
+}
+
+extern "C" KirinoStatus
+kirino_apple_captions_content_cursor(KirinoAppleCaptions *s,
+                                     const KirinoCaptionSelection *selection, KirinoTime time,
+                                     KirinoCaptionContentCursor *out) {
+  if (!s)
+    return KIRINO_INVALID_DATA;
+  std::lock_guard lock(s->mutex);
+  return kirino_caption_content_cursor(s->caption, selection, time, out);
+}
+
+extern "C" KirinoStatus kirino_apple_captions_advance(KirinoAppleCaptions *store, KirinoTime time) {
+  if (!store)
+    return KIRINO_INVALID_DATA;
+  std::lock_guard lock(store->mutex);
+  return kirino_caption_advance(store->caption, time);
 }
 
 extern "C" KirinoStatus kirino_apple_captions_render(KirinoAppleCaptions *store, KirinoTime time,
@@ -172,6 +184,14 @@ extern "C" KirinoStatus kirino_apple_captions_render(KirinoAppleCaptions *store,
   request.width = width;
   request.height = height;
   std::lock_guard raster_lock(store->raster_mutex);
+  if (!store->renderer) {
+    KirinoCaptionRenderConfig config{};
+    config.max_regions = store->config.max_regions;
+    config.max_image_bytes = store->config.max_image_bytes;
+    auto status = kirino_caption_renderer_create(&config, &store->renderer);
+    if (status != KIRINO_OK)
+      return status;
+  }
   return kirino_caption_snapshot_render(store->renderer, raw, &request, out);
 }
 

@@ -3056,8 +3056,10 @@ public actor PlaybackSession {
     }
     guard token == generation, outputEpoch == epoch else { return .progress }
     let presentation = await output.observePresentation(output: .normal)
+    guard token == generation, outputEpoch == epoch else { return .progress }
     let currentPosition = presentation.clock
     positionClock = PlaybackTime(currentPosition, epoch: epoch)
+    if anchored { captions?.advance(at: positionClock, nativeEpoch: nativeEpoch) }
     run?.worker.events.admission.updatePosition(
       anchored ? PlaybackTime(currentPosition, epoch: epoch) : .invalid)
     guard token == generation, outputEpoch == epoch else { return .progress }
@@ -3090,8 +3092,11 @@ public actor PlaybackSession {
       }
     }
     let position = await output.currentTime
-    guard token == generation, canPump || state == .paused else { return .stopped }
+    guard token == generation, outputEpoch == epoch, canPump || state == .paused else {
+      return .stopped
+    }
     positionClock = PlaybackTime(position, epoch: epoch)
+    if anchored { captions?.advance(at: positionClock, nativeEpoch: nativeEpoch) }
     publishPosition()
     requestCaptions(at: position)
     guard token == generation else { return .stopped }

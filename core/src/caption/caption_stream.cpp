@@ -261,6 +261,7 @@ KirinoStatus KirinoCaption::feed(const KirinoPacketView &p, const KirinoCaptionF
     decoders = std::move(replacement);
     state = std::move(staged);
     context_reservation = std::move(reservation);
+    ++content_revision;
     return KIRINO_OK;
   }
   bool supported = !state.catalog.observed && tag == 0;
@@ -341,6 +342,8 @@ void KirinoCaption::reset(uint64_t epoch) {
   context_reservation.reset();
   retained = 0;
   assembly_pts = {};
+  watermark = {};
   assembly_offset = -1;
   config.epoch = epoch;
+  ++content_revision;
 }

@@ -127,6 +127,7 @@ KirinoStatus KirinoCaption::publish_ready(const KirinoCaptionFeedClock *clock) {
             ++count;
         }
         it = pending.erase(it);
+        ++content_revision;
         continue;
       }
       ++it;
@@ -151,6 +152,7 @@ KirinoStatus KirinoCaption::publish_ready(const KirinoCaptionFeedClock *clock) {
         std::upper_bound(items.begin(), items.end(), doc->caption->pts,
                          [](int64_t pts, const auto &p) { return pts < p->caption->pts; });
     items.insert(position, std::move(doc));
+    ++content_revision;
     it = pending.erase(it);
   }
   return KIRINO_OK;

@@ -10,6 +10,7 @@ typedef struct KirinoCaptionImage KirinoCaptionImage;
 typedef struct KirinoCaptionSnapshot KirinoCaptionSnapshot;
 typedef struct KirinoCaptionRenderer KirinoCaptionRenderer;
 typedef struct KirinoCaptionBudget KirinoCaptionBudget;
+typedef struct KirinoCaptionMetadataReservation KirinoCaptionMetadataReservation;
 
 typedef enum {
   KIRINO_CAPTION_UNOBSERVED,
@@ -100,6 +101,18 @@ typedef struct {
   bool text_complete;
 } KirinoCaptionSnapshotView;
 
+/* Allocation-free content cursor. revision changes only when selectable data or
+ * retained timeline changes; next_change is the first future start/end/clear.
+ * Invalid next_change means no known future boundary. */
+typedef struct {
+  uint64_t revision, document_serial;
+  KirinoCaptionState state;
+  KirinoTime next_change;
+} KirinoCaptionContentCursor;
+
+KirinoStatus kirino_caption_content_cursor(KirinoCaption *, const KirinoCaptionSelection *,
+                                           KirinoTime, KirinoCaptionContentCursor *);
+
 typedef struct {
   const char *const *families;
   size_t family_count;
@@ -152,6 +165,12 @@ KirinoStatus kirino_caption_budget_create(const KirinoCaptionBudgetConfig *,
 void kirino_caption_budget_retain(KirinoCaptionBudget *);
 void kirino_caption_budget_release(KirinoCaptionBudget *);
 KirinoCaptionUsage kirino_caption_budget_usage(const KirinoCaptionBudget *);
+/* Charge copied metadata to the same document-byte and snapshot limits.
+ * The reservation owns no caption document, image or DRCS. text_bytes includes
+ * caller payload overhead; the native lease overhead is charged additionally. */
+KirinoStatus kirino_caption_budget_reserve_metadata(KirinoCaptionBudget *, size_t text_bytes,
+                                                    KirinoCaptionMetadataReservation **);
+void kirino_caption_metadata_reservation_release(KirinoCaptionMetadataReservation *);
 /* One owned observer. Callbacks run outside the budget lock, must not block,
  * and only announce released capacity. A null observer removes it. */
 KirinoStatus kirino_caption_budget_set_observer(KirinoCaptionBudget *,
@@ -159,11 +178,17 @@ KirinoStatus kirino_caption_budget_set_observer(KirinoCaptionBudget *,
 KirinoStatus kirino_caption_feed_at(KirinoCaption *, const KirinoPacket *,
                                     const KirinoCaptionFeedClock *);
 KirinoStatus kirino_caption_update_clock(KirinoCaption *, const KirinoCaptionFeedClock *);
-/* Scheduler selection advances all languages and may evict earlier documents.
- * Raster uses retained snapshots. The player exposes no producer/history
- * handle. */
+/* Non-destructive selection. Future output selections do not change the
+ * documents available at the playback clock. Retained snapshots are immutable
+ * and remain charged to the shared budget. */
 KirinoStatus kirino_caption_select(KirinoCaption *, const KirinoCaptionSelection *, KirinoTime,
                                    KirinoCaptionSnapshot **);
+/* Only the common playback clock advances this watermark. It evicts superseded
+ * documents in all languages while preserving the current document and future
+ * documents. Equal times succeed. Backward times and foreign epochs return
+ * CANCELLED; invalid or unrepresentable times return INVALID_DATA. Rejections
+ * do not evict documents. Reset clears the watermark for a new timeline. */
+KirinoStatus kirino_caption_advance(KirinoCaption *, KirinoTime);
 const KirinoCaptionSnapshotView *kirino_caption_snapshot_view(const KirinoCaptionSnapshot *);
 void kirino_caption_snapshot_retain(KirinoCaptionSnapshot *);
 void kirino_caption_snapshot_release(KirinoCaptionSnapshot *);

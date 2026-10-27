@@ -102,7 +102,7 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
 
 @OutputActor final class AppleRendererBackend: OutputBackend {
   let audio = AVSampleBufferAudioRenderer()
-  let synchronizer = AVSampleBufferRenderSynchronizer()
+  let synchronizer: AVSampleBufferRenderSynchronizer
   let video: AVSampleBufferVideoRenderer
   private var pip: AVSampleBufferVideoRenderer?
   var onEvent: (@OutputActor (OutputEvent) -> Void)?
@@ -124,9 +124,11 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
 
   init(
     video handle: VideoRendererHandle,
+    synchronizer: AVSampleBufferRenderSynchronizer = AVSampleBufferRenderSynchronizer(),
     flushAudioFromSourceTime: (@OutputActor (CMTime, @escaping @Sendable (Bool) -> Void) -> Void)? =
       nil
   ) {
+    self.synchronizer = synchronizer
     self.flushAudioFromSourceTime = flushAudioFromSourceTime
     self.video = handle.renderer
     synchronizer.addRenderer(audio)
@@ -204,6 +206,7 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
         audio.audioTimePitchAlgorithm = algorithm
       }
     }
+    if !time.isValid && synchronizer.rate == Float(rate) { return }
     synchronizer.setRate(Float(rate), time: time)
   }
   func enqueueVideo(_ sample: CMSampleBuffer, output: CaptionOutputID) -> EnqueueResult {

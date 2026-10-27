@@ -213,6 +213,20 @@ actor CaptionCoordinator {
     }
     return true
   }
+  private var normalActive = true
+  func setNormalActive(_ active: Bool) {
+    guard normalActive != active else { return }
+    normalActive = active
+    for plane in [CaptionPlane.caption, .superimpose] {
+      let slot = Slot(output: .normal, plane: plane)
+      desired[slot] = nil
+      pending[slot] = nil
+      successful[slot] = nil
+      failures[slot] = nil
+    }
+    latestInputs[.normal] = nil
+    latestFrozen = nil
+  }
   func invalidate(beforeGeneration: UInt64 = .max) {
     minimumGeneration = max(minimumGeneration, beforeGeneration)
     desired = desired.filter { $0.value.scope.generation >= minimumGeneration }
@@ -250,7 +264,7 @@ actor CaptionCoordinator {
     timeline: CaptionTimeline?, catalog: PlaybackCatalog, at time: PlaybackTime,
     scope: CaptionScope, output: CaptionOutputID = .normal
   ) async {
-    guard scope.generation >= minimumGeneration else { return }
+    guard scope.generation >= minimumGeneration, output != .normal || normalActive else { return }
     if scope.generation > minimumGeneration { invalidate(beforeGeneration: scope.generation) }
     if output == .normal { latestFrozen = nil }
     latestInputs[output] = Input(
@@ -346,6 +360,7 @@ actor CaptionCoordinator {
         time: receipt.position ?? identity.pts, scope: scope))
   }
   private func requestFrozen(_ input: FrozenInput) async {
+    guard normalActive else { return }
     guard input.scope.generation >= minimumGeneration else { return }
     if input.scope.generation > minimumGeneration {
       invalidate(beforeGeneration: input.scope.generation)
@@ -414,6 +429,7 @@ actor CaptionCoordinator {
   }
   private func schedule() {
     for output in [CaptionOutputID.normal, .pictureInPicture] {
+      guard output != .normal || normalActive else { continue }
       for plane in [CaptionPlane.caption, .superimpose] {
         let slot = Slot(output: output, plane: plane)
         guard running.count < 2, running[slot] == nil,
@@ -456,7 +472,7 @@ actor CaptionCoordinator {
     }
   }
   private func completed(_ result: CaptionRenderResult, slot: Slot) async {
-    if desired[slot] == result.key {
+    if desired[slot] == result.key, slot.output != .normal || normalActive {
       if result.failure != nil {
         failures[slot] = Failure(key: result.key, capacity: capacity)
         successful[slot] = nil
@@ -473,6 +489,11 @@ actor CaptionCoordinator {
 }
 
 extension CaptionCoordinator {
+  func suspendVideoOutput() {
+    videoRasterCache.removeAll()
+    appliedOutputs[.pictureInPicture] = nil
+    latestInputs[.pictureInPicture] = nil
+  }
   func information(output: CaptionOutputID, scope: CaptionScope) -> AppliedCaptionSnapshot {
     if let receipt = appliedOutputs[output], receipt.scope.generation == scope.generation {
       return receipt

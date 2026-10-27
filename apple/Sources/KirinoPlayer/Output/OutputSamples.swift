@@ -4,7 +4,12 @@ import CoreMedia
 import KirinoAppleBridge
 
 enum EnqueueResult: Equatable, Sendable { case accepted, backpressure, stale, failed }
+enum PictureInPictureRecoveryImage: Sendable {
+  case raw(DisplayImageSource)
+  case composed(CompositedVideo)
+}
 enum OutputEvent: Equatable, Sendable {
+  case normalVideoRequiresFlush, pictureInPictureVideoRequiresFlush
   case automaticFlush(at: CMTime?)
   case routeChanged
   case failed(
@@ -13,6 +18,14 @@ enum OutputEvent: Equatable, Sendable {
 }
 
 enum OutputSamples {
+  static func canPresentInPictureInPicture(
+    _ media: OwnedMedia,
+    scope: PresentationScope
+  ) -> Bool {
+    media.kind == .video && media.workerGeneration == scope.generation
+      && media.trackID.sourceID == scope.sourceID && media.sampleID != nil
+      && CMSampleBufferGetImageBuffer(media.sample) != nil
+  }
   static func isMultichannel(_ sample: CMSampleBuffer) -> Bool {
     channels(sample).map { $0 > 2 } ?? false
   }

@@ -51,6 +51,8 @@ public struct PresentationIdentity: Sendable, Equatable {
 }
 
 public struct AppliedCaptionSnapshot: Sendable {
+  public let activity: PlaybackOutputActivity
+  public let routeRevision: UInt64
   let geometry: ResolvedCaptionGeometry?
   public let scope: CaptionScope
   public let sequence: UInt64
@@ -64,8 +66,11 @@ public struct AppliedCaptionSnapshot: Sendable {
     scope: CaptionScope, sequence: UInt64, image: CaptionImage?, position: PlaybackTime?,
     output: CaptionOutputID = .normal, identity: PresentationIdentity? = nil,
     caption: AppliedCaptionPlane = .unobserved, superimpose: AppliedCaptionPlane = .unobserved,
-    geometry: ResolvedCaptionGeometry? = nil
+    geometry: ResolvedCaptionGeometry? = nil,
+    activity: PlaybackOutputActivity = .active, routeRevision: UInt64 = 0
   ) {
+    self.activity = activity
+    self.routeRevision = routeRevision
     self.geometry = geometry
     self.scope = scope
     self.sequence = sequence
@@ -99,6 +104,15 @@ public struct AppliedCaptionSnapshot: Sendable {
         result: results.first { $0.key.plane == .superimpose }),
       geometry: geometry
     )
+  }
+  func activity(_ value: OutputActivitySnapshot) -> Self {
+    Self(
+      scope: scope, sequence: sequence, image: value.activity == .active ? image : nil,
+      position: position, output: output, identity: identity,
+      caption: value.activity == .active ? caption : caption.releasingImage(),
+      superimpose: value.activity == .active ? superimpose : superimpose.releasingImage(),
+      geometry: geometry,
+      activity: value.activity, routeRevision: value.routeRevision)
   }
   func identifying(_ identity: PresentationIdentity) -> Self {
     Self(

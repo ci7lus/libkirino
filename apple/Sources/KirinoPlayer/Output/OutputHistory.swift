@@ -6,6 +6,102 @@ import IOSurface
 
 struct OutputHistory: Sendable {
   private(set) var samples: [OwnedMedia] = []
+  private struct PiPHandover: Sendable {
+    let id: UUID
+    let scope: PresentationScope
+    let nativeEpoch, selection: UInt64
+    let track: PlaybackTrackID
+    let through, end: CMTime
+    var admitted = CMTime.invalid
+    func contains(_ media: OwnedMedia) -> Bool {
+      OutputSamples.canPresentInPictureInPicture(media, scope: scope)
+        && media.trackID == track && media.nativeEpoch == nativeEpoch
+        && media.videoRevision == selection
+        && CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(media.sample), through) <= 0
+    }
+  }
+  private var pipHandover: PiPHandover?
+  var pipHandoverID: UUID? { pipHandover?.id }
+  func hasUnadmittedPiPHandover(at clock: CMTime) -> Bool {
+    guard let handover = pipHandover else { return false }
+    return samples.contains {
+      let pts = CMSampleBufferGetPresentationTimeStamp($0.sample)
+      let end = CMTimeAdd(pts, CMSampleBufferGetDuration($0.sample))
+      return handover.contains($0)
+        && (!handover.admitted.isNumeric || CMTimeCompare(pts, handover.admitted) > 0)
+        && (!clock.isNumeric || CMTimeCompare(end, clock) > 0)
+    }
+  }
+  mutating func resetPiPHandoverProgress() { pipHandover?.admitted = .invalid }
+  mutating func beginPiPHandover(
+    scope: PresentationScope, nativeEpoch: UInt64,
+    track: PlaybackTrackID, selection: UInt64
+  ) {
+    guard
+      let last = samples.filter({
+        OutputSamples.canPresentInPictureInPicture($0, scope: scope)
+          && $0.trackID == track && $0.nativeEpoch == nativeEpoch
+          && $0.videoRevision == selection
+      }).max(by: {
+        CMTimeCompare(
+          CMSampleBufferGetPresentationTimeStamp($0.sample),
+          CMSampleBufferGetPresentationTimeStamp($1.sample)) < 0
+      })
+    else {
+      pipHandover = nil
+      return
+    }
+    let through = CMSampleBufferGetPresentationTimeStamp(last.sample)
+    let end = CMTimeAdd(through, CMSampleBufferGetDuration(last.sample))
+    guard through.isNumeric, end.isNumeric else {
+      pipHandover = nil
+      return
+    }
+    pipHandover = .init(
+      id: UUID(), scope: scope, nativeEpoch: nativeEpoch,
+      selection: selection, track: track, through: through, end: end)
+  }
+  func nextPiPHandover(at clock: CMTime, leadFrames: Int) -> OwnedMedia? {
+    guard let handover = pipHandover else { return nil }
+    return samples.filter {
+      let pts = CMSampleBufferGetPresentationTimeStamp($0.sample)
+      let duration = CMSampleBufferGetDuration($0.sample)
+      let end = CMTimeAdd(pts, duration)
+      return handover.contains($0) && pts.isNumeric && end.isNumeric
+        && (!handover.admitted.isNumeric || CMTimeCompare(pts, handover.admitted) > 0)
+        && (!clock.isNumeric || CMTimeCompare(end, clock) > 0)
+        && videoIsWithinActiveLead(
+          pts: pts, duration: duration, clock: clock,
+          frames: leadFrames)
+    }.min {
+      CMTimeCompare(
+        CMSampleBufferGetPresentationTimeStamp($0.sample),
+        CMSampleBufferGetPresentationTimeStamp($1.sample)) < 0
+    }
+  }
+  mutating func admitPiPHandover(_ media: OwnedMedia, id: UUID) {
+    guard var handover = pipHandover, handover.id == id, handover.contains(media) else { return }
+    handover.admitted = CMSampleBufferGetPresentationTimeStamp(media.sample)
+    pipHandover = handover
+  }
+  mutating func cancelPiPHandover() { pipHandover = nil }
+  mutating func suspendNormalVideo() {
+    guard let handover = pipHandover else {
+      removeVideo()
+      return
+    }
+    samples.removeAll { $0.kind == .video && !handover.contains($0) }
+    lastVideoPosition = nil
+    lastCaptionVideo = nil
+  }
+  func piPHandoverVideo() -> [OwnedMedia] {
+    guard let handover = pipHandover else { return [] }
+    return samples.filter(handover.contains).sorted {
+      CMTimeCompare(
+        CMSampleBufferGetPresentationTimeStamp($0.sample),
+        CMSampleBufferGetPresentationTimeStamp($1.sample)) < 0
+    }
+  }
   private var lastVideoPosition: MediaSourceStamp?
   private var lastAudioPosition: MediaSourceStamp?
   func sourceStamp(at clock: CMTime, kind: PlaybackTrack.Kind) -> MediaSourceStamp? {
@@ -61,6 +157,11 @@ struct OutputHistory: Sendable {
     return match
   }
   mutating func trim(at position: CMTime, protecting surfaceID: UInt32? = nil) {
+    if let handover = pipHandover, position.isNumeric,
+      CMTimeCompare(position, handover.end) >= 0
+    {
+      pipHandover = nil
+    }
     if position.isNumeric {
       lastVideoPosition = sourceStamp(at: position, kind: .video)
       lastAudioPosition = sourceStamp(at: position, kind: .audio)
@@ -102,6 +203,29 @@ struct OutputHistory: Sendable {
     samples.append(sample)
     peakBytes = max(peakBytes, bytes)
   }
+  func currentVideo(
+    at clock: CMTime, scope: PresentationScope, nativeEpoch: UInt64,
+    trackID: PlaybackTrackID, videoRevision: UInt64,
+    stationary: Bool
+  ) -> OwnedMedia? {
+    guard clock.isNumeric else { return nil }
+    return samples.filter {
+      guard
+        $0.kind == .video && $0.workerGeneration == scope.generation
+          && $0.trackID.sourceID == scope.sourceID && $0.trackID == trackID
+          && $0.nativeEpoch == nativeEpoch && $0.videoRevision == videoRevision
+      else { return false }
+      let pts = CMSampleBufferGetPresentationTimeStamp($0.sample)
+      guard pts.isNumeric, CMTimeCompare(pts, clock) <= 0 else { return false }
+      if stationary { return true }
+      let end = CMTimeAdd(pts, CMSampleBufferGetDuration($0.sample))
+      return end.isNumeric && CMTimeCompare(clock, end) < 0
+    }.max {
+      CMTimeCompare(
+        CMSampleBufferGetPresentationTimeStamp($0.sample),
+        CMSampleBufferGetPresentationTimeStamp($1.sample)) < 0
+    }
+  }
   func captionVideo(
     at position: CMTime, source: PlaybackSourceID, generation: UInt64, nativeEpoch: UInt64,
     videoRevision: UInt64
@@ -112,6 +236,7 @@ struct OutputHistory: Sendable {
     }.max { CMTimeCompare($0.pts, $1.pts) < 0 }
   }
   mutating func removeVideo() {
+    pipHandover = nil
     samples.removeAll { $0.kind == .video }
     lastVideoPosition = nil
     lastCaptionVideo = nil
@@ -121,6 +246,7 @@ struct OutputHistory: Sendable {
     lastAudioPosition = nil
   }
   mutating func clear() {
+    pipHandover = nil
     lastVideoPosition = nil
     lastAudioPosition = nil
     samples.removeAll()

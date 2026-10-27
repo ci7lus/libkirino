@@ -55,6 +55,7 @@ enum SemanticInformation {
     frozen: Bool = false
   ) -> CaptionInformationValue {
     .init(
+      activity: value.activity, routeRevision: value.routeRevision,
       output: output, provenance: value.identity.map(InformationProvenance.init), frozen: frozen,
       caption: .init(value.caption), superimpose: .init(value.superimpose), image: value.image,
       target: value.geometry?.target, geometry: value.geometry)

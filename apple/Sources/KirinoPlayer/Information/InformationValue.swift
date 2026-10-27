@@ -223,6 +223,8 @@ public struct CaptionPlaneValue: Sendable, Equatable {
   }
 }
 public struct CaptionInformationValue: Sendable, Equatable {
+  public var activity: PlaybackOutputActivity = .active
+  public var routeRevision: UInt64 = 0
   public let output: CaptionOutputID
   public let provenance: InformationProvenance?
   public let frozen: Bool
@@ -231,7 +233,8 @@ public struct CaptionInformationValue: Sendable, Equatable {
   public let target: CaptionTarget?
   let geometry: ResolvedCaptionGeometry?
   public static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.output == rhs.output && lhs.provenance == rhs.provenance && lhs.frozen == rhs.frozen
+    lhs.activity == rhs.activity && lhs.routeRevision == rhs.routeRevision
+      && lhs.output == rhs.output && lhs.provenance == rhs.provenance && lhs.frozen == rhs.frozen
       && lhs.caption == rhs.caption && lhs.superimpose == rhs.superimpose
       && lhs.geometry == rhs.geometry && SemanticInformation.sameImage(lhs.image, rhs.image)
   }

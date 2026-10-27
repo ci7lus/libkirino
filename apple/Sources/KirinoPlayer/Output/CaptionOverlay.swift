@@ -11,8 +11,10 @@ public struct CaptionScope: Sendable, Equatable {
 final class CaptionApplicationPermit: @unchecked Sendable {
   private let lock = NSLock()
   private var scope = CaptionScope(generation: 0, revision: 0)
+  private var active = true
+  func setActive(_ value: Bool) { lock.withLock { active = value } }
   func update(_ value: CaptionScope) { lock.withLock { scope = value } }
-  func accepts(_ value: CaptionScope) -> Bool { lock.withLock { scope == value } }
+  func accepts(_ value: CaptionScope) -> Bool { lock.withLock { active && scope == value } }
 }
 final class CaptionPresentationMailbox: @unchecked Sendable {
   enum Command: Sendable {
@@ -67,6 +69,33 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
         }
         surface?.hold(frame)
       }
+    }
+  }
+  private var activity = PlaybackOutputActivity.active
+  func setActivity(_ value: PlaybackOutputActivity) async {
+    let request: UInt64? = lock.withLock {
+      guard activity != value else { return nil }
+      activity = value
+      permit.setActive(value == .active)
+      lifecycle &+= 1
+      pending = nil
+      pendingVisibility = nil
+      pendingControl = nil
+      coverRevision &+= 1
+      coverProbe?.cancel()
+      coverProbe = nil
+      coverReady = false
+      if value != .active {
+        applied = applied?.activity(.init(activity: value, routeRevision: lifecycle))
+      } else {
+        applied = nil
+      }
+      return lifecycle
+    }
+    guard let request, value != .active else { return }
+    await MainActor.run {
+      guard lock.withLock({ lifecycle == request && activity != .active }) else { return }
+      apply(.clear(lock.withLock { scope }))
     }
   }
   private let permit = CaptionApplicationPermit()
@@ -233,13 +262,14 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
   }
   func setVisible(_ visible: Bool) {
     lock.withLock {
+      guard activity == .active else { return }
       pendingVisibility = visible
       schedule()
     }
   }
   private func submit(_ command: Command, frozen: Bool = false) {
     lock.withLock {
-      guard command.scope == scope, !sealed || frozen else { return }
+      guard activity == .active, command.scope == scope, !sealed || frozen else { return }
       pending = command
       schedule()
     }
@@ -322,6 +352,10 @@ final class CaptionPresentationMailbox: @unchecked Sendable {
   }
   private func take() -> Application? {
     lock.withLock {
+      guard activity == .active else {
+        scheduled = false
+        return nil
+      }
       if let command = pendingControl {
         pendingControl = nil
         inFlight = true

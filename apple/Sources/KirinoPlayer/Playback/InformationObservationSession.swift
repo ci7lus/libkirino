@@ -166,13 +166,13 @@ extension PlaybackSession {
           values.append(.presentedProgram(SemanticInformation.program(raw, frozen: receipt.frozen)))
         }
         if wanted.contains(.caption(.normal)) {
-          let caption = receipt.caption ?? observationCurrentCaption
+          let caption = observationCurrentCaption
           values.append(
             .caption(
               .normal,
               SemanticInformation.caption(
                 caption, output: .normal,
-                frozen: receipt.frozen)))
+                frozen: observationNormalCaptionFrozen)))
         }
       }
       if wanted.contains(.caption(.pictureInPicture)) {

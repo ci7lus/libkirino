@@ -233,10 +233,10 @@ public struct AppliedCaptionPlane: Sendable {
     failure = result?.failure
     document = doc
   }
-  private init(_ old: Self, visible: Bool) {
+  private init(_ old: Self, visible: Bool, retainingImage: Bool = true) {
     state = visible ? old.state : .hidden
     self.visible = visible
-    image = visible ? old.image : nil
+    image = visible && retainingImage ? old.image : nil
     text = visible ? old.text : nil
     textComplete = old.textComplete
     start = old.start
@@ -271,4 +271,5 @@ public struct AppliedCaptionPlane: Sendable {
       document: document, image: image, position: position, state: state, failure: failure)
   }
   func hiding() -> Self { Self(self, visible: false) }
+  func releasingImage() -> Self { Self(self, visible: visible, retainingImage: false) }
 }

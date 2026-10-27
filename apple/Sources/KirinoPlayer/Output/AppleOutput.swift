@@ -37,7 +37,7 @@ import KirinoAppleBridge
   private var pipFrozen = false
   func markPictureInPictureFrozen(_ value: Bool) { pipFrozen = value }
   private var videoFlushSerial: UInt64 = 0
-  private var physicalFlush: Task<Bool, Never>?
+  private var physicalFlush: (id: UUID, task: Task<Bool, Never>)?
   private var frozen: FrozenVideo?
   var currentTime: CMTime { backend.currentTime }
   func observePresentation(output: CaptionOutputID) -> OutputPresentation {
@@ -53,7 +53,7 @@ import KirinoAppleBridge
     blocked = true
     backend.setRate(0, at: .invalid)
     backend.flushAudio()
-    if let previous = physicalFlush { _ = await previous.value }
+    if let previous = physicalFlush { _ = await previous.task.value }
     guard request == revision else { return .unavailable(.rendererFailed) }
     let observed = backend.observePresentation(output: .normal)
     guard observed.videoWasDisplayed, let surface = observed.surfaceID else {
@@ -82,10 +82,11 @@ import KirinoAppleBridge
     let task = Task { @OutputActor [backend] in
       await backend.replaceDisplayed(with: video.sample)
     }
-    physicalFlush = task
+    let flushID = UUID()
+    physicalFlush = (flushID, task)
     let replaced = await task.value
     guard replaced, request == revision else { return .unavailable(.rendererFailed) }
-    physicalFlush = nil
+    if physicalFlush?.id == flushID { physicalFlush = nil }
     frozen = video
     return video.presentation
   }
@@ -122,19 +123,32 @@ import KirinoAppleBridge
     revision &+= 1
     let request = revision
     let videoSerial = videoFlushSerial
+    let pipSerial = pipFlushSerial
+    let attachment = pipRendererID
     blocked = true
     backend.setRate(0, at: .invalid)
-    if let previous = physicalFlush { _ = await previous.value }
+    if let previous = physicalFlush { _ = await previous.task.value }
     guard request == revision else { return false }
-    let task = Task { @OutputActor [backend] in
-      await backend.flush(
-        at: time, preservingDisplayedImage: preservingFrozen && (frozen != nil || pipFrozen)
-      )
+    let preserve = preservingFrozen && (frozen != nil || pipFrozen)
+    let task = Task { @OutputActor [backend, tracePiPHandover] in
+      if tracePiPHandover {
+        print(
+          "[Kirino Output Epoch] t=\(Date().timeIntervalSince1970) event=flushBegin revision=\(request) epoch=\(epoch) target=\(CMTimeGetSeconds(time)) clock=\(CMTimeGetSeconds(backend.currentTime)) preservingImage=\(preserve)"
+        )
+      }
+      let success = await backend.flush(at: time, preservingDisplayedImage: preserve)
+      if tracePiPHandover {
+        print(
+          "[Kirino Output Epoch] t=\(Date().timeIntervalSince1970) event=flushEnd revision=\(request) epoch=\(epoch) success=\(success) clock=\(CMTimeGetSeconds(backend.currentTime))"
+        )
+      }
+      return success
     }
-    physicalFlush = task
+    let flushID = UUID()
+    physicalFlush = (flushID, task)
     let success = await task.value
     guard request == revision else { return false }
-    physicalFlush = nil
+    if physicalFlush?.id == flushID { physicalFlush = nil }
     guard success else {
       failed = true
       continuation.yield(.failed(code: -1))
@@ -149,6 +163,96 @@ import KirinoAppleBridge
     failed = false
     blocked = false
     if videoSerial == videoFlushSerial { videoBlocked = false }
+    normalActivityReady =
+      normalActivity.activity == .active && backend.normalVideoState == .available
+    if pipSerial == pipFlushSerial, attachment == pipRendererID, pipAttachment == nil {
+      pipBlocked = backend.pictureInPictureVideoState == .requiresFlush
+    }
+    return true
+  }
+  private var normalActivity = OutputActivitySnapshot(activity: .active, routeRevision: 0)
+  private var normalActivityReady = true
+  private var normalActivitySerial: UInt64 = 0
+  private let tracePiPHandover = ProcessInfo.processInfo.environment["KIRINO_PIP_TRACE"] == "1"
+  var normalVideoRequiresFlush: Bool { backend.normalVideoState == .requiresFlush }
+  func setNormalActivity(_ activity: OutputActivitySnapshot) async -> Bool {
+    guard activity.routeRevision >= normalActivity.routeRevision else { return false }
+    let previous = normalActivity.activity
+    normalActivity = activity
+    normalActivityReady = false
+    normalActivitySerial &+= 1
+    let serial = normalActivitySerial
+    let request = revision
+    let earlier = physicalFlush?.task
+    let leaving = previous == .active && activity.activity != .active
+    if tracePiPHandover, leaving {
+      print(
+        "[Kirino Normal Handover] t=\(Date().timeIntervalSince1970) uptime=\(ProcessInfo.processInfo.systemUptime) event=leaveRequested route=\(activity.routeRevision) next=\(activity.activity)"
+      )
+    }
+    if leaving { frozen = nil }
+    let task = Task { @OutputActor [weak self, backend] in
+      if let earlier { _ = await earlier.value }
+      guard let self, self.normalActivity == activity, self.revision == request else {
+        return false
+      }
+      if leaving, backend.normalVideoState != .requiresFlush {
+        // Only inline video is flushed; audio and the shared timebase keep running.
+        if self.tracePiPHandover {
+          print(
+            "[Kirino Normal Handover] t=\(Date().timeIntervalSince1970) uptime=\(ProcessInfo.processInfo.systemUptime) event=flushBegin route=\(activity.routeRevision)"
+          )
+        }
+        let result = await backend.flushVideo(output: .normal, preservingDisplayedImage: false)
+        if self.tracePiPHandover {
+          print(
+            "[Kirino Normal Handover] t=\(Date().timeIntervalSince1970) uptime=\(ProcessInfo.processInfo.systemUptime) event=flushEnd route=\(activity.routeRevision) success=\(result)"
+          )
+        }
+        return result
+      }
+      guard activity.activity == .active else { return true }
+      if backend.normalVideoState == .requiresFlush {
+        guard await backend.flushVideo(output: .normal, preservingDisplayedImage: false) else {
+          return false
+        }
+      }
+      return backend.normalVideoState == .available
+    }
+    let flushID = UUID()
+    physicalFlush = (flushID, task)
+    let success = await task.value
+    guard normalActivity == activity, normalActivitySerial == serial, revision == request else {
+      return false
+    }
+    if physicalFlush?.id == flushID { physicalFlush = nil }
+    normalActivityReady =
+      success && activity.activity == .active && backend.normalVideoState == .available
+    if !success {
+      if case .failed(let code, let platform) = backend.normalVideoState {
+        receive(.failed(code: code, origin: .outputVideo, platformError: platform))
+      } else {
+        receive(.failed(code: -1, origin: .outputVideo))
+      }
+    }
+    return success
+  }
+  func restoreInlineFrozen(
+    sample: CMSampleBuffer, bytes: Int, identity: PresentationIdentity,
+    captions: CaptionPresentationMailbox, captionScope: CaptionScope, proof: NativeClockProof?
+  ) -> Bool {
+    guard !failed, !blocked, normalActivity.activity == .active, normalActivityReady,
+      !videoBlocked
+    else { return false }
+    if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true)
+      as? [NSMutableDictionary]
+    {
+      attachments.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
+    }
+    guard backend.enqueueVideo(sample, output: .normal) == .accepted else { return false }
+    frozen = FrozenVideo(
+      sample: sample, bytes: bytes, identity: identity,
+      captions: captions, captionScope: captionScope, proof: proof)
     return true
   }
   func enqueueVideo(
@@ -157,39 +261,213 @@ import KirinoAppleBridge
     -> EnqueueResult
   {
     guard !failed else { return .failed }
+    guard output != .normal || normalActivity.activity == .active else {
+      return .backpressure
+    }
+    guard output != .normal || normalActivityReady else { return .backpressure }
     guard !blocked, !routeBlocked else { return .backpressure }
     guard epoch == videoEpoch, revision == videoSelectionRevision else { return .stale }
-    guard !videoBlocked, output != .pictureInPicture || !pipBlocked else {
-      return .backpressure
+    guard !videoBlocked else { return .backpressure }
+    if output == .pictureInPicture {
+      guard pipAttachment == nil else { return .backpressure }
+      switch backend.pictureInPictureVideoState {
+      case .requiresFlush:
+        receive(.pictureInPictureVideoRequiresFlush)
+        return .backpressure
+      case .failed: return .failed
+      case .available, nil: break
+      }
+      guard !pipBlocked else { return .backpressure }
     }
     return backend.enqueueVideo(sample, output: output)
   }
   private var pipAttachment: Task<Bool, Never>?
   private var pipAttachmentID: UUID?
-  func attachPictureInPicture(_ handle: VideoRendererHandle?) async -> Bool {
+  private var pipRendererID: UUID?
+  private var pipBinding: UUID?
+  private var pipRecovery: (scope: PictureInPictureRendererScope, task: Task<Bool, Never>)?
+  private var pipRecoveryEligible = false
+  private var pipActivityRevision: UInt64 = 0
+  var pictureInPictureSeedResetStamp: PictureInPictureSeedResetStamp {
+    .init(
+      revision: revision, videoFlush: videoFlushSerial,
+      pipFlush: pipFlushSerial, attachment: pipRendererID)
+  }
+  func enqueuePreparedPictureInPicture(
+    _ sample: CMSampleBuffer, epoch: UInt64,
+    revision: UInt64, resetStamp: PictureInPictureSeedResetStamp
+  ) -> EnqueueResult {
+    guard resetStamp == pictureInPictureSeedResetStamp else { return .stale }
+    return enqueueVideo(sample, output: .pictureInPicture, epoch: epoch, revision: revision)
+  }
+  func setPictureInPictureRecoveryEligible(_ eligible: Bool, binding: UUID) {
+    guard pipBinding == binding else { return }
+    if pipRecoveryEligible != eligible {
+      pipActivityRevision &+= 1
+      pipRecoveryEligible = eligible
+    }
+  }
+  var pictureInPictureVideoRequiresFlush: Bool {
+    backend.pictureInPictureVideoState == .requiresFlush
+  }
+  func pictureInPictureRendererScope(binding: UUID) -> PictureInPictureRendererScope? {
+    guard pipAttachment == nil, pipRecoveryEligible, pipBinding == binding,
+      let attachment = pipRendererID
+    else { return nil }
+    return .init(
+      binding: binding, attachment: attachment, revision: revision,
+      epoch: videoEpoch, selection: videoSelectionRevision, videoFlush: videoFlushSerial,
+      activity: pipActivityRevision)
+  }
+  private func owns(_ scope: PictureInPictureRendererScope) -> Bool {
+    pipAttachment == nil && pipRecoveryEligible && pipActivityRevision == scope.activity
+      && pipBinding == scope.binding && pipRendererID == scope.attachment
+      && revision == scope.revision && videoEpoch == scope.epoch
+      && videoSelectionRevision == scope.selection && videoFlushSerial == scope.videoFlush
+  }
+  func attachPictureInPicture(_ handle: VideoRendererHandle?, binding: UUID?) async -> Bool {
     let earlier = pipAttachment
+    let physical = physicalFlush?.task
     let id = UUID()
     pipAttachmentID = id
-    let task = Task { @OutputActor [backend] in
+    pipRendererID = handle == nil ? nil : id
+    pipBinding = binding
+    pipRecoveryEligible = false
+    pipActivityRevision &+= 1
+    pipBlocked = true
+    pipFlushSerial &+= 1
+    let task = Task { @OutputActor [weak self, backend] in
       if let earlier { _ = await earlier.value }
+      if let physical { _ = await physical.value }
+      guard self?.pipAttachmentID == id else { return false }
       return await backend.attachPictureInPicture(handle)
     }
     pipAttachment = task
+    let flushID = UUID()
+    physicalFlush = (flushID, task)
     let result = await task.value
-    if pipAttachmentID == id {
-      pipAttachment = nil
-      pipAttachmentID = nil
+    guard pipAttachmentID == id else { return false }
+    pipAttachment = nil
+    pipAttachmentID = nil
+    if physicalFlush?.id == flushID { physicalFlush = nil }
+    pipBlocked = !result || backend.pictureInPictureVideoState == .requiresFlush
+    return result
+  }
+  func preparePictureInPictureRecoveryImage(
+    _ image: PictureInPictureRecoveryImage,
+    scope: PictureInPictureRendererScope
+  ) -> PictureInPictureRecoveryImage? {
+    guard owns(scope) else { return nil }
+    let sample: CMSampleBuffer
+    switch image {
+    case .raw(let source): sample = source.sample
+    case .composed(let video): sample = video.sample
     }
+    var copied: CMSampleBuffer?
+    guard
+      CMSampleBufferCreateCopy(
+        allocator: nil, sampleBuffer: sample,
+        sampleBufferOut: &copied) == noErr, let copied
+    else { return nil }
+    if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+      copied,
+      createIfNecessary: true) as? [NSMutableDictionary]
+    {
+      attachments.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
+    }
+    switch image {
+    case .raw(let source):
+      let observed = ObservedVideo(
+        pixelBuffer: source.pixelBuffer, sample: copied,
+        identity: source.identity, output: source.output, stamp: source.videoObservation)
+      return .raw(
+        DisplayImageSource(
+          sample: copied, pixelBuffer: source.pixelBuffer,
+          observed: observed, captions: source.captions,
+          captionObservation: source.captionObservation,
+          lease: source.lease, captionsAreBurned: source.captionsAreBurned))
+    case .composed(let video):
+      return .composed(
+        CompositedVideo(
+          sample: copied, identity: video.identity,
+          captions: video.captions, gpuSeconds: video.gpuSeconds, textures: video.textures))
+    }
+  }
+  func enqueuePictureInPictureRecoverySeed(
+    _ image: PictureInPictureRecoveryImage,
+    scope: PictureInPictureRendererScope
+  ) -> EnqueueResult {
+    switch image {
+    case .raw(let source): return enqueuePictureInPictureRecoverySeed(source.sample, scope: scope)
+    case .composed(let video):
+      return enqueuePictureInPictureRecoverySeed(video.sample, scope: scope)
+    }
+  }
+  func enqueuePictureInPictureRecoverySeed(
+    _ sample: CMSampleBuffer,
+    scope: PictureInPictureRendererScope
+  ) -> EnqueueResult {
+    guard owns(scope) else { return .stale }
+    return enqueueVideo(
+      sample, output: .pictureInPicture, epoch: scope.epoch,
+      revision: scope.selection)
+  }
+  func recoverPictureInPicture(_ scope: PictureInPictureRendererScope) async -> Bool {
+    guard owns(scope) else { return false }
+    if let recovery = pipRecovery, recovery.scope == scope { return await recovery.task.value }
+    guard backend.pictureInPictureVideoState == .requiresFlush else {
+      return backend.pictureInPictureVideoState == .available
+    }
+    pipBlocked = true
+    pipFlushSerial &+= 1
+    let serial = pipFlushSerial
+    let earlier = physicalFlush?.task
+    let task = Task { @OutputActor [weak self, backend] in
+      if let earlier { _ = await earlier.value }
+      guard let self, self.owns(scope), self.pipFlushSerial == serial else { return false }
+      guard backend.pictureInPictureVideoState == .requiresFlush else {
+        return backend.pictureInPictureVideoState == .available
+      }
+      let flushed = await backend.flushVideo(
+        output: .pictureInPicture, preservingDisplayedImage: false)
+      return flushed && self.owns(scope) && self.pipFlushSerial == serial
+        && backend.pictureInPictureVideoState == .available
+    }
+    pipRecovery = (scope, task)
+    let flushID = UUID()
+    physicalFlush = (flushID, task)
+    let result = await task.value
+    if pipRecovery?.scope == scope { pipRecovery = nil }
+    if physicalFlush?.id == flushID { physicalFlush = nil }
+    guard owns(scope), pipFlushSerial == serial else { return false }
+    pipBlocked = !result
     return result
   }
   func flushPictureInPicture() async -> Bool {
     pipFlushSerial &+= 1
     let serial = pipFlushSerial
+    let request = revision
+    let attachment = pipRendererID
+    let selection = videoSelectionRevision
+    let videoSerial = videoFlushSerial
     pipBlocked = true
-    let success = await backend.flushVideo(
-      output: .pictureInPicture, preservingDisplayedImage: false)
-    guard serial == pipFlushSerial else { return false }
-    pipBlocked = false
+    let earlier = physicalFlush?.task
+    let task = Task { @OutputActor [weak self, backend] in
+      if let earlier { _ = await earlier.value }
+      guard let self, self.pipFlushSerial == serial, self.revision == request,
+        self.pipRendererID == attachment, self.videoSelectionRevision == selection,
+        self.videoFlushSerial == videoSerial
+      else { return false }
+      return await backend.flushVideo(output: .pictureInPicture, preservingDisplayedImage: false)
+    }
+    let flushID = UUID()
+    physicalFlush = (flushID, task)
+    let success = await task.value
+    if physicalFlush?.id == flushID { physicalFlush = nil }
+    guard serial == pipFlushSerial, request == revision, attachment == pipRendererID,
+      selection == videoSelectionRevision, videoSerial == videoFlushSerial
+    else { return false }
+    pipBlocked = !success || backend.pictureInPictureVideoState == .requiresFlush
     return success
   }
   func enqueueAudio(
@@ -222,10 +500,13 @@ import KirinoAppleBridge
     videoFlushSerial &+= 1
     let serial = videoFlushSerial
     let global = revision
+    let activitySerial = normalActivitySerial
+    let pipSerial = pipFlushSerial
+    let attachment = pipRendererID
     videoSelectionRevision = selection
     videoBlocked = true
     if !keepingClock { backend.setRate(0, at: .invalid) }
-    let earlier = physicalFlush
+    let earlier = physicalFlush?.task
     let preserve = preservingFrozen && frozen != nil
     let task = Task { @OutputActor [backend] in
       if let earlier { _ = await earlier.value }
@@ -233,11 +514,20 @@ import KirinoAppleBridge
       let pip = await backend.flushVideo(output: .pictureInPicture, preservingDisplayedImage: false)
       return normal && pip
     }
-    physicalFlush = task
+    let flushID = UUID()
+    physicalFlush = (flushID, task)
     let result = await task.value
     guard serial == videoFlushSerial, global == revision else { return false }
-    physicalFlush = nil
+    if physicalFlush?.id == flushID { physicalFlush = nil }
     videoBlocked = false
+    if activitySerial == normalActivitySerial {
+      normalActivityReady =
+        result && normalActivity.activity == .active
+        && backend.normalVideoState == .available
+    }
+    if pipSerial == pipFlushSerial, attachment == pipRendererID, pipAttachment == nil {
+      pipBlocked = !result || backend.pictureInPictureVideoState == .requiresFlush
+    }
     if !result { continuation.yield(.failed(code: -1)) }
     return result
   }
@@ -251,6 +541,18 @@ import KirinoAppleBridge
     backend.setVolume(1, muted: muted)
   }
   private func receive(_ event: OutputEvent) {
+    if event == .normalVideoRequiresFlush {
+      guard backend.normalVideoState == .requiresFlush else { return }
+      normalActivityReady = false
+      continuation.yield(event)
+      return
+    }
+    if event == .pictureInPictureVideoRequiresFlush {
+      guard backend.pictureInPictureVideoState == .requiresFlush else { return }
+      pipBlocked = true
+      continuation.yield(event)
+      return
+    }
     if managedAudioRoutes, event == .routeChanged {
       continuation.yield(event)
       return
@@ -260,6 +562,7 @@ import KirinoAppleBridge
     case .automaticFlush, .routeChanged:
       blocked = true
       backend.setRate(0, at: .invalid)
+    case .normalVideoRequiresFlush, .pictureInPictureVideoRequiresFlush: break
     case .failed:
       failed = true
       blocked = true

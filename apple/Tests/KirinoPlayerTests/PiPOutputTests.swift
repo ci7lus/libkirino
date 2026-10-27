@@ -378,6 +378,15 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
     XCTAssertTrue(withCaptions.captionsAreBurned)
     XCTAssertNil(withoutCaptions.captions)
     XCTAssertEqual(withCaptions.identity, withoutCaptions.identity)
+    let inlineCandidate = await branch.inlineSeed(
+      at: CMTime(value: 3, timescale: 1), scope: presentation)
+    let inline = try XCTUnwrap(inlineCandidate)
+    XCTAssertEqual(
+      try YUVReference.codes(inline.sample, plane: 0, depth: 8),
+      try YUVReference.codes(withoutCaptions.sample, plane: 0, depth: 8))
+    XCTAssertNotEqual(
+      try YUVReference.codes(inline.sample, plane: 0, depth: 8),
+      try YUVReference.codes(withCaptions.sample, plane: 0, depth: 8))
     XCTAssertNotEqual(
       try YUVReference.codes(withCaptions.sample, plane: 0, depth: 8),
       try YUVReference.codes(withoutCaptions.sample, plane: 0, depth: 8))
@@ -896,6 +905,74 @@ extension PiPOutputTests {
     XCTAssertEqual(receipt.superimpose.state, .hidden)
   }
 
+  @OutputActor func testPlayingPiPHandoverSuppliesAlreadyDecodedNormalInterval() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.onPiPVideoSample = { backend.pipDisplayedSample = $0 }
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend),
+      workerFactory: { FakeMediaWorker(kinds: [.video], sourceScopedIdentities: true) })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let generation = await session.generation
+    let track = try XCTUnwrap(catalog.tracks.first?.id)
+    for frame in 0...30 {
+      let image = try ImageSamples.video(luma: UInt8(frame + 80))
+      var timing = CMSampleTimingInfo(
+        duration: CMTime(value: 1, timescale: 30),
+        presentationTimeStamp: CMTime(value: Int64(frame), timescale: 30),
+        decodeTimeStamp: .invalid)
+      var sample: CMSampleBuffer?
+      XCTAssertEqual(
+        CMSampleBufferCreateCopyWithNewTiming(
+          allocator: nil,
+          sampleBuffer: image, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+          sampleBufferOut: &sample), noErr)
+      let serial = UInt64(frame + 1)
+      let media = OwnedMedia(
+        sample: try XCTUnwrap(sample), kind: .video,
+        trackID: track, nativeEpoch: 0, formatID: 1, bytes: 12288,
+        workerGeneration: generation,
+        sampleID: VideoSampleIdentity(
+          serial: serial, decodedFrameSerial: serial,
+          outputIndex: 0))
+      inputAssertTrue(await session.receive(.media(media, generation: generation)))
+      if frame == 0 { try await session.play() }
+    }
+    try await wait {
+      _ = await session.pump()
+      return backend.videoPTS.count == 31
+    }
+    XCTAssertEqual(backend.videoPTS.count, 31)
+    inputAssertEqual(await session.state, .playing)
+    let before = await session.observation()
+    await session.setPictureInPictureEnabled(true)
+    try await wait { !backend.pipVideoPTS.isEmpty }
+    for frame in [3, 6] {
+      let position = CMTime(value: Int64(frame), timescale: 30)
+      backend.currentTime = position
+      let end = CMTime(value: Int64(frame + 2), timescale: 30)
+      func hasCurrentPiPFrame() -> Bool {
+        backend.pipVideoPTS.contains {
+          CMTimeCompare($0, position) >= 0 && CMTimeCompare($0, end) <= 0
+        }
+      }
+      let deadline = ContinuousClock.now + .seconds(1)
+      while !hasCurrentPiPFrame(), .now < deadline {
+        _ = await session.pump()
+        try await Task.sleep(for: .milliseconds(2))
+      }
+      XCTAssertTrue(
+        hasCurrentPiPFrame(),
+        "PiP did not receive the already decoded interval at \(CMTimeGetSeconds(position)); received \(backend.pipVideoPTS.map(CMTimeGetSeconds))"
+      )
+    }
+    let after = await session.observation()
+    XCTAssertEqual(after.videoFrames, before.videoFrames)
+    XCTAssertEqual(after.nativeProducedVideoFrames, before.nativeProducedVideoFrames)
+    XCTAssertEqual(after.generation, before.generation)
+    await session.stop()
+  }
+
   @OutputActor func testEnablingPiPWhileRecordingPausedSeedsOneAlreadyDecodedFrame() async throws {
     let backend = FakeOutput()
     backend.autoComplete = true
@@ -991,4 +1068,495 @@ extension PiPOutputTests {
 private actor PiPGPUCompletions {
   private(set) var count = 0
   func finished() { count += 1 }
+}
+
+extension PiPOutputTests {
+  @OutputActor func testHiddenNormalDrainsSelectedMediaWithoutEnqueueAndAudioContinues()
+    async throws
+  {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend),
+      workerFactory: { FakeMediaWorker(sourceScopedIdentities: true) })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    try await session.play()
+    let generation = await session.generation
+    let videoTrack = try XCTUnwrap(catalog.tracks.first { $0.kind == .video }?.id)
+    let audioTrack = try XCTUnwrap(catalog.tracks.first { $0.kind == .audio }?.id)
+    await session.setInlinePresentationVisible(false)
+    let before = backend.videoPTS.count
+    for serial in 1...4 {
+      let pts = CMTime(value: Int64(serial), timescale: 30)
+      backend.currentTime = pts
+      _ = await session.receive(
+        .media(
+          OwnedMedia(
+            sample: try SyntheticSamples.video(at: pts),
+            kind: .video, trackID: videoTrack, nativeEpoch: 0, formatID: 1, bytes: 8192,
+            workerGeneration: generation,
+            sampleID: .init(
+              serial: UInt64(serial), decodedFrameSerial: UInt64(serial), outputIndex: 0)),
+          generation: generation))
+      _ = await session.receive(
+        .media(
+          OwnedMedia(
+            sample: try SyntheticSamples.audio(at: pts),
+            kind: .audio, trackID: audioTrack, nativeEpoch: 0, formatID: 1, bytes: 8192,
+            workerGeneration: generation), generation: generation))
+    }
+    try await wait {
+      _ = await session.pump()
+      let pending = await session.observation().pendingMediaBytes
+      return backend.audioPTS.count == 4 && pending == 0
+    }
+    XCTAssertEqual(backend.videoPTS.count, before)
+    XCTAssertFalse(backend.audioPTS.isEmpty)
+    XCTAssertEqual(backend.rate, 1)
+    let hidden = await session.captionInformation()
+    XCTAssertEqual(hidden.activity, .inactive)
+    let oldRoute = hidden.routeRevision
+    await session.setInlinePresentationVisible(true)
+    let pts = CMTime(value: 5, timescale: 30)
+    backend.currentTime = pts
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: try SyntheticSamples.video(at: pts),
+          kind: .video, trackID: videoTrack, nativeEpoch: 0, formatID: 1, bytes: 8192,
+          workerGeneration: generation,
+          sampleID: .init(serial: 5, decodedFrameSerial: 5, outputIndex: 0)), generation: generation
+      ))
+    try await wait {
+      _ = await session.pump()
+      return backend.videoPTS.count == before + 1
+    }
+    XCTAssertEqual(backend.videoPTS.last, pts)
+    XCTAssertEqual(backend.videoPTS.count, before + 1)
+    let restored = await session.captionInformation()
+    XCTAssertEqual(restored.activity, .active)
+    XCTAssertGreaterThan(restored.routeRevision, oldRoute)
+    await session.stop()
+  }
+}
+
+extension PiPOutputTests {
+  @OutputActor func testPreparedSameFormatSeedIsReplenishedAfterSameEpochFlush() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.onPiPVideoSample = { backend.pipDisplayedSample = $0 }
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let branch = PiPVideoBranch(output: output, captions: CaptionCoordinator(apply: { _ in }))
+    await branch.setPrepared(true)
+    let scope = PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8)
+    await branch.offerSeed(
+      try media(1, time: 1, catalog: catalog, timeline: timeline), scope: scope)
+    XCTAssertNotNil(backend.pipDisplayedSample)
+    inputAssertTrue(
+      await output.beginEpoch(
+        at: .init(value: 1, timescale: 1), epoch: 8,
+        preservingFrozen: false))
+    XCTAssertNil(
+      backend.pipDisplayedSample, "The actual backend image was flushed in the same epoch")
+    await branch.offerSeed(
+      try media(2, time: 2, catalog: catalog, timeline: timeline), scope: scope)
+    XCTAssertEqual(
+      backend.pipDisplayedSample.map(CMSampleBufferGetPresentationTimeStamp),
+      CMTime(value: 2, timescale: 1))
+    XCTAssertEqual(backend.pipVideoPTS.count, 2)
+    let bytes = await branch.usage.yuvBytes
+    for serial in 3...7 {
+      await branch.offerSeed(
+        try media(
+          UInt64(serial), time: Double(serial), catalog: catalog,
+          timeline: timeline), scope: scope)
+    }
+    XCTAssertEqual(backend.pipVideoPTS.count, 2, "A valid replacement stays a single prepared seed")
+    inputAssertEqual(await branch.usage.yuvBytes, bytes)
+    await branch.setPrepared(false)
+    inputAssertEqual(await branch.usage.yuvBytes, 0)
+  }
+  @OutputActor func testPreparedSameFormatSeedTracksPiPFlushVideoFlushAndReattachment() async throws
+  {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.onPiPVideoSample = { backend.pipDisplayedSample = $0 }
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let branch = PiPVideoBranch(output: output, captions: CaptionCoordinator(apply: { _ in }))
+    await branch.setPrepared(true)
+    let scope = PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8)
+    await branch.offerSeed(
+      try media(1, time: 1, catalog: catalog, timeline: timeline), scope: scope)
+    for reset in 0...2 {
+      let old = output.pictureInPictureSeedResetStamp
+      switch reset {
+      case 0: inputAssertTrue(await output.flushPictureInPicture())
+      case 1: inputAssertTrue(await output.flushVideo(keepingClock: true))
+      default:
+        let surface = await MainActor.run { VideoSurface() }
+        inputAssertTrue(await output.attachPictureInPicture(surface.renderer, binding: UUID()))
+      }
+      XCTAssertNotEqual(output.pictureInPictureSeedResetStamp, old)
+      let time = Int64(reset + 2)
+      await branch.offerSeed(
+        try media(
+          UInt64(time), time: Double(time), catalog: catalog,
+          timeline: timeline), scope: scope)
+      XCTAssertEqual(backend.pipVideoPTS.count, reset + 2)
+      XCTAssertEqual(backend.pipVideoPTS.last, CMTime(value: time, timescale: 1))
+      let count = backend.pipVideoPTS.count
+      await branch.offerSeed(
+        try media(
+          UInt64(time + 10), time: Double(time + 10), catalog: catalog,
+          timeline: timeline), scope: scope)
+      XCTAssertEqual(backend.pipVideoPTS.count, count)
+    }
+    await branch.setPrepared(false)
+    inputAssertEqual(await branch.usage.yuvBytes, 0)
+  }
+  @OutputActor func testPreparedCopyFromBeforeSameEpochFlushCannotEnterRendererAfterReset()
+    async throws
+  {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let copy = try ImageSamples.video()
+    let old = output.pictureInPictureSeedResetStamp
+    backend.autoComplete = false
+    let flush = Task {
+      await output.beginEpoch(
+        at: .init(value: 2, timescale: 1),
+        epoch: 8, preservingFrozen: false)
+    }
+    inputAssertTrue(await backend.waitForFlush())
+    XCTAssertEqual(
+      output.enqueuePreparedPictureInPicture(
+        copy, epoch: 8, revision: 0,
+        resetStamp: old), .stale)
+    backend.completeFlush()
+    inputAssertTrue(await flush.value)
+    XCTAssertEqual(
+      output.enqueuePreparedPictureInPicture(
+        copy, epoch: 8, revision: 0,
+        resetStamp: old), .stale)
+    XCTAssertEqual(backend.pipVideoEnqueueAttempts, 0)
+    XCTAssertEqual(
+      output.enqueuePreparedPictureInPicture(
+        copy, epoch: 8, revision: 0,
+        resetStamp: output.pictureInPictureSeedResetStamp), .accepted)
+    XCTAssertEqual(backend.pipVideoEnqueueAttempts, 1)
+  }
+  @OutputActor func testPreparedSeedDoesNotComposeOrContinuouslyFeed() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let captions = CaptionCoordinator(apply: { _ in })
+    let calls = PiPGPUCompletions()
+    let branch = PiPVideoBranch(
+      output: output, captions: captions,
+      composer: { budget in
+        await calls.finished()
+        return try await YUVCaptionCompositor.make(outputBudget: budget)
+      })
+    await branch.setPrepared(true)
+    let scope = PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8)
+    for serial in 1...6 {
+      await branch.offerSeed(
+        try media(
+          UInt64(serial), time: Double(serial), catalog: catalog,
+          timeline: timeline), scope: scope)
+    }
+    inputAssertEqual(await calls.count, 0)
+    XCTAssertEqual(backend.pipVideoPTS.count, 1)
+    let usage = await branch.usage
+    XCTAssertEqual(usage.running, 0)
+    XCTAssertEqual(usage.pending, 0)
+    XCTAssertGreaterThan(usage.yuvBytes, 0)
+    await branch.offerSeed(
+      try media(
+        7, time: 7, catalog: catalog, timeline: timeline,
+        width: 1280, height: 720), scope: scope)
+    XCTAssertEqual(backend.pipVideoPTS.count, 2, "A changed format replaces the bounded seed")
+    inputAssertEqual(await calls.count, 0)
+    await branch.setPrepared(false)
+    inputAssertEqual(await branch.usage.yuvBytes, 0)
+  }
+}
+
+extension PiPOutputTests {
+  @OutputActor func testActivePiPSuspendsNormalAndReturnSeedsCurrentFrame() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.onVideoSample = { backend.displayedSample = $0 }
+    backend.onPiPVideoSample = { backend.pipDisplayedSample = $0 }
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend),
+      workerFactory: { FakeMediaWorker(kinds: [.video], sourceScopedIdentities: true) })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let track = try XCTUnwrap(catalog.tracks.first?.id)
+    let generation = await session.generation
+    func frame(_ serial: UInt64, at time: Int64) throws -> OwnedMedia {
+      let sample = try ImageSamples.video()
+      var timing = CMSampleTimingInfo(
+        duration: .init(value: 1, timescale: 30),
+        presentationTimeStamp: .init(value: time, timescale: 1), decodeTimeStamp: .invalid)
+      var retimed: CMSampleBuffer?
+      XCTAssertEqual(
+        CMSampleBufferCreateCopyWithNewTiming(
+          allocator: nil, sampleBuffer: sample,
+          sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &retimed), noErr)
+      return OwnedMedia(
+        sample: try XCTUnwrap(retimed), kind: .video, trackID: track,
+        nativeEpoch: 0, formatID: 1, bytes: 12288, workerGeneration: generation,
+        sampleID: .init(serial: serial, decodedFrameSerial: serial, outputIndex: 0))
+    }
+    _ = await session.receive(.media(try frame(1, at: 0), generation: generation))
+    try await session.play()
+    try await wait { backend.videoPTS.count == 1 }
+    await session.setPictureInPictureEnabled(true)
+    try await wait { !backend.pipVideoPTS.isEmpty }
+    await session.setPictureInPictureActive(true)
+    let suspended = await session.outputActivity()
+    XCTAssertEqual(suspended.activity, .suspended)
+    let normalCount = backend.videoPTS.count
+    let flushes = backend.audioFlushCount
+    backend.currentTime = .init(value: 1, timescale: 1)
+    _ = await session.receive(.media(try frame(2, at: 1), generation: generation))
+    try await wait {
+      _ = await session.pump()
+      return backend.pipVideoPTS.last == CMTime(value: 1, timescale: 1)
+    }
+    XCTAssertEqual(backend.videoPTS.count, normalCount)
+    XCTAssertEqual(backend.audioFlushCount, flushes)
+    let active = await session.presentationInformation()
+    XCTAssertEqual(active.identity?.sampleID?.serial, 2)
+    inputAssertEqual(await session.captionInformation().activity, .suspended)
+    await session.setPictureInPictureActive(false)
+    XCTAssertEqual(backend.videoPTS.count, normalCount + 1)
+    XCTAssertEqual(backend.videoPTS.last, CMTime(value: 1, timescale: 1))
+    let returned = await session.presentationInformation()
+    XCTAssertEqual(returned.identity?.sampleID?.serial, 2)
+    inputAssertEqual(await session.outputActivity().activity, .active)
+    await session.stop()
+  }
+}
+
+extension PiPOutputTests {
+  @OutputActor func testPausedBackgroundPiPClosePreservesOneRawStillForForeground() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.onVideoSample = { backend.displayedSample = $0 }
+    backend.onPiPVideoSample = { backend.pipDisplayedSample = $0 }
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend),
+      workerFactory: { FakeMediaWorker(kinds: [.video], sourceScopedIdentities: true) })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let generation = await session.generation
+    let sample = try ImageSamples.video()
+    let media = OwnedMedia(
+      sample: sample, kind: .video,
+      trackID: try XCTUnwrap(catalog.tracks.first?.id), nativeEpoch: 0,
+      formatID: 1, bytes: 12288, workerGeneration: generation,
+      sampleID: .init(serial: 1, decodedFrameSerial: 1, outputIndex: 0))
+    _ = await session.receive(.media(media, generation: generation))
+    try await session.play()
+    try await wait { backend.videoPTS.count == 1 }
+    await session.setPictureInPicturePrepared(true)
+    await session.setPictureInPictureEnabled(true)
+    try await wait { !backend.pipVideoPTS.isEmpty }
+    await session.setPictureInPictureActive(true)
+    await session.pause()
+    await session.setInlinePresentationVisible(false)
+    await session.setPictureInPictureActive(false)
+    await session.setPictureInPictureEnabled(false)
+    await session.setPictureInPicturePrepared(true)
+    let normalCount = backend.videoPTS.count
+    let epoch = await session.epoch
+    let flushCount = backend.physicalFlushCount
+    let audioFlushCount = backend.audioFlushCount
+    let clock = backend.currentTime
+    let eventCount = await session.outputEventCount
+    backend.interruptNormalVideo()
+    try await wait { await session.outputEventCount > eventCount }
+    inputAssertEqual(await session.state, .paused)
+    inputAssertEqual(await session.epoch, epoch)
+    inputAssertEqual(await session.generation, generation)
+    XCTAssertEqual(backend.physicalFlushCount, flushCount)
+    XCTAssertEqual(backend.audioFlushCount, audioFlushCount)
+    XCTAssertEqual(backend.currentTime, clock)
+    XCTAssertEqual(backend.rate, 0)
+    inputAssertEqual(await session.outputActivity().activity, .inactive)
+    var futureTiming = CMSampleTimingInfo(
+      duration: .init(value: 1, timescale: 30),
+      presentationTimeStamp: .init(value: 10, timescale: 1), decodeTimeStamp: .invalid)
+    var futureSample: CMSampleBuffer?
+    XCTAssertEqual(
+      CMSampleBufferCreateCopyWithNewTiming(
+        allocator: nil, sampleBuffer: sample,
+        sampleTimingEntryCount: 1, sampleTimingArray: &futureTiming, sampleBufferOut: &futureSample),
+      noErr)
+    let future = OwnedMedia(
+      sample: try XCTUnwrap(futureSample), kind: .video, trackID: media.trackID,
+      nativeEpoch: media.nativeEpoch, formatID: media.formatID, bytes: media.bytes,
+      workerGeneration: generation,
+      sampleID: .init(serial: 2, decodedFrameSerial: 2, outputIndex: 0))
+    _ = await session.receive(.media(future, generation: generation))
+    try await wait { await session.pictureInPictureUsage().running == 0 }
+    let prepared = await session.pictureInPictureUsage()
+    XCTAssertEqual(prepared.running, 0)
+    XCTAssertEqual(prepared.pending, 0)
+    XCTAssertEqual(prepared.retained, 1, "Only the current raw still survives background close")
+    XCTAssertGreaterThan(
+      prepared.yuvBytes, 0, "The raw still remains charged to the PiP YUV budget")
+    await session.setInlinePresentationVisible(true)
+    XCTAssertEqual(backend.physicalFlushCount, flushCount + 1)
+    XCTAssertEqual(backend.audioFlushCount, audioFlushCount)
+    XCTAssertEqual(backend.currentTime, clock)
+    inputAssertEqual(await session.epoch, epoch)
+    inputAssertEqual(await session.generation, generation)
+    XCTAssertEqual(backend.videoPTS.count, normalCount + 1)
+    XCTAssertEqual(backend.videoPTS.last, CMSampleBufferGetPresentationTimeStamp(sample))
+    let returned = await session.presentationInformation()
+    XCTAssertEqual(returned.identity?.sampleID?.serial, 1)
+    inputAssertEqual(await session.state, .paused)
+    await session.stop()
+  }
+}
+
+extension PiPOutputTests {
+  @OutputActor func testPreparedSameFormatSelectionChangeReplacesFlushedSeed() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let branch = PiPVideoBranch(output: output, captions: CaptionCoordinator(apply: { _ in }))
+    await branch.setPrepared(true)
+    let scope = PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8)
+    await branch.offerSeed(
+      try media(1, time: 3, catalog: catalog, timeline: timeline), scope: scope)
+    XCTAssertEqual(backend.pipVideoPTS.count, 1)
+    inputAssertTrue(await output.flushVideo(keepingClock: true, revision: 1))
+    let selected = try media(2, time: 3, catalog: catalog, timeline: timeline, selection: 1)
+    await branch.offerSeed(selected, scope: scope)
+    XCTAssertEqual(backend.pipVideoPTS.count, 2)
+    inputAssertTrue(await output.flushVideo(keepingClock: true, revision: 2))
+    let otherTrack = OwnedMedia(
+      sample: selected.sample, kind: .video,
+      trackID: .init(sourceID: catalog.sourceID, value: 89), nativeEpoch: selected.nativeEpoch,
+      formatID: selected.formatID, bytes: selected.bytes, videoRevision: 2, workerGeneration: 4,
+      sampleID: .init(serial: 3, decodedFrameSerial: 3, outputIndex: 0))
+    await branch.offerSeed(otherTrack, scope: scope)
+    XCTAssertEqual(backend.pipVideoPTS.count, 3)
+    inputAssertEqual(await branch.usage.running, 0)
+    await branch.setPrepared(false)
+  }
+}
+
+extension PiPOutputTests {
+  @OutputActor func testPreparedCurrentSeedSurvivesFirstCompositionCancellation() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let gate = CaptionRasterGate()
+    let branch = PiPVideoBranch(
+      output: output, captions: CaptionCoordinator(apply: { _ in }),
+      composer: { budget in
+        await gate.enter()
+        return try await YUVCaptionCompositor.make(outputBudget: budget)
+      })
+    let scope = PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8)
+    let current = try media(1, time: 3, catalog: catalog, timeline: timeline)
+    await branch.setPrepared(true)
+    await branch.offerSeed(current, scope: scope)
+    await branch.setEnabled(true)
+    await branch.offer(
+      current, scope: scope, captionScope: .init(generation: 4, revision: 0),
+      timeline: timeline, catalog: catalog)
+    try await wait { await gate.count == 1 }
+    await branch.setEnabled(false)
+    let before = await branch.inlineSeed(
+      at: .init(value: 3, timescale: 1), scope: scope, stationary: true)
+    XCTAssertEqual(before?.identity.sampleID?.serial, 1)
+    await branch.offerSeed(
+      try media(2, time: 10, catalog: catalog, timeline: timeline),
+      scope: scope, stationary: true)
+    let after = await branch.inlineSeed(
+      at: .init(value: 3, timescale: 1), scope: scope, stationary: true)
+    XCTAssertEqual(after?.identity.sampleID?.serial, 1)
+    await gate.release()
+    try await wait { await branch.usage.running == 0 }
+    await branch.setPrepared(false)
+  }
+}
+
+extension PiPOutputTests {
+  func testInlineRestoreRequiresAcceptedCurrentIntervalAndSelection() throws {
+    let scope = PresentationScope(sourceID: .init(value: 1), generation: 2, epoch: 3)
+    let track = PlaybackTrackID(sourceID: scope.sourceID, value: 7)
+    var history = OutputHistory(maxFrames: 4, maxBytes: 65536)
+    let sample = try ImageSamples.video()
+    var timing = CMSampleTimingInfo(
+      duration: .init(value: 1, timescale: 1),
+      presentationTimeStamp: .init(value: 10, timescale: 1), decodeTimeStamp: .invalid)
+    var retimed: CMSampleBuffer?
+    XCTAssertEqual(
+      CMSampleBufferCreateCopyWithNewTiming(
+        allocator: nil, sampleBuffer: sample,
+        sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &retimed), noErr)
+    history.append(
+      OwnedMedia(
+        sample: try XCTUnwrap(retimed), kind: .video, trackID: track,
+        nativeEpoch: 4, formatID: 1, bytes: 12288, videoRevision: 5, workerGeneration: 2))
+    func current(
+      _ seconds: Int64, stationary: Bool = false, selected: PlaybackTrackID? = nil,
+      native: UInt64 = 4, revision: UInt64 = 5, generation: UInt64 = 2
+    ) -> OwnedMedia? {
+      history.currentVideo(
+        at: .init(value: seconds, timescale: 1),
+        scope: .init(sourceID: scope.sourceID, generation: generation, epoch: scope.epoch),
+        nativeEpoch: native, trackID: selected ?? track, videoRevision: revision,
+        stationary: stationary)
+    }
+    XCTAssertNil(current(9))
+    XCTAssertNil(current(9, stationary: true))
+    XCTAssertNotNil(current(10))
+    XCTAssertNil(current(11))
+    XCTAssertNotNil(current(11, stationary: true))
+    XCTAssertNil(current(10, selected: .init(sourceID: scope.sourceID, value: 8)))
+    XCTAssertNil(current(10, native: 6))
+    XCTAssertNil(current(10, revision: 6))
+    XCTAssertNil(current(10, generation: 3))
+  }
+
+  @OutputActor func testRestoreWithoutCurrentFrameFailsAndKeepsPiPRoute() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend),
+      workerFactory: { FakeMediaWorker(kinds: [.video], sourceScopedIdentities: true) })
+    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let incarnation = await session.pictureInPicturePlaybackSnapshot().sourceIncarnation
+    let binding = UUID()
+    let renderer = await MainActor.run {
+      VideoRendererHandle(AVSampleBufferDisplayLayer().sampleBufferRenderer)
+    }
+    try await session.connectPictureInPicture(
+      renderer, binding: binding, sourceIncarnation: incarnation)
+    await session.setPictureInPictureActive(true)
+    inputAssertFalse(
+      await session.restoreInlinePresentation(binding: binding, sourceIncarnation: incarnation))
+    inputAssertEqual(await session.outputActivity().activity, .suspended)
+    await session.disconnectPictureInPicture(binding: binding)
+    await session.stop()
+  }
 }

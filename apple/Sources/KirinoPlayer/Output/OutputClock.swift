@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
 import CoreVideo
+import Foundation
 import IOSurface
 
 @globalActor actor OutputActor {
@@ -15,7 +16,28 @@ import IOSurface
   func setRate(_ rate: Double, at: CMTime)
   @discardableResult func flush(at: CMTime, epoch: UInt64) async -> Bool
 }
+enum VideoRendererState: Equatable, Sendable {
+  case available, requiresFlush
+  case failed(code: Int, platformError: PlaybackPlatformError?)
+}
+struct PictureInPictureRendererScope: Equatable, Sendable {
+  let binding: UUID
+  let attachment: UUID
+  let revision: UInt64
+  let epoch: UInt64
+  let selection: UInt64
+  let videoFlush: UInt64
+  let activity: UInt64
+}
+struct PictureInPictureSeedResetStamp: Equatable, Sendable {
+  let revision: UInt64
+  let videoFlush: UInt64
+  let pipFlush: UInt64
+  let attachment: UUID?
+}
 @OutputActor protocol OutputBackend: AnyObject {
+  var normalVideoState: VideoRendererState { get }
+  var pictureInPictureVideoState: VideoRendererState? { get }
   var currentTime: CMTime { get }
   var onEvent: (@OutputActor (OutputEvent) -> Void)? { get set }
   func setRate(_ rate: Double, at: CMTime)
@@ -41,4 +63,9 @@ struct OutputPresentation: @unchecked Sendable {
     pixelBuffer.flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }
       .map { IOSurfaceGetID($0) }
   }
+}
+
+extension OutputBackend {
+  var normalVideoState: VideoRendererState { .available }
+  var pictureInPictureVideoState: VideoRendererState? { nil }
 }

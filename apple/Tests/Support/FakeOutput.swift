@@ -27,7 +27,20 @@ import IOSurface
   var pipDisplayedSample: CMSampleBuffer?
   var onPiPVideoSample: (@OutputActor (CMSampleBuffer) -> Void)?
   var pipVideoResult = EnqueueResult.accepted
+  var pipRequiresFlush = false
+  private(set) var pipPhysicalFlushCount = 0
+  var pipAutoComplete = true
+  var pipFlushSucceeds = true
+  private(set) var pipIsFlushing = false
+  private var pipCompletion: CheckedContinuation<Bool, Never>?
+  var onGlobalFlush: (@OutputActor () -> Void)?
+  func completePiPFlush(_ success: Bool = true) {
+    let pending = pipCompletion
+    pipCompletion = nil
+    pending?.resume(returning: success)
+  }
   private(set) var pipVideoPTS: [CMTime] = []
+  private(set) var pipVideoEnqueueAttempts = 0
   var displayedSample: CMSampleBuffer?
   var pendingVideoCount = 0
   var holdReplacement = false
@@ -62,8 +75,18 @@ import IOSurface
   }
   func flushVideo(output: CaptionOutputID, preservingDisplayedImage: Bool = false) async -> Bool {
     if output == .pictureInPicture {
+      pipPhysicalFlushCount += 1
       pipDisplayedSample = nil
-      return true
+      pipIsFlushing = true
+      let result: Bool
+      if pipAutoComplete {
+        result = pipFlushSucceeds
+      } else {
+        result = await withCheckedContinuation { pipCompletion = $0 }
+      }
+      pipIsFlushing = false
+      if result { pipRequiresFlush = false }
+      return result
     }
     physicalFlushCount += 1
     pendingVideoCount = 0
@@ -79,6 +102,7 @@ import IOSurface
       result = await withCheckedContinuation { completion = $0 }
     }
     isFlushing = false
+    if result { normalRequiresFlush = false }
     return result
   }
   func attachPictureInPicture(_ handle: VideoRendererHandle?) async -> Bool { true }
@@ -93,7 +117,31 @@ import IOSurface
   private(set) var audioPTS: [CMTime] = []
   private(set) var mediaKinds: [PlaybackTrack.Kind] = []
   var audioResult = EnqueueResult.accepted
+  var pictureInPictureVideoState: VideoRendererState? {
+    if pipRequiresFlush { return .requiresFlush }
+    return pipVideoResult == .failed
+      ? .failed(
+        code: -11847,
+        platformError: .nsError(domain: "AVFoundationErrorDomain", code: -11847)) : .available
+  }
+  func interruptPiPVideo() {
+    pipRequiresFlush = true
+    onEvent?(.pictureInPictureVideoRequiresFlush)
+  }
+  var normalRequiresFlush = false
+  var normalVideoState: VideoRendererState {
+    if normalRequiresFlush { return .requiresFlush }
+    return videoResult == .failed
+      ? .failed(
+        code: -11847,
+        platformError: .nsError(domain: "AVFoundationErrorDomain", code: -11847)) : .available
+  }
+  func interruptNormalVideo() {
+    normalRequiresFlush = true
+    onEvent?(.normalVideoRequiresFlush)
+  }
   var videoResult = EnqueueResult.accepted
+  private(set) var normalVideoEnqueueAttempts = 0
   func setRate(_ rate: Double, at time: CMTime) {
     self.rate = rate
     if time.isNumeric { currentTime = time }
@@ -101,12 +149,19 @@ import IOSurface
   }
   func enqueueVideo(_ sample: CMSampleBuffer, output: CaptionOutputID) -> EnqueueResult {
     if output == .pictureInPicture {
+      pipVideoEnqueueAttempts += 1
+      if pipRequiresFlush { return .failed }
       if pipVideoResult == .accepted {
         pipVideoPTS.append(CMSampleBufferGetPresentationTimeStamp(sample))
         onPiPVideoSample?(sample)
       }
       return pipVideoResult
     }
+    if normalRequiresFlush {
+      onEvent?(.normalVideoRequiresFlush)
+      return .backpressure
+    }
+    normalVideoEnqueueAttempts += 1
     if videoResult == .accepted {
       onVideoSample?(sample)
       pendingVideoCount += 1
@@ -133,8 +188,9 @@ import IOSurface
     self.muted = muted
   }
   func flush(at time: CMTime, preservingDisplayedImage: Bool = false) async -> Bool {
+    onGlobalFlush?()
     physicalFlushCount += 1
-    pipDisplayedSample = nil
+    if !preservingDisplayedImage { pipDisplayedSample = nil }
     pendingVideoCount = 0
     if !preservingDisplayedImage { displayedSample = nil }
     isFlushing = true
@@ -144,11 +200,19 @@ import IOSurface
     if autoComplete {
       isFlushing = false
       currentTime = time
+      if flushSucceeds {
+        normalRequiresFlush = false
+        pipRequiresFlush = false
+      }
       return flushSucceeds
     }
     let success = await withCheckedContinuation { completion = $0 }
     isFlushing = false
-    if success { currentTime = time }
+    if success {
+      currentTime = time
+      normalRequiresFlush = false
+      pipRequiresFlush = false
+    }
     return success
   }
   func completeFlush(_ success: Bool = true) {

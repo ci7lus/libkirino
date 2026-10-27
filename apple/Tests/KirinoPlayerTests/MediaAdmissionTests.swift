@@ -25,23 +25,23 @@ final class MediaAdmissionTests: XCTestCase {
     ledger.updatePosition(PlaybackTime(value: 1000, timescale: 1000, epoch: 99))
     XCTAssertNil(reserveVideo(ledger, sequence: 1, pts: 1033))
     let due = try XCTUnwrap(reserveVideo(ledger, sequence: 1, pts: 1032))
-    XCTAssertTrue(due.normal)
+    XCTAssertTrue(due.staged)
   }
   func testNormalOnlyRetainsPrefetchAndBlockedPiPAllowsDueNormalAndPCM() throws {
     let ledger = MediaAdmission(limits: PlaybackLimits(maxMediaBytes: 16, maxPendingBytes: 64))
     ledger.accept(generation: 1, epoch: 1, audio: 0, video: 0)
     ledger.updatePosition(PlaybackTime(value: 1000, timescale: 1000, epoch: 99))
     let prefetched = try XCTUnwrap(reserveVideo(ledger, sequence: 1, pts: 1500))
-    XCTAssertTrue(prefetched.normal)
+    XCTAssertTrue(prefetched.staged)
     prefetched.release()
     ledger.configurePiP(enabled: true, ready: false)
     XCTAssertNil(reserveVideo(ledger, sequence: 2, pts: 1500))
     let due = try XCTUnwrap(reserveVideo(ledger, sequence: 2, pts: 1016))
-    XCTAssertTrue(due.normal)
+    XCTAssertTrue(due.staged)
     let audio = try XCTUnwrap(
       ledger.reserve(
         key(.audio, 3), bytes: 16, presentationTime: .invalid, duration: .invalid))
-    XCTAssertTrue(audio.normal)
+    XCTAssertTrue(audio.staged)
   }
   func testPiPDoesNotConsumeFutureVideoWhileNormalStagingIsFull() throws {
     let ledger = MediaAdmission(limits: PlaybackLimits(maxMediaBytes: 16, maxPendingBytes: 32))
@@ -55,7 +55,7 @@ final class MediaAdmissionTests: XCTestCase {
     XCTAssertNil(reserveVideo(ledger, sequence: 2, pts: 1500))
     ledger.updatePosition(PlaybackTime(value: 1500, timescale: 1000, epoch: 99))
     let recovered = try XCTUnwrap(reserveVideo(ledger, sequence: 2, pts: 1500))
-    XCTAssertTrue(recovered.normal)
+    XCTAssertTrue(recovered.staged)
   }
   func testBlockedNormalStillAllowsClockPacedPiPAndIndependentPCM() throws {
     let ledger = MediaAdmission(limits: PlaybackLimits(maxMediaBytes: 16, maxPendingBytes: 32))
@@ -65,7 +65,7 @@ final class MediaAdmissionTests: XCTestCase {
     let normal = try XCTUnwrap(reserveVideo(ledger, sequence: 1, pts: 1000))
     normal.releasePiP()
     let due = try XCTUnwrap(reserveVideo(ledger, sequence: 2, pts: 1016))
-    XCTAssertFalse(due.normal)
+    XCTAssertFalse(due.staged)
     due.releasePiP()
     XCTAssertNil(reserveVideo(ledger, sequence: 3, pts: 1050))
     let audio = try XCTUnwrap(
@@ -73,7 +73,7 @@ final class MediaAdmissionTests: XCTestCase {
         key(.audio, 4), bytes: 16, presentationTime: .invalid, duration: .invalid))
     ledger.updatePosition(PlaybackTime(value: 1034, timescale: 1000, epoch: 1))
     let next = try XCTUnwrap(reserveVideo(ledger, sequence: 3, pts: 1050))
-    XCTAssertFalse(next.normal)
+    XCTAssertFalse(next.staged)
     next.releasePiP()
     audio.release()
     normal.release()
@@ -85,7 +85,7 @@ final class MediaAdmissionTests: XCTestCase {
     let normal = try XCTUnwrap(reserveVideo(ledger, sequence: 1, pts: 1000))
     normal.releasePiP()
     let seed = try XCTUnwrap(reserveVideo(ledger, sequence: 2, pts: 1016))
-    XCTAssertFalse(seed.normal)
+    XCTAssertFalse(seed.staged)
     seed.releasePiP()
     ledger.updatePosition(PlaybackTime(value: 1000, timescale: 1000, epoch: 1))
     XCTAssertNil(reserveVideo(ledger, sequence: 3, pts: 1048))
@@ -105,7 +105,7 @@ final class MediaAdmissionTests: XCTestCase {
     XCTAssertNil(reserveVideo(ledger, sequence: 1, pts: 1500))
     ledger.setRefilling(true)
     let refill = try XCTUnwrap(reserveVideo(ledger, sequence: 1, pts: 1500))
-    XCTAssertTrue(refill.normal)
+    XCTAssertTrue(refill.staged)
     XCTAssertEqual(ledger.position, position)
     XCTAssertNil(reserveVideo(ledger, sequence: 2, pts: 1600))
     ledger.setRefilling(false)
@@ -113,7 +113,7 @@ final class MediaAdmissionTests: XCTestCase {
     XCTAssertNil(reserveVideo(ledger, sequence: 2, pts: 1600))
     XCTAssertEqual(ledger.position, position)
     let due = try XCTUnwrap(reserveVideo(ledger, sequence: 2, pts: 1032))
-    XCTAssertTrue(due.normal)
+    XCTAssertTrue(due.staged)
   }
   func testClockPositionSurvivesRevisionButNotNativeEpochOrGenerationChange() {
     let ledger = MediaAdmission(limits: PlaybackLimits())

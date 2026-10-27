@@ -13,7 +13,11 @@ import IOSurface
 // removal on the thread performing final release.
 private final class NotificationTokens: @unchecked Sendable {
   var values: [NSObjectProtocol] = []
-  deinit { for token in values { NotificationCenter.default.removeObserver(token) } }
+  func removeAll() {
+    for token in values { NotificationCenter.default.removeObserver(token) }
+    values.removeAll()
+  }
+  deinit { removeAll() }
 }
 
 @OutputActor private final class FlushCompletion {
@@ -110,6 +114,8 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
   private let notifications = NotificationTokens()
   private var audioObservation: NSKeyValueObservation?
   private var videoObservation: NSKeyValueObservation?
+  private var pipObservation: NSKeyValueObservation?
+  private let pipNotifications = NotificationTokens()
   private var running = false
   private var requestedMute = false
   @OutputActor private final class AudioFormatTransition {
@@ -168,20 +174,44 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
             platformError: platform))
       }
     }
-    videoObservation = video.observe(\.status, options: [.new]) { [weak self] renderer, _ in
-      guard renderer.status == .failed else { return }
-      let error = renderer.error.map { $0 as NSError }
-      let platform = error.map { PlaybackPlatformError.nsError(domain: $0.domain, code: $0.code) }
-      let code = error?.code ?? -1
-      Task { @OutputActor in
-        self?.onEvent?(
-          .failed(
-            code: code, origin: .outputVideo,
-            platformError: platform))
-      }
+    notifications.values.append(
+      center.addObserver(
+        forName: AVSampleBufferVideoRenderer.requiresFlushToResumeDecodingDidChangeNotification,
+        object: video, queue: nil
+      ) { [weak self] _ in
+        Task { @OutputActor in self?.reportNormalVideoState() }
+      })
+    videoObservation = video.observe(\.status, options: [.new]) { [weak self] _, _ in
+      Task { @OutputActor in self?.reportNormalVideoState() }
     }
   }
+  var normalVideoState: VideoRendererState { state(of: video) }
+  var pictureInPictureVideoState: VideoRendererState? { pip.map { state(of: $0) } }
+  private func state(of renderer: AVSampleBufferVideoRenderer) -> VideoRendererState {
+    if renderer.requiresFlushToResumeDecoding { return .requiresFlush }
+    guard renderer.status == .failed else { return .available }
+    let error = renderer.error.map { $0 as NSError }
+    return .failed(
+      code: error?.code ?? -1,
+      platformError: error.map { .nsError(domain: $0.domain, code: $0.code) })
+  }
+  private func reportPiPVideoState(rendererID: ObjectIdentifier) {
+    guard let pip, ObjectIdentifier(pip) == rendererID else { return }
+    if state(of: pip) == .requiresFlush { onEvent?(.pictureInPictureVideoRequiresFlush) }
+  }
+
+  private func reportNormalVideoState() {
+    switch normalVideoState {
+    case .available: break
+    case .requiresFlush: onEvent?(.normalVideoRequiresFlush)
+    case .failed(let code, let platform):
+      onEvent?(.failed(code: code, origin: .outputVideo, platformError: platform))
+    }
+  }
+
   func attachPictureInPicture(_ handle: VideoRendererHandle?) async -> Bool {
+    pipObservation = nil
+    pipNotifications.removeAll()
     if let old = pip {
       guard await flushVideo(output: .pictureInPicture) else { return false }
       let removal = FlushCompletion()
@@ -192,8 +222,20 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
       pip = nil
     }
     if let handle {
-      pip = handle.renderer
-      synchronizer.addRenderer(handle.renderer)
+      let renderer = handle.renderer
+      pip = renderer
+      synchronizer.addRenderer(renderer)
+      let rendererID = ObjectIdentifier(renderer)
+      pipObservation = renderer.observe(\.status, options: [.new]) { [weak self] _, _ in
+        Task { @OutputActor in self?.reportPiPVideoState(rendererID: rendererID) }
+      }
+      let token = NotificationCenter.default.addObserver(
+        forName: AVSampleBufferVideoRenderer.requiresFlushToResumeDecodingDidChangeNotification,
+        object: renderer, queue: nil
+      ) { [weak self] _ in
+        Task { @OutputActor in self?.reportPiPVideoState(rendererID: rendererID) }
+      }
+      pipNotifications.values.append(token)
     }
     return true
   }
@@ -211,11 +253,30 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
   }
   func enqueueVideo(_ sample: CMSampleBuffer, output: CaptionOutputID) -> EnqueueResult {
     guard let video = output == .normal ? video : pip else { return .stale }
+    switch state(of: video) {
+    case .available: break
+    case .requiresFlush:
+      if output == .normal {
+        reportNormalVideoState()
+      } else {
+        reportPiPVideoState(rendererID: ObjectIdentifier(video))
+      }
+      return .backpressure
+    case .failed: return .failed
+    }
     guard valid(sample, mediaType: kCMMediaType_Video), video.status != .failed else {
       return .failed
     }
     guard video.isReadyForMoreMediaData else { return .backpressure }
     video.enqueue(sample)
+    if state(of: video) == .requiresFlush {
+      if output == .normal {
+        reportNormalVideoState()
+      } else {
+        reportPiPVideoState(rendererID: ObjectIdentifier(video))
+      }
+      return .backpressure
+    }
     return video.status == .failed ? .failed : .accepted
   }
   func enqueueAudio(_ sample: CMSampleBuffer) -> EnqueueResult {

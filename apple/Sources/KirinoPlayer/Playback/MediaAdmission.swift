@@ -2,6 +2,18 @@
 import CoreMedia
 import Foundation
 
+func videoIsWithinActiveLead(
+  pts: CMTime, duration: CMTime, clock: CMTime,
+  frames: Int
+) -> Bool {
+  guard clock.isNumeric else { return true }
+  guard pts.isNumeric else { return false }
+  let lead =
+    duration.isNumeric && CMTimeCompare(duration, .zero) > 0
+    ? CMTimeMultiply(duration, multiplier: Int32(frames)) : .zero
+  return CMTimeCompare(pts, CMTimeAdd(clock, lead)) <= 0
+}
+
 struct MediaDeliveryKey: Hashable, Sendable {
   let generation, epoch, revision, sequence: UInt64
   let kind: PlaybackTrack.Kind
@@ -12,10 +24,10 @@ final class MediaReservation: @unchecked Sendable {
   private let lock = NSLock()
   private var active = true
   private var pipActive: Bool
-  let normal: Bool
+  let staged: Bool
   let key: MediaDeliveryKey
-  fileprivate init(_ ledger: MediaAdmission, key: MediaDeliveryKey, normal: Bool, pip: Bool) {
-    self.normal = normal
+  fileprivate init(_ ledger: MediaAdmission, key: MediaDeliveryKey, staged: Bool, pip: Bool) {
+    self.staged = staged
     pipActive = pip
     self.ledger = ledger
     self.key = key
@@ -26,7 +38,7 @@ final class MediaReservation: @unchecked Sendable {
       active = false
       return wasActive
     }
-    if release && normal { ledger.release(key) }
+    if release && staged { ledger.release(key) }
   }
   func releasePiP() {
     let release = lock.withLock {
@@ -50,6 +62,13 @@ final class MediaAdmission: @unchecked Sendable {
   private var audioRevision: UInt64 = 0, videoRevision: UInt64 = 0
   private var reservations: [MediaDeliveryKey: Int] = [:]
   private var closed = false
+  private var normalActive = true
+  func setNormalActive(_ value: Bool) {
+    condition.withLock {
+      normalActive = value
+      condition.broadcast()
+    }
+  }
   private var pipEnabled = false
   private var pipReady = true
   private var refilling = false
@@ -119,11 +138,11 @@ final class MediaAdmission: @unchecked Sendable {
         reservations[key] == nil
       else { return nil }
       guard
-        key.kind != .video || !pipEnabled || refilling
+        key.kind != .video || normalActive && !pipEnabled || refilling
           || permitsVideoReceive(presentationTime, duration: duration)
       else { return nil }
       let used = occupancy(key.kind)
-      let normal =
+      let staged =
         used.count < limits.pendingCount(key.kind)
         && bytes <= limits.pendingBytesPerKind - used.bytes
       let pip =
@@ -131,36 +150,33 @@ final class MediaAdmission: @unchecked Sendable {
         && pipReservations[key] == nil
         && pipReservations.count < limits.maxPiPInFlight + limits.maxPiPPending
         && bytes <= limits.maxPiPYUVBytes - pipReservations.values.reduce(0, +)
-      guard normal || pip else {
+      guard staged || pip else {
         return nil
       }
-      if normal { reservations[key] = bytes }
+      if staged { reservations[key] = bytes }
       if pip { pipReservations[key] = bytes }
       highBytes = max(highBytes, reservations.values.reduce(0, +))
       highAudioBytes = max(highAudioBytes, occupancy(.audio).bytes)
       highVideoBytes = max(highVideoBytes, occupancy(.video).bytes)
-      return MediaReservation(self, key: key, normal: normal, pip: pip)
+      return MediaReservation(self, key: key, staged: staged, pip: pip)
     }
   }
   private func permitsVideoReceive(_ pts: PlaybackTime, duration: PlaybackTime) -> Bool {
-    guard playbackPosition.valid else { return true }
-    guard pts.valid else { return false }
-    let lead =
-      duration.valid && CMTimeCompare(duration.cmTime, .zero) > 0
-      ? CMTimeMultiply(duration.cmTime, multiplier: Int32(limits.maxPiPInFlight)) : .zero
-    return CMTimeCompare(pts.cmTime, CMTimeAdd(playbackPosition.cmTime, lead)) <= 0
+    videoIsWithinActiveLead(
+      pts: pts.cmTime, duration: duration.cmTime,
+      clock: playbackPosition.cmTime, frames: limits.maxPiPInFlight)
   }
   func wants(_ kind: PlaybackTrack.Kind) -> Bool {
     condition.withLock {
       let used = occupancy(kind)
-      let normal =
+      let staged =
         used.count < limits.pendingCount(kind)
         && used.bytes < limits.pendingBytesPerKind
       let pip =
         kind == .video && pipEnabled && pipReady
         && pipReservations.count < limits.maxPiPInFlight + limits.maxPiPPending
         && pipReservations.values.reduce(0, +) < limits.maxPiPYUVBytes
-      return !closed && (normal || pip)
+      return !closed && (staged || pip)
     }
   }
   fileprivate func release(_ key: MediaDeliveryKey) {

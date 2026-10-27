@@ -7,6 +7,7 @@
   /// It may sit behind the opaque normal video surface, without changing caption order.
   @MainActor public final class PictureInPictureSourceView: UIView {
     private var displayLayer: AVSampleBufferDisplayLayer?
+    var geometryChanged: (@MainActor @Sendable () -> Void)?
 
     public override init(frame: CGRect) {
       super.init(frame: frame)
@@ -26,12 +27,20 @@
       guard displayLayer === display else { return }
       display.removeFromSuperlayer()
       displayLayer = nil
+      geometryChanged = nil
     }
-    func isReady(for display: AVSampleBufferDisplayLayer) -> Bool {
+    func isAttached(for display: AVSampleBufferDisplayLayer) -> Bool {
       displayLayer === display && display.superlayer === layer
-        && window?.windowScene?.activationState == .foregroundActive
+        && window?.windowScene != nil
         && bounds.width > 0 && bounds.height > 0
         && display.bounds.width > 0 && display.bounds.height > 0
+    }
+    func isReady(for display: AVSampleBufferDisplayLayer) -> Bool {
+      isAttached(for: display) && window?.windowScene?.activationState == .foregroundActive
+    }
+    public override func didMoveToWindow() {
+      super.didMoveToWindow()
+      geometryChanged?()
     }
     public override func layoutSubviews() {
       super.layoutSubviews()
@@ -39,6 +48,7 @@
       CATransaction.setDisableActions(true)
       displayLayer?.frame = bounds
       CATransaction.commit()
+      geometryChanged?()
     }
   }
 #endif

@@ -187,6 +187,7 @@ extension CaptionResolutionTests {
     let scope = CaptionScope(generation: 3, revision: 5)
     var history = OutputHistory(maxFrames: 4, maxBytes: 100000)
     weak var first: OwnedMedia?
+    var evidence = MediaEvidenceHistory(maxRecordsPerKind: 8)
     weak var second: OwnedMedia?
     do {
       let media = OwnedMedia(
@@ -195,6 +196,7 @@ extension CaptionResolutionTests {
         videoRevision: 2, workerGeneration: 3)
       first = media
       history.append(media)
+      evidence.append(media, epoch: 6)
     }
     do {
       let sample = try SyntheticSamples.video(at: CMTime(value: 2, timescale: 1))
@@ -210,16 +212,18 @@ extension CaptionResolutionTests {
         formatID: 2, bytes: 64 * 48 * 4, videoRevision: 2, workerGeneration: 3)
       second = media
       history.append(media)
+      evidence.append(media, epoch: 6)
     }
     func request(_ value: Int64) -> PlaybackSession.CaptionClockRequest {
       PlaybackSession.CaptionClockRequest(
         position: PlaybackTime(value: value, timescale: 2, epoch: 6), source: source,
-        scope: scope, nativeEpoch: 4, videoRevision: 2, history: history)
+        scope: scope, nativeEpoch: 4, videoRevision: 2, history: evidence)
     }
     let beforeFirst = request(1)
     let beforeChange = request(3)
     let afterChange = request(5)
     history.trim(at: CMTime(value: 3, timescale: 1))
+    evidence.trim(at: CMTime(value: 3, timescale: 1))
     XCTAssertTrue(history.samples.isEmpty)
     XCTAssertNil(first)
     XCTAssertNil(second)

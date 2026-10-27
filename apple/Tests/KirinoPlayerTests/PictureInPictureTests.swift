@@ -308,19 +308,19 @@ extension PictureInPictureTests {
       try await start.value
       XCTFail("Cancelled preparation started")
     } catch {}
-    XCTAssertEqual(lifecycle.state, .ready)
+    XCTAssertEqual(lifecycle.state, .idle)
   }
   func testPossibilityChangeStartsOnlyCurrentController() async throws {
     let factory = FakePictureInPictureFactory()
     factory.possible = false
     let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
     let start = Task { try await lifecycle.start() }
-    try await wait { factory.controllers.count == 1 && lifecycle.state == .preparing }
+    try await wait { factory.controllers.count == 1 && lifecycle.state == .ready }
     let controller = factory.controllers[0]
     XCTAssertEqual(controller.starts, 0)
     controller.possible = true
     controller.callbacks.event(controller, .possibleChanged)
-    XCTAssertEqual(lifecycle.state, .starting)
+    try await wait { lifecycle.state == .starting }
     controller.didStart()
     try await start.value
     controller.didStop()
@@ -399,11 +399,11 @@ extension PictureInPictureTests {
       controller.callbacks.event(controller, .playbackEnded)
       controller.callbacks.event(controller, .playbackEnded)
       try await wait { controller.stops == 1 }
-      XCTAssertEqual(lifecycle.state, .stopping)
+      XCTAssertEqual(lifecycle.state, .idle)
       XCTAssertNil(lifecycle.failure)
       controller.didStop()
       _ = try? await start.value
-      XCTAssertEqual(lifecycle.state, .ready)
+      XCTAssertEqual(lifecycle.state, .idle)
       XCTAssertNil(lifecycle.failure)
       let next = Task { try await lifecycle.start() }
       try await wait { factory.controllers.count == 2 && lifecycle.state == .starting }
@@ -428,7 +428,7 @@ extension PictureInPictureTests {
       XCTFail("Ended preparation must not start PiP")
     } catch { XCTAssertEqual(error as? PictureInPictureFailure, .cancelled) }
     await lifecycle.stop()
-    XCTAssertEqual(lifecycle.state, .ready)
+    XCTAssertEqual(lifecycle.state, .idle)
     XCTAssertNil(lifecycle.failure)
     XCTAssertEqual(factory.controllers[0].starts, 0)
     XCTAssertTrue(factory.controllers[0].retired)
@@ -443,11 +443,11 @@ extension PictureInPictureTests {
     let start = Task { try await lifecycle.start() }
     try await wait { factory.controllers.count == 1 }
     let controller = factory.controllers[0]
-    XCTAssertEqual(lifecycle.state, .preparing)
+    XCTAssertEqual(lifecycle.state, .ready)
     controller.callbacks.event(controller, .playbackEnded)
     await lifecycle.stop()
     _ = try? await start.value
-    XCTAssertEqual(lifecycle.state, .ready)
+    XCTAssertEqual(lifecycle.state, .idle)
     XCTAssertNil(lifecycle.failure)
     XCTAssertEqual(controller.starts, 0)
     XCTAssertEqual(controller.stops, 1)
@@ -487,7 +487,7 @@ extension PictureInPictureTests {
     }
     _ = try? await lifecycle.start()
     await lifecycle.stop()
-    XCTAssertEqual(lifecycle.state, .ready)
+    XCTAssertEqual(lifecycle.state, .idle)
     XCTAssertNil(lifecycle.failure)
   }
   func testPlaybackEndDuringNativeStartFailureRemainsNormalStop() async throws {
@@ -501,7 +501,361 @@ extension PictureInPictureTests {
     controller.fail()
     _ = try? await start.value
     await lifecycle.stop()
-    XCTAssertEqual(lifecycle.state, .ready)
+    XCTAssertEqual(lifecycle.state, .idle)
     XCTAssertNil(lifecycle.failure)
+  }
+}
+
+extension PictureInPictureTests {
+  func testPreparationDoesNotStartAndStopPreservesBinding() async throws {
+    let factory = FakePictureInPictureFactory()
+    factory.possible = false
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    XCTAssertEqual(lifecycle.state, .idle)
+    try await lifecycle.prepare()
+    XCTAssertEqual(lifecycle.state, .ready)
+    XCTAssertFalse(lifecycle.isPossible)
+    XCTAssertEqual(factory.controllers[0].starts, 0)
+    await lifecycle.stop()
+    XCTAssertEqual(lifecycle.state, .ready)
+    XCTAssertFalse(factory.controllers[0].invalidated)
+    await lifecycle.invalidate()
+    XCTAssertEqual(lifecycle.state, .idle)
+    XCTAssertTrue(factory.controllers[0].retired)
+  }
+  func testPreparedAutomaticStartAcceptsOSCallbacksAndStopDisarmsEpisode() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    lifecycle.automaticallyStartsFromInline = true
+    try await lifecycle.prepare()
+    let controller = factory.controllers[0]
+    controller.callbacks.event(controller, .willStart)
+    XCTAssertEqual(lifecycle.state, .starting)
+    controller.didStart()
+    XCTAssertEqual(lifecycle.state, .active)
+    XCTAssertEqual(controller.starts, 0, "OS start must not issue a manual request")
+    controller.didStop()
+    XCTAssertEqual(lifecycle.state, .ready)
+    lifecycle.automaticallyStartsFromInline = true
+    try await lifecycle.prepare()
+    XCTAssertFalse(controller.automaticStartEnabled)
+    controller.didStart()
+    XCTAssertEqual(lifecycle.state, .ready, "An unchanged policy must not rearm after stop")
+    lifecycle.automaticallyStartsFromInline = false
+    lifecycle.automaticallyStartsFromInline = true
+    controller.didStart()
+    XCTAssertEqual(lifecycle.state, .active)
+    await lifecycle.invalidate()
+    controller.didStart()
+    XCTAssertEqual(lifecycle.state, .idle)
+  }
+  func testPossibleUpdatesWithoutChangingPreparedState() async throws {
+    let factory = FakePictureInPictureFactory()
+    factory.possible = false
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    try await lifecycle.prepare()
+    var updates = lifecycle.updates().makeAsyncIterator()
+    let initial = await updates.next()
+    XCTAssertEqual(initial?.isPossible, false)
+    factory.controllers[0].possible = true
+    factory.controllers[0].callbacks.event(factory.controllers[0], .possibleChanged)
+    let changed = await updates.next()
+    XCTAssertEqual(changed?.state, .ready)
+    XCTAssertEqual(changed?.isPossible, true)
+    await lifecycle.invalidate()
+  }
+}
+
+extension PictureInPictureTests {
+  func testPrepareTimeoutReturnsBeforeNoncooperativeFactoryAndRetiresLateController() async throws {
+    let factory = FakePictureInPictureFactory()
+    let gate = PictureInPicturePreparationGate()
+    let lifecycle = PictureInPictureLifecycle(supported: true, timeout: .milliseconds(10)) {
+      callbacks in
+      await gate.wait()
+      return factory.make(callbacks)
+    }
+    let preparation = Task { try await lifecycle.prepare() }
+    try await wait { gate.entered }
+    try await Task.sleep(for: .milliseconds(30))
+    XCTAssertEqual(lifecycle.state, .failed)
+    // Opening the factory later must retire rather than publish ready.
+    gate.open()
+    do {
+      try await preparation.value
+      XCTFail("Timed out prepare succeeded")
+    } catch { XCTAssertEqual(error as? PictureInPictureFailure, .timeout) }
+    try await wait { factory.controllers.first?.retired == true }
+    XCTAssertEqual(lifecycle.state, .failed)
+  }
+}
+
+extension PictureInPictureTests {
+  func testRestoreResumesInlineBeforeNativeCompletionWithoutWaitingForStop() async {
+    var current = true
+    var order: [String] = []
+    var completions: [Bool] = []
+    let completion = PictureInPictureCompletion {
+      completions.append($0)
+      order.append("completion")
+    }
+    await PictureInPictureRestoreBarrier.complete(
+      completion,
+      isCurrent: { current },
+      restore: {
+        order.append("layout")
+        return true
+      },
+      resumeInline: {
+        order.append("inline")
+        return true
+      })
+    XCTAssertEqual(order, ["layout", "inline", "completion"])
+    XCTAssertEqual(completions, [true])
+    current = false
+    completion.finish(false)
+    XCTAssertEqual(completions, [true])
+  }
+  func testRestoreTimeoutOrSourceChangeNeverResumesInline() async throws {
+    for timeout in [false, true] {
+      let gate = PictureInPicturePreparationGate()
+      var current = true
+      var resumes = 0
+      var completions: [Bool] = []
+      let once = PictureInPictureCompletion(timeout: timeout ? .milliseconds(10) : .seconds(1)) {
+        completions.append($0)
+      }
+      let restore = Task {
+        await PictureInPictureRestoreBarrier.complete(
+          once, isCurrent: { current },
+          restore: {
+            await gate.wait()
+            return true
+          },
+          resumeInline: {
+            resumes += 1
+            return true
+          })
+      }
+      try await wait { gate.entered }
+      if timeout { try await Task.sleep(for: .milliseconds(30)) } else { current = false }
+      gate.open()
+      await restore.value
+      XCTAssertEqual(resumes, 0)
+      XCTAssertEqual(completions, [false])
+    }
+  }
+}
+
+extension PictureInPictureTests {
+  func testSourceInvalidationDisarmsPreparedControllerAndRejectsLateAutomaticStart() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    lifecycle.automaticallyStartsFromInline = true
+    try await lifecycle.prepare()
+    let controller = factory.controllers[0]
+    controller.callbacks.event(controller, .sourceInvalidated)
+    XCTAssertEqual(lifecycle.state, .idle)
+    XCTAssertFalse(lifecycle.isPossible)
+    controller.callbacks.event(controller, .willStart)
+    controller.didStart()
+    XCTAssertEqual(lifecycle.state, .idle)
+    XCTAssertEqual(controller.starts, 0)
+    XCTAssertTrue(controller.invalidated)
+    await lifecycle.invalidate()
+  }
+}
+
+extension PictureInPictureTests {
+  func testRestoredInlinePreservesAutomaticPermissionForSecondHome() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    lifecycle.automaticallyStartsFromInline = true
+    try await lifecycle.prepare()
+    let controller = factory.controllers[0]
+    controller.callbacks.event(controller, .willStart)
+    controller.didStart()
+    controller.didStop(.returnedInline)
+    XCTAssertEqual(lifecycle.state, .ready)
+    XCTAssertTrue(controller.automaticStartEnabled)
+    controller.didStop()
+    XCTAssertTrue(
+      controller.automaticStartEnabled,
+      "Duplicate terminal callback must not disarm restored inline")
+    lifecycle.automaticallyStartsFromInline = true
+    try await lifecycle.prepare()
+    controller.callbacks.event(controller, .willStart)
+    controller.didStart()
+    XCTAssertEqual(lifecycle.state, .active)
+    await lifecycle.invalidate()
+  }
+
+  func testDisabledOrExplicitStopCannotRearmAfterInlineRestore() async throws {
+    for explicitStop in [false, true] {
+      let factory = FakePictureInPictureFactory()
+      let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+      lifecycle.automaticallyStartsFromInline = true
+      try await lifecycle.prepare()
+      let controller = factory.controllers[0]
+      controller.callbacks.event(controller, .willStart)
+      controller.didStart()
+      if explicitStop {
+        let stop = Task { await lifecycle.stop() }
+        try await wait { lifecycle.state == .stopping }
+        controller.didStop(.returnedInline)
+        await stop.value
+      } else {
+        lifecycle.automaticallyStartsFromInline = false
+        controller.didStop(.returnedInline)
+      }
+      XCTAssertFalse(controller.automaticStartEnabled)
+      controller.callbacks.event(controller, .willStart)
+      controller.didStart()
+      XCTAssertEqual(lifecycle.state, .ready)
+      await lifecycle.invalidate()
+    }
+  }
+
+  func testAutomaticFailureStaysDisarmedOnForegroundPreparation() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    lifecycle.automaticallyStartsFromInline = true
+    try await lifecycle.prepare()
+    factory.controllers[0].fail()
+    lifecycle.automaticallyStartsFromInline = true
+    try await lifecycle.prepare()
+    let next = factory.controllers[1]
+    XCTAssertFalse(next.automaticStartEnabled)
+    next.callbacks.event(next, .willStart)
+    next.didStart()
+    XCTAssertEqual(lifecycle.state, .ready)
+    await lifecycle.invalidate()
+  }
+}
+
+extension PictureInPictureTests {
+  func testVisibleAppIconReturnWithoutNativeRestorationKeepsSecondHomeAutomatic() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    lifecycle.automaticallyStartsFromInline = true
+    lifecycle.inlinePresentationVisible = false
+    try await lifecycle.prepare()
+    let controller = factory.controllers[0]
+    XCTAssertFalse(controller.callbacks.isInlinePresentationVisible())
+    controller.callbacks.event(controller, .willStart)
+    controller.didStart()
+    var episode = PictureInPictureEpisode()
+    episode.begin()
+
+    lifecycle.inlinePresentationVisible = true
+    let outcome = try XCTUnwrap(
+      episode.finish(
+        returningToVisibleInline: controller.callbacks.isInlinePresentationVisible()))
+    controller.didStop(outcome)
+    XCTAssertEqual(lifecycle.state, .ready)
+    XCTAssertTrue(controller.automaticStartEnabled)
+    controller.callbacks.event(controller, .willStart)
+    controller.didStart()
+    XCTAssertEqual(lifecycle.state, .active)
+    await lifecycle.invalidate()
+  }
+
+  func testBackgroundCloseWithoutNativeRestorationStaysDisarmed() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    lifecycle.automaticallyStartsFromInline = true
+    try await lifecycle.prepare()
+    let controller = factory.controllers[0]
+    controller.callbacks.event(controller, .willStart)
+    controller.didStart()
+    var episode = PictureInPictureEpisode()
+    episode.begin()
+    lifecycle.inlinePresentationVisible = false
+    let outcome = try XCTUnwrap(
+      episode.finish(
+        returningToVisibleInline: controller.callbacks.isInlinePresentationVisible()))
+    controller.didStop(outcome)
+    XCTAssertFalse(controller.automaticStartEnabled)
+    lifecycle.automaticallyStartsFromInline = true
+    controller.callbacks.event(controller, .willStart)
+    controller.didStart()
+    XCTAssertEqual(lifecycle.state, .ready)
+    await lifecycle.invalidate()
+  }
+
+  func testVisibleInlineReturnCannotRearmDisabledOrExplicitlyStoppedEpisode() async throws {
+    for explicitStop in [false, true] {
+      let factory = FakePictureInPictureFactory()
+      let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+      lifecycle.automaticallyStartsFromInline = true
+      try await lifecycle.prepare()
+      let controller = factory.controllers[0]
+      controller.callbacks.event(controller, .willStart)
+      controller.didStart()
+      var episode = PictureInPictureEpisode()
+      episode.begin()
+      lifecycle.inlinePresentationVisible = true
+      if explicitStop {
+        let stop = Task { await lifecycle.stop() }
+        try await wait { lifecycle.state == .stopping }
+        controller.didStop(try XCTUnwrap(episode.finish(returningToVisibleInline: true)))
+        await stop.value
+      } else {
+        lifecycle.automaticallyStartsFromInline = false
+        controller.didStop(try XCTUnwrap(episode.finish(returningToVisibleInline: true)))
+      }
+      XCTAssertFalse(controller.automaticStartEnabled)
+      controller.callbacks.event(controller, .willStart)
+      controller.didStart()
+      XCTAssertEqual(lifecycle.state, .ready)
+      await lifecycle.invalidate()
+    }
+  }
+
+  func testNativeEpisodeOutcomeIsConsumedOnceAndRejectsRetiredRestore() {
+    var episode = PictureInPictureEpisode()
+    let first = episode.begin()
+    XCTAssertEqual(episode.begin(), first)
+    episode.restoredInline(episode: first)
+    XCTAssertEqual(episode.finish(), .returnedInline)
+    XCTAssertNil(episode.finish())
+    let second = episode.begin()
+    XCTAssertNotEqual(second, first)
+    episode.restoredInline(episode: first)
+    XCTAssertEqual(episode.finish(), .closed)
+    let third = episode.begin()
+    episode.invalidate()
+    episode.restoredInline(episode: third)
+    XCTAssertNil(episode.finish(returningToVisibleInline: true))
+  }
+
+  func testExpiredNativeRestorationCannotMarkNextEpisodeRestored() async throws {
+    var episode = PictureInPictureEpisode()
+    let first = episode.begin()
+    let gate = PictureInPicturePreparationGate()
+    var results: [Bool] = []
+    let once = PictureInPictureCompletion(timeout: .milliseconds(10)) { success in
+      if success { episode.restoredInline(episode: first) }
+      results.append(success)
+    }
+    let restore = Task {
+      await PictureInPictureRestoreBarrier.complete(
+        once,
+        isCurrent: { episode.id == first },
+        restore: {
+          await gate.wait()
+          return true
+        },
+        resumeInline: { true })
+    }
+    try await wait { gate.entered }
+    try await wait { !results.isEmpty }
+    XCTAssertEqual(episode.finish(), .closed)
+    let second = episode.begin()
+    gate.open()
+    await restore.value
+    XCTAssertEqual(results, [false])
+    XCTAssertEqual(episode.id, second)
+    XCTAssertEqual(episode.finish(), .closed)
   }
 }

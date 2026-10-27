@@ -7,6 +7,7 @@
   private(set) var starts = 0, stops = 0
   private(set) var invalidated = false
   private(set) var retired = false
+  private(set) var automaticStartEnabled = false
   init(_ callbacks: PictureInPictureCallbacks) { self.callbacks = callbacks }
   func start() { starts += 1 }
   func stop() { stops += 1 }
@@ -14,7 +15,10 @@
   func invalidatePlaybackState() {}
   func retire() async { retired = true }
   func didStart() { callbacks.event(self, .didStart) }
-  func didStop() { callbacks.event(self, .didStop) }
+  func setAutomaticStartEnabled(_ enabled: Bool) { automaticStartEnabled = enabled }
+  func didStop(_ outcome: PictureInPictureStopOutcome = .closed) {
+    callbacks.event(self, .didStop(outcome))
+  }
   func fail() { callbacks.event(self, .failed(.startFailed)) }
 }
 @MainActor final class FakePictureInPictureFactory {

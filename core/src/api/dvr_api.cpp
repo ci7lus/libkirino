@@ -239,6 +239,25 @@ KirinoStatus kirino_dvr_reserve_bytes(KirinoDVR *d, size_t size, KirinoDVRBytes 
   });
 }
 
+KirinoStatus kirino_dvr_restart_bound(KirinoDVR *d, KirinoSourceID raw, uint64_t reception,
+                                      uint64_t revision, KirinoDVRFailureDetail *detail) {
+  return kirino::dvr::call(detail, KIRINO_DVR_STAGE_RESTART, [&]() -> KirinoStatus {
+    if (!d || !raw.value || !reception || !revision)
+      return KIRINO_INVALID_DATA;
+    std::lock_guard lock(d->mutex);
+    if (d->reason == KIRINO_DVR_CANCELLED)
+      return KIRINO_CANCELLED;
+    if (d->reader_count || d->prepared_entry)
+      return KIRINO_INVALID_DATA;
+    for (const auto &[id, job] : d->jobs) {
+      (void)id;
+      if (job->recording && !job->terminal)
+        return KIRINO_INVALID_DATA;
+    }
+    return d->reset(false, detail, raw, reception, revision);
+  });
+}
+
 KirinoStatus kirino_dvr_clear(KirinoDVR *d, bool preserve_reception,
                               KirinoDVRFailureDetail *detail) {
   return kirino::dvr::call(detail, KIRINO_DVR_STAGE_CLEAR, [&]() -> KirinoStatus {

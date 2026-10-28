@@ -99,6 +99,7 @@ public actor LiveInputSession {
   private let configuration: LiveInputConfiguration
   nonisolated let budget: LiveInputBudget
   private var connection: LiveConnection?
+  private var lastTerminal: LiveReceptionState?
   private var closing: Task<Void, Never>?
   private var subscribers: [UUID: (LiveInputKind, LiveInputReservation)] = [:]
   private var revision: UInt64 = 0
@@ -151,6 +152,7 @@ public actor LiveInputSession {
         request: request, configuration: configuration,
         budget: budget, revision: revision, connectionTimeout: connectionTimeout,
         forDVR: kind == .captureFeed)
+      lastTerminal = nil
       #if DEBUG
         diagnosticPublisher.activate(revision: revision)
       #endif
@@ -234,6 +236,7 @@ public actor LiveInputSession {
     }
     connection?.fanout.remove(id, drain: drain)
     guard subscribers.isEmpty, let old = connection else { return }
+    lastTerminal = old.terminal.state
     connection = nil
     old.input.cancel()
     #if DEBUG
@@ -249,7 +252,7 @@ public actor LiveInputSession {
     await joined.value
   }
   func receptionState() -> LiveReceptionState {
-    guard let connection else { return .absent }
+    guard let connection else { return lastTerminal ?? .absent }
     return connection.terminal.state
       ?? .receiving(source: connection.identity.id, revision: connection.revision)
   }

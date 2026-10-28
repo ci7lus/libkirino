@@ -11,11 +11,11 @@ final class DVRReceiver: Sendable {
     ended: @escaping @Sendable (DVRReceiveEnd) async -> Void
   ) {
     self.lease = lease
-    let scopeID = scope.statusValue().dvr_id
     completion = Task.detached {
       func end(_ cause: DVRReceiveEnd.Cause) -> DVRReceiveEnd {
         .init(
-          scopeID: scopeID, receiverGeneration: generation, receptionID: lease.receptionID,
+          scopeID: scope.statusValue().dvr_id, receiverGeneration: generation,
+          receptionID: lease.receptionID,
           connectionRevision: lease.connectionRevision, cause: cause)
       }
       while true {

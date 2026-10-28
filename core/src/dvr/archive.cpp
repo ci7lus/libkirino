@@ -185,18 +185,27 @@ void KirinoDVR::seal_history(KirinoDVRReason why, uint64_t end) {
 KirinoStatus KirinoDVR::clear(bool preserve_reception, KirinoDVRFailureDetail *detail) {
   if (!store)
     return KIRINO_UNSUPPORTED;
+  return reset(preserve_reception, detail);
+}
+
+KirinoStatus KirinoDVR::reset(bool preserve_reception, KirinoDVRFailureDetail *detail,
+                              KirinoSourceID raw, uint64_t reception, uint64_t revision) {
   suspend_entry();
   return kirino::dvr::boundary(
       [&] {
         uint64_t next = 0;
         if (!kirino::api::allocate_monotonic(next_dvr_id, next))
           return KIRINO_LIMIT;
-        auto ring = std::make_unique<kirino::dvr::BytePageRing>(store->capacity_bytes(), budget);
-        ring->start_at(received_end);
+        auto ring =
+            store ? std::make_unique<kirino::dvr::BytePageRing>(store->capacity_bytes(), budget)
+                  : nullptr;
+        if (ring)
+          ring->start_at(received_end);
         auto next_index =
-            std::make_unique<kirino::dvr::TransportIndex>(identity, next, limits, budget);
+            index ? std::make_unique<kirino::dvr::TransportIndex>(identity, next, limits, budget)
+                  : nullptr;
         KirinoObservationID observation = normalization_observation;
-        if (!preserve_reception) {
+        if (!preserve_reception && framer) {
           auto status = kirino::next_acquisition(*identity, observation);
           if (status != KIRINO_OK)
             return status;
@@ -206,12 +215,14 @@ KirinoStatus KirinoDVR::clear(bool preserve_reception, KirinoDVRFailureDetail *d
         index = std::move(next_index);
         window = {};
         normalization_observation = observation;
-        reason = KIRINO_DVR_PENDING;
+        reason = store ? KIRINO_DVR_PENDING : KIRINO_DVR_DISABLED;
         if (!preserve_reception) {
-          framer->clear();
+          if (framer)
+            framer->clear();
           fed = false;
-          raw_source = {};
-          reception_id = connection_revision = 0;
+          raw_source = raw;
+          reception_id = reception;
+          connection_revision = revision;
           finished = false;
         }
         reopen_entry();

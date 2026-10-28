@@ -51,6 +51,8 @@ struct KirinoDVR : kirino::transport::PacketSink {
   uint64_t read_begin() const;
   uint64_t read_end() const;
   KirinoStatus clear(bool preserve_reception, KirinoDVRFailureDetail *detail);
+  KirinoStatus reset(bool preserve_reception, KirinoDVRFailureDetail *detail,
+                     KirinoSourceID raw = {}, uint64_t reception = 0, uint64_t revision = 0);
   std::unique_ptr<KirinoDVRSnapshot> snapshot(KirinoDVRWindowResult);
 
   void suspend_entry() {

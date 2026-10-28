@@ -45,12 +45,15 @@ public actor DVRSession {
   private var lastReceiveEnd: DVRReceiveEnd?
   private var explicitlyFinished = false
   private var receptionRecoveryRequired = false
+  private var receptionOperation: UUID?
+  private var recordAdmissions = 0
+  private var rawInputTerminal = false
 
   public func status() -> DVRStatus {
     DVRStatus(
       native: native?.statusValue(), lifecycle: lifecycle, captureActive: captureActive,
       lastReceiveEnd: lastReceiveEnd, requiresRecovery: receptionRecoveryRequired,
-      explicitlyFinished: explicitlyFinished)
+      explicitlyFinished: explicitlyFinished, inputRecreationRequired: rawInputTerminal)
   }
   private func nativeCall(
     _ operation: DVROperation, _ stage: DVRFailureStage,
@@ -172,6 +175,7 @@ public actor DVRSession {
     receiverGeneration += 1
     captureActive = true
     receptionRecoveryRequired = false
+    rawInputTerminal = false
     reception = DVRReceptionScope(
       receptionID: lease.receptionID, connectionRevision: lease.connectionRevision)
     receiver = DVRReceiver(
@@ -197,8 +201,13 @@ public actor DVRSession {
     if lifecycle == .finishing || lifecycle == .cancelling || lifecycle == .cancelled { return }
     let failed: Bool
     switch end.cause {
-    case .inputEnded: failed = false
-    case .inputFailure, .nativeFeed, .cancelled: failed = true
+    case .inputEnded:
+      rawInputTerminal = true
+      failed = false
+    case .inputFailure(_, let resource):
+      rawInputTerminal = resource == nil
+      failed = true
+    case .nativeFeed, .cancelled: failed = true
     case .windowSealed: return
     }
     if let native {
@@ -229,6 +238,7 @@ public actor DVRSession {
         .notReceiving, operation: .finish, stage: .finish, status: status())
     }
     if let native { _ = kirino_dvr_entry_suspend(native.handle) }
+    receptionOperation = nil
     receiverGeneration += 1
     explicitlyFinished = true
     lifecycle = .finishing
@@ -248,6 +258,7 @@ public actor DVRSession {
     return try snapshot()
   }
   public func cancel() async -> DVRCancellationResult {
+    receptionOperation = nil
     if let native { _ = kirino_dvr_entry_suspend(native.handle) }
     receiverGeneration += 1
     lifecycle = .cancelling
@@ -318,6 +329,16 @@ public actor DVRSession {
       throw DVRFailure.precondition(
         .invalidDestination, operation: .record, stage: .recordPrecondition, status: status())
     }
+    guard receptionOperation == nil else {
+      throw DVRFailure.precondition(
+        .operationInProgress, operation: .record, stage: .recordPrecondition, status: status())
+    }
+    guard !receptionRecoveryRequired, native?.statusValue().finished != true else {
+      throw DVRFailure.precondition(
+        .recoveryRequired, operation: .record, stage: .recordPrecondition, status: status())
+    }
+    recordAdmissions += 1
+    defer { recordAdmissions -= 1 }
     var lease: LiveInputLease?
     if !captureActive {
       await receiver?.join()
@@ -343,7 +364,19 @@ public actor DVRSession {
         .unavailable, operation: .record, stage: .recordCreate, status: status())
     }
     do {
-      if let lease { try bind(native, lease: lease, operation: .record, stage: .recordBind) }
+      if let lease {
+        let binding = native.statusValue()
+        if binding.raw_source.value != 0
+          && (binding.raw_source.value != lease.sourceID.value
+            || binding.reception_id != lease.receptionID
+            || binding.connection_revision != lease.connectionRevision)
+        {
+          receptionRecoveryRequired = true
+          throw DVRFailure.precondition(
+            .recoveryRequired, operation: .record, stage: .recordBind, status: status())
+        }
+        try bind(native, lease: lease, operation: .record, stage: .recordBind)
+      }
       var request = KirinoDVRRecordingStart()
       switch start {
       case .liveEdge: request.kind = KIRINO_DVR_RECORD_LIVE_EDGE
@@ -425,6 +458,104 @@ public actor DVRSession {
         DVRReason(result.reason), operation: .resolve, stage: .resolve, status: status())
     }
     return DVRPosition(result.position)
+  }
+  public func restartReception() async throws -> DVRReceptionRestartResult {
+    guard !explicitlyFinished, lifecycle != .cancelled, lifecycle != .cancelling,
+      lifecycle != .finishing
+    else {
+      throw DVRFailure.precondition(
+        .terminalState, operation: .restart, stage: .restart, status: status())
+    }
+    guard receptionOperation == nil, recordAdmissions == 0, lifecycle != .starting,
+      lifecycle != .idle
+    else {
+      throw DVRFailure.precondition(
+        .operationInProgress, operation: .restart, stage: .restart, status: status())
+    }
+    guard !jobs.values.contains(where: { $0.recording }) else {
+      throw DVRFailure.precondition(
+        .recordingsDraining, operation: .restart, stage: .restart, status: status())
+    }
+    guard status().readerCount == 0 else {
+      throw DVRFailure.precondition(
+        .historyInUse, operation: .restart, stage: .restart, status: status())
+    }
+    guard let input else {
+      throw DVRFailure.precondition(
+        .missingInput, operation: .restart, stage: .restart, status: status())
+    }
+    if lifecycle == .receiving, captureActive, !receptionRecoveryRequired,
+      status().window != .sealed, !status().inputFinished
+    {
+      return .alreadyReceiving(status())
+    }
+    let operation = UUID()
+    let previousID = status().dvrID
+    receptionOperation = operation
+    if let native { _ = kirino_dvr_entry_suspend(native.handle) }
+    receiverGeneration += 1
+    let retired = receiver
+    receiver = nil
+    captureActive = false
+    lifecycle = .starting
+    var candidate: LiveInputLease?
+    var stage = DVRFailureStage.restart
+    do {
+      retired?.cancel()
+      await retired?.join()
+      try checkReceptionOperation(operation)
+      try await input.registerDVR(self)
+      try checkReceptionOperation(operation)
+      let raw = await input.receptionState()
+      try checkReceptionOperation(operation)
+      let termination: DVRInputTermination?
+      switch raw {
+      case .ended(let revision): termination = .ended(connectionRevision: revision)
+      case .failed(let revision, let reason):
+        termination = .failed(connectionRevision: revision, reason: reason)
+      case .absent, .receiving: termination = nil
+      }
+      if let termination {
+        rawInputTerminal = true
+        throw DVRFailure(
+          context: .init(
+            operation: .restart, stage: .restart,
+            cause: .precondition(.inputRecreationRequired), status: status(),
+            inputTermination: termination))
+      }
+      stage = .captureAttach
+      let lease = try await acquireCapture(input)
+      candidate = lease
+      pendingCapture = nil
+      try checkReceptionOperation(operation)
+      stage = .nativeCreate
+      if native == nil { native = try NativeDVRScope(configuration: configuration, input: input) }
+      let scope = native!
+      stage = .restart
+      try nativeCall(.restart, .restart) {
+        kirino_dvr_restart_bound(
+          scope.handle,
+          KirinoSourceID(value: lease.sourceID.value), lease.receptionID, lease.connectionRevision,
+          $0)
+      }
+      launch(scope, lease: lease)
+      lifecycle = .receiving
+      receptionOperation = nil
+      return .restarted(previousDVRID: previousID, status: status())
+    } catch {
+      if let candidate { await input.detach(candidate) }
+      if receptionOperation == operation {
+        receptionOperation = nil
+        lifecycle = .failed
+        receptionRecoveryRequired = true
+      }
+      throw failure(error, operation: .restart, stage: stage)
+    }
+  }
+  private func checkReceptionOperation(_ operation: UUID) throws {
+    guard receptionOperation == operation, lifecycle == .starting, !Task.isCancelled else {
+      throw DVRFailure.cancelled(operation: .restart, stage: .restart, status: status())
+    }
   }
   func prepareEntry(at position: DVRPosition) throws -> PreparedDVREntry {
     guard lifecycle == .receiving, let native, let input, let reception else {

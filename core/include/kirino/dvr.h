@@ -215,6 +215,8 @@ typedef struct {
 KirinoStatus kirino_dvr_resolve_source_position(KirinoDVR *, const KirinoDVRSourcePosition *,
                                                 KirinoDVRPositionResult *,
                                                 KirinoDVRFailureDetail *detail);
+KirinoStatus kirino_dvr_restart_bound(KirinoDVR *, KirinoSourceID, uint64_t reception,
+                                      uint64_t revision, KirinoDVRFailureDetail *);
 KirinoStatus kirino_dvr_clear(KirinoDVR *, bool preserve_reception, KirinoDVRFailureDetail *detail);
 
 typedef struct {

@@ -172,7 +172,8 @@ public struct DVRStatus: Sendable, Equatable {
   public let recordingAvailability: DVRRecordingAvailability
   init(
     native: KirinoDVRStatus?, lifecycle: DVRLifecycle, captureActive: Bool,
-    lastReceiveEnd: DVRReceiveEnd?, requiresRecovery: Bool = false, explicitlyFinished: Bool = false
+    lastReceiveEnd: DVRReceiveEnd?, requiresRecovery: Bool = false,
+    explicitlyFinished: Bool = false, inputRecreationRequired: Bool = false
   ) {
     self.lifecycle = lifecycle
     self.captureActive = captureActive
@@ -200,6 +201,12 @@ public struct DVRStatus: Sendable, Equatable {
     exportPinBytes = native?.export_pin_bytes ?? 0
     inputFinished = native?.finished ?? false
     lastHistoryEnd = native.flatMap { DVRHistoryEnd($0.last_history_end) }
+    if inputRecreationRequired, !explicitlyFinished, lifecycle != .cancelled,
+      lifecycle != .cancelling, lifecycle != .finishing
+    {
+      recordingAvailability = .blocked(.inputRecreationRequired)
+      return
+    }
     switch lifecycle {
     case .receiving:
       recordingAvailability =
@@ -218,6 +225,14 @@ public struct DVRRestorationFailure: Sendable, Equatable {
   public let stage: DVRFailureStage
   public let status: DVRStatus?
 }
+public enum DVRInputTermination: Sendable, Equatable {
+  case ended(connectionRevision: UInt64)
+  case failed(connectionRevision: UInt64, reason: DVRInputFailureReason)
+}
+public enum DVRReceptionRestartResult: Sendable {
+  case alreadyReceiving(DVRStatus)
+  case restarted(previousDVRID: UInt64?, status: DVRStatus)
+}
 public struct DVRFailureContext: Sendable, Equatable {
   public let operation: DVROperation
   public let stage: DVRFailureStage
@@ -225,10 +240,11 @@ public struct DVRFailureContext: Sendable, Equatable {
   public let status: DVRStatus?
   public let resource: DVRResourceFailure?
   public let restorationFailure: DVRRestorationFailure?
+  public let inputTermination: DVRInputTermination?
   init(
     operation: DVROperation, stage: DVRFailureStage, cause: DVRFailureCause,
     status: DVRStatus? = nil, resource: DVRResourceFailure? = nil,
-    restorationFailure: DVRRestorationFailure? = nil
+    restorationFailure: DVRRestorationFailure? = nil, inputTermination: DVRInputTermination? = nil
   ) {
     self.operation = operation
     self.stage = stage
@@ -236,6 +252,7 @@ public struct DVRFailureContext: Sendable, Equatable {
     self.status = status
     self.resource = resource
     self.restorationFailure = restorationFailure
+    self.inputTermination = inputTermination
   }
 }
 public struct DVRFailure: Error, Sendable, Equatable {
@@ -291,7 +308,8 @@ public struct DVRFailure: Error, Sendable, Equatable {
       context: .init(
         operation: operation ?? context.operation, stage: stage ?? context.stage,
         cause: context.cause,
-        status: status, resource: context.resource, restorationFailure: context.restorationFailure))
+        status: status, resource: context.resource, restorationFailure: context.restorationFailure,
+        inputTermination: context.inputTermination))
   }
 }
 func checkDVRResult(

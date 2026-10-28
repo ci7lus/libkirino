@@ -70,6 +70,14 @@ inline Bytes eit(uint8_t number = 0, uint8_t version = 0) {
   return section(0x4e, 100, version, number, 1, p);
 }
 
+inline Bytes eit_l(uint8_t number = 0, uint8_t version = 0, uint8_t last = 3) {
+  auto b = eit(number, version);
+  b[7] = b[12] = last;
+  b.resize(b.size() - 4);
+  checksum(b);
+  return b;
+}
+
 inline Bytes tdt() { return {0x70, 0x70, 5, 0x9e, 0x8b, 0x09, 0, 0}; }
 
 inline Bytes tot() {

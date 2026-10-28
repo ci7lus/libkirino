@@ -4,6 +4,7 @@
 #include <iostream>
 using namespace si_test;
 void catalog_tests();
+void oneseg_si_tests();
 void text_tests();
 void pat_conflict_test();
 void program_table_reserved_fields_preserve_tracks();
@@ -188,6 +189,7 @@ int main() {
            {"multisection_pmt_repeated_metadata_preserves_tracks",
             multisection_pmt_repeated_metadata_preserves_tracks},
            {"catalog", catalog_tests},
+           {"oneseg", oneseg_si_tests},
            {"text", text_tests}}) {
     try {
       run();

@@ -167,6 +167,7 @@ public struct BroadcastServiceContent: Sendable, Equatable {
 
 public struct BroadcastProgramContent: Sendable, Equatable {
   private let value: BroadcastProgram
+  public var eitPID: UInt16 { value.eitPID }
   public var originalNetworkID: UInt16 { value.originalNetworkID }
   public var transportStreamID: UInt16 { value.transportStreamID }
   public var serviceID: UInt16 { value.serviceID }
@@ -191,22 +192,22 @@ public struct BroadcastProgramContent: Sendable, Equatable {
     self.value = value
   }
   public static func == (lhs: BroadcastProgramContent, rhs: BroadcastProgramContent) -> Bool {
-    guard lhs.originalNetworkID == rhs.originalNetworkID,
+    guard lhs.eitPID == rhs.eitPID, lhs.originalNetworkID == rhs.originalNetworkID,
       lhs.transportStreamID == rhs.transportStreamID, lhs.serviceID == rhs.serviceID,
-      lhs.eventID == rhs.eventID, lhs.actual == rhs.actual
+      lhs.eventID == rhs.eventID
     else { return false }
-    guard lhs.following == rhs.following, lhs.startTime == rhs.startTime,
-      lhs.duration == rhs.duration, lhs.runningStatus == rhs.runningStatus,
-      lhs.freeCAMode == rhs.freeCAMode
+    guard lhs.actual == rhs.actual, lhs.following == rhs.following, lhs.startTime == rhs.startTime,
+      lhs.duration == rhs.duration, lhs.runningStatus == rhs.runningStatus
     else { return false }
-    guard lhs.shortEvents == rhs.shortEvents, lhs.extendedFragments == rhs.extendedFragments,
-      lhs.extendedGroups == rhs.extendedGroups, lhs.genres == rhs.genres,
-      lhs.descriptors == rhs.descriptors
+    guard lhs.freeCAMode == rhs.freeCAMode, lhs.shortEvents == rhs.shortEvents,
+      lhs.extendedFragments == rhs.extendedFragments, lhs.extendedGroups == rhs.extendedGroups,
+      lhs.genres == rhs.genres
     else { return false }
-    guard lhs.rawComplete == rhs.rawComplete, lhs.textComplete == rhs.textComplete,
-      lhs.descriptorsComplete == rhs.descriptorsComplete,
-      lhs.invalidTextCount == rhs.invalidTextCount, lhs.publicationQuality == rhs.publicationQuality
+    guard lhs.descriptors == rhs.descriptors, lhs.rawComplete == rhs.rawComplete,
+      lhs.textComplete == rhs.textComplete, lhs.descriptorsComplete == rhs.descriptorsComplete,
+      lhs.invalidTextCount == rhs.invalidTextCount
     else { return false }
+    guard lhs.publicationQuality == rhs.publicationQuality else { return false }
     return true
   }
 }

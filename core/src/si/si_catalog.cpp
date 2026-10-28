@@ -77,6 +77,7 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   if (!((observed.pid == 0 && id == 0) || (pmt_pids.contains(observed.pid) && id == 2) ||
         (observed.pid == 0x11 && (id == 0x42 || id == 0x46)) ||
         (observed.pid == 0x12 && (id == 0x4e || id == 0x4f)) ||
+        (observed.pid == 0x27 && id == 0x4e) ||
         (observed.pid == 0x14 && (id == 0x70 || id == 0x73))))
     return;
   bool time = id == 0x70 || id == 0x73;
@@ -102,11 +103,21 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   if (!tables.contains(key) && tables.size() >= config.max_sections)
     throw Limit{};
   auto &t = tables[key];
+  if (observed.pid == 0x27 && !t.pf) {
+    t.pf_reservation = std::make_unique<Reservation>(
+        budget, Usage{0, sizeof(TableState) + 8 * (sizeof(Section) + 64),
+                      sizeof(TableState) + 8 * (sizeof(Section) + 64), 0});
+    t.pf = std::make_unique<TableState>();
+  }
   auto invalid = [&](bool conflict = false) {
     ++invalid_sections;
     bool change = !t.invalid || (conflict && !t.conflict);
     t.invalid = true;
     t.conflict |= conflict;
+    if (t.pf && input.size() >= 8 && u8(input[6]) < 2) {
+      t.pf->invalid = true;
+      t.pf->conflict |= conflict;
+    }
     if (change)
       changed(false);
   };
@@ -122,9 +133,21 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   auto version = time ? uint8_t(0) : uint8_t((u8(input[5]) >> 1) & 31);
   auto number = time ? uint8_t(0) : u8(input[6]);
   auto last = time ? uint8_t(0) : u8(input[7]);
-  if (number > last) {
+  if (number > last || (observed.pid == 0x27 && (last < 1 || last > 3))) {
     invalid();
     return;
+  }
+  if (t.pf && number < 2 && t.pf->invalid && !t.pf->conflict) {
+    auto &pair = *t.pf;
+    const auto &parts =
+        !pair.pending.empty() && pair.pending_version == version ? pair.pending : pair.published;
+    const auto part_version =
+        &parts == &pair.pending ? pair.pending_version : pair.published_version;
+    if (auto found = parts.find(number);
+        part_version == version && found != parts.end() && equal(found->second, input)) {
+      pair.invalid = false;
+      changed(false);
+    }
   }
   bool recovered = t.invalid && !t.conflict;
   bool same_version_conflict = false;
@@ -162,6 +185,9 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
           t.invalid = false;
           changed(false);
         }
+        if (id == 0x4e && number < 2)
+          kirino::timing::clock_attempt(
+              *this, [&](auto &clock) { clock.reobserve_pf(key, observed.source_offset, number); });
         return;
       }
     }
@@ -218,6 +244,12 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
       throw std::bad_alloc{};
     if ((valid = parsed.valid())) {
       events = parsed.snapshot->events.size();
+      if (observed.pid == 0x27 && number < 2 && events > 1) {
+        invalid();
+        return;
+      }
+      if (observed.pid == 0x27 && number > 1)
+        events = 0;
       node->raw = std::move(parsed.snapshot->raw_section);
       node->parsed = std::move(*parsed.snapshot);
     }
@@ -241,6 +273,25 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   // Account before exposing the new immutable node. Existing publication and
   // caller-held snapshots remain valid if this reservation fails.
   node->account(budget);
+  if (t.pf && number < 2) {
+    size_t remaining = config.max_events;
+    for (const auto &[other_key, other] : tables)
+      if (other_key != key)
+        for (const auto &[n, part] : pf_table(other).published) {
+          (void)n;
+          if (part.events > remaining)
+            throw Limit{};
+          remaining -= part.events;
+        }
+    const bool published = accept_pf(
+        t, Section{node, observed.source_offset, events, observed.completion_source_offset},
+        version, number, remaining);
+    changed(published);
+    if (published) {
+      limited_kinds &= ~(1u << 3);
+      stale_kinds &= ~(1u << 3);
+    }
+  }
   if (time) {
     if (t.published.empty() && section_count() >= config.max_sections)
       throw Limit{};

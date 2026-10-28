@@ -257,7 +257,8 @@ void caption_component_timing_is_owned() {
   CHECK_EQ(c[2].caption_timing, 2);
   CHECK(c[4].has_data_component_id);
   CHECK_EQ(c[4].data_component_id, 0x12);
-  CHECK(!c[4].has_caption_timing);
+  CHECK(c[4].has_caption_timing);
+  CHECK_EQ(c[4].caption_timing, 3);
 }
 
 std::span<const std::byte> wire_bytes(const Bytes &wire) {

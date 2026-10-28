@@ -112,10 +112,15 @@ struct IdentityProofs {
   std::unique_ptr<Reservation> reservation;
 };
 
-struct Table {
+struct TableState {
   std::map<uint8_t, Section> published, pending;
   uint8_t published_version = 0, pending_version = 0, last = 0;
   bool invalid = false, conflict = false;
+};
+
+struct Table : TableState {
+  std::unique_ptr<TableState> pf;
+  std::unique_ptr<Reservation> pf_reservation;
   std::optional<IdentityProofs> identities;
 };
 
@@ -156,7 +161,10 @@ struct Roster {
 
 std::span<const std::byte> bytes(std::span<const uint8_t>);
 KirinoSITextView text_view(const kirino::si::AribString &);
-KirinoSIState table_state(const Table &);
+KirinoSIState table_state(const TableState &);
+const TableState &pf_table(const Table &);
+KirinoSIState pf_table_state(const Table &);
+bool accept_pf(Table &, const Section &, uint8_t version, uint8_t number, size_t max_events);
 } // namespace kirino::analysis
 
 struct KirinoInformationBytes {

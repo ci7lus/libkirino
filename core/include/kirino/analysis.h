@@ -191,6 +191,7 @@ typedef struct {
 typedef struct {
   uint16_t original_network_id, transport_stream_id, service_id, event_id;
   bool following;
+  uint16_t eit_pid;
   KirinoTime start_time; /* Unix UTC seconds, normalized from JST. */
   KirinoTime duration;
   bool actual;
@@ -216,6 +217,7 @@ typedef struct {
 typedef struct {
   uint16_t original_network_id, transport_stream_id, service_id;
   bool actual, following, has_publication;
+  uint16_t eit_pid;
   uint8_t version;
   uint64_t observed_offset;
   size_t event_count;

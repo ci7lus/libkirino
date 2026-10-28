@@ -143,6 +143,7 @@ public struct BroadcastDescriptor: Sendable {
   }
 }
 public struct BroadcastProgram: Sendable {
+  public let eitPID: UInt16
   public let originalNetworkID, transportStreamID, serviceID, eventID: UInt16
   public let actual, following: Bool
   public let startTime, duration: PlaybackTime
@@ -164,6 +165,7 @@ public struct BroadcastProgram: Sendable {
     transportStreamID = v.transport_stream_id
     serviceID = v.service_id
     eventID = v.event_id
+    eitPID = v.eit_pid
     actual = v.actual
     following = v.following
     startTime = PlaybackTime(v.start_time)
@@ -250,6 +252,7 @@ public struct BroadcastService: Sendable {
   public let observedOffset: UInt64
 }
 public struct BroadcastProgramAcquisition: Sendable {
+  public let eitPID: UInt16
   public let originalNetworkID, transportStreamID, serviceID: UInt16
   public let actual, following, hasPublication: Bool
   public let state: InformationState

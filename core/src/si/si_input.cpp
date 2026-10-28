@@ -29,7 +29,7 @@ KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c, KirinoAnalysis *borrowed)
   if (!config.max_snapshot_bytes)
     config.max_snapshot_bytes = 16 * 1024 * 1024;
   budget = std::make_shared<Budget>(config);
-  for (auto pid : {0, 0x11, 0x12, 0x14})
+  for (auto pid : {0, 0x11, 0x12, 0x14, 0x27})
     if ((!programs_only || pid == 0 || pid == 0x11) &&
         (assembler.subscribe(uint16_t(pid)) != kirino::broadcast::TSSectionStatus::accepted))
       throw std::bad_alloc{};
@@ -209,7 +209,9 @@ void KirinoAnalysis::observe(std::span<const uint8_t> packet, uint64_t offset) {
       kind = 1;
     else if (pid == 0x11 && (id == 0x42 || id == 0x46))
       kind = 2;
-    else if (pid == 0x12 && (id == 0x4e || id == 0x4f))
+    else if ((pid == 0x12 && (id == 0x4e || id == 0x4f)) ||
+             (pid == 0x27 && id == 0x4e &&
+              (fragment.size() < 7 || std::to_integer<uint8_t>(fragment[6]) < 2)))
       kind = 3;
     else if (pid == 0x14 && (id == 0x70 || id == 0x73))
       kind = 4;
@@ -410,7 +412,8 @@ void KirinoAnalysis::update_broadcast_subscriptions() {
     }
   }
   auto si_owned = [&](uint16_t pid) {
-    return pid == 0 || pid == 0x11 || pid == 0x12 || pid == 0x14 || pmt_pids.contains(pid);
+    return pid == 0 || pid == 0x11 || pid == 0x12 || pid == 0x14 || pid == 0x27 ||
+           pmt_pids.contains(pid);
   };
   for (auto it = broadcast_pids.begin(); it != broadcast_pids.end();) {
     if (broadcast_subscription_budget != current_budget || !desired.contains(it->first) ||

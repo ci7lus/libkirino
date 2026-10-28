@@ -45,7 +45,7 @@ set(KIRINO_ANALYSIS_SOURCES core/src/api/recording_api.cpp core/src/timing/recor
   core/src/catalog/identities.cpp core/src/catalog/catalog_views.cpp
   core/src/input/input_probe.cpp core/src/input/input_reader.cpp core/src/input/input_identity.cpp
   core/src/si/section_assembler.cpp core/src/si/ts_observer.cpp core/src/si/si_input.cpp core/src/si/si_catalog.cpp
-  core/src/si/si_memory.cpp core/src/si/si_snapshot.cpp core/src/si/si_tables.cpp core/src/si/time_table.cpp core/src/si/si_text.cpp)
+  core/src/si/si_pf.cpp core/src/si/si_memory.cpp core/src/si/si_snapshot.cpp core/src/si/si_tables.cpp core/src/si/time_table.cpp core/src/si/si_text.cpp)
 add_library(kirino_analysis SHARED ${KIRINO_ANALYSIS_SOURCES})
 target_include_directories(kirino_analysis PUBLIC core/include PRIVATE core/src)
 target_link_libraries(kirino_analysis PRIVATE Iconv::Iconv kirino_system_zlib)
@@ -218,7 +218,7 @@ if(BUILD_TESTING)
   set_tests_properties(inspect PROPERTIES TIMEOUT 30)
   add_test(NAME broadcast_public_example COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/probes/check_broadcast_consumer.py" --exercise $<TARGET_FILE:kirino-broadcast-inspect>)
   set_tests_properties(broadcast_public_example PROPERTIES TIMEOUT 30)
-  add_executable(si_tests tests/core/si_section_tests.cpp tests/core/si_catalog_tests.cpp tests/core/si_text_tests.cpp)
+  add_executable(si_tests tests/core/si_section_tests.cpp tests/core/si_catalog_tests.cpp tests/core/si_text_tests.cpp tests/core/oneseg_si_tests.cpp)
   target_include_directories(si_tests PRIVATE tests/support)
   target_link_libraries(si_tests PRIVATE kirino_analysis)
   add_test(NAME si COMMAND si_tests)

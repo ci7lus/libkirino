@@ -148,6 +148,7 @@ enum SIValueProjector {
     }
     let acquisitions = buffer(v.programs, v.program_count).map {
       BroadcastProgramAcquisition(
+        eitPID: $0.eit_pid,
         originalNetworkID: $0.original_network_id,
         transportStreamID: $0.transport_stream_id, serviceID: $0.service_id,
         actual: $0.actual, following: $0.following, hasPublication: $0.has_publication,

@@ -141,7 +141,7 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
       continue;
     if (programs_only && key.id != 0 && key.id != 2 && key.id != 0x42)
       continue;
-    for (const auto &[n, s] : t.published) {
+    for (const auto &[n, s] : pf_table(t).published) {
       (void)n;
       out->owners.push_back(s.data);
     }
@@ -159,8 +159,9 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
       }
   }
   for (const auto &[key, t] : a.tables)
-    if ((!only || key == *only) && !programs_only && (key.id == 0x4e || key.id == 0x4f))
-      for (const auto &[n, s] : t.published) {
+    if ((!only || key == *only) && !programs_only && (key.id == 0x4e || key.id == 0x4f)) {
+      const auto &publication = pf_table(t);
+      for (const auto &[n, s] : publication.published) {
         const auto &parsed = std::get<si::EitSnapshot>(s.data->parsed);
         for (const auto &event : parsed.events) {
           KirinoSIEventView e{};
@@ -169,8 +170,9 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
           e.service_id = key.extension;
           e.event_id = event.event_id;
           e.following = n != 0;
+          e.eit_pid = key.pid;
           e.table_id = key.id;
-          e.version = t.published_version;
+          e.version = publication.published_version;
           e.observed_offset = s.offset;
           e.state = KIRINO_SI_COMPLETE;
           if (event.start_time.state == si::TimeState::valid) {
@@ -191,11 +193,12 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
           out->events.push_back(e);
         }
       }
+    }
   if (!programs_only && !only)
     for (const auto &[key, table] : a.tables) {
       if (key.id != 0x42 && key.id != 0x46)
         continue;
-      for (const auto &[number, section] : table.published) {
+      for (const auto &[number, section] : pf_table(table).published) {
         (void)number;
         const auto &sdt = std::get<kirino::si::SdtSnapshot>(section.data->parsed);
         for (const auto &service : sdt.services) {
@@ -313,10 +316,10 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
     out->services.push_back(service);
   }
   std::sort(out->events.begin(), out->events.end(), [](const auto &a, const auto &b) {
-    return std::tie(a.original_network_id, a.transport_stream_id, a.service_id, a.table_id,
-                    a.following, a.event_id) < std::tie(b.original_network_id,
-                                                        b.transport_stream_id, b.service_id,
-                                                        b.table_id, b.following, b.event_id);
+    return std::tie(a.original_network_id, a.transport_stream_id, a.service_id, a.eit_pid,
+                    a.table_id, a.following, a.event_id) <
+           std::tie(b.original_network_id, b.transport_stream_id, b.service_id, b.eit_pid,
+                    b.table_id, b.following, b.event_id);
   });
   out->account(a.budget);
   return out;
@@ -331,6 +334,7 @@ std::shared_ptr<Roster> build_roster(const KirinoAnalysis &a, bool raw) {
                            t.pending.empty() ? t.published.size() : size_t(t.last) + 1,
                            table_state(t)});
     if (key.id == 0x4e || key.id == 0x4f) {
+      const auto &pair = pf_table(t);
       for (uint8_t n : {0, 1}) {
         KirinoSIProgramView p{};
         p.original_network_id = key.onid;
@@ -338,13 +342,14 @@ std::shared_ptr<Roster> build_roster(const KirinoAnalysis &a, bool raw) {
         p.service_id = key.extension;
         p.actual = key.id == 0x4e;
         p.following = n != 0;
-        p.acquisition = acquisition(table_state(t));
-        if (t.conflict)
+        p.eit_pid = key.pid;
+        p.acquisition = acquisition(pf_table_state(t));
+        if (pair.conflict)
           p.acquisition.reasons |= KIRINO_ACQUISITION_REASON_CONFLICT;
-        if (auto found = t.published.find(n); found != t.published.end()) {
+        if (auto found = pair.published.find(n); found != pair.published.end()) {
           const auto &section = found->second;
           p.has_publication = true;
-          p.version = t.published_version;
+          p.version = pair.published_version;
           p.observed_offset = section.offset;
           p.event_count = std::get<kirino::si::EitSnapshot>(section.data->parsed).events.size();
           if (p.acquisition.state == KIRINO_ACQUISITION_AVAILABLE && p.event_count == 0)
@@ -381,7 +386,7 @@ std::shared_ptr<Roster> build_roster(const KirinoAnalysis &a, bool raw) {
 } // namespace
 
 namespace kirino::analysis {
-KirinoSIState table_state(const Table &t) {
+KirinoSIState table_state(const TableState &t) {
   return t.invalid              ? KIRINO_SI_INVALID
          : !t.pending.empty()   ? KIRINO_SI_PARTIAL
          : !t.published.empty() ? KIRINO_SI_COMPLETE
@@ -398,8 +403,8 @@ KirinoAcquisitionSummary KirinoAnalysis::state_summary(bool include_fragments) c
                     : (key.id == 0x42 || key.id == 0x46) ? 2
                     : (key.id == 0x4e || key.id == 0x4f) ? 3
                                                          : 4;
-    combine(states[kind], table_state(t));
-    if (t.conflict)
+    combine(states[kind], kind == 3 ? pf_table_state(t) : table_state(t));
+    if (kind == 3 ? pf_table(t).conflict : t.conflict)
       reasons[kind] |= KIRINO_ACQUISITION_REASON_CONFLICT;
   }
   if (include_fragments)
@@ -428,11 +433,11 @@ KirinoAcquisitionSummary KirinoAnalysis::state_summary(bool include_fragments) c
       if (key.id != 0x4e && key.id != 0x4f)
         continue;
       if (key.id == 0x4e) {
-        bool pair = table.published.contains(0) && table.published.contains(1);
+        bool pair = pf_table(table).published.contains(0) && pf_table(table).published.contains(1);
         actual_pair |= pair;
         all_actual_pairs &= pair;
       }
-      for (const auto &[number, section] : table.published) {
+      for (const auto &[number, section] : pf_table(table).published) {
         (void)number;
         if (!std::get<kirino::si::EitSnapshot>(section.data->parsed).events.empty())
           all_empty = false;
@@ -471,7 +476,14 @@ void KirinoAnalysis::changed(bool content) {
   catalog_sections = 0;
   for (const auto &[key, t] : tables) {
     (void)key;
-    catalog_sections += t.published.size() + t.pending.size();
+    std::set<const SectionData *> sections;
+    for (const auto *publication : {static_cast<const TableState *>(&t), &pf_table(t)})
+      for (const auto *parts : {&publication->published, &publication->pending})
+        for (const auto &[number, section] : *parts) {
+          (void)number;
+          sections.insert(section.data.get());
+        }
+    catalog_sections += sections.size();
   }
   if (content) {
     ++summary.content_revision;

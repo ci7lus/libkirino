@@ -14,6 +14,11 @@ import KirinoPlayer
     let rendererFailed, videoDisplayed, audioCoversClock: Bool
     let uiUpdates, informationUpdates, positionUpdates: Int
     let informationWork: InformationWorkStatistics
+    #if DEBUG
+      var droppedVideoFrames: Int? = nil
+      var loggerDroppedRecords: UInt64? = nil
+      var loggerTruncatedSamples: UInt64? = nil
+    #endif
   }
   struct Report: Encodable {
     var status = "running"
@@ -60,20 +65,28 @@ import KirinoPlayer
       for index in 0...seconds {
         if index > 0 { try await Task.sleep(for: .seconds(1)) }
         let observation = await session.observation()
-        report.samples.append(
-          Sample(
-            wall: ProcessInfo.processInfo.systemUptime - begin, cpuSeconds: cpu(),
-            clockSeconds: observation.position.valid
-              ? Double(observation.position.value) / Double(observation.position.timescale) : nil,
-            videoFrames: observation.videoFrames, audioSamples: observation.audioSamples,
-            state: String(describing: observation.state), diagnostics: observation.diagnostics,
-            limits: observation.limitsReached, rendererFailed: observation.rendererFailed,
-            videoDisplayed: observation.videoWasDisplayed,
-            audioCoversClock: observation.audioCoversClock,
-            uiUpdates: model.performanceUIUpdates,
-            informationUpdates: model.performanceInformationUpdates,
-            positionUpdates: model.performancePositionUpdates,
-            informationWork: observation.informationWork))
+        var sample = Sample(
+          wall: ProcessInfo.processInfo.systemUptime - begin, cpuSeconds: cpu(),
+          clockSeconds: observation.position.valid
+            ? Double(observation.position.value) / Double(observation.position.timescale) : nil,
+          videoFrames: observation.videoFrames, audioSamples: observation.audioSamples,
+          state: String(describing: observation.state), diagnostics: observation.diagnostics,
+          limits: observation.limitsReached, rendererFailed: observation.rendererFailed,
+          videoDisplayed: observation.videoWasDisplayed,
+          audioCoversClock: observation.audioCoversClock,
+          uiUpdates: model.performanceUIUpdates,
+          informationUpdates: model.performanceInformationUpdates,
+          positionUpdates: model.performancePositionUpdates,
+          informationWork: observation.informationWork)
+        #if DEBUG
+          sample.droppedVideoFrames = observation.droppedVideoFrames
+          #if os(macOS)
+            let logger = model.diagnosticLog.statistics
+            sample.loggerDroppedRecords = logger.loss.droppedRecords
+            sample.loggerTruncatedSamples = logger.loss.truncatedSamples
+          #endif
+        #endif
+        report.samples.append(sample)
         if observation.state == .failed || observation.state == .ended { break }
       }
       report.sourceUnchanged = before == (try hash(source))
@@ -84,6 +97,11 @@ import KirinoPlayer
       report.failure = String(describing: error)
     }
     await session.stop()
+    #if DEBUG && os(macOS)
+      // The measurement process exits explicitly, bypassing AppKit termination.
+      await Task.yield()
+      await model.diagnosticLog.finish()
+    #endif
     do {
       let encoder = JSONEncoder()
       encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

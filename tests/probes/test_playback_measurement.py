@@ -53,6 +53,41 @@ class PlaybackMeasurementTests(unittest.TestCase):
         self.assertNotIn('informationWorkPerSecond',
                          MEASURE.validate_run(report(), 0, seconds=6, warmup=2))
 
+    def test_telemetry_does_not_claim_presentation_and_keeps_missing_counters_unknown(self):
+        data = report()
+        for row in data['samples']:
+            row['videoDisplayed'] = False
+        measured = MEASURE.validate_run(data, 0, seconds=6, warmup=2, require_presentation=False)
+        self.assertFalse(measured['presentationVerified'])
+        self.assertIsNone(measured['droppedVideoFrames'])
+        self.assertIsNone(measured['loggerDroppedRecords'])
+        with self.assertRaises(ValueError):
+            MEASURE.validate_run(data, 0, seconds=6, warmup=2)
+
+    def test_empty_observations_never_verify_presentation(self):
+        self.assertFalse(MEASURE.presentation_verified({'samples': []}, 5))
+        self.assertFalse(MEASURE.presentation_verified({'samples': [{'wall': None, 'videoDisplayed': True}]}, 5))
+
+    def test_invalid_work_never_passes_comparison_acceptance(self):
+        result = MEASURE.summarize_comparison([
+            {'side': 'baseline', 'iteration': 1, 'cpuPercent': 20},
+            {'side': 'candidate', 'iteration': 1, 'validationFailure': 'audio coverage unavailable'}], 1)
+        self.assertEqual(result['status'], 'inconclusive')
+        self.assertIsNone(result['paired'])
+        self.assertIsNone(result['summary']['candidate'])
+
+    def test_cpu_budget_uses_median_of_paired_differences(self):
+        runs = []
+        for index, (a, b) in enumerate([(10, 11), (20, 22), (90, 91), (25, 27), (60, 100)], 1):
+            runs.extend([{'side': 'baseline', 'iteration': index, 'cpuPercent': a},
+                         {'side': 'candidate', 'iteration': index, 'cpuPercent': b}])
+        result = MEASURE.summarize_pairs(runs)
+        self.assertEqual(result['medianCPUIncreasePercentagePoints'], 2)
+        self.assertEqual(result['differencesPercentagePoints'], [1, 2, 1, 2, 40])
+        self.assertTrue(result['withinTwoPercentagePoints'])
+        with self.assertRaises(ValueError):
+            MEASURE.summarize_pairs(runs[:-1])
+
     def test_rejects_nonfinite_or_reversed_measurements(self):
         for field, value in [('cpuSeconds', float('nan')), ('wall', float('inf')),
                              ('cpuSeconds', -1), ('wall', 1), ('clockSeconds', None)]:

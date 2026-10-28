@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """Create path-free Debug evidence for actual selected consumer inputs."""
 import hashlib
 import json

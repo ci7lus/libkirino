@@ -228,17 +228,26 @@ KirinoStatus kirino_remote_cache_reader_create(KirinoRemoteCache *c, KirinoTime 
     if (ticks < INT64_MIN || ticks > INT64_MAX)
       return KIRINO_INVALID_DATA;
     std::optional<KirinoDVRPosition> target;
-    {
-      auto scratch = c->budget->reserve(c->index->points().size() * sizeof(KirinoDVRRange));
-      for (const auto &range : c->index->ranges())
-        if (ticks >= range.begin.pts90k && ticks < range.end.pts90k) {
-          if (target)
-            return KIRINO_OK;
-          target = range.begin;
-          target->pts90k = int64_t(ticks);
-          target->pes_offset = UINT64_MAX;
+    struct Search {
+      __int128 ticks;
+      std::optional<KirinoDVRPosition> target;
+      bool ambiguous = false;
+    } search{ticks, {}};
+    c->index->visit_ranges(0, UINT64_MAX, &search, [](void *context, const KirinoDVRRange &range) {
+      auto &s = *static_cast<Search *>(context);
+      if (s.ticks >= range.begin.pts90k && s.ticks < range.end.pts90k) {
+        if (s.target) {
+          s.ambiguous = true;
+          return;
         }
-    }
+        s.target = range.begin;
+        s.target->pts90k = int64_t(s.ticks);
+        s.target->pes_offset = UINT64_MAX;
+      }
+    });
+    if (search.ambiguous)
+      return KIRINO_OK;
+    target = search.target;
     if (!target)
       return KIRINO_OK;
     auto rap = c->index->access_point(*target, 0, c->normalized);
@@ -261,9 +270,9 @@ KirinoStatus kirino_remote_cache_reader_create(KirinoRemoteCache *c, KirinoTime 
     }
     if (begin < c->ring->begin() || end > cutoff || cutoff <= begin)
       return KIRINO_OK;
-    auto reader = std::make_unique<KirinoDVRReader>(nullptr);
-    reader->remote = std::make_unique<kirino::dvr::RemoteReader>(c, begin, cutoff);
-    out->reader = reader.release();
+    auto *reader =
+        new KirinoDVRReader(std::make_unique<kirino::dvr::RemoteReader>(c, begin, cutoff));
+    out->reader = reader;
     out->requested = *target;
     out->access_point = rap->position;
     out->clock = {KIRINO_DVR_RAW_HTTP,

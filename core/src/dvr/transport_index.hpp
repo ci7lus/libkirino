@@ -126,7 +126,10 @@ public:
 
   uint64_t revision() const { return revision_; }
 
-  std::vector<KirinoDVRRange> ranges(uint64_t begin = 0, uint64_t end = UINT64_MAX) const;
+  size_t visit_ranges(uint64_t begin, uint64_t end, void *context,
+                      void (*emit)(void *, const KirinoDVRRange &)) const;
+  size_t range_count(uint64_t begin = 0, uint64_t end = UINT64_MAX) const;
+  void copy_ranges(uint64_t begin, uint64_t end, std::span<KirinoDVRRange>) const;
   const AccessPoint *find(const KirinoDVRPosition &) const;
   const AccessPoint *access_point(const KirinoDVRPosition &, uint64_t begin, uint64_t end) const;
   uint64_t boundary_end(KirinoServiceID, uint64_t epoch, uint64_t end) const;

@@ -519,7 +519,7 @@ void test_pat_transport_identity_never_reuses_service_or_bootstrap() {
       d->index->boundary_end(before.position.service, before.position.timeline_epoch, UINT64_MAX),
       boundary);
   CHECK(after.bootstrap->begin >= boundary);
-  CHECK_EQ(d->index->ranges().size(), 2u);
+  CHECK_EQ(d->index->range_count(), 2u);
   KirinoDVRPlaybackSelection selection{before.position, true, false, 0x101, 0};
   KirinoDVREdgeResult edge{};
   CHECK_EQ(kirino_dvr_live_edge(d, &selection, &edge), KIRINO_OK);
@@ -758,8 +758,49 @@ void test_aac_private_bit_does_not_change_frame_configuration() {
   CHECK_EQ(probe.proof().bootstrap_offset, 188u);
 }
 
+void test_snapshot_charges_actual_fragmented_ranges() {
+  auto d = make_dvr(1024);
+  Stream s;
+  s.headers();
+  s.pcr(90000);
+  s.pes(90000, mpeg2());
+  s.pcr(180000, 0, true);
+  s.headers();
+  s.pcr(180000);
+  s.pes(180000, mpeg2());
+  s.add(0, si_test::section(0, 43, 0, 0, 0, {0, 100, 0xe1, 0}));
+  auto pmt = si_test::pmt();
+  pmt[12] = 2;
+  pmt.resize(pmt.size() - 4);
+  si_test::checksum(pmt);
+  s.add(0x100, pmt);
+  s.pcr(270000);
+  s.pes(270000, mpeg2());
+  size_t used = 0;
+  feed(d, s, used);
+  auto count = d->index->range_count();
+  CHECK_EQ(count, 3u);
+  std::array<KirinoDVRRange, 3> ranges{};
+  d->index->copy_ranges(0, UINT64_MAX, ranges);
+  CHECK(ranges[0].begin.timeline_epoch != ranges[1].begin.timeline_epoch);
+  CHECK(ranges[1].begin.service.value != ranges[2].begin.service.value);
+  auto snap = snapshot(d);
+  CHECK_EQ(kirino_dvr_snapshot_view(snap.get())->range_count, 3u);
+  CHECK_EQ(d->snapshots->used(), sizeof(KirinoDVRSnapshot) + 3 * sizeof(KirinoDVRRange));
+  auto &points = const_cast<std::deque<kirino::dvr::AccessPoint> &>(d->index->points());
+  points.back().position.pts90k = INT64_MAX;
+  CHECK_EQ(d->index->range_count(), 2u);
+  points.front().bootstrap.reset();
+  CHECK_EQ(d->index->range_count(), 1u);
+  d->index->trim(used);
+  CHECK_EQ(d->index->range_count(), 0u);
+  CHECK_EQ(kirino_dvr_snapshot_view(snap.get())->range_count, 3u);
+  kirino_dvr_release(d);
+}
+
 int main() {
   try {
+    test_snapshot_charges_actual_fragmented_ranges();
     test_repeated_pid_cannot_turn_first_unsupported_stream_into_aac();
     test_repeated_complete_tables_replace_evicted_bootstrap_occurrence();
     test_wrap_reordered_pts_and_discontinuity_ranges();
@@ -793,7 +834,7 @@ int main() {
     test_periodic_pce_and_video_rap_do_not_drop_completed_pes_receipts();
     test_aac_private_bit_does_not_change_frame_configuration();
     test_aac_large_pes_and_maximum_frames_keep_stream_provenance();
-    std::cout << "dvr_index: 33 passed\n";
+    std::cout << "dvr_index: 34 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

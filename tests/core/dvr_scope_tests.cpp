@@ -183,7 +183,7 @@ void test_missing_bootstrap_resolves_receipt_but_rejects_playback() {
   CHECK_EQ(kirino_dvr_reader_create(d, &position.position, &reader), KIRINO_OK);
   CHECK_EQ(reader.reason, KIRINO_DVR_INSUFFICIENT_BOOTSTRAP);
   CHECK_EQ(reader.reader, nullptr);
-  CHECK(d->index->ranges().empty());
+  CHECK(d->index->range_count() == 0);
   CHECK_EQ(d->index->playable_end(0, s.bytes.size()), 0u);
   Directory dir;
   KirinoDVRRange range{position.position, position.position};
@@ -267,8 +267,69 @@ void test_evicted_tables_do_not_erase_known_service_pes_receipt() {
   kirino_dvr_release(d);
 }
 
+void test_default_snapshot_quota_allows_retained_refresh_at_8192_points() {
+  auto limits = write_limits();
+  limits.max_total_bytes = 40 * 1024 * 1024;
+  limits.max_past_bytes = 16 * 1024 * 1024;
+  limits.max_future_bytes = 16 * 1024 * 1024;
+  limits.max_index_bytes = 2 * 1024 * 1024;
+  limits.max_index_entries = 8192;
+  limits.max_bootstrap_bytes = 1024 * 1024;
+  limits.max_snapshot_bytes = 2 * 1024 * 1024;
+  KirinoDVR *raw = nullptr;
+  CHECK_EQ(kirino_dvr_create(nullptr, &limits, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoDVR, decltype(&kirino_dvr_release)> d(raw, kirino_dvr_release);
+  Stream stream;
+  for (unsigned n = 0; n < 8192; ++n) {
+    stream.headers();
+    stream.pcr(90000 + n * 3000);
+    stream.pes(90000 + n * 3000, mpeg2());
+  }
+  CHECK_EQ(kirino_dvr_feed(raw, stream.bytes.data(), stream.bytes.size(), 0), KIRINO_OK);
+  CHECK_EQ(raw->index->points().size(), 8192u);
+  auto before = raw->budget->used();
+  for (unsigned round = 0; round < 2; ++round) {
+    KirinoDVRSnapshot *snapshots[3]{};
+    for (auto &snapshot : snapshots) {
+      CHECK_EQ(kirino_dvr_snapshot(raw, &snapshot), KIRINO_OK);
+      CHECK_EQ(kirino_dvr_snapshot_view(snapshot)->range_count, 1u);
+    }
+    CHECK_LE(raw->snapshots->used(), 4095u);
+    for (auto snapshot : snapshots)
+      kirino_dvr_snapshot_release(snapshot);
+    CHECK_EQ(raw->budget->used(), before);
+    CHECK_EQ(raw->snapshots->used(), 0u);
+  }
+}
+
+void test_snapshot_quota_denial_releases_parent_lease() {
+  Archive a;
+  KirinoDVRSnapshot *old = nullptr;
+  CHECK_EQ(kirino_dvr_snapshot(a.handle, &old), KIRINO_OK);
+  auto old_view = *kirino_dvr_snapshot_view(old);
+  auto before = a.handle->budget->used();
+  auto snapshots = a.handle->snapshots;
+  a.handle->snapshots = std::make_shared<kirino::dvr::Budget>(1);
+  KirinoDVRSnapshot *failed = nullptr;
+  CHECK_EQ(kirino_dvr_snapshot(a.handle, &failed), KIRINO_LIMIT);
+  CHECK_EQ(failed, nullptr);
+  CHECK_EQ(a.handle->budget->used(), before);
+  a.handle->snapshots = snapshots;
+  auto remaining = a.handle->limits.max_total_bytes - a.handle->budget->used();
+  auto blocker = a.handle->budget->reserve(size_t(remaining) - 1);
+  auto occupied = a.handle->budget->used();
+  CHECK_EQ(kirino_dvr_snapshot(a.handle, &failed), KIRINO_LIMIT);
+  CHECK_EQ(failed, nullptr);
+  CHECK_EQ(a.handle->budget->used(), occupied);
+  CHECK_EQ(kirino_dvr_snapshot_view(old)->ranges[0].begin.pts90k, old_view.ranges[0].begin.pts90k);
+  blocker.reset();
+  kirino_dvr_snapshot_release(old);
+}
+
 int main() {
   try {
+    test_default_snapshot_quota_allows_retained_refresh_at_8192_points();
+    test_snapshot_quota_denial_releases_parent_lease();
     test_presented_source_position_requires_exact_scope_and_pes();
     test_clear_invalidates_readers_but_preserves_export_pins();
     test_clear_keeps_recording_cutoff_and_raw_reception();
@@ -279,7 +340,7 @@ int main() {
     test_bootstrap_eviction_does_not_erase_retained_pes_receipt();
     test_receipt_only_entries_obey_index_quota();
     test_evicted_tables_do_not_erase_known_service_pes_receipt();
-    std::cout << "dvr_scope: 10 passed\n";
+    std::cout << "dvr_scope: 12 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

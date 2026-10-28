@@ -110,7 +110,7 @@ void test_past_only_capacity_and_independent_reader_cancellation() {
   }
 }
 
-void test_range_scratch_is_admitted_inside_the_total_budget() {
+void test_range_lookup_avoids_point_sized_scratch_and_obeys_total_budget() {
   KirinoDVRLimits limits{};
   limits.max_total_bytes = 8 * 1024 * 1024;
   limits.max_index_bytes = 2 * 1024 * 1024;
@@ -133,8 +133,14 @@ void test_range_scratch_is_admitted_inside_the_total_budget() {
   KirinoDVRReaderResult reader{};
   auto target = KirinoTime{90000 + 999 * 3003, 90000, 0, true};
   CHECK_EQ(kirino_remote_cache_reader_create(c, target, &reader), KIRINO_OK);
+  CHECK(reader.reader);
+  kirino_dvr_reader_release(reader.reader);
+  reader = {};
+  auto remainder = c->budget->reserve(65535);
+  CHECK_EQ(kirino_remote_cache_reader_create(c, target, &reader), KIRINO_OK);
   CHECK_EQ(reader.reason, KIRINO_DVR_LIMIT);
   CHECK(!reader.reader);
+  remainder.reset();
   credit.reset();
   CHECK_EQ(kirino_remote_cache_reader_create(c, target, &reader), KIRINO_OK);
   CHECK(reader.reader);
@@ -146,7 +152,7 @@ int main() {
   try {
     test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive();
     test_past_only_capacity_and_independent_reader_cancellation();
-    test_range_scratch_is_admitted_inside_the_total_budget();
+    test_range_lookup_avoids_point_sized_scratch_and_obeys_total_budget();
     std::cout << "remote_cache: 3 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

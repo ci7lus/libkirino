@@ -361,31 +361,61 @@ void TransportIndex::observe(std::span<const uint8_t> packet, uint64_t offset, u
   }
 }
 
-std::vector<KirinoDVRRange> TransportIndex::ranges(uint64_t begin, uint64_t end_offset) const {
-  std::vector<KirinoDVRRange> result;
-  result.reserve(points_.size());
-  for (const auto &point : points_) {
-    if (!point.has_bootstrap(begin, end_offset))
+size_t TransportIndex::visit_ranges(uint64_t begin, uint64_t end_offset, void *context,
+                                    void (*emit)(void *, const KirinoDVRRange &)) const {
+  auto eligible = [&](const AccessPoint &p) {
+    return p.has_bootstrap(begin, end_offset) && p.position.pts90k != INT64_MAX;
+  };
+  auto same = [](const AccessPoint &a, const AccessPoint &b) {
+    return a.position.service.value == b.position.service.value &&
+           a.position.timeline_epoch == b.position.timeline_epoch;
+  };
+  size_t count = 0;
+  for (auto first = points_.begin(); first != points_.end(); ++first) {
+    if (!eligible(*first) || !first->playback_accessible())
       continue;
-    auto found = std::find_if(result.begin(), result.end(), [&](const auto &r) {
-      return r.begin.service.value == point.position.service.value &&
-             r.begin.timeline_epoch == point.position.timeline_epoch;
-    });
-    auto end = point.position;
-    if (end.pts90k == INT64_MAX)
+    if (std::any_of(points_.begin(), first, [&](const auto &p) {
+          return eligible(p) && p.playback_accessible() && same(p, *first);
+        }))
       continue;
-    ++end.pts90k;
-    if (found == result.end()) {
-      if (point.playback_accessible())
-        result.push_back({point.position, end});
-    } else {
-      if (point.playback_accessible() && point.position.pts90k < found->begin.pts90k)
-        found->begin = point.position;
-      if (end.pts90k > found->end.pts90k)
-        found->end = end;
+    KirinoDVRRange range{first->position, first->position};
+    ++range.end.pts90k;
+    for (auto point = std::next(first); point != points_.end(); ++point) {
+      if (!eligible(*point) || !same(*point, *first))
+        continue;
+      if (point->playback_accessible() && point->position.pts90k < range.begin.pts90k)
+        range.begin = point->position;
+      if (point->position.pts90k >= range.end.pts90k) {
+        range.end = point->position;
+        ++range.end.pts90k;
+      }
     }
+    if (emit)
+      emit(context, range);
+    ++count;
   }
-  return result;
+  return count;
+}
+
+size_t TransportIndex::range_count(uint64_t begin, uint64_t end) const {
+  return visit_ranges(begin, end, nullptr, nullptr);
+}
+
+void TransportIndex::copy_ranges(uint64_t begin, uint64_t end,
+                                 std::span<KirinoDVRRange> out) const {
+  struct Destination {
+    std::span<KirinoDVRRange> out;
+    size_t used = 0;
+  } destination{out};
+
+  visit_ranges(begin, end, &destination, [](void *context, const KirinoDVRRange &range) {
+    auto &d = *static_cast<Destination *>(context);
+    if (d.used == d.out.size())
+      throw api::Error{KIRINO_INVALID_DATA};
+    d.out[d.used++] = range;
+  });
+  if (destination.used != out.size())
+    throw api::Error{KIRINO_INVALID_DATA};
 }
 
 const AccessPoint *TransportIndex::find(const KirinoDVRPosition &pos) const {

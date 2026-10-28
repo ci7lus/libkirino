@@ -327,14 +327,15 @@ KirinoStatus kirino_dvr_snapshot(KirinoDVR *d, KirinoDVRSnapshot **out) {
     return KIRINO_INVALID_DATA;
   std::lock_guard lock(d->mutex);
   return kirino::api::boundary([&] {
-    auto count = d->index ? d->index->points().size() : 0;
+    auto count = d->index ? d->index->range_count(d->read_begin(), d->read_end()) : 0;
     if (count > (SIZE_MAX - sizeof(KirinoDVRSnapshot)) / sizeof(KirinoDVRRange))
       return KIRINO_LIMIT;
     auto bytes = sizeof(KirinoDVRSnapshot) + count * sizeof(KirinoDVRRange);
     auto parent = d->budget->reserve(bytes);
     auto quota = d->snapshots->reserve(bytes);
-    auto ranges =
-        d->index ? d->index->ranges(d->read_begin(), d->read_end()) : std::vector<KirinoDVRRange>{};
+    auto ranges = count ? std::make_unique<KirinoDVRRange[]>(count) : nullptr;
+    if (d->index)
+      d->index->copy_ranges(d->read_begin(), d->read_end(), {ranges.get(), count});
     auto snapshot = std::make_unique<KirinoDVRSnapshot>();
     snapshot->parent_lease = std::move(parent);
     snapshot->snapshot_lease = std::move(quota);
@@ -346,8 +347,8 @@ KirinoStatus kirino_dvr_snapshot(KirinoDVR *d, KirinoDVRSnapshot **out) {
                       d->index ? d->index->revision() : 0,
                       d->read_begin(),
                       d->read_end(),
-                      snapshot->ranges.data(),
-                      snapshot->ranges.size(),
+                      snapshot->ranges.get(),
+                      count,
                       d->reason,
                       d->finished,
                       d->budget->storage() + (d->index ? d->index->resident_bytes() : 0),
@@ -376,7 +377,7 @@ void kirino_dvr_snapshot_release(KirinoDVRSnapshot *s) {
 
 KirinoStatus kirino_dvr_position(const KirinoDVRSnapshot *s, size_t index, KirinoTime time,
                                  KirinoDVRPosition *out) {
-  if (!s || !out || index >= s->ranges.size() || !time.valid || time.timescale <= 0)
+  if (!s || !out || index >= s->view.range_count || !time.valid || time.timescale <= 0)
     return KIRINO_INVALID_DATA;
   const auto &range = s->ranges[index];
   if (time.epoch && time.epoch != range.begin.timeline_epoch)

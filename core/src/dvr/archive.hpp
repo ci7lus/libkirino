@@ -59,6 +59,6 @@ struct KirinoDVRBytes {
 struct KirinoDVRSnapshot {
   std::atomic<size_t> references{1};
   std::shared_ptr<kirino::dvr::Lease> parent_lease, snapshot_lease;
-  std::vector<KirinoDVRRange> ranges;
+  std::unique_ptr<KirinoDVRRange[]> ranges;
   KirinoDVRSnapshotView view{};
 };

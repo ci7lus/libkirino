@@ -15,7 +15,8 @@ struct KirinoDVRReader {
   std::shared_ptr<kirino::dvr::Lease> parent_lease, reader_lease;
   KirinoDVRReader(KirinoDVR *, KirinoDVRPosition, KirinoDVRClockBinding);
 
-  explicit KirinoDVRReader(std::unique_ptr<kirino::dvr::RemoteReader> r) : remote(std::move(r)) {}
+  explicit KirinoDVRReader(std::unique_ptr<kirino::dvr::RemoteReader> r) noexcept
+      : remote(std::move(r)) {}
 
   ~KirinoDVRReader();
   KirinoReadResult read(uint8_t *, size_t);

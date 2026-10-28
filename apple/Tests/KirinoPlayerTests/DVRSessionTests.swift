@@ -6,6 +6,49 @@ import XCTest
 @testable import KirinoPlayer
 
 final class DVRSessionTests: XCTestCase, @unchecked Sendable {
+  func testRetainedSnapshotAllowsRefreshWithDefaultQuota() async throws {
+    let part = dvrTransport()
+    var body = Data()
+    for index in 0..<512 {
+      body.append(dvrShiftedTimestamps(part, ticks: UInt64(index * 16 * 90000)))
+    }
+    let server = try HTTPFixtureServer(.persistent, body: body)
+    let input = try LiveInputSession(
+      request: .init(url: server.url, kind: .live),
+      configuration: .init(maxTotalBytes: 64 << 20, dvrIngressBytes: 16 << 20))
+    let dvr = try DVRSession(
+      configuration: .init(
+        buffers: .init(pastBufferBytes: 16 << 20, futureBufferBytes: 16 << 20),
+        resourceLimits: .init(maxTotalBytes: 40 << 20)))
+    addTeardownBlock {
+      _ = await dvr.cancel()
+      server.stop()
+    }
+    try await dvr.start(input)
+    var latest: DVRSnapshot? = try await dvr.snapshot()
+    let deadline = ContinuousClock.now + .seconds(5)
+    while latest!.retainedEnd < UInt64(body.count - 188), ContinuousClock.now < deadline {
+      latest = try await dvr.snapshot()
+      await Task.yield()
+    }
+    XCTAssertGreaterThanOrEqual(latest!.retainedEnd, UInt64(body.count - 188))
+    XCTAssertEqual(latest!.ranges.count, 1)
+    let native = await dvr.native
+    let scope = try XCTUnwrap(native)
+    var before = KirinoDVRMemoryUsage()
+    _ = kirino_dvr_memory_usage(scope.handle, &before)
+    var held: [DVRSnapshot] = []
+    for _ in 0..<3 { held.append(try await dvr.snapshot()) }
+    XCTAssertEqual(held.map { $0.ranges.count }, [1, 1, 1])
+    var during = KirinoDVRMemoryUsage()
+    _ = kirino_dvr_memory_usage(scope.handle, &during)
+    held.removeAll()
+    var after = KirinoDVRMemoryUsage()
+    _ = kirino_dvr_memory_usage(scope.handle, &after)
+    XCTAssertGreaterThan(during.used_bytes, before.used_bytes)
+    XCTAssertEqual(after.used_bytes, before.used_bytes)
+    latest = nil
+  }
   func testPastBytesZeroDisablesDVRButNotExplicitRecording() async throws {
     let server = try HTTPFixtureServer(.persistentDelayed, size: 32768, initialBytes: 4096)
     defer { server.stop() }

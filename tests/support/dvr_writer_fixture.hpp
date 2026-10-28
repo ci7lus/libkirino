@@ -51,7 +51,7 @@ struct Archive {
   size_t fed = 0;
 
   explicit Archive(KirinoDVRLimits l = write_limits()) {
-    CHECK_EQ(kirino_dvr_create(nullptr, &l, &handle), KIRINO_OK);
+    CHECK_EQ(kirino_dvr_create(nullptr, &l, &handle, nullptr), KIRINO_OK);
     for (unsigned n = 0; n < 5; ++n) {
       input.headers();
       input.pcr(90000 + n * 90000);
@@ -59,7 +59,7 @@ struct Archive {
     }
     feed();
     KirinoDVRSnapshot *s = nullptr;
-    CHECK_EQ(kirino_dvr_snapshot(handle, &s), KIRINO_OK);
+    CHECK_EQ(kirino_dvr_snapshot(handle, &s, nullptr), KIRINO_OK);
     auto v = kirino_dvr_snapshot_view(s);
     CHECK_GT(v->range_count, 0u);
     range = v->ranges[0];
@@ -67,8 +67,9 @@ struct Archive {
   }
 
   void feed() {
-    CHECK_EQ(kirino_dvr_feed(handle, input.bytes.data() + fed, input.bytes.size() - fed, fed),
-             KIRINO_OK);
+    CHECK_EQ(
+        kirino_dvr_feed(handle, input.bytes.data() + fed, input.bytes.size() - fed, fed, nullptr),
+        KIRINO_OK);
     fed = input.bytes.size();
   }
 
@@ -77,10 +78,10 @@ struct Archive {
 
 inline KirinoTSWriteResult *drain(KirinoTSWriteJob *job) {
   for (unsigned n = 0; n < 10000; ++n) {
-    auto status = kirino_ts_write_job_step(job);
+    auto status = kirino_ts_write_job_step(job, nullptr);
     if (status == KIRINO_END) {
       KirinoTSWriteResult *result = nullptr;
-      CHECK_EQ(kirino_ts_write_job_result(job, &result), KIRINO_OK);
+      CHECK_EQ(kirino_ts_write_job_result(job, &result, nullptr), KIRINO_OK);
       return result;
     }
     CHECK(status == KIRINO_OK || status == KIRINO_AGAIN);

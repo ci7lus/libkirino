@@ -9,17 +9,20 @@ final class RemoteRecordingCache: @unchecked Sendable {
     self.identity = identity
     var limits = try configuration.native
     var value: OpaquePointer?
-    try checkDVR(
-      kirino_remote_cache_create(
-        identity.handle,
-        UInt64(configuration.buffers.pastBufferBytes), &limits, &value))
-    guard let value else { throw DVRFailure.limit }
+    var detail = KirinoDVRFailureDetail()
+    let result = kirino_remote_cache_create(
+      identity.handle,
+      UInt64(configuration.buffers.pastBufferBytes), &limits, &value, &detail)
+    try checkDVRResult(result, operation: .cache, stage: .nativeCreate, detail: detail)
+    guard let value else {
+      throw DVRFailure.precondition(.unavailable, operation: .cache, stage: .nativeCreate)
+    }
     handle = value
   }
   func feed(_ data: Data, at offset: UInt64) {
     _ = data.withUnsafeBytes {
       kirino_remote_cache_feed(
-        handle, $0.bindMemory(to: UInt8.self).baseAddress, data.count, offset)
+        handle, $0.bindMemory(to: UInt8.self).baseAddress, data.count, offset, nil)
     }
   }
   func copy(at offset: UInt64, maximum: Int) -> InputRead? {
@@ -35,9 +38,10 @@ final class RemoteRecordingCache: @unchecked Sendable {
     var result = KirinoDVRReaderResult()
     let requested = KirinoTime(
       value: time.value, timescale: time.timescale, epoch: 0, valid: time.valid)
-    let status = kirino_remote_cache_reader_create(handle, requested, &result)
-    if status == KIRINO_LIMIT { return nil }
-    try checkDVR(status)
+    var detail = KirinoDVRFailureDetail()
+    let status = kirino_remote_cache_reader_create(handle, requested, &result, &detail)
+    if status == KIRINO_LIMIT || detail.native_status == KIRINO_LIMIT { return nil }
+    try checkDVRResult(status, operation: .cache, stage: .readerCreate, detail: detail)
     guard let reader = result.reader else { return nil }
     return RemoteCacheReader(handle: reader, cache: self, clock: DVRClockBinding(result.clock))
   }

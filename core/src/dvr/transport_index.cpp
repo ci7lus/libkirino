@@ -30,8 +30,8 @@ uint64_t ProgramTableReceipt::begin() const {
 TransportIndex::TransportIndex(KirinoSourceIdentity *identity, uint64_t id,
                                const KirinoDVRLimits &limits, std::shared_ptr<Budget> budget)
     : limits_(limits), dvr_id_(id), source_(kirino_source_identity_id(identity)),
-      parent_(std::move(budget)),
-      metadata_(std::make_shared<Budget>(size_t(limits.max_index_bytes))) {
+      parent_(std::move(budget)), metadata_(std::make_shared<Budget>(size_t(limits.max_index_bytes),
+                                                                     KIRINO_DVR_RESOURCE_INDEX)) {
   if (!limits.max_index_bytes || !limits.max_index_entries || !limits.max_snapshot_bytes)
     throw api::Error{KIRINO_INVALID_DATA};
   allocation_ = parent_->reserve(size_t(limits.max_index_bytes), LeaseKind::reservation);
@@ -146,7 +146,8 @@ void TransportIndex::boundary(Program &p) {
   if (p.epoch == UINT64_MAX)
     throw api::Error{KIRINO_LIMIT};
   if (boundaries_.size() >= limits_.max_index_entries)
-    throw api::Error{KIRINO_LIMIT};
+    throw ResourceError(KIRINO_DVR_RESOURCE_INDEX, KIRINO_DVR_UNIT_COUNT, 1, boundaries_.size(),
+                        limits_.max_index_entries);
   boundaries_.push_back(
       {p.service, p.epoch, current_offset_, metadata_->reserve(sizeof(Boundary) + 64)});
   ++p.epoch;
@@ -233,7 +234,8 @@ void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint
     }
   }
   if (protected_window_ && points_.size() >= limits_.max_index_entries)
-    throw api::Error{KIRINO_LIMIT};
+    throw ResourceError(KIRINO_DVR_RESOURCE_INDEX, KIRINO_DVR_UNIT_COUNT, 1, points_.size(),
+                        limits_.max_index_entries);
   while (points_.size() >= limits_.max_index_entries)
     points_.pop_front();
   auto charge = metadata_->reserve(sizeof(AccessPoint) + 64);

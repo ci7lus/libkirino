@@ -37,7 +37,9 @@ namespace kirino::dvr {
 KirinoStatus admit_write_locked(KirinoDVR *, const KirinoDVRRange *, const char *,
                                 const KirinoTSWriteOptions *, const FileOps &, uint64_t begin,
                                 uint64_t end, const AccessPoint *,
-                                std::shared_ptr<RecordingIngress>, KirinoTSWriteJob **);
+                                std::shared_ptr<RecordingIngress>, KirinoTSWriteJob **,
+                                KirinoDVRFailureDetail *detail);
 KirinoStatus export_create(KirinoDVR *, const KirinoDVRRange *, const char *,
-                           const KirinoTSWriteOptions *, const FileOps &, KirinoTSWriteJob **);
+                           const KirinoTSWriteOptions *, const FileOps &, KirinoTSWriteJob **,
+                           KirinoDVRFailureDetail *detail);
 } // namespace kirino::dvr

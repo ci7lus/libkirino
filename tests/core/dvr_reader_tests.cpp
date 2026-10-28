@@ -26,12 +26,12 @@ KirinoDVRLimits reader_limits(uint64_t past = 188 * 64, uint64_t future = 188 * 
 
 KirinoDVR *create(const KirinoDVRLimits &l) {
   KirinoDVR *d = nullptr;
-  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, nullptr), KIRINO_OK);
   return d;
 }
 
 void append(KirinoDVR *d, const Stream &s, size_t &at) {
-  CHECK_EQ(kirino_dvr_feed(d, s.bytes.data() + at, s.bytes.size() - at, at), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_feed(d, s.bytes.data() + at, s.bytes.size() - at, at, nullptr), KIRINO_OK);
   at = s.bytes.size();
 }
 
@@ -53,7 +53,7 @@ void test_fixed_window_preserves_past_and_counts_existing_lookahead() {
   append(d, s, at);
   auto pos = d->index->points().back().position;
   KirinoDVRWindowResult w{};
-  CHECK_EQ(kirino_dvr_enter(d, &pos, &w), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_enter(d, &pos, &w, nullptr), KIRINO_OK);
   CHECK_EQ(w.state, KIRINO_DVR_ACTIVE);
   CHECK_EQ(w.begin_offset, 12u * 188);
   CHECK_EQ(w.limit_offset, 24u * 188);
@@ -64,7 +64,7 @@ void test_fixed_window_preserves_past_and_counts_existing_lookahead() {
     s.add(0x1fff, {});
   append(d, s, at);
   KirinoDVRSnapshot *snap = nullptr;
-  CHECK_EQ(kirino_dvr_snapshot(d, &snap), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_snapshot(d, &snap, nullptr), KIRINO_OK);
   auto v = kirino_dvr_snapshot_view(snap);
   CHECK_EQ(v->window.state, KIRINO_DVR_SEALED);
   CHECK_EQ(v->retained_end, 24u * 188);
@@ -72,7 +72,7 @@ void test_fixed_window_preserves_past_and_counts_existing_lookahead() {
   Bytes after(8 * 188);
   CHECK_EQ(d->store->copy(12 * 188, after), after.size());
   CHECK_EQ(before, after);
-  CHECK_EQ(kirino_dvr_resume_rolling(d), KIRINO_END);
+  CHECK_EQ(kirino_dvr_resume_rolling(d, nullptr), KIRINO_END);
   kirino_dvr_snapshot_release(snap);
   kirino_dvr_release(d);
 }
@@ -85,7 +85,7 @@ void test_reader_tail_wait_finish_cancel() {
   append(d, s, at);
   auto pos = d->index->points().back().position;
   KirinoDVRReaderResult out{};
-  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out, nullptr), KIRINO_OK);
   CHECK(out.reader);
   auto source = kirino_dvr_reader_source(out.reader);
   Bytes bytes(20000);
@@ -115,10 +115,10 @@ void test_reader_admission_rechecks_identity_and_eviction() {
   KirinoDVRReaderResult out{};
   auto wrong = pos;
   ++wrong.source.value;
-  CHECK_EQ(kirino_dvr_reader_create(d, &wrong, &out), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &wrong, &out, nullptr), KIRINO_OK);
   CHECK_EQ(out.reason, KIRINO_DVR_STALE_IDENTITY);
   CHECK(!out.reader);
-  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out, nullptr), KIRINO_OK);
   CHECK(out.reader);
   for (unsigned n = 0; n < 30; ++n)
     s.add(0x1fff, {});
@@ -139,12 +139,12 @@ void test_zero_future_seals_at_presented_pes_end() {
   append(d, s, at);
   auto pos = d->index->points().back().position;
   KirinoDVRWindowResult w{};
-  CHECK_EQ(kirino_dvr_enter(d, &pos, &w), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_enter(d, &pos, &w, nullptr), KIRINO_OK);
   CHECK_EQ(w.state, KIRINO_DVR_SEALED);
   CHECK_EQ(w.limit_offset, 20u * 188);
   CHECK_EQ(w.accepted_end, 20u * 188);
   KirinoDVRReaderResult out{};
-  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out, nullptr), KIRINO_OK);
   CHECK(out.reader);
   auto src = kirino_dvr_reader_source(out.reader);
   Bytes data(20000);
@@ -162,13 +162,13 @@ void test_reader_never_crosses_timeline_boundary() {
   append(d, s, at);
   auto pos = d->index->points().back().position;
   KirinoDVRReaderResult out{};
-  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out, nullptr), KIRINO_OK);
   CHECK(out.reader);
   auto src = kirino_dvr_reader_source(out.reader);
   Bytes bytes(20000);
   CHECK_EQ(src.read(src.context, bytes.data(), bytes.size()).status, KIRINO_OK);
   Bytes damage(188, 0);
-  CHECK_EQ(kirino_dvr_feed(d, damage.data(), damage.size(), at), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_feed(d, damage.data(), damage.size(), at, nullptr), KIRINO_OK);
   auto waiter = std::async(std::launch::async,
                            [&] { return src.read(src.context, bytes.data(), bytes.size()); });
   bool ready = waiter.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
@@ -190,7 +190,7 @@ void test_owner_cancel_stops_reader_with_pending_bytes() {
   append(d, s, at);
   auto pos = d->index->points().back().position;
   KirinoDVRReaderResult out{};
-  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out, nullptr), KIRINO_OK);
   CHECK(out.reader);
   kirino_dvr_cancel(d);
   auto src = kirino_dvr_reader_source(out.reader);
@@ -208,11 +208,11 @@ void test_reader_limit_and_retained_source_lifetime() {
   append(d, s, at);
   auto pos = d->index->points().back().position;
   KirinoDVRReaderResult a{}, b{}, c{};
-  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &a), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &a, nullptr), KIRINO_OK);
   CHECK(a.reader);
-  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &b), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &b, nullptr), KIRINO_OK);
   CHECK(b.reader);
-  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &c), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &c, nullptr), KIRINO_OK);
   CHECK(!c.reader);
   CHECK_EQ(c.reason, KIRINO_DVR_LIMIT);
   auto src = kirino_dvr_reader_source(a.reader);
@@ -238,7 +238,7 @@ void test_bootstrap_before_epoch_boundary_is_not_admitted() {
   append(d, s, at);
   auto newest = d->index->points().back().position;
   KirinoDVRReaderResult unavailable{};
-  CHECK_EQ(kirino_dvr_reader_create(d, &newest, &unavailable), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &newest, &unavailable, nullptr), KIRINO_OK);
   CHECK_EQ(unavailable.reason, KIRINO_DVR_INSUFFICIENT_BOOTSTRAP);
   CHECK_EQ(unavailable.reader, nullptr);
   s.headers();
@@ -247,7 +247,8 @@ void test_bootstrap_before_epoch_boundary_is_not_admitted() {
   append(d, s, at);
   CHECK_EQ(d->index->points().back().position.pts90k, 690000);
   KirinoDVRReaderResult resumed{};
-  CHECK_EQ(kirino_dvr_reader_create(d, &d->index->points().back().position, &resumed), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &d->index->points().back().position, &resumed, nullptr),
+           KIRINO_OK);
   CHECK_EQ(resumed.reason, KIRINO_DVR_AVAILABLE);
   CHECK(resumed.reader);
   kirino_dvr_reader_release(resumed.reader);
@@ -258,7 +259,7 @@ void test_zero_capacity_returns_disabled() {
   auto d = create(reader_limits(0, 188 * 10));
   KirinoDVRReaderResult out{};
   KirinoDVRPosition pos{};
-  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out, nullptr), KIRINO_OK);
   CHECK_EQ(out.reason, KIRINO_DVR_DISABLED);
   CHECK(!out.reader);
   kirino_dvr_release(d);
@@ -272,9 +273,9 @@ void test_slow_reader_fails_without_stopping_other_consumers() {
   append(d, s, at);
   auto pos = d->index->points().back().position;
   KirinoDVRReaderResult slow{}, fast{};
-  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &slow), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &slow, nullptr), KIRINO_OK);
   CHECK(slow.reader);
-  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &fast), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &fast, nullptr), KIRINO_OK);
   CHECK(fast.reader);
   auto a = kirino_dvr_reader_source(slow.reader), b = kirino_dvr_reader_source(fast.reader);
   Bytes bytes(20000);
@@ -286,7 +287,7 @@ void test_slow_reader_fails_without_stopping_other_consumers() {
     CHECK_EQ(b.read(b.context, bytes.data(), bytes.size()).status, KIRINO_OK);
   }
   CHECK_EQ(a.read(a.context, bytes.data(), bytes.size()).status, KIRINO_LIMIT);
-  CHECK_EQ(kirino_dvr_finish(d, KIRINO_DVR_INPUT_ENDED), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_finish(d, KIRINO_DVR_INPUT_ENDED, nullptr), KIRINO_OK);
   CHECK_EQ(b.read(b.context, bytes.data(), bytes.size()).status, KIRINO_END);
   kirino_dvr_reader_release(slow.reader);
   kirino_dvr_reader_release(fast.reader);
@@ -301,11 +302,11 @@ void test_later_recording_source_failure_does_not_change_sealed_dvr_eof() {
   append(d, s, at);
   auto pos = d->index->points().back().position;
   KirinoDVRWindowResult w{};
-  CHECK_EQ(kirino_dvr_enter(d, &pos, &w), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_enter(d, &pos, &w, nullptr), KIRINO_OK);
   KirinoDVRReaderResult out{};
-  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(d, &pos, &out, nullptr), KIRINO_OK);
   CHECK(out.reader);
-  CHECK_EQ(kirino_dvr_finish(d, KIRINO_DVR_INPUT_FAILED), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_finish(d, KIRINO_DVR_INPUT_FAILED, nullptr), KIRINO_OK);
   auto src = kirino_dvr_reader_source(out.reader);
   Bytes data(20000);
   CHECK_EQ(src.read(src.context, data.data(), data.size()).status, KIRINO_OK);

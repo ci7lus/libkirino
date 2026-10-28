@@ -131,15 +131,18 @@ public struct PlaybackDiagnostic: Sendable, Equatable {
   public let code: Int32
   public let recoverable: Bool
   public let limitReached: Bool
+  public let dvrContext: DVRFailureContext?
   public let origin: PlaybackDiagnosticOrigin
   public let context: PlaybackFailureContext?
   public init(
     code: Int32, recoverable: Bool, limitReached: Bool,
-    origin: PlaybackDiagnosticOrigin = .unknown, context: PlaybackFailureContext? = nil
+    origin: PlaybackDiagnosticOrigin = .unknown, context: PlaybackFailureContext? = nil,
+    dvrContext: DVRFailureContext? = nil
   ) {
     self.code = code
     self.recoverable = recoverable
     self.limitReached = limitReached
+    self.dvrContext = dvrContext
     self.origin = origin
     self.context = context
   }

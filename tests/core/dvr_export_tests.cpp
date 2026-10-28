@@ -12,8 +12,9 @@ void test_export_preserves_all_pid_packets_without_synthetic_prefix() {
   Archive a;
   KirinoTSWriteJob *job = nullptr;
   KirinoTSWriteOptions options{};
-  CHECK_EQ(kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), &options, &job),
-           KIRINO_OK);
+  CHECK_EQ(
+      kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), &options, &job, nullptr),
+      KIRINO_OK);
   CHECK(job);
   CHECK(!std::filesystem::exists(dir.file()));
   auto result = drain(job);
@@ -38,7 +39,7 @@ void test_export_admission_precedes_exclusive_create() {
   KirinoTSWriteOptions options{};
   auto wrong = a.range;
   ++wrong.end.timeline_epoch;
-  CHECK_EQ(kirino_dvr_export_create(a.handle, &wrong, dir.file().c_str(), &options, &job),
+  CHECK_EQ(kirino_dvr_export_create(a.handle, &wrong, dir.file().c_str(), &options, &job, nullptr),
            KIRINO_INVALID_DATA);
   CHECK(!job);
   CHECK(!std::filesystem::exists(dir.file()));
@@ -47,8 +48,9 @@ void test_export_admission_precedes_exclusive_create() {
     f << "original";
   }
   auto original = read_file(dir.file());
-  CHECK_EQ(kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), &options, &job),
-           KIRINO_OK);
+  CHECK_EQ(
+      kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), &options, &job, nullptr),
+      KIRINO_OK);
   auto result = drain(job);
   CHECK_EQ(kirino_ts_write_result_view(result)->end, KIRINO_TS_OPEN_FAILED);
   CHECK_EQ(read_file(dir.file()), original);
@@ -66,8 +68,9 @@ void test_export_pin_survives_eviction_without_blocking_feed() {
   KirinoTSWriteJob *job = nullptr;
   KirinoTSWriteOptions options{};
   auto expected = a.input.bytes;
-  CHECK_EQ(kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), &options, &job),
-           KIRINO_OK);
+  CHECK_EQ(
+      kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), &options, &job, nullptr),
+      KIRINO_OK);
   for (unsigned n = 0; n < 100; ++n)
     a.input.add(0x1fff, {});
   a.feed();
@@ -83,8 +86,9 @@ void test_cancel_before_first_step_creates_no_file() {
   Archive a;
   KirinoTSWriteJob *job = nullptr;
   KirinoTSWriteOptions options{};
-  CHECK_EQ(kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), &options, &job),
-           KIRINO_OK);
+  CHECK_EQ(
+      kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), &options, &job, nullptr),
+      KIRINO_OK);
   kirino_ts_write_job_cancel(job);
   auto result = drain(job);
   CHECK_EQ(kirino_ts_write_result_view(result)->end, KIRINO_TS_CANCELLED);
@@ -99,8 +103,9 @@ void test_completed_job_does_not_retain_entire_archive() {
   KirinoTSWriteJob *job = nullptr;
   KirinoTSWriteOptions options{};
   auto budget = a.handle->budget;
-  CHECK_EQ(kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), &options, &job),
-           KIRINO_OK);
+  CHECK_EQ(
+      kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), &options, &job, nullptr),
+      KIRINO_OK);
   auto result = drain(job);
   kirino_dvr_release(a.handle);
   a.handle = nullptr;
@@ -176,7 +181,7 @@ void test_short_write_enospc_flush_close_and_cancel_results() {
     KirinoTSWriteOptions options{mode == 4};
     Faults fault{mode};
     CHECK_EQ(kirino::dvr::export_create(a.handle, &a.range, dir.file().c_str(), &options,
-                                        fault.ops(), &job),
+                                        fault.ops(), &job, nullptr),
              KIRINO_OK);
     CHECK_EQ(fault.opens, 0);
     auto result = drain(job);
@@ -209,7 +214,7 @@ void test_normalized_export_and_pin_limit() {
     kirino_dvr_release(a.handle);
     a.handle = nullptr;
     auto l = write_limits();
-    CHECK_EQ(kirino_dvr_create(nullptr, &l, &a.handle), KIRINO_OK);
+    CHECK_EQ(kirino_dvr_create(nullptr, &l, &a.handle, nullptr), KIRINO_OK);
     Bytes wrapped;
     for (size_t n = 0; n < original.size(); n += 188) {
       if (stride == 192)
@@ -218,15 +223,16 @@ void test_normalized_export_and_pin_limit() {
       if (stride == 204)
         wrapped.insert(wrapped.end(), 16, 0);
     }
-    CHECK_EQ(kirino_dvr_feed(a.handle, wrapped.data(), wrapped.size(), 0), KIRINO_OK);
+    CHECK_EQ(kirino_dvr_feed(a.handle, wrapped.data(), wrapped.size(), 0, nullptr), KIRINO_OK);
     KirinoDVRSnapshot *s = nullptr;
-    CHECK_EQ(kirino_dvr_snapshot(a.handle, &s), KIRINO_OK);
+    CHECK_EQ(kirino_dvr_snapshot(a.handle, &s, nullptr), KIRINO_OK);
     a.range = kirino_dvr_snapshot_view(s)->ranges[0];
     kirino_dvr_snapshot_release(s);
     KirinoTSWriteJob *job = nullptr;
     KirinoTSWriteOptions options{true};
-    CHECK_EQ(kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), &options, &job),
-             KIRINO_OK);
+    CHECK_EQ(
+        kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), &options, &job, nullptr),
+        KIRINO_OK);
     auto result = drain(job);
     CHECK_EQ(read_file(dir.file()), original);
     CHECK(kirino_ts_write_result_view(result)->storage_sync_completed);
@@ -239,7 +245,7 @@ void test_normalized_export_and_pin_limit() {
   Archive a(l);
   auto before = a.handle->budget->used();
   KirinoTSWriteJob *job = nullptr;
-  CHECK_EQ(kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), nullptr, &job),
+  CHECK_EQ(kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), nullptr, &job, nullptr),
            KIRINO_LIMIT);
   CHECK(!job);
   CHECK(!std::filesystem::exists(dir.file()));
@@ -271,9 +277,11 @@ void test_blocked_write_does_not_hold_receive_lock_and_cancel_finishes_inflight(
       }
       return ::write(fd, p, n);
     };
-    CHECK_EQ(kirino::dvr::export_create(a.handle, &a.range, dir.file().c_str(), nullptr, ops, &job),
+    CHECK_EQ(kirino::dvr::export_create(a.handle, &a.range, dir.file().c_str(), nullptr, ops, &job,
+                                        nullptr),
              KIRINO_OK);
-    auto worker = std::async(std::launch::async, [&] { return kirino_ts_write_job_step(job); });
+    auto worker =
+        std::async(std::launch::async, [&] { return kirino_ts_write_job_step(job, nullptr); });
     gate.entered.get_future().wait();
     auto receiver = std::async(std::launch::async, [&] {
       for (unsigned n = 0; n < 40; ++n)

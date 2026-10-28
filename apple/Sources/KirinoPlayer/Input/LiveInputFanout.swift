@@ -76,14 +76,41 @@ final class LiveInputBudget: @unchecked Sendable {
   private var peak = 0
   private var probes: [UUID: @Sendable () -> Int] = [:]
   init(_ maximum: Int) { self.maximum = maximum }
-  func reserve(_ bytes: Int, resident: Bool = true) throws -> LiveInputReservation {
-    try lock.withLock {
-      guard bytes >= 0, bytes <= maximum - used else { throw InputFailure.noMemory }
+  private enum Admission {
+    case granted(LiveInputReservation)
+    case denied(DVRResourceFailure)
+  }
+  private func admit(_ bytes: Int, resident: Bool) -> Admission {
+    lock.withLock {
+      guard bytes >= 0, bytes <= maximum - used else {
+        return .denied(
+          .init(
+            kind: .inputTotal, requested: UInt64(clamping: bytes),
+            used: UInt64(used), limit: UInt64(maximum)))
+      }
       used += bytes
       peak = max(peak, used)
       let id = UUID()
       probes[id] = { resident ? bytes : 0 }
-      return LiveInputReservation(self, bytes, id)
+      return .granted(LiveInputReservation(self, bytes, id))
+    }
+  }
+  func reserve(_ bytes: Int, resident: Bool = true) throws -> LiveInputReservation {
+    switch admit(bytes, resident: resident) {
+    case .granted(let reservation): return reservation
+    case .denied: throw InputFailure.noMemory
+    }
+  }
+  func reserveForDVR(
+    _ bytes: Int, resident: Bool = true,
+    operation: DVROperation, stage: DVRFailureStage
+  ) throws -> LiveInputReservation {
+    switch admit(bytes, resident: resident) {
+    case .granted(let reservation): return reservation
+    case .denied(let resource):
+      throw DVRFailure(
+        context: .init(
+          operation: operation, stage: stage, cause: .input(.noMemory), resource: resource))
     }
   }
   func setProbe(_ id: UUID, _ probe: @escaping @Sendable () -> Int) {

@@ -19,6 +19,20 @@ public struct LiveInputStatistics: Sendable {
   public let residentBytes, reservedBytes, peakBytes: Int
   public let subscriberQueueBytes: Int
 }
+enum LiveReceptionState: Sendable, Equatable {
+  case absent
+  case receiving(source: PlaybackSourceID, revision: UInt64)
+  case ended(revision: UInt64)
+  case failed(revision: UInt64, DVRInputFailureReason)
+}
+private final class LiveReceptionEnd: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: LiveReceptionState?
+  func finish(_ value: LiveReceptionState) {
+    lock.withLock { if self.value == nil { self.value = value } }
+  }
+  var state: LiveReceptionState? { lock.withLock { value } }
+}
 private final class LiveConnection: @unchecked Sendable {
   #if DEBUG
     func publishDiagnostic(
@@ -44,15 +58,21 @@ private final class LiveConnection: @unchecked Sendable {
   let input: HTTPInput
   let identity: SourceIdentity
   let fanout = LiveInputFanout()
+  let terminal = LiveReceptionEnd()
   let reservation: LiveInputReservation
   let revision: UInt64
   var opening: Task<InputCapabilities, Error>?
   var pump: Task<Void, Never>?
   init(
     request: HTTPRequest, configuration: LiveInputConfiguration,
-    budget: LiveInputBudget, revision: UInt64, connectionTimeout: TimeInterval
+    budget: LiveInputBudget, revision: UInt64, connectionTimeout: TimeInterval, forDVR: Bool
   ) throws {
-    reservation = try budget.reserve(configuration.inputBufferBytes)
+    if forDVR {
+      reservation = try budget.reserveForDVR(
+        configuration.inputBufferBytes, operation: .start, stage: .captureAttach)
+    } else {
+      reservation = try budget.reserve(configuration.inputBufferBytes)
+    }
     input = HTTPInput(
       request: request, capacity: configuration.inputBufferBytes,
       connectionTimeout: connectionTimeout)
@@ -68,7 +88,9 @@ public actor LiveInputSession {
   let request: HTTPRequest
   private weak var dvr: DVRSession?
   func registerDVR(_ owner: DVRSession) throws {
-    guard dvr == nil || dvr === owner else { throw DVRFailure.invalidOperation }
+    guard dvr == nil || dvr === owner else {
+      throw DVRFailure.precondition(.operationInProgress, operation: .start, stage: .configuration)
+    }
     dvr = owner
   }
   func registeredDVR() -> DVRSession? { dvr }
@@ -116,13 +138,19 @@ public actor LiveInputSession {
     }
     let capacity =
       kind == .livePlayback ? configuration.liveReaderBytes : configuration.dvrIngressBytes
-    let reservation = try budget.reserve(capacity)
+    let reservation: LiveInputReservation
+    if kind == .captureFeed {
+      reservation = try budget.reserveForDVR(capacity, operation: .start, stage: .captureAttach)
+    } else {
+      reservation = try budget.reserve(capacity)
+    }
     if connection == nil {
       guard revision < UInt64.max else { throw InputFailure.noMemory }
       revision += 1
       connection = try LiveConnection(
         request: request, configuration: configuration,
-        budget: budget, revision: revision, connectionTimeout: connectionTimeout)
+        budget: budget, revision: revision, connectionTimeout: connectionTimeout,
+        forDVR: kind == .captureFeed)
       #if DEBUG
         diagnosticPublisher.activate(revision: revision)
       #endif
@@ -160,6 +188,7 @@ public actor LiveInputSession {
                   #endif
                 case .control: continue
                 case .end:
+                  current.terminal.finish(.ended(revision: current.revision))
                   current.fanout.finish()
                   #if DEBUG
                     current.publishDiagnostic(
@@ -168,6 +197,7 @@ public actor LiveInputSession {
                   continuation.resume()
                   return
                 case .failure(let error):
+                  current.terminal.finish(.failed(revision: current.revision, .init(error)))
                   current.fanout.finish(error)
                   #if DEBUG
                     current.publishDiagnostic(
@@ -217,6 +247,11 @@ public actor LiveInputSession {
     }
     closing = joined
     await joined.value
+  }
+  func receptionState() -> LiveReceptionState {
+    guard let connection else { return .absent }
+    return connection.terminal.state
+      ?? .receiving(source: connection.identity.id, revision: connection.revision)
   }
   public func statistics() -> LiveInputStatistics {
     let counts = budget.statistics

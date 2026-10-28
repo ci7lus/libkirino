@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "recording_job.hpp"
+#include "dvr/failure.hpp"
 #include "input/input_internal.hpp"
 #include <algorithm>
 #include <cstring>
@@ -100,7 +101,7 @@ void RecordingIngress::release_storage() {
 
 KirinoStatus record_create(KirinoDVR *d, const KirinoDVRRecordingStart *start, const char *path,
                            const KirinoTSWriteOptions *options, const FileOps &ops,
-                           KirinoTSWriteJob **out) {
+                           KirinoTSWriteJob **out, KirinoDVRFailureDetail *detail) {
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
@@ -111,7 +112,8 @@ KirinoStatus record_create(KirinoDVR *d, const KirinoDVRRecordingStart *start, c
   if (d->finished)
     return KIRINO_END;
   if (d->jobs.size() >= d->limits.max_jobs)
-    return KIRINO_LIMIT;
+    return resource_limit(detail, KIRINO_DVR_RESOURCE_JOB_COUNT, KIRINO_DVR_UNIT_COUNT, 1,
+                          d->jobs.size(), d->limits.max_jobs);
   uint64_t begin = d->received_end;
   const AccessPoint *rap = nullptr;
   KirinoDVRRange request{};
@@ -128,61 +130,69 @@ KirinoStatus record_create(KirinoDVR *d, const KirinoDVRRecordingStart *start, c
     begin = rap->bootstrap->begin;
     request = {pos, pos};
   }
-  return api::boundary([&] {
-    auto capacity64 = d->limits.max_writer_queue_bytes / 188 * 188;
-    if (!capacity64 || capacity64 > SIZE_MAX)
-      return KIRINO_LIMIT;
-    auto ranges = size_t(std::clamp(d->limits.max_index_entries, uint64_t(1), uint64_t(4096)));
-    auto ingress =
-        std::make_shared<RecordingIngress>(d->budget, size_t(capacity64), ranges, d->received_end,
-                                           begin, kirino_source_identity_id(d->identity));
-    if (rap) {
-      if (!d->index->history_intervals(start->position, begin, d->received_end, ingress->intervals,
-                                       ranges))
-        return KIRINO_LIMIT;
-      if (!ingress->intervals.empty())
-        ingress->transport_epoch = ingress->intervals.back().transport_epoch;
-    }
-    ingress->receive_mutex = d->receive_mutex;
-    std::unique_ptr<transport::TSFramer> framer;
-    std::shared_ptr<Lease> normalizer;
-    auto observation = d->normalization_observation;
-    if (!d->framer) {
-      normalizer = d->budget->reserve(sizeof(KirinoDVR) + sizeof(transport::TSFramer));
-      framer = std::make_unique<transport::TSFramer>();
-      auto status = next_acquisition(*d->identity, observation);
-      if (status != KIRINO_OK)
+  return kirino::dvr::boundary(
+      [&] {
+        auto capacity64 = d->limits.max_writer_queue_bytes / 188 * 188;
+        if (!capacity64 || capacity64 > SIZE_MAX)
+          return resource_limit(detail, KIRINO_DVR_RESOURCE_WRITER_QUEUE, KIRINO_DVR_UNIT_BYTES,
+                                188, 0, d->limits.max_writer_queue_bytes);
+        auto ranges = size_t(std::clamp(d->limits.max_index_entries, uint64_t(1), uint64_t(4096)));
+        auto ingress = std::make_shared<RecordingIngress>(d->budget, size_t(capacity64), ranges,
+                                                          d->received_end, begin,
+                                                          kirino_source_identity_id(d->identity));
+        if (rap) {
+          if (!d->index->history_intervals(start->position, begin, d->received_end,
+                                           ingress->intervals, ranges))
+            return KIRINO_LIMIT;
+          if (!ingress->intervals.empty())
+            ingress->transport_epoch = ingress->intervals.back().transport_epoch;
+        }
+        ingress->receive_mutex = d->receive_mutex;
+        std::unique_ptr<transport::TSFramer> framer;
+        std::shared_ptr<Lease> normalizer;
+        auto observation = d->normalization_observation;
+        if (!d->framer) {
+          normalizer = d->budget->reserve(sizeof(KirinoDVR) + sizeof(transport::TSFramer));
+          framer = std::make_unique<transport::TSFramer>();
+          auto status = next_acquisition(*d->identity, observation);
+          if (status != KIRINO_OK)
+            return status;
+        }
+        auto status = admit_write_locked(d, rap ? &request : nullptr, path, options, ops, begin,
+                                         d->received_end, rap, ingress, out, detail);
+        if (status == KIRINO_OK && framer) {
+          d->control = std::move(normalizer);
+          d->framer = std::move(framer);
+          d->normalization_observation = observation;
+          (*out)->result->view.source_observation = observation;
+        }
         return status;
-    }
-    auto status = admit_write_locked(d, rap ? &request : nullptr, path, options, ops, begin,
-                                     d->received_end, rap, ingress, out);
-    if (status == KIRINO_OK && framer) {
-      d->control = std::move(normalizer);
-      d->framer = std::move(framer);
-      d->normalization_observation = observation;
-      (*out)->result->view.source_observation = observation;
-    }
-    return status;
-  });
+      },
+      detail);
 }
 } // namespace kirino::dvr
 
 extern "C" {
 KirinoStatus kirino_dvr_record_create(KirinoDVR *d, const KirinoDVRRecordingStart *s,
                                       const char *path, const KirinoTSWriteOptions *options,
-                                      KirinoTSWriteJob **out) {
-  return kirino::dvr::record_create(d, s, path, options, kirino::dvr::FileOps::system(), out);
+                                      KirinoTSWriteJob **out, KirinoDVRFailureDetail *detail) {
+  return kirino::dvr::call(detail, KIRINO_DVR_STAGE_RECORD, [&]() -> KirinoStatus {
+    return kirino::dvr::record_create(d, s, path, options, kirino::dvr::FileOps::system(), out,
+                                      detail);
+  });
 }
 
-KirinoStatus kirino_ts_write_job_finish(KirinoTSWriteJob *job) {
-  if (!job)
-    return KIRINO_INVALID_DATA;
-  if (!job->control->recording)
-    return KIRINO_INVALID_DATA;
-  if (job->control->terminal)
-    return KIRINO_END;
-  std::lock_guard receive_lock(*job->control->recording->receive_mutex);
-  job->control->recording->finish(KIRINO_TS_FINISHED);
-  return KIRINO_OK;
+KirinoStatus kirino_ts_write_job_finish(KirinoTSWriteJob *job, KirinoDVRFailureDetail *detail) {
+  return kirino::dvr::call(detail, KIRINO_DVR_STAGE_FINISH, [&]() -> KirinoStatus {
+    if (!job)
+      return KIRINO_INVALID_DATA;
+    if (!job->control->recording)
+      return KIRINO_INVALID_DATA;
+    if (job->control->terminal)
+      return KIRINO_END;
+    std::lock_guard receive_lock(*job->control->recording->receive_mutex);
+    job->control->recording->finish(KIRINO_TS_FINISHED);
+    return KIRINO_OK;
+  });
 }
 }

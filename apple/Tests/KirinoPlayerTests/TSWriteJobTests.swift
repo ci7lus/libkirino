@@ -16,10 +16,11 @@ final class TSWriteJobTests: XCTestCase, @unchecked Sendable {
         resourceLimits: .init(maxTotalBytes: 8 * 1024 * 1024)), input: input)
     let data = dvrTransport()
     try data.withUnsafeBytes {
-      try checkDVR(
+      try checkDVRResult(
         kirino_dvr_feed(
           scope.handle,
-          $0.bindMemory(to: UInt8.self).baseAddress, data.count, 0))
+          $0.bindMemory(to: UInt8.self).baseAddress, data.count, 0, nil), operation: .feed,
+        stage: .feed)
     }
     return (input, scope)
   }
@@ -32,7 +33,9 @@ final class TSWriteJobTests: XCTestCase, @unchecked Sendable {
     var request = range.native
     var handle: OpaquePointer?
     try path.path.withCString {
-      try checkDVR(kirino_dvr_export_create(scope.handle, &request, $0, nil, &handle))
+      try checkDVRResult(
+        kirino_dvr_export_create(scope.handle, &request, $0, nil, &handle, nil), operation: .export,
+        stage: .exportCreate)
     }
     let job = TSWriteJob(
       native: NativeWriteJob(handle: handle!, scope: scope), recording: false, onCompletion: {})
@@ -55,7 +58,9 @@ final class TSWriteJobTests: XCTestCase, @unchecked Sendable {
     var start = KirinoDVRRecordingStart(kind: KIRINO_DVR_RECORD_LIVE_EDGE, position: .init())
     var handle: OpaquePointer?
     try path.path.withCString {
-      try checkDVR(kirino_dvr_record_create(scope.handle, &start, $0, nil, &handle))
+      try checkDVRResult(
+        kirino_dvr_record_create(scope.handle, &start, $0, nil, &handle, nil), operation: .record,
+        stage: .recordCreate)
     }
     let job = TSWriteJob(
       native: NativeWriteJob(handle: handle!, scope: scope), recording: true, onCompletion: {})
@@ -80,7 +85,9 @@ final class TSWriteJobTests: XCTestCase, @unchecked Sendable {
       var range = try XCTUnwrap(snapshot.ranges.first).native
       var handle: OpaquePointer?
       try path.path.withCString {
-        try checkDVR(kirino_dvr_export_create(scope.handle, &range, $0, nil, &handle))
+        try checkDVRResult(
+          kirino_dvr_export_create(scope.handle, &range, $0, nil, &handle, nil), operation: .export,
+          stage: .exportCreate)
       }
       let job = TSWriteJob(
         native: NativeWriteJob(handle: handle!, scope: scope), recording: false, onCompletion: {})

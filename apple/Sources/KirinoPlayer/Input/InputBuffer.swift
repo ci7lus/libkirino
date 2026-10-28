@@ -86,12 +86,18 @@ final class InputBuffer: @unchecked Sendable {
     return true
   }
 
+  private var admissionFailure: DVRResourceFailure?
+  var failureResource: DVRResourceFailure? { condition.withLock { admissionFailure } }
+
   var bufferedBytes: Int { condition.withLock { count } }
 
   func appendWithoutWaiting(_ data: Data) -> Bool {
     condition.withLock {
       guard case .running = state else { return false }
       guard data.count <= storage.count - count else {
+        admissionFailure = .init(
+          kind: .captureQueue, requested: UInt64(data.count),
+          used: UInt64(count), limit: UInt64(storage.count))
         state = .failed(.noMemory)
         condition.broadcast()
         return false

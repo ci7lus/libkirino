@@ -57,10 +57,10 @@ void test_positioned_packets_decode_in_admitted_clock_without_changing_ts() {
   limits.max_index_bytes = 8 * 1024 * 1024;
   limits.max_index_entries = 16384;
   KirinoDVR *raw = nullptr;
-  CHECK_EQ(kirino_dvr_create(nullptr, &limits, &raw), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_create(nullptr, &limits, &raw, nullptr), KIRINO_OK);
   std::unique_ptr<KirinoDVR, decltype(&kirino_dvr_release)> d(raw, kirino_dvr_release);
-  CHECK_EQ(kirino_dvr_feed(raw, bytes.data(), bytes.size(), 0), KIRINO_OK);
-  CHECK_EQ(kirino_dvr_finish(raw, KIRINO_DVR_INPUT_ENDED), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_feed(raw, bytes.data(), bytes.size(), 0, nullptr), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_finish(raw, KIRINO_DVR_INPUT_ENDED, nullptr), KIRINO_OK);
   const kirino::dvr::AccessPoint *point = nullptr;
   for (const auto &p : raw->index->points())
     if (p.random_access() && p.pid == 0x100) {
@@ -70,7 +70,7 @@ void test_positioned_packets_decode_in_admitted_clock_without_changing_ts() {
   CHECK(point);
   KirinoDVRReaderResult reader{};
   auto position = point->position;
-  CHECK_EQ(kirino_dvr_reader_create(raw, &position, &reader), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reader_create(raw, &position, &reader, nullptr), KIRINO_OK);
   CHECK(reader.reader);
   std::unique_ptr<KirinoDVRReader, decltype(&kirino_dvr_reader_release)> owned(
       reader.reader, kirino_dvr_reader_release);
@@ -258,19 +258,20 @@ void test_stored_artifact_matches_complete_pcm_video_and_timestamps() {
   limits.max_index_entries = 16384;
   limits.max_export_pin_bytes = 16 * 1024 * 1024;
   KirinoDVR *d = nullptr;
-  CHECK_EQ(kirino_dvr_create(nullptr, &limits, &d), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_create(nullptr, &limits, &d, nullptr), KIRINO_OK);
   for (size_t offset = 0; offset < original.size();) {
     auto count = std::min(size_t(65424), original.size() - offset);
-    CHECK_EQ(kirino_dvr_feed(d, original.data() + offset, count, offset), KIRINO_OK);
+    CHECK_EQ(kirino_dvr_feed(d, original.data() + offset, count, offset, nullptr), KIRINO_OK);
     offset += count;
   }
   KirinoDVRSnapshot *s = nullptr;
-  CHECK_EQ(kirino_dvr_snapshot(d, &s), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_snapshot(d, &s, nullptr), KIRINO_OK);
   auto view = kirino_dvr_snapshot_view(s);
   CHECK_GT(view->range_count, 0u);
   Directory directory;
   KirinoTSWriteJob *job = nullptr;
-  CHECK_EQ(kirino_dvr_export_create(d, &view->ranges[0], directory.file().c_str(), nullptr, &job),
+  CHECK_EQ(kirino_dvr_export_create(d, &view->ranges[0], directory.file().c_str(), nullptr, &job,
+                                    nullptr),
            KIRINO_OK);
   auto result = drain(job);
   auto saved = read_file(directory.file());

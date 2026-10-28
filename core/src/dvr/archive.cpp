@@ -31,9 +31,12 @@ KirinoDVR::KirinoDVR(KirinoSourceIdentity *source, KirinoDVRLimits l)
   if (!kirino::api::allocate_monotonic(next_dvr_id, id))
     throw kirino::api::Error{KIRINO_LIMIT};
   auto capacity = kirino::dvr::history_capacity(l);
-  snapshots = std::make_shared<kirino::dvr::Budget>(size_t(l.max_snapshot_bytes));
-  readers = std::make_shared<kirino::dvr::Budget>(size_t(l.max_reader_bytes));
-  export_pins = std::make_shared<kirino::dvr::Budget>(size_t(l.max_export_pin_bytes));
+  snapshots = std::make_shared<kirino::dvr::Budget>(size_t(l.max_snapshot_bytes),
+                                                    KIRINO_DVR_RESOURCE_SNAPSHOT);
+  readers = std::make_shared<kirino::dvr::Budget>(size_t(l.max_reader_bytes),
+                                                  KIRINO_DVR_RESOURCE_READER_BYTES);
+  export_pins = std::make_shared<kirino::dvr::Budget>(size_t(l.max_export_pin_bytes),
+                                                      KIRINO_DVR_RESOURCE_EXPORT_PIN);
   if (capacity) {
     control = budget->reserve(sizeof(KirinoDVR) + sizeof(kirino::transport::TSFramer));
     store = std::make_unique<kirino::dvr::BytePageRing>(capacity, budget);
@@ -86,11 +89,16 @@ void KirinoDVR::packet(std::span<const uint8_t> bytes, uint64_t raw, size_t stri
   try {
     store->append(bytes, offset);
     index->observe(bytes, offset, raw, stride, store->begin());
+  } catch (const kirino::dvr::ResourceError &error) {
+    fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, error), offset);
+    return;
   } catch (const kirino::api::Error &error) {
-    seal_history(error.status == KIRINO_LIMIT ? KIRINO_DVR_LIMIT : KIRINO_DVR_INPUT_FAILED, offset);
+    fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, error), offset);
     return;
   } catch (const std::bad_alloc &) {
-    seal_history(KIRINO_DVR_LIMIT, offset);
+    fail_history(
+        kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, kirino::api::Error{KIRINO_NO_MEMORY}),
+        offset);
     return;
   }
   reason = KIRINO_DVR_AVAILABLE;
@@ -106,8 +114,14 @@ void KirinoDVR::gap(uint64_t) {
     reason = KIRINO_DVR_TIMELINE_BOUNDARY;
     try {
       index->gap(store->end());
-    } catch (const kirino::api::Error &) {
-      seal_history(KIRINO_DVR_LIMIT, store->end());
+    } catch (const kirino::dvr::ResourceError &error) {
+      fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_GAP, error), store->end());
+    } catch (const kirino::api::Error &error) {
+      fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_GAP, error), store->end());
+    } catch (const std::bad_alloc &) {
+      fail_history(
+          kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_GAP, kirino::api::Error{KIRINO_NO_MEMORY}),
+          store->end());
     }
   }
   for (auto &[id, job] : jobs) {
@@ -138,6 +152,22 @@ void KirinoDVR::seal_future() {
   window.playable_end = index->playable_end(read_begin(), read_end());
   reason = KIRINO_DVR_FUTURE_LIMIT;
   changed.notify_all();
+  last_history_end = {KIRINO_DVR_HISTORY_FUTURE_LIMIT,
+                      id,
+                      reception_id,
+                      connection_revision,
+                      last_history_end.event_revision + 1,
+                      window.accepted_end,
+                      {}};
+}
+
+void KirinoDVR::fail_history(KirinoDVRFailureDetail detail, uint64_t end) {
+  auto why = detail.native_status == KIRINO_LIMIT ? KIRINO_DVR_LIMIT : KIRINO_DVR_HISTORY_FAILED;
+  detail.has_reason = true;
+  detail.reason = why;
+  last_history_end = {KIRINO_DVR_HISTORY_FAILURE,          id,  reception_id, connection_revision,
+                      last_history_end.event_revision + 1, end, detail};
+  seal_history(why, end);
 }
 
 void KirinoDVR::seal_history(KirinoDVRReason why, uint64_t end) {
@@ -152,36 +182,39 @@ void KirinoDVR::seal_history(KirinoDVRReason why, uint64_t end) {
   changed.notify_all();
 }
 
-KirinoStatus KirinoDVR::clear(bool preserve_reception) {
+KirinoStatus KirinoDVR::clear(bool preserve_reception, KirinoDVRFailureDetail *detail) {
   if (!store)
     return KIRINO_UNSUPPORTED;
-  return kirino::api::boundary([&] {
-    uint64_t next = 0;
-    if (!kirino::api::allocate_monotonic(next_dvr_id, next))
-      return KIRINO_LIMIT;
-    auto ring = std::make_unique<kirino::dvr::BytePageRing>(store->capacity_bytes(), budget);
-    ring->start_at(received_end);
-    auto next_index = std::make_unique<kirino::dvr::TransportIndex>(identity, next, limits, budget);
-    KirinoObservationID observation = normalization_observation;
-    if (!preserve_reception) {
-      auto status = kirino::next_acquisition(*identity, observation);
-      if (status != KIRINO_OK)
-        return status;
-    }
-    id = next;
-    store = std::move(ring);
-    index = std::move(next_index);
-    window = {};
-    normalization_observation = observation;
-    reason = KIRINO_DVR_PENDING;
-    if (!preserve_reception) {
-      framer->clear();
-      fed = false;
-      raw_source = {};
-      reception_id = connection_revision = 0;
-      finished = false;
-    }
-    changed.notify_all();
-    return KIRINO_OK;
-  });
+  return kirino::dvr::boundary(
+      [&] {
+        uint64_t next = 0;
+        if (!kirino::api::allocate_monotonic(next_dvr_id, next))
+          return KIRINO_LIMIT;
+        auto ring = std::make_unique<kirino::dvr::BytePageRing>(store->capacity_bytes(), budget);
+        ring->start_at(received_end);
+        auto next_index =
+            std::make_unique<kirino::dvr::TransportIndex>(identity, next, limits, budget);
+        KirinoObservationID observation = normalization_observation;
+        if (!preserve_reception) {
+          auto status = kirino::next_acquisition(*identity, observation);
+          if (status != KIRINO_OK)
+            return status;
+        }
+        id = next;
+        store = std::move(ring);
+        index = std::move(next_index);
+        window = {};
+        normalization_observation = observation;
+        reason = KIRINO_DVR_PENDING;
+        if (!preserve_reception) {
+          framer->clear();
+          fed = false;
+          raw_source = {};
+          reception_id = connection_revision = 0;
+          finished = false;
+        }
+        changed.notify_all();
+        return KIRINO_OK;
+      },
+      detail);
 }

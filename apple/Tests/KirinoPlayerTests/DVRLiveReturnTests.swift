@@ -122,14 +122,14 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
     do {
       _ = try await first.value
       XCTFail("replaced operation completed")
-    } catch { XCTAssertEqual(error as? PlaybackFailure, .dvr(.cancelled)) }
+    } catch PlaybackFailure.dvr(let failure) { XCTAssertEqual(failure.kind, .cancelled) }
     try await Task.sleep(for: .milliseconds(50))
     inputAssertEqual(await OutputActor.run { (h.output.backend as! FakeOutput).rate }, 1.5)
     second.cancel()
     do {
       _ = try await second.value
       XCTFail("cancelled operation completed")
-    } catch { XCTAssertEqual(error as? PlaybackFailure, .dvr(.cancelled)) }
+    } catch PlaybackFailure.dvr(let failure) { XCTAssertEqual(failure.kind, .cancelled) }
     inputAssertEqual(await OutputActor.run { (h.output.backend as! FakeOutput).rate }, 1)
     XCTAssertEqual(h.server.requests.count, 1)
   }
@@ -153,7 +153,9 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
     do {
       _ = try await h.session.returnToLive(mode: .catchUp(rate: 2))
       XCTFail("sealed catchUp")
-    } catch { XCTAssertEqual(error as? PlaybackFailure, .dvr(.rejected(.futureLimit))) }
+    } catch PlaybackFailure.dvr(let failure) {
+      XCTAssertEqual(failure.context.cause, .native(status: 0, reason: .futureLimit))
+    }
     h.server.sendLive(h.data)
     try await Task.sleep(for: .milliseconds(50))
     inputAssertEqual(await h.input.statistics().connectionRevision, before.connectionRevision)

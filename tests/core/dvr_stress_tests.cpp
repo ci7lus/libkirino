@@ -18,7 +18,7 @@ int main() {
     limits.max_readers = 2;
     limits.max_reader_bytes = 65536;
     KirinoDVR *d = nullptr;
-    CHECK_EQ(kirino_dvr_create(nullptr, &limits, &d), KIRINO_OK);
+    CHECK_EQ(kirino_dvr_create(nullptr, &limits, &d, nullptr), KIRINO_OK);
     Stream stream;
     uint64_t offset = 0;
     size_t packets = 0;
@@ -32,7 +32,8 @@ int main() {
       if (n % 32 != 31 && n != 249999)
         continue;
       auto start = std::chrono::steady_clock::now();
-      CHECK_EQ(kirino_dvr_feed(d, stream.bytes.data(), stream.bytes.size(), offset), KIRINO_OK);
+      CHECK_EQ(kirino_dvr_feed(d, stream.bytes.data(), stream.bytes.size(), offset, nullptr),
+               KIRINO_OK);
       auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                          std::chrono::steady_clock::now() - start)
                          .count();

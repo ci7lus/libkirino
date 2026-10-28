@@ -129,7 +129,7 @@ final class DVRSessionTests: XCTestCase, @unchecked Sendable {
     let scope = try XCTUnwrap(native)
     var pos = position.native
     var window = KirinoDVRWindowResult()
-    XCTAssertEqual(kirino_dvr_enter(scope.handle, &pos, &window), KIRINO_OK)
+    XCTAssertEqual(kirino_dvr_enter(scope.handle, &pos, &window, nil), KIRINO_OK)
     server.releaseDelayedBodies()
     while await input.statistics().activeHTTPRequests != 0, ContinuousClock.now < deadline {
       await Task.yield()
@@ -251,7 +251,7 @@ final class DVRSessionTests: XCTestCase, @unchecked Sendable {
     let scope = try XCTUnwrap(native)
     var pos = position.native
     var window = KirinoDVRWindowResult()
-    XCTAssertEqual(kirino_dvr_enter(scope.handle, &pos, &window), KIRINO_OK)
+    XCTAssertEqual(kirino_dvr_enter(scope.handle, &pos, &window, nil), KIRINO_OK)
     let retained = try await dvr.snapshot().retainedEnd
     server.releaseDelayedBodies()
     var saved = 0

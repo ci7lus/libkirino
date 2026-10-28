@@ -794,7 +794,8 @@ public actor PlaybackSession {
         DVRReturnProgress(
           operationID: current.operationID, mode: current.mode, phase: .cancelled,
           requested: current.requested, current: current.current, edge: current.edge,
-          sourceGap: current.sourceGap, effectiveRate: 1, failure: .cancelled))
+          sourceGap: current.sourceGap, effectiveRate: 1,
+          failure: .cancelled(operation: .returnToLive, stage: .returnToLive)))
     }
     dvrReturnID = nil
     dvrTemporaryRate = nil
@@ -2306,7 +2307,10 @@ public actor PlaybackSession {
         limits.inputBufferBytes, min(4 * 1024 * 1024, resourceLimits.maxTotalBytes / 16))
       let (parent, overflow) = resourceLimits.maxTotalBytes.addingReportingOverflow(
         queueBytes * 2 + limits.inputBufferBytes)
-      guard !overflow else { throw DVRFailure.invalidConfiguration }
+      guard !overflow else {
+        throw DVRFailure.precondition(
+          .invalidConfiguration, operation: .configuration, stage: .configuration)
+      }
       let input = try LiveInputSession(
         request: request,
         configuration: .init(
@@ -2413,7 +2417,8 @@ public actor PlaybackSession {
       let proof, let reception = source?.receptionScope,
       identity.scope.sourceID == catalog?.sourceID
     else {
-      throw PlaybackFailure.dvr(.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE)))
+      throw PlaybackFailure.dvr(
+        .rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE), operation: .resolve, stage: .resolve))
     }
     do { return try proof.dvrPosition(scope: reception, at: receipt.position) } catch let failure
       as DVRFailure
@@ -2496,7 +2501,9 @@ public actor PlaybackSession {
       if let terminalFailure { throw terminalFailure }
       try await Task.sleep(for: .milliseconds(5))
     }
-    throw PlaybackFailure.dvr(.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE)))
+    throw PlaybackFailure.dvr(
+      .rejected(
+        DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE), operation: .returnToLive, stage: .returnToLive))
   }
   public func seekDVR(to position: DVRPosition) async throws -> DVRSeekResult {
     guard let payload = source?.currentDVR else { throw PlaybackFailure.invalidState }
@@ -2532,17 +2539,27 @@ public actor PlaybackSession {
       }
       if source?.currentDVR == nil {
         guard let owner = await source?.associatedDVR() else {
-          throw DVRFailure.rejected(DVRReason(KIRINO_DVR_DISABLED))
+          throw DVRFailure.rejected(
+            DVRReason(KIRINO_DVR_DISABLED), operation: .returnToLive, stage: .returnToLive)
         }
         _ = try await enterDVRImpl(owner)
         try checkDVRReturn(id, operation: operation)
       }
-      guard let initial = source?.currentDVR else { throw DVRFailure.unavailable }
+      guard let initial = source?.currentDVR else {
+        throw DVRFailure.precondition(.unavailable, operation: .returnToLive, stage: .returnToLive)
+      }
       var window = KirinoDVRWindowResult()
-      try checkDVR(kirino_dvr_window(initial.scope.handle, &window))
-      if window.state == KIRINO_DVR_SEALED { throw DVRFailure.rejected(DVRReason(window.reason)) }
+      try checkDVRResult(
+        kirino_dvr_window(initial.scope.handle, &window), operation: .returnToLive,
+        stage: .returnToLive)
+      if window.state == KIRINO_DVR_SEALED {
+        throw DVRFailure.rejected(
+          DVRReason(window.reason), operation: .returnToLive, stage: .returnToLive)
+      }
       guard audioIntent.requested != .disabled || videoIntent.requested != .disabled else {
-        throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE))
+        throw DVRFailure.rejected(
+          DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE), operation: .returnToLive, stage: .returnToLive
+        )
       }
       if state == .paused {
         let position = try await initial.owner.resolvePresentedPosition(
@@ -2551,7 +2568,9 @@ public actor PlaybackSession {
         try checkDVRReturn(id, operation: operation)
       }
       guard let payload = source?.currentDVR, hasEffectiveOutput else {
-        throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE))
+        throw DVRFailure.rejected(
+          DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE), operation: .returnToLive, stage: .returnToLive
+        )
       }
       let token = generation
       let inputEpoch = nativeEpoch
@@ -2583,9 +2602,10 @@ public actor PlaybackSession {
         guard token == generation,
           audioRevision == audioSelectionSnapshot.appliedRevision,
           videoRevision == videoSelectionSnapshot.appliedRevision
-        else { throw DVRFailure.cancelled }
+        else { throw DVRFailure.cancelled(operation: .returnToLive, stage: .returnToLive) }
         guard nativeEpoch == inputEpoch else {
-          throw DVRFailure.rejected(DVRReason(KIRINO_DVR_TIMELINE_BOUNDARY))
+          throw DVRFailure.rejected(
+            DVRReason(KIRINO_DVR_TIMELINE_BOUNDARY), operation: .returnToLive, stage: .returnToLive)
         }
         if outputEpoch != epoch {
           outputEpoch = epoch
@@ -2593,7 +2613,9 @@ public actor PlaybackSession {
         }
         if outputRecovering {
           guard let recoveryDeadline, ContinuousClock.now < recoveryDeadline else {
-            throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE))
+            throw DVRFailure.rejected(
+              DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE), operation: .returnToLive,
+              stage: .returnToLive)
           }
           try await Task.sleep(for: .milliseconds(10))
           continue
@@ -2611,19 +2633,26 @@ public actor PlaybackSession {
             try await Task.sleep(for: .milliseconds(10))
             continue
           }
-          throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE))
+          throw DVRFailure.rejected(
+            DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE), operation: .returnToLive,
+            stage: .returnToLive)
         }
         recoveryDeadline = nil
         var edge = KirinoDVREdgeResult()
-        try checkDVR(kirino_dvr_live_edge(payload.scope.handle, &selection, &edge))
+        try checkDVRResult(
+          kirino_dvr_live_edge(payload.scope.handle, &selection, &edge, nil),
+          operation: .returnToLive, stage: .returnToLive)
         guard edge.reason == KIRINO_DVR_AVAILABLE else {
-          throw DVRFailure.rejected(DVRReason(edge.reason))
+          throw DVRFailure.rejected(
+            DVRReason(edge.reason), operation: .returnToLive, stage: .returnToLive)
         }
         let tolerance = DVRReturnPolicy.tolerance(
           videoDuration: selection.has_video ? receipt.identity?.duration.cmTime : nil)
         let (gap, overflow) = edge.edge.pts90k.subtractingReportingOverflow(current.native.pts90k)
         guard !overflow else {
-          throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE))
+          throw DVRFailure.rejected(
+            DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE), operation: .returnToLive,
+            stage: .returnToLive)
         }
         publishDVRReturn(
           id, mode: mode, phase: .catchingUp, requested: requested,
@@ -2631,15 +2660,18 @@ public actor PlaybackSession {
         let (distanceFromBegin, beginOverflow) = current.native.pts90k.subtractingReportingOverflow(
           edge.begin.pts90k)
         guard !beginOverflow, distanceFromBegin >= -tolerance else {
-          throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_EVICTED))
+          throw DVRFailure.rejected(
+            DVRReason(KIRINO_DVR_POSITION_EVICTED), operation: .returnToLive, stage: .returnToLive)
         }
         if gap >= -tolerance && gap <= tolerance {
-          try checkDVR(
+          try checkDVRResult(
             kirino_dvr_complete_catch_up(
               payload.scope.handle, &selection,
-              current.native.pts90k, tolerance, &edge))
+              current.native.pts90k, tolerance, &edge, nil), operation: .returnToLive,
+            stage: .returnToLive)
           guard edge.reason == KIRINO_DVR_AVAILABLE else {
-            throw DVRFailure.rejected(DVRReason(edge.reason))
+            throw DVRFailure.rejected(
+              DVRReason(edge.reason), operation: .returnToLive, stage: .returnToLive)
           }
           if edge.completed {
             finishDVRReturn(id, mode: mode, requested: requested, actual: current)
@@ -2653,15 +2685,16 @@ public actor PlaybackSession {
     } catch {
       let failure: DVRFailure
       if error is CancellationError {
-        failure = .cancelled
+        failure = .cancelled(operation: .returnToLive, stage: .returnToLive)
       } else if let value = error as? DVRFailure {
         failure = value
       } else if case .dvr(let value) = error as? PlaybackFailure {
         failure = value
       } else if error as? PlaybackFailure == .cancelled {
-        failure = .cancelled
+        failure = .cancelled(operation: .returnToLive, stage: .returnToLive)
       } else {
-        failure = .inputFailed
+        failure = .init(
+          context: .init(operation: .returnToLive, stage: .returnToLive, cause: .input(.ioError)))
       }
       if dvrReturnID == id {
         dvrTemporaryRate = nil
@@ -2669,7 +2702,7 @@ public actor PlaybackSession {
         dvrPlaybackMode = .history
         refreshIntent()
         publishDVRReturn(
-          id, mode: mode, phase: failure == .cancelled ? .cancelled : .failed,
+          id, mode: mode, phase: failure.kind == .cancelled ? .cancelled : .failed,
           requested: requested, failure: failure)
         await applyRate()
       }
@@ -2678,7 +2711,7 @@ public actor PlaybackSession {
   }
   private func checkDVRReturn(_ id: UUID, operation: UInt64) throws {
     guard dvrReturnID == id, operation == userOperationRevision, !Task.isCancelled else {
-      throw DVRFailure.cancelled
+      throw DVRFailure.cancelled(operation: .returnToLive, stage: .returnToLive)
     }
   }
   private func dvrPosition(_ receipt: PresentationSnapshot, payload: DVRPlaybackSource)
@@ -2700,7 +2733,8 @@ public actor PlaybackSession {
     guard let payload = source?.currentDVR,
       let position = dvrPosition(await presentedReceipt().0, payload: payload)
     else {
-      throw DVRFailure.rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE))
+      throw DVRFailure.rejected(
+        DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE), operation: .returnToLive, stage: .returnToLive)
     }
     return position
   }

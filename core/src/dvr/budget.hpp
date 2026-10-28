@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
-#include "api/status_boundary.hpp"
+#include "failure.hpp"
 #include <memory>
 #include <mutex>
 
@@ -27,11 +27,13 @@ public:
 class Budget : public std::enable_shared_from_this<Budget> {
   friend class Lease;
   const size_t maximum_;
+  const KirinoDVRResourceKind resource_;
   mutable std::mutex mutex_;
   size_t used_ = 0, reserved_ = 0, peak_ = 0;
 
 public:
-  explicit Budget(size_t maximum) : maximum_(maximum) {}
+  explicit Budget(size_t maximum, KirinoDVRResourceKind resource = KIRINO_DVR_RESOURCE_TOTAL)
+      : maximum_(maximum), resource_(resource) {}
 
   std::shared_ptr<Lease> reserve(size_t, LeaseKind = LeaseKind::storage);
   size_t used() const;

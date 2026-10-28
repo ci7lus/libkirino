@@ -16,7 +16,7 @@ void test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive() {
     limits.max_readers = 4;
     limits.max_reader_bytes = 65536;
     KirinoRemoteCache *cache = nullptr;
-    CHECK_EQ(kirino_remote_cache_create(nullptr, 188 * 128, &limits, &cache), KIRINO_OK);
+    CHECK_EQ(kirino_remote_cache_create(nullptr, 188 * 128, &limits, &cache, nullptr), KIRINO_OK);
     Stream stream;
     for (unsigned n = 0; n < 8; ++n) {
       stream.headers();
@@ -24,9 +24,9 @@ void test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive() {
       stream.pes(90000 + n * 9000, mpeg2());
     }
     auto raw = clock_test::wrap(stream.bytes, stride);
-    CHECK_EQ(kirino_remote_cache_feed(cache, raw.data(), raw.size(), 0), KIRINO_OK);
+    CHECK_EQ(kirino_remote_cache_feed(cache, raw.data(), raw.size(), 0, nullptr), KIRINO_OK);
     KirinoDVRReaderResult result{};
-    CHECK_EQ(kirino_remote_cache_reader_create(cache, {108000, 90000, 0, true}, &result),
+    CHECK_EQ(kirino_remote_cache_reader_create(cache, {108000, 90000, 0, true}, &result, nullptr),
              KIRINO_OK);
     CHECK_EQ(result.reason, KIRINO_DVR_AVAILABLE);
     CHECK(result.reader);
@@ -49,7 +49,8 @@ void test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive() {
     CHECK_EQ(source.seek(source.context, result.clock.bootstrap_begin, KIRINO_SEEK_SET).status,
              KIRINO_OK);
     Bytes more(188 * 128, 0xff);
-    CHECK_EQ(kirino_remote_cache_feed(cache, more.data(), more.size(), raw.size()), KIRINO_OK);
+    CHECK_EQ(kirino_remote_cache_feed(cache, more.data(), more.size(), raw.size(), nullptr),
+             KIRINO_OK);
     Bytes pinned(replay.size());
     auto read = source.read(source.context, pinned.data(), pinned.size());
     pinned.resize(read.count);
@@ -71,7 +72,7 @@ void test_past_only_capacity_and_independent_reader_cancellation() {
   limits.max_future_bytes = 188 * 32;
   for (uint64_t past : {uint64_t(0), uint64_t(188 * 64 + 1)}) {
     KirinoRemoteCache *cache = nullptr;
-    CHECK_EQ(kirino_remote_cache_create(nullptr, past, &limits, &cache), KIRINO_OK);
+    CHECK_EQ(kirino_remote_cache_create(nullptr, past, &limits, &cache, nullptr), KIRINO_OK);
     CHECK_EQ(cache->limits.max_future_bytes, 0u);
     CHECK_EQ(bool(cache->ring), past != 0);
     if (cache->ring)
@@ -82,9 +83,10 @@ void test_past_only_capacity_and_independent_reader_cancellation() {
       s.pcr(90000 + n * 9000);
       s.pes(90000 + n * 9000, mpeg2());
     }
-    CHECK_EQ(kirino_remote_cache_feed(cache, s.bytes.data(), s.bytes.size(), 0), KIRINO_OK);
+    CHECK_EQ(kirino_remote_cache_feed(cache, s.bytes.data(), s.bytes.size(), 0, nullptr),
+             KIRINO_OK);
     KirinoDVRReaderResult reader{};
-    CHECK_EQ(kirino_remote_cache_reader_create(cache, {108000, 90000, 0, true}, &reader),
+    CHECK_EQ(kirino_remote_cache_reader_create(cache, {108000, 90000, 0, true}, &reader, nullptr),
              KIRINO_OK);
     if (!past)
       CHECK_EQ(reader.reason, KIRINO_DVR_DISABLED);
@@ -98,9 +100,9 @@ void test_past_only_capacity_and_independent_reader_cancellation() {
       s.headers();
       s.pcr(140000);
       s.pes(140000, mpeg2());
-      CHECK_EQ(
-          kirino_remote_cache_feed(cache, s.bytes.data() + offset, s.bytes.size() - offset, offset),
-          KIRINO_OK);
+      CHECK_EQ(kirino_remote_cache_feed(cache, s.bytes.data() + offset, s.bytes.size() - offset,
+                                        offset, nullptr),
+               KIRINO_OK);
       KirinoDVRMemoryUsage usage{};
       CHECK_EQ(kirino_remote_cache_memory_usage(cache, &usage), KIRINO_OK);
       CHECK_LE(usage.peak_bytes, limits.max_total_bytes);
@@ -120,29 +122,29 @@ void test_range_lookup_avoids_point_sized_scratch_and_obeys_total_budget() {
   limits.max_readers = 4;
   limits.max_reader_bytes = 65536;
   KirinoRemoteCache *c = nullptr;
-  CHECK_EQ(kirino_remote_cache_create(nullptr, 188 * 4096, &limits, &c), KIRINO_OK);
+  CHECK_EQ(kirino_remote_cache_create(nullptr, 188 * 4096, &limits, &c, nullptr), KIRINO_OK);
   Stream s;
   for (unsigned n = 0; n < 1000; ++n) {
     s.headers();
     s.pcr(90000 + uint64_t(n) * 3003);
     s.pes(90000 + uint64_t(n) * 3003, mpeg2());
   }
-  CHECK_EQ(kirino_remote_cache_feed(c, s.bytes.data(), s.bytes.size(), 0), KIRINO_OK);
+  CHECK_EQ(kirino_remote_cache_feed(c, s.bytes.data(), s.bytes.size(), 0, nullptr), KIRINO_OK);
   CHECK_EQ(c->index->points().size(), 1000u);
   auto credit = c->budget->reserve(size_t(limits.max_total_bytes) - c->budget->used() - 65536);
   KirinoDVRReaderResult reader{};
   auto target = KirinoTime{90000 + 999 * 3003, 90000, 0, true};
-  CHECK_EQ(kirino_remote_cache_reader_create(c, target, &reader), KIRINO_OK);
+  CHECK_EQ(kirino_remote_cache_reader_create(c, target, &reader, nullptr), KIRINO_OK);
   CHECK(reader.reader);
   kirino_dvr_reader_release(reader.reader);
   reader = {};
   auto remainder = c->budget->reserve(65535);
-  CHECK_EQ(kirino_remote_cache_reader_create(c, target, &reader), KIRINO_OK);
+  CHECK_EQ(kirino_remote_cache_reader_create(c, target, &reader, nullptr), KIRINO_OK);
   CHECK_EQ(reader.reason, KIRINO_DVR_LIMIT);
   CHECK(!reader.reader);
   remainder.reset();
   credit.reset();
-  CHECK_EQ(kirino_remote_cache_reader_create(c, target, &reader), KIRINO_OK);
+  CHECK_EQ(kirino_remote_cache_reader_create(c, target, &reader, nullptr), KIRINO_OK);
   CHECK(reader.reader);
   kirino_dvr_reader_release(reader.reader);
   kirino_remote_cache_release(c);

@@ -21,7 +21,7 @@ int main() {
     limits.max_export_pin_bytes = 16 * 1024 * 1024;
     limits.max_writer_queue_bytes = 1024 * 1024;
     KirinoDVR *raw = nullptr;
-    CHECK_EQ(kirino_dvr_create(nullptr, &limits, &raw), KIRINO_OK);
+    CHECK_EQ(kirino_dvr_create(nullptr, &limits, &raw, nullptr), KIRINO_OK);
     std::unique_ptr<KirinoDVR, decltype(&kirino_dvr_release)> d(raw, kirino_dvr_release);
     Stream seed;
     for (unsigned n = 0; n < 6000; ++n) {
@@ -29,11 +29,11 @@ int main() {
       seed.pcr(90000 + n * 3003);
       seed.pes(90000 + n * 3003, mpeg2());
     }
-    CHECK_EQ(kirino_dvr_feed(raw, seed.bytes.data(), seed.bytes.size(), 0), KIRINO_OK);
+    CHECK_EQ(kirino_dvr_feed(raw, seed.bytes.data(), seed.bytes.size(), 0, nullptr), KIRINO_OK);
     CHECK_EQ(raw->index->points().size(), 6000u);
     auto position = raw->index->points().back().position;
     KirinoDVRWindowResult window{};
-    CHECK_EQ(kirino_dvr_enter(raw, &position, &window), KIRINO_OK);
+    CHECK_EQ(kirino_dvr_enter(raw, &position, &window, nullptr), KIRINO_OK);
     CHECK_EQ(window.state, KIRINO_DVR_ACTIVE);
     const auto playable = window.playable_end;
     Bytes payload;
@@ -43,7 +43,8 @@ int main() {
     const auto start = std::chrono::steady_clock::now();
     for (size_t at = 0; at < payload.size();) {
       const auto count = std::min(size_t(4096), payload.size() - at);
-      CHECK_EQ(kirino_dvr_feed(raw, payload.data() + at, count, seed.bytes.size() + at), KIRINO_OK);
+      CHECK_EQ(kirino_dvr_feed(raw, payload.data() + at, count, seed.bytes.size() + at, nullptr),
+               KIRINO_OK);
       at += count;
     }
     CHECK_EQ(kirino_dvr_window(raw, &window), KIRINO_OK);

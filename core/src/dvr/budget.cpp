@@ -7,7 +7,7 @@ std::shared_ptr<Lease> Budget::reserve(size_t bytes, LeaseKind kind) {
   auto result = std::shared_ptr<Lease>(new Lease(shared_from_this(), 0, kind));
   std::lock_guard lock(mutex_);
   if (bytes > maximum_ - used_)
-    throw api::Error{KIRINO_LIMIT};
+    throw ResourceError(resource_, KIRINO_DVR_UNIT_BYTES, bytes, used_, maximum_);
   result->bytes_ = bytes;
   used_ += bytes;
   if (kind == LeaseKind::reservation)

@@ -7,7 +7,7 @@
 
 static int drain(KirinoTSWriteJob *job) {
   for (;;) {
-    KirinoStatus status = kirino_ts_write_job_step(job);
+    KirinoStatus status = kirino_ts_write_job_step(job, NULL);
     if (status == KIRINO_END)
       return 0;
     if (status != KIRINO_OK && status != KIRINO_AGAIN)
@@ -66,17 +66,17 @@ int main(int argc, char **argv) {
   KirinoDVRRange requested = {0};
   uint16_t service = 0;
   int exit_code = 1;
-  if (kirino_dvr_create(NULL, &limits, &dvr) != KIRINO_OK)
+  if (kirino_dvr_create(NULL, &limits, &dvr, NULL) != KIRINO_OK)
     goto done;
   unsigned char bytes[65424];
   size_t count;
   uint64_t offset = 0;
   while ((count = fread(bytes, 1, sizeof(bytes), input))) {
-    if (kirino_dvr_feed(dvr, bytes, count, offset) != KIRINO_OK)
+    if (kirino_dvr_feed(dvr, bytes, count, offset, NULL) != KIRINO_OK)
       goto done;
     offset += count;
   }
-  if (ferror(input) || kirino_dvr_snapshot(dvr, &snapshot) != KIRINO_OK)
+  if (ferror(input) || kirino_dvr_snapshot(dvr, &snapshot, NULL) != KIRINO_OK)
     goto done;
   const KirinoDVRSnapshotView *view = kirino_dvr_snapshot_view(snapshot);
   if (!view->range_count) {
@@ -85,21 +85,21 @@ int main(int argc, char **argv) {
   }
   requested = view->ranges[0];
   KirinoDVRReaderResult reader = {0};
-  if (kirino_dvr_reader_create(dvr, &requested.begin, &reader) != KIRINO_OK || !reader.reader)
+  if (kirino_dvr_reader_create(dvr, &requested.begin, &reader, NULL) != KIRINO_OK || !reader.reader)
     goto done;
   service = reader.clock.ts_service_id;
   kirino_dvr_reader_release(reader.reader);
   if (recording) {
     KirinoDVRRecordingStart start = {KIRINO_DVR_RECORD_POSITION, requested.begin};
-    if (kirino_dvr_record_create(dvr, &start, argv[2], NULL, &job) != KIRINO_OK)
+    if (kirino_dvr_record_create(dvr, &start, argv[2], NULL, &job, NULL) != KIRINO_OK)
       goto done;
-    if (kirino_ts_write_job_finish(job) != KIRINO_OK)
+    if (kirino_ts_write_job_finish(job, NULL) != KIRINO_OK)
       goto done;
-  } else if (kirino_dvr_export_create(dvr, &requested, argv[2], NULL, &job) != KIRINO_OK)
+  } else if (kirino_dvr_export_create(dvr, &requested, argv[2], NULL, &job, NULL) != KIRINO_OK)
     goto done;
-  if (kirino_dvr_finish(dvr, KIRINO_DVR_INPUT_ENDED) != KIRINO_OK || drain(job))
+  if (kirino_dvr_finish(dvr, KIRINO_DVR_INPUT_ENDED, NULL) != KIRINO_OK || drain(job))
     goto done;
-  if (kirino_ts_write_job_result(job, &result) != KIRINO_OK)
+  if (kirino_ts_write_job_result(job, &result, NULL) != KIRINO_OK)
     goto done;
   const KirinoTSWriteResultView *saved = kirino_ts_write_result_view(result);
   KirinoDVRMemoryUsage memory = {0};

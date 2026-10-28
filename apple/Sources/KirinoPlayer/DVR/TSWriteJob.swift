@@ -42,7 +42,9 @@ public struct TSWriteResult: Sendable {
   public var actualRange: DVRRange? { view.has_actual_range ? DVRRange(view.actual_range) : nil }
   public var savedRangeCount: Int { view.saved_range_count }
   public func savedRange(at index: Int) throws -> TSSavedRange {
-    guard index >= 0, index < view.saved_range_count else { throw DVRFailure.invalidOperation }
+    guard index >= 0, index < view.saved_range_count else {
+      throw DVRFailure.precondition(.invalidRangeIndex, operation: .write, stage: .write)
+    }
     let value = view.saved_ranges![index]
     return TSSavedRange(
       sourceID: .init(value: value.source.value), transportEpoch: value.transport_epoch,
@@ -62,21 +64,23 @@ public actor TSWriteJob {
     self.recording = recording
     completion = Task.detached {
       while true {
-        let status = kirino_ts_write_job_step(native.handle)
+        let status = kirino_ts_write_job_step(native.handle, nil)
         if status == KIRINO_END { break }
         if status == KIRINO_AGAIN { try? await Task.sleep(for: .milliseconds(5)) }
       }
       var result: OpaquePointer?
-      precondition(kirino_ts_write_job_result(native.handle, &result) == KIRINO_OK)
+      precondition(kirino_ts_write_job_result(native.handle, &result, nil) == KIRINO_OK)
       let value = TSWriteResult(owner: NativeWriteResult(handle: result!, scope: native.scope))
       await onCompletion()
       return value
     }
   }
   public func finish() throws {
-    guard recording else { throw DVRFailure.invalidOperation }
-    let status = kirino_ts_write_job_finish(native.handle)
-    if status != KIRINO_END { try checkDVR(status) }
+    guard recording else {
+      throw DVRFailure.precondition(.notRecording, operation: .write, stage: .write)
+    }
+    let status = kirino_ts_write_job_finish(native.handle, nil)
+    if status != KIRINO_END { try checkDVRResult(status, operation: .write, stage: .write) }
   }
   public func cancel() { kirino_ts_write_job_cancel(native.handle) }
   public func result() async -> TSWriteResult { await completion.value }

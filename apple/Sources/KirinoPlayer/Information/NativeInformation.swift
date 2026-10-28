@@ -25,7 +25,9 @@ final class NativeClockProof: @unchecked Sendable {
     -> DVRPresentedSourcePosition
   {
     var result = KirinoDVRSourcePosition()
-    try checkDVR(kirino_owned_clock_proof_source_position(handle, &result))
+    try checkDVRResult(
+      kirino_owned_clock_proof_source_position(handle, &result), operation: .resolve,
+      stage: .resolve)
     result.reception_id = scope.receptionID
     result.connection_revision = scope.connectionRevision
     return DVRPresentedSourcePosition(result, presentationTime: time)

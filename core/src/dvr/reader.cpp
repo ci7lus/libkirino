@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "reader.hpp"
+#include "dvr/failure.hpp"
 #include "transport_index.hpp"
 #include <algorithm>
 
@@ -139,65 +140,71 @@ void KirinoDVRReader::cancel() {
 
 extern "C" {
 KirinoStatus kirino_dvr_reader_create(KirinoDVR *d, const KirinoDVRPosition *p,
-                                      KirinoDVRReaderResult *out) {
-  if (!out)
-    return KIRINO_INVALID_DATA;
-  *out = {};
-  if (!d || !p)
-    return KIRINO_INVALID_DATA;
-  out->requested = *p;
-  std::lock_guard lock(d->mutex);
-  if (!d->index) {
-    out->reason = KIRINO_DVR_DISABLED;
-    return KIRINO_OK;
-  }
-  if (!same_source(d, *p)) {
-    out->reason = KIRINO_DVR_STALE_IDENTITY;
-    return KIRINO_OK;
-  }
-  if (d->reader_count >= d->limits.max_readers) {
-    out->reason = KIRINO_DVR_LIMIT;
-    return KIRINO_OK;
-  }
-  auto rap = d->index->access_point(*p, d->read_begin(), d->read_end());
-  if (!rap) {
-    out->reason = KIRINO_DVR_INSUFFICIENT_BOOTSTRAP;
-    return KIRINO_OK;
-  }
-  bool observed = false;
-  for (const auto &point : d->index->points())
-    if (point.position.service.value == p->service.value &&
-        point.position.timeline_epoch == p->timeline_epoch && point.position.pts90k >= p->pts90k &&
-        point.end_offset <= d->read_end())
-      observed = true;
-  if (!observed) {
-    out->reason = KIRINO_DVR_POSITION_UNAVAILABLE;
-    return KIRINO_OK;
-  }
-  auto clock = KirinoDVRClockBinding{KIRINO_DVR_NORMALIZED_TS,
-                                     d->id,
-                                     p->source,
-                                     p->service,
-                                     p->timeline_epoch,
-                                     rap->bootstrap->begin,
-                                     rap->end_offset,
-                                     rap->bootstrap->pcr_offset,
-                                     rap->bootstrap->raw_pcr,
-                                     rap->bootstrap->expanded_pcr,
-                                     p->pts90k,
-                                     rap->ts_service_id};
-  auto status = kirino::api::boundary([&] {
-    out->reader = new KirinoDVRReader(d, *p, clock);
-    out->access_point = rap->position;
-    out->clock = clock;
-    out->reason = KIRINO_DVR_AVAILABLE;
-    return KIRINO_OK;
+                                      KirinoDVRReaderResult *out, KirinoDVRFailureDetail *detail) {
+  return kirino::dvr::call(detail, KIRINO_DVR_STAGE_READER, [&]() -> KirinoStatus {
+    if (!out)
+      return KIRINO_INVALID_DATA;
+    *out = {};
+    if (!d || !p)
+      return KIRINO_INVALID_DATA;
+    out->requested = *p;
+    std::lock_guard lock(d->mutex);
+    if (!d->index) {
+      out->reason = KIRINO_DVR_DISABLED;
+      return KIRINO_OK;
+    }
+    if (!same_source(d, *p)) {
+      out->reason = KIRINO_DVR_STALE_IDENTITY;
+      return KIRINO_OK;
+    }
+    if (d->reader_count >= d->limits.max_readers) {
+      out->reason = KIRINO_DVR_LIMIT;
+      kirino::dvr::resource_limit(detail, KIRINO_DVR_RESOURCE_READER_COUNT, KIRINO_DVR_UNIT_COUNT,
+                                  1, d->reader_count, d->limits.max_readers);
+      return KIRINO_OK;
+    }
+    auto rap = d->index->access_point(*p, d->read_begin(), d->read_end());
+    if (!rap) {
+      out->reason = KIRINO_DVR_INSUFFICIENT_BOOTSTRAP;
+      return KIRINO_OK;
+    }
+    bool observed = false;
+    for (const auto &point : d->index->points())
+      if (point.position.service.value == p->service.value &&
+          point.position.timeline_epoch == p->timeline_epoch &&
+          point.position.pts90k >= p->pts90k && point.end_offset <= d->read_end())
+        observed = true;
+    if (!observed) {
+      out->reason = KIRINO_DVR_POSITION_UNAVAILABLE;
+      return KIRINO_OK;
+    }
+    auto clock = KirinoDVRClockBinding{KIRINO_DVR_NORMALIZED_TS,
+                                       d->id,
+                                       p->source,
+                                       p->service,
+                                       p->timeline_epoch,
+                                       rap->bootstrap->begin,
+                                       rap->end_offset,
+                                       rap->bootstrap->pcr_offset,
+                                       rap->bootstrap->raw_pcr,
+                                       rap->bootstrap->expanded_pcr,
+                                       p->pts90k,
+                                       rap->ts_service_id};
+    auto status = kirino::dvr::boundary(
+        [&] {
+          out->reader = new KirinoDVRReader(d, *p, clock);
+          out->access_point = rap->position;
+          out->clock = clock;
+          out->reason = KIRINO_DVR_AVAILABLE;
+          return KIRINO_OK;
+        },
+        detail);
+    if (status == KIRINO_LIMIT) {
+      out->reason = KIRINO_DVR_LIMIT;
+      return KIRINO_OK;
+    }
+    return status;
   });
-  if (status == KIRINO_LIMIT) {
-    out->reason = KIRINO_DVR_LIMIT;
-    return KIRINO_OK;
-  }
-  return status;
 }
 
 KirinoSource kirino_dvr_reader_source(KirinoDVRReader *r) {

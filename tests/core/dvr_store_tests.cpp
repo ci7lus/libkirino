@@ -86,14 +86,14 @@ KirinoDVRLimits limits() {
 void test_past_future_limits_and_overflow() {
   auto l = limits();
   KirinoDVR *d = nullptr;
-  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, nullptr), KIRINO_OK);
   auto input = transport(204, 80);
-  CHECK_EQ(kirino_dvr_feed(d, input.data(), input.size(), 17), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_feed(d, input.data(), input.size(), 17, nullptr), KIRINO_OK);
   CHECK_LE(d->store->capacity_bytes(), 188u * 12);
   CHECK_EQ(d->store->end() - d->store->begin(), 188u * 12);
   CHECK_LE(d->budget->used(), l.max_total_bytes);
   KirinoDVRBytes *lease = nullptr;
-  CHECK_EQ(kirino_dvr_reserve_bytes(d, 333, &lease), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_reserve_bytes(d, 333, &lease, nullptr), KIRINO_OK);
   auto budget = d->budget;
   kirino_dvr_release(d);
   CHECK_GT(budget->used(), 0u);
@@ -104,7 +104,7 @@ void test_past_future_limits_and_overflow() {
     l.max_past_bytes = values.first;
     l.max_future_bytes = values.second;
     d = reinterpret_cast<KirinoDVR *>(1);
-    CHECK_EQ(kirino_dvr_create(nullptr, &l, &d), KIRINO_INVALID_DATA);
+    CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, nullptr), KIRINO_INVALID_DATA);
     CHECK_EQ(d, nullptr);
   }
 }
@@ -113,9 +113,9 @@ void test_zero_capacity_allocates_no_history_pages() {
   auto l = limits();
   l.max_past_bytes = 0;
   KirinoDVR *d = nullptr;
-  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, nullptr), KIRINO_OK);
   auto input = transport(188);
-  CHECK_EQ(kirino_dvr_feed(d, input.data(), input.size(), 0), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_feed(d, input.data(), input.size(), 0, nullptr), KIRINO_OK);
   CHECK(d->store == nullptr);
   CHECK(d->framer == nullptr);
   CHECK_EQ(d->budget->used(), 0u);
@@ -138,13 +138,13 @@ void test_partial_packet_and_sync_gap() {
 void test_finish_flushes_short_input_and_rejects_terminal_feed() {
   auto l = limits();
   KirinoDVR *d = nullptr;
-  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, nullptr), KIRINO_OK);
   auto input = transport(188, 1);
-  CHECK_EQ(kirino_dvr_feed(d, input.data(), input.size(), 700), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_feed(d, input.data(), input.size(), 700, nullptr), KIRINO_OK);
   CHECK_EQ(d->store->end(), 0u);
-  CHECK_EQ(kirino_dvr_finish(d, KIRINO_DVR_INPUT_ENDED), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_finish(d, KIRINO_DVR_INPUT_ENDED, nullptr), KIRINO_OK);
   CHECK_EQ(d->store->end(), 188u);
-  CHECK_EQ(kirino_dvr_feed(d, input.data(), input.size(), 888), KIRINO_END);
+  CHECK_EQ(kirino_dvr_feed(d, input.data(), input.size(), 888, nullptr), KIRINO_END);
   kirino_dvr_release(d);
 }
 
@@ -170,14 +170,14 @@ void test_ring_pages_preserve_exact_bytes_across_many_wraps() {
 void test_bound_scope_is_immutable_after_first_feed() {
   auto l = limits();
   KirinoDVR *d = nullptr;
-  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_create(nullptr, &l, &d, nullptr), KIRINO_OK);
   CHECK(kirino_dvr_identity(d));
   KirinoDVRWindowResult window{};
   CHECK_EQ(kirino_dvr_window(d, &window), KIRINO_OK);
-  CHECK_EQ(kirino_dvr_bind_source(d, KirinoSourceID{12}, 3, 4), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_bind_source(d, KirinoSourceID{12}, 3, 4, nullptr), KIRINO_OK);
   auto bytes = transport(188, 4);
-  CHECK_EQ(kirino_dvr_feed(d, bytes.data(), bytes.size(), 0), KIRINO_OK);
-  CHECK_EQ(kirino_dvr_bind_source(d, KirinoSourceID{13}, 3, 4), KIRINO_INVALID_DATA);
+  CHECK_EQ(kirino_dvr_feed(d, bytes.data(), bytes.size(), 0, nullptr), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_bind_source(d, KirinoSourceID{13}, 3, 4, nullptr), KIRINO_INVALID_DATA);
   kirino_dvr_release(d);
 }
 

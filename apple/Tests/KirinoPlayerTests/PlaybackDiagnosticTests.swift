@@ -6,6 +6,51 @@ import XCTest
 @testable import KirinoPlayer
 
 final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
+  func testDVROpenFailurePublishesResourceContext() async throws {
+    let input = try LiveInputSession(
+      request: .init(url: URL(string: "http://127.0.0.1/unused")!, kind: .live),
+      configuration: .init(maxTotalBytes: 8 << 20))
+    let configuration = DVRConfiguration(
+      buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 188 * 64),
+      resourceLimits: .init(maxTotalBytes: 4 << 20))
+    let owner = try DVRSession(configuration: configuration)
+    let scope = try NativeDVRScope(configuration: configuration, input: input)
+    let data = dvrTransport()
+    try data.withUnsafeBytes {
+      try checkDVRResult(
+        kirino_dvr_feed(
+          scope.handle, $0.bindMemory(to: UInt8.self).baseAddress, data.count, 0, nil),
+        operation: .feed, stage: .feed)
+    }
+    let snapshot = try scope.snapshot(lifecycle: .receiving)
+    var position = try XCTUnwrap(snapshot.ranges.first?.begin).native
+    var result = KirinoDVRReaderResult()
+    XCTAssertEqual(kirino_dvr_reader_create(scope.handle, &position, &result, nil), KIRINO_OK)
+    let reader = NativeDVRReader(handle: try XCTUnwrap(result.reader), scope: scope)
+    let payload = DVRPlaybackSource(
+      owner: owner, input: input, scope: scope, reader: reader,
+      requested: DVRPosition(position), accessPoint: DVRPosition(result.access_point),
+      clock: DVRClockBinding(result.clock), reception: .init(receptionID: 1, connectionRevision: 1))
+    let used = scope.statusValue().memory.reserved_bytes
+    let blocker = try scope.reserve(
+      (4 << 20) - Int(used) - 512, operation: .reserve, stage: .reserve)
+    let worker = MediaWorker()
+    worker.start(
+      source: PreparedSource(dvr: payload), purpose: .dvrPlayback, serviceID: 100, generation: 77)
+    var diagnostic: PlaybackDiagnostic?
+    for await event in worker.events {
+      if case .failed(_, _, let value) = event {
+        diagnostic = value
+        break
+      }
+    }
+    worker.cancel()
+    await worker.join()
+    withExtendedLifetime(blocker) {}
+    XCTAssertEqual(diagnostic?.dvrContext?.stage, .reserve)
+    XCTAssertEqual(diagnostic?.dvrContext?.resource?.kind, .total)
+    XCTAssertEqual(diagnostic?.context?.generation, 77)
+  }
   func testEqualNumericCodesPreserveDifferentDiagnosticOrigins() async throws {
     let native = PlaybackDiagnostic(
       nativeStatus: KIRINO_NO_MEMORY,

@@ -7,7 +7,10 @@ public enum DVRReturnMode: Sendable, Equatable {
   case catchUp(rate: Double)
   func validatedRate() throws -> Double {
     if case .catchUp(let rate) = self {
-      guard rate.isFinite, rate > 1, rate <= 2 else { throw DVRFailure.invalidConfiguration }
+      guard rate.isFinite, rate > 1, rate <= 2 else {
+        throw DVRFailure.precondition(
+          .invalidConfiguration, operation: .returnToLive, stage: .configuration)
+      }
       return rate
     }
     return 1

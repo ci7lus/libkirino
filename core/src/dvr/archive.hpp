@@ -40,15 +40,17 @@ struct KirinoDVR : kirino::transport::PacketSink {
   bool fed = false;
   bool finished = false;
   KirinoDVRReason reason = KIRINO_DVR_PENDING;
+  KirinoDVRHistoryEnd last_history_end{};
   explicit KirinoDVR(KirinoSourceIdentity *, KirinoDVRLimits);
   ~KirinoDVR();
   void packet(std::span<const uint8_t>, uint64_t, size_t) override;
   void gap(uint64_t) override;
   uint64_t read_begin() const;
   uint64_t read_end() const;
-  KirinoStatus clear(bool preserve_reception);
+  KirinoStatus clear(bool preserve_reception, KirinoDVRFailureDetail *detail);
   void seal_future();
   void seal_history(KirinoDVRReason, uint64_t end);
+  void fail_history(KirinoDVRFailureDetail, uint64_t end);
 };
 
 struct KirinoDVRBytes {

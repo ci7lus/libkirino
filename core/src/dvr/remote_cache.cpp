@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "remote_cache.hpp"
 #include "api/monotonic_id.hpp"
+#include "dvr/failure.hpp"
 #include "reader.hpp"
 #include <algorithm>
 #include <cstring>
@@ -12,7 +13,8 @@ std::atomic<uint64_t> next_id{1};
 KirinoRemoteCache::KirinoRemoteCache(KirinoSourceIdentity *source, uint64_t past,
                                      const KirinoDVRLimits &l)
     : identity(source), limits(l), budget(std::make_shared<kirino::dvr::Budget>(l.max_total_bytes)),
-      readers(std::make_shared<kirino::dvr::Budget>(l.max_reader_bytes)) {
+      readers(std::make_shared<kirino::dvr::Budget>(l.max_reader_bytes,
+                                                    KIRINO_DVR_RESOURCE_READER_BYTES)) {
   if (!l.max_total_bytes || past > SIZE_MAX || past > l.max_total_bytes || (past && past < 188))
     throw kirino::api::Error{KIRINO_INVALID_DATA};
   allocation =
@@ -130,15 +132,20 @@ KirinoSeekResult RemoteReader::seek(int64_t offset, KirinoSeekWhence whence) {
 
 extern "C" {
 KirinoStatus kirino_remote_cache_create(KirinoSourceIdentity *source, uint64_t past,
-                                        const KirinoDVRLimits *limits, KirinoRemoteCache **out) {
-  if (!out)
-    return KIRINO_INVALID_DATA;
-  *out = nullptr;
-  if (!limits)
-    return KIRINO_INVALID_DATA;
-  return kirino::api::boundary([&] {
-    *out = new KirinoRemoteCache(source, past, *limits);
-    return KIRINO_OK;
+                                        const KirinoDVRLimits *limits, KirinoRemoteCache **out,
+                                        KirinoDVRFailureDetail *detail) {
+  return kirino::dvr::call(detail, KIRINO_DVR_STAGE_CACHE, [&]() -> KirinoStatus {
+    if (!out)
+      return KIRINO_INVALID_DATA;
+    *out = nullptr;
+    if (!limits)
+      return KIRINO_INVALID_DATA;
+    return kirino::dvr::boundary(
+        [&] {
+          *out = new KirinoRemoteCache(source, past, *limits);
+          return KIRINO_OK;
+        },
+        detail);
   });
 }
 
@@ -170,26 +177,30 @@ void kirino_remote_cache_cancel(KirinoRemoteCache *c) {
 }
 
 KirinoStatus kirino_remote_cache_feed(KirinoRemoteCache *c, const uint8_t *bytes, size_t count,
-                                      uint64_t offset) {
-  if (!c || (!bytes && count) || count > UINT64_MAX - offset)
-    return KIRINO_INVALID_DATA;
-  std::lock_guard lock(c->mutex);
-  if (c->cancelled)
-    return KIRINO_CANCELLED;
-  if (!c->ring)
-    return KIRINO_OK;
-  if (!c->valid)
-    return KIRINO_LIMIT;
-  auto status = kirino::api::boundary([&] {
-    if (offset != c->ring->end())
-      c->reset(offset);
-    c->ring->append({bytes, count}, offset);
-    c->framer->feed({bytes, count}, offset, false, *c);
-    return KIRINO_OK;
+                                      uint64_t offset, KirinoDVRFailureDetail *detail) {
+  return kirino::dvr::call(detail, KIRINO_DVR_STAGE_FEED, [&]() -> KirinoStatus {
+    if (!c || (!bytes && count) || count > UINT64_MAX - offset)
+      return KIRINO_INVALID_DATA;
+    std::lock_guard lock(c->mutex);
+    if (c->cancelled)
+      return KIRINO_CANCELLED;
+    if (!c->ring)
+      return KIRINO_OK;
+    if (!c->valid)
+      return KIRINO_LIMIT;
+    auto status = kirino::dvr::boundary(
+        [&] {
+          if (offset != c->ring->end())
+            c->reset(offset);
+          c->ring->append({bytes, count}, offset);
+          c->framer->feed({bytes, count}, offset, false, *c);
+          return KIRINO_OK;
+        },
+        detail);
+    if (status != KIRINO_OK)
+      c->valid = false;
+    return status;
   });
-  if (status != KIRINO_OK)
-    c->valid = false;
-  return status;
 }
 
 KirinoReadResult kirino_remote_cache_copy(KirinoRemoteCache *c, uint64_t offset, uint8_t *bytes,
@@ -205,95 +216,102 @@ KirinoReadResult kirino_remote_cache_copy(KirinoRemoteCache *c, uint64_t offset,
 }
 
 KirinoStatus kirino_remote_cache_reader_create(KirinoRemoteCache *c, KirinoTime time,
-                                               KirinoDVRReaderResult *out) {
-  if (!c || !out || !time.valid || time.timescale <= 0)
-    return KIRINO_INVALID_DATA;
-  *out = {};
-  out->reason = KIRINO_DVR_INSUFFICIENT_BOOTSTRAP;
-  std::lock_guard lock(c->mutex);
-  if (c->cancelled) {
-    out->reason = KIRINO_DVR_CANCELLED;
-    return KIRINO_OK;
-  }
-  if (!c->index) {
-    out->reason = KIRINO_DVR_DISABLED;
-    return KIRINO_OK;
-  }
-  if (!c->valid || c->reader_count >= c->limits.max_readers) {
-    out->reason = KIRINO_DVR_LIMIT;
-    return KIRINO_OK;
-  }
-  auto status = kirino::api::boundary([&]() -> KirinoStatus {
-    auto ticks = __int128(time.value) * 90000 / time.timescale;
-    if (ticks < INT64_MIN || ticks > INT64_MAX)
+                                               KirinoDVRReaderResult *out,
+                                               KirinoDVRFailureDetail *detail) {
+  return kirino::dvr::call(detail, KIRINO_DVR_STAGE_CACHE, [&]() -> KirinoStatus {
+    if (!c || !out || !time.valid || time.timescale <= 0)
       return KIRINO_INVALID_DATA;
-    std::optional<KirinoDVRPosition> target;
-    struct Search {
-      __int128 ticks;
-      std::optional<KirinoDVRPosition> target;
-      bool ambiguous = false;
-    } search{ticks, {}};
-    c->index->visit_ranges(0, UINT64_MAX, &search, [](void *context, const KirinoDVRRange &range) {
-      auto &s = *static_cast<Search *>(context);
-      if (s.ticks >= range.begin.pts90k && s.ticks < range.end.pts90k) {
-        if (s.target) {
-          s.ambiguous = true;
-          return;
-        }
-        s.target = range.begin;
-        s.target->pts90k = int64_t(s.ticks);
-        s.target->pes_offset = UINT64_MAX;
-      }
-    });
-    if (search.ambiguous)
+    *out = {};
+    out->reason = KIRINO_DVR_INSUFFICIENT_BOOTSTRAP;
+    std::lock_guard lock(c->mutex);
+    if (c->cancelled) {
+      out->reason = KIRINO_DVR_CANCELLED;
       return KIRINO_OK;
-    target = search.target;
-    if (!target)
-      return KIRINO_OK;
-    auto rap = c->index->access_point(*target, 0, c->normalized);
-    if (!rap)
-      return KIRINO_OK;
-    auto first = c->index->raw_packet(rap->bootstrap->begin),
-         last = c->index->raw_packet(rap->end_offset - 188);
-    auto pcr = c->index->raw_packet(rap->bootstrap->pcr_offset);
-    if (!first || !last || !pcr)
-      return KIRINO_OK;
-    auto begin = first->first - (first->second == 192 ? 4 : 0);
-    auto end = last->first - (last->second == 192 ? 4 : 0) + last->second;
-    auto cutoff = c->ring->end();
-    auto boundary = c->index->boundary_end(target->service, target->timeline_epoch, UINT64_MAX);
-    if (boundary != UINT64_MAX) {
-      auto raw = c->index->raw_packet(boundary);
-      if (!raw)
-        return KIRINO_OK;
-      cutoff = raw->first - (raw->second == 192 ? 4 : 0);
     }
-    if (begin < c->ring->begin() || end > cutoff || cutoff <= begin)
+    if (!c->index) {
+      out->reason = KIRINO_DVR_DISABLED;
       return KIRINO_OK;
-    auto *reader =
-        new KirinoDVRReader(std::make_unique<kirino::dvr::RemoteReader>(c, begin, cutoff));
-    out->reader = reader;
-    out->requested = *target;
-    out->access_point = rap->position;
-    out->clock = {KIRINO_DVR_RAW_HTTP,
-                  c->id,
-                  target->source,
-                  target->service,
-                  target->timeline_epoch,
-                  begin,
-                  end,
-                  pcr->first,
-                  rap->bootstrap->raw_pcr,
-                  rap->bootstrap->expanded_pcr,
-                  int64_t(ticks),
-                  rap->ts_service_id};
-    out->reason = KIRINO_DVR_AVAILABLE;
-    return KIRINO_OK;
+    }
+    if (!c->valid || c->reader_count >= c->limits.max_readers) {
+      out->reason = KIRINO_DVR_LIMIT;
+      return KIRINO_OK;
+    }
+    auto status = kirino::dvr::boundary(
+        [&]() -> KirinoStatus {
+          auto ticks = __int128(time.value) * 90000 / time.timescale;
+          if (ticks < INT64_MIN || ticks > INT64_MAX)
+            return KIRINO_INVALID_DATA;
+          std::optional<KirinoDVRPosition> target;
+          struct Search {
+            __int128 ticks;
+            std::optional<KirinoDVRPosition> target;
+            bool ambiguous = false;
+          } search{ticks, {}};
+          c->index->visit_ranges(
+              0, UINT64_MAX, &search, [](void *context, const KirinoDVRRange &range) {
+                auto &s = *static_cast<Search *>(context);
+                if (s.ticks >= range.begin.pts90k && s.ticks < range.end.pts90k) {
+                  if (s.target) {
+                    s.ambiguous = true;
+                    return;
+                  }
+                  s.target = range.begin;
+                  s.target->pts90k = int64_t(s.ticks);
+                  s.target->pes_offset = UINT64_MAX;
+                }
+              });
+          if (search.ambiguous)
+            return KIRINO_OK;
+          target = search.target;
+          if (!target)
+            return KIRINO_OK;
+          auto rap = c->index->access_point(*target, 0, c->normalized);
+          if (!rap)
+            return KIRINO_OK;
+          auto first = c->index->raw_packet(rap->bootstrap->begin),
+               last = c->index->raw_packet(rap->end_offset - 188);
+          auto pcr = c->index->raw_packet(rap->bootstrap->pcr_offset);
+          if (!first || !last || !pcr)
+            return KIRINO_OK;
+          auto begin = first->first - (first->second == 192 ? 4 : 0);
+          auto end = last->first - (last->second == 192 ? 4 : 0) + last->second;
+          auto cutoff = c->ring->end();
+          auto boundary =
+              c->index->boundary_end(target->service, target->timeline_epoch, UINT64_MAX);
+          if (boundary != UINT64_MAX) {
+            auto raw = c->index->raw_packet(boundary);
+            if (!raw)
+              return KIRINO_OK;
+            cutoff = raw->first - (raw->second == 192 ? 4 : 0);
+          }
+          if (begin < c->ring->begin() || end > cutoff || cutoff <= begin)
+            return KIRINO_OK;
+          auto *reader =
+              new KirinoDVRReader(std::make_unique<kirino::dvr::RemoteReader>(c, begin, cutoff));
+          out->reader = reader;
+          out->requested = *target;
+          out->access_point = rap->position;
+          out->clock = {KIRINO_DVR_RAW_HTTP,
+                        c->id,
+                        target->source,
+                        target->service,
+                        target->timeline_epoch,
+                        begin,
+                        end,
+                        pcr->first,
+                        rap->bootstrap->raw_pcr,
+                        rap->bootstrap->expanded_pcr,
+                        int64_t(ticks),
+                        rap->ts_service_id};
+          out->reason = KIRINO_DVR_AVAILABLE;
+          return KIRINO_OK;
+        },
+        detail);
+    if (status == KIRINO_LIMIT) {
+      out->reason = KIRINO_DVR_LIMIT;
+      return KIRINO_OK;
+    }
+    return status;
   });
-  if (status == KIRINO_LIMIT) {
-    out->reason = KIRINO_DVR_LIMIT;
-    return KIRINO_OK;
-  }
-  return status;
 }
 }

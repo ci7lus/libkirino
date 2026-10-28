@@ -2,10 +2,6 @@
 import Foundation
 import KirinoAppleBridge
 
-public enum DVRFailure: Error, Sendable, Equatable {
-  case invalidConfiguration, invalidOperation, limit, unavailable, cancelled, inputFailed
-  case rejected(DVRReason)
-}
 public struct PlaybackBufferConfiguration: Sendable, Equatable {
   public let pastBufferBytes, futureBufferBytes: Int
   public init(pastBufferBytes: Int, futureBufferBytes: Int) {
@@ -46,7 +42,8 @@ public struct DVRConfiguration: Sendable {
         p == 0 || p >= 188, f == 0 || f >= 188,
         p <= Int.max - f, p == 0 || p + f <= l.maxTotalBytes
       else {
-        throw DVRFailure.invalidConfiguration
+        throw DVRFailure.precondition(
+          .invalidConfiguration, operation: .configuration, stage: .configuration)
       }
       return KirinoDVRLimits(
         max_total_bytes: UInt64(l.maxTotalBytes), max_past_bytes: UInt64(p),
@@ -60,11 +57,11 @@ public struct DVRConfiguration: Sendable {
     }
   }
 }
-public enum DVRAvailability: Sendable { case disabled, enabled }
-public enum DVRLifecycle: Sendable {
+public enum DVRAvailability: Sendable, Equatable { case disabled, enabled }
+public enum DVRLifecycle: Sendable, Equatable {
   case idle, starting, receiving, finishing, finished, cancelling, cancelled, failed
 }
-public enum DVRWindowState: Sendable { case rolling, active, sealed }
+public enum DVRWindowState: Sendable, Equatable { case rolling, active, sealed }
 public struct DVRReason: RawRepresentable, Sendable, Equatable {
   public let rawValue: UInt32
   public init(rawValue: UInt32) { self.rawValue = rawValue }
@@ -112,12 +109,14 @@ public struct DVRSnapshot: Sendable {
   public let retainedBegin, retainedEnd, usedBytes, reservedBytes, peakBytes: UInt64
   public func position(in rangeIndex: Int, at time: PlaybackTime) throws -> DVRPosition {
     guard let owner, rangeIndex >= 0, rangeIndex < ranges.count else {
-      throw DVRFailure.unavailable
+      throw DVRFailure.precondition(.unavailable, operation: .position, stage: .position)
     }
     var value = KirinoDVRPosition()
     let t = KirinoTime(
       value: time.value, timescale: time.timescale, epoch: time.epoch, valid: time.valid)
-    try checkDVR(kirino_dvr_position(owner.handle, rangeIndex, t, &value))
+    var detail = KirinoDVRFailureDetail()
+    let result = kirino_dvr_position(owner.handle, rangeIndex, t, &value, &detail)
+    try checkDVRResult(result, operation: .position, stage: .position, detail: detail)
     return DVRPosition(value)
   }
 }
@@ -134,13 +133,4 @@ public struct TSWriteOptions: Sendable {
 public struct DVRCancellationResult: Sendable {
   public let snapshot: DVRSnapshot
   public let jobs: [TSWriteResult]
-}
-func checkDVR(_ status: KirinoStatus) throws {
-  switch status {
-  case KIRINO_OK: return
-  case KIRINO_LIMIT, KIRINO_NO_MEMORY: throw DVRFailure.limit
-  case KIRINO_CANCELLED: throw DVRFailure.cancelled
-  case KIRINO_INVALID_DATA: throw DVRFailure.invalidOperation
-  default: throw DVRFailure.unavailable
-  }
 }

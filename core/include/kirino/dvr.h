@@ -31,8 +31,76 @@ typedef enum {
   KIRINO_DVR_POSITION_UNAVAILABLE,
   KIRINO_DVR_CANCELLED,
   KIRINO_DVR_INPUT_ENDED,
-  KIRINO_DVR_INPUT_FAILED
+  KIRINO_DVR_INPUT_FAILED,
+  KIRINO_DVR_HISTORY_FAILED
 } KirinoDVRReason;
+
+typedef enum {
+  KIRINO_DVR_RESOURCE_NONE,
+  KIRINO_DVR_RESOURCE_TOTAL,
+  KIRINO_DVR_RESOURCE_SNAPSHOT,
+  KIRINO_DVR_RESOURCE_INDEX,
+  KIRINO_DVR_RESOURCE_READER_COUNT,
+  KIRINO_DVR_RESOURCE_READER_BYTES,
+  KIRINO_DVR_RESOURCE_JOB_COUNT,
+  KIRINO_DVR_RESOURCE_EXPORT_PIN,
+  KIRINO_DVR_RESOURCE_WRITER_QUEUE,
+  KIRINO_DVR_RESOURCE_INPUT_TOTAL,
+  KIRINO_DVR_RESOURCE_CAPTURE_QUEUE,
+  KIRINO_DVR_RESOURCE_SYSTEM_ALLOCATION
+} KirinoDVRResourceKind;
+
+typedef enum { KIRINO_DVR_UNIT_BYTES, KIRINO_DVR_UNIT_COUNT } KirinoDVRResourceUnit;
+
+typedef struct {
+  KirinoDVRResourceKind kind;
+  KirinoDVRResourceUnit unit;
+  uint64_t requested, used, limit;
+} KirinoDVRResourceFailure;
+
+typedef enum {
+  KIRINO_DVR_STAGE_NONE,
+  KIRINO_DVR_STAGE_CREATE,
+  KIRINO_DVR_STAGE_SNAPSHOT,
+  KIRINO_DVR_STAGE_RESOLVE,
+  KIRINO_DVR_STAGE_BIND,
+  KIRINO_DVR_STAGE_FEED,
+  KIRINO_DVR_STAGE_HISTORY_PACKET,
+  KIRINO_DVR_STAGE_HISTORY_GAP,
+  KIRINO_DVR_STAGE_READER,
+  KIRINO_DVR_STAGE_RECORD,
+  KIRINO_DVR_STAGE_EXPORT,
+  KIRINO_DVR_STAGE_RESERVE,
+  KIRINO_DVR_STAGE_FINISH,
+  KIRINO_DVR_STAGE_CLEAR,
+  KIRINO_DVR_STAGE_RETURN,
+  KIRINO_DVR_STAGE_POSITION,
+  KIRINO_DVR_STAGE_WRITE,
+  KIRINO_DVR_STAGE_CACHE,
+  KIRINO_DVR_STAGE_ENTRY_PREPARE,
+  KIRINO_DVR_STAGE_ENTRY_COMMIT,
+  KIRINO_DVR_STAGE_RESTART
+} KirinoDVRFailureStage;
+
+typedef struct {
+  KirinoDVRFailureStage stage;
+  KirinoStatus native_status;
+  bool has_reason, has_resource;
+  KirinoDVRReason reason;
+  KirinoDVRResourceFailure resource;
+} KirinoDVRFailureDetail;
+
+typedef enum {
+  KIRINO_DVR_HISTORY_NONE,
+  KIRINO_DVR_HISTORY_FUTURE_LIMIT,
+  KIRINO_DVR_HISTORY_FAILURE
+} KirinoDVRHistoryEndKind;
+
+typedef struct {
+  KirinoDVRHistoryEndKind kind;
+  uint64_t dvr_id, reception_id, connection_revision, event_revision, offset;
+  KirinoDVRFailureDetail detail;
+} KirinoDVRHistoryEnd;
 
 typedef struct {
   uint64_t max_total_bytes, max_past_bytes, max_future_bytes;
@@ -63,6 +131,25 @@ typedef struct {
   KirinoDVRPosition anchor;
   uint64_t begin_offset, limit_offset, accepted_end, playable_end;
 } KirinoDVRWindowResult;
+
+typedef struct {
+  uint64_t used_bytes, reserved_bytes, peak_bytes;
+} KirinoDVRMemoryUsage;
+
+typedef struct {
+  uint64_t dvr_id;
+  KirinoSourceID source, raw_source;
+  uint64_t reception_id, connection_revision, reader_count, job_count;
+  bool history_enabled, finished;
+  KirinoDVRReason reason;
+  KirinoDVRWindowResult window;
+  KirinoDVRMemoryUsage memory;
+  KirinoDVRLimits limits;
+  uint64_t snapshot_bytes, reader_bytes, export_pin_bytes;
+  KirinoDVRHistoryEnd last_history_end;
+} KirinoDVRStatus;
+
+KirinoStatus kirino_dvr_status(KirinoDVR *, KirinoDVRStatus *);
 
 typedef enum { KIRINO_DVR_NORMALIZED_TS, KIRINO_DVR_RAW_HTTP } KirinoDVRCoordinateKind;
 
@@ -97,8 +184,9 @@ typedef struct {
 } KirinoDVRPositionResult;
 
 KirinoStatus kirino_dvr_resolve_source_position(KirinoDVR *, const KirinoDVRSourcePosition *,
-                                                KirinoDVRPositionResult *);
-KirinoStatus kirino_dvr_clear(KirinoDVR *, bool preserve_reception);
+                                                KirinoDVRPositionResult *,
+                                                KirinoDVRFailureDetail *detail);
+KirinoStatus kirino_dvr_clear(KirinoDVR *, bool preserve_reception, KirinoDVRFailureDetail *detail);
 
 typedef struct {
   KirinoDVRPosition scope;
@@ -113,25 +201,28 @@ typedef struct {
 } KirinoDVREdgeResult;
 
 KirinoStatus kirino_remote_cache_create(KirinoSourceIdentity *, uint64_t past_bytes,
-                                        const KirinoDVRLimits *, KirinoRemoteCache **);
+                                        const KirinoDVRLimits *, KirinoRemoteCache **,
+                                        KirinoDVRFailureDetail *detail);
 void kirino_remote_cache_retain(KirinoRemoteCache *);
 void kirino_remote_cache_release(KirinoRemoteCache *);
 void kirino_remote_cache_cancel(KirinoRemoteCache *);
 KirinoStatus kirino_remote_cache_feed(KirinoRemoteCache *, const uint8_t *, size_t,
-                                      uint64_t raw_offset);
+                                      uint64_t raw_offset, KirinoDVRFailureDetail *detail);
 KirinoStatus kirino_remote_cache_reader_create(KirinoRemoteCache *, KirinoTime,
-                                               KirinoDVRReaderResult *);
+                                               KirinoDVRReaderResult *,
+                                               KirinoDVRFailureDetail *detail);
 KirinoReadResult kirino_remote_cache_copy(KirinoRemoteCache *, uint64_t raw_offset, uint8_t *,
                                           size_t);
 KirinoStatus kirino_dvr_live_edge(KirinoDVR *, const KirinoDVRPlaybackSelection *,
-                                  KirinoDVREdgeResult *);
+                                  KirinoDVREdgeResult *, KirinoDVRFailureDetail *detail);
 KirinoStatus kirino_dvr_complete_catch_up(KirinoDVR *, const KirinoDVRPlaybackSelection *,
                                           int64_t current_pts90k, int64_t tolerance90k,
-                                          KirinoDVREdgeResult *);
-KirinoStatus kirino_dvr_enter(KirinoDVR *, const KirinoDVRPosition *, KirinoDVRWindowResult *);
-KirinoStatus kirino_dvr_resume_rolling(KirinoDVR *);
+                                          KirinoDVREdgeResult *, KirinoDVRFailureDetail *detail);
+KirinoStatus kirino_dvr_enter(KirinoDVR *, const KirinoDVRPosition *, KirinoDVRWindowResult *,
+                              KirinoDVRFailureDetail *detail);
+KirinoStatus kirino_dvr_resume_rolling(KirinoDVR *, KirinoDVRFailureDetail *detail);
 KirinoStatus kirino_dvr_reader_create(KirinoDVR *, const KirinoDVRPosition *,
-                                      KirinoDVRReaderResult *);
+                                      KirinoDVRReaderResult *, KirinoDVRFailureDetail *detail);
 KirinoSource kirino_dvr_reader_source(KirinoDVRReader *); /* Borrowed callbacks. */
 KirinoDVRReason kirino_dvr_reader_reason(const KirinoDVRReader *);
 void kirino_dvr_reader_interrupt(KirinoDVRReader *);
@@ -151,12 +242,12 @@ typedef struct {
   bool history_enabled;
 } KirinoDVRSnapshotView;
 
-KirinoStatus kirino_dvr_snapshot(KirinoDVR *, KirinoDVRSnapshot **);
+KirinoStatus kirino_dvr_snapshot(KirinoDVR *, KirinoDVRSnapshot **, KirinoDVRFailureDetail *detail);
 const KirinoDVRSnapshotView *kirino_dvr_snapshot_view(const KirinoDVRSnapshot *);
 void kirino_dvr_snapshot_retain(KirinoDVRSnapshot *);
 void kirino_dvr_snapshot_release(KirinoDVRSnapshot *);
 KirinoStatus kirino_dvr_position(const KirinoDVRSnapshot *, size_t range_index, KirinoTime,
-                                 KirinoDVRPosition *);
+                                 KirinoDVRPosition *, KirinoDVRFailureDetail *detail);
 
 typedef struct {
   bool synchronize_to_storage;
@@ -211,13 +302,16 @@ typedef struct {
 } KirinoTSWriteResultView;
 
 KirinoStatus kirino_dvr_export_create(KirinoDVR *, const KirinoDVRRange *, const char *,
-                                      const KirinoTSWriteOptions *, KirinoTSWriteJob **);
+                                      const KirinoTSWriteOptions *, KirinoTSWriteJob **,
+                                      KirinoDVRFailureDetail *detail);
 KirinoStatus kirino_dvr_record_create(KirinoDVR *, const KirinoDVRRecordingStart *, const char *,
-                                      const KirinoTSWriteOptions *, KirinoTSWriteJob **);
-KirinoStatus kirino_ts_write_job_finish(KirinoTSWriteJob *);
-KirinoStatus kirino_ts_write_job_step(KirinoTSWriteJob *);
+                                      const KirinoTSWriteOptions *, KirinoTSWriteJob **,
+                                      KirinoDVRFailureDetail *detail);
+KirinoStatus kirino_ts_write_job_finish(KirinoTSWriteJob *, KirinoDVRFailureDetail *detail);
+KirinoStatus kirino_ts_write_job_step(KirinoTSWriteJob *, KirinoDVRFailureDetail *detail);
 void kirino_ts_write_job_cancel(KirinoTSWriteJob *);
-KirinoStatus kirino_ts_write_job_result(KirinoTSWriteJob *, KirinoTSWriteResult **);
+KirinoStatus kirino_ts_write_job_result(KirinoTSWriteJob *, KirinoTSWriteResult **,
+                                        KirinoDVRFailureDetail *detail);
 void kirino_ts_write_job_retain(KirinoTSWriteJob *);
 void kirino_ts_write_job_release(KirinoTSWriteJob *);
 const KirinoTSWriteResultView *kirino_ts_write_result_view(const KirinoTSWriteResult *);
@@ -226,24 +320,22 @@ void kirino_ts_write_result_release(KirinoTSWriteResult *);
 
 /* Limits count retained page capacity, not a duration or a process RSS limit.
  * A zero past limit disables history regardless of the future limit. */
-KirinoStatus kirino_dvr_create(KirinoSourceIdentity *, const KirinoDVRLimits *, KirinoDVR **);
+KirinoStatus kirino_dvr_create(KirinoSourceIdentity *, const KirinoDVRLimits *, KirinoDVR **,
+                               KirinoDVRFailureDetail *detail);
 KirinoSourceIdentity *kirino_dvr_identity(KirinoDVR *); /* Borrowed, immutable. */
 KirinoStatus kirino_dvr_window(KirinoDVR *, KirinoDVRWindowResult *);
-
-typedef struct {
-  uint64_t used_bytes, reserved_bytes, peak_bytes;
-} KirinoDVRMemoryUsage;
-
 KirinoStatus kirino_dvr_memory_usage(KirinoDVR *, KirinoDVRMemoryUsage *);
 KirinoStatus kirino_remote_cache_memory_usage(KirinoRemoteCache *, KirinoDVRMemoryUsage *);
 KirinoStatus kirino_dvr_bind_source(KirinoDVR *, KirinoSourceID raw_source, uint64_t reception_id,
-                                    uint64_t connection_revision);
-KirinoStatus kirino_dvr_feed(KirinoDVR *, const uint8_t *, size_t, uint64_t source_offset);
-KirinoStatus kirino_dvr_finish(KirinoDVR *, KirinoDVRReason);
+                                    uint64_t connection_revision, KirinoDVRFailureDetail *detail);
+KirinoStatus kirino_dvr_feed(KirinoDVR *, const uint8_t *, size_t, uint64_t source_offset,
+                             KirinoDVRFailureDetail *detail);
+KirinoStatus kirino_dvr_finish(KirinoDVR *, KirinoDVRReason, KirinoDVRFailureDetail *detail);
 void kirino_dvr_cancel(KirinoDVR *);
 void kirino_dvr_retain(KirinoDVR *);
 void kirino_dvr_release(KirinoDVR *);
-KirinoStatus kirino_dvr_reserve_bytes(KirinoDVR *, size_t, KirinoDVRBytes **);
+KirinoStatus kirino_dvr_reserve_bytes(KirinoDVR *, size_t, KirinoDVRBytes **,
+                                      KirinoDVRFailureDetail *detail);
 void kirino_dvr_bytes_retain(KirinoDVRBytes *);
 void kirino_dvr_bytes_release(KirinoDVRBytes *);
 #ifdef __cplusplus

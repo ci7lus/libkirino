@@ -23,12 +23,15 @@ final class DVRPrerollTests: XCTestCase, @unchecked Sendable {
           pastBufferBytes: data.count + 188,
           futureBufferBytes: 0), resourceLimits: limits), input: input)
     try data.withUnsafeBytes {
-      try checkDVR(
+      try checkDVRResult(
         kirino_dvr_feed(
           scope.handle,
-          $0.bindMemory(to: UInt8.self).baseAddress, data.count, 0))
+          $0.bindMemory(to: UInt8.self).baseAddress, data.count, 0, nil), operation: .feed,
+        stage: .feed)
     }
-    try checkDVR(kirino_dvr_finish(scope.handle, KIRINO_DVR_INPUT_ENDED))
+    try checkDVRResult(
+      kirino_dvr_finish(scope.handle, KIRINO_DVR_INPUT_ENDED, nil), operation: .finish,
+      stage: .finish)
     try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
       DispatchQueue.global().async {
         do {
@@ -41,7 +44,9 @@ final class DVRPrerollTests: XCTestCase, @unchecked Sendable {
               timescale: 90000, epoch: range.begin.time.epoch))
           var request = position.native
           var receipt = KirinoDVRReaderResult()
-          try checkDVR(kirino_dvr_reader_create(scope.handle, &request, &receipt))
+          try checkDVRResult(
+            kirino_dvr_reader_create(scope.handle, &request, &receipt, nil), operation: .reader,
+            stage: .readerCreate)
           let reader = try XCTUnwrap(receipt.reader)
           defer { kirino_dvr_reader_release(reader) }
           var source = kirino_dvr_reader_source(reader)
@@ -61,7 +66,7 @@ final class DVRPrerollTests: XCTestCase, @unchecked Sendable {
             config.demux.dvr_clock = $0
             return kirino_apple_worker_open(&source, &config, &worker)
           }
-          try checkDVR(status)
+          try checkDVRResult(status, operation: .reader, stage: .readerCreate)
           let opened = try XCTUnwrap(worker)
           defer {
             kirino_apple_worker_destroy(opened)
@@ -72,7 +77,7 @@ final class DVRPrerollTests: XCTestCase, @unchecked Sendable {
             var media: OpaquePointer?
             let status = receiveNextNativeMedia(opened, &media)
             if status == KIRINO_END { break }
-            try checkDVR(status)
+            try checkDVRResult(status, operation: .reader, stage: .readerCreate)
             let owned = try XCTUnwrap(media)
             defer { kirino_apple_media_release(owned) }
             let view = kirino_apple_media_view(owned)!.pointee

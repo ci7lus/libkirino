@@ -42,7 +42,7 @@ import KirinoPlayer
       pastBufferBytes: 16 * 1024 * 1024,
       futureBufferBytes: options.dvrScenario == "sealed" ? 0 : 8 * 1024 * 1024)
     _ = try await session.prepare(.http(HTTPRequest(url: url, kind: .live)), buffering: buffers)
-    guard let owner = await session.dvrSession else { throw DVRFailure.unavailable }
+    guard let owner = await session.dvrSession else { throw PlaybackFailure.invalidState }
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(8)
     while ContinuousClock.now < deadline {
@@ -51,13 +51,15 @@ import KirinoPlayer
       try await Task.sleep(for: .milliseconds(20))
     }
     guard await session.presentationInformation().identity != nil else {
-      throw DVRFailure.unavailable
+      throw PlaybackFailure.invalidState
     }
     try save("live")
     try await Task.sleep(for: .seconds(options.beforePauseDelay))
     let snapshot = try await session.enterDVR(owner)
     let frozen = await session.presentationInformation()
-    guard frozen.frozen, let frozenIdentity = frozen.identity else { throw DVRFailure.unavailable }
+    guard frozen.frozen, let frozenIdentity = frozen.identity else {
+      throw PlaybackFailure.invalidState
+    }
     report["frozenGeneration"] = frozenIdentity.scope.generation
     report["frozenPTS"] = frozenIdentity.pts.value
     report["window"] = String(describing: snapshot.window)
@@ -65,12 +67,12 @@ import KirinoPlayer
     report["peakBytes"] = snapshot.peakBytes
     try save("frozen")
     try await Task.sleep(for: .seconds(options.duration))
-    guard let range = snapshot.ranges.first else { throw DVRFailure.unavailable }
+    guard let range = snapshot.ranges.first else { throw PlaybackFailure.invalidState }
     let savedURL = options.report.deletingPathExtension().appendingPathExtension("ts")
     let export = try await owner.export(range, to: savedURL)
     let saved = await export.result()
     guard saved.end == .completed, saved.completePacketBytes > 0 else {
-      throw DVRFailure.inputFailed
+      throw PlaybackFailure.failed(code: -1)
     }
     report["savedFile"] = savedURL.lastPathComponent
     report["savedBytes"] = saved.completePacketBytes
@@ -86,8 +88,9 @@ import KirinoPlayer
     if options.dvrScenario == "sealed" {
       do {
         _ = try await session.returnToLive(mode: .catchUp(rate: 2))
-        throw DVRFailure.invalidOperation
-      } catch PlaybackFailure.dvr(.rejected(.futureLimit)) {
+        throw PlaybackFailure.invalidState
+      } catch PlaybackFailure.dvr(let failure) {
+        guard case .native(_, .some(.futureLimit)) = failure.context.cause else { throw failure }
         report["sealedCatchUpRejected"] = true
       }
     }
@@ -101,7 +104,7 @@ import KirinoPlayer
       }
       group.addTask {
         try await Task.sleep(for: .seconds(30))
-        throw DVRFailure.limit
+        throw PlaybackFailure.limit
       }
       defer { group.cancelAll() }
       return try await group.next()!

@@ -7,27 +7,39 @@ final class NativeDVRScope: @unchecked Sendable {
   let identity: SourceIdentity
   private let reservation: LiveInputReservation
   init(configuration: DVRConfiguration, input: LiveInputSession) throws {
-    reservation = try input.budget.reserve(
-      configuration.resourceLimits.maxTotalBytes, resident: false)
+    reservation = try input.budget.reserveForDVR(
+      configuration.resourceLimits.maxTotalBytes, resident: false, operation: .start,
+      stage: .nativeCreate)
     var limits = try configuration.native
     var value: OpaquePointer?
-    try checkDVR(kirino_dvr_create(nil, &limits, &value))
-    guard let value, let identity = kirino_dvr_identity(value) else { throw DVRFailure.limit }
+    var detail = KirinoDVRFailureDetail()
+    let result = kirino_dvr_create(nil, &limits, &value, &detail)
+    try checkDVRResult(result, operation: .start, stage: .nativeCreate, detail: detail)
+    guard let value, let identity = kirino_dvr_identity(value) else {
+      throw DVRFailure.precondition(.unavailable, operation: .start, stage: .nativeCreate)
+    }
     handle = value
     self.identity = SourceIdentity(retaining: identity)
     let probe = NativeDVRMemoryProbe(handle: value)
     reservation.setResidentProbe { probe.usedBytes }
   }
-  func reserve(_ bytes: Int) throws -> NativeDVRBytes {
-    try NativeDVRBytes(scope: self, bytes: bytes)
+  func reserve(_ bytes: Int, operation: DVROperation, stage: DVRFailureStage) throws
+    -> NativeDVRBytes
+  {
+    try NativeDVRBytes(scope: self, bytes: bytes, operation: operation, stage: stage)
   }
   func snapshot(lifecycle: DVRLifecycle) throws -> DVRSnapshot {
     var value: OpaquePointer?
-    try checkDVR(kirino_dvr_snapshot(handle, &value))
-    guard let value else { throw DVRFailure.limit }
+    var detail = KirinoDVRFailureDetail()
+    let result = kirino_dvr_snapshot(handle, &value, &detail)
+    try checkDVRResult(result, operation: .snapshot, stage: .snapshot, detail: detail)
+    guard let value else {
+      throw DVRFailure.precondition(.unavailable, operation: .snapshot, stage: .snapshot)
+    }
     let owner = NativeDVRSnapshot(handle: value, scope: self)
     let view = kirino_dvr_snapshot_view(value)!.pointee
-    owner.copyReservation = try reserve(view.range_count * MemoryLayout<DVRRange>.stride)
+    owner.copyReservation = try reserve(
+      view.range_count * MemoryLayout<DVRRange>.stride, operation: .snapshot, stage: .snapshotCopy)
     let ranges = UnsafeBufferPointer(start: view.ranges, count: view.range_count).map(DVRRange.init)
     let window: DVRWindowState =
       view.window.state == KIRINO_DVR_ROLLING
@@ -40,15 +52,24 @@ final class NativeDVRScope: @unchecked Sendable {
       retainedBegin: view.retained_begin, retainedEnd: view.retained_end,
       usedBytes: view.used_bytes, reservedBytes: view.reserved_bytes, peakBytes: view.peak_bytes)
   }
+  func statusValue() -> KirinoDVRStatus {
+    var value = KirinoDVRStatus()
+    _ = kirino_dvr_status(handle, &value)
+    return value
+  }
   deinit { kirino_dvr_release(handle) }
 }
 final class NativeDVRBytes: @unchecked Sendable {
   let scope: NativeDVRScope
   private let handle: OpaquePointer
-  init(scope: NativeDVRScope, bytes: Int) throws {
+  init(scope: NativeDVRScope, bytes: Int, operation: DVROperation, stage: DVRFailureStage) throws {
     var value: OpaquePointer?
-    try checkDVR(kirino_dvr_reserve_bytes(scope.handle, bytes, &value))
-    guard let value else { throw DVRFailure.limit }
+    var detail = KirinoDVRFailureDetail()
+    let result = kirino_dvr_reserve_bytes(scope.handle, bytes, &value, &detail)
+    try checkDVRResult(result, operation: operation, stage: stage, detail: detail)
+    guard let value else {
+      throw DVRFailure.precondition(.unavailable, operation: operation, stage: stage)
+    }
     self.scope = scope
     handle = value
   }

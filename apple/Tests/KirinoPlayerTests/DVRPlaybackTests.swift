@@ -190,7 +190,10 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
     do {
       _ = try await h.session.playDVR(h.dvr, at: old)
       XCTFail("retired DVR token admitted")
-    } catch PlaybackFailure.dvr(.rejected(let reason)) {
+    } catch PlaybackFailure.dvr(let failure) {
+      guard case .native(_, .some(let reason)) = failure.context.cause else {
+        return XCTFail("DVR rejection reason missing")
+      }
       XCTAssertEqual(reason.rawValue, KIRINO_DVR_STALE_IDENTITY.rawValue)
     }
   }
@@ -198,10 +201,18 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
   func testLimitDiagnosticsIncludeDVRResourceLimit() {
     XCTAssertEqual(PlaybackFailure.limit.diagnostic.code, Int32(KIRINO_LIMIT.rawValue))
     XCTAssertTrue(PlaybackFailure.limit.diagnostic.limitReached)
-    XCTAssertEqual(PlaybackFailure.dvr(.limit).diagnostic.code, Int32(KIRINO_LIMIT.rawValue))
-    XCTAssertTrue(PlaybackFailure.dvr(.limit).diagnostic.limitReached)
-    XCTAssertFalse(PlaybackFailure.dvr(.cancelled).diagnostic.limitReached)
-    XCTAssertFalse(PlaybackFailure.dvr(.unavailable).diagnostic.limitReached)
+    for (native, limited) in [
+      (KIRINO_LIMIT, true), (KIRINO_NO_MEMORY, false), (KIRINO_CANCELLED, false),
+      (KIRINO_UNSUPPORTED, false),
+    ] {
+      let context = DVRFailureContext(
+        operation: .entry, stage: .entryPrepare,
+        cause: .native(status: Int32(native.rawValue), reason: nil))
+      let diagnostic = PlaybackFailure.dvr(DVRFailure(context: context)).diagnostic
+      XCTAssertEqual(diagnostic.code, Int32(native.rawValue))
+      XCTAssertEqual(diagnostic.limitReached, limited)
+      XCTAssertEqual(diagnostic.dvrContext, context)
+    }
     XCTAssertFalse(PlaybackFailure.unsupported.diagnostic.limitReached)
     XCTAssertFalse(
       PlaybackFailure.failed(code: Int32(KIRINO_LIMIT.rawValue)).diagnostic.limitReached)
@@ -381,7 +392,10 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
     do {
       _ = try await h.session.playDVR(h.dvr, at: old)
       XCTFail("old generation admitted")
-    } catch PlaybackFailure.dvr(.rejected(let reason)) {
+    } catch PlaybackFailure.dvr(let failure) {
+      guard case .native(_, .some(let reason)) = failure.context.cause else {
+        return XCTFail("DVR rejection reason missing")
+      }
       XCTAssertEqual(reason.rawValue, KIRINO_DVR_STALE_IDENTITY.rawValue)
     }
   }

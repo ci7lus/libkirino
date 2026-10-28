@@ -17,7 +17,7 @@ final class DVRInput: InputDriver, @unchecked Sendable {
   private var source: KirinoSource { kirino_dvr_reader_source(reader.handle) }
   init(reader: NativeDVRReader) throws {
     self.reader = reader
-    copyReservation = try reader.scope.reserve(4096)
+    copyReservation = try reader.scope.reserve(4096, operation: .reader, stage: .reserve)
   }
   var capabilities: InputCapabilities {
     let source = source

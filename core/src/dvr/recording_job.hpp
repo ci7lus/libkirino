@@ -26,5 +26,6 @@ struct RecordingIngress {
 };
 
 KirinoStatus record_create(KirinoDVR *, const KirinoDVRRecordingStart *, const char *,
-                           const KirinoTSWriteOptions *, const FileOps &, KirinoTSWriteJob **);
+                           const KirinoTSWriteOptions *, const FileOps &, KirinoTSWriteJob **,
+                           KirinoDVRFailureDetail *detail);
 } // namespace kirino::dvr

@@ -41,8 +41,21 @@ extension PlaybackFailure {
     case .invalidState, .invalidValue: code = KIRINO_INVALID_DATA
     case .sourceChanged: code = KIRINO_SOURCE_CHANGED
     case .dvr(let value):
-      code =
-        value == .limit ? KIRINO_LIMIT : value == .cancelled ? KIRINO_CANCELLED : KIRINO_UNSUPPORTED
+      let raw: Int32
+      if case .native(let status, _) = value.context.cause, status != Int32(KIRINO_OK.rawValue) {
+        raw = status
+      } else {
+        switch value.kind {
+        case .limit: raw = Int32(KIRINO_LIMIT.rawValue)
+        case .noMemory: raw = Int32(KIRINO_NO_MEMORY.rawValue)
+        case .cancelled: raw = Int32(KIRINO_CANCELLED.rawValue)
+        case .invalidOperation, .invalidConfiguration: raw = Int32(KIRINO_INVALID_DATA.rawValue)
+        default: raw = Int32(KIRINO_UNSUPPORTED.rawValue)
+        }
+      }
+      return PlaybackDiagnostic(
+        code: raw, recoverable: false, limitReached: value.kind == .limit,
+        origin: .dvrInput, dvrContext: value.context)
     case .failed(let value):
       return PlaybackDiagnostic(code: value, recoverable: false, limitReached: false)
     }
@@ -229,7 +242,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                   code: failure.diagnostic.code, recoverable: false,
                   limitReached: failure.diagnostic.limitReached,
                   origin: error is DVRFailure ? .dvrInput : .workerOpen,
-                  context: .init(generation: generation))))
+                  context: .init(generation: generation),
+                  dvrContext: failure.diagnostic.dvrContext)))
           }
         }
       }
@@ -894,9 +908,14 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   ) -> PlaybackFailure {
     if let dvr {
       let reason = kirino_dvr_reader_reason(dvr.reader.handle)
-      if reason != KIRINO_DVR_AVAILABLE { return .dvr(.rejected(DVRReason(reason))) }
+      if reason != KIRINO_DVR_AVAILABLE {
+        return .dvr(.rejected(DVRReason(reason), operation: .reader, stage: .readerCreate))
+      }
       return .dvr(
-        status == KIRINO_LIMIT ? .limit : status == KIRINO_CANCELLED ? .cancelled : .inputFailed)
+        .init(
+          context: .init(
+            operation: .reader, stage: .readerCreate,
+            cause: .native(status: Int32(status.rawValue), reason: nil))))
     }
     return switch status {
     case KIRINO_CANCELLED: .cancelled

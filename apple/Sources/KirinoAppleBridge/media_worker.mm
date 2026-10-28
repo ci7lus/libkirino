@@ -380,6 +380,7 @@ struct KirinoAppleWorker {
   };
 
   std::vector<CaptionStore> caption_stores;
+  uint64_t caption_catalog_revision = 0;
   Owned<KirinoCaptionBudget, kirino_caption_budget_release> caption_budget{
       nullptr, kirino_caption_budget_release};
   std::shared_ptr<const KirinoClockEvidence> caption_clock;
@@ -573,6 +574,7 @@ struct KirinoAppleWorker {
         caption_stores.push_back(
             {track.ts.pid, track.id, track.caption_plane, {raw, kirino_apple_captions_release}});
     }
+    caption_catalog_revision = current.revision;
   }
 
   void observe_captions(const KirinoPacket *packet) {
@@ -647,8 +649,9 @@ struct KirinoAppleWorker {
         })) {
       caption_clock.reset();
       pending_caption_offsets.clear();
-      reset_captions();
     }
+    if (caption_catalog_revision != information.revision)
+      reset_captions();
     bool changed_identity = std::any_of(decoders.begin(), decoders.end(), [&](const auto &slot) {
       return !same_identity(slot.public_id, track_identity(*kirino_media_catalog_view(common.get()),
                                                            view.service_id, slot.id));

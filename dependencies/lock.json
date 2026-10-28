@@ -86,6 +86,10 @@
         {
           "path": "dependencies/patches/libaribcaption/0005-coretext-replace-msz-halfwidth-glyphs.patch",
           "sha256": "e0d6b88dee3612a438c861aaeaaae54050fdc2492effefe1f4dad21e0a2f61a4"
+        },
+        {
+          "path": "dependencies/patches/libaribcaption/0006-profile-c-initialization.patch",
+          "sha256": "3a9c411c62d30f8a113ff3d459adbaf3230600b297b096fd6ef114785f069abe"
         }
       ],
       "configure": [

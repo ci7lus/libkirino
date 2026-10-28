@@ -235,6 +235,8 @@ KirinoStatus KirinoCaption::feed(const KirinoPacketView &p, const KirinoCaptionF
                            uint8_t(parsed.bytes.size())});
   body.insert(body.end(), parsed.bytes.begin(), parsed.bytes.end());
   auto staged = state;
+  if (!management && config.profile == KIRINO_CAPTION_PROFILE_C)
+    staged.definitions[tag].clear();
   if (management) {
     if (state.catalog.observed && state.catalog.management_group == group.id &&
         state.catalog.management_version == group.version)

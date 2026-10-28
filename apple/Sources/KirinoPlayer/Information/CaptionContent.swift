@@ -154,6 +154,7 @@ final class CaptionContentStorage: @unchecked Sendable {
 final class CaptionContentProjector: @unchecked Sendable {
   struct Planes: Sendable { let caption, superimpose: CaptionContentPlane }
   private struct Identity: Equatable {
+    let store: UUID
     let observation: AcquisitionIdentity
     let component: PlaybackTrackID
     let epoch, serial, selection, management: UInt64
@@ -161,7 +162,8 @@ final class CaptionContentProjector: @unchecked Sendable {
     let start, end, lower, upper: PlaybackTime
     let language: UInt32
     let tag: UInt8
-    init(_ v: KirinoCaptionSnapshotView) {
+    init(_ v: KirinoCaptionSnapshotView, store: CaptionStore) {
+      self.store = store.identity
       observation = AcquisitionIdentity(v.observation)
       component = PlaybackTrackID(v.component)
       epoch = v.epoch
@@ -179,7 +181,7 @@ final class CaptionContentProjector: @unchecked Sendable {
     }
   }
   private struct CursorKey: Hashable {
-    let store: ObjectIdentifier
+    let store: UUID
     let source, acquisition, component, epoch, mutation, serial, selection, rejected: UInt64
     let state: UInt32
     let tag: UInt8?
@@ -206,7 +208,7 @@ final class CaptionContentProjector: @unchecked Sendable {
         == KIRINO_OK
     else { return nil }
     return CursorKey(
-      store: ObjectIdentifier(store), source: store.config.source.value,
+      store: store.identity, source: store.config.source.value,
       acquisition: store.config.observation.acquisition_epoch,
       component: store.config.component.value,
       epoch: store.config.epoch,
@@ -323,7 +325,7 @@ final class CaptionContentProjector: @unchecked Sendable {
               state: .failed, component: component, languageTag: tag,
               selectionRevision: revision, failure: reason)
           }
-          let identity = Identity(view)
+          let identity = Identity(view, store: store)
           if let old = cached[plane], old.0 == identity { return old.1 }
           cached[plane] = nil
           var reservation: OpaquePointer?

@@ -1515,6 +1515,7 @@ static void profile_c_format_15_decodes_text() {
   CHECK(v->languages[0].supported);
   auto image = render(c.get(), 1000, 640, 360);
   CHECK_GT(kirino_caption_image_view(image.get())->region_count, 0u);
+  CHECK(kirino_caption_image_view(image.get())->regions[0].y >= 0);
   CHECK_EQ(feed(c.get(), statement({0x0c}), 2000), KIRINO_OK);
   CHECK_EQ(kirino_caption_snapshot_view(selected_caption(c.get(), 2000).get())->state,
            KIRINO_CAPTION_ABSENT);
@@ -1567,6 +1568,23 @@ static void profile_c_drcs_budget_and_reset() {
   CHECK_EQ(kirino_caption_snapshot_view(selected.get())->state, KIRINO_CAPTION_AVAILABLE);
 }
 
+static void profile_c_statements_reset_position_color_and_drcs() {
+  KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_C;
+  auto c = create(&config), fresh = create(&config);
+  auto m = group(0, {0, 1, 0x0a, 'j', 'p', 'n', 0xf0, 0, 0, 0});
+  CHECK_EQ(feed(c.get(), m), KIRINO_OK);
+  CHECK_EQ(feed(fresh.get(), m), KIRINO_OK);
+  CHECK_EQ(feed(c.get(), statement({0x81, 0xb0, 0xa1})), KIRINO_OK);
+  CHECK_EQ(feed(c.get(), statement({0xb0, 0xa1}), 2000), KIRINO_OK);
+  CHECK_EQ(feed(fresh.get(), statement({0xb0, 0xa1}), 2000), KIRINO_OK);
+  CHECK(image_bytes(render(c.get(), 2000).get()) == image_bytes(render(fresh.get(), 2000).get()));
+  CHECK_EQ(feed(c.get(), bitmap_statement(), 3000), KIRINO_OK);
+  CHECK_EQ(feed(c.get(), statement({0x21}), 4000), KIRINO_OK);
+  CHECK_EQ(feed(fresh.get(), statement({0x21}), 4000), KIRINO_OK);
+  CHECK(image_bytes(render(c.get(), 4000).get()) == image_bytes(render(fresh.get(), 4000).get()));
+}
+
 static void caption_formats_are_profile_scoped() {
   for (auto profile : {KIRINO_CAPTION_PROFILE_A, KIRINO_CAPTION_PROFILE_C}) {
     for (uint8_t format : {0x80, 0xf0, 0xf4, 0xf1}) {
@@ -1590,6 +1608,8 @@ int main() {
            {"profile_c_pre_management_class_b_preserves_tags",
             profile_c_pre_management_class_b_preserves_tags},
            {"profile_c_drcs_budget_and_reset", profile_c_drcs_budget_and_reset},
+           {"profile_c_statements_reset_position_color_and_drcs",
+            profile_c_statements_reset_position_color_and_drcs},
            {"caption_formats_are_profile_scoped", caption_formats_are_profile_scoped},
            {"profile_c_track_is_selectable", profile_c_track_is_selectable},
            {"unknown_profile_is_invalid", unknown_profile_is_invalid},

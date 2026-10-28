@@ -6,6 +6,69 @@ import XCTest
 @testable import KirinoPlayer
 
 final class CaptionContentTests: XCTestCase, @unchecked Sendable {
+  func testProfileCContentRemainsAvailableWithoutRendering() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-oneseg")
+    let track = try XCTUnwrap(catalog.tracks.first { $0.kind == .caption })
+    XCTAssertEqual(track.captionProfile, .profileC)
+    let projector = CaptionContentProjector(limits: PlaybackLimits())
+    let at = PlaybackTime(value: 1500, timescale: 1000)
+    let content = projector.select(
+      timeline: timeline, catalog: catalog, at: at,
+      settings: [.caption: .init(visible: false)], revisions: [:])
+    XCTAssertEqual(content.caption.state, .available)
+    XCTAssertEqual(content.caption.text, "亜")
+    XCTAssertEqual(content.caption.language, "jpn")
+    XCTAssertEqual(timeline.stats.fed, 3)
+    let document = try XCTUnwrap(
+      timeline.select(
+        component: track.id, plane: .caption,
+        at: at, settings: .init(), revision: 1))
+    var request = KirinoCaptionRenderRequest()
+    request.width = 640
+    request.height = 360
+    let image = try await document.render(request: request, fonts: .init())
+    XCTAssertFalse(image.regions.isEmpty)
+    let cleared = projector.select(
+      timeline: timeline, catalog: catalog,
+      at: PlaybackTime(value: 2700, timescale: 1000), settings: [:], revisions: [:])
+    XCTAssertEqual(cleared.caption.state, .absent)
+  }
+  func testSamePIDProfileChangeDiscardsOldDRCSAndDocuments() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline(
+      "p5-oneseg-transition")
+    let track = try XCTUnwrap(catalog.tracks.first { $0.kind == .caption })
+    XCTAssertEqual(track.ts?.pid, 0x130)
+    XCTAssertEqual(track.captionProfile, .profileC)
+    let store = try XCTUnwrap(timeline.stores.first)
+    XCTAssertEqual(store.config.profile, KIRINO_CAPTION_PROFILE_C)
+    let document = try XCTUnwrap(
+      timeline.select(
+        component: track.id, plane: .caption,
+        at: PlaybackTime(value: 2500, timescale: 1000), settings: .init(), revision: 1))
+    XCTAssertEqual(document.text, "亜")
+    XCTAssertTrue(document.textComplete)
+    let old = try XCTUnwrap(
+      timeline.select(
+        component: track.id, plane: .caption,
+        at: PlaybackTime(value: 1500, timescale: 1000), settings: .init(), revision: 0))
+    XCTAssertNotEqual(old.state, .available)
+  }
+
+  func testReplacementStoreDoesNotReuseOldCaptionContent() async throws {
+    let (old, new) = try await CaptionSelectionTests.fixtureProfileTransition()
+    XCTAssertEqual(
+      old.1.tracks.first { $0.kind == .caption }?.id,
+      new.1.tracks.first { $0.kind == .caption }?.id)
+    let projector = CaptionContentProjector(limits: PlaybackLimits())
+    let time = PlaybackTime(value: 1500, timescale: 1000)
+    let first = projector.select(
+      timeline: old.0, catalog: old.1, at: time, settings: [:], revisions: [:])
+    XCTAssertEqual(first.caption.state, .available)
+    let second = projector.select(
+      timeline: new.0, catalog: new.1, at: time, settings: [:], revisions: [:])
+    XCTAssertEqual(second.caption.text, "亜")
+    XCTAssertTrue(second.caption.textComplete)
+  }
   func testHiddenContentSelectsBothPlanesWithoutRasterAndIgnoresDisplaySettings() async throws {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
     let projector = CaptionContentProjector(limits: PlaybackLimits())

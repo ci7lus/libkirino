@@ -1,0 +1,37 @@
+--- a/src/decoder/decoder_impl.cpp
++++ b/src/decoder/decoder_impl.cpp
+@@ -365,6 +365,8 @@
+     palette_ = 0;
+     text_color_ = kB24ColorCLUT[palette_][7];
+     back_color_ = kB24ColorCLUT[palette_][8];
++    if (profile_ == Profile::kProfileC)
++        SetAbsoluteActivePos(0, 0);
+ }
+ 
+ bool DecoderImpl::ParseCaptionManagementData(const uint8_t* data, size_t length) {
+@@ -485,6 +487,11 @@
+         return false;
+     }
+ 
++    if (profile_ == Profile::kProfileC) {
++        ResetInternalState();
++        for (auto& map : drcs_maps_)
++            map.clear();
++    }
+     bool ret = ParseDataUnit(data + offset, data_unit_loop_length);
+     return ret;
+ }
+@@ -517,6 +524,13 @@
+         }
+ 
+         if (data_unit_parameter == 0x20) {
++            if (profile_ == Profile::kProfileC) {
++                char_horizontal_scale_ = 1.0f;
++                char_vertical_scale_ = 1.0f;
++                palette_ = 0;
++                text_color_ = kB24ColorCLUT[palette_][7];
++                back_color_ = kB24ColorCLUT[palette_][8];
++            }
+             ParseStatementBody(data + offset + 5, data_unit_size);
+         } else if (data_unit_parameter == 0x30) {
+             ParseDRCS(data + offset + 5, data_unit_size, 1);

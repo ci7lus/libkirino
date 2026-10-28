@@ -19,6 +19,7 @@ struct CaptionRequestKey: Sendable, Equatable {
   let documentEnd: PlaybackTime
   let managementRevision: UInt64
   let nativeEpoch: UInt64
+  let storeIdentity: UUID?
   init(
     source: PlaybackSourceID, observation: AcquisitionIdentity, scope: CaptionScope,
     epoch: UInt64,
@@ -26,7 +27,7 @@ struct CaptionRequestKey: Sendable, Equatable {
     selectionRevision: UInt64, renderRevision: UInt64, fontRevision: UInt64,
     documentSerial: UInt64, visible: Bool, documentState: CaptionDisplayState = .unobserved,
     documentEnd: PlaybackTime = .invalid, managementRevision: UInt64 = 0,
-    nativeEpoch: UInt64 = 0
+    nativeEpoch: UInt64 = 0, storeIdentity: UUID? = nil
   ) {
     self.source = source
     self.observation = observation
@@ -44,6 +45,7 @@ struct CaptionRequestKey: Sendable, Equatable {
     self.documentEnd = documentEnd
     self.managementRevision = managementRevision
     self.nativeEpoch = nativeEpoch
+    self.storeIdentity = storeIdentity
   }
 
 }
@@ -311,7 +313,7 @@ actor CaptionCoordinator {
         visible: config.settings.visible, documentState: state,
         documentEnd: document?.end ?? .invalid,
         managementRevision: document?.managementRevision ?? 0,
-        nativeEpoch: document?.nativeEpoch ?? 0)
+        nativeEpoch: document?.nativeEpoch ?? 0, storeIdentity: document?.storeIdentity)
       let slot = Slot(output: output, plane: plane)
       desired[slot] = key
       if let previous = failures[slot], previous.key == key, !recovered(previous) {
@@ -395,7 +397,7 @@ actor CaptionCoordinator {
         documentSerial: document?.serial ?? 0, visible: config.settings.visible,
         documentState: state, documentEnd: document?.end ?? .invalid,
         managementRevision: document?.managementRevision ?? 0,
-        nativeEpoch: document?.nativeEpoch ?? 0)
+        nativeEpoch: document?.nativeEpoch ?? 0, storeIdentity: document?.storeIdentity)
       let slot = Slot(output: .normal, plane: plane)
       desired[slot] = key
       if let failure = failures[slot], failure.key == key, !recovered(failure) {
@@ -542,7 +544,7 @@ extension CaptionCoordinator {
         visible: config.settings.visible, documentState: state,
         documentEnd: document?.end ?? .invalid,
         managementRevision: document?.managementRevision ?? 0,
-        nativeEpoch: document?.nativeEpoch ?? 0)
+        nativeEpoch: document?.nativeEpoch ?? 0, storeIdentity: document?.storeIdentity)
       return CaptionRenderResult(
         key: key, document: document, image: nil,
         position: time, state: state, failure: failure)

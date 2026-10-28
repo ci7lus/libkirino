@@ -261,3 +261,84 @@ extension CaptionSelectionTests {
     XCTAssertGreaterThan(pcm, pcmAtStall)
   }
 }
+
+extension CaptionSelectionTests {
+  static func fixtureProfileTransition() async throws -> (
+    (CaptionTimeline, PlaybackCatalog), (CaptionTimeline, PlaybackCatalog)
+  ) {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let worker = MediaWorker()
+    worker.start(
+      source: try PreparedSource(
+        .file(root.appendingPathComponent(".local/fixtures/p5-oneseg-overlap.ts"))),
+      purpose: .prepare, serviceID: nil, generation: 1)
+    let drain = worker.events.consumeSelectionResults()
+    defer {
+      drain.cancel()
+      worker.cancel()
+    }
+    var oldTimeline: CaptionTimeline?
+    var newTimeline: CaptionTimeline?
+    var oldCatalog: PlaybackCatalog?
+    var newCatalog: PlaybackCatalog?
+    for await event in worker.events {
+      if case .captions(let optional, _) = event, let value = optional {
+        if value.stores.first?.config.profile == KIRINO_CAPTION_PROFILE_C {
+          newTimeline = value
+        } else {
+          oldTimeline = value
+        }
+      }
+      if case .catalog(let value, _) = event {
+        if value.tracks.contains(where: { $0.captionProfile == .profileC }) {
+          newCatalog = value
+        } else if value.tracks.contains(where: { $0.captionProfile == .profileA }) {
+          oldCatalog = value
+        }
+      }
+      worker.events.acknowledgeUnstaged(event)
+      if case .ended = event { break }
+      if case .failed(let error, _, _) = event { throw error }
+    }
+    worker.cancel()
+    await worker.join()
+    return (
+      (try XCTUnwrap(oldTimeline), try XCTUnwrap(oldCatalog)),
+      (try XCTUnwrap(newTimeline), try XCTUnwrap(newCatalog))
+    )
+  }
+}
+
+extension CaptionSelectionTests {
+  func testSamePIDProfileChangeRejectsDelayedRaster() async throws {
+    let (old, new) = try await Self.fixtureProfileTransition()
+    let gate = CaptionRasterGate()
+    let recorder = CaptionResultRecorder()
+    let coordinator = CaptionCoordinator(
+      initialGeometry: .ready(CaptionTarget(pixelWidth: 640, pixelHeight: 360)),
+      raster: { doc, request, fonts in
+        await gate.enter()
+        return try await doc.render(request: request, fonts: fonts)
+      }, apply: { await recorder.append($0) })
+    let time = PlaybackTime(value: 1500, timescale: 1000)
+    let scope = CaptionScope(generation: 1, revision: 1)
+    await coordinator.request(timeline: old.0, catalog: old.1, at: time, scope: scope)
+    var deadline = ContinuousClock.now + .seconds(2)
+    while await gate.count < 1 && ContinuousClock.now < deadline { await Task.yield() }
+    await coordinator.request(timeline: new.0, catalog: new.1, at: time, scope: scope)
+    await gate.release()
+    deadline = ContinuousClock.now + .seconds(2)
+    while await gate.count < 2 && ContinuousClock.now < deadline { await Task.yield() }
+    await gate.release()
+    deadline = ContinuousClock.now + .seconds(2)
+    while ContinuousClock.now < deadline {
+      let values = await recorder.results.filter { $0.key.plane == .caption && $0.document != nil }
+      if values.contains(where: { $0.document?.text == "亜" }) { break }
+      await Task.yield()
+    }
+    let values = await recorder.results.filter { $0.key.plane == .caption && $0.document != nil }
+    XCTAssertEqual(values.count, 1)
+    XCTAssertEqual(values.first?.document?.text, "亜")
+  }
+}

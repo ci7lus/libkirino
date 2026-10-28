@@ -9,3 +9,4 @@
 | [0003-coretext-font-fallback](0003-coretext-font-fallback.patch) | CoreTextで指定されたフォントファミリーを照合し、文字ごとに設定順でフォールバック候補を選びます。 |
 | [0004-apple-default-wide-glyph-fallback](0004-apple-default-wide-glyph-fallback.patch) | Apple環境では、日本語以外の既定のサンセリフに続く候補にHiragino Sansを使います。 |
 | [0005-coretext-replace-msz-halfwidth-glyphs](0005-coretext-replace-msz-halfwidth-glyphs.patch) | 中型文字（MSZ）の半角置換にOpenTypeの`hwid`を使います。選んだフォントの字形がセル幅に収まる場合に適用します。CoreTextの半角パッチの作者はci7lusです。 |
+| [0006-profile-c-initialization](0006-profile-c-initialization.patch) | プロファイルCでは各ステートメントの表示位置を左上に置き、DRCSを初期化します。テキストデータユニットごとに文字サイズと色を初期化します。 |

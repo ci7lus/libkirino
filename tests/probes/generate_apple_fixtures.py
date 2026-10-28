@@ -267,8 +267,11 @@ def generate():
     add_captions(base, output / 'p5-drcs.ts', bitmap=True)
     add_captions(base, output / 'p5-expiring.ts', finite=True)
     add_captions(base, output / 'p5-clearing.ts', clear=True)
-    from generate_caption_metadata_fixture import generate as generate_metadata_fixture
+    from generate_caption_metadata_fixture import generate as generate_metadata_fixture, generate_oneseg
     generate_metadata_fixture(base.read_bytes(), output / 'p5-metadata-selection.ts')
+    generate_oneseg(base.read_bytes(), output / 'p5-oneseg.ts')
+    generate_oneseg(base.read_bytes(), output / 'p5-oneseg-transition.ts', transition=True)
+    generate_oneseg(base.read_bytes(), output / 'p5-oneseg-overlap.ts', transition=True, overlap=True)
     add_captions(output / 'p5-captions.ts', output / 'p5-two-planes.ts', track_id=0x131, superimpose=True)
 
 

@@ -2,6 +2,7 @@
 import CoreGraphics
 import CoreMedia
 import CoreVideo
+import KirinoAppleBridge
 import Metal
 import XCTest
 
@@ -20,6 +21,42 @@ final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
     AppliedCaptionSnapshot(
       scope: CaptionScope(generation: 1, revision: 1), sequence: 1,
       image: image, position: .invalid)
+  }
+  func testProfileCRasterChangesYUVPixels() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-oneseg")
+    let track = try XCTUnwrap(catalog.tracks.first { $0.kind == .caption })
+    let document = try XCTUnwrap(
+      timeline.select(
+        component: track.id, plane: .caption,
+        at: PlaybackTime(value: 1500, timescale: 1000), settings: .init(), revision: 1))
+    var request = KirinoCaptionRenderRequest()
+    request.width = 320
+    request.height = 180
+    let image = try await document.render(request: request, fonts: .init())
+    let sample = try ImageSamples.video(
+      width: 320, height: 180,
+      pixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+    CVBufferSetAttachment(
+      pixel, kCVImageBufferYCbCrMatrixKey,
+      kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+    CVBufferSetAttachment(
+      pixel, kCVImageBufferChromaLocationTopFieldKey,
+      kCVImageBufferChromaLocation_Left, .shouldPropagate)
+    CVPixelBufferLockBaseAddress(pixel, [])
+    for plane in 0..<2 {
+      memset(
+        CVPixelBufferGetBaseAddressOfPlane(pixel, plane), plane == 0 ? 100 : 128,
+        CVPixelBufferGetBytesPerRowOfPlane(pixel, plane)
+          * CVPixelBufferGetHeightOfPlane(pixel, plane))
+    }
+    CVPixelBufferUnlockBaseAddress(pixel, [])
+    let compositor = try await YUVCaptionCompositor.make()
+    let result = try await compositor.compose(
+      sample: sample, identity: identity, captions: captions(image))
+    let codes = try YUVReference.codes(result.sample, plane: 0, depth: 8)
+    XCTAssertTrue(codes.contains { $0 != 100 })
+    XCTAssertNotNil(result.gpuSeconds)
   }
   func testLeftAndCenterChromaUseTheirOwnHorizontalPhaseAtSharpEdges() async throws {
     let compositor = try await YUVCaptionCompositor.make()

@@ -442,6 +442,7 @@ public final class CaptionImage: @unchecked Sendable {
 }
 
 final class CaptionStore: @unchecked Sendable {
+  let identity = UUID()
   let native: OpaquePointer
   let config: KirinoCaptionConfig
   init(adopting native: OpaquePointer) {
@@ -456,7 +457,7 @@ final class CaptionStore: @unchecked Sendable {
   {
     try withSnapshot(at: time, settings: settings, revision: revision) { snapshot in
       kirino_caption_snapshot_retain(snapshot)
-      return CaptionDocument(adopting: snapshot)
+      return CaptionDocument(adopting: snapshot, storeIdentity: identity)
     }
   }
   func withSnapshot<T>(

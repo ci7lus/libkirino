@@ -71,6 +71,7 @@ extension CaptionFailure {
 }
 
 final class CaptionDocument: @unchecked Sendable {
+  let storeIdentity: UUID?
   let native: OpaquePointer
   let source: PlaybackSourceID
   let observation: AcquisitionIdentity
@@ -86,7 +87,8 @@ final class CaptionDocument: @unchecked Sendable {
   let end: PlaybackTime
   let nativeEpoch: UInt64
   let managementRevision: UInt64
-  init(adopting native: OpaquePointer) {
+  init(adopting native: OpaquePointer, storeIdentity: UUID? = nil) {
+    self.storeIdentity = storeIdentity
     self.native = native
     let v = kirino_caption_snapshot_view(native)!.pointee
     source = PlaybackSourceID(value: v.source.value)

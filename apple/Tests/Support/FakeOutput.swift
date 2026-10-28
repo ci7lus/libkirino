@@ -7,8 +7,9 @@ import IOSurface
 
 @OutputActor final class FakeOutput: OutputBackend {
   #if DEBUG
+    var diagnosticObservedAt: UInt64?
     func diagnosticSnapshot() -> OutputDiagnosticSnapshot {
-      var value = OutputDiagnosticSnapshot(observedAt: diagnosticUptime())
+      var value = OutputDiagnosticSnapshot(observedAt: diagnosticObservedAt ?? diagnosticUptime())
       value.ready = videoResult == .accepted
       value.status = videoResult == .failed ? "failed" : "available"
       value.requiresFlush = normalVideoState == .requiresFlush

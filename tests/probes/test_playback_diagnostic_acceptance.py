@@ -15,7 +15,7 @@ class PlaybackDiagnosticAcceptanceTests(unittest.TestCase):
                 [ROOT / 'apple/Tests/Support' / name for name in
                  ('FakeMediaWorker.swift', 'FakeOutput.swift', 'SyntheticSamples.swift', 'FixtureIdentities.swift')])
             self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
-            result = subprocess.run([executable, directory], capture_output=True, text=True, timeout=30)
+            result = subprocess.run([executable, directory], capture_output=True, text=True, timeout=90)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stdout.count('PASS persisted'), 5)
 

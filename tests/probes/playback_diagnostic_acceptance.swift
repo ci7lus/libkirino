@@ -47,7 +47,11 @@
             generation: generation))
         try await session.play()
         let base = diagnosticUptime()
+        if stage == .outputObservationUnavailable {
+          await OutputActor.run { backend.diagnosticObservedAt = base }
+        }
         for t in 0...8 {
+          if t > 0 { try await Task.sleep(for: .seconds(1)) }
           let time = CMTime(value: Int64(t), timescale: 1)
           await OutputActor.run { backend.currentTime = time }
           if t > 0 {
@@ -68,7 +72,7 @@
             }
           }
           let scope = await session.videoDiagnosticScope
-          let now = base + UInt64(t) * 1_000_000_000
+          let now = diagnosticUptime()
           if stage != .workerProgressUnavailable {
             var value = WorkerDiagnosticSnapshot(observedAt: now)
             value.generation = generation
@@ -92,7 +96,7 @@
                 sample: try SyntheticSamples.video(at: CMTime(value: 81, timescale: 10)),
                 kind: .video, trackID: .fixture(100), nativeEpoch: 0, formatID: 1, bytes: 12288),
               generation: generation))
-          await session.videoDiagnosticTick(at: base + 9_000_000_000)
+          await session.videoDiagnosticTick(at: diagnosticUptime())
         }
         await session.stop()
         await consumer.value

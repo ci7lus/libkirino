@@ -301,6 +301,73 @@ final class DVRReceptionRecoveryTests: XCTestCase, @unchecked Sendable {
     XCTAssertNil(state.dvrID)
     inputAssertEqual(await input.statistics().activeHTTPRequests, 0)
   }
+  func testRecordingCompletionCannotRetireNewRecording() async throws {
+    try await checkRecordingRetirement(restart: false)
+  }
+  func testRecordingCompletionCannotRetireRestartedReceiver() async throws {
+    try await checkRecordingRetirement(restart: true)
+  }
+  private func checkRecordingRetirement(restart: Bool) async throws {
+    let server = try HTTPFixtureServer(.persistent, body: dvrTransport())
+    let input = try LiveInputSession(
+      request: .init(url: server.url, kind: .live), configuration: .init(maxTotalBytes: 6 << 20))
+    let raw = try await input.attach(.livePlayback)
+    let dvr = try DVRSession(
+      configuration: .init(
+        buffers: .init(pastBufferBytes: 0, futureBufferBytes: 0),
+        resourceLimits: .init(maxTotalBytes: 4 << 20)))
+    let gate = DVRRetirementTestGate()
+    addTeardownBlock {
+      await dvr.observeCaptureRetirement(nil)
+      await gate.release()
+      _ = await dvr.cancel()
+      raw.driver.cancel()
+      await raw.driver.join()
+      server.stop()
+    }
+    try await dvr.start(input)
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let first = try await dvr.record(from: .liveEdge, to: folder.appendingPathComponent("first.ts"))
+    await dvr.observeCaptureRetirement { await gate.park() }
+    try await first.finish()
+    let parked = await gate.waitUntilParked()
+    XCTAssertTrue(parked)
+    let before = await dvr.status()
+    if restart {
+      guard case .restarted = try await dvr.restartReception() else {
+        await gate.release()
+        return XCTFail("retiring capture was treated as healthy")
+      }
+    }
+    let second = try await dvr.record(
+      from: .liveEdge, to: folder.appendingPathComponent("second.ts"))
+    await gate.release()
+    let retained = await first.result()
+    let active = await dvr.status()
+    XCTAssertTrue(active.captureActive)
+    XCTAssertNotNil(active.dvrID)
+    if !restart { XCTAssertEqual(active.dvrID, before.dvrID) }
+    var expected = Data()
+    for number in 0..<5 {
+      var packet = Data(repeating: UInt8(number + 30), count: 188)
+      packet[0] = 0x47
+      packet[1] = 0x1f
+      packet[2] = 0xff
+      packet[3] = 0x10 | UInt8(number)
+      expected.append(packet)
+      server.sendLive(packet)
+      try await Task.sleep(for: .milliseconds(30))
+    }
+    try await second.finish()
+    let saved = await second.result()
+    XCTAssertEqual(saved.completePacketBytes, UInt64(expected.count))
+    XCTAssertEqual(try Data(contentsOf: saved.destination), expected)
+    XCTAssertEqual(retained.end, .finished)
+    let peak = await input.statistics().peakBytes
+    XCTAssertLessThanOrEqual(peak, 6 << 20)
+  }
   private func historySnapshot(_ dvr: DVRSession) async throws -> DVRSnapshot {
     let deadline = ContinuousClock.now + .seconds(3)
     while ContinuousClock.now < deadline {
@@ -439,5 +506,25 @@ private final class FailedCaptureHarness: @unchecked Sendable {
     raw.driver.cancel()
     await raw.driver.join()
     server.stop()
+  }
+}
+
+private actor DVRRetirementTestGate {
+  private var parked = false, released = false
+  private var continuation: CheckedContinuation<Void, Never>?
+  func park() async {
+    guard !released else { return }
+    parked = true
+    await withCheckedContinuation { continuation = $0 }
+  }
+  func waitUntilParked() async -> Bool {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !parked, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+    return parked
+  }
+  func release() {
+    released = true
+    continuation?.resume()
+    continuation = nil
   }
 }

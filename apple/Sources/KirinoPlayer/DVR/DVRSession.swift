@@ -46,6 +46,11 @@ public actor DVRSession {
   private var explicitlyFinished = false
   private var receptionRecoveryRequired = false
   private var receptionOperation: UUID?
+  private struct CaptureRetirement {
+    let id: UUID
+    let task: Task<Void, Never>
+  }
+  private var captureRetirement: CaptureRetirement?
   private var recordAdmissions = 0
   private var rawInputTerminal = false
 
@@ -103,28 +108,31 @@ public actor DVRSession {
     }
     guard case .starting = lifecycle, !Task.isCancelled else {
       await input.unregisterDVR(self)
-      throw DVRFailure.cancelled(operation: .start, stage: .recordAttach, status: status())
+      throw DVRFailure.cancelled(operation: .start, stage: .captureAttach, status: status())
     }
     guard configuration.buffers.pastBufferBytes > 0 else {
       lifecycle = .receiving
       return
     }
+    var stage = DVRFailureStage.nativeCreate
     do {
       let scope = try NativeDVRScope(configuration: configuration, input: input)
       native = scope
+      stage = .captureAttach
       let lease = try await acquireCapture(input)
       guard case .starting = lifecycle, !Task.isCancelled else {
         await input.detach(lease)
-        throw DVRFailure.cancelled(operation: .start, stage: .recordAttach, status: status())
+        throw DVRFailure.cancelled(operation: .start, stage: .captureAttach, status: status())
       }
       pendingCapture = nil
+      stage = .bindSource
       try bind(scope, lease: lease, operation: .start, stage: .bindSource)
       launch(scope, lease: lease)
       lifecycle = .receiving
     } catch {
       await input.unregisterDVR(self)
       if case .starting = lifecycle { lifecycle = .failed }
-      throw failure(error, operation: .start, stage: .nativeCreate)
+      throw failure(error, operation: .start, stage: stage)
     }
   }
   private func acquireCapture(_ input: LiveInputSession) async throws -> LiveInputLease {
@@ -244,6 +252,7 @@ public actor DVRSession {
     lifecycle = .finishing
     await input?.unregisterDVR(self)
     await stopPendingCapture()
+    await captureRetirement?.task.value
     if let receiver, let input {
       await input.detach(receiver.lease, drain: true)
       await receiver.join()
@@ -266,6 +275,7 @@ public actor DVRSession {
     await stopPendingCapture()
     if let native { kirino_dvr_cancel(native.handle) }
     receiver?.cancel()
+    await captureRetirement?.task.value
     await receiver?.join()
     receiver = nil
     captureActive = false
@@ -341,23 +351,30 @@ public actor DVRSession {
     defer { recordAdmissions -= 1 }
     var lease: LiveInputLease?
     if !captureActive {
-      await receiver?.join()
-      receiver = nil
-      if configuration.buffers.pastBufferBytes == 0, native == nil {
-        do { native = try NativeDVRScope(configuration: configuration, input: input) } catch {
-          throw failure(error, operation: .record, stage: .nativeCreate)
-        }
-      }
-      let candidate: LiveInputLease
-      do { candidate = try await acquireCapture(input) } catch {
-        throw failure(error, operation: .record, stage: .recordAttach)
-      }
-      guard case .receiving = lifecycle, !Task.isCancelled else {
-        await input.detach(candidate)
+      await captureRetirement?.task.value
+      let retired = receiver
+      await retired?.join()
+      guard lifecycle == .receiving, !Task.isCancelled else {
         throw DVRFailure.cancelled(operation: .record, stage: .recordAttach, status: status())
       }
-      if !captureActive { lease = candidate }
-      pendingCapture = nil
+      if receiver === retired { receiver = nil }
+      if !captureActive {
+        if configuration.buffers.pastBufferBytes == 0, native == nil {
+          do { native = try NativeDVRScope(configuration: configuration, input: input) } catch {
+            throw failure(error, operation: .record, stage: .nativeCreate)
+          }
+        }
+        let candidate: LiveInputLease
+        do { candidate = try await acquireCapture(input) } catch {
+          throw failure(error, operation: .record, stage: .recordAttach)
+        }
+        guard lifecycle == .receiving, !Task.isCancelled else {
+          await input.detach(candidate)
+          throw DVRFailure.cancelled(operation: .record, stage: .recordAttach, status: status())
+        }
+        if !captureActive { lease = candidate }
+        pendingCapture = nil
+      }
     }
     guard let native else {
       throw DVRFailure.precondition(
@@ -409,18 +426,46 @@ public actor DVRSession {
     jobs[id] = job
     return job
   }
+  #if DEBUG
+    private var captureRetirementCheckpoint: (@Sendable () async -> Void)?
+    func observeCaptureRetirement(_ checkpoint: (@Sendable () async -> Void)?) {
+      captureRetirementCheckpoint = checkpoint
+    }
+  #endif
+  private func retireCapture() -> CaptureRetirement? {
+    guard let retired = receiver else {
+      captureActive = false
+      return captureRetirement
+    }
+    let previous = captureRetirement
+    receiverGeneration += 1
+    receiver = nil
+    captureActive = false
+    retired.cancel()
+    let retirement = CaptureRetirement(
+      id: UUID(),
+      task: Task {
+        await previous?.task.value
+        await retired.join()
+      })
+    captureRetirement = retirement
+    return retirement
+  }
+  private func completeRetirement(_ retirement: CaptureRetirement?) {
+    if let retirement, captureRetirement?.id == retirement.id { captureRetirement = nil }
+  }
   private func jobEnded(_ id: UUID) async {
     jobs.removeValue(forKey: id)
     guard !jobs.values.contains(where: { $0.recording }) else { return }
     var window = KirinoDVRWindowResult()
     if let native { _ = kirino_dvr_window(native.handle, &window) }
     if configuration.buffers.pastBufferBytes == 0 || window.state == KIRINO_DVR_SEALED {
-      receiverGeneration += 1
-      receiver?.cancel()
-      await receiver?.join()
-      receiver = nil
-      captureActive = false
-      if configuration.buffers.pastBufferBytes == 0 { native = nil }
+      let retirement = retireCapture()
+      #if DEBUG
+        if let captureRetirementCheckpoint { await captureRetirementCheckpoint() }
+      #endif
+      await retirement?.task.value
+      completeRetirement(retirement)
     }
   }
   func playbackSource(at position: DVRPosition) throws -> DVRPlaybackSource {
@@ -502,6 +547,7 @@ public actor DVRSession {
     var stage = DVRFailureStage.restart
     do {
       retired?.cancel()
+      await captureRetirement?.task.value
       await retired?.join()
       try checkReceptionOperation(operation)
       try await input.registerDVR(self)
@@ -573,12 +619,9 @@ public actor DVRSession {
       receipt.receiverGeneration == receiverGeneration, receipt.sealed,
       !jobs.values.contains(where: { $0.recording })
     else { return }
-    receiverGeneration += 1
-    let retired = receiver
-    receiver = nil
-    captureActive = false
-    retired?.cancel()
-    await retired?.join()
+    let retirement = retireCapture()
+    await retirement?.task.value
+    completeRetirement(retirement)
   }
   func prepareLiveReturn() async throws {
     guard let native, let input else {
@@ -613,6 +656,7 @@ public actor DVRSession {
       let preserve = captureActive && jobs.values.contains(where: { $0.recording })
       if !preserve {
         receiverGeneration += 1
+        await captureRetirement?.task.value
         receiver?.cancel()
         await receiver?.join()
         guard case .starting = lifecycle else {

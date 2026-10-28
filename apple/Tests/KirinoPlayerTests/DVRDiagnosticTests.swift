@@ -6,6 +6,29 @@ import XCTest
 @testable import KirinoPlayer
 
 final class DVRDiagnosticTests: XCTestCase, @unchecked Sendable {
+  func testStartHTTPFailureReportsCaptureAttachStage() async throws {
+    let server = try HTTPFixtureServer(.unauthorized, body: dvrTransport())
+    let input = try LiveInputSession(
+      request: .init(url: server.url, kind: .live), configuration: .init(maxTotalBytes: 8 << 20))
+    let dvr = try DVRSession(
+      configuration: .init(
+        buffers: .init(pastBufferBytes: 188 * 64, futureBufferBytes: 0),
+        resourceLimits: .init(maxTotalBytes: 4 << 20)))
+    addTeardownBlock {
+      _ = await dvr.cancel()
+      server.stop()
+    }
+    do {
+      try await dvr.start(input)
+      XCTFail("unauthorized capture started")
+    } catch let failure as DVRFailure {
+      XCTAssertEqual(failure.context.operation, .start)
+      XCTAssertEqual(failure.context.stage, .captureAttach)
+      XCTAssertEqual(failure.context.cause, .input(.ioError))
+      XCTAssertNotNil(failure.context.status?.dvrID)
+      XCTAssertEqual(failure.context.status?.lifecycle, .failed)
+    }
+  }
   func testNativeLimitAndNoMemoryHaveDifferentKinds() throws {
     for (status, kind) in [(KIRINO_LIMIT, DVRFailureKind.limit), (KIRINO_NO_MEMORY, .noMemory)] {
       do {

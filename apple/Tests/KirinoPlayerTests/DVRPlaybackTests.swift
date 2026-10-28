@@ -393,7 +393,10 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await h.input.statistics().activeHTTPRequests, 0)
     let old = try XCTUnwrap(snapshot.ranges.first?.begin)
     let revision = await h.input.statistics().connectionRevision
-    try await h.session.returnToLive()
+    let returning = Task { try await h.session.returnToLive() }
+    await waitForLiveSubscription(h.input)
+    h.server.sendLive(dvrShiftedTimestamps(h.data, ticks: 20 * 90000))
+    _ = try await returning.value
     XCTAssertEqual(h.server.requests.count, 2)
     inputAssertEqual(await h.input.statistics().connectionRevision, revision + 1)
     do {

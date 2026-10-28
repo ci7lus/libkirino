@@ -38,13 +38,19 @@
       model.diagnosticLog = logger
       let starting = Task { await model.start() }
       let deadline = ContinuousClock.now + .seconds(3)
-      while !FileManager.default.fileExists(
-        atPath: directory.appending(path: "playback-0.jsonl").path),
-        ContinuousClock.now < deadline
-      { try await Task.sleep(for: .milliseconds(10)) }
-      let before = try lines(directory)
-      precondition(
-        before.contains { ($0["record"] as? [String: Any])?["kind"] as? String == "startup" })
+      var started = false
+      while !started, ContinuousClock.now < deadline {
+        if let data = try? Data(contentsOf: directory.appending(path: "playback-0.jsonl")),
+          data.last == 10
+        {
+          let before = try lines(directory)
+          started = before.contains {
+            ($0["record"] as? [String: Any])?["kind"] as? String == "startup"
+          }
+        }
+        if !started { try await Task.sleep(for: .milliseconds(10)) }
+      }
+      precondition(started)
       let state = await model.session?.state
       precondition(state == .idle)
       model.input.text = CommandLine.arguments[2]

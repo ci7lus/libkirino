@@ -196,7 +196,7 @@ final class DVRDiagnosticTests: XCTestCase, @unchecked Sendable {
     let native = await dvr.native
     let scope = try XCTUnwrap(native)
     var window = KirinoDVRWindowResult()
-    XCTAssertEqual(kirino_dvr_enter(scope.handle, &position, &window, nil), KIRINO_OK)
+    XCTAssertEqual(dvrEnterWindow(scope.handle, &position, &window), KIRINO_OK)
     server.releaseDelayedBodies()
     while await dvr.status().captureActive, ContinuousClock.now < deadline { await Task.yield() }
     let state = await dvr.status()

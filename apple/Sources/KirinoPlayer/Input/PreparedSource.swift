@@ -166,8 +166,11 @@ final class PreparedSource: @unchecked Sendable {
     }
   #endif
   private let remoteRecording: RemoteRecordingInput?
-  private let dvr: DVRPlaybackSource?
-  private var dvrActive = false
+  private enum DVRSource {
+    case history(DVRPlaybackSource)
+    case live(owner: DVRSession)
+  }
+  private var dvr: DVRSource?
   private let serviceID: UInt16?
   private let lock = NSLock()
   private var identity: SourceIdentity
@@ -217,24 +220,36 @@ final class PreparedSource: @unchecked Sendable {
   }
   init(dvr: DVRPlaybackSource) {
     connectionTimeout = 60
-    self.dvr = dvr
+    self.dvr = .history(dvr)
     remoteRecording = nil
-    dvrActive = true
     sharedLive = dvr.input
     source = .http(dvr.input.request)
     capacity = 0
     serviceID = dvr.clock.native.ts_service_id
     identity = dvr.scope.identity
   }
-  var isDVR: Bool { lock.withLock { dvrActive } }
+  var isDVR: Bool { currentDVR != nil }
   func associatedDVR() async -> DVRSession? {
-    if let currentDVR { return currentDVR.owner }
+    if let owner = lock.withLock({ () -> DVRSession? in
+      switch dvr {
+      case .history(let payload): return payload.owner
+      case .live(let owner): return owner
+      case nil: return nil
+      }
+    }) {
+      return owner
+    }
     return await sharedLive?.registeredDVR()
   }
-  var currentDVR: DVRPlaybackSource? { lock.withLock { dvrActive ? dvr : nil } }
+  var currentDVR: DVRPlaybackSource? {
+    lock.withLock {
+      if case .history(let payload) = dvr { return payload }
+      return nil
+    }
+  }
   var receptionScope: DVRReceptionScope? {
     lock.withLock {
-      if dvrActive { return dvr?.reception }
+      if case .history(let payload) = dvr { return payload.reception }
       return sharedLive != nil && connection > 0
         ? DVRReceptionScope(receptionID: connection, connectionRevision: connection) : nil
     }
@@ -324,7 +339,6 @@ final class PreparedSource: @unchecked Sendable {
       if purpose == .liveReconnect {
         try await playback.owner.prepareLiveReturn()
         guard !Task.isCancelled else { throw InputFailure.cancelled }
-        lock.withLock { dvrActive = false }
       } else {
         guard purpose == .dvrPlayback else { throw InputFailure.unsupported }
         let opened = try playback.open()
@@ -337,6 +351,7 @@ final class PreparedSource: @unchecked Sendable {
       do {
         let analysis = try NativeAnalysis(identity: lease.identity, serviceID: serviceID)
         lock.withLock {
+          if case .history(let playback) = dvr { dvr = .live(owner: playback.owner) }
           identity = lease.identity
           connection = lease.connectionRevision
           latestFormat = nil
@@ -475,7 +490,7 @@ final class PreparedSource: @unchecked Sendable {
       let primary =
         opened.isPrimary && opened.connection == connection
         && opened.observation == primaryObservation
-      if dvrActive {
+      if case .history = dvr {
         return InputCapabilitySnapshot(
           sourceID: opened.sourceID, revision: 1, finite: false,
           reopenable: true, byteLength: nil, byteSeek: .unavailable, timeSeek: .unavailable,

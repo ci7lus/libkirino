@@ -35,7 +35,14 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
       let before = await OutputActor.run {
         let backend = h.output.backend as! FakeOutput
         backend.currentTime = CMTime(value: target.time.value + 900000, timescale: 90000)
-        return (audio: backend.audioPTS.count, video: backend.videoPTS.count)
+        let measurement = DVRSeekSampleBoundary(
+          audio: backend.audioPTS.count, video: backend.videoPTS.count)
+        backend.onGlobalFlush = { [weak backend] in
+          guard let backend else { return }
+          measurement.audio = backend.audioPTS.count
+          measurement.video = backend.videoPTS.count
+        }
+        return measurement
       }
       let playing = Task {
         if index == 0 { return try await h.session.playDVR(h.dvr, at: target) }
@@ -566,4 +573,12 @@ private final class DVRFirstPresentation: @unchecked Sendable {
     lock.withLock { if value == nil { value = CMSampleBufferGetPresentationTimeStamp(sample) } }
   }
   var time: CMTime? { lock.withLock { value } }
+}
+
+@OutputActor private final class DVRSeekSampleBoundary {
+  var audio, video: Int
+  init(audio: Int, video: Int) {
+    self.audio = audio
+    self.video = video
+  }
 }

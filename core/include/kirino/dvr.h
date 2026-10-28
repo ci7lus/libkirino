@@ -247,8 +247,6 @@ KirinoStatus kirino_dvr_live_edge(KirinoDVR *, const KirinoDVRPlaybackSelection 
 KirinoStatus kirino_dvr_complete_catch_up(KirinoDVR *, const KirinoDVRPlaybackSelection *,
                                           int64_t current_pts90k, int64_t tolerance90k,
                                           KirinoDVREdgeResult *, KirinoDVRFailureDetail *detail);
-KirinoStatus kirino_dvr_enter(KirinoDVR *, const KirinoDVRPosition *, KirinoDVRWindowResult *,
-                              KirinoDVRFailureDetail *detail);
 KirinoStatus kirino_dvr_resume_rolling(KirinoDVR *, KirinoDVRFailureDetail *detail);
 KirinoStatus kirino_dvr_reader_create(KirinoDVR *, const KirinoDVRPosition *,
                                       KirinoDVRReaderResult *, KirinoDVRFailureDetail *detail);

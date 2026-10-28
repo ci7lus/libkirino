@@ -37,9 +37,14 @@ final class NativeDVRScope: @unchecked Sendable {
       throw DVRFailure.precondition(.unavailable, operation: .snapshot, stage: .snapshot)
     }
     let owner = NativeDVRSnapshot(handle: value, scope: self)
-    let view = kirino_dvr_snapshot_view(value)!.pointee
+    return try copySnapshot(owner, lifecycle: lifecycle, operation: .snapshot)
+  }
+  func copySnapshot(_ owner: NativeDVRSnapshot, lifecycle: DVRLifecycle, operation: DVROperation)
+    throws -> DVRSnapshot
+  {
+    let view = kirino_dvr_snapshot_view(owner.handle)!.pointee
     owner.copyReservation = try reserve(
-      view.range_count * MemoryLayout<DVRRange>.stride, operation: .snapshot, stage: .snapshotCopy)
+      view.range_count * MemoryLayout<DVRRange>.stride, operation: operation, stage: .snapshotCopy)
     let ranges = UnsafeBufferPointer(start: view.ranges, count: view.range_count).map(DVRRange.init)
     let window: DVRWindowState =
       view.window.state == KIRINO_DVR_ROLLING

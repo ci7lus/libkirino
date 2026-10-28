@@ -228,6 +228,7 @@ public actor DVRSession {
       throw DVRFailure.precondition(
         .notReceiving, operation: .finish, stage: .finish, status: status())
     }
+    if let native { _ = kirino_dvr_entry_suspend(native.handle) }
     receiverGeneration += 1
     explicitlyFinished = true
     lifecycle = .finishing
@@ -247,6 +248,7 @@ public actor DVRSession {
     return try snapshot()
   }
   public func cancel() async -> DVRCancellationResult {
+    if let native { _ = kirino_dvr_entry_suspend(native.handle) }
     receiverGeneration += 1
     lifecycle = .cancelling
     await input?.unregisterDVR(self)
@@ -424,26 +426,28 @@ public actor DVRSession {
     }
     return DVRPosition(result.position)
   }
-  func enter(at position: DVRPosition) async throws -> DVRSnapshot {
-    guard let native else {
+  func prepareEntry(at position: DVRPosition) throws -> PreparedDVREntry {
+    guard lifecycle == .receiving, let native, let input, let reception else {
       throw DVRFailure.precondition(
-        .unavailable, operation: .entry, stage: .entryPrepare, status: status())
+        .notReceiving, operation: .entry, stage: .entryPrepare, status: status())
     }
-    var request = position.native
-    var result = KirinoDVRWindowResult()
-    try nativeCall(.entry, .entryPrepare) { kirino_dvr_enter(native.handle, &request, &result, $0) }
-    guard result.reason == KIRINO_DVR_AVAILABLE || result.reason == KIRINO_DVR_FUTURE_LIMIT else {
-      throw DVRFailure.rejected(
-        DVRReason(result.reason), operation: .entry, stage: .entryPrepare, status: status())
-    }
-    if result.state == KIRINO_DVR_SEALED && !jobs.values.contains(where: { $0.recording }) {
-      receiverGeneration += 1
-      captureActive = false
-      receiver?.cancel()
-      await receiver?.join()
-      receiver = nil
-    }
-    return try snapshot()
+    do {
+      return try PreparedDVREntry(
+        owner: self, input: input, scope: native, position: position,
+        reception: reception, receiverGeneration: receiverGeneration, status: status())
+    } catch { throw failure(error, operation: .entry, stage: .entryPrepare) }
+  }
+  func completeEntry(_ receipt: DVREntryReceipt) async {
+    guard receipt.historyGeneration == native?.statusValue().dvr_id,
+      receipt.receiverGeneration == receiverGeneration, receipt.sealed,
+      !jobs.values.contains(where: { $0.recording })
+    else { return }
+    receiverGeneration += 1
+    let retired = receiver
+    receiver = nil
+    captureActive = false
+    retired?.cancel()
+    await retired?.join()
   }
   func prepareLiveReturn() async throws {
     guard let native, let input else {
@@ -460,6 +464,7 @@ public actor DVRSession {
     if case .cancelled = lifecycle {
       throw DVRFailure.cancelled(operation: .returnToLive, stage: .returnToLive, status: status())
     }
+    _ = kirino_dvr_entry_suspend(native.handle)
     var window = KirinoDVRWindowResult()
     try checkDVRResult(
       kirino_dvr_window(native.handle, &window), operation: .returnToLive, stage: .returnToLive,

@@ -1,6 +1,7 @@
 import CoreMedia
 // SPDX-License-Identifier: MPL-2.0
 import Foundation
+import KirinoAppleBridge
 
 @testable import KirinoPlayer
 
@@ -69,7 +70,7 @@ final class DVRPlaybackHarness: @unchecked Sendable {
   let headerGate: DVRHeaderGate
   init(
     futureBytes: Int = 4 * 1024 * 1024, fixture: String = "avc-stereo",
-    reconnectTimestampOffset: UInt64? = nil
+    reconnectTimestampOffset: UInt64? = nil, snapshotBytes: Int = 2 << 20, readerBytes: Int = 262144
   ) async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
@@ -91,6 +92,8 @@ final class DVRPlaybackHarness: @unchecked Sendable {
         liveReaderBytes: 4 * 1024 * 1024, dvrIngressBytes: 4 * 1024 * 1024))
     var limits = DVRResourceLimits(maxTotalBytes: 64 * 1024 * 1024)
     limits.indexBytes = 8 * 1024 * 1024
+    limits.snapshotBytes = snapshotBytes
+    limits.readerBytes = readerBytes
     dvr = try DVRSession(
       configuration: .init(
         buffers: .init(
@@ -166,4 +169,20 @@ func dvrShiftedTimestamps(_ data: Data, ticks: UInt64) -> Data {
     if bytes[payload + 7] & 0xc0 == 0xc0, payload + 19 <= start + 188 { shift(payload + 14) }
   }
   return Data(bytes)
+}
+
+func dvrEnterWindow(
+  _ scope: OpaquePointer, _ position: inout KirinoDVRPosition,
+  _ window: inout KirinoDVRWindowResult
+) -> KirinoStatus {
+  var ticket: OpaquePointer?
+  let status = kirino_dvr_entry_prepare(scope, &position, &ticket, nil)
+  guard status == KIRINO_OK else { return status }
+  defer { kirino_dvr_entry_release(ticket) }
+  var result = KirinoDVREntryResult()
+  let committed = kirino_dvr_entry_commit(ticket, &result, nil)
+  window = result.window
+  kirino_dvr_reader_release(result.reader)
+  kirino_dvr_snapshot_release(result.snapshot)
+  return committed
 }

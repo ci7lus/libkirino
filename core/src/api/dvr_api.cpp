@@ -326,50 +326,6 @@ KirinoStatus kirino_dvr_complete_catch_up(KirinoDVR *d, const KirinoDVRPlaybackS
   });
 }
 
-KirinoStatus kirino_dvr_enter(KirinoDVR *d, const KirinoDVRPosition *pos,
-                              KirinoDVRWindowResult *out, KirinoDVRFailureDetail *detail) {
-  return kirino::dvr::call(detail, KIRINO_DVR_STAGE_ENTRY_PREPARE, [&]() -> KirinoStatus {
-    if (!d || !pos || !out)
-      return KIRINO_INVALID_DATA;
-    *out = {};
-    out->reason = KIRINO_DVR_POSITION_UNAVAILABLE;
-    std::lock_guard lock(d->mutex);
-    if (!d->index) {
-      out->reason = KIRINO_DVR_DISABLED;
-      return KIRINO_OK;
-    }
-    if (d->window.state != KIRINO_DVR_ROLLING)
-      return KIRINO_INVALID_DATA;
-    auto p = d->index->find(*pos);
-    if (!p)
-      return KIRINO_OK;
-    auto anchor = p->end_offset;
-    auto future = d->limits.max_future_bytes / 188 * 188;
-    auto past = d->limits.max_past_bytes / 188 * 188;
-    if (anchor > UINT64_MAX - future)
-      return KIRINO_INVALID_DATA;
-    const auto lower = std::max(d->store->begin(), anchor > past ? anchor - past : 0);
-    const auto upper = std::min(d->store->end(), anchor + future);
-    if (!d->index->access_point(*pos, lower, upper)) {
-      out->reason = KIRINO_DVR_INSUFFICIENT_BOOTSTRAP;
-      return KIRINO_OK;
-    }
-    d->window = {KIRINO_DVR_AVAILABLE,
-                 KIRINO_DVR_ACTIVE,
-                 *pos,
-                 std::max(d->store->begin(), anchor > past ? anchor - past : 0),
-                 anchor + future,
-                 std::min(d->store->end(), anchor + future),
-                 0};
-    d->index->protect_window(true);
-    d->window.playable_end = d->index->playable_end(d->read_begin(), d->read_end());
-    if (d->store->end() >= d->window.limit_offset)
-      d->seal_future();
-    *out = d->window;
-    return KIRINO_OK;
-  });
-}
-
 KirinoStatus kirino_dvr_resume_rolling(KirinoDVR *d, KirinoDVRFailureDetail *detail) {
   return kirino::dvr::call(detail, KIRINO_DVR_STAGE_RETURN, [&]() -> KirinoStatus {
     if (!d)

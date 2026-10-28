@@ -2428,31 +2428,101 @@ public actor PlaybackSession {
     recordUserOperation()
     return try await enterDVRImpl(dvr)
   }
+  #if DEBUG
+    enum DVREntryCheckpoint: Sendable { case paused, prepared, committed }
+    private var entryCheckpoint: (@Sendable (DVREntryCheckpoint) async -> Void)?
+    func observeDVREntry(_ observer: (@Sendable (DVREntryCheckpoint) async -> Void)?) {
+      entryCheckpoint = observer
+    }
+  #endif
   private func enterDVRImpl(_ dvr: DVRSession) async throws -> DVRSnapshot {
     let operation = userOperationRevision
+    let incarnation = sourceIncarnation
+    let originalSource = source
+    let originalIntent = commandIntent
     do {
       _ = try await dvr.resolvePresentedPosition(presentedDVRSourcePosition())
       guard operation == userOperationRevision, !Task.isCancelled else {
         throw PlaybackFailure.cancelled
       }
       await pauseLive()
-      guard operation == userOperationRevision, !Task.isCancelled else {
-        throw PlaybackFailure.cancelled
-      }
+      guard operation == userOperationRevision, incarnation == sourceIncarnation,
+        source === originalSource, !Task.isCancelled
+      else { throw PlaybackFailure.cancelled }
       commandIntent = .paused
+      let frozenGeneration = generation
+      #if DEBUG
+        if let entryCheckpoint { await entryCheckpoint(.paused) }
+      #endif
       let frozen = try await presentedDVRSourcePosition()
       let position = try await dvr.resolvePresentedPosition(frozen)
-      guard operation == userOperationRevision, !Task.isCancelled else {
-        throw PlaybackFailure.cancelled
+      guard operation == userOperationRevision, generation == frozenGeneration, !Task.isCancelled
+      else { throw PlaybackFailure.cancelled }
+      let ticket = try await dvr.prepareEntry(at: position)
+      defer { ticket.abortIfPrepared() }
+      #if DEBUG
+        if let entryCheckpoint { await entryCheckpoint(.prepared) }
+      #endif
+      guard operation == userOperationRevision, generation == frozenGeneration,
+        incarnation == sourceIncarnation, source === originalSource, !Task.isCancelled
+      else { throw PlaybackFailure.cancelled }
+      let committed = try ticket.commit()
+      source = committed.source
+      #if DEBUG
+        if let entryCheckpoint { await entryCheckpoint(.committed) }
+      #endif
+      await dvr.completeEntry(committed.receipt)
+      return committed.snapshot
+    } catch {
+      var failure = entryFailure(error).with(status: await dvr.status())
+      if operation == userOperationRevision, incarnation == sourceIncarnation,
+        source === originalSource
+      {
+        commandIntent = originalIntent
+        if originalIntent == .playing, livePhase == .suspended {
+          let restoring = Task { [weak self] in
+            guard let self else { return }
+            try await self.restoreEntryPlayback(operation: operation, incarnation: incarnation)
+          }
+          let deadline = Task { [limits] in
+            try? await Task.sleep(for: .milliseconds(Int(limits.maxRecoveryMilliseconds)))
+            if !Task.isCancelled { restoring.cancel() }
+          }
+          do { try await restoring.value } catch {
+            let restoration = entryFailure(error)
+            failure = DVRFailure(
+              context: .init(
+                operation: failure.context.operation, stage: failure.context.stage,
+                cause: failure.context.cause, status: failure.context.status,
+                resource: failure.context.resource,
+                restorationFailure: .init(
+                  cause: restoration.context.cause, stage: .returnToLive, status: await dvr.status()
+                )))
+          }
+          deadline.cancel()
+        }
       }
-      let snapshot = try await dvr.enter(at: position)
-      let payload = try await dvr.playbackSource(at: position)
-      guard operation == userOperationRevision, !Task.isCancelled else {
-        throw PlaybackFailure.cancelled
-      }
-      source = PreparedSource(dvr: payload)
-      return snapshot
-    } catch let failure as DVRFailure { throw PlaybackFailure.dvr(failure) }
+      throw PlaybackFailure.dvr(failure)
+    }
+  }
+  private func restoreEntryPlayback(operation: UInt64, incarnation: UInt64) async throws {
+    guard operation == userOperationRevision, incarnation == sourceIncarnation,
+      commandIntent == .playing
+    else { return }
+    try await reconnectLive()
+  }
+  private func entryFailure(_ error: Error) -> DVRFailure {
+    if let failure = error as? DVRFailure { return failure }
+    if case PlaybackFailure.dvr(let failure) = error { return failure }
+    if error is CancellationError || (error as? PlaybackFailure) == .cancelled {
+      return .cancelled(operation: .entry, stage: .entryPrepare)
+    }
+    if case PlaybackFailure.failed(let code) = error {
+      return .init(
+        context: .init(
+          operation: .entry, stage: .returnToLive, cause: .native(status: code, reason: nil)))
+    }
+    return .precondition(.unavailable, operation: .entry, stage: .entryPrepare)
   }
   public func playDVR(_ dvr: DVRSession, at position: DVRPosition) async throws -> DVRSeekResult {
     recordUserOperation()

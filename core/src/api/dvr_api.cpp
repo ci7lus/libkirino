@@ -133,6 +133,29 @@ KirinoStatus kirino_dvr_bind_source(KirinoDVR *d, KirinoSourceID raw, uint64_t r
   });
 }
 
+KirinoStatus kirino_dvr_resume_capture(KirinoDVR *d, KirinoSourceID raw, uint64_t reception,
+                                       uint64_t revision, KirinoDVRFailureDetail *detail) {
+  return kirino::dvr::call(detail, KIRINO_DVR_STAGE_BIND, [&]() -> KirinoStatus {
+    if (!d || !raw.value || !reception || !revision)
+      return KIRINO_INVALID_DATA;
+    std::lock_guard lock(d->mutex);
+    if (d->finished)
+      return d->reason == KIRINO_DVR_CANCELLED ? KIRINO_CANCELLED : KIRINO_END;
+    if (d->raw_source.value != raw.value || d->reception_id != reception ||
+        d->connection_revision != revision || (d->store && d->window.state != KIRINO_DVR_SEALED) ||
+        d->prepared_entry)
+      return KIRINO_INVALID_DATA;
+    for (const auto &[id, job] : d->jobs) {
+      (void)id;
+      if (job->recording && !job->terminal)
+        return KIRINO_INVALID_DATA;
+    }
+    if (d->framer)
+      d->framer->clear();
+    return KIRINO_OK;
+  });
+}
+
 KirinoStatus kirino_dvr_feed(KirinoDVR *d, const uint8_t *bytes, size_t size, uint64_t offset,
                              KirinoDVRFailureDetail *detail) {
   return kirino::dvr::call(detail, KIRINO_DVR_STAGE_FEED, [&]() -> KirinoStatus {

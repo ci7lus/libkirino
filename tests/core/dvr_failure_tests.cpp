@@ -14,7 +14,7 @@ void test_history_allocation_failure_preserves_no_memory_and_recording() {
   auto cutoff = a.input.bytes.size();
   for (unsigned n = 0; n < 100; ++n)
     a.input.add(0x1fff, {});
-  allocation_failure::next_size = 188 * 64;
+  allocation_failure::arm(188 * 64);
   a.feed();
   CHECK_EQ(allocation_failure::next_size.load(), 0u);
   KirinoDVRStatus state{};
@@ -71,7 +71,7 @@ void test_snapshot_system_failure_is_not_a_quota_failure() {
   KirinoDVRSnapshot *snapshot = nullptr;
   KirinoDVRFailureDetail detail{};
   auto before = a.handle->budget->used();
-  allocation_failure::next_size = sizeof(KirinoDVRSnapshot);
+  allocation_failure::arm(sizeof(KirinoDVRSnapshot));
   CHECK_EQ(kirino_dvr_snapshot(a.handle, &snapshot, &detail), KIRINO_NO_MEMORY);
   CHECK_EQ(detail.native_status, KIRINO_NO_MEMORY);
   CHECK(!detail.has_resource);

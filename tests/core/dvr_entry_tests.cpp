@@ -31,7 +31,9 @@ void test_entry_all_admission_failures_leave_window_rolling() {
     const size_t sizes[] = {sizeof(KirinoDVRPreparedEntry), sizeof(KirinoDVRSnapshot),
                             sizeof(KirinoDVRReader)};
     if (failure >= 4)
-      allocation_failure::next_size = sizes[failure - 4];
+      allocation_failure::arm(
+          sizes[failure - 4],
+          failure == 6 && sizeof(KirinoDVRReader) == sizeof(KirinoDVRSnapshot) ? 1 : 0);
     auto used = a.handle->budget->used();
     auto id = a.handle->id;
     KirinoDVRPreparedEntry *entry = nullptr;
@@ -41,6 +43,9 @@ void test_entry_all_admission_failures_leave_window_rolling() {
     CHECK(!entry);
     rolling(a.handle, id, used);
     CHECK_EQ(allocation_failure::next_size.load(), 0u);
+    if (failure == 6)
+      CHECK_EQ(allocation_failure::match_count.load(),
+               sizeof(KirinoDVRReader) == sizeof(KirinoDVRSnapshot) ? 2u : 1u);
   }
 }
 

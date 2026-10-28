@@ -357,6 +357,12 @@ KirinoStatus kirino_dvr_memory_usage(KirinoDVR *, KirinoDVRMemoryUsage *);
 KirinoStatus kirino_remote_cache_memory_usage(KirinoRemoteCache *, KirinoDVRMemoryUsage *);
 KirinoStatus kirino_dvr_bind_source(KirinoDVR *, KirinoSourceID raw_source, uint64_t reception_id,
                                     uint64_t connection_revision, KirinoDVRFailureDetail *detail);
+/* Resume after capture was detached. Requires the same binding, sealed or disabled
+ * history, and no active/draining recording. Retained history and readers survive.
+ * Discards partial framing; the next feed establishes the new raw byte offset. */
+KirinoStatus kirino_dvr_resume_capture(KirinoDVR *, KirinoSourceID raw_source,
+                                       uint64_t reception_id, uint64_t connection_revision,
+                                       KirinoDVRFailureDetail *detail);
 KirinoStatus kirino_dvr_feed(KirinoDVR *, const uint8_t *, size_t, uint64_t source_offset,
                              KirinoDVRFailureDetail *detail);
 KirinoStatus kirino_dvr_finish(KirinoDVR *, KirinoDVRReason, KirinoDVRFailureDetail *detail);

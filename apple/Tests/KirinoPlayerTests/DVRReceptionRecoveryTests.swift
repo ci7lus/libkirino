@@ -304,6 +304,87 @@ final class DVRReceptionRecoveryTests: XCTestCase, @unchecked Sendable {
   func testRecordingCompletionCannotRetireNewRecording() async throws {
     try await checkRecordingRetirement(restart: false)
   }
+  func testSequentialRecordingsSkipUncapturedBytesOnSameConnection() async throws {
+    try await checkSequentialRecordings(sealedHistory: false)
+  }
+  func testSealedHistoryRecordingsSkipUncapturedBytesOnSameConnection() async throws {
+    try await checkSequentialRecordings(sealedHistory: true)
+  }
+  private func checkSequentialRecordings(sealedHistory: Bool) async throws {
+    let body = dvrTransport()
+    let server = try HTTPFixtureServer(.persistent, body: body)
+    let input = try LiveInputSession(
+      request: .init(url: server.url, kind: .live), configuration: .init(maxTotalBytes: 12 << 20))
+    let raw = try await input.attach(.livePlayback)
+    var limits = DVRResourceLimits(maxTotalBytes: 8 << 20)
+    limits.indexBytes = 1 << 20
+    let dvr = try DVRSession(
+      configuration: .init(
+        buffers: .init(pastBufferBytes: sealedHistory ? 32768 : 0, futureBufferBytes: 0),
+        resourceLimits: limits))
+    addTeardownBlock {
+      _ = await dvr.cancel()
+      raw.driver.cancel()
+      await raw.driver.join()
+      server.stop()
+    }
+    try await dvr.start(input)
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    func waitForRawBytes(_ count: Int) async throws {
+      let deadline = ContinuousClock.now + .seconds(3)
+      while await input.statistics().subscriberQueueBytes < count, ContinuousClock.now < deadline {
+        await Task.yield()
+      }
+      let queued = await input.statistics().subscriberQueueBytes
+      XCTAssertGreaterThanOrEqual(queued, count)
+    }
+    func sendPackets(_ marker: UInt8) async throws -> Data {
+      var bytes = Data()
+      for number in 0..<5 {
+        var packet = Data(repeating: marker, count: 188)
+        packet[0] = 0x47
+        packet[1] = 0x1f
+        packet[2] = 0xff
+        packet[3] = 0x10 | UInt8(number)
+        bytes.append(packet)
+        server.sendLive(packet)
+        try await Task.sleep(for: .milliseconds(30))
+      }
+      return bytes
+    }
+    try await waitForRawBytes(body.count)
+    var held: DVRSnapshot?
+    if sealedHistory {
+      server.sendLive(body)
+      held = try await historySnapshot(dvr)
+      let ticket = try await dvr.prepareEntry(at: XCTUnwrap(held?.ranges.first?.begin))
+      await dvr.completeEntry(try ticket.commit().receipt)
+    }
+    let first = try await dvr.record(from: .liveEdge, to: folder.appendingPathComponent("first.ts"))
+    let firstBytes = try await sendPackets(30)
+    try await first.finish()
+    let retained = await first.result()
+    XCTAssertEqual(try Data(contentsOf: retained.destination), firstBytes)
+    let before = await dvr.status()
+    XCTAssertFalse(before.captureActive)
+    _ = try await sendPackets(60)
+    try await waitForRawBytes(body.count * (sealedHistory ? 2 : 1) + 1880)
+    let second = try await dvr.record(
+      from: .liveEdge, to: folder.appendingPathComponent("second.ts"))
+    let expected = try await sendPackets(90)
+    try await second.finish()
+    let saved = await second.result()
+    XCTAssertEqual(saved.end, .finished)
+    XCTAssertEqual(try Data(contentsOf: saved.destination), expected)
+    let after = await dvr.status()
+    XCTAssertEqual(after.lifecycle, .receiving)
+    XCTAssertEqual(after.dvrID, before.dvrID)
+    XCTAssertEqual(after.connectionRevision, before.connectionRevision)
+    XCTAssertEqual(server.requests.count, 1)
+    withExtendedLifetime(held) {}
+  }
   func testRecordingCompletionCannotRetireRestartedReceiver() async throws {
     try await checkRecordingRetirement(restart: true)
   }

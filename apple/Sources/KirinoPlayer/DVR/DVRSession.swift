@@ -392,7 +392,15 @@ public actor DVRSession {
           throw DVRFailure.precondition(
             .recoveryRequired, operation: .record, stage: .recordBind, status: status())
         }
-        try bind(native, lease: lease, operation: .record, stage: .recordBind)
+        if binding.raw_source.value == 0 {
+          try bind(native, lease: lease, operation: .record, stage: .recordBind)
+        } else {
+          try nativeCall(.record, .recordBind) {
+            kirino_dvr_resume_capture(
+              native.handle, KirinoSourceID(value: lease.sourceID.value),
+              lease.receptionID, lease.connectionRevision, $0)
+          }
+        }
       }
       var request = KirinoDVRRecordingStart()
       switch start {

@@ -129,7 +129,10 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
     }
     let oldSource = await h.session.inputCapabilities?.sourceID
     let oldRevision = await h.input.statistics().connectionRevision
-    let result = try await h.session.returnToLive()
+    let returning = Task { try await h.session.returnToLive() }
+    await waitForLiveSubscription(h.input)
+    h.server.sendLive(dvrShiftedTimestamps(h.data, ticks: timestampOffset ?? 0))
+    let result = try await returning.value
     XCTAssertEqual(result.reason, .jumped)
     let resumed = await h.session.observation()
     let deadline = ContinuousClock.now + .seconds(3)

@@ -5,12 +5,25 @@
 #include <new>
 
 namespace allocation_failure {
-inline std::atomic<size_t> next_size{0};
+inline std::atomic<size_t> next_size{0}, skip_matches{0}, match_count{0};
+
+inline void arm(size_t bytes, size_t skip = 0) {
+  next_size = bytes;
+  skip_matches = skip;
+  match_count = 0;
+}
 
 inline void *allocate(size_t bytes) {
-  auto expected = bytes;
-  if (bytes && next_size.compare_exchange_strong(expected, 0))
-    throw std::bad_alloc{};
+  if (bytes && next_size.load() == bytes) {
+    ++match_count;
+    if (skip_matches.load())
+      --skip_matches;
+    else {
+      auto expected = bytes;
+      if (next_size.compare_exchange_strong(expected, 0))
+        throw std::bad_alloc{};
+    }
+  }
   if (auto value = std::malloc(bytes ? bytes : 1))
     return value;
   throw std::bad_alloc{};

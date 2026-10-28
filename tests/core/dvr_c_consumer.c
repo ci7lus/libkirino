@@ -17,6 +17,16 @@ int main(void) {
   KirinoDVREdgeResult edge = {0};
   assert(kirino_dvr_live_edge(dvr, &selection, &edge, NULL) == KIRINO_OK);
   assert(edge.reason == KIRINO_DVR_DISABLED);
+  KirinoDVRStatus state = {0};
+  assert(kirino_dvr_status(dvr, &state) == KIRINO_OK && !state.history_enabled);
+  KirinoDVRFailureDetail detail = {0};
+  KirinoDVRPreparedEntry *entry = 0;
+  KirinoDVRPosition position = {0};
+  assert(kirino_dvr_entry_prepare(dvr, &position, &entry, &detail) == KIRINO_SOURCE_CHANGED);
+  assert(!entry && detail.has_reason && detail.reason == KIRINO_DVR_DISABLED);
+  assert(kirino_dvr_restart_bound(dvr, (KirinoSourceID){1}, 1, 1, &detail) == KIRINO_OK);
+  assert(kirino_dvr_status(dvr, &state) == KIRINO_OK && state.reception_id == 1);
+  assert(kirino_dvr_resume_capture(dvr, (KirinoSourceID){1}, 1, 1, &detail) == KIRINO_OK);
   kirino_dvr_cancel(dvr);
   kirino_dvr_release(dvr);
   assert(kirino_dvr_snapshot_view(snapshot)->reason == KIRINO_DVR_DISABLED);

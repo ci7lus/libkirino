@@ -9,9 +9,17 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+typedef struct KirinoAppleVideoConverter KirinoAppleVideoConverter;
+/* Single-threaded per handle. Reset and destroy accept null and leave all
+ * previously transferred pixel buffers valid. */
+KirinoStatus kirino_apple_video_converter_create(KirinoAppleVideoConverter **);
+void kirino_apple_video_converter_reset(KirinoAppleVideoConverter *);
+void kirino_apple_video_converter_destroy(KirinoAppleVideoConverter *);
+/* Each successful copy transfers one retained CF object. */
+KirinoStatus kirino_apple_video_converter_copy_pixel_buffer(KirinoAppleVideoConverter *,
+                                                            const KirinoFrame *, CVPixelBufferRef *,
+                                                            KirinoAppleFailureDetail *);
 /* Each successful call transfers one retained CF object. */
-KirinoStatus kirino_apple_copy_pixel_buffer(const KirinoFrame *, CVPixelBufferRef *,
-                                            KirinoAppleFailureDetail *);
 KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *, CMSampleBufferRef *,
                                             KirinoAppleFailureDetail *);
 /* Worst-case new payload plus timing/size workspace, independent of gain.

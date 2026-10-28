@@ -401,6 +401,8 @@ struct KirinoAppleWorker {
   std::chrono::steady_clock::time_point suspended_at{};
   size_t peak_audio_packet_bytes = 0, peak_video_packet_bytes = 0;
   Owned<KDProcessor, kd_destroy> kd{nullptr, kd_destroy};
+  Owned<KirinoAppleVideoConverter, kirino_apple_video_converter_destroy> video_converter{
+      nullptr, kirino_apple_video_converter_destroy};
   KDConfig kd_limits{8, 128 * 1024 * 1024};
   bool kd_draining = false, kd_ended = false;
   bool kd_format_reset = false, pending_retried = false;
@@ -516,6 +518,7 @@ struct KirinoAppleWorker {
         CVPixelBufferRelease(pending_pixel);
       pending_pixel = nullptr;
       kd.reset();
+      kirino_apple_video_converter_reset(video_converter.get());
       intervals.clear();
       kd_draining = kd_ended = kd_format_reset = false;
     }
@@ -764,6 +767,7 @@ struct KirinoAppleWorker {
       pending_pixel = nullptr;
       if (kd)
         kd_reset(kd.get(), decode_config.epoch);
+      kirino_apple_video_converter_reset(video_converter.get());
       kd_draining = kd_ended = kd_format_reset = false;
       intervals.clear();
     }
@@ -949,7 +953,8 @@ struct KirinoAppleWorker {
       return KIRINO_AGAIN;
     if (!view.pts.valid || !view.duration.valid)
       return KIRINO_INVALID_DATA;
-    auto status = kirino_apple_copy_pixel_buffer(frame, &pending_pixel, &failure);
+    auto status = kirino_apple_video_converter_copy_pixel_buffer(video_converter.get(), frame,
+                                                                 &pending_pixel, &failure);
     if (status != KIRINO_OK)
       return status;
     if (CVPixelBufferGetDataSize(pending_pixel) > media_limit) {
@@ -1027,6 +1032,7 @@ struct KirinoAppleWorker {
       CVPixelBufferRelease(pending_pixel);
     pending_pixel = nullptr;
     kd.reset();
+    kirino_apple_video_converter_reset(video_converter.get());
     intervals.clear();
     kd_draining = kd_ended = kd_format_reset = false;
   }
@@ -1237,6 +1243,7 @@ struct KirinoAppleWorker {
       if (kind == KIRINO_MEDIA_VIDEO) {
         kd.reset();
         intervals.clear();
+        kirino_apple_video_converter_reset(video_converter.get());
         kd_draining = kd_ended = kd_format_reset = false;
       }
       ++work_revision;
@@ -1766,6 +1773,11 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
     if (config.start_mode == KIRINO_APPLE_START_POSITIONED_DVR && !config.demux.dvr_clock)
       return KIRINO_INVALID_DATA;
     auto worker = std::make_unique<KirinoAppleWorker>();
+    KirinoAppleVideoConverter *converter = nullptr;
+    auto converter_status = kirino_apple_video_converter_create(&converter);
+    if (converter_status != KIRINO_OK)
+      return converter_status;
+    worker->video_converter.reset(converter);
     worker->generation = config.worker_generation;
     if (config.caption_budget) {
       kirino_caption_budget_retain(config.caption_budget);

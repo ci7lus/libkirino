@@ -35,7 +35,10 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
       URL(fileURLWithPath: expected).resolvingSymlinksInPath().path
     )
   }
-  static func frame(_ fixture: String, kind: KirinoMediaKind, hardware: Bool = false) async throws
+  static func frame(
+    _ fixture: String, kind: KirinoMediaKind, hardware: Bool = false,
+    frameIndex: Int = 0
+  ) async throws
     -> DecodedFrame
   {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -77,6 +80,7 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
           return
         }
         defer { kirino_decoder_destroy(decoder) }
+        var received = 0
         for _ in 0..<1024 {
           var packet: OpaquePointer?
           let status = kirino_demux_next(demux, &packet)
@@ -92,6 +96,11 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
           }
           var frame: OpaquePointer?
           if kirino_decoder_receive(decoder, &frame) == KIRINO_OK, let frame {
+            if received < frameIndex {
+              received += 1
+              kirino_frame_release(frame)
+              continue
+            }
             continuation.resume(returning: DecodedFrame(frame))
             return
           }
@@ -103,17 +112,12 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
 
   func testSoftwareAndHardwarePixelsOutliveFrameAndDecoder() async throws {
     for hardware in [false, true] {
+      let converter = try VideoFrameConverter()
       var frame: DecodedFrame? = try await Self.frame(
         hardware ? "avc-stereo" : "mpeg2-mono", kind: KIRINO_MEDIA_VIDEO, hardware: hardware)
-      var pixel: Unmanaged<CVPixelBuffer>?
-      let result = kirino_apple_copy_pixel_buffer(frame!.pointer, &pixel, nil)
-      inputAssertEqual(result, KIRINO_OK)
-      guard let pixel else {
-        XCTFail("no pixel output")
-        continue
-      }
-      let owned = pixel.takeRetainedValue()
+      let owned = try converter.copy(frame!.pointer)
       frame = nil
+      converter.destroy()
       inputAssertEqual(CVPixelBufferGetWidth(owned), 320)
       inputAssertEqual(CVPixelBufferGetHeight(owned), 240)
       XCTAssertNotNil(CVPixelBufferGetIOSurface(owned))
@@ -165,14 +169,13 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
   }
 
   func testFullRangeStorageAndUnknownColourAttachments() async throws {
+    let converter = try VideoFrameConverter()
     for hardware in [false, true] {
       let decoded = try await Self.frame(
         "p3-full-range", kind: KIRINO_MEDIA_VIDEO, hardware: hardware)
       let view = kirino_frame_view(decoded.pointer)!.pointee
       inputAssertEqual(view.colour_range, KIRINO_RANGE_FULL)
-      var pixel: Unmanaged<CVPixelBuffer>?
-      inputAssertEqual(kirino_apple_copy_pixel_buffer(decoded.pointer, &pixel, nil), KIRINO_OK)
-      let owned = try XCTUnwrap(pixel?.takeRetainedValue())
+      let owned = try converter.copy(decoded.pointer)
       inputAssertEqual(
         CVPixelBufferGetPixelFormatType(owned), kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
       if view.colour_primaries < 0 {
@@ -218,6 +221,7 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
   }
 
   func testKnownSDRColourAndNonSquarePixels() async throws {
+    let converter = try VideoFrameConverter()
     for hardware in [false, true] {
       let decoded = try await Self.frame("p3-colour", kind: KIRINO_MEDIA_VIDEO, hardware: hardware)
       let view = kirino_frame_view(decoded.pointer)!.pointee
@@ -226,9 +230,7 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
       inputAssertEqual(view.colour_matrix, 1)
       inputAssertEqual(view.sar_num, 4)
       inputAssertEqual(view.sar_den, 3)
-      var output: Unmanaged<CVPixelBuffer>?
-      inputAssertEqual(kirino_apple_copy_pixel_buffer(decoded.pointer, &output, nil), KIRINO_OK)
-      let pixel = try XCTUnwrap(output?.takeRetainedValue())
+      let pixel = try converter.copy(decoded.pointer)
       inputAssertEqual(
         CVBufferCopyAttachment(pixel, kCVImageBufferColorPrimariesKey, nil) as? String,
         kCVImageBufferColorPrimaries_ITU_R_709_2 as String)
@@ -250,5 +252,168 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
       inputAssertEqual(sar?[kCVImageBufferPixelAspectRatioHorizontalSpacingKey as String], 4)
       inputAssertEqual(sar?[kCVImageBufferPixelAspectRatioVerticalSpacingKey as String], 3)
     }
+  }
+
+  private static func visibleBytes(_ pixel: CVPixelBuffer) throws -> Data {
+    XCTAssertEqual(CVPixelBufferLockBaseAddress(pixel, .readOnly), kCVReturnSuccess)
+    defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
+    var bytes = Data()
+    for plane in 0..<2 {
+      let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixel, plane))
+      let width = CVPixelBufferGetWidthOfPlane(pixel, plane) * (plane == 0 ? 1 : 2)
+      let stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, plane)
+      for row in 0..<CVPixelBufferGetHeightOfPlane(pixel, plane) {
+        bytes.append(
+          base.advanced(by: row * stride).assumingMemoryBound(to: UInt8.self), count: width)
+      }
+    }
+    return bytes
+  }
+
+  private static func decodedNV12Bytes(_ frame: DecodedFrame) throws -> Data {
+    let view = try XCTUnwrap(kirino_frame_view(frame.pointer)).pointee
+    XCTAssertEqual(view.pixel_format, KIRINO_PIXEL_YUV420P)
+    XCTAssertEqual(view.plane_count, 3)
+    let planes = try XCTUnwrap(view.planes)
+    let width = Int(view.width)
+    let height = Int(view.height)
+    var bytes = Data()
+    let luma = try XCTUnwrap(planes[0].data)
+    for row in 0..<height {
+      bytes.append(luma.advanced(by: row * Int(planes[0].stride)), count: width)
+    }
+    let u = try XCTUnwrap(planes[1].data)
+    let v = try XCTUnwrap(planes[2].data)
+    for row in 0..<((height + 1) / 2) {
+      for column in 0..<((width + 1) / 2) {
+        bytes.append(u[row * Int(planes[1].stride) + column])
+        bytes.append(v[row * Int(planes[2].stride) + column])
+      }
+    }
+    return bytes
+  }
+
+  func testRetainedSoftwareOutputsSurvivePoolExhaustionAndFormatChanges() async throws {
+    let converter = try VideoFrameConverter()
+    let video = try await Self.frame("mpeg2-mono", kind: KIRINO_MEDIA_VIDEO)
+    let laterVideo = try await Self.frame("mpeg2-mono", kind: KIRINO_MEDIA_VIDEO, frameIndex: 3)
+    let full = try await Self.frame("p3-full-range", kind: KIRINO_MEDIA_VIDEO)
+    let large = try await Self.frame("group2-base", kind: KIRINO_MEDIA_VIDEO)
+    let frames = [video, full, large]
+    let expected = try frames.map(Self.decodedNV12Bytes)
+    let laterExpected = try Self.decodedNV12Bytes(laterVideo)
+    XCTAssertNotEqual(expected[0], laterExpected)
+    var held: [(CVPixelBuffer, Data)] = []
+    for index in 0..<6 {
+      let pixel = try converter.copy(index % 2 == 0 ? video.pointer : laterVideo.pointer)
+      let bytes = index % 2 == 0 ? expected[0] : laterExpected
+      XCTAssertEqual(try Self.visibleBytes(pixel), bytes)
+      held.append((pixel, bytes))
+    }
+    for index in [1, 2, 0, 2, 1, 0] {
+      let pixel = try converter.copy(frames[index].pointer)
+      let view = kirino_frame_view(frames[index].pointer)!.pointee
+      XCTAssertEqual(CVPixelBufferGetWidth(pixel), Int(view.width))
+      XCTAssertEqual(CVPixelBufferGetHeight(pixel), Int(view.height))
+      XCTAssertEqual(
+        CVPixelBufferGetPixelFormatType(pixel),
+        view.colour_range == KIRINO_RANGE_FULL
+          ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+          : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+      XCTAssertEqual(try Self.visibleBytes(pixel), expected[index])
+      held.append((pixel, expected[index]))
+    }
+    converter.reset()
+    converter.reset()
+    XCTAssertEqual(try Self.visibleBytes(converter.copy(video.pointer)), expected[0])
+    converter.destroy()
+    for (pixel, bytes) in held {
+      XCTAssertEqual(try Self.visibleBytes(pixel), bytes)
+    }
+  }
+
+  func testSoftwareCheckoutsRefreshMetadataAndRemoveConsumerAttachments() async throws {
+    let converter = try VideoFrameConverter()
+    let known = try await Self.frame("p3-colour", kind: KIRINO_MEDIA_VIDEO)
+    let unspecified = try await Self.frame("p3-full-range", kind: KIRINO_MEDIA_VIDEO)
+    let frames = [known, unspecified]
+    let expected = try frames.map(Self.decodedNV12Bytes)
+    for index in 0..<16 {
+      try autoreleasepool {
+        let selected = (index / 2) % 2
+        let frame = frames[selected]
+        let view = kirino_frame_view(frame.pointer)!.pointee
+        let pixel = try converter.copy(frame.pointer)
+        XCTAssertEqual(try Self.visibleBytes(pixel), expected[selected])
+        for key in [
+          "org.libkirino.test.consumer", "org.libkirino.presentation",
+          "org.libkirino.apple.native-frame",
+        ] {
+          XCTAssertNil(CVBufferCopyAttachment(pixel, key as CFString, nil))
+        }
+        let format =
+          CVBufferCopyAttachment(pixel, "org.libkirino.video-format" as CFString, nil)
+          as? [String: NSNumber]
+        XCTAssertEqual(format?["matrix"]?.int32Value, view.colour_matrix)
+        XCTAssertEqual(format?["primaries"]?.int32Value, view.colour_primaries)
+        XCTAssertEqual(format?["transfer"]?.int32Value, view.colour_transfer)
+        XCTAssertEqual(format?["range"]?.uint32Value, view.colour_range.rawValue)
+        let sar =
+          CVBufferCopyAttachment(pixel, kCVImageBufferPixelAspectRatioKey, nil)
+          as? [String: Int]
+        XCTAssertEqual(
+          sar?[kCVImageBufferPixelAspectRatioHorizontalSpacingKey as String], Int(view.sar_num))
+        XCTAssertEqual(
+          sar?[kCVImageBufferPixelAspectRatioVerticalSpacingKey as String], Int(view.sar_den))
+        XCTAssertNil(CVBufferCopyAttachment(pixel, kCVImageBufferFieldCountKey, nil))
+        XCTAssertNil(CVBufferCopyAttachment(pixel, kCVImageBufferFieldDetailKey, nil))
+        if selected == 0 {
+          XCTAssertEqual(
+            CVBufferCopyAttachment(pixel, kCVImageBufferYCbCrMatrixKey, nil) as? String,
+            kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String)
+        } else {
+          XCTAssertNil(CVBufferCopyAttachment(pixel, kCVImageBufferYCbCrMatrixKey, nil))
+          XCTAssertNil(CVBufferCopyAttachment(pixel, kCVImageBufferColorPrimariesKey, nil))
+          XCTAssertNil(CVBufferCopyAttachment(pixel, kCVImageBufferTransferFunctionKey, nil))
+        }
+        for key in [
+          "org.libkirino.test.consumer", "org.libkirino.presentation",
+          "org.libkirino.apple.native-frame",
+        ] {
+          CVBufferSetAttachment(pixel, key as CFString, "stale" as CFString, .shouldPropagate)
+        }
+        CVBufferSetAttachment(
+          pixel, kCVImageBufferFieldCountKey, NSNumber(value: 2), .shouldPropagate)
+        CVBufferSetAttachment(
+          pixel, kCVImageBufferFieldDetailKey,
+          kCVImageBufferFieldDetailTemporalBottomFirst, .shouldPropagate)
+      }
+    }
+  }
+
+  func testConvertersHaveIndependentLifetimesAcrossSoftwareAndHardware() async throws {
+    let first = try VideoFrameConverter()
+    let second = try VideoFrameConverter()
+    let software = try await Self.frame("mpeg2-mono", kind: KIRINO_MEDIA_VIDEO)
+    let hardware = try await Self.frame("avc-stereo", kind: KIRINO_MEDIA_VIDEO, hardware: true)
+    let expected = try Self.decodedNV12Bytes(software)
+    let firstPixel = try first.copy(software.pointer)
+    let secondPixel = try second.copy(software.pointer)
+    let hardwarePixel = try first.copy(hardware.pointer)
+    XCTAssertNotNil(
+      CVBufferCopyAttachment(hardwarePixel, "org.libkirino.apple.native-frame" as CFString, nil))
+    let hardwareBytes = try Self.visibleBytes(hardwarePixel)
+    let nextSoftware = try first.copy(software.pointer)
+    XCTAssertNil(
+      CVBufferCopyAttachment(nextSoftware, "org.libkirino.apple.native-frame" as CFString, nil))
+    XCTAssertEqual(try Self.visibleBytes(nextSoftware), expected)
+    first.reset()
+    first.destroy()
+    XCTAssertEqual(try Self.visibleBytes(firstPixel), expected)
+    XCTAssertEqual(try Self.visibleBytes(hardwarePixel), hardwareBytes)
+    XCTAssertEqual(try Self.visibleBytes(secondPixel), expected)
+    XCTAssertEqual(try Self.visibleBytes(second.copy(software.pointer)), expected)
+    second.destroy()
+    XCTAssertEqual(try Self.visibleBytes(secondPixel), expected)
   }
 }

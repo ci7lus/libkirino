@@ -405,9 +405,8 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
     let decoded = try await FrameBridgeTests.frame(
       "avc-stereo", kind: KIRINO_MEDIA_VIDEO, hardware: true)
     let view = kirino_frame_view(decoded.pointer)!.pointee
-    var pixel: Unmanaged<CVPixelBuffer>?
-    XCTAssertEqual(kirino_apple_copy_pixel_buffer(decoded.pointer, &pixel, nil), KIRINO_OK)
-    let image = try XCTUnwrap(pixel?.takeRetainedValue())
+    let converter = try VideoFrameConverter()
+    let image = try converter.copy(decoded.pointer)
     CVBufferSetAttachment(
       image, "org.libkirino.presentation" as CFString,
       ["workerGeneration": NSNumber(value: 2)] as CFDictionary, .shouldPropagate)

@@ -134,6 +134,24 @@
       XCTAssertNotEqual(next?.scope.generation, previousScope.generation)
     }
 
+    func testStopCapturesCountersBetweenPeriodicTicks() async throws {
+      let (session, worker, output, backend) = try await fixture()
+      let stream = await session.videoDiagnostics()
+      try await tick(session, worker, output, backend, time: 0, uptime: diagnosticUptime())
+      let generation = await session.generation
+      _ = await session.receive(
+        .media(
+          OwnedMedia(
+            sample: try SyntheticSamples.audio(at: CMTime(value: 1, timescale: 10)), kind: .audio,
+            trackID: .fixture(101), nativeEpoch: 0, formatID: 1, bytes: 19200),
+          generation: generation))
+      let expected = await session.observation().audioSamples
+      await session.stop()
+      let report = await next(stream)
+      XCTAssertEqual(report?.trigger, .stopped)
+      XCTAssertEqual(report?.samples.last?.audioSamples, UInt64(expected))
+    }
+
     func testSourceReplacementDumpsOutgoingScopeBeforeReset() async throws {
       let (session, worker, output, backend) = try await fixture()
       let stream = await session.videoDiagnostics()

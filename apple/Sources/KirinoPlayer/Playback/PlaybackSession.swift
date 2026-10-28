@@ -40,10 +40,11 @@ public actor PlaybackSession {
       if videoSupply.phase == .drained { return .ended }
       return .eligible
     }
-    func videoDiagnosticTick(at now: UInt64) {
+    func videoDiagnosticTick(at now: UInt64, force: Bool = false) {
       let scope = videoDiagnosticScope
       guard videoDiagnosticState.closedScope != scope else { return }
-      if videoDiagnosticState.sampledScope == scope, let last = videoDiagnosticState.sampledAt,
+      if !force, videoDiagnosticState.sampledScope == scope,
+        let last = videoDiagnosticState.sampledAt,
         now >= last, now - last < 1_000_000_000
       {
         return
@@ -114,7 +115,7 @@ public actor PlaybackSession {
       guard state != .idle || !videoDiagnosticState.recorder.history.isEmpty else { return }
       let now = diagnosticUptime()
       if videoDiagnosticState.sampledAt.map({ now >= $0 }) ?? true {
-        videoDiagnosticTick(at: now)
+        videoDiagnosticTick(at: now, force: true)
       }
       videoDiagnosticState.finish(boundary, at: now, scope: scope)
     }

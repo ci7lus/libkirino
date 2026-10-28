@@ -43,7 +43,7 @@
         }
         episode = nil
         candidate = nil
-      } else if let previous {
+      } else if let previous, previous.eligibility == .eligible {
         let stage = classify(value, after: previous)
         if let stage {
           if episode != nil {

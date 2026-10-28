@@ -50,8 +50,8 @@
       _ = await session.receive(
         .media(
           OwnedMedia(
-            sample: try SyntheticSamples.audio(),
-            kind: .audio, trackID: .fixture(101), nativeEpoch: 0, formatID: 1, bytes: 19200),
+            sample: try SyntheticSamples.audio(frames: 96000),
+            kind: .audio, trackID: .fixture(101), nativeEpoch: 0, formatID: 1, bytes: 384000),
           generation: generation))
       try await session.play()
       return (session, worker, output, backend)
@@ -67,8 +67,9 @@
         _ = await session.receive(
           .media(
             OwnedMedia(
-              sample: try SyntheticSamples.audio(at: CMTime(value: time, timescale: 1)),
-              kind: .audio, trackID: .fixture(101), nativeEpoch: 0, formatID: 1, bytes: 19200),
+              sample: try SyntheticSamples.audio(
+                at: CMTime(value: time, timescale: 1), frames: 96000),
+              kind: .audio, trackID: .fixture(101), nativeEpoch: 0, formatID: 1, bytes: 384000),
             generation: scope.generation))
       }
       var native = WorkerDiagnosticSnapshot(observedAt: uptime)
@@ -132,6 +133,29 @@
       let next = await next(stream)
       XCTAssertEqual(next?.trigger, .stopped)
       XCTAssertNotEqual(next?.scope.generation, previousScope.generation)
+    }
+
+    func testPauseAndResumeBetweenTicksInterruptsEpisodeAndAllowsNextIncident() async throws {
+      let (session, worker, output, backend) = try await fixture()
+      let stream = await session.videoDiagnostics()
+      let base = diagnosticUptime()
+      for t in Int64(0)...4 {
+        try await tick(
+          session, worker, output, backend, time: t, uptime: base + UInt64(t) * 1_000_000_000)
+      }
+      let first = await next(stream)
+      XCTAssertEqual(first?.trigger, .suspected(.videoProductionNotAdvancing))
+      await session.pause()
+      let interrupted = await next(stream)
+      XCTAssertEqual(interrupted?.trigger, .resolved(.becameIneligible(.paused)))
+      try await session.play()
+      for t in Int64(5)...8 {
+        try await tick(
+          session, worker, output, backend, time: t, uptime: base + UInt64(t) * 1_000_000_000)
+      }
+      let nextIncident = await next(stream)
+      XCTAssertEqual(nextIncident?.trigger, .suspected(.videoProductionNotAdvancing))
+      await session.stop()
     }
 
     func testStopCapturesCountersBetweenPeriodicTicks() async throws {

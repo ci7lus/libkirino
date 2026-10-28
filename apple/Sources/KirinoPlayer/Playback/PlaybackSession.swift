@@ -43,7 +43,7 @@ public actor PlaybackSession {
     func videoDiagnosticTick(at now: UInt64, force: Bool = false) {
       let scope = videoDiagnosticScope
       guard videoDiagnosticState.closedScope != scope else { return }
-      if !force, videoDiagnosticState.sampledScope == scope,
+      if !force, !videoDiagnosticState.manual, videoDiagnosticState.sampledScope == scope,
         let last = videoDiagnosticState.sampledAt,
         now >= last, now - last < 1_000_000_000
       {
@@ -4532,6 +4532,9 @@ public actor PlaybackSession {
     )
   }
   private func setState(_ value: PlaybackState) {
+    #if DEBUG
+      let diagnosticStateChanged = state != value
+    #endif
     publishInformationNotice()
     state = value
     if value == .ended {
@@ -4548,6 +4551,12 @@ public actor PlaybackSession {
     reconcileMonitor()
     #if DEBUG
       reconcileVideoDiagnostics()
+      if diagnosticStateChanged, value == .paused || value == .buffering || value == .playing {
+        let now =
+          videoDiagnosticState.manual
+          ? videoDiagnosticState.sampledAt ?? diagnosticUptime() : diagnosticUptime()
+        videoDiagnosticTick(at: now, force: true)
+      }
     #endif
     continuation.yield(.state(value))
   }

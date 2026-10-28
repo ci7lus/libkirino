@@ -67,6 +67,7 @@
     public internal(set) var requiresFlush: Bool?
     public internal(set) var errorDomain: String?
     public internal(set) var errorCode: Int?
+    public internal(set) var enqueueObservedAt: UInt64?
     public internal(set) var enqueueOutcome: String?
     public internal(set) var flushing = false
     public internal(set) var rate: Double?

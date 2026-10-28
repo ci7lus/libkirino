@@ -8,20 +8,33 @@ import KirinoAppleBridge
   #if DEBUG
     nonisolated let diagnosticMailbox = DiagnosticMailbox<OutputDiagnosticSnapshot?>(nil)
     private var diagnosticPublishedAt: UInt64 = 0
-    private func publishDiagnostic(force: Bool = false, outcome: EnqueueResult? = nil) {
+    private var diagnosticEnqueue: (epoch: UInt64, revision: UInt64, outcome: String, at: UInt64)?
+    private func publishDiagnostic(
+      force: Bool = false, outcome: EnqueueResult? = nil,
+      attemptedEpoch: UInt64? = nil, attemptedRevision: UInt64? = nil
+    ) {
       let now = diagnosticUptime()
+      if let outcome, attemptedEpoch == requestedEpoch, attemptedRevision == videoSelectionRevision
+      {
+        let name: String
+        switch outcome {
+        case .accepted: name = "accepted"
+        case .backpressure: name = "backpressure"
+        case .stale: name = "stale"
+        case .failed: name = "failed"
+        }
+        diagnosticEnqueue = (requestedEpoch, videoSelectionRevision, name, now)
+      }
       guard force || now - diagnosticPublishedAt >= 1_000_000_000 else { return }
       var value = backend.diagnosticSnapshot()
       value.epoch = requestedEpoch
       value.videoRevision = videoSelectionRevision
       value.flushing = physicalFlush != nil
-      if let outcome {
-        switch outcome {
-        case .accepted: value.enqueueOutcome = "accepted"
-        case .backpressure: value.enqueueOutcome = "backpressure"
-        case .stale: value.enqueueOutcome = "stale"
-        case .failed: value.enqueueOutcome = "failed"
-        }
+      if let latest = diagnosticEnqueue, latest.epoch == requestedEpoch,
+        latest.revision == videoSelectionRevision
+      {
+        value.enqueueOutcome = latest.outcome
+        value.enqueueObservedAt = latest.at
       }
       diagnosticMailbox.publish(value)
       diagnosticPublishedAt = now
@@ -304,14 +317,47 @@ import KirinoAppleBridge
   )
     -> EnqueueResult
   {
+    #if DEBUG
+      var diagnosticOutcome = EnqueueResult.failed
+      defer {
+        if output == .normal {
+          publishDiagnostic(
+            force: diagnosticOutcome == .failed, outcome: diagnosticOutcome,
+            attemptedEpoch: epoch, attemptedRevision: revision)
+        }
+      }
+    #endif
     guard !failed else { return .failed }
     guard output != .normal || normalActivity.activity == .active else {
+      #if DEBUG
+        diagnosticOutcome = .backpressure
+      #endif
       return .backpressure
     }
-    guard output != .normal || normalActivityReady else { return .backpressure }
-    guard !blocked, !routeBlocked else { return .backpressure }
-    guard epoch == videoEpoch, revision == videoSelectionRevision else { return .stale }
-    guard !videoBlocked else { return .backpressure }
+    guard output != .normal || normalActivityReady else {
+      #if DEBUG
+        diagnosticOutcome = .backpressure
+      #endif
+      return .backpressure
+    }
+    guard !blocked, !routeBlocked else {
+      #if DEBUG
+        diagnosticOutcome = .backpressure
+      #endif
+      return .backpressure
+    }
+    guard epoch == videoEpoch, revision == videoSelectionRevision else {
+      #if DEBUG
+        diagnosticOutcome = .stale
+      #endif
+      return .stale
+    }
+    guard !videoBlocked else {
+      #if DEBUG
+        diagnosticOutcome = .backpressure
+      #endif
+      return .backpressure
+    }
     if output == .pictureInPicture {
       guard pipAttachment == nil else { return .backpressure }
       switch backend.pictureInPictureVideoState {
@@ -325,7 +371,7 @@ import KirinoAppleBridge
     }
     let result = backend.enqueueVideo(sample, output: output)
     #if DEBUG
-      if output == .normal { publishDiagnostic(outcome: result) }
+      diagnosticOutcome = result
     #endif
     return result
   }

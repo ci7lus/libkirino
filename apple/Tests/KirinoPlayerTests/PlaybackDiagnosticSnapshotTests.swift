@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #if DEBUG
   import Foundation
+  import CoreMedia
   import XCTest
   @testable import KirinoPlayer
 
@@ -103,6 +104,39 @@
       await backend.completeFlush()
       _ = await task.value
       XCTAssertEqual(output.diagnosticMailbox.load()?.flushing, false)
+    }
+
+    @OutputActor func testLastEnqueueOutcomeSurvivesThrottleAndObservation() async throws {
+      let backend = await OutputActor.run {
+        let b = FakeOutput()
+        b.autoComplete = true
+        return b
+      }
+      let output = await AppleOutput(backend: backend)
+      _ = await output.beginEpoch(at: .zero, epoch: 1, preservingFrozen: false)
+      let sample = try SyntheticSamples.video()
+      let accepted = await output.enqueueVideo(sample, output: .normal, epoch: 1)
+      XCTAssertEqual(accepted, .accepted)
+      try await Task.sleep(for: .milliseconds(1050))
+      _ = await output.observePresentation(output: .normal)
+      XCTAssertEqual(output.diagnosticMailbox.load()?.enqueueOutcome, "accepted")
+      await output.setRouteBlocked(true, revision: 1)
+      let rejected = await output.enqueueVideo(sample, output: .normal, epoch: 1)
+      XCTAssertEqual(rejected, .backpressure)
+      try await Task.sleep(for: .milliseconds(1050))
+      _ = await output.observePresentation(output: .normal)
+      XCTAssertEqual(output.diagnosticMailbox.load()?.enqueueOutcome, "backpressure")
+      XCTAssertNotNil(output.diagnosticMailbox.load()?.enqueueObservedAt)
+      output.setRouteBlocked(false, revision: 2)
+      backend.videoResult = .failed
+      XCTAssertEqual(output.enqueueVideo(sample, output: .normal, epoch: 1), .failed)
+      XCTAssertEqual(output.diagnosticMailbox.load()?.enqueueOutcome, "failed")
+      _ = await output.beginEpoch(at: .zero, epoch: 2, preservingFrozen: false)
+      XCTAssertNil(output.diagnosticMailbox.load()?.enqueueOutcome)
+      _ = output.enqueueVideo(sample, output: .normal, epoch: 1)
+      try await Task.sleep(for: .milliseconds(1050))
+      _ = output.observePresentation(output: .normal)
+      XCTAssertNil(output.diagnosticMailbox.load()?.enqueueOutcome)
     }
 
     func testReadinessIsIndependentOfAvailableRendererState() async {

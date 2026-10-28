@@ -53,6 +53,16 @@
       }
     }
 
+    func testFirstEligibleSampleAfterPauseOnlyEstablishesBaseline() {
+      var recorder = VideoStallRecorder()
+      var paused = sample(0)
+      paused.eligibility = .paused
+      _ = recorder.sample(paused)
+      for t in UInt64(1)...4 { XCTAssertTrue(recorder.sample(sample(t)).isEmpty, "at \(t)") }
+      XCTAssertEqual(
+        recorder.sample(sample(5)).map(\.trigger), [.suspected(.videoProductionNotAdvancing)])
+    }
+
     func testProductionResumingDoesNotResolveWithoutAcceptance() {
       var recorder = VideoStallRecorder()
       for t in UInt64(0)...4 { _ = recorder.sample(sample(t)) }

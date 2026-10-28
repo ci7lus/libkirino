@@ -45,6 +45,22 @@ class PlaybackBuildIdentityTests(unittest.TestCase):
             with patch.object(module, 'hash_files', side_effect=AssertionError('Release hashed inputs')):
                 self.assertIsNone(identity('Release'))
 
+    def test_copied_sample_and_probe_inputs_are_the_hashed_inputs(self):
+        module = self.load()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sample, copied, library = [root / name for name in ('sample', 'copied', 'library')]
+            for folder in (sample, copied, library):
+                folder.mkdir()
+            (sample / 'App.swift').write_text('newer source after copy')
+            (copied / 'App.swift').write_text('actual compiled probe')
+            dependency = root / 'manifest.json'; dependency.write_text('{}')
+            value = module.generate(root, sample, library, [], dependency, 'Debug', sample_inputs=copied)
+            self.assertEqual(value['sample']['inputsSHA256'], module.hash_files(copied, [copied / 'App.swift']))
+            (sample / 'App.swift').write_text('another unrelated later edit')
+            self.assertEqual(value['sample']['inputsSHA256'],
+                module.generate(root, sample, library, [], dependency, 'Debug', sample_inputs=copied)['sample']['inputsSHA256'])
+
     def test_missing_identity_is_not_inferred(self):
         module = self.load()
         with tempfile.TemporaryDirectory() as directory:

@@ -150,6 +150,11 @@ def build(args):
         shutil.rmtree(consumer)
     shutil.copytree(ROOT / 'examples/apple-player', consumer,
                     ignore=shutil.ignore_patterns('*.xcodeproj'))
+    spec = (consumer / 'project.yml').read_text().replace(
+        '../../apple', json.dumps(os.path.relpath(package or ROOT / 'apple', consumer)))
+    if args.playback_seconds:
+        spec = copy_playback_probe(consumer, spec)
+    (consumer / 'project.yml').write_text(spec)
     identity_file = consumer / 'Shared/BuildIdentity.json'
     identity_file.unlink(missing_ok=True)
     if args.configuration == 'Debug':
@@ -165,13 +170,9 @@ def build(args):
                                  and file.name == file.parent.stem)]
         identity_file.write_text(json.dumps(generate(ROOT, ROOT / 'examples/apple-player',
             package or ROOT / 'apple', native_files,
-            package / 'Provenance.json' if package else prefix / 'manifest.json', args.configuration),
+            package / 'Provenance.json' if package else prefix / 'manifest.json', args.configuration,
+            sample_inputs=consumer),
             sort_keys=True) + '\n')
-    spec = (consumer / 'project.yml').read_text().replace(
-        '../../apple', json.dumps(os.path.relpath(package or ROOT / 'apple', consumer)))
-    if args.playback_seconds:
-        spec = copy_playback_probe(consumer, spec)
-    (consumer / 'project.yml').write_text(spec)
     project = consumer / 'KirinoExample.xcodeproj'
     run([tool, 'generate', '--spec', consumer / 'project.yml'], log, env)
     scheme = 'KirinoMac' if macos else 'KirinoIOS'

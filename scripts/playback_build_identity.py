@@ -18,7 +18,7 @@ def hash_files(root, files):
     return digest.hexdigest()
 
 
-def source_identity(root, folders):
+def input_files(folders):
     files = []
     for folder in folders:
         if folder.is_file():
@@ -28,6 +28,11 @@ def source_identity(root, folders):
                          and not any(part.startswith('.') or part.endswith('.xcodeproj')
                                      for part in path.relative_to(folder).parts)
                          and path.name != 'BuildIdentity.json')
+    return files
+
+
+def source_identity(root, folders):
+    files = input_files(folders)
     revision, dirty = None, None
     try:
         value = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, stderr=subprocess.DEVNULL, text=True).strip()
@@ -41,10 +46,12 @@ def source_identity(root, folders):
     return {'revision': revision, 'dirty': dirty, 'inputsSHA256': hash_files(root, files)}
 
 
-def generate(root, sample, library, native_files, dependency, configuration):
+def generate(root, sample, library, native_files, dependency, configuration, *, sample_inputs=None):
     if configuration != 'Debug':
         return None
     sample_identity = source_identity(root, [sample])
+    if sample_inputs is not None:
+        sample_identity['inputsSHA256'] = hash_files(sample_inputs, input_files([sample_inputs]))
     # A selected editable package is hashed as it is, without changing provenance.
     library_root = root if library.is_relative_to(root) else library
     library_identity = source_identity(library_root, [library / 'Sources', library / 'Package.swift'])

@@ -29,6 +29,7 @@ targets:
     info:
       path: KirinoMac-Info.plist
       properties:
+        NSLocalNetworkUsageDescription: Play live TV streams from a server on your local network.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
   KirinoIOS:
@@ -44,6 +45,7 @@ targets:
     info:
       path: KirinoIOS-Info.plist
       properties:
+        NSLocalNetworkUsageDescription: Play live TV streams from a server on your local network.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         UIBackgroundModes: [audio]

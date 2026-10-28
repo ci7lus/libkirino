@@ -6,6 +6,11 @@ import KirinoPlayer
 
 @MainActor func runDVRScenario(options: Options, show: (PlaybackSession) -> NSWindow) async -> Bool
 {
+  if ["snapshot-limit", "reader-limit", "capture-restart", "source-switch"].contains(
+    options.dvrScenario ?? "")
+  {
+    return await runDVRRecoveryScenario(options: options, show: show)
+  }
   var report: [String: Any] = [
     "schema": 1, "scenario": "dvr", "status": "running",
     "mode": options.dvrScenario ?? "immediate", "pid": ProcessInfo.processInfo.processIdentifier,
@@ -30,7 +35,7 @@ import KirinoPlayer
     ]
   }
   do {
-    report["sourceSHA256"] = SHA256.hash(data: try Data(contentsOf: options.fixture)).map {
+    report["fixtureSHA256"] = SHA256.hash(data: try Data(contentsOf: options.fixture)).map {
       String(format: "%02x", $0)
     }.joined()
     guard let url = options.liveURL else { throw PlaybackFailure.invalidValue }
@@ -38,10 +43,13 @@ import KirinoPlayer
     try await session.setVolume(options.gain)
     let window = show(session)
     report["windowID"] = window.windowNumber
+    try save("opening")
     let buffers = PlaybackBufferConfiguration(
-      pastBufferBytes: 16 * 1024 * 1024,
-      futureBufferBytes: options.dvrScenario == "sealed" ? 0 : 8 * 1024 * 1024)
-    _ = try await session.prepare(.http(HTTPRequest(url: url, kind: .live)), buffering: buffers)
+      pastBufferBytes: 64 * 1024 * 1024,
+      futureBufferBytes: options.dvrScenario?.hasPrefix("sealed") == true ? 0 : 128 * 1024 * 1024)
+    _ = try await session.prepare(
+      .http(HTTPRequest(url: url, kind: .live)), buffering: buffers,
+      resourceLimits: .init(maxTotalBytes: 224 * 1024 * 1024))
     guard let owner = await session.dvrSession else { throw PlaybackFailure.invalidState }
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(8)
@@ -55,7 +63,19 @@ import KirinoPlayer
     }
     try save("live")
     try await Task.sleep(for: .seconds(options.beforePauseDelay))
+    let held = try await owner.snapshot()
+    report["beforeEntryStatus"] = dvrStatusReport(await owner.status())
+    let recording: TSWriteJob?
+    if options.dvrScenario == "sealed-recording" {
+      recording = try await owner.record(
+        from: .liveEdge,
+        to: options.report.deletingPathExtension().appendingPathExtension("record.ts"))
+    } else {
+      recording = nil
+    }
     let snapshot = try await session.enterDVR(owner)
+    withExtendedLifetime(held) {}
+    report["entryStatus"] = dvrStatusReport(await owner.status())
     let frozen = await session.presentationInformation()
     guard frozen.frozen, let frozenIdentity = frozen.identity else {
       throw PlaybackFailure.invalidState
@@ -85,7 +105,7 @@ import KirinoPlayer
     report["historyEpoch"] = played.presentationEpoch
     try save("history")
     try await Task.sleep(for: .seconds(options.duration))
-    if options.dvrScenario == "sealed" {
+    if options.dvrScenario?.hasPrefix("sealed") == true {
       do {
         _ = try await session.returnToLive(mode: .catchUp(rate: 2))
         throw PlaybackFailure.invalidState
@@ -114,10 +134,31 @@ import KirinoPlayer
       with: JSONEncoder().encode(await session.observation()))
     if let actual = returned.actual { report["returnActual"] = position(actual) }
     try save("returned")
-    try await Task.sleep(for: .seconds(options.duration))
+    let observation = await session.observation()
+    let start = await session.presentationInformation().position
+    try await Task.sleep(for: .seconds(max(options.duration, 20)))
+    let end = await session.observation()
+    report["continuedVideoFrames"] = end.videoFrames - observation.videoFrames
+    report["continuedAudioSamples"] = end.audioSamples - observation.audioSamples
+    if let start, let finish = await session.presentationInformation().position {
+      report["continuedClockSeconds"] =
+        Double(finish.value) / Double(finish.timescale) - Double(start.value)
+        / Double(start.timescale)
+    }
+    guard end.videoFrames > observation.videoFrames, end.audioSamples > observation.audioSamples
+    else { throw PlaybackFailure.invalidState }
+    if let recording {
+      try await recording.finish()
+      let result = await recording.result()
+      report["recordedBytes"] = result.completePacketBytes
+      guard result.completePacketBytes > 0, result.completePacketBytes % 188 == 0 else {
+        throw PlaybackFailure.invalidState
+      }
+    }
+    report["finalStatus"] = dvrStatusReport(await owner.status())
     report["displayedVideoFrames"] = await session.observation().videoFrames
     report["finalPeakBytes"] = try await owner.snapshot().peakBytes
-    report["maxTotalBytes"] = 128 * 1024 * 1024
+    report["maxTotalBytes"] = 224 * 1024 * 1024
     await session.stop()
     report["status"] = "completed"
     try save("stopped")

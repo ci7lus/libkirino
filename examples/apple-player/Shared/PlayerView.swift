@@ -47,6 +47,7 @@ import UniformTypeIdentifiers
     didSet { UserDefaults.standard.set(futureBufferBytes, forKey: "dvr.futureBytes") }
   }
   var dvrSnapshot: DVRSnapshot?
+  var dvrStatus: DVRStatus?
   var selectedDVRRange = 0
   var catchUpReturn = false
   var chooseTSFolder = false

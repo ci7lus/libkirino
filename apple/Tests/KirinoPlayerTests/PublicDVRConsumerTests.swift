@@ -66,6 +66,24 @@ final class PublicDVRConsumerTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(result.sourceObservation.source, range.begin.sourceID)
     XCTAssertEqual(server.requests.count, 1)
   }
+  func testPublicStatusAndRestartFailureAreStructured() async throws {
+    let dvr = try DVRSession(
+      configuration: .init(buffers: .init(pastBufferBytes: 0, futureBufferBytes: 0)))
+    _ = await dvr.cancel()
+    let state = await dvr.status()
+    XCTAssertEqual(state.recordingAvailability, .blocked(.terminalState))
+    do {
+      let _: DVRReceptionRestartResult = try await dvr.restartReception()
+      XCTFail("cancelled session restarted")
+    } catch let failure as DVRFailure {
+      let context: DVRFailureContext = failure.context
+      XCTAssertEqual(context.operation, .restart)
+      XCTAssertEqual(context.stage, .restart)
+      XCTAssertEqual(context.cause, .precondition(.terminalState))
+      XCTAssertEqual(context.status?.lifecycle, .cancelled)
+      XCTAssertEqual(failure.kind, .invalidOperation)
+    }
+  }
   private func controls(
     _ session: PlaybackSession, dvr: DVRSession, position: DVRPosition,
     range: DVRRange, destination: URL

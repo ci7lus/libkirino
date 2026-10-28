@@ -41,7 +41,12 @@ struct Options {
     }
     audible = audio == "audible"
     dvrScenario = values["--dvr-scenario"]
-    if let dvrScenario, !["immediate", "catch-up", "sealed"].contains(dvrScenario) {
+    if let dvrScenario,
+      ![
+        "immediate", "catch-up", "sealed", "sealed-recording", "snapshot-limit", "reader-limit",
+        "capture-restart", "source-switch",
+      ].contains(dvrScenario)
+    {
       throw NSError(domain: "PlaybackProbe", code: 2)
     }
     scenario = dvrScenario == nil ? values["--scenario"] ?? "playback" : "dvr"

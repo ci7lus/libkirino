@@ -8,17 +8,52 @@ extension PlayerModel {
   func refreshDVR() async {
     guard let owner = await session?.dvrSession else {
       dvrSnapshot = nil
+      dvrStatus = nil
       return
     }
+    dvrStatus = await owner.status()
     dvrSnapshot = try? await owner.snapshot()
     if selectedDVRRange >= (dvrSnapshot?.ranges.count ?? 0) { selectedDVRRange = 0 }
+  }
+  var canRecordTS: Bool { dvrStatus?.recordingAvailability == .canAttempt }
+  func restartDVRReception() async {
+    guard let owner = await session?.dvrSession else { return }
+    do {
+      switch try await owner.restartReception() {
+      case .alreadyReceiving: status = "DVR reception is already active"
+      case .restarted: status = "DVR reception restarted; previous history positions expired"
+      }
+    } catch { status = dvrFailureMessage(error) }
+    await refreshDVR()
+  }
+  private func dvrFailureMessage(_ error: Error) -> String {
+    let failure: DVRFailure
+    if let value = error as? DVRFailure {
+      failure = value
+    } else if case PlaybackFailure.dvr(let value) = error {
+      failure = value
+    } else {
+      return String(describing: error)
+    }
+    switch failure.kind {
+    case .limit: return "DVR resource limit reached"
+    case .noMemory: return "DVR memory allocation failed"
+    default:
+      switch failure.context.cause {
+      case .precondition(.recoveryRequired): return "Restart DVR reception before recording"
+      case .precondition(.historyInUse): return "Return to live playback before restarting DVR"
+      case .precondition(.recordingsDraining): return "Finish the recording before restarting DVR"
+      case .precondition(.inputRecreationRequired): return "Live input ended; reopen live playback"
+      default: return String(describing: failure.kind)
+      }
+    }
   }
   func enterDVR() async {
     guard let session, let owner = await session.dvrSession else { return }
     do {
       dvrSnapshot = try await session.enterDVR(owner)
       status = "DVR paused"
-    } catch { status = String(describing: error) }
+    } catch { status = dvrFailureMessage(error) }
   }
   func playDVRRange() async {
     await refreshDVR()
@@ -28,13 +63,13 @@ extension PlayerModel {
     do {
       let result = try await session.playDVR(owner, at: snapshot.ranges[selectedDVRRange].begin)
       status = "DVR at \(Double(result.actual.time.value) / Double(result.actual.time.timescale)) s"
-    } catch { status = String(describing: error) }
+    } catch { status = dvrFailureMessage(error) }
   }
   func returnLive(_ mode: DVRReturnMode) async {
     do {
       let result = try await session?.returnToLive(mode: mode)
       status = "Live return: \(String(describing: result?.reason))"
-    } catch { status = String(describing: error) }
+    } catch { status = dvrFailureMessage(error) }
     await refreshDVR()
   }
   func saveTS(in folder: URL) async {
@@ -58,7 +93,7 @@ extension PlayerModel {
       if recordingJob === job { recordingJob = nil }
       storageSummary =
         "\(result.destination.lastPathComponent): \(result.fileSize) bytes; end \(result.end.rawValue); partial \(result.partialFile); errno \(result.ioErrno)"
-    } catch { storageSummary = String(describing: error) }
+    } catch { storageSummary = dvrFailureMessage(error) }
   }
 }
 
@@ -71,6 +106,18 @@ struct DVRControls: View {
           "Past buffer (bytes, 0 disables DVR)", value: $model.pastBufferBytes, format: .number)
         TextField("Future buffer (bytes)", value: $model.futureBufferBytes, format: .number)
       }.textFieldStyle(.roundedBorder)
+      if let status = model.dvrStatus {
+        Text(
+          "Reception: \(String(describing: status.lifecycle)); recording: \(String(describing: status.recordingAvailability))"
+        )
+        Button("Restart DVR reception (clear history)") {
+          Task { await model.restartDVRReception() }
+        }
+        .disabled(
+          model.recordingJob != nil || status.readerCount > 0
+            || status.recordingAvailability == .blocked(.terminalState)
+            || status.recordingAvailability == .blocked(.inputRecreationRequired))
+      }
       if let snapshot = model.dvrSnapshot {
         Text(
           "DVR: \(String(describing: snapshot.window)); reason \(snapshot.reason.rawValue); \(snapshot.usedBytes) resident bytes, \(snapshot.reservedBytes) charged"
@@ -100,21 +147,24 @@ struct DVRControls: View {
             model.saveRecording = false
             model.chooseTSFolder = true
           }
-          Button("Record received TS") {
-            model.saveRecording = true
-            model.chooseTSFolder = true
-          }
-          .disabled(model.recordingJob != nil)
-          Button("Finish recording") { Task { try? await model.recordingJob?.finish() } }
-            .disabled(model.recordingJob == nil)
-          Button("Cancel recording") { Task { await model.recordingJob?.cancel() } }
-            .disabled(model.recordingJob == nil)
+
         }
       } else {
         Text(
           model.pastBufferBytes == 0
             ? "DVR disabled" : "DVR is available for live HTTP; recording HTTP uses its past cache."
         )
+      }
+      HStack {
+        Button("Record received TS") {
+          model.saveRecording = true
+          model.chooseTSFolder = true
+        }
+        .disabled(model.recordingJob != nil || !model.canRecordTS)
+        Button("Finish recording") { Task { try? await model.recordingJob?.finish() } }
+          .disabled(model.recordingJob == nil)
+        Button("Cancel recording") { Task { await model.recordingJob?.cancel() } }
+          .disabled(model.recordingJob == nil)
       }
       Text(
         "Remote cache: \(String(describing: model.catalog?.capabilities.recordingCache ?? .inactive))"

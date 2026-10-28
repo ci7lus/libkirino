@@ -33,7 +33,14 @@ int main() {
     CHECK_EQ(raw->index->points().size(), 6000u);
     auto position = raw->index->points().back().position;
     KirinoDVRWindowResult window{};
-    CHECK_EQ(dvr_test::enter_window(raw, &position, &window, nullptr), KIRINO_OK);
+    KirinoDVRFailureDetail detail{};
+    auto entered = dvr_test::enter_window(raw, &position, &window, &detail);
+    if (entered != KIRINO_OK)
+      std::cerr << "entry status=" << detail.native_status << " stage=" << detail.stage
+                << " resource=" << detail.resource.kind
+                << " requested=" << detail.resource.requested << " used=" << detail.resource.used
+                << " limit=" << detail.resource.limit << '\n';
+    CHECK_EQ(entered, KIRINO_OK);
     CHECK_EQ(window.state, KIRINO_DVR_ACTIVE);
     const auto playable = window.playable_end;
     Bytes payload;
@@ -54,9 +61,15 @@ int main() {
     CHECK_EQ(window.state, KIRINO_DVR_ACTIVE);
     CHECK_EQ(window.accepted_end, seed.bytes.size() + payload.size());
     CHECK_EQ(window.playable_end, playable);
+    KirinoDVRStatus state{};
+    CHECK_EQ(kirino_dvr_status(raw, &state), KIRINO_OK);
     const auto rate = payload.size() / seconds;
     std::cout << "{\"indexPoints\":6000,\"bytes\":" << payload.size() << ",\"seconds\":" << seconds
-              << ",\"bytesPerSecond\":" << rate
+              << ",\"bytesPerSecond\":" << rate << ",\"historyID\":" << state.dvr_id
+              << ",\"receptionID\":" << state.reception_id
+              << ",\"connectionRevision\":" << state.connection_revision
+              << ",\"reservedBytes\":" << state.memory.reserved_bytes
+              << ",\"lastHistoryEnd\":" << state.last_history_end.kind
               << ",\"errors\":0,\"keptUp\":" << (rate >= 2 * 1024 * 1024 ? "true" : "false")
               << "}\n";
     return rate >= 2 * 1024 * 1024 ? 0 : 2;

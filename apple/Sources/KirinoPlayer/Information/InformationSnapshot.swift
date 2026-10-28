@@ -331,6 +331,7 @@ public struct PresentedProgramInformation: Sendable {
   public let lowerUTCWitness, upperUTCWitness: BroadcastClockWitness?
   public let programObservedOffset: UInt64
   public let sourceOriginProven: Bool
+  public let eitPID: UInt16?
   public let present, following: BroadcastProgram?
   static func unknown(
     _ identity: PresentationIdentity? = nil, stamp: InformationStamp = .init(),
@@ -343,7 +344,8 @@ public struct PresentedProgramInformation: Sendable {
       presented: identity?.pts ?? .invalid, utcLower: .invalid,
       utcUpper: .invalid, utcUncertainty: .invalid, validBegin: .invalid, validEnd: .invalid,
       lowerUTCWitness: nil, upperUTCWitness: nil,
-      programObservedOffset: 0, sourceOriginProven: false, present: nil, following: nil)
+      programObservedOffset: 0, sourceOriginProven: false, eitPID: nil, present: nil, following: nil
+    )
   }
 }
 public struct PresentationSnapshot: Sendable {

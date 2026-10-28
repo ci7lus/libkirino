@@ -21,6 +21,7 @@ struct IntervalState {
 };
 
 struct PFPublication {
+  uint16_t eit_pid = 0;
   KirinoObservationID observation{};
   uint16_t tsid = 0, onid = 0, sid = 0;
   KirinoServiceID service{};
@@ -33,7 +34,15 @@ struct PFPublication {
   std::unique_ptr<Reservation> reservation;
 };
 
+struct PFEviction {
+  KirinoServiceID service{};
+  uint16_t onid = 0, tsid = 0, sid = 0;
+  uint64_t interval_id = 0, offset = 0;
+  int64_t receive_upper_us = 0;
+};
+
 struct PFHistory {
+  std::vector<PFEviction> evicted_l;
   std::vector<std::shared_ptr<const PFPublication>> publications;
   std::vector<KirinoServiceID> evicted_services;
   std::unique_ptr<Reservation> reservation;
@@ -240,10 +249,17 @@ class ClockJournal {
   std::shared_ptr<const PFHistory> history_cache;
   std::array<KirinoServiceID, 256> evicted_pf_services{};
   size_t evicted_pf_count = 0;
-  kirino::analysis::TableKey repeat_pf_key{};
-  KirinoServiceID repeat_pf_service{};
-  std::array<std::shared_ptr<const kirino::analysis::SectionData>, 2> repeat_pf_sections;
-  uint8_t repeat_pf_mask = 0;
+  std::array<PFEviction, 256> evicted_l{};
+  size_t evicted_l_count = 0;
+
+  struct PFRepeat {
+    kirino::analysis::TableKey key{};
+    KirinoServiceID service{};
+    std::array<std::shared_ptr<const kirino::analysis::SectionData>, 2> sections;
+    uint8_t mask = 0;
+  };
+
+  std::array<PFRepeat, 2> repeats;
   KirinoServiceID pf_service(const kirino::analysis::TableKey &, uint64_t) const;
   std::unique_ptr<KirinoClockSnapshot, decltype(&kirino_clock_snapshot_release)> cache{
       nullptr, kirino_clock_snapshot_release};

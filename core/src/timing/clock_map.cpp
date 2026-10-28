@@ -144,8 +144,7 @@ void ClockJournal::discontinuity() {
   if (pf_generation == UINT64_MAX)
     throw Limit{};
   ++pf_generation;
-  repeat_pf_sections = {};
-  repeat_pf_mask = 0;
+  repeats = {};
   has_break = origin_continuity_lost = true;
   origin_pcr.reset();
   origin_clock.reset();
@@ -188,8 +187,7 @@ void ClockJournal::pressure() {
   if (pf_generation == UINT64_MAX)
     throw Limit{};
   ++pf_generation;
-  repeat_pf_sections = {};
-  repeat_pf_mask = 0;
+  repeats = {};
   while (drop_pf()) {
   }
   origin_pcr.reset();
@@ -221,10 +219,11 @@ void ClockJournal::reset(uint64_t offset) {
   pending_utc.clear();
   pes.clear();
   pf.clear();
-  repeat_pf_sections = {};
-  repeat_pf_mask = 0;
+  repeats = {};
   evicted_pf_services = {};
   evicted_pf_count = 0;
+  evicted_l_count = 0;
+  evicted_l = {};
   invalidate_history();
   sid = tsid = 0;
   onid.reset();
@@ -374,6 +373,23 @@ bool ClockJournal::drop_pf() {
     }
     evicted_pf_services[evicted_pf_count++] = old_service;
   }
+  const auto &old = *pf.front();
+  if (old.eit_pid == 0x27 && old.receive_upper_us) {
+    bool known = false;
+    for (size_t i = 0; i < evicted_l_count; ++i)
+      known |= evicted_l[i].service.value == old.service.value &&
+               evicted_l[i].service.source.value == old.service.source.value &&
+               evicted_l[i].onid == old.onid && evicted_l[i].tsid == old.tsid;
+    if (!known) {
+      if (evicted_l_count == evicted_l.size()) {
+        std::rotate(evicted_l.begin(), evicted_l.begin() + 1, evicted_l.end());
+        --evicted_l_count;
+      }
+      evicted_l[evicted_l_count++] = {
+          old.service,          old.onid, old.tsid, old.sid, old.interval_id, old.offset,
+          *old.receive_upper_us};
+    }
+  }
   pf.pop_front();
   invalidate_history();
   return true;
@@ -418,7 +434,7 @@ void ClockJournal::reobserve_pf(const TableKey &key, uint64_t offset, uint8_t nu
   const auto proof = pf_service(key, offset);
   if (!proof.value)
     return;
-  const auto &table = analysis.tables.at(key);
+  const auto &table = pf_table(analysis.tables.at(key));
   if (table.published.empty() || table.published.size() > 2 || number > 1)
     return;
   std::array<std::shared_ptr<const SectionData>, 2> sections;
@@ -434,7 +450,7 @@ void ClockJournal::reobserve_pf(const TableKey &key, uint64_t offset, uint8_t nu
       continue;
     if (old->service.value != proof.value || old->service.source.value != proof.source.value ||
         old->tsid != key.tsid || old->onid != key.onid || old->sid != key.extension ||
-        old->version != table.published_version)
+        old->eit_pid != key.pid || old->version != table.published_version)
       continue;
     bool same_nodes = old->content->owners.size() == table.published.size();
     for (const auto &[n, section] : table.published) {
@@ -445,18 +461,19 @@ void ClockJournal::reobserve_pf(const TableKey &key, uint64_t offset, uint8_t nu
     if (same_nodes)
       return;
   }
-  if (repeat_pf_key != key || repeat_pf_service.value != proof.value ||
-      repeat_pf_service.source.value != proof.source.value || repeat_pf_sections != sections) {
-    repeat_pf_key = key;
-    repeat_pf_service = proof;
-    repeat_pf_sections = sections;
-    repeat_pf_mask = 0;
+  auto &repeat = repeats[key.pid == 0x27 ? 1 : 0];
+  if (repeat.key != key || repeat.service.value != proof.value ||
+      repeat.service.source.value != proof.source.value || repeat.sections != sections) {
+    repeat.key = key;
+    repeat.service = proof;
+    repeat.sections = sections;
+    repeat.mask = 0;
   }
-  repeat_pf_mask |= uint8_t(1u << number);
-  if (repeat_pf_mask == wanted) {
+  repeat.mask |= uint8_t(1u << number);
+  if (repeat.mask == wanted) {
     remember_pf(key, offset);
-    repeat_pf_sections = {};
-    repeat_pf_mask = 0;
+    repeat.sections = {};
+    repeat.mask = 0;
   }
 }
 
@@ -465,11 +482,12 @@ void ClockJournal::remember_pf(const TableKey &key, uint64_t offset) {
   if (!proof.value)
     return;
   ensure_interval();
-  const auto version = analysis.tables.at(key).published_version;
+  const auto &table = pf_table(analysis.tables.at(key));
+  const auto version = table.published_version;
   for (const auto &old : pf)
     if (old->service.value == proof.value && old->service.source.value == proof.source.value &&
         old->tsid == key.tsid && old->onid == key.onid && old->sid == key.extension &&
-        old->offset == offset && old->version == version)
+        old->offset == offset && old->version == version && old->eit_pid == key.pid)
       return;
   while (pf.size() >= 256)
     drop_pf();
@@ -479,6 +497,7 @@ void ClockJournal::remember_pf(const TableKey &key, uint64_t offset) {
     try {
       auto value = std::make_shared<PFPublication>();
       value->observation = analysis.summary.observation;
+      value->eit_pid = key.pid;
       value->service = proof;
       value->tsid = key.tsid;
       value->onid = key.onid;
@@ -486,7 +505,7 @@ void ClockJournal::remember_pf(const TableKey &key, uint64_t offset) {
       value->offset = offset;
       value->sequence = analysis.sequence;
       value->version = version;
-      for (const auto &[number, section] : analysis.tables.at(key).published)
+      for (const auto &[number, section] : table.published)
         if (number < value->section_offsets.size())
           value->section_offsets[number] = section.offset;
       value->interval_id = intervals.back().state.view.id;
@@ -526,6 +545,7 @@ void ClockJournal::resolve_pf() {
       continue;
     auto value = std::make_shared<PFPublication>();
     value->observation = old->observation;
+    value->eit_pid = old->eit_pid;
     value->tsid = old->tsid;
     value->onid = old->onid;
     value->sid = old->sid;
@@ -550,11 +570,13 @@ std::shared_ptr<const PFHistory> ClockJournal::history() {
   if (!history_cache) {
     auto out = std::make_shared<PFHistory>();
     out->publications.assign(pf.begin(), pf.end());
+    out->evicted_l.assign(evicted_l.begin(), evicted_l.begin() + evicted_l_count);
     out->evicted_services.assign(evicted_pf_services.begin(),
                                  evicted_pf_services.begin() + evicted_pf_count);
     auto bytes = sizeof(PFHistory) + 64 +
                  out->publications.capacity() * sizeof(out->publications[0]) +
-                 out->evicted_services.capacity() * sizeof(KirinoServiceID);
+                 out->evicted_services.capacity() * sizeof(KirinoServiceID) +
+                 out->evicted_l.capacity() * sizeof(PFEviction);
     out->reservation = std::make_unique<Reservation>(analysis.budget, Usage{0, bytes, bytes, 0});
     history_cache = std::move(out);
   }

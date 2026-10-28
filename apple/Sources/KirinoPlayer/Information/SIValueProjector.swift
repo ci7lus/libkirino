@@ -196,6 +196,7 @@ enum SIValueProjector {
         upperUTCWitness: BroadcastClockWitness(value.upper_utc_witness),
         programObservedOffset: value.program_observed_offset,
         sourceOriginProven: value.source_origin_proven,
+        eitPID: value.has_eit_pid ? value.eit_pid : nil,
         present: value.present.map { BroadcastProgram($0.pointee, storage) },
         following: value.following.map { BroadcastProgram($0.pointee, storage) }), 0
     )

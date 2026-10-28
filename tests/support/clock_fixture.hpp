@@ -123,15 +123,17 @@ struct Stream : Input {
     add(0x14, t);
   }
 
-  void program(uint8_t version = 0, uint8_t title = 'P', uint8_t minute = 0) {
+  void program(uint8_t version = 0, uint8_t title = 'P', uint8_t minute = 0, uint16_t pid = 0x12,
+               uint8_t last = 1) {
     for (uint8_t n : {0, 1}) {
       auto section = eit(n, version);
+      section[7] = section[12] = last;
       section[19] = uint8_t((((minute + (n ? 30 : 0)) / 10) << 4) | ((minute + (n ? 30 : 0)) % 10));
       // Event start follows the six-byte EIT scope and two-byte event id.
       section[section.size() - 6] = title;
       section.resize(section.size() - 4);
       checksum(section);
-      add(0x12, section);
+      add(pid, section);
     }
   }
 };

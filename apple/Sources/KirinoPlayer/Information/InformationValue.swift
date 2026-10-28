@@ -186,6 +186,7 @@ public struct PresentedProgramValue: Sendable, Equatable {
   public let programAcquisition: InformationState
   public let programAcquisitionReasons: UInt32
   public let sourceOriginProven: Bool
+  public let eitPID: UInt16?
   public let utcLowerOffset, utcUpperOffset: PlaybackTime?
   public let validBegin, validEnd: PlaybackTime
   public let present, following: BroadcastProgramContent?

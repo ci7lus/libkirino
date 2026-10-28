@@ -147,9 +147,23 @@ static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoCloc
           return finish();
         }
         applicable_onid = p->onid;
-        if (!result->publication || p->offset > result->publication->offset)
+        if (!result->publication || (p->eit_pid == 0x27 && result->publication->eit_pid != 0x27) ||
+            (p->eit_pid == result->publication->eit_pid && p->offset > result->publication->offset))
           result->publication = p;
       }
+    }
+    if (result->publication && result->publication->eit_pid != 0x27) {
+      for (const auto &lost : si->pf_history->evicted_l)
+        if (lost.service.value == service.value &&
+            lost.service.source.value == service.source.value && lost.sid == e.sid &&
+            lost.tsid == e.tsid && (!e.onid || lost.onid == *e.onid) &&
+            ((lost.interval_id == interval->view.id && lost.receive_upper_us <= source_time) ||
+             (lost.interval_id < interval->view.id &&
+              lost.offset < interval->view.first_pcr_offset))) {
+          v.state = KIRINO_PROJECTION_STALE;
+          v.reason = KIRINO_PROJECTION_EVICTED;
+          return finish();
+        }
     }
     if (!result->publication) {
       if (std::any_of(si->pf_history->evicted_services.begin(),
@@ -162,17 +176,20 @@ static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoCloc
       return finish();
     }
     const auto &publication = *result->publication;
+    v.has_eit_pid = true;
+    v.eit_pid = publication.eit_pid;
     v.program_observed_offset = publication.offset;
     v.acquisition = {KIRINO_ACQUISITION_AVAILABLE, 0};
     for (const auto &p : si->roster->programs)
-      if (p.actual && p.original_network_id == publication.onid &&
-          p.transport_stream_id == publication.tsid && p.service_id == publication.sid &&
-          p.acquisition.state != KIRINO_ACQUISITION_AVAILABLE)
+      if (p.actual && p.eit_pid == publication.eit_pid &&
+          p.original_network_id == publication.onid && p.transport_stream_id == publication.tsid &&
+          p.service_id == publication.sid && p.acquisition.state != KIRINO_ACQUISITION_AVAILABLE)
         v.acquisition = p.acquisition;
     for (const auto &p : si->roster->programs)
-      if (p.actual && p.original_network_id == publication.onid &&
-          p.transport_stream_id == publication.tsid && p.service_id == publication.sid &&
-          p.has_publication && p.observed_offset > publication.offset &&
+      if (p.actual && p.eit_pid == publication.eit_pid &&
+          p.original_network_id == publication.onid && p.transport_stream_id == publication.tsid &&
+          p.service_id == publication.sid && p.has_publication &&
+          p.observed_offset > publication.offset &&
           !std::any_of(si->pf_history->publications.begin(), si->pf_history->publications.end(),
                        [&](const auto &retained) {
                          return same(retained->observation, e.point.observation) &&
@@ -181,6 +198,7 @@ static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoCloc
                                 retained->onid == publication.onid &&
                                 retained->tsid == publication.tsid &&
                                 retained->sid == publication.sid &&
+                                retained->eit_pid == publication.eit_pid &&
                                 (retained->offset == p.observed_offset ||
                                  std::find(retained->section_offsets.begin(),
                                            retained->section_offsets.end(),

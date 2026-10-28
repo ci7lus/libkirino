@@ -167,6 +167,8 @@ typedef struct {
   KirinoProjectionState state;
   KirinoProjectionReason reason;
   KirinoAcquisitionItem acquisition;
+  bool has_eit_pid;
+  uint16_t eit_pid;
   const KirinoSIEventView *present, *following;
   uint64_t program_observed_offset;
   bool source_origin_proven;

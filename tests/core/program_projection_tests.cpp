@@ -692,8 +692,107 @@ static void compact_rejects_fifo_interval_eviction_and_foreign_journal() {
   kirino_clock_publication_release(p);
 }
 
+static void l_eit_preference_activates_at_receive_time() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.program();
+  s.utc();
+  s.pcr(909000);
+  s.pes(913500);
+  s.pcr(918000);
+  s.program(0, 'L', 0, 0x27, 3);
+  s.pcr(927000);
+  s.pes(931500);
+  s.program(1, 'H');
+  s.pcr(936000);
+  s.pes(940500);
+  s.add(0x27, eit_l(1, 1));
+  s.pcr(945000);
+  s.pes(949500);
+  s.pcr(954000);
+  feed(a.get(), s);
+  auto clock = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  CHECK_EQ(kirino_clock_snapshot_view(clock.get())->point_count, 4u);
+  for (size_t n = 0; n < 4; ++n) {
+    auto result = project_point(si.get(), clock.get(), n);
+    auto &v = *kirino_program_projection_view(result.get());
+    CHECK_EQ(v.state, KIRINO_PROJECTION_KNOWN);
+    CHECK(v.has_eit_pid);
+    CHECK_EQ(v.eit_pid, n == 0 ? 0x12 : 0x27);
+    CHECK(v.present);
+    CHECK_EQ(v.present->eit_pid, v.eit_pid);
+    CHECK_EQ(v.present->version, 0u);
+    if (n > 0)
+      CHECK_EQ(v.acquisition.state, KIRINO_ACQUISITION_PARTIAL);
+  }
+}
+
+static void l_eit_eviction_does_not_fall_back_to_h() {
+  auto a = analysis_clock();
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.program();
+  s.utc();
+  s.pcr(909000);
+  s.program(0, 'L', 0, 0x27, 3);
+  s.pcr(918000);
+  uint64_t time = 918000;
+  for (unsigned n = 1; n <= 260; ++n) {
+    s.program(n % 32, 'H');
+    time += 9000;
+    s.pcr(time);
+  }
+  s.pes(time + 4500);
+  s.pcr(time + 9000);
+  feed(a.get(), s);
+  auto clock = snapshot_clock(a.get());
+  auto si = snapshot(a.get());
+  auto result = project_point(si.get(), clock.get(), 0);
+  auto &v = *kirino_program_projection_view(result.get());
+  CHECK_EQ(v.state, KIRINO_PROJECTION_STALE);
+  CHECK_EQ(v.reason, KIRINO_PROJECTION_EVICTED);
+}
+
+static void l_eit_without_sdt_and_empty_service() {
+  for (bool include_h : {false, true})
+    for (bool empty : {false, true}) {
+      auto a = analysis_clock();
+      Stream s;
+      s.add(0, pat());
+      s.add(0x100, pmt());
+      s.pcr(900000);
+      if (include_h)
+        s.program();
+      s.utc();
+      s.pcr(909000);
+      if (empty) {
+        for (uint8_t n : {0, 1})
+          s.add(0x27, section(0x4e, 100, 0, n, 3, {0, 42, 0, 7, 3, 0x4e}));
+      } else
+        s.program(0, 'L', 0, 0x27, 3);
+      s.pcr(918000);
+      s.pes(922500);
+      s.pcr(927000);
+      feed(a.get(), s);
+      auto clock = snapshot_clock(a.get());
+      auto si = snapshot(a.get());
+      auto result = project_point(si.get(), clock.get(), 0);
+      auto &v = *kirino_program_projection_view(result.get());
+      CHECK_EQ(v.state, empty ? KIRINO_PROJECTION_ABSENT : KIRINO_PROJECTION_KNOWN);
+      CHECK(v.has_eit_pid);
+      CHECK_EQ(v.eit_pid, 0x27);
+    }
+}
+
 int main() {
   try {
+    l_eit_without_sdt_and_empty_service();
+    l_eit_preference_activates_at_receive_time();
+    l_eit_eviction_does_not_fall_back_to_h();
     reordered_pes_use_presentation_time_for_program_applicability();
     future_revision_waits_for_its_pcr_receive_time();
     pending_program_activation_preserves_old_snapshots();

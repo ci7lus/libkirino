@@ -290,6 +290,8 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
     if (published) {
       limited_kinds &= ~(1u << 3);
       stale_kinds &= ~(1u << 3);
+      kirino::timing::clock_attempt(
+          *this, [&](auto &clock) { clock.remember_pf(key, observed.source_offset); });
     }
   }
   if (time) {
@@ -410,7 +412,7 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   changed(true);
   if (id == 0 || id == 2 || id == 0x42)
     kirino::timing::clock_attempt(*this, [](auto &clock) { clock.configure(); });
-  if (id == 0x4e)
+  if (id == 0x4e && observed.pid != 0x27)
     kirino::timing::clock_attempt(
         *this, [&](auto &clock) { clock.remember_pf(key, observed.source_offset); });
   if (id == 0 || id == 2 || id == 0x42)

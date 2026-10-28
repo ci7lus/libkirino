@@ -50,12 +50,35 @@ def main():
         source.write_bytes(fixture())
         def run(limit, *extra, input=source):
             return subprocess.run([executable, '--input', input, '--max-bytes', str(limit), *map(str, extra)], capture_output=True, text=True, timeout=10)
+        chosen = run(100000, '--service-id', 100)
+        assert chosen.returncode == 0, chosen.stderr
+        assert run(100000, '--service-id', 65536).returncode == 2
         full = run(100000)
         assert full.returncode == 0, full.stderr + full.stdout
         summary = json.loads(full.stdout)
         assert summary['reason'] == 'ready' and summary['services'] == 1 and summary['events'] == 2, summary
         assert str(source) not in full.stdout+full.stderr and 'ＡＢ' not in full.stdout
         assert list(root.iterdir()) == [source]
+        prefix = fixture()[:188*5]
+        h = []
+        low = []
+        for n in range(2):
+            original = fixture()[188*(5+n):188*(6+n)]
+            raw = original[5:]
+            size = ((raw[1] & 15) << 8) | raw[2]
+            payload = bytearray(raw[8:3+size-4])
+            h.append(packet(0x12, section(0x4e,101,payload,n,1),n))
+            payload[4] = 3
+            low.append(packet(0x27, section(0x4e,100,payload,n,3),n))
+        source.write_bytes(prefix + b''.join(h+low) + fixture()[-188:])
+        selected_report = root/'selected.json'
+        selected = run(100000, '--service-id', 100, '--output', selected_report)
+        assert selected.returncode == 0, selected.stderr + selected.stdout
+        detail = json.loads(selected_report.read_text())
+        assert len(detail['events']) == 2 and len(detail['programs']) == 2, detail
+        assert all(e['service_id'] == 100 and e['eit_pid'] == 0x27 for e in detail['events'])
+        selected_report.unlink()
+        source.write_bytes(fixture())
         other = packet(0x11, section(0x46, 43, bytes.fromhex('0007ff')), cc=1)
         source.write_bytes(fixture()[:188*3] + other + fixture()[188*3:])
         mixed = run(100000)

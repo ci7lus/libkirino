@@ -76,13 +76,24 @@ static void details(FILE *f, const char *reason, const KirinoSISnapshotView *v) 
     text(f, v->services[i].name);
     fputc('}', f);
   }
+  fputs("],\"programs\":[", f);
+  for (size_t i = 0; i < v->program_count; ++i) {
+    const KirinoSIProgramView *p = &v->programs[i];
+    if (i)
+      fputc(',', f);
+    fprintf(f,
+            "{\"service_id\":%u,\"eit_pid\":%u,\"following\":%s,\"has_publication\":%s,\"state\":%"
+            "u,\"event_count\":%zu}",
+            p->service_id, p->eit_pid, p->following ? "true" : "false",
+            p->has_publication ? "true" : "false", (unsigned)p->acquisition.state, p->event_count);
+  }
   fputs("],\"events\":[", f);
   for (size_t i = 0; i < v->event_count; ++i) {
     const KirinoSIEventView *e = &v->events[i];
     if (i)
       fputc(',', f);
-    fprintf(f, "{\"service_id\":%u,\"event_id\":%u,\"following\":%s,", e->service_id, e->event_id,
-            e->following ? "true" : "false");
+    fprintf(f, "{\"service_id\":%u,\"event_id\":%u,\"following\":%s,\"eit_pid\":%u,", e->service_id,
+            e->event_id, e->following ? "true" : "false", e->eit_pid);
     text(f, e->short_event_count ? e->short_events[0].name : (KirinoSITextView){0});
     fputs(",\"start_unix\":", f);
     if (e->start_time.valid)
@@ -141,13 +152,15 @@ static void file_retain(void *p) { atomic_fetch_add(&((InputFile *)p)->reference
 static void file_release(void *p) { atomic_fetch_sub(&((InputFile *)p)->references, 1); }
 
 int main(int argc, char **argv) {
-  const char *input = NULL, *output = NULL, *max = NULL;
+  const char *input = NULL, *output = NULL, *max = NULL, *service = NULL;
   for (int i = 1; i < argc; ++i) {
     const char **slot = NULL;
     if (!strcmp(argv[i], "--input"))
       slot = &input;
     else if (!strcmp(argv[i], "--output"))
       slot = &output;
+    else if (!strcmp(argv[i], "--service-id"))
+      slot = &service;
     else if (!strcmp(argv[i], "--max-bytes"))
       slot = &max;
     if (!slot || *slot || i + 1 == argc) {
@@ -166,6 +179,16 @@ int main(int argc, char **argv) {
   if (errno || *end || !cap) {
     fputs("invalid byte limit\n", stderr);
     return 2;
+  }
+  unsigned long selected = 0;
+  if (service) {
+    errno = 0;
+    selected = strtoul(service, &end, 10);
+    if (errno || !*service || strspn(service, "0123456789") != strlen(service) || *end ||
+        !selected || selected > 65535) {
+      fputs("invalid service ID\n", stderr);
+      return 2;
+    }
   }
   struct sigaction action;
   memset(&action, 0, sizeof(action));
@@ -190,6 +213,7 @@ int main(int argc, char **argv) {
   request.information = KIRINO_INFO_PAT | KIRINO_INFO_PMT | KIRINO_INFO_SERVICES |
                         KIRINO_INFO_EVENTS | KIRINO_INFO_BROADCAST_TIME;
   request.max_input_bytes = cap;
+  request.service_id = (uint16_t)selected;
   KirinoAnalysisRun *run = NULL;
   KirinoAnalysisResult *snapshot = NULL;
   KirinoStatus status = kirino_analysis_run_create(&source, &request, &run);

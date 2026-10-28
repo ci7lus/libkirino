@@ -5,6 +5,144 @@ import Foundation
 import KirinoAppleBridge
 
 public actor PlaybackSession {
+  #if DEBUG
+    private var videoDiagnosticState = SessionVideoDiagnostics()
+    public func videoDiagnostics() -> AsyncStream<PlaybackVideoDiagnostic> {
+      videoDiagnosticState.stream
+    }
+    func useManualVideoDiagnosticTicks() {
+      videoDiagnosticState.manual = true
+      videoDiagnosticState.task?.cancel()
+      videoDiagnosticState.task = nil
+    }
+    var videoDiagnosticScope: PlaybackVideoDiagnosticScope {
+      .init(
+        generation: generation, epoch: epoch, nativeEpoch: nativeEpoch,
+        videoRevision: videoRevision, routeRevision: outputRouteRevision)
+    }
+    private var videoDiagnosticEligibility: PlaybackVideoDiagnosticEligibility {
+      switch state {
+      case .idle: return .idle
+      case .preparing: return .preparing
+      case .ready: return .startup
+      case .paused: return .paused
+      case .buffering: return .buffering
+      case .ended, .failed: return .ended
+      case .playing: break
+      }
+      if seeking != nil || completingSeek != nil { return .seeking }
+      if outputRecovering { return .recovering }
+      if holdingFrozen { return .frozen }
+      if normalActivity != .active { return .inactiveOutput }
+      if !hasVideoOutput { return .videoUnavailable }
+      if !anchored || startup != .running { return .startup }
+      if intent.rate <= 0 { return .zeroRate }
+      if videoSupply.phase == .drained { return .ended }
+      return .eligible
+    }
+    func videoDiagnosticTick(at now: UInt64) {
+      let scope = videoDiagnosticScope
+      guard videoDiagnosticState.closedScope != scope else { return }
+      if videoDiagnosticState.sampledScope == scope, let last = videoDiagnosticState.sampledAt,
+        now >= last, now - last < 1_000_000_000
+      {
+        return
+      }
+      var value = PlaybackVideoDiagnosticSample(uptimeNanoseconds: now)
+      value.scope = scope
+      value.eligibility = videoDiagnosticEligibility
+      value.state = state
+      value.requestedRate = playbackRate
+      value.effectiveRate = intent.rate
+      value.normalActivity = String(describing: normalActivity)
+      value.audioSamples = UInt64(deliveredAudioSamples)
+      value.audioSubmittedEnd = diagnosticSeconds(audioSupply.submittedEnd)
+      value.acceptedVideo = UInt64(deliveredVideoFrames)
+      value.droppedVideo = UInt64(droppedVideoFrames)
+      value.pending = pending.diagnosticSnapshot()
+      value.admission = run?.worker.events.admission.diagnosticSnapshot()
+      value.retainedOutputBytes = history.bytes
+      if let media = pending.first(.video) {
+        value.pendingVideoEnd = diagnosticSeconds(
+          CMTimeAdd(
+            CMSampleBufferGetPresentationTimeStamp(media.sample),
+            CMSampleBufferGetDuration(media.sample)))
+      } else {
+        value.pendingVideoEnd = videoDiagnosticState.discardedEnd
+      }
+      if let receipt = normalVideoReceipt, receipt.generation == generation,
+        receipt.epoch == epoch, receipt.videoRevision == videoRevision,
+        receipt.route == outputRouteRevision
+      {
+        value.lastAcceptedPTS = diagnosticSeconds(receipt.pts)
+        value.lastAcceptedEnd = diagnosticSeconds(receipt.end)
+      }
+      if let worker = run?.worker.diagnosticSnapshot,
+        worker.generation == generation, worker.nativeEpoch == nativeEpoch
+      {
+        value.worker = worker
+      }
+      value.workerProgressReceivedAt = videoDiagnosticState.progressReceivedAt
+      if let output = output.diagnosticMailbox.load(), output.epoch == epoch,
+        output.videoRevision == videoRevision
+      {
+        value.output = output
+        value.clockSeconds = output.clockSeconds
+        value.clockObservedAt = output.observedAt
+        if videoDiagnosticState.displayedScope == scope {
+          value.output?.displayedPTS = videoDiagnosticState.displayedPTS
+          value.output?.displayedSampleSerial = videoDiagnosticState.displayedSerial
+          value.output?.displayUnavailable =
+            videoDiagnosticState.displayedPTS == nil
+            ? "runningObservationUnavailable" : nil
+        }
+      }
+      if let operation = videoDiagnosticState.operation, operation.scope == scope {
+        value.outputOperationStartedAt = operation.startedAt
+      }
+      value.input = source?.diagnosticSnapshot()
+      if let dvr = dvrSession?.diagnosticMailbox.load() {
+        value.input?.dvrLifecycle = dvr.dvrLifecycle
+        value.input?.captureActive = dvr.captureActive
+        value.input?.receptionRevision = dvr.receptionRevision
+      }
+      videoDiagnosticState.sample(value)
+    }
+    private func finishVideoDiagnostics(_ boundary: VideoDiagnosticBoundary) {
+      let scope = videoDiagnosticScope
+      guard videoDiagnosticState.closedScope != scope else { return }
+      guard state != .idle || !videoDiagnosticState.recorder.history.isEmpty else { return }
+      let now = diagnosticUptime()
+      if videoDiagnosticState.sampledAt.map({ now >= $0 }) ?? true {
+        videoDiagnosticTick(at: now)
+      }
+      videoDiagnosticState.finish(boundary, at: now, scope: scope)
+    }
+    private func reconcileVideoDiagnostics() {
+      if state == .idle || state == .failed || state == .ended {
+        videoDiagnosticState.task?.cancel()
+        videoDiagnosticState.task = nil
+        return
+      }
+      guard !videoDiagnosticState.manual, videoDiagnosticState.task == nil else { return }
+      videoDiagnosticState.task = Task { [weak self] in
+        while !Task.isCancelled {
+          do { try await Task.sleep(for: .seconds(1)) } catch { break }
+          guard !Task.isCancelled else { break }
+          await self?.videoDiagnosticTick(at: diagnosticUptime())
+        }
+      }
+    }
+    private func beginDiagnosticOutputOperation() -> UInt64 {
+      videoDiagnosticState.operationSerial &+= 1
+      let id = videoDiagnosticState.operationSerial
+      videoDiagnosticState.operation = (id, diagnosticUptime(), videoDiagnosticScope)
+      return id
+    }
+    private func endDiagnosticOutputOperation(_ id: UInt64) {
+      if videoDiagnosticState.operation?.id == id { videoDiagnosticState.operation = nil }
+    }
+  #endif
   struct CaptionClockRequest: Sendable {
     let position: PlaybackTime
     let scope: CaptionScope
@@ -1650,6 +1788,10 @@ public actor PlaybackSession {
   }
 
   deinit {
+    #if DEBUG
+      videoDiagnosticState.task?.cancel()
+      videoDiagnosticState.continuation.finish()
+    #endif
     informationReconciliation?.cancel()
     informationInvalidationConsumer?.cancel()
     informationObservations.cancelAll()
@@ -2204,6 +2346,9 @@ public actor PlaybackSession {
   private func prepare(_ prepared: PreparedSource, serviceID: UInt16?, ownedDVR: DVRSession? = nil)
     async throws -> PlaybackCatalog
   {
+    #if DEBUG
+      finishVideoDiagnostics(.sourceReplaced)
+    #endif
     let previousSource = source
     let previousDVR = dvrSession
     dvrSession = ownedDVR
@@ -2916,6 +3061,9 @@ public actor PlaybackSession {
     await applyRate()
   }
   public func stop() async {
+    #if DEBUG
+      finishVideoDiagnostics(.stopped)
+    #endif
     recordUserOperation()
     let previousSource = source
     let previousDVR = dvrSession
@@ -3359,6 +3507,9 @@ public actor PlaybackSession {
       if case .sample(let stamp) = start { decodedSeekStart = stamp }
       if seeking != nil { await finishSeekIfReady() }
     case .progress(let progress, _):
+      #if DEBUG
+        videoDiagnosticState.progressReceivedAt = diagnosticUptime()
+      #endif
       acquisitionBytes = progress.inputBytes
       if let previous = nativeEpoch, progress.epoch < previous { return true }
       if nativeEpoch != progress.epoch {
@@ -3792,7 +3943,13 @@ public actor PlaybackSession {
       pipSubmittedEnd = end
     }
     guard token == generation, outputEpoch == epoch else { return .progress }
+    #if DEBUG
+      let diagnosticOperation = beginDiagnosticOutputOperation()
+    #endif
     let presentation = await output.observePresentation(output: .normal)
+    #if DEBUG
+      endDiagnosticOutputOperation(diagnosticOperation)
+    #endif
     guard token == generation, outputEpoch == epoch else { return .progress }
     let currentPosition = presentation.clock
     positionClock = PlaybackTime(currentPosition, epoch: epoch)
@@ -3812,9 +3969,13 @@ public actor PlaybackSession {
         displayedPTS = nil
       }
     } else {
-      displayedPTS = presentation.surfaceID.flatMap { history.displayedVideo(on: $0) }.map {
-        PlaybackTime($0.pts, epoch: epoch)
-      }
+      let displayed = presentation.surfaceID.flatMap { history.displayedVideo(on: $0) }
+      displayedPTS = displayed.map { PlaybackTime($0.pts, epoch: epoch) }
+      #if DEBUG
+        videoDiagnosticState.displayedScope = videoDiagnosticScope
+        videoDiagnosticState.displayedPTS = displayed.flatMap { diagnosticSeconds($0.pts) }
+        videoDiagnosticState.displayedSerial = displayed?.sampleID?.serial
+      #endif
     }
     if displayedPTS != notifiedPresentation {
       notifiedPresentation = displayedPTS
@@ -3988,6 +4149,12 @@ public actor PlaybackSession {
         return .progress
       }
       if videoIsLate(media, at: position) {
+        #if DEBUG
+          videoDiagnosticState.discardedEnd = diagnosticSeconds(
+            CMTimeAdd(
+              CMSampleBufferGetPresentationTimeStamp(media.sample),
+              CMSampleBufferGetDuration(media.sample)))
+        #endif
         droppedVideoFrames += 1
         _ = pending.remove(media)
         replay.removeAll { $0 === media }
@@ -4062,6 +4229,9 @@ public actor PlaybackSession {
     if media.kind == .video && !normalVideo {
       result = .accepted
     } else {
+      #if DEBUG
+        let diagnosticOperation = beginDiagnosticOutputOperation()
+      #endif
       result =
         await
         (media.kind == .video
@@ -4070,6 +4240,9 @@ public actor PlaybackSession {
         : output.enqueueAudio(
           media.sample, epoch: epoch, revision: media.audioRevision,
           maxCopyBytes: media.audioCopyBytes))
+      #if DEBUG
+        endDiagnosticOutputOperation(diagnosticOperation)
+      #endif
     }
     guard token == generation else { return .stopped }
     guard outputEpoch == epoch else { return .progress }
@@ -4295,6 +4468,9 @@ public actor PlaybackSession {
         context: .init(generation: generation, platformError: platform)))
   }
   private func fail(_ failure: PlaybackFailure, diagnostic: PlaybackDiagnostic? = nil) {
+    #if DEBUG
+      finishVideoDiagnostics(.failed)
+    #endif
     if source?.isLive == false, holdingFrozen {
       holdingFrozen = false
       captionPresentation.update(captionScope)
@@ -4369,6 +4545,9 @@ public actor PlaybackSession {
     run?.worker.events.admission.setRefilling(value == .buffering)
     refreshIntent()
     reconcileMonitor()
+    #if DEBUG
+      reconcileVideoDiagnostics()
+    #endif
     continuation.yield(.state(value))
   }
 }

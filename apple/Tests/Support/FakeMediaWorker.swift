@@ -6,6 +6,10 @@ import KirinoAppleBridge
 @testable import KirinoPlayer
 
 final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
+  #if DEBUG
+    let diagnosticMailbox = DiagnosticMailbox<WorkerDiagnosticSnapshot?>(nil)
+    var diagnosticSnapshot: WorkerDiagnosticSnapshot? { diagnosticMailbox.load() }
+  #endif
   let events = WorkerEvents()
   let information: InformationMailbox? = InformationMailbox()
   private let kinds: [PlaybackTrack.Kind]

@@ -185,6 +185,7 @@ void KirinoDVR::seal_history(KirinoDVRReason why, uint64_t end) {
 KirinoStatus KirinoDVR::clear(bool preserve_reception, KirinoDVRFailureDetail *detail) {
   if (!store)
     return KIRINO_UNSUPPORTED;
+  suspend_entry();
   return kirino::dvr::boundary(
       [&] {
         uint64_t next = 0;
@@ -213,6 +214,7 @@ KirinoStatus KirinoDVR::clear(bool preserve_reception, KirinoDVRFailureDetail *d
           reception_id = connection_revision = 0;
           finished = false;
         }
+        reopen_entry();
         changed.notify_all();
         return KIRINO_OK;
       },

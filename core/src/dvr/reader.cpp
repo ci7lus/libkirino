@@ -11,18 +11,21 @@ bool same_source(KirinoDVR *d, const KirinoDVRPosition &p) {
 }
 } // namespace
 
-KirinoDVRReader::KirinoDVRReader(KirinoDVR *d, KirinoDVRPosition p, KirinoDVRClockBinding c)
+KirinoDVRReader::KirinoDVRReader(KirinoDVR *d, KirinoDVRPosition p, KirinoDVRClockBinding c,
+                                 bool prepared)
     : owner(d), requested(p), clock(c), cursor(c.bootstrap_begin),
       parent_lease(d->budget->reserve(sizeof(KirinoDVRReader))),
       reader_lease(d->readers->reserve(sizeof(KirinoDVRReader))) {
   kirino_dvr_retain(d);
-  ++d->reader_count;
+  state = prepared ? State::prepared : State::active;
+  if (!prepared)
+    ++d->reader_count;
 }
 
 KirinoDVRReader::~KirinoDVRReader() {
   if (remote)
     return;
-  {
+  if (state == State::active) {
     std::lock_guard lock(owner->mutex);
     --owner->reader_count;
   }
@@ -33,6 +36,8 @@ KirinoSourceInfo KirinoDVRReader::info() const {
   if (remote)
     return remote->info();
   std::lock_guard lock(owner->mutex);
+  if (state != State::active)
+    return {};
   bool finite = owner->finished || owner->window.state == KIRINO_DVR_SEALED;
   auto boundary =
       owner->index->boundary_end(requested.service, requested.timeline_epoch, UINT64_MAX);
@@ -49,6 +54,8 @@ KirinoReadResult KirinoDVRReader::read(uint8_t *bytes, size_t maximum) {
     return {KIRINO_INVALID_DATA, 0, cursor};
   std::unique_lock lock(owner->mutex);
   for (;;) {
+    if (state != State::active)
+      return {state == State::prepared ? KIRINO_AGAIN : KIRINO_CANCELLED, 0, cursor};
     if (clock.dvr_id != owner->id) {
       reason = KIRINO_DVR_STALE_IDENTITY;
       return {KIRINO_SOURCE_CHANGED, 0, cursor};
@@ -100,6 +107,8 @@ KirinoSeekResult KirinoDVRReader::seek(int64_t offset, KirinoSeekWhence whence) 
   if (remote)
     return remote->seek(offset, whence);
   std::lock_guard lock(owner->mutex);
+  if (state != State::active)
+    return {KIRINO_UNSUPPORTED, -1};
   if (clock.dvr_id != owner->id)
     return {KIRINO_SOURCE_CHANGED, -1};
   if (cancelled)

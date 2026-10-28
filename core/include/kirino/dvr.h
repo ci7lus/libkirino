@@ -170,6 +170,35 @@ typedef struct {
   KirinoDVRPosition requested, access_point;
   KirinoDVRClockBinding clock;
 } KirinoDVRReaderResult;
+typedef struct KirinoDVRPreparedEntry KirinoDVRPreparedEntry;
+
+typedef struct {
+  KirinoDVRReader *reader; /* Borrowed until commit. Not readable before commit. */
+  KirinoDVRSnapshot *snapshot;
+  KirinoDVRPosition requested, access_point;
+  KirinoDVRClockBinding clock;
+  KirinoDVRWindowResult prepared_window;
+  uint64_t history_generation;
+} KirinoDVRPreparedEntryView;
+
+typedef struct {
+  KirinoDVRReader *reader;     /* Owned when non-NULL. */
+  KirinoDVRSnapshot *snapshot; /* Owned when non-NULL. */
+  KirinoDVRPosition requested, access_point;
+  KirinoDVRClockBinding clock;
+  KirinoDVRWindowResult window;
+  uint64_t history_generation;
+} KirinoDVREntryResult;
+
+KirinoStatus kirino_dvr_entry_prepare(KirinoDVR *, const KirinoDVRPosition *,
+                                      KirinoDVRPreparedEntry **, KirinoDVRFailureDetail *);
+const KirinoDVRPreparedEntryView *kirino_dvr_entry_view(const KirinoDVRPreparedEntry *);
+KirinoStatus kirino_dvr_entry_commit(KirinoDVRPreparedEntry *, KirinoDVREntryResult *,
+                                     KirinoDVRFailureDetail *);
+void kirino_dvr_entry_abort(KirinoDVRPreparedEntry *);
+void kirino_dvr_entry_release(KirinoDVRPreparedEntry *);
+uint64_t kirino_dvr_entry_suspend(KirinoDVR *);
+KirinoStatus kirino_dvr_entry_restore_admission(KirinoDVR *, uint64_t expected_revision);
 
 typedef struct {
   uint64_t reception_id, connection_revision;

@@ -22,6 +22,9 @@ struct KirinoDVR : kirino::transport::PacketSink {
   KirinoDVRLimits limits;
   uint64_t id = 0, received_end = 0;
   size_t reader_count = 0;
+  uint64_t control_revision = 1;
+  bool entry_admission = true;
+  KirinoDVRPreparedEntry *prepared_entry = nullptr;
   std::map<uint64_t, std::shared_ptr<kirino::dvr::WriteControl>> jobs;
   KirinoDVRWindowResult window{};
   KirinoSourceIdentity *identity = nullptr;
@@ -48,6 +51,18 @@ struct KirinoDVR : kirino::transport::PacketSink {
   uint64_t read_begin() const;
   uint64_t read_end() const;
   KirinoStatus clear(bool preserve_reception, KirinoDVRFailureDetail *detail);
+  std::unique_ptr<KirinoDVRSnapshot> snapshot(KirinoDVRWindowResult);
+
+  void suspend_entry() {
+    entry_admission = false;
+    ++control_revision;
+  }
+
+  void reopen_entry() {
+    ++control_revision;
+    entry_admission = true;
+  }
+
   void seal_future();
   void seal_history(KirinoDVRReason, uint64_t end);
   void fail_history(KirinoDVRFailureDetail, uint64_t end);

@@ -33,7 +33,7 @@ int main() {
     CHECK_EQ(raw->index->points().size(), 6000u);
     auto position = raw->index->points().back().position;
     KirinoDVRWindowResult window{};
-    CHECK_EQ(kirino_dvr_enter(raw, &position, &window, nullptr), KIRINO_OK);
+    CHECK_EQ(dvr_test::enter_window(raw, &position, &window, nullptr), KIRINO_OK);
     CHECK_EQ(window.state, KIRINO_DVR_ACTIVE);
     const auto playable = window.playable_end;
     Bytes payload;

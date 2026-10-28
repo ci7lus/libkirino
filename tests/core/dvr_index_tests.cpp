@@ -447,7 +447,7 @@ void test_future_limit_and_catch_up_completion_are_serialized() {
     feed(d, s, used);
     auto position = d->index->points().back().position;
     KirinoDVRWindowResult window{};
-    CHECK_EQ(kirino_dvr_enter(d, &position, &window, nullptr), KIRINO_OK);
+    CHECK_EQ(dvr_test::enter_window(d, &position, &window, nullptr), KIRINO_OK);
     CHECK_EQ(window.state, KIRINO_DVR_ACTIVE);
     KirinoDVRPlaybackSelection selection{position, true, false, 0x101, 0};
     KirinoDVREdgeResult edge{};
@@ -572,7 +572,7 @@ void test_active_window_observations_report_latest_completed_pes() {
   feed(d, s, used);
   auto pos = d->index->points().back().position;
   KirinoDVRWindowResult window{};
-  CHECK_EQ(kirino_dvr_enter(d, &pos, &window, nullptr), KIRINO_OK);
+  CHECK_EQ(dvr_test::enter_window(d, &pos, &window, nullptr), KIRINO_OK);
   auto before = window.playable_end;
   s.pes(99000, mpeg2());
   feed(d, s, used);

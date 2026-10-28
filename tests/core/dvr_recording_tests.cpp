@@ -64,7 +64,7 @@ void test_future_limit_seals_history_but_keeps_recording() {
   CHECK_EQ(kirino_dvr_record_create(a.handle, &start, dir.file().c_str(), nullptr, &job, nullptr),
            KIRINO_OK);
   KirinoDVRWindowResult window{};
-  CHECK_EQ(kirino_dvr_enter(a.handle, &pos, &window, nullptr), KIRINO_OK);
+  CHECK_EQ(dvr_test::enter_window(a.handle, &pos, &window, nullptr), KIRINO_OK);
   auto cutoff = a.input.bytes.size();
   for (unsigned n = 0; n < 12; ++n)
     a.input.add(0x1fff, {});
@@ -203,7 +203,7 @@ void test_index_limit_stops_only_history_not_recording() {
            KIRINO_OK);
   auto pos = a.handle->index->points().back().position;
   KirinoDVRWindowResult window{};
-  CHECK_EQ(kirino_dvr_enter(a.handle, &pos, &window, nullptr), KIRINO_OK);
+  CHECK_EQ(dvr_test::enter_window(a.handle, &pos, &window, nullptr), KIRINO_OK);
   auto cutoff = a.input.bytes.size();
   for (unsigned n = 0; n < 10; ++n) {
     a.input.headers();

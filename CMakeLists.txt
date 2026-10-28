@@ -41,7 +41,7 @@ else()
   find_package(ZLIB REQUIRED)
   target_link_libraries(kirino_system_zlib INTERFACE ZLIB::ZLIB)
 endif()
-set(KIRINO_ANALYSIS_SOURCES core/src/api/recording_api.cpp core/src/timing/recording_origin.cpp core/src/dvr/remote_cache.cpp core/src/timing/dvr_clock.cpp core/src/dvr/recording_job.cpp core/src/dvr/ts_writer.cpp core/src/dvr/export_job.cpp core/src/dvr/reader.cpp core/src/dvr/access_unit.cpp core/src/dvr/transport_index.cpp core/src/transport/ts_framer.cpp core/src/dvr/budget.cpp core/src/dvr/packet_store.cpp core/src/dvr/archive.cpp core/src/api/dvr_api.cpp core/src/broadcast/event_api.cpp core/src/broadcast/event_journal.cpp core/src/broadcast/event_authority.cpp core/src/broadcast/resource_access.cpp core/src/broadcast/module_resources.cpp core/src/broadcast/carousel.cpp core/src/broadcast/dsmcc_parser.cpp core/src/broadcast/raw_journal.cpp core/src/broadcast/catalog.cpp core/src/broadcast/collector.cpp core/src/broadcast/bit_parser.cpp core/src/broadcast/budget.cpp core/src/api/broadcast_api.cpp core/src/analysis/analysis_runner.cpp core/src/timing/media_clock.cpp core/src/timing/ts_clock_observer.cpp core/src/timing/program_projection.cpp core/src/timing/clock_map.cpp core/src/timing/timestamp_domain.cpp core/src/api/analysis_api.cpp
+set(KIRINO_ANALYSIS_SOURCES core/src/api/recording_api.cpp core/src/timing/recording_origin.cpp core/src/dvr/remote_cache.cpp core/src/timing/dvr_clock.cpp core/src/dvr/recording_job.cpp core/src/dvr/ts_writer.cpp core/src/dvr/export_job.cpp core/src/dvr/entry.cpp core/src/dvr/snapshot.cpp core/src/dvr/reader.cpp core/src/dvr/access_unit.cpp core/src/dvr/transport_index.cpp core/src/transport/ts_framer.cpp core/src/dvr/budget.cpp core/src/dvr/packet_store.cpp core/src/dvr/archive.cpp core/src/api/dvr_api.cpp core/src/broadcast/event_api.cpp core/src/broadcast/event_journal.cpp core/src/broadcast/event_authority.cpp core/src/broadcast/resource_access.cpp core/src/broadcast/module_resources.cpp core/src/broadcast/carousel.cpp core/src/broadcast/dsmcc_parser.cpp core/src/broadcast/raw_journal.cpp core/src/broadcast/catalog.cpp core/src/broadcast/collector.cpp core/src/broadcast/bit_parser.cpp core/src/broadcast/budget.cpp core/src/api/broadcast_api.cpp core/src/analysis/analysis_runner.cpp core/src/timing/media_clock.cpp core/src/timing/ts_clock_observer.cpp core/src/timing/program_projection.cpp core/src/timing/clock_map.cpp core/src/timing/timestamp_domain.cpp core/src/api/analysis_api.cpp
   core/src/catalog/identities.cpp core/src/catalog/catalog_views.cpp
   core/src/input/input_probe.cpp core/src/input/input_reader.cpp core/src/input/input_identity.cpp
   core/src/si/section_assembler.cpp core/src/si/ts_observer.cpp core/src/si/si_input.cpp core/src/si/si_catalog.cpp
@@ -197,6 +197,11 @@ if(BUILD_TESTING)
   target_link_libraries(kirino_analysis_test PRIVATE Iconv::Iconv kirino_system_zlib)
   target_compile_options(kirino_analysis_test PRIVATE -Wall -Wextra -Werror)
   target_compile_definitions(kirino_analysis_test PRIVATE KIRINO_SI_TEST_WORK=1)
+  add_executable(dvr_entry_tests tests/core/dvr_entry_tests.cpp)
+  target_include_directories(dvr_entry_tests PRIVATE tests/support core/src)
+  target_link_libraries(dvr_entry_tests PRIVATE kirino_analysis_test)
+  add_test(NAME dvr_entry COMMAND dvr_entry_tests)
+  set_tests_properties(dvr_entry PROPERTIES TIMEOUT 15)
   add_executable(dvr_failure_tests tests/core/dvr_failure_tests.cpp)
   target_include_directories(dvr_failure_tests PRIVATE tests/support core/src)
   target_link_libraries(dvr_failure_tests PRIVATE kirino_analysis_test)

@@ -173,6 +173,7 @@ KirinoStatus kirino_dvr_finish(KirinoDVR *d, KirinoDVRReason reason,
                reason != KIRINO_DVR_FUTURE_LIMIT))
       return KIRINO_INVALID_DATA;
     std::lock_guard lock(d->mutex);
+    d->suspend_entry();
     return kirino::dvr::boundary(
         [&] {
           if (!d->finished) {
@@ -198,6 +199,7 @@ void kirino_dvr_cancel(KirinoDVR *d) {
   if (!d)
     return;
   std::lock_guard lock(d->mutex);
+  d->suspend_entry();
   if (!d->finished) {
     d->finished = true;
     d->reason = KIRINO_DVR_CANCELLED;
@@ -317,6 +319,7 @@ KirinoStatus kirino_dvr_complete_catch_up(KirinoDVR *d, const KirinoDVRPlaybackS
       d->index->protect_window(false);
       d->window = {};
       d->reason = KIRINO_DVR_AVAILABLE;
+      d->reopen_entry();
       out->completed = true;
     }
     return KIRINO_OK;
@@ -372,12 +375,13 @@ KirinoStatus kirino_dvr_resume_rolling(KirinoDVR *d, KirinoDVRFailureDetail *det
     if (!d)
       return KIRINO_INVALID_DATA;
     std::lock_guard lock(d->mutex);
-    if (d->window.state == KIRINO_DVR_SEALED)
+    if (d->finished || d->window.state == KIRINO_DVR_SEALED)
       return KIRINO_END;
     if (d->index)
       d->index->protect_window(false);
     d->window = {};
     d->reason = d->store ? KIRINO_DVR_AVAILABLE : KIRINO_DVR_DISABLED;
+    d->reopen_entry();
     return KIRINO_OK;
   });
 }
@@ -393,36 +397,7 @@ KirinoStatus kirino_dvr_snapshot(KirinoDVR *d, KirinoDVRSnapshot **out,
     std::lock_guard lock(d->mutex);
     return kirino::dvr::boundary(
         [&] {
-          auto count = d->index ? d->index->range_count(d->read_begin(), d->read_end()) : 0;
-          if (count > (SIZE_MAX - sizeof(KirinoDVRSnapshot)) / sizeof(KirinoDVRRange))
-            return KIRINO_LIMIT;
-          auto bytes = sizeof(KirinoDVRSnapshot) + count * sizeof(KirinoDVRRange);
-          auto parent = d->budget->reserve(bytes);
-          auto quota = d->snapshots->reserve(bytes);
-          auto ranges = count ? std::make_unique<KirinoDVRRange[]>(count) : nullptr;
-          if (d->index)
-            d->index->copy_ranges(d->read_begin(), d->read_end(), {ranges.get(), count});
-          auto snapshot = std::make_unique<KirinoDVRSnapshot>();
-          snapshot->parent_lease = std::move(parent);
-          snapshot->snapshot_lease = std::move(quota);
-          snapshot->ranges = std::move(ranges);
-          if (d->window.state == KIRINO_DVR_ACTIVE)
-            d->window.playable_end = d->index->playable_end(d->read_begin(), d->read_end());
-          snapshot->view = {d->id,
-                            kirino_source_identity_id(d->identity),
-                            d->index ? d->index->revision() : 0,
-                            d->read_begin(),
-                            d->read_end(),
-                            snapshot->ranges.get(),
-                            count,
-                            d->reason,
-                            d->finished,
-                            d->budget->storage() + (d->index ? d->index->resident_bytes() : 0),
-                            d->budget->used(),
-                            d->budget->peak(),
-                            d->window,
-                            bool(d->store)};
-          *out = snapshot.release();
+          *out = d->snapshot(d->window).release();
           return KIRINO_OK;
         },
         detail);

@@ -2,6 +2,7 @@
 #pragma once
 #include "check.hpp"
 #include "clock_fixture.hpp"
+#include "kirino/dvr.h"
 #include <array>
 #include <cstdint>
 #include <vector>
@@ -154,5 +155,29 @@ inline Bytes pce_adts() {
               0xfc};
   frame.insert(frame.end(), payload.begin(), payload.end());
   return frame;
+}
+} // namespace dvr_test
+
+namespace dvr_test {
+inline KirinoStatus enter_window(KirinoDVR *d, const KirinoDVRPosition *position,
+                                 KirinoDVRWindowResult *out, KirinoDVRFailureDetail *detail) {
+  KirinoDVRFailureDetail local{};
+  if (!detail)
+    detail = &local;
+  KirinoDVRPreparedEntry *entry = nullptr;
+  auto status = kirino_dvr_entry_prepare(d, position, &entry, detail);
+  if (status != KIRINO_OK) {
+    *out = {};
+    out->reason = detail->has_reason ? detail->reason : KIRINO_DVR_POSITION_UNAVAILABLE;
+    return detail->has_reason ? KIRINO_OK : status;
+  }
+  KirinoDVREntryResult result{};
+  status = kirino_dvr_entry_commit(entry, &result, detail);
+  kirino_dvr_entry_release(entry);
+  if (status == KIRINO_OK)
+    *out = result.window;
+  kirino_dvr_reader_release(result.reader);
+  kirino_dvr_snapshot_release(result.snapshot);
+  return status;
 }
 } // namespace dvr_test

@@ -76,7 +76,7 @@ void test_clear_keeps_recording_cutoff_and_raw_reception() {
   auto observation = a.handle->normalization_observation;
   auto pos = a.handle->index->points().back().position;
   KirinoDVRWindowResult window{};
-  CHECK_EQ(kirino_dvr_enter(a.handle, &pos, &window, nullptr), KIRINO_OK);
+  CHECK_EQ(dvr_test::enter_window(a.handle, &pos, &window, nullptr), KIRINO_OK);
   CHECK_EQ(window.state, KIRINO_DVR_SEALED);
   CHECK_EQ(kirino_dvr_clear(a.handle, true, nullptr), KIRINO_OK);
   CHECK_EQ(a.handle->normalization_observation.acquisition_epoch, observation.acquisition_epoch);
@@ -150,7 +150,7 @@ void test_exact_presented_pes_resolves_when_its_rap_bootstrap_is_within_limit() 
   CHECK_EQ(position.reason, KIRINO_DVR_AVAILABLE);
   CHECK_EQ(position.position.pes_offset, target);
   KirinoDVRWindowResult window{};
-  CHECK_EQ(kirino_dvr_enter(d, &position.position, &window, nullptr), KIRINO_OK);
+  CHECK_EQ(dvr_test::enter_window(d, &position.position, &window, nullptr), KIRINO_OK);
   CHECK_EQ(window.reason, KIRINO_DVR_AVAILABLE);
   CHECK_EQ(window.anchor.pes_offset, target);
   CHECK_EQ(window.limit_offset, (target + 188) + limits.max_future_bytes);
@@ -177,7 +177,7 @@ void test_missing_bootstrap_resolves_receipt_but_rejects_playback() {
   CHECK_EQ(kirino_dvr_resolve_source_position(d, &proof, &position, nullptr), KIRINO_OK);
   CHECK_EQ(position.reason, KIRINO_DVR_AVAILABLE);
   KirinoDVRWindowResult window{};
-  CHECK_EQ(kirino_dvr_enter(d, &position.position, &window, nullptr), KIRINO_OK);
+  CHECK_EQ(dvr_test::enter_window(d, &position.position, &window, nullptr), KIRINO_OK);
   CHECK_EQ(window.reason, KIRINO_DVR_INSUFFICIENT_BOOTSTRAP);
   KirinoDVRReaderResult reader{};
   CHECK_EQ(kirino_dvr_reader_create(d, &position.position, &reader, nullptr), KIRINO_OK);

@@ -27,7 +27,7 @@ class SamplePlaybackDiagnosticsTests(unittest.TestCase):
                 '-o', executable,
             ], capture_output=True, text=True)
             self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
-            result = subprocess.run([executable, directory], capture_output=True, text=True, timeout=40)
+            result = subprocess.run([executable, directory, ROOT / '.local/fixtures/avc-stereo.ts'], capture_output=True, text=True, timeout=40)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('PASS bounded rotating diagnostic writer', result.stdout)
 

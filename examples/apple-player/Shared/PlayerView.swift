@@ -8,6 +8,17 @@ import UniformTypeIdentifiers
   @ObservationIgnored var performanceUIUpdates = 0
   @ObservationIgnored var performanceInformationUpdates = 0
   @ObservationIgnored var performancePositionUpdates = 0
+  #if DEBUG && os(macOS)
+    @ObservationIgnored var diagnosticLog = PlaybackDiagnosticLog.shared
+    @ObservationIgnored let diagnosticSessionID = UUID()
+    @ObservationIgnored let diagnosticWindowID = UUID()
+    func recordWindowContext(_ context: PlaybackLogRecord.WindowContext) {
+      diagnosticLog.offer(
+        .init(
+          kind: .context, sessionID: diagnosticSessionID,
+          windowID: diagnosticWindowID, context: context))
+    }
+  #endif
   var session: PlaybackSession?
   let input = SampleFileSelection()
   var isOpeningInput = false
@@ -163,6 +174,26 @@ import UniformTypeIdentifiers
     let session = await PlaybackSession()
     guard self.session == nil else { return }
     self.session = session
+    #if DEBUG && os(macOS)
+      let diagnosticStream = await session.videoDiagnostics()
+      let sink = diagnosticLog
+      let sessionID = diagnosticSessionID
+      let windowID = diagnosticWindowID
+      sink.offer(
+        .init(
+          kind: .startup, sessionID: sessionID, windowID: windowID,
+          build: PlaybackBuildIdentity.load()))
+      let diagnosticConsumer = Task {
+        for await report in diagnosticStream {
+          sink.offer(
+            .init(kind: .video, sessionID: sessionID, windowID: windowID, video: .init(report)))
+        }
+      }
+      defer {
+        diagnosticConsumer.cancel()
+        sink.offer(.init(kind: .close, sessionID: sessionID, windowID: windowID))
+      }
+    #endif
     try? await session.setCaptionResolution(displayCaptionResolution ? .display : .video)
     await session.setBroadcastRequest(.init(information: [.catalog, .resources, .events]))
     #if os(iOS)
@@ -253,6 +284,16 @@ import UniformTypeIdentifiers
       await prepare()
     }
     for await event in await session.events() {
+      #if DEBUG && os(macOS)
+        switch event {
+        case .state(let value):
+          sink.offer(.init(kind: .state, sessionID: sessionID, windowID: windowID, state: value))
+        case .diagnostic(let value):
+          sink.offer(
+            .init(kind: .error, sessionID: sessionID, windowID: windowID, error: .init(value)))
+        default: break
+        }
+      #endif
       if case .state(let value) = event { playbackState = value }
       if case .catalog(let value) = event { catalog = value }
       if CommandLine.arguments.contains("--sample-fixture") {
@@ -524,6 +565,14 @@ struct PlayerView: View {
       }.padding()
     }.task { await model.start() }
       .onChange(of: scenePhase, initial: true) { _, phase in
+        #if DEBUG && os(macOS)
+          switch phase {
+          case .active: model.recordWindowContext(.active)
+          case .inactive: model.recordWindowContext(.inactive)
+          case .background: model.recordWindowContext(.background)
+          @unknown default: break
+          }
+        #endif
         #if os(iOS)
           Task { await model.scenePhaseChanged(phase) }
         #endif

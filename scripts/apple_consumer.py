@@ -150,6 +150,23 @@ def build(args):
         shutil.rmtree(consumer)
     shutil.copytree(ROOT / 'examples/apple-player', consumer,
                     ignore=shutil.ignore_patterns('*.xcodeproj'))
+    identity_file = consumer / 'Shared/BuildIdentity.json'
+    identity_file.unlink(missing_ok=True)
+    if args.configuration == 'Debug':
+        from playback_build_identity import generate
+        native_files = (list((package / 'Frameworks').rglob('*.dylib')) +
+                        [file for file in (package / 'Frameworks').rglob('*')
+                         if file.is_file() and file.parent.suffix == '.framework' and file.name == file.parent.stem]
+                        if package else [root / 'core/libkirino_core.dylib',
+                            root / 'core/libkirino_analysis.dylib', root / 'deinterlace/libKirinoDeinterlace.dylib'])
+        if package and not native_files:
+            native_files = [file for file in package.rglob('*') if file.is_file()
+                            and (file.suffix == '.dylib' or file.parent.suffix == '.framework'
+                                 and file.name == file.parent.stem)]
+        identity_file.write_text(json.dumps(generate(ROOT, ROOT / 'examples/apple-player',
+            package or ROOT / 'apple', native_files,
+            package / 'Provenance.json' if package else prefix / 'manifest.json', args.configuration),
+            sort_keys=True) + '\n')
     spec = (consumer / 'project.yml').read_text().replace(
         '../../apple', json.dumps(os.path.relpath(package or ROOT / 'apple', consumer)))
     if args.playback_seconds:

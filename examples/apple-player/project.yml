@@ -13,6 +13,11 @@ settings:
     PRODUCT_BUNDLE_IDENTIFIER: io.github.ci7lus.libkirino.test
     CODE_SIGNING_ALLOWED: NO
     LD_RUNPATH_SEARCH_PATHS: '$(inherited) @executable_path/../Frameworks @executable_path/Frameworks'
+  configs:
+    Debug:
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) DEBUG'
+    Release:
+      EXCLUDED_SOURCE_FILE_NAMES: '$(inherited) BuildIdentity.json'
 targets:
   KirinoMac:
     type: application

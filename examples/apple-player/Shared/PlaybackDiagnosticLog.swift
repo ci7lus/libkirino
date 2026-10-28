@@ -68,6 +68,7 @@
     let kind: Kind
     var sessionID: UUID? = nil
     var windowID: UUID? = nil
+    var build: PlaybackBuildIdentity? = nil
     var state: PlaybackState? = nil
     var context: WindowContext? = nil
     var error: PlaybackLogError? = nil
@@ -77,7 +78,7 @@
 
     // The queue accounts owned scalar storage before encoding on its writer.
     var ownedBytes: Int {
-      var count = 1024
+      var count = 4096
       if let video {
         guard video.samples.count <= 128 else { return Int.max }
         count += video.samples.count * (MemoryLayout<PlaybackVideoDiagnosticSample>.stride + 1024)

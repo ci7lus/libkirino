@@ -32,6 +32,44 @@
         samples: Array(repeating: sample, count: samples), episode: nil)
       return .init(kind: .video, sessionID: UUID(), windowID: UUID(), video: .init(report))
     }
+    @MainActor static func normalLaunch(_ directory: URL) async throws {
+      let model = PlayerModel()
+      let logger = PlaybackDiagnosticLog(directory: directory)
+      model.diagnosticLog = logger
+      let starting = Task { await model.start() }
+      let deadline = ContinuousClock.now + .seconds(3)
+      while !FileManager.default.fileExists(
+        atPath: directory.appending(path: "playback-0.jsonl").path),
+        ContinuousClock.now < deadline
+      { try await Task.sleep(for: .milliseconds(10)) }
+      let before = try lines(directory)
+      precondition(
+        before.contains { ($0["record"] as? [String: Any])?["kind"] as? String == "startup" })
+      let state = await model.session?.state
+      precondition(state == .idle)
+      model.input.text = CommandLine.arguments[2]
+      await model.prepare()
+      precondition(model.status.isEmpty, model.status)
+      await model.stopPlayback()
+      starting.cancel()
+      await starting.value
+      await logger.finish()
+      let after = try lines(directory)
+      precondition(
+        after.contains { ($0["record"] as? [String: Any])?["kind"] as? String == "state" })
+      precondition(
+        after.contains {
+          let video = ($0["record"] as? [String: Any])?["video"] as? [String: Any]
+          return (video?["trigger"] as? [String: Any])?["stopped"] != nil
+        })
+      let missing = PlaybackBuildIdentity.load(
+        bundle: Bundle(path: "/missing.bundle") ?? Bundle.main)
+      precondition(missing.inputs == nil)
+      precondition(!missing.images.isEmpty)
+      let identityData = try JSONEncoder().encode(missing)
+      precondition(!identityData.isEmpty)
+    }
+
     static func main() async throws {
       let root = URL(fileURLWithPath: CommandLine.arguments[1])
       if CommandLine.arguments.contains("--hold-lock") {
@@ -43,6 +81,7 @@
         Darwin.close(fd)
         return
       }
+      try await normalLaunch(root.appending(path: "normal"))
       let manager = FileManager.default
       let slow = root.appending(path: "slow")
       let entered = DispatchSemaphore(value: 0)

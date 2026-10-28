@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: MPL-2.0
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+
+class PlaybackBuildIdentityTests(unittest.TestCase):
+    def load(self):
+        spec = importlib.util.spec_from_file_location('playback_build_identity', ROOT / 'scripts/playback_build_identity.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_identity_changes_with_actual_inputs(self):
+        module = self.load()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sample, library = root / 'sample', root / 'library'
+            sample.mkdir(); (library / 'Sources').mkdir(parents=True)
+            (sample / 'Player.swift').write_text('sample')
+            (library / 'Sources/Player.swift').write_text('library')
+            native, dependency = root / 'native.dylib', root / 'manifest.json'
+            native.write_bytes(b'native'); dependency.write_text('{"secret":"PRIVATE_SENTINEL"}')
+            subprocess.run(['git', 'init', '-q', root], check=True)
+            def identity(configuration='Debug'):
+                return module.generate(root, sample, library, [native], dependency, configuration)
+            first = identity()
+            (sample / 'Player.swift').write_text('sample changed')
+            second = identity()
+            self.assertNotEqual(first['sample']['inputsSHA256'], second['sample']['inputsSHA256'])
+            (library / 'Sources/Player.swift').write_text('editable package changed')
+            third = identity()
+            self.assertNotEqual(second['library']['inputsSHA256'], third['library']['inputsSHA256'])
+            native.write_bytes(b'changed native')
+            fourth = identity()
+            self.assertNotEqual(third['nativeSHA256'], fourth['nativeSHA256'])
+            self.assertNotIn(str(root), json.dumps(fourth))
+            self.assertNotIn('PRIVATE_SENTINEL', json.dumps(fourth))
+            self.assertIsNone(fourth['sample']['revision'])
+            with patch.object(module, 'hash_files', side_effect=AssertionError('Release hashed inputs')):
+                self.assertIsNone(identity('Release'))
+
+    def test_missing_identity_is_not_inferred(self):
+        module = self.load()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(module.source_identity(root, [root]), {'revision': None, 'dirty': None, 'inputsSHA256': module.hash_files(root, [])})
+
+    def test_debug_conditions_and_release_resource_exclusion(self):
+        project = (ROOT / 'examples/apple-player/project.yml').read_text()
+        self.assertIn('SWIFT_ACTIVE_COMPILATION_CONDITIONS:', project)
+        self.assertIn('EXCLUDED_SOURCE_FILE_NAMES:', project)
+        self.assertIn('BuildIdentity.json', project)
+
+if __name__ == '__main__':
+    unittest.main()

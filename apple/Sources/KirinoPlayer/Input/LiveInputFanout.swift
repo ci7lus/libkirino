@@ -4,6 +4,27 @@ import Foundation
 final class LiveInputFanout: @unchecked Sendable {
   private let lock = NSLock()
   private var queues: [UUID: InputBuffer] = [:]
+  #if DEBUG
+    private var diagnosticKinds: [UUID: LiveInputKind] = [:]
+    func setDiagnosticKind(_ id: UUID, kind: LiveInputKind) {
+      lock.withLock { diagnosticKinds[id] = kind }
+    }
+    func diagnosticQueueBytes() -> (playback: Int?, capture: Int?) {
+      lock.withLock {
+        var playback: Int?
+        var capture: Int?
+        for (id, kind) in diagnosticKinds {
+          guard let queue = queues[id] else { continue }
+          if kind == .livePlayback {
+            playback = queue.bufferedBytes
+          } else {
+            capture = queue.bufferedBytes
+          }
+        }
+        return (playback, capture)
+      }
+    }
+  #endif
   private var tail: UInt64 = 0
   private var ended = false
   private var failure: InputFailure?
@@ -16,7 +37,12 @@ final class LiveInputFanout: @unchecked Sendable {
     }
   }
   func remove(_ id: UUID, drain: Bool) {
-    let queue = lock.withLock { queues.removeValue(forKey: id) }
+    let queue = lock.withLock {
+      #if DEBUG
+        diagnosticKinds.removeValue(forKey: id)
+      #endif
+      return queues.removeValue(forKey: id)
+    }
     if drain { queue?.finish() } else { queue?.cancel() }
   }
   func publish(_ data: Data, offset: UInt64) {
@@ -39,6 +65,11 @@ final class LiveInputFanout: @unchecked Sendable {
 }
 
 final class LiveInputBudget: @unchecked Sendable {
+  #if DEBUG
+    func diagnosticReservations() -> (used: Int, peak: Int) {
+      lock.withLock { (used, peak) }
+    }
+  #endif
   private let lock = NSLock()
   let maximum: Int
   private var used = 0

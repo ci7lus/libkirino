@@ -5,6 +5,28 @@ import Foundation
 import KirinoAppleBridge
 
 @OutputActor final class AppleOutput: OutputClock {
+  #if DEBUG
+    nonisolated let diagnosticMailbox = DiagnosticMailbox<OutputDiagnosticSnapshot?>(nil)
+    private var diagnosticPublishedAt: UInt64 = 0
+    private func publishDiagnostic(force: Bool = false, outcome: EnqueueResult? = nil) {
+      let now = diagnosticUptime()
+      guard force || now - diagnosticPublishedAt >= 1_000_000_000 else { return }
+      var value = backend.diagnosticSnapshot()
+      value.epoch = requestedEpoch
+      value.videoRevision = videoSelectionRevision
+      value.flushing = physicalFlush != nil
+      if let outcome {
+        switch outcome {
+        case .accepted: value.enqueueOutcome = "accepted"
+        case .backpressure: value.enqueueOutcome = "backpressure"
+        case .stale: value.enqueueOutcome = "stale"
+        case .failed: value.enqueueOutcome = "failed"
+        }
+      }
+      diagnosticMailbox.publish(value)
+      diagnosticPublishedAt = now
+    }
+  #endif
   let backend: any OutputBackend
   let events: AsyncStream<OutputEvent>
   private let continuation: AsyncStream<OutputEvent>.Continuation
@@ -41,7 +63,11 @@ import KirinoAppleBridge
   private var frozen: FrozenVideo?
   var currentTime: CMTime { backend.currentTime }
   func observePresentation(output: CaptionOutputID) -> OutputPresentation {
-    backend.observePresentation(output: output)
+    let value = backend.observePresentation(output: output)
+    #if DEBUG
+      if output == .normal { publishDiagnostic() }
+    #endif
+    return value
   }
 
   func freezeDisplayed(
@@ -84,9 +110,15 @@ import KirinoAppleBridge
     }
     let flushID = UUID()
     physicalFlush = (flushID, task)
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     let replaced = await task.value
     guard replaced, request == revision else { return .unavailable(.rendererFailed) }
     if physicalFlush?.id == flushID { physicalFlush = nil }
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     frozen = video
     return video.presentation
   }
@@ -146,9 +178,15 @@ import KirinoAppleBridge
     }
     let flushID = UUID()
     physicalFlush = (flushID, task)
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     let success = await task.value
     guard request == revision else { return false }
     if physicalFlush?.id == flushID { physicalFlush = nil }
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     guard success else {
       failed = true
       continuation.yield(.failed(code: -1))
@@ -221,11 +259,17 @@ import KirinoAppleBridge
     }
     let flushID = UUID()
     physicalFlush = (flushID, task)
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     let success = await task.value
     guard normalActivity == activity, normalActivitySerial == serial, revision == request else {
       return false
     }
     if physicalFlush?.id == flushID { physicalFlush = nil }
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     normalActivityReady =
       success && activity.activity == .active && backend.normalVideoState == .available
     if !success {
@@ -279,7 +323,11 @@ import KirinoAppleBridge
       }
       guard !pipBlocked else { return .backpressure }
     }
-    return backend.enqueueVideo(sample, output: output)
+    let result = backend.enqueueVideo(sample, output: output)
+    #if DEBUG
+      if output == .normal { publishDiagnostic(outcome: result) }
+    #endif
+    return result
   }
   private var pipAttachment: Task<Bool, Never>?
   private var pipAttachmentID: UUID?
@@ -345,11 +393,17 @@ import KirinoAppleBridge
     pipAttachment = task
     let flushID = UUID()
     physicalFlush = (flushID, task)
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     let result = await task.value
     guard pipAttachmentID == id else { return false }
     pipAttachment = nil
     pipAttachmentID = nil
     if physicalFlush?.id == flushID { physicalFlush = nil }
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     pipBlocked = !result || backend.pictureInPictureVideoState == .requiresFlush
     return result
   }
@@ -436,9 +490,15 @@ import KirinoAppleBridge
     pipRecovery = (scope, task)
     let flushID = UUID()
     physicalFlush = (flushID, task)
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     let result = await task.value
     if pipRecovery?.scope == scope { pipRecovery = nil }
     if physicalFlush?.id == flushID { physicalFlush = nil }
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     guard owns(scope), pipFlushSerial == serial else { return false }
     pipBlocked = !result
     return result
@@ -462,8 +522,14 @@ import KirinoAppleBridge
     }
     let flushID = UUID()
     physicalFlush = (flushID, task)
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     let success = await task.value
     if physicalFlush?.id == flushID { physicalFlush = nil }
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     guard serial == pipFlushSerial, request == revision, attachment == pipRendererID,
       selection == videoSelectionRevision, videoSerial == videoFlushSerial
     else { return false }
@@ -516,9 +582,15 @@ import KirinoAppleBridge
     }
     let flushID = UUID()
     physicalFlush = (flushID, task)
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     let result = await task.value
     guard serial == videoFlushSerial, global == revision else { return false }
     if physicalFlush?.id == flushID { physicalFlush = nil }
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     videoBlocked = false
     if activitySerial == normalActivitySerial {
       normalActivityReady =
@@ -541,6 +613,9 @@ import KirinoAppleBridge
     backend.setVolume(1, muted: muted)
   }
   private func receive(_ event: OutputEvent) {
+    #if DEBUG
+      publishDiagnostic(force: true)
+    #endif
     if event == .normalVideoRequiresFlush {
       guard backend.normalVideoState == .requiresFlush else { return }
       normalActivityReady = false

@@ -13,6 +13,22 @@ final class RemoteRecordingInput: @unchecked Sendable {
   private var tail: UInt64 = 0
   private var baseline: HTTPIdentityWitness?
   private var revision: UInt64 = 0
+  #if DEBUG
+    private var diagnosticReadMode: String?
+    func diagnosticSnapshot() -> InputDiagnosticSnapshot {
+      let captured = lock.withLock { (input, revision, closed, diagnosticReadMode) }
+      var value =
+        captured.0?.diagnosticSnapshot()
+        ?? .init(observedAt: diagnosticUptime(), sourceKind: "httpRecording")
+      value.connectionRevision = captured.1
+      value.readMode = captured.3
+      if captured.2 { value.phase = "cancelled" }
+      guard lock.withLock({ revision == captured.1 }) else {
+        return .init(observedAt: diagnosticUptime(), sourceKind: "httpRecording")
+      }
+      return value
+    }
+  #endif
   private let serviceID: UInt16?
   init(
     request: HTTPRequest, identity: SourceIdentity, configuration: DVRConfiguration,
@@ -80,6 +96,9 @@ final class RemoteRecordingInput: @unchecked Sendable {
   var witness: InputWitness { lock.withLock { input?.identityWitness ?? .unobserved } }
   func read(at cursor: UInt64, maximum: Int) -> InputRead {
     let (input, tail) = lock.withLock { (self.input, self.tail) }
+    #if DEBUG
+      lock.withLock { diagnosticReadMode = cursor < tail ? "cacheReplay" : "network" }
+    #endif
     guard let input else { return .failure(.cancelled) }
     if cursor < tail {
       return cache.copy(at: cursor, maximum: maximum) ?? .failure(.ioError)

@@ -70,6 +70,7 @@
     public internal(set) var enqueueOutcome: String?
     public internal(set) var flushing = false
     public internal(set) var rate: Double?
+    public internal(set) var clockSeconds: Double?
     public internal(set) var displayedSampleSerial: UInt64?
     public internal(set) var displayedPTS: Double?
     public internal(set) var displayUnavailable: String?
@@ -78,6 +79,7 @@
   public struct PlaybackVideoInputSnapshot: Sendable, Equatable, Codable {
     public internal(set) var observedAt: UInt64
     public internal(set) var sourceKind: String
+    public internal(set) var readMode: String?
     public internal(set) var phase: String?
     public internal(set) var connectionRevision: UInt64?
     public internal(set) var transportBytes: UInt64?

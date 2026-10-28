@@ -36,6 +36,9 @@ struct PictureInPictureSeedResetStamp: Equatable, Sendable {
   let attachment: UUID?
 }
 @OutputActor protocol OutputBackend: AnyObject {
+  #if DEBUG
+    func diagnosticSnapshot() -> OutputDiagnosticSnapshot
+  #endif
   var normalVideoState: VideoRendererState { get }
   var pictureInPictureVideoState: VideoRendererState? { get }
   var currentTime: CMTime { get }
@@ -66,6 +69,11 @@ struct OutputPresentation: @unchecked Sendable {
 }
 
 extension OutputBackend {
+  #if DEBUG
+    func diagnosticSnapshot() -> OutputDiagnosticSnapshot {
+      .init(observedAt: diagnosticUptime())
+    }
+  #endif
   var normalVideoState: VideoRendererState { .available }
   var pictureInPictureVideoState: VideoRendererState? { nil }
 }

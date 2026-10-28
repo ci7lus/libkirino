@@ -3,15 +3,43 @@ import Foundation
 import KirinoAppleBridge
 
 public actor DVRSession {
+  #if DEBUG
+    nonisolated let diagnosticMailbox = DiagnosticMailbox<InputDiagnosticSnapshot?>(nil)
+    private func publishDiagnosticState() {
+      var value = InputDiagnosticSnapshot(observedAt: diagnosticUptime(), sourceKind: "dvr")
+      value.dvrLifecycle = String(describing: lifecycle)
+      value.captureActive = captureActive
+      value.receptionRevision = reception?.connectionRevision
+      diagnosticMailbox.publish(value)
+    }
+  #endif
   let configuration: DVRConfiguration
   var native: NativeDVRScope?
   private var input: LiveInputSession?
   private var receiver: DVRReceiver?
   private var pendingCapture: Task<LiveInputLease, Error>?
   private var pendingCaptureID: UUID?
-  private var captureActive = false
-  private var reception: DVRReceptionScope?
-  private var lifecycle = DVRLifecycle.idle
+  private var captureActive = false {
+    didSet {
+      #if DEBUG
+        publishDiagnosticState()
+      #endif
+    }
+  }
+  private var reception: DVRReceptionScope? {
+    didSet {
+      #if DEBUG
+        publishDiagnosticState()
+      #endif
+    }
+  }
+  private var lifecycle = DVRLifecycle.idle {
+    didSet {
+      #if DEBUG
+        publishDiagnosticState()
+      #endif
+    }
+  }
   private var jobs: [UUID: TSWriteJob] = [:]
   public init(configuration: DVRConfiguration) throws {
     _ = try configuration.native

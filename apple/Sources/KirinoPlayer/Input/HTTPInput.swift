@@ -25,6 +25,9 @@ final class HTTPInput: InputDriver, @unchecked Sendable {
   var peakBufferBytes: Int { connection.peakBufferBytes }
   var waitingReaders: Int { connection.waitingReaders }
   var hasValidatedResponse: Bool { connection.hasValidatedResponse }
+  #if DEBUG
+    func diagnosticSnapshot() -> InputDiagnosticSnapshot { connection.diagnosticSnapshot() }
+  #endif
   func open() async throws -> InputCapabilities { try await connection.open() }
   func installRecordingBootstrap(_ value: HTTPRecordingBootstrap) {
     bootstrapLock.withLock { bootstrap = value }
@@ -289,6 +292,39 @@ private final class HTTPConnection: @unchecked Sendable {
     }
   }
   var bytesFetched: Int { lock.withLock { fetched } }
+  #if DEBUG
+    func diagnosticSnapshot() -> InputDiagnosticSnapshot {
+      let (value, capturedBuffer) = lock.withLock {
+        var value = InputDiagnosticSnapshot(
+          observedAt: diagnosticUptime(),
+          sourceKind: request.kind == .live ? "httpLive" : "httpRecording")
+        switch phase {
+        case .idle: value.phase = "idle"
+        case .opening: value.phase = "opening"
+        case .ready: value.phase = "ready"
+        case .failed: value.phase = "failed"
+        case .cancelled: value.phase = "cancelled"
+        }
+        value.connectionRevision = revision
+        value.acceptedBytes = UInt64(fetched)
+        value.transportBytes = UInt64(
+          completedTransportBytes
+            + min(max(0, transfer?.bytesReceived ?? 0), Int64.max - completedTransportBytes))
+        value.validatedResponse = validatedRevision == revision && value.phase == "ready"
+        return (value, buffer)
+      }
+      var result = value
+      let buffered = capturedBuffer.diagnosticSnapshot()
+      result.bufferedBytes = buffered.bufferedBytes
+      result.capacityBytes = buffered.capacityBytes
+      result.waitingReaders = buffered.waitingReaders
+      if !lock.withLock({ revision == value.connectionRevision }) {
+        return .init(observedAt: diagnosticUptime(), sourceKind: value.sourceKind)
+      }
+      if buffered.phase == "ended" { result.phase = "ended" }
+      return result
+    }
+  #endif
   var transportBytesReceived: Int64 {
     lock.withLock {
       completedTransportBytes

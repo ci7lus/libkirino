@@ -6,6 +6,18 @@ import IOSurface
 @testable import KirinoPlayer
 
 @OutputActor final class FakeOutput: OutputBackend {
+  #if DEBUG
+    func diagnosticSnapshot() -> OutputDiagnosticSnapshot {
+      var value = OutputDiagnosticSnapshot(observedAt: diagnosticUptime())
+      value.ready = videoResult == .accepted
+      value.status = videoResult == .failed ? "failed" : "available"
+      value.requiresFlush = normalVideoState == .requiresFlush
+      value.flushing = isFlushing
+      value.clockSeconds = diagnosticSeconds(currentTime)
+      value.rate = rate
+      return value
+    }
+  #endif
   private var time = CMTime.zero
   var onCurrentTime: (@OutputActor () -> Void)?
   var currentTime: CMTime {

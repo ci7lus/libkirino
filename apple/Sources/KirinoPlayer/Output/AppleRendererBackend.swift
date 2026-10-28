@@ -189,6 +189,21 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     }
   }
   var normalVideoState: VideoRendererState { state(of: video) }
+  #if DEBUG
+    func diagnosticSnapshot() -> OutputDiagnosticSnapshot {
+      var value = OutputDiagnosticSnapshot(observedAt: diagnosticUptime())
+      value.ready = video.isReadyForMoreMediaData
+      value.status = String(video.status.rawValue)
+      value.requiresFlush = video.requiresFlushToResumeDecoding
+      if let error = video.error as NSError? {
+        value.errorDomain = diagnosticDomain(error.domain)
+        value.errorCode = error.code
+      }
+      value.clockSeconds = diagnosticSeconds(currentTime)
+      value.rate = Double(CMTimebaseGetRate(video.timebase))
+      return value
+    }
+  #endif
   var pictureInPictureVideoState: VideoRendererState? { pip.map { state(of: $0) } }
   private func state(of renderer: AVSampleBufferVideoRenderer) -> VideoRendererState {
     if renderer.requiresFlushToResumeDecoding { return .requiresFlush }

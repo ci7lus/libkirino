@@ -20,6 +20,27 @@ public struct LiveInputStatistics: Sendable {
   public let subscriberQueueBytes: Int
 }
 private final class LiveConnection: @unchecked Sendable {
+  #if DEBUG
+    func publishDiagnostic(
+      _ publisher: InputDiagnosticPublisher,
+      budget: LiveInputBudget, force: Bool = false
+    ) {
+      let now = diagnosticUptime()
+      let old = publisher.load()
+      guard old.connectionRevision == revision,
+        force || now - old.observedAt >= 1_000_000_000
+      else { return }
+      var value = input.diagnosticSnapshot()
+      value.connectionRevision = revision
+      let queues = fanout.diagnosticQueueBytes()
+      value.playbackQueueBytes = queues.playback
+      value.captureQueueBytes = queues.capture
+      let reserved = budget.diagnosticReservations()
+      value.reservedBytes = reserved.used
+      value.peakReservedBytes = reserved.peak
+      publisher.publish(value, revision: revision)
+    }
+  #endif
   let input: HTTPInput
   let identity: SourceIdentity
   let fanout = LiveInputFanout()
@@ -41,6 +62,9 @@ private final class LiveConnection: @unchecked Sendable {
 }
 
 public actor LiveInputSession {
+  #if DEBUG
+    nonisolated let diagnosticPublisher = InputDiagnosticPublisher()
+  #endif
   let request: HTTPRequest
   private weak var dvr: DVRSession?
   func registerDVR(_ owner: DVRSession) throws {
@@ -99,9 +123,16 @@ public actor LiveInputSession {
       connection = try LiveConnection(
         request: request, configuration: configuration,
         budget: budget, revision: revision, connectionTimeout: connectionTimeout)
+      #if DEBUG
+        diagnosticPublisher.activate(revision: revision)
+      #endif
     }
     let current = connection!
     let queue = current.fanout.add(id, capacity: capacity)
+    #if DEBUG
+      current.fanout.setDiagnosticKind(id, kind: kind)
+      current.publishDiagnostic(diagnosticPublisher, budget: budget, force: true)
+    #endif
     let offset = queue.position
     subscribers[id] = (kind, reservation)
     if current.opening == nil {
@@ -113,19 +144,35 @@ public actor LiveInputSession {
         throw InputFailure.cancelled
       }
       if current.pump == nil {
+        #if DEBUG
+          let diagnosticPublisher = self.diagnosticPublisher
+          let diagnosticBudget = budget
+        #endif
         current.pump = Task {
           await withCheckedContinuation { continuation in
             DispatchQueue(label: "io.github.ci7lus.libkirino.live-receive").async {
               while true {
                 switch current.input.read(4096) {
-                case .bytes(let data, let offset): current.fanout.publish(data, offset: offset)
+                case .bytes(let data, let offset):
+                  current.fanout.publish(data, offset: offset)
+                  #if DEBUG
+                    current.publishDiagnostic(diagnosticPublisher, budget: diagnosticBudget)
+                  #endif
                 case .control: continue
                 case .end:
                   current.fanout.finish()
+                  #if DEBUG
+                    current.publishDiagnostic(
+                      diagnosticPublisher, budget: diagnosticBudget, force: true)
+                  #endif
                   continuation.resume()
                   return
                 case .failure(let error):
                   current.fanout.finish(error)
+                  #if DEBUG
+                    current.publishDiagnostic(
+                      diagnosticPublisher, budget: diagnosticBudget, force: true)
+                  #endif
                   continuation.resume()
                   return
                 }
@@ -159,6 +206,9 @@ public actor LiveInputSession {
     guard subscribers.isEmpty, let old = connection else { return }
     connection = nil
     old.input.cancel()
+    #if DEBUG
+      old.publishDiagnostic(diagnosticPublisher, budget: budget, force: true)
+    #endif
     let joined = Task {
       _ = try? await old.opening?.value
       await old.pump?.value

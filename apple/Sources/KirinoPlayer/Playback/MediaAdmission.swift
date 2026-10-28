@@ -205,4 +205,15 @@ final class MediaAdmission: @unchecked Sendable {
     }
   }
   var bytes: Int { condition.withLock { reservations.values.reduce(0, +) } }
+  #if DEBUG
+    func diagnosticSnapshot() -> MediaQueueDiagnosticSnapshot {
+      condition.withLock {
+        let video = occupancy(.video)
+        let audio = occupancy(.audio)
+        return .init(
+          videoCount: video.count, audioCount: audio.count,
+          videoBytes: video.bytes, audioBytes: audio.bytes)
+      }
+    }
+  #endif
 }

@@ -16,6 +16,21 @@ struct PendingMedia {
 
   var isEmpty: Bool { samples.isEmpty }
   var count: Int { samples.count }
+  #if DEBUG
+    func diagnosticSnapshot() -> MediaQueueDiagnosticSnapshot {
+      var value = MediaQueueDiagnosticSnapshot()
+      for sample in samples {
+        if sample.kind == .video {
+          value.videoCount += 1
+          value.videoBytes += sample.bytes
+        } else {
+          value.audioCount += 1
+          value.audioBytes += sample.bytes
+        }
+      }
+      return value
+    }
+  #endif
   var videoCandidates: [OwnedMedia] { samples.filter { $0.kind == .video } }
   var hasDeferredPiP: Bool { !deferredPiP.isEmpty }
   func needsPiP(_ media: OwnedMedia) -> Bool { deferredPiP.contains(ObjectIdentifier(media)) }

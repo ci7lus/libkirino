@@ -147,6 +147,24 @@ final class PreparedSource: @unchecked Sendable {
   private let connectionTimeout: TimeInterval
   private let capacity: Int
   private let sharedLive: LiveInputSession?
+  #if DEBUG
+    func diagnosticSnapshot() -> InputDiagnosticSnapshot {
+      if let sharedLive { return sharedLive.diagnosticPublisher.load() }
+      if let remoteRecording { return remoteRecording.diagnosticSnapshot() }
+      let (current, revision) = lock.withLock { (primaryHTTP, connection) }
+      if let current {
+        let value = current.diagnosticSnapshot()
+        if lock.withLock({ connection == revision && primaryHTTP === current }) { return value }
+        return .init(observedAt: diagnosticUptime(), sourceKind: value.sourceKind)
+      }
+      let kind: String
+      switch source {
+      case .file: kind = "file"
+      case .http(let request): kind = request.kind == .live ? "httpLive" : "httpRecording"
+      }
+      return .init(observedAt: diagnosticUptime(), sourceKind: kind)
+    }
+  #endif
   private let remoteRecording: RemoteRecordingInput?
   private let dvr: DVRPlaybackSource?
   private var dvrActive = false

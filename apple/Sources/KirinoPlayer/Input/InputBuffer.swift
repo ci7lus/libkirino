@@ -21,6 +21,24 @@ final class InputBuffer: @unchecked Sendable {
   var peakBytes: Int { condition.withLock { peak } }
   var position: UInt64 { condition.withLock { offset } }
 
+  #if DEBUG
+    func diagnosticSnapshot() -> InputDiagnosticSnapshot {
+      condition.withLock {
+        var value = InputDiagnosticSnapshot(observedAt: diagnosticUptime(), sourceKind: "buffer")
+        switch state {
+        case .running: value.phase = "running"
+        case .ended: value.phase = "ended"
+        case .failed: value.phase = "failed"
+        case .cancelled: value.phase = "cancelled"
+        }
+        value.bufferedBytes = count
+        value.capacityBytes = storage.count
+        value.waitingReaders = readers
+        return value
+      }
+    }
+  #endif
+
   init(capacity: Int, offset: UInt64 = 0) {
     precondition(capacity > 0)
     storage = [UInt8](repeating: 0, count: capacity)

@@ -3,6 +3,9 @@ import Foundation
 import KirinoAppleBridge
 
 protocol MediaWorking: AnyObject, Sendable {
+  #if DEBUG
+    var diagnosticSnapshot: WorkerDiagnosticSnapshot? { get }
+  #endif
   var events: WorkerEvents { get }
   var information: InformationMailbox? { get }
   func start(
@@ -19,6 +22,9 @@ protocol MediaWorking: AnyObject, Sendable {
 }
 
 extension MediaWorking {
+  #if DEBUG
+    var diagnosticSnapshot: WorkerDiagnosticSnapshot? { nil }
+  #endif
   var information: InformationMailbox? { nil }
   func requestInformation() {}
   func requestInformationRetry() { requestInformation() }
@@ -46,6 +52,10 @@ extension PlaybackFailure {
 }
 
 final class MediaWorker: MediaWorking, @unchecked Sendable {
+  #if DEBUG
+    private let diagnosticMailbox = DiagnosticMailbox<WorkerDiagnosticSnapshot?>(nil)
+    var diagnosticSnapshot: WorkerDiagnosticSnapshot? { diagnosticMailbox.load() }
+  #endif
   let events: WorkerEvents
   let information: InformationMailbox? = InformationMailbox()
   private let lock = NSCondition()
@@ -633,6 +643,10 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       var rejectedCaptions: UInt64 = 0
       var catalogRevision = kirino_apple_worker_media_catalog_revision(worker)
       var lastProgress: WorkerProgress?
+      #if DEBUG
+        var diagnosticAt: UInt64 = 0
+        var diagnosticEpoch: UInt64?
+      #endif
       while !isCancelled {
         processSelections()
         if isCancelled { return }
@@ -646,6 +660,33 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         lock.withLock { reachedEnd = false }
         kirino_apple_worker_suspend_read_deadline(worker, !demand.audio && !demand.video)
         let status = kirino_apple_worker_step(worker, &demand, &view)
+        #if DEBUG
+          let now = diagnosticUptime()
+          if now - diagnosticAt >= 1_000_000_000 || diagnosticEpoch != view.epoch
+            || status != KIRINO_OK && status != KIRINO_AGAIN
+          {
+            var value = WorkerDiagnosticSnapshot(observedAt: now)
+            value.generation = generation
+            value.nativeEpoch = view.epoch
+            value.inputBytes = view.input_bytes
+            value.producedVideo = view.produced_video_frames
+            value.producedAudio = view.produced_audio_buffers
+            value.discardedVideo = view.discarded_video_offers
+            value.invalidData = view.invalid_data
+            value.videoOverflows = view.video_overflows
+            value.recoveryLimits = view.video_recovery_limits
+            value.videoPacketBytes = view.video_packet_bytes
+            value.audioPacketBytes = view.audio_packet_bytes
+            value.videoPacketCount = view.video_packet_count
+            value.audioPacketCount = view.audio_packet_count
+            value.pendingVideoInput = view.pending_video_input
+            value.kdIntervals = view.kd_intervals
+            value.videoDrained = view.video_drained
+            diagnosticMailbox.publish(value)
+            diagnosticAt = now
+            diagnosticEpoch = view.epoch
+          }
+        #endif
         if !sentSeekStart && view.seek_start.kind == KIRINO_APPLE_SEEK_SAMPLE {
           let start = view.seek_start
           sentSeekStart = true

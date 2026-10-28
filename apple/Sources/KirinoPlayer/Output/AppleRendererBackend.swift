@@ -53,8 +53,8 @@ struct VideoRendererHandle: @unchecked Sendable {
 
 private final class PresentationLayer: AVSampleBufferDisplayLayer {
   let cover = AVSampleBufferDisplayLayer()
-  override init() {
-    super.init()
+  override init() { super.init() }
+  func installCover() {
     cover.isHidden = true
     addSublayer(cover)
   }
@@ -71,7 +71,10 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
   var layer: AVSampleBufferDisplayLayer { presentationLayer }
   nonisolated let renderer: VideoRendererHandle
   private var heldSurface: UInt32?
-  init() { renderer = VideoRendererHandle(presentationLayer.sampleBufferRenderer) }
+  init() {
+    presentationLayer.installCover()
+    renderer = VideoRendererHandle(presentationLayer.sampleBufferRenderer)
+  }
   func setGeometry(mode: CaptionFit) {
     let gravity: AVLayerVideoGravity = mode == .fill ? .resizeAspectFill : .resizeAspect
     if presentationLayer.videoGravity != gravity { presentationLayer.videoGravity = gravity }

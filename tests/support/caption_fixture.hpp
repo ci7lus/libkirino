@@ -81,8 +81,10 @@ using Caption = std::unique_ptr<KirinoCaption, decltype(&kirino_caption_destroy)
 using Image = std::unique_ptr<KirinoCaptionImage, decltype(&kirino_caption_image_release)>;
 
 inline Caption create(const KirinoCaptionConfig *config = nullptr) {
+  KirinoCaptionConfig defaults{};
+  defaults.profile = KIRINO_CAPTION_PROFILE_A;
   KirinoCaption *p = nullptr;
-  CHECK_EQ(kirino_caption_create(config, &p), KIRINO_OK);
+  CHECK_EQ(kirino_caption_create(config ? config : &defaults, &p), KIRINO_OK);
   CHECK(p);
   return {p, kirino_caption_destroy};
 }

@@ -5,6 +5,19 @@ import XCTest
 @testable import KirinoPlayer
 
 final class CaptionSelectionTests: XCTestCase {
+  func testProfileCTrackIsSelectable() {
+    var native = KirinoMediaTrackView()
+    native.kind = KIRINO_MEDIA_CAPTION
+    native.codec = KIRINO_CODEC_ARIB_CAPTION
+    native.caption_plane = KIRINO_CAPTION_PLANE_CAPTION
+    native.caption_profile = KIRINO_CAPTION_PROFILE_C
+    native.id.value = 7
+    native.id.source.value = 1
+    let track = PlaybackTrack(native)
+    XCTAssertEqual(track.captionProfile, .profileC)
+    XCTAssertEqual(CaptionSettings().selectedComponent(in: [track], plane: .caption), track.id)
+  }
+
   func testPlanesSelectComponentsAndTagsIndependently() throws {
     let caption = PlaybackTrack(
       id: .fixture(100), kind: .caption, codec: .b24, captionPlane: .caption)

@@ -59,6 +59,12 @@ typedef enum {
 } KirinoCaptionPlane;
 
 typedef enum {
+  KIRINO_CAPTION_PROFILE_UNKNOWN,
+  KIRINO_CAPTION_PROFILE_A,
+  KIRINO_CAPTION_PROFILE_C
+} KirinoCaptionProfile;
+
+typedef enum {
   KIRINO_CODEC_UNKNOWN,
   KIRINO_CODEC_MPEG2VIDEO,
   KIRINO_CODEC_H264,

@@ -111,7 +111,9 @@ std::unique_ptr<Decoder> KirinoCaption::stage(const kirino_b24::State &s, uint8_
   auto d = std::make_unique<Decoder>(context);
   if (!d->Initialize(language && language->tcs == 1 ? EncodingScheme::kARIB_STD_B24_UTF8
                                                     : EncodingScheme::kARIB_STD_B24_JIS,
-                     caption_type()))
+                     caption_type(),
+                     config.profile == KIRINO_CAPTION_PROFILE_C ? Profile::kProfileC
+                                                                : Profile::kProfileA))
     return {};
   DecodeResult ignored;
   if (language) {

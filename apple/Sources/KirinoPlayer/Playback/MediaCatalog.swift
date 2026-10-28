@@ -2,6 +2,16 @@
 import Foundation
 import KirinoAppleBridge
 
+public enum CaptionProfile: Sendable, Equatable {
+  case unknown, profileA, profileC
+  init(_ value: KirinoCaptionProfile) {
+    switch value {
+    case KIRINO_CAPTION_PROFILE_A: self = .profileA
+    case KIRINO_CAPTION_PROFILE_C: self = .profileC
+    default: self = .unknown
+    }
+  }
+}
 public struct PlaybackServiceID: Sendable, Hashable, Codable {
   public let sourceID: PlaybackSourceID
   public let value: UInt64
@@ -185,6 +195,7 @@ extension PlaybackTrack {
       observedOffset: value.observed_offset,
       componentTag: value.has_component_tag ? value.component_tag : nil,
       captionPlane: CaptionPlane(value.caption_plane),
+      captionProfile: CaptionProfile(value.caption_profile),
       dataComponentID: value.has_data_component_id ? value.data_component_id : nil,
       captionTiming: value.has_caption_timing ? value.caption_timing : nil,
       languages: UnsafeBufferPointer(start: value.languages, count: value.language_count).map(

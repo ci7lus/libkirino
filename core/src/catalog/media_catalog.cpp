@@ -288,6 +288,7 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
       t.caption_timing = component.caption_timing;
       if (component.stream_type == 6 && component.has_data_component_id &&
           component.data_component_id == 0x0008 && component.has_component_tag) {
+        t.caption_profile = KIRINO_CAPTION_PROFILE_A;
         if (component.component_tag >= 0x30 && component.component_tag <= 0x37 &&
             (!component.has_caption_timing || component.caption_timing == 1))
           t.caption_plane = KIRINO_CAPTION_PLANE_CAPTION;
@@ -296,6 +297,15 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
              component.caption_timing == 2))
           t.caption_plane = KIRINO_CAPTION_PLANE_SUPERIMPOSE;
       }
+      if (component.stream_type == 6 && component.has_data_component_id &&
+          component.data_component_id == 0x0012 && component.has_component_tag &&
+          component.component_tag == 0x87 &&
+          (!component.has_caption_timing || component.caption_timing == 1)) {
+        t.caption_profile = KIRINO_CAPTION_PROFILE_C;
+        t.caption_plane = KIRINO_CAPTION_PLANE_CAPTION;
+      }
+      if (t.caption_plane == KIRINO_CAPTION_PLANE_UNKNOWN)
+        t.caption_profile = KIRINO_CAPTION_PROFILE_UNKNOWN;
       t.format = KIRINO_TRACK_FORMAT_TS;
       t.ts = {service.original_network_id,
               service.transport_stream_id,
@@ -317,6 +327,14 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
           stream->codecpar->codec_id == AV_CODEC_ID_ARIB_CAPTION) {
         t.codec = KIRINO_CODEC_ARIB_CAPTION;
         t.kind = KIRINO_MEDIA_CAPTION;
+      }
+      if (stream && stream->codecpar->codec_id == AV_CODEC_ID_ARIB_CAPTION &&
+          ((stream->codecpar->profile == AV_PROFILE_ARIB_PROFILE_A &&
+            t.caption_profile != KIRINO_CAPTION_PROFILE_A) ||
+           (stream->codecpar->profile == AV_PROFILE_ARIB_PROFILE_C &&
+            t.caption_profile != KIRINO_CAPTION_PROFILE_C))) {
+        t.caption_profile = KIRINO_CAPTION_PROFILE_UNKNOWN;
+        t.caption_plane = KIRINO_CAPTION_PLANE_UNKNOWN;
       }
       bool matching = stream && stream->codecpar->codec_id == native_codec(t.codec) &&
                       t.codec != KIRINO_CODEC_UNKNOWN;
@@ -350,6 +368,8 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
         t.output = {KIRINO_CAPABILITY_PENDING, KIRINO_CAPABILITY_REASON_OUTPUT};
         t.selection = t.decode.state == KIRINO_CAPABILITY_UNSUPPORTED ? t.decode : t.output;
       }
+      if (t.kind == KIRINO_MEDIA_CAPTION && t.caption_profile == KIRINO_CAPTION_PROFILE_UNKNOWN)
+        t.decode = t.selection = {KIRINO_CAPABILITY_UNSUPPORTED, KIRINO_CAPABILITY_REASON_FORMAT};
       out->tracks.push_back(t);
     }
   }

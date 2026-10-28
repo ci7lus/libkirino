@@ -15,6 +15,7 @@ static void content_cursor_tracks_boundaries_without_snapshot_capacity() {
   std::unique_ptr<KirinoCaptionBudget, decltype(&kirino_caption_budget_release)> owned(
       budget, kirino_caption_budget_release);
   KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_A;
   config.budget = budget;
   auto c = create(&config);
   CHECK_EQ(feed(c.get(), management()), KIRINO_OK);
@@ -96,6 +97,7 @@ static void metadata_and_native_snapshots_share_one_budget() {
   std::unique_ptr<KirinoCaptionBudget, decltype(&kirino_caption_budget_release)> owned(
       budget, kirino_caption_budget_release);
   KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_A;
   config.budget = budget;
   auto caption = create(&config);
   display(caption.get());
@@ -320,6 +322,7 @@ static void shared_4k_budget_overlap() {
   }
   for (auto plane : {KIRINO_CAPTION_PLANE_CAPTION, KIRINO_CAPTION_PLANE_SUPERIMPOSE}) {
     KirinoCaptionConfig config{};
+    config.profile = KIRINO_CAPTION_PROFILE_A;
     config.budget = budget;
     config.plane = plane;
     producers.push_back(create(&config));
@@ -453,6 +456,7 @@ static void snapshot_survives_read_ahead_reset_destroy() {
 
 static void retained_snapshot_limit_recovers_after_release() {
   KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_A;
   KirinoCaptionBudgetConfig limits{};
   limits.max_snapshots = 1;
   KirinoCaptionBudget *budget = nullptr;
@@ -481,6 +485,7 @@ static void ten_thousand_document_updates_keep_retained_pixels() {
       budget, kirino_caption_budget_release);
   {
     KirinoCaptionConfig config{};
+    config.profile = KIRINO_CAPTION_PROFILE_A;
     config.budget = budget;
     auto c = create(&config);
     display(c.get());
@@ -545,6 +550,7 @@ static void missing_drcs_is_not_complete_text() {
 static void independent_plane_language_state() {
   for (auto plane : {KIRINO_CAPTION_PLANE_CAPTION, KIRINO_CAPTION_PLANE_SUPERIMPOSE}) {
     KirinoCaptionConfig config{};
+    config.profile = KIRINO_CAPTION_PROFILE_A;
     config.plane = plane;
     config.source = {7};
     config.observation = {{7}, 3};
@@ -628,6 +634,7 @@ static void superimpose_pending_clock_recovers_without_reset() {
   std::unique_ptr<KirinoCaptionBudget, decltype(&kirino_caption_budget_release)> budget_owner(
       budget, kirino_caption_budget_release);
   KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_A;
   config.budget = budget;
   config.plane = KIRINO_CAPTION_PLANE_SUPERIMPOSE;
   config.source = view.observation.source;
@@ -695,6 +702,7 @@ static void superimpose_late_anchor_remains_owned() {
   std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> owned(
       publication, kirino_clock_publication_release);
   KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_A;
   config.plane = KIRINO_CAPTION_PLANE_SUPERIMPOSE;
   config.source = view.observation.source;
   config.observation = view.observation;
@@ -775,6 +783,7 @@ static void superimpose_free_real_offset_and_midnight() {
   std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> owned_clock(
       publication, kirino_clock_publication_release);
   KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_A;
   config.plane = KIRINO_CAPTION_PLANE_SUPERIMPOSE;
   config.source = view.observation.source;
   config.observation = view.observation;
@@ -886,6 +895,7 @@ static void superimpose_free_real_offset_and_midnight() {
 
 static void advance_reclaims_unselected_language_history() {
   KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_A;
   config.max_captions = 3;
   auto c = create(&config);
   CHECK_EQ(
@@ -903,6 +913,7 @@ static void advance_reclaims_unselected_language_history() {
 static void future_selection_preserves_current_documents() {
   for (auto plane : {KIRINO_CAPTION_PLANE_CAPTION, KIRINO_CAPTION_PLANE_SUPERIMPOSE}) {
     KirinoCaptionConfig config{};
+    config.profile = KIRINO_CAPTION_PROFILE_A;
     config.plane = plane;
     auto c = create(&config);
     auto packet = [&](Bytes bytes, int64_t pts) {
@@ -949,6 +960,7 @@ static void future_selection_preserves_current_documents() {
 
 static void future_selection_cannot_reclaim_document_capacity() {
   KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_A;
   config.max_captions = 2;
   auto c = create(&config);
   display(c.get());
@@ -1002,6 +1014,7 @@ static void non_destructive_selection_respects_document_byte_limits() {
     std::unique_ptr<KirinoCaptionBudget, decltype(&kirino_caption_budget_release)> owner(
         budget, kirino_caption_budget_release);
     KirinoCaptionConfig config{};
+    config.profile = KIRINO_CAPTION_PROFILE_A;
     config.budget = budget;
     config.max_captions = 128;
     config.max_retained_bytes = shared_limit ? 1u << 20 : 32768;
@@ -1199,6 +1212,7 @@ static void ordinary_caption_timing_errors_fall_back_only_to_valid_pes() {
     packet.view.payload_size = data.size();
     CHECK_EQ(kirino_caption_feed_at(c.get(), &packet, nullptr), KIRINO_INVALID_DATA);
     KirinoCaptionConfig config{};
+    config.profile = KIRINO_CAPTION_PROFILE_A;
     config.plane = KIRINO_CAPTION_PLANE_SUPERIMPOSE;
     auto superimpose = create(&config);
     data[0] = 0x81;
@@ -1275,10 +1289,12 @@ static void colors_and_premultiplication() {
 
 static void limits() {
   KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_A;
   config.max_input_bytes = 10;
   auto c = create(&config);
   CHECK_EQ(feed(c.get(), management()), KIRINO_LIMIT);
   config = {};
+  config.profile = KIRINO_CAPTION_PROFILE_A;
   config.max_captions = 1;
   c = create(&config);
   display(c.get());
@@ -1287,6 +1303,7 @@ static void limits() {
   CHECK_EQ(raster_at(c.get(), {1000, 1000, 0, true}, 100000, 100000, &out), KIRINO_LIMIT);
   CHECK(!out);
   config = {};
+  config.profile = KIRINO_CAPTION_PROFILE_A;
   config.max_image_bytes = 4;
   c = create(&config);
   display(c.get());
@@ -1296,6 +1313,7 @@ static void limits() {
 
 static void clear_releases_history() {
   KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_A;
   config.max_captions = 2;
   auto c = create(&config);
   display(c.get());
@@ -1307,6 +1325,7 @@ static void clear_releases_history() {
 
 static void partial_context_limit() {
   KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_A;
   config.max_retained_bytes = 32;
   auto c = create(&config);
   CHECK_EQ(feed(c.get(), group(1, {0, 0, 0}, 0, 0, 1)), KIRINO_LIMIT);
@@ -1336,7 +1355,7 @@ static void oversized_character() {
   CHECK_GT(kirino_caption_image_view(render(c.get(), 2000).get())->region_count, 0);
 }
 
-static void demux_payload(bool superimpose) {
+static void demux_payload(bool superimpose, bool mobile = false) {
   auto source = fixture::baseline();
   Bytes ts;
   std::array<uint8_t, 8192> counters{};
@@ -1400,11 +1419,13 @@ static void demux_payload(bool superimpose) {
                          8,
                          0x52,
                          1,
-                         uint8_t(superimpose ? 0x38 : 0x30),
+                         uint8_t(mobile        ? 0x87
+                                 : superimpose ? 0x38
+                                               : 0x30),
                          0xfd,
                          3,
                          0,
-                         8,
+                         uint8_t(mobile ? 0x12 : 8),
                          uint8_t(superimpose ? 0x3c : 0x3d)});
       psi(0x1000, fixture::section(2, 1, 0, b));
       if (counters[0x120] == 0) {
@@ -1429,6 +1450,7 @@ static void demux_payload(bool superimpose) {
   CHECK(track != tracks.tracks + tracks.track_count);
   CHECK_EQ(track->caption_plane,
            superimpose ? KIRINO_CAPTION_PLANE_SUPERIMPOSE : KIRINO_CAPTION_PLANE_CAPTION);
+  CHECK_EQ(track->caption_profile, mobile ? KIRINO_CAPTION_PROFILE_C : KIRINO_CAPTION_PROFILE_A);
   CHECK(track->has_caption_timing);
   CHECK_EQ(track->caption_timing, superimpose ? 0 : 1);
   CHECK_EQ(track->id.source.value, tracks.source.value);
@@ -1453,12 +1475,12 @@ static void demux_payload(bool superimpose) {
       expected[0] = 0x81;
     CHECK_EQ(v->payload_size, expected.size());
     CHECK(std::equal(expected.begin(), expected.end(), v->payload));
-    if (!superimpose)
+    if (!superimpose && !mobile)
       CHECK_EQ(kirino_caption_feed_at(c.get(), p, nullptr), KIRINO_OK);
     ++captions;
   }
   CHECK_EQ(captions, 2);
-  if (!superimpose)
+  if (!superimpose && !mobile)
     CHECK_GT(kirino_caption_image_view(render(c.get()).get())->region_count, 0);
 }
 
@@ -1466,9 +1488,23 @@ static void public_demux_payload() { demux_payload(false); }
 
 static void superimpose_demux_without_pts() { demux_payload(true); }
 
+static void profile_c_track_is_selectable() { demux_payload(false, true); }
+
+static void unknown_profile_is_invalid() {
+  KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_A;
+  config.profile = KIRINO_CAPTION_PROFILE_UNKNOWN;
+  KirinoCaption *out = nullptr;
+  CHECK_EQ(kirino_caption_create(&config, &out), KIRINO_INVALID_DATA);
+  CHECK(!out);
+  CHECK_EQ(kirino_caption_create(nullptr, &out), KIRINO_INVALID_DATA);
+}
+
 int main() {
   int failures = 0;
   for (auto &[name, test] : std::vector<std::pair<const char *, std::function<void()>>>{
+           {"profile_c_track_is_selectable", profile_c_track_is_selectable},
+           {"unknown_profile_is_invalid", unknown_profile_is_invalid},
            {"content_cursor_tracks_boundaries_without_snapshot_capacity",
             content_cursor_tracks_boundaries_without_snapshot_capacity},
            {"content_cursor_includes_timed_end_and_selection_scope",

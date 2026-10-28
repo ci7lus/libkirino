@@ -7,6 +7,12 @@ KirinoStatus kirino_caption_create(const KirinoCaptionConfig *config, KirinoCapt
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
+  if (!config ||
+      (config->profile != KIRINO_CAPTION_PROFILE_A &&
+       config->profile != KIRINO_CAPTION_PROFILE_C) ||
+      (config->profile == KIRINO_CAPTION_PROFILE_C &&
+       config->plane == KIRINO_CAPTION_PLANE_SUPERIMPOSE))
+    return KIRINO_INVALID_DATA;
   if (config && (config->plane < KIRINO_CAPTION_PLANE_UNKNOWN ||
                  config->plane > KIRINO_CAPTION_PLANE_SUPERIMPOSE ||
                  (config->has_caption_timing && config->caption_timing > 2)))
@@ -18,7 +24,7 @@ KirinoStatus kirino_caption_create(const KirinoCaptionConfig *config, KirinoCapt
         (!config->source.value || config->component.source.value != config->source.value))))
     return KIRINO_INVALID_DATA;
   return boundary([&] {
-    auto c = std::make_unique<KirinoCaption>(config ? *config : KirinoCaptionConfig{});
+    auto c = std::make_unique<KirinoCaption>(*config);
     auto status = c->initialize();
     if (status == KIRINO_OK)
       *out = c.release();

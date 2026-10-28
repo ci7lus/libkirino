@@ -544,6 +544,7 @@ struct KirinoAppleWorker {
         return same_identity(entry.identity, track.id) && entry.plane == track.caption_plane;
       });
       if (found != old.end() &&
+          kirino_apple_captions_identity(found->handle.get()).profile == track.caption_profile &&
           kirino_apple_captions_identity(found->handle.get()).epoch == legacy.epoch &&
           kirino_apple_captions_identity(found->handle.get()).observation.acquisition_epoch ==
               current.observation.acquisition_epoch &&
@@ -560,6 +561,7 @@ struct KirinoAppleWorker {
       config.observation = current.observation;
       config.component = track.id;
       config.plane = track.caption_plane;
+      config.profile = track.caption_profile;
       config.has_caption_timing = track.has_caption_timing;
       config.caption_timing = track.caption_timing;
       config.budget = caption_budget.get();

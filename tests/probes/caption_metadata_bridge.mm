@@ -17,6 +17,7 @@ extern "C" KirinoStatus kirino_caption_renderer_create(const KirinoCaptionRender
 int main() {
   try {
     KirinoCaptionConfig config{};
+    config.profile = KIRINO_CAPTION_PROFILE_A;
     KirinoAppleCaptions *raw = nullptr;
     CHECK_EQ(kirino_apple_captions_create(&config, &raw), KIRINO_OK);
     CHECK_EQ(factory_calls, 0u);

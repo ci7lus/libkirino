@@ -49,7 +49,8 @@ typedef struct {
   KirinoSourceID source;
   KirinoObservationID observation;
   KirinoTrackID component;
-  KirinoCaptionPlane plane; /* UNKNOWN selects standalone captions. */
+  KirinoCaptionPlane plane;     /* UNKNOWN selects standalone captions. */
+  KirinoCaptionProfile profile; /* A or C is required. */
   bool has_caption_timing;
   uint8_t caption_timing;
   KirinoCaptionBudget *budget;

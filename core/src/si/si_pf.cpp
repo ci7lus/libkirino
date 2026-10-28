@@ -38,17 +38,21 @@ bool kirino::analysis::accept_pf(Table &table, const Section &section, uint8_t v
       return false;
     }
   } else {
+    if (pair.pending.size() == 1 && !pair.conflict) {
+      size_t total = section.events;
+      if (total > max_events)
+        throw Limit{};
+      for (const auto &[n, part] : pair.pending) {
+        (void)n;
+        if (part.events > max_events - total)
+          throw Limit{};
+        total += part.events;
+      }
+    }
     pair.pending.emplace(number, section);
   }
   if (pair.pending.size() != 2 || pair.conflict)
     return false;
-  size_t total = 0;
-  for (const auto &[n, part] : pair.pending) {
-    (void)n;
-    if (part.events > max_events - total)
-      throw Limit{};
-    total += part.events;
-  }
   pair.published = std::move(pair.pending);
   pair.pending.clear();
   pair.published_version = version;

@@ -115,6 +115,7 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
     t.invalid = true;
     t.conflict |= conflict;
     if (t.pf && input.size() >= 8 && u8(input[6]) < 2) {
+      change |= !t.pf->invalid || (conflict && !t.pf->conflict);
       t.pf->invalid = true;
       t.pf->conflict |= conflict;
     }
@@ -273,6 +274,8 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
   // Account before exposing the new immutable node. Existing publication and
   // caller-held snapshots remain valid if this reservation fails.
   node->account(budget);
+  if (!time && section_count() >= config.max_sections)
+    throw Limit{};
   if (t.pf && number < 2) {
     size_t remaining = config.max_events;
     for (const auto &[other_key, other] : tables)
@@ -314,8 +317,6 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
     changed(false);
     return;
   }
-  if (section_count() >= config.max_sections)
-    throw Limit{};
   if (t.pending.empty()) {
     t.pending_version = version;
     t.last = last;
@@ -330,7 +331,7 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
     return;
   size_t total_events = 0;
   for (const auto &[other_key, other] : tables)
-    for (const auto &[n, s] : other_key == key ? t.pending : other.published) {
+    for (const auto &[n, s] : other_key == key ? t.pending : pf_table(other).published) {
       (void)n;
       if (s.events > config.max_events - total_events)
         throw Limit{};

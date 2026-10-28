@@ -139,10 +139,110 @@ static void duplicate_repairs_corruption_and_preserves_owned_text() {
   CHECK_EQ(view(saved).events[0].short_events[0].name.raw[1], 'P');
 }
 
+static void h_l_share_the_event_budget() {
+  for (bool low_first : {false, true}) {
+    KirinoAnalysisConfig config{};
+    config.max_events = 2;
+    auto a = analysis(&config);
+    Input first;
+    first.add(0, pat());
+    first.add(0x100, pmt());
+    for (uint8_t n : {0, 1})
+      first.add(low_first ? 0x27 : 0x12, low_first ? eit_l(n) : eit(n));
+    feed(a.get(), first);
+    CHECK_EQ(view(snapshot(a.get())).event_count, 2u);
+    Input next;
+    next.cc = first.cc;
+    for (uint8_t n : {0, 1})
+      next.add(low_first ? 0x12 : 0x27, low_first ? eit(n) : eit_l(n));
+    CHECK_EQ(
+        kirino_analysis_feed(a.get(), next.bytes.data(), next.bytes.size(), first.bytes.size()),
+        KIRINO_LIMIT);
+    CHECK_EQ(view(snapshot(a.get())).event_count, 2u);
+  }
+}
+
+static void shared_sections_are_admitted_before_publication() {
+  for (size_t limit : {3u, 4u}) {
+    KirinoAnalysisConfig config{};
+    config.max_sections = limit;
+    auto a = analysis(&config);
+    Input first;
+    first.add(0, pat());
+    first.add(0x100, pmt());
+    first.add(0x27, eit_l());
+    feed(a.get(), first);
+    CHECK_EQ(view(snapshot(a.get())).section_count, 3u);
+    Input next;
+    next.cc = first.cc;
+    next.add(0x27, eit_l(1));
+    const auto status =
+        kirino_analysis_feed(a.get(), next.bytes.data(), next.bytes.size(), first.bytes.size());
+    CHECK_EQ(status, limit == 3 ? KIRINO_LIMIT : KIRINO_OK);
+    CHECK_LE(view(snapshot(a.get())).section_count, limit);
+    CHECK_EQ(view(snapshot(a.get())).event_count, limit == 3 ? 0u : 2u);
+  }
+}
+
+static void after_error_does_not_hide_pair_error() {
+  auto a = analysis();
+  Input first;
+  first.add(0, pat());
+  first.add(0x100, pmt());
+  first.add(0x27, eit_l());
+  first.add(0x27, eit_l(1));
+  feed(a.get(), first);
+  Input after;
+  after.cc = first.cc;
+  auto bad_after = eit_l(2);
+  bad_after.back() ^= 1;
+  after.add(0x27, bad_after);
+  feed(a.get(), after, first.bytes.size());
+  auto saved = snapshot(a.get());
+  CHECK_EQ(view(saved).programs[0].acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
+  const auto revision = view(saved).acquisition.state_revision;
+  Input pair;
+  pair.cc = after.cc;
+  auto bad_pair = eit_l();
+  bad_pair.back() ^= 1;
+  pair.add(0x27, bad_pair);
+  feed(a.get(), pair, first.bytes.size() + after.bytes.size());
+  auto broken = snapshot(a.get());
+  CHECK(view(broken).programs[0].acquisition.reasons & KIRINO_ACQUISITION_REASON_INVALID);
+  CHECK(view(broken).acquisition.state_revision > revision);
+  CHECK_EQ(view(saved).programs[0].acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
+}
+
+static void evicted_pair_drops_cached_events() {
+  KirinoAnalysisConfig config{};
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  config.max_sections = 2;
+  auto a = analysis(&config);
+  Input first;
+  first.add(0x27, eit_l());
+  first.add(0x27, eit_l(1));
+  first.pad();
+  feed(a.get(), first);
+  auto saved = snapshot(a.get());
+  CHECK_EQ(view(saved).event_count, 2u);
+  Input next;
+  next.cc = first.cc;
+  next.add(0x14, tdt());
+  feed(a.get(), next, first.bytes.size());
+  auto current = snapshot(a.get());
+  CHECK_EQ(view(current).program_count, 0u);
+  CHECK_EQ(view(current).event_count, 0u);
+  CHECK_EQ(view(saved).event_count, 2u);
+}
+
 void oneseg_si_tests() {
   pair_before_after_sections();
   pair_versions_and_after_corruption();
   empty_pair_and_epoch();
   pair_budget_is_enforced_before_publication();
   duplicate_repairs_corruption_and_preserves_owned_text();
+  h_l_share_the_event_budget();
+  shared_sections_are_admitted_before_publication();
+  after_error_does_not_hide_pair_error();
+  evicted_pair_drops_cached_events();
 }

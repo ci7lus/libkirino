@@ -314,7 +314,7 @@ void KirinoAnalysis::reclaim(unsigned stage) {
                     : (key.id == 0x4e || key.id == 0x4f) ? 3
                                                          : 4;
     limited_kinds |= 1u << kind;
-    if (!t.published.empty()) {
+    if (!pf_table(t).published.empty()) {
       stale_kinds |= 1u << kind;
       content = true;
     }

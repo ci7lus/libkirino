@@ -1500,9 +1500,97 @@ static void unknown_profile_is_invalid() {
   CHECK_EQ(kirino_caption_create(nullptr, &out), KIRINO_INVALID_DATA);
 }
 
+static void profile_c_format_15_decodes_text() {
+  KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_C;
+  auto c = create(&config);
+  CHECK_EQ(feed(c.get(), group(0, {0, 1, 0x0a, 'j', 'p', 'n', 0xf0, 0, 0, 0})), KIRINO_OK);
+  CHECK_EQ(feed(c.get(), statement({0xb0, 0xa1})), KIRINO_OK);
+  auto selected = selected_caption(c.get());
+  auto v = kirino_caption_snapshot_view(selected.get());
+  CHECK_EQ(v->state, KIRINO_CAPTION_AVAILABLE);
+  CHECK_EQ(std::string(v->text, v->text_size), "亜");
+  CHECK(v->management_observed);
+  CHECK_EQ(v->language_count, 1u);
+  CHECK(v->languages[0].supported);
+  auto image = render(c.get(), 1000, 640, 360);
+  CHECK_GT(kirino_caption_image_view(image.get())->region_count, 0u);
+  CHECK_EQ(feed(c.get(), statement({0x0c}), 2000), KIRINO_OK);
+  CHECK_EQ(kirino_caption_snapshot_view(selected_caption(c.get(), 2000).get())->state,
+           KIRINO_CAPTION_ABSENT);
+}
+
+static void profile_c_pre_management_class_b_preserves_tags() {
+  KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_C;
+  auto c = create(&config);
+  for (uint8_t id : {0x21, 0x22})
+    CHECK_EQ(feed(c.get(), statement({0xb0, uint8_t(id == 0x21 ? 0xa1 : 0xa2)}, id)), KIRINO_OK);
+  for (uint8_t tag : {0, 1}) {
+    KirinoCaptionSelection selection{};
+    selection.has_language_tag = true;
+    selection.language_tag = tag;
+    KirinoCaptionSnapshot *raw = nullptr;
+    CHECK_EQ(kirino_caption_select(c.get(), &selection, {1000, 1000, 0, true}, &raw), KIRINO_OK);
+    auto v = kirino_caption_snapshot_view(raw);
+    CHECK_EQ(v->state, KIRINO_CAPTION_AVAILABLE);
+    CHECK_EQ(v->language_tag, tag);
+    CHECK(!v->management_observed);
+    CHECK_EQ(v->language, 0u);
+    CHECK_EQ(v->language_count, 0u);
+    kirino_caption_snapshot_release(raw);
+  }
+  CHECK_EQ(feed(c.get(),
+                group(0x20, {0, 2, 0x0a, 'j', 'p', 'n', 0xf0, 0x2a, 'j', 'p', 'n', 0xf0, 0, 0, 0})),
+           KIRINO_OK);
+  auto selected = selected_caption(c.get());
+  CHECK_EQ(kirino_caption_snapshot_view(selected.get())->language_count, 2u);
+}
+
+static void profile_c_drcs_budget_and_reset() {
+  KirinoCaptionConfig config{};
+  config.profile = KIRINO_CAPTION_PROFILE_C;
+  config.max_captions = 1;
+  auto c = create(&config);
+  CHECK_EQ(feed(c.get(), group(0, {0, 1, 0x0a, 'j', 'p', 'n', 0xf0, 0, 0, 0})), KIRINO_OK);
+  CHECK_EQ(feed(c.get(), bitmap_statement()), KIRINO_OK);
+  auto selected = selected_caption(c.get());
+  CHECK_EQ(kirino_caption_snapshot_view(selected.get())->state, KIRINO_CAPTION_AVAILABLE);
+  auto image = render(c.get());
+  CHECK_GT(kirino_caption_image_view(image.get())->region_count, 0u);
+  CHECK_EQ(feed(c.get(), statement({0xb0, 0xa1}), 2000), KIRINO_LIMIT);
+  kirino_caption_reset(c.get(), 1);
+  KirinoCaptionSnapshot *raw = nullptr;
+  CHECK_EQ(kirino_caption_select(c.get(), nullptr, {1000, 1000, 1, true}, &raw), KIRINO_OK);
+  CHECK_EQ(kirino_caption_snapshot_view(raw)->state, KIRINO_CAPTION_UNOBSERVED);
+  kirino_caption_snapshot_release(raw);
+  CHECK_EQ(kirino_caption_snapshot_view(selected.get())->state, KIRINO_CAPTION_AVAILABLE);
+}
+
+static void caption_formats_are_profile_scoped() {
+  for (auto profile : {KIRINO_CAPTION_PROFILE_A, KIRINO_CAPTION_PROFILE_C}) {
+    for (uint8_t format : {0x80, 0xf0, 0xf4, 0xf1}) {
+      KirinoCaptionConfig config{};
+      config.profile = profile;
+      auto c = create(&config);
+      CHECK_EQ(feed(c.get(), group(0, {0, 1, 0x0a, 'j', 'p', 'n', format, 0, 0, 0})), KIRINO_OK);
+      auto selected = selected_caption(c.get());
+      auto v = kirino_caption_snapshot_view(selected.get());
+      CHECK_EQ(v->language_count, 1u);
+      CHECK_EQ(v->languages[0].supported,
+               profile == KIRINO_CAPTION_PROFILE_C ? format == 0xf0 : format == 0x80);
+    }
+  }
+}
+
 int main() {
   int failures = 0;
   for (auto &[name, test] : std::vector<std::pair<const char *, std::function<void()>>>{
+           {"profile_c_format_15_decodes_text", profile_c_format_15_decodes_text},
+           {"profile_c_pre_management_class_b_preserves_tags",
+            profile_c_pre_management_class_b_preserves_tags},
+           {"profile_c_drcs_budget_and_reset", profile_c_drcs_budget_and_reset},
+           {"caption_formats_are_profile_scoped", caption_formats_are_profile_scoped},
            {"profile_c_track_is_selectable", profile_c_track_is_selectable},
            {"unknown_profile_is_invalid", unknown_profile_is_invalid},
            {"content_cursor_tracks_boundaries_without_snapshot_capacity",

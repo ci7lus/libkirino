@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <kirino/types.h>
 
 namespace kirino_b24 {
 enum Admission {
@@ -376,8 +377,6 @@ inline bool parse(const Group &group, Languages &catalog, size_t &loop, ParsedUn
       entry.format = b[offset] >> 4;
       entry.tcs = (b[offset] >> 2) & 3;
       entry.rollup = b[offset++] & 3;
-      entry.supported = tmd != 3 && entry.tcs <= 1 && entry.rollup == 0 &&
-                        (entry.format == 6 || (entry.format >= 8 && entry.format <= 11));
     }
   }
   if (b.size() - offset < 3)
@@ -386,6 +385,17 @@ inline bool parse(const Group &group, Languages &catalog, size_t &loop, ParsedUn
   offset += 3;
   loop = offset;
   return bytes <= b.size() - offset && units(b.data() + offset, bytes, management, parsed);
+}
+
+inline bool language_supported(const Language &language, uint8_t tmd,
+                               KirinoCaptionProfile profile) {
+  if (profile == KIRINO_CAPTION_PROFILE_C)
+    return tmd == 0 && language.format == 15 && language.tcs == 0 && language.rollup == 0 &&
+           language.dmf == 10 && language.language_tag < 2 && language.iso6392[0] == 'j' &&
+           language.iso6392[1] == 'p' && language.iso6392[2] == 'n';
+  return profile == KIRINO_CAPTION_PROFILE_A && tmd != 3 && language.tcs <= 1 &&
+         language.rollup == 0 &&
+         (language.format == 6 || (language.format >= 8 && language.format <= 11));
 }
 
 inline std::vector<uint8_t> packet(uint32_t kind, uint8_t id, const std::vector<uint8_t> &body) {

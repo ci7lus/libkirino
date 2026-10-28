@@ -204,6 +204,17 @@ KirinoStatus KirinoCaption::feed(const KirinoPacketView &p, const KirinoCaptionF
   if (!kirino_b24::parse(group, observed, loop, parsed))
     return KIRINO_INVALID_DATA;
   bool management = (group.id & 15) == 0;
+  if (management) {
+    for (unsigned i = 0; i < observed.language_count; ++i) {
+      auto &language = observed.languages[i];
+      language.supported =
+          kirino_b24::language_supported(language, observed.management_tmd, config.profile);
+      if (config.profile == KIRINO_CAPTION_PROFILE_C)
+        language.supported &=
+            (group.id == 0 && observed.language_count == 1 && language.language_tag == 0) ||
+            (group.id == 0x20 && observed.language_count == 2);
+    }
+  }
   kirino_b24::TimeControl control;
   if (!kirino_b24::time_control(group, control)) {
     if (management || kind() || !kirino::caption::milliseconds(assembly_pts, pts))
@@ -266,7 +277,8 @@ KirinoStatus KirinoCaption::feed(const KirinoPacketView &p, const KirinoCaptionF
     ++content_revision;
     return KIRINO_OK;
   }
-  bool supported = !state.catalog.observed && tag == 0;
+  bool supported = !state.catalog.observed &&
+                   (tag == 0 || (config.profile == KIRINO_CAPTION_PROFILE_C && group.id == 0x22));
   for (unsigned i = 0; i < state.catalog.language_count; ++i)
     supported |=
         state.catalog.languages[i].language_tag == tag && state.catalog.languages[i].supported;
@@ -300,6 +312,8 @@ KirinoStatus KirinoCaption::feed(const KirinoPacketView &p, const KirinoCaptionF
     return KIRINO_INVALID_DATA;
   }
   if (status == DecodeStatus::kGotCaption && decoded.caption) {
+    if (config.profile == KIRINO_CAPTION_PROFILE_C && !state.catalog.observed)
+      decoded.caption->iso6392_language_code = 0;
     if (!parsed.complete)
       decoded.caption->flags = aribcaption::CaptionFlags(decoded.caption->flags |
                                                          aribcaption::kCaptionFlagsIncompleteText);

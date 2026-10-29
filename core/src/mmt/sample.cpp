@@ -22,7 +22,7 @@ Limits normalize(Limits value) {
   for (auto member :
        {&Limits::max_identity_bytes, &Limits::max_configuration_bytes, &Limits::max_payload_bytes,
         &Limits::max_resource_bytes, &Limits::max_subtitle_resources, &Limits::max_metadata_bytes,
-        &Limits::max_channel_positions})
+        &Limits::max_channel_positions, &Limits::max_parser_allocations})
     if (!(value.*member))
       value.*member = defaults.*member;
   return value;
@@ -118,6 +118,11 @@ const Limits &Budget::limits() const { return state_->limits; }
 Usage Budget::usage() const {
   std::lock_guard lock(state_->mutex);
   return state_->total;
+}
+
+Usage Budget::usage(StorageKind kind) const {
+  std::lock_guard lock(state_->mutex);
+  return state_->groups[static_cast<size_t>(kind)];
 }
 
 std::shared_ptr<const Reservation> Budget::reserve(StorageKind kind, size_t bytes,
@@ -257,6 +262,9 @@ KirinoStatus Sample::copy(Header header, std::shared_ptr<const TrackConfiguratio
     return KIRINO_CANCELLED;
   for (const auto &time : {header.pts, header.dts, header.duration})
     if (time.valid && (time.timescale <= 0 || time.epoch != header.epoch))
+      return KIRINO_INVALID_DATA;
+  for (const auto &time : {header.source_ntp, header.subtitle_reference_start_pts})
+    if (time && (!time->valid || time->timescale <= 0 || time->epoch != header.epoch))
       return KIRINO_INVALID_DATA;
   if ((header.duration.valid && header.duration.value < 0) ||
       (header.input_range && header.input_range->begin >= header.input_range->end))

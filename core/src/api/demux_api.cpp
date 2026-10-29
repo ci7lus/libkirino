@@ -10,11 +10,21 @@ extern "C" KirinoClockStamp kirino_packet_clock_stamp(const KirinoPacket *p) {
 }
 
 extern "C" KirinoStatus kirino_demux_clock_snapshot(KirinoDemux *d, KirinoClockSnapshot **out) {
+  if (d && d->mmt) {
+    if (out)
+      *out = nullptr;
+    return out ? KIRINO_UNSUPPORTED : KIRINO_INVALID_DATA;
+  }
   return kirino_analysis_clock_snapshot(d ? d->analysis.get() : nullptr, out);
 }
 
 extern "C" KirinoStatus kirino_demux_clock_publication(KirinoDemux *d,
                                                        KirinoClockPublication **out) {
+  if (d && d->mmt) {
+    if (out)
+      *out = nullptr;
+    return out ? KIRINO_UNSUPPORTED : KIRINO_INVALID_DATA;
+  }
   return kirino_analysis_clock_publication(d ? d->analysis.get() : nullptr, out);
 }
 
@@ -74,8 +84,12 @@ extern "C" KirinoStatus kirino_demux_catalog(KirinoDemux *demux, KirinoCatalog *
 }
 
 extern "C" void kirino_demux_cancel(KirinoDemux *demux) {
-  if (demux)
-    demux->io.cancel();
+  if (demux) {
+    if (demux->mmt)
+      demux->mmt->cancel();
+    else
+      demux->io.cancel();
+  }
 }
 
 extern "C" bool kirino_demux_catalog_changed(const KirinoDemux *demux,
@@ -123,6 +137,9 @@ extern "C" KirinoDemuxInputSupport kirino_demux_input_support(const KirinoInputI
     return KIRINO_DEMUX_INPUT_UNOBSERVED;
   if (info->state != KIRINO_INPUT_IDENTIFIED)
     return KIRINO_DEMUX_INPUT_UNRECOGNIZED;
+  if (info->outer == KIRINO_OUTER_TLV)
+    return info->inner == KIRINO_INNER_MMT ? KIRINO_DEMUX_INPUT_SUPPORTED
+                                           : KIRINO_DEMUX_INNER_UNSUPPORTED;
   if (info->outer != KIRINO_OUTER_TS188 && info->outer != KIRINO_OUTER_TS192 &&
       info->outer != KIRINO_OUTER_TS204)
     return KIRINO_DEMUX_TRANSPORT_UNSUPPORTED;
@@ -132,16 +149,28 @@ extern "C" KirinoDemuxInputSupport kirino_demux_input_support(const KirinoInputI
 
 extern "C" KirinoStatus kirino_demux_query_analysis(const KirinoDemux *demux,
                                                     KirinoAcquisitionSummary *out) {
+  if (demux && demux->mmt) {
+    if (out)
+      *out = {};
+    return out ? KIRINO_UNSUPPORTED : KIRINO_INVALID_DATA;
+  }
   return kirino_analysis_query(demux ? demux->analysis.get() : nullptr, out);
 }
 
 extern "C" KirinoStatus kirino_demux_analysis_snapshot(KirinoDemux *demux, uint32_t flags,
                                                        KirinoSISnapshot **out) {
+  if (demux && demux->mmt) {
+    if (out)
+      *out = nullptr;
+    return out ? KIRINO_UNSUPPORTED : KIRINO_INVALID_DATA;
+  }
   return kirino_analysis_snapshot(demux ? demux->analysis.get() : nullptr, flags, out);
 }
 
 extern "C" KirinoStatus kirino_demux_set_broadcast(KirinoDemux *demux, KirinoBroadcast *collector,
                                                    const KirinoBroadcastRequest *request) {
+  if (demux && demux->mmt)
+    return KIRINO_UNSUPPORTED;
   return kirino_analysis_set_broadcast(demux ? demux->analysis.get() : nullptr, collector, request);
 }
 
@@ -152,6 +181,8 @@ extern "C" const KirinoDemuxRunView *kirino_packet_run(const KirinoPacket *p) {
 extern "C" KirinoStatus kirino_demux_seal_run(KirinoDemux *demux, uint64_t id) {
   if (!demux || !id)
     return KIRINO_INVALID_DATA;
+  if (demux->mmt)
+    return KIRINO_UNSUPPORTED;
   return boundary([&] { return demux->seal_run(id); });
 }
 
@@ -160,6 +191,8 @@ extern "C" KirinoStatus kirino_demux_poll_run_end(KirinoDemux *demux, KirinoDemu
     *out = {};
   if (!demux || !out)
     return KIRINO_INVALID_DATA;
+  if (demux->mmt)
+    return KIRINO_UNSUPPORTED;
   if (demux->run_ends.empty())
     return KIRINO_AGAIN;
   return boundary([&] {
@@ -177,6 +210,8 @@ extern "C" KirinoStatus kirino_demux_run_buffer_info(KirinoDemux *demux, uint64_
     *out = {};
   if (!demux || !out || !id)
     return KIRINO_INVALID_DATA;
+  if (demux->mmt)
+    return KIRINO_UNSUPPORTED;
   return boundary([&] { return demux->run_buffer_info(id, out); });
 }
 
@@ -184,6 +219,8 @@ extern "C" KirinoStatus kirino_demux_set_run_buffer_limit(KirinoDemux *demux, ui
                                                           uint64_t max_bytes) {
   if (!demux || !id)
     return KIRINO_INVALID_DATA;
+  if (demux->mmt)
+    return KIRINO_UNSUPPORTED;
   return boundary([&] { return demux->set_run_buffer_limit(id, max_bytes); });
 }
 
@@ -195,6 +232,8 @@ extern "C" KirinoStatus kirino_demux_run_at(KirinoDemux *demux, size_t index,
                                             KirinoDemuxRunView *out) {
   if (out)
     *out = {};
+  if (demux && demux->mmt)
+    return out ? KIRINO_UNSUPPORTED : KIRINO_INVALID_DATA;
   return demux && out ? demux->run_at(index, out) : KIRINO_INVALID_DATA;
 }
 
@@ -203,6 +242,8 @@ extern "C" KirinoStatus kirino_demux_retirement_late_bytes(KirinoDemux *demux, u
     *out = 0;
   if (!demux || !out)
     return KIRINO_INVALID_DATA;
+  if (demux->mmt)
+    return KIRINO_UNSUPPORTED;
   int64_t buffered = 0, late = 0;
   auto result = avformat_stream_retirement_status(demux->format, -1, &buffered, &late);
   if (result < 0)

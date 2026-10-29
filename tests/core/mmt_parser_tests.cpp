@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "catalog/catalog_internal.hpp"
+#include "check.hpp"
+#include "mmt/parser.hpp"
+#include "mmt_fixture.hpp"
+#include <future>
+#include <iostream>
+#include <thread>
+using namespace kirino::mmt;
+
+static std::vector<uint8_t> media_wire() {
+  auto bytes = mmt_fixture::discovery_stream();
+  mmt_fixture::append_video_access_unit(bytes, 1);
+  const auto add = [&](uint16_t id, uint32_t sequence, const std::vector<uint8_t> &data) {
+    auto packet =
+        mmt_fixture::tlv_for_mmtp(1, mmt_fixture::mmtp_packet(id, sequence, 100U << 16U, true,
+                                                              mmt_fixture::mpu_payload(1, data)));
+    bytes.insert(bytes.end(), packet.begin(), packet.end());
+  };
+  add(0xf310, 1, {0x11, 0x22});
+  add(0xf310, 2, {0x33, 0x44});
+  add(0xf330, 1, {0x30, 0x01, 0x00, 0x01, 0x04, 0x00, 0x03, 0x10, 0x00, 0x03, 'a', 'b', 'c'});
+  add(0xf330, 2, {0x30, 0x01, 0x01, 0x01, 0x10, 0x00, 0x03, 'd', 'e', 'f'});
+  return bytes;
+}
+
+static auto collect(bool split) {
+  auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{101});
+  Budget budget;
+  Parser parser({{101}, 1}, ids, 1, budget);
+  const auto wire = media_wire();
+  if (split) {
+    for (size_t i = 0; i < wire.size(); ++i)
+      CHECK_EQ(parser.feed(std::span(wire).subspan(i, 1), i), KIRINO_OK);
+  } else
+    CHECK_EQ(parser.feed(wire, 0), KIRINO_OK);
+  CHECK_EQ(parser.finish(), KIRINO_OK);
+  CHECK_EQ(parser.finish(), KIRINO_OK);
+  std::vector<std::shared_ptr<const Sample>> samples;
+  std::shared_ptr<const Sample> sample;
+  KirinoStatus status;
+  while ((status = parser.next(sample)) == KIRINO_OK)
+    samples.push_back(std::move(sample));
+  CHECK_EQ(status, KIRINO_END);
+  CHECK_EQ(samples.size(), 4u);
+  auto information = parser.information();
+  CHECK(information);
+  CHECK_EQ(information->services.size(), 1u);
+  CHECK_EQ(information->tracks.size(), 3u);
+  return samples;
+}
+
+static void split_input_preserves_owned_samples() {
+  const auto batch = collect(false), split = collect(true);
+  for (size_t i = 0; i < batch.size(); ++i) {
+    CHECK(batch[i]->payload == split[i]->payload);
+    CHECK_EQ(batch[i]->configuration->data.description.codec,
+             split[i]->configuration->data.description.codec);
+    CHECK_EQ(batch[i]->header.configuration_revision, split[i]->header.configuration_revision);
+    CHECK_EQ(batch[i]->header.pts.value, split[i]->header.pts.value);
+    CHECK_EQ(batch[i]->header.pts.timescale, split[i]->header.pts.timescale);
+    CHECK_EQ(batch[i]->header.dts.value, split[i]->header.dts.value);
+    CHECK_EQ(batch[i]->header.dts.timescale, split[i]->header.dts.timescale);
+    CHECK(!batch[i]->header.input_range);
+    CHECK(!batch[i]->resume);
+    CHECK(!batch[i]->header.duration.valid);
+    CHECK_EQ(batch[i]->configuration->data.description.time_base_den,
+             batch[i]->header.pts.timescale);
+  }
+  const auto caption = std::find_if(batch.begin(), batch.end(), [](const auto &sample) {
+    return sample->configuration->data.description.codec == KIRINO_CODEC_B62;
+  });
+  CHECK(caption != batch.end());
+  CHECK_EQ((*caption)->header.subtitle_timing_mode.value(), 2u);
+  CHECK_EQ((*caption)->configuration->data.description.component_tag, 0x1230u);
+  CHECK((*caption)->configuration->data.description.subtitle);
+  CHECK_EQ((*caption)->resources.size(), 1u);
+  CHECK((*caption)->payload == std::vector<uint8_t>({'a', 'b', 'c'}));
+  CHECK((*caption)->resources[0].bytes == std::vector<uint8_t>({'d', 'e', 'f'}));
+}
+
+static void cancel_reset_and_retained_owners_are_independent() {
+  Budget budget;
+  std::shared_ptr<const Sample> retained;
+  std::shared_ptr<const Information> information;
+  {
+    auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{102});
+    Parser parser({{102}, 1}, ids, 1, budget);
+    const auto wire = media_wire();
+    CHECK_EQ(parser.feed(wire, 0), KIRINO_OK);
+    CHECK_EQ(parser.next(retained), KIRINO_OK);
+    information = parser.information();
+    const auto first_id = retained->header.track.value;
+    const auto revision = retained->header.configuration_revision;
+    parser.cancel();
+    std::shared_ptr<const Sample> output = retained;
+    CHECK_EQ(parser.next(output), KIRINO_CANCELLED);
+    CHECK(!output);
+    CHECK(!parser.information());
+    CHECK_EQ(parser.finish(), KIRINO_CANCELLED);
+    CHECK_EQ(parser.reset({{102}, 2}), KIRINO_OK);
+    CHECK_EQ(parser.next(output), KIRINO_AGAIN);
+    const auto media_only = std::span(wire).subspan(mmt_fixture::discovery_stream().size());
+    CHECK_EQ(parser.feed(media_only, 10000), KIRINO_OK);
+    CHECK_EQ(parser.finish(), KIRINO_OK);
+    CHECK_EQ(parser.next(output), KIRINO_END);
+    CHECK_EQ(parser.reset({{102}, 3}), KIRINO_OK);
+    CHECK_EQ(parser.feed(wire, 0), KIRINO_OK);
+    CHECK_EQ(parser.next(output), KIRINO_OK);
+    CHECK_EQ(output->header.track.value, first_id);
+    CHECK(output->header.configuration_revision != revision);
+    CHECK_EQ(output->header.observation.acquisition_epoch, 3u);
+    CHECK_EQ(retained->header.observation.acquisition_epoch, 1u);
+  }
+  CHECK(!retained->payload.empty());
+  CHECK_EQ(information->tracks.size(), 3u);
+  CHECK_GT(budget.usage().bytes, 0u);
+  retained.reset();
+  information.reset();
+  CHECK_EQ(budget.usage().bytes, 0u);
+  CHECK_EQ(budget.usage().objects, 0u);
+}
+
+static void temporary_shortage_and_partial_eof_do_not_fabricate_samples() {
+  auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{103});
+  Parser parser({{103}, 1}, ids, 1, Budget{});
+  const auto wire = media_wire();
+  const auto discovery_size = mmt_fixture::discovery_stream().size();
+  CHECK_EQ(parser.feed(std::span(wire).first(discovery_size + 3), 0), KIRINO_OK);
+  std::shared_ptr<const Sample> output;
+  CHECK_EQ(parser.next(output), KIRINO_AGAIN);
+  CHECK_EQ(parser.finish(), KIRINO_OK);
+  CHECK_EQ(parser.next(output), KIRINO_END);
+  CHECK_EQ(parser.reset({{103}, 2}), KIRINO_OK);
+  CHECK_EQ(parser.feed(std::span(wire).first(discovery_size), 0), KIRINO_OK);
+  auto first = parser.information();
+  CHECK_EQ(parser.feed(std::span(wire).first(discovery_size), discovery_size), KIRINO_OK);
+  CHECK(parser.information() == first);
+  CHECK_EQ(parser.next(output), KIRINO_AGAIN);
+  CHECK_EQ(parser.feed(std::span(wire).subspan(discovery_size), discovery_size * 2), KIRINO_OK);
+  CHECK_EQ(parser.next(output), KIRINO_OK);
+}
+
+static void admission_and_coordinate_failures_are_terminal() {
+  auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{104});
+  Limits limits;
+  limits.samples.objects = 1;
+  Budget budget(limits);
+  {
+    Parser parser({{104}, 1}, ids, 1, budget);
+    CHECK_EQ(parser.feed(media_wire(), 0), KIRINO_LIMIT);
+    CHECK(!parser.information());
+    std::shared_ptr<const Sample> output;
+    CHECK_EQ(parser.next(output), KIRINO_LIMIT);
+    CHECK_EQ(parser.finish(), KIRINO_LIMIT);
+    CHECK_EQ(parser.reset({{104}, 2}), KIRINO_OK);
+    const std::array<uint8_t, 1> byte{0x7f};
+    CHECK_EQ(parser.feed(byte, 0), KIRINO_OK);
+    CHECK_EQ(parser.feed(byte, 2), KIRINO_INVALID_DATA);
+    CHECK_EQ(parser.feed(byte, 1), KIRINO_INVALID_DATA);
+  }
+  CHECK_EQ(budget.usage().bytes, 0u);
+}
+
+static void missing_video_fragment_does_not_stop_audio() {
+  auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{105});
+  Parser parser({{105}, 1}, ids, 1, Budget{});
+  auto wire = mmt_fixture::discovery_stream();
+  const auto add = [&](uint16_t pid, uint32_t sequence, const std::vector<uint8_t> &payload) {
+    auto packet = mmt_fixture::tlv_for_mmtp(
+        1, mmt_fixture::mmtp_packet(pid, sequence, 100U << 16U, true, payload));
+    wire.insert(wire.end(), packet.begin(), packet.end());
+  };
+  add(0xf300, 1, mmt_fixture::fragmented_mpu_payload(1, 1, {0, 0, 0, 3, 2}));
+  add(0xf310, 1, mmt_fixture::mpu_payload(1, {0x11, 0x22}));
+  add(0xf300, 3, mmt_fixture::fragmented_mpu_payload(1, 3, {1, 0x80}));
+  add(0xf310, 2, mmt_fixture::mpu_payload(1, {0x33, 0x44}));
+  CHECK_EQ(parser.feed(wire, 0), KIRINO_OK);
+  CHECK_EQ(parser.finish(), KIRINO_OK);
+  std::shared_ptr<const Sample> sample;
+  size_t audio = 0;
+  KirinoStatus status;
+  while ((status = parser.next(sample)) == KIRINO_OK) {
+    CHECK_EQ(sample->configuration->data.description.codec, KIRINO_CODEC_AAC_LATM);
+    ++audio;
+  }
+  CHECK_EQ(status, KIRINO_END);
+  CHECK_EQ(audio, 2u);
+  const auto errors = parser.diagnostics();
+  CHECK_GT(errors.malformed + errors.discontinuities, 0u);
+}
+
+static void mpt_replacement_removes_and_rebinds_without_mutating_old_roots() {
+  auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{106});
+  Parser parser({{106}, 1}, ids, 1, Budget{});
+  const auto initial = mmt_fixture::discovery_stream();
+  CHECK_EQ(parser.feed(initial, 0), KIRINO_OK);
+  auto original = parser.information();
+  const auto audio = original->tracks[1];
+  const auto video = original->tracks[0];
+  auto changed_message = mmt_fixture::video_discovery_message(1);
+  auto replacement = mmt_fixture::signalling_tlv(3, 0, changed_message);
+  CHECK_EQ(parser.feed(replacement, initial.size()), KIRINO_OK);
+  auto replaced = parser.information();
+  CHECK_EQ(replaced->tracks.size(), 1u);
+  CHECK_EQ(original->tracks.size(), 3u);
+  CHECK_EQ(replaced->tracks[0]->data.description.track.value, video->data.description.track.value);
+  CHECK(replaced->tracks[0]->data.description.revision != video->data.description.revision);
+  CHECK_EQ(ids->mmt_track(1, audio->data.transport).id.value, 0u);
+  const std::array<uint8_t, 4> package_pattern{0xfc, 2, 0, 0x65};
+  auto package = std::search(changed_message.begin(), changed_message.end(),
+                             package_pattern.begin(), package_pattern.end());
+  CHECK(package != changed_message.end());
+  package[3] = 0x66;
+  auto rebound = mmt_fixture::signalling_tlv(4, 0, changed_message);
+  CHECK_EQ(parser.feed(rebound, initial.size() + replacement.size()), KIRINO_OK);
+  auto current = parser.information();
+  CHECK_EQ(current->services.size(), 1u);
+  CHECK_EQ(current->services[0].transport.package.back(), 0x66u);
+  CHECK(current->tracks[0]->data.description.track.value != video->data.description.track.value);
+  CHECK_EQ(ids->mmt_track(1, video->data.transport).id.value, 0u);
+  CHECK_EQ(video->data.transport.service.package.back(), 0x65u);
+}
+
+static void failed_replacement_publishes_no_partial_information() {
+  Limits limits;
+  limits.catalog.objects = 6;
+  Budget budget(limits);
+  auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{107});
+  {
+    Parser parser({{107}, 1}, ids, 1, budget);
+    const auto initial = mmt_fixture::discovery_stream();
+    CHECK_EQ(parser.feed(initial, 0), KIRINO_OK);
+    auto original = parser.information();
+    auto replacement = mmt_fixture::signalling_tlv(3, 0, mmt_fixture::video_discovery_message(1));
+    CHECK_EQ(parser.feed(replacement, initial.size()), KIRINO_LIMIT);
+    CHECK(!parser.information());
+    CHECK_EQ(original->tracks.size(), 3u);
+    CHECK_EQ(original->tracks[0]->data.transport.service.package.back(), 0x65u);
+    CHECK_EQ(ids->mmt_track(1, original->tracks[0]->data.transport).id.value, 0u);
+    CHECK_LE(budget.usage(StorageKind::catalog).objects, limits.catalog.objects);
+  }
+  CHECK_EQ(budget.usage().bytes, 0u);
+}
+
+static void oversized_access_unit_is_refused() {
+  auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{108});
+  Limits limits;
+  limits.max_payload_bytes = 8;
+  Budget budget(limits);
+  {
+    Parser parser({{108}, 1}, ids, 1, budget);
+    CHECK_EQ(parser.feed(media_wire(), 0), KIRINO_LIMIT);
+    std::shared_ptr<const Sample> sample;
+    CHECK_EQ(parser.next(sample), KIRINO_LIMIT);
+    CHECK(!sample);
+  }
+  CHECK_EQ(budget.usage().bytes, 0u);
+}
+
+static void cancellation_stops_cpu_parsing_at_bounded_feed_units() {
+  auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{109});
+  Parser parser({{109}, 1}, ids, 1, Budget{});
+  std::vector<uint8_t> wire;
+  for (size_t i = 0; i < 65536; ++i)
+    wire.insert(wire.end(), {0x7f, 0xff, 0, 0});
+  std::promise<void> fed;
+  auto first_feed = fed.get_future();
+  auto worker = std::async(std::launch::async, [&] {
+    uint64_t offset = 0;
+    auto status = parser.feed(wire, offset);
+    fed.set_value();
+    while (status == KIRINO_OK) {
+      offset += wire.size();
+      status = parser.feed(wire, offset);
+    }
+    return status;
+  });
+  first_feed.wait();
+  parser.cancel();
+  CHECK(worker.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+  CHECK_EQ(worker.get(), KIRINO_CANCELLED);
+}
+
+int main() {
+  try {
+    split_input_preserves_owned_samples();
+    cancel_reset_and_retained_owners_are_independent();
+    temporary_shortage_and_partial_eof_do_not_fabricate_samples();
+    admission_and_coordinate_failures_are_terminal();
+    missing_video_fragment_does_not_stop_audio();
+    mpt_replacement_removes_and_rebinds_without_mutating_old_roots();
+    failed_replacement_publishes_no_partial_information();
+    oversized_access_unit_is_refused();
+    cancellation_stops_cpu_parsing_at_bounded_feed_units();
+  } catch (const std::exception &error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}

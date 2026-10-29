@@ -5,6 +5,8 @@
 #include <climits>
 
 KirinoStatus KirinoDemux::seek_byte(uint64_t requested, KirinoByteSeekResult *out) {
+  if (mmt)
+    return KIRINO_UNSUPPORTED;
   const auto info = io.info();
   if (io.interrupted())
     return io.status();

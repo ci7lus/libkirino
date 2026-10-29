@@ -4,6 +4,8 @@
 #include "catalog/catalog_internal.hpp"
 #include "io/source_internal.hpp"
 #include "kirino/demux.h"
+#include "mmt/parser.hpp"
+#include "mmt_demux.hpp"
 #include "timing/dvr_clock.hpp"
 #include "timing/recording_observation.hpp"
 extern "C" {
@@ -67,6 +69,8 @@ struct KirinoPacket {
 
   std::shared_ptr<const kirino::demux::Run> run;
   std::shared_ptr<const KirinoClockEvidence> clock;
+  std::shared_ptr<const kirino::mmt::Reservation> mmt_reservation;
+  std::shared_ptr<const kirino::mmt::Sample> mmt_sample;
 
   ~KirinoPacket() { av_packet_free(&native); }
 };
@@ -77,6 +81,8 @@ struct KirinoCatalog {
   std::vector<KirinoServiceView> services;
   std::vector<KirinoTrackView> tracks;
   std::vector<std::vector<uint8_t>> configs;
+  std::shared_ptr<const kirino::mmt::Reservation> mmt_reservation;
+  std::shared_ptr<const kirino::mmt::Information> mmt_information;
 };
 
 struct KirinoDemux {
@@ -90,6 +96,7 @@ struct KirinoDemux {
   std::shared_ptr<kirino::analysis::Budget> catalog_budget;
   std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input{nullptr,
                                                                       kirino_input_release};
+  std::unique_ptr<kirino::demux::MMTDemux> mmt;
   std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> analysis{
       nullptr, kirino_analysis_destroy};
   AVFormatContext *format = nullptr;

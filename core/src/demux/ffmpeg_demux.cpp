@@ -201,6 +201,19 @@ KirinoStatus KirinoDemux::initialize() {
     return probed == KIRINO_END && info.observed_bytes ? KIRINO_UNSUPPORTED : probed;
   if (kirino_demux_input_support(&info) != KIRINO_DEMUX_INPUT_SUPPORTED)
     return KIRINO_UNSUPPORTED;
+  if (info.outer == KIRINO_OUTER_TLV && info.inner == KIRINO_INNER_MMT) {
+    if (dvr_binding)
+      return KIRINO_UNSUPPORTED;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+    if (elapsed >= config.max_prepare_milliseconds)
+      return KIRINO_LIMIT;
+    auto remaining = config;
+    remaining.max_prepare_milliseconds -= static_cast<uint32_t>(elapsed);
+    mmt = std::make_unique<kirino::demux::MMTDemux>(*input, remaining, kirino::mmt::Budget{});
+    return mmt->initialize();
+  }
   if (dvr_binding) {
     if (info.inner != KIRINO_INNER_TS ||
         !kirino::time::valid_dvr_clock(*dvr_binding, info.source, config.service_id) ||
@@ -337,6 +350,8 @@ KirinoStatus KirinoDemux::initialize() {
 }
 
 KirinoStatus KirinoDemux::next(KirinoPacket **output) {
+  if (mmt)
+    return mmt->next(output);
   if (config.inspection == KIRINO_INSPECTION_HEADERS_ONLY)
     return KIRINO_UNSUPPORTED;
   if (io.interrupted())
@@ -535,6 +550,8 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
 }
 
 std::unique_ptr<KirinoCatalog> KirinoDemux::catalog() {
+  if (mmt)
+    return mmt->catalog();
   auto result = std::make_unique<KirinoCatalog>();
   std::unique_ptr<KirinoMediaCatalog, decltype(&kirino_media_catalog_release)> metadata(
       media_catalog(), kirino_media_catalog_release);
@@ -599,6 +616,8 @@ std::unique_ptr<KirinoCatalog> KirinoDemux::catalog() {
 }
 
 bool KirinoDemux::catalog_changed(const KirinoCatalog &snapshot) const noexcept {
+  if (mmt)
+    return mmt->catalog_changed(snapshot);
   if (!media_cache || snapshot.view.epoch != epoch ||
       snapshot.view.selected_service.source.value !=
           media_cache->view.selected_service.source.value ||
@@ -645,6 +664,8 @@ bool KirinoDemux::catalog_changed(const KirinoCatalog &snapshot) const noexcept 
 
 KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual,
                                uint32_t lookup_milliseconds) {
+  if (mmt)
+    return KIRINO_UNSUPPORTED;
   if (config.inspection == KIRINO_INSPECTION_HEADERS_ONLY)
     return KIRINO_UNSUPPORTED;
   if (io.interrupted())
@@ -686,6 +707,10 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual,
 
 extern "C" void kirino_demux_suspend_read_deadline(KirinoDemux *demux, bool suspended) {
   if (demux) {
+    if (demux->mmt) {
+      demux->mmt->suspend_deadline(suspended);
+      return;
+    }
     demux->suspend_acquisition(suspended);
     demux->io.suspend_deadline(suspended);
   }

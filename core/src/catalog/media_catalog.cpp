@@ -150,6 +150,8 @@ void kirino::catalog::enrich(KirinoMediaTrackView &t, const AVCodecParameters &p
 }
 
 KirinoMediaCatalog *KirinoDemux::media_catalog() {
+  if (mmt)
+    throw kirino::api::Error{KIRINO_UNSUPPORTED};
   auto programs = io.programs();
   if (!programs)
     throw kirino::api::Error{KIRINO_INVALID_DATA};

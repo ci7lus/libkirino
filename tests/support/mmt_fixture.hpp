@@ -190,6 +190,28 @@ inline std::vector<std::uint8_t> discovery_message() {
   return pa;
 }
 
+inline std::vector<std::uint8_t>
+video_discovery_message(const std::optional<std::uint32_t> mpu_sequence) {
+  std::vector<std::uint8_t> descriptors;
+  descriptor(descriptors, 0x8011, {0x00, 0x00});
+  descriptor(descriptors, 0x8010, {0, 0, 0, 0, 0, 'j', 'p', 'n'});
+  if (mpu_sequence.has_value()) {
+    timing_descriptors(descriptors, *mpu_sequence, 180000);
+  }
+
+  std::vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x65, 0x00, 0x00, 1};
+  asset(mpt_body, 0xf300, "hev1", descriptors);
+  std::vector<std::uint8_t> mpt{0x20, 8};
+  append_u16(mpt, mpt_body.size());
+  mpt.insert(mpt.end(), mpt_body.begin(), mpt_body.end());
+
+  std::vector<std::uint8_t> pa{0x00, 0x00, 0x00};
+  append_u32(pa, 1 + mpt.size());
+  pa.push_back(0);
+  pa.insert(pa.end(), mpt.begin(), mpt.end());
+  return pa;
+}
+
 inline std::vector<std::uint8_t> signalling_mmtp(const std::uint32_t sequence,
                                                  const std::uint8_t flags,
                                                  const std::vector<std::uint8_t> &body,
@@ -373,6 +395,14 @@ inline std::vector<std::uint8_t> mpu_payload(const std::uint32_t mpu_sequence,
   result.push_back(0);
   result.push_back(0);
   result.insert(result.end(), mfu.begin(), mfu.end());
+  return result;
+}
+
+inline std::vector<std::uint8_t> fragmented_mpu_payload(const std::uint32_t mpu_sequence,
+                                                        const std::uint8_t fragmentation,
+                                                        const std::vector<std::uint8_t> &piece) {
+  auto result = mpu_payload(mpu_sequence, piece);
+  result[2] = static_cast<std::uint8_t>(0x28U | (fragmentation << 1U));
   return result;
 }
 

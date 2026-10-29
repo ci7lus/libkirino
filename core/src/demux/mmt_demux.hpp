@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include "kirino/demux.h"
+#include "mmt/parser.hpp"
+#include <memory>
+
+namespace kirino::demux {
+class MMTDemux final {
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+
+public:
+  MMTDemux(KirinoInput &, const KirinoDemuxConfig &, mmt::Budget);
+  ~MMTDemux();
+  KirinoStatus initialize();
+  KirinoStatus next(KirinoPacket **);
+  void cancel() noexcept;
+  void suspend_deadline(bool);
+  std::unique_ptr<KirinoCatalog> catalog() const;
+  bool catalog_changed(const KirinoCatalog &) const noexcept;
+};
+} // namespace kirino::demux

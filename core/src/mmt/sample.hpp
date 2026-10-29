@@ -30,6 +30,7 @@ struct Limits {
   size_t max_subtitle_resources = 32;
   size_t max_metadata_bytes = 1024 * 1024;
   size_t max_channel_positions = 32;
+  size_t max_parser_allocations = 4096;
 };
 enum class StorageKind { parser, catalog, sample, index, caption, count };
 
@@ -48,6 +49,7 @@ public:
   explicit Budget(const Limits & = {});
   const Limits &limits() const;
   Usage usage() const;
+  Usage usage(StorageKind) const;
   std::shared_ptr<const Reservation> reserve(StorageKind, size_t bytes, size_t caption_bytes = 0);
 };
 enum class HDRKind { mastering_display, content_light, dynamic };
@@ -55,6 +57,20 @@ enum class HDRKind { mastering_display, content_light, dynamic };
 struct HDRMetadata {
   HDRKind kind;
   std::vector<uint8_t> bytes;
+};
+
+struct SubtitleConfiguration {
+  uint8_t tag = 0, info_version = 0, type = 0, format = 0;
+  uint8_t operation_mode = 0, timing_mode = 0, display_mode = 0;
+  uint8_t resolution = 0, compression_type = 0, reference_start_leap_indicator = 0;
+  std::optional<uint32_t> start_mpu_sequence_number;
+  std::optional<uint64_t> reference_start_ntp;
+};
+
+struct AudioConfiguration {
+  uint8_t stream_content = 0, component_type = 0, stream_type = 0, simulcast_group_tag = 0;
+  bool es_multi_lingual = false;
+  uint8_t quality_indicator = 0, sampling_rate_code = 0;
 };
 
 class TrackConfiguration {
@@ -78,6 +94,9 @@ public:
     KirinoCaptionFormat caption_format = KIRINO_CAPTION_FORMAT_UNKNOWN;
     KirinoCaptionProfile caption_profile = KIRINO_CAPTION_PROFILE_UNKNOWN;
     KirinoCaptionPlane caption_plane = KIRINO_CAPTION_PLANE_UNKNOWN;
+    uint16_t component_tag = 0;
+    std::optional<AudioConfiguration> mmt_audio;
+    std::optional<SubtitleConfiguration> subtitle;
   };
 
   struct HDRView {
@@ -153,6 +172,9 @@ public:
     bool random_access = false, discontinuity = false, corrupt = false;
     std::optional<Range> input_range;
     std::optional<uint64_t> restart_candidate;
+    std::optional<KirinoTime> source_ntp, subtitle_reference_start_pts;
+    std::optional<uint32_t> mpu_sequence_number;
+    std::optional<uint8_t> subtitle_timing_mode;
   };
 
   struct ResourceView {

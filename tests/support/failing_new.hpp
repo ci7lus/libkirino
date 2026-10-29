@@ -13,7 +13,7 @@ inline void arm(size_t bytes, size_t skip = 0) {
   match_count = 0;
 }
 
-inline void *allocate(size_t bytes) {
+inline void maybe_fail(size_t bytes) {
   if (bytes && next_size.load() == bytes) {
     ++match_count;
     if (skip_matches.load())
@@ -24,7 +24,19 @@ inline void *allocate(size_t bytes) {
         throw std::bad_alloc{};
     }
   }
+}
+
+inline void *allocate(size_t bytes) {
+  maybe_fail(bytes);
   if (auto value = std::malloc(bytes ? bytes : 1))
+    return value;
+  throw std::bad_alloc{};
+}
+
+inline void *allocate_aligned(size_t bytes, size_t alignment) {
+  maybe_fail(bytes);
+  void *value = nullptr;
+  if (!::posix_memalign(&value, alignment, bytes ? bytes : 1))
     return value;
   throw std::bad_alloc{};
 }
@@ -37,3 +49,15 @@ void *operator new[](size_t bytes) { return allocation_failure::allocate(bytes);
 void operator delete(void *value) noexcept { std::free(value); }
 
 void operator delete[](void *value) noexcept { std::free(value); }
+
+void *operator new(size_t bytes, std::align_val_t alignment) {
+  return allocation_failure::allocate_aligned(bytes, static_cast<size_t>(alignment));
+}
+
+void *operator new[](size_t bytes, std::align_val_t alignment) {
+  return allocation_failure::allocate_aligned(bytes, static_cast<size_t>(alignment));
+}
+
+void operator delete(void *value, std::align_val_t) noexcept { std::free(value); }
+
+void operator delete[](void *value, std::align_val_t) noexcept { std::free(value); }

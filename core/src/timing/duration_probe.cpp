@@ -511,6 +511,8 @@ extern "C" KirinoStatus kirino_demux_time_info(const KirinoDemux *d, KirinoRecor
     *out = {};
   if (!d || !out)
     return KIRINO_INVALID_DATA;
+  if (d->mmt)
+    return KIRINO_UNSUPPORTED;
   return kirino::api::boundary([&] {
     *out = d->recording_time_info();
     return KIRINO_OK;
@@ -790,6 +792,8 @@ extern "C" KirinoStatus kirino_demux_probe_time_info(KirinoDemux *demux, const K
                                                      const KirinoRecordingProbeConfig *requested) {
   if (!demux || !source)
     return KIRINO_INVALID_DATA;
+  if (demux->mmt)
+    return KIRINO_UNSUPPORTED;
   return kirino::api::boundary([&] {
     auto c = requested ? *requested : KirinoRecordingProbeConfig{};
     auto identity = kirino_analysis_identity(demux->analysis.get());

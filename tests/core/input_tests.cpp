@@ -267,7 +267,7 @@ void prefix_observed_once_and_actual_seek() {
   CHECK_EQ(p.observation.acquisition_epoch, before_size_query);
 }
 
-void non_ts_has_no_backend() {
+void tlv_without_mmt_has_no_backend() {
   fixture::Bytes bytes;
   for (unsigned n = 0; n < 3; ++n)
     bytes.insert(bytes.end(), {0x7f, 0xff, 0, 1, 0xff});
@@ -280,7 +280,7 @@ void non_ts_has_no_backend() {
   KirinoInputInfo info{};
   kirino_demux_input_info(&demux, &info);
   CHECK_EQ(info.outer, KIRINO_OUTER_TLV);
-  CHECK_EQ(kirino_demux_input_support(&info), KIRINO_DEMUX_TRANSPORT_UNSUPPORTED);
+  CHECK_EQ(kirino_demux_input_support(&info), KIRINO_DEMUX_INNER_UNSUPPORTED);
   memory.position = 0;
   KirinoDemux *raw = nullptr;
   KirinoInputInfo failed{};
@@ -394,7 +394,7 @@ int main() {
     demux_cancel_wakes_active_read();
     error_classification_after_eof();
     prefix_observed_once_and_actual_seek();
-    non_ts_has_no_backend();
+    tlv_without_mmt_has_no_backend();
     live_reads_continue_after_si_budget();
     public_seek_starts_acquisition();
     size_and_seek_use_current_capabilities();

@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include "catalog/mmt_identity.hpp"
+#include "kirino/catalog.h"
+#include <memory>
+#include <optional>
+#include <span>
+#include <vector>
+
+namespace kirino::mmt {
+struct Range {
+  uint64_t begin, end;
+};
+
+struct ByteLimit {
+  size_t bytes, objects;
+};
+
+struct Limits {
+  ByteLimit parser{64 * 1024 * 1024, 256};
+  ByteLimit catalog{8 * 1024 * 1024, 256};
+  ByteLimit samples{64 * 1024 * 1024, 64};
+  ByteLimit index{8 * 1024 * 1024, 65536};
+  ByteLimit captions{16 * 1024 * 1024, 64};
+  ByteLimit caller_retention{128 * 1024 * 1024, 1024};
+  size_t max_identity_bytes = 1024;
+  size_t max_configuration_bytes = 1024 * 1024;
+  size_t max_payload_bytes = 16 * 1024 * 1024;
+  size_t max_resource_bytes = 4 * 1024 * 1024;
+  size_t max_subtitle_resources = 32;
+  size_t max_metadata_bytes = 1024 * 1024;
+  size_t max_channel_positions = 32;
+};
+enum class StorageKind { parser, catalog, sample, index, caption, count };
+
+struct Usage {
+  size_t bytes = 0, objects = 0, peak_bytes = 0;
+};
+struct BudgetState;
+class Reservation;
+
+class Budget {
+  friend class Sample;
+  friend class TrackConfiguration;
+  std::shared_ptr<BudgetState> state_;
+
+public:
+  explicit Budget(const Limits & = {});
+  const Limits &limits() const;
+  Usage usage() const;
+  std::shared_ptr<const Reservation> reserve(StorageKind, size_t bytes, size_t caption_bytes = 0);
+};
+enum class HDRKind { mastering_display, content_light, dynamic };
+
+struct HDRMetadata {
+  HDRKind kind;
+  std::vector<uint8_t> bytes;
+};
+
+class TrackConfiguration {
+  friend class Sample;
+  std::shared_ptr<const Reservation> reservation_;
+
+public:
+  struct Description {
+    KirinoTrackID track{};
+    KirinoServiceID service{};
+    KirinoObservationID observation{};
+    uint64_t revision = 0;
+    KirinoCodec codec = KIRINO_CODEC_UNKNOWN;
+    KirinoMediaKind kind = KIRINO_MEDIA_UNKNOWN;
+    KirinoPayloadFormat framing = KIRINO_PAYLOAD_UNKNOWN;
+    int32_t time_base_num = 0, time_base_den = 0;
+    KirinoVideoMetadata video{};
+    uint8_t bit_depth = 0;
+    KirinoChromaLocation chroma = KIRINO_CHROMA_UNKNOWN;
+    KirinoAudioMetadata audio{};
+    KirinoCaptionFormat caption_format = KIRINO_CAPTION_FORMAT_UNKNOWN;
+    KirinoCaptionProfile caption_profile = KIRINO_CAPTION_PROFILE_UNKNOWN;
+    KirinoCaptionPlane caption_plane = KIRINO_CAPTION_PLANE_UNKNOWN;
+  };
+
+  struct HDRView {
+    HDRKind kind;
+    std::span<const uint8_t> bytes;
+  };
+
+  struct View {
+    Description description;
+    uint32_t context_id = 0;
+    uint16_t packet_id = 0;
+    std::span<const uint8_t> package, asset, codec;
+    std::span<const HDRView> hdr;
+    std::span<const KirinoAudioChannel> channel_positions;
+    std::span<const KirinoLanguageView> languages;
+  };
+
+  struct Data {
+    Description description;
+    catalog::MMTTrackKey transport;
+    uint16_t packet_id = 0;
+    std::vector<uint8_t> codec;
+    std::vector<HDRMetadata> hdr;
+    std::vector<KirinoAudioChannel> channel_positions;
+    std::vector<KirinoLanguageView> languages;
+  };
+
+  const Data data;
+  KirinoTrackView track_view() const;
+  static KirinoStatus copy(const View &, Budget &, std::shared_ptr<const TrackConfiguration> &);
+  TrackConfiguration(const TrackConfiguration &) = delete;
+  TrackConfiguration &operator=(const TrackConfiguration &) = delete;
+
+private:
+  TrackConfiguration(Data, std::shared_ptr<const Reservation>);
+};
+class Index;
+
+class ResumeProof {
+  friend class Index;
+  KirinoObservationID observation_{};
+  Range range_{};
+  KirinoTrackID track_{};
+  uint64_t revision_ = 0;
+  std::shared_ptr<const Reservation> reservation_;
+  ResumeProof() = default;
+
+public:
+  KirinoObservationID observation() const { return observation_; }
+
+  Range raw_range() const { return range_; }
+
+  KirinoTrackID track() const { return track_; }
+
+  uint64_t configuration_revision() const { return revision_; }
+};
+
+struct SubtitleResource {
+  uint8_t subsample_number, data_type;
+  std::vector<uint8_t> bytes;
+};
+
+class Sample {
+  std::shared_ptr<const Reservation> reservation_;
+
+public:
+  struct Header {
+    KirinoObservationID observation{};
+    KirinoTrackID track{};
+    uint64_t configuration_revision = 0, epoch = 0;
+    KirinoTime pts{}, dts{}, duration{};
+    uint64_t decode_order = 0;
+    bool random_access = false, discontinuity = false, corrupt = false;
+    std::optional<Range> input_range;
+    std::optional<uint64_t> restart_candidate;
+  };
+
+  struct ResourceView {
+    uint8_t subsample_number, data_type;
+    std::span<const uint8_t> bytes;
+  };
+
+  struct BodyView {
+    std::span<const uint8_t> payload;
+    std::span<const ResourceView> resources;
+  };
+
+  const Header header;
+  const std::shared_ptr<const TrackConfiguration> configuration;
+  const std::vector<uint8_t> payload;
+  const std::vector<SubtitleResource> resources;
+  const std::shared_ptr<const ResumeProof> resume;
+  static KirinoStatus copy(Header, std::shared_ptr<const TrackConfiguration>, BodyView,
+                           std::shared_ptr<const ResumeProof>, Budget &,
+                           std::shared_ptr<const Sample> &);
+  Sample(const Sample &) = delete;
+  Sample &operator=(const Sample &) = delete;
+
+private:
+  Sample(Header, std::shared_ptr<const TrackConfiguration>, std::vector<uint8_t>,
+         std::vector<SubtitleResource>, std::shared_ptr<const ResumeProof>,
+         std::shared_ptr<const Reservation>);
+};
+} // namespace kirino::mmt

@@ -87,7 +87,9 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
           if status == KIRINO_END {
             _ = kirino_decoder_drain(decoder)
           } else if status == KIRINO_OK, let packet {
-            if kirino_packet_view(packet)!.pointee.track_id == track.track_id {
+            if kirino_packet_view(packet)!.pointee.track.value == track.id.value
+              && kirino_packet_view(packet)!.pointee.track.source.value == track.id.source.value
+            {
               _ = kirino_decoder_send(decoder, packet)
             }
             kirino_packet_release(packet)

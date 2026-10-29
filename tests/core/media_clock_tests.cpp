@@ -36,7 +36,7 @@ static void owned_provenance(const char *name, bool clock_enabled = true) {
       continue;
     KirinoDecoder *decoder = nullptr;
     CHECK_EQ(kirino_decoder_create(&t, nullptr, &decoder), KIRINO_OK);
-    decoders.emplace(t.track_id,
+    decoders.emplace(t.id.value,
                      Owned<KirinoDecoder, kirino_decoder_destroy>(decoder, kirino_decoder_destroy));
   }
   size_t packets = 0, proved_packets = 0, frames = 0, proved_frames = 0;
@@ -70,7 +70,7 @@ static void owned_provenance(const char *name, bool clock_enabled = true) {
       break;
     CHECK_EQ(status, KIRINO_OK);
     Owned<KirinoPacket, kirino_packet_release> packet(p, kirino_packet_release);
-    auto found = decoders.find(kirino_packet_view(p)->track_id);
+    auto found = decoders.find(kirino_packet_view(p)->track.value);
     if (found == decoders.end())
       continue;
     ++packets;

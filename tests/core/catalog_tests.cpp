@@ -177,7 +177,7 @@ static void audio_headers_do_not_follow_reused_pid() {
   CHECK_EQ(demux->inspect_header_packet(), KIRINO_OK);
   auto second = catalog(demux.get());
   const auto &current = kirino_media_catalog_view(second.get())->tracks[0];
-  CHECK_EQ(old.ts.pid, current.ts.pid);
+  CHECK_EQ(old.transport.value.ts.pid, current.transport.value.ts.pid);
   CHECK(old.id.value != current.id.value);
   CHECK_EQ(current.audio.layout, KIRINO_AUDIO_LAYOUT_UNKNOWN);
   CHECK_EQ(old.audio.layout, KIRINO_AUDIO_DUAL_MONO);
@@ -221,9 +221,9 @@ static void opaque_owned_catalog() {
     const auto &t = v.tracks[n];
     CHECK_EQ(t.id.source.value, v.source.value);
     CHECK_GT(t.id.value, 8191);
-    CHECK(t.id.value != t.ts.pid);
+    CHECK(t.id.value != t.transport.value.ts.pid);
     CHECK_GT(t.observed_offset, 0);
-    CHECK_EQ(t.format, KIRINO_TRACK_FORMAT_TS);
+    CHECK_EQ(t.transport.kind, KIRINO_TRANSPORT_TS);
     CHECK(t.selection.state != KIRINO_CAPABILITY_AVAILABLE);
   }
   auto unchanged = catalog(raw);
@@ -231,7 +231,7 @@ static void opaque_owned_catalog() {
   CHECK_EQ(first.get(), unchanged.get());
   kirino_media_catalog_retain(first.get());
   demux.reset();
-  CHECK_EQ(v.tracks[0].ts.service_id, 100);
+  CHECK_EQ(v.tracks[0].transport.value.ts.service_id, 100);
   kirino_media_catalog_release(first.get());
 }
 
@@ -482,7 +482,16 @@ static void observer_limit_recovers_after_release() {
 }
 
 static void decoder_trace_positive_control() {
-  KirinoTrackView track{100, 0x101, KIRINO_CODEC_AAC, KIRINO_MEDIA_AUDIO, 1, 90000, nullptr, 0};
+  KirinoTrackView track{};
+  track.id = {{1}, 0x100000001};
+  track.service = {{1}, 0x100000000};
+  track.observation = {{1}, 1};
+  track.configuration_revision = 1;
+  track.codec = KIRINO_CODEC_AAC;
+  track.kind = KIRINO_MEDIA_AUDIO;
+  track.framing = KIRINO_PAYLOAD_AAC_ADTS;
+  track.time_base_num = 1;
+  track.time_base_den = 90000;
   KirinoDecoder *decoder = nullptr;
   CHECK_EQ(kirino_decoder_create(&track, nullptr, &decoder), KIRINO_OK);
   CHECK_EQ(kirino_decoder_drain(decoder), KIRINO_OK);
@@ -523,8 +532,8 @@ static void si_consumer_quotas_do_not_starve_playback_catalog() {
       auto &view = *kirino_media_catalog_view(current.get());
       for (size_t i = 0; i < view.track_count; ++i) {
         CHECK_GT(view.tracks[i].id.value, 0);
-        before |= view.tracks[i].ts.pid == 0x100;
-        after |= view.tracks[i].ts.pid == 0x300;
+        before |= view.tracks[i].transport.value.ts.pid == 0x100;
+        after |= view.tracks[i].transport.value.ts.pid == 0x300;
       }
       KirinoPacket *packet = nullptr;
       auto status = kirino_demux_next(raw, &packet);

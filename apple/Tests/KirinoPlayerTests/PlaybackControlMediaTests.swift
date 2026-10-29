@@ -48,7 +48,7 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
         }
         let track = tracks[trackIndex]
         selectedID = track.id
-        if trackIndex == 1 { inputAssertEqual(track.ts?.pid, 0x102) }
+        if trackIndex == 1 { inputAssertEqual(track.transport.tsInformation?.pid, 0x102) }
         worker.selectAudio(
           AudioSelectionCommand(
             sourceID: catalog.sourceID, requestRevision: 1,

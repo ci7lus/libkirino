@@ -19,7 +19,16 @@ static fixture::Bytes load(const char *name, bool acceptance = false) {
 }
 
 static void positive_control() {
-  KirinoTrackView t{1, 0x101, KIRINO_CODEC_AAC, KIRINO_MEDIA_AUDIO, 1, 90000, nullptr, 0};
+  KirinoTrackView t{};
+  t.id = {{1}, 0x100000001};
+  t.service = {{1}, 0x100000000};
+  t.observation = {{1}, 1};
+  t.configuration_revision = 1;
+  t.codec = KIRINO_CODEC_AAC;
+  t.kind = KIRINO_MEDIA_AUDIO;
+  t.framing = KIRINO_PAYLOAD_AAC_ADTS;
+  t.time_base_num = 1;
+  t.time_base_den = 90000;
   KirinoDecoder *d = nullptr;
   CHECK_EQ(kirino_decoder_create(&t, nullptr, &d), KIRINO_OK);
   CHECK_EQ(kirino_decoder_drain(d), KIRINO_OK);

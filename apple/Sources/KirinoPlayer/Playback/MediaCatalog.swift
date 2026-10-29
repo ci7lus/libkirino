@@ -173,6 +173,45 @@ public struct TSTrackInformation: Sendable, Equatable {
     streamType = value.stream_type
   }
 }
+public enum CaptionFormat: Sendable, Equatable {
+  case unknown, b24, b62
+  init(_ value: KirinoCaptionFormat) {
+    switch value {
+    case KIRINO_CAPTION_FORMAT_B24: self = .b24
+    case KIRINO_CAPTION_FORMAT_B62: self = .b62
+    default: self = .unknown
+    }
+  }
+}
+public struct MMTTrackInformation: Sendable, Equatable {
+  public let contextID: UInt32
+  public let packageID: [UInt8]
+  public let assetID: [UInt8]
+  public let packetID: UInt16
+  init(_ value: KirinoMMTTrackView) {
+    contextID = value.context_id
+    packageID = Array(
+      UnsafeBufferPointer(start: value.package_id.data, count: value.package_id.size))
+    assetID = Array(UnsafeBufferPointer(start: value.asset_id.data, count: value.asset_id.size))
+    packetID = value.packet_id
+  }
+}
+public enum TrackTransport: Sendable, Equatable {
+  case unknown
+  case ts(TSTrackInformation)
+  case mmt(MMTTrackInformation)
+  public var tsInformation: TSTrackInformation? {
+    if case .ts(let value) = self { return value }
+    return nil
+  }
+  init(_ value: KirinoTrackTransportView) {
+    switch value.kind {
+    case KIRINO_TRANSPORT_TS: self = .ts(TSTrackInformation(value.value.ts))
+    case KIRINO_TRANSPORT_MMT: self = .mmt(MMTTrackInformation(value.value.mmt))
+    default: self = .unknown
+    }
+  }
+}
 extension PlaybackTrack {
   init(_ value: KirinoMediaTrackView) {
     let kind: Kind
@@ -188,6 +227,9 @@ extension PlaybackTrack {
     case KIRINO_CODEC_H264: codec = .h264
     case KIRINO_CODEC_AAC: codec = .aac
     case KIRINO_CODEC_ARIB_CAPTION: codec = .b24
+    case KIRINO_CODEC_HEVC: codec = .hevc
+    case KIRINO_CODEC_AAC_LATM: codec = .aacLatm
+    case KIRINO_CODEC_B62: codec = .b62
     default: codec = .unknown
     }
     self.init(
@@ -196,6 +238,7 @@ extension PlaybackTrack {
       componentTag: value.has_component_tag ? value.component_tag : nil,
       captionPlane: CaptionPlane(value.caption_plane),
       captionProfile: CaptionProfile(value.caption_profile),
+      captionFormat: CaptionFormat(value.caption_format),
       dataComponentID: value.has_data_component_id ? value.data_component_id : nil,
       captionTiming: value.has_caption_timing ? value.caption_timing : nil,
       languages: UnsafeBufferPointer(start: value.languages, count: value.language_count).map(
@@ -204,7 +247,7 @@ extension PlaybackTrack {
       video: kind == .video ? TrackVideoMetadata(value.video) : nil,
       demux: TrackCapability(value.demux), decode: TrackCapability(value.decode),
       output: TrackCapability(value.output), selection: TrackCapability(value.selection),
-      ts: value.format == KIRINO_TRACK_FORMAT_TS ? TSTrackInformation(value.ts) : nil)
+      transport: TrackTransport(value.transport))
   }
 }
 extension PlaybackCatalog {
@@ -222,7 +265,8 @@ extension PlaybackCatalog {
     self.init(
       serviceID: PlaybackServiceID(value.selected_service), tracks: tracks,
       capabilities: capabilities,
-      tsServiceID: service?.service_id, revision: value.revision,
+      tsServiceID: service?.transport.kind == KIRINO_TRANSPORT_TS
+        ? service?.transport.value.ts.service_id : nil, revision: value.revision,
       observation: AcquisitionIdentity(value.observation))
   }
 }

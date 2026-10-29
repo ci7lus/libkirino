@@ -452,7 +452,8 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
       const auto &track = run->view.track;
       const auto base = AVRational{track.time_base_num, track.time_base_den};
       auto type = track.kind;
-      if (dvr_time && track.service_id == dvr_binding->ts_service_id) {
+      if (dvr_time && track.transport.kind == KIRINO_TRANSPORT_TS &&
+          track.transport.value.ts.service_id == dvr_binding->ts_service_id) {
         if (base.num != 1 || base.den != 90000)
           return KIRINO_UNSUPPORTED;
         kirino::time::TimestampInput stamp;
@@ -489,12 +490,14 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
         decode_times[stream->id] = now;
       }
       if (run->view.track.codec == KIRINO_CODEC_AAC && !run->retired)
-        observe_audio_header(run->view.identity, *native);
+        observe_audio_header(run->view.track.id, *native);
       observe_timing(*native);
       packet->view = {
-          selected_service,
-          stream->id,
-          run->view.track.codec,
+          track.service,
+          track.id,
+          track.observation,
+          track.configuration_revision,
+          track.codec,
           time_value(native->pts, base, epoch),
           time_value(native->dts, base, epoch),
           time_value(native->duration > 0 ? native->duration : AV_NOPTS_VALUE, base, epoch),
@@ -503,9 +506,13 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
           native->data,
           static_cast<size_t>(native->size),
           io.physical_position(native->pos),
-          (native->flags & AV_PKT_FLAG_KEY) != 0};
+          (native->flags & AV_PKT_FLAG_KEY) != 0,
+          next_decode_order++,
+          false,
+          false,
+          0,
+          0};
       packet->run = run;
-      packet->observation = analysis->summary.observation;
       if (analysis->clocks && packet->view.physical_offset >= 0 && native->pts != AV_NOPTS_VALUE &&
           base.num == 1 && base.den == 90000) {
         auto root = analysis->clocks->packet_evidence(
@@ -527,41 +534,86 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
   }
 }
 
-std::unique_ptr<KirinoCatalog> KirinoDemux::catalog() const {
+std::unique_ptr<KirinoCatalog> KirinoDemux::catalog() {
   auto result = std::make_unique<KirinoCatalog>();
+  std::unique_ptr<KirinoMediaCatalog, decltype(&kirino_media_catalog_release)> metadata(
+      media_catalog(), kirino_media_catalog_release);
   for (unsigned i = 0; i < format->nb_programs; ++i) {
-    auto *program = format->programs[i];
-    result->services.push_back(
-        {static_cast<uint16_t>(program->program_num), program->program_num == selected_service});
+    const auto *program = format->programs[i];
+    for (const auto &service : metadata->services)
+      if (service.transport.kind == KIRINO_TRANSPORT_TS &&
+          service.transport.value.ts.service_id == program->program_num)
+        result->services.push_back({service.id, service.selected, service.transport});
     for (unsigned n = 0; n < program->nb_stream_indexes; ++n) {
-      auto *stream = format->streams[program->stream_index[n]];
-      auto *parameters = stream->codecpar;
+      const auto *stream = format->streams[program->stream_index[n]];
+      auto found =
+          std::find_if(metadata->tracks.begin(), metadata->tracks.end(), [&](const auto &track) {
+            return track.transport.kind == KIRINO_TRANSPORT_TS &&
+                   track.transport.value.ts.service_id == program->program_num &&
+                   track.transport.value.ts.pid == stream->id;
+          });
+      if (found == metadata->tracks.end())
+        continue;
+      const auto &metadata_track = *found;
+      const auto *parameters = stream->codecpar;
       if (parameters->extradata_size > 0)
         result->configs.emplace_back(parameters->extradata,
                                      parameters->extradata + parameters->extradata_size);
       else
         result->configs.emplace_back();
       auto &data = result->configs.back();
-      result->tracks.push_back({static_cast<uint16_t>(program->program_num), stream->id,
-                                codec_id(parameters->codec_id), kind(parameters->codec_id),
-                                stream->time_base.num, stream->time_base.den,
-                                data.empty() ? nullptr : data.data(), data.size()});
+      KirinoTrackView track{};
+      track.id = metadata_track.id;
+      track.service = metadata_track.service;
+      track.observation = metadata->view.observation;
+      track.transport = metadata_track.transport;
+      track.codec = codec_id(parameters->codec_id);
+      track.kind = kind(parameters->codec_id);
+      track.framing = track.codec == KIRINO_CODEC_MPEG2VIDEO     ? KIRINO_PAYLOAD_MPEG_ES
+                      : track.codec == KIRINO_CODEC_H264         ? KIRINO_PAYLOAD_ANNEX_B
+                      : track.codec == KIRINO_CODEC_AAC          ? KIRINO_PAYLOAD_AAC_ADTS
+                      : track.codec == KIRINO_CODEC_ARIB_CAPTION ? KIRINO_PAYLOAD_B24_PES
+                                                                 : KIRINO_PAYLOAD_UNKNOWN;
+      track.caption_format = metadata_track.caption_format;
+      track.caption_profile = metadata_track.caption_profile;
+      track.caption_plane = metadata_track.caption_plane;
+      track.time_base_num = stream->time_base.num;
+      track.time_base_den = stream->time_base.den;
+      track.codec_config = data.empty() ? nullptr : data.data();
+      track.codec_config_size = data.size();
+      for (const auto &run : runs)
+        if (!run->closed && run->view.track.id.value == track.id.value &&
+            run->view.track.id.source.value == track.id.source.value)
+          track.configuration_revision = run->view.run_id;
+      result->tracks.push_back(track);
     }
   }
-  result->view = {result->services.data(), result->services.size(), result->tracks.data(),
-                  result->tracks.size(),   selected_service,        epoch};
+  result->view = {result->services.data(),
+                  result->services.size(),
+                  result->tracks.data(),
+                  result->tracks.size(),
+                  metadata->view.selected_service,
+                  metadata->view.observation,
+                  epoch};
   return result;
 }
 
 bool KirinoDemux::catalog_changed(const KirinoCatalog &snapshot) const noexcept {
-  if (snapshot.view.epoch != epoch || snapshot.view.selected_service_id != selected_service)
+  if (!media_cache || snapshot.view.epoch != epoch ||
+      snapshot.view.selected_service.source.value !=
+          media_cache->view.selected_service.source.value ||
+      snapshot.view.selected_service.value != media_cache->view.selected_service.value ||
+      snapshot.view.observation.source.value != media_cache->view.observation.source.value ||
+      snapshot.view.observation.acquisition_epoch !=
+          media_cache->view.observation.acquisition_epoch)
     return true;
   const auto *program = selected();
   if (!program)
     return true;
   size_t count = 0;
   for (const auto &track : snapshot.tracks)
-    if (track.service_id == selected_service)
+    if (track.transport.kind == KIRINO_TRANSPORT_TS &&
+        track.transport.value.ts.service_id == selected_service)
       ++count;
   if (count != program->nb_stream_indexes)
     return true;
@@ -569,9 +621,20 @@ bool KirinoDemux::catalog_changed(const KirinoCatalog &snapshot) const noexcept 
     const auto *stream = format->streams[program->stream_index[n]];
     auto found =
         std::find_if(snapshot.tracks.begin(), snapshot.tracks.end(), [&](const auto &track) {
-          return track.service_id == selected_service && track.track_id == stream->id;
+          return track.transport.kind == KIRINO_TRANSPORT_TS &&
+                 track.transport.value.ts.service_id == selected_service &&
+                 track.transport.value.ts.pid == stream->id;
         });
-    if (found == snapshot.tracks.end() || found->codec != codec_id(stream->codecpar->codec_id) ||
+    const auto metadata = std::find_if(
+        media_cache->tracks.begin(), media_cache->tracks.end(), [&](const auto &track) {
+          return track.transport.kind == KIRINO_TRANSPORT_TS &&
+                 track.transport.value.ts.service_id == selected_service &&
+                 track.transport.value.ts.pid == stream->id;
+        });
+    if (found == snapshot.tracks.end() || metadata == media_cache->tracks.end() ||
+        found->id.source.value != metadata->id.source.value ||
+        found->id.value != metadata->id.value ||
+        found->codec != codec_id(stream->codecpar->codec_id) ||
         found->kind != kind(stream->codecpar->codec_id) ||
         found->time_base_num != stream->time_base.num ||
         found->time_base_den != stream->time_base.den)

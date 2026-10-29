@@ -533,6 +533,7 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
 
   private static func caption() throws -> CaptionImage {
     var config = KirinoCaptionConfig()
+    config.format = KIRINO_CAPTION_FORMAT_B24
     config.profile = KIRINO_CAPTION_PROFILE_A
     var native: OpaquePointer?
     XCTAssertEqual(kirino_caption_create(&config, &native), KIRINO_OK)

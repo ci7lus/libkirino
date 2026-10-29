@@ -65,14 +65,6 @@ typedef struct {
   KirinoMetadataEvidence dimensions_evidence, sar_evidence, color_evidence;
 } KirinoVideoMetadata;
 
-typedef enum { KIRINO_TRACK_FORMAT_UNKNOWN, KIRINO_TRACK_FORMAT_TS } KirinoTrackFormat;
-
-typedef struct {
-  uint16_t original_network_id, transport_stream_id, service_id, pmt_pid, pid;
-  bool has_original_network_id;
-  uint8_t stream_type;
-} KirinoTSTrackView;
-
 typedef struct {
   KirinoTrackID id;
   uint64_t observed_offset;
@@ -83,6 +75,7 @@ typedef struct {
   uint8_t component_tag;
   KirinoCaptionPlane caption_plane;
   KirinoCaptionProfile caption_profile;
+  KirinoCaptionFormat caption_format;
   bool has_data_component_id, has_caption_timing;
   uint16_t data_component_id;
   uint8_t caption_timing; /* PMT Timing, not the statement's TMD. */
@@ -91,14 +84,13 @@ typedef struct {
   KirinoAudioMetadata audio;
   KirinoVideoMetadata video;
   KirinoCapability demux, decode, output, selection;
-  KirinoTrackFormat format;
-  KirinoTSTrackView ts;
+  KirinoTrackTransportView transport;
 } KirinoMediaTrackView;
 
 typedef struct {
   KirinoServiceID id;
   bool selected;
-  uint16_t transport_stream_id, service_id;
+  KirinoServiceTransportView transport;
 } KirinoMediaServiceView;
 
 typedef struct {

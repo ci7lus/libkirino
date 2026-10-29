@@ -40,7 +40,16 @@ static Demux open(fixture::MemorySource &input) {
 }
 
 static void positive_control() {
-  KirinoTrackView track{100, 0x101, KIRINO_CODEC_AAC, KIRINO_MEDIA_AUDIO, 1, 90000, nullptr, 0};
+  KirinoTrackView track{};
+  track.id = {{1}, 0x100000001};
+  track.service = {{1}, 0x100000000};
+  track.observation = {{1}, 1};
+  track.configuration_revision = 1;
+  track.codec = KIRINO_CODEC_AAC;
+  track.kind = KIRINO_MEDIA_AUDIO;
+  track.framing = KIRINO_PAYLOAD_AAC_ADTS;
+  track.time_base_num = 1;
+  track.time_base_den = 90000;
   KirinoDecoder *d = nullptr;
   CHECK_EQ(kirino_decoder_create(&track, nullptr, &d), KIRINO_OK);
   CHECK_EQ(kirino_decoder_drain(d), KIRINO_OK);

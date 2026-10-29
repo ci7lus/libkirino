@@ -87,7 +87,7 @@ static Result decode(fixture::Bytes input, KirinoDecodeConfig config = {}) {
   CHECK_EQ(kirino_demux_catalog(raw_demux, &raw_catalog), KIRINO_OK);
   Catalog catalog(raw_catalog, kirino_catalog_release);
   auto *view = kirino_catalog_view(raw_catalog);
-  std::map<int32_t, Decoder> decoders;
+  std::map<uint64_t, Decoder> decoders;
   for (size_t n = 0; n < view->track_count; ++n) {
     const auto &track = view->tracks[n];
     if (track.kind != KIRINO_MEDIA_VIDEO && track.kind != KIRINO_MEDIA_AUDIO)
@@ -95,7 +95,7 @@ static Result decode(fixture::Bytes input, KirinoDecodeConfig config = {}) {
     KirinoDecoder *decoder = nullptr;
     CHECK_EQ(kirino_decoder_create(&track, &config, &decoder), KIRINO_OK);
     CHECK(decoder);
-    decoders.emplace(track.track_id, Decoder(decoder, kirino_decoder_destroy));
+    decoders.emplace(track.id.value, Decoder(decoder, kirino_decoder_destroy));
   }
   Result result;
   for (;;) {
@@ -105,7 +105,7 @@ static Result decode(fixture::Bytes input, KirinoDecodeConfig config = {}) {
       break;
     CHECK_EQ(status, KIRINO_OK);
     Packet packet(raw, kirino_packet_release);
-    auto found = decoders.find(kirino_packet_view(raw)->track_id);
+    auto found = decoders.find(kirino_packet_view(raw)->track.value);
     if (found == decoders.end())
       continue;
     for (;;) {
@@ -192,7 +192,7 @@ static void damaged_h264_preserves_references() {
       break;
     CHECK_EQ(status, KIRINO_OK);
     Packet packet(raw, kirino_packet_release);
-    if (packet->view.track_id == track->track_id)
+    if (packet->view.track.value == track->id.value)
       packets.push_back(std::move(packet));
   }
   CHECK_EQ(packets.size(), 25u);
@@ -470,6 +470,27 @@ static void codec_drain_fault_cycle_is_finite() {
   CHECK_EQ(calls, 256u);
 }
 
+static void decoder_requires_an_acquired_source_scoped_configuration() {
+  KirinoTrackView track{};
+  track.codec = KIRINO_CODEC_AAC;
+  track.kind = KIRINO_MEDIA_AUDIO;
+  track.framing = KIRINO_PAYLOAD_AAC_ADTS;
+  track.time_base_num = 1;
+  track.time_base_den = 90000;
+  KirinoDecoder *raw = nullptr;
+  CHECK_EQ(kirino_decoder_create(&track, nullptr, &raw), KIRINO_INVALID_DATA);
+  CHECK(!raw);
+  track.id = {{3}, 42};
+  track.service = {{3}, 7};
+  track.observation = {{3}, 1};
+  CHECK_EQ(kirino_decoder_create(&track, nullptr, &raw), KIRINO_AGAIN);
+  CHECK(!raw);
+  track.configuration_revision = 1;
+  track.observation.source.value = 4;
+  CHECK_EQ(kirino_decoder_create(&track, nullptr, &raw), KIRINO_INVALID_DATA);
+  CHECK(!raw);
+}
+
 static void explicit_hardware() {
   KirinoDecodeConfig config{};
   config.video_path = KIRINO_DECODE_REQUIRE_HARDWARE;
@@ -483,6 +504,8 @@ int main(int argc, char **argv) {
     return 2;
   int failed = 0;
   for (const auto &[name, test] : std::vector<std::pair<const char *, std::function<void()>>>{
+           {"decoder_requires_an_acquired_source_scoped_configuration",
+            decoder_requires_an_acquired_source_scoped_configuration},
            {"finite_decode", finite_decode},
            {"codec_receive_error_advances_input", codec_receive_error_advances_input},
            {"codec_fault_cycle_is_finite", codec_fault_cycle_is_finite},

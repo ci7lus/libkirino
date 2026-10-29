@@ -67,7 +67,6 @@ KirinoStatus kirino_demux_next(KirinoDemux *, KirinoPacket **);
  */
 typedef struct {
   uint64_t run_id;
-  KirinoTrackID identity;
   KirinoTrackView track;
   uint64_t epoch;
   uint64_t observed_offset;

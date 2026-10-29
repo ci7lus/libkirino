@@ -39,13 +39,14 @@ public struct PlaybackTime: Sendable, Equatable, Codable {
 }
 public struct PlaybackTrack: Sendable, Equatable {
   public enum Kind: Sendable, Equatable { case unknown, video, audio, caption }
-  public enum Codec: Sendable, Equatable { case unknown, mpeg2, h264, aac, b24 }
+  public enum Codec: Sendable, Equatable { case unknown, mpeg2, h264, aac, b24, hevc, aacLatm, b62 }
   public let id: PlaybackTrackID
   public let observedOffset: UInt64
   public let kind: Kind
   public let codec: Codec
   public let componentTag: UInt8?
   public let captionPlane: CaptionPlane?
+  public let captionFormat: CaptionFormat
   public let captionProfile: CaptionProfile
   public let dataComponentID: UInt16?
   public let captionTiming: UInt8?
@@ -56,17 +57,17 @@ public struct PlaybackTrack: Sendable, Equatable {
   public let decode: TrackCapability
   public let output: TrackCapability
   public let selection: TrackCapability
-  public let ts: TSTrackInformation?
+  public let transport: TrackTransport
   init(
     id: PlaybackTrackID, kind: Kind, codec: Codec, observedOffset: UInt64 = 0,
     componentTag: UInt8? = nil, captionPlane: CaptionPlane? = nil,
-    captionProfile: CaptionProfile = .unknown,
+    captionProfile: CaptionProfile = .unknown, captionFormat: CaptionFormat? = nil,
     dataComponentID: UInt16? = nil, captionTiming: UInt8? = nil,
     languages: [TrackLanguage] = [], audio: TrackAudioMetadata? = nil,
     video: TrackVideoMetadata? = nil,
     demux: TrackCapability = TrackCapability(), decode: TrackCapability = TrackCapability(),
     output: TrackCapability = TrackCapability(), selection: TrackCapability = TrackCapability(),
-    ts: TSTrackInformation? = nil
+    transport: TrackTransport = .unknown
   ) {
     self.id = id
     self.kind = kind
@@ -74,6 +75,7 @@ public struct PlaybackTrack: Sendable, Equatable {
     self.componentTag = componentTag
     self.captionPlane = captionPlane
     self.captionProfile = captionProfile
+    self.captionFormat = captionFormat ?? (codec == .b24 ? .b24 : codec == .b62 ? .b62 : .unknown)
     self.dataComponentID = dataComponentID
     self.captionTiming = captionTiming
     self.observedOffset = observedOffset
@@ -84,7 +86,7 @@ public struct PlaybackTrack: Sendable, Equatable {
     self.decode = decode
     self.output = output
     self.selection = selection
-    self.ts = ts
+    self.transport = transport
   }
 }
 public struct PlaybackCatalog: Sendable, Equatable {

@@ -65,12 +65,53 @@ typedef enum {
 } KirinoCaptionProfile;
 
 typedef enum {
+  KIRINO_CAPTION_FORMAT_UNKNOWN,
+  KIRINO_CAPTION_FORMAT_B24,
+  KIRINO_CAPTION_FORMAT_B62
+} KirinoCaptionFormat;
+
+typedef enum {
+  KIRINO_PAYLOAD_UNKNOWN,
+  KIRINO_PAYLOAD_MPEG_ES,
+  KIRINO_PAYLOAD_ANNEX_B,
+  KIRINO_PAYLOAD_AAC_ADTS,
+  KIRINO_PAYLOAD_AAC_LATM_LOAS,
+  KIRINO_PAYLOAD_B24_PES,
+  KIRINO_PAYLOAD_B62_NATIVE
+} KirinoPayloadFormat;
+
+typedef enum {
   KIRINO_CODEC_UNKNOWN,
   KIRINO_CODEC_MPEG2VIDEO,
   KIRINO_CODEC_H264,
   KIRINO_CODEC_AAC,
-  KIRINO_CODEC_ARIB_CAPTION
+  KIRINO_CODEC_ARIB_CAPTION,
+  KIRINO_CODEC_HEVC,
+  KIRINO_CODEC_AAC_LATM,
+  KIRINO_CODEC_B62
 } KirinoCodec;
+
+typedef enum {
+  KIRINO_CHROMA_UNKNOWN,
+  KIRINO_CHROMA_LEFT,
+  KIRINO_CHROMA_CENTER,
+  KIRINO_CHROMA_TOP_LEFT,
+  KIRINO_CHROMA_TOP,
+  KIRINO_CHROMA_BOTTOM_LEFT,
+  KIRINO_CHROMA_BOTTOM
+} KirinoChromaLocation;
+
+typedef enum {
+  KIRINO_CHANNEL_UNKNOWN,
+  KIRINO_CHANNEL_FRONT_LEFT,
+  KIRINO_CHANNEL_FRONT_RIGHT,
+  KIRINO_CHANNEL_FRONT_CENTER,
+  KIRINO_CHANNEL_LFE,
+  KIRINO_CHANNEL_BACK_LEFT,
+  KIRINO_CHANNEL_BACK_RIGHT,
+  KIRINO_CHANNEL_SIDE_LEFT,
+  KIRINO_CHANNEL_SIDE_RIGHT
+} KirinoAudioChannel;
 
 typedef enum {
   KIRINO_MEDIA_UNKNOWN,
@@ -80,18 +121,73 @@ typedef enum {
 } KirinoMediaKind;
 
 typedef struct {
-  uint16_t service_id;
-  int32_t track_id; /* transport PID */
+  const uint8_t *data;
+  size_t size;
+} KirinoBytesView;
+
+typedef enum {
+  KIRINO_TRANSPORT_UNKNOWN,
+  KIRINO_TRANSPORT_TS,
+  KIRINO_TRANSPORT_MMT
+} KirinoTransport;
+
+typedef struct {
+  uint16_t original_network_id, transport_stream_id, service_id, pmt_pid, pid;
+  bool has_original_network_id;
+  uint8_t stream_type;
+} KirinoTSTrackView;
+
+typedef struct {
+  uint32_t context_id;
+  KirinoBytesView package_id, asset_id;
+  uint16_t packet_id;
+} KirinoMMTTrackView;
+
+typedef struct {
+  KirinoTransport kind;
+
+  union {
+    KirinoTSTrackView ts;
+    KirinoMMTTrackView mmt;
+  } value;
+} KirinoTrackTransportView;
+
+typedef struct {
+  KirinoTransport kind;
+
+  union {
+    struct {
+      uint16_t transport_stream_id, service_id;
+    } ts;
+
+    struct {
+      uint32_t context_id;
+      KirinoBytesView package_id;
+    } mmt;
+  } value;
+} KirinoServiceTransportView;
+
+typedef struct {
+  KirinoTrackID id;
+  KirinoServiceID service;
+  KirinoObservationID observation;
+  uint64_t configuration_revision; /* Zero means no acquired run binding. */
+  KirinoTrackTransportView transport;
   KirinoCodec codec;
   KirinoMediaKind kind;
+  KirinoPayloadFormat framing;
+  KirinoCaptionFormat caption_format;
+  KirinoCaptionProfile caption_profile;
+  KirinoCaptionPlane caption_plane;
   int32_t time_base_num, time_base_den;
   const uint8_t *codec_config;
   size_t codec_config_size;
 } KirinoTrackView;
 
 typedef struct {
-  uint16_t service_id;
+  KirinoServiceID id;
   bool selected;
+  KirinoServiceTransportView transport;
 } KirinoServiceView;
 
 typedef struct {
@@ -99,13 +195,16 @@ typedef struct {
   size_t service_count;
   const KirinoTrackView *tracks;
   size_t track_count;
-  uint16_t selected_service_id;
+  KirinoServiceID selected_service;
+  KirinoObservationID observation;
   uint64_t epoch;
 } KirinoCatalogView;
 
 typedef struct {
-  uint16_t service_id;
-  int32_t track_id;
+  KirinoServiceID service;
+  KirinoTrackID track;
+  KirinoObservationID observation;
+  uint64_t configuration_revision;
   KirinoCodec codec;
   KirinoTime pts, dts, duration;
   uint64_t epoch;
@@ -114,6 +213,10 @@ typedef struct {
   size_t payload_size;
   int64_t physical_offset; /* -1 when unavailable */
   bool random_access;
+  uint64_t decode_order;
+  bool discontinuity;
+  bool has_input_range;
+  uint64_t input_begin, input_end;
 } KirinoPacketView;
 typedef struct KirinoPacket KirinoPacket;
 typedef struct KirinoCatalog KirinoCatalog;

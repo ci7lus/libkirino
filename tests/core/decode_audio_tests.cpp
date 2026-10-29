@@ -110,9 +110,14 @@ void audio_format_and_epoch() {
   CHECK(first.first);
   auto old_format = kirino_frame_view(first.first.get())->format_id;
   auto old_byte = kirino_frame_view(first.first.get())->planes[0].data[0];
+  CHECK_EQ(kirino_decoder_send(decoder.get(), stereo.packets.front().get()), KIRINO_INVALID_DATA);
   at::Output second;
   for (auto &p : stereo.packets) {
     auto packet = at::clone(p.get());
+    packet->view.track = mono.track.id;
+    packet->view.service = mono.track.service;
+    packet->view.observation = mono.track.observation;
+    packet->view.configuration_revision = mono.track.configuration_revision;
     if (packet->view.pts.valid)
       packet->view.pts.value += packet->view.pts.timescale * 2;
     if (packet->view.dts.valid)

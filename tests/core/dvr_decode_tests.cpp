@@ -99,7 +99,7 @@ void test_positioned_packets_decode_in_admitted_clock_without_changing_ts() {
   CHECK_EQ(kirino_demux_catalog(demux, &catalog), KIRINO_OK);
   std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)> retained(
       catalog, kirino_catalog_release);
-  std::map<int32_t, std::unique_ptr<KirinoDecoder, decltype(&kirino_decoder_destroy)>> decoders;
+  std::map<uint64_t, std::unique_ptr<KirinoDecoder, decltype(&kirino_decoder_destroy)>> decoders;
   auto view = kirino_catalog_view(catalog);
   KirinoDecodeConfig dc{};
   dc.video_path = KIRINO_DECODE_SOFTWARE;
@@ -109,7 +109,7 @@ void test_positioned_packets_decode_in_admitted_clock_without_changing_ts() {
       continue;
     KirinoDecoder *decoder = nullptr;
     CHECK_EQ(kirino_decoder_create(&track, &dc, &decoder), KIRINO_OK);
-    decoders.emplace(track.track_id,
+    decoders.emplace(track.id.value,
                      decltype(decoders)::mapped_type(decoder, kirino_decoder_destroy));
   }
   size_t packets = 0, frames = 0, clocked = 0;
@@ -141,7 +141,7 @@ void test_positioned_packets_decode_in_admitted_clock_without_changing_ts() {
     }
     if (kirino_packet_clock_stamp(packet).evidence)
       ++clocked;
-    auto found = decoders.find(p->track_id);
+    auto found = decoders.find(p->track.value);
     if (found != decoders.end()) {
       status = kirino_decoder_send(found->second.get(), packet);
       if (status == KIRINO_AGAIN) {
@@ -178,7 +178,7 @@ DecodedArtifact decode_artifact(Bytes bytes) {
   CHECK_EQ(kirino_demux_catalog(raw, &catalog), KIRINO_OK);
   std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)> held(catalog,
                                                                          kirino_catalog_release);
-  std::map<int32_t, std::unique_ptr<KirinoDecoder, decltype(&kirino_decoder_destroy)>> decoders;
+  std::map<uint64_t, std::unique_ptr<KirinoDecoder, decltype(&kirino_decoder_destroy)>> decoders;
   auto view = kirino_catalog_view(catalog);
   KirinoDecodeConfig config{};
   config.video_path = KIRINO_DECODE_SOFTWARE;
@@ -188,7 +188,7 @@ DecodedArtifact decode_artifact(Bytes bytes) {
       continue;
     KirinoDecoder *d = nullptr;
     CHECK_EQ(kirino_decoder_create(&track, &config, &d), KIRINO_OK);
-    decoders.emplace(track.track_id, decltype(decoders)::mapped_type(d, kirino_decoder_destroy));
+    decoders.emplace(track.id.value, decltype(decoders)::mapped_type(d, kirino_decoder_destroy));
   }
   DecodedArtifact result;
   auto receive = [&](KirinoDecoder *d) {
@@ -218,7 +218,7 @@ DecodedArtifact decode_artifact(Bytes bytes) {
     if (s == KIRINO_END)
       break;
     CHECK_EQ(s, KIRINO_OK);
-    auto found = decoders.find(kirino_packet_view(p)->track_id);
+    auto found = decoders.find(kirino_packet_view(p)->track.value);
     if (found != decoders.end()) {
       s = kirino_decoder_send(found->second.get(), p);
       if (s == KIRINO_AGAIN) {

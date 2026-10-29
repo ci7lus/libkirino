@@ -77,6 +77,7 @@ public struct TrackContent: Sendable, Equatable {
   public var codec: PlaybackTrack.Codec { value.codec }
   public var componentTag: UInt8? { value.componentTag }
   public var captionPlane: CaptionPlane? { value.captionPlane }
+  public var captionFormat: CaptionFormat { value.captionFormat }
   public var captionProfile: CaptionProfile { value.captionProfile }
   public var dataComponentID: UInt16? { value.dataComponentID }
   public var captionTiming: UInt8? { value.captionTiming }
@@ -87,7 +88,7 @@ public struct TrackContent: Sendable, Equatable {
   public var decode: TrackCapability { value.decode }
   public var output: TrackCapability { value.output }
   public var selection: TrackCapability { value.selection }
-  public var ts: TSTrackInformation? { value.ts }
+  public var transport: TrackTransport { value.transport }
   init(_ value: PlaybackTrack) {
     self.value = value
   }
@@ -95,13 +96,14 @@ public struct TrackContent: Sendable, Equatable {
     guard lhs.id == rhs.id, lhs.kind == rhs.kind, lhs.codec == rhs.codec,
       lhs.componentTag == rhs.componentTag, lhs.captionPlane == rhs.captionPlane
     else { return false }
-    guard lhs.captionProfile == rhs.captionProfile, lhs.dataComponentID == rhs.dataComponentID,
-      lhs.captionTiming == rhs.captionTiming, lhs.languages == rhs.languages, lhs.audio == rhs.audio
+    guard lhs.captionFormat == rhs.captionFormat, lhs.captionProfile == rhs.captionProfile,
+      lhs.dataComponentID == rhs.dataComponentID, lhs.captionTiming == rhs.captionTiming,
+      lhs.languages == rhs.languages
     else { return false }
-    guard lhs.video == rhs.video, lhs.demux == rhs.demux, lhs.decode == rhs.decode,
-      lhs.output == rhs.output, lhs.selection == rhs.selection
+    guard lhs.audio == rhs.audio, lhs.video == rhs.video, lhs.demux == rhs.demux,
+      lhs.decode == rhs.decode, lhs.output == rhs.output
     else { return false }
-    guard lhs.ts == rhs.ts else { return false }
+    guard lhs.selection == rhs.selection, lhs.transport == rhs.transport else { return false }
     return true
   }
 }

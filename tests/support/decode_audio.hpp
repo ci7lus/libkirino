@@ -55,7 +55,7 @@ inline Input input(const std::string &path) {
       break;
     CHECK_EQ(status, KIRINO_OK);
     Packet packet(p, kirino_packet_release);
-    if (packet->view.track_id == result.track.track_id)
+    if (packet->view.track.value == result.track.id.value)
       result.packets.push_back(std::move(packet));
   }
   CHECK_GT(result.packets.size(), 20);

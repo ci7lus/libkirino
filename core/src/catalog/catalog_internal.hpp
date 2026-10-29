@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "kirino/catalog.h"
+#include "mmt_identity.hpp"
 #include <atomic>
 #include <compare>
 #include <map>
@@ -41,12 +42,26 @@ class Identities {
     std::map<uint64_t, Roster> observers;
   } state;
 
+  struct MMTObserver {
+    KirinoObservationID observation;
+    std::map<MMTServiceKey, std::map<MMTTrackKey, uint64_t>> roster;
+  };
+
+  struct MMTState {
+    std::map<MMTServiceKey, Entry> services;
+    std::map<MMTTrackKey, Entry> tracks;
+    std::map<uint64_t, MMTObserver> observers;
+  } mmt_state;
+
   KirinoSourceID source;
   mutable std::mutex mutex;
   uint64_t next = UINT64_C(1) << 32, sequence = 0;
   uint64_t allocate();
   static void retire(State &, uint64_t, ServiceKey, const std::set<TrackKey> &);
   template <class Key> Entry &acquire(std::map<Key, Entry> &, Key, uint64_t, uint64_t offset = 0);
+  static size_t mmt_storage(const MMTState &);
+  static void retire_mmt(MMTState &, uint64_t, const MMTServiceKey &,
+                         const std::map<MMTTrackKey, uint64_t> &);
 
 public:
   explicit Identities(KirinoSourceID s) : source(s) {}
@@ -64,6 +79,12 @@ public:
   };
 
   TrackProof track(uint64_t, TrackKey) const;
+  KirinoStatus begin_mmt_observation(uint64_t, KirinoObservationID);
+  KirinoStatus mpt(uint64_t, KirinoObservationID, const MMTServiceKey &,
+                   std::span<const MMTTrackKey>, uint64_t);
+  KirinoStatus retire_mmt_context(uint64_t, KirinoObservationID, uint32_t);
+  KirinoServiceID mmt_service(uint64_t, const MMTServiceKey &) const;
+  TrackProof mmt_track(uint64_t, const MMTTrackKey &) const;
 };
 } // namespace kirino::catalog
 

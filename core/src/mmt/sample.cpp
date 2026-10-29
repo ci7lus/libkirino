@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "sample.hpp"
+#include "api/status_boundary.hpp"
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <mutex>
+
+namespace kirino::mmt {
+namespace {
+using kirino::api::Error;
+
+Limits normalize(Limits value) {
+  const Limits defaults;
+  for (auto member : {&Limits::parser, &Limits::catalog, &Limits::samples, &Limits::index,
+                      &Limits::captions, &Limits::caller_retention}) {
+    if (!(value.*member).bytes)
+      (value.*member).bytes = (defaults.*member).bytes;
+    if (!(value.*member).objects)
+      (value.*member).objects = (defaults.*member).objects;
+  }
+  for (auto member :
+       {&Limits::max_identity_bytes, &Limits::max_configuration_bytes, &Limits::max_payload_bytes,
+        &Limits::max_resource_bytes, &Limits::max_subtitle_resources, &Limits::max_metadata_bytes,
+        &Limits::max_channel_positions})
+    if (!(value.*member))
+      value.*member = defaults.*member;
+  return value;
+}
+
+size_t add(size_t &total, size_t bytes) {
+  if (bytes > SIZE_MAX - total)
+    throw Error{KIRINO_LIMIT};
+  total += bytes;
+  return total;
+}
+
+size_t elements(size_t count, size_t size) {
+  if (count > SIZE_MAX / size)
+    throw Error{KIRINO_LIMIT};
+  return count * size;
+}
+
+bool same(KirinoTrackID a, KirinoTrackID b) {
+  return a.source.value == b.source.value && a.value == b.value;
+}
+
+bool same(KirinoObservationID a, KirinoObservationID b) {
+  return a.source.value == b.source.value && a.acquisition_epoch == b.acquisition_epoch;
+}
+
+void admit(const Usage &usage, const ByteLimit &limit, size_t bytes) {
+  if (usage.objects >= limit.objects || bytes > limit.bytes - usage.bytes)
+    throw Error{KIRINO_LIMIT};
+}
+
+void acquire(Usage &usage, size_t bytes) {
+  usage.bytes += bytes;
+  ++usage.objects;
+  usage.peak_bytes = std::max(usage.peak_bytes, usage.bytes);
+}
+
+void release(Usage &usage, size_t bytes) {
+  usage.bytes -= bytes;
+  --usage.objects;
+}
+} // namespace
+
+struct BudgetState {
+  const Limits limits;
+  mutable std::mutex mutex;
+  Usage total;
+  std::array<Usage, static_cast<size_t>(StorageKind::count)> groups{};
+
+  explicit BudgetState(const Limits &value) : limits(normalize(value)) {}
+
+  const ByteLimit &limit(StorageKind kind) const {
+    switch (kind) {
+    case StorageKind::parser:
+      return limits.parser;
+    case StorageKind::catalog:
+      return limits.catalog;
+    case StorageKind::sample:
+      return limits.samples;
+    case StorageKind::index:
+      return limits.index;
+    case StorageKind::caption:
+      return limits.captions;
+    case StorageKind::count:
+      break;
+    }
+    throw Error{KIRINO_INVALID_DATA};
+  }
+};
+
+class Reservation {
+public:
+  std::shared_ptr<BudgetState> state;
+  StorageKind kind;
+  size_t bytes, caption_bytes;
+  bool active = false;
+
+  ~Reservation() {
+    if (!active)
+      return;
+    std::lock_guard lock(state->mutex);
+    release(state->total, bytes);
+    release(state->groups[static_cast<size_t>(kind)], bytes);
+    if (caption_bytes)
+      release(state->groups[static_cast<size_t>(StorageKind::caption)], caption_bytes);
+  }
+};
+
+Budget::Budget(const Limits &limits) : state_(std::make_shared<BudgetState>(limits)) {}
+
+const Limits &Budget::limits() const { return state_->limits; }
+
+Usage Budget::usage() const {
+  std::lock_guard lock(state_->mutex);
+  return state_->total;
+}
+
+std::shared_ptr<const Reservation> Budget::reserve(StorageKind kind, size_t bytes,
+                                                   size_t caption_bytes) {
+  const auto &limit = state_->limit(kind);
+  if (caption_bytes > bytes)
+    throw Error{KIRINO_INVALID_DATA};
+  if (kind == StorageKind::caption)
+    caption_bytes = 0;
+  std::lock_guard lock(state_->mutex);
+  admit(state_->total, limits().caller_retention, bytes);
+  admit(state_->groups[static_cast<size_t>(kind)], limit, bytes);
+  if (caption_bytes)
+    admit(state_->groups[static_cast<size_t>(StorageKind::caption)], limits().captions,
+          caption_bytes);
+  auto reservation =
+      std::shared_ptr<Reservation>(new Reservation{state_, kind, bytes, caption_bytes});
+  acquire(state_->total, bytes);
+  acquire(state_->groups[static_cast<size_t>(kind)], bytes);
+  if (caption_bytes)
+    acquire(state_->groups[static_cast<size_t>(StorageKind::caption)], caption_bytes);
+  reservation->active = true;
+  return reservation;
+}
+
+TrackConfiguration::TrackConfiguration(Data value, std::shared_ptr<const Reservation> reservation)
+    : reservation_(std::move(reservation)), data(std::move(value)) {}
+
+KirinoTrackView TrackConfiguration::track_view() const {
+  const auto &d = data.description;
+  KirinoTrackView view{};
+  view.id = d.track;
+  view.service = d.service;
+  view.observation = d.observation;
+  view.configuration_revision = d.revision;
+  view.transport.kind = KIRINO_TRANSPORT_MMT;
+  view.transport.value.mmt = {
+      data.transport.service.context,
+      {data.transport.service.package.data(), data.transport.service.package.size()},
+      {data.transport.asset.data(), data.transport.asset.size()},
+      data.packet_id};
+  view.codec = d.codec;
+  view.kind = d.kind;
+  view.framing = d.framing;
+  view.caption_format = d.caption_format;
+  view.caption_profile = d.caption_profile;
+  view.caption_plane = d.caption_plane;
+  view.time_base_num = d.time_base_num;
+  view.time_base_den = d.time_base_den;
+  view.codec_config = data.codec.data();
+  view.codec_config_size = data.codec.size();
+  return view;
+}
+
+KirinoStatus TrackConfiguration::copy(const View &view, Budget &budget,
+                                      std::shared_ptr<const TrackConfiguration> &out) {
+  const auto borrowed_input_owner = std::move(out);
+  const auto &d = view.description;
+  const auto source = d.observation.source.value;
+  if (!source || !d.observation.acquisition_epoch || !d.track.value || !d.service.value ||
+      d.track.source.value != source || d.service.source.value != source || !d.revision ||
+      d.time_base_num <= 0 || d.time_base_den <= 0 || view.package.empty() || view.asset.empty())
+    return KIRINO_INVALID_DATA;
+  const bool video = d.kind == KIRINO_MEDIA_VIDEO && d.codec == KIRINO_CODEC_HEVC &&
+                     d.framing == KIRINO_PAYLOAD_ANNEX_B;
+  const bool audio = d.kind == KIRINO_MEDIA_AUDIO && d.codec == KIRINO_CODEC_AAC_LATM &&
+                     d.framing == KIRINO_PAYLOAD_AAC_LATM_LOAS;
+  const bool caption = d.kind == KIRINO_MEDIA_CAPTION && d.codec == KIRINO_CODEC_B62 &&
+                       d.framing == KIRINO_PAYLOAD_B62_NATIVE;
+  if (!video && !audio && !caption)
+    return KIRINO_UNSUPPORTED;
+  if (d.caption_profile != KIRINO_CAPTION_PROFILE_UNKNOWN ||
+      (caption ? d.caption_format != KIRINO_CAPTION_FORMAT_B62
+               : d.caption_format != KIRINO_CAPTION_FORMAT_UNKNOWN))
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    const auto &limits = budget.limits();
+    size_t identities = view.package.size();
+    add(identities, view.asset.size());
+    if (identities > limits.max_identity_bytes ||
+        view.codec.size() > limits.max_configuration_bytes ||
+        view.channel_positions.size() > limits.max_channel_positions)
+      return KIRINO_LIMIT;
+    size_t metadata = elements(view.hdr.size(), sizeof(HDRMetadata));
+    add(metadata, elements(view.channel_positions.size(), sizeof(KirinoAudioChannel)));
+    add(metadata, elements(view.languages.size(), sizeof(KirinoLanguageView)));
+    if (metadata > limits.max_metadata_bytes)
+      return KIRINO_LIMIT;
+    for (const auto &hdr : view.hdr) {
+      add(metadata, hdr.bytes.size());
+      if (metadata > limits.max_metadata_bytes)
+        return KIRINO_LIMIT;
+    }
+    size_t bytes = sizeof(TrackConfiguration) + 256;
+    add(bytes, identities);
+    add(bytes, view.codec.size());
+    add(bytes, metadata);
+    auto reservation = budget.reserve(StorageKind::catalog, bytes, caption ? bytes : 0);
+    Data data{};
+    data.description = d;
+    data.transport.service.context = view.context_id;
+    data.transport.service.package.assign(view.package.begin(), view.package.end());
+    data.transport.asset.assign(view.asset.begin(), view.asset.end());
+    data.packet_id = view.packet_id;
+    data.codec.assign(view.codec.begin(), view.codec.end());
+    data.channel_positions.assign(view.channel_positions.begin(), view.channel_positions.end());
+    data.languages.assign(view.languages.begin(), view.languages.end());
+    data.hdr.reserve(view.hdr.size());
+    for (const auto &hdr : view.hdr)
+      data.hdr.push_back({hdr.kind, {hdr.bytes.begin(), hdr.bytes.end()}});
+    out = std::shared_ptr<const TrackConfiguration>(
+        new TrackConfiguration(std::move(data), std::move(reservation)));
+    return KIRINO_OK;
+  });
+}
+
+Sample::Sample(Header value, std::shared_ptr<const TrackConfiguration> config,
+               std::vector<uint8_t> bytes, std::vector<SubtitleResource> sidecars,
+               std::shared_ptr<const ResumeProof> proof,
+               std::shared_ptr<const Reservation> reservation)
+    : reservation_(std::move(reservation)), header(std::move(value)),
+      configuration(std::move(config)), payload(std::move(bytes)), resources(std::move(sidecars)),
+      resume(std::move(proof)) {}
+
+KirinoStatus Sample::copy(Header header, std::shared_ptr<const TrackConfiguration> configuration,
+                          BodyView body, std::shared_ptr<const ResumeProof> proof, Budget &budget,
+                          std::shared_ptr<const Sample> &out) {
+  const auto borrowed_input_owner = std::move(out);
+  if (!configuration || configuration->reservation_->state != budget.state_)
+    return KIRINO_INVALID_DATA;
+  const auto &d = configuration->data.description;
+  if (!same(header.track, d.track) || header.configuration_revision != d.revision ||
+      header.observation.source.value != d.observation.source.value ||
+      !header.observation.acquisition_epoch)
+    return KIRINO_INVALID_DATA;
+  if (!same(header.observation, d.observation))
+    return KIRINO_CANCELLED;
+  for (const auto &time : {header.pts, header.dts, header.duration})
+    if (time.valid && (time.timescale <= 0 || time.epoch != header.epoch))
+      return KIRINO_INVALID_DATA;
+  if ((header.duration.valid && header.duration.value < 0) ||
+      (header.input_range && header.input_range->begin >= header.input_range->end))
+    return KIRINO_INVALID_DATA;
+  if (proof &&
+      (!same(proof->observation(), header.observation) || !same(proof->track(), header.track) ||
+       proof->configuration_revision() != header.configuration_revision || !header.input_range ||
+       proof->raw_range().begin > header.input_range->begin ||
+       proof->raw_range().end < header.input_range->end))
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    const auto &limits = budget.limits();
+    if (body.payload.size() > limits.max_payload_bytes ||
+        body.resources.size() > limits.max_subtitle_resources)
+      return KIRINO_LIMIT;
+    if (body.payload.empty() && body.resources.empty())
+      return KIRINO_INVALID_DATA;
+    size_t resource_bytes = elements(body.resources.size(), sizeof(SubtitleResource));
+    for (const auto &resource : body.resources) {
+      if (resource.bytes.size() > limits.max_resource_bytes)
+        return KIRINO_LIMIT;
+      add(resource_bytes, resource.bytes.size());
+    }
+    size_t bytes = sizeof(Sample) + 256;
+    add(bytes, body.payload.size());
+    add(bytes, resource_bytes);
+    const auto caption_bytes = d.kind == KIRINO_MEDIA_CAPTION ? bytes : resource_bytes;
+    auto reservation = budget.reserve(StorageKind::sample, bytes, caption_bytes);
+    std::vector<uint8_t> payload(body.payload.begin(), body.payload.end());
+    std::vector<SubtitleResource> resources;
+    resources.reserve(body.resources.size());
+    for (const auto &resource : body.resources)
+      resources.push_back({resource.subsample_number,
+                           resource.data_type,
+                           {resource.bytes.begin(), resource.bytes.end()}});
+    out = std::shared_ptr<const Sample>(new Sample(std::move(header), std::move(configuration),
+                                                   std::move(payload), std::move(resources),
+                                                   std::move(proof), std::move(reservation)));
+    return KIRINO_OK;
+  });
+}
+} // namespace kirino::mmt

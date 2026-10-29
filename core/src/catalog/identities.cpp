@@ -4,6 +4,7 @@
 #include "si/detail/section_assembler.hpp"
 #include <algorithm>
 #include <limits>
+#include <type_traits>
 using namespace kirino::catalog;
 
 namespace {
@@ -23,7 +24,17 @@ Identities::Entry &Identities::acquire(std::map<Key, Entry> &entries, Key key, u
                                        uint64_t offset) {
   auto found = entries.find(key);
   if (found == entries.end()) {
-    if (entries.size() == max_entries) {
+    const auto other = [&] {
+      if constexpr (std::is_same_v<Key, ServiceKey>)
+        return mmt_state.services.size();
+      else if constexpr (std::is_same_v<Key, TrackKey>)
+        return mmt_state.tracks.size();
+      else if constexpr (std::is_same_v<Key, MMTServiceKey>)
+        return state.services.size();
+      else
+        return state.tracks.size();
+    }();
+    if (entries.size() + other >= max_entries) {
       auto oldest = entries.end();
       for (auto i = entries.begin(); i != entries.end(); ++i)
         if (i->second.owners.empty() &&
@@ -50,6 +61,15 @@ void Identities::attach(uint64_t owner) {
 void Identities::detach(uint64_t owner) noexcept {
   std::lock_guard lock(mutex);
   state.observers.erase(owner);
+  mmt_state.observers.erase(owner);
+  for (auto &[key, entry] : mmt_state.services) {
+    (void)key;
+    entry.owners.erase(owner);
+  }
+  for (auto &[key, entry] : mmt_state.tracks) {
+    (void)key;
+    entry.owners.erase(owner);
+  }
   for (auto &[key, entry] : state.services) {
     (void)key;
     entry.owners.erase(owner);
@@ -161,3 +181,8 @@ Identities::TrackProof Identities::track(uint64_t owner, TrackKey key) const {
              ? TrackProof{{source, i->second.value}, i->second.offset}
              : TrackProof{};
 }
+
+template Identities::Entry &Identities::acquire(std::map<MMTServiceKey, Entry> &, MMTServiceKey,
+                                                uint64_t, uint64_t);
+template Identities::Entry &Identities::acquire(std::map<MMTTrackKey, Entry> &, MMTTrackKey,
+                                                uint64_t, uint64_t);

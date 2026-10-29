@@ -50,7 +50,7 @@ uint8_t stream_type(KirinoCodec c) {
 
 std::shared_ptr<kirino::demux::Run>
 make_run(KirinoDemux &demux, const AVPacket *packet, uint64_t id, const AVStream &stream,
-         KirinoTrackID identity, uint16_t service, uint64_t epoch, uint64_t offset,
+         const KirinoMediaTrackView &metadata, uint64_t epoch, uint64_t offset,
          const std::shared_ptr<kirino::demux::RunBudget> &budget) {
   auto &parameters = *stream.codecpar;
   if (parameters.extradata_size < 0 || parameters.extradata_size > 1024 * 1024)
@@ -72,12 +72,29 @@ make_run(KirinoDemux &demux, const AVPacket *packet, uint64_t id, const AVStream
   run->budget = budget;
   run->stream_index = stream.index;
   auto c = codec(parameters.codec_id);
-  run->view = {id,
-               identity,
-               {service, stream.id, c, kind(c), stream.time_base.num, stream.time_base.den,
-                run->configuration.data(), run->configuration.size()},
-               epoch,
-               offset};
+  auto &track = run->view.track;
+  track.id = metadata.id;
+  track.service = metadata.service;
+  track.observation = demux.analysis->summary.observation;
+  track.configuration_revision = id;
+  track.transport = metadata.transport;
+  track.codec = c;
+  track.kind = kind(c);
+  track.framing = c == KIRINO_CODEC_MPEG2VIDEO     ? KIRINO_PAYLOAD_MPEG_ES
+                  : c == KIRINO_CODEC_H264         ? KIRINO_PAYLOAD_ANNEX_B
+                  : c == KIRINO_CODEC_AAC          ? KIRINO_PAYLOAD_AAC_ADTS
+                  : c == KIRINO_CODEC_ARIB_CAPTION ? KIRINO_PAYLOAD_B24_PES
+                                                   : KIRINO_PAYLOAD_UNKNOWN;
+  track.caption_format = metadata.caption_format;
+  track.caption_profile = metadata.caption_profile;
+  track.caption_plane = metadata.caption_plane;
+  track.time_base_num = stream.time_base.num;
+  track.time_base_den = stream.time_base.den;
+  track.codec_config = run->configuration.data();
+  track.codec_config_size = run->configuration.size();
+  run->view.run_id = id;
+  run->view.epoch = epoch;
+  run->view.observed_offset = offset;
   return run;
 }
 } // namespace
@@ -128,7 +145,7 @@ void KirinoDemux::close_run(kirino::demux::Run &run, KirinoDemuxRunEndReason rea
   run.closed = true;
   run.end_reason = reason;
   run_ends.push_back(
-      {run.view.run_id, run.view.identity, run.view.epoch, reason, run.cutoff_offset});
+      {run.view.run_id, run.view.track.id, run.view.epoch, reason, run.cutoff_offset});
 }
 
 void KirinoDemux::collect_closed_runs() {
@@ -233,8 +250,8 @@ void KirinoDemux::refresh_runs(const AVPacket *packet) {
       continue;
     const KirinoMediaTrackView *track = nullptr;
     for (size_t i = 0; i < view.track_count; ++i)
-      if (view.tracks[i].ts.service_id == selected_service && view.tracks[i].ts.pid == stream->id &&
-          view.tracks[i].codec == c)
+      if (view.tracks[i].transport.value.ts.service_id == selected_service &&
+          view.tracks[i].transport.value.ts.pid == stream->id && view.tracks[i].codec == c)
         track = &view.tracks[i];
     if (!track)
       continue;
@@ -243,10 +260,13 @@ void KirinoDemux::refresh_runs(const AVPacket *packet) {
       auto &run = *runs[i];
       if (run.stream_index != unsigned(stream->index) || run.closed)
         continue;
-      if (run.view.identity.source.value == track->id.source.value &&
-          run.view.identity.value == track->id.value && run.view.epoch == epoch &&
+      if (run.view.track.id.source.value == track->id.source.value &&
+          run.view.track.id.value == track->id.value && run.view.epoch == epoch &&
           run.view.track.codec == c && run.view.track.time_base_num == stream->time_base.num &&
-          run.view.track.time_base_den == stream->time_base.den) {
+          run.view.track.time_base_den == stream->time_base.den &&
+          run.view.track.caption_format == track->caption_format &&
+          run.view.track.caption_profile == track->caption_profile &&
+          run.view.track.caption_plane == track->caption_plane) {
         retained[i] = true;
         run.retired = false;
         found = true;
@@ -260,8 +280,8 @@ void KirinoDemux::refresh_runs(const AVPacket *packet) {
     if (!found) {
       if (runs.size() >= 256)
         throw kirino::api::Error{KIRINO_LIMIT};
-      runs.push_back(make_run(*this, packet, next_run_id++, *stream, track->id, selected_service,
-                              epoch, track->observed_offset, run_budget));
+      runs.push_back(make_run(*this, packet, next_run_id++, *stream, *track, epoch,
+                              track->observed_offset, run_budget));
       retained.push_back(true);
     }
   }
@@ -284,7 +304,8 @@ std::shared_ptr<kirino::demux::Run> KirinoDemux::packet_run(const AVPacket &pack
   auto c = codec(stream->codecpar->codec_id);
   if (c == KIRINO_CODEC_UNKNOWN)
     return {};
-  KirinoTrackID identity{};
+  KirinoMediaTrackView metadata{};
+  auto &identity = metadata.id;
   uint64_t observed = 0;
   bool ambiguous = false;
   auto consider = [&](const kirino::analysis::ProgramPublication &p) {
@@ -299,6 +320,27 @@ std::shared_ptr<kirino::demux::Run> KirinoDemux::packet_run(const AVPacket &pack
                                identity.value != component.id.value))
           ambiguous = true;
         identity = component.id;
+        metadata.service = service.id;
+        metadata.transport.kind = KIRINO_TRANSPORT_TS;
+        metadata.transport.value.ts = {service.original_network_id,
+                                       service.transport_stream_id,
+                                       service.service_id,
+                                       service.pmt_pid,
+                                       component.pid,
+                                       service.has_original_network_id,
+                                       component.stream_type};
+        if (c == KIRINO_CODEC_ARIB_CAPTION) {
+          metadata.caption_format = KIRINO_CAPTION_FORMAT_B24;
+          metadata.caption_profile = stream->codecpar->profile == AV_PROFILE_ARIB_PROFILE_A
+                                         ? KIRINO_CAPTION_PROFILE_A
+                                     : stream->codecpar->profile == AV_PROFILE_ARIB_PROFILE_C
+                                         ? KIRINO_CAPTION_PROFILE_C
+                                         : KIRINO_CAPTION_PROFILE_UNKNOWN;
+          metadata.caption_plane = component.has_component_tag && component.component_tag >= 0x38 &&
+                                           component.component_tag <= 0x3f
+                                       ? KIRINO_CAPTION_PLANE_SUPERIMPOSE
+                                       : KIRINO_CAPTION_PLANE_CAPTION;
+        }
         observed = component.observed_offset;
       }
     }
@@ -324,8 +366,8 @@ std::shared_ptr<kirino::demux::Run> KirinoDemux::packet_run(const AVPacket &pack
       return {};
   if (runs.size() >= 256)
     throw kirino::api::Error{KIRINO_LIMIT};
-  auto run = make_run(*this, &packet, next_run_id++, *stream, identity, selected_service, epoch,
-                      observed, run_budget);
+  auto run =
+      make_run(*this, &packet, next_run_id++, *stream, metadata, epoch, observed, run_budget);
   run->retired = true;
   run->retirement_acquisition = acquisition_elapsed();
   run->retirement_offset = io.physical_position(avio_tell(avio));

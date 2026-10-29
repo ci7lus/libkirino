@@ -18,8 +18,10 @@ static void observer_notify(void *p) {
 }
 
 int main(void) {
-  KirinoCaptionConfig foreign = {
-      .profile = KIRINO_CAPTION_PROFILE_A, .source = {1}, .observation = {{2}, 1}};
+  KirinoCaptionConfig foreign = {.format = KIRINO_CAPTION_FORMAT_B24,
+                                 .profile = KIRINO_CAPTION_PROFILE_A,
+                                 .source = {1},
+                                 .observation = {{2}, 1}};
   KirinoCaption *invalid = NULL;
   if (kirino_caption_create(&foreign, &invalid) != KIRINO_INVALID_DATA || invalid) {
     kirino_caption_destroy(invalid);
@@ -34,7 +36,10 @@ int main(void) {
                                           observer_notify};
   if (kirino_caption_budget_set_observer(budget, &observer) != KIRINO_OK || state.refs != 1)
     return 12;
-  KirinoCaptionConfig config = {.profile = KIRINO_CAPTION_PROFILE_A, .epoch = 7, .budget = budget};
+  KirinoCaptionConfig config = {.format = KIRINO_CAPTION_FORMAT_B24,
+                                .profile = KIRINO_CAPTION_PROFILE_A,
+                                .epoch = 7,
+                                .budget = budget};
   KirinoCaption *caption = NULL;
   if (kirino_caption_create(&config, &caption) != KIRINO_OK)
     return 2;

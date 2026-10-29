@@ -7,6 +7,43 @@ import XCTest
 @testable import KirinoPlayer
 
 final class InformationTests: XCTestCase, @unchecked Sendable {
+  func testMMTTransportCopiesFullIdentifiersAndKeepsB62SeparateFromB24Profile() {
+    var package: [UInt8] = [0, 1, 2, 0, 4]
+    var asset: [UInt8] = [0, 8, 0, 9]
+    let copied = package.withUnsafeBufferPointer { packageBytes in
+      asset.withUnsafeBufferPointer { assetBytes in
+        var native = KirinoMediaTrackView()
+        native.id = KirinoTrackID(source: KirinoSourceID(value: 7), value: 0x1_0000_0001)
+        native.codec = KIRINO_CODEC_B62
+        native.kind = KIRINO_MEDIA_CAPTION
+        native.caption_format = KIRINO_CAPTION_FORMAT_B62
+        native.caption_profile = KIRINO_CAPTION_PROFILE_UNKNOWN
+        native.transport.kind = KIRINO_TRANSPORT_MMT
+        native.transport.value.mmt = KirinoMMTTrackView(
+          context_id: 42,
+          package_id: KirinoBytesView(data: packageBytes.baseAddress, size: packageBytes.count),
+          asset_id: KirinoBytesView(data: assetBytes.baseAddress, size: assetBytes.count),
+          packet_id: 0xf300)
+        return PlaybackTrack(native)
+      }
+    }
+    package = [255]
+    asset = [255]
+    guard case .mmt(let transport) = copied.transport else {
+      return XCTFail("MMT transport missing")
+    }
+    XCTAssertEqual(transport.packageID, [0, 1, 2, 0, 4])
+    XCTAssertEqual(transport.assetID, [0, 8, 0, 9])
+    XCTAssertEqual(transport.contextID, 42)
+    XCTAssertEqual(transport.packetID, 0xf300)
+    XCTAssertNil(copied.transport.tsInformation)
+    XCTAssertEqual(copied.captionFormat, .b62)
+    XCTAssertEqual(copied.captionProfile, .unknown)
+    XCTAssertEqual(copied.codec, .b62)
+    XCTAssertEqual(copied.id.sourceID.value, 7)
+    XCTAssertEqual(copied.id.value, 0x1_0000_0001)
+  }
+
   @OutputActor func testReceivedInformationHasItsOwnAcquisitionEpoch() async throws {
     let backend = FakeOutput()
     backend.autoComplete = true

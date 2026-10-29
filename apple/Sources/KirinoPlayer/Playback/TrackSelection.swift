@@ -86,7 +86,8 @@ struct TrackSelectionIntent: Sendable {
       else {
         throw PlaybackFailure.invalidValue
       }
-      reference = Reference(sourceID: catalog.sourceID, tag: track.componentTag, ts: track.ts)
+      reference = Reference(
+        sourceID: catalog.sourceID, tag: track.componentTag, ts: track.transport.tsInformation)
     } else {
       reference = nil
     }
@@ -103,7 +104,7 @@ struct TrackSelectionIntent: Sendable {
           ? .specified(original) : .unavailable(.trackMissing)
       } else if let reference, let ts = reference.ts {
         let serviceTracks = catalog.tracks.filter {
-          guard $0.kind == kind, let candidate = $0.ts else { return false }
+          guard $0.kind == kind, let candidate = $0.transport.tsInformation else { return false }
           return candidate.transportStreamID == ts.transportStreamID
             && candidate.serviceID == ts.serviceID
             && (ts.originalNetworkID == nil

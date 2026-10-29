@@ -2684,13 +2684,13 @@ public actor PlaybackSession {
       var selection = KirinoDVRPlaybackSelection()
       selection.scope = payload.requested.native
       if let pid = catalog?.tracks.first(where: { $0.id == videoSelectionSnapshot.appliedTrack })?
-        .ts?.pid
+        .transport.tsInformation?.pid
       {
         selection.has_video = true
         selection.video_pid = pid
       }
       if let pid = catalog?.tracks.first(where: { $0.id == audioSelectionSnapshot.appliedTrack })?
-        .ts?.pid
+        .transport.tsInformation?.pid
       {
         selection.has_audio = true
         selection.audio_pid = pid

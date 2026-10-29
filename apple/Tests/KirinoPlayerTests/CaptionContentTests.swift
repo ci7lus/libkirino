@@ -37,7 +37,7 @@ final class CaptionContentTests: XCTestCase, @unchecked Sendable {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline(
       "p5-oneseg-transition")
     let track = try XCTUnwrap(catalog.tracks.first { $0.kind == .caption })
-    XCTAssertEqual(track.ts?.pid, 0x130)
+    XCTAssertEqual(track.transport.tsInformation?.pid, 0x130)
     XCTAssertEqual(track.captionProfile, .profileC)
     let store = try XCTUnwrap(timeline.stores.first)
     XCTAssertEqual(store.config.profile, KIRINO_CAPTION_PROFILE_C)

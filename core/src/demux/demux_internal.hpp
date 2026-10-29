@@ -62,9 +62,8 @@ struct KirinoPacket {
   std::atomic<unsigned> references{1};
   AVPacket *native = nullptr;
   KirinoPacketView view{};
-  KirinoObservationID observation{};
 
-  KirinoSourcePosition source_position() const { return {observation, view.physical_offset}; }
+  KirinoSourcePosition source_position() const { return {view.observation, view.physical_offset}; }
 
   std::shared_ptr<const kirino::demux::Run> run;
   std::shared_ptr<const KirinoClockEvidence> clock;
@@ -150,6 +149,7 @@ struct KirinoDemux {
   std::vector<ClosedRun> closed_runs;
   std::shared_ptr<const kirino::demux::Run> inventory_owner;
   std::deque<KirinoDemuxRunEnd> run_ends;
+  uint64_t next_decode_order = 0;
   uint64_t next_run_id = 1, acquisition_nanoseconds = 0, late_counter_origin = 0;
   std::optional<std::chrono::steady_clock::time_point> acquiring_since;
   bool acquisition_suspended = false, acquisition_active = false;
@@ -178,7 +178,7 @@ struct KirinoDemux {
   KirinoStatus next(KirinoPacket **);
   KirinoStatus read_packet(KirinoPacket **);
   KirinoStatus seek(KirinoTime, KirinoTime *, uint32_t lookup_milliseconds = 0);
-  std::unique_ptr<KirinoCatalog> catalog() const;
+  std::unique_ptr<KirinoCatalog> catalog();
   bool catalog_changed(const KirinoCatalog &) const noexcept;
   KirinoMediaCatalog *media_catalog();
   KirinoStatus inspect_headers();

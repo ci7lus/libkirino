@@ -183,8 +183,10 @@ void describe_video(KirinoFrame &output, size_t maximum) {
 KirinoDecoder::KirinoDecoder(const KirinoTrackView &t, KirinoDecodeConfig c)
     : track(t), config(c), epoch(c.epoch),
       timestamps({{uint32_t(t.time_base_num), uint32_t(t.time_base_den)},
-                  t.time_base_num == 1 && t.time_base_den == 90000 ? std::optional<uint8_t>{33}
-                                                                   : std::nullopt}) {
+                  t.transport.kind == KIRINO_TRANSPORT_TS && t.time_base_num == 1 &&
+                          t.time_base_den == 90000
+                      ? std::optional<uint8_t>{33}
+                      : std::nullopt}) {
   if (t.codec_config_size)
     extra.assign(t.codec_config, t.codec_config + t.codec_config_size);
   track.codec_config = extra.data();
@@ -241,7 +243,12 @@ KirinoStatus KirinoDecoder::send(const KirinoPacket *packet) {
     return KIRINO_INVALID_DATA;
   if (packet->view.epoch != epoch)
     return KIRINO_CANCELLED;
-  if (packet->view.track_id != track.track_id || packet->view.codec != track.codec)
+  if (packet->view.track.source.value != track.id.source.value ||
+      packet->view.track.value != track.id.value ||
+      packet->view.observation.source.value != track.observation.source.value ||
+      packet->view.observation.acquisition_epoch != track.observation.acquisition_epoch ||
+      packet->view.configuration_revision != track.configuration_revision ||
+      packet->view.codec != track.codec)
     return KIRINO_INVALID_DATA;
   if (draining)
     return KIRINO_END;

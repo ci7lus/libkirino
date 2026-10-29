@@ -197,13 +197,13 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       case .progress, .capabilities, .audioSelection, .videoSelection: break
       case .catalog(let catalog, _):
         result.tsCatalogPIDs.append(
-          catalog.tracks.compactMap { $0.ts.map { Int32($0.pid) } })
+          catalog.tracks.compactMap { $0.transport.tsInformation.map { Int32($0.pid) } })
         for track in catalog.tracks {
-          if let ts = track.ts { trackPIDs[track.id] = Int32(ts.pid) }
+          if let ts = track.transport.tsInformation { trackPIDs[track.id] = Int32(ts.pid) }
         }
         result.codecs.append(catalog.tracks.map { String(describing: $0.codec) })
         if id == "pmt_add_track",
-          let track = catalog.tracks.first(where: { $0.ts?.pid == 0x102 })
+          let track = catalog.tracks.first(where: { $0.transport.tsInformation?.pid == 0x102 })
         {
           worker.selectAudio(
             AudioSelectionCommand(

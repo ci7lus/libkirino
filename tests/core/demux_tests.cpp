@@ -91,12 +91,15 @@ void packaging(size_t size, bool partial) {
     CHECK_EQ(status, KIRINO_OK);
     CHECK(packet);
     auto *view = kirino_packet_view(packet.get());
-    CHECK_EQ(view->service_id, 100);
+    CHECK_EQ(kirino_packet_run(raw)->track.transport.value.ts.service_id, 100);
     CHECK_GT(view->payload_size, 0);
     CHECK_EQ(view->epoch, 0);
-    CHECK(view->track_id == 0x100 || view->track_id == 0x101 || view->track_id == 0x300 ||
-          view->track_id == 0x301);
-    if (view->track_id == 0x300 || view->track_id == 0x301)
+    CHECK(kirino_packet_run(raw)->track.transport.value.ts.pid == 0x100 ||
+          kirino_packet_run(raw)->track.transport.value.ts.pid == 0x101 ||
+          kirino_packet_run(raw)->track.transport.value.ts.pid == 0x300 ||
+          kirino_packet_run(raw)->track.transport.value.ts.pid == 0x301);
+    if (kirino_packet_run(raw)->track.transport.value.ts.pid == 0x300 ||
+        kirino_packet_run(raw)->track.transport.value.ts.pid == 0x301)
       ++new_pid;
     ++packets;
     CHECK_LE(packets, 2000);
@@ -107,17 +110,35 @@ void packaging(size_t size, bool partial) {
   CHECK_EQ(memory.references, 1);
 }
 
+void catalogs_reject_foreign_source_and_identity() {
+  fixture::MemorySource memory(fixture::multiplex(false));
+  auto demux = open(memory);
+  KirinoCatalog *raw = nullptr;
+  CHECK_EQ(kirino_demux_catalog(demux.get(), &raw), KIRINO_OK);
+  Catalog catalog(raw, kirino_catalog_release);
+  CHECK(!kirino_demux_catalog_changed(demux.get(), raw));
+  ++raw->view.observation.source.value;
+  CHECK(kirino_demux_catalog_changed(demux.get(), raw));
+  --raw->view.observation.source.value;
+  auto selected = std::find_if(raw->tracks.begin(), raw->tracks.end(), [&](const auto &track) {
+    return track.service.value == raw->view.selected_service.value;
+  });
+  CHECK(selected != raw->tracks.end());
+  ++selected->id.value;
+  CHECK(kirino_demux_catalog_changed(demux.get(), raw));
+}
+
 void default_pat_order() {
   fixture::MemorySource memory(fixture::multiplex(false));
   auto demux = open(memory, 0);
   KirinoCatalog *raw = nullptr;
   CHECK_EQ(kirino_demux_catalog(demux.get(), &raw), KIRINO_OK);
   Catalog catalog(raw, kirino_catalog_release);
-  CHECK_EQ(kirino_catalog_view(raw)->selected_service_id, 200);
+  CHECK_EQ(kirino_catalog_view(raw)->services[0].transport.value.ts.service_id, 200);
   KirinoPacket *packet = nullptr;
   CHECK_EQ(kirino_demux_next(demux.get(), &packet), KIRINO_OK);
   Packet owned(packet, kirino_packet_release);
-  CHECK_EQ(kirino_packet_view(packet)->service_id, 200);
+  CHECK_EQ(kirino_packet_run(packet)->track.transport.value.ts.service_id, 200);
 }
 
 void seek_and_retained_outputs() {
@@ -192,7 +213,7 @@ void reacquire_program_after_search() {
     Packet packet(next, kirino_packet_release);
     if (outcome == KIRINO_OK) {
       CHECK(packet);
-      CHECK_EQ(kirino_packet_view(next)->service_id, 1);
+      CHECK_EQ(kirino_packet_run(next)->track.transport.value.ts.service_id, 1);
       CHECK_GT(kirino_packet_view(next)->payload_size, 0);
       KirinoMediaCatalog *catalog = nullptr;
       CHECK_EQ(kirino_demux_media_catalog(demux.get(), &catalog), KIRINO_OK);
@@ -358,7 +379,8 @@ size_t count_old_media(fixture::Bytes bytes) {
       break;
     CHECK_EQ(status, KIRINO_OK);
     const auto *view = kirino_packet_view(raw);
-    if (view->track_id == 0x100 || view->track_id == 0x101)
+    if (kirino_packet_run(raw)->track.transport.value.ts.pid == 0x100 ||
+        kirino_packet_run(raw)->track.transport.value.ts.pid == 0x101)
       ++count;
   }
   return count;
@@ -386,8 +408,8 @@ void immutable_run_survives_seek_and_demux() {
     configuration.assign(run->track.codec_config,
                          run->track.codec_config + run->track.codec_config_size);
   CHECK_GT(run->run_id, 0);
-  CHECK_GT(run->identity.source.value, 0);
-  CHECK_GT(run->identity.value, 0);
+  CHECK_GT(run->track.id.source.value, 0);
+  CHECK_GT(run->track.id.value, 0);
   CHECK_EQ(run->track.codec, kirino_packet_view(raw)->codec);
   KirinoDemuxRunBufferInfo info{};
   CHECK_EQ(kirino_demux_run_buffer_info(demux.get(), run->run_id, &info), KIRINO_OK);
@@ -404,7 +426,7 @@ void immutable_run_survives_seek_and_demux() {
   CHECK_EQ(kirino_packet_run(after)->epoch, 1);
   demux.reset();
   CHECK_EQ(run->run_id, frozen.run_id);
-  CHECK_EQ(run->identity.value, frozen.identity.value);
+  CHECK_EQ(run->track.id.value, frozen.track.id.value);
   CHECK_EQ(run->observed_offset, frozen.observed_offset);
   CHECK_EQ(run->epoch, frozen.epoch);
   if (!configuration.empty())
@@ -427,15 +449,16 @@ void scoped_run_end_follows_sealed_tail() {
     auto *view = kirino_packet_view(raw);
     const auto *run = kirino_packet_run(raw);
     CHECK(run);
-    if (view->track_id == 0x100) {
+    if (kirino_packet_run(raw)->track.transport.value.ts.pid == 0x100) {
       CHECK(!ended);
       if (old_video)
         CHECK_EQ(run->run_id, old_video);
       old_video = run->run_id;
     }
-    if (view->track_id == 0x100 || view->track_id == 0x101)
+    if (kirino_packet_run(raw)->track.transport.value.ts.pid == 0x100 ||
+        kirino_packet_run(raw)->track.transport.value.ts.pid == 0x101)
       ++old_packets;
-    if (view->track_id == 0x300) {
+    if (kirino_packet_run(raw)->track.transport.value.ts.pid == 0x300) {
       new_video = true;
       CHECK(run->run_id != old_video);
       if (!requested) {
@@ -476,7 +499,7 @@ void late_ingress_after_explicit_cutoff_is_reported() {
     if (status == KIRINO_END)
       break;
     CHECK_EQ(status, KIRINO_OK);
-    if (kirino_packet_view(raw)->track_id == 0x100)
+    if (kirino_packet_run(raw)->track.transport.value.ts.pid == 0x100)
       old_video = kirino_packet_run(raw)->run_id;
     if (old_video && !sealed) {
       KirinoDemuxRunBufferInfo info{};
@@ -564,7 +587,7 @@ void repeated_closed_runs_release_inventory_and_stream_slots() {
                                std::to_string(closed) + " closures");
     ++packets;
     const auto kind = kirino_packet_run(raw)->track.kind;
-    const auto pid = kirino_packet_view(raw)->track_id;
+    const auto pid = kirino_packet_run(raw)->track.transport.value.ts.pid;
     const auto count = kirino_demux_run_count(demux.get());
     peak = std::max(peak, count);
     for (size_t i = 0; i < count; ++i) {
@@ -572,7 +595,8 @@ void repeated_closed_runs_release_inventory_and_stream_slots() {
       CHECK_EQ(kirino_demux_run_at(demux.get(), i, &run), KIRINO_OK);
       KirinoDemuxRunBufferInfo info{};
       CHECK_EQ(kirino_demux_run_buffer_info(demux.get(), run.run_id, &info), KIRINO_OK);
-      if (info.retired && !info.input_closed && run.track.kind == kind && run.track.track_id != pid)
+      if (info.retired && !info.input_closed && run.track.kind == kind &&
+          run.track.transport.value.ts.pid != pid)
         CHECK_EQ(kirino_demux_seal_run(demux.get(), run.run_id), KIRINO_OK);
     }
     KirinoDemuxRunEnd event{};
@@ -743,6 +767,7 @@ int main() {
     repeated_closed_runs_release_inventory_and_stream_slots();
     wrapped_packets_and_seeks_share_source_origin();
     late_tot_survives_probe_rewind();
+    catalogs_reject_foreign_source_and_identity();
     default_pat_order();
     compressed_storage_admission_covers_preparation_and_rejection();
     byte_seek_rejects_nonlinear_bootstrap();

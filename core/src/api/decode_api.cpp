@@ -17,6 +17,13 @@ KirinoStatus kirino_decoder_create(const KirinoTrackView *track,
   if (!track || track->time_base_num <= 0 || track->time_base_den <= 0 ||
       (!track->codec_config && track->codec_config_size))
     return KIRINO_INVALID_DATA;
+  if (!track->id.source.value || !track->id.value || !track->service.value ||
+      !track->observation.acquisition_epoch ||
+      track->id.source.value != track->service.source.value ||
+      track->id.source.value != track->observation.source.value)
+    return KIRINO_INVALID_DATA;
+  if (!track->configuration_revision)
+    return KIRINO_AGAIN;
   if (track->codec_config_size > 1024 * 1024)
     return KIRINO_LIMIT;
   if (!((track->kind == KIRINO_MEDIA_AUDIO && track->codec == KIRINO_CODEC_AAC) ||

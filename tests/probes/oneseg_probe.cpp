@@ -145,13 +145,16 @@ int main(int argc, char **argv) {
       const auto &c = *kirino_media_catalog_view(catalog.get());
       for (size_t i = 0; i < c.track_count; ++i) {
         const auto &track = c.tracks[i];
-        if (track.ts.service_id != sid || track.ts.pid != p.track_id ||
+        if (track.transport.kind != KIRINO_TRANSPORT_TS ||
+            track.transport.value.ts.service_id != sid || track.id.value != p.track.value ||
+            track.id.source.value != p.track.source.value ||
             track.caption_profile != KIRINO_CAPTION_PROFILE_C ||
             track.caption_plane != KIRINO_CAPTION_PLANE_CAPTION)
           continue;
         if (!caption || active.epoch != p.epoch || active.component.value != track.id.value ||
             active.observation.acquisition_epoch != c.observation.acquisition_epoch) {
           active = {};
+          active.format = KIRINO_CAPTION_FORMAT_B24;
           active.profile = track.caption_profile;
           active.plane = track.caption_plane;
           active.source = c.source;

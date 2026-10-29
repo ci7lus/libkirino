@@ -65,14 +65,16 @@ int main(int argc, char **argv) {
   for (size_t n = 0; n < v->track_count; ++n) {
     const KirinoMediaTrackView *t = &v->tracks[n];
     if (t->id.source.value != v->source.value || t->id.value <= 8191 ||
-        t->format != KIRINO_TRACK_FORMAT_TS || t->id.value == t->ts.pid || !t->ts.pmt_pid)
+        t->transport.kind != KIRINO_TRANSPORT_TS || t->id.value == t->transport.value.ts.pid ||
+        !t->transport.value.ts.pmt_pid)
       return 6;
     bool belongs = false;
     for (size_t i = 0; i < v->service_count; ++i)
       if (t->service.source.value == v->source.value &&
           t->service.value == v->services[i].id.value &&
-          t->ts.service_id == v->services[i].service_id &&
-          t->ts.transport_stream_id == v->services[i].transport_stream_id)
+          t->transport.value.ts.service_id == v->services[i].transport.value.ts.service_id &&
+          t->transport.value.ts.transport_stream_id ==
+              v->services[i].transport.value.ts.transport_stream_id)
         belongs = true;
     if (!belongs)
       return 7;

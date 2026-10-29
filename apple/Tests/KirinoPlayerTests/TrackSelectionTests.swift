@@ -20,7 +20,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
         ts.pid = pids?[index] ?? UInt16(100 + index)
         return PlaybackTrack(
           id: PlaybackTrackID(sourceID: sourceID, value: UInt64(index + 1000)),
-          kind: .audio, codec: .aac, componentTag: tag, ts: TSTrackInformation(ts))
+          kind: .audio, codec: .aac, componentTag: tag, transport: .ts(TSTrackInformation(ts)))
       },
       capabilities: InputCapabilitySnapshot(
         sourceID: sourceID, revision: 1, finite: false, reopenable: true,

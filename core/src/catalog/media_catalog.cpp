@@ -266,8 +266,12 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
   for (const auto &service : content->services) {
     if (!service.id.value)
       continue;
-    out->services.push_back({service.id, service.service_id == selected_service,
-                             service.transport_stream_id, service.service_id});
+    KirinoMediaServiceView svc{};
+    svc.id = service.id;
+    svc.selected = service.service_id == selected_service;
+    svc.transport.kind = KIRINO_TRANSPORT_TS;
+    svc.transport.value.ts = {service.transport_stream_id, service.service_id};
+    out->services.push_back(svc);
     if (service.service_id == selected_service)
       out->view.selected_service = service.id;
     for (size_t n = 0; n < service.component_count; ++n) {
@@ -306,14 +310,14 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
       }
       if (t.caption_plane == KIRINO_CAPTION_PLANE_UNKNOWN)
         t.caption_profile = KIRINO_CAPTION_PROFILE_UNKNOWN;
-      t.format = KIRINO_TRACK_FORMAT_TS;
-      t.ts = {service.original_network_id,
-              service.transport_stream_id,
-              service.service_id,
-              service.pmt_pid,
-              component.pid,
-              service.has_original_network_id,
-              component.stream_type};
+      t.transport.kind = KIRINO_TRANSPORT_TS;
+      t.transport.value.ts = {service.original_network_id,
+                              service.transport_stream_id,
+                              service.service_id,
+                              service.pmt_pid,
+                              component.pid,
+                              service.has_original_network_id,
+                              component.stream_type};
       auto &languages = out->languages.emplace_back();
       if (component.language_count)
         languages.assign(component.languages, component.languages + component.language_count);
@@ -370,6 +374,8 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
       }
       if (t.kind == KIRINO_MEDIA_CAPTION && t.caption_profile == KIRINO_CAPTION_PROFILE_UNKNOWN)
         t.decode = t.selection = {KIRINO_CAPABILITY_UNSUPPORTED, KIRINO_CAPABILITY_REASON_FORMAT};
+      t.caption_format = t.kind == KIRINO_MEDIA_CAPTION ? KIRINO_CAPTION_FORMAT_B24
+                                                        : KIRINO_CAPTION_FORMAT_UNKNOWN;
       out->tracks.push_back(t);
     }
   }
@@ -455,8 +461,8 @@ void KirinoDemux::observe_header_audio(const AVPacket &packet) {
       if (current->view.observed_offset > uint64_t(catalog_position))
         continue;
       for (const auto &track : current->tracks)
-        if (track.ts.service_id == selected_service && track.ts.pid == stream->id &&
-            track.codec == KIRINO_CODEC_AAC) {
+        if (track.transport.value.ts.service_id == selected_service &&
+            track.transport.value.ts.pid == stream->id && track.codec == KIRINO_CODEC_AAC) {
           if (const auto *header = observe_audio_header(track.id, packet)) {
             auto &parameters = *stream->codecpar;
             parameters.sample_rate = int(header->sample_rate);

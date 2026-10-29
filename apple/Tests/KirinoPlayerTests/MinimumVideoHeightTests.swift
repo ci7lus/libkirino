@@ -156,6 +156,43 @@ final class MinimumVideoHeightTests: XCTestCase, @unchecked Sendable {
     }
     XCTAssertEqual(height, 540)
   }
+  @OutputActor func testPiPSeedsAndFrozenCoverRetainScaledSamples() async throws {
+    let data = try Data(contentsOf: root.appendingPathComponent(".local/fixtures/group3-images.ts"))
+    let server = try HTTPFixtureServer(.persistent, body: data)
+    defer { server.stop() }
+    let output = backend()
+    output.onPiPVideoSample = { [weak output] sample in
+      output?.pipDisplayedSample = sample
+      output?.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
+    }
+    let session = PlaybackSession(
+      output: AppleOutput(backend: output), workerFactory: { MediaWorker() })
+    addTeardownBlock { await session.stop() }
+    try await session.setMinimumVideoHeight(540)
+    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    try await session.play()
+    await waitForImage(output)
+    await session.setPictureInPicturePrepared(true)
+    await session.setPictureInPictureEnabled(true)
+    let deadline = ContinuousClock.now + .seconds(3)
+    while await session.captionInformation(output: .pictureInPicture).identity == nil,
+      ContinuousClock.now < deadline
+    { await Task.yield() }
+    inputAssertTrue(await session.captionInformation(output: .pictureInPicture).identity != nil)
+    XCTAssertEqual(
+      output.pipDisplayedSample.flatMap(CMSampleBufferGetImageBuffer).map(CVPixelBufferGetHeight),
+      540)
+    await session.pause()
+    let captured = try await session.captureImage(
+      .init(output: .pictureInPicture, includeCaptions: false))
+    XCTAssertEqual(captured.image.height, 540)
+    XCTAssertEqual(captured.metadata.sourceVideoMetadata.height, 240)
+    await session.setPictureInPictureEnabled(false)
+    let frozen = try await session.captureImage(.init(includeCaptions: false))
+    XCTAssertEqual(frozen.image.height, 540)
+    XCTAssertEqual(frozen.metadata.sourceVideoMetadata.height, 240)
+    await session.stop()
+  }
   @OutputActor private func waitForImage(_ output: FakeOutput) async {
     let deadline = ContinuousClock.now + .seconds(3)
     while output.displayedSample == nil, ContinuousClock.now < deadline { await Task.yield() }

@@ -319,6 +319,14 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
         try await Task.sleep(for: .milliseconds(10))
         observed = await output.observePresentation(output: .normal)
       }
+      if observed.surfaceID != original {
+        print(
+          "visible-freeze: visible=\(window.isVisible) occluded=\(!window.occlusionState.contains(.visible)) "
+            + "status=\(surface.renderer.status.rawValue) error=\(String(describing: surface.renderer.error)) "
+            + "ready=\(surface.renderer.isReadyForMoreMediaData) rate=\(observed.rate) "
+            + "clock=\(observed.clock.seconds) original=\(original) observed=\(String(describing: observed.surfaceID))"
+        )
+      }
       XCTAssertEqual(observed.surfaceID, original, "the real renderer never displayed A")
       let b = try Self.frame(value: 180, pts: 10)
       let queued = await output.enqueueVideo(b.sample, output: .normal, epoch: 3)

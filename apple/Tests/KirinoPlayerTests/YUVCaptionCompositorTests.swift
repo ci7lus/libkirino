@@ -9,6 +9,34 @@ import XCTest
 @testable import KirinoPlayer
 
 final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
+  func testScaledProfileCRasterBurnsIntoScaledPiP() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-oneseg")
+    let track = try XCTUnwrap(catalog.tracks.first { $0.kind == .caption })
+    let document = try XCTUnwrap(
+      timeline.select(
+        component: track.id, plane: .caption,
+        at: PlaybackTime(value: 1500, timescale: 1000), settings: .init(), revision: 1))
+    var request = KirinoCaptionRenderRequest()
+    request.width = 960
+    request.height = 540
+    let image = try await document.render(request: request, fonts: .init())
+    let scaler = try TestVideoScaler(height: 540)
+    let sample = try XCTUnwrap(scaler.copy(videoScaleSample()))
+    let compositor = try await YUVCaptionCompositor.make()
+    let result = try await compositor.compose(
+      sample: sample, identity: identity, captions: captions(image))
+    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(result.sample))
+    XCTAssertEqual(CVPixelBufferGetWidth(pixel), 960)
+    XCTAssertEqual(CVPixelBufferGetHeight(pixel), 540)
+    XCTAssertEqual(image.size, CGSize(width: 960, height: 540))
+    XCTAssertNotEqual(
+      try YUVReference.codes(result.sample, plane: 0, depth: 8),
+      try YUVReference.codes(sample, plane: 0, depth: 8))
+    var origin = KirinoAppleVideoSourceMetadata()
+    XCTAssertEqual(kirino_apple_video_source_metadata(result.sample, &origin), KIRINO_OK)
+    XCTAssertEqual(origin.video.height, 180)
+    XCTAssertEqual(result.identity, identity)
+  }
   private var identity: PresentationIdentity {
     let source = PlaybackSourceID(value: 7)
     return PresentationIdentity(

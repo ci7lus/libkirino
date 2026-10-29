@@ -13,7 +13,7 @@ enum ImageCapture {
       try ImageCaptureRequest(encoding: encoding).validate()
       if Task.isCancelled { throw ImageCaptureFailure.cancelled }
       let pixel = source.pixelBuffer
-      let (metadata, numerator, denominator) = try ImageVideoMetadata.read(pixel)
+      let (_, numerator, denominator) = try ImageVideoMetadata.read(pixel)
       guard let description = CMSampleBufferGetFormatDescription(source.sample) else {
         throw ImageCaptureFailure.unsupportedPixelFormat
       }
@@ -25,6 +25,7 @@ enum ImageCapture {
       guard aperture.minX.isFinite, aperture.minY.isFinite, bounds.contains(aperture) else {
         throw ImageCaptureFailure.invalidRequest
       }
+      let (sourceMetadata, sourceAperture) = try ImageVideoMetadata.sourceMetadata(source.sample)
       let layout = try ImageOutputLayout.make(
         aperture: aperture,
         sarNumerator: numerator, sarDenominator: denominator)
@@ -105,8 +106,8 @@ enum ImageCapture {
           videoObservation: source.videoObservation,
           captionObservation: source.captionObservation,
           pixelWidth: layout.width, pixelHeight: layout.height,
-          sourceVideoMetadata: metadata,
-          cleanAperture: aperture, outputColorSpace: "sRGB"), captions: source.captions)
+          sourceVideoMetadata: sourceMetadata,
+          cleanAperture: sourceAperture, outputColorSpace: "sRGB"), captions: source.captions)
     }
   }
   static func copy(

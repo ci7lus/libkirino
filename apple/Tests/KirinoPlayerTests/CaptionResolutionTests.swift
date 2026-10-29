@@ -7,6 +7,47 @@ import XCTest
 @testable import KirinoPlayer
 
 final class CaptionResolutionTests: XCTestCase {
+  func testVideoCaptionsUseScaledSampleGeometry() throws {
+    let scaler = try TestVideoScaler(height: 540)
+    let sample = try XCTUnwrap(scaler.copy(videoScaleSample()))
+    let geometry = try XCTUnwrap(CaptionVideoGeometry.read(sample))
+    let resolved = try ready(.video, geometry)
+    XCTAssertEqual(resolved.target.pixelWidth, 960)
+    XCTAssertEqual(resolved.target.pixelHeight, 540)
+  }
+  func testDisplayAndFixedRemainExplicitAfterVideoScale() throws {
+    let scaler = try TestVideoScaler(height: 540)
+    let sample = try XCTUnwrap(scaler.copy(videoScaleSample()))
+    let geometry = try XCTUnwrap(CaptionVideoGeometry.read(sample))
+    XCTAssertEqual(
+      try ready(.display, geometry, size: CGSize(width: 960, height: 540), scale: 2).target
+        .pixelWidth, 1920)
+    let target = CaptionTarget(pixelWidth: 3840, pixelHeight: 2160)
+    XCTAssertEqual(try ready(.fixed(target), geometry).target, target)
+  }
+  func testScaledSARAndAperturePreservePresentationPlacement() throws {
+    let original = try videoScaleSample(
+      width: 720, height: 480, sar: (4, 3),
+      aperture: CGRect(x: 12, y: 4, width: 680, height: 460))
+    let scaler = try TestVideoScaler(height: 540)
+    let scaled = try XCTUnwrap(scaler.copy(original))
+    let before = try XCTUnwrap(CaptionVideoGeometry.read(original))
+    let after = try XCTUnwrap(CaptionVideoGeometry.read(scaled))
+    let size = CGSize(width: 1000, height: 700)
+    for fit in [CaptionFit.fit, .fill] {
+      let a = try ready(.video, before, fit: fit)
+      let b = try ready(.video, after, fit: fit)
+      let first = a.presentation.clip(in: size, raster: CGSize(width: 960, height: 480))
+      let second = b.presentation.clip(in: size, raster: CGSize(width: 1080, height: 540))
+      XCTAssertEqual(first.minX, second.minX, accuracy: 0.000001)
+      XCTAssertEqual(first.minY, second.minY, accuracy: 0.000001)
+      XCTAssertEqual(first.width, second.width, accuracy: 0.000001)
+      XCTAssertEqual(first.height, second.height, accuracy: 0.000001)
+      XCTAssertEqual(
+        try ready(.display, before, size: size, fit: fit).target,
+        try ready(.display, after, size: size, fit: fit).target)
+    }
+  }
   private func video(
     _ width: Int = 1920, _ height: Int = 1080, sar: (UInt64, UInt64) = (1, 1),
     aperture: CGRect? = nil

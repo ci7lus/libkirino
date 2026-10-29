@@ -3,11 +3,61 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import ImageIO
+import KirinoAppleBridge
 import XCTest
 
 @testable import KirinoPlayer
 
 final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
+  func testScaledCaptureKeepsOriginalMetadataAndUsesOutputCrop() throws {
+    let original = try videoScaleSample(
+      width: 720, height: 480, sar: (4, 3),
+      aperture: CGRect(x: 12, y: 4, width: 680, height: 460))
+    let scaler = try TestVideoScaler(height: 540)
+    let sample = try XCTUnwrap(scaler.copy(original))
+    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+    let source = PlaybackSourceID(value: 7)
+    let identity = PresentationIdentity(
+      scope: .init(sourceID: source, generation: 1, epoch: 0),
+      nativeEpoch: 0, sampleID: .init(serial: 1, decodedFrameSerial: 1, outputIndex: 0),
+      trackID: .init(sourceID: source, value: 1), pts: .invalid, duration: .invalid)
+    for included in [false, true] {
+      let caption =
+        included
+        ? AppliedCaptionSnapshot(
+          scope: .init(generation: 1, revision: 1),
+          sequence: 77, image: try YUVReference.overlay(), position: nil) : nil
+      let copy = try ImageCapture.copy(
+        ObservedVideo(
+          pixelBuffer: pixel, sample: sample, identity: identity,
+          output: .normal, stamp: .init(revision: 1, uptimeNanoseconds: 10)),
+        captions: caption, budget: PresentationBudget())
+      let captured = try ImageCapture.render(copy, encoding: nil)
+      XCTAssertEqual(captured.image.width, 1020)
+      XCTAssertEqual(captured.image.height, 518)
+      XCTAssertEqual(captured.metadata.sourceVideoMetadata.width, 720)
+      XCTAssertEqual(captured.metadata.sourceVideoMetadata.height, 480)
+      XCTAssertEqual(captured.metadata.sourceVideoMetadata.sarNumerator, 4)
+      XCTAssertEqual(captured.metadata.sourceVideoMetadata.sarDenominator, 3)
+      XCTAssertEqual(captured.metadata.cleanAperture, CGRect(x: 12, y: 4, width: 680, height: 460))
+      XCTAssertEqual(captured.captions?.sequence, included ? 77 : nil)
+      XCTAssertEqual(captured.metadata.identity, identity)
+    }
+  }
+  func testCaptureOriginBelongsToSampleNotLatestCatalog() throws {
+    let scaler = try TestVideoScaler(height: 540)
+    let first = try XCTUnwrap(scaler.copy(videoScaleSample(width: 320, height: 180)))
+    let next = try XCTUnwrap(scaler.copy(videoScaleSample(width: 320, height: 240)))
+    var oldOrigin = KirinoAppleVideoSourceMetadata()
+    var newOrigin = KirinoAppleVideoSourceMetadata()
+    XCTAssertEqual(kirino_apple_video_source_metadata(first, &oldOrigin), KIRINO_OK)
+    XCTAssertEqual(kirino_apple_video_source_metadata(next, &newOrigin), KIRINO_OK)
+    XCTAssertEqual(oldOrigin.video.height, 180)
+    XCTAssertEqual(newOrigin.video.height, 240)
+    scaler.destroy()
+    XCTAssertEqual(kirino_apple_video_source_metadata(first, &oldOrigin), KIRINO_OK)
+    XCTAssertEqual(oldOrigin.video.height, 180)
+  }
   private func source(
     width: Int = 64, height: Int = 48, sar: (Int, Int) = (1, 1),
     budget: PresentationBudget = PresentationBudget(),

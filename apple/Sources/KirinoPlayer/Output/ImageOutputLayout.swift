@@ -51,6 +51,19 @@ struct ImageOutputLayout {
 }
 
 enum ImageVideoMetadata {
+  static func sourceMetadata(_ sample: CMSampleBuffer) throws -> (TrackVideoMetadata, CGRect) {
+    var original = KirinoAppleVideoSourceMetadata()
+    let status = kirino_apple_video_source_metadata(sample, &original)
+    if status == KIRINO_OK { return (TrackVideoMetadata(original.video), original.clean_aperture) }
+    guard status == KIRINO_AGAIN,
+      let pixel = CMSampleBufferGetImageBuffer(sample),
+      let format = CMSampleBufferGetFormatDescription(sample)
+    else { throw ImageCaptureFailure.invalidRequest }
+    return (
+      try read(pixel).0,
+      CMVideoFormatDescriptionGetCleanAperture(format, originIsAtTopLeft: true)
+    )
+  }
   static func pixelAspectRatio(_ pixel: CVPixelBuffer) throws -> (UInt64, UInt64) {
     var numerator: UInt64 = 1
     var denominator: UInt64 = 1

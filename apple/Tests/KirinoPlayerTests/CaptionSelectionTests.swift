@@ -41,6 +41,38 @@ final class CaptionSelectionTests: XCTestCase {
     settings.component = .specified(track.id)
     XCTAssertNil(settings.selectedComponent(in: [], plane: .caption))
   }
+  func testAutomaticComponentUsesFirstMatchingPlaneInCatalogOrder() {
+    let first = PlaybackTrack(
+      id: .fixture(102), kind: .caption, codec: .b24, captionPlane: .caption)
+    let second = PlaybackTrack(
+      id: .fixture(100), kind: .caption, codec: .b24, captionPlane: .caption)
+    let superimpose = PlaybackTrack(
+      id: .fixture(101), kind: .caption, codec: .b24, captionPlane: .superimpose)
+    let video = PlaybackTrack(
+      id: .fixture(103), kind: .video, codec: .mpeg2, captionPlane: .caption)
+    let unspecified = PlaybackTrack(id: .fixture(104), kind: .caption, codec: .b24)
+    let tracks = [video, unspecified, superimpose, first, second, first]
+    XCTAssertEqual(CaptionSettings().selectedComponent(in: tracks, plane: .caption), first.id)
+    XCTAssertEqual(
+      CaptionSettings().selectedComponent(in: tracks, plane: .superimpose), superimpose.id)
+    XCTAssertNil(CaptionSettings().selectedComponent(in: [], plane: .caption))
+  }
+  func testSpecifiedComponentRequiresFullIDKindAndPlane() {
+    let id = PlaybackTrackID.fixture(100)
+    let foreign = PlaybackTrackID(
+      sourceID: PlaybackSourceID(value: id.sourceID.value + 1), value: id.value)
+    let matching = PlaybackTrack(id: id, kind: .caption, codec: .b24, captionPlane: .caption)
+    let rejected = [
+      PlaybackTrack(id: id, kind: .video, codec: .mpeg2, captionPlane: .caption),
+      PlaybackTrack(id: id, kind: .caption, codec: .b24),
+      PlaybackTrack(id: id, kind: .caption, codec: .b24, captionPlane: .superimpose),
+      PlaybackTrack(id: foreign, kind: .caption, codec: .b24, captionPlane: .caption),
+    ]
+    let settings = CaptionSettings(component: .specified(id))
+    XCTAssertNil(settings.selectedComponent(in: rejected, plane: .caption))
+    XCTAssertEqual(
+      settings.selectedComponent(in: rejected + [matching, matching], plane: .caption), id)
+  }
   func testInvalidTagAndFontSettingsAreRejected() {
     var settings = CaptionSettings()
     settings.language = .tag(8)

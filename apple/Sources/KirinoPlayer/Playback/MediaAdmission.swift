@@ -108,6 +108,9 @@ final class MediaAdmission: @unchecked Sendable {
   }
   func accept(generation: UInt64, epoch: UInt64?, audio: UInt64, video: UInt64) {
     condition.withLock {
+      let scopeChanged =
+        self.generation != generation || self.epoch != epoch
+        || audioRevision != audio || videoRevision != video
       if self.generation != generation {
         highBytes = 0
         highAudioBytes = 0
@@ -120,8 +123,10 @@ final class MediaAdmission: @unchecked Sendable {
       self.epoch = epoch
       audioRevision = audio
       videoRevision = video
-      reservations = reservations.filter { matches($0.key) }
-      pipReservations = pipReservations.filter { matches($0.key) }
+      if scopeChanged {
+        reservations = reservations.filter { matches($0.key) }
+        pipReservations = pipReservations.filter { matches($0.key) }
+      }
       condition.broadcast()
     }
   }

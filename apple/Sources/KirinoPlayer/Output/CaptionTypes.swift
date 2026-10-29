@@ -48,10 +48,11 @@ public struct CaptionSettings: Sendable, Equatable {
     return fonts.isValid
   }
   func selectedComponent(in tracks: [PlaybackTrack], plane: CaptionPlane) -> PlaybackTrackID? {
-    let candidates = tracks.filter { $0.kind == .caption && $0.captionPlane == plane }
     switch component {
-    case .automatic: return candidates.first?.id
-    case .specified(let id): return candidates.first { $0.id == id }?.id
+    case .automatic:
+      return tracks.first { $0.kind == .caption && $0.captionPlane == plane }?.id
+    case .specified(let id):
+      return tracks.first { $0.kind == .caption && $0.captionPlane == plane && $0.id == id }?.id
     }
   }
 }

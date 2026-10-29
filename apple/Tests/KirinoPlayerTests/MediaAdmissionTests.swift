@@ -172,6 +172,90 @@ final class MediaAdmissionTests: XCTestCase {
     new.release()
     XCTAssertEqual(ledger.bytes, 0)
   }
+  func testRepeatedScopeKeepsStagingAndPiPCreditsCharged() throws {
+    let ledger = MediaAdmission(limits: PlaybackLimits(maxMediaBytes: 16, maxPendingBytes: 32))
+    ledger.accept(generation: 1, epoch: 1, audio: 0, video: 0)
+    ledger.configurePiP(enabled: true)
+    let grants = try (1...3).map { sequence in
+      try XCTUnwrap(
+        ledger.reserve(
+          key(.video, UInt64(sequence)), bytes: 16,
+          presentationTime: .invalid, duration: .invalid))
+    }
+    XCTAssertTrue(grants[0].staged)
+    XCTAssertFalse(grants[1].staged)
+    XCTAssertFalse(grants[2].staged)
+    let position = PlaybackTime(value: 1000, timescale: 1000, epoch: 1)
+    ledger.updatePosition(position)
+    for _ in 0..<3 { ledger.accept(generation: 1, epoch: 1, audio: 0, video: 0) }
+    XCTAssertEqual(ledger.position, position)
+    XCTAssertEqual(ledger.bytes, 16)
+    XCTAssertEqual(ledger.peakBytes, 16)
+    XCTAssertFalse(ledger.wants(.video))
+    XCTAssertNil(reserveVideo(ledger, sequence: 4, pts: 1000))
+    grants[1].releasePiP()
+    let next = try XCTUnwrap(reserveVideo(ledger, sequence: 4, pts: 1000))
+    XCTAssertFalse(next.staged)
+    for grant in grants {
+      grant.release()
+      grant.releasePiP()
+    }
+    next.releasePiP()
+    XCTAssertEqual(ledger.bytes, 0)
+    XCTAssertTrue(ledger.wants(.video))
+  }
+  func testIndividualRevisionChangesOnlyInvalidateTheirOwnLane() throws {
+    let ledger = MediaAdmission(limits: PlaybackLimits(maxMediaBytes: 16, maxPendingBytes: 32))
+    ledger.accept(generation: 1, epoch: 1, audio: 0, video: 0)
+    let audio = try XCTUnwrap(
+      ledger.reserve(
+        key(.audio, 1), bytes: 16,
+        presentationTime: .invalid, duration: .invalid))
+    let video = try XCTUnwrap(
+      ledger.reserve(
+        key(.video, 2), bytes: 16,
+        presentationTime: .invalid, duration: .invalid))
+    ledger.accept(generation: 1, epoch: 1, audio: 1, video: 0)
+    XCTAssertEqual(ledger.bytes, 16)
+    XCTAssertNil(
+      ledger.reserve(
+        key(.audio, 3), bytes: 16,
+        presentationTime: .invalid, duration: .invalid))
+    let newAudio = try XCTUnwrap(
+      ledger.reserve(
+        MediaDeliveryKey(generation: 1, epoch: 1, revision: 1, sequence: 3, kind: .audio),
+        bytes: 16, presentationTime: .invalid, duration: .invalid))
+    ledger.accept(generation: 1, epoch: 1, audio: 1, video: 1)
+    XCTAssertEqual(ledger.bytes, 16)
+    audio.release()
+    video.release()
+    XCTAssertEqual(ledger.bytes, 16)
+    newAudio.release()
+    XCTAssertEqual(ledger.bytes, 0)
+  }
+  func testNilEpochInvalidatesCreditsAndGenerationResetsPeaks() throws {
+    let ledger = MediaAdmission(limits: PlaybackLimits(maxMediaBytes: 16, maxPendingBytes: 32))
+    ledger.accept(generation: 1, epoch: 1, audio: 0, video: 0)
+    let grant = try XCTUnwrap(
+      ledger.reserve(
+        key(.audio, 1), bytes: 16,
+        presentationTime: .invalid, duration: .invalid))
+    ledger.updatePosition(PlaybackTime(value: 1000, timescale: 1000))
+    ledger.accept(generation: 1, epoch: nil, audio: 0, video: 0)
+    XCTAssertEqual(ledger.bytes, 0)
+    XCTAssertFalse(ledger.position.valid)
+    XCTAssertEqual(ledger.peakBytes, 16)
+    XCTAssertEqual(ledger.peakAudioBytes, 16)
+    ledger.accept(generation: 1, epoch: 1, audio: 0, video: 0)
+    XCTAssertFalse(ledger.position.valid)
+    XCTAssertEqual(ledger.peakBytes, 16)
+    ledger.accept(generation: 2, epoch: 1, audio: 0, video: 0)
+    XCTAssertEqual(ledger.peakBytes, 0)
+    XCTAssertEqual(ledger.peakAudioBytes, 0)
+    XCTAssertEqual(ledger.peakVideoBytes, 0)
+    grant.release()
+    XCTAssertEqual(ledger.bytes, 0)
+  }
   func testHistoryTransferReturnsStagingWhileRetainingSameMedia() throws {
     let limits = PlaybackLimits(maxMediaBytes: 16384, maxPendingBytes: 32768)
     let ledger = MediaAdmission(limits: limits)

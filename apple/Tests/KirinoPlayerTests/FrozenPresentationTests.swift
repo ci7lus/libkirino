@@ -321,10 +321,17 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
       }
       if observed.surfaceID != original {
         print(
-          "visible-freeze: visible=\(window.isVisible) occluded=\(!window.occlusionState.contains(.visible)) "
-            + "status=\(surface.renderer.status.rawValue) error=\(String(describing: surface.renderer.error)) "
-            + "ready=\(surface.renderer.isReadyForMoreMediaData) rate=\(observed.rate) "
-            + "clock=\(observed.clock.seconds) original=\(original) observed=\(String(describing: observed.surfaceID))"
+          "visible-freeze: visible=\(window.isVisible) occluded=\(!window.occlusionState.contains(.visible))"
+        )
+        let handle = surface.renderer
+        let rendererState = await OutputActor.run {
+          let renderer = handle.renderer
+          return
+            "status=\(renderer.status.rawValue) error=\(String(describing: renderer.error)) ready=\(renderer.isReadyForMoreMediaData)"
+        }
+        print("visible-freeze: \(rendererState) rate=\(observed.rate)")
+        print(
+          "visible-freeze: clock=\(observed.clock.seconds) original=\(original) observed=\(String(describing: observed.surfaceID))"
         )
       }
       XCTAssertEqual(observed.surfaceID, original, "the real renderer never displayed A")

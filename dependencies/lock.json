@@ -168,6 +168,10 @@
         {
           "path": "dependencies/patches/libaribtlv/0002-information-profile.patch",
           "sha256": "2e5497ae9cc6ee83b816d689fb0e5e2dbaa7de082553b55c6b52119ae0d0fdba"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0003-repeat-information-observations.patch",
+          "sha256": "7eb61e519de0c5348707b2ac6a1680e1cb4e272db98f69f2d52ab0efba7f34e0"
         }
       ],
       "configure": [

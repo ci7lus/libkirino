@@ -31,7 +31,7 @@ void seal(std::vector<uint8_t> &message) {
   const auto size = message.size() - message_header;
   message[3] = uint8_t(size >> 8);
   message[4] = uint8_t(size);
-  message[message_header + 1] = uint8_t(0xf0 | ((size - 3) >> 8));
+  message[message_header + 1] = uint8_t((message[message_header + 1] & 0xf0) | ((size - 3) >> 8));
   message[message_header + 2] = uint8_t(size - 3);
   const auto checksum = crc(std::span(message).subspan(message_header, size - 4));
   for (size_t i = 0; i < 4; ++i)
@@ -41,7 +41,7 @@ void seal(std::vector<uint8_t> &message) {
 
 struct Sink final : aribtlv::Sink {
   size_t events = 0;
-  size_t sections = 0, section_events = 0;
+  size_t sections = 0, section_events = 0, service_tables = 0, time_tables = 0;
   size_t units = 0;
   size_t resource_errors = 0;
   uint16_t last_event = 0;
@@ -66,6 +66,10 @@ struct Sink final : aribtlv::Sink {
     ++sections;
     section_events = section.events.size();
   }
+
+  void onMhSdtSnapshot(const aribtlv::MhSdtSnapshot &) override { ++service_tables; }
+
+  void onMhTot(const aribtlv::MhTotInfo &) override { ++time_tables; }
 };
 
 auto wire(uint32_t sequence, const std::vector<uint8_t> &message) {
@@ -123,6 +127,45 @@ class RequestedBytes final : public std::pmr::memory_resource {
 public:
   size_t bytes() const { return bytes_; }
 };
+
+void repeated_information_reaches_consumers(unsigned table) {
+  for (const auto policy : {aribtlv::CollectionPolicy::Information,
+                            aribtlv::CollectionPolicy::Playback, aribtlv::CollectionPolicy::Full}) {
+    auto resource = std::make_shared<RequestedBytes>();
+    Sink sink;
+    {
+      auto limits = information_limits();
+      limits.collection_policy = policy;
+      aribtlv::Demuxer parser(sink, limits, resource);
+      auto message = table == 0   ? mmt_fixture::mh_eit_message()
+                     : table == 1 ? mmt_fixture::mh_sdt_message()
+                                  : mmt_fixture::mh_tot_message();
+      seal(message);
+      size_t baseline = 0;
+      for (uint32_t sequence = 1; sequence <= 1000; ++sequence) {
+        const auto bytes = wire(sequence, message);
+        parser.push(bytes.data(), bytes.size());
+        if (sequence == 1) {
+          baseline = resource->bytes();
+          CHECK_EQ(table == 0   ? sink.sections
+                   : table == 1 ? sink.service_tables
+                                : sink.time_tables,
+                   1u);
+        }
+        CHECK_LE(resource->bytes(), baseline + 16 * 1024);
+      }
+      parser.flush();
+      const auto count = table == 0   ? sink.sections
+                         : table == 1 ? sink.service_tables
+                                      : sink.time_tables;
+      CHECK_EQ(count, policy == aribtlv::CollectionPolicy::Full ? 1u : 1000u);
+      if (table == 0)
+        CHECK_EQ(sink.events, 1u);
+      CHECK_EQ(sink.resource_errors, 0u);
+    }
+    CHECK_EQ(resource->bytes(), 0u);
+  }
+}
 
 void healthy_event_replacement_reclaims_old_event_ids() {
   auto resource = std::make_shared<RequestedBytes>();
@@ -302,6 +345,12 @@ int main(int argc, char **argv) {
       unrequested_schedule_does_not_consume_signalling_slots(false);
     else if (mode == "schedule-fragmented")
       unrequested_schedule_does_not_consume_signalling_slots(true);
+    else if (mode == "repeat-eit")
+      repeated_information_reaches_consumers(0);
+    else if (mode == "repeat-sdt")
+      repeated_information_reaches_consumers(1);
+    else if (mode == "repeat-tot")
+      repeated_information_reaches_consumers(2);
     else
       return 2;
   } catch (const std::exception &error) {

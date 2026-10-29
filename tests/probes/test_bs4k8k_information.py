@@ -59,6 +59,15 @@ class InformationContracts(unittest.TestCase):
     def test_fragmented_schedule_does_not_use_signalling_slots(self):
         self.contract('schedule-fragmented')
 
+    def test_repeated_event_sections_reach_information_consumer(self):
+        self.contract('repeat-eit')
+
+    def test_repeated_service_tables_reach_information_consumer(self):
+        self.contract('repeat-sdt')
+
+    def test_repeated_time_tables_reach_information_consumer(self):
+        self.contract('repeat-tot')
+
 
 if __name__ == '__main__':
     unittest.main()

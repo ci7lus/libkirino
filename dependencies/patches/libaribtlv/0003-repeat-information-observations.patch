@@ -1,0 +1,49 @@
+diff --git a/src/demuxer.cpp b/src/demuxer.cpp
+--- a/src/demuxer.cpp
++++ b/src/demuxer.cpp
+@@ -592,6 +592,7 @@
+ 
+     void eit_section(MhEitSection section) {
+         if (selected_service_.has_value() && *selected_service_ != section.context_id) return;
++        if (limits_.collection_policy != CollectionPolicy::Full) sink_.onMhEitSection(section);
+         const auto key = aribtlv::storage::to_string(section.context_id) + ':' +
+             aribtlv::storage::to_string(section.source_packet_id) + ':' +
+             aribtlv::storage::to_string(section.table_id) + ':' +
+@@ -619,13 +620,14 @@
+             if (!unchanged) changed.push_back(i);
+         }
+         auto stored = eit_sections_.insert_or_assign(key, std::move(section)).first;
+-        sink_.onMhEitSection(stored->second);
++        if (limits_.collection_policy == CollectionPolicy::Full) sink_.onMhEitSection(stored->second);
+         for (const auto index : changed) sink_.onEventInfo(stored->second.events[index]);
+     }
+ 
+     void mh_sdt(MhSdtSnapshot snapshot) {
+         if (selected_service_.has_value() && *selected_service_ != snapshot.context_id) return;
+         if (!snapshot.current_next) return;
++        if (limits_.collection_policy != CollectionPolicy::Full) sink_.onMhSdtSnapshot(snapshot);
+         const auto key = aribtlv::storage::to_string(snapshot.context_id) + ':' +
+             aribtlv::storage::to_string(snapshot.source_packet_id) + ':' +
+             aribtlv::storage::to_string(snapshot.table_id) + ':' +
+@@ -636,18 +638,19 @@
+             found->second.version == snapshot.version &&
+             found->second.services == snapshot.services) return;
+         mh_sdt_snapshots_[key] = snapshot;
+-        sink_.onMhSdtSnapshot(snapshot);
++        if (limits_.collection_policy == CollectionPolicy::Full) sink_.onMhSdtSnapshot(snapshot);
+     }
+ 
+     void mh_tot(MhTotInfo info) {
+         if (selected_service_.has_value() && *selected_service_ != info.context_id) return;
++        if (limits_.collection_policy != CollectionPolicy::Full) sink_.onMhTot(info);
+         const auto key = aribtlv::storage::to_string(info.context_id) + ':' +
+             aribtlv::storage::to_string(info.source_packet_id);
+         const auto found = mh_tot_.find(key);
+         if (found != mh_tot_.end() &&
+             found->second.time_unix_milliseconds == info.time_unix_milliseconds) return;
+         mh_tot_[key] = info;
+-        sink_.onMhTot(info);
++        if (limits_.collection_policy == CollectionPolicy::Full) sink_.onMhTot(info);
+     }
+ 
+     void stream_event(StreamEvent event) {

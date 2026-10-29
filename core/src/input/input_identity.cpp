@@ -18,18 +18,27 @@ KirinoStatus next_acquisition(KirinoSourceIdentity &identity, KirinoObservationI
 }
 } // namespace kirino
 
-extern "C" KirinoStatus kirino_source_identity_create(KirinoSourceIdentity **out) {
+KirinoStatus kirino::create_source_identity(std::shared_ptr<storage::RetainedBudget> parent,
+                                            KirinoSourceIdentity **out) {
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
   return kirino::api::boundary([&] {
+    if (!parent)
+      parent = std::make_shared<storage::RetainedBudget>(8 * 1024 * 1024);
+    storage::RetainedLease reservation(parent, sizeof(KirinoSourceIdentity) + 64);
     auto identity = std::make_unique<KirinoSourceIdentity>();
+    identity->reservation = std::move(reservation);
     if (!kirino::api::allocate_monotonic(next_source, identity->id.value))
       return KIRINO_LIMIT;
-    identity->catalog = std::make_shared<kirino::catalog::Identities>(identity->id);
+    identity->catalog = kirino::catalog::Identities::create(identity->id, parent);
     *out = identity.release();
     return KIRINO_OK;
   });
+}
+
+extern "C" KirinoStatus kirino_source_identity_create(KirinoSourceIdentity **out) {
+  return kirino::create_source_identity({}, out);
 }
 
 extern "C" KirinoSourceID kirino_source_identity_id(const KirinoSourceIdentity *identity) {

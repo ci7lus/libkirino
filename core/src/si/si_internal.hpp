@@ -5,6 +5,7 @@
 #include "detail/table_parser.hpp"
 #include "detail/time_table.hpp"
 #include "si_work.hpp"
+#include "storage/retained_budget.hpp"
 #include "timing/recording_origin.hpp"
 #include "transport/ts_framer.hpp"
 #include <atomic>
@@ -60,10 +61,11 @@ struct Usage {
 };
 
 struct Budget {
+  const std::shared_ptr<storage::RetainedBudget> retained;
   mutable std::mutex mutex;
   Usage used;
   size_t max_wire, max_parsed, max_storage, max_handles;
-  explicit Budget(const KirinoAnalysisConfig &);
+  explicit Budget(const KirinoAnalysisConfig &, std::shared_ptr<storage::RetainedBudget> = {});
   void add(Usage);
   void remove(Usage) noexcept;
   Usage usage() const;
@@ -83,9 +85,9 @@ using ParsedSection =
                  kirino::si::SdtSnapshot, kirino::si::EitSnapshot, kirino::si::TotSnapshot>;
 
 struct SectionData {
+  std::unique_ptr<Reservation> reservation;
   std::vector<std::byte> raw;
   ParsedSection parsed;
-  std::unique_ptr<Reservation> reservation;
   void account(const std::shared_ptr<Budget> &);
 };
 
@@ -106,10 +108,10 @@ struct TrackIdentityProof {
 };
 
 struct IdentityProofs {
+  std::unique_ptr<Reservation> reservation;
   KirinoServiceID service{};
   std::vector<std::pair<uint16_t, KirinoServiceID>> services;
   std::vector<TrackIdentityProof> tracks;
-  std::unique_ptr<Reservation> reservation;
 };
 
 struct TableState {
@@ -119,8 +121,8 @@ struct TableState {
 };
 
 struct Table : TableState {
-  std::unique_ptr<TableState> pf;
   std::unique_ptr<Reservation> pf_reservation;
+  std::unique_ptr<TableState> pf;
   std::optional<IdentityProofs> identities;
 };
 
@@ -134,13 +136,13 @@ struct EventDetails {
 };
 
 struct Content {
+  std::unique_ptr<Reservation> reservation;
   std::vector<std::shared_ptr<const SectionData>> owners;
   std::vector<std::vector<KirinoSIComponentView>> component_storage;
   std::vector<KirinoSIServiceView> services;
   std::vector<KirinoSIEventView> events;
   std::vector<EventDetails> event_details;
   std::vector<KirinoSIServiceDetailsView> service_details;
-  std::unique_ptr<Reservation> reservation;
   void account(const std::shared_ptr<Budget> &);
 };
 
@@ -151,11 +153,11 @@ struct ProgramPublication {
 };
 
 struct Roster {
+  std::unique_ptr<Reservation> reservation;
   std::vector<std::shared_ptr<const SectionData>> owners;
   std::vector<KirinoSISectionView> sections;
   std::vector<KirinoSITableView> tables;
   std::vector<KirinoSIProgramView> programs;
-  std::unique_ptr<Reservation> reservation;
   void account(const std::shared_ptr<Budget> &);
 };
 
@@ -177,12 +179,12 @@ KirinoStatus reserve_copied_bytes(std::shared_ptr<Budget>, size_t, KirinoInforma
 }
 
 struct KirinoSISnapshot {
+  std::unique_ptr<kirino::analysis::Reservation> reservation;
   std::atomic<size_t> references{1};
   KirinoSISnapshotView view{};
   std::shared_ptr<const kirino::analysis::Content> content;
   std::shared_ptr<const kirino::analysis::Roster> roster;
   std::shared_ptr<const kirino::timing::PFHistory> pf_history;
-  std::unique_ptr<kirino::analysis::Reservation> reservation;
 };
 
 struct KirinoAnalysis {

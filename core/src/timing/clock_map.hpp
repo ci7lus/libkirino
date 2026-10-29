@@ -21,6 +21,7 @@ struct IntervalState {
 };
 
 struct PFPublication {
+  std::unique_ptr<Reservation> reservation;
   uint16_t eit_pid = 0;
   KirinoObservationID observation{};
   uint16_t tsid = 0, onid = 0, sid = 0;
@@ -31,7 +32,6 @@ struct PFPublication {
   std::array<std::optional<uint64_t>, 2> section_offsets;
   uint8_t version = 0;
   std::shared_ptr<const kirino::analysis::Content> content;
-  std::unique_ptr<Reservation> reservation;
 };
 
 struct PFEviction {
@@ -42,10 +42,10 @@ struct PFEviction {
 };
 
 struct PFHistory {
+  std::unique_ptr<Reservation> reservation;
   std::vector<PFEviction> evicted_l;
   std::vector<std::shared_ptr<const PFPublication>> publications;
   std::vector<KirinoServiceID> evicted_services;
-  std::unique_ptr<Reservation> reservation;
 };
 
 bool checked_add(int64_t, int64_t, int64_t &) noexcept;
@@ -58,6 +58,7 @@ struct KirinoClockJournalIdentity {
 };
 
 struct KirinoClockEvidence : std::enable_shared_from_this<KirinoClockEvidence> {
+  std::unique_ptr<kirino::analysis::Reservation> reservation;
   std::shared_ptr<const KirinoClockJournalIdentity> journal;
   uint64_t retained_serial = 0;
   KirinoClockPointView point{};
@@ -67,10 +68,10 @@ struct KirinoClockEvidence : std::enable_shared_from_this<KirinoClockEvidence> {
   int64_t begin_us = 0, end_us = 0, clock_offset_us = 0;
   uint64_t native_epoch = 0, presentation_epoch = 0;
   std::shared_ptr<const KirinoClockEvidence> origin;
-  std::unique_ptr<kirino::analysis::Reservation> reservation;
 };
 
 struct KirinoClockSnapshot {
+  std::unique_ptr<kirino::analysis::Reservation> reservation;
   std::atomic<size_t> refs{1};
   KirinoClockSnapshotView view{};
   std::vector<kirino::timing::IntervalState> states;
@@ -79,7 +80,6 @@ struct KirinoClockSnapshot {
   std::vector<std::shared_ptr<const KirinoClockEvidence>> evidence;
   std::vector<KirinoClockPointView> points;
   std::shared_ptr<kirino::analysis::Budget> budget;
-  std::unique_ptr<kirino::analysis::Reservation> reservation;
 };
 
 struct KirinoPublishedInterval {
@@ -88,6 +88,7 @@ struct KirinoPublishedInterval {
 };
 
 struct KirinoClockPublication {
+  std::unique_ptr<kirino::analysis::Reservation> reservation;
   std::atomic<size_t> refs{1};
   KirinoObservationID observation{};
   uint64_t revision = 0, first_serial = 1, last_serial = 0;
@@ -97,15 +98,14 @@ struct KirinoClockPublication {
   std::shared_ptr<const KirinoClockJournalIdentity> journal;
   std::vector<std::shared_ptr<const KirinoPublishedInterval>> intervals;
   std::shared_ptr<kirino::analysis::Budget> budget;
-  std::unique_ptr<kirino::analysis::Reservation> reservation;
 };
 
 struct KirinoProgramProjection {
+  std::unique_ptr<kirino::analysis::Reservation> reservation;
   std::atomic<size_t> refs{1};
   KirinoProgramProjectionView view{};
   std::shared_ptr<const kirino::timing::PFPublication> publication;
   std::shared_ptr<const KirinoClockEvidence> evidence;
-  std::unique_ptr<kirino::analysis::Reservation> reservation;
 };
 
 namespace kirino::timing {
@@ -121,23 +121,23 @@ KirinoClockPointView project_clock(const KirinoClockEvidence &, const IntervalSt
 
 class ClockJournal {
   struct Interval {
+    std::unique_ptr<Reservation> reservation;
     IntervalState state;
     std::shared_ptr<const KirinoPublishedInterval> published;
-    std::unique_ptr<Reservation> reservation;
   };
 
   struct Anchor {
+    std::unique_ptr<Reservation> reservation;
     KirinoClockAnchorView view{};
     std::shared_ptr<const kirino::analysis::SectionData> section;
-    std::unique_ptr<Reservation> reservation;
   };
 
   struct PendingUTC {
+    std::unique_ptr<Reservation> reservation;
     std::shared_ptr<const kirino::analysis::SectionData> section;
     uint64_t offset = 0, before_offset = 0, interval = 0;
     int64_t before = 0, utc = 0;
     uint8_t table = 0;
-    std::unique_ptr<Reservation> reservation;
   };
   enum class PayloadContinuity { next, duplicate, gap };
 

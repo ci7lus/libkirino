@@ -19,7 +19,7 @@ size_t names(const MMTTrackKey &key) { return names(key.service) + key.asset.cap
 } // namespace
 
 size_t Identities::mmt_storage(const MMTState &value) {
-  size_t bytes = sizeof(MMTState);
+  size_t bytes = 0;
   const auto count = [&](const auto &entries) {
     for (const auto &[key, entry] : entries) {
       bytes += sizeof(key) + sizeof(entry) + 128 + names(key);
@@ -30,7 +30,7 @@ size_t Identities::mmt_storage(const MMTState &value) {
   count(value.tracks);
   for (const auto &[owner, observer] : value.observers) {
     (void)owner;
-    bytes += sizeof(MMTObserver) + 128;
+    bytes += sizeof(owner) + sizeof(MMTObserver) + 128;
     for (const auto &[service, tracks] : observer.roster) {
       bytes += sizeof(service) + sizeof(tracks) + 128 + names(service);
       for (const auto &[track, offset] : tracks) {
@@ -63,12 +63,21 @@ KirinoStatus Identities::begin_mmt_observation(uint64_t owner, KirinoObservation
           entry.owners.erase(owner);
         }
         found->second.observation = observation;
+        mmt_reservation.resize(mmt_storage(mmt_state));
       }
       return KIRINO_OK;
     }
-    if (mmt_storage(mmt_state) + sizeof(MMTObserver) + 128 > max_state_bytes)
+    constexpr auto observer_bytes = sizeof(uint64_t) + sizeof(MMTObserver) + 128;
+    if (mmt_storage(mmt_state) + observer_bytes > max_state_bytes)
       return KIRINO_LIMIT;
-    mmt_state.observers.emplace(owner, MMTObserver{observation, {}});
+    const auto before = mmt_reservation.bytes();
+    mmt_reservation.resize(before + observer_bytes);
+    try {
+      mmt_state.observers.emplace(owner, MMTObserver{observation, {}});
+    } catch (...) {
+      mmt_reservation.resize(before);
+      throw;
+    }
     return KIRINO_OK;
   });
 }
@@ -116,6 +125,8 @@ KirinoStatus Identities::mpt(uint64_t owner, KirinoObservationID observation,
     const auto previous_bytes = mmt_storage(mmt_state);
     if (2 * previous_bytes + 4 * input_bytes + 4 * service.package.size() > max_transaction_bytes)
       return KIRINO_LIMIT;
+    storage::RetainedLease transaction(retained, previous_bytes + 4 * input_bytes +
+                                                     4 * service.package.size());
     auto updated = mmt_state;
     auto &roster = updated.observers.at(owner).roster;
     auto &previous = roster[service];
@@ -139,7 +150,10 @@ KirinoStatus Identities::mpt(uint64_t owner, KirinoObservationID observation,
     previous = std::move(desired);
     if (mmt_storage(updated) > max_state_bytes)
       return KIRINO_LIMIT;
+    auto next_reservation = transaction.split(mmt_storage(updated));
+    static_assert(std::is_nothrow_move_assignable_v<MMTState>);
     mmt_state = std::move(updated);
+    mmt_reservation = std::move(next_reservation);
     return KIRINO_OK;
   });
 }
@@ -153,6 +167,7 @@ KirinoStatus Identities::retire_mmt_context(uint64_t owner, KirinoObservationID 
     auto observer = mmt_state.observers.find(owner);
     if (observer == mmt_state.observers.end() || !same(observer->second.observation, observation))
       return KIRINO_CANCELLED;
+    storage::RetainedLease transaction(retained, mmt_storage(mmt_state));
     auto updated = mmt_state;
     auto &roster = updated.observers.at(owner).roster;
     for (auto i = roster.begin(); i != roster.end();) {
@@ -163,7 +178,9 @@ KirinoStatus Identities::retire_mmt_context(uint64_t owner, KirinoObservationID 
       retire_mmt(updated, owner, i->first, i->second);
       i = roster.erase(i);
     }
+    auto next_reservation = transaction.split(mmt_storage(updated));
     mmt_state = std::move(updated);
+    mmt_reservation = std::move(next_reservation);
     return KIRINO_OK;
   });
 }

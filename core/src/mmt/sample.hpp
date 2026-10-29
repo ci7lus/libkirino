@@ -2,6 +2,7 @@
 #pragma once
 #include "catalog/mmt_identity.hpp"
 #include "kirino/catalog.h"
+#include "storage/retained_budget.hpp"
 #include <memory>
 #include <optional>
 #include <span>
@@ -46,10 +47,11 @@ class Budget {
   std::shared_ptr<BudgetState> state_;
 
 public:
-  explicit Budget(const Limits & = {});
+  explicit Budget(const Limits & = {}, std::shared_ptr<storage::RetainedBudget> = {});
   const Limits &limits() const;
   Usage usage() const;
   Usage usage(StorageKind) const;
+  size_t available_bytes(StorageKind) const;
   std::shared_ptr<const Reservation> reserve(StorageKind, size_t bytes, size_t caption_bytes = 0);
 };
 enum class HDRKind { mastering_display, content_light, dynamic };

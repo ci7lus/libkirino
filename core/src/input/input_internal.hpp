@@ -2,6 +2,7 @@
 #pragma once
 #include "api/status_boundary.hpp"
 #include "kirino/input.h"
+#include "storage/retained_budget.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -17,6 +18,7 @@ class Identities;
 }
 
 struct KirinoSourceIdentity {
+  kirino::storage::RetainedLease reservation;
   std::atomic<size_t> references{1};
   KirinoSourceID id{};
   std::atomic<uint64_t> next_epoch{1};
@@ -24,6 +26,8 @@ struct KirinoSourceIdentity {
 };
 
 namespace kirino {
+KirinoStatus create_source_identity(std::shared_ptr<storage::RetainedBudget>,
+                                    KirinoSourceIdentity **);
 enum class ReadLimit { none, bytes, reads, deadline };
 KirinoStatus next_acquisition(KirinoSourceIdentity &, KirinoObservationID &) noexcept;
 

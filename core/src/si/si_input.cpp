@@ -28,7 +28,9 @@ KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c, KirinoAnalysis *borrowed)
     config.max_snapshots = 32;
   if (!config.max_snapshot_bytes)
     config.max_snapshot_bytes = 16 * 1024 * 1024;
-  budget = std::make_shared<Budget>(config);
+  if (!config.max_retained_bytes)
+    config.max_retained_bytes = 16 * 1024 * 1024;
+  budget = std::make_shared<Budget>(config, borrowed ? borrowed->budget->retained : nullptr);
   for (auto pid : {0, 0x11, 0x12, 0x14, 0x27})
     if ((!programs_only || pid == 0 || pid == 0x11) &&
         (assembler.subscribe(uint16_t(pid)) != kirino::broadcast::TSSectionStatus::accepted))
@@ -40,7 +42,7 @@ KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c, KirinoAnalysis *borrowed)
     owner.reset(config.identity);
   } else {
     KirinoSourceIdentity *created = nullptr;
-    auto status = kirino_source_identity_create(&created);
+    auto status = kirino::create_source_identity(budget->retained, &created);
     if (status != KIRINO_OK)
       throw kirino::api::Error{status};
     owner.reset(created);
@@ -149,6 +151,7 @@ void KirinoAnalysis::observe(std::span<const uint8_t> packet, uint64_t offset) {
       } catch (const Limit &) {
         if (config.mode == KIRINO_ANALYSIS_FINITE)
           throw;
+        reclaim(0);
         if (stage == 3) {
           auto id = std::to_integer<uint8_t>(section.bytes[0]);
           unsigned kind = id == 0                      ? 0
@@ -160,7 +163,8 @@ void KirinoAnalysis::observe(std::span<const uint8_t> packet, uint64_t offset) {
           refresh_state();
           break;
         }
-        reclaim(stage);
+        if (stage)
+          reclaim(stage);
       }
     }
   }

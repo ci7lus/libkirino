@@ -4,14 +4,19 @@
 using kirino::storage::heap;
 using namespace kirino::analysis;
 
-Budget::Budget(const KirinoAnalysisConfig &c)
-    : max_wire(c.max_bytes), max_parsed(c.max_parsed_bytes), max_storage(c.max_snapshot_bytes),
+Budget::Budget(const KirinoAnalysisConfig &c,
+               std::shared_ptr<kirino::storage::RetainedBudget> parent)
+    : retained(parent ? std::move(parent)
+                      : std::make_shared<kirino::storage::RetainedBudget>(
+                            c.max_retained_bytes ? c.max_retained_bytes : 16 * 1024 * 1024)),
+      max_wire(c.max_bytes), max_parsed(c.max_parsed_bytes), max_storage(c.max_snapshot_bytes),
       max_handles(c.max_snapshots) {}
 
 void Budget::add(Usage n) {
   std::lock_guard lock(mutex);
   if (n.wire > max_wire - used.wire || n.parsed > max_parsed - used.parsed ||
-      n.storage > max_storage - used.storage || n.handles > max_handles - used.handles)
+      n.storage > max_storage - used.storage || n.handles > max_handles - used.handles ||
+      !retained->try_acquire(n.storage))
     throw Limit{};
   used.wire += n.wire;
   used.parsed += n.parsed;
@@ -25,6 +30,7 @@ void Budget::remove(Usage n) noexcept {
   used.parsed -= n.parsed;
   used.storage -= n.storage;
   used.handles -= n.handles;
+  retained->release(n.storage);
 }
 
 Usage Budget::usage() const {

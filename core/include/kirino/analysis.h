@@ -70,7 +70,8 @@ typedef struct {
   size_t max_snapshots, max_snapshot_bytes; /* Outstanding distinct handles
      and all shared snapshot storage. Zero selects each default. */
   KirinoAnalysisMode mode;
-  bool observe_clock; /* Optional selected-service PCR/PES/UTC collection. */
+  bool observe_clock;        /* Optional selected-service PCR/PES/UTC collection. */
+  size_t max_retained_bytes; /* Aggregate retained storage; 0 selects 16 MiB. */
 } KirinoAnalysisConfig;
 
 typedef struct {

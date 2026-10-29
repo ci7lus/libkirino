@@ -2,6 +2,7 @@
 #pragma once
 #include "kirino/catalog.h"
 #include "mmt_identity.hpp"
+#include "storage/retained_budget.hpp"
 #include <atomic>
 #include <compare>
 #include <map>
@@ -29,6 +30,9 @@ struct TrackKey {
 };
 
 class Identities {
+  const std::shared_ptr<storage::RetainedBudget> retained;
+  storage::RetainedLease owner_reservation, ts_reservation, mmt_reservation;
+
   struct Entry {
     uint64_t value, touched, offset;
     std::set<uint64_t> owners;
@@ -60,12 +64,15 @@ class Identities {
   static void retire(State &, uint64_t, ServiceKey, const std::set<TrackKey> &);
   template <class Key> Entry &acquire(std::map<Key, Entry> &, Key, uint64_t, uint64_t offset = 0);
   static size_t mmt_storage(const MMTState &);
+  static size_t ts_storage(const State &);
   static void retire_mmt(MMTState &, uint64_t, const MMTServiceKey &,
                          const std::map<MMTTrackKey, uint64_t> &);
+  Identities(KirinoSourceID, std::shared_ptr<storage::RetainedBudget>, storage::RetainedLease);
 
 public:
-  explicit Identities(KirinoSourceID s) : source(s) {}
-
+  explicit Identities(KirinoSourceID, std::shared_ptr<storage::RetainedBudget> = {});
+  static std::shared_ptr<Identities> create(KirinoSourceID,
+                                            std::shared_ptr<storage::RetainedBudget>);
   void attach(uint64_t);
   void detach(uint64_t) noexcept;
   void pat(uint64_t, uint16_t, std::span<const std::pair<uint16_t, uint16_t>>);

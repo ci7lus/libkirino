@@ -9,6 +9,7 @@ using namespace kirino::analysis;
 template <class T, auto Release> using RunOwned = std::unique_ptr<T, decltype(Release)>;
 
 struct KirinoAnalysisResult {
+  std::unique_ptr<Reservation> reservation;
   std::atomic<size_t> refs{1};
   KirinoAnalysisResultView view{};
   std::shared_ptr<kirino::broadcast::BroadcastBudget> broadcast_budget;
@@ -30,10 +31,10 @@ struct KirinoAnalysisResult {
       nullptr, kirino_broadcast_event_page_release};
   RunOwned<KirinoBroadcastBaseline, kirino_broadcast_baseline_release> broadcast_baseline{
       nullptr, kirino_broadcast_baseline_release};
-  std::unique_ptr<Reservation> reservation;
 };
 
 struct KirinoAnalysisRun {
+  std::unique_ptr<Reservation> workspace;
   KirinoAnalysisRequest request{};
   const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
   kirino::InputReader reader;
@@ -51,7 +52,6 @@ struct KirinoAnalysisRun {
   bool resources_stale = false, resources_satisfied = false, resources_unsupported = false;
   uint64_t raw_sequence = UINT64_MAX, raw_loss = UINT64_MAX;
   bool raw_satisfied = false, broadcast_limited = false;
-  std::unique_ptr<Reservation> workspace;
   MediaInspector media;
   KirinoAnalysisRunState state{};
   std::unique_ptr<KirinoAnalysisResult> terminal_envelope;

@@ -68,11 +68,16 @@ void release(Usage &usage, size_t bytes) {
 
 struct BudgetState {
   const Limits limits;
+  const std::shared_ptr<storage::RetainedBudget> retained;
   mutable std::mutex mutex;
   Usage total;
   std::array<Usage, static_cast<size_t>(StorageKind::count)> groups{};
 
-  explicit BudgetState(const Limits &value) : limits(normalize(value)) {}
+  BudgetState(const Limits &value, std::shared_ptr<storage::RetainedBudget> parent)
+      : limits(normalize(value)),
+        retained(parent
+                     ? std::move(parent)
+                     : std::make_shared<storage::RetainedBudget>(limits.caller_retention.bytes)) {}
 
   const ByteLimit &limit(StorageKind kind) const {
     switch (kind) {
@@ -98,6 +103,7 @@ public:
   std::shared_ptr<BudgetState> state;
   StorageKind kind;
   size_t bytes, caption_bytes;
+  storage::RetainedLease retained;
   bool active = false;
 
   ~Reservation() {
@@ -111,7 +117,8 @@ public:
   }
 };
 
-Budget::Budget(const Limits &limits) : state_(std::make_shared<BudgetState>(limits)) {}
+Budget::Budget(const Limits &limits, std::shared_ptr<storage::RetainedBudget> parent)
+    : state_(std::make_shared<BudgetState>(limits, std::move(parent))) {}
 
 const Limits &Budget::limits() const { return state_->limits; }
 
@@ -121,8 +128,19 @@ Usage Budget::usage() const {
 }
 
 Usage Budget::usage(StorageKind kind) const {
+  (void)state_->limit(kind);
   std::lock_guard lock(state_->mutex);
   return state_->groups[static_cast<size_t>(kind)];
+}
+
+size_t Budget::available_bytes(StorageKind kind) const {
+  const auto &limit = state_->limit(kind);
+  std::lock_guard lock(state_->mutex);
+  const auto group = state_->groups[static_cast<size_t>(kind)];
+  if (group.objects >= limit.objects || state_->total.objects >= limits().caller_retention.objects)
+    return 0;
+  return std::min({limit.bytes - group.bytes, limits().caller_retention.bytes - state_->total.bytes,
+                   state_->retained->available()});
 }
 
 std::shared_ptr<const Reservation> Budget::reserve(StorageKind kind, size_t bytes,
@@ -138,8 +156,9 @@ std::shared_ptr<const Reservation> Budget::reserve(StorageKind kind, size_t byte
   if (caption_bytes)
     admit(state_->groups[static_cast<size_t>(StorageKind::caption)], limits().captions,
           caption_bytes);
-  auto reservation =
-      std::shared_ptr<Reservation>(new Reservation{state_, kind, bytes, caption_bytes});
+  storage::RetainedLease retained(state_->retained, bytes);
+  auto reservation = std::shared_ptr<Reservation>(
+      new Reservation{state_, kind, bytes, caption_bytes, std::move(retained)});
   acquire(state_->total, bytes);
   acquire(state_->groups[static_cast<size_t>(kind)], bytes);
   if (caption_bytes)

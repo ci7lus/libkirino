@@ -11,7 +11,44 @@ namespace {
 constexpr size_t max_entries = 256, max_observers = 16;
 
 void limit() { throw kirino::api::Error{KIRINO_LIMIT}; }
+
+constexpr size_t observer_bytes = sizeof(uint64_t) + 128;
 } // namespace
+
+Identities::Identities(KirinoSourceID s, std::shared_ptr<kirino::storage::RetainedBudget> parent)
+    : Identities(s, std::move(parent), {}) {}
+
+Identities::Identities(KirinoSourceID s, std::shared_ptr<kirino::storage::RetainedBudget> parent,
+                       storage::RetainedLease owner)
+    : retained(parent ? std::move(parent)
+                      : std::make_shared<kirino::storage::RetainedBudget>(8 * 1024 * 1024)),
+      owner_reservation(owner.bytes() ? std::move(owner)
+                                      : storage::RetainedLease(retained, sizeof(Identities) + 128)),
+      ts_reservation(retained, 0), mmt_reservation(retained, 0), source(s) {}
+
+std::shared_ptr<Identities>
+Identities::create(KirinoSourceID s, std::shared_ptr<kirino::storage::RetainedBudget> parent) {
+  if (!parent)
+    parent = std::make_shared<storage::RetainedBudget>(8 * 1024 * 1024);
+  storage::RetainedLease owner(parent, sizeof(Identities) + 128);
+  return std::shared_ptr<Identities>(new Identities(s, std::move(parent), std::move(owner)));
+}
+
+size_t Identities::ts_storage(const State &value) {
+  size_t bytes = 0;
+  const auto entries = [&](const auto &items) {
+    for (const auto &[key, entry] : items)
+      bytes += sizeof(key) + sizeof(entry) + 128 + entry.owners.size() * observer_bytes;
+  };
+  entries(value.services);
+  entries(value.tracks);
+  for (const auto &[owner, roster] : value.observers) {
+    bytes += sizeof(owner) + sizeof(roster) + 128;
+    for (const auto &[service, tracks] : roster)
+      bytes += sizeof(service) + sizeof(tracks) + 128 + tracks.size() * (sizeof(TrackKey) + 128);
+  }
+  return bytes;
+}
 
 uint64_t Identities::allocate() {
   if (next == UINT64_MAX)
@@ -53,9 +90,18 @@ Identities::Entry &Identities::acquire(std::map<Key, Entry> &entries, Key key, u
 
 void Identities::attach(uint64_t owner) {
   std::lock_guard lock(mutex);
+  if (state.observers.contains(owner))
+    return;
   if (state.observers.size() == max_observers)
     limit();
-  state.observers.try_emplace(owner);
+  const auto before = ts_reservation.bytes();
+  ts_reservation.resize(before + sizeof(uint64_t) + sizeof(Roster) + 128);
+  try {
+    state.observers.try_emplace(owner);
+  } catch (...) {
+    ts_reservation.resize(before);
+    throw;
+  }
 }
 
 void Identities::detach(uint64_t owner) noexcept {
@@ -78,6 +124,8 @@ void Identities::detach(uint64_t owner) noexcept {
     (void)key;
     entry.owners.erase(owner);
   }
+  ts_reservation.resize(ts_storage(state));
+  mmt_reservation.resize(mmt_storage(mmt_state));
 }
 
 void Identities::retire(State &s, uint64_t owner, ServiceKey key,
@@ -100,7 +148,13 @@ void Identities::retire(State &s, uint64_t owner, ServiceKey key,
 
 void Identities::pat(uint64_t owner, uint16_t tsid,
                      std::span<const std::pair<uint16_t, uint16_t>> programs) {
+  if (programs.size() > max_entries)
+    limit();
   std::lock_guard lock(mutex);
+  constexpr auto per_service = sizeof(ServiceKey) + sizeof(Entry) + 128 + observer_bytes +
+                               sizeof(ServiceKey) + sizeof(std::set<TrackKey>) + 128 +
+                               sizeof(ServiceKey) + 128;
+  storage::RetainedLease transaction(retained, ts_storage(state) + programs.size() * per_service);
   auto updated = state;
   auto &roster = updated.observers.at(owner);
   std::set<ServiceKey> desired;
@@ -130,14 +184,25 @@ void Identities::pat(uint64_t owner, uint16_t tsid,
     acquire(updated.services, key, owner);
     roster.try_emplace(key);
   }
+  auto next_reservation = transaction.split(ts_storage(updated));
+  static_assert(std::is_nothrow_move_assignable_v<State>);
   state = std::move(updated);
+  ts_reservation = std::move(next_reservation);
 }
 
 void Identities::pmt(uint64_t owner, uint16_t tsid, uint16_t sid,
                      std::span<const kirino::broadcast::ProgramMapComponent> components,
                      uint64_t offset) {
+  if (components.size() > max_entries)
+    limit();
   std::lock_guard lock(mutex);
   ServiceKey service{tsid, sid};
+  const auto existing = state.observers.at(owner).find(service);
+  if (existing == state.observers.at(owner).end())
+    return;
+  constexpr auto per_track =
+      sizeof(TrackKey) + sizeof(Entry) + 128 + observer_bytes + sizeof(TrackKey) + 128;
+  storage::RetainedLease transaction(retained, ts_storage(state) + components.size() * per_track);
   auto updated = state;
   auto &roster = updated.observers.at(owner);
   auto found = roster.find(service);
@@ -163,7 +228,9 @@ void Identities::pmt(uint64_t owner, uint16_t tsid, uint16_t sid,
   for (auto key : desired)
     acquire(updated.tracks, key, owner, offset);
   found->second = std::move(desired);
+  auto next_reservation = transaction.split(ts_storage(updated));
   state = std::move(updated);
+  ts_reservation = std::move(next_reservation);
 }
 
 KirinoServiceID Identities::service(uint64_t owner, ServiceKey key) const {

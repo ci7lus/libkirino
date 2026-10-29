@@ -170,7 +170,8 @@ static void transport_entry_and_retained_name_limits_are_shared() {
 }
 
 static void allocation_failure_does_not_publish_a_partial_roster() {
-  Identities ids({17});
+  auto parent = std::make_shared<kirino::storage::RetainedBudget>(128 * 1024);
+  Identities ids({17}, parent);
   ids.attach(1);
   const KirinoObservationID observation{{17}, 1};
   CHECK_EQ(ids.begin_mmt_observation(1, observation), KIRINO_OK);
@@ -178,6 +179,7 @@ static void allocation_failure_does_not_publish_a_partial_roster() {
   MMTTrackKey track{service, {4}};
   CHECK_EQ(ids.mpt(1, observation, service, std::span(&track, 1), 10), KIRINO_OK);
   const auto before = ids.mmt_track(1, track).id.value;
+  const auto retained = parent->usage().bytes;
   allocation_failure::arm(13);
   const auto status = ids.mpt(1, observation, service, {}, 20);
   allocation_failure::next_size = 0;
@@ -185,6 +187,7 @@ static void allocation_failure_does_not_publish_a_partial_roster() {
   CHECK(allocation_failure::match_count.load());
   CHECK_EQ(ids.mmt_track(1, track).id.value, before);
   CHECK_EQ(ids.mmt_track(1, track).offset, 10u);
+  CHECK_EQ(parent->usage().bytes, retained);
   CHECK_EQ(ids.mpt(1, observation, service, {}, 30), KIRINO_OK);
   CHECK_EQ(ids.mmt_track(1, track).id.value, 0u);
 }

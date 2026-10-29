@@ -18,6 +18,16 @@ bool equal(const Section &s, std::span<const std::byte> wire) {
   return std::equal(wire.begin(), wire.end(), s.raw().begin(), s.raw().end());
 }
 
+void update_identity_roster(auto &&update) {
+  try {
+    update();
+  } catch (const kirino::api::Error &error) {
+    if (error.status == KIRINO_LIMIT)
+      throw Limit{};
+    throw;
+  }
+}
+
 std::optional<IdentityProofs> freeze_identities(const KirinoAnalysis &a, const TableKey &key,
                                                 const Table &table, uint64_t offset) {
   if (!a.program_authority || (key.id != 0 && key.id != 2))
@@ -374,7 +384,9 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
     broadcast_subscription_generation = UINT64_MAX;
     current_pat = key;
     if (!program_authority)
-      identity->catalog->pat(roster_owner, key.extension, catalog.snapshot()->programs);
+      update_identity_roster([&] {
+        identity->catalog->pat(roster_owner, key.extension, catalog.snapshot()->programs);
+      });
   }
   if (id == 2) {
     broadcast::ProgramMapCatalog catalog;
@@ -391,12 +403,16 @@ void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &obser
       return;
     }
     if (current_pat && !program_authority)
-      this->identity->catalog->pmt(roster_owner, current_pat->extension, key.extension,
-                                   catalog.snapshot()->components, observed.source_offset);
+      update_identity_roster([&] {
+        this->identity->catalog->pmt(roster_owner, current_pat->extension, key.extension,
+                                     catalog.snapshot()->components, observed.source_offset);
+      });
   }
   auto proofs = freeze_identities(*this, key, t, observed.source_offset);
   t.published = std::move(t.pending);
-  t.identities = std::move(proofs);
+  t.identities.reset();
+  if (proofs)
+    t.identities.emplace(std::move(*proofs));
   t.pending.clear();
   t.published_version = version;
   if ((id == 0 || id == 2) && program_table_receipt)

@@ -207,7 +207,8 @@ static void zero_limits_remain_finite_and_resource_charges_are_aggregate() {
 }
 
 static void failed_allocations_return_their_reservations() {
-  Budget budget;
+  auto parent = std::make_shared<kirino::storage::RetainedBudget>(128 * 1024);
+  Budget budget({}, parent);
   std::array<uint8_t, 1> byte{1};
   std::array<uint8_t, 17> allocation{};
   auto view = configuration_view(allocation, byte, byte);
@@ -220,6 +221,7 @@ static void failed_allocations_return_their_reservations() {
   CHECK(!configuration);
   CHECK_EQ(budget.usage().bytes, 0u);
   CHECK_EQ(budget.usage().objects, 0u);
+  CHECK_EQ(parent->usage().bytes, 0u);
   view.codec = byte;
   CHECK_EQ(TrackConfiguration::copy(view, budget, configuration), KIRINO_OK);
   const auto configured = budget.usage().bytes;
@@ -236,6 +238,7 @@ static void failed_allocations_return_their_reservations() {
     CHECK(!sample);
     CHECK_EQ(budget.usage().bytes, configured);
     CHECK_EQ(budget.usage().objects, 1u);
+    CHECK_EQ(parent->usage().bytes, configured);
   }
 }
 

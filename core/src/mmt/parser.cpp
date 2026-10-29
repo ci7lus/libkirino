@@ -82,9 +82,7 @@ struct Parser::Impl final : aribtlv::Sink {
 
   static std::shared_ptr<ParserStorage> make_storage(Budget &budget) {
     constexpr auto overhead = sizeof(ParserStorage) + 512;
-    const auto available =
-        std::min(budget.limits().parser.bytes - budget.usage(StorageKind::parser).bytes,
-                 budget.limits().caller_retention.bytes - budget.usage().bytes);
+    const auto available = budget.available_bytes(StorageKind::parser);
     if (available < overhead + 256)
       throw api::Error{KIRINO_LIMIT};
     std::shared_ptr<ParserStorage> result;

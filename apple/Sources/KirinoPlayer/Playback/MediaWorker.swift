@@ -19,6 +19,7 @@ protocol MediaWorking: AnyObject, Sendable {
   func requestInformationRetry()
   func configureBroadcast(_ command: BroadcastCommand)
   func configureCaptionBudget(_ budget: CaptionBudget?)
+  func configureVideoOutput(minimumHeight: Int?, budget: VideoScaleBudget?)
 }
 
 extension MediaWorking {
@@ -75,6 +76,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private let queue = DispatchQueue(label: "org.libkirino.media-worker")
   private let limits: PlaybackLimits
   private var captionBudget: CaptionBudget?
+  private var minimumVideoHeight: UInt32 = 0
+  private var videoScaleBudget: VideoScaleBudget?
   private var input: (any InputDriver)?
   private var task: Task<Void, Never>?
   private struct TimingTimeout: Error {}
@@ -122,6 +125,14 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
 
   func configureCaptionBudget(_ budget: CaptionBudget?) {
     lock.withLock { if task == nil { captionBudget = budget } }
+  }
+  func configureVideoOutput(minimumHeight: Int?, budget: VideoScaleBudget?) {
+    lock.withLock {
+      if task == nil {
+        minimumVideoHeight = UInt32(minimumHeight ?? 0)
+        videoScaleBudget = budget
+      }
+    }
   }
   func requestInformationRetry() {
     let retry: DispatchWorkItem? = lock.withLock {
@@ -404,6 +415,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         }
       }
       config.caption_budget = captionBudget?.native
+      config.minimum_video_height = minimumVideoHeight
+      config.video_scale_budget = videoScaleBudget?.native
       config.worker_generation = generation
       config.demux.service_id = serviceID ?? 0
       config.demux.observer = opened.analysis.handle

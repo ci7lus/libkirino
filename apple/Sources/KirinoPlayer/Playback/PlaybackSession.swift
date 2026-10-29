@@ -751,6 +751,11 @@ public actor PlaybackSession {
   private var pausedCaptionContent: FrozenCaptionContent?
   private var captions: CaptionTimeline?
   public private(set) var captionResolution = CaptionResolution.video
+  /// Minimum coded output height before normal presentation and PiP composition.
+  /// Configure while idle, before preparing an input. Nil preserves source dimensions.
+  public private(set) var minimumVideoHeight: Int?
+  private var videoScaleBudget: VideoScaleBudget?
+  private var videoConfigurationOperations = 0
   public private(set) var videoFit = CaptionFit.fit
   nonisolated let captionDisplayRegistration = CaptionDisplayRegistration()
   private(set) var captionDisplayGeometry: CaptionDisplayGeometry?
@@ -2030,6 +2035,16 @@ public actor PlaybackSession {
     captionResolution = value
     requestCaptions(at: await output.currentTime)
   }
+  public func setMinimumVideoHeight(_ height: Int?) throws {
+    guard state == .idle, source == nil, run == nil, activeWorkers == 0,
+      videoConfigurationOperations == 0
+    else { throw PlaybackFailure.invalidState }
+    if let height, !(1...2160).contains(height) { throw PlaybackFailure.invalidValue }
+    if height != nil, videoScaleBudget == nil {
+      videoScaleBudget = try VideoScaleBudget(limits: limits)
+    }
+    minimumVideoHeight = height
+  }
   public func setVideoFit(_ value: CaptionFit) async {
     guard value != videoFit else { return }
     videoFit = value
@@ -2282,6 +2297,8 @@ public actor PlaybackSession {
     async throws
     -> PlaybackCatalog
   {
+    videoConfigurationOperations += 1
+    defer { videoConfigurationOperations -= 1 }
     recordUserOperation()
     let serviceID = service.tsServiceID
     if serviceID == 0 { throw PlaybackFailure.invalidValue }
@@ -2298,6 +2315,8 @@ public actor PlaybackSession {
   )
     async throws -> PlaybackCatalog
   {
+    videoConfigurationOperations += 1
+    defer { videoConfigurationOperations -= 1 }
     recordUserOperation()
     guard service.tsServiceID != 0 else { throw PlaybackFailure.invalidValue }
     let configuration = DVRConfiguration(buffers: buffering, resourceLimits: resourceLimits)
@@ -2341,6 +2360,8 @@ public actor PlaybackSession {
   public func prepare(_ input: LiveInputSession, service: PlaybackServiceSelector = .automatic)
     async throws -> PlaybackCatalog
   {
+    videoConfigurationOperations += 1
+    defer { videoConfigurationOperations -= 1 }
     recordUserOperation()
     let serviceID = service.tsServiceID
     if serviceID == 0 { throw PlaybackFailure.invalidValue }
@@ -2525,6 +2546,8 @@ public actor PlaybackSession {
     return .precondition(.unavailable, operation: .entry, stage: .entryPrepare)
   }
   public func playDVR(_ dvr: DVRSession, at position: DVRPosition) async throws -> DVRSeekResult {
+    videoConfigurationOperations += 1
+    defer { videoConfigurationOperations -= 1 }
     recordUserOperation()
     return try await playDVRImpl(dvr, at: position)
   }
@@ -3022,6 +3045,7 @@ public actor PlaybackSession {
   ) {
     let current = workerFactory()
     current.configureCaptionBudget(captionBudget)
+    current.configureVideoOutput(minimumHeight: minimumVideoHeight, budget: videoScaleBudget)
     current.configureBroadcast(broadcastControl.begin(broadcastRequest))
     current.events.admission.accept(
       generation: generation, epoch: nil, audio: audioRevision, video: videoRevision)
@@ -3166,6 +3190,8 @@ public actor PlaybackSession {
     await applyRate()
   }
   public func stop() async {
+    videoConfigurationOperations += 1
+    defer { videoConfigurationOperations -= 1 }
     #if DEBUG
       finishVideoDiagnostics(.stopped)
     #endif

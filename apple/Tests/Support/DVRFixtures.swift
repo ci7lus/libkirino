@@ -70,7 +70,8 @@ final class DVRPlaybackHarness: @unchecked Sendable {
   let headerGate: DVRHeaderGate
   init(
     futureBytes: Int = 4 * 1024 * 1024, fixture: String = "avc-stereo",
-    reconnectTimestampOffset: UInt64? = nil, snapshotBytes: Int = 2 << 20, readerBytes: Int = 262144
+    reconnectTimestampOffset: UInt64? = nil, snapshotBytes: Int = 2 << 20,
+    readerBytes: Int = 262144, minimumVideoHeight: Int? = nil
   ) async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
@@ -112,6 +113,7 @@ final class DVRPlaybackHarness: @unchecked Sendable {
     }
     self.output = output
     session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    if let minimumVideoHeight { try await session.setMinimumVideoHeight(minimumVideoHeight) }
     let input = input
     let dvr = dvr
     let session = session

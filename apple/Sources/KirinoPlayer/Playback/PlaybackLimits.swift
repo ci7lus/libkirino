@@ -21,6 +21,11 @@ struct PlaybackLimits: Sendable {
   let monitorMilliseconds = 10
   let maxRetainedOutputFrames: Int
   let maxRetainedOutputBytes: Int
+  var maxScaledVideoFrames: Int {
+    maxRetainedOutputFrames + maxPendingMedia + maxPiPInFlight + maxPiPPending + 4
+  }
+  var maxScaledVideoLiveBytes: Int { maxRetainedOutputBytes + pendingBytesPerKind }
+  var maxScaledVideoCacheBytes: Int { 2 * maxMediaBytes }
   let seekPrerollMilliseconds: UInt32 = 2000
   init(connectionTimeout: Duration) {
     precondition(

@@ -182,4 +182,12 @@ final class NativeVideoScaleTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(driver.scale.usage.live_frames, 0)
     XCTAssertEqual(driver.scale.usage.cache_bytes, 0)
   }
+  func testAudioOnlyDoesNotAllocateScaleResources() async throws {
+    let driver = try await NativeScaleDriver("p3-audio-only", height: 540)
+    try driver.drain()
+    XCTAssertFalse(driver.records.isEmpty)
+    XCTAssertTrue(driver.records.allSatisfy { !$0.video })
+    XCTAssertEqual(driver.scale.usage.live_frames, 0)
+    XCTAssertEqual(driver.scale.usage.cache_bytes, 0)
+  }
 }

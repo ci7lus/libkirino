@@ -55,6 +55,7 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   }
 
   func configureCaptionBudget(_ budget: CaptionBudget?) {}
+  func configureVideoOutput(minimumHeight: Int?, budget: VideoScaleBudget?) {}
   func start(
     source: PreparedSource, purpose: OpenPurpose, serviceID: UInt16?, generation: UInt64,
     seek: RecordingSeekTarget? = nil

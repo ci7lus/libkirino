@@ -238,6 +238,12 @@ def build(args):
     if args.playback_seconds:
         command = [executable, '--fixture', args.fixture.resolve(), '--duration', str(args.playback_seconds),
                    '--report', root / 'playback.json', '--audio', 'audible' if args.audible else 'muted']
+        if args.playback_scenario != 'playback':
+            command += ['--scenario', args.playback_scenario]
+        if args.minimum_video_height is not None:
+            command += ['--minimum-video-height', str(args.minimum_video_height)]
+        if args.service_id is not None:
+            command += ['--service-id', str(args.service_id)]
         result = subprocess.run(command, env=env, capture_output=True, text=True,
                                 timeout=args.playback_seconds * 3 + 60)
         (root / 'runtime.log').write_text(result.stdout + result.stderr)
@@ -292,12 +298,23 @@ def main():
     parser.add_argument('--build-root', type=Path)
     parser.add_argument('--fixture', type=Path)
     parser.add_argument('--playback-seconds', type=float)
+    parser.add_argument('--playback-scenario', choices=['playback', 'minimum-video-height'], default='playback')
+    parser.add_argument('--minimum-video-height', type=int)
+    parser.add_argument('--service-id', type=int)
     parser.add_argument('--audible', action='store_true')
     parser.add_argument('--development-team')
     parser.add_argument('--device', help='install and execute the development check on this physical device')
     parser.add_argument('--jobs', type=int, default=4)
     parser.add_argument('--configuration', choices=['Debug', 'Release'], default='Debug')
     args = parser.parse_args()
+    if args.playback_scenario != 'playback' and args.playback_seconds is None:
+        parser.error('--playback-scenario requires --playback-seconds')
+    if args.minimum_video_height is not None and (args.playback_scenario != 'minimum-video-height'
+            or not 1 <= args.minimum_video_height <= 2160):
+        parser.error('--minimum-video-height requires minimum-video-height scenario and 1...2160')
+    if args.service_id is not None and (args.playback_scenario != 'minimum-video-height'
+            or not 1 <= args.service_id <= 65535):
+        parser.error('--service-id requires minimum-video-height scenario and 1...65535')
     if args.playback_seconds is not None and (not args.package or args.destination != 'macos-arm64'
             or not args.fixture or not 0 < args.playback_seconds <= 86400):
         parser.error('--playback-seconds requires --package, macos-arm64 and --fixture, and 0 < seconds <= 86400')

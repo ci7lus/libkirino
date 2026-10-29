@@ -18,6 +18,10 @@ enum DevelopmentCheck {
     Task { @MainActor in
       do {
         let session = await PlaybackSession()
+        if let text = ProcessInfo.processInfo.environment["KIRINO_CONSUMER_MINIMUM_VIDEO_HEIGHT"] {
+          guard let height = Int(text) else { exit(2) }
+          try await session.setMinimumVideoHeight(height)
+        }
         await session.setMuted(true)
         await session.setBroadcastRequest(
           .init(information: [.catalog, .resources, .events]))

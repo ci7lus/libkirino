@@ -103,7 +103,7 @@ def build_slice(destination, prefix, root, log, jobs):
          '-L', root / 'core', '-lkirino_core', '-lkirino_analysis', '-L', root / 'deinterlace', '-lKirinoDeinterlace',
          '-L', prefix / 'lib', '-lavutil', '-lswscale', '-lswresample',
          '-framework', 'Foundation', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
-         '-framework', 'AudioToolbox', '-framework', 'CoreGraphics', '-o', binary], log)
+         '-framework', 'AudioToolbox', '-framework', 'CoreGraphics', '-framework', 'Metal', '-o', binary], log)
     closure = runtime_closure(binary, [root / 'core', root / 'deinterlace', prefix / 'lib'])
     libraries = root / 'libraries'
     libraries.mkdir()

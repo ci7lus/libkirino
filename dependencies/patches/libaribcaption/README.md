@@ -1,6 +1,6 @@
 # libaribcaptionパッチ
 
-対象は[依存ロック](../../lock.json)で指定するlibaribcaption 1.1.2（コミット`c64c23b8905ba514b87c9789269e9f66f949ffe0`）です。字幕の描画にはCoreTextを使います。対象ファイルのISCの著作権表示と許諾文を保持します。
+対象は[依存ロック](../../lock.json)で指定するlibaribcaptionのB62フォークです。字幕の描画にはCoreTextを使います。ライセンスは[依存ライブラリの告知](../../NOTICE.md)を参照してください。対象ファイルのISCの著作権表示と許諾文を保持します。
 
 | パッチ（適用順） | 対象と動作 |
 | --- | --- |
@@ -10,3 +10,5 @@
 | [0004-apple-default-wide-glyph-fallback](0004-apple-default-wide-glyph-fallback.patch) | Apple環境では、日本語以外の既定のサンセリフに続く候補にHiragino Sansを使います。 |
 | [0005-coretext-replace-msz-halfwidth-glyphs](0005-coretext-replace-msz-halfwidth-glyphs.patch) | 中型文字（MSZ）の半角置換にOpenTypeの`hwid`を使います。選んだフォントの字形がセル幅に収まる場合に適用します。CoreTextの半角パッチの作者はci7lusです。 |
 | [0006-profile-c-initialization](0006-profile-c-initialization.patch) | プロファイルCでは各ステートメントの表示位置を左上に置き、DRCSを初期化します。テキストデータユニットごとに文字サイズと色を初期化します。 |
+
+プロファイルCの表示状態はARIB TR-B14 Version 6.7-E1（Volume 3 Section 4、6.7.1〜6.7.4節、表6-13）を参照します。B62文書のセグメント運用と時刻制御はARIB STD-B60のOPM 1、TMD 15に対応します。

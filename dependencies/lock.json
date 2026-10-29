@@ -48,24 +48,24 @@
         "--enable-swresample",
         "--enable-swscale",
         "--enable-demuxer=mpegts,aac,mov",
-        "--enable-decoder=mpeg2video,h264,aac",
-        "--enable-parser=mpegvideo,h264,aac",
+        "--enable-decoder=mpeg2video,h264,aac,hevc,aac_latm",
+        "--enable-parser=mpegvideo,h264,aac,hevc,aac_latm",
         "--enable-bsf=extract_extradata",
         "--enable-protocol=file",
         "--enable-videotoolbox",
-        "--enable-hwaccel=h264_videotoolbox,mpeg2_videotoolbox",
+        "--enable-hwaccel=h264_videotoolbox,mpeg2_videotoolbox,hevc_videotoolbox",
         "--enable-filter=buffer,buffersink,yadif_videotoolbox",
         "--enable-metal",
         "--install-name-dir=@rpath"
       ]
     },
     "libaribcaption": {
-      "url": "https://codeload.github.com/xqq/libaribcaption/tar.gz/c64c23b8905ba514b87c9789269e9f66f949ffe0",
-      "revision": "c64c23b8905ba514b87c9789269e9f66f949ffe0",
-      "version": "1.1.2",
-      "sha256": "9f91ac8f677fb8b1a9a27a792f3bf0b3b8b5348f13a0c07d372d496e6cde9e6a",
-      "source_dir": "libaribcaption-c64c23b8905ba514b87c9789269e9f66f949ffe0",
-      "license": "MIT AND ISC AND LicenseRef-Solar-MD5",
+      "url": "https://codeload.github.com/makeding/libaribcaption/tar.gz/e214c13a8566382335817ce87b6dfcb882012cd3",
+      "revision": "e214c13a8566382335817ce87b6dfcb882012cd3",
+      "version": "b62-e214c13",
+      "sha256": "697c960968350873771ccce916942b5049e9e797b8681de928f0c17ef3731548",
+      "source_dir": "libaribcaption-e214c13a8566382335817ce87b6dfcb882012cd3",
+      "license": "MIT AND ISC AND Zlib AND LicenseRef-Solar-MD5",
       "patches": [
         {
           "path": "dependencies/patches/libaribcaption/0001-premultiply-region-canvas-fills.patch",
@@ -96,6 +96,75 @@
         "-DARIBCC_SHARED_LIBRARY=ON",
         "-DARIBCC_BUILD_TESTS=OFF",
         "-DARIBCC_USE_CORETEXT=ON",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_NAME_DIR=@rpath",
+        "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+      ]
+    },
+    "libpng": {
+      "url": "https://codeload.github.com/pnggroup/libpng/tar.gz/cd952f49f95bb27154ae77dbb103032d95f6e580",
+      "revision": "cd952f49f95bb27154ae77dbb103032d95f6e580",
+      "version": "1.6.59",
+      "sha256": "ef1bccad2b2a58eb3c09e06ffe3b72b8604abda8b5011e4c4bb5391989040f26",
+      "source_dir": "libpng-cd952f49f95bb27154ae77dbb103032d95f6e580",
+      "license": "libpng-2.0",
+      "patches": [],
+      "configure": [
+        "-DPNG_SHARED=ON",
+        "-DPNG_STATIC=OFF",
+        "-DPNG_TESTS=OFF",
+        "-DPNG_TOOLS=OFF",
+        "-DPNG_FRAMEWORK=OFF",
+        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_NAME_DIR=@rpath"
+      ]
+    },
+    "plutovg": {
+      "url": "https://codeload.github.com/sammycage/plutovg/tar.gz/bbd91f0d06a71491691b36330f29dffa4af87ccf",
+      "revision": "bbd91f0d06a71491691b36330f29dffa4af87ccf",
+      "version": "1.3.3",
+      "sha256": "19edc7777470bd5737526a6a339ea518892861960cf3563572d5847dd007ccdc",
+      "source_dir": "plutovg-bbd91f0d06a71491691b36330f29dffa4af87ccf",
+      "license": "MIT AND FTL",
+      "patches": [],
+      "configure": [
+        "-DBUILD_SHARED_LIBS=ON",
+        "-DPLUTOVG_BUILD_EXAMPLES=OFF",
+        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_NAME_DIR=@rpath"
+      ]
+    },
+    "plutosvg": {
+      "url": "https://codeload.github.com/sammycage/plutosvg/tar.gz/fd8a080b3d0bccc41f1ae708d3785e7f08398a58",
+      "revision": "fd8a080b3d0bccc41f1ae708d3785e7f08398a58",
+      "version": "0.0.8",
+      "sha256": "2194ea7a2c2313410e0e69960c29d21cb082fea49e7db6dacd8ae708add72ccb",
+      "source_dir": "plutosvg-fd8a080b3d0bccc41f1ae708d3785e7f08398a58",
+      "license": "MIT",
+      "patches": [],
+      "configure": [
+        "-DBUILD_SHARED_LIBS=ON",
+        "-DPLUTOSVG_BUILD_EXAMPLES=OFF",
+        "-DPLUTOSVG_ENABLE_FREETYPE=OFF",
+        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_NAME_DIR=@rpath"
+      ]
+    },
+    "libaribtlv": {
+      "url": "https://codeload.github.com/makeding/libaribtlv/tar.gz/91bafe32479141c660a334cc03aed1f9869a18a5",
+      "revision": "91bafe32479141c660a334cc03aed1f9869a18a5",
+      "version": "0.2.0",
+      "sha256": "4d1d6df0f4b05a7f33644a8e940bd32ff4a1ec5829d83b5866c8a23430808896",
+      "source_dir": "libaribtlv-91bafe32479141c660a334cc03aed1f9869a18a5",
+      "license": "MIT",
+      "patches": [],
+      "configure": [
+        "-DBUILD_SHARED_LIBS=ON",
+        "-DBUILD_TESTING=OFF",
+        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
         "-DCMAKE_BUILD_TYPE=Release",
         "-DCMAKE_INSTALL_NAME_DIR=@rpath"
       ]

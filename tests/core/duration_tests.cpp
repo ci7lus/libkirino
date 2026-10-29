@@ -19,9 +19,15 @@ using Demux = std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)>;
 
 static fixture::Bytes bytes(const char *name) {
   std::ifstream file(std::string(KIRINO_TEST_ROOT) + "/.local/acceptance/" + name,
-                     std::ios::binary);
+                     std::ios::binary | std::ios::ate);
   CHECK(file.good());
-  return {std::istreambuf_iterator<char>(file), {}};
+  const auto length = file.tellg();
+  CHECK_GT(length, 0);
+  fixture::Bytes result(static_cast<size_t>(length));
+  file.seekg(0);
+  file.read(reinterpret_cast<char *>(result.data()), static_cast<std::streamsize>(result.size()));
+  CHECK_EQ(file.gcount(), static_cast<std::streamsize>(result.size()));
+  return result;
 }
 
 static Demux open(fixture::MemorySource &input) {

@@ -140,8 +140,8 @@ def build(args):
             sources[name] = source_for(name, dep)
     prefix.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=prefix.name + '-stage-', dir=prefix.parent))
-    buildroot = ROOT / '.local/build/dependencies' / args.destination / stage.name
-    buildroot.mkdir(parents=True)
+    buildroot = ROOT / '.local/build/dependencies' / args.destination / prefix.name
+    buildroot.mkdir(parents=True, exist_ok=True)
     log = buildroot / 'build.log'
     flags = f'-target {target} -isysroot {sdkpath}'
     env = os.environ.copy()
@@ -150,7 +150,7 @@ def build(args):
         env.pop(key, None)
     try:
         ff = buildroot / 'ffmpeg'
-        ff.mkdir()
+        ff.mkdir(exist_ok=True)
         dep = lock['dependencies']['ffmpeg']
         cmd = [sources['ffmpeg'] / 'configure', *dep['configure'], f'--prefix={stage}',
                '--arch=aarch64', '--target-os=darwin', '--enable-cross-compile',
@@ -167,17 +167,31 @@ def build(args):
             raise ValueError('YADIF VideoToolbox was not enabled')
         run(['make', f'-j{args.jobs}'], ff, log, env)
         run(['make', 'install'], ff, log, env)
-        cc = buildroot / 'libaribcaption'
-        cmd = ['cmake', '-S', sources['libaribcaption'], '-B', cc, '-G', 'Ninja',
-               *lock['dependencies']['libaribcaption']['configure'],
-               f'-DCMAKE_INSTALL_PREFIX={stage}', '-DCMAKE_OSX_ARCHITECTURES=arm64',
-               f'-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}', f'-DCMAKE_OSX_SYSROOT={sdkpath}',
-               f'-DCMAKE_C_COMPILER={compiler}', f'-DCMAKE_CXX_COMPILER={compiler}++']
-        if sdk != 'macosx':
-            cmd += ['-DCMAKE_SYSTEM_NAME=iOS', '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY']
-        run(cmd, ROOT, log, env)
-        run(['cmake', '--build', cc, '--parallel', str(args.jobs)], ROOT, log, env)
-        run(['cmake', '--install', cc], ROOT, log, env)
+        env['PKG_CONFIG_LIBDIR'] = str(stage / 'lib/pkgconfig')
+        env['PKG_CONFIG_PATH'] = str(stage / 'lib/pkgconfig')
+        for name in ('libpng', 'plutovg', 'plutosvg', 'libaribtlv', 'libaribcaption'):
+            cc = buildroot / name
+            cmd = ['cmake', '-S', sources[name], '-B', cc, '-G', 'Ninja',
+                   *lock['dependencies'][name]['configure'],
+                   f'-DCMAKE_INSTALL_PREFIX={stage}', f'-DCMAKE_PREFIX_PATH={stage}',
+                   f'-DCMAKE_FIND_ROOT_PATH={stage}',
+                   '-DCMAKE_OSX_ARCHITECTURES=arm64',
+                   f'-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}', f'-DCMAKE_OSX_SYSROOT={sdkpath}',
+                   f'-DCMAKE_C_COMPILER={compiler}', f'-DCMAKE_CXX_COMPILER={compiler}++',
+                   f'-DZLIB_LIBRARY={sdkpath}/usr/lib/libz.tbd',
+                   f'-DZLIB_INCLUDE_DIR={sdkpath}/usr/include',
+                   '-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF', '-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF']
+            if sdk != 'macosx':
+                cmd += ['-DCMAKE_SYSTEM_NAME=iOS', '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY']
+            if name == 'plutosvg':
+                cmd += [f'-Dplutovg_DIR={stage}/lib/cmake/plutovg']
+            if name == 'libaribcaption':
+                cmd += ['-U', '*PLUTOSVG*', '-U', 'pkgcfg_lib_*',
+                        f'-DPNG_PNG_INCLUDE_DIR={stage}/include',
+                        f'-DPNG_LIBRARY_RELEASE={stage}/lib/libpng16.dylib']
+            run(cmd, ROOT, log, env)
+            run(['cmake', '--build', cc, '--parallel', str(args.jobs)], ROOT, log, env)
+            run(['cmake', '--install', cc], ROOT, log, env)
         # Install license sources alongside the development libraries.
         licenses = stage / 'share/licenses'
         for name, source in sources.items():
@@ -187,14 +201,19 @@ def build(args):
                 if file.is_file() and (file.name.startswith(('LICENSE', 'COPYING'))):
                     shutil.copy2(file, destination / file.name)
         # Preserve notices embedded in utility sources as well as root license files.
-        for relative in ('src/base/md5.c', 'src/base/md5.h', 'CMakeLists.txt'):
+        for relative in ('src/base/md5.c', 'src/base/md5.h', 'src/base/tinyxml2.cpp',
+                         'src/base/tinyxml2.h', 'CMakeLists.txt'):
             file = sources['libaribcaption'] / relative
             shutil.copy2(file, licenses / 'libaribcaption' / file.name)
+        for file in (sources['plutovg'] / 'source').glob('*'):
+            if file.name == 'FTL.TXT' or file.name.startswith(('plutovg-ft-', 'plutovg-stb-')):
+                shutil.copy2(file, licenses / 'plutovg' / file.name)
         # Generated package metadata must point to the final prefix, not the staging path.
         for pattern in ('**/*.pc', '**/*.cmake', '**/*.sh'):
             for file in stage.glob(pattern):
                 file.write_text(file.read_text().replace(str(stage), str(prefix)))
-        for library in ('avcodec', 'avformat', 'avutil', 'avfilter', 'swscale', 'swresample', 'aribcaption'):
+        for library in ('avcodec', 'avformat', 'avutil', 'avfilter', 'swscale', 'swresample',
+                        'aribcaption', 'aribtlv', 'png16', 'plutovg', 'plutosvg'):
             if not (stage / 'lib' / f'lib{library}.dylib').exists():
                 raise ValueError(f'missing shared library: {library}')
         files = [{'path': str(f.relative_to(stage)), 'size': f.stat().st_size, 'sha256': digest(f)}

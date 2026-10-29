@@ -45,9 +45,17 @@ struct MediaEvidenceHistory: Sendable {
     }
   }
   func sourceStamp(at clock: CMTime, kind: PlaybackTrack.Kind) -> MediaSourceStamp? {
-    records.filter { $0.kind == kind }.compactMap(\.stamp)
-      .filter { $0.pts.valid && CMTimeCompare($0.pts.cmTime, clock) <= 0 }
-      .max { CMTimeCompare($0.pts.cmTime, $1.pts.cmTime) < 0 }
+    var latest: MediaSourceStamp?
+    for record in records {
+      guard record.kind == kind, let stamp = record.stamp,
+        stamp.pts.valid, CMTimeCompare(stamp.pts.cmTime, clock) <= 0
+      else { continue }
+      if let previous = latest, CMTimeCompare(stamp.pts.cmTime, previous.pts.cmTime) <= 0 {
+        continue
+      }
+      latest = stamp
+    }
+    return latest
   }
   func captionVideo(
     at position: CMTime, source: PlaybackSourceID, generation: UInt64,

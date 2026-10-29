@@ -152,6 +152,94 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     XCTAssertGreaterThan(try XCTUnwrap(result.actual.bytePosition?.offset), 0)
     await session.stop()
   }
+  private func rateWithoutAnchor(
+    _ session: PlaybackSession, catalog: PlaybackCatalog,
+    kind: PlaybackTrack.Kind
+  ) async throws -> RecordingSeekRate {
+    var native = KirinoAppleSeekRateInfo()
+    native.observation.source.value = catalog.sourceID.value
+    native.observation.acquisition_epoch = 1
+    native.epoch = 1
+    native.track = try XCTUnwrap(catalog.tracks.first { $0.kind == kind }).id.native
+    native.available = true
+    native.byte_delta = 100
+    native.interval_us = 1_000_000
+    let generation = await session.generation
+    let rate = RecordingSeekRate(native, generation: generation)
+    _ = await session.receive(
+      .progress(
+        WorkerProgress(
+          seekRate: rate, epoch: 1,
+          audioDrained: false, videoDrained: false, inputBytes: 100,
+          audioRevision: 0, videoRevision: 0, videoOverflows: 0), generation: generation))
+    inputAssertEqual(await session.recordingSeekRate, rate)
+    return rate
+  }
+  func testSeekLandingOverrideDoesNotBecomeApproximateAnchor() async throws {
+    let workers = ApproximateWorkers(
+      (0..<2).map { _ in
+        FakeMediaWorker(kinds: [.video], sourceScopedIdentities: true)
+      })
+    let (output, _) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { workers.next() })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    await duration(session, catalog: catalog)
+    let seek = Task {
+      try await session.seek(toElapsed: .init(value: 15, timescale: 1), mode: .approximate)
+    }
+    await until {
+      guard workers.count == 2 else { return false }
+      return await session.videoSelectionSnapshot.availability == .available
+    }
+    let generation = await session.generation
+    _ = await session.receive(.capabilities(catalog.capabilities, generation: generation))
+    let rate = try await rateWithoutAnchor(session, catalog: catalog, kind: .video)
+    let landing = MediaSourceStamp(
+      .init(
+        observation: .init(source: .init(value: catalog.sourceID.value), acquisition_epoch: 1),
+        physical_offset: 2500), workerGeneration: generation, nativeEpoch: 1, trackRevision: 0,
+      pts: .init(value: 20, timescale: 1, epoch: 1),
+      duration: .init(value: 1, timescale: 1, epoch: 1))
+    XCTAssertNil(rate.value?.anchor)
+    _ = await session.receive(.seekPrepared(.sample(landing), generation: generation))
+    let result = try await seek.value
+    XCTAssertEqual(result.actual.bytePosition?.offset, 2500)
+    XCTAssertEqual(
+      result.actual.seekCapabilities.approximateElapsed, .unavailable(.approximationUnavailable))
+    await session.stop()
+  }
+  func testAudioApproximationUsesAudioHistoryWhileVideoPermitIsPreserved() async throws {
+    let worker = FakeMediaWorker(sourceScopedIdentities: true)
+    let (output, backend) = await output()
+    let session = PlaybackSession(output: output, workerFactory: { worker })
+    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let generation = await session.generation
+    let audio = try XCTUnwrap(catalog.tracks.first { $0.kind == .audio }).id
+    let stamp = MediaSourceStamp(
+      .init(
+        observation: .init(source: .init(value: catalog.sourceID.value), acquisition_epoch: 1),
+        physical_offset: 2000), workerGeneration: generation, nativeEpoch: 1, trackRevision: 0,
+      pts: .init(value: 10, timescale: 1, epoch: 1),
+      duration: .init(value: 1, timescale: 1, epoch: 1))
+    _ = await session.receive(
+      .media(
+        OwnedMedia(
+          sample: try SyntheticSamples.audio(at: CMTime(value: 10, timescale: 1)),
+          kind: .audio, trackID: audio, nativeEpoch: 1, formatID: 1, bytes: 0,
+          workerGeneration: generation, sourceStamp: stamp), generation: generation))
+    let unavailable = TrackSelectionResult(
+      sourceID: catalog.sourceID, requestRevision: 0,
+      appliedRevision: 0, outputRevision: 0, appliedTrack: nil, availability: .unavailable,
+      reason: .trackMissing)
+    _ = await session.receive(.videoSelection(unavailable, generation: generation))
+    inputAssertEqual(await session.videoSelectionSnapshot.availability, .unavailable)
+    _ = try await rateWithoutAnchor(session, catalog: catalog, kind: .audio)
+    await OutputActor.run { backend.currentTime = CMTime(value: 10, timescale: 1) }
+    let position = await session.position()
+    XCTAssertNil(position.bytePosition)
+    XCTAssertEqual(position.seekCapabilities.approximateElapsed, .available)
+    await session.stop()
+  }
   private func until(_ predicate: @escaping @Sendable () async -> Bool) async {
     let deadline = ContinuousClock.now + .seconds(3)
     while ContinuousClock.now < deadline {

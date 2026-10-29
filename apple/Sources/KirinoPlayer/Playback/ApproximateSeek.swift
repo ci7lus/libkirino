@@ -58,13 +58,22 @@ enum ApproximateSeekPlanner {
     return nil
   }
   static func availability(_ c: ApproximateSeekContext) -> PlaybackSeekCapability {
-    switch c.state {
+    availability(
+      state: c.state, seekInFlight: c.seekInFlight, capabilities: c.capabilities, context: { c })
+  }
+  static func availability(
+    state: PlaybackState, seekInFlight: Bool,
+    capabilities: InputCapabilitySnapshot?,
+    context: () -> ApproximateSeekContext
+  ) -> PlaybackSeekCapability {
+    switch state {
     case .ready, .playing, .paused, .buffering, .ended: break
-    case .preparing where c.seekInFlight: break
+    case .preparing where seekInFlight: break
     default: return .unavailable(.notPrepared)
     }
-    guard let caps = c.capabilities else { return .unavailable(.notPrepared) }
+    guard let caps = capabilities else { return .unavailable(.notPrepared) }
     guard caps.finite else { return .unavailable(.liveInput) }
+    let c = context()
     guard let scope = c.scope, scope.track.value != 0,
       scope.observation.source == caps.sourceID
     else { return .unavailable(.outputsDisabled) }

@@ -183,6 +183,11 @@ public actor PlaybackSession {
   }
   private var positionTracker = PlaybackPositionTracker()
   private var positionClock = PlaybackTime.invalid
+  private struct PositionEvidenceQuery {
+    let clock: PlaybackTime
+    let kind: PlaybackTrack.Kind?
+    let stamp: MediaSourceStamp?
+  }
   private func publishPosition(
     _ publication: NativeInformationPublication? = nil, sampleOverride: MediaSourceStamp? = nil,
     notify: Bool = true, immediate: Bool = false
@@ -194,13 +199,20 @@ public actor PlaybackSession {
       source: source?.sourceID ?? catalog?.sourceID, generation: generation,
       epoch: epoch, nativeEpoch: nativeEpoch ?? 0,
       trackRevision: kind == .video ? videoRevision : audioRevision, kind: kind)
-    let stamp = kind.flatMap { evidence.sourceStamp(at: positionClock.cmTime, kind: $0) }
+    let query = PositionEvidenceQuery(
+      clock: positionClock, kind: kind,
+      stamp: kind.flatMap { evidence.sourceStamp(at: positionClock.cmTime, kind: $0) })
+    let info = currentRecordingSeekInformation
+    let approximate = ApproximateSeekPlanner.availability(
+      state: state, seekInFlight: seeking != nil,
+      capabilities: info?.capabilities ?? catalog?.capabilities,
+      context: { recordingSeekContext(information: info, reusing: query) })
     let before = positionTracker.current.revision
     let value = positionTracker.update(
-      clock: anchored ? positionClock : .invalid, sample: sampleOverride ?? stamp,
+      clock: anchored ? positionClock : .invalid, sample: sampleOverride ?? query.stamp,
       origin: p?.recordingStart ?? source?.recordingStart ?? .unobserved,
       capabilities: p?.capabilities ?? catalog?.capabilities, scope: scope, state: state,
-      approximateElapsed: ApproximateSeekPlanner.availability(recordingSeekContext()))
+      approximateElapsed: approximate)
     if notify, value.revision != before {
       informationProgressChanged(value, immediate: immediate)
     }
@@ -2893,8 +2905,13 @@ public actor PlaybackSession {
     }
     return seeking != nil ? enabledSeekKind : nil
   }
-  private func recordingSeekContext() -> ApproximateSeekContext {
-    let info = receivedInformation?.generation == generation ? receivedInformation : nil
+  private var currentRecordingSeekInformation: NativeInformationPublication? {
+    receivedInformation?.generation == generation ? receivedInformation : nil
+  }
+  private func recordingSeekContext(
+    information info: NativeInformationPublication?,
+    reusing query: PositionEvidenceQuery? = nil
+  ) -> ApproximateSeekContext {
     let kind = recordingSeekKind
     let selection = kind == .video ? videoSelectionSnapshot : audioSelectionSnapshot
     let track =
@@ -2909,7 +2926,12 @@ public actor PlaybackSession {
           serviceID: serviceID ?? catalog?.tsServiceID ?? 0, track: track,
           mediaRevision: kind == .video ? videoRevision : audioRevision, generation: generation)
       } else { nil }
-    let anchor = kind.flatMap { evidence.sourceStamp(at: positionClock.cmTime, kind: $0) }
+    let anchor: MediaSourceStamp?
+    if let query, query.clock == positionClock, query.kind == kind {
+      anchor = query.stamp
+    } else {
+      anchor = kind.flatMap { evidence.sourceStamp(at: positionClock.cmTime, kind: $0) }
+    }
     return ApproximateSeekContext(
       scope: scope, state: state, seekInFlight: seeking != nil,
       capabilities: info?.capabilities ?? catalog?.capabilities,
@@ -2922,7 +2944,8 @@ public actor PlaybackSession {
     if mode == .approximate {
       _ = informationPublication()
       let plan = try ApproximateSeekPlanner.plan(
-        toElapsed: requested, context: recordingSeekContext())
+        toElapsed: requested,
+        context: recordingSeekContext(information: currentRecordingSeekInformation))
       return try await performSeek(.byteOffset(plan.physicalOffset), requested: requested)
     }
     guard source != nil, catalog != nil else { throw PlaybackFailure.invalidState }

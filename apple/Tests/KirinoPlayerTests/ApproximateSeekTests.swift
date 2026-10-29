@@ -92,4 +92,84 @@ final class ApproximateSeekTests: XCTestCase {
     XCTAssertEqual(ApproximateSeekPlanner.availability(c), .unavailable(.approximationUnavailable))
   }
 
+  private func capabilities(
+    _ c: ApproximateSeekContext, finite: Bool = true,
+    length: UInt64? = 10000, byteSeek: CapabilityAvailability = .available
+  ) -> InputCapabilitySnapshot {
+    let caps = c.capabilities!
+    return .init(
+      sourceID: caps.sourceID, revision: caps.revision, finite: finite,
+      reopenable: caps.reopenable, byteLength: length, byteSeek: byteSeek,
+      timeSeek: caps.timeSeek, knownTimeRange: caps.knownTimeRange,
+      identityEvidence: caps.identityEvidence, evidence: caps.evidence,
+      recordingTime: caps.recordingTime)
+  }
+  func testLazyAvailabilityPreservesInitialRejectionsAndEvaluatesFiniteContextOnce() {
+    let c = context()
+    let live = capabilities(c, finite: false)
+    let cases: [(PlaybackState, Bool, InputCapabilitySnapshot?, PlaybackSeekCapability, Int)] = [
+      (.idle, false, live, .unavailable(.notPrepared), 0),
+      (.failed, true, c.capabilities, .unavailable(.notPrepared), 0),
+      (.preparing, false, live, .unavailable(.notPrepared), 0),
+      (.preparing, true, nil, .unavailable(.notPrepared), 0),
+      (.preparing, true, live, .unavailable(.liveInput), 0),
+      (.ready, false, nil, .unavailable(.notPrepared), 0),
+      (.playing, false, live, .unavailable(.liveInput), 0),
+      (.preparing, true, c.capabilities, .available, 1),
+      (.ready, false, c.capabilities, .available, 1),
+      (.playing, false, c.capabilities, .available, 1),
+      (.paused, false, c.capabilities, .available, 1),
+      (.buffering, false, c.capabilities, .available, 1),
+      (.ended, false, c.capabilities, .available, 1),
+    ]
+    for (state, seeking, caps, expected, calls) in cases {
+      var evaluated = 0
+      var current = c
+      current.state = state
+      current.seekInFlight = seeking
+      current.capabilities = caps
+      let result = ApproximateSeekPlanner.availability(
+        state: state, seekInFlight: seeking,
+        capabilities: caps,
+        context: {
+          evaluated += 1
+          return current
+        })
+      XCTAssertEqual(result, expected, "\(state), seeking \(seeking)")
+      XCTAssertEqual(evaluated, calls)
+      XCTAssertEqual(ApproximateSeekPlanner.availability(current), expected)
+    }
+  }
+  func testLazyAvailabilityPreservesScopeLengthByteSeekAndEvidencePrecedence() {
+    var c = context(local: false, duration: false)
+    let lengths: [(UInt64?, PlaybackSeekCapability)] = [
+      (nil, .unavailable(.lengthUnknown)), (0, .unavailable(.emptyInput)),
+      (UInt64(Int64.max) + 1, .unavailable(.unrepresentable)),
+      (10000, .unavailable(.byteSeekUnavailable)),
+    ]
+    for (length, expected) in lengths {
+      c.capabilities = capabilities(c, length: length, byteSeek: .unavailable)
+      for hasScope in [false, true] {
+        var current = c
+        if !hasScope { current.scope = nil }
+        var evaluated = 0
+        let result = ApproximateSeekPlanner.availability(
+          state: current.state, seekInFlight: false,
+          capabilities: current.capabilities,
+          context: {
+            evaluated += 1
+            return current
+          })
+        XCTAssertEqual(result, hasScope ? expected : .unavailable(.outputsDisabled))
+        XCTAssertEqual(evaluated, 1)
+        XCTAssertEqual(result, ApproximateSeekPlanner.availability(current))
+      }
+    }
+    c.capabilities = capabilities(c)
+    XCTAssertEqual(
+      ApproximateSeekPlanner.availability(
+        state: c.state, seekInFlight: false,
+        capabilities: c.capabilities, context: { c }), .unavailable(.approximationUnavailable))
+  }
+
 }

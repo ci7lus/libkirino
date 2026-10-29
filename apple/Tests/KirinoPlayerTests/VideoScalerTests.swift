@@ -242,4 +242,13 @@ final class VideoScalerTests: XCTestCase {
     XCTAssertEqual(failure.primary_status, KIRINO_UNSUPPORTED)
     XCTAssertEqual(scaler.usage.live_frames, 0)
   }
+  func testNoopReleasesOldPoolWhileRetainedImageRemainsCharged() throws {
+    let scaler = try TestVideoScaler(height: 12)
+    let retained = try XCTUnwrap(scaler.copy(YUVReference.sample(depth: 8, full: false, matrix: 1)))
+    let sample = try videoScaleSample(width: 64, height: 48)
+    XCTAssertTrue(try XCTUnwrap(scaler.copy(sample)) === sample)
+    XCTAssertEqual(scaler.usage.cache_bytes, 0)
+    XCTAssertEqual(scaler.usage.live_frames, 1)
+    XCTAssertEqual(try YUVReference.codes(retained, plane: 0, depth: 8).first, 100)
+  }
 }

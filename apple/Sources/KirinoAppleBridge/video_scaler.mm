@@ -362,6 +362,7 @@ extern "C" KirinoStatus kirino_apple_video_scaler_copy(KirinoAppleVideoScaler *s
         return status;
       auto input = CMSampleBufferGetImageBuffer(source);
       if (!layout.required) {
+        s->reset();
         CFRetain(source);
         *out = source;
         *bytes = CVPixelBufferGetDataSize(input);

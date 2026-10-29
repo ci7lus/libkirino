@@ -4,6 +4,7 @@
 #include "KirinoCaptions.h"
 #include "KirinoFrameBridge.h"
 #include "KirinoInputBridge.h"
+#include "KirinoVideoScaler.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -63,7 +64,9 @@ typedef struct {
   uint32_t seek_lookup_milliseconds;
   size_t max_kd_frames, max_kd_bytes;
   size_t max_video_packet_bytes, max_audio_packet_bytes, max_packet_count;
-  KirinoCaptionBudget *caption_budget; /* Borrowed at open; worker retains. */
+  KirinoCaptionBudget *caption_budget;             /* Borrowed at open; worker retains. */
+  uint32_t minimum_video_height;                   /* Zero preserves decoded output dimensions. */
+  KirinoAppleVideoScaleBudget *video_scale_budget; /* Borrowed at open; retained by scaler. */
 } KirinoAppleWorkerConfig;
 
 typedef struct {

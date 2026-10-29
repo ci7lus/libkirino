@@ -31,7 +31,7 @@ let package = Package(
           "-Xlinker",
           "-rpath", "-Xlinker", "\(dependencies)/lib",
         ]), .linkedFramework("Foundation"), .linkedFramework("CoreVideo"),
-        .linkedFramework("CoreMedia"),
+        .linkedFramework("CoreMedia"), .linkedFramework("Metal"),
       ]),
     .target(
       name: "KirinoPlayer", dependencies: ["KirinoAppleBridge"],

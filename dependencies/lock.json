@@ -160,7 +160,12 @@
       "sha256": "4d1d6df0f4b05a7f33644a8e940bd32ff4a1ec5829d83b5866c8a23430808896",
       "source_dir": "libaribtlv-91bafe32479141c660a334cc03aed1f9869a18a5",
       "license": "MIT",
-      "patches": [],
+      "patches": [
+        {
+          "path": "dependencies/patches/libaribtlv/0001-bounded-allocation-domain.patch",
+          "sha256": "20308bdfefc58be037f9a0abd697b5bbfab60d05d66c3785240c6f1d297badda"
+        }
+      ],
       "configure": [
         "-DBUILD_SHARED_LIBS=ON",
         "-DBUILD_TESTING=OFF",

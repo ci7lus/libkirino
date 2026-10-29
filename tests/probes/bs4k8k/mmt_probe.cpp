@@ -47,15 +47,16 @@ int main() {
 #undef main
 
 namespace {
-std::uint64_t payload_hash(const std::vector<std::uint8_t> &bytes) {
+using FixtureBytes = decltype(discovery_stream());
+
+std::uint64_t payload_hash(const FixtureBytes &bytes) {
   std::uint64_t hash = 14695981039346656037ULL;
   for (auto byte : bytes)
     hash = (hash ^ byte) * 1099511628211ULL;
   return hash;
 }
 
-void feed(TestSink &sink, const std::vector<std::uint8_t> &bytes, std::size_t begin,
-          bool fragmented) {
+void feed(TestSink &sink, const FixtureBytes &bytes, std::size_t begin, bool fragmented) {
   aribtlv::Demuxer parser(sink);
   if (fragmented) {
     for (std::size_t i = begin; i < bytes.size(); ++i)
@@ -95,7 +96,7 @@ int main() {
   raw.insert(raw.end(), bootstrap.begin(), bootstrap.end());
   const auto media_offset = raw.size();
   const auto add = [&](std::uint16_t id, std::uint32_t sequence, bool rap,
-                       const std::vector<std::uint8_t> &mfu) {
+                       const FixtureBytes &mfu) {
     const auto packet =
         tlv_for_mmtp(1, mmtp_packet(id, sequence, 100U << 16U, rap, mpu_payload(1, mfu)));
     raw.insert(raw.end(), packet.begin(), packet.end());
@@ -120,7 +121,7 @@ int main() {
         "HEVC, LOAS audio and TTML samples were not extracted");
   const auto video = std::find_if(continuous.access_units.begin(), continuous.access_units.end(),
                                   [](const auto &au) { return au.codec == aribtlv::Codec::Hevc; });
-  check(video->data == std::vector<std::uint8_t>({0, 0, 1, 0x46, 1, 0, 0, 1, 2, 1, 0x80}),
+  check(video->data == FixtureBytes({0, 0, 1, 0x46, 1, 0, 0, 1, 2, 1, 0x80}),
         "HEVC Annex B bytes differ");
   std::cout << "{\"fresh_parser_equal\":true,\"one_byte_equal\":true,"
                "\"media_only_samples\":0,\"raw_bytes\":"

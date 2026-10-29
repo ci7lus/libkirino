@@ -70,6 +70,20 @@ class PrefixValidationTests(unittest.TestCase):
 
 
 class InstalledMediaTests(unittest.TestCase):
+    def test_mmt_allocation_domain_and_callback_lifetime(self):
+        prefix = Path(os.environ.get('KIRINO_DEPS_PREFIX', ROOT / '.local/prefix/macos-arm64')).resolve()
+        apple_consumer.verify_prefix(prefix, 'macos-arm64')
+        with tempfile.TemporaryDirectory() as folder:
+            binary = Path(folder) / 'mmt-allocation'
+            result = subprocess.run(
+                ['xcrun', 'clang++', '-std=c++20', '-Wall', '-Wextra', '-Werror',
+                 ROOT / 'tests/probes/bs4k8k/mmt_allocation_probe.cpp', '-o', binary,
+                 '-I', prefix / 'include', '-L', prefix / 'lib', '-laribtlv',
+                 f'-Wl,-rpath,{prefix / "lib"}'], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run([binary], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_mmt_upstream_parser_contracts(self):
         prefix = Path(os.environ.get('KIRINO_DEPS_PREFIX', ROOT / '.local/prefix/macos-arm64')).resolve()
         apple_consumer.verify_prefix(prefix, 'macos-arm64')

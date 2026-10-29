@@ -1,0 +1,3898 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -13,6 +13,7 @@
+ endif()
+ 
+ add_library(aribtlv
++    src/allocation.cpp
+     src/c_api.cpp
+     src/application_resources.cpp
+     src/compressed_ip_parser.cpp
+diff --git a/include/aribtlv/allocation.hpp b/include/aribtlv/allocation.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/aribtlv/allocation.hpp
+@@ -0,0 +1,185 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <charconv>
++#include <cstddef>
++#include <functional>
++#include <limits>
++#include <map>
++#include <memory>
++#include <memory_resource>
++#include <new>
++#include <set>
++#include <string>
++#include <string_view>
++#include <type_traits>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++namespace aribtlv::storage {
++using Resource = std::shared_ptr<std::pmr::memory_resource>;
++Resource active_resource();
++Resource current_resource();
++class Scope {
++    Resource previous_;
++public:
++    explicit Scope(Resource);
++    ~Scope();
++    Scope(const Scope&) = delete;
++    Scope& operator=(const Scope&) = delete;
++};
++
++template<class T> class Allocator {
++    template<class> friend class Allocator;
++    Resource resource_;
++public:
++    using value_type = T;
++    using propagate_on_container_move_assignment = std::true_type;
++    using propagate_on_container_swap = std::true_type;
++    using is_always_equal = std::false_type;
++    Allocator() : resource_(current_resource()) {}
++    explicit Allocator(Resource resource) noexcept : resource_(std::move(resource)) {}
++    Allocator(const Allocator&) noexcept = default;
++    Allocator& operator=(const Allocator&) noexcept = default;
++    // Moved-from containers must still be able to allocate.
++    Allocator(Allocator&& other) noexcept : resource_(other.resource_) {}
++    Allocator& operator=(Allocator&& other) noexcept {
++        resource_ = other.resource_;
++        return *this;
++    }
++    template<class U> Allocator(const Allocator<U>& other) noexcept : resource_(other.resource_) {}
++    T* allocate(std::size_t count) {
++        if (count > std::numeric_limits<std::size_t>::max() / sizeof(T))
++            throw std::bad_array_new_length{};
++        return static_cast<T*>(resource_->allocate(count * sizeof(T), alignof(T)));
++    }
++    void deallocate(T* pointer, std::size_t count) noexcept {
++        resource_->deallocate(pointer, count * sizeof(T), alignof(T));
++    }
++    Resource resource() const noexcept { return resource_; }
++    Allocator select_on_container_copy_construction() const {
++        auto selected = active_resource();
++        return Allocator(selected ? std::move(selected) : resource_);
++    }
++    template<class U> bool operator==(const Allocator<U>& other) const noexcept {
++        return resource_ == other.resource_;
++    }
++};
++template<class T> using Vector = std::vector<T, Allocator<T>>;
++using String = std::basic_string<char, std::char_traits<char>, Allocator<char>>;
++template<class T> struct Hash : std::hash<T> {};
++template<> struct Hash<String> {
++    std::size_t operator()(const String& value) const noexcept {
++        return std::hash<std::string_view>{}({value.data(), value.size()});
++    }
++};
++template<class K, class V, class Compare = std::less<K>>
++using Map = std::map<K, V, Compare, Allocator<std::pair<const K, V>>>;
++template<class K, class V, class H = Hash<K>, class Equal = std::equal_to<K>>
++using UnorderedMap = std::unordered_map<K, V, H, Equal, Allocator<std::pair<const K, V>>>;
++template<class K, class Compare = std::less<K>>
++using Set = std::set<K, Compare, Allocator<K>>;
++
++template<class T> struct Delete {
++    Resource resource;
++    void operator()(T* pointer) noexcept {
++        if (!pointer) return;
++        std::destroy_at(pointer);
++        Allocator<T>(resource).deallocate(pointer, 1);
++    }
++};
++template<class T> using Unique = std::unique_ptr<T, Delete<T>>;
++template<class T, class... Args> Unique<T> make_unique(Args&&... args) {
++    Allocator<T> allocator;
++    auto* pointer = allocator.allocate(1);
++    try { std::construct_at(pointer, std::forward<Args>(args)...); }
++    catch (...) { allocator.deallocate(pointer, 1); throw; }
++    return {pointer, Delete<T>{allocator.resource()}};
++}
++template<class T, class... Args> std::shared_ptr<T> make_shared(Args&&... args) {
++    return std::allocate_shared<T>(Allocator<T>{}, std::forward<Args>(args)...);
++}
++template<class T> String to_string(T value) {
++    char bytes[std::numeric_limits<T>::digits10 + 4];
++    const auto result = std::to_chars(bytes, bytes + sizeof(bytes), value);
++    return String(bytes, result.ptr);
++}
++
++template<class Signature> class Function;
++template<class R, class... Args> class Function<R(Args...)> {
++    static constexpr std::size_t capacity = 48;
++    struct Operations {
++        R (*invoke)(void*, Args&&...);
++        void (*copy)(void*, const void*) noexcept;
++        void (*move)(void*, void*) noexcept;
++        void (*destroy)(void*) noexcept;
++    };
++    const Operations* operations_ = nullptr;
++    alignas(std::max_align_t) mutable std::byte bytes_[capacity];
++    template<class F> static constexpr Operations operations{
++        [](void* p, Args&&... args) -> R {
++            return (*std::launder(static_cast<F*>(p)))(std::forward<Args>(args)...);
++        },
++        [](void* p, const void* from) noexcept {
++            std::construct_at(static_cast<F*>(p), *std::launder(static_cast<const F*>(from)));
++        },
++        [](void* p, void* from) noexcept {
++            auto* original = std::launder(static_cast<F*>(from));
++            std::construct_at(static_cast<F*>(p), std::move(*original));
++            std::destroy_at(original);
++        },
++        [](void* p) noexcept { std::destroy_at(std::launder(static_cast<F*>(p))); }
++    };
++    void clear() noexcept {
++        if (operations_) operations_->destroy(bytes_);
++        operations_ = nullptr;
++    }
++public:
++    Function() noexcept = default;
++    Function(std::nullptr_t) noexcept {}
++    template<class F> requires (!std::is_same_v<std::remove_cvref_t<F>, Function>)
++    Function(F&& value) {
++        using Value = std::decay_t<F>;
++        static_assert(sizeof(Value) <= capacity && alignof(Value) <= alignof(std::max_align_t));
++        static_assert(std::is_nothrow_copy_constructible_v<Value> && std::is_nothrow_move_constructible_v<Value>);
++        std::construct_at(reinterpret_cast<Value*>(bytes_), std::forward<F>(value));
++        operations_ = &operations<Value>;
++    }
++    ~Function() { clear(); }
++    Function(const Function& other) noexcept {
++        if (other.operations_) {
++            other.operations_->copy(bytes_, other.bytes_);
++            operations_ = other.operations_;
++        }
++    }
++    Function(Function&& other) noexcept {
++        if (other.operations_) {
++            other.operations_->move(bytes_, other.bytes_);
++            operations_ = std::exchange(other.operations_, nullptr);
++        }
++    }
++    Function& operator=(const Function& other) noexcept {
++        if (this == &other) return *this;
++        clear();
++        if (other.operations_) {
++            other.operations_->copy(bytes_, other.bytes_);
++            operations_ = other.operations_;
++        }
++        return *this;
++    }
++    Function& operator=(Function&& other) noexcept {
++        if (this == &other) return *this;
++        clear();
++        if (other.operations_) {
++            other.operations_->move(bytes_, other.bytes_);
++            operations_ = std::exchange(other.operations_, nullptr);
++        }
++        return *this;
++    }
++    explicit operator bool() const noexcept { return operations_ != nullptr; }
++    R operator()(Args... args) const {
++        if (!operations_) throw std::bad_function_call{};
++        return operations_->invoke(bytes_, std::forward<Args>(args)...);
++    }
++};
++}
+diff --git a/include/aribtlv/application_resources.hpp b/include/aribtlv/application_resources.hpp
+--- a/include/aribtlv/application_resources.hpp
++++ b/include/aribtlv/application_resources.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <aribtlv/allocation.hpp>
+ 
+ #include <cstddef>
+ #include <cstdint>
+@@ -44,9 +45,9 @@
+     std::uint32_t mpu_sequence_number = 0;
+     std::uint32_t item_id = 0;
+     std::uint8_t version = 0;
+-    std::string path;
+-    std::string content_type;
+-    std::vector<std::uint8_t> data;
++    aribtlv::storage::String path;
++    aribtlv::storage::String content_type;
++    aribtlv::storage::Vector<std::uint8_t> data;
+ };
+ 
+ struct ApplicationResourceRemoval {
+@@ -56,7 +57,7 @@
+     std::uint32_t download_id = 0;
+     std::uint32_t mpu_sequence_number = 0;
+     std::uint32_t item_id = 0;
+-    std::string path;
++    aribtlv::storage::String path;
+ };
+ 
+ struct ApplicationResourceMetadata {
+@@ -67,8 +68,8 @@
+     std::uint32_t mpu_sequence_number = 0;
+     std::uint32_t item_id = 0;
+     std::uint8_t version = 0;
+-    std::string path;
+-    std::string content_type;
++    aribtlv::storage::String path;
++    aribtlv::storage::String content_type;
+     std::size_t size = 0;
+     std::uint64_t generation = 0;
+ };
+@@ -109,7 +110,7 @@
+ 
+ private:
+     class Impl;
+-    std::unique_ptr<Impl> impl_;
++    aribtlv::storage::Unique<Impl> impl_;
+ };
+ 
+ // Thread-safe in-memory virtual resource catalogue suitable for a loopback
+@@ -130,20 +131,20 @@
+     void onApplicationResourcesReset() override;
+ 
+     std::shared_ptr<const ApplicationResource> get(std::uint32_t context_id,
+-                                                   const std::string& path) const;
++                                                   const aribtlv::storage::String& path) const;
+     std::shared_ptr<const ApplicationResource> waitFor(
+-        std::uint32_t context_id, const std::string& path,
++        std::uint32_t context_id, const aribtlv::storage::String& path,
+         std::chrono::milliseconds timeout) const;
+-    std::vector<ApplicationResourceMetadata> list(
++    aribtlv::storage::Vector<ApplicationResourceMetadata> list(
+         std::optional<std::uint32_t> context_id = std::nullopt) const;
+-    std::vector<ApplicationState> applications() const;
+-    std::optional<std::string> entryPath(std::uint32_t context_id) const;
++    aribtlv::storage::Vector<ApplicationState> applications() const;
++    std::optional<aribtlv::storage::String> entryPath(std::uint32_t context_id) const;
+     std::uint64_t generation() const;
+     void clear();
+ 
+ private:
+     class Impl;
+-    std::unique_ptr<Impl> impl_;
++    aribtlv::storage::Unique<Impl> impl_;
+ };
+ 
+ } // namespace aribtlv
+diff --git a/include/aribtlv/demuxer.hpp b/include/aribtlv/demuxer.hpp
+--- a/include/aribtlv/demuxer.hpp
++++ b/include/aribtlv/demuxer.hpp
+@@ -6,6 +6,7 @@
+ #include <optional>
+ 
+ #include <aribtlv/types.hpp>
++#include <aribtlv/allocation.hpp>
+ #include <aribtlv/application_resources.hpp>
+ 
+ namespace aribtlv {
+@@ -55,6 +56,7 @@
+ public:
+     explicit Demuxer(Sink&);
+     Demuxer(Sink&, Limits);
++    Demuxer(Sink&, Limits, storage::Resource);
+     ~Demuxer();
+ 
+     Demuxer(Demuxer&&) noexcept;
+@@ -73,7 +75,8 @@
+ 
+ private:
+     class Impl;
+-    std::unique_ptr<Impl> impl_;
++    storage::Resource resource_;
++    aribtlv::storage::Unique<Impl> impl_;
+ };
+ 
+ } // namespace aribtlv
+diff --git a/include/aribtlv/duration_probe.hpp b/include/aribtlv/duration_probe.hpp
+--- a/include/aribtlv/duration_probe.hpp
++++ b/include/aribtlv/duration_probe.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <aribtlv/allocation.hpp>
+ 
+ #include <cstddef>
+ #include <cstdint>
+@@ -68,7 +69,7 @@
+ 
+ private:
+     class Impl;
+-    std::unique_ptr<Impl> impl_;
++    aribtlv::storage::Unique<Impl> impl_;
+ };
+ 
+ } // namespace aribtlv
+diff --git a/include/aribtlv/recording.hpp b/include/aribtlv/recording.hpp
+--- a/include/aribtlv/recording.hpp
++++ b/include/aribtlv/recording.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <aribtlv/allocation.hpp>
+ 
+ #include <cstdint>
+ #include <optional>
+@@ -62,7 +63,7 @@
+ 
+     IndexState state() const noexcept { return state_; }
+     DurationInfo duration() const noexcept;
+-    const std::vector<SeekPoint>& seekPoints() const noexcept { return seek_points_; }
++    const aribtlv::storage::Vector<SeekPoint>& seekPoints() const noexcept { return seek_points_; }
+     std::optional<std::uint64_t> selectedVideoTrack() const noexcept {
+         return selected_video_track_;
+     }
+@@ -73,7 +74,7 @@
+ 
+     IndexState state_ = IndexState::Absent;
+     std::optional<std::uint64_t> selected_video_track_;
+-    std::vector<SeekPoint> seek_points_;
++    aribtlv::storage::Vector<SeekPoint> seek_points_;
+     std::optional<std::int64_t> minimum_pts_us_;
+     std::optional<std::int64_t> maximum_pts_us_;
+     std::optional<std::int64_t> previous_pts_us_;
+diff --git a/include/aribtlv/types.hpp b/include/aribtlv/types.hpp
+--- a/include/aribtlv/types.hpp
++++ b/include/aribtlv/types.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <aribtlv/allocation.hpp>
+ 
+ #include <cstddef>
+ #include <cstdint>
+@@ -62,7 +63,7 @@
+     std::uint8_t quality_indicator = 0;
+     std::uint8_t sampling_rate_code = 0;
+     std::uint32_t sample_rate = 0;
+-    std::string secondary_language;
++    aribtlv::storage::String secondary_language;
+     bool operator==(const AudioInfo&) const = default;
+ };
+ 
+@@ -100,7 +101,7 @@
+ 
+ struct ServiceInfo {
+     std::uint32_t context_id = 0;
+-    std::vector<std::uint8_t> package_id;
++    aribtlv::storage::Vector<std::uint8_t> package_id;
+ };
+ 
+ struct ApplicationServiceInfo {
+@@ -115,7 +116,7 @@
+         std::uint8_t event_message_tag = 0;
+         std::optional<std::uint16_t> packet_id;
+     };
+-    std::vector<EventMessageLocation> event_message_locations;
++    aribtlv::storage::Vector<EventMessageLocation> event_message_locations;
+ };
+ 
+ struct MpuPresentationRegion {
+@@ -138,7 +139,7 @@
+ struct LayoutDevice {
+     std::uint8_t layout_number = 0;
+     std::uint8_t device_id = 0;
+-    std::vector<LayoutRegion> regions;
++    aribtlv::storage::Vector<LayoutRegion> regions;
+     bool operator==(const LayoutDevice&) const = default;
+ };
+ 
+@@ -146,7 +147,7 @@
+     std::uint32_t context_id = 0;
+     std::uint16_t source_packet_id = 0;
+     std::uint8_t version = 0;
+-    std::vector<LayoutDevice> devices;
++    aribtlv::storage::Vector<LayoutDevice> devices;
+     // ARIB STD-B60 Background_Color_Descriptor, encoded as 0xRRGGBB.
+     std::optional<std::uint32_t> background_color_rgb;
+     std::uint64_t input_offset = 0;
+@@ -156,24 +157,24 @@
+ struct DataAssetInfo {
+     std::uint32_t context_id = 0;
+     std::uint16_t packet_id = 0;
+-    std::vector<std::uint8_t> asset_id;
+-    std::string asset_type;
++    aribtlv::storage::Vector<std::uint8_t> asset_id;
++    aribtlv::storage::String asset_type;
+     std::uint16_t component_tag = 0;
+-    std::vector<MpuPresentationRegion> presentation_regions;
++    aribtlv::storage::Vector<MpuPresentationRegion> presentation_regions;
+ };
+ 
+ struct DataUnit {
+     std::uint32_t context_id = 0;
+     std::uint16_t packet_id = 0;
+-    std::vector<std::uint8_t> asset_id;
+-    std::string asset_type;
++    aribtlv::storage::Vector<std::uint8_t> asset_id;
++    aribtlv::storage::String asset_type;
+     std::uint16_t component_tag = 0;
+     std::uint32_t mpu_sequence_number = 0;
+     std::uint32_t item_id = 0;
+     std::optional<std::uint32_t> download_id;
+     std::optional<std::uint32_t> item_fragment_number;
+     std::optional<std::uint32_t> last_item_fragment_number;
+-    std::vector<std::uint8_t> data;
++    aribtlv::storage::Vector<std::uint8_t> data;
+     std::uint64_t input_offset = 0;
+     bool discontinuity = false;
+ };
+@@ -182,13 +183,13 @@
+     std::uint32_t context_id = 0;
+     std::uint16_t packet_id = 0;
+     std::uint16_t message_id = 0;
+-    std::vector<std::uint8_t> data;
++    aribtlv::storage::Vector<std::uint8_t> data;
+     std::uint64_t input_offset = 0;
+ };
+ 
+ struct ExtendedEventItem {
+-    std::string description;
+-    std::string value;
++    aribtlv::storage::String description;
++    aribtlv::storage::String value;
+     bool operator==(const ExtendedEventItem&) const = default;
+ };
+ 
+@@ -201,15 +202,15 @@
+ };
+ 
+ struct ParentalRating {
+-    std::string country_code;
++    aribtlv::storage::String country_code;
+     std::uint8_t rating = 0;
+     bool operator==(const ParentalRating&) const = default;
+ };
+ 
+ struct EventAudioComponent {
+     AudioInfo audio;
+-    std::string language;
+-    std::string text;
++    aribtlv::storage::String language;
++    aribtlv::storage::String text;
+     bool operator==(const EventAudioComponent&) const = default;
+ };
+ 
+@@ -220,7 +221,7 @@
+     std::optional<std::uint16_t> expire_date_mjd;
+     std::uint16_t episode_number = 0;
+     std::uint16_t last_episode_number = 0;
+-    std::string name;
++    aribtlv::storage::String name;
+     bool operator==(const SeriesInfo&) const = default;
+ };
+ 
+@@ -240,14 +241,14 @@
+     std::optional<std::uint32_t> duration_seconds;
+     std::uint8_t running_status = 0;
+     bool free_ca_mode = false;
+-    std::string language;
+-    std::string title;
+-    std::string description;
+-    std::string extended_description;
+-    std::vector<ExtendedEventItem> extended_items;
+-    std::vector<ContentGenre> genres;
+-    std::vector<ParentalRating> parental_ratings;
+-    std::vector<EventAudioComponent> audio_components;
++    aribtlv::storage::String language;
++    aribtlv::storage::String title;
++    aribtlv::storage::String description;
++    aribtlv::storage::String extended_description;
++    aribtlv::storage::Vector<ExtendedEventItem> extended_items;
++    aribtlv::storage::Vector<ContentGenre> genres;
++    aribtlv::storage::Vector<ParentalRating> parental_ratings;
++    aribtlv::storage::Vector<EventAudioComponent> audio_components;
+     std::optional<SeriesInfo> series;
+     std::uint64_t input_offset = 0;
+ };
+@@ -260,8 +261,8 @@
+     std::uint8_t running_status = 0;
+     bool free_ca_mode = false;
+     std::uint8_t service_type = 0;
+-    std::string provider_name;
+-    std::string service_name;
++    aribtlv::storage::String provider_name;
++    aribtlv::storage::String service_name;
+     bool operator==(const ServiceDescriptionInfo&) const = default;
+ };
+ 
+@@ -274,11 +275,11 @@
+     std::uint8_t version = 0;
+     bool current_next = false;
+     std::uint64_t input_offset = 0;
+-    std::vector<ServiceDescriptionInfo> services;
++    aribtlv::storage::Vector<ServiceDescriptionInfo> services;
+ };
+ 
+ struct LocalTimeOffsetInfo {
+-    std::string country_code;
++    aribtlv::storage::String country_code;
+     std::uint8_t country_region_id = 0;
+     bool polarity = false;
+     std::int32_t offset_minutes = 0;
+@@ -290,7 +291,7 @@
+     std::uint32_t context_id = 0;
+     std::uint16_t source_packet_id = 0;
+     std::int64_t time_unix_milliseconds = 0;
+-    std::vector<LocalTimeOffsetInfo> local_time_offsets;
++    aribtlv::storage::Vector<LocalTimeOffsetInfo> local_time_offsets;
+     std::uint64_t input_offset = 0;
+ };
+ 
+@@ -316,7 +317,7 @@
+     // in the low octet. Preserve the combined descriptor value for diagnostics.
+     std::uint16_t raw_message_id = 0;
+     std::uint8_t message_id = 0;
+-    std::vector<std::uint8_t> private_data;
++    aribtlv::storage::Vector<std::uint8_t> private_data;
+     std::uint64_t input_offset = 0;
+ };
+ 
+@@ -350,7 +351,7 @@
+     struct Transport {
+         std::uint16_t protocol_id = 0;
+         std::uint8_t label = 0;
+-        std::vector<std::string> urls;
++        aribtlv::storage::Vector<aribtlv::storage::String> urls;
+         bool operator==(const Transport&) const = default;
+     };
+ 
+@@ -365,15 +366,15 @@
+     std::uint8_t section_number = 0;
+     std::uint8_t last_section_number = 0;
+     bool application_descriptor_present = false;
+-    std::vector<Profile> profiles;
++    aribtlv::storage::Vector<Profile> profiles;
+     bool service_bound = false;
+     std::uint8_t visibility = 0x03;
+     bool present_application_priority = false;
+     std::uint8_t application_priority = 0;
+-    std::vector<std::uint8_t> transport_protocol_labels;
+-    std::vector<Transport> transports;
+-    std::string entry_path;
+-    std::vector<std::string> transport_urls;
++    aribtlv::storage::Vector<std::uint8_t> transport_protocol_labels;
++    aribtlv::storage::Vector<Transport> transports;
++    aribtlv::storage::String entry_path;
++    aribtlv::storage::Vector<aribtlv::storage::String> transport_urls;
+     std::uint64_t input_offset = 0;
+ };
+ 
+@@ -386,20 +387,20 @@
+     bool current_next = true;
+     std::uint8_t section_number = 0;
+     std::uint8_t last_section_number = 0;
+-    std::vector<std::uint8_t> data;
++    aribtlv::storage::Vector<std::uint8_t> data;
+     std::uint64_t input_offset = 0;
+ };
+ 
+ struct DataDirectoryFile {
+     std::uint16_t node_tag = 0;
+-    std::string name;
++    aribtlv::storage::String name;
+ };
+ 
+ struct DataDirectoryNode {
+     std::uint16_t node_tag = 0;
+     std::uint8_t version = 0;
+-    std::string path;
+-    std::vector<DataDirectoryFile> files;
++    aribtlv::storage::String path;
++    aribtlv::storage::Vector<DataDirectoryFile> files;
+ };
+ 
+ struct DataDirectoryTable {
+@@ -410,8 +411,8 @@
+     bool current_next = true;
+     std::uint8_t section_number = 0;
+     std::uint8_t last_section_number = 0;
+-    std::string base_path;
+-    std::vector<DataDirectoryNode> directories;
++    aribtlv::storage::String base_path;
++    aribtlv::storage::Vector<DataDirectoryNode> directories;
+     std::uint64_t input_offset = 0;
+ };
+ 
+@@ -421,7 +422,7 @@
+     std::optional<std::uint32_t> size;
+     std::optional<std::uint8_t> version;
+     std::optional<std::uint32_t> checksum;
+-    std::vector<std::uint8_t> info;
++    aribtlv::storage::Vector<std::uint8_t> info;
+ };
+ 
+ struct DataAssetMpu {
+@@ -430,8 +431,8 @@
+     bool index_item = false;
+     std::optional<std::uint32_t> index_item_id;
+     std::uint8_t index_item_compression_type = 0;
+-    std::vector<DataAssetItem> items;
+-    std::vector<std::uint8_t> info;
++    aribtlv::storage::Vector<DataAssetItem> items;
++    aribtlv::storage::Vector<std::uint8_t> info;
+ };
+ 
+ struct DataAssetManagementTable {
+@@ -445,8 +446,8 @@
+     std::uint32_t transaction_id = 0;
+     std::uint16_t component_tag = 0;
+     std::uint32_t download_id = 0;
+-    std::vector<DataAssetMpu> mpus;
+-    std::vector<std::uint8_t> component_info;
++    aribtlv::storage::Vector<DataAssetMpu> mpus;
++    aribtlv::storage::Vector<std::uint8_t> component_info;
+     std::uint64_t input_offset = 0;
+ };
+ 
+@@ -454,15 +455,15 @@
+     std::uint64_t track_id = 0;
+     std::uint32_t context_id = 0;
+     std::uint16_t packet_id = 0;
+-    std::vector<std::uint8_t> asset_id;
++    aribtlv::storage::Vector<std::uint8_t> asset_id;
+     TrackKind kind = TrackKind::Video;
+     Codec codec = Codec::Hevc;
+-    std::string language;
++    aribtlv::storage::String language;
+     std::uint16_t component_tag = 0;
+     std::uint32_t timescale = 1;
+     std::optional<AudioInfo> audio;
+     std::optional<SubtitleInfo> subtitle;
+-    std::vector<MpuPresentationRegion> presentation_regions;
++    aribtlv::storage::Vector<MpuPresentationRegion> presentation_regions;
+ };
+ 
+ // A complete, validated MPT version.  Consumers should treat this as the
+@@ -471,13 +472,13 @@
+ struct MptSnapshot {
+     std::uint32_t context_id = 0;
+     std::uint16_t source_packet_id = 0;
+-    std::vector<std::uint8_t> package_id;
++    aribtlv::storage::Vector<std::uint8_t> package_id;
+     std::uint8_t version = 0;
+     std::uint8_t mode = 0;
+     std::uint64_t input_offset = 0;
+-    std::vector<ApplicationServiceInfo> application_services;
+-    std::vector<TrackInfo> tracks;
+-    std::vector<DataAssetInfo> data_assets;
++    aribtlv::storage::Vector<ApplicationServiceInfo> application_services;
++    aribtlv::storage::Vector<TrackInfo> tracks;
++    aribtlv::storage::Vector<DataAssetInfo> data_assets;
+ };
+ 
+ // A complete MH-AIT sub-table.  An empty applications vector is meaningful:
+@@ -489,7 +490,7 @@
+     std::uint8_t version = 0;
+     bool current_next = false;
+     std::uint64_t input_offset = 0;
+-    std::vector<ApplicationInfo> applications;
++    aribtlv::storage::Vector<ApplicationInfo> applications;
+ };
+ 
+ enum class ServiceStateResetReason { FullReset, ServiceSelection };
+@@ -502,7 +503,7 @@
+ struct SubtitleResource {
+     std::uint8_t subsample_number = 0;
+     std::uint8_t data_type = 0;
+-    std::vector<std::uint8_t> data;
++    aribtlv::storage::Vector<std::uint8_t> data;
+ };
+ 
+ struct AccessUnit {
+@@ -510,8 +511,8 @@
+     Codec codec = Codec::Hevc;
+     std::uint16_t component_tag = 0;
+     std::optional<std::uint8_t> subtitle_timing_mode;
+-    std::vector<std::uint8_t> data;
+-    std::vector<SubtitleResource> subtitle_resources;
++    aribtlv::storage::Vector<std::uint8_t> data;
++    aribtlv::storage::Vector<SubtitleResource> subtitle_resources;
+     Timestamp pts;
+     Timestamp dts;
+     std::optional<Timestamp> source_ntp;
+@@ -535,7 +536,7 @@
+     ErrorCode code = ErrorCode::MalformedInput;
+     std::uint64_t input_offset = 0;
+     bool recoverable = true;
+-    std::string message;
++    aribtlv::storage::String message;
+ };
+ 
+ struct Limits {
+diff --git a/src/allocation.cpp b/src/allocation.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/allocation.cpp
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: MIT
++#include <aribtlv/allocation.hpp>
++#include <utility>
++
++namespace aribtlv::storage {
++namespace { thread_local Resource active; }
++Resource active_resource() { return active; }
++Resource current_resource() {
++    if (active) return active;
++    static const Resource fallback(std::pmr::new_delete_resource(), [](auto*) {});
++    return fallback;
++}
++Scope::Scope(Resource resource) : previous_(std::exchange(active, std::move(resource))) {}
++Scope::~Scope() { active = std::move(previous_); }
++}
+diff --git a/src/application_resources.cpp b/src/application_resources.cpp
+--- a/src/application_resources.cpp
++++ b/src/application_resources.cpp
+@@ -1,3 +1,4 @@
++#include <aribtlv/allocation.hpp>
+ #include <aribtlv/application_resources.hpp>
+ 
+ #include <algorithm>
+@@ -27,7 +28,7 @@
+ }
+ 
+ struct Cursor {
+-    const std::vector<std::uint8_t>& data;
++    const aribtlv::storage::Vector<std::uint8_t>& data;
+     std::size_t at = 0;
+ 
+     bool u8(std::uint8_t& value) {
+@@ -47,7 +48,7 @@
+         at += 4;
+         return true;
+     }
+-    bool text(const std::size_t size, std::string& value) {
++    bool text(const std::size_t size, aribtlv::storage::String& value) {
+         if (size > data.size() - at) return false;
+         value.assign(reinterpret_cast<const char*>(data.data() + at), size);
+         at += size;
+@@ -85,7 +86,7 @@
+     std::uint32_t transaction_id = 0;
+     std::uint32_t download_id = 0;
+     std::uint32_t index_item_id = 0;
+-    std::vector<std::uint16_t> node_tags;
++    aribtlv::storage::Vector<std::uint16_t> node_tags;
+     std::optional<std::uint16_t> mpu_node_tag;
+     bool operator==(const MpuMap&) const = default;
+ };
+@@ -94,15 +95,15 @@
+     std::uint32_t item_id = 0;
+     std::uint32_t item_size = 0;
+     std::uint8_t version = 0;
+-    std::string filename;
+-    std::string content_type;
++    aribtlv::storage::String filename;
++    aribtlv::storage::String content_type;
+     std::uint8_t compression_type = 0xff;
+     std::optional<std::uint32_t> original_size;
+ };
+ 
+ struct FileTarget {
+-    std::string path;
+-    std::string content_type;
++    aribtlv::storage::String path;
++    aribtlv::storage::String content_type;
+     std::uint32_t item_size = 0;
+     std::uint8_t version = 0;
+     std::uint8_t compression_type = 0xff;
+@@ -114,14 +115,14 @@
+     std::uint32_t transaction_id = 0;
+     std::uint32_t download_id = 0;
+     std::uint8_t version = 0;
+-    std::string path;
++    aribtlv::storage::String path;
+ };
+ 
+ template <typename Table>
+ struct SectionSet {
+     std::optional<std::uint8_t> version;
+     std::optional<std::uint8_t> last_section;
+-    std::vector<std::optional<Table>> sections;
++    aribtlv::storage::Vector<std::optional<Table>> sections;
+ 
+     void add(const Table& table) {
+         if (!version.has_value() || *version != table.version ||
+@@ -142,8 +143,8 @@
+             });
+     }
+ 
+-    std::vector<Table> values() const {
+-        std::vector<Table> result;
++    aribtlv::storage::Vector<Table> values() const {
++        aribtlv::storage::Vector<Table> result;
+         result.reserve(sections.size());
+         for (const auto& section : sections) {
+             if (section.has_value()) result.push_back(*section);
+@@ -157,8 +158,8 @@
+     std::uint8_t session_id = 0;
+     std::uint8_t directory_version = 0;
+     std::uint8_t management_version = 0;
+-    std::vector<DataDirectoryTable> directories;
+-    std::vector<DataAssetManagementTable> management;
++    aribtlv::storage::Vector<DataDirectoryTable> directories;
++    aribtlv::storage::Vector<DataAssetManagementTable> management;
+ };
+ 
+ struct CandidateCatalogue {
+@@ -170,35 +171,35 @@
+ 
+ struct ContextCatalogueState {
+     std::optional<ActiveCatalogue> active;
+-    std::map<std::pair<std::uint16_t, std::uint8_t>, CandidateCatalogue> candidates;
+-};
+-
+-std::optional<std::string> safe_path(const std::string& value) {
+-    if (value.empty()) return std::string{};
+-    std::string normalized;
++    aribtlv::storage::Map<std::pair<std::uint16_t, std::uint8_t>, CandidateCatalogue> candidates;
++};
++
++std::optional<aribtlv::storage::String> safe_path(const aribtlv::storage::String& value) {
++    if (value.empty()) return aribtlv::storage::String{};
++    aribtlv::storage::String normalized;
+     std::size_t begin = 0;
+     while (begin <= value.size()) {
+         const auto end = value.find('/', begin);
+-        const auto part = value.substr(begin, end == std::string::npos
+-            ? std::string::npos : end - begin);
++        const auto part = value.substr(begin, end == aribtlv::storage::String::npos
++            ? aribtlv::storage::String::npos : end - begin);
+         if (part == "..") return std::nullopt;
+         if (!part.empty() && part != ".") {
+             if (!normalized.empty()) normalized.push_back('/');
+             normalized += part;
+         }
+-        if (end == std::string::npos) break;
++        if (end == aribtlv::storage::String::npos) break;
+         begin = end + 1;
+     }
+     return normalized;
+ }
+ 
+-std::optional<std::string> join_path(const std::string& first, const std::string& second,
+-                                     const std::string& third = {}) {
++std::optional<aribtlv::storage::String> join_path(const aribtlv::storage::String& first, const aribtlv::storage::String& second,
++                                     const aribtlv::storage::String& third = {}) {
+     const auto a = safe_path(first);
+     const auto b = safe_path(second);
+     const auto c = safe_path(third);
+     if (!a.has_value() || !b.has_value() || !c.has_value()) return std::nullopt;
+-    std::string result;
++    aribtlv::storage::String result;
+     for (const auto* part : {&*a, &*b, &*c}) {
+         if (part->empty()) continue;
+         if (!result.empty()) result.push_back('/');
+@@ -207,7 +208,7 @@
+     return result;
+ }
+ 
+-bool parse_index(const std::vector<std::uint8_t>& data, std::vector<FileRecord>& records) {
++bool parse_index(const aribtlv::storage::Vector<std::uint8_t>& data, aribtlv::storage::Vector<FileRecord>& records) {
+     Cursor cursor{data};
+     std::uint16_t count = 0;
+     if (!cursor.u16(count)) return false;
+@@ -237,9 +238,9 @@
+     return cursor.at == data.size();
+ }
+ 
+-std::string application_key(const ApplicationInfo& info) {
+-    return std::to_string(info.context_id) + ':' + std::to_string(info.application_type) + ':' +
+-        std::to_string(info.organization_id) + ':' + std::to_string(info.application_id);
++aribtlv::storage::String application_key(const ApplicationInfo& info) {
++    return aribtlv::storage::to_string(info.context_id) + ':' + aribtlv::storage::to_string(info.application_type) + ':' +
++        aribtlv::storage::to_string(info.organization_id) + ':' + aribtlv::storage::to_string(info.application_id);
+ }
+ 
+ ApplicationLifecycleState application_lifecycle(const ApplicationInfo& info,
+@@ -374,12 +375,12 @@
+ 
+     bool build_catalogue(
+         const std::uint32_t context,
+-        const std::vector<DataDirectoryTable>& directories,
+-        const std::vector<DataAssetManagementTable>& management,
+-        std::map<std::pair<std::uint32_t, std::uint16_t>, std::string>& nodes,
+-        std::map<MpuKey, MpuMap>& mpus) {
+-        std::set<std::string> base_paths;
+-        std::set<std::uint16_t> node_tags;
++        const aribtlv::storage::Vector<DataDirectoryTable>& directories,
++        const aribtlv::storage::Vector<DataAssetManagementTable>& management,
++        aribtlv::storage::Map<std::pair<std::uint32_t, std::uint16_t>, aribtlv::storage::String>& nodes,
++        aribtlv::storage::Map<MpuKey, MpuMap>& mpus) {
++        aribtlv::storage::Set<aribtlv::storage::String> base_paths;
++        aribtlv::storage::Set<std::uint16_t> node_tags;
+         for (const auto& table : directories) {
+             const auto base = safe_path(table.base_path);
+             if (!base.has_value() || !base_paths.insert(*base).second) {
+@@ -398,7 +399,7 @@
+             }
+         }
+ 
+-        std::set<std::uint16_t> components;
++        aribtlv::storage::Set<std::uint16_t> components;
+         for (const auto& table : management) {
+             if (!components.insert(table.component_tag).second) {
+                 report(ErrorCode::MalformedInput, 0, true,
+@@ -454,8 +455,8 @@
+         const auto management_version = candidate.management.complete()
+             ? *candidate.management.version : state.active->management_version;
+ 
+-        std::map<std::pair<std::uint32_t, std::uint16_t>, std::string> new_nodes;
+-        std::map<MpuKey, MpuMap> new_mpus;
++        aribtlv::storage::Map<std::pair<std::uint32_t, std::uint16_t>, aribtlv::storage::String> new_nodes;
++        aribtlv::storage::Map<MpuKey, MpuMap> new_mpus;
+         if (!build_catalogue(context, directories, management, new_nodes, new_mpus)) return;
+         commit_catalogue(context, new_nodes, new_mpus);
+         state.active = ActiveCatalogue{source_packet_id, session_id, directory_version,
+@@ -466,9 +467,9 @@
+ 
+     void commit_catalogue(
+         const std::uint32_t context,
+-        const std::map<std::pair<std::uint32_t, std::uint16_t>, std::string>& new_nodes,
+-        const std::map<MpuKey, MpuMap>& new_mpus) {
+-        std::set<std::uint16_t> changed_nodes;
++        const aribtlv::storage::Map<std::pair<std::uint32_t, std::uint16_t>, aribtlv::storage::String>& new_nodes,
++        const aribtlv::storage::Map<MpuKey, MpuMap>& new_mpus) {
++        aribtlv::storage::Set<std::uint16_t> changed_nodes;
+         for (const auto& existing : node_paths_) {
+             if (existing.first.first != context) continue;
+             const auto replacement = new_nodes.find(existing.first);
+@@ -477,7 +478,7 @@
+             }
+         }
+ 
+-        std::vector<MpuKey> retired;
++        aribtlv::storage::Vector<MpuKey> retired;
+         for (const auto& existing : mpu_maps_) {
+             if (existing.first.context != context) continue;
+             const auto replacement = new_mpus.find(existing.first);
+@@ -557,7 +558,7 @@
+     }
+ 
+     bool consume_index(const MpuKey& key, const DataUnit& unit, const MpuMap& map) {
+-        std::vector<FileRecord> records;
++        aribtlv::storage::Vector<FileRecord> records;
+         if (!parse_index(unit.data, records)) {
+             report(ErrorCode::MalformedInput, unit.input_offset, true,
+                    "cannot parse application resource index item");
+@@ -586,7 +587,7 @@
+             return true;
+         }
+ 
+-        std::map<std::uint32_t, FileTarget> targets;
++        aribtlv::storage::Map<std::uint32_t, FileTarget> targets;
+         for (std::size_t index = 0; index < records.size(); ++index) {
+             const auto directory = node_paths_.at({key.context, node_tags[index]});
+             const auto path = join_path(directory, records[index].filename);
+@@ -606,7 +607,7 @@
+             }
+         }
+ 
+-        std::vector<ItemKey> retired;
++        aribtlv::storage::Vector<ItemKey> retired;
+         for (const auto& existing : item_paths_) {
+             if (!(existing.first.mpu == key)) continue;
+             const auto replacement = targets.find(existing.first.item);
+@@ -648,7 +649,7 @@
+             return true;
+         }
+ 
+-        std::vector<std::uint8_t> bytes;
++        aribtlv::storage::Vector<std::uint8_t> bytes;
+         if (target.compression_type == 0xff) {
+             if (unit.data.size() > limits_.max_application_resource) {
+                 report(ErrorCode::ResourceLimit, unit.input_offset, true,
+@@ -743,7 +744,7 @@
+             return true;
+         }
+         for (const auto& transport : info.transport_urls) {
+-            if (transport.find("://") != std::string::npos) continue;
++            if (transport.find("://") != aribtlv::storage::String::npos) continue;
+             const auto candidate = join_path(transport, *entry);
+             if (candidate.has_value() &&
+                 published_paths_.find({info.context_id, *candidate}) != published_paths_.end()) {
+@@ -835,28 +836,28 @@
+     }
+ 
+     void report(const ErrorCode code, const std::uint64_t offset, const bool recoverable,
+-                std::string message) {
++                aribtlv::storage::String message) {
+         sink_.onApplicationResourceError(Error{code, offset, recoverable, std::move(message)});
+     }
+ 
+     ApplicationResourceSink& sink_;
+     Limits limits_;
+-    std::map<std::uint32_t, ContextCatalogueState> catalogues_;
+-    std::map<std::pair<std::uint32_t, std::uint16_t>, std::string> node_paths_;
+-    std::map<MpuKey, MpuMap> mpu_maps_;
+-    std::map<ItemKey, FileTarget> item_paths_;
+-    std::map<ItemKey, DataUnit> pending_;
+-    std::map<ItemKey, PublishedItem> published_;
+-    std::map<std::pair<std::uint32_t, std::string>, ItemKey> published_paths_;
+-    std::map<MpuKey, std::vector<MpuKey>> superseded_mpus_;
+-    std::map<MpuKey, std::vector<ItemKey>> deferred_item_removals_;
+-    std::unordered_map<std::string, ApplicationState> applications_;
++    aribtlv::storage::Map<std::uint32_t, ContextCatalogueState> catalogues_;
++    aribtlv::storage::Map<std::pair<std::uint32_t, std::uint16_t>, aribtlv::storage::String> node_paths_;
++    aribtlv::storage::Map<MpuKey, MpuMap> mpu_maps_;
++    aribtlv::storage::Map<ItemKey, FileTarget> item_paths_;
++    aribtlv::storage::Map<ItemKey, DataUnit> pending_;
++    aribtlv::storage::Map<ItemKey, PublishedItem> published_;
++    aribtlv::storage::Map<std::pair<std::uint32_t, aribtlv::storage::String>, ItemKey> published_paths_;
++    aribtlv::storage::Map<MpuKey, aribtlv::storage::Vector<MpuKey>> superseded_mpus_;
++    aribtlv::storage::Map<MpuKey, aribtlv::storage::Vector<ItemKey>> deferred_item_removals_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, ApplicationState> applications_;
+     std::size_t pending_bytes_ = 0;
+ };
+ 
+ ApplicationResourceAssembler::ApplicationResourceAssembler(ApplicationResourceSink& sink,
+                                                            Limits limits)
+-    : impl_(std::make_unique<Impl>(sink, std::move(limits))) {}
++    : impl_(aribtlv::storage::make_unique<Impl>(sink, std::move(limits))) {}
+ 
+ ApplicationResourceAssembler::~ApplicationResourceAssembler() = default;
+ ApplicationResourceAssembler::ApplicationResourceAssembler(ApplicationResourceAssembler&&) noexcept =
+@@ -891,12 +892,12 @@
+ 
+     mutable std::mutex mutex;
+     mutable std::condition_variable changed;
+-    std::map<std::pair<std::uint32_t, std::string>, StoredResource> resources;
+-    std::unordered_map<std::string, ApplicationState> application_states;
++    aribtlv::storage::Map<std::pair<std::uint32_t, aribtlv::storage::String>, StoredResource> resources;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, ApplicationState> application_states;
+     std::uint64_t generation = 0;
+ };
+ 
+-ApplicationResourceStore::ApplicationResourceStore() : impl_(std::make_unique<Impl>()) {}
++ApplicationResourceStore::ApplicationResourceStore() : impl_(aribtlv::storage::make_unique<Impl>()) {}
+ ApplicationResourceStore::~ApplicationResourceStore() = default;
+ ApplicationResourceStore::ApplicationResourceStore(ApplicationResourceStore&&) noexcept = default;
+ ApplicationResourceStore& ApplicationResourceStore::operator=(
+@@ -910,7 +911,7 @@
+ }
+ 
+ void ApplicationResourceStore::onApplicationResource(ApplicationResource&& resource) {
+-    auto shared = std::make_shared<const ApplicationResource>(std::move(resource));
++    auto shared = aribtlv::storage::make_shared<const ApplicationResource>(std::move(resource));
+     const auto key = std::make_pair(shared->context_id, shared->path);
+     std::lock_guard<std::mutex> lock(impl_->mutex);
+     ++impl_->generation;
+@@ -932,7 +933,7 @@
+ void ApplicationResourceStore::onApplicationResourcesReset() { clear(); }
+ 
+ std::shared_ptr<const ApplicationResource> ApplicationResourceStore::get(
+-    const std::uint32_t context_id, const std::string& path) const {
++    const std::uint32_t context_id, const aribtlv::storage::String& path) const {
+     const auto normalized = safe_path(path);
+     if (!normalized.has_value()) return {};
+     std::lock_guard<std::mutex> lock(impl_->mutex);
+@@ -941,7 +942,7 @@
+ }
+ 
+ std::shared_ptr<const ApplicationResource> ApplicationResourceStore::waitFor(
+-    const std::uint32_t context_id, const std::string& path,
++    const std::uint32_t context_id, const aribtlv::storage::String& path,
+     const std::chrono::milliseconds timeout) const {
+     const auto normalized = safe_path(path);
+     if (!normalized.has_value()) return {};
+@@ -955,10 +956,10 @@
+     return impl_->resources.at(key).resource;
+ }
+ 
+-std::vector<ApplicationResourceMetadata> ApplicationResourceStore::list(
++aribtlv::storage::Vector<ApplicationResourceMetadata> ApplicationResourceStore::list(
+     const std::optional<std::uint32_t> context_id) const {
+     std::lock_guard<std::mutex> lock(impl_->mutex);
+-    std::vector<ApplicationResourceMetadata> result;
++    aribtlv::storage::Vector<ApplicationResourceMetadata> result;
+     result.reserve(impl_->resources.size());
+     for (const auto& item : impl_->resources) {
+         const auto& resource = *item.second.resource;
+@@ -972,15 +973,15 @@
+     return result;
+ }
+ 
+-std::vector<ApplicationState> ApplicationResourceStore::applications() const {
++aribtlv::storage::Vector<ApplicationState> ApplicationResourceStore::applications() const {
+     std::lock_guard<std::mutex> lock(impl_->mutex);
+-    std::vector<ApplicationState> result;
++    aribtlv::storage::Vector<ApplicationState> result;
+     result.reserve(impl_->application_states.size());
+     for (const auto& item : impl_->application_states) result.push_back(item.second);
+     return result;
+ }
+ 
+-std::optional<std::string> ApplicationResourceStore::entryPath(
++std::optional<aribtlv::storage::String> ApplicationResourceStore::entryPath(
+     const std::uint32_t context_id) const {
+     std::lock_guard<std::mutex> lock(impl_->mutex);
+     for (const auto& item : impl_->application_states) {
+@@ -992,7 +993,7 @@
+             return entry;
+         }
+         for (const auto& transport : state.application.transport_urls) {
+-            if (transport.find("://") != std::string::npos) continue;
++            if (transport.find("://") != aribtlv::storage::String::npos) continue;
+             const auto candidate = join_path(transport, *entry);
+             if (candidate.has_value() &&
+                 impl_->resources.find({context_id, *candidate}) != impl_->resources.end()) {
+diff --git a/src/byte_reader.hpp b/src/byte_reader.hpp
+--- a/src/byte_reader.hpp
++++ b/src/byte_reader.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <aribtlv/allocation.hpp>
+ 
+ #include <cstddef>
+ #include <cstdint>
+@@ -49,7 +50,7 @@
+         return true;
+     }
+ 
+-    bool read_bytes(const std::size_t size, std::vector<std::uint8_t>& value) {
++    bool read_bytes(const std::size_t size, aribtlv::storage::Vector<std::uint8_t>& value) {
+         if (size > remaining()) return false;
+         value.assign(current(), current() + size);
+         position_ += size;
+diff --git a/src/c_api.cpp b/src/c_api.cpp
+--- a/src/c_api.cpp
++++ b/src/c_api.cpp
+@@ -1,3 +1,4 @@
++#include <aribtlv/allocation.hpp>
+ #include <aribtlv/aribtlv.h>
+ 
+ #include <aribtlv/demuxer.hpp>
+@@ -129,8 +130,8 @@
+     }
+ 
+     bool fatalError() const noexcept { return fatal_error_; }
+-    const std::string& lastError() const noexcept { return last_error_; }
+-    void setLastError(std::string message) { last_error_ = std::move(message); }
++    const aribtlv::storage::String& lastError() const noexcept { return last_error_; }
++    void setLastError(aribtlv::storage::String message) { last_error_ = std::move(message); }
+ 
+     void onService(const aribtlv::ServiceInfo& source) override {
+         if (!callbacks_.on_service) return;
+@@ -191,7 +192,7 @@
+     aribtlv_callbacks callbacks_{};
+     void* opaque_ = nullptr;
+     bool fatal_error_ = false;
+-    std::string last_error_;
++    aribtlv::storage::String last_error_;
+ };
+ 
+ } // namespace
+diff --git a/src/compressed_ip_parser.cpp b/src/compressed_ip_parser.cpp
+--- a/src/compressed_ip_parser.cpp
++++ b/src/compressed_ip_parser.cpp
+@@ -1,3 +1,4 @@
++#include <aribtlv/allocation.hpp>
+ #include "compressed_ip_parser.hpp"
+ 
+ #include <utility>
+@@ -70,9 +71,9 @@
+                   "compressed-IP context limit exceeded");
+         return nullptr;
+     }
+-    auto parser = std::make_unique<MmtpParser>(
++    auto parser = aribtlv::storage::make_unique<MmtpParser>(
+         context_id, limits_,
+-        [this](const std::uint32_t id, std::vector<std::uint8_t> package_id) {
++        [this](const std::uint32_t id, aribtlv::storage::Vector<std::uint8_t> package_id) {
+             on_service_(ServiceInfo{id, std::move(package_id)});
+         },
+         on_track_, on_access_unit_, on_application_service_, on_layout_,
+diff --git a/src/compressed_ip_parser.hpp b/src/compressed_ip_parser.hpp
+--- a/src/compressed_ip_parser.hpp
++++ b/src/compressed_ip_parser.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <aribtlv/allocation.hpp>
+ 
+ #include <cstddef>
+ #include <cstdint>
+@@ -14,26 +15,26 @@
+ 
+ class CompressedIpParser {
+ public:
+-    using ServiceCallback = std::function<void(ServiceInfo)>;
+-    using TrackCallback = std::function<std::uint64_t(TrackInfo)>;
+-    using AccessUnitCallback = std::function<void(TimedAccessUnit)>;
+-    using ApplicationServiceCallback = std::function<void(ApplicationServiceInfo)>;
+-    using LayoutCallback = std::function<void(LayoutConfiguration)>;
+-    using DataAssetCallback = std::function<void(DataAssetInfo)>;
+-    using DataUnitCallback = std::function<void(DataUnit)>;
+-    using SignallingCallback = std::function<void(SignallingMessage)>;
+-    using EventCallback = std::function<void(EventInfo)>;
+-    using MhSdtCallback = std::function<void(MhSdtSnapshot)>;
+-    using MhTotCallback = std::function<void(MhTotInfo)>;
+-    using StreamEventCallback = std::function<void(StreamEvent)>;
++    using ServiceCallback = aribtlv::storage::Function<void(ServiceInfo)>;
++    using TrackCallback = aribtlv::storage::Function<std::uint64_t(TrackInfo)>;
++    using AccessUnitCallback = aribtlv::storage::Function<void(TimedAccessUnit)>;
++    using ApplicationServiceCallback = aribtlv::storage::Function<void(ApplicationServiceInfo)>;
++    using LayoutCallback = aribtlv::storage::Function<void(LayoutConfiguration)>;
++    using DataAssetCallback = aribtlv::storage::Function<void(DataAssetInfo)>;
++    using DataUnitCallback = aribtlv::storage::Function<void(DataUnit)>;
++    using SignallingCallback = aribtlv::storage::Function<void(SignallingMessage)>;
++    using EventCallback = aribtlv::storage::Function<void(EventInfo)>;
++    using MhSdtCallback = aribtlv::storage::Function<void(MhSdtSnapshot)>;
++    using MhTotCallback = aribtlv::storage::Function<void(MhTotInfo)>;
++    using StreamEventCallback = aribtlv::storage::Function<void(StreamEvent)>;
+     using ViewerParticipationCallback =
+-        std::function<void(ViewerParticipationNotification)>;
+-    using ApplicationCallback = std::function<void(ApplicationInfo)>;
+-    using MptSnapshotCallback = std::function<void(MptSnapshot)>;
+-    using MhAitSnapshotCallback = std::function<void(MhAitSnapshot)>;
+-    using DataTransmissionCallback = std::function<void(DataTransmissionTable)>;
+-    using DataDirectoryCallback = std::function<void(DataDirectoryTable)>;
+-    using DataAssetManagementCallback = std::function<void(DataAssetManagementTable)>;
++        aribtlv::storage::Function<void(ViewerParticipationNotification)>;
++    using ApplicationCallback = aribtlv::storage::Function<void(ApplicationInfo)>;
++    using MptSnapshotCallback = aribtlv::storage::Function<void(MptSnapshot)>;
++    using MhAitSnapshotCallback = aribtlv::storage::Function<void(MhAitSnapshot)>;
++    using DataTransmissionCallback = aribtlv::storage::Function<void(DataTransmissionTable)>;
++    using DataDirectoryCallback = aribtlv::storage::Function<void(DataDirectoryTable)>;
++    using DataAssetManagementCallback = aribtlv::storage::Function<void(DataAssetManagementTable)>;
+ 
+     CompressedIpParser(const Limits&, ServiceCallback, TrackCallback,
+                        AccessUnitCallback, ApplicationServiceCallback,
+@@ -77,7 +78,7 @@
+     ErrorCallback on_error_;
+     std::optional<std::uint32_t> selected_service_;
+     std::size_t active_packet_states_ = 0;
+-    std::unordered_map<std::uint32_t, std::unique_ptr<MmtpParser>> contexts_;
++    aribtlv::storage::UnorderedMap<std::uint32_t, aribtlv::storage::Unique<MmtpParser>> contexts_;
+ };
+ 
+ } // namespace aribtlv::detail
+diff --git a/src/demuxer.cpp b/src/demuxer.cpp
+--- a/src/demuxer.cpp
++++ b/src/demuxer.cpp
+@@ -1,3 +1,4 @@
++#include <aribtlv/allocation.hpp>
+ #include <aribtlv/demuxer.hpp>
+ 
+ #include <array>
+@@ -67,13 +68,13 @@
+               [this](DataDirectoryTable table) { data_directory(std::move(table)); },
+               [this](DataAssetManagementTable table) { data_asset_management(std::move(table)); },
+               [this](const ErrorCode code, const std::uint64_t offset,
+-                     const bool recoverable, std::string message) {
++                     const bool recoverable, aribtlv::storage::String message) {
+                   error(code, offset, recoverable, std::move(message));
+               }),
+           tlv_(limits_,
+                [this](const detail::TlvPacketView& packet) { ip_.consume(packet); },
+                [this](const ErrorCode code, const std::uint64_t offset,
+-                      const bool recoverable, std::string message) {
++                      const bool recoverable, aribtlv::storage::String message) {
+                    error(code, offset, recoverable, std::move(message));
+                }) {}
+ 
+@@ -302,7 +303,7 @@
+         if (selected_service_.has_value() && *selected_service_ != info.context_id) {
+             return 0;
+         }
+-        std::string identity;
++        aribtlv::storage::String identity;
+         identity.reserve(6 + info.asset_id.size());
+         for (const auto shift : {24U, 16U, 8U, 0U}) {
+             identity.push_back(static_cast<char>((info.context_id >> shift) & 0xffU));
+@@ -382,7 +383,7 @@
+             }
+         }
+ 
+-        std::vector<ApplicationServiceInfo> old_services;
++        aribtlv::storage::Vector<ApplicationServiceInfo> old_services;
+         for (auto it = application_services_.begin(); it != application_services_.end();) {
+             if (it->second.context_id == snapshot.context_id) {
+                 old_services.push_back(it->second);
+@@ -403,14 +404,14 @@
+         }
+         for (std::size_t index = 0; index < snapshot.application_services.size(); ++index) {
+             const auto& info = snapshot.application_services[index];
+-            application_services_[std::to_string(snapshot.context_id) + ':' +
+-                                  std::to_string(index)] = info;
++            application_services_[aribtlv::storage::to_string(snapshot.context_id) + ':' +
++                                  aribtlv::storage::to_string(index)] = info;
+             if (std::none_of(old_services.begin(), old_services.end(), [&](const auto& value) {
+                     return same_application_service(value, info);
+                 })) sink_.onApplicationService(info);
+         }
+ 
+-        std::vector<DataAssetInfo> old_assets;
++        aribtlv::storage::Vector<DataAssetInfo> old_assets;
+         for (auto it = data_assets_.begin(); it != data_assets_.end();) {
+             if (it->second.context_id == snapshot.context_id) {
+                 old_assets.push_back(it->second);
+@@ -427,8 +428,8 @@
+         }
+         for (std::size_t index = 0; index < snapshot.data_assets.size(); ++index) {
+             const auto& info = snapshot.data_assets[index];
+-            data_assets_[std::to_string(snapshot.context_id) + ':' +
+-                         std::to_string(index)] = info;
++            data_assets_[aribtlv::storage::to_string(snapshot.context_id) + ':' +
++                         aribtlv::storage::to_string(index)] = info;
+             if (std::none_of(old_assets.begin(), old_assets.end(),
+                              [&](const auto& value) { return same_data_asset(value, info); })) {
+                 sink_.onDataAsset(info);
+@@ -446,11 +447,11 @@
+                 continue;
+             }
+             for (const auto& application_info : it->second.applications) {
+-                const auto key = std::to_string(application_info.context_id) + ':' +
+-                    std::to_string(application_info.source_packet_id) + ':' +
+-                    std::to_string(application_info.application_type) + ':' +
+-                    std::to_string(application_info.organization_id) + ':' +
+-                    std::to_string(application_info.application_id);
++                const auto key = aribtlv::storage::to_string(application_info.context_id) + ':' +
++                    aribtlv::storage::to_string(application_info.source_packet_id) + ':' +
++                    aribtlv::storage::to_string(application_info.application_type) + ':' +
++                    aribtlv::storage::to_string(application_info.organization_id) + ':' +
++                    aribtlv::storage::to_string(application_info.application_id);
+                 applications_.erase(key);
+                 sink_.onApplicationRemoved(application_info);
+             }
+@@ -496,10 +497,10 @@
+         if (!accepts_mh_ait(snapshot)) return;
+         sink_.onMhAitSnapshot(snapshot);
+         if (!snapshot.current_next) return;
+-        const auto snapshot_key = std::to_string(snapshot.context_id) + ':' +
+-            std::to_string(snapshot.source_packet_id) + ':' +
+-            std::to_string(snapshot.application_type);
+-        std::vector<ApplicationInfo> old_applications;
++        const auto snapshot_key = aribtlv::storage::to_string(snapshot.context_id) + ':' +
++            aribtlv::storage::to_string(snapshot.source_packet_id) + ':' +
++            aribtlv::storage::to_string(snapshot.application_type);
++        aribtlv::storage::Vector<ApplicationInfo> old_applications;
+         const auto previous = mh_ait_snapshots_.find(snapshot_key);
+         if (previous != mh_ait_snapshots_.end()) old_applications = previous->second.applications;
+         for (const auto& old : old_applications) {
+@@ -508,11 +509,11 @@
+                                  return value.organization_id == old.organization_id &&
+                                      value.application_id == old.application_id;
+                              })) {
+-                const auto key = std::to_string(old.context_id) + ':' +
+-                    std::to_string(old.source_packet_id) + ':' +
+-                    std::to_string(old.application_type) + ':' +
+-                    std::to_string(old.organization_id) + ':' +
+-                    std::to_string(old.application_id);
++                const auto key = aribtlv::storage::to_string(old.context_id) + ':' +
++                    aribtlv::storage::to_string(old.source_packet_id) + ':' +
++                    aribtlv::storage::to_string(old.application_type) + ':' +
++                    aribtlv::storage::to_string(old.organization_id) + ':' +
++                    aribtlv::storage::to_string(old.application_id);
+                 applications_.erase(key);
+                 sink_.onApplicationRemoved(old);
+             }
+@@ -523,9 +524,9 @@
+ 
+     void application_service(ApplicationServiceInfo info) {
+         if (selected_service_.has_value() && *selected_service_ != info.context_id) return;
+-        const auto key = std::to_string(info.context_id) + ':' +
+-            std::to_string(info.ait_packet_id.value_or(0xffffU)) + ':' +
+-            std::to_string(info.data_transmission_packet_id.value_or(0xffffU));
++        const auto key = aribtlv::storage::to_string(info.context_id) + ':' +
++            aribtlv::storage::to_string(info.ait_packet_id.value_or(0xffffU)) + ':' +
++            aribtlv::storage::to_string(info.data_transmission_packet_id.value_or(0xffffU));
+         const auto found = application_services_.find(key);
+         if (found != application_services_.end() &&
+             found->second.application_format == info.application_format &&
+@@ -540,7 +541,7 @@
+ 
+     void data_asset(DataAssetInfo info) {
+         if (selected_service_.has_value() && *selected_service_ != info.context_id) return;
+-        std::string key = std::to_string(info.context_id) + ':' + std::to_string(info.packet_id) + ':';
++        aribtlv::storage::String key = aribtlv::storage::to_string(info.context_id) + ':' + aribtlv::storage::to_string(info.packet_id) + ':';
+         key.append(reinterpret_cast<const char*>(info.asset_id.data()), info.asset_id.size());
+         const auto found = data_assets_.find(key);
+         if (found != data_assets_.end() && found->second.asset_type == info.asset_type &&
+@@ -554,8 +555,8 @@
+ 
+     void layout(LayoutConfiguration info) {
+         if (selected_service_.has_value() && *selected_service_ != info.context_id) return;
+-        const auto key = std::to_string(info.context_id) + ':' +
+-            std::to_string(info.source_packet_id);
++        const auto key = aribtlv::storage::to_string(info.context_id) + ':' +
++            aribtlv::storage::to_string(info.source_packet_id);
+         const auto found = layouts_.find(key);
+         if (found != layouts_.end() && found->second.version == info.version &&
+             found->second.devices == info.devices &&
+@@ -579,9 +580,9 @@
+ 
+     void event_info(EventInfo info) {
+         if (selected_service_.has_value() && *selected_service_ != info.context_id) return;
+-        const auto key = std::to_string(info.context_id) + ':' +
+-            std::to_string(info.table_id) + ':' + std::to_string(info.service_id) + ':' +
+-            std::to_string(info.section_number) + ':' + std::to_string(info.event_id);
++        const auto key = aribtlv::storage::to_string(info.context_id) + ':' +
++            aribtlv::storage::to_string(info.table_id) + ':' + aribtlv::storage::to_string(info.service_id) + ':' +
++            aribtlv::storage::to_string(info.section_number) + ':' + aribtlv::storage::to_string(info.event_id);
+         const auto found = events_.find(key);
+         if (found != events_.end() && found->second.version == info.version &&
+             found->second.start_time_unix_milliseconds == info.start_time_unix_milliseconds &&
+@@ -602,11 +603,11 @@
+     void mh_sdt(MhSdtSnapshot snapshot) {
+         if (selected_service_.has_value() && *selected_service_ != snapshot.context_id) return;
+         if (!snapshot.current_next) return;
+-        const auto key = std::to_string(snapshot.context_id) + ':' +
+-            std::to_string(snapshot.source_packet_id) + ':' +
+-            std::to_string(snapshot.table_id) + ':' +
+-            std::to_string(snapshot.tlv_stream_id) + ':' +
+-            std::to_string(snapshot.original_network_id);
++        const auto key = aribtlv::storage::to_string(snapshot.context_id) + ':' +
++            aribtlv::storage::to_string(snapshot.source_packet_id) + ':' +
++            aribtlv::storage::to_string(snapshot.table_id) + ':' +
++            aribtlv::storage::to_string(snapshot.tlv_stream_id) + ':' +
++            aribtlv::storage::to_string(snapshot.original_network_id);
+         const auto found = mh_sdt_snapshots_.find(key);
+         if (found != mh_sdt_snapshots_.end() &&
+             found->second.version == snapshot.version &&
+@@ -617,8 +618,8 @@
+ 
+     void mh_tot(MhTotInfo info) {
+         if (selected_service_.has_value() && *selected_service_ != info.context_id) return;
+-        const auto key = std::to_string(info.context_id) + ':' +
+-            std::to_string(info.source_packet_id);
++        const auto key = aribtlv::storage::to_string(info.context_id) + ':' +
++            aribtlv::storage::to_string(info.source_packet_id);
+         const auto found = mh_tot_.find(key);
+         if (found != mh_tot_.end() &&
+             found->second.time_unix_milliseconds == info.time_unix_milliseconds) return;
+@@ -630,11 +631,11 @@
+         if (selected_service_.has_value() && *selected_service_ != event.context_id) return;
+         if (!accepts_emt(event.context_id, event.source_packet_id)) return;
+         if (!event.current_next) return;
+-        const auto key = std::to_string(event.context_id) + ':' +
+-            std::to_string(event.event_message_tag) + ':' +
+-            std::to_string(event.data_event_id) + ':' +
+-            std::to_string(event.message_group_id) + ':' +
+-            std::to_string(event.raw_message_id);
++        const auto key = aribtlv::storage::to_string(event.context_id) + ':' +
++            aribtlv::storage::to_string(event.event_message_tag) + ':' +
++            aribtlv::storage::to_string(event.data_event_id) + ':' +
++            aribtlv::storage::to_string(event.message_group_id) + ':' +
++            aribtlv::storage::to_string(event.raw_message_id);
+         const auto found = stream_events_.find(key);
+         if (found != stream_events_.end() &&
+             found->second.message_version == event.message_version) {
+@@ -651,11 +652,11 @@
+         }
+         if (!accepts_emt(notification.context_id, notification.source_packet_id)) return;
+         if (!notification.current_next) return;
+-        const auto key = std::to_string(notification.context_id) + ':' +
+-            std::to_string(notification.source_packet_id) + ':' +
+-            std::to_string(notification.event_message_tag) + ':' +
+-            std::to_string(notification.data_event_id) + ':' +
+-            std::to_string(notification.message_group_id);
++        const auto key = aribtlv::storage::to_string(notification.context_id) + ':' +
++            aribtlv::storage::to_string(notification.source_packet_id) + ':' +
++            aribtlv::storage::to_string(notification.event_message_tag) + ':' +
++            aribtlv::storage::to_string(notification.data_event_id) + ':' +
++            aribtlv::storage::to_string(notification.message_group_id);
+         const auto found = viewer_participation_notifications_.find(key);
+         if (found != viewer_participation_notifications_.end() &&
+             found->second.version == notification.version) {
+@@ -667,10 +668,10 @@
+ 
+     void application(ApplicationInfo info) {
+         if (selected_service_.has_value() && *selected_service_ != info.context_id) return;
+-        const auto key = std::to_string(info.context_id) + ':' +
+-            std::to_string(info.source_packet_id) + ':' +
+-            std::to_string(info.application_type) + ':' +
+-            std::to_string(info.organization_id) + ':' + std::to_string(info.application_id);
++        const auto key = aribtlv::storage::to_string(info.context_id) + ':' +
++            aribtlv::storage::to_string(info.source_packet_id) + ':' +
++            aribtlv::storage::to_string(info.application_type) + ':' +
++            aribtlv::storage::to_string(info.organization_id) + ':' + aribtlv::storage::to_string(info.application_id);
+         const auto found = applications_.find(key);
+         if (found != applications_.end() && same_application(found->second, info)) {
+             return;
+@@ -683,9 +684,9 @@
+     void data_transmission(DataTransmissionTable table) {
+         if (selected_service_.has_value() && *selected_service_ != table.context_id) return;
+         if (!accepts_data_transmission(table.context_id, table.source_packet_id)) return;
+-        const auto key = std::to_string(table.context_id) + ':' +
+-            std::to_string(table.table_id) + ':' + std::to_string(table.session_id) + ':' +
+-            std::to_string(table.section_number);
++        const auto key = aribtlv::storage::to_string(table.context_id) + ':' +
++            aribtlv::storage::to_string(table.table_id) + ':' + aribtlv::storage::to_string(table.session_id) + ':' +
++            aribtlv::storage::to_string(table.section_number);
+         const auto found = data_transmission_tables_.find(key);
+         if (found != data_transmission_tables_.end() && found->second.version == table.version &&
+             found->second.data == table.data) {
+@@ -697,8 +698,8 @@
+ 
+     void data_directory(DataDirectoryTable table) {
+         if (selected_service_.has_value() && *selected_service_ != table.context_id) return;
+-        const auto key = std::to_string(table.context_id) + ':' +
+-            std::to_string(table.session_id) + ':' + std::to_string(table.section_number);
++        const auto key = aribtlv::storage::to_string(table.context_id) + ':' +
++            aribtlv::storage::to_string(table.session_id) + ':' + aribtlv::storage::to_string(table.section_number);
+         const auto found = data_directory_versions_.find(key);
+         if (found != data_directory_versions_.end() && found->second == table.version) return;
+         data_directory_versions_[key] = table.version;
+@@ -708,8 +709,8 @@
+ 
+     void data_asset_management(DataAssetManagementTable table) {
+         if (selected_service_.has_value() && *selected_service_ != table.context_id) return;
+-        const auto key = std::to_string(table.context_id) + ':' +
+-            std::to_string(table.session_id) + ':' + std::to_string(table.section_number);
++        const auto key = aribtlv::storage::to_string(table.context_id) + ':' +
++            aribtlv::storage::to_string(table.session_id) + ':' + aribtlv::storage::to_string(table.section_number);
+         const auto found = data_asset_management_versions_.find(key);
+         if (found != data_asset_management_versions_.end() && found->second == table.version) return;
+         data_asset_management_versions_[key] = table.version;
+@@ -877,8 +878,8 @@
+     }
+ 
+     void error(const ErrorCode code, const std::uint64_t offset, const bool recoverable,
+-               std::string message) {
+-        const auto key = std::to_string(static_cast<int>(code)) + ':' + message;
++               aribtlv::storage::String message) {
++        const auto key = aribtlv::storage::to_string(static_cast<int>(code)) + ':' + message;
+         auto& count = error_counts_[key];
+         ++count;
+         const bool power_of_two = (count & (count - 1U)) == 0;
+@@ -900,28 +901,28 @@
+     std::array<bool, 3> selection_wait_for_rap_{};
+     bool subtitle_passthrough_enabled_ = false;
+     std::uint64_t input_end_offset_ = 0;
+-    std::unordered_map<std::uint32_t, std::vector<std::uint8_t>> services_;
+-    std::unordered_map<std::string, std::uint64_t> track_ids_;
+-    std::unordered_map<std::uint64_t, TrackInfo> current_tracks_;
+-    std::unordered_map<std::string, ApplicationServiceInfo> application_services_;
+-    std::unordered_map<std::string, LayoutConfiguration> layouts_;
+-    std::unordered_map<std::string, DataAssetInfo> data_assets_;
+-    std::unordered_map<std::string, EventInfo> events_;
+-    std::unordered_map<std::string, MhSdtSnapshot> mh_sdt_snapshots_;
+-    std::unordered_map<std::string, MhTotInfo> mh_tot_;
+-    std::unordered_map<std::string, StreamEvent> stream_events_;
+-    std::unordered_map<std::string, ViewerParticipationNotification>
++    aribtlv::storage::UnorderedMap<std::uint32_t, aribtlv::storage::Vector<std::uint8_t>> services_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, std::uint64_t> track_ids_;
++    aribtlv::storage::UnorderedMap<std::uint64_t, TrackInfo> current_tracks_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, ApplicationServiceInfo> application_services_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, LayoutConfiguration> layouts_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, DataAssetInfo> data_assets_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, EventInfo> events_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, MhSdtSnapshot> mh_sdt_snapshots_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, MhTotInfo> mh_tot_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, StreamEvent> stream_events_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, ViewerParticipationNotification>
+         viewer_participation_notifications_;
+-    std::unordered_map<std::string, ApplicationInfo> applications_;
+-    std::unordered_map<std::string, DataTransmissionTable> data_transmission_tables_;
+-    std::unordered_map<std::string, std::uint8_t> data_directory_versions_;
+-    std::unordered_map<std::string, std::uint8_t> data_asset_management_versions_;
+-    std::unordered_map<std::uint32_t, MptSnapshot> mpt_snapshots_;
+-    std::unordered_map<std::string, MhAitSnapshot> mh_ait_snapshots_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, ApplicationInfo> applications_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, DataTransmissionTable> data_transmission_tables_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, std::uint8_t> data_directory_versions_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, std::uint8_t> data_asset_management_versions_;
++    aribtlv::storage::UnorderedMap<std::uint32_t, MptSnapshot> mpt_snapshots_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, MhAitSnapshot> mh_ait_snapshots_;
+     std::uint64_t next_track_id_ = 1;
+-    std::unordered_map<std::string, std::uint64_t> error_counts_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, std::uint64_t> error_counts_;
+     std::uint64_t reposition_epoch_ = 0;
+-    std::unordered_map<std::uint64_t, std::uint64_t> emitted_reposition_epochs_;
++    aribtlv::storage::UnorderedMap<std::uint64_t, std::uint64_t> emitted_reposition_epochs_;
+     struct TimelineOrigin {
+         std::uint64_t ntp = 0;
+         std::int64_t pts_offset = 0;
+@@ -935,41 +936,56 @@
+ Demuxer::Demuxer(Sink& sink) : Demuxer(sink, Limits{}) {}
+ 
+ Demuxer::Demuxer(Sink& sink, Limits limits)
+-    : impl_(std::make_unique<Impl>(sink, std::move(limits))) {}
+-
+-Demuxer::~Demuxer() = default;
++    : Demuxer(sink, std::move(limits), storage::current_resource()) {}
++
++Demuxer::Demuxer(Sink& sink, Limits limits, storage::Resource resource)
++    : resource_(std::move(resource)) {
++    if (!resource_) throw std::bad_alloc{};
++    storage::Scope scope(resource_);
++    impl_ = aribtlv::storage::make_unique<Impl>(sink, std::move(limits));
++}
++
++Demuxer::~Demuxer() { storage::Scope scope(resource_); impl_.reset(); }
+ Demuxer::Demuxer(Demuxer&&) noexcept = default;
+ Demuxer& Demuxer::operator=(Demuxer&&) noexcept = default;
+ 
+ void Demuxer::push(const std::uint8_t* data, const std::size_t size) {
++    storage::Scope scope(resource_);
+     impl_->push(data, size);
+ }
+ 
+ void Demuxer::flush() {
++    storage::Scope scope(resource_);
+     impl_->flush();
+ }
+ 
+ void Demuxer::reset() {
++    storage::Scope scope(resource_);
+     impl_->reset();
+ }
+ 
+ void Demuxer::reposition(const RepositionOptions options) {
++    storage::Scope scope(resource_);
+     impl_->reposition(options);
+ }
+ 
+ void Demuxer::selectService(std::optional<std::uint32_t> context_id) {
++    storage::Scope scope(resource_);
+     impl_->select_service(context_id);
+ }
+ 
+ void Demuxer::selectTrack(const TrackKind kind, std::optional<std::uint64_t> track_id) {
++    storage::Scope scope(resource_);
+     impl_->select_track(kind, track_id);
+ }
+ 
+ void Demuxer::setSubtitlePassthroughEnabled(const bool enabled) {
++    storage::Scope scope(resource_);
+     impl_->set_subtitle_passthrough_enabled(enabled);
+ }
+ 
+ std::optional<BroadcastClock> Demuxer::broadcastClock() const {
++    storage::Scope scope(resource_);
+     return impl_->broadcast_clock();
+ }
+ 
+diff --git a/src/duration_probe.cpp b/src/duration_probe.cpp
+--- a/src/duration_probe.cpp
++++ b/src/duration_probe.cpp
+@@ -1,3 +1,4 @@
++#include <aribtlv/allocation.hpp>
+ #include <aribtlv/duration_probe.hpp>
+ 
+ #include <aribtlv/demuxer.hpp>
+@@ -349,7 +350,7 @@
+     std::int64_t tail_frame_duration_us_ = 0;
+ };
+ 
+-DurationProbe::DurationProbe() : impl_(std::make_unique<Impl>()) {}
++DurationProbe::DurationProbe() : impl_(aribtlv::storage::make_unique<Impl>()) {}
+ DurationProbe::~DurationProbe() = default;
+ DurationProbe::DurationProbe(DurationProbe&&) noexcept = default;
+ DurationProbe& DurationProbe::operator=(DurationProbe&&) noexcept = default;
+diff --git a/src/mmtp_media_parser.cpp b/src/mmtp_media_parser.cpp
+--- a/src/mmtp_media_parser.cpp
++++ b/src/mmtp_media_parser.cpp
+@@ -1,3 +1,4 @@
++#include <aribtlv/allocation.hpp>
+ #include "mmtp_parser.hpp"
+ 
+ #include <algorithm>
+@@ -289,7 +290,7 @@
+                       "AAC AudioMuxElement exceeds the 13-bit LOAS length");
+             return;
+         }
+-        std::vector<std::uint8_t> loas;
++        aribtlv::storage::Vector<std::uint8_t> loas;
+         loas.reserve(size + 3);
+         loas.push_back(0x56);
+         loas.push_back(static_cast<std::uint8_t>(0xe0U | (size >> 8U)));
+@@ -382,7 +383,7 @@
+     if (!slot.has_value()) {
+         slot = SubtitleAssembly::Subsample{
+             data_type,
+-            std::vector<std::uint8_t>(data + cursor, data + cursor + data_size)};
++            aribtlv::storage::Vector<std::uint8_t>(data + cursor, data + cursor + data_size)};
+     }
+     if (!std::all_of(subtitle.subsamples.begin(), subtitle.subsamples.end(),
+                      [](const auto& value) { return value.has_value(); })) {
+@@ -405,8 +406,8 @@
+                   "TTML subtitle group has no document in subsample zero");
+         return;
+     }
+-    std::vector<std::uint8_t> ttml = std::move(subtitle.subsamples[0]->data);
+-    std::vector<SubtitleResource> resources;
++    aribtlv::storage::Vector<std::uint8_t> ttml = std::move(subtitle.subsamples[0]->data);
++    aribtlv::storage::Vector<SubtitleResource> resources;
+     resources.reserve(subtitle.subsamples.size() - 1);
+     for (std::size_t index = 1; index < subtitle.subsamples.size(); ++index) {
+         auto& value = *subtitle.subsamples[index];
+@@ -436,12 +437,12 @@
+ // decode-order and presentation-order prefixes coincide. ExtendedTimestampMapping::
+ // uniform_pts_offsets guards the pts_offset_type == 2 case where that no longer holds.
+ void MmtpParser::emit_access_unit(TrackState& track, const std::uint32_t mpu_sequence,
+-                                  std::vector<std::uint8_t> data,
++                                  aribtlv::storage::Vector<std::uint8_t> data,
+                                   const bool random_access,
+                                   const std::uint64_t input_offset,
+                                   const std::uint64_t restart_offset,
+                                   const std::uint32_t sample_number,
+-                                  std::vector<SubtitleResource> subtitle_resources) {
++                                  aribtlv::storage::Vector<SubtitleResource> subtitle_resources) {
+     std::size_t au_index = 0;
+     if (sample_number != 0) {
+         au_index = static_cast<std::size_t>(sample_number - 1);
+diff --git a/src/mmtp_parser.cpp b/src/mmtp_parser.cpp
+--- a/src/mmtp_parser.cpp
++++ b/src/mmtp_parser.cpp
+@@ -1,3 +1,4 @@
++#include <aribtlv/allocation.hpp>
+ #include "mmtp_parser.hpp"
+ 
+ #include <algorithm>
+@@ -239,7 +240,7 @@
+                   payload, payload_size, input_offset, extensions);
+     } else {
+         on_error_(ErrorCode::UnsupportedFeature, input_offset, true,
+-                  "unsupported MMTP payload type in context " + std::to_string(context_id_));
++                  "unsupported MMTP payload type in context " + aribtlv::storage::to_string(context_id_));
+     }
+ }
+ 
+diff --git a/src/mmtp_parser.hpp b/src/mmtp_parser.hpp
+--- a/src/mmtp_parser.hpp
++++ b/src/mmtp_parser.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <aribtlv/allocation.hpp>
+ 
+ #include <cstddef>
+ #include <cstdint>
+@@ -21,8 +22,8 @@
+ struct ExtendedTimestampMapping {
+     std::uint8_t leap_indicator = 0;
+     std::uint16_t decoding_time_offset = 0;
+-    std::vector<std::uint16_t> dts_pts_offsets;
+-    std::vector<std::uint16_t> pts_offsets;
++    aribtlv::storage::Vector<std::uint16_t> dts_pts_offsets;
++    aribtlv::storage::Vector<std::uint16_t> pts_offsets;
+     // false only when pts_offset_type == 2 supplied distinct per-AU pts_offset values.
+     // emit_access_unit() derives dts_offset from a single pts_offsets[0] constant and
+     // rejects access units when this is false.
+@@ -31,16 +32,16 @@
+ };
+ 
+ struct AssetMetadata {
+-    std::string language;
++    aribtlv::storage::String language;
+     std::uint16_t component_tag = 0;
+     std::uint32_t timescale = 1;
+     std::optional<AudioInfo> audio;
+     std::optional<SubtitleInfo> subtitle;
+-    std::vector<MpuPresentationRegion> presentation_regions;
++    aribtlv::storage::Vector<MpuPresentationRegion> presentation_regions;
+     bool aac_latm = false;
+     bool ttml = false;
+-    std::map<std::uint32_t, TimestampMapping> timestamps;
+-    std::map<std::uint32_t, ExtendedTimestampMapping> extended_timestamps;
++    aribtlv::storage::Map<std::uint32_t, TimestampMapping> timestamps;
++    aribtlv::storage::Map<std::uint32_t, ExtendedTimestampMapping> extended_timestamps;
+ };
+ 
+ struct TimedAccessUnit {
+@@ -50,28 +51,28 @@
+ 
+ class MmtpParser {
+ public:
+-    using PackageCallback = std::function<void(std::uint32_t, std::vector<std::uint8_t>)>;
+-    using TrackCallback = std::function<std::uint64_t(TrackInfo)>;
+-    using AccessUnitCallback = std::function<void(TimedAccessUnit)>;
+-    using ApplicationServiceCallback = std::function<void(ApplicationServiceInfo)>;
+-    using LayoutCallback = std::function<void(LayoutConfiguration)>;
+-    using DataAssetCallback = std::function<void(DataAssetInfo)>;
+-    using DataUnitCallback = std::function<void(DataUnit)>;
+-    using SignallingCallback = std::function<void(SignallingMessage)>;
+-    using EventCallback = std::function<void(EventInfo)>;
+-    using MhSdtCallback = std::function<void(MhSdtSnapshot)>;
+-    using MhTotCallback = std::function<void(MhTotInfo)>;
+-    using StreamEventCallback = std::function<void(StreamEvent)>;
++    using PackageCallback = aribtlv::storage::Function<void(std::uint32_t, aribtlv::storage::Vector<std::uint8_t>)>;
++    using TrackCallback = aribtlv::storage::Function<std::uint64_t(TrackInfo)>;
++    using AccessUnitCallback = aribtlv::storage::Function<void(TimedAccessUnit)>;
++    using ApplicationServiceCallback = aribtlv::storage::Function<void(ApplicationServiceInfo)>;
++    using LayoutCallback = aribtlv::storage::Function<void(LayoutConfiguration)>;
++    using DataAssetCallback = aribtlv::storage::Function<void(DataAssetInfo)>;
++    using DataUnitCallback = aribtlv::storage::Function<void(DataUnit)>;
++    using SignallingCallback = aribtlv::storage::Function<void(SignallingMessage)>;
++    using EventCallback = aribtlv::storage::Function<void(EventInfo)>;
++    using MhSdtCallback = aribtlv::storage::Function<void(MhSdtSnapshot)>;
++    using MhTotCallback = aribtlv::storage::Function<void(MhTotInfo)>;
++    using StreamEventCallback = aribtlv::storage::Function<void(StreamEvent)>;
+     using ViewerParticipationCallback =
+-        std::function<void(ViewerParticipationNotification)>;
+-    using ApplicationCallback = std::function<void(ApplicationInfo)>;
+-    using MptSnapshotCallback = std::function<void(MptSnapshot)>;
+-    using MhAitSnapshotCallback = std::function<void(MhAitSnapshot)>;
+-    using DataTransmissionCallback = std::function<void(DataTransmissionTable)>;
+-    using DataDirectoryCallback = std::function<void(DataDirectoryTable)>;
+-    using DataAssetManagementCallback = std::function<void(DataAssetManagementTable)>;
+-    using StateAcquireCallback = std::function<bool()>;
+-    using StateReleaseCallback = std::function<void()>;
++        aribtlv::storage::Function<void(ViewerParticipationNotification)>;
++    using ApplicationCallback = aribtlv::storage::Function<void(ApplicationInfo)>;
++    using MptSnapshotCallback = aribtlv::storage::Function<void(MptSnapshot)>;
++    using MhAitSnapshotCallback = aribtlv::storage::Function<void(MhAitSnapshot)>;
++    using DataTransmissionCallback = aribtlv::storage::Function<void(DataTransmissionTable)>;
++    using DataDirectoryCallback = aribtlv::storage::Function<void(DataDirectoryTable)>;
++    using DataAssetManagementCallback = aribtlv::storage::Function<void(DataAssetManagementTable)>;
++    using StateAcquireCallback = aribtlv::storage::Function<bool()>;
++    using StateReleaseCallback = aribtlv::storage::Function<void()>;
+ 
+     MmtpParser(std::uint32_t context_id, const Limits&, PackageCallback,
+                TrackCallback, AccessUnitCallback, ApplicationServiceCallback,
+@@ -102,7 +103,7 @@
+         FragmentState state = FragmentState::Initial;
+         std::uint32_t last_sequence = 0;
+         std::uint64_t input_offset = 0;
+-        std::vector<std::uint8_t> data;
++        aribtlv::storage::Vector<std::uint8_t> data;
+     };
+ 
+     struct MediaAssembler {
+@@ -116,7 +117,7 @@
+         std::optional<std::uint32_t> download_id;
+         std::optional<std::uint32_t> item_fragment_number;
+         std::optional<std::uint32_t> last_item_fragment_number;
+-        std::vector<std::uint8_t> data;
++        aribtlv::storage::Vector<std::uint8_t> data;
+     };
+ 
+     struct DataAssetState {
+@@ -133,13 +134,13 @@
+         std::uint64_t restart_offset = 0;
+         bool random_access = false;
+         bool has_vcl = false;
+-        std::vector<std::uint8_t> data;
++        aribtlv::storage::Vector<std::uint8_t> data;
+     };
+ 
+     struct SubtitleAssembly {
+         struct Subsample {
+             std::uint8_t data_type = 0;
+-            std::vector<std::uint8_t> data;
++            aribtlv::storage::Vector<std::uint8_t> data;
+         };
+ 
+         bool active = false;
+@@ -149,15 +150,15 @@
+         std::uint64_t input_offset = 0;
+         std::uint64_t restart_offset = 0;
+         bool random_access = false;
+-        std::vector<std::optional<Subsample>> subsamples;
++        aribtlv::storage::Vector<std::optional<Subsample>> subsamples;
+     };
+ 
+     struct TrackState {
+         TrackInfo info;
+         std::uint64_t stable_track_id = 0;
+-        std::map<std::uint32_t, TimestampMapping> timestamps;
+-        std::map<std::uint32_t, ExtendedTimestampMapping> extended_timestamps;
+-        std::map<std::uint32_t, std::uint32_t> delivery_timestamps;
++        aribtlv::storage::Map<std::uint32_t, TimestampMapping> timestamps;
++        aribtlv::storage::Map<std::uint32_t, ExtendedTimestampMapping> extended_timestamps;
++        aribtlv::storage::Map<std::uint32_t, std::uint32_t> delivery_timestamps;
+         std::uint64_t restart_offset = 0;
+         std::optional<std::uint32_t> current_mpu_sequence;
+         std::size_t au_index = 0;
+@@ -180,19 +181,19 @@
+         std::uint8_t section_number = 0;
+         std::uint8_t last_section_number = 0;
+         std::uint64_t input_offset = 0;
+-        std::vector<ApplicationInfo> applications;
+-        std::vector<std::uint8_t> raw;
++        aribtlv::storage::Vector<ApplicationInfo> applications;
++        aribtlv::storage::Vector<std::uint8_t> raw;
+     };
+ 
+     struct MhAitAssembly {
+         std::uint8_t version = 0;
+         std::uint8_t last_section_number = 0;
+-        std::map<std::uint8_t, MhAitSection> sections;
++        aribtlv::storage::Map<std::uint8_t, MhAitSection> sections;
+     };
+ 
+     struct MhSdtSection {
+         std::uint64_t input_offset = 0;
+-        std::vector<ServiceDescriptionInfo> services;
++        aribtlv::storage::Vector<ServiceDescriptionInfo> services;
+     };
+ 
+     struct MhSdtAssembly {
+@@ -200,7 +201,7 @@
+         std::uint8_t last_section_number = 0;
+         std::uint16_t tlv_stream_id = 0;
+         std::uint16_t original_network_id = 0;
+-        std::map<std::uint8_t, MhSdtSection> sections;
++        aribtlv::storage::Map<std::uint8_t, MhSdtSection> sections;
+     };
+ 
+     void parse_signalling(std::uint16_t packet_id, std::uint32_t sequence,
+@@ -231,10 +232,10 @@
+     bool append_media(TrackState&, const std::uint8_t*, std::size_t,
+                       std::uint64_t input_offset);
+     void emit_access_unit(TrackState&, std::uint32_t mpu_sequence,
+-                          std::vector<std::uint8_t>, bool random_access,
++                          aribtlv::storage::Vector<std::uint8_t>, bool random_access,
+                           std::uint64_t input_offset, std::uint64_t restart_offset,
+                           std::uint32_t sample_number = 0,
+-                          std::vector<SubtitleResource> subtitle_resources = {});
++                          aribtlv::storage::Vector<SubtitleResource> subtitle_resources = {});
+     void finalize_hevc(TrackState&);
+     void install_track(TrackInfo, AssetMetadata, std::uint64_t input_offset);
+     void release_all_states();
+@@ -301,16 +302,16 @@
+     StateAcquireCallback acquire_state_;
+     StateReleaseCallback release_state_;
+     ErrorCallback on_error_;
+-    std::unordered_map<std::uint16_t, SignallingAssembler> signalling_;
+-    std::unordered_map<std::uint16_t, TrackState> tracks_;
+-    std::unordered_map<std::uint16_t, DataAssetState> data_assets_;
+-    std::unordered_map<std::uint16_t, std::uint8_t> event_message_tags_;
+-    std::vector<std::uint16_t> ait_packet_ids_;
+-    std::vector<std::uint16_t> data_transmission_packet_ids_;
+-    std::vector<std::uint8_t> committed_mpt_raw_;
+-    std::unordered_map<std::string, MhAitAssembly> mh_ait_staging_;
+-    std::unordered_map<std::string, MhSdtAssembly> mh_sdt_staging_;
+-    std::unordered_map<std::string, std::vector<std::uint8_t>> committed_mh_ait_raw_;
++    aribtlv::storage::UnorderedMap<std::uint16_t, SignallingAssembler> signalling_;
++    aribtlv::storage::UnorderedMap<std::uint16_t, TrackState> tracks_;
++    aribtlv::storage::UnorderedMap<std::uint16_t, DataAssetState> data_assets_;
++    aribtlv::storage::UnorderedMap<std::uint16_t, std::uint8_t> event_message_tags_;
++    aribtlv::storage::Vector<std::uint16_t> ait_packet_ids_;
++    aribtlv::storage::Vector<std::uint16_t> data_transmission_packet_ids_;
++    aribtlv::storage::Vector<std::uint8_t> committed_mpt_raw_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, MhAitAssembly> mh_ait_staging_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, MhSdtAssembly> mh_sdt_staging_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, aribtlv::storage::Vector<std::uint8_t>> committed_mh_ait_raw_;
+     std::optional<std::uint64_t> latest_full_ntp_;
+ };
+ 
+diff --git a/src/mmtp_signalling_parser.cpp b/src/mmtp_signalling_parser.cpp
+--- a/src/mmtp_signalling_parser.cpp
++++ b/src/mmtp_signalling_parser.cpp
+@@ -1,3 +1,4 @@
++#include <aribtlv/allocation.hpp>
+ #include "mmtp_parser.hpp"
+ 
+ #include <algorithm>
+@@ -319,7 +320,7 @@
+ }
+ 
+ bool parse_program_descriptors(ByteReader& reader, const std::uint32_t context_id,
+-                               std::vector<ApplicationServiceInfo>& services) {
++                               aribtlv::storage::Vector<ApplicationServiceInfo>& services) {
+     while (reader.remaining() != 0) {
+         std::uint16_t tag = 0;
+         std::uint32_t length = 0;
+@@ -394,24 +395,24 @@
+             ByteReader selector(payload + 3, length - 3);
+             while (selector.remaining() != 0) {
+                 std::uint8_t base_length = 0;
+-                std::vector<std::uint8_t> base;
++                aribtlv::storage::Vector<std::uint8_t> base;
+                 std::uint8_t extension_count = 0;
+                 if (!selector.read_u8(base_length) ||
+                     !selector.read_bytes(base_length, base) ||
+                     !selector.read_u8(extension_count)) {
+                     return false;
+                 }
+-                const std::string base_url(reinterpret_cast<const char*>(base.data()), base.size());
++                const aribtlv::storage::String base_url(reinterpret_cast<const char*>(base.data()), base.size());
+                 if (extension_count == 0) transport.urls.push_back(base_url);
+                 for (std::uint16_t index = 0; index < extension_count; ++index) {
+                     std::uint8_t extension_length = 0;
+-                    std::vector<std::uint8_t> extension;
++                    aribtlv::storage::Vector<std::uint8_t> extension;
+                     if (!selector.read_u8(extension_length) ||
+                         !selector.read_bytes(extension_length, extension)) {
+                         return false;
+                     }
+                     transport.urls.push_back(
+-                        base_url + std::string(reinterpret_cast<const char*>(extension.data()),
++                        base_url + aribtlv::storage::String(reinterpret_cast<const char*>(extension.data()),
+                                                extension.size()));
+                 }
+             }
+@@ -586,7 +587,7 @@
+     result.input_offset = table.input_offset;
+ 
+     std::uint8_t base_path_length = 0;
+-    std::vector<std::uint8_t> base_path;
++    aribtlv::storage::Vector<std::uint8_t> base_path;
+     std::uint8_t directory_count = 0;
+     if (!body.read_u8(base_path_length) || !body.read_bytes(base_path_length, base_path) ||
+         !body.read_u8(directory_count)) {
+@@ -598,7 +599,7 @@
+          ++directory_index) {
+         DataDirectoryNode directory;
+         std::uint8_t path_length = 0;
+-        std::vector<std::uint8_t> path;
++        aribtlv::storage::Vector<std::uint8_t> path;
+         std::uint16_t file_count = 0;
+         if (!body.read_u16(directory.node_tag) || !body.read_u8(directory.version) ||
+             !body.read_u8(path_length) || !body.read_bytes(path_length, path) ||
+@@ -610,7 +611,7 @@
+         for (std::uint32_t file_index = 0; file_index < file_count; ++file_index) {
+             DataDirectoryFile file;
+             std::uint8_t name_length = 0;
+-            std::vector<std::uint8_t> name;
++            aribtlv::storage::Vector<std::uint8_t> name;
+             if (!body.read_u16(file.node_tag) || !body.read_u8(name_length) ||
+                 !body.read_bytes(name_length, name)) {
+                 return false;
+@@ -774,8 +775,8 @@
+     if (section_number > last_section_number) return false;
+     const auto current_next = (version_flags & 0x01U) != 0;
+     const auto version = static_cast<std::uint8_t>((version_flags >> 1U) & 0x1fU);
+-    const auto identity = std::to_string(packet_id) + ':' +
+-        std::to_string(application_type) + ':' + std::to_string(current_next ? 1 : 0);
++    const auto identity = aribtlv::storage::to_string(packet_id) + ':' +
++        aribtlv::storage::to_string(application_type) + ':' + aribtlv::storage::to_string(current_next ? 1 : 0);
+     auto& assembly = mh_ait_staging_[identity];
+     if (!assembly.sections.empty() &&
+         (assembly.version != version ||
+@@ -811,7 +812,7 @@
+     }
+     if (!complete) return true;
+ 
+-    std::vector<std::uint8_t> committed_raw;
++    aribtlv::storage::Vector<std::uint8_t> committed_raw;
+     MhAitSnapshot snapshot;
+     snapshot.context_id = context_id_;
+     snapshot.source_packet_id = packet_id;
+@@ -870,11 +871,11 @@
+         struct ExtendedFragment {
+             std::uint8_t number = 0;
+             std::uint8_t last = 0;
+-            std::string language;
+-            std::vector<ExtendedEventItem> items;
+-            std::string text;
++            aribtlv::storage::String language;
++            aribtlv::storage::Vector<ExtendedEventItem> items;
++            aribtlv::storage::String text;
+         };
+-        std::vector<ExtendedFragment> extended_fragments;
++        aribtlv::storage::Vector<ExtendedFragment> extended_fragments;
+         ByteReader descriptors(data + offset, descriptors_length);
+         while (descriptors.remaining() != 0) {
+             std::uint16_t tag = 0;
+@@ -1069,9 +1070,9 @@
+ 
+     const auto tlv_stream_id = read_be16(data + 3);
+     const auto original_network_id = read_be16(data + 8);
+-    const auto identity = std::to_string(packet_id) + ':' +
+-        std::to_string(data[0]) + ':' + std::to_string(tlv_stream_id) + ':' +
+-        std::to_string(original_network_id);
++    const auto identity = aribtlv::storage::to_string(packet_id) + ':' +
++        aribtlv::storage::to_string(data[0]) + ':' + aribtlv::storage::to_string(tlv_stream_id) + ':' +
++        aribtlv::storage::to_string(original_network_id);
+     auto& assembly = mh_sdt_staging_[identity];
+     if (!assembly.sections.empty() &&
+         (assembly.version != version ||
+@@ -1167,7 +1168,7 @@
+ 
+     std::uint8_t mode = 0;
+     std::uint8_t package_length = 0;
+-    std::vector<std::uint8_t> package_id;
++    aribtlv::storage::Vector<std::uint8_t> package_id;
+     std::uint16_t program_descriptors_length = 0;
+     std::uint8_t asset_count = 0;
+     if (!body.read_u8(mode) || !body.read_u8(package_length) ||
+@@ -1178,7 +1179,7 @@
+     const std::uint8_t* program_descriptors = nullptr;
+     if (!body.read_view(program_descriptors_length, program_descriptors)) return false;
+     ByteReader program_descriptor_reader(program_descriptors, program_descriptors_length);
+-    std::vector<ApplicationServiceInfo> application_services;
++    aribtlv::storage::Vector<ApplicationServiceInfo> application_services;
+     if (!parse_program_descriptors(program_descriptor_reader, context_id_,
+                                    application_services) ||
+         !body.read_u8(asset_count)) {
+@@ -1189,13 +1190,13 @@
+         TrackInfo info;
+         AssetMetadata metadata;
+     };
+-    std::vector<ParsedTrack> parsed_tracks;
+-    std::vector<DataAssetInfo> parsed_data_assets;
++    aribtlv::storage::Vector<ParsedTrack> parsed_tracks;
++    aribtlv::storage::Vector<DataAssetInfo> parsed_data_assets;
+ 
+     for (std::uint16_t asset_index = 0; asset_index < asset_count; ++asset_index) {
+         std::uint8_t identifier_type = 0;
+         std::uint8_t asset_id_length = 0;
+-        std::vector<std::uint8_t> asset_id;
++        aribtlv::storage::Vector<std::uint8_t> asset_id;
+         const std::uint8_t* asset_type_data = nullptr;
+         std::uint8_t clock_flags = 0;
+         std::uint8_t location_count = 0;
+@@ -1224,7 +1225,7 @@
+         if (!parse_descriptors(descriptor_reader, metadata, on_error_, input_offset)) return false;
+         if (!packet_id.has_value()) continue;
+ 
+-        const std::string asset_type(reinterpret_cast<const char*>(asset_type_data), 4);
++        const aribtlv::storage::String asset_type(reinterpret_cast<const char*>(asset_type_data), 4);
+         TrackInfo track;
+         track.context_id = context_id_;
+         track.packet_id = *packet_id;
+@@ -1267,10 +1268,10 @@
+ 
+     // Parsing above is deliberately side-effect free.  Only a complete MPT is
+     // allowed to replace packet routing and media state.
+-    std::vector<std::uint16_t> track_packet_ids;
++    aribtlv::storage::Vector<std::uint16_t> track_packet_ids;
+     track_packet_ids.reserve(parsed_tracks.size());
+     for (const auto& track : parsed_tracks) track_packet_ids.push_back(track.info.packet_id);
+-    std::vector<std::uint16_t> data_packet_ids;
++    aribtlv::storage::Vector<std::uint16_t> data_packet_ids;
+     data_packet_ids.reserve(parsed_data_assets.size());
+     for (const auto& asset : parsed_data_assets) data_packet_ids.push_back(asset.packet_id);
+ 
+@@ -1380,7 +1381,7 @@
+     if (!body.read_u8(package_count)) return false;
+     for (std::uint16_t index = 0; index < package_count; ++index) {
+         std::uint8_t package_length = 0;
+-        std::vector<std::uint8_t> package_id;
++        aribtlv::storage::Vector<std::uint8_t> package_id;
+         std::optional<std::uint16_t> ignored_packet_id;
+         if (!body.read_u8(package_length) || !body.read_bytes(package_length, package_id) ||
+             !skip_general_location(body, ignored_packet_id)) {
+diff --git a/src/mmtp_signalling_tables.cpp b/src/mmtp_signalling_tables.cpp
+--- a/src/mmtp_signalling_tables.cpp
++++ b/src/mmtp_signalling_tables.cpp
+@@ -1,3 +1,4 @@
++#include <aribtlv/allocation.hpp>
+ #include "mmtp_parser.hpp"
+ 
+ #include <utility>
+@@ -168,7 +169,7 @@
+         const std::uint8_t* payload = nullptr;
+         std::size_t length = 0;
+     };
+-    std::vector<DescriptorView> descriptor_views;
++    aribtlv::storage::Vector<DescriptorView> descriptor_views;
+     ByteReader descriptors(data + 8, section_end - 8);
+     while (descriptors.remaining() != 0) {
+         std::uint16_t descriptor_tag = 0;
+diff --git a/src/parser_common.hpp b/src/parser_common.hpp
+--- a/src/parser_common.hpp
++++ b/src/parser_common.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <aribtlv/allocation.hpp>
+ 
+ #include <cstddef>
+ #include <cstdint>
+@@ -9,7 +10,7 @@
+ 
+ namespace aribtlv::detail {
+ 
+-using ErrorCallback = std::function<void(ErrorCode, std::uint64_t, bool, std::string)>;
++using ErrorCallback = aribtlv::storage::Function<void(ErrorCode, std::uint64_t, bool, aribtlv::storage::String)>;
+ 
+ inline std::uint16_t read_be16(const std::uint8_t* data) noexcept {
+     return static_cast<std::uint16_t>(
+diff --git a/src/tlv_parser.hpp b/src/tlv_parser.hpp
+--- a/src/tlv_parser.hpp
++++ b/src/tlv_parser.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <aribtlv/allocation.hpp>
+ 
+ #include <cstddef>
+ #include <cstdint>
+@@ -18,7 +19,7 @@
+ 
+ class TlvParser {
+ public:
+-    using PacketCallback = std::function<void(const TlvPacketView&)>;
++    using PacketCallback = aribtlv::storage::Function<void(const TlvPacketView&)>;
+ 
+     TlvParser(const Limits&, PacketCallback, ErrorCallback);
+ 
+@@ -38,7 +39,7 @@
+     Limits limits_;
+     PacketCallback on_packet_;
+     ErrorCallback on_error_;
+-    std::vector<std::uint8_t> buffer_;
++    aribtlv::storage::Vector<std::uint8_t> buffer_;
+     std::size_t cursor_ = 0;
+     std::uint64_t buffer_offset_ = 0;
+     bool synchronized_ = false;
+diff --git a/tests/application_resources_tests.cpp b/tests/application_resources_tests.cpp
+--- a/tests/application_resources_tests.cpp
++++ b/tests/application_resources_tests.cpp
+@@ -1,3 +1,4 @@
++#include <aribtlv/allocation.hpp>
+ #include <aribtlv/application_resources.hpp>
+ 
+ #include <algorithm>
+@@ -13,10 +14,10 @@
+ namespace {
+ 
+ struct TestSink final : aribtlv::ApplicationResourceSink {
+-    std::vector<aribtlv::ApplicationState> states;
+-    std::vector<aribtlv::ApplicationResource> resources;
+-    std::vector<aribtlv::ApplicationResourceRemoval> removals;
+-    std::vector<aribtlv::Error> errors;
++    aribtlv::storage::Vector<aribtlv::ApplicationState> states;
++    aribtlv::storage::Vector<aribtlv::ApplicationResource> resources;
++    aribtlv::storage::Vector<aribtlv::ApplicationResourceRemoval> removals;
++    aribtlv::storage::Vector<aribtlv::Error> errors;
+     std::size_t resets = 0;
+ 
+     void onApplicationState(const aribtlv::ApplicationState& value) override {
+@@ -35,35 +36,35 @@
+     }
+ };
+ 
+-[[noreturn]] void fail(const std::string& message) {
++[[noreturn]] void fail(const aribtlv::storage::String& message) {
+     std::cerr << "FAIL: " << message << '\n';
+     std::exit(1);
+ }
+ 
+-void check(const bool condition, const std::string& message) {
++void check(const bool condition, const aribtlv::storage::String& message) {
+     if (!condition) fail(message);
+ }
+ 
+-void append_u16(std::vector<std::uint8_t>& value, const std::uint32_t number) {
++void append_u16(aribtlv::storage::Vector<std::uint8_t>& value, const std::uint32_t number) {
+     value.push_back(static_cast<std::uint8_t>(number >> 8U));
+     value.push_back(static_cast<std::uint8_t>(number));
+ }
+ 
+-void append_u32(std::vector<std::uint8_t>& value, const std::uint32_t number) {
++void append_u32(aribtlv::storage::Vector<std::uint8_t>& value, const std::uint32_t number) {
+     value.push_back(static_cast<std::uint8_t>(number >> 24U));
+     value.push_back(static_cast<std::uint8_t>(number >> 16U));
+     value.push_back(static_cast<std::uint8_t>(number >> 8U));
+     value.push_back(static_cast<std::uint8_t>(number));
+ }
+ 
+-std::vector<std::uint8_t> index_item(const std::uint32_t item_id,
++aribtlv::storage::Vector<std::uint8_t> index_item(const std::uint32_t item_id,
+                                      const std::uint32_t stored_size,
+                                      const std::uint8_t version,
+-                                     const std::string& filename,
+-                                     const std::string& content_type,
++                                     const aribtlv::storage::String& filename,
++                                     const aribtlv::storage::String& content_type,
+                                      const std::uint8_t compression_type = 0xff,
+                                      const std::uint32_t original_size = 0) {
+-    std::vector<std::uint8_t> value;
++    aribtlv::storage::Vector<std::uint8_t> value;
+     append_u16(value, 1);
+     append_u32(value, item_id);
+     append_u32(value, stored_size);
+@@ -78,10 +79,10 @@
+     return value;
+ }
+ 
+-std::vector<std::uint8_t> two_index_items(const std::uint32_t first_item,
+-                                          const std::string& first_name,
++aribtlv::storage::Vector<std::uint8_t> two_index_items(const std::uint32_t first_item,
++                                          const aribtlv::storage::String& first_name,
+                                           const std::uint32_t second_item,
+-                                          const std::string& second_name,
++                                          const aribtlv::storage::String& second_name,
+                                           const std::uint32_t size,
+                                           const std::uint8_t version) {
+     auto first = index_item(first_item, size, version, first_name, "text/plain");
+@@ -97,8 +98,8 @@
+                                        const std::uint8_t section = 0,
+                                        const std::uint8_t last_section = 0,
+                                        const std::uint16_t node_tag = 7,
+-                                       const std::string& base_path = "/sh4/60/001",
+-                                       const std::string& node_path = "top/source") {
++                                       const aribtlv::storage::String& base_path = "/sh4/60/001",
++                                       const aribtlv::storage::String& node_path = "top/source") {
+     aribtlv::DataDirectoryTable value;
+     value.context_id = context;
+     value.session_id = session;
+@@ -147,7 +148,7 @@
+ }
+ 
+ aribtlv::DataUnit unit(const std::uint32_t context, const std::uint32_t item,
+-                        std::vector<std::uint8_t> bytes,
++                        aribtlv::storage::Vector<std::uint8_t> bytes,
+                         const std::uint32_t sequence = 9,
+                         const std::uint32_t download = 20,
+                         const std::uint16_t component = 0x40) {
+@@ -177,7 +178,7 @@
+ void test_out_of_order_collection_and_update() {
+     TestSink sink;
+     aribtlv::ApplicationResourceAssembler assembler(sink);
+-    const std::vector<std::uint8_t> first{'o', 'n', 'e'};
++    const aribtlv::storage::Vector<std::uint8_t> first{'o', 'n', 'e'};
+ 
+     assembler.onApplication(application(1));
+     assembler.onDataUnit(unit(1, 5, first));
+@@ -212,7 +213,7 @@
+     assembler.onDataUnit(unit(1, 5, first));
+     check(sink.resources.size() == 1, "carousel duplicate was emitted twice");
+ 
+-    const std::vector<std::uint8_t> second{'t', 'w', 'o'};
++    const aribtlv::storage::Vector<std::uint8_t> second{'t', 'w', 'o'};
+     assembler.onDataAssetManagementTable(management(1, 11, 21, 9, 0, 1));
+     check(sink.removals.empty() && sink.states.back().entry_ready,
+           "DAMT update removed the old readable resource before replacement bytes arrived");
+@@ -252,7 +253,7 @@
+     store.onApplicationResource(std::move(resource));
+ 
+     const auto found = store.get(4, "/sh4/60/001/top/source/index.html");
+-    check(found && found->data == std::vector<std::uint8_t>({'o', 'k'}),
++    check(found && found->data == aribtlv::storage::Vector<std::uint8_t>({'o', 'k'}),
+           "virtual resource lookup failed");
+     const auto files = store.list(4);
+     check(files.size() == 1 && files[0].size == 2 && files[0].version == 3,
+@@ -271,8 +272,8 @@
+ }
+ 
+ void test_compression_and_limit() {
+-    const std::vector<std::uint8_t> source{'c', 'o', 'm', 'p', 'r', 'e', 's', 's'};
+-    std::vector<std::uint8_t> compressed(compressBound(source.size()));
++    const aribtlv::storage::Vector<std::uint8_t> source{'c', 'o', 'm', 'p', 'r', 'e', 's', 's'};
++    aribtlv::storage::Vector<std::uint8_t> compressed(compressBound(source.size()));
+     auto compressed_size = static_cast<uLongf>(compressed.size());
+     check(compress(compressed.data(), &compressed_size, source.data(), source.size()) == Z_OK,
+           "test fixture compression failed");
+@@ -305,7 +306,7 @@
+ void test_session_snapshot_and_reposition_lifecycle() {
+     TestSink sink;
+     aribtlv::ApplicationResourceAssembler assembler(sink);
+-    const std::vector<std::uint8_t> old_bytes{'o', 'l', 'd'};
++    const aribtlv::storage::Vector<std::uint8_t> old_bytes{'o', 'l', 'd'};
+ 
+     assembler.onDataDirectoryTable(directory(10, 1, 1));
+     assembler.onDataAssetManagementTable(management(10, 30, 30, 9, 1, 1));
+@@ -341,7 +342,7 @@
+ void test_same_session_single_table_update() {
+     TestSink sink;
+     aribtlv::ApplicationResourceAssembler assembler(sink);
+-    const std::vector<std::uint8_t> bytes{'o', 'k'};
++    const aribtlv::storage::Vector<std::uint8_t> bytes{'o', 'k'};
+ 
+     assembler.onDataDirectoryTable(directory(11, 4, 3));
+     assembler.onDataAssetManagementTable(management(11, 40, 40, 9, 4, 3));
+@@ -363,7 +364,7 @@
+ void test_download_id_and_snapshot_diff() {
+     TestSink sink;
+     aribtlv::ApplicationResourceAssembler assembler(sink);
+-    const std::vector<std::uint8_t> bytes{'x'};
++    const aribtlv::storage::Vector<std::uint8_t> bytes{'x'};
+ 
+     assembler.onDataDirectoryTable(directory(12, 5, 1));
+     auto flexible_management = management(12, 50, 50, 9, 5, 1);
+diff --git a/tests/demuxer_tests.cpp b/tests/demuxer_tests.cpp
+--- a/tests/demuxer_tests.cpp
++++ b/tests/demuxer_tests.cpp
+@@ -1,3 +1,4 @@
++#include <aribtlv/allocation.hpp>
+ #include <aribtlv/demuxer.hpp>
+ 
+ #include <algorithm>
+@@ -11,29 +12,29 @@
+ namespace {
+ 
+ struct TestSink final : aribtlv::Sink {
+-    std::vector<aribtlv::ServiceInfo> services;
+-    std::vector<aribtlv::TrackInfo> tracks;
+-    std::vector<aribtlv::AccessUnit> access_units;
+-    std::vector<aribtlv::ApplicationServiceInfo> application_services;
+-    std::vector<aribtlv::LayoutConfiguration> layouts;
+-    std::vector<aribtlv::DataAssetInfo> data_assets;
+-    std::vector<aribtlv::TrackInfo> removed_tracks;
+-    std::vector<aribtlv::ApplicationServiceInfo> removed_application_services;
+-    std::vector<aribtlv::DataAssetInfo> removed_data_assets;
+-    std::vector<aribtlv::SignallingMessage> signalling_messages;
+-    std::vector<aribtlv::EventInfo> events;
+-    std::vector<aribtlv::MhSdtSnapshot> mh_sdt_snapshots;
+-    std::vector<aribtlv::MhTotInfo> mh_tot;
+-    std::vector<aribtlv::StreamEvent> stream_events;
+-    std::vector<aribtlv::ViewerParticipationNotification>
++    aribtlv::storage::Vector<aribtlv::ServiceInfo> services;
++    aribtlv::storage::Vector<aribtlv::TrackInfo> tracks;
++    aribtlv::storage::Vector<aribtlv::AccessUnit> access_units;
++    aribtlv::storage::Vector<aribtlv::ApplicationServiceInfo> application_services;
++    aribtlv::storage::Vector<aribtlv::LayoutConfiguration> layouts;
++    aribtlv::storage::Vector<aribtlv::DataAssetInfo> data_assets;
++    aribtlv::storage::Vector<aribtlv::TrackInfo> removed_tracks;
++    aribtlv::storage::Vector<aribtlv::ApplicationServiceInfo> removed_application_services;
++    aribtlv::storage::Vector<aribtlv::DataAssetInfo> removed_data_assets;
++    aribtlv::storage::Vector<aribtlv::SignallingMessage> signalling_messages;
++    aribtlv::storage::Vector<aribtlv::EventInfo> events;
++    aribtlv::storage::Vector<aribtlv::MhSdtSnapshot> mh_sdt_snapshots;
++    aribtlv::storage::Vector<aribtlv::MhTotInfo> mh_tot;
++    aribtlv::storage::Vector<aribtlv::StreamEvent> stream_events;
++    aribtlv::storage::Vector<aribtlv::ViewerParticipationNotification>
+         viewer_participation_notifications;
+-    std::vector<aribtlv::ApplicationInfo> applications;
+-    std::vector<aribtlv::ApplicationInfo> removed_applications;
+-    std::vector<aribtlv::MptSnapshot> mpt_snapshots;
+-    std::vector<aribtlv::MhAitSnapshot> mh_ait_snapshots;
+-    std::vector<aribtlv::ServiceStateReset> service_resets;
+-    std::vector<aribtlv::DataTransmissionTable> data_transmission_tables;
+-    std::vector<aribtlv::Error> errors;
++    aribtlv::storage::Vector<aribtlv::ApplicationInfo> applications;
++    aribtlv::storage::Vector<aribtlv::ApplicationInfo> removed_applications;
++    aribtlv::storage::Vector<aribtlv::MptSnapshot> mpt_snapshots;
++    aribtlv::storage::Vector<aribtlv::MhAitSnapshot> mh_ait_snapshots;
++    aribtlv::storage::Vector<aribtlv::ServiceStateReset> service_resets;
++    aribtlv::storage::Vector<aribtlv::DataTransmissionTable> data_transmission_tables;
++    aribtlv::storage::Vector<aribtlv::Error> errors;
+     void onService(const aribtlv::ServiceInfo& value) override { services.push_back(value); }
+     void onTrack(const aribtlv::TrackInfo& value) override { tracks.push_back(value); }
+     void onTrackRemoved(const aribtlv::TrackInfo& value) override {
+@@ -94,16 +95,16 @@
+     void onError(const aribtlv::Error& value) override { errors.push_back(value); }
+ };
+ 
+-[[noreturn]] void fail(const std::string& message) {
++[[noreturn]] void fail(const aribtlv::storage::String& message) {
+     std::cerr << "FAIL: " << message << '\n';
+     std::exit(1);
+ }
+ 
+-void check(const bool condition, const std::string& message) {
++void check(const bool condition, const aribtlv::storage::String& message) {
+     if (!condition) fail(message);
+ }
+ 
+-std::vector<std::uint8_t> mmtp_signalling(const std::uint16_t packet_id,
++aribtlv::storage::Vector<std::uint8_t> mmtp_signalling(const std::uint16_t packet_id,
+                                           const std::uint32_t sequence) {
+     return {
+         0x00, 0x02,
+@@ -115,11 +116,11 @@
+     };
+ }
+ 
+-std::vector<std::uint8_t> compressed(const std::uint16_t context_id,
++aribtlv::storage::Vector<std::uint8_t> compressed(const std::uint16_t context_id,
+                                      const std::uint16_t packet_id,
+                                      const std::uint32_t sequence) {
+     auto mmtp = mmtp_signalling(packet_id, sequence);
+-    std::vector<std::uint8_t> result{
++    aribtlv::storage::Vector<std::uint8_t> result{
+         static_cast<std::uint8_t>((context_id << 4U) >> 8U),
+         static_cast<std::uint8_t>(context_id << 4U),
+         0x61,
+@@ -128,9 +129,9 @@
+     return result;
+ }
+ 
+-std::vector<std::uint8_t> tlv(const std::uint8_t type,
+-                              const std::vector<std::uint8_t>& payload) {
+-    std::vector<std::uint8_t> result{
++aribtlv::storage::Vector<std::uint8_t> tlv(const std::uint8_t type,
++                              const aribtlv::storage::Vector<std::uint8_t>& payload) {
++    aribtlv::storage::Vector<std::uint8_t> result{
+         0x7f, type,
+         static_cast<std::uint8_t>(payload.size() >> 8U),
+         static_cast<std::uint8_t>(payload.size()),
+@@ -139,7 +140,7 @@
+     return result;
+ }
+ 
+-std::vector<std::uint8_t> stream_for_contexts(const std::uint16_t first,
++aribtlv::storage::Vector<std::uint8_t> stream_for_contexts(const std::uint16_t first,
+                                               const std::uint16_t second) {
+     auto result = tlv(0x03, compressed(first, 0x8000, 1));
+     const auto tail = tlv(0x03, compressed(second, 0x8000, 1));
+@@ -212,10 +213,10 @@
+ 
+ void test_mode_60_and_resource_limit() {
+     auto mmtp = mmtp_signalling(0x8000, 1);
+-    std::vector<std::uint8_t> stream;
+-    for (const auto mode_and_size : std::vector<std::pair<std::uint8_t, std::size_t>>{
++    aribtlv::storage::Vector<std::uint8_t> stream;
++    for (const auto mode_and_size : aribtlv::storage::Vector<std::pair<std::uint8_t, std::size_t>>{
+              {0x20, 20}, {0x21, 2}, {0x60, 42}, {0x61, 0}}) {
+-        std::vector<std::uint8_t> payload{0x12, 0x30, mode_and_size.first};
++        aribtlv::storage::Vector<std::uint8_t> payload{0x12, 0x30, mode_and_size.first};
+         payload.insert(payload.end(), mode_and_size.second, 0);
+         payload.insert(payload.end(), mmtp.begin(), mmtp.end());
+         const auto packet = tlv(0x03, payload);
+@@ -233,7 +234,7 @@
+     limits.max_resync_buffer = 16;
+     TestSink limited_sink;
+     aribtlv::Demuxer limited(limited_sink, limits);
+-    std::vector<std::uint8_t> garbage(128, 0x55);
++    aribtlv::storage::Vector<std::uint8_t> garbage(128, 0x55);
+     limited.push(garbage.data(), garbage.size());
+     limited.flush();
+     check(std::any_of(limited_sink.errors.begin(), limited_sink.errors.end(), [](const auto& error) {
+@@ -241,7 +242,7 @@
+     }), "TLV resynchronization buffer limit was not enforced");
+ 
+     const auto unsupported_packet = tlv(0x03, {0x00, 0x10, 0x22});
+-    std::vector<std::uint8_t> noisy_stream;
++    aribtlv::storage::Vector<std::uint8_t> noisy_stream;
+     for (int index = 0; index < 100; ++index) {
+         noisy_stream.insert(noisy_stream.end(), unsupported_packet.begin(), unsupported_packet.end());
+     }
+@@ -257,42 +258,42 @@
+           "identical recoverable errors were not rate-limited");
+ }
+ 
+-void append_u16(std::vector<std::uint8_t>& value, const std::size_t number) {
++void append_u16(aribtlv::storage::Vector<std::uint8_t>& value, const std::size_t number) {
+     value.push_back(static_cast<std::uint8_t>(number >> 8U));
+     value.push_back(static_cast<std::uint8_t>(number));
+ }
+ 
+-void append_u32(std::vector<std::uint8_t>& value, const std::size_t number) {
++void append_u32(aribtlv::storage::Vector<std::uint8_t>& value, const std::size_t number) {
+     value.push_back(static_cast<std::uint8_t>(number >> 24U));
+     value.push_back(static_cast<std::uint8_t>(number >> 16U));
+     value.push_back(static_cast<std::uint8_t>(number >> 8U));
+     value.push_back(static_cast<std::uint8_t>(number));
+ }
+ 
+-void descriptor(std::vector<std::uint8_t>& value, const std::uint16_t tag,
+-                const std::vector<std::uint8_t>& payload) {
++void descriptor(aribtlv::storage::Vector<std::uint8_t>& value, const std::uint16_t tag,
++                const aribtlv::storage::Vector<std::uint8_t>& payload) {
+     append_u16(value, tag);
+     value.push_back(static_cast<std::uint8_t>(payload.size()));
+     value.insert(value.end(), payload.begin(), payload.end());
+ }
+ 
+-void append_u64(std::vector<std::uint8_t>& value, const std::uint64_t number) {
++void append_u64(aribtlv::storage::Vector<std::uint8_t>& value, const std::uint64_t number) {
+     append_u32(value, static_cast<std::uint32_t>(number >> 32U));
+     append_u32(value, static_cast<std::uint32_t>(number));
+ }
+ 
+-void timing_descriptors(std::vector<std::uint8_t>& value,
++void timing_descriptors(aribtlv::storage::Vector<std::uint8_t>& value,
+                         const std::uint32_t mpu_sequence,
+                         const std::uint32_t timescale,
+                         const std::uint8_t au_count = 1,
+                         const std::uint64_t mpu_presentation_time = 100ULL << 32U,
+                         const std::uint8_t leap_indicator = 0) {
+-    std::vector<std::uint8_t> timestamp;
++    aribtlv::storage::Vector<std::uint8_t> timestamp;
+     append_u32(timestamp, mpu_sequence);
+     append_u64(timestamp, mpu_presentation_time);
+     descriptor(value, 0x0001, timestamp);
+ 
+-    std::vector<std::uint8_t> extended{0x03};
++    aribtlv::storage::Vector<std::uint8_t> extended{0x03};
+     append_u32(extended, timescale);
+     append_u16(extended, 3000);
+     append_u32(extended, mpu_sequence);
+@@ -308,17 +309,17 @@
+ // by sample_number rather than by emission order. pts_offsets must be uniform across
+ // entries unless a test is specifically exercising the non-uniform rejection, since
+ // emit_access_unit() only accumulates it correctly when it is constant across the MPU.
+-void per_au_timing_descriptors(std::vector<std::uint8_t>& value,
++void per_au_timing_descriptors(aribtlv::storage::Vector<std::uint8_t>& value,
+                                const std::uint32_t mpu_sequence,
+                                const std::uint32_t timescale,
+-                               const std::vector<std::uint16_t>& dts_pts_offsets,
+-                               const std::vector<std::uint16_t>& pts_offsets) {
+-    std::vector<std::uint8_t> timestamp;
++                               const aribtlv::storage::Vector<std::uint16_t>& dts_pts_offsets,
++                               const aribtlv::storage::Vector<std::uint16_t>& pts_offsets) {
++    aribtlv::storage::Vector<std::uint8_t> timestamp;
+     append_u32(timestamp, mpu_sequence);
+     append_u64(timestamp, 100ULL << 32U);
+     descriptor(value, 0x0001, timestamp);
+ 
+-    std::vector<std::uint8_t> extended{0x05}; // timescale present, pts_offset_type == 2
++    aribtlv::storage::Vector<std::uint8_t> extended{0x05}; // timescale present, pts_offset_type == 2
+     append_u32(extended, timescale);
+     append_u32(extended, mpu_sequence);
+     extended.push_back(0);
+@@ -333,16 +334,16 @@
+ 
+ // pts_offset_type == 3 is reserved by TR-B39 Table 34.1-72: only dts_pts_offset is
+ // present per access unit, with no pts_offset field at all.
+-void reserved_pts_offset_type_descriptors(std::vector<std::uint8_t>& value,
++void reserved_pts_offset_type_descriptors(aribtlv::storage::Vector<std::uint8_t>& value,
+                                           const std::uint32_t mpu_sequence,
+                                           const std::uint32_t timescale,
+-                                          const std::vector<std::uint16_t>& dts_pts_offsets) {
+-    std::vector<std::uint8_t> timestamp;
++                                          const aribtlv::storage::Vector<std::uint16_t>& dts_pts_offsets) {
++    aribtlv::storage::Vector<std::uint8_t> timestamp;
+     append_u32(timestamp, mpu_sequence);
+     append_u64(timestamp, 100ULL << 32U);
+     descriptor(value, 0x0001, timestamp);
+ 
+-    std::vector<std::uint8_t> extended{0x07}; // timescale present, pts_offset_type == 3
++    aribtlv::storage::Vector<std::uint8_t> extended{0x07}; // timescale present, pts_offset_type == 3
+     append_u32(extended, timescale);
+     append_u32(extended, mpu_sequence);
+     extended.push_back(0);
+@@ -352,8 +353,8 @@
+     descriptor(value, 0x8026, extended);
+ }
+ 
+-void asset(std::vector<std::uint8_t>& body, const std::uint16_t packet_id,
+-           const std::string& type, const std::vector<std::uint8_t>& descriptors) {
++void asset(aribtlv::storage::Vector<std::uint8_t>& body, const std::uint16_t packet_id,
++           const aribtlv::storage::String& type, const aribtlv::storage::Vector<std::uint8_t>& descriptors) {
+     body.push_back(0);
+     append_u32(body, 0);
+     body.push_back(2);
+@@ -367,8 +368,8 @@
+     body.insert(body.end(), descriptors.begin(), descriptors.end());
+ }
+ 
+-std::vector<std::uint8_t> layout_configuration_table() {
+-    std::vector<std::uint8_t> body{
++aribtlv::storage::Vector<std::uint8_t> layout_configuration_table() {
++    aribtlv::storage::Vector<std::uint8_t> body{
+         1,       // number_of_loop
+         2, 0, 2, // layout 2, main device, two regions
+         0, 0, 0, 100, 100, 0,
+@@ -376,19 +377,19 @@
+     };
+     descriptor(body, 0x8abc, {0xde, 0xad});
+     descriptor(body, 0x8002, {0x12, 0x34, 0x56});
+-    std::vector<std::uint8_t> table{0x81, 7};
++    aribtlv::storage::Vector<std::uint8_t> table{0x81, 7};
+     append_u16(table, body.size());
+     table.insert(table.end(), body.begin(), body.end());
+     return table;
+ }
+ 
+-std::vector<std::uint8_t> discovery_message() {
+-    std::vector<std::uint8_t> program_descriptors;
++aribtlv::storage::Vector<std::uint8_t> discovery_message() {
++    aribtlv::storage::Vector<std::uint8_t> program_descriptors;
+     descriptor(program_descriptors, 0x8034,
+                {0x1f, 0x1f, 0xf1, 0x00, 0xff, 0x02, 0x00, 0xff, 0x03,
+                 40, 0x00, 0xff, 0x04});
+ 
+-    std::vector<std::uint8_t> video_descriptors;
++    aribtlv::storage::Vector<std::uint8_t> video_descriptors;
+     descriptor(video_descriptors, 0x8011, {0x00, 0x00});
+     descriptor(video_descriptors, 0x8abc, {0xde, 0xad, 0xbe});
+     descriptor(video_descriptors, 0x8010, {0, 0, 0, 0, 0, 'j', 'p', 'n'});
+@@ -397,24 +398,24 @@
+                 0, 0, 0, 2, 3, 4, 2, 0xaa, 0xbb});
+     timing_descriptors(video_descriptors, 1, 180000);
+ 
+-    std::vector<std::uint8_t> audio_descriptors;
++    aribtlv::storage::Vector<std::uint8_t> audio_descriptors;
+     descriptor(audio_descriptors, 0x8011, {0x01, 0x10});
+     descriptor(audio_descriptors, 0x8014,
+                {0xf3, 0x03, 0x01, 0x10, 0x11, 0xff, 0x5f, 'j', 'p', 'n'});
+     timing_descriptors(audio_descriptors, 1, 180000, 2);
+ 
+-    std::vector<std::uint8_t> subtitle_descriptors;
++    aribtlv::storage::Vector<std::uint8_t> subtitle_descriptors;
+     descriptor(subtitle_descriptors, 0x8011, {0x12, 0x30});
+     descriptor(subtitle_descriptors, 0x8020,
+                {0x00, 0x20, 0x30, 0x08, 'j', 'p', 'n', 0x02, 0x2a, 0x10,
+                 0x00, 0x00, 0x00, 0x05,
+                 0x00, 0x00, 0x00, 0x64, 0x80, 0x00, 0x00, 0x00, 0x7f});
+ 
+-    std::vector<std::uint8_t> application_descriptors;
++    aribtlv::storage::Vector<std::uint8_t> application_descriptors;
+     descriptor(application_descriptors, 0x8011, {0x12, 0x40});
+     descriptor(application_descriptors, 0x8003, {0, 0, 0, 9, 2, 1, 0});
+ 
+-    std::vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x65};
++    aribtlv::storage::Vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x65};
+     append_u16(mpt_body, program_descriptors.size());
+     mpt_body.insert(mpt_body.end(), program_descriptors.begin(), program_descriptors.end());
+     mpt_body.push_back(4);
+@@ -422,12 +423,12 @@
+     asset(mpt_body, 0xf310, "mp4a", audio_descriptors);
+     asset(mpt_body, 0xf330, "stpp", subtitle_descriptors);
+     asset(mpt_body, 0xf340, "aapp", application_descriptors);
+-    std::vector<std::uint8_t> mpt{0x20, 8};
++    aribtlv::storage::Vector<std::uint8_t> mpt{0x20, 8};
+     append_u16(mpt, mpt_body.size());
+     mpt.insert(mpt.end(), mpt_body.begin(), mpt_body.end());
+ 
+     const auto lct = layout_configuration_table();
+-    std::vector<std::uint8_t> pa{0x00, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> pa{0x00, 0x00, 0x00};
+     append_u32(pa, 1 + lct.size() + mpt.size());
+     pa.push_back(0);
+     pa.insert(pa.end(), lct.begin(), lct.end());
+@@ -435,22 +436,22 @@
+     return pa;
+ }
+ 
+-std::vector<std::uint8_t> video_discovery_message(
++aribtlv::storage::Vector<std::uint8_t> video_discovery_message(
+     const std::optional<std::uint32_t> mpu_sequence) {
+-    std::vector<std::uint8_t> descriptors;
++    aribtlv::storage::Vector<std::uint8_t> descriptors;
+     descriptor(descriptors, 0x8011, {0x00, 0x00});
+     descriptor(descriptors, 0x8010, {0, 0, 0, 0, 0, 'j', 'p', 'n'});
+     if (mpu_sequence.has_value()) {
+         timing_descriptors(descriptors, *mpu_sequence, 180000);
+     }
+ 
+-    std::vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x65, 0x00, 0x00, 1};
++    aribtlv::storage::Vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x65, 0x00, 0x00, 1};
+     asset(mpt_body, 0xf300, "hev1", descriptors);
+-    std::vector<std::uint8_t> mpt{0x20, 8};
++    aribtlv::storage::Vector<std::uint8_t> mpt{0x20, 8};
+     append_u16(mpt, mpt_body.size());
+     mpt.insert(mpt.end(), mpt_body.begin(), mpt_body.end());
+ 
+-    std::vector<std::uint8_t> pa{0x00, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> pa{0x00, 0x00, 0x00};
+     append_u32(pa, 1 + mpt.size());
+     pa.push_back(0);
+     pa.insert(pa.end(), mpt.begin(), mpt.end());
+@@ -460,83 +461,83 @@
+ // Sibling of video_discovery_message() that lets a fixture pick the pts_offset_type
+ // == 1 descriptor's access-unit count, for comparison against the pts_offset_type
+ // == 2 descriptors below.
+-std::vector<std::uint8_t> video_discovery_message_with_au_count(
++aribtlv::storage::Vector<std::uint8_t> video_discovery_message_with_au_count(
+     const std::uint32_t mpu_sequence, const std::uint8_t au_count) {
+-    std::vector<std::uint8_t> descriptors;
++    aribtlv::storage::Vector<std::uint8_t> descriptors;
+     descriptor(descriptors, 0x8011, {0x00, 0x00});
+     descriptor(descriptors, 0x8010, {0, 0, 0, 0, 0, 'j', 'p', 'n'});
+     timing_descriptors(descriptors, mpu_sequence, 180000, au_count);
+ 
+-    std::vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x65, 0x00, 0x00, 1};
++    aribtlv::storage::Vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x65, 0x00, 0x00, 1};
+     asset(mpt_body, 0xf300, "hev1", descriptors);
+-    std::vector<std::uint8_t> mpt{0x20, 8};
++    aribtlv::storage::Vector<std::uint8_t> mpt{0x20, 8};
+     append_u16(mpt, mpt_body.size());
+     mpt.insert(mpt.end(), mpt_body.begin(), mpt_body.end());
+ 
+-    std::vector<std::uint8_t> pa{0x00, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> pa{0x00, 0x00, 0x00};
+     append_u32(pa, 1 + mpt.size());
+     pa.push_back(0);
+     pa.insert(pa.end(), mpt.begin(), mpt.end());
+     return pa;
+ }
+ 
+-std::vector<std::uint8_t> video_discovery_message_with_offsets(
+-    const std::uint32_t mpu_sequence, const std::vector<std::uint16_t>& dts_pts_offsets,
+-    const std::vector<std::uint16_t>& pts_offsets) {
+-    std::vector<std::uint8_t> descriptors;
++aribtlv::storage::Vector<std::uint8_t> video_discovery_message_with_offsets(
++    const std::uint32_t mpu_sequence, const aribtlv::storage::Vector<std::uint16_t>& dts_pts_offsets,
++    const aribtlv::storage::Vector<std::uint16_t>& pts_offsets) {
++    aribtlv::storage::Vector<std::uint8_t> descriptors;
+     descriptor(descriptors, 0x8011, {0x00, 0x00});
+     descriptor(descriptors, 0x8010, {0, 0, 0, 0, 0, 'j', 'p', 'n'});
+     per_au_timing_descriptors(descriptors, mpu_sequence, 180000, dts_pts_offsets, pts_offsets);
+ 
+-    std::vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x65, 0x00, 0x00, 1};
++    aribtlv::storage::Vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x65, 0x00, 0x00, 1};
+     asset(mpt_body, 0xf300, "hev1", descriptors);
+-    std::vector<std::uint8_t> mpt{0x20, 8};
++    aribtlv::storage::Vector<std::uint8_t> mpt{0x20, 8};
+     append_u16(mpt, mpt_body.size());
+     mpt.insert(mpt.end(), mpt_body.begin(), mpt_body.end());
+ 
+-    std::vector<std::uint8_t> pa{0x00, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> pa{0x00, 0x00, 0x00};
+     append_u32(pa, 1 + mpt.size());
+     pa.push_back(0);
+     pa.insert(pa.end(), mpt.begin(), mpt.end());
+     return pa;
+ }
+ 
+-std::vector<std::uint8_t> video_discovery_message_with_reserved_pts_offset_type(
+-    const std::uint32_t mpu_sequence, const std::vector<std::uint16_t>& dts_pts_offsets) {
+-    std::vector<std::uint8_t> descriptors;
++aribtlv::storage::Vector<std::uint8_t> video_discovery_message_with_reserved_pts_offset_type(
++    const std::uint32_t mpu_sequence, const aribtlv::storage::Vector<std::uint16_t>& dts_pts_offsets) {
++    aribtlv::storage::Vector<std::uint8_t> descriptors;
+     descriptor(descriptors, 0x8011, {0x00, 0x00});
+     descriptor(descriptors, 0x8010, {0, 0, 0, 0, 0, 'j', 'p', 'n'});
+     reserved_pts_offset_type_descriptors(descriptors, mpu_sequence, 180000, dts_pts_offsets);
+ 
+-    std::vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x65, 0x00, 0x00, 1};
++    aribtlv::storage::Vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x65, 0x00, 0x00, 1};
+     asset(mpt_body, 0xf300, "hev1", descriptors);
+-    std::vector<std::uint8_t> mpt{0x20, 8};
++    aribtlv::storage::Vector<std::uint8_t> mpt{0x20, 8};
+     append_u16(mpt, mpt_body.size());
+     mpt.insert(mpt.end(), mpt_body.begin(), mpt_body.end());
+ 
+-    std::vector<std::uint8_t> pa{0x00, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> pa{0x00, 0x00, 0x00};
+     append_u32(pa, 1 + mpt.size());
+     pa.push_back(0);
+     pa.insert(pa.end(), mpt.begin(), mpt.end());
+     return pa;
+ }
+ 
+-std::vector<std::uint8_t> audio_discovery_message_with_offsets(
+-    const std::uint32_t mpu_sequence, const std::vector<std::uint16_t>& dts_pts_offsets,
+-    const std::vector<std::uint16_t>& pts_offsets) {
+-    std::vector<std::uint8_t> descriptors;
++aribtlv::storage::Vector<std::uint8_t> audio_discovery_message_with_offsets(
++    const std::uint32_t mpu_sequence, const aribtlv::storage::Vector<std::uint16_t>& dts_pts_offsets,
++    const aribtlv::storage::Vector<std::uint16_t>& pts_offsets) {
++    aribtlv::storage::Vector<std::uint8_t> descriptors;
+     descriptor(descriptors, 0x8011, {0x01, 0x10});
+     descriptor(descriptors, 0x8014,
+                {0xf3, 0x03, 0x01, 0x10, 0x11, 0xff, 0x5f, 'j', 'p', 'n'});
+     per_au_timing_descriptors(descriptors, mpu_sequence, 180000, dts_pts_offsets, pts_offsets);
+ 
+-    std::vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x66, 0x00, 0x00, 1};
++    aribtlv::storage::Vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x66, 0x00, 0x00, 1};
+     asset(mpt_body, 0xf310, "mp4a", descriptors);
+-    std::vector<std::uint8_t> mpt{0x20, 8};
++    aribtlv::storage::Vector<std::uint8_t> mpt{0x20, 8};
+     append_u16(mpt, mpt_body.size());
+     mpt.insert(mpt.end(), mpt_body.begin(), mpt_body.end());
+ 
+-    std::vector<std::uint8_t> pa{0x00, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> pa{0x00, 0x00, 0x00};
+     append_u32(pa, 1 + mpt.size());
+     pa.push_back(0);
+     pa.insert(pa.end(), mpt.begin(), mpt.end());
+@@ -546,36 +547,36 @@
+ // Sibling of audio_discovery_message_with_offsets() that lets a fixture pick
+ // the MPU's mpu_presentation_time and mpu_presentation_time_leap_indicator
+ // directly, for exercising the leap-second correction in emit_access_unit().
+-std::vector<std::uint8_t> audio_discovery_message_with_leap(
++aribtlv::storage::Vector<std::uint8_t> audio_discovery_message_with_leap(
+     const std::uint32_t mpu_sequence, const std::uint64_t mpu_presentation_time,
+     const std::uint8_t leap_indicator) {
+-    std::vector<std::uint8_t> descriptors;
++    aribtlv::storage::Vector<std::uint8_t> descriptors;
+     descriptor(descriptors, 0x8011, {0x01, 0x10});
+     descriptor(descriptors, 0x8014,
+                {0xf3, 0x03, 0x01, 0x10, 0x11, 0xff, 0x5f, 'j', 'p', 'n'});
+     timing_descriptors(descriptors, mpu_sequence, 180000, 1, mpu_presentation_time,
+                        leap_indicator);
+ 
+-    std::vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x66, 0x00, 0x00, 1};
++    aribtlv::storage::Vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x66, 0x00, 0x00, 1};
+     asset(mpt_body, 0xf310, "mp4a", descriptors);
+-    std::vector<std::uint8_t> mpt{0x20, 8};
++    aribtlv::storage::Vector<std::uint8_t> mpt{0x20, 8};
+     append_u16(mpt, mpt_body.size());
+     mpt.insert(mpt.end(), mpt_body.begin(), mpt_body.end());
+ 
+-    std::vector<std::uint8_t> pa{0x00, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> pa{0x00, 0x00, 0x00};
+     append_u32(pa, 1 + mpt.size());
+     pa.push_back(0);
+     pa.insert(pa.end(), mpt.begin(), mpt.end());
+     return pa;
+ }
+ 
+-std::vector<std::uint8_t> audio_discovery_message() {
++aribtlv::storage::Vector<std::uint8_t> audio_discovery_message() {
+     auto audio_descriptors = [](const std::uint8_t component_type,
+                                 const std::uint16_t component_tag,
+                                 const bool main_component,
+                                 const bool multilingual = false) {
+-        std::vector<std::uint8_t> descriptors;
+-        std::vector<std::uint8_t> audio{
++        aribtlv::storage::Vector<std::uint8_t> descriptors;
++        aribtlv::storage::Vector<std::uint8_t> audio{
+             0xf3,
+             component_type,
+             static_cast<std::uint8_t>(component_tag >> 8U),
+@@ -592,48 +593,48 @@
+         return descriptors;
+     };
+ 
+-    std::vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x66, 0x00, 0x00, 3};
++    aribtlv::storage::Vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x66, 0x00, 0x00, 3};
+     asset(mpt_body, 0xe210, "mp4a", audio_descriptors(0x11, 0x0110, true));
+     asset(mpt_body, 0xe275, "mp4a", audio_descriptors(0x09, 0x0011, false));
+     asset(mpt_body, 0xe2aa, "mp4a", audio_descriptors(0x03, 0x0012, false, true));
+ 
+-    std::vector<std::uint8_t> mpt{0x20, 8};
++    aribtlv::storage::Vector<std::uint8_t> mpt{0x20, 8};
+     append_u16(mpt, mpt_body.size());
+     mpt.insert(mpt.end(), mpt_body.begin(), mpt_body.end());
+ 
+-    std::vector<std::uint8_t> pa{0x00, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> pa{0x00, 0x00, 0x00};
+     append_u32(pa, 1 + mpt.size());
+     pa.push_back(0);
+     pa.insert(pa.end(), mpt.begin(), mpt.end());
+     return pa;
+ }
+ 
+-std::vector<std::uint8_t> application_control_message(
++aribtlv::storage::Vector<std::uint8_t> application_control_message(
+     const std::uint8_t section_number = 0,
+     const std::uint8_t last_section_number = 0,
+     const std::uint8_t version = 3,
+     const bool include_application = true,
+     const std::uint16_t application_type = 0x0011,
+     const std::uint8_t control_code = 0x01) {
+-    std::vector<std::uint8_t> descriptors;
++    aribtlv::storage::Vector<std::uint8_t> descriptors;
+     descriptor(descriptors, 0x8029,
+                {0x05, 0x00, 0x01, 0x01, 0x02, 0x03,
+                 0xe1, 0x7f, 0x05});
+     descriptor(descriptors, 0x802b,
+                {'i', 'n', 'd', 'e', 'x', '.', 'h', 't', 'm', 'l'});
+ 
+-    std::vector<std::uint8_t> common_descriptors;
+-    std::vector<std::uint8_t> transport{0x00, 0x05, 0x05, 0x05};
++    aribtlv::storage::Vector<std::uint8_t> common_descriptors;
++    aribtlv::storage::Vector<std::uint8_t> transport{0x00, 0x05, 0x05, 0x05};
+     transport.insert(transport.end(), {'/', 'a', 'p', 'p', '/'});
+     transport.push_back(0);
+     descriptor(common_descriptors, 0x802a, transport);
+-    std::vector<std::uint8_t> unreferenced_transport{0x00, 0x05, 0x06, 0x07};
++    aribtlv::storage::Vector<std::uint8_t> unreferenced_transport{0x00, 0x05, 0x06, 0x07};
+     unreferenced_transport.insert(unreferenced_transport.end(),
+                                   {'/', 'i', 'g', 'n', 'o', 'r', 'e'});
+     unreferenced_transport.push_back(0);
+     descriptor(common_descriptors, 0x802a, unreferenced_transport);
+ 
+-    std::vector<std::uint8_t> applications;
++    aribtlv::storage::Vector<std::uint8_t> applications;
+     append_u16(applications, 0x1234);
+     append_u32(applications, 0x01020304);
+     applications.push_back(control_code);
+@@ -641,7 +642,7 @@
+     applications.insert(applications.end(), descriptors.begin(), descriptors.end());
+ 
+     if (!include_application) applications.clear();
+-    std::vector<std::uint8_t> section{0x9c, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> section{0x9c, 0x00, 0x00};
+     append_u16(section, application_type);
+     section.push_back(static_cast<std::uint8_t>(0xc1U | ((version & 0x1fU) << 1U)));
+     section.push_back(section_number);
+@@ -655,28 +656,28 @@
+     section[1] = static_cast<std::uint8_t>(0xf0U | (section_length >> 8U));
+     section[2] = static_cast<std::uint8_t>(section_length);
+ 
+-    std::vector<std::uint8_t> message{0x80, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> message{0x80, 0x00, 0x00};
+     append_u16(message, section.size());
+     message.insert(message.end(), section.begin(), section.end());
+     return message;
+ }
+ 
+-std::vector<std::uint8_t> data_transmission_message() {
+-    std::vector<std::uint8_t> table{0xa3, 0x00, 0x00, 0x2a, 0xff, 0xc9, 0x00, 0x00,
++aribtlv::storage::Vector<std::uint8_t> data_transmission_message() {
++    aribtlv::storage::Vector<std::uint8_t> table{0xa3, 0x00, 0x00, 0x2a, 0xff, 0xc9, 0x00, 0x00,
+                                     0x01, '/', 0x00};
+     append_u32(table, 0);
+     const auto section_length = table.size() - 3;
+     table[1] = static_cast<std::uint8_t>(0xf0U | (section_length >> 8U));
+     table[2] = static_cast<std::uint8_t>(section_length);
+-    std::vector<std::uint8_t> message{0x80, 0x03, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> message{0x80, 0x03, 0x00};
+     append_u32(message, table.size());
+     message.insert(message.end(), table.begin(), table.end());
+     return message;
+ }
+ 
+-std::vector<std::uint8_t> signalling_mmtp(const std::uint32_t sequence,
++aribtlv::storage::Vector<std::uint8_t> signalling_mmtp(const std::uint32_t sequence,
+                                           const std::uint8_t flags,
+-                                          const std::vector<std::uint8_t>& body,
++                                          const aribtlv::storage::Vector<std::uint8_t>& body,
+                                           const std::uint16_t packet_id = 0xff02) {
+     auto mmtp = mmtp_signalling(packet_id, 1);
+     mmtp.resize(12);
+@@ -690,10 +691,10 @@
+     return mmtp;
+ }
+ 
+-std::vector<std::uint8_t> discovery_stream() {
++aribtlv::storage::Vector<std::uint8_t> discovery_stream() {
+     const auto pa = discovery_message();
+     const auto mmtp = signalling_mmtp(1, 0, pa);
+-    std::vector<std::uint8_t> compressed_payload{0x00, 0x10, 0x61};
++    aribtlv::storage::Vector<std::uint8_t> compressed_payload{0x00, 0x10, 0x61};
+     compressed_payload.insert(compressed_payload.end(), mmtp.begin(), mmtp.end());
+     const auto packet = tlv(0x03, compressed_payload);
+     auto stream = packet;
+@@ -701,32 +702,32 @@
+     return stream;
+ }
+ 
+-std::vector<std::uint8_t> signalling_tlv(const std::uint32_t sequence,
++aribtlv::storage::Vector<std::uint8_t> signalling_tlv(const std::uint32_t sequence,
+                                          const std::uint8_t flags,
+-                                         const std::vector<std::uint8_t>& body,
++                                         const aribtlv::storage::Vector<std::uint8_t>& body,
+                                          const std::uint16_t packet_id = 0xff02) {
+     const auto mmtp = signalling_mmtp(sequence, flags, body, packet_id);
+-    std::vector<std::uint8_t> compressed_payload{0x00, 0x10, 0x61};
++    aribtlv::storage::Vector<std::uint8_t> compressed_payload{0x00, 0x10, 0x61};
+     compressed_payload.insert(compressed_payload.end(), mmtp.begin(), mmtp.end());
+     return tlv(0x03, compressed_payload);
+ }
+ 
+-std::vector<std::uint8_t> mh_eit_message() {
+-    const std::string title = "録画された番組";
+-    const std::string description = "番組概要";
+-    std::vector<std::uint8_t> short_event{'j', 'p', 'n',
++aribtlv::storage::Vector<std::uint8_t> mh_eit_message() {
++    const aribtlv::storage::String title = "録画された番組";
++    const aribtlv::storage::String description = "番組概要";
++    aribtlv::storage::Vector<std::uint8_t> short_event{'j', 'p', 'n',
+         static_cast<std::uint8_t>(title.size())};
+     short_event.insert(short_event.end(), title.begin(), title.end());
+     append_u16(short_event, description.size());
+     short_event.insert(short_event.end(), description.begin(), description.end());
+ 
+-    std::vector<std::uint8_t> descriptors;
++    aribtlv::storage::Vector<std::uint8_t> descriptors;
+     append_u16(descriptors, 0xf001);
+     append_u16(descriptors, short_event.size());
+     descriptors.insert(descriptors.end(), short_event.begin(), short_event.end());
+ 
+-    std::vector<std::uint8_t> extended{0x00, 'j', 'p', 'n'};
+-    std::vector<std::uint8_t> extended_items{0x04, 'C', 'a', 's', 't'};
++    aribtlv::storage::Vector<std::uint8_t> extended{0x00, 'j', 'p', 'n'};
++    aribtlv::storage::Vector<std::uint8_t> extended_items{0x04, 'C', 'a', 's', 't'};
+     append_u16(extended_items, 5);
+     extended_items.insert(extended_items.end(), {'A', 'l', 'i', 'c', 'e'});
+     append_u16(extended, extended_items.size());
+@@ -745,7 +746,7 @@
+                {0x12, 0x34, 0x25, 0x9e, 0x8c, 0x00, 0x10, 0x0c,
+                 'S', 'e', 'r', 'i', 'e', 's'});
+ 
+-    std::vector<std::uint8_t> section{
++    aribtlv::storage::Vector<std::uint8_t> section{
+         0x8b, 0xf0, 0x00,
+         0x00, 0x65, // service_id 101
+         0xc7,       // version 3, current_next=1
+@@ -765,18 +766,18 @@
+     section[1] = static_cast<std::uint8_t>(0xf0U | (section_length >> 8U));
+     section[2] = static_cast<std::uint8_t>(section_length);
+ 
+-    std::vector<std::uint8_t> message{0x80, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> message{0x80, 0x00, 0x00};
+     append_u16(message, section.size());
+     message.insert(message.end(), section.begin(), section.end());
+     return message;
+ }
+ 
+-std::vector<std::uint8_t> mh_sdt_message() {
+-    std::vector<std::uint8_t> service_descriptor{0x01, 0x03, 'N', 'H', 'K',
++aribtlv::storage::Vector<std::uint8_t> mh_sdt_message() {
++    aribtlv::storage::Vector<std::uint8_t> service_descriptor{0x01, 0x03, 'N', 'H', 'K',
+                                                   0x03, 'B', 'S', '4'};
+-    std::vector<std::uint8_t> descriptors;
++    aribtlv::storage::Vector<std::uint8_t> descriptors;
+     descriptor(descriptors, 0x8019, service_descriptor);
+-    std::vector<std::uint8_t> section{0x9f, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> section{0x9f, 0x00, 0x00};
+     append_u16(section, 11);
+     section.push_back(0xc7);
+     section.push_back(0);
+@@ -791,20 +792,20 @@
+     const auto section_length = section.size() - 3;
+     section[1] = static_cast<std::uint8_t>(0xf0U | (section_length >> 8U));
+     section[2] = static_cast<std::uint8_t>(section_length);
+-    std::vector<std::uint8_t> message{0x80, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> message{0x80, 0x00, 0x00};
+     append_u16(message, section.size());
+     message.insert(message.end(), section.begin(), section.end());
+     return message;
+ }
+ 
+-std::vector<std::uint8_t> mh_tot_message() {
+-    std::vector<std::uint8_t> local_offset{
++aribtlv::storage::Vector<std::uint8_t> mh_tot_message() {
++    aribtlv::storage::Vector<std::uint8_t> local_offset{
+         'J', 'P', 'N', 0x05, 0x01, 0x00,
+         0x9e, 0x8c, 0x13, 0x00, 0x00, 0x02, 0x00,
+     };
+-    std::vector<std::uint8_t> descriptors;
++    aribtlv::storage::Vector<std::uint8_t> descriptors;
+     descriptor(descriptors, 0x8023, local_offset);
+-    std::vector<std::uint8_t> section{0xa1, 0x00, 0x00,
++    aribtlv::storage::Vector<std::uint8_t> section{0xa1, 0x00, 0x00,
+                                       0x9e, 0x8c, 0x12, 0x34, 0x56};
+     append_u16(section, 0xf000U | descriptors.size());
+     section.insert(section.end(), descriptors.begin(), descriptors.end());
+@@ -812,7 +813,7 @@
+     const auto section_length = section.size() - 3;
+     section[1] = static_cast<std::uint8_t>(0x70U | (section_length >> 8U));
+     section[2] = static_cast<std::uint8_t>(section_length);
+-    std::vector<std::uint8_t> message{0x80, 0x02, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> message{0x80, 0x02, 0x00};
+     append_u16(message, section.size());
+     message.insert(message.end(), section.begin(), section.end());
+     return message;
+@@ -886,16 +887,16 @@
+           "MH audio-component/series event descriptors were not parsed");
+ }
+ 
+-std::vector<std::uint8_t> emt_message(const std::uint8_t version,
++aribtlv::storage::Vector<std::uint8_t> emt_message(const std::uint8_t version,
+                                       const std::uint16_t message_id) {
+-    std::vector<std::uint8_t> descriptors;
++    aribtlv::storage::Vector<std::uint8_t> descriptors;
+     append_u16(descriptors, 0x8021);
+     descriptors.push_back(17);
+     append_u64(descriptors, 200ULL << 32U);
+     append_u64(descriptors, 10ULL << 32U);
+     descriptors.push_back(0x30); // leap=0, NPT advances at the UTC rate
+ 
+-    std::vector<std::uint8_t> event_payload;
++    aribtlv::storage::Vector<std::uint8_t> event_payload;
+     append_u16(event_payload, 0x001f); // group 1 + reserved nibble
+     event_payload.push_back(0);        // immediate
+     append_u64(event_payload, 0);
+@@ -906,7 +907,7 @@
+     append_u16(descriptors, event_payload.size());
+     descriptors.insert(descriptors.end(), event_payload.begin(), event_payload.end());
+ 
+-    std::vector<std::uint8_t> section{
++    aribtlv::storage::Vector<std::uint8_t> section{
+         0xa6, 0xf0, 0x00,
+         0x30, 0x01, // data_event_id 3, group 1
+         static_cast<std::uint8_t>(0xc1U | ((version & 0x1fU) << 1U)),
+@@ -918,15 +919,15 @@
+     section[1] = static_cast<std::uint8_t>(0xf0U | (section_length >> 8U));
+     section[2] = static_cast<std::uint8_t>(section_length);
+ 
+-    std::vector<std::uint8_t> message{0x80, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> message{0x80, 0x00, 0x00};
+     append_u16(message, section.size());
+     message.insert(message.end(), section.begin(), section.end());
+     return message;
+ }
+ 
+-std::vector<std::uint8_t> viewer_participation_emt(
++aribtlv::storage::Vector<std::uint8_t> viewer_participation_emt(
+     const std::uint8_t version, const bool current_next = true) {
+-    std::vector<std::uint8_t> section{
++    aribtlv::storage::Vector<std::uint8_t> section{
+         0xa6, 0xf0, 0x09,
+         0xff, 0x00, // data_event_id 0xF, event_msg_group_id 0xF00
+         static_cast<std::uint8_t>(0xc0U | ((version & 0x1fU) << 1U) |
+@@ -934,7 +935,7 @@
+         0x00, 0x00,
+     };
+     append_u32(section, 0);
+-    std::vector<std::uint8_t> message{0x80, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> message{0x80, 0x00, 0x00};
+     append_u16(message, section.size());
+     message.insert(message.end(), section.begin(), section.end());
+     return message;
+@@ -963,7 +964,7 @@
+           "EMT identity was not parsed with its MPT-signalled tag");
+     check(event.utc_reference == std::optional<std::uint64_t>{200ULL << 32U} &&
+               event.npt_reference == std::optional<std::uint64_t>{10ULL << 32U} &&
+-              event.private_data == std::vector<std::uint8_t>({0xde, 0xad}),
++              event.private_data == aribtlv::storage::Vector<std::uint8_t>({0xde, 0xad}),
+           "EMT timing reference or private data was not parsed");
+ }
+ 
+@@ -1022,12 +1023,12 @@
+     const auto first_end = pa.size() / 3;
+     const auto middle_end = first_end * 2;
+     auto first = signalling_tlv(10, 0x40,
+-        std::vector<std::uint8_t>(pa.begin(), pa.begin() + static_cast<std::ptrdiff_t>(first_end)));
++        aribtlv::storage::Vector<std::uint8_t>(pa.begin(), pa.begin() + static_cast<std::ptrdiff_t>(first_end)));
+     const auto middle = signalling_tlv(11, 0x80,
+-        std::vector<std::uint8_t>(pa.begin() + static_cast<std::ptrdiff_t>(first_end),
++        aribtlv::storage::Vector<std::uint8_t>(pa.begin() + static_cast<std::ptrdiff_t>(first_end),
+                                   pa.begin() + static_cast<std::ptrdiff_t>(middle_end)));
+     const auto last = signalling_tlv(12, 0xc0,
+-        std::vector<std::uint8_t>(pa.begin() + static_cast<std::ptrdiff_t>(middle_end), pa.end()));
++        aribtlv::storage::Vector<std::uint8_t>(pa.begin() + static_cast<std::ptrdiff_t>(middle_end), pa.end()));
+     first.insert(first.end(), middle.begin(), middle.end());
+     first.insert(first.end(), last.begin(), last.end());
+     first.insert(first.end(), last.begin(), last.end()); // duplicate is ignored
+@@ -1038,7 +1039,7 @@
+     check(fragmented_sink.tracks.size() == 3,
+           "first/middle/last signalling fragments did not reassemble exactly once");
+ 
+-    std::vector<std::uint8_t> aggregate;
++    aribtlv::storage::Vector<std::uint8_t> aggregate;
+     append_u16(aggregate, pa.size());
+     aggregate.insert(aggregate.end(), pa.begin(), pa.end());
+     append_u16(aggregate, 4);
+@@ -1054,7 +1055,7 @@
+           "aggregated signalling messages were not length-delimited and deduplicated");
+ 
+     const auto mpt_start = static_cast<std::size_t>(8);
+-    std::vector<std::uint8_t> m2{0x80, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> m2{0x80, 0x00, 0x00};
+     append_u16(m2, pa.size() - mpt_start);
+     m2.insert(m2.end(), pa.begin() + static_cast<std::ptrdiff_t>(mpt_start), pa.end());
+     auto m2_stream = signalling_tlv(30, 0, m2);
+@@ -1067,9 +1068,9 @@
+     check(m2_sink.tracks.size() == 3, "M2 section message did not carry its MPT");
+ 
+     auto gap_stream = signalling_tlv(40, 0x40,
+-        std::vector<std::uint8_t>(pa.begin(), pa.begin() + static_cast<std::ptrdiff_t>(first_end)));
++        aribtlv::storage::Vector<std::uint8_t>(pa.begin(), pa.begin() + static_cast<std::ptrdiff_t>(first_end)));
+     const auto gap_last = signalling_tlv(42, 0xc0,
+-        std::vector<std::uint8_t>(pa.begin() + static_cast<std::ptrdiff_t>(first_end), pa.end()));
++        aribtlv::storage::Vector<std::uint8_t>(pa.begin() + static_cast<std::ptrdiff_t>(first_end), pa.end()));
+     const auto recovered = signalling_tlv(43, 0, pa);
+     gap_stream.insert(gap_stream.end(), gap_last.begin(), gap_last.end());
+     gap_stream.insert(gap_stream.end(), recovered.begin(), recovered.end());
+@@ -1141,7 +1142,7 @@
+               sink.data_assets[0].asset_type == "aapp" &&
+               sink.data_assets[0].component_tag == 0x1240 &&
+               sink.data_assets[0].presentation_regions ==
+-                  std::vector<aribtlv::MpuPresentationRegion>{{9, 2, 1}},
++                  aribtlv::storage::Vector<aribtlv::MpuPresentationRegion>{{9, 2, 1}},
+           "MMT application data asset was not exposed");
+     check(sink.signalling_messages.size() == 1 &&
+               sink.signalling_messages[0].message_id == 0x0000 &&
+@@ -1150,7 +1151,7 @@
+     check(sink.tracks[0].codec == aribtlv::Codec::Hevc && sink.tracks[0].timescale == 180000,
+           "HEVC metadata was not parsed from MPT descriptors");
+     check(sink.tracks[0].presentation_regions ==
+-              std::vector<aribtlv::MpuPresentationRegion>{{1, 2, 1}, {2, 3, 4}},
++              aribtlv::storage::Vector<aribtlv::MpuPresentationRegion>{{1, 2, 1}, {2, 3, 4}},
+           "MPU presentation-region descriptor was not exposed on the track");
+     check(sink.tracks[1].codec == aribtlv::Codec::AacLatm && sink.tracks[1].language == "jpn",
+           "AAC-LATM metadata was not parsed from MPT descriptors");
+@@ -1189,33 +1190,33 @@
+ // ARIB STD-B60 Table 9-3's TMD == 0010 branch of Additional_Arib_Subtitle_Info()
+ // is 9 bytes (reference_start_time plus the leap indicator/reserved byte); here
+ // it is cut back to 8, one byte short of the standard.
+-std::vector<std::uint8_t> truncated_subtitle_message() {
+-    std::vector<std::uint8_t> subtitle_descriptors;
++aribtlv::storage::Vector<std::uint8_t> truncated_subtitle_message() {
++    aribtlv::storage::Vector<std::uint8_t> subtitle_descriptors;
+     descriptor(subtitle_descriptors, 0x8011, {0x12, 0x30});
+     descriptor(subtitle_descriptors, 0x8020,
+                {0x00, 0x20, 0x30, 0x08, 'j', 'p', 'n', 0x02, 0x2a, 0x10,
+                 0x00, 0x00, 0x00, 0x05,
+                 0x00, 0x00, 0x00, 0x64, 0x80, 0x00, 0x00, 0x00});
+ 
+-    std::vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x65};
++    aribtlv::storage::Vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x65};
+     append_u16(mpt_body, 0);
+     mpt_body.push_back(1);
+     asset(mpt_body, 0xf330, "stpp", subtitle_descriptors);
+-    std::vector<std::uint8_t> mpt{0x20, 8};
++    aribtlv::storage::Vector<std::uint8_t> mpt{0x20, 8};
+     append_u16(mpt, mpt_body.size());
+     mpt.insert(mpt.end(), mpt_body.begin(), mpt_body.end());
+ 
+-    std::vector<std::uint8_t> pa{0x00, 0x00, 0x00};
++    aribtlv::storage::Vector<std::uint8_t> pa{0x00, 0x00, 0x00};
+     append_u32(pa, 1 + mpt.size());
+     pa.push_back(0);
+     pa.insert(pa.end(), mpt.begin(), mpt.end());
+     return pa;
+ }
+ 
+-std::vector<std::uint8_t> truncated_subtitle_stream() {
++aribtlv::storage::Vector<std::uint8_t> truncated_subtitle_stream() {
+     const auto pa = truncated_subtitle_message();
+     const auto mmtp = signalling_mmtp(1, 0, pa);
+-    std::vector<std::uint8_t> compressed_payload{0x00, 0x10, 0x61};
++    aribtlv::storage::Vector<std::uint8_t> compressed_payload{0x00, 0x10, 0x61};
+     compressed_payload.insert(compressed_payload.end(), mmtp.begin(), mmtp.end());
+     return tlv(0x03, compressed_payload);
+ }
+@@ -1280,7 +1281,7 @@
+               sink.applications[0].present_application_priority &&
+               sink.applications[0].application_priority == 0x7f &&
+               sink.applications[0].transport_protocol_labels ==
+-                  std::vector<std::uint8_t>{0x05} &&
++                  aribtlv::storage::Vector<std::uint8_t>{0x05} &&
+               sink.applications[0].entry_path == "index.html" &&
+               sink.applications[0].transports.size() == 2 &&
+               sink.applications[0].transports[0].label == 0x05 &&
+@@ -1337,10 +1338,10 @@
+     check(sink.mh_ait_snapshots.size() == 1 && sink.applications.size() == 1 &&
+               sink.mh_ait_snapshots.back().applications.size() == 1,
+           "ARIB-HTML5 section 1/1 was incorrectly left waiting for section 0 (snapshots=" +
+-              std::to_string(sink.mh_ait_snapshots.size()) + ", applications=" +
+-              std::to_string(sink.applications.size()) + ", errors=" +
+-              std::to_string(sink.errors.size()) + ", signalling=" +
+-              std::to_string(sink.signalling_messages.size()) + ")");
++              aribtlv::storage::to_string(sink.mh_ait_snapshots.size()) + ", applications=" +
++              aribtlv::storage::to_string(sink.applications.size()) + ", errors=" +
++              aribtlv::storage::to_string(sink.errors.size()) + ", signalling=" +
++              aribtlv::storage::to_string(sink.signalling_messages.size()) + ")");
+ 
+     const auto empty = signalling_tlv(
+         3, 0, application_control_message(1, 1, 11, false));
+@@ -1392,7 +1393,7 @@
+     const auto pa = audio_discovery_message();
+     auto data = signalling_tlv(1, 0, pa);
+     auto updated_pa = pa;
+-    const std::vector<std::uint8_t> first_audio_descriptor{0x80, 0x14, 0x0a, 0xf3, 0x11};
++    const aribtlv::storage::Vector<std::uint8_t> first_audio_descriptor{0x80, 0x14, 0x0a, 0xf3, 0x11};
+     const auto updated_component = std::search(updated_pa.begin(), updated_pa.end(),
+                                                first_audio_descriptor.begin(),
+                                                first_audio_descriptor.end());
+@@ -1435,12 +1436,12 @@
+           "audio descriptor update did not preserve track identity and emit replacement metadata");
+ }
+ 
+-std::vector<std::uint8_t> mmtp_packet(const std::uint16_t packet_id,
++aribtlv::storage::Vector<std::uint8_t> mmtp_packet(const std::uint16_t packet_id,
+                                       const std::uint32_t packet_sequence,
+                                       const std::uint32_t delivery_timestamp,
+                                       const bool random_access,
+-                                      const std::vector<std::uint8_t>& payload) {
+-    std::vector<std::uint8_t> result{
++                                      const aribtlv::storage::Vector<std::uint8_t>& payload) {
++    aribtlv::storage::Vector<std::uint8_t> result{
+         static_cast<std::uint8_t>(random_access ? 1 : 0), 0x00,
+         static_cast<std::uint8_t>(packet_id >> 8U), static_cast<std::uint8_t>(packet_id),
+     };
+@@ -1450,13 +1451,13 @@
+     return result;
+ }
+ 
+-std::vector<std::uint8_t> authenticated_mmtp_packet(
++aribtlv::storage::Vector<std::uint8_t> authenticated_mmtp_packet(
+     const std::uint16_t packet_id, const std::uint32_t packet_sequence,
+     const std::uint32_t delivery_timestamp, const bool random_access,
+-    const std::vector<std::uint8_t>& payload, const std::uint16_t declared_payload_size) {
++    const aribtlv::storage::Vector<std::uint8_t>& payload, const std::uint16_t declared_payload_size) {
+     auto plain = mmtp_packet(packet_id, packet_sequence, delivery_timestamp,
+                              random_access, payload);
+-    std::vector<std::uint8_t> result(plain.begin(), plain.begin() + 12);
++    aribtlv::storage::Vector<std::uint8_t> result(plain.begin(), plain.begin() + 12);
+     result[0] = static_cast<std::uint8_t>(result[0] | 0x02U);
+     result.insert(result.end(), {
+         0x00, 0x00, 0x00, 0x07, // multi-type extension
+@@ -1470,10 +1471,10 @@
+     return result;
+ }
+ 
+-std::vector<std::uint8_t> mpu_payload(const std::uint32_t mpu_sequence,
+-                                      const std::vector<std::uint8_t>& mfu,
++aribtlv::storage::Vector<std::uint8_t> mpu_payload(const std::uint32_t mpu_sequence,
++                                      const aribtlv::storage::Vector<std::uint8_t>& mfu,
+                                       const std::uint32_t sample_number = 0) {
+-    std::vector<std::uint8_t> result;
++    aribtlv::storage::Vector<std::uint8_t> result;
+     append_u16(result, 6 + 14 + mfu.size());
+     result.push_back(0x28);
+     result.push_back(0);
+@@ -1489,10 +1490,10 @@
+ 
+ // Non-timed MFU: fragment_type=2, timed=0. Its 4-byte header carries an opaque
+ // item_id, not an MMT sample_number, per the MMTP/MPU wire format.
+-std::vector<std::uint8_t> non_timed_mpu_payload(const std::uint32_t mpu_sequence,
+-                                                const std::vector<std::uint8_t>& mfu,
++aribtlv::storage::Vector<std::uint8_t> non_timed_mpu_payload(const std::uint32_t mpu_sequence,
++                                                const aribtlv::storage::Vector<std::uint8_t>& mfu,
+                                                 const std::uint32_t item_id = 0) {
+-    std::vector<std::uint8_t> result;
++    aribtlv::storage::Vector<std::uint8_t> result;
+     append_u16(result, 6 + 4 + mfu.size());
+     result.push_back(0x20);
+     result.push_back(0);
+@@ -1502,17 +1503,17 @@
+     return result;
+ }
+ 
+-std::vector<std::uint8_t> fragmented_mpu_payload(const std::uint32_t mpu_sequence,
++aribtlv::storage::Vector<std::uint8_t> fragmented_mpu_payload(const std::uint32_t mpu_sequence,
+                                                  const std::uint8_t fragmentation,
+-                                                 const std::vector<std::uint8_t>& piece) {
++                                                 const aribtlv::storage::Vector<std::uint8_t>& piece) {
+     auto result = mpu_payload(mpu_sequence, piece);
+     result[2] = static_cast<std::uint8_t>(0x28U | (fragmentation << 1U));
+     return result;
+ }
+ 
+-std::vector<std::uint8_t> tlv_for_mmtp(const std::uint16_t context_id,
+-                                       const std::vector<std::uint8_t>& mmtp) {
+-    std::vector<std::uint8_t> payload{
++aribtlv::storage::Vector<std::uint8_t> tlv_for_mmtp(const std::uint16_t context_id,
++                                       const aribtlv::storage::Vector<std::uint8_t>& mmtp) {
++    aribtlv::storage::Vector<std::uint8_t> payload{
+         static_cast<std::uint8_t>((context_id << 4U) >> 8U),
+         static_cast<std::uint8_t>(context_id << 4U), 0x61,
+     };
+@@ -1554,10 +1555,10 @@
+           "out-of-bounds authenticated MMTP payload length was accepted");
+ }
+ 
+-void append_video_access_unit(std::vector<std::uint8_t>& stream,
++void append_video_access_unit(aribtlv::storage::Vector<std::uint8_t>& stream,
+                               const std::uint32_t first_packet_sequence) {
+     const auto add_video = [&](const std::uint32_t sequence, const bool rap,
+-                               const std::vector<std::uint8_t>& mfu) {
++                               const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf300, sequence, 100U << 16U, rap, mpu_payload(1, mfu)));
+         stream.insert(stream.end(), packet.begin(), packet.end());
+@@ -1570,7 +1571,7 @@
+ void test_codec_output_and_timeline() {
+     auto stream = discovery_stream();
+     auto add_media = [&](const std::uint16_t packet_id, const std::uint32_t packet_sequence,
+-                         const bool rap, const std::vector<std::uint8_t>& mfu) {
++                         const bool rap, const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(packet_id, packet_sequence, 100U << 16U, rap,
+                            mpu_payload(1, mfu)));
+@@ -1603,11 +1604,11 @@
+         return unit.codec == aribtlv::Codec::Ttml;
+     });
+     check(video != sink.access_units.end() &&
+-              video->data == std::vector<std::uint8_t>({0, 0, 1, 0x46, 0x01,
++              video->data == aribtlv::storage::Vector<std::uint8_t>({0, 0, 1, 0x46, 0x01,
+                                                         0, 0, 1, 0x02, 0x01, 0x80}),
+           "HEVC MFUs were not assembled into one Annex-B access unit");
+     check(audio != sink.access_units.end() &&
+-              audio->data == std::vector<std::uint8_t>({0x56, 0xe0, 0x02, 0x11, 0x22}),
++              audio->data == aribtlv::storage::Vector<std::uint8_t>({0x56, 0xe0, 0x02, 0x11, 0x22}),
+           "AAC MFU was not wrapped in a valid LOAS header");
+     const auto second_audio = std::find_if(audio + 1, sink.access_units.end(), [](const auto& unit) {
+         return unit.codec == aribtlv::Codec::AacLatm;
+@@ -1615,7 +1616,7 @@
+     check(second_audio != sink.access_units.end() && second_audio->pts.value == 3000,
+           "multi-AU timestamp offsets were not applied in presentation order");
+     check(subtitle != sink.access_units.end() &&
+-              subtitle->data == std::vector<std::uint8_t>({'a', 'b', 'c'}),
++              subtitle->data == aribtlv::storage::Vector<std::uint8_t>({'a', 'b', 'c'}),
+           "TTML document was not separated from its resource subsamples");
+     check(subtitle != sink.access_units.end() && subtitle->component_tag == 0x1230 &&
+               subtitle->subtitle_timing_mode == std::optional<std::uint8_t>{2},
+@@ -1623,7 +1624,7 @@
+     check(subtitle != sink.access_units.end() && subtitle->subtitle_resources.size() == 1 &&
+               subtitle->subtitle_resources[0].subsample_number == 1 &&
+               subtitle->subtitle_resources[0].data_type == 1 &&
+-              subtitle->subtitle_resources[0].data == std::vector<std::uint8_t>({'d', 'e', 'f'}),
++              subtitle->subtitle_resources[0].data == aribtlv::storage::Vector<std::uint8_t>({'d', 'e', 'f'}),
+           "TTML resource subsample metadata was not preserved");
+     check(video->pts.value == 0 && video->dts.value == 0,
+           "first selected media timestamp was not normalized to zero");
+@@ -1644,7 +1645,7 @@
+ 
+ void test_timestamp_overflow_rejection() {
+     auto pa = discovery_message();
+-    const std::vector<std::uint8_t> timestamp_pattern{0x00, 0x01, 0x0c, 0, 0, 0, 1};
++    const aribtlv::storage::Vector<std::uint8_t> timestamp_pattern{0x00, 0x01, 0x0c, 0, 0, 0, 1};
+     const auto first_timestamp = std::search(pa.begin(), pa.end(),
+                                              timestamp_pattern.begin(), timestamp_pattern.end());
+     check(first_timestamp != pa.end(), "test fixture has no video timestamp descriptor");
+@@ -1655,7 +1656,7 @@
+     for (std::size_t index = 0; index < 4; ++index) pa[timestamp_index + 7 + index] = 0xff;
+     for (std::size_t index = 4; index < 8; ++index) pa[timestamp_index + 7 + index] = 0x00;
+ 
+-    const std::vector<std::uint8_t> extended_tag{0x80, 0x26};
++    const aribtlv::storage::Vector<std::uint8_t> extended_tag{0x80, 0x26};
+     const auto audio_extended = std::search(second_timestamp, pa.end(),
+                                             extended_tag.begin(), extended_tag.end());
+     check(audio_extended != pa.end(), "test fixture has no audio extended timestamp descriptor");
+@@ -1666,7 +1667,7 @@
+     const auto repeated_signalling = signalling_tlv(2, 0, pa);
+     stream.insert(stream.end(), repeated_signalling.begin(), repeated_signalling.end());
+     auto add_media = [&](const std::uint16_t packet_id, const std::uint32_t sequence,
+-                         const bool rap, const std::vector<std::uint8_t>& mfu) {
++                         const bool rap, const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(packet_id, sequence, 100U << 16U, rap, mpu_payload(1, mfu)));
+         stream.insert(stream.end(), packet.begin(), packet.end());
+@@ -1718,7 +1719,7 @@
+         10, 0, video_discovery_message(2));
+     demuxer.push(next_mpu_signalling.data(), next_mpu_signalling.size());
+     auto add_video = [&](const std::uint32_t sequence, const bool rap,
+-                         const std::vector<std::uint8_t>& mfu) {
++                         const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf300, sequence, 100U << 16U, rap, mpu_payload(2, mfu)));
+         demuxer.push(packet.data(), packet.size());
+@@ -1742,22 +1743,22 @@
+     auto stream = prefix;
+     const auto first = signalling_tlv(
+         10, 0x40,
+-        std::vector<std::uint8_t>(pa.begin(),
++        aribtlv::storage::Vector<std::uint8_t>(pa.begin(),
+                                   pa.begin() + static_cast<std::ptrdiff_t>(first_end)));
+     const auto middle = signalling_tlv(
+         11, 0x80,
+-        std::vector<std::uint8_t>(pa.begin() + static_cast<std::ptrdiff_t>(first_end),
++        aribtlv::storage::Vector<std::uint8_t>(pa.begin() + static_cast<std::ptrdiff_t>(first_end),
+                                   pa.begin() + static_cast<std::ptrdiff_t>(middle_end)));
+     const auto last = signalling_tlv(
+         12, 0xc0,
+-        std::vector<std::uint8_t>(pa.begin() + static_cast<std::ptrdiff_t>(middle_end),
++        aribtlv::storage::Vector<std::uint8_t>(pa.begin() + static_cast<std::ptrdiff_t>(middle_end),
+                                   pa.end()));
+     stream.insert(stream.end(), first.begin(), first.end());
+     stream.insert(stream.end(), middle.begin(), middle.end());
+     stream.insert(stream.end(), last.begin(), last.end());
+ 
+     auto add_video = [&](const std::uint32_t sequence, const bool rap,
+-                         const std::vector<std::uint8_t>& mfu) {
++                         const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf300, sequence, 100U << 16U, rap, mpu_payload(1, mfu)));
+         stream.insert(stream.end(), packet.begin(), packet.end());
+@@ -1798,7 +1799,7 @@
+     const auto original_track_callbacks = sink.tracks.size();
+ 
+     auto shifted_pa = discovery_message();
+-    const std::vector<std::uint8_t> timestamp_pattern{0x00, 0x01, 0x0c, 0, 0, 0, 1};
++    const aribtlv::storage::Vector<std::uint8_t> timestamp_pattern{0x00, 0x01, 0x0c, 0, 0, 0, 1};
+     const auto video_timestamp = std::search(shifted_pa.begin(), shifted_pa.end(),
+                                              timestamp_pattern.begin(), timestamp_pattern.end());
+     check(video_timestamp != shifted_pa.end(), "shifted fixture has no video timestamp");
+@@ -1860,7 +1861,7 @@
+     demuxer.selectTrack(aribtlv::TrackKind::Video, video_track);
+ 
+     auto shifted_pa = discovery_message();
+-    const std::vector<std::uint8_t> timestamp_pattern{0x00, 0x01, 0x0c, 0, 0, 0, 1};
++    const aribtlv::storage::Vector<std::uint8_t> timestamp_pattern{0x00, 0x01, 0x0c, 0, 0, 0, 1};
+     const auto video_timestamp = std::search(shifted_pa.begin(), shifted_pa.end(),
+                                              timestamp_pattern.begin(), timestamp_pattern.end());
+     check(video_timestamp != shifted_pa.end(), "track-switch fixture has no video timestamp");
+@@ -1894,7 +1895,7 @@
+ void test_hevc_irap_detection_without_mmtp_rap() {
+     auto stream = discovery_stream();
+     const auto add_video = [&](const std::uint32_t sequence,
+-                               const std::vector<std::uint8_t>& mfu) {
++                               const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf300, sequence, 100U << 16U, false, mpu_payload(1, mfu)));
+         stream.insert(stream.end(), packet.begin(), packet.end());
+@@ -1927,7 +1928,7 @@
+ 
+     auto restarted = discovery_stream();
+     const auto add_video = [&](const std::uint32_t sequence, const bool rap,
+-                               const std::vector<std::uint8_t>& mfu) {
++                               const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf300, sequence, 100U << 16U, rap,
+                            mpu_payload(1, mfu)));
+@@ -1961,7 +1962,7 @@
+         });
+     check(restarted_video_count == 1 && video != sink.access_units.end(),
+           "reposition emitted an orphan HEVC IRAP continuation as an access unit");
+-    check(video->data == std::vector<std::uint8_t>(
++    check(video->data == aribtlv::storage::Vector<std::uint8_t>(
+               {0, 0, 1, 0x4e, 0x01, 0, 0, 1, 0x2a, 0x01, 0x80}) &&
+               video->random_access && video->discontinuity &&
+               video->input_offset == source_offset + complete_picture_offset,
+@@ -1973,7 +1974,7 @@
+     auto stream = signalling_tlv(1, 0, pa);
+     const auto first_checkpoint = static_cast<std::uint64_t>(0);
+     const auto add_video = [&](const std::uint32_t sequence,
+-                               const std::vector<std::uint8_t>& mfu) {
++                               const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf300, sequence, 100U << 16U, false, mpu_payload(1, mfu)));
+         stream.insert(stream.end(), packet.begin(), packet.end());
+@@ -2010,7 +2011,7 @@
+                   metadata_only_signalling.end());
+ 
+     const auto add_video = [&](const std::uint32_t sequence,
+-                               const std::vector<std::uint8_t>& mfu) {
++                               const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf300, sequence, 100U << 16U, false,
+                            mpu_payload(1, mfu)));
+@@ -2052,14 +2053,14 @@
+     // presentation-timeline origin, so the remaining assertions can compare
+     // directly against the raw per-AU descriptor offsets below. pts_offsets is
+     // uniform, as required for pts_offset_type == 2 (see emit_access_unit()).
+-    const std::vector<std::uint16_t> dts_pts_offsets{0, 20, 30, 40};
+-    const std::vector<std::uint16_t> pts_offsets{111, 111, 111, 111};
++    const aribtlv::storage::Vector<std::uint16_t> dts_pts_offsets{0, 20, 30, 40};
++    const aribtlv::storage::Vector<std::uint16_t> pts_offsets{111, 111, 111, 111};
+     auto stream = signalling_tlv(
+         1, 0, video_discovery_message_with_offsets(1, dts_pts_offsets, pts_offsets));
+ 
+     std::uint32_t sequence = 1;
+     const auto add_mfu = [&](const std::uint32_t sample_number, const bool rap,
+-                             const std::vector<std::uint8_t>& mfu) {
++                             const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf300, sequence++, 100U << 16U, rap,
+                            mpu_payload(1, mfu, sample_number)));
+@@ -2078,7 +2079,7 @@
+     demuxer.push(stream.data(), stream.size());
+     demuxer.flush();
+ 
+-    std::vector<const aribtlv::AccessUnit*> video;
++    aribtlv::storage::Vector<const aribtlv::AccessUnit*> video;
+     for (const auto& unit : sink.access_units) {
+         if (unit.codec == aribtlv::Codec::Hevc) video.push_back(&unit);
+     }
+@@ -2093,15 +2094,15 @@
+ }
+ 
+ void test_mpu_au_count_mismatch_flags_discontinuity() {
+-    const std::vector<std::uint16_t> dts_pts_offsets{10, 20};
+-    const std::vector<std::uint16_t> pts_offsets{111, 222};
++    const aribtlv::storage::Vector<std::uint16_t> dts_pts_offsets{10, 20};
++    const aribtlv::storage::Vector<std::uint16_t> pts_offsets{111, 222};
+     auto stream = signalling_tlv(
+         1, 0, video_discovery_message_with_offsets(1, dts_pts_offsets, pts_offsets));
+     const auto next_mpu_signalling = signalling_tlv(2, 0, video_discovery_message(2));
+ 
+     std::uint32_t sequence = 1;
+     const auto add_mfu = [&](const std::uint32_t mpu_sequence, const std::uint32_t sample_number,
+-                             const bool rap, const std::vector<std::uint8_t>& mfu) {
++                             const bool rap, const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf300, sequence++, 100U << 16U, rap,
+                            mpu_payload(mpu_sequence, mfu, sample_number)));
+@@ -2134,14 +2135,14 @@
+ }
+ 
+ void test_non_timed_media_mfu_ignores_opaque_header_as_sample_number() {
+-    const std::vector<std::uint16_t> dts_pts_offsets{0, 20};
+-    const std::vector<std::uint16_t> pts_offsets{111, 111};
++    const aribtlv::storage::Vector<std::uint16_t> dts_pts_offsets{0, 20};
++    const aribtlv::storage::Vector<std::uint16_t> pts_offsets{111, 111};
+     auto stream = signalling_tlv(
+         1, 0, video_discovery_message_with_offsets(1, dts_pts_offsets, pts_offsets));
+ 
+     std::uint32_t sequence = 1;
+     const auto add_mfu = [&](const std::uint32_t item_id, const bool rap,
+-                             const std::vector<std::uint8_t>& mfu) {
++                             const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf300, sequence++, 100U << 16U, rap,
+                            non_timed_mpu_payload(1, mfu, item_id)));
+@@ -2161,7 +2162,7 @@
+     demuxer.push(stream.data(), stream.size());
+     demuxer.flush();
+ 
+-    std::vector<const aribtlv::AccessUnit*> video;
++    aribtlv::storage::Vector<const aribtlv::AccessUnit*> video;
+     for (const auto& unit : sink.access_units) {
+         if (unit.codec == aribtlv::Codec::Hevc) video.push_back(&unit);
+     }
+@@ -2174,14 +2175,14 @@
+ }
+ 
+ void test_aac_extended_timestamp_indexed_by_sample_number() {
+-    const std::vector<std::uint16_t> dts_pts_offsets{0, 20, 30, 40};
+-    const std::vector<std::uint16_t> pts_offsets{111, 111, 111, 111};
++    const aribtlv::storage::Vector<std::uint16_t> dts_pts_offsets{0, 20, 30, 40};
++    const aribtlv::storage::Vector<std::uint16_t> pts_offsets{111, 111, 111, 111};
+     auto stream = signalling_tlv(
+         1, 0, audio_discovery_message_with_offsets(1, dts_pts_offsets, pts_offsets));
+ 
+     std::uint32_t sequence = 1;
+     const auto add_mfu = [&](const std::uint32_t sample_number,
+-                             const std::vector<std::uint8_t>& mfu) {
++                             const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf310, sequence++, 100U << 16U, false,
+                            mpu_payload(1, mfu, sample_number)));
+@@ -2197,7 +2198,7 @@
+     demuxer.push(stream.data(), stream.size());
+     demuxer.flush();
+ 
+-    std::vector<const aribtlv::AccessUnit*> audio;
++    aribtlv::storage::Vector<const aribtlv::AccessUnit*> audio;
+     for (const auto& unit : sink.access_units) {
+         if (unit.codec == aribtlv::Codec::AacLatm) audio.push_back(&unit);
+     }
+@@ -2218,14 +2219,14 @@
+     // Delivering sample_number 4 before 2 therefore produces a decreasing
+     // dts_offset that the guard must reject; sample_number 5 afterward proves
+     // the following access unit is still emitted, marked discontinuous.
+-    const std::vector<std::uint16_t> dts_pts_offsets{0, 20, 30, 40, 50};
+-    const std::vector<std::uint16_t> pts_offsets{111, 111, 111, 111, 111};
++    const aribtlv::storage::Vector<std::uint16_t> dts_pts_offsets{0, 20, 30, 40, 50};
++    const aribtlv::storage::Vector<std::uint16_t> pts_offsets{111, 111, 111, 111, 111};
+     auto stream = signalling_tlv(
+         1, 0, video_discovery_message_with_offsets(1, dts_pts_offsets, pts_offsets));
+ 
+     std::uint32_t sequence = 1;
+     const auto add_mfu = [&](const std::uint32_t sample_number, const bool rap,
+-                             const std::vector<std::uint8_t>& mfu) {
++                             const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf300, sequence++, 100U << 16U, rap,
+                            mpu_payload(1, mfu, sample_number)));
+@@ -2245,7 +2246,7 @@
+     demuxer.push(stream.data(), stream.size());
+     demuxer.flush();
+ 
+-    std::vector<const aribtlv::AccessUnit*> video;
++    aribtlv::storage::Vector<const aribtlv::AccessUnit*> video;
+     for (const auto& unit : sink.access_units) {
+         if (unit.codec == aribtlv::Codec::Hevc) video.push_back(&unit);
+     }
+@@ -2267,14 +2268,14 @@
+     // and the second AU's VCL NAL has first_slice_segment_in_pic_flag CLEAR
+     // (the top bit of its third byte is 0), so the other three boundary
+     // terms all stay false. Only the sample_number change can split them.
+-    const std::vector<std::uint16_t> dts_pts_offsets{0, 20};
+-    const std::vector<std::uint16_t> pts_offsets{111, 111};
++    const aribtlv::storage::Vector<std::uint16_t> dts_pts_offsets{0, 20};
++    const aribtlv::storage::Vector<std::uint16_t> pts_offsets{111, 111};
+     auto stream = signalling_tlv(
+         1, 0, video_discovery_message_with_offsets(1, dts_pts_offsets, pts_offsets));
+ 
+     std::uint32_t sequence = 1;
+     const auto add_mfu = [&](const std::uint32_t sample_number, const bool rap,
+-                             const std::vector<std::uint8_t>& mfu) {
++                             const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf300, sequence++, 100U << 16U, rap,
+                            mpu_payload(1, mfu, sample_number)));
+@@ -2290,7 +2291,7 @@
+     demuxer.push(stream.data(), stream.size());
+     demuxer.flush();
+ 
+-    std::vector<const aribtlv::AccessUnit*> video;
++    aribtlv::storage::Vector<const aribtlv::AccessUnit*> video;
+     for (const auto& unit : sink.access_units) {
+         if (unit.codec == aribtlv::Codec::Hevc) video.push_back(&unit);
+     }
+@@ -2311,18 +2312,18 @@
+     // decode-order prefix sums the same constant regardless of order (see the
+     // citation above MmtpParser::emit_access_unit).
+     const std::uint8_t au_count = 3;
+-    const std::vector<std::uint16_t> dts_pts_offsets(au_count, 0);
+-    const std::vector<std::uint16_t> pts_offsets(au_count, 3000);
++    const aribtlv::storage::Vector<std::uint16_t> dts_pts_offsets(au_count, 0);
++    const aribtlv::storage::Vector<std::uint16_t> pts_offsets(au_count, 3000);
+ 
+     struct Emitted {
+         std::int64_t dts = 0;
+         std::int64_t pts = 0;
+     };
+-    const auto run = [](std::vector<std::uint8_t> discovery) {
++    const auto run = [](aribtlv::storage::Vector<std::uint8_t> discovery) {
+         auto stream = signalling_tlv(1, 0, std::move(discovery));
+         std::uint32_t sequence = 1;
+         const auto add_mfu = [&](const std::uint32_t sample_number, const bool rap,
+-                                 const std::vector<std::uint8_t>& mfu) {
++                                 const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+             const auto packet = tlv_for_mmtp(
+                 1, mmtp_packet(0xf300, sequence++, 100U << 16U, rap,
+                                mpu_payload(1, mfu, sample_number)));
+@@ -2340,7 +2341,7 @@
+         demuxer.push(stream.data(), stream.size());
+         demuxer.flush();
+ 
+-        std::vector<Emitted> emitted;
++        aribtlv::storage::Vector<Emitted> emitted;
+         for (const auto& unit : sink.access_units) {
+             if (unit.codec == aribtlv::Codec::Hevc) {
+                 emitted.push_back(Emitted{unit.dts.value, unit.pts.value});
+@@ -2366,14 +2367,14 @@
+     // emit_access_unit() can no longer recover presentation order from a
+     // decode-order prefix sum, and must drop the access units instead of
+     // silently reusing the (wrong) pts_offset_type == 1 arithmetic.
+-    const std::vector<std::uint16_t> dts_pts_offsets{0, 10, 20};
+-    const std::vector<std::uint16_t> pts_offsets{111, 222, 333};
++    const aribtlv::storage::Vector<std::uint16_t> dts_pts_offsets{0, 10, 20};
++    const aribtlv::storage::Vector<std::uint16_t> pts_offsets{111, 222, 333};
+     auto stream = signalling_tlv(
+         1, 0, video_discovery_message_with_offsets(1, dts_pts_offsets, pts_offsets));
+ 
+     std::uint32_t sequence = 1;
+     const auto add_mfu = [&](const std::uint32_t sample_number, const bool rap,
+-                             const std::vector<std::uint8_t>& mfu) {
++                             const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf300, sequence++, 100U << 16U, rap,
+                            mpu_payload(1, mfu, sample_number)));
+@@ -2407,13 +2408,13 @@
+ void test_pts_offset_type_3_is_rejected() {
+     // pts_offset_type == 3 is reserved by TR-B39 Table 34.1-72 and must not be
+     // silently treated as though every access unit shares one decode timestamp.
+-    const std::vector<std::uint16_t> dts_pts_offsets{0, 20};
++    const aribtlv::storage::Vector<std::uint16_t> dts_pts_offsets{0, 20};
+     auto stream = signalling_tlv(
+         1, 0, video_discovery_message_with_reserved_pts_offset_type(1, dts_pts_offsets));
+ 
+     std::uint32_t sequence = 1;
+     const auto add_mfu = [&](const std::uint32_t sample_number, const bool rap,
+-                             const std::vector<std::uint8_t>& mfu) {
++                             const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf300, sequence++, 100U << 16U, rap,
+                            mpu_payload(1, mfu, sample_number)));
+@@ -2460,7 +2461,7 @@
+ 
+     std::uint32_t sequence = 1;
+     const auto add_mfu = [&](const std::uint32_t mpu_sequence,
+-                             const std::vector<std::uint8_t>& mfu) {
++                             const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf310, sequence++, 100U << 16U, false, mpu_payload(mpu_sequence, mfu)));
+         stream.insert(stream.end(), packet.begin(), packet.end());
+@@ -2478,7 +2479,7 @@
+     demuxer.push(stream.data(), stream.size());
+     demuxer.flush();
+ 
+-    std::vector<const aribtlv::AccessUnit*> audio;
++    aribtlv::storage::Vector<const aribtlv::AccessUnit*> audio;
+     for (const auto& unit : sink.access_units) {
+         if (unit.codec == aribtlv::Codec::AacLatm) audio.push_back(&unit);
+     }
+@@ -2510,7 +2511,7 @@
+ 
+     std::uint32_t sequence = 1;
+     const auto add_mfu = [&](const std::uint32_t mpu_sequence,
+-                             const std::vector<std::uint8_t>& mfu) {
++                             const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf310, sequence++, 100U << 16U, false, mpu_payload(mpu_sequence, mfu)));
+         stream.insert(stream.end(), packet.begin(), packet.end());
+@@ -2528,7 +2529,7 @@
+     demuxer.push(stream.data(), stream.size());
+     demuxer.flush();
+ 
+-    std::vector<const aribtlv::AccessUnit*> audio;
++    aribtlv::storage::Vector<const aribtlv::AccessUnit*> audio;
+     for (const auto& unit : sink.access_units) {
+         if (unit.codec == aribtlv::Codec::AacLatm) audio.push_back(&unit);
+     }
+@@ -2556,7 +2557,7 @@
+ 
+     std::uint32_t sequence = 1;
+     const auto add_mfu = [&](const std::uint32_t mpu_sequence,
+-                             const std::vector<std::uint8_t>& mfu) {
++                             const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(0xf310, sequence++, 100U << 16U, false, mpu_payload(mpu_sequence, mfu)));
+         stream.insert(stream.end(), packet.begin(), packet.end());
+@@ -2572,7 +2573,7 @@
+     demuxer.push(stream.data(), stream.size());
+     demuxer.flush();
+ 
+-    std::vector<const aribtlv::AccessUnit*> audio;
++    aribtlv::storage::Vector<const aribtlv::AccessUnit*> audio;
+     for (const auto& unit : sink.access_units) {
+         if (unit.codec == aribtlv::Codec::AacLatm) audio.push_back(&unit);
+     }
+diff --git a/tests/recording_tests.cpp b/tests/recording_tests.cpp
+--- a/tests/recording_tests.cpp
++++ b/tests/recording_tests.cpp
+@@ -1,3 +1,4 @@
++#include <aribtlv/allocation.hpp>
+ #include <aribtlv/recording.hpp>
+ #include <aribtlv/duration_probe.hpp>
+ 
+@@ -8,12 +9,12 @@
+ 
+ namespace {
+ 
+-[[noreturn]] void fail(const std::string& message) {
++[[noreturn]] void fail(const aribtlv::storage::String& message) {
+     std::cerr << "FAIL: " << message << '\n';
+     std::exit(1);
+ }
+ 
+-void check(const bool condition, const std::string& message) {
++void check(const bool condition, const aribtlv::storage::String& message) {
+     if (!condition) fail(message);
+ }
+ 
+@@ -106,7 +107,7 @@
+     check(request.has_value() && request->offset == 0 && request->length == 10,
+           "duration probe did not request its initial head range");
+     const auto generation = request->generation;
+-    const std::vector<std::uint8_t> garbage(40, 0x55);
++    const aribtlv::storage::Vector<std::uint8_t> garbage(40, 0x55);
+     check(!probe.pushRange(request->request_id + 1, 0, garbage.data(), 10, true) &&
+               probe.state() == aribtlv::DurationProbeState::NeedRange,
+           "stale duration response changed the active request");

@@ -1,6 +1,7 @@
 module KirinoAppleBridge {
     header "KirinoInputBridge.h"
     header "KirinoFrameBridge.h"
+    header "KirinoVideoScaler.h"
     header "KirinoFailureDetail.h"
     header "KirinoMediaWorker.h"
     header "KirinoCaptions.h"

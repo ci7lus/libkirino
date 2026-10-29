@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "../../support/check.hpp"
+#include "../../support/mmt_fixture.hpp"
+#include <aribtlv/demuxer.hpp>
+#include <memory_resource>
+#include <span>
+#include <string_view>
+
+namespace {
+constexpr size_t message_header = 5, section_header = 14;
+
+aribtlv::Limits information_limits() {
+  aribtlv::Limits limits;
+  limits.collection_policy = aribtlv::CollectionPolicy::Information;
+  limits.collect_application_resources = false;
+  return limits;
+}
+
+uint32_t crc(std::span<const uint8_t> bytes) {
+  uint32_t value = 0xffffffff;
+  for (const auto byte : bytes) {
+    value ^= uint32_t(byte) << 24;
+    for (unsigned bit = 0; bit < 8; ++bit)
+      value = (value << 1) ^ (value & 0x80000000 ? 0x04c11db7 : 0);
+  }
+  return value;
+}
+
+void seal(std::vector<uint8_t> &message) {
+  CHECK(message.size() >= message_header + section_header + 4);
+  const auto size = message.size() - message_header;
+  message[3] = uint8_t(size >> 8);
+  message[4] = uint8_t(size);
+  message[message_header + 1] = uint8_t(0xf0 | ((size - 3) >> 8));
+  message[message_header + 2] = uint8_t(size - 3);
+  const auto checksum = crc(std::span(message).subspan(message_header, size - 4));
+  for (size_t i = 0; i < 4; ++i)
+    message[message.size() - 4 + i] = uint8_t(checksum >> (24 - 8 * i));
+  CHECK_EQ(crc(std::span(message).subspan(message_header)), 0u);
+}
+
+struct Sink final : aribtlv::Sink {
+  size_t events = 0;
+  size_t sections = 0, section_events = 0;
+  size_t units = 0;
+  size_t resource_errors = 0;
+  uint16_t last_event = 0;
+
+  void onService(const aribtlv::ServiceInfo &) override {}
+
+  void onTrack(const aribtlv::TrackInfo &) override {}
+
+  void onAccessUnit(aribtlv::AccessUnit &&) override { ++units; }
+
+  void onError(const aribtlv::Error &error) override {
+    if (error.code == aribtlv::ErrorCode::ResourceLimit)
+      ++resource_errors;
+  }
+
+  void onEventInfo(const aribtlv::EventInfo &event) override {
+    ++events;
+    last_event = event.event_id;
+  }
+
+  void onMhEitSection(const aribtlv::MhEitSection &section) override {
+    ++sections;
+    section_events = section.events.size();
+  }
+};
+
+auto wire(uint32_t sequence, const std::vector<uint8_t> &message) {
+  auto bytes = mmt_fixture::signalling_tlv(sequence, 0, message);
+  const auto boundary = mmt_fixture::tlv(0xff, {0xff, 0xff});
+  bytes.insert(bytes.end(), boundary.begin(), boundary.end());
+  return bytes;
+}
+
+size_t delivered(const std::vector<uint8_t> &message) {
+  Sink sink;
+  aribtlv::Demuxer parser(sink, information_limits());
+  const auto bytes = wire(1, message);
+  parser.push(bytes.data(), bytes.size());
+  parser.flush();
+  return sink.events;
+}
+
+void checksum_only_corruption_is_rejected() {
+  auto message = mmt_fixture::mh_eit_message();
+  seal(message);
+  CHECK_EQ(delivered(message), 1u);
+  message.back() ^= 1;
+  CHECK_EQ(delivered(message), 0u);
+}
+
+void malformed_later_event_cannot_publish_an_earlier_event() {
+  auto message = mmt_fixture::mh_eit_message();
+  message.insert(message.end() - 4, 0xff);
+  seal(message);
+  CHECK_EQ(delivered(message), 0u);
+}
+
+class RequestedBytes final : public std::pmr::memory_resource {
+  size_t bytes_ = 0;
+  static constexpr size_t limit = 256 * 1024;
+
+  void *do_allocate(size_t bytes, size_t alignment) override {
+    if (bytes > limit - bytes_)
+      throw std::bad_alloc{};
+    auto *result = std::pmr::new_delete_resource()->allocate(bytes, alignment);
+    bytes_ += bytes;
+    return result;
+  }
+
+  void do_deallocate(void *pointer, size_t bytes, size_t alignment) override {
+    bytes_ -= bytes;
+    std::pmr::new_delete_resource()->deallocate(pointer, bytes, alignment);
+  }
+
+  bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override {
+    return this == &other;
+  }
+
+public:
+  size_t bytes() const { return bytes_; }
+};
+
+void healthy_event_replacement_reclaims_old_event_ids() {
+  auto resource = std::make_shared<RequestedBytes>();
+  Sink sink;
+  {
+    aribtlv::Demuxer parser(sink, information_limits(), resource);
+    auto message = mmt_fixture::mh_eit_message();
+    size_t baseline = 0;
+    for (size_t i = 0; i < 1000; ++i) {
+      message[message_header + section_header] = uint8_t(i >> 8);
+      message[message_header + section_header + 1] = uint8_t(i);
+      message[message_header + 5] = uint8_t(0xc1 | ((i % 32) << 1));
+      seal(message);
+      const auto bytes = wire(uint32_t(i + 1), message);
+      parser.push(bytes.data(), bytes.size());
+      if (!i)
+        baseline = resource->bytes();
+      CHECK_LE(resource->bytes(), baseline + 16 * 1024);
+    }
+    parser.flush();
+    CHECK_EQ(sink.events, 1000u);
+    CHECK_EQ(sink.last_event, 999u);
+  }
+  CHECK_EQ(resource->bytes(), 0u);
+}
+
+void complete_empty_section_replaces_previous_events() {
+  Sink sink;
+  aribtlv::Demuxer parser(sink, information_limits());
+  auto message = mmt_fixture::mh_eit_message();
+  seal(message);
+  auto bytes = wire(1, message);
+  parser.push(bytes.data(), bytes.size());
+  CHECK_EQ(sink.sections, 1u);
+  CHECK_EQ(sink.section_events, 1u);
+  message.resize(message_header + section_header + 4);
+  message[message_header + 5] = 0xc9;
+  seal(message);
+  bytes = wire(2, message);
+  parser.push(bytes.data(), bytes.size());
+  parser.flush();
+  CHECK_EQ(sink.sections, 2u);
+  CHECK_EQ(sink.section_events, 0u);
+}
+
+void information_mode_does_not_assemble_media() {
+  auto resource = std::make_shared<RequestedBytes>();
+  Sink sink;
+  {
+    aribtlv::Demuxer parser(sink, information_limits(), resource);
+    const auto initial = mmt_fixture::discovery_stream();
+    parser.push(initial.data(), initial.size());
+    const auto baseline = resource->bytes();
+    const std::vector<uint8_t> large_fragment(60000, 0x55);
+    for (uint32_t sequence = 1; sequence <= 20; ++sequence) {
+      const auto payload =
+          mmt_fixture::fragmented_mpu_payload(1, sequence == 1 ? 1 : 2, large_fragment);
+      const auto bytes = mmt_fixture::tlv_for_mmtp(
+          1, mmt_fixture::mmtp_packet(0xf300, sequence, 100U << 16U, sequence == 1, payload));
+      parser.push(bytes.data(), bytes.size());
+      CHECK_LE(resource->bytes(), baseline + 16 * 1024);
+    }
+    parser.flush();
+    CHECK_EQ(sink.units, 0u);
+  }
+  CHECK_EQ(resource->bytes(), 0u);
+}
+
+void unwanted_messages_do_not_consume_signalling_slots() {
+  auto resource = std::make_shared<RequestedBytes>();
+  Sink sink;
+  {
+    aribtlv::Demuxer parser(sink, information_limits(), resource);
+    const auto initial = mmt_fixture::discovery_stream();
+    parser.push(initial.data(), initial.size());
+    const auto baseline = resource->bytes();
+    std::vector<uint8_t> continuation(60000, 0x55);
+    continuation[0] = 0x03;
+    for (uint16_t i = 0; i < 1000; ++i) {
+      auto first = mmt_fixture::signalling_tlv(1, 0x40, {0x80}, uint16_t(0xa000 + i));
+      auto last = mmt_fixture::signalling_tlv(2, 0xc0, continuation, uint16_t(0xa000 + i));
+      parser.push(first.data(), first.size());
+      parser.push(last.data(), last.size());
+      CHECK_LE(resource->bytes(), baseline + 16 * 1024);
+    }
+    parser.flush();
+    CHECK_EQ(sink.resource_errors, 0u);
+  }
+  CHECK_EQ(resource->bytes(), 0u);
+}
+
+void unwanted_aggregates_do_not_consume_signalling_slots() {
+  auto resource = std::make_shared<RequestedBytes>();
+  Sink sink;
+  {
+    aribtlv::Demuxer parser(sink, information_limits(), resource);
+    const auto initial = mmt_fixture::discovery_stream();
+    parser.push(initial.data(), initial.size());
+    const auto baseline = resource->bytes();
+    const auto message = mmt_fixture::data_transmission_message();
+    std::vector<uint8_t> aggregate;
+    mmt_fixture::append_u16(aggregate, message.size());
+    aggregate.insert(aggregate.end(), message.begin(), message.end());
+    for (uint16_t i = 0; i < 1000; ++i) {
+      const auto bytes = mmt_fixture::signalling_tlv(1, 1, aggregate, uint16_t(0xa000 + i));
+      parser.push(bytes.data(), bytes.size());
+      CHECK_LE(resource->bytes(), baseline + 16 * 1024);
+    }
+    auto wanted = mmt_fixture::mh_eit_message();
+    seal(wanted);
+    mmt_fixture::append_u16(aggregate, wanted.size());
+    aggregate.insert(aggregate.end(), wanted.begin(), wanted.end());
+    const auto mixed = mmt_fixture::signalling_tlv(1, 1, aggregate, 0xb000);
+    parser.push(mixed.data(), mixed.size());
+    parser.flush();
+    CHECK_EQ(sink.resource_errors, 0u);
+    CHECK_EQ(sink.sections, 1u);
+    CHECK_EQ(sink.section_events, 1u);
+  }
+  CHECK_EQ(resource->bytes(), 0u);
+}
+
+void unrequested_schedule_does_not_consume_signalling_slots(bool fragmented) {
+  auto resource = std::make_shared<RequestedBytes>();
+  Sink sink;
+  {
+    aribtlv::Demuxer parser(sink, information_limits(), resource);
+    const auto initial = mmt_fixture::discovery_stream();
+    parser.push(initial.data(), initial.size());
+    const auto baseline = resource->bytes();
+    auto message = mmt_fixture::mh_eit_message();
+    message[message_header] = 0x8c;
+    message[message_header + 13] = 0x8c;
+    seal(message);
+    for (uint16_t i = 0; i < 1000; ++i) {
+      const auto pid = uint16_t(0xa000 + i);
+      if (fragmented) {
+        auto first = mmt_fixture::signalling_tlv(1, 0x40, {message[0]}, pid);
+        auto last = mmt_fixture::signalling_tlv(2, 0xc0, {message.begin() + 1, message.end()}, pid);
+        parser.push(first.data(), first.size());
+        parser.push(last.data(), last.size());
+      } else {
+        auto bytes = mmt_fixture::signalling_tlv(1, 0, message, pid);
+        parser.push(bytes.data(), bytes.size());
+      }
+      CHECK_LE(resource->bytes(), baseline + 16 * 1024);
+    }
+    parser.flush();
+    CHECK_EQ(sink.resource_errors, 0u);
+    CHECK_EQ(sink.sections, 0u);
+  }
+  CHECK_EQ(resource->bytes(), 0u);
+}
+} // namespace
+
+int main(int argc, char **argv) {
+  try {
+    constexpr uint8_t check_value[]{'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    CHECK_EQ(crc(check_value), 0x0376e6e7u);
+    CHECK_EQ(argc, 2);
+    const std::string_view mode(argv[1]);
+    if (mode == "crc")
+      checksum_only_corruption_is_rejected();
+    else if (mode == "atomic")
+      malformed_later_event_cannot_publish_an_earlier_event();
+    else if (mode == "retention")
+      healthy_event_replacement_reclaims_old_event_ids();
+    else if (mode == "empty")
+      complete_empty_section_replaces_previous_events();
+    else if (mode == "collection")
+      information_mode_does_not_assemble_media();
+    else if (mode == "unwanted")
+      unwanted_messages_do_not_consume_signalling_slots();
+    else if (mode == "aggregated")
+      unwanted_aggregates_do_not_consume_signalling_slots();
+    else if (mode == "schedule")
+      unrequested_schedule_does_not_consume_signalling_slots(false);
+    else if (mode == "schedule-fragmented")
+      unrequested_schedule_does_not_consume_signalling_slots(true);
+    else
+      return 2;
+  } catch (const std::exception &error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}

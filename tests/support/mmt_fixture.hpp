@@ -212,6 +212,18 @@ video_discovery_message(const std::optional<std::uint32_t> mpu_sequence) {
   return pa;
 }
 
+inline std::vector<std::uint8_t> data_transmission_message() {
+  std::vector<std::uint8_t> table{0xa3, 0x00, 0x00, 0x2a, 0xff, 0xc9, 0x00, 0x00, 0x01, '/', 0x00};
+  append_u32(table, 0);
+  const auto section_length = table.size() - 3;
+  table[1] = static_cast<std::uint8_t>(0xf0U | (section_length >> 8U));
+  table[2] = static_cast<std::uint8_t>(section_length);
+  std::vector<std::uint8_t> message{0x80, 0x03, 0x00};
+  append_u32(message, table.size());
+  message.insert(message.end(), table.begin(), table.end());
+  return message;
+}
+
 inline std::vector<std::uint8_t> signalling_mmtp(const std::uint32_t sequence,
                                                  const std::uint8_t flags,
                                                  const std::vector<std::uint8_t> &body,

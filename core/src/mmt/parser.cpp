@@ -121,6 +121,9 @@ struct Parser::Impl final : aribtlv::Sink {
     limits.max_access_unit = budget.limits().max_payload_bytes;
     limits.max_ttml_sample = budget.limits().max_payload_bytes;
     limits.collect_application_resources = false;
+    limits.collection_policy = collection == Collection::playback
+                                   ? aribtlv::CollectionPolicy::Playback
+                                   : aribtlv::CollectionPolicy::Information;
     provider = std::make_unique<aribtlv::Demuxer>(*this, limits, storage);
   }
 

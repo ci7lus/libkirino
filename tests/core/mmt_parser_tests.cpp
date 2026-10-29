@@ -282,6 +282,35 @@ static void cancellation_stops_cpu_parsing_at_bounded_feed_units() {
   CHECK_EQ(worker.get(), KIRINO_CANCELLED);
 }
 
+static void information_collection_preserves_budget_for_metadata() {
+  auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{110});
+  Limits limits;
+  limits.parser.bytes = 256 * 1024;
+  Budget budget(limits);
+  {
+    Parser parser({{110}, 1}, ids, 1, budget, Collection::information);
+    const auto initial = mmt_fixture::discovery_stream();
+    CHECK_EQ(parser.feed(initial, 0), KIRINO_OK);
+    uint64_t offset = initial.size();
+    const std::vector<uint8_t> fragment(60000, 0x55);
+    for (uint32_t sequence = 1; sequence <= 20; ++sequence) {
+      const auto payload = mmt_fixture::fragmented_mpu_payload(1, sequence == 1 ? 1 : 2, fragment);
+      const auto bytes = mmt_fixture::tlv_for_mmtp(
+          1, mmt_fixture::mmtp_packet(0xf300, sequence, 100U << 16U, sequence == 1, payload));
+      CHECK_EQ(parser.feed(bytes, offset), KIRINO_OK);
+      offset += bytes.size();
+    }
+    CHECK_EQ(parser.finish(), KIRINO_OK);
+    auto information = parser.information();
+    CHECK(information);
+    CHECK_EQ(information->tracks.size(), 3u);
+    std::shared_ptr<const Sample> sample;
+    CHECK_EQ(parser.next(sample), KIRINO_END);
+    CHECK_EQ(parser.diagnostics().resource_limits, 0u);
+  }
+  CHECK_EQ(budget.usage().bytes, 0u);
+}
+
 int main() {
   try {
     split_input_preserves_owned_samples();
@@ -293,6 +322,7 @@ int main() {
     failed_replacement_publishes_no_partial_information();
     oversized_access_unit_is_refused();
     cancellation_stops_cpu_parsing_at_bounded_feed_units();
+    information_collection_preserves_budget_for_metadata();
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

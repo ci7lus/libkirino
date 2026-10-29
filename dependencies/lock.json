@@ -164,6 +164,10 @@
         {
           "path": "dependencies/patches/libaribtlv/0001-bounded-allocation-domain.patch",
           "sha256": "20308bdfefc58be037f9a0abd697b5bbfab60d05d66c3785240c6f1d297badda"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0002-information-profile.patch",
+          "sha256": "2e5497ae9cc6ee83b816d689fb0e5e2dbaa7de082553b55c6b52119ae0d0fdba"
         }
       ],
       "configure": [

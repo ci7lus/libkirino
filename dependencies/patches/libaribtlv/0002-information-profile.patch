@@ -1,0 +1,593 @@
+diff --git a/include/aribtlv/demuxer.hpp b/include/aribtlv/demuxer.hpp
+--- a/include/aribtlv/demuxer.hpp
++++ b/include/aribtlv/demuxer.hpp
+@@ -50,6 +50,7 @@
+     virtual void onApplicationResource(ApplicationResource&&) {}
+     virtual void onApplicationResourceRemoved(const ApplicationResourceRemoval&) {}
+     virtual void onApplicationResourcesReset() {}
++    virtual void onMhEitSection(const MhEitSection&) {}
+ };
+ 
+ class Demuxer {
+diff --git a/include/aribtlv/types.hpp b/include/aribtlv/types.hpp
+--- a/include/aribtlv/types.hpp
++++ b/include/aribtlv/types.hpp
+@@ -253,6 +253,18 @@
+     std::uint64_t input_offset = 0;
+ };
+ 
++struct MhEitSection {
++    std::uint32_t context_id = 0;
++    std::uint16_t source_packet_id = 0;
++    std::uint8_t table_id = 0, version = 0;
++    bool current_next = false;
++    std::uint8_t section_number = 0, last_section_number = 0;
++    std::uint8_t segment_last_section_number = 0, last_table_id = 0;
++    std::uint16_t service_id = 0, tlv_stream_id = 0, original_network_id = 0;
++    std::uint64_t input_offset = 0;
++    aribtlv::storage::Vector<EventInfo> events;
++};
++
+ struct ServiceDescriptionInfo {
+     std::uint16_t service_id = 0;
+     std::uint8_t eit_user_defined_flags = 0;
+@@ -539,6 +551,8 @@
+     aribtlv::storage::String message;
+ };
+ 
++enum class CollectionPolicy { Full, Playback, Information };
++
+ struct Limits {
+     std::size_t max_tlv_payload = 65535;
+     std::size_t max_resync_buffer = 1024 * 1024;
+@@ -552,6 +566,7 @@
+     std::size_t max_application_pending_bytes = 64 * 1024 * 1024;
+     std::size_t max_application_resource = 16 * 1024 * 1024;
+     std::size_t max_application_resources = 4096;
++    CollectionPolicy collection_policy = CollectionPolicy::Full;
+ };
+ 
+ } // namespace aribtlv
+diff --git a/src/compressed_ip_parser.cpp b/src/compressed_ip_parser.cpp
+--- a/src/compressed_ip_parser.cpp
++++ b/src/compressed_ip_parser.cpp
+@@ -12,7 +12,7 @@
+                                        DataAssetCallback on_data_asset,
+                                        DataUnitCallback on_data_unit,
+                                        SignallingCallback on_signalling,
+-                                       EventCallback on_event,
++                                       MhEitCallback on_mh_eit,
+                                        MhSdtCallback on_mh_sdt,
+                                        MhTotCallback on_mh_tot,
+                                        StreamEventCallback on_stream_event,
+@@ -30,7 +30,7 @@
+       on_layout_(std::move(on_layout)),
+       on_data_asset_(std::move(on_data_asset)), on_data_unit_(std::move(on_data_unit)),
+       on_signalling_(std::move(on_signalling)),
+-      on_event_(std::move(on_event)),
++      on_mh_eit_(std::move(on_mh_eit)),
+       on_mh_sdt_(std::move(on_mh_sdt)),
+       on_mh_tot_(std::move(on_mh_tot)),
+       on_stream_event_(std::move(on_stream_event)),
+@@ -78,7 +78,7 @@
+         },
+         on_track_, on_access_unit_, on_application_service_, on_layout_,
+         on_data_asset_, on_data_unit_,
+-        on_signalling_, on_event_, on_mh_sdt_, on_mh_tot_,
++        on_signalling_, on_mh_eit_, on_mh_sdt_, on_mh_tot_,
+         on_stream_event_, on_viewer_participation_,
+         on_application_, on_mpt_snapshot_, on_mh_ait_snapshot_, on_data_transmission_,
+         on_data_directory_, on_data_asset_management_,
+diff --git a/src/compressed_ip_parser.hpp b/src/compressed_ip_parser.hpp
+--- a/src/compressed_ip_parser.hpp
++++ b/src/compressed_ip_parser.hpp
+@@ -23,7 +23,7 @@
+     using DataAssetCallback = aribtlv::storage::Function<void(DataAssetInfo)>;
+     using DataUnitCallback = aribtlv::storage::Function<void(DataUnit)>;
+     using SignallingCallback = aribtlv::storage::Function<void(SignallingMessage)>;
+-    using EventCallback = aribtlv::storage::Function<void(EventInfo)>;
++    using MhEitCallback = aribtlv::storage::Function<void(MhEitSection)>;
+     using MhSdtCallback = aribtlv::storage::Function<void(MhSdtSnapshot)>;
+     using MhTotCallback = aribtlv::storage::Function<void(MhTotInfo)>;
+     using StreamEventCallback = aribtlv::storage::Function<void(StreamEvent)>;
+@@ -38,7 +38,7 @@
+ 
+     CompressedIpParser(const Limits&, ServiceCallback, TrackCallback,
+                        AccessUnitCallback, ApplicationServiceCallback,
+-                       LayoutCallback, DataAssetCallback, DataUnitCallback, SignallingCallback, EventCallback,
++                       LayoutCallback, DataAssetCallback, DataUnitCallback, SignallingCallback, MhEitCallback,
+                        MhSdtCallback, MhTotCallback,
+                        StreamEventCallback, ViewerParticipationCallback,
+                        ApplicationCallback, MptSnapshotCallback, MhAitSnapshotCallback,
+@@ -64,7 +64,7 @@
+     DataAssetCallback on_data_asset_;
+     DataUnitCallback on_data_unit_;
+     SignallingCallback on_signalling_;
+-    EventCallback on_event_;
++    MhEitCallback on_mh_eit_;
+     MhSdtCallback on_mh_sdt_;
+     MhTotCallback on_mh_tot_;
+     StreamEventCallback on_stream_event_;
+diff --git a/src/demuxer.cpp b/src/demuxer.cpp
+--- a/src/demuxer.cpp
++++ b/src/demuxer.cpp
+@@ -6,12 +6,24 @@
+ #include <string>
+ #include <unordered_map>
+ #include <utility>
++#include <tuple>
+ 
+ #include "compressed_ip_parser.hpp"
+ 
+ namespace aribtlv {
+ 
+ namespace {
++
++bool same_event(const EventInfo& a, const EventInfo& b) {
++    return std::tie(a.version, a.event_id, a.start_time_unix_milliseconds, a.duration_seconds,
++                    a.running_status, a.free_ca_mode, a.language, a.title, a.description,
++                    a.extended_description, a.extended_items, a.genres, a.parental_ratings,
++                    a.audio_components, a.series) ==
++           std::tie(b.version, b.event_id, b.start_time_unix_milliseconds, b.duration_seconds,
++                    b.running_status, b.free_ca_mode, b.language, b.title, b.description,
++                    b.extended_description, b.extended_items, b.genres, b.parental_ratings,
++                    b.audio_components, b.series);
++}
+ 
+ class ForwardApplicationResourceSink final : public ApplicationResourceSink {
+ public:
+@@ -54,7 +66,7 @@
+               [this](DataAssetInfo info) { data_asset(std::move(info)); },
+               [this](DataUnit unit) { data_unit(std::move(unit)); },
+               [this](SignallingMessage message) { signalling(std::move(message)); },
+-              [this](EventInfo info) { event_info(std::move(info)); },
++              [this](MhEitSection section) { eit_section(std::move(section)); },
+               [this](MhSdtSnapshot snapshot) { mh_sdt(std::move(snapshot)); },
+               [this](MhTotInfo info) { mh_tot(std::move(info)); },
+               [this](StreamEvent event) { stream_event(std::move(event)); },
+@@ -161,7 +173,7 @@
+         application_services_.clear();
+         layouts_.clear();
+         data_assets_.clear();
+-        events_.clear();
++        eit_sections_.clear();
+         mh_sdt_snapshots_.clear();
+         mh_tot_.clear();
+         stream_events_.clear();
+@@ -578,26 +590,37 @@
+         sink_.onSignallingMessage(std::move(message));
+     }
+ 
+-    void event_info(EventInfo info) {
+-        if (selected_service_.has_value() && *selected_service_ != info.context_id) return;
+-        const auto key = aribtlv::storage::to_string(info.context_id) + ':' +
+-            aribtlv::storage::to_string(info.table_id) + ':' + aribtlv::storage::to_string(info.service_id) + ':' +
+-            aribtlv::storage::to_string(info.section_number) + ':' + aribtlv::storage::to_string(info.event_id);
+-        const auto found = events_.find(key);
+-        if (found != events_.end() && found->second.version == info.version &&
+-            found->second.start_time_unix_milliseconds == info.start_time_unix_milliseconds &&
+-            found->second.duration_seconds == info.duration_seconds &&
+-            found->second.title == info.title && found->second.description == info.description &&
+-            found->second.extended_description == info.extended_description &&
+-            found->second.extended_items == info.extended_items &&
+-            found->second.genres == info.genres &&
+-            found->second.parental_ratings == info.parental_ratings &&
+-            found->second.audio_components == info.audio_components &&
+-            found->second.series == info.series) {
+-            return;
+-        }
+-        events_[key] = info;
+-        sink_.onEventInfo(info);
++    void eit_section(MhEitSection section) {
++        if (selected_service_.has_value() && *selected_service_ != section.context_id) return;
++        const auto key = aribtlv::storage::to_string(section.context_id) + ':' +
++            aribtlv::storage::to_string(section.source_packet_id) + ':' +
++            aribtlv::storage::to_string(section.table_id) + ':' +
++            aribtlv::storage::to_string(section.original_network_id) + ':' +
++            aribtlv::storage::to_string(section.tlv_stream_id) + ':' +
++            aribtlv::storage::to_string(section.service_id) + ':' +
++            aribtlv::storage::to_string(section.section_number);
++        const auto found = eit_sections_.find(key);
++        if (found != eit_sections_.end() && found->second.version == section.version &&
++            found->second.current_next == section.current_next &&
++            found->second.last_section_number == section.last_section_number &&
++            found->second.segment_last_section_number == section.segment_last_section_number &&
++            found->second.last_table_id == section.last_table_id &&
++            found->second.events.size() == section.events.size() &&
++            std::equal(found->second.events.begin(), found->second.events.end(),
++                       section.events.begin(), same_event)) return;
++        aribtlv::storage::Vector<std::size_t> changed;
++        for (std::size_t i = 0; i < section.events.size(); ++i) {
++            const auto& event = section.events[i];
++            bool unchanged = false;
++            if (found != eit_sections_.end()) {
++                unchanged = std::any_of(found->second.events.begin(), found->second.events.end(),
++                    [&](const auto& previous) { return same_event(previous, event); });
++            }
++            if (!unchanged) changed.push_back(i);
++        }
++        auto stored = eit_sections_.insert_or_assign(key, std::move(section)).first;
++        sink_.onMhEitSection(stored->second);
++        for (const auto index : changed) sink_.onEventInfo(stored->second.events[index]);
+     }
+ 
+     void mh_sdt(MhSdtSnapshot snapshot) {
+@@ -907,7 +930,7 @@
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, ApplicationServiceInfo> application_services_;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, LayoutConfiguration> layouts_;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, DataAssetInfo> data_assets_;
+-    aribtlv::storage::UnorderedMap<aribtlv::storage::String, EventInfo> events_;
++    aribtlv::storage::UnorderedMap<aribtlv::storage::String, MhEitSection> eit_sections_;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, MhSdtSnapshot> mh_sdt_snapshots_;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, MhTotInfo> mh_tot_;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, StreamEvent> stream_events_;
+diff --git a/src/mmtp_parser.cpp b/src/mmtp_parser.cpp
+--- a/src/mmtp_parser.cpp
++++ b/src/mmtp_parser.cpp
+@@ -65,7 +65,7 @@
+                        DataAssetCallback on_data_asset,
+                        DataUnitCallback on_data_unit,
+                        SignallingCallback on_signalling,
+-                       EventCallback on_event,
++                       MhEitCallback on_mh_eit,
+                        MhSdtCallback on_mh_sdt,
+                        MhTotCallback on_mh_tot,
+                        StreamEventCallback on_stream_event,
+@@ -84,7 +84,7 @@
+       on_layout_(std::move(on_layout)),
+       on_data_asset_(std::move(on_data_asset)), on_data_unit_(std::move(on_data_unit)),
+       on_signalling_(std::move(on_signalling)),
+-      on_event_(std::move(on_event)),
++      on_mh_eit_(std::move(on_mh_eit)),
+       on_mh_sdt_(std::move(on_mh_sdt)),
+       on_mh_tot_(std::move(on_mh_tot)),
+       on_stream_event_(std::move(on_stream_event)),
+@@ -236,6 +236,7 @@
+     if (payload_type == 0x02) {
+         parse_signalling(packet_id, sequence, payload, payload_size, input_offset);
+     } else if (payload_type == 0x00) {
++        if (limits_.collection_policy == CollectionPolicy::Information) return;
+         parse_mpu(packet_id, sequence, delivery_timestamp, random_access,
+                   payload, payload_size, input_offset, extensions);
+     } else {
+diff --git a/src/mmtp_parser.hpp b/src/mmtp_parser.hpp
+--- a/src/mmtp_parser.hpp
++++ b/src/mmtp_parser.hpp
+@@ -59,7 +59,7 @@
+     using DataAssetCallback = aribtlv::storage::Function<void(DataAssetInfo)>;
+     using DataUnitCallback = aribtlv::storage::Function<void(DataUnit)>;
+     using SignallingCallback = aribtlv::storage::Function<void(SignallingMessage)>;
+-    using EventCallback = aribtlv::storage::Function<void(EventInfo)>;
++    using MhEitCallback = aribtlv::storage::Function<void(MhEitSection)>;
+     using MhSdtCallback = aribtlv::storage::Function<void(MhSdtSnapshot)>;
+     using MhTotCallback = aribtlv::storage::Function<void(MhTotInfo)>;
+     using StreamEventCallback = aribtlv::storage::Function<void(StreamEvent)>;
+@@ -76,7 +76,7 @@
+ 
+     MmtpParser(std::uint32_t context_id, const Limits&, PackageCallback,
+                TrackCallback, AccessUnitCallback, ApplicationServiceCallback,
+-               LayoutCallback, DataAssetCallback, DataUnitCallback, SignallingCallback, EventCallback,
++               LayoutCallback, DataAssetCallback, DataUnitCallback, SignallingCallback, MhEitCallback,
+                MhSdtCallback, MhTotCallback,
+                StreamEventCallback, ViewerParticipationCallback,
+                ApplicationCallback, MptSnapshotCallback, MhAitSnapshotCallback,
+@@ -204,6 +204,9 @@
+         aribtlv::storage::Map<std::uint8_t, MhSdtSection> sections;
+     };
+ 
++    bool parse_signalling_aggregate(std::uint16_t packet_id, const std::uint8_t*,
++                                   std::size_t, std::uint64_t input_offset,
++                                   bool length_extension);
+     void parse_signalling(std::uint16_t packet_id, std::uint32_t sequence,
+                           const std::uint8_t* data, std::size_t size,
+                           std::uint64_t input_offset);
+@@ -288,7 +291,7 @@
+     DataAssetCallback on_data_asset_;
+     DataUnitCallback on_data_unit_;
+     SignallingCallback on_signalling_;
+-    EventCallback on_event_;
++    MhEitCallback on_mh_eit_;
+     MhSdtCallback on_mh_sdt_;
+     MhTotCallback on_mh_tot_;
+     StreamEventCallback on_stream_event_;
+diff --git a/src/mmtp_signalling_parser.cpp b/src/mmtp_signalling_parser.cpp
+--- a/src/mmtp_signalling_parser.cpp
++++ b/src/mmtp_signalling_parser.cpp
+@@ -8,9 +8,26 @@
+ #include "byte_reader.hpp"
+ 
+ namespace aribtlv::detail {
++namespace {
++bool information_message(const std::uint16_t id) {
++    return id == 0x0000 || id == 0x8000 || id == 0x8002;
++}
++}
+ 
+ bool MmtpParser::append(SignallingAssembler& assembler, const std::uint8_t* data,
+                         const std::size_t size, const std::uint64_t input_offset) {
++    if (limits_.collection_policy != CollectionPolicy::Full) {
++        std::optional<std::uint16_t> id;
++        if (assembler.data.size() >= 2) id = read_be16(assembler.data.data());
++        else if (assembler.data.size() == 1 && size) id = static_cast<std::uint16_t>((assembler.data[0] << 8U) | data[0]);
++        else if (size >= 2) id = read_be16(data);
++        if (id && !information_message(*id)) {
++            assembler.data.clear();
++            assembler.input_offset = 0;
++            assembler.state = FragmentState::Skipping;
++            return false;
++        }
++    }
+     if (size > limits_.max_signalling_message - assembler.data.size()) {
+         assembler.data.clear();
+         assembler.input_offset = 0;
+@@ -32,6 +49,8 @@
+         return;
+     }
+     const auto message_id = read_be16(data);
++    if (limits_.collection_policy != CollectionPolicy::Full &&
++        !information_message(message_id)) return;
+     bool valid = true;
+     if (message_id == 0x0000) {
+         valid = parse_pa_message(packet_id, data, size, input_offset);
+@@ -47,6 +66,7 @@
+                   "malformed MMTP signalling message or nested table");
+         return;
+     }
++    if (limits_.collection_policy != CollectionPolicy::Full) return;
+     SignallingMessage message;
+     message.context_id = context_id_;
+     message.packet_id = packet_id;
+@@ -842,6 +862,23 @@
+     const auto section_length = static_cast<std::size_t>(read_be16(data + 1) & 0x0fffU);
+     if (section_length + 3 != size || section_length < 15) return false;
+ 
++    MhEitSection section;
++    section.context_id = context_id_;
++    section.source_packet_id = packet_id;
++    section.table_id = data[0];
++    section.version = static_cast<std::uint8_t>((data[5] >> 1U) & 0x1fU);
++    section.current_next = (data[5] & 1U) != 0;
++    section.section_number = data[6];
++    section.last_section_number = data[7];
++    section.segment_last_section_number = data[12];
++    section.last_table_id = data[13];
++    if (section.section_number > section.segment_last_section_number ||
++        section.segment_last_section_number > section.last_section_number ||
++        section.last_table_id < section.table_id || section.last_table_id > 0x9b) return false;
++    section.service_id = read_be16(data + 3);
++    section.tlv_stream_id = read_be16(data + 8);
++    section.original_network_id = read_be16(data + 10);
++    section.input_offset = input_offset;
+     const auto section_end = size - 4;
+     std::size_t offset = 14;
+     while (offset < section_end) {
+@@ -1003,9 +1040,11 @@
+             }
+         }
+         offset += descriptors_length;
+-        on_event_(std::move(event));
+-    }
+-    return offset == section_end;
++        section.events.push_back(std::move(event));
++    }
++    if (offset != section_end) return false;
++    on_mh_eit_(std::move(section));
++    return true;
+ }
+ 
+ bool MmtpParser::parse_mh_sdt(const std::uint8_t* data, const std::size_t size,
+@@ -1180,8 +1219,8 @@
+     if (!body.read_view(program_descriptors_length, program_descriptors)) return false;
+     ByteReader program_descriptor_reader(program_descriptors, program_descriptors_length);
+     aribtlv::storage::Vector<ApplicationServiceInfo> application_services;
+-    if (!parse_program_descriptors(program_descriptor_reader, context_id_,
+-                                   application_services) ||
++    if ((limits_.collection_policy == CollectionPolicy::Full &&
++         !parse_program_descriptors(program_descriptor_reader, context_id_, application_services)) ||
+         !body.read_u8(asset_count)) {
+         return false;
+     }
+@@ -1253,7 +1292,8 @@
+         }
+         if (supported) {
+             parsed_tracks.push_back(ParsedTrack{std::move(track), std::move(metadata)});
+-        } else if (asset_type == "aapp" || asset_type == "asgd" || asset_type == "aagd") {
++        } else if (limits_.collection_policy == CollectionPolicy::Full &&
++                   (asset_type == "aapp" || asset_type == "asgd" || asset_type == "aagd")) {
+             DataAssetInfo info;
+             info.context_id = context_id_;
+             info.packet_id = *packet_id;
+@@ -1398,6 +1438,36 @@
+     return true;
+ }
+ 
++bool MmtpParser::parse_signalling_aggregate(const std::uint16_t packet_id,
++                                             const std::uint8_t* body,
++                                             std::size_t body_size,
++                                             const std::uint64_t input_offset,
++                                             const bool length_extension) {
++    const std::size_t length_size = length_extension ? 4 : 2;
++    while (body_size != 0) {
++        if (body_size < length_size) {
++            on_error_(ErrorCode::MalformedInput, input_offset, true,
++                      "truncated aggregated signalling length");
++            return false;
++        }
++        const auto unit_size = length_extension
++            ? static_cast<std::size_t>(read_be32(body))
++            : static_cast<std::size_t>(read_be16(body));
++        body += length_size;
++        body_size -= length_size;
++        if (unit_size > body_size || unit_size > limits_.max_signalling_message) {
++            on_error_(unit_size > limits_.max_signalling_message
++                          ? ErrorCode::ResourceLimit : ErrorCode::MalformedInput,
++                      input_offset, true, "aggregated signalling unit length exceeds bounds");
++            return false;
++        }
++        accept_signalling_unit(packet_id, body, unit_size, input_offset);
++        body += unit_size;
++        body_size -= unit_size;
++    }
++    return true;
++}
++
+ void MmtpParser::parse_signalling(const std::uint16_t packet_id,
+                                   const std::uint32_t sequence,
+                                   const std::uint8_t* data, const std::size_t size,
+@@ -1407,6 +1477,41 @@
+                   "truncated MMTP signalling payload header");
+         return;
+     }
++    const auto flags = data[0];
++    const auto fragmentation = static_cast<std::uint8_t>(flags >> 6U);
++    const bool length_extension = ((flags >> 1U) & 1U) != 0;
++    const bool aggregation = (flags & 1U) != 0;
++    const auto* body = data + 2;
++    auto body_size = size - 2;
++    if (limits_.collection_policy != CollectionPolicy::Full && fragmentation == 0) {
++        auto previous = signalling_.find(packet_id);
++        if (previous != signalling_.end()) {
++            signalling_.erase(previous);
++            release_state_();
++        }
++        if (aggregation)
++            parse_signalling_aggregate(packet_id, body, body_size, input_offset, length_extension);
++        else
++            accept_signalling_unit(packet_id, body, body_size, input_offset);
++        return;
++    }
++    if (limits_.collection_policy != CollectionPolicy::Full && aggregation) {
++        on_error_(ErrorCode::MalformedInput, input_offset, true,
++                  "aggregated signalling payload is also fragmented");
++        return;
++    }
++    if (limits_.collection_policy != CollectionPolicy::Full && !(data[0] & 1U)) {
++        const auto fragment = data[0] >> 6U;
++        if (fragment <= 1 && size >= 4 && !information_message(read_be16(data + 2))) {
++            auto previous = signalling_.find(packet_id);
++            if (previous != signalling_.end()) {
++                signalling_.erase(previous);
++                release_state_();
++            }
++            return;
++        }
++        if (fragment >= 2 && !signalling_.contains(packet_id)) return;
++    }
+     auto assembler_entry = signalling_.find(packet_id);
+     if (assembler_entry == signalling_.end()) {
+         if (!acquire_state_()) {
+@@ -1416,13 +1521,20 @@
+         }
+         assembler_entry = signalling_.emplace(packet_id, SignallingAssembler{}).first;
+     }
++    struct RetireCompleted {
++        MmtpParser& parser;
++        std::uint16_t packet;
++        ~RetireCompleted() {
++            if (parser.limits_.collection_policy == CollectionPolicy::Full) return;
++            const auto entry = parser.signalling_.find(packet);
++            if (entry != parser.signalling_.end() && entry->second.state != FragmentState::Collecting) {
++                parser.signalling_.erase(entry);
++                parser.release_state_();
++            }
++        }
++    } retire{*this, packet_id};
+     auto& assembler = assembler_entry->second;
+-    const auto flags = data[0];
+-    const auto fragmentation = static_cast<std::uint8_t>(flags >> 6U);
+-    const bool length_extension = ((flags >> 1U) & 1U) != 0;
+-    const bool aggregation = (flags & 1U) != 0;
+-    const auto* body = data + 2;
+-    auto body_size = size - 2;
++
+ 
+     if (assembler.state != FragmentState::Initial && sequence == assembler.last_sequence) {
+         return; // duplicate signalling packet
+@@ -1444,31 +1556,8 @@
+                       "aggregated signalling payload is also fragmented");
+             return;
+         }
+-        const std::size_t length_size = length_extension ? 4 : 2;
+-        while (body_size != 0) {
+-            if (body_size < length_size) {
+-                on_error_(ErrorCode::MalformedInput, input_offset, true,
+-                          "truncated aggregated signalling length");
+-                return;
+-            }
+-            const auto unit_size = length_extension
+-                ? static_cast<std::size_t>(read_be32(body))
+-                : static_cast<std::size_t>(read_be16(body));
+-            body += length_size;
+-            body_size -= length_size;
+-            if (unit_size > body_size || unit_size > limits_.max_signalling_message) {
+-                on_error_(unit_size > limits_.max_signalling_message
+-                              ? ErrorCode::ResourceLimit
+-                              : ErrorCode::MalformedInput,
+-                          input_offset, true,
+-                          "aggregated signalling unit length exceeds bounds");
+-                return;
+-            }
+-            accept_signalling_unit(packet_id, body, unit_size, input_offset);
+-            body += unit_size;
+-            body_size -= unit_size;
+-        }
+-        assembler.state = FragmentState::Idle;
++        if (parse_signalling_aggregate(packet_id, body, body_size, input_offset, length_extension))
++            assembler.state = FragmentState::Idle;
+         return;
+     }
+ 
+@@ -1516,6 +1605,8 @@
+         if (append(assembler, body, body_size, input_offset)) {
+             accept_signalling_unit(packet_id, assembler.data.data(), assembler.data.size(),
+                                    assembler.input_offset);
++        } else if (limits_.collection_policy != CollectionPolicy::Full) {
++            return;
+         }
+         assembler.data.clear();
+         assembler.input_offset = 0;
+diff --git a/src/mmtp_signalling_tables.cpp b/src/mmtp_signalling_tables.cpp
+--- a/src/mmtp_signalling_tables.cpp
++++ b/src/mmtp_signalling_tables.cpp
+@@ -7,6 +7,17 @@
+ 
+ namespace aribtlv::detail {
+ namespace {
++
++bool valid_crc(const std::uint8_t* data, const std::size_t size) {
++    if (size < 4) return false;
++    std::uint32_t crc = 0xffffffffU;
++    for (std::size_t i = 0; i < size; ++i) {
++        crc ^= static_cast<std::uint32_t>(data[i]) << 24U;
++        for (unsigned bit = 0; bit < 8; ++bit)
++            crc = (crc << 1U) ^ ((crc & 0x80000000U) ? 0x04c11db7U : 0U);
++    }
++    return crc == 0;
++}
+ 
+ bool descriptor_length(ByteReader& reader, const std::uint16_t tag,
+                        std::uint32_t& length) {
+@@ -40,6 +51,7 @@
+                 read_be16(tables.current() + 2));
+             const std::uint8_t* table = nullptr;
+             if (!tables.read_view(table_size, table)) return false;
++            if (table_id == 0x81 && limits_.collection_policy == CollectionPolicy::Information) continue;
+             const bool valid = table_id == 0x20
+                 ? parse_mpt(table, table_size, packet_id, input_offset)
+                 : table_id == 0x80
+@@ -52,6 +64,15 @@
+                 read_be16(tables.current() + 1) & 0x0fffU);
+             const std::uint8_t* section = nullptr;
+             if (!tables.read_view(section_size, section)) return false;
++            if (limits_.collection_policy != CollectionPolicy::Full) {
++                if (table_id != 0x8b && table_id != 0x9f && table_id != 0xa0 && table_id != 0xa1) continue;
++                if (!valid_crc(section, section_size)) return false;
++                if (table_id != 0xa1) {
++                    if (section_size < 8 || (section[1] & 0xf0U) != 0xf0U ||
++                        (section[5] & 0xc0U) != 0xc0U || section[6] > section[7]) return false;
++                    if (!(section[5] & 1U)) continue;
++                }
++            }
+             if (table_id >= 0x8b && table_id <= 0x9b &&
+                 !parse_mh_eit(section, section_size, packet_id, input_offset)) {
+                 return false;

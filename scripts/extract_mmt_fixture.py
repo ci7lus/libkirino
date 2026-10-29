@@ -14,6 +14,7 @@ WANTED = {
     'tlv_for_mmtp', 'append_video_access_unit', 'signalling_tlv',
     'mh_sdt_message', 'mh_tot_message', 'mh_eit_message', 'fragmented_mpu_payload',
     'video_discovery_message',
+    'data_transmission_message',
 }
 
 

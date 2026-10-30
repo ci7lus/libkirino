@@ -56,7 +56,7 @@ struct TrackSelectionResult: Sendable, Equatable {
 struct TrackSelectionIntent: Sendable {
   private struct Reference: Sendable {
     let sourceID: PlaybackSourceID
-    let tag: UInt8?
+    let tag: UInt16?
     let ts: TSTrackInformation?
   }
   let kind: PlaybackTrack.Kind

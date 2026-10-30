@@ -10,6 +10,28 @@
 using namespace kirino::analysis;
 
 namespace {
+KirinoSIAssociationView associate_ts(const KirinoSISubjectView &subject,
+                                     std::span<const KirinoSIServiceView> services) {
+  KirinoSIAssociationView result{};
+  if (subject.kind != KIRINO_TRANSPORT_TS || !subject.actual)
+    return result;
+  const auto &key = subject.value.ts;
+  for (const auto &service : services) {
+    if (service.transport.kind != KIRINO_TRANSPORT_TS || !service.id.value ||
+        service.transport.value.ts.transport_stream_id != key.transport_stream_id ||
+        service.transport.value.ts.service_id != key.service_id ||
+        (service.details.ts.has_original_network_id &&
+         service.details.ts.original_network_id != key.original_network_id))
+      continue;
+    if (result.state == KIRINO_SI_ASSOCIATION_BOUND &&
+        (result.service.source.value != service.id.source.value ||
+         result.service.value != service.id.value))
+      return {KIRINO_SI_ASSOCIATION_AMBIGUOUS, {}};
+    result = {KIRINO_SI_ASSOCIATION_BOUND, service.id};
+  }
+  return result;
+}
+
 void combine(KirinoSIState &result, KirinoSIState s) {
   if (s == KIRINO_SI_INVALID || result == KIRINO_SI_INVALID)
     result = KIRINO_SI_INVALID;
@@ -52,11 +74,11 @@ static_assert(unsigned(kirino::si::SupportStatus::malformed) == KIRINO_SI_DESCRI
 static_assert(unsigned(kirino::si::ProfileConformance::error) == KIRINO_SI_PROFILE_ERROR);
 
 void project_event(const kirino::si::Event &event, EventDetails &details, KirinoSIEventView &e) {
-  e.raw_complete = e.text_complete = e.descriptors_complete = true;
+  e.details.ts.raw_complete = e.details.ts.text_complete = e.details.ts.descriptors_complete = true;
   auto observe_text = [&](const kirino::si::AribString &text) {
     auto view = text_view(text);
-    e.text_complete &= view.complete;
-    e.invalid_text_count += view.invalid_count;
+    e.details.ts.text_complete &= view.complete;
+    e.details.ts.invalid_text_count += view.invalid_count;
     return view;
   };
   for (const auto &d : event.descriptors) {
@@ -64,9 +86,9 @@ void project_event(const kirino::si::Event &event, EventDetails &details, Kirino
         {d.tag, static_cast<KirinoSIDescriptorSupport>(d.support),
          static_cast<KirinoSIProfileState>(d.profile_conformance), d.profile_issue_flags,
          reinterpret_cast<const uint8_t *>(d.payload.data()), d.payload.size()});
-    e.descriptors_complete &= d.support == kirino::si::SupportStatus::supported;
+    e.details.ts.descriptors_complete &= d.support == kirino::si::SupportStatus::supported;
     if ((d.tag == 0x4d || d.tag == 0x4e) && d.support != kirino::si::SupportStatus::supported)
-      e.text_complete = false;
+      e.details.ts.text_complete = false;
     if (d.tag == 0x4d) {
       KirinoSIShortEventView value{};
       if (d.language)
@@ -109,7 +131,7 @@ void project_event(const kirino::si::Event &event, EventDetails &details, Kirino
     for (const auto &item : group.items) {
       auto description = text_view(item.description), text = text_view(item.value),
            joined = text_view(item.joined_value);
-      e.text_complete &= description.complete && joined.complete;
+      e.details.ts.text_complete &= description.complete && joined.complete;
       items.push_back({description, text, joined, item.first_descriptor_number,
                        item.last_descriptor_number, item.complete});
     }
@@ -117,25 +139,31 @@ void project_event(const kirino::si::Event &event, EventDetails &details, Kirino
     value.item_count = items.size();
     details.extended_groups.push_back(value);
   }
-  e.short_events = details.short_events.data();
-  e.short_event_count = details.short_events.size();
-  e.extended_fragments = details.extended_fragments.data();
-  e.extended_fragment_count = details.extended_fragments.size();
-  e.extended_groups = details.extended_groups.data();
-  e.extended_group_count = details.extended_groups.size();
-  e.descriptors = details.descriptors.data();
-  e.descriptor_count = details.descriptors.size();
+  e.details.ts.short_events = details.short_events.data();
+  e.details.ts.short_event_count = details.short_events.size();
+  e.details.ts.extended_fragments = details.extended_fragments.data();
+  e.details.ts.extended_fragment_count = details.extended_fragments.size();
+  e.details.ts.extended_groups = details.extended_groups.data();
+  e.details.ts.extended_group_count = details.extended_groups.size();
+  e.details.ts.descriptors = details.descriptors.data();
+  e.details.ts.descriptor_count = details.descriptors.size();
   e.genres = details.genres.data();
   e.genre_count = details.genres.size();
 }
 
+struct ProgramSelection {
+  const TableKey &key;
+  KirinoServiceID service;
+};
+
 std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
-                                       bool programs_only = false, const TableKey *only = nullptr) {
+                                       bool programs_only = false,
+                                       const ProgramSelection *only = nullptr) {
   using namespace kirino;
   count_work(Work::collection_build);
   auto out = std::make_shared<Content>();
   for (const auto &[key, t] : a.tables) {
-    if (only && key != *only)
+    if (only && key != only->key)
       continue;
     if (key.id == 0x70 || key.id == 0x73)
       continue;
@@ -159,19 +187,20 @@ std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
       }
   }
   for (const auto &[key, t] : a.tables)
-    if ((!only || key == *only) && !programs_only && (key.id == 0x4e || key.id == 0x4f)) {
+    if ((!only || key == only->key) && !programs_only && (key.id == 0x4e || key.id == 0x4f)) {
       const auto &publication = pf_table(t);
       for (const auto &[n, s] : publication.published) {
         const auto &parsed = std::get<si::EitSnapshot>(s.data->parsed);
         for (const auto &event : parsed.events) {
           KirinoSIEventView e{};
-          e.original_network_id = key.onid;
-          e.transport_stream_id = key.tsid;
-          e.service_id = key.extension;
+          e.subject.kind = e.source.kind = KIRINO_TRANSPORT_TS;
+          e.subject.value.ts.original_network_id = key.onid;
+          e.subject.value.ts.transport_stream_id = key.tsid;
+          e.subject.value.ts.service_id = key.extension;
           e.event_id = event.event_id;
           e.following = n != 0;
-          e.eit_pid = key.pid;
-          e.table_id = key.id;
+          e.source.value.ts.pid = key.pid;
+          e.source.table_id = key.id;
           e.version = publication.published_version;
           e.observed_offset = s.offset;
           e.state = KIRINO_SI_COMPLETE;
@@ -185,7 +214,7 @@ std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
           }
           if (event.duration_seconds)
             e.duration = {*event.duration_seconds, 1, 0, true};
-          e.actual = key.id == 0x4e;
+          e.subject.actual = key.id == 0x4e;
           e.running_status = event.running_status;
           e.free_ca_mode = event.free_ca_mode;
           out->event_details.emplace_back();
@@ -205,10 +234,13 @@ std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
           if (a.config.service_id && service.service_id != a.config.service_id)
             continue;
           KirinoSIServiceDetailsView v{};
-          v.original_network_id = sdt.original_network_id;
-          v.transport_stream_id = sdt.transport_stream_id;
-          v.service_id = service.service_id;
-          v.actual = sdt.actual;
+          v.subject.kind = v.source.kind = KIRINO_TRANSPORT_TS;
+          v.source.value.ts.pid = key.pid;
+          v.source.table_id = key.id;
+          v.subject.value.ts.original_network_id = sdt.original_network_id;
+          v.subject.value.ts.transport_stream_id = sdt.transport_stream_id;
+          v.subject.value.ts.service_id = service.service_id;
+          v.subject.actual = sdt.actual;
           v.service_type = service.service_type;
           v.has_service_type = service.service_name.has_value();
           v.eit_schedule = service.eit_schedule;
@@ -228,9 +260,10 @@ std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
   for (const auto &[identity, pmt_pid] : programs) {
     auto [tsid, sid] = identity;
     KirinoSIServiceView service{};
-    service.transport_stream_id = tsid;
-    service.service_id = sid;
-    service.pmt_pid = pmt_pid;
+    service.transport.kind = KIRINO_TRANSPORT_TS;
+    service.transport.value.ts.transport_stream_id = tsid;
+    service.transport.value.ts.service_id = sid;
+    service.details.ts.pmt_pid = pmt_pid;
     const auto &pat = a.tables.at(*a.current_pat);
     if (pat.identities) {
       for (const auto &[service_id, identity] : pat.identities->services)
@@ -246,8 +279,8 @@ std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
           const auto &parsed = std::get<si::SdtSnapshot>(s.data->parsed);
           for (const auto &entry : parsed.services)
             if (entry.service_id == sid) {
-              service.original_network_id = key.onid;
-              service.has_original_network_id = true;
+              service.details.ts.original_network_id = key.onid;
+              service.details.ts.has_original_network_id = true;
               if (entry.service_name)
                 service.name = text_view(*entry.service_name);
               service.state = KIRINO_SI_COMPLETE;
@@ -258,21 +291,27 @@ std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
     for (const auto &[key, t] : a.tables)
       if (key.id == 2 && key.pid == pmt_pid && key.extension == sid)
         for (const auto &[n, s] : t.published) {
-          service.pmt_version = t.published_version;
+          service.details.ts.pmt_version = t.published_version;
           (void)n;
           const auto &pmt = std::get<broadcast::ProgramMapSection>(s.data->parsed);
           for (const auto &c : pmt.components) {
             if (!component_pids.insert(c.elementary_pid).second)
               continue;
             KirinoSIComponentView component{};
-            component.pid = c.elementary_pid;
-            component.stream_type = c.stream_type;
+            component.transport.kind = KIRINO_TRANSPORT_TS;
+            component.transport.value.ts = {service.details.ts.original_network_id,
+                                            tsid,
+                                            sid,
+                                            pmt_pid,
+                                            c.elementary_pid,
+                                            service.details.ts.has_original_network_id,
+                                            c.stream_type};
             component.has_component_tag = c.component_id.has_value();
             component.component_tag = c.component_id.value_or(0);
-            component.has_data_component_id = c.data_component_id.has_value();
-            component.data_component_id = c.data_component_id.value_or(0);
-            component.has_caption_timing = c.caption_timing.has_value();
-            component.caption_timing = c.caption_timing.value_or(0);
+            component.details.ts.has_data_component_id = c.data_component_id.has_value();
+            component.details.ts.data_component_id = c.data_component_id.value_or(0);
+            component.details.ts.has_caption_timing = c.caption_timing.has_value();
+            component.details.ts.caption_timing = c.caption_timing.value_or(0);
             if (t.identities) {
               if (!service.id.value)
                 service.id = t.identities->service;
@@ -315,17 +354,25 @@ std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
     service.component_count = components.size();
     out->services.push_back(service);
   }
+  for (auto &detail : out->service_details)
+    detail.association = associate_ts(detail.subject, out->services);
+  for (auto &event : out->events)
+    event.association = only ? KirinoSIAssociationView{KIRINO_SI_ASSOCIATION_BOUND, only->service}
+                             : associate_ts(event.subject, out->services);
   std::sort(out->events.begin(), out->events.end(), [](const auto &a, const auto &b) {
-    return std::tie(a.original_network_id, a.transport_stream_id, a.service_id, a.eit_pid,
-                    a.table_id, a.following, a.event_id) <
-           std::tie(b.original_network_id, b.transport_stream_id, b.service_id, b.eit_pid,
-                    b.table_id, b.following, b.event_id);
+    return std::tie(a.subject.value.ts.original_network_id, a.subject.value.ts.transport_stream_id,
+                    a.subject.value.ts.service_id, a.source.value.ts.pid, a.source.table_id,
+                    a.following, a.event_id) <
+           std::tie(b.subject.value.ts.original_network_id, b.subject.value.ts.transport_stream_id,
+                    b.subject.value.ts.service_id, b.source.value.ts.pid, b.source.table_id,
+                    b.following, b.event_id);
   });
   out->account(a.budget);
   return out;
 }
 
-std::shared_ptr<Roster> build_roster(const kirino::analysis::TSState &a, bool raw) {
+std::shared_ptr<Roster> build_roster(const kirino::analysis::TSState &a, bool raw,
+                                     const Content &content) {
   auto out = std::make_shared<Roster>();
   for (const auto &[key, t] : a.tables) {
     out->tables.push_back({key.pid, key.extension, key.id,
@@ -337,12 +384,14 @@ std::shared_ptr<Roster> build_roster(const kirino::analysis::TSState &a, bool ra
       const auto &pair = pf_table(t);
       for (uint8_t n : {0, 1}) {
         KirinoSIProgramView p{};
-        p.original_network_id = key.onid;
-        p.transport_stream_id = key.tsid;
-        p.service_id = key.extension;
-        p.actual = key.id == 0x4e;
+        p.subject.kind = p.source.kind = KIRINO_TRANSPORT_TS;
+        p.source.table_id = key.id;
+        p.subject.value.ts.original_network_id = key.onid;
+        p.subject.value.ts.transport_stream_id = key.tsid;
+        p.subject.value.ts.service_id = key.extension;
+        p.subject.actual = key.id == 0x4e;
         p.following = n != 0;
-        p.eit_pid = key.pid;
+        p.source.value.ts.pid = key.pid;
         p.acquisition = acquisition(pf_table_state(t));
         if (pair.conflict)
           p.acquisition.reasons |= KIRINO_ACQUISITION_REASON_CONFLICT;
@@ -365,6 +414,7 @@ std::shared_ptr<Roster> build_roster(const kirino::analysis::TSState &a, bool ra
               p.acquisition.state == KIRINO_ACQUISITION_ABSENT)
             p.acquisition.state = KIRINO_ACQUISITION_PARTIAL;
         }
+        p.association = associate_ts(p.subject, content.services);
         out->programs.push_back(p);
       }
     }
@@ -494,8 +544,9 @@ void TSState::changed(bool content) {
   refresh_state();
 }
 
-std::shared_ptr<const Content> TSState::pf_content(const TableKey &key) {
-  return build_content(*this, false, &key);
+std::shared_ptr<const Content> TSState::pf_content(const TableKey &key, KirinoServiceID service) {
+  const ProgramSelection selection{key, service};
+  return build_content(*this, false, &selection);
 }
 
 std::shared_ptr<const Content> TSState::published_content() {
@@ -540,7 +591,7 @@ KirinoSISnapshot *TSState::snapshot(uint32_t flags) {
     out->pf_history = clocks->history();
   auto &roster = flags & KIRINO_SNAPSHOT_RAW ? raw_roster_cache : typed_roster_cache;
   if (!roster)
-    roster = build_roster(*this, flags & KIRINO_SNAPSHOT_RAW);
+    roster = build_roster(*this, flags & KIRINO_SNAPSHOT_RAW, *out->content);
   out->roster = roster;
   auto &v = out->view;
   v.services = out->content->services.data();

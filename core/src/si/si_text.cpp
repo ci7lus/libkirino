@@ -30,6 +30,7 @@ KirinoSITextView text_view(const kirino::si::AribString &text) {
           reinterpret_cast<const char *>(text.utf8.data()),
           text.utf8.size(),
           complete,
-          complete ? text.invalid_count : std::max(size_t(1), text.invalid_count)};
+          complete ? text.invalid_count : std::max(size_t(1), text.invalid_count),
+          KIRINO_SI_TEXT_ARIB};
 }
 } // namespace kirino::analysis

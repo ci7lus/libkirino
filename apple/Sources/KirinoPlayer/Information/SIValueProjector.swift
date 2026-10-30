@@ -28,32 +28,66 @@ private struct CopyPlan {
     text(i.value)
     text(i.joined_value)
   }
+  mutating func bytes(_ n: Int) {
+    let (value, overflow) = n.multipliedReportingOverflow(by: 4)
+    add(overflow ? Int.max : value)
+    add(128)
+  }
+  mutating func transport(_ v: KirinoServiceTransportView) {
+    if v.kind == KIRINO_TRANSPORT_MMT { bytes(v.value.mmt.package_id.size) }
+  }
+  mutating func transport(_ v: KirinoTrackTransportView) {
+    if v.kind == KIRINO_TRANSPORT_MMT {
+      bytes(v.value.mmt.package_id.size)
+      bytes(v.value.mmt.asset_id.size)
+    }
+  }
   mutating func event(_ v: KirinoSIEventView) {
     add(MemoryLayout<BroadcastProgram>.stride * 3 + 256)
     content(BroadcastProgramContent.self, count: 1)
-    array(v.short_events, v.short_event_count)
-    for i in buffer(v.short_events, v.short_event_count) {
-      text(i.name)
-      text(i.text)
-    }
-    array(v.extended_fragments, v.extended_fragment_count)
-    for i in buffer(v.extended_fragments, v.extended_fragment_count) {
-      text(i.text)
-      array(i.items, i.item_count)
-      for j in buffer(i.items, i.item_count) { item(j) }
-    }
-    array(v.extended_groups, v.extended_group_count)
-    for i in buffer(v.extended_groups, v.extended_group_count) {
-      array(i.items, i.item_count)
-      for j in buffer(i.items, i.item_count) { item(j) }
-    }
     array(v.genres, v.genre_count)
-    array(v.descriptors, v.descriptor_count)
-    for i in buffer(v.descriptors, v.descriptor_count) {
-      add(i.raw_size)
-      add(128)
+    switch v.subject.kind {
+    case KIRINO_TRANSPORT_TS:
+      let d = v.details.ts
+      array(d.short_events, d.short_event_count)
+      for i in buffer(d.short_events, d.short_event_count) {
+        text(i.name)
+        text(i.text)
+      }
+      array(d.extended_fragments, d.extended_fragment_count)
+      for i in buffer(d.extended_fragments, d.extended_fragment_count) {
+        text(i.text)
+        array(i.items, i.item_count)
+        for j in buffer(i.items, i.item_count) { item(j) }
+      }
+      array(d.extended_groups, d.extended_group_count)
+      for i in buffer(d.extended_groups, d.extended_group_count) {
+        array(i.items, i.item_count)
+        for j in buffer(i.items, i.item_count) { item(j) }
+      }
+      array(d.descriptors, d.descriptor_count)
+      for i in buffer(d.descriptors, d.descriptor_count) { bytes(i.raw_size) }
+    case KIRINO_TRANSPORT_MMT:
+      let d = v.details.mmt
+      bytes(d.language.size)
+      text(d.title)
+      text(d.description)
+      text(d.extended_description)
+      array(d.extended_items, d.extended_item_count)
+      for i in buffer(d.extended_items, d.extended_item_count) {
+        text(i.description)
+        text(i.value)
+      }
+    default: break
     }
   }
+
+}
+private struct InventoryProjection {
+  let id: PlaybackServiceID?
+  let transport: ServiceTransport
+  let components: [ServiceComponentInformation]
+  let name: BroadcastText
 }
 enum SIValueProjector {
   static func services(
@@ -78,11 +112,14 @@ enum SIValueProjector {
         plan.text(s.name)
       }
       plan.array(v.services, v.service_count)
+      plan.content(InventoryProjection.self, count: v.service_count)
       for service in buffer(v.services, v.service_count) {
         plan.text(service.name)
+        plan.transport(service.transport)
         plan.array(service.components, service.component_count)
         for component in buffer(service.components, service.component_count) {
           plan.array(component.languages, component.language_count)
+          plan.transport(component.transport)
         }
         plan.content(ServiceComponentContent.self, count: service.component_count)
       }
@@ -100,58 +137,51 @@ enum SIValueProjector {
       services = old.services
       programs = old.programs
     } else {
+      let inventory = buffer(v.services, v.service_count).map { common in
+        InventoryProjection(
+          id: common.id.value == 0 ? nil : PlaybackServiceID(common.id),
+          transport: ServiceTransport(common.transport, storage: storage),
+          components: buffer(common.components, common.component_count).map {
+            ServiceComponentInformation($0, storage)
+          }, name: BroadcastText(common.name, storage))
+      }
       services = buffer(v.service_details, v.service_details_count).map { detail in
-        let common = buffer(v.services, v.service_count).first {
-          detail.actual && $0.service_id == detail.service_id
-            && $0.transport_stream_id == detail.transport_stream_id
-            && (!$0.has_original_network_id
-              || $0.original_network_id == detail.original_network_id)
-        }
+        let association = BroadcastServiceAssociation(detail.association)
+        let common = association.serviceID.flatMap { id in inventory.first { $0.id == id } }
         return BroadcastService(
-          id: common.map { PlaybackServiceID($0.id) },
-          components: common.map {
-            buffer($0.components, $0.component_count).map {
-              ServiceComponentInformation($0, storage)
-            }
-          } ?? [],
-          originalNetworkID: detail.original_network_id,
-          transportStreamID: detail.transport_stream_id, serviceID: detail.service_id,
-          actual: detail.actual,
+          id: association.serviceID,
+          transport: common?.transport,
+          subject: BroadcastSubject(detail.subject),
+          source: BroadcastSignallingSource(detail.source), association: association,
+          components: common?.components ?? [], actual: detail.subject.actual,
           serviceType: detail.has_service_type ? detail.service_type : nil,
           provider: BroadcastText(detail.provider, storage),
-          name: BroadcastText(detail.name, storage), eitSchedule: detail.eit_schedule,
-          eitPresentFollowing: detail.eit_present_following,
-          freeCAMode: detail.free_ca_mode,
-          runningStatus: detail.running_status, version: detail.version,
+          name: BroadcastText(detail.name, storage),
+          eitSchedule: detail.eit_schedule, eitPresentFollowing: detail.eit_present_following,
+          freeCAMode: detail.free_ca_mode, runningStatus: detail.running_status,
+          tableID: detail.source.table_id, version: detail.version,
           observedOffset: detail.observed_offset)
       }
-      for common in buffer(v.services, v.service_count)
-      where !services.contains(where: {
-        $0.actual && $0.serviceID == common.service_id
-          && $0.transportStreamID == common.transport_stream_id
-      }) {
+      for common in inventory
+      where common.id == nil || !services.contains(where: { $0.id == common.id }) {
         services.append(
           BroadcastService(
-            id: PlaybackServiceID(common.id),
-            components: buffer(common.components, common.component_count).map {
-              ServiceComponentInformation($0, storage)
-            },
-            originalNetworkID: common.has_original_network_id
-              ? common.original_network_id : nil,
-            transportStreamID: common.transport_stream_id, serviceID: common.service_id,
-            actual: true, serviceType: nil, provider: BroadcastText(.init(), storage),
-            name: BroadcastText(common.name, storage), eitSchedule: false,
-            eitPresentFollowing: false, freeCAMode: false, runningStatus: 0, version: 0,
-            observedOffset: 0))
+            id: common.id, transport: common.transport,
+            subject: nil, source: nil,
+            association: common.id.map { .bound($0) } ?? .unresolved,
+            components: common.components, actual: true, serviceType: nil,
+            provider: BroadcastText(.init(), storage), name: common.name,
+            eitSchedule: nil, eitPresentFollowing: nil, freeCAMode: nil,
+            runningStatus: nil, tableID: nil, version: nil, observedOffset: nil))
       }
       programs = buffer(v.events, v.event_count).map { BroadcastProgram($0, storage) }
     }
     let acquisitions = buffer(v.programs, v.program_count).map {
       BroadcastProgramAcquisition(
-        eitPID: $0.eit_pid,
-        originalNetworkID: $0.original_network_id,
-        transportStreamID: $0.transport_stream_id, serviceID: $0.service_id,
-        actual: $0.actual, following: $0.following, hasPublication: $0.has_publication,
+        subject: BroadcastSubject($0.subject),
+        source: BroadcastSignallingSource($0.source),
+        association: BroadcastServiceAssociation($0.association),
+        actual: $0.subject.actual, following: $0.following, hasPublication: $0.has_publication,
         state: InformationState($0.acquisition), version: $0.version,
         reasons: $0.acquisition.reasons,
         observedOffset: $0.observed_offset, eventCount: $0.event_count)

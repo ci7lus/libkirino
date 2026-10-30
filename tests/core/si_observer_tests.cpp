@@ -108,7 +108,7 @@ static void unknown_codec_does_not_block_si() {
   feed(a.get(), i);
   auto s = snapshot(a.get());
   CHECK_EQ(query(a.get()).pmt.state, KIRINO_ACQUISITION_AVAILABLE);
-  CHECK_EQ(view(s).services[0].components[0].stream_type, 0x99);
+  CHECK_EQ(view(s).services[0].components[0].transport.value.ts.stream_type, 0x99);
 }
 
 static void paired_programs_share_one_epoch_and_release_authority() {
@@ -181,7 +181,7 @@ static void finished_optional_si_cannot_relabel_an_old_pmt() {
   // Build the optional Content for the first time after the identical PMT
   // returns.
   auto old = snapshot(a.get());
-  CHECK_EQ(view(old).services[0].pmt_version, 0);
+  CHECK_EQ(view(old).services[0].details.ts.pmt_version, 0);
   CHECK_EQ(view(old).services[0].components[0].id.value, original.value);
   CHECK_EQ(programs->summary.pmt.state, KIRINO_ACQUISITION_AVAILABLE);
   CHECK(query(a.get()).finished);

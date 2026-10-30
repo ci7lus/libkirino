@@ -257,7 +257,8 @@ struct TSState {
   std::shared_ptr<const kirino::analysis::Content> published_content();
   std::shared_ptr<const kirino::analysis::Content> program_content();
   void remember_programs(uint64_t, uint16_t first_service = 0);
-  std::shared_ptr<const kirino::analysis::Content> pf_content(const kirino::analysis::TableKey &);
+  std::shared_ptr<const kirino::analysis::Content> pf_content(const kirino::analysis::TableKey &,
+                                                              KirinoServiceID);
   void enable_program_history();
 };
 

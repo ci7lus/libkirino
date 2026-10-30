@@ -51,21 +51,24 @@ std::optional<IdentityProofs> freeze_identities(const kirino::analysis::TSState 
       continue;
     if (key.id == 0) {
       for (const auto &service : p->content->services)
-        if (service.transport_stream_id == key.extension)
-          proof.services.emplace_back(service.service_id, service.id);
+        if (service.transport.value.ts.transport_stream_id == key.extension)
+          proof.services.emplace_back(service.transport.value.ts.service_id, service.id);
       break;
     }
     auto service = std::find_if(
         p->content->services.begin(), p->content->services.end(), [&](const auto &service) {
-          return service.service_id == key.extension && service.pmt_pid == key.pid &&
-                 (!a.current_pat || service.transport_stream_id == a.current_pat->extension);
+          return service.transport.value.ts.service_id == key.extension &&
+                 service.details.ts.pmt_pid == key.pid &&
+                 (!a.current_pat ||
+                  service.transport.value.ts.transport_stream_id == a.current_pat->extension);
         });
     if (service == p->content->services.end())
       continue;
     proof.service = service->id;
     for (size_t i = 0; i < service->component_count; ++i) {
       const auto &track = service->components[i];
-      proof.tracks.push_back({track.pid, track.stream_type, track.id, track.observed_offset});
+      proof.tracks.push_back({track.transport.value.ts.pid, track.transport.value.ts.stream_type,
+                              track.id, track.observed_offset});
     }
     break;
   }

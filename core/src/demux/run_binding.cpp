@@ -310,11 +310,12 @@ std::shared_ptr<kirino::demux::Run> KirinoDemux::packet_run(const AVPacket &pack
   bool ambiguous = false;
   auto consider = [&](const kirino::analysis::ProgramPublication &p) {
     for (const auto &service : p.content->services) {
-      if (service.service_id != selected_service)
+      if (service.transport.value.ts.service_id != selected_service)
         continue;
       for (size_t i = 0; i < service.component_count; ++i) {
         const auto &component = service.components[i];
-        if (component.pid != stream->id || component.stream_type != stream_type(c))
+        if (component.transport.value.ts.pid != stream->id ||
+            component.transport.value.ts.stream_type != stream_type(c))
           continue;
         if (identity.value && (identity.source.value != component.id.source.value ||
                                identity.value != component.id.value))
@@ -322,13 +323,11 @@ std::shared_ptr<kirino::demux::Run> KirinoDemux::packet_run(const AVPacket &pack
         identity = component.id;
         metadata.service = service.id;
         metadata.transport.kind = KIRINO_TRANSPORT_TS;
-        metadata.transport.value.ts = {service.original_network_id,
-                                       service.transport_stream_id,
-                                       service.service_id,
-                                       service.pmt_pid,
-                                       component.pid,
-                                       service.has_original_network_id,
-                                       component.stream_type};
+        metadata.transport.value.ts = {
+            service.details.ts.original_network_id,  service.transport.value.ts.transport_stream_id,
+            service.transport.value.ts.service_id,   service.details.ts.pmt_pid,
+            component.transport.value.ts.pid,        service.details.ts.has_original_network_id,
+            component.transport.value.ts.stream_type};
         if (c == KIRINO_CODEC_ARIB_CAPTION) {
           metadata.caption_format = KIRINO_CAPTION_FORMAT_B24;
           metadata.caption_profile = stream->codecpar->profile == AV_PROFILE_ARIB_PROFILE_A

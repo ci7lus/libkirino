@@ -15,8 +15,8 @@ static void pair_before_after_sections() {
   CHECK_EQ(view(first).event_count, 2u);
   CHECK_EQ(view(first).program_count, 2u);
   for (size_t i = 0; i < 2; ++i) {
-    CHECK_EQ(view(first).events[i].eit_pid, 0x27);
-    CHECK_EQ(view(first).programs[i].eit_pid, 0x27);
+    CHECK_EQ(view(first).events[i].source.value.ts.pid, 0x27);
+    CHECK_EQ(view(first).programs[i].source.value.ts.pid, 0x27);
     CHECK_EQ(view(first).programs[i].acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
   }
   for (size_t i = 0; i < view(first).table_count; ++i)
@@ -136,7 +136,7 @@ static void duplicate_repairs_corruption_and_preserves_owned_text() {
   auto current = snapshot(a.get());
   CHECK_EQ(view(current).programs[0].acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
   a.reset();
-  CHECK_EQ(view(saved).events[0].short_events[0].name.raw[1], 'P');
+  CHECK_EQ(view(saved).events[0].details.ts.short_events[0].name.raw[1], 'P');
 }
 
 static void h_l_share_the_event_budget() {

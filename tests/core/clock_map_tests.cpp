@@ -335,8 +335,8 @@ static void duplicate_pid_keeps_the_first_track_clock() {
   CHECK_EQ(view(si).service_count, 1u);
   const auto &service = view(si).services[0];
   CHECK_EQ(service.component_count, 2u);
-  CHECK_EQ(service.components[0].pid, 0x101u);
-  CHECK_EQ(service.components[0].stream_type, 0x1bu);
+  CHECK_EQ(service.components[0].transport.value.ts.pid, 0x101u);
+  CHECK_EQ(service.components[0].transport.value.ts.stream_type, 0x1bu);
   CHECK(service.components[0].id.value);
   auto clock = snapshot_clock(a.get());
   const auto &v = *kirino_clock_snapshot_view(clock.get());

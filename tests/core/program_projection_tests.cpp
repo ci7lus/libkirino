@@ -37,6 +37,9 @@ static void reordered_pes_use_presentation_time_for_program_applicability() {
   CHECK_EQ(kirino_analysis_clock_publication(a.get(), &compact), KIRINO_OK);
   std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> publication(
       compact, kirino_clock_publication_release);
+  a.reset();
+  s.bytes.clear();
+  s.bytes.shrink_to_fit();
   for (auto owner : {static_cast<KirinoClockPublication *>(nullptr), compact}) {
     for (size_t index : {1u, 0u, 2u}) {
       auto p = project_point(si.get(), clock.get(), index, owner);
@@ -44,6 +47,14 @@ static void reordered_pes_use_presentation_time_for_program_applicability() {
       if (v.state != KIRINO_PROJECTION_KNOWN)
         throw std::runtime_error("reordered program expected known, got state=" +
                                  std::to_string(v.state) + " reason=" + std::to_string(v.reason));
+      CHECK(v.present);
+      CHECK_EQ(v.present->association.state, KIRINO_SI_ASSOCIATION_BOUND);
+      CHECK_EQ(v.present->association.service.source.value, v.service.source.value);
+      CHECK_EQ(v.present->association.service.value, v.service.value);
+      CHECK(v.following);
+      CHECK_EQ(v.following->association.state, KIRINO_SI_ASSOCIATION_BOUND);
+      CHECK_EQ(v.following->association.service.source.value, v.service.source.value);
+      CHECK_EQ(v.following->association.service.value, v.service.value);
       CHECK_EQ(v.present->version, 0u);
     }
   }
@@ -356,7 +367,7 @@ static void observed_program_survives_future_eit_and_producer_destruction() {
   a.reset();
   si.reset();
   clock.reset();
-  CHECK_EQ(p.present->short_events[0].name.raw[1], 'P');
+  CHECK_EQ(p.present->details.ts.short_events[0].name.raw[1], 'P');
   kirino_program_projection_release(out);
 }
 
@@ -723,7 +734,7 @@ static void l_eit_preference_activates_at_receive_time() {
     CHECK(v.has_eit_pid);
     CHECK_EQ(v.eit_pid, n == 0 ? 0x12 : 0x27);
     CHECK(v.present);
-    CHECK_EQ(v.present->eit_pid, v.eit_pid);
+    CHECK_EQ(v.present->source.value.ts.pid, v.eit_pid);
     CHECK_EQ(v.present->version, 0u);
     if (n > 0)
       CHECK_EQ(v.acquisition.state, KIRINO_ACQUISITION_PARTIAL);

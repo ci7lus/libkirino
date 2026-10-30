@@ -74,6 +74,8 @@ typedef struct {
   size_t max_retained_bytes; /* Aggregate retained storage; 0 selects 16 MiB. */
 } KirinoAnalysisConfig;
 
+typedef enum { KIRINO_SI_TEXT_ARIB, KIRINO_SI_TEXT_UTF8 } KirinoSITextEncoding;
+
 typedef struct {
   const uint8_t *raw;
   size_t raw_size;
@@ -81,17 +83,73 @@ typedef struct {
   size_t utf8_size;
   bool complete;
   size_t invalid_count; /* Malformed or unsupported coding units. */
+  KirinoSITextEncoding encoding;
 } KirinoSITextView;
 
 typedef struct {
-  uint16_t pid;
-  uint8_t stream_type;
+  KirinoTransport kind;
+
+  union {
+    struct {
+      uint16_t original_network_id, transport_stream_id, service_id;
+    } ts;
+
+    struct {
+      uint32_t context_id;
+      uint16_t original_network_id, tlv_stream_id, service_id;
+    } mmt;
+  } value;
+
+  bool actual;
+} KirinoSISubjectView;
+
+typedef struct {
+  KirinoTransport kind;
+  uint8_t table_id;
+
+  union {
+    struct {
+      uint16_t pid;
+    } ts;
+
+    struct {
+      uint32_t context_id;
+      uint16_t packet_id;
+    } mmt;
+  } value;
+} KirinoSISourceView;
+
+typedef enum {
+  KIRINO_SI_ASSOCIATION_UNRESOLVED,
+  KIRINO_SI_ASSOCIATION_BOUND,
+  KIRINO_SI_ASSOCIATION_AMBIGUOUS
+} KirinoSIAssociationState;
+
+typedef struct {
+  KirinoSIAssociationState state;
+  KirinoServiceID service;
+} KirinoSIAssociationView;
+
+typedef struct {
+  KirinoTrackTransportView transport;
   bool has_component_tag;
-  uint8_t component_tag;
-  bool has_data_component_id, has_caption_timing;
-  uint16_t data_component_id;
-  uint8_t caption_timing;
-  KirinoTrackID id; /* Zero if this publication has no retained identity proof. */
+  uint16_t component_tag;
+
+  union {
+    struct {
+      bool has_data_component_id, has_caption_timing;
+      uint16_t data_component_id;
+      uint8_t caption_timing;
+    } ts;
+
+    struct {
+      bool has_identifier_provenance;
+      uint8_t identifier_type;
+      uint32_t identifier_scheme;
+    } mmt;
+  } details;
+
+  KirinoTrackID id; /* Zero without retained identity proof. */
   uint64_t observed_offset;
   const KirinoLanguageView *languages;
   size_t language_count;
@@ -100,15 +158,26 @@ typedef struct {
 } KirinoSIComponentView;
 
 typedef struct {
-  uint16_t original_network_id, transport_stream_id, service_id;
-  bool has_original_network_id;
+  KirinoServiceTransportView transport;
   KirinoSITextView name;
   const KirinoSIComponentView *components;
   size_t component_count;
-  KirinoSIState state; /* Quality of this publication, not live acquisition. */
-  KirinoServiceID id;  /* Zero if this publication has no retained identity proof. */
-  uint16_t pmt_pid;
-  uint8_t pmt_version;
+  KirinoSIState state; /* Publication quality, not live acquisition. */
+  KirinoServiceID id;  /* Zero without retained identity proof. */
+
+  union {
+    struct {
+      uint16_t original_network_id, pmt_pid;
+      bool has_original_network_id;
+      uint8_t pmt_version;
+    } ts;
+
+    struct {
+      bool mpt_acquired, has_mpt_source_packet;
+      uint16_t mpt_source_packet;
+      size_t unsupported_asset_count;
+    } mmt;
+  } details;
 } KirinoSIServiceView;
 
 typedef enum {
@@ -179,8 +248,9 @@ typedef struct {
 } KirinoSIGenreView;
 
 typedef struct {
-  uint16_t original_network_id, transport_stream_id, service_id;
-  bool actual;
+  KirinoSISubjectView subject;
+  KirinoSISourceView source;
+  KirinoSIAssociationView association;
   uint8_t service_type;
   bool has_service_type;
   bool eit_schedule, eit_present_following, free_ca_mode;
@@ -190,40 +260,63 @@ typedef struct {
 } KirinoSIServiceDetailsView;
 
 typedef struct {
-  uint16_t original_network_id, transport_stream_id, service_id, event_id;
-  bool following;
-  uint16_t eit_pid;
-  KirinoTime start_time; /* Unix UTC seconds, normalized from JST. */
-  KirinoTime duration;
-  bool actual;
-  uint8_t running_status;
-  bool free_ca_mode;
   const KirinoSIShortEventView *short_events;
   size_t short_event_count;
   const KirinoSIExtendedFragmentView *extended_fragments;
   size_t extended_fragment_count;
   const KirinoSIExtendedGroupView *extended_groups;
   size_t extended_group_count;
-  const KirinoSIGenreView *genres;
-  size_t genre_count;
   const KirinoSIDescriptorView *descriptors;
   size_t descriptor_count;
   bool raw_complete, text_complete, descriptors_complete;
   size_t invalid_text_count;
-  uint8_t table_id, version;
-  uint64_t observed_offset; /* Physical first byte of the source section. */
-  KirinoSIState state;      /* Quality of this publication, not live acquisition. */
+} KirinoSITSEventDetailsView;
+
+typedef struct {
+  KirinoSITextView description, value;
+} KirinoSIMMTExtendedItemView;
+
+typedef struct {
+  KirinoBytesView language;
+  KirinoSITextView title, description, extended_description;
+  const KirinoSIMMTExtendedItemView *extended_items;
+  size_t extended_item_count;
+  KirinoAcquisitionItem raw_descriptors, fragment_structure;
+} KirinoSIMMTEventDetailsView;
+
+typedef struct {
+  KirinoSISubjectView subject;
+  KirinoSISourceView source;
+  KirinoSIAssociationView association;
+  uint16_t event_id;
+  bool following;
+  KirinoTime start_time; /* Unix UTC in its timescale; TS is normalized from JST. */
+  KirinoTime duration;
+  uint8_t running_status;
+  bool free_ca_mode;
+  const KirinoSIGenreView *genres;
+  size_t genre_count;
+
+  union {
+    KirinoSITSEventDetailsView ts;
+    KirinoSIMMTEventDetailsView mmt;
+  } details;
+
+  uint8_t version;
+  /* Physical publication offset; TS points to the first source section byte. */
+  uint64_t observed_offset;
+  KirinoSIState state; /* Publication quality, not live acquisition. */
 } KirinoSIEventView;
 
 typedef struct {
-  uint16_t original_network_id, transport_stream_id, service_id;
-  bool actual, following, has_publication;
-  uint16_t eit_pid;
+  KirinoSISubjectView subject;
+  KirinoSISourceView source;
+  KirinoSIAssociationView association;
+  bool following, has_publication;
   uint8_t version;
   uint64_t observed_offset;
   size_t event_count;
-  /* Current acquisition can be partial/stale while last complete events remain.
-   */
+  /* Current acquisition may be partial/stale while complete events remain. */
   KirinoAcquisitionItem acquisition;
 } KirinoSIProgramView;
 

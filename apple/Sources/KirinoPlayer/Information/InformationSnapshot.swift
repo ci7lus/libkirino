@@ -80,7 +80,9 @@ final class InformationStorage: @unchecked Sendable {
 }
 public struct BroadcastText: Sendable {
   public let raw: Data
-  public let utf8: String
+  public enum Encoding: Sendable, Equatable { case arib, utf8, unknown }
+  public let utf8: String?
+  public let encoding: Encoding
   public let complete: Bool
   public let invalidCount: Int
   private let storage: InformationStorage
@@ -93,7 +95,12 @@ public struct BroadcastText: Sendable {
           decoding: UnsafeBufferPointer(
             start: UnsafeRawPointer($0).assumingMemoryBound(to: UInt8.self),
             count: v.utf8_size), as: UTF8.self)
-      } ?? ""
+      } ?? (v.complete && v.utf8_size == 0 ? "" : nil)
+    switch v.encoding {
+    case KIRINO_SI_TEXT_ARIB: encoding = .arib
+    case KIRINO_SI_TEXT_UTF8: encoding = .utf8
+    default: encoding = .unknown
+    }
     complete = v.complete
     invalidCount = v.invalid_count
   }
@@ -142,56 +149,32 @@ public struct BroadcastDescriptor: Sendable {
     self.storage = storage
   }
 }
-public struct BroadcastProgram: Sendable {
-  public let eitPID: UInt16
-  public let originalNetworkID, transportStreamID, serviceID, eventID: UInt16
-  public let actual, following: Bool
-  public let startTime, duration: PlaybackTime
-  public let runningStatus, tableID, version: UInt8
-  public let freeCAMode: Bool
-  public let observedOffset: UInt64
+public struct BroadcastTSProgramDetails: Sendable {
   public let shortEvents: [BroadcastShortEvent]
   public let extendedFragments: [BroadcastExtendedFragment]
   public let extendedGroups: [BroadcastExtendedGroup]
-  public let genres: [BroadcastGenre]
   public let descriptors: [BroadcastDescriptor]
   public let rawComplete, textComplete, descriptorsComplete: Bool
   public let invalidTextCount: Int
-  public let publicationQuality: UInt32
   private let storage: InformationStorage
-  init(_ v: KirinoSIEventView, _ storage: InformationStorage) {
+  init(_ v: KirinoSITSEventDetailsView, _ storage: InformationStorage) {
     self.storage = storage
-    originalNetworkID = v.original_network_id
-    transportStreamID = v.transport_stream_id
-    serviceID = v.service_id
-    eventID = v.event_id
-    eitPID = v.eit_pid
-    actual = v.actual
-    following = v.following
-    startTime = PlaybackTime(v.start_time)
-    duration = PlaybackTime(v.duration)
-    runningStatus = v.running_status
-    tableID = v.table_id
-    version = v.version
-    freeCAMode = v.free_ca_mode
-    observedOffset = v.observed_offset
     shortEvents = buffer(v.short_events, v.short_event_count).map {
       BroadcastShortEvent(
-        language: language($0.language), name: BroadcastText($0.name, storage),
-        text: BroadcastText($0.text, storage))
+        language: language($0.language),
+        name: BroadcastText($0.name, storage), text: BroadcastText($0.text, storage))
     }
     func item(_ i: KirinoSIExtendedItemView) -> BroadcastExtendedItem {
       BroadcastExtendedItem(
         description: BroadcastText(i.description, storage),
-        value: BroadcastText(i.value, storage),
-        joinedValue: BroadcastText(i.joined_value, storage),
-        firstFragment: i.first_fragment, lastFragment: i.last_fragment, complete: i.complete
-      )
+        value: BroadcastText(i.value, storage), joinedValue: BroadcastText(i.joined_value, storage),
+        firstFragment: i.first_fragment, lastFragment: i.last_fragment, complete: i.complete)
     }
     extendedFragments = buffer(v.extended_fragments, v.extended_fragment_count).map {
       BroadcastExtendedFragment(
-        language: language($0.language), number: $0.number, lastNumber: $0.last_number,
-        hasNumbers: $0.has_numbers, text: BroadcastText($0.text, storage),
+        language: language($0.language), number: $0.number,
+        lastNumber: $0.last_number, hasNumbers: $0.has_numbers,
+        text: BroadcastText($0.text, storage),
         items: buffer($0.items, $0.item_count).map(item))
     }
     extendedGroups = buffer(v.extended_groups, v.extended_group_count).map {
@@ -200,26 +183,98 @@ public struct BroadcastProgram: Sendable {
         complete: $0.complete, structurallyValid: $0.structurally_valid, issues: $0.issues,
         items: buffer($0.items, $0.item_count).map(item))
     }
-    genres = buffer(v.genres, v.genre_count).map {
-      BroadcastGenre(level1: $0.level1, level2: $0.level2, user1: $0.user1, user2: $0.user2)
-    }
-    descriptors = buffer(v.descriptors, v.descriptor_count).map {
-      BroadcastDescriptor($0, storage)
-    }
+    descriptors = buffer(v.descriptors, v.descriptor_count).map { BroadcastDescriptor($0, storage) }
     rawComplete = v.raw_complete
     textComplete = v.text_complete
     descriptorsComplete = v.descriptors_complete
     invalidTextCount = v.invalid_text_count
+  }
+}
+public struct BroadcastMMTExtendedItem: Sendable {
+  public let description, value: BroadcastText
+}
+public struct BroadcastMMTProgramDetails: Sendable {
+  public let language: [UInt8]
+  public let title, description, extendedDescription: BroadcastText
+  public let extendedItems: [BroadcastMMTExtendedItem]
+  public let rawDescriptors, fragmentStructure: AcquisitionValue
+  private let storage: InformationStorage
+  init(_ v: KirinoSIMMTEventDetailsView, _ storage: InformationStorage) {
+    self.storage = storage
+    language = Array(UnsafeBufferPointer(start: v.language.data, count: v.language.size))
+    title = BroadcastText(v.title, storage)
+    description = BroadcastText(v.description, storage)
+    extendedDescription = BroadcastText(v.extended_description, storage)
+    extendedItems = buffer(v.extended_items, v.extended_item_count).map {
+      BroadcastMMTExtendedItem(
+        description: BroadcastText($0.description, storage),
+        value: BroadcastText($0.value, storage))
+    }
+    rawDescriptors = .init(
+      state: InformationState(v.raw_descriptors), reasons: v.raw_descriptors.reasons)
+    fragmentStructure = .init(
+      state: InformationState(v.fragment_structure), reasons: v.fragment_structure.reasons)
+  }
+}
+public enum BroadcastProgramDetails: Sendable, Equatable {
+  case unknown
+  case ts(BroadcastTSProgramDetails)
+  case mmt(BroadcastMMTProgramDetails)
+}
+public struct BroadcastProgram: Sendable {
+  public let subject: BroadcastSubject
+  public let source: BroadcastSignallingSource
+  public let association: BroadcastServiceAssociation
+  public let eventID: UInt16
+  public let actual, following: Bool
+  public let startTime, duration: PlaybackTime
+  public let runningStatus, tableID, version: UInt8
+  public let freeCAMode: Bool
+  public let observedOffset: UInt64
+  public let genres: [BroadcastGenre]
+  public let details: BroadcastProgramDetails
+  public let publicationQuality: UInt32
+  private let storage: InformationStorage
+  init(_ v: KirinoSIEventView, _ storage: InformationStorage) {
+    self.storage = storage
+    subject = BroadcastSubject(v.subject)
+    source = BroadcastSignallingSource(v.source)
+    association = BroadcastServiceAssociation(v.association)
+    eventID = v.event_id
+    actual = v.subject.actual
+    following = v.following
+    startTime = PlaybackTime(v.start_time)
+    duration = PlaybackTime(v.duration)
+    runningStatus = v.running_status
+    tableID = v.source.table_id
+    version = v.version
+    freeCAMode = v.free_ca_mode
+    observedOffset = v.observed_offset
+    genres = buffer(v.genres, v.genre_count).map {
+      BroadcastGenre(level1: $0.level1, level2: $0.level2, user1: $0.user1, user2: $0.user2)
+    }
+    switch v.subject.kind {
+    case KIRINO_TRANSPORT_TS: details = .ts(.init(v.details.ts, storage))
+    case KIRINO_TRANSPORT_MMT: details = .mmt(.init(v.details.mmt, storage))
+    default: details = .unknown
+    }
     publicationQuality = v.state.rawValue
   }
 }
+public struct MMTAssetIdentifierProvenance: Sendable, Equatable {
+  public let type: UInt8
+  public let scheme: UInt32
+}
+public enum ServiceComponentDetails: Sendable, Equatable {
+  case unknown
+  case ts(dataComponentID: UInt16?, captionTiming: UInt8?)
+  case mmt(identifier: MMTAssetIdentifierProvenance?)
+}
 public struct ServiceComponentInformation: Sendable {
   public let id: PlaybackTrackID
-  public let pid: UInt16
-  public let streamType: UInt8
-  public let componentTag: UInt8?
-  public let dataComponentID: UInt16?
-  public let captionTiming: UInt8?
+  public let transport: TrackTransport
+  public let componentTag: UInt16?
+  public let details: ServiceComponentDetails
   public let languages: [TrackLanguage]
   public let declaredAudioLayout: TrackAudioMetadata.Layout
   public let mainComponent: Bool?
@@ -228,11 +283,21 @@ public struct ServiceComponentInformation: Sendable {
   init(_ v: KirinoSIComponentView, _ storage: InformationStorage) {
     self.storage = storage
     id = PlaybackTrackID(v.id)
-    pid = v.pid
-    streamType = v.stream_type
+    transport = TrackTransport(v.transport, storage: storage)
     componentTag = v.has_component_tag ? v.component_tag : nil
-    dataComponentID = v.has_data_component_id ? v.data_component_id : nil
-    captionTiming = v.has_caption_timing ? v.caption_timing : nil
+    switch v.transport.kind {
+    case KIRINO_TRANSPORT_TS:
+      let t = v.details.ts
+      details = .ts(
+        dataComponentID: t.has_data_component_id ? t.data_component_id : nil,
+        captionTiming: t.has_caption_timing ? t.caption_timing : nil)
+    case KIRINO_TRANSPORT_MMT:
+      let t = v.details.mmt
+      details = .mmt(
+        identifier: t.has_identifier_provenance
+          ? .init(type: t.identifier_type, scheme: t.identifier_scheme) : nil)
+    default: details = .unknown
+    }
     languages = buffer(v.languages, v.language_count).map(TrackLanguage.init)
     declaredAudioLayout = TrackAudioMetadata.Layout(v.declared_audio_layout)
     mainComponent = v.has_main_component ? v.main_component : nil
@@ -241,19 +306,22 @@ public struct ServiceComponentInformation: Sendable {
 }
 public struct BroadcastService: Sendable {
   public let id: PlaybackServiceID?
+  public let transport: ServiceTransport?
+  public let subject: BroadcastSubject?
+  public let source: BroadcastSignallingSource?
+  public let association: BroadcastServiceAssociation
   public let components: [ServiceComponentInformation]
-  public let originalNetworkID: UInt16?
-  public let transportStreamID, serviceID: UInt16
   public let actual: Bool
   public let serviceType: UInt8?
   public let provider, name: BroadcastText
-  public let eitSchedule, eitPresentFollowing, freeCAMode: Bool
-  public let runningStatus, version: UInt8
-  public let observedOffset: UInt64
+  public let eitSchedule, eitPresentFollowing, freeCAMode: Bool?
+  public let runningStatus, tableID, version: UInt8?
+  public let observedOffset: UInt64?
 }
 public struct BroadcastProgramAcquisition: Sendable {
-  public let eitPID: UInt16
-  public let originalNetworkID, transportStreamID, serviceID: UInt16
+  public let subject: BroadcastSubject
+  public let source: BroadcastSignallingSource
+  public let association: BroadcastServiceAssociation
   public let actual, following, hasPublication: Bool
   public let state: InformationState
   public let version: UInt8

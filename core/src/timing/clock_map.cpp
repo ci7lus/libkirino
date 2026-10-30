@@ -423,7 +423,8 @@ KirinoServiceID ClockJournal::pf_service(const TableKey &key, uint64_t offset) c
         i->observation.acquisition_epoch != analysis.summary.observation.acquisition_epoch)
       continue;
     for (const auto &service : i->content->services)
-      if (service.transport_stream_id == key.tsid && service.service_id == key.extension)
+      if (service.transport.value.ts.transport_stream_id == key.tsid &&
+          service.transport.value.ts.service_id == key.extension)
         return service.id;
     return {};
   }
@@ -512,7 +513,7 @@ void ClockJournal::remember_pf(const TableKey &key, uint64_t offset) {
       value->clock_generation = pf_generation;
       if (proof.value == service.value && proof.source.value == service.source.value)
         value->receive_upper_us = pf_receive_time(offset, value->interval_id);
-      value->content = analysis.pf_content(key);
+      value->content = analysis.pf_content(key, proof);
       value->reservation = std::make_unique<Reservation>(
           analysis.budget, Usage{0, sizeof(PFPublication) + 64, sizeof(PFPublication) + 64, 0});
       pf.push_back(std::move(value));

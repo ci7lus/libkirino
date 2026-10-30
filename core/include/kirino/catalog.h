@@ -72,7 +72,7 @@ typedef struct {
   KirinoMediaKind kind;
   KirinoCodec codec;
   bool has_component_tag;
-  uint8_t component_tag;
+  uint16_t component_tag;
   KirinoCaptionPlane caption_plane;
   KirinoCaptionProfile caption_profile;
   KirinoCaptionFormat caption_format;

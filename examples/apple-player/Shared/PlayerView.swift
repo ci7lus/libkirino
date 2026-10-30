@@ -107,27 +107,34 @@ import UniformTypeIdentifiers
       "Input: \(String(describing: input.format?.outer)) / \(String(describing: input.format?.inner)); bytes \(input.byteLength.map(String.init) ?? "unknown"); duration \(duration) (\(String(describing: input.recordingTime?.confidence))); seek \(String(describing: input.timeSeek)), range \(range)"
     if inputSummary != text { inputSummary = text }
   }
+  private func programNames(_ program: BroadcastProgramContent) -> [String] {
+    switch program.details {
+    case .ts(let details):
+      return details.shortEvents.map { "\($0.language): \($0.name.utf8 ?? "unknown")" }
+    case .mmt(let details):
+      let language = String(bytes: details.language, encoding: .ascii) ?? "und"
+      return ["\(language): \(details.title.utf8 ?? "unknown")"]
+    case .unknown: return []
+    }
+  }
   private func refreshReceivedSummary() {
     let label = "Received selected service p/f: "
     guard let received = receivedInformation, let catalog,
       informationScope?.sourceID == catalog.sourceID,
-      let service = received.services.first(where: { $0.actual && $0.id == catalog.serviceID }
-      )
+      let service = received.services.first(where: { $0.actual && $0.id == catalog.serviceID }),
+      let serviceID = service.id
     else {
       receivedSummary = label + "unknown"
       return
     }
     let programs = received.programs.filter {
-      $0.actual && $0.transportStreamID == service.transportStreamID
-        && $0.serviceID == service.serviceID
-        && (service.originalNetworkID == nil
-          || $0.originalNetworkID == service.originalNetworkID)
+      $0.actual && $0.association.serviceID == serviceID
     }
     let text =
       label
       + [false, true].map { following in
         let names = programs.filter { $0.following == following }.flatMap {
-          $0.shortEvents.map { "\($0.language): \($0.name.utf8)" }
+          programNames($0)
         }.joined(separator: " / ")
         return
           "\(following ? "Following" : "Current"): \(names.isEmpty ? "unknown" : names)"
@@ -154,9 +161,7 @@ import UniformTypeIdentifiers
       case .presentedProgram(let shown):
         let text =
           "Displayed (\(shown.state)): "
-          + (shown.present?.shortEvents.map {
-            "\($0.language): \($0.name.utf8)"
-          }.joined(separator: " / ") ?? "unknown")
+          + (shown.present.map { programNames($0).joined(separator: " / ") } ?? "unknown")
         if shownSummary != text { shownSummary = text }
       case .captionContent(let caption):
         let text =

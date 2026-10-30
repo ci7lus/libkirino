@@ -7,7 +7,7 @@ import XCTest
 
 final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
   private func catalog(
-    source: UInt64, tags: [UInt8?], pids: [UInt16]? = nil,
+    source: UInt64, tags: [UInt16?], pids: [UInt16]? = nil,
     service: UInt16 = 1
   ) -> PlaybackCatalog {
     let sourceID = PlaybackSourceID(value: source)
@@ -45,7 +45,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
   }
 
   func testReconnectRequiresUniqueTagAndSameService() throws {
-    for tags: [UInt8?] in [[nil], [0x10]] {
+    for tags: [UInt16?] in [[nil], [0x10]] {
       let old = catalog(source: 10, tags: tags)
       let intent = try TrackSelectionIntent(
         requested: .specified(old.tracks[0].id), dualMono: .default, revision: 1,

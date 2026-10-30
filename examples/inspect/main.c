@@ -67,13 +67,49 @@ static void text(FILE *f, KirinoSITextView t) {
   fputc('"', f);
 }
 
+static void hex_bytes(FILE *f, KirinoBytesView bytes) {
+  fputc('"', f);
+  for (size_t i = 0; i < bytes.size; ++i)
+    fprintf(f, "%02x", bytes.data[i]);
+  fputc('"', f);
+}
+
+static void subject(FILE *f, KirinoSISubjectView key, KirinoSISourceView source) {
+  if (key.kind == KIRINO_TRANSPORT_TS) {
+    fprintf(f,
+            "\"transport\":\"ts\",\"original_network_id\":%u,"
+            "\"transport_stream_id\":%u,\"service_id\":%u,\"eit_pid\":%u,",
+            key.value.ts.original_network_id, key.value.ts.transport_stream_id,
+            key.value.ts.service_id, source.value.ts.pid);
+  } else if (key.kind == KIRINO_TRANSPORT_MMT) {
+    fprintf(f,
+            "\"transport\":\"mmt\",\"original_network_id\":%u,"
+            "\"tlv_stream_id\":%u,\"service_id\":%u,"
+            "\"context_id\":%u,\"packet_id\":%u,",
+            key.value.mmt.original_network_id, key.value.mmt.tlv_stream_id,
+            key.value.mmt.service_id, source.value.mmt.context_id, source.value.mmt.packet_id);
+  } else {
+    fputs("\"transport\":\"unknown\",", f);
+  }
+}
+
 static void details(FILE *f, const char *reason, const KirinoSISnapshotView *v) {
   fprintf(f, "{\"reason\":\"%s\",\"services\":[", reason);
   for (size_t i = 0; i < v->service_count; ++i) {
     if (i)
       fputc(',', f);
-    fprintf(f, "{\"service_id\":%u,", v->services[i].service_id);
-    text(f, v->services[i].name);
+    const KirinoSIServiceView *service = &v->services[i];
+    fprintf(f, "{\"identity\":{\"source\":%" PRIu64 ",\"value\":%" PRIu64 "},",
+            service->id.source.value, service->id.value);
+    if (service->transport.kind == KIRINO_TRANSPORT_TS) {
+      fprintf(f, "\"transport\":\"ts\",\"service_id\":%u,", service->transport.value.ts.service_id);
+    } else if (service->transport.kind == KIRINO_TRANSPORT_MMT) {
+      fprintf(f, "\"transport\":\"mmt\",\"context_id\":%u,\"package_id_hex\":",
+              service->transport.value.mmt.context_id);
+      hex_bytes(f, service->transport.value.mmt.package_id);
+      fputc(',', f);
+    }
+    text(f, service->name);
     fputc('}', f);
   }
   fputs("],\"programs\":[", f);
@@ -81,20 +117,26 @@ static void details(FILE *f, const char *reason, const KirinoSISnapshotView *v) 
     const KirinoSIProgramView *p = &v->programs[i];
     if (i)
       fputc(',', f);
-    fprintf(f,
-            "{\"service_id\":%u,\"eit_pid\":%u,\"following\":%s,\"has_publication\":%s,\"state\":%"
-            "u,\"event_count\":%zu}",
-            p->service_id, p->eit_pid, p->following ? "true" : "false",
-            p->has_publication ? "true" : "false", (unsigned)p->acquisition.state, p->event_count);
+    fputc('{', f);
+    subject(f, p->subject, p->source);
+    fprintf(f, "\"following\":%s,\"has_publication\":%s,\"state\":%u,\"event_count\":%zu}",
+            p->following ? "true" : "false", p->has_publication ? "true" : "false",
+            (unsigned)p->acquisition.state, p->event_count);
   }
   fputs("],\"events\":[", f);
   for (size_t i = 0; i < v->event_count; ++i) {
     const KirinoSIEventView *e = &v->events[i];
     if (i)
       fputc(',', f);
-    fprintf(f, "{\"service_id\":%u,\"event_id\":%u,\"following\":%s,\"eit_pid\":%u,", e->service_id,
-            e->event_id, e->following ? "true" : "false", e->eit_pid);
-    text(f, e->short_event_count ? e->short_events[0].name : (KirinoSITextView){0});
+    fputc('{', f);
+    subject(f, e->subject, e->source);
+    fprintf(f, "\"event_id\":%u,\"following\":%s,", e->event_id, e->following ? "true" : "false");
+    KirinoSITextView title = {0};
+    if (e->subject.kind == KIRINO_TRANSPORT_TS && e->details.ts.short_event_count)
+      title = e->details.ts.short_events[0].name;
+    else if (e->subject.kind == KIRINO_TRANSPORT_MMT)
+      title = e->details.mmt.title;
+    text(f, title);
     fputs(",\"start_unix\":", f);
     if (e->start_time.valid)
       fprintf(f, "%" PRId64, e->start_time.value);

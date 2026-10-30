@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MPL-2.0
+import KirinoAppleBridge
+
+public struct TSSignallingSubject: Sendable, Equatable {
+  public let originalNetworkID, transportStreamID, serviceID: UInt16
+}
+public struct MMTSignallingSubject: Sendable, Equatable {
+  public let contextID: UInt32
+  public let originalNetworkID, tlvStreamID, serviceID: UInt16
+}
+public enum BroadcastSubject: Sendable, Equatable {
+  case unknown
+  case ts(TSSignallingSubject)
+  case mmt(MMTSignallingSubject)
+  init(_ value: KirinoSISubjectView) {
+    switch value.kind {
+    case KIRINO_TRANSPORT_TS:
+      let key = value.value.ts
+      self = .ts(
+        .init(
+          originalNetworkID: key.original_network_id,
+          transportStreamID: key.transport_stream_id, serviceID: key.service_id))
+    case KIRINO_TRANSPORT_MMT:
+      let key = value.value.mmt
+      self = .mmt(
+        .init(
+          contextID: key.context_id,
+          originalNetworkID: key.original_network_id, tlvStreamID: key.tlv_stream_id,
+          serviceID: key.service_id))
+    default: self = .unknown
+    }
+  }
+}
+public enum BroadcastSignallingSource: Sendable, Equatable {
+  case unknown
+  case ts(pid: UInt16)
+  case mmt(contextID: UInt32, packetID: UInt16)
+  init(_ value: KirinoSISourceView) {
+    switch value.kind {
+    case KIRINO_TRANSPORT_TS: self = .ts(pid: value.value.ts.pid)
+    case KIRINO_TRANSPORT_MMT:
+      self = .mmt(
+        contextID: value.value.mmt.context_id,
+        packetID: value.value.mmt.packet_id)
+    default: self = .unknown
+    }
+  }
+}
+public enum BroadcastServiceAssociation: Sendable, Equatable {
+  case unresolved
+  case bound(PlaybackServiceID)
+  case ambiguous
+  public var serviceID: PlaybackServiceID? {
+    if case .bound(let service) = self { return service }
+    return nil
+  }
+  init(_ value: KirinoSIAssociationView) {
+    switch value.state {
+    case KIRINO_SI_ASSOCIATION_BOUND: self = .bound(PlaybackServiceID(value.service))
+    case KIRINO_SI_ASSOCIATION_AMBIGUOUS: self = .ambiguous
+    default: self = .unresolved
+    }
+  }
+}
+public struct TSServiceInformation: Sendable, Equatable {
+  public let transportStreamID, serviceID: UInt16
+}
+public struct MMTServiceInformation: Sendable, Equatable {
+  public let contextID: UInt32
+  public let packageID: [UInt8]
+  private let storage: InformationStorage?
+  init(contextID: UInt32, packageID: [UInt8], storage: InformationStorage? = nil) {
+    self.contextID = contextID
+    self.packageID = packageID
+    self.storage = storage
+  }
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.contextID == rhs.contextID && lhs.packageID == rhs.packageID
+  }
+}
+public enum ServiceTransport: Sendable, Equatable {
+  case unknown
+  case ts(TSServiceInformation)
+  case mmt(MMTServiceInformation)
+  init(_ value: KirinoServiceTransportView, storage: InformationStorage? = nil) {
+    switch value.kind {
+    case KIRINO_TRANSPORT_TS:
+      self = .ts(
+        .init(
+          transportStreamID: value.value.ts.transport_stream_id,
+          serviceID: value.value.ts.service_id))
+    case KIRINO_TRANSPORT_MMT:
+      let key = value.value.mmt
+      self = .mmt(
+        .init(
+          contextID: key.context_id,
+          packageID: Array(
+            UnsafeBufferPointer(
+              start: key.package_id.data,
+              count: key.package_id.size)), storage: storage))
+    default: self = .unknown
+    }
+  }
+}

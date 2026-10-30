@@ -278,7 +278,7 @@ static void accepted_roster_and_metadata() {
   const auto &video = service.components[0];
   const auto &audio = service.components[1];
   CHECK(video.id.value != old_id.value);
-  CHECK_EQ(video.stream_type, 0x1b);
+  CHECK_EQ(video.transport.value.ts.stream_type, 0x1b);
   CHECK_EQ(audio.declared_audio_layout, KIRINO_AUDIO_DUAL_MONO);
   CHECK(audio.has_main_component);
   CHECK(audio.main_component);

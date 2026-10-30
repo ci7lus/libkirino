@@ -181,14 +181,17 @@ static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoCloc
     v.program_observed_offset = publication.offset;
     v.acquisition = {KIRINO_ACQUISITION_AVAILABLE, 0};
     for (const auto &p : si->roster->programs)
-      if (p.actual && p.eit_pid == publication.eit_pid &&
-          p.original_network_id == publication.onid && p.transport_stream_id == publication.tsid &&
-          p.service_id == publication.sid && p.acquisition.state != KIRINO_ACQUISITION_AVAILABLE)
+      if (p.subject.actual && p.source.value.ts.pid == publication.eit_pid &&
+          p.subject.value.ts.original_network_id == publication.onid &&
+          p.subject.value.ts.transport_stream_id == publication.tsid &&
+          p.subject.value.ts.service_id == publication.sid &&
+          p.acquisition.state != KIRINO_ACQUISITION_AVAILABLE)
         v.acquisition = p.acquisition;
     for (const auto &p : si->roster->programs)
-      if (p.actual && p.eit_pid == publication.eit_pid &&
-          p.original_network_id == publication.onid && p.transport_stream_id == publication.tsid &&
-          p.service_id == publication.sid && p.has_publication &&
+      if (p.subject.actual && p.source.value.ts.pid == publication.eit_pid &&
+          p.subject.value.ts.original_network_id == publication.onid &&
+          p.subject.value.ts.transport_stream_id == publication.tsid &&
+          p.subject.value.ts.service_id == publication.sid && p.has_publication &&
           p.observed_offset > publication.offset &&
           !std::any_of(si->pf_history->publications.begin(), si->pf_history->publications.end(),
                        [&](const auto &retained) {
@@ -219,7 +222,7 @@ static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoCloc
     int matches = 0;
     for (const auto &event : publication.content->events) {
       int64_t start = 0, end = 0;
-      if (!event.actual || !event_range(event, start, end))
+      if (!event.subject.actual || !event_range(event, start, end))
         continue;
       overlap |= start < v.utc_upper.value && end > v.utc_lower.value;
       if (start <= v.utc_lower.value && v.utc_upper.value <= end) {
@@ -240,7 +243,7 @@ static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoCloc
     int64_t following_start = INT64_MAX;
     for (const auto &event : publication.content->events) {
       int64_t start = 0, end = 0;
-      if (event.actual && event_range(event, start, end) && start >= current_end &&
+      if (event.subject.actual && event_range(event, start, end) && start >= current_end &&
           start < following_start) {
         v.following = &event;
         following_start = start;

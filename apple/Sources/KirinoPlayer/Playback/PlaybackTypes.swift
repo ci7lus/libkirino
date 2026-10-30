@@ -44,7 +44,7 @@ public struct PlaybackTrack: Sendable, Equatable {
   public let observedOffset: UInt64
   public let kind: Kind
   public let codec: Codec
-  public let componentTag: UInt8?
+  public let componentTag: UInt16?
   public let captionPlane: CaptionPlane?
   public let captionFormat: CaptionFormat
   public let captionProfile: CaptionProfile
@@ -60,7 +60,7 @@ public struct PlaybackTrack: Sendable, Equatable {
   public let transport: TrackTransport
   init(
     id: PlaybackTrackID, kind: Kind, codec: Codec, observedOffset: UInt64 = 0,
-    componentTag: UInt8? = nil, captionPlane: CaptionPlane? = nil,
+    componentTag: UInt16? = nil, captionPlane: CaptionPlane? = nil,
     captionProfile: CaptionProfile = .unknown, captionFormat: CaptionFormat? = nil,
     dataComponentID: UInt16? = nil, captionTiming: UInt8? = nil,
     languages: [TrackLanguage] = [], audio: TrackAudioMetadata? = nil,

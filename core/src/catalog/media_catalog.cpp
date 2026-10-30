@@ -68,19 +68,19 @@ AVStream *find_stream(AVFormatContext *format, uint16_t sid, uint16_t pid) {
 bool compatible(const kirino::analysis::Content &content, AVFormatContext *format,
                 uint16_t selected) {
   for (const auto &service : content.services) {
-    if (service.service_id != selected)
+    if (service.transport.value.ts.service_id != selected)
       continue;
     for (unsigned n = 0; n < format->nb_programs; ++n) {
       const auto *program = format->programs[n];
-      if (program->program_num != selected || program->pmt_pid != service.pmt_pid ||
-          program->pmt_version != service.pmt_version ||
+      if (program->program_num != selected || program->pmt_pid != service.details.ts.pmt_pid ||
+          program->pmt_version != service.details.ts.pmt_version ||
           program->nb_stream_indexes != service.component_count)
         continue;
       bool matches = true;
       for (size_t i = 0; i < service.component_count; ++i) {
         const auto &c = service.components[i];
-        auto *stream = find_stream(format, selected, c.pid);
-        auto expected = native_codec(codec(c.stream_type));
+        auto *stream = find_stream(format, selected, c.transport.value.ts.pid);
+        auto expected = native_codec(codec(c.transport.value.ts.stream_type));
         if (!stream || (expected != AV_CODEC_ID_NONE && stream->codecpar->codec_id != expected)) {
           matches = false;
           break;
@@ -193,10 +193,10 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
     if (catalog_position < 0 && chosen && chosen->content != p.content) {
       for (size_t i = 0; i < chosen->content->services.size(); ++i) {
         const auto &a = chosen->content->services[i];
-        if (a.service_id != selected_service)
+        if (a.transport.value.ts.service_id != selected_service)
           continue;
         for (const auto &b : p.content->services)
-          if (b.service_id == selected_service)
+          if (b.transport.value.ts.service_id == selected_service)
             for (size_t n = 0; n < a.component_count; ++n)
               if (a.components[n].id.value != b.components[n].id.value)
                 ambiguous = true;
@@ -270,11 +270,12 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
       continue;
     KirinoMediaServiceView svc{};
     svc.id = service.id;
-    svc.selected = service.service_id == selected_service;
+    svc.selected = service.transport.value.ts.service_id == selected_service;
     svc.transport.kind = KIRINO_TRANSPORT_TS;
-    svc.transport.value.ts = {service.transport_stream_id, service.service_id};
+    svc.transport.value.ts = {service.transport.value.ts.transport_stream_id,
+                              service.transport.value.ts.service_id};
     out->services.push_back(svc);
-    if (service.service_id == selected_service)
+    if (service.transport.value.ts.service_id == selected_service)
       out->view.selected_service = service.id;
     for (size_t n = 0; n < service.component_count; ++n) {
       const auto &component = service.components[n];
@@ -284,42 +285,42 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
       t.id = component.id;
       t.service = service.id;
       t.observed_offset = component.observed_offset;
-      t.codec = codec(component.stream_type);
-      t.kind = kind(component.stream_type);
+      t.codec = codec(component.transport.value.ts.stream_type);
+      t.kind = kind(component.transport.value.ts.stream_type);
       t.has_component_tag = component.has_component_tag;
       t.component_tag = component.component_tag;
-      t.has_data_component_id = component.has_data_component_id;
-      t.data_component_id = component.data_component_id;
-      t.has_caption_timing = component.has_caption_timing;
-      t.caption_timing = component.caption_timing;
-      if (component.stream_type == 6 && component.has_data_component_id &&
-          component.data_component_id == 0x0008 && component.has_component_tag) {
+      t.has_data_component_id = component.details.ts.has_data_component_id;
+      t.data_component_id = component.details.ts.data_component_id;
+      t.has_caption_timing = component.details.ts.has_caption_timing;
+      t.caption_timing = component.details.ts.caption_timing;
+      if (component.transport.value.ts.stream_type == 6 &&
+          component.details.ts.has_data_component_id &&
+          component.details.ts.data_component_id == 0x0008 && component.has_component_tag) {
         t.caption_profile = KIRINO_CAPTION_PROFILE_A;
         if (component.component_tag >= 0x30 && component.component_tag <= 0x37 &&
-            (!component.has_caption_timing || component.caption_timing == 1))
+            (!component.details.ts.has_caption_timing || component.details.ts.caption_timing == 1))
           t.caption_plane = KIRINO_CAPTION_PLANE_CAPTION;
         if (component.component_tag >= 0x38 && component.component_tag <= 0x3f &&
-            (!component.has_caption_timing || component.caption_timing == 0 ||
-             component.caption_timing == 2))
+            (!component.details.ts.has_caption_timing || component.details.ts.caption_timing == 0 ||
+             component.details.ts.caption_timing == 2))
           t.caption_plane = KIRINO_CAPTION_PLANE_SUPERIMPOSE;
       }
-      if (component.stream_type == 6 && component.has_data_component_id &&
-          component.data_component_id == 0x0012 && component.has_component_tag &&
+      if (component.transport.value.ts.stream_type == 6 &&
+          component.details.ts.has_data_component_id &&
+          component.details.ts.data_component_id == 0x0012 && component.has_component_tag &&
           component.component_tag == 0x87 &&
-          (!component.has_caption_timing || component.caption_timing == 1)) {
+          (!component.details.ts.has_caption_timing || component.details.ts.caption_timing == 1)) {
         t.caption_profile = KIRINO_CAPTION_PROFILE_C;
         t.caption_plane = KIRINO_CAPTION_PLANE_CAPTION;
       }
       if (t.caption_plane == KIRINO_CAPTION_PLANE_UNKNOWN)
         t.caption_profile = KIRINO_CAPTION_PROFILE_UNKNOWN;
       t.transport.kind = KIRINO_TRANSPORT_TS;
-      t.transport.value.ts = {service.original_network_id,
-                              service.transport_stream_id,
-                              service.service_id,
-                              service.pmt_pid,
-                              component.pid,
-                              service.has_original_network_id,
-                              component.stream_type};
+      t.transport.value.ts = {
+          service.details.ts.original_network_id,  service.transport.value.ts.transport_stream_id,
+          service.transport.value.ts.service_id,   service.details.ts.pmt_pid,
+          component.transport.value.ts.pid,        service.details.ts.has_original_network_id,
+          component.transport.value.ts.stream_type};
       auto &languages = out->languages.emplace_back();
       if (component.language_count)
         languages.assign(component.languages, component.languages + component.language_count);
@@ -328,8 +329,9 @@ KirinoMediaCatalog *KirinoDemux::media_catalog() {
       t.audio.declared_layout = component.declared_audio_layout;
       t.audio.has_main_component = component.has_main_component;
       t.audio.main_component = component.main_component;
-      auto *stream = find_stream(format, service.service_id, component.pid);
-      if (stream && component.stream_type == 6 &&
+      auto *stream = find_stream(format, service.transport.value.ts.service_id,
+                                 component.transport.value.ts.pid);
+      if (stream && component.transport.value.ts.stream_type == 6 &&
           stream->codecpar->codec_id == AV_CODEC_ID_ARIB_CAPTION) {
         t.codec = KIRINO_CODEC_ARIB_CAPTION;
         t.kind = KIRINO_MEDIA_CAPTION;

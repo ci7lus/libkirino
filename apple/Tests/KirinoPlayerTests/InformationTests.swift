@@ -7,6 +7,141 @@ import XCTest
 @testable import KirinoPlayer
 
 final class InformationTests: XCTestCase, @unchecked Sendable {
+  private func tsDetails(
+    _ value: BroadcastProgram?, file: StaticString = #filePath,
+    line: UInt = #line
+  ) throws -> BroadcastTSProgramDetails {
+    let program = try XCTUnwrap(value, file: file, line: line)
+    guard case .ts(let details) = program.details else {
+      XCTFail("Expected TS event details", file: file, line: line)
+      throw PlaybackFailure.invalidValue
+    }
+    return details
+  }
+  private func mmtEventValue(
+    title: KirinoSITextView, description: KirinoSITextView,
+    storage: InformationStorage
+  ) -> BroadcastProgram {
+    var native = KirinoSIEventView()
+    native.subject.kind = KIRINO_TRANSPORT_MMT
+    native.subject.actual = true
+    native.subject.value.mmt.context_id = 42
+    native.subject.value.mmt.original_network_id = 1234
+    native.subject.value.mmt.tlv_stream_id = 65000
+    native.subject.value.mmt.service_id = 7
+    native.source.kind = KIRINO_TRANSPORT_MMT
+    native.source.table_id = 0x8b
+    native.source.value.mmt.context_id = 42
+    native.source.value.mmt.packet_id = 0x8001
+    native.event_id = 9
+    native.version = 2
+    native.observed_offset = 777
+    native.details.mmt.title = title
+    native.details.mmt.description = description
+    native.details.mmt.extended_description = description
+    native.details.mmt.raw_descriptors.state = KIRINO_ACQUISITION_UNSUPPORTED
+    native.details.mmt.fragment_structure.state = KIRINO_ACQUISITION_UNSUPPORTED
+    let language: [UInt8] = [106, 112, 110]
+    return language.withUnsafeBufferPointer { language in
+      native.details.mmt.language = .init(data: language.baseAddress, size: language.count)
+      let items = [KirinoSIMMTExtendedItemView(description: title, value: description)]
+      return items.withUnsafeBufferPointer { items in
+        native.details.mmt.extended_items = items.baseAddress
+        native.details.mmt.extended_item_count = items.count
+        return BroadcastProgram(native, storage)
+      }
+    }
+  }
+  func testObservedEmptyARIBTextValueDiffersFromUnobserved() throws {
+    let a = try analysis()
+    defer { kirino_analysis_destroy(a) }
+    let p = try publication(a)
+    let si = try XCTUnwrap(p.si?.handle)
+    let storage = try XCTUnwrap(InformationStorage(si: si, bytes: 4096))
+    var native = KirinoSITextView()
+    native.encoding = KIRINO_SI_TEXT_ARIB
+    native.complete = true
+    let empty = BroadcastText(native, storage)
+    native.complete = false
+    let unobserved = BroadcastText(native, storage)
+    XCTAssertEqual(empty.utf8, "")
+    XCTAssertNil(unobserved.utf8)
+    XCTAssertNotEqual(empty, unobserved)
+  }
+  func testMMTEventValueCopiesUTF8AndExtractedDetailsRetainCopyQuota() throws {
+    let a = try analysis()
+    defer { kirino_analysis_destroy(a) }
+    let p = try publication(a)
+    let si = try XCTUnwrap(p.si?.handle)
+    let before = kirino_si_available_copied_bytes(si)
+    var storage: InformationStorage? = try XCTUnwrap(InformationStorage(si: si, bytes: 65536))
+    var raw: [UInt8] = [65, 0, 0xf0, 0x9f, 0x98, 0x80]
+    var program: BroadcastProgram? = raw.withUnsafeBufferPointer { raw in
+      let pointer = UnsafeRawPointer(raw.baseAddress!).assumingMemoryBound(to: CChar.self)
+      let title = KirinoSITextView(
+        raw: raw.baseAddress, raw_size: raw.count,
+        utf8: pointer, utf8_size: raw.count, complete: true, invalid_count: 0,
+        encoding: KIRINO_SI_TEXT_UTF8)
+      let empty = KirinoSITextView(
+        raw: raw.baseAddress, raw_size: 0,
+        utf8: pointer, utf8_size: 0, complete: true, invalid_count: 0,
+        encoding: KIRINO_SI_TEXT_UTF8)
+      return mmtEventValue(title: title, description: empty, storage: storage!)
+    }
+    raw[0] = 255
+    XCTAssertEqual(
+      program?.subject,
+      .mmt(
+        .init(
+          contextID: 42, originalNetworkID: 1234,
+          tlvStreamID: 65000, serviceID: 7)))
+    XCTAssertEqual(program?.source, .mmt(contextID: 42, packetID: 0x8001))
+    XCTAssertEqual(program?.association, .unresolved)
+    var held: BroadcastMMTProgramDetails? = {
+      if case .mmt(let details)? = program?.details { return details }
+      return nil
+    }()
+    XCTAssertNotNil(held)
+    storage = nil
+    program = nil
+    XCTAssertEqual(held?.title.utf8, "A\0😀")
+    XCTAssertEqual(held?.title.raw, Data([65, 0, 0xf0, 0x9f, 0x98, 0x80]))
+    XCTAssertEqual(held?.title.encoding, .utf8)
+    XCTAssertEqual(held?.language, [106, 112, 110])
+    XCTAssertEqual(held?.description.utf8, "")
+    XCTAssertEqual(held?.extendedItems.first?.description.utf8, "A\0😀")
+    XCTAssertEqual(held?.rawDescriptors.state, .unsupported)
+    XCTAssertEqual(held?.fragmentStructure.state, .unsupported)
+    XCTAssertLessThan(kirino_si_available_copied_bytes(si), before)
+    held = nil
+    XCTAssertEqual(kirino_si_available_copied_bytes(si), before)
+  }
+  func testMMTEventValuePreservesInvalidRawWithoutInventingValidUTF8() throws {
+    let a = try analysis()
+    defer { kirino_analysis_destroy(a) }
+    let p = try publication(a)
+    let si = try XCTUnwrap(p.si?.handle)
+    let storage = try XCTUnwrap(InformationStorage(si: si, bytes: 65536))
+    var raw: [UInt8] = [0xf0, 0x28, 0x8c, 0x28]
+    let program = raw.withUnsafeBufferPointer { raw in
+      let title = KirinoSITextView(
+        raw: raw.baseAddress, raw_size: raw.count,
+        utf8: nil, utf8_size: 0, complete: false, invalid_count: 2,
+        encoding: KIRINO_SI_TEXT_UTF8)
+      var missing = KirinoSITextView()
+      missing.encoding = KIRINO_SI_TEXT_UTF8
+      return mmtEventValue(title: title, description: missing, storage: storage)
+    }
+    raw = [0]
+    guard case .mmt(let details) = program.details else { return XCTFail("MMT details missing") }
+    XCTAssertEqual(details.title.raw, Data([0xf0, 0x28, 0x8c, 0x28]))
+    XCTAssertNil(details.title.utf8)
+    XCTAssertFalse(details.title.complete)
+    XCTAssertEqual(details.title.invalidCount, 2)
+    XCTAssertEqual(details.title.encoding, .utf8)
+    XCTAssertNil(details.description.utf8)
+    XCTAssertEqual(details.extendedItems.first?.description.raw, details.title.raw)
+  }
   func testMMTTransportCopiesFullIdentifiersAndKeepsB62SeparateFromB24Profile() {
     var package: [UInt8] = [0, 1, 2, 0, 4]
     var asset: [UInt8] = [0, 8, 0, 9]
@@ -16,6 +151,8 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
         native.id = KirinoTrackID(source: KirinoSourceID(value: 7), value: 0x1_0000_0001)
         native.codec = KIRINO_CODEC_B62
         native.kind = KIRINO_MEDIA_CAPTION
+        native.has_component_tag = true
+        native.component_tag = 0x1230
         native.caption_format = KIRINO_CAPTION_FORMAT_B62
         native.caption_profile = KIRINO_CAPTION_PROFILE_UNKNOWN
         native.transport.kind = KIRINO_TRANSPORT_MMT
@@ -40,6 +177,7 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(copied.captionFormat, .b62)
     XCTAssertEqual(copied.captionProfile, .unknown)
     XCTAssertEqual(copied.codec, .b62)
+    XCTAssertEqual(copied.componentTag, 0x1230)
     XCTAssertEqual(copied.id.sourceID.value, 7)
     XCTAssertEqual(copied.id.value, 0x1_0000_0001)
   }
@@ -127,14 +265,14 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     let v = await executor.services(p)
     inputAssertEqual(v.programs.count, 1)
     let event = try XCTUnwrap(v.programs.first)
-    inputAssertEqual(event.shortEvents.map(\.language), ["eng", "jpn"])
-    inputAssertEqual(event.shortEvents.map { $0.name.utf8 }, ["Ｅ", "Ｊ"])
-    inputAssertEqual(event.extendedFragments.map(\.number), [1, 0])
-    inputAssertEqual(event.extendedGroups.first?.items.count, 2)
-    XCTAssertFalse(event.extendedGroups.first?.complete ?? true)
+    inputAssertEqual(try tsDetails(event).shortEvents.map(\.language), ["eng", "jpn"])
+    inputAssertEqual(try tsDetails(event).shortEvents.map { $0.name.utf8 }, ["Ｅ", "Ｊ"])
+    inputAssertEqual(try tsDetails(event).extendedFragments.map(\.number), [1, 0])
+    inputAssertEqual(try tsDetails(event).extendedGroups.first?.items.count, 2)
+    XCTAssertFalse(try tsDetails(event).extendedGroups.first?.complete ?? true)
     inputAssertEqual(event.genres.count, 2)
-    inputAssertEqual(event.descriptors.last?.raw, Data([1, 2, 3]))
-    XCTAssertFalse(event.descriptorsComplete)
+    inputAssertEqual(try tsDetails(event).descriptors.last?.raw, Data([1, 2, 3]))
+    XCTAssertFalse(try tsDetails(event).descriptorsComplete)
     inputAssertEqual(v.services.first?.name.utf8, "ＡＢ")
     let again = await executor.services(p)
     XCTAssertTrue(v === again)
@@ -168,7 +306,7 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(result.programAcquisition, .partial)
     inputAssertEqual(
       result.programAcquisitionReasons, UInt32(KIRINO_ACQUISITION_REASON_INCOMPLETE))
-    inputAssertEqual(result.present?.shortEvents.map(\.language), ["eng", "jpn"])
+    inputAssertEqual(try tsDetails(result.present).shortEvents.map(\.language), ["eng", "jpn"])
   }
   func testDuplicateAndStateOnlyReceiptReuseContentAndCompleteEmptyMeansAbsent() async throws {
     let a = try analysis()
@@ -252,11 +390,11 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     let executor = InformationExecutor()
     let limited = await executor.services(p)
     inputAssertEqual(limited.state, .limited)
-    inputAssertEqual(first.programs.first?.shortEvents.first?.language, "eng")
+    inputAssertEqual(try tsDetails(first.programs.first).shortEvents.first?.language, "eng")
     for item in held { kirino_information_bytes_release(item) }
     held.removeAll()
     let recovered = await executor.services(p)
-    inputAssertEqual(recovered.programs.first?.shortEvents.first?.language, "eng")
+    inputAssertEqual(try tsDetails(recovered.programs.first).shortEvents.first?.language, "eng")
   }
   @OutputActor func testNativeSnapshotRetriesAfterRetainedQuotaReturns() async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -397,7 +535,8 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     let value = await result.serviceInformation()
     let again = await result.serviceInformation()
     XCTAssertTrue(value === again)
-    inputAssertEqual(value.programs.first?.shortEvents.map(\.language), ["eng", "jpn"])
+    inputAssertEqual(
+      try tsDetails(value.programs.first).shortEvents.map(\.language), ["eng", "jpn"])
   }
 
   func testIndependentClockRequestExposesOwnedIntervalsAnchorsAndPoints() async throws {

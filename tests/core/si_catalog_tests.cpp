@@ -33,9 +33,9 @@ static void check_compatibility_roster(const Snapshot &snapshot, const Bytes &pm
   CHECK_EQ(v.service_count, 1u);
   CHECK_EQ(v.pmt_state, KIRINO_SI_COMPLETE);
   CHECK_EQ(v.services[0].component_count, 3u);
-  CHECK_EQ(v.services[0].components[0].pid, 0x101);
-  CHECK_EQ(v.services[0].components[1].pid, 0x102);
-  CHECK_EQ(v.services[0].components[2].pid, 0x103);
+  CHECK_EQ(v.services[0].components[0].transport.value.ts.pid, 0x101);
+  CHECK_EQ(v.services[0].components[1].transport.value.ts.pid, 0x102);
+  CHECK_EQ(v.services[0].components[2].transport.value.ts.pid, 0x103);
   bool preserved = false;
   for (size_t n = 0; n < v.section_count; ++n) {
     const auto &raw = v.sections[n];
@@ -101,9 +101,9 @@ void malformed_optional_pmt_descriptors_preserve_tracks() {
     auto s = compatibility_snapshot(wire);
     check_compatibility_roster(s, wire);
     const auto &data = view(s).services[0].components[2];
-    CHECK_EQ(data.has_data_component_id, descriptors.size() >= 4);
-    if (data.has_data_component_id)
-      CHECK_EQ(data.data_component_id, 0x0b);
+    CHECK_EQ(data.details.ts.has_data_component_id, descriptors.size() >= 4);
+    if (data.details.ts.has_data_component_id)
+      CHECK_EQ(data.details.ts.data_component_id, 0x0b);
   }
 }
 
@@ -169,17 +169,17 @@ void repeated_pmt_descriptors_preserve_first_valid_metadata() {
     auto s = compatibility_snapshot(wire);
     check_compatibility_roster(s, wire);
     const auto &component = view(s).services[0].components[2];
-    CHECK(component.has_data_component_id);
-    CHECK_EQ(component.data_component_id, 8);
-    CHECK_EQ(component.caption_timing, 1);
+    CHECK(component.details.ts.has_data_component_id);
+    CHECK_EQ(component.details.ts.data_component_id, 8);
+    CHECK_EQ(component.details.ts.caption_timing, 1);
   }
   {
     const auto wire = compatibility_pmt({}, {0xfd, 1, 0, 0xfd, 3, 0, 8, 1});
     auto s = compatibility_snapshot(wire);
     check_compatibility_roster(s, wire);
     const auto &component = view(s).services[0].components[2];
-    CHECK_EQ(component.data_component_id, 8);
-    CHECK_EQ(component.caption_timing, 1);
+    CHECK_EQ(component.details.ts.data_component_id, 8);
+    CHECK_EQ(component.details.ts.caption_timing, 1);
   }
 }
 
@@ -222,10 +222,10 @@ void repeated_elementary_pids_preserve_first_definition() {
     auto s = compatibility_snapshot(section(2, 100, 0, 0, 0, payload));
     CHECK_EQ(view(s).pmt_state, KIRINO_SI_COMPLETE);
     CHECK_EQ(view(s).services[0].component_count, 2u);
-    CHECK_EQ(view(s).services[0].components[0].pid, 0x101);
-    CHECK_EQ(view(s).services[0].components[0].stream_type, 0x1b);
+    CHECK_EQ(view(s).services[0].components[0].transport.value.ts.pid, 0x101);
+    CHECK_EQ(view(s).services[0].components[0].transport.value.ts.stream_type, 0x1b);
     CHECK_EQ(view(s).services[0].components[0].component_tag, 0x30);
-    CHECK_EQ(view(s).services[0].components[1].pid, 0x102);
+    CHECK_EQ(view(s).services[0].components[1].transport.value.ts.pid, 0x102);
   }
 }
 
@@ -245,8 +245,8 @@ void multisection_pmt_repeated_metadata_preserves_tracks() {
   CHECK_EQ(view(s).pmt_state, KIRINO_SI_COMPLETE);
   const auto &service = view(s).services[0];
   CHECK_EQ(service.component_count, 2u);
-  CHECK_EQ(service.components[0].stream_type, 0x1b);
-  CHECK_EQ(service.components[1].pid, 0x102);
+  CHECK_EQ(service.components[0].transport.value.ts.stream_type, 0x1b);
+  CHECK_EQ(service.components[1].transport.value.ts.pid, 0x102);
   CHECK(service.components[0].id.value != service.components[1].id.value);
 }
 
@@ -280,8 +280,8 @@ void catalog_tests() {
     CHECK_EQ(view(result).invalid_sections, 0);
     CHECK_EQ(view(result).section_count, 2);
     CHECK_EQ(view(result).service_details_count, 2);
-    CHECK(view(result).service_details[0].actual);
-    CHECK(!view(result).service_details[1].actual);
+    CHECK(view(result).service_details[0].subject.actual);
+    CHECK(!view(result).service_details[1].subject.actual);
   }
   Input i;
   i.add(0, pat());
@@ -295,13 +295,22 @@ void catalog_tests() {
   auto original = snapshot(a.get());
   const auto &v = view(original);
   CHECK_EQ(v.service_count, 1);
-  CHECK_EQ(v.services[0].original_network_id, 7);
-  CHECK_EQ(v.services[0].transport_stream_id, 42);
-  CHECK_EQ(v.services[0].service_id, 100);
+  CHECK_EQ(v.services[0].details.ts.original_network_id, 7);
+  CHECK_EQ(v.services[0].transport.value.ts.transport_stream_id, 42);
+  CHECK_EQ(v.services[0].transport.value.ts.service_id, 100);
   CHECK_EQ(v.services[0].component_count, 1);
-  CHECK_EQ(v.services[0].components[0].pid, 0x101);
+  CHECK_EQ(v.services[0].components[0].transport.value.ts.pid, 0x101);
   CHECK_EQ(v.services[0].components[0].component_tag, 0x30);
   CHECK_EQ(v.event_count, 2);
+  CHECK_EQ(v.services[0].transport.kind, KIRINO_TRANSPORT_TS);
+  CHECK_EQ(v.services[0].components[0].transport.kind, KIRINO_TRANSPORT_TS);
+  CHECK_EQ(v.services[0].components[0].transport.value.ts.service_id, 100u);
+  CHECK_EQ(v.service_details[0].association.state, KIRINO_SI_ASSOCIATION_BOUND);
+  CHECK_EQ(v.service_details[0].association.service.value, v.services[0].id.value);
+  CHECK_EQ(v.service_details[0].source.value.ts.pid, 0x11);
+  CHECK_EQ(v.events[0].association.state, KIRINO_SI_ASSOCIATION_BOUND);
+  CHECK_EQ(v.events[0].association.service.value, v.services[0].id.value);
+  CHECK_EQ(v.events[0].source.value.ts.pid, 0x12);
   CHECK(!v.events[0].following);
   CHECK(v.events[1].following);
   CHECK(v.events[0].start_time.valid);

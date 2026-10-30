@@ -42,13 +42,14 @@ def generate():
               'import Foundation', '']
     for name in ['BroadcastText', 'BroadcastShortEvent', 'BroadcastExtendedItem',
                  'BroadcastExtendedFragment', 'BroadcastExtendedGroup', 'BroadcastGenre',
-                 'BroadcastDescriptor']:
+                 'BroadcastDescriptor', 'BroadcastTSProgramDetails', 'BroadcastMMTExtendedItem',
+                 'BroadcastMMTProgramDetails']:
         names = [name for name, _ in fields(information, name)]
         output += [f'extension {name}: Equatable {{', equality(name, names), '}', '']
     for original, name, path, excluded in [
         ('PlaybackTrack', 'TrackContent', SOURCE / 'Playback/PlaybackTypes.swift', {'observedOffset'}),
         ('ServiceComponentInformation', 'ServiceComponentContent', information, {'observedOffset'}),
-        ('BroadcastService', 'BroadcastServiceContent', information, {'version', 'observedOffset'}),
+        ('BroadcastService', 'BroadcastServiceContent', information, {'version', 'tableID', 'observedOffset'}),
         ('BroadcastProgram', 'BroadcastProgramContent', information, {'version', 'tableID', 'observedOffset'}),
     ]:
         original_fields = fields(path, original)

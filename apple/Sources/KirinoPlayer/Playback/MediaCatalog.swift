@@ -188,12 +188,18 @@ public struct MMTTrackInformation: Sendable, Equatable {
   public let packageID: [UInt8]
   public let assetID: [UInt8]
   public let packetID: UInt16
-  init(_ value: KirinoMMTTrackView) {
+  private let storage: InformationStorage?
+  init(_ value: KirinoMMTTrackView, storage: InformationStorage? = nil) {
+    self.storage = storage
     contextID = value.context_id
     packageID = Array(
       UnsafeBufferPointer(start: value.package_id.data, count: value.package_id.size))
     assetID = Array(UnsafeBufferPointer(start: value.asset_id.data, count: value.asset_id.size))
     packetID = value.packet_id
+  }
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.contextID == rhs.contextID && lhs.packageID == rhs.packageID
+      && lhs.assetID == rhs.assetID && lhs.packetID == rhs.packetID
   }
 }
 public enum TrackTransport: Sendable, Equatable {
@@ -204,10 +210,10 @@ public enum TrackTransport: Sendable, Equatable {
     if case .ts(let value) = self { return value }
     return nil
   }
-  init(_ value: KirinoTrackTransportView) {
+  init(_ value: KirinoTrackTransportView, storage: InformationStorage? = nil) {
     switch value.kind {
     case KIRINO_TRANSPORT_TS: self = .ts(TSTrackInformation(value.value.ts))
-    case KIRINO_TRANSPORT_MMT: self = .mmt(MMTTrackInformation(value.value.mmt))
+    case KIRINO_TRANSPORT_MMT: self = .mmt(MMTTrackInformation(value.value.mmt, storage: storage))
     default: self = .unknown
     }
   }

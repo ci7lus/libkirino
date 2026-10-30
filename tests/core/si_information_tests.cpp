@@ -71,30 +71,37 @@ void rich_views_and_ownership() {
   const auto &v = view(s);
   CHECK_EQ(v.event_count, 1u);
   const auto &e = v.events[0];
-  CHECK(e.actual);
-  CHECK_EQ(e.short_event_count, 2u);
-  CHECK(std::memcmp(e.short_events[0].language, "eng", 3) == 0);
-  CHECK_EQ(text(e.short_events[0].name), "Ｅ");
-  CHECK_EQ(text(e.short_events[1].name), "Ｊ");
-  CHECK_EQ(text(e.short_events[0].text), "Ｔ");
-  CHECK_EQ(e.extended_fragment_count, 2u);
-  CHECK_EQ(e.extended_fragments[0].number, 1);
-  CHECK_EQ(text(e.extended_fragments[0].text), "ｂ");
-  CHECK_EQ(e.extended_group_count, 1u);
-  CHECK(!e.extended_groups[0].complete);
-  CHECK(e.extended_groups[0].issues & KIRINO_SI_EXTENDED_REORDERED);
-  CHECK_EQ(e.extended_groups[0].item_count, 2u);
-  CHECK_EQ(text(e.extended_groups[0].items[0].joined_value), "Ａ");
+  CHECK(e.subject.actual);
+  CHECK_EQ(e.subject.kind, KIRINO_TRANSPORT_TS);
+  CHECK_EQ(e.source.kind, KIRINO_TRANSPORT_TS);
+  CHECK_EQ(e.source.table_id, 0x4e);
+  CHECK_EQ(e.source.value.ts.pid, 0x12);
+  CHECK_EQ(e.association.state, KIRINO_SI_ASSOCIATION_UNRESOLVED);
+  CHECK_EQ(e.association.service.value, 0u);
+  CHECK_EQ(e.details.ts.short_event_count, 2u);
+  CHECK_EQ(e.details.ts.short_events[0].name.encoding, KIRINO_SI_TEXT_ARIB);
+  CHECK(std::memcmp(e.details.ts.short_events[0].language, "eng", 3) == 0);
+  CHECK_EQ(text(e.details.ts.short_events[0].name), "Ｅ");
+  CHECK_EQ(text(e.details.ts.short_events[1].name), "Ｊ");
+  CHECK_EQ(text(e.details.ts.short_events[0].text), "Ｔ");
+  CHECK_EQ(e.details.ts.extended_fragment_count, 2u);
+  CHECK_EQ(e.details.ts.extended_fragments[0].number, 1);
+  CHECK_EQ(text(e.details.ts.extended_fragments[0].text), "ｂ");
+  CHECK_EQ(e.details.ts.extended_group_count, 1u);
+  CHECK(!e.details.ts.extended_groups[0].complete);
+  CHECK(e.details.ts.extended_groups[0].issues & KIRINO_SI_EXTENDED_REORDERED);
+  CHECK_EQ(e.details.ts.extended_groups[0].item_count, 2u);
+  CHECK_EQ(text(e.details.ts.extended_groups[0].items[0].joined_value), "Ａ");
   CHECK_EQ(e.genre_count, 2u);
   CHECK_EQ(e.genres[0].level1, 1);
   CHECK_EQ(e.genres[0].user2, 4);
-  CHECK_EQ(e.descriptor_count, 6u);
-  CHECK_EQ(e.descriptors[5].support, KIRINO_SI_DESCRIPTOR_UNKNOWN);
-  CHECK_EQ(e.descriptors[5].raw_size, 3u);
-  CHECK_EQ(e.descriptors[5].raw[2], 3);
-  CHECK(e.raw_complete);
-  CHECK(e.text_complete);
-  CHECK(!e.descriptors_complete);
+  CHECK_EQ(e.details.ts.descriptor_count, 6u);
+  CHECK_EQ(e.details.ts.descriptors[5].support, KIRINO_SI_DESCRIPTOR_UNKNOWN);
+  CHECK_EQ(e.details.ts.descriptors[5].raw_size, 3u);
+  CHECK_EQ(e.details.ts.descriptors[5].raw[2], 3);
+  CHECK(e.details.ts.raw_complete);
+  CHECK(e.details.ts.text_complete);
+  CHECK(!e.details.ts.descriptors_complete);
   CHECK_EQ(v.section_count, 0u);
 }
 
@@ -112,17 +119,17 @@ void incomplete_fragments_and_text() {
     auto s = snapshot(a.get());
     const auto &e = view(s).events[0];
     if (variant < 2)
-      CHECK(!e.extended_groups[0].complete);
+      CHECK(!e.details.ts.extended_groups[0].complete);
     if (variant == 3) {
-      CHECK(e.extended_groups[0].complete);
-      CHECK(e.text_complete);
+      CHECK(e.details.ts.extended_groups[0].complete);
+      CHECK(e.details.ts.text_complete);
     }
     if (variant == 0)
-      CHECK(e.extended_groups[0].issues & KIRINO_SI_EXTENDED_MISSING);
+      CHECK(e.details.ts.extended_groups[0].issues & KIRINO_SI_EXTENDED_MISSING);
     if (variant == 1)
-      CHECK(e.extended_groups[0].issues & KIRINO_SI_EXTENDED_CONFLICT);
+      CHECK(e.details.ts.extended_groups[0].issues & KIRINO_SI_EXTENDED_CONFLICT);
     if (variant == 2)
-      CHECK(!e.short_events[0].text.complete);
+      CHECK(!e.details.ts.short_events[0].text.complete);
   }
 }
 
@@ -182,8 +189,8 @@ void actual_other_and_unchanged_work() {
   feed(a.get(), i);
   auto s = snapshot(a.get());
   CHECK_EQ(view(s).event_count, 2u);
-  CHECK(view(s).events[0].actual);
-  CHECK(!view(s).events[1].actual);
+  CHECK(view(s).events[0].subject.actual);
+  CHECK(!view(s).events[1].subject.actual);
   auto before = kirino::analysis::work_counts;
   for (int n = 0; n < 1000; ++n) {
     i.bytes.clear();
@@ -216,10 +223,10 @@ void service_details_keep_scope_and_network_identity() {
   const auto &v = view(s);
   CHECK_EQ(v.service_count, 0u);
   CHECK_EQ(v.service_details_count, 2u);
-  CHECK(v.service_details[0].actual);
-  CHECK(!v.service_details[1].actual);
-  CHECK_EQ(v.service_details[0].original_network_id, 7);
-  CHECK_EQ(v.service_details[1].original_network_id, 8);
+  CHECK(v.service_details[0].subject.actual);
+  CHECK(!v.service_details[1].subject.actual);
+  CHECK_EQ(v.service_details[0].subject.value.ts.original_network_id, 7);
+  CHECK_EQ(v.service_details[1].subject.value.ts.original_network_id, 8);
   CHECK_EQ(text(v.service_details[0].name), "Ａ");
   CHECK_EQ(text(v.service_details[1].name), "Ｏ");
 }
@@ -248,17 +255,17 @@ void caption_component_timing_is_owned() {
   CHECK_EQ(v.services[0].component_count, 5u);
   const auto *c = v.services[0].components;
   for (unsigned n = 0; n < 4; ++n) {
-    CHECK(c[n].has_data_component_id);
-    CHECK_EQ(c[n].data_component_id, 8);
-    CHECK_EQ(c[n].has_caption_timing, n < 3);
+    CHECK(c[n].details.ts.has_data_component_id);
+    CHECK_EQ(c[n].details.ts.data_component_id, 8);
+    CHECK_EQ(c[n].details.ts.has_caption_timing, n < 3);
   }
-  CHECK_EQ(c[0].caption_timing, 1);
-  CHECK_EQ(c[1].caption_timing, 0);
-  CHECK_EQ(c[2].caption_timing, 2);
-  CHECK(c[4].has_data_component_id);
-  CHECK_EQ(c[4].data_component_id, 0x12);
-  CHECK(c[4].has_caption_timing);
-  CHECK_EQ(c[4].caption_timing, 3);
+  CHECK_EQ(c[0].details.ts.caption_timing, 1);
+  CHECK_EQ(c[1].details.ts.caption_timing, 0);
+  CHECK_EQ(c[2].details.ts.caption_timing, 2);
+  CHECK(c[4].details.ts.has_data_component_id);
+  CHECK_EQ(c[4].details.ts.data_component_id, 0x12);
+  CHECK(c[4].details.ts.has_caption_timing);
+  CHECK_EQ(c[4].details.ts.caption_timing, 3);
 }
 
 std::span<const std::byte> wire_bytes(const Bytes &wire) {

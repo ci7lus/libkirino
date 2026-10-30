@@ -4,8 +4,8 @@ import Foundation
 
 extension BroadcastText: Equatable {
   public static func == (lhs: BroadcastText, rhs: BroadcastText) -> Bool {
-    guard lhs.raw == rhs.raw, lhs.utf8 == rhs.utf8, lhs.complete == rhs.complete,
-      lhs.invalidCount == rhs.invalidCount
+    guard lhs.raw == rhs.raw, lhs.utf8 == rhs.utf8, lhs.encoding == rhs.encoding,
+      lhs.complete == rhs.complete, lhs.invalidCount == rhs.invalidCount
     else { return false }
     return true
   }
@@ -70,12 +70,43 @@ extension BroadcastDescriptor: Equatable {
   }
 }
 
+extension BroadcastTSProgramDetails: Equatable {
+  public static func == (lhs: BroadcastTSProgramDetails, rhs: BroadcastTSProgramDetails) -> Bool {
+    guard lhs.shortEvents == rhs.shortEvents, lhs.extendedFragments == rhs.extendedFragments,
+      lhs.extendedGroups == rhs.extendedGroups, lhs.descriptors == rhs.descriptors,
+      lhs.rawComplete == rhs.rawComplete
+    else { return false }
+    guard lhs.textComplete == rhs.textComplete, lhs.descriptorsComplete == rhs.descriptorsComplete,
+      lhs.invalidTextCount == rhs.invalidTextCount
+    else { return false }
+    return true
+  }
+}
+
+extension BroadcastMMTExtendedItem: Equatable {
+  public static func == (lhs: BroadcastMMTExtendedItem, rhs: BroadcastMMTExtendedItem) -> Bool {
+    guard lhs.description == rhs.description, lhs.value == rhs.value else { return false }
+    return true
+  }
+}
+
+extension BroadcastMMTProgramDetails: Equatable {
+  public static func == (lhs: BroadcastMMTProgramDetails, rhs: BroadcastMMTProgramDetails) -> Bool {
+    guard lhs.language == rhs.language, lhs.title == rhs.title, lhs.description == rhs.description,
+      lhs.extendedDescription == rhs.extendedDescription, lhs.extendedItems == rhs.extendedItems
+    else { return false }
+    guard lhs.rawDescriptors == rhs.rawDescriptors, lhs.fragmentStructure == rhs.fragmentStructure
+    else { return false }
+    return true
+  }
+}
+
 public struct TrackContent: Sendable, Equatable {
   private let value: PlaybackTrack
   public var id: PlaybackTrackID { value.id }
   public var kind: PlaybackTrack.Kind { value.kind }
   public var codec: PlaybackTrack.Codec { value.codec }
-  public var componentTag: UInt8? { value.componentTag }
+  public var componentTag: UInt16? { value.componentTag }
   public var captionPlane: CaptionPlane? { value.captionPlane }
   public var captionFormat: CaptionFormat { value.captionFormat }
   public var captionProfile: CaptionProfile { value.captionProfile }
@@ -111,11 +142,9 @@ public struct TrackContent: Sendable, Equatable {
 public struct ServiceComponentContent: Sendable, Equatable {
   private let value: ServiceComponentInformation
   public var id: PlaybackTrackID { value.id }
-  public var pid: UInt16 { value.pid }
-  public var streamType: UInt8 { value.streamType }
-  public var componentTag: UInt8? { value.componentTag }
-  public var dataComponentID: UInt16? { value.dataComponentID }
-  public var captionTiming: UInt8? { value.captionTiming }
+  public var transport: TrackTransport { value.transport }
+  public var componentTag: UInt16? { value.componentTag }
+  public var details: ServiceComponentDetails { value.details }
   public var languages: [TrackLanguage] { value.languages }
   public var declaredAudioLayout: TrackAudioMetadata.Layout { value.declaredAudioLayout }
   public var mainComponent: Bool? { value.mainComponent }
@@ -123,11 +152,10 @@ public struct ServiceComponentContent: Sendable, Equatable {
     self.value = value
   }
   public static func == (lhs: ServiceComponentContent, rhs: ServiceComponentContent) -> Bool {
-    guard lhs.id == rhs.id, lhs.pid == rhs.pid, lhs.streamType == rhs.streamType,
-      lhs.componentTag == rhs.componentTag, lhs.dataComponentID == rhs.dataComponentID
+    guard lhs.id == rhs.id, lhs.transport == rhs.transport, lhs.componentTag == rhs.componentTag,
+      lhs.details == rhs.details, lhs.languages == rhs.languages
     else { return false }
-    guard lhs.captionTiming == rhs.captionTiming, lhs.languages == rhs.languages,
-      lhs.declaredAudioLayout == rhs.declaredAudioLayout, lhs.mainComponent == rhs.mainComponent
+    guard lhs.declaredAudioLayout == rhs.declaredAudioLayout, lhs.mainComponent == rhs.mainComponent
     else { return false }
     return true
   }
@@ -136,32 +164,32 @@ public struct ServiceComponentContent: Sendable, Equatable {
 public struct BroadcastServiceContent: Sendable, Equatable {
   private let value: BroadcastService
   public var id: PlaybackServiceID? { value.id }
+  public var transport: ServiceTransport? { value.transport }
+  public var subject: BroadcastSubject? { value.subject }
+  public var source: BroadcastSignallingSource? { value.source }
+  public var association: BroadcastServiceAssociation { value.association }
   public let components: [ServiceComponentContent]
-  public var originalNetworkID: UInt16? { value.originalNetworkID }
-  public var transportStreamID: UInt16 { value.transportStreamID }
-  public var serviceID: UInt16 { value.serviceID }
   public var actual: Bool { value.actual }
   public var serviceType: UInt8? { value.serviceType }
   public var provider: BroadcastText { value.provider }
   public var name: BroadcastText { value.name }
-  public var eitSchedule: Bool { value.eitSchedule }
-  public var eitPresentFollowing: Bool { value.eitPresentFollowing }
-  public var freeCAMode: Bool { value.freeCAMode }
-  public var runningStatus: UInt8 { value.runningStatus }
+  public var eitSchedule: Bool? { value.eitSchedule }
+  public var eitPresentFollowing: Bool? { value.eitPresentFollowing }
+  public var freeCAMode: Bool? { value.freeCAMode }
+  public var runningStatus: UInt8? { value.runningStatus }
   init(_ value: BroadcastService) {
     self.value = value
     components = value.components.map(ServiceComponentContent.init)
   }
   public static func == (lhs: BroadcastServiceContent, rhs: BroadcastServiceContent) -> Bool {
-    guard lhs.id == rhs.id, lhs.components == rhs.components,
-      lhs.originalNetworkID == rhs.originalNetworkID,
-      lhs.transportStreamID == rhs.transportStreamID, lhs.serviceID == rhs.serviceID
+    guard lhs.id == rhs.id, lhs.transport == rhs.transport, lhs.subject == rhs.subject,
+      lhs.source == rhs.source, lhs.association == rhs.association
     else { return false }
-    guard lhs.actual == rhs.actual, lhs.serviceType == rhs.serviceType,
-      lhs.provider == rhs.provider, lhs.name == rhs.name, lhs.eitSchedule == rhs.eitSchedule
+    guard lhs.components == rhs.components, lhs.actual == rhs.actual,
+      lhs.serviceType == rhs.serviceType, lhs.provider == rhs.provider, lhs.name == rhs.name
     else { return false }
-    guard lhs.eitPresentFollowing == rhs.eitPresentFollowing, lhs.freeCAMode == rhs.freeCAMode,
-      lhs.runningStatus == rhs.runningStatus
+    guard lhs.eitSchedule == rhs.eitSchedule, lhs.eitPresentFollowing == rhs.eitPresentFollowing,
+      lhs.freeCAMode == rhs.freeCAMode, lhs.runningStatus == rhs.runningStatus
     else { return false }
     return true
   }
@@ -169,10 +197,9 @@ public struct BroadcastServiceContent: Sendable, Equatable {
 
 public struct BroadcastProgramContent: Sendable, Equatable {
   private let value: BroadcastProgram
-  public var eitPID: UInt16 { value.eitPID }
-  public var originalNetworkID: UInt16 { value.originalNetworkID }
-  public var transportStreamID: UInt16 { value.transportStreamID }
-  public var serviceID: UInt16 { value.serviceID }
+  public var subject: BroadcastSubject { value.subject }
+  public var source: BroadcastSignallingSource { value.source }
+  public var association: BroadcastServiceAssociation { value.association }
   public var eventID: UInt16 { value.eventID }
   public var actual: Bool { value.actual }
   public var following: Bool { value.following }
@@ -180,36 +207,23 @@ public struct BroadcastProgramContent: Sendable, Equatable {
   public var duration: PlaybackTime { value.duration }
   public var runningStatus: UInt8 { value.runningStatus }
   public var freeCAMode: Bool { value.freeCAMode }
-  public var shortEvents: [BroadcastShortEvent] { value.shortEvents }
-  public var extendedFragments: [BroadcastExtendedFragment] { value.extendedFragments }
-  public var extendedGroups: [BroadcastExtendedGroup] { value.extendedGroups }
   public var genres: [BroadcastGenre] { value.genres }
-  public var descriptors: [BroadcastDescriptor] { value.descriptors }
-  public var rawComplete: Bool { value.rawComplete }
-  public var textComplete: Bool { value.textComplete }
-  public var descriptorsComplete: Bool { value.descriptorsComplete }
-  public var invalidTextCount: Int { value.invalidTextCount }
+  public var details: BroadcastProgramDetails { value.details }
   public var publicationQuality: UInt32 { value.publicationQuality }
   init(_ value: BroadcastProgram) {
     self.value = value
   }
   public static func == (lhs: BroadcastProgramContent, rhs: BroadcastProgramContent) -> Bool {
-    guard lhs.eitPID == rhs.eitPID, lhs.originalNetworkID == rhs.originalNetworkID,
-      lhs.transportStreamID == rhs.transportStreamID, lhs.serviceID == rhs.serviceID,
-      lhs.eventID == rhs.eventID
+    guard lhs.subject == rhs.subject, lhs.source == rhs.source, lhs.association == rhs.association,
+      lhs.eventID == rhs.eventID, lhs.actual == rhs.actual
     else { return false }
-    guard lhs.actual == rhs.actual, lhs.following == rhs.following, lhs.startTime == rhs.startTime,
-      lhs.duration == rhs.duration, lhs.runningStatus == rhs.runningStatus
+    guard lhs.following == rhs.following, lhs.startTime == rhs.startTime,
+      lhs.duration == rhs.duration, lhs.runningStatus == rhs.runningStatus,
+      lhs.freeCAMode == rhs.freeCAMode
     else { return false }
-    guard lhs.freeCAMode == rhs.freeCAMode, lhs.shortEvents == rhs.shortEvents,
-      lhs.extendedFragments == rhs.extendedFragments, lhs.extendedGroups == rhs.extendedGroups,
-      lhs.genres == rhs.genres
+    guard lhs.genres == rhs.genres, lhs.details == rhs.details,
+      lhs.publicationQuality == rhs.publicationQuality
     else { return false }
-    guard lhs.descriptors == rhs.descriptors, lhs.rawComplete == rhs.rawComplete,
-      lhs.textComplete == rhs.textComplete, lhs.descriptorsComplete == rhs.descriptorsComplete,
-      lhs.invalidTextCount == rhs.invalidTextCount
-    else { return false }
-    guard lhs.publicationQuality == rhs.publicationQuality else { return false }
     return true
   }
 }

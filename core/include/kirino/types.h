@@ -153,7 +153,23 @@ typedef struct {
 } KirinoTSTrackView;
 
 typedef struct {
-  uint32_t context_id;
+  uint8_t ip_version, source[16], destination[16];
+  uint16_t source_port, destination_port;
+} KirinoMMTNetworkFlow;
+
+typedef enum { KIRINO_MMT_CONTEXT_HCFB, KIRINO_MMT_CONTEXT_ORDINARY_UDP } KirinoMMTContextKind;
+
+typedef struct {
+  KirinoMMTContextKind kind;
+
+  union {
+    uint16_t hcfb_cid;
+    KirinoMMTNetworkFlow ordinary_udp;
+  } value;
+} KirinoMMTContextView;
+
+typedef struct {
+  KirinoMMTContextView context;
   KirinoBytesView package_id, asset_id;
   uint16_t packet_id;
 } KirinoMMTTrackView;
@@ -176,7 +192,7 @@ typedef struct {
     } ts;
 
     struct {
-      uint32_t context_id;
+      KirinoMMTContextView context;
       KirinoBytesView package_id;
     } mmt;
   } value;

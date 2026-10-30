@@ -110,7 +110,7 @@ static void identity_updates_admit_overlap_and_preserve_the_old_roster() {
     const auto first = ids.service(1, {1, 1}).value;
     CHECK(first);
     CHECK_EQ(ids.begin_mmt_observation(1, {{90}, 1}), KIRINO_OK);
-    kirino::catalog::MMTServiceKey service{1, {0, 1}};
+    kirino::catalog::MMTServiceKey service{kirino::mmt::HcfbContext{1}, {0, 1}};
     kirino::catalog::MMTTrackKey track{service, {0, 2}};
     kirino::catalog::MMTDesiredService acquired{
         service, kirino::catalog::MMTMptProof{std::span(&track, 1), 10}};

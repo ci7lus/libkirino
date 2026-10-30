@@ -42,7 +42,7 @@ private func convertEvent(_ value: KirinoBroadcastEventView, storage: Informatio
     sequence: value.sequence,
     sourceOffset: value.source_offset, completionSourceOffset: value.completion_source_offset,
     time: eventTime(value.time), messageType: value.message_type, messageID: value.message_id,
-    privateBytes: broadcastData(
+    privateBytes: informationData(
       pointer: value.private_bytes, count: value.private_size, storage: storage), npt: npt,
     storage: storage)
 }
@@ -247,7 +247,7 @@ actor BroadcastEventCoordinator {
               <= 256 * 1024
           else { throw BroadcastAccessError.limited }
           let bytes = values.reduce(512) {
-            $0 + 1024 + $1.private_size + broadcastCopyPrefix
+            $0 + 1024 + $1.private_size + informationCopyPrefix
           }
           var lease: OpaquePointer?
           try broadcastStatus(

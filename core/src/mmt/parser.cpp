@@ -33,7 +33,7 @@ auto subtitle_fields(const aribtlv::SubtitleInfo &s) {
 }
 
 bool equivalent(const aribtlv::TrackInfo &a, const aribtlv::TrackInfo &b) {
-  return a.context_id == b.context_id && a.packet_id == b.packet_id && a.asset_id == b.asset_id &&
+  return a.context == b.context && a.packet_id == b.packet_id && a.asset_id == b.asset_id &&
          a.package_id == b.package_id && a.identifier_type == b.identifier_type &&
          a.asset_id_scheme == b.asset_id_scheme && a.kind == b.kind && a.codec == b.codec &&
          a.language == b.language && a.component_tag == b.component_tag &&
@@ -294,7 +294,7 @@ struct Parser::Impl final : aribtlv::Sink {
                                                           KirinoServiceID service_id,
                                                           KirinoTrackID track_id) {
     TrackConfiguration::View view{};
-    view.context_id = track.context_id;
+    view.context = from_provider(track.context);
     view.packet_id = track.packet_id;
     view.package = service.package;
     view.asset = track.asset_id;
@@ -386,9 +386,9 @@ struct Parser::Impl final : aribtlv::Sink {
     return result;
   }
 
-  const UdpFlow *flow(const Information &root, uint32_t context) const noexcept {
+  const UdpFlow *flow(const Information &root, const ContextKey &context) const noexcept {
     for (const auto &binding : root.flows)
-      if (binding->context_id == context)
+      if (binding->context == context)
         return &binding->flow;
     return nullptr;
   }
@@ -398,10 +398,11 @@ struct Parser::Impl final : aribtlv::Sink {
   }
 
   bool current_roster(const Information &root, const PackageRoster &roster) const noexcept {
-    return enriched(roster.route_generation, route_generation(&root, roster.context_id));
+    return enriched(roster.route_generation, route_generation(&root, roster.context));
   }
 
-  const ActualMpt *actual(const Bank &facts, uint32_t context, const auto &package) const noexcept {
+  const ActualMpt *actual(const Bank &facts, const ContextKey &context,
+                          const auto &package) const noexcept {
     for (const auto &fact : facts)
       if (fact.current && fact->service.context == context &&
           fact->service.package.size() == package.size() &&
@@ -440,9 +441,9 @@ struct Parser::Impl final : aribtlv::Sink {
         continue;
       std::shared_ptr<PackageRoster> replacement;
       if (!roster->source_flow && !roster->route_generation &&
-          route_generation(&root, roster->context_id) == 1) {
+          route_generation(&root, roster->context) == 1) {
         replacement = copy_roster(*roster);
-        replacement->source_flow = *flow(root, roster->context_id);
+        replacement->source_flow = *flow(root, roster->context);
         for (auto &location : replacement->retired)
           if (location.type == 0 && !location.domain)
             location.domain = replacement->source_flow;
@@ -455,7 +456,7 @@ struct Parser::Impl final : aribtlv::Sink {
         const PackageRoster::Location::Target resolved{target.context, target.packet};
         if (location.retained_target == resolved)
           continue;
-        if (location.retained_target && location.retained_target->context_id != target.context) {
+        if (location.retained_target && location.retained_target->context != target.context) {
           const auto fact = actual(facts, target.context, location.package);
           if (!fact || !matches(root, location, target, *fact))
             continue;
@@ -482,7 +483,7 @@ struct Parser::Impl final : aribtlv::Sink {
         if (location.package != fact.service.package)
           continue;
         if ((location.retained_target &&
-             location.retained_target->context_id == fact.service.context) ||
+             location.retained_target->context == fact.service.context) ||
             location_matches(*roster, location, fact.service.context,
                              flow(root, fact.service.context)))
           return true;
@@ -493,7 +494,7 @@ struct Parser::Impl final : aribtlv::Sink {
   bool omitted_pin(const Information &root, const Bank &facts,
                    const catalog::MMTServiceKey &service) const noexcept {
     for (const auto &roster : root.rosters) {
-      if (roster->context_id != service.context || !current_roster(root, *roster))
+      if (roster->context != service.context || !current_roster(root, *roster))
         continue;
       for (const auto &location : roster->packages) {
         if (location.package != service.package)
@@ -513,7 +514,7 @@ struct Parser::Impl final : aribtlv::Sink {
   void admit_subjects(const Information &root, const Bank &facts,
                       std::span<const Membership> memberships) const {
     struct Key {
-      uint32_t context = 0;
+      ContextKey context;
       std::span<const uint8_t> package;
     };
 
@@ -525,7 +526,7 @@ struct Parser::Impl final : aribtlv::Sink {
     std::array<Key, 64> keys;
     std::array<Selector, 64> selectors;
     size_t subjects = 0, unresolved = 0, tracks = 0;
-    const auto key = [&](uint32_t context, std::span<const uint8_t> package) {
+    const auto key = [&](const ContextKey &context, std::span<const uint8_t> package) {
       for (size_t i = 0; i < subjects; ++i)
         if (keys[i].context == context && std::ranges::equal(keys[i].package, package))
           return;
@@ -546,16 +547,16 @@ struct Parser::Impl final : aribtlv::Sink {
         for (const auto &location : *locations) {
           if (location.retained_target &&
               (locations == &roster->packages ||
-               location_matches(*roster, location, location.retained_target->context_id,
-                                flow(root, location.retained_target->context_id)))) {
-            key(location.retained_target->context_id, location.package);
+               location_matches(*roster, location, location.retained_target->context,
+                                flow(root, location.retained_target->context)))) {
+            key(location.retained_target->context, location.package);
             continue;
           }
           bool duplicate = false;
           for (size_t i = 0; i < unresolved; ++i) {
             const auto &old = selectors[i];
             duplicate |= same_location(location, *old.location) &&
-                         (location.type != 0 || (roster->context_id == old.source->context_id &&
+                         (location.type != 0 || (roster->context == old.source->context &&
                                                  location.domain == old.location->domain &&
                                                  roster->source_flow == old.source->source_flow));
           }
@@ -612,15 +613,15 @@ struct Parser::Impl final : aribtlv::Sink {
         if (!location.retained_target)
           continue;
         const auto retained = *location.retained_target;
-        auto &entry = member({retained.context_id, location.package});
+        auto &entry = member({retained.context, location.package});
         if (!entry.proof)
           entry.packet = retained.packet_id;
         if (!current_roster(*root, *roster))
           continue;
         const auto target = package_target(*root, *roster, location);
-        const auto fact = actual(facts, retained.context_id, location.package);
-        if (fact && matches(*root, location, target, *fact) &&
-            target.context == retained.context_id && target.packet == retained.packet_id) {
+        const auto fact = actual(facts, retained.context, location.package);
+        if (fact && matches(*root, location, target, *fact) && target.context == retained.context &&
+            target.packet == retained.packet_id) {
           entry.proof = fact;
           entry.packet = fact->packet;
         }
@@ -629,7 +630,7 @@ struct Parser::Impl final : aribtlv::Sink {
       bool governed = contributes(*root, *fact.fact);
       const auto tuple = flow(*root, fact->service.context);
       for (const auto &roster : root->rosters) {
-        if (roster->context_id == fact->service.context &&
+        if (roster->context == fact->service.context &&
             (!roster->source_flow || (tuple && *tuple == *roster->source_flow)))
           governed = true;
         for (const auto *locations : {&roster->packages, &roster->retired})
@@ -760,15 +761,16 @@ struct Parser::Impl final : aribtlv::Sink {
   }
 
   void onMptSnapshot(const aribtlv::MptSnapshot &snapshot) override {
+    const auto context = from_provider(snapshot.context);
     check_cancelled();
     const auto published = metadata.snapshot();
-    const auto generation = route_generation(published.get(), snapshot.context_id);
+    const auto generation = route_generation(published.get(), context);
     const auto &limits = budget.limits();
     if (snapshot.package_id.empty() || snapshot.package_id.size() > limits.max_identity_bytes ||
         snapshot.tracks.size() > 256)
       throw api::Error{KIRINO_LIMIT};
     const auto old = std::find_if(bank.begin(), bank.end(), [&](const auto &fact) {
-      return fact->service.context == snapshot.context_id &&
+      return fact->service.context == context &&
              fact->service.package.size() == snapshot.package_id.size() &&
              std::equal(snapshot.package_id.begin(), snapshot.package_id.end(),
                         fact->service.package.begin());
@@ -787,14 +789,13 @@ struct Parser::Impl final : aribtlv::Sink {
       aribtlv::storage::Scope scope(metadata.workspace());
       auto fact = std::make_shared<ActualMpt>();
       fact->reservation = std::move(lease);
-      fact->service = {snapshot.context_id,
-                       {snapshot.package_id.begin(), snapshot.package_id.end()}};
+      fact->service = {context, {snapshot.package_id.begin(), snapshot.package_id.end()}};
       fact->packet = snapshot.source_packet_id;
       fact->offset = snapshot.input_offset;
       fact->generation = generation;
       fact->unsupported = snapshot.unsupported_assets;
       for (const auto &track : snapshot.tracks) {
-        if (track.context_id != snapshot.context_id || track.package_id != snapshot.package_id ||
+        if (track.context != snapshot.context || track.package_id != snapshot.package_id ||
             !track.track_id || track.asset_id.empty())
           throw api::Error{KIRINO_INVALID_DATA};
         if (track.asset_id.size() > limits.max_identity_bytes - snapshot.package_id.size())
@@ -811,7 +812,7 @@ struct Parser::Impl final : aribtlv::Sink {
     const auto current = metadata.snapshot();
     if (current && current->inventory)
       for (const auto &service : current->inventory->services) {
-        if (!service.mpt_acquired || service.transport.context != snapshot.context_id ||
+        if (!service.mpt_acquired || service.transport.context != context ||
             service.transport.package.size() != snapshot.package_id.size() ||
             !std::equal(snapshot.package_id.begin(), snapshot.package_id.end(),
                         service.transport.package.begin()))
@@ -836,6 +837,7 @@ struct Parser::Impl final : aribtlv::Sink {
   }
 
   void onPackageListSnapshot(const aribtlv::PackageListSnapshot &snapshot) override {
+    const auto context = from_provider(snapshot.context);
     check_cancelled();
     if (snapshot.source_packet_id != 0)
       return;
@@ -848,11 +850,10 @@ struct Parser::Impl final : aribtlv::Sink {
     std::shared_ptr<const PackageRoster> previous;
     if (current)
       for (const auto &old : current->rosters)
-        if (old->context_id == snapshot.context_id &&
-            old->source_packet_id == snapshot.source_packet_id)
+        if (old->context == context && old->source_packet_id == snapshot.source_packet_id)
           previous = old;
     if (previous && previous->version == snapshot.version &&
-        previous->route_generation == route_generation(current.get(), snapshot.context_id) &&
+        previous->route_generation == route_generation(current.get(), context) &&
         previous->packages.size() == snapshot.packages.size() &&
         std::all_of(snapshot.packages.begin(), snapshot.packages.end(), [&](const auto &package) {
           return std::any_of(previous->packages.begin(), previous->packages.end(),
@@ -881,13 +882,13 @@ struct Parser::Impl final : aribtlv::Sink {
     auto roster = std::make_shared<PackageRoster>();
     roster->reservation_ = std::move(lease);
     roster->observation = observation;
-    roster->context_id = snapshot.context_id;
+    roster->context = context;
     roster->source_packet_id = snapshot.source_packet_id;
     roster->version = snapshot.version;
     roster->observed_offset = snapshot.input_offset;
-    roster->route_generation = route_generation(current.get(), snapshot.context_id);
+    roster->route_generation = route_generation(current.get(), context);
     if (current)
-      if (const auto tuple = flow(*current, snapshot.context_id))
+      if (const auto tuple = flow(*current, context))
         roster->source_flow = *tuple;
     roster->packages.reserve(snapshot.packages.size());
     for (const auto &package : snapshot.packages) {
@@ -934,8 +935,7 @@ struct Parser::Impl final : aribtlv::Sink {
     auto root = metadata.prepare_membership();
     const auto found =
         std::find_if(root->rosters.begin(), root->rosters.end(), [&](const auto &old) {
-          return old->context_id == snapshot.context_id &&
-                 old->source_packet_id == snapshot.source_packet_id;
+          return old->context == context && old->source_packet_id == snapshot.source_packet_id;
         });
     if (found == root->rosters.end())
       root->rosters.push_back(std::move(roster));
@@ -952,27 +952,26 @@ struct Parser::Impl final : aribtlv::Sink {
   }
 
   void onFlowBinding(const aribtlv::FlowBinding &binding) override {
+    const auto context = from_provider(binding.context);
     check_cancelled();
-    const UdpFlow tuple{binding.flow.ip_version, binding.flow.source, binding.flow.destination,
-                        binding.flow.source_port, binding.flow.destination_port};
+    const auto tuple = from_provider(binding.flow);
     const auto current = metadata.snapshot();
     const bool changed =
         current && std::any_of(current->flows.begin(), current->flows.end(), [&](const auto &old) {
-          return old->context_id == binding.context_id && old->flow != tuple;
+          return old->context == context && old->flow != tuple;
         });
     if (changed) {
-      identities->invalidate_mmt_context(observer, binding.context_id);
+      identities->invalidate_mmt_context(observer, context);
       const auto affected = [&](const catalog::MMTServiceKey &service) {
-        if (service.context == binding.context_id)
+        if (service.context == context)
           return true;
         bool dependent = false, independent = false;
         for (const auto &roster : current->rosters)
           for (const auto &location : roster->packages) {
-            if (!location.retained_target ||
-                location.retained_target->context_id != service.context ||
+            if (!location.retained_target || location.retained_target->context != service.context ||
                 location.package != service.package)
               continue;
-            if (roster->context_id == binding.context_id)
+            if (roster->context == context)
               dependent = true;
             else if (current_roster(*current, *roster)) {
               const auto target = package_target(*current, *roster, location);
@@ -992,11 +991,11 @@ struct Parser::Impl final : aribtlv::Sink {
         return affected(sample->configuration->data.transport.service);
       });
       for (auto &slot : bank)
-        if (slot->service.context == binding.context_id)
+        if (slot->service.context == context)
           slot.current = false;
     }
     require(metadata.accept(binding));
-    const bool added = !current || !flow(*current, binding.context_id);
+    const bool added = !current || !flow(*current, context);
     if (changed || (added && !metadata.snapshot()->rosters.empty()))
       reconcile(metadata.prepare_membership(), Bank(bank, metadata.workspace().get()));
   }

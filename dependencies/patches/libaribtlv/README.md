@@ -11,3 +11,4 @@
 | [0005-stateless-information-receipts](0005-stateless-information-receipts.patch) | 情報取得用の通知では、受信したセクションの所有権と重複判定を呼び出し側で管理できます。 |
 | [0006-package-scoped-product-inventory](0006-package-scoped-product-inventory.patch) | 完全なPLTとMPTから、パッケージ単位でトラック一覧とその取得経路を通知します。 |
 | [0007-route-time-evidence](0007-route-time-evidence.patch) | 圧縮IPの経路、NTPヘッダー、MPTの時刻情報、コンポーネントタグの有無と値を報告します。 |
+| [0008-ordinary-ip-contexts](0008-ordinary-ip-contexts.patch) | 通常のIPv4・IPv6のUDPヘッダーとチェックサムを検査し、同一フローのMMTPを振り分けます。 |

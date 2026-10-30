@@ -2,21 +2,6 @@
 import Foundation
 import KirinoAppleBridge
 
-private func ownedInformationData(
-  _ pointer: UnsafeRawPointer?, count: Int,
-  storage: InformationStorage
-) -> Data {
-  guard let pointer, count > 0 else { return Data() }
-  let copy = UnsafeMutableRawPointer.allocate(byteCount: count, alignment: 1)
-  copy.copyMemory(from: pointer, byteCount: count)
-  return Data(
-    bytesNoCopy: copy, count: count,
-    deallocator: .custom { pointer, _ in
-      pointer.deallocate()
-      withExtendedLifetime(storage) {}
-    })
-}
-
 public struct MMTEvidenceAcquisition: Sendable {
   public let state: InformationState
   public let reasons: UInt32
@@ -29,28 +14,45 @@ public struct MMTEvidenceAcquisition: Sendable {
     reasons = value.reasons
   }
 }
-public struct MMTNetworkFlow: Sendable {
+public struct MMTNetworkFlow: Sendable, Equatable {
   public let ipVersion: UInt8
   public let sourceAddress, destinationAddress: Data
   public let sourcePort, destinationPort: UInt16
-  private let storage: InformationStorage
-  init(_ value: KirinoSIMMTNetworkFlow, _ storage: InformationStorage) {
+  private let storage: InformationStorage?
+  init(_ value: KirinoMMTNetworkFlow, _ storage: InformationStorage? = nil) {
     self.storage = storage
     ipVersion = value.ip_version
     let count = value.ip_version == 4 ? 4 : 16
     sourceAddress = withUnsafeBytes(of: value.source) {
-      ownedInformationData($0.baseAddress, count: count, storage: storage)
+      informationData(pointer: $0.baseAddress, count: count, storage: storage)
     }
     destinationAddress = withUnsafeBytes(of: value.destination) {
-      ownedInformationData($0.baseAddress, count: count, storage: storage)
+      informationData(pointer: $0.baseAddress, count: count, storage: storage)
     }
     sourcePort = value.source_port
     destinationPort = value.destination_port
   }
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.ipVersion == rhs.ipVersion && lhs.sourceAddress == rhs.sourceAddress
+      && lhs.destinationAddress == rhs.destinationAddress && lhs.sourcePort == rhs.sourcePort
+      && lhs.destinationPort == rhs.destinationPort
+  }
+}
+public enum MMTContext: Sendable, Equatable {
+  case hcfb(cid: UInt16)
+  case ordinaryUDP(MMTNetworkFlow)
+  init(_ value: KirinoMMTContextView, storage: InformationStorage? = nil) {
+    switch value.kind {
+    case KIRINO_MMT_CONTEXT_HCFB: self = .hcfb(cid: value.value.hcfb_cid)
+    case KIRINO_MMT_CONTEXT_ORDINARY_UDP:
+      self = .ordinaryUDP(MMTNetworkFlow(value.value.ordinary_udp, storage))
+    default: preconditionFailure("Invalid native MMT context")
+    }
+  }
 }
 public struct MMTFlowBinding: Sendable {
   public let observation: AcquisitionIdentity?
-  public let contextID: UInt32
+  public let context: MMTContext
   public let flow: MMTNetworkFlow
   public let generation, observedOffset: UInt64
   private let storage: InformationStorage
@@ -60,7 +62,7 @@ public struct MMTFlowBinding: Sendable {
   ) {
     self.storage = storage
     self.observation = observation
-    contextID = value.context_id
+    context = MMTContext(value.context, storage: storage)
     flow = MMTNetworkFlow(value.flow, storage)
     generation = value.generation
     observedOffset = value.observed_offset
@@ -139,8 +141,8 @@ public struct MMTAssetTiming: Sendable {
   private let storage: InformationStorage
   init(_ value: KirinoSIMMTAssetTimingView, _ storage: InformationStorage) {
     self.storage = storage
-    assetID = ownedInformationData(
-      value.asset_id.data, count: value.asset_id.size, storage: storage)
+    assetID = informationData(
+      pointer: value.asset_id.data, count: value.asset_id.size, storage: storage)
     packetID = value.packet_id
     declaredTimescale = value.has_declared_timescale ? value.declared_timescale : nil
     timestamps = buffer(value.timestamps, value.timestamp_count).map {
@@ -154,7 +156,7 @@ public struct MMTAssetTiming: Sendable {
 public struct MMTMPTObservation: Sendable {
   public let observation: AcquisitionIdentity?
   public let serviceID: PlaybackServiceID
-  public let contextID: UInt32
+  public let context: MMTContext
   public let packageID: Data
   public let sourcePacketID: UInt16
   public let version, mode: UInt8
@@ -169,9 +171,9 @@ public struct MMTMPTObservation: Sendable {
     self.storage = storage
     self.observation = observation
     serviceID = PlaybackServiceID(value.id)
-    contextID = value.transport.value.mmt.context_id
+    context = MMTContext(value.transport.value.mmt.context, storage: storage)
     let package = value.transport.value.mmt.package_id
-    packageID = ownedInformationData(package.data, count: package.size, storage: storage)
+    packageID = informationData(pointer: package.data, count: package.size, storage: storage)
     sourcePacketID = value.source_packet_id
     version = value.version
     mode = value.mode
@@ -195,9 +197,10 @@ enum MMTEvidenceProjector {
     plan.content(MMTNetworkFlow.self, count: view.flow_binding_count)
     plan.content(MMTNTPObservation.self, count: view.ntp_observation_count)
     plan.content(MMTNetworkFlow.self, count: view.ntp_observation_count)
-    for _ in buffer(view.flow_bindings, view.flow_binding_count) {
+    for binding in buffer(view.flow_bindings, view.flow_binding_count) {
       plan.bytes(16)
       plan.bytes(16)
+      plan.context(binding.context)
     }
     for _ in buffer(view.ntp_observations, view.ntp_observation_count) {
       plan.bytes(16)
@@ -205,7 +208,7 @@ enum MMTEvidenceProjector {
     }
     plan.content(MMTMPTObservation.self, count: view.mpt_observation_count)
     for mpt in buffer(view.mpt_observations, view.mpt_observation_count) {
-      plan.bytes(mpt.transport.value.mmt.package_id.size)
+      plan.transport(mpt.transport)
       plan.content(MMTAssetTiming.self, count: mpt.asset_count)
       for asset in buffer(mpt.assets, mpt.asset_count) {
         plan.bytes(asset.asset_id.size)

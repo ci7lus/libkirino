@@ -8,6 +8,35 @@ import XCTest
 @testable import KirinoPlayer
 
 final class InformationObservationSessionTests: XCTestCase, @unchecked Sendable {
+  @OutputActor func testInputReportBeforeAcquisitionRequiresCurrentSourceAndGeneration()
+    async throws
+  {
+    let worker = FakeMediaWorker(kinds: [.audio], sourceScopedIdentities: true)
+    let session = PlaybackSession(output: Self.output(), workerFactory: { worker })
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/unused.ts"))))
+    let generation = await session.generation
+    for invalid in [1, 2, 0] {
+      var format = KirinoInputInfo()
+      format.source.value = invalid == 1 ? catalog.sourceID.value + 1 : catalog.sourceID.value
+      format.outer = KIRINO_OUTER_TLV
+      format.state = KIRINO_INPUT_IDENTIFIED
+      worker.information?.publish(
+        .init(
+          generation: invalid == 2 ? generation - 1 : generation,
+          summary: .init(), format: InputFormatInformation(format),
+          time: RecordingTimeInformation(.init()), si: nil, clock: nil))
+      let input = await session.inputInformation()
+      if invalid != 0 {
+        XCTAssertNil(input.format)
+      } else {
+        XCTAssertEqual(input.format?.sourceID, catalog.sourceID)
+        XCTAssertEqual(input.format?.outer, .tlv)
+        XCTAssertNil(input.stamp.observation)
+      }
+    }
+    await session.stop()
+  }
   @OutputActor private static func output() -> AppleOutput {
     let backend = FakeOutput()
     backend.autoComplete = true

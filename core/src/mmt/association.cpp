@@ -3,10 +3,10 @@
 #include <algorithm>
 
 namespace kirino::mmt {
-uint64_t route_generation(const Information *root, uint32_t context) noexcept {
+uint64_t route_generation(const Information *root, const ContextKey &context) noexcept {
   if (root)
     for (const auto &binding : root->flows)
-      if (binding->context_id == context)
+      if (binding->context == context)
         return binding->generation;
   return 0;
 }
@@ -14,7 +14,7 @@ uint64_t route_generation(const Information *root, uint32_t context) noexcept {
 namespace {
 bool current(const Information &root, const ScopeReceipt &receipt) {
   return receipt.route_generation &&
-         receipt.route_generation == route_generation(&root, receipt.subject.source.context_id);
+         receipt.route_generation == route_generation(&root, receipt.subject.source.context);
 }
 
 bool same_scope(const TableSource &a, const TableSource &b) {
@@ -23,10 +23,10 @@ bool same_scope(const TableSource &a, const TableSource &b) {
 } // namespace
 
 bool location_matches(const PackageRoster &roster, const PackageRoster::Location &location,
-                      uint32_t context, const UdpFlow *flow) noexcept {
+                      const ContextKey &context, const UdpFlow *flow) noexcept {
   if (location.type == 0) {
     const auto &domain = location.domain ? location.domain : roster.source_flow;
-    return context == roster.context_id && (!domain || (flow && *flow == *domain));
+    return context == roster.context && (!domain || (flow && *flow == *domain));
   }
   const size_t width = location.type == 1 ? 4 : location.type == 2 ? 16 : 0;
   if (!flow || !width || location.bytes.size() != 1 + 2 * width + 4)
@@ -42,7 +42,7 @@ bool location_matches(const PackageRoster &roster, const PackageRoster::Location
 PackageTarget package_target(const Information &root, const PackageRoster &roster,
                              const PackageRoster::Location &location) noexcept {
   if (location.type == 0 && location.packet_id)
-    return {roster.context_id, *location.packet_id, true, false};
+    return {roster.context, *location.packet_id, true, false};
   const size_t width = location.type == 1 ? 4 : location.type == 2 ? 16 : 0;
   if (!width || location.bytes.size() != 1 + 2 * width + 4)
     return {};
@@ -60,7 +60,7 @@ PackageTarget package_target(const Information &root, const PackageRoster &roste
     if (result.found)
       result.ambiguous = true;
     else {
-      result.context = binding->context_id;
+      result.context = binding->context;
       result.packet = packet;
       result.found = true;
     }
@@ -86,13 +86,13 @@ KirinoSIAssociationView associate(const Information &root, TableSource source, u
   bool unresolved = false;
   for (const auto &roster : root.rosters) {
     if (!roster->route_generation ||
-        roster->route_generation != route_generation(&root, roster->context_id))
+        roster->route_generation != route_generation(&root, roster->context))
       continue;
     const TableSource *scope = nullptr;
     bool conflicting = false, compatible = false;
     for (const auto &receipt : root.scope_receipts) {
       const auto &candidate = receipt.subject.source;
-      if (candidate.context_id != roster->context_id || !current(root, receipt))
+      if (candidate.context != roster->context || !current(root, receipt))
         continue;
       compatible |= same_scope(candidate, source);
       if (scope && !same_scope(*scope, candidate))

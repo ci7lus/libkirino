@@ -229,7 +229,7 @@ std::unique_ptr<KirinoCatalog> MMTDemux::catalog() const {
     view.selected = service.id.value == selected.value;
     view.transport.kind = KIRINO_TRANSPORT_MMT;
     view.transport.value.mmt = {
-        service.transport.context,
+        mmt::context_view(service.transport.context),
         {service.transport.package.data(), service.transport.package.size()}};
     result->services.push_back(view);
   }

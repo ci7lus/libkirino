@@ -418,10 +418,11 @@ public actor PlaybackSession {
     guard let p = run?.worker.information?.latest(), p.generation == generation else {
       return nil
     }
+    let publicationSource = p.stamp.observation?.source ?? p.format.sourceID
     if let catalog {
-      guard p.stamp.observation?.source == catalog.sourceID else { return nil }
+      guard publicationSource == catalog.sourceID else { return nil }
     } else {
-      guard p.stamp.observation?.source == source?.sourceID else { return nil }
+      guard publicationSource == source?.sourceID else { return nil }
     }
     if let origin = p.origin { _ = source?.adoptRecordingOrigin(origin, connection: p.connection) }
     receivedInformation = p

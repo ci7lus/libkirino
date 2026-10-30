@@ -122,10 +122,11 @@ final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
     do {
       _ = try await session.prepare(PlaybackSourceContext(.file(file)))
       XCTFail("TLV started playback")
-    } catch {}
+    } catch { XCTAssertEqual(error as? PlaybackFailure, .unsupported) }
     let input = await session.inputInformation()
     XCTAssertEqual(input.format?.outer, .tlv)
     XCTAssertEqual(input.format?.state, .identified)
+    XCTAssertNil(input.stamp.observation)
     XCTAssertEqual(input.capabilities?.timeSeek, .unsupported)
     let services = await session.serviceInformation()
     let tracks = await session.trackInformation()

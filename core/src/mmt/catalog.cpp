@@ -84,8 +84,8 @@ bool same(const ServiceDescription &a, const aribtlv::ServiceDescriptionInfo &b)
 }
 
 TableSource source(const auto &value) {
-  return {value.context_id, value.source_packet_id, value.tlv_stream_id, value.original_network_id,
-          value.table_id};
+  return {from_provider(value.context), value.source_packet_id, value.tlv_stream_id,
+          value.original_network_id, value.table_id};
 }
 
 ProgramSubject subject(const aribtlv::MhEitSection &value) {
@@ -216,7 +216,7 @@ std::shared_ptr<Information> Catalog::updated_root(Change change) {
 
 void Catalog::apply_scope(Information &root, ProgramSubject key, uint8_t version, uint8_t mask,
                           uint64_t offset) {
-  const auto generation = route_generation(&root, key.source.context_id);
+  const auto generation = route_generation(&root, key.source.context);
   if (!generation || (key.source.table_id != 0x8b && key.source.table_id != 0x9f))
     return;
   const auto found = std::find_if(root.scope_receipts.begin(), root.scope_receipts.end(),
@@ -233,7 +233,7 @@ void Catalog::apply_scope(Information &root, ProgramSubject key, uint8_t version
 }
 
 void Catalog::remember_scope(ProgramSubject key, uint8_t version, uint8_t mask, uint64_t offset) {
-  const auto generation = route_generation(current_.get(), key.source.context_id);
+  const auto generation = route_generation(current_.get(), key.source.context);
   if (!generation || (key.source.table_id != 0x8b && key.source.table_id != 0x9f))
     return;
   for (const auto &receipt : current_->scope_receipts)
@@ -357,7 +357,7 @@ void Catalog::accept_section(const aribtlv::MhEitSection &value) {
     found = pending_.try_emplace(key).first;
   }
   auto &pending = found->second;
-  const auto generation = route_generation(current_.get(), key.source.context_id);
+  const auto generation = route_generation(current_.get(), key.source.context);
   if (pending.active && pending.route_generation != generation) {
     pending.slots = {};
     pending.active = pending.conflict = pending.limited = pending.unsupported = false;
@@ -499,10 +499,11 @@ void Catalog::accept_services(const aribtlv::MhSdtSnapshot &value) {
 }
 
 void Catalog::accept_time(const aribtlv::MhTotInfo &value) {
-  const auto key = std::pair(value.context_id, value.source_packet_id);
+  const auto key = std::pair(from_provider(value.context), value.source_packet_id);
   if (current_)
     for (const auto &old : current_->time_tables)
-      if (old->context_id == value.context_id && old->packet_id == value.source_packet_id &&
+      if (old->context == from_provider(value.context) &&
+          old->packet_id == value.source_packet_id &&
           old->unix_ms == value.time_unix_milliseconds) {
         time_issues_.repeat(key, value.time_unix_milliseconds);
         return;
@@ -511,20 +512,21 @@ void Catalog::accept_time(const aribtlv::MhTotInfo &value) {
   const bool existing =
       current_ &&
       std::any_of(current_->time_tables.begin(), current_->time_tables.end(), [&](const auto &old) {
-        return old->context_id == value.context_id && old->packet_id == value.source_packet_id;
+        return old->context == from_provider(value.context) &&
+               old->packet_id == value.source_packet_id;
       });
   if (!existing && count >= budget_.limits().max_information_subjects)
     throw Error{KIRINO_LIMIT};
   auto reservation = budget_.reserve(StorageKind::catalog, sizeof(TimeTable) + 256);
   auto table = std::make_shared<TimeTable>();
   table->reservation_ = std::move(reservation);
-  table->context_id = value.context_id;
+  table->context = from_provider(value.context);
   table->packet_id = value.source_packet_id;
   table->unix_ms = value.time_unix_milliseconds;
   table->observed_offset = value.input_offset;
   auto next = updated_root(Change::clock);
   replace(next->time_tables, std::shared_ptr<const TimeTable>(table), [&](const auto &old) {
-    return old->context_id == value.context_id && old->packet_id == value.source_packet_id;
+    return old->context == from_provider(value.context) && old->packet_id == value.source_packet_id;
   });
   current_ = std::move(next);
   time_issues_.published(key);
@@ -569,8 +571,8 @@ KirinoStatus Catalog::accept(const aribtlv::MhTotInfo &value) {
     return KIRINO_OK;
   });
   if (result == KIRINO_LIMIT)
-    time_issues_.record({value.context_id, value.source_packet_id}, value.time_unix_milliseconds,
-                        KIRINO_ACQUISITION_REASON_LIMIT);
+    time_issues_.record({from_provider(value.context), value.source_packet_id},
+                        value.time_unix_milliseconds, KIRINO_ACQUISITION_REASON_LIMIT);
   refresh_state();
   return result;
 }

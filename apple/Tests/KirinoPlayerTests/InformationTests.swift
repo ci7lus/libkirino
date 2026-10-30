@@ -7,6 +7,52 @@ import XCTest
 @testable import KirinoPlayer
 
 final class InformationTests: XCTestCase, @unchecked Sendable {
+  func testOrdinaryMMTContextOwnsAddressesAndRetainsCopyReservation() throws {
+    for version: UInt8 in [4, 6] {
+      let a = try analysis()
+      defer { kirino_analysis_destroy(a) }
+      let publication = try publication(a)
+      let si = try XCTUnwrap(publication.si?.handle)
+      let before = kirino_si_available_copied_bytes(si)
+      var native = KirinoMMTContextView()
+      native.kind = KIRINO_MMT_CONTEXT_ORDINARY_UDP
+      native.value.ordinary_udp.ip_version = version
+      native.value.ordinary_udp.source_port = 1234
+      native.value.ordinary_udp.destination_port = 5678
+      withUnsafeMutableBytes(of: &native.value.ordinary_udp.source) {
+        $0.initializeMemory(as: UInt8.self, repeating: 1)
+      }
+      withUnsafeMutableBytes(of: &native.value.ordinary_udp.destination) {
+        $0.initializeMemory(as: UInt8.self, repeating: 2)
+      }
+      var plan = InformationCopyPlan()
+      let initialBytes = plan.bytes
+      plan.context(native)
+      XCTAssertGreaterThan(plan.bytes, initialBytes + 256)
+      var storage: InformationStorage? = try XCTUnwrap(
+        InformationStorage(si: si, bytes: plan.bytes))
+      var context: MMTContext? = MMTContext(native, storage: storage)
+      XCTAssertEqual(context, MMTContext(native))
+      var address: Data? = {
+        guard case .ordinaryUDP(let flow) = context else { return nil }
+        XCTAssertEqual(flow.ipVersion, version)
+        XCTAssertEqual(flow.sourcePort, 1234)
+        XCTAssertEqual(flow.destinationPort, 5678)
+        return flow.sourceAddress
+      }()
+      withUnsafeMutableBytes(of: &native.value.ordinary_udp.source) {
+        $0.initializeMemory(as: UInt8.self, repeating: 9)
+      }
+      XCTAssertNotEqual(context, MMTContext(native))
+      context = nil
+      storage = nil
+      XCTAssertEqual(address, Data(repeating: 1, count: version == 4 ? 4 : 16))
+      XCTAssertLessThan(kirino_si_available_copied_bytes(si), before)
+      address = nil
+      XCTAssertEqual(kirino_si_available_copied_bytes(si), before)
+    }
+  }
+
   private func tsDetails(
     _ value: BroadcastProgram?, file: StaticString = #filePath,
     line: UInt = #line
@@ -25,13 +71,15 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     var native = KirinoSIEventView()
     native.subject.kind = KIRINO_TRANSPORT_MMT
     native.subject.actual = true
-    native.subject.value.mmt.context_id = 42
+    native.subject.value.mmt.context.kind = KIRINO_MMT_CONTEXT_HCFB
+    native.subject.value.mmt.context.value.hcfb_cid = 42
     native.subject.value.mmt.original_network_id = 1234
     native.subject.value.mmt.tlv_stream_id = 65000
     native.subject.value.mmt.service_id = 7
     native.source.kind = KIRINO_TRANSPORT_MMT
     native.source.table_id = 0x8b
-    native.source.value.mmt.context_id = 42
+    native.source.value.mmt.context.kind = KIRINO_MMT_CONTEXT_HCFB
+    native.source.value.mmt.context.value.hcfb_cid = 42
     native.source.value.mmt.packet_id = 0x8001
     native.event_id = 9
     native.version = 2
@@ -93,9 +141,9 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
       program?.subject,
       .mmt(
         .init(
-          contextID: 42, originalNetworkID: 1234,
+          context: .hcfb(cid: 42), originalNetworkID: 1234,
           tlvStreamID: 65000, serviceID: 7)))
-    XCTAssertEqual(program?.source, .mmt(contextID: 42, packetID: 0x8001))
+    XCTAssertEqual(program?.source, .mmt(context: .hcfb(cid: 42), packetID: 0x8001))
     XCTAssertEqual(program?.association, .unresolved)
     var held: BroadcastMMTProgramDetails? = {
       if case .mmt(let details)? = program?.details { return details }
@@ -156,8 +204,11 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
         native.caption_format = KIRINO_CAPTION_FORMAT_B62
         native.caption_profile = KIRINO_CAPTION_PROFILE_UNKNOWN
         native.transport.kind = KIRINO_TRANSPORT_MMT
+        var context = KirinoMMTContextView()
+        context.kind = KIRINO_MMT_CONTEXT_HCFB
+        context.value.hcfb_cid = 42
         native.transport.value.mmt = KirinoMMTTrackView(
-          context_id: 42,
+          context: context,
           package_id: KirinoBytesView(data: packageBytes.baseAddress, size: packageBytes.count),
           asset_id: KirinoBytesView(data: assetBytes.baseAddress, size: assetBytes.count),
           packet_id: 0xf300)
@@ -171,7 +222,7 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     }
     XCTAssertEqual(transport.packageID, [0, 1, 2, 0, 4])
     XCTAssertEqual(transport.assetID, [0, 8, 0, 9])
-    XCTAssertEqual(transport.contextID, 42)
+    XCTAssertEqual(transport.context, .hcfb(cid: 42))
     XCTAssertEqual(transport.packetID, 0xf300)
     XCTAssertNil(copied.transport.tsInformation)
     XCTAssertEqual(copied.captionFormat, .b62)

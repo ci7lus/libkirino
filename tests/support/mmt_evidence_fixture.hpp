@@ -1,8 +1,24 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "input_probe_fixture.hpp"
 #include "mmt_fixture.hpp"
 
 namespace mmt_evidence_fixture {
+inline std::vector<uint8_t> ordinary(bool v6, const std::vector<uint8_t> &payload,
+                                     uint16_t source_port = 0x1234, uint8_t address = 1) {
+  auto ip = v6 ? input_test::ipv6(payload) : input_test::ipv4(payload);
+  const size_t header = v6 ? 40 : 20, source = v6 ? 8 : 12, width = v6 ? 16 : 4;
+  std::fill_n(ip.begin() + source, width * 2, 0);
+  ip[source] = address;
+  ip[source + width] = v6 ? 0xff : 239;
+  ip[header] = uint8_t(source_port >> 8);
+  ip[header + 1] = uint8_t(source_port);
+  ip[header + 2] = 0x56;
+  ip[header + 3] = 0x78;
+  input_test::seal_udp_checksums(ip);
+  return input_test::tlv(v6 ? 2 : 1, ip);
+}
+
 inline std::vector<uint8_t> compressed(uint16_t cid, uint8_t mode,
                                        const std::vector<uint8_t> &payload, uint8_t address = 1) {
   std::vector<uint8_t> bytes{uint8_t(cid >> 4), uint8_t(cid << 4), mode};
@@ -45,6 +61,7 @@ inline std::vector<uint8_t> ntp_packet(uint8_t timestamp) {
   ip[45] = 56;
   ip[48] = 0x24;
   ip[88] = timestamp;
+  input_test::seal_udp_checksums(ip);
   return mmt_fixture::tlv(2, ip);
 }
 } // namespace mmt_evidence_fixture

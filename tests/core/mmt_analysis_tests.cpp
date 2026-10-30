@@ -69,15 +69,21 @@ void feed(KirinoAnalysis *a, const std::vector<uint8_t> &wire, uint64_t offset =
 
 struct RoutedInput {
   Analysis analysis = create();
+  std::optional<bool> ordinary_v6;
   uint64_t offset = 0;
   uint32_t sequence = 1;
+
+  explicit RoutedInput(std::optional<bool> ordinary = {}) : ordinary_v6(ordinary) {}
 
   void send(std::vector<uint8_t> message, uint16_t packet, uint16_t context = 1,
             uint8_t address = 1, uint8_t mode = 0x60) {
     if (!message.empty() && message[0] == 0x80)
       mmt_information_fixture::seal(message);
-    auto bytes = mmt_evidence_fixture::compressed(
-        context, mode, mmt_fixture::signalling_mmtp(sequence++, 0, message, packet), address);
+    const auto payload = mmt_fixture::signalling_mmtp(sequence++, 0, message, packet);
+    auto bytes = mmt_evidence_fixture::compressed(context, mode, payload, address);
+    if (ordinary_v6)
+      bytes = mmt_evidence_fixture::ordinary(*ordinary_v6, payload, uint16_t(0x1234 + context),
+                                             address);
     input_test::append(bytes, mmt_fixture::tlv(0xff, {0xff, 0xff}));
     feed(analysis.get(), bytes, offset);
     offset += bytes.size();
@@ -98,6 +104,119 @@ struct RoutedInput {
     program(true, context, address, mode);
   }
 };
+
+void ordinary_udp_exposes_actual_context_in_owned_typed_views() {
+  for (const bool v6 : {false, true}) {
+    RoutedInput input(v6);
+    input.send(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0);
+    input.send(mmt_package_fixture::video_mpt(101), 0x8000);
+    input.programs();
+    input.send(mmt_fixture::mh_sdt_message(), 0xff02);
+    auto result = snapshot(input.analysis.get());
+    input.analysis.reset();
+    const auto &view = *kirino_si_snapshot_view(result.get());
+    CHECK_EQ(view.service_count, 1u);
+    CHECK_EQ(view.event_count, 1u);
+    CHECK_EQ(view.events[0].association.state, KIRINO_SI_ASSOCIATION_BOUND);
+    CHECK_EQ(view.events[0].association.service.value, view.services[0].id.value);
+    const KirinoMMTContextView contexts[] = {
+        view.services[0].transport.value.mmt.context,
+        view.services[0].components[0].transport.value.mmt.context,
+        view.events[0].source.value.mmt.context,
+        view.events[0].subject.value.mmt.context,
+        view.service_details[0].source.value.mmt.context,
+        view.programs[0].source.value.mmt.context};
+    for (const auto &context : contexts) {
+      CHECK_EQ(context.kind, KIRINO_MMT_CONTEXT_ORDINARY_UDP);
+      CHECK_EQ(context.value.ordinary_udp.ip_version, v6 ? 6u : 4u);
+      CHECK_EQ(context.value.ordinary_udp.source[0], 1u);
+      CHECK_EQ(context.value.ordinary_udp.source_port, 0x1235u);
+      CHECK_EQ(context.value.ordinary_udp.destination_port, 0x5678u);
+    }
+    const auto &evidence = *kirino_si_snapshot_mmt_evidence(result.get());
+    CHECK_EQ(evidence.flow_binding_count, 1u);
+    CHECK_EQ(evidence.mpt_observation_count, 1u);
+    CHECK_EQ(evidence.flow_bindings[0].context.kind, KIRINO_MMT_CONTEXT_ORDINARY_UDP);
+    CHECK_EQ(evidence.mpt_observations[0].transport.value.mmt.context.kind,
+             KIRINO_MMT_CONTEXT_ORDINARY_UDP);
+  }
+}
+
+void ordinary_udp_runner_reports_analysis_without_media_or_restart_claims() {
+  for (const bool v6 : {false, true}) {
+    std::vector<uint8_t> bytes;
+    for (uint32_t sequence = 1; sequence <= 3; ++sequence) {
+      const auto payload =
+          mmt_fixture::signalling_mmtp(sequence, 0, mmt_fixture::discovery_message());
+      auto ip = v6 ? input_test::ipv6(payload) : input_test::ipv4(payload);
+      input_test::seal_udp_checksums(ip);
+      input_test::append(bytes, input_test::tlv(v6 ? 2 : 1, ip));
+    }
+    input_test::pad_tlv(bytes);
+    input_test::Source source(bytes);
+    auto callbacks = source.callbacks();
+    KirinoAnalysisRequest request{};
+    request.information = KIRINO_INFO_INVENTORY | KIRINO_INFO_COMPONENTS;
+    KirinoAnalysisRun *raw = nullptr;
+    CHECK_EQ(kirino_analysis_run_create(&callbacks, &request, &raw), KIRINO_OK);
+    std::unique_ptr<KirinoAnalysisRun, decltype(&kirino_analysis_run_destroy)> run(
+        raw, kirino_analysis_run_destroy);
+    KirinoAnalysisRunState state{};
+    for (size_t step = 0; step < 128; ++step) {
+      CHECK_EQ(kirino_analysis_run_query(raw, &state), KIRINO_OK);
+      if (state.end != KIRINO_RUN_ACTIVE)
+        break;
+      CHECK_EQ(kirino_analysis_run_step(raw), KIRINO_OK);
+    }
+    CHECK_EQ(state.end, KIRINO_RUN_SATISFIED);
+    CHECK(state.format.observed_profiles & KIRINO_IDENTIFY_MMTP_V0_UDP);
+    CHECK(!state.media_backend_started);
+    KirinoAnalysisResult *result = nullptr;
+    CHECK_EQ(kirino_analysis_run_result(raw, &result), KIRINO_OK);
+    std::unique_ptr<KirinoAnalysisResult, decltype(&kirino_analysis_result_release)> owner(
+        result, kirino_analysis_result_release);
+    const auto &view = *kirino_analysis_result_view(result);
+    CHECK_EQ(view.transport_capabilities.analyze.state, KIRINO_CAPABILITY_AVAILABLE);
+    CHECK_EQ(view.transport_capabilities.decode.state, KIRINO_CAPABILITY_UNSUPPORTED);
+    CHECK_EQ(view.transport_capabilities.display.state, KIRINO_CAPABILITY_UNSUPPORTED);
+    CHECK_EQ(view.transport_capabilities.save.state, KIRINO_CAPABILITY_PENDING);
+    CHECK(view.transport_capabilities.save.reasons & KIRINO_CAPABILITY_REASON_BOOTSTRAP);
+    CHECK_EQ(kirino_si_snapshot_view(view.si)->services[0].transport.value.mmt.context.kind,
+             KIRINO_MMT_CONTEXT_ORDINARY_UDP);
+  }
+}
+
+void mixed_carriers_keep_equal_tuple_candidates_ambiguous_and_retire_omitted_packages() {
+  using namespace mmt_package_fixture;
+  for (const bool v6 : {false, true}) {
+    RoutedInput input;
+    input.send(advertised_packages(1, {{{0, 101}, foreign_location(v6 ? 2 : 1, 2)}}), 0);
+    input.ordinary_v6 = v6;
+    input.send(video_mpt(101), 0x8000, 0, 2);
+    input.ordinary_v6.reset();
+    input.programs();
+    auto bound = snapshot(input.analysis.get());
+    const auto &first = *kirino_si_snapshot_view(bound.get());
+    CHECK_EQ(first.events[0].association.state, KIRINO_SI_ASSOCIATION_BOUND);
+    CHECK_EQ(first.services[0].transport.value.mmt.context.kind, KIRINO_MMT_CONTEXT_ORDINARY_UDP);
+    input.send({}, 0, 3, 2, v6 ? 0x60 : 0x20);
+    auto ambiguous = snapshot(input.analysis.get());
+    CHECK_EQ(kirino_si_snapshot_view(ambiguous.get())->events[0].association.state,
+             KIRINO_SI_ASSOCIATION_AMBIGUOUS);
+    const auto &routes = *kirino_si_snapshot_mmt_evidence(ambiguous.get());
+    CHECK_EQ(routes.flow_binding_count, 3u);
+    CHECK_EQ(routes.flow_bindings[1].context.kind, KIRINO_MMT_CONTEXT_ORDINARY_UDP);
+    CHECK_EQ(routes.flow_bindings[2].context.kind, KIRINO_MMT_CONTEXT_HCFB);
+    CHECK_EQ(routes.flow_bindings[1].flow.source_port, routes.flow_bindings[2].flow.source_port);
+    CHECK(std::equal(std::begin(routes.flow_bindings[1].flow.source),
+                     std::end(routes.flow_bindings[1].flow.source),
+                     std::begin(routes.flow_bindings[2].flow.source)));
+    input.send(package_list(2, {}), 0);
+    auto retired = snapshot(input.analysis.get());
+    CHECK_EQ(kirino_si_snapshot_view(retired.get())->service_count, 0u);
+    CHECK_EQ(first.events[0].association.state, KIRINO_SI_ASSOCIATION_BOUND);
+  }
+}
 
 void actual_scope_roster_and_current_mpt_bind_the_same_canonical_service() {
   RoutedInput input;
@@ -178,7 +297,7 @@ void foreign_location_matches_advertised_fields_without_creating_a_source_contex
     CHECK_EQ(view.event_count, 1u);
     CHECK_EQ(view.events[0].association.state, KIRINO_SI_ASSOCIATION_BOUND);
     CHECK_EQ(view.service_count, 1u);
-    CHECK_EQ(view.services[0].transport.value.mmt.context_id, 2u);
+    CHECK_EQ(view.services[0].transport.value.mmt.context.value.hcfb_cid, 2u);
     CHECK_EQ(view.events[0].association.service.value, view.services[0].id.value);
     input.send({}, 0, 3, 2, type == 1 ? 0x20 : 0x60);
     auto ambiguous = snapshot(input.analysis.get());
@@ -475,7 +594,7 @@ void public_raw_evidence_is_owned_and_does_not_create_a_media_origin() {
   const auto *evidence = kirino_si_snapshot_mmt_evidence(result.get());
   CHECK(evidence);
   CHECK_EQ(evidence->flow_binding_count, 1u);
-  CHECK_EQ(evidence->flow_bindings[0].context_id, 1u);
+  CHECK_EQ(evidence->flow_bindings[0].context.value.hcfb_cid, 1u);
   CHECK_EQ(evidence->flow_bindings[0].flow.ip_version, 6u);
   CHECK_EQ(evidence->flow_bindings[0].generation, 1u);
   CHECK_EQ(evidence->ntp_observation_count, 1u);
@@ -1146,6 +1265,9 @@ int main(int argc, char **argv) {
   }
   if (argc != 1)
     return 2;
+  ordinary_udp_exposes_actual_context_in_owned_typed_views();
+  ordinary_udp_runner_reports_analysis_without_media_or_restart_claims();
+  mixed_carriers_keep_equal_tuple_candidates_ambiguous_and_retire_omitted_packages();
   actual_scope_roster_and_current_mpt_bind_the_same_canonical_service();
   late_header_and_rebind_require_fresh_roster_mpt_and_each_si_receipt();
   foreign_location_matches_advertised_fields_without_creating_a_source_context_service();

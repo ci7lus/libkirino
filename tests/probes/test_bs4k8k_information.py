@@ -28,7 +28,7 @@ class InformationContracts(unittest.TestCase):
                                (cls.evidence_binary, 'mmt_evidence_probe.cpp')]:
             result = subprocess.run(['xcrun', 'clang++', '-std=c++20', '-Wall', '-Wextra', '-Werror',
                         ROOT / 'tests/probes/bs4k8k' / source, '-o', binary,
-                        '-I', prefix / 'include', '-L', prefix / 'lib', '-laribtlv',
+                        '-I', prefix / 'include', '-I', ROOT / 'core/include', '-L', prefix / 'lib', '-laribtlv',
                         f'-Wl,-rpath,{prefix / "lib"}'], capture_output=True, text=True, timeout=60)
             if result.returncode:
                 raise RuntimeError(result.stderr)
@@ -47,6 +47,9 @@ class InformationContracts(unittest.TestCase):
 
     def test_full_ip_headers_expose_actual_routes(self):
         self.evidence('route')
+
+    def test_ordinary_udp_extracts_from_the_actual_flow(self):
+        self.evidence('ordinary')
 
     def test_raw_mpu_timing_precedes_media_assembly(self):
         self.evidence('timing')

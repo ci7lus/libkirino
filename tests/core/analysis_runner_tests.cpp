@@ -302,8 +302,11 @@ static void unsupported_formats_and_masks() {
   for (bool mmt : {false, true}) {
     input_test::Bytes b;
     if (mmt) {
-      for (auto seq : {1u, 2u})
-        input_test::append(b, input_test::tlv(1, input_test::ipv4(input_test::signalling(seq))));
+      for (auto seq : {1u, 2u}) {
+        auto ip = input_test::ipv4(input_test::signalling(seq));
+        input_test::seal_udp_checksums(ip);
+        input_test::append(b, input_test::tlv(1, ip));
+      }
     } else
       b = input_test::tlv(0xfe, {1, 2, 3});
     input_test::pad_tlv(b);
@@ -315,11 +318,13 @@ static void unsupported_formats_and_masks() {
     auto count = kirino::analysis::work_counts.parse;
     drive(r.get());
     auto q = state(r.get());
-    CHECK_EQ(q.end, KIRINO_RUN_UNSUPPORTED);
-    CHECK_EQ(q.unsupported & KIRINO_INFO_SERVICES, uint32_t(KIRINO_INFO_SERVICES));
+    CHECK_EQ(q.end, mmt ? KIRINO_RUN_EOF : KIRINO_RUN_UNSUPPORTED);
+    CHECK_EQ(q.unsupported & KIRINO_INFO_SERVICES, mmt ? 0u : uint32_t(KIRINO_INFO_SERVICES));
     CHECK_EQ(q.format.outer, KIRINO_OUTER_TLV);
     CHECK_EQ(q.format.inner, mmt ? KIRINO_INNER_MMT : KIRINO_INNER_UNKNOWN);
-    CHECK_EQ(kirino::analysis::work_counts.parse, count);
+    if (!mmt)
+      CHECK_EQ(kirino::analysis::work_counts.parse, count);
+    CHECK(!q.media_backend_started);
     CHECK_EQ(q.broadcast.raw_sequence, 0);
     CHECK_EQ(q.broadcast.observed_mask, 0);
     KirinoAnalysisResult *result = nullptr;
@@ -327,11 +332,11 @@ static void unsupported_formats_and_masks() {
     const auto &capabilities = kirino_analysis_result_view(result)->transport_capabilities;
     CHECK_EQ(capabilities.identify.state, KIRINO_CAPABILITY_AVAILABLE);
     if (mmt) {
-      CHECK_EQ(capabilities.analyze.state, KIRINO_CAPABILITY_UNSUPPORTED);
-      CHECK(capabilities.analyze.reasons & KIRINO_CAPABILITY_REASON_FORMAT);
+      CHECK_EQ(capabilities.analyze.state, KIRINO_CAPABILITY_AVAILABLE);
       CHECK_EQ(capabilities.decode.state, KIRINO_CAPABILITY_UNSUPPORTED);
       CHECK_EQ(capabilities.display.state, KIRINO_CAPABILITY_UNSUPPORTED);
-      CHECK_EQ(capabilities.save.state, KIRINO_CAPABILITY_UNSUPPORTED);
+      CHECK_EQ(capabilities.save.state, KIRINO_CAPABILITY_PENDING);
+      CHECK(capabilities.save.reasons & KIRINO_CAPABILITY_REASON_BOOTSTRAP);
     }
     kirino_analysis_result_release(result);
   }

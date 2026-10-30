@@ -188,6 +188,10 @@
         {
           "path": "dependencies/patches/libaribtlv/0007-route-time-evidence.patch",
           "sha256": "20b8ceb6203045cf6661f6a441a090d70e08f27aebd6c56a178142b289fe8d83"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0008-ordinary-ip-contexts.patch",
+          "sha256": "b3674c333e202d2259946b6848a7d039407ee178ef98a50fa76b2e8533e2c384"
         }
       ],
       "configure": [

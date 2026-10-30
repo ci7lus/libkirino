@@ -40,7 +40,9 @@ static void logical_scope_is_not_a_transport_number() {
   CHECK(ts.value);
   const KirinoObservationID observation{{11}, 1};
   CHECK_EQ(ids.begin_mmt_observation(2, observation), KIRINO_OK);
-  const std::array<MMTServiceKey, 3> services{{{7, {0, 42}}, {8, {0, 42}}, {7, {0, 42, 0}}}};
+  const std::array<MMTServiceKey, 3> services{{{kirino::mmt::HcfbContext{7}, {0, 42}},
+                                               {kirino::mmt::HcfbContext{8}, {0, 42}},
+                                               {kirino::mmt::HcfbContext{7}, {0, 42, 0}}}};
   std::array<uint64_t, 3> values{};
   std::array<MMTTrackKey, 3> tracks{
       {{services[0], {0, 42}}, {services[1], {0, 42}}, {services[2], {0, 42}}}};
@@ -68,7 +70,7 @@ static void logical_scope_is_not_a_transport_number() {
 static void fresh_mpt_removal_starts_a_new_incarnation() {
   Identities ids({21});
   ids.attach(1);
-  MMTServiceKey service{1, {1}};
+  MMTServiceKey service{kirino::mmt::HcfbContext{1}, {1}};
   MMTTrackKey track{service, {2}};
   KirinoObservationID first{{21}, 1}, next{{21}, 2};
   CHECK_EQ(ids.begin_mmt_observation(1, first), KIRINO_OK);
@@ -84,7 +86,7 @@ static void seek_rebinds_eligibility_without_losing_selection() {
   Identities ids({13});
   ids.attach(1);
   ids.attach(2);
-  MMTServiceKey service{1, {0, 1}};
+  MMTServiceKey service{kirino::mmt::HcfbContext{1}, {0, 1}};
   MMTTrackKey track{service, {0, 7}};
   KirinoObservationID first{{13}, 1}, next{{13}, 2};
   CHECK_EQ(ids.begin_mmt_observation(1, first), KIRINO_OK);
@@ -123,12 +125,12 @@ static void oversized_and_inconsistent_updates_are_atomic() {
   ids.attach(1);
   const KirinoObservationID observation{{14}, 1};
   CHECK_EQ(ids.begin_mmt_observation(1, observation), KIRINO_OK);
-  MMTServiceKey service{1, {1}};
+  MMTServiceKey service{kirino::mmt::HcfbContext{1}, {1}};
   MMTTrackKey track{service, {2}};
   CHECK_EQ(publish(ids, 1, observation, {{service, MMTMptProof{std::span(&track, 1), 1}}}),
            KIRINO_OK);
   const auto before = ids.mmt_track(1, track).id.value;
-  MMTTrackKey foreign{{2, {1}}, {2}};
+  MMTTrackKey foreign{{kirino::mmt::HcfbContext{2}, {1}}, {2}};
   CHECK_EQ(publish(ids, 1, observation, {{service, MMTMptProof{std::span(&foreign, 1), 2}}}),
            KIRINO_INVALID_DATA);
   MMTTrackKey huge{service, std::vector<uint8_t>(1025, 0)};
@@ -155,7 +157,7 @@ static void transport_entry_and_retained_name_limits_are_shared() {
   ids.pmt(1, 1, 1, std::span(&component, 1), 0);
   const KirinoObservationID observation{{15}, 1};
   CHECK_EQ(ids.begin_mmt_observation(1, observation), KIRINO_OK);
-  MMTServiceKey service{1, {1}};
+  MMTServiceKey service{kirino::mmt::HcfbContext{1}, {1}};
   std::vector<MMTTrackKey> tracks;
   for (unsigned i = 0; i < 256; ++i)
     tracks.push_back({service, {uint8_t(i >> 8), uint8_t(i)}});
@@ -199,7 +201,7 @@ static void allocation_failure_does_not_publish_a_partial_roster() {
   ids.attach(1);
   const KirinoObservationID observation{{17}, 1};
   CHECK_EQ(ids.begin_mmt_observation(1, observation), KIRINO_OK);
-  MMTServiceKey service{1, std::vector<uint8_t>(13, 3)};
+  MMTServiceKey service{kirino::mmt::HcfbContext{1}, std::vector<uint8_t>(13, 3)};
   MMTTrackKey track{service, {4}};
   CHECK_EQ(publish(ids, 1, observation, {{service, MMTMptProof{std::span(&track, 1), 10}}}),
            KIRINO_OK);
@@ -225,7 +227,8 @@ static void complete_observer_inventory_retains_only_listed_memberships() {
   const KirinoObservationID observation{{31}, 1};
   CHECK_EQ(ids.begin_mmt_observation(1, observation), KIRINO_OK);
   CHECK_EQ(ids.begin_mmt_observation(2, observation), KIRINO_OK);
-  const MMTServiceKey a{7, {0, 101}}, b{7, {0, 102}}, c{8, {0, 103}};
+  const MMTServiceKey a{kirino::mmt::HcfbContext{7}, {0, 101}},
+      b{kirino::mmt::HcfbContext{7}, {0, 102}}, c{kirino::mmt::HcfbContext{8}, {0, 103}};
   const MMTTrackKey ta{a, {1}}, tb{b, {1}}, tc{c, {1}};
   const MMTDesiredService acquired_a{a, MMTMptProof{std::span(&ta, 1), 10}};
   const MMTDesiredService acquired_b{b, MMTMptProof{std::span(&tb, 1), 20}};
@@ -273,7 +276,7 @@ static void package_roster_refusal_preserves_proofs_and_parent_admission() {
     ids.attach(1);
     const KirinoObservationID observation{{32}, 1};
     CHECK_EQ(ids.begin_mmt_observation(1, observation), KIRINO_OK);
-    const MMTServiceKey service{7, std::vector<uint8_t>(13, 1)};
+    const MMTServiceKey service{kirino::mmt::HcfbContext{7}, std::vector<uint8_t>(13, 1)};
     const MMTTrackKey track{service, {2}};
     CHECK_EQ(publish(ids, 1, observation, {{service, MMTMptProof{std::span(&track, 1), 10}}}),
              KIRINO_OK);
@@ -306,7 +309,8 @@ static void waiting_memberships_cannot_be_evicted_as_unowned_cache() {
   const KirinoObservationID observation{{33}, 1};
   CHECK_EQ(ids.begin_mmt_observation(1, observation), KIRINO_OK);
   CHECK_EQ(ids.begin_mmt_observation(2, observation), KIRINO_OK);
-  const MMTServiceKey a{1, {0, 101}}, b{1, {0, 102}};
+  const MMTServiceKey a{kirino::mmt::HcfbContext{1}, {0, 101}},
+      b{kirino::mmt::HcfbContext{1}, {0, 102}};
   const MMTTrackKey track{a, {1}};
   CHECK_EQ(publish(ids, 1, observation, {{a, MMTMptProof{std::span(&track, 1), 10}}}), KIRINO_OK);
   const auto original = ids.mmt_track(1, track).id.value;
@@ -328,7 +332,8 @@ static void prepared_inventory_aborts_and_commits_owned_proof_atomically() {
   const KirinoObservationID observation{{34}, 1};
   CHECK_EQ(ids.begin_mmt_observation(1, observation), KIRINO_OK);
   CHECK_EQ(ids.begin_mmt_observation(2, observation), KIRINO_OK);
-  const MMTServiceKey a{1, {0, 101}}, b{2, {0, 102}};
+  const MMTServiceKey a{kirino::mmt::HcfbContext{1}, {0, 101}},
+      b{kirino::mmt::HcfbContext{2}, {0, 102}};
   const MMTTrackKey ta{a, {1}}, tb{b, {2}};
   for (const auto owner : {1, 2})
     CHECK_EQ(publish(ids, owner, observation, {{a, MMTMptProof{std::span(&ta, 1), 10}}}),

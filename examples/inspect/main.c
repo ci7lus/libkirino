@@ -83,6 +83,25 @@ static void hex_bytes(FILE *f, KirinoBytesView bytes) {
   fputc('"', f);
 }
 
+static void mmt_context(FILE *f, KirinoMMTContextView context) {
+  fputs("\"context\":{", f);
+  if (context.kind == KIRINO_MMT_CONTEXT_HCFB) {
+    fprintf(f, "\"kind\":\"hcfb\",\"cid\":%u", context.value.hcfb_cid);
+  } else if (context.kind == KIRINO_MMT_CONTEXT_ORDINARY_UDP) {
+    const KirinoMMTNetworkFlow flow = context.value.ordinary_udp;
+    const size_t width = flow.ip_version == 4 ? 4 : 16;
+    fprintf(f, "\"kind\":\"ordinary_udp\",\"ip_version\":%u,\"source_hex\":", flow.ip_version);
+    hex_bytes(f, (KirinoBytesView){flow.source, width});
+    fputs(",\"destination_hex\":", f);
+    hex_bytes(f, (KirinoBytesView){flow.destination, width});
+    fprintf(f, ",\"source_port\":%u,\"destination_port\":%u", flow.source_port,
+            flow.destination_port);
+  } else {
+    fputs("\"kind\":\"unknown\"", f);
+  }
+  fputs("},", f);
+}
+
 static void subject(FILE *f, KirinoSISubjectView key, KirinoSISourceView source) {
   if (key.kind == KIRINO_TRANSPORT_TS) {
     fprintf(f,
@@ -94,9 +113,10 @@ static void subject(FILE *f, KirinoSISubjectView key, KirinoSISourceView source)
     fprintf(f,
             "\"transport\":\"mmt\",\"original_network_id\":%u,"
             "\"tlv_stream_id\":%u,\"service_id\":%u,"
-            "\"context_id\":%u,\"packet_id\":%u,",
+            "\"packet_id\":%u,",
             key.value.mmt.original_network_id, key.value.mmt.tlv_stream_id,
-            key.value.mmt.service_id, source.value.mmt.context_id, source.value.mmt.packet_id);
+            key.value.mmt.service_id, source.value.mmt.packet_id);
+    mmt_context(f, source.value.mmt.context);
   } else {
     fputs("\"transport\":\"unknown\",", f);
   }
@@ -119,8 +139,9 @@ static void details(FILE *f, const char *reason, const KirinoSISnapshotView *v) 
     if (service->transport.kind == KIRINO_TRANSPORT_TS) {
       fprintf(f, "\"transport\":\"ts\",\"service_id\":%u,", service->transport.value.ts.service_id);
     } else if (service->transport.kind == KIRINO_TRANSPORT_MMT) {
-      fprintf(f, "\"transport\":\"mmt\",\"context_id\":%u,\"package_id_hex\":",
-              service->transport.value.mmt.context_id);
+      fputs("\"transport\":\"mmt\",", f);
+      mmt_context(f, service->transport.value.mmt.context);
+      fputs("\"package_id_hex\":", f);
       hex_bytes(f, service->transport.value.mmt.package_id);
       fputc(',', f);
     }

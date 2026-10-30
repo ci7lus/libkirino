@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "../../support/check.hpp"
+#include "../../support/input_probe_fixture.hpp"
 #include "../../support/mmt_evidence_fixture.hpp"
 #include "../../support/mmt_package_fixture.hpp"
 #include <aribtlv/demuxer.hpp>
@@ -14,6 +15,7 @@ struct Sink final : aribtlv::Sink {
   std::optional<uint16_t> tag;
   std::vector<aribtlv::FlowBinding> bindings;
   std::vector<aribtlv::NtpObservation> ntp;
+  bool require_binding = false;
   aribtlv::storage::Vector<aribtlv::AssetTiming> timing;
 
   void onService(const aribtlv::ServiceInfo &) override {}
@@ -31,6 +33,8 @@ struct Sink final : aribtlv::Sink {
   void onNtpObservation(const aribtlv::NtpObservation &value) override { ntp.push_back(value); }
 
   void onMptSnapshot(const aribtlv::MptSnapshot &value) override {
+    if (require_binding)
+      CHECK(!bindings.empty());
     ++snapshots;
     CHECK_EQ(value.tracks.size(), 1u);
     tag = value.tracks[0].component_tag;
@@ -86,7 +90,7 @@ void full_headers_expose_actual_routes() {
         compressed(0x123, uint8_t(mode), mmt_fixture::signalling_mmtp(1, 0, message, 0x8000));
     finish_packet(parser, bytes);
     CHECK_EQ(sink.bindings.size(), 1u);
-    CHECK_EQ(sink.bindings[0].context_id, 0x123u);
+    CHECK(sink.bindings[0].context == aribtlv::TransportContext{aribtlv::HcfbContext{0x123}});
     CHECK_EQ(sink.bindings[0].flow.ip_version, mode == 0x20 ? 4u : 6u);
     CHECK_EQ(sink.bindings[0].flow.source[0], 1u);
     CHECK_EQ(sink.bindings[0].flow.source_port, 0x1234u);
@@ -99,6 +103,143 @@ void full_headers_expose_actual_routes() {
     CHECK_EQ(sink.bindings.size(), 1u);
     CHECK_EQ(sink.snapshots, 2u);
     CHECK_EQ(sink.units, 0u);
+  }
+}
+
+void ordinary_udp_extracts_from_the_actual_flow() {
+  for (const bool v6 : {false, true}) {
+    Sink sink;
+    sink.require_binding = true;
+    aribtlv::Limits limits;
+    limits.collection_policy = aribtlv::CollectionPolicy::Playback;
+    limits.collect_application_resources = false;
+    aribtlv::Demuxer parser(sink, limits);
+    std::vector<uint8_t> wire;
+    const auto add = [&](const std::vector<uint8_t> &payload) {
+      auto ip = v6 ? input_test::ipv6(payload) : input_test::ipv4(payload);
+      input_test::seal_udp_checksums(ip);
+      input_test::append(wire, input_test::tlv(v6 ? 2 : 1, ip));
+    };
+    add(mmt_fixture::signalling_mmtp(1, 0, mmt_package_fixture::video_mpt(101), 0x8000));
+    for (uint32_t i = 0; i < 3; ++i) {
+      const std::vector<uint8_t> mfu = i == 1 ? std::vector<uint8_t>{0, 0, 0, 3, 0x02, 0x01, 0x80}
+                                              : std::vector<uint8_t>{0, 0, 0, 2, 0x46, 0x01};
+      add(mmt_fixture::mmtp_packet(0xf300, i + 1, 100U << 16U, i == 0,
+                                   mmt_fixture::mpu_payload(1, mfu)));
+    }
+    finish_packet(parser, wire);
+    parser.flush();
+    CHECK_EQ(sink.bindings.size(), 1u);
+    CHECK(std::holds_alternative<aribtlv::OrdinaryUdpContext>(sink.bindings[0].context));
+    CHECK(std::get<aribtlv::OrdinaryUdpContext>(sink.bindings[0].context).flow ==
+          sink.bindings[0].flow);
+    CHECK(!sink.bindings[0].compressed_mode);
+    CHECK_EQ(sink.bindings[0].flow.ip_version, v6 ? 6u : 4u);
+    CHECK_EQ(sink.bindings[0].input_offset, 0u);
+    CHECK_EQ(sink.bindings[0].flow.source_port, 0x1234u);
+    CHECK_EQ(sink.bindings[0].flow.destination_port, 5000u);
+    CHECK_EQ(sink.snapshots, 1u);
+    CHECK_GT(sink.units, 0u);
+  }
+}
+
+void ordinary_udp_validates_before_admission() {
+  for (const bool v6 : {false, true}) {
+    for (unsigned defect = 0; defect < 9; ++defect) {
+      Sink sink;
+      aribtlv::Limits limits;
+      limits.collection_policy = aribtlv::CollectionPolicy::Information;
+      limits.max_contexts = 1;
+      aribtlv::Demuxer parser(sink, limits);
+      const auto message =
+          mmt_fixture::signalling_mmtp(1, 0, mmt_package_fixture::video_mpt(101), 0x8000);
+      auto ip = v6 ? input_test::ipv6(message) : input_test::ipv4(message);
+      const auto header = v6 ? 40u : 20u;
+      if (defect == 7 && !v6) {
+        ip.insert(ip.begin() + 20, {1, 1, 1, 0});
+        ip[0] = 0x46;
+        ip[2] = uint8_t(ip.size() >> 8);
+        ip[3] = uint8_t(ip.size());
+      }
+      input_test::seal_udp_checksums(ip);
+      if (defect == 1)
+        ip.back() ^= 1;
+      if (defect == 2)
+        ip[header + 6] = ip[header + 7] = 0;
+      if (defect == 3)
+        ip[v6 ? 8 : 12] ^= 1;
+      if (defect == 4)
+        ip[v6 ? 6 : 9] = 6;
+      if (defect == 5)
+        ip[header + 5] ^= 1;
+      if (defect == 6)
+        ip[v6 ? 5 : 3] ^= 1;
+      if (defect == 8) {
+        if (v6)
+          ip[6] = 44;
+        else {
+          ip[6] = 0x20;
+          input_test::seal_udp_checksums(ip);
+        }
+      }
+      finish_packet(parser, input_test::tlv(v6 ? 2 : 1, ip));
+      const bool accepted = defect == 0 || defect == 7 || (defect == 2 && !v6);
+      CHECK_EQ(sink.snapshots, size_t(accepted));
+      CHECK_EQ(sink.bindings.size(), size_t(accepted));
+      if (!accepted) {
+        auto valid = v6 ? input_test::ipv6(message) : input_test::ipv4(message);
+        input_test::seal_udp_checksums(valid);
+        finish_packet(parser, input_test::tlv(v6 ? 2 : 1, valid));
+        CHECK_EQ(sink.snapshots, 1u);
+        CHECK_EQ(sink.bindings.size(), 1u);
+        CHECK_GT(sink.bindings[0].input_offset, 0u);
+        CHECK_EQ(sink.resource_errors, 0u);
+      }
+    }
+  }
+}
+
+void ordinary_udp_keeps_flow_assembly_and_capacity_separate() {
+  for (const bool v6 : {false, true}) {
+    Sink sink;
+    aribtlv::Limits limits;
+    limits.collection_policy = aribtlv::CollectionPolicy::Information;
+    limits.max_contexts = 2;
+    aribtlv::Demuxer parser(sink, limits);
+    const auto message = mmt_package_fixture::video_mpt(101);
+    const auto split = message.size() / 2;
+    const auto send = [&](uint16_t port, uint32_t sequence, uint8_t flags,
+                          const std::vector<uint8_t> &part) {
+      const auto payload = mmt_fixture::signalling_mmtp(sequence, flags, part, 0x8000);
+      auto ip = v6 ? input_test::ipv6(payload) : input_test::ipv4(payload);
+      const auto header = v6 ? 40u : 20u;
+      ip[header] = uint8_t(port >> 8);
+      ip[header + 1] = uint8_t(port);
+      input_test::seal_udp_checksums(ip);
+      finish_packet(parser, input_test::tlv(v6 ? 2 : 1, ip));
+    };
+    send(1000, 1, 0x40, {message.begin(), message.begin() + split});
+    send(2000, 2, 0xc0, {message.begin() + split, message.end()});
+    CHECK_EQ(sink.snapshots, 0u);
+    CHECK_EQ(sink.bindings.size(), 2u);
+    send(1000, 2, 0xc0, {message.begin() + split, message.end()});
+    CHECK_EQ(sink.snapshots, 1u);
+    CHECK_EQ(sink.bindings.size(), 2u);
+    finish_packet(parser, compressed(1, 0x61, mmt_fixture::signalling_mmtp(1, 0, message, 0x8000)));
+    CHECK_EQ(sink.snapshots, 1u);
+    CHECK_GT(sink.resource_errors, 0u);
+    parser.reset();
+    send(3000, 1, 0, message);
+    CHECK_EQ(sink.snapshots, 2u);
+    CHECK_EQ(sink.bindings.size(), 3u);
+    const auto selected = sink.bindings.back().context;
+    parser.selectService(selected);
+    send(4000, 1, 0, message);
+    CHECK_EQ(sink.snapshots, 2u);
+    CHECK_EQ(sink.bindings.size(), 3u);
+    send(3000, 1, 0, message);
+    CHECK_EQ(sink.snapshots, 3u);
+    CHECK_EQ(sink.bindings.size(), 4u);
   }
 }
 
@@ -233,6 +374,7 @@ void ntp_has_raw_provenance_without_media() {
     ip[header + 48] = 0xec;
     ip[header + 52] = 0x80;
     const auto type = version == 4 ? 1 : 2;
+    input_test::seal_udp_checksums(ip);
     finish_packet(parser, mmt_fixture::tlv(uint8_t(type), ip));
     CHECK_EQ(sink.ntp.size(), 1u);
     CHECK_EQ(sink.ntp[0].flow.ip_version, version);
@@ -241,15 +383,18 @@ void ntp_has_raw_provenance_without_media() {
     CHECK_EQ(sink.ntp[0].header[44], 0x80u);
     CHECK_EQ(sink.ntp[0].input_offset, 0u);
     ip[header + 48] = ip[header + 52] = 0;
+    input_test::seal_udp_checksums(ip);
     finish_packet(parser, mmt_fixture::tlv(uint8_t(type), ip));
     CHECK_EQ(sink.ntp.size(), 2u);
     CHECK_EQ(sink.ntp[1].header[40], 0u);
     CHECK_GT(sink.ntp[1].input_offset, 0u);
     ip[header + 8] = 0x21;
+    input_test::seal_udp_checksums(ip);
     finish_packet(parser, mmt_fixture::tlv(uint8_t(type), ip));
     CHECK_EQ(sink.ntp.size(), 2u);
     ip[header + 8] = 0x24;
     ip[header + 5] = 55;
+    input_test::seal_udp_checksums(ip);
     finish_packet(parser, mmt_fixture::tlv(uint8_t(type), ip));
     CHECK_EQ(sink.ntp.size(), 2u);
     CHECK_EQ(sink.snapshots, 0u);
@@ -334,7 +479,11 @@ int main(int argc, char **argv) {
     tag_presence();
   else if (std::string_view(argv[1]) == "route")
     full_headers_expose_actual_routes();
-  else if (std::string_view(argv[1]) == "timing")
+  else if (std::string_view(argv[1]) == "ordinary") {
+    ordinary_udp_extracts_from_the_actual_flow();
+    ordinary_udp_validates_before_admission();
+    ordinary_udp_keeps_flow_assembly_and_capacity_separate();
+  } else if (std::string_view(argv[1]) == "timing")
     information_timing_precedes_media();
   else if (std::string_view(argv[1]) == "ntp")
     ntp_has_raw_provenance_without_media();

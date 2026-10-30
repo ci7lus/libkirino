@@ -57,8 +57,8 @@ public struct BroadcastBytes: @unchecked Sendable {
   }
   public func copy() throws -> Data {
     guard count > 0 else { return Data() }
-    return broadcastData(
-      pointer: pointer, count: count, storage: try owner.reserve(count + broadcastCopyPrefix))
+    return informationData(
+      pointer: pointer, count: count, storage: try owner.reserve(count + informationCopyPrefix))
   }
 }
 public struct BroadcastCatalogDescriptor: Sendable {

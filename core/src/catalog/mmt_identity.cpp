@@ -230,7 +230,7 @@ KirinoStatus Identities::prepare_mmt_inventory(uint64_t owner, KirinoObservation
   });
 }
 
-void Identities::invalidate_mmt_context(uint64_t owner, uint32_t context) noexcept {
+void Identities::invalidate_mmt_context(uint64_t owner, const mmt::ContextKey &context) noexcept {
   std::lock_guard lock(mutex);
   const auto observer = mmt_state.observers.find(owner);
   if (observer == mmt_state.observers.end())

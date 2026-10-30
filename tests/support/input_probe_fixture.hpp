@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <span>
 #include <vector>
 
 namespace input_test {
@@ -99,6 +100,37 @@ inline Bytes ipv6(const Bytes &payload) {
   result[45] = uint8_t(udp);
   append(result, payload);
   return result;
+}
+
+inline void seal_udp_checksums(Bytes &packet, bool include_udp = true) {
+  const bool v4 = packet[0] >> 4 == 4;
+  const size_t header = v4 ? size_t(packet[0] & 15) * 4 : 40;
+  CHECK(packet.size() >= header + 8);
+  const auto add = [](uint32_t sum, std::span<const uint8_t> bytes) {
+    for (size_t i = 0; i < bytes.size(); i += 2)
+      sum += uint32_t(bytes[i]) << 8 | (i + 1 < bytes.size() ? bytes[i + 1] : 0);
+    return sum;
+  };
+  const auto finish = [](uint32_t sum) {
+    while (sum >> 16)
+      sum = (sum & 0xffff) + (sum >> 16);
+    return uint16_t(~sum);
+  };
+  packet[header + 6] = packet[header + 7] = 0;
+  if (include_udp) {
+    uint32_t sum = uint32_t(packet.size() - header) + 17;
+    sum = add(sum, std::span(packet).subspan(v4 ? 12 : 8, v4 ? 8 : 32));
+    const auto checksum = finish(add(sum, std::span(packet).subspan(header)));
+    const auto encoded = checksum ? checksum : uint16_t(0xffff);
+    packet[header + 6] = uint8_t(encoded >> 8);
+    packet[header + 7] = uint8_t(encoded);
+  }
+  if (v4) {
+    packet[10] = packet[11] = 0;
+    const auto checksum = finish(add(0, std::span(packet).first(header)));
+    packet[10] = uint8_t(checksum >> 8);
+    packet[11] = uint8_t(checksum);
+  }
 }
 
 inline Bytes compressed(uint16_t cid, uint8_t type, const Bytes &payload) {

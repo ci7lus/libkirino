@@ -310,7 +310,8 @@ void ambiguous_retarget_keeps_the_old_logical_target_until_unique_actual_proof()
   CHECK_EQ(input.send({}, 0, 2, 6), KIRINO_OK);
   const auto retargeted = input.parser.information();
   CHECK_EQ(retargeted->inventory->services.size(), 1u);
-  CHECK_EQ(retargeted->inventory->services[0].transport.context, 3u);
+  CHECK((retargeted->inventory->services[0].transport.context) ==
+        kirino::mmt::ContextKey{kirino::mmt::HcfbContext{3}});
   CHECK(retargeted->inventory->services[0].id.value != service);
   CHECK_EQ(retargeted->inventory->tracks.size(), 1u);
 }
@@ -342,7 +343,8 @@ void last_omission_clears_hidden_candidates_as_well_as_the_published_target() {
   CHECK_EQ(input.send(advertised, 0, 1, 1), KIRINO_OK);
   const auto pending = input.parser.information();
   CHECK_EQ(pending->inventory->services.size(), 1u);
-  CHECK_EQ(pending->inventory->services[0].transport.context, 3u);
+  CHECK((pending->inventory->services[0].transport.context) ==
+        kirino::mmt::ContextKey{kirino::mmt::HcfbContext{3}});
   CHECK(!pending->inventory->services[0].mpt_acquired);
   CHECK(pending->inventory->tracks.empty());
   CHECK_EQ(input.send(video_mpt(101), 0x8000, 3, 2), KIRINO_OK);

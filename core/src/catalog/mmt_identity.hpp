@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "mmt/context.hpp"
 #include <compare>
 #include <cstdint>
 #include <optional>
@@ -8,7 +9,7 @@
 
 namespace kirino::catalog {
 struct MMTServiceKey {
-  uint32_t context;
+  mmt::ContextKey context;
   std::vector<uint8_t> package;
   auto operator<=>(const MMTServiceKey &) const = default;
 };

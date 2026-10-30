@@ -4,13 +4,6 @@
 
 namespace kirino::mmt {
 namespace {
-UdpFlow flow(const aribtlv::UdpFlow &value) {
-  if (value.ip_version != 4 && value.ip_version != 6)
-    throw api::Error{KIRINO_INVALID_DATA};
-  return {value.ip_version, value.source, value.destination, value.source_port,
-          value.destination_port};
-}
-
 void charge(size_t &cost, size_t count, size_t width, const Limits &limits) {
   if (cost > limits.max_metadata_bytes ||
       (width && count > (limits.max_metadata_bytes - cost) / width))
@@ -55,11 +48,12 @@ void replace(auto &values, auto value, auto matches) {
 } // namespace
 
 void Catalog::accept_flow(const aribtlv::FlowBinding &value) {
-  const auto tuple = flow(value.flow);
+  const auto context = from_provider(value.context);
+  const auto tuple = from_provider(value.flow);
   const FlowBinding *previous = nullptr;
   if (current_)
     for (const auto &entry : current_->flows)
-      if (entry->context_id == value.context_id)
+      if (entry->context == context)
         previous = entry.get();
   if (previous && previous->flow == tuple)
     return;
@@ -71,14 +65,14 @@ void Catalog::accept_flow(const aribtlv::FlowBinding &value) {
   auto reservation = budget_.reserve(StorageKind::catalog, sizeof(FlowBinding) + 256);
   auto binding = std::make_shared<FlowBinding>();
   binding->reservation_ = std::move(reservation);
-  binding->context_id = value.context_id;
+  binding->context = context;
   binding->flow = tuple;
   binding->generation = generation + 1;
   binding->observed_offset = value.input_offset;
   auto next = updated_root(Change::route);
   if (previous)
     for (auto &[key, pending] : pending_)
-      if (key.source.context_id == value.context_id) {
+      if (key.source.context == context) {
         pending = {};
         for (const auto &program : current_->programs)
           if (program->subject == key)
@@ -100,7 +94,7 @@ void Catalog::accept_flow(const aribtlv::FlowBinding &value) {
     inventory->tracks.reserve(old.tracks.size());
     for (const auto &service : old.services) {
       auto copy = service;
-      if (copy.transport.context == value.context_id) {
+      if (copy.transport.context == context) {
         copy.mpt_acquired = false;
         copy.mpt_source_packet.reset();
         copy.unsupported_assets = 0;
@@ -109,17 +103,17 @@ void Catalog::accept_flow(const aribtlv::FlowBinding &value) {
       inventory->services.push_back(std::move(copy));
     }
     for (const auto &track : old.tracks)
-      if (track->data.transport.service.context != value.context_id)
+      if (track->data.transport.service.context != context)
         inventory->tracks.push_back(track);
     next->inventory = std::move(inventory);
   }
   replace(next->flows, std::move(binding),
-          [&](const auto &old) { return old->context_id == value.context_id; });
+          [&](const auto &old) { return old->context == context; });
   current_ = std::move(next);
 }
 
 void Catalog::accept_ntp(const aribtlv::NtpObservation &value) {
-  const auto tuple = flow(value.flow);
+  const auto tuple = from_provider(value.flow);
   const NtpObservation *previous = nullptr;
   if (current_)
     for (const auto &entry : current_->ntp)
@@ -141,13 +135,14 @@ void Catalog::accept_ntp(const aribtlv::NtpObservation &value) {
 }
 
 void Catalog::accept_mpt(const aribtlv::MptSnapshot &value, KirinoServiceID id) {
+  const auto context = from_provider(value.context);
   if (!id.value || id.source.value != observation_.source.value)
     throw api::Error{KIRINO_INVALID_DATA};
   uint64_t generation = 0;
   const MptEvidence *previous = nullptr;
   if (current_) {
     for (const auto &entry : current_->flows)
-      if (entry->context_id == value.context_id)
+      if (entry->context == context)
         generation = entry->generation;
     for (const auto &entry : current_->mpt_evidence)
       if (entry->id.value == id.value)
@@ -178,7 +173,7 @@ void Catalog::accept_mpt(const aribtlv::MptSnapshot &value, KirinoServiceID id) 
   auto evidence = std::make_shared<MptEvidence>();
   evidence->reservation_ = std::move(reservation);
   evidence->id = id;
-  evidence->service.context = value.context_id;
+  evidence->service.context = context;
   evidence->service.package.assign(value.package_id.begin(), value.package_id.end());
   evidence->source_packet_id = value.source_packet_id;
   evidence->version = value.version;
@@ -220,9 +215,10 @@ KirinoStatus Catalog::accept(const aribtlv::FlowBinding &value) {
     return KIRINO_OK;
   });
   if (result == KIRINO_LIMIT)
-    route_issues_.record(value.context_id, value.input_offset, KIRINO_ACQUISITION_REASON_LIMIT);
+    route_issues_.record(from_provider(value.context), value.input_offset,
+                         KIRINO_ACQUISITION_REASON_LIMIT);
   else if (result == KIRINO_OK)
-    route_issues_.published(value.context_id);
+    route_issues_.published(from_provider(value.context));
   refresh_state();
   return result;
 }
@@ -230,7 +226,7 @@ KirinoStatus Catalog::accept(const aribtlv::FlowBinding &value) {
 KirinoStatus Catalog::accept(const aribtlv::NtpObservation &value) {
   UdpFlow tuple;
   const auto result = api::boundary([&] {
-    tuple = flow(value.flow);
+    tuple = from_provider(value.flow);
     accept_ntp(value);
     return KIRINO_OK;
   });

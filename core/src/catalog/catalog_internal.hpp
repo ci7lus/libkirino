@@ -121,7 +121,7 @@ public:
                                      std::unique_ptr<PreparedMMTInventory> &);
   TrackProof track(uint64_t, TrackKey) const;
   KirinoStatus begin_mmt_observation(uint64_t, KirinoObservationID);
-  void invalidate_mmt_context(uint64_t, uint32_t) noexcept;
+  void invalidate_mmt_context(uint64_t, const mmt::ContextKey &) noexcept;
   void invalidate_mmt_service(uint64_t, const MMTServiceKey &) noexcept;
   KirinoServiceID mmt_service(uint64_t, const MMTServiceKey &) const;
   TrackProof mmt_track(uint64_t, const MMTTrackKey &) const;

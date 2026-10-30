@@ -151,16 +151,20 @@ static void bounded_duration_does_not_seek_or_guess() {
   CHECK_EQ(s.seek_calls, 0u);
 }
 
-static void unimplemented_profiles_keep_identification_without_starting_media() {
+static void classified_profiles_keep_analysis_independent_of_media() {
   for (unsigned profile : {0, 1, 2}) {
     input_test::Bytes b;
     if (profile) {
       for (auto seq : {1u, 2u}) {
         const auto packet = input_test::signalling(seq);
-        input_test::append(
-            b, profile == 1
-                   ? input_test::tlv(1, input_test::ipv4(packet))
-                   : input_test::tlv(3, input_test::compressed(1, seq == 1 ? 0x60 : 0x61, packet)));
+        if (profile == 1) {
+          auto ip = input_test::ipv4(packet);
+          input_test::seal_udp_checksums(ip);
+          input_test::append(b, input_test::tlv(1, ip));
+        } else {
+          input_test::append(
+              b, input_test::tlv(3, input_test::compressed(1, seq == 1 ? 0x60 : 0x61, packet)));
+        }
       }
     } else
       b = input_test::tlv(0xfe, {1, 2, 3});
@@ -171,9 +175,8 @@ static void unimplemented_profiles_keep_identification_without_starting_media() 
     r.information = KIRINO_INFO_TRACKS | KIRINO_INFO_SERVICES;
     KirinoAnalysisRunState q{};
     auto result = run(s.callbacks(), r, q);
-    CHECK_EQ(q.end, profile == 2 ? KIRINO_RUN_EOF : KIRINO_RUN_UNSUPPORTED);
-    CHECK_EQ(q.unsupported & KIRINO_INFO_SERVICES,
-             profile == 2 ? 0u : uint32_t(KIRINO_INFO_SERVICES));
+    CHECK_EQ(q.end, profile ? KIRINO_RUN_EOF : KIRINO_RUN_UNSUPPORTED);
+    CHECK_EQ(q.unsupported & KIRINO_INFO_SERVICES, profile ? 0u : uint32_t(KIRINO_INFO_SERVICES));
     CHECK(q.unsupported & KIRINO_INFO_TRACKS);
     CHECK(!q.media_backend_started);
     CHECK(!kirino_analysis_result_view(result.get())->media);
@@ -202,7 +205,7 @@ int main() {
     duration_request_preserves_dual_mono_headers();
     sequential_duration_requires_packet_eof();
     bounded_duration_does_not_seek_or_guess();
-    unimplemented_profiles_keep_identification_without_starting_media();
+    classified_profiles_keep_analysis_independent_of_media();
     missing_media_timestamps_stay_unknown_at_eof();
     std::cout << "media_analysis: 7/7 passed\n";
   } catch (const std::exception &e) {

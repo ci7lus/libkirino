@@ -27,6 +27,8 @@ enum SIValueProjector {
       plan.content(BroadcastServiceContent.self, count: v.service_details_count + v.service_count)
       plan.array(v.service_details, v.service_details_count)
       for s in buffer(v.service_details, v.service_details_count) {
+        plan.subject(s.subject)
+        plan.source(s.source)
         plan.text(s.provider)
         plan.text(s.name)
       }
@@ -45,6 +47,10 @@ enum SIValueProjector {
       for e in buffer(v.events, v.event_count) { plan.event(e) }
     }
     plan.array(v.programs, v.program_count)
+    for program in buffer(v.programs, v.program_count) {
+      plan.subject(program.subject)
+      plan.source(program.source)
+    }
     guard let storage = InformationStorage(si: si, bytes: plan.bytes, onRelease: onRelease) else {
       return .init(
         stamp: stamp, state: .limited, programState: .limited,
@@ -70,8 +76,9 @@ enum SIValueProjector {
         return BroadcastService(
           id: association.serviceID,
           transport: common?.transport,
-          subject: BroadcastSubject(detail.subject),
-          source: BroadcastSignallingSource(detail.source), association: association,
+          subject: BroadcastSubject(detail.subject, storage: storage),
+          source: BroadcastSignallingSource(detail.source, storage: storage),
+          association: association,
           components: common?.components ?? [], actual: detail.subject.actual,
           serviceType: detail.has_service_type ? detail.service_type : nil,
           provider: BroadcastText(detail.provider, storage),
@@ -97,8 +104,8 @@ enum SIValueProjector {
     }
     let acquisitions = buffer(v.programs, v.program_count).map {
       BroadcastProgramAcquisition(
-        subject: BroadcastSubject($0.subject),
-        source: BroadcastSignallingSource($0.source),
+        subject: BroadcastSubject($0.subject, storage: storage),
+        source: BroadcastSignallingSource($0.source, storage: storage),
         association: BroadcastServiceAssociation($0.association),
         actual: $0.subject.actual, following: $0.following, hasPublication: $0.has_publication,
         state: InformationState($0.acquisition), version: $0.version,

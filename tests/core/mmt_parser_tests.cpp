@@ -2,7 +2,9 @@
 #include "catalog/catalog_internal.hpp"
 #include "check.hpp"
 #include "mmt/parser.hpp"
+#include "mmt_evidence_fixture.hpp"
 #include "mmt_fixture.hpp"
+#include "mmt_package_fixture.hpp"
 #include <aribtlv/types.hpp>
 #include <future>
 #include <iostream>
@@ -50,6 +52,44 @@ static auto collect(bool split) {
   CHECK_EQ(information->inventory->services.size(), 1u);
   CHECK_EQ(information->inventory->tracks.size(), 3u);
   return samples;
+}
+
+static void ordinary_flow_identity_survives_independent_acquisition_order() {
+  for (const bool v6 : {false, true}) {
+    auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{120});
+    Budget first_budget, second_budget;
+    Parser first({{120}, 1}, ids, 1, first_budget, Collection::information);
+    Parser second({{120}, 2}, ids, 2, second_budget, Collection::information);
+    const auto wire = [&](uint16_t port) {
+      auto bytes = mmt_evidence_fixture::ordinary(
+          v6, mmt_fixture::signalling_mmtp(1, 0, mmt_package_fixture::video_mpt(101), 0x8000),
+          port);
+      input_test::pad_tlv(bytes);
+      return bytes;
+    };
+    auto a = wire(1000), b = wire(2000);
+    CHECK_EQ(first.feed(a, 0), KIRINO_OK);
+    CHECK_EQ(first.feed(b, a.size()), KIRINO_OK);
+    const auto held = first.information();
+    CHECK_EQ(held->inventory->tracks.size(), 2u);
+    const auto &track_a = held->inventory->tracks[0]->data;
+    const auto &track_b = held->inventory->tracks[1]->data;
+    CHECK(track_a.transport != track_b.transport);
+    CHECK_EQ(second.feed(b, 0), KIRINO_OK);
+    CHECK_EQ(second.feed(a, b.size()), KIRINO_OK);
+    CHECK_EQ(ids->mmt_track(2, track_a.transport).id.value, track_a.description.track.value);
+    CHECK_EQ(ids->mmt_track(2, track_b.transport).id.value, track_b.description.track.value);
+    CHECK_EQ(second.reset({{120}, 3}), KIRINO_OK);
+    CHECK_EQ(ids->mmt_track(2, track_a.transport).id.value, 0u);
+    CHECK_EQ(ids->mmt_track(1, track_a.transport).id.value, track_a.description.track.value);
+    CHECK_EQ(second.feed(b, 0), KIRINO_OK);
+    CHECK_EQ(ids->mmt_track(2, track_b.transport).id.value, track_b.description.track.value);
+    CHECK_EQ(ids->mmt_track(2, track_a.transport).id.value, 0u);
+    first.cancel();
+    CHECK_EQ(ids->mmt_track(2, track_b.transport).id.value, track_b.description.track.value);
+    CHECK_EQ(std::get<OrdinaryUdpContext>(track_a.transport.service.context).flow.source_port,
+             1000u);
+  }
 }
 
 static void split_input_preserves_owned_samples() {
@@ -388,6 +428,7 @@ static void information_collection_preserves_budget_for_metadata() {
 
 int main() {
   try {
+    ordinary_flow_identity_survives_independent_acquisition_order();
     split_input_preserves_owned_samples();
     admission_covers_pending_samples_and_borrowed_subtitle_storage();
     cancel_reset_and_retained_owners_are_independent();

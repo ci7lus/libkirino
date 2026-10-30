@@ -9,19 +9,12 @@ namespace kirino::mmt {
 class Catalog;
 class Parser;
 
-struct UdpFlow {
-  uint8_t ip_version = 0;
-  std::array<uint8_t, 16> source{}, destination{};
-  uint16_t source_port = 0, destination_port = 0;
-  bool operator==(const UdpFlow &) const = default;
-};
-
 class FlowBinding {
   friend class Catalog;
   std::shared_ptr<const Reservation> reservation_;
 
 public:
-  uint32_t context_id = 0;
+  ContextKey context;
   UdpFlow flow;
   uint64_t generation = 0, observed_offset = 0;
 };
@@ -84,7 +77,7 @@ public:
     std::optional<uint16_t> packet_id;
 
     struct Target {
-      uint32_t context_id = 0;
+      ContextKey context;
       uint16_t packet_id = 0;
       bool operator==(const Target &) const = default;
     };
@@ -95,7 +88,7 @@ public:
   };
 
   KirinoObservationID observation{};
-  uint32_t context_id = 0;
+  ContextKey context;
   uint16_t source_packet_id = 0;
   uint8_t version = 0;
   uint64_t observed_offset = 0;
@@ -126,7 +119,7 @@ public:
 };
 
 struct TableSource {
-  uint32_t context_id = 0;
+  ContextKey context;
   uint16_t packet_id = 0, tlv_stream_id = 0, original_network_id = 0;
   uint8_t table_id = 0;
   auto operator<=>(const TableSource &) const = default;
@@ -218,7 +211,7 @@ class TimeTable {
   std::shared_ptr<const Reservation> reservation_;
 
 public:
-  uint32_t context_id = 0;
+  ContextKey context;
   uint16_t packet_id = 0;
   int64_t unix_ms = 0;
   uint64_t observed_offset = 0;

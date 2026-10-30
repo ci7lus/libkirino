@@ -121,6 +121,15 @@ final class MMTEvidenceTests: XCTestCase, @unchecked Sendable {
     packet[49] = 56
     packet[52] = 0x24
     packet[92] = timestamp
+    var sum: UInt32 = 56 + 17
+    for offset in stride(from: 12, to: 100, by: 2) {
+      sum += UInt32(packet[offset]) << 8 | UInt32(packet[offset + 1])
+    }
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    let checksum = UInt16(truncatingIfNeeded: ~sum)
+    let encoded = checksum == 0 ? UInt16.max : checksum
+    packet[50] = UInt8(encoded >> 8)
+    packet[51] = UInt8(truncatingIfNeeded: encoded)
     return Data(packet)
   }
   func testRawClockChangesDoNotReplaceTheTypedServiceCache() async throws {

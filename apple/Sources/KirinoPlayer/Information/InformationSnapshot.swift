@@ -238,8 +238,8 @@ public struct BroadcastProgram: Sendable {
   private let storage: InformationStorage
   init(_ v: KirinoSIEventView, _ storage: InformationStorage) {
     self.storage = storage
-    subject = BroadcastSubject(v.subject)
-    source = BroadcastSignallingSource(v.source)
+    subject = BroadcastSubject(v.subject, storage: storage)
+    source = BroadcastSignallingSource(v.source, storage: storage)
     association = BroadcastServiceAssociation(v.association)
     eventID = v.event_id
     actual = v.subject.actual

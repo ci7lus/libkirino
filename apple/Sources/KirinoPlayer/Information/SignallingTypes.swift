@@ -5,14 +5,14 @@ public struct TSSignallingSubject: Sendable, Equatable {
   public let originalNetworkID, transportStreamID, serviceID: UInt16
 }
 public struct MMTSignallingSubject: Sendable, Equatable {
-  public let contextID: UInt32
+  public let context: MMTContext
   public let originalNetworkID, tlvStreamID, serviceID: UInt16
 }
 public enum BroadcastSubject: Sendable, Equatable {
   case unknown
   case ts(TSSignallingSubject)
   case mmt(MMTSignallingSubject)
-  init(_ value: KirinoSISubjectView) {
+  init(_ value: KirinoSISubjectView, storage: InformationStorage? = nil) {
     switch value.kind {
     case KIRINO_TRANSPORT_TS:
       let key = value.value.ts
@@ -24,7 +24,7 @@ public enum BroadcastSubject: Sendable, Equatable {
       let key = value.value.mmt
       self = .mmt(
         .init(
-          contextID: key.context_id,
+          context: MMTContext(key.context, storage: storage),
           originalNetworkID: key.original_network_id, tlvStreamID: key.tlv_stream_id,
           serviceID: key.service_id))
     default: self = .unknown
@@ -34,13 +34,13 @@ public enum BroadcastSubject: Sendable, Equatable {
 public enum BroadcastSignallingSource: Sendable, Equatable {
   case unknown
   case ts(pid: UInt16)
-  case mmt(contextID: UInt32, packetID: UInt16)
-  init(_ value: KirinoSISourceView) {
+  case mmt(context: MMTContext, packetID: UInt16)
+  init(_ value: KirinoSISourceView, storage: InformationStorage? = nil) {
     switch value.kind {
     case KIRINO_TRANSPORT_TS: self = .ts(pid: value.value.ts.pid)
     case KIRINO_TRANSPORT_MMT:
       self = .mmt(
-        contextID: value.value.mmt.context_id,
+        context: MMTContext(value.value.mmt.context, storage: storage),
         packetID: value.value.mmt.packet_id)
     default: self = .unknown
     }
@@ -66,16 +66,16 @@ public struct TSServiceInformation: Sendable, Equatable {
   public let transportStreamID, serviceID: UInt16
 }
 public struct MMTServiceInformation: Sendable, Equatable {
-  public let contextID: UInt32
+  public let context: MMTContext
   public let packageID: [UInt8]
   private let storage: InformationStorage?
-  init(contextID: UInt32, packageID: [UInt8], storage: InformationStorage? = nil) {
-    self.contextID = contextID
+  init(context: MMTContext, packageID: [UInt8], storage: InformationStorage? = nil) {
+    self.context = context
     self.packageID = packageID
     self.storage = storage
   }
   public static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.contextID == rhs.contextID && lhs.packageID == rhs.packageID
+    lhs.context == rhs.context && lhs.packageID == rhs.packageID
   }
 }
 public enum ServiceTransport: Sendable, Equatable {
@@ -93,7 +93,7 @@ public enum ServiceTransport: Sendable, Equatable {
       let key = value.value.mmt
       self = .mmt(
         .init(
-          contextID: key.context_id,
+          context: MMTContext(key.context, storage: storage),
           packageID: Array(
             UnsafeBufferPointer(
               start: key.package_id.data,

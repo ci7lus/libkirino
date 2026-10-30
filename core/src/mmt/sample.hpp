@@ -116,7 +116,7 @@ public:
 
   struct View {
     Description description;
-    uint32_t context_id = 0;
+    ContextKey context;
     uint16_t packet_id = 0;
     std::span<const uint8_t> package, asset, codec;
     std::span<const HDRView> hdr;

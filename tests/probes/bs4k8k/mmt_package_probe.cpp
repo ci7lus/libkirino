@@ -59,7 +59,7 @@ void complete_empty_and_scoped_rosters() {
     auto bytes = wire(1, package_list(255, {{101, 0x8000}, {102, 0x8001}}));
     parser.push(bytes.data(), bytes.size());
     CHECK_EQ(sink.lists, 1u);
-    CHECK_EQ(sink.latest->context_id, 1u);
+    CHECK(sink.latest->context == aribtlv::TransportContext{aribtlv::HcfbContext{1}});
     CHECK_EQ(sink.latest->source_packet_id, 0u);
     CHECK_EQ(sink.latest->version, 255u);
     CHECK_EQ(sink.latest->packages.size(), 2u);

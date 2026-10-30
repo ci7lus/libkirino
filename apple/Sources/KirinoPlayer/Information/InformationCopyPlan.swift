@@ -34,15 +34,34 @@ struct InformationCopyPlan {
     add(128)
   }
   mutating func transport(_ v: KirinoServiceTransportView) {
-    if v.kind == KIRINO_TRANSPORT_MMT { bytes(v.value.mmt.package_id.size) }
+    if v.kind == KIRINO_TRANSPORT_MMT {
+      context(v.value.mmt.context)
+      bytes(v.value.mmt.package_id.size)
+    }
   }
   mutating func transport(_ v: KirinoTrackTransportView) {
     if v.kind == KIRINO_TRANSPORT_MMT {
+      context(v.value.mmt.context)
       bytes(v.value.mmt.package_id.size)
       bytes(v.value.mmt.asset_id.size)
     }
   }
+  mutating func context(_ value: KirinoMMTContextView) {
+    if value.kind == KIRINO_MMT_CONTEXT_ORDINARY_UDP {
+      content(MMTNetworkFlow.self, count: 1)
+      bytes(16)
+      bytes(16)
+    }
+  }
+  mutating func subject(_ value: KirinoSISubjectView) {
+    if value.kind == KIRINO_TRANSPORT_MMT { context(value.value.mmt.context) }
+  }
+  mutating func source(_ value: KirinoSISourceView) {
+    if value.kind == KIRINO_TRANSPORT_MMT { context(value.value.mmt.context) }
+  }
   mutating func event(_ v: KirinoSIEventView) {
+    subject(v.subject)
+    source(v.source)
     add(MemoryLayout<BroadcastProgram>.stride * 3 + 256)
     content(BroadcastProgramContent.self, count: 1)
     array(v.genres, v.genre_count)

@@ -24,22 +24,6 @@ func broadcastAccess(_ state: KirinoBroadcastAccessState) throws {
   default: throw BroadcastAccessError.invalidRequest
   }
 }
-let broadcastCopyPrefix = 16
-func broadcastData(pointer: UnsafePointer<UInt8>?, count: Int, storage: InformationStorage) -> Data
-{
-  guard count > 0, let pointer else { return Data() }
-  let allocation = UnsafeMutableRawPointer.allocate(
-    byteCount: count + broadcastCopyPrefix, alignment: 16)
-  allocation.initializeMemory(as: UInt8.self, repeating: 0, count: broadcastCopyPrefix)
-  allocation.advanced(by: broadcastCopyPrefix).copyMemory(from: pointer, byteCount: count)
-  let buffer = Data(
-    bytesNoCopy: allocation, count: count + broadcastCopyPrefix,
-    deallocator: .custom { pointer, _ in
-      withExtendedLifetime(storage) { pointer.deallocate() }
-    })
-  // A nonzero range keeps small payloads from discarding the quota-owning buffer.
-  return buffer[broadcastCopyPrefix..<broadcastCopyPrefix + count]
-}
 struct BroadcastWork: Sendable, Equatable {
   var swiftMetadataConversions: UInt64 = 0
   var bodyCopyBytes: UInt64 = 0
@@ -161,7 +145,7 @@ final class BroadcastMetadataStorage: Sendable {
     let estimate =
       512 + native.count * (MemoryLayout<BroadcastResourceMetadata>.stride + 96)
       + parameters * MemoryLayout<BroadcastMIMEParameter>.stride + bytes + fields
-      * (broadcastCopyPrefix + 64)
+      * (informationCopyPrefix + 64)
     let lease = try owner.reserveCopy(estimate)
     func field(_ value: KirinoBroadcastStringView) -> BroadcastHeaderValue? {
       guard value.present else { return nil }
@@ -169,7 +153,7 @@ final class BroadcastMetadataStorage: Sendable {
         UnsafeRawPointer($0).assumingMemoryBound(to: UInt8.self)
       }
       return BroadcastHeaderValue(
-        bytes: broadcastData(pointer: pointer, count: value.size, storage: lease),
+        bytes: informationData(pointer: pointer, count: value.size, storage: lease),
         storage: lease)
     }
     var copied: [BroadcastResourceMetadata] = []

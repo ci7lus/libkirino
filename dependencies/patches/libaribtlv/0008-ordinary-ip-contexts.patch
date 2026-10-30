@@ -1,0 +1,1955 @@
+diff --git a/include/aribtlv/application_resources.hpp b/include/aribtlv/application_resources.hpp
+--- a/include/aribtlv/application_resources.hpp
++++ b/include/aribtlv/application_resources.hpp
+@@ -38,7 +38,7 @@
+ };
+ 
+ struct ApplicationResource {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t component_tag = 0;
+     std::uint32_t transaction_id = 0;
+     std::uint32_t download_id = 0;
+@@ -51,7 +51,7 @@
+ };
+ 
+ struct ApplicationResourceRemoval {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t component_tag = 0;
+     std::uint32_t transaction_id = 0;
+     std::uint32_t download_id = 0;
+@@ -61,7 +61,7 @@
+ };
+ 
+ struct ApplicationResourceMetadata {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t component_tag = 0;
+     std::uint32_t transaction_id = 0;
+     std::uint32_t download_id = 0;
+@@ -130,15 +130,15 @@
+     void onApplicationResourceRemoved(const ApplicationResourceRemoval&) override;
+     void onApplicationResourcesReset() override;
+ 
+-    std::shared_ptr<const ApplicationResource> get(std::uint32_t context_id,
++    std::shared_ptr<const ApplicationResource> get(TransportContext context,
+                                                    const aribtlv::storage::String& path) const;
+     std::shared_ptr<const ApplicationResource> waitFor(
+-        std::uint32_t context_id, const aribtlv::storage::String& path,
++        TransportContext context, const aribtlv::storage::String& path,
+         std::chrono::milliseconds timeout) const;
+     aribtlv::storage::Vector<ApplicationResourceMetadata> list(
+-        std::optional<std::uint32_t> context_id = std::nullopt) const;
++        std::optional<TransportContext> context = std::nullopt) const;
+     aribtlv::storage::Vector<ApplicationState> applications() const;
+-    std::optional<aribtlv::storage::String> entryPath(std::uint32_t context_id) const;
++    std::optional<aribtlv::storage::String> entryPath(TransportContext context) const;
+     std::uint64_t generation() const;
+     void clear();
+ 
+diff --git a/include/aribtlv/aribtlv.h b/include/aribtlv/aribtlv.h
+--- a/include/aribtlv/aribtlv.h
++++ b/include/aribtlv/aribtlv.h
+@@ -27,7 +27,7 @@
+ #define ARIBTLV_VERSION_PATCH 0
+ #define ARIBTLV_VERSION_INT \
+     ((ARIBTLV_VERSION_MAJOR << 16) | (ARIBTLV_VERSION_MINOR << 8) | ARIBTLV_VERSION_PATCH)
+-#define ARIBTLV_C_API_VERSION 1
++#define ARIBTLV_C_API_VERSION 2
+ 
+ typedef struct aribtlv_demuxer aribtlv_demuxer;
+ typedef struct aribtlv_duration_probe aribtlv_duration_probe;
+@@ -64,15 +64,31 @@
+     uint32_t timescale;
+ } aribtlv_timestamp;
+ 
++typedef enum aribtlv_context_kind {
++    ARIBTLV_CONTEXT_HCFB = 0,
++    ARIBTLV_CONTEXT_ORDINARY_UDP = 1
++} aribtlv_context_kind;
++typedef struct aribtlv_udp_flow {
++    uint8_t ip_version, source[16], destination[16];
++    uint16_t source_port, destination_port;
++} aribtlv_udp_flow;
++typedef struct aribtlv_transport_context {
++    uint32_t kind;
++    union {
++        uint16_t hcfb_cid;
++        aribtlv_udp_flow ordinary_udp;
++    } value;
++} aribtlv_transport_context;
++
+ typedef struct aribtlv_service_info {
+-    uint32_t context_id;
++    aribtlv_transport_context context;
+     const uint8_t *package_id;
+     size_t package_id_size;
+ } aribtlv_service_info;
+ 
+ typedef struct aribtlv_track_info {
+     uint64_t track_id;
+-    uint32_t context_id;
++    aribtlv_transport_context context;
+     uint16_t packet_id;
+     uint16_t component_tag;
+     aribtlv_track_kind kind;
+@@ -151,8 +167,8 @@
+     size_t struct_size;
+     uint64_t initial_range_size;
+     uint64_t max_range_size;
+-    uint8_t has_service_context_id;
+-    uint32_t service_context_id;
++    uint8_t has_service_context;
++    aribtlv_transport_context service_context;
+     uint8_t has_video_packet_id;
+     uint16_t video_packet_id;
+ } aribtlv_duration_probe_options;
+@@ -189,7 +205,7 @@
+ ARIBTLV_API int aribtlv_demuxer_reposition(
+     aribtlv_demuxer *demuxer, uint64_t input_offset, uint8_t preserve_timeline);
+ ARIBTLV_API int aribtlv_demuxer_select_service(
+-    aribtlv_demuxer *demuxer, uint32_t context_id);
++    aribtlv_demuxer *demuxer, aribtlv_transport_context context);
+ ARIBTLV_API int aribtlv_demuxer_clear_service(aribtlv_demuxer *demuxer);
+ ARIBTLV_API int aribtlv_demuxer_select_track(
+     aribtlv_demuxer *demuxer, aribtlv_track_kind kind, uint64_t track_id);
+diff --git a/include/aribtlv/demuxer.hpp b/include/aribtlv/demuxer.hpp
+--- a/include/aribtlv/demuxer.hpp
++++ b/include/aribtlv/demuxer.hpp
+@@ -72,7 +72,7 @@
+     void flush();
+     void reset();
+     void reposition(RepositionOptions);
+-    void selectService(std::optional<std::uint32_t> context_id);
++    void selectService(std::optional<TransportContext> context);
+     void selectTrack(TrackKind kind, std::optional<std::uint64_t> track_id);
+     void setSubtitlePassthroughEnabled(bool enabled);
+     std::optional<BroadcastClock> broadcastClock() const;
+diff --git a/include/aribtlv/duration_probe.hpp b/include/aribtlv/duration_probe.hpp
+--- a/include/aribtlv/duration_probe.hpp
++++ b/include/aribtlv/duration_probe.hpp
+@@ -20,7 +20,7 @@
+ struct DurationProbeOptions {
+     std::uint64_t initial_range_size = 4ULL * 1024ULL * 1024ULL;
+     std::uint64_t max_range_size = 64ULL * 1024ULL * 1024ULL;
+-    std::optional<std::uint32_t> service_context_id;
++    std::optional<TransportContext> service_context;
+     std::optional<std::uint16_t> video_packet_id;
+ };
+ 
+diff --git a/include/aribtlv/types.hpp b/include/aribtlv/types.hpp
+--- a/include/aribtlv/types.hpp
++++ b/include/aribtlv/types.hpp
+@@ -4,6 +4,8 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <array>
++#include <compare>
++#include <variant>
+ #include <optional>
+ #include <string>
+ #include <vector>
+@@ -14,13 +16,22 @@
+     std::uint8_t ip_version = 0;
+     std::array<std::uint8_t, 16> source{}, destination{};
+     std::uint16_t source_port = 0, destination_port = 0;
+-    bool operator==(const UdpFlow&) const = default;
+-};
++    auto operator<=>(const UdpFlow&) const = default;
++};
++struct HcfbContext {
++    std::uint16_t cid = 0;
++    auto operator<=>(const HcfbContext&) const = default;
++};
++struct OrdinaryUdpContext {
++    UdpFlow flow;
++    auto operator<=>(const OrdinaryUdpContext&) const = default;
++};
++using TransportContext = std::variant<HcfbContext, OrdinaryUdpContext>;
+ struct FlowBinding {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     UdpFlow flow;
+     std::uint64_t input_offset = 0;
+-    std::uint8_t compressed_mode = 0;
++    std::optional<std::uint8_t> compressed_mode;
+ };
+ struct NtpObservation {
+     UdpFlow flow;
+@@ -138,12 +149,12 @@
+ };
+ 
+ struct ServiceInfo {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     aribtlv::storage::Vector<std::uint8_t> package_id;
+ };
+ 
+ struct ApplicationServiceInfo {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint8_t application_format = 0;
+     std::uint8_t document_resolution = 0;
+     bool default_ait = false;
+@@ -182,7 +193,7 @@
+ };
+ 
+ struct LayoutConfiguration {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::uint8_t version = 0;
+     aribtlv::storage::Vector<LayoutDevice> devices;
+@@ -193,7 +204,7 @@
+ };
+ 
+ struct DataAssetInfo {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t packet_id = 0;
+     aribtlv::storage::Vector<std::uint8_t> asset_id;
+     aribtlv::storage::String asset_type;
+@@ -202,7 +213,7 @@
+ };
+ 
+ struct DataUnit {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t packet_id = 0;
+     aribtlv::storage::Vector<std::uint8_t> asset_id;
+     aribtlv::storage::String asset_type;
+@@ -218,7 +229,7 @@
+ };
+ 
+ struct SignallingMessage {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t packet_id = 0;
+     std::uint16_t message_id = 0;
+     aribtlv::storage::Vector<std::uint8_t> data;
+@@ -264,7 +275,7 @@
+ };
+ 
+ struct EventInfo {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::uint8_t table_id = 0;
+     std::uint8_t version = 0;
+@@ -292,7 +303,7 @@
+ };
+ 
+ struct MhEitSection {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::uint8_t table_id = 0, version = 0;
+     bool current_next = false;
+@@ -317,7 +328,7 @@
+ };
+ 
+ struct MhSdtSnapshot {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::uint8_t table_id = 0;
+     std::uint16_t tlv_stream_id = 0;
+@@ -338,7 +349,7 @@
+ };
+ 
+ struct MhTotInfo {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::int64_t time_unix_milliseconds = 0;
+     aribtlv::storage::Vector<LocalTimeOffsetInfo> local_time_offsets;
+@@ -349,7 +360,7 @@
+ // time_value is the descriptor's raw 64-bit NTP/NPT field.  For time_mode 0
+ // it is reserved and must not be interpreted as an ignition time.
+ struct StreamEvent {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::uint8_t event_message_tag = 0;
+     std::uint8_t data_event_id = 0;
+@@ -376,7 +387,7 @@
+ // a receiver-level notification and must not be injected into the application
+ // as a general event message.
+ struct ViewerParticipationNotification {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::uint8_t event_message_tag = 0xff;
+     std::uint8_t data_event_id = 0x0f;
+@@ -405,7 +416,7 @@
+         bool operator==(const Transport&) const = default;
+     };
+ 
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::uint16_t application_type = 0;
+     std::uint16_t organization_id = 0;
+@@ -429,7 +440,7 @@
+ };
+ 
+ struct DataTransmissionTable {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::uint8_t table_id = 0;
+     std::uint8_t session_id = 0;
+@@ -454,7 +465,7 @@
+ };
+ 
+ struct DataDirectoryTable {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::uint8_t session_id = 0;
+     std::uint8_t version = 0;
+@@ -486,7 +497,7 @@
+ };
+ 
+ struct DataAssetManagementTable {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::uint8_t session_id = 0;
+     std::uint8_t version = 0;
+@@ -503,7 +514,7 @@
+ 
+ struct TrackInfo {
+     std::uint64_t track_id = 0;
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t packet_id = 0;
+     aribtlv::storage::Vector<std::uint8_t> asset_id;
+     aribtlv::storage::Vector<std::uint8_t> package_id;
+@@ -523,7 +534,7 @@
+ // authoritative service inventory; the item callbacks on Sink are retained as
+ // a compatibility view derived from committing this snapshot.
+ struct MptSnapshot {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     aribtlv::storage::Vector<std::uint8_t> package_id;
+     std::uint8_t version = 0;
+@@ -546,7 +557,7 @@
+ };
+ 
+ struct PackageListSnapshot {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::uint8_t version = 0;
+     std::uint64_t input_offset = 0;
+@@ -557,7 +568,7 @@
+ // A complete MH-AIT sub-table.  An empty applications vector is meaningful:
+ // it retires every application from the preceding version of this sub-table.
+ struct MhAitSnapshot {
+-    std::uint32_t context_id = 0;
++    TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::uint16_t application_type = 0;
+     std::uint8_t version = 0;
+@@ -569,7 +580,7 @@
+ enum class ServiceStateResetReason { FullReset, ServiceSelection };
+ 
+ struct ServiceStateReset {
+-    std::optional<std::uint32_t> context_id;
++    std::optional<TransportContext> context;
+     ServiceStateResetReason reason = ServiceStateResetReason::FullReset;
+ };
+ 
+diff --git a/src/application_resources.cpp b/src/application_resources.cpp
+--- a/src/application_resources.cpp
++++ b/src/application_resources.cpp
+@@ -1,3 +1,4 @@
++#include "context_key.hpp"
+ #include <aribtlv/allocation.hpp>
+ #include <aribtlv/application_resources.hpp>
+ 
+@@ -62,7 +63,7 @@
+ };
+ 
+ struct MpuKey {
+-    std::uint32_t context = 0;
++    TransportContext context;
+     std::uint16_t component = 0;
+     std::uint32_t sequence = 0;
+     bool operator<(const MpuKey& other) const {
+@@ -239,7 +240,7 @@
+ }
+ 
+ aribtlv::storage::String application_key(const ApplicationInfo& info) {
+-    return aribtlv::storage::to_string(info.context_id) + ':' + aribtlv::storage::to_string(info.application_type) + ':' +
++    return aribtlv::detail::context_key(info.context) + ':' + aribtlv::storage::to_string(info.application_type) + ':' +
+         aribtlv::storage::to_string(info.organization_id) + ':' + aribtlv::storage::to_string(info.application_id);
+ }
+ 
+@@ -270,7 +271,7 @@
+         auto& state = applications_[application_key(info)];
+         state.application = info;
+         state.state = ApplicationCollectionState::Collecting;
+-        state.resource_count = resource_count(info.context_id);
++        state.resource_count = resource_count(info.context);
+         state.entry_ready = entry_ready(info);
+         if (state.entry_ready) state.state = ApplicationCollectionState::Ready;
+         state.lifecycle = application_lifecycle(info, state.entry_ready);
+@@ -280,7 +281,7 @@
+     void directory(const DataDirectoryTable& table) {
+         if (!limits_.collect_application_resources) return;
+         if (!table.current_next) return;
+-        auto& state = catalogues_[table.context_id];
++        auto& state = catalogues_[table.context];
+         if (state.active.has_value() &&
+             state.active->source_packet_id == table.source_packet_id &&
+             state.active->session_id == table.session_id &&
+@@ -291,14 +292,14 @@
+         candidate.source_packet_id = table.source_packet_id;
+         candidate.session_id = table.session_id;
+         candidate.directories.add(table);
+-        try_commit_catalogue(table.context_id, table.source_packet_id,
++        try_commit_catalogue(table.context, table.source_packet_id,
+                              table.session_id);
+     }
+ 
+     void management(const DataAssetManagementTable& table) {
+         if (!limits_.collect_application_resources) return;
+         if (!table.current_next) return;
+-        auto& state = catalogues_[table.context_id];
++        auto& state = catalogues_[table.context];
+         if (state.active.has_value() &&
+             state.active->source_packet_id == table.source_packet_id &&
+             state.active->session_id == table.session_id &&
+@@ -309,13 +310,13 @@
+         candidate.source_packet_id = table.source_packet_id;
+         candidate.session_id = table.session_id;
+         candidate.management.add(table);
+-        try_commit_catalogue(table.context_id, table.source_packet_id,
++        try_commit_catalogue(table.context, table.source_packet_id,
+                              table.session_id);
+     }
+ 
+     void unit(const DataUnit& value) {
+         if (!limits_.collect_application_resources) return;
+-        const ItemKey key{{value.context_id, value.component_tag, value.mpu_sequence_number},
++        const ItemKey key{{value.context, value.component_tag, value.mpu_sequence_number},
+                           value.item_id};
+         if (try_consume(key, value)) return;
+ 
+@@ -374,10 +375,10 @@
+     }
+ 
+     bool build_catalogue(
+-        const std::uint32_t context,
++        const TransportContext context,
+         const aribtlv::storage::Vector<DataDirectoryTable>& directories,
+         const aribtlv::storage::Vector<DataAssetManagementTable>& management,
+-        aribtlv::storage::Map<std::pair<std::uint32_t, std::uint16_t>, aribtlv::storage::String>& nodes,
++        aribtlv::storage::Map<std::pair<TransportContext, std::uint16_t>, aribtlv::storage::String>& nodes,
+         aribtlv::storage::Map<MpuKey, MpuMap>& mpus) {
+         aribtlv::storage::Set<aribtlv::storage::String> base_paths;
+         aribtlv::storage::Set<std::uint16_t> node_tags;
+@@ -430,7 +431,7 @@
+         return true;
+     }
+ 
+-    void try_commit_catalogue(const std::uint32_t context,
++    void try_commit_catalogue(const TransportContext context,
+                               const std::uint16_t source_packet_id,
+                               const std::uint8_t session_id) {
+         auto state_it = catalogues_.find(context);
+@@ -455,7 +456,7 @@
+         const auto management_version = candidate.management.complete()
+             ? *candidate.management.version : state.active->management_version;
+ 
+-        aribtlv::storage::Map<std::pair<std::uint32_t, std::uint16_t>, aribtlv::storage::String> new_nodes;
++        aribtlv::storage::Map<std::pair<TransportContext, std::uint16_t>, aribtlv::storage::String> new_nodes;
+         aribtlv::storage::Map<MpuKey, MpuMap> new_mpus;
+         if (!build_catalogue(context, directories, management, new_nodes, new_mpus)) return;
+         commit_catalogue(context, new_nodes, new_mpus);
+@@ -466,8 +467,8 @@
+     }
+ 
+     void commit_catalogue(
+-        const std::uint32_t context,
+-        const aribtlv::storage::Map<std::pair<std::uint32_t, std::uint16_t>, aribtlv::storage::String>& new_nodes,
++        const TransportContext context,
++        const aribtlv::storage::Map<std::pair<TransportContext, std::uint16_t>, aribtlv::storage::String>& new_nodes,
+         const aribtlv::storage::Map<MpuKey, MpuMap>& new_mpus) {
+         aribtlv::storage::Set<std::uint16_t> changed_nodes;
+         for (const auto& existing : node_paths_) {
+@@ -694,7 +695,7 @@
+         published_[key] = signature;
+         published_paths_[{key.mpu.context, target.path}] = key;
+         ApplicationResource resource;
+-        resource.context_id = key.mpu.context;
++        resource.context = key.mpu.context;
+         resource.component_tag = key.mpu.component;
+         resource.transaction_id = map.transaction_id;
+         resource.download_id = map.download_id;
+@@ -740,31 +741,31 @@
+     bool entry_ready(const ApplicationInfo& info) const {
+         const auto entry = safe_path(info.entry_path);
+         if (!entry.has_value()) return false;
+-        if (published_paths_.find({info.context_id, *entry}) != published_paths_.end()) {
++        if (published_paths_.find({info.context, *entry}) != published_paths_.end()) {
+             return true;
+         }
+         for (const auto& transport : info.transport_urls) {
+             if (transport.find("://") != aribtlv::storage::String::npos) continue;
+             const auto candidate = join_path(transport, *entry);
+             if (candidate.has_value() &&
+-                published_paths_.find({info.context_id, *candidate}) != published_paths_.end()) {
++                published_paths_.find({info.context, *candidate}) != published_paths_.end()) {
+                 return true;
+             }
+         }
+         return false;
+     }
+ 
+-    std::size_t resource_count(const std::uint32_t context) const {
++    std::size_t resource_count(const TransportContext context) const {
+         return static_cast<std::size_t>(std::count_if(
+             published_paths_.begin(), published_paths_.end(), [context](const auto& item) {
+                 return item.first.first == context;
+             }));
+     }
+ 
+-    void update_application_states(const std::uint32_t context) {
++    void update_application_states(const TransportContext context) {
+         for (auto& item : applications_) {
+             auto& state = item.second;
+-            if (state.application.context_id != context) continue;
++            if (state.application.context != context) continue;
+             const auto ready = entry_ready(state.application);
+             const auto count = resource_count(context);
+             const auto lifecycle = application_lifecycle(state.application, ready);
+@@ -842,13 +843,13 @@
+ 
+     ApplicationResourceSink& sink_;
+     Limits limits_;
+-    aribtlv::storage::Map<std::uint32_t, ContextCatalogueState> catalogues_;
+-    aribtlv::storage::Map<std::pair<std::uint32_t, std::uint16_t>, aribtlv::storage::String> node_paths_;
++    aribtlv::storage::Map<TransportContext, ContextCatalogueState> catalogues_;
++    aribtlv::storage::Map<std::pair<TransportContext, std::uint16_t>, aribtlv::storage::String> node_paths_;
+     aribtlv::storage::Map<MpuKey, MpuMap> mpu_maps_;
+     aribtlv::storage::Map<ItemKey, FileTarget> item_paths_;
+     aribtlv::storage::Map<ItemKey, DataUnit> pending_;
+     aribtlv::storage::Map<ItemKey, PublishedItem> published_;
+-    aribtlv::storage::Map<std::pair<std::uint32_t, aribtlv::storage::String>, ItemKey> published_paths_;
++    aribtlv::storage::Map<std::pair<TransportContext, aribtlv::storage::String>, ItemKey> published_paths_;
+     aribtlv::storage::Map<MpuKey, aribtlv::storage::Vector<MpuKey>> superseded_mpus_;
+     aribtlv::storage::Map<MpuKey, aribtlv::storage::Vector<ItemKey>> deferred_item_removals_;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, ApplicationState> applications_;
+@@ -892,7 +893,7 @@
+ 
+     mutable std::mutex mutex;
+     mutable std::condition_variable changed;
+-    aribtlv::storage::Map<std::pair<std::uint32_t, aribtlv::storage::String>, StoredResource> resources;
++    aribtlv::storage::Map<std::pair<TransportContext, aribtlv::storage::String>, StoredResource> resources;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, ApplicationState> application_states;
+     std::uint64_t generation = 0;
+ };
+@@ -912,7 +913,7 @@
+ 
+ void ApplicationResourceStore::onApplicationResource(ApplicationResource&& resource) {
+     auto shared = aribtlv::storage::make_shared<const ApplicationResource>(std::move(resource));
+-    const auto key = std::make_pair(shared->context_id, shared->path);
++    const auto key = std::make_pair(shared->context, shared->path);
+     std::lock_guard<std::mutex> lock(impl_->mutex);
+     ++impl_->generation;
+     impl_->resources[key] =
+@@ -925,7 +926,7 @@
+     const auto normalized = safe_path(removal.path);
+     if (!normalized.has_value()) return;
+     std::lock_guard<std::mutex> lock(impl_->mutex);
+-    impl_->resources.erase({removal.context_id, *normalized});
++    impl_->resources.erase({removal.context, *normalized});
+     ++impl_->generation;
+     impl_->changed.notify_all();
+ }
+@@ -933,21 +934,21 @@
+ void ApplicationResourceStore::onApplicationResourcesReset() { clear(); }
+ 
+ std::shared_ptr<const ApplicationResource> ApplicationResourceStore::get(
+-    const std::uint32_t context_id, const aribtlv::storage::String& path) const {
++    const TransportContext context, const aribtlv::storage::String& path) const {
+     const auto normalized = safe_path(path);
+     if (!normalized.has_value()) return {};
+     std::lock_guard<std::mutex> lock(impl_->mutex);
+-    const auto found = impl_->resources.find({context_id, *normalized});
++    const auto found = impl_->resources.find({context, *normalized});
+     return found == impl_->resources.end() ? nullptr : found->second.resource;
+ }
+ 
+ std::shared_ptr<const ApplicationResource> ApplicationResourceStore::waitFor(
+-    const std::uint32_t context_id, const aribtlv::storage::String& path,
++    const TransportContext context, const aribtlv::storage::String& path,
+     const std::chrono::milliseconds timeout) const {
+     const auto normalized = safe_path(path);
+     if (!normalized.has_value()) return {};
+     std::unique_lock<std::mutex> lock(impl_->mutex);
+-    const auto key = std::make_pair(context_id, *normalized);
++    const auto key = std::make_pair(context, *normalized);
+     if (!impl_->changed.wait_for(lock, timeout, [&] {
+             return impl_->resources.find(key) != impl_->resources.end();
+         })) {
+@@ -957,15 +958,15 @@
+ }
+ 
+ aribtlv::storage::Vector<ApplicationResourceMetadata> ApplicationResourceStore::list(
+-    const std::optional<std::uint32_t> context_id) const {
++    const std::optional<TransportContext> context) const {
+     std::lock_guard<std::mutex> lock(impl_->mutex);
+     aribtlv::storage::Vector<ApplicationResourceMetadata> result;
+     result.reserve(impl_->resources.size());
+     for (const auto& item : impl_->resources) {
+         const auto& resource = *item.second.resource;
+-        if (context_id.has_value() && resource.context_id != *context_id) continue;
++        if (context.has_value() && resource.context != *context) continue;
+         result.push_back(ApplicationResourceMetadata{
+-            resource.context_id, resource.component_tag, resource.transaction_id,
++            resource.context, resource.component_tag, resource.transaction_id,
+             resource.download_id, resource.mpu_sequence_number, resource.item_id,
+             resource.version, resource.path, resource.content_type, resource.data.size(),
+             item.second.generation});
+@@ -982,21 +983,21 @@
+ }
+ 
+ std::optional<aribtlv::storage::String> ApplicationResourceStore::entryPath(
+-    const std::uint32_t context_id) const {
++    const TransportContext context) const {
+     std::lock_guard<std::mutex> lock(impl_->mutex);
+     for (const auto& item : impl_->application_states) {
+         const auto& state = item.second;
+-        if (state.application.context_id != context_id || !state.entry_ready) continue;
++        if (state.application.context != context || !state.entry_ready) continue;
+         const auto entry = safe_path(state.application.entry_path);
+         if (!entry.has_value()) continue;
+-        if (impl_->resources.find({context_id, *entry}) != impl_->resources.end()) {
++        if (impl_->resources.find({context, *entry}) != impl_->resources.end()) {
+             return entry;
+         }
+         for (const auto& transport : state.application.transport_urls) {
+             if (transport.find("://") != aribtlv::storage::String::npos) continue;
+             const auto candidate = join_path(transport, *entry);
+             if (candidate.has_value() &&
+-                impl_->resources.find({context_id, *candidate}) != impl_->resources.end()) {
++                impl_->resources.find({context, *candidate}) != impl_->resources.end()) {
+                 return candidate;
+             }
+         }
+diff --git a/src/c_api.cpp b/src/c_api.cpp
+--- a/src/c_api.cpp
++++ b/src/c_api.cpp
+@@ -13,6 +13,41 @@
+ #include <utility>
+ 
+ namespace {
++
++aribtlv_transport_context context_view(const aribtlv::TransportContext& source) noexcept {
++    aribtlv_transport_context result{};
++    if (const auto* cid = std::get_if<aribtlv::HcfbContext>(&source)) {
++        result.kind = ARIBTLV_CONTEXT_HCFB;
++        result.value.hcfb_cid = cid->cid;
++    } else {
++        result.kind = ARIBTLV_CONTEXT_ORDINARY_UDP;
++        const auto& flow = std::get<aribtlv::OrdinaryUdpContext>(source).flow;
++        auto& target = result.value.ordinary_udp;
++        target.ip_version = flow.ip_version;
++        std::copy(flow.source.begin(), flow.source.end(), target.source);
++        std::copy(flow.destination.begin(), flow.destination.end(), target.destination);
++        target.source_port = flow.source_port;
++        target.destination_port = flow.destination_port;
++    }
++    return result;
++}
++std::optional<aribtlv::TransportContext> context_value(const aribtlv_transport_context& source) noexcept {
++    if (source.kind == ARIBTLV_CONTEXT_HCFB) {
++        if (source.value.hcfb_cid > 4095) return std::nullopt;
++        return aribtlv::HcfbContext{source.value.hcfb_cid};
++    }
++    if (source.kind != ARIBTLV_CONTEXT_ORDINARY_UDP) return std::nullopt;
++    const auto& flow = source.value.ordinary_udp;
++    if (flow.ip_version != 4 && flow.ip_version != 6) return std::nullopt;
++    aribtlv::UdpFlow converted;
++    converted.ip_version = flow.ip_version;
++    const auto count = flow.ip_version == 4 ? 4 : 16;
++    std::copy_n(flow.source, count, converted.source.begin());
++    std::copy_n(flow.destination, count, converted.destination.begin());
++    converted.source_port = flow.source_port;
++    converted.destination_port = flow.destination_port;
++    return aribtlv::OrdinaryUdpContext{converted};
++}
+ 
+ aribtlv_codec codec(const aribtlv::Codec value) noexcept {
+     switch (value) {
+@@ -103,7 +138,7 @@
+ aribtlv_track_info track_info(const aribtlv::TrackInfo& source) noexcept {
+     aribtlv_track_info result{};
+     result.track_id = source.track_id;
+-    result.context_id = source.context_id;
++    result.context = context_view(source.context);
+     result.packet_id = source.packet_id;
+     result.component_tag = source.component_tag.value_or(0);
+     result.kind = track_kind(source.kind);
+@@ -136,7 +171,7 @@
+     void onService(const aribtlv::ServiceInfo& source) override {
+         if (!callbacks_.on_service) return;
+         const aribtlv_service_info event{
+-            source.context_id,
++            context_view(source.context),
+             source.package_id.empty() ? nullptr : source.package_id.data(),
+             source.package_id.size(),
+         };
+@@ -303,8 +338,10 @@
+     });
+ }
+ 
+-int aribtlv_demuxer_select_service(aribtlv_demuxer* demuxer, const uint32_t context_id) {
+-    return invoke(demuxer, [&](aribtlv::Demuxer& value) { value.selectService(context_id); });
++int aribtlv_demuxer_select_service(aribtlv_demuxer* demuxer, const aribtlv_transport_context context) {
++    const auto converted = context_value(context);
++    if (!converted) return ARIBTLV_ERROR_INVALID_ARGUMENT;
++    return invoke(demuxer, [&](aribtlv::Demuxer& value) { value.selectService(*converted); });
+ }
+ 
+ int aribtlv_demuxer_clear_service(aribtlv_demuxer* demuxer) {
+@@ -361,10 +398,13 @@
+             converted.initial_range_size = options->initial_range_size;
+             converted.max_range_size = options->max_range_size;
+             const auto service_end = offsetof(aribtlv_duration_probe_options,
+-                                              service_context_id) +
+-                sizeof(options->service_context_id);
+-            if (options->struct_size >= service_end && options->has_service_context_id)
+-                converted.service_context_id = options->service_context_id;
++                                              service_context) +
++                sizeof(options->service_context);
++            if (options->struct_size >= service_end && options->has_service_context) {
++                const auto context = context_value(options->service_context);
++                if (!context) return ARIBTLV_ERROR_INVALID_ARGUMENT;
++                converted.service_context = *context;
++            }
+             const auto packet_end = offsetof(aribtlv_duration_probe_options,
+                                              video_packet_id) +
+                 sizeof(options->video_packet_id);
+diff --git a/src/compressed_ip_parser.cpp b/src/compressed_ip_parser.cpp
+--- a/src/compressed_ip_parser.cpp
++++ b/src/compressed_ip_parser.cpp
+@@ -5,6 +5,24 @@
+ #include <algorithm>
+ 
+ namespace aribtlv::detail {
++namespace {
++std::uint32_t checksum_sum(std::uint32_t sum, const std::uint8_t* data, std::size_t size) {
++    for (std::size_t i = 0; i < size; i += 2)
++        sum += (std::uint32_t(data[i]) << 8U) | (i + 1 < size ? data[i + 1] : 0U);
++    return sum;
++}
++bool checksum_valid(std::uint32_t sum) {
++    while (sum >> 16U) sum = (sum & 0xffffU) + (sum >> 16U);
++    return sum == 0xffffU;
++}
++bool udp_checksum_valid(const TlvPacketView& packet, std::size_t header, bool ipv4) {
++    const auto* udp = packet.payload + header;
++    if (udp[6] == 0 && udp[7] == 0) return ipv4;
++    auto sum = static_cast<std::uint32_t>(packet.size - header) + 17U;
++    sum = checksum_sum(sum, packet.payload + (ipv4 ? 12 : 8), ipv4 ? 8 : 32);
++    return checksum_valid(checksum_sum(sum, udp, packet.size - header));
++}
++}
+ 
+ CompressedIpParser::CompressedIpParser(const Limits& limits, ServiceCallback on_service,
+                                        TrackCallback on_track, AccessUnitCallback on_access_unit,
+@@ -55,9 +73,9 @@
+     active_packages_ = 0;
+ }
+ 
+-void CompressedIpParser::select_service(std::optional<std::uint32_t> context_id) {
+-    if (selected_service_ == context_id) return;
+-    selected_service_ = context_id;
++void CompressedIpParser::select_service(std::optional<TransportContext> context) {
++    if (selected_service_ == context) return;
++    selected_service_ = context;
+     reset();
+ }
+ 
+@@ -67,9 +85,9 @@
+     }
+ }
+ 
+-CompressedIpParser::ContextState* CompressedIpParser::state(const std::uint32_t context_id,
++CompressedIpParser::ContextState* CompressedIpParser::state(const TransportContext context,
+                                                            const std::uint64_t input_offset) {
+-    const auto found = contexts_.find(context_id);
++    const auto found = contexts_.find(context);
+     if (found != contexts_.end()) {
+         return &found->second;
+     }
+@@ -78,17 +96,17 @@
+                   "compressed-IP context limit exceeded");
+         return nullptr;
+     }
+-    return &contexts_.try_emplace(context_id).first->second;
+-}
+-
+-MmtpParser* CompressedIpParser::context(const std::uint32_t context_id,
++    return &contexts_.try_emplace(context).first->second;
++}
++
++MmtpParser* CompressedIpParser::media_context(const TransportContext context,
+                                       const std::uint64_t input_offset) {
+-    auto* entry = state(context_id, input_offset);
++    auto* entry = state(context, input_offset);
+     if (entry == nullptr) return nullptr;
+     if (entry->parser) return entry->parser.get();
+     auto parser = aribtlv::storage::make_unique<MmtpParser>(
+-        context_id, limits_,
+-        [this](const std::uint32_t id, aribtlv::storage::Vector<std::uint8_t> package_id) {
++        context, limits_,
++        [this](const TransportContext id, aribtlv::storage::Vector<std::uint8_t> package_id) {
+             on_service_(ServiceInfo{id, std::move(package_id)});
+         },
+         on_track_, on_access_unit_, on_application_service_, on_layout_,
+@@ -116,7 +134,7 @@
+         on_error_);
+     auto* result = parser.get();
+     entry->parser = std::move(parser);
+-    on_service_(ServiceInfo{context_id, {}});
++    on_service_(ServiceInfo{context, {}});
+     return result;
+ }
+ 
+@@ -163,6 +181,10 @@
+     if (udp_size < 8 || udp_size != packet.size - 40) {
+         on_error_(ErrorCode::MalformedInput, packet.input_offset, true,
+                   "UDP length does not match IPv6 payload");
++        return;
++    }
++    if (!udp_checksum_valid(packet, 40, false)) {
++        on_error_(ErrorCode::MalformedInput, packet.input_offset, true, "invalid IPv6 UDP checksum");
+         return;
+     }
+     UdpFlow flow;
+@@ -194,6 +216,11 @@
+         on_error_(ErrorCode::MalformedInput, packet.input_offset, true, "invalid IPv4 UDP length");
+         return;
+     }
++    if (!checksum_valid(checksum_sum(0, packet.payload, header)) ||
++        !udp_checksum_valid(packet, header, true)) {
++        on_error_(ErrorCode::MalformedInput, packet.input_offset, true, "invalid IPv4 header or UDP checksum");
++        return;
++    }
+     UdpFlow flow;
+     flow.ip_version = 4;
+     std::copy_n(packet.payload + 12, 4, flow.source.begin());
+@@ -205,7 +232,15 @@
+ void CompressedIpParser::udp_payload(const UdpFlow& flow, const std::uint8_t* data,
+                                      std::size_t size, std::uint64_t offset) {
+     if (flow.destination_port != 123) {
+-        on_error_(ErrorCode::UnsupportedFeature, offset, true, "unsupported ordinary UDP MMTP profile");
++        const TransportContext key = OrdinaryUdpContext{flow};
++        if (selected_service_ && *selected_service_ != key) return;
++        auto* entry = state(key, offset);
++        if (entry == nullptr) return;
++        if (!entry->flow) {
++            entry->flow = flow;
++            on_flow_(FlowBinding{key, flow, offset, std::nullopt});
++        }
++        if (auto* parser = media_context(key, offset)) parser->push(data, size, offset);
+         return;
+     }
+     if (size < 48 || ((data[0] >> 3U) & 7U) < 3 || ((data[0] >> 3U) & 7U) > 4 ||
+@@ -225,8 +260,8 @@
+                   "truncated compressed-IP header");
+         return;
+     }
+-    const auto context_id = static_cast<std::uint32_t>(read_be16(packet.payload) >> 4U);
+-    if (selected_service_.has_value() && *selected_service_ != context_id) return;
++    const TransportContext context = HcfbContext{static_cast<std::uint16_t>(read_be16(packet.payload) >> 4U)};
++    if (selected_service_.has_value() && *selected_service_ != context) return;
+     const auto mode = packet.payload[2];
+     std::size_t cursor = 3;
+     std::size_t compressed_header_size = 0;
+@@ -270,15 +305,15 @@
+             std::copy_n(header + 22, 16, flow.destination.begin());
+             flow.source_port = read_be16(header + 38); flow.destination_port = read_be16(header + 40);
+         }
+-        auto* entry = state(context_id, packet.input_offset);
++        auto* entry = state(context, packet.input_offset);
+         if (entry == nullptr) return;
+         if (entry->flow && *entry->flow != flow) entry->parser.reset();
+         entry->flow = flow;
+-        on_flow_(FlowBinding{context_id, flow, packet.input_offset, mode});
++        on_flow_(FlowBinding{context, flow, packet.input_offset, mode});
+     }
+     cursor += compressed_header_size;
+ 
+-    const auto binding = contexts_.find(context_id);
++    const auto binding = contexts_.find(context);
+     if (binding != contexts_.end() && binding->second.flow) {
+         const auto& flow = *binding->second.flow;
+         if ((mode == 0x21 && flow.ip_version != 4) ||
+@@ -292,7 +327,7 @@
+         }
+     }
+ 
+-    auto* parser = context(context_id, packet.input_offset);
++    auto* parser = media_context(context, packet.input_offset);
+     if (parser == nullptr) {
+         return;
+     }
+diff --git a/src/compressed_ip_parser.hpp b/src/compressed_ip_parser.hpp
+--- a/src/compressed_ip_parser.hpp
++++ b/src/compressed_ip_parser.hpp
+@@ -51,15 +51,15 @@
+     void consume(const TlvPacketView&);
+     void flush();
+     void reset();
+-    void select_service(std::optional<std::uint32_t> context_id);
++    void select_service(std::optional<TransportContext> context);
+ 
+ private:
+     struct ContextState {
+         aribtlv::storage::Unique<MmtpParser> parser;
+         std::optional<UdpFlow> flow;
+     };
+-    ContextState* state(std::uint32_t context_id, std::uint64_t input_offset);
+-    MmtpParser* context(std::uint32_t context_id, std::uint64_t input_offset);
++    ContextState* state(TransportContext context, std::uint64_t input_offset);
++    MmtpParser* media_context(TransportContext context, std::uint64_t input_offset);
+     void parse_ipv6(const TlvPacketView&);
+     void parse_ipv4(const TlvPacketView&);
+     void parse_compressed(const TlvPacketView&);
+@@ -89,10 +89,10 @@
+     FlowCallback on_flow_;
+     NtpCallback on_ntp_;
+     ErrorCallback on_error_;
+-    std::optional<std::uint32_t> selected_service_;
++    std::optional<TransportContext> selected_service_;
+     std::size_t active_packet_states_ = 0;
+     std::size_t active_packages_ = 0;
+-    aribtlv::storage::UnorderedMap<std::uint32_t, ContextState> contexts_;
++    aribtlv::storage::Map<TransportContext, ContextState> contexts_;
+ };
+ 
+ } // namespace aribtlv::detail
+diff --git a/src/context_key.hpp b/src/context_key.hpp
+--- /dev/null
++++ b/src/context_key.hpp
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <aribtlv/types.hpp>
++
++namespace aribtlv::detail {
++inline storage::String context_key(const TransportContext& context) {
++    if (const auto* cid = std::get_if<HcfbContext>(&context))
++        return storage::String("h:") + storage::to_string(cid->cid);
++    const auto& flow = std::get<OrdinaryUdpContext>(context).flow;
++    auto result = storage::String("u:") + storage::to_string(flow.ip_version) + ':';
++    const auto address = [&](const auto& bytes) {
++        constexpr char hex[] = "0123456789abcdef";
++        for (const auto byte : bytes) {
++            result.push_back(hex[byte >> 4]);
++            result.push_back(hex[byte & 15]);
++        }
++        result.push_back(':');
++    };
++    address(flow.source);
++    address(flow.destination);
++    result += storage::to_string(flow.source_port) + ':' + storage::to_string(flow.destination_port);
++    return result;
++}
++}
+diff --git a/src/demuxer.cpp b/src/demuxer.cpp
+--- a/src/demuxer.cpp
++++ b/src/demuxer.cpp
+@@ -1,3 +1,4 @@
++#include "context_key.hpp"
+ #include <aribtlv/allocation.hpp>
+ #include <aribtlv/demuxer.hpp>
+ 
+@@ -143,11 +144,11 @@
+         if (reposition_epoch_ == 0) ++reposition_epoch_;
+     }
+ 
+-    void select_service(std::optional<std::uint32_t> context_id) {
++    void select_service(std::optional<TransportContext> context) {
+         sink_.onServiceStateReset(
+             ServiceStateReset{selected_service_, ServiceStateResetReason::ServiceSelection});
+-        selected_service_ = context_id;
+-        ip_.select_service(context_id);
++        selected_service_ = context;
++        ip_.select_service(context);
+         if (limits_.collection_policy != CollectionPolicy::Full) emitted_reposition_epochs_.clear();
+         if (limits_.collect_application_resources) application_resources_.reset();
+         clear_service_state();
+@@ -242,7 +243,7 @@
+                    first->reference_start_time_leap_indicator ==
+                        second->reference_start_time_leap_indicator;
+         };
+-        return left.track_id == right.track_id && left.context_id == right.context_id &&
++        return left.track_id == right.track_id && left.context == right.context &&
+                left.packet_id == right.packet_id && left.asset_id == right.asset_id &&
+                left.kind == right.kind && left.codec == right.codec &&
+                left.language == right.language && left.component_tag == right.component_tag &&
+@@ -253,7 +254,7 @@
+ 
+     static bool same_application_service(const ApplicationServiceInfo& left,
+                                          const ApplicationServiceInfo& right) {
+-        if (left.context_id != right.context_id ||
++        if (left.context != right.context ||
+             left.application_format != right.application_format ||
+             left.document_resolution != right.document_resolution ||
+             left.default_ait != right.default_ait ||
+@@ -275,14 +276,14 @@
+     }
+ 
+     static bool same_data_asset(const DataAssetInfo& left, const DataAssetInfo& right) {
+-        return left.context_id == right.context_id && left.packet_id == right.packet_id &&
++        return left.context == right.context && left.packet_id == right.packet_id &&
+             left.asset_id == right.asset_id && left.asset_type == right.asset_type &&
+             left.component_tag == right.component_tag &&
+             left.presentation_regions == right.presentation_regions;
+     }
+ 
+     static bool same_application(const ApplicationInfo& left, const ApplicationInfo& right) {
+-        return left.context_id == right.context_id &&
++        return left.context == right.context &&
+             left.source_packet_id == right.source_packet_id &&
+             left.application_type == right.application_type &&
+             left.organization_id == right.organization_id &&
+@@ -302,26 +303,26 @@
+     }
+ 
+     void service(ServiceInfo info) {
+-        if (selected_service_.has_value() && *selected_service_ != info.context_id) {
++        if (selected_service_.has_value() && *selected_service_ != info.context) {
+             return;
+         }
+         if (limits_.collection_policy != CollectionPolicy::Full) {
+             sink_.onService(info);
+             return;
+         }
+-        const auto found = services_.find(info.context_id);
++        const auto found = services_.find(info.context);
+         if (found != services_.end() && info.package_id.empty() && !found->second.empty()) {
+             return;
+         }
+         if (found != services_.end() && found->second == info.package_id) {
+             return;
+         }
+-        services_[info.context_id] = info.package_id;
++        services_[info.context] = info.package_id;
+         sink_.onService(info);
+     }
+ 
+     std::uint64_t track(TrackInfo info) {
+-        if (selected_service_.has_value() && *selected_service_ != info.context_id) {
++        if (selected_service_.has_value() && *selected_service_ != info.context) {
+             return 0;
+         }
+         if (limits_.collection_policy != CollectionPolicy::Full) {
+@@ -332,11 +333,9 @@
+             }
+             return next_track_id_++;
+         }
+-        aribtlv::storage::String identity;
+-        identity.reserve(6 + info.asset_id.size());
+-        for (const auto shift : {24U, 16U, 8U, 0U}) {
+-            identity.push_back(static_cast<char>((info.context_id >> shift) & 0xffU));
+-        }
++        auto identity = aribtlv::detail::context_key(info.context);
++        identity.reserve(identity.size() + 3 + info.asset_id.size());
++        identity.push_back('\0');
+         identity.push_back(static_cast<char>(info.packet_id >> 8U));
+         identity.push_back(static_cast<char>(info.packet_id & 0xffU));
+         identity.append(reinterpret_cast<const char*>(info.asset_id.data()), info.asset_id.size());
+@@ -350,13 +349,13 @@
+     }
+ 
+     void mpt_snapshot(MptSnapshot snapshot) {
+-        if (selected_service_.has_value() && *selected_service_ != snapshot.context_id) return;
++        if (selected_service_.has_value() && *selected_service_ != snapshot.context) return;
+         if (limits_.collection_policy != CollectionPolicy::Full) {
+             for (const auto id : snapshot.removed_track_ids) emitted_reposition_epochs_.erase(id);
+             sink_.onMptSnapshot(snapshot);
+             return;
+         }
+-        const auto previous = mpt_snapshots_.find(snapshot.context_id);
++        const auto previous = mpt_snapshots_.find(snapshot.context);
+         bool unchanged = previous != mpt_snapshots_.end() &&
+             previous->second.version == snapshot.version &&
+             previous->second.mode == snapshot.mode &&
+@@ -394,7 +393,7 @@
+ 
+         sink_.onMptSnapshot(snapshot);
+         for (auto it = current_tracks_.begin(); it != current_tracks_.end();) {
+-            if (it->second.context_id != snapshot.context_id) {
++            if (it->second.context != snapshot.context) {
+                 ++it;
+                 continue;
+             }
+@@ -419,7 +418,7 @@
+ 
+         aribtlv::storage::Vector<ApplicationServiceInfo> old_services;
+         for (auto it = application_services_.begin(); it != application_services_.end();) {
+-            if (it->second.context_id == snapshot.context_id) {
++            if (it->second.context == snapshot.context) {
+                 old_services.push_back(it->second);
+                 it = application_services_.erase(it);
+             } else {
+@@ -433,12 +432,12 @@
+                              })) {
+                 sink_.onApplicationServiceRemoved(old);
+                 if (old.ait_packet_id.has_value()) retire_mh_ait_source(
+-                    snapshot.context_id, *old.ait_packet_id);
++                    snapshot.context, *old.ait_packet_id);
+             }
+         }
+         for (std::size_t index = 0; index < snapshot.application_services.size(); ++index) {
+             const auto& info = snapshot.application_services[index];
+-            application_services_[aribtlv::storage::to_string(snapshot.context_id) + ':' +
++            application_services_[aribtlv::detail::context_key(snapshot.context) + ':' +
+                                   aribtlv::storage::to_string(index)] = info;
+             if (std::none_of(old_services.begin(), old_services.end(), [&](const auto& value) {
+                     return same_application_service(value, info);
+@@ -447,7 +446,7 @@
+ 
+         aribtlv::storage::Vector<DataAssetInfo> old_assets;
+         for (auto it = data_assets_.begin(); it != data_assets_.end();) {
+-            if (it->second.context_id == snapshot.context_id) {
++            if (it->second.context == snapshot.context) {
+                 old_assets.push_back(it->second);
+                 it = data_assets_.erase(it);
+             } else {
+@@ -462,32 +461,32 @@
+         }
+         for (std::size_t index = 0; index < snapshot.data_assets.size(); ++index) {
+             const auto& info = snapshot.data_assets[index];
+-            data_assets_[aribtlv::storage::to_string(snapshot.context_id) + ':' +
++            data_assets_[aribtlv::detail::context_key(snapshot.context) + ':' +
+                          aribtlv::storage::to_string(index)] = info;
+             if (std::none_of(old_assets.begin(), old_assets.end(),
+                              [&](const auto& value) { return same_data_asset(value, info); })) {
+                 sink_.onDataAsset(info);
+             }
+         }
+-        mpt_snapshots_[snapshot.context_id] = std::move(snapshot);
++        mpt_snapshots_[snapshot.context] = std::move(snapshot);
+     }
+ 
+     void package_list(PackageListSnapshot snapshot) {
+-        if (selected_service_.has_value() && *selected_service_ != snapshot.context_id) return;
++        if (selected_service_.has_value() && *selected_service_ != snapshot.context) return;
+         for (const auto id : snapshot.removed_track_ids) emitted_reposition_epochs_.erase(id);
+         sink_.onPackageListSnapshot(snapshot);
+     }
+ 
+-    void retire_mh_ait_source(const std::uint32_t context_id,
++    void retire_mh_ait_source(const TransportContext context,
+                               const std::uint16_t source_packet_id) {
+         for (auto it = mh_ait_snapshots_.begin(); it != mh_ait_snapshots_.end();) {
+-            if (it->second.context_id != context_id ||
++            if (it->second.context != context ||
+                 it->second.source_packet_id != source_packet_id) {
+                 ++it;
+                 continue;
+             }
+             for (const auto& application_info : it->second.applications) {
+-                const auto key = aribtlv::storage::to_string(application_info.context_id) + ':' +
++                const auto key = aribtlv::detail::context_key(application_info.context) + ':' +
+                     aribtlv::storage::to_string(application_info.source_packet_id) + ':' +
+                     aribtlv::storage::to_string(application_info.application_type) + ':' +
+                     aribtlv::storage::to_string(application_info.organization_id) + ':' +
+@@ -500,7 +499,7 @@
+     }
+ 
+     bool accepts_mh_ait(const MhAitSnapshot& snapshot) const {
+-        const auto mpt = mpt_snapshots_.find(snapshot.context_id);
++        const auto mpt = mpt_snapshots_.find(snapshot.context);
+         if (mpt == mpt_snapshots_.end()) return true;
+         return std::any_of(mpt->second.application_services.begin(),
+                            mpt->second.application_services.end(), [&](const auto& service) {
+@@ -508,9 +507,9 @@
+                            });
+     }
+ 
+-    bool accepts_data_transmission(const std::uint32_t context_id,
++    bool accepts_data_transmission(const TransportContext context,
+                                    const std::uint16_t packet_id) const {
+-        const auto mpt = mpt_snapshots_.find(context_id);
++        const auto mpt = mpt_snapshots_.find(context);
+         if (mpt == mpt_snapshots_.end()) return true;
+         return std::any_of(mpt->second.application_services.begin(),
+                            mpt->second.application_services.end(), [&](const auto& service) {
+@@ -519,9 +518,9 @@
+                            });
+     }
+ 
+-    bool accepts_emt(const std::uint32_t context_id,
++    bool accepts_emt(const TransportContext context,
+                      const std::uint16_t packet_id) const {
+-        const auto mpt = mpt_snapshots_.find(context_id);
++        const auto mpt = mpt_snapshots_.find(context);
+         if (mpt == mpt_snapshots_.end()) return true;
+         for (const auto& service : mpt->second.application_services) {
+             if (std::any_of(service.event_message_locations.begin(),
+@@ -533,11 +532,11 @@
+     }
+ 
+     void mh_ait_snapshot(MhAitSnapshot snapshot) {
+-        if (selected_service_.has_value() && *selected_service_ != snapshot.context_id) return;
++        if (selected_service_.has_value() && *selected_service_ != snapshot.context) return;
+         if (!accepts_mh_ait(snapshot)) return;
+         sink_.onMhAitSnapshot(snapshot);
+         if (!snapshot.current_next) return;
+-        const auto snapshot_key = aribtlv::storage::to_string(snapshot.context_id) + ':' +
++        const auto snapshot_key = aribtlv::detail::context_key(snapshot.context) + ':' +
+             aribtlv::storage::to_string(snapshot.source_packet_id) + ':' +
+             aribtlv::storage::to_string(snapshot.application_type);
+         aribtlv::storage::Vector<ApplicationInfo> old_applications;
+@@ -549,7 +548,7 @@
+                                  return value.organization_id == old.organization_id &&
+                                      value.application_id == old.application_id;
+                              })) {
+-                const auto key = aribtlv::storage::to_string(old.context_id) + ':' +
++                const auto key = aribtlv::detail::context_key(old.context) + ':' +
+                     aribtlv::storage::to_string(old.source_packet_id) + ':' +
+                     aribtlv::storage::to_string(old.application_type) + ':' +
+                     aribtlv::storage::to_string(old.organization_id) + ':' +
+@@ -563,8 +562,8 @@
+     }
+ 
+     void application_service(ApplicationServiceInfo info) {
+-        if (selected_service_.has_value() && *selected_service_ != info.context_id) return;
+-        const auto key = aribtlv::storage::to_string(info.context_id) + ':' +
++        if (selected_service_.has_value() && *selected_service_ != info.context) return;
++        const auto key = aribtlv::detail::context_key(info.context) + ':' +
+             aribtlv::storage::to_string(info.ait_packet_id.value_or(0xffffU)) + ':' +
+             aribtlv::storage::to_string(info.data_transmission_packet_id.value_or(0xffffU));
+         const auto found = application_services_.find(key);
+@@ -580,8 +579,8 @@
+     }
+ 
+     void data_asset(DataAssetInfo info) {
+-        if (selected_service_.has_value() && *selected_service_ != info.context_id) return;
+-        aribtlv::storage::String key = aribtlv::storage::to_string(info.context_id) + ':' + aribtlv::storage::to_string(info.packet_id) + ':';
++        if (selected_service_.has_value() && *selected_service_ != info.context) return;
++        aribtlv::storage::String key = aribtlv::detail::context_key(info.context) + ':' + aribtlv::storage::to_string(info.packet_id) + ':';
+         key.append(reinterpret_cast<const char*>(info.asset_id.data()), info.asset_id.size());
+         const auto found = data_assets_.find(key);
+         if (found != data_assets_.end() && found->second.asset_type == info.asset_type &&
+@@ -594,8 +593,8 @@
+     }
+ 
+     void layout(LayoutConfiguration info) {
+-        if (selected_service_.has_value() && *selected_service_ != info.context_id) return;
+-        const auto key = aribtlv::storage::to_string(info.context_id) + ':' +
++        if (selected_service_.has_value() && *selected_service_ != info.context) return;
++        const auto key = aribtlv::detail::context_key(info.context) + ':' +
+             aribtlv::storage::to_string(info.source_packet_id);
+         const auto found = layouts_.find(key);
+         if (found != layouts_.end() && found->second.version == info.version &&
+@@ -608,23 +607,23 @@
+     }
+ 
+     void data_unit(DataUnit unit) {
+-        if (selected_service_.has_value() && *selected_service_ != unit.context_id) return;
++        if (selected_service_.has_value() && *selected_service_ != unit.context) return;
+         application_resources_.onDataUnit(unit);
+         sink_.onDataUnit(std::move(unit));
+     }
+ 
+     void signalling(SignallingMessage message) {
+-        if (selected_service_.has_value() && *selected_service_ != message.context_id) return;
++        if (selected_service_.has_value() && *selected_service_ != message.context) return;
+         sink_.onSignallingMessage(std::move(message));
+     }
+ 
+     void eit_section(MhEitSection section) {
+-        if (selected_service_.has_value() && *selected_service_ != section.context_id) return;
++        if (selected_service_.has_value() && *selected_service_ != section.context) return;
+         if (limits_.collection_policy != CollectionPolicy::Full) {
+             sink_.onMhEitSection(section);
+             return;
+         }
+-        const auto key = aribtlv::storage::to_string(section.context_id) + ':' +
++        const auto key = aribtlv::detail::context_key(section.context) + ':' +
+             aribtlv::storage::to_string(section.source_packet_id) + ':' +
+             aribtlv::storage::to_string(section.table_id) + ':' +
+             aribtlv::storage::to_string(section.original_network_id) + ':' +
+@@ -656,13 +655,13 @@
+     }
+ 
+     void mh_sdt(MhSdtSnapshot snapshot) {
+-        if (selected_service_.has_value() && *selected_service_ != snapshot.context_id) return;
++        if (selected_service_.has_value() && *selected_service_ != snapshot.context) return;
+         if (!snapshot.current_next) return;
+         if (limits_.collection_policy != CollectionPolicy::Full) {
+             sink_.onMhSdtSnapshot(snapshot);
+             return;
+         }
+-        const auto key = aribtlv::storage::to_string(snapshot.context_id) + ':' +
++        const auto key = aribtlv::detail::context_key(snapshot.context) + ':' +
+             aribtlv::storage::to_string(snapshot.source_packet_id) + ':' +
+             aribtlv::storage::to_string(snapshot.table_id) + ':' +
+             aribtlv::storage::to_string(snapshot.tlv_stream_id) + ':' +
+@@ -676,12 +675,12 @@
+     }
+ 
+     void mh_tot(MhTotInfo info) {
+-        if (selected_service_.has_value() && *selected_service_ != info.context_id) return;
++        if (selected_service_.has_value() && *selected_service_ != info.context) return;
+         if (limits_.collection_policy != CollectionPolicy::Full) {
+             sink_.onMhTot(info);
+             return;
+         }
+-        const auto key = aribtlv::storage::to_string(info.context_id) + ':' +
++        const auto key = aribtlv::detail::context_key(info.context) + ':' +
+             aribtlv::storage::to_string(info.source_packet_id);
+         const auto found = mh_tot_.find(key);
+         if (found != mh_tot_.end() &&
+@@ -691,10 +690,10 @@
+     }
+ 
+     void stream_event(StreamEvent event) {
+-        if (selected_service_.has_value() && *selected_service_ != event.context_id) return;
+-        if (!accepts_emt(event.context_id, event.source_packet_id)) return;
++        if (selected_service_.has_value() && *selected_service_ != event.context) return;
++        if (!accepts_emt(event.context, event.source_packet_id)) return;
+         if (!event.current_next) return;
+-        const auto key = aribtlv::storage::to_string(event.context_id) + ':' +
++        const auto key = aribtlv::detail::context_key(event.context) + ':' +
+             aribtlv::storage::to_string(event.event_message_tag) + ':' +
+             aribtlv::storage::to_string(event.data_event_id) + ':' +
+             aribtlv::storage::to_string(event.message_group_id) + ':' +
+@@ -710,12 +709,12 @@
+ 
+     void viewer_participation(ViewerParticipationNotification notification) {
+         if (selected_service_.has_value() &&
+-            *selected_service_ != notification.context_id) {
+-            return;
+-        }
+-        if (!accepts_emt(notification.context_id, notification.source_packet_id)) return;
++            *selected_service_ != notification.context) {
++            return;
++        }
++        if (!accepts_emt(notification.context, notification.source_packet_id)) return;
+         if (!notification.current_next) return;
+-        const auto key = aribtlv::storage::to_string(notification.context_id) + ':' +
++        const auto key = aribtlv::detail::context_key(notification.context) + ':' +
+             aribtlv::storage::to_string(notification.source_packet_id) + ':' +
+             aribtlv::storage::to_string(notification.event_message_tag) + ':' +
+             aribtlv::storage::to_string(notification.data_event_id) + ':' +
+@@ -730,8 +729,8 @@
+     }
+ 
+     void application(ApplicationInfo info) {
+-        if (selected_service_.has_value() && *selected_service_ != info.context_id) return;
+-        const auto key = aribtlv::storage::to_string(info.context_id) + ':' +
++        if (selected_service_.has_value() && *selected_service_ != info.context) return;
++        const auto key = aribtlv::detail::context_key(info.context) + ':' +
+             aribtlv::storage::to_string(info.source_packet_id) + ':' +
+             aribtlv::storage::to_string(info.application_type) + ':' +
+             aribtlv::storage::to_string(info.organization_id) + ':' + aribtlv::storage::to_string(info.application_id);
+@@ -745,9 +744,9 @@
+     }
+ 
+     void data_transmission(DataTransmissionTable table) {
+-        if (selected_service_.has_value() && *selected_service_ != table.context_id) return;
+-        if (!accepts_data_transmission(table.context_id, table.source_packet_id)) return;
+-        const auto key = aribtlv::storage::to_string(table.context_id) + ':' +
++        if (selected_service_.has_value() && *selected_service_ != table.context) return;
++        if (!accepts_data_transmission(table.context, table.source_packet_id)) return;
++        const auto key = aribtlv::detail::context_key(table.context) + ':' +
+             aribtlv::storage::to_string(table.table_id) + ':' + aribtlv::storage::to_string(table.session_id) + ':' +
+             aribtlv::storage::to_string(table.section_number);
+         const auto found = data_transmission_tables_.find(key);
+@@ -760,8 +759,8 @@
+     }
+ 
+     void data_directory(DataDirectoryTable table) {
+-        if (selected_service_.has_value() && *selected_service_ != table.context_id) return;
+-        const auto key = aribtlv::storage::to_string(table.context_id) + ':' +
++        if (selected_service_.has_value() && *selected_service_ != table.context) return;
++        const auto key = aribtlv::detail::context_key(table.context) + ':' +
+             aribtlv::storage::to_string(table.session_id) + ':' + aribtlv::storage::to_string(table.section_number);
+         const auto found = data_directory_versions_.find(key);
+         if (found != data_directory_versions_.end() && found->second == table.version) return;
+@@ -771,8 +770,8 @@
+     }
+ 
+     void data_asset_management(DataAssetManagementTable table) {
+-        if (selected_service_.has_value() && *selected_service_ != table.context_id) return;
+-        const auto key = aribtlv::storage::to_string(table.context_id) + ':' +
++        if (selected_service_.has_value() && *selected_service_ != table.context) return;
++        const auto key = aribtlv::detail::context_key(table.context) + ':' +
+             aribtlv::storage::to_string(table.session_id) + ':' + aribtlv::storage::to_string(table.section_number);
+         const auto found = data_asset_management_versions_.find(key);
+         if (found != data_asset_management_versions_.end() && found->second == table.version) return;
+@@ -956,14 +955,14 @@
+     ApplicationResourceAssembler application_resources_;
+     detail::CompressedIpParser ip_;
+     detail::TlvParser tlv_;
+-    std::optional<std::uint32_t> selected_service_;
++    std::optional<TransportContext> selected_service_;
+     std::array<std::optional<std::uint64_t>, 3> selected_tracks_{};
+     std::array<std::uint64_t, 3> selection_boundaries_{};
+     std::array<bool, 3> selection_pending_{};
+     std::array<bool, 3> selection_wait_for_rap_{};
+     bool subtitle_passthrough_enabled_ = false;
+     std::uint64_t input_end_offset_ = 0;
+-    aribtlv::storage::UnorderedMap<std::uint32_t, aribtlv::storage::Vector<std::uint8_t>> services_;
++    aribtlv::storage::Map<TransportContext, aribtlv::storage::Vector<std::uint8_t>> services_;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, std::uint64_t> track_ids_;
+     aribtlv::storage::UnorderedMap<std::uint64_t, TrackInfo> current_tracks_;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, ApplicationServiceInfo> application_services_;
+@@ -979,7 +978,7 @@
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, DataTransmissionTable> data_transmission_tables_;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, std::uint8_t> data_directory_versions_;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, std::uint8_t> data_asset_management_versions_;
+-    aribtlv::storage::UnorderedMap<std::uint32_t, MptSnapshot> mpt_snapshots_;
++    aribtlv::storage::Map<TransportContext, MptSnapshot> mpt_snapshots_;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, MhAitSnapshot> mh_ait_snapshots_;
+     std::uint64_t next_track_id_ = 1;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, std::uint64_t> error_counts_;
+@@ -1031,9 +1030,9 @@
+     impl_->reposition(options);
+ }
+ 
+-void Demuxer::selectService(std::optional<std::uint32_t> context_id) {
++void Demuxer::selectService(std::optional<TransportContext> context) {
+     storage::Scope scope(resource_);
+-    impl_->select_service(context_id);
++    impl_->select_service(context);
+ }
+ 
+ void Demuxer::selectTrack(const TrackKind kind, std::optional<std::uint64_t> track_id) {
+diff --git a/src/duration_probe.cpp b/src/duration_probe.cpp
+--- a/src/duration_probe.cpp
++++ b/src/duration_probe.cpp
+@@ -77,7 +77,7 @@
+             unknown(DurationProbeFailure::InvalidSource);
+             return false;
+         }
+-        demuxer_.selectService(options_.service_context_id);
++        demuxer_.selectService(options_.service_context);
+         phase_ = Phase::Head;
+         issue_request(0, std::min(source_size_, options_.initial_range_size));
+         return true;
+diff --git a/src/mmtp_media_parser.cpp b/src/mmtp_media_parser.cpp
+--- a/src/mmtp_media_parser.cpp
++++ b/src/mmtp_media_parser.cpp
+@@ -564,7 +564,7 @@
+                                 const std::uint64_t input_offset,
+                                 const PacketExtensions& extensions) {
+     DataUnit unit;
+-    unit.context_id = context_id_;
++    unit.context = context_;
+     unit.packet_id = asset.info.packet_id;
+     unit.asset_id = asset.info.asset_id;
+     unit.asset_type = asset.info.asset_type;
+diff --git a/src/mmtp_parser.cpp b/src/mmtp_parser.cpp
+--- a/src/mmtp_parser.cpp
++++ b/src/mmtp_parser.cpp
+@@ -1,3 +1,4 @@
++#include "context_key.hpp"
+ #include <aribtlv/allocation.hpp>
+ #include "mmtp_parser.hpp"
+ 
+@@ -57,7 +58,7 @@
+ 
+ } // namespace
+ 
+-MmtpParser::MmtpParser(const std::uint32_t context_id, const Limits& limits,
++MmtpParser::MmtpParser(const TransportContext context, const Limits& limits,
+                        PackageCallback on_package, TrackCallback on_track,
+                        AccessUnitCallback on_access_unit,
+                        ApplicationServiceCallback on_application_service,
+@@ -81,7 +82,7 @@
+                        StateReleaseCallback release_state,
+                        StateAcquireCallback acquire_package,
+                        StateReleaseCallback release_package, ErrorCallback on_error)
+-    : context_id_(context_id), limits_(limits), on_package_(std::move(on_package)),
++    : context_(context), limits_(limits), on_package_(std::move(on_package)),
+       on_track_(std::move(on_track)), on_access_unit_(std::move(on_access_unit)),
+       on_application_service_(std::move(on_application_service)),
+       on_layout_(std::move(on_layout)),
+@@ -258,7 +259,7 @@
+                   payload, payload_size, input_offset, extensions);
+     } else {
+         on_error_(ErrorCode::UnsupportedFeature, input_offset, true,
+-                  "unsupported MMTP payload type in context " + aribtlv::storage::to_string(context_id_));
++                  "unsupported MMTP payload type in context " + aribtlv::detail::context_key(context_));
+     }
+ }
+ 
+diff --git a/src/mmtp_parser.hpp b/src/mmtp_parser.hpp
+--- a/src/mmtp_parser.hpp
++++ b/src/mmtp_parser.hpp
+@@ -59,7 +59,7 @@
+ 
+ class MmtpParser {
+ public:
+-    using PackageCallback = aribtlv::storage::Function<void(std::uint32_t, aribtlv::storage::Vector<std::uint8_t>)>;
++    using PackageCallback = aribtlv::storage::Function<void(TransportContext, aribtlv::storage::Vector<std::uint8_t>)>;
+     using TrackCallback = aribtlv::storage::Function<std::uint64_t(TrackInfo)>;
+     using AccessUnitCallback = aribtlv::storage::Function<void(TimedAccessUnit)>;
+     using ApplicationServiceCallback = aribtlv::storage::Function<void(ApplicationServiceInfo)>;
+@@ -83,7 +83,7 @@
+     using StateAcquireCallback = aribtlv::storage::Function<bool()>;
+     using StateReleaseCallback = aribtlv::storage::Function<void()>;
+ 
+-    MmtpParser(std::uint32_t context_id, const Limits&, PackageCallback,
++    MmtpParser(TransportContext context, const Limits&, PackageCallback,
+                TrackCallback, AccessUnitCallback, ApplicationServiceCallback,
+                LayoutCallback, DataAssetCallback, DataUnitCallback, SignallingCallback, MhEitCallback,
+                MhSdtCallback, MhTotCallback,
+@@ -311,7 +311,7 @@
+     bool append(SignallingAssembler&, const std::uint8_t*, std::size_t,
+                 std::uint64_t input_offset);
+ 
+-    std::uint32_t context_id_;
++    TransportContext context_;
+     Limits limits_;
+     PackageCallback on_package_;
+     TrackCallback on_track_;
+diff --git a/src/mmtp_product.cpp b/src/mmtp_product.cpp
+--- a/src/mmtp_product.cpp
++++ b/src/mmtp_product.cpp
+@@ -6,7 +6,7 @@
+ namespace aribtlv::detail {
+ namespace {
+ auto asset_fields(const TrackInfo& value) {
+-    return std::tie(value.context_id, value.packet_id, value.asset_id, value.package_id,
++    return std::tie(value.context, value.packet_id, value.asset_id, value.package_id,
+         value.kind, value.codec, value.language, value.component_tag, value.timescale,
+         value.audio, value.subtitle, value.presentation_regions);
+ }
+diff --git a/src/mmtp_signalling_parser.cpp b/src/mmtp_signalling_parser.cpp
+--- a/src/mmtp_signalling_parser.cpp
++++ b/src/mmtp_signalling_parser.cpp
+@@ -69,7 +69,7 @@
+     }
+     if (limits_.collection_policy != CollectionPolicy::Full) return;
+     SignallingMessage message;
+-    message.context_id = context_id_;
++    message.context = context_;
+     message.packet_id = packet_id;
+     message.message_id = message_id;
+     message.data.assign(data, data + size);
+@@ -313,12 +313,12 @@
+     return true;
+ }
+ 
+-bool parse_application_service_descriptor(const std::uint32_t context_id,
++bool parse_application_service_descriptor(const TransportContext context,
+                                           const std::uint8_t* payload,
+                                           const std::size_t length,
+                                           ApplicationServiceInfo& info) {
+     if (length < 3) return false;
+-    info.context_id = context_id;
++    info.context = context;
+     info.application_format = static_cast<std::uint8_t>(payload[0] >> 4U);
+     info.document_resolution = static_cast<std::uint8_t>(payload[1] >> 4U);
+     info.default_ait = (payload[2] & 0x80U) != 0;
+@@ -342,7 +342,7 @@
+     return true;
+ }
+ 
+-bool parse_program_descriptors(ByteReader& reader, const std::uint32_t context_id,
++bool parse_program_descriptors(ByteReader& reader, const TransportContext context,
+                                aribtlv::storage::Vector<ApplicationServiceInfo>& services) {
+     while (reader.remaining() != 0) {
+         std::uint16_t tag = 0;
+@@ -355,7 +355,7 @@
+         if (!reader.read_view(length, payload)) return false;
+         if (tag == 0x8034) {
+             ApplicationServiceInfo info;
+-            if (!parse_application_service_descriptor(context_id, payload, length, info)) {
++            if (!parse_application_service_descriptor(context, payload, length, info)) {
+                 return false;
+             }
+             services.push_back(std::move(info));
+@@ -580,7 +580,7 @@
+     if (section_size != length || section_size < 12) return false;
+ 
+     DataTransmissionTable result;
+-    result.context_id = context_id_;
++    result.context = context_;
+     result.source_packet_id = packet_id;
+     result.table_id = table[0];
+     result.session_id = table[3];
+@@ -600,7 +600,7 @@
+     if (table.data.size() < 12) return false;
+     ByteReader body(table.data.data() + 8, table.data.size() - 12);
+     DataDirectoryTable result;
+-    result.context_id = table.context_id;
++    result.context = table.context;
+     result.source_packet_id = table.source_packet_id;
+     result.session_id = table.session_id;
+     result.version = table.version;
+@@ -653,7 +653,7 @@
+     if (table.data.size() < 23) return false;
+     ByteReader body(table.data.data() + 8, table.data.size() - 12);
+     DataAssetManagementTable result;
+-    result.context_id = table.context_id;
++    result.context = table.context;
+     result.source_packet_id = table.source_packet_id;
+     result.session_id = table.session_id;
+     result.version = table.version;
+@@ -771,7 +771,7 @@
+     while (applications.remaining() != 0) {
+         if (applications.remaining() < 9) return false;
+         ApplicationInfo application = common;
+-        application.context_id = context_id_;
++        application.context = context_;
+         application.source_packet_id = packet_id;
+         application.application_type = application_type;
+         application.version = static_cast<std::uint8_t>((version_flags >> 1U) & 0x1fU);
+@@ -837,7 +837,7 @@
+ 
+     aribtlv::storage::Vector<std::uint8_t> committed_raw;
+     MhAitSnapshot snapshot;
+-    snapshot.context_id = context_id_;
++    snapshot.context = context_;
+     snapshot.source_packet_id = packet_id;
+     snapshot.application_type = application_type;
+     snapshot.version = version;
+@@ -866,7 +866,7 @@
+     if (section_length + 3 != size || section_length < 15) return false;
+ 
+     MhEitSection section;
+-    section.context_id = context_id_;
++    section.context = context_;
+     section.source_packet_id = packet_id;
+     section.table_id = data[0];
+     section.version = static_cast<std::uint8_t>((data[5] >> 1U) & 0x1fU);
+@@ -887,7 +887,7 @@
+     while (offset < section_end) {
+         if (section_end - offset < 12) return false;
+         EventInfo event;
+-        event.context_id = context_id_;
++        event.context = context_;
+         event.source_packet_id = packet_id;
+         event.table_id = data[0];
+         event.version = static_cast<std::uint8_t>((data[5] >> 1U) & 0x1fU);
+@@ -1137,7 +1137,7 @@
+         return true;
+     }
+     MhSdtSnapshot snapshot;
+-    snapshot.context_id = context_id_;
++    snapshot.context = context_;
+     snapshot.source_packet_id = packet_id;
+     snapshot.table_id = data[0];
+     snapshot.tlv_stream_id = tlv_stream_id;
+@@ -1168,7 +1168,7 @@
+     if (descriptors_length != size - 14) return false;
+ 
+     MhTotInfo result;
+-    result.context_id = context_id_;
++    result.context = context_;
+     result.source_packet_id = packet_id;
+     result.time_unix_milliseconds = *time;
+     result.input_offset = input_offset;
+@@ -1223,7 +1223,7 @@
+     ByteReader program_descriptor_reader(program_descriptors, program_descriptors_length);
+     aribtlv::storage::Vector<ApplicationServiceInfo> application_services;
+     if ((limits_.collection_policy == CollectionPolicy::Full &&
+-         !parse_program_descriptors(program_descriptor_reader, context_id_, application_services)) ||
++         !parse_program_descriptors(program_descriptor_reader, context_, application_services)) ||
+         !body.read_u8(asset_count)) {
+         return false;
+     }
+@@ -1281,7 +1281,7 @@
+         }
+ 
+         TrackInfo track;
+-        track.context_id = context_id_;
++        track.context = context_;
+         track.packet_id = *packet_id;
+         track.asset_id = std::move(asset_id);
+         track.package_id = package_id;
+@@ -1313,7 +1313,7 @@
+         } else if (limits_.collection_policy == CollectionPolicy::Full &&
+                    (asset_type == "aapp" || asset_type == "asgd" || asset_type == "aagd")) {
+             DataAssetInfo info;
+-            info.context_id = context_id_;
++            info.context = context_;
+             info.packet_id = *packet_id;
+             info.asset_id = std::move(track.asset_id);
+             info.asset_type = asset_type;
+@@ -1339,7 +1339,7 @@
+         timing.push_back(asset_timing(track.info, track.metadata));
+     if (limits_.collection_policy != CollectionPolicy::Full) {
+         MptSnapshot snapshot;
+-        snapshot.context_id = context_id_; snapshot.source_packet_id = packet_id;
++        snapshot.context = context_; snapshot.source_packet_id = packet_id;
+         snapshot.package_id = std::move(package_id); snapshot.version = data[1];
+         snapshot.mode = mode & 3U; snapshot.input_offset = input_offset;
+         snapshot.unsupported_assets = unsupported_assets;
+@@ -1427,7 +1427,7 @@
+     }
+ 
+     MptSnapshot snapshot;
+-    snapshot.context_id = context_id_;
++    snapshot.context = context_;
+     snapshot.source_packet_id = packet_id;
+     snapshot.package_id = package_id;
+     snapshot.version = data[1];
+@@ -1444,7 +1444,7 @@
+         if (found != data_assets_.end()) snapshot.data_assets.push_back(found->second.info);
+     }
+     committed_mpt_raw_.assign(data, data + size);
+-    on_package_(context_id_, snapshot.package_id);
++    on_package_(context_, snapshot.package_id);
+     on_mpt_snapshot_(std::move(snapshot));
+     return true;
+ }
+@@ -1457,7 +1457,7 @@
+     if (declared_size != size - 4) return false;
+     if (limits_.collection_policy != CollectionPolicy::Full && packet_id != 0) return true;
+     PackageListSnapshot snapshot;
+-    snapshot.context_id = context_id_;
++    snapshot.context = context_;
+     snapshot.source_packet_id = packet_id;
+     snapshot.version = data[1];
+     snapshot.input_offset = input_offset;
+@@ -1487,7 +1487,7 @@
+     if (limits_.collection_policy != CollectionPolicy::Full)
+         return commit_package_list(std::move(snapshot));
+     on_package_list_(snapshot);
+-    for (const auto &package : snapshot.packages) on_package_(context_id_, package.package_id);
++    for (const auto &package : snapshot.packages) on_package_(context_, package.package_id);
+     return true;
+ }
+ 
+diff --git a/src/mmtp_signalling_tables.cpp b/src/mmtp_signalling_tables.cpp
+--- a/src/mmtp_signalling_tables.cpp
++++ b/src/mmtp_signalling_tables.cpp
+@@ -112,7 +112,7 @@
+     if (declared_size != size - 4) return false;
+ 
+     LayoutConfiguration configuration;
+-    configuration.context_id = context_id_;
++    configuration.context = context_;
+     configuration.source_packet_id = packet_id;
+     configuration.version = data[1];
+     configuration.input_offset = input_offset;
+@@ -213,7 +213,7 @@
+     if (section_length == 9 && data_event_id == 0x0f && table_group_id == 0x0f00 &&
+         data[6] == 0 && data[7] == 0 && descriptor_views.empty()) {
+         ViewerParticipationNotification notification;
+-        notification.context_id = context_id_;
++        notification.context = context_;
+         notification.source_packet_id = packet_id;
+         notification.event_message_tag = tag == event_message_tags_.end()
+             ? std::uint8_t{0xff} : tag->second;
+@@ -241,7 +241,7 @@
+         if (descriptor.tag != 0xf003) continue;
+         if (descriptor.length < 14) return false;
+         StreamEvent event;
+-        event.context_id = context_id_;
++        event.context = context_;
+         event.source_packet_id = packet_id;
+         event.event_message_tag = event_message_tag;
+         event.data_event_id = data_event_id;
+diff --git a/tests/application_resources_tests.cpp b/tests/application_resources_tests.cpp
+--- a/tests/application_resources_tests.cpp
++++ b/tests/application_resources_tests.cpp
+@@ -92,7 +92,7 @@
+     return first;
+ }
+ 
+-aribtlv::DataDirectoryTable directory(const std::uint32_t context,
++aribtlv::DataDirectoryTable directory(const std::uint16_t context,
+                                        const std::uint8_t session = 0,
+                                        const std::uint8_t version = 0,
+                                        const std::uint8_t section = 0,
+@@ -101,7 +101,7 @@
+                                        const aribtlv::storage::String& base_path = "/sh4/60/001",
+                                        const aribtlv::storage::String& node_path = "top/source") {
+     aribtlv::DataDirectoryTable value;
+-    value.context_id = context;
++    value.context = aribtlv::HcfbContext{context};
+     value.session_id = session;
+     value.version = version;
+     value.section_number = section;
+@@ -114,7 +114,7 @@
+     return value;
+ }
+ 
+-aribtlv::DataAssetManagementTable management(const std::uint32_t context,
++aribtlv::DataAssetManagementTable management(const std::uint16_t context,
+                                                const std::uint32_t transaction,
+                                                const std::uint32_t download,
+                                                const std::uint32_t sequence = 9,
+@@ -126,7 +126,7 @@
+                                                const std::uint16_t node_tag = 7,
+                                                const bool include_mpu = true) {
+     aribtlv::DataAssetManagementTable value;
+-    value.context_id = context;
++    value.context = aribtlv::HcfbContext{context};
+     value.session_id = session;
+     value.version = version;
+     value.section_number = section;
+@@ -147,13 +147,13 @@
+     return value;
+ }
+ 
+-aribtlv::DataUnit unit(const std::uint32_t context, const std::uint32_t item,
++aribtlv::DataUnit unit(const std::uint16_t context, const std::uint32_t item,
+                         aribtlv::storage::Vector<std::uint8_t> bytes,
+                         const std::uint32_t sequence = 9,
+                         const std::uint32_t download = 20,
+                         const std::uint16_t component = 0x40) {
+     aribtlv::DataUnit value;
+-    value.context_id = context;
++    value.context = aribtlv::HcfbContext{context};
+     value.component_tag = component;
+     value.mpu_sequence_number = sequence;
+     value.item_id = item;
+@@ -162,9 +162,9 @@
+     return value;
+ }
+ 
+-aribtlv::ApplicationInfo application(const std::uint32_t context) {
++aribtlv::ApplicationInfo application(const std::uint16_t context) {
+     aribtlv::ApplicationInfo value;
+-    value.context_id = context;
++    value.context = aribtlv::HcfbContext{context};
+     value.application_type = 1;
+     value.organization_id = 2;
+     value.application_id = 3;
+@@ -245,28 +245,28 @@
+     state.state = aribtlv::ApplicationCollectionState::Ready;
+     store.onApplicationState(state);
+     aribtlv::ApplicationResource resource;
+-    resource.context_id = 4;
++    resource.context = aribtlv::HcfbContext{4};
+     resource.path = "sh4/60/001/top/source/index.html";
+     resource.content_type = "text/html";
+     resource.version = 3;
+     resource.data = {'o', 'k'};
+     store.onApplicationResource(std::move(resource));
+ 
+-    const auto found = store.get(4, "/sh4/60/001/top/source/index.html");
++    const auto found = store.get(aribtlv::HcfbContext{4}, "/sh4/60/001/top/source/index.html");
+     check(found && found->data == aribtlv::storage::Vector<std::uint8_t>({'o', 'k'}),
+           "virtual resource lookup failed");
+-    const auto files = store.list(4);
++    const auto files = store.list(aribtlv::HcfbContext{4});
+     check(files.size() == 1 && files[0].size == 2 && files[0].version == 3,
+           "virtual resource listing omitted metadata");
+-    check(store.waitFor(4, files[0].path, std::chrono::milliseconds(1)) != nullptr,
++    check(store.waitFor(aribtlv::HcfbContext{4}, files[0].path, std::chrono::milliseconds(1)) != nullptr,
+           "waitFor did not return an available resource");
+-    check(store.entryPath(4) == files[0].path,
++    check(store.entryPath(aribtlv::HcfbContext{4}) == files[0].path,
+           "virtual resource store did not resolve the ready application entry");
+-    check(store.get(4, "../escape") == nullptr,
++    check(store.get(aribtlv::HcfbContext{4}, "../escape") == nullptr,
+           "virtual resource store accepted path traversal");
+     store.onApplicationResourceRemoved(aribtlv::ApplicationResourceRemoval{
+-        4, 0, 0, 0, 0, 0, "sh4/60/001/top/source/index.html"});
+-    check(store.list(4).empty(), "virtual resource removal left a stale VFS entry");
++        aribtlv::HcfbContext{4}, 0, 0, 0, 0, 0, "sh4/60/001/top/source/index.html"});
++    check(store.list(aribtlv::HcfbContext{4}).empty(), "virtual resource removal left a stale VFS entry");
+     store.clear();
+     check(store.list().empty(), "virtual resource store did not clear its session");
+ }
+diff --git a/tests/c_api_tests.c b/tests/c_api_tests.c
+--- a/tests/c_api_tests.c
++++ b/tests/c_api_tests.c
+@@ -40,6 +40,24 @@
+     CHECK(state.errors > 0 && state.callback_valid);
+     CHECK(aribtlv_demuxer_select_track(demuxer, (aribtlv_track_kind)99, 1) ==
+           ARIBTLV_ERROR_INVALID_ARGUMENT);
++    CHECK(ARIBTLV_C_API_VERSION == 2);
++    aribtlv_transport_context context = {0};
++    context.kind = ARIBTLV_CONTEXT_HCFB;
++    context.value.hcfb_cid = 4095;
++    CHECK(aribtlv_demuxer_select_service(demuxer, context) == ARIBTLV_OK);
++    context.value.hcfb_cid = 4096;
++    CHECK(aribtlv_demuxer_select_service(demuxer, context) == ARIBTLV_ERROR_INVALID_ARGUMENT);
++    context.kind = ARIBTLV_CONTEXT_ORDINARY_UDP;
++    context.value.ordinary_udp.ip_version = 4;
++    context.value.ordinary_udp.destination_port = 5000;
++    CHECK(aribtlv_demuxer_select_service(demuxer, context) == ARIBTLV_OK);
++    context.value.ordinary_udp.ip_version = 6;
++    CHECK(aribtlv_demuxer_select_service(demuxer, context) == ARIBTLV_OK);
++    context.value.ordinary_udp.ip_version = 5;
++    CHECK(aribtlv_demuxer_select_service(demuxer, context) == ARIBTLV_ERROR_INVALID_ARGUMENT);
++    context.kind = 99;
++    CHECK(aribtlv_demuxer_select_service(demuxer, context) == ARIBTLV_ERROR_INVALID_ARGUMENT);
++    CHECK(aribtlv_demuxer_clear_service(demuxer) == ARIBTLV_OK);
+     CHECK(aribtlv_demuxer_reset(demuxer) == ARIBTLV_OK);
+     CHECK(aribtlv_demuxer_last_error(demuxer)[0] == '\0');
+     aribtlv_demuxer_destroy(demuxer);
+diff --git a/tests/demuxer_tests.cpp b/tests/demuxer_tests.cpp
+--- a/tests/demuxer_tests.cpp
++++ b/tests/demuxer_tests.cpp
+@@ -189,10 +189,10 @@
+     const auto data = stream_for_contexts(10, 11);
+     TestSink sink;
+     aribtlv::Demuxer demuxer(sink);
+-    demuxer.selectService(11);
++    demuxer.selectService(aribtlv::HcfbContext{11});
+     demuxer.push(data.data(), data.size());
+     demuxer.flush();
+-    check(sink.services.size() == 1 && sink.services[0].context_id == 11,
++    check(sink.services.size() == 1 && sink.services[0].context == aribtlv::TransportContext{aribtlv::HcfbContext{11}},
+           "service selection leaked another context");
+ 
+     demuxer.reset();
+@@ -227,7 +227,7 @@
+     aribtlv::Demuxer demuxer(sink);
+     demuxer.push(stream.data(), stream.size());
+     demuxer.flush();
+-    check(sink.services.size() == 1 && sink.services[0].context_id == 0x123,
++    check(sink.services.size() == 1 && sink.services[0].context == aribtlv::TransportContext{aribtlv::HcfbContext{0x123}},
+           "compressed-IP modes did not preserve their shared context ID");
+ 
+     aribtlv::Limits limits;
+@@ -985,7 +985,7 @@
+     check(sink.viewer_participation_notifications.size() == 2,
+           "viewer-participation EMT was not deduplicated by table version");
+     const auto& notification = sink.viewer_participation_notifications.front();
+-    check(notification.context_id == 1 && notification.source_packet_id == 0xff04 &&
++    check(notification.context == aribtlv::TransportContext{aribtlv::HcfbContext{1}} && notification.source_packet_id == 0xff04 &&
+               notification.event_message_tag == 0xff &&
+               notification.data_event_id == 0x0f &&
+               notification.message_group_id == 0x0f00 &&
+@@ -1109,7 +1109,7 @@
+     demuxer.push(data.data(), data.size());
+     demuxer.flush();
+     check(sink.tracks.size() == 3, "MPT did not discover exactly three supported tracks");
+-    check(sink.layouts.size() == 1 && sink.layouts[0].context_id == 1 &&
++    check(sink.layouts.size() == 1 && sink.layouts[0].context == aribtlv::TransportContext{aribtlv::HcfbContext{1}} &&
+               sink.layouts[0].source_packet_id == 0xff02 &&
+               sink.layouts[0].version == 7 &&
+               sink.layouts[0].background_color_rgb ==
+@@ -1245,7 +1245,7 @@
+     aribtlv::Demuxer demuxer(sink);
+     demuxer.push(data.data(), data.size());
+     demuxer.flush();
+-    demuxer.selectService(1);
++    demuxer.selectService(aribtlv::HcfbContext{1});
+     demuxer.push(data.data(), data.size());
+     demuxer.flush();
+     check(sink.layouts.size() == 2,
+@@ -1379,7 +1379,7 @@
+ void test_service_state_reset_notifications() {
+     TestSink sink;
+     aribtlv::Demuxer demuxer(sink);
+-    demuxer.selectService(1);
++    demuxer.selectService(aribtlv::HcfbContext{1});
+     demuxer.reset();
+     check(sink.service_resets.size() == 2 &&
+               sink.service_resets[0].reason ==

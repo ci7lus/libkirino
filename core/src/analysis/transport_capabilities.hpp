@@ -24,12 +24,7 @@ inline KirinoTransportCapabilities transport_capabilities(const KirinoInputInfo 
                              : format.inner == KIRINO_INNER_MMT ? KIRINO_TRANSPORT_MMT
                                                                 : KIRINO_TRANSPORT_UNKNOWN);
   value.identify = {KIRINO_CAPABILITY_AVAILABLE, 0};
-  if (format.inner == KIRINO_INNER_MMT &&
-      (format.observed_profiles & KIRINO_IDENTIFY_MMTP_V0_UDP)) {
-    const KirinoCapability unsupported{KIRINO_CAPABILITY_UNSUPPORTED,
-                                       KIRINO_CAPABILITY_REASON_FORMAT};
-    value.analyze = value.decode = value.display = value.save = unsupported;
-  } else if (format.inner == KIRINO_INNER_UNKNOWN) {
+  if (format.inner == KIRINO_INNER_UNKNOWN) {
     const KirinoCapability pending{KIRINO_CAPABILITY_PENDING, KIRINO_CAPABILITY_REASON_HEADER};
     const KirinoCapability unsupported{KIRINO_CAPABILITY_UNSUPPORTED,
                                        KIRINO_CAPABILITY_REASON_FORMAT};

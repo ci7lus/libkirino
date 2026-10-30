@@ -55,7 +55,7 @@ KirinoSISourceView source(const mmt::TableSource &s) {
   KirinoSISourceView v{};
   v.kind = KIRINO_TRANSPORT_MMT;
   v.table_id = s.table_id;
-  v.value.mmt = {s.context_id, s.packet_id};
+  v.value.mmt = {mmt::context_view(s.context), s.packet_id};
   return v;
 }
 
@@ -63,7 +63,7 @@ KirinoSISubjectView subject(const mmt::TableSource &s, uint16_t sid) {
   KirinoSISubjectView v{};
   v.kind = KIRINO_TRANSPORT_MMT;
   v.actual = s.table_id == 0x8b || s.table_id == 0x9f;
-  v.value.mmt = {s.context_id, s.original_network_id, s.tlv_stream_id, sid};
+  v.value.mmt = {mmt::context_view(s.context), s.original_network_id, s.tlv_stream_id, sid};
   return v;
 }
 
@@ -78,16 +78,6 @@ KirinoSIState quality(KirinoAcquisitionItem i) {
   default:
     return i.reasons & KIRINO_ACQUISITION_REASON_INVALID ? KIRINO_SI_INVALID : KIRINO_SI_PARTIAL;
   }
-}
-
-KirinoSIMMTNetworkFlow network_flow(const mmt::UdpFlow &flow) {
-  KirinoSIMMTNetworkFlow value{};
-  value.ip_version = flow.ip_version;
-  std::copy(flow.source.begin(), flow.source.end(), value.source);
-  std::copy(flow.destination.begin(), flow.destination.end(), value.destination);
-  value.source_port = flow.source_port;
-  value.destination_port = flow.destination_port;
-  return value;
 }
 
 uint64_t ntp(const std::array<uint8_t, 48> &header, size_t offset) {
@@ -217,7 +207,7 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
       }
       KirinoSIServiceView v{};
       v.transport.kind = KIRINO_TRANSPORT_MMT;
-      v.transport.value.mmt = {s.transport.context,
+      v.transport.value.mmt = {mmt::context_view(s.transport.context),
                                {s.transport.package.data(), s.transport.package.size()}};
       v.id = s.id;
       v.state = s.mpt_acquired ? KIRINO_SI_COMPLETE : KIRINO_SI_PARTIAL;
@@ -306,8 +296,8 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
       out->events.push_back(v);
     }
   for (const auto &flow : out->root->flows)
-    out->flows.push_back(
-        {flow->context_id, network_flow(flow->flow), flow->generation, flow->observed_offset});
+    out->flows.push_back({mmt::context_view(flow->context), network_flow(flow->flow),
+                          flow->generation, flow->observed_offset});
   for (const auto &observation : out->root->ntp) {
     const auto &header = observation->header;
     out->ntp.push_back({network_flow(observation->flow), uint8_t((header[0] >> 3) & 7),
@@ -344,7 +334,7 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
     KirinoSIMMTMPTEvidenceView value{};
     value.id = mpt->id;
     value.transport.kind = KIRINO_TRANSPORT_MMT;
-    value.transport.value.mmt = {mpt->service.context,
+    value.transport.value.mmt = {mmt::context_view(mpt->service.context),
                                  {mpt->service.package.data(), mpt->service.package.size()}};
     value.source_packet_id = mpt->source_packet_id;
     value.version = mpt->version;
@@ -674,7 +664,8 @@ KirinoSISnapshot *MMTState::snapshot() {
       const auto acquisition =
           a.current_parser() ? a.parser->program_state(original->subject) : state.events;
       for (auto &program : programs->programs)
-        if (program.source.value.mmt.context_id == original->subject.source.context_id &&
+        if (mmt::context_matches(program.source.value.mmt.context,
+                                 original->subject.source.context) &&
             program.source.value.mmt.packet_id == original->subject.source.packet_id &&
             program.subject.value.mmt.service_id == original->subject.service_id)
           program.acquisition = acquisition;

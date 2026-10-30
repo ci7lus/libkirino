@@ -22,7 +22,7 @@ static TrackConfiguration::View configuration_view(std::span<const uint8_t> code
   view.description.video.width = 3840;
   view.description.video.height = 2160;
   view.description.bit_depth = 10;
-  view.context_id = 1;
+  view.context = kirino::mmt::HcfbContext{1};
   view.packet_id = 0xf300;
   view.codec = codec;
   view.package = package;
@@ -88,7 +88,8 @@ static void copied_data_and_shared_configuration_outlive_producers() {
   CHECK_EQ(public_track.observation.acquisition_epoch, 3u);
   CHECK_EQ(public_track.configuration_revision, 4u);
   CHECK_EQ(public_track.transport.kind, KIRINO_TRANSPORT_MMT);
-  CHECK_EQ(public_track.transport.value.mmt.context_id, 1u);
+  CHECK_EQ(public_track.transport.value.mmt.context.kind, KIRINO_MMT_CONTEXT_HCFB);
+  CHECK_EQ(public_track.transport.value.mmt.context.value.hcfb_cid, 1u);
   CHECK_EQ(public_track.transport.value.mmt.packet_id, 0xf300);
   CHECK_EQ(public_track.transport.value.mmt.package_id.size, 2u);
   CHECK_EQ(public_track.transport.value.mmt.package_id.data[1], 3);

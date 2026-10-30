@@ -133,8 +133,8 @@ public struct BroadcastResource: Sendable {
     try broadcastStatus(kirino_resource_bytes(resource, &pointer, &count))
     guard count == metadata.byteCount else { throw BroadcastAccessError.stale }
     if count == 0 { return Data() }
-    let storage = try owner.reserveCopy(count + broadcastCopyPrefix)
-    let value = broadcastData(pointer: pointer, count: count, storage: storage)
+    let storage = try owner.reserveCopy(count + informationCopyPrefix)
+    let value = informationData(pointer: pointer, count: count, storage: storage)
     owner.work.copiedBody(count)
     return value
   }

@@ -2,6 +2,7 @@
 #pragma once
 #include "api/status_boundary.hpp"
 #include "information.hpp"
+#include "provider_context.hpp"
 #include <algorithm>
 #include <map>
 #include <memory_resource>
@@ -123,8 +124,8 @@ class Catalog {
   KirinoObservationID observation_;
   std::pmr::map<ProgramSubject, Pending> pending_;
   ReceiptIssues<TableSource, uint8_t> service_issues_;
-  ReceiptIssues<std::pair<uint32_t, uint16_t>, int64_t> time_issues_;
-  ReceiptIssues<uint32_t, uint64_t> route_issues_;
+  ReceiptIssues<std::pair<ContextKey, uint16_t>, int64_t> time_issues_;
+  ReceiptIssues<ContextKey, uint64_t> route_issues_;
   ReceiptIssues<UdpFlow, uint64_t> ntp_issues_;
   ReceiptIssues<uint64_t, uint64_t> mpt_issues_;
   std::shared_ptr<const Information> current_;

@@ -103,7 +103,7 @@ typedef struct {
     } ts;
 
     struct {
-      uint32_t context_id;
+      KirinoMMTContextView context;
       uint16_t original_network_id, tlv_stream_id, service_id;
     } mmt;
   } value;
@@ -121,7 +121,7 @@ typedef struct {
     } ts;
 
     struct {
-      uint32_t context_id;
+      KirinoMMTContextView context;
       uint16_t packet_id;
     } mmt;
   } value;
@@ -371,18 +371,13 @@ typedef struct {
 } KirinoSISnapshotView;
 
 typedef struct {
-  uint8_t ip_version, source[16], destination[16];
-  uint16_t source_port, destination_port;
-} KirinoSIMMTNetworkFlow;
-
-typedef struct {
-  uint32_t context_id;
-  KirinoSIMMTNetworkFlow flow;
+  KirinoMMTContextView context;
+  KirinoMMTNetworkFlow flow;
   uint64_t generation, observed_offset;
 } KirinoSIMMTFlowBindingView;
 
 typedef struct {
-  KirinoSIMMTNetworkFlow flow;
+  KirinoMMTNetworkFlow flow;
   uint8_t version, mode, leap_indicator, stratum;
   /* Raw NTP fixed-point values. No era or Unix UTC conversion is implied. */
   uint64_t reference_ntp, origin_ntp, receive_ntp, transmit_ntp;

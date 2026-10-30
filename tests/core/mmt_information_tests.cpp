@@ -454,7 +454,7 @@ void raw_mpt_timing_is_owned_without_media_or_an_invented_origin() {
     CHECK_EQ(retained->mpt_evidence.size(), 1u);
     const auto &evidence = *retained->mpt_evidence[0];
     CHECK_EQ(evidence.assets.size(), 3u);
-    CHECK_EQ(evidence.service.context, 1u);
+    CHECK((evidence.service.context) == kirino::mmt::ContextKey{kirino::mmt::HcfbContext{1}});
     CHECK_EQ(evidence.service.package.back(), 101u);
     CHECK_EQ(evidence.id.value, retained->inventory->services[0].id.value);
     CHECK_EQ(evidence.route_generation, 0u);

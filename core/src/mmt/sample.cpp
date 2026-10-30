@@ -183,7 +183,7 @@ KirinoTrackView TrackConfiguration::track_view() const {
   view.configuration_revision = d.revision;
   view.transport.kind = KIRINO_TRANSPORT_MMT;
   view.transport.value.mmt = {
-      data.transport.service.context,
+      context_view(data.transport.service.context),
       {data.transport.service.package.data(), data.transport.service.package.size()},
       {data.transport.asset.data(), data.transport.asset.size()},
       data.packet_id};
@@ -246,7 +246,7 @@ KirinoStatus TrackConfiguration::copy(const View &view, Budget &budget,
     auto reservation = budget.reserve(StorageKind::catalog, bytes, caption ? bytes : 0);
     Data data{};
     data.description = d;
-    data.transport.service.context = view.context_id;
+    data.transport.service.context = view.context;
     data.transport.service.package.assign(view.package.begin(), view.package.end());
     data.transport.asset.assign(view.asset.begin(), view.asset.end());
     data.packet_id = view.packet_id;

@@ -464,11 +464,11 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
     auto *stream = format->streams[packet->native->stream_index];
     if (run) {
       auto *native = packet->native;
-      const auto &track = run->view.track;
-      const auto base = AVRational{track.time_base_num, track.time_base_den};
-      auto type = track.kind;
-      if (dvr_time && track.transport.kind == KIRINO_TRANSPORT_TS &&
-          track.transport.value.ts.service_id == dvr_binding->ts_service_id) {
+      const auto base = AVRational{run->view.track.time_base_num, run->view.track.time_base_den};
+      auto type = run->view.track.kind;
+      if (const auto &transport = run->view.track.transport;
+          dvr_time && transport.kind == KIRINO_TRANSPORT_TS &&
+          transport.value.ts.service_id == dvr_binding->ts_service_id) {
         if (base.num != 1 || base.den != 90000)
           return KIRINO_UNSUPPORTED;
         kirino::time::TimestampInput stamp;
@@ -507,6 +507,7 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
       if (run->view.track.codec == KIRINO_CODEC_AAC && !run->retired)
         observe_audio_header(run->view.track.id, *native);
       observe_timing(*native);
+      const auto &track = run->view.track;
       packet->view = {
           track.service,
           track.id,

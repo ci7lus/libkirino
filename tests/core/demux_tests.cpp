@@ -293,6 +293,13 @@ void backward_timestamp_epoch() {
     const auto &view = *kirino_packet_view(raw);
     CHECK_EQ(view.pts.epoch, view.epoch);
     CHECK_EQ(view.dts.epoch, view.epoch);
+    const auto &track = kirino_packet_run(raw)->track;
+    CHECK_EQ(view.track.source.value, track.id.source.value);
+    CHECK_EQ(view.track.value, track.id.value);
+    CHECK_EQ(view.service.value, track.service.value);
+    CHECK_EQ(view.observation.acquisition_epoch, track.observation.acquisition_epoch);
+    CHECK_EQ(view.configuration_revision, track.configuration_revision);
+    CHECK_EQ(view.codec, track.codec);
     if (view.epoch > 0)
       changed = true;
   }

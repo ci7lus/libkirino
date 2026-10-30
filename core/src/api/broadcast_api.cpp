@@ -19,30 +19,10 @@ template <class T> std::vector<T> filter(const T *p, size_t count, size_t max) {
 }
 } // namespace
 
-extern "C" {
-KirinoStatus kirino_broadcast_create(const KirinoBroadcastLimits *limits, KirinoBroadcast **out) {
-  if (!out)
-    return KIRINO_INVALID_DATA;
-  *out = nullptr;
-  return kirino::api::boundary([&] {
-    *out = new KirinoBroadcast(normalize_limits(limits ? *limits : KirinoBroadcastLimits{}));
-    return KIRINO_OK;
-  });
-}
-
-void kirino_broadcast_retain(KirinoBroadcast *p) {
-  if (p)
-    ++p->references;
-}
-
-void kirino_broadcast_release(KirinoBroadcast *p) {
-  if (p && --p->references == 0)
-    delete p;
-}
-
-KirinoStatus kirino_analysis_set_broadcast(KirinoAnalysis *a, KirinoBroadcast *b,
-                                           const KirinoBroadcastRequest *r) {
-  if (!a || (b && !r))
+KirinoStatus kirino::analysis::TSState::set_broadcast(KirinoBroadcast *b,
+                                                      const KirinoBroadcastRequest *r) {
+  auto *a = this;
+  if (b && !r)
     return KIRINO_INVALID_DATA;
   if (!b && !a->broadcast)
     return KIRINO_OK;
@@ -93,6 +73,32 @@ KirinoStatus kirino_analysis_set_broadcast(KirinoAnalysis *a, KirinoBroadcast *b
             b->attached = nullptr;
         }
       });
+}
+
+extern "C" {
+KirinoStatus kirino_broadcast_create(const KirinoBroadcastLimits *limits, KirinoBroadcast **out) {
+  if (!out)
+    return KIRINO_INVALID_DATA;
+  *out = nullptr;
+  return kirino::api::boundary([&] {
+    *out = new KirinoBroadcast(normalize_limits(limits ? *limits : KirinoBroadcastLimits{}));
+    return KIRINO_OK;
+  });
+}
+
+void kirino_broadcast_retain(KirinoBroadcast *p) {
+  if (p)
+    ++p->references;
+}
+
+void kirino_broadcast_release(KirinoBroadcast *p) {
+  if (p && --p->references == 0)
+    delete p;
+}
+
+KirinoStatus kirino_analysis_set_broadcast(KirinoAnalysis *a, KirinoBroadcast *b,
+                                           const KirinoBroadcastRequest *r) {
+  return a ? a->ts()->set_broadcast(b, r) : KIRINO_INVALID_DATA;
 }
 
 KirinoStatus kirino_broadcast_process(KirinoBroadcast *b, size_t count) {

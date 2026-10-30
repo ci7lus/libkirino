@@ -61,7 +61,7 @@ using Members = decltype(kirino::timing::RecordingObservation::members);
 using EndpointFailure = KirinoDemux::EndpointFailureEvidence;
 enum class RosterEvidence { missing, partial, complete_current };
 
-RosterEvidence selected_roster_evidence(const KirinoAnalysis &analysis,
+RosterEvidence selected_roster_evidence(const kirino::analysis::TSState &analysis,
                                         const AVFormatContext &format, const AVProgram &program,
                                         int64_t position) {
   if (!analysis.current_pat)
@@ -339,7 +339,7 @@ void KirinoDemux::observe_timing(const AVPacket &packet) {
                             program->pcr_pid, std::span(members).first(count))) {
       timing.discontinuous = true;
       if (timing_inspection)
-        note_endpoint_failure(*this, selected_roster_evidence(*analysis, *format, *program,
+        note_endpoint_failure(*this, selected_roster_evidence(*analysis->ts(), *format, *program,
                                                               io.physical_position(packet.pos)) ==
                                              RosterEvidence::complete_current
                                          ? EndpointFailure::incompatible_roster
@@ -570,8 +570,8 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
     KirinoAcquisitionSummary summary{};
     if (kirino_analysis_progress(c.observer, &progress) != KIRINO_OK ||
         kirino_analysis_query(c.observer, &summary) != KIRINO_OK || progress.input_bytes ||
-        summary.finished || c.observer->config.mode != KIRINO_ANALYSIS_CONTINUOUS ||
-        c.observer->program_authority)
+        summary.finished || c.observer->ts()->config.mode != KIRINO_ANALYSIS_CONTINUOUS ||
+        c.observer->ts()->program_authority)
       return KIRINO_INVALID_DATA;
     auto setup =
         std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
@@ -666,7 +666,7 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
         if (program->program_num == endpoint.service) {
           endpoint.pmt_subscription_hint = program->pmt_pid;
           endpoint.roster_evidence =
-              selected_roster_evidence(*c.observer, *demux->format, *program, last_position);
+              selected_roster_evidence(*c.observer->ts(), *demux->format, *program, last_position);
         }
       }
       return status;
@@ -700,11 +700,11 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
           return epoch_status;
         if (head_phase.pmt_subscription_hint >= 0 && head_phase.pmt_subscription_hint < 0x1fff) {
           const auto subscribed =
-              c.observer->assembler.subscribe(uint16_t(head_phase.pmt_subscription_hint));
+              c.observer->ts()->assembler.subscribe(uint16_t(head_phase.pmt_subscription_hint));
           if (subscribed != kirino::broadcast::TSSectionStatus::accepted &&
               subscribed != kirino::broadcast::TSSectionStatus::duplicate)
             return KIRINO_LIMIT;
-          c.observer->pmt_pids.insert(uint16_t(head_phase.pmt_subscription_hint));
+          c.observer->ts()->pmt_pids.insert(uint16_t(head_phase.pmt_subscription_hint));
         }
         budget.cursor = offset;
         tail_phase = {};

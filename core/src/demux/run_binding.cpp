@@ -75,7 +75,7 @@ make_run(KirinoDemux &demux, const AVPacket *packet, uint64_t id, const AVStream
   auto &track = run->view.track;
   track.id = metadata.id;
   track.service = metadata.service;
-  track.observation = demux.analysis->summary.observation;
+  track.observation = demux.analysis->ts()->summary.observation;
   track.configuration_revision = id;
   track.transport = metadata.transport;
   track.codec = c;

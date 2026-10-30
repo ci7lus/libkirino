@@ -81,11 +81,11 @@ void test_negative_expanded_time_is_preserved() {
 void test_playback_clock_journal_keeps_seed_across_probe_rewind() {
   auto analysis = clock_test::analysis_clock();
   auto c = binding();
-  c.source = kirino_source_identity_id(analysis->identity);
+  c.source = kirino_source_identity_id(analysis->ts()->identity);
   c.service.source = c.source;
   c.expanded_pcr90k += (int64_t(1) << 33);
   c.target_pts90k += (int64_t(1) << 33);
-  CHECK(analysis->clocks->seed_dvr(c));
+  CHECK(analysis->ts()->clocks->seed_dvr(c));
   for (unsigned n = 0; n < 2; ++n) {
     if (n)
       CHECK_EQ(kirino_analysis_begin_epoch(analysis.get(), 0, nullptr), KIRINO_OK);

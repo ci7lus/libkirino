@@ -129,8 +129,8 @@ void project_event(const kirino::si::Event &event, EventDetails &details, Kirino
   e.genre_count = details.genres.size();
 }
 
-std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_only = false,
-                                       const TableKey *only = nullptr) {
+std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
+                                       bool programs_only = false, const TableKey *only = nullptr) {
   using namespace kirino;
   count_work(Work::collection_build);
   auto out = std::make_shared<Content>();
@@ -325,7 +325,7 @@ std::shared_ptr<Content> build_content(const KirinoAnalysis &a, bool programs_on
   return out;
 }
 
-std::shared_ptr<Roster> build_roster(const KirinoAnalysis &a, bool raw) {
+std::shared_ptr<Roster> build_roster(const kirino::analysis::TSState &a, bool raw) {
   auto out = std::make_shared<Roster>();
   for (const auto &[key, t] : a.tables) {
     out->tables.push_back({key.pid, key.extension, key.id,
@@ -394,7 +394,7 @@ KirinoSIState table_state(const TableState &t) {
 }
 } // namespace kirino::analysis
 
-KirinoAcquisitionSummary KirinoAnalysis::state_summary(bool include_fragments) const {
+KirinoAcquisitionSummary TSState::state_summary(bool include_fragments) const {
   std::array<KirinoSIState, 5> states{};
   std::array<uint32_t, 5> reasons{};
   for (const auto &[key, t] : tables) {
@@ -451,7 +451,7 @@ KirinoAcquisitionSummary KirinoAnalysis::state_summary(bool include_fragments) c
   return next;
 }
 
-void KirinoAnalysis::refresh_state() {
+void TSState::refresh_state() {
   auto next = state_summary(true);
   const auto published = state_summary(false);
   const bool publication_changed = !equal(published_services_state, published.services) ||
@@ -469,7 +469,7 @@ void KirinoAnalysis::refresh_state() {
   summary = next;
 }
 
-void KirinoAnalysis::changed(bool content) {
+void TSState::changed(bool content) {
   ++roster_revision;
   typed_roster_cache.reset();
   raw_roster_cache.reset();
@@ -494,11 +494,11 @@ void KirinoAnalysis::changed(bool content) {
   refresh_state();
 }
 
-std::shared_ptr<const Content> KirinoAnalysis::pf_content(const TableKey &key) {
+std::shared_ptr<const Content> TSState::pf_content(const TableKey &key) {
   return build_content(*this, false, &key);
 }
 
-std::shared_ptr<const Content> KirinoAnalysis::published_content() {
+std::shared_ptr<const Content> TSState::published_content() {
   if (!content_cache || content_cache_revision != collection_revision) {
     content_cache = build_content(*this);
     content_cache_revision = collection_revision;
@@ -506,7 +506,7 @@ std::shared_ptr<const Content> KirinoAnalysis::published_content() {
   return content_cache;
 }
 
-std::shared_ptr<const Content> KirinoAnalysis::program_content() {
+std::shared_ptr<const Content> TSState::program_content() {
   if (!program_cache || program_cache_revision != media_content_revision) {
     program_cache = build_content(*this, true);
     program_cache_revision = media_content_revision;
@@ -514,7 +514,7 @@ std::shared_ptr<const Content> KirinoAnalysis::program_content() {
   return program_cache;
 }
 
-void KirinoAnalysis::remember_programs(uint64_t offset, uint16_t first_service) {
+void TSState::remember_programs(uint64_t offset, uint16_t first_service) {
   if (!program_history_enabled)
     return;
   while (program_history.size() >= 32)
@@ -525,13 +525,13 @@ void KirinoAnalysis::remember_programs(uint64_t offset, uint16_t first_service) 
     initial_programs.emplace(first_service, std::move(publication));
 }
 
-void KirinoAnalysis::enable_program_history() {
+void TSState::enable_program_history() {
   program_history_enabled = preparing_programs = true;
   if (current_pat)
     remember_programs(next_offset);
 }
 
-KirinoSISnapshot *KirinoAnalysis::snapshot(uint32_t flags) {
+KirinoSISnapshot *TSState::snapshot(uint32_t flags) {
   auto out = std::make_unique<KirinoSISnapshot>();
   out->reservation =
       std::make_unique<Reservation>(budget, Usage{0, 0, sizeof(KirinoSISnapshot) + 64, 1});

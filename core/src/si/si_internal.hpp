@@ -187,8 +187,8 @@ struct KirinoSISnapshot {
   std::shared_ptr<const kirino::timing::PFHistory> pf_history;
 };
 
-struct KirinoAnalysis {
-  std::atomic<size_t> references{1};
+namespace kirino::analysis {
+struct TSState {
   KirinoAnalysisConfig config;
   kirino::timing::RecordingOriginState recording_origin;
   KirinoBroadcast *broadcast = nullptr;
@@ -201,8 +201,7 @@ struct KirinoAnalysis {
   void update_broadcast_subscriptions();
   std::unique_ptr<kirino::timing::ClockJournal> clocks;
   KirinoSourceIdentity *identity = nullptr;
-  // The paired program plane writes this handle's one roster lease.
-  KirinoAnalysis *program_authority = nullptr;
+  TSState *program_authority = nullptr;
   bool owns_roster = true, programs_only = false;
   KirinoAcquisitionSummary summary{};
   KirinoAcquisitionItem published_services_state{}, published_events_state{};
@@ -235,8 +234,11 @@ struct KirinoAnalysis {
   bool program_history_enabled = false, preparing_programs = false;
   std::shared_ptr<const kirino::analysis::Roster> typed_roster_cache, raw_roster_cache;
   uint64_t content_cache_revision = UINT64_MAX, roster_cache_revision = UINT64_MAX;
-  explicit KirinoAnalysis(KirinoAnalysisConfig, KirinoAnalysis *borrowed = nullptr);
-  ~KirinoAnalysis();
+  explicit TSState(KirinoAnalysisConfig, TSState *borrowed = nullptr);
+  ~TSState();
+  KirinoStatus feed(const uint8_t *, size_t, uint64_t);
+  KirinoStatus finish();
+  KirinoStatus set_broadcast(KirinoBroadcast *, const KirinoBroadcastRequest *);
   size_t retained_bytes() const;
   size_t section_count() const;
   void enforce_limits() const;
@@ -257,4 +259,19 @@ struct KirinoAnalysis {
   void remember_programs(uint64_t, uint16_t first_service = 0);
   std::shared_ptr<const kirino::analysis::Content> pf_content(const kirino::analysis::TableKey &);
   void enable_program_history();
+};
+
+} // namespace kirino::analysis
+
+struct KirinoAnalysis {
+  std::atomic<size_t> references{1};
+  explicit KirinoAnalysis(KirinoAnalysisConfig config);
+  ~KirinoAnalysis();
+
+  kirino::analysis::TSState *ts() noexcept { return state.get(); }
+
+  const kirino::analysis::TSState *ts() const noexcept { return state.get(); }
+
+private:
+  std::unique_ptr<kirino::analysis::TSState> state;
 };

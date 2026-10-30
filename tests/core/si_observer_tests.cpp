@@ -134,16 +134,16 @@ static void paired_programs_share_one_epoch_and_release_authority() {
     CHECK(rejected);
     CHECK_EQ(observer.observe(initial.bytes, 500), KIRINO_OK);
     CHECK_EQ(query(a.get()).observation.acquisition_epoch,
-             query(observer.programs()).observation.acquisition_epoch);
+             observer.programs()->summary.observation.acquisition_epoch);
     held = snapshot(a.get());
     original = view(held).services[0].components[0].id;
     auto before = query(a.get()).observation.acquisition_epoch;
     CHECK_EQ(observer.seek(9000), KIRINO_OK);
     CHECK_EQ(query(a.get()).observation.acquisition_epoch, before + 1);
-    CHECK_EQ(query(observer.programs()).observation.acquisition_epoch, before + 1);
+    CHECK_EQ(observer.programs()->summary.observation.acquisition_epoch, before + 1);
     CHECK_EQ(observer.observe(initial.bytes, 9000), KIRINO_OK);
   }
-  CHECK(!a->program_authority);
+  CHECK(!a->ts()->program_authority);
   CHECK_EQ(kirino_analysis_begin_epoch(a.get(), 15000, nullptr), KIRINO_OK);
   feed(a.get(), initial, 15000);
   auto current = snapshot(a.get());
@@ -183,7 +183,7 @@ static void finished_optional_si_cannot_relabel_an_old_pmt() {
   auto old = snapshot(a.get());
   CHECK_EQ(view(old).services[0].pmt_version, 0);
   CHECK_EQ(view(old).services[0].components[0].id.value, original.value);
-  CHECK_EQ(query(programs).pmt.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(programs->summary.pmt.state, KIRINO_ACQUISITION_AVAILABLE);
   CHECK(query(a.get()).finished);
 }
 

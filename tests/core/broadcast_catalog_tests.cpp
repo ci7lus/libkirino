@@ -65,7 +65,7 @@ static void repeated_pid_cannot_add_data_subscription_to_first_video_definition(
   input.add(0x11, sdt());
   input.add(0x24, bit());
   feed(a.get(), input);
-  CHECK(!a->broadcast_pids.contains(0x150));
+  CHECK(!a->ts()->broadcast_pids.contains(0x150));
   process(b.get());
   auto result = snapshot(b.get());
   const auto &view = *kirino_broadcast_snapshot_view(result.get());

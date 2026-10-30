@@ -33,7 +33,7 @@ struct Inspector {
       demux = std::make_unique<KirinoDemux>(source, &c);
       demux->timing_inspection = (request.information & KIRINO_INFO_DURATION) != 0;
       demux->share_analysis_budget = true;
-      demux->catalog_budget = analysis->budget;
+      demux->catalog_budget = analysis->ts()->budget;
       demux->header_initial_packets = 1;
       observed.media_backend_started = true;
       status = demux->initialize();

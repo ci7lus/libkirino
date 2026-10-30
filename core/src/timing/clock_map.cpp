@@ -64,7 +64,7 @@ KirinoClockPointView project_clock(const KirinoClockEvidence &e, const IntervalS
   return out;
 }
 
-ClockJournal::ClockJournal(KirinoAnalysis &a) : analysis(a) {
+ClockJournal::ClockJournal(kirino::analysis::TSState &a) : analysis(a) {
   auto owner = std::make_shared<KirinoClockJournalIdentity>();
   owner->reservation = std::make_unique<Reservation>(a.budget, Usage{0, 0, sizeof(*owner) + 64, 0});
   journal = std::move(owner);
@@ -722,16 +722,16 @@ extern "C" KirinoStatus kirino_analysis_clock_snapshot(KirinoAnalysis *a,
   if (!a || !out)
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
-    if (a->clocks) {
-      *out = a->clocks->snapshot();
+    if (a->ts()->clocks) {
+      *out = a->ts()->clocks->snapshot();
       return KIRINO_OK;
     }
     auto value = std::make_unique<KirinoClockSnapshot>();
-    value->view.observation = a->summary.observation;
-    value->view.acquisition = a->summary.clock_mapping;
-    value->budget = a->budget;
-    value->reservation =
-        std::make_unique<Reservation>(a->budget, Usage{0, 0, sizeof(KirinoClockSnapshot) + 64, 1});
+    value->view.observation = a->ts()->summary.observation;
+    value->view.acquisition = a->ts()->summary.clock_mapping;
+    value->budget = a->ts()->budget;
+    value->reservation = std::make_unique<Reservation>(
+        a->ts()->budget, Usage{0, 0, sizeof(KirinoClockSnapshot) + 64, 1});
     *out = value.release();
     return KIRINO_OK;
   });
@@ -758,9 +758,9 @@ extern "C" KirinoStatus kirino_analysis_clock_publication(KirinoAnalysis *a,
   if (!a || !out)
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
-    if (!a->clocks)
+    if (!a->ts()->clocks)
       return KIRINO_UNSUPPORTED;
-    *out = a->clocks->publication();
+    *out = a->ts()->clocks->publication();
     return KIRINO_OK;
   });
 }

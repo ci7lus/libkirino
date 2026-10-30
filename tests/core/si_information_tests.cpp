@@ -285,8 +285,9 @@ void opaque_versions_replace_complete_generations() {
     CHECK_EQ(pmt_catalog.ingest(identity, wire_bytes(map)), TSSectionStatus::accepted);
     CHECK_EQ(pmt_catalog.snapshot()->version, version);
     auto service = sdt(version);
-    a->accept({.pid = 0x11, .bytes = {wire_bytes(service).begin(), wire_bytes(service).end()}});
-    CHECK_EQ(a->tables.begin()->second.published_version, version);
+    a->ts()->accept(
+        {.pid = 0x11, .bytes = {wire_bytes(service).begin(), wire_bytes(service).end()}});
+    CHECK_EQ(a->ts()->tables.begin()->second.published_version, version);
   }
   auto part = [](uint8_t version, uint8_t number) {
     return section(0, 42, version, number, 1, {0, uint8_t(100 + number), 0xe1, number});
@@ -341,22 +342,22 @@ void map_versions_keep_old_complete_and_isolate_pending() {
 void si_versions_isolate_pending_and_keep_neighbors() {
   auto a = analysis();
   auto accept = [&](Bytes wire) {
-    a->accept({.pid = 0x12, .bytes = {wire_bytes(wire).begin(), wire_bytes(wire).end()}});
+    a->ts()->accept({.pid = 0x12, .bytes = {wire_bytes(wire).begin(), wire_bytes(wire).end()}});
   };
   for (uint8_t version : {10, 9, 26, 11}) {
     accept(eit(0, version));
     accept(eit(1, version));
-    CHECK_EQ(a->tables.begin()->second.published_version, version);
+    CHECK_EQ(a->ts()->tables.begin()->second.published_version, version);
   }
   accept(eit(0, 27));
   accept(eit(1, 8));
-  CHECK_EQ(a->tables.begin()->second.published_version, 11);
-  CHECK_EQ(a->tables.begin()->second.pending.size(), 1u);
+  CHECK_EQ(a->ts()->tables.begin()->second.published_version, 11);
+  CHECK_EQ(a->ts()->tables.begin()->second.pending.size(), 1u);
   accept(eit(0, 11));
-  CHECK_EQ(a->tables.begin()->second.pending.size(), 1u);
+  CHECK_EQ(a->ts()->tables.begin()->second.pending.size(), 1u);
   accept(eit(0, 8));
-  CHECK_EQ(a->tables.begin()->second.published_version, 8);
-  for (const auto &[number, section] : a->tables.begin()->second.published) {
+  CHECK_EQ(a->ts()->tables.begin()->second.published_version, 8);
+  for (const auto &[number, section] : a->ts()->tables.begin()->second.published) {
     (void)number;
     CHECK_EQ(std::get<kirino::si::EitSnapshot>(section.data->parsed).version_number, 8);
   }
@@ -504,11 +505,11 @@ void time_clock_independent_of_reserved_and_optional_fields() {
   wire[1] = 0;
   CHECK_EQ(kirino::si::parse_tdt(wire_bytes(wire), value), kirino::si::ParseStatus::ok);
   auto a = analysis();
-  a->accept({.pid = 0x14, .bytes = {wire_bytes(wire).begin(), wire_bytes(wire).end()}});
-  CHECK(a->broadcast_time.valid);
+  a->ts()->accept({.pid = 0x14, .bytes = {wire_bytes(wire).begin(), wire_bytes(wire).end()}});
+  CHECK(a->ts()->broadcast_time.valid);
   wire[5] = 0x2a;
-  a->accept({.pid = 0x14, .bytes = {wire_bytes(wire).begin(), wire_bytes(wire).end()}});
-  CHECK_EQ(a->broadcast_time.value, expected);
+  a->ts()->accept({.pid = 0x14, .bytes = {wire_bytes(wire).begin(), wire_bytes(wire).end()}});
+  CHECK_EQ(a->ts()->broadcast_time.value, expected);
   wire = tot();
   wire.back() ^= 1;
   CHECK_EQ(kirino::si::parse_tot(wire_bytes(wire), value), kirino::si::ParseStatus::crc_mismatch);

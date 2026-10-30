@@ -102,7 +102,7 @@ static void late_tot_resolves_without_duration() {
   feed(a.get(), later, s.bytes.size() + more.bytes.size());
   CHECK_EQ(query(a.get()).estimated_utc.value, v.estimated_utc.value);
   CHECK_EQ(query(a.get()).first_anchor_offset, first);
-  a->clocks->discontinuity();
+  a->ts()->clocks->discontinuity();
   auto degraded = query(a.get());
   CHECK_EQ(degraded.estimated_utc.value, v.estimated_utc.value);
   CHECK_EQ(degraded.precision, KIRINO_RECORDING_PRECISION_DEGRADED);
@@ -111,7 +111,7 @@ static void late_tot_resolves_without_duration() {
 
 static void interval_arithmetic_pending_and_restoration() {
   auto a = analysis_clock();
-  auto &r = a->recording_origin;
+  auto &r = a->ts()->recording_origin;
   auto v = query(a.get());
   KirinoServiceID service{v.source, 42};
   kirino::timing::HeadMediaObservation head{
@@ -185,7 +185,7 @@ static void wrap_and_service_membership_scope() {
 
 static void invalid_and_overflow_observations() {
   auto a = analysis_clock();
-  auto &r = a->recording_origin;
+  auto &r = a->ts()->recording_origin;
   auto v = query(a.get());
   KirinoServiceID service{v.source, 42};
   r.observe_head_media(
@@ -201,7 +201,7 @@ static void invalid_and_overflow_observations() {
 
 static void degraded_publication_restores_original_evidence_after_seed() {
   auto a = analysis_clock();
-  auto &r = a->recording_origin;
+  auto &r = a->ts()->recording_origin;
   auto v = query(a.get());
   KirinoServiceID service{v.source, 42};
   r.observe_head_media(
@@ -218,7 +218,7 @@ static void degraded_publication_restores_original_evidence_after_seed() {
   config.identity = kirino_analysis_identity(a.get());
   auto b = analysis(&config);
   CHECK_EQ(kirino_analysis_seed_recording_origin(b.get(), p.get()), KIRINO_OK);
-  auto &next = b->recording_origin;
+  auto &next = b->ts()->recording_origin;
   next.observe_tot({v.source, service, 500, {100, 1, 0, true}, v.continuity_identity + 1, false});
   next.observe_clock_relation(
       {v.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, v.continuity_identity + 1});

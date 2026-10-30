@@ -6,13 +6,17 @@
 #include <span>
 
 namespace kirino {
+namespace analysis {
+struct TSState;
+}
+
 // Single-reader adapter. Physical intervals, not bytes charged to an I/O
 // operation, define acquisition boundaries.
 class TSObserver {
 public:
   explicit TSObserver(KirinoAnalysis *, bool playback = false, bool shared_budget = false);
 
-  KirinoAnalysis *programs() const noexcept { return critical.get(); }
+  analysis::TSState *programs() const noexcept { return critical.get(); }
 
   ~TSObserver();
   TSObserver(const TSObserver &) = delete;
@@ -22,7 +26,7 @@ public:
 
 private:
   KirinoAnalysis *analysis;
-  std::unique_ptr<KirinoAnalysis> critical;
+  std::unique_ptr<analysis::TSState> critical;
   std::optional<uint64_t> expected;
 };
 } // namespace kirino

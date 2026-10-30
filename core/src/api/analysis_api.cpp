@@ -1,33 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "si/si_internal.hpp"
-#include "timing/clock_map.hpp"
-#include <algorithm>
-#include <limits>
-#include <new>
-
-namespace {
-template <class F> KirinoStatus boundary(KirinoAnalysis *a, F &&run) noexcept {
-  return kirino::api::boundary(static_cast<F &&>(run), [a](KirinoStatus status) noexcept {
-    if (!a)
-      return;
-    a->terminal = status;
-    a->finished = true;
-    if (status == KIRINO_LIMIT) {
-      a->framer.clear();
-      a->assembler.reset();
-      a->partial_kinds.clear();
-    }
-    a->refresh_state();
-  });
-}
-} // namespace
-
 extern "C" {
 KirinoStatus kirino_analysis_create(const KirinoAnalysisConfig *config, KirinoAnalysis **out) {
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
-  return boundary(nullptr, [&] {
+  return kirino::api::boundary([&] {
     *out = new KirinoAnalysis(config ? *config : KirinoAnalysisConfig{});
     return KIRINO_OK;
   });
@@ -35,72 +13,34 @@ KirinoStatus kirino_analysis_create(const KirinoAnalysisConfig *config, KirinoAn
 
 KirinoStatus kirino_analysis_feed(KirinoAnalysis *a, const uint8_t *data, size_t size,
                                   uint64_t offset) {
-  if (!a)
-    return KIRINO_INVALID_DATA;
-  if ((!data && size) || size > std::numeric_limits<uint64_t>::max() - offset)
-    return KIRINO_INVALID_DATA;
-  if (a->program_authority) {
-    auto status = kirino_analysis_feed(a->program_authority, data, size, offset);
-    if (status != KIRINO_OK)
-      return status;
-  }
-  if (a->finished)
-    return a->terminal == KIRINO_OK ? KIRINO_END : a->terminal;
-  if (!size)
-    return KIRINO_OK;
-  if (a->has_offset && a->next_offset != offset)
-    return KIRINO_INVALID_DATA;
-  return boundary(a, [&] {
-    if (!a->has_offset) {
-      kirino::timing::clock_attempt(*a, [&](auto &clock) { clock.first_offset(offset); });
-      a->has_offset = true;
-      a->next_offset = offset;
-    }
-    size_t n = 0;
-    try {
-      for (; n < size;) {
-        bool finite = a->config.mode == KIRINO_ANALYSIS_FINITE;
-        if (finite && a->input_bytes == a->config.max_input_bytes)
-          throw kirino::analysis::Limit{};
-        auto retained = a->retained_bytes();
-        if (retained >= a->config.max_bytes)
-          throw kirino::analysis::Limit{};
-        size_t input_left =
-            finite
-                ? size_t(std::min<uint64_t>(a->config.max_input_bytes - a->input_bytes, SIZE_MAX))
-                : SIZE_MAX;
-        size_t count = std::min(
-            {size - n, a->framer.input_capacity(), a->config.max_bytes - retained, input_left});
-        a->input_bytes += std::min(uint64_t(count), UINT64_MAX - a->input_bytes);
-        a->next_offset += count;
-        n += count;
-        a->feed_framing({data + n - count, count}, a->next_offset - count);
-        a->enforce_limits();
-      }
-    } catch (const kirino::analysis::Limit &) {
-      if (a->config.mode == KIRINO_ANALYSIS_FINITE)
-        throw;
-      a->discard_input(size - n);
-    }
-    return KIRINO_OK;
-  });
+  return a ? a->ts()->feed(data, size, offset) : KIRINO_INVALID_DATA;
 }
 
 KirinoStatus kirino_analysis_query(const KirinoAnalysis *a, KirinoAcquisitionSummary *out) {
   if (!a || !out)
     return KIRINO_INVALID_DATA;
-  *out = a->summary;
+  *out = a->ts()->summary;
   return KIRINO_OK;
 }
 
 KirinoStatus kirino_analysis_progress(const KirinoAnalysis *a, KirinoAnalysisProgress *out) {
   if (!a || !out)
     return KIRINO_INVALID_DATA;
-  auto usage = a->budget->usage();
-  *out = {a->summary.observation, a->input_bytes,  a->next_offset,    a->sequence,
-          a->invalid_sections,    a->clock_offset, a->clock_sequence, a->retained_bytes(),
-          usage.parsed,           usage.storage,   usage.handles,     a->discarded_input_bytes,
-          a->evicted_sections};
+  const auto &state = *a->ts();
+  auto usage = state.budget->usage();
+  *out = {state.summary.observation,
+          state.input_bytes,
+          state.next_offset,
+          state.sequence,
+          state.invalid_sections,
+          state.clock_offset,
+          state.clock_sequence,
+          state.retained_bytes(),
+          usage.parsed,
+          usage.storage,
+          usage.handles,
+          state.discarded_input_bytes,
+          state.evicted_sections};
   return KIRINO_OK;
 }
 
@@ -110,34 +50,24 @@ KirinoStatus kirino_analysis_snapshot(KirinoAnalysis *a, uint32_t flags, KirinoS
   *out = nullptr;
   if (!a || (flags & ~KIRINO_SNAPSHOT_RAW))
     return KIRINO_INVALID_DATA;
-  return boundary(nullptr, [&] {
-    *out = a->snapshot(flags);
+  return kirino::api::boundary([&] {
+    *out = a->ts()->snapshot(flags);
     return KIRINO_OK;
   });
 }
 
 KirinoStatus kirino_analysis_finish(KirinoAnalysis *a) {
-  if (!a)
-    return KIRINO_INVALID_DATA;
-  if (a->finished)
-    return a->terminal;
-  return boundary(a, [&] {
-    a->pump(true);
-    a->framer.clear();
-    a->finished = true;
-    a->refresh_state();
-    return KIRINO_OK;
-  });
+  return a ? a->ts()->finish() : KIRINO_INVALID_DATA;
 }
 
 KirinoStatus kirino_analysis_begin_epoch(KirinoAnalysis *a, uint64_t offset,
                                          KirinoObservationID *out) {
   if (!a)
     return KIRINO_INVALID_DATA;
-  if (a->config.mode != KIRINO_ANALYSIS_CONTINUOUS)
+  if (a->ts()->config.mode != KIRINO_ANALYSIS_CONTINUOUS)
     return KIRINO_UNSUPPORTED;
-  return boundary(nullptr, [&] {
-    a->begin_epoch(offset, out);
+  return kirino::api::boundary([&] {
+    a->ts()->begin_epoch(offset, out);
     return KIRINO_OK;
   });
 }
@@ -148,7 +78,7 @@ void kirino_analysis_retain(KirinoAnalysis *a) {
 }
 
 KirinoSourceIdentity *kirino_analysis_identity(const KirinoAnalysis *a) {
-  return a ? a->identity : nullptr;
+  return a ? a->ts()->identity : nullptr;
 }
 
 void kirino_analysis_destroy(KirinoAnalysis *a) {

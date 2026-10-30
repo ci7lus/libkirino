@@ -8,6 +8,10 @@
 namespace kirino {
 class TSObserver;
 
+namespace analysis {
+struct TSState;
+}
+
 class SourceIO {
 public:
   explicit SourceIO(const KirinoSource &);
@@ -47,7 +51,7 @@ public:
 
   uint64_t physical_cursor() const noexcept { return cursor; }
 
-  KirinoAnalysis *programs() const noexcept;
+  analysis::TSState *programs() const noexcept;
 
   KirinoSource original_source() const noexcept { return original; }
 

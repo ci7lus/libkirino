@@ -28,7 +28,7 @@ void SourceIO::attach(const KirinoSource &source, KirinoAnalysis *analysis, uint
   mapping_head = mapping_count = 0;
 }
 
-KirinoAnalysis *SourceIO::programs() const noexcept {
+kirino::analysis::TSState *SourceIO::programs() const noexcept {
   return observer ? observer->programs() : nullptr;
 }
 

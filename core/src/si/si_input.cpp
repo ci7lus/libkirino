@@ -8,7 +8,7 @@
 #include <array>
 using namespace kirino::analysis;
 
-KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c, KirinoAnalysis *borrowed)
+TSState::TSState(KirinoAnalysisConfig c, TSState *borrowed)
     : config(c), assembler({188, 4096, 405, 16}) {
   programs_only = borrowed != nullptr;
   owns_roster = !borrowed;
@@ -74,31 +74,31 @@ KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig c, KirinoAnalysis *borrowed)
   identity = owner.release();
 }
 
-KirinoAnalysis::~KirinoAnalysis() {
+TSState::~TSState() {
   if (broadcast)
-    (void)kirino_analysis_set_broadcast(this, nullptr, nullptr);
+    (void)set_broadcast(nullptr, nullptr);
   if (owns_roster)
     identity->catalog->detach(roster_owner);
   kirino_source_identity_release(identity);
 }
 
-size_t KirinoAnalysis::retained_bytes() const {
+size_t TSState::retained_bytes() const {
   return budget->usage().wire + framer.buffered_bytes() + assembler.retained_bytes() -
          broadcast_retained;
 }
 
-size_t KirinoAnalysis::section_count() const { return catalog_sections; }
+size_t TSState::section_count() const { return catalog_sections; }
 
-void KirinoAnalysis::enforce_limits() const {
+void TSState::enforce_limits() const {
   if (retained_bytes() > config.max_bytes || section_count() > config.max_sections)
     throw Limit{};
 }
 
-void KirinoAnalysis::feed_framing(std::span<const uint8_t> bytes, uint64_t offset, bool eof) {
+void TSState::feed_framing(std::span<const uint8_t> bytes, uint64_t offset, bool eof) {
   struct Sink final : kirino::transport::PacketSink {
-    KirinoAnalysis &analysis;
+    TSState &analysis;
 
-    explicit Sink(KirinoAnalysis &a) : analysis(a) {}
+    explicit Sink(TSState &a) : analysis(a) {}
 
     void packet(std::span<const uint8_t> bytes, uint64_t offset, size_t) override {
       analysis.observe(bytes, offset);
@@ -118,9 +118,9 @@ void KirinoAnalysis::feed_framing(std::span<const uint8_t> bytes, uint64_t offse
   framer.feed(bytes, offset, eof, sink);
 }
 
-void KirinoAnalysis::pump(bool eof) { feed_framing({}, next_offset, eof); }
+void TSState::pump(bool eof) { feed_framing({}, next_offset, eof); }
 
-void KirinoAnalysis::observe(std::span<const uint8_t> packet, uint64_t offset) {
+void TSState::observe(std::span<const uint8_t> packet, uint64_t offset) {
   if (sequence == UINT64_MAX)
     throw Limit{};
   ++sequence;
@@ -236,7 +236,7 @@ void KirinoAnalysis::observe(std::span<const uint8_t> packet, uint64_t offset) {
   }
 }
 
-void KirinoAnalysis::begin_epoch(uint64_t offset, KirinoObservationID *out) {
+void TSState::begin_epoch(uint64_t offset, KirinoObservationID *out) {
   KirinoObservationID next{};
   auto status = kirino::next_acquisition(*identity, next);
   if (status != KIRINO_OK)
@@ -248,7 +248,7 @@ void KirinoAnalysis::begin_epoch(uint64_t offset, KirinoObservationID *out) {
     *out = next;
 }
 
-void KirinoAnalysis::reset_epoch(uint64_t offset, KirinoObservationID next) {
+void TSState::reset_epoch(uint64_t offset, KirinoObservationID next) {
   if (broadcast)
     broadcast->reset(next);
   broadcast_retained = 0;
@@ -285,7 +285,7 @@ void KirinoAnalysis::reset_epoch(uint64_t offset, KirinoObservationID next) {
   terminal = KIRINO_OK;
 }
 
-void KirinoAnalysis::reclaim(unsigned stage) {
+void TSState::reclaim(unsigned stage) {
   bool content = false, any = false;
   for (auto it = tables.begin(); it != tables.end();) {
     auto &[key, t] = *it;
@@ -334,7 +334,7 @@ void KirinoAnalysis::reclaim(unsigned stage) {
     refresh_state();
 }
 
-void KirinoAnalysis::discard_input(size_t remaining) {
+void TSState::discard_input(size_t remaining) {
   // SI backpressure never blocks transport delivery. Drop the unfinished
   // observation interval and reacquire from the next sync boundary.
   kirino::timing::clock_attempt(*this, [](auto &clock) { clock.pressure(); });
@@ -352,7 +352,7 @@ void KirinoAnalysis::discard_input(size_t remaining) {
   refresh_state();
 }
 
-void KirinoAnalysis::update_broadcast_subscriptions() {
+void TSState::update_broadcast_subscriptions() {
   using namespace kirino::broadcast;
   std::set<uint16_t> desired;
   std::shared_ptr<const CatalogContent> content;
@@ -456,3 +456,8 @@ void KirinoAnalysis::update_broadcast_subscriptions() {
   broadcast_subscription_generation = subscribed_all ? generation : UINT64_MAX;
   broadcast_subscriptions = std::move(desired);
 }
+
+KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig config)
+    : state(std::make_unique<kirino::analysis::TSState>(config)) {}
+
+KirinoAnalysis::~KirinoAnalysis() = default;

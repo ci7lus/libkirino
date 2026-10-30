@@ -41,14 +41,14 @@ static void packet_observation_uses_bracketing_pcr() {
   auto c = snapshot_clock(a.get());
   const auto &v = *kirino_clock_snapshot_view(c.get());
   const auto &e = *v.points[0].stamp.evidence;
-  auto time = a->clocks->observation_time(offset, e);
+  auto time = a->ts()->clocks->observation_time(offset, e);
   CHECK(time.valid);
   CHECK_EQ(time.value, v.intervals[0].end.value);
-  CHECK(!a->clocks->observation_time(0, e).valid);
-  CHECK(!a->clocks->observation_time(s.bytes.size(), e).valid);
+  CHECK(!a->ts()->clocks->observation_time(0, e).valid);
+  CHECK(!a->ts()->clocks->observation_time(s.bytes.size(), e).valid);
   auto foreign = analysis_clock();
   feed(foreign.get(), s);
-  CHECK(!foreign->clocks->observation_time(offset, e).valid);
+  CHECK(!foreign->ts()->clocks->observation_time(offset, e).valid);
 }
 
 static void bracketed_utc_has_bounds_and_physical_evidence() {

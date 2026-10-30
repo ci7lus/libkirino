@@ -243,7 +243,8 @@ void test_same_version_table_reuses_parsed_owner_and_reports_new_offsets() {
   auto a = si_test::analysis();
   std::vector<const kirino::analysis::SectionData *> owners;
   std::vector<uint64_t> offsets;
-  a->program_table_receipt = [&](const auto &key, const auto &table, auto n, auto begin, auto end) {
+  a->ts()->program_table_receipt = [&](const auto &key, const auto &table, auto n, auto begin,
+                                       auto end) {
     if (key.id != 0)
       return;
     CHECK_GT(end, begin);

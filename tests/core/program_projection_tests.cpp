@@ -150,7 +150,7 @@ static void pending_program_does_not_activate_after_a_clock_break() {
   s.headers();
   s.program();
   feed(a.get(), s);
-  a->clocks->discontinuity();
+  a->ts()->clocks->discontinuity();
   Stream tail;
   tail.cc = s.cc;
   tail.pcr(900000);
@@ -295,13 +295,13 @@ static void activation_quota_refusal_preserves_owners_and_reacquires() {
   feed(a.get(), s);
   auto held_si = snapshot(a.get());
   auto held_clock = snapshot_clock(a.get());
-  const auto storage_limit = a->budget->max_storage;
-  a->budget->max_storage = a->budget->usage().storage;
+  const auto storage_limit = a->ts()->budget->max_storage;
+  a->ts()->budget->max_storage = a->ts()->budget->usage().storage;
   Stream next;
   next.cc = s.cc;
   next.pcr(909000);
   feed(a.get(), next, s.bytes.size());
-  a->budget->max_storage = storage_limit;
+  a->ts()->budget->max_storage = storage_limit;
   auto lost = snapshot(a.get());
   CHECK(lost->pf_history->publications.empty());
   CHECK_EQ(lost->pf_history->evicted_services.size(), 1u);
@@ -615,7 +615,7 @@ static void compact_publication_is_exact_and_owned() {
   CHECK_EQ(l.present->event_id, r.present->event_id);
   kirino_program_projection_release(left);
   kirino_program_projection_release(right);
-  a->clocks->pressure();
+  a->ts()->clocks->pressure();
   CHECK_EQ(kirino_analysis_clock_publication(a.get(), &again), KIRINO_OK);
   CHECK_EQ(kirino_program_project_publication(si.get(), again, point.service, point.stamp, &right),
            KIRINO_OK);

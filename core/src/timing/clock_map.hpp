@@ -184,7 +184,7 @@ class ClockJournal {
     }
   };
 
-  KirinoAnalysis &analysis;
+  kirino::analysis::TSState &analysis;
   std::unique_ptr<Reservation> reservation;
   std::deque<Interval> intervals;
   std::deque<std::shared_ptr<const Anchor>> anchors;
@@ -274,7 +274,7 @@ class ClockJournal {
   void refresh_available();
 
 public:
-  explicit ClockJournal(KirinoAnalysis &);
+  explicit ClockJournal(kirino::analysis::TSState &);
   bool seed_dvr(const KirinoDVRClockBinding &);
   void configure();
 
@@ -303,7 +303,7 @@ public:
   KirinoTime observation_time(uint64_t offset, const KirinoClockEvidence &) const;
 };
 
-template <class F> void clock_attempt(KirinoAnalysis &a, F &&f) {
+template <class F> void clock_attempt(kirino::analysis::TSState &a, F &&f) {
   if (!a.clocks)
     return;
   try {

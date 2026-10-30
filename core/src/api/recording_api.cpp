@@ -9,7 +9,7 @@ KirinoStatus kirino_analysis_recording_origin(KirinoAnalysis *a, KirinoRecording
   if (!a)
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
-    *out = a->recording_origin.publication();
+    *out = a->ts()->recording_origin.publication();
     return KIRINO_OK;
   });
 }
@@ -18,19 +18,19 @@ KirinoStatus kirino_analysis_query_recording_origin(const KirinoAnalysis *a,
                                                     KirinoRecordingOriginView *out) {
   if (!a || !out)
     return KIRINO_INVALID_DATA;
-  *out = a->recording_origin.view();
+  *out = a->ts()->recording_origin.view();
   return KIRINO_OK;
 }
 
 KirinoStatus kirino_analysis_seed_recording_origin(KirinoAnalysis *a,
                                                    const KirinoRecordingOrigin *p) {
-  if (!a || !p || a->has_offset)
+  if (!a || !p || a->ts()->has_offset)
     return KIRINO_INVALID_DATA;
-  if (p->view.source.value != a->summary.observation.source.value)
+  if (p->view.source.value != a->ts()->summary.observation.source.value)
     return KIRINO_SOURCE_CHANGED;
-  if (a->config.service_id && p->view.ts_service_id != a->config.service_id)
+  if (a->ts()->config.service_id && p->view.ts_service_id != a->ts()->config.service_id)
     return KIRINO_INVALID_DATA;
-  a->recording_origin.seed(*p);
+  a->ts()->recording_origin.seed(*p);
   return KIRINO_OK;
 }
 

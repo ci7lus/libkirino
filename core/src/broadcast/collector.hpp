@@ -60,7 +60,7 @@ struct KirinoBroadcast {
   std::atomic<uint64_t> handoff_bytes{0};
   std::atomic<uint64_t> handoff_calls{0}, handoff_total_ns{0}, handoff_max_ns{0};
   std::mutex process_mutex;
-  KirinoAnalysis *attached = nullptr;
+  kirino::analysis::TSState *attached = nullptr;
   kirino::broadcast::CatalogRequest request;
   KirinoObservationID observation{};
   uint64_t generation = 0, processed_generation = UINT64_MAX;

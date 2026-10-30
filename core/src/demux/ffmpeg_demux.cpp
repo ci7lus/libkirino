@@ -241,7 +241,7 @@ KirinoStatus KirinoDemux::initialize() {
       return status;
     analysis.reset(created);
     if (config.service_id)
-      kirino::timing::clock_attempt(*analysis,
+      kirino::timing::clock_attempt(*analysis->ts(),
                                     [&](auto &clock) { clock.select(config.service_id); });
   }
   if (config.recording_origin && !config.observer) {
@@ -249,7 +249,7 @@ KirinoStatus KirinoDemux::initialize() {
     if (status != KIRINO_OK)
       return status;
   }
-  if (dvr_binding && (!analysis->clocks || !analysis->clocks->seed_dvr(*dvr_binding)))
+  if (dvr_binding && (!analysis->ts()->clocks || !analysis->ts()->clocks->seed_dvr(*dvr_binding)))
     return KIRINO_INVALID_DATA;
   io.attach(kirino_input_source(input.get()), analysis.get(), info.observed_begin,
             share_analysis_budget);
@@ -330,7 +330,7 @@ KirinoStatus KirinoDemux::initialize() {
     if ((!config.service_id || program->program_num == config.service_id) &&
         playable(format, program)) {
       selected_service = static_cast<uint16_t>(program->program_num);
-      kirino::timing::clock_attempt(*analysis,
+      kirino::timing::clock_attempt(*analysis->ts(),
                                     [&](auto &clock) { clock.select(selected_service); });
       KirinoPacket *first = nullptr;
       auto status = read_packet(&first);
@@ -529,9 +529,9 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
           0,
           0};
       packet->run = run;
-      if (analysis->clocks && packet->view.physical_offset >= 0 && native->pts != AV_NOPTS_VALUE &&
-          base.num == 1 && base.den == 90000) {
-        auto root = analysis->clocks->packet_evidence(
+      if (analysis->ts()->clocks && packet->view.physical_offset >= 0 &&
+          native->pts != AV_NOPTS_VALUE && base.num == 1 && base.den == 90000) {
+        auto root = analysis->ts()->clocks->packet_evidence(
             uint64_t(packet->view.physical_offset), uint16_t(stream->id),
             uint64_t(native->pts) & ((uint64_t(1) << 33) - 1));
         if (root && root->sid == selected_service)

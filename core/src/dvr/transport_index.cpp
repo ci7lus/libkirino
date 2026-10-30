@@ -6,7 +6,7 @@
 
 namespace kirino::dvr {
 size_t TransportIndex::resident_bytes() const {
-  return metadata_->storage() + analysis_->budget->usage().storage;
+  return metadata_->storage() + analysis_->ts()->budget->usage().storage;
 }
 
 bool ProgramTableReceipt::complete(uint64_t retained) const {
@@ -39,7 +39,8 @@ TransportIndex::TransportIndex(KirinoSourceIdentity *identity, uint64_t id,
   if (analysis_limit < 1024)
     throw api::Error{KIRINO_LIMIT};
   analysis_allocation_ = metadata_->reserve(analysis_limit, LeaseKind::reservation);
-  control_allocation_ = metadata_->reserve(sizeof(KirinoAnalysis) + sizeof(TransportIndex));
+  control_allocation_ = metadata_->reserve(sizeof(KirinoAnalysis) + sizeof(analysis::TSState) +
+                                           sizeof(TransportIndex));
   KirinoAnalysisConfig config{};
   config.identity = identity;
   config.mode = KIRINO_ANALYSIS_CONTINUOUS;
@@ -48,11 +49,12 @@ TransportIndex::TransportIndex(KirinoSourceIdentity *identity, uint64_t id,
   config.max_snapshot_bytes = analysis_limit;
   config.max_sections = std::min(uint64_t(256), limits.max_index_entries);
   analysis_ = std::make_unique<KirinoAnalysis>(config);
-  analysis_->programs_only = true;
+  analysis_->ts()->programs_only = true;
   for (auto pid : {0x11, 0x12, 0x14})
-    analysis_->assembler.unsubscribe(uint16_t(pid));
-  analysis_->program_table_receipt = [this](const auto &key, const auto &t, auto n, auto begin,
-                                            auto end) { table(key, t, n, begin, end); };
+    analysis_->ts()->assembler.unsubscribe(uint16_t(pid));
+  analysis_->ts()->program_table_receipt = [this](const auto &key, const auto &t, auto n,
+                                                  auto begin,
+                                                  auto end) { table(key, t, n, begin, end); };
 }
 
 void TransportIndex::table(const analysis::TableKey &key, const analysis::Table &table, uint8_t n,
@@ -101,8 +103,8 @@ void TransportIndex::table(const analysis::TableKey &key, const analysis::Table 
       Program p;
       p.lease = metadata_->reserve(sizeof(Program) + 128);
       p.pmt_pid = pid;
-      p.service =
-          analysis_->identity->catalog->service(analysis_->roster_owner, {key.extension, service});
+      p.service = analysis_->ts()->identity->catalog->service(analysis_->ts()->roster_owner,
+                                                              {key.extension, service});
       programs_.emplace(service, std::move(p));
     }
   } else if (key.id == 2) {
@@ -171,9 +173,9 @@ void TransportIndex::gap(uint64_t offset) {
     (void)sid;
     boundary(program);
   }
-  analysis_->assembler.reset();
-  analysis_->partial_kinds.clear();
-  for (auto &[key, table] : analysis_->tables) {
+  analysis_->ts()->assembler.reset();
+  analysis_->ts()->partial_kinds.clear();
+  for (auto &[key, table] : analysis_->ts()->tables) {
     (void)key;
     table.pending.clear();
   }
@@ -292,7 +294,7 @@ void TransportIndex::observe(std::span<const uint8_t> packet, uint64_t offset, u
   if (status != KIRINO_OK)
     throw api::Error{status};
   // The shared framer is already synchronized, so consume this packet now.
-  analysis_->pump(true);
+  analysis_->ts()->pump(true);
   auto pid = uint16_t((packet[1] & 31) << 8 | packet[2]);
   bool has_payload = (packet[3] & 0x10) != 0;
   bool discontinuity = false;

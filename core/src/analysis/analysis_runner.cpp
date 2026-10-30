@@ -263,10 +263,10 @@ KirinoAnalysisRun::KirinoAnalysisRun(const KirinoSource &source, KirinoAnalysisR
     throw kirino::api::Error{status};
   analysis.reset(a);
   workspace = std::make_unique<Reservation>(
-      a->budget, Usage{0, 0, sizeof(*this) + filter_bytes + 4096 + prefix + 64, 0});
+      a->ts()->budget, Usage{0, 0, sizeof(*this) + filter_bytes + 4096 + prefix + 64, 0});
   terminal_envelope = std::make_unique<KirinoAnalysisResult>();
-  terminal_envelope->reservation =
-      std::make_unique<Reservation>(a->budget, Usage{0, 0, sizeof(KirinoAnalysisResult) + 64, 1});
+  terminal_envelope->reservation = std::make_unique<Reservation>(
+      a->ts()->budget, Usage{0, 0, sizeof(KirinoAnalysisResult) + 64, 1});
   if (wants_broadcast) {
     auto limits = request.broadcast_limits;
     const auto cap = request.max_retained_bytes - analysis_limit;
@@ -300,7 +300,7 @@ KirinoAnalysisRunState KirinoAnalysisRun::query() const {
   auto out = state;
   out.source_bytes = reader.byte_count();
   out.source_reads = reader.read_count();
-  out.retained_bytes = analysis->budget->usage().storage;
+  out.retained_bytes = analysis->ts()->budget->usage().storage;
   if (broadcast) {
     KirinoBroadcastSummary summary{};
     kirino_broadcast_query(broadcast.get(), &summary);
@@ -598,7 +598,7 @@ KirinoAnalysisResult *KirinoAnalysisRun::result() {
   result->broadcast_budget = broadcast ? broadcast->budget : nullptr;
   try {
     result->reservation = std::make_unique<Reservation>(
-        analysis->budget,
+        analysis->ts()->budget,
         Usage{0, 0,
               sizeof(KirinoAnalysisResult) + 64 +
                   selectors.size() * (sizeof(KirinoAnalysisModuleView) + sizeof(modules[0])),

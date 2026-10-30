@@ -525,7 +525,7 @@ static void partial_roster_evidence_is_local_to_attempt() {
   partial.add(0x1000, fixture::pmt_tracks(1, 0x100, 1, {{0x0f, 0x200, descriptors}}));
   CHECK_EQ(partial.bytes.size(), 2 * 188u);
   CHECK_EQ(kirino_analysis_feed(demux->analysis.get(), partial.bytes.data(), 188,
-                                demux->analysis->next_offset),
+                                demux->analysis->ts()->next_offset),
            KIRINO_OK);
   auto *program = demux->format->programs[0];
   auto *added = avformat_new_stream(demux->format, nullptr);
@@ -541,7 +541,7 @@ static void partial_roster_evidence_is_local_to_attempt() {
   packet.stream_index = added->index;
   packet.pts = packet.dts = 90000;
   packet.duration = 1920;
-  packet.pos = int64_t(demux->analysis->next_offset);
+  packet.pos = int64_t(demux->analysis->ts()->next_offset);
   demux->observe_timing(packet);
   CHECK_EQ(demux->endpoint_failure, KirinoDemux::EndpointFailureEvidence::incomplete_roster);
   demux.reset();

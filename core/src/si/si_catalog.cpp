@@ -28,8 +28,9 @@ void update_identity_roster(auto &&update) {
   }
 }
 
-std::optional<IdentityProofs> freeze_identities(const KirinoAnalysis &a, const TableKey &key,
-                                                const Table &table, uint64_t offset) {
+std::optional<IdentityProofs> freeze_identities(const kirino::analysis::TSState &a,
+                                                const TableKey &key, const Table &table,
+                                                uint64_t offset) {
   if (!a.program_authority || (key.id != 0 && key.id != 2))
     return std::nullopt;
   // Same wire after removal/readdition has a new incarnation. Match its epoch
@@ -76,7 +77,7 @@ std::optional<IdentityProofs> freeze_identities(const KirinoAnalysis &a, const T
 }
 } // namespace
 
-void KirinoAnalysis::accept(const kirino::broadcast::TSSectionObservation &observed) {
+void TSState::accept(const kirino::broadcast::TSSectionObservation &observed) {
   using namespace kirino;
   const auto input = std::span<const std::byte>(observed.bytes);
   if (input.size() < 3)

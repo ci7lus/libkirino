@@ -359,7 +359,7 @@ func residentBytes() -> UInt64? {
         options.audible ? "audible requested; external verification required" : "muted"
       await session.setMuted(!options.audible)
       try await session.setVolume(options.gain)
-      _ = try await session.prepare(.file(options.fixture))
+      _ = try await session.prepare(PlaybackSourceContext(.file(options.fixture)))
       show(session)
       try await session.play()
       var clipStarted = ProcessInfo.processInfo.systemUptime
@@ -467,7 +467,7 @@ func residentBytes() -> UInt64? {
         }
         if observation.state == .ended {
           current.replays += 1
-          _ = try await session.prepare(.file(options.fixture))
+          _ = try await session.prepare(PlaybackSourceContext(.file(options.fixture)))
           try await session.play()
           clipStarted = ProcessInfo.processInfo.systemUptime
           lastPoll = clipStarted
@@ -567,10 +567,11 @@ func residentBytes() -> UInt64? {
       await session.setMuted(!options.audible)
       let headers = ProbeHeaders()
       let original = try await session.prepare(
-        .http(
-          HTTPRequest(
-            url: url, kind: .live,
-            headers: { await headers.next() })))
+        PlaybackSourceContext(
+          .http(
+            HTTPRequest(
+              url: url, kind: .live,
+              headers: { await headers.next() }))))
       try await session.play()
       let deadline = ContinuousClock.now + .seconds(5)
       while ContinuousClock.now < deadline {

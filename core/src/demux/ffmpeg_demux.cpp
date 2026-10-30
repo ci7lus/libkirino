@@ -115,7 +115,10 @@ KirinoStatus KirinoDemux::admit_buffer(KirinoMediaKind media_kind, uint64_t byte
 }
 
 KirinoDemux::KirinoDemux(const KirinoSource &source, const KirinoDemuxConfig *requested)
-    : io(source), config(requested ? *requested : KirinoDemuxConfig{}) {
+    : io(source), config(requested ? *requested : KirinoDemuxConfig{}),
+      selection(kirino::selection::parse(config.selection)) {
+  if (const auto *sid = std::get_if<kirino::selection::TSSid>(&selection))
+    requested_sid = sid->value;
   if (config.dvr_clock) {
     dvr_binding = *config.dvr_clock;
     config.dvr_clock = nullptr;
@@ -194,6 +197,15 @@ KirinoStatus KirinoDemux::initialize() {
       return status;
     input.reset(created);
   }
+  if (const auto *canonical = std::get_if<kirino::selection::Canonical>(&selection)) {
+    if (canonical->value.source.value != input->identity->id.value)
+      return KIRINO_SOURCE_CHANGED;
+    const auto transport = input->identity->catalog->service_transport(canonical->value);
+    if (transport == KIRINO_TRANSPORT_UNKNOWN)
+      return KIRINO_UNSUPPORTED;
+    if (const auto key = input->identity->catalog->ts_service_key(canonical->value))
+      requested_sid = key->sid;
+  }
   auto probed = kirino_input_probe(input.get());
   KirinoInputInfo info{};
   kirino_input_info(input.get(), &info);
@@ -201,6 +213,12 @@ KirinoStatus KirinoDemux::initialize() {
     return probed == KIRINO_END && info.observed_bytes ? KIRINO_UNSUPPORTED : probed;
   if (kirino_demux_input_support(&info) != KIRINO_DEMUX_INPUT_SUPPORTED)
     return KIRINO_UNSUPPORTED;
+  if (const auto *canonical = std::get_if<kirino::selection::Canonical>(&selection)) {
+    const auto transport = input->identity->catalog->service_transport(canonical->value);
+    if ((info.inner == KIRINO_INNER_TS && transport != KIRINO_TRANSPORT_TS) ||
+        (info.inner == KIRINO_INNER_MMT && transport != KIRINO_TRANSPORT_MMT))
+      return KIRINO_UNSUPPORTED;
+  }
   if (info.outer == KIRINO_OUTER_TLV && info.inner == KIRINO_INNER_MMT) {
     if (dvr_binding)
       return KIRINO_UNSUPPORTED;
@@ -216,10 +234,12 @@ KirinoStatus KirinoDemux::initialize() {
   }
   if (dvr_binding) {
     if (info.inner != KIRINO_INNER_TS ||
-        !kirino::time::valid_dvr_clock(*dvr_binding, info.source, config.service_id) ||
+        !kirino::time::valid_dvr_clock(*dvr_binding, info.source, requested_sid) ||
         info.observed_begin != dvr_binding->bootstrap_begin)
       return KIRINO_INVALID_DATA;
-    config.service_id = dvr_binding->ts_service_id;
+    requested_sid = dvr_binding->ts_service_id;
+    if (config.selection.kind == KIRINO_SERVICE_AUTOMATIC)
+      config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = requested_sid}};
     dvr_time.emplace(*dvr_binding);
   }
   if (config.observer) {
@@ -234,7 +254,6 @@ KirinoStatus KirinoDemux::initialize() {
   } else {
     KirinoAnalysisConfig requested{};
     requested.identity = input->identity;
-    requested.service_id = 0;
     requested.observe_clock = config.inspection != KIRINO_INSPECTION_HEADERS_ONLY;
     requested.mode = KIRINO_ANALYSIS_CONTINUOUS;
     KirinoAnalysis *created = nullptr;
@@ -242,9 +261,9 @@ KirinoStatus KirinoDemux::initialize() {
     if (status != KIRINO_OK)
       return status;
     analysis.reset(created);
-    if (config.service_id)
+    if (requested_sid)
       kirino::timing::clock_attempt(*analysis->ts(),
-                                    [&](auto &clock) { clock.select(config.service_id); });
+                                    [&](auto &clock) { clock.select(requested_sid); });
   }
   if (config.recording_origin && !config.observer) {
     auto status = kirino_analysis_seed_recording_origin(analysis.get(), config.recording_origin);
@@ -254,7 +273,7 @@ KirinoStatus KirinoDemux::initialize() {
   if (dvr_binding && (!analysis->ts()->clocks || !analysis->ts()->clocks->seed_dvr(*dvr_binding)))
     return KIRINO_INVALID_DATA;
   io.attach(kirino_input_source(input.get()), analysis.get(), info.observed_begin,
-            share_analysis_budget);
+            share_analysis_budget, config.selection);
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                            std::chrono::steady_clock::now() - started)
                            .count();
@@ -316,6 +335,9 @@ KirinoStatus KirinoDemux::initialize() {
     auto status = inspect_headers();
     if (status != KIRINO_OK)
       return status;
+    if (std::holds_alternative<kirino::selection::Canonical>(selection) &&
+        selection_info().acquisition.state != KIRINO_ACQUISITION_AVAILABLE)
+      return KIRINO_UNSUPPORTED;
     if (catalog_inspection) {
       auto *initial = media_catalog();
       kirino_media_catalog_release(initial);
@@ -329,8 +351,7 @@ KirinoStatus KirinoDemux::initialize() {
     return io.status();
   for (unsigned i = 0; i < format->nb_programs; ++i) {
     auto *program = format->programs[i];
-    if ((!config.service_id || program->program_num == config.service_id) &&
-        playable(format, program)) {
+    if ((!requested_sid || program->program_num == requested_sid) && playable(format, program)) {
       selected_service = static_cast<uint16_t>(program->program_num);
       kirino::timing::clock_attempt(*analysis->ts(),
                                     [&](auto &clock) { clock.select(selected_service); });
@@ -351,6 +372,39 @@ KirinoStatus KirinoDemux::initialize() {
   return KIRINO_UNSUPPORTED;
 }
 
+KirinoServiceSelectionInfo KirinoDemux::selection_info() const {
+  if (mmt)
+    return mmt->selection_info();
+  KirinoServiceSelectionInfo result{
+      {KIRINO_ACQUISITION_PARTIAL, KIRINO_ACQUISITION_REASON_INCOMPLETE}, {}, {}};
+  if (!input)
+    return result;
+  result.observation.source = input->identity->id;
+  const auto *programs = io.programs();
+  if (!programs) {
+    KirinoInputInfo classified{};
+    kirino_input_info(input.get(), &classified);
+    if (classified.state == KIRINO_INPUT_IDENTIFIED &&
+        kirino_demux_input_support(&classified) != KIRINO_DEMUX_INPUT_SUPPORTED)
+      result.acquisition = {KIRINO_ACQUISITION_UNSUPPORTED, 0};
+    if (const auto *canonical = std::get_if<kirino::selection::Canonical>(&selection))
+      if (canonical->value.source.value == input->identity->id.value) {
+        const auto transport = input->identity->catalog->service_transport(canonical->value);
+        if (transport == KIRINO_TRANSPORT_UNKNOWN)
+          result.acquisition = {KIRINO_ACQUISITION_STALE, 0};
+        else if ((classified.inner == KIRINO_INNER_TS && transport != KIRINO_TRANSPORT_TS) ||
+                 (classified.inner == KIRINO_INNER_MMT && transport != KIRINO_TRANSPORT_MMT))
+          result.acquisition = {KIRINO_ACQUISITION_UNSUPPORTED, 0};
+      }
+    return result;
+  }
+  result.observation = programs->summary.observation;
+  if (std::holds_alternative<kirino::selection::Canonical>(selection))
+    return programs->summary.selection;
+  const auto sid = selected_service ? selected_service : requested_sid;
+  return programs->service_selection(sid);
+}
+
 KirinoStatus KirinoDemux::next(KirinoPacket **output) {
   if (mmt)
     return mmt->next(output);
@@ -358,6 +412,8 @@ KirinoStatus KirinoDemux::next(KirinoPacket **output) {
     return KIRINO_UNSUPPORTED;
   if (io.interrupted())
     return io.status();
+  if (selection_info().acquisition.state == KIRINO_ACQUISITION_STALE)
+    return KIRINO_UNSUPPORTED;
   if (pending) {
     *output = pending.release();
     return KIRINO_OK;
@@ -372,7 +428,7 @@ KirinoStatus KirinoDemux::map_packet_time(AVPacket &packet) {
   auto *stream = format->streams[packet.stream_index];
   if (stream->time_base.num != 1 || stream->time_base.den != 90000)
     return KIRINO_OK;
-  const auto wanted = selected_service ? selected_service : config.service_id;
+  const auto wanted = selected_service ? selected_service : requested_sid;
   bool member = false;
   for (unsigned i = 0; i < format->nb_programs; ++i) {
     auto *p = format->programs[i];
@@ -460,9 +516,14 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
     timing.media_ended = false;
     if (io.interrupted())
       return io.status();
+    if (selection_info().acquisition.state == KIRINO_ACQUISITION_STALE)
+      return KIRINO_UNSUPPORTED;
     catalog_position =
         std::max(io.physical_position(packet->native->pos), io.physical_position(avio_tell(avio)));
     auto run = refresh() ? packet_run(*packet->native) : nullptr;
+    if (std::holds_alternative<kirino::selection::Canonical>(selection) &&
+        selection_info().acquisition.state != KIRINO_ACQUISITION_AVAILABLE)
+      run.reset();
     auto *stream = format->streams[packet->native->stream_index];
     if (run) {
       auto *native = packet->native;

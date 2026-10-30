@@ -51,7 +51,6 @@ typedef enum {
 
 typedef struct {
   uint32_t information;
-  uint16_t service_id;
   uint64_t max_input_bytes, max_reads;
   uint32_t max_milliseconds;
   size_t max_retained_bytes, max_snapshots;
@@ -60,6 +59,8 @@ typedef struct {
   KirinoRawRequest raw_request;
   const KirinoModuleSelector *modules;
   size_t module_count;
+  KirinoSourceIdentity *identity; /* Retained by the run; NULL creates a new source. */
+  KirinoServiceSelector selection;
 } KirinoAnalysisRequest;
 
 typedef struct {

@@ -182,7 +182,7 @@ std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
         (void)n;
         const auto &pat = std::get<broadcast::ProgramAssociationSection>(s.data->parsed);
         for (auto [sid, pid] : pat.programs)
-          if (!a.config.service_id || a.config.service_id == sid)
+          if (!a.collection_service() || a.collection_service() == sid)
             programs[{pat.transport_stream_id, sid}] = pid;
       }
   }
@@ -191,6 +191,8 @@ std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
       const auto &publication = pf_table(t);
       for (const auto &[n, s] : publication.published) {
         const auto &parsed = std::get<si::EitSnapshot>(s.data->parsed);
+        if (!a.accepts_ts_subject(key.tsid, key.extension))
+          continue;
         for (const auto &event : parsed.events) {
           KirinoSIEventView e{};
           e.subject.kind = e.source.kind = KIRINO_TRANSPORT_TS;
@@ -231,7 +233,9 @@ std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
         (void)number;
         const auto &sdt = std::get<kirino::si::SdtSnapshot>(section.data->parsed);
         for (const auto &service : sdt.services) {
-          if (a.config.service_id && service.service_id != a.config.service_id)
+          if (!a.accepts_ts_subject(sdt.transport_stream_id, service.service_id))
+            continue;
+          if (a.collection_service() && service.service_id != a.collection_service())
             continue;
           KirinoSIServiceDetailsView v{};
           v.subject.kind = v.source.kind = KIRINO_TRANSPORT_TS;
@@ -271,6 +275,8 @@ std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
           service.id = identity;
     } else
       service.id = a.identity->catalog->service(a.roster_owner, {tsid, sid});
+    if (!a.accepts_service(service.id))
+      continue;
     service.state = KIRINO_SI_PARTIAL;
     for (const auto &[key, t] : a.tables)
       if (key.id == 0x42 && key.extension == tsid)
@@ -383,6 +389,8 @@ std::shared_ptr<Roster> build_roster(const kirino::analysis::TSState &a, bool ra
                            t.pending.empty() ? t.published.size() : size_t(t.last) + 1,
                            table_state(t)});
     if (key.id == 0x4e || key.id == 0x4f) {
+      if (!a.accepts_ts_subject(key.tsid, key.extension))
+        continue;
       const auto &pair = pf_table(t);
       for (uint8_t n : {0, 1}) {
         KirinoSIProgramView p{};
@@ -449,7 +457,27 @@ KirinoSIState table_state(const TableState &t) {
 KirinoAcquisitionSummary TSState::state_summary(bool include_fragments) const {
   std::array<KirinoSIState, 5> states{};
   std::array<uint32_t, 5> reasons{};
+  const auto relevant = [&](const TableKey &key, const Table &table) {
+    if (!std::holds_alternative<selection::Canonical>(selection))
+      return true;
+    if (key.id == 0x4e || key.id == 0x4f)
+      return matches_selection(identity->catalog->service(roster_owner, {key.tsid, key.extension}));
+    if (key.id != 0x42 && key.id != 0x46)
+      return true;
+    if (!matches_selection(identity->catalog->service(roster_owner, {key.extension, selected_sid})))
+      return false;
+    const auto contains = [&](const auto &sections) {
+      for (const auto &[number, section] : sections)
+        for (const auto &service : std::get<kirino::si::SdtSnapshot>(section.data->parsed).services)
+          if (service.service_id == selected_sid)
+            return true;
+      return false;
+    };
+    return contains(table.published) || contains(table.pending);
+  };
   for (const auto &[key, t] : tables) {
+    if (!relevant(key, t))
+      continue;
     unsigned kind = key.id == 0                          ? 0
                     : key.id == 2                        ? 1
                     : (key.id == 0x42 || key.id == 0x46) ? 2
@@ -484,6 +512,8 @@ KirinoAcquisitionSummary TSState::state_summary(bool include_fragments) const {
     for (const auto &[key, table] : tables) {
       if (key.id != 0x4e && key.id != 0x4f)
         continue;
+      if (!relevant(key, table))
+        continue;
       if (key.id == 0x4e) {
         bool pair = pf_table(table).published.contains(0) && pf_table(table).published.contains(1);
         actual_pair |= pair;
@@ -503,8 +533,48 @@ KirinoAcquisitionSummary TSState::state_summary(bool include_fragments) const {
   return next;
 }
 
+KirinoServiceSelectionInfo TSState::service_selection(uint16_t sid) const {
+  KirinoServiceSelectionInfo result{
+      {KIRINO_ACQUISITION_PARTIAL, KIRINO_ACQUISITION_REASON_INCOMPLETE}, {}, summary.observation};
+  if (selection_retired) {
+    result.acquisition = {KIRINO_ACQUISITION_STALE, 0};
+    return result;
+  }
+  if (!identity || !current_pat || !sid)
+    return result;
+  const auto selected = identity->catalog->service(roster_owner, {current_pat->extension, sid});
+  if (!selected.value || !matches_selection(selected))
+    return result;
+  const auto pat = tables.find(*current_pat);
+  if (pat == tables.end())
+    return result;
+  for (const auto &[number, section] : pat->second.published)
+    for (const auto &[service, pid] :
+         std::get<kirino::broadcast::ProgramAssociationSection>(section.data->parsed).programs)
+      if (service == sid)
+        for (const auto &[key, table] : tables)
+          if (key.id == 2 && key.pid == pid && key.extension == sid &&
+              table_state(table) == KIRINO_SI_COMPLETE) {
+            result.acquisition = {KIRINO_ACQUISITION_AVAILABLE, 0};
+            result.selected_service = selected;
+            return result;
+          }
+  return result;
+}
+
 void TSState::refresh_state() {
   auto next = state_summary(true);
+  if (identity && current_pat) {
+    const auto selected =
+        identity->catalog->service(roster_owner, {current_pat->extension, selected_sid});
+    if (const auto *canonical = std::get_if<selection::Canonical>(&selection)) {
+      if (!selected.value || selected.value != canonical->value.value)
+        selection_retired = true;
+    }
+  }
+  next.selection = service_selection(selected_sid);
+  if (!selected_sid && !selection_retired)
+    next.selection.acquisition = next.inventory;
   const auto published = state_summary(false);
   const bool publication_changed = !equal(published_services_state, published.services) ||
                                    !equal(published_events_state, published.events);
@@ -513,7 +583,15 @@ void TSState::refresh_state() {
   if (publication_changed || !equal(summary.inventory, next.inventory) ||
       !equal(summary.components, next.components) || !equal(summary.services, next.services) ||
       !equal(summary.events, next.events) || !equal(summary.clock, next.clock) ||
-      summary.finished != next.finished || summary.terminal_status != next.terminal_status) {
+      summary.finished != next.finished ||
+      !equal(summary.selection.acquisition, next.selection.acquisition) ||
+      summary.selection.selected_service.source.value !=
+          next.selection.selected_service.source.value ||
+      summary.selection.selected_service.value != next.selection.selected_service.value ||
+      summary.selection.observation.source.value != next.selection.observation.source.value ||
+      summary.selection.observation.acquisition_epoch !=
+          next.selection.observation.acquisition_epoch ||
+      summary.terminal_status != next.terminal_status) {
     ++next.state_revision;
     typed_roster_cache.reset();
     raw_roster_cache.reset();

@@ -104,7 +104,8 @@ int main(int argc, char **argv) {
       throw std::runtime_error("report creation failed");
     KirinoSource source{&file, info, read, nullptr, cancel, reference, reference};
     KirinoDemuxConfig dc{};
-    dc.service_id = uint16_t(sid);
+    if (sid)
+      dc.selection = {KIRINO_SERVICE_TS, {.ts_service_id = uint16_t(sid)}};
     dc.max_prepare_bytes = limit;
     dc.inspection = KIRINO_INSPECTION_PLAYBACK;
     KirinoDemux *raw = nullptr;

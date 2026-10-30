@@ -305,7 +305,7 @@ static void overflow_cannot_publish_pre_gap_completeness() {
 
 static void additional_service_does_not_change_si_scope() {
   KirinoAnalysisConfig config{};
-  config.service_id = 100;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   auto a = analysis(&config);
   auto b = collector();
   uint16_t requested = 200;

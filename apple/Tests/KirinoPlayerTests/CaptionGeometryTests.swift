@@ -125,7 +125,7 @@ extension CaptionGeometryTests {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     _ = try await session.prepare(
-      .file(root.appendingPathComponent(".local/fixtures/p5-captions.ts")))
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/p5-captions.ts"))))
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(2)
     while !factory.worker.hasReachedEnd && ContinuousClock.now < deadline { await Task.yield() }

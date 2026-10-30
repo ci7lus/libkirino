@@ -12,7 +12,9 @@ enum SemanticInformation {
       byteSeek: value.capabilities?.byteSeek, timeSeek: value.capabilities?.timeSeek,
       identityEvidence: value.capabilities?.identityEvidence,
       recordingTime: value.recordingTime.map(RecordingTimeValue.init),
-      recordingStart: RecordingStartValue(value.recordingStart))
+      recordingStart: RecordingStartValue(value.recordingStart),
+      serviceSelection: value.selection.acquisition,
+      selectedService: value.selection.selectedService)
   }
   static func tracks(
     _ value: TrackInformationSnapshot, contents: [TrackContent],

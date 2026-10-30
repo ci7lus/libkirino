@@ -6,6 +6,82 @@ import XCTest
 @testable import KirinoPlayer
 
 final class HTTPInputTests: XCTestCase, @unchecked Sendable {
+  func testContextCarriesAnalysisWitnessIntoConditionalPreparationWithFreshHeaders() async throws {
+    let server = try HTTPFixtureServer(.range, size: 8192, reopenMode: .conditionalRange)
+    defer { server.stop() }
+    let counter = HeaderCounter()
+    let context = try PlaybackSourceContext(
+      .http(
+        .init(
+          url: server.url, kind: .recording,
+          headers: { ["X-Fixture-Token": String(await counter.next())] })))
+    let result = try await AnalysisRunner.run(
+      source: context,
+      request: .init(information: .input, maxInputBytes: 4096))
+    let prepared = try PreparedSource(context)
+    let opened = try await prepared.open(purpose: .prepare)
+    defer { opened.driver.cancel() }
+    XCTAssertEqual(opened.sourceID, result.format.sourceID)
+    XCTAssertEqual(opened.identityEvidence.confidence, .verified)
+    let (bytes, failure) = await InputTestDriver.drain(opened.driver)
+    XCTAssertNil(failure)
+    XCTAssertEqual(bytes, server.body)
+    XCTAssertEqual(server.requests.count, 2)
+    XCTAssertTrue(server.requests[0].lowercased().contains("x-fixture-token: 1\r\n"))
+    XCTAssertTrue(server.requests[1].lowercased().contains("x-fixture-token: 2\r\n"))
+    XCTAssertTrue(server.requests[1].lowercased().contains("if-range: \"fixture-v1\"\r\n"))
+  }
+  func testContextRejectsChangedRecordingAfterAnalysis() async throws {
+    for mode in [HTTPFixtureServer.Mode.reopenChanged, .reopenLength, .reopenIgnored] {
+      let server = try HTTPFixtureServer(mode, size: 8192)
+      defer { server.stop() }
+      let context = try PlaybackSourceContext(.http(.init(url: server.url, kind: .recording)))
+      _ = try await AnalysisRunner.run(
+        source: context,
+        request: .init(information: .input, maxInputBytes: 4096))
+      do {
+        let opened = try await PreparedSource(context).open(purpose: .prepare)
+        opened.driver.cancel()
+        XCTFail("Changed representation reused the analyzed source")
+      } catch { XCTAssertEqual(error as? InputFailure, .sourceChanged) }
+      XCTAssertEqual(server.requests.count, 2)
+    }
+  }
+  func testContextPreservesUncertaintyWhenLaterOpenHasAStrongValidator() async throws {
+    let server = try HTTPFixtureServer(
+      .range, size: 8192,
+      validatorHeaders: [1: "ETag: W/\"fixture-v1\"\r\n"])
+    defer { server.stop() }
+    let context = try PlaybackSourceContext(.http(.init(url: server.url, kind: .recording)))
+    _ = try await AnalysisRunner.run(
+      source: context,
+      request: .init(information: .input, maxInputBytes: 4096))
+    let opened = try await PreparedSource(context).open(purpose: .prepare)
+    opened.driver.cancel()
+    await opened.driver.join()
+    XCTAssertEqual(opened.identityEvidence.confidence, .uncertain)
+    XCTAssertFalse(server.requests[1].lowercased().contains("if-range:"))
+  }
+  func testLiveContextDoesNotShareIdentitiesAcrossIndependentReceptions() async throws {
+    let server = try HTTPFixtureServer(.live, size: 8192)
+    defer { server.stop() }
+    let context = try PlaybackSourceContext(.http(.init(url: server.url, kind: .live)))
+    let a = try PreparedSource(context)
+    let b = try PreparedSource(context)
+    let first = try await a.open(purpose: .prepare)
+    first.driver.cancel()
+    await first.driver.join()
+    let second = try await b.open(purpose: .prepare)
+    second.driver.cancel()
+    await second.driver.join()
+    let third = try await b.open(purpose: .prepare)
+    third.driver.cancel()
+    await third.driver.join()
+    XCTAssertNotEqual(first.sourceID, second.sourceID)
+    XCTAssertNotEqual(second.sourceID, third.sourceID)
+    XCTAssertNil(context.witness)
+    XCTAssertEqual(server.requests.count, 3)
+  }
   func testTransportPayloadCountIncludesTransferDetachedBySeekAndCancel() async throws {
     let server = try HTTPFixtureServer(.rangeDelayed, size: 32768, reopenMode: .range)
     defer { server.stop() }
@@ -36,7 +112,8 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
   func testPreparedRecordingReopenRetainsStrongIdentityWithoutEchoedETag() async throws {
     let server = try HTTPFixtureServer(.range, size: 8192, reopenMode: .conditionalRange)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(.init(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
     let first = try await prepared.open(purpose: .prepare)
     let original = first.driver.identityWitness
     first.driver.cancel()
@@ -60,7 +137,8 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
       .range, size: 8192,
       responseModes: [1: .sameOriginRedirect, 3: .sameOriginRedirect, 4: .conditionalRange])
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(.init(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
     let first = try await prepared.open(purpose: .prepare)
     let original = first.driver.identityWitness
     first.driver.cancel()
@@ -86,7 +164,8 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
       server.stop()
       target.stop()
     }
-    let prepared = try PreparedSource(.http(.init(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
     let first = try await prepared.open(purpose: .prepare)
     first.driver.cancel()
     await first.driver.join()
@@ -169,7 +248,8 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
         .range, size: 8192,
         validatorHeaders: [2: "ETag: \(etag)\r\n"])
       defer { server.stop() }
-      let prepared = try PreparedSource(.http(.init(url: server.url, kind: .recording)))
+      let prepared = try PreparedSource(
+        PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
       let first = try await prepared.open(purpose: .prepare)
       first.driver.cancel()
       await first.driver.join()
@@ -188,7 +268,8 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
       .range, size: 8192, reopenMode: .noValidator,
       validatorHeaders: [1: "ETag: W/\"fixture-v1\"\r\n"])
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(.init(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
     let first = try await prepared.open(purpose: .prepare)
     XCTAssertEqual(first.identityEvidence.confidence, .uncertain)
     first.driver.cancel()
@@ -277,7 +358,8 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
   func testIgnoredRangeDoesNotOpenDurationConnection() async throws {
     let server = try HTTPFixtureServer(.ignored, size: 8192)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     let primary = try await prepared.open(purpose: .prepare)
     defer { primary.driver.cancel() }
     do {
@@ -291,7 +373,8 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
     for mode in [HTTPFixtureServer.Mode.reopenChanged, .reopenLength, .reopenIgnored] {
       let server = try HTTPFixtureServer(mode, size: 8192)
       defer { server.stop() }
-      let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+      let prepared = try PreparedSource(
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
       let initial = try await prepared.open(purpose: .prepare)
       initial.driver.cancel()
       do {
@@ -312,7 +395,7 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
       headers: {
         ["X-Open": String(await counter.next())]
       })
-    let prepared = try PreparedSource(.http(request))
+    let prepared = try PreparedSource(PlaybackSourceContext(.http(request)))
     let first = try await prepared.open(purpose: .prepare)
     inputAssertEqual(first.identityEvidence.confidence, .uncertain)
     first.driver.cancel()
@@ -321,7 +404,7 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(first.sourceID, second.sourceID)
     inputAssertTrue(first.observation.acquisitionEpoch != second.observation.acquisitionEpoch)
     inputAssertEqual(second.identityEvidence.confidence, .uncertain)
-    let fresh = try PreparedSource(.http(request))
+    let fresh = try PreparedSource(PlaybackSourceContext(.http(request)))
     let third = try await fresh.open(purpose: .prepare)
     defer { third.driver.cancel() }
     inputAssertTrue(first.sourceID != third.sourceID)
@@ -333,7 +416,8 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
   func testPreparedLiveReconnectCreatesFreshSource() async throws {
     let server = try HTTPFixtureServer(.delayed, size: 8192)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .live)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     let initial = try await prepared.open(purpose: .prepare)
     initial.driver.cancel()
     let reconnect = try await prepared.open(purpose: .liveReconnect)

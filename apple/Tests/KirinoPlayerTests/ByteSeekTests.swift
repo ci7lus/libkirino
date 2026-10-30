@@ -34,7 +34,7 @@ final class ByteSeekTests: XCTestCase {
         server.stop()
       }
       let catalog = try await session.prepare(
-        .http(HTTPRequest(url: server.url, kind: .recording)),
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))),
         buffering: .init(pastBufferBytes: pastBytes, futureBufferBytes: 65536))
       let measured = try XCTUnwrap(catalog.capabilities.recordingTime?.duration)
       if mode == .noValidator {
@@ -85,7 +85,7 @@ final class ByteSeekTests: XCTestCase {
           return [:]
         })
       _ = try await session.prepare(
-        .http(request),
+        PlaybackSourceContext(.http(request)),
         buffering: .init(pastBufferBytes: pastBytes, futureBufferBytes: 65536))
       let before = server.requests.count
       do {
@@ -128,7 +128,8 @@ final class ByteSeekTests: XCTestCase {
               return [:]
             })
           _ = try await session.prepare(
-            .http(request), buffering: .init(pastBufferBytes: pastBytes, futureBufferBytes: 65536))
+            PlaybackSourceContext(.http(request)),
+            buffering: .init(pastBufferBytes: pastBytes, futureBufferBytes: 65536))
           let before = server.requests.count
           do {
             let result = try await session.seek(toByteFraction: fraction)
@@ -164,7 +165,7 @@ final class ByteSeekTests: XCTestCase {
         server.stop()
       }
       _ = try await session.prepare(
-        .http(HTTPRequest(url: server.url, kind: .recording)),
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))),
         buffering: .init(pastBufferBytes: pastBytes, futureBufferBytes: 65536))
       let before = server.requests.count
       let result = try await session.seek(toElapsed: .init(value: 12, timescale: 1))
@@ -187,7 +188,8 @@ final class ByteSeekTests: XCTestCase {
       contentsOf: root.appendingPathComponent(".local/acceptance/duration-vbr.ts"))
     let server = try HTTPFixtureServer(.range, body: data)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     for target in [Optional<PlaybackTime>.none, .init(value: 12, timescale: 1)] {
       let before = server.requests.count
       let opened = try await prepared.open(
@@ -244,7 +246,8 @@ final class ByteSeekTests: XCTestCase {
     await OutputActor.run { backend.autoComplete = true }
     let output = await AppleOutput(backend: backend)
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
-    _ = try await session.prepare(.file(root.appendingPathComponent(".local/acceptance/wrap.ts")))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/acceptance/wrap.ts"))))
     let result = try await session.seek(toElapsed: PlaybackTime(value: 1, timescale: 1))
     let elapsed = try XCTUnwrap(result.actual.elapsed)
     XCTAssertGreaterThanOrEqual(elapsed.cmTime.seconds, 0.5)
@@ -277,7 +280,7 @@ final class ByteSeekTests: XCTestCase {
         if await calls.next() == 2 { throw InputFailure.unsupported }
         return [:]
       })
-    _ = try await session.prepare(.http(request))
+    _ = try await session.prepare(PlaybackSourceContext(.http(request)))
     let prepared = await session.position()
     XCTAssertNil(prepared.recordingTime?.duration)
     XCTAssertEqual(prepared.recordingTime?.reason, .unsupportedInput)
@@ -320,7 +323,8 @@ final class ByteSeekTests: XCTestCase {
     await OutputActor.run { backend.autoComplete = true }
     let output = await AppleOutput(backend: backend)
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
-    _ = try await session.prepare(.http(.init(url: server.url, kind: .recording)))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
     let before = server.requests.count
     let start = ContinuousClock.now
     do {

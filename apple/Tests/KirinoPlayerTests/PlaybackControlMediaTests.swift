@@ -33,7 +33,8 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
     var observed = 0
     var selectedID: PlaybackTrackID? = nil
     worker.start(
-      source: try PreparedSource(.file(url)), purpose: .prepare, serviceID: nil, generation: 1
+      source: try PreparedSource(PlaybackSourceContext(.file(url))), purpose: .prepare,
+      service: .automatic, generation: 1
     )
     let receipt = NativeAudioAcknowledgement()
     let selectionDrain = worker.events.consumeSelectionResults { receipt.record($0) }
@@ -162,8 +163,9 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
     var image: CaptionImage?
     var events = 0
     worker.start(
-      source: try PreparedSource(.file(try fixture("broadcast_surround"))), purpose: .prepare,
-      serviceID: nil, generation: 1)
+      source: try PreparedSource(PlaybackSourceContext(.file(try fixture("broadcast_surround")))),
+      purpose: .prepare,
+      service: .automatic, generation: 1)
     let selectionDrain = worker.events.consumeSelectionResults()
     defer { selectionDrain.cancel() }
     for await event in worker.events {

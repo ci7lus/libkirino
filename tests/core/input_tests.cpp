@@ -283,11 +283,11 @@ void tlv_without_mmt_has_no_backend() {
   CHECK_EQ(kirino_demux_input_support(&info), KIRINO_DEMUX_INNER_UNSUPPORTED);
   memory.position = 0;
   KirinoDemux *raw = nullptr;
-  KirinoInputInfo failed{};
-  CHECK_EQ(kirino_demux_open_with_input_info(&source, nullptr, &raw, &failed), KIRINO_UNSUPPORTED);
+  KirinoDemuxOpenInfo failed{};
+  CHECK_EQ(kirino_demux_open_with_info(&source, nullptr, &raw, &failed), KIRINO_UNSUPPORTED);
   CHECK(!raw);
-  CHECK_EQ(failed.outer, KIRINO_OUTER_TLV);
-  CHECK_EQ(failed.state, KIRINO_INPUT_IDENTIFIED);
+  CHECK_EQ(failed.input.outer, KIRINO_OUTER_TLV);
+  CHECK_EQ(failed.input.state, KIRINO_INPUT_IDENTIFIED);
 }
 
 void live_reads_continue_after_si_budget() {

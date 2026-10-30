@@ -40,7 +40,8 @@ final class PublicPresentationConsumerTests: XCTestCase, @unchecked Sendable {
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
       let session = await PlaybackSession()
       _ = try await session.prepare(
-        .file(root.appendingPathComponent(".local/fixtures/group3-images.ts")))
+        PlaybackSourceContext(
+          .file(root.appendingPathComponent(".local/fixtures/group3-images.ts"))))
       let window = NSWindow(
         contentRect: CGRect(x: 0, y: 0, width: 320, height: 240),
         styleMask: [.titled], backing: .buffered, defer: false)

@@ -18,5 +18,6 @@ public:
   void suspend_deadline(bool);
   std::unique_ptr<KirinoCatalog> catalog() const;
   bool catalog_changed(const KirinoCatalog &) const noexcept;
+  KirinoServiceSelectionInfo selection_info() const;
 };
 } // namespace kirino::demux

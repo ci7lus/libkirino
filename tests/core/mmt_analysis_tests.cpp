@@ -636,6 +636,283 @@ void runner_classifies_mmt_and_replays_prefix_without_extra_physical_reads() {
   kirino_analysis_result_release(result);
 }
 
+void runner_reuses_the_owned_source_without_pinning_prior_observers() {
+  KirinoSourceIdentity *created_identity = nullptr;
+  CHECK_EQ(kirino_source_identity_create(&created_identity), KIRINO_OK);
+  std::unique_ptr<KirinoSourceIdentity, decltype(&kirino_source_identity_release)> identity(
+      created_identity, kirino_source_identity_release);
+  const auto expected_source = kirino_source_identity_id(identity.get());
+  using Result = std::unique_ptr<KirinoAnalysisResult, decltype(&kirino_analysis_result_release)>;
+  std::vector<Result> retained;
+  uint64_t selected = 0;
+  for (size_t observation = 0; observation < 20; ++observation) {
+    input_test::Source source(classified_recording());
+    auto callbacks = source.callbacks();
+    KirinoAnalysisRequest request{};
+    request.identity = identity.get();
+    request.information = KIRINO_INFO_INVENTORY | KIRINO_INFO_COMPONENTS;
+    KirinoAnalysisRun *created = nullptr;
+    CHECK_EQ(kirino_analysis_run_create(&callbacks, &request, &created), KIRINO_OK);
+    std::unique_ptr<KirinoAnalysisRun, decltype(&kirino_analysis_run_destroy)> run(
+        created, kirino_analysis_run_destroy);
+    KirinoAnalysisRunState state{};
+    for (size_t step = 0; step < 1024; ++step) {
+      CHECK_EQ(kirino_analysis_run_query(run.get(), &state), KIRINO_OK);
+      if (state.end != KIRINO_RUN_ACTIVE)
+        break;
+      CHECK_EQ(kirino_analysis_run_step(run.get()), KIRINO_OK);
+    }
+    CHECK_EQ(state.end, KIRINO_RUN_SATISFIED);
+    CHECK_EQ(state.format.source.value, expected_source.value);
+    CHECK(state.acquisition.observation.acquisition_epoch > observation);
+    CHECK(!state.media_backend_started);
+    KirinoAnalysisResult *result = nullptr;
+    CHECK_EQ(kirino_analysis_run_result(run.get(), &result), KIRINO_OK);
+    retained.emplace_back(result, kirino_analysis_result_release);
+    run.reset();
+    CHECK_EQ(source.references.load(), 0u);
+    const auto &view = *kirino_si_snapshot_view(kirino_analysis_result_view(result)->si);
+    CHECK_EQ(view.service_count, 1u);
+    CHECK_EQ(view.services[0].id.source.value, expected_source.value);
+    CHECK(view.services[0].id.value > UINT32_MAX);
+    if (!selected)
+      selected = view.services[0].id.value;
+    CHECK_EQ(view.services[0].id.value, selected);
+  }
+  CHECK_EQ(kirino_si_snapshot_view(kirino_analysis_result_view(retained.front().get())->si)
+               ->services[0]
+               .id.value,
+           selected);
+}
+
+void invalid_tagged_selection_is_rejected_before_acquisition() {
+  const KirinoServiceSelector invalid[] = {{KIRINO_SERVICE_TS, {.ts_service_id = 0}},
+                                           {KIRINO_SERVICE_CANONICAL, {.canonical = {{0}, 1}}},
+                                           {KIRINO_SERVICE_CANONICAL, {.canonical = {{1}, 0}}},
+                                           {99, {}}};
+  for (const auto selection : invalid) {
+    KirinoAnalysisConfig config{};
+    config.transport = KIRINO_TRANSPORT_MMT;
+    config.selection = selection;
+    KirinoAnalysis *raw = nullptr;
+    const auto status = kirino_analysis_create(&config, &raw);
+    Analysis cleanup(raw, kirino_analysis_destroy);
+    CHECK_EQ(status, KIRINO_INVALID_DATA);
+    CHECK(!raw);
+    input_test::Source source(classified_recording());
+    auto callbacks = source.callbacks();
+    KirinoAnalysisRequest request{};
+    request.information = KIRINO_INFO_INPUT;
+    request.selection = selection;
+    KirinoAnalysisRun *created = nullptr;
+    const auto runner_status = kirino_analysis_run_create(&callbacks, &request, &created);
+    std::unique_ptr<KirinoAnalysisRun, decltype(&kirino_analysis_run_destroy)> run(
+        created, kirino_analysis_run_destroy);
+    CHECK_EQ(runner_status, KIRINO_INVALID_DATA);
+    CHECK(!created);
+    CHECK_EQ(source.reads.load(), 0u);
+  }
+}
+
+void canonical_analysis_waits_for_its_own_mpt_and_projects_only_the_selected_service() {
+  RoutedInput producer;
+  producer.send(mmt_package_fixture::video_mpt(101), 0x8000);
+  producer.send(mmt_package_fixture::video_mpt(102, 0xf301), 0x8001);
+  auto historical = snapshot(producer.analysis.get());
+  const auto selected = kirino_si_snapshot_view(historical.get())->services[1].id;
+  auto *shared = kirino_analysis_identity(producer.analysis.get());
+  kirino_source_identity_retain(shared);
+  std::unique_ptr<KirinoSourceIdentity, decltype(&kirino_source_identity_release)> identity(
+      shared, kirino_source_identity_release);
+  producer.analysis.reset();
+  KirinoAnalysisConfig config{};
+  config.identity = identity.get();
+  config.selection = {KIRINO_SERVICE_CANONICAL, {.canonical = selected}};
+  KirinoAnalysis *created = nullptr;
+  CHECK_EQ(kirino_analysis_create(&config, &created), KIRINO_OK);
+  Analysis analysis(created, kirino_analysis_destroy);
+  auto first = mmt_package_fixture::wire(
+      1, mmt_package_fixture::package_list(1, {{101, 0x8000}, {102, 0x8001}, {103, 0x8002}}));
+  input_test::append(first,
+                     mmt_package_fixture::wire(2, mmt_package_fixture::video_mpt(101), 0x8000));
+  feed(analysis.get(), first);
+  auto pending = snapshot(analysis.get());
+  CHECK(kirino_si_snapshot_mmt_evidence(pending.get()));
+  KirinoAcquisitionSummary state{};
+  CHECK_EQ(kirino_analysis_query(analysis.get(), &state), KIRINO_OK);
+  CHECK_EQ(state.selection.acquisition.state, KIRINO_ACQUISITION_PARTIAL);
+  CHECK_EQ(state.selection.selected_service.value, 0u);
+  CHECK_EQ(kirino_si_snapshot_view(pending.get())->service_count, 0u);
+  const auto second =
+      mmt_package_fixture::wire(3, mmt_package_fixture::video_mpt(102, 0xf301), 0x8001);
+  feed(analysis.get(), second, first.size());
+  auto acquired = snapshot(analysis.get());
+  CHECK_EQ(kirino_analysis_query(analysis.get(), &state), KIRINO_OK);
+  CHECK_EQ(state.selection.acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(state.components.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(state.selection.selected_service.source.value, selected.source.value);
+  CHECK_EQ(state.selection.selected_service.value, selected.value);
+  CHECK_EQ(state.selection.observation.source.value, selected.source.value);
+  CHECK_EQ(state.selection.observation.acquisition_epoch, state.observation.acquisition_epoch);
+  const auto &view = *kirino_si_snapshot_view(acquired.get());
+  CHECK_EQ(view.service_count, 1u);
+  CHECK_EQ(view.services[0].component_count, 1u);
+  CHECK_EQ(view.services[0].id.value, selected.value);
+  CHECK_EQ(view.services[0].components[0].id.source.value, selected.source.value);
+  CHECK(view.services[0].components[0].id.value > UINT32_MAX);
+  CHECK_EQ(kirino_si_snapshot_view(historical.get())->service_count, 2u);
+}
+
+void input_only_requests_validate_selection_before_satisfaction() {
+  input_test::Source source(classified_recording());
+  auto callbacks = source.callbacks();
+  KirinoAnalysisRequest request{};
+  request.information = KIRINO_INFO_INPUT;
+  request.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 101}};
+  KirinoAnalysisRun *raw = nullptr;
+  CHECK_EQ(kirino_analysis_run_create(&callbacks, &request, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoAnalysisRun, decltype(&kirino_analysis_run_destroy)> run(
+      raw, kirino_analysis_run_destroy);
+  CHECK_EQ(kirino_analysis_run_step(raw), KIRINO_OK);
+  KirinoAnalysisRunState state{};
+  CHECK_EQ(kirino_analysis_run_query(raw, &state), KIRINO_OK);
+  CHECK_EQ(state.end, KIRINO_RUN_UNSUPPORTED);
+  CHECK_EQ(state.acquisition.selection.acquisition.state, KIRINO_ACQUISITION_UNSUPPORTED);
+  run.reset();
+  KirinoSourceIdentity *created = nullptr;
+  CHECK_EQ(kirino_source_identity_create(&created), KIRINO_OK);
+  std::unique_ptr<KirinoSourceIdentity, decltype(&kirino_source_identity_release)> identity(
+      created, kirino_source_identity_release);
+  request.identity = created;
+  request.selection = {KIRINO_SERVICE_CANONICAL,
+                       {.canonical = {kirino_source_identity_id(created), UINT64_C(1) << 40}}};
+  input_test::Source unknown(classified_recording());
+  callbacks = unknown.callbacks();
+  CHECK_EQ(kirino_analysis_run_create(&callbacks, &request, &raw), KIRINO_OK);
+  run.reset(raw);
+  CHECK_EQ(kirino_analysis_run_step(raw), KIRINO_OK);
+  CHECK_EQ(kirino_analysis_run_query(raw, &state), KIRINO_OK);
+  CHECK_EQ(state.end, KIRINO_RUN_STALE);
+  CHECK_EQ(state.acquisition.selection.acquisition.state, KIRINO_ACQUISITION_STALE);
+  run.reset();
+  raw = nullptr;
+  ++request.selection.value.canonical.source.value;
+  input_test::Source different(classified_recording());
+  callbacks = different.callbacks();
+  CHECK_EQ(kirino_analysis_run_create(&callbacks, &request, &raw), KIRINO_SOURCE_CHANGED);
+  CHECK(!raw);
+  CHECK_EQ(different.reads.load(), 0u);
+}
+
+void canonical_consumer_latches_an_omission_before_its_first_mpt() {
+  RoutedInput producer;
+  producer.send(mmt_package_fixture::package_list(1, {{101, 0x8000}, {102, 0x8001}}), 0);
+  producer.send(mmt_package_fixture::video_mpt(101), 0x8000);
+  producer.send(mmt_package_fixture::video_mpt(102, 0xf301), 0x8001);
+  auto historical = snapshot(producer.analysis.get());
+  const auto target = kirino_si_snapshot_view(historical.get())->services[1].id;
+  KirinoAnalysisConfig config{};
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  config.identity = kirino_analysis_identity(producer.analysis.get());
+  config.selection = {KIRINO_SERVICE_CANONICAL, {.canonical = target}};
+  RoutedInput consumer;
+  consumer.analysis = create(config);
+  consumer.send(mmt_package_fixture::package_list(2, {{101, 0x8000}}), 0);
+  KirinoAcquisitionSummary state{};
+  CHECK_EQ(kirino_analysis_query(consumer.analysis.get(), &state), KIRINO_OK);
+  CHECK_EQ(state.selection.acquisition.state, KIRINO_ACQUISITION_STALE);
+  consumer.send(mmt_package_fixture::package_list(3, {{101, 0x8000}, {102, 0x8001}}), 0);
+  consumer.send(mmt_package_fixture::video_mpt(102, 0xf301), 0x8001);
+  CHECK_EQ(kirino_analysis_query(consumer.analysis.get(), &state), KIRINO_OK);
+  CHECK_EQ(state.selection.acquisition.state, KIRINO_ACQUISITION_STALE);
+  CHECK_EQ(kirino_si_snapshot_view(snapshot(consumer.analysis.get()).get())->service_count, 0u);
+  CHECK_EQ(kirino_si_snapshot_view(snapshot(producer.analysis.get()).get())->services[1].id.value,
+           target.value);
+  CHECK_EQ(kirino_analysis_begin_epoch(consumer.analysis.get(), consumer.offset, nullptr),
+           KIRINO_OK);
+  consumer.send(mmt_package_fixture::video_mpt(102, 0xf301), 0x8001);
+  CHECK_EQ(kirino_analysis_query(consumer.analysis.get(), &state), KIRINO_OK);
+  CHECK_EQ(state.selection.acquisition.state, KIRINO_ACQUISITION_STALE);
+}
+
+void parser_pressure_does_not_become_a_stale_service_refusal() {
+  auto bytes = mmt_evidence_fixture::compressed(
+      1, 0x60, mmt_fixture::signalling_mmtp(1, 0, mmt_package_fixture::video_mpt(101), 0x8000), 1);
+  for (uint16_t i = 1; i < 65; ++i)
+    input_test::append(
+        bytes, mmt_evidence_fixture::compressed(
+                   1, 0x61,
+                   mmt_fixture::signalling_mmtp(
+                       i + 1, 0, mmt_package_fixture::video_mpt(101 + i, 0xf300 + i), 0x8000 + i)));
+  input_test::append(bytes, mmt_fixture::tlv(0xff, {0xff, 0xff}));
+  input_test::Source source(std::move(bytes));
+  auto callbacks = source.callbacks();
+  KirinoAnalysisRequest request{};
+  request.information = KIRINO_INFO_SERVICES;
+  KirinoAnalysisRun *raw = nullptr;
+  CHECK_EQ(kirino_analysis_run_create(&callbacks, &request, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoAnalysisRun, decltype(&kirino_analysis_run_destroy)> run(
+      raw, kirino_analysis_run_destroy);
+  KirinoAnalysisRunState state{};
+  do {
+    CHECK_EQ(kirino_analysis_run_step(raw), KIRINO_OK);
+    CHECK_EQ(kirino_analysis_run_query(raw, &state), KIRINO_OK);
+  } while (state.end == KIRINO_RUN_ACTIVE);
+  CHECK_EQ(state.end, KIRINO_RUN_RETAIN_LIMIT);
+  CHECK_EQ(state.status, KIRINO_LIMIT);
+  CHECK(state.acquisition.selection.acquisition.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
+}
+
+void canonical_information_does_not_satisfy_from_unrelated_si() {
+  RoutedInput producer;
+  producer.send(mmt_package_fixture::video_mpt(102, 0xf301), 0x8001);
+  auto historical = snapshot(producer.analysis.get());
+  const auto selected = kirino_si_snapshot_view(historical.get())->services[0].id;
+  KirinoAnalysisConfig config{};
+  config.identity = kirino_analysis_identity(producer.analysis.get());
+  config.selection = {KIRINO_SERVICE_CANONICAL, {.canonical = selected}};
+  RoutedInput consumer;
+  consumer.analysis = create(config);
+  consumer.send(mmt_package_fixture::package_list(1, {{101, 0x8000}, {102, 0x8001}}), 0);
+  consumer.send(mmt_package_fixture::video_mpt(101), 0x8000);
+  consumer.send(mmt_package_fixture::video_mpt(102, 0xf301), 0x8001);
+  consumer.programs();
+  consumer.send(mmt_fixture::mh_sdt_message(), 0xff02);
+  KirinoAcquisitionSummary state{};
+  CHECK_EQ(kirino_analysis_query(consumer.analysis.get(), &state), KIRINO_OK);
+  CHECK_EQ(state.selection.acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(state.services.state, KIRINO_ACQUISITION_UNOBSERVED);
+  CHECK_EQ(state.events.state, KIRINO_ACQUISITION_UNOBSERVED);
+  auto unrelated = snapshot(consumer.analysis.get());
+  const auto &before = *kirino_si_snapshot_view(unrelated.get());
+  CHECK_EQ(before.service_details_count, 0u);
+  CHECK_EQ(before.event_count, 0u);
+  CHECK_EQ(before.program_count, 0u);
+  for (bool following : {false, true}) {
+    auto message = mmt_fixture::mh_eit_message();
+    message[9] = 102;
+    message[12] = message[17] = 1;
+    if (following) {
+      message[11] = 1;
+      message.resize(5 + 14 + 4);
+    }
+    consumer.send(std::move(message), 0xff02);
+  }
+  auto service = mmt_fixture::mh_sdt_message();
+  service[17] = 102;
+  service[10] = 0xc9;
+  consumer.send(std::move(service), 0xff02);
+  CHECK_EQ(kirino_analysis_query(consumer.analysis.get(), &state), KIRINO_OK);
+  CHECK_EQ(state.services.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(state.events.state, KIRINO_ACQUISITION_AVAILABLE);
+  auto own = snapshot(consumer.analysis.get());
+  const auto &after = *kirino_si_snapshot_view(own.get());
+  CHECK_EQ(after.service_details_count, 1u);
+  CHECK_EQ(after.event_count, 1u);
+  CHECK_EQ(after.program_count, 2u);
+  CHECK_EQ(after.events[0].association.service.value, selected.value);
+}
+
 void runner_parent_admission_preserves_terminal_result_before_backend_creation() {
   input_test::Source source(classified_recording());
   auto callbacks = source.callbacks();
@@ -849,11 +1126,11 @@ void incompatible_requests_do_not_dereference_ts_state() {
   CHECK_EQ(kirino_analysis_begin_epoch(analysis.get(), 0, nullptr), KIRINO_UNSUPPORTED);
   KirinoAnalysisConfig c{};
   c.transport = KIRINO_TRANSPORT_MMT;
-  c.service_id = 101;
+  c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 101}};
   KirinoAnalysis *out = nullptr;
-  CHECK_EQ(kirino_analysis_create(&c, &out), KIRINO_INVALID_DATA);
+  CHECK_EQ(kirino_analysis_create(&c, &out), KIRINO_UNSUPPORTED);
   CHECK(!out);
-  c.service_id = 0;
+  c.selection = {};
   c.max_retained_bytes = 128;
   CHECK_EQ(kirino_analysis_create(&c, &out), KIRINO_LIMIT);
   CHECK(!out);
@@ -888,6 +1165,13 @@ int main(int argc, char **argv) {
   continuous_pressure_drops_input_and_reacquires_without_blocking_reads();
   eof_during_continuous_reacquisition_preserves_stale_publication();
   runner_classifies_mmt_and_replays_prefix_without_extra_physical_reads();
+  runner_reuses_the_owned_source_without_pinning_prior_observers();
+  invalid_tagged_selection_is_rejected_before_acquisition();
+  canonical_consumer_latches_an_omission_before_its_first_mpt();
+  parser_pressure_does_not_become_a_stale_service_refusal();
+  canonical_information_does_not_satisfy_from_unrelated_si();
+  canonical_analysis_waits_for_its_own_mpt_and_projects_only_the_selected_service();
+  input_only_requests_validate_selection_before_satisfaction();
   runner_parent_admission_preserves_terminal_result_before_backend_creation();
   unsupported_or_cancelled_data_requests_still_return_owned_result();
   runner_waits_for_late_context_within_the_same_physical_read_budget();

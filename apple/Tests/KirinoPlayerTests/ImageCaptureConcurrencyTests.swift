@@ -27,7 +27,8 @@ final class ImageCaptureConcurrencyTests: XCTestCase, @unchecked Sendable {
       output: AppleOutput(backend: backend),
       imageRenderer: { try gate.render($0, $1) },
       workerFactory: { FakeMediaWorker(sourceScopedIdentities: true) })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     let sample = try ImageSamples.video()
     _ = await session.receive(
@@ -122,7 +123,8 @@ final class ImageCaptureConcurrencyTests: XCTestCase, @unchecked Sendable {
     let (session, _, _) = try await setup(gate)
     let capture = Task { try await session.captureImage(.init(includeCaptions: false)) }
     await wait(gate)
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/replacement")))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/replacement"))))
     gate.release.signal()
     do {
       _ = try await capture.value

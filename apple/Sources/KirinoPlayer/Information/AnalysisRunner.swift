@@ -36,7 +36,7 @@ public struct BroadcastModuleSelector: Sendable, Hashable {
 }
 public struct AnalysisRequest: Sendable {
   public let information: AnalysisInformation
-  public let serviceID: UInt16?
+  public let service: PlaybackServiceSelector
   public let maxInputBytes, maxReads: UInt64
   public let maxRetainedBytes, maxSnapshots: Int
   public let rawPIDs: [UInt16]
@@ -44,7 +44,7 @@ public struct AnalysisRequest: Sendable {
   public let maxRawSections, maxRawBytes: Int
   public let deadline: Duration
   public init(
-    information: AnalysisInformation, serviceID: UInt16? = nil,
+    information: AnalysisInformation, service: PlaybackServiceSelector = .automatic,
     maxInputBytes: UInt64 = 64 * 1024 * 1024, maxReads: UInt64 = 65536,
     maxRetainedBytes: Int = 16 * 1024 * 1024, maxSnapshots: Int = 32,
     deadline: Duration = .seconds(5), rawPIDs: [UInt16] = [],
@@ -52,7 +52,7 @@ public struct AnalysisRequest: Sendable {
     modules: [BroadcastModuleSelector] = []
   ) {
     self.information = information
-    self.serviceID = serviceID
+    self.service = service
     self.maxInputBytes = maxInputBytes
     self.maxReads = maxReads
     self.maxRetainedBytes = maxRetainedBytes
@@ -66,7 +66,7 @@ public struct AnalysisRequest: Sendable {
   func native(milliseconds: UInt32) -> KirinoAnalysisRequest {
     var r = KirinoAnalysisRequest()
     r.information = information.rawValue
-    r.service_id = serviceID ?? 0
+    r.selection = service.native
     r.max_input_bytes = maxInputBytes
     r.max_reads = maxReads
     r.max_retained_bytes = maxRetainedBytes
@@ -141,6 +141,7 @@ public final class AnalysisResult: @unchecked Sendable {
   public let format: InputFormatInformation
   public let transportCapabilities: TransportCapabilitySnapshot
   public let observation: AcquisitionIdentity?
+  public let selection: ServiceSelectionInformation
   public let recordingTime: RecordingTimeInformation?
   public let inputBytes, readCount: UInt64
   public let retainedBytes: Int
@@ -164,6 +165,7 @@ public final class AnalysisResult: @unchecked Sendable {
     observation =
       state.acquisition.observation.acquisition_epoch == 0
       ? nil : AcquisitionIdentity(state.acquisition.observation)
+    selection = ServiceSelectionInformation(state.acquisition.selection)
     recordingTime =
       request.contains(.duration) && state.media_backend_started
       ? RecordingTimeInformation(state.recording_time) : nil
@@ -230,22 +232,27 @@ public final class AnalysisResult: @unchecked Sendable {
   deinit { if let handle { kirino_analysis_result_release(handle) } }
 }
 public enum AnalysisRunner {
-  public static func run(source: PlaybackSource, request: AnalysisRequest) async throws
+  public static func run(source: PlaybackSourceContext, request: AnalysisRequest) async throws
     -> AnalysisResult
   {
     let started = ContinuousClock.now
-    let driver: any InputDriver
-    switch source {
-    case .file(let url): driver = FileInput(url: url)
-    case .http(let r): driver = HTTPInput(request: r)
+    guard request.service.isValid else { throw AnalysisFailure.invalidRequest }
+    let identity = try source.makeIdentity()
+    if case .canonical(let selected) = request.service, selected.sourceID != identity.id {
+      return AnalysisResult(
+        adopting: nil, request: request.information,
+        termination: .sourceChanged, elapsed: started.duration(to: .now))
     }
-    return try await run(driver: driver, request: request, started: started)
+    return try await run(
+      driver: source.makeDriver(), request: request, started: started,
+      sourceContext: source, identity: identity)
   }
   static func run(
     driver: any InputDriver, request: AnalysisRequest,
-    started: ContinuousClock.Instant = .now
+    started: ContinuousClock.Instant = .now,
+    sourceContext: PlaybackSourceContext? = nil, identity: SourceIdentity? = nil
   ) async throws -> AnalysisResult {
-    guard !request.information.isEmpty,
+    guard request.service.isValid, !request.information.isEmpty,
       request.information.rawValue & ~UInt32(KIRINO_INFO_ALL) == 0,
       !request.information.contains(.resources)
         || (!request.modules.isEmpty && request.modules.count <= 256
@@ -257,7 +264,8 @@ public enum AnalysisRunner {
     else {
       throw AnalysisFailure.invalidRequest
     }
-    let operation = AnalysisOperation(driver: driver)
+    let operation = AnalysisOperation(
+      driver: driver, sourceContext: sourceContext, identity: identity)
     let deadline = started + request.deadline
     let timer = Task {
       do {
@@ -266,11 +274,19 @@ public enum AnalysisRunner {
       } catch {}
     }
     defer { timer.cancel() }
-    return try await withTaskCancellationHandler {
-      if Task.isCancelled { operation.cancel(.cancelled) }
-      return try await operation.run(request, started: started, deadline: deadline)
-    } onCancel: {
-      operation.cancel(.cancelled)
+    do {
+      let result = try await withTaskCancellationHandler {
+        if Task.isCancelled { operation.cancel(.cancelled) }
+        return try await operation.run(request, started: started, deadline: deadline)
+      } onCancel: {
+        operation.cancel(.cancelled)
+      }
+      await driver.join()
+      return result
+    } catch {
+      driver.cancel()
+      await driver.join()
+      throw error
     }
   }
 }
@@ -283,9 +299,15 @@ private final class AnalysisOperation: @unchecked Sendable {
   private let lock = NSLock()
   private let queue = DispatchQueue(label: "org.libkirino.analysis-runner")
   private let driver: any InputDriver
+  private let sourceContext: PlaybackSourceContext?
+  private let identity: SourceIdentity?
   private var stage = Stage.opening(nil)
   private var interrupted: AnalysisTermination?
-  init(driver: any InputDriver) { self.driver = driver }
+  init(driver: any InputDriver, sourceContext: PlaybackSourceContext?, identity: SourceIdentity?) {
+    self.driver = driver
+    self.sourceContext = sourceContext
+    self.identity = identity
+  }
   private var reason: AnalysisTermination? { lock.withLock { interrupted } }
   func cancel(_ reason: AnalysisTermination) {
     let active = lock.withLock { () -> Bool in
@@ -317,7 +339,11 @@ private final class AnalysisOperation: @unchecked Sendable {
       stage = .opening(opening)
       if interrupted != nil { opening.cancel() }
     }
-    do { _ = try await opening.value } catch {
+    do {
+      _ = try await opening.value
+      guard !Task.isCancelled else { throw InputFailure.cancelled }
+      if reason == nil { try sourceContext?.accept(driver.identityWitness) }
+    } catch {
       let cause =
         finish()
         ?? ((error as? InputFailure) == .sourceChanged
@@ -360,6 +386,7 @@ private final class AnalysisOperation: @unchecked Sendable {
           let native = try NativeInput(driver)
           var source = native.source
           var r = request.native(milliseconds: UInt32(milliseconds))
+          r.identity = identity?.handle
           var raw: OpaquePointer?
           let status = request.rawPIDs.withUnsafeBufferPointer { pids in
             r.broadcast.raw_pids = pids.baseAddress

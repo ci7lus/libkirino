@@ -78,7 +78,8 @@ public struct DVRResourceFailure: Sendable, Equatable {
   }
 }
 public enum DVRInputFailureReason: Sendable, Equatable {
-  case cancelled, ioError, unsupported, invalidRequest, notOpen, noMemory, sourceChanged
+  case cancelled, ioError, unsupported, invalidRequest, notOpen, noMemory, sourceChanged,
+    resourceLimit
   init(_ error: InputFailure) {
     switch error {
     case .cancelled: self = .cancelled
@@ -87,6 +88,7 @@ public enum DVRInputFailureReason: Sendable, Equatable {
     case .invalidRequest: self = .invalidRequest
     case .notOpen: self = .notOpen
     case .noMemory: self = .noMemory
+    case .resourceLimit: self = .resourceLimit
     case .sourceChanged: self = .sourceChanged
     }
   }

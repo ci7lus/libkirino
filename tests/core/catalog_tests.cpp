@@ -4,6 +4,7 @@
 #include "demux/demux_internal.hpp"
 #include "kirino/decode.h"
 #include "kirino/demux.h"
+#include "si/si_internal.hpp"
 #include "si_fixture.hpp"
 #include "ts_fixture.hpp"
 #include <iostream>
@@ -18,12 +19,101 @@ static Catalog catalog(KirinoDemux *demux) {
   return {out, kirino_media_catalog_release};
 }
 
+static void selected_ts_readiness_ignores_an_unrelated_partial_pmt() {
+  auto wire = fixture::multiplex(false);
+  auto partial = fixture::pmt(100, 0x100, 0x101, 0);
+  partial[7] = 1;
+  partial.resize(partial.size() - 4);
+  const auto crc = fixture::crc(partial);
+  for (int bit = 24; bit >= 0; bit -= 8)
+    partial.push_back(crc >> bit);
+  for (size_t offset = 0; offset + 188 <= wire.size(); offset += 188) {
+    const auto pid = ((wire[offset + 1] & 31) << 8) | wire[offset + 2];
+    if (pid == 0x1000)
+      std::copy(partial.begin(), partial.end(), wire.begin() + offset + 5);
+  }
+  for (bool automatic : {true, false}) {
+    fixture::MemorySource memory(wire);
+    auto source = memory.source();
+    KirinoDemuxConfig config{};
+    if (!automatic)
+      config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 200}};
+    KirinoDemux *raw = nullptr;
+    CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+    Demux demux(raw, kirino_demux_destroy);
+    const auto selected = catalog(raw);
+    const auto id = kirino_media_catalog_view(selected.get())->selected_service;
+    CHECK_GT(id.value, 0u);
+    CHECK_EQ(raw->io.programs()->summary.components.state, KIRINO_ACQUISITION_PARTIAL);
+    KirinoServiceSelectionInfo selection{};
+    CHECK_EQ(kirino_demux_selection_info(raw, &selection), KIRINO_OK);
+    CHECK_EQ(selection.acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
+    CHECK_EQ(selection.selected_service.value, id.value);
+    KirinoAcquisitionSummary summary{};
+    CHECK_EQ(kirino_demux_query_analysis(raw, &summary), KIRINO_OK);
+    CHECK_EQ(summary.selection.selected_service.value, id.value);
+    KirinoPacket *packet = nullptr;
+    CHECK_EQ(kirino_demux_next(raw, &packet), KIRINO_OK);
+    CHECK_EQ(kirino_packet_view(packet)->service.value, id.value);
+    kirino_packet_release(packet);
+  }
+}
+
+static void canonical_ts_selection_reacquires_its_own_program() {
+  KirinoSourceIdentity *created = nullptr;
+  CHECK_EQ(kirino_source_identity_create(&created), KIRINO_OK);
+  std::unique_ptr<KirinoSourceIdentity, decltype(&kirino_source_identity_release)> identity(
+      created, kirino_source_identity_release);
+  KirinoAnalysisConfig observed{};
+  observed.identity = created;
+  auto producer = si_test::analysis(&observed);
+  const auto wire = fixture::multiplex(false);
+  CHECK_EQ(kirino_analysis_feed(producer.get(), wire.data(), wire.size(), 0), KIRINO_OK);
+  auto historical = si_test::snapshot(producer.get());
+  KirinoServiceID selected{};
+  for (size_t i = 0; i < si_test::view(historical).service_count; ++i)
+    if (si_test::view(historical).services[i].transport.value.ts.service_id == 100)
+      selected = si_test::view(historical).services[i].id;
+  CHECK(selected.value > UINT32_MAX);
+  producer.reset();
+  for (bool headers : {false, true}) {
+    fixture::MemorySource memory(wire);
+    auto source = memory.source();
+    KirinoInputConfig probe{};
+    probe.identity = created;
+    KirinoInput *input = nullptr;
+    CHECK_EQ(kirino_input_create(&source, &probe, &input), KIRINO_OK);
+    std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input_owner(input,
+                                                                              kirino_input_release);
+    KirinoDemuxConfig config{};
+    config.input = input;
+    config.selection = {KIRINO_SERVICE_CANONICAL, {.canonical = selected}};
+    config.inspection = headers ? KIRINO_INSPECTION_HEADERS_ONLY : KIRINO_INSPECTION_PLAYBACK;
+    KirinoDemux *raw = nullptr;
+    CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+    Demux demux(raw, kirino_demux_destroy);
+    KirinoServiceSelectionInfo selection{};
+    CHECK_EQ(kirino_demux_selection_info(raw, &selection), KIRINO_OK);
+    CHECK_EQ(selection.acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
+    CHECK_EQ(selection.selected_service.value, selected.value);
+    auto current = catalog(raw);
+    CHECK_EQ(kirino_media_catalog_view(current.get())->selected_service.value, selected.value);
+    if (!headers)
+      for (size_t i = 0; i < 8; ++i) {
+        KirinoPacket *packet = nullptr;
+        CHECK_EQ(kirino_demux_next(raw, &packet), KIRINO_OK);
+        CHECK_EQ(kirino_packet_view(packet)->service.value, selected.value);
+        kirino_packet_release(packet);
+      }
+  }
+}
+
 static void dual_mono_pce_headers() {
   const auto before = kirino_test_decoder_entries();
   fixture::MemorySource memory(aac_fixture::transport({aac_fixture::pce()}));
   auto source = memory.source();
   KirinoDemuxConfig config{};
-  config.service_id = 100;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
   KirinoDemux *raw = nullptr;
   CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
@@ -108,7 +198,7 @@ static void audio_metadata_revisions_without_track_changes() {
       transport({adts({0xe0}), pce(), adts({0xe0}), adts({0xe0}, 2), adts({0xe0})}));
   auto source = memory.source();
   KirinoDemuxConfig config{};
-  config.service_id = 100;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
   Demux demux(new KirinoDemux(source, &config), kirino_demux_destroy);
   demux->header_initial_packets = 1;
@@ -165,7 +255,7 @@ static void audio_headers_do_not_follow_reused_pid() {
   fixture::MemorySource memory(transport({pce(), adts({0xe0}), adts({0xe0})}, true));
   auto source = memory.source();
   KirinoDemuxConfig config{};
-  config.service_id = 100;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
   Demux demux(new KirinoDemux(source, &config), kirino_demux_destroy);
   demux->header_initial_packets = 1;
@@ -188,7 +278,7 @@ static void audio_headers_reset_at_epoch_boundary() {
   fixture::MemorySource memory(transport({pce(), adts({0xe0})}));
   auto source = memory.source();
   KirinoDemuxConfig config{};
-  config.service_id = 100;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
   Demux demux(new KirinoDemux(source, &config), kirino_demux_destroy);
   demux->header_initial_packets = 1;
@@ -208,7 +298,7 @@ static void opaque_owned_catalog() {
   fixture::MemorySource memory(fixture::multiplex(false));
   auto source = memory.source();
   KirinoDemuxConfig config{};
-  config.service_id = 100;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   KirinoDemux *raw = nullptr;
   CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
   Demux demux(raw, kirino_demux_destroy);
@@ -242,7 +332,7 @@ static void accepted_roster_and_metadata() {
   ac.mode = KIRINO_ANALYSIS_CONTINUOUS;
   auto analysis = si_test::analysis(&ac);
   KirinoDemuxConfig dc{};
-  dc.service_id = 100;
+  dc.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   dc.observer = analysis.get();
   KirinoDemux *raw = nullptr;
   CHECK_EQ(kirino_demux_open(&source, &dc, &raw), KIRINO_OK);
@@ -354,7 +444,7 @@ static void caption_plane_declarations() {
   fixture::MemorySource memory(input.bytes);
   auto source = memory.source();
   KirinoDemuxConfig config{};
-  config.service_id = 100;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
   KirinoDemux *raw = nullptr;
   CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
@@ -387,7 +477,7 @@ static void declarations_and_unknown_headers() {
   fixture::MemorySource memory(input.bytes);
   auto source = memory.source();
   KirinoDemuxConfig config{};
-  config.service_id = 100;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
   KirinoDemux *raw = nullptr;
   CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
@@ -520,7 +610,7 @@ static void si_consumer_quotas_do_not_starve_playback_catalog() {
     fixture::MemorySource memory(fixture::multiplex(true));
     auto source = memory.source();
     KirinoDemuxConfig dc{};
-    dc.service_id = 100;
+    dc.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
     dc.observer = observer.get();
     KirinoDemux *raw = nullptr;
     CHECK_EQ(kirino_demux_open(&source, &dc, &raw), KIRINO_OK);
@@ -562,6 +652,8 @@ static void si_consumer_quotas_do_not_starve_playback_catalog() {
 int main() {
   try {
     dual_mono_pce_headers();
+    canonical_ts_selection_reacquires_its_own_program();
+    selected_ts_readiness_ignores_an_unrelated_partial_pmt();
     aac_header_evidence_boundaries();
     audio_metadata_revisions_without_track_changes();
     audio_headers_do_not_follow_reused_pid();

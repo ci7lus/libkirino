@@ -36,6 +36,7 @@ public struct InputInformationSnapshot: Sendable {
   public let capabilities: InputCapabilitySnapshot?
   public let recordingTime: RecordingTimeInformation?
   public let recordingStart: RecordingStartInformation
+  public let selection: ServiceSelectionInformation
 }
 public struct TrackInformationSnapshot: Sendable {
   public let state: InformationState

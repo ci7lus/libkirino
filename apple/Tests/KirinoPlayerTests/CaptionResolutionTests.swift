@@ -304,7 +304,7 @@ extension CaptionResolutionTests {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     _ = try await session.prepare(
-      .file(root.appendingPathComponent(".local/fixtures/p5-two-planes.ts")))
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/p5-two-planes.ts"))))
     try await session.play()
     let end = ContinuousClock.now + .seconds(3)
     while !worker.hasReachedEnd && ContinuousClock.now < end { await Task.yield() }
@@ -355,7 +355,7 @@ extension CaptionResolutionTests {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     _ = try await session.prepare(
-      .file(root.appendingPathComponent(".local/fixtures/p5-two-planes.ts")))
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/p5-two-planes.ts"))))
     try await session.play()
     let end = ContinuousClock.now + .seconds(3)
     while !worker.hasReachedEnd && ContinuousClock.now < end { await Task.yield() }
@@ -446,7 +446,7 @@ extension CaptionResolutionTests {
     let worker = FakeMediaWorker()
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let pip = await session.captionInformation(output: .pictureInPicture)
     try await session.setCaptionResolution(.fixed(.init(pixelWidth: 960, pixelHeight: 540)))
     var normal = await session.captionInformation()

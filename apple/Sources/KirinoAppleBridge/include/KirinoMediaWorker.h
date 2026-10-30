@@ -51,7 +51,7 @@ typedef struct {
   /* Optional independent validated reader, borrowed only during open. */
   const KirinoSource *time_probe_source;
   KirinoRecordingProbeConfig time_probe;
-  KirinoInputInfo *input_result; /* Borrowed output only during open, including failure. */
+  KirinoDemuxOpenInfo *open_result; /* Borrowed output only during open, including failure. */
   KirinoAppleFailureDetail *failure_result; /* Borrowed output during open. */
   uint64_t worker_generation;
   KirinoAppleStartMode start_mode;

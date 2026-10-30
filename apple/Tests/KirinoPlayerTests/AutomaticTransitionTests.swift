@@ -15,7 +15,8 @@ final class AutomaticTransitionTests: XCTestCase, @unchecked Sendable {
     worker.automaticallyAcknowledgeSelection = false
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     try await session.selectAudio(.automatic)
     try await session.selectVideo(.automatic)

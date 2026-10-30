@@ -21,7 +21,7 @@ import XCTest
     }
     configuredOutput = output
     let session = PlaybackSession(output: output, workerFactory: { FakeMediaWorker() })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture.ts")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture.ts"))))
     try await session.play()
     let audio = FakeAudioSession()
     let observer = AudioSessionObservation(
@@ -85,7 +85,8 @@ import XCTest
     audio.send(.began(wasSuspended: false))
     try await wait { await session.audioInterruptionState == .suspended }
     await session.stop()
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/replacement.ts")))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/replacement.ts"))))
     audio.send(.ended(shouldResume: true))
     try await wait { observer.latest?.state == .resumable }
     inputAssertEqual(await session.state, .ready)
@@ -156,7 +157,8 @@ extension AudioInterruptionTests {
     }
     let session = PlaybackSession(output: output, workerFactory: { workers.next() })
     _ = try await session.prepare(
-      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+      PlaybackSourceContext(
+        .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live))))
     try await session.play()
     let audio = FakeAudioSession()
     let observer = AudioSessionObservation(
@@ -284,10 +286,11 @@ extension AudioInterruptionTests {
     }
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
     let original = try await session.prepare(
-      .http(
-        HTTPRequest(
-          url: server.url, kind: .live,
-          headers: { ["X-Attempt": String(await headers.next())] })))
+      PlaybackSourceContext(
+        .http(
+          HTTPRequest(
+            url: server.url, kind: .live,
+            headers: { ["X-Attempt": String(await headers.next())] }))))
     try await session.play()
     let revision = await session.userOperationRevision
     let audio = FakeAudioSession()

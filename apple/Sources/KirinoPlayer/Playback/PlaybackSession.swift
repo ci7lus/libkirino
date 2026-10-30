@@ -442,7 +442,8 @@ public actor PlaybackSession {
       stamp: p?.stamp ?? InformationStamp(), state: p == nil ? .unobserved : .available,
       format: p?.format, capabilities: p?.capabilities ?? catalog?.capabilities,
       recordingTime: p?.capabilities?.recordingTime ?? p?.time,
-      recordingStart: p?.recordingStart ?? source?.recordingStart ?? .unobserved)
+      recordingStart: p?.recordingStart ?? source?.recordingStart ?? .unobserved,
+      selection: ServiceSelectionInformation(p?.summary.selection ?? .init()))
   }
   public func trackInformation() async -> TrackInformationSnapshot { currentTrackInformation() }
   private func currentTrackInformation() -> TrackInformationSnapshot {
@@ -1713,7 +1714,7 @@ public actor PlaybackSession {
   private var source: PreparedSource?
   private var dvrFirstPresented:
     (generation: UInt64, snapshot: PresentationSnapshot, proof: NativeClockProof)?
-  private var serviceID: UInt16?
+  private var service = PlaybackServiceSelector.automatic
   private var sourceEpochFloor: UInt64 = 0
   private var catalog: PlaybackCatalog? {
     didSet {
@@ -2316,24 +2317,25 @@ public actor PlaybackSession {
     temporaryAudioMissingEpisodes = 0
   }
 
-  public func prepare(_ source: PlaybackSource, service: PlaybackServiceSelector = .automatic)
+  public func prepare(
+    _ source: PlaybackSourceContext, service: PlaybackServiceSelector = .automatic
+  )
     async throws
     -> PlaybackCatalog
   {
     videoConfigurationOperations += 1
     defer { videoConfigurationOperations -= 1 }
     recordUserOperation()
-    let serviceID = service.tsServiceID
-    if serviceID == 0 { throw PlaybackFailure.invalidValue }
+    guard service.isValid else { throw PlaybackFailure.invalidValue }
     let prepared = try PreparedSource(
-      source, serviceID: serviceID, capacity: limits.inputBufferBytes,
+      source, service: service, capacity: limits.inputBufferBytes,
       connectionTimeout: Double(limits.maxPrepareMilliseconds) / 1000)
-    return try await prepare(prepared, serviceID: serviceID)
+    return try await prepare(prepared, service: service)
   }
 
   public private(set) var dvrSession: DVRSession?
   public func prepare(
-    _ source: PlaybackSource, buffering: PlaybackBufferConfiguration,
+    _ source: PlaybackSourceContext, buffering: PlaybackBufferConfiguration,
     resourceLimits: DVRResourceLimits = .init(), service: PlaybackServiceSelector = .automatic
   )
     async throws -> PlaybackCatalog
@@ -2341,10 +2343,11 @@ public actor PlaybackSession {
     videoConfigurationOperations += 1
     defer { videoConfigurationOperations -= 1 }
     recordUserOperation()
-    guard service.tsServiceID != 0 else { throw PlaybackFailure.invalidValue }
+    guard service.isValid else { throw PlaybackFailure.invalidValue }
     let configuration = DVRConfiguration(buffers: buffering, resourceLimits: resourceLimits)
     _ = try configuration.native
-    if case .http(let request) = source, request.kind == .live, buffering.pastBufferBytes > 0 {
+    if case .http(let request) = source.source, request.kind == .live, buffering.pastBufferBytes > 0
+    {
       let queueBytes = max(
         limits.inputBufferBytes, min(4 * 1024 * 1024, resourceLimits.maxTotalBytes / 16))
       let (parent, overflow) = resourceLimits.maxTotalBytes.addingReportingOverflow(
@@ -2361,10 +2364,10 @@ public actor PlaybackSession {
           dvrIngressBytes: queueBytes),
         connectionTimeout: Double(limits.maxPrepareMilliseconds) / 1000)
       let owner = try DVRSession(configuration: configuration)
-      let prepared = try PreparedSource(sharedLive: input, serviceID: service.tsServiceID)
+      let prepared = try PreparedSource(sharedLive: input, service: service)
       do {
         async let capture: Void = owner.start(input)
-        async let catalog = prepare(prepared, serviceID: service.tsServiceID, ownedDVR: owner)
+        async let catalog = prepare(prepared, service: service, ownedDVR: owner)
         let (_, result) = try await (capture, catalog)
         return result
       } catch {
@@ -2374,10 +2377,9 @@ public actor PlaybackSession {
     }
     return try await prepare(
       PreparedSource(
-        source, serviceID: service.tsServiceID,
+        source, service: service,
         capacity: limits.inputBufferBytes, buffering: configuration,
-        connectionTimeout: Double(limits.maxPrepareMilliseconds) / 1000),
-      serviceID: service.tsServiceID)
+        connectionTimeout: Double(limits.maxPrepareMilliseconds) / 1000), service: service)
   }
 
   public func prepare(_ input: LiveInputSession, service: PlaybackServiceSelector = .automatic)
@@ -2386,15 +2388,13 @@ public actor PlaybackSession {
     videoConfigurationOperations += 1
     defer { videoConfigurationOperations -= 1 }
     recordUserOperation()
-    let serviceID = service.tsServiceID
-    if serviceID == 0 { throw PlaybackFailure.invalidValue }
-    return try await prepare(
-      PreparedSource(sharedLive: input, serviceID: serviceID), serviceID: serviceID)
+    guard service.isValid else { throw PlaybackFailure.invalidValue }
+    return try await prepare(PreparedSource(sharedLive: input, service: service), service: service)
   }
 
-  private func prepare(_ prepared: PreparedSource, serviceID: UInt16?, ownedDVR: DVRSession? = nil)
-    async throws -> PlaybackCatalog
-  {
+  private func prepare(
+    _ prepared: PreparedSource, service: PlaybackServiceSelector, ownedDVR: DVRSession? = nil
+  ) async throws -> PlaybackCatalog {
     #if DEBUG
       finishVideoDiagnostics(.sourceReplaced)
     #endif
@@ -2411,7 +2411,7 @@ public actor PlaybackSession {
     self.source = prepared
     commandIntent = .paused
     livePhase = prepared.isLive ? .connected : nil
-    self.serviceID = serviceID
+    self.service = service
     sourceEpochFloor = epoch
     receivedInformation = nil
     frozenInformation = nil
@@ -2448,7 +2448,7 @@ public actor PlaybackSession {
         try await withCheckedThrowingContinuation { completion in
           preparing = completion
           launch(
-            source: prepared, purpose: .prepare, serviceID: serviceID,
+            source: prepared, purpose: .prepare, service: service,
             generation: token, seek: nil)
         }
       }, onCancel: { [weak self] in Task { await self?.cancelOperation(token) } })
@@ -2590,7 +2590,7 @@ public actor PlaybackSession {
       throw PlaybackFailure.cancelled
     }
     source = PreparedSource(dvr: payload)
-    serviceID = payload.clock.native.ts_service_id
+    service = .ts(serviceID: payload.clock.native.ts_service_id)
     commandIntent = .playing
     try await reconnectLive(purpose: .dvrPlayback)
     let token = generation
@@ -2931,10 +2931,10 @@ public actor PlaybackSession {
     let observation =
       info?.stamp.observation ?? recordingSeekRate?.scope.observation ?? catalog?.observation
     let scope: RecordingSeekScope? =
-      if let track, let observation {
+      if let track, let observation, let tsService = catalog?.tsServiceID, tsService != 0 {
         RecordingSeekScope(
           observation: observation, nativeEpoch: nativeEpoch ?? 0,
-          serviceID: serviceID ?? catalog?.tsServiceID ?? 0, track: track,
+          serviceID: tsService, track: track,
           mediaRevision: kind == .video ? videoRevision : audioRevision, generation: generation)
       } else { nil }
     let anchor: MediaSourceStamp?
@@ -3022,7 +3022,7 @@ public actor PlaybackSession {
     let resume = seeking?.resume ?? (state == .playing || state == .buffering)
     let range = seeking?.range ?? catalog.capabilities.knownTimeRange
     let hasVideo = seeking?.hasVideo ?? hasVideoOutput
-    let selected = serviceID
+    let selected = service
     let (token, joined) = try await beginPreservingPresentationOperation(
       .preparing,
       seek: Seeking(requested: requested, resume: resume, range: range, hasVideo: hasVideo))
@@ -3067,14 +3067,15 @@ public actor PlaybackSession {
         try await withCheckedThrowingContinuation { completion in
           seeking?.completion = completion
           launch(
-            source: source, purpose: .recordingSeek, serviceID: selected,
+            source: source, purpose: .recordingSeek, service: selected,
             generation: token, seek: target)
         }
       }, onCancel: { [weak self] in Task { await self?.cancelOperation(token) } })
   }
 
   private func launch(
-    source: PreparedSource, purpose: OpenPurpose, serviceID: UInt16?, generation: UInt64,
+    source: PreparedSource, purpose: OpenPurpose, service: PlaybackServiceSelector,
+    generation: UInt64,
     seek: RecordingSeekTarget?
   ) {
     let current = workerFactory()
@@ -3127,7 +3128,7 @@ public actor PlaybackSession {
       await self?.joined(generation)
     }
     current.start(
-      source: source, purpose: purpose, serviceID: serviceID, generation: generation,
+      source: source, purpose: purpose, service: service, generation: generation,
       seek: seek)
     let milliseconds: UInt32
     if seek == nil {
@@ -3388,7 +3389,7 @@ public actor PlaybackSession {
           (completion: CheckedContinuation<PlaybackCatalog, Error>) in
           preparing = completion
           launch(
-            source: source, purpose: purpose, serviceID: serviceID,
+            source: source, purpose: purpose, service: service,
             generation: token, seek: nil)
         }
       }, onCancel: { [weak self] in Task { await self?.cancelReconnect(token) } })

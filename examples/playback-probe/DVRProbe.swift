@@ -48,7 +48,7 @@ import KirinoPlayer
       pastBufferBytes: 64 * 1024 * 1024,
       futureBufferBytes: options.dvrScenario?.hasPrefix("sealed") == true ? 0 : 128 * 1024 * 1024)
     _ = try await session.prepare(
-      .http(HTTPRequest(url: url, kind: .live)), buffering: buffers,
+      PlaybackSourceContext(.http(HTTPRequest(url: url, kind: .live))), buffering: buffers,
       resourceLimits: .init(maxTotalBytes: 224 * 1024 * 1024))
     guard let owner = await session.dvrSession else { throw PlaybackFailure.invalidState }
     try await session.play()

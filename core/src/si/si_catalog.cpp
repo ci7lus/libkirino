@@ -102,8 +102,8 @@ void TSState::accept(const kirino::broadcast::TSSectionObservation &observed) {
   TableKey key{observed.pid, 0, 0, 0, id};
   if (!time) {
     key.extension = u16(input, 3);
-    if ((id == 2 || id == 0x4e || id == 0x4f) && config.service_id &&
-        key.extension != config.service_id)
+    if ((id == 2 || id == 0x4e || id == 0x4f) && collection_service() &&
+        key.extension != collection_service())
       return;
   }
   if ((id == 0x4e || id == 0x4f) && input.size() >= 14) {
@@ -367,7 +367,7 @@ void TSState::accept(const kirino::broadcast::TSSectionObservation &observed) {
     }
     std::set<uint16_t> selected;
     for (auto [sid, pid] : catalog.snapshot()->programs)
-      if (!config.service_id || config.service_id == sid)
+      if (!collection_service() || collection_service() == sid)
         selected.insert(pid);
     if (selected.size() > 256)
       throw Limit{};

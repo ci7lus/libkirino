@@ -3,7 +3,9 @@
 #include "si_internal.hpp"
 
 namespace kirino {
-TSObserver::TSObserver(KirinoAnalysis *a, bool playback, bool shared_budget) : analysis(a) {
+TSObserver::TSObserver(KirinoAnalysis *a, bool playback, bool shared_budget,
+                       std::optional<KirinoServiceSelector> playback_selection)
+    : analysis(a) {
   if (!a || !a->ts() || a->ts()->config.mode != KIRINO_ANALYSIS_CONTINUOUS)
     throw kirino::api::Error{KIRINO_INVALID_DATA};
   if (playback && a->ts()->program_authority)
@@ -14,7 +16,10 @@ TSObserver::TSObserver(KirinoAnalysis *a, bool playback, bool shared_budget) : a
       KirinoAnalysisConfig config = shared_budget ? a->ts()->config : KirinoAnalysisConfig{};
       config.mode = KIRINO_ANALYSIS_CONTINUOUS;
       config.identity = a->ts()->identity;
-      config.service_id = a->ts()->config.service_id;
+      config.selection = a->ts()->config.selection;
+      if (playback_selection) {
+        config.selection = *playback_selection;
+      }
       critical = std::make_unique<analysis::TSState>(config, a->ts());
       if (shared_budget)
         critical->budget = a->ts()->budget;

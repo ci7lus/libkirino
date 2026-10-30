@@ -39,7 +39,7 @@
           return worker
         })
       await session.useManualVideoDiagnosticTicks()
-      _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+      _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
       let generation = await session.generation
       _ = await session.receive(
         .media(
@@ -127,7 +127,7 @@
       XCTAssertEqual(reports.last?.trigger, .stopped)
       XCTAssertGreaterThan(reports.last?.overwrittenReports ?? 0, 0)
       let previousScope = try XCTUnwrap(reports.last?.scope)
-      _ = try await session.prepare(.file(URL(fileURLWithPath: "/next")))
+      _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/next"))))
       await session.videoDiagnosticTick(at: base + 300_000_000_000)
       await session.stop()
       let next = await next(stream)
@@ -186,7 +186,7 @@
           uptime: base + UInt64(t) * 1_000_000_000)
       }
       let suspicion = await next(stream)
-      _ = try await session.prepare(.file(URL(fileURLWithPath: "/next")))
+      _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/next"))))
       let outgoing = await next(stream)
       XCTAssertEqual(outgoing?.trigger, .sourceReplaced)
       XCTAssertEqual(outgoing?.scope, suspicion?.scope)

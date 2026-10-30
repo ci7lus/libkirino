@@ -164,7 +164,7 @@ final class InformationReviewTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let worker = FakeMediaWorker(kinds: [.audio])
     let session = PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/unused.ts")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/unused.ts"))))
     let observation = try await session.observeInformation([.services])
     var iterator = observation.makeAsyncIterator()
     _ = try await iterator.next()
@@ -184,7 +184,7 @@ final class InformationReviewTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let worker = FakeMediaWorker(kinds: [.audio])
     let session = PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/unused.ts")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/unused.ts"))))
     let generation = await session.generation
     let sample = try SyntheticSamples.audio()
     _ = await session.receive(

@@ -30,13 +30,13 @@ extern "C" KirinoStatus kirino_demux_clock_publication(KirinoDemux *d,
 
 extern "C" KirinoStatus kirino_demux_open(const KirinoSource *source,
                                           const KirinoDemuxConfig *config, KirinoDemux **output) {
-  return kirino_demux_open_with_input_info(source, config, output, nullptr);
+  return kirino_demux_open_with_info(source, config, output, nullptr);
 }
 
-extern "C" KirinoStatus kirino_demux_open_with_input_info(const KirinoSource *source,
-                                                          const KirinoDemuxConfig *config,
-                                                          KirinoDemux **output,
-                                                          KirinoInputInfo *info) {
+extern "C" KirinoStatus kirino_demux_open_with_info(const KirinoSource *source,
+                                                    const KirinoDemuxConfig *config,
+                                                    KirinoDemux **output,
+                                                    KirinoDemuxOpenInfo *info) {
   if (info)
     *info = {};
   if (output)
@@ -47,8 +47,10 @@ extern "C" KirinoStatus kirino_demux_open_with_input_info(const KirinoSource *so
   return boundary([&] {
     auto demux = std::make_unique<KirinoDemux>(*source, config);
     auto status = demux->initialize();
-    if (info)
-      kirino_demux_input_info(demux.get(), info);
+    if (info) {
+      kirino_demux_input_info(demux.get(), &info->input);
+      info->selection = demux->selection_info();
+    }
     if (status == KIRINO_OK)
       *output = demux.release();
     return status;
@@ -61,6 +63,14 @@ extern "C" KirinoStatus kirino_demux_next(KirinoDemux *demux, KirinoPacket **out
   if (!demux || !output)
     return KIRINO_INVALID_DATA;
   return boundary([&] { return demux->next(output); });
+}
+
+extern "C" KirinoStatus kirino_demux_selection_info(const KirinoDemux *demux,
+                                                    KirinoServiceSelectionInfo *out) {
+  if (!demux || !out)
+    return KIRINO_INVALID_DATA;
+  *out = demux->selection_info();
+  return KIRINO_OK;
 }
 
 extern "C" KirinoStatus kirino_demux_seek(KirinoDemux *demux, KirinoTime requested,
@@ -149,12 +159,17 @@ extern "C" KirinoDemuxInputSupport kirino_demux_input_support(const KirinoInputI
 
 extern "C" KirinoStatus kirino_demux_query_analysis(const KirinoDemux *demux,
                                                     KirinoAcquisitionSummary *out) {
-  if (demux && demux->mmt) {
-    if (out)
-      *out = {};
-    return out ? KIRINO_UNSUPPORTED : KIRINO_INVALID_DATA;
+  if (!demux || !out)
+    return KIRINO_INVALID_DATA;
+  if (demux->mmt) {
+    *out = {};
+    out->selection = demux->selection_info();
+    return KIRINO_UNSUPPORTED;
   }
-  return kirino_analysis_query(demux ? demux->analysis.get() : nullptr, out);
+  const auto status = kirino_analysis_query(demux->analysis.get(), out);
+  if (status == KIRINO_OK)
+    out->selection = demux->selection_info();
+  return status;
 }
 
 extern "C" KirinoStatus kirino_demux_analysis_snapshot(KirinoDemux *demux, uint32_t flags,

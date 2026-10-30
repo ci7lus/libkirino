@@ -6,6 +6,26 @@ import XCTest
 @testable import KirinoPlayer
 
 final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
+  func testCanonicalSelectorPreservesFullSourceAndServiceValues() {
+    let id = PlaybackServiceID(
+      sourceID: PlaybackSourceID(value: 0x1234_5678_0000_0001),
+      value: 0xabcd_ef01_0000_0002)
+    let selector = PlaybackServiceSelector.canonical(id).native
+    XCTAssertEqual(selector.kind, KIRINO_SERVICE_CANONICAL.rawValue)
+    XCTAssertEqual(selector.value.canonical.source.value, id.sourceID.value)
+    XCTAssertEqual(selector.value.canonical.value, id.value)
+  }
+  func testNativeSelectionPreservesWrongSourceAndInvalidInputCauses() throws {
+    let owner = try SourceIdentity()
+    let other = try SourceIdentity()
+    let id = PlaybackServiceID(sourceID: other.id, value: 1 << 40)
+    XCTAssertThrowsError(try NativeAnalysis(identity: owner, service: .canonical(id))) {
+      XCTAssertEqual($0 as? InputFailure, .sourceChanged)
+    }
+    XCTAssertThrowsError(try NativeAnalysis(identity: owner, service: .ts(serviceID: 0))) {
+      XCTAssertEqual($0 as? InputFailure, .invalidRequest)
+    }
+  }
   private func catalog(
     source: UInt64, tags: [UInt16?], pids: [UInt16]? = nil,
     service: UInt16 = 1
@@ -82,7 +102,8 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    let prepared = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let prepared = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     try await session.selectAudio(.specified(.fixture(101)), dualMono: .main)
     let pending = await session.audioSelectionSnapshot
@@ -128,7 +149,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     let pts = CMTime(value: 10, timescale: 1)
     _ = await session.receive(
@@ -328,7 +349,8 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(2)
     while worker.waitingReaders == 0 && ContinuousClock.now < deadline { await Task.yield() }
@@ -386,8 +408,9 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
       worker.cancel()
     }
     worker.start(
-      source: try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording))),
-      purpose: .prepare, serviceID: nil, generation: 1)
+      source: try PreparedSource(
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording)))),
+      purpose: .prepare, service: .automatic, generation: 1)
     let change = Task {
       let deadline = ContinuousClock.now + .seconds(10)
       while ContinuousClock.now < deadline {
@@ -458,8 +481,8 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
     }
     worker.start(
       source: try PreparedSource(
-        .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))),
-      purpose: .prepare, serviceID: nil, generation: 1)
+        PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")))),
+      purpose: .prepare, service: .automatic, generation: 1)
     var iterator = worker.events.makeAsyncIterator()
     var source: PlaybackSourceID?
     var heldVideo: OwnedMedia?

@@ -6,11 +6,53 @@ import XCTest
 @testable import KirinoPlayer
 
 final class InputTests: XCTestCase, @unchecked Sendable {
+  func testFiniteContextKeepsIndependentReaderCursorsAndCancellation() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data([1, 2, 3]).write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let context = try PlaybackSourceContext(.file(url))
+    let a = try PreparedSource(context)
+    let b = try PreparedSource(context)
+    let first = try await a.open(purpose: .prepare)
+    let second = try await b.open(purpose: .prepare)
+    defer {
+      first.driver.cancel()
+      second.driver.cancel()
+    }
+    XCTAssertEqual(first.sourceID, second.sourceID)
+    XCTAssertNotEqual(first.observation, second.observation)
+    XCTAssertEqual(first.connection, 1)
+    XCTAssertEqual(second.connection, 1)
+    XCTAssertEqual(first.driver.read(1), .bytes(Data([1]), offset: 0))
+    XCTAssertEqual(second.driver.read(2), .bytes(Data([1, 2]), offset: 0))
+    first.driver.cancel()
+    XCTAssertEqual(second.driver.read(1), .bytes(Data([3]), offset: 2))
+  }
+  func testContextKeepsTheFirstFileWitnessAcrossAnalysisAndPreparation() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data([1, 2, 3]).write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let source = try PlaybackSourceContext(.file(url))
+    let first = try await AnalysisRunner.run(source: source, request: .init(information: .input))
+    try Data([4, 5, 6]).write(to: url)
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date(timeIntervalSinceNow: 2)], ofItemAtPath: url.path)
+    do {
+      let opened = try await PreparedSource(source).open(purpose: .prepare)
+      opened.driver.cancel()
+      XCTFail("Changed file reused the analyzed source")
+    } catch { XCTAssertEqual(error as? InputFailure, .sourceChanged) }
+    let another = try PlaybackSourceContext(.file(url))
+    let prepared = try PreparedSource(another)
+    let opened = try await prepared.open(purpose: .prepare)
+    opened.driver.cancel()
+    XCTAssertNotEqual(opened.sourceID, first.format.sourceID)
+  }
   func testDurationReaderPreservesPrimaryCapabilities() async throws {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try Data([1, 2, 3]).write(to: url)
     defer { try? FileManager.default.removeItem(at: url) }
-    let prepared = try PreparedSource(.file(url))
+    let prepared = try PreparedSource(PlaybackSourceContext(.file(url)))
     let primary = try await prepared.open(purpose: .prepare)
     defer { primary.driver.cancel() }
     var format = KirinoInputInfo()
@@ -30,7 +72,7 @@ final class InputTests: XCTestCase, @unchecked Sendable {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try Data([1, 2, 3]).write(to: url)
     defer { try? FileManager.default.removeItem(at: url) }
-    let prepared = try PreparedSource(.file(url))
+    let prepared = try PreparedSource(PlaybackSourceContext(.file(url)))
     let initial = try await prepared.open(purpose: .prepare)
     initial.driver.cancel()
     try Data([4, 5, 6]).write(to: url)
@@ -46,7 +88,7 @@ final class InputTests: XCTestCase, @unchecked Sendable {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try Data([1, 2, 3]).write(to: url)
     defer { try? FileManager.default.removeItem(at: url) }
-    let prepared = try PreparedSource(.file(url))
+    let prepared = try PreparedSource(PlaybackSourceContext(.file(url)))
     let initial = try await prepared.open(purpose: .prepare)
     let before = prepared.capabilities(for: initial)
     inputAssertEqual(before.byteLength, 3)

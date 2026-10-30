@@ -20,7 +20,7 @@ final class InformationObservationSessionTests: XCTestCase, @unchecked Sendable 
     var iterator = observation.makeAsyncIterator()
     let initial = try await iterator.next()
     XCTAssertEqual(initial?.values.map(\.interest), [.progress])
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/unused.ts")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/unused.ts"))))
     let prepared = try await iterator.next()
     XCTAssertNotEqual(initial?.scope, prepared?.scope)
     let stats = await session.informationWorkStatistics
@@ -32,7 +32,8 @@ final class InformationObservationSessionTests: XCTestCase, @unchecked Sendable 
   @OutputActor func testAcquisitionOnlyUsesSummary() async throws {
     let worker = FakeMediaWorker(kinds: [.audio])
     let session = PlaybackSession(output: Self.output(), workerFactory: { worker })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/unused.ts")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/unused.ts"))))
     let observation = try await session.observeInformation([.acquisitionDetails])
     var iterator = observation.makeAsyncIterator()
     _ = try await iterator.next()
@@ -66,7 +67,9 @@ final class InformationObservationSessionTests: XCTestCase, @unchecked Sendable 
     let observation = try await session.observeInformation([.input, .services, .presentedProgram])
     var iterator = observation.makeAsyncIterator()
     _ = try await iterator.next()
-    let preparing = Task { try? await session.prepare(.file(URL(fileURLWithPath: "/unused.ts"))) }
+    let preparing = Task {
+      try? await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/unused.ts"))))
+    }
     let deadline = ContinuousClock.now + .seconds(3)
     while await session.state != .preparing, ContinuousClock.now < deadline { await Task.yield() }
     let preparingState = await session.state
@@ -84,7 +87,8 @@ final class InformationObservationSessionTests: XCTestCase, @unchecked Sendable 
       output: output,
       workerFactory: { FakeMediaWorker(kinds: [.video], finite: false, seekable: false) })
     _ = try await session.prepare(
-      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+      PlaybackSourceContext(
+        .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live))))
     let generation = await session.generation
     let frame = try FrozenPresentationTests.frame(value: 40, pts: 1)
     CVBufferSetAttachment(

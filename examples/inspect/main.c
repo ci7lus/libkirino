@@ -270,7 +270,10 @@ int main(int argc, char **argv) {
   request.information = KIRINO_INFO_INVENTORY | KIRINO_INFO_COMPONENTS | KIRINO_INFO_SERVICES |
                         KIRINO_INFO_EVENTS | KIRINO_INFO_BROADCAST_TIME;
   request.max_input_bytes = cap;
-  request.service_id = (uint16_t)selected;
+  if (selected) {
+    request.selection.kind = KIRINO_SERVICE_TS;
+    request.selection.value.ts_service_id = (uint16_t)selected;
+  }
   KirinoAnalysisRun *run = NULL;
   KirinoAnalysisResult *snapshot = NULL;
   KirinoStatus status = kirino_analysis_run_create(&source, &request, &run);

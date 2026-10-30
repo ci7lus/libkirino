@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <vector>
@@ -88,6 +89,9 @@ public:
   void pmt(uint64_t, uint16_t, uint16_t, std::span<const broadcast::ProgramMapComponent>,
            uint64_t offset);
   KirinoServiceID service(uint64_t, ServiceKey) const;
+  KirinoTransport service_transport(KirinoServiceID) const;
+  std::optional<ServiceKey> ts_service_key(KirinoServiceID) const;
+  std::optional<MMTServiceKey> mmt_service_key(KirinoServiceID, size_t max_package_bytes) const;
 
   struct TrackProof {
     KirinoTrackID id;

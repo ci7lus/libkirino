@@ -7,6 +7,27 @@ import XCTest
 @testable import KirinoPlayer
 
 final class SemanticInformationTests: XCTestCase {
+  func testServiceSelectionChangesAreContentAndObservationChangesAreEvidence() {
+    func input(_ selection: KirinoServiceSelectionInfo) -> InputInformationSnapshot {
+      InputInformationSnapshot(
+        stamp: .init(), state: .available, format: nil,
+        capabilities: nil, recordingTime: nil, recordingStart: .unobserved,
+        selection: ServiceSelectionInformation(selection))
+    }
+    var selected = KirinoServiceSelectionInfo()
+    selected.acquisition.state = KIRINO_ACQUISITION_AVAILABLE
+    selected.selected_service = KirinoServiceID(source: KirinoSourceID(value: 1), value: 1 << 40)
+    selected.observation = KirinoObservationID(
+      source: KirinoSourceID(value: 1), acquisition_epoch: 1)
+    let first = SemanticInformation.input(input(selected))
+    selected.observation.acquisition_epoch = 2
+    XCTAssertEqual(first, SemanticInformation.input(input(selected)))
+    selected.selected_service.value += 1
+    XCTAssertNotEqual(first, SemanticInformation.input(input(selected)))
+    selected.selected_service = KirinoServiceID()
+    selected.acquisition.state = KIRINO_ACQUISITION_STALE
+    XCTAssertNotEqual(first, SemanticInformation.input(input(selected)))
+  }
   private func program(
     at pts: Int64, lower: Int64, upper: Int64,
     reason: ProgramProjectionReason = .none
@@ -26,13 +47,15 @@ final class SemanticInformationTests: XCTestCase {
     var q = KirinoAcquisitionSummary()
     let a = InputInformationSnapshot(
       stamp: .init(q), state: .unobserved,
-      format: nil, capabilities: nil, recordingTime: nil, recordingStart: .unobserved)
+      format: nil, capabilities: nil, recordingTime: nil, recordingStart: .unobserved,
+      selection: .init(q.selection))
     q.content_revision = 100
     q.state_revision = 101
     q.clock_mapping_revision = 102
     let b = InputInformationSnapshot(
       stamp: .init(q), state: .unobserved,
-      format: nil, capabilities: nil, recordingTime: nil, recordingStart: .unobserved)
+      format: nil, capabilities: nil, recordingTime: nil, recordingStart: .unobserved,
+      selection: .init(q.selection))
     XCTAssertEqual(SemanticInformation.input(a), SemanticInformation.input(b))
     let id = PlaybackTrackID(sourceID: PlaybackSourceID(value: 1), value: 2)
     let first = PlaybackTrack(id: id, kind: .video, codec: .mpeg2, observedOffset: 10)

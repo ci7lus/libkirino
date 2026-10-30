@@ -17,7 +17,7 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker(kinds: [.video])
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     let first = OwnedMedia(
       sample: try SyntheticSamples.video(at: CMTime(value: 10, timescale: 1)), kind: .video,
@@ -69,7 +69,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
       window.title = "libkirino HTTP recovery acceptance"
       window.level = .floating
       window.orderFrontRegardless()
-      _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+      _ = try await session.prepare(
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
       try await session.play()
       let starveDeadline = ContinuousClock.now + .seconds(6)
       while await session.state != .buffering && ContinuousClock.now < starveDeadline {
@@ -187,7 +188,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     let source: PlaybackSource =
       server.map { .http(HTTPRequest(url: $0.url, kind: .recording)) } ?? .file(file)
     worker.start(
-      source: try PreparedSource(source), purpose: .prepare, serviceID: nil, generation: 1)
+      source: try PreparedSource(PlaybackSourceContext(source)), purpose: .prepare,
+      service: .automatic, generation: 1)
     var trackPIDs: [PlaybackTrackID: Int32] = [:]
     let selectionDrain = worker.events.consumeSelectionResults()
     defer { selectionDrain.cancel() }
@@ -397,7 +399,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     let worker = MediaWorker()
     let session = PlaybackSession(output: output, workerFactory: { worker })
     _ = try await session.prepare(
-      .file(root.appendingPathComponent(".local/acceptance/pts_backward.ts")))
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/acceptance/pts_backward.ts")))
+    )
     let initialEpoch = await session.epoch
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(2)
@@ -436,7 +439,8 @@ final class PlaybackAcceptanceTests: XCTestCase, @unchecked Sendable {
     let worker = MediaWorker()
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     try await session.play()
     let waiting = ContinuousClock.now + .seconds(2)
     while worker.waitingReaders == 0 && ContinuousClock.now < waiting { await Task.yield() }

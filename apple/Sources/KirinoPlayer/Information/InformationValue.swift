@@ -103,6 +103,8 @@ public struct InputInformationValue: Sendable, Equatable {
   public let identityEvidence: InputIdentityEvidence?
   public let recordingTime: RecordingTimeValue?
   public let recordingStart: RecordingStartValue
+  public let serviceSelection: AcquisitionValue
+  public let selectedService: PlaybackServiceID?
 }
 public struct TrackSelectionValue: Sendable, Equatable {
   public let requested: TrackSelection

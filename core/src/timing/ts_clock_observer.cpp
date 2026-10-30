@@ -57,7 +57,7 @@ void ClockJournal::configure() {
     retire();
     return;
   }
-  uint16_t wanted = selected_sid.value_or(analysis.config.service_id);
+  uint16_t wanted = selected_sid.value_or(analysis.selected_sid);
   std::optional<uint16_t> pmt_pid;
   for (const auto &[number, section] : pat->second.published) {
     (void)number;

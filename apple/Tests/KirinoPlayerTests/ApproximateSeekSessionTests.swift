@@ -29,7 +29,7 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     let first = FakeMediaWorker(kinds: [.video])
     let (output, backend) = await output()
     let session = PlaybackSession(output: output, workerFactory: { first })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     let flushes = await backend.physicalFlushCount
     let before = await session.position()
@@ -47,7 +47,9 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     worker.automaticallyAcknowledgeInitialSelection = false
     let (output, backend) = await output()
     let session = PlaybackSession(output: output, workerFactory: { worker })
-    let prepare = Task { try await session.prepare(.file(URL(fileURLWithPath: "/fixture"))) }
+    let prepare = Task {
+      try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
+    }
     await until { worker.latestVideoSelection != nil }
     try await Task.sleep(for: .milliseconds(20))
     inputAssertEqual(await session.state, .preparing)
@@ -72,7 +74,8 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     let workers = ApproximateWorkers([FakeMediaWorker(kinds: [.video]), next])
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { workers.next() })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     await duration(session, catalog: catalog)
     let capabilities = await session.position().seekCapabilities
     XCTAssertEqual(capabilities.approximateElapsed, .available)
@@ -88,7 +91,8 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     let workers = ApproximateWorkers((0..<3).map { _ in FakeMediaWorker(kinds: [.video]) })
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { workers.next() })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     await duration(session, catalog: catalog)
     let a = Task {
       try await session.seek(toElapsed: .init(value: 10, timescale: 1), mode: .approximate)
@@ -115,7 +119,8 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     ])
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { workers.next() })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     await duration(session, catalog: catalog)
     let seek = Task {
       try await session.seek(toElapsed: .init(value: 10, timescale: 1), mode: .approximate)
@@ -140,7 +145,8 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     defer { server.stop() }
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
-    let catalog = try await session.prepare(.http(.init(url: server.url, kind: .recording)))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
     let measured = try XCTUnwrap(catalog.capabilities.recordingTime?.duration)
     let before = server.requests.count
     let result = try await session.seek(
@@ -182,7 +188,8 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
       })
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { workers.next() })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     await duration(session, catalog: catalog)
     let seek = Task {
       try await session.seek(toElapsed: .init(value: 15, timescale: 1), mode: .approximate)
@@ -212,7 +219,8 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker(sourceScopedIdentities: true)
     let (output, backend) = await output()
     let session = PlaybackSession(output: output, workerFactory: { worker })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     let audio = try XCTUnwrap(catalog.tracks.first { $0.kind == .audio }).id
     let stamp = MediaSourceStamp(

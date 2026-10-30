@@ -55,11 +55,11 @@ final class DVRPrerollTests: XCTestCase, @unchecked Sendable {
           clock.target_pts90k -= 1 << 33
           let target = CMTime(value: clock.target_pts90k, timescale: 90000)
           let analysis = try NativeAnalysis(
-            identity: scope.identity, serviceID: clock.ts_service_id)
+            identity: scope.identity, service: .ts(serviceID: clock.ts_service_id))
           var config = KirinoAppleWorkerConfig()
           config.start_mode = KIRINO_APPLE_START_POSITIONED_DVR
           config.demux.observer = analysis.handle
-          config.demux.service_id = clock.ts_service_id
+          config.demux.selection = PlaybackServiceSelector.ts(serviceID: clock.ts_service_id).native
           config.decode.video_path = KIRINO_DECODE_SOFTWARE
           var worker: OpaquePointer?
           let status = withUnsafePointer(to: &clock) {

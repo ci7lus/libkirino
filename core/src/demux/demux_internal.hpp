@@ -88,6 +88,9 @@ struct KirinoCatalog {
 struct KirinoDemux {
   kirino::SourceIO io;
   KirinoDemuxConfig config;
+  kirino::selection::Intent selection;
+  uint16_t requested_sid = 0;
+  KirinoServiceSelectionInfo selection_info() const;
   bool byte_seek_preroll = false;
   KirinoStatus seek_byte(uint64_t, KirinoByteSeekResult *);
   void invalidate_seek();

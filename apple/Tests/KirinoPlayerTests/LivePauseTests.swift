@@ -12,7 +12,8 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     let output = Self.output()
     let session = PlaybackSession(output: output, workerFactory: { worker })
     _ = try await session.prepare(
-      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+      PlaybackSourceContext(
+        .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live))))
     let generation = await session.generation
     let media = try Self.frame(generation: generation, value: 40)
     _ = await session.receive(.media(media, generation: generation))
@@ -55,7 +56,8 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     let worker = MediaWorker()
     let output = await Self.output()
     let session = PlaybackSession(output: output, workerFactory: { worker })
-    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     try await session.play()
     await waitUntil { worker.waitingReaders > 0 }
     XCTAssertEqual(server.activeConnections, 1)
@@ -75,7 +77,8 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let session = PlaybackSession(output: AppleOutput(backend: backend), workerFactory: { worker })
     _ = try await session.prepare(
-      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+      PlaybackSourceContext(
+        .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live))))
     XCTAssertEqual(worker.latestAudioSelection?.position.valid, false)
     XCTAssertEqual(worker.latestVideoSelection?.position.valid, false)
     try await session.selectAudio(.automatic, dualMono: .main)
@@ -111,7 +114,8 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     let output = await Self.output()
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
     addTeardownBlock { await session.stop() }
-    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     try await session.selectAudio(.automatic, dualMono: selection)
     try await session.play()
     let ready = ContinuousClock.now + .seconds(3)
@@ -145,10 +149,11 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     let output = await Self.output()
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
     let original = try await session.prepare(
-      .http(
-        HTTPRequest(
-          url: server.url, kind: .live,
-          headers: { ["X-Attempt": String(await headers.next())] })))
+      PlaybackSourceContext(
+        .http(
+          HTTPRequest(
+            url: server.url, kind: .live,
+            headers: { ["X-Attempt": String(await headers.next())] }))))
     try await session.play()
     await session.pause()
     let oldEpoch = await session.epoch
@@ -178,7 +183,8 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     let output = await Self.output()
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
     addTeardownBlock { await session.stop() }
-    let original = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    let original = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     let audio = try XCTUnwrap(original.tracks.first { $0.kind == .audio })
     let video = try XCTUnwrap(original.tracks.first { $0.kind == .video })
     try await session.selectAudio(.specified(audio.id), dualMono: selection)
@@ -224,10 +230,11 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     let headers = HeaderGate()
     let session = PlaybackSession(output: await Self.output(), workerFactory: { MediaWorker() })
     _ = try await session.prepare(
-      .http(
-        HTTPRequest(
-          url: server.url, kind: .live,
-          headers: { try await headers.headers() })))
+      PlaybackSourceContext(
+        .http(
+          HTTPRequest(
+            url: server.url, kind: .live,
+            headers: { try await headers.headers() }))))
     try await session.play()
     await session.pause()
     let reconnect = Task { try await session.play() }
@@ -258,7 +265,8 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     let output = await Self.output()
     let session = PlaybackSession(output: output, workerFactory: { worker })
     _ = try await session.prepare(
-      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+      PlaybackSourceContext(
+        .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live))))
     try await session.play()
     await session.pause()
     inputAssertEqual(await session.activeWorkers, 0)
@@ -279,7 +287,8 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     let output = await Self.output()
     let session = PlaybackSession(output: output, workerFactory: { workers.next() })
     _ = try await session.prepare(
-      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+      PlaybackSourceContext(
+        .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live))))
     let originalGeneration = await session.generation
     let a = try Self.frame(generation: originalGeneration, value: 40)
     _ = await session.receive(.media(a, generation: originalGeneration))
@@ -353,8 +362,9 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     let headers = HeaderGate()
     let session = PlaybackSession(output: await Self.output(), workerFactory: { MediaWorker() })
     _ = try await session.prepare(
-      .http(
-        HTTPRequest(url: server.url, kind: .live, headers: { try await headers.headers() }))
+      PlaybackSourceContext(
+        .http(
+          HTTPRequest(url: server.url, kind: .live, headers: { try await headers.headers() })))
     )
     try await session.play()
     await session.pause()
@@ -377,8 +387,9 @@ final class LivePauseTests: XCTestCase, @unchecked Sendable {
     let headers = HeaderGate()
     let session = PlaybackSession(output: await Self.output(), workerFactory: { MediaWorker() })
     _ = try await session.prepare(
-      .http(
-        HTTPRequest(url: server.url, kind: .live, headers: { try await headers.headers() }))
+      PlaybackSourceContext(
+        .http(
+          HTTPRequest(url: server.url, kind: .live, headers: { try await headers.headers() })))
     )
     try await session.play()
     await session.pause()

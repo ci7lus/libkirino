@@ -99,7 +99,7 @@ static void duration_request_preserves_dual_mono_headers() {
     request.information = KIRINO_INFO_TRACKS | KIRINO_INFO_CODEC_HEADERS;
     if (duration)
       request.information |= KIRINO_INFO_DURATION;
-    request.service_id = 100;
+    request.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
     KirinoAnalysisRunState state{};
     auto result = run(source.source(), request, state);
     const auto *view = kirino_analysis_result_view(result.get());
@@ -120,7 +120,7 @@ static void sequential_duration_requires_packet_eof() {
   fixture::MemorySource s(load("steady", true));
   KirinoAnalysisRequest r{};
   r.information = KIRINO_INFO_DURATION | KIRINO_INFO_TRACKS;
-  r.service_id = 1;
+  r.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 1}};
   KirinoAnalysisRunState q{};
   auto result = run(s.source(), r, q);
   std::cout << "duration end=" << q.end << " confidence=" << q.recording_time.confidence

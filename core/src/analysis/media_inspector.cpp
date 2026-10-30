@@ -23,7 +23,7 @@ struct Inspector {
       KirinoDemuxConfig c{};
       c.input = input;
       c.observer = analysis;
-      c.service_id = request.service_id;
+      c.selection = request.selection;
       c.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
       c.max_prepare_bytes = std::max<uint64_t>(request.max_input_bytes, 32769);
       c.max_recovery_bytes = request.max_input_bytes;

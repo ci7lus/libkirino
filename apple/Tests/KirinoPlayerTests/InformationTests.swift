@@ -188,7 +188,8 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker()
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/unused.ts")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/unused.ts"))))
     var q = KirinoAcquisitionSummary()
     q.observation = KirinoObservationID(
       source: KirinoSourceID(value: catalog.sourceID.value),
@@ -218,10 +219,10 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let prepared = try PreparedSource(
-      .file(root.appendingPathComponent(".local/fixtures/p3-audio-only.ts")))
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/p3-audio-only.ts"))))
     let worker = MediaWorker()
     worker.start(
-      source: prepared, purpose: .prepare, serviceID: nil, generation: 17, seek: nil)
+      source: prepared, purpose: .prepare, service: .automatic, generation: 17, seek: nil)
     var events = worker.events.makeAsyncIterator()
     let event = await events.next()
     let information = worker.information?.latest()
@@ -432,7 +433,8 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(3)
     while worker.waitingReaders == 0 && ContinuousClock.now < deadline { await Task.yield() }
@@ -507,7 +509,8 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
       output: AppleOutput(backend: backend), workerFactory: { worker })
     var streams: [InformationObservation] = []
     for _ in 0..<8 { streams.append(try await session.observeInformation([.acquisitionDetails])) }
-    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(3)
     while worker.waitingReaders == 0 && ContinuousClock.now < deadline { await Task.yield() }
@@ -551,7 +554,7 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     try f.data.write(to: file)
     defer { try? FileManager.default.removeItem(at: file) }
     let result = try await AnalysisRunner.run(
-      source: .file(file), request: .init(information: [.services, .events]))
+      source: PlaybackSourceContext(.file(file)), request: .init(information: [.services, .events]))
     let value = await result.serviceInformation()
     let again = await result.serviceInformation()
     XCTAssertTrue(value === again)
@@ -569,7 +572,8 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     try f.data.write(to: file)
     defer { try? FileManager.default.removeItem(at: file) }
     let result = try await AnalysisRunner.run(
-      source: .file(file), request: .init(information: [.clockMapping, .broadcastTime]))
+      source: PlaybackSourceContext(.file(file)),
+      request: .init(information: [.clockMapping, .broadcastTime]))
     inputAssertEqual(result.termination, .satisfied)
     let clock = await result.clockInformation()
     let again = await result.clockInformation()
@@ -596,7 +600,7 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker(kinds: [.audio], firstMedia: media)
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/unused.ts")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/unused.ts"))))
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(2)
     while await session.deliveredAudioSamples == 0 && ContinuousClock.now < deadline {
@@ -618,7 +622,8 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker(kinds: [.audio])
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/unused.ts")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/unused.ts"))))
     let updates = try await session.observeInformation([.acquisitionDetails])
     let observed = Task {
       for try await u in updates {
@@ -655,7 +660,8 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker(kinds: [.audio])
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/unused.ts")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/unused.ts"))))
     let before = await session.trackInformation()
     let generation = await session.generation
     _ = await session.receive(
@@ -688,7 +694,8 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { workers.next() })
-    let firstCatalog = try await session.prepare(.file(URL(fileURLWithPath: "/unused-one.ts")))
+    let firstCatalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/unused-one.ts"))))
     let generation = await session.generation
     var q = original.summary
     q.observation = KirinoObservationID(
@@ -704,7 +711,8 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
       time: original.time, si: original.si, clock: nil)
     first.information?.publish(old)
     inputAssertEqual(await session.inputInformation().format?.outer, .ts188)
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/unused-two.ts")))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/unused-two.ts"))))
     second.information?.publish(old)
     let rejected = await session.inputInformation()
     XCTAssertNil(rejected.format)

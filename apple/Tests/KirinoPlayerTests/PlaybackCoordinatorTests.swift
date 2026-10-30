@@ -18,7 +18,8 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
       let worker = FakeMediaWorker(kinds: [kind])
       let output = await output()
       let session = PlaybackSession(output: output, workerFactory: { worker })
-      let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+      let catalog = try await session.prepare(
+        PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
       inputAssertEqual(catalog.tracks.map(\.kind), [kind])
       inputAssertEqual(await session.state, .ready)
       await session.stop()
@@ -31,7 +32,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(output: output, workerFactory: { worker })
     do {
       _ = try await session.prepare(
-        .file(URL(fileURLWithPath: "/fixture")), service: .ts(serviceID: 2))
+        PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))), service: .ts(serviceID: 2))
       XCTFail("unavailable service prepared")
     } catch { inputAssertEqual(error as? PlaybackFailure, .unavailableService) }
     inputAssertEqual(await session.state, .failed)
@@ -42,7 +43,8 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker()
     let output = await output()
     let session = PlaybackSession(output: output, workerFactory: { worker })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let oldGeneration = await session.generation
     let oldEpoch = await session.epoch
     await session.stop()
@@ -60,7 +62,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker()
     let output = await output()
     let session = PlaybackSession(output: output, workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     try await session.play()
     inputAssertEqual(await session.state, .playing)
     await session.pause()
@@ -75,7 +77,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     let output = AppleOutput(backend: backend)
     let worker = FakeMediaWorker(kinds: [.video])
     let session = PlaybackSession(output: output, workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     let sample = try SyntheticSamples.video(at: CMTime(value: 5, timescale: 1))
     _ = await session.receive(
@@ -103,7 +105,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker(kinds: [.video])
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     _ = await session.receive(
       .media(
@@ -139,8 +141,9 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
       let worker = MediaWorker()
       worker.start(
         source: try PreparedSource(
-          .file(root.appendingPathComponent(".local/fixtures/\(fixture).ts"))),
-        purpose: .prepare, serviceID: nil,
+          PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/\(fixture).ts")))
+        ),
+        purpose: .prepare, service: .automatic,
         generation: 41)
       var videos = 0
       var audioSamples = 0
@@ -217,7 +220,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
       }
     }
     _ = try await session.prepare(
-      .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")))
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))))
     try await session.play()
     await fulfillment(of: [advanced], timeout: 5)
     let videos = await session.deliveredVideoFrames
@@ -237,7 +240,7 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
     let limits = PlaybackLimits(maxMediaBytes: 16384, maxPendingBytes: 32768)
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), limits: limits, workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     func event(_ seconds: Int64) throws -> WorkerEvent {
       .media(
@@ -271,8 +274,8 @@ final class PlaybackCoordinatorTests: XCTestCase, @unchecked Sendable {
       .deletingLastPathComponent().deletingLastPathComponent()
     worker.start(
       source: try PreparedSource(
-        .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))),
-      purpose: .prepare, serviceID: nil,
+        PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")))),
+      purpose: .prepare, service: .automatic,
       generation: 9)
     var iterator = worker.events.makeAsyncIterator()
     guard case .catalog = await iterator.next() else {

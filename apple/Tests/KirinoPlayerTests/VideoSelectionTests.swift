@@ -44,7 +44,8 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(2)
     while worker.waitingReaders == 0 && ContinuousClock.now < deadline { await Task.yield() }
@@ -116,8 +117,8 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
     }
     worker.start(
       source: try PreparedSource(
-        .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))),
-      purpose: .prepare, serviceID: nil, generation: 1)
+        PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")))),
+      purpose: .prepare, service: .automatic, generation: 1)
     await fulfillment(of: [finished], timeout: 3)
     worker.cancel()
     consumer.cancel()
@@ -130,7 +131,8 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     worker.automaticallyAcknowledgeSelection = false
     let generation = await session.generation
     try await session.play()
@@ -184,7 +186,7 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
     backend.autoComplete = true
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     let pts = CMTime(value: 10, timescale: 1)
     let audio = OwnedMedia(

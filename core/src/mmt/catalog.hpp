@@ -175,5 +175,6 @@ public:
   InformationState state() const { return state_; }
 
   KirinoAcquisitionItem program_state(const ProgramSubject &) const;
+  KirinoAcquisitionItem service_state(const TableSource &) const;
 };
 } // namespace kirino::mmt

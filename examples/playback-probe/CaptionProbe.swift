@@ -92,7 +92,7 @@ private func captionProbeError(_ reason: String) -> NSError {
     let source: PlaybackSource =
       options.liveURL.map { .http(HTTPRequest(url: $0, kind: .live)) }
       ?? .file(options.fixture)
-    _ = try await session.prepare(source)
+    _ = try await session.prepare(PlaybackSourceContext(source))
     let window = show(session)
     if options.liveURL != nil {
       window.setFrameOrigin(CGPoint(x: 20, y: 60))
@@ -255,7 +255,7 @@ private func captionProbeError(_ reason: String) -> NSError {
       if observation.state == .ended {
         guard options.liveURL == nil else { throw captionProbeError("live input ended") }
         report.replays += 1
-        _ = try await session.prepare(source)
+        _ = try await session.prepare(PlaybackSourceContext(source))
         try await session.play()
         previousTime = .nan
         previousPoll = ProcessInfo.processInfo.systemUptime

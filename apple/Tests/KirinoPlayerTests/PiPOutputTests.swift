@@ -43,7 +43,7 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
     await session.setPictureInPictureEnabled(true)
-    _ = try await session.prepare(.file(fixture))
+    _ = try await session.prepare(PlaybackSourceContext(.file(fixture)))
     try await session.play()
     let clock = advancingClock(backend)
     defer { clock.cancel() }
@@ -87,7 +87,7 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       let session = PlaybackSession(
         output: AppleOutput(backend: backend), workerFactory: { worker })
       await session.setPictureInPictureEnabled(true)
-      _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+      _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
       if audioDisabled { try await session.selectAudio(.disabled) }
       let generation = await session.generation
       _ = await session.receive(
@@ -133,7 +133,7 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       let session = PlaybackSession(
         output: AppleOutput(backend: backend), workerFactory: { worker })
       await session.setPictureInPictureEnabled(true)
-      _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+      _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
       let generation = await session.generation
       func video(_ second: Int64, staging: MediaReservation? = nil) throws -> OwnedMedia {
         OwnedMedia(
@@ -217,9 +217,10 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
         output: AppleOutput(backend: backend), workerFactory: { worker })
       await session.setPictureInPictureEnabled(enabled)
       _ = try await session.prepare(
-        .file(
-          fixture.deletingLastPathComponent()
-            .appendingPathComponent("audio-delivery-interlaced.ts")))
+        PlaybackSourceContext(
+          .file(
+            fixture.deletingLastPathComponent()
+              .appendingPathComponent("audio-delivery-interlaced.ts"))))
       try await session.play()
       let clock = advancingClock(backend)
       defer { clock.cancel() }
@@ -253,7 +254,7 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       output: AppleOutput(backend: backend), workerFactory: { worker })
     await session.setMuted(true)
     await session.setPictureInPictureEnabled(true)
-    _ = try await session.prepare(.file(fixture))
+    _ = try await session.prepare(PlaybackSourceContext(.file(fixture)))
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(3)
     while backend.synchronizer.rate == 0 && ContinuousClock.now < deadline {
@@ -442,7 +443,7 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { worker })
     await session.setPictureInPictureEnabled(true)
-    _ = try await session.prepare(.file(fixture))
+    _ = try await session.prepare(PlaybackSourceContext(.file(fixture)))
     try await session.selectAudio(.disabled)
     try await session.play()
     try await wait { backend.rate == 1 }
@@ -912,7 +913,8 @@ extension PiPOutputTests {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend),
       workerFactory: { FakeMediaWorker(kinds: [.video], sourceScopedIdentities: true) })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     let track = try XCTUnwrap(catalog.tracks.first?.id)
     for frame in 0...30 {
@@ -980,7 +982,8 @@ extension PiPOutputTests {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend),
       workerFactory: { FakeMediaWorker(kinds: [.video], sourceScopedIdentities: true) })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     let sample = try ImageSamples.video()
     let media = OwnedMedia(
@@ -1079,7 +1082,8 @@ extension PiPOutputTests {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend),
       workerFactory: { FakeMediaWorker(sourceScopedIdentities: true) })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     try await session.play()
     let generation = await session.generation
     let videoTrack = try XCTUnwrap(catalog.tracks.first { $0.kind == .video }?.id)
@@ -1299,7 +1303,8 @@ extension PiPOutputTests {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend),
       workerFactory: { FakeMediaWorker(kinds: [.video], sourceScopedIdentities: true) })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let track = try XCTUnwrap(catalog.tracks.first?.id)
     let generation = await session.generation
     func frame(_ serial: UInt64, at time: Int64) throws -> OwnedMedia {
@@ -1357,7 +1362,8 @@ extension PiPOutputTests {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend),
       workerFactory: { FakeMediaWorker(kinds: [.video], sourceScopedIdentities: true) })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     let sample = try ImageSamples.video()
     let media = OwnedMedia(
@@ -1544,7 +1550,7 @@ extension PiPOutputTests {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend),
       workerFactory: { FakeMediaWorker(kinds: [.video], sourceScopedIdentities: true) })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let incarnation = await session.pictureInPicturePlaybackSnapshot().sourceIncarnation
     let binding = UUID()
     let renderer = await MainActor.run {

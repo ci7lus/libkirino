@@ -59,7 +59,8 @@ final class MonitorLifecycleTests: XCTestCase, @unchecked Sendable {
     await OutputActor.run { backend.autoComplete = true }
     let output = await AppleOutput(backend: backend)
     let session = PlaybackSession(output: output, workerFactory: { worker })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     _ = await session.receive(.media(try audio(10), generation: generation))
     try await session.play()
@@ -106,7 +107,7 @@ final class MonitorLifecycleTests: XCTestCase, @unchecked Sendable {
     await OutputActor.run { backend.autoComplete = true }
     let session = PlaybackSession(
       output: await AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     try await session.play()
 
     let gate = MonitorGate(expectation(description: "old monitor waits for output actor"))
@@ -169,7 +170,7 @@ final class MonitorLifecycleTests: XCTestCase, @unchecked Sendable {
     }
     let session = PlaybackSession(
       output: await AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     _ = await session.receive(.media(try audio(10), generation: generation))
     try await session.play()
@@ -199,7 +200,7 @@ final class MonitorLifecycleTests: XCTestCase, @unchecked Sendable {
     var session: PlaybackSession? = PlaybackSession(
       output: await AppleOutput(backend: backend), workerFactory: { worker })
     releasedSession = session
-    _ = try await session?.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session?.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     for _ in 0..<3 {
       try await session?.play()
       await session?.pause()
@@ -223,7 +224,7 @@ final class MonitorLifecycleTests: XCTestCase, @unchecked Sendable {
     await OutputActor.run { backend.autoComplete = true }
     let session = PlaybackSession(
       output: await AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     try await session.play()
     try await session.selectVideo(.disabled)

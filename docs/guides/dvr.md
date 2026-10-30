@@ -18,6 +18,7 @@ HTTP録画のキャッシュはライブの固定DVR窓ではありません。�
 
 ## 共有受信で再生する
 
+`PlaybackSession.prepare(_:buffering:resourceLimits:service:)`でライブの`PlaybackSourceContext`を準備すると、共有入力とDVRをまとめて作成できます。その場合の所有者は`playback.dvrSession`です。HTTP録画にも同じオーバーロードで過去キャッシュを指定できます。  
 P=0の`DVRSession.start(_:)`は履歴用のバックグラウンド受信を始めません。再生側や録画側の受信権とは独立しています。最後の受信権を解放すると受信を取り消し、終了を待ちます。
 
 ## 履歴へ移り、範囲を選ぶ

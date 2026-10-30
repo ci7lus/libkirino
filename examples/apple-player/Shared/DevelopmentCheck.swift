@@ -25,7 +25,7 @@ enum DevelopmentCheck {
         await session.setMuted(true)
         await session.setBroadcastRequest(
           .init(information: [.catalog, .resources, .events]))
-        let catalog = try await session.prepare(.file(fixture))
+        let catalog = try await session.prepare(PlaybackSourceContext(.file(fixture)))
         try await session.play()
         var resourceCount = 0
         var bodyByteCounts: [Int] = []

@@ -67,7 +67,8 @@ final class PiPHandoverTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend),
       workerFactory: { FakeMediaWorker(kinds: [.video], sourceScopedIdentities: true) })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     for frame in 0...30 {
       inputAssertTrue(
@@ -141,7 +142,8 @@ final class PiPHandoverTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend),
       workerFactory: { FakeMediaWorker(kinds: [.video, .audio], sourceScopedIdentities: true) })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     let audioTrack = try XCTUnwrap(catalog.tracks.first(where: { $0.kind == .audio })?.id)
     func audio(at frame: Int) throws -> OwnedMedia {

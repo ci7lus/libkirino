@@ -70,7 +70,7 @@ final class BroadcastIsolationTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
     await session.setBroadcastRequest(.init(information: [.catalog, .resources]))
-    _ = try await session.prepare(.file(url))
+    _ = try await session.prepare(PlaybackSourceContext(.file(url)))
     try await session.play()
     var snapshot: BroadcastSnapshot?
     let ready = ContinuousClock.now + .seconds(3)

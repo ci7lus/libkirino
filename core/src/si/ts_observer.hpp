@@ -14,7 +14,8 @@ struct TSState;
 // operation, define acquisition boundaries.
 class TSObserver {
 public:
-  explicit TSObserver(KirinoAnalysis *, bool playback = false, bool shared_budget = false);
+  explicit TSObserver(KirinoAnalysis *, bool playback = false, bool shared_budget = false,
+                      std::optional<KirinoServiceSelector> playback_selection = std::nullopt);
 
   analysis::TSState *programs() const noexcept { return critical.get(); }
 

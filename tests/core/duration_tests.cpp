@@ -33,7 +33,7 @@ static fixture::Bytes bytes(const char *name) {
 static Demux open(fixture::MemorySource &input) {
   auto source = input.source();
   KirinoDemuxConfig c{};
-  c.service_id = 1;
+  c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 1}};
   KirinoDemux *d = nullptr;
   CHECK_EQ(kirino_demux_open(&source, &c, &d), KIRINO_OK);
   return {d, kirino_demux_destroy};
@@ -510,7 +510,7 @@ static void partial_roster_evidence_is_local_to_attempt() {
   auto source = input.source();
   KirinoDemuxConfig config{};
   config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
-  config.service_id = 1;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 1}};
   const auto create = [&] {
     Demux demux(new KirinoDemux(source, &config), kirino_demux_destroy);
     demux->timing_inspection = true;
@@ -767,7 +767,7 @@ static void roster_change_preserves_head_and_requires_new_survivor_timestamp() {
   auto source = input.source();
   KirinoDemuxConfig config{};
   config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
-  config.service_id = 1;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 1}};
   Demux demux(new KirinoDemux(source, &config), kirino_demux_destroy);
   demux->timing_inspection = true;
   demux->catalog_inspection = false;

@@ -23,6 +23,9 @@ public struct PlaybackServiceID: Sendable, Hashable, Codable {
     self.sourceID = sourceID
     self.value = value
   }
+  var native: KirinoServiceID {
+    KirinoServiceID(source: KirinoSourceID(value: sourceID.value), value: value)
+  }
 }
 public struct PlaybackTrackID: Sendable, Hashable, Codable {
   public let sourceID: PlaybackSourceID
@@ -42,9 +45,39 @@ public struct PlaybackTrackID: Sendable, Hashable, Codable {
 public enum PlaybackServiceSelector: Sendable, Equatable {
   case automatic
   case ts(serviceID: UInt16)
-  var tsServiceID: UInt16? {
-    if case .ts(let value) = self { return value }
-    return nil
+  case canonical(PlaybackServiceID)
+  var native: KirinoServiceSelector {
+    var value = KirinoServiceSelector()
+    switch self {
+    case .automatic: value.kind = KIRINO_SERVICE_AUTOMATIC.rawValue
+    case .ts(let serviceID):
+      value.kind = KIRINO_SERVICE_TS.rawValue
+      value.value.ts_service_id = serviceID
+    case .canonical(let service):
+      value.kind = KIRINO_SERVICE_CANONICAL.rawValue
+      value.value.canonical = service.native
+    }
+    return value
+  }
+  var isValid: Bool {
+    switch self {
+    case .automatic: true
+    case .ts(let value): value != 0
+    case .canonical(let value): value.sourceID.value != 0 && value.value != 0
+    }
+  }
+}
+public struct ServiceSelectionInformation: Sendable, Equatable {
+  public let acquisition: AcquisitionValue
+  public let selectedService: PlaybackServiceID?
+  public let observation: AcquisitionIdentity?
+  init(_ value: KirinoServiceSelectionInfo = .init()) {
+    acquisition = AcquisitionValue(
+      state: InformationState(value.acquisition), reasons: value.acquisition.reasons)
+    selectedService =
+      value.selected_service.value == 0 ? nil : PlaybackServiceID(value.selected_service)
+    observation =
+      value.observation.acquisition_epoch == 0 ? nil : AcquisitionIdentity(value.observation)
   }
 }
 public enum MetadataEvidence: Sendable, Equatable {

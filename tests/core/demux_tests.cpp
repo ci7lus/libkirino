@@ -14,7 +14,8 @@ Demux open(fixture::MemorySource &memory, uint16_t service = 100) {
   auto source = memory.source();
   KirinoDemux *demux = nullptr;
   KirinoDemuxConfig config{};
-  config.service_id = service;
+  if (service)
+    config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = service}};
   auto status = kirino_demux_open(&source, &config, &demux);
   if (status != KIRINO_OK)
     throw std::runtime_error("demux open status " + std::to_string(status));
@@ -35,7 +36,7 @@ void compressed_storage_admission_covers_preparation_and_rejection() {
     Admission admission;
     admission.accept = accepted;
     KirinoDemuxConfig config{};
-    config.service_id = 100;
+    config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
     config.buffer_admission_context = &admission;
     config.buffer_admission = [](void *context, KirinoMediaKind kind, uint64_t projected) {
       auto &value = *static_cast<Admission *>(context);
@@ -311,7 +312,7 @@ void nonzero_physical_origin_preserves_catalog_and_packet_coordinates() {
   fixture::OffsetSource memory(fixture::multiplex(false), origin);
   auto source = memory.source();
   KirinoDemuxConfig config{};
-  config.service_id = 100;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   KirinoDemux *raw = nullptr;
   CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
   Demux demux(raw, kirino_demux_destroy);
@@ -647,7 +648,7 @@ void byte_seek_observes_underlying_failure() {
   };
   KirinoDemux *raw = nullptr;
   KirinoDemuxConfig c{};
-  c.service_id = 100;
+  c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   // Open through a working source, then reject actual movement.
   source.seek = original;
   CHECK_EQ(kirino_demux_open(&source, &c, &raw), KIRINO_OK);
@@ -669,7 +670,7 @@ void byte_seek_rejects_nonlinear_bootstrap() {
   auto source = offset.source();
   KirinoDemux *raw = nullptr;
   KirinoDemuxConfig c{};
-  c.service_id = 100;
+  c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   CHECK_EQ(kirino_demux_open(&source, &c, &raw), KIRINO_OK);
   Demux d(raw, kirino_demux_destroy);
   KirinoByteSeekResult result{};
@@ -683,7 +684,7 @@ void byte_seek_bounds_and_cancel() {
   fixture::MemorySource m({std::istreambuf_iterator<char>(f), {}});
   auto source = m.source();
   KirinoDemuxConfig c{};
-  c.service_id = 1;
+  c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 1}};
   c.max_recovery_bytes = 1;
   KirinoDemux *raw = nullptr;
   CHECK_EQ(kirino_demux_open(&source, &c, &raw), KIRINO_OK);
@@ -699,13 +700,13 @@ void wrapped_packets_and_seeks_share_source_origin() {
   CHECK(f.good());
   fixture::MemorySource memory({std::istreambuf_iterator<char>(f), {}});
   KirinoAnalysisConfig ac{};
-  ac.service_id = 1;
+  ac.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 1}};
   ac.observe_clock = true;
   ac.mode = KIRINO_ANALYSIS_CONTINUOUS;
   auto a = clock_test::analysis(&ac);
   auto source = memory.source();
   KirinoDemuxConfig config{};
-  config.service_id = 1;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 1}};
   config.observer = a.get();
   KirinoDemux *raw = nullptr;
   CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
@@ -740,12 +741,12 @@ void late_tot_survives_probe_rewind() {
   fixture::MemorySource memory(std::move(bytes));
   auto source = memory.source();
   KirinoAnalysisConfig ac{};
-  ac.service_id = 1;
+  ac.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 1}};
   ac.observe_clock = true;
   ac.mode = KIRINO_ANALYSIS_CONTINUOUS;
   auto a = clock_test::analysis(&ac);
   KirinoDemuxConfig c{};
-  c.service_id = 1;
+  c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 1}};
   c.observer = a.get();
   KirinoDemux *raw = nullptr;
   CHECK_EQ(kirino_demux_open(&source, &c, &raw), KIRINO_OK);

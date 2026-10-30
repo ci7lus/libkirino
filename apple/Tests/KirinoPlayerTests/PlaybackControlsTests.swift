@@ -23,7 +23,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
   func testPiPPlayCannotOverwriteStopOrPauseWhileAwaitingOutput() async throws {
     for stop in [true, false] {
       let (session, _, _) = await setup(kinds: [.audio])
-      _ = try await session.prepare(source)
+      _ = try await session.prepare(PlaybackSourceContext(source))
       try await session.play()
       await session.pause()
       await session.setPictureInPictureEnabled(true)
@@ -69,14 +69,14 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     }
     try await session.setVolume(1.1)
     try await session.setVolume(2)
-    _ = try await session.prepare(source)
+    _ = try await session.prepare(PlaybackSourceContext(source))
     inputAssertEqual(backend.savedVolume, 1)
     await session.stop()
   }
 
   @OutputActor func testFiniteAudioOnlyRateAndPause() async throws {
     let (session, backend, _) = setup(kinds: [.audio])
-    _ = try await session.prepare(source)
+    _ = try await session.prepare(PlaybackSourceContext(source))
     let generation = await session.generation
     let audio = OwnedMedia(
       sample: try SyntheticSamples.audio(at: CMTime(value: 10, timescale: 1)), kind: .audio,
@@ -103,7 +103,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
 
   func testLiveRateIsUnsupported() async throws {
     let (session, _, _) = await setup(finite: false)
-    _ = try await session.prepare(source)
+    _ = try await session.prepare(PlaybackSourceContext(source))
     do {
       try await session.setRate(1.5)
       XCTFail("live rate accepted")
@@ -113,7 +113,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
 
   @OutputActor func testAudioSwitchDropsOldAudioAndPreservesVideoClock() async throws {
     let (session, backend, _) = setup()
-    _ = try await session.prepare(source)
+    _ = try await session.prepare(PlaybackSourceContext(source))
     let generation = await session.generation
     let epoch = await session.epoch
     let pts = CMTime(value: 10, timescale: 1)
@@ -171,7 +171,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { workers.next() })
     await session.setCaptionsVisible(false)
-    let catalog = try await session.prepare(.file(file))
+    let catalog = try await session.prepare(PlaybackSourceContext(.file(file)))
     inputAssertTrue(catalog.tracks.contains { $0.kind == .caption })
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(2)
@@ -224,7 +224,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
 
   @OutputActor func testAutomaticFlushReplaysBothOutputsAtSamePosition() async throws {
     let (session, backend, _) = setup()
-    _ = try await session.prepare(source)
+    _ = try await session.prepare(PlaybackSourceContext(source))
     let generation = await session.generation
     let pts = CMTime(value: 10, timescale: 1)
     _ = await session.receive(
@@ -261,7 +261,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
 
   @OutputActor func testRouteChangeDuringInitialAnchorEventuallyRestartsSupply() async throws {
     let (session, backend, _) = setup(kinds: [.video])
-    _ = try await session.prepare(source)
+    _ = try await session.prepare(PlaybackSourceContext(source))
     let generation = await session.generation
     let pts = CMTime(value: 10, timescale: 1)
     _ = await session.receive(
@@ -300,7 +300,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker(kinds: [.video])
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), limits: limits, workerFactory: { worker })
-    _ = try await session.prepare(source)
+    _ = try await session.prepare(PlaybackSourceContext(source))
     let generation = await session.generation
     try await session.play()
     for index in 0..<3 {
@@ -327,7 +327,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     let finished = expectation(description: "prepare returns output failure")
     let preparing = Task {
       do {
-        _ = try await session.prepare(source)
+        _ = try await session.prepare(PlaybackSourceContext(source))
         XCTFail("failed output became ready")
       } catch { inputAssertEqual(error as? PlaybackFailure, .failed(code: -1)) }
       finished.fulfill()

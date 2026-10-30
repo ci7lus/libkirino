@@ -238,9 +238,10 @@ extension CaptionResourceTests {
       output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
     let attempts = CaptionReconnectAttempts()
     _ = try await session.prepare(
-      .http(
-        HTTPRequest(url: server.url, kind: .live, headers: { try await attempts.headers() })
-      ))
+      PlaybackSourceContext(
+        .http(
+          HTTPRequest(url: server.url, kind: .live, headers: { try await attempts.headers() })
+        )))
     try await session.selectAudio(.disabled)
     try await session.play()
     backend.currentTime = CMTime(value: 2, timescale: 1)

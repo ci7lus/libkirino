@@ -39,7 +39,8 @@ final class AudioDeliveryTests: XCTestCase, @unchecked Sendable {
       consumer.cancel()
     }
     worker.start(
-      source: try PreparedSource(.file(input ?? fixture)), purpose: .prepare, serviceID: nil,
+      source: try PreparedSource(PlaybackSourceContext(.file(input ?? fixture))), purpose: .prepare,
+      service: .automatic,
       generation: 1)
     await fulfillment(of: [finished], timeout: 3)
     worker.cancel()
@@ -82,7 +83,7 @@ final class AudioDeliveryTests: XCTestCase, @unchecked Sendable {
     defer { worker.cancel() }
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), limits: limits, workerFactory: { worker })
-    _ = try await session.prepare(.file(fixture))
+    _ = try await session.prepare(PlaybackSourceContext(.file(fixture)))
     try await session.play()
     let audioDeadline = ContinuousClock.now + .seconds(2)
     while backend.audioPTS.count < expectedAudioPTS.count && ContinuousClock.now < audioDeadline {

@@ -123,7 +123,7 @@ void ClockJournal::ensure_interval() {
 bool ClockJournal::seed_dvr(const KirinoDVRClockBinding &binding) {
   if (analysis.input_bytes ||
       !kirino::time::valid_dvr_clock(binding, kirino_source_identity_id(analysis.identity),
-                                     analysis.config.service_id))
+                                     analysis.selected_sid))
     return false;
   dvr_seed = binding;
   selected_sid = binding.ts_service_id;
@@ -398,7 +398,7 @@ bool ClockJournal::drop_pf() {
 KirinoServiceID ClockJournal::pf_service(const TableKey &key, uint64_t offset) const {
   if (key.id != 0x4e || !analysis.current_pat || analysis.current_pat->extension != key.tsid)
     return {};
-  uint16_t wanted = selected_sid.value_or(analysis.config.service_id);
+  uint16_t wanted = selected_sid.value_or(analysis.selected_sid);
   bool member = false;
   const auto &pat = analysis.tables.at(*analysis.current_pat);
   for (const auto &[number, section] : pat.published) {

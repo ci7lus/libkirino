@@ -15,7 +15,7 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker(kinds: kinds)
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), limits: limits, workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     return (session, backend, await session.generation)
   }
 
@@ -770,7 +770,7 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     let workers = AudioStagingWorkers([original, seekingWorker])
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { workers.next() })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let seeking = Task { try await session.seek(toElapsed: PlaybackTime(value: 4, timescale: 1)) }
     await fulfillment(of: [accepted], timeout: 1)
     let generation = await session.generation
@@ -806,7 +806,7 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     let output = AppleOutput(backend: backend)
     let worker = FakeMediaWorker()
     let session = PlaybackSession(output: output, workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     _ = await session.receive(.media(try media(.video, at: 5), generation: generation))
     _ = await session.receive(.media(try media(.audio, at: 4), generation: generation))
@@ -843,7 +843,7 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
       let workers = AudioStagingWorkers([original, seekingWorker])
       let session = PlaybackSession(
         output: AppleOutput(backend: backend), workerFactory: { workers.next() })
-      _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+      _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
       if resume { try await session.play() }
       var completed = false
       let seeking = Task {

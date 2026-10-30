@@ -40,7 +40,8 @@ private struct MinimumVideoHeightReport: Encodable {
       at: options.report.deletingLastPathComponent(), withIntermediateDirectories: true)
     try await session.setMinimumVideoHeight(options.minimumVideoHeight)
     let service = options.serviceID.map { PlaybackServiceSelector.ts(serviceID: $0) } ?? .automatic
-    let catalog = try await session.prepare(.file(options.fixture), service: service)
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(options.fixture)), service: service)
     await session.setMuted(!options.audible)
     await session.setCaptionsVisible(true)
     let window = show(session)

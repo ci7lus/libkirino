@@ -9,7 +9,8 @@ protocol MediaWorking: AnyObject, Sendable {
   var events: WorkerEvents { get }
   var information: InformationMailbox? { get }
   func start(
-    source: PreparedSource, purpose: OpenPurpose, serviceID: UInt16?, generation: UInt64,
+    source: PreparedSource, purpose: OpenPurpose, service: PlaybackServiceSelector,
+    generation: UInt64,
     seek: RecordingSeekTarget?)
   func cancel()
   func join() async
@@ -192,7 +193,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   }
 
   func start(
-    source: PreparedSource, purpose: OpenPurpose, serviceID: UInt16?, generation: UInt64,
+    source: PreparedSource, purpose: OpenPurpose, service: PlaybackServiceSelector,
+    generation: UInt64,
     seek: RecordingSeekTarget? = nil
   ) {
     lock.lock()
@@ -228,7 +230,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
               return
             }
             run(
-              opened: opened, prepared: source, serviceID: serviceID,
+              opened: opened, prepared: source, service: service,
               generation: generation, seek: seek)
           case .failure(let error):
             guard !isCancelled else { return }
@@ -239,6 +241,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
               switch error as? InputFailure {
               case .cancelled: failure = .cancelled
               case .sourceChanged: failure = .sourceChanged
+              case .resourceLimit: failure = .limit
               case .unsupported: failure = .unsupported
               default:
                 failure =
@@ -383,7 +386,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   }
 
   private func run(
-    opened: OpenedInput, prepared: PreparedSource, serviceID: UInt16?, generation: UInt64,
+    opened: OpenedInput, prepared: PreparedSource, service: PlaybackServiceSelector,
+    generation: UInt64,
     seek: RecordingSeekTarget?
   ) {
     do {
@@ -418,7 +422,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       config.minimum_video_height = minimumVideoHeight
       config.video_scale_budget = videoScaleBudget?.native
       config.worker_generation = generation
-      config.demux.service_id = serviceID ?? 0
+      config.demux.selection = service.native
       config.demux.observer = opened.analysis.handle
       config.demux.max_prepare_bytes = limits.maxPrepareBytes
       config.demux.max_recovery_bytes = limits.maxRecoveryBytes
@@ -446,15 +450,15 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         }
       }
       var worker: OpaquePointer?
-      var inputResult = KirinoInputInfo()
+      var openResult = KirinoDemuxOpenInfo()
       var openFailure = KirinoAppleFailureDetail()
       let openStatus = try withUnsafeMutablePointer(to: &openFailure) { failurePointer in
         config.failure_result = failurePointer
         defer { config.failure_result = nil }
-        return try withUnsafeMutablePointer(to: &inputResult) { pointer in
+        return try withUnsafeMutablePointer(to: &openResult) { pointer in
           defer { prepared.finishInitialization(for: opened) }
-          config.input_result = pointer
-          defer { config.input_result = nil }
+          config.open_result = pointer
+          defer { config.open_result = nil }
           if var clock = opened.dvrClock?.native {
             config.start_mode = KIRINO_APPLE_START_POSITIONED_DVR
             return try withUnsafePointer(to: &clock) {
@@ -470,11 +474,11 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         if !isCancelled {
           var q = KirinoAcquisitionSummary()
           kirino_analysis_query(opened.analysis.handle, &q)
-          let capabilities = prepared.capabilities(for: opened, format: inputResult)
+          let capabilities = prepared.capabilities(for: opened, format: openResult.input)
           information?.publish(
             NativeInformationPublication(
               generation: generation, summary: q,
-              format: InputFormatInformation(inputResult),
+              format: InputFormatInformation(openResult.input),
               time: RecordingTimeInformation(.init()), si: nil, clock: nil,
               capabilities: capabilities,
               origin: NativeRecordingOrigin(analysis: opened.analysis.handle),
@@ -483,12 +487,12 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                 kirino_analysis_query_recording_origin(opened.analysis.handle, &v)
                 return RecordingStartInformation(v)
               }(), connection: opened.connection,
-              transportCapabilities: inputResult.inner == KIRINO_INNER_TS
+              transportCapabilities: openResult.input.inner == KIRINO_INNER_TS
                 ? .init(analysis: opened.analysis.handle) : .init()))
           _ = events.send(
             .failed(
               failure(
-                openStatus, requestedService: seek == nil ? serviceID : nil,
+                openStatus, requestedService: seek == nil ? service : .automatic,
                 dvr: prepared.currentDVR),
               generation: generation,
               diagnostic: PlaybackDiagnostic(openFailure, generation: generation)))
@@ -525,6 +529,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           || q.typed_content_revision != lastSummary.typed_content_revision
           || q.state_revision != lastSummary.state_revision
           || q.program_history_revision != lastSummary.program_history_revision
+          || ServiceSelectionInformation(q.selection)
+            != ServiceSelectionInformation(lastSummary.selection)
         guard force || changed || lastInformation.duration(to: .now) >= .milliseconds(100)
         else { return }
         lastInformation = .now
@@ -920,7 +926,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   }
 
   private func failure(
-    _ status: KirinoStatus, requestedService: UInt16? = nil,
+    _ status: KirinoStatus, requestedService: PlaybackServiceSelector = .automatic,
     dvr: DVRPlaybackSource? = nil
   ) -> PlaybackFailure {
     if let dvr {
@@ -937,7 +943,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     return switch status {
     case KIRINO_CANCELLED: .cancelled
     case KIRINO_SOURCE_CHANGED: .sourceChanged
-    case KIRINO_UNSUPPORTED: requestedService == nil ? .unsupported : .unavailableService
+    case KIRINO_UNSUPPORTED: requestedService == .automatic ? .unsupported : .unavailableService
     case KIRINO_LIMIT: .limit
     default: .failed(code: Int32(status.rawValue))
     }

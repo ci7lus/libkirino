@@ -76,18 +76,30 @@ KirinoStatus MMTDemux::initialize() {
     if (impl_->parser)
       return KIRINO_INVALID_DATA;
     const auto &config = impl_->config;
-    if (config.service_id || config.observer || config.dvr_clock || config.recording_origin ||
-        config.buffer_admission || config.inspection != KIRINO_INSPECTION_PLAYBACK)
+    if (config.observer || config.dvr_clock || config.recording_origin || config.buffer_admission ||
+        config.inspection != KIRINO_INSPECTION_PLAYBACK)
       return KIRINO_UNSUPPORTED;
     KirinoObservationID observation{};
     const auto acquired = next_acquisition(*impl_->identity, observation);
     if (acquired != KIRINO_OK)
       return acquired;
-    impl_->parser = std::make_unique<mmt::Parser>(observation, impl_->identity->catalog,
-                                                  observation.acquisition_epoch, impl_->budget);
+    impl_->parser = std::make_unique<mmt::Parser>(
+        observation, impl_->identity->catalog, observation.acquisition_epoch, impl_->budget,
+        mmt::Collection::playback, selection::parse(config.selection));
     for (;;) {
+      const auto selected = impl_->parser->selection_info();
+      if (selected.acquisition.state == KIRINO_ACQUISITION_STALE)
+        return KIRINO_UNSUPPORTED;
       const auto information = impl_->parser->information();
-      if (information && information->inventory && !information->inventory->tracks.empty())
+      if (selected.acquisition.state == KIRINO_ACQUISITION_AVAILABLE && information &&
+          information->inventory &&
+          std::any_of(information->inventory->tracks.begin(), information->inventory->tracks.end(),
+                      [&](const auto &track) {
+                        const auto &description = track->data.description;
+                        return description.service.value == selected.selected_service.value &&
+                               (description.kind == KIRINO_MEDIA_AUDIO ||
+                                description.kind == KIRINO_MEDIA_VIDEO);
+                      }))
         return KIRINO_OK;
       const auto status = impl_->read();
       if (status != KIRINO_OK)
@@ -105,6 +117,8 @@ KirinoStatus MMTDemux::next(KirinoPacket **out) {
   return impl_->operation(false, [&] {
     std::shared_ptr<const mmt::Sample> sample;
     for (;;) {
+      if (impl_->parser->selection_info().acquisition.state == KIRINO_ACQUISITION_STALE)
+        return KIRINO_UNSUPPORTED;
       const auto status = impl_->parser->next(sample);
       if (status != KIRINO_OK && status != KIRINO_AGAIN)
         return status;
@@ -164,9 +178,7 @@ std::unique_ptr<KirinoCatalog> MMTDemux::catalog() const {
   result->mmt_information = information;
   result->services.reserve(information->inventory->services.size());
   result->tracks.reserve(information->inventory->tracks.size());
-  const auto selected = information->inventory->services.empty()
-                            ? KirinoServiceID{}
-                            : information->inventory->services.front().id;
+  const auto selected = impl_->parser->selection_info().selected_service;
   for (const auto &service : information->inventory->services) {
     KirinoServiceView view{};
     view.id = service.id;
@@ -193,5 +205,17 @@ bool MMTDemux::catalog_changed(const KirinoCatalog &snapshot) const noexcept {
   auto information = impl_->parser ? impl_->parser->information() : nullptr;
   return !information || !information->inventory || !snapshot.mmt_information ||
          snapshot.mmt_information->inventory != information->inventory;
+}
+
+KirinoServiceSelectionInfo MMTDemux::selection_info() const {
+  if (impl_->parser)
+    return impl_->parser->selection_info();
+  KirinoServiceSelectionInfo info{
+      {KIRINO_ACQUISITION_PARTIAL, KIRINO_ACQUISITION_REASON_INCOMPLETE},
+      {},
+      {impl_->identity->id, 0}};
+  if (impl_->config.selection.kind == KIRINO_SERVICE_TS)
+    info.acquisition = {KIRINO_ACQUISITION_UNSUPPORTED, 0};
+  return info;
 }
 } // namespace kirino::demux

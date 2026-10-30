@@ -56,6 +56,40 @@ uint64_t Identities::allocate() {
   return next++;
 }
 
+KirinoTransport Identities::service_transport(KirinoServiceID id) const {
+  std::lock_guard lock(mutex);
+  if (id.source.value != source.value)
+    return KIRINO_TRANSPORT_UNKNOWN;
+  for (const auto &[key, entry] : state.services)
+    if (entry.value == id.value)
+      return KIRINO_TRANSPORT_TS;
+  for (const auto &[key, entry] : mmt_state.services)
+    if (entry.value == id.value)
+      return KIRINO_TRANSPORT_MMT;
+  return KIRINO_TRANSPORT_UNKNOWN;
+}
+
+std::optional<ServiceKey> Identities::ts_service_key(KirinoServiceID id) const {
+  std::lock_guard lock(mutex);
+  if (id.source.value == source.value)
+    for (const auto &[key, entry] : state.services)
+      if (entry.value == id.value)
+        return key;
+  return std::nullopt;
+}
+
+std::optional<MMTServiceKey> Identities::mmt_service_key(KirinoServiceID id, size_t maximum) const {
+  std::lock_guard lock(mutex);
+  if (id.source.value == source.value)
+    for (const auto &[key, entry] : mmt_state.services)
+      if (entry.value == id.value) {
+        if (key.package.size() > maximum)
+          throw kirino::api::Error{KIRINO_LIMIT};
+        return key;
+      }
+  return std::nullopt;
+}
+
 template <class Key>
 Identities::Entry &Identities::acquire(std::map<Key, Entry> &entries, Key key, uint64_t owner,
                                        uint64_t offset) {

@@ -154,7 +154,7 @@ KirinoStatus KirinoDemux::inspect_headers() {
   catalog_position = io.physical_position(avio_tell(avio));
   for (unsigned i = 0; i < format->nb_programs; ++i) {
     auto *p = format->programs[i];
-    if ((!config.service_id || p->program_num == config.service_id) && p->nb_stream_indexes) {
+    if ((!requested_sid || p->program_num == requested_sid) && p->nb_stream_indexes) {
       selected_service = uint16_t(p->program_num);
       return KIRINO_OK;
     }

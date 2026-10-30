@@ -22,7 +22,7 @@ final class RecordingStartTests: XCTestCase, @unchecked Sendable {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let source = try PreparedSource(
-      .file(root.appendingPathComponent(".local/fixtures/mpeg2-mono.ts")))
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/mpeg2-mono.ts"))))
     let first = try await source.open(purpose: .prepare)
     let origin = try XCTUnwrap(NativeRecordingOrigin(analysis: first.analysis.handle))
     XCTAssertTrue(source.adoptRecordingOrigin(origin, connection: first.connection))
@@ -44,7 +44,7 @@ final class RecordingStartTests: XCTestCase, @unchecked Sendable {
     let native = try NativeInput(driver)
     var source = native.source
     var config = KirinoAppleWorkerConfig()
-    config.demux.service_id = 1
+    config.demux.selection = PlaybackServiceSelector.ts(serviceID: 1).native
     config.start_mode = KIRINO_APPLE_START_RECORDING_SEEK
     config.seek_target.kind = KIRINO_APPLE_SEEK_PHYSICAL_BYTE
     let requested = try XCTUnwrap(info.length) / 2

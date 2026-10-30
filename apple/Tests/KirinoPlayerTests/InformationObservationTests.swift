@@ -55,7 +55,8 @@ final class InformationObservationTests: XCTestCase, @unchecked Sendable {
       SemanticInformation.input(
         .init(
           stamp: .init(), state: state, format: nil,
-          capabilities: nil, recordingTime: nil, recordingStart: .unobserved)))
+          capabilities: nil, recordingTime: nil, recordingStart: .unobserved,
+          selection: .init(.init()))))
   }
   private func tracks(_ state: InformationState) -> InformationValue {
     .tracks(

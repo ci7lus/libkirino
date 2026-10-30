@@ -26,10 +26,8 @@ typedef enum {
   KIRINO_DEMUX_INNER_UNSUPPORTED
 } KirinoDemuxInputSupport;
 
-/* Zero values choose bounded defaults. service_id=0 selects the first playable
- * program in PAT order; broadcast service IDs are nonzero. */
+/* Zero values choose bounded defaults and automatic service selection. */
 typedef struct {
-  uint16_t service_id;
   uint64_t max_prepare_bytes, max_recovery_bytes;
   uint32_t max_prepare_milliseconds, max_recovery_milliseconds;
   KirinoInput *input;       /* Optional classified input; retained. */
@@ -49,6 +47,7 @@ typedef struct {
    * through destroy, including failed open. */
   void *buffer_admission_context;
   KirinoStatus (*buffer_admission)(void *, KirinoMediaKind, uint64_t projected_bytes);
+  KirinoServiceSelector selection;
 } KirinoDemuxConfig;
 
 /* Single worker per handle; only cancel may run concurrently. Open retains the
@@ -56,11 +55,18 @@ typedef struct {
  * Cancellation or a resource limit is terminal: destroy, never reuse. Output
  * handles are owned by the caller; immutable views last until final release. */
 KirinoStatus kirino_demux_open(const KirinoSource *, const KirinoDemuxConfig *, KirinoDemux **);
+
+typedef struct {
+  KirinoInputInfo input;
+  KirinoServiceSelectionInfo selection;
+} KirinoDemuxOpenInfo;
+
 /* Also returns bounded classification evidence when open is unsupported or
  * incomplete. The report owns no pointers and remains readable on failure. */
-KirinoStatus kirino_demux_open_with_input_info(const KirinoSource *, const KirinoDemuxConfig *,
-                                               KirinoDemux **, KirinoInputInfo *);
+KirinoStatus kirino_demux_open_with_info(const KirinoSource *, const KirinoDemuxConfig *,
+                                         KirinoDemux **, KirinoDemuxOpenInfo *);
 KirinoStatus kirino_demux_next(KirinoDemux *, KirinoPacket **);
+KirinoStatus kirino_demux_selection_info(const KirinoDemux *, KirinoServiceSelectionInfo *);
 
 /* Immutable compressed-media incarnation. The view and codec bytes are borrowed
  * from the packet and survive seek and demux destruction until packet release.

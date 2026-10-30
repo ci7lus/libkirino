@@ -45,7 +45,8 @@ public:
   KirinoSourceInfo info() const noexcept;
   void set_status(KirinoStatus) noexcept;
   void attach(const KirinoSource &, KirinoAnalysis *, uint64_t first_offset,
-              bool shared_budget = false);
+              bool shared_budget = false,
+              std::optional<KirinoServiceSelector> playback_selection = std::nullopt);
   int64_t physical_position(int64_t logical) const noexcept;
   bool whole_resource_read() const noexcept;
 

@@ -2,12 +2,94 @@
 #include "demux/demux_internal.hpp"
 #include "demux/mmt_demux.hpp"
 #include "input_probe_fixture.hpp"
+#include "mmt_evidence_fixture.hpp"
 #include "mmt_fixture.hpp"
 #include "mmt_information_fixture.hpp"
+#include "mmt_package_fixture.hpp"
 #include "ts_fixture.hpp"
 #include <future>
 #include <iostream>
+#include <set>
 #include <thread>
+
+static auto two_package_wire() {
+  using namespace mmt_package_fixture;
+  auto wire = mmt_evidence_fixture::compressed(
+      1, 0x60, mmt_fixture::signalling_mmtp(1, 0, video_mpt(101), 0x8000), 1);
+  input_test::append(
+      wire, mmt_evidence_fixture::compressed(
+                1, 0x61, mmt_fixture::signalling_mmtp(2, 0, video_mpt(102, 0xf301), 0x8001)));
+  for (uint16_t packet : {0xf300, 0xf301})
+    for (uint32_t i = 0; i < 3; ++i) {
+      const Bytes mfu =
+          i == 1 ? Bytes{0, 0, 0, 3, 0x02, 0x01, 0x80} : Bytes{0, 0, 0, 2, 0x46, 0x01};
+      input_test::append(wire, mmt_evidence_fixture::compressed(
+                                   1, 0x61,
+                                   mmt_fixture::mmtp_packet(packet, i + 1, 100U << 16U, i == 0,
+                                                            mmt_fixture::mpu_payload(1, mfu))));
+    }
+  input_test::append(wire, mmt_fixture::tlv(0xff, {0xff, 0xff}));
+  return wire;
+}
+
+static void public_selection_admits_only_the_chosen_package() {
+  for (bool canonical : {false, true}) {
+    KirinoSourceIdentity *created = nullptr;
+    CHECK_EQ(kirino_source_identity_create(&created), KIRINO_OK);
+    std::unique_ptr<KirinoSourceIdentity, decltype(&kirino_source_identity_release)> identity(
+        created, kirino_source_identity_release);
+    KirinoAnalysisConfig analysis_config{};
+    analysis_config.transport = KIRINO_TRANSPORT_MMT;
+    analysis_config.identity = identity.get();
+    KirinoAnalysis *observed = nullptr;
+    CHECK_EQ(kirino_analysis_create(&analysis_config, &observed), KIRINO_OK);
+    std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> analysis(
+        observed, kirino_analysis_destroy);
+    const auto wire = two_package_wire();
+    CHECK_EQ(kirino_analysis_feed(observed, wire.data(), wire.size(), 0), KIRINO_OK);
+    KirinoSISnapshot *snapshot = nullptr;
+    CHECK_EQ(kirino_analysis_snapshot(observed, 0, &snapshot), KIRINO_OK);
+    std::unique_ptr<KirinoSISnapshot, decltype(&kirino_si_snapshot_release)> historical(
+        snapshot, kirino_si_snapshot_release);
+    const auto expected = kirino_si_snapshot_view(snapshot)->services[canonical ? 1 : 0].id;
+    analysis.reset();
+    fixture::MemorySource memory(wire);
+    auto source = memory.source();
+    KirinoInputConfig input_config{};
+    input_config.identity = identity.get();
+    KirinoInput *opened = nullptr;
+    CHECK_EQ(kirino_input_create(&source, &input_config, &opened), KIRINO_OK);
+    std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input(opened,
+                                                                        kirino_input_release);
+    KirinoDemuxConfig config{};
+    config.input = opened;
+    if (canonical)
+      config.selection = {KIRINO_SERVICE_CANONICAL, {.canonical = expected}};
+    KirinoDemux *raw = nullptr;
+    CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+    std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
+    std::set<uint64_t> emitted;
+    for (;;) {
+      KirinoPacket *packet = nullptr;
+      const auto status = kirino_demux_next(raw, &packet);
+      if (status == KIRINO_END)
+        break;
+      CHECK_EQ(status, KIRINO_OK);
+      std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> sample(packet,
+                                                                             kirino_packet_release);
+      CHECK_EQ(kirino_packet_view(packet)->service.source.value, expected.source.value);
+      emitted.insert(kirino_packet_view(packet)->service.value);
+    }
+    CHECK_EQ(emitted.size(), 1u);
+    CHECK_EQ(*emitted.begin(), expected.value);
+    KirinoCatalog *catalog = nullptr;
+    CHECK_EQ(kirino_demux_catalog(raw, &catalog), KIRINO_OK);
+    std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)> current(
+        catalog, kirino_catalog_release);
+    CHECK_EQ(kirino_catalog_view(catalog)->selected_service.value, expected.value);
+    CHECK_EQ(kirino_si_snapshot_view(snapshot)->service_count, 2u);
+  }
+}
 
 static auto classified_wire(bool video) {
   auto wire = input_test::tlv(
@@ -17,6 +99,27 @@ static auto classified_wire(bool video) {
   if (video)
     mmt_fixture::append_video_access_unit(wire, 1);
   return wire;
+}
+
+static void failed_open_reports_the_selector_refusal() {
+  fixture::MemorySource memory(classified_wire(true));
+  auto source = memory.source();
+  KirinoDemuxConfig config{};
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 101}};
+  KirinoDemux *raw = nullptr;
+  KirinoDemuxOpenInfo report{};
+  CHECK_EQ(kirino_demux_open_with_info(&source, &config, &raw, &report), KIRINO_UNSUPPORTED);
+  CHECK(!raw);
+  CHECK_EQ(report.input.inner, KIRINO_INNER_MMT);
+  CHECK_EQ(report.selection.acquisition.state, KIRINO_ACQUISITION_UNSUPPORTED);
+  CHECK_EQ(report.selection.observation.source.value, report.input.source.value);
+  CHECK_EQ(report.selection.selected_service.value, 0u);
+  fixture::MemorySource unread(classified_wire(true));
+  source = unread.source();
+  config.selection = {99, {}};
+  CHECK_EQ(kirino_demux_open_with_info(&source, &config, &raw, &report), KIRINO_INVALID_DATA);
+  CHECK(!raw);
+  CHECK_EQ(unread.read_calls, 0u);
 }
 
 static void classified_prefix_is_replayed_and_packets_survive_backend() {
@@ -66,10 +169,12 @@ static void public_dispatch_extracts_without_entering_ts_only_operations() {
   fixture::MemorySource memory(classified_wire(true));
   auto source = memory.source();
   KirinoDemux *raw = nullptr;
-  KirinoInputInfo info{};
-  CHECK_EQ(kirino_demux_open_with_input_info(&source, nullptr, &raw, &info), KIRINO_OK);
+  KirinoDemuxOpenInfo info{};
+  CHECK_EQ(kirino_demux_open_with_info(&source, nullptr, &raw, &info), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
-  CHECK_EQ(kirino_demux_input_support(&info), KIRINO_DEMUX_INPUT_SUPPORTED);
+  CHECK_EQ(kirino_demux_input_support(&info.input), KIRINO_DEMUX_INPUT_SUPPORTED);
+  CHECK_EQ(info.selection.acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK(info.selection.selected_service.value > UINT32_MAX);
   CHECK(!raw->format);
   CHECK(!raw->analysis);
   KirinoCatalog *catalog = nullptr;
@@ -210,8 +315,10 @@ int main(int argc, char **argv) {
       return 0;
     }
     classified_prefix_is_replayed_and_packets_survive_backend();
+    failed_open_reports_the_selector_refusal();
     public_dispatch_extracts_without_entering_ts_only_operations();
     information_updates_do_not_change_the_media_catalog();
+    public_selection_admits_only_the_chosen_package();
     cancellation_unblocks_the_owned_source_reader();
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "catalog/service_selection.hpp"
 #include "mmt/information.hpp"
 
 namespace kirino::catalog {
@@ -19,7 +20,7 @@ class Parser final {
 
 public:
   Parser(KirinoObservationID, std::shared_ptr<catalog::Identities>, uint64_t observer, Budget,
-         Collection = Collection::playback);
+         Collection = Collection::playback, std::optional<selection::Intent> = std::nullopt);
   ~Parser();
   Parser(const Parser &) = delete;
   Parser &operator=(const Parser &) = delete;
@@ -30,7 +31,9 @@ public:
   void cancel() noexcept;
   std::shared_ptr<const Information> information() const;
   InformationState information_state() const;
+  KirinoServiceSelectionInfo selection_info() const;
   KirinoAcquisitionItem program_state(const ProgramSubject &) const;
+  KirinoAcquisitionItem service_state(const TableSource &) const;
   Diagnostics diagnostics() const;
 };
 } // namespace kirino::mmt

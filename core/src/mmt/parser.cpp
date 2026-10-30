@@ -98,6 +98,12 @@ struct Parser::Impl final : aribtlv::Sink {
   uint64_t observer;
   KirinoObservationID observation;
   Collection collection;
+  std::optional<selection::Intent> selection;
+  std::shared_ptr<const Reservation> selection_key_owner;
+  std::optional<catalog::MMTServiceKey> selection_key;
+  KirinoServiceSelectionInfo selected{};
+  KirinoServiceID automatic_service{};
+  bool selection_retired = false;
   std::atomic<bool> cancelled{false};
   KirinoStatus terminal = KIRINO_OK;
   bool finished = false, attached = false;
@@ -126,13 +132,28 @@ struct Parser::Impl final : aribtlv::Sink {
   }
 
   Impl(KirinoObservationID acquisition, std::shared_ptr<catalog::Identities> ids, uint64_t id,
-       Budget shared, Collection mode, std::shared_ptr<const Reservation> lease)
+       Budget shared, Collection mode, std::optional<selection::Intent> intent,
+       std::shared_ptr<const Reservation> lease)
       : budget(std::move(shared)), owner(std::move(lease)), storage(make_storage(budget)),
         metadata(acquisition, budget), identities(std::move(ids)), observer(id),
-        observation(acquisition), collection(mode), bank(metadata.workspace().get()),
-        rows(storage.get()), pending(storage.get()) {
+        observation(acquisition), collection(mode), selection(std::move(intent)),
+        bank(metadata.workspace().get()), rows(storage.get()), pending(storage.get()) {
     if (!identities || !observer || !observation.source.value || !observation.acquisition_epoch)
       throw api::Error{KIRINO_INVALID_DATA};
+    if (selection) {
+      if (std::holds_alternative<selection::TSSid>(*selection))
+        throw api::Error{KIRINO_UNSUPPORTED};
+      if (const auto *canonical = std::get_if<selection::Canonical>(&*selection)) {
+        if (canonical->value.source.value != observation.source.value)
+          throw api::Error{KIRINO_SOURCE_CHANGED};
+        const auto maximum = budget.limits().max_identity_bytes;
+        selection_key_owner = budget.reserve(StorageKind::catalog, maximum);
+        selection_key = identities->mmt_service_key(canonical->value, maximum);
+        if (!selection_key)
+          throw api::Error{KIRINO_UNSUPPORTED};
+      }
+    }
+    resolve_selection();
     identities->attach(observer);
     attached = true;
     try {
@@ -166,8 +187,81 @@ struct Parser::Impl final : aribtlv::Sink {
       throw api::Error{KIRINO_CANCELLED};
   }
 
+  bool selected_sample(const Sample &sample) const {
+    return !selection || (selected.acquisition.state == KIRINO_ACQUISITION_AVAILABLE &&
+                          sample.configuration->data.description.service.value ==
+                              selected.selected_service.value);
+  }
+
+  void resolve_selection() {
+    selected = {
+        {KIRINO_ACQUISITION_PARTIAL, KIRINO_ACQUISITION_REASON_INCOMPLETE}, {}, observation};
+    if (!selection)
+      return;
+    const auto root = metadata.snapshot();
+    const auto inventory = root ? root->inventory : nullptr;
+    if (std::holds_alternative<selection::Automatic>(*selection) &&
+        collection == Collection::information) {
+      if (inventory && !inventory->services.empty())
+        selected.acquisition = {KIRINO_ACQUISITION_AVAILABLE, 0};
+      return;
+    }
+    KirinoServiceID target = automatic_service;
+    if (const auto *canonical = std::get_if<selection::Canonical>(&*selection))
+      target = canonical->value;
+    if (selection_retired) {
+      selected.acquisition = {KIRINO_ACQUISITION_STALE, 0};
+      return;
+    }
+    if (selection_key && root && omitted_pin(*root, bank, *selection_key)) {
+      selection_retired = true;
+      selected.acquisition = {KIRINO_ACQUISITION_STALE, 0};
+      return;
+    }
+    const bool member =
+        inventory &&
+        std::any_of(inventory->services.begin(), inventory->services.end(),
+                    [&](const auto &service) { return service.id.value == target.value; });
+    if (std::holds_alternative<selection::Automatic>(*selection) && !member && inventory) {
+      automatic_service = {};
+      for (const auto &service : inventory->services) {
+        if (!service.mpt_acquired)
+          continue;
+        const bool playable =
+            std::any_of(inventory->tracks.begin(), inventory->tracks.end(), [&](const auto &track) {
+              const auto &description = track->data.description;
+              return description.service.value == service.id.value &&
+                     (description.kind == KIRINO_MEDIA_VIDEO ||
+                      description.kind == KIRINO_MEDIA_AUDIO);
+            });
+        if (playable) {
+          automatic_service = service.id;
+          break;
+        }
+      }
+      target = automatic_service;
+    } else if (std::holds_alternative<selection::Canonical>(*selection) && !member &&
+               identities->service_transport(target) != KIRINO_TRANSPORT_MMT) {
+      selection_retired = true;
+      selected.acquisition = {KIRINO_ACQUISITION_STALE, 0};
+      return;
+    }
+    if (inventory)
+      for (const auto &service : inventory->services)
+        if (service.id.value == target.value && service.mpt_acquired) {
+          selected.acquisition = {KIRINO_ACQUISITION_AVAILABLE, 0};
+          selected.selected_service = service.id;
+          return;
+        }
+  }
+
   KirinoStatus fail(KirinoStatus status) {
     terminal = status;
+    selected = {{KIRINO_ACQUISITION_STALE, status == KIRINO_LIMIT
+                                               ? uint32_t(KIRINO_ACQUISITION_REASON_LIMIT)
+                                               : uint32_t(KIRINO_ACQUISITION_REASON_INVALID)},
+                {},
+                observation};
     provider.reset();
     pending.clear();
     rows.clear();
@@ -645,6 +739,22 @@ struct Parser::Impl final : aribtlv::Sink {
     });
     if (!unchanged)
       metadata.commit_membership(std::move(root));
+    prepared.reset();
+    if (selection && std::holds_alternative<selection::Canonical>(*selection) && previous &&
+        previous->inventory) {
+      const auto target = std::get<selection::Canonical>(*selection).value;
+      const auto current = metadata.snapshot();
+      const bool was_member =
+          std::any_of(previous->inventory->services.begin(), previous->inventory->services.end(),
+                      [&](const auto &service) { return service.id.value == target.value; });
+      const bool is_member =
+          current && current->inventory &&
+          std::any_of(current->inventory->services.begin(), current->inventory->services.end(),
+                      [&](const auto &service) { return service.id.value == target.value; });
+      selection_retired |= was_member && !is_member;
+    }
+    resolve_selection();
+    std::erase_if(pending, [&](const auto &sample) { return !selected_sample(*sample); });
   }
 
   void onMptSnapshot(const aribtlv::MptSnapshot &snapshot) override {
@@ -938,6 +1048,10 @@ struct Parser::Impl final : aribtlv::Sink {
                             [&](const auto &r) { return r.track().track_id == unit.track_id; });
     if (row == rows.end())
       return;
+    if (selection &&
+        (selected.acquisition.state != KIRINO_ACQUISITION_AVAILABLE ||
+         row->configuration->data.description.service.value != selected.selected_service.value))
+      return;
     if (pending.size() >= budget.limits().samples.objects ||
         unit.subtitle_resources.size() > budget.limits().max_subtitle_resources)
       throw api::Error{KIRINO_LIMIT};
@@ -971,10 +1085,11 @@ struct Parser::Impl final : aribtlv::Sink {
 };
 
 Parser::Parser(KirinoObservationID observation, std::shared_ptr<catalog::Identities> identities,
-               uint64_t observer, Budget budget, Collection collection) {
+               uint64_t observer, Budget budget, Collection collection,
+               std::optional<selection::Intent> selection) {
   auto owner = budget.reserve(StorageKind::parser, sizeof(Impl) + 256);
   impl_ = std::make_unique<Impl>(observation, std::move(identities), observer, std::move(budget),
-                                 collection, std::move(owner));
+                                 collection, std::move(selection), std::move(owner));
 }
 
 Parser::~Parser() = default;
@@ -1001,6 +1116,8 @@ KirinoStatus Parser::next(std::shared_ptr<const Sample> &out) {
   const auto status = impl_->operation([] {});
   if (status != KIRINO_OK)
     return status;
+  std::erase_if(impl_->pending,
+                [&](const auto &sample) { return !impl_->selected_sample(*sample); });
   if (impl_->pending.empty())
     return impl_->finished ? KIRINO_END : KIRINO_AGAIN;
   out = std::move(impl_->pending.front());
@@ -1041,6 +1158,7 @@ KirinoStatus Parser::reset(KirinoObservationID observation) {
   impl_->cursor.reset();
   impl_->observation = observation;
   impl_->decode_order = 0;
+  impl_->resolve_selection();
   impl_->diagnostics = {};
   const auto status = api::boundary([&] {
     if (!impl_->attached) {
@@ -1064,8 +1182,14 @@ std::shared_ptr<const Information> Parser::information() const {
 
 InformationState Parser::information_state() const { return impl_->metadata.state(); }
 
+KirinoServiceSelectionInfo Parser::selection_info() const { return impl_->selected; }
+
 KirinoAcquisitionItem Parser::program_state(const ProgramSubject &subject) const {
   return impl_->metadata.program_state(subject);
+}
+
+KirinoAcquisitionItem Parser::service_state(const TableSource &source) const {
+  return impl_->metadata.service_state(source);
 }
 
 Diagnostics Parser::diagnostics() const { return impl_->diagnostics; }

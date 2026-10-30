@@ -596,6 +596,19 @@ KirinoAcquisitionItem Catalog::program_state(const ProgramSubject &key) const {
   return result;
 }
 
+KirinoAcquisitionItem Catalog::service_state(const TableSource &key) const {
+  const bool available =
+      current_ && std::any_of(current_->descriptions.begin(), current_->descriptions.end(),
+                              [&](const auto &table) { return table->source == key; });
+  KirinoAcquisitionItem result{
+      available ? KIRINO_ACQUISITION_AVAILABLE : KIRINO_ACQUISITION_UNOBSERVED, 0};
+  if (const auto issue = service_issues_.find(key)) {
+    result.state = available ? KIRINO_ACQUISITION_STALE : KIRINO_ACQUISITION_PARTIAL;
+    result.reasons = issue->reasons;
+  }
+  return result;
+}
+
 void Catalog::refresh_state() {
   InformationState next;
   next.inventory.state = current_ && current_->inventory ? KIRINO_ACQUISITION_AVAILABLE

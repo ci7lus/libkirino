@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "analysis_internal.hpp"
 #include "broadcast/resource_access.hpp"
+#include "catalog/catalog_internal.hpp"
+#include "catalog/service_selection.hpp"
 #include "timing/clock_map.hpp"
 #include "transport_capabilities.hpp"
 #include <algorithm>
@@ -39,6 +41,7 @@ struct KirinoAnalysisRun {
   std::unique_ptr<Reservation> workspace, backend_control;
   KirinoAnalysisConfig analysis_config{};
   KirinoAnalysisRequest request{};
+  kirino::selection::Intent selection;
   const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
   kirino::InputReader reader;
   std::atomic<bool> closed{false};
@@ -155,7 +158,10 @@ KirinoSource KirinoAnalysisRun::callbacks() {
 
 KirinoAnalysisRun::KirinoAnalysisRun(const KirinoSource &source, KirinoAnalysisRequest r,
                                      MediaInspector inspector)
-    : request(r), reader(source) {
+    : request(r), selection(kirino::selection::parse(r.selection)), reader(source) {
+  if (const auto *canonical = std::get_if<kirino::selection::Canonical>(&selection))
+    if (!request.identity || request.identity->id.value != canonical->value.source.value)
+      throw kirino::api::Error{KIRINO_SOURCE_CHANGED};
   if (!request.max_input_bytes)
     request.max_input_bytes = 64 * 1024 * 1024;
   if (!request.max_reads)
@@ -194,7 +200,7 @@ KirinoAnalysisRun::KirinoAnalysisRun(const KirinoSource &source, KirinoAnalysisR
   if (analysis_limit <= fixed + 1024)
     throw Limit{};
   analysis_config.mode = KIRINO_ANALYSIS_CONTINUOUS;
-  analysis_config.service_id = request.service_id;
+  analysis_config.selection = request.selection;
   analysis_config.observe_clock = (request.information & KIRINO_INFO_CLOCK_MAPPING) != 0;
   analysis_config.max_input_bytes = request.max_input_bytes;
   analysis_config.max_bytes = std::min<size_t>(1024 * 1024, analysis_limit - fixed);
@@ -235,8 +241,13 @@ KirinoAnalysisRun::KirinoAnalysisRun(const KirinoSource &source, KirinoAnalysisR
     copy_filter(request.broadcast.component_tags, request.broadcast.component_count, components,
                 64);
     copy_filter(request.broadcast.raw_pids, request.broadcast.raw_pid_count, raw_pids, 64);
-    if (services.empty() && request.service_id)
-      services.push_back(request.service_id);
+    if (services.empty()) {
+      if (const auto *sid = std::get_if<kirino::selection::TSSid>(&selection))
+        services.push_back(sid->value);
+      else if (const auto *canonical = std::get_if<kirino::selection::Canonical>(&selection))
+        if (const auto key = request.identity->catalog->ts_service_key(canonical->value))
+          services.push_back(key->sid);
+    }
     request.broadcast.services = services.data();
     request.broadcast.service_count = services.size();
     request.broadcast.component_tags = components.data();
@@ -281,14 +292,19 @@ KirinoAnalysisRun::KirinoAnalysisRun(const KirinoSource &source, KirinoAnalysisR
   ic.wait_for_mmt_context = needs_inner;
   RunOwned<KirinoSourceIdentity, kirino_source_identity_release> identity(
       nullptr, kirino_source_identity_release);
-  KirinoSourceIdentity *created_identity = nullptr;
-  auto status = kirino::create_source_identity(budget->retained, &created_identity);
-  if (status != KIRINO_OK)
-    throw kirino::api::Error{status};
-  identity.reset(created_identity);
+  if (request.identity) {
+    kirino_source_identity_retain(request.identity);
+    identity.reset(request.identity);
+  } else {
+    KirinoSourceIdentity *created_identity = nullptr;
+    const auto status = kirino::create_source_identity(budget->retained, &created_identity);
+    if (status != KIRINO_OK)
+      throw kirino::api::Error{status};
+    identity.reset(created_identity);
+  }
   ic.identity = identity.get();
   KirinoInput *i = nullptr;
-  status = kirino_input_create(&source_view, &ic, &i);
+  const auto status = kirino_input_create(&source_view, &ic, &i);
   if (status != KIRINO_OK)
     throw kirino::api::Error{status};
   input.reset(i);
@@ -493,6 +509,19 @@ void KirinoAnalysisRun::update() {
     state.acquisition.observation.source = input->identity->id;
     state.acquisition.finished = state.end != KIRINO_RUN_ACTIVE;
     state.acquisition.terminal_status = state.status;
+    auto &selected = state.acquisition.selection;
+    selected.observation.source = input->identity->id;
+    selected.acquisition = {KIRINO_ACQUISITION_PARTIAL, KIRINO_ACQUISITION_REASON_INCOMPLETE};
+    if (const auto *canonical = std::get_if<kirino::selection::Canonical>(&selection)) {
+      const auto transport = input->identity->catalog->service_transport(canonical->value);
+      if (transport == KIRINO_TRANSPORT_UNKNOWN)
+        selected.acquisition = {KIRINO_ACQUISITION_STALE, 0};
+      else if ((state.format.inner == KIRINO_INNER_MMT && transport != KIRINO_TRANSPORT_MMT) ||
+               (state.format.inner == KIRINO_INNER_TS && transport != KIRINO_TRANSPORT_TS))
+        selected.acquisition = {KIRINO_ACQUISITION_UNSUPPORTED, 0};
+    } else if (std::holds_alternative<kirino::selection::TSSid>(selection) &&
+               state.format.inner == KIRINO_INNER_MMT)
+      selected.acquisition = {KIRINO_ACQUISITION_UNSUPPORTED, 0};
   }
   if (media.context)
     media.query(media.context, &state);
@@ -552,6 +581,9 @@ void KirinoAnalysisRun::update() {
   if (resources_unsupported)
     state.unsupported |= KIRINO_INFO_RESOURCES;
   state.satisfied = satisfied & state.requested;
+  if (!std::holds_alternative<kirino::selection::Automatic>(selection) &&
+      state.acquisition.selection.acquisition.state != KIRINO_ACQUISITION_AVAILABLE)
+    state.satisfied = 0;
   state.unsupported &= state.requested;
   if (state.format.state == KIRINO_INPUT_IDENTIFIED && state.format.outer == KIRINO_OUTER_TLV)
     state.unsupported |= state.requested & broadcast_information;
@@ -578,13 +610,17 @@ KirinoStatus KirinoAnalysisRun::step() {
         return KIRINO_OK;
       }
       classified = true;
+      if (state.acquisition.selection.acquisition.state == KIRINO_ACQUISITION_STALE) {
+        finish(KIRINO_RUN_STALE, KIRINO_UNSUPPORTED);
+        return KIRINO_OK;
+      }
+      if (state.acquisition.selection.acquisition.state == KIRINO_ACQUISITION_UNSUPPORTED) {
+        finish(KIRINO_RUN_UNSUPPORTED, KIRINO_UNSUPPORTED);
+        return KIRINO_OK;
+      }
       if ((state.satisfied & request.information) == request.information) {
         finish(KIRINO_RUN_SATISFIED, KIRINO_OK);
         return KIRINO_OK;
-      }
-      if (state.format.inner == KIRINO_INNER_MMT && request.service_id) {
-        rejected = state.requested & ~uint32_t(KIRINO_INFO_INPUT);
-        update();
       }
       if (((state.satisfied | state.unsupported) & request.information) == request.information) {
         finish(KIRINO_RUN_UNSUPPORTED, KIRINO_UNSUPPORTED);
@@ -613,6 +649,11 @@ KirinoStatus KirinoAnalysisRun::step() {
     settle();
     if (state.end != KIRINO_RUN_ACTIVE)
       return KIRINO_OK;
+    if (state.acquisition.selection.acquisition.state == KIRINO_ACQUISITION_STALE &&
+        !state.acquisition.selection.acquisition.reasons) {
+      finish(KIRINO_RUN_STALE, KIRINO_UNSUPPORTED);
+      return KIRINO_OK;
+    }
     if (resources_stale) {
       finish(KIRINO_RUN_STALE, KIRINO_OK);
       return KIRINO_OK;

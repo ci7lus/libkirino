@@ -3,6 +3,143 @@
 #include <string_view>
 using namespace si_test;
 
+static void selection_only_changes_advance_state_revision() {
+  KirinoAnalysisConfig config{};
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
+  auto consumer = analysis(&config);
+  Input wire;
+  size_t offset = 0;
+  const auto append = [&](uint16_t pid, const Bytes &section) {
+    wire.add(pid, section);
+    wire.pad();
+    CHECK_EQ(kirino_analysis_feed(consumer.get(), wire.bytes.data() + offset,
+                                  wire.bytes.size() - offset, offset),
+             KIRINO_OK);
+    offset = wire.bytes.size();
+  };
+  const auto query = [&] {
+    KirinoAcquisitionSummary summary{};
+    CHECK_EQ(kirino_analysis_query(consumer.get(), &summary), KIRINO_OK);
+    return summary;
+  };
+  append(0, pat());
+  append(0x100, pmt());
+  auto invalid = pmt();
+  invalid[6] = 1;
+  invalid.resize(invalid.size() - 4);
+  checksum(invalid);
+  append(0x100, invalid);
+  Bytes association;
+  u16(association, 100);
+  u16(association, 0xe200);
+  append(0, section(0, 42, 1, 0, 0, association));
+  append(0x200, pmt());
+  const auto available = query();
+  CHECK_EQ(available.selection.acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(available.components.reasons, KIRINO_ACQUISITION_REASON_INVALID);
+  append(0x200, invalid);
+  const auto pending = query();
+  CHECK_EQ(pending.selection.acquisition.state, KIRINO_ACQUISITION_PARTIAL);
+  CHECK_EQ(pending.selection.selected_service.value, 0u);
+  CHECK_EQ(pending.components.state, available.components.state);
+  CHECK_EQ(pending.components.reasons, available.components.reasons);
+  CHECK_EQ(pending.content_revision, available.content_revision);
+  CHECK_GT(pending.state_revision, available.state_revision);
+  append(0x200, pmt());
+  const auto recovered = query();
+  CHECK_EQ(recovered.selection.acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(recovered.selection.selected_service.value, available.selection.selected_service.value);
+  CHECK_EQ(recovered.content_revision, available.content_revision);
+  CHECK_GT(recovered.state_revision, pending.state_revision);
+}
+
+static void canonical_selection_requires_current_ts_proof() {
+  KirinoSourceIdentity *raw_identity = nullptr;
+  CHECK_EQ(kirino_source_identity_create(&raw_identity), KIRINO_OK);
+  std::unique_ptr<KirinoSourceIdentity, decltype(&kirino_source_identity_release)> identity(
+      raw_identity, kirino_source_identity_release);
+  KirinoAnalysisConfig config{};
+  config.identity = identity.get();
+  Input original;
+  original.add(0, pat());
+  original.add(0x100, pmt());
+  original.pad();
+  auto producer = analysis(&config);
+  feed(producer.get(), original);
+  auto historical = snapshot(producer.get());
+  const auto id = view(historical).services[0].id;
+  CHECK(id.value > UINT32_MAX);
+  producer.reset();
+  config.selection = {KIRINO_SERVICE_CANONICAL, {.canonical = id}};
+  config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  auto consumer = analysis(&config);
+  KirinoAcquisitionSummary summary{};
+  CHECK_EQ(kirino_analysis_query(consumer.get(), &summary), KIRINO_OK);
+  CHECK_EQ(summary.selection.acquisition.state, KIRINO_ACQUISITION_PARTIAL);
+  CHECK_EQ(summary.selection.selected_service.value, 0u);
+  KirinoObservationID reset{};
+  CHECK_EQ(kirino_analysis_begin_epoch(consumer.get(), 0, &reset), KIRINO_OK);
+  CHECK_EQ(kirino_analysis_query(consumer.get(), &summary), KIRINO_OK);
+  CHECK_EQ(summary.selection.acquisition.state, KIRINO_ACQUISITION_PARTIAL);
+  CHECK_EQ(summary.selection.observation.source.value, reset.source.value);
+  CHECK_EQ(summary.selection.observation.acquisition_epoch, reset.acquisition_epoch);
+  feed(consumer.get(), original);
+  CHECK_EQ(kirino_analysis_query(consumer.get(), &summary), KIRINO_OK);
+  CHECK_EQ(summary.selection.acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(summary.selection.selected_service.value, id.value);
+  CHECK_EQ(summary.selection.observation.acquisition_epoch, summary.observation.acquisition_epoch);
+  Input unrelated;
+  for (uint8_t number : {0, 1}) {
+    auto event = eit(number);
+    event[8] = 0;
+    event[9] = 99;
+    event.resize(event.size() - 4);
+    checksum(event);
+    unrelated.add(0x12, event);
+  }
+  auto other_service = sdt();
+  other_service[3] = 0;
+  other_service[4] = 99;
+  other_service.resize(other_service.size() - 4);
+  checksum(other_service);
+  unrelated.add(0x11, other_service);
+  unrelated.pad();
+  feed(consumer.get(), unrelated, original.bytes.size());
+  auto scoped = snapshot(consumer.get());
+  CHECK_EQ(view(scoped).event_count, 0u);
+  CHECK_EQ(view(scoped).program_count, 0u);
+  CHECK_EQ(view(scoped).service_details_count, 0u);
+  CHECK_EQ(kirino_analysis_query(consumer.get(), &summary), KIRINO_OK);
+  CHECK_EQ(summary.events.state, KIRINO_ACQUISITION_UNOBSERVED);
+  CHECK_EQ(summary.services.state, KIRINO_ACQUISITION_UNOBSERVED);
+  Input retired;
+  retired.cc[0] = 1;
+  retired.add(0, section(0, 42, 1, 0, 0, {}));
+  retired.pad();
+  feed(consumer.get(), retired, original.bytes.size() + unrelated.bytes.size());
+  CHECK_EQ(kirino_analysis_query(consumer.get(), &summary), KIRINO_OK);
+  CHECK_EQ(summary.selection.acquisition.state, KIRINO_ACQUISITION_STALE);
+  CHECK_EQ(summary.selection.selected_service.value, 0u);
+  Input replacement;
+  replacement.cc[0] = 2;
+  replacement.cc[0x100] = 1;
+  replacement.add(0, pat(2));
+  replacement.add(0x100, pmt());
+  replacement.pad();
+  feed(consumer.get(), replacement,
+       original.bytes.size() + unrelated.bytes.size() + retired.bytes.size());
+  CHECK_EQ(kirino_analysis_query(consumer.get(), &summary), KIRINO_OK);
+  CHECK_EQ(summary.selection.acquisition.state, KIRINO_ACQUISITION_STALE);
+  CHECK_EQ(view(snapshot(consumer.get())).service_count, 0u);
+  CHECK_EQ(view(historical).services[0].id.value, id.value);
+  CHECK_EQ(kirino_analysis_begin_epoch(consumer.get(), 0, &reset), KIRINO_OK);
+  CHECK_EQ(kirino_analysis_query(consumer.get(), &summary), KIRINO_OK);
+  CHECK_EQ(summary.selection.acquisition.state, KIRINO_ACQUISITION_STALE);
+  CHECK_EQ(summary.selection.selected_service.value, 0u);
+  CHECK_EQ(summary.selection.observation.acquisition_epoch, reset.acquisition_epoch);
+}
+
 static void append_component(Bytes &payload, uint16_t pid, uint8_t type, const Bytes &descriptors) {
   payload.push_back(type);
   u16(payload, uint16_t(0xe000 | pid));
@@ -263,6 +400,8 @@ void pat_conflict_test() {
 }
 
 void catalog_tests() {
+  canonical_selection_requires_current_ts_proof();
+  selection_only_changes_advance_state_revision();
   {
     Input mixed;
     mixed.add(0x11, sdt());

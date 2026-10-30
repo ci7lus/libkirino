@@ -43,8 +43,8 @@
 
     func testPreparedFileSnapshotDoesNotOpenMissingFile() throws {
       let source = try PreparedSource(
-        .file(URL(fileURLWithPath: "/does-not-exist/SENTINEL.ts")),
-        serviceID: nil, capacity: 1024)
+        PlaybackSourceContext(.file(URL(fileURLWithPath: "/does-not-exist/SENTINEL.ts"))),
+        service: .automatic, capacity: 1024)
       XCTAssertEqual(source.diagnosticSnapshot().sourceKind, "file")
       XCTAssertNil(source.diagnosticSnapshot().transportBytes)
       XCTAssertFalse(

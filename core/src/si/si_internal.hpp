@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "api/status_boundary.hpp"
+#include "catalog/service_selection.hpp"
 #include "detail/section_assembler.hpp"
 #include "detail/table_parser.hpp"
 #include "detail/time_table.hpp"
@@ -192,6 +193,21 @@ struct KirinoSISnapshot {
 namespace kirino::analysis {
 struct TSState {
   KirinoAnalysisConfig config;
+  selection::Intent selection;
+  uint16_t selected_sid = 0;
+  bool selection_retired = false;
+
+  uint16_t collection_service() const { return programs_only ? 0 : selected_sid; }
+
+  bool matches_selection(KirinoServiceID id) const {
+    const auto *canonical = std::get_if<selection::Canonical>(&selection);
+    return !canonical || (!selection_retired && canonical->value.source.value == id.source.value &&
+                          canonical->value.value == id.value);
+  }
+
+  bool accepts_service(KirinoServiceID id) const { return programs_only || matches_selection(id); }
+
+  bool accepts_ts_subject(uint16_t tsid, uint16_t sid) const;
   kirino::timing::RecordingOriginState recording_origin;
   KirinoBroadcast *broadcast = nullptr;
   std::map<uint16_t, std::unique_ptr<kirino::broadcast::BroadcastLease>> broadcast_pids;
@@ -245,6 +261,7 @@ struct TSState {
   size_t section_count() const;
   void enforce_limits() const;
   KirinoAcquisitionSummary state_summary(bool include_fragments) const;
+  KirinoServiceSelectionInfo service_selection(uint16_t sid) const;
   void refresh_state();
   void begin_epoch(uint64_t, KirinoObservationID *);
   void reset_epoch(uint64_t, KirinoObservationID);

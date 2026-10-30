@@ -99,7 +99,8 @@ final class MMTEvidenceTests: XCTestCase, @unchecked Sendable {
     let source = fixture.deletingLastPathComponent().deletingLastPathComponent()
       .appendingPathComponent("acceptance/steady.ts")
     let result = try await AnalysisRunner.run(
-      source: .file(source), request: .init(information: [.input, .services]))
+      source: PlaybackSourceContext(.file(source)),
+      request: .init(information: [.input, .services]))
     let evidence = await result.mmtEvidence()
     XCTAssertEqual(evidence.routes.state, .unsupported)
     XCTAssertEqual(evidence.mpt.state, .unsupported)

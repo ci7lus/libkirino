@@ -200,7 +200,7 @@ extension PictureInPictureTests {
       return AppleOutput(backend: backend)
     }
     let session = PlaybackSession(output: output, workerFactory: { FakeMediaWorker() })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture.ts")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture.ts"))))
     try await session.play()
     return session
   }
@@ -263,10 +263,11 @@ extension PictureInPictureTests {
     }
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
     _ = try await session.prepare(
-      .http(
-        HTTPRequest(
-          url: server.url, kind: .live,
-          headers: { ["X-Attempt": String(await headers.next())] })))
+      PlaybackSourceContext(
+        .http(
+          HTTPRequest(
+            url: server.url, kind: .live,
+            headers: { ["X-Attempt": String(await headers.next())] }))))
     let incarnation = await session.pictureInPicturePlaybackSnapshot().sourceIncarnation
     await session.pictureInPictureSetPlaying(true, sourceIncarnation: incarnation)
     await session.pictureInPictureSetPlaying(false, sourceIncarnation: incarnation)
@@ -459,7 +460,7 @@ extension PictureInPictureTests {
     let worker = FakeMediaWorker(kinds: [.audio])
     let session = PlaybackSession(
       output: await AppleOutput(backend: backend), workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     inputAssertFalse(await session.pictureInPicturePlaybackSnapshot().ended)
     try await session.play()
     await session.pause()

@@ -81,7 +81,7 @@ final class OutputIsolationTests: XCTestCase, @unchecked Sendable {
     }
     let worker = FakeMediaWorker(kinds: [.audio])
     let session = PlaybackSession(output: output, workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     _ = await session.receive(
       .media(
@@ -128,7 +128,7 @@ final class OutputIsolationTests: XCTestCase, @unchecked Sendable {
     }
     let worker = FakeMediaWorker(kinds: [.audio])
     let session = PlaybackSession(output: output, workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     let samples = try (0..<4).map { index in
       OwnedMedia(

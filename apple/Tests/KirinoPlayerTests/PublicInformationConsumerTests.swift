@@ -26,7 +26,7 @@ final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let session = await PlaybackSession()
     _ = try await session.prepare(
-      .file(root.appendingPathComponent(".local/fixtures/p5-captions.ts")))
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/p5-captions.ts"))))
     let observation = try await session.observeInformation([.tracks, .input])
     var iterator = observation.makeAsyncIterator()
     _ = try await iterator.next()
@@ -44,7 +44,7 @@ final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let session = await PlaybackSession()
     let catalog = try await session.prepare(
-      .file(root.appendingPathComponent(".local/fixtures/p5-captions.ts")))
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/p5-captions.ts"))))
     let caption = try XCTUnwrap(catalog.tracks.first { $0.kind == .caption })
     XCTAssertEqual(caption.captionPlane, .caption)
     XCTAssertEqual(caption.dataComponentID, 8)
@@ -61,7 +61,8 @@ final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
     let subscription = try await session.observeInformation([.caption(.normal)])
     var notifications = subscription.makeAsyncIterator()
     _ = try await session.prepare(
-      .file(root.appendingPathComponent(".local/fixtures/group2-captions.ts")))
+      PlaybackSourceContext(
+        .file(root.appendingPathComponent(".local/fixtures/group2-captions.ts"))))
     try await session.setVolume(2)
     try await session.setCaptionSettings(CaptionSettings(language: .tag(0)), for: .caption)
     try await session.setCaptionSettings(CaptionSettings(language: .tag(1)), for: .superimpose)
@@ -119,7 +120,7 @@ final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
     defer { try? FileManager.default.removeItem(at: file) }
     let session = await PlaybackSession()
     do {
-      _ = try await session.prepare(.file(file))
+      _ = try await session.prepare(PlaybackSourceContext(.file(file)))
       XCTFail("TLV started playback")
     } catch {}
     let input = await session.inputInformation()
@@ -131,7 +132,7 @@ final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(services.state, .unsupported)
     XCTAssertEqual(tracks.state, .unsupported)
     let independent = try await AnalysisRunner.run(
-      source: .file(file), request: .init(information: [.services, .tracks]))
+      source: PlaybackSourceContext(.file(file)), request: .init(information: [.services, .tracks]))
     let independentSI = await independent.serviceInformation()
     let independentTracks = await independent.trackInformation()
     XCTAssertEqual(independentSI.state, .unsupported)

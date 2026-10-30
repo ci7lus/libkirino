@@ -58,7 +58,7 @@ private func elapsedMilliseconds(_ begin: ContinuousClock.Instant) -> Double {
     let begin = ContinuousClock.now
     await session.setBroadcastRequest(.init(information: [.catalog, .resources]))
     await session.setMuted(!options.audible)
-    _ = try await session.prepare(.file(options.fixture))
+    _ = try await session.prepare(PlaybackSourceContext(.file(options.fixture)))
     let window = show(session)
     _ = window
     try await session.play()
@@ -168,7 +168,7 @@ private func elapsedMilliseconds(_ begin: ContinuousClock.Instant) -> Double {
     report.runtimeImages = try runtimeImages()
     await session.setBroadcastRequest(.init(information: [.catalog, .resources]))
     await session.setMuted(false)
-    _ = try await session.prepare(.file(options.fixture))
+    _ = try await session.prepare(PlaybackSourceContext(.file(options.fixture)))
     let window = show(session)
     report.windowID = window.windowNumber
     report.status = "ready"
@@ -292,7 +292,7 @@ private struct BroadcastObservationReport: Encodable {
   do {
     await session.setBroadcastRequest(.init(information: [.catalog, .resources, .events]))
     await session.setMuted(!options.audible)
-    _ = try await session.prepare(.file(options.fixture))
+    _ = try await session.prepare(PlaybackSourceContext(.file(options.fixture)))
     let window = show(session)
     window.level = .normal
     window.orderBack(nil)
@@ -327,7 +327,7 @@ private struct BroadcastObservationReport: Encodable {
       }
       if current.state == .ended {
         report.replays += 1
-        _ = try await session.prepare(.file(options.fixture))
+        _ = try await session.prepare(PlaybackSourceContext(.file(options.fixture)))
         try await session.play()
         previous = await session.observation()
       } else {

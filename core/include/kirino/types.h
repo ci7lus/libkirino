@@ -37,6 +37,21 @@ typedef struct {
   uint64_t value;
 } KirinoServiceID;
 
+typedef enum {
+  KIRINO_SERVICE_AUTOMATIC = 0,
+  KIRINO_SERVICE_TS,
+  KIRINO_SERVICE_CANONICAL
+} KirinoServiceSelectorKind;
+
+typedef struct {
+  uint32_t kind; /* KirinoServiceSelectorKind; invalid tags are rejected. */
+
+  union {
+    uint16_t ts_service_id;
+    KirinoServiceID canonical;
+  } value;
+} KirinoServiceSelector;
+
 typedef struct {
   KirinoSourceID source;
   uint64_t value;

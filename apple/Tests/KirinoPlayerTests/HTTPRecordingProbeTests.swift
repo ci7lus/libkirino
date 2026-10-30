@@ -37,7 +37,8 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
     let segment = 128 * 1024
     let server = try HTTPFixtureServer(.range, size: 4 * unit, maximumRangeBytes: segment)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(.init(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
     let primary = try await prepared.open(purpose: .prepare)
     defer { primary.driver.cancel() }
     let probe = try await prepared.openDurationProbe(for: primary)
@@ -81,7 +82,8 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
     let unit = 1024 * 1024
     let server = try HTTPFixtureServer(.range, size: 20 * unit)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     let primary = try await prepared.open(purpose: .prepare)
     let probe = try await prepared.openDurationProbe(for: primary)
     defer {
@@ -118,7 +120,8 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
     let unit = 1024 * 1024
     let server = try HTTPFixtureServer(.range, size: 4 * unit)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     let primary = try await prepared.open(purpose: .prepare)
     let probe = try await prepared.openDurationProbe(for: primary)
     defer {
@@ -153,7 +156,8 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
     let unit = 1024 * 1024
     let server = try HTTPFixtureServer(.range, size: 4 * unit)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     let primary = try await prepared.open(purpose: .prepare)
     let probe = try await prepared.openDurationProbe(for: primary)
     defer {
@@ -182,7 +186,8 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
       let unit = 1024 * 1024
       let server = try HTTPFixtureServer(.range, size: 4 * unit, responseModes: [3: mode])
       defer { server.stop() }
-      let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+      let prepared = try PreparedSource(
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
       let primary = try await prepared.open(purpose: .prepare)
       let probe = try await prepared.openDurationProbe(for: primary)
       defer {
@@ -215,7 +220,8 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
     let unit = 1024 * 1024
     let server = try HTTPFixtureServer(.range, size: 4 * unit, responseModes: [2: .overlongRange])
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     let primary = try await prepared.open(purpose: .prepare)
     let probe = try await prepared.openDurationProbe(for: primary)
     defer {
@@ -242,7 +248,8 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
         .range, size: 4 * unit,
         responseModes: [3: mode])
       defer { server.stop() }
-      let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+      let prepared = try PreparedSource(
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
       let primary = try await prepared.open(purpose: .prepare)
       let probe = try await prepared.openDurationProbe(for: primary)
       defer {
@@ -273,7 +280,7 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
         let server = try HTTPFixtureServer(mode, size: 1_200_000)
         defer { server.stop() }
         let prepared = try PreparedSource(
-          .http(HTTPRequest(url: server.url, kind: .recording)),
+          PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))),
           buffering: cached
             ? .init(buffers: .init(pastBufferBytes: 1024 * 1024, futureBufferBytes: 65536)) : nil)
         let primary = try await prepared.open(purpose: .prepare)
@@ -310,7 +317,7 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
       let server = try HTTPFixtureServer(.range, size: 2 * 1024 * 1024)
       defer { server.stop() }
       let prepared = try PreparedSource(
-        .http(HTTPRequest(url: server.url, kind: .recording)),
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))),
         buffering: cached
           ? .init(
             buffers: .init(
@@ -337,7 +344,7 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
     let server = try HTTPFixtureServer(.rangeDelayed, size: 2 * 1024 * 1024)
     defer { server.stop() }
     let prepared = try PreparedSource(
-      .http(HTTPRequest(url: server.url, kind: .recording)), capacity: 4096)
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))), capacity: 4096)
     let primary = try await prepared.open(purpose: .prepare)
     let http = try XCTUnwrap(primary.driver as? HTTPInput)
     let probe = try await prepared.openDurationProbe(for: primary)
@@ -361,7 +368,8 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
   func testTailRereadUsesOneBoundedRequestAndDoesNotSeekPrimary() async throws {
     let server = try HTTPFixtureServer(.range, size: 2 * 1024 * 1024)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     let primary = try await prepared.open(purpose: .prepare)
     let probe = try await prepared.openDurationProbe(for: primary)
     XCTAssertEqual(try read(probe.driver, count: 65536), server.body.prefix(65536))
@@ -395,7 +403,8 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
   func testOverlappingTailUsesExplicitEndSeekAndOneValidatedResponse() async throws {
     let server = try HTTPFixtureServer(.noValidator, size: 2 * 1024 * 1024)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     let primary = try await prepared.open(purpose: .prepare)
     let probe = try await prepared.openDurationProbe(for: primary)
     XCTAssertEqual(try read(probe.driver, count: 65536), server.body.prefix(65536))
@@ -419,7 +428,8 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
   func testSmallResourceHeadIncludesBytesAfter512KiBWithoutTail() async throws {
     let server = try HTTPFixtureServer(.range, size: 800000)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     let primary = try await prepared.open(purpose: .prepare)
     let probe = try await prepared.openDurationProbe(for: primary)
     XCTAssertEqual(try read(probe.driver, count: server.body.count), server.body)
@@ -481,7 +491,7 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
       let server = try HTTPFixtureServer(.noValidator, size: 2 * 1024 * 1024)
       defer { server.stop() }
       let prepared = try PreparedSource(
-        .http(HTTPRequest(url: server.url, kind: .recording)),
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))),
         buffering: cached
           ? .init(
             buffers: .init(
@@ -518,7 +528,8 @@ final class HTTPRecordingProbeTests: XCTestCase, @unchecked Sendable {
   func testUnverifiedInputBorrowsHeadWithoutChangingIdentityOrDisturbingPrimary() async throws {
     let server = try HTTPFixtureServer(.noValidator)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     let primary = try await prepared.open(purpose: .prepare)
     let probe = try await prepared.openDurationProbe(for: primary)
     XCTAssertEqual(primary.identityEvidence.confidence, .uncertain)

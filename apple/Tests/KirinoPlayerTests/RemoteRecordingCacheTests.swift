@@ -17,7 +17,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
       configuration: .init(
         buffers: .init(
           pastBufferBytes: data.count * 2, futureBufferBytes: 188 * 32)),
-      capacity: 4096, serviceID: nil)
+      capacity: 4096, service: .automatic)
     let first = try await owner.openFresh()
     _ = try readToEnd(first.driver)
     first.driver.cancel()
@@ -32,7 +32,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     let server = try HTTPFixtureServer(.range, body: data)
     defer { server.stop() }
     let prepared = try PreparedSource(
-      .http(HTTPRequest(url: server.url, kind: .recording)),
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))),
       buffering: .init(buffers: .init(pastBufferBytes: data.count * 2, futureBufferBytes: 188 * 32))
     )
     let first = try await prepared.open(purpose: .prepare)
@@ -68,7 +68,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
         headers: { await headers.next() }), identity: identity,
       configuration: .init(
         buffers: .init(pastBufferBytes: data.count * 2, futureBufferBytes: 188 * 32)),
-      capacity: 4096, serviceID: nil)
+      capacity: 4096, service: .automatic)
     let opened = try await owner.openFresh()
     let first = try readExactly(opened.driver, count: data.count / 2 / 188 * 188)
     opened.driver.cancel()
@@ -96,7 +96,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
       request: HTTPRequest(url: server.url, kind: .recording),
       identity: SourceIdentity(),
       configuration: .init(buffers: .init(pastBufferBytes: 188 * 4, futureBufferBytes: 188 * 32)),
-      capacity: 4096, serviceID: nil)
+      capacity: 4096, service: .automatic)
     let opened = try await owner.openFresh()
     _ = try readToEnd(opened.driver)
     opened.driver.cancel()
@@ -128,7 +128,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
       server.stop()
     }
     let catalog = try await session.prepare(
-      .http(HTTPRequest(url: server.url, kind: .recording)),
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))),
       buffering: .init(pastBufferBytes: data.count * 2, futureBufferBytes: data.count))
     XCTAssertTrue(catalog.seekable)
     inputAssertTrue(await session.dvrSession == nil)
@@ -170,7 +170,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
       server.stop()
     }
     _ = try await session.prepare(
-      .http(HTTPRequest(url: server.url, kind: .recording)),
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))),
       buffering: .init(pastBufferBytes: data.count * 2, futureBufferBytes: data.count))
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(5)
@@ -229,7 +229,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
       PlaybackBufferConfiguration(pastBufferBytes: 188 * 64, futureBufferBytes: 188 * 32),
       .init(pastBufferBytes: 0, futureBufferBytes: 188 * 32),
     ] {
-      _ = try await session.prepare(.file(url), buffering: buffers)
+      _ = try await session.prepare(PlaybackSourceContext(.file(url)), buffering: buffers)
       inputAssertTrue(await session.dvrSession == nil)
       await session.stop()
     }
@@ -247,7 +247,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     }
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
     _ = try await session.prepare(
-      .http(HTTPRequest(url: server.url, kind: .live)),
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))),
       buffering: .init(pastBufferBytes: data.count * 2, futureBufferBytes: data.count))
     let preparedOwner = await session.dvrSession
     let owner = try XCTUnwrap(preparedOwner)
@@ -265,7 +265,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
       request: HTTPRequest(url: server.url, kind: .recording),
       identity: SourceIdentity(),
       configuration: .init(buffers: .init(pastBufferBytes: 188 * 4, futureBufferBytes: 0)),
-      capacity: 4096, serviceID: nil)
+      capacity: 4096, service: .automatic)
     let initial = try await owner.openFresh()
     _ = try readToEnd(initial.driver)
     initial.driver.cancel()

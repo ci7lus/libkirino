@@ -43,7 +43,7 @@ final class DualMonoCatalogTests: XCTestCase, @unchecked Sendable {
     enum Mode {
       case original, main, sub
     }
-    let source = try PreparedSource(.file(fixture("broadcast_dual_mono")))
+    let source = try PreparedSource(PlaybackSourceContext(.file(fixture("broadcast_dual_mono"))))
     let worker = MediaWorker()
     let acknowledgements = DualMonoAcknowledgements()
     let selections = worker.events.consumeSelectionResults { acknowledgements.record($0) }
@@ -56,7 +56,7 @@ final class DualMonoCatalogTests: XCTestCase, @unchecked Sendable {
       selections.cancel()
       worker.cancel()
     }
-    worker.start(source: source, purpose: .prepare, serviceID: nil, generation: 1)
+    worker.start(source: source, purpose: .prepare, service: .automatic, generation: 1)
     var mode = Mode.original
     var trackID: PlaybackTrackID?
     var dualMonoTrack: PlaybackTrack?
@@ -154,7 +154,7 @@ final class DualMonoCatalogTests: XCTestCase, @unchecked Sendable {
   }
 
   func testStereoCatalogNeverAdvertisesDualMono() async throws {
-    let source = try PreparedSource(.file(fixture("avc_stereo")))
+    let source = try PreparedSource(PlaybackSourceContext(.file(fixture("avc_stereo"))))
     let worker = MediaWorker()
     let selections = worker.events.consumeSelectionResults()
     let watchdog = Task {
@@ -166,7 +166,7 @@ final class DualMonoCatalogTests: XCTestCase, @unchecked Sendable {
       selections.cancel()
       worker.cancel()
     }
-    worker.start(source: source, purpose: .prepare, serviceID: nil, generation: 1)
+    worker.start(source: source, purpose: .prepare, service: .automatic, generation: 1)
     var audioFrames = 0
     var stereoObserved = false
     var ended = false

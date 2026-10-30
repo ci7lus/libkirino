@@ -9,7 +9,7 @@
 namespace kirino::analysis {
 namespace {
 KirinoAnalysisConfig normalize(KirinoAnalysisConfig c) {
-  if (c.service_id || (c.mode != KIRINO_ANALYSIS_FINITE && c.mode != KIRINO_ANALYSIS_CONTINUOUS))
+  if (c.mode != KIRINO_ANALYSIS_FINITE && c.mode != KIRINO_ANALYSIS_CONTINUOUS)
     throw api::Error{KIRINO_INVALID_DATA};
   if (!c.max_bytes)
     c.max_bytes = 1024 * 1024;
@@ -100,6 +100,7 @@ uint64_t ntp(const std::array<uint8_t, 48> &header, size_t offset) {
 struct Projection {
   std::unique_ptr<Reservation> reservation;
   std::shared_ptr<const mmt::Information> root;
+  std::optional<KirinoServiceID> selected;
   std::vector<KirinoSIServiceView> services;
   std::vector<KirinoSIComponentView> components;
   std::vector<KirinoSIServiceDetailsView> descriptions;
@@ -123,7 +124,8 @@ size_t add(size_t a, size_t n, size_t width = 1) {
 }
 
 std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information> root,
-                                          const std::shared_ptr<Budget> &budget) {
+                                          const std::shared_ptr<Budget> &budget,
+                                          std::optional<KirinoServiceID> selected) {
   size_t services = 0, components = 0, descriptions = 0, programs = 0, events = 0, items = 0,
          genres = 0;
   size_t flows = 0, ntps = 0, mpts = 0, assets = 0, timestamps = 0, extended = 0;
@@ -171,6 +173,7 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
   auto out = std::make_shared<Projection>();
   out->reservation = std::move(reservation);
   out->root = std::move(root);
+  out->selected = selected;
   out->services.reserve(services);
   out->components.reserve(components);
   out->descriptions.reserve(descriptions);
@@ -188,6 +191,8 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
     return out;
   if (const auto &inventory = out->root->inventory) {
     for (const auto &s : inventory->services) {
+      if (selected && s.id.value != selected->value)
+        continue;
       const auto begin = out->components.size();
       for (const auto &t : inventory->tracks) {
         if (t->data.description.service.value != s.id.value)
@@ -229,6 +234,9 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
       KirinoSIServiceDetailsView v{};
       v.subject = subject(table->source, s.service_id);
       v.association = mmt::associate(*out->root, table->source, s.service_id, table->version, 1);
+      if (selected && (v.association.state != KIRINO_SI_ASSOCIATION_BOUND ||
+                       v.association.service.value != selected->value))
+        continue;
       v.source = source(table->source);
       v.service_type = s.service_type;
       v.has_service_type = true;
@@ -250,6 +258,9 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
       program.source = source(p->subject.source);
       program.association = mmt::associate(*out->root, p->subject.source, p->subject.service_id,
                                            p->version, uint8_t(1u << section->number));
+      if (selected && (program.association.state != KIRINO_SI_ASSOCIATION_BOUND ||
+                       program.association.service.value != selected->value))
+        continue;
       program.following = section->number == 1;
       program.has_publication = true;
       program.version = p->version;
@@ -397,9 +408,9 @@ struct MMTState::Impl {
     const auto status = next_acquisition(*identity, observation);
     if (status != KIRINO_OK)
       throw api::Error{status};
-    parser =
-        std::make_unique<mmt::Parser>(observation, identity->catalog, observation.acquisition_epoch,
-                                      parser_budget, mmt::Collection::information);
+    parser = std::make_unique<mmt::Parser>(
+        observation, identity->catalog, observation.acquisition_epoch, parser_budget,
+        mmt::Collection::information, selection::parse(config.selection));
   }
 
   bool ended() const { return phase == Phase::finished || phase == Phase::incomplete_eof; }
@@ -565,6 +576,52 @@ KirinoAcquisitionSummary MMTState::summary() const {
   v.events = state.events;
   v.clock = state.clock;
   v.clock_mapping = state.clock_mapping;
+  v.selection = a.parser->selection_info();
+  if (a.config.selection.kind == KIRINO_SERVICE_CANONICAL) {
+    v.inventory = v.components = v.services = v.events = v.selection.acquisition;
+    if (v.selection.acquisition.state == KIRINO_ACQUISITION_AVAILABLE && a.root) {
+      const auto selected = v.selection.selected_service;
+      const bool tracks =
+          a.root->inventory &&
+          std::any_of(a.root->inventory->tracks.begin(), a.root->inventory->tracks.end(),
+                      [&](const auto &track) {
+                        return track->data.description.service.value == selected.value;
+                      });
+      v.components = {tracks ? KIRINO_ACQUISITION_AVAILABLE : KIRINO_ACQUISITION_ABSENT, 0};
+      v.services = v.events = {};
+      const auto merge = [](KirinoAcquisitionItem &out, KirinoAcquisitionItem item) {
+        const bool degraded =
+            item.state == KIRINO_ACQUISITION_PARTIAL || item.state == KIRINO_ACQUISITION_STALE;
+        if (out.state == KIRINO_ACQUISITION_UNOBSERVED ||
+            item.state == KIRINO_ACQUISITION_UNSUPPORTED ||
+            (out.state != KIRINO_ACQUISITION_UNSUPPORTED && degraded) ||
+            (item.state == KIRINO_ACQUISITION_AVAILABLE && out.state == KIRINO_ACQUISITION_ABSENT))
+          out.state = item.state;
+        out.reasons |= item.reasons;
+      };
+      const auto bound = [&](KirinoSIAssociationView association) {
+        return association.state == KIRINO_SI_ASSOCIATION_BOUND &&
+               association.service.value == selected.value;
+      };
+      for (const auto &table : a.root->descriptions)
+        for (const auto &service : table->services)
+          if (bound(mmt::associate(*a.root, table->source, service.service_id, table->version, 1)))
+            merge(v.services, a.parser->service_state(table->source));
+      for (const auto &program : a.root->programs)
+        if (bound(mmt::associate(*a.root, program->subject.source, program->subject.service_id,
+                                 program->version, 3))) {
+          auto item = a.parser->program_state(program->subject);
+          if (item.state == KIRINO_ACQUISITION_AVAILABLE && !program->present->event &&
+              !program->following->event)
+            item.state = KIRINO_ACQUISITION_ABSENT;
+          merge(v.events, item);
+        }
+    }
+  }
+  if (!a.current_parser()) {
+    v.selection.selected_service = {};
+    v.selection.acquisition = {KIRINO_ACQUISITION_STALE, state.inventory.reasons};
+  }
   v.finished = a.ended();
   v.terminal_status = a.terminal;
   return v;
@@ -593,8 +650,12 @@ KirinoSISnapshot *MMTState::snapshot() {
   out->reservation =
       std::make_unique<Reservation>(a.budget, Usage{0, 0, sizeof(KirinoSISnapshot) + 64, 1});
   const auto &state = a.acquired;
-  if (!a.projection || a.projection->root != a.root)
-    a.projection = project(a.root, a.budget);
+  const auto selected = a.config.selection.kind == KIRINO_SERVICE_CANONICAL
+                            ? std::optional(summary().selection.selected_service)
+                            : std::nullopt;
+  if (!a.projection || a.projection->root != a.root ||
+      (selected && (!a.projection->selected || a.projection->selected->value != selected->value)))
+    a.projection = project(a.root, a.budget, selected);
   out->mmt_projection = a.projection;
   const auto &p = *a.projection;
   auto &v = out->view;
@@ -607,11 +668,14 @@ KirinoSISnapshot *MMTState::snapshot() {
   programs->reservation = std::make_unique<Reservation>(a.budget, Usage{0, charge, charge, 0});
   programs->programs = p.programs;
   if (p.root)
-    for (size_t i = 0; i < p.root->programs.size(); ++i) {
+    for (const auto &original : p.root->programs) {
       const auto acquisition =
-          a.current_parser() ? a.parser->program_state(p.root->programs[i]->subject) : state.events;
-      programs->programs[i * 2].acquisition = programs->programs[i * 2 + 1].acquisition =
-          acquisition;
+          a.current_parser() ? a.parser->program_state(original->subject) : state.events;
+      for (auto &program : programs->programs)
+        if (program.source.value.mmt.context_id == original->subject.source.context_id &&
+            program.source.value.mmt.packet_id == original->subject.source.packet_id &&
+            program.subject.value.mmt.service_id == original->subject.service_id)
+          program.acquisition = acquisition;
     }
   out->roster = std::move(programs);
   v.programs = out->roster->programs.data();

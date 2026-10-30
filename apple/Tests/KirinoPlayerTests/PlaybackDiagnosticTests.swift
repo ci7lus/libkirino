@@ -36,7 +36,8 @@ final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
       (4 << 20) - Int(used) - 512, operation: .reserve, stage: .reserve)
     let worker = MediaWorker()
     worker.start(
-      source: PreparedSource(dvr: payload), purpose: .dvrPlayback, serviceID: 100, generation: 77)
+      source: PreparedSource(dvr: payload), purpose: .dvrPlayback, service: .ts(serviceID: 100),
+      generation: 77)
     var diagnostic: PlaybackDiagnostic?
     for await event in worker.events {
       if case .failed(_, _, let value) = event {
@@ -82,7 +83,7 @@ final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
       return AppleOutput(backend: backend)
     }
     let session = PlaybackSession(output: output, workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     let diagnostic = PlaybackDiagnostic(
       nativeStatus: KIRINO_NO_MEMORY,
@@ -126,7 +127,7 @@ final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
     let stream = await session.events()
     do {
-      _ = try await session.prepare(.file(url))
+      _ = try await session.prepare(PlaybackSourceContext(.file(url)))
       XCTFail("invalid transport was admitted")
     } catch {}
     var iterator = stream.makeAsyncIterator()
@@ -169,7 +170,7 @@ final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
       let session = PlaybackSession(
         output: await AppleOutput(backend: backend),
         workerFactory: { FakeMediaWorker() })
-      _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+      _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
       let generation = await session.generation
       let stream = await session.events()
       let observed = Task<PlaybackDiagnostic?, Never> {
@@ -201,9 +202,9 @@ final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
       return AppleOutput(backend: backend)
     }
     let session = PlaybackSession(output: output, workerFactory: { FakeMediaWorker() })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let old = await session.generation
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture2")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture2"))))
     _ = await session.receive(
       .failed(
         .failed(code: 8), generation: old,

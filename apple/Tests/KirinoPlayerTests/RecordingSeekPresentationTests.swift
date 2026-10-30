@@ -16,7 +16,8 @@ final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
     ])
     let (output, backend) = await Self.output()
     let session = PlaybackSession(output: output, workerFactory: { workers.next() })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     var summary = KirinoAcquisitionSummary()
     summary.observation = .init(source: .init(value: catalog.sourceID.value), acquisition_epoch: 1)
     var nativeTime = KirinoRecordingTimeInfo()
@@ -69,7 +70,7 @@ final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
       (0..<3).map { _ in FakeMediaWorker(kinds: [.video]) })
     let (output, backend) = await Self.output()
     let session = PlaybackSession(output: output, workerFactory: { workers.next() })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let original = await session.generation
     let a = try Self.frame(generation: original, value: 40, pts: 1)
     _ = await session.receive(.media(a, generation: original))
@@ -100,7 +101,7 @@ final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
       (0..<3).map { _ in FakeMediaWorker(kinds: [.video]) })
     let (output, backend) = await Self.output()
     let session = PlaybackSession(output: output, workerFactory: { workers.next() })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let original = await session.generation
     let a = try Self.frame(generation: original, value: 40, pts: 1)
     _ = await session.receive(.media(a, generation: original))
@@ -138,7 +139,7 @@ final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
     ])
     let (output, backend) = await Self.output()
     let session = PlaybackSession(output: output, workerFactory: { workers.next() })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let original = await session.generation
     let a = try Self.frame(generation: original, value: 40, pts: 1)
     _ = await session.receive(.media(a, generation: original))
@@ -162,7 +163,7 @@ final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
       (0..<2).map { _ in FakeMediaWorker(kinds: [.video]) })
     let (output, backend) = await Self.output()
     let session = PlaybackSession(output: output, workerFactory: { workers.next() })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let original = await session.generation
     let a = try Self.frame(generation: original, value: 40, pts: 1)
     _ = await session.receive(.media(a, generation: original))
@@ -216,7 +217,7 @@ final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
       }
     }
     XCTAssertTrue(didEnter)
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let original = await session.generation
     let a = try Self.frame(generation: original, value: 40, pts: 1)
     _ = await session.receive(.media(a, generation: original))
@@ -254,7 +255,7 @@ final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
     ])
     let (output, backend) = await Self.output()
     let session = PlaybackSession(output: output, workerFactory: { workers.next() })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let original = await session.generation
     let a = try Self.frame(generation: original, value: 40, pts: 1)
     _ = await session.receive(.media(a, generation: original))

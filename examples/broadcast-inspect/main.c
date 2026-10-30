@@ -144,7 +144,10 @@ int main(int argc, char **argv) {
   signal(SIGINT, cancel);
   signal(SIGTERM, cancel);
   KirinoAnalysisConfig config = {0};
-  config.service_id = (uint16_t)service;
+  if (service) {
+    config.selection.kind = KIRINO_SERVICE_TS;
+    config.selection.value.ts_service_id = (uint16_t)service;
+  }
   config.max_input_bytes = max_bytes;
   KirinoAnalysis *analysis = NULL;
   KirinoBroadcast *broadcast = NULL;

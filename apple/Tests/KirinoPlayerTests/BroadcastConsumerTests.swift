@@ -41,14 +41,15 @@ final class BroadcastConsumerTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
     await session.setBroadcastRequest(.init(information: [.catalog, .resources, .events]))
-    _ = try await session.prepare(.file(url))
+    _ = try await session.prepare(PlaybackSourceContext(.file(url)))
     let first = try await current(session)
     let key = try XCTUnwrap(first.modules.first?.key)
     let service = try XCTUnwrap(first.catalog?.services.first?.serviceID)
     let owned = try await session.module(key)
     _ = try await session.seek(toElapsed: PlaybackTime(value: 0, timescale: 1))
     try await reject(key, in: session)
-    _ = try await session.prepare(.file(url), service: .ts(serviceID: service))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.file(url)), service: .ts(serviceID: service))
     let next = try await current(session)
     XCTAssertNotEqual(next.modules.first?.key.observation, key.observation)
     try await reject(key, in: session)
@@ -63,7 +64,8 @@ final class BroadcastConsumerTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
     await session.setBroadcastRequest(.init(information: [.catalog, .resources, .events]))
-    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     try await session.play()
     let first = try await current(session)
     let old = try XCTUnwrap(first.modules.first?.key)

@@ -32,7 +32,7 @@ extension PictureInPictureSeekTests {
     await OutputActor.run { backend.autoComplete = true }
     let session = PlaybackSession(
       output: await AppleOutput(backend: backend), workerFactory: { FakeMediaWorker() })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture.ts")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture.ts"))))
     let initial = await session.pictureInPicturePlaybackSnapshot()
     let gate = PictureInPictureSnapshotGate(expectation(description: "snapshot reads clock"))
     defer { gate.release() }
@@ -74,7 +74,8 @@ extension PictureInPictureSeekTests {
     let workers = PictureInPictureWorkers([FakeMediaWorker(kinds: kinds), reopened])
     let session = PlaybackSession(
       output: await AppleOutput(backend: backend), workerFactory: { workers.next() })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture.ts")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture.ts"))))
     let known = SeekTimeRange(
       evidence: .containerTiming,
       start: PlaybackTime(value: 10, timescale: 1),
@@ -151,7 +152,8 @@ extension PictureInPictureSeekTests {
     ])
     let session = PlaybackSession(
       output: await AppleOutput(backend: backend), workerFactory: { workers.next() })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture.ts")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture.ts"))))
     let capabilities = InputCapabilitySnapshot(
       sourceID: catalog.sourceID, revision: 2, finite: true, reopenable: true,
       byteLength: catalog.capabilities.byteLength, byteSeek: .available, timeSeek: .available,

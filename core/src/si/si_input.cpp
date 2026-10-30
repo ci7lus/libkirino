@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "broadcast/collector.hpp"
 #include "catalog/catalog_internal.hpp"
+#include "catalog/service_selection.hpp"
 #include "input/input_internal.hpp"
 #include "si_internal.hpp"
 #include "timing/clock_map.hpp"
@@ -9,7 +10,7 @@
 using namespace kirino::analysis;
 
 TSState::TSState(KirinoAnalysisConfig c, TSState *borrowed, std::shared_ptr<Budget> shared)
-    : config(c), assembler({188, 4096, 405, 16}) {
+    : config(c), selection(kirino::selection::parse(c.selection)), assembler({188, 4096, 405, 16}) {
   programs_only = borrowed != nullptr;
   owns_roster = !borrowed;
   if (config.mode != KIRINO_ANALYSIS_FINITE && config.mode != KIRINO_ANALYSIS_CONTINUOUS)
@@ -49,6 +50,16 @@ TSState::TSState(KirinoAnalysisConfig c, TSState *borrowed, std::shared_ptr<Budg
       throw kirino::api::Error{status};
     owner.reset(created);
   }
+  if (const auto *sid = std::get_if<kirino::selection::TSSid>(&selection))
+    selected_sid = sid->value;
+  else if (const auto *canonical = std::get_if<kirino::selection::Canonical>(&selection)) {
+    if (canonical->value.source.value != owner->id.value)
+      throw kirino::api::Error{KIRINO_SOURCE_CHANGED};
+    const auto key = owner->catalog->ts_service_key(canonical->value);
+    if (!key)
+      throw kirino::api::Error{KIRINO_UNSUPPORTED};
+    selected_sid = key->sid;
+  }
   if (borrowed) {
     summary.observation = borrowed->summary.observation;
     roster_owner = borrowed->roster_owner;
@@ -59,7 +70,7 @@ TSState::TSState(KirinoAnalysisConfig c, TSState *borrowed, std::shared_ptr<Budg
     roster_owner = summary.observation.acquisition_epoch;
     owner->catalog->attach(roster_owner);
   }
-  recording_origin.initialize(summary.observation, config.service_id, budget);
+  recording_origin.initialize(summary.observation, selected_sid, budget);
   try {
     if (config.observe_clock && !programs_only) {
       try {
@@ -74,6 +85,8 @@ TSState::TSState(KirinoAnalysisConfig c, TSState *borrowed, std::shared_ptr<Budg
     throw;
   }
   identity = owner.release();
+  summary.selection = {
+      {KIRINO_ACQUISITION_PARTIAL, KIRINO_ACQUISITION_REASON_INCOMPLETE}, {}, summary.observation};
 }
 
 TSState::~TSState() {
@@ -82,6 +95,10 @@ TSState::~TSState() {
   if (owns_roster)
     identity->catalog->detach(roster_owner);
   kirino_source_identity_release(identity);
+}
+
+bool TSState::accepts_ts_subject(uint16_t tsid, uint16_t sid) const {
+  return accepts_service(identity->catalog->service(roster_owner, {tsid, sid}));
 }
 
 size_t TSState::retained_bytes() const {
@@ -221,10 +238,10 @@ void TSState::observe(std::span<const uint8_t> packet, uint64_t offset) {
       kind = 3;
     else if (pid == 0x14 && (id == 0x70 || id == 0x73))
       kind = 4;
-    if (kind && (*kind == 1 || *kind == 3) && config.service_id && fragment.size() >= 5) {
+    if (kind && (*kind == 1 || *kind == 3) && collection_service() && fragment.size() >= 5) {
       auto sid = uint16_t((std::to_integer<uint16_t>(fragment[3]) << 8) |
                           std::to_integer<uint16_t>(fragment[4]));
-      if (sid != config.service_id)
+      if (sid != collection_service())
         kind.reset();
     }
   }
@@ -285,6 +302,7 @@ void TSState::reset_epoch(uint64_t offset, KirinoObservationID next) {
   broadcast_time = {};
   finished = false;
   terminal = KIRINO_OK;
+  refresh_state();
 }
 
 void TSState::reclaim(unsigned stage) {
@@ -308,8 +326,8 @@ void TSState::reclaim(unsigned stage) {
     }
     bool unused = (key.id == 0 && (!current_pat || key != *current_pat)) ||
                   (key.id == 2 && !pmt_pids.contains(key.pid)) ||
-                  ((key.id == 2 || key.id == 0x4e || key.id == 0x4f) && config.service_id &&
-                   key.extension != config.service_id);
+                  ((key.id == 2 || key.id == 0x4e || key.id == 0x4f) && collection_service() &&
+                   key.extension != collection_service());
     if (stage == 1 && !unused) {
       ++it;
       continue;
@@ -460,6 +478,18 @@ void TSState::update_broadcast_subscriptions() {
 }
 
 KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig config, std::shared_ptr<Budget> budget) {
+  const auto intent = kirino::selection::parse(config.selection);
+  if (const auto *canonical = std::get_if<kirino::selection::Canonical>(&intent)) {
+    if (!config.identity || config.identity->id.value != canonical->value.source.value)
+      throw kirino::api::Error{KIRINO_SOURCE_CHANGED};
+    const auto transport = config.identity->catalog->service_transport(canonical->value);
+    if (transport == KIRINO_TRANSPORT_UNKNOWN)
+      throw kirino::api::Error{KIRINO_UNSUPPORTED};
+    if (config.transport == KIRINO_TRANSPORT_UNKNOWN)
+      config.transport = transport;
+    else if (config.transport != transport)
+      throw kirino::api::Error{KIRINO_UNSUPPORTED};
+  }
   switch (config.transport) {
   case KIRINO_TRANSPORT_UNKNOWN:
   case KIRINO_TRANSPORT_TS:

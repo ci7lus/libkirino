@@ -37,12 +37,12 @@ static void seed_rejects_foreign_source_service_and_feed_started() {
   auto foreign = analysis_clock();
   CHECK_EQ(kirino_analysis_seed_recording_origin(foreign.get(), p.get()), KIRINO_SOURCE_CHANGED);
   KirinoAnalysisConfig c{};
-  c.service_id = 101;
+  c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 101}};
   c.identity = kirino_analysis_identity(producer.get());
   auto different_service = analysis(&c);
   CHECK_EQ(kirino_analysis_seed_recording_origin(different_service.get(), p.get()),
            KIRINO_INVALID_DATA);
-  c.service_id = 100;
+  c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   auto consumer = analysis(&c);
   CHECK_EQ(kirino_analysis_seed_recording_origin(consumer.get(), p.get()), KIRINO_OK);
   Stream s;
@@ -55,7 +55,7 @@ static void seed_rejects_foreign_source_service_and_feed_started() {
 
 static void shared_publication_budget() {
   KirinoAnalysisConfig c{};
-  c.service_id = 100;
+  c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   c.max_snapshots = 1;
   auto a = analysis(&c);
   auto p = publication(a.get());
@@ -214,7 +214,7 @@ static void degraded_publication_restores_original_evidence_after_seed() {
   r.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
   auto p = publication(a.get());
   KirinoAnalysisConfig config{};
-  config.service_id = 100;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   config.identity = kirino_analysis_identity(a.get());
   auto b = analysis(&config);
   CHECK_EQ(kirino_analysis_seed_recording_origin(b.get(), p.get()), KIRINO_OK);

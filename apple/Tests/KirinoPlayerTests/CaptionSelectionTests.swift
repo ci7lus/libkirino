@@ -95,8 +95,8 @@ extension CaptionSelectionTests {
     worker.configureCaptionBudget(budget)
     worker.start(
       source: try PreparedSource(
-        .file(root.appendingPathComponent(".local/fixtures/\(file).ts"))),
-      purpose: .prepare, serviceID: nil, generation: 1)
+        PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/\(file).ts")))),
+      purpose: .prepare, service: .automatic, generation: 1)
     let drain = worker.events.consumeSelectionResults()
     defer {
       drain.cancel()
@@ -247,9 +247,10 @@ extension CaptionSelectionTests {
       }, apply: { _ in })
     worker.start(
       source: try PreparedSource(
-        .file(root.appendingPathComponent(".local/fixtures/p5-two-planes.ts"))),
+        PlaybackSourceContext(
+          .file(root.appendingPathComponent(".local/fixtures/p5-two-planes.ts")))),
       purpose: .prepare,
-      serviceID: nil, generation: 1)
+      service: .automatic, generation: 1)
     let selections = worker.events.consumeSelectionResults()
     defer {
       selections.cancel()
@@ -303,8 +304,9 @@ extension CaptionSelectionTests {
     let worker = MediaWorker()
     worker.start(
       source: try PreparedSource(
-        .file(root.appendingPathComponent(".local/fixtures/p5-oneseg-overlap.ts"))),
-      purpose: .prepare, serviceID: nil, generation: 1)
+        PlaybackSourceContext(
+          .file(root.appendingPathComponent(".local/fixtures/p5-oneseg-overlap.ts")))),
+      purpose: .prepare, service: .automatic, generation: 1)
     let drain = worker.events.consumeSelectionResults()
     defer {
       drain.cancel()

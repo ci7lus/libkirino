@@ -82,14 +82,14 @@ void test_positioned_packets_decode_in_admitted_clock_without_changing_ts() {
   ac.identity = kirino_dvr_identity(raw);
   ac.observe_clock = true;
   ac.mode = KIRINO_ANALYSIS_CONTINUOUS;
-  ac.service_id = binding.ts_service_id;
+  ac.selection = {KIRINO_SERVICE_TS, {.ts_service_id = binding.ts_service_id}};
   KirinoAnalysis *analysis = nullptr;
   CHECK_EQ(kirino_analysis_create(&ac, &analysis), KIRINO_OK);
   std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> observed(
       analysis, kirino_analysis_destroy);
   KirinoDemuxConfig config{};
   config.observer = analysis;
-  config.service_id = binding.ts_service_id;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = binding.ts_service_id}};
   config.dvr_clock = &binding;
   KirinoDemux *demux = nullptr;
   CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_OK);

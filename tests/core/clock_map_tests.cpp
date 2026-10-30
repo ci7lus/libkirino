@@ -547,7 +547,7 @@ static void unchanged_si_and_queries_do_no_reconstruction() {
 
 static void histories_and_shared_snapshot_storage_are_bounded() {
   KirinoAnalysisConfig config{};
-  config.service_id = 100;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   config.observe_clock = true;
   config.mode = KIRINO_ANALYSIS_CONTINUOUS;
   config.max_parsed_bytes = 16 * 1024 * 1024;
@@ -593,7 +593,7 @@ static void histories_and_shared_snapshot_storage_are_bounded() {
 
 static void evicted_utc_evidence_cannot_keep_an_old_point_known() {
   KirinoAnalysisConfig config{};
-  config.service_id = 100;
+  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   config.observe_clock = true;
   config.mode = KIRINO_ANALYSIS_CONTINUOUS;
   config.max_parsed_bytes = 16 * 1024 * 1024;

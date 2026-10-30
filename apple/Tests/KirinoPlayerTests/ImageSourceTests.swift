@@ -168,7 +168,7 @@ final class ImageSourceTests: XCTestCase, @unchecked Sendable {
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
       var session: PlaybackSession? = await PlaybackSession()
       _ = try await session!.prepare(
-        .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")))
+        PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))))
       let window = NSWindow(
         contentRect: CGRect(x: 0, y: 0, width: 320, height: 240),
         styleMask: [.titled], backing: .buffered, defer: false)

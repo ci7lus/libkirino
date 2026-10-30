@@ -33,13 +33,15 @@ struct InputCapabilities: Equatable, Sendable {
 }
 
 enum InputFailure: Error, Equatable, Sendable {
-  case cancelled, ioError, unsupported, invalidRequest, notOpen, noMemory, sourceChanged
+  case cancelled, ioError, unsupported, invalidRequest, notOpen, noMemory, sourceChanged,
+    resourceLimit
   var status: KirinoStatus {
     switch self {
     case .cancelled: KIRINO_CANCELLED
     case .ioError: KIRINO_IO_ERROR
     case .unsupported: KIRINO_UNSUPPORTED
     case .noMemory: KIRINO_NO_MEMORY
+    case .resourceLimit: KIRINO_LIMIT
     case .sourceChanged: KIRINO_SOURCE_CHANGED
     case .invalidRequest, .notOpen: KIRINO_INVALID_DATA
     }

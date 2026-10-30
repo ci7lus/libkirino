@@ -4,6 +4,23 @@
 
 KirinoPlayerは`PlaybackSource.file(URL)`と`PlaybackSource.http(HTTPRequest)`を受け付けます。HTTPリクエストでは録画とライブ配信を指定し分けます。リクエストごとに送信前に非同期のヘッダー生成処理を呼び出し、そこで発生したエラーはURLやヘッダーの内容を含めずに診断コードに変換します。
 
+## 入力の作成
+
+```swift
+import Foundation
+import KirinoPlayer
+
+let request = HTTPRequest(url: url, kind: .recording, headers: {
+    ["Authorization": "Bearer " + token]
+})
+let source = try PlaybackSourceContext(.http(request))
+let session = await PlaybackSession()
+_ = try await session.prepare(source)
+try await session.play()
+```
+
+`url`と`token`はアプリで用意します。ライブ配信には`.live`を指定してください。ヘッダー生成処理は`@Sendable`な非同期クロージャーで、シークや再接続でも呼び直します。固定した認証情報を返す例のほか、アプリが保持する認証アクターから最新値を取得できます。`PlaybackSourceContext`は有限入力の識別情報を保持し、開き直した入力を照合します。
+
 ## 所有権と取り消し
 
 入力アダプターはコアの`KirinoSource`コールバックを提供します。Swiftのコンテキストはネイティブ側のボックスが保持し、C側の利用者は入力のコールバックを通じてこのボックスを保持します。  

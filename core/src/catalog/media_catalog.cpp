@@ -452,7 +452,7 @@ void KirinoDemux::observe_header_audio(const AVPacket &packet) {
     return;
   for (unsigned i = 0; i < format->nb_programs; ++i) {
     const auto *program = format->programs[i];
-    if (config.service_id && config.service_id != program->program_num)
+    if (requested_sid && requested_sid != program->program_num)
       continue;
     if (std::find(program->stream_index, program->stream_index + program->nb_stream_indexes,
                   unsigned(packet.stream_index)) ==

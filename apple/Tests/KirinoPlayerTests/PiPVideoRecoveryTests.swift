@@ -61,7 +61,8 @@ import XCTest
     let session = PlaybackSession(
       output: output,
       workerFactory: { FakeMediaWorker(kinds: [.video], sourceScopedIdentities: true) })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     _ = await session.receive(
       .media(
@@ -376,9 +377,10 @@ import XCTest
           seekable: false, sourceScopedIdentities: true)
       })
     let catalog = try await session.prepare(
-      .http(
-        HTTPRequest(
-          url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+      PlaybackSourceContext(
+        .http(
+          HTTPRequest(
+            url: URL(string: "http://fixture.invalid/live")!, kind: .live))))
     let generation = await session.generation
     _ = await session.receive(
       .media(

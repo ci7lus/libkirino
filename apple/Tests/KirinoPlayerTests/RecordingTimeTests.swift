@@ -56,7 +56,8 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
       }
     }
     worker.start(
-      source: try PreparedSource(source), purpose: .prepare, serviceID: 1, generation: 1)
+      source: try PreparedSource(PlaybackSourceContext(source)), purpose: .prepare,
+      service: .ts(serviceID: 1), generation: 1)
     await fulfillment(of: [received], timeout: 10)
     worker.cancel()
     await worker.join()
@@ -127,7 +128,8 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
     let data = try sparseTailRecording()
     let server = try HTTPFixtureServer(.range, body: data)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     let primary = try await prepared.open(purpose: .prepare)
     let probe = try await prepared.openDurationProbe(for: primary)
     defer {
@@ -164,7 +166,8 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
     for mode in [HTTPFixtureServer.Mode.range, .rangeTruncated, .reopenChanged] {
       let server = try HTTPFixtureServer(.range, body: data, responseModes: [3: mode])
       defer { server.stop() }
-      let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+      let prepared = try PreparedSource(
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
       let primary = try await prepared.open(purpose: .prepare)
       let probe = try await prepared.openDurationProbe(for: primary)
       defer {
@@ -253,7 +256,8 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(expected.confidence, .estimated)
     let server = try HTTPFixtureServer(.range, body: data)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     let primary = try await prepared.open(purpose: .prepare)
     defer { primary.driver.cancel() }
     let independent = try await prepared.open(purpose: .durationProbe)
@@ -298,7 +302,8 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
       contentsOf: root.appendingPathComponent(".local/acceptance/duration-vbr.ts"))
     let server = try HTTPFixtureServer(.rangeDelayed, body: data)
     defer { server.stop() }
-    let prepared = try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording)))
+    let prepared = try PreparedSource(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     let primary = try await prepared.open(purpose: .prepare)
     defer { primary.driver.cancel() }
     let independent = try await prepared.open(purpose: .durationProbe)
@@ -347,8 +352,8 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
         }
       }
       worker.start(
-        source: try PreparedSource(.http(request)), purpose: .prepare,
-        serviceID: 1, generation: 1)
+        source: try PreparedSource(PlaybackSourceContext(.http(request))), purpose: .prepare,
+        service: .ts(serviceID: 1), generation: 1)
       await fulfillment(of: [entering], timeout: 2)
       let started = ContinuousClock.now
       if let catalog { await fulfillment(of: [catalog], timeout: 2) }
@@ -381,8 +386,9 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
       }
     }
     worker.start(
-      source: try PreparedSource(.http(HTTPRequest(url: server.url, kind: .recording))),
-      purpose: .prepare, serviceID: 1, generation: 1)
+      source: try PreparedSource(
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording)))),
+      purpose: .prepare, service: .ts(serviceID: 1), generation: 1)
     await fulfillment(of: [failed], timeout: 2)
     worker.cancel()
     await worker.join()

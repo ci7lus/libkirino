@@ -14,7 +14,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { factory.next() })
     let source = PlaybackSource.file(URL(fileURLWithPath: "/fixture"))
-    let original = try await session.prepare(source)
+    let original = try await session.prepare(PlaybackSourceContext(source))
     let oldGeneration = await session.generation
     let update = InputCapabilitySnapshot(
       sourceID: original.sourceID, revision: 2, finite: true,
@@ -23,7 +23,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
       evidence: .unobserved)
     _ = await session.receive(.capabilities(update, generation: oldGeneration))
     inputAssertEqual(await session.inputCapabilities, update)
-    let current = try await session.prepare(source)
+    let current = try await session.prepare(PlaybackSourceContext(source))
     inputAssertTrue(original.sourceID != current.sourceID)
     _ = await session.receive(.capabilities(update, generation: oldGeneration))
     _ = await session.receive(.capabilities(update, generation: await session.generation))
@@ -53,7 +53,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let factory = RecoveryWorkers([FakeMediaWorker(), replacement])
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { factory.next() })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let seek = Task { try await session.seek(toElapsed: PlaybackTime(value: 5, timescale: 1)) }
     await fulfillment(of: [accepted], timeout: 1)
     inputAssertEqual(await session.state, .preparing)
@@ -82,7 +83,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let factory = RecoveryWorkers([first, superseded, latest])
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { factory.next() })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let epoch = await session.epoch
     let older = Task {
       try await session.seek(toElapsed: PlaybackTime(value: 2, timescale: 1))
@@ -110,8 +111,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { factory.next() })
     let source = PlaybackSource.file(URL(fileURLWithPath: "/fixture"))
-    _ = try await session.prepare(source)
-    let preparing = Task { try await session.prepare(source) }
+    _ = try await session.prepare(PlaybackSourceContext(source))
+    let preparing = Task { try await session.prepare(PlaybackSourceContext(source)) }
     await fulfillment(of: [entered], timeout: 1)
     let stopped = expectation(description: "stop joined the whole retirement chain")
     let stopping = Task {
@@ -143,7 +144,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { worker })
     let preparing = Task {
-      try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+      try await session.prepare(
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     }
     await fulfillment(of: [requested], timeout: 2)
     let stopped = expectation(description: "stop cancelled open and joined worker")
@@ -172,7 +174,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
     let catalog = try await session.prepare(
-      .http(HTTPRequest(url: server.url, kind: .recording)))
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     inputAssertFalse(catalog.seekable)
     let generation = await session.generation
     do {
@@ -191,7 +193,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker(kinds: [.video], finite: false, seekable: false)
     let session = PlaybackSession(output: output, workerFactory: { worker })
     _ = try await session.prepare(
-      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+      PlaybackSourceContext(
+        .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live))))
     let generation = await session.generation
     _ = await session.receive(.media(try media(10), generation: generation))
     try await session.play()
@@ -212,7 +215,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker(kinds: [.video], finite: false, seekable: false)
     let session = PlaybackSession(output: output, workerFactory: { worker })
     _ = try await session.prepare(
-      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+      PlaybackSourceContext(
+        .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live))))
     let generation = await session.generation
     _ = await session.receive(.media(try media(10), generation: generation))
     try await session.play()
@@ -235,7 +239,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker(kinds: [.video], finite: false, seekable: false)
     let session = PlaybackSession(output: output, workerFactory: { worker })
     _ = try await session.prepare(
-      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+      PlaybackSourceContext(
+        .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live))))
     let generation = await session.generation
     _ = await session.receive(.media(try media(10), generation: generation))
     try await session.play()
@@ -260,7 +265,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let completed = expectation(description: "prepare deadline completes without explicit stop")
     let preparing = Task {
       do {
-        _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+        _ = try await session.prepare(
+          PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
         XCTFail("deadline ignored")
       } catch { inputAssertEqual(error as? PlaybackFailure, .limit) }
       completed.fulfill()
@@ -283,9 +289,10 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
         output: output, limits: limits, workerFactory: { factory.next() })
       addTeardownBlock { await session.stop() }
       _ = try await session.prepare(
-        .http(
-          HTTPRequest(
-            url: URL(string: "https://fixture.invalid/recording")!, kind: .recording)))
+        PlaybackSourceContext(
+          .http(
+            HTTPRequest(
+              url: URL(string: "https://fixture.invalid/recording")!, kind: .recording))))
       do {
         if byteSeek {
           let result = try await session.seek(toByteFraction: 0.4)
@@ -315,9 +322,10 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
       output: output, limits: limits, workerFactory: { factory.next() })
     addTeardownBlock { await session.stop() }
     _ = try await session.prepare(
-      .http(
-        HTTPRequest(
-          url: URL(string: "https://fixture.invalid/recording")!, kind: .recording)))
+      PlaybackSourceContext(
+        .http(
+          HTTPRequest(
+            url: URL(string: "https://fixture.invalid/recording")!, kind: .recording))))
     let completed = expectation(description: "stalled HTTP recording seek expires")
     let seeking = Task {
       do {
@@ -347,9 +355,10 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
       output: output, limits: limits, workerFactory: { factory.next() })
     addTeardownBlock { await session.stop() }
     _ = try await session.prepare(
-      .http(
-        HTTPRequest(
-          url: URL(string: "https://fixture.invalid/recording")!, kind: .recording)))
+      PlaybackSourceContext(
+        .http(
+          HTTPRequest(
+            url: URL(string: "https://fixture.invalid/recording")!, kind: .recording))))
     let completed = expectation(description: "HTTP recording seek cancelled")
     let seeking = Task {
       do {
@@ -377,7 +386,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let (output, _) = await output()
     let session = PlaybackSession(
       output: output, limits: limits, workerFactory: { factory.next() })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let epoch = await session.epoch
     let completed = expectation(
       description: "seek completes when decoded media never becomes ready")
@@ -400,7 +409,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker(kinds: [.video])
     let limits = PlaybackLimits(maxMediaBytes: 16384, maxPendingBytes: 32768)
     let session = PlaybackSession(output: output, limits: limits, workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     _ = await session.receive(.media(try media(10), generation: generation))
     try await session.play()
@@ -414,7 +423,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let (limitedOutput, _) = self.output()
     let limited = PlaybackSession(
       output: limitedOutput, limits: limits, workerFactory: { limitedWorker })
-    _ = try await limited.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await limited.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let tooLarge = OwnedMedia(
       sample: try SyntheticSamples.video(), kind: .video, trackID: .fixture(100),
       nativeEpoch: 0,
@@ -435,7 +444,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
     _ = try await session.prepare(
-      .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")))
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))))
     let oldEpoch = await session.epoch
     let result = try await session.seek(
       toElapsed: PlaybackTime(value: 400, timescale: 1000))
@@ -470,7 +479,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     ])
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { factory.next() })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let original = await session.epoch
     _ = try await session.seek(toElapsed: PlaybackTime(value: 2, timescale: 1))
     let result = try await session.seek(
@@ -487,7 +496,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
     let catalog = try await session.prepare(
-      .file(root.appendingPathComponent(".local/fixtures/p4-services.ts")),
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/p4-services.ts"))),
       service: .ts(serviceID: 2))
     inputAssertEqual(catalog.tsServiceID, 2)
     inputAssertEqual(catalog.tracks.map(\.kind), [.audio])
@@ -512,7 +521,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { worker })
     let preparing = Task {
-      try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+      try await session.prepare(
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     }
     let deadline = ContinuousClock.now + .seconds(2)
     while worker.waitingReaders == 0 && ContinuousClock.now < deadline { await Task.yield() }
@@ -544,7 +554,8 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
     let factory = RecoveryWorkers([original, fresh])
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { factory.next() })
-    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .recording)))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))))
     try await session.play()
     let deadline = ContinuousClock.now + .seconds(2)
     while original.waitingReaders == 0 && ContinuousClock.now < deadline { await Task.yield() }
@@ -567,7 +578,7 @@ final class RecoveryTests: XCTestCase, @unchecked Sendable {
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
     _ = try await session.prepare(
-      .file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts")))
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/avc-stereo.ts"))))
     do {
       _ = try await session.seek(toElapsed: PlaybackTime(value: 400, timescale: 1000))
       XCTFail("raw seek budget ignored")

@@ -39,7 +39,7 @@ private struct ImageCaptureProbeReport: Encodable {
   let session = await PlaybackSession()
   var held: [CapturedImage] = []
   do {
-    _ = try await session.prepare(.file(options.fixture))
+    _ = try await session.prepare(PlaybackSourceContext(.file(options.fixture)))
     await session.setMuted(true)
     let window = show(session)
     defer { window.orderOut(nil) }

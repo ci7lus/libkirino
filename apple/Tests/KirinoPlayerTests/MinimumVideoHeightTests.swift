@@ -57,7 +57,9 @@ final class MinimumVideoHeightTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend()), workerFactory: { worker })
     try await session.setMinimumVideoHeight(540)
-    let preparing = Task { try await session.prepare(.file(URL(fileURLWithPath: "/fixture"))) }
+    let preparing = Task {
+      try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
+    }
     let deadline = ContinuousClock.now + .seconds(2)
     while await session.state != .preparing, ContinuousClock.now < deadline { await Task.yield() }
     for state in [PlaybackState.preparing, .ready, .playing, .paused] {
@@ -90,7 +92,7 @@ final class MinimumVideoHeightTests: XCTestCase, @unchecked Sendable {
       output: AppleOutput(backend: output), workerFactory: { MediaWorker() })
     try await session.setMinimumVideoHeight(540)
     let file = root.appendingPathComponent(".local/fixtures/avc-stereo.ts")
-    _ = try await session.prepare(.file(file))
+    _ = try await session.prepare(PlaybackSourceContext(.file(file)))
     try await session.play()
     await waitForImage(output)
     XCTAssertEqual(
@@ -101,14 +103,14 @@ final class MinimumVideoHeightTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(
       output.displayedSample.flatMap(CMSampleBufferGetImageBuffer).map(CVPixelBufferGetHeight), 540)
     await session.stop()
-    _ = try await session.prepare(.file(file))
+    _ = try await session.prepare(PlaybackSourceContext(.file(file)))
     try await session.play()
     await waitForImage(output)
     XCTAssertEqual(
       output.displayedSample.flatMap(CMSampleBufferGetImageBuffer).map(CVPixelBufferGetHeight), 540)
     await session.stop()
     try await session.setMinimumVideoHeight(nil)
-    _ = try await session.prepare(.file(file))
+    _ = try await session.prepare(PlaybackSourceContext(.file(file)))
     try await session.play()
     await waitForImage(output)
     XCTAssertEqual(
@@ -123,7 +125,8 @@ final class MinimumVideoHeightTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(
       output: AppleOutput(backend: output), workerFactory: { MediaWorker() })
     try await session.setMinimumVideoHeight(540)
-    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     try await session.play()
     await waitForImage(output)
     XCTAssertEqual(
@@ -169,7 +172,8 @@ final class MinimumVideoHeightTests: XCTestCase, @unchecked Sendable {
       output: AppleOutput(backend: output), workerFactory: { MediaWorker() })
     addTeardownBlock { await session.stop() }
     try await session.setMinimumVideoHeight(540)
-    _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     try await session.play()
     await waitForImage(output)
     await session.setPictureInPicturePrepared(true)

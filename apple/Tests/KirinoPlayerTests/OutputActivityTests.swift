@@ -102,7 +102,8 @@ final class OutputActivityTests: XCTestCase, @unchecked Sendable {
       let session = PlaybackSession(
         output: output,
         workerFactory: { FakeMediaWorker(sourceScopedIdentities: true) })
-      let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+      let catalog = try await session.prepare(
+        PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
       let generation = await session.generation
       let videoTrack = try XCTUnwrap(catalog.tracks.first { $0.kind == .video }?.id)
       let audioTrack = try XCTUnwrap(catalog.tracks.first { $0.kind == .audio }?.id)
@@ -237,7 +238,7 @@ final class OutputActivityTests: XCTestCase, @unchecked Sendable {
     await session.setInlinePresentationVisible(false)
     try await session.setCaptionResolution(.fixed(.init(pixelWidth: 960, pixelHeight: 540)))
     _ = try await session.prepare(
-      .file(root.appendingPathComponent(".local/fixtures/p5-clearing.ts")))
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/p5-clearing.ts"))))
     try await session.play()
     try await wait { await session.observation().rendererRate == 1 }
     backend.currentTime = CMTime(value: 1500, timescale: 1000)

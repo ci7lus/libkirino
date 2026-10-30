@@ -39,6 +39,12 @@ typedef struct {
 } KirinoAcquisitionItem;
 
 typedef struct {
+  KirinoAcquisitionItem acquisition;
+  KirinoServiceID selected_service;
+  KirinoObservationID observation;
+} KirinoServiceSelectionInfo;
+
+typedef struct {
   KirinoObservationID observation;
   uint64_t content_revision, state_revision, clock_mapping_revision, program_history_revision;
   uint64_t typed_content_revision; /* Services/components/events; excludes
@@ -46,6 +52,7 @@ typedef struct {
   KirinoAcquisitionItem inventory, components, services, events, clock, clock_mapping;
   bool finished;
   KirinoStatus terminal_status;
+  KirinoServiceSelectionInfo selection;
 } KirinoAcquisitionSummary;
 
 typedef struct {
@@ -61,7 +68,6 @@ enum { KIRINO_SNAPSHOT_RAW = 1u };
 typedef enum { KIRINO_ANALYSIS_FINITE, KIRINO_ANALYSIS_CONTINUOUS } KirinoAnalysisMode;
 
 typedef struct {
-  uint16_t service_id;             /* TS service ID; 0 observes all. MMT requires 0. */
   size_t max_bytes;                /* Retained wire payload budget; 0 selects the default. */
   size_t max_sections, max_events; /* 0 selects the default. */
   uint64_t max_input_bytes;        /* Per-handle input budget; 0 selects the default. */
@@ -72,7 +78,8 @@ typedef struct {
   KirinoAnalysisMode mode;
   bool observe_clock;        /* Optional selected-service PCR/PES/UTC collection. */
   size_t max_retained_bytes; /* Aggregate retained storage; 0 selects 16 MiB. */
-  KirinoTransport transport; /* UNKNOWN selects TS; MMT consumes raw TLV. */
+  KirinoTransport transport; /* UNKNOWN uses a canonical hint, otherwise TS. */
+  KirinoServiceSelector selection;
 } KirinoAnalysisConfig;
 
 typedef enum { KIRINO_SI_TEXT_ARIB, KIRINO_SI_TEXT_UTF8 } KirinoSITextEncoding;

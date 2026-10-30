@@ -29,7 +29,8 @@ final class ConnectionTimeoutTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(
       output: output, limits: limits, workerFactory: { MediaWorker(limits: limits) })
     do {
-      _ = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+      _ = try await session.prepare(
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
       XCTFail("preparation exceeded its deadline")
     } catch { XCTAssertEqual(error as? PlaybackFailure, .limit) }
     let drained = ContinuousClock.now + .seconds(2)
@@ -50,7 +51,10 @@ final class ConnectionTimeoutTests: XCTestCase, @unchecked Sendable {
     let output = await output()
     let session = PlaybackSession(
       output: output, limits: limits, workerFactory: { MediaWorker(limits: limits) })
-    let task = Task { try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live))) }
+    let task = Task {
+      try await session.prepare(
+        PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
+    }
     let deadline = ContinuousClock.now + .seconds(2)
     while await session.activeWorkers == 0, ContinuousClock.now < deadline { await Task.yield() }
     guard await session.activeWorkers > 0 else {
@@ -74,7 +78,7 @@ final class ConnectionTimeoutTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker(startDelay: 0.2)
     let output = await output()
     let session = PlaybackSession(output: output, limits: limits, workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     inputAssertEqual(await session.state, .ready)
     await session.stop()
   }
@@ -83,7 +87,7 @@ final class ConnectionTimeoutTests: XCTestCase, @unchecked Sendable {
     let worker = FakeMediaWorker(startDelay: 5.2)
     let output = await output()
     let session = PlaybackSession(output: output, workerFactory: { worker })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     inputAssertEqual(await session.state, .ready)
     await session.stop()
   }

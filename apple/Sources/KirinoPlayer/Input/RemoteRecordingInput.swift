@@ -12,6 +12,7 @@ final class RemoteRecordingInput: @unchecked Sendable {
   private var closed = false
   private var tail: UInt64 = 0
   private var baseline: HTTPIdentityWitness?
+  private let sourceContext: PlaybackSourceContext?
   private var revision: UInt64 = 0
   #if DEBUG
     private var diagnosticReadMode: String?
@@ -29,15 +30,17 @@ final class RemoteRecordingInput: @unchecked Sendable {
       return value
     }
   #endif
-  private let serviceID: UInt16?
+  private let service: PlaybackServiceSelector
   init(
     request: HTTPRequest, identity: SourceIdentity, configuration: DVRConfiguration,
-    capacity: Int, serviceID: UInt16?, connectionTimeout: TimeInterval = 60
+    capacity: Int, service: PlaybackServiceSelector, connectionTimeout: TimeInterval = 60,
+    sourceContext: PlaybackSourceContext? = nil
   ) throws {
+    self.sourceContext = sourceContext
     self.connectionTimeout = connectionTimeout
     self.request = request
     self.capacity = capacity
-    self.serviceID = serviceID
+    self.service = service
     cache = try RemoteRecordingCache(identity: identity, configuration: configuration)
   }
   func openFresh(deferredUntilSeek: Bool = false) async throws -> OpenedInput {
@@ -46,8 +49,16 @@ final class RemoteRecordingInput: @unchecked Sendable {
     await old?.join()
     let driver = try lock.withLock { () throws -> HTTPInput in
       guard !closed else { throw InputFailure.cancelled }
+      let expected: HTTPIdentityWitness?
+      if let baseline {
+        expected = baseline
+      } else if case .http(let witness) = sourceContext?.witness {
+        expected = witness
+      } else {
+        expected = nil
+      }
       let driver = HTTPInput(
-        request: request, capacity: capacity, expected: baseline,
+        request: request, capacity: capacity, expected: expected,
         connectionTimeout: connectionTimeout, deferredUntilSeek: deferredUntilSeek)
       input = driver
       tail = 0
@@ -61,6 +72,7 @@ final class RemoteRecordingInput: @unchecked Sendable {
         driver.cancel()
       }
       guard !Task.isCancelled else { throw InputFailure.cancelled }
+      try sourceContext?.accept(driver.identityWitness)
       lock.withLock { if case .http(let witness) = driver.identityWitness { baseline = witness } }
       return try opened(reader: RemoteRecordingReader(owner: self, cursor: 0), clock: nil)
     } catch {
@@ -71,7 +83,8 @@ final class RemoteRecordingInput: @unchecked Sendable {
   }
   func makeReader(at time: PlaybackTime) async throws -> RecordingCacheAdmission {
     let witness = lock.withLock { baseline }
-    guard witness?.rangeValidated == true, self.witness.evidence.confidence == .verified,
+    let evidence = sourceContext?.witness?.evidence ?? self.witness.evidence
+    guard witness?.rangeValidated == true, evidence.confidence == .verified,
       let reader = try cache.admit(at: time)
     else { return .miss }
     let source = reader.source
@@ -83,10 +96,12 @@ final class RemoteRecordingInput: @unchecked Sendable {
   }
   private func opened(reader: RemoteRecordingReader, clock: DVRClockBinding?) throws -> OpenedInput
   {
-    let analysis = try NativeAnalysis(identity: cache.identity, serviceID: serviceID)
+    let analysis = try NativeAnalysis(identity: cache.identity, service: service)
+    let evidence =
+      try sourceContext?.accept(reader.identityWitness) ?? reader.identityWitness.evidence
     return OpenedInput(
       driver: reader, identity: cache.identity, analysis: analysis,
-      identityEvidence: reader.identityWitness.evidence, connection: lock.withLock { revision },
+      identityEvidence: evidence, connection: lock.withLock { revision },
       isPrimary: true, dvrClock: clock)
   }
   var currentHTTPInput: HTTPInput? { lock.withLock { input } }

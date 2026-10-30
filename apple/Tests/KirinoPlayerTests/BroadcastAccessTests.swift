@@ -14,7 +14,7 @@ final class BroadcastAccessTests: XCTestCase, @unchecked Sendable {
     try fixture.inputData.write(to: url)
     defer { try? FileManager.default.removeItem(at: url) }
     let result = try await AnalysisRunner.run(
-      source: .file(url),
+      source: PlaybackSourceContext(.file(url)),
       request: AnalysisRequest(
         information: [.applications, .resources], maxSnapshots: 1,
         modules: [.init(serviceID: 100, componentTag: 0x40, moduleID: 7)]))
@@ -67,7 +67,7 @@ final class BroadcastAccessTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
     await session.setBroadcastRequest(BroadcastRequest(information: [.resources]))
-    _ = try await session.prepare(.file(url))
+    _ = try await session.prepare(PlaybackSourceContext(.file(url)))
     let deadline = ContinuousClock.now + .seconds(2)
     var key: BroadcastModuleKey?
     while key == nil && ContinuousClock.now < deadline {
@@ -189,7 +189,7 @@ final class BroadcastAccessTests: XCTestCase, @unchecked Sendable {
     try fixture.inputData.write(to: url)
     defer { try? FileManager.default.removeItem(at: url) }
     let result = try await AnalysisRunner.run(
-      source: .file(url),
+      source: PlaybackSourceContext(.file(url)),
       request: AnalysisRequest(
         information: [.applications, .resources],
         modules: [BroadcastModuleSelector(serviceID: 100, componentTag: 0x40, moduleID: 7)])

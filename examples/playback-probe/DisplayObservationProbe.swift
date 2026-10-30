@@ -40,7 +40,7 @@ private struct DisplayObservationProbeReport: Encodable {
   var report = DisplayObservationProbeReport()
   let session = await PlaybackSession()
   do {
-    _ = try await session.prepare(.file(options.fixture))
+    _ = try await session.prepare(PlaybackSourceContext(.file(options.fixture)))
     await session.setMuted(true)
     let window = show(session)
     try await session.play()

@@ -144,7 +144,8 @@ import XCTest
     let session = PlaybackSession(
       output: output,
       workerFactory: { FakeMediaWorker(kinds: [.video], sourceScopedIdentities: true) })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     try await feed(session, catalog: catalog, serial: 1)
     try await session.play()
     try await wait { backend.videoPTS.count == 1 }
@@ -361,7 +362,9 @@ import XCTest
       try await wait { backend.normalVideoEnqueueAttempts > attempts }
       switch change {
       case 0: await session.stop()
-      case 1: _ = try await session.prepare(.file(URL(fileURLWithPath: "/replacement")))
+      case 1:
+        _ = try await session.prepare(
+          PlaybackSourceContext(.file(URL(fileURLWithPath: "/replacement"))))
       case 2: await session.setInlinePresentationVisible(false)
       case 3: try await session.selectVideo(.disabled)
       default: gate.invalidate(.invalidated)
@@ -588,7 +591,8 @@ import XCTest
           await session.stop()
           return nil
         }
-        return try await session.prepare(.file(URL(fileURLWithPath: "/replacement")))
+        return try await session.prepare(
+          PlaybackSourceContext(.file(URL(fileURLWithPath: "/replacement"))))
       }
       try await wait { await session.generation != generation }
       backend.autoComplete = true
@@ -598,7 +602,8 @@ import XCTest
         backend.videoPTS.count, videos, "A superseded recovery must not restore the old raw still")
       let next =
         if let catalog { catalog } else {
-          try await session.prepare(.file(URL(fileURLWithPath: "/after-stop")))
+          try await session.prepare(
+            PlaybackSourceContext(.file(URL(fileURLWithPath: "/after-stop"))))
         }
       try await feed(session, catalog: next, serial: 2)
       try await session.play()

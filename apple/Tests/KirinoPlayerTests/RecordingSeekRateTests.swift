@@ -38,7 +38,8 @@ final class RecordingSeekRateTests: XCTestCase, @unchecked Sendable {
     let output = await AppleOutput(backend: backend)
     let session = PlaybackSession(
       output: output, workerFactory: { FakeMediaWorker(sourceScopedIdentities: true) })
-    let catalog = try await session.prepare(.file(URL(fileURLWithPath: "/fixture")))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     let generation = await session.generation
     var native = KirinoAppleSeekRateInfo()
     native.observation.source.value = catalog.sourceID.value

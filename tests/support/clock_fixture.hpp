@@ -149,7 +149,7 @@ inline Clock snapshot_clock(KirinoAnalysis *a) {
 
 inline Analysis analysis_clock(KirinoAnalysisMode mode = KIRINO_ANALYSIS_CONTINUOUS) {
   KirinoAnalysisConfig c{};
-  c.service_id = 100;
+  c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
   c.mode = mode;
   c.observe_clock = true;
   return analysis(&c);

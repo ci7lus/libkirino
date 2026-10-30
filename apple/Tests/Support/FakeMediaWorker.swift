@@ -57,7 +57,8 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   func configureCaptionBudget(_ budget: CaptionBudget?) {}
   func configureVideoOutput(minimumHeight: Int?, budget: VideoScaleBudget?) {}
   func start(
-    source: PreparedSource, purpose: OpenPurpose, serviceID: UInt16?, generation: UInt64,
+    source: PreparedSource, purpose: OpenPurpose, service: PlaybackServiceSelector,
+    generation: UInt64,
     seek: RecordingSeekTarget? = nil
   ) {
     startedGeneration = generation
@@ -84,12 +85,18 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
             ? PlaybackTrackID(
               sourceID: source.sourceID, value: UInt64($0.offset + 100) + (1 << 32))
             : .fixture($0.offset + 100), kind: $0.element, codec: .unknown)
-      }, capabilities: capabilities)
+      }, capabilities: capabilities, tsServiceID: 1)
     lock.withLock { preparedCatalog = catalog }
+    let unavailable =
+      switch service {
+      case .automatic: false
+      case .ts(let id): id != 1
+      case .canonical(let id): id != catalog.serviceID
+      }
     DispatchQueue.global().asyncAfter(deadline: .now() + startDelay) { [self] in
       if let startFailure {
         _ = events.send(.failed(startFailure, generation: generation))
-      } else if let serviceID, serviceID != 1 {
+      } else if unavailable {
         _ = events.send(.failed(.unavailableService, generation: generation))
       } else {
         if events.send(.catalog(catalog, generation: generation)), let firstMedia {

@@ -1882,8 +1882,7 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
     demux_config.buffer_admission = [](void *context, KirinoMediaKind kind, uint64_t projected) {
       return static_cast<KirinoAppleWorker *>(context)->admit_storage(kind, projected);
     };
-    auto status =
-        kirino_demux_open_with_input_info(&metered, &demux_config, &demux, config.input_result);
+    auto status = kirino_demux_open_with_info(&metered, &demux_config, &demux, config.open_result);
     if (status != KIRINO_OK)
       return status;
     worker->demux.reset(demux);

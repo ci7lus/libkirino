@@ -7,6 +7,14 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 include(CTest)
+function(kirino_configure_test_environment)
+  get_property(kirino_native_tests DIRECTORY PROPERTY TESTS)
+  if(kirino_native_tests)
+    set_tests_properties(${kirino_native_tests} PROPERTIES
+      ENVIRONMENT_MODIFICATION "UBSAN_OPTIONS=string_append::halt_on_error=1")
+  endif()
+endfunction()
+cmake_language(DEFER CALL kirino_configure_test_environment)
 option(KIRINO_ANALYSIS_ONLY "Build standalone SI analysis without media dependencies" OFF)
 # Apple iconv is a separate system library. A static-library try-compile in
 # an iOS cross build cannot establish that libSystem exports its functions.

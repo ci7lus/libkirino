@@ -20,7 +20,7 @@ import XCTest
     }
     let output = await AppleOutput(backend: backend)
     let session = PlaybackSession(output: output, workerFactory: { FakeMediaWorker() })
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/fixture.ts")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture.ts"))))
     try await session.play()
     let audio = FakeAudioSession()
     let observer = AudioSessionObservation(
@@ -102,7 +102,8 @@ import XCTest
     }
     audio.sendRoute(route())
     try await wait { await gate.entered }
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/replacement.ts")))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/replacement.ts"))))
     await gate.open()
     inputAssertEqual(await session.state, .ready)
     observer.stopObserving()

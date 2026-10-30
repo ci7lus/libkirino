@@ -282,7 +282,7 @@ void KirinoDemux::observe_timing(const AVPacket &packet) {
   if (stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO &&
       stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
     return;
-  const auto wanted = selected_service ? selected_service : config.service_id;
+  const auto wanted = selected_service ? selected_service : requested_sid;
   AVProgram *program = nullptr;
   for (unsigned i = 0; i < format->nb_programs; ++i) {
     auto *p = format->programs[i];
@@ -600,7 +600,8 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
       KirinoDemuxConfig config{};
       config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
       config.observer = c.observer;
-      config.service_id = c.service_id;
+      if (c.service_id)
+        config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = c.service_id}};
       config.max_prepare_bytes = cap;
       config.max_prepare_milliseconds = ms - uint32_t(elapsed) + 50;
       auto demux = std::make_unique<KirinoDemux>(callbacks, &config);

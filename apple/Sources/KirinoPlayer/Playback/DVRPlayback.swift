@@ -35,7 +35,7 @@ struct DVRPlaybackSource: Sendable {
   func open() throws -> OpenedInput {
     let driver = try DVRInput(reader: reader)
     let analysis = try NativeAnalysis(
-      identity: scope.identity, serviceID: clock.native.ts_service_id)
+      identity: scope.identity, service: .ts(serviceID: clock.native.ts_service_id))
     return OpenedInput(
       driver: driver, identity: scope.identity, analysis: analysis,
       identityEvidence: .init(confidence: .verified, basis: .none),

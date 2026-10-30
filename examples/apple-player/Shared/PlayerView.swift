@@ -410,7 +410,7 @@ import UniformTypeIdentifiers
       resourceLimits.indexEntries = 32768
       resourceLimits.snapshotBytes = 8 * 1024 * 1024
       let preparedCatalog = try await session.prepare(
-        source,
+        PlaybackSourceContext(source),
         buffering: PlaybackBufferConfiguration(
           pastBufferBytes: pastBufferBytes, futureBufferBytes: futureBufferBytes),
         resourceLimits: resourceLimits)

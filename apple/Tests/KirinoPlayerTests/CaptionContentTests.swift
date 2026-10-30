@@ -358,7 +358,7 @@ extension CaptionContentTests {
       output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
     await session.setCaptionsVisible(false)
     _ = try await session.prepare(
-      .file(root.appendingPathComponent(".local/fixtures/p5-clearing.ts")))
+      PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/p5-clearing.ts"))))
     try await session.play()
     backend.currentTime = CMTime(value: 1500, timescale: 1000)
     var current = await session.captionContent()
@@ -421,7 +421,8 @@ extension CaptionContentTests {
           kinds: [.audio], finite: false, seekable: false, sourceScopedIdentities: true)
       })
     _ = try await session.prepare(
-      .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live)))
+      PlaybackSourceContext(
+        .http(HTTPRequest(url: URL(string: "http://fixture.invalid/live")!, kind: .live))))
     try await session.play()
     let before = await session.captionContent()
     await session.pause()
@@ -441,7 +442,8 @@ extension CaptionContentTests {
     }
     XCTAssertTrue(frozen.frozen)
     XCTAssertEqual(frozen.provenance, paused.provenance)
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/replacement.ts")))
+    _ = try await session.prepare(
+      PlaybackSourceContext(.file(URL(fileURLWithPath: "/replacement.ts"))))
     let replacement = await session.captionContent()
     XCTAssertFalse(replacement.frozen)
     XCTAssertNotEqual(replacement.provenance?.sourceID, paused.provenance?.sourceID)
@@ -465,7 +467,7 @@ extension CaptionContentTests {
     }
     XCTAssertEqual(cold.caption.state, .unobserved)
     XCTAssertNil(cold.provenance)
-    _ = try await session.prepare(.file(URL(fileURLWithPath: "/unused.ts")))
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/unused.ts"))))
     let prepared = await session.captionContent()
     XCTAssertEqual(prepared.caption.state, .pending)
     XCTAssertNotNil(prepared.provenance)
@@ -546,7 +548,8 @@ extension CaptionContentTests {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
     await session.setCaptionsVisible(false)
-    let catalog = try await session.prepare(.http(HTTPRequest(url: server.url, kind: .live)))
+    let catalog = try await session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .live))))
     try await session.play()
     backend.currentTime = CMTime(value: 1500, timescale: 1000)
     let deadline = ContinuousClock.now + .seconds(3)

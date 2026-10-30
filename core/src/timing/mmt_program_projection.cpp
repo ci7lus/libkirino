@@ -81,13 +81,9 @@ KirinoStatus project_mmt_program(const KirinoSISnapshot *si, const KirinoClockSn
         !current.inventory ||
         std::none_of(current.inventory->tracks.begin(), current.inventory->tracks.end(),
                      [&](const auto &track) {
-                       const auto &expected = e.media_configuration->data;
-                       return track->data.transport == expected.transport &&
-                              track->data.description.time_base_num ==
-                                  expected.description.time_base_num &&
-                              track->data.description.time_base_den ==
-                                  expected.description.time_base_den &&
-                              track->data.description.codec == expected.description.codec;
+                       return e.media_configuration &&
+                              mmt::TrackConfiguration::equivalent(track->data,
+                                                                  e.media_configuration->data);
                      })) {
       v.state = KIRINO_PROJECTION_STALE;
       v.reason = KIRINO_PROJECTION_FOREIGN_SCOPE;
@@ -149,21 +145,24 @@ KirinoStatus project_mmt_program(const KirinoSISnapshot *si, const KirinoClockSn
     }
     std::shared_ptr<const MMTPFPublication> selected;
     for (const auto &p : h->programs) {
+      if (p->gap_serial != h->gap_serial || !p->before || !p->after ||
+          p->before->flow != p->after->flow || p->after->utc < p->before->utc ||
+          p->route_generation != mmt::route_generation(&current, p->subject.source.context))
+        continue;
       int64_t activation_upper = 0;
-      if (p->after && (!checked_add(p->after->utc, p->after->uncertainty_us, activation_upper) ||
-                       !checked_add(activation_upper, 1, activation_upper)))
+      if (!checked_add(p->after->utc, p->after->uncertainty_us, activation_upper) ||
+          !checked_add(activation_upper, 1, activation_upper) ||
+          activation_upper > v.utc_lower.value)
         continue;
       if (p->association == KIRINO_SI_ASSOCIATION_AMBIGUOUS) {
-        v.state = KIRINO_PROJECTION_AMBIGUOUS;
-        v.reason = KIRINO_PROJECTION_CONFLICT;
+        if (mmt::association_candidate(current, p->subject.source, p->subject.service_id,
+                                       service)) {
+          v.state = KIRINO_PROJECTION_AMBIGUOUS;
+          v.reason = KIRINO_PROJECTION_CONFLICT;
+        }
         continue;
       }
-      if (p->gap_serial != h->gap_serial)
-        continue;
-      if (p->association != KIRINO_SI_ASSOCIATION_BOUND || p->service.value != service.value ||
-          !p->before || !p->after || p->before->flow != p->after->flow ||
-          p->after->utc < p->before->utc || activation_upper > v.utc_lower.value ||
-          p->route_generation != mmt::route_generation(&current, p->subject.source.context))
+      if (p->association != KIRINO_SI_ASSOCIATION_BOUND || p->service.value != service.value)
         continue;
       const auto association =
           mmt::associate(current, p->subject.source, p->subject.service_id, p->version, 3);

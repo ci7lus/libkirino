@@ -612,11 +612,7 @@ std::shared_ptr<const KirinoClockEvidence> MMTClockJournal::bind(const mmt::Samp
     return {};
   const auto raw_track = std::find_if(
       raw.inventory->tracks.begin(), raw.inventory->tracks.end(), [&](const auto &track) {
-        const auto &d = track->data.description, &expected = configuration.data.description;
-        return track->data.transport == key &&
-               track->data.packet_id == configuration.data.packet_id && d.codec == expected.codec &&
-               d.kind == expected.kind && d.time_base_num == expected.time_base_num &&
-               d.time_base_den == expected.time_base_den;
+        return mmt::TrackConfiguration::equivalent(track->data, configuration.data);
       });
   if (raw_track == raw.inventory->tracks.end())
     return {};
@@ -686,6 +682,9 @@ std::shared_ptr<const KirinoClockEvidence> MMTClockJournal::bind(const mmt::Samp
                                     length) &&
       length > 0 && !checked_add(begin, length, end))
     return {};
+  std::shared_ptr<const mmt::TrackConfiguration> expected;
+  if (configuration.copy_for_index(budget, expected) != KIRINO_OK)
+    return {};
   auto allocation = reserve(budget, sizeof(KirinoClockEvidence) + clock_allocation_overhead);
   auto out = std::make_shared<KirinoClockEvidence>();
   out->budget = budget;
@@ -693,7 +692,7 @@ std::shared_ptr<const KirinoClockEvidence> MMTClockJournal::bind(const mmt::Samp
   out->origin = canonical;
   out->source = basic;
   out->extended_mapping = extended;
-  out->media_configuration = sample.configuration;
+  out->media_configuration = std::move(expected);
   out->point = canonical->point;
   out->point.media_observation = h.observation;
   out->point.has_media_binding = true;

@@ -92,17 +92,27 @@ struct SubtitleConfiguration {
   uint8_t resolution = 0, compression_type = 0, reference_start_leap_indicator = 0;
   std::optional<uint32_t> start_mpu_sequence_number;
   std::optional<uint64_t> reference_start_ntp;
+  bool operator==(const SubtitleConfiguration &) const = default;
 };
 
 struct AudioConfiguration {
   uint8_t stream_content = 0, component_type = 0, stream_type = 0, simulcast_group_tag = 0;
   bool es_multi_lingual = false;
   uint8_t quality_indicator = 0, sampling_rate_code = 0;
+  uint16_t component_tag = 0;
+  bool operator==(const AudioConfiguration &) const = default;
+};
+
+struct PresentationRegion {
+  uint32_t mpu_sequence_number = 0;
+  uint8_t layout_number = 0, region_number = 0;
+  bool operator==(const PresentationRegion &) const = default;
 };
 
 struct AssetProvenance {
   uint8_t identifier_type = 0;
   uint32_t scheme = 0;
+  bool operator==(const AssetProvenance &) const = default;
 };
 
 class TrackConfiguration {
@@ -145,6 +155,7 @@ public:
     std::span<const HDRView> hdr;
     std::span<const KirinoAudioChannel> channel_positions;
     std::span<const KirinoLanguageView> languages;
+    std::span<const PresentationRegion> presentation_regions;
   };
 
   struct Data {
@@ -155,11 +166,14 @@ public:
     std::vector<HDRMetadata> hdr;
     std::vector<KirinoAudioChannel> channel_positions;
     std::vector<KirinoLanguageView> languages;
+    std::vector<PresentationRegion> presentation_regions;
   };
 
   const Data data;
   size_t storage_bytes() const noexcept;
   KirinoTrackView track_view() const;
+  static bool equivalent(const Data &, const Data &);
+  KirinoStatus copy_for_index(Budget &, std::shared_ptr<const TrackConfiguration> &) const;
   static KirinoStatus copy(const View &, Budget &, std::shared_ptr<const TrackConfiguration> &);
   TrackConfiguration(const TrackConfiguration &) = delete;
   TrackConfiguration &operator=(const TrackConfiguration &) = delete;

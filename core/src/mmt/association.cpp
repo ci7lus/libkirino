@@ -68,6 +68,49 @@ PackageTarget package_target(const Information &root, const PackageRoster &roste
   return result;
 }
 
+bool association_candidate(const Information &root, TableSource source, uint16_t sid,
+                           KirinoServiceID requested) {
+  if (!root.inventory || requested.source.value != root.observation.source.value)
+    return false;
+  for (const auto &service : root.inventory->services) {
+    if (service.id.value != requested.value || !service.mpt_acquired ||
+        !service.mpt_source_packet || !service.mpt_route_generation ||
+        service.mpt_route_generation != route_generation(&root, service.transport.context))
+      continue;
+    const auto &key = service.transport;
+    if (key.package.size() < 2 ||
+        uint16_t((key.package[key.package.size() - 2] << 8) | key.package.back()) != sid)
+      continue;
+    const auto binding = std::find_if(root.flows.begin(), root.flows.end(), [&](const auto &flow) {
+      return flow->context == key.context;
+    });
+    const auto *flow = binding == root.flows.end() ? nullptr : &(*binding)->flow;
+    for (const auto &roster : root.rosters) {
+      if (!roster->route_generation ||
+          roster->route_generation != route_generation(&root, roster->context) ||
+          std::none_of(
+              root.scope_receipts.begin(), root.scope_receipts.end(), [&](const auto &receipt) {
+                return receipt.subject.source.context == roster->context &&
+                       current(root, receipt) && same_scope(receipt.subject.source, source);
+              }))
+        continue;
+      for (const auto &location : roster->packages) {
+        if (location.package != key.package ||
+            !location_matches(*roster, location, key.context, flow))
+          continue;
+        const auto packet =
+            location.type == 0
+                ? location.packet_id
+                : std::optional<uint16_t>(uint16_t(
+                      (location.bytes[location.bytes.size() - 2] << 8) | location.bytes.back()));
+        if (packet == service.mpt_source_packet)
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
 KirinoSIAssociationView associate(const Information &root, TableSource source, uint16_t sid,
                                   uint8_t version, uint8_t mask) {
   if (source.table_id != 0x8b && source.table_id != 0x9f)

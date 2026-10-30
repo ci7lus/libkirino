@@ -18,11 +18,14 @@ void append(Bytes &a, const Bytes &b) { a.insert(a.end(), b.begin(), b.end()); }
 
 constexpr uint64_t anchor_seconds = UINT64_C(2959472702);
 
-Bytes audio_mpt(uint64_t anchor, uint32_t timescale = 60000, uint8_t version = 8,
-                uint32_t mpu = 1) {
+Bytes audio_mpt(uint64_t anchor, uint32_t timescale = 60000, uint8_t version = 8, uint32_t mpu = 1,
+                uint16_t tag = 0x0110, uint8_t component = 3, std::optional<uint8_t> region = {}) {
   Bytes descriptors;
-  mmt_fixture::descriptor(descriptors, 0x8011, {1, 0x10});
-  mmt_fixture::descriptor(descriptors, 0x8014, {0xf3, 3, 1, 0x10, 0x11, 0xff, 0x5f, 'j', 'p', 'n'});
+  mmt_fixture::descriptor(descriptors, 0x8011, {uint8_t(tag >> 8), uint8_t(tag)});
+  mmt_fixture::descriptor(descriptors, 0x8014,
+                          {0xf3, component, 1, 0x10, 0x11, 0xff, 0x5f, 'j', 'p', 'n'});
+  if (region)
+    mmt_fixture::descriptor(descriptors, 0x8003, {0, 0, 0, 1, 2, *region, 0});
   mmt_fixture::timing_descriptors(descriptors, mpu, timescale, 4, anchor);
   Bytes body{0xfc, 2, 0, 101, 0, 0, 1};
   mmt_fixture::asset(body, 0xf310, "mp4a", descriptors);
@@ -158,6 +161,187 @@ struct Harness {
     return {out, kirino_program_projection_release};
   }
 };
+
+void independent_configuration_semantics_reject_raw_ahead_changes() {
+  Harness h;
+  auto wire = headers();
+  append(wire, ntp((anchor_seconds - 2) << 32));
+  append(wire, pf(3, 0x1234));
+  append(wire, ntp((anchor_seconds - 1) << 32));
+  append(wire, media());
+  h.feed(wire);
+  auto sample = h.next();
+  auto original = h.bind(*sample);
+  CHECK(original);
+  CHECK_EQ(h.project(original)->view.state, KIRINO_PROJECTION_KNOWN);
+  auto update_raw = [&](uint8_t version, uint8_t component) {
+    auto update =
+        signal(audio_mpt((anchor_seconds << 32) | 0x80000000, 60000, version, 1, 0x0110, component),
+               0x8000, version);
+    input_test::pad_tlv(update);
+    CHECK_EQ(kirino_analysis_feed(h.raw.get(), update.data(), update.size(), h.offset), KIRINO_OK);
+    h.offset += update.size();
+  };
+  update_raw(9, 3);
+  CHECK(h.bind(*sample));
+  CHECK_EQ(h.project(original)->view.state, KIRINO_PROJECTION_KNOWN);
+  update_raw(10, 1);
+  auto incompatible = h.bind(*sample);
+  const auto projected = h.project(original);
+  std::cerr << "configuration incompatibleBind=" << bool(incompatible)
+            << " oldProjection=" << projected->view.state << '\n';
+  CHECK(!incompatible);
+  CHECK_EQ(projected->view.state, KIRINO_PROJECTION_STALE);
+  CHECK_EQ(projected->view.reason, KIRINO_PROJECTION_FOREIGN_SCOPE);
+}
+
+void presentation_region_changes_are_configuration_changes() {
+  Harness h;
+  auto wire = headers();
+  append(wire, media());
+  h.feed(wire);
+  auto sample = h.next();
+  auto original = h.bind(*sample);
+  CHECK(original);
+  auto update =
+      signal(audio_mpt((anchor_seconds << 32) | 0x80000000, 60000, 9, 1, 0x0110, 3, 4), 0x8000, 2);
+  input_test::pad_tlv(update);
+  CHECK_EQ(kirino_analysis_feed(h.raw.get(), update.data(), update.size(), h.offset), KIRINO_OK);
+  const auto incompatible = h.bind(*sample);
+  std::cerr << "presentation region incompatibleBind=" << bool(incompatible) << '\n';
+  CHECK(!incompatible);
+  CHECK_EQ(h.project(original)->view.reason, KIRINO_PROJECTION_FOREIGN_SCOPE);
+}
+
+void derived_clocks_do_not_pin_mandatory_configuration_slots() {
+  for (bool retain : {false, true}) {
+    Harness h;
+    std::vector<std::shared_ptr<const KirinoClockEvidence>> held;
+    h.feed(headers());
+    for (unsigned i = 1; i <= 280; ++i) {
+      auto wire = signal(audio_mpt((anchor_seconds + 2 * i) << 32, 60000, uint8_t((i + 8) & 31), i,
+                                   uint16_t(0x0110 + i)),
+                         0x8000, i + 1);
+      append(wire, media(i, true, i));
+      input_test::pad_tlv(wire);
+      const auto raw = kirino_analysis_feed(h.raw.get(), wire.data(), wire.size(), h.offset);
+      const auto status = h.parser->feed(wire, h.offset);
+      h.offset += wire.size();
+      if (raw != KIRINO_OK || status != KIRINO_OK)
+        std::cerr << "configuration pressure retain=" << retain << " update=" << i << " raw=" << raw
+                  << " media=" << status << '\n';
+      CHECK_EQ(raw, KIRINO_OK);
+      CHECK_EQ(status, KIRINO_OK);
+      auto sample = h.next();
+      auto bound = h.bind(*sample);
+      CHECK(bound);
+      if (retain) {
+        auto child = timing::bind_media_clock(bound, sample->header.pts,
+                                              {1, 1000, sample->header.epoch, true},
+                                              sample->header.epoch, 55, true);
+        CHECK(child);
+        held.push_back(std::move(child));
+      }
+    }
+    const auto catalog = h.budget.usage(mmt::StorageKind::catalog);
+    CHECK(catalog.objects < 100u);
+    const auto index = h.budget.usage(mmt::StorageKind::index);
+    CHECK_EQ(index.bytes > 0, retain);
+    if (retain) {
+      CHECK_EQ(held.front()->point.value.mmt.pts.ntp32_32, (anchor_seconds + 2) << 32);
+      CHECK_EQ(held.back()->presentation_epoch, 55u);
+    }
+    held.clear();
+    CHECK_EQ(h.budget.usage(mmt::StorageKind::catalog).objects, catalog.objects);
+    CHECK_EQ(h.budget.usage(mmt::StorageKind::index).bytes, 0u);
+    auto pressure = h.budget.reserve(mmt::StorageKind::index,
+                                     h.budget.available_bytes(mmt::StorageKind::index));
+    auto wire =
+        signal(audio_mpt((anchor_seconds + 600) << 32, 60000, 12, 281, 0x0300), 0x8000, 282);
+    append(wire, media(281, true, 281));
+    h.feed(wire);
+    auto next = h.next();
+    CHECK(!h.bind(*next));
+    pressure.reset();
+    CHECK(h.bind(*next));
+    std::cerr << "configuration pressure retain=" << retain
+              << " admitted=280 released=1 recovered=1\n";
+  }
+}
+
+Bytes ambiguous_packages(uint16_t sid) {
+  if (sid == 101)
+    return signal(mmt_package_fixture::advertised_packages(
+                      2, {{{0, 101}, {0, 0x80, 0}}, {{7, 0, 101}, {0, 0x80, 2}}}),
+                  0, 2);
+  return signal(mmt_package_fixture::advertised_packages(2, {{{0, 101}, {0, 0x80, 0}},
+                                                             {{0, uint8_t(sid)}, {0, 0x80, 1}},
+                                                             {{7, 0, uint8_t(sid)}, {0, 0x80, 2}}}),
+                0, 2);
+}
+
+Bytes ambiguous_pf(uint16_t sid, uint8_t version = 3) {
+  Bytes wire;
+  for (unsigned number = 0; number < 2; ++number) {
+    auto message = mmt_fixture::mh_eit_message();
+    message[8] = uint8_t(sid >> 8);
+    message[9] = uint8_t(sid);
+    message[10] = uint8_t(0xc1 | version << 1);
+    message[11] = number;
+    if (number)
+      message.resize(5 + 14 + 4);
+    mmt_information_fixture::seal(message);
+    append(wire, signal(message, 0xff02, version * 2 + number));
+  }
+  return wire;
+}
+
+void ambiguous_programs_affect_only_eligible_targets() {
+  for (unsigned scenario = 0; scenario < 6; ++scenario) {
+    Harness h;
+    auto wire = headers();
+    const auto sid = uint16_t(scenario == 0 ? 102 : 101);
+    append(wire, ambiguous_packages(sid));
+    if (scenario != 3)
+      append(wire, ntp((anchor_seconds - 2) << 32));
+    if (scenario != 2)
+      append(wire, ambiguous_pf(sid));
+    append(wire, ntp((anchor_seconds - 1) << 32));
+    append(wire, media());
+    if (scenario == 2) {
+      append(wire, ambiguous_pf(sid));
+      append(wire, ntp((anchor_seconds + 2) << 32));
+    }
+    h.feed(wire);
+    auto sample = h.next();
+    auto e = h.bind(*sample);
+    CHECK(e);
+    if (scenario == 5) {
+      auto budget = h.raw->budget();
+      const auto usage = budget->usage();
+      auto pressure = std::make_unique<analysis::Reservation>(
+          budget, analysis::Usage{0, budget->max_parsed - usage.parsed, 0, 0});
+      h.feed(ambiguous_pf(sid, 4));
+      pressure.reset();
+      h.feed(ntp(anchor_seconds << 32));
+    }
+    if (scenario == 4)
+      h.feed(signal(audio_mpt((anchor_seconds << 32) | 0x80000000, 60000, 9), 0x8000, 2, true, 2));
+    auto p = h.project(e);
+    std::cerr << "ambiguity scenario=" << scenario << " state=" << p->view.state
+              << " reason=" << p->view.reason << '\n';
+    if (scenario == 1)
+      CHECK_EQ(p->view.state, KIRINO_PROJECTION_AMBIGUOUS);
+    else if (scenario == 4)
+      CHECK_EQ(p->view.reason, KIRINO_PROJECTION_FOREIGN_SCOPE);
+    else if (scenario == 5)
+      CHECK_EQ(p->view.reason, KIRINO_PROJECTION_EVICTED);
+    else {
+      CHECK_EQ(p->view.state, KIRINO_PROJECTION_UNKNOWN);
+      CHECK_EQ(p->view.reason, KIRINO_PROJECTION_NO_PROGRAM);
+    }
+  }
+}
 
 void actual_5994_reordered_access_units_keep_native_generation() {
   Bytes descriptors;
@@ -767,8 +951,26 @@ void utc_profile_unknown_and_conflict_controls() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
   try {
+    if (argc > 1) {
+      const std::string_view selected = argv[1];
+      if (selected == "configuration")
+        independent_configuration_semantics_reject_raw_ahead_changes();
+      else if (selected == "region")
+        presentation_region_changes_are_configuration_changes();
+      else if (selected == "pressure")
+        derived_clocks_do_not_pin_mandatory_configuration_slots();
+      else if (selected == "ambiguity")
+        ambiguous_programs_affect_only_eligible_targets();
+      else
+        CHECK(false);
+      return 0;
+    }
+    independent_configuration_semantics_reject_raw_ahead_changes();
+    presentation_region_changes_are_configuration_changes();
+    derived_clocks_do_not_pin_mandatory_configuration_slots();
+    ambiguous_programs_affect_only_eligible_targets();
     actual_5994_reordered_access_units_keep_native_generation();
     actual_era_rollover_fraction_and_latest_unknown_clock();
     signed_precision_bounds_and_activation_are_not_exact_time();

@@ -15,6 +15,7 @@ PackageTarget package_target(const Information &, const PackageRoster &,
                              const PackageRoster::Location &) noexcept;
 bool location_matches(const PackageRoster &, const PackageRoster::Location &, const ContextKey &,
                       const UdpFlow *) noexcept;
+bool association_candidate(const Information &, TableSource, uint16_t service, KirinoServiceID);
 KirinoSIAssociationView associate(const Information &, TableSource, uint16_t service,
                                   uint8_t version, uint8_t section_mask);
 } // namespace kirino::mmt

@@ -5,6 +5,7 @@
 #include <array>
 #include <limits>
 #include <mutex>
+#include <tuple>
 
 namespace kirino::mmt {
 namespace {
@@ -200,6 +201,47 @@ KirinoTrackView TrackConfiguration::track_view() const {
   return view;
 }
 
+bool TrackConfiguration::equivalent(const Data &a, const Data &b) {
+  const auto audio = [](const KirinoAudioMetadata &v) {
+    return std::tie(v.layout, v.declared_layout, v.channels, v.sample_rate, v.channel_mask,
+                    v.evidence, v.has_main_component, v.main_component);
+  };
+  const auto video = [](const KirinoVideoMetadata &v) {
+    return std::tie(v.width, v.height, v.sar_num, v.sar_den, v.color_primaries,
+                    v.transfer_characteristics, v.matrix_coefficients, v.color_range,
+                    v.dimensions_evidence, v.sar_evidence, v.color_evidence);
+  };
+  const auto description = [&](const Description &v) {
+    return std::tuple(v.codec, v.kind, v.framing, v.time_base_num, v.time_base_den, video(v.video),
+                      v.bit_depth, v.chroma, audio(v.audio), v.caption_format, v.caption_profile,
+                      v.caption_plane, v.component_tag, v.mmt_audio, v.mmt_asset, v.subtitle);
+  };
+  return a.transport == b.transport && a.packet_id == b.packet_id &&
+         description(a.description) == description(b.description) && a.codec == b.codec &&
+         a.channel_positions == b.channel_positions &&
+         a.presentation_regions == b.presentation_regions &&
+         std::equal(
+             a.hdr.begin(), a.hdr.end(), b.hdr.begin(), b.hdr.end(),
+             [](const auto &x, const auto &y) { return x.kind == y.kind && x.bytes == y.bytes; }) &&
+         std::equal(a.languages.begin(), a.languages.end(), b.languages.begin(), b.languages.end(),
+                    [](const auto &x, const auto &y) {
+                      return std::equal(std::begin(x.code), std::end(x.code), std::begin(y.code)) &&
+                             x.secondary == y.secondary && x.audio_type == y.audio_type;
+                    });
+}
+
+KirinoStatus
+TrackConfiguration::copy_for_index(Budget &budget,
+                                   std::shared_ptr<const TrackConfiguration> &out) const {
+  out.reset();
+  return api::boundary([&] {
+    auto reservation = budget.reserve(StorageKind::index, storage_bytes());
+    out = std::shared_ptr<const TrackConfiguration>(
+        new TrackConfiguration(data, std::move(reservation)));
+    return KIRINO_OK;
+  });
+}
+
 KirinoStatus TrackConfiguration::copy(const View &view, Budget &budget,
                                       std::shared_ptr<const TrackConfiguration> &out) {
   const auto borrowed_input_owner = std::move(out);
@@ -232,6 +274,7 @@ KirinoStatus TrackConfiguration::copy(const View &view, Budget &budget,
     size_t metadata = elements(view.hdr.size(), sizeof(HDRMetadata));
     add(metadata, elements(view.channel_positions.size(), sizeof(KirinoAudioChannel)));
     add(metadata, elements(view.languages.size(), sizeof(KirinoLanguageView)));
+    add(metadata, elements(view.presentation_regions.size(), sizeof(PresentationRegion)));
     if (metadata > limits.max_metadata_bytes)
       return KIRINO_LIMIT;
     for (const auto &hdr : view.hdr) {
@@ -253,6 +296,8 @@ KirinoStatus TrackConfiguration::copy(const View &view, Budget &budget,
     data.codec.assign(view.codec.begin(), view.codec.end());
     data.channel_positions.assign(view.channel_positions.begin(), view.channel_positions.end());
     data.languages.assign(view.languages.begin(), view.languages.end());
+    data.presentation_regions.assign(view.presentation_regions.begin(),
+                                     view.presentation_regions.end());
     data.hdr.reserve(view.hdr.size());
     for (const auto &hdr : view.hdr)
       data.hdr.push_back({hdr.kind, {hdr.bytes.begin(), hdr.bytes.end()}});

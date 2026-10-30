@@ -340,10 +340,10 @@ struct Parser::Impl final : aribtlv::Sink {
       d.audio.main_component = track.audio->main_component;
       d.audio.evidence = KIRINO_EVIDENCE_DECLARED;
       d.mmt_audio =
-          AudioConfiguration{track.audio->stream_content,    track.audio->component_type,
-                             track.audio->stream_type,       track.audio->simulcast_group_tag,
-                             track.audio->es_multi_lingual,  track.audio->quality_indicator,
-                             track.audio->sampling_rate_code};
+          AudioConfiguration{track.audio->stream_content,     track.audio->component_type,
+                             track.audio->stream_type,        track.audio->simulcast_group_tag,
+                             track.audio->es_multi_lingual,   track.audio->quality_indicator,
+                             track.audio->sampling_rate_code, track.audio->component_tag};
     }
     if (track.subtitle) {
       const auto &s = *track.subtitle;
@@ -369,6 +369,11 @@ struct Parser::Impl final : aribtlv::Sink {
       std::copy_n(track.audio->secondary_language.begin(), 3, languages[count++].code);
     }
     view.languages = std::span(languages).first(count);
+    std::pmr::vector<PresentationRegion> regions(storage.get());
+    regions.reserve(track.presentation_regions.size());
+    for (const auto &region : track.presentation_regions)
+      regions.push_back({region.mpu_sequence_number, region.layout_number, region.region_number});
+    view.presentation_regions = regions;
     std::shared_ptr<const TrackConfiguration> result;
     require(TrackConfiguration::copy(view, budget, result));
     return result;

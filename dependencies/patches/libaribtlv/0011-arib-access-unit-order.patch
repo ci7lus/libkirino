@@ -1,0 +1,325 @@
+--- a/src/mmtp_media_parser.cpp
++++ b/src/mmtp_media_parser.cpp
+@@ -161,8 +161,8 @@
+     case 2:
+         if (assembler.state == FragmentState::Skipping) return;
+         if (assembler.state != FragmentState::Collecting ||
+-            assembler.mpu_sequence != mpu_sequence || assembler.sample_number != sample_number ||
+-            assembler.timed != timed) {
++            assembler.mpu_sequence != mpu_sequence ||
++            (!timed && assembler.sample_number != sample_number) || assembler.timed != timed) {
+             assembler.data.clear();
+             assembler.state = FragmentState::Skipping;
+             track.discontinuity = true;
+@@ -180,8 +180,8 @@
+             return;
+         }
+         if (assembler.state != FragmentState::Collecting ||
+-            assembler.mpu_sequence != mpu_sequence || assembler.sample_number != sample_number ||
+-            assembler.timed != timed) {
++            assembler.mpu_sequence != mpu_sequence ||
++            (!timed && assembler.sample_number != sample_number) || assembler.timed != timed) {
+             assembler.data.clear();
+             assembler.state = FragmentState::Idle;
+             track.discontinuity = true;
+@@ -271,8 +271,7 @@
+         const bool begins_access_unit = nal_type == 35 ||
+             (first_slice && pending.has_vcl) ||
+             ((nal_type == 32 || nal_type == 33 || nal_type == 34 || nal_type == 39) &&
+-             pending.has_vcl) ||
+-            (sample_number && *sample_number != 0 && pending.active && pending.sample_number != sample_number);
++             pending.has_vcl);
+         if (pending.active && begins_access_unit) {
+             finalize_hevc(track, input_range.end);
+         }
+@@ -463,14 +462,8 @@
+                                   aribtlv::storage::Vector<SubtitleResource> subtitle_resources) {
+     const auto input_offset = input_range.begin;
+     std::optional<SourceTiming> source_timing;
+-    std::size_t au_index = 0;
+-    if (sample_number && *sample_number != 0) {
+-        au_index = static_cast<std::size_t>(*sample_number - 1);
+-        if (track.au_index <= au_index) track.au_index = au_index + 1;
+-    } else {
+-        au_index = track.au_index;
+-        ++track.au_index;
+-    }
++    const auto au_index = track.au_index;
++    ++track.au_index;
+     const auto timestamp = track.timestamps.find(mpu_sequence);
+     const auto extended = track.extended_timestamps.find(mpu_sequence);
+     std::int64_t dts_offset = 0;
+@@ -521,7 +514,7 @@
+             pts_offset, dts_offset, extended->second.declared_timescale,
+             au_index, extended->second.leap_indicator, track.leap_ntp_offset,
+             timestamp->second.receipt, extended->second.receipt, sample_number,
+-            sample_number && *sample_number != 0};
++            false};
+         // Deliberately corrects unit.source_ntp too, not just the media
+         // timeline: TR-B39 Appendix 1 section 2.1 documents this model as
+         // leaving the receiver a full second "asynchronous with respect to
+--- a/tests/demuxer_tests.cpp
++++ b/tests/demuxer_tests.cpp
+@@ -307,11 +307,6 @@
+     descriptor(value, 0x8026, extended);
+ }
+ 
+-// Unlike timing_descriptors() above, this carries a distinct dts_pts_offset per
+-// access unit (pts_offset_type == 2), so tests can prove the descriptor is indexed
+-// by sample_number rather than by emission order. pts_offsets must be uniform across
+-// entries unless a test is specifically exercising the non-uniform rejection, since
+-// emit_access_unit() only accumulates it correctly when it is constant across the MPU.
+ void per_au_timing_descriptors(aribtlv::storage::Vector<std::uint8_t>& value,
+                                const std::uint32_t mpu_sequence,
+                                const std::uint32_t timescale,
+@@ -1628,7 +1623,7 @@
+     }
+ }
+ 
+-void test_sample_association_distinguishes_wire_zero_index_and_untimed_item() {
++void test_raw_sample_diagnostics_distinguish_zero_nonzero_and_untimed() {
+     for (const int mode : {0, 1, 2}) {
+         auto stream = signalling_tlv(1, 0, audio_discovery_message_with_leap(1, 100ULL << 32U, 0));
+         const auto payload = mode == 2 ? non_timed_mpu_payload(1, {0x11, 0x22}, 42)
+@@ -1642,8 +1637,58 @@
+               "sample association control did not emit");
+         const auto& timing = *sink.access_units[0].source_timing;
+         check(timing.sample_number == (mode == 2 ? std::nullopt : std::optional<std::uint32_t>{mode}) &&
+-                  timing.index_from_sample_number == (mode == 1) && timing.access_unit_index == 0,
++                  !timing.index_from_sample_number && timing.access_unit_index == 0,
+               "an untimed item or emission counter was presented as wire sample index");
++    }
++}
++
++void test_fragment_assembly_ignores_unoperated_sample_numbers() {
++    for (const auto policy : {aribtlv::CollectionPolicy::Full, aribtlv::CollectionPolicy::Playback})
++    for (const bool split : {false, true}) {
++        auto stream = signalling_tlv(1, 0, audio_discovery_message_with_leap(1, 100ULL << 32U, 0));
++        for (const std::uint32_t sequence : {1U, 2U}) {
++            auto payload = fragmented_mpu_payload(1, sequence == 1 ? 1 : 3,
++                {static_cast<std::uint8_t>(sequence == 1 ? 0x11 : 0x22)});
++            payload[15] = sequence == 1 ? 0 : 17;
++            const auto packet = tlv_for_mmtp(1, mmtp_packet(0xf310, sequence,
++                100U << 16U, sequence == 1, payload));
++            stream.insert(stream.end(), packet.begin(), packet.end());
++        }
++        TestSink sink;
++        aribtlv::Limits limits; limits.collection_policy = policy;
++        aribtlv::Demuxer parser(sink, limits);
++        if (split) for (std::size_t i = 0; i < stream.size(); ++i) parser.push(stream.data() + i, 1);
++        else parser.push(stream.data(), stream.size());
++        parser.flush();
++        check(sink.access_units.size() == 1 && sink.access_units[0].source_timing,
++              "an ignored sample-number change discarded a complete fragmented MFU");
++        const auto& timing = *sink.access_units[0].source_timing;
++        check(timing.sample_number == 0 && timing.access_unit_index == 0 && !timing.index_from_sample_number,
++              "fragment assembly changed the first received raw number or observed access-unit order");
++    }
++}
++
++void test_untimed_fragment_assembly_preserves_item_identity() {
++    for (const auto policy : {aribtlv::CollectionPolicy::Full, aribtlv::CollectionPolicy::Playback})
++    for (const bool split : {false, true}) for (const std::uint32_t mismatched : {0U, 2U, 3U}) {
++        auto stream = signalling_tlv(1, 0, audio_discovery_message_with_leap(1, 100ULL << 32U, 0));
++        for (const std::uint32_t sequence : {1U, 2U, 3U}) {
++            auto payload = non_timed_mpu_payload(1,
++                {static_cast<std::uint8_t>(sequence == 1 ? 0x11 : 0x22)},
++                sequence == mismatched ? 42 : 41);
++            payload[2] |= static_cast<std::uint8_t>(sequence << 1U);
++            const auto packet = tlv_for_mmtp(1, mmtp_packet(0xf310, sequence,
++                100U << 16U, sequence == 1, payload));
++            stream.insert(stream.end(), packet.begin(), packet.end());
++        }
++        TestSink sink;
++        aribtlv::Limits limits; limits.collection_policy = policy;
++        aribtlv::Demuxer parser(sink, limits);
++        if (split) for (std::size_t i = 0; i < stream.size(); ++i) parser.push(stream.data() + i, 1);
++        else parser.push(stream.data(), stream.size());
++        parser.flush();
++        check(sink.access_units.size() == (mismatched ? 0U : 1U),
++              "untimed fragmented MFUs lost their significant item identity");
+     }
+ }
+ 
+@@ -2264,7 +2309,7 @@
+           "timestamp-origin restart checkpoint could not reproduce its RAP");
+ }
+ 
+-void test_extended_timestamp_indexed_by_sample_number() {
++void test_extended_timestamp_uses_observed_order_despite_sample_number() {
+     // dts_pts_offsets[0] == 0 keeps the first AU's own PTS at the Demuxer's
+     // presentation-timeline origin, so the remaining assertions can compare
+     // directly against the raw per-AU descriptor offsets below. pts_offsets is
+@@ -2286,7 +2331,6 @@
+     add_mfu(1, false, {0, 0, 0, 3, 0x02, 0x01, 0x80});
+     add_mfu(2, false, {0, 0, 0, 2, 0x46, 0x01});
+     add_mfu(2, false, {0, 0, 0, 3, 0x02, 0x01, 0x80});
+-    // sample_number 3 is intentionally never delivered, leaving a hole.
+     add_mfu(4, false, {0, 0, 0, 2, 0x46, 0x01});
+     add_mfu(4, false, {0, 0, 0, 3, 0x02, 0x01, 0x80});
+ 
+@@ -2299,14 +2343,13 @@
+     for (const auto& unit : sink.access_units) {
+         if (unit.codec == aribtlv::Codec::Hevc) video.push_back(&unit);
+     }
+-    check(video.size() == 3, "expected exactly three HEVC access units around the dropped AU");
++    check(video.size() == 3, "unoperated sample numbers changed the HEVC access-unit count");
+     check(video[0]->dts.value == 0 && video[0]->pts.value == 0,
+-          "first access unit did not use its own sample_number offsets");
++          "first access unit lost its observed descriptor offset");
+     check(video[1]->dts.value == 111 && video[1]->pts.value == 131,
+-          "second access unit did not use its own sample_number offsets");
+-    check(video[2]->dts.value == 333 && video[2]->pts.value == 373,
+-          "access unit after the dropped sample_number was shifted onto the wrong "
+-          "descriptor entry");
++          "second access unit lost its observed descriptor offset");
++    check(video[2]->dts.value == 222 && video[2]->pts.value == 252,
++          "a sample-number jump changed the observed HEVC order");
+ }
+ 
+ void test_mpu_au_count_mismatch_flags_discontinuity() {
+@@ -2390,7 +2433,7 @@
+           "second non-timed access unit did not fall back to the emission counter");
+ }
+ 
+-void test_aac_extended_timestamp_indexed_by_sample_number() {
++void test_aac_timestamp_uses_observed_order_despite_sample_number() {
+     const aribtlv::storage::Vector<std::uint16_t> dts_pts_offsets{0, 20, 30, 40};
+     const aribtlv::storage::Vector<std::uint16_t> pts_offsets{111, 111, 111, 111};
+     auto stream = signalling_tlv(
+@@ -2406,7 +2449,6 @@
+     };
+     add_mfu(1, {0x11, 0x22});
+     add_mfu(2, {0x33, 0x44});
+-    // sample_number 3 is intentionally never delivered, leaving a hole.
+     add_mfu(4, {0x55, 0x66});
+ 
+     TestSink sink;
+@@ -2418,23 +2460,16 @@
+     for (const auto& unit : sink.access_units) {
+         if (unit.codec == aribtlv::Codec::AacLatm) audio.push_back(&unit);
+     }
+-    check(audio.size() == 3, "expected exactly three AAC access units around the dropped AU");
++    check(audio.size() == 3, "unoperated sample numbers changed the AAC access-unit count");
+     check(audio[0]->dts.value == 0 && audio[0]->pts.value == 0,
+-          "first AAC access unit did not use its own sample_number offsets");
++          "first AAC access unit lost its observed descriptor offset");
+     check(audio[1]->dts.value == 111 && audio[1]->pts.value == 131,
+-          "second AAC access unit did not use its own sample_number offsets");
+-    check(audio[2]->dts.value == 333 && audio[2]->pts.value == 373,
+-          "AAC access unit after the dropped sample_number was shifted onto the wrong "
+-          "descriptor entry");
+-}
+-
+-void test_out_of_order_sample_number_is_dropped() {
+-    // dts_offset is au_index * pts_offsets[0] (see emit_access_unit()), which
+-    // strictly increases with au_index; pts_offsets must stay uniform across
+-    // the MPU or emit_access_unit() rejects the whole descriptor entry instead.
+-    // Delivering sample_number 4 before 2 therefore produces a decreasing
+-    // dts_offset that the guard must reject; sample_number 5 afterward proves
+-    // the following access unit is still emitted, marked discontinuous.
++          "second AAC access unit lost its observed descriptor offset");
++    check(audio[2]->dts.value == 222 && audio[2]->pts.value == 252,
++          "a sample-number jump changed the observed AAC order");
++}
++
++void test_out_of_order_sample_number_does_not_drop_media() {
+     const aribtlv::storage::Vector<std::uint16_t> dts_pts_offsets{0, 20, 30, 40, 50};
+     const aribtlv::storage::Vector<std::uint16_t> pts_offsets{111, 111, 111, 111, 111};
+     auto stream = signalling_tlv(
+@@ -2466,24 +2501,19 @@
+     for (const auto& unit : sink.access_units) {
+         if (unit.codec == aribtlv::Codec::Hevc) video.push_back(&unit);
+     }
+-    check(video.size() == 3, "out-of-order sample_number 2 access unit was emitted");
+-    check(video[0]->dts.value == 0 && video[1]->dts.value == 333 && video[2]->dts.value == 444,
+-          "surviving access units did not use their own sample_number offsets");
+-    check(video[2]->discontinuity,
+-          "access unit after the dropped decode timestamp was not marked discontinuous");
+-    check(std::any_of(sink.errors.begin(), sink.errors.end(), [](const auto& error) {
+-              return error.code == aribtlv::ErrorCode::MalformedInput && error.recoverable &&
+-                  error.message ==
+-                      "dropped access unit with a decreasing decode timestamp inside an MPU";
+-          }),
+-          "out-of-order sample_number did not raise a recoverable decreasing-DTS error");
+-}
+-
+-void test_sample_number_change_starts_a_new_access_unit() {
+-    // Neither AU carries an AUD (NAL 35) or a parameter-set/prefix-SEI NAL,
+-    // and the second AU's VCL NAL has first_slice_segment_in_pic_flag CLEAR
+-    // (the top bit of its third byte is 0), so the other three boundary
+-    // terms all stay false. Only the sample_number change can split them.
++    check(video.size() == 4, "an unoperated sample number dropped a complete access unit");
++    for (std::size_t i = 0; i < video.size(); ++i) {
++        check(video[i]->dts.value == static_cast<std::int64_t>(i * 111),
++              "an unoperated sample number changed observed decode order");
++        check(video[i]->source_timing && !video[i]->source_timing->index_from_sample_number,
++              "an unoperated sample number became descriptor index evidence");
++    }
++    check(std::none_of(sink.errors.begin(), sink.errors.end(), [](const auto& error) {
++              return error.message == "dropped access unit with a decreasing decode timestamp inside an MPU";
++          }), "an ignored sample-number decrease raised a false DTS error");
++}
++
++void test_sample_number_change_does_not_split_a_picture() {
+     const aribtlv::storage::Vector<std::uint16_t> dts_pts_offsets{0, 20};
+     const aribtlv::storage::Vector<std::uint16_t> pts_offsets{111, 111};
+     auto stream = signalling_tlv(
+@@ -2497,10 +2527,8 @@
+                            mpu_payload(1, mfu, sample_number)));
+         stream.insert(stream.end(), packet.begin(), packet.end());
+     };
+-    // A freshly-installed video track waits for a RAP before emitting, so
+-    // the first AU must be delivered as MMTP random-access.
+-    add_mfu(1, true, {0, 0, 0, 3, 0x02, 0x01, 0x80}); // pending empty, first_slice irrelevant
+-    add_mfu(2, false, {0, 0, 0, 3, 0x02, 0x01, 0x00}); // first_slice_segment_in_pic_flag CLEAR
++    add_mfu(1, true, {0, 0, 0, 3, 0x02, 0x01, 0x80});
++    add_mfu(2, false, {0, 0, 0, 3, 0x02, 0x01, 0x00});
+ 
+     TestSink sink;
+     aribtlv::Demuxer demuxer(sink);
+@@ -2511,13 +2539,10 @@
+     for (const auto& unit : sink.access_units) {
+         if (unit.codec == aribtlv::Codec::Hevc) video.push_back(&unit);
+     }
+-    check(video.size() == 2,
+-          "sample_number change did not split two plain VCL NAL units into separate "
+-          "access units");
++    check(video.size() == 1 && video[0]->data.size() == 12,
++          "an ignored MFU sample-number change split one complete picture");
+     check(video[0]->dts.value == 0 && video[0]->pts.value == 0,
+-          "first access unit did not carry its own descriptor entry");
+-    check(video[1]->dts.value == 111 && video[1]->pts.value == 131,
+-          "second access unit did not carry its own descriptor entry");
++          "a continuation slice advanced the access-unit descriptor index");
+ }
+ 
+ void test_pts_offset_type_2_uniform_matches_pts_offset_type_1() {
+@@ -2841,7 +2866,9 @@
+     test_dynamic_audio_layout_metadata();
+     test_authenticated_mmtp_payload_bounds();
+     test_completed_mapping_receipts_follow_actual_delayed_dependencies();
+-    test_sample_association_distinguishes_wire_zero_index_and_untimed_item();
++    test_raw_sample_diagnostics_distinguish_zero_nonzero_and_untimed();
++    test_fragment_assembly_ignores_unoperated_sample_numbers();
++    test_untimed_fragment_assembly_preserves_item_identity();
+     test_media_extent_separates_delayed_trigger_and_complete_fragments();
+     test_wire_anchor_preserves_fraction_after_normalization();
+     test_missing_declared_scale_stays_unknown_in_source_timing();
+@@ -2857,12 +2884,12 @@
+     test_reposition_drops_orphan_hevc_irap_continuation();
+     test_access_unit_restart_offset_is_snapshotted();
+     test_restart_offset_includes_timestamp_mapping_origin();
+-    test_extended_timestamp_indexed_by_sample_number();
++    test_extended_timestamp_uses_observed_order_despite_sample_number();
+     test_mpu_au_count_mismatch_flags_discontinuity();
+     test_non_timed_media_mfu_ignores_opaque_header_as_sample_number();
+-    test_aac_extended_timestamp_indexed_by_sample_number();
+-    test_out_of_order_sample_number_is_dropped();
+-    test_sample_number_change_starts_a_new_access_unit();
++    test_aac_timestamp_uses_observed_order_despite_sample_number();
++    test_out_of_order_sample_number_does_not_drop_media();
++    test_sample_number_change_does_not_split_a_picture();
+     test_pts_offset_type_2_uniform_matches_pts_offset_type_1();
+     test_pts_offset_type_2_non_uniform_is_rejected();
+     test_pts_offset_type_3_is_rejected();

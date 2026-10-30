@@ -14,3 +14,6 @@
 | [0008-ordinary-ip-contexts](0008-ordinary-ip-contexts.patch) | 通常のIPv4・IPv6のUDPヘッダーとチェックサムを検査し、同一フローのMMTPを振り分けます。 |
 | [0009-media-provenance](0009-media-provenance.patch) | メディアの入力範囲と受信したタイムスタンプを示し、サンプルからその取得元をたどれるようにします。 |
 | [0010-timing-receipts](0010-timing-receipts.patch) | 時刻の対応を受信した位置と内容をC・C++の利用側に渡し、該当するサンプルに結び付けます。 |
+| [0011-arib-access-unit-order](0011-arib-access-unit-order.patch) | 時刻付きMFUの順序とHEVCの画像境界を、観測したAU順序とHEVC構文から決定します。 |
+
+パッケージ、経路、現在・次番組の扱いはARIB TR-B39 2.5-E1の13.1、14.3.1、18.1、34.1〜34.3、34.17節を参照します。時刻付きMFUの順序は同規格の第1部第7編5.5.2.3節、表5-15・5-17に従います。IPとUDPのチェックサムはRFC 791の3.1節、RFC 768、RFC 2460の8.1節に基づきます。

@@ -12,7 +12,8 @@ using namespace kirino::mmt;
 
 static void append_audio_mpu(std::vector<uint8_t> &wire, uint32_t sequence, uint64_t anchor,
                              std::optional<uint8_t> binding = std::nullopt,
-                             bool declared_timescale = true, uint32_t timescale = 180000) {
+                             bool declared_timescale = true, uint32_t timescale = 180000,
+                             uint32_t sample_number = 0) {
   std::vector<uint8_t> descriptors;
   mmt_fixture::descriptor(descriptors, 0x8011, {0x01, 0x10});
   mmt_fixture::descriptor(descriptors, 0x8014,
@@ -32,8 +33,27 @@ static void append_audio_mpu(std::vector<uint8_t> &wire, uint32_t sequence, uint
   wire.insert(wire.end(), signalling.begin(), signalling.end());
   const auto media = mmt_fixture::tlv_for_mmtp(
       1, mmt_fixture::mmtp_packet(0xf310, sequence, 100U << 16U, true,
-                                  mmt_fixture::mpu_payload(sequence, {0x11, 0x22})));
+                                  mmt_fixture::mpu_payload(sequence, {0x11, 0x22}, sample_number)));
   wire.insert(wire.end(), media.begin(), media.end());
+}
+
+static void playback_ignores_unoperated_wire_sample_numbers() {
+  for (const uint32_t number : {0u, 1u, 17u}) {
+    std::vector<uint8_t> wire;
+    append_audio_mpu(wire, 1, 100ULL << 32U, std::nullopt, true, 180000, number);
+    auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{124});
+    Parser parser({{124}, 1}, ids, 1, Budget{});
+    CHECK_EQ(parser.feed(wire, 0), KIRINO_OK);
+    CHECK_EQ(parser.finish(), KIRINO_OK);
+    std::shared_ptr<const Sample> sample;
+    CHECK_EQ(parser.next(sample), KIRINO_OK);
+    CHECK(sample->header.source_timing);
+    const auto &timing = *sample->header.source_timing;
+    CHECK_EQ(timing.sample_number.value(), number);
+    CHECK_EQ(timing.access_unit_index, 0u);
+    CHECK_EQ(timing.pts_offset, 0);
+    CHECK_EQ(timing.dts_offset, 0);
+  }
 }
 
 static void decreasing_source_dts_starts_a_new_native_epoch() {
@@ -239,6 +259,7 @@ static void reorder_and_distinct_scopes_do_not_share_old_anchors() {
 
 int main() {
   try {
+    playback_ignores_unoperated_wire_sample_numbers();
     decreasing_source_dts_starts_a_new_native_epoch();
     source_points_preserve_fractions_and_refuse_unknown_relations();
     reorder_and_distinct_scopes_do_not_share_old_anchors();

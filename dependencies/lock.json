@@ -200,6 +200,10 @@
         {
           "path": "dependencies/patches/libaribtlv/0010-timing-receipts.patch",
           "sha256": "1b5fc32f9b5750f0219885c1c5e53acd41e84d36fc67cbf11014eea9acd8210f"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0011-arib-access-unit-order.patch",
+          "sha256": "c7f7462701c63b72597aca7262ad5ac9959c4a142959631b24afdd84415c708c"
         }
       ],
       "configure": [

@@ -61,9 +61,32 @@ KirinoAudioPresentationLayout audio_layout(aribtlv::AudioChannelLayout value) {
 } // namespace
 
 struct Parser::Impl final : aribtlv::Sink {
+  struct ActualMpt {
+    std::shared_ptr<const Reservation> reservation;
+    catalog::MMTServiceKey service;
+    uint16_t packet = 0;
+    uint64_t offset = 0, generation = 0;
+    size_t unsupported = 0;
+    aribtlv::storage::Vector<aribtlv::TrackInfo> tracks;
+  };
+
+  struct Slot {
+    std::shared_ptr<const ActualMpt> fact;
+    bool current = true;
+
+    const ActualMpt *operator->() const { return fact.get(); }
+
+    const ActualMpt *get() const { return fact.get(); }
+  };
+
+  using Bank = std::pmr::vector<Slot>;
+
   struct Row {
-    aribtlv::TrackInfo track;
+    std::shared_ptr<const ActualMpt> actual;
+    size_t index = 0;
     std::shared_ptr<const TrackConfiguration> configuration;
+
+    const aribtlv::TrackInfo &track() const { return actual->tracks[index]; }
   };
 
   Budget budget;
@@ -79,6 +102,7 @@ struct Parser::Impl final : aribtlv::Sink {
   bool finished = false, attached = false;
   std::optional<uint64_t> cursor;
   uint64_t decode_order = 0, next_configuration = 1, next_information = 1;
+  Bank bank;
   std::pmr::vector<Row> rows;
   std::pmr::vector<std::shared_ptr<const Sample>> pending;
   Diagnostics diagnostics;
@@ -98,7 +122,8 @@ struct Parser::Impl final : aribtlv::Sink {
        Budget shared, Collection mode, std::shared_ptr<const Reservation> lease)
       : budget(std::move(shared)), owner(std::move(lease)), storage(make_storage(budget)),
         metadata(acquisition, budget), identities(std::move(ids)), observer(id),
-        observation(acquisition), collection(mode), rows(storage.get()), pending(storage.get()) {
+        observation(acquisition), collection(mode), bank(metadata.workspace().get()),
+        rows(storage.get()), pending(storage.get()) {
     if (!identities || !observer || !observation.source.value || !observation.acquisition_epoch)
       throw api::Error{KIRINO_INVALID_DATA};
     identities->attach(observer);
@@ -139,6 +164,7 @@ struct Parser::Impl final : aribtlv::Sink {
     provider.reset();
     pending.clear();
     rows.clear();
+    bank.clear();
     metadata.reset(observation);
     if (attached) {
       identities->detach(observer);
@@ -160,16 +186,17 @@ struct Parser::Impl final : aribtlv::Sink {
   }
 
   std::shared_ptr<const TrackConfiguration> configuration(const aribtlv::TrackInfo &track,
-                                                          const catalog::MMTServiceKey &service) {
+                                                          const catalog::MMTServiceKey &service,
+                                                          KirinoServiceID service_id,
+                                                          KirinoTrackID track_id) {
     TrackConfiguration::View view{};
     view.context_id = track.context_id;
     view.packet_id = track.packet_id;
     view.package = service.package;
     view.asset = track.asset_id;
     auto &d = view.description;
-    catalog::MMTTrackKey key{service, {track.asset_id.begin(), track.asset_id.end()}};
-    d.track = identities->mmt_track(observer, key).id;
-    d.service = identities->mmt_service(observer, service);
+    d.track = track_id;
+    d.service = service_id;
     d.observation = observation;
     d.component_tag = track.component_tag;
     d.mmt_asset = AssetProvenance{track.identifier_type, track.asset_id_scheme};
@@ -255,126 +282,378 @@ struct Parser::Impl final : aribtlv::Sink {
     return result;
   }
 
+  const UdpFlow *flow(const Information &root, uint32_t context) const noexcept {
+    for (const auto &binding : root.flows)
+      if (binding->context_id == context)
+        return &binding->flow;
+    return nullptr;
+  }
+
+  static bool enriched(uint64_t receipt, uint64_t current) noexcept {
+    return receipt == current || (!receipt && current == 1);
+  }
+
+  bool current_roster(const Information &root, const PackageRoster &roster) const noexcept {
+    return enriched(roster.route_generation, route_generation(&root, roster.context_id));
+  }
+
+  const ActualMpt *actual(const Bank &facts, uint32_t context, const auto &package) const noexcept {
+    for (const auto &fact : facts)
+      if (fact.current && fact->service.context == context &&
+          fact->service.package.size() == package.size() &&
+          std::equal(package.begin(), package.end(), fact->service.package.begin()))
+        return fact.get();
+    return nullptr;
+  }
+
+  bool matches(const Information &root, const PackageRoster::Location &location,
+               PackageTarget target, const ActualMpt &fact) const noexcept {
+    return target.found && !target.ambiguous && target.context == fact.service.context &&
+           target.packet == fact.packet && location.package == fact.service.package &&
+           enriched(fact.generation, route_generation(&root, target.context)) &&
+           (location.type == 0 ||
+            (fact.generation && fact.generation == route_generation(&root, target.context)));
+  }
+
+  size_t roster_bytes(const PackageRoster &roster) const {
+    size_t bytes = sizeof(PackageRoster) + 256;
+    for (const auto *locations : {&roster.packages, &roster.retired})
+      for (const auto &location : *locations)
+        bytes += sizeof(PackageRoster::Location) + location.package.size() + location.bytes.size();
+    return bytes;
+  }
+
+  std::shared_ptr<PackageRoster> copy_roster(const PackageRoster &roster) {
+    auto lease = budget.reserve(StorageKind::catalog, roster_bytes(roster));
+    auto result = std::make_shared<PackageRoster>(roster);
+    result->reservation_ = std::move(lease);
+    return result;
+  }
+
+  void resolve_contributions(Information &root, const Bank &facts) {
+    for (auto &roster : root.rosters) {
+      if (!current_roster(root, *roster))
+        continue;
+      std::shared_ptr<PackageRoster> replacement;
+      if (!roster->source_flow && !roster->route_generation &&
+          route_generation(&root, roster->context_id) == 1) {
+        replacement = copy_roster(*roster);
+        replacement->source_flow = *flow(root, roster->context_id);
+        for (auto &location : replacement->retired)
+          if (location.type == 0 && !location.domain)
+            location.domain = replacement->source_flow;
+      }
+      for (size_t i = 0; i < roster->packages.size(); ++i) {
+        const auto &location = roster->packages[i];
+        const auto target = package_target(root, *roster, location);
+        if (!target.found || target.ambiguous)
+          continue;
+        const PackageRoster::Location::Target resolved{target.context, target.packet};
+        if (location.retained_target == resolved)
+          continue;
+        if (location.retained_target && location.retained_target->context_id != target.context) {
+          const auto fact = actual(facts, target.context, location.package);
+          if (!fact || !matches(root, location, target, *fact))
+            continue;
+        }
+        if (!replacement)
+          replacement = copy_roster(*roster);
+        replacement->packages[i].retained_target = resolved;
+      }
+      if (replacement)
+        roster = std::move(replacement);
+    }
+  }
+
+  struct Membership {
+    catalog::MMTServiceKey service;
+    const ActualMpt *proof = nullptr;
+    std::optional<uint16_t> packet;
+    std::vector<catalog::MMTTrackKey> tracks;
+  };
+
+  bool contributes(const Information &root, const ActualMpt &fact) const noexcept {
+    for (const auto &roster : root.rosters)
+      for (const auto &location : roster->packages) {
+        if (location.package != fact.service.package)
+          continue;
+        if ((location.retained_target &&
+             location.retained_target->context_id == fact.service.context) ||
+            location_matches(*roster, location, fact.service.context,
+                             flow(root, fact.service.context)))
+          return true;
+      }
+    return false;
+  }
+
+  void admit_subjects(const Information &root, const Bank &facts) const {
+    struct Key {
+      uint32_t context = 0;
+      std::span<const uint8_t> package;
+    };
+
+    struct Selector {
+      const PackageRoster *source = nullptr;
+      const PackageRoster::Location *location = nullptr;
+    };
+
+    std::array<Key, 64> keys;
+    std::array<Selector, 64> selectors;
+    size_t subjects = 0, unresolved = 0, tracks = 0;
+    const auto key = [&](uint32_t context, std::span<const uint8_t> package) {
+      for (size_t i = 0; i < subjects; ++i)
+        if (keys[i].context == context && std::ranges::equal(keys[i].package, package))
+          return;
+      if (subjects + unresolved == 64)
+        throw api::Error{KIRINO_LIMIT};
+      keys[subjects++] = {context, package};
+    };
+    for (const auto &fact : facts) {
+      key(fact->service.context, fact->service.package);
+      tracks += fact->tracks.size();
+    }
+    if (tracks > 256)
+      throw api::Error{KIRINO_LIMIT};
+    for (const auto &roster : root.rosters)
+      for (const auto *locations : {&roster->packages, &roster->retired})
+        for (const auto &location : *locations) {
+          if (location.retained_target &&
+              (locations == &roster->packages ||
+               location_matches(*roster, location, location.retained_target->context_id,
+                                flow(root, location.retained_target->context_id)))) {
+            key(location.retained_target->context_id, location.package);
+            continue;
+          }
+          bool duplicate = false;
+          for (size_t i = 0; i < unresolved; ++i) {
+            const auto &old = selectors[i];
+            duplicate |= same_location(location, *old.location) &&
+                         (location.type != 0 || (roster->context_id == old.source->context_id &&
+                                                 location.domain == old.location->domain &&
+                                                 roster->source_flow == old.source->source_flow));
+          }
+          if (duplicate)
+            continue;
+          if (subjects + unresolved == 64)
+            throw api::Error{KIRINO_LIMIT};
+          selectors[unresolved++] = {roster.get(), &location};
+        }
+  }
+
+  void reconcile(std::shared_ptr<Information> root, Bank facts) {
+    const auto previous = metadata.snapshot();
+    resolve_contributions(*root, facts);
+    if (previous)
+      std::erase_if(facts, [&](const auto &fact) {
+        return contributes(*previous, *fact.fact) && !contributes(*root, *fact.fact);
+      });
+    admit_subjects(*root, facts);
+    size_t selectors = 0;
+    for (const auto &roster : root->rosters)
+      selectors += roster->packages.size() + roster->retired.size();
+    const auto maximum_memberships = std::min<size_t>(64, facts.size() + selectors);
+    size_t scratch_bytes =
+        512 + maximum_memberships * (sizeof(Membership) + sizeof(catalog::MMTDesiredService));
+    for (const auto &fact : facts) {
+      scratch_bytes += 2 * fact->service.package.size();
+      for (const auto &track : fact->tracks)
+        scratch_bytes +=
+            sizeof(catalog::MMTTrackKey) + track.asset_id.size() + fact->service.package.size();
+    }
+    for (const auto &roster : root->rosters)
+      for (const auto &location : roster->packages)
+        scratch_bytes += 2 * location.package.size();
+    auto scratch = budget.reserve(StorageKind::catalog, scratch_bytes);
+    std::vector<Membership> memberships;
+    memberships.reserve(maximum_memberships);
+    const auto member = [&](const catalog::MMTServiceKey &key) -> Membership & {
+      const auto found = std::find_if(memberships.begin(), memberships.end(),
+                                      [&](const auto &entry) { return entry.service == key; });
+      if (found != memberships.end())
+        return *found;
+      memberships.push_back({key, nullptr, {}, {}});
+      return memberships.back();
+    };
+    for (const auto &roster : root->rosters)
+      for (const auto &location : roster->packages) {
+        if (!location.retained_target)
+          continue;
+        const auto retained = *location.retained_target;
+        auto &entry = member({retained.context_id, location.package});
+        if (!entry.proof)
+          entry.packet = retained.packet_id;
+        if (!current_roster(*root, *roster))
+          continue;
+        const auto target = package_target(*root, *roster, location);
+        const auto fact = actual(facts, retained.context_id, location.package);
+        if (fact && matches(*root, location, target, *fact) &&
+            target.context == retained.context_id && target.packet == retained.packet_id) {
+          entry.proof = fact;
+          entry.packet = fact->packet;
+        }
+      }
+    for (const auto &fact : facts) {
+      bool governed = contributes(*root, *fact.fact);
+      const auto tuple = flow(*root, fact->service.context);
+      for (const auto &roster : root->rosters) {
+        if (roster->context_id == fact->service.context &&
+            (!roster->source_flow || (tuple && *tuple == *roster->source_flow)))
+          governed = true;
+        for (const auto *locations : {&roster->packages, &roster->retired})
+          for (const auto &location : *locations)
+            if (location.package == fact->service.package &&
+                location_matches(*roster, location, fact->service.context, tuple))
+              governed = true;
+      }
+      const bool owned =
+          root->inventory &&
+          std::any_of(root->inventory->services.begin(), root->inventory->services.end(),
+                      [&](const auto &entry) { return entry.transport == fact->service; });
+      const bool contributed = previous && contributes(*previous, *fact.fact);
+      if (!governed && (fact.current || (owned && !contributed))) {
+        auto &entry = member(fact->service);
+        entry.packet = fact->packet;
+        if (fact.current &&
+            enriched(fact->generation, route_generation(root.get(), fact->service.context)))
+          entry.proof = fact.get();
+      }
+    }
+    if (previous && previous->inventory) {
+      size_t position = 0;
+      for (const auto &old : previous->inventory->services) {
+        const auto found =
+            std::find_if(memberships.begin() + position, memberships.end(),
+                         [&](const auto &entry) { return entry.service == old.transport; });
+        if (found != memberships.end())
+          std::rotate(memberships.begin() + position++, found, found + 1);
+      }
+      std::erase_if(facts, [&](const auto &fact) {
+        return std::any_of(previous->inventory->services.begin(),
+                           previous->inventory->services.end(),
+                           [&](const auto &old) { return old.transport == fact->service; }) &&
+               std::none_of(memberships.begin(), memberships.end(),
+                            [&](const auto &entry) { return entry.service == fact->service; });
+      });
+    }
+    std::vector<catalog::MMTDesiredService> desired;
+    desired.reserve(memberships.size());
+    size_t packages = 0, tracks = 0;
+    for (auto &entry : memberships) {
+      packages += entry.service.package.size();
+      if (entry.proof) {
+        tracks += entry.proof->tracks.size();
+        entry.tracks.reserve(entry.proof->tracks.size());
+        for (const auto &track : entry.proof->tracks)
+          entry.tracks.push_back({entry.service, {track.asset_id.begin(), track.asset_id.end()}});
+      }
+      desired.push_back({entry.service, entry.proof ? std::optional(catalog::MMTMptProof{
+                                                          entry.tracks, entry.proof->offset})
+                                                    : std::nullopt});
+    }
+    auto inventory = prepare_inventory(memberships.size(), tracks, packages);
+    std::pmr::vector<Row> updated(storage.get());
+    updated.reserve(tracks);
+    std::unique_ptr<catalog::Identities::PreparedMMTInventory> prepared;
+    require(identities->prepare_mmt_inventory(observer, observation, desired, prepared));
+    for (const auto &entry : memberships) {
+      const auto service = prepared->service(entry.service);
+      inventory->services.push_back({entry.service, service, bool(entry.proof), entry.packet,
+                                     entry.proof ? entry.proof->unsupported : 0,
+                                     entry.proof ? entry.proof->generation : 0});
+      if (!entry.proof)
+        continue;
+      const auto owner = std::find_if(facts.begin(), facts.end(),
+                                      [&](const auto &fact) { return fact.get() == entry.proof; });
+      for (size_t i = 0; i < entry.proof->tracks.size(); ++i) {
+        const auto &track = entry.proof->tracks[i];
+        const auto id = prepared->track(entry.tracks[i]).id;
+        const auto old = std::find_if(rows.begin(), rows.end(), [&](const auto &row) {
+          return row.configuration->data.description.track.value == id.value &&
+                 equivalent(row.track(), track);
+        });
+        auto config = old == rows.end() ? configuration(track, entry.service, service, id)
+                                        : old->configuration;
+        inventory->tracks.push_back(config);
+        updated.push_back({owner->fact, i, std::move(config)});
+      }
+    }
+    metadata.stage_inventory(*root, std::move(inventory));
+    const bool unchanged =
+        previous && root->inventory == previous->inventory && root->rosters == previous->rosters;
+    prepared->commit();
+    bank.swap(facts);
+    rows.swap(updated);
+    std::erase_if(pending, [&](const auto &sample) {
+      return std::none_of(rows.begin(), rows.end(), [&](const auto &row) {
+        return row.configuration->data.description.track.value == sample->header.track.value;
+      });
+    });
+    if (!unchanged)
+      metadata.commit_membership(std::move(root));
+  }
+
   void onMptSnapshot(const aribtlv::MptSnapshot &snapshot) override {
     check_cancelled();
     const auto published = metadata.snapshot();
-    const auto current = published ? published->inventory : nullptr;
     const auto generation = route_generation(published.get(), snapshot.context_id);
     const auto &limits = budget.limits();
     if (snapshot.package_id.empty() || snapshot.package_id.size() > limits.max_identity_bytes ||
         snapshot.tracks.size() > 256)
       throw api::Error{KIRINO_LIMIT};
-    const auto matches = [&](const catalog::MMTServiceKey &key) {
-      return key.context == snapshot.context_id &&
-             key.package.size() == snapshot.package_id.size() &&
-             std::equal(key.package.begin(), key.package.end(), snapshot.package_id.begin());
-    };
-    bool unchanged =
-        current &&
-        std::any_of(current->services.begin(), current->services.end(), [&](const auto &service) {
-          return matches(service.transport) && service.mpt_acquired &&
-                 service.mpt_source_packet == snapshot.source_packet_id &&
-                 service.unsupported_assets == snapshot.unsupported_assets &&
-                 service.mpt_route_generation == generation;
-        });
-    size_t compared = 0;
-    for (const auto &row : rows)
-      if (matches(row.configuration->data.transport.service)) {
-        unchanged &= compared < snapshot.tracks.size() &&
-                     row.track.track_id == snapshot.tracks[compared].track_id &&
-                     equivalent(row.track, snapshot.tracks[compared]);
-        ++compared;
+    const auto old = std::find_if(bank.begin(), bank.end(), [&](const auto &fact) {
+      return fact->service.context == snapshot.context_id &&
+             fact->service.package.size() == snapshot.package_id.size() &&
+             std::equal(snapshot.package_id.begin(), snapshot.package_id.end(),
+                        fact->service.package.begin());
+    });
+    const bool unchanged = old != bank.end() && old->current && (*old)->generation == generation &&
+                           (*old)->packet == snapshot.source_packet_id &&
+                           (*old)->unsupported == snapshot.unsupported_assets &&
+                           (*old)->tracks.size() == snapshot.tracks.size() &&
+                           std::equal((*old)->tracks.begin(), (*old)->tracks.end(),
+                                      snapshot.tracks.begin(), [&](const auto &a, const auto &b) {
+                                        return a.track_id == b.track_id && equivalent(a, b);
+                                      });
+    if (!unchanged) {
+      auto lease = budget.reserve(StorageKind::catalog,
+                                  sizeof(ActualMpt) + 256 + snapshot.package_id.size());
+      aribtlv::storage::Scope scope(metadata.workspace());
+      auto fact = std::make_shared<ActualMpt>();
+      fact->reservation = std::move(lease);
+      fact->service = {snapshot.context_id,
+                       {snapshot.package_id.begin(), snapshot.package_id.end()}};
+      fact->packet = snapshot.source_packet_id;
+      fact->offset = snapshot.input_offset;
+      fact->generation = generation;
+      fact->unsupported = snapshot.unsupported_assets;
+      for (const auto &track : snapshot.tracks) {
+        if (track.context_id != snapshot.context_id || track.package_id != snapshot.package_id ||
+            !track.track_id || track.asset_id.empty())
+          throw api::Error{KIRINO_INVALID_DATA};
+        if (track.asset_id.size() > limits.max_identity_bytes - snapshot.package_id.size())
+          throw api::Error{KIRINO_LIMIT};
       }
-    if (unchanged && compared == snapshot.tracks.size()) {
-      const auto service =
-          std::find_if(current->services.begin(), current->services.end(),
-                       [&](const auto &value) { return matches(value.transport); });
-      const auto status = metadata.accept(snapshot, service->id);
-      if (status != KIRINO_LIMIT)
-        require(status);
-      return;
+      fact->tracks = snapshot.tracks;
+      Bank facts(bank, metadata.workspace().get());
+      if (old == bank.end())
+        facts.push_back({std::move(fact), true});
+      else
+        facts[old - bank.begin()] = {std::move(fact), true};
+      reconcile(metadata.prepare_membership(), std::move(facts));
     }
-    size_t bytes = sizeof(catalog::MMTServiceKey) + 512 + snapshot.package_id.size();
-    for (const auto &track : snapshot.tracks) {
-      if (track.context_id != snapshot.context_id || track.package_id != snapshot.package_id ||
-          !track.track_id)
-        throw api::Error{KIRINO_INVALID_DATA};
-      if (track.asset_id.size() > limits.max_identity_bytes - snapshot.package_id.size())
-        throw api::Error{KIRINO_LIMIT};
-      bytes += 2 * (sizeof(catalog::MMTTrackKey) + 128 + snapshot.package_id.size() +
-                    track.asset_id.size());
-    }
-    auto transaction = budget.reserve(StorageKind::catalog, bytes);
-    catalog::MMTServiceKey service{snapshot.context_id,
-                                   {snapshot.package_id.begin(), snapshot.package_id.end()}};
-    std::vector<catalog::MMTTrackKey> keys;
-    keys.reserve(snapshot.tracks.size());
-    for (const auto &track : snapshot.tracks)
-      keys.push_back({service, {track.asset_id.begin(), track.asset_id.end()}});
-    std::pmr::vector<Row> replacement(storage.get());
-    replacement.reserve(snapshot.tracks.size());
-    for (const auto &track : snapshot.tracks) {
-      check_cancelled();
-      auto old = std::find_if(rows.begin(), rows.end(), [&](const auto &row) {
-        return row.track.track_id == track.track_id &&
-               row.configuration->data.transport.service == service && equivalent(row.track, track);
-      });
-      replacement.push_back({track, old == rows.end() ? nullptr : old->configuration});
-    }
-    size_t packages = service.package.size(), services = 1;
-    if (current)
-      for (const auto &old : current->services) {
-        if (old.transport == service)
+    const auto current = metadata.snapshot();
+    if (current && current->inventory)
+      for (const auto &service : current->inventory->services) {
+        if (!service.mpt_acquired || service.transport.context != snapshot.context_id ||
+            service.transport.package.size() != snapshot.package_id.size() ||
+            !std::equal(snapshot.package_id.begin(), snapshot.package_id.end(),
+                        service.transport.package.begin()))
           continue;
-        packages += old.transport.package.size();
-        ++services;
+        const auto status = metadata.accept(snapshot, service.id);
+        if (status != KIRINO_LIMIT)
+          require(status);
+        break;
       }
-    size_t tracks = replacement.size();
-    for (const auto &row : rows)
-      tracks += row.configuration->data.transport.service != service;
-    if (services > 64 || tracks > 256)
-      throw api::Error{KIRINO_LIMIT};
-    auto information = prepare_inventory(services, tracks, packages);
-    require(identities->mpt(observer, observation, service, keys, snapshot.input_offset));
-    for (auto &row : replacement)
-      if (!row.configuration)
-        row.configuration = configuration(row.track, service);
-    std::pmr::vector<Row> updated(storage.get());
-    updated.reserve(tracks);
-    bool inserted = false;
-    for (const auto &row : rows) {
-      if (row.configuration->data.transport.service != service)
-        updated.push_back(row);
-      else if (!inserted) {
-        updated.insert(updated.end(), replacement.begin(), replacement.end());
-        inserted = true;
-      }
-    }
-    if (!inserted)
-      updated.insert(updated.end(), replacement.begin(), replacement.end());
-    const auto service_id = identities->mmt_service(observer, service);
-    Inventory::Service acquired{
-        service,   service_id, true, snapshot.source_packet_id, snapshot.unsupported_assets,
-        generation};
-    inserted = false;
-    if (current)
-      for (const auto &old : current->services) {
-        if (old.transport != service)
-          information->services.push_back(old);
-        else {
-          information->services.push_back(acquired);
-          inserted = true;
-        }
-      }
-    if (!inserted)
-      information->services.push_back(std::move(acquired));
-    for (const auto &row : updated)
-      information->tracks.push_back(row.configuration);
-    metadata.publish_inventory(std::move(information));
-    rows.swap(updated);
-    const auto status = metadata.accept(snapshot, service_id);
-    if (status != KIRINO_LIMIT)
-      require(status);
   }
 
   void onMhEitSection(const aribtlv::MhEitSection &section) override {
@@ -384,6 +663,11 @@ struct Parser::Impl final : aribtlv::Sink {
       require(status);
   }
 
+  static bool same_location(const PackageRoster::Location &a, const PackageRoster::Location &b) {
+    return a.package == b.package && a.type == b.type && a.packet_id == b.packet_id &&
+           a.bytes == b.bytes;
+  }
+
   void onPackageListSnapshot(const aribtlv::PackageListSnapshot &snapshot) override {
     check_cancelled();
     if (snapshot.source_packet_id != 0)
@@ -391,142 +675,106 @@ struct Parser::Impl final : aribtlv::Sink {
     if (snapshot.packages.size() > 64)
       throw api::Error{KIRINO_LIMIT};
     const auto current = metadata.snapshot();
-    const auto inventory = current ? current->inventory : nullptr;
     const auto same_bytes = [](const auto &a, const auto &b) {
       return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
     };
-    bool known_context = false;
+    std::shared_ptr<const PackageRoster> previous;
     if (current)
-      for (const auto &old : current->rosters) {
-        if (old->context_id != snapshot.context_id)
-          continue;
-        known_context = true;
-        if (old->version == snapshot.version &&
-            old->route_generation == route_generation(current.get(), snapshot.context_id) &&
-            old->packages.size() == snapshot.packages.size() &&
-            std::all_of(
-                snapshot.packages.begin(), snapshot.packages.end(), [&](const auto &package) {
-                  return std::any_of(old->packages.begin(), old->packages.end(),
-                                     [&](const auto &location) {
-                                       return same_bytes(location.package, package.package_id) &&
-                                              location.type == package.location_type &&
-                                              location.packet_id == package.packet_id &&
-                                              same_bytes(location.bytes, package.location_bytes);
-                                     });
-                }))
-          return;
-      }
-    if (!known_context && current && current->rosters.size() >= 64)
+      for (const auto &old : current->rosters)
+        if (old->context_id == snapshot.context_id &&
+            old->source_packet_id == snapshot.source_packet_id)
+          previous = old;
+    if (previous && previous->version == snapshot.version &&
+        previous->route_generation == route_generation(current.get(), snapshot.context_id) &&
+        previous->packages.size() == snapshot.packages.size() &&
+        std::all_of(snapshot.packages.begin(), snapshot.packages.end(), [&](const auto &package) {
+          return std::any_of(previous->packages.begin(), previous->packages.end(),
+                             [&](const auto &location) {
+                               return same_bytes(location.package, package.package_id) &&
+                                      location.type == package.location_type &&
+                                      location.packet_id == package.packet_id &&
+                                      same_bytes(location.bytes, package.location_bytes);
+                             });
+        }))
+      return;
+    if (!previous && current && current->rosters.size() >= 64)
       throw api::Error{KIRINO_LIMIT};
-    size_t bytes = sizeof(PackageRoster) + 512;
+    size_t bytes = sizeof(PackageRoster) + 256;
+    if (previous)
+      bytes += roster_bytes(*previous);
     for (const auto &package : snapshot.packages) {
       if (package.package_id.empty() ||
           package.package_id.size() > budget.limits().max_identity_bytes ||
           package.location_bytes.size() > budget.limits().max_identity_bytes)
         throw api::Error{KIRINO_LIMIT};
-      bytes += sizeof(PackageRoster::Location) + sizeof(catalog::MMTPackageObservation) + 512 +
-               4 * package.package_id.size() + package.location_bytes.size();
+      bytes += sizeof(PackageRoster::Location) + package.package_id.size() +
+               package.location_bytes.size();
     }
-    auto transaction = budget.reserve(StorageKind::catalog, bytes);
-    std::vector<catalog::MMTPackageObservation> desired;
-    desired.reserve(snapshot.packages.size());
-    size_t services = 0, packages = 0;
+    auto lease = budget.reserve(StorageKind::catalog, bytes);
+    auto roster = std::make_shared<PackageRoster>();
+    roster->reservation_ = std::move(lease);
+    roster->observation = observation;
+    roster->context_id = snapshot.context_id;
+    roster->source_packet_id = snapshot.source_packet_id;
+    roster->version = snapshot.version;
+    roster->observed_offset = snapshot.input_offset;
+    roster->route_generation = route_generation(current.get(), snapshot.context_id);
+    if (current)
+      if (const auto tuple = flow(*current, snapshot.context_id))
+        roster->source_flow = *tuple;
+    roster->packages.reserve(snapshot.packages.size());
     for (const auto &package : snapshot.packages) {
-      if (package.location_type != 0 || !package.packet_id)
+      PackageRoster::Location location{
+          {package.package_id.begin(), package.package_id.end()},
+          package.location_type,
+          {package.location_bytes.begin(), package.location_bytes.end()},
+          package.packet_id};
+      if (std::any_of(roster->packages.begin(), roster->packages.end(),
+                      [&](const auto &old) { return same_location(old, location); }))
         continue;
-      catalog::MMTServiceKey service{snapshot.context_id,
-                                     {package.package_id.begin(), package.package_id.end()}};
-      bool preserve = false;
-      if (inventory)
-        for (const auto &old : inventory->services)
-          if (old.transport == service)
-            preserve =
-                old.mpt_acquired && package.packet_id && old.mpt_source_packet == package.packet_id;
-      desired.push_back({std::move(service), preserve ? catalog::MMTTrackAcquisition::preserve
-                                                      : catalog::MMTTrackAcquisition::await_mpt});
-      packages += package.package_id.size();
-      ++services;
+      if (previous)
+        for (const auto &old : previous->packages)
+          if (old.package == location.package) {
+            location.retained_target = old.retained_target;
+            break;
+          }
+      roster->packages.push_back(std::move(location));
     }
-    if (inventory)
-      for (const auto &old : inventory->services)
-        if (old.transport.context != snapshot.context_id) {
-          ++services;
-          packages += old.transport.package.size();
-        }
-    if (services > 64)
-      throw api::Error{KIRINO_LIMIT};
-    std::shared_ptr<const PackageRoster> roster;
-    {
-      auto lease = budget.reserve(StorageKind::catalog, bytes);
-      auto value = std::make_shared<PackageRoster>();
-      value->reservation_ = std::move(lease);
-      value->observation = observation;
-      value->context_id = snapshot.context_id;
-      value->source_packet_id = snapshot.source_packet_id;
-      value->version = snapshot.version;
-      value->observed_offset = snapshot.input_offset;
-      value->packages.reserve(snapshot.packages.size());
-      value->route_generation = route_generation(current.get(), snapshot.context_id);
-      for (const auto &package : snapshot.packages)
-        value->packages.push_back({{package.package_id.begin(), package.package_id.end()},
-                                   package.location_type,
-                                   {package.location_bytes.begin(), package.location_bytes.end()},
-                                   package.packet_id});
-      roster = std::move(value);
+    if (previous) {
+      roster->retired.reserve(previous->retired.size() + previous->packages.size());
+      const auto remember = [&](const PackageRoster::Location &location) {
+        const auto domain = location.domain ? location.domain : previous->source_flow;
+        if (std::any_of(roster->packages.begin(), roster->packages.end(), [&](const auto &live) {
+              return same_location(live, location) &&
+                     (location.type != 0 || domain == roster->source_flow);
+            }))
+          return;
+        if (std::any_of(roster->retired.begin(), roster->retired.end(), [&](const auto &old) {
+              return same_location(old, location) && (location.type != 0 || old.domain == domain);
+            }))
+          return;
+        roster->retired.push_back(location);
+        if (!roster->retired.back().retired_offset)
+          roster->retired.back().retired_offset = snapshot.input_offset;
+        if (location.type == 0)
+          roster->retired.back().domain = domain;
+      };
+      for (const auto &old : previous->retired)
+        remember(old);
+      for (const auto &old : previous->packages)
+        remember(old);
     }
-    std::pmr::vector<Row> updated(storage.get());
-    updated.reserve(rows.size());
-    for (const auto &row : rows) {
-      const auto &service = row.configuration->data.transport.service;
-      if (service.context != snapshot.context_id ||
-          std::any_of(desired.begin(), desired.end(), [&](const auto &entry) {
-            return entry.service == service &&
-                   entry.tracks == catalog::MMTTrackAcquisition::preserve;
-          }))
-        updated.push_back(row);
-    }
-    auto next = prepare_inventory(services, updated.size(), packages);
-    const auto packet_for = [&](const catalog::MMTServiceKey &service) -> std::optional<uint16_t> {
-      for (const auto &package : snapshot.packages)
-        if (package.location_type == 0 && same_bytes(service.package, package.package_id))
-          return package.packet_id;
-      return {};
-    };
-    if (inventory)
-      for (const auto &old : inventory->services) {
-        if (old.transport.context != snapshot.context_id) {
-          next->services.push_back(old);
-          continue;
-        }
-        const auto position = std::find_if(desired.begin(), desired.end(), [&](const auto &entry) {
-          return entry.service == old.transport;
+    auto root = metadata.prepare_membership();
+    const auto found =
+        std::find_if(root->rosters.begin(), root->rosters.end(), [&](const auto &old) {
+          return old->context_id == snapshot.context_id &&
+                 old->source_packet_id == snapshot.source_packet_id;
         });
-        if (position == desired.end())
-          continue;
-        auto value = old;
-        if (position->tracks == catalog::MMTTrackAcquisition::await_mpt) {
-          value.mpt_acquired = false;
-          value.unsupported_assets = 0;
-          value.mpt_route_generation = 0;
-          value.mpt_source_packet = packet_for(value.transport);
-        }
-        next->services.push_back(std::move(value));
-      }
-    for (size_t i = 0; i < desired.size(); ++i)
-      if (!inventory ||
-          std::none_of(inventory->services.begin(), inventory->services.end(),
-                       [&](const auto &old) { return old.transport == desired[i].service; }))
-        next->services.push_back(
-            {desired[i].service, {}, false, packet_for(desired[i].service), 0});
-    for (const auto &row : updated)
-      next->tracks.push_back(row.configuration);
-    require(identities->package_list(observer, observation, snapshot.context_id, desired,
-                                     snapshot.input_offset));
-    for (auto &service : next->services)
-      if (service.transport.context == snapshot.context_id)
-        service.id = identities->mmt_service(observer, service.transport);
-    metadata.publish_inventory(std::move(next), std::move(roster));
-    rows.swap(updated);
+    if (found == root->rosters.end())
+      root->rosters.push_back(std::move(roster));
+    else
+      *found = std::move(roster);
+    reconcile(std::move(root), Bank(bank, metadata.workspace().get()));
   }
 
   void onMhSdtSnapshot(const aribtlv::MhSdtSnapshot &table) override {
@@ -547,13 +795,43 @@ struct Parser::Impl final : aribtlv::Sink {
         });
     if (changed) {
       identities->invalidate_mmt_context(observer, binding.context_id);
-      std::erase_if(rows,
-                    [&](const auto &row) { return row.track.context_id == binding.context_id; });
-      std::erase_if(pending, [&](const auto &sample) {
-        return sample->configuration->data.transport.service.context == binding.context_id;
+      const auto affected = [&](const catalog::MMTServiceKey &service) {
+        if (service.context == binding.context_id)
+          return true;
+        bool dependent = false, independent = false;
+        for (const auto &roster : current->rosters)
+          for (const auto &location : roster->packages) {
+            if (!location.retained_target ||
+                location.retained_target->context_id != service.context ||
+                location.package != service.package)
+              continue;
+            if (roster->context_id == binding.context_id)
+              dependent = true;
+            else if (current_roster(*current, *roster)) {
+              const auto target = package_target(*current, *roster, location);
+              const auto fact = actual(bank, service.context, service.package);
+              independent |= fact && matches(*current, location, target, *fact);
+            }
+          }
+        return dependent && !independent;
+      };
+      for (const auto &row : rows)
+        if (affected(row.configuration->data.transport.service))
+          identities->invalidate_mmt_service(observer, row.configuration->data.transport.service);
+      std::erase_if(rows, [&](const auto &row) {
+        return affected(row.configuration->data.transport.service);
       });
+      std::erase_if(pending, [&](const auto &sample) {
+        return affected(sample->configuration->data.transport.service);
+      });
+      for (auto &slot : bank)
+        if (slot->service.context == binding.context_id)
+          slot.current = false;
     }
     require(metadata.accept(binding));
+    const bool added = !current || !flow(*current, binding.context_id);
+    if (changed || (added && !metadata.snapshot()->rosters.empty()))
+      reconcile(metadata.prepare_membership(), Bank(bank, metadata.workspace().get()));
   }
 
   void onNtpObservation(const aribtlv::NtpObservation &observation) override {
@@ -602,7 +880,7 @@ struct Parser::Impl final : aribtlv::Sink {
     if (collection == Collection::information)
       return;
     auto row = std::find_if(rows.begin(), rows.end(),
-                            [&](const auto &r) { return r.track.track_id == unit.track_id; });
+                            [&](const auto &r) { return r.track().track_id == unit.track_id; });
     if (row == rows.end())
       return;
     if (pending.size() >= budget.limits().samples.objects ||
@@ -692,6 +970,7 @@ KirinoStatus Parser::reset(KirinoObservationID observation) {
   impl_->provider.reset();
   impl_->pending.clear();
   impl_->rows.clear();
+  impl_->bank.clear();
   impl_->metadata.reset(observation);
   impl_->cancelled.store(false, std::memory_order_relaxed);
   impl_->terminal = KIRINO_OK;

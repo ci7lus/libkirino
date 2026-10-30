@@ -41,10 +41,12 @@ inline Bytes package_list(uint8_t version, std::initializer_list<Package> packag
 }
 
 inline Bytes video_mpt(uint16_t package, uint16_t media_packet = 0xf300,
-                       uint32_t timescale = 180000, uint8_t version = 8) {
+                       uint32_t timescale = 180000, uint8_t version = 8,
+                       uint32_t timing_count = 1) {
   Bytes descriptors;
   mmt_fixture::descriptor(descriptors, 0x8011, {0, 0});
-  mmt_fixture::timing_descriptors(descriptors, 1, timescale);
+  for (uint32_t sequence = 1; sequence <= timing_count; ++sequence)
+    mmt_fixture::timing_descriptors(descriptors, sequence, timescale);
   Bytes body{0xfc, 2};
   mmt_fixture::append_u16(body, package);
   mmt_fixture::append_u16(body, 0);

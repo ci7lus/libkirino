@@ -150,12 +150,19 @@ void Catalog::Workspace::do_deallocate(void *pointer, size_t, size_t) {
   std::pmr::new_delete_resource()->deallocate(base, size, alignment);
 }
 
+std::shared_ptr<Catalog::Workspace> Catalog::make_workspace(Budget &budget) {
+  auto owner = budget.reserve(StorageKind::catalog, sizeof(Workspace) + 256);
+  return std::make_shared<Workspace>(budget, std::move(owner));
+}
+
 Catalog::Catalog(KirinoObservationID observation, Budget budget)
-    : budget_(std::move(budget)), resource_(budget_), observation_(observation),
-      pending_(&resource_), service_issues_(budget_.limits().max_information_subjects, &resource_),
-      time_issues_(budget_.limits().max_information_subjects, &resource_),
-      route_issues_(evidence_limit(), &resource_), ntp_issues_(evidence_limit(), &resource_),
-      mpt_issues_(evidence_limit(), &resource_) {}
+    : budget_(std::move(budget)), resource_(make_workspace(budget_)), observation_(observation),
+      pending_(resource_.get()),
+      service_issues_(budget_.limits().max_information_subjects, resource_.get()),
+      time_issues_(budget_.limits().max_information_subjects, resource_.get()),
+      route_issues_(evidence_limit(), resource_.get()),
+      ntp_issues_(evidence_limit(), resource_.get()),
+      mpt_issues_(evidence_limit(), resource_.get()) {}
 
 std::shared_ptr<Information> Catalog::updated_root(Change change) {
   const bool typed = change != Change::clock, clock = change != Change::typed;
@@ -238,12 +245,12 @@ void Catalog::remember_scope(ProgramSubject key, uint8_t version, uint8_t mask, 
   current_ = std::move(next);
 }
 
-void Catalog::publish_inventory(std::shared_ptr<const Inventory> inventory,
-                                std::shared_ptr<const PackageRoster> roster) {
-  bool same_inventory = false;
+std::shared_ptr<Information> Catalog::prepare_membership() { return updated_root(); }
+
+void Catalog::stage_inventory(Information &next, std::shared_ptr<const Inventory> inventory) {
   if (current_ && current_->inventory) {
     const auto &old = *current_->inventory;
-    same_inventory =
+    const bool equal =
         old.tracks == inventory->tracks && old.services.size() == inventory->services.size() &&
         std::equal(old.services.begin(), old.services.end(), inventory->services.begin(),
                    [](const auto &a, const auto &b) {
@@ -253,31 +260,23 @@ void Catalog::publish_inventory(std::shared_ptr<const Inventory> inventory,
                             a.unsupported_assets == b.unsupported_assets &&
                             a.mpt_route_generation == b.mpt_route_generation;
                    });
-    if (same_inventory)
+    if (equal)
       inventory = current_->inventory;
   }
-  const bool same_roster =
-      !roster || (current_ && std::any_of(current_->rosters.begin(), current_->rosters.end(),
-                                          [&](const auto &old) { return old == roster; }));
-  if (same_inventory && same_roster)
-    return;
-  auto next = updated_root();
-  next->inventory = std::move(inventory);
-  const auto owned = [&](uint64_t id) {
-    return std::any_of(next->inventory->services.begin(), next->inventory->services.end(),
-                       [&](const auto &service) { return service.id.value == id; });
-  };
-  std::erase_if(next->mpt_evidence,
-                [&](const auto &evidence) { return !owned(evidence->id.value); });
-  if (current_ && current_->inventory)
+  next.inventory = std::move(inventory);
+  std::erase_if(next.mpt_evidence, [&](const auto &evidence) {
+    return std::none_of(
+        next.inventory->services.begin(), next.inventory->services.end(),
+        [&](const auto &service) { return service.id.value == evidence->id.value; });
+  });
+}
+
+void Catalog::commit_membership(std::shared_ptr<const Information> next) noexcept {
+  if (current_ && current_->inventory && next->inventory)
     for (const auto &service : current_->inventory->services)
-      if (!owned(service.id.value))
+      if (std::none_of(next->inventory->services.begin(), next->inventory->services.end(),
+                       [&](const auto &entry) { return entry.id.value == service.id.value; }))
         mpt_issues_.published(service.id.value);
-  if (roster) {
-    const auto context = roster->context_id;
-    replace(next->rosters, std::move(roster),
-            [&](const auto &old) { return old->context_id == context; });
-  }
   current_ = std::move(next);
   refresh_state();
 }
@@ -469,7 +468,7 @@ void Catalog::accept_services(const aribtlv::MhSdtSnapshot &value) {
                               [&](const auto &old) { return old->source == key; });
   if ((!existing && count >= limits.max_information_subjects) || value.services.size() > 256)
     throw Error{KIRINO_LIMIT};
-  std::pmr::set<uint16_t> services(&resource_);
+  std::pmr::set<uint16_t> services(resource_.get());
   for (const auto &service : value.services)
     if (!services.insert(service.service_id).second) {
       service_issues_.record(key, value.version, KIRINO_ACQUISITION_REASON_CONFLICT);

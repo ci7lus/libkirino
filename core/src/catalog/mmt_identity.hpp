@@ -2,6 +2,8 @@
 #pragma once
 #include <compare>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <vector>
 
 namespace kirino::catalog {
@@ -16,10 +18,14 @@ struct MMTTrackKey {
   std::vector<uint8_t> asset;
   auto operator<=>(const MMTTrackKey &) const = default;
 };
-enum class MMTTrackAcquisition { preserve, await_mpt };
 
-struct MMTPackageObservation {
+struct MMTMptProof {
+  std::span<const MMTTrackKey> tracks;
+  uint64_t offset = 0;
+};
+
+struct MMTDesiredService {
   MMTServiceKey service;
-  MMTTrackAcquisition tracks = MMTTrackAcquisition::await_mpt;
+  std::optional<MMTMptProof> current_mpt;
 };
 } // namespace kirino::catalog

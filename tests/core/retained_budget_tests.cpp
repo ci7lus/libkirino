@@ -112,7 +112,14 @@ static void identity_updates_admit_overlap_and_preserve_the_old_roster() {
     CHECK_EQ(ids.begin_mmt_observation(1, {{90}, 1}), KIRINO_OK);
     kirino::catalog::MMTServiceKey service{1, {0, 1}};
     kirino::catalog::MMTTrackKey track{service, {0, 2}};
-    CHECK_EQ(ids.mpt(1, {{90}, 1}, service, std::span(&track, 1), 10), KIRINO_OK);
+    kirino::catalog::MMTDesiredService acquired{
+        service, kirino::catalog::MMTMptProof{std::span(&track, 1), 10}};
+    const kirino::catalog::MMTDesiredService no_tracks{service,
+                                                       kirino::catalog::MMTMptProof{{}, 20}};
+    std::unique_ptr<kirino::catalog::Identities::PreparedMMTInventory> prepared;
+    CHECK_EQ(ids.prepare_mmt_inventory(1, {{90}, 1}, std::span(&acquired, 1), prepared), KIRINO_OK);
+    prepared->commit();
+    prepared.reset();
     const auto old = ids.mmt_track(1, track).id.value;
     const auto bytes = parent->usage().bytes;
     {
@@ -123,8 +130,11 @@ static void identity_updates_admit_overlap_and_preserve_the_old_roster() {
                  return KIRINO_OK;
                }),
                KIRINO_LIMIT);
-      CHECK_EQ(ids.mpt(1, {{90}, 1}, service, {}, 20), KIRINO_LIMIT);
-      CHECK_EQ(ids.package_list(1, {{90}, 1}, 1, {}, 0), KIRINO_LIMIT);
+      CHECK_EQ(ids.prepare_mmt_inventory(1, {{90}, 1}, std::span(&no_tracks, 1), prepared),
+               KIRINO_LIMIT);
+      CHECK(!prepared);
+      CHECK_EQ(ids.prepare_mmt_inventory(1, {{90}, 1}, {}, prepared), KIRINO_LIMIT);
+      CHECK(!prepared);
       CHECK_EQ(ids.service(1, {1, 1}).value, first);
       CHECK_EQ(ids.service(1, {1, 2}).value, 0u);
       CHECK_EQ(ids.mmt_track(1, track).id.value, old);
@@ -133,7 +143,10 @@ static void identity_updates_admit_overlap_and_preserve_the_old_roster() {
     CHECK_EQ(parent->usage().bytes, bytes);
     ids.pat(1, 1, programs);
     CHECK(ids.service(1, {1, 2}).value);
-    CHECK_EQ(ids.mpt(1, {{90}, 1}, service, {}, 20), KIRINO_OK);
+    CHECK_EQ(ids.prepare_mmt_inventory(1, {{90}, 1}, std::span(&no_tracks, 1), prepared),
+             KIRINO_OK);
+    prepared->commit();
+    prepared.reset();
     CHECK_EQ(ids.mmt_track(1, track).id.value, 0u);
     ids.detach(1);
     CHECK(parent->usage().bytes < bytes);

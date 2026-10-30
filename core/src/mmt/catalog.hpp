@@ -20,6 +20,7 @@ class Catalog {
   class Workspace final : public std::pmr::memory_resource {
     struct Block;
     Budget budget_;
+    std::shared_ptr<const Reservation> owner_;
     void *do_allocate(size_t, size_t) override;
     void do_deallocate(void *, size_t, size_t) override;
 
@@ -28,8 +29,11 @@ class Catalog {
     }
 
   public:
-    explicit Workspace(Budget budget) : budget_(std::move(budget)) {}
+    Workspace(Budget budget, std::shared_ptr<const Reservation> owner)
+        : budget_(std::move(budget)), owner_(std::move(owner)) {}
   };
+
+  static std::shared_ptr<Workspace> make_workspace(Budget &);
 
   template <class Key, class Version> class ReceiptIssues {
     struct Issue {
@@ -115,7 +119,7 @@ class Catalog {
   };
 
   Budget budget_;
-  Workspace resource_;
+  std::shared_ptr<Workspace> resource_;
   KirinoObservationID observation_;
   std::pmr::map<ProgramSubject, Pending> pending_;
   ReceiptIssues<TableSource, uint8_t> service_issues_;
@@ -152,8 +156,12 @@ class Catalog {
 
 public:
   Catalog(KirinoObservationID, Budget);
-  void publish_inventory(std::shared_ptr<const Inventory>,
-                         std::shared_ptr<const PackageRoster> = {});
+
+  std::shared_ptr<std::pmr::memory_resource> workspace() const { return resource_; }
+
+  std::shared_ptr<Information> prepare_membership();
+  void stage_inventory(Information &, std::shared_ptr<const Inventory>);
+  void commit_membership(std::shared_ptr<const Information>) noexcept;
   KirinoStatus accept(const aribtlv::MhEitSection &);
   KirinoStatus accept(const aribtlv::MhSdtSnapshot &);
   KirinoStatus accept(const aribtlv::MhTotInfo &);

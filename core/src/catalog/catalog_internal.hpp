@@ -94,13 +94,31 @@ public:
     uint64_t offset;
   };
 
+  class PreparedMMTInventory {
+    friend class Identities;
+    Identities &owner_;
+    uint64_t observer_;
+    KirinoObservationID observation_;
+    std::unique_lock<std::mutex> lock_;
+    storage::RetainedLease transaction_, installed_;
+    MMTState candidate_;
+    bool committed_ = false;
+    PreparedMMTInventory(Identities &, uint64_t, KirinoObservationID, std::unique_lock<std::mutex>,
+                         storage::RetainedLease);
+
+  public:
+    KirinoServiceID service(const MMTServiceKey &) const noexcept;
+    TrackProof track(const MMTTrackKey &) const noexcept;
+    void commit() noexcept;
+  };
+
+  KirinoStatus prepare_mmt_inventory(uint64_t, KirinoObservationID,
+                                     std::span<const MMTDesiredService>,
+                                     std::unique_ptr<PreparedMMTInventory> &);
   TrackProof track(uint64_t, TrackKey) const;
   KirinoStatus begin_mmt_observation(uint64_t, KirinoObservationID);
   void invalidate_mmt_context(uint64_t, uint32_t) noexcept;
-  KirinoStatus mpt(uint64_t, KirinoObservationID, const MMTServiceKey &,
-                   std::span<const MMTTrackKey>, uint64_t);
-  KirinoStatus package_list(uint64_t, KirinoObservationID, uint32_t,
-                            std::span<const MMTPackageObservation>, uint64_t);
+  void invalidate_mmt_service(uint64_t, const MMTServiceKey &) noexcept;
   KirinoServiceID mmt_service(uint64_t, const MMTServiceKey &) const;
   TrackProof mmt_track(uint64_t, const MMTTrackKey &) const;
 };

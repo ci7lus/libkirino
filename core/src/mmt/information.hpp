@@ -82,6 +82,16 @@ public:
     uint8_t type = 0;
     std::vector<uint8_t> bytes;
     std::optional<uint16_t> packet_id;
+
+    struct Target {
+      uint32_t context_id = 0;
+      uint16_t packet_id = 0;
+      bool operator==(const Target &) const = default;
+    };
+
+    std::optional<Target> retained_target{};
+    std::optional<UdpFlow> domain{};
+    uint64_t retired_offset = 0;
   };
 
   KirinoObservationID observation{};
@@ -90,7 +100,9 @@ public:
   uint8_t version = 0;
   uint64_t observed_offset = 0;
   uint64_t route_generation = 0;
+  std::optional<UdpFlow> source_flow;
   std::vector<Location> packages;
+  std::vector<Location> retired;
 };
 
 class Inventory {

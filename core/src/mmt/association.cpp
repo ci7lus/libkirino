@@ -20,15 +20,27 @@ bool current(const Information &root, const ScopeReceipt &receipt) {
 bool same_scope(const TableSource &a, const TableSource &b) {
   return a.original_network_id == b.original_network_id && a.tlv_stream_id == b.tlv_stream_id;
 }
+} // namespace
 
-struct Target {
-  uint32_t context = 0;
-  uint16_t packet = 0;
-  bool found = false, ambiguous = false;
-};
+bool location_matches(const PackageRoster &roster, const PackageRoster::Location &location,
+                      uint32_t context, const UdpFlow *flow) noexcept {
+  if (location.type == 0) {
+    const auto &domain = location.domain ? location.domain : roster.source_flow;
+    return context == roster.context_id && (!domain || (flow && *flow == *domain));
+  }
+  const size_t width = location.type == 1 ? 4 : location.type == 2 ? 16 : 0;
+  if (!flow || !width || location.bytes.size() != 1 + 2 * width + 4)
+    return false;
+  const auto &bytes = location.bytes;
+  return flow->ip_version == (width == 4 ? 4 : 6) &&
+         flow->destination_port == uint16_t((bytes[1 + 2 * width] << 8) | bytes[2 + 2 * width]) &&
+         std::equal(bytes.begin() + 1, bytes.begin() + 1 + width, flow->source.begin()) &&
+         std::equal(bytes.begin() + 1 + width, bytes.begin() + 1 + 2 * width,
+                    flow->destination.begin());
+}
 
-Target target(const Information &root, const PackageRoster &roster,
-              const PackageRoster::Location &location) {
+PackageTarget package_target(const Information &root, const PackageRoster &roster,
+                             const PackageRoster::Location &location) noexcept {
   if (location.type == 0 && location.packet_id)
     return {roster.context_id, *location.packet_id, true, false};
   const size_t width = location.type == 1 ? 4 : location.type == 2 ? 16 : 0;
@@ -37,7 +49,7 @@ Target target(const Information &root, const PackageRoster &roster,
   const auto &bytes = location.bytes;
   const auto port = uint16_t((bytes[1 + 2 * width] << 8) | bytes[2 + 2 * width]);
   const auto packet = uint16_t((bytes[3 + 2 * width] << 8) | bytes[4 + 2 * width]);
-  Target result;
+  PackageTarget result;
   for (const auto &binding : root.flows) {
     const auto &flow = binding->flow;
     if (flow.ip_version != (width == 4 ? 4 : 6) || flow.destination_port != port ||
@@ -55,7 +67,6 @@ Target target(const Information &root, const PackageRoster &roster,
   }
   return result;
 }
-} // namespace
 
 KirinoSIAssociationView associate(const Information &root, TableSource source, uint16_t sid,
                                   uint8_t version, uint8_t mask) {
@@ -71,7 +82,7 @@ KirinoSIAssociationView associate(const Information &root, TableSource source, u
     return {};
   KirinoSIAssociationView result{};
   const std::vector<uint8_t> *advertised_package = nullptr;
-  Target advertised_route;
+  PackageTarget advertised_route;
   bool unresolved = false;
   for (const auto &roster : root.rosters) {
     if (!roster->route_generation ||
@@ -101,7 +112,7 @@ KirinoSIAssociationView associate(const Information &root, TableSource source, u
       if (advertised_package && *advertised_package != package)
         return {KIRINO_SI_ASSOCIATION_AMBIGUOUS, {}};
       advertised_package = &package;
-      const auto route = target(root, *roster, location);
+      const auto route = package_target(root, *roster, location);
       if (route.ambiguous)
         return {KIRINO_SI_ASSOCIATION_AMBIGUOUS, {}};
       if (!route.found) {

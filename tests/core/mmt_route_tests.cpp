@@ -173,7 +173,7 @@ void fresh_scope_receipts_share_payload_and_equal_receipts_need_no_admission() {
   }
 }
 
-void first_mpt_proof_retry_advances_typed_revision_without_rebuilding_inventory() {
+void optional_mpt_timing_refusal_does_not_remove_current_route_proof() {
   Feed input;
   CHECK_EQ(input.send(package_list(1, {{101, 0x8000}}), 0, 1, 1), KIRINO_OK);
   auto present = mmt_fixture::mh_eit_message();
@@ -193,13 +193,13 @@ void first_mpt_proof_retry_advances_typed_revision_without_rebuilding_inventory(
   const auto &subject = partial->programs[0]->subject;
   const auto version = partial->programs[0]->version;
   CHECK_EQ(associate(*partial, subject.source, subject.service_id, version, 1).state,
-           KIRINO_SI_ASSOCIATION_UNRESOLVED);
+           KIRINO_SI_ASSOCIATION_BOUND);
   pressure.reset();
   CHECK_EQ(input.send(video_mpt(101), 0x8000, 1, 1), KIRINO_OK);
   const auto complete = input.parser.information();
   CHECK(complete->inventory == partial->inventory);
   CHECK_EQ(complete->mpt_evidence.size(), 1u);
-  CHECK(complete->typed_revision > partial->typed_revision);
+  CHECK_EQ(complete->typed_revision, partial->typed_revision);
   CHECK_EQ(associate(*complete, subject.source, subject.service_id, version, 1).state,
            KIRINO_SI_ASSOCIATION_BOUND);
 }
@@ -211,7 +211,7 @@ int main() {
     identical_route_is_idempotent_under_pressure_and_failed_rebind_fences_registry();
     rebind_discards_pending_media_but_first_and_equal_headers_preserve_it();
     fresh_scope_receipts_share_payload_and_equal_receipts_need_no_admission();
-    first_mpt_proof_retry_advances_typed_revision_without_rebuilding_inventory();
+    optional_mpt_timing_refusal_does_not_remove_current_route_proof();
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

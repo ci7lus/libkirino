@@ -250,7 +250,8 @@ void Catalog::publish_inventory(std::shared_ptr<const Inventory> inventory,
                      return a.transport == b.transport && a.id.source.value == b.id.source.value &&
                             a.id.value == b.id.value && a.mpt_acquired == b.mpt_acquired &&
                             a.mpt_source_packet == b.mpt_source_packet &&
-                            a.unsupported_assets == b.unsupported_assets;
+                            a.unsupported_assets == b.unsupported_assets &&
+                            a.mpt_route_generation == b.mpt_route_generation;
                    });
     if (same_inventory)
       inventory = current_->inventory;

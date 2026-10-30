@@ -115,15 +115,8 @@ KirinoSIAssociationView associate(const Information &root, TableSource source, u
       const auto generation = route_generation(&root, route.context);
       for (const auto &service : root.inventory->services) {
         if (!service.mpt_acquired || service.transport.context != route.context ||
-            service.transport.package != package || service.mpt_source_packet != route.packet)
-          continue;
-        const bool proven = std::any_of(
-            root.mpt_evidence.begin(), root.mpt_evidence.end(), [&](const auto &evidence) {
-              return evidence->id.value == service.id.value &&
-                     evidence->route_generation == generation && generation &&
-                     evidence->source_packet_id == route.packet;
-            });
-        if (!proven)
+            service.transport.package != package || service.mpt_source_packet != route.packet ||
+            !generation || service.mpt_route_generation != generation)
           continue;
         if (result.state == KIRINO_SI_ASSOCIATION_BOUND && result.service.value != service.id.value)
           return {KIRINO_SI_ASSOCIATION_AMBIGUOUS, {}};

@@ -105,6 +105,7 @@ public:
     bool mpt_acquired = false;
     std::optional<uint16_t> mpt_source_packet;
     size_t unsupported_assets = 0;
+    uint64_t mpt_route_generation = 0;
   };
 
   uint64_t revision = 0;

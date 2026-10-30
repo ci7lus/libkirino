@@ -104,6 +104,7 @@ void Catalog::accept_flow(const aribtlv::FlowBinding &value) {
         copy.mpt_acquired = false;
         copy.mpt_source_packet.reset();
         copy.unsupported_assets = 0;
+        copy.mpt_route_generation = 0;
       }
       inventory->services.push_back(std::move(copy));
     }
@@ -207,8 +208,7 @@ void Catalog::accept_mpt(const aribtlv::MptSnapshot &value, KirinoServiceID id) 
     }
     evidence->assets.push_back(std::move(copy));
   }
-  auto next = updated_root(!previous || previous->route_generation != generation ? Change::route
-                                                                                 : Change::clock);
+  auto next = updated_root(Change::clock);
   replace(next->mpt_evidence, std::move(evidence),
           [&](const auto &old) { return old->id.value == id.value; });
   current_ = std::move(next);

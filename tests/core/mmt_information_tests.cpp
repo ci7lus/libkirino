@@ -489,7 +489,8 @@ void flow_generations_enrich_unknown_routes_and_preserve_equal_receipts() {
   CHECK_EQ(known->flows[0]->flow.ip_version, 6u);
   CHECK_EQ(known->flows[0]->generation, 1u);
   CHECK_EQ(known->mpt_evidence[0]->route_generation, 1u);
-  CHECK(known->inventory == initial->inventory);
+  CHECK(known->inventory != initial->inventory);
+  CHECK(known->inventory->tracks == initial->inventory->tracks);
   CHECK_GT(known->typed_revision, initial->typed_revision);
   CHECK_GT(known->clock_revision, initial->clock_revision);
   input.raw(wire(1));

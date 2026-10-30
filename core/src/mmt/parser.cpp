@@ -259,6 +259,7 @@ struct Parser::Impl final : aribtlv::Sink {
     check_cancelled();
     const auto published = metadata.snapshot();
     const auto current = published ? published->inventory : nullptr;
+    const auto generation = route_generation(published.get(), snapshot.context_id);
     const auto &limits = budget.limits();
     if (snapshot.package_id.empty() || snapshot.package_id.size() > limits.max_identity_bytes ||
         snapshot.tracks.size() > 256)
@@ -273,7 +274,8 @@ struct Parser::Impl final : aribtlv::Sink {
         std::any_of(current->services.begin(), current->services.end(), [&](const auto &service) {
           return matches(service.transport) && service.mpt_acquired &&
                  service.mpt_source_packet == snapshot.source_packet_id &&
-                 service.unsupported_assets == snapshot.unsupported_assets;
+                 service.unsupported_assets == snapshot.unsupported_assets &&
+                 service.mpt_route_generation == generation;
         });
     size_t compared = 0;
     for (const auto &row : rows)
@@ -351,8 +353,9 @@ struct Parser::Impl final : aribtlv::Sink {
     if (!inserted)
       updated.insert(updated.end(), replacement.begin(), replacement.end());
     const auto service_id = identities->mmt_service(observer, service);
-    Inventory::Service acquired{service, service_id, true, snapshot.source_packet_id,
-                                snapshot.unsupported_assets};
+    Inventory::Service acquired{
+        service,   service_id, true, snapshot.source_packet_id, snapshot.unsupported_assets,
+        generation};
     inserted = false;
     if (current)
       for (const auto &old : current->services) {
@@ -504,6 +507,7 @@ struct Parser::Impl final : aribtlv::Sink {
         if (position->tracks == catalog::MMTTrackAcquisition::await_mpt) {
           value.mpt_acquired = false;
           value.unsupported_assets = 0;
+          value.mpt_route_generation = 0;
           value.mpt_source_packet = packet_for(value.transport);
         }
         next->services.push_back(std::move(value));

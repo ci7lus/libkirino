@@ -1,0 +1,900 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -21,6 +21,7 @@
+     src/duration_probe.cpp
+     src/mmtp_media_parser.cpp
+     src/mmtp_parser.cpp
++    src/mmtp_product.cpp
+     src/mmtp_signalling_parser.cpp
+     src/mmtp_signalling_tables.cpp
+     src/recording.cpp
+diff --git a/include/aribtlv/demuxer.hpp b/include/aribtlv/demuxer.hpp
+--- a/include/aribtlv/demuxer.hpp
++++ b/include/aribtlv/demuxer.hpp
+@@ -40,6 +40,7 @@
+     virtual void onApplication(const ApplicationInfo&) {}
+     virtual void onApplicationRemoved(const ApplicationInfo&) {}
+     virtual void onMptSnapshot(const MptSnapshot&) {}
++    virtual void onPackageListSnapshot(const PackageListSnapshot&) {}
+     virtual void onMhAitSnapshot(const MhAitSnapshot&) {}
+     virtual void onTrackRemoved(const TrackInfo&) {}
+     virtual void onServiceStateReset(const ServiceStateReset&) {}
+diff --git a/include/aribtlv/types.hpp b/include/aribtlv/types.hpp
+--- a/include/aribtlv/types.hpp
++++ b/include/aribtlv/types.hpp
+@@ -97,6 +97,7 @@
+     std::optional<std::uint64_t> reference_start_ntp;
+     // ARIB STD-B60 reference_start_time_leap_indicator.
+     std::uint8_t reference_start_time_leap_indicator = 0;
++    bool operator==(const SubtitleInfo&) const = default;
+ };
+ 
+ struct ServiceInfo {
+@@ -468,6 +469,9 @@
+     std::uint32_t context_id = 0;
+     std::uint16_t packet_id = 0;
+     aribtlv::storage::Vector<std::uint8_t> asset_id;
++    aribtlv::storage::Vector<std::uint8_t> package_id;
++    std::uint8_t identifier_type = 0;
++    std::uint32_t asset_id_scheme = 0;
+     TrackKind kind = TrackKind::Video;
+     Codec codec = Codec::Hevc;
+     aribtlv::storage::String language;
+@@ -491,6 +495,25 @@
+     aribtlv::storage::Vector<ApplicationServiceInfo> application_services;
+     aribtlv::storage::Vector<TrackInfo> tracks;
+     aribtlv::storage::Vector<DataAssetInfo> data_assets;
++    aribtlv::storage::Vector<std::uint64_t> removed_track_ids;
++    std::size_t unsupported_assets = 0;
++};
++
++struct PackageLocation {
++    aribtlv::storage::Vector<std::uint8_t> package_id;
++    std::uint8_t location_type = 0;
++    aribtlv::storage::Vector<std::uint8_t> location_bytes;
++    std::optional<std::uint16_t> packet_id;
++    bool operator==(const PackageLocation&) const = default;
++};
++
++struct PackageListSnapshot {
++    std::uint32_t context_id = 0;
++    std::uint16_t source_packet_id = 0;
++    std::uint8_t version = 0;
++    std::uint64_t input_offset = 0;
++    aribtlv::storage::Vector<PackageLocation> packages;
++    aribtlv::storage::Vector<std::uint64_t> removed_track_ids;
+ };
+ 
+ // A complete MH-AIT sub-table.  An empty applications vector is meaningful:
+@@ -561,6 +584,7 @@
+     std::size_t max_ttml_sample = 4 * 1024 * 1024;
+     std::size_t max_contexts = 64;
+     std::size_t max_packet_states = 256;
++    std::size_t max_packages = 64;
+     bool collect_application_resources = true;
+     std::size_t max_application_pending_units = 4096;
+     std::size_t max_application_pending_bytes = 64 * 1024 * 1024;
+diff --git a/src/compressed_ip_parser.cpp b/src/compressed_ip_parser.cpp
+--- a/src/compressed_ip_parser.cpp
++++ b/src/compressed_ip_parser.cpp
+@@ -19,6 +19,7 @@
+                                        ViewerParticipationCallback on_viewer_participation,
+                                        ApplicationCallback on_application,
+                                        MptSnapshotCallback on_mpt_snapshot,
++                                       PackageListCallback on_package_list,
+                                        MhAitSnapshotCallback on_mh_ait_snapshot,
+                                        DataTransmissionCallback on_data_transmission,
+                                        DataDirectoryCallback on_data_directory,
+@@ -37,6 +38,7 @@
+       on_viewer_participation_(std::move(on_viewer_participation)),
+       on_application_(std::move(on_application)),
+       on_mpt_snapshot_(std::move(on_mpt_snapshot)),
++      on_package_list_(std::move(on_package_list)),
+       on_mh_ait_snapshot_(std::move(on_mh_ait_snapshot)),
+       on_data_transmission_(std::move(on_data_transmission)),
+       on_data_directory_(std::move(on_data_directory)),
+@@ -46,6 +48,7 @@
+ void CompressedIpParser::reset() {
+     contexts_.clear();
+     active_packet_states_ = 0;
++    active_packages_ = 0;
+ }
+ 
+ void CompressedIpParser::select_service(std::optional<std::uint32_t> context_id) {
+@@ -80,7 +83,7 @@
+         on_data_asset_, on_data_unit_,
+         on_signalling_, on_mh_eit_, on_mh_sdt_, on_mh_tot_,
+         on_stream_event_, on_viewer_participation_,
+-        on_application_, on_mpt_snapshot_, on_mh_ait_snapshot_, on_data_transmission_,
++        on_application_, on_mpt_snapshot_, on_package_list_, on_mh_ait_snapshot_, on_data_transmission_,
+         on_data_directory_, on_data_asset_management_,
+         [this]() {
+             if (active_packet_states_ >= limits_.max_packet_states) return false;
+@@ -89,6 +92,14 @@
+         },
+         [this]() {
+             if (active_packet_states_ != 0) --active_packet_states_;
++        },
++        [this]() {
++            if (active_packages_ >= limits_.max_packages) return false;
++            ++active_packages_;
++            return true;
++        },
++        [this]() {
++            if (active_packages_ != 0) --active_packages_;
+         },
+         on_error_);
+     auto* result = parser.get();
+diff --git a/src/compressed_ip_parser.hpp b/src/compressed_ip_parser.hpp
+--- a/src/compressed_ip_parser.hpp
++++ b/src/compressed_ip_parser.hpp
+@@ -31,6 +31,7 @@
+         aribtlv::storage::Function<void(ViewerParticipationNotification)>;
+     using ApplicationCallback = aribtlv::storage::Function<void(ApplicationInfo)>;
+     using MptSnapshotCallback = aribtlv::storage::Function<void(MptSnapshot)>;
++    using PackageListCallback = aribtlv::storage::Function<void(PackageListSnapshot)>;
+     using MhAitSnapshotCallback = aribtlv::storage::Function<void(MhAitSnapshot)>;
+     using DataTransmissionCallback = aribtlv::storage::Function<void(DataTransmissionTable)>;
+     using DataDirectoryCallback = aribtlv::storage::Function<void(DataDirectoryTable)>;
+@@ -41,7 +42,7 @@
+                        LayoutCallback, DataAssetCallback, DataUnitCallback, SignallingCallback, MhEitCallback,
+                        MhSdtCallback, MhTotCallback,
+                        StreamEventCallback, ViewerParticipationCallback,
+-                       ApplicationCallback, MptSnapshotCallback, MhAitSnapshotCallback,
++                       ApplicationCallback, MptSnapshotCallback, PackageListCallback, MhAitSnapshotCallback,
+                        DataTransmissionCallback, DataDirectoryCallback,
+                        DataAssetManagementCallback, ErrorCallback);
+ 
+@@ -71,6 +72,7 @@
+     ViewerParticipationCallback on_viewer_participation_;
+     ApplicationCallback on_application_;
+     MptSnapshotCallback on_mpt_snapshot_;
++    PackageListCallback on_package_list_;
+     MhAitSnapshotCallback on_mh_ait_snapshot_;
+     DataTransmissionCallback on_data_transmission_;
+     DataDirectoryCallback on_data_directory_;
+@@ -78,6 +80,7 @@
+     ErrorCallback on_error_;
+     std::optional<std::uint32_t> selected_service_;
+     std::size_t active_packet_states_ = 0;
++    std::size_t active_packages_ = 0;
+     aribtlv::storage::UnorderedMap<std::uint32_t, aribtlv::storage::Unique<MmtpParser>> contexts_;
+ };
+ 
+diff --git a/src/demuxer.cpp b/src/demuxer.cpp
+--- a/src/demuxer.cpp
++++ b/src/demuxer.cpp
+@@ -75,6 +75,7 @@
+               },
+               [this](ApplicationInfo info) { application(std::move(info)); },
+               [this](MptSnapshot snapshot) { mpt_snapshot(std::move(snapshot)); },
++              [this](PackageListSnapshot snapshot) { package_list(std::move(snapshot)); },
+               [this](MhAitSnapshot snapshot) { mh_ait_snapshot(std::move(snapshot)); },
+               [this](DataTransmissionTable table) { data_transmission(std::move(table)); },
+               [this](DataDirectoryTable table) { data_directory(std::move(table)); },
+@@ -127,6 +128,7 @@
+     void reposition(const RepositionOptions options) {
+         tlv_.reset(options.input_offset);
+         ip_.reset();
++        if (limits_.collection_policy != CollectionPolicy::Full) emitted_reposition_epochs_.clear();
+         if (limits_.collect_application_resources) {
+             application_resources_.dropTransientKeepActive();
+         }
+@@ -144,6 +146,7 @@
+             ServiceStateReset{selected_service_, ServiceStateResetReason::ServiceSelection});
+         selected_service_ = context_id;
+         ip_.select_service(context_id);
++        if (limits_.collection_policy != CollectionPolicy::Full) emitted_reposition_epochs_.clear();
+         if (limits_.collect_application_resources) application_resources_.reset();
+         clear_service_state();
+         clear_timeline_state();
+@@ -300,6 +303,10 @@
+         if (selected_service_.has_value() && *selected_service_ != info.context_id) {
+             return;
+         }
++        if (limits_.collection_policy != CollectionPolicy::Full) {
++            sink_.onService(info);
++            return;
++        }
+         const auto found = services_.find(info.context_id);
+         if (found != services_.end() && info.package_id.empty() && !found->second.empty()) {
+             return;
+@@ -314,6 +321,14 @@
+     std::uint64_t track(TrackInfo info) {
+         if (selected_service_.has_value() && *selected_service_ != info.context_id) {
+             return 0;
++        }
++        if (limits_.collection_policy != CollectionPolicy::Full) {
++            if (info.track_id) return info.track_id;
++            if (next_track_id_ == std::numeric_limits<std::uint64_t>::max()) {
++                error(ErrorCode::ResourceLimit, 0, false, "MMT track identity exhausted");
++                return 0;
++            }
++            return next_track_id_++;
+         }
+         aribtlv::storage::String identity;
+         identity.reserve(6 + info.asset_id.size());
+@@ -334,6 +349,11 @@
+ 
+     void mpt_snapshot(MptSnapshot snapshot) {
+         if (selected_service_.has_value() && *selected_service_ != snapshot.context_id) return;
++        if (limits_.collection_policy != CollectionPolicy::Full) {
++            for (const auto id : snapshot.removed_track_ids) emitted_reposition_epochs_.erase(id);
++            sink_.onMptSnapshot(snapshot);
++            return;
++        }
+         const auto previous = mpt_snapshots_.find(snapshot.context_id);
+         bool unchanged = previous != mpt_snapshots_.end() &&
+             previous->second.version == snapshot.version &&
+@@ -448,6 +468,12 @@
+             }
+         }
+         mpt_snapshots_[snapshot.context_id] = std::move(snapshot);
++    }
++
++    void package_list(PackageListSnapshot snapshot) {
++        if (selected_service_.has_value() && *selected_service_ != snapshot.context_id) return;
++        for (const auto id : snapshot.removed_track_ids) emitted_reposition_epochs_.erase(id);
++        sink_.onPackageListSnapshot(snapshot);
+     }
+ 
+     void retire_mh_ait_source(const std::uint32_t context_id,
+@@ -818,11 +844,11 @@
+ 
+     void access_unit(detail::TimedAccessUnit timed) {
+         auto& unit = timed.unit;
+-        const auto track_info = current_tracks_.find(unit.track_id);
+-        if (unit.track_id == 0 || track_info == current_tracks_.end()) return;
+-        const auto kind_index = static_cast<std::size_t>(track_info->second.kind);
++        if (unit.track_id == 0 || (limits_.collection_policy == CollectionPolicy::Full &&
++            !current_tracks_.contains(unit.track_id))) return;
++        const auto kind_index = static_cast<std::size_t>(timed.kind);
+         const bool bypass_selection = subtitle_passthrough_enabled_ &&
+-                                      track_info->second.kind == TrackKind::Subtitle;
++                                      timed.kind == TrackKind::Subtitle;
+         if (!bypass_selection && selected_tracks_[kind_index].has_value() &&
+             *selected_tracks_[kind_index] != unit.track_id) {
+             return;
+@@ -866,7 +892,7 @@
+         unit.pts.value = normalized_pts;
+         unit.dts.value = normalized_dts;
+ 
+-        if (track_info->second.kind == TrackKind::Video && unit.source_ntp.has_value()) {
++        if (timed.kind == TrackKind::Video && unit.source_ntp.has_value()) {
+             std::int64_t offset_us = 0;
+             std::int64_t broadcast_us = 0;
+             if (rescale_offset(presentation_offset.value, presentation_offset.timescale,
+@@ -889,11 +915,10 @@
+                       "broadcast clock mapping overflowed");
+             }
+         }
+-        if (track_info->second.subtitle &&
+-            track_info->second.subtitle->reference_start_ntp) {
++        if (timed.subtitle_reference_ntp) {
+             std::int64_t reference_ticks = 0;
+             std::int64_t reference_pts = 0;
+-            if (ntp_delta_ticks(*track_info->second.subtitle->reference_start_ntp,
++            if (ntp_delta_ticks(*timed.subtitle_reference_ntp,
+                                 origin_->ntp, unit.pts.timescale, reference_ticks) &&
+                 subtract_checked(reference_ticks, origin_offset, reference_pts)) {
+                 unit.subtitle_reference_start_pts =
+diff --git a/src/mmtp_media_parser.cpp b/src/mmtp_media_parser.cpp
+--- a/src/mmtp_media_parser.cpp
++++ b/src/mmtp_media_parser.cpp
+@@ -34,8 +34,12 @@
+         }
+         state_entry = tracks_.emplace(info.packet_id, TrackState{}).first;
+     }
+-    auto& state = state_entry->second;
+-    const bool first_install = state.stable_track_id == 0;
++    update_track(state_entry->second, std::move(info), std::move(metadata), input_offset);
++}
++
++void MmtpParser::update_track(TrackState& state, TrackInfo info, AssetMetadata metadata,
++                              const std::uint64_t input_offset) {
++    const bool first_install = state.info.track_id == 0;
+     const bool codec_changed = !first_install && state.info.codec != info.codec;
+     state.stable_track_id = on_track_(info);
+     info.track_id = state.stable_track_id;
+@@ -549,7 +553,8 @@
+     unit.random_access = random_access;
+     unit.discontinuity = track.discontinuity;
+     track.discontinuity = false;
+-    on_access_unit_(TimedAccessUnit{std::move(unit), ntp});
++    const auto reference = track.info.subtitle ? track.info.subtitle->reference_start_ntp : std::nullopt;
++    on_access_unit_(TimedAccessUnit{std::move(unit), ntp, track.info.kind, reference});
+ }
+ 
+ void MmtpParser::emit_data_unit(DataAssetState& asset,
+@@ -745,9 +750,23 @@
+         return;
+     }
+ 
+-    const auto track_entry = tracks_.find(packet_id);
+-    if (track_entry == tracks_.end()) return;
+-    auto& track = track_entry->second;
++    const TimedMpu payload{packet_sequence, delivery_timestamp, mpu_sequence, fragmentation,
++        timed, aggregation, random_access, data + 8, size - 8, input_offset};
++    if (limits_.collection_policy == CollectionPolicy::Full) {
++        const auto found = tracks_.find(packet_id);
++        if (found != tracks_.end()) consume_timed_mpu(found->second, payload);
++        return;
++    }
++    for (auto& [id, package] : packages_) {
++        (void)id;
++        const auto found = package.tracks.find(packet_id);
++        if (found != package.tracks.end()) consume_timed_mpu(found->second, payload);
++    }
++}
++
++void MmtpParser::consume_timed_mpu(TrackState& track, const TimedMpu& payload) {
++    const auto [packet_sequence, delivery_timestamp, mpu_sequence, fragmentation,
++        timed, aggregation, random_access, initial_body, initial_body_size, input_offset] = payload;
+     track.delivery_timestamps[mpu_sequence] = delivery_timestamp;
+     while (track.delivery_timestamps.size() > 32) {
+         track.delivery_timestamps.erase(track.delivery_timestamps.begin());
+@@ -783,8 +802,8 @@
+         track.leap_examined_mpu.reset();
+     }
+ 
+-    const auto* body = data + 8;
+-    auto body_size = size - 8;
++    const auto* body = initial_body;
++    auto body_size = initial_body_size;
+     if (!aggregation) {
+         consume_mfu_piece(track, packet_sequence, mpu_sequence, timed, fragmentation,
+                           false, random_access, body, body_size, input_offset);
+diff --git a/src/mmtp_parser.cpp b/src/mmtp_parser.cpp
+--- a/src/mmtp_parser.cpp
++++ b/src/mmtp_parser.cpp
+@@ -72,12 +72,15 @@
+                        ViewerParticipationCallback on_viewer_participation,
+                        ApplicationCallback on_application,
+                        MptSnapshotCallback on_mpt_snapshot,
++                       PackageListCallback on_package_list,
+                        MhAitSnapshotCallback on_mh_ait_snapshot,
+                        DataTransmissionCallback on_data_transmission,
+                        DataDirectoryCallback on_data_directory,
+                        DataAssetManagementCallback on_data_asset_management,
+                        StateAcquireCallback acquire_state,
+-                       StateReleaseCallback release_state, ErrorCallback on_error)
++                       StateReleaseCallback release_state,
++                       StateAcquireCallback acquire_package,
++                       StateReleaseCallback release_package, ErrorCallback on_error)
+     : context_id_(context_id), limits_(limits), on_package_(std::move(on_package)),
+       on_track_(std::move(on_track)), on_access_unit_(std::move(on_access_unit)),
+       on_application_service_(std::move(on_application_service)),
+@@ -91,11 +94,13 @@
+       on_viewer_participation_(std::move(on_viewer_participation)),
+       on_application_(std::move(on_application)),
+       on_mpt_snapshot_(std::move(on_mpt_snapshot)),
++      on_package_list_(std::move(on_package_list)),
+       on_mh_ait_snapshot_(std::move(on_mh_ait_snapshot)),
+       on_data_transmission_(std::move(on_data_transmission)),
+       on_data_directory_(std::move(on_data_directory)),
+       on_data_asset_management_(std::move(on_data_asset_management)),
+       acquire_state_(std::move(acquire_state)), release_state_(std::move(release_state)),
++      acquire_package_(std::move(acquire_package)), release_package_(std::move(release_package)),
+       on_error_(std::move(on_error)) {}
+ 
+ MmtpParser::~MmtpParser() {
+@@ -103,7 +108,12 @@
+ }
+ 
+ void MmtpParser::release_all_states() {
+-    const auto count = signalling_.size() + tracks_.size() + data_assets_.size();
++    auto count = signalling_.size() + tracks_.size() + data_assets_.size();
++    for (const auto& [id, package] : packages_) {
++        (void)id;
++        count += package.tracks.size();
++        release_package_();
++    }
+     for (std::size_t index = 0; index < count; ++index) release_state_();
+ }
+ 
+@@ -111,6 +121,8 @@
+     release_all_states();
+     signalling_.clear();
+     tracks_.clear();
++    packages_.clear();
++    package_list_.reset();
+     data_assets_.clear();
+     event_message_tags_.clear();
+     ait_packet_ids_.clear();
+@@ -122,6 +134,30 @@
+     latest_full_ntp_.reset();
+ }
+ 
++void MmtpParser::flush_track(TrackState& track) {
++    if (track.media.state == FragmentState::Collecting && !track.media.data.empty()) {
++        on_error_(ErrorCode::MalformedInput, track.media.input_offset, true,
++                  "dropped incomplete MMTP media fragment at end of input");
++    }
++    finalize_hevc(track);
++    if (track.subtitle.active) {
++        track.discontinuity = true;
++        on_error_(ErrorCode::MalformedInput, track.subtitle.input_offset, true,
++                  "dropped incomplete TTML subsample group at end of input");
++    }
++    track.media = {};
++    track.subtitle = {};
++    track.current_mpu_sequence.reset();
++    track.au_index = 0;
++    track.last_emitted_dts.reset();
++    track.previous_leap_indicator = 0;
++    track.leap_ntp_offset = 0;
++    track.leap_examined_mpu.reset();
++    track.skipping_hevc_picture = false;
++    track.discontinuity = true;
++    if (track.info.kind == TrackKind::Video) track.wait_for_rap = true;
++}
++
+ void MmtpParser::flush() {
+     for (auto& entry : signalling_) {
+         auto& assembler = entry.second;
+@@ -130,29 +166,10 @@
+                       "dropped incomplete MMTP signalling fragment at end of input");
+         }
+     }
+-    for (auto& entry : tracks_) {
+-        auto& track = entry.second;
+-        if (track.media.state == FragmentState::Collecting && !track.media.data.empty()) {
+-            on_error_(ErrorCode::MalformedInput, track.media.input_offset, true,
+-                      "dropped incomplete MMTP media fragment at end of input");
+-        }
+-        finalize_hevc(track);
+-        if (track.subtitle.active) {
+-            track.discontinuity = true;
+-            on_error_(ErrorCode::MalformedInput, track.subtitle.input_offset, true,
+-                      "dropped incomplete TTML subsample group at end of input");
+-        }
+-        track.media = {};
+-        track.subtitle = {};
+-        track.current_mpu_sequence.reset();
+-        track.au_index = 0;
+-        track.last_emitted_dts.reset();
+-        track.previous_leap_indicator = 0;
+-        track.leap_ntp_offset = 0;
+-        track.leap_examined_mpu.reset();
+-        track.skipping_hevc_picture = false;
+-        track.discontinuity = true;
+-        if (track.info.kind == TrackKind::Video) track.wait_for_rap = true;
++    for (auto& [packet, track] : tracks_) { (void)packet; flush_track(track); }
++    for (auto& [id, package] : packages_) {
++        (void)id;
++        for (auto& [packet, track] : package.tracks) { (void)packet; flush_track(track); }
+     }
+     for (auto& entry : data_assets_) {
+         auto& asset = entry.second;
+diff --git a/src/mmtp_parser.hpp b/src/mmtp_parser.hpp
+--- a/src/mmtp_parser.hpp
++++ b/src/mmtp_parser.hpp
+@@ -17,6 +17,7 @@
+ struct TimestampMapping {
+     std::uint64_t ntp = 0;
+     std::uint64_t restart_offset = 0;
++    bool operator==(const TimestampMapping&) const = default;
+ };
+ 
+ struct ExtendedTimestampMapping {
+@@ -29,6 +30,7 @@
+     // rejects access units when this is false.
+     bool uniform_pts_offsets = true;
+     std::uint64_t restart_offset = 0;
++    bool operator==(const ExtendedTimestampMapping&) const = default;
+ };
+ 
+ struct AssetMetadata {
+@@ -42,11 +44,14 @@
+     bool ttml = false;
+     aribtlv::storage::Map<std::uint32_t, TimestampMapping> timestamps;
+     aribtlv::storage::Map<std::uint32_t, ExtendedTimestampMapping> extended_timestamps;
++    bool operator==(const AssetMetadata&) const = default;
+ };
+ 
+ struct TimedAccessUnit {
+     AccessUnit unit;
+     std::uint64_t source_ntp_raw = 0;
++    TrackKind kind = TrackKind::Video;
++    std::optional<std::uint64_t> subtitle_reference_ntp;
+ };
+ 
+ class MmtpParser {
+@@ -67,6 +72,7 @@
+         aribtlv::storage::Function<void(ViewerParticipationNotification)>;
+     using ApplicationCallback = aribtlv::storage::Function<void(ApplicationInfo)>;
+     using MptSnapshotCallback = aribtlv::storage::Function<void(MptSnapshot)>;
++    using PackageListCallback = aribtlv::storage::Function<void(PackageListSnapshot)>;
+     using MhAitSnapshotCallback = aribtlv::storage::Function<void(MhAitSnapshot)>;
+     using DataTransmissionCallback = aribtlv::storage::Function<void(DataTransmissionTable)>;
+     using DataDirectoryCallback = aribtlv::storage::Function<void(DataDirectoryTable)>;
+@@ -79,10 +85,10 @@
+                LayoutCallback, DataAssetCallback, DataUnitCallback, SignallingCallback, MhEitCallback,
+                MhSdtCallback, MhTotCallback,
+                StreamEventCallback, ViewerParticipationCallback,
+-               ApplicationCallback, MptSnapshotCallback, MhAitSnapshotCallback,
++               ApplicationCallback, MptSnapshotCallback, PackageListCallback, MhAitSnapshotCallback,
+                DataTransmissionCallback, DataDirectoryCallback,
+                DataAssetManagementCallback, StateAcquireCallback,
+-               StateReleaseCallback, ErrorCallback);
++               StateReleaseCallback, StateAcquireCallback, StateReleaseCallback, ErrorCallback);
+     ~MmtpParser();
+ 
+     void push(const std::uint8_t* data, std::size_t size, std::uint64_t input_offset);
+@@ -175,6 +181,22 @@
+         MediaAssembler media;
+         PendingHevc pending_hevc;
+         SubtitleAssembly subtitle;
++    };
++    struct ParsedTrack {
++        TrackInfo info;
++        AssetMetadata metadata;
++    };
++    struct ProductPackage {
++        std::uint16_t source_packet_id = 0;
++        aribtlv::storage::Map<std::uint16_t, TrackState> tracks;
++    };
++    struct TimedMpu {
++        std::uint32_t packet_sequence, delivery_timestamp, mpu_sequence;
++        std::uint8_t fragmentation;
++        bool timed, aggregation, random_access;
++        const std::uint8_t *body;
++        std::size_t body_size;
++        std::uint64_t input_offset;
+     };
+ 
+     struct MhAitSection {
+@@ -241,6 +263,11 @@
+                           aribtlv::storage::Vector<SubtitleResource> subtitle_resources = {});
+     void finalize_hevc(TrackState&);
+     void install_track(TrackInfo, AssetMetadata, std::uint64_t input_offset);
++    void update_track(TrackState&, TrackInfo, AssetMetadata, std::uint64_t);
++    void consume_timed_mpu(TrackState&, const TimedMpu&);
++    void flush_track(TrackState&);
++    bool commit_product_mpt(MptSnapshot, aribtlv::storage::Vector<ParsedTrack>);
++    bool commit_package_list(PackageListSnapshot);
+     void release_all_states();
+     void accept_signalling_unit(std::uint16_t packet_id,
+                                 const std::uint8_t* data, std::size_t size,
+@@ -263,7 +290,7 @@
+     bool parse_mpt(const std::uint8_t* data, std::size_t size,
+                    std::uint16_t packet_id, std::uint64_t input_offset);
+     bool parse_package_list(const std::uint8_t* data, std::size_t size,
+-                            std::uint64_t input_offset);
++                            std::uint16_t packet_id, std::uint64_t input_offset);
+     bool parse_lct(const std::uint8_t* data, std::size_t size,
+                    std::uint16_t packet_id, std::uint64_t input_offset);
+     bool parse_mh_ait(const std::uint8_t* data, std::size_t size,
+@@ -298,15 +325,20 @@
+     ViewerParticipationCallback on_viewer_participation_;
+     ApplicationCallback on_application_;
+     MptSnapshotCallback on_mpt_snapshot_;
++    PackageListCallback on_package_list_;
+     MhAitSnapshotCallback on_mh_ait_snapshot_;
+     DataTransmissionCallback on_data_transmission_;
+     DataDirectoryCallback on_data_directory_;
+     DataAssetManagementCallback on_data_asset_management_;
+     StateAcquireCallback acquire_state_;
+     StateReleaseCallback release_state_;
++    StateAcquireCallback acquire_package_;
++    StateReleaseCallback release_package_;
+     ErrorCallback on_error_;
+     aribtlv::storage::UnorderedMap<std::uint16_t, SignallingAssembler> signalling_;
+     aribtlv::storage::UnorderedMap<std::uint16_t, TrackState> tracks_;
++    aribtlv::storage::Map<aribtlv::storage::Vector<std::uint8_t>, ProductPackage> packages_;
++    std::optional<PackageListSnapshot> package_list_;
+     aribtlv::storage::UnorderedMap<std::uint16_t, DataAssetState> data_assets_;
+     aribtlv::storage::UnorderedMap<std::uint16_t, std::uint8_t> event_message_tags_;
+     aribtlv::storage::Vector<std::uint16_t> ait_packet_ids_;
+diff --git a/src/mmtp_product.cpp b/src/mmtp_product.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/mmtp_product.cpp
+@@ -0,0 +1,131 @@
++// SPDX-License-Identifier: MIT
++#include "mmtp_parser.hpp"
++#include <algorithm>
++#include <tuple>
++
++namespace aribtlv::detail {
++namespace {
++auto asset_fields(const TrackInfo& value) {
++    return std::tie(value.context_id, value.packet_id, value.asset_id, value.package_id,
++        value.kind, value.codec, value.language, value.component_tag, value.timescale,
++        value.audio, value.subtitle, value.presentation_regions);
++}
++bool same_roster(const PackageListSnapshot& a, const PackageListSnapshot& b) {
++    if (a.packages.size() != b.packages.size()) return false;
++    for (const auto& package : a.packages)
++        if (std::find(b.packages.begin(), b.packages.end(), package) == b.packages.end()) return false;
++    return true;
++}
++}
++
++bool MmtpParser::commit_product_mpt(MptSnapshot snapshot,
++                                    aribtlv::storage::Vector<ParsedTrack> parsed) {
++    const auto& package_id = snapshot.package_id;
++    const auto input_offset = snapshot.input_offset;
++    const auto source_packet_id = snapshot.source_packet_id;
++    if (package_id.empty()) return false;
++    if (package_list_) {
++        const auto location = std::find_if(package_list_->packages.begin(), package_list_->packages.end(),
++            [&](const auto& value) { return value.package_id == package_id; });
++        if (location == package_list_->packages.end() || !location->packet_id ||
++            *location->packet_id != source_packet_id) return true;
++    }
++    for (std::size_t i = 0; i < parsed.size();) {
++        bool duplicate = false;
++        for (std::size_t j = 0; j < i; ++j) {
++            if (parsed[i].info.packet_id != parsed[j].info.packet_id &&
++                parsed[i].info.asset_id != parsed[j].info.asset_id) continue;
++            if (asset_fields(parsed[i].info) != asset_fields(parsed[j].info) ||
++                parsed[i].metadata != parsed[j].metadata) return false;
++            duplicate = true;
++            break;
++        }
++        if (duplicate) parsed.erase(parsed.begin() + i);
++        else ++i;
++    }
++    auto found = packages_.find(package_id);
++    std::size_t acquired = 0;
++    for (const auto& value : parsed) {
++        if (found != packages_.end() && std::any_of(found->second.tracks.begin(), found->second.tracks.end(),
++            [&](const auto& entry) { return entry.second.info.asset_id == value.info.asset_id; })) continue;
++        if (!acquire_state_()) {
++            for (std::size_t i = 0; i < acquired; ++i) release_state_();
++            on_error_(ErrorCode::ResourceLimit, input_offset, true, "global MMTP packet/track-state limit exceeded");
++            return true;
++        }
++        ++acquired;
++    }
++    if (found == packages_.end()) {
++        if (!acquire_package_()) {
++            for (std::size_t i = 0; i < acquired; ++i) release_state_();
++            on_error_(ErrorCode::ResourceLimit, input_offset, true, "global MMT package limit exceeded");
++            return true;
++        }
++        found = packages_.try_emplace(package_id).first;
++    }
++    auto& package = found->second;
++    aribtlv::storage::Map<std::uint16_t, TrackState> updated;
++    for (auto& value : parsed) {
++        const auto old = std::find_if(package.tracks.begin(), package.tracks.end(),
++            [&](const auto& entry) { return entry.second.info.asset_id == value.info.asset_id; });
++        auto next = updated.try_emplace(value.info.packet_id).first;
++        auto& state = next->second;
++        if (old != package.tracks.end()) {
++            if (asset_fields(old->second.info) == asset_fields(value.info))
++                state = std::move(old->second);
++            else {
++                state.stable_track_id = old->second.stable_track_id;
++                state.discontinuity = true;
++            }
++            package.tracks.erase(old);
++        }
++        value.info.track_id = state.stable_track_id;
++        update_track(state, std::move(value.info), std::move(value.metadata), input_offset);
++        snapshot.tracks.push_back(state.info);
++    }
++    for (const auto& [packet, removed] : package.tracks) {
++        (void)packet;
++        snapshot.removed_track_ids.push_back(removed.stable_track_id);
++        release_state_();
++    }
++    package.tracks = std::move(updated);
++    package.source_packet_id = source_packet_id;
++    on_mpt_snapshot_(std::move(snapshot));
++    return true;
++}
++
++bool MmtpParser::commit_package_list(PackageListSnapshot snapshot) {
++    if (snapshot.packages.size() > limits_.max_packages) {
++        on_error_(ErrorCode::ResourceLimit, snapshot.input_offset, true, "MMT package roster limit exceeded");
++        return true;
++    }
++    for (std::size_t i = 0; i < snapshot.packages.size();) {
++        const auto& package = snapshot.packages[i];
++        if (package.package_id.empty()) return false;
++        const auto duplicate = std::find_if(snapshot.packages.begin(), snapshot.packages.begin() + i,
++            [&](const auto& old) { return old.package_id == package.package_id; });
++        if (duplicate == snapshot.packages.begin() + i) { ++i; continue; }
++        if (*duplicate != package) return false;
++        snapshot.packages.erase(snapshot.packages.begin() + i);
++    }
++    if (package_list_ && package_list_->version == snapshot.version &&
++        !same_roster(*package_list_, snapshot)) return false;
++    for (auto entry = packages_.begin(); entry != packages_.end();) {
++        const auto location = std::find_if(snapshot.packages.begin(), snapshot.packages.end(),
++            [&](const auto& value) { return value.package_id == entry->first; });
++        if (location != snapshot.packages.end() && location->packet_id &&
++            *location->packet_id == entry->second.source_packet_id) { ++entry; continue; }
++        for (const auto& [packet, track] : entry->second.tracks) {
++            (void)packet;
++            snapshot.removed_track_ids.push_back(track.stable_track_id);
++            release_state_();
++        }
++        release_package_();
++        entry = packages_.erase(entry);
++    }
++    on_package_list_(snapshot);
++    snapshot.removed_track_ids = aribtlv::storage::Vector<std::uint64_t>{};
++    package_list_ = std::move(snapshot);
++    return true;
++}
++}
+diff --git a/src/mmtp_signalling_parser.cpp b/src/mmtp_signalling_parser.cpp
+--- a/src/mmtp_signalling_parser.cpp
++++ b/src/mmtp_signalling_parser.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <algorithm>
+ #include <string>
++#include <string_view>
+ #include <utility>
+ 
+ #include "byte_reader.hpp"
+@@ -1225,32 +1226,39 @@
+         return false;
+     }
+ 
+-    struct ParsedTrack {
+-        TrackInfo info;
+-        AssetMetadata metadata;
+-    };
+     aribtlv::storage::Vector<ParsedTrack> parsed_tracks;
+     aribtlv::storage::Vector<DataAssetInfo> parsed_data_assets;
++    std::size_t unsupported_assets = 0;
++    bool ambiguous_locations = false;
+ 
+     for (std::uint16_t asset_index = 0; asset_index < asset_count; ++asset_index) {
+         std::uint8_t identifier_type = 0;
++        std::uint32_t asset_id_scheme = 0;
+         std::uint8_t asset_id_length = 0;
+         aribtlv::storage::Vector<std::uint8_t> asset_id;
+         const std::uint8_t* asset_type_data = nullptr;
+         std::uint8_t clock_flags = 0;
+         std::uint8_t location_count = 0;
+-        if (!body.read_u8(identifier_type) || !body.skip(4) ||
++        if (!body.read_u8(identifier_type) || !body.read_u32(asset_id_scheme) ||
+             !body.read_u8(asset_id_length) || !body.read_bytes(asset_id_length, asset_id) ||
+             !body.read_view(4, asset_type_data) || !body.read_u8(clock_flags) ||
+             !body.read_u8(location_count)) {
+             return false;
+         }
+-        (void)identifier_type;
+         (void)clock_flags;
+ 
+         std::optional<std::uint16_t> packet_id;
+         for (std::uint16_t location_index = 0; location_index < location_count; ++location_index) {
+-            if (!skip_general_location(body, packet_id)) return false;
++            if (limits_.collection_policy == CollectionPolicy::Full) {
++                if (!skip_general_location(body, packet_id)) return false;
++            } else {
++                std::optional<std::uint16_t> candidate;
++                if (!skip_general_location(body, candidate)) return false;
++                if (candidate) {
++                    ambiguous_locations |= packet_id && packet_id != candidate;
++                    packet_id = candidate;
++                }
++            }
+         }
+ 
+         std::uint16_t descriptors_length = 0;
+@@ -1262,13 +1270,21 @@
+         AssetMetadata metadata;
+         ByteReader descriptor_reader(descriptors, descriptors_length);
+         if (!parse_descriptors(descriptor_reader, metadata, on_error_, input_offset)) return false;
+-        if (!packet_id.has_value()) continue;
+-
+-        const aribtlv::storage::String asset_type(reinterpret_cast<const char*>(asset_type_data), 4);
++        const std::string_view asset_type(reinterpret_cast<const char*>(asset_type_data), 4);
++        if (limits_.collection_policy != CollectionPolicy::Full &&
++            (asset_type == "aapp" || asset_type == "asgd" || asset_type == "aagd")) continue;
++        if (!packet_id.has_value()) {
++            if (limits_.collection_policy != CollectionPolicy::Full) ++unsupported_assets;
++            continue;
++        }
++
+         TrackInfo track;
+         track.context_id = context_id_;
+         track.packet_id = *packet_id;
+         track.asset_id = std::move(asset_id);
++        track.package_id = package_id;
++        track.identifier_type = identifier_type;
++        track.asset_id_scheme = asset_id_scheme;
+         track.language = metadata.language;
+         track.component_tag = metadata.component_tag;
+         track.timescale = metadata.timescale;
+@@ -1302,12 +1318,27 @@
+             info.component_tag = metadata.component_tag;
+             info.presentation_regions = metadata.presentation_regions;
+             parsed_data_assets.push_back(std::move(info));
++        } else if (limits_.collection_policy != CollectionPolicy::Full) {
++            ++unsupported_assets;
+         }
+     }
+     if (body.remaining() != 0) return false;
+ 
+     // Parsing above is deliberately side-effect free.  Only a complete MPT is
+     // allowed to replace packet routing and media state.
++    if (ambiguous_locations) {
++        on_error_(ErrorCode::UnsupportedFeature, input_offset, true,
++                  "MMT asset has ambiguous same-flow packet locations");
++        return true;
++    }
++    if (limits_.collection_policy != CollectionPolicy::Full) {
++        MptSnapshot snapshot;
++        snapshot.context_id = context_id_; snapshot.source_packet_id = packet_id;
++        snapshot.package_id = std::move(package_id); snapshot.version = data[1];
++        snapshot.mode = mode & 3U; snapshot.input_offset = input_offset;
++        snapshot.unsupported_assets = unsupported_assets;
++        return commit_product_mpt(std::move(snapshot), std::move(parsed_tracks));
++    }
+     aribtlv::storage::Vector<std::uint16_t> track_packet_ids;
+     track_packet_ids.reserve(parsed_tracks.size());
+     for (const auto& track : parsed_tracks) track_packet_ids.push_back(track.info.packet_id);
+@@ -1411,30 +1442,44 @@
+ }
+ 
+ bool MmtpParser::parse_package_list(const std::uint8_t* data, const std::size_t size,
++                                    const std::uint16_t packet_id,
+                                     const std::uint64_t input_offset) {
+-    (void)input_offset;
+     if (size < 4 || data[0] != 0x80) return false;
+     const auto declared_size = static_cast<std::size_t>(read_be16(data + 2));
+     if (declared_size != size - 4) return false;
++    if (limits_.collection_policy != CollectionPolicy::Full && packet_id != 0) return true;
++    PackageListSnapshot snapshot;
++    snapshot.context_id = context_id_;
++    snapshot.source_packet_id = packet_id;
++    snapshot.version = data[1];
++    snapshot.input_offset = input_offset;
+     ByteReader body(data + 4, declared_size);
+     std::uint8_t package_count = 0;
+     if (!body.read_u8(package_count)) return false;
+     for (std::uint16_t index = 0; index < package_count; ++index) {
+         std::uint8_t package_length = 0;
+-        aribtlv::storage::Vector<std::uint8_t> package_id;
+-        std::optional<std::uint16_t> ignored_packet_id;
+-        if (!body.read_u8(package_length) || !body.read_bytes(package_length, package_id) ||
+-            !skip_general_location(body, ignored_packet_id)) {
++        PackageLocation package;
++        if (!body.read_u8(package_length) || !body.read_bytes(package_length, package.package_id)) return false;
++        const auto *start = body.current();
++        const auto before = body.remaining();
++        if (!skip_general_location(body, package.packet_id)) {
+             return false;
+         }
+-        on_package_(context_id_, std::move(package_id));
++        package.location_type = *start;
++        package.location_bytes.assign(start, start + before - body.remaining());
++        snapshot.packages.push_back(std::move(package));
+     }
+     std::uint8_t ip_delivery_count = 0;
+     if (!body.read_u8(ip_delivery_count)) return false;
+-    if (ip_delivery_count != 0) {
++    if (ip_delivery_count == 0 && body.remaining() != 0) return false;
++    if (ip_delivery_count != 0 && limits_.collection_policy == CollectionPolicy::Full) {
+         on_error_(ErrorCode::UnsupportedFeature, input_offset, true,
+                   "package-list IP delivery alternatives are not supported");
+     }
++    if (limits_.collection_policy != CollectionPolicy::Full)
++        return commit_package_list(std::move(snapshot));
++    on_package_list_(snapshot);
++    for (const auto &package : snapshot.packages) on_package_(context_id_, package.package_id);
+     return true;
+ }
+ 
+diff --git a/src/mmtp_signalling_tables.cpp b/src/mmtp_signalling_tables.cpp
+--- a/src/mmtp_signalling_tables.cpp
++++ b/src/mmtp_signalling_tables.cpp
+@@ -55,7 +55,7 @@
+             const bool valid = table_id == 0x20
+                 ? parse_mpt(table, table_size, packet_id, input_offset)
+                 : table_id == 0x80
+-                    ? parse_package_list(table, table_size, input_offset)
++                    ? parse_package_list(table, table_size, packet_id, input_offset)
+                     : parse_lct(table, table_size, packet_id, input_offset);
+             if (!valid) return false;
+         } else if (table_id >= 0x81) {

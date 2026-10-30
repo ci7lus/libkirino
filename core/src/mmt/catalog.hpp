@@ -135,7 +135,8 @@ class Catalog {
 
 public:
   Catalog(KirinoObservationID, Budget);
-  void publish_inventory(std::shared_ptr<const Inventory>);
+  void publish_inventory(std::shared_ptr<const Inventory>,
+                         std::shared_ptr<const PackageRoster> = {});
   KirinoStatus accept(const aribtlv::MhEitSection &);
   KirinoStatus accept(const aribtlv::MhSdtSnapshot &);
   KirinoStatus accept(const aribtlv::MhTotInfo &);

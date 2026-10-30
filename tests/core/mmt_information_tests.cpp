@@ -129,6 +129,7 @@ void atomic_information_shares_inventory_and_outlives_parser() {
       input.send(mmt_fixture::mh_sdt_message());
       input.send(mmt_fixture::mh_tot_message());
       input.pair(3);
+      input.raw(mmt_fixture::signalling_tlv(input.sequence++, 0, mmt_fixture::discovery_message()));
       CHECK(input.parser.information() == retained);
       const auto state = input.parser.information_state();
       CHECK(!(state.services.reasons & KIRINO_ACQUISITION_REASON_LIMIT));

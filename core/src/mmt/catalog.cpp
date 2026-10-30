@@ -158,6 +158,7 @@ std::shared_ptr<Information> Catalog::updated_root(bool clock) {
   const size_t descriptions = current_ ? current_->descriptions.size() : 0;
   const size_t programs = current_ ? current_->programs.size() : 0;
   const size_t times = current_ ? current_->time_tables.size() : 0;
+  const size_t rosters = current_ ? current_->rosters.size() : 0;
   const uint64_t revision = current_ ? current_->revision : 0;
   const uint64_t typed_revision = current_ ? current_->typed_revision : 0;
   const uint64_t clock_revision = current_ ? current_->clock_revision : 0;
@@ -166,7 +167,7 @@ std::shared_ptr<Information> Catalog::updated_root(bool clock) {
     throw Error{KIRINO_LIMIT};
   auto reservation =
       budget_.reserve(StorageKind::catalog, sizeof(Information) + 256 +
-                                                (descriptions + programs + times + 3) *
+                                                (descriptions + programs + times + rosters + 4) *
                                                     sizeof(std::shared_ptr<const void>));
   auto next = std::make_shared<Information>();
   next->reservation_ = std::move(reservation);
@@ -177,8 +178,10 @@ std::shared_ptr<Information> Catalog::updated_root(bool clock) {
   next->descriptions.reserve(descriptions + 1);
   next->programs.reserve(programs + 1);
   next->time_tables.reserve(times + 1);
+  next->rosters.reserve(rosters + 1);
   if (current_) {
     next->inventory = current_->inventory;
+    next->rosters.assign(current_->rosters.begin(), current_->rosters.end());
     next->descriptions.assign(current_->descriptions.begin(), current_->descriptions.end());
     next->programs.assign(current_->programs.begin(), current_->programs.end());
     next->time_tables.assign(current_->time_tables.begin(), current_->time_tables.end());
@@ -186,19 +189,35 @@ std::shared_ptr<Information> Catalog::updated_root(bool clock) {
   return next;
 }
 
-void Catalog::publish_inventory(std::shared_ptr<const Inventory> inventory) {
+void Catalog::publish_inventory(std::shared_ptr<const Inventory> inventory,
+                                std::shared_ptr<const PackageRoster> roster) {
+  bool same_inventory = false;
   if (current_ && current_->inventory) {
     const auto &old = *current_->inventory;
-    if (old.tracks == inventory->tracks && old.services.size() == inventory->services.size() &&
+    same_inventory =
+        old.tracks == inventory->tracks && old.services.size() == inventory->services.size() &&
         std::equal(old.services.begin(), old.services.end(), inventory->services.begin(),
                    [](const auto &a, const auto &b) {
                      return a.transport == b.transport && a.id.source.value == b.id.source.value &&
-                            a.id.value == b.id.value;
-                   }))
-      return;
+                            a.id.value == b.id.value && a.mpt_acquired == b.mpt_acquired &&
+                            a.mpt_source_packet == b.mpt_source_packet &&
+                            a.unsupported_assets == b.unsupported_assets;
+                   });
+    if (same_inventory)
+      inventory = current_->inventory;
   }
+  const bool same_roster =
+      !roster || (current_ && std::any_of(current_->rosters.begin(), current_->rosters.end(),
+                                          [&](const auto &old) { return old == roster; }));
+  if (same_inventory && same_roster)
+    return;
   auto next = updated_root();
   next->inventory = std::move(inventory);
+  if (roster) {
+    const auto context = roster->context_id;
+    replace(next->rosters, std::move(roster),
+            [&](const auto &old) { return old->context_id == context; });
+  }
   current_ = std::move(next);
   refresh_state();
 }

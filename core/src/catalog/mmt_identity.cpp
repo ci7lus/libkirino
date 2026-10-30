@@ -31,11 +31,10 @@ size_t Identities::mmt_storage(const MMTState &value) {
   for (const auto &[owner, observer] : value.observers) {
     (void)owner;
     bytes += sizeof(owner) + sizeof(MMTObserver) + 128;
-    for (const auto &[service, tracks] : observer.roster) {
-      bytes += sizeof(service) + sizeof(tracks) + 128 + names(service);
-      for (const auto &[track, offset] : tracks) {
-        (void)offset;
-        bytes += sizeof(track) + sizeof(offset) + 128 + names(track);
+    for (const auto &[service, membership] : observer.roster) {
+      bytes += sizeof(service) + sizeof(membership) + 128 + names(service);
+      for (const auto &[track, observation] : membership.tracks) {
+        bytes += sizeof(track) + sizeof(observation) + 128 + names(track);
       }
     }
   }
@@ -54,16 +53,7 @@ KirinoStatus Identities::begin_mmt_observation(uint64_t owner, KirinoObservation
       if (observation.acquisition_epoch < found->second.observation.acquisition_epoch)
         return KIRINO_CANCELLED;
       if (!same(found->second.observation, observation)) {
-        for (auto &[key, entry] : mmt_state.services) {
-          (void)key;
-          entry.owners.erase(owner);
-        }
-        for (auto &[key, entry] : mmt_state.tracks) {
-          (void)key;
-          entry.owners.erase(owner);
-        }
         found->second.observation = observation;
-        mmt_reservation.resize(mmt_storage(mmt_state));
       }
       return KIRINO_OK;
     }
@@ -83,9 +73,9 @@ KirinoStatus Identities::begin_mmt_observation(uint64_t owner, KirinoObservation
 }
 
 void Identities::retire_mmt(MMTState &value, uint64_t owner, const MMTServiceKey &service,
-                            const std::map<MMTTrackKey, uint64_t> &tracks) {
-  for (const auto &[key, offset] : tracks) {
-    (void)offset;
+                            const MMTMembership &membership) {
+  for (const auto &[key, proof] : membership.tracks) {
+    (void)proof;
     auto found = value.tracks.find(key);
     if (found == value.tracks.end())
       continue;
@@ -130,11 +120,11 @@ KirinoStatus Identities::mpt(uint64_t owner, KirinoObservationID observation,
     auto updated = mmt_state;
     auto &roster = updated.observers.at(owner).roster;
     auto &previous = roster[service];
-    std::map<MMTTrackKey, uint64_t> desired;
+    std::map<MMTTrackKey, MMTTrackObservation> desired;
     for (const auto &track : tracks)
-      desired.emplace(track, offset);
-    for (const auto &[key, old_offset] : previous) {
-      (void)old_offset;
+      desired.emplace(track, MMTTrackObservation{offset, observation.acquisition_epoch});
+    for (const auto &[key, old_proof] : previous.tracks) {
+      (void)old_proof;
       if (desired.contains(key))
         continue;
       auto found = updated.tracks.find(key);
@@ -145,9 +135,10 @@ KirinoStatus Identities::mpt(uint64_t owner, KirinoObservationID observation,
         updated.tracks.erase(found);
     }
     acquire(updated.services, service, owner, offset);
-    for (const auto &[track, location] : desired)
-      acquire(updated.tracks, track, owner, location);
-    previous = std::move(desired);
+    for (const auto &[track, proof] : desired)
+      acquire(updated.tracks, track, owner, proof.offset);
+    previous.acquisition_epoch = observation.acquisition_epoch;
+    previous.tracks = std::move(desired);
     if (mmt_storage(updated) > max_state_bytes)
       return KIRINO_LIMIT;
     auto next_reservation = transaction.split(mmt_storage(updated));
@@ -158,27 +149,62 @@ KirinoStatus Identities::mpt(uint64_t owner, KirinoObservationID observation,
   });
 }
 
-KirinoStatus Identities::retire_mmt_context(uint64_t owner, KirinoObservationID observation,
-                                            uint32_t context) {
+KirinoStatus Identities::package_list(uint64_t owner, KirinoObservationID observation,
+                                      uint32_t context,
+                                      std::span<const MMTPackageObservation> packages,
+                                      uint64_t offset) {
   if (observation.source.value != source.value || !observation.acquisition_epoch)
     return KIRINO_INVALID_DATA;
+  if (packages.size() > max_entries)
+    return KIRINO_LIMIT;
+  size_t input_bytes = 0;
+  for (const auto &package : packages) {
+    if (package.service.context != context || package.service.package.empty())
+      return KIRINO_INVALID_DATA;
+    if (package.service.package.size() > max_name_bytes)
+      return KIRINO_LIMIT;
+    input_bytes += sizeof(package) + 512 + package.service.package.size();
+  }
   return kirino::api::boundary([&] {
     std::lock_guard lock(mutex);
-    auto observer = mmt_state.observers.find(owner);
+    const auto observer = mmt_state.observers.find(owner);
     if (observer == mmt_state.observers.end() || !same(observer->second.observation, observation))
       return KIRINO_CANCELLED;
-    storage::RetainedLease transaction(retained, mmt_storage(mmt_state));
+    const auto previous_bytes = mmt_storage(mmt_state);
+    if (2 * previous_bytes + 4 * input_bytes > max_transaction_bytes)
+      return KIRINO_LIMIT;
+    storage::RetainedLease transaction(retained, previous_bytes + 4 * input_bytes);
     auto updated = mmt_state;
+    std::map<MMTServiceKey, MMTTrackAcquisition> desired;
+    for (const auto &package : packages) {
+      const auto [position, inserted] = desired.emplace(package.service, package.tracks);
+      if (!inserted && position->second != package.tracks)
+        return KIRINO_INVALID_DATA;
+    }
     auto &roster = updated.observers.at(owner).roster;
-    for (auto i = roster.begin(); i != roster.end();) {
-      if (i->first.context != context) {
-        ++i;
+    for (auto entry = roster.begin(); entry != roster.end();) {
+      if (entry->first.context != context || desired.contains(entry->first)) {
+        ++entry;
         continue;
       }
-      retire_mmt(updated, owner, i->first, i->second);
-      i = roster.erase(i);
+      retire_mmt(updated, owner, entry->first, entry->second);
+      entry = roster.erase(entry);
     }
-    auto next_reservation = transaction.split(mmt_storage(updated));
+    for (const auto &[service, acquisition] : desired) {
+      auto &previous = roster[service];
+      if (acquisition == MMTTrackAcquisition::await_mpt)
+        for (auto &[key, proof] : previous.tracks) {
+          (void)key;
+          proof.acquisition_epoch = 0;
+        }
+      acquire(updated.services, service, owner, offset);
+      previous.acquisition_epoch = observation.acquisition_epoch;
+    }
+    const auto bytes = mmt_storage(updated);
+    if (bytes > max_state_bytes)
+      return KIRINO_LIMIT;
+    auto next_reservation = transaction.split(bytes);
+    static_assert(std::is_nothrow_move_assignable_v<MMTState>);
     mmt_state = std::move(updated);
     mmt_reservation = std::move(next_reservation);
     return KIRINO_OK;
@@ -187,6 +213,13 @@ KirinoStatus Identities::retire_mmt_context(uint64_t owner, KirinoObservationID 
 
 KirinoServiceID Identities::mmt_service(uint64_t owner, const MMTServiceKey &key) const {
   std::lock_guard lock(mutex);
+  const auto observer = mmt_state.observers.find(owner);
+  if (observer == mmt_state.observers.end())
+    return {};
+  const auto membership = observer->second.roster.find(key);
+  if (membership == observer->second.roster.end() ||
+      membership->second.acquisition_epoch != observer->second.observation.acquisition_epoch)
+    return {};
   auto found = mmt_state.services.find(key);
   return found != mmt_state.services.end() && found->second.owners.contains(owner)
              ? KirinoServiceID{source, found->second.value}
@@ -201,9 +234,12 @@ Identities::TrackProof Identities::mmt_track(uint64_t owner, const MMTTrackKey &
       observer == mmt_state.observers.end())
     return {};
   auto service = observer->second.roster.find(key.service);
-  if (service == observer->second.roster.end())
+  if (service == observer->second.roster.end() ||
+      service->second.acquisition_epoch != observer->second.observation.acquisition_epoch)
     return {};
-  auto track = service->second.find(key);
-  return track != service->second.end() ? TrackProof{{source, found->second.value}, track->second}
-                                        : TrackProof{};
+  auto track = service->second.tracks.find(key);
+  return track != service->second.tracks.end() &&
+                 track->second.acquisition_epoch == observer->second.observation.acquisition_epoch
+             ? TrackProof{{source, found->second.value}, track->second.offset}
+             : TrackProof{};
 }

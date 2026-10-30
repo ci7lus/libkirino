@@ -124,7 +124,7 @@ static void identity_updates_admit_overlap_and_preserve_the_old_roster() {
                }),
                KIRINO_LIMIT);
       CHECK_EQ(ids.mpt(1, {{90}, 1}, service, {}, 20), KIRINO_LIMIT);
-      CHECK_EQ(ids.retire_mmt_context(1, {{90}, 1}, 1), KIRINO_LIMIT);
+      CHECK_EQ(ids.package_list(1, {{90}, 1}, 1, {}, 0), KIRINO_LIMIT);
       CHECK_EQ(ids.service(1, {1, 1}).value, first);
       CHECK_EQ(ids.service(1, {1, 2}).value, 0u);
       CHECK_EQ(ids.mmt_track(1, track).id.value, old);

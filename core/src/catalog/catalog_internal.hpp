@@ -46,9 +46,19 @@ class Identities {
     std::map<uint64_t, Roster> observers;
   } state;
 
+  struct MMTTrackObservation {
+    uint64_t offset = 0;
+    uint64_t acquisition_epoch = 0;
+  };
+
+  struct MMTMembership {
+    uint64_t acquisition_epoch = 0;
+    std::map<MMTTrackKey, MMTTrackObservation> tracks;
+  };
+
   struct MMTObserver {
     KirinoObservationID observation;
-    std::map<MMTServiceKey, std::map<MMTTrackKey, uint64_t>> roster;
+    std::map<MMTServiceKey, MMTMembership> roster;
   };
 
   struct MMTState {
@@ -65,8 +75,7 @@ class Identities {
   template <class Key> Entry &acquire(std::map<Key, Entry> &, Key, uint64_t, uint64_t offset = 0);
   static size_t mmt_storage(const MMTState &);
   static size_t ts_storage(const State &);
-  static void retire_mmt(MMTState &, uint64_t, const MMTServiceKey &,
-                         const std::map<MMTTrackKey, uint64_t> &);
+  static void retire_mmt(MMTState &, uint64_t, const MMTServiceKey &, const MMTMembership &);
   Identities(KirinoSourceID, std::shared_ptr<storage::RetainedBudget>, storage::RetainedLease);
 
 public:
@@ -89,7 +98,8 @@ public:
   KirinoStatus begin_mmt_observation(uint64_t, KirinoObservationID);
   KirinoStatus mpt(uint64_t, KirinoObservationID, const MMTServiceKey &,
                    std::span<const MMTTrackKey>, uint64_t);
-  KirinoStatus retire_mmt_context(uint64_t, KirinoObservationID, uint32_t);
+  KirinoStatus package_list(uint64_t, KirinoObservationID, uint32_t,
+                            std::span<const MMTPackageObservation>, uint64_t);
   KirinoServiceID mmt_service(uint64_t, const MMTServiceKey &) const;
   TrackProof mmt_track(uint64_t, const MMTTrackKey &) const;
 };

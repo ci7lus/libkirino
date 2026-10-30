@@ -5,6 +5,7 @@
 #include "mmt_fixture.hpp"
 #include <future>
 #include <iostream>
+#include <set>
 #include <thread>
 using namespace kirino::mmt;
 
@@ -190,7 +191,7 @@ static void missing_video_fragment_does_not_stop_audio() {
   CHECK_GT(errors.malformed + errors.discontinuities, 0u);
 }
 
-static void mpt_replacement_removes_and_rebinds_without_mutating_old_roots() {
+static void mpt_replacement_is_package_scoped_and_preserves_old_roots() {
   auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{106});
   Parser parser({{106}, 1}, ids, 1, Budget{});
   const auto initial = mmt_fixture::discovery_stream();
@@ -217,12 +218,25 @@ static void mpt_replacement_removes_and_rebinds_without_mutating_old_roots() {
   auto rebound = mmt_fixture::signalling_tlv(4, 0, changed_message);
   CHECK_EQ(parser.feed(rebound, initial.size() + replacement.size()), KIRINO_OK);
   auto current = parser.information();
-  CHECK_EQ(current->inventory->services.size(), 1u);
-  CHECK_EQ(current->inventory->services[0].transport.package.back(), 0x66u);
-  CHECK(current->inventory->tracks[0]->data.description.track.value !=
+  CHECK_EQ(current->inventory->services.size(), 2u);
+  CHECK_EQ(current->inventory->tracks.size(), 2u);
+  CHECK_EQ(current->inventory->services[0].transport.package.back(), 0x65u);
+  CHECK_EQ(current->inventory->services[1].transport.package.back(), 0x66u);
+  CHECK(current->inventory->tracks[1]->data.description.track.value !=
         video->data.description.track.value);
-  CHECK_EQ(ids->mmt_track(1, video->data.transport).id.value, 0u);
+  CHECK_EQ(ids->mmt_track(1, video->data.transport).id.value, video->data.description.track.value);
   CHECK_EQ(video->data.transport.service.package.back(), 0x65u);
+  std::vector<uint8_t> media;
+  mmt_fixture::append_video_access_unit(media, 1);
+  CHECK_EQ(parser.feed(media, initial.size() + replacement.size() + rebound.size()), KIRINO_OK);
+  CHECK_EQ(parser.finish(), KIRINO_OK);
+  std::set<uint64_t> delivered;
+  std::shared_ptr<const Sample> sample;
+  while (parser.next(sample) == KIRINO_OK)
+    delivered.insert(sample->header.track.value);
+  CHECK_EQ(delivered.size(), 2u);
+  for (const auto &track : current->inventory->tracks)
+    CHECK(delivered.contains(track->data.description.track.value));
 }
 
 static void failed_replacement_publishes_no_partial_information() {
@@ -321,7 +335,7 @@ int main() {
     temporary_shortage_and_partial_eof_do_not_fabricate_samples();
     admission_and_coordinate_failures_are_terminal();
     missing_video_fragment_does_not_stop_audio();
-    mpt_replacement_removes_and_rebinds_without_mutating_old_roots();
+    mpt_replacement_is_package_scoped_and_preserves_old_roots();
     failed_replacement_publishes_no_partial_information();
     oversized_access_unit_is_refused();
     cancellation_stops_cpu_parsing_at_bounded_feed_units();

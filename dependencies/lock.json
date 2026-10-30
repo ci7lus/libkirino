@@ -180,6 +180,10 @@
         {
           "path": "dependencies/patches/libaribtlv/0005-stateless-information-receipts.patch",
           "sha256": "41540067bbc880e9ea0da2e35e588f1bdd4616cabf497c30342add512e1fc3af"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0006-package-scoped-product-inventory.patch",
+          "sha256": "85cce9eac737b35037691801d62eaa2e4bf0c34e684d1a20d14d53c4741b8be6"
         }
       ],
       "configure": [

@@ -77,6 +77,11 @@ struct AudioConfiguration {
   uint8_t quality_indicator = 0, sampling_rate_code = 0;
 };
 
+struct AssetProvenance {
+  uint8_t identifier_type = 0;
+  uint32_t scheme = 0;
+};
+
 class TrackConfiguration {
   friend class Sample;
   std::shared_ptr<const Reservation> reservation_;
@@ -100,6 +105,7 @@ public:
     KirinoCaptionPlane caption_plane = KIRINO_CAPTION_PLANE_UNKNOWN;
     uint16_t component_tag = 0;
     std::optional<AudioConfiguration> mmt_audio;
+    std::optional<AssetProvenance> mmt_asset;
     std::optional<SubtitleConfiguration> subtitle;
   };
 

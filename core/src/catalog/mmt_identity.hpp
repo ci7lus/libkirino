@@ -16,4 +16,10 @@ struct MMTTrackKey {
   std::vector<uint8_t> asset;
   auto operator<=>(const MMTTrackKey &) const = default;
 };
+enum class MMTTrackAcquisition { preserve, await_mpt };
+
+struct MMTPackageObservation {
+  MMTServiceKey service;
+  MMTTrackAcquisition tracks = MMTTrackAcquisition::await_mpt;
+};
 } // namespace kirino::catalog

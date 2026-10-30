@@ -2,6 +2,7 @@
 #pragma once
 #include "check.hpp"
 #include "mmt_fixture.hpp"
+#include <memory_resource>
 #include <span>
 
 namespace mmt_information_fixture {
@@ -29,4 +30,30 @@ inline void seal(std::vector<uint8_t> &message) {
     message[message.size() - 4 + i] = uint8_t(checksum >> (24 - 8 * i));
   CHECK_EQ(crc(std::span(message).subspan(header)), 0u);
 }
+
+class RequestedBytes final : public std::pmr::memory_resource {
+  size_t bytes_ = 0;
+  static constexpr size_t limit = 256 * 1024;
+
+  void *do_allocate(size_t bytes, size_t alignment) override {
+    if (bytes > limit - bytes_)
+      throw std::bad_alloc{};
+    auto *result = std::pmr::new_delete_resource()->allocate(bytes, alignment);
+    bytes_ += bytes;
+    return result;
+  }
+
+  void do_deallocate(void *pointer, size_t bytes, size_t alignment) override {
+    bytes_ -= bytes;
+    std::pmr::new_delete_resource()->deallocate(pointer, bytes, alignment);
+  }
+
+  bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override {
+    return this == &other;
+  }
+
+public:
+  size_t bytes() const { return bytes_; }
+};
+
 } // namespace mmt_information_fixture

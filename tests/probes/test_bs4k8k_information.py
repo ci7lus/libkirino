@@ -21,15 +21,19 @@ class InformationContracts(unittest.TestCase):
         cls.folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.folder.cleanup)
         cls.binary = Path(cls.folder.name) / 'mmt-information'
-        result = subprocess.run(['xcrun', 'clang++', '-std=c++20', '-Wall', '-Wextra', '-Werror',
-                        ROOT / 'tests/probes/bs4k8k/mmt_information_probe.cpp', '-o', cls.binary,
+        cls.package_binary = Path(cls.folder.name) / 'mmt-package'
+        for binary, source in [(cls.binary, 'mmt_information_probe.cpp'),
+                               (cls.package_binary, 'mmt_package_probe.cpp')]:
+            result = subprocess.run(['xcrun', 'clang++', '-std=c++20', '-Wall', '-Wextra', '-Werror',
+                        ROOT / 'tests/probes/bs4k8k' / source, '-o', binary,
                         '-I', prefix / 'include', '-L', prefix / 'lib', '-laribtlv',
                         f'-Wl,-rpath,{prefix / "lib"}'], capture_output=True, text=True, timeout=60)
-        if result.returncode:
-            raise RuntimeError(result.stderr)
+            if result.returncode:
+                raise RuntimeError(result.stderr)
 
-    def contract(self, name):
-        result = subprocess.run([self.binary, name], capture_output=True, text=True, timeout=30)
+    def contract(self, name, *, package=False):
+        binary = self.package_binary if package else self.binary
+        result = subprocess.run([binary, name], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_checksum_only_corruption(self):
@@ -73,6 +77,39 @@ class InformationContracts(unittest.TestCase):
 
     def test_product_information_has_one_retention_owner(self):
         self.contract('single-owner')
+
+    def test_package_rosters_are_scoped_empty_and_versioned(self):
+        self.contract('roster', package=True)
+
+    def test_partial_package_list_has_no_effects(self):
+        self.contract('atomic', package=True)
+
+    def test_shared_asset_keeps_package_timing(self):
+        self.contract('sharing', package=True)
+
+    def test_roster_retirement_and_location_reacquisition(self):
+        self.contract('retirement', package=True)
+
+    def test_ignored_delivery_loop_preserves_roster(self):
+        self.contract('delivery', package=True)
+
+    def test_ambiguous_locations_preserve_live_package(self):
+        self.contract('locations', package=True)
+
+    def test_repeated_rosters_and_empty_packages_are_bounded(self):
+        self.contract('bounded', package=True)
+
+    def test_package_and_track_caps_span_contexts(self):
+        self.contract('global', package=True)
+
+    def test_ignored_identifiers_preserve_provenance_and_identity(self):
+        self.contract('identifiers', package=True)
+
+    def test_route_change_requires_fresh_acquisition(self):
+        self.contract('route', package=True)
+
+    def test_configuration_change_discards_partial_media(self):
+        self.contract('configuration', package=True)
 
 
 if __name__ == '__main__':

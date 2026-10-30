@@ -9,6 +9,26 @@ namespace kirino::mmt {
 class Catalog;
 class Parser;
 
+class PackageRoster {
+  friend class Parser;
+  std::shared_ptr<const Reservation> reservation_;
+
+public:
+  struct Location {
+    catalog::MMTServiceKey service;
+    uint8_t type = 0;
+    std::vector<uint8_t> bytes;
+    std::optional<uint16_t> packet_id;
+  };
+
+  KirinoObservationID observation{};
+  uint32_t context_id = 0;
+  uint16_t source_packet_id = 0;
+  uint8_t version = 0;
+  uint64_t observed_offset = 0;
+  std::vector<Location> packages;
+};
+
 class Inventory {
   friend class Parser;
   std::shared_ptr<const Reservation> reservation_;
@@ -17,6 +37,9 @@ public:
   struct Service {
     catalog::MMTServiceKey transport;
     KirinoServiceID id{};
+    bool mpt_acquired = false;
+    std::optional<uint16_t> mpt_source_packet;
+    size_t unsupported_assets = 0;
   };
 
   uint64_t revision = 0;
@@ -125,6 +148,7 @@ public:
   KirinoObservationID observation{};
   uint64_t revision = 0, typed_revision = 0, clock_revision = 0;
   std::shared_ptr<const Inventory> inventory;
+  std::vector<std::shared_ptr<const PackageRoster>> rosters;
   std::vector<std::shared_ptr<const ServiceTable>> descriptions;
   std::vector<std::shared_ptr<const PresentFollowing>> programs;
   std::vector<std::shared_ptr<const TimeTable>> time_tables;

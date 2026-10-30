@@ -87,30 +87,7 @@ void malformed_later_event_cannot_publish_an_earlier_event() {
   CHECK_EQ(delivered(message), 0u);
 }
 
-class RequestedBytes final : public std::pmr::memory_resource {
-  size_t bytes_ = 0;
-  static constexpr size_t limit = 256 * 1024;
-
-  void *do_allocate(size_t bytes, size_t alignment) override {
-    if (bytes > limit - bytes_)
-      throw std::bad_alloc{};
-    auto *result = std::pmr::new_delete_resource()->allocate(bytes, alignment);
-    bytes_ += bytes;
-    return result;
-  }
-
-  void do_deallocate(void *pointer, size_t bytes, size_t alignment) override {
-    bytes_ -= bytes;
-    std::pmr::new_delete_resource()->deallocate(pointer, bytes, alignment);
-  }
-
-  bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override {
-    return this == &other;
-  }
-
-public:
-  size_t bytes() const { return bytes_; }
-};
+using mmt_information_fixture::RequestedBytes;
 
 void repeated_information_reaches_consumers(unsigned table) {
   for (const auto policy : {aribtlv::CollectionPolicy::Information,

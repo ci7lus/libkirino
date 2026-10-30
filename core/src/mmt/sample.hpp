@@ -32,6 +32,8 @@ struct Limits {
   size_t max_metadata_bytes = 1024 * 1024;
   size_t max_channel_positions = 32;
   size_t max_parser_allocations = 4096;
+  size_t max_information_subjects = 64, max_information_sections = 256,
+         max_information_events = 256;
 };
 enum class StorageKind { parser, catalog, sample, index, caption, count };
 

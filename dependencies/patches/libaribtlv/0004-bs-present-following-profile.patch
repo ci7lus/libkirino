@@ -1,0 +1,11 @@
+diff --git a/src/mmtp_signalling_tables.cpp b/src/mmtp_signalling_tables.cpp
+--- a/src/mmtp_signalling_tables.cpp
++++ b/src/mmtp_signalling_tables.cpp
+@@ -71,6 +71,7 @@
+                     if (section_size < 8 || (section[1] & 0xf0U) != 0xf0U ||
+                         (section[5] & 0xc0U) != 0xc0U || section[6] > section[7]) return false;
+                     if (!(section[5] & 1U)) continue;
++                    if (table_id == 0x8b && section[6] > 1) continue;
+                 }
+             }
+             if (table_id >= 0x8b && table_id <= 0x9b &&

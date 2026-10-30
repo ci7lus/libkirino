@@ -22,7 +22,9 @@ Limits normalize(Limits value) {
   for (auto member :
        {&Limits::max_identity_bytes, &Limits::max_configuration_bytes, &Limits::max_payload_bytes,
         &Limits::max_resource_bytes, &Limits::max_subtitle_resources, &Limits::max_metadata_bytes,
-        &Limits::max_channel_positions, &Limits::max_parser_allocations})
+        &Limits::max_channel_positions, &Limits::max_parser_allocations,
+        &Limits::max_information_subjects, &Limits::max_information_sections,
+        &Limits::max_information_events})
     if (!(value.*member))
       value.*member = defaults.*member;
   return value;

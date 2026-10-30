@@ -68,6 +68,12 @@ class InformationContracts(unittest.TestCase):
     def test_repeated_time_tables_reach_information_consumer(self):
         self.contract('repeat-tot')
 
+    def test_later_pf_sections_do_not_retain_product_state(self):
+        self.contract('pf-later')
+
+    def test_product_information_has_one_retention_owner(self):
+        self.contract('single-owner')
+
 
 if __name__ == '__main__':
     unittest.main()

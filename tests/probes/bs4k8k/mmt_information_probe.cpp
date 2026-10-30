@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "../../support/check.hpp"
-#include "../../support/mmt_fixture.hpp"
+#include "../../support/mmt_information_fixture.hpp"
 #include <aribtlv/demuxer.hpp>
 #include <memory_resource>
 #include <span>
@@ -16,31 +16,12 @@ aribtlv::Limits information_limits() {
   return limits;
 }
 
-uint32_t crc(std::span<const uint8_t> bytes) {
-  uint32_t value = 0xffffffff;
-  for (const auto byte : bytes) {
-    value ^= uint32_t(byte) << 24;
-    for (unsigned bit = 0; bit < 8; ++bit)
-      value = (value << 1) ^ (value & 0x80000000 ? 0x04c11db7 : 0);
-  }
-  return value;
-}
-
-void seal(std::vector<uint8_t> &message) {
-  CHECK(message.size() >= message_header + section_header + 4);
-  const auto size = message.size() - message_header;
-  message[3] = uint8_t(size >> 8);
-  message[4] = uint8_t(size);
-  message[message_header + 1] = uint8_t((message[message_header + 1] & 0xf0) | ((size - 3) >> 8));
-  message[message_header + 2] = uint8_t(size - 3);
-  const auto checksum = crc(std::span(message).subspan(message_header, size - 4));
-  for (size_t i = 0; i < 4; ++i)
-    message[message.size() - 4 + i] = uint8_t(checksum >> (24 - 8 * i));
-  CHECK_EQ(crc(std::span(message).subspan(message_header)), 0u);
-}
+using mmt_information_fixture::crc;
+using mmt_information_fixture::seal;
 
 struct Sink final : aribtlv::Sink {
   size_t events = 0;
+  size_t authoritative_events = 0;
   size_t sections = 0, section_events = 0, service_tables = 0, time_tables = 0;
   size_t units = 0;
   size_t resource_errors = 0;
@@ -65,6 +46,9 @@ struct Sink final : aribtlv::Sink {
   void onMhEitSection(const aribtlv::MhEitSection &section) override {
     ++sections;
     section_events = section.events.size();
+    authoritative_events += section.events.size();
+    if (!section.events.empty())
+      last_event = section.events.back().event_id;
   }
 
   void onMhSdtSnapshot(const aribtlv::MhSdtSnapshot &) override { ++service_tables; }
@@ -85,7 +69,7 @@ size_t delivered(const std::vector<uint8_t> &message) {
   const auto bytes = wire(1, message);
   parser.push(bytes.data(), bytes.size());
   parser.flush();
-  return sink.events;
+  return sink.authoritative_events;
 }
 
 void checksum_only_corruption_is_rejected() {
@@ -160,7 +144,97 @@ void repeated_information_reaches_consumers(unsigned table) {
                                       : sink.time_tables;
       CHECK_EQ(count, policy == aribtlv::CollectionPolicy::Full ? 1u : 1000u);
       if (table == 0)
-        CHECK_EQ(sink.events, 1u);
+        CHECK_EQ(sink.events, policy == aribtlv::CollectionPolicy::Full ? 1u : 0u);
+      CHECK_EQ(sink.resource_errors, 0u);
+    }
+    CHECK_EQ(resource->bytes(), 0u);
+  }
+}
+
+void later_pf_sections_do_not_retain_product_state() {
+  for (const auto policy :
+       {aribtlv::CollectionPolicy::Information, aribtlv::CollectionPolicy::Playback}) {
+    auto resource = std::make_shared<RequestedBytes>();
+    Sink sink;
+    {
+      auto limits = information_limits();
+      limits.collection_policy = policy;
+      aribtlv::Demuxer parser(sink, limits, resource);
+      auto message = mmt_fixture::mh_eit_message();
+      message[message_header + 6] = 2;
+      message[message_header + 7] = message[message_header + 12] = 255;
+      size_t baseline = 0;
+      for (uint16_t i = 0; i < 1000; ++i) {
+        message[message_header + 3] = uint8_t(i >> 8);
+        message[message_header + 4] = uint8_t(i);
+        seal(message);
+        const auto bytes = wire(i + 1, message);
+        parser.push(bytes.data(), bytes.size());
+        if (!i)
+          baseline = resource->bytes();
+        CHECK_LE(resource->bytes(), baseline + 16 * 1024);
+      }
+      CHECK_EQ(sink.sections, 0u);
+      CHECK_EQ(sink.events, 0u);
+      message = mmt_fixture::mh_eit_message();
+      seal(message);
+      const auto wanted = wire(1001, message);
+      parser.push(wanted.data(), wanted.size());
+      parser.flush();
+      CHECK_EQ(sink.sections, 1u);
+      CHECK_EQ(sink.authoritative_events, 1u);
+      CHECK_EQ(sink.events, 0u);
+      CHECK_EQ(sink.resource_errors, 0u);
+    }
+    CHECK_EQ(resource->bytes(), 0u);
+  }
+  Sink generic;
+  auto limits = information_limits();
+  limits.collection_policy = aribtlv::CollectionPolicy::Full;
+  aribtlv::Demuxer parser(generic, limits);
+  auto message = mmt_fixture::mh_eit_message();
+  message[message_header + 6] = 2;
+  message[message_header + 7] = message[message_header + 12] = 255;
+  seal(message);
+  const auto bytes = wire(1, message);
+  parser.push(bytes.data(), bytes.size());
+  parser.flush();
+  CHECK_EQ(generic.sections, 1u);
+  CHECK_EQ(generic.events, 1u);
+}
+
+void product_information_does_not_keep_a_second_catalog() {
+  for (const auto policy :
+       {aribtlv::CollectionPolicy::Information, aribtlv::CollectionPolicy::Playback}) {
+    auto resource = std::make_shared<RequestedBytes>();
+    Sink sink;
+    {
+      auto limits = information_limits();
+      limits.collection_policy = policy;
+      aribtlv::Demuxer parser(sink, limits, resource);
+      size_t baseline = 0;
+      for (uint16_t i = 0; i < 1000; ++i) {
+        auto eit = mmt_fixture::mh_eit_message();
+        eit[8] = uint8_t(i >> 8);
+        eit[9] = uint8_t(i);
+        auto sdt = mmt_fixture::mh_sdt_message();
+        sdt[8] = uint8_t(i >> 8);
+        sdt[9] = uint8_t(i);
+        for (auto message : {eit, sdt, mmt_fixture::mh_tot_message()}) {
+          seal(message);
+          auto bytes = mmt_fixture::signalling_tlv(i + 1, 0, message, uint16_t(i + 1));
+          const auto end = mmt_fixture::tlv(0xff, {0xff, 0xff});
+          bytes.insert(bytes.end(), end.begin(), end.end());
+          parser.push(bytes.data(), bytes.size());
+        }
+        if (!i)
+          baseline = resource->bytes();
+        CHECK_LE(resource->bytes(), baseline + 16 * 1024);
+      }
+      parser.flush();
+      CHECK_EQ(sink.sections, 1000u);
+      CHECK_EQ(sink.service_tables, 1000u);
+      CHECK_EQ(sink.time_tables, 1000u);
       CHECK_EQ(sink.resource_errors, 0u);
     }
     CHECK_EQ(resource->bytes(), 0u);
@@ -186,7 +260,8 @@ void healthy_event_replacement_reclaims_old_event_ids() {
       CHECK_LE(resource->bytes(), baseline + 16 * 1024);
     }
     parser.flush();
-    CHECK_EQ(sink.events, 1000u);
+    CHECK_EQ(sink.authoritative_events, 1000u);
+    CHECK_EQ(sink.events, 0u);
     CHECK_EQ(sink.last_event, 999u);
   }
   CHECK_EQ(resource->bytes(), 0u);
@@ -351,6 +426,10 @@ int main(int argc, char **argv) {
       repeated_information_reaches_consumers(1);
     else if (mode == "repeat-tot")
       repeated_information_reaches_consumers(2);
+    else if (mode == "pf-later")
+      later_pf_sections_do_not_retain_product_state();
+    else if (mode == "single-owner")
+      product_information_does_not_keep_a_second_catalog();
     else
       return 2;
   } catch (const std::exception &error) {

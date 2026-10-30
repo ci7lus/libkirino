@@ -45,8 +45,8 @@ static auto collect(bool split) {
   CHECK_EQ(samples.size(), 4u);
   auto information = parser.information();
   CHECK(information);
-  CHECK_EQ(information->services.size(), 1u);
-  CHECK_EQ(information->tracks.size(), 3u);
+  CHECK_EQ(information->inventory->services.size(), 1u);
+  CHECK_EQ(information->inventory->tracks.size(), 3u);
   return samples;
 }
 
@@ -113,7 +113,7 @@ static void cancel_reset_and_retained_owners_are_independent() {
     CHECK_EQ(retained->header.observation.acquisition_epoch, 1u);
   }
   CHECK(!retained->payload.empty());
-  CHECK_EQ(information->tracks.size(), 3u);
+  CHECK_EQ(information->inventory->tracks.size(), 3u);
   CHECK_GT(budget.usage().bytes, 0u);
   retained.reset();
   information.reset();
@@ -196,16 +196,18 @@ static void mpt_replacement_removes_and_rebinds_without_mutating_old_roots() {
   const auto initial = mmt_fixture::discovery_stream();
   CHECK_EQ(parser.feed(initial, 0), KIRINO_OK);
   auto original = parser.information();
-  const auto audio = original->tracks[1];
-  const auto video = original->tracks[0];
+  const auto audio = original->inventory->tracks[1];
+  const auto video = original->inventory->tracks[0];
   auto changed_message = mmt_fixture::video_discovery_message(1);
   auto replacement = mmt_fixture::signalling_tlv(3, 0, changed_message);
   CHECK_EQ(parser.feed(replacement, initial.size()), KIRINO_OK);
   auto replaced = parser.information();
-  CHECK_EQ(replaced->tracks.size(), 1u);
-  CHECK_EQ(original->tracks.size(), 3u);
-  CHECK_EQ(replaced->tracks[0]->data.description.track.value, video->data.description.track.value);
-  CHECK(replaced->tracks[0]->data.description.revision != video->data.description.revision);
+  CHECK_EQ(replaced->inventory->tracks.size(), 1u);
+  CHECK_EQ(original->inventory->tracks.size(), 3u);
+  CHECK_EQ(replaced->inventory->tracks[0]->data.description.track.value,
+           video->data.description.track.value);
+  CHECK(replaced->inventory->tracks[0]->data.description.revision !=
+        video->data.description.revision);
   CHECK_EQ(ids->mmt_track(1, audio->data.transport).id.value, 0u);
   const std::array<uint8_t, 4> package_pattern{0xfc, 2, 0, 0x65};
   auto package = std::search(changed_message.begin(), changed_message.end(),
@@ -215,16 +217,17 @@ static void mpt_replacement_removes_and_rebinds_without_mutating_old_roots() {
   auto rebound = mmt_fixture::signalling_tlv(4, 0, changed_message);
   CHECK_EQ(parser.feed(rebound, initial.size() + replacement.size()), KIRINO_OK);
   auto current = parser.information();
-  CHECK_EQ(current->services.size(), 1u);
-  CHECK_EQ(current->services[0].transport.package.back(), 0x66u);
-  CHECK(current->tracks[0]->data.description.track.value != video->data.description.track.value);
+  CHECK_EQ(current->inventory->services.size(), 1u);
+  CHECK_EQ(current->inventory->services[0].transport.package.back(), 0x66u);
+  CHECK(current->inventory->tracks[0]->data.description.track.value !=
+        video->data.description.track.value);
   CHECK_EQ(ids->mmt_track(1, video->data.transport).id.value, 0u);
   CHECK_EQ(video->data.transport.service.package.back(), 0x65u);
 }
 
 static void failed_replacement_publishes_no_partial_information() {
   Limits limits;
-  limits.catalog.objects = 6;
+  limits.catalog.objects = 8;
   Budget budget(limits);
   auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{107});
   {
@@ -235,9 +238,9 @@ static void failed_replacement_publishes_no_partial_information() {
     auto replacement = mmt_fixture::signalling_tlv(3, 0, mmt_fixture::video_discovery_message(1));
     CHECK_EQ(parser.feed(replacement, initial.size()), KIRINO_LIMIT);
     CHECK(!parser.information());
-    CHECK_EQ(original->tracks.size(), 3u);
-    CHECK_EQ(original->tracks[0]->data.transport.service.package.back(), 0x65u);
-    CHECK_EQ(ids->mmt_track(1, original->tracks[0]->data.transport).id.value, 0u);
+    CHECK_EQ(original->inventory->tracks.size(), 3u);
+    CHECK_EQ(original->inventory->tracks[0]->data.transport.service.package.back(), 0x65u);
+    CHECK_EQ(ids->mmt_track(1, original->inventory->tracks[0]->data.transport).id.value, 0u);
     CHECK_LE(budget.usage(StorageKind::catalog).objects, limits.catalog.objects);
   }
   CHECK_EQ(budget.usage().bytes, 0u);
@@ -303,7 +306,7 @@ static void information_collection_preserves_budget_for_metadata() {
     CHECK_EQ(parser.finish(), KIRINO_OK);
     auto information = parser.information();
     CHECK(information);
-    CHECK_EQ(information->tracks.size(), 3u);
+    CHECK_EQ(information->inventory->tracks.size(), 3u);
     std::shared_ptr<const Sample> sample;
     CHECK_EQ(parser.next(sample), KIRINO_END);
     CHECK_EQ(parser.diagnostics().resource_limits, 0u);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
-#include "mmt/sample.hpp"
+#include "mmt/information.hpp"
 
 namespace kirino::catalog {
 class Identities;
@@ -11,22 +11,6 @@ enum class Collection { playback, information };
 
 struct Diagnostics {
   uint64_t malformed = 0, unsupported = 0, discontinuities = 0, resource_limits = 0;
-};
-
-class Information {
-  friend class Parser;
-  std::shared_ptr<const Reservation> reservation_;
-
-public:
-  struct Service {
-    catalog::MMTServiceKey transport;
-    KirinoServiceID id{};
-  };
-
-  KirinoObservationID observation{};
-  uint64_t revision = 0;
-  std::vector<Service> services;
-  std::vector<std::shared_ptr<const TrackConfiguration>> tracks;
 };
 
 class Parser final {
@@ -45,6 +29,7 @@ public:
   KirinoStatus reset(KirinoObservationID);
   void cancel() noexcept;
   std::shared_ptr<const Information> information() const;
+  InformationState information_state() const;
   Diagnostics diagnostics() const;
 };
 } // namespace kirino::mmt

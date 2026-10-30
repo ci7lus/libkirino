@@ -87,7 +87,7 @@ KirinoStatus MMTDemux::initialize() {
                                                   observation.acquisition_epoch, impl_->budget);
     for (;;) {
       const auto information = impl_->parser->information();
-      if (information && !information->tracks.empty())
+      if (information && information->inventory && !information->inventory->tracks.empty())
         return KIRINO_OK;
       const auto status = impl_->read();
       if (status != KIRINO_OK)
@@ -152,20 +152,22 @@ void MMTDemux::suspend_deadline(bool suspended) { impl_->reader.suspend_deadline
 
 std::unique_ptr<KirinoCatalog> MMTDemux::catalog() const {
   auto information = impl_->parser ? impl_->parser->information() : nullptr;
-  if (!information)
+  if (!information || !information->inventory)
     throw api::Error{KIRINO_AGAIN};
   auto reservation = impl_->budget.reserve(
-      mmt::StorageKind::catalog, sizeof(KirinoCatalog) + 256 +
-                                     information->services.size() * sizeof(KirinoServiceView) +
-                                     information->tracks.size() * sizeof(KirinoTrackView));
+      mmt::StorageKind::catalog,
+      sizeof(KirinoCatalog) + 256 +
+          information->inventory->services.size() * sizeof(KirinoServiceView) +
+          information->inventory->tracks.size() * sizeof(KirinoTrackView));
   auto result = std::make_unique<KirinoCatalog>();
   result->mmt_reservation = std::move(reservation);
   result->mmt_information = information;
-  result->services.reserve(information->services.size());
-  result->tracks.reserve(information->tracks.size());
-  const auto selected =
-      information->services.empty() ? KirinoServiceID{} : information->services.front().id;
-  for (const auto &service : information->services) {
+  result->services.reserve(information->inventory->services.size());
+  result->tracks.reserve(information->inventory->tracks.size());
+  const auto selected = information->inventory->services.empty()
+                            ? KirinoServiceID{}
+                            : information->inventory->services.front().id;
+  for (const auto &service : information->inventory->services) {
     KirinoServiceView view{};
     view.id = service.id;
     view.selected = service.id.value == selected.value;
@@ -175,7 +177,7 @@ std::unique_ptr<KirinoCatalog> MMTDemux::catalog() const {
         {service.transport.package.data(), service.transport.package.size()}};
     result->services.push_back(view);
   }
-  for (const auto &track : information->tracks)
+  for (const auto &track : information->inventory->tracks)
     result->tracks.push_back(track->track_view());
   result->view = {result->services.data(),
                   result->services.size(),
@@ -189,6 +191,7 @@ std::unique_ptr<KirinoCatalog> MMTDemux::catalog() const {
 
 bool MMTDemux::catalog_changed(const KirinoCatalog &snapshot) const noexcept {
   auto information = impl_->parser ? impl_->parser->information() : nullptr;
-  return !information || snapshot.mmt_information != information;
+  return !information || !information->inventory || !snapshot.mmt_information ||
+         snapshot.mmt_information->inventory != information->inventory;
 }
 } // namespace kirino::demux

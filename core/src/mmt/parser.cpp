@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "parser.hpp"
 #include "api/status_boundary.hpp"
+#include "catalog.hpp"
 #include "catalog/catalog_internal.hpp"
 #include "storage.hpp"
 #include <algorithm>
@@ -65,6 +66,7 @@ struct Parser::Impl final : aribtlv::Sink {
   Budget budget;
   std::shared_ptr<const Reservation> owner;
   std::shared_ptr<ParserStorage> storage;
+  Catalog metadata;
   std::shared_ptr<catalog::Identities> identities;
   uint64_t observer;
   KirinoObservationID observation;
@@ -76,7 +78,6 @@ struct Parser::Impl final : aribtlv::Sink {
   uint64_t decode_order = 0, next_configuration = 1, next_information = 1;
   std::pmr::vector<Row> rows;
   std::pmr::vector<std::shared_ptr<const Sample>> pending;
-  std::shared_ptr<const Information> current;
   Diagnostics diagnostics;
   std::unique_ptr<aribtlv::Demuxer> provider;
 
@@ -93,8 +94,8 @@ struct Parser::Impl final : aribtlv::Sink {
   Impl(KirinoObservationID acquisition, std::shared_ptr<catalog::Identities> ids, uint64_t id,
        Budget shared, Collection mode, std::shared_ptr<const Reservation> lease)
       : budget(std::move(shared)), owner(std::move(lease)), storage(make_storage(budget)),
-        identities(std::move(ids)), observer(id), observation(acquisition), collection(mode),
-        rows(storage.get()), pending(storage.get()) {
+        metadata(acquisition, budget), identities(std::move(ids)), observer(id),
+        observation(acquisition), collection(mode), rows(storage.get()), pending(storage.get()) {
     if (!identities || !observer || !observation.source.value || !observation.acquisition_epoch)
       throw api::Error{KIRINO_INVALID_DATA};
     identities->attach(observer);
@@ -135,7 +136,7 @@ struct Parser::Impl final : aribtlv::Sink {
     provider.reset();
     pending.clear();
     rows.clear();
-    current.reset();
+    metadata.reset(observation);
     if (attached) {
       identities->detach(observer);
       attached = false;
@@ -235,15 +236,13 @@ struct Parser::Impl final : aribtlv::Sink {
     return result;
   }
 
-  std::shared_ptr<Information> prepare_information(size_t services, size_t tracks,
-                                                   size_t packages) {
-    auto reservation = budget.reserve(
-        StorageKind::catalog, sizeof(Information) + 256 + packages +
-                                  services * sizeof(Information::Service) +
-                                  tracks * sizeof(std::shared_ptr<const TrackConfiguration>));
-    auto result = std::make_shared<Information>();
+  std::shared_ptr<Inventory> prepare_inventory(size_t services, size_t tracks, size_t packages) {
+    auto reservation =
+        budget.reserve(StorageKind::catalog,
+                       sizeof(Inventory) + 256 + packages + services * sizeof(Inventory::Service) +
+                           tracks * sizeof(std::shared_ptr<const TrackConfiguration>));
+    auto result = std::make_shared<Inventory>();
     result->reservation_ = std::move(reservation);
-    result->observation = observation;
     if (next_information == UINT64_MAX)
       throw api::Error{KIRINO_LIMIT};
     result->revision = next_information++;
@@ -254,6 +253,8 @@ struct Parser::Impl final : aribtlv::Sink {
 
   void onMptSnapshot(const aribtlv::MptSnapshot &snapshot) override {
     check_cancelled();
+    const auto published = metadata.snapshot();
+    const auto current = published ? published->inventory : nullptr;
     const auto &limits = budget.limits();
     if (snapshot.package_id.empty() || snapshot.package_id.size() > limits.max_identity_bytes ||
         snapshot.tracks.size() > 256)
@@ -296,7 +297,7 @@ struct Parser::Impl final : aribtlv::Sink {
       }
     if (services > 64 || updated.size() > 256)
       throw api::Error{KIRINO_LIMIT};
-    auto information = prepare_information(services, updated.size(), packages);
+    auto information = prepare_inventory(services, updated.size(), packages);
     if (current &&
         std::any_of(current->services.begin(), current->services.end(), [&](const auto &old) {
           return old.transport.context == snapshot.context_id && old.transport != service;
@@ -314,8 +315,29 @@ struct Parser::Impl final : aribtlv::Sink {
     information->services.push_back({std::move(service), service_id});
     for (const auto &row : updated)
       information->tracks.push_back(row.configuration);
+    metadata.publish_inventory(std::move(information));
     rows.swap(updated);
-    current = std::move(information);
+  }
+
+  void onMhEitSection(const aribtlv::MhEitSection &section) override {
+    check_cancelled();
+    const auto status = metadata.accept(section);
+    if (status != KIRINO_LIMIT)
+      require(status);
+  }
+
+  void onMhSdtSnapshot(const aribtlv::MhSdtSnapshot &table) override {
+    check_cancelled();
+    const auto status = metadata.accept(table);
+    if (status != KIRINO_LIMIT)
+      require(status);
+  }
+
+  void onMhTot(const aribtlv::MhTotInfo &table) override {
+    check_cancelled();
+    const auto status = metadata.accept(table);
+    if (status != KIRINO_LIMIT)
+      require(status);
   }
 
   void onService(const aribtlv::ServiceInfo &) override { check_cancelled(); }
@@ -440,7 +462,7 @@ KirinoStatus Parser::reset(KirinoObservationID observation) {
   impl_->provider.reset();
   impl_->pending.clear();
   impl_->rows.clear();
-  impl_->current.reset();
+  impl_->metadata.reset(observation);
   impl_->cancelled.store(false, std::memory_order_relaxed);
   impl_->terminal = KIRINO_OK;
   impl_->finished = false;
@@ -464,9 +486,11 @@ void Parser::cancel() noexcept { impl_->cancelled.store(true, std::memory_order_
 
 std::shared_ptr<const Information> Parser::information() const {
   return impl_->terminal == KIRINO_OK && !impl_->cancelled.load(std::memory_order_relaxed)
-             ? impl_->current
+             ? impl_->metadata.snapshot()
              : nullptr;
 }
+
+InformationState Parser::information_state() const { return impl_->metadata.state(); }
 
 Diagnostics Parser::diagnostics() const { return impl_->diagnostics; }
 } // namespace kirino::mmt

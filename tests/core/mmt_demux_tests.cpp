@@ -3,6 +3,7 @@
 #include "demux/mmt_demux.hpp"
 #include "input_probe_fixture.hpp"
 #include "mmt_fixture.hpp"
+#include "mmt_information_fixture.hpp"
 #include "ts_fixture.hpp"
 #include <future>
 #include <iostream>
@@ -101,6 +102,32 @@ static void public_dispatch_extracts_without_entering_ts_only_operations() {
   CHECK_EQ(memory.references.load(), 1);
 }
 
+static void information_updates_do_not_change_the_media_catalog() {
+  auto wire = classified_wire(false);
+  for (size_t i = 0; i < 512; ++i)
+    input_test::pad_tlv(wire);
+  auto table = mmt_fixture::mh_tot_message();
+  mmt_information_fixture::seal(table);
+  input_test::append(wire, mmt_fixture::signalling_tlv(3, 0, table, 0x8005));
+  fixture::MemorySource memory(std::move(wire));
+  auto source = memory.source();
+  KirinoInput *input = nullptr;
+  CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> owner(input, kirino_input_release);
+  CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
+  kirino::demux::MMTDemux backend(*input, {}, kirino::mmt::Budget{});
+  CHECK_EQ(backend.initialize(), KIRINO_OK);
+  auto before = backend.catalog();
+  CHECK(before->mmt_information->time_tables.empty());
+  KirinoPacket *packet = nullptr;
+  CHECK_EQ(backend.next(&packet), KIRINO_END);
+  CHECK(!packet);
+  auto after = backend.catalog();
+  CHECK_EQ(after->mmt_information->time_tables.size(), 1u);
+  CHECK(after->mmt_information != before->mmt_information);
+  CHECK(!backend.catalog_changed(*before));
+}
+
 static void cancellation_unblocks_the_owned_source_reader() {
   auto wire = classified_wire(false);
   for (size_t i = 0; i < 4096; ++i)
@@ -184,6 +211,7 @@ int main(int argc, char **argv) {
     }
     classified_prefix_is_replayed_and_packets_survive_backend();
     public_dispatch_extracts_without_entering_ts_only_operations();
+    information_updates_do_not_change_the_media_catalog();
     cancellation_unblocks_the_owned_source_reader();
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

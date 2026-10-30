@@ -7,3 +7,5 @@
 | [0001-bounded-allocation-domain](0001-bounded-allocation-domain.patch) | デマルチプレクサーとそのコンテナーが、呼び出し側の指定したメモリーリソースで確保・解放します。 |
 | [0002-information-profile](0002-information-profile.patch) | PlaybackとInformationで収集する信号を選びます。InformationはMPUメディアを組み立てません。 |
 | [0003-repeat-information-observations](0003-repeat-information-observations.patch) | 有効なMH-EIT、MH-SDT、MH-TOTを受信のたびに通知します。 |
+| [0004-bs-present-following-profile](0004-bs-present-following-profile.patch) | PlaybackとInformationで、MH-EIT p/fのセクション0を現在番組、1を次番組として処理します。 |
+| [0005-stateless-information-receipts](0005-stateless-information-receipts.patch) | 情報取得用の通知では、受信したセクションの所有権と重複判定を呼び出し側で管理できます。 |

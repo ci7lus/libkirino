@@ -433,6 +433,9 @@ public actor PlaybackSession {
     informationChanged()
   }
   public func inputInformation() async -> InputInformationSnapshot { currentInputInformation() }
+  public func transportCapabilities() -> TransportCapabilitySnapshot {
+    informationPublication()?.transportCapabilities ?? .init()
+  }
   private func currentInputInformation() -> InputInformationSnapshot {
     let p = informationPublication()
     return InputInformationSnapshot(

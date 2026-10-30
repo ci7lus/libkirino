@@ -239,6 +239,7 @@ KirinoStatus KirinoInput::probe() {
       return false;
     info.outer = classified.outer;
     info.inner = classified.inner;
+    info.observed_profiles = classified.observed_profiles;
     info.leading_bytes = classified.leading_bytes;
     info.packet_count = classified.packets;
     info.state = KIRINO_INPUT_IDENTIFIED;

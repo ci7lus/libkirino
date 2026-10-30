@@ -315,13 +315,25 @@ static void unsupported_formats_and_masks() {
     auto count = kirino::analysis::work_counts.parse;
     drive(r.get());
     auto q = state(r.get());
-    CHECK_EQ(q.end, mmt ? KIRINO_RUN_EOF : KIRINO_RUN_UNSUPPORTED);
-    CHECK_EQ(q.unsupported & KIRINO_INFO_SERVICES, mmt ? 0u : uint32_t(KIRINO_INFO_SERVICES));
+    CHECK_EQ(q.end, KIRINO_RUN_UNSUPPORTED);
+    CHECK_EQ(q.unsupported & KIRINO_INFO_SERVICES, uint32_t(KIRINO_INFO_SERVICES));
     CHECK_EQ(q.format.outer, KIRINO_OUTER_TLV);
     CHECK_EQ(q.format.inner, mmt ? KIRINO_INNER_MMT : KIRINO_INNER_UNKNOWN);
     CHECK_EQ(kirino::analysis::work_counts.parse, count);
     CHECK_EQ(q.broadcast.raw_sequence, 0);
     CHECK_EQ(q.broadcast.observed_mask, 0);
+    KirinoAnalysisResult *result = nullptr;
+    CHECK_EQ(kirino_analysis_run_result(r.get(), &result), KIRINO_OK);
+    const auto &capabilities = kirino_analysis_result_view(result)->transport_capabilities;
+    CHECK_EQ(capabilities.identify.state, KIRINO_CAPABILITY_AVAILABLE);
+    if (mmt) {
+      CHECK_EQ(capabilities.analyze.state, KIRINO_CAPABILITY_UNSUPPORTED);
+      CHECK(capabilities.analyze.reasons & KIRINO_CAPABILITY_REASON_FORMAT);
+      CHECK_EQ(capabilities.decode.state, KIRINO_CAPABILITY_UNSUPPORTED);
+      CHECK_EQ(capabilities.display.state, KIRINO_CAPABILITY_UNSUPPORTED);
+      CHECK_EQ(capabilities.save.state, KIRINO_CAPABILITY_UNSUPPORTED);
+    }
+    kirino_analysis_result_release(result);
   }
   input_test::Source source;
   auto callbacks = source.callbacks();

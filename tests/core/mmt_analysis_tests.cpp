@@ -273,6 +273,33 @@ void partial_pf_does_not_mix_unknown_and_known_route_receipts() {
            KIRINO_SI_ASSOCIATION_BOUND);
 }
 
+void identified_profile_has_independent_capabilities() {
+  auto analysis = create();
+  feed(analysis.get(), classified_recording());
+  KirinoTransportCapabilities capabilities{};
+  CHECK_EQ(kirino_analysis_transport_capabilities(analysis.get(), &capabilities), KIRINO_OK);
+  CHECK_EQ(capabilities.identify.state, KIRINO_CAPABILITY_AVAILABLE);
+  CHECK_EQ(capabilities.analyze.state, KIRINO_CAPABILITY_AVAILABLE);
+  CHECK_EQ(capabilities.decode.state, KIRINO_CAPABILITY_UNSUPPORTED);
+  CHECK_EQ(capabilities.display.state, KIRINO_CAPABILITY_UNSUPPORTED);
+  CHECK(capabilities.decode.reasons & KIRINO_CAPABILITY_REASON_FORMAT);
+  CHECK(capabilities.display.reasons & KIRINO_CAPABILITY_REASON_FORMAT);
+  CHECK_EQ(capabilities.save.state, KIRINO_CAPABILITY_PENDING);
+  CHECK(capabilities.save.reasons & KIRINO_CAPABILITY_REASON_BOOTSTRAP);
+  CHECK_EQ(kirino_analysis_transport_capabilities(nullptr, &capabilities), KIRINO_INVALID_DATA);
+  CHECK_EQ(kirino_analysis_transport_capabilities(analysis.get(), nullptr), KIRINO_INVALID_DATA);
+  KirinoAnalysis *ts = nullptr;
+  CHECK_EQ(kirino_analysis_create(nullptr, &ts), KIRINO_OK);
+  CHECK_EQ(kirino_analysis_transport_capabilities(ts, &capabilities), KIRINO_OK);
+  CHECK_EQ(capabilities.identify.state, KIRINO_CAPABILITY_AVAILABLE);
+  CHECK_EQ(capabilities.analyze.state, KIRINO_CAPABILITY_AVAILABLE);
+  CHECK_EQ(capabilities.decode.state, KIRINO_CAPABILITY_PENDING);
+  CHECK(capabilities.decode.reasons & KIRINO_CAPABILITY_REASON_HEADER);
+  CHECK_EQ(capabilities.display.state, KIRINO_CAPABILITY_PENDING);
+  CHECK_EQ(capabilities.save.state, KIRINO_CAPABILITY_PENDING);
+  kirino_analysis_destroy(ts);
+}
+
 void typed_publication_survives_input_and_analysis() {
   auto analysis = create();
   auto wire = recording();
@@ -594,6 +621,14 @@ void runner_classifies_mmt_and_replays_prefix_without_extra_physical_reads() {
   const auto &v = *kirino_analysis_result_view(result);
   CHECK(v.si);
   CHECK(!v.media);
+  CHECK_EQ(v.state.format.observed_profiles,
+           uint32_t(KIRINO_IDENTIFY_TLV | KIRINO_IDENTIFY_MMTP_V0_HCFB));
+  CHECK_EQ(v.transport_capabilities.identify.state, KIRINO_CAPABILITY_AVAILABLE);
+  CHECK_EQ(v.transport_capabilities.analyze.state, KIRINO_CAPABILITY_AVAILABLE);
+  CHECK_EQ(v.transport_capabilities.decode.state, KIRINO_CAPABILITY_UNSUPPORTED);
+  CHECK_EQ(v.transport_capabilities.display.state, KIRINO_CAPABILITY_UNSUPPORTED);
+  CHECK_EQ(v.transport_capabilities.save.state, KIRINO_CAPABILITY_PENDING);
+  CHECK(v.transport_capabilities.save.reasons & KIRINO_CAPABILITY_REASON_BOOTSTRAP);
   const auto &si = *kirino_si_snapshot_view(v.si);
   CHECK_EQ(si.event_count, 1u);
   CHECK_EQ(si.service_count, 1u);
@@ -841,6 +876,7 @@ int main(int argc, char **argv) {
   other_tables_and_unrelated_actual_contexts_cannot_prove_a_roster_scope();
   foreign_route_needs_a_binding_and_current_mpt_on_the_advertised_packet();
   partial_pf_does_not_mix_unknown_and_known_route_receipts();
+  identified_profile_has_independent_capabilities();
   public_raw_evidence_is_owned_and_does_not_create_a_media_origin();
   raw_evidence_distinguishes_unobserved_ts_and_stale_publication();
   typed_publication_survives_input_and_analysis();

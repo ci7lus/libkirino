@@ -482,7 +482,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                 var v = KirinoRecordingOriginView()
                 kirino_analysis_query_recording_origin(opened.analysis.handle, &v)
                 return RecordingStartInformation(v)
-              }(), connection: opened.connection))
+              }(), connection: opened.connection,
+              transportCapabilities: inputResult.inner == KIRINO_INNER_TS
+                ? .init(analysis: opened.analysis.handle) : .init()))
           _ = events.send(
             .failed(
               failure(
@@ -560,7 +562,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
               var v = KirinoRecordingOriginView()
               kirino_analysis_query_recording_origin(opened.analysis.handle, &v)
               return RecordingStartInformation(v)
-            }(), connection: opened.connection))
+            }(), connection: opened.connection,
+            transportCapabilities: format.inner == KIRINO_INNER_TS
+              ? .init(analysis: opened.analysis.handle) : .init()))
       }
       var sentSeekStart = false
       publishInformation(force: true)

@@ -90,6 +90,7 @@ typedef struct {
 
 typedef struct {
   KirinoAnalysisRunState state;
+  KirinoTransportCapabilities transport_capabilities;
   /* NULL when no SI view is retained, including before backend creation. */
   const KirinoSISnapshot *si;
   const KirinoClockSnapshot *clock;

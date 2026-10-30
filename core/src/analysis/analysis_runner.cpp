@@ -2,6 +2,7 @@
 #include "analysis_internal.hpp"
 #include "broadcast/resource_access.hpp"
 #include "timing/clock_map.hpp"
+#include "transport_capabilities.hpp"
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -556,6 +557,8 @@ void KirinoAnalysisRun::update() {
     state.unsupported |= state.requested & broadcast_information;
   if (state.format.state == KIRINO_INPUT_IDENTIFIED && state.format.inner == KIRINO_INNER_MMT) {
     state.unsupported |= state.requested & media_information;
+    if (transport_capabilities(state.format).analyze.state == KIRINO_CAPABILITY_UNSUPPORTED)
+      state.unsupported |= state.requested & ~uint32_t(KIRINO_INFO_INPUT);
   } else if (state.format.state == KIRINO_INPUT_IDENTIFIED &&
              state.format.inner != KIRINO_INNER_TS &&
              !(state.format.inner_reason & KIRINO_INNER_REASON_CONTEXT_MISSING))
@@ -785,6 +788,15 @@ KirinoAnalysisResult *KirinoAnalysisRun::result() {
   }
 
   result->view.state = current;
+  result->view.transport_capabilities = transport_capabilities(current.format);
+  if (analysis &&
+      result->view.transport_capabilities.analyze.state == KIRINO_CAPABILITY_AVAILABLE) {
+    KirinoTransportCapabilities backend{};
+    kirino_analysis_transport_capabilities(analysis.get(), &backend);
+    result->view.transport_capabilities.decode = backend.decode;
+    result->view.transport_capabilities.display = backend.display;
+    result->view.transport_capabilities.save = backend.save;
+  }
   cache_observation = state.acquisition.observation;
   cache_content = state.acquisition.content_revision;
   cache_state = state.acquisition.state_revision;

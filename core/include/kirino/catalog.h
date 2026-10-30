@@ -27,13 +27,18 @@ enum {
   KIRINO_CAPABILITY_REASON_BACKEND = 2u,
   KIRINO_CAPABILITY_REASON_HEADER = 4u,
   KIRINO_CAPABILITY_REASON_OUTPUT = 8u,
-  KIRINO_CAPABILITY_REASON_FORMAT = 16u
+  KIRINO_CAPABILITY_REASON_FORMAT = 16u,
+  KIRINO_CAPABILITY_REASON_BOOTSTRAP = 32u
 };
 
 typedef struct {
   KirinoCapabilityState state;
   uint32_t reasons;
 } KirinoCapability;
+
+typedef struct {
+  KirinoCapability identify, analyze, decode, display, save;
+} KirinoTransportCapabilities;
 
 typedef enum {
   KIRINO_AUDIO_LAYOUT_UNKNOWN,

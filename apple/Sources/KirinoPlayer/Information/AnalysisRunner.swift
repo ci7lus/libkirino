@@ -115,7 +115,7 @@ public struct InputFormatInformation: Sendable, Equatable {
   public let state: State
   public let classificationEnd: End
   public let candidateMask: UInt32
-  public let innerReasons, identificationProfiles: UInt32
+  public let innerReasons, identificationProfiles, observedProfiles: UInt32
   public let hintMismatch: Bool
   public let observedBegin, observedEnd, observedBytes: UInt64
   init(_ v: KirinoInputInfo) {
@@ -127,6 +127,7 @@ public struct InputFormatInformation: Sendable, Equatable {
     candidateMask = v.candidate_mask
     innerReasons = v.inner_reason
     identificationProfiles = v.identification_profiles
+    observedProfiles = v.observed_profiles
     hintMismatch = v.hint_mismatch
     observedBegin = v.observed_begin
     observedEnd = v.observed_end
@@ -138,6 +139,7 @@ public final class AnalysisResult: @unchecked Sendable {
   public let termination: AnalysisTermination
   public let requested, available, unsupported, omitted: AnalysisInformation
   public let format: InputFormatInformation
+  public let transportCapabilities: TransportCapabilitySnapshot
   public let observation: AcquisitionIdentity?
   public let recordingTime: RecordingTimeInformation?
   public let inputBytes, readCount: UInt64
@@ -158,6 +160,7 @@ public final class AnalysisResult: @unchecked Sendable {
     unsupported = AnalysisInformation(rawValue: state.unsupported)
     omitted = AnalysisInformation(rawValue: view?.omitted ?? 0)
     format = InputFormatInformation(state.format)
+    transportCapabilities = TransportCapabilitySnapshot(view?.transport_capabilities ?? .init())
     observation =
       state.acquisition.observation.acquisition_epoch == 0
       ? nil : AcquisitionIdentity(state.acquisition.observation)
@@ -187,7 +190,7 @@ public final class AnalysisResult: @unchecked Sendable {
     let publication = NativeInformationPublication(
       generation: 0, summary: summary,
       format: format, time: RecordingTimeInformation(view?.state.recording_time ?? .init()),
-      si: native, clock: nil)
+      si: native, clock: nil, transportCapabilities: transportCapabilities)
     return await informationExecutor.mmtEvidence(publication)
   }
   public func clockInformation() async -> ClockInformationSnapshot {
@@ -213,7 +216,8 @@ public final class AnalysisResult: @unchecked Sendable {
     let state = kirino_analysis_result_view(handle!)!.pointee.state
     let publication = NativeInformationPublication(
       generation: 0, summary: state.acquisition, format: format,
-      time: RecordingTimeInformation(state.recording_time), si: native, clock: nil)
+      time: RecordingTimeInformation(state.recording_time), si: native, clock: nil,
+      transportCapabilities: transportCapabilities)
     return await informationExecutor.services(publication)
   }
   private let broadcastExecutor = BroadcastExecutor()

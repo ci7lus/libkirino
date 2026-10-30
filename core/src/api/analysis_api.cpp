@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "analysis/transport_capabilities.hpp"
 #include "si/si_internal.hpp"
 extern "C" {
 KirinoStatus kirino_analysis_create(const KirinoAnalysisConfig *config, KirinoAnalysis **out) {
@@ -47,6 +48,15 @@ KirinoStatus kirino_analysis_progress(const KirinoAnalysis *a, KirinoAnalysisPro
           usage.handles,
           state.discarded_input_bytes,
           state.evicted_sections};
+  return KIRINO_OK;
+}
+
+KirinoStatus kirino_analysis_transport_capabilities(const KirinoAnalysis *a,
+                                                    KirinoTransportCapabilities *out) {
+  if (!a || !out)
+    return KIRINO_INVALID_DATA;
+  *out = kirino::analysis::transport_capabilities(a->mmt() ? KIRINO_TRANSPORT_MMT
+                                                           : KIRINO_TRANSPORT_TS);
   return KIRINO_OK;
 }
 

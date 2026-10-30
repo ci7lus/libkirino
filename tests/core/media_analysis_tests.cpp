@@ -151,12 +151,17 @@ static void bounded_duration_does_not_seek_or_guess() {
   CHECK_EQ(s.seek_calls, 0u);
 }
 
-static void unsupported_media_preserves_mmt_service_acquisition() {
-  for (bool mmt : {false, true}) {
+static void unimplemented_profiles_keep_identification_without_starting_media() {
+  for (unsigned profile : {0, 1, 2}) {
     input_test::Bytes b;
-    if (mmt) {
-      for (auto seq : {1u, 2u})
-        input_test::append(b, input_test::tlv(1, input_test::ipv4(input_test::signalling(seq))));
+    if (profile) {
+      for (auto seq : {1u, 2u}) {
+        const auto packet = input_test::signalling(seq);
+        input_test::append(
+            b, profile == 1
+                   ? input_test::tlv(1, input_test::ipv4(packet))
+                   : input_test::tlv(3, input_test::compressed(1, seq == 1 ? 0x60 : 0x61, packet)));
+      }
     } else
       b = input_test::tlv(0xfe, {1, 2, 3});
     input_test::pad_tlv(b);
@@ -166,11 +171,14 @@ static void unsupported_media_preserves_mmt_service_acquisition() {
     r.information = KIRINO_INFO_TRACKS | KIRINO_INFO_SERVICES;
     KirinoAnalysisRunState q{};
     auto result = run(s.callbacks(), r, q);
-    CHECK_EQ(q.end, mmt ? KIRINO_RUN_EOF : KIRINO_RUN_UNSUPPORTED);
-    CHECK_EQ(q.unsupported & KIRINO_INFO_SERVICES, mmt ? 0u : uint32_t(KIRINO_INFO_SERVICES));
+    CHECK_EQ(q.end, profile == 2 ? KIRINO_RUN_EOF : KIRINO_RUN_UNSUPPORTED);
+    CHECK_EQ(q.unsupported & KIRINO_INFO_SERVICES,
+             profile == 2 ? 0u : uint32_t(KIRINO_INFO_SERVICES));
     CHECK(q.unsupported & KIRINO_INFO_TRACKS);
     CHECK(!q.media_backend_started);
     CHECK(!kirino_analysis_result_view(result.get())->media);
+    CHECK_EQ(kirino_analysis_result_view(result.get())->transport_capabilities.identify.state,
+             KIRINO_CAPABILITY_AVAILABLE);
   }
 }
 
@@ -194,7 +202,7 @@ int main() {
     duration_request_preserves_dual_mono_headers();
     sequential_duration_requires_packet_eof();
     bounded_duration_does_not_seek_or_guess();
-    unsupported_media_preserves_mmt_service_acquisition();
+    unimplemented_profiles_keep_identification_without_starting_media();
     missing_media_timestamps_stay_unknown_at_eof();
     std::cout << "media_analysis: 7/7 passed\n";
   } catch (const std::exception &e) {

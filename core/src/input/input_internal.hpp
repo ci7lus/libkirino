@@ -84,6 +84,7 @@ struct InputClassification {
   KirinoInputOuter outer = KIRINO_OUTER_UNKNOWN;
   KirinoInputInner inner = KIRINO_INNER_UNKNOWN;
   uint32_t candidates = 0, inner_reason = 0;
+  uint32_t observed_profiles = 0;
   size_t leading_bytes = 0, packets = 0;
 };
 enum class ProbeBoundary { more, finite_end };

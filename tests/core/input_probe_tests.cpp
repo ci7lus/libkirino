@@ -20,6 +20,7 @@ void ts_fragmentation() {
     CHECK_EQ(info.outer, outer);
     CHECK_EQ(info.inner, KIRINO_INNER_TS);
     CHECK_EQ(info.state, KIRINO_INPUT_IDENTIFIED);
+    CHECK_EQ(info.observed_profiles, uint32_t(KIRINO_IDENTIFY_TS_WRAPPERS));
     CHECK_EQ(info.end_reason, KIRINO_INPUT_END_NONE);
     CHECK_LE(info.retained_bytes, 256 * 1024);
   }
@@ -119,6 +120,7 @@ void tlv_only() {
   CHECK_EQ(kirino_input_probe(input.handle), KIRINO_OK);
   CHECK_EQ(input.info().outer, KIRINO_OUTER_TLV);
   CHECK_EQ(input.info().inner, KIRINO_INNER_UNKNOWN);
+  CHECK_EQ(input.info().observed_profiles, uint32_t(KIRINO_IDENTIFY_TLV));
 }
 
 void udp_mmt() {
@@ -131,6 +133,8 @@ void udp_mmt() {
     Input input(source);
     CHECK_EQ(kirino_input_probe(input.handle), KIRINO_OK);
     CHECK_EQ(input.info().inner, KIRINO_INNER_MMT);
+    CHECK_EQ(input.info().observed_profiles,
+             uint32_t(KIRINO_IDENTIFY_TLV | KIRINO_IDENTIFY_MMTP_V0_UDP));
   }
 }
 
@@ -143,7 +147,22 @@ void compressed_mmt() {
     Input input(source);
     CHECK_EQ(kirino_input_probe(input.handle), KIRINO_OK);
     CHECK_EQ(input.info().inner, KIRINO_INNER_MMT);
+    CHECK_EQ(input.info().observed_profiles,
+             uint32_t(KIRINO_IDENTIFY_TLV | KIRINO_IDENTIFY_MMTP_V0_HCFB));
   }
+}
+
+void mixed_mmt_profiles_are_observed_independently() {
+  Bytes bytes = tlv(1, ipv4(signalling(1)));
+  append(bytes, tlv(3, compressed(7, 0x20, signalling(2))));
+  pad_tlv(bytes);
+  Source source(bytes);
+  Input input(source);
+  CHECK_EQ(kirino_input_probe(input.handle), KIRINO_OK);
+  CHECK_EQ(input.info().inner, KIRINO_INNER_MMT);
+  CHECK_EQ(
+      input.info().observed_profiles,
+      uint32_t(KIRINO_IDENTIFY_TLV | KIRINO_IDENTIFY_MMTP_V0_UDP | KIRINO_IDENTIFY_MMTP_V0_HCFB));
 }
 
 void missing_context() {
@@ -156,6 +175,7 @@ void missing_context() {
   CHECK_EQ(input.info().outer, KIRINO_OUTER_TLV);
   CHECK_EQ(input.info().inner, KIRINO_INNER_UNKNOWN);
   CHECK(input.info().inner_reason & KIRINO_INNER_REASON_CONTEXT_MISSING);
+  CHECK_EQ(input.info().observed_profiles, uint32_t(KIRINO_IDENTIFY_TLV));
 }
 
 void malformed_inner() {
@@ -416,6 +436,7 @@ int main(int argc, char **argv) {
       {"tlv_without_mmt", tlv_only},
       {"tlv_with_mmt", udp_mmt},
       {"compressed_mmt", compressed_mmt},
+      {"mixed_mmt_profiles", mixed_mmt_profiles_are_observed_independently},
       {"missing_context", missing_context},
       {"malformed_inner", malformed_inner},
       {"extension_bounds", extension_bounds},

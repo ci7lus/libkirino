@@ -13,6 +13,15 @@ final class AnalysisRunnerTests: XCTestCase, @unchecked Sendable {
       source: .file(root.appendingPathComponent(".local/fixtures/mmt-information.mmts")),
       request: .init(information: [.input, .services, .events]))
     let evidence = await result.mmtEvidence()
+    XCTAssertEqual(
+      result.format.observedProfiles, UInt32(KIRINO_IDENTIFY_TLV | KIRINO_IDENTIFY_MMTP_V0_HCFB))
+    XCTAssertEqual(result.transportCapabilities.identify.state, .available)
+    XCTAssertEqual(result.transportCapabilities.analyze.state, .available)
+    XCTAssertEqual(result.transportCapabilities.decode.state, .unsupported)
+    XCTAssertEqual(result.transportCapabilities.decode.reasons, .format)
+    XCTAssertEqual(result.transportCapabilities.display.state, .unsupported)
+    XCTAssertEqual(result.transportCapabilities.save.state, .pending)
+    XCTAssertEqual(result.transportCapabilities.save.reasons, .bootstrap)
     XCTAssertEqual(evidence.mpt.state, .available)
     XCTAssertEqual(evidence.routes.state, .available)
     XCTAssertEqual(evidence.mptObservations.count, 1)

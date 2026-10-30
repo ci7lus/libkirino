@@ -449,6 +449,10 @@ KirinoStatus kirino_analysis_feed(KirinoAnalysis *, const uint8_t *, size_t, uin
 /* Fixed-size queries perform no metadata parse, conversion or allocation. */
 KirinoStatus kirino_analysis_query(const KirinoAnalysis *, KirinoAcquisitionSummary *);
 KirinoStatus kirino_analysis_progress(const KirinoAnalysis *, KirinoAnalysisProgress *);
+/* Configured SI backend stages, separate from classification and track output
+ * proof. Classified results additionally constrain observed input profiles. */
+KirinoStatus kirino_analysis_transport_capabilities(const KirinoAnalysis *,
+                                                    KirinoTransportCapabilities *);
 KirinoStatus kirino_analysis_snapshot(KirinoAnalysis *, uint32_t flags, KirinoSISnapshot **);
 KirinoStatus kirino_analysis_finish(KirinoAnalysis *);
 KirinoStatus kirino_analysis_begin_epoch(KirinoAnalysis *, uint64_t first_offset,

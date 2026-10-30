@@ -69,6 +69,7 @@ public struct TrackCapability: Sendable, Equatable {
     public static let header = Reasons(rawValue: 4)
     public static let output = Reasons(rawValue: 8)
     public static let format = Reasons(rawValue: 16)
+    public static let bootstrap = Reasons(rawValue: 32)
   }
   public let state: State
   public let reasons: Reasons
@@ -80,6 +81,21 @@ public struct TrackCapability: Sendable, Equatable {
     default: state = .unknown
     }
     reasons = Reasons(rawValue: value.reasons)
+  }
+}
+public struct TransportCapabilitySnapshot: Sendable, Equatable {
+  public let identify, analyze, decode, display, save: TrackCapability
+  init(_ value: KirinoTransportCapabilities = .init()) {
+    identify = TrackCapability(value.identify)
+    analyze = TrackCapability(value.analyze)
+    decode = TrackCapability(value.decode)
+    display = TrackCapability(value.display)
+    save = TrackCapability(value.save)
+  }
+  init(analysis: OpaquePointer) {
+    var value = KirinoTransportCapabilities()
+    kirino_analysis_transport_capabilities(analysis, &value)
+    self.init(value)
   }
 }
 public struct TrackLanguage: Sendable, Equatable {

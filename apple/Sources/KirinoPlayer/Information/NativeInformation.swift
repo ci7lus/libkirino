@@ -45,11 +45,13 @@ struct NativeInformationPublication: @unchecked Sendable {
   let recordingStart: RecordingStartInformation
   let connection: UInt64
   let capabilities: InputCapabilitySnapshot?
+  let transportCapabilities: TransportCapabilitySnapshot
   init(
     generation: UInt64, summary: KirinoAcquisitionSummary, format: InputFormatInformation,
     time: RecordingTimeInformation, si: NativeSIInformation?, clock: NativeCorrelation?,
     capabilities: InputCapabilitySnapshot? = nil, origin: NativeRecordingOrigin? = nil,
-    recordingStart: RecordingStartInformation = .unobserved, connection: UInt64 = 0
+    recordingStart: RecordingStartInformation = .unobserved, connection: UInt64 = 0,
+    transportCapabilities: TransportCapabilitySnapshot = .init()
   ) {
     self.generation = generation
     self.summary = summary
@@ -58,6 +60,7 @@ struct NativeInformationPublication: @unchecked Sendable {
     self.si = si
     self.clock = clock
     self.capabilities = capabilities
+    self.transportCapabilities = transportCapabilities
     self.origin = origin
     self.recordingStart = recordingStart
     self.connection = connection

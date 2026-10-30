@@ -122,14 +122,15 @@ struct Context {
 struct FlowObservation {
   Flow flow;
   unsigned count;
+  uint32_t profiles;
 };
 
 class InnerProbe {
   std::deque<Context> contexts;
   std::deque<FlowObservation> flows;
-  bool observed_mmt = false;
+  uint32_t observed_profiles = 0;
 
-  void observe(const Flow &flow, Bytes payload) {
+  void observe(const Flow &flow, Bytes payload, uint32_t profile) {
     if (payload.size() >= 2 && ((payload[0] >> 6) || ((payload[0] >> 3) & 3) ||
                                 ((payload[1] & 0x3f) != 0 && (payload[1] & 0x3f) != 2))) {
       reason |= KIRINO_INNER_REASON_PROFILE;
@@ -144,9 +145,12 @@ class InnerProbe {
     if (found == flows.end()) {
       if (flows.size() == 16)
         flows.pop_front();
-      flows.push_back({flow, 1});
-    } else if (++found->count >= 2)
-      observed_mmt = true;
+      flows.push_back({flow, 1, profile});
+    } else {
+      found->profiles |= profile;
+      if (++found->count >= 2)
+        observed_profiles |= found->profiles;
+    }
   }
 
   void remember(uint16_t id, const Flow &flow) {
@@ -159,7 +163,9 @@ class InnerProbe {
 public:
   uint32_t reason = KIRINO_INNER_REASON_INSUFFICIENT;
 
-  bool mmt() const { return observed_mmt; }
+  bool mmt() const { return observed_profiles != 0; }
+
+  uint32_t profiles() const { return observed_profiles; }
 
   void packet(uint8_t type, Bytes bytes) {
     Flow flow{};
@@ -199,7 +205,7 @@ public:
         return;
       }
       std::copy_n(bytes.begin() + header, 4, flow.begin() + (type == 1 ? 9 : 33));
-      observe(flow, bytes.subspan(header + 8));
+      observe(flow, bytes.subspan(header + 8), KIRINO_IDENTIFY_MMTP_V0_UDP);
     } else if (type == 3) {
       // ARIB STD-B32 3.5, Part 3, 3.7(1). Context is bounded to 16.
       if (bytes.size() < 3) {
@@ -248,7 +254,7 @@ public:
         reason |= KIRINO_INNER_REASON_PROFILE;
         return;
       }
-      observe(flow, bytes.subspan(header));
+      observe(flow, bytes.subspan(header), KIRINO_IDENTIFY_MMTP_V0_HCFB);
     }
   }
 };
@@ -258,17 +264,19 @@ namespace kirino {
 InputClassification classify_input(std::span<const uint8_t> bytes, ProbeBoundary boundary) {
   InputClassification result;
   uint32_t complete = 0;
-  auto identify = [&](KirinoInputOuter outer, KirinoInputInner inner, uint32_t mask, size_t start,
-                      size_t count) {
+  auto identify = [&](KirinoInputOuter outer, KirinoInputInner inner, uint32_t mask,
+                      uint32_t profiles, size_t start, size_t count) {
     complete |= mask;
     if (std::popcount(complete) == 1) {
       result.outer = outer;
       result.inner = inner;
+      result.observed_profiles = profiles;
       result.leading_bytes = start;
       result.packets = count;
     } else {
       result.outer = KIRINO_OUTER_UNKNOWN;
       result.inner = KIRINO_INNER_UNKNOWN;
+      result.observed_profiles = 0;
     }
   };
   TSEvidence best;
@@ -293,7 +301,8 @@ InputClassification classify_input(std::span<const uint8_t> bytes, ProbeBoundary
     }
   }
   if (std::popcount(ts_winners) == 1)
-    identify(ts_outer, KIRINO_INNER_TS, ts_winners, best.start, best.packets);
+    identify(ts_outer, KIRINO_INNER_TS, ts_winners, KIRINO_IDENTIFY_TS_WRAPPERS, best.start,
+             best.packets);
   else
     complete |= ts_winners;
   for (size_t start = 0; start + 4 <= bytes.size(); ++start) {
@@ -319,7 +328,7 @@ InputClassification classify_input(std::span<const uint8_t> bytes, ProbeBoundary
     if (count >= 3) {
       result.inner_reason = inner.mmt() ? 0 : inner.reason;
       identify(KIRINO_OUTER_TLV, inner.mmt() ? KIRINO_INNER_MMT : KIRINO_INNER_UNKNOWN,
-               KIRINO_CANDIDATE_TLV, start, count);
+               KIRINO_CANDIDATE_TLV, KIRINO_IDENTIFY_TLV | inner.profiles(), start, count);
       break;
     }
   }

@@ -74,6 +74,7 @@ typedef struct {
   KirinoInputState state;
   KirinoInputEnd end_reason;
   uint32_t candidate_mask, inner_reason, identification_profiles;
+  uint32_t observed_profiles; /* Proven prefix profiles; identification_profiles lists support. */
   uint64_t observed_begin, observed_end, observed_bytes, read_count;
   size_t retained_bytes, leading_bytes,
       packet_count; /* Prefix payload; excludes reader/caller storage. */

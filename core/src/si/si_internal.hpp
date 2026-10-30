@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "analysis/budget.hpp"
 #include "api/status_boundary.hpp"
 #include "catalog/service_selection.hpp"
 #include "detail/section_assembler.hpp"
 #include "detail/table_parser.hpp"
 #include "detail/time_table.hpp"
+#include "mmt/information.hpp"
+#include "mmt/sample.hpp"
 #include "si_work.hpp"
 #include "storage/retained_budget.hpp"
 #include "timing/recording_origin.hpp"
@@ -51,34 +54,6 @@ struct TableKey {
   uint16_t pid = 0, extension = 0, tsid = 0, onid = 0;
   uint8_t id = 0;
   auto operator<=>(const TableKey &) const = default;
-};
-
-struct Limit : kirino::api::Error {
-  Limit() : Error{KIRINO_LIMIT} {}
-};
-
-struct Usage {
-  size_t wire = 0, parsed = 0, storage = 0, handles = 0;
-};
-
-struct Budget {
-  const std::shared_ptr<storage::RetainedBudget> retained;
-  mutable std::mutex mutex;
-  Usage used;
-  size_t max_wire, max_parsed, max_storage, max_handles;
-  explicit Budget(const KirinoAnalysisConfig &, std::shared_ptr<storage::RetainedBudget> = {});
-  void add(Usage);
-  void remove(Usage) noexcept;
-  Usage usage() const;
-};
-
-struct Reservation {
-  std::shared_ptr<Budget> budget;
-  Usage charge;
-  Reservation(std::shared_ptr<Budget>, Usage);
-  ~Reservation();
-  Reservation(const Reservation &) = delete;
-  Reservation &operator=(const Reservation &) = delete;
 };
 
 using ParsedSection =
@@ -187,6 +162,7 @@ struct KirinoSISnapshot {
   std::shared_ptr<const kirino::analysis::Roster> roster;
   std::shared_ptr<const kirino::timing::PFHistory> pf_history;
   std::shared_ptr<const void> mmt_projection;
+  std::shared_ptr<const kirino::mmt::Information> mmt_information;
   KirinoSIMMTEvidenceView mmt_evidence{};
 };
 
@@ -294,6 +270,10 @@ struct MMTState {
   KirinoSISnapshot *snapshot();
   KirinoSourceIdentity *identity() const;
   bool continuous() const;
+  KirinoClockSnapshot *clock_snapshot();
+  KirinoClockPublication *clock_publication();
+  std::shared_ptr<const KirinoClockEvidence>
+  bind_sample_clock(KirinoSourceIdentity *, const mmt::Sample &, const mmt::Parser &, mmt::Budget);
   std::shared_ptr<Budget> budget() const;
 };
 

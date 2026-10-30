@@ -43,7 +43,7 @@ static void packet_observation_uses_bracketing_pcr() {
   const auto &e = *v.points[0].stamp.evidence;
   auto time = a->ts()->clocks->observation_time(offset, e);
   CHECK(time.valid);
-  CHECK_EQ(time.value, v.intervals[0].end.value);
+  CHECK_EQ(time.value, v.intervals[0].value.ts.end.value);
   CHECK(!a->ts()->clocks->observation_time(0, e).valid);
   CHECK(!a->ts()->clocks->observation_time(s.bytes.size(), e).valid);
   auto foreign = analysis_clock();
@@ -103,8 +103,8 @@ static void pcr_reserved_bits_do_not_discard_clock_evidence() {
     CHECK_EQ(v.interval_count, 1u);
     CHECK_EQ(v.anchor_count, 1u);
     CHECK_EQ(v.point_count, 1u);
-    CHECK_EQ(v.intervals[0].begin.value, 10000022);
-    CHECK_EQ(v.intervals[0].end.value, 10100022);
+    CHECK_EQ(v.intervals[0].value.ts.begin.value, 10000022);
+    CHECK_EQ(v.intervals[0].value.ts.end.value, 10100022);
     CHECK_EQ(v.points[0].state, KIRINO_PROJECTION_KNOWN);
     CHECK_EQ(v.points[0].utc_lower.value, 949978);
     CHECK_EQ(v.points[0].utc_upper.value, 2049978);
@@ -140,8 +140,8 @@ static void full_pcr_extension_keeps_clock_evidence() {
     CHECK_EQ(v.interval_count, 1u);
     CHECK_EQ(v.point_count, 1u);
     CHECK_EQ(v.anchor_count, 1u);
-    CHECK_EQ(v.intervals[0].begin.value, expected_begin);
-    CHECK_EQ(v.intervals[0].end.value, expected_begin + 100000);
+    CHECK_EQ(v.intervals[0].value.ts.begin.value, expected_begin);
+    CHECK_EQ(v.intervals[0].value.ts.end.value, expected_begin + 100000);
     CHECK_EQ(v.points[0].state, KIRINO_PROJECTION_KNOWN);
   }
 }
@@ -172,7 +172,7 @@ static void independent_pts_survives_unusable_dts() {
     CHECK_EQ(v.point_count, 1u);
     CHECK_EQ(v.points[0].state, KIRINO_PROJECTION_KNOWN);
     CHECK_EQ(v.points[0].physical_offset, offset);
-    CHECK_EQ(v.points[0].stamp.evidence->pts_offset, offset + 13);
+    CHECK_EQ(v.points[0].stamp.evidence->ts().pts_offset, offset + 13);
     CHECK_EQ(v.points[0].utc_lower.value, 950000);
     CHECK_EQ(v.points[0].utc_upper.value, 2050000);
   }
@@ -202,7 +202,7 @@ static void pts_prefixes_match_tolerant_pes_parsing() {
     const auto &v = *kirino_clock_snapshot_view(c.get());
     CHECK_EQ(v.point_count, 1u);
     CHECK_EQ(v.points[0].physical_offset, offset);
-    CHECK_EQ(v.points[0].stamp.evidence->pts_offset, offset + 13);
+    CHECK_EQ(v.points[0].stamp.evidence->ts().pts_offset, offset + 13);
   }
 }
 
@@ -278,8 +278,8 @@ static void payload_continuity_is_checked_before_a_packet_pcr_anchors_utc() {
   const auto &v = *kirino_clock_snapshot_view(snap.get());
   CHECK_EQ(v.interval_count, 2u);
   CHECK_EQ(v.anchor_count, 0u);
-  CHECK_EQ(v.intervals[0].last_pcr_offset, first + 6);
-  CHECK_EQ(v.intervals[1].first_pcr_offset, gap + 6);
+  CHECK_EQ(v.intervals[0].value.ts.last_pcr_offset, first + 6);
+  CHECK_EQ(v.intervals[1].value.ts.first_pcr_offset, gap + 6);
   CHECK_EQ(v.point_count, 2u);
   CHECK(!v.points[0].utc_lower.valid);
   CHECK(!v.points[1].utc_lower.valid);
@@ -343,8 +343,8 @@ static void duplicate_pid_keeps_the_first_track_clock() {
   CHECK_EQ(v.point_count, 1u);
   CHECK_EQ(v.points[0].track.value, service.components[0].id.value);
   CHECK_EQ(v.points[0].track.source.value, service.components[0].id.source.value);
-  CHECK_EQ(v.intervals[0].begin.value, 10000000);
-  CHECK_EQ(v.intervals[0].end.value, 10100000);
+  CHECK_EQ(v.intervals[0].value.ts.begin.value, 10000000);
+  CHECK_EQ(v.intervals[0].value.ts.end.value, 10100000);
 }
 
 static void no_anchor_or_extrapolation() {
@@ -408,7 +408,7 @@ static void split_pes_retains_the_actual_pts_field_position() {
     auto &view = *kirino_clock_snapshot_view(clock.get());
     CHECK_EQ(view.point_count, 1u);
     CHECK_EQ(view.points[0].physical_offset, positions.first);
-    CHECK_EQ(view.points[0].stamp.evidence->pts_offset, positions.second);
+    CHECK_EQ(view.points[0].stamp.evidence->ts().pts_offset, positions.second);
   }
   auto a = analysis_clock();
   Stream s;
@@ -463,7 +463,7 @@ static void multi_packet_utc_uses_its_true_pcr_neighbors() {
   auto c = snapshot_clock(a.get());
   auto &v = *kirino_clock_snapshot_view(c.get());
   CHECK_EQ(v.anchor_count, 1u);
-  CHECK_EQ(v.anchors[0].after_pcr_offset, middle + 6);
+  CHECK_EQ(v.anchors[0].value.ts.after_pcr_offset, middle + 6);
   CHECK_EQ(v.points[0].utc_lower.value, 975000);
   CHECK_EQ(v.points[0].utc_upper.value, 2025000);
 }
@@ -718,7 +718,7 @@ static void resource_start_utc_needs_an_observed_origin_clock() {
     CHECK_EQ(start->lower_utc.value, v.recording_origin.lower_utc.value);
     CHECK_EQ(start->upper_utc.value, v.recording_origin.upper_utc.value);
     kirino_clock_publication_release(publication);
-    CHECK_EQ(v.intervals[0].first_pcr_offset, 6u);
+    CHECK_EQ(v.intervals[0].value.ts.first_pcr_offset, 6u);
   }
   {
     auto a = analysis_clock();

@@ -839,7 +839,8 @@ struct KirinoAppleWorker {
   }
 
   void observe_captions(const KirinoPacket *packet) {
-    if (packet->clock && packet->clock->sid == ts_service())
+    if (packet->clock && packet->clock->point.kind == KIRINO_TRANSPORT_TS &&
+        packet->clock->ts().sid == ts_service())
       caption_clock = packet->clock;
     const auto &v = *kirino_packet_view(packet);
     Owned<KirinoClockPublication, kirino_clock_publication_release> publication(
@@ -2531,7 +2532,7 @@ struct KirinoOwnedClockProof {
   KirinoTime pts{}, duration{};
   KirinoTrackID track{};
   uint64_t native = 0;
-  std::unique_ptr<kirino::analysis::Reservation> reservation;
+  kirino::timing::ClockReservation reservation;
 };
 
 extern "C" KirinoStatus kirino_apple_media_detach_clock_proof(const KirinoAppleMedia *m,
@@ -2543,7 +2544,11 @@ extern "C" KirinoStatus kirino_apple_media_detach_clock_proof(const KirinoAppleM
   return kirino::api::boundary([&] {
     if (!m->clock)
       return KIRINO_OK;
+    auto allocation = kirino::timing::reserve_clock(
+        m->clock->budget,
+        {0, 0, sizeof(KirinoOwnedClockProof) + kirino::timing::clock_allocation_overhead, 0});
     auto p = std::make_unique<KirinoOwnedClockProof>();
+    p->reservation = std::move(allocation);
     p->clock = m->clock;
     auto pts = CMSampleBufferGetPresentationTimeStamp(m->sample),
          dur = CMSampleBufferGetDuration(m->sample);
@@ -2551,8 +2556,6 @@ extern "C" KirinoStatus kirino_apple_media_detach_clock_proof(const KirinoAppleM
     p->track = m->view.track_id;
     p->pts = {pts.value, pts.timescale, p->native, CMTIME_IS_NUMERIC(pts) != 0};
     p->duration = {dur.value, dur.timescale, p->native, CMTIME_IS_NUMERIC(dur) != 0};
-    p->reservation = std::make_unique<kirino::analysis::Reservation>(
-        m->clock->reservation->budget, kirino::analysis::Usage{0, 0, sizeof(*p) + 64, 0});
     *out = p.release();
     return KIRINO_OK;
   });
@@ -2566,13 +2569,15 @@ extern "C" KirinoStatus kirino_owned_clock_proof_source_position(const KirinoOwn
   if (!p->clock)
     return KIRINO_UNSUPPORTED;
   const auto &root = p->clock->origin ? p->clock->origin : p->clock;
+  if (root->point.kind != KIRINO_TRANSPORT_TS)
+    return KIRINO_UNSUPPORTED;
   if (!root->point.observation.source.value || !root->point.observation.acquisition_epoch ||
-      !root->sid)
+      !root->ts().sid)
     return KIRINO_UNSUPPORTED;
   out->raw_observation = root->point.observation;
-  out->ts_service_id = root->sid;
+  out->ts_service_id = root->ts().sid;
   out->pes_offset = root->point.physical_offset;
-  out->raw_pts90k = root->raw_pts;
+  out->raw_pts90k = root->ts().raw_pts;
   return KIRINO_OK;
 }
 
@@ -2623,6 +2628,8 @@ kirino_owned_clock_proof_broadcast(const KirinoOwnedClockProof *p, const KirinoS
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = {};
+  if (!p || !p->clock || p->clock->point.kind != KIRINO_TRANSPORT_TS)
+    return KIRINO_UNSUPPORTED;
   KirinoProgramProjection *raw = nullptr;
   auto status = kirino_owned_clock_proof_project(p, si, clock, service, track, native, presentation,
                                                  time, &raw);
@@ -2647,12 +2654,12 @@ kirino_owned_clock_proof_broadcast(const KirinoOwnedClockProof *p, const KirinoS
   out->observation = v->observation;
   out->service = service;
   out->source_offset = p->clock->point.physical_offset;
-  out->stc_90khz = (p->clock->raw_pts + uint64_t(delta_ticks)) & ((uint64_t(1) << 33) - 1);
+  out->stc_90khz = (p->clock->ts().raw_pts + uint64_t(delta_ticks)) & ((uint64_t(1) << 33) - 1);
   auto interval =
       std::lower_bound(clock->intervals.begin(), clock->intervals.end(), v->interval_id,
                        [](const auto &item, uint64_t id) { return item->state.view.id < id; });
   if (interval != clock->intervals.end() && (*interval)->state.view.id == v->interval_id)
-    out->interval_first_pcr_offset = (*interval)->state.view.first_pcr_offset;
+    out->interval_first_pcr_offset = (*interval)->state.view.value.ts.first_pcr_offset;
   out->recording_origin_proven = v->source_origin_proven;
   if (v->source_origin_proven && clock->recording_origin.media_origin.valid) {
     int64_t elapsed = 0;

@@ -31,6 +31,7 @@ public:
          Collection = Collection::playback, std::optional<selection::Intent> = std::nullopt,
          StorageAdmission = {});
   ~Parser();
+  void set_information_sink(InformationSink *) noexcept;
   Parser(const Parser &) = delete;
   Parser &operator=(const Parser &) = delete;
   KirinoStatus feed(std::span<const uint8_t>, uint64_t physical_offset);
@@ -44,5 +45,7 @@ public:
   KirinoAcquisitionItem program_state(const ProgramSubject &) const;
   KirinoAcquisitionItem service_state(const TableSource &) const;
   Diagnostics diagnostics() const;
+  uint64_t native_epoch() const noexcept;
+  const catalog::Identities *identity_registry() const noexcept;
 };
 } // namespace kirino::mmt

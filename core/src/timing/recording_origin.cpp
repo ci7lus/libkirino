@@ -12,7 +12,8 @@ RecordingOriginState::~RecordingOriginState() { kirino_recording_origin_release(
 void RecordingOriginState::initialize(KirinoObservationID id, uint16_t service,
                                       std::shared_ptr<analysis::Budget> budget) {
   view_.source = id.source;
-  view_.ts_service_id = service;
+  view_.transport.kind = KIRINO_TRANSPORT_TS;
+  view_.transport.value.ts.service_id = service;
   view_.origin_identity = id.acquisition_epoch;
   view_.continuity_identity = (id.acquisition_epoch << 32) | 1;
   budget_ = std::move(budget);
@@ -85,8 +86,9 @@ void RecordingOriginState::changed() noexcept {
 void RecordingOriginState::observe_head_media(const HeadMediaObservation &o) {
   if (!reservation_ || o.source.value != view_.source.value || !o.head_coverage ||
       !same_service(view_.service, o.service) ||
-      (view_.ts_service_id && o.ts_service_id != view_.ts_service_id) || !o.component_count ||
-      o.component_count > 256 || !microseconds(o.time))
+      (view_.transport.value.ts.service_id &&
+       o.ts_service_id != view_.transport.value.ts.service_id) ||
+      !o.component_count || o.component_count > 256 || !microseconds(o.time))
     return;
   if (!head_) {
     try {
@@ -109,14 +111,16 @@ void RecordingOriginState::observe_head_media(const HeadMediaObservation &o) {
   auto &components_ = head_->values;
   auto &component_count_ = head_->count;
   view_.service = o.service;
-  view_.ts_service_id = o.ts_service_id;
+  view_.transport.value.ts = {o.ts_transport_stream_id, o.ts_service_id};
   view_.head_coverage = true;
-  auto found = std::find_if(components_.begin(), components_.begin() + component_count_,
-                            [&](const auto &c) { return c.pid == o.pid; });
+  auto found =
+      std::find_if(components_.begin(), components_.begin() + component_count_, [&](const auto &c) {
+        return c.track.source.value == o.track.source.value && c.track.value == o.track.value;
+      });
   if (found == components_.begin() + component_count_) {
     if (component_count_ == components_.size())
       return;
-    components_[component_count_++] = {o.pid, o.time};
+    components_[component_count_++] = {o.track, o.time};
   }
   if (!view_.media_origin.valid) {
     view_.state = KIRINO_RECORDING_ORIGIN_PENDING;
@@ -136,7 +140,7 @@ void RecordingOriginState::observe_head_media(const HeadMediaObservation &o) {
       view_.continuity_identity = o.continuity_identity;
       view_.state = KIRINO_RECORDING_ORIGIN_PENDING;
       view_.reason = view_.has_anchor ? KIRINO_RECORDING_REASON_MAPPING_PENDING
-                                      : KIRINO_RECORDING_REASON_NO_TOT;
+                                      : KIRINO_RECORDING_REASON_NO_UTC_ANCHOR;
     }
   }
   changed();
@@ -159,7 +163,7 @@ void RecordingOriginState::observe_tot(const TOTObservation &o) {
   anchor_ = o;
   view_.has_anchor = true;
   view_.first_anchor_offset = o.physical_offset;
-  view_.tot_resolution = {1, 1, 0, true};
+  view_.anchor_resolution = {1, 1, 0, true};
   view_.state = KIRINO_RECORDING_ORIGIN_PENDING;
   view_.reason = view_.media_origin.valid ? KIRINO_RECORDING_REASON_MAPPING_PENDING
                                           : KIRINO_RECORDING_REASON_ORIGIN_PENDING;

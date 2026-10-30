@@ -20,5 +20,7 @@ public:
   bool catalog_changed(const KirinoCatalog &) const noexcept;
   KirinoServiceSelectionInfo selection_info() const;
   KirinoAnalysis *analysis() const noexcept;
+  KirinoStatus clock_snapshot(KirinoClockSnapshot **);
+  KirinoStatus clock_publication(KirinoClockPublication **);
 };
 } // namespace kirino::demux

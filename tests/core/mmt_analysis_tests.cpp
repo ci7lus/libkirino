@@ -1285,11 +1285,13 @@ void incompatible_requests_do_not_dereference_ts_state() {
   CHECK_EQ(kirino_analysis_snapshot(analysis.get(), KIRINO_SNAPSHOT_RAW, &raw), KIRINO_UNSUPPORTED);
   CHECK(!raw);
   KirinoRecordingOrigin *origin = nullptr;
-  CHECK_EQ(kirino_analysis_recording_origin(analysis.get(), &origin), KIRINO_UNSUPPORTED);
-  CHECK(!origin);
+  CHECK_EQ(kirino_analysis_recording_origin(analysis.get(), &origin), KIRINO_OK);
+  CHECK(origin);
+  CHECK(!kirino_recording_origin_view(origin)->media_origin.valid);
+  kirino_recording_origin_release(origin);
   KirinoRecordingOriginView origin_view{};
-  CHECK_EQ(kirino_analysis_query_recording_origin(analysis.get(), &origin_view),
-           KIRINO_UNSUPPORTED);
+  CHECK_EQ(kirino_analysis_query_recording_origin(analysis.get(), &origin_view), KIRINO_OK);
+  CHECK(!origin_view.head_coverage);
   KirinoClockSnapshot *clock = nullptr;
   CHECK_EQ(kirino_analysis_clock_snapshot(analysis.get(), &clock), KIRINO_OK);
   CHECK(clock);

@@ -106,7 +106,7 @@ class Catalog {
   };
 
   struct Pending {
-    uint8_t version = 0, last = 0;
+    uint8_t version = 0, last = 0, repeat_mask = 0;
     uint64_t route_generation = 0;
     bool active = false, conflict = false, limited = false, unsupported = false;
     std::array<std::shared_ptr<const PFSection>, 2> slots;
@@ -130,6 +130,8 @@ class Catalog {
   ReceiptIssues<uint64_t, uint64_t> mpt_issues_;
   std::shared_ptr<const Information> current_;
   InformationState state_;
+  InformationSink *sink_ = nullptr;
+  void commit(std::shared_ptr<const Information>) noexcept;
   bool events_limited_ = false;
   uint64_t unsupported_sections_ = 0;
 
@@ -157,6 +159,8 @@ class Catalog {
 
 public:
   Catalog(KirinoObservationID, Budget);
+
+  void set_sink(InformationSink *sink) noexcept { sink_ = sink; }
 
   std::shared_ptr<std::pmr::memory_resource> workspace() const { return resource_; }
 

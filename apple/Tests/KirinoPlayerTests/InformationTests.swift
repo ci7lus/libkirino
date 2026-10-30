@@ -53,6 +53,53 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  func testClockAndServiceKeyBytesRetainTheirActualCopyLeaseAfterParentDies() throws {
+    let a = try analysis()
+    defer { kirino_analysis_destroy(a) }
+    let publication = try publication(a)
+    let si = try XCTUnwrap(publication.si?.handle)
+    let before = kirino_si_available_copied_bytes(si)
+    for sourcePoint in [false, true] {
+      var bytes: [UInt8] = [0, 1, 0, 101]
+      var retained: Data?
+      try bytes.withUnsafeMutableBufferPointer { buffer in
+        var native = KirinoClockPointView()
+        native.kind = KIRINO_TRANSPORT_MMT
+        native.value.mmt.track.kind = KIRINO_TRANSPORT_MMT
+        native.value.mmt.track.value.mmt.package_id = .init(
+          data: buffer.baseAddress, size: buffer.count)
+        native.value.mmt.track.value.mmt.asset_id = .init(
+          data: buffer.baseAddress, size: buffer.count)
+        var service = KirinoServiceTransportView()
+        service.kind = KIRINO_TRANSPORT_MMT
+        service.value.mmt.package_id = .init(data: buffer.baseAddress, size: buffer.count)
+        var plan = InformationCopyPlan()
+        if sourcePoint { plan.clock(native) } else { plan.transport(service) }
+        var storage: InformationStorage? = try XCTUnwrap(
+          InformationStorage(si: si, bytes: plan.bytes))
+        if sourcePoint {
+          var point: ObservedClockPoint? = ObservedClockPoint(native, storage: storage)
+          guard case .mmt(let source) = point?.detail, case .mmt(let track) = source.track else {
+            return XCTFail("Missing MMT clock source")
+          }
+          retained = track.assetID
+          point = nil
+        } else {
+          var transport: ServiceTransport? = ServiceTransport(service, storage: storage)
+          guard case .mmt(let value) = transport else { return XCTFail("Missing MMT service") }
+          retained = value.packageID
+          transport = nil
+        }
+        storage = nil
+        buffer.initialize(repeating: 9)
+      }
+      XCTAssertEqual(retained, Data([0, 1, 0, 101]))
+      XCTAssertLessThan(kirino_si_available_copied_bytes(si), before)
+      retained = nil
+      XCTAssertEqual(kirino_si_available_copied_bytes(si), before)
+    }
+  }
+
   private func tsDetails(
     _ value: BroadcastProgram?, file: StaticString = #filePath,
     line: UInt = #line
@@ -220,8 +267,8 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
     guard case .mmt(let transport) = copied.transport else {
       return XCTFail("MMT transport missing")
     }
-    XCTAssertEqual(transport.packageID, [0, 1, 2, 0, 4])
-    XCTAssertEqual(transport.assetID, [0, 8, 0, 9])
+    XCTAssertEqual(transport.packageID, Data([0, 1, 2, 0, 4]))
+    XCTAssertEqual(transport.assetID, Data([0, 8, 0, 9]))
     XCTAssertEqual(transport.context, .hcfb(cid: 42))
     XCTAssertEqual(transport.packetID, 0xf300)
     XCTAssertNil(copied.transport.tsInformation)

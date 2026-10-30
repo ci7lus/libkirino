@@ -29,6 +29,8 @@ public:
   KirinoStatus retire(const TrackState &) noexcept;
   KirinoStatus reset() noexcept;
 
+  uint64_t epoch() const noexcept { return epoch_; }
+
 private:
   uint64_t epoch_ = 1;
   KirinoServiceID service_{};

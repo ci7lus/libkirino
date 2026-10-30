@@ -369,19 +369,59 @@ public final class ServiceInformationSnapshot: Sendable {
 public enum ProgramProjectionState: UInt32, Sendable {
   case unknown, known, ambiguous, stale, absent
 }
-public struct BroadcastClockWitness: Sendable {
-  public let intervalID, observedOffset, beforePCROffset, afterPCROffset: UInt64
+public struct TSClockWitness: Sendable {
+  public let beforePCROffset, afterPCROffset: UInt64
   public let utc, beforePCR, afterPCR: PlaybackTime
   public let tableID: UInt8
-  init(_ v: KirinoClockAnchorView) {
-    intervalID = v.interval_id
-    observedOffset = v.observed_offset
+  init(_ v: KirinoTSClockAnchorView) {
     beforePCROffset = v.before_pcr_offset
     afterPCROffset = v.after_pcr_offset
     utc = PlaybackTime(v.utc)
     beforePCR = PlaybackTime(v.before_pcr)
     afterPCR = PlaybackTime(v.after_pcr)
     tableID = v.table_id
+  }
+}
+public enum ClockUTCQualification: UInt32, Sendable { case unknown, qualified, conflicting }
+public struct MMTClockWitness: Sendable {
+  public let source: MMTSourcePoint
+  public let flow: MMTNetworkFlow
+  public let ntpObservedOffset: UInt64
+  public let calendarObservedOffset: UInt64?
+  public let era: Int32?
+  public let leapIndicator: UInt8
+  public let precisionLog2: Int8
+  public let qualification: ClockUTCQualification
+  public let lowerUTC, upperUTC: PlaybackTime
+  init(_ v: KirinoMMTClockAnchorView, _ storage: InformationStorage?) {
+    source = MMTSourcePoint(v.source)
+    flow = MMTNetworkFlow(v.flow, storage)
+    ntpObservedOffset = v.ntp_observed_offset
+    calendarObservedOffset = v.has_calendar ? v.calendar_observed_offset : nil
+    era = v.has_era ? v.era : nil
+    leapIndicator = v.leap_indicator
+    precisionLog2 = v.precision_log2
+    qualification = ClockUTCQualification(rawValue: v.qualification.rawValue) ?? .unknown
+    lowerUTC = PlaybackTime(v.lower_utc)
+    upperUTC = PlaybackTime(v.upper_utc)
+  }
+}
+public enum ClockWitnessDetail: Sendable {
+  case unknown
+  case ts(TSClockWitness)
+  case mmt(MMTClockWitness)
+}
+public struct BroadcastClockWitness: Sendable {
+  public let intervalID, observedOffset: UInt64
+  public let detail: ClockWitnessDetail
+  init(_ v: KirinoClockAnchorView, storage: InformationStorage? = nil) {
+    intervalID = v.interval_id
+    observedOffset = v.observed_offset
+    switch v.kind {
+    case KIRINO_TRANSPORT_TS: detail = .ts(TSClockWitness(v.value.ts))
+    case KIRINO_TRANSPORT_MMT: detail = .mmt(MMTClockWitness(v.value.mmt, storage))
+    default: detail = .unknown
+    }
   }
 }
 public enum ProgramProjectionReason: UInt32, Sendable {
@@ -400,7 +440,8 @@ public struct PresentedProgramInformation: Sendable {
   public let lowerUTCWitness, upperUTCWitness: BroadcastClockWitness?
   public let programObservedOffset: UInt64
   public let sourceOriginProven: Bool
-  public let eitPID: UInt16?
+  public let programSource: BroadcastSignallingSource
+  public let programSubject: BroadcastSubject
   public let present, following: BroadcastProgram?
   static func unknown(
     _ identity: PresentationIdentity? = nil, stamp: InformationStamp = .init(),
@@ -413,8 +454,8 @@ public struct PresentedProgramInformation: Sendable {
       presented: identity?.pts ?? .invalid, utcLower: .invalid,
       utcUpper: .invalid, utcUncertainty: .invalid, validBegin: .invalid, validEnd: .invalid,
       lowerUTCWitness: nil, upperUTCWitness: nil,
-      programObservedOffset: 0, sourceOriginProven: false, eitPID: nil, present: nil, following: nil
-    )
+      programObservedOffset: 0, sourceOriginProven: false, programSource: .unknown,
+      programSubject: .unknown, present: nil, following: nil)
   }
 }
 public struct PresentationSnapshot: Sendable {

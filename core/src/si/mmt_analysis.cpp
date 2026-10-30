@@ -4,6 +4,7 @@
 #include "mmt/association.hpp"
 #include "mmt/parser.hpp"
 #include "si_internal.hpp"
+#include "timing/mmt_clock_journal.hpp"
 #include <algorithm>
 
 namespace kirino::analysis {
@@ -365,6 +366,7 @@ struct MMTState::Impl {
       nullptr, kirino_source_identity_release};
   mmt::Budget parser_budget;
   std::unique_ptr<mmt::Parser> parser;
+  std::unique_ptr<timing::MMTClockJournal> clocks;
   std::shared_ptr<const mmt::Information> root;
   std::shared_ptr<const Projection> projection;
   KirinoObservationID observation{};
@@ -401,6 +403,10 @@ struct MMTState::Impl {
     parser = std::make_unique<mmt::Parser>(
         observation, identity->catalog, observation.acquisition_epoch, parser_budget,
         mmt::Collection::information, selection::parse(config.selection));
+    if (config.observe_clock) {
+      clocks = timing::MMTClockJournal::create(budget, observation);
+      parser->set_information_sink(clocks.get());
+    }
   }
 
   bool ended() const { return phase == Phase::finished || phase == Phase::incomplete_eof; }
@@ -450,6 +456,8 @@ struct MMTState::Impl {
     projection.reset();
     root.reset();
     acquired = {};
+    if (clocks)
+      clocks->reset(next);
     observation = next;
     has_offset = true;
     next_offset = offset;
@@ -481,6 +489,31 @@ KirinoSourceIdentity *MMTState::identity() const { return impl->identity.get(); 
 bool MMTState::continuous() const { return impl->config.mode == KIRINO_ANALYSIS_CONTINUOUS; }
 
 std::shared_ptr<Budget> MMTState::budget() const { return impl->budget; }
+
+KirinoClockSnapshot *MMTState::clock_snapshot() {
+  return impl->clocks ? impl->clocks->snapshot(impl->clocks->acquisition()) : nullptr;
+}
+
+KirinoClockPublication *MMTState::clock_publication() {
+  return impl->clocks ? impl->clocks->publication() : nullptr;
+}
+
+std::shared_ptr<const KirinoClockEvidence>
+MMTState::bind_sample_clock(KirinoSourceIdentity *identity, const mmt::Sample &sample,
+                            const mmt::Parser &parser, mmt::Budget budget) {
+  const auto media = parser.information();
+  if (identity != impl->identity.get() ||
+      parser.identity_registry() != impl->identity->catalog.get() || !impl->clocks || !impl->root ||
+      !media || !impl->current_parser() || parser.native_epoch() != sample.header.epoch)
+    return {};
+  try {
+    return impl->clocks->bind(sample, *impl->root, *media, std::move(budget));
+  } catch (const Limit &) {
+    return {};
+  } catch (const std::bad_alloc &) {
+    return {};
+  }
+}
 
 KirinoStatus MMTState::feed(const uint8_t *data, size_t size, uint64_t offset) {
   auto &a = *impl;
@@ -567,7 +600,8 @@ KirinoAcquisitionSummary MMTState::summary() const {
   v.services = state.services;
   v.events = state.events;
   v.clock = state.clock;
-  v.clock_mapping = state.clock_mapping;
+  v.clock_mapping = a.clocks ? a.clocks->acquisition() : state.clock_mapping;
+  v.clock_mapping_revision = a.clocks ? a.clocks->revision() : 0;
   v.selection = a.parser->selection_info();
   if (a.config.selection.kind == KIRINO_SERVICE_CANONICAL) {
     v.inventory = v.components = v.services = v.events = v.selection.acquisition;
@@ -649,6 +683,7 @@ KirinoSISnapshot *MMTState::snapshot() {
       (selected && (!a.projection->selected || a.projection->selected->value != selected->value)))
     a.projection = project(a.root, a.budget, selected);
   out->mmt_projection = a.projection;
+  out->mmt_information = a.root;
   const auto &p = *a.projection;
   auto &v = out->view;
   v.services = p.services.data();

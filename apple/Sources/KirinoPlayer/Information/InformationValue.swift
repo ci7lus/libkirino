@@ -82,7 +82,7 @@ public struct RecordingStartValue: Sendable, Equatable {
   public let precision: RecordingStartInformation.Precision
   public let reason: RecordingStartInformation.Reason
   public let headCoverage: Bool
-  public let totResolution: PlaybackTime?
+  public let anchorResolution: PlaybackTime?
   init(_ value: RecordingStartInformation) {
     estimatedDate = value.estimatedDate
     lowerBound = value.lowerBound
@@ -91,7 +91,7 @@ public struct RecordingStartValue: Sendable, Equatable {
     precision = value.precision
     reason = value.reason
     headCoverage = value.headCoverage
-    totResolution = value.totResolution
+    anchorResolution = value.anchorResolution
   }
 }
 public struct InputInformationValue: Sendable, Equatable {
@@ -188,7 +188,8 @@ public struct PresentedProgramValue: Sendable, Equatable {
   public let programAcquisition: InformationState
   public let programAcquisitionReasons: UInt32
   public let sourceOriginProven: Bool
-  public let eitPID: UInt16?
+  public let programSource: BroadcastSignallingSource
+  public let programSubject: BroadcastSubject
   public let utcLowerOffset, utcUpperOffset: PlaybackTime?
   public let validBegin, validEnd: PlaybackTime
   public let present, following: BroadcastProgramContent?

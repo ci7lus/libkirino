@@ -234,16 +234,17 @@ public enum CaptionFormat: Sendable, Equatable {
 }
 public struct MMTTrackInformation: Sendable, Equatable {
   public let context: MMTContext
-  public let packageID: [UInt8]
-  public let assetID: [UInt8]
+  public let packageID: Data
+  public let assetID: Data
   public let packetID: UInt16
   private let storage: InformationStorage?
   init(_ value: KirinoMMTTrackView, storage: InformationStorage? = nil) {
     self.storage = storage
     context = MMTContext(value.context, storage: storage)
-    packageID = Array(
-      UnsafeBufferPointer(start: value.package_id.data, count: value.package_id.size))
-    assetID = Array(UnsafeBufferPointer(start: value.asset_id.data, count: value.asset_id.size))
+    packageID = informationData(
+      pointer: value.package_id.data, count: value.package_id.size, storage: storage)
+    assetID = informationData(
+      pointer: value.asset_id.data, count: value.asset_id.size, storage: storage)
     packetID = value.packet_id
   }
   public static func == (lhs: Self, rhs: Self) -> Bool {

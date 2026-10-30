@@ -361,9 +361,9 @@ static void observed_program_survives_future_eit_and_producer_destruction() {
   CHECK(p.program_observed_offset < prefix);
   CHECK_EQ(p.utc_lower.value, 950000);
   CHECK_EQ(p.utc_uncertainty.value, 1100000);
-  CHECK_EQ(p.lower_utc_witness.table_id, 0x73);
-  CHECK(p.lower_utc_witness.before_pcr_offset < p.lower_utc_witness.observed_offset);
-  CHECK(p.lower_utc_witness.observed_offset < p.lower_utc_witness.after_pcr_offset);
+  CHECK_EQ(p.lower_utc_witness.value.ts.table_id, 0x73);
+  CHECK(p.lower_utc_witness.value.ts.before_pcr_offset < p.lower_utc_witness.observed_offset);
+  CHECK(p.lower_utc_witness.observed_offset < p.lower_utc_witness.value.ts.after_pcr_offset);
   a.reset();
   si.reset();
   clock.reset();
@@ -731,10 +731,10 @@ static void l_eit_preference_activates_at_receive_time() {
     auto result = project_point(si.get(), clock.get(), n);
     auto &v = *kirino_program_projection_view(result.get());
     CHECK_EQ(v.state, KIRINO_PROJECTION_KNOWN);
-    CHECK(v.has_eit_pid);
-    CHECK_EQ(v.eit_pid, n == 0 ? 0x12 : 0x27);
+    CHECK(v.program_source.kind == KIRINO_TRANSPORT_TS);
+    CHECK_EQ(v.program_source.value.ts.pid, n == 0 ? 0x12 : 0x27);
     CHECK(v.present);
-    CHECK_EQ(v.present->source.value.ts.pid, v.eit_pid);
+    CHECK_EQ(v.present->source.value.ts.pid, v.program_source.value.ts.pid);
     CHECK_EQ(v.present->version, 0u);
     if (n > 0)
       CHECK_EQ(v.acquisition.state, KIRINO_ACQUISITION_PARTIAL);
@@ -794,8 +794,8 @@ static void l_eit_without_sdt_and_empty_service() {
       auto result = project_point(si.get(), clock.get(), 0);
       auto &v = *kirino_program_projection_view(result.get());
       CHECK_EQ(v.state, empty ? KIRINO_PROJECTION_ABSENT : KIRINO_PROJECTION_KNOWN);
-      CHECK(v.has_eit_pid);
-      CHECK_EQ(v.eit_pid, 0x27);
+      CHECK(v.program_source.kind == KIRINO_TRANSPORT_TS);
+      CHECK_EQ(v.program_source.value.ts.pid, 0x27);
     }
 }
 

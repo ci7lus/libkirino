@@ -119,29 +119,108 @@ typedef struct {
 } KirinoClockStamp;
 
 typedef struct {
+  uint64_t ntp32_32;
+  int64_t ticks;
+  uint32_t timescale;
+} KirinoMMTSourcePoint;
+
+typedef struct {
+  uint64_t begin, end;
+} KirinoClockInputRange;
+
+typedef enum {
+  KIRINO_CLOCK_UTC_UNKNOWN,
+  KIRINO_CLOCK_UTC_QUALIFIED,
+  KIRINO_CLOCK_UTC_CONFLICTING
+} KirinoClockUTCQualification;
+
+typedef struct {
+  KirinoTime begin, end;
+  uint64_t first_pcr_offset, last_pcr_offset;
+  uint16_t pcr_pid;
+} KirinoTSClockIntervalView;
+
+typedef struct {
+  KirinoServiceTransportView service;
+  uint64_t route_generation;
+  KirinoMMTSourcePoint begin, end;
+  uint64_t first_evidence_offset, last_evidence_offset;
+} KirinoMMTClockIntervalView;
+
+typedef struct {
   uint64_t id;
   KirinoObservationID observation;
   KirinoServiceID service;
-  KirinoTime begin, end;
-  uint64_t first_pcr_offset, last_pcr_offset;
-  uint16_t ts_pcr_pid;
+  KirinoTransport kind;
+
+  union {
+    KirinoTSClockIntervalView ts;
+    KirinoMMTClockIntervalView mmt;
+  } value;
 } KirinoClockIntervalView;
 
 typedef struct {
-  uint64_t interval_id, observed_offset, before_pcr_offset, after_pcr_offset;
+  uint64_t before_pcr_offset, after_pcr_offset;
   KirinoTime utc, before_pcr, after_pcr;
   uint8_t table_id;
+} KirinoTSClockAnchorView;
+
+typedef struct {
+  KirinoMMTSourcePoint source;
+  KirinoMMTNetworkFlow flow;
+  uint64_t ntp_observed_offset, calendar_observed_offset;
+  bool has_era, has_calendar;
+  int32_t era;
+  uint8_t leap_indicator;
+  int8_t precision_log2;
+  KirinoClockUTCQualification qualification;
+  KirinoTime lower_utc, upper_utc;
+} KirinoMMTClockAnchorView;
+
+typedef struct {
+  uint64_t interval_id, observed_offset;
+  KirinoTransport kind;
+
+  union {
+    KirinoTSClockAnchorView ts;
+    KirinoMMTClockAnchorView mmt;
+  } value;
 } KirinoClockAnchorView;
 
 typedef struct {
+  uint16_t transport_stream_id, service_id, pid;
+  uint64_t raw_pts, pts_offset;
+} KirinoTSClockSourceView;
+
+typedef struct {
+  KirinoTrackTransportView track;
+  KirinoMMTSourcePoint pts, dts;
+  KirinoClockInputRange input_range, timestamp_receipt, extended_timestamp_receipt, mpu_head;
+  uint16_t timestamp_packet_id, extended_timestamp_packet_id;
+  uint8_t timestamp_version, extended_timestamp_version, leap_indicator;
+  int64_t applied_leap_correction;
+  uint32_t mpu_sequence;
+  uint64_t access_unit_index, configuration_revision;
+  bool ordinal_qualified, initial_media_head;
+} KirinoMMTClockSourceView;
+
+typedef struct {
   KirinoClockStamp stamp;
-  KirinoObservationID observation;
+  KirinoObservationID observation, media_observation;
+  bool has_media_binding;
+  uint64_t media_configuration_revision;
   KirinoServiceID service;
   KirinoTrackID track;
   uint64_t interval_id, physical_offset, acquisition_sequence;
   KirinoTime utc_lower, utc_upper;
   KirinoProjectionState state;
   KirinoProjectionReason reason;
+  KirinoTransport kind;
+
+  union {
+    KirinoTSClockSourceView ts;
+    KirinoMMTClockSourceView mmt;
+  } value;
 } KirinoClockPointView;
 
 typedef struct {
@@ -167,8 +246,8 @@ typedef struct {
   KirinoProjectionState state;
   KirinoProjectionReason reason;
   KirinoAcquisitionItem acquisition;
-  bool has_eit_pid;
-  uint16_t eit_pid;
+  KirinoSISourceView program_source;
+  KirinoSISubjectView program_subject;
   const KirinoSIEventView *present, *following;
   uint64_t program_observed_offset;
   bool source_origin_proven;

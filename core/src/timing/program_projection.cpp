@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "clock_map.hpp"
+#include "mmt_clock_journal.hpp"
 #include <algorithm>
 using namespace kirino::timing;
 using namespace kirino::analysis;
@@ -28,12 +29,15 @@ static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoCloc
     *out = nullptr;
   if (!si || (!clock && !compact) || !out || !service.value)
     return KIRINO_INVALID_DATA;
+  if ((clock && clock->mmt_history) || (compact && compact->mmt_history))
+    return project_mmt_program(si, clock, compact, service, stamp, out);
   return kirino::api::boundary([&] {
     auto budget = clock ? clock->budget : compact->budget;
     auto observation = clock ? clock->view.observation : compact->observation;
+    auto allocation = reserve_clock(
+        budget, {0, 0, sizeof(KirinoProgramProjection) + clock_allocation_overhead, 1});
     auto result = std::make_unique<KirinoProgramProjection>();
-    result->reservation =
-        std::make_unique<Reservation>(budget, Usage{0, 0, sizeof(KirinoProgramProjection) + 64, 1});
+    result->reservation = std::move(allocation);
     auto &v = result->view;
     v.observation = observation;
     v.service = service;
@@ -107,8 +111,8 @@ static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoCloc
     v.lower_utc_witness = interval->lower_witness;
     v.upper_utc_witness = interval->upper_witness;
     int64_t begin = 0, end = 0;
-    if (checked_sub(interval->view.begin.value, e.clock_offset_us, begin) &&
-        checked_sub(interval->view.end.value, e.clock_offset_us, end)) {
+    if (checked_sub(interval->view.value.ts.begin.value, e.clock_offset_us, begin) &&
+        checked_sub(interval->view.value.ts.end.value, e.clock_offset_us, end)) {
       v.valid_begin = micros(begin);
       v.valid_end = micros(end);
       v.valid_begin.epoch = v.valid_end.epoch = e.native_epoch;
@@ -137,11 +141,13 @@ static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoCloc
     std::optional<uint16_t> applicable_onid;
     for (const auto &p : si->pf_history->publications) {
       if (same(p->observation, e.point.observation) && p->service.value == service.value &&
-          p->service.source.value == service.source.value && p->sid == e.sid && p->tsid == e.tsid &&
-          (!e.onid || p->onid == *e.onid) && p->receive_upper_us &&
+          p->service.source.value == service.source.value && p->sid == e.ts().sid &&
+          p->tsid == e.ts().tsid && (!e.ts().onid || p->onid == *e.ts().onid) &&
+          p->receive_upper_us &&
           ((p->interval_id == interval->view.id && *p->receive_upper_us <= source_time) ||
-           (p->interval_id < interval->view.id && p->offset < interval->view.first_pcr_offset))) {
-        if (!e.onid && applicable_onid && *applicable_onid != p->onid) {
+           (p->interval_id < interval->view.id &&
+            p->offset < interval->view.value.ts.first_pcr_offset))) {
+        if (!e.ts().onid && applicable_onid && *applicable_onid != p->onid) {
           v.state = KIRINO_PROJECTION_AMBIGUOUS;
           v.reason = KIRINO_PROJECTION_CONFLICT;
           return finish();
@@ -155,11 +161,11 @@ static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoCloc
     if (result->publication && result->publication->eit_pid != 0x27) {
       for (const auto &lost : si->pf_history->evicted_l)
         if (lost.service.value == service.value &&
-            lost.service.source.value == service.source.value && lost.sid == e.sid &&
-            lost.tsid == e.tsid && (!e.onid || lost.onid == *e.onid) &&
+            lost.service.source.value == service.source.value && lost.sid == e.ts().sid &&
+            lost.tsid == e.ts().tsid && (!e.ts().onid || lost.onid == *e.ts().onid) &&
             ((lost.interval_id == interval->view.id && lost.receive_upper_us <= source_time) ||
              (lost.interval_id < interval->view.id &&
-              lost.offset < interval->view.first_pcr_offset))) {
+              lost.offset < interval->view.value.ts.first_pcr_offset))) {
           v.state = KIRINO_PROJECTION_STALE;
           v.reason = KIRINO_PROJECTION_EVICTED;
           return finish();
@@ -176,8 +182,9 @@ static KirinoStatus project_program(const KirinoSISnapshot *si, const KirinoCloc
       return finish();
     }
     const auto &publication = *result->publication;
-    v.has_eit_pid = true;
-    v.eit_pid = publication.eit_pid;
+    v.program_source = {KIRINO_TRANSPORT_TS, 0x4e, {.ts = {publication.eit_pid}}};
+    v.program_subject = {
+        KIRINO_TRANSPORT_TS, {.ts = {publication.onid, publication.tsid, publication.sid}}, true};
     v.program_observed_offset = publication.offset;
     v.acquisition = {KIRINO_ACQUISITION_AVAILABLE, 0};
     for (const auto &p : si->roster->programs)

@@ -31,6 +31,9 @@ struct SourceTiming {
   MappingReceipt timestamp_receipt{}, extended_timestamp_receipt{};
   std::optional<uint32_t> sample_number;
   bool index_from_sample_number = false;
+  std::optional<Range> mpu_head;
+  bool ordinal_qualified = false;
+  bool initial_media_head = false;
 };
 
 struct ByteLimit {

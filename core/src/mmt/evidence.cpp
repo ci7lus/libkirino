@@ -109,7 +109,7 @@ void Catalog::accept_flow(const aribtlv::FlowBinding &value) {
   }
   replace(next->flows, std::move(binding),
           [&](const auto &old) { return old->context == context; });
-  current_ = std::move(next);
+  commit(std::move(next));
 }
 
 void Catalog::accept_ntp(const aribtlv::NtpObservation &value) {
@@ -131,7 +131,7 @@ void Catalog::accept_ntp(const aribtlv::NtpObservation &value) {
   observation->observed_offset = value.input_offset;
   auto next = updated_root(Change::clock);
   replace(next->ntp, std::move(observation), [&](const auto &old) { return old->flow == tuple; });
-  current_ = std::move(next);
+  commit(std::move(next));
 }
 
 void Catalog::accept_mpt(const aribtlv::MptSnapshot &value, KirinoServiceID id) {
@@ -206,7 +206,7 @@ void Catalog::accept_mpt(const aribtlv::MptSnapshot &value, KirinoServiceID id) 
   auto next = updated_root(Change::clock);
   replace(next->mpt_evidence, std::move(evidence),
           [&](const auto &old) { return old->id.value == id.value; });
-  current_ = std::move(next);
+  commit(std::move(next));
 }
 
 KirinoStatus Catalog::accept(const aribtlv::FlowBinding &value) {

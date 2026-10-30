@@ -54,8 +54,8 @@ KirinoCaption::resolve_time(const Pending &item, const KirinoCaptionFeedClock *c
   if (projected.state != KIRINO_PROJECTION_KNOWN)
     return {};
   if (item.physical_offset >= 0 &&
-      (uint64_t(item.physical_offset) < interval.view.first_pcr_offset ||
-       uint64_t(item.physical_offset) > interval.view.last_pcr_offset))
+      (uint64_t(item.physical_offset) < interval.view.value.ts.first_pcr_offset ||
+       uint64_t(item.physical_offset) > interval.view.value.ts.last_pcr_offset))
     return {};
   constexpr int64_t day = 86400000000LL, jst = 32400000000LL;
   int64_t local = 0;
@@ -79,7 +79,7 @@ KirinoCaption::resolve_time(const Pending &item, const KirinoCaptionFeedClock *c
   if (!checked_sub(target, interval.utc_upper_offset, lower) ||
       !checked_sub(target, interval.utc_lower_offset, upper))
     return {};
-  if (lower < interval.view.begin.value || upper > interval.view.end.value)
+  if (lower < interval.view.value.ts.begin.value || upper > interval.view.value.ts.end.value)
     return {};
   if (!checked_sub(lower, e.clock_offset_us, lower) ||
       !checked_sub(upper, e.clock_offset_us, upper))

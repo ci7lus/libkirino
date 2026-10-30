@@ -23,7 +23,8 @@ namespace kirino::timing {
 struct HeadMediaObservation {
   KirinoSourceID source;
   KirinoServiceID service;
-  uint16_t ts_service_id, pid;
+  uint16_t ts_service_id, ts_transport_stream_id;
+  KirinoTrackID track;
   size_t component_count;
   uint64_t physical_offset;
   KirinoTime time;
@@ -55,7 +56,7 @@ class RecordingOriginState {
   KirinoRecordingOrigin *publication_ = nullptr;
 
   struct Component {
-    uint16_t pid = 0;
+    KirinoTrackID track{};
     KirinoTime time{};
   };
 

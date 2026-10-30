@@ -57,6 +57,66 @@ static auto two_flow_wire(bool v6, bool reversed) {
   return wire;
 }
 
+static void actual_media_clock_binding_retains_distinct_observation_scopes() {
+  auto wire = mmt_evidence_fixture::compressed(
+      1, 0x60,
+      mmt_fixture::signalling_mmtp(1, 0, mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0),
+      1);
+  input_test::append(
+      wire, mmt_evidence_fixture::compressed(
+                1, 0x61,
+                mmt_fixture::signalling_mmtp(1, 0, mmt_package_fixture::video_mpt(101), 0x8000)));
+  for (uint32_t sequence : {1u, 2u, 3u}) {
+    const std::vector<uint8_t> nal = sequence == 2
+                                         ? std::vector<uint8_t>{0, 0, 0, 3, 0x26, 0x01, 0xac}
+                                         : std::vector<uint8_t>{0, 0, 0, 2, 0x46, 0x01};
+    input_test::append(wire,
+                       mmt_evidence_fixture::compressed(
+                           1, 0x61,
+                           mmt_fixture::mmtp_packet(0xf300, sequence, 100U << 16U, sequence == 1,
+                                                    mmt_fixture::mpu_payload(1, nal))));
+  }
+  input_test::pad_tlv(wire);
+  fixture::MemorySource memory(wire);
+  auto source = memory.source();
+  KirinoInput *input = nullptr;
+  CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input_owner(input,
+                                                                            kirino_input_release);
+  KirinoAnalysisConfig request{};
+  request.identity = input->identity;
+  request.transport = KIRINO_TRANSPORT_MMT;
+  request.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  request.observe_clock = true;
+  KirinoAnalysis *observer = nullptr;
+  CHECK_EQ(kirino_analysis_create(&request, &observer), KIRINO_OK);
+  std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> analysis(
+      observer, kirino_analysis_destroy);
+  KirinoDemuxConfig config{};
+  config.input = input;
+  config.observer = observer;
+  KirinoDemux *opened = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &opened), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(opened, kirino_demux_destroy);
+  KirinoPacket *created = nullptr;
+  CHECK_EQ(kirino_demux_next(opened, &created), KIRINO_OK);
+  std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> packet(created,
+                                                                         kirino_packet_release);
+  const auto stamp = kirino_packet_clock_stamp(created);
+  CHECK(stamp.evidence);
+  CHECK(stamp.time.valid);
+  CHECK_EQ(stamp.native_epoch, kirino_packet_view(created)->epoch);
+  KirinoAcquisitionSummary raw{};
+  CHECK_EQ(kirino_demux_query_analysis(opened, &raw), KIRINO_OK);
+  CHECK(raw.observation.acquisition_epoch !=
+        kirino_packet_view(created)->observation.acquisition_epoch);
+  demux.reset();
+  analysis.reset();
+  input_owner.reset();
+  CHECK(kirino_packet_clock_stamp(created).evidence);
+  CHECK_EQ(kirino_packet_clock_stamp(created).native_epoch, stamp.native_epoch);
+}
+
 static void optional_mmt_observation_does_not_gate_selected_media() {
   for (bool limited : {false, true})
     for (unsigned prior_state = 0; prior_state < 3; ++prior_state) {
@@ -416,7 +476,10 @@ static void public_dispatch_extracts_without_entering_ts_only_operations() {
   KirinoRecordingTimeInfo time{};
   CHECK_EQ(kirino_demux_time_info(raw, &time), KIRINO_UNSUPPORTED);
   KirinoClockSnapshot *clock = nullptr;
-  CHECK_EQ(kirino_demux_clock_snapshot(raw, &clock), KIRINO_UNSUPPORTED);
+  CHECK_EQ(kirino_demux_clock_snapshot(raw, &clock), KIRINO_OK);
+  CHECK(clock);
+  CHECK(!kirino_clock_snapshot_view(clock)->recording_origin.estimated_utc.valid);
+  kirino_clock_snapshot_release(clock);
   uint64_t late = 42;
   CHECK_EQ(kirino_demux_retirement_late_bytes(raw, &late), KIRINO_UNSUPPORTED);
   CHECK_EQ(late, 0u);
@@ -534,6 +597,7 @@ int main(int argc, char **argv) {
         public_dispatch_rejects_ts_dvr_binding();
       return 0;
     }
+    actual_media_clock_binding_retains_distinct_observation_scopes();
     classified_prefix_is_replayed_and_packets_survive_backend();
     mmt_compressed_admission_precedes_sample_reservation();
     optional_mmt_observation_does_not_gate_selected_media();

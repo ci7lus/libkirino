@@ -101,4 +101,17 @@ struct InformationCopyPlan {
     }
   }
 
+  mutating func clock(_ value: KirinoClockIntervalView) {
+    if value.kind == KIRINO_TRANSPORT_MMT { transport(value.value.mmt.service) }
+  }
+  mutating func clock(_ value: KirinoClockAnchorView) {
+    if value.kind == KIRINO_TRANSPORT_MMT {
+      bytes(16)
+      bytes(16)
+    }
+  }
+  mutating func clock(_ value: KirinoClockPointView) {
+    if value.kind == KIRINO_TRANSPORT_MMT { transport(value.value.mmt.track) }
+  }
+
 }

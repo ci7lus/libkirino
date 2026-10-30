@@ -597,7 +597,7 @@ KirinoStatus KirinoDemux::read_packet(KirinoPacket **output) {
         auto root = analysis->ts()->clocks->packet_evidence(
             uint64_t(packet->view.physical_offset), uint16_t(stream->id),
             uint64_t(native->pts) & ((uint64_t(1) << 33) - 1));
-        if (root && root->sid == selected_service)
+        if (root && root->ts().sid == selected_service)
           packet->clock = kirino::timing::bind_packet_clock(std::move(root), packet->view.pts,
                                                             packet->view.duration, epoch);
       }

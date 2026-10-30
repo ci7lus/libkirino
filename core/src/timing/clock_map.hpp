@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "clock_storage.hpp"
 #include "kirino/dvr.h"
 #include "kirino/timing.h"
 #include "si/si_internal.hpp"
@@ -54,24 +55,42 @@ KirinoTime micros(int64_t) noexcept;
 } // namespace kirino::timing
 
 struct KirinoClockJournalIdentity {
-  std::unique_ptr<kirino::analysis::Reservation> reservation;
+  kirino::timing::ClockReservation reservation;
 };
 
-struct KirinoClockEvidence : std::enable_shared_from_this<KirinoClockEvidence> {
-  std::unique_ptr<kirino::analysis::Reservation> reservation;
-  std::shared_ptr<const KirinoClockJournalIdentity> journal;
-  uint64_t retained_serial = 0;
-  KirinoClockPointView point{};
+namespace kirino::timing {
+struct MMTClockRoot;
+struct MMTClockHistory;
+struct MMTPFPublication;
+} // namespace kirino::timing
+
+struct TSClockPayload {
   uint16_t tsid = 0, sid = 0, pid = 0;
   std::optional<uint16_t> onid;
   uint64_t raw_pts = 0, pts_offset = 0;
+};
+
+struct KirinoClockEvidence : std::enable_shared_from_this<KirinoClockEvidence> {
+  kirino::timing::ClockAllocator budget;
+  kirino::timing::ClockReservation reservation;
+  std::shared_ptr<const KirinoClockJournalIdentity> journal;
+  uint64_t retained_serial = 0;
+  KirinoClockPointView point{};
+  std::variant<TSClockPayload, std::shared_ptr<const kirino::timing::MMTClockRoot>> source;
+
+  TSClockPayload &ts() { return std::get<TSClockPayload>(source); }
+
+  const TSClockPayload &ts() const { return std::get<TSClockPayload>(source); }
+
+  std::shared_ptr<const kirino::mmt::TrackConfiguration> media_configuration;
+  std::shared_ptr<const kirino::timing::MMTClockRoot> extended_mapping;
   int64_t begin_us = 0, end_us = 0, clock_offset_us = 0;
   uint64_t native_epoch = 0, presentation_epoch = 0;
   std::shared_ptr<const KirinoClockEvidence> origin;
 };
 
 struct KirinoClockSnapshot {
-  std::unique_ptr<kirino::analysis::Reservation> reservation;
+  kirino::timing::ClockReservation reservation;
   std::atomic<size_t> refs{1};
   KirinoClockSnapshotView view{};
   std::vector<kirino::timing::IntervalState> states;
@@ -79,16 +98,20 @@ struct KirinoClockSnapshot {
   std::vector<KirinoClockAnchorView> anchors;
   std::vector<std::shared_ptr<const KirinoClockEvidence>> evidence;
   std::vector<KirinoClockPointView> points;
-  std::shared_ptr<kirino::analysis::Budget> budget;
+  kirino::timing::ClockAllocator budget;
+  std::shared_ptr<const KirinoClockEvidence> media_scope_evidence;
+  std::shared_ptr<const kirino::timing::MMTClockRoot> recording_origin_keys;
+  uint64_t media_native_epoch = 0;
+  std::shared_ptr<const kirino::timing::MMTClockHistory> mmt_history;
 };
 
 struct KirinoPublishedInterval {
   kirino::timing::IntervalState state;
-  std::unique_ptr<kirino::analysis::Reservation> reservation;
+  kirino::timing::ClockReservation reservation;
 };
 
 struct KirinoClockPublication {
-  std::unique_ptr<kirino::analysis::Reservation> reservation;
+  kirino::timing::ClockReservation reservation;
   std::atomic<size_t> refs{1};
   KirinoObservationID observation{};
   uint64_t revision = 0, first_serial = 1, last_serial = 0;
@@ -97,15 +120,24 @@ struct KirinoClockPublication {
   KirinoRecordingOriginView recording_origin{};
   std::shared_ptr<const KirinoClockJournalIdentity> journal;
   std::vector<std::shared_ptr<const KirinoPublishedInterval>> intervals;
-  std::shared_ptr<kirino::analysis::Budget> budget;
+  std::shared_ptr<const KirinoClockEvidence> media_scope_evidence;
+  std::shared_ptr<const kirino::timing::MMTClockRoot> recording_origin_keys;
+  uint64_t media_native_epoch = 0;
+  std::shared_ptr<const kirino::timing::MMTClockHistory> mmt_history;
+  kirino::timing::ClockAllocator budget;
 };
 
 struct KirinoProgramProjection {
-  std::unique_ptr<kirino::analysis::Reservation> reservation;
+  kirino::timing::ClockReservation reservation;
   std::atomic<size_t> refs{1};
   KirinoProgramProjectionView view{};
   std::shared_ptr<const kirino::timing::PFPublication> publication;
   std::shared_ptr<const KirinoClockEvidence> evidence;
+  std::shared_ptr<const KirinoClockEvidence> media_scope_evidence;
+  std::shared_ptr<const kirino::timing::MMTClockRoot> recording_origin_keys;
+  uint64_t media_native_epoch = 0;
+  std::shared_ptr<const kirino::timing::MMTClockHistory> mmt_history;
+  std::shared_ptr<const kirino::timing::MMTPFPublication> mmt_publication;
 };
 
 namespace kirino::timing {

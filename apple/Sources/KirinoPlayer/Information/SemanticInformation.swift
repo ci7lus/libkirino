@@ -46,7 +46,7 @@ enum SemanticInformation {
       state: value.state, reason: value.reason, programAcquisition: value.programAcquisition,
       programAcquisitionReasons: value.programAcquisitionReasons,
       sourceOriginProven: value.sourceOriginProven,
-      eitPID: value.eitPID,
+      programSource: value.programSource, programSubject: value.programSubject,
       utcLowerOffset: offset(value.utcLower, from: value.presented),
       utcUpperOffset: offset(value.utcUpper, from: value.presented),
       validBegin: value.validBegin, validEnd: value.validEnd,

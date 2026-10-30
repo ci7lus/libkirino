@@ -204,6 +204,10 @@
         {
           "path": "dependencies/patches/libaribtlv/0011-arib-access-unit-order.patch",
           "sha256": "c7f7462701c63b72597aca7262ad5ac9959c4a142959631b24afdd84415c708c"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0012-received-mpu-head.patch",
+          "sha256": "57fcff2ed13d83ff95699c0fd182f5e3d217eb84b452d207496eb0e74af72b4d"
         }
       ],
       "configure": [

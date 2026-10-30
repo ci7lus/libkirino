@@ -1,35 +1,134 @@
 // SPDX-License-Identifier: MPL-2.0
+import Foundation
 import KirinoAppleBridge
 
-public struct ObservedClockInterval: Sendable {
-  public let id: UInt64
-  public let observation: AcquisitionIdentity
-  public let service: PlaybackServiceID
+public struct MMTSourcePoint: Sendable, Equatable {
+  /// Raw NTP timestamp with 32 bits each for whole and fractional seconds.
+  public let ntpTimestamp: UInt64
+  public let ticks: Int64
+  public let timescale: UInt32
+  init(_ v: KirinoMMTSourcePoint) {
+    ntpTimestamp = v.ntp32_32
+    ticks = v.ticks
+    timescale = v.timescale
+  }
+}
+public struct ClockInputRange: Sendable, Equatable {
+  public let begin, end: UInt64
+  init(_ v: KirinoClockInputRange) {
+    begin = v.begin
+    end = v.end
+  }
+}
+public struct TSClockInterval: Sendable {
   public let begin, end: PlaybackTime
   public let firstPCROffset, lastPCROffset: UInt64
-  public let tsPCRPID: UInt16
-  init(_ v: KirinoClockIntervalView) {
-    id = v.id
-    observation = AcquisitionIdentity(v.observation)
-    service = PlaybackServiceID(v.service)
+  public let pcrPID: UInt16
+  init(_ v: KirinoTSClockIntervalView) {
     begin = PlaybackTime(v.begin)
     end = PlaybackTime(v.end)
     firstPCROffset = v.first_pcr_offset
     lastPCROffset = v.last_pcr_offset
-    tsPCRPID = v.ts_pcr_pid
+    pcrPID = v.pcr_pid
   }
 }
-// Observed PES positions are not receipts of displayed or rendered media.
+public struct MMTClockInterval: Sendable {
+  public let service: ServiceTransport
+  public let routeGeneration: UInt64
+  public let begin, end: MMTSourcePoint
+  public let firstEvidenceOffset, lastEvidenceOffset: UInt64
+  init(_ v: KirinoMMTClockIntervalView, _ storage: InformationStorage?) {
+    service = ServiceTransport(v.service, storage: storage)
+    routeGeneration = v.route_generation
+    begin = MMTSourcePoint(v.begin)
+    end = MMTSourcePoint(v.end)
+    firstEvidenceOffset = v.first_evidence_offset
+    lastEvidenceOffset = v.last_evidence_offset
+  }
+}
+public enum ClockIntervalDetail: Sendable {
+  case unknown
+  case ts(TSClockInterval)
+  case mmt(MMTClockInterval)
+}
+public struct ObservedClockInterval: Sendable {
+  public let id: UInt64
+  public let observation: AcquisitionIdentity
+  public let service: PlaybackServiceID
+  public let detail: ClockIntervalDetail
+  init(_ v: KirinoClockIntervalView, storage: InformationStorage? = nil) {
+    id = v.id
+    observation = AcquisitionIdentity(v.observation)
+    service = PlaybackServiceID(v.service)
+    switch v.kind {
+    case KIRINO_TRANSPORT_TS: detail = .ts(TSClockInterval(v.value.ts))
+    case KIRINO_TRANSPORT_MMT: detail = .mmt(MMTClockInterval(v.value.mmt, storage))
+    default: detail = .unknown
+    }
+  }
+}
+public struct TSClockSource: Sendable {
+  public let transportStreamID, serviceID, pid: UInt16
+  public let rawPTS, ptsOffset: UInt64
+  init(_ v: KirinoTSClockSourceView) {
+    transportStreamID = v.transport_stream_id
+    serviceID = v.service_id
+    pid = v.pid
+    rawPTS = v.raw_pts
+    ptsOffset = v.pts_offset
+  }
+}
+public struct MMTClockSource: Sendable {
+  public let track: TrackTransport
+  public let pts, dts: MMTSourcePoint
+  public let inputRange, timestampReceipt, extendedTimestampReceipt, mpuHead: ClockInputRange
+  public let timestampPacketID, extendedTimestampPacketID: UInt16
+  public let timestampVersion, extendedTimestampVersion, leapIndicator: UInt8
+  public let appliedLeapCorrection: Int64
+  public let mpuSequence: UInt32
+  public let accessUnitIndex, configurationRevision: UInt64
+  public let ordinalQualified, initialMediaHead: Bool
+  init(_ v: KirinoMMTClockSourceView, _ storage: InformationStorage?) {
+    track = TrackTransport(v.track, storage: storage)
+    pts = MMTSourcePoint(v.pts)
+    dts = MMTSourcePoint(v.dts)
+    inputRange = ClockInputRange(v.input_range)
+    timestampReceipt = ClockInputRange(v.timestamp_receipt)
+    extendedTimestampReceipt = ClockInputRange(v.extended_timestamp_receipt)
+    mpuHead = ClockInputRange(v.mpu_head)
+    timestampPacketID = v.timestamp_packet_id
+    extendedTimestampPacketID = v.extended_timestamp_packet_id
+    timestampVersion = v.timestamp_version
+    extendedTimestampVersion = v.extended_timestamp_version
+    leapIndicator = v.leap_indicator
+    appliedLeapCorrection = v.applied_leap_correction
+    mpuSequence = v.mpu_sequence
+    accessUnitIndex = v.access_unit_index
+    configurationRevision = v.configuration_revision
+    ordinalQualified = v.ordinal_qualified
+    initialMediaHead = v.initial_media_head
+  }
+}
+public enum ClockSourceDetail: Sendable {
+  case unknown
+  case ts(TSClockSource)
+  case mmt(MMTClockSource)
+}
 public struct ObservedClockPoint: Sendable {
   public let observation: AcquisitionIdentity
+  public let mediaObservation: AcquisitionIdentity?
+  public let mediaConfigurationRevision: UInt64?
   public let service: PlaybackServiceID
   public let track: PlaybackTrackID
   public let intervalID, physicalOffset, acquisitionSequence: UInt64
   public let time, utcLower, utcUpper: PlaybackTime
   public let state: ProgramProjectionState
   public let reason: ProgramProjectionReason
-  init(_ v: KirinoClockPointView) {
+  public let detail: ClockSourceDetail
+  init(_ v: KirinoClockPointView, storage: InformationStorage? = nil) {
     observation = AcquisitionIdentity(v.observation)
+    mediaObservation = v.has_media_binding ? AcquisitionIdentity(v.media_observation) : nil
+    mediaConfigurationRevision = v.has_media_binding ? v.media_configuration_revision : nil
     service = PlaybackServiceID(v.service)
     track = PlaybackTrackID(v.track)
     intervalID = v.interval_id
@@ -40,6 +139,11 @@ public struct ObservedClockPoint: Sendable {
     utcUpper = PlaybackTime(v.utc_upper)
     state = ProgramProjectionState(rawValue: v.state.rawValue) ?? .unknown
     reason = ProgramProjectionReason(rawValue: v.reason.rawValue) ?? .noEvidence
+    switch v.kind {
+    case KIRINO_TRANSPORT_TS: detail = .ts(TSClockSource(v.value.ts))
+    case KIRINO_TRANSPORT_MMT: detail = .mmt(MMTClockSource(v.value.mmt, storage))
+    default: detail = .unknown
+    }
   }
 }
 public final class ClockInformationSnapshot: Sendable {
@@ -81,24 +185,34 @@ extension InformationExecutor {
     guard let handle = result.handle, let view = kirino_analysis_result_view(handle)?.pointee,
       let clock = view.clock, let v = kirino_clock_snapshot_view(clock)?.pointee
     else { return .init(observation: result.observation, state: availability) }
-    let bytes =
-      4096 + v.interval_count * (MemoryLayout<ObservedClockInterval>.stride * 3 + 128) + v
-      .anchor_count * (MemoryLayout<BroadcastClockWitness>.stride * 3 + 128) + v.point_count
-      * (MemoryLayout<ObservedClockPoint>.stride * 3 + 128)
+    var plan = InformationCopyPlan()
+    plan.content(ObservedClockInterval.self, count: v.interval_count)
+    plan.content(BroadcastClockWitness.self, count: v.anchor_count)
+    plan.content(ObservedClockPoint.self, count: v.point_count)
+    plan.transport(v.recording_origin.transport)
+    for item in buffer(v.intervals, v.interval_count) { plan.clock(item) }
+    for item in buffer(v.anchors, v.anchor_count) { plan.clock(item) }
+    for item in buffer(v.points, v.point_count) { plan.clock(item) }
+    let bytes = plan.bytes
     var raw: OpaquePointer?
     guard kirino_analysis_result_reserve_copied_bytes(handle, bytes, &raw) == KIRINO_OK, let raw
     else {
       return .init(observation: result.observation, revision: v.revision, state: .limited)
     }
+    let storage = InformationStorage(adopting: raw)
     let value = ClockInformationSnapshot(
       observation: AcquisitionIdentity(v.observation), revision: v.revision,
       state: InformationState(v.acquisition), reasons: v.acquisition.reasons,
       originObserved: v.origin_observed,
-      recordingStart: RecordingStartInformation(v.recording_origin),
-      intervals: buffer(v.intervals, v.interval_count).map(ObservedClockInterval.init),
-      anchors: buffer(v.anchors, v.anchor_count).map(BroadcastClockWitness.init),
-      points: buffer(v.points, v.point_count).map(ObservedClockPoint.init),
-      storage: InformationStorage(adopting: raw))
+      recordingStart: RecordingStartInformation(v.recording_origin, storage: storage),
+      intervals: buffer(v.intervals, v.interval_count).map {
+        ObservedClockInterval($0, storage: storage)
+      },
+      anchors: buffer(v.anchors, v.anchor_count).map {
+        BroadcastClockWitness($0, storage: storage)
+      },
+      points: buffer(v.points, v.point_count).map { ObservedClockPoint($0, storage: storage) },
+      storage: storage)
     cachedClock = value
     return value
   }

@@ -7,6 +7,12 @@ import XCTest
 @testable import KirinoPlayer
 
 final class SemanticInformationTests: XCTestCase {
+  func testMMTSourcePointPreservesNTPTimestamp() {
+    var native = KirinoMMTSourcePoint()
+    native.ntp32_32 = 0x8123_4567_89AB_CDEF
+    XCTAssertEqual(MMTSourcePoint(native).ntpTimestamp, native.ntp32_32)
+  }
+
   func testServiceSelectionChangesAreContentAndObservationChangesAreEvidence() {
     func input(_ selection: KirinoServiceSelectionInfo) -> InputInformationSnapshot {
       InputInformationSnapshot(
@@ -41,7 +47,8 @@ final class SemanticInformationTests: XCTestCase {
       validBegin: .init(value: 0, timescale: 1000, epoch: 1),
       validEnd: .init(value: 60000, timescale: 1000, epoch: 1),
       lowerUTCWitness: nil, upperUTCWitness: nil, programObservedOffset: 0,
-      sourceOriginProven: true, eitPID: 0x12, present: nil, following: nil)
+      sourceOriginProven: true, programSource: .ts(pid: 0x12), programSubject: .unknown,
+      present: nil, following: nil)
   }
   func testEvidenceChangesDoNotChangeContent() {
     var q = KirinoAcquisitionSummary()

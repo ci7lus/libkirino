@@ -22,7 +22,7 @@ typedef enum {
 
 typedef enum {
   KIRINO_RECORDING_REASON_NONE,
-  KIRINO_RECORDING_REASON_NO_TOT,
+  KIRINO_RECORDING_REASON_NO_UTC_ANCHOR,
   KIRINO_RECORDING_REASON_ORIGIN_PENDING,
   KIRINO_RECORDING_REASON_MAPPING_PENDING,
   KIRINO_RECORDING_REASON_HEAD_MISSING,
@@ -36,13 +36,13 @@ typedef enum {
 typedef struct {
   KirinoSourceID source;
   KirinoServiceID service;
-  uint16_t ts_service_id;
+  KirinoServiceTransportView transport;
   uint64_t revision, origin_identity, continuity_identity;
   bool head_coverage;
   KirinoTime media_origin;
   /* UTC uses Unix seconds, epoch zero. Both bounds are valid or neither is.
      The upper bound is exclusive. estimated_utc survives lost continuity. */
-  KirinoTime estimated_utc, lower_utc, upper_utc, tot_resolution;
+  KirinoTime estimated_utc, lower_utc, upper_utc, anchor_resolution;
   uint64_t first_anchor_offset;
   bool has_anchor;
   KirinoRecordingOriginState state;

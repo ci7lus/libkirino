@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import Foundation
 import KirinoAppleBridge
 
 public struct TSSignallingSubject: Sendable, Equatable {
@@ -67,9 +68,9 @@ public struct TSServiceInformation: Sendable, Equatable {
 }
 public struct MMTServiceInformation: Sendable, Equatable {
   public let context: MMTContext
-  public let packageID: [UInt8]
+  public let packageID: Data
   private let storage: InformationStorage?
-  init(context: MMTContext, packageID: [UInt8], storage: InformationStorage? = nil) {
+  init(context: MMTContext, packageID: Data, storage: InformationStorage? = nil) {
     self.context = context
     self.packageID = packageID
     self.storage = storage
@@ -94,10 +95,9 @@ public enum ServiceTransport: Sendable, Equatable {
       self = .mmt(
         .init(
           context: MMTContext(key.context, storage: storage),
-          packageID: Array(
-            UnsafeBufferPointer(
-              start: key.package_id.data,
-              count: key.package_id.size)), storage: storage))
+          packageID: informationData(
+            pointer: key.package_id.data, count: key.package_id.size, storage: storage),
+          storage: storage))
     default: self = .unknown
     }
   }

@@ -1120,23 +1120,27 @@ struct Parser::Impl final : aribtlv::Sink {
     header.parse_dependency_end = unit.parse_dependency_end;
     if (unit.source_timing) {
       const auto &source = *unit.source_timing;
-      header.source_timing =
-          SourceTiming{source.ntp,
-                       source.pts_offset,
-                       source.dts_offset,
-                       source.timescale,
-                       source.access_unit_index,
-                       source.leap_indicator,
-                       source.applied_leap_correction,
-                       {{source.timestamp_receipt.range.begin, source.timestamp_receipt.range.end},
-                        source.timestamp_receipt.source_packet_id,
-                        source.timestamp_receipt.table_version},
-                       {{source.extended_timestamp_receipt.range.begin,
-                         source.extended_timestamp_receipt.range.end},
-                        source.extended_timestamp_receipt.source_packet_id,
-                        source.extended_timestamp_receipt.table_version},
-                       source.sample_number,
-                       source.index_from_sample_number};
+      header.source_timing = SourceTiming{
+          source.ntp,
+          source.pts_offset,
+          source.dts_offset,
+          source.timescale,
+          source.access_unit_index,
+          source.leap_indicator,
+          source.applied_leap_correction,
+          {{source.timestamp_receipt.range.begin, source.timestamp_receipt.range.end},
+           source.timestamp_receipt.source_packet_id,
+           source.timestamp_receipt.table_version},
+          {{source.extended_timestamp_receipt.range.begin,
+            source.extended_timestamp_receipt.range.end},
+           source.extended_timestamp_receipt.source_packet_id,
+           source.extended_timestamp_receipt.table_version},
+          source.sample_number,
+          source.index_from_sample_number,
+          source.mpu_head ? std::optional<Range>{{source.mpu_head->begin, source.mpu_head->end}}
+                          : std::nullopt,
+          source.ordinal_qualified,
+          source.initial_media_head};
     }
     header.mpu_sequence_number = unit.mpu_sequence_number;
     header.subtitle_timing_mode = unit.subtitle_timing_mode;
@@ -1165,6 +1169,10 @@ Parser::Parser(KirinoObservationID observation, std::shared_ptr<catalog::Identit
 }
 
 Parser::~Parser() = default;
+
+void Parser::set_information_sink(InformationSink *sink) noexcept {
+  impl_->metadata.set_sink(sink);
+}
 
 KirinoStatus Parser::feed(std::span<const uint8_t> bytes, uint64_t offset) {
   return impl_->operation([&] {
@@ -1266,6 +1274,12 @@ KirinoAcquisitionItem Parser::program_state(const ProgramSubject &subject) const
 KirinoAcquisitionItem Parser::service_state(const TableSource &source) const {
   return impl_->metadata.service_state(source);
 }
+
+const catalog::Identities *Parser::identity_registry() const noexcept {
+  return impl_->identities.get();
+}
+
+uint64_t Parser::native_epoch() const noexcept { return impl_->clock.epoch(); }
 
 Diagnostics Parser::diagnostics() const { return impl_->diagnostics; }
 } // namespace kirino::mmt

@@ -50,7 +50,7 @@ static void seed_rejects_foreign_source_service_and_feed_started() {
   feed(consumer.get(), s);
   CHECK_EQ(kirino_analysis_seed_recording_origin(consumer.get(), p.get()), KIRINO_INVALID_DATA);
   producer.reset();
-  CHECK_EQ(kirino_recording_origin_view(p.get())->ts_service_id, 100);
+  CHECK_EQ(kirino_recording_origin_view(p.get())->transport.value.ts.service_id, 100);
 }
 
 static void shared_publication_budget() {
@@ -109,13 +109,52 @@ static void late_tot_resolves_without_duration() {
   CHECK(!degraded.lower_utc.valid && !degraded.upper_utc.valid);
 }
 
+static void qualified_origin_transport_matches_actual_si_including_tsid_zero() {
+  for (uint16_t tsid : {42, 0}) {
+    auto a = analysis_clock();
+    Stream stream;
+    stream.add(0, section(0, tsid, 0, 0, 0, {0, 100, 0xe1, 0}));
+    stream.add(0x100, pmt());
+    stream.pcr(900000);
+    stream.pes(904500);
+    stream.pcr(909000);
+    stream.utc();
+    stream.pcr(918000);
+    feed(a.get(), stream);
+    const auto origin = query(a.get());
+    CHECK(origin.estimated_utc.valid);
+    CHECK(origin.head_coverage);
+    KirinoSISnapshot *raw = nullptr;
+    CHECK_EQ(kirino_analysis_snapshot(a.get(), 0, &raw), KIRINO_OK);
+    std::unique_ptr<KirinoSISnapshot, decltype(&kirino_si_snapshot_release)> si(
+        raw, kirino_si_snapshot_release);
+    const auto *snapshot = kirino_si_snapshot_view(raw);
+    CHECK_EQ(snapshot->service_count, 1u);
+    const auto &actual = snapshot->services[0];
+    CHECK_EQ(actual.transport.value.ts.transport_stream_id, tsid);
+    CHECK_EQ(origin.service.value, actual.id.value);
+    CHECK_EQ(origin.transport.kind, actual.transport.kind);
+    CHECK_EQ(origin.transport.value.ts.service_id, actual.transport.value.ts.service_id);
+    CHECK_EQ(origin.transport.value.ts.transport_stream_id,
+             actual.transport.value.ts.transport_stream_id);
+  }
+}
+
 static void interval_arithmetic_pending_and_restoration() {
   auto a = analysis_clock();
   auto &r = a->ts()->recording_origin;
   auto v = query(a.get());
   KirinoServiceID service{v.source, 42};
-  kirino::timing::HeadMediaObservation head{
-      v.source, service, 100, 0x101, 1, 0, {100, 10, 0, true}, v.continuity_identity, true};
+  kirino::timing::HeadMediaObservation head{v.source,
+                                            service,
+                                            100,
+                                            42,
+                                            {v.source, 0x101},
+                                            1,
+                                            0,
+                                            {100, 10, 0, true},
+                                            v.continuity_identity,
+                                            true};
   r.observe_head_media(head);
   kirino::timing::TOTObservation tot{
       v.source, service, 500, {100, 1, 0, true}, v.continuity_identity, true};
@@ -188,11 +227,27 @@ static void invalid_and_overflow_observations() {
   auto &r = a->ts()->recording_origin;
   auto v = query(a.get());
   KirinoServiceID service{v.source, 42};
-  r.observe_head_media(
-      {v.source, service, 101, 0x101, 1, 0, {1, 1, 0, true}, v.continuity_identity, true});
+  r.observe_head_media({v.source,
+                        service,
+                        101,
+                        42,
+                        {v.source, 0x101},
+                        1,
+                        0,
+                        {1, 1, 0, true},
+                        v.continuity_identity,
+                        true});
   CHECK(!query(a.get()).media_origin.valid);
-  r.observe_head_media(
-      {v.source, service, 100, 0x101, 1, 0, {1, 1, 0, true}, v.continuity_identity, true});
+  r.observe_head_media({v.source,
+                        service,
+                        100,
+                        42,
+                        {v.source, 0x101},
+                        1,
+                        0,
+                        {1, 1, 0, true},
+                        v.continuity_identity,
+                        true});
   r.observe_tot({v.source, service, 500, {100, 1, 0, false}, v.continuity_identity, true});
   CHECK(!query(a.get()).has_anchor);
   r.observe_tot({v.source, service, 500, {INT64_MAX, 1, 0, true}, v.continuity_identity, true});
@@ -204,8 +259,16 @@ static void degraded_publication_restores_original_evidence_after_seed() {
   auto &r = a->ts()->recording_origin;
   auto v = query(a.get());
   KirinoServiceID service{v.source, 42};
-  r.observe_head_media(
-      {v.source, service, 100, 0x101, 1, 0, {10, 1, 0, true}, v.continuity_identity, true});
+  r.observe_head_media({v.source,
+                        service,
+                        100,
+                        42,
+                        {v.source, 0x101},
+                        1,
+                        0,
+                        {10, 1, 0, true},
+                        v.continuity_identity,
+                        true});
   r.observe_tot({v.source, service, 500, {100, 1, 0, true}, v.continuity_identity, true});
   r.observe_clock_relation(
       {v.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, v.continuity_identity});
@@ -284,6 +347,7 @@ int main() {
   seed_rejects_foreign_source_service_and_feed_started();
   shared_publication_budget();
   late_tot_resolves_without_duration();
+  qualified_origin_transport_matches_actual_si_including_tsid_zero();
   interval_arithmetic_pending_and_restoration();
   probe_tail_does_not_claim_head();
   headers_before_first_pcr_allow_media_origin();

@@ -10,21 +10,15 @@ extern "C" KirinoClockStamp kirino_packet_clock_stamp(const KirinoPacket *p) {
 }
 
 extern "C" KirinoStatus kirino_demux_clock_snapshot(KirinoDemux *d, KirinoClockSnapshot **out) {
-  if (d && d->mmt) {
-    if (out)
-      *out = nullptr;
-    return out ? KIRINO_UNSUPPORTED : KIRINO_INVALID_DATA;
-  }
+  if (d && d->mmt)
+    return d->mmt->clock_snapshot(out);
   return kirino_analysis_clock_snapshot(d ? d->analysis.get() : nullptr, out);
 }
 
 extern "C" KirinoStatus kirino_demux_clock_publication(KirinoDemux *d,
                                                        KirinoClockPublication **out) {
-  if (d && d->mmt) {
-    if (out)
-      *out = nullptr;
-    return out ? KIRINO_UNSUPPORTED : KIRINO_INVALID_DATA;
-  }
+  if (d && d->mmt)
+    return d->mmt->clock_publication(out);
   return kirino_analysis_clock_publication(d ? d->analysis.get() : nullptr, out);
 }
 

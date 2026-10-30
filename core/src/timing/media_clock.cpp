@@ -12,15 +12,16 @@ std::shared_ptr<const KirinoClockEvidence>
 bound(const std::shared_ptr<const KirinoClockEvidence> &parent, int64_t begin, int64_t end,
       int64_t offset, uint64_t native, uint64_t presentation) {
   try {
+    const auto bytes = sizeof(KirinoClockEvidence) + clock_allocation_overhead;
+    auto allocation = reserve_clock(parent->budget, {0, bytes, bytes, 0});
     auto out = std::make_shared<KirinoClockEvidence>();
+    out->budget = parent->budget;
+    out->reservation = std::move(allocation);
     out->origin = parent->origin ? parent->origin : parent;
     out->point = parent->point;
-    out->tsid = parent->tsid;
-    out->sid = parent->sid;
-    out->pid = parent->pid;
-    out->onid = parent->onid;
-    out->raw_pts = parent->raw_pts;
-    out->pts_offset = parent->pts_offset;
+    out->source = parent->source;
+    out->media_configuration = parent->media_configuration;
+    out->extended_mapping = parent->extended_mapping;
     out->begin_us = begin;
     out->end_us = end;
     out->clock_offset_us = offset;
@@ -28,11 +29,10 @@ bound(const std::shared_ptr<const KirinoClockEvidence> &parent, int64_t begin, i
     out->presentation_epoch = presentation;
     out->point.stamp = {out.get(), micros(begin), native, presentation};
     out->point.stamp.time.epoch = native;
-    out->reservation = std::make_unique<Reservation>(
-        parent->reservation->budget, kirino::analysis::Usage{0, sizeof(KirinoClockEvidence) + 64,
-                                                             sizeof(KirinoClockEvidence) + 64, 0});
     return out;
   } catch (const kirino::analysis::Limit &) {
+    return {};
+  } catch (const std::bad_alloc &) {
     return {};
   }
 }

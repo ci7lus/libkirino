@@ -236,6 +236,14 @@ public:
   std::vector<ScopeReceipt> scope_receipts;
 };
 
+struct InformationSink {
+  virtual void published(const Information &) noexcept = 0;
+
+  virtual void program_received(const Information &, const ScopeReceipt &) noexcept {}
+
+  virtual ~InformationSink() = default;
+};
+
 struct InformationState {
   uint64_t revision = 0;
   uint64_t unsupported_program_sections = 0;

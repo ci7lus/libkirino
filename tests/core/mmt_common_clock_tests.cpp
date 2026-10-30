@@ -1,0 +1,794 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "check.hpp"
+#include "input/input_internal.hpp"
+#include "kirino/demux.h"
+#include "mmt/parser.hpp"
+#include "mmt_evidence_fixture.hpp"
+#include "mmt_fixture.hpp"
+#include "mmt_information_fixture.hpp"
+#include "mmt_package_fixture.hpp"
+#include "timing/mmt_clock_journal.hpp"
+#include "ts_fixture.hpp"
+#include <iostream>
+using namespace kirino;
+using Bytes = std::vector<uint8_t>;
+
+namespace {
+void append(Bytes &a, const Bytes &b) { a.insert(a.end(), b.begin(), b.end()); }
+
+constexpr uint64_t anchor_seconds = UINT64_C(2959472702);
+
+Bytes audio_mpt(uint64_t anchor, uint32_t timescale = 60000, uint8_t version = 8,
+                uint32_t mpu = 1) {
+  Bytes descriptors;
+  mmt_fixture::descriptor(descriptors, 0x8011, {1, 0x10});
+  mmt_fixture::descriptor(descriptors, 0x8014, {0xf3, 3, 1, 0x10, 0x11, 0xff, 0x5f, 'j', 'p', 'n'});
+  mmt_fixture::timing_descriptors(descriptors, mpu, timescale, 4, anchor);
+  Bytes body{0xfc, 2, 0, 101, 0, 0, 1};
+  mmt_fixture::asset(body, 0xf310, "mp4a", descriptors);
+  Bytes table{0x20, version};
+  mmt_fixture::append_u16(table, body.size());
+  append(table, body);
+  return mmt_package_fixture::pa(table);
+}
+
+Bytes signal(const Bytes &message, uint16_t packet, uint32_t sequence, bool full = false,
+             uint8_t address = 1) {
+  return mmt_evidence_fixture::compressed(
+      1, full ? 0x60 : 0x61, mmt_fixture::signalling_mmtp(sequence, 0, message, packet), address);
+}
+
+Bytes headers(uint64_t anchor = (anchor_seconds << 32) | 0x80000000, bool plt = true) {
+  Bytes wire;
+  if (plt)
+    append(wire, signal(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0, 1, true));
+  append(wire, signal(audio_mpt(anchor), 0x8000, 1, !plt));
+  return wire;
+}
+
+Bytes media(uint32_t sequence = 1, bool rap = true, uint32_t mpu = 1) {
+  return mmt_evidence_fixture::compressed(
+      1, 0x61,
+      mmt_fixture::mmtp_packet(0xf310, sequence, 100U << 16, rap,
+                               mmt_fixture::mpu_payload(mpu, {0x11, 0x22}, 17)));
+}
+
+Bytes ntp(uint64_t timestamp, uint8_t control = 0x25, uint8_t sender = 1, bool destination = true,
+          uint8_t precision = 0xec) {
+  Bytes ip(96);
+  ip[0] = 0x60;
+  ip[5] = 56;
+  ip[6] = 17;
+  ip[8] = sender;
+  ip[24] = 0xff;
+  ip[25] = 2;
+  ip[38] = 1;
+  ip[39] = destination ? 1 : 2;
+  ip[41] = ip[43] = 123;
+  ip[45] = 56;
+  ip[48] = control;
+  ip[51] = precision; // Stratum zero is valid in this broadcast profile.
+  for (unsigned i = 0; i < 8; ++i)
+    ip[88 + i] = uint8_t(timestamp >> (56 - i * 8));
+  input_test::seal_udp_checksums(ip);
+  return mmt_fixture::tlv(2, ip);
+}
+
+Bytes pf(uint8_t version, uint16_t event, bool empty = false) {
+  Bytes wire;
+  for (unsigned number = 0; number < 2; ++number) {
+    auto message = mmt_fixture::mh_eit_message();
+    message[10] = uint8_t(0xc1 | version << 1);
+    message[11] = uint8_t(number);
+    message[19] = uint8_t(event >> 8);
+    message[20] = uint8_t(event);
+    if (number || empty)
+      message.resize(5 + 14 + 4);
+    mmt_information_fixture::seal(message);
+    append(wire, signal(message, 0xff02, version * 2 + number));
+  }
+  return wire;
+}
+
+struct Harness {
+  std::unique_ptr<KirinoSourceIdentity, decltype(&kirino_source_identity_release)> identity{
+      nullptr, kirino_source_identity_release};
+  std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> raw{nullptr,
+                                                                          kirino_analysis_destroy};
+  mmt::Budget budget;
+  std::unique_ptr<mmt::Parser> parser;
+  uint64_t offset = 0;
+
+  Harness() {
+    KirinoSourceIdentity *id = nullptr;
+    CHECK_EQ(kirino_source_identity_create(&id), KIRINO_OK);
+    identity.reset(id);
+    KirinoAnalysisConfig config{};
+    config.identity = id;
+    config.transport = KIRINO_TRANSPORT_MMT;
+    config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+    config.observe_clock = true;
+    KirinoAnalysis *analysis = nullptr;
+    CHECK_EQ(kirino_analysis_create(&config, &analysis), KIRINO_OK);
+    raw.reset(analysis);
+    KirinoObservationID observation{};
+    CHECK_EQ(next_acquisition(*id, observation), KIRINO_OK);
+    parser = std::make_unique<mmt::Parser>(observation, id->catalog, observation.acquisition_epoch,
+                                           budget);
+  }
+
+  void feed(Bytes wire) {
+    input_test::pad_tlv(wire);
+    CHECK_EQ(kirino_analysis_feed(raw.get(), wire.data(), wire.size(), offset), KIRINO_OK);
+    CHECK_EQ(parser->feed(wire, offset), KIRINO_OK);
+    offset += wire.size();
+  }
+
+  std::shared_ptr<const mmt::Sample> next() {
+    std::shared_ptr<const mmt::Sample> sample;
+    const auto status = parser->next(sample);
+    if (status != KIRINO_OK)
+      throw std::runtime_error("sample status " + std::to_string(status) + " at " +
+                               std::to_string(offset));
+    return sample;
+  }
+
+  std::shared_ptr<const KirinoClockEvidence> bind(const mmt::Sample &s) {
+    return raw->mmt()->bind_sample_clock(identity.get(), s, *parser, budget);
+  }
+
+  std::unique_ptr<KirinoClockSnapshot, decltype(&kirino_clock_snapshot_release)> clock() {
+    KirinoClockSnapshot *out = nullptr;
+    CHECK_EQ(kirino_analysis_clock_snapshot(raw.get(), &out), KIRINO_OK);
+    return {out, kirino_clock_snapshot_release};
+  }
+
+  std::unique_ptr<KirinoProgramProjection, decltype(&kirino_program_projection_release)>
+  project(const std::shared_ptr<const KirinoClockEvidence> &e,
+          std::optional<KirinoClockStamp> supplied = {}) {
+    KirinoSISnapshot *si = nullptr;
+    CHECK_EQ(kirino_analysis_snapshot(raw.get(), 0, &si), KIRINO_OK);
+    std::unique_ptr<KirinoSISnapshot, decltype(&kirino_si_snapshot_release)> owner(
+        si, kirino_si_snapshot_release);
+    auto c = clock();
+    KirinoProgramProjection *out = nullptr;
+    CHECK_EQ(kirino_program_project(si, c.get(), e->point.service,
+                                    supplied.value_or(timing::evidence_stamp(e)), &out),
+             KIRINO_OK);
+    return {out, kirino_program_projection_release};
+  }
+};
+
+void actual_5994_reordered_access_units_keep_native_generation() {
+  Bytes descriptors;
+  mmt_fixture::descriptor(descriptors, 0x8011, {0, 0});
+  Bytes basic;
+  mmt_fixture::append_u32(basic, 1);
+  mmt_fixture::append_u64(basic, anchor_seconds << 32);
+  mmt_fixture::descriptor(descriptors, 0x0001, basic);
+  Bytes extended{3};
+  mmt_fixture::append_u32(extended, 60000);
+  mmt_fixture::append_u16(extended, 1001);
+  mmt_fixture::append_u32(extended, 1);
+  extended.push_back(0);
+  mmt_fixture::append_u16(extended, 0);
+  extended.push_back(3);
+  for (uint16_t offset : {3003, 0, 0})
+    mmt_fixture::append_u16(extended, offset);
+  mmt_fixture::descriptor(descriptors, 0x8026, extended);
+  Bytes body{0xfc, 2, 0, 101, 0, 0, 1};
+  mmt_fixture::asset(body, 0xf300, "hev1", descriptors);
+  Bytes table{0x20, 8};
+  mmt_fixture::append_u16(table, body.size());
+  append(table, body);
+  auto wire = signal(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0, 1, true);
+  append(wire, signal(mmt_package_fixture::pa(table), 0x8000, 1));
+  uint32_t sequence = 0;
+  for (const Bytes &nal :
+       {Bytes{0, 0, 0, 2, 0x46, 1}, Bytes{0, 0, 0, 3, 0x26, 1, 0x80}, Bytes{0, 0, 0, 3, 2, 1, 0x80},
+        Bytes{0, 0, 0, 3, 2, 1, 0x80}, Bytes{0, 0, 0, 2, 0x46, 1}}) {
+    ++sequence;
+    append(wire, mmt_evidence_fixture::compressed(
+                     1, 0x61,
+                     mmt_fixture::mmtp_packet(0xf300, sequence, 100U << 16, sequence == 1,
+                                              mmt_fixture::mpu_payload(1, nal))));
+  }
+  Harness h;
+  h.feed(wire);
+  uint64_t epoch = 0;
+  unsigned i = 0;
+  for (int64_t pts : {3003, 1001, 2002}) {
+    auto sample = h.next();
+    auto clock = h.bind(*sample);
+    CHECK(clock);
+    if (!epoch)
+      epoch = sample->header.epoch;
+    CHECK_EQ(sample->header.epoch, epoch);
+    CHECK_EQ(sample->header.source_timing->pts_offset, pts);
+    CHECK_EQ(sample->header.source_timing->dts_offset, int64_t(i) * 1001);
+    CHECK_EQ(clock->point.value.mmt.pts.timescale, 60000u);
+    CHECK_EQ(clock->point.value.mmt.pts.ticks, pts);
+    ++i;
+  }
+}
+
+void actual_era_rollover_fraction_and_latest_unknown_clock() {
+  Harness h;
+  auto wire = headers(UINT64_C(0x80000000));
+  append(wire, ntp(UINT64_MAX - 1));
+  append(wire, ntp(0));
+  append(wire, media());
+  h.feed(wire);
+  auto sample = h.next();
+  auto e = h.bind(*sample);
+  CHECK(e);
+  auto c = h.clock();
+  auto projected = timing::project_mmt_clock(*e, *c->mmt_history, e->begin_us);
+  CHECK_EQ(projected.state, KIRINO_PROJECTION_KNOWN);
+  CHECK_EQ(projected.utc_lower.value, INT64_C(2085978496499999));
+  CHECK_EQ(e->point.value.mmt.pts.ntp32_32, UINT64_C(0x80000000));
+  h.feed(ntp(UINT64_C(1) << 32, 0xe5));
+  c = h.clock();
+  CHECK_EQ(timing::project_mmt_clock(*e, *c->mmt_history, e->begin_us).state,
+           KIRINO_PROJECTION_UNKNOWN);
+  Harness regression;
+  wire = headers();
+  append(wire, ntp((anchor_seconds << 32) | 0x80000000));
+  append(wire, ntp((anchor_seconds << 32) | 0x7fffffff));
+  append(wire, media());
+  regression.feed(wire);
+  sample = regression.next();
+  e = regression.bind(*sample);
+  CHECK(e);
+  c = regression.clock();
+  CHECK_EQ(timing::project_mmt_clock(*e, *c->mmt_history, e->begin_us).state,
+           KIRINO_PROJECTION_AMBIGUOUS);
+}
+
+void signed_precision_bounds_and_activation_are_not_exact_time() {
+  for (uint8_t precision : {uint8_t(0), uint8_t(0xec), uint8_t(43), uint8_t(127)}) {
+    Harness h;
+    auto wire = headers();
+    append(wire, ntp((anchor_seconds - 2) << 32, 0x25, 1, true, precision));
+    append(wire, pf(3, 0x1234));
+    append(wire, ntp((anchor_seconds - 1) << 32, 0x25, 1, true, precision));
+    append(wire, media());
+    h.feed(wire);
+    auto sample = h.next();
+    auto e = h.bind(*sample);
+    CHECK(e);
+    auto c = h.clock();
+    const auto point = timing::project_mmt_clock(*e, *c->mmt_history, e->begin_us);
+    if (precision == 43 || precision == 127) {
+      CHECK_EQ(point.state, KIRINO_PROJECTION_UNKNOWN);
+      continue;
+    }
+    CHECK_EQ(point.state, KIRINO_PROJECTION_KNOWN);
+    CHECK_EQ(point.utc_upper.value - point.utc_lower.value, precision ? 3 : 2000001);
+    auto projection = h.project(e);
+    if (precision) {
+      CHECK_EQ(projection->view.state, KIRINO_PROJECTION_KNOWN);
+      CHECK_EQ(projection->view.lower_utc_witness.value.mmt.precision_log2, -20);
+    } else
+      CHECK(projection->view.state != KIRINO_PROJECTION_KNOWN);
+  }
+}
+
+void signalling_completion_brackets_are_after_interleaved_ntp() {
+  Harness h;
+  auto wire = headers();
+  append(wire, ntp((anchor_seconds - 2) << 32));
+  auto present = mmt_fixture::mh_eit_message();
+  mmt_information_fixture::seal(present);
+  append(wire, signal(present, 0xff02, 1));
+  auto following = mmt_fixture::mh_eit_message();
+  following[11] = 1;
+  following.resize(5 + 14 + 4);
+  mmt_information_fixture::seal(following);
+  const auto split = following.size() / 2;
+  append(wire, mmt_evidence_fixture::compressed(
+                   1, 0x61,
+                   mmt_fixture::signalling_mmtp(
+                       2, 0x40, Bytes(following.begin(), following.begin() + split), 0xff02)));
+  append(wire, ntp((anchor_seconds - 1) << 32));
+  append(wire, mmt_evidence_fixture::compressed(
+                   1, 0x61,
+                   mmt_fixture::signalling_mmtp(
+                       3, 0xc0, Bytes(following.begin() + split, following.end()), 0xff02)));
+  append(wire, media());
+  append(wire, ntp((anchor_seconds + 2) << 32));
+  h.feed(wire);
+  auto sample = h.next();
+  auto e = h.bind(*sample);
+  CHECK(e);
+  auto c = h.clock();
+  CHECK_EQ(c->mmt_history->programs.size(), 1u);
+  const auto &p = *c->mmt_history->programs[0];
+  CHECK(p.before && p.after);
+  CHECK(p.before->offset > p.offset);
+  CHECK(h.project(e)->view.state != KIRINO_PROJECTION_KNOWN);
+  auto repeated = pf(3, 0x1234);
+  append(repeated, ntp((anchor_seconds + 3) << 32));
+  append(repeated, signal(audio_mpt((anchor_seconds + 5) << 32, 60000, 9, 2), 0x8000, 2));
+  append(repeated, media(2, true, 2));
+  h.feed(repeated);
+  auto later = h.next();
+  auto bound = h.bind(*later);
+  CHECK(bound);
+  CHECK_EQ(h.project(bound)->view.state, KIRINO_PROJECTION_KNOWN);
+
+  Harness calendar;
+  wire = headers();
+  append(wire, ntp((anchor_seconds - 2) << 32));
+  auto tot = mmt_fixture::mh_tot_message();
+  tot[8] = 0xc0;
+  tot[9] = 0x79;
+  tot[10] = 0x12;
+  tot[11] = 0x45;
+  tot[12] = 0x02;
+  mmt_information_fixture::seal(tot);
+  const auto half = tot.size() / 2;
+  append(wire, mmt_evidence_fixture::compressed(
+                   1, 0x61,
+                   mmt_fixture::signalling_mmtp(1, 0x40, Bytes(tot.begin(), tot.begin() + half),
+                                                0xff03)));
+  append(wire, ntp((anchor_seconds - 1) << 32));
+  append(wire,
+         mmt_evidence_fixture::compressed(
+             1, 0x61,
+             mmt_fixture::signalling_mmtp(2, 0xc0, Bytes(tot.begin() + half, tot.end()), 0xff03)));
+  append(wire, ntp((anchor_seconds + 2) << 32));
+  append(wire, media());
+  calendar.feed(wire);
+  sample = calendar.next();
+  e = calendar.bind(*sample);
+  CHECK(e);
+  c = calendar.clock();
+  CHECK(c->mmt_history->calendar->before->offset > c->mmt_history->calendar->offset);
+  CHECK_EQ(timing::project_mmt_clock(*e, *c->mmt_history, e->begin_us).state,
+           KIRINO_PROJECTION_KNOWN);
+}
+
+void complete_empty_partial_and_evicted_programs_remain_distinct() {
+  Harness empty;
+  auto wire = headers();
+  append(wire, ntp((anchor_seconds - 2) << 32));
+  append(wire, pf(3, 1, true));
+  append(wire, ntp((anchor_seconds - 1) << 32));
+  append(wire, media());
+  empty.feed(wire);
+  auto sample = empty.next();
+  auto e = empty.bind(*sample);
+  CHECK(e);
+  CHECK_EQ(empty.project(e)->view.state, KIRINO_PROJECTION_ABSENT);
+  Harness partial;
+  wire = headers();
+  append(wire, ntp((anchor_seconds - 2) << 32));
+  append(wire, pf(3, 1));
+  append(wire, ntp((anchor_seconds - 1) << 32));
+  append(wire, media());
+  partial.feed(wire);
+  sample = partial.next();
+  e = partial.bind(*sample);
+  CHECK(e);
+  CHECK_EQ(partial.project(e)->view.state, KIRINO_PROJECTION_KNOWN);
+  auto section = mmt_fixture::mh_eit_message();
+  section[10] = 0xc9;
+  mmt_information_fixture::seal(section);
+  partial.feed(signal(section, 0xff02, 20));
+  CHECK_EQ(partial.project(e)->view.reason, KIRINO_PROJECTION_INCOMPLETE_PROGRAM);
+  Harness evicted;
+  wire = headers(((anchor_seconds - 2) << 32) | 0x80000000);
+  append(wire, ntp((anchor_seconds - 4) << 32));
+  append(wire, pf(3, 1));
+  append(wire, ntp((anchor_seconds - 3) << 32));
+  append(wire, media());
+  evicted.feed(wire);
+  sample = evicted.next();
+  e = evicted.bind(*sample);
+  CHECK(e);
+  CHECK_EQ(evicted.project(e)->view.state, KIRINO_PROJECTION_KNOWN);
+  evicted.feed(ntp(anchor_seconds << 32));
+  for (unsigned i = 0; i < 90; ++i)
+    evicted.feed(pf(uint8_t((i + 4) & 31), uint16_t(0x3000 + i)));
+  evicted.feed(ntp((anchor_seconds + 1) << 32));
+  auto old = evicted.project(e);
+  CHECK_EQ(old->view.state, KIRINO_PROJECTION_STALE);
+  CHECK_EQ(old->view.reason, KIRINO_PROJECTION_EVICTED);
+  wire = signal(audio_mpt((anchor_seconds + 3) << 32, 60000, 9, 2), 0x8000, 2);
+  append(wire, media(2, true, 2));
+  evicted.feed(wire);
+  sample = evicted.next();
+  auto current = evicted.bind(*sample);
+  CHECK(current);
+  auto latest = evicted.project(current);
+  CHECK_EQ(latest->view.state, KIRINO_PROJECTION_KNOWN);
+  CHECK_EQ(latest->view.present->event_id, 0x3000u + 89);
+}
+
+void actual_binding_and_owner_budget() {
+  Harness h;
+  auto wire = headers();
+  append(wire, media());
+  h.feed(wire);
+  auto sample = h.next();
+  auto e = h.bind(*sample);
+  CHECK(e);
+  CHECK(e->point.has_media_binding);
+  CHECK(e->point.observation.acquisition_epoch != e->point.media_observation.acquisition_epoch);
+  CHECK_EQ(e->point.value.mmt.pts.ntp32_32, (anchor_seconds << 32) | 0x80000000);
+  CHECK_EQ(e->point.value.mmt.pts.timescale, 60000u);
+  CHECK(e->point.value.mmt.ordinal_qualified);
+  auto raw = h.clock();
+  CHECK(!raw->view.origin_observed);
+  CHECK(!raw->view.recording_origin.media_origin.valid);
+  CHECK_EQ(raw->view.points[0].kind, KIRINO_TRANSPORT_MMT);
+  CHECK(!raw->view.points[0].stamp.time.valid);
+  CHECK(!raw->view.points[0].has_media_binding);
+  auto foreign = Harness{};
+  CHECK(!h.raw->mmt()->bind_sample_clock(foreign.identity.get(), *sample, *h.parser, h.budget));
+  auto foreign_wire = headers();
+  append(foreign_wire, media());
+  foreign.feed(foreign_wire);
+  auto foreign_sample = foreign.next();
+  CHECK(!h.raw->mmt()->bind_sample_clock(h.identity.get(), *foreign_sample, *foreign.parser,
+                                         foreign.budget));
+  auto header = sample->header;
+  ++header.source_timing->timestamp_receipt.range.begin;
+  std::shared_ptr<const mmt::Sample> damaged;
+  CHECK_EQ(mmt::Sample::copy(header, sample->configuration, {sample->payload, {}}, {}, h.budget,
+                             damaged),
+           KIRINO_OK);
+  CHECK(!h.bind(*damaged));
+  auto pressure =
+      h.budget.reserve(mmt::StorageKind::index, h.budget.available_bytes(mmt::StorageKind::index));
+  h.feed(media(2, false));
+  auto next = h.next();
+  CHECK(!h.bind(*next));
+  pressure.reset();
+  auto recovered = h.bind(*next);
+  CHECK(recovered);
+  auto owned =
+      timing::bind_media_clock(recovered, next->header.pts, {1, 1000, next->header.epoch, true},
+                               next->header.epoch, 55, true);
+  CHECK(owned);
+  const auto charged = h.budget.usage(mmt::StorageKind::index).bytes;
+  h.parser.reset();
+  h.raw.reset();
+  h.identity.reset();
+  sample.reset();
+  next.reset();
+  e.reset();
+  recovered.reset();
+  raw.reset();
+  CHECK_EQ(owned->point.value.mmt.track.value.mmt.package_id.data[1], 101u);
+  CHECK(h.budget.usage(mmt::StorageKind::index).bytes > 0);
+  owned.reset();
+  damaged.reset();
+  CHECK(h.budget.usage(mmt::StorageKind::index).bytes < charged);
+}
+
+void head_loss_duplicate_and_real_reacquisition() {
+  Harness h;
+  auto wire = headers();
+  append(wire, media(1, false));
+  h.feed(wire);
+  auto missing = h.next();
+  CHECK(!missing->header.source_timing->ordinal_qualified);
+  CHECK(!h.bind(*missing));
+  h.feed(media(2));
+  auto head = h.next();
+  CHECK(h.bind(*head));
+  CHECK_EQ(head->header.source_timing->access_unit_index, 0u);
+  auto duplicate = media(2);
+  append(duplicate, media(3, false));
+  h.feed(duplicate);
+  auto second = h.next();
+  CHECK_EQ(second->header.source_timing->access_unit_index, 1u);
+  CHECK(h.bind(*second));
+  h.feed(media(5, false));
+  auto gap = h.next();
+  CHECK(!gap->header.source_timing->ordinal_qualified);
+  CHECK(!h.bind(*gap));
+  h.feed(media(6));
+  auto reacquired = h.next();
+  CHECK(h.bind(*reacquired));
+  CHECK_EQ(reacquired->header.source_timing->access_unit_index, 0u);
+  CHECK(!h.bind(*head));
+  CHECK(head->header.source_timing->ordinal_qualified);
+  CHECK_EQ(head->header.source_timing->access_unit_index, 0u);
+}
+
+void current_roster_and_no_plt_authority() {
+  Harness h;
+  auto wire = headers((anchor_seconds << 32), false);
+  append(wire, media());
+  h.feed(wire);
+  auto sample = h.next();
+  CHECK(h.bind(*sample));
+  h.feed(signal(audio_mpt(anchor_seconds << 32, 90000, 9), 0x8000, 2));
+  CHECK(!h.bind(*sample));
+  Harness route;
+  auto initial = headers();
+  append(initial, media());
+  route.feed(initial);
+  auto old = route.next();
+  CHECK(route.bind(*old));
+  route.feed(signal(audio_mpt(anchor_seconds << 32, 60000, 9), 0x8000, 2, true, 2));
+  CHECK(!route.bind(*old));
+}
+
+void optional_clock_refusal_recovers_without_pinning_catalog_history() {
+  Harness h;
+  auto wire = headers();
+  append(wire, media());
+  h.feed(wire);
+  auto sample = h.next();
+  CHECK(h.bind(*sample));
+  auto budget = h.raw->budget();
+  const auto usage = budget->usage();
+  auto pressure = std::make_unique<analysis::Reservation>(
+      budget, analysis::Usage{0, budget->max_parsed - usage.parsed, 0, 0});
+  auto update = ntp((anchor_seconds - 2) << 32);
+  append(update, pf(3, 0x1234));
+  append(update, ntp((anchor_seconds - 1) << 32));
+  append(update, media(2, false));
+  h.feed(update);
+  auto next = h.next();
+  CHECK(h.bind(*next));
+  KirinoAcquisitionSummary summary{};
+  CHECK_EQ(kirino_analysis_query(h.raw.get(), &summary), KIRINO_OK);
+  CHECK_EQ(summary.terminal_status, KIRINO_OK);
+  CHECK(summary.clock_mapping.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
+  pressure.reset();
+  h.feed(ntp(anchor_seconds << 32));
+  auto e = h.bind(*next);
+  CHECK(e);
+  auto p = h.project(e);
+  CHECK(p->view.state != KIRINO_PROJECTION_KNOWN);
+  auto retained = h.clock();
+  for (unsigned i = 0; i < 90; ++i) {
+    auto pair = pf(uint8_t((i + 4) & 31), uint16_t(0x2000 + i));
+    h.feed(pair);
+    CHECK(h.budget.usage(mmt::StorageKind::catalog).objects < 100u);
+    CHECK_EQ(kirino_analysis_query(h.raw.get(), &summary), KIRINO_OK);
+    CHECK_EQ(summary.inventory.state, KIRINO_ACQUISITION_AVAILABLE);
+    CHECK_EQ(summary.events.state, KIRINO_ACQUISITION_AVAILABLE);
+  }
+  CHECK(retained->view.point_count);
+  CHECK_EQ(retained->view.points[0].value.mmt.pts.timescale, 60000u);
+  CHECK_EQ(kirino_analysis_query(h.raw.get(), &summary), KIRINO_OK);
+  CHECK_EQ(summary.terminal_status, KIRINO_OK);
+}
+
+void origin_requires_the_actual_initial_component_head() {
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    auto wire = headers();
+    if (mode == 1)
+      append(wire, media(1, false));
+    append(wire, media(mode == 1 ? 2 : 1));
+    append(wire, ntp(anchor_seconds << 32));
+    input_test::pad_tlv(wire);
+    if (mode == 2)
+      wire.insert(wire.begin(), 64, 0xaa);
+    fixture::MemorySource memory(wire);
+    if (mode == 2)
+      memory.position = 64;
+    auto source = memory.source();
+    KirinoDemux *opened = nullptr;
+    CHECK_EQ(kirino_demux_open(&source, nullptr, &opened), KIRINO_OK);
+    std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(opened,
+                                                                        kirino_demux_destroy);
+    KirinoPacket *raw_packet = nullptr;
+    CHECK_EQ(kirino_demux_next(opened, &raw_packet), KIRINO_OK);
+    std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> packet(raw_packet,
+                                                                           kirino_packet_release);
+    if (mode == 1) {
+      CHECK(!kirino_packet_clock_stamp(raw_packet).evidence);
+      packet.reset();
+      CHECK_EQ(kirino_demux_next(opened, &raw_packet), KIRINO_OK);
+      packet.reset(raw_packet);
+    }
+    CHECK(kirino_packet_clock_stamp(raw_packet).evidence);
+    KirinoClockPublication *raw_publication = nullptr;
+    CHECK_EQ(kirino_demux_clock_publication(opened, &raw_publication), KIRINO_OK);
+    std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)>
+        publication(raw_publication, kirino_clock_publication_release);
+    const auto *origin = kirino_clock_publication_recording_origin(raw_publication);
+    if (mode != 0) {
+      CHECK(!origin->head_coverage);
+      CHECK(!origin->estimated_utc.valid);
+    } else {
+      CHECK(origin->head_coverage);
+      CHECK(origin->estimated_utc.valid);
+    }
+    KirinoRecordingTimeInfo duration{};
+    CHECK_EQ(kirino_demux_time_info(opened, &duration), KIRINO_UNSUPPORTED);
+    CHECK(!duration.duration.valid);
+    CHECK(!duration.complete_input);
+    demux.reset();
+    packet.reset();
+    CHECK_EQ(origin->transport.value.mmt.package_id.data[1], 101u);
+  }
+  Harness unknown;
+  auto wire = mmt_evidence_fixture::compressed(
+      1, 0x60,
+      mmt_fixture::mmtp_packet(0xf310, 77, 100U << 16, false,
+                               mmt_fixture::mpu_payload(1, {0x11, 0x22})));
+  append(wire, headers());
+  append(wire, media());
+  unknown.feed(wire);
+  auto s = unknown.next();
+  CHECK(unknown.bind(*s));
+  CHECK(!s->header.source_timing->initial_media_head);
+}
+
+void media_native_retirement_without_a_new_bound_stamp_preserves_only_estimate() {
+  auto wire = headers();
+  append(wire, media());
+  append(wire, ntp(anchor_seconds << 32));
+  append(wire, mmt_fixture::tlv(0xff, Bytes(2048, 0xff)));
+  append(wire, media(3, false));
+  input_test::pad_tlv(wire);
+  fixture::MemorySource memory(wire);
+  auto source = memory.source();
+  KirinoDemux *opened = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, nullptr, &opened), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(opened, kirino_demux_destroy);
+  KirinoPacket *packet = nullptr;
+  CHECK_EQ(kirino_demux_next(opened, &packet), KIRINO_OK);
+  std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> first(packet,
+                                                                        kirino_packet_release);
+  auto stamp = kirino_packet_clock_stamp(packet);
+  CHECK(stamp.evidence);
+  KirinoClockPublication *published = nullptr;
+  CHECK_EQ(kirino_demux_clock_publication(opened, &published), KIRINO_OK);
+  std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> before(
+      published, kirino_clock_publication_release);
+  const auto origin = *kirino_clock_publication_recording_origin(published);
+  CHECK(origin.estimated_utc.valid);
+  CHECK_EQ(kirino_demux_next(opened, &packet), KIRINO_OK);
+  std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> second(packet,
+                                                                         kirino_packet_release);
+  CHECK(!kirino_packet_clock_stamp(packet).evidence);
+  CHECK(kirino_packet_view(packet)->epoch != stamp.native_epoch);
+  CHECK_EQ(kirino_demux_clock_publication(opened, &published), KIRINO_OK);
+  std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> after(
+      published, kirino_clock_publication_release);
+  const auto *degraded = kirino_clock_publication_recording_origin(published);
+  CHECK_EQ(degraded->estimated_utc.value, origin.estimated_utc.value);
+  CHECK(!degraded->lower_utc.valid);
+  CHECK_EQ(degraded->precision, KIRINO_RECORDING_PRECISION_DEGRADED);
+  KirinoSISnapshot *si = nullptr;
+  CHECK_EQ(kirino_demux_analysis_snapshot(opened, 0, &si), KIRINO_OK);
+  std::unique_ptr<KirinoSISnapshot, decltype(&kirino_si_snapshot_release)> information(
+      si, kirino_si_snapshot_release);
+  KirinoProgramProjection *projected = nullptr;
+  CHECK_EQ(kirino_program_project_publication(
+               si, published, kirino_packet_view(first.get())->service, stamp, &projected),
+           KIRINO_OK);
+  CHECK_EQ(kirino_program_projection_view(projected)->reason, KIRINO_PROJECTION_FOREIGN_SCOPE);
+  kirino_program_projection_release(projected);
+  demux.reset();
+  before.reset();
+  first.reset();
+  second.reset();
+  information.reset();
+  CHECK_EQ(degraded->transport.value.mmt.package_id.data[1], 101u);
+}
+
+void received_program_chronology_survives_one_feed() {
+  Harness h;
+  auto wire = headers();
+  append(wire, ntp((anchor_seconds - 2) << 32));
+  append(wire, pf(3, 0x1234));
+  append(wire, ntp((anchor_seconds - 1) << 32));
+  append(wire, media());
+  append(wire, ntp((anchor_seconds + 1) << 32));
+  append(wire, pf(4, 0x4321));
+  append(wire, ntp((anchor_seconds + 2) << 32));
+  h.feed(wire);
+  auto sample = h.next();
+  auto e = h.bind(*sample);
+  CHECK(e);
+  auto c = h.clock();
+  CHECK_EQ(c->mmt_history->programs.size(), 2u);
+  CHECK_EQ(c->mmt_history->ntp.size(), 4u);
+  auto p = h.project(e);
+  CHECK_EQ(p->view.state, KIRINO_PROJECTION_KNOWN);
+  CHECK(p->view.present);
+  CHECK_EQ(p->view.present->event_id, 0x1234u);
+  CHECK_EQ(p->view.program_source.kind, KIRINO_TRANSPORT_MMT);
+  CHECK_EQ(p->view.lower_utc_witness.value.mmt.era, 0);
+  CHECK(p->view.lower_utc_witness.value.mmt.has_era);
+  CHECK_EQ(p->view.utc_lower.value, INT64_C(750483902499999));
+  auto stamp = timing::evidence_stamp(e);
+  ++stamp.presentation_epoch;
+  CHECK_EQ(h.project(e, stamp)->view.reason, KIRINO_PROJECTION_FOREIGN_SCOPE);
+  stamp = timing::evidence_stamp(e);
+  ++stamp.native_epoch;
+  CHECK_EQ(h.project(e, stamp)->view.reason, KIRINO_PROJECTION_FOREIGN_SCOPE);
+  stamp = timing::evidence_stamp(e);
+  stamp.evidence = nullptr;
+  CHECK_EQ(h.project(e, stamp)->view.reason, KIRINO_PROJECTION_NO_EVIDENCE);
+  h.parser.reset();
+  h.raw.reset();
+  h.identity.reset();
+  c.reset();
+  sample.reset();
+  e.reset();
+  CHECK_EQ(std::string_view(reinterpret_cast<const char *>(p->view.present->details.mmt.title.raw),
+                            p->view.present->details.mmt.title.raw_size),
+           "録画された番組");
+  CHECK_EQ(p->view.present->event_id, 0x1234u);
+}
+
+void utc_profile_unknown_and_conflict_controls() {
+  for (unsigned control = 0; control < 6; ++control) {
+    Harness h;
+    auto wire = headers();
+    if (control != 0)
+      append(wire, ntp((anchor_seconds - 2) << 32,
+                       control == 1   ? 0xe5
+                       : control == 2 ? 0x24
+                                      : 0x25,
+                       1, control != 3));
+    append(wire, pf(3, 0x1234));
+    if (control != 0)
+      append(wire, ntp((anchor_seconds - 1) << 32, 0x25));
+    if (control == 4)
+      append(wire, ntp(anchor_seconds << 32, 0x25, 2));
+    if (control == 5) {
+      auto calendar = mmt_fixture::mh_tot_message();
+      mmt_information_fixture::seal(calendar);
+      append(wire, signal(calendar, 0xff03, 1));
+      append(wire, ntp(anchor_seconds << 32));
+    }
+    append(wire, media());
+    h.feed(wire);
+    auto sample = h.next();
+    auto e = h.bind(*sample);
+    CHECK(e);
+    auto p = h.project(e);
+    CHECK(p->view.state != KIRINO_PROJECTION_KNOWN);
+  }
+  Harness era;
+  auto wire = headers(UINT64_C(100) << 32);
+  append(wire, ntp(UINT64_C(99) << 32));
+  append(wire, media());
+  era.feed(wire);
+  auto sample = era.next();
+  auto e = era.bind(*sample);
+  CHECK(e);
+  auto c = era.clock();
+  const auto p = timing::project_mmt_clock(*e, *c->mmt_history, e->begin_us);
+  CHECK_EQ(p.state, KIRINO_PROJECTION_KNOWN);
+  CHECK_EQ(p.utc_lower.value, INT64_C(2085978595999999));
+}
+} // namespace
+
+int main() {
+  try {
+    actual_5994_reordered_access_units_keep_native_generation();
+    actual_era_rollover_fraction_and_latest_unknown_clock();
+    signed_precision_bounds_and_activation_are_not_exact_time();
+    signalling_completion_brackets_are_after_interleaved_ntp();
+    complete_empty_partial_and_evicted_programs_remain_distinct();
+    std::cerr << "binding ownership\n";
+    actual_binding_and_owner_budget();
+    std::cerr << "head qualification\n";
+    head_loss_duplicate_and_real_reacquisition();
+    std::cerr << "authority\n";
+    current_roster_and_no_plt_authority();
+    optional_clock_refusal_recovers_without_pinning_catalog_history();
+    origin_requires_the_actual_initial_component_head();
+    media_native_retirement_without_a_new_bound_stamp_preserves_only_estimate();
+    std::cerr << "chronology\n";
+    received_program_chronology_survives_one_feed();
+    std::cerr << "UTC controls\n";
+    utc_profile_unknown_and_conflict_controls();
+  } catch (const std::exception &e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+  }
+}

@@ -1,0 +1,406 @@
+--- a/include/aribtlv/types.hpp
++++ b/include/aribtlv/types.hpp
+@@ -614,6 +614,9 @@
+     MappingReceipt timestamp_receipt{}, extended_timestamp_receipt{};
+     std::optional<std::uint32_t> sample_number;
+     bool index_from_sample_number = false;
++    std::optional<InputRange> mpu_head;
++    bool ordinal_qualified = false;
++  bool initial_media_head = false;
+ };
+ 
+ struct AccessUnit {
+--- a/include/aribtlv/aribtlv.h
++++ b/include/aribtlv/aribtlv.h
+@@ -27,7 +27,7 @@
+ #define ARIBTLV_VERSION_PATCH 0
+ #define ARIBTLV_VERSION_INT \
+     ((ARIBTLV_VERSION_MAJOR << 16) | (ARIBTLV_VERSION_MINOR << 8) | ARIBTLV_VERSION_PATCH)
+-#define ARIBTLV_C_API_VERSION 4
++#define ARIBTLV_C_API_VERSION 5
+ 
+ typedef struct aribtlv_demuxer aribtlv_demuxer;
+ typedef struct aribtlv_duration_probe aribtlv_duration_probe;
+@@ -118,6 +118,8 @@
+     uint8_t has_sample_number;
+     uint32_t sample_number;
+     uint8_t index_from_sample_number;
++    uint8_t has_mpu_head, ordinal_qualified, initial_media_head;
++    aribtlv_input_range mpu_head;
+ } aribtlv_source_timing;
+ 
+ typedef struct aribtlv_access_unit {
+--- a/src/c_api.cpp
++++ b/src/c_api.cpp
+@@ -214,7 +214,12 @@
+                  source.source_timing->extended_timestamp_receipt.source_packet_id, source.source_timing->extended_timestamp_receipt.table_version},
+                 static_cast<std::uint8_t>(source.source_timing->sample_number.has_value()),
+                 source.source_timing->sample_number.value_or(0),
+-                static_cast<std::uint8_t>(source.source_timing->index_from_sample_number)} : aribtlv_source_timing{},
++                static_cast<std::uint8_t>(source.source_timing->index_from_sample_number),
++                static_cast<std::uint8_t>(source.source_timing->mpu_head.has_value()),
++                static_cast<std::uint8_t>(source.source_timing->ordinal_qualified),
++                static_cast<std::uint8_t>(source.source_timing->initial_media_head),
++                {source.source_timing->mpu_head.value_or(aribtlv::InputRange{}).begin,
++                 source.source_timing->mpu_head.value_or(aribtlv::InputRange{}).end}} : aribtlv_source_timing{},
+             static_cast<std::uint8_t>(source.random_access ? 1 : 0),
+             static_cast<std::uint8_t>(source.discontinuity ? 1 : 0),
+         };
+--- a/src/mmtp_parser.hpp
++++ b/src/mmtp_parser.hpp
+@@ -180,6 +180,10 @@
+         std::uint64_t restart_offset = 0;
+         std::optional<std::uint32_t> current_mpu_sequence;
+         std::size_t au_index = 0;
++        std::optional<InputRange> mpu_head;
++        bool ordinal_qualified = false;
++        std::optional<std::uint64_t> first_media_offset;
++        bool first_media_rap = false;
+         std::optional<std::int64_t> last_emitted_dts;
+         // TR-B39 Appendix 1 Chapter 2: mpu_presentation_time_leap_indicator
+         // transitions (1->0 insertion, 2->0 deletion) apply a persistent,
+@@ -360,6 +364,7 @@
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, MhSdtAssembly> mh_sdt_staging_;
+     aribtlv::storage::UnorderedMap<aribtlv::storage::String, aribtlv::storage::Vector<std::uint8_t>> committed_mh_ait_raw_;
+     std::optional<std::uint64_t> latest_full_ntp_;
++    bool unconfigured_media_seen_ = false;
+ };
+ 
+ } // namespace aribtlv::detail
+--- a/src/mmtp_parser.cpp
++++ b/src/mmtp_parser.cpp
+@@ -119,6 +119,7 @@
+ }
+ 
+ void MmtpParser::reset() {
++    unconfigured_media_seen_ = false;
+     release_all_states();
+     signalling_.clear();
+     tracks_.clear();
+@@ -143,6 +144,7 @@
+     finalize_hevc(track, track.pending_hevc.input_range.end);
+     if (track.subtitle.active) {
+         track.discontinuity = true;
++        track.ordinal_qualified = false;
+         on_error_(ErrorCode::MalformedInput, track.subtitle.input_range.begin, true,
+                   "dropped incomplete TTML subsample group at end of input");
+     }
+@@ -156,6 +158,7 @@
+     track.leap_examined_mpu.reset();
+     track.skipping_hevc_picture = false;
+     track.discontinuity = true;
++        track.ordinal_qualified = false;
+     if (track.info.kind == TrackKind::Video) track.wait_for_rap = true;
+ }
+ 
+--- a/src/mmtp_media_parser.cpp
++++ b/src/mmtp_media_parser.cpp
+@@ -91,6 +91,7 @@
+         track.media.data.clear();
+         track.media.state = FragmentState::Skipping;
+         track.discontinuity = true;
++        track.ordinal_qualified = false;
+         on_error_(ErrorCode::ResourceLimit, input_offset, true,
+                   "fragmented MFU exceeds configured access-unit limit");
+         return false;
+@@ -110,6 +111,7 @@
+     const std::size_t header_size = timed ? 14 : 4;
+     if (size < header_size) {
+         track.discontinuity = true;
++        track.ordinal_qualified = false;
+         on_error_(ErrorCode::MalformedInput, input_offset, true,
+                   "truncated timed/non-timed MFU header");
+         return;
+@@ -132,6 +134,7 @@
+         assembler.data.clear();
+         assembler.state = FragmentState::Skipping;
+         track.discontinuity = true;
++        track.ordinal_qualified = false;
+     }
+     assembler.last_packet_sequence = packet_sequence;
+ 
+@@ -140,6 +143,7 @@
+         if (assembler.state == FragmentState::Collecting) {
+             assembler.data.clear();
+             track.discontinuity = true;
++        track.ordinal_qualified = false;
+             on_error_(ErrorCode::Discontinuity, input_offset, true,
+                       "complete MFU interrupted a fragmented MFU");
+         }
+@@ -166,6 +170,7 @@
+             assembler.data.clear();
+             assembler.state = FragmentState::Skipping;
+             track.discontinuity = true;
++        track.ordinal_qualified = false;
+             on_error_(ErrorCode::MalformedInput, input_offset, true,
+                       "middle MFU fragment has no matching first fragment");
+             return;
+@@ -185,6 +190,7 @@
+             assembler.data.clear();
+             assembler.state = FragmentState::Idle;
+             track.discontinuity = true;
++        track.ordinal_qualified = false;
+             on_error_(ErrorCode::MalformedInput, input_offset, true,
+                       "last MFU fragment has no matching first fragment");
+             return;
+@@ -219,6 +225,7 @@
+                          pending.restart_offset, pending.sample_number);
+     } else {
+         track.discontinuity = true;
++        track.ordinal_qualified = false;
+         on_error_(ErrorCode::MalformedInput, pending.input_range.begin, true,
+                   "dropped HEVC access-unit prefix without a VCL NAL unit");
+     }
+@@ -236,6 +243,7 @@
+     if (track.info.codec == Codec::Hevc) {
+         if (size < 4 || static_cast<std::size_t>(read_be32(data)) != size - 4) {
+             track.discontinuity = true;
++        track.ordinal_qualified = false;
+             on_error_(ErrorCode::MalformedInput, input_offset, true,
+                       "HEVC MFU does not contain one bounded length-prefixed NAL unit");
+             return;
+@@ -243,6 +251,7 @@
+         const auto nal_size = size - 4;
+         if (nal_size < 2) {
+             track.discontinuity = true;
++        track.ordinal_qualified = false;
+             on_error_(ErrorCode::MalformedInput, input_offset, true,
+                       "HEVC NAL unit is shorter than its header");
+             return;
+@@ -266,8 +275,16 @@
+             pending = {};
+             track.skipping_hevc_picture = true;
+             track.discontinuity = true;
++        track.ordinal_qualified = false;
+             return;
+         }
++        if (random_access && (!track.mpu_head || track.mpu_head->begin != input_range.begin)) {
++            finalize_hevc(track, input_range.end);
++            track.au_index = 0;
++            track.last_emitted_dts.reset();
++            track.mpu_head = input_range;
++            track.ordinal_qualified = true;
++        }
+         const bool begins_access_unit = nal_type == 35 ||
+             (first_slice && pending.has_vcl) ||
+             ((nal_type == 32 || nal_type == 33 || nal_type == 34 || nal_type == 39) &&
+@@ -286,6 +303,7 @@
+             limits_.max_access_unit - pending.data.size() < nal_size + 3) {
+             pending = {};
+             track.discontinuity = true;
++        track.ordinal_qualified = false;
+             on_error_(ErrorCode::ResourceLimit, input_offset, true,
+                       "HEVC decoded access unit exceeds configured limit");
+             return;
+@@ -299,8 +317,16 @@
+     }
+ 
+     if (track.info.codec == Codec::AacLatm) {
++        if (random_access && (!track.mpu_head || track.mpu_head->begin != input_range.begin)) {
++            track.au_index = 0;
++            track.last_emitted_dts.reset();
++            track.mpu_head = input_range;
++            track.ordinal_qualified = true;
++        }
++
+         if (size > 0x1fff) {
+             track.discontinuity = true;
++        track.ordinal_qualified = false;
+             on_error_(ErrorCode::ResourceLimit, input_offset, true,
+                       "AAC AudioMuxElement exceeds the 13-bit LOAS length");
+             return;
+@@ -318,6 +344,7 @@
+ 
+     if (track.info.codec != Codec::Ttml || size < 7) {
+         track.discontinuity = true;
++        track.ordinal_qualified = false;
+         on_error_(ErrorCode::MalformedInput, input_offset, true,
+                   "truncated or unsupported TTML MFU");
+         return;
+@@ -333,6 +360,7 @@
+     if (data_type > 7 || subsample_number > last_subsample ||
+         (subsample_number == 0 && data_type != 0)) {
+         track.discontinuity = true;
++        track.ordinal_qualified = false;
+         on_error_(ErrorCode::UnsupportedFeature, input_offset, true,
+                   "unsupported TTML data type or invalid subsample number");
+         return;
+@@ -341,6 +369,7 @@
+     const std::size_t length_size = length_extended ? 4 : 2;
+     if (size - cursor < length_size) {
+         track.discontinuity = true;
++        track.ordinal_qualified = false;
+         on_error_(ErrorCode::MalformedInput, input_offset, true,
+                   "truncated TTML data length");
+         return;
+@@ -353,6 +382,7 @@
+         for (std::uint16_t index = 0; index < last_subsample; ++index) {
+             if (size - cursor < 1 + length_size) {
+                 track.discontinuity = true;
++        track.ordinal_qualified = false;
+                 on_error_(ErrorCode::MalformedInput, input_offset, true,
+                           "truncated TTML subsample information list");
+                 return;
+@@ -360,6 +390,7 @@
+             const auto listed_data_type = static_cast<std::uint8_t>(data[cursor] >> 4U);
+             if (listed_data_type > 7) {
+                 track.discontinuity = true;
++        track.ordinal_qualified = false;
+                 on_error_(ErrorCode::UnsupportedFeature, input_offset, true,
+                           "unsupported TTML resource data type");
+                 return;
+@@ -369,6 +400,7 @@
+     }
+     if (data_size > size - cursor || data_size > limits_.max_ttml_sample) {
+         track.discontinuity = true;
++        track.ordinal_qualified = false;
+         on_error_(data_size > limits_.max_ttml_sample
+                       ? ErrorCode::ResourceLimit : ErrorCode::MalformedInput,
+                   input_offset, true, "TTML subsample length exceeds bounds");
+@@ -380,6 +412,7 @@
+         subtitle.last_subsample != last_subsample || subtitle.mpu_sequence != mpu_sequence) {
+         if (subtitle.active) {
+             track.discontinuity = true;
++        track.ordinal_qualified = false;
+             on_error_(ErrorCode::Discontinuity, input_offset, true,
+                       "new TTML unit replaced an incomplete subsample group");
+         }
+@@ -410,6 +443,7 @@
+     if (total_size > limits_.max_ttml_sample) {
+         subtitle = {};
+         track.discontinuity = true;
++        track.ordinal_qualified = false;
+         on_error_(ErrorCode::ResourceLimit, input_offset, true,
+                   "reassembled TTML sample exceeds configured limit");
+         return;
+@@ -418,6 +452,7 @@
+         subtitle.subsamples[0]->data_type != 0) {
+         subtitle = {};
+         track.discontinuity = true;
++        track.ordinal_qualified = false;
+         on_error_(ErrorCode::MalformedInput, input_offset, true,
+                   "TTML subtitle group has no document in subsample zero");
+         return;
+@@ -475,6 +510,7 @@
+         au_index < extended->second.pts_offsets.size()) {
+         if (!extended->second.uniform_pts_offsets) {
+             track.discontinuity = true;
++        track.ordinal_qualified = false;
+             on_error_(ErrorCode::UnsupportedFeature, input_offset, true,
+                       "dropped access unit: pts_offset_type 2 supplied a non-uniform "
+                       "pts_offset, which needs the bitstream presentation order that "
+@@ -490,6 +526,7 @@
+         pts_offset = dts_offset + extended->second.dts_pts_offsets[au_index];
+         if (track.last_emitted_dts.has_value() && dts_offset < *track.last_emitted_dts) {
+             track.discontinuity = true;
++        track.ordinal_qualified = false;
+             on_error_(ErrorCode::MalformedInput, input_offset, true,
+                       "dropped access unit with a decreasing decode timestamp inside an MPU");
+             return;
+@@ -514,7 +551,8 @@
+             pts_offset, dts_offset, extended->second.declared_timescale,
+             au_index, extended->second.leap_indicator, track.leap_ntp_offset,
+             timestamp->second.receipt, extended->second.receipt, sample_number,
+-            false};
++            false, track.mpu_head, track.ordinal_qualified,
++            track.first_media_rap && !unconfigured_media_seen_ && track.mpu_head && track.first_media_offset == track.mpu_head->begin};
+         // Deliberately corrects unit.source_ntp too, not just the media
+         // timeline: TR-B39 Appendix 1 section 2.1 documents this model as
+         // leaving the receiver a full second "asynchronous with respect to
+@@ -527,6 +565,7 @@
+         const auto delivery = track.delivery_timestamps.find(mpu_sequence);
+         if (delivery == track.delivery_timestamps.end()) {
+             track.discontinuity = true;
++        track.ordinal_qualified = false;
+             on_error_(ErrorCode::Discontinuity, input_offset, true,
+                       "dropped TTML sample without a delivery timestamp");
+             return;
+@@ -538,6 +577,7 @@
+         ntp = expand_short_ntp(delivery->second, *latest_full_ntp_);
+     } else {
+         track.discontinuity = true;
++        track.ordinal_qualified = false;
+         on_error_(ErrorCode::Discontinuity, input_offset, true,
+                   "dropped access unit without a matching timestamp descriptor");
+         return;
+@@ -714,6 +754,11 @@
+                            const std::size_t size, const InputRange input_range,
+                            const PacketExtensions& extensions) {
+     const auto input_offset = input_range.begin;
++    const bool configured = tracks_.find(packet_id) != tracks_.end() || data_assets_.find(packet_id) != data_assets_.end() ||
++        std::any_of(packages_.begin(), packages_.end(), [&](const auto& package) {
++            return package.second.tracks.find(packet_id) != package.second.tracks.end();
++        });
++    if (!configured) unconfigured_media_seen_ = true;
+     if (size < 8) {
+         on_error_(ErrorCode::MalformedInput, input_offset, true,
+                   "truncated MMTP MPU payload");
+@@ -788,6 +833,12 @@
+     const auto [packet_sequence, delivery_timestamp, mpu_sequence, fragmentation,
+         timed, aggregation, random_access, initial_body, initial_body_size, input_range] = payload;
+     const auto input_offset = input_range.begin;
++    if (track.media.state != FragmentState::Initial &&
++        packet_sequence == track.media.last_packet_sequence) return;
++    if (!track.first_media_offset) {
++        track.first_media_offset = input_offset;
++        track.first_media_rap = random_access && (fragmentation == 0 || fragmentation == 1);
++    }
+     track.delivery_timestamps[mpu_sequence] = delivery_timestamp;
+     while (track.delivery_timestamps.size() > 32) {
+         track.delivery_timestamps.erase(track.delivery_timestamps.begin());
+@@ -795,6 +846,7 @@
+ 
+     if (aggregation && fragmentation != 0) {
+         track.discontinuity = true;
++        track.ordinal_qualified = false;
+         on_error_(ErrorCode::MalformedInput, input_offset, true,
+                   "aggregated MPU payload is also fragmented");
+         return;
+@@ -806,15 +858,20 @@
+             if (!track.wait_for_rap && previous != track.extended_timestamps.end() &&
+                 track.au_index != previous->second.dts_pts_offsets.size()) {
+                 track.discontinuity = true;
++        track.ordinal_qualified = false;
+                 on_error_(ErrorCode::Discontinuity, input_offset, true,
+                           "MPU access-unit count disagrees with its timestamp descriptor");
+             }
+             if (mpu_sequence != *track.current_mpu_sequence + 1U) track.discontinuity = true;
++        track.ordinal_qualified = false;
+             if (track.subtitle.active) {
+                 track.subtitle = {};
+                 track.discontinuity = true;
++        track.ordinal_qualified = false;
+             }
+         }
++        track.ordinal_qualified = false;
++        track.mpu_head.reset();
+         track.current_mpu_sequence = mpu_sequence;
+         track.au_index = 0;
+         track.last_emitted_dts.reset();
+@@ -833,6 +890,7 @@
+     while (body_size != 0) {
+         if (body_size < 2) {
+             track.discontinuity = true;
++        track.ordinal_qualified = false;
+             on_error_(ErrorCode::MalformedInput, input_offset, true,
+                       "truncated aggregated MFU length");
+             return;
+@@ -842,6 +900,7 @@
+         body_size -= 2;
+         if (unit_size > body_size) {
+             track.discontinuity = true;
++        track.ordinal_qualified = false;
+             on_error_(ErrorCode::MalformedInput, input_offset, true,
+                       "aggregated MFU length exceeds MPU payload");
+             return;
+--- a/tests/c_api_tests.c
++++ b/tests/c_api_tests.c
+@@ -40,7 +40,7 @@
+     CHECK(state.errors > 0 && state.callback_valid);
+     CHECK(aribtlv_demuxer_select_track(demuxer, (aribtlv_track_kind)99, 1) ==
+           ARIBTLV_ERROR_INVALID_ARGUMENT);
+-    CHECK(ARIBTLV_C_API_VERSION == 4);
++    CHECK(ARIBTLV_C_API_VERSION == 5);
+     aribtlv_transport_context context = {0};
+     context.kind = ARIBTLV_CONTEXT_HCFB;
+     context.value.hcfb_cid = 4095;

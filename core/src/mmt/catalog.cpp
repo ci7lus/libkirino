@@ -242,7 +242,7 @@ void Catalog::remember_scope(ProgramSubject key, uint8_t version, uint8_t mask, 
       return;
   auto next = updated_root();
   apply_scope(*next, key, version, mask, offset);
-  current_ = std::move(next);
+  commit(std::move(next));
 }
 
 std::shared_ptr<Information> Catalog::prepare_membership() { return updated_root(); }
@@ -271,13 +271,19 @@ void Catalog::stage_inventory(Information &next, std::shared_ptr<const Inventory
   });
 }
 
+void Catalog::commit(std::shared_ptr<const Information> next) noexcept {
+  current_ = std::move(next);
+  if (sink_ && current_)
+    sink_->published(*current_);
+}
+
 void Catalog::commit_membership(std::shared_ptr<const Information> next) noexcept {
   if (current_ && current_->inventory && next->inventory)
     for (const auto &service : current_->inventory->services)
       if (std::none_of(next->inventory->services.begin(), next->inventory->services.end(),
                        [&](const auto &entry) { return entry.id.value == service.id.value; }))
         mpt_issues_.published(service.id.value);
-  current_ = std::move(next);
+  commit(std::move(next));
   refresh_state();
 }
 
@@ -360,6 +366,7 @@ void Catalog::accept_section(const aribtlv::MhEitSection &value) {
   const auto generation = route_generation(current_.get(), key.source.context);
   if (pending.active && pending.route_generation != generation) {
     pending.slots = {};
+    pending.repeat_mask = 0;
     pending.active = pending.conflict = pending.limited = pending.unsupported = false;
   }
   if (value.events.size() > 1) {
@@ -385,13 +392,21 @@ void Catalog::accept_section(const aribtlv::MhEitSection &value) {
     }
     if (pending.version == value.version && !pending.unsupported)
       pending.limited = false;
-    remember_scope(key, value.version, uint8_t(1u << value.section_number), value.input_offset);
+    pending.repeat_mask |= uint8_t(1u << value.section_number);
+    if (pending.repeat_mask == 3) {
+      pending.repeat_mask = 0;
+      remember_scope(key, value.version, 3, value.input_offset);
+      if (sink_ && current_)
+        sink_->program_received(*current_, {key, value.version, 3, generation, value.input_offset});
+    } else
+      remember_scope(key, value.version, uint8_t(1u << value.section_number), value.input_offset);
     return;
   }
   if ((pending.conflict || pending.unsupported) && pending.version == value.version)
     return;
   if (!pending.active || pending.version != value.version) {
     pending.slots = {};
+    pending.repeat_mask = 0;
     pending.version = value.version;
     pending.last = value.last_section_number;
     pending.route_generation = generation;
@@ -436,7 +451,7 @@ void Catalog::accept_section(const aribtlv::MhEitSection &value) {
   replace(next->programs, std::shared_ptr<const PresentFollowing>(pair),
           [&](const auto &item) { return item->subject == key; });
   apply_scope(*next, key, value.version, 3, value.input_offset);
-  current_ = std::move(next);
+  commit(std::move(next));
   pending.slots = {};
   pending.active = pending.limited = false;
 }
@@ -494,7 +509,7 @@ void Catalog::accept_services(const aribtlv::MhSdtSnapshot &value) {
   replace(next->descriptions, std::shared_ptr<const ServiceTable>(table),
           [&](const auto &old) { return old->source == key; });
   apply_scope(*next, {key, 0}, value.version, 1, value.input_offset);
-  current_ = std::move(next);
+  commit(std::move(next));
   service_issues_.published(key);
 }
 
@@ -528,7 +543,7 @@ void Catalog::accept_time(const aribtlv::MhTotInfo &value) {
   replace(next->time_tables, std::shared_ptr<const TimeTable>(table), [&](const auto &old) {
     return old->context == from_provider(value.context) && old->packet_id == value.source_packet_id;
   });
-  current_ = std::move(next);
+  commit(std::move(next));
   time_issues_.published(key);
 }
 

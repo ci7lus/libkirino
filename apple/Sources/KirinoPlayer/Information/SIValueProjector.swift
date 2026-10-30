@@ -126,6 +126,10 @@ enum SIValueProjector {
     stamp: InformationStamp, onRelease: (@Sendable () -> Void)? = nil
   ) -> (PresentedProgramInformation, Int) {
     var plan = InformationCopyPlan()
+    plan.clock(value.lower_utc_witness)
+    plan.clock(value.upper_utc_witness)
+    plan.source(value.program_source)
+    plan.subject(value.program_subject)
     if let e = value.present { plan.event(e.pointee) }
     if let e = value.following { plan.event(e.pointee) }
     guard let storage = InformationStorage(si: si, bytes: plan.bytes, onRelease: onRelease) else {
@@ -148,11 +152,12 @@ enum SIValueProjector {
         utcUncertainty: PlaybackTime(value.utc_uncertainty),
         validBegin: PlaybackTime(value.valid_begin),
         validEnd: PlaybackTime(value.valid_end),
-        lowerUTCWitness: BroadcastClockWitness(value.lower_utc_witness),
-        upperUTCWitness: BroadcastClockWitness(value.upper_utc_witness),
+        lowerUTCWitness: BroadcastClockWitness(value.lower_utc_witness, storage: storage),
+        upperUTCWitness: BroadcastClockWitness(value.upper_utc_witness, storage: storage),
         programObservedOffset: value.program_observed_offset,
         sourceOriginProven: value.source_origin_proven,
-        eitPID: value.has_eit_pid ? value.eit_pid : nil,
+        programSource: BroadcastSignallingSource(value.program_source, storage: storage),
+        programSubject: BroadcastSubject(value.program_subject, storage: storage),
         present: value.present.map { BroadcastProgram($0.pointee, storage) },
         following: value.following.map { BroadcastProgram($0.pointee, storage) }), 0
     )

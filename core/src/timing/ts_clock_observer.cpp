@@ -178,10 +178,11 @@ void ClockJournal::configure() {
     if (origin_pcr && origin && !has_break && origin_pcr->pid == pcr_pid) {
       auto &state = intervals.back().state;
       state.has_pcr = true;
-      state.view.begin = micros(origin_pcr->first.time);
-      state.view.end = micros(origin_pcr->last.time);
-      state.view.first_pcr_offset = origin_pcr->first.offset;
-      state.view.last_pcr_offset = origin_pcr->last.offset;
+      state.view.value.ts.begin = micros(origin_pcr->first.time);
+      state.view.value.ts.end = micros(origin_pcr->last.time);
+      state.view.kind = KIRINO_TRANSPORT_TS;
+      state.view.value.ts.first_pcr_offset = origin_pcr->first.offset;
+      state.view.value.ts.last_pcr_offset = origin_pcr->last.offset;
       origin_clock = origin_pcr->first.time;
       origin_interval = state.view.id;
       pcr_time = origin_pcr->time;
@@ -218,8 +219,15 @@ void ClockJournal::finish_utc(const PendingUTC &p, const PCRPoint &right) {
     drop_anchor();
   auto anchor = std::make_shared<Anchor>();
   anchor->section = p.section;
-  anchor->view = {p.interval,          p.offset,         p.before_offset,    right.offset,
-                  {p.utc, 1, 0, true}, micros(p.before), micros(right.time), p.table};
+  anchor->view = {p.interval,
+                  p.offset,
+                  KIRINO_TRANSPORT_TS,
+                  {.ts = {p.before_offset,
+                          right.offset,
+                          {p.utc, 1, 0, true},
+                          micros(p.before),
+                          micros(right.time),
+                          p.table}}};
   anchor->reservation = std::make_unique<Reservation>(
       analysis.budget, Usage{0, sizeof(Anchor) + 64, sizeof(Anchor) + 64, 0});
   anchors.push_back(std::move(anchor));
@@ -255,16 +263,16 @@ void ClockJournal::observe_pcr(uint64_t base, uint16_t ext, uint64_t offset) {
   const auto us = *normalized;
   auto &state = intervals.back().state;
   if (!state.has_pcr) {
-    state.view.begin = micros(us);
-    state.view.first_pcr_offset = offset;
+    state.view.value.ts.begin = micros(us);
+    state.view.value.ts.first_pcr_offset = offset;
     state.has_pcr = true;
   }
-  if (us < state.view.begin.value) {
+  if (us < state.view.value.ts.begin.value) {
     discontinuity();
     return;
   }
-  state.view.end = micros(us);
-  state.view.last_pcr_offset = offset;
+  state.view.value.ts.end = micros(us);
+  state.view.value.ts.last_pcr_offset = offset;
   last_pcr_raw = base;
   resolve_head_pts();
   PCRPoint right{state.view.id, offset, us};
@@ -322,16 +330,22 @@ void ClockJournal::publish_pts(PES &header, uint16_t pid) {
   }
   if (point_serial == UINT64_MAX)
     throw Limit{};
+  const auto bytes = sizeof(KirinoClockEvidence) + clock_allocation_overhead;
+  auto allocation = reserve_clock(analysis.budget, {0, bytes, bytes, 0});
   auto value = std::make_shared<KirinoClockEvidence>();
+  value->budget = analysis.budget;
+  value->reservation = std::move(allocation);
   value->journal = journal;
   value->retained_serial = ++point_serial;
-  value->tsid = tsid;
-  value->sid = sid;
-  value->pid = pid;
-  value->onid = onid;
-  value->raw_pts = *pts;
-  value->pts_offset = header.pts_offset;
+  value->ts().tsid = tsid;
+  value->ts().sid = sid;
+  value->ts().pid = pid;
+  value->ts().onid = onid;
+  value->ts().raw_pts = *pts;
+  value->ts().pts_offset = header.pts_offset;
   auto &p = value->point;
+  p.kind = KIRINO_TRANSPORT_TS;
+  p.value.ts = {tsid, sid, pid, *pts, header.pts_offset};
   p.observation = analysis.summary.observation;
   p.service = service;
   for (size_t n = 0; n < track_count; ++n)
@@ -342,9 +356,6 @@ void ClockJournal::publish_pts(PES &header, uint16_t pid) {
   p.acquisition_sequence = header.sequence;
   value->begin_us = value->end_us = *time.pts_us;
   p.stamp = {value.get(), micros(*time.pts_us), 0, 0};
-  value->reservation =
-      std::make_unique<Reservation>(analysis.budget, Usage{0, sizeof(KirinoClockEvidence) + 64,
-                                                           sizeof(KirinoClockEvidence) + 64, 0});
   points.push_back(std::move(value));
   refresh_available();
   changed();
@@ -535,8 +546,12 @@ void ClockJournal::resolve_head_pts() {
             kirino::time::NormalizeStatus::ok ||
         !out.pts_us)
       continue;
+    const auto track = std::find_if(tracks.begin(), tracks.begin() + track_count,
+                                    [&](const auto &t) { return t.pid == head_pts[i].pid; });
+    if (track == tracks.begin() + track_count)
+      continue;
     analysis.recording_origin.observe_head_media({analysis.summary.observation.source, service, sid,
-                                                  head_pts[i].pid, count, head_pts[i].offset,
+                                                  tsid, track->id, count, head_pts[i].offset,
                                                   micros(*out.pts_us), origin_continuity(), true});
   }
 }

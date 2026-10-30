@@ -38,7 +38,7 @@ KirinoClockPointView project_clock(const KirinoClockEvidence &e, const IntervalS
     return out;
   out.stamp.time = micros(requested);
   out.stamp.time.epoch = e.point.stamp.time.epoch;
-  if (t < interval->view.begin.value || t > interval->view.end.value) {
+  if (t < interval->view.value.ts.begin.value || t > interval->view.value.ts.end.value) {
     out.reason = KIRINO_PROJECTION_OUTSIDE_COVERAGE;
     return out;
   }
@@ -102,7 +102,7 @@ void ClockJournal::ensure_interval() {
     if (!intervals.back().state.has_pcr) {
       auto &v = intervals.back().state.view;
       v.service = service;
-      v.ts_pcr_pid = pcr_pid;
+      v.value.ts.pcr_pid = pcr_pid;
       v.observation = analysis.summary.observation;
     }
     return;
@@ -115,7 +115,8 @@ void ClockJournal::ensure_interval() {
   entry.state.view.id = ++serial;
   entry.state.view.observation = analysis.summary.observation;
   entry.state.view.service = service;
-  entry.state.view.ts_pcr_pid = pcr_pid;
+  entry.state.view.kind = KIRINO_TRANSPORT_TS;
+  entry.state.view.value.ts.pcr_pid = pcr_pid;
   intervals.push_back(std::move(entry));
   changed();
 }
@@ -176,7 +177,8 @@ void ClockJournal::discontinuity() {
   entry.state.view.id = ++serial;
   entry.state.view.observation = analysis.summary.observation;
   entry.state.view.service = service;
-  entry.state.view.ts_pcr_pid = pcr_pid;
+  entry.state.view.kind = KIRINO_TRANSPORT_TS;
+  entry.state.view.value.ts.pcr_pid = pcr_pid;
   intervals.push_back(std::move(entry));
   changed();
 }
@@ -339,9 +341,9 @@ void ClockJournal::drop_anchor() {
     if (a.interval_id != id)
       continue;
     int64_t utc = 0, upper = 0, low = 0, high = 0;
-    if (!kirino::time::rescale_to_microseconds(a.utc.value, {1, 1}, utc) ||
-        !checked_add(utc, 1000000, upper) || !checked_sub(utc, a.after_pcr.value, low) ||
-        !checked_sub(upper, a.before_pcr.value, high))
+    if (!kirino::time::rescale_to_microseconds(a.value.ts.utc.value, {1, 1}, utc) ||
+        !checked_add(utc, 1000000, upper) || !checked_sub(utc, a.value.ts.after_pcr.value, low) ||
+        !checked_sub(upper, a.value.ts.before_pcr.value, high))
       continue;
     if (!state.has_utc || low > state.utc_lower_offset) {
       state.utc_lower_offset = low;
@@ -681,7 +683,7 @@ ClockJournal::packet_evidence(uint64_t offset, uint16_t pid, uint64_t pts) const
   std::shared_ptr<const KirinoClockEvidence> found;
   for (auto i = points.rbegin(); i != points.rend(); ++i) {
     const auto &p = **i;
-    if (p.point.physical_offset == offset && p.pid == pid && p.raw_pts == pts) {
+    if (p.point.physical_offset == offset && p.ts().pid == pid && p.ts().raw_pts == pts) {
       if (found)
         return {};
       found = *i;
@@ -727,13 +729,21 @@ extern "C" KirinoStatus kirino_analysis_clock_snapshot(KirinoAnalysis *a,
       *out = a->ts()->clocks->snapshot();
       return KIRINO_OK;
     }
-    auto value = std::make_unique<KirinoClockSnapshot>();
+    if (a->mmt()) {
+      if (auto value = a->mmt()->clock_snapshot()) {
+        *out = value;
+        return KIRINO_OK;
+      }
+    }
     const auto summary = a->ts() ? a->ts()->summary : a->mmt()->summary();
+    auto budget = a->budget();
+    auto allocation =
+        reserve_clock(budget, {0, 0, sizeof(KirinoClockSnapshot) + clock_allocation_overhead, 1});
+    auto value = std::make_unique<KirinoClockSnapshot>();
     value->view.observation = summary.observation;
     value->view.acquisition = summary.clock_mapping;
-    value->budget = a->budget();
-    value->reservation = std::make_unique<Reservation>(
-        value->budget, Usage{0, 0, sizeof(KirinoClockSnapshot) + 64, 1});
+    value->budget = std::move(budget);
+    value->reservation = std::move(allocation);
     *out = value.release();
     return KIRINO_OK;
   });
@@ -759,9 +769,11 @@ extern "C" KirinoStatus kirino_analysis_clock_publication(KirinoAnalysis *a,
     *out = nullptr;
   if (!a || !out)
     return KIRINO_INVALID_DATA;
-  if (!a->ts())
-    return KIRINO_UNSUPPORTED;
   return kirino::api::boundary([&] {
+    if (a->mmt()) {
+      *out = a->mmt()->clock_publication();
+      return *out ? KIRINO_OK : KIRINO_UNSUPPORTED;
+    }
     if (!a->ts()->clocks)
       return KIRINO_UNSUPPORTED;
     *out = a->ts()->clocks->publication();

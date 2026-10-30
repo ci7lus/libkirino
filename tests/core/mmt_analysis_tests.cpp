@@ -67,6 +67,212 @@ void feed(KirinoAnalysis *a, const std::vector<uint8_t> &wire, uint64_t offset =
   CHECK_EQ(kirino_analysis_feed(a, wire.data(), wire.size(), offset), KIRINO_OK);
 }
 
+struct RoutedInput {
+  Analysis analysis = create();
+  uint64_t offset = 0;
+  uint32_t sequence = 1;
+
+  void send(std::vector<uint8_t> message, uint16_t packet, uint16_t context = 1,
+            uint8_t address = 1, uint8_t mode = 0x60) {
+    if (!message.empty() && message[0] == 0x80)
+      mmt_information_fixture::seal(message);
+    auto bytes = mmt_evidence_fixture::compressed(
+        context, mode, mmt_fixture::signalling_mmtp(sequence++, 0, message, packet), address);
+    input_test::append(bytes, mmt_fixture::tlv(0xff, {0xff, 0xff}));
+    feed(analysis.get(), bytes, offset);
+    offset += bytes.size();
+  }
+
+  void program(bool following, uint16_t context = 1, uint8_t address = 1, uint8_t mode = 0x60) {
+    auto present = mmt_fixture::mh_eit_message();
+    present[12] = present[17] = 1;
+    if (following) {
+      present[11] = 1;
+      present.resize(5 + 14 + 4);
+    }
+    send(present, 0xff02, context, address, mode);
+  }
+
+  void programs(uint16_t context = 1, uint8_t address = 1, uint8_t mode = 0x60) {
+    program(false, context, address, mode);
+    program(true, context, address, mode);
+  }
+};
+
+void actual_scope_roster_and_current_mpt_bind_the_same_canonical_service() {
+  RoutedInput input;
+  input.send(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0);
+  input.send(mmt_package_fixture::video_mpt(101), 0x8000);
+  input.programs();
+  auto events_only = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(events_only.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_BOUND);
+  input.send(mmt_fixture::mh_sdt_message(), 0xff02);
+  auto result = snapshot(input.analysis.get());
+  const auto &view = *kirino_si_snapshot_view(result.get());
+  CHECK_EQ(view.service_count, 1u);
+  CHECK_EQ(view.event_count, 1u);
+  CHECK_EQ(view.events[0].association.state, KIRINO_SI_ASSOCIATION_BOUND);
+  CHECK_EQ(view.events[0].association.service.value, view.services[0].id.value);
+  CHECK_EQ(view.service_details[0].association.state, KIRINO_SI_ASSOCIATION_BOUND);
+  CHECK_EQ(view.programs[0].association.service.value, view.services[0].id.value);
+  CHECK_EQ(view.events[0].subject.value.mmt.original_network_id, 4u);
+  CHECK_EQ(view.events[0].subject.value.mmt.tlv_stream_id, 11u);
+}
+
+void late_header_and_rebind_require_fresh_roster_mpt_and_each_si_receipt() {
+  RoutedInput input;
+  const auto roster = mmt_package_fixture::package_list(1, {{101, 0x8000}});
+  const auto mpt = mmt_package_fixture::video_mpt(101);
+  input.send(roster, 0, 1, 1, 0x61);
+  input.send(mpt, 0x8000, 1, 1, 0x61);
+  input.programs(1, 1, 0x61);
+  auto unknown = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(unknown.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_UNRESOLVED);
+  input.send({}, 0);
+  input.send(mpt, 0x8000);
+  auto no_roster = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(no_roster.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_UNRESOLVED);
+  input.send(roster, 0);
+  auto no_si = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(no_si.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_UNRESOLVED);
+  input.program(false);
+  auto partial = snapshot(input.analysis.get());
+  const auto &partial_view = *kirino_si_snapshot_view(partial.get());
+  CHECK_EQ(partial_view.programs[0].association.state, KIRINO_SI_ASSOCIATION_BOUND);
+  CHECK_EQ(partial_view.programs[1].association.state, KIRINO_SI_ASSOCIATION_UNRESOLVED);
+  input.program(true);
+  auto bound = snapshot(input.analysis.get());
+  const auto &before = *kirino_si_snapshot_view(bound.get());
+  CHECK_EQ(before.programs[1].association.state, KIRINO_SI_ASSOCIATION_BOUND);
+  const auto id = before.services[0].id.value;
+  input.send({}, 0, 1, 2);
+  auto changed = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(changed.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_UNRESOLVED);
+  CHECK_EQ(kirino_si_snapshot_view(changed.get())->services[0].component_count, 0u);
+  input.send(mpt, 0x8000, 1, 2);
+  input.send(roster, 0, 1, 2);
+  input.programs(1, 2);
+  auto recovered = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(recovered.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_BOUND);
+  CHECK_EQ(kirino_si_snapshot_view(recovered.get())->events[0].association.service.value, id);
+  CHECK_EQ(before.events[0].association.state, KIRINO_SI_ASSOCIATION_BOUND);
+  CHECK_EQ(kirino_si_snapshot_view(unknown.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_UNRESOLVED);
+}
+
+void foreign_location_matches_advertised_fields_without_creating_a_source_context_service() {
+  using namespace mmt_package_fixture;
+  for (const uint8_t type : {1, 2}) {
+    RoutedInput input;
+    input.send(advertised_packages(1, {{{0, 101}, foreign_location(type, 2)}}), 0);
+    input.send(video_mpt(101), 0x8000, 2, 2, type == 1 ? 0x20 : 0x60);
+    input.programs();
+    auto result = snapshot(input.analysis.get());
+    const auto &view = *kirino_si_snapshot_view(result.get());
+    CHECK_EQ(view.event_count, 1u);
+    CHECK_EQ(view.events[0].association.state, KIRINO_SI_ASSOCIATION_BOUND);
+    CHECK_EQ(view.service_count, 1u);
+    CHECK_EQ(view.services[0].transport.value.mmt.context_id, 2u);
+    CHECK_EQ(view.events[0].association.service.value, view.services[0].id.value);
+    input.send({}, 0, 3, 2, type == 1 ? 0x20 : 0x60);
+    auto ambiguous = snapshot(input.analysis.get());
+    CHECK_EQ(kirino_si_snapshot_view(ambiguous.get())->events[0].association.state,
+             KIRINO_SI_ASSOCIATION_AMBIGUOUS);
+    CHECK(kirino_si_snapshot_view(ambiguous.get())->acquisition.typed_content_revision >
+          view.acquisition.typed_content_revision);
+    CHECK_EQ(view.events[0].association.state, KIRINO_SI_ASSOCIATION_BOUND);
+  }
+}
+
+void full_packages_with_the_same_lower_service_bits_are_ambiguous() {
+  using namespace mmt_package_fixture;
+  RoutedInput input;
+  input.send(advertised_packages(1, {{{0, 101}, {0, 0x80, 0}}, {{7, 0, 101}, {0, 0x80, 1}}}), 0);
+  input.send(full_package_video_mpt({0, 101}), 0x8000);
+  input.programs();
+  auto first_mpt = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(first_mpt.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_AMBIGUOUS);
+  input.send(full_package_video_mpt({7, 0, 101}, 0xf301), 0x8001);
+  auto result = snapshot(input.analysis.get());
+  const auto &view = *kirino_si_snapshot_view(result.get());
+  CHECK_EQ(view.service_count, 2u);
+  CHECK_EQ(view.event_count, 1u);
+  CHECK(view.services[0].id.value != view.services[1].id.value);
+  CHECK_EQ(view.events[0].association.state, KIRINO_SI_ASSOCIATION_AMBIGUOUS);
+  CHECK_EQ(view.events[0].association.service.value, 0u);
+}
+
+void other_tables_and_unrelated_actual_contexts_cannot_prove_a_roster_scope() {
+  RoutedInput input;
+  input.send(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0);
+  input.send(mmt_package_fixture::video_mpt(101), 0x8000);
+  auto other = mmt_fixture::mh_sdt_message();
+  other[5] = 0xa0;
+  input.send(other, 0xff02);
+  input.programs(2, 2);
+  auto unresolved = snapshot(input.analysis.get());
+  const auto &view = *kirino_si_snapshot_view(unresolved.get());
+  CHECK_EQ(view.service_details_count, 1u);
+  CHECK(!view.service_details[0].subject.actual);
+  CHECK_EQ(view.service_details[0].association.state, KIRINO_SI_ASSOCIATION_UNRESOLVED);
+  CHECK_EQ(view.events[0].association.state, KIRINO_SI_ASSOCIATION_UNRESOLVED);
+  input.send(mmt_fixture::mh_sdt_message(), 0xff02);
+  auto scoped = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(scoped.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_BOUND);
+}
+
+void foreign_route_needs_a_binding_and_current_mpt_on_the_advertised_packet() {
+  using namespace mmt_package_fixture;
+  RoutedInput input;
+  input.send(advertised_packages(1, {{{0, 101}, foreign_location(2, 2)}}), 0);
+  input.send(video_mpt(101), 0x8000, 2, 2, 0x61);
+  input.programs();
+  auto no_binding = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(no_binding.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_UNRESOLVED);
+  input.send({}, 0, 2, 2);
+  auto no_mpt = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(no_mpt.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_UNRESOLVED);
+  input.send(video_mpt(101), 0x8001, 2, 2);
+  auto wrong_packet = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(wrong_packet.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_UNRESOLVED);
+  input.send(video_mpt(101), 0x8000, 2, 2);
+  auto bound = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(bound.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_BOUND);
+  auto wrong_port = foreign_location(2, 2);
+  wrong_port[34] ^= 1;
+  input.send(advertised_packages(2, {{{0, 101}, wrong_port}}), 0);
+  auto unmatched = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(unmatched.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_UNRESOLVED);
+}
+
+void partial_pf_does_not_mix_unknown_and_known_route_receipts() {
+  RoutedInput input;
+  input.program(false, 1, 1, 0x61);
+  input.send(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0);
+  input.send(mmt_package_fixture::video_mpt(101), 0x8000);
+  input.program(true);
+  auto incomplete = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(incomplete.get())->event_count, 0u);
+  input.program(false);
+  auto complete = snapshot(input.analysis.get());
+  CHECK_EQ(kirino_si_snapshot_view(complete.get())->event_count, 1u);
+  CHECK_EQ(kirino_si_snapshot_view(complete.get())->events[0].association.state,
+           KIRINO_SI_ASSOCIATION_BOUND);
+}
+
 void typed_publication_survives_input_and_analysis() {
   auto analysis = create();
   auto wire = recording();
@@ -628,6 +834,13 @@ int main(int argc, char **argv) {
   }
   if (argc != 1)
     return 2;
+  actual_scope_roster_and_current_mpt_bind_the_same_canonical_service();
+  late_header_and_rebind_require_fresh_roster_mpt_and_each_si_receipt();
+  foreign_location_matches_advertised_fields_without_creating_a_source_context_service();
+  full_packages_with_the_same_lower_service_bits_are_ambiguous();
+  other_tables_and_unrelated_actual_contexts_cannot_prove_a_roster_scope();
+  foreign_route_needs_a_binding_and_current_mpt_on_the_advertised_packet();
+  partial_pf_does_not_mix_unknown_and_known_route_receipts();
   public_raw_evidence_is_owned_and_does_not_create_a_media_origin();
   raw_evidence_distinguishes_unobserved_ts_and_stale_publication();
   typed_publication_survives_input_and_analysis();

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "catalog.hpp"
 #include "api/status_boundary.hpp"
+#include "association.hpp"
 #include <algorithm>
 #include <aribtlv/types.hpp>
 #include <set>
@@ -165,6 +166,7 @@ std::shared_ptr<Information> Catalog::updated_root(Change change) {
   const size_t flows = current_ ? current_->flows.size() : 0;
   const size_t ntp = current_ ? current_->ntp.size() : 0;
   const size_t mpts = current_ ? current_->mpt_evidence.size() : 0;
+  const size_t receipts = current_ ? current_->scope_receipts.size() : 0;
   const uint64_t revision = current_ ? current_->revision : 0;
   const uint64_t typed_revision = current_ ? current_->typed_revision : 0;
   const uint64_t clock_revision = current_ ? current_->clock_revision : 0;
@@ -175,7 +177,8 @@ std::shared_ptr<Information> Catalog::updated_root(Change change) {
       budget_.reserve(StorageKind::catalog,
                       sizeof(Information) + 256 +
                           (descriptions + programs + times + rosters + flows + ntp + mpts + 7) *
-                              sizeof(std::shared_ptr<const void>));
+                              sizeof(std::shared_ptr<const void>) +
+                          (receipts + 1) * sizeof(ScopeReceipt));
   auto next = std::make_shared<Information>();
   next->reservation_ = std::move(reservation);
   next->observation = observation_;
@@ -189,6 +192,7 @@ std::shared_ptr<Information> Catalog::updated_root(Change change) {
   next->flows.reserve(flows + 1);
   next->ntp.reserve(ntp + 1);
   next->mpt_evidence.reserve(mpts + 1);
+  next->scope_receipts.reserve(receipts + 1);
   if (current_) {
     next->inventory = current_->inventory;
     next->rosters.assign(current_->rosters.begin(), current_->rosters.end());
@@ -198,8 +202,40 @@ std::shared_ptr<Information> Catalog::updated_root(Change change) {
     next->flows.assign(current_->flows.begin(), current_->flows.end());
     next->ntp.assign(current_->ntp.begin(), current_->ntp.end());
     next->mpt_evidence.assign(current_->mpt_evidence.begin(), current_->mpt_evidence.end());
+    next->scope_receipts.assign(current_->scope_receipts.begin(), current_->scope_receipts.end());
   }
   return next;
+}
+
+void Catalog::apply_scope(Information &root, ProgramSubject key, uint8_t version, uint8_t mask,
+                          uint64_t offset) {
+  const auto generation = route_generation(&root, key.source.context_id);
+  if (!generation || (key.source.table_id != 0x8b && key.source.table_id != 0x9f))
+    return;
+  const auto found = std::find_if(root.scope_receipts.begin(), root.scope_receipts.end(),
+                                  [&](const auto &receipt) { return receipt.subject == key; });
+  if (found != root.scope_receipts.end()) {
+    if (found->version == version && found->route_generation == generation)
+      mask |= found->section_mask;
+    *found = {key, version, mask, generation, offset};
+  } else {
+    if (root.scope_receipts.size() >= root.programs.size() + root.descriptions.size())
+      throw Error{KIRINO_LIMIT};
+    root.scope_receipts.push_back({key, version, mask, generation, offset});
+  }
+}
+
+void Catalog::remember_scope(ProgramSubject key, uint8_t version, uint8_t mask, uint64_t offset) {
+  const auto generation = route_generation(current_.get(), key.source.context_id);
+  if (!generation || (key.source.table_id != 0x8b && key.source.table_id != 0x9f))
+    return;
+  for (const auto &receipt : current_->scope_receipts)
+    if (receipt.subject == key && receipt.version == version &&
+        receipt.route_generation == generation && (receipt.section_mask & mask) == mask)
+      return;
+  auto next = updated_root();
+  apply_scope(*next, key, version, mask, offset);
+  current_ = std::move(next);
 }
 
 void Catalog::publish_inventory(std::shared_ptr<const Inventory> inventory,
@@ -321,6 +357,11 @@ void Catalog::accept_section(const aribtlv::MhEitSection &value) {
     found = pending_.try_emplace(key).first;
   }
   auto &pending = found->second;
+  const auto generation = route_generation(current_.get(), key.source.context_id);
+  if (pending.active && pending.route_generation != generation) {
+    pending.slots = {};
+    pending.active = pending.conflict = pending.limited = pending.unsupported = false;
+  }
   if (value.events.size() > 1) {
     pending.slots = {};
     pending.version = value.version;
@@ -344,6 +385,7 @@ void Catalog::accept_section(const aribtlv::MhEitSection &value) {
     }
     if (pending.version == value.version && !pending.unsupported)
       pending.limited = false;
+    remember_scope(key, value.version, uint8_t(1u << value.section_number), value.input_offset);
     return;
   }
   if ((pending.conflict || pending.unsupported) && pending.version == value.version)
@@ -352,6 +394,7 @@ void Catalog::accept_section(const aribtlv::MhEitSection &value) {
     pending.slots = {};
     pending.version = value.version;
     pending.last = value.last_section_number;
+    pending.route_generation = generation;
     pending.active = true;
     pending.conflict = pending.unsupported = false;
   }
@@ -392,6 +435,7 @@ void Catalog::accept_section(const aribtlv::MhEitSection &value) {
   auto next = updated_root();
   replace(next->programs, std::shared_ptr<const PresentFollowing>(pair),
           [&](const auto &item) { return item->subject == key; });
+  apply_scope(*next, key, value.version, 3, value.input_offset);
   current_ = std::move(next);
   pending.slots = {};
   pending.active = pending.limited = false;
@@ -406,9 +450,10 @@ void Catalog::accept_services(const aribtlv::MhSdtSnapshot &value) {
       if (old->source == key && old->version == value.version) {
         if (old->services.size() == value.services.size() &&
             std::equal(old->services.begin(), old->services.end(), value.services.begin(),
-                       [](const auto &a, const auto &b) { return same(a, b); }))
+                       [](const auto &a, const auto &b) { return same(a, b); })) {
           service_issues_.repeat(key, value.version);
-        else
+          remember_scope({key, 0}, value.version, 1, value.input_offset);
+        } else
           service_issues_.record(key, value.version, KIRINO_ACQUISITION_REASON_CONFLICT);
         return;
       }
@@ -448,6 +493,7 @@ void Catalog::accept_services(const aribtlv::MhSdtSnapshot &value) {
   auto next = updated_root();
   replace(next->descriptions, std::shared_ptr<const ServiceTable>(table),
           [&](const auto &old) { return old->source == key; });
+  apply_scope(*next, {key, 0}, value.version, 1, value.input_offset);
   current_ = std::move(next);
   service_issues_.published(key);
 }

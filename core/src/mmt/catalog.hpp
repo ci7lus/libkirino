@@ -102,6 +102,7 @@ class Catalog {
 
   struct Pending {
     uint8_t version = 0, last = 0;
+    uint64_t route_generation = 0;
     bool active = false, conflict = false, limited = false, unsupported = false;
     std::array<std::shared_ptr<const PFSection>, 2> slots;
 
@@ -132,6 +133,8 @@ class Catalog {
   }
   enum class Change { typed, clock, route };
   std::shared_ptr<Information> updated_root(Change = Change::typed);
+  void apply_scope(Information &, ProgramSubject, uint8_t, uint8_t, uint64_t);
+  void remember_scope(ProgramSubject, uint8_t, uint8_t, uint64_t);
   std::shared_ptr<const PFSection> copy_section(const aribtlv::MhEitSection &);
   void accept_section(const aribtlv::MhEitSection &);
   void accept_services(const aribtlv::MhSdtSnapshot &);

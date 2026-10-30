@@ -75,11 +75,15 @@ void Catalog::accept_flow(const aribtlv::FlowBinding &value) {
   binding->flow = tuple;
   binding->generation = generation + 1;
   binding->observed_offset = value.input_offset;
-  auto next = updated_root(previous ? Change::route : Change::clock);
+  auto next = updated_root(Change::route);
   if (previous)
-    std::erase_if(pending_, [&](const auto &entry) {
-      return entry.first.source.context_id == value.context_id;
-    });
+    for (auto &[key, pending] : pending_)
+      if (key.source.context_id == value.context_id) {
+        pending = {};
+        for (const auto &program : current_->programs)
+          if (program->subject == key)
+            pending.version = program->version;
+      }
   if (previous && next->inventory) {
     const auto &old = *next->inventory;
     size_t cost = sizeof(Inventory) + 256;
@@ -203,8 +207,8 @@ void Catalog::accept_mpt(const aribtlv::MptSnapshot &value, KirinoServiceID id) 
     }
     evidence->assets.push_back(std::move(copy));
   }
-  auto next = updated_root(previous && previous->route_generation != generation ? Change::route
-                                                                                : Change::clock);
+  auto next = updated_root(!previous || previous->route_generation != generation ? Change::route
+                                                                                 : Change::clock);
   replace(next->mpt_evidence, std::move(evidence),
           [&](const auto &old) { return old->id.value == id.value; });
   current_ = std::move(next);

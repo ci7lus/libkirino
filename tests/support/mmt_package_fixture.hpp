@@ -72,4 +72,44 @@ inline Bytes wire(uint32_t sequence, const Bytes &message, uint16_t packet = 0) 
   result.insert(result.end(), end.begin(), end.end());
   return result;
 }
+
+struct Advertisement {
+  Bytes package, location;
+};
+
+inline Bytes advertised_packages(uint8_t version, const std::vector<Advertisement> &packages) {
+  Bytes body{uint8_t(packages.size())};
+  for (const auto &package : packages) {
+    body.push_back(uint8_t(package.package.size()));
+    body.insert(body.end(), package.package.begin(), package.package.end());
+    body.insert(body.end(), package.location.begin(), package.location.end());
+  }
+  body.push_back(0);
+  Bytes table{0x80, version};
+  mmt_fixture::append_u16(table, body.size());
+  table.insert(table.end(), body.begin(), body.end());
+  return pa(table);
+}
+
+inline Bytes full_package_video_mpt(const Bytes &package, uint16_t media_packet = 0xf300) {
+  auto message = video_mpt(101, media_packet);
+  message[13] = uint8_t(package.size());
+  message.erase(message.begin() + 14, message.begin() + 16);
+  message.insert(message.begin() + 14, package.begin(), package.end());
+  lengths(message);
+  return message;
+}
+
+inline Bytes foreign_location(uint8_t type, uint8_t source, uint16_t packet = 0x8000) {
+  const size_t width = type == 1 ? 4 : 16;
+  Bytes location(1 + 2 * width + 4);
+  location[0] = type;
+  location[1] = source;
+  location[1 + width] = type == 1 ? 239 : 0xff;
+  location[1 + 2 * width] = 0x56;
+  location[2 + 2 * width] = 0x78;
+  location[3 + 2 * width] = uint8_t(packet >> 8);
+  location[4 + 2 * width] = uint8_t(packet);
+  return location;
+}
 } // namespace mmt_package_fixture

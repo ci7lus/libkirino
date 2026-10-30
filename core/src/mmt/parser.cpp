@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "parser.hpp"
 #include "api/status_boundary.hpp"
+#include "association.hpp"
 #include "catalog.hpp"
 #include "catalog/catalog_internal.hpp"
 #include "storage.hpp"
@@ -397,16 +398,18 @@ struct Parser::Impl final : aribtlv::Sink {
         if (old->context_id != snapshot.context_id)
           continue;
         known_context = true;
-        if (old->version == snapshot.version && old->packages.size() == snapshot.packages.size() &&
+        if (old->version == snapshot.version &&
+            old->route_generation == route_generation(current.get(), snapshot.context_id) &&
+            old->packages.size() == snapshot.packages.size() &&
             std::all_of(
                 snapshot.packages.begin(), snapshot.packages.end(), [&](const auto &package) {
-                  return std::any_of(
-                      old->packages.begin(), old->packages.end(), [&](const auto &location) {
-                        return same_bytes(location.service.package, package.package_id) &&
-                               location.type == package.location_type &&
-                               location.packet_id == package.packet_id &&
-                               same_bytes(location.bytes, package.location_bytes);
-                      });
+                  return std::any_of(old->packages.begin(), old->packages.end(),
+                                     [&](const auto &location) {
+                                       return same_bytes(location.package, package.package_id) &&
+                                              location.type == package.location_type &&
+                                              location.packet_id == package.packet_id &&
+                                              same_bytes(location.bytes, package.location_bytes);
+                                     });
                 }))
           return;
       }
@@ -424,8 +427,10 @@ struct Parser::Impl final : aribtlv::Sink {
     auto transaction = budget.reserve(StorageKind::catalog, bytes);
     std::vector<catalog::MMTPackageObservation> desired;
     desired.reserve(snapshot.packages.size());
-    size_t services = snapshot.packages.size(), packages = 0;
+    size_t services = 0, packages = 0;
     for (const auto &package : snapshot.packages) {
+      if (package.location_type != 0 || !package.packet_id)
+        continue;
       catalog::MMTServiceKey service{snapshot.context_id,
                                      {package.package_id.begin(), package.package_id.end()}};
       bool preserve = false;
@@ -437,6 +442,7 @@ struct Parser::Impl final : aribtlv::Sink {
       desired.push_back({std::move(service), preserve ? catalog::MMTTrackAcquisition::preserve
                                                       : catalog::MMTTrackAcquisition::await_mpt});
       packages += package.package_id.size();
+      ++services;
     }
     if (inventory)
       for (const auto &old : inventory->services)
@@ -457,12 +463,12 @@ struct Parser::Impl final : aribtlv::Sink {
       value->version = snapshot.version;
       value->observed_offset = snapshot.input_offset;
       value->packages.reserve(snapshot.packages.size());
+      value->route_generation = route_generation(current.get(), snapshot.context_id);
       for (const auto &package : snapshot.packages)
-        value->packages.push_back(
-            {{snapshot.context_id, {package.package_id.begin(), package.package_id.end()}},
-             package.location_type,
-             {package.location_bytes.begin(), package.location_bytes.end()},
-             package.packet_id});
+        value->packages.push_back({{package.package_id.begin(), package.package_id.end()},
+                                   package.location_type,
+                                   {package.location_bytes.begin(), package.location_bytes.end()},
+                                   package.packet_id});
       roster = std::move(value);
     }
     std::pmr::vector<Row> updated(storage.get());
@@ -477,6 +483,12 @@ struct Parser::Impl final : aribtlv::Sink {
         updated.push_back(row);
     }
     auto next = prepare_inventory(services, updated.size(), packages);
+    const auto packet_for = [&](const catalog::MMTServiceKey &service) -> std::optional<uint16_t> {
+      for (const auto &package : snapshot.packages)
+        if (package.location_type == 0 && same_bytes(service.package, package.package_id))
+          return package.packet_id;
+      return {};
+    };
     if (inventory)
       for (const auto &old : inventory->services) {
         if (old.transport.context != snapshot.context_id) {
@@ -492,7 +504,7 @@ struct Parser::Impl final : aribtlv::Sink {
         if (position->tracks == catalog::MMTTrackAcquisition::await_mpt) {
           value.mpt_acquired = false;
           value.unsupported_assets = 0;
-          value.mpt_source_packet = snapshot.packages[size_t(position - desired.begin())].packet_id;
+          value.mpt_source_packet = packet_for(value.transport);
         }
         next->services.push_back(std::move(value));
       }
@@ -501,7 +513,7 @@ struct Parser::Impl final : aribtlv::Sink {
           std::none_of(inventory->services.begin(), inventory->services.end(),
                        [&](const auto &old) { return old.transport == desired[i].service; }))
         next->services.push_back(
-            {desired[i].service, {}, false, snapshot.packages[i].packet_id, 0});
+            {desired[i].service, {}, false, packet_for(desired[i].service), 0});
     for (const auto &row : updated)
       next->tracks.push_back(row.configuration);
     require(identities->package_list(observer, observation, snapshot.context_id, desired,

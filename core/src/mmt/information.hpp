@@ -78,7 +78,7 @@ class PackageRoster {
 
 public:
   struct Location {
-    catalog::MMTServiceKey service;
+    std::vector<uint8_t> package;
     uint8_t type = 0;
     std::vector<uint8_t> bytes;
     std::optional<uint16_t> packet_id;
@@ -89,6 +89,7 @@ public:
   uint16_t source_packet_id = 0;
   uint8_t version = 0;
   uint64_t observed_offset = 0;
+  uint64_t route_generation = 0;
   std::vector<Location> packages;
 };
 
@@ -122,6 +123,12 @@ struct ProgramSubject {
   TableSource source;
   uint16_t service_id = 0;
   auto operator<=>(const ProgramSubject &) const = default;
+};
+
+struct ScopeReceipt {
+  ProgramSubject subject;
+  uint8_t version = 0, section_mask = 0;
+  uint64_t route_generation = 0, observed_offset = 0;
 };
 
 struct Text {
@@ -219,6 +226,7 @@ public:
   std::vector<std::shared_ptr<const FlowBinding>> flows;
   std::vector<std::shared_ptr<const NtpObservation>> ntp;
   std::vector<std::shared_ptr<const MptEvidence>> mpt_evidence;
+  std::vector<ScopeReceipt> scope_receipts;
 };
 
 struct InformationState {

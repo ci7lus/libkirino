@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "catalog/catalog_internal.hpp"
 #include "input/input_internal.hpp"
+#include "mmt/association.hpp"
 #include "mmt/parser.hpp"
 #include "si_internal.hpp"
 #include <algorithm>
@@ -227,6 +228,7 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
     for (const auto &s : table->services) {
       KirinoSIServiceDetailsView v{};
       v.subject = subject(table->source, s.service_id);
+      v.association = mmt::associate(*out->root, table->source, s.service_id, table->version, 1);
       v.source = source(table->source);
       v.service_type = s.service_type;
       v.has_service_type = true;
@@ -246,6 +248,8 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
       KirinoSIProgramView program{};
       program.subject = key;
       program.source = source(p->subject.source);
+      program.association = mmt::associate(*out->root, p->subject.source, p->subject.service_id,
+                                           p->version, uint8_t(1u << section->number));
       program.following = section->number == 1;
       program.has_publication = true;
       program.version = p->version;
@@ -258,6 +262,7 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
       KirinoSIEventView v{};
       v.subject = key;
       v.source = program.source;
+      v.association = program.association;
       v.event_id = e.id;
       v.following = program.following;
       if (e.start_unix_ms)

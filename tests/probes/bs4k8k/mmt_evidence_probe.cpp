@@ -261,6 +261,7 @@ void file_evidence(const char *path) {
   struct FileSink final : aribtlv::Sink {
     uint64_t bindings = 0, ntp = 0, mpts = 0, timestamps = 0, extended = 0;
     uint64_t tag_absent = 0, tag_zero = 0, tag_nonzero = 0, units = 0, errors = 0;
+    uint64_t plts = 0, packet_zero_plts = 0, advertisements = 0;
 
     void onService(const aribtlv::ServiceInfo &) override {}
 
@@ -273,6 +274,12 @@ void file_evidence(const char *path) {
     void onFlowBinding(const aribtlv::FlowBinding &) override { ++bindings; }
 
     void onNtpObservation(const aribtlv::NtpObservation &) override { ++ntp; }
+
+    void onPackageListSnapshot(const aribtlv::PackageListSnapshot &value) override {
+      ++plts;
+      packet_zero_plts += value.source_packet_id == 0;
+      advertisements += value.packages.size();
+    }
 
     void onMptSnapshot(const aribtlv::MptSnapshot &value) override {
       ++mpts;
@@ -307,10 +314,13 @@ void file_evidence(const char *path) {
   CHECK(input.eof());
   parser.flush();
   std::cout << "{\"bytes\":" << read << ",\"bindings\":" << sink.bindings << ",\"ntp\":" << sink.ntp
-            << ",\"mpts\":" << sink.mpts << ",\"timestamps\":" << sink.timestamps
-            << ",\"extended\":" << sink.extended << ",\"tag_absent\":" << sink.tag_absent
-            << ",\"tag_zero\":" << sink.tag_zero << ",\"tag_nonzero\":" << sink.tag_nonzero
-            << ",\"units\":" << sink.units << ",\"errors\":" << sink.errors << "}\n";
+            << ",\"mpts\":" << sink.mpts << ",\"plts\":" << sink.plts
+            << ",\"packet_zero_plts\":" << sink.packet_zero_plts
+            << ",\"advertisements\":" << sink.advertisements
+            << ",\"timestamps\":" << sink.timestamps << ",\"extended\":" << sink.extended
+            << ",\"tag_absent\":" << sink.tag_absent << ",\"tag_zero\":" << sink.tag_zero
+            << ",\"tag_nonzero\":" << sink.tag_nonzero << ",\"units\":" << sink.units
+            << ",\"errors\":" << sink.errors << "}\n";
 }
 } // namespace
 

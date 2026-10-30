@@ -179,7 +179,7 @@ void Catalog::accept_mpt(const aribtlv::MptSnapshot &value, KirinoServiceID id) 
   evidence->version = value.version;
   evidence->mode = value.mode;
   evidence->route_generation = generation;
-  evidence->observed_offset = value.input_offset;
+  evidence->input_range = {value.input_range.begin, value.input_range.end};
   evidence->assets.reserve(value.asset_timing.size());
   for (const auto &asset : value.asset_timing) {
     AssetTiming copy;

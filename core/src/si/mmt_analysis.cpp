@@ -340,7 +340,7 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
     value.version = mpt->version;
     value.mode = mpt->mode;
     value.route_generation = mpt->route_generation;
-    value.observed_offset = mpt->observed_offset;
+    value.observed_offset = mpt->input_range.begin;
     value.asset_count = out->assets.size() - asset_begin;
     if (value.asset_count)
       value.assets = out->assets.data() + asset_begin;

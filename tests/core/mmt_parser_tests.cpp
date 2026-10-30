@@ -90,6 +90,57 @@ static void sample_range_ends_at_its_last_fragment_before_delayed_emission() {
   }
 }
 
+static void delayed_picture_retains_the_completed_mapping_it_actually_uses() {
+  for (const bool split : {false, true}) {
+    constexpr uint64_t base = 4096;
+    auto wire = mmt_fixture::signalling_tlv(1, 0, mmt_fixture::video_discovery_message(1));
+    const auto media_begin = base + wire.size();
+    for (uint32_t sequence : {1, 2}) {
+      const std::vector<uint8_t> nal = sequence == 1
+                                           ? std::vector<uint8_t>{0, 0, 0, 2, 0x46, 0x01}
+                                           : std::vector<uint8_t>{0, 0, 0, 3, 0x02, 0x01, 0x80};
+      const auto packet = mmt_fixture::tlv_for_mmtp(
+          1, mmt_fixture::mmtp_packet(0xf300, sequence, 100U << 16U, sequence == 1,
+                                      mmt_fixture::mpu_payload(1, nal)));
+      wire.insert(wire.end(), packet.begin(), packet.end());
+    }
+    const auto media_end = base + wire.size();
+    const auto mapping =
+        mmt_fixture::signalling_tlv(2, 0, mmt_fixture::video_discovery_message(1, 101ULL << 32U));
+    wire.insert(wire.end(), mapping.begin(), mapping.end());
+    const auto dependency_end = base + wire.size();
+    input_test::pad_tlv(wire);
+    auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{122});
+    Parser parser({{122}, 1}, ids, 1, Budget{});
+    if (split) {
+      for (size_t i = 0; i < wire.size(); ++i)
+        CHECK_EQ(parser.feed(std::span(wire).subspan(i, 1), base + i), KIRINO_OK);
+    } else
+      CHECK_EQ(parser.feed(wire, base), KIRINO_OK);
+    CHECK_EQ(parser.finish(), KIRINO_OK);
+    std::shared_ptr<const Sample> sample;
+    CHECK_EQ(parser.next(sample), KIRINO_OK);
+    CHECK(sample->header.source_timing);
+    CHECK_EQ(sample->header.source_timing->ntp, 101ULL << 32U);
+    CHECK_EQ(sample->header.input_range->begin, media_begin);
+    CHECK_EQ(sample->header.input_range->end, media_end);
+    CHECK_EQ(sample->header.parse_dependency_end.value(), dependency_end);
+    const auto &timing = *sample->header.source_timing;
+    CHECK_EQ(timing.timestamp_receipt.range.begin, media_end);
+    CHECK_EQ(timing.timestamp_receipt.range.end, dependency_end);
+    CHECK_EQ(timing.timestamp_receipt.source_packet_id, 0xff02u);
+    CHECK_EQ(timing.timestamp_receipt.table_version, 8u);
+    CHECK_EQ(timing.extended_timestamp_receipt.range.begin, base);
+    CHECK_EQ(timing.extended_timestamp_receipt.range.end, media_begin);
+    CHECK_EQ(timing.sample_number.value(), 0u);
+    CHECK(!timing.index_from_sample_number);
+    const auto information = parser.information();
+    CHECK_EQ(information->mpt_evidence.size(), 1u);
+    CHECK_EQ(information->mpt_evidence[0]->input_range.begin, media_end);
+    CHECK_EQ(information->mpt_evidence[0]->input_range.end, dependency_end);
+  }
+}
+
 static void ordinary_flow_identity_survives_independent_acquisition_order() {
   for (const bool v6 : {false, true}) {
     auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{120});
@@ -487,6 +538,7 @@ static void information_collection_preserves_budget_for_metadata() {
 
 int main() {
   try {
+    delayed_picture_retains_the_completed_mapping_it_actually_uses();
     sample_range_ends_at_its_last_fragment_before_delayed_emission();
     ordinary_flow_identity_survives_independent_acquisition_order();
     split_input_preserves_owned_samples();

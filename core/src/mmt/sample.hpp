@@ -11,6 +11,14 @@
 namespace kirino::mmt {
 struct Range {
   uint64_t begin, end;
+  bool operator==(const Range &) const = default;
+};
+
+struct MappingReceipt {
+  Range range{};
+  uint16_t source_packet_id = 0;
+  uint8_t table_version = 0;
+  bool operator==(const MappingReceipt &) const = default;
 };
 
 struct SourceTiming {
@@ -20,6 +28,9 @@ struct SourceTiming {
   uint64_t access_unit_index = 0;
   uint8_t leap_indicator = 0;
   int64_t applied_leap_correction = 0;
+  MappingReceipt timestamp_receipt{}, extended_timestamp_receipt{};
+  std::optional<uint32_t> sample_number;
+  bool index_from_sample_number = false;
 };
 
 struct ByteLimit {

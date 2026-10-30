@@ -61,7 +61,8 @@ public:
   KirinoServiceID id{};
   uint16_t source_packet_id = 0;
   uint8_t version = 0, mode = 0;
-  uint64_t route_generation = 0, observed_offset = 0;
+  uint64_t route_generation = 0;
+  Range input_range{};
   std::vector<AssetTiming> assets;
 };
 

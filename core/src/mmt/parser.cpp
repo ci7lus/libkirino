@@ -1120,13 +1120,23 @@ struct Parser::Impl final : aribtlv::Sink {
     header.parse_dependency_end = unit.parse_dependency_end;
     if (unit.source_timing) {
       const auto &source = *unit.source_timing;
-      header.source_timing = SourceTiming{source.ntp,
-                                          source.pts_offset,
-                                          source.dts_offset,
-                                          source.timescale,
-                                          source.access_unit_index,
-                                          source.leap_indicator,
-                                          source.applied_leap_correction};
+      header.source_timing =
+          SourceTiming{source.ntp,
+                       source.pts_offset,
+                       source.dts_offset,
+                       source.timescale,
+                       source.access_unit_index,
+                       source.leap_indicator,
+                       source.applied_leap_correction,
+                       {{source.timestamp_receipt.range.begin, source.timestamp_receipt.range.end},
+                        source.timestamp_receipt.source_packet_id,
+                        source.timestamp_receipt.table_version},
+                       {{source.extended_timestamp_receipt.range.begin,
+                         source.extended_timestamp_receipt.range.end},
+                        source.extended_timestamp_receipt.source_packet_id,
+                        source.extended_timestamp_receipt.table_version},
+                       source.sample_number,
+                       source.index_from_sample_number};
     }
     header.mpu_sequence_number = unit.mpu_sequence_number;
     header.subtitle_timing_mode = unit.subtitle_timing_mode;

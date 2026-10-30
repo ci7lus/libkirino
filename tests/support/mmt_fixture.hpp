@@ -193,12 +193,13 @@ inline std::vector<std::uint8_t> discovery_message() {
 }
 
 inline std::vector<std::uint8_t>
-video_discovery_message(const std::optional<std::uint32_t> mpu_sequence) {
+video_discovery_message(const std::optional<std::uint32_t> mpu_sequence,
+                        const std::uint64_t anchor = 100ULL << 32U) {
   std::vector<std::uint8_t> descriptors;
   descriptor(descriptors, 0x8011, {0x00, 0x00});
   descriptor(descriptors, 0x8010, {0, 0, 0, 0, 0, 'j', 'p', 'n'});
   if (mpu_sequence.has_value()) {
-    timing_descriptors(descriptors, *mpu_sequence, 180000);
+    timing_descriptors(descriptors, *mpu_sequence, 180000, 1, anchor);
   }
 
   std::vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x65, 0x00, 0x00, 1};

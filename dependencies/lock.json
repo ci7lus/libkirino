@@ -196,6 +196,10 @@
         {
           "path": "dependencies/patches/libaribtlv/0009-media-provenance.patch",
           "sha256": "bc076314c0b7ddb8510629d0f75cd30497be2ffa29277ebad5fc7711cb67a80f"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0010-timing-receipts.patch",
+          "sha256": "1b5fc32f9b5750f0219885c1c5e53acd41e84d36fc67cbf11014eea9acd8210f"
         }
       ],
       "configure": [

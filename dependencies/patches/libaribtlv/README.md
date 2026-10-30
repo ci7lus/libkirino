@@ -13,3 +13,4 @@
 | [0007-route-time-evidence](0007-route-time-evidence.patch) | 圧縮IPの経路、NTPヘッダー、MPTの時刻情報、コンポーネントタグの有無と値を報告します。 |
 | [0008-ordinary-ip-contexts](0008-ordinary-ip-contexts.patch) | 通常のIPv4・IPv6のUDPヘッダーとチェックサムを検査し、同一フローのMMTPを振り分けます。 |
 | [0009-media-provenance](0009-media-provenance.patch) | メディアの入力範囲と受信したタイムスタンプを示し、サンプルからその取得元をたどれるようにします。 |
+| [0010-timing-receipts](0010-timing-receipts.patch) | 時刻の対応を受信した位置と内容をC・C++の利用側に渡し、該当するサンプルに結び付けます。 |

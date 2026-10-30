@@ -30,7 +30,7 @@ final class NativeSeekRateTests: XCTestCase, @unchecked Sendable {
       var source = native.source
       var config = KirinoAppleWorkerConfig()
       var raw: OpaquePointer?
-      XCTAssertEqual(kirino_apple_worker_open(&source, &config, &raw), KIRINO_OK)
+      XCTAssertEqual(openTestMediaWorker(&source, &config, &raw), KIRINO_OK)
       let worker = try XCTUnwrap(raw)
       defer {
         kirino_apple_worker_destroy(worker)

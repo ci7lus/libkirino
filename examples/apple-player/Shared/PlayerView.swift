@@ -22,6 +22,7 @@ import UniformTypeIdentifiers
   var session: PlaybackSession?
   let input = SampleFileSelection()
   var isOpeningInput = false
+  var canRetryUnbuffered = false
   @ObservationIgnored var activeFile: SecurityScopedPlaybackFile?
   @ObservationIgnored var inputOperationID = UUID()
   var status = ""
@@ -369,7 +370,7 @@ import UniformTypeIdentifiers
     }
   #endif
 
-  func prepare() async {
+  func prepare(buffering: Bool = true) async {
     guard let session, !isOpeningInput else { return }
     isOpeningInput = true
     let operation = UUID()
@@ -384,6 +385,7 @@ import UniformTypeIdentifiers
       isOpeningInput = false
     }
     status = ""
+    canRetryUnbuffered = false
     recordingSeek = RecordingSeekTimeline(state: .preparing)
     #if os(iOS)
       pip?.automaticallyStartsFromInline = false
@@ -409,11 +411,17 @@ import UniformTypeIdentifiers
       resourceLimits.indexBytes = 8 * 1024 * 1024
       resourceLimits.indexEntries = 32768
       resourceLimits.snapshotBytes = 8 * 1024 * 1024
-      let preparedCatalog = try await session.prepare(
-        PlaybackSourceContext(source),
-        buffering: PlaybackBufferConfiguration(
-          pastBufferBytes: pastBufferBytes, futureBufferBytes: futureBufferBytes),
-        resourceLimits: resourceLimits)
+      let context = try PlaybackSourceContext(source)
+      let preparedCatalog: PlaybackCatalog
+      if buffering {
+        preparedCatalog = try await session.prepare(
+          context,
+          buffering: PlaybackBufferConfiguration(
+            pastBufferBytes: pastBufferBytes, futureBufferBytes: futureBufferBytes),
+          resourceLimits: resourceLimits)
+      } else {
+        preparedCatalog = try await session.prepare(context)
+      }
       guard inputOperationID == operation else { return }
       catalog = preparedCatalog
       await refreshDVR()
@@ -424,7 +432,12 @@ import UniformTypeIdentifiers
       #endif
     } catch {
       guard inputOperationID == operation else { return }
-      status = String(describing: error)
+      if error as? PlaybackFailure == .bufferingUnsupported {
+        status = "MMTのバッファ再生には未対応です。バッファなしで再試行できます。"
+        canRetryUnbuffered = true
+      } else {
+        status = String(describing: error)
+      }
       await session.stop()
       if inputOperationID == operation { activeFile = nil }
     }
@@ -495,6 +508,10 @@ struct PlayerView: View {
         DVRControls(model: model)
         Text(String(describing: model.playbackState))
         Text(model.status).font(.caption)
+        if model.canRetryUnbuffered {
+          Button("バッファなしで再試行") { Task { await model.prepare(buffering: false) } }
+            .disabled(model.isOpeningInput)
+        }
         Text(model.inputSummary).font(.caption)
         Text(model.selectionSummary).font(.caption)
         Text(model.receivedSummary).font(.caption)

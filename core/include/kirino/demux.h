@@ -40,8 +40,10 @@ typedef struct {
   const KirinoDVRClockBinding *dvr_clock;
   const KirinoRecordingOrigin *recording_origin; /* Seed internal analysis before feed. */
   /* Synchronous compressed-storage admission, including preparation and new
-   * streams. projected_bytes includes conservative FFmpeg peak storage and run
-   * ownership for this kind. Return OK to admit; any refusal becomes LIMIT.
+   * streams. projected_bytes includes conservative parser peak storage and
+   * packet/configuration ownership for this kind. MMT invokes it before sample
+   * copy; bounded upstream reassembly has a separate parser budget.
+   * Return OK to admit; any refusal becomes LIMIT.
    * The callback may release caller-owned packets but must not reenter demux,
    * read/seek the source, or retain the callback arguments. Context is borrowed
    * through destroy, including failed open. */

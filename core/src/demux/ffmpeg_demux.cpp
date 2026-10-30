@@ -129,11 +129,11 @@ KirinoDemux::KirinoDemux(const KirinoSource &source, const KirinoDemuxConfig *re
   catalog_limits.max_snapshots = 32;
   catalog_budget = std::make_shared<kirino::analysis::Budget>(catalog_limits);
   if (!config.max_prepare_bytes)
-    config.max_prepare_bytes = 16 * 1024 * 1024;
+    config.max_prepare_bytes = kirino::demux::default_prepare_bytes;
   if (!config.max_recovery_bytes)
     config.max_recovery_bytes = 8 * 1024 * 1024;
   if (!config.max_prepare_milliseconds)
-    config.max_prepare_milliseconds = 5000;
+    config.max_prepare_milliseconds = kirino::demux::default_prepare_milliseconds;
   if (!config.max_recovery_milliseconds)
     config.max_recovery_milliseconds = 5000;
 }

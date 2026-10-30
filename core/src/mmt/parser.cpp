@@ -99,6 +99,7 @@ struct Parser::Impl final : aribtlv::Sink {
   KirinoObservationID observation;
   Collection collection;
   std::optional<selection::Intent> selection;
+  StorageAdmission admission;
   std::shared_ptr<const Reservation> selection_key_owner;
   std::optional<catalog::MMTServiceKey> selection_key;
   KirinoServiceSelectionInfo selected{};
@@ -133,11 +134,12 @@ struct Parser::Impl final : aribtlv::Sink {
 
   Impl(KirinoObservationID acquisition, std::shared_ptr<catalog::Identities> ids, uint64_t id,
        Budget shared, Collection mode, std::optional<selection::Intent> intent,
-       std::shared_ptr<const Reservation> lease)
+       StorageAdmission admit, std::shared_ptr<const Reservation> lease)
       : budget(std::move(shared)), owner(std::move(lease)), storage(make_storage(budget)),
         metadata(acquisition, budget), identities(std::move(ids)), observer(id),
         observation(acquisition), collection(mode), selection(std::move(intent)),
-        bank(metadata.workspace().get()), rows(storage.get()), pending(storage.get()) {
+        admission(std::move(admit)), bank(metadata.workspace().get()), rows(storage.get()),
+        pending(storage.get()) {
     if (!identities || !observer || !observation.source.value || !observation.acquisition_epoch)
       throw api::Error{KIRINO_INVALID_DATA};
     if (selection) {
@@ -1055,6 +1057,41 @@ struct Parser::Impl final : aribtlv::Sink {
     if (pending.size() >= budget.limits().samples.objects ||
         unit.subtitle_resources.size() > budget.limits().max_subtitle_resources)
       throw api::Error{KIRINO_LIMIT};
+    if (admission) {
+      const auto kind = row->configuration->data.description.kind;
+      size_t resource_bytes = 0, borrowed_resources = 0;
+      auto add = [](size_t &total, size_t bytes) {
+        if (bytes > SIZE_MAX - total)
+          throw api::Error{KIRINO_LIMIT};
+        total += bytes;
+      };
+      for (const auto &resource : unit.subtitle_resources) {
+        add(resource_bytes, resource.data.size());
+        add(borrowed_resources, resource.data.capacity());
+      }
+      const auto cost =
+          Sample::storage_cost(unit.data.size(), unit.subtitle_resources.size(), resource_bytes);
+      CompressedStorage projected{kind, cost.bytes, 1};
+      add(projected.bytes, row->configuration->storage_bytes());
+      add(projected.bytes, sizeof(aribtlv::AccessUnit));
+      add(projected.bytes, unit.data.capacity());
+      add(projected.bytes, borrowed_resources);
+      if (unit.subtitle_resources.capacity() > SIZE_MAX / sizeof(aribtlv::SubtitleResource))
+        throw api::Error{KIRINO_LIMIT};
+      add(projected.bytes, unit.subtitle_resources.capacity() * sizeof(aribtlv::SubtitleResource));
+      if (unit.subtitle_resources.size() > SIZE_MAX / sizeof(Sample::ResourceView))
+        throw api::Error{KIRINO_LIMIT};
+      add(projected.bytes, unit.subtitle_resources.size() * sizeof(Sample::ResourceView));
+      for (const auto &sample : pending) {
+        if (sample->configuration->data.description.kind != kind)
+          continue;
+        add(projected.bytes, sample->storage_bytes());
+        add(projected.bytes, sample->configuration->storage_bytes());
+        ++projected.objects;
+      }
+      if (admission(projected) != KIRINO_OK)
+        throw api::Error{KIRINO_LIMIT};
+    }
     Sample::Header header{};
     header.observation = observation;
     header.track = row->configuration->data.description.track;
@@ -1086,10 +1123,11 @@ struct Parser::Impl final : aribtlv::Sink {
 
 Parser::Parser(KirinoObservationID observation, std::shared_ptr<catalog::Identities> identities,
                uint64_t observer, Budget budget, Collection collection,
-               std::optional<selection::Intent> selection) {
+               std::optional<selection::Intent> selection, StorageAdmission admission) {
   auto owner = budget.reserve(StorageKind::parser, sizeof(Impl) + 256);
   impl_ = std::make_unique<Impl>(observation, std::move(identities), observer, std::move(budget),
-                                 collection, std::move(selection), std::move(owner));
+                                 collection, std::move(selection), std::move(admission),
+                                 std::move(owner));
 }
 
 Parser::~Parser() = default;

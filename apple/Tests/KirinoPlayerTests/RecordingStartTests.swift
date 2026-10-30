@@ -24,15 +24,18 @@ final class RecordingStartTests: XCTestCase, @unchecked Sendable {
     let source = try PreparedSource(
       PlaybackSourceContext(.file(root.appendingPathComponent(".local/fixtures/mpeg2-mono.ts"))))
     let first = try await source.open(purpose: .prepare)
-    let origin = try XCTUnwrap(NativeRecordingOrigin(analysis: first.analysis.handle))
+    var config = KirinoAppleWorkerConfig()
+    let firstMedia = try OpenedMediaInput(raw: first, prepared: source, config: &config)
+    let origin = try XCTUnwrap(NativeRecordingOrigin(analysis: firstMedia.analysis.handle))
     XCTAssertTrue(source.adoptRecordingOrigin(origin, connection: first.connection))
     first.driver.cancel()
     await first.driver.join()
     let second = try await source.open(purpose: .recordingSeek)
     XCTAssertFalse(source.adoptRecordingOrigin(origin, connection: first.connection))
+    let secondMedia = try OpenedMediaInput(raw: second, prepared: source, config: &config)
     XCTAssertEqual(
-      second.analysis.recordingOrigin?.information.originIdentity, origin.information.originIdentity
-    )
+      NativeRecordingOrigin(analysis: secondMedia.analysis.handle)?.information.originIdentity,
+      origin.information.originIdentity)
     second.driver.cancel()
     await second.driver.join()
   }
@@ -50,7 +53,7 @@ final class RecordingStartTests: XCTestCase, @unchecked Sendable {
     let requested = try XCTUnwrap(info.length) / 2
     config.seek_target.physical_byte = requested
     var raw: OpaquePointer?
-    XCTAssertEqual(kirino_apple_worker_open(&source, &config, &raw), KIRINO_OK)
+    XCTAssertEqual(openTestMediaWorker(&source, &config, &raw), KIRINO_OK)
     let worker = try XCTUnwrap(raw)
     defer { kirino_apple_worker_destroy(worker) }
     var demand = KirinoAppleDemand(audio: true, video: true, position: KirinoTime())

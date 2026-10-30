@@ -148,12 +148,9 @@ final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
 
   func testNativeOpenWritesBorrowedFailureBeforeReturning() {
     var detail = KirinoAppleFailureDetail()
-    var config = KirinoAppleWorkerConfig()
+    var prepared: OpaquePointer?
     var worker: OpaquePointer?
-    let status = withUnsafeMutablePointer(to: &detail) {
-      config.failure_result = $0
-      return kirino_apple_worker_open(nil, &config, &worker)
-    }
+    let status = kirino_apple_worker_open_prepared(&prepared, nil, nil, nil, &worker, nil, &detail)
     XCTAssertEqual(status, KIRINO_INVALID_DATA)
     XCTAssertEqual(detail.operation, KIRINO_APPLE_FAILURE_WORKER_OPEN)
     XCTAssertEqual(detail.primary_status, status)

@@ -32,6 +32,126 @@ static auto two_package_wire() {
   return wire;
 }
 
+static void optional_mmt_observation_does_not_gate_selected_media() {
+  for (bool limited : {false, true})
+    for (unsigned prior_state = 0; prior_state < 3; ++prior_state) {
+      auto wire = two_package_wire();
+      input_test::append(wire,
+                         mmt_fixture::tlv(1, input_test::ipv4(input_test::Bytes(60 * 1024, 0))));
+      input_test::pad_tlv(wire);
+      fixture::MemorySource memory(wire);
+      auto source = memory.source();
+      KirinoInput *input = nullptr;
+      CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
+      std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input_owner(
+          input, kirino_input_release);
+      KirinoAnalysisConfig request{};
+      request.identity = input->identity;
+      request.transport = KIRINO_TRANSPORT_MMT;
+      request.mode = KIRINO_ANALYSIS_CONTINUOUS;
+      if (limited)
+        request.max_bytes = 16 * 1024;
+      KirinoAnalysis *observer = nullptr;
+      CHECK_EQ(kirino_analysis_create(&request, &observer), KIRINO_OK);
+      std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> observer_owner(
+          observer, kirino_analysis_destroy);
+      if (prior_state)
+        CHECK_EQ(kirino_analysis_feed(observer, wire.data(), wire.size(), 0), KIRINO_OK);
+      if (prior_state == 2)
+        CHECK_EQ(kirino_analysis_finish(observer), KIRINO_OK);
+      KirinoAcquisitionSummary previous{};
+      CHECK_EQ(kirino_analysis_query(observer, &previous), KIRINO_OK);
+      KirinoDemuxConfig config{};
+      config.input = input;
+      config.observer = observer;
+      KirinoDemux *raw = nullptr;
+      CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+      std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw,
+                                                                          kirino_demux_destroy);
+      observer_owner.reset();
+      KirinoServiceSelectionInfo selected{};
+      CHECK_EQ(kirino_demux_selection_info(raw, &selected), KIRINO_OK);
+      CHECK_EQ(selected.acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
+      CHECK_GT(selected.selected_service.value, 0u);
+      size_t packets = 0;
+      std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> held(nullptr,
+                                                                           kirino_packet_release);
+      for (;;) {
+        KirinoPacket *packet = nullptr;
+        const auto status = kirino_demux_next(raw, &packet);
+        if (status == KIRINO_END)
+          break;
+        CHECK_EQ(status, KIRINO_OK);
+        CHECK(packet);
+        CHECK_EQ(kirino_packet_view(packet)->service.value, selected.selected_service.value);
+        CHECK(++packets <= 16);
+        if (!held)
+          held.reset(packet);
+        else
+          kirino_packet_release(packet);
+      }
+      CHECK_GT(packets, 0u);
+      KirinoAcquisitionSummary summary{};
+      CHECK_EQ(kirino_demux_query_analysis(raw, &summary), KIRINO_OK);
+      CHECK(summary.finished);
+      CHECK_EQ(summary.selection.selected_service.value, selected.selected_service.value);
+      CHECK_EQ(summary.selection.acquisition.state, KIRINO_ACQUISITION_AVAILABLE);
+      CHECK(summary.observation.acquisition_epoch != selected.observation.acquisition_epoch);
+      if (prior_state)
+        CHECK_GT(summary.observation.acquisition_epoch, previous.observation.acquisition_epoch);
+      KirinoAnalysisProgress progress{};
+      CHECK_EQ(kirino_analysis_progress(observer, &progress), KIRINO_OK);
+      CHECK_EQ(progress.input_bytes, wire.size());
+      if (limited)
+        CHECK_GT(progress.discarded_input_bytes, 0u);
+      else {
+        CHECK_EQ(progress.discarded_input_bytes, 0u);
+        KirinoSISnapshot *si = nullptr;
+        CHECK_EQ(kirino_demux_analysis_snapshot(raw, 0, &si), KIRINO_OK);
+        CHECK_EQ(kirino_si_snapshot_view(si)->service_count, 2u);
+        kirino_si_snapshot_release(si);
+      }
+      demux.reset();
+      input_owner.reset();
+      CHECK_EQ(memory.references.load(), 1);
+      CHECK_GT(held->view.payload_size, 0u);
+    }
+}
+
+static void mmt_observer_requires_the_actual_source_transport_and_continuous_mode() {
+  for (unsigned invalid = 0; invalid < 3; ++invalid) {
+    fixture::MemorySource memory(two_package_wire());
+    auto source = memory.source();
+    KirinoInput *input = nullptr;
+    CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
+    std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input_owner(input,
+                                                                              kirino_input_release);
+    CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
+    const auto reads = memory.read_calls;
+    KirinoAnalysisConfig request{};
+    request.identity = invalid == 0 ? nullptr : input->identity;
+    request.transport = invalid == 1 ? KIRINO_TRANSPORT_TS : KIRINO_TRANSPORT_MMT;
+    request.mode = invalid == 2 ? KIRINO_ANALYSIS_FINITE : KIRINO_ANALYSIS_CONTINUOUS;
+    KirinoAnalysis *observer = nullptr;
+    CHECK_EQ(kirino_analysis_create(&request, &observer), KIRINO_OK);
+    std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> observer_owner(
+        observer, kirino_analysis_destroy);
+    KirinoDemuxConfig config{};
+    config.input = input;
+    config.observer = observer;
+    KirinoDemux *raw = nullptr;
+    const auto expected = invalid == 0   ? KIRINO_SOURCE_CHANGED
+                          : invalid == 1 ? KIRINO_UNSUPPORTED
+                                         : KIRINO_INVALID_DATA;
+    CHECK_EQ(kirino_demux_open(&source, &config, &raw), expected);
+    CHECK(!raw);
+    CHECK_EQ(memory.read_calls, reads);
+    KirinoAnalysisProgress progress{};
+    CHECK_EQ(kirino_analysis_progress(observer, &progress), KIRINO_OK);
+    CHECK_EQ(progress.input_bytes, 0u);
+  }
+}
+
 static void public_selection_admits_only_the_chosen_package() {
   for (bool canonical : {false, true}) {
     KirinoSourceIdentity *created = nullptr;
@@ -99,6 +219,64 @@ static auto classified_wire(bool video) {
   if (video)
     mmt_fixture::append_video_access_unit(wire, 1);
   return wire;
+}
+
+static void mmt_compressed_admission_precedes_sample_reservation() {
+  struct Admission {
+    bool refuse = false;
+    size_t calls = 0;
+    uint64_t peak = 0;
+
+    static KirinoStatus admit(void *context, KirinoMediaKind kind, uint64_t projected) {
+      auto &self = *static_cast<Admission *>(context);
+      CHECK_EQ(kind, KIRINO_MEDIA_VIDEO);
+      CHECK_GT(projected, sizeof(kirino::mmt::Sample));
+      ++self.calls;
+      self.peak = std::max(self.peak, projected);
+      return self.refuse ? KIRINO_CANCELLED : KIRINO_OK;
+    }
+  };
+
+  for (bool refuse : {false, true}) {
+    fixture::MemorySource memory(two_package_wire());
+    auto source = memory.source();
+    KirinoInput *raw_input = nullptr;
+    CHECK_EQ(kirino_input_create(&source, nullptr, &raw_input), KIRINO_OK);
+    std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input(raw_input,
+                                                                        kirino_input_release);
+    CHECK_EQ(kirino_input_probe(raw_input), KIRINO_OK);
+    kirino::mmt::Budget budget;
+    Admission admission{refuse};
+    KirinoDemuxConfig config{};
+    config.buffer_admission_context = &admission;
+    config.buffer_admission = Admission::admit;
+    std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> held(nullptr,
+                                                                         kirino_packet_release);
+    {
+      kirino::demux::MMTDemux backend(*input, config, budget);
+      const auto opened = backend.initialize();
+      if (refuse) {
+        CHECK_EQ(opened, KIRINO_LIMIT);
+        CHECK_EQ(admission.calls, 1u);
+        CHECK_EQ(budget.usage(kirino::mmt::StorageKind::sample).peak_bytes, 0u);
+      } else {
+        CHECK_EQ(opened, KIRINO_OK);
+        KirinoPacket *packet = nullptr;
+        CHECK_EQ(backend.next(&packet), KIRINO_OK);
+        held.reset(packet);
+        CHECK_GT(admission.calls, 0u);
+        CHECK_GT(admission.peak, held->view.payload_size + sizeof(KirinoPacket));
+        CHECK_EQ(backend.next(&packet), KIRINO_END);
+        CHECK(!packet);
+      }
+    }
+    input.reset();
+    CHECK_EQ(memory.references.load(), 1);
+    if (held)
+      CHECK_GT(held->view.payload_size, 0u);
+    held.reset();
+    CHECK_EQ(budget.usage().bytes, 0u);
+  }
 }
 
 static void failed_open_reports_the_selector_refusal() {
@@ -189,6 +367,14 @@ static void public_dispatch_extracts_without_entering_ts_only_operations() {
   CHECK(!packet->native);
   CHECK_EQ(packet->view.codec, KIRINO_CODEC_HEVC);
   CHECK_EQ(kirino_demux_next(raw, &packet), KIRINO_END);
+  KirinoAcquisitionSummary information{};
+  CHECK_EQ(kirino_demux_query_analysis(raw, &information), KIRINO_OK);
+  CHECK(information.finished);
+  CHECK_EQ(information.selection.selected_service.value, info.selection.selected_service.value);
+  KirinoSISnapshot *si = nullptr;
+  CHECK_EQ(kirino_demux_analysis_snapshot(raw, 0, &si), KIRINO_OK);
+  CHECK_EQ(kirino_si_snapshot_view(si)->service_count, 1u);
+  kirino_si_snapshot_release(si);
   KirinoTime actual{};
   CHECK_EQ(kirino_demux_seek(raw, {0, 1, 0, true}, &actual), KIRINO_UNSUPPORTED);
   KirinoByteSeekResult byte_seek{};
@@ -315,6 +501,9 @@ int main(int argc, char **argv) {
       return 0;
     }
     classified_prefix_is_replayed_and_packets_survive_backend();
+    mmt_compressed_admission_precedes_sample_reservation();
+    optional_mmt_observation_does_not_gate_selected_media();
+    mmt_observer_requires_the_actual_source_transport_and_continuous_mode();
     failed_open_reports_the_selector_refusal();
     public_dispatch_extracts_without_entering_ts_only_operations();
     information_updates_do_not_change_the_media_catalog();

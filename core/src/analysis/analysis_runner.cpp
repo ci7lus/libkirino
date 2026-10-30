@@ -179,7 +179,8 @@ KirinoAnalysisRun::KirinoAnalysisRun(const KirinoSource &source, KirinoAnalysisR
       (request.information & ~uint32_t(KIRINO_INFO_INPUT | broadcast_information)) != 0;
   const auto source_info = reader.info();
   auto prefix = std::min<uint64_t>(
-      {needs_inner ? 2 * 1024 * 1024u : 256 * 1024u, analysis_limit / 8, request.max_input_bytes});
+      {needs_inner ? kirino::input_probe_inner_bytes : kirino::input_probe_outer_bytes,
+       analysis_limit / 8, request.max_input_bytes});
   if (source_info.finite && source_info.length_known && source_info.length < prefix)
     prefix = source_info.length + 1;
   prefix = std::max<uint64_t>(1, prefix);

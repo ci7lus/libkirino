@@ -121,7 +121,7 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
     let second = try await prepared.open(purpose: .recordingSeek)
     defer { second.driver.cancel() }
     XCTAssertEqual(second.sourceID, first.sourceID)
-    XCTAssertNotEqual(second.observation.acquisitionEpoch, first.observation.acquisitionEpoch)
+    XCTAssertNotEqual(second.id, first.id)
     XCTAssertEqual(second.driver.identityWitness, original)
     XCTAssertEqual(second.identityEvidence, original.evidence)
     XCTAssertEqual(second.identityEvidence.confidence, .verified)
@@ -402,7 +402,7 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
     let second = try await prepared.open(purpose: .recordingSeek)
     defer { second.driver.cancel() }
     inputAssertEqual(first.sourceID, second.sourceID)
-    inputAssertTrue(first.observation.acquisitionEpoch != second.observation.acquisitionEpoch)
+    inputAssertTrue(first.id != second.id)
     inputAssertEqual(second.identityEvidence.confidence, .uncertain)
     let fresh = try PreparedSource(PlaybackSourceContext(.http(request)))
     let third = try await fresh.open(purpose: .prepare)

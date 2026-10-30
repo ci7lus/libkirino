@@ -7,6 +7,23 @@ import XCTest
 @testable import KirinoPlayer
 
 final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
+  private func confirmTS(_ opened: OpenedRawInput, owner: RemoteRecordingInput) throws {
+    let native = try NativeInput(opened.driver)
+    defer { withExtendedLifetime(native) {} }
+    var source = native.source
+    var config = KirinoAppleWorkerConfig()
+    var prepared: OpaquePointer?
+    XCTAssertEqual(
+      kirino_apple_open_input(&source, opened.identity.handle, &config, &prepared, nil), KIRINO_OK)
+    let acquired = try XCTUnwrap(prepared)
+    defer { kirino_apple_open_input_destroy(acquired) }
+    var info = KirinoAppleOpenInputInfo()
+    kirino_apple_open_input_info(acquired, &info)
+    let transport = try MediaTransport(info.input)
+    XCTAssertEqual(transport, .ts)
+    try owner.confirm(transport)
+    XCTAssertEqual(opened.driver.seek(0, whence: KIRINO_SEEK_SET).status, KIRINO_OK)
+  }
   func testDeferredReopenValidatesResponseBeforeUsingOldCache() async throws {
     let data = dvrTransport()
     let server = try HTTPFixtureServer(.reopenChanged, body: data)
@@ -17,7 +34,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
       configuration: .init(
         buffers: .init(
           pastBufferBytes: data.count * 2, futureBufferBytes: 188 * 32)),
-      capacity: 4096, service: .automatic)
+      capacity: 4096)
     let first = try await owner.openFresh()
     _ = try readToEnd(first.driver)
     first.driver.cancel()
@@ -36,6 +53,10 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
       buffering: .init(buffers: .init(pastBufferBytes: data.count * 2, futureBufferBytes: 188 * 32))
     )
     let first = try await prepared.open(purpose: .prepare)
+    var config = KirinoAppleWorkerConfig()
+    let media = try OpenedMediaInput(raw: first, prepared: prepared, config: &config)
+    XCTAssertEqual(media.transport, .ts)
+    XCTAssertEqual(first.driver.seek(0, whence: KIRINO_SEEK_SET).status, KIRINO_OK)
     _ = try readToEnd(first.driver)
     first.driver.cancel()
     let replay = try await prepared.open(
@@ -43,7 +64,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
       seek: .mediaTime(.init(value: 3, timescale: 1)))
     defer { replay.driver.cancel() }
     XCTAssertEqual(replay.connection, first.connection)
-    XCTAssertNotEqual(replay.observation, first.observation)
+    XCTAssertNotEqual(replay.id, first.id)
     var time = KirinoRecordingTimeInfo()
     time.source.value = replay.sourceID.value
     time.revision = 1
@@ -68,8 +89,9 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
         headers: { await headers.next() }), identity: identity,
       configuration: .init(
         buffers: .init(pastBufferBytes: data.count * 2, futureBufferBytes: 188 * 32)),
-      capacity: 4096, service: .automatic)
+      capacity: 4096)
     let opened = try await owner.openFresh()
+    try confirmTS(opened, owner: owner)
     let first = try readExactly(opened.driver, count: data.count / 2 / 188 * 188)
     opened.driver.cancel()
     await opened.driver.join()
@@ -96,7 +118,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
       request: HTTPRequest(url: server.url, kind: .recording),
       identity: SourceIdentity(),
       configuration: .init(buffers: .init(pastBufferBytes: 188 * 4, futureBufferBytes: 188 * 32)),
-      capacity: 4096, service: .automatic)
+      capacity: 4096)
     let opened = try await owner.openFresh()
     _ = try readToEnd(opened.driver)
     opened.driver.cancel()
@@ -265,7 +287,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
       request: HTTPRequest(url: server.url, kind: .recording),
       identity: SourceIdentity(),
       configuration: .init(buffers: .init(pastBufferBytes: 188 * 4, futureBufferBytes: 0)),
-      capacity: 4096, service: .automatic)
+      capacity: 4096)
     let initial = try await owner.openFresh()
     _ = try readToEnd(initial.driver)
     initial.driver.cancel()

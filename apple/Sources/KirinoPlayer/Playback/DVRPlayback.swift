@@ -32,12 +32,10 @@ struct DVRPlaybackSource: Sendable {
   let requested, accessPoint: DVRPosition
   let clock: DVRClockBinding
   let reception: DVRReceptionScope
-  func open() throws -> OpenedInput {
+  func open() throws -> OpenedRawInput {
     let driver = try DVRInput(reader: reader)
-    let analysis = try NativeAnalysis(
-      identity: scope.identity, service: .ts(serviceID: clock.native.ts_service_id))
-    return OpenedInput(
-      driver: driver, identity: scope.identity, analysis: analysis,
+    return OpenedRawInput(
+      driver: driver, identity: scope.identity,
       identityEvidence: .init(confidence: .verified, basis: .none),
       connection: reception.connectionRevision, isPrimary: true, dvrClock: clock)
   }

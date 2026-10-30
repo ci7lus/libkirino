@@ -25,7 +25,7 @@ final class NativeWorkerProgressTests: XCTestCase, @unchecked Sendable {
       config.seek_preroll_milliseconds = 2000
     }
     var raw: OpaquePointer?
-    XCTAssertEqual(kirino_apple_worker_open(&source, &config, &raw), KIRINO_OK)
+    XCTAssertEqual(openTestMediaWorker(&source, &config, &raw), KIRINO_OK)
     let worker = try XCTUnwrap(raw)
     defer {
       kirino_apple_worker_destroy(worker)

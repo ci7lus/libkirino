@@ -40,7 +40,7 @@ private final class NativeScaleDriver {
     config.video_scale_budget = scale.budget
     config.decode.video_path = KIRINO_DECODE_SOFTWARE
     var raw: OpaquePointer?
-    XCTAssertEqual(kirino_apple_worker_open(&source, &config, &raw), KIRINO_OK)
+    XCTAssertEqual(openTestMediaWorker(&source, &config, &raw), KIRINO_OK)
     worker = try XCTUnwrap(raw)
   }
   deinit {

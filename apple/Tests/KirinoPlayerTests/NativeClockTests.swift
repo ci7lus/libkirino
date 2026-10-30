@@ -18,7 +18,7 @@ final class NativeClockTests: XCTestCase, @unchecked Sendable {
           defer { withExtendedLifetime(input) {} }
           var source = input.source
           var raw: OpaquePointer?
-          inputAssertEqual(kirino_apple_worker_open(&source, nil, &raw), KIRINO_OK)
+          inputAssertEqual(openTestMediaWorker(&source, nil, &raw), KIRINO_OK)
           var worker: OpaquePointer? = try XCTUnwrap(raw)
           var held: [OpaquePointer] = []
           defer {

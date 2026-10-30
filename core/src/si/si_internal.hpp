@@ -293,6 +293,7 @@ struct MMTState {
   KirinoAnalysisProgress progress() const;
   KirinoSISnapshot *snapshot();
   KirinoSourceIdentity *identity() const;
+  bool continuous() const;
   std::shared_ptr<Budget> budget() const;
 };
 

@@ -161,12 +161,8 @@ extern "C" KirinoStatus kirino_demux_query_analysis(const KirinoDemux *demux,
                                                     KirinoAcquisitionSummary *out) {
   if (!demux || !out)
     return KIRINO_INVALID_DATA;
-  if (demux->mmt) {
-    *out = {};
-    out->selection = demux->selection_info();
-    return KIRINO_UNSUPPORTED;
-  }
-  const auto status = kirino_analysis_query(demux->analysis.get(), out);
+  const auto status =
+      kirino_analysis_query(demux->mmt ? demux->mmt->analysis() : demux->analysis.get(), out);
   if (status == KIRINO_OK)
     out->selection = demux->selection_info();
   return status;
@@ -174,12 +170,8 @@ extern "C" KirinoStatus kirino_demux_query_analysis(const KirinoDemux *demux,
 
 extern "C" KirinoStatus kirino_demux_analysis_snapshot(KirinoDemux *demux, uint32_t flags,
                                                        KirinoSISnapshot **out) {
-  if (demux && demux->mmt) {
-    if (out)
-      *out = nullptr;
-    return out ? KIRINO_UNSUPPORTED : KIRINO_INVALID_DATA;
-  }
-  return kirino_analysis_snapshot(demux ? demux->analysis.get() : nullptr, flags, out);
+  return kirino_analysis_snapshot(
+      demux ? (demux->mmt ? demux->mmt->analysis() : demux->analysis.get()) : nullptr, flags, out);
 }
 
 extern "C" KirinoStatus kirino_demux_set_broadcast(KirinoDemux *demux, KirinoBroadcast *collector,

@@ -75,6 +75,6 @@ final class RemoteCacheReader: @unchecked Sendable {
   deinit { kirino_dvr_reader_release(handle) }
 }
 enum RecordingCacheAdmission: Sendable {
-  case hit(OpenedInput, DVRClockBinding)
+  case hit(OpenedRawInput, DVRClockBinding)
   case miss
 }

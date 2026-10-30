@@ -9,6 +9,7 @@
 extern "C" {
 #endif
 typedef struct KirinoAppleWorker KirinoAppleWorker;
+typedef struct KirinoAppleOpenInput KirinoAppleOpenInput;
 typedef struct KirinoAppleMedia KirinoAppleMedia;
 
 typedef enum {
@@ -70,6 +71,31 @@ typedef struct {
 } KirinoAppleWorkerConfig;
 
 typedef struct {
+  KirinoInputInfo input;
+  uint64_t input_bytes;
+  uint32_t remaining_prepare_milliseconds;
+} KirinoAppleOpenInputInfo;
+
+/* Classification owns one positioned reader and creates no analysis or decoder.
+ * The request must not supply input, observer or time_probe_source. Completion
+ * context is borrowed until initialization finishes or this owner is destroyed.
+ * All other retained request values survive the caller's configuration storage.
+ */
+KirinoStatus kirino_apple_open_input(const KirinoSource *, KirinoSourceIdentity *,
+                                     const KirinoAppleWorkerConfig *, KirinoAppleOpenInput **,
+                                     KirinoDemuxOpenInfo *);
+void kirino_apple_open_input_info(const KirinoAppleOpenInput *, KirinoAppleOpenInputInfo *);
+void kirino_apple_open_input_destroy(KirinoAppleOpenInput *);
+/* Consumes and clears the input slot on success or failure. Observer and
+ * optional timing callbacks are borrowed for this call; demux retains observer.
+ */
+KirinoStatus kirino_apple_worker_open_prepared(KirinoAppleOpenInput **, KirinoAnalysis *,
+                                               const KirinoSource *,
+                                               const KirinoRecordingProbeConfig *,
+                                               KirinoAppleWorker **, KirinoDemuxOpenInfo *,
+                                               KirinoAppleFailureDetail *);
+
+typedef struct {
   KirinoMediaKind kind;
   KirinoTrackID track_id;
   int32_t ts_pid;
@@ -85,8 +111,6 @@ typedef struct {
 /* All calls on one dedicated worker. Cancellation uses the retained source.
  * step publishes stable converted offers; receive transfers only that offer.
  */
-KirinoStatus kirino_apple_worker_open(const KirinoSource *, const KirinoAppleWorkerConfig *,
-                                      KirinoAppleWorker **);
 KirinoMediaCatalog *kirino_apple_worker_media_catalog(const KirinoAppleWorker *);
 uint64_t kirino_apple_worker_media_catalog_revision(const KirinoAppleWorker *);
 void kirino_apple_worker_time_info(const KirinoAppleWorker *, KirinoRecordingTimeInfo *);

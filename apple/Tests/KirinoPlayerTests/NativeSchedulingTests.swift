@@ -33,7 +33,7 @@ final class NativeSchedulingTests: XCTestCase, @unchecked Sendable {
           config.max_video_packet_bytes = videoPacketBytes
           config.demux.max_recovery_milliseconds = recoveryMilliseconds
           var raw: OpaquePointer?
-          XCTAssertEqual(kirino_apple_worker_open(&source, &config, &raw), KIRINO_OK)
+          XCTAssertEqual(openTestMediaWorker(&source, &config, &raw), KIRINO_OK)
           let worker = try XCTUnwrap(raw)
           defer {
             kirino_apple_worker_destroy(worker)

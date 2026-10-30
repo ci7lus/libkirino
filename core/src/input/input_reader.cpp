@@ -194,7 +194,7 @@ KirinoSeekResult InputReader::seek(int64_t offset, KirinoSeekWhence whence) noex
 KirinoInput::KirinoInput(const KirinoSource &source, KirinoInputConfig requested)
     : reader(source), config(requested) {
   if (!config.max_probe_bytes)
-    config.max_probe_bytes = 256 * 1024;
+    config.max_probe_bytes = kirino::input_probe_outer_bytes;
   if (!config.max_probe_reads)
     config.max_probe_reads = 4096;
   if (!config.max_probe_milliseconds)
@@ -289,9 +289,12 @@ KirinoStatus KirinoInput::probe() {
     else if (result == KIRINO_CANCELLED)
       info.end_reason = KIRINO_INPUT_END_CANCELLED;
     else if (result == KIRINO_LIMIT) {
-      info.end_reason = prefix.size() >= limit                      ? KIRINO_INPUT_END_BYTE_LIMIT
-                        : info.read_count >= config.max_probe_reads ? KIRINO_INPUT_END_READ_LIMIT
-                                                                    : KIRINO_INPUT_END_DEADLINE;
+      const auto cause = reader.limit_reason();
+      info.end_reason = prefix.size() >= limit || cause == kirino::ReadLimit::bytes
+                            ? KIRINO_INPUT_END_BYTE_LIMIT
+                        : cause == kirino::ReadLimit::reads    ? KIRINO_INPUT_END_READ_LIMIT
+                        : cause == kirino::ReadLimit::deadline ? KIRINO_INPUT_END_DEADLINE
+                                                               : KIRINO_INPUT_END_NONE;
     } else
       info.end_reason = KIRINO_INPUT_END_IO_ERROR;
   }

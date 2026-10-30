@@ -26,6 +26,9 @@ struct Budget;
 } // namespace kirino::analysis
 
 namespace kirino::demux {
+inline constexpr uint64_t default_prepare_bytes = 16 * 1024 * 1024;
+inline constexpr uint32_t default_prepare_milliseconds = 5000;
+
 inline uint64_t byte_seek_begin(uint64_t requested, uint64_t recovery_bytes) {
   const auto back = std::min<uint64_t>(4 * 1024 * 1024, recovery_bytes / 2);
   return requested > back ? requested - back : 0;
@@ -74,6 +77,10 @@ struct KirinoPacket {
 
   ~KirinoPacket() { av_packet_free(&native); }
 };
+
+namespace kirino::demux {
+inline constexpr size_t mmt_packet_storage_bytes = sizeof(KirinoPacket) + 256;
+}
 
 struct KirinoCatalog {
   std::atomic<unsigned> references{1};

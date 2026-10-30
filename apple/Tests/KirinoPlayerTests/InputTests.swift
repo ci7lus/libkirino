@@ -20,7 +20,7 @@ final class InputTests: XCTestCase, @unchecked Sendable {
       second.driver.cancel()
     }
     XCTAssertEqual(first.sourceID, second.sourceID)
-    XCTAssertNotEqual(first.observation, second.observation)
+    XCTAssertNotEqual(first.id, second.id)
     XCTAssertEqual(first.connection, 1)
     XCTAssertEqual(second.connection, 1)
     XCTAssertEqual(first.driver.read(1), .bytes(Data([1]), offset: 0))
@@ -63,7 +63,7 @@ final class InputTests: XCTestCase, @unchecked Sendable {
     let probe = try await prepared.open(purpose: .durationProbe)
     defer { probe.driver.cancel() }
     inputAssertEqual(primary.sourceID, probe.sourceID)
-    XCTAssertNotEqual(primary.observation.acquisitionEpoch, probe.observation.acquisitionEpoch)
+    XCTAssertNotEqual(primary.id, probe.id)
     inputAssertEqual(prepared.capabilities(for: primary), before)
     _ = prepared.capabilities(for: probe)
     inputAssertEqual(prepared.capabilities(for: primary), before)

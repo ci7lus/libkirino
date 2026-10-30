@@ -3,6 +3,7 @@
 #include <chrono>
 #include <future>
 #include <iostream>
+#include <memory>
 #include <string_view>
 #include <thread>
 using namespace input_test;
@@ -277,6 +278,29 @@ void byte_read_limits() {
   }
 }
 
+void source_resource_limit_has_no_invented_probe_cause() {
+  for (uint64_t reads : {1u, 100u}) {
+    Source source(ts());
+    auto callbacks = source.callbacks();
+    callbacks.read = [](void *context, uint8_t *, size_t) {
+      ++static_cast<Source *>(context)->reads;
+      return KirinoReadResult{KIRINO_LIMIT, 0, 0};
+    };
+    KirinoInputConfig config{};
+    config.max_probe_reads = reads;
+    KirinoInput *raw = nullptr;
+    CHECK_EQ(kirino_input_create(&callbacks, &config, &raw), KIRINO_OK);
+    std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input(raw, kirino_input_release);
+    CHECK_EQ(kirino_input_probe(raw), KIRINO_LIMIT);
+    KirinoInputInfo info{};
+    kirino_input_info(raw, &info);
+    CHECK_EQ(info.end_reason, KIRINO_INPUT_END_NONE);
+    CHECK_EQ(info.read_count, 1u);
+    CHECK_EQ(info.observed_bytes, 0u);
+    CHECK_EQ(source.reads.load(), 1u);
+  }
+}
+
 void prefix_once() {
   Source source(ts(192, 100));
   source.chunk = 137;
@@ -445,6 +469,7 @@ int main(int argc, char **argv) {
       {"hint_mismatch", hints_do_not_override},
       {"short_eof_false_sync", eof_and_false_sync},
       {"byte_read_limits", byte_read_limits},
+      {"source_resource_limit", source_resource_limit_has_no_invented_probe_cause},
       {"nonseekable_prefix_once", prefix_once},
       {"retained_reader", retained_reader},
       {"deadline_cancel", deadline_cancel},

@@ -3,6 +3,7 @@
 #include "check.hpp"
 #include "mmt/parser.hpp"
 #include "mmt_fixture.hpp"
+#include <aribtlv/types.hpp>
 #include <future>
 #include <iostream>
 #include <set>
@@ -78,6 +79,62 @@ static void split_input_preserves_owned_samples() {
   CHECK_EQ((*caption)->resources.size(), 1u);
   CHECK((*caption)->payload == std::vector<uint8_t>({'a', 'b', 'c'}));
   CHECK((*caption)->resources[0].bytes == std::vector<uint8_t>({'d', 'e', 'f'}));
+}
+
+static void admission_covers_pending_samples_and_borrowed_subtitle_storage() {
+  for (const auto collection : {Collection::playback, Collection::information}) {
+    auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{109});
+    Budget budget;
+    std::vector<CompressedStorage> projections;
+    Parser parser({{109}, 1}, ids, 1, budget, collection, std::nullopt,
+                  [&](const CompressedStorage &value) {
+                    projections.push_back(value);
+                    return KIRINO_OK;
+                  });
+    CHECK_EQ(parser.feed(media_wire(), 0), KIRINO_OK);
+    CHECK_EQ(parser.finish(), KIRINO_OK);
+    if (collection == Collection::information) {
+      CHECK(projections.empty());
+      CHECK_EQ(budget.usage(StorageKind::sample).peak_bytes, 0u);
+      continue;
+    }
+    std::vector<std::shared_ptr<const Sample>> samples;
+    std::shared_ptr<const Sample> sample;
+    while (parser.next(sample) == KIRINO_OK)
+      samples.push_back(std::move(sample));
+    CHECK_EQ(samples.size(), projections.size());
+    CHECK_EQ(samples.size(), 4u);
+    size_t audio = 0, captions = 0;
+    for (size_t i = 0; i < samples.size(); ++i) {
+      const auto &current = *samples[i];
+      const auto kind = current.configuration->data.description.kind;
+      const auto &projection = projections[i];
+      CHECK_EQ(projection.kind, kind);
+      size_t objects = 1;
+      size_t minimum = current.storage_bytes() + current.configuration->storage_bytes() +
+                       sizeof(aribtlv::AccessUnit) + current.payload.size() +
+                       current.resources.size() *
+                           (sizeof(aribtlv::SubtitleResource) + sizeof(Sample::ResourceView));
+      for (const auto &resource : current.resources)
+        minimum += resource.bytes.size();
+      for (size_t j = 0; j < i; ++j) {
+        if (samples[j]->configuration->data.description.kind != kind)
+          continue;
+        minimum += samples[j]->storage_bytes() + samples[j]->configuration->storage_bytes();
+        ++objects;
+      }
+      CHECK_EQ(projection.objects, objects);
+      CHECK(projection.bytes >= minimum);
+      if (kind == KIRINO_MEDIA_AUDIO)
+        ++audio;
+      if (kind == KIRINO_MEDIA_CAPTION) {
+        ++captions;
+        CHECK_EQ(current.resources.size(), 1u);
+      }
+    }
+    CHECK_EQ(audio, 2u);
+    CHECK_EQ(captions, 1u);
+  }
 }
 
 static void cancel_reset_and_retained_owners_are_independent() {
@@ -332,6 +389,7 @@ static void information_collection_preserves_budget_for_metadata() {
 int main() {
   try {
     split_input_preserves_owned_samples();
+    admission_covers_pending_samples_and_borrowed_subtitle_storage();
     cancel_reset_and_retained_owners_are_independent();
     temporary_shortage_and_partial_eof_do_not_fabricate_samples();
     admission_and_coordinate_failures_are_terminal();

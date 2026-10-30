@@ -5,6 +5,7 @@
 #include "codec_recovery.hpp"
 #include "demux/demux_internal.hpp"
 #include "kirino_deinterlace.h"
+#include "si/si_internal.hpp"
 #include "timing/clock_map.hpp"
 #include "timing/seek_rate.hpp"
 #import <Foundation/Foundation.h>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <utility>
 #include <vector>
 
 template <class T, auto Release> using Owned = std::unique_ptr<T, decltype(Release)>;
@@ -35,6 +37,16 @@ using Media = Owned<KirinoAppleMedia, kirino_apple_media_release>;
 static constexpr size_t media_limit = 32 * 1024 * 1024;
 
 static size_t packet_cost(const KirinoPacket *packet) {
+  if (packet->mmt_sample) {
+    const auto &sample = *packet->mmt_sample;
+    size_t cost = kirino::demux::mmt_packet_storage_bytes;
+    for (const auto bytes : {sample.storage_bytes(), sample.configuration->storage_bytes()}) {
+      if (bytes > SIZE_MAX - cost)
+        return SIZE_MAX;
+      cost += bytes;
+    }
+    return cost;
+  }
   size_t cost = sizeof(KirinoPacket) + sizeof(AVPacket) + 64;
   auto add = [&](size_t bytes) {
     if (bytes > SIZE_MAX - cost)
@@ -329,10 +341,248 @@ struct MeteredSource {
   }
 };
 
+struct InitializationCompletion {
+  void *context;
+  void (*callback)(void *);
+
+  explicit InitializationCompletion(const KirinoAppleWorkerConfig &config)
+      : context(config.initialization_context), callback(config.initialization_complete) {}
+
+  InitializationCompletion(InitializationCompletion &&other) noexcept
+      : context(other.context), callback(std::exchange(other.callback, nullptr)) {}
+
+  ~InitializationCompletion() { complete(); }
+
+  void complete() {
+    if (auto finish = std::exchange(callback, nullptr))
+      finish(context);
+  }
+};
+
+struct KirinoAppleOpenInput {
+  MeteredSource meter;
+  KirinoAppleWorkerConfig config;
+  Owned<KirinoCaptionBudget, kirino_caption_budget_release> caption{nullptr,
+                                                                    kirino_caption_budget_release};
+  Owned<KirinoAppleVideoScaleBudget, kirino_apple_video_scale_budget_release> scale{
+      nullptr, kirino_apple_video_scale_budget_release};
+  Owned<KirinoRecordingOrigin, kirino_recording_origin_release> origin{
+      nullptr, kirino_recording_origin_release};
+  std::optional<KirinoDVRClockBinding> dvr;
+  Owned<KirinoInput, kirino_input_release> input{nullptr, kirino_input_release};
+  std::optional<uint64_t> byte_target;
+  std::chrono::steady_clock::time_point deadline;
+  InitializationCompletion completion;
+
+  KirinoAppleOpenInput(const KirinoSource &source, KirinoAppleWorkerConfig request,
+                       InitializationCompletion &&finish)
+      : config(request), completion(std::move(finish)) {
+    config.open_result = nullptr;
+    config.failure_result = nullptr;
+    if (!config.demux.max_prepare_bytes)
+      config.demux.max_prepare_bytes = kirino::demux::default_prepare_bytes;
+    if (!config.demux.max_prepare_milliseconds)
+      config.demux.max_prepare_milliseconds = kirino::demux::default_prepare_milliseconds;
+    deadline = std::chrono::steady_clock::now() +
+               std::chrono::milliseconds(config.demux.max_prepare_milliseconds);
+    meter.original = source;
+    meter.limit = config.demux.max_prepare_bytes;
+    if (config.caption_budget) {
+      kirino_caption_budget_retain(config.caption_budget);
+      caption.reset(config.caption_budget);
+    }
+    if (config.video_scale_budget) {
+      kirino_apple_video_scale_budget_retain(config.video_scale_budget);
+      scale.reset(config.video_scale_budget);
+    }
+    if (config.demux.recording_origin) {
+      auto *value = const_cast<KirinoRecordingOrigin *>(config.demux.recording_origin);
+      kirino_recording_origin_retain(value);
+      origin.reset(value);
+    }
+    if (config.demux.dvr_clock) {
+      dvr = *config.demux.dvr_clock;
+      config.demux.dvr_clock = &*dvr;
+    }
+  }
+
+  ~KirinoAppleOpenInput() { completion.complete(); }
+
+  uint32_t remaining() const {
+    const auto value = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           deadline - std::chrono::steady_clock::now())
+                           .count();
+    return value > 0 ? static_cast<uint32_t>(value) : 0;
+  }
+
+  KirinoStatus preparation_status() const {
+    const auto status = input->reader.status();
+    if (status != KIRINO_OK && status != KIRINO_END)
+      return status;
+    if (input->reader.limit_reason() == kirino::ReadLimit::deadline || !remaining())
+      return KIRINO_LIMIT;
+    return KIRINO_OK;
+  }
+
+  bool deadline_expired() const {
+    return input->reader.limit_reason() == kirino::ReadLimit::deadline || !remaining();
+  }
+
+  KirinoStatus arm_deadline() {
+    const auto time = remaining();
+    if (!time)
+      return KIRINO_LIMIT;
+    input->reader.begin(UINT64_MAX, UINT64_MAX, time);
+    return KIRINO_OK;
+  }
+};
+
+extern "C" KirinoStatus kirino_apple_open_input(const KirinoSource *source,
+                                                KirinoSourceIdentity *identity,
+                                                const KirinoAppleWorkerConfig *request,
+                                                KirinoAppleOpenInput **out,
+                                                KirinoDemuxOpenInfo *report) {
+  if (out)
+    *out = nullptr;
+  KirinoDemuxOpenInfo evidence{};
+  if (identity)
+    evidence.input.source = kirino_source_identity_id(identity);
+  if (report)
+    *report = evidence;
+  const auto config = request ? *request : KirinoAppleWorkerConfig{};
+  InitializationCompletion completion(config);
+  return kirino::api::boundary([&] {
+    if (!out || !identity || !source || !source->info || !source->read || !source->seek ||
+        !source->cancel || !source->retain || !source->release)
+      return KIRINO_INVALID_DATA;
+    if (config.demux.input || config.demux.observer || config.time_probe_source ||
+        config.time_probe.observer)
+      return KIRINO_INVALID_DATA;
+    const auto selection = kirino::selection::parse(config.demux.selection);
+    evidence.selection = {{KIRINO_ACQUISITION_PARTIAL, KIRINO_ACQUISITION_REASON_INCOMPLETE},
+                          {},
+                          {evidence.input.source, 0}};
+    struct Report {
+      KirinoDemuxOpenInfo *out;
+      KirinoDemuxOpenInfo &value;
+      ~Report() {
+        if (out)
+          *out = value;
+      }
+    } publish{report, evidence};
+    if (const auto *canonical = std::get_if<kirino::selection::Canonical>(&selection)) {
+      if (canonical->value.source.value != identity->id.value)
+        return KIRINO_SOURCE_CHANGED;
+      if (identity->catalog->service_transport(canonical->value) == KIRINO_TRANSPORT_UNKNOWN) {
+        evidence.selection.acquisition = {KIRINO_ACQUISITION_STALE, 0};
+        return KIRINO_UNSUPPORTED;
+      }
+    }
+    if (config.start_mode != KIRINO_APPLE_START_NORMAL &&
+        config.start_mode != KIRINO_APPLE_START_RECORDING_SEEK &&
+        config.start_mode != KIRINO_APPLE_START_POSITIONED_DVR)
+      return KIRINO_INVALID_DATA;
+    if (config.start_mode == KIRINO_APPLE_START_POSITIONED_DVR && !config.demux.dvr_clock)
+      return KIRINO_INVALID_DATA;
+    auto prepared = std::make_unique<KirinoAppleOpenInput>(*source, config, std::move(completion));
+    auto metered = prepared->meter.callbacks();
+    KirinoInputConfig probe{};
+    probe.identity = identity;
+    probe.max_probe_bytes =
+        std::min(prepared->config.demux.max_prepare_bytes, kirino::input_probe_inner_bytes);
+    probe.max_retained_bytes = static_cast<size_t>(probe.max_probe_bytes);
+    probe.max_probe_milliseconds = prepared->remaining();
+    probe.wait_for_mmt_context = true;
+    if (!probe.max_probe_milliseconds)
+      return KIRINO_LIMIT;
+    KirinoInput *created = nullptr;
+    auto status = kirino_input_create(&metered, &probe, &created);
+    if (status != KIRINO_OK)
+      return status;
+    prepared->input.reset(created);
+    status = prepared->arm_deadline();
+    if (status != KIRINO_OK) {
+      evidence.input.end_reason = KIRINO_INPUT_END_DEADLINE;
+      return status;
+    }
+    if (config.initialize_at_byte_seek && config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK &&
+        config.seek_target.kind == KIRINO_APPLE_SEEK_PHYSICAL_BYTE) {
+      const auto info = metered.info(metered.context);
+      const auto target = config.seek_target.physical_byte;
+      if (!info.finite || !info.seekable || !info.length_known)
+        return KIRINO_UNSUPPORTED;
+      if (!info.length || target >= info.length || info.length > uint64_t(INT64_MAX))
+        return KIRINO_INVALID_DATA;
+      const auto recovery =
+          config.demux.max_recovery_bytes ? config.demux.max_recovery_bytes : 8 * 1024 * 1024;
+      const auto begin = kirino::demux::byte_seek_begin(target, recovery);
+      const auto positioned = created->reader.seek(int64_t(begin), KIRINO_SEEK_SET);
+      const auto state = prepared->preparation_status();
+      if (state != KIRINO_OK) {
+        if (state == KIRINO_LIMIT && prepared->deadline_expired())
+          evidence.input.end_reason = KIRINO_INPUT_END_DEADLINE;
+        return state;
+      }
+      if (positioned.status != KIRINO_OK)
+        return positioned.status;
+      if (positioned.actual_offset != int64_t(begin))
+        return KIRINO_IO_ERROR;
+      prepared->byte_target = target;
+    }
+    created->reader.end();
+    created->config.max_probe_milliseconds = prepared->remaining();
+    if (!created->config.max_probe_milliseconds) {
+      evidence.input.end_reason = KIRINO_INPUT_END_DEADLINE;
+      return KIRINO_LIMIT;
+    }
+    status = kirino_input_probe(created);
+    kirino_input_info(created, &evidence.input);
+    if (status != KIRINO_OK)
+      return status == KIRINO_END && evidence.input.observed_bytes ? KIRINO_UNSUPPORTED : status;
+    if (kirino_demux_input_support(&evidence.input) != KIRINO_DEMUX_INPUT_SUPPORTED)
+      return KIRINO_UNSUPPORTED;
+    const auto transport =
+        evidence.input.inner == KIRINO_INNER_TS ? KIRINO_TRANSPORT_TS : KIRINO_TRANSPORT_MMT;
+    if ((std::holds_alternative<kirino::selection::TSSid>(selection) &&
+         transport != KIRINO_TRANSPORT_TS) ||
+        (std::holds_alternative<kirino::selection::Canonical>(selection) &&
+         identity->catalog->service_transport(
+             std::get<kirino::selection::Canonical>(selection).value) != transport)) {
+      evidence.selection.acquisition = {KIRINO_ACQUISITION_UNSUPPORTED, 0};
+      return KIRINO_UNSUPPORTED;
+    }
+    status = prepared->arm_deadline();
+    if (status != KIRINO_OK) {
+      evidence.input.end_reason = KIRINO_INPUT_END_DEADLINE;
+      return status;
+    }
+    *out = prepared.release();
+    return KIRINO_OK;
+  });
+}
+
+extern "C" void kirino_apple_open_input_info(const KirinoAppleOpenInput *input,
+                                             KirinoAppleOpenInputInfo *out) {
+  if (!out)
+    return;
+  *out = {};
+  if (!input)
+    return;
+  kirino_input_info(input->input.get(), &out->input);
+  out->input_bytes = input->meter.total;
+  out->remaining_prepare_milliseconds = input->remaining();
+}
+
+extern "C" void kirino_apple_open_input_destroy(KirinoAppleOpenInput *input) { delete input; }
+
 struct KirinoAppleWorker {
   KirinoAppleFailureDetail failure{};
-  // This context outlives demux and forwards its retain to the original source.
-  MeteredSource input;
+  std::unique_ptr<KirinoAppleOpenInput> opening;
+  MeteredSource &input;
+
+  explicit KirinoAppleWorker(std::unique_ptr<KirinoAppleOpenInput> prepared)
+      : opening(std::move(prepared)), input(opening->meter), byte_target(opening->byte_target) {}
+
   std::optional<uint64_t> byte_target;
   KirinoAppleSeekStart seek_start{};
   Owned<KirinoDemux, kirino_demux_destroy> demux{nullptr, kirino_demux_destroy};
@@ -1113,9 +1363,7 @@ struct KirinoAppleWorker {
       return KIRINO_OK;
     if (kind != KIRINO_MEDIA_VIDEO)
       return KIRINO_LIMIT;
-    // Admission runs inside FFmpeg. Release only external compressed packets;
-    // decoder/run recovery waits until demux has returned to this worker.
-    auto release = [&](DecoderSlot &slot) {
+    auto release_video_packets = [&](DecoderSlot &slot) {
       if (slot.kind == KIRINO_MEDIA_VIDEO && !slot.packets.empty()) {
         slot.packets.clear();
         slot.packet_bytes = 0;
@@ -1123,9 +1371,9 @@ struct KirinoAppleWorker {
       }
     };
     for (auto &slot : decoders)
-      release(slot);
+      release_video_packets(slot);
     for (auto &slot : queued_runs)
-      release(slot);
+      release_video_packets(slot);
     return queued_bytes(kind) <= limit - projected ? KIRINO_OK : KIRINO_LIMIT;
   }
 
@@ -1789,26 +2037,52 @@ struct KirinoAppleWorker {
   }
 };
 
-extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
-                                                 const KirinoAppleWorkerConfig *requested,
-                                                 KirinoAppleWorker **out) {
-  auto *detail = requested ? requested->failure_result : nullptr;
+extern "C" KirinoStatus kirino_apple_worker_open_prepared(
+    KirinoAppleOpenInput **slot, KirinoAnalysis *observer, const KirinoSource *time_source,
+    const KirinoRecordingProbeConfig *time_probe, KirinoAppleWorker **out,
+    KirinoDemuxOpenInfo *report, KirinoAppleFailureDetail *detail) {
+  std::unique_ptr<KirinoAppleOpenInput> prepared(slot ? std::exchange(*slot, nullptr) : nullptr);
   if (detail)
     *detail = {KIRINO_APPLE_FAILURE_WORKER_OPEN};
-  auto finish = [&](KirinoStatus status) {
-    if (detail)
-      detail->primary_status = status;
+  if (out)
+    *out = nullptr;
+  if (report) {
+    *report = {};
+    if (prepared) {
+      kirino_input_info(prepared->input.get(), &report->input);
+      report->selection = {{KIRINO_ACQUISITION_PARTIAL, KIRINO_ACQUISITION_REASON_INCOMPLETE},
+                           {},
+                           {report->input.source, 0}};
+    }
+  }
+  bool deadline_expired = false;
+  const auto preparation_state = [&](const KirinoAppleOpenInput &input) {
+    const auto status = input.preparation_status();
+    deadline_expired |= status == KIRINO_LIMIT && input.deadline_expired();
     return status;
   };
-  if (!out)
-    return finish(KIRINO_INVALID_DATA);
-  *out = nullptr;
-  if (!source || !source->info || !source->read || !source->seek || !source->cancel ||
-      !source->retain || !source->release)
-    return finish(KIRINO_INVALID_DATA);
-  return finish(kirino::api::boundary([&] {
-    const auto started = std::chrono::steady_clock::now();
-    const auto config = requested ? *requested : KirinoAppleWorkerConfig{};
+  const auto status = kirino::api::boundary([&] {
+    if (!out || !prepared || !prepared->input)
+      return KIRINO_INVALID_DATA;
+    const auto preparation_status = preparation_state(*prepared);
+    if (preparation_status != KIRINO_OK)
+      return preparation_status;
+    KirinoInputInfo info{};
+    kirino_input_info(prepared->input.get(), &info);
+    if (observer) {
+      if (kirino_analysis_identity(observer) != prepared->input->identity)
+        return KIRINO_SOURCE_CHANGED;
+      if ((info.inner == KIRINO_INNER_TS) != (observer->ts() != nullptr))
+        return KIRINO_UNSUPPORTED;
+    }
+    auto config = prepared->config;
+    config.demux.input = prepared->input.get();
+    config.demux.observer = observer;
+    config.time_probe_source = time_source;
+    if (time_probe)
+      config.time_probe = *time_probe;
+    config.open_result = report;
+    config.failure_result = detail;
     if (config.start_mode != KIRINO_APPLE_START_NORMAL &&
         config.start_mode != KIRINO_APPLE_START_RECORDING_SEEK &&
         config.start_mode != KIRINO_APPLE_START_POSITIONED_DVR)
@@ -1818,7 +2092,7 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
     if (config.minimum_video_height > 2160 ||
         (config.minimum_video_height && !config.video_scale_budget))
       return KIRINO_INVALID_DATA;
-    auto worker = std::make_unique<KirinoAppleWorker>();
+    auto worker = std::make_unique<KirinoAppleWorker>(std::move(prepared));
     KirinoAppleVideoConverter *converter = nullptr;
     auto converter_status = kirino_apple_video_converter_create(&converter);
     if (converter_status != KIRINO_OK)
@@ -1841,7 +2115,6 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
         config.demux.max_recovery_bytes ? config.demux.max_recovery_bytes : 8 * 1024 * 1024;
     worker->audio_recovery_milliseconds =
         config.demux.max_recovery_milliseconds ? config.demux.max_recovery_milliseconds : 5000;
-    worker->input.original = *source;
     auto metered = worker->input.callbacks();
     if (config.max_video_packet_bytes > worker->video_packet_limit ||
         config.max_audio_packet_bytes > worker->audio_packet_limit ||
@@ -1859,23 +2132,11 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
     if (config.max_kd_bytes)
       worker->kd_limits.max_pending_bytes = config.max_kd_bytes;
     KirinoDemux *demux = nullptr;
-    if (config.initialize_at_byte_seek && config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK &&
-        config.seek_target.kind == KIRINO_APPLE_SEEK_PHYSICAL_BYTE) {
-      const auto info = metered.info(metered.context);
-      const auto requested = config.seek_target.physical_byte;
-      if (!info.finite || !info.seekable || !info.length_known)
-        return KIRINO_UNSUPPORTED;
-      if (!info.length || requested >= info.length || info.length > uint64_t(INT64_MAX))
-        return KIRINO_INVALID_DATA;
-      const auto begin = kirino::demux::byte_seek_begin(requested, worker->audio_recovery_bytes);
-      const auto positioned = metered.seek(metered.context, int64_t(begin), KIRINO_SEEK_SET);
-      if (positioned.status != KIRINO_OK)
-        return positioned.status;
-      if (positioned.actual_offset != int64_t(begin))
-        return KIRINO_IO_ERROR;
-      worker->byte_target = requested;
-    }
     auto demux_config = config.demux;
+    const auto ready = preparation_state(*worker->opening);
+    if (ready != KIRINO_OK)
+      return ready;
+    demux_config.max_prepare_milliseconds = worker->opening->remaining();
     worker->parent_buffer_admission_context = demux_config.buffer_admission_context;
     worker->parent_buffer_admission = demux_config.buffer_admission;
     demux_config.buffer_admission_context = worker.get();
@@ -1883,27 +2144,29 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
       return static_cast<KirinoAppleWorker *>(context)->admit_storage(kind, projected);
     };
     auto status = kirino_demux_open_with_info(&metered, &demux_config, &demux, config.open_result);
+    const auto acquired = preparation_state(*worker->opening);
     if (status != KIRINO_OK)
-      return status;
+      return acquired == KIRINO_OK ? status : acquired;
     worker->demux.reset(demux);
+    if (acquired != KIRINO_OK)
+      return acquired;
+    worker->opening->input->reader.end();
+    worker->input.limit = 0;
+    worker->input.bytes = 0;
     if (config.time_probe_source) {
       auto probe = config.time_probe;
-      const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::steady_clock::now() - started)
-                               .count();
       const auto budget =
           std::min(probe.max_milliseconds ? probe.max_milliseconds
                                           : uint32_t(KIRINO_RECORDING_PROBE_MILLISECONDS),
-                   uint32_t(KIRINO_RECORDING_PROBE_MILLISECONDS));
-      if (elapsed < budget) {
-        probe.max_milliseconds = budget - uint32_t(elapsed);
+                   worker->opening->remaining());
+      if (budget) {
+        probe.max_milliseconds = budget;
         const auto result = kirino_demux_probe_time_info(demux, config.time_probe_source, &probe);
         if (result == KIRINO_SOURCE_CHANGED || result == KIRINO_CANCELLED)
           return result;
       }
     }
-    if (config.initialization_complete)
-      config.initialization_complete(config.initialization_context);
+    worker->opening->completion.complete();
     if (config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK &&
         config.seek_target.kind == KIRINO_APPLE_SEEK_MEDIA_TIME) {
       if (!config.seek_target.media_time.valid || config.seek_target.media_time.timescale <= 0 ||
@@ -1985,7 +2248,12 @@ extern "C" KirinoStatus kirino_apple_worker_open(const KirinoSource *source,
     }
     *out = worker.release();
     return KIRINO_OK;
-  }));
+  });
+  if (report && deadline_expired)
+    report->input.end_reason = KIRINO_INPUT_END_DEADLINE;
+  if (detail)
+    detail->primary_status = status;
+  return status;
 }
 
 extern "C" KirinoMediaCatalog *kirino_apple_worker_media_catalog(const KirinoAppleWorker *worker) {

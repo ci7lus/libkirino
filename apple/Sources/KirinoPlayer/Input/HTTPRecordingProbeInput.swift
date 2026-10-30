@@ -25,7 +25,7 @@ final class HTTPRecordingBootstrap: @unchecked Sendable {
 
   init(
     input: HTTPInput, initialOffset: UInt64? = 0,
-    maximumInitializationBytes: Int = 16 * 1024 * 1024 + 256 * 1024,
+    maximumInitializationBytes: Int = 16 * 1024 * 1024 + MediaTransport.probePrefixBytes,
     initializationPrefix: Data? = nil,
     tailFactory: TailFactory? = nil
   ) throws {

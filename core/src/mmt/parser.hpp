@@ -2,6 +2,7 @@
 #pragma once
 #include "catalog/service_selection.hpp"
 #include "mmt/information.hpp"
+#include <functional>
 
 namespace kirino::catalog {
 class Identities;
@@ -9,6 +10,13 @@ class Identities;
 
 namespace kirino::mmt {
 enum class Collection { playback, information };
+
+struct CompressedStorage {
+  KirinoMediaKind kind;
+  size_t bytes, objects;
+};
+
+using StorageAdmission = std::function<KirinoStatus(const CompressedStorage &)>;
 
 struct Diagnostics {
   uint64_t malformed = 0, unsupported = 0, discontinuities = 0, resource_limits = 0;
@@ -20,7 +28,8 @@ class Parser final {
 
 public:
   Parser(KirinoObservationID, std::shared_ptr<catalog::Identities>, uint64_t observer, Budget,
-         Collection = Collection::playback, std::optional<selection::Intent> = std::nullopt);
+         Collection = Collection::playback, std::optional<selection::Intent> = std::nullopt,
+         StorageAdmission = {});
   ~Parser();
   Parser(const Parser &) = delete;
   Parser &operator=(const Parser &) = delete;

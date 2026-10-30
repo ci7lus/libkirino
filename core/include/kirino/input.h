@@ -27,6 +27,7 @@ typedef enum {
 } KirinoInputState;
 
 typedef enum {
+  /* NONE also preserves an upstream LIMIT whose finer cause is unavailable. */
   KIRINO_INPUT_END_NONE,
   KIRINO_INPUT_END_EOF,
   KIRINO_INPUT_END_BYTE_LIMIT,

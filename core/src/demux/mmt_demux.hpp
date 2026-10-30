@@ -19,5 +19,6 @@ public:
   std::unique_ptr<KirinoCatalog> catalog() const;
   bool catalog_changed(const KirinoCatalog &) const noexcept;
   KirinoServiceSelectionInfo selection_info() const;
+  KirinoAnalysis *analysis() const noexcept;
 };
 } // namespace kirino::demux

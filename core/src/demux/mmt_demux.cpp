@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "mmt_demux.hpp"
 #include "demux_internal.hpp"
+#include "si/si_internal.hpp"
 
 namespace kirino::demux {
 struct MMTDemux::Impl {
@@ -9,6 +10,9 @@ struct MMTDemux::Impl {
   InputReader reader;
   KirinoSourceIdentity *identity;
   KirinoDemuxConfig config;
+  std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> observer{
+      nullptr, kirino_analysis_destroy};
+  bool observer_started = false;
   std::unique_ptr<mmt::Parser> parser;
   std::array<uint8_t, 1024> buffer{};
   KirinoStatus terminal = KIRINO_OK;
@@ -56,10 +60,21 @@ struct MMTDemux::Impl {
     const auto result = reader.read(buffer.data(), buffer.size());
     if (result.status == KIRINO_END) {
       eof = true;
+      (void)kirino_analysis_finish(observer.get());
       return parser->finish();
     }
     if (result.status != KIRINO_OK)
       return result.status;
+    if (!observer_started) {
+      KirinoAnalysisProgress progress{};
+      KirinoAcquisitionSummary summary{};
+      (void)kirino_analysis_progress(observer.get(), &progress);
+      (void)kirino_analysis_query(observer.get(), &summary);
+      if (summary.finished || progress.next_offset != result.physical_offset)
+        (void)kirino_analysis_begin_epoch(observer.get(), result.physical_offset, nullptr);
+      observer_started = true;
+    }
+    (void)kirino_analysis_feed(observer.get(), buffer.data(), result.count, result.physical_offset);
     return parser->feed(std::span(buffer).first(result.count), result.physical_offset);
   }
 };
@@ -76,16 +91,45 @@ KirinoStatus MMTDemux::initialize() {
     if (impl_->parser)
       return KIRINO_INVALID_DATA;
     const auto &config = impl_->config;
-    if (config.observer || config.dvr_clock || config.recording_origin || config.buffer_admission ||
+    if (config.dvr_clock || config.recording_origin ||
         config.inspection != KIRINO_INSPECTION_PLAYBACK)
       return KIRINO_UNSUPPORTED;
+    if (config.observer) {
+      if (kirino_analysis_identity(config.observer) != impl_->identity)
+        return KIRINO_SOURCE_CHANGED;
+      if (!config.observer->mmt())
+        return KIRINO_UNSUPPORTED;
+      if (!config.observer->mmt()->continuous())
+        return KIRINO_INVALID_DATA;
+      kirino_analysis_retain(config.observer);
+      impl_->observer.reset(config.observer);
+    } else {
+      KirinoAnalysisConfig requested{};
+      requested.identity = impl_->identity;
+      requested.transport = KIRINO_TRANSPORT_MMT;
+      requested.mode = KIRINO_ANALYSIS_CONTINUOUS;
+      KirinoAnalysis *created = nullptr;
+      const auto status = kirino_analysis_create(&requested, &created);
+      if (status != KIRINO_OK)
+        return status;
+      impl_->observer.reset(created);
+    }
     KirinoObservationID observation{};
     const auto acquired = next_acquisition(*impl_->identity, observation);
     if (acquired != KIRINO_OK)
       return acquired;
+    mmt::StorageAdmission admission;
+    if (config.buffer_admission)
+      admission = [this](const mmt::CompressedStorage &projected) {
+        if (projected.objects > (UINT64_MAX - projected.bytes) / mmt_packet_storage_bytes)
+          return KIRINO_LIMIT;
+        const auto bytes = projected.bytes + projected.objects * uint64_t(mmt_packet_storage_bytes);
+        return impl_->config.buffer_admission(impl_->config.buffer_admission_context,
+                                              projected.kind, bytes);
+      };
     impl_->parser = std::make_unique<mmt::Parser>(
         observation, impl_->identity->catalog, observation.acquisition_epoch, impl_->budget,
-        mmt::Collection::playback, selection::parse(config.selection));
+        mmt::Collection::playback, selection::parse(config.selection), std::move(admission));
     for (;;) {
       const auto selected = impl_->parser->selection_info();
       if (selected.acquisition.state == KIRINO_ACQUISITION_STALE)
@@ -128,7 +172,7 @@ KirinoStatus MMTDemux::next(KirinoPacket **out) {
       if (read != KIRINO_OK && read != KIRINO_END)
         return read;
     }
-    auto reservation = impl_->budget.reserve(mmt::StorageKind::sample, sizeof(KirinoPacket) + 256);
+    auto reservation = impl_->budget.reserve(mmt::StorageKind::sample, mmt_packet_storage_bytes);
     auto packet = std::make_unique<KirinoPacket>();
     packet->mmt_reservation = std::move(reservation);
     packet->mmt_sample = std::move(sample);
@@ -218,4 +262,6 @@ KirinoServiceSelectionInfo MMTDemux::selection_info() const {
     info.acquisition = {KIRINO_ACQUISITION_UNSUPPORTED, 0};
   return info;
 }
+
+KirinoAnalysis *MMTDemux::analysis() const noexcept { return impl_->observer.get(); }
 } // namespace kirino::demux

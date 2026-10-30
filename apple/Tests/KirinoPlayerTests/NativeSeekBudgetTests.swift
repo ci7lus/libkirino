@@ -47,7 +47,7 @@ final class NativeSeekBudgetTests: XCTestCase {
     }
     var worker: OpaquePointer?
     var result = Result()
-    result.openStatus = kirino_apple_worker_open(&source, &config, &worker)
+    result.openStatus = openTestMediaWorker(&source, &config, &worker)
     result.seekBytes = input.seekBytes
     guard let worker else { return result }
     defer { kirino_apple_worker_destroy(worker) }

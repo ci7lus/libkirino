@@ -97,13 +97,13 @@ final class SourceIdentity: @unchecked Sendable {
 }
 final class NativeAnalysis: @unchecked Sendable {
   let handle: OpaquePointer
-  let initialObservation: AcquisitionIdentity
   init(
-    identity: SourceIdentity, service: PlaybackServiceSelector, observeClock: Bool = true,
-    origin: NativeRecordingOrigin? = nil
+    identity: SourceIdentity, transport: MediaTransport, service: PlaybackServiceSelector,
+    observeClock: Bool = true, origin: NativeRecordingOrigin? = nil
   ) throws {
     var config = KirinoAnalysisConfig()
     config.identity = identity.handle
+    config.transport = transport.native
     config.mode = KIRINO_ANALYSIS_CONTINUOUS
     config.selection = service.native
     config.observe_clock = observeClock
@@ -128,29 +128,18 @@ final class NativeAnalysis: @unchecked Sendable {
         throw InputFailure.invalidRequest
       }
     }
-    var summary = KirinoAcquisitionSummary()
-    kirino_analysis_query(result, &summary)
-    initialObservation = AcquisitionIdentity(summary.observation)
-  }
-  var recordingOrigin: NativeRecordingOrigin? { NativeRecordingOrigin(analysis: handle) }
-  func seed(_ origin: NativeRecordingOrigin?) throws {
-    guard let origin else { return }
-    guard kirino_analysis_seed_recording_origin(handle, origin.handle) == KIRINO_OK else {
-      throw InputFailure.invalidRequest
-    }
   }
   deinit { kirino_analysis_destroy(handle) }
 }
-struct OpenedInput: Sendable {
+struct OpenedRawInput: Sendable {
   let driver: any InputDriver
   let identity: SourceIdentity
-  let analysis: NativeAnalysis
+  let id = UUID()
   let identityEvidence: InputIdentityEvidence
   let connection: UInt64
   let isPrimary: Bool
   var dvrClock: DVRClockBinding? = nil
   var sourceID: PlaybackSourceID { identity.id }
-  var observation: AcquisitionIdentity { analysis.initialObservation }
 }
 final class PreparedSource: @unchecked Sendable {
   let source: PlaybackSource
@@ -158,6 +147,7 @@ final class PreparedSource: @unchecked Sendable {
   private let connectionTimeout: TimeInterval
   private let capacity: Int
   private let sharedLive: LiveInputSession?
+  private let bufferingRequired: Bool
   #if DEBUG
     func diagnosticSnapshot() -> InputDiagnosticSnapshot {
       if let sharedLive { return sharedLive.diagnosticPublisher.load() }
@@ -190,7 +180,7 @@ final class PreparedSource: @unchecked Sendable {
   private var latestFormat: KirinoInputInfo?
   private var retainedOrigin: NativeRecordingOrigin?
   private var timeState = RecordingTimeState()
-  private var primaryObservation: AcquisitionIdentity?
+  private var primaryOpenID: UUID?
   private var baseline: InputWitness? { context?.witness }
   private var primaryHTTP: HTTPInput?
   private var durationProbeConnection: UInt64?
@@ -205,6 +195,7 @@ final class PreparedSource: @unchecked Sendable {
     self.context = context
     self.connectionTimeout = connectionTimeout
     sharedLive = nil
+    bufferingRequired = false
     dvr = nil
     self.source = source
     self.capacity = capacity
@@ -219,13 +210,17 @@ final class PreparedSource: @unchecked Sendable {
     {
       remoteRecording = try RemoteRecordingInput(
         request: request, identity: identity,
-        configuration: buffering, capacity: capacity, service: service,
+        configuration: buffering, capacity: capacity,
         connectionTimeout: connectionTimeout, sourceContext: context)
     } else {
       remoteRecording = nil
     }
   }
-  init(sharedLive: LiveInputSession, service: PlaybackServiceSelector = .automatic) throws {
+  init(
+    sharedLive: LiveInputSession, service: PlaybackServiceSelector = .automatic,
+    bufferingRequired: Bool = false
+  ) throws {
+    self.bufferingRequired = bufferingRequired
     context = nil
     connectionTimeout = 60
     source = .http(sharedLive.request)
@@ -237,6 +232,7 @@ final class PreparedSource: @unchecked Sendable {
     identity = try SourceIdentity()
   }
   init(dvr: DVRPlaybackSource) {
+    bufferingRequired = true
     context = nil
     connectionTimeout = 60
     self.dvr = .history(dvr)
@@ -290,18 +286,18 @@ final class PreparedSource: @unchecked Sendable {
   var recordingStart: RecordingStartInformation {
     lock.withLock { retainedOrigin?.information ?? .unobserved }
   }
-  func openDurationProbe(for primary: OpenedInput) async throws -> OpenedInput {
+  func openDurationProbe(for primary: OpenedRawInput) async throws -> OpenedRawInput {
     let current = lock.withLock {
       primary.isPrimary && primary.connection == connection
-        && primary.observation == primaryObservation
+        && primary.id == primaryOpenID
     }
     guard current else { throw InputFailure.cancelled }
     return try await open(purpose: .durationProbe)
   }
-  func finishInitialization(for opened: OpenedInput) {
+  func finishInitialization(for opened: OpenedRawInput) {
     let primary = lock.withLock {
       opened.isPrimary && opened.connection == connection
-        && opened.observation == primaryObservation ? primaryHTTP : nil
+        && opened.id == primaryOpenID ? primaryHTTP : nil
     }
     if let prefix = primary?.recordingBootstrap?.finishInitialization(), !prefix.isEmpty {
       lock.withLock {
@@ -335,8 +331,8 @@ final class PreparedSource: @unchecked Sendable {
   }
   func open(
     purpose: OpenPurpose, seek: RecordingSeekTarget? = nil,
-    initializationByteLimit: Int = 16 * 1024 * 1024 + 256 * 1024
-  ) async throws -> OpenedInput {
+    initializationByteLimit: Int = 16 * 1024 * 1024 + MediaTransport.probePrefixBytes
+  ) async throws -> OpenedRawInput {
     guard !Task.isCancelled else { throw InputFailure.cancelled }
     let prefix: Data?
     if purpose == .recordingSeek, case .mediaTime = seek {
@@ -361,34 +357,31 @@ final class PreparedSource: @unchecked Sendable {
       } else {
         guard purpose == .dvrPlayback else { throw InputFailure.unsupported }
         let opened = try playback.open()
-        lock.withLock { connection = opened.connection }
+        lock.withLock {
+          connection = opened.connection
+          primaryOpenID = opened.id
+        }
         return opened
       }
     }
     if let sharedLive {
       let lease = try await sharedLive.attach(.livePlayback)
-      do {
-        let analysis = try NativeAnalysis(identity: lease.identity, service: service)
-        lock.withLock {
-          if case .history(let playback) = dvr { dvr = .live(owner: playback.owner) }
-          identity = lease.identity
-          connection = lease.connectionRevision
-          latestFormat = nil
-          timeState.beginObservation(retainingMeasurement: false)
-          primaryObservation = analysis.initialObservation
-        }
-        return OpenedInput(
-          driver: lease.driver, identity: lease.identity, analysis: analysis,
-          identityEvidence: lease.driver.identityWitness.evidence,
-          connection: lease.connectionRevision, isPrimary: true)
-      } catch {
-        lease.driver.cancel()
-        await lease.driver.join()
-        throw error
+      let opened = OpenedRawInput(
+        driver: lease.driver, identity: lease.identity,
+        identityEvidence: lease.driver.identityWitness.evidence,
+        connection: lease.connectionRevision, isPrimary: true)
+      lock.withLock {
+        if case .history(let playback) = dvr { dvr = .live(owner: playback.owner) }
+        identity = lease.identity
+        connection = lease.connectionRevision
+        latestFormat = nil
+        timeState.beginObservation(retainingMeasurement: false)
+        primaryOpenID = opened.id
       }
+      return opened
     }
     if let remoteRecording, purpose != .durationProbe {
-      let opened: OpenedInput
+      let opened: OpenedRawInput
       if purpose == .recordingSeek, case .mediaTime(let seekTo) = seek,
         case .hit(let hit, _) = try await remoteRecording.makeReader(at: seekTo)
       {
@@ -403,10 +396,9 @@ final class PreparedSource: @unchecked Sendable {
         }
         lock.withLock { recordingCache = purpose == .recordingSeek ? .miss : .inactive }
       }
-      try opened.analysis.seed(lock.withLock { retainedOrigin })
       lock.withLock {
         connection = opened.connection
-        primaryObservation = opened.observation
+        primaryOpenID = opened.id
         latestFormat = nil
         timeState.beginObservation(retainingMeasurement: true)
         primaryHTTP = remoteRecording.currentHTTPInput
@@ -429,7 +421,7 @@ final class PreparedSource: @unchecked Sendable {
       if purpose != .durationProbe {
         connection += 1
         latestFormat = nil
-        primaryObservation = nil
+        primaryOpenID = nil
         timeState.beginObservation(retainingMeasurement: !isLive)
       }
       return (identity, connection, isLive ? nil : baseline)
@@ -443,10 +435,9 @@ final class PreparedSource: @unchecked Sendable {
         return primaryHTTP
       }
       guard let bootstrap = primary.recordingBootstrap else { throw InputFailure.unsupported }
-      let analysis = try NativeAnalysis(identity: owner.0, service: service, observeClock: false)
-      return OpenedInput(
+      return OpenedRawInput(
         driver: try bootstrap.makeProbe(), identity: owner.0,
-        analysis: analysis, identityEvidence: primary.identityWitness.evidence,
+        identityEvidence: primary.identityWitness.evidence,
         connection: owner.1, isPrimary: false)
     }
     guard let context else { throw InputFailure.invalidRequest }
@@ -462,31 +453,50 @@ final class PreparedSource: @unchecked Sendable {
         try installBootstrap(
           primary, deferred: deferredUntilSeek, byteLimit: initializationByteLimit, prefix: prefix)
       }
-      let analysis = try NativeAnalysis(
-        identity: owner.0, service: service, observeClock: purpose != .durationProbe,
-        origin: purpose == .durationProbe ? nil : lock.withLock { retainedOrigin })
       let evidence = try lock.withLock {
         guard owner.1 == connection else { throw InputFailure.cancelled }
         let evidence = try context.accept(witness)
         if purpose != .durationProbe {
-          primaryObservation = analysis.initialObservation
           primaryHTTP = driver as? HTTPInput
         }
         return evidence
       }
-      return OpenedInput(
-        driver: driver, identity: owner.0, analysis: analysis,
+      let opened = OpenedRawInput(
+        driver: driver, identity: owner.0,
         identityEvidence: evidence, connection: owner.1,
         isPrimary: purpose != .durationProbe)
+      if opened.isPrimary {
+        try lock.withLock {
+          guard opened.connection == connection else { throw InputFailure.cancelled }
+          primaryOpenID = opened.id
+        }
+      }
+      return opened
     } catch {
       driver.cancel()
       await driver.join()
       throw error
     }
   }
+  func mediaAnalysis(for opened: OpenedRawInput, transport: MediaTransport) throws -> NativeAnalysis
+  {
+    let origin = try lock.withLock { () throws -> NativeRecordingOrigin? in
+      guard opened.isPrimary, opened.connection == connection, opened.id == primaryOpenID else {
+        throw InputFailure.cancelled
+      }
+      _ = try context?.accept(opened.driver.identityWitness)
+      return transport == .ts ? retainedOrigin : nil
+    }
+    if transport == .mmt, bufferingRequired || opened.dvrClock != nil {
+      throw PlaybackFailure.bufferingUnsupported
+    }
+    try remoteRecording?.confirm(transport)
+    return try NativeAnalysis(
+      identity: opened.identity, transport: transport, service: service, origin: origin)
+  }
   func shutdown() async { await remoteRecording?.close() }
   func capabilities(
-    for opened: OpenedInput, format: KirinoInputInfo? = nil,
+    for opened: OpenedRawInput, format: KirinoInputInfo? = nil,
     time: KirinoRecordingTimeInfo? = nil
   )
     -> InputCapabilitySnapshot
@@ -494,7 +504,7 @@ final class PreparedSource: @unchecked Sendable {
     lock.withLock {
       let primary =
         opened.isPrimary && opened.connection == connection
-        && opened.observation == primaryObservation
+        && opened.id == primaryOpenID
       if case .history = dvr {
         return InputCapabilitySnapshot(
           sourceID: opened.sourceID, revision: 1, finite: false,

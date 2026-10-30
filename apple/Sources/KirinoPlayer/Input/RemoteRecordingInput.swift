@@ -14,6 +14,12 @@ final class RemoteRecordingInput: @unchecked Sendable {
   private var baseline: HTTPIdentityWitness?
   private let sourceContext: PlaybackSourceContext?
   private var revision: UInt64 = 0
+  private enum TransportAdmission {
+    case pending([(Data, UInt64)], Int)
+    case ts
+    case refused
+  }
+  private var transport: TransportAdmission = .pending([], 0)
   #if DEBUG
     private var diagnosticReadMode: String?
     func diagnosticSnapshot() -> InputDiagnosticSnapshot {
@@ -30,20 +36,18 @@ final class RemoteRecordingInput: @unchecked Sendable {
       return value
     }
   #endif
-  private let service: PlaybackServiceSelector
   init(
     request: HTTPRequest, identity: SourceIdentity, configuration: DVRConfiguration,
-    capacity: Int, service: PlaybackServiceSelector, connectionTimeout: TimeInterval = 60,
+    capacity: Int, connectionTimeout: TimeInterval = 60,
     sourceContext: PlaybackSourceContext? = nil
   ) throws {
     self.sourceContext = sourceContext
     self.connectionTimeout = connectionTimeout
     self.request = request
     self.capacity = capacity
-    self.service = service
     cache = try RemoteRecordingCache(identity: identity, configuration: configuration)
   }
-  func openFresh(deferredUntilSeek: Bool = false) async throws -> OpenedInput {
+  func openFresh(deferredUntilSeek: Bool = false) async throws -> OpenedRawInput {
     let old = lock.withLock { input }
     old?.cancel()
     await old?.join()
@@ -63,6 +67,7 @@ final class RemoteRecordingInput: @unchecked Sendable {
       input = driver
       tail = 0
       revision += 1
+      transport = .pending([], 0)
       return driver
     }
     do {
@@ -94,13 +99,13 @@ final class RemoteRecordingInput: @unchecked Sendable {
       owner: self, cursor: reader.clock.native.bootstrap_begin, replay: reader)
     return .hit(try opened(reader: driver, clock: reader.clock), reader.clock)
   }
-  private func opened(reader: RemoteRecordingReader, clock: DVRClockBinding?) throws -> OpenedInput
+  private func opened(reader: RemoteRecordingReader, clock: DVRClockBinding?) throws
+    -> OpenedRawInput
   {
-    let analysis = try NativeAnalysis(identity: cache.identity, service: service)
     let evidence =
       try sourceContext?.accept(reader.identityWitness) ?? reader.identityWitness.evidence
-    return OpenedInput(
-      driver: reader, identity: cache.identity, analysis: analysis,
+    return OpenedRawInput(
+      driver: reader, identity: cache.identity,
       identityEvidence: evidence, connection: lock.withLock { revision },
       isPrimary: true, dvrClock: clock)
   }
@@ -109,20 +114,60 @@ final class RemoteRecordingInput: @unchecked Sendable {
     lock.withLock { input?.capabilities ?? .init(finite: true, seekable: false, length: nil) }
   }
   var witness: InputWitness { lock.withLock { input?.identityWitness ?? .unobserved } }
+  func confirm(_ observed: MediaTransport) throws {
+    try lock.withLock {
+      guard !closed else { throw InputFailure.cancelled }
+      guard observed == .ts else {
+        transport = .refused
+        throw PlaybackFailure.bufferingUnsupported
+      }
+      if case .pending(let chunks, _) = transport {
+        for (bytes, offset) in chunks { cache.feed(bytes, at: offset) }
+        transport = .ts
+      }
+    }
+  }
   func read(at cursor: UInt64, maximum: Int) -> InputRead {
+    if lock.withLock({
+      if case .refused = transport { return true }
+      return false
+    }) {
+      return .failure(.unsupported)
+    }
     let (input, tail) = lock.withLock { (self.input, self.tail) }
     #if DEBUG
       lock.withLock { diagnosticReadMode = cursor < tail ? "cacheReplay" : "network" }
     #endif
     guard let input else { return .failure(.cancelled) }
     if cursor < tail {
-      return cache.copy(at: cursor, maximum: maximum) ?? .failure(.ioError)
+      return lock.withLock {
+        if case .pending(let chunks, _) = transport,
+          let chunk = chunks.first(where: { $0.1 <= cursor && cursor - $0.1 < UInt64($0.0.count) })
+        {
+          let begin = Int(cursor - chunk.1)
+          return .bytes(
+            chunk.0.subdata(in: begin..<min(chunk.0.count, begin + maximum)), offset: cursor)
+        }
+        return cache.copy(at: cursor, maximum: maximum) ?? .failure(.ioError)
+      }
     }
     guard cursor == tail else { return .failure(.invalidRequest) }
     let result = input.read(min(maximum, 4096))
     if case .bytes(let data, let offset) = result {
-      cache.feed(data, at: offset)
-      lock.withLock { self.tail = offset + UInt64(data.count) }
+      return lock.withLock {
+        switch transport {
+        case .pending(var chunks, let bytes):
+          guard data.count <= MediaTransport.probePrefixBytes - bytes else {
+            return .failure(.resourceLimit)
+          }
+          chunks.append((data, offset))
+          transport = .pending(chunks, bytes + data.count)
+        case .ts: cache.feed(data, at: offset)
+        case .refused: return .failure(.unsupported)
+        }
+        self.tail = offset + UInt64(data.count)
+        return result
+      }
     }
     return result
   }

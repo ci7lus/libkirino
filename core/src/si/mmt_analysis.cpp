@@ -488,6 +488,8 @@ MMTState::~MMTState() = default;
 
 KirinoSourceIdentity *MMTState::identity() const { return impl->identity.get(); }
 
+bool MMTState::continuous() const { return impl->config.mode == KIRINO_ANALYSIS_CONTINUOUS; }
+
 std::shared_ptr<Budget> MMTState::budget() const { return impl->budget; }
 
 KirinoStatus MMTState::feed(const uint8_t *data, size_t size, uint64_t offset) {

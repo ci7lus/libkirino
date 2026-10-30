@@ -120,7 +120,8 @@ public struct PlaybackCatalog: Sendable, Equatable {
   }
 }
 public enum PlaybackFailure: Error, Sendable, Equatable {
-  case cancelled, unavailableService, unsupported, invalidState, invalidValue, sourceChanged
+  case cancelled, unavailableService, unsupported, bufferingUnsupported, invalidState, invalidValue,
+    sourceChanged
   case dvr(DVRFailure)
   case failed(code: Int32)
   case limit

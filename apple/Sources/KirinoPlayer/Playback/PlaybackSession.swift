@@ -2364,7 +2364,8 @@ public actor PlaybackSession {
           dvrIngressBytes: queueBytes),
         connectionTimeout: Double(limits.maxPrepareMilliseconds) / 1000)
       let owner = try DVRSession(configuration: configuration)
-      let prepared = try PreparedSource(sharedLive: input, service: service)
+      let prepared = try PreparedSource(
+        sharedLive: input, service: service, bufferingRequired: true)
       do {
         async let capture: Void = owner.start(input)
         async let catalog = prepare(prepared, service: service, ownedDVR: owner)

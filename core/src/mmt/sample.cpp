@@ -172,6 +172,8 @@ std::shared_ptr<const Reservation> Budget::reserve(StorageKind kind, size_t byte
 TrackConfiguration::TrackConfiguration(Data value, std::shared_ptr<const Reservation> reservation)
     : reservation_(std::move(reservation)), data(std::move(value)) {}
 
+size_t TrackConfiguration::storage_bytes() const noexcept { return reservation_->bytes; }
+
 KirinoTrackView TrackConfiguration::track_view() const {
   const auto &d = data.description;
   KirinoTrackView view{};
@@ -268,6 +270,17 @@ Sample::Sample(Header value, std::shared_ptr<const TrackConfiguration> config,
       configuration(std::move(config)), payload(std::move(bytes)), resources(std::move(sidecars)),
       resume(std::move(proof)) {}
 
+size_t Sample::storage_bytes() const noexcept { return reservation_->bytes; }
+
+Sample::StorageCost Sample::storage_cost(size_t payload_bytes, size_t resource_count,
+                                         size_t resource_bytes) {
+  add(resource_bytes, elements(resource_count, sizeof(SubtitleResource)));
+  size_t bytes = sizeof(Sample) + 256;
+  add(bytes, payload_bytes);
+  add(bytes, resource_bytes);
+  return {bytes, resource_bytes};
+}
+
 KirinoStatus Sample::copy(Header header, std::shared_ptr<const TrackConfiguration> configuration,
                           BodyView body, std::shared_ptr<const ResumeProof> proof, Budget &budget,
                           std::shared_ptr<const Sample> &out) {
@@ -303,17 +316,15 @@ KirinoStatus Sample::copy(Header header, std::shared_ptr<const TrackConfiguratio
       return KIRINO_LIMIT;
     if (body.payload.empty() && body.resources.empty())
       return KIRINO_INVALID_DATA;
-    size_t resource_bytes = elements(body.resources.size(), sizeof(SubtitleResource));
+    size_t resource_bytes = 0;
     for (const auto &resource : body.resources) {
       if (resource.bytes.size() > limits.max_resource_bytes)
         return KIRINO_LIMIT;
       add(resource_bytes, resource.bytes.size());
     }
-    size_t bytes = sizeof(Sample) + 256;
-    add(bytes, body.payload.size());
-    add(bytes, resource_bytes);
-    const auto caption_bytes = d.kind == KIRINO_MEDIA_CAPTION ? bytes : resource_bytes;
-    auto reservation = budget.reserve(StorageKind::sample, bytes, caption_bytes);
+    const auto cost = storage_cost(body.payload.size(), body.resources.size(), resource_bytes);
+    const auto caption_bytes = d.kind == KIRINO_MEDIA_CAPTION ? cost.bytes : cost.resource_bytes;
+    auto reservation = budget.reserve(StorageKind::sample, cost.bytes, caption_bytes);
     std::vector<uint8_t> payload(body.payload.begin(), body.payload.end());
     std::vector<SubtitleResource> resources;
     resources.reserve(body.resources.size());

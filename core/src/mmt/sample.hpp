@@ -135,6 +135,7 @@ public:
   };
 
   const Data data;
+  size_t storage_bytes() const noexcept;
   KirinoTrackView track_view() const;
   static KirinoStatus copy(const View &, Budget &, std::shared_ptr<const TrackConfiguration> &);
   TrackConfiguration(const TrackConfiguration &) = delete;
@@ -197,6 +198,13 @@ public:
     std::span<const ResourceView> resources;
   };
 
+  struct StorageCost {
+    size_t bytes, resource_bytes;
+  };
+
+  static StorageCost storage_cost(size_t payload_bytes, size_t resource_count,
+                                  size_t resource_bytes);
+  size_t storage_bytes() const noexcept;
   const Header header;
   const std::shared_ptr<const TrackConfiguration> configuration;
   const std::vector<uint8_t> payload;

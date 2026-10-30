@@ -45,7 +45,7 @@ final class YUVCompositorBenchmarkTests: XCTestCase, @unchecked Sendable {
           let input = try NativeInput(driver)
           var source = input.source
           var worker: OpaquePointer?
-          guard kirino_apple_worker_open(&source, nil, &worker) == KIRINO_OK, let worker
+          guard openTestMediaWorker(&source, nil, &worker) == KIRINO_OK, let worker
           else {
             throw InputFailure.ioError
           }

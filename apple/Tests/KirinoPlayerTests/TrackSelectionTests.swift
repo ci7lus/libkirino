@@ -19,10 +19,14 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
     let owner = try SourceIdentity()
     let other = try SourceIdentity()
     let id = PlaybackServiceID(sourceID: other.id, value: 1 << 40)
-    XCTAssertThrowsError(try NativeAnalysis(identity: owner, service: .canonical(id))) {
+    XCTAssertThrowsError(
+      try NativeAnalysis(identity: owner, transport: .ts, service: .canonical(id))
+    ) {
       XCTAssertEqual($0 as? InputFailure, .sourceChanged)
     }
-    XCTAssertThrowsError(try NativeAnalysis(identity: owner, service: .ts(serviceID: 0))) {
+    XCTAssertThrowsError(
+      try NativeAnalysis(identity: owner, transport: .ts, service: .ts(serviceID: 0))
+    ) {
       XCTAssertEqual($0 as? InputFailure, .invalidRequest)
     }
   }
@@ -189,7 +193,7 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
           let input = try NativeInput(driver)
           var source = input.source
           var worker: OpaquePointer?
-          inputAssertEqual(kirino_apple_worker_open(&source, nil, &worker), KIRINO_OK)
+          inputAssertEqual(openTestMediaWorker(&source, nil, &worker), KIRINO_OK)
           let handle = try XCTUnwrap(worker)
           defer {
             kirino_apple_worker_destroy(handle)

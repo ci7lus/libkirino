@@ -26,6 +26,8 @@ struct KirinoSourceIdentity {
 };
 
 namespace kirino {
+inline constexpr uint64_t input_probe_outer_bytes = 256 * 1024;
+inline constexpr uint64_t input_probe_inner_bytes = 2 * 1024 * 1024;
 KirinoStatus create_source_identity(std::shared_ptr<storage::RetainedBudget>,
                                     KirinoSourceIdentity **);
 enum class ReadLimit { none, bytes, reads, deadline };

@@ -198,7 +198,9 @@ final class ByteSeekTests: XCTestCase {
       let native = try NativeInput(opened.driver)
       var input = native.source
       var config = KirinoAppleWorkerConfig()
-      config.demux.observer = opened.analysis.handle
+      let analysis = try NativeAnalysis(
+        identity: opened.identity, transport: .ts, service: .automatic)
+      config.demux.observer = analysis.handle
       if let target {
         config.start_mode = KIRINO_APPLE_START_RECORDING_SEEK
         config.seek_target.kind = KIRINO_APPLE_SEEK_MEDIA_TIME
@@ -218,7 +220,7 @@ final class ByteSeekTests: XCTestCase {
           .onInitializationComplete?()
       }
       var worker: OpaquePointer?
-      let status = kirino_apple_worker_open(&input, &config, &worker)
+      let status = openTestMediaWorker(&input, &config, &worker)
       XCTAssertEqual(status, KIRINO_OK)
       XCTAssertTrue(completed)
       if let worker { kirino_apple_worker_destroy(worker) }

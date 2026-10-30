@@ -38,7 +38,7 @@ extension PlaybackFailure {
     let code: KirinoStatus
     switch self {
     case .cancelled: code = KIRINO_CANCELLED
-    case .unsupported, .unavailableService: code = KIRINO_UNSUPPORTED
+    case .unsupported, .unavailableService, .bufferingUnsupported: code = KIRINO_UNSUPPORTED
     case .limit: code = KIRINO_LIMIT
     case .invalidState, .invalidValue: code = KIRINO_INVALID_DATA
     case .sourceChanged: code = KIRINO_SOURCE_CHANGED
@@ -83,8 +83,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private var task: Task<Void, Never>?
   private struct TimingTimeout: Error {}
   private struct TimingInput {
-    let opened: OpenedInput
+    let opened: OpenedRawInput
     let deadline: ContinuousClock.Instant
+    let analysis: NativeAnalysis
   }
   private var pendingTiming: TimingInput?
   private var activeTiming: (any InputDriver)?
@@ -203,15 +204,32 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       return
     }
     task = Task {
-      let opened: Result<OpenedInput, Error>
+      let opened: Result<OpenedMediaInput, Error>
       do {
         let primary = try await source.open(
           purpose: purpose, seek: seek,
           initializationByteLimit: Int(
-            limits.maxPrepareBytes + min(limits.maxPrepareBytes, 256 * 1024)))
+            limits.maxPrepareBytes
+              + min(limits.maxPrepareBytes, UInt64(MediaTransport.probePrefixBytes))))
         lock.withLock { input = primary.driver }
-        if purpose != .recordingSeek { try await prepareTimingInput(source, primary: primary) }
-        opened = .success(primary)
+        let acquired: OpenedMediaInput = try await withCheckedThrowingContinuation { continuation in
+          queue.async { [self] in
+            do {
+              guard !isCancelled else { throw InputFailure.cancelled }
+              continuation.resume(
+                returning: try acquire(
+                  primary, prepared: source,
+                  service: service, generation: generation, seek: seek))
+            } catch { continuation.resume(throwing: error) }
+          }
+        }
+        if acquired.transport == .mmt, await source.associatedDVR() != nil {
+          throw PlaybackFailure.bufferingUnsupported
+        }
+        if purpose != .recordingSeek {
+          try await prepareTimingInput(source, primary: acquired, service: service)
+        }
+        opened = .success(acquired)
       } catch {
         lock.withLock { input }?.cancel()
         opened = .failure(error)
@@ -235,7 +253,24 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           case .failure(let error):
             guard !isCancelled else { return }
             let failure: PlaybackFailure
-            if let dvr = error as? DVRFailure {
+            if let acquisition = error as? MediaInputFailure {
+              failure =
+                acquisition.failure ?? self.failure(acquisition.status, requestedService: service)
+              var summary = KirinoAcquisitionSummary()
+              summary.observation = acquisition.report.selection.observation
+              summary.selection = acquisition.report.selection
+              summary.terminal_status = acquisition.status
+              information?.publish(
+                NativeInformationPublication(
+                  generation: generation,
+                  summary: summary, format: InputFormatInformation(acquisition.report.input),
+                  time: RecordingTimeInformation(.init()), si: nil, clock: nil,
+                  capabilities: source.capabilities(
+                    for: acquisition.raw, format: acquisition.report.input),
+                  connection: acquisition.raw.connection))
+            } else if let playback = error as? PlaybackFailure {
+              failure = playback
+            } else if let dvr = error as? DVRFailure {
               failure = .dvr(dvr)
             } else {
               switch error as? InputFailure {
@@ -256,7 +291,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                   code: failure.diagnostic.code, recoverable: false,
                   limitReached: failure.diagnostic.limitReached,
                   origin: error is DVRFailure ? .dvrInput : .workerOpen,
-                  context: .init(generation: generation),
+                  context: .init(
+                    generation: generation,
+                    nativeStatus: (error as? MediaInputFailure).map { Int32($0.status.rawValue) }),
                   dvrContext: failure.diagnostic.dvrContext)))
           }
         }
@@ -292,7 +329,10 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   }
   deinit { cancel() }
 
-  private func prepareTimingInput(_ prepared: PreparedSource, primary: OpenedInput) async throws {
+  private func prepareTimingInput(
+    _ prepared: PreparedSource, primary: OpenedMediaInput, service: PlaybackServiceSelector
+  ) async throws {
+    guard primary.transport == .ts else { return }
     guard !prepared.isDVR, primary.dvrClock == nil else { return }
     let raw = primary.driver.capabilities
     guard raw.finite, raw.seekable, raw.length != nil, !isCancelled
@@ -302,10 +342,11 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       + .milliseconds(
         Int(
           min(
-            limits.maxPrepareMilliseconds, UInt32(KIRINO_RECORDING_PROBE_MILLISECONDS))))
+            primary.info.remaining_prepare_milliseconds, UInt32(KIRINO_RECORDING_PROBE_MILLISECONDS)
+          )))
     do {
-      let opened = try await withThrowingTaskGroup(of: OpenedInput.self) { group in
-        group.addTask { try await prepared.openDurationProbe(for: primary) }
+      let opened = try await withThrowingTaskGroup(of: OpenedRawInput.self) { group in
+        group.addTask { try await prepared.openDurationProbe(for: primary.raw) }
         group.addTask {
           try await Task.sleep(until: deadline, clock: .continuous)
           throw TimingTimeout()
@@ -313,9 +354,11 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         defer { group.cancelAll() }
         return try await group.next()!
       }
+      let analysis = try NativeAnalysis(
+        identity: opened.identity, transport: .ts, service: service, observeClock: false)
       let stored = lock.withLock {
         guard !cancelled, ContinuousClock.now < deadline else { return false }
-        pendingTiming = TimingInput(opened: opened, deadline: deadline)
+        pendingTiming = TimingInput(opened: opened, deadline: deadline, analysis: analysis)
         return true
       }
       if !stored {
@@ -343,8 +386,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     return value
   }
   private func openNative(
-    _ source: inout KirinoSource, config: inout KirinoAppleWorkerConfig,
-    worker: inout OpaquePointer?
+    _ opened: OpenedMediaInput, worker: inout OpaquePointer?,
+    report: inout KirinoDemuxOpenInfo, failure: inout KirinoAppleFailureDetail
   ) throws -> KirinoStatus {
     let pending = lock.withLock {
       let result = pendingTiming
@@ -356,26 +399,26 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       pending?.opened.driver.cancel()
       lock.withLock { activeTiming = nil }
     }
-    guard let pending else { return kirino_apple_worker_open(&source, &config, &worker) }
-    guard ContinuousClock.now < pending.deadline else {
-      lock.withLock { timingOpenFailure = KIRINO_TIME_DEADLINE }
-      return kirino_apple_worker_open(&source, &config, &worker)
+    guard let pending, ContinuousClock.now < pending.deadline else {
+      if pending != nil { lock.withLock { timingOpenFailure = KIRINO_TIME_DEADLINE } }
+      return opened.consume(worker: &worker, report: &report, failure: &failure)
     }
     let native = try NativeInput(pending.opened.driver)
+    defer { withExtendedLifetime(native) {} }
     var probe = native.source
     let remaining = ContinuousClock.now.duration(to: pending.deadline).components
     let ms = remaining.seconds * 1000 + remaining.attoseconds / 1_000_000_000_000_000
-    guard ms > 0 else { return kirino_apple_worker_open(&source, &config, &worker) }
-    config.time_probe.observer = pending.opened.analysis.handle
-    config.time_probe.source_consistency_checked = true
-    config.time_probe.max_milliseconds = UInt32(min(Int64(KIRINO_RECORDING_PROBE_MILLISECONDS), ms))
+    guard ms > 0 else { return opened.consume(worker: &worker, report: &report, failure: &failure) }
+    var config = KirinoRecordingProbeConfig()
+    config.observer = pending.analysis.handle
+    config.source_consistency_checked = true
+    config.max_milliseconds = UInt32(min(Int64(KIRINO_RECORDING_PROBE_MILLISECONDS), ms))
     let status = withUnsafePointer(to: &probe) { pointer in
-      config.time_probe_source = pointer
-      defer {
-        config.time_probe_source = nil
-        withExtendedLifetime(native) {}
+      withUnsafePointer(to: &config) { configuration in
+        opened.consume(
+          probe: pointer, probeConfig: configuration,
+          worker: &worker, report: &report, failure: &failure)
       }
-      return kirino_apple_worker_open(&source, &config, &worker)
     }
     if let worker, ContinuousClock.now >= pending.deadline {
       var result = KirinoRecordingTimeInfo()
@@ -385,8 +428,54 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     return status
   }
 
+  private func acquire(
+    _ opened: OpenedRawInput, prepared: PreparedSource,
+    service: PlaybackServiceSelector, generation: UInt64,
+    seek: RecordingSeekTarget?
+  ) throws -> OpenedMediaInput {
+    var config = KirinoAppleWorkerConfig()
+    config.caption_budget = captionBudget?.native
+    config.minimum_video_height = minimumVideoHeight
+    config.video_scale_budget = videoScaleBudget?.native
+    config.worker_generation = generation
+    config.demux.selection = service.native
+    config.demux.max_prepare_bytes = limits.maxPrepareBytes
+    config.demux.max_recovery_bytes = limits.maxRecoveryBytes
+    config.demux.max_prepare_milliseconds = limits.maxPrepareMilliseconds
+    config.demux.max_recovery_milliseconds = limits.maxRecoveryMilliseconds
+    config.decode.video_path = KIRINO_DECODE_PREFER_HARDWARE
+    config.decode.max_frame_bytes = limits.maxMediaBytes
+    config.max_kd_frames = limits.maxKDFrames
+    config.max_kd_bytes = limits.maxKDBytes
+    if let seek {
+      config.start_mode = KIRINO_APPLE_START_RECORDING_SEEK
+      config.seek_preroll_milliseconds = limits.seekPrerollMilliseconds
+      switch seek {
+      case .mediaTime(let time):
+        if case .http(let request) = prepared.source, request.kind == .recording {
+          config.seek_lookup_milliseconds = limits.maxPrepareMilliseconds
+        }
+        config.seek_target.kind = KIRINO_APPLE_SEEK_MEDIA_TIME
+        config.seek_target.media_time = KirinoTime(
+          value: time.value, timescale: time.timescale, epoch: 0, valid: time.valid)
+      case .byteOffset(let offset):
+        config.seek_target.kind = KIRINO_APPLE_SEEK_PHYSICAL_BYTE
+        config.seek_target.physical_byte = offset
+        if case .http = prepared.source { config.initialize_at_byte_seek = true }
+      }
+    }
+    if var clock = opened.dvrClock?.native {
+      config.start_mode = KIRINO_APPLE_START_POSITIONED_DVR
+      return try withUnsafePointer(to: &clock) {
+        config.demux.dvr_clock = $0
+        return try OpenedMediaInput(raw: opened, prepared: prepared, config: &config)
+      }
+    }
+    return try OpenedMediaInput(raw: opened, prepared: prepared, config: &config)
+  }
+
   private func run(
-    opened: OpenedInput, prepared: PreparedSource, service: PlaybackServiceSelector,
+    opened: OpenedMediaInput, prepared: PreparedSource, service: PlaybackServiceSelector,
     generation: UInt64,
     seek: RecordingSeekTarget?
   ) {
@@ -407,74 +496,17 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           command.control.retire(command)
         }
       }
-      let native = try NativeInput(opened.driver)
-      var source = native.source
-      var config = KirinoAppleWorkerConfig()
-      if case .http = prepared.source, opened.dvrClock == nil {
-        native.onInitializationComplete = { prepared.finishInitialization(for: opened) }
-        config.initialization_context = Unmanaged.passUnretained(native).toOpaque()
-        config.initialization_complete = { context in
-          Unmanaged<NativeInput>.fromOpaque(context!).takeUnretainedValue()
-            .onInitializationComplete?()
-        }
-      }
-      config.caption_budget = captionBudget?.native
-      config.minimum_video_height = minimumVideoHeight
-      config.video_scale_budget = videoScaleBudget?.native
-      config.worker_generation = generation
-      config.demux.selection = service.native
-      config.demux.observer = opened.analysis.handle
-      config.demux.max_prepare_bytes = limits.maxPrepareBytes
-      config.demux.max_recovery_bytes = limits.maxRecoveryBytes
-      config.demux.max_prepare_milliseconds = limits.maxPrepareMilliseconds
-      config.demux.max_recovery_milliseconds = limits.maxRecoveryMilliseconds
-      config.decode.video_path = KIRINO_DECODE_PREFER_HARDWARE
-      config.decode.max_frame_bytes = limits.maxMediaBytes
-      config.max_kd_frames = limits.maxKDFrames
-      config.max_kd_bytes = limits.maxKDBytes
-      if let seek {
-        config.start_mode = KIRINO_APPLE_START_RECORDING_SEEK
-        config.seek_preroll_milliseconds = limits.seekPrerollMilliseconds
-        switch seek {
-        case .mediaTime(let time):
-          if case .http(let request) = prepared.source, request.kind == .recording {
-            config.seek_lookup_milliseconds = limits.maxPrepareMilliseconds
-          }
-          config.seek_target.kind = KIRINO_APPLE_SEEK_MEDIA_TIME
-          config.seek_target.media_time = KirinoTime(
-            value: time.value, timescale: time.timescale, epoch: 0, valid: time.valid)
-        case .byteOffset(let offset):
-          config.seek_target.kind = KIRINO_APPLE_SEEK_PHYSICAL_BYTE
-          config.seek_target.physical_byte = offset
-          if case .http = prepared.source { config.initialize_at_byte_seek = true }
-        }
-      }
+      let native = opened.native
       var worker: OpaquePointer?
       var openResult = KirinoDemuxOpenInfo()
       var openFailure = KirinoAppleFailureDetail()
-      let openStatus = try withUnsafeMutablePointer(to: &openFailure) { failurePointer in
-        config.failure_result = failurePointer
-        defer { config.failure_result = nil }
-        return try withUnsafeMutablePointer(to: &openResult) { pointer in
-          defer { prepared.finishInitialization(for: opened) }
-          config.open_result = pointer
-          defer { config.open_result = nil }
-          if var clock = opened.dvrClock?.native {
-            config.start_mode = KIRINO_APPLE_START_POSITIONED_DVR
-            return try withUnsafePointer(to: &clock) {
-              config.demux.dvr_clock = $0
-              defer { config.demux.dvr_clock = nil }
-              return try openNative(&source, config: &config, worker: &worker)
-            }
-          }
-          return try openNative(&source, config: &config, worker: &worker)
-        }
-      }
+      let openStatus = try openNative(
+        opened, worker: &worker, report: &openResult, failure: &openFailure)
       guard openStatus == KIRINO_OK, let worker else {
         if !isCancelled {
           var q = KirinoAcquisitionSummary()
           kirino_analysis_query(opened.analysis.handle, &q)
-          let capabilities = prepared.capabilities(for: opened, format: openResult.input)
+          let capabilities = prepared.capabilities(for: opened.raw, format: openResult.input)
           information?.publish(
             NativeInformationPublication(
               generation: generation, summary: q,
@@ -509,7 +541,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       var format = KirinoInputInfo()
       kirino_apple_worker_input_info(worker, &format)
       var time = recordingTime(worker)
-      var capabilities = prepared.capabilities(for: opened, format: format, time: time)
+      var capabilities = prepared.capabilities(for: opened.raw, format: format, time: time)
       let summary = copyCatalog(catalog, capabilities: capabilities)
       kirino_media_catalog_release(catalog)
       var retainedSI: NativeSIInformation?
@@ -742,7 +774,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         }
         time = recordingTime(worker)
         let currentCapabilities = prepared.capabilities(
-          for: opened, format: format, time: time)
+          for: opened.raw, format: format, time: time)
         if currentCapabilities != capabilities {
           capabilities = currentCapabilities
           guard events.send(.capabilities(capabilities, generation: generation)) else {

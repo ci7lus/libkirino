@@ -242,7 +242,7 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
           let input = try NativeInput(driver)
           var source = input.source
           var raw: OpaquePointer?
-          inputAssertEqual(kirino_apple_worker_open(&source, nil, &raw), KIRINO_OK)
+          inputAssertEqual(openTestMediaWorker(&source, nil, &raw), KIRINO_OK)
           let worker = try XCTUnwrap(raw)
           defer {
             kirino_apple_worker_destroy(worker)
@@ -526,7 +526,7 @@ final class VideoSelectionTests: XCTestCase, @unchecked Sendable {
           let input = try NativeInput(driver)
           var source = input.source
           var raw: OpaquePointer?
-          inputAssertEqual(kirino_apple_worker_open(&source, nil, &raw), KIRINO_OK)
+          inputAssertEqual(openTestMediaWorker(&source, nil, &raw), KIRINO_OK)
           let worker = try XCTUnwrap(raw)
           defer {
             kirino_apple_worker_destroy(worker)

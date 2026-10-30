@@ -722,19 +722,18 @@ extern "C" KirinoStatus kirino_analysis_clock_snapshot(KirinoAnalysis *a,
     *out = nullptr;
   if (!a || !out)
     return KIRINO_INVALID_DATA;
-  if (!a->ts())
-    return KIRINO_UNSUPPORTED;
   return kirino::api::boundary([&] {
-    if (a->ts()->clocks) {
+    if (a->ts() && a->ts()->clocks) {
       *out = a->ts()->clocks->snapshot();
       return KIRINO_OK;
     }
     auto value = std::make_unique<KirinoClockSnapshot>();
-    value->view.observation = a->ts()->summary.observation;
-    value->view.acquisition = a->ts()->summary.clock_mapping;
-    value->budget = a->ts()->budget;
+    const auto summary = a->ts() ? a->ts()->summary : a->mmt()->summary();
+    value->view.observation = summary.observation;
+    value->view.acquisition = summary.clock_mapping;
+    value->budget = a->budget();
     value->reservation = std::make_unique<Reservation>(
-        a->ts()->budget, Usage{0, 0, sizeof(KirinoClockSnapshot) + 64, 1});
+        value->budget, Usage{0, 0, sizeof(KirinoClockSnapshot) + 64, 1});
     *out = value.release();
     return KIRINO_OK;
   });

@@ -1230,6 +1230,55 @@ void late_context_probe_preserves_cancellation_and_deadline_evidence() {
   }
 }
 
+void information_only_clock_query_retains_its_actual_observation_without_a_media_origin() {
+  auto analysis = create();
+  feed(analysis.get(), classified_recording());
+  CHECK_EQ(kirino_analysis_finish(analysis.get()), KIRINO_OK);
+  KirinoAcquisitionSummary summary{};
+  CHECK_EQ(kirino_analysis_query(analysis.get(), &summary), KIRINO_OK);
+  KirinoClockSnapshot *created = nullptr;
+  CHECK_EQ(kirino_analysis_clock_snapshot(analysis.get(), &created), KIRINO_OK);
+  CHECK(created);
+  std::unique_ptr<KirinoClockSnapshot, decltype(&kirino_clock_snapshot_release)> clock(
+      created, kirino_clock_snapshot_release);
+  const auto *view = kirino_clock_snapshot_view(clock.get());
+  CHECK(view);
+  CHECK_EQ(view->observation.source.value, summary.observation.source.value);
+  CHECK_EQ(view->observation.acquisition_epoch, summary.observation.acquisition_epoch);
+  CHECK_EQ(view->acquisition.state, summary.clock_mapping.state);
+  CHECK_EQ(view->acquisition.reasons, summary.clock_mapping.reasons);
+  CHECK(!view->origin_observed);
+  CHECK(!view->recording_origin.media_origin.valid);
+  analysis.reset();
+  CHECK_EQ(kirino_clock_snapshot_view(clock.get())->observation.source.value,
+           summary.observation.source.value);
+}
+
+void clock_queries_share_the_actual_snapshot_quota_and_recover_after_release() {
+  KirinoAnalysisConfig config{};
+  config.max_snapshots = 1;
+  auto analysis = create(config);
+  feed(analysis.get(), classified_recording());
+  KirinoAnalysisProgress before{}, held{}, released{};
+  CHECK_EQ(kirino_analysis_progress(analysis.get(), &before), KIRINO_OK);
+  KirinoClockSnapshot *first = nullptr, *second = nullptr;
+  CHECK_EQ(kirino_analysis_clock_snapshot(analysis.get(), &first), KIRINO_OK);
+  CHECK(first);
+  CHECK_EQ(kirino_analysis_progress(analysis.get(), &held), KIRINO_OK);
+  CHECK_EQ(held.outstanding_snapshots, before.outstanding_snapshots + 1);
+  CHECK(held.snapshot_bytes > before.snapshot_bytes);
+  CHECK_EQ(kirino_analysis_clock_snapshot(analysis.get(), &second), KIRINO_LIMIT);
+  CHECK(!second);
+  CHECK(kirino_clock_snapshot_view(first));
+  kirino_clock_snapshot_release(first);
+  CHECK_EQ(kirino_analysis_progress(analysis.get(), &released), KIRINO_OK);
+  CHECK_EQ(released.outstanding_snapshots, before.outstanding_snapshots);
+  CHECK_EQ(released.snapshot_bytes, before.snapshot_bytes);
+  CHECK_EQ(kirino_analysis_clock_snapshot(analysis.get(), &second), KIRINO_OK);
+  CHECK(second);
+  kirino_clock_snapshot_release(second);
+}
+
 void incompatible_requests_do_not_dereference_ts_state() {
   auto analysis = create();
   KirinoSISnapshot *raw = nullptr;
@@ -1242,8 +1291,10 @@ void incompatible_requests_do_not_dereference_ts_state() {
   CHECK_EQ(kirino_analysis_query_recording_origin(analysis.get(), &origin_view),
            KIRINO_UNSUPPORTED);
   KirinoClockSnapshot *clock = nullptr;
-  CHECK_EQ(kirino_analysis_clock_snapshot(analysis.get(), &clock), KIRINO_UNSUPPORTED);
-  CHECK(!clock);
+  CHECK_EQ(kirino_analysis_clock_snapshot(analysis.get(), &clock), KIRINO_OK);
+  CHECK(clock);
+  CHECK_EQ(kirino_clock_snapshot_view(clock)->point_count, 0u);
+  kirino_clock_snapshot_release(clock);
   KirinoClockPublication *publication = nullptr;
   CHECK_EQ(kirino_analysis_clock_publication(analysis.get(), &publication), KIRINO_UNSUPPORTED);
   CHECK(!publication);
@@ -1271,6 +1322,8 @@ int main(int argc, char **argv) {
   }
   if (argc != 1)
     return 2;
+  information_only_clock_query_retains_its_actual_observation_without_a_media_origin();
+  clock_queries_share_the_actual_snapshot_quota_and_recover_after_release();
   ordinary_udp_exposes_actual_context_in_owned_typed_views();
   ordinary_udp_runner_reports_analysis_without_media_or_restart_claims();
   mixed_carriers_keep_equal_tuple_candidates_ambiguous_and_retire_omitted_packages();

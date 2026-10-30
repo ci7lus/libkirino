@@ -66,7 +66,7 @@ set(KIRINO_ANALYSIS_SOURCES core/src/api/recording_api.cpp core/src/timing/recor
   core/src/si/si_pf.cpp core/src/si/si_memory.cpp core/src/si/si_snapshot.cpp core/src/si/mmt_analysis.cpp core/src/si/si_tables.cpp core/src/si/time_table.cpp core/src/si/si_text.cpp)
 list(APPEND KIRINO_ANALYSIS_SOURCES core/src/catalog/mmt_identity.cpp
   core/src/mmt/sample.cpp core/src/mmt/storage.cpp core/src/mmt/catalog.cpp
-  core/src/mmt/evidence.cpp core/src/mmt/association.cpp core/src/mmt/parser.cpp)
+  core/src/mmt/evidence.cpp core/src/mmt/association.cpp core/src/mmt/clock.cpp core/src/mmt/parser.cpp)
 add_library(kirino_analysis SHARED ${KIRINO_ANALYSIS_SOURCES})
 target_include_directories(kirino_analysis PUBLIC core/include PRIVATE core/src)
 target_link_libraries(kirino_analysis PRIVATE Iconv::Iconv kirino_system_zlib MMT::aribtlv)
@@ -103,6 +103,11 @@ if(BUILD_TESTING)
   target_include_directories(mmt_parser_tests PRIVATE tests/support core/src)
   target_link_libraries(mmt_parser_tests PRIVATE kirino_analysis MMT::aribtlv)
   add_test(NAME mmt_parser COMMAND mmt_parser_tests)
+
+  add_executable(mmt_timing_tests tests/core/mmt_timing_tests.cpp)
+  target_include_directories(mmt_timing_tests PRIVATE tests/support core/src)
+  target_link_libraries(mmt_timing_tests PRIVATE kirino_analysis)
+  add_test(NAME mmt_timing COMMAND mmt_timing_tests)
   add_executable(mmt_identity_tests tests/core/mmt_identity_tests.cpp)
   target_include_directories(mmt_identity_tests PRIVATE tests/support core/src)
   target_link_libraries(mmt_identity_tests PRIVATE kirino_analysis)

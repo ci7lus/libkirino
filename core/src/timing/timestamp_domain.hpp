@@ -42,6 +42,10 @@ struct TimestampOutput {
 [[nodiscard]] bool rescale_to_microseconds(std::int64_t ticks, TimeBase base,
                                            std::int64_t &microseconds) noexcept;
 
+[[nodiscard]] bool compare_fractions(std::uint64_t left_numerator, std::uint64_t left_denominator,
+                                     std::uint64_t right_numerator, std::uint64_t right_denominator,
+                                     int &order) noexcept;
+
 enum class NormalizeStatus : std::int32_t { ok = 0, invalid_argument = 1, overflow = 2 };
 
 /// Converts and unwraps one timestamp clock domain.

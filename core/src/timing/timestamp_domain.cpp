@@ -56,6 +56,23 @@ bool divide(const WideUnsigned &value, std::uint32_t divisor, std::uint64_t &quo
 
 } // namespace
 
+bool compare_fractions(std::uint64_t left_numerator, std::uint64_t left_denominator,
+                       std::uint64_t right_numerator, std::uint64_t right_denominator,
+                       int &order) noexcept {
+  if (!left_denominator || !right_denominator)
+    return false;
+  const auto left = multiply(left_numerator, right_denominator);
+  const auto right = multiply(right_numerator, left_denominator);
+  for (std::size_t i = left.limbs.size(); i-- > 0;) {
+    if (left.limbs[i] == right.limbs[i])
+      continue;
+    order = left.limbs[i] < right.limbs[i] ? -1 : 1;
+    return true;
+  }
+  order = 0;
+  return true;
+}
+
 bool rescale_to_microseconds(std::int64_t ticks, TimeBase base,
                              std::int64_t &microseconds) noexcept {
   if (base.numerator == 0 || base.denominator == 0)

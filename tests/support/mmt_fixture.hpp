@@ -95,14 +95,16 @@ inline void append_u64(std::vector<std::uint8_t> &value, const std::uint64_t num
 inline void timing_descriptors(std::vector<std::uint8_t> &value, const std::uint32_t mpu_sequence,
                                const std::uint32_t timescale, const std::uint8_t au_count = 1,
                                const std::uint64_t mpu_presentation_time = 100ULL << 32U,
-                               const std::uint8_t leap_indicator = 0) {
+                               const std::uint8_t leap_indicator = 0,
+                               const bool declared_timescale = true) {
   std::vector<std::uint8_t> timestamp;
   append_u32(timestamp, mpu_sequence);
   append_u64(timestamp, mpu_presentation_time);
   descriptor(value, 0x0001, timestamp);
 
-  std::vector<std::uint8_t> extended{0x03};
-  append_u32(extended, timescale);
+  std::vector<std::uint8_t> extended{std::uint8_t(declared_timescale ? 0x03 : 0x02)};
+  if (declared_timescale)
+    append_u32(extended, timescale);
   append_u16(extended, 3000);
   append_u32(extended, mpu_sequence);
   extended.push_back(static_cast<std::uint8_t>(leap_indicator << 6U));

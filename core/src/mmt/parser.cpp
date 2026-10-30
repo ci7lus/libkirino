@@ -4,6 +4,7 @@
 #include "association.hpp"
 #include "catalog.hpp"
 #include "catalog/catalog_internal.hpp"
+#include "clock.hpp"
 #include "storage.hpp"
 #include <algorithm>
 #include <aribtlv/demuxer.hpp>
@@ -86,6 +87,7 @@ struct Parser::Impl final : aribtlv::Sink {
     std::shared_ptr<const ActualMpt> actual;
     size_t index = 0;
     std::shared_ptr<const TrackConfiguration> configuration;
+    Clock::TrackState clock;
 
     const aribtlv::TrackInfo &track() const { return actual->tracks[index]; }
   };
@@ -120,6 +122,7 @@ struct Parser::Impl final : aribtlv::Sink {
   std::pmr::vector<Row> rows;
   std::pmr::vector<std::shared_ptr<const Sample>> pending;
   Diagnostics diagnostics;
+  Clock clock;
   std::unique_ptr<aribtlv::Demuxer> provider;
 
   static std::shared_ptr<ParserStorage> make_storage(Budget &budget) {
@@ -717,18 +720,25 @@ struct Parser::Impl final : aribtlv::Sink {
         const auto &track = entry.proof->tracks[i];
         const auto id = prepared->track(entry.tracks[i]).id;
         const auto old = std::find_if(rows.begin(), rows.end(), [&](const auto &row) {
-          return row.configuration->data.description.track.value == id.value &&
-                 equivalent(row.track(), track);
+          return row.configuration->data.description.track.value == id.value;
         });
-        auto config = old == rows.end() ? configuration(track, entry.service, service, id)
-                                        : old->configuration;
+        auto config = old != rows.end() && equivalent(old->track(), track)
+                          ? old->configuration
+                          : configuration(track, entry.service, service, id);
         inventory->tracks.push_back(config);
-        updated.push_back({owner->fact, i, std::move(config)});
+        updated.push_back({owner->fact, i, std::move(config),
+                           old == rows.end() ? Clock::TrackState{} : old->clock});
       }
     }
     metadata.stage_inventory(*root, std::move(inventory));
     const bool unchanged =
         previous && root->inventory == previous->inventory && root->rosters == previous->rosters;
+    for (const auto &old : rows)
+      if (std::none_of(updated.begin(), updated.end(), [&](const auto &row) {
+            return row.configuration->data.description.track.value ==
+                   old.configuration->data.description.track.value;
+          }))
+        require(clock.retire(old.clock));
     prepared->commit();
     bank.swap(facts);
     rows.swap(updated);
@@ -982,8 +992,10 @@ struct Parser::Impl final : aribtlv::Sink {
         return dependent && !independent;
       };
       for (const auto &row : rows)
-        if (affected(row.configuration->data.transport.service))
+        if (affected(row.configuration->data.transport.service)) {
+          require(clock.retire(row.clock));
           identities->invalidate_mmt_service(observer, row.configuration->data.transport.service);
+        }
       std::erase_if(rows, [&](const auto &row) {
         return affected(row.configuration->data.transport.service);
       });
@@ -1122,6 +1134,7 @@ struct Parser::Impl final : aribtlv::Sink {
       header.source_ntp = time(*unit.source_ntp, header.epoch);
     if (unit.subtitle_reference_start_pts)
       header.subtitle_reference_start_pts = time(*unit.subtitle_reference_start_pts, header.epoch);
+    require(clock.observe(row->clock, row->configuration->data.description, header));
     std::pmr::vector<Sample::ResourceView> resources(storage.get());
     resources.reserve(unit.subtitle_resources.size());
     for (const auto &resource : unit.subtitle_resources)
@@ -1188,6 +1201,9 @@ KirinoStatus Parser::reset(KirinoObservationID observation) {
   if (observation.source.value != impl_->observation.source.value ||
       observation.acquisition_epoch <= impl_->observation.acquisition_epoch)
     return KIRINO_INVALID_DATA;
+  const auto clock_status = impl_->clock.reset();
+  if (clock_status != KIRINO_OK)
+    return impl_->fail(clock_status);
   {
     const auto current = impl_->metadata.snapshot();
     if (current && current->inventory) {

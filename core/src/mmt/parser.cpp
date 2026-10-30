@@ -9,6 +9,7 @@
 #include <aribtlv/demuxer.hpp>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <memory_resource>
 #include <tuple>
 
@@ -103,6 +104,12 @@ struct Parser::Impl final : aribtlv::Sink {
   std::optional<uint64_t> cursor;
   uint64_t decode_order = 0, next_configuration = 1, next_information = 1;
   Bank bank;
+
+  struct ObservationPins {
+    std::shared_ptr<const Inventory> inventory;
+    uint64_t remaining = 0;
+  } observation_pins;
+
   std::pmr::vector<Row> rows;
   std::pmr::vector<std::shared_ptr<const Sample>> pending;
   Diagnostics diagnostics;
@@ -165,6 +172,7 @@ struct Parser::Impl final : aribtlv::Sink {
     pending.clear();
     rows.clear();
     bank.clear();
+    observation_pins = {};
     metadata.reset(observation);
     if (attached) {
       identities->detach(observer);
@@ -386,7 +394,28 @@ struct Parser::Impl final : aribtlv::Sink {
     return false;
   }
 
-  void admit_subjects(const Information &root, const Bank &facts) const {
+  bool omitted_pin(const Information &root, const Bank &facts,
+                   const catalog::MMTServiceKey &service) const noexcept {
+    for (const auto &roster : root.rosters) {
+      if (roster->context_id != service.context || !current_roster(root, *roster))
+        continue;
+      for (const auto &location : roster->packages) {
+        if (location.package != service.package)
+          continue;
+        const auto target = package_target(root, *roster, location);
+        if (!target.found || target.ambiguous || target.context == service.context)
+          return false;
+        const auto fact = actual(facts, target.context, location.package);
+        if (!fact || !matches(root, location, target, *fact))
+          return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  void admit_subjects(const Information &root, const Bank &facts,
+                      std::span<const Membership> memberships) const {
     struct Key {
       uint32_t context = 0;
       std::span<const uint8_t> package;
@@ -412,6 +441,8 @@ struct Parser::Impl final : aribtlv::Sink {
       key(fact->service.context, fact->service.package);
       tracks += fact->tracks.size();
     }
+    for (const auto &member : memberships)
+      key(member.service.context, member.service.package);
     if (tracks > 256)
       throw api::Error{KIRINO_LIMIT};
     for (const auto &roster : root.rosters)
@@ -447,11 +478,11 @@ struct Parser::Impl final : aribtlv::Sink {
       std::erase_if(facts, [&](const auto &fact) {
         return contributes(*previous, *fact.fact) && !contributes(*root, *fact.fact);
       });
-    admit_subjects(*root, facts);
     size_t selectors = 0;
     for (const auto &roster : root->rosters)
       selectors += roster->packages.size() + roster->retired.size();
-    const auto maximum_memberships = std::min<size_t>(64, facts.size() + selectors);
+    const auto maximum_memberships =
+        std::min<size_t>(64, facts.size() + selectors + std::popcount(observation_pins.remaining));
     size_t scratch_bytes =
         512 + maximum_memberships * (sizeof(Membership) + sizeof(catalog::MMTDesiredService));
     for (const auto &fact : facts) {
@@ -463,6 +494,10 @@ struct Parser::Impl final : aribtlv::Sink {
     for (const auto &roster : root->rosters)
       for (const auto &location : roster->packages)
         scratch_bytes += 2 * location.package.size();
+    if (observation_pins.inventory)
+      for (size_t i = 0; i < observation_pins.inventory->services.size(); ++i)
+        if (observation_pins.remaining & (UINT64_C(1) << i))
+          scratch_bytes += 2 * observation_pins.inventory->services[i].transport.package.size();
     auto scratch = budget.reserve(StorageKind::catalog, scratch_bytes);
     std::vector<Membership> memberships;
     memberships.reserve(maximum_memberships);
@@ -471,6 +506,8 @@ struct Parser::Impl final : aribtlv::Sink {
                                       [&](const auto &entry) { return entry.service == key; });
       if (found != memberships.end())
         return *found;
+      if (memberships.size() == 64)
+        throw api::Error{KIRINO_LIMIT};
       memberships.push_back({key, nullptr, {}, {}});
       return memberships.back();
     };
@@ -518,6 +555,21 @@ struct Parser::Impl final : aribtlv::Sink {
           entry.proof = fact.get();
       }
     }
+    auto remaining_pins = observation_pins.remaining;
+    if (observation_pins.inventory)
+      for (size_t i = 0; i < observation_pins.inventory->services.size(); ++i) {
+        const auto bit = UINT64_C(1) << i;
+        if (!(remaining_pins & bit))
+          continue;
+        const auto &service = observation_pins.inventory->services[i].transport;
+        if (std::any_of(memberships.begin(), memberships.end(),
+                        [&](const auto &entry) { return entry.service == service; }) ||
+            omitted_pin(*root, facts, service))
+          remaining_pins &= ~bit;
+        else
+          member(service);
+      }
+    admit_subjects(*root, facts, memberships);
     if (previous && previous->inventory) {
       size_t position = 0;
       for (const auto &old : previous->inventory->services) {
@@ -583,6 +635,9 @@ struct Parser::Impl final : aribtlv::Sink {
     prepared->commit();
     bank.swap(facts);
     rows.swap(updated);
+    observation_pins.remaining = remaining_pins;
+    if (!remaining_pins)
+      observation_pins.inventory.reset();
     std::erase_if(pending, [&](const auto &sample) {
       return std::none_of(rows.begin(), rows.end(), [&](const auto &row) {
         return row.configuration->data.description.track.value == sample->header.track.value;
@@ -967,6 +1022,14 @@ KirinoStatus Parser::reset(KirinoObservationID observation) {
   if (observation.source.value != impl_->observation.source.value ||
       observation.acquisition_epoch <= impl_->observation.acquisition_epoch)
     return KIRINO_INVALID_DATA;
+  {
+    const auto current = impl_->metadata.snapshot();
+    if (current && current->inventory) {
+      impl_->observation_pins.inventory = current->inventory;
+      const auto count = current->inventory->services.size();
+      impl_->observation_pins.remaining = count == 64 ? UINT64_MAX : (UINT64_C(1) << count) - 1;
+    }
+  }
   impl_->provider.reset();
   impl_->pending.clear();
   impl_->rows.clear();

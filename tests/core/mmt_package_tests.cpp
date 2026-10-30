@@ -162,6 +162,85 @@ void roster_owners_outlive_parser_and_reset_discards_authority() {
   CHECK_EQ(meter->usage().bytes, 0u);
 }
 
+void partial_reacquisition_keeps_unobserved_logical_identity_without_old_proof() {
+  for (const bool reverse : {false, true})
+    for (const bool repeated_reset : {false, true}) {
+      Feed input;
+      input.send(video_mpt(101), 0x8000);
+      input.send(video_mpt(102, 0xf301), 0x8001);
+      const auto original = input.parser.information();
+      const auto track = original->inventory->tracks[reverse ? 0 : 1];
+      const auto service = original->inventory->services[reverse ? 0 : 1].id.value;
+      CHECK_EQ(input.parser.reset({{410}, 2}), KIRINO_OK);
+      input.offset = 0;
+      if (repeated_reset)
+        CHECK_EQ(input.parser.reset({{410}, 3}), KIRINO_OK);
+      CHECK(!input.parser.information());
+      if (reverse)
+        input.send(video_mpt(102, 0xf301), 0x8001);
+      else
+        input.send(video_mpt(101), 0x8000);
+      CHECK_EQ(input.ids->mmt_track(1, track->data.transport).id.value, 0u);
+      CHECK_EQ(input.ids->mmt_service(1, track->data.transport.service).value, 0u);
+      if (reverse)
+        input.send(video_mpt(101), 0x8000);
+      else
+        input.send(video_mpt(102, 0xf301), 0x8001);
+      const auto current = input.parser.information();
+      CHECK_EQ(current->inventory->services[1].id.value, service);
+      CHECK_EQ(current->inventory->tracks[1]->data.description.track.value,
+               track->data.description.track.value);
+      CHECK(current->inventory->tracks[1] != track);
+      CHECK_EQ(current->observation.acquisition_epoch, repeated_reset ? 3u : 2u);
+      CHECK_EQ(original->inventory->services[reverse ? 0 : 1].id.value, service);
+    }
+}
+
+void fresh_complete_roster_retires_only_its_own_unreacquired_scope() {
+  Feed input;
+  input.acquire();
+  input.send(video_mpt(103, 0xf302), 0x8002, 2);
+  const auto original = input.parser.information();
+  const auto removed = original->inventory->tracks[1];
+  const auto independent = original->inventory->tracks[2];
+  CHECK_EQ(input.parser.reset({{410}, 2}), KIRINO_OK);
+  input.offset = 0;
+  input.send(package_list(2, {{101, 0x8000}}));
+  input.send(video_mpt(101), 0x8000);
+  input.send(video_mpt(103, 0xf302), 0x8002, 2);
+  CHECK_EQ(input.ids->mmt_track(1, independent->data.transport).id.value,
+           independent->data.description.track.value);
+  input.send(package_list(3, {{101, 0x8000}, {102, 0x8001}}));
+  input.send(video_mpt(102), 0x8001);
+  CHECK(input.ids->mmt_track(1, removed->data.transport).id.value !=
+        removed->data.description.track.value);
+}
+
+void unreacquired_memberships_share_the_subject_limit_and_release_their_owners() {
+  std::shared_ptr<const Information> retained;
+  std::optional<Budget> meter;
+  {
+    Feed input;
+    meter = input.budget;
+    std::vector<Advertisement> advertised;
+    for (unsigned i = 0; i < 64; ++i)
+      advertised.push_back({{0, uint8_t(i + 1)}, {0, 0x80, uint8_t(i)}});
+    input.send(advertised_packages(1, advertised));
+    retained = input.parser.information();
+    CHECK_EQ(retained->inventory->services.size(), 64u);
+    CHECK_EQ(input.parser.reset({{410}, 2}), KIRINO_OK);
+    auto bytes = wire(input.sequence++, video_mpt(999), 0x9000);
+    bytes[4] = 0;
+    bytes[5] = 0x20;
+    CHECK_EQ(input.parser.feed(bytes, 0), KIRINO_LIMIT);
+    CHECK(!input.parser.information());
+    CHECK_EQ(retained->inventory->services.size(), 64u);
+  }
+  CHECK_EQ(meter->usage(StorageKind::parser).bytes, 0u);
+  retained.reset();
+  CHECK_EQ(meter->usage().bytes, 0u);
+}
+
 void another_observer_retiring_does_not_retire_a_waiting_membership() {
   for (bool new_observation : {false, true}) {
     auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{410});
@@ -176,6 +255,7 @@ void another_observer_retiring_does_not_retire_a_waiting_membership() {
     if (new_observation) {
       CHECK_EQ(first.parser.reset({{410}, 2}), KIRINO_OK);
       first.offset = 0;
+      second.send(package_list(2, {}));
     }
     first.send(package_list(2, {{101, 0x8001}}));
     CHECK_EQ(ids->mmt_track(1, retained->inventory->tracks[0]->data.transport).id.value, 0u);
@@ -193,6 +273,9 @@ int main() {
     retirement_location_changes_and_reappearance_have_distinct_proofs();
     contexts_and_identifier_provenance_do_not_alias();
     roster_owners_outlive_parser_and_reset_discards_authority();
+    partial_reacquisition_keeps_unobserved_logical_identity_without_old_proof();
+    fresh_complete_roster_retires_only_its_own_unreacquired_scope();
+    unreacquired_memberships_share_the_subject_limit_and_release_their_owners();
     another_observer_retiring_does_not_retire_a_waiting_membership();
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

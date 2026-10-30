@@ -79,6 +79,23 @@ KirinoSIState quality(KirinoAcquisitionItem i) {
   }
 }
 
+KirinoSIMMTNetworkFlow network_flow(const mmt::UdpFlow &flow) {
+  KirinoSIMMTNetworkFlow value{};
+  value.ip_version = flow.ip_version;
+  std::copy(flow.source.begin(), flow.source.end(), value.source);
+  std::copy(flow.destination.begin(), flow.destination.end(), value.destination);
+  value.source_port = flow.source_port;
+  value.destination_port = flow.destination_port;
+  return value;
+}
+
+uint64_t ntp(const std::array<uint8_t, 48> &header, size_t offset) {
+  uint64_t value = 0;
+  for (size_t i = 0; i < 8; ++i)
+    value = (value << 8) | header[offset + i];
+  return value;
+}
+
 struct Projection {
   std::unique_ptr<Reservation> reservation;
   std::shared_ptr<const mmt::Information> root;
@@ -89,6 +106,13 @@ struct Projection {
   std::vector<KirinoSIProgramView> programs;
   std::vector<KirinoSIMMTExtendedItemView> items;
   std::vector<KirinoSIGenreView> genres;
+  KirinoSIMMTEvidenceView evidence{};
+  std::vector<KirinoSIMMTFlowBindingView> flows;
+  std::vector<KirinoSIMMTNTPView> ntp;
+  std::vector<KirinoSIMMTMPTEvidenceView> mpts;
+  std::vector<KirinoSIMMTAssetTimingView> assets;
+  std::vector<KirinoSIMMTMPUTimestampView> timestamps;
+  std::vector<KirinoSIMMTExtendedTimestampView> extended_timestamps;
 };
 
 size_t add(size_t a, size_t n, size_t width = 1) {
@@ -101,6 +125,7 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
                                           const std::shared_ptr<Budget> &budget) {
   size_t services = 0, components = 0, descriptions = 0, programs = 0, events = 0, items = 0,
          genres = 0;
+  size_t flows = 0, ntps = 0, mpts = 0, assets = 0, timestamps = 0, extended = 0;
   if (root) {
     if (root->inventory) {
       services = root->inventory->services.size();
@@ -116,6 +141,16 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
           items = add(items, s->event->extended_items.size());
           genres = add(genres, s->event->genres.size());
         }
+    flows = root->flows.size();
+    ntps = root->ntp.size();
+    mpts = root->mpt_evidence.size();
+    for (const auto &mpt : root->mpt_evidence) {
+      assets = add(assets, mpt->assets.size());
+      for (const auto &asset : mpt->assets) {
+        timestamps = add(timestamps, asset.timestamps.size());
+        extended = add(extended, asset.extended_timestamps.size());
+      }
+    }
   }
   size_t charge = sizeof(Projection) + 128;
   charge = add(charge, services, sizeof(KirinoSIServiceView));
@@ -125,6 +160,12 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
   charge = add(charge, events, sizeof(KirinoSIEventView));
   charge = add(charge, items, sizeof(KirinoSIMMTExtendedItemView));
   charge = add(charge, genres, sizeof(KirinoSIGenreView));
+  charge = add(charge, flows, sizeof(KirinoSIMMTFlowBindingView));
+  charge = add(charge, ntps, sizeof(KirinoSIMMTNTPView));
+  charge = add(charge, mpts, sizeof(KirinoSIMMTMPTEvidenceView));
+  charge = add(charge, assets, sizeof(KirinoSIMMTAssetTimingView));
+  charge = add(charge, timestamps, sizeof(KirinoSIMMTMPUTimestampView));
+  charge = add(charge, extended, sizeof(KirinoSIMMTExtendedTimestampView));
   auto reservation = std::make_unique<Reservation>(budget, Usage{0, charge, charge, 0});
   auto out = std::make_shared<Projection>();
   out->reservation = std::move(reservation);
@@ -136,6 +177,12 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
   out->events.reserve(events);
   out->items.reserve(items);
   out->genres.reserve(genres);
+  out->flows.reserve(flows);
+  out->ntp.reserve(ntps);
+  out->mpts.reserve(mpts);
+  out->assets.reserve(assets);
+  out->timestamps.reserve(timestamps);
+  out->extended_timestamps.reserve(extended);
   if (!out->root)
     return out;
   if (const auto &inventory = out->root->inventory) {
@@ -242,6 +289,64 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
         v.genres = out->genres.data() + genre_begin;
       out->events.push_back(v);
     }
+  for (const auto &flow : out->root->flows)
+    out->flows.push_back(
+        {flow->context_id, network_flow(flow->flow), flow->generation, flow->observed_offset});
+  for (const auto &observation : out->root->ntp) {
+    const auto &header = observation->header;
+    out->ntp.push_back({network_flow(observation->flow), uint8_t((header[0] >> 3) & 7),
+                        uint8_t(header[0] & 7), uint8_t(header[0] >> 6), header[1], ntp(header, 16),
+                        ntp(header, 24), ntp(header, 32), ntp(header, 40),
+                        observation->observed_offset});
+  }
+  for (const auto &mpt : out->root->mpt_evidence) {
+    const auto asset_begin = out->assets.size();
+    for (const auto &asset : mpt->assets) {
+      KirinoSIMMTAssetTimingView value{};
+      value.asset_id = {asset.asset.data(), asset.asset.size()};
+      value.packet_id = asset.packet_id;
+      value.has_declared_timescale = asset.declared_timescale.has_value();
+      value.declared_timescale = asset.declared_timescale.value_or(0);
+      const auto timestamp_begin = out->timestamps.size(),
+                 extended_begin = out->extended_timestamps.size();
+      for (const auto &timestamp : asset.timestamps)
+        out->timestamps.push_back({timestamp.sequence, timestamp.ntp});
+      for (const auto &timestamp : asset.extended_timestamps)
+        out->extended_timestamps.push_back(
+            {timestamp.sequence, timestamp.pts_offset_type, timestamp.leap_indicator,
+             timestamp.decoding_time_offset, timestamp.dts_pts_offsets.data(),
+             timestamp.pts_offsets.data(), timestamp.dts_pts_offsets.size(),
+             timestamp.pts_offsets.size(), timestamp.uniform_pts_offsets});
+      value.timestamp_count = out->timestamps.size() - timestamp_begin;
+      value.extended_timestamp_count = out->extended_timestamps.size() - extended_begin;
+      if (value.timestamp_count)
+        value.timestamps = out->timestamps.data() + timestamp_begin;
+      if (value.extended_timestamp_count)
+        value.extended_timestamps = out->extended_timestamps.data() + extended_begin;
+      out->assets.push_back(value);
+    }
+    KirinoSIMMTMPTEvidenceView value{};
+    value.id = mpt->id;
+    value.transport.kind = KIRINO_TRANSPORT_MMT;
+    value.transport.value.mmt = {mpt->service.context,
+                                 {mpt->service.package.data(), mpt->service.package.size()}};
+    value.source_packet_id = mpt->source_packet_id;
+    value.version = mpt->version;
+    value.mode = mpt->mode;
+    value.route_generation = mpt->route_generation;
+    value.observed_offset = mpt->observed_offset;
+    value.asset_count = out->assets.size() - asset_begin;
+    if (value.asset_count)
+      value.assets = out->assets.data() + asset_begin;
+    out->mpts.push_back(value);
+  }
+  auto &evidence = out->evidence;
+  evidence.flow_bindings = out->flows.data();
+  evidence.flow_binding_count = out->flows.size();
+  evidence.ntp_observations = out->ntp.data();
+  evidence.ntp_observation_count = out->ntp.size();
+  evidence.mpt_observations = out->mpts.data();
+  evidence.mpt_observation_count = out->mpts.size();
   return out;
 }
 } // namespace
@@ -317,7 +422,8 @@ struct MMTState::Impl {
       const auto reason = status == KIRINO_LIMIT ? KIRINO_ACQUISITION_REASON_LIMIT
                                                  : KIRINO_ACQUISITION_REASON_INVALID;
       for (auto *item : {&acquired.inventory, &acquired.services, &acquired.events, &acquired.clock,
-                         &acquired.clock_mapping}) {
+                         &acquired.clock_mapping, &acquired.route_evidence, &acquired.ntp_evidence,
+                         &acquired.mpt_evidence}) {
         item->state = item->state == KIRINO_ACQUISITION_AVAILABLE ? KIRINO_ACQUISITION_STALE
                                                                   : KIRINO_ACQUISITION_PARTIAL;
         item->reasons |= reason;
@@ -508,6 +614,12 @@ KirinoSISnapshot *MMTState::snapshot() {
   v.service_details = p.descriptions.data();
   v.service_details_count = p.descriptions.size();
   v.acquisition = summary();
+  out->mmt_evidence = p.evidence;
+  out->mmt_evidence.observation = a.observation;
+  out->mmt_evidence.revision = a.root ? a.root->revision : 0;
+  out->mmt_evidence.routes = state.route_evidence;
+  out->mmt_evidence.ntp = state.ntp_evidence;
+  out->mmt_evidence.mpt = state.mpt_evidence;
   v.raw_sections = {KIRINO_ACQUISITION_UNSUPPORTED, 0};
   v.published_services = {
       p.descriptions.empty() ? KIRINO_ACQUISITION_UNOBSERVED : KIRINO_ACQUISITION_AVAILABLE, 0};

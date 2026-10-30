@@ -8,6 +8,22 @@ import XCTest
 final class AnalysisRunnerTests: XCTestCase, @unchecked Sendable {
   private let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+  func testMMTEvidenceComesFromTheActualInformationParserWithoutAMediaOrigin() async throws {
+    let result = try await AnalysisRunner.run(
+      source: .file(root.appendingPathComponent(".local/fixtures/mmt-information.mmts")),
+      request: .init(information: [.input, .services, .events]))
+    let evidence = await result.mmtEvidence()
+    XCTAssertEqual(evidence.mpt.state, .available)
+    XCTAssertEqual(evidence.routes.state, .available)
+    XCTAssertEqual(evidence.mptObservations.count, 1)
+    XCTAssertEqual(evidence.flowBindings.count, 1)
+    let mpt = try XCTUnwrap(evidence.mptObservations.first)
+    XCTAssertEqual(mpt.routeGeneration, 1)
+    XCTAssertEqual(mpt.assets[0].declaredTimescale, 180000)
+    XCTAssertEqual(mpt.assets[0].timestamps[0].presentationNTP, 100 << 32)
+    XCTAssertEqual(mpt.assets[0].extendedTimestamps[0].ptsOffsets[0].ticks, 3000)
+    XCTAssertNil(mpt.assets[2].declaredTimescale)
+  }
   func testMMTRunnerCopiesTypedInformationAlongsideUnsupportedRawRequest() async throws {
     var retained: ServiceInformationSnapshot?
     do {

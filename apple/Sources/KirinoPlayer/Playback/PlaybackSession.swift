@@ -464,6 +464,14 @@ public actor PlaybackSession {
     }
     return result
   }
+  public func mmtEvidence() async -> MMTEvidenceSnapshot {
+    let token = generation
+    let publication = informationPublication()
+    if publication?.si == nil { run?.worker.requestInformation() }
+    let result = await informationExecutor.mmtEvidence(publication)
+    guard token == generation else { return .init(state: .stale) }
+    return result
+  }
   private func presentedReceipt() async -> (PresentationSnapshot, NativeClockProof?) {
     let receiptGeneration = generation
     if normalActivity != .active {

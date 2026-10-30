@@ -6,6 +6,7 @@
 #include "kirino/broadcast.h"
 #include "kirino/recording.h"
 #include "kirino/timing.h"
+#include "mmt_evidence_fixture.hpp"
 #include "mmt_information_fixture.hpp"
 #include "mmt_package_fixture.hpp"
 #include "si/si_internal.hpp"
@@ -226,6 +227,71 @@ void component_tag_requires_evidence_and_keeps_all_sixteen_bits() {
     if (declared)
       CHECK_EQ(component.component_tag, uint16_t(tag));
   }
+}
+
+void public_raw_evidence_is_owned_and_does_not_create_a_media_origin() {
+  auto analysis = create();
+  auto wire = classified_recording();
+  input_test::append(wire, mmt_evidence_fixture::ntp_packet(0xec));
+  feed(analysis.get(), wire);
+  auto result = snapshot(analysis.get());
+  analysis.reset();
+  wire.clear();
+  wire.shrink_to_fit();
+  CHECK_EQ(kirino_si_snapshot_view(result.get())->service_count, 1u);
+  const auto *evidence = kirino_si_snapshot_mmt_evidence(result.get());
+  CHECK(evidence);
+  CHECK_EQ(evidence->flow_binding_count, 1u);
+  CHECK_EQ(evidence->flow_bindings[0].context_id, 1u);
+  CHECK_EQ(evidence->flow_bindings[0].flow.ip_version, 6u);
+  CHECK_EQ(evidence->flow_bindings[0].generation, 1u);
+  CHECK_EQ(evidence->ntp_observation_count, 1u);
+  CHECK_EQ(evidence->ntp_observations[0].transmit_ntp, UINT64_C(0xec00000000000000));
+  CHECK_EQ(evidence->mpt_observation_count, 1u);
+  const auto &mpt = evidence->mpt_observations[0];
+  CHECK_EQ(mpt.route_generation, 1u);
+  CHECK_EQ(mpt.asset_count, 3u);
+  CHECK_EQ(mpt.assets[0].timestamps[0].presentation_ntp, 100ULL << 32);
+  CHECK_EQ(mpt.assets[0].extended_timestamps[0].pts_offsets[0], 3000u);
+  CHECK(mpt.assets[0].has_declared_timescale);
+  CHECK_EQ(mpt.assets[0].declared_timescale, 180000u);
+  CHECK(!mpt.assets[2].has_declared_timescale);
+  CHECK_EQ(evidence->routes.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(evidence->ntp.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(evidence->mpt.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(kirino_si_snapshot_view(result.get())->acquisition.clock_mapping.state,
+           KIRINO_ACQUISITION_UNOBSERVED);
+}
+
+void raw_evidence_distinguishes_unobserved_ts_and_stale_publication() {
+  KirinoAnalysis *ts = nullptr;
+  KirinoAnalysisConfig config{};
+  CHECK_EQ(kirino_analysis_create(&config, &ts), KIRINO_OK);
+  auto ts_snapshot = snapshot(ts);
+  CHECK(!kirino_si_snapshot_mmt_evidence(ts_snapshot.get()));
+  kirino_analysis_destroy(ts);
+  auto empty = create();
+  auto unobserved = snapshot(empty.get());
+  CHECK(kirino_si_snapshot_mmt_evidence(unobserved.get()));
+  CHECK_EQ(kirino_si_snapshot_mmt_evidence(unobserved.get())->mpt.state,
+           KIRINO_ACQUISITION_UNOBSERVED);
+  auto wire = classified_recording();
+  input_test::append(wire, mmt_evidence_fixture::ntp_packet(0));
+  config.max_input_bytes = wire.size();
+  auto analysis = create(config);
+  feed(analysis.get(), wire);
+  auto good = snapshot(analysis.get());
+  const auto *before = kirino_si_snapshot_mmt_evidence(good.get());
+  CHECK_EQ(before->ntp_observations[0].transmit_ntp, 0u);
+  CHECK_EQ(before->mpt.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(kirino_analysis_feed(analysis.get(), wire.data(), 1, wire.size()), KIRINO_LIMIT);
+  auto limited = snapshot(analysis.get());
+  const auto *after = kirino_si_snapshot_mmt_evidence(limited.get());
+  CHECK_EQ(after->routes.state, KIRINO_ACQUISITION_STALE);
+  CHECK_EQ(after->ntp.state, KIRINO_ACQUISITION_STALE);
+  CHECK_EQ(after->mpt.state, KIRINO_ACQUISITION_STALE);
+  CHECK(after->mpt.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
+  CHECK_EQ(before->mpt.state, KIRINO_ACQUISITION_AVAILABLE);
 }
 
 void continuous_pressure_drops_input_and_reacquires_without_blocking_reads() {
@@ -562,6 +628,8 @@ int main(int argc, char **argv) {
   }
   if (argc != 1)
     return 2;
+  public_raw_evidence_is_owned_and_does_not_create_a_media_origin();
+  raw_evidence_distinguishes_unobserved_ts_and_stale_publication();
   typed_publication_survives_input_and_analysis();
   snapshots_share_views_and_copy_quota_outlives_producer();
   epochs_retire_authority_without_invalidating_old_snapshot();

@@ -363,6 +363,73 @@ typedef struct {
   KirinoAcquisitionItem raw_sections; /* MMT flattened metadata has no raw sections. */
 } KirinoSISnapshotView;
 
+typedef struct {
+  uint8_t ip_version, source[16], destination[16];
+  uint16_t source_port, destination_port;
+} KirinoSIMMTNetworkFlow;
+
+typedef struct {
+  uint32_t context_id;
+  KirinoSIMMTNetworkFlow flow;
+  uint64_t generation, observed_offset;
+} KirinoSIMMTFlowBindingView;
+
+typedef struct {
+  KirinoSIMMTNetworkFlow flow;
+  uint8_t version, mode, leap_indicator, stratum;
+  /* Raw NTP fixed-point values. No era or Unix UTC conversion is implied. */
+  uint64_t reference_ntp, origin_ntp, receive_ntp, transmit_ntp;
+  uint64_t observed_offset;
+} KirinoSIMMTNTPView;
+
+typedef struct {
+  uint32_t mpu_sequence_number;
+  uint64_t presentation_ntp;
+} KirinoSIMMTMPUTimestampView;
+
+typedef struct {
+  uint32_t mpu_sequence_number;
+  uint8_t pts_offset_type, leap_indicator;
+  uint16_t decoding_time_offset;
+  const uint16_t *dts_pts_offsets, *pts_offsets;
+  size_t dts_pts_offset_count, pts_offset_count;
+  bool uniform_pts_offsets;
+} KirinoSIMMTExtendedTimestampView;
+
+typedef struct {
+  KirinoBytesView asset_id;
+  uint16_t packet_id;
+  bool has_declared_timescale;
+  uint32_t declared_timescale;
+  const KirinoSIMMTMPUTimestampView *timestamps;
+  size_t timestamp_count;
+  const KirinoSIMMTExtendedTimestampView *extended_timestamps;
+  size_t extended_timestamp_count;
+} KirinoSIMMTAssetTimingView;
+
+typedef struct {
+  KirinoServiceID id;
+  KirinoServiceTransportView transport;
+  uint16_t source_packet_id;
+  uint8_t version, mode;
+  /* Zero means no IP binding was proven when this complete MPT was received. */
+  uint64_t route_generation, observed_offset;
+  const KirinoSIMMTAssetTimingView *assets;
+  size_t asset_count;
+} KirinoSIMMTMPTEvidenceView;
+
+typedef struct {
+  KirinoObservationID observation;
+  uint64_t revision;
+  KirinoAcquisitionItem routes, ntp, mpt;
+  const KirinoSIMMTFlowBindingView *flow_bindings;
+  size_t flow_binding_count;
+  const KirinoSIMMTNTPView *ntp_observations;
+  size_t ntp_observation_count;
+  const KirinoSIMMTMPTEvidenceView *mpt_observations;
+  size_t mpt_observation_count;
+} KirinoSIMMTEvidenceView;
+
 /* Retained consumer copies share the same optional-information storage quota.
  * A lease has no snapshot slot. Release after the last immutable copy owner. */
 typedef struct KirinoInformationBytes KirinoInformationBytes;
@@ -393,6 +460,9 @@ void kirino_analysis_destroy(KirinoAnalysis *);
 /* Every view pointer is immutable and valid until the last snapshot release.
  * A retained snapshot survives later feeds and destruction of its analysis. */
 const KirinoSISnapshotView *kirino_si_snapshot_view(const KirinoSISnapshot *);
+/* Snapshot-owned raw evidence. NULL for TS; availability is separate from
+ * current-route eligibility, media-to-UTC mapping and restart eligibility. */
+const KirinoSIMMTEvidenceView *kirino_si_snapshot_mmt_evidence(const KirinoSISnapshot *);
 void kirino_si_snapshot_retain(KirinoSISnapshot *);
 void kirino_si_snapshot_release(KirinoSISnapshot *);
 #ifdef __cplusplus

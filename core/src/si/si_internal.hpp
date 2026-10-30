@@ -186,6 +186,7 @@ struct KirinoSISnapshot {
   std::shared_ptr<const kirino::analysis::Roster> roster;
   std::shared_ptr<const kirino::timing::PFHistory> pf_history;
   std::shared_ptr<const void> mmt_projection;
+  KirinoSIMMTEvidenceView mmt_evidence{};
 };
 
 namespace kirino::analysis {

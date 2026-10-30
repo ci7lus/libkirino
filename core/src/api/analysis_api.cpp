@@ -102,6 +102,10 @@ const KirinoSISnapshotView *kirino_si_snapshot_view(const KirinoSISnapshot *s) {
   return s ? &s->view : nullptr;
 }
 
+const KirinoSIMMTEvidenceView *kirino_si_snapshot_mmt_evidence(const KirinoSISnapshot *s) {
+  return s && s->mmt_projection ? &s->mmt_evidence : nullptr;
+}
+
 void kirino_si_snapshot_retain(KirinoSISnapshot *s) {
   if (s)
     ++s->references;

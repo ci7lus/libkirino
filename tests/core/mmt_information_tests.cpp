@@ -505,19 +505,7 @@ void flow_generations_enrich_unknown_routes_and_preserve_equal_receipts() {
   CHECK_EQ(known->flows[0]->generation, 1u);
 }
 
-Bytes ntp_packet(uint8_t timestamp) {
-  Bytes ip(96);
-  ip[0] = 0x60;
-  ip[5] = 56;
-  ip[6] = 17;
-  ip[8] = 1;
-  ip[24] = 0xff;
-  ip[41] = ip[43] = 123;
-  ip[45] = 56;
-  ip[48] = 0x24;
-  ip[88] = timestamp;
-  return mmt_fixture::tlv(2, ip);
-}
+using mmt_evidence_fixture::ntp_packet;
 
 void optional_ntp_pressure_keeps_last_good_evidence_and_recovers() {
   Feed input;

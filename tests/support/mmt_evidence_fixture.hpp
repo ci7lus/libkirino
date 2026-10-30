@@ -33,4 +33,18 @@ inline std::vector<uint8_t> compressed(uint16_t cid, uint8_t mode,
   bytes.insert(bytes.end(), payload.begin(), payload.end());
   return mmt_fixture::tlv(3, bytes);
 }
+
+inline std::vector<uint8_t> ntp_packet(uint8_t timestamp) {
+  std::vector<uint8_t> ip(96);
+  ip[0] = 0x60;
+  ip[5] = 56;
+  ip[6] = 17;
+  ip[8] = 1;
+  ip[24] = 0xff;
+  ip[41] = ip[43] = 123;
+  ip[45] = 56;
+  ip[48] = 0x24;
+  ip[88] = timestamp;
+  return mmt_fixture::tlv(2, ip);
+}
 } // namespace mmt_evidence_fixture

@@ -177,6 +177,19 @@ public final class AnalysisResult: @unchecked Sendable {
     trackCount = view?.media.flatMap { kirino_media_catalog_view($0)?.pointee.track_count } ?? 0
   }
   private let informationExecutor = InformationExecutor()
+  public func mmtEvidence() async -> MMTEvidenceSnapshot {
+    let view = handle.flatMap { kirino_analysis_result_view($0)?.pointee }
+    let summary = view?.state.acquisition ?? KirinoAcquisitionSummary()
+    let native = view?.si.map { si -> NativeSIInformation in
+      kirino_si_snapshot_retain(si)
+      return NativeSIInformation(adopting: si)
+    }
+    let publication = NativeInformationPublication(
+      generation: 0, summary: summary,
+      format: format, time: RecordingTimeInformation(view?.state.recording_time ?? .init()),
+      si: native, clock: nil)
+    return await informationExecutor.mmtEvidence(publication)
+  }
   public func clockInformation() async -> ClockInformationSnapshot {
     await informationExecutor.clock(self)
   }

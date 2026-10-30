@@ -153,6 +153,57 @@ actor InformationExecutor {
     return SemanticInformation.tracks(raw, contents: current.content, storage: current.storage)
   }
   private nonisolated let admission = InformationAdmission()
+  nonisolated func mmtEvidence(_ publication: NativeInformationPublication?) async
+    -> MMTEvidenceSnapshot
+  {
+    guard admission.enter() else { return .init(state: .limited) }
+    defer { admission.leave() }
+    return await convertMMTEvidence(publication)
+  }
+  private struct MMTEvidenceKey: Equatable {
+    let stamp: InformationStamp
+    let hasSI, hasEvidence, unsupported: Bool
+  }
+  private var mmtEvidenceKey: MMTEvidenceKey?
+  private var cachedMMTEvidence: MMTEvidenceSnapshot?
+  private func convertMMTEvidence(_ publication: NativeInformationPublication?)
+    -> MMTEvidenceSnapshot
+  {
+    guard let publication else {
+      mmtEvidenceKey = nil
+      cachedMMTEvidence = nil
+      return .init()
+    }
+    let raw = publication.si.flatMap { kirino_si_snapshot_mmt_evidence($0.handle)?.pointee }
+    let unsupported =
+      publication.si != nil && raw == nil
+      || publication.format.state == .identified && publication.format.inner != .mmt
+    let stamp = InformationStamp(publication.summary, contentRevision: raw?.revision ?? 0)
+    let key = MMTEvidenceKey(
+      stamp: stamp, hasSI: publication.si != nil,
+      hasEvidence: raw != nil, unsupported: unsupported)
+    if mmtEvidenceKey == key, let cachedMMTEvidence {
+      if cachedMMTEvidence.minimumCopyBytes == 0 { return cachedMMTEvidence }
+      if let si = publication.si,
+        kirino_si_available_copied_bytes(si.handle) < cachedMMTEvidence.minimumCopyBytes
+      {
+        return cachedMMTEvidence
+      }
+    }
+    mmtEvidenceKey = key
+    guard let si = publication.si else {
+      let missing: InformationState =
+        publication.summary.observation.acquisition_epoch == 0 ? .unobserved : .limited
+      let value = MMTEvidenceSnapshot(stamp: stamp, state: unsupported ? .unsupported : missing)
+      cachedMMTEvidence = value
+      return value
+    }
+    let value = MMTEvidenceProjector.copy(
+      si.handle, summary: publication.summary,
+      onRelease: { [invalidations] in invalidations.signal() })
+    cachedMMTEvidence = value
+    return value
+  }
   nonisolated func clock(_ result: AnalysisResult) async -> ClockInformationSnapshot {
     guard admission.enter() else {
       return ClockInformationSnapshot(observation: result.observation, state: .limited)
@@ -181,6 +232,8 @@ actor InformationExecutor {
       proof, identity: identity, publication: p, service: service, at: at)
   }
   func reset() {
+    mmtEvidenceKey = nil
+    cachedMMTEvidence = nil
     cached = nil
     content = nil
     trackContents = nil

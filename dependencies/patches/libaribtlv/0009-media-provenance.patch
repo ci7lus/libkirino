@@ -1,0 +1,966 @@
+diff --git a/include/aribtlv/aribtlv.h b/include/aribtlv/aribtlv.h
+--- a/include/aribtlv/aribtlv.h
++++ b/include/aribtlv/aribtlv.h
+@@ -27,7 +27,7 @@
+ #define ARIBTLV_VERSION_PATCH 0
+ #define ARIBTLV_VERSION_INT \
+     ((ARIBTLV_VERSION_MAJOR << 16) | (ARIBTLV_VERSION_MINOR << 8) | ARIBTLV_VERSION_PATCH)
+-#define ARIBTLV_C_API_VERSION 2
++#define ARIBTLV_C_API_VERSION 3
+ 
+ typedef struct aribtlv_demuxer aribtlv_demuxer;
+ typedef struct aribtlv_duration_probe aribtlv_duration_probe;
+@@ -101,6 +101,16 @@
+     uint32_t audio_channels;
+ } aribtlv_track_info;
+ 
++typedef struct aribtlv_input_range { uint64_t begin, end; } aribtlv_input_range;
++typedef struct aribtlv_source_timing {
++    uint64_t ntp;
++    int64_t pts_offset, dts_offset;
++    uint32_t timescale;
++    uint64_t access_unit_index;
++    uint8_t leap_indicator;
++    int64_t applied_leap_correction;
++} aribtlv_source_timing;
++
+ typedef struct aribtlv_access_unit {
+     uint64_t track_id;
+     aribtlv_codec codec;
+@@ -110,7 +120,10 @@
+     aribtlv_timestamp pts;
+     aribtlv_timestamp dts;
+     uint64_t restart_offset;
+-    uint64_t input_offset;
++    aribtlv_input_range input_range;
++    uint64_t parse_dependency_end;
++    uint8_t has_source_timing;
++    aribtlv_source_timing source_timing;
+     uint8_t random_access;
+     uint8_t discontinuity;
+ } aribtlv_access_unit;
+diff --git a/include/aribtlv/types.hpp b/include/aribtlv/types.hpp
+--- a/include/aribtlv/types.hpp
++++ b/include/aribtlv/types.hpp
+@@ -590,6 +590,21 @@
+     aribtlv::storage::Vector<std::uint8_t> data;
+ };
+ 
++struct InputRange {
++    std::uint64_t begin = 0;
++    std::uint64_t end = 0;
++    bool operator==(const InputRange&) const = default;
++};
++
++struct SourceTiming {
++    std::uint64_t ntp = 0;
++    std::int64_t pts_offset = 0, dts_offset = 0;
++    std::uint32_t timescale = 0;
++    std::uint64_t access_unit_index = 0;
++    std::uint8_t leap_indicator = 0;
++    std::int64_t applied_leap_correction = 0;
++};
++
+ struct AccessUnit {
+     std::uint64_t track_id = 0;
+     Codec codec = Codec::Hevc;
+@@ -604,7 +619,9 @@
+     // Media-timeline position corresponding to SubtitleInfo::reference_start_ntp.
+     std::optional<Timestamp> subtitle_reference_start_pts;
+     std::uint64_t restart_offset = 0;
+-    std::uint64_t input_offset = 0;
++    InputRange input_range;
++    std::uint64_t parse_dependency_end = 0;
++    std::optional<SourceTiming> source_timing;
+     bool random_access = false;
+     bool discontinuity = false;
+ };
+diff --git a/src/c_api.cpp b/src/c_api.cpp
+--- a/src/c_api.cpp
++++ b/src/c_api.cpp
+@@ -201,7 +201,13 @@
+             timestamp(source.pts),
+             timestamp(source.dts),
+             source.restart_offset,
+-            source.input_offset,
++            {source.input_range.begin, source.input_range.end},
++            source.parse_dependency_end,
++            static_cast<std::uint8_t>(source.source_timing.has_value()),
++            source.source_timing ? aribtlv_source_timing{source.source_timing->ntp,
++                source.source_timing->pts_offset, source.source_timing->dts_offset, source.source_timing->timescale,
++                source.source_timing->access_unit_index, source.source_timing->leap_indicator,
++                source.source_timing->applied_leap_correction} : aribtlv_source_timing{},
+             static_cast<std::uint8_t>(source.random_access ? 1 : 0),
+             static_cast<std::uint8_t>(source.discontinuity ? 1 : 0),
+         };
+diff --git a/src/compressed_ip_parser.cpp b/src/compressed_ip_parser.cpp
+--- a/src/compressed_ip_parser.cpp
++++ b/src/compressed_ip_parser.cpp
+@@ -192,7 +192,7 @@
+     std::copy_n(packet.payload + 8, 16, flow.source.begin());
+     std::copy_n(packet.payload + 24, 16, flow.destination.begin());
+     flow.source_port = read_be16(udp); flow.destination_port = read_be16(udp + 2);
+-    udp_payload(flow, udp + 8, udp_size - 8, packet.input_offset);
++    udp_payload(flow, udp + 8, udp_size - 8, packet.input_range());
+ }
+ 
+ void CompressedIpParser::parse_ipv4(const TlvPacketView& packet) {
+@@ -226,11 +226,12 @@
+     std::copy_n(packet.payload + 12, 4, flow.source.begin());
+     std::copy_n(packet.payload + 16, 4, flow.destination.begin());
+     flow.source_port = read_be16(udp); flow.destination_port = read_be16(udp + 2);
+-    udp_payload(flow, udp + 8, size - 8, packet.input_offset);
++    udp_payload(flow, udp + 8, size - 8, packet.input_range());
+ }
+ 
+ void CompressedIpParser::udp_payload(const UdpFlow& flow, const std::uint8_t* data,
+-                                     std::size_t size, std::uint64_t offset) {
++                                     std::size_t size, InputRange range) {
++    const auto offset = range.begin;
+     if (flow.destination_port != 123) {
+         const TransportContext key = OrdinaryUdpContext{flow};
+         if (selected_service_ && *selected_service_ != key) return;
+@@ -240,7 +241,7 @@
+             entry->flow = flow;
+             on_flow_(FlowBinding{key, flow, offset, std::nullopt});
+         }
+-        if (auto* parser = media_context(key, offset)) parser->push(data, size, offset);
++        if (auto* parser = media_context(key, offset)) parser->push(data, size, range);
+         return;
+     }
+     if (size < 48 || ((data[0] >> 3U) & 7U) < 3 || ((data[0] >> 3U) & 7U) > 4 ||
+@@ -322,7 +323,7 @@
+             return;
+         }
+         if (flow.destination_port == 123) {
+-            udp_payload(flow, packet.payload + cursor, packet.size - cursor, packet.input_offset);
++            udp_payload(flow, packet.payload + cursor, packet.size - cursor, packet.input_range());
+             return;
+         }
+     }
+@@ -331,7 +332,7 @@
+     if (parser == nullptr) {
+         return;
+     }
+-    parser->push(packet.payload + cursor, packet.size - cursor, packet.input_offset);
++    parser->push(packet.payload + cursor, packet.size - cursor, packet.input_range());
+ }
+ 
+ } // namespace aribtlv::detail
+diff --git a/src/compressed_ip_parser.hpp b/src/compressed_ip_parser.hpp
+--- a/src/compressed_ip_parser.hpp
++++ b/src/compressed_ip_parser.hpp
+@@ -63,7 +63,7 @@
+     void parse_ipv6(const TlvPacketView&);
+     void parse_ipv4(const TlvPacketView&);
+     void parse_compressed(const TlvPacketView&);
+-    void udp_payload(const UdpFlow&, const std::uint8_t*, std::size_t, std::uint64_t);
++    void udp_payload(const UdpFlow&, const std::uint8_t*, std::size_t, InputRange);
+ 
+     Limits limits_;
+     ServiceCallback on_service_;
+diff --git a/src/demuxer.cpp b/src/demuxer.cpp
+--- a/src/demuxer.cpp
++++ b/src/demuxer.cpp
+@@ -100,12 +100,12 @@
+                   "Demuxer::push received a null pointer with non-zero size");
+             return;
+         }
++        if (size > std::numeric_limits<std::uint64_t>::max() - input_end_offset_) {
++            error(ErrorCode::ResourceLimit, input_end_offset_, false, "input offset overflow");
++            return;
++        }
+         tlv_.push(data, size);
+-        if (size > std::numeric_limits<std::uint64_t>::max() - input_end_offset_) {
+-            input_end_offset_ = std::numeric_limits<std::uint64_t>::max();
+-        } else {
+-            input_end_offset_ += size;
+-        }
++        input_end_offset_ += size;
+     }
+ 
+     void flush() {
+@@ -855,14 +855,14 @@
+             return;
+         }
+         if (!bypass_selection && selection_pending_[kind_index]) {
+-            if (unit.input_offset < selection_boundaries_[kind_index]) return;
++            if (unit.input_range.begin < selection_boundaries_[kind_index]) return;
+             if (selection_wait_for_rap_[kind_index] && !unit.random_access) return;
+             unit.discontinuity = true;
+             selection_pending_[kind_index] = false;
+             selection_wait_for_rap_[kind_index] = false;
+         }
+         if (unit.pts.timescale == 0 || unit.dts.timescale != unit.pts.timescale) {
+-            error(ErrorCode::MalformedInput, unit.input_offset, true,
++            error(ErrorCode::MalformedInput, unit.input_range.begin, true,
+                   "access unit has an invalid or inconsistent timescale");
+             return;
+         }
+@@ -876,7 +876,7 @@
+         if (!ntp_delta_ticks(timed.source_ntp_raw, origin_->ntp, unit.pts.timescale, ntp_ticks) ||
+             !rescale_offset(origin_->pts_offset, origin_->timescale,
+                             unit.pts.timescale, origin_offset)) {
+-            error(ErrorCode::Discontinuity, unit.input_offset, true,
++            error(ErrorCode::Discontinuity, unit.input_range.begin, true,
+                   "timestamp normalization overflowed");
+             return;
+         }
+@@ -886,7 +886,7 @@
+         if (!subtract_checked(ntp_ticks, origin_offset, base) ||
+             !add_checked(base, unit.pts.value, normalized_pts) ||
+             !add_checked(base, unit.dts.value, normalized_dts)) {
+-            error(ErrorCode::Discontinuity, unit.input_offset, true,
++            error(ErrorCode::Discontinuity, unit.input_range.begin, true,
+                   "normalized access-unit timestamp is out of range");
+             return;
+         }
+@@ -902,7 +902,7 @@
+                 broadcast_clock_ = BroadcastClock{
+                     unit.pts,
+                     Timestamp{broadcast_us, 1000000},
+-                    unit.input_offset,
++                    unit.input_range.begin,
+                     unit.discontinuity,
+                 };
+                 if (!last_clock_mpu_sequence_.has_value() ||
+@@ -912,7 +912,7 @@
+                     sink_.onBroadcastClock(*broadcast_clock_);
+                 }
+             } else {
+-                error(ErrorCode::Discontinuity, unit.input_offset, true,
++                error(ErrorCode::Discontinuity, unit.input_range.begin, true,
+                       "broadcast clock mapping overflowed");
+             }
+         }
+@@ -926,7 +926,7 @@
+                     Timestamp{reference_pts, unit.pts.timescale};
+             } else {
+                 unit.discontinuity = true;
+-                error(ErrorCode::Discontinuity, unit.input_offset, true,
++                error(ErrorCode::Discontinuity, unit.input_range.begin, true,
+                       "subtitle reference timestamp normalization overflowed");
+             }
+         }
+diff --git a/src/mmtp_media_parser.cpp b/src/mmtp_media_parser.cpp
+--- a/src/mmtp_media_parser.cpp
++++ b/src/mmtp_media_parser.cpp
+@@ -99,7 +99,8 @@
+                                    const bool timed, const std::uint8_t fragmentation,
+                                    const bool aggregation, const bool random_access,
+                                    const std::uint8_t* data, const std::size_t size,
+-                                   const std::uint64_t input_offset) {
++                                   const InputRange input_range) {
++    const auto input_offset = input_range.begin;
+     const std::size_t header_size = timed ? 14 : 4;
+     if (size < header_size) {
+         track.discontinuity = true;
+@@ -138,14 +139,14 @@
+         }
+         assembler.state = FragmentState::Idle;
+         consume_complete_mfu(track, mpu_sequence, timed ? sample_number : 0, random_access,
+-                             payload, payload_size, input_offset, track.restart_offset);
++                             payload, payload_size, input_range, track.restart_offset);
+         break;
+     case 1:
+         assembler.data.clear();
+         assembler.state = FragmentState::Collecting;
+         assembler.mpu_sequence = mpu_sequence;
+         assembler.sample_number = sample_number;
+-        assembler.input_offset = input_offset;
++        assembler.input_range = input_range;
+         assembler.restart_offset = track.restart_offset;
+         assembler.random_access = random_access;
+         append_media(track, payload, payload_size, input_offset);
+@@ -184,7 +185,7 @@
+             consume_complete_mfu(track, assembler.mpu_sequence,
+                                  timed ? assembler.sample_number : 0,
+                                  assembler.random_access, assembler.data.data(),
+-                                 assembler.data.size(), assembler.input_offset,
++                                 assembler.data.size(), InputRange{assembler.input_range.begin, input_range.end},
+                                  assembler.restart_offset);
+         }
+         assembler.data.clear();
+@@ -195,7 +196,7 @@
+     }
+ }
+ 
+-void MmtpParser::finalize_hevc(TrackState& track) {
++void MmtpParser::finalize_hevc(TrackState& track, const std::uint64_t parse_dependency_end) {
+     auto& pending = track.pending_hevc;
+     if (!pending.active) return;
+     if (pending.has_vcl) {
+@@ -205,11 +206,11 @@
+         }
+         if (pending.random_access) track.wait_for_rap = false;
+         emit_access_unit(track, pending.mpu_sequence, std::move(pending.data),
+-                         pending.random_access, pending.input_offset,
++                         pending.random_access, pending.input_range, parse_dependency_end,
+                          pending.restart_offset, pending.sample_number);
+     } else {
+         track.discontinuity = true;
+-        on_error_(ErrorCode::MalformedInput, pending.input_offset, true,
++        on_error_(ErrorCode::MalformedInput, pending.input_range.begin, true,
+                   "dropped HEVC access-unit prefix without a VCL NAL unit");
+     }
+     pending = {};
+@@ -220,8 +221,9 @@
+                                       const std::uint32_t sample_number,
+                                       const bool random_access,
+                                       const std::uint8_t* data, const std::size_t size,
+-                                      const std::uint64_t input_offset,
++                                      const InputRange input_range,
+                                       const std::uint64_t restart_offset) {
++    const auto input_offset = input_range.begin;
+     if (track.info.codec == Codec::Hevc) {
+         if (size < 4 || static_cast<std::size_t>(read_be32(data)) != size - 4) {
+             track.discontinuity = true;
+@@ -263,13 +265,13 @@
+              pending.has_vcl) ||
+             (sample_number != 0 && pending.active && pending.sample_number != sample_number);
+         if (pending.active && begins_access_unit) {
+-            finalize_hevc(track);
++            finalize_hevc(track, input_range.end);
+         }
+         if (!pending.active) {
+             pending.active = true;
+             pending.mpu_sequence = mpu_sequence;
+             pending.sample_number = sample_number;
+-            pending.input_offset = input_offset;
++            pending.input_range = input_range;
+             pending.restart_offset = restart_offset;
+         }
+         if (pending.data.size() > limits_.max_access_unit ||
+@@ -280,6 +282,7 @@
+                       "HEVC decoded access unit exceeds configured limit");
+             return;
+         }
++        pending.input_range.end = input_range.end;
+         pending.random_access = pending.random_access || random_access || is_irap;
+         pending.has_vcl = pending.has_vcl || is_vcl;
+         pending.data.insert(pending.data.end(), {0x00, 0x00, 0x01});
+@@ -300,7 +303,7 @@
+         loas.push_back(static_cast<std::uint8_t>(0xe0U | (size >> 8U)));
+         loas.push_back(static_cast<std::uint8_t>(size));
+         loas.insert(loas.end(), data, data + size);
+-        emit_access_unit(track, mpu_sequence, std::move(loas), random_access, input_offset,
++        emit_access_unit(track, mpu_sequence, std::move(loas), random_access, input_range, input_range.end,
+                          restart_offset, sample_number);
+         return;
+     }
+@@ -377,7 +380,7 @@
+         subtitle.sequence = subtitle_sequence;
+         subtitle.last_subsample = last_subsample;
+         subtitle.mpu_sequence = mpu_sequence;
+-        subtitle.input_offset = input_offset;
++        subtitle.input_range = input_range;
+         subtitle.restart_offset = restart_offset;
+         subtitle.random_access = random_access;
+         subtitle.subsamples.resize(static_cast<std::size_t>(last_subsample) + 1);
+@@ -385,6 +388,7 @@
+     subtitle.random_access = subtitle.random_access || random_access;
+     auto& slot = subtitle.subsamples[subsample_number];
+     if (!slot.has_value()) {
++        subtitle.input_range.end = input_range.end;
+         slot = SubtitleAssembly::Subsample{
+             data_type,
+             aribtlv::storage::Vector<std::uint8_t>(data + cursor, data + cursor + data_size)};
+@@ -418,11 +422,11 @@
+         resources.push_back(SubtitleResource{
+             static_cast<std::uint8_t>(index), value.data_type, std::move(value.data)});
+     }
+-    const auto output_offset = subtitle.input_offset;
++    const auto output_range = subtitle.input_range;
+     const auto output_restart_offset = subtitle.restart_offset;
+     const auto output_rap = subtitle.random_access;
+     subtitle = {};
+-    emit_access_unit(track, mpu_sequence, std::move(ttml), output_rap, output_offset,
++    emit_access_unit(track, mpu_sequence, std::move(ttml), output_rap, output_range, input_range.end,
+                      output_restart_offset, 0, std::move(resources));
+ }
+ 
+@@ -443,10 +447,13 @@
+ void MmtpParser::emit_access_unit(TrackState& track, const std::uint32_t mpu_sequence,
+                                   aribtlv::storage::Vector<std::uint8_t> data,
+                                   const bool random_access,
+-                                  const std::uint64_t input_offset,
++                                  const InputRange input_range,
++                                  const std::uint64_t parse_dependency_end,
+                                   const std::uint64_t restart_offset,
+                                   const std::uint32_t sample_number,
+                                   aribtlv::storage::Vector<SubtitleResource> subtitle_resources) {
++    const auto input_offset = input_range.begin;
++    std::optional<SourceTiming> source_timing;
+     std::size_t au_index = 0;
+     if (sample_number != 0) {
+         au_index = static_cast<std::size_t>(sample_number - 1);
+@@ -501,6 +508,9 @@
+             track.previous_leap_indicator = leap_indicator;
+             track.leap_examined_mpu = mpu_sequence;
+         }
++        source_timing = SourceTiming{timestamp->second.ntp,
++            pts_offset, dts_offset, extended->second.declared_timescale,
++            au_index, extended->second.leap_indicator, track.leap_ntp_offset};
+         // Deliberately corrects unit.source_ntp too, not just the media
+         // timeline: TR-B39 Appendix 1 section 2.1 documents this model as
+         // leaving the receiver a full second "asynchronous with respect to
+@@ -549,7 +559,9 @@
+     unit.source_ntp = Timestamp{ntp_microseconds, 1000000};
+     unit.mpu_sequence_number = mpu_sequence;
+     unit.restart_offset = output_restart_offset;
+-    unit.input_offset = input_offset;
++    unit.input_range = input_range;
++    unit.parse_dependency_end = parse_dependency_end;
++    unit.source_timing = source_timing;
+     unit.random_access = random_access;
+     unit.discontinuity = track.discontinuity;
+     track.discontinuity = false;
+@@ -641,7 +653,7 @@
+         assembler.state = FragmentState::Collecting;
+         assembler.mpu_sequence = mpu_sequence;
+         assembler.sample_number = item_id;
+-        assembler.input_offset = input_offset;
++        assembler.input_range.begin = input_offset;
+         assembler.download_id = extensions.download_id;
+         assembler.item_fragment_number = extensions.item_fragment_number;
+         assembler.last_item_fragment_number = extensions.last_item_fragment_number;
+@@ -678,7 +690,7 @@
+             collected.last_item_fragment_number = assembler.last_item_fragment_number;
+             emit_data_unit(asset, assembler.mpu_sequence, assembler.sample_number,
+                            assembler.data.data(), assembler.data.size(),
+-                           assembler.input_offset, collected);
++                           assembler.input_range.begin, collected);
+         }
+         assembler.data.clear();
+         assembler.state = FragmentState::Idle;
+@@ -692,8 +704,9 @@
+                            const std::uint32_t packet_sequence,
+                            const std::uint32_t delivery_timestamp,
+                            const bool random_access, const std::uint8_t* data,
+-                           const std::size_t size, const std::uint64_t input_offset,
++                           const std::size_t size, const InputRange input_range,
+                            const PacketExtensions& extensions) {
++    const auto input_offset = input_range.begin;
+     if (size < 8) {
+         on_error_(ErrorCode::MalformedInput, input_offset, true,
+                   "truncated MMTP MPU payload");
+@@ -751,7 +764,7 @@
+     }
+ 
+     const TimedMpu payload{packet_sequence, delivery_timestamp, mpu_sequence, fragmentation,
+-        timed, aggregation, random_access, data + 8, size - 8, input_offset};
++        timed, aggregation, random_access, data + 8, size - 8, input_range};
+     if (limits_.collection_policy == CollectionPolicy::Full) {
+         const auto found = tracks_.find(packet_id);
+         if (found != tracks_.end()) consume_timed_mpu(found->second, payload);
+@@ -766,7 +779,8 @@
+ 
+ void MmtpParser::consume_timed_mpu(TrackState& track, const TimedMpu& payload) {
+     const auto [packet_sequence, delivery_timestamp, mpu_sequence, fragmentation,
+-        timed, aggregation, random_access, initial_body, initial_body_size, input_offset] = payload;
++        timed, aggregation, random_access, initial_body, initial_body_size, input_range] = payload;
++    const auto input_offset = input_range.begin;
+     track.delivery_timestamps[mpu_sequence] = delivery_timestamp;
+     while (track.delivery_timestamps.size() > 32) {
+         track.delivery_timestamps.erase(track.delivery_timestamps.begin());
+@@ -780,7 +794,7 @@
+     }
+     if (!track.current_mpu_sequence.has_value() || *track.current_mpu_sequence != mpu_sequence) {
+         if (track.current_mpu_sequence.has_value()) {
+-            finalize_hevc(track);
++            finalize_hevc(track, input_range.end);
+             const auto previous = track.extended_timestamps.find(*track.current_mpu_sequence);
+             if (!track.wait_for_rap && previous != track.extended_timestamps.end() &&
+                 track.au_index != previous->second.dts_pts_offsets.size()) {
+@@ -806,7 +820,7 @@
+     auto body_size = initial_body_size;
+     if (!aggregation) {
+         consume_mfu_piece(track, packet_sequence, mpu_sequence, timed, fragmentation,
+-                          false, random_access, body, body_size, input_offset);
++                          false, random_access, body, body_size, input_range);
+         return;
+     }
+     while (body_size != 0) {
+@@ -826,7 +840,7 @@
+             return;
+         }
+         consume_mfu_piece(track, packet_sequence, mpu_sequence, timed, 0,
+-                          true, random_access, body, unit_size, input_offset);
++                          true, random_access, body, unit_size, input_range);
+         body += unit_size;
+         body_size -= unit_size;
+     }
+diff --git a/src/mmtp_parser.cpp b/src/mmtp_parser.cpp
+--- a/src/mmtp_parser.cpp
++++ b/src/mmtp_parser.cpp
+@@ -137,13 +137,13 @@
+ 
+ void MmtpParser::flush_track(TrackState& track) {
+     if (track.media.state == FragmentState::Collecting && !track.media.data.empty()) {
+-        on_error_(ErrorCode::MalformedInput, track.media.input_offset, true,
++        on_error_(ErrorCode::MalformedInput, track.media.input_range.begin, true,
+                   "dropped incomplete MMTP media fragment at end of input");
+     }
+-    finalize_hevc(track);
++    finalize_hevc(track, track.pending_hevc.input_range.end);
+     if (track.subtitle.active) {
+         track.discontinuity = true;
+-        on_error_(ErrorCode::MalformedInput, track.subtitle.input_offset, true,
++        on_error_(ErrorCode::MalformedInput, track.subtitle.input_range.begin, true,
+                   "dropped incomplete TTML subsample group at end of input");
+     }
+     track.media = {};
+@@ -175,7 +175,7 @@
+     for (auto& entry : data_assets_) {
+         auto& asset = entry.second;
+         if (asset.media.state == FragmentState::Collecting && !asset.media.data.empty()) {
+-            on_error_(ErrorCode::MalformedInput, asset.media.input_offset, true,
++            on_error_(ErrorCode::MalformedInput, asset.media.input_range.begin, true,
+                       "dropped incomplete non-timed MFU fragment at end of input");
+         }
+         asset.media = {};
+@@ -186,7 +186,8 @@
+ }
+ 
+ void MmtpParser::push(const std::uint8_t* data, const std::size_t size,
+-                      const std::uint64_t input_offset) {
++                      const InputRange input_range) {
++    const auto input_offset = input_range.begin;
+     if (size < 12) {
+         on_error_(ErrorCode::MalformedInput, input_offset, true,
+                   "MMTP packet is shorter than its fixed header");
+@@ -256,7 +257,7 @@
+     } else if (payload_type == 0x00) {
+         if (limits_.collection_policy == CollectionPolicy::Information) return;
+         parse_mpu(packet_id, sequence, delivery_timestamp, random_access,
+-                  payload, payload_size, input_offset, extensions);
++                  payload, payload_size, input_range, extensions);
+     } else {
+         on_error_(ErrorCode::UnsupportedFeature, input_offset, true,
+                   "unsupported MMTP payload type in context " + aribtlv::detail::context_key(context_));
+diff --git a/src/mmtp_parser.hpp b/src/mmtp_parser.hpp
+--- a/src/mmtp_parser.hpp
++++ b/src/mmtp_parser.hpp
+@@ -21,6 +21,7 @@
+ };
+ 
+ struct ExtendedTimestampMapping {
++    std::uint32_t declared_timescale = 0;
+     std::uint8_t pts_offset_type = 0;
+     std::uint8_t leap_indicator = 0;
+     std::uint16_t decoding_time_offset = 0;
+@@ -94,7 +95,7 @@
+                StateReleaseCallback, StateAcquireCallback, StateReleaseCallback, ErrorCallback);
+     ~MmtpParser();
+ 
+-    void push(const std::uint8_t* data, std::size_t size, std::uint64_t input_offset);
++    void push(const std::uint8_t* data, std::size_t size, InputRange);
+     void flush();
+     void reset();
+ 
+@@ -120,7 +121,7 @@
+         std::uint32_t last_packet_sequence = 0;
+         std::uint32_t mpu_sequence = 0;
+         std::uint32_t sample_number = 0;
+-        std::uint64_t input_offset = 0;
++        InputRange input_range;
+         std::uint64_t restart_offset = 0;
+         bool random_access = false;
+         std::optional<std::uint32_t> download_id;
+@@ -139,7 +140,7 @@
+         bool active = false;
+         std::uint32_t mpu_sequence = 0;
+         std::uint32_t sample_number = 0;
+-        std::uint64_t input_offset = 0;
++        InputRange input_range;
+         std::uint64_t restart_offset = 0;
+         bool random_access = false;
+         bool has_vcl = false;
+@@ -156,7 +157,7 @@
+         std::uint8_t sequence = 0;
+         std::uint8_t last_subsample = 0;
+         std::uint32_t mpu_sequence = 0;
+-        std::uint64_t input_offset = 0;
++        InputRange input_range;
+         std::uint64_t restart_offset = 0;
+         bool random_access = false;
+         aribtlv::storage::Vector<std::optional<Subsample>> subsamples;
+@@ -199,7 +200,7 @@
+         bool timed, aggregation, random_access;
+         const std::uint8_t *body;
+         std::size_t body_size;
+-        std::uint64_t input_offset;
++        InputRange input_range;
+     };
+ 
+     struct MhAitSection {
+@@ -238,7 +239,7 @@
+     void parse_mpu(std::uint16_t packet_id, std::uint32_t packet_sequence,
+                    std::uint32_t delivery_timestamp, bool random_access,
+                    const std::uint8_t* data,
+-                   std::size_t size, std::uint64_t input_offset,
++                   std::size_t size, InputRange,
+                    const PacketExtensions&);
+     void consume_data_piece(DataAssetState&, std::uint32_t packet_sequence,
+                             std::uint32_t mpu_sequence, std::uint8_t fragmentation,
+@@ -252,19 +253,19 @@
+                            std::uint8_t fragmentation, bool aggregation,
+                            bool random_access,
+                            const std::uint8_t* data, std::size_t size,
+-                           std::uint64_t input_offset);
++                           InputRange);
+     void consume_complete_mfu(TrackState&, std::uint32_t mpu_sequence,
+                               std::uint32_t sample_number, bool random_access,
+                               const std::uint8_t* data, std::size_t size,
+-                              std::uint64_t input_offset, std::uint64_t restart_offset);
++                              InputRange, std::uint64_t restart_offset);
+     bool append_media(TrackState&, const std::uint8_t*, std::size_t,
+                       std::uint64_t input_offset);
+     void emit_access_unit(TrackState&, std::uint32_t mpu_sequence,
+                           aribtlv::storage::Vector<std::uint8_t>, bool random_access,
+-                          std::uint64_t input_offset, std::uint64_t restart_offset,
++                          InputRange, std::uint64_t parse_dependency_end, std::uint64_t restart_offset,
+                           std::uint32_t sample_number = 0,
+                           aribtlv::storage::Vector<SubtitleResource> subtitle_resources = {});
+-    void finalize_hevc(TrackState&);
++    void finalize_hevc(TrackState&, std::uint64_t parse_dependency_end);
+     void install_track(TrackInfo, AssetMetadata, std::uint64_t input_offset);
+     void update_track(TrackState&, TrackInfo, AssetMetadata, std::uint64_t);
+     void consume_timed_mpu(TrackState&, const TimedMpu&);
+diff --git a/src/mmtp_signalling_parser.cpp b/src/mmtp_signalling_parser.cpp
+--- a/src/mmtp_signalling_parser.cpp
++++ b/src/mmtp_signalling_parser.cpp
+@@ -290,6 +290,7 @@
+                     return false;
+                 }
+                 ExtendedTimestampMapping timing;
++                timing.declared_timescale = metadata.declared_timescale.value_or(0);
+                 timing.pts_offset_type = pts_offset_type;
+                 timing.leap_indicator = static_cast<std::uint8_t>((leap_and_reserved >> 6U) & 0x03U);
+                 timing.decoding_time_offset = decoding_offset;
+diff --git a/src/recording.cpp b/src/recording.cpp
+--- a/src/recording.cpp
++++ b/src/recording.cpp
+@@ -127,7 +127,7 @@
+     return addSeekPoint(SeekPoint{
+         Timestamp{pts_us, microsecond_timescale},
+         unit.restart_offset,
+-        unit.input_offset,
++        unit.input_range.begin,
+         unit.track_id,
+         0,
+     });
+diff --git a/src/tlv_parser.hpp b/src/tlv_parser.hpp
+--- a/src/tlv_parser.hpp
++++ b/src/tlv_parser.hpp
+@@ -15,6 +15,7 @@
+     const std::uint8_t* payload = nullptr;
+     std::size_t size = 0;
+     std::uint64_t input_offset = 0;
++    InputRange input_range() const { return {input_offset, input_offset + 4 + size}; }
+ };
+ 
+ class TlvParser {
+diff --git a/tests/c_api_tests.c b/tests/c_api_tests.c
+--- a/tests/c_api_tests.c
++++ b/tests/c_api_tests.c
+@@ -40,7 +40,7 @@
+     CHECK(state.errors > 0 && state.callback_valid);
+     CHECK(aribtlv_demuxer_select_track(demuxer, (aribtlv_track_kind)99, 1) ==
+           ARIBTLV_ERROR_INVALID_ARGUMENT);
+-    CHECK(ARIBTLV_C_API_VERSION == 2);
++    CHECK(ARIBTLV_C_API_VERSION == 3);
+     aribtlv_transport_context context = {0};
+     context.kind = ARIBTLV_CONTEXT_HCFB;
+     context.value.hcfb_cid = 4095;
+diff --git a/tests/demuxer_tests.cpp b/tests/demuxer_tests.cpp
+--- a/tests/demuxer_tests.cpp
++++ b/tests/demuxer_tests.cpp
+@@ -1,4 +1,5 @@
+ #include <aribtlv/allocation.hpp>
++#include <aribtlv/aribtlv.h>
+ #include <aribtlv/demuxer.hpp>
+ 
+ #include <algorithm>
+@@ -287,14 +288,16 @@
+                         const std::uint32_t timescale,
+                         const std::uint8_t au_count = 1,
+                         const std::uint64_t mpu_presentation_time = 100ULL << 32U,
+-                        const std::uint8_t leap_indicator = 0) {
++                        const std::uint8_t leap_indicator = 0,
++                        const bool declared_timescale = true) {
+     aribtlv::storage::Vector<std::uint8_t> timestamp;
+     append_u32(timestamp, mpu_sequence);
+     append_u64(timestamp, mpu_presentation_time);
+     descriptor(value, 0x0001, timestamp);
+ 
+-    aribtlv::storage::Vector<std::uint8_t> extended{0x03};
+-    append_u32(extended, timescale);
++    aribtlv::storage::Vector<std::uint8_t> extended{
++        static_cast<std::uint8_t>(declared_timescale ? 0x03 : 0x02)};
++    if (declared_timescale) append_u32(extended, timescale);
+     append_u16(extended, 3000);
+     append_u32(extended, mpu_sequence);
+     extended.push_back(static_cast<std::uint8_t>(leap_indicator << 6U));
+@@ -549,13 +552,13 @@
+ // directly, for exercising the leap-second correction in emit_access_unit().
+ aribtlv::storage::Vector<std::uint8_t> audio_discovery_message_with_leap(
+     const std::uint32_t mpu_sequence, const std::uint64_t mpu_presentation_time,
+-    const std::uint8_t leap_indicator) {
++    const std::uint8_t leap_indicator, const bool declared_timescale = true) {
+     aribtlv::storage::Vector<std::uint8_t> descriptors;
+     descriptor(descriptors, 0x8011, {0x01, 0x10});
+     descriptor(descriptors, 0x8014,
+                {0xf3, 0x03, 0x01, 0x10, 0x11, 0xff, 0x5f, 'j', 'p', 'n'});
+     timing_descriptors(descriptors, mpu_sequence, 180000, 1, mpu_presentation_time,
+-                       leap_indicator);
++                       leap_indicator, declared_timescale);
+ 
+     aribtlv::storage::Vector<std::uint8_t> mpt_body{0xfc, 2, 0x00, 0x66, 0x00, 0x00, 1};
+     asset(mpt_body, 0xf310, "mp4a", descriptors);
+@@ -1568,13 +1571,129 @@
+     add_video(first_packet_sequence + 2, false, {0, 0, 0, 2, 0x46, 0x01});
+ }
+ 
++void test_media_extent_separates_delayed_trigger_and_complete_fragments() {
++    for (const bool split : {false, true}) for (const bool eof : {false, true}) {
++        constexpr std::uint64_t base = 4096;
++        auto stream = discovery_stream();
++        const auto begin = base + stream.size();
++        const auto append = [&](std::uint32_t sequence, bool rap,
++                                 const aribtlv::storage::Vector<std::uint8_t>& payload) {
++            const auto packet = tlv_for_mmtp(1, mmtp_packet(0xf300, sequence,
++                100U << 16U, rap, payload));
++            stream.insert(stream.end(), packet.begin(), packet.end());
++        };
++        append(1, true, mpu_payload(1, {0, 0, 0, 2, 0x46, 0x01}));
++        append(2, false, fragmented_mpu_payload(1, 1, {0, 0, 0, 3, 0x02}));
++        const auto unrelated = tlv(0xff, {1, 2, 3});
++        stream.insert(stream.end(), unrelated.begin(), unrelated.end());
++        append(3, false, fragmented_mpu_payload(1, 3, {0x01, 0x80}));
++        const auto end = base + stream.size();
++        if (!eof) append(4, false, mpu_payload(1, {0, 0, 0, 2, 0x46, 0x01}));
++        const auto parse_end = base + stream.size();
++        TestSink sink;
++        aribtlv::Demuxer parser(sink);
++        parser.reposition({base, false});
++        if (split) {
++            for (std::size_t i = 0; i < stream.size(); ++i) parser.push(stream.data() + i, 1);
++        } else parser.push(stream.data(), stream.size());
++        parser.flush();
++        check(sink.access_units.size() == 1, "complete fragmented picture was not emitted once");
++        const auto& unit = sink.access_units[0];
++        check(unit.input_range == aribtlv::InputRange{begin, end} &&
++                  unit.parse_dependency_end == parse_end,
++              "media extent included a later trigger or omitted the last MFU fragment");
++        check(unit.source_timing && unit.source_timing->ntp == (100ULL << 32U) &&
++                  unit.source_timing->timescale == 180000 &&
++                  unit.source_timing->access_unit_index == 0,
++              "complete media lost its original descriptor timing");
++    }
++}
++
++void test_wire_anchor_preserves_fraction_after_normalization() {
++    constexpr std::uint64_t anchor = (100ULL << 32U) | 0x12345678ULL;
++    auto stream = signalling_tlv(1, 0, audio_discovery_message_with_leap(1, anchor, 0));
++    const auto packet = tlv_for_mmtp(1, mmtp_packet(0xf310, 1, 100U << 16U,
++        true, mpu_payload(1, {0x11, 0x22})));
++    stream.insert(stream.end(), packet.begin(), packet.end());
++    TestSink sink;
++    aribtlv::Demuxer parser(sink);
++    parser.push(stream.data(), stream.size());
++    parser.flush();
++    check(sink.access_units.size() == 1 && sink.access_units[0].pts.value == 0 &&
++              sink.access_units[0].source_timing && sink.access_units[0].source_timing->ntp == anchor,
++          "wire NTP fraction was rounded through microseconds or local zero");
++}
++
++void test_missing_declared_scale_stays_unknown_in_source_timing() {
++    auto stream = signalling_tlv(1, 0, audio_discovery_message_with_leap(1, 100ULL << 32U, 0, false));
++    const auto packet = tlv_for_mmtp(1, mmtp_packet(0xf310, 1, 100U << 16U,
++        true, mpu_payload(1, {0x11, 0x22})));
++    stream.insert(stream.end(), packet.begin(), packet.end());
++    TestSink sink;
++    aribtlv::Demuxer parser(sink);
++    parser.push(stream.data(), stream.size());
++    parser.flush();
++    check(sink.access_units.size() == 1 && sink.access_units[0].source_timing &&
++              sink.access_units[0].source_timing->timescale == 0 &&
++              sink.access_units[0].pts.timescale == 1,
++          "a playback fallback scale became a received source timescale");
++}
++
++void test_c_api_projects_complete_media_provenance() {
++    constexpr std::uint64_t anchor = (100ULL << 32U) | 0x12345678ULL;
++    auto stream = signalling_tlv(1, 0, audio_discovery_message_with_leap(1, anchor, 0));
++    const auto begin = stream.size();
++    const auto packet = tlv_for_mmtp(1, mmtp_packet(0xf310, 1, 100U << 16U,
++        true, mpu_payload(1, {0x11, 0x22})));
++    stream.insert(stream.end(), packet.begin(), packet.end());
++    struct Output { aribtlv_access_unit unit{}; std::size_t count = 0; } output;
++    aribtlv_callbacks callbacks;
++    aribtlv_callbacks_init(&callbacks);
++    callbacks.on_access_unit = [](void* opaque, const aribtlv_access_unit* unit) {
++        auto& result = *static_cast<Output*>(opaque);
++        result.unit = *unit;
++        result.unit.data = nullptr;
++        ++result.count;
++    };
++    aribtlv_config config;
++    aribtlv_config_init(&config);
++    auto* parser = aribtlv_demuxer_create(&config, &callbacks, &output);
++    check(parser != nullptr, "C provenance parser creation failed");
++    check(aribtlv_demuxer_push(parser, stream.data(), stream.size()) == ARIBTLV_OK &&
++              aribtlv_demuxer_flush(parser) == ARIBTLV_OK, "C provenance parse failed");
++    aribtlv_demuxer_destroy(parser);
++    const auto& unit = output.unit;
++    check(output.count == 1 && unit.input_range.begin == begin &&
++              unit.input_range.end == stream.size() && unit.parse_dependency_end == stream.size() &&
++              unit.has_source_timing && unit.source_timing.ntp == anchor &&
++              unit.source_timing.pts_offset == 0 && unit.source_timing.dts_offset == 0 &&
++              unit.source_timing.timescale == 180000 && unit.source_timing.access_unit_index == 0 &&
++              unit.source_timing.leap_indicator == 0 && unit.source_timing.applied_leap_correction == 0,
++          "C event lost complete ranges or original source timing");
++}
++
++void test_physical_range_overflow_refuses_before_dispatch() {
++    TestSink sink;
++    aribtlv::Demuxer parser(sink);
++    parser.reposition({std::numeric_limits<std::uint64_t>::max() - 1, false});
++    const auto stream = discovery_stream();
++    parser.push(stream.data(), stream.size());
++    parser.flush();
++    check(sink.tracks.empty() && sink.access_units.empty() &&
++              std::any_of(sink.errors.begin(), sink.errors.end(), [](const auto& error) {
++                  return error.code == aribtlv::ErrorCode::ResourceLimit && !error.recoverable;
++              }), "wrapped physical offsets reached the parser");
++}
++
+ void test_codec_output_and_timeline() {
+     auto stream = discovery_stream();
++    aribtlv::storage::Vector<aribtlv::InputRange> ranges;
+     auto add_media = [&](const std::uint16_t packet_id, const std::uint32_t packet_sequence,
+                          const bool rap, const aribtlv::storage::Vector<std::uint8_t>& mfu) {
+         const auto packet = tlv_for_mmtp(
+             1, mmtp_packet(packet_id, packet_sequence, 100U << 16U, rap,
+                            mpu_payload(1, mfu)));
++        ranges.push_back({stream.size(), stream.size() + packet.size()});
+         stream.insert(stream.end(), packet.begin(), packet.end());
+     };
+ 
+@@ -1613,6 +1732,11 @@
+     const auto second_audio = std::find_if(audio + 1, sink.access_units.end(), [](const auto& unit) {
+         return unit.codec == aribtlv::Codec::AacLatm;
+     });
++    check(second_audio != sink.access_units.end() && second_audio->source_timing &&
++              second_audio->source_timing->pts_offset == 3000 &&
++              second_audio->source_timing->dts_offset == 3000 &&
++              second_audio->source_timing->access_unit_index == 1,
++          "second audio unit lost its indexed original offsets");
+     check(second_audio != sink.access_units.end() && second_audio->pts.value == 3000,
+           "multi-AU timestamp offsets were not applied in presentation order");
+     check(subtitle != sink.access_units.end() &&
+@@ -1626,6 +1750,15 @@
+               subtitle->subtitle_resources[0].data_type == 1 &&
+               subtitle->subtitle_resources[0].data == aribtlv::storage::Vector<std::uint8_t>({'d', 'e', 'f'}),
+           "TTML resource subsample metadata was not preserved");
++    check(video->input_range == aribtlv::InputRange{ranges[0].begin, ranges[1].end} &&
++              video->parse_dependency_end == ranges[2].end &&
++              audio->input_range == ranges[3] && audio->parse_dependency_end == ranges[3].end &&
++              second_audio->input_range == ranges[4] &&
++              subtitle->input_range == aribtlv::InputRange{ranges[5].begin, ranges[6].end} &&
++              subtitle->parse_dependency_end == ranges[6].end,
++          "codec extents omitted media/resources or included a later trigger");
++    check(!subtitle->source_timing,
++          "expanded short delivery time was misreported as a full descriptor wire anchor");
+     check(video->pts.value == 0 && video->dts.value == 0,
+           "first selected media timestamp was not normalized to zero");
+ 
+@@ -1776,7 +1909,7 @@
+                                         return unit.codec == aribtlv::Codec::Hevc;
+                                     });
+     check(video != sink.access_units.end() && video->restart_offset == prefix.size() &&
+-              video->input_offset > video->restart_offset,
++              video->input_range.begin > video->restart_offset,
+           "AU restart offset did not retain the first fragmented signalling packet");
+ }
+ 
+@@ -1832,7 +1965,7 @@
+     check(second_video != sink.access_units.end() && second_video->pts.value == 180000,
+           "reposition reset the recording timeline instead of preserving it");
+     check(second_video->restart_offset == source_offset + latest_checkpoint_offset &&
+-              second_video->input_offset > second_video->restart_offset,
++              second_video->input_range.begin > second_video->restart_offset,
+           "reposition did not preserve absolute source offsets");
+     check(second_video->discontinuity,
+           "first access unit after reposition was not marked discontinuous");
+@@ -1965,7 +2098,7 @@
+     check(video->data == aribtlv::storage::Vector<std::uint8_t>(
+               {0, 0, 1, 0x4e, 0x01, 0, 0, 1, 0x2a, 0x01, 0x80}) &&
+               video->random_access && video->discontinuity &&
+-              video->input_offset == source_offset + complete_picture_offset,
++              video->input_range.begin == source_offset + complete_picture_offset,
+           "reposition did not resume at the first complete HEVC IRAP picture");
+ }
+ 
+@@ -1996,7 +2129,7 @@
+         });
+     check(video != sink.access_units.end() &&
+               video->restart_offset == first_checkpoint &&
+-              video->input_offset < later_signalling_offset,
++              video->input_range.begin < later_signalling_offset,
+           "AU used signalling received after the AU began as its restart checkpoint");
+ }
+ 
+@@ -2492,6 +2625,13 @@
+           "leap-second insertion was not corrected away at the 1->0 transition MPU");
+     check(audio[3]->pts.value == 540000 && audio[3]->dts.value == 540000,
+           "the +1s leap correction did not persist past the transition MPU");
++    check(audio[2]->source_timing && audio[2]->source_timing->ntp == (101ULL << 32U) &&
++              audio[2]->source_timing->timescale == 180000 &&
++              audio[2]->source_timing->pts_offset == 0 &&
++              audio[2]->source_timing->dts_offset == 0 &&
++              audio[2]->source_timing->leap_indicator == 0 &&
++              audio[2]->source_timing->applied_leap_correction == (std::int64_t{1} << 32U),
++          "insertion lost the uncorrected wire anchor or original timestamp offsets");
+ }
+ 
+ void test_leap_second_deletion_corrects_presentation_timeline() {
+@@ -2542,6 +2682,13 @@
+           "leap-second deletion's two-second jump was not corrected at the 2->0 transition MPU");
+     check(audio[3]->pts.value == 540000 && audio[3]->dts.value == 540000,
+           "the -1s leap correction did not persist past the transition MPU");
++    check(audio[2]->source_timing && audio[2]->source_timing->ntp == (103ULL << 32U) &&
++              audio[2]->source_timing->timescale == 180000 &&
++              audio[2]->source_timing->pts_offset == 0 &&
++              audio[2]->source_timing->dts_offset == 0 &&
++              audio[2]->source_timing->leap_indicator == 0 &&
++              audio[2]->source_timing->applied_leap_correction == -(std::int64_t{1} << 32U),
++          "deletion lost the uncorrected wire anchor or original timestamp offsets");
+ }
+ 
+ void test_leap_indicator_zero_is_inert() {
+@@ -2610,6 +2757,11 @@
+     test_viewer_participation_notifications();
+     test_dynamic_audio_layout_metadata();
+     test_authenticated_mmtp_payload_bounds();
++    test_media_extent_separates_delayed_trigger_and_complete_fragments();
++    test_wire_anchor_preserves_fraction_after_normalization();
++    test_missing_declared_scale_stays_unknown_in_source_timing();
++    test_c_api_projects_complete_media_provenance();
++    test_physical_range_overflow_refuses_before_dispatch();
+     test_codec_output_and_timeline();
+     test_timestamp_overflow_rejection();
+     test_track_selection_clears_incomplete_media();
+diff --git a/tests/recording_tests.cpp b/tests/recording_tests.cpp
+--- a/tests/recording_tests.cpp
++++ b/tests/recording_tests.cpp
+@@ -27,7 +27,7 @@
+     unit.codec = aribtlv::Codec::Hevc;
+     unit.pts = aribtlv::Timestamp{pts_us, 1000000};
+     unit.dts = unit.pts;
+-    unit.input_offset = input_offset;
++    unit.input_range = {input_offset, input_offset + 1};
+     unit.restart_offset = restart_offset;
+     unit.random_access = random_access;
+     return unit;

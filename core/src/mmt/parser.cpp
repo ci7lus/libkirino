@@ -1104,6 +1104,18 @@ struct Parser::Impl final : aribtlv::Sink {
     header.random_access = unit.random_access;
     header.discontinuity = unit.discontinuity;
     header.restart_candidate = unit.restart_offset;
+    header.input_range = Range{unit.input_range.begin, unit.input_range.end};
+    header.parse_dependency_end = unit.parse_dependency_end;
+    if (unit.source_timing) {
+      const auto &source = *unit.source_timing;
+      header.source_timing = SourceTiming{source.ntp,
+                                          source.pts_offset,
+                                          source.dts_offset,
+                                          source.timescale,
+                                          source.access_unit_index,
+                                          source.leap_indicator,
+                                          source.applied_leap_correction};
+    }
     header.mpu_sequence_number = unit.mpu_sequence_number;
     header.subtitle_timing_mode = unit.subtitle_timing_mode;
     if (unit.source_ntp)

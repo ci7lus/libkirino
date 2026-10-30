@@ -1123,6 +1123,7 @@ void runner_waits_for_late_context_within_the_same_physical_read_budget() {
     request.information = c.information;
     request.max_input_bytes = c.max_bytes ? c.max_bytes : source.bytes.size() + 1;
     request.max_reads = c.max_reads;
+    request.max_milliseconds = 30000;
     KirinoAnalysisRun *created = nullptr;
     CHECK_EQ(kirino_analysis_run_create(&callbacks, &request, &created), KIRINO_OK);
     std::unique_ptr<KirinoAnalysisRun, decltype(&kirino_analysis_run_destroy)> run(
@@ -1134,7 +1135,12 @@ void runner_waits_for_late_context_within_the_same_physical_read_budget() {
         break;
       CHECK_EQ(kirino_analysis_run_step(run.get()), KIRINO_OK);
     }
-    CHECK_EQ(state.end, c.end);
+    if (state.end != c.end)
+      throw std::runtime_error("late context end expected " + std::to_string(c.end) +
+                               ", observed " + std::to_string(state.end) +
+                               ", elapsed milliseconds " +
+                               std::to_string(state.elapsed_milliseconds) + ", source bytes " +
+                               std::to_string(state.source_bytes));
     CHECK_EQ(state.unsupported, c.unsupported);
     if (c.end == KIRINO_RUN_READ_LIMIT) {
       CHECK_EQ(state.format.end_reason, KIRINO_INPUT_END_READ_LIMIT);

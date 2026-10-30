@@ -54,6 +54,42 @@ static auto collect(bool split) {
   return samples;
 }
 
+static void sample_range_ends_at_its_last_fragment_before_delayed_emission() {
+  for (const bool split : {false, true}) {
+    const uint64_t base = 4096;
+    auto wire = mmt_fixture::discovery_stream();
+    const auto begin = base + wire.size();
+    const auto append = [&](uint32_t sequence, bool rap, const std::vector<uint8_t> &nal) {
+      const auto packet =
+          mmt_fixture::tlv_for_mmtp(1, mmt_fixture::mmtp_packet(0xf300, sequence, 100U << 16U, rap,
+                                                                mmt_fixture::mpu_payload(1, nal)));
+      wire.insert(wire.end(), packet.begin(), packet.end());
+    };
+    append(1, true, {0, 0, 0, 2, 0x46, 0x01});
+    append(2, false, {0, 0, 0, 3, 0x02, 0x01, 0x80});
+    const auto end = base + wire.size();
+    append(3, false, {0, 0, 0, 2, 0x46, 0x01});
+    const auto parse_end = base + wire.size();
+    input_test::pad_tlv(wire);
+    auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{121});
+    Budget budget;
+    Parser parser({{121}, 1}, ids, 1, budget);
+    if (split) {
+      for (size_t i = 0; i < wire.size(); ++i)
+        CHECK_EQ(parser.feed(std::span(wire).subspan(i, 1), base + i), KIRINO_OK);
+    } else
+      CHECK_EQ(parser.feed(wire, base), KIRINO_OK);
+    CHECK_EQ(parser.finish(), KIRINO_OK);
+    std::shared_ptr<const Sample> sample;
+    CHECK_EQ(parser.next(sample), KIRINO_OK);
+    CHECK(sample->header.input_range);
+    CHECK_EQ(sample->header.input_range->begin, begin);
+    CHECK_EQ(sample->header.input_range->end, end);
+    CHECK_EQ(sample->header.parse_dependency_end.value(), parse_end);
+    CHECK(sample->header.input_range->end < base + wire.size());
+  }
+}
+
 static void ordinary_flow_identity_survives_independent_acquisition_order() {
   for (const bool v6 : {false, true}) {
     auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{120});
@@ -103,7 +139,30 @@ static void split_input_preserves_owned_samples() {
     CHECK_EQ(batch[i]->header.pts.timescale, split[i]->header.pts.timescale);
     CHECK_EQ(batch[i]->header.dts.value, split[i]->header.dts.value);
     CHECK_EQ(batch[i]->header.dts.timescale, split[i]->header.dts.timescale);
-    CHECK(!batch[i]->header.input_range);
+    CHECK(batch[i]->header.input_range);
+    CHECK(split[i]->header.input_range);
+    CHECK_EQ(batch[i]->header.input_range->begin, split[i]->header.input_range->begin);
+    CHECK_EQ(batch[i]->header.input_range->end, split[i]->header.input_range->end);
+    CHECK(batch[i]->header.input_range->begin < batch[i]->header.input_range->end);
+    CHECK_EQ(batch[i]->header.parse_dependency_end, split[i]->header.parse_dependency_end);
+    CHECK(batch[i]->header.parse_dependency_end.value() >= batch[i]->header.input_range->end);
+    if (batch[i]->configuration->data.description.codec == KIRINO_CODEC_B62) {
+      CHECK(!batch[i]->header.source_timing);
+      CHECK(!split[i]->header.source_timing);
+    } else {
+      CHECK(batch[i]->header.source_timing);
+      CHECK(split[i]->header.source_timing);
+      const auto &timing = *batch[i]->header.source_timing;
+      const auto &split_timing = *split[i]->header.source_timing;
+      CHECK_EQ(timing.ntp, 100ULL << 32U);
+      CHECK_EQ(timing.ntp, split_timing.ntp);
+      CHECK_EQ(timing.timescale, 180000u);
+      CHECK_EQ(timing.pts_offset, batch[i]->header.pts.value);
+      CHECK_EQ(timing.dts_offset, batch[i]->header.dts.value);
+      CHECK_EQ(timing.access_unit_index, split_timing.access_unit_index);
+      CHECK_EQ(timing.leap_indicator, 0u);
+      CHECK_EQ(timing.applied_leap_correction, 0);
+    }
     CHECK(!batch[i]->resume);
     CHECK(!batch[i]->header.duration.valid);
     CHECK_EQ(batch[i]->configuration->data.description.time_base_den,
@@ -428,6 +487,7 @@ static void information_collection_preserves_budget_for_metadata() {
 
 int main() {
   try {
+    sample_range_ends_at_its_last_fragment_before_delayed_emission();
     ordinary_flow_identity_survives_independent_acquisition_order();
     split_input_preserves_owned_samples();
     admission_covers_pending_samples_and_borrowed_subtitle_storage();

@@ -192,6 +192,10 @@
         {
           "path": "dependencies/patches/libaribtlv/0008-ordinary-ip-contexts.patch",
           "sha256": "b3674c333e202d2259946b6848a7d039407ee178ef98a50fa76b2e8533e2c384"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0009-media-provenance.patch",
+          "sha256": "bc076314c0b7ddb8510629d0f75cd30497be2ffa29277ebad5fc7711cb67a80f"
         }
       ],
       "configure": [

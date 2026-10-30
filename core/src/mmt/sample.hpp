@@ -13,6 +13,15 @@ struct Range {
   uint64_t begin, end;
 };
 
+struct SourceTiming {
+  uint64_t ntp = 0;
+  int64_t pts_offset = 0, dts_offset = 0;
+  uint32_t timescale = 0;
+  uint64_t access_unit_index = 0;
+  uint8_t leap_indicator = 0;
+  int64_t applied_leap_correction = 0;
+};
+
 struct ByteLimit {
   size_t bytes, objects;
 };
@@ -182,6 +191,8 @@ public:
     uint64_t decode_order = 0;
     bool random_access = false, discontinuity = false, corrupt = false;
     std::optional<Range> input_range;
+    std::optional<uint64_t> parse_dependency_end;
+    std::optional<SourceTiming> source_timing;
     std::optional<uint64_t> restart_candidate;
     std::optional<KirinoTime> source_ntp, subtitle_reference_start_pts;
     std::optional<uint32_t> mpu_sequence_number;

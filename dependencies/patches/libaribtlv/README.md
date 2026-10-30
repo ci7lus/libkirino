@@ -10,3 +10,4 @@
 | [0004-bs-present-following-profile](0004-bs-present-following-profile.patch) | PlaybackとInformationで、MH-EIT p/fのセクション0を現在番組、1を次番組として処理します。 |
 | [0005-stateless-information-receipts](0005-stateless-information-receipts.patch) | 情報取得用の通知では、受信したセクションの所有権と重複判定を呼び出し側で管理できます。 |
 | [0006-package-scoped-product-inventory](0006-package-scoped-product-inventory.patch) | 完全なPLTとMPTから、パッケージ単位でトラック一覧とその取得経路を通知します。 |
+| [0007-route-time-evidence](0007-route-time-evidence.patch) | 圧縮IPの経路、NTPヘッダー、MPTの時刻情報、コンポーネントタグの有無と値を報告します。 |

@@ -37,6 +37,7 @@ final class AnalysisRunnerTests: XCTestCase, @unchecked Sendable {
         guard case .mmt? = service.transport else { return false }
         return service.components.count == 3
       })
+    XCTAssertTrue(copied.services.flatMap(\.components).contains { $0.componentTag == 0 })
   }
   func testStaleTerminationIsDistinctFromSourceChange() {
     XCTAssertEqual(AnalysisTermination(KIRINO_RUN_STALE), .stale)

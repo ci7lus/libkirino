@@ -1,0 +1,500 @@
+diff --git a/include/aribtlv/demuxer.hpp b/include/aribtlv/demuxer.hpp
+--- a/include/aribtlv/demuxer.hpp
++++ b/include/aribtlv/demuxer.hpp
+@@ -24,6 +24,8 @@
+     virtual void onAccessUnit(AccessUnit&&) = 0;
+     virtual void onError(const Error&) = 0;
+     virtual void onBroadcastClock(const BroadcastClock&) {}
++    virtual void onFlowBinding(const FlowBinding&) {}
++    virtual void onNtpObservation(const NtpObservation&) {}
+     virtual void onEventInfo(const EventInfo&) {}
+     virtual void onMhSdtSnapshot(const MhSdtSnapshot&) {}
+     virtual void onMhTot(const MhTotInfo&) {}
+diff --git a/include/aribtlv/types.hpp b/include/aribtlv/types.hpp
+--- a/include/aribtlv/types.hpp
++++ b/include/aribtlv/types.hpp
+@@ -3,11 +3,48 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <array>
+ #include <optional>
+ #include <string>
+ #include <vector>
+ 
+ namespace aribtlv {
++
++struct UdpFlow {
++    std::uint8_t ip_version = 0;
++    std::array<std::uint8_t, 16> source{}, destination{};
++    std::uint16_t source_port = 0, destination_port = 0;
++    bool operator==(const UdpFlow&) const = default;
++};
++struct FlowBinding {
++    std::uint32_t context_id = 0;
++    UdpFlow flow;
++    std::uint64_t input_offset = 0;
++    std::uint8_t compressed_mode = 0;
++};
++struct NtpObservation {
++    UdpFlow flow;
++    std::uint64_t input_offset = 0;
++    std::array<std::uint8_t, 48> header{};
++};
++struct MpuTimestamp {
++    std::uint32_t sequence = 0;
++    std::uint64_t ntp = 0;
++};
++struct MpuExtendedTimestamp {
++    std::uint32_t sequence = 0;
++    std::uint8_t pts_offset_type = 0, leap_indicator = 0;
++    std::uint16_t decoding_time_offset = 0;
++    storage::Vector<std::uint16_t> dts_pts_offsets, pts_offsets;
++    bool uniform_pts_offsets = true;
++};
++struct AssetTiming {
++    storage::Vector<std::uint8_t> asset_id;
++    std::uint16_t packet_id = 0;
++    std::optional<std::uint32_t> declared_timescale;
++    storage::Vector<MpuTimestamp> timestamps;
++    storage::Vector<MpuExtendedTimestamp> extended_timestamps;
++};
+ 
+ enum class Codec { Hevc, AacLatm, Ttml };
+ enum class TrackKind { Video, Audio, Subtitle };
+@@ -475,7 +512,7 @@
+     TrackKind kind = TrackKind::Video;
+     Codec codec = Codec::Hevc;
+     aribtlv::storage::String language;
+-    std::uint16_t component_tag = 0;
++    std::optional<std::uint16_t> component_tag;
+     std::uint32_t timescale = 1;
+     std::optional<AudioInfo> audio;
+     std::optional<SubtitleInfo> subtitle;
+@@ -494,6 +531,7 @@
+     std::uint64_t input_offset = 0;
+     aribtlv::storage::Vector<ApplicationServiceInfo> application_services;
+     aribtlv::storage::Vector<TrackInfo> tracks;
++    aribtlv::storage::Vector<AssetTiming> asset_timing;
+     aribtlv::storage::Vector<DataAssetInfo> data_assets;
+     aribtlv::storage::Vector<std::uint64_t> removed_track_ids;
+     std::size_t unsupported_assets = 0;
+diff --git a/src/c_api.cpp b/src/c_api.cpp
+--- a/src/c_api.cpp
++++ b/src/c_api.cpp
+@@ -105,7 +105,7 @@
+     result.track_id = source.track_id;
+     result.context_id = source.context_id;
+     result.packet_id = source.packet_id;
+-    result.component_tag = source.component_tag;
++    result.component_tag = source.component_tag.value_or(0);
+     result.kind = track_kind(source.kind);
+     result.codec = codec(source.codec);
+     result.timescale = source.timescale;
+diff --git a/src/compressed_ip_parser.cpp b/src/compressed_ip_parser.cpp
+--- a/src/compressed_ip_parser.cpp
++++ b/src/compressed_ip_parser.cpp
+@@ -2,6 +2,7 @@
+ #include "compressed_ip_parser.hpp"
+ 
+ #include <utility>
++#include <algorithm>
+ 
+ namespace aribtlv::detail {
+ 
+@@ -24,6 +25,8 @@
+                                        DataTransmissionCallback on_data_transmission,
+                                        DataDirectoryCallback on_data_directory,
+                                        DataAssetManagementCallback on_data_asset_management,
++                                       FlowCallback on_flow,
++                                       NtpCallback on_ntp,
+                                        ErrorCallback on_error)
+     : limits_(limits), on_service_(std::move(on_service)), on_track_(std::move(on_track)),
+       on_access_unit_(std::move(on_access_unit)),
+@@ -43,6 +46,7 @@
+       on_data_transmission_(std::move(on_data_transmission)),
+       on_data_directory_(std::move(on_data_directory)),
+       on_data_asset_management_(std::move(on_data_asset_management)),
++      on_flow_(std::move(on_flow)), on_ntp_(std::move(on_ntp)),
+       on_error_(std::move(on_error)) {}
+ 
+ void CompressedIpParser::reset() {
+@@ -59,21 +63,29 @@
+ 
+ void CompressedIpParser::flush() {
+     for (auto& entry : contexts_) {
+-        entry.second->flush();
+-    }
+-}
+-
+-MmtpParser* CompressedIpParser::context(const std::uint32_t context_id,
+-                                        const std::uint64_t input_offset) {
++        if (entry.second.parser) entry.second.parser->flush();
++    }
++}
++
++CompressedIpParser::ContextState* CompressedIpParser::state(const std::uint32_t context_id,
++                                                           const std::uint64_t input_offset) {
+     const auto found = contexts_.find(context_id);
+     if (found != contexts_.end()) {
+-        return found->second.get();
++        return &found->second;
+     }
+     if (contexts_.size() >= limits_.max_contexts) {
+         on_error_(ErrorCode::ResourceLimit, input_offset, true,
+                   "compressed-IP context limit exceeded");
+         return nullptr;
+     }
++    return &contexts_.try_emplace(context_id).first->second;
++}
++
++MmtpParser* CompressedIpParser::context(const std::uint32_t context_id,
++                                      const std::uint64_t input_offset) {
++    auto* entry = state(context_id, input_offset);
++    if (entry == nullptr) return nullptr;
++    if (entry->parser) return entry->parser.get();
+     auto parser = aribtlv::storage::make_unique<MmtpParser>(
+         context_id, limits_,
+         [this](const std::uint32_t id, aribtlv::storage::Vector<std::uint8_t> package_id) {
+@@ -103,13 +115,16 @@
+         },
+         on_error_);
+     auto* result = parser.get();
+-    contexts_.emplace(context_id, std::move(parser));
++    entry->parser = std::move(parser);
+     on_service_(ServiceInfo{context_id, {}});
+     return result;
+ }
+ 
+ void CompressedIpParser::consume(const TlvPacketView& packet) {
+     switch (packet.type) {
++    case 0x01:
++        parse_ipv4(packet);
++        break;
+     case 0x02:
+         parse_ipv6(packet);
+         break;
+@@ -150,11 +165,58 @@
+                   "UDP length does not match IPv6 payload");
+         return;
+     }
+-    const auto destination_port = read_be16(udp + 2);
+-    if (destination_port != 123) {
+-        on_error_(ErrorCode::UnsupportedFeature, packet.input_offset, true,
+-                  "unsupported IPv6 UDP payload (only NTP is recognized in v1)");
+-    }
++    UdpFlow flow;
++    flow.ip_version = 6;
++    std::copy_n(packet.payload + 8, 16, flow.source.begin());
++    std::copy_n(packet.payload + 24, 16, flow.destination.begin());
++    flow.source_port = read_be16(udp); flow.destination_port = read_be16(udp + 2);
++    udp_payload(flow, udp + 8, udp_size - 8, packet.input_offset);
++}
++
++void CompressedIpParser::parse_ipv4(const TlvPacketView& packet) {
++    if (packet.size < 20 || (packet.payload[0] >> 4U) != 4 ||
++        (packet.payload[0] & 0x0fU) < 5) {
++        on_error_(ErrorCode::MalformedInput, packet.input_offset, true, "invalid IPv4 TLV header");
++        return;
++    }
++    const auto header = static_cast<std::size_t>(packet.payload[0] & 0x0fU) * 4;
++    if (header > packet.size || read_be16(packet.payload + 2) != packet.size || packet.size - header < 8) {
++        on_error_(ErrorCode::MalformedInput, packet.input_offset, true, "invalid IPv4 TLV length");
++        return;
++    }
++    if (packet.payload[9] != 17 || (read_be16(packet.payload + 6) & 0x3fffU)) {
++        on_error_(ErrorCode::UnsupportedFeature, packet.input_offset, true, "unsupported IPv4 TLV profile");
++        return;
++    }
++    const auto* udp = packet.payload + header;
++    const auto size = static_cast<std::size_t>(read_be16(udp + 4));
++    if (size < 8 || size != packet.size - header) {
++        on_error_(ErrorCode::MalformedInput, packet.input_offset, true, "invalid IPv4 UDP length");
++        return;
++    }
++    UdpFlow flow;
++    flow.ip_version = 4;
++    std::copy_n(packet.payload + 12, 4, flow.source.begin());
++    std::copy_n(packet.payload + 16, 4, flow.destination.begin());
++    flow.source_port = read_be16(udp); flow.destination_port = read_be16(udp + 2);
++    udp_payload(flow, udp + 8, size - 8, packet.input_offset);
++}
++
++void CompressedIpParser::udp_payload(const UdpFlow& flow, const std::uint8_t* data,
++                                     std::size_t size, std::uint64_t offset) {
++    if (flow.destination_port != 123) {
++        on_error_(ErrorCode::UnsupportedFeature, offset, true, "unsupported ordinary UDP MMTP profile");
++        return;
++    }
++    if (size < 48 || ((data[0] >> 3U) & 7U) < 3 || ((data[0] >> 3U) & 7U) > 4 ||
++        ((data[0] & 7U) != 4 && (data[0] & 7U) != 5)) {
++        on_error_(ErrorCode::MalformedInput, offset, true, "invalid NTP server/broadcast packet");
++        return;
++    }
++    NtpObservation observation;
++    observation.flow = flow; observation.input_offset = offset;
++    std::copy_n(data, 48, observation.header.begin());
++    on_ntp_(std::move(observation));
+ }
+ 
+ void CompressedIpParser::parse_compressed(const TlvPacketView& packet) {
+@@ -186,7 +248,49 @@
+                   "truncated compressed-IP context header");
+         return;
+     }
++    if (mode == 0x20 || mode == 0x60) {
++        const auto* header = packet.payload + cursor;
++        UdpFlow flow;
++        if (mode == 0x20) {
++            if (header[0] != 0x45 || header[7] != 17 || (read_be16(header + 4) & 0x3fffU)) {
++                on_error_(ErrorCode::UnsupportedFeature, packet.input_offset, true, "unsupported partial IPv4 profile");
++                return;
++            }
++            flow.ip_version = 4;
++            std::copy_n(header + 8, 4, flow.source.begin());
++            std::copy_n(header + 12, 4, flow.destination.begin());
++            flow.source_port = read_be16(header + 16); flow.destination_port = read_be16(header + 18);
++        } else {
++            if ((header[0] >> 4U) != 6 || header[4] != 17) {
++                on_error_(ErrorCode::UnsupportedFeature, packet.input_offset, true, "unsupported partial IPv6 profile");
++                return;
++            }
++            flow.ip_version = 6;
++            std::copy_n(header + 6, 16, flow.source.begin());
++            std::copy_n(header + 22, 16, flow.destination.begin());
++            flow.source_port = read_be16(header + 38); flow.destination_port = read_be16(header + 40);
++        }
++        auto* entry = state(context_id, packet.input_offset);
++        if (entry == nullptr) return;
++        if (entry->flow && *entry->flow != flow) entry->parser.reset();
++        entry->flow = flow;
++        on_flow_(FlowBinding{context_id, flow, packet.input_offset, mode});
++    }
+     cursor += compressed_header_size;
++
++    const auto binding = contexts_.find(context_id);
++    if (binding != contexts_.end() && binding->second.flow) {
++        const auto& flow = *binding->second.flow;
++        if ((mode == 0x21 && flow.ip_version != 4) ||
++            (mode == 0x61 && flow.ip_version != 6)) {
++            on_error_(ErrorCode::MalformedInput, packet.input_offset, true, "compressed mode disagrees with IP context");
++            return;
++        }
++        if (flow.destination_port == 123) {
++            udp_payload(flow, packet.payload + cursor, packet.size - cursor, packet.input_offset);
++            return;
++        }
++    }
+ 
+     auto* parser = context(context_id, packet.input_offset);
+     if (parser == nullptr) {
+diff --git a/src/compressed_ip_parser.hpp b/src/compressed_ip_parser.hpp
+--- a/src/compressed_ip_parser.hpp
++++ b/src/compressed_ip_parser.hpp
+@@ -36,6 +36,8 @@
+     using DataTransmissionCallback = aribtlv::storage::Function<void(DataTransmissionTable)>;
+     using DataDirectoryCallback = aribtlv::storage::Function<void(DataDirectoryTable)>;
+     using DataAssetManagementCallback = aribtlv::storage::Function<void(DataAssetManagementTable)>;
++    using FlowCallback = aribtlv::storage::Function<void(FlowBinding)>;
++    using NtpCallback = aribtlv::storage::Function<void(NtpObservation)>;
+ 
+     CompressedIpParser(const Limits&, ServiceCallback, TrackCallback,
+                        AccessUnitCallback, ApplicationServiceCallback,
+@@ -44,7 +46,7 @@
+                        StreamEventCallback, ViewerParticipationCallback,
+                        ApplicationCallback, MptSnapshotCallback, PackageListCallback, MhAitSnapshotCallback,
+                        DataTransmissionCallback, DataDirectoryCallback,
+-                       DataAssetManagementCallback, ErrorCallback);
++                       DataAssetManagementCallback, FlowCallback, NtpCallback, ErrorCallback);
+ 
+     void consume(const TlvPacketView&);
+     void flush();
+@@ -52,9 +54,16 @@
+     void select_service(std::optional<std::uint32_t> context_id);
+ 
+ private:
++    struct ContextState {
++        aribtlv::storage::Unique<MmtpParser> parser;
++        std::optional<UdpFlow> flow;
++    };
++    ContextState* state(std::uint32_t context_id, std::uint64_t input_offset);
+     MmtpParser* context(std::uint32_t context_id, std::uint64_t input_offset);
+     void parse_ipv6(const TlvPacketView&);
++    void parse_ipv4(const TlvPacketView&);
+     void parse_compressed(const TlvPacketView&);
++    void udp_payload(const UdpFlow&, const std::uint8_t*, std::size_t, std::uint64_t);
+ 
+     Limits limits_;
+     ServiceCallback on_service_;
+@@ -77,11 +86,13 @@
+     DataTransmissionCallback on_data_transmission_;
+     DataDirectoryCallback on_data_directory_;
+     DataAssetManagementCallback on_data_asset_management_;
++    FlowCallback on_flow_;
++    NtpCallback on_ntp_;
+     ErrorCallback on_error_;
+     std::optional<std::uint32_t> selected_service_;
+     std::size_t active_packet_states_ = 0;
+     std::size_t active_packages_ = 0;
+-    aribtlv::storage::UnorderedMap<std::uint32_t, aribtlv::storage::Unique<MmtpParser>> contexts_;
++    aribtlv::storage::UnorderedMap<std::uint32_t, ContextState> contexts_;
+ };
+ 
+ } // namespace aribtlv::detail
+diff --git a/src/demuxer.cpp b/src/demuxer.cpp
+--- a/src/demuxer.cpp
++++ b/src/demuxer.cpp
+@@ -80,6 +80,8 @@
+               [this](DataTransmissionTable table) { data_transmission(std::move(table)); },
+               [this](DataDirectoryTable table) { data_directory(std::move(table)); },
+               [this](DataAssetManagementTable table) { data_asset_management(std::move(table)); },
++              [this](FlowBinding binding) { sink_.onFlowBinding(binding); },
++              [this](NtpObservation observation) { sink_.onNtpObservation(observation); },
+               [this](const ErrorCode code, const std::uint64_t offset,
+                      const bool recoverable, aribtlv::storage::String message) {
+                   error(code, offset, recoverable, std::move(message));
+diff --git a/src/mmtp_media_parser.cpp b/src/mmtp_media_parser.cpp
+--- a/src/mmtp_media_parser.cpp
++++ b/src/mmtp_media_parser.cpp
+@@ -538,7 +538,7 @@
+     AccessUnit unit;
+     unit.track_id = track.stable_track_id;
+     unit.codec = track.info.codec;
+-    unit.component_tag = track.info.component_tag;
++    unit.component_tag = track.info.component_tag.value_or(0);
+     if (track.info.subtitle.has_value()) {
+         unit.subtitle_timing_mode = track.info.subtitle->timing_mode;
+     }
+diff --git a/src/mmtp_parser.hpp b/src/mmtp_parser.hpp
+--- a/src/mmtp_parser.hpp
++++ b/src/mmtp_parser.hpp
+@@ -21,6 +21,7 @@
+ };
+ 
+ struct ExtendedTimestampMapping {
++    std::uint8_t pts_offset_type = 0;
+     std::uint8_t leap_indicator = 0;
+     std::uint16_t decoding_time_offset = 0;
+     aribtlv::storage::Vector<std::uint16_t> dts_pts_offsets;
+@@ -35,8 +36,9 @@
+ 
+ struct AssetMetadata {
+     aribtlv::storage::String language;
+-    std::uint16_t component_tag = 0;
++    std::optional<std::uint16_t> component_tag;
+     std::uint32_t timescale = 1;
++    std::optional<std::uint32_t> declared_timescale;
+     std::optional<AudioInfo> audio;
+     std::optional<SubtitleInfo> subtitle;
+     aribtlv::storage::Vector<MpuPresentationRegion> presentation_regions;
+@@ -46,6 +48,7 @@
+     aribtlv::storage::Map<std::uint32_t, ExtendedTimestampMapping> extended_timestamps;
+     bool operator==(const AssetMetadata&) const = default;
+ };
++AssetTiming asset_timing(const TrackInfo&, const AssetMetadata&);
+ 
+ struct TimedAccessUnit {
+     AccessUnit unit;
+diff --git a/src/mmtp_product.cpp b/src/mmtp_product.cpp
+--- a/src/mmtp_product.cpp
++++ b/src/mmtp_product.cpp
+@@ -16,6 +16,29 @@
+         if (std::find(b.packages.begin(), b.packages.end(), package) == b.packages.end()) return false;
+     return true;
+ }
++}
++
++AssetTiming asset_timing(const TrackInfo& track, const AssetMetadata& metadata) {
++    AssetTiming result;
++    result.asset_id = track.asset_id;
++    result.packet_id = track.packet_id;
++    result.declared_timescale = metadata.declared_timescale;
++    result.timestamps.reserve(metadata.timestamps.size());
++    for (const auto& [sequence, value] : metadata.timestamps)
++        result.timestamps.push_back({sequence, value.ntp});
++    result.extended_timestamps.reserve(metadata.extended_timestamps.size());
++    for (const auto& [sequence, value] : metadata.extended_timestamps) {
++        MpuExtendedTimestamp timing;
++        timing.sequence = sequence;
++        timing.pts_offset_type = value.pts_offset_type;
++        timing.leap_indicator = value.leap_indicator;
++        timing.decoding_time_offset = value.decoding_time_offset;
++        timing.dts_pts_offsets = value.dts_pts_offsets;
++        timing.pts_offsets = value.pts_offsets;
++        timing.uniform_pts_offsets = value.uniform_pts_offsets;
++        result.extended_timestamps.push_back(std::move(timing));
++    }
++    return result;
+ }
+ 
+ bool MmtpParser::commit_product_mpt(MptSnapshot snapshot,
+diff --git a/src/mmtp_signalling_parser.cpp b/src/mmtp_signalling_parser.cpp
+--- a/src/mmtp_signalling_parser.cpp
++++ b/src/mmtp_signalling_parser.cpp
+@@ -191,13 +191,13 @@
+         } else if (tag == 0x8011 && length >= 2) {
+             metadata.component_tag = read_be16(payload);
+         } else if (tag == 0x8010 && length >= 8) {
+-            if (metadata.component_tag == 0) metadata.component_tag = read_be16(payload + 2);
++            if (!metadata.component_tag) metadata.component_tag = read_be16(payload + 2);
+             metadata.language.assign(reinterpret_cast<const char*>(payload + 5), 3);
+         } else if (tag == 0x8014 && length >= 10) {
+             const auto stream_content = static_cast<std::uint8_t>(payload[0] & 0x0fU);
+             const auto stream_type = payload[4];
+             const auto flags = payload[6];
+-            if (metadata.component_tag == 0) {
++            if (!metadata.component_tag) {
+                 metadata.component_tag = read_be16(payload + 2);
+             }
+             metadata.language.assign(reinterpret_cast<const char*>(payload + 7), 3);
+@@ -264,6 +264,7 @@
+                 std::uint32_t timescale = 0;
+                 if (!values.read_u32(timescale) || timescale == 0) return false;
+                 metadata.timescale = timescale;
++                metadata.declared_timescale = timescale;
+             }
+             std::uint16_t default_pts_offset = 0;
+             if (pts_offset_type == 1 && !values.read_u16(default_pts_offset)) return false;
+@@ -289,6 +290,7 @@
+                     return false;
+                 }
+                 ExtendedTimestampMapping timing;
++                timing.pts_offset_type = pts_offset_type;
+                 timing.leap_indicator = static_cast<std::uint8_t>((leap_and_reserved >> 6U) & 0x03U);
+                 timing.decoding_time_offset = decoding_offset;
+                 timing.dts_pts_offsets.reserve(au_count);
+@@ -1315,7 +1317,7 @@
+             info.packet_id = *packet_id;
+             info.asset_id = std::move(track.asset_id);
+             info.asset_type = asset_type;
+-            info.component_tag = metadata.component_tag;
++            info.component_tag = metadata.component_tag.value_or(0);
+             info.presentation_regions = metadata.presentation_regions;
+             parsed_data_assets.push_back(std::move(info));
+         } else if (limits_.collection_policy != CollectionPolicy::Full) {
+@@ -1331,12 +1333,17 @@
+                   "MMT asset has ambiguous same-flow packet locations");
+         return true;
+     }
++    aribtlv::storage::Vector<AssetTiming> timing;
++    timing.reserve(parsed_tracks.size());
++    for (const auto& track : parsed_tracks)
++        timing.push_back(asset_timing(track.info, track.metadata));
+     if (limits_.collection_policy != CollectionPolicy::Full) {
+         MptSnapshot snapshot;
+         snapshot.context_id = context_id_; snapshot.source_packet_id = packet_id;
+         snapshot.package_id = std::move(package_id); snapshot.version = data[1];
+         snapshot.mode = mode & 3U; snapshot.input_offset = input_offset;
+         snapshot.unsupported_assets = unsupported_assets;
++        snapshot.asset_timing = std::move(timing);
+         return commit_product_mpt(std::move(snapshot), std::move(parsed_tracks));
+     }
+     aribtlv::storage::Vector<std::uint16_t> track_packet_ids;
+@@ -1426,6 +1433,7 @@
+     snapshot.version = data[1];
+     snapshot.mode = static_cast<std::uint8_t>(mode & 0x03U);
+     snapshot.input_offset = input_offset;
++    snapshot.asset_timing = std::move(timing);
+     snapshot.application_services = std::move(application_services);
+     for (const auto packet : track_packet_ids) {
+         const auto found = tracks_.find(packet);

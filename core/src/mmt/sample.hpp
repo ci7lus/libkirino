@@ -103,7 +103,7 @@ public:
     KirinoCaptionFormat caption_format = KIRINO_CAPTION_FORMAT_UNKNOWN;
     KirinoCaptionProfile caption_profile = KIRINO_CAPTION_PROFILE_UNKNOWN;
     KirinoCaptionPlane caption_plane = KIRINO_CAPTION_PLANE_UNKNOWN;
-    uint16_t component_tag = 0;
+    std::optional<uint16_t> component_tag;
     std::optional<AudioConfiguration> mmt_audio;
     std::optional<AssetProvenance> mmt_asset;
     std::optional<SubtitleConfiguration> subtitle;

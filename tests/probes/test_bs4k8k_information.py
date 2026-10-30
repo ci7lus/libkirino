@@ -22,8 +22,10 @@ class InformationContracts(unittest.TestCase):
         cls.addClassCleanup(cls.folder.cleanup)
         cls.binary = Path(cls.folder.name) / 'mmt-information'
         cls.package_binary = Path(cls.folder.name) / 'mmt-package'
+        cls.evidence_binary = Path(cls.folder.name) / 'mmt-evidence'
         for binary, source in [(cls.binary, 'mmt_information_probe.cpp'),
-                               (cls.package_binary, 'mmt_package_probe.cpp')]:
+                               (cls.package_binary, 'mmt_package_probe.cpp'),
+                               (cls.evidence_binary, 'mmt_evidence_probe.cpp')]:
             result = subprocess.run(['xcrun', 'clang++', '-std=c++20', '-Wall', '-Wextra', '-Werror',
                         ROOT / 'tests/probes/bs4k8k' / source, '-o', binary,
                         '-I', prefix / 'include', '-L', prefix / 'lib', '-laribtlv',
@@ -35,6 +37,34 @@ class InformationContracts(unittest.TestCase):
         binary = self.package_binary if package else self.binary
         result = subprocess.run([binary, name], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def evidence(self, name):
+        result = subprocess.run([self.evidence_binary, name], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_component_tag_zero_has_presence_and_precedence(self):
+        self.evidence('tag')
+
+    def test_full_ip_headers_expose_actual_routes(self):
+        self.evidence('route')
+
+    def test_raw_mpu_timing_precedes_media_assembly(self):
+        self.evidence('timing')
+
+    def test_ntp_receipt_does_not_require_media(self):
+        self.evidence('ntp')
+
+    def test_replaced_route_discards_partial_signalling(self):
+        self.evidence('rebind')
+
+    def test_route_capacity_recovers_after_reset(self):
+        self.evidence('capacity')
+
+    def test_route_and_payload_use_one_context_cap(self):
+        self.evidence('capacity-union')
+
+    def test_retained_timing_owns_nested_resource(self):
+        self.evidence('lifetime')
 
     def test_checksum_only_corruption(self):
         self.contract('crc')

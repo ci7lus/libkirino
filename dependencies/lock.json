@@ -184,6 +184,10 @@
         {
           "path": "dependencies/patches/libaribtlv/0006-package-scoped-product-inventory.patch",
           "sha256": "85cce9eac737b35037691801d62eaa2e4bf0c34e684d1a20d14d53c4741b8be6"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0007-route-time-evidence.patch",
+          "sha256": "20b8ceb6203045cf6661f6a441a090d70e08f27aebd6c56a178142b289fe8d83"
         }
       ],
       "configure": [

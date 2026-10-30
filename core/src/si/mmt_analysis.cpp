@@ -148,8 +148,8 @@ std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information
         KirinoSIComponentView v{};
         v.transport = track.transport;
         v.id = track.id;
-        v.has_component_tag = t->data.description.component_tag != 0;
-        v.component_tag = t->data.description.component_tag;
+        v.has_component_tag = t->data.description.component_tag.has_value();
+        v.component_tag = t->data.description.component_tag.value_or(0);
         v.languages = t->data.languages.data();
         v.language_count = t->data.languages.size();
         v.declared_audio_layout = t->data.description.audio.declared_layout;

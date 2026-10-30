@@ -204,10 +204,11 @@ void inventory_without_mpt_does_not_become_stale_components() {
 }
 
 void component_tag_requires_evidence_and_keeps_all_sixteen_bits() {
-  for (const bool declared : {false, true}) {
+  for (const int tag : {-1, 0, 0x1230}) {
+    const bool declared = tag >= 0;
     std::vector<uint8_t> descriptors;
     if (declared)
-      mmt_fixture::descriptor(descriptors, 0x8011, {0x12, 0x30});
+      mmt_fixture::descriptor(descriptors, 0x8011, {uint8_t(tag >> 8), uint8_t(tag)});
     std::vector<uint8_t> body{0xfc, 2, 0, 101, 0, 0, 1};
     mmt_fixture::asset(body, 0xf300, "hev1", descriptors);
     std::vector<uint8_t> table{0x20, 1};
@@ -223,7 +224,7 @@ void component_tag_requires_evidence_and_keeps_all_sixteen_bits() {
     const auto &component = v.services[0].components[0];
     CHECK_EQ(component.has_component_tag, declared);
     if (declared)
-      CHECK_EQ(component.component_tag, 0x1230u);
+      CHECK_EQ(component.component_tag, uint16_t(tag));
   }
 }
 

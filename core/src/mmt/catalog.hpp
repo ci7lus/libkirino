@@ -10,6 +10,9 @@ namespace aribtlv {
 struct MhEitSection;
 struct MhSdtSnapshot;
 struct MhTotInfo;
+struct FlowBinding;
+struct NtpObservation;
+struct MptSnapshot;
 } // namespace aribtlv
 
 namespace kirino::mmt {
@@ -116,15 +119,26 @@ class Catalog {
   std::pmr::map<ProgramSubject, Pending> pending_;
   ReceiptIssues<TableSource, uint8_t> service_issues_;
   ReceiptIssues<std::pair<uint32_t, uint16_t>, int64_t> time_issues_;
+  ReceiptIssues<uint32_t, uint64_t> route_issues_;
+  ReceiptIssues<UdpFlow, uint64_t> ntp_issues_;
+  ReceiptIssues<uint64_t, uint64_t> mpt_issues_;
   std::shared_ptr<const Information> current_;
   InformationState state_;
   bool events_limited_ = false;
   uint64_t unsupported_sections_ = 0;
+
+  size_t evidence_limit() const {
+    return std::min<size_t>(64, budget_.limits().max_information_subjects);
+  }
+
   std::shared_ptr<Information> updated_root(bool clock = false);
   std::shared_ptr<const PFSection> copy_section(const aribtlv::MhEitSection &);
   void accept_section(const aribtlv::MhEitSection &);
   void accept_services(const aribtlv::MhSdtSnapshot &);
   void accept_time(const aribtlv::MhTotInfo &);
+  void accept_flow(const aribtlv::FlowBinding &);
+  void accept_ntp(const aribtlv::NtpObservation &);
+  void accept_mpt(const aribtlv::MptSnapshot &, KirinoServiceID);
   void refresh_state();
 
   struct LogicalUsage {
@@ -140,6 +154,9 @@ public:
   KirinoStatus accept(const aribtlv::MhEitSection &);
   KirinoStatus accept(const aribtlv::MhSdtSnapshot &);
   KirinoStatus accept(const aribtlv::MhTotInfo &);
+  KirinoStatus accept(const aribtlv::FlowBinding &);
+  KirinoStatus accept(const aribtlv::NtpObservation &);
+  KirinoStatus accept(const aribtlv::MptSnapshot &, KirinoServiceID);
   void reset(KirinoObservationID);
 
   std::shared_ptr<const Information> snapshot() const { return current_; }

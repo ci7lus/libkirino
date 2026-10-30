@@ -2,8 +2,10 @@
 #include "catalog/catalog_internal.hpp"
 #include "check.hpp"
 #include "mmt/parser.hpp"
+#include "mmt_evidence_fixture.hpp"
 #include "mmt_fixture.hpp"
 #include "mmt_information_fixture.hpp"
+#include "mmt_package_fixture.hpp"
 #include <iostream>
 #include <string_view>
 using namespace kirino::mmt;
@@ -441,10 +443,163 @@ void optional_subject_churn_preserves_media_and_the_last_good_pair() {
     CHECK_EQ(sample->configuration->data.description.codec, KIRINO_CODEC_HEVC);
   }
 }
+
+void raw_mpt_timing_is_owned_without_media_or_an_invented_origin() {
+  std::shared_ptr<const Information> retained;
+  std::optional<Budget> meter;
+  {
+    Feed input;
+    meter = input.budget;
+    retained = input.parser.information();
+    CHECK_EQ(retained->mpt_evidence.size(), 1u);
+    const auto &evidence = *retained->mpt_evidence[0];
+    CHECK_EQ(evidence.assets.size(), 3u);
+    CHECK_EQ(evidence.service.context, 1u);
+    CHECK_EQ(evidence.service.package.back(), 101u);
+    CHECK_EQ(evidence.id.value, retained->inventory->services[0].id.value);
+    CHECK_EQ(evidence.route_generation, 0u);
+    CHECK_EQ(evidence.assets[0].declared_timescale, std::optional<uint32_t>(180000));
+    CHECK_EQ(evidence.assets[0].timestamps[0].ntp, 100ULL << 32);
+    CHECK_EQ(evidence.assets[0].extended_timestamps[0].pts_offsets[0], 3000u);
+    CHECK(!evidence.assets[2].declared_timescale);
+    CHECK_EQ(input.parser.information_state().clock.state, KIRINO_ACQUISITION_UNOBSERVED);
+    CHECK_EQ(input.parser.information_state().clock_mapping.state, KIRINO_ACQUISITION_UNOBSERVED);
+    CHECK_EQ(input.parser.finish(), KIRINO_OK);
+    std::shared_ptr<const Sample> sample;
+    CHECK_EQ(input.parser.next(sample), KIRINO_END);
+  }
+  CHECK_GT(meter->usage().bytes, 0u);
+  CHECK_EQ(retained->mpt_evidence[0]->assets[0].timestamps[0].ntp, 100ULL << 32);
+  retained.reset();
+  CHECK_EQ(meter->usage().bytes, 0u);
+}
+
+void flow_generations_enrich_unknown_routes_and_preserve_equal_receipts() {
+  Feed input;
+  const auto initial = input.parser.information();
+  auto wire = [&](uint8_t address) {
+    return mmt_evidence_fixture::compressed(
+        1, 0x60,
+        mmt_fixture::signalling_mmtp(input.sequence++, 0, mmt_fixture::discovery_message()),
+        address);
+  };
+  input.raw(wire(1));
+  const auto known = input.parser.information();
+  CHECK_EQ(known->flows.size(), 1u);
+  CHECK_EQ(known->flows[0]->flow.ip_version, 6u);
+  CHECK_EQ(known->flows[0]->generation, 1u);
+  CHECK_EQ(known->mpt_evidence[0]->route_generation, 1u);
+  CHECK(known->inventory == initial->inventory);
+  CHECK_EQ(known->typed_revision, initial->typed_revision);
+  CHECK_GT(known->clock_revision, initial->clock_revision);
+  input.raw(wire(1));
+  CHECK(input.parser.information() == known);
+  input.raw(wire(2));
+  const auto changed = input.parser.information();
+  CHECK_EQ(changed->flows[0]->generation, 2u);
+  CHECK_EQ(changed->flows[0]->flow.source[0], 2u);
+  CHECK_EQ(changed->mpt_evidence[0]->route_generation, 2u);
+  CHECK_EQ(known->flows[0]->flow.source[0], 1u);
+  CHECK_EQ(input.parser.reset({{300}, 2}), KIRINO_OK);
+  CHECK(!input.parser.information());
+  CHECK_EQ(known->flows[0]->generation, 1u);
+}
+
+Bytes ntp_packet(uint8_t timestamp) {
+  Bytes ip(96);
+  ip[0] = 0x60;
+  ip[5] = 56;
+  ip[6] = 17;
+  ip[8] = 1;
+  ip[24] = 0xff;
+  ip[41] = ip[43] = 123;
+  ip[45] = 56;
+  ip[48] = 0x24;
+  ip[88] = timestamp;
+  return mmt_fixture::tlv(2, ip);
+}
+
+void optional_ntp_pressure_keeps_last_good_evidence_and_recovers() {
+  Feed input;
+  input.raw(ntp_packet(1));
+  const auto good = input.parser.information();
+  CHECK_EQ(good->ntp.size(), 1u);
+  CHECK_EQ(good->ntp[0]->header[40], 1u);
+  auto pressure = input.budget.reserve(StorageKind::catalog,
+                                       input.budget.available_bytes(StorageKind::catalog));
+  input.raw(ntp_packet(1));
+  CHECK(input.parser.information() == good);
+  input.raw(ntp_packet(2));
+  CHECK(input.parser.information() == good);
+  CHECK_EQ(input.parser.information_state().ntp_evidence.state, KIRINO_ACQUISITION_STALE);
+  CHECK(input.parser.information_state().ntp_evidence.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
+  pressure.reset();
+  input.raw(ntp_packet(2));
+  const auto recovered = input.parser.information();
+  CHECK_EQ(recovered->ntp[0]->header[40], 2u);
+  CHECK_EQ(recovered->typed_revision, good->typed_revision);
+  CHECK(recovered->inventory == good->inventory);
+  CHECK_EQ(input.parser.information_state().ntp_evidence.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(input.parser.information_state().clock_mapping.state, KIRINO_ACQUISITION_UNOBSERVED);
+  CHECK_EQ(good->ntp[0]->header[40], 1u);
+}
+
+void mpt_timing_pressure_recovers_without_rebuilding_inventory_and_retires() {
+  Feed input;
+  const auto good = input.parser.information();
+  auto message = mmt_fixture::discovery_message();
+  const Bytes timestamp{0, 1, 12, 0, 0, 0, 1, 0, 0, 0, 100, 0, 0, 0, 0};
+  const auto found =
+      std::search(message.begin(), message.end(), timestamp.begin(), timestamp.end());
+  CHECK(found != message.end());
+  found[10] = 101;
+  const auto send = [&] { input.raw(mmt_fixture::signalling_tlv(input.sequence++, 0, message)); };
+  auto pressure = input.budget.reserve(StorageKind::catalog,
+                                       input.budget.available_bytes(StorageKind::catalog));
+  send();
+  CHECK(input.parser.information() == good);
+  CHECK_EQ(input.parser.information_state().mpt_evidence.state, KIRINO_ACQUISITION_STALE);
+  pressure.reset();
+  send();
+  const auto recovered = input.parser.information();
+  CHECK(recovered->inventory == good->inventory);
+  CHECK_EQ(recovered->typed_revision, good->typed_revision);
+  CHECK_EQ(recovered->mpt_evidence[0]->assets[0].timestamps[0].ntp, 101ULL << 32);
+  CHECK_EQ(good->mpt_evidence[0]->assets[0].timestamps[0].ntp, 100ULL << 32);
+  CHECK_EQ(input.parser.information_state().mpt_evidence.state, KIRINO_ACQUISITION_AVAILABLE);
+  input.raw(mmt_package_fixture::wire(input.sequence++, mmt_package_fixture::package_list(1, {})));
+  CHECK(input.parser.information()->mpt_evidence.empty());
+  CHECK_EQ(good->mpt_evidence.size(), 1u);
+}
+
+void healthy_ntp_replacement_does_not_accumulate_raw_history() {
+  Feed input;
+  size_t stable = 0;
+  for (unsigned i = 0; i < 1000; ++i) {
+    input.raw(ntp_packet(uint8_t(i)));
+    if (i == 10)
+      stable = input.budget.usage().bytes;
+    if (i > 10)
+      CHECK_EQ(input.budget.usage().bytes, stable);
+    CHECK_EQ(input.parser.information()->ntp.size(), 1u);
+  }
+}
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
   try {
+    if (argc == 2) {
+      const std::string_view selected(argv[1]);
+      if (selected == "mpt-evidence")
+        raw_mpt_timing_is_owned_without_media_or_an_invented_origin();
+      else if (selected == "flow-evidence")
+        flow_generations_enrich_unknown_routes_and_preserve_equal_receipts();
+      else if (selected == "ntp-evidence")
+        optional_ntp_pressure_keeps_last_good_evidence_and_recovers();
+      else
+        return 2;
+      return 0;
+    }
     atomic_information_shares_inventory_and_outlives_parser();
     partial_conflicting_and_empty_versions_preserve_atomic_publication();
     optional_information_pressure_recovers_on_the_same_receipt();
@@ -464,6 +619,11 @@ int main() {
     missing_empty_and_epoch_states_remain_distinct();
     one_section_quota_does_not_complete_a_pair();
     optional_subject_churn_preserves_media_and_the_last_good_pair();
+    raw_mpt_timing_is_owned_without_media_or_an_invented_origin();
+    flow_generations_enrich_unknown_routes_and_preserve_equal_receipts();
+    optional_ntp_pressure_keeps_last_good_evidence_and_recovers();
+    mpt_timing_pressure_recovers_without_rebuilding_inventory_and_retires();
+    healthy_ntp_replacement_does_not_accumulate_raw_history();
     return 0;
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

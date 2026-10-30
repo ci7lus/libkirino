@@ -241,7 +241,6 @@ static void mpt_replacement_is_package_scoped_and_preserves_old_roots() {
 
 static void failed_replacement_publishes_no_partial_information() {
   Limits limits;
-  limits.catalog.objects = 8;
   Budget budget(limits);
   auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{107});
   {
@@ -249,6 +248,8 @@ static void failed_replacement_publishes_no_partial_information() {
     const auto initial = mmt_fixture::discovery_stream();
     CHECK_EQ(parser.feed(initial, 0), KIRINO_OK);
     auto original = parser.information();
+    auto pressure =
+        budget.reserve(StorageKind::catalog, budget.available_bytes(StorageKind::catalog));
     auto replacement = mmt_fixture::signalling_tlv(3, 0, mmt_fixture::video_discovery_message(1));
     CHECK_EQ(parser.feed(replacement, initial.size()), KIRINO_LIMIT);
     CHECK(!parser.information());

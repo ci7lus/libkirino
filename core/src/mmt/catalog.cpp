@@ -152,13 +152,18 @@ void Catalog::Workspace::do_deallocate(void *pointer, size_t, size_t) {
 Catalog::Catalog(KirinoObservationID observation, Budget budget)
     : budget_(std::move(budget)), resource_(budget_), observation_(observation),
       pending_(&resource_), service_issues_(budget_.limits().max_information_subjects, &resource_),
-      time_issues_(budget_.limits().max_information_subjects, &resource_) {}
+      time_issues_(budget_.limits().max_information_subjects, &resource_),
+      route_issues_(evidence_limit(), &resource_), ntp_issues_(evidence_limit(), &resource_),
+      mpt_issues_(evidence_limit(), &resource_) {}
 
 std::shared_ptr<Information> Catalog::updated_root(bool clock) {
   const size_t descriptions = current_ ? current_->descriptions.size() : 0;
   const size_t programs = current_ ? current_->programs.size() : 0;
   const size_t times = current_ ? current_->time_tables.size() : 0;
   const size_t rosters = current_ ? current_->rosters.size() : 0;
+  const size_t flows = current_ ? current_->flows.size() : 0;
+  const size_t ntp = current_ ? current_->ntp.size() : 0;
+  const size_t mpts = current_ ? current_->mpt_evidence.size() : 0;
   const uint64_t revision = current_ ? current_->revision : 0;
   const uint64_t typed_revision = current_ ? current_->typed_revision : 0;
   const uint64_t clock_revision = current_ ? current_->clock_revision : 0;
@@ -166,9 +171,10 @@ std::shared_ptr<Information> Catalog::updated_root(bool clock) {
       (clock && clock_revision == UINT64_MAX))
     throw Error{KIRINO_LIMIT};
   auto reservation =
-      budget_.reserve(StorageKind::catalog, sizeof(Information) + 256 +
-                                                (descriptions + programs + times + rosters + 4) *
-                                                    sizeof(std::shared_ptr<const void>));
+      budget_.reserve(StorageKind::catalog,
+                      sizeof(Information) + 256 +
+                          (descriptions + programs + times + rosters + flows + ntp + mpts + 7) *
+                              sizeof(std::shared_ptr<const void>));
   auto next = std::make_shared<Information>();
   next->reservation_ = std::move(reservation);
   next->observation = observation_;
@@ -179,12 +185,18 @@ std::shared_ptr<Information> Catalog::updated_root(bool clock) {
   next->programs.reserve(programs + 1);
   next->time_tables.reserve(times + 1);
   next->rosters.reserve(rosters + 1);
+  next->flows.reserve(flows + 1);
+  next->ntp.reserve(ntp + 1);
+  next->mpt_evidence.reserve(mpts + 1);
   if (current_) {
     next->inventory = current_->inventory;
     next->rosters.assign(current_->rosters.begin(), current_->rosters.end());
     next->descriptions.assign(current_->descriptions.begin(), current_->descriptions.end());
     next->programs.assign(current_->programs.begin(), current_->programs.end());
     next->time_tables.assign(current_->time_tables.begin(), current_->time_tables.end());
+    next->flows.assign(current_->flows.begin(), current_->flows.end());
+    next->ntp.assign(current_->ntp.begin(), current_->ntp.end());
+    next->mpt_evidence.assign(current_->mpt_evidence.begin(), current_->mpt_evidence.end());
   }
   return next;
 }
@@ -213,6 +225,16 @@ void Catalog::publish_inventory(std::shared_ptr<const Inventory> inventory,
     return;
   auto next = updated_root();
   next->inventory = std::move(inventory);
+  const auto owned = [&](uint64_t id) {
+    return std::any_of(next->inventory->services.begin(), next->inventory->services.end(),
+                       [&](const auto &service) { return service.id.value == id; });
+  };
+  std::erase_if(next->mpt_evidence,
+                [&](const auto &evidence) { return !owned(evidence->id.value); });
+  if (current_ && current_->inventory)
+    for (const auto &service : current_->inventory->services)
+      if (!owned(service.id.value))
+        mpt_issues_.published(service.id.value);
   if (roster) {
     const auto context = roster->context_id;
     replace(next->rosters, std::move(roster),
@@ -537,6 +559,13 @@ void Catalog::refresh_state() {
                                                               : KIRINO_ACQUISITION_UNOBSERVED;
   next.clock.state = current_ && !current_->time_tables.empty() ? KIRINO_ACQUISITION_AVAILABLE
                                                                 : KIRINO_ACQUISITION_UNOBSERVED;
+  next.route_evidence.state = current_ && !current_->flows.empty() ? KIRINO_ACQUISITION_AVAILABLE
+                                                                   : KIRINO_ACQUISITION_UNOBSERVED;
+  next.ntp_evidence.state = current_ && !current_->ntp.empty() ? KIRINO_ACQUISITION_AVAILABLE
+                                                               : KIRINO_ACQUISITION_UNOBSERVED;
+  next.mpt_evidence.state = current_ && !current_->mpt_evidence.empty()
+                                ? KIRINO_ACQUISITION_AVAILABLE
+                                : KIRINO_ACQUISITION_UNOBSERVED;
   bool unsupported = false;
   for (const auto &[key, pending] : pending_) {
     (void)pending;
@@ -560,10 +589,16 @@ void Catalog::refresh_state() {
   issues(next.services, service_issues_.reasons());
   issues(next.events, events_limited_ ? KIRINO_ACQUISITION_REASON_LIMIT : 0);
   issues(next.clock, time_issues_.reasons());
+  issues(next.route_evidence, route_issues_.reasons());
+  issues(next.ntp_evidence, ntp_issues_.reasons());
+  issues(next.mpt_evidence, mpt_issues_.reasons());
   next.unsupported_program_sections = unsupported_sections_;
   next.revision = state_.revision;
   if (!equal(next.inventory, state_.inventory) || !equal(next.services, state_.services) ||
-      !equal(next.events, state_.events) || !equal(next.clock, state_.clock)) {
+      !equal(next.events, state_.events) || !equal(next.clock, state_.clock) ||
+      !equal(next.route_evidence, state_.route_evidence) ||
+      !equal(next.ntp_evidence, state_.ntp_evidence) ||
+      !equal(next.mpt_evidence, state_.mpt_evidence)) {
     if (next.revision != UINT64_MAX)
       ++next.revision;
   }
@@ -579,5 +614,8 @@ void Catalog::reset(KirinoObservationID observation) {
   time_issues_.reset();
   events_limited_ = false;
   unsupported_sections_ = 0;
+  route_issues_.reset();
+  ntp_issues_.reset();
+  mpt_issues_.reset();
 }
 } // namespace kirino::mmt

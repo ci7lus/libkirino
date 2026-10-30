@@ -9,6 +9,69 @@ namespace kirino::mmt {
 class Catalog;
 class Parser;
 
+struct UdpFlow {
+  uint8_t ip_version = 0;
+  std::array<uint8_t, 16> source{}, destination{};
+  uint16_t source_port = 0, destination_port = 0;
+  bool operator==(const UdpFlow &) const = default;
+};
+
+class FlowBinding {
+  friend class Catalog;
+  std::shared_ptr<const Reservation> reservation_;
+
+public:
+  uint32_t context_id = 0;
+  UdpFlow flow;
+  uint64_t generation = 0, observed_offset = 0;
+};
+
+class NtpObservation {
+  friend class Catalog;
+  std::shared_ptr<const Reservation> reservation_;
+
+public:
+  UdpFlow flow;
+  std::array<uint8_t, 48> header{};
+  uint64_t observed_offset = 0;
+};
+
+struct MpuTimestamp {
+  uint32_t sequence = 0;
+  uint64_t ntp = 0;
+  bool operator==(const MpuTimestamp &) const = default;
+};
+
+struct MpuExtendedTimestamp {
+  uint32_t sequence = 0;
+  uint8_t pts_offset_type = 0, leap_indicator = 0;
+  uint16_t decoding_time_offset = 0;
+  std::vector<uint16_t> dts_pts_offsets, pts_offsets;
+  bool uniform_pts_offsets = true;
+  bool operator==(const MpuExtendedTimestamp &) const = default;
+};
+
+struct AssetTiming {
+  std::vector<uint8_t> asset;
+  uint16_t packet_id = 0;
+  std::optional<uint32_t> declared_timescale;
+  std::vector<MpuTimestamp> timestamps;
+  std::vector<MpuExtendedTimestamp> extended_timestamps;
+};
+
+class MptEvidence {
+  friend class Catalog;
+  std::shared_ptr<const Reservation> reservation_;
+
+public:
+  catalog::MMTServiceKey service;
+  KirinoServiceID id{};
+  uint16_t source_packet_id = 0;
+  uint8_t version = 0, mode = 0;
+  uint64_t route_generation = 0, observed_offset = 0;
+  std::vector<AssetTiming> assets;
+};
+
 class PackageRoster {
   friend class Parser;
   std::shared_ptr<const Reservation> reservation_;
@@ -152,11 +215,15 @@ public:
   std::vector<std::shared_ptr<const ServiceTable>> descriptions;
   std::vector<std::shared_ptr<const PresentFollowing>> programs;
   std::vector<std::shared_ptr<const TimeTable>> time_tables;
+  std::vector<std::shared_ptr<const FlowBinding>> flows;
+  std::vector<std::shared_ptr<const NtpObservation>> ntp;
+  std::vector<std::shared_ptr<const MptEvidence>> mpt_evidence;
 };
 
 struct InformationState {
   uint64_t revision = 0;
   uint64_t unsupported_program_sections = 0;
   KirinoAcquisitionItem inventory{}, services{}, events{}, clock{}, clock_mapping{};
+  KirinoAcquisitionItem route_evidence{}, ntp_evidence{}, mpt_evidence{};
 };
 } // namespace kirino::mmt

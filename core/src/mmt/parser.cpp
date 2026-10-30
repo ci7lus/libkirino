@@ -282,8 +282,15 @@ struct Parser::Impl final : aribtlv::Sink {
                      equivalent(row.track, snapshot.tracks[compared]);
         ++compared;
       }
-    if (unchanged && compared == snapshot.tracks.size())
+    if (unchanged && compared == snapshot.tracks.size()) {
+      const auto service =
+          std::find_if(current->services.begin(), current->services.end(),
+                       [&](const auto &value) { return matches(value.transport); });
+      const auto status = metadata.accept(snapshot, service->id);
+      if (status != KIRINO_LIMIT)
+        require(status);
       return;
+    }
     size_t bytes = sizeof(catalog::MMTServiceKey) + 512 + snapshot.package_id.size();
     for (const auto &track : snapshot.tracks) {
       if (track.context_id != snapshot.context_id || track.package_id != snapshot.package_id ||
@@ -361,6 +368,9 @@ struct Parser::Impl final : aribtlv::Sink {
       information->tracks.push_back(row.configuration);
     metadata.publish_inventory(std::move(information));
     rows.swap(updated);
+    const auto status = metadata.accept(snapshot, service_id);
+    if (status != KIRINO_LIMIT)
+      require(status);
   }
 
   void onMhEitSection(const aribtlv::MhEitSection &section) override {
@@ -506,6 +516,18 @@ struct Parser::Impl final : aribtlv::Sink {
   void onMhSdtSnapshot(const aribtlv::MhSdtSnapshot &table) override {
     check_cancelled();
     const auto status = metadata.accept(table);
+    if (status != KIRINO_LIMIT)
+      require(status);
+  }
+
+  void onFlowBinding(const aribtlv::FlowBinding &binding) override {
+    check_cancelled();
+    require(metadata.accept(binding));
+  }
+
+  void onNtpObservation(const aribtlv::NtpObservation &observation) override {
+    check_cancelled();
+    const auto status = metadata.accept(observation);
     if (status != KIRINO_LIMIT)
       require(status);
   }

@@ -6,23 +6,42 @@
 #include <limits>
 
 namespace kirino::mmt {
-struct alignas(std::max_align_t) ParserStorage::Block {
-  size_t span;
-  Block *previous, *next;
-  bool free;
+namespace {
+template <class T> struct OwnerAllocator {
+  using value_type = T;
+  std::shared_ptr<Reservation> owner;
+
+  explicit OwnerAllocator(std::shared_ptr<Reservation> value) : owner(std::move(value)) {}
+
+  template <class U> OwnerAllocator(const OwnerAllocator<U> &other) : owner(other.owner) {}
+
+  T *allocate(size_t count) {
+    if (count > 256 / sizeof(T))
+      throw api::Error{KIRINO_LIMIT};
+    return std::allocator<T>{}.allocate(count);
+  }
+
+  void deallocate(T *pointer, size_t count) noexcept {
+    std::allocator<T>{}.deallocate(pointer, count);
+  }
+
+  template <class U> bool operator==(const OwnerAllocator<U> &other) const noexcept {
+    return owner == other.owner;
+  }
+};
+} // namespace
+
+struct ParserStorage::Block {
+  void *base;
+  size_t size, alignment, charge;
 };
 
-ParserStorage::ParserStorage(std::shared_ptr<const Reservation> reservation, size_t capacity,
-                             size_t blocks)
-    : reservation_(std::move(reservation)), capacity_(capacity), max_blocks_(blocks) {
-  storage_ = ::operator new(capacity_, std::align_val_t{alignof(Block)});
-  first_ = new (storage_) Block{capacity_, nullptr, nullptr, true};
-}
+ParserStorage::ParserStorage(Budget budget, std::shared_ptr<Reservation> reservation,
+                             size_t capacity, size_t blocks)
+    : budget_(std::move(budget)), reservation_(std::move(reservation)),
+      owner_bytes_(sizeof(ParserStorage) + 512), capacity_(capacity), max_blocks_(blocks) {}
 
-ParserStorage::~ParserStorage() {
-  assert(usage_.live_blocks == 0);
-  ::operator delete(storage_, std::align_val_t{alignof(Block)});
-}
+ParserStorage::~ParserStorage() { assert(usage_.live_blocks == 0); }
 
 KirinoStatus ParserStorage::create(Budget &budget, std::shared_ptr<ParserStorage> &out,
                                    size_t requested) {
@@ -36,9 +55,10 @@ KirinoStatus ParserStorage::create(Budget &budget, std::shared_ptr<ParserStorage
     if (capacity < 256 || capacity > maximum - owner_bytes ||
         capacity > size_t(std::numeric_limits<ptrdiff_t>::max()))
       return KIRINO_LIMIT;
-    auto reservation = budget.reserve(StorageKind::parser, owner_bytes + capacity);
-    out = std::shared_ptr<ParserStorage>(new ParserStorage(std::move(reservation), capacity,
-                                                           budget.limits().max_parser_allocations));
+    auto reservation = budget.reserve_parser_storage(owner_bytes);
+    out = std::shared_ptr<ParserStorage>(
+        new ParserStorage(budget, reservation, capacity, budget.limits().max_parser_allocations),
+        std::default_delete<ParserStorage>{}, OwnerAllocator<ParserStorage>{reservation});
     return KIRINO_OK;
   });
 }
@@ -49,62 +69,43 @@ StorageUsage ParserStorage::usage() const {
 }
 
 void *ParserStorage::do_allocate(size_t bytes, size_t alignment) {
+  if (!alignment || (alignment & (alignment - 1)))
+    throw api::Error{KIRINO_LIMIT};
+  alignment = std::max(alignment, alignof(Block));
+  if (alignment > SIZE_MAX - sizeof(Block))
+    throw api::Error{KIRINO_LIMIT};
+  const auto prefix = (sizeof(Block) + alignment - 1) & ~(alignment - 1);
+  if (bytes > SIZE_MAX - prefix || prefix + bytes > SIZE_MAX - 256)
+    throw api::Error{KIRINO_LIMIT};
+  const auto size = prefix + bytes, charge = size + 256;
   std::lock_guard lock(mutex_);
-  if (usage_.live_blocks >= max_blocks_ || bytes > capacity_ || alignment > capacity_)
-    throw kirino::api::Error{KIRINO_LIMIT};
-  alignment = std::max(alignment, alignof(void *));
-  constexpr auto prefix = sizeof(Block) + sizeof(Block *);
-  constexpr auto minimum_block = prefix + alignof(Block);
-  for (auto *block = first_; block; block = block->next) {
-    if (!block->free)
-      continue;
-    const auto start = reinterpret_cast<uintptr_t>(block);
-    const auto padding = (alignment - ((start + prefix) & (alignment - 1))) & (alignment - 1);
-    if (prefix > block->span || padding > block->span - prefix ||
-        bytes > block->span - prefix - padding)
-      continue;
-    const auto used = prefix + padding + bytes;
-    const auto tail = (alignof(Block) - (used % alignof(Block))) % alignof(Block);
-    if (tail <= block->span - used && block->span - used - tail >= minimum_block) {
-      const auto split_bytes = used + tail;
-      auto *split = new (reinterpret_cast<void *>(start + split_bytes))
-          Block{block->span - split_bytes, block, block->next, true};
-      if (split->next)
-        split->next->previous = split;
-      block->next = split;
-      block->span = split_bytes;
-    }
-    block->free = false;
-    const auto data = start + prefix + padding;
-    reinterpret_cast<Block **>(data)[-1] = block;
-    usage_.occupied_bytes += block->span;
-    ++usage_.live_blocks;
-    usage_.peak_occupied_bytes = std::max(usage_.peak_occupied_bytes, usage_.occupied_bytes);
-    return reinterpret_cast<void *>(data);
+  if (usage_.live_blocks >= max_blocks_ || charge > capacity_ - usage_.occupied_bytes)
+    throw api::Error{KIRINO_LIMIT};
+  const auto old_charge = owner_bytes_ + usage_.occupied_bytes;
+  budget_.grow_parser_storage(*reservation_, old_charge + charge);
+  void *base;
+  try {
+    base = ::operator new(size, std::align_val_t{alignment});
+  } catch (...) {
+    budget_.shrink_parser_storage(*reservation_, old_charge);
+    throw;
   }
-  throw kirino::api::Error{KIRINO_LIMIT};
+  auto *result = static_cast<std::byte *>(base) + prefix;
+  new (result - sizeof(Block)) Block{base, size, alignment, charge};
+  usage_.occupied_bytes += charge;
+  ++usage_.live_blocks;
+  usage_.peak_occupied_bytes = std::max(usage_.peak_occupied_bytes, usage_.occupied_bytes);
+  return result;
 }
 
 void ParserStorage::do_deallocate(void *data, size_t, size_t) {
   std::lock_guard lock(mutex_);
-  auto *block = reinterpret_cast<Block **>(data)[-1];
-  assert(!block->free);
-  usage_.occupied_bytes -= block->span;
+  auto *block = reinterpret_cast<Block *>(static_cast<std::byte *>(data) - sizeof(Block));
+  const auto allocation = *block;
+  block->~Block();
+  ::operator delete(allocation.base, std::align_val_t{allocation.alignment});
+  usage_.occupied_bytes -= allocation.charge;
   --usage_.live_blocks;
-  block->free = true;
-  if (block->next && block->next->free) {
-    auto *next = block->next;
-    block->span += next->span;
-    block->next = next->next;
-    if (block->next)
-      block->next->previous = block;
-  }
-  if (block->previous && block->previous->free) {
-    auto *previous = block->previous;
-    previous->span += block->span;
-    previous->next = block->next;
-    if (previous->next)
-      previous->next->previous = previous;
-  }
+  budget_.shrink_parser_storage(*reservation_, owner_bytes_ + usage_.occupied_bytes);
 }
 } // namespace kirino::mmt

@@ -126,12 +126,8 @@ struct Parser::Impl final : aribtlv::Sink {
   std::unique_ptr<aribtlv::Demuxer> provider;
 
   static std::shared_ptr<ParserStorage> make_storage(Budget &budget) {
-    constexpr auto overhead = sizeof(ParserStorage) + 512;
-    const auto available = budget.available_bytes(StorageKind::parser);
-    if (available < overhead + 256)
-      throw api::Error{KIRINO_LIMIT};
     std::shared_ptr<ParserStorage> result;
-    require(ParserStorage::create(budget, result, available - overhead));
+    require(ParserStorage::create(budget, result));
     return result;
   }
 

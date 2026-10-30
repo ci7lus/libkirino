@@ -69,7 +69,12 @@ class Reservation;
 class Budget {
   friend class Sample;
   friend class TrackConfiguration;
+  friend class ParserStorage;
   std::shared_ptr<BudgetState> state_;
+  std::shared_ptr<Reservation> reserve_impl(StorageKind, size_t, size_t);
+  std::shared_ptr<Reservation> reserve_parser_storage(size_t);
+  void grow_parser_storage(Reservation &, size_t);
+  void shrink_parser_storage(Reservation &, size_t) noexcept;
 
 public:
   explicit Budget(const Limits & = {}, std::shared_ptr<storage::RetainedBudget> = {});

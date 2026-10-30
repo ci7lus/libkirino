@@ -3,6 +3,7 @@
 #include "api/status_boundary.hpp"
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <limits>
 #include <mutex>
 #include <tuple>
@@ -148,6 +149,11 @@ size_t Budget::available_bytes(StorageKind kind) const {
 
 std::shared_ptr<const Reservation> Budget::reserve(StorageKind kind, size_t bytes,
                                                    size_t caption_bytes) {
+  return reserve_impl(kind, bytes, caption_bytes);
+}
+
+std::shared_ptr<Reservation> Budget::reserve_impl(StorageKind kind, size_t bytes,
+                                                  size_t caption_bytes) {
   const auto &limit = state_->limit(kind);
   if (caption_bytes > bytes)
     throw Error{KIRINO_INVALID_DATA};
@@ -168,6 +174,39 @@ std::shared_ptr<const Reservation> Budget::reserve(StorageKind kind, size_t byte
     acquire(state_->groups[static_cast<size_t>(StorageKind::caption)], caption_bytes);
   reservation->active = true;
   return reservation;
+}
+
+std::shared_ptr<Reservation> Budget::reserve_parser_storage(size_t bytes) {
+  return reserve_impl(StorageKind::parser, bytes, 0);
+}
+
+void Budget::grow_parser_storage(Reservation &owner, size_t bytes) {
+  std::lock_guard lock(state_->mutex);
+  if (owner.state != state_ || owner.kind != StorageKind::parser || !owner.active ||
+      bytes < owner.bytes)
+    throw Error{KIRINO_INVALID_DATA};
+  const auto growth = bytes - owner.bytes;
+  auto &group = state_->groups[static_cast<size_t>(StorageKind::parser)];
+  if (growth > limits().parser.bytes - group.bytes ||
+      growth > limits().caller_retention.bytes - state_->total.bytes)
+    throw Error{KIRINO_LIMIT};
+  owner.retained.resize(bytes);
+  owner.bytes = bytes;
+  group.bytes += growth;
+  state_->total.bytes += growth;
+  group.peak_bytes = std::max(group.peak_bytes, group.bytes);
+  state_->total.peak_bytes = std::max(state_->total.peak_bytes, state_->total.bytes);
+}
+
+void Budget::shrink_parser_storage(Reservation &owner, size_t bytes) noexcept {
+  std::lock_guard lock(state_->mutex);
+  assert(owner.state == state_ && owner.kind == StorageKind::parser && owner.active);
+  assert(bytes <= owner.bytes);
+  const auto released = owner.bytes - bytes;
+  owner.retained.resize(bytes);
+  owner.bytes = bytes;
+  state_->groups[static_cast<size_t>(StorageKind::parser)].bytes -= released;
+  state_->total.bytes -= released;
 }
 
 TrackConfiguration::TrackConfiguration(Data value, std::shared_ptr<const Reservation> reservation)

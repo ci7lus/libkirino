@@ -11,13 +11,12 @@ struct StorageUsage {
 
 class ParserStorage final : public std::pmr::memory_resource {
   struct Block;
-  std::shared_ptr<const Reservation> reservation_;
-  void *storage_ = nullptr;
-  const size_t capacity_, max_blocks_;
-  Block *first_ = nullptr;
+  Budget budget_;
+  std::shared_ptr<Reservation> reservation_;
+  const size_t owner_bytes_, capacity_, max_blocks_;
   mutable std::mutex mutex_;
   StorageUsage usage_;
-  ParserStorage(std::shared_ptr<const Reservation>, size_t, size_t);
+  ParserStorage(Budget, std::shared_ptr<Reservation>, size_t, size_t);
   void *do_allocate(size_t, size_t) override;
   void do_deallocate(void *, size_t, size_t) override;
 

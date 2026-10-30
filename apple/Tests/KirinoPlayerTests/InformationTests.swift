@@ -253,6 +253,26 @@ final class InformationTests: XCTestCase, @unchecked Sendable {
       time: RecordingTimeInformation(.init()),
       si: NativeSIInformation(adopting: try XCTUnwrap(si)), clock: nil)
   }
+  func testMissingSIIsNotReplacedByPreviouslyCachedAvailableValue() async throws {
+    let a = try analysis()
+    defer { kirino_analysis_destroy(a) }
+    var wire = InformationFixture()
+    wire.headers()
+    wire.events()
+    XCTAssertEqual(wire.feed(a, offset: 0), KIRINO_OK)
+    let actual = try publication(a)
+    let executor = InformationExecutor()
+    let acquired = await executor.services(actual)
+    XCTAssertEqual(acquired.programState, .available)
+    let missing = NativeInformationPublication(
+      generation: actual.generation,
+      summary: actual.summary, format: actual.format, time: actual.time, si: nil, clock: nil)
+    let first = await executor.services(missing)
+    let repeated = await executor.services(missing)
+    XCTAssertEqual(first.programState, .limited)
+    XCTAssertEqual(repeated.programState, .limited)
+    XCTAssertTrue(repeated.programs.isEmpty)
+  }
   func testEveryLanguageFragmentGenreAndRawDescriptorSurvivesProducer() async throws {
     let a = try analysis()
     var f = InformationFixture()

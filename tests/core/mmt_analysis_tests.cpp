@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "check.hpp"
+#include "input_probe_fixture.hpp"
 #include "kirino/analysis.h"
+#include "kirino/analysis_runner.h"
 #include "kirino/broadcast.h"
 #include "kirino/recording.h"
 #include "kirino/timing.h"
 #include "mmt_information_fixture.hpp"
 #include "mmt_package_fixture.hpp"
 #include "si/si_internal.hpp"
+#include <fstream>
+#include <future>
 #include <memory>
 #include <string_view>
+#include <thread>
 
 namespace {
 using Analysis = std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)>;
@@ -47,6 +52,14 @@ std::vector<uint8_t> recording() {
   append(mmt_fixture::mh_sdt_message());
   append(mmt_fixture::mh_tot_message());
   return wire;
+}
+
+std::vector<uint8_t> classified_recording() {
+  auto bytes = input_test::tlv(
+      3, input_test::compressed(
+             1, 0x60, mmt_fixture::signalling_mmtp(1, 0, mmt_fixture::discovery_message())));
+  input_test::append(bytes, recording());
+  return bytes;
 }
 
 void feed(KirinoAnalysis *a, const std::vector<uint8_t> &wire, uint64_t offset = 0) {
@@ -275,6 +288,238 @@ void eof_during_continuous_reacquisition_preserves_stale_publication() {
   CHECK_EQ(v.event_count, 1u);
 }
 
+void runner_classifies_mmt_and_replays_prefix_without_extra_physical_reads() {
+  input_test::Source source(classified_recording());
+  source.chunk = 31;
+  auto callbacks = source.callbacks();
+  KirinoAnalysisRequest request{};
+  request.information =
+      KIRINO_INFO_INPUT | KIRINO_INFO_SERVICES | KIRINO_INFO_EVENTS | KIRINO_INFO_BROADCAST_TIME;
+  request.max_input_bytes = source.bytes.size();
+  request.max_reads = 1024;
+  KirinoAnalysisRun *created = nullptr;
+  CHECK_EQ(kirino_analysis_run_create(&callbacks, &request, &created), KIRINO_OK);
+  std::unique_ptr<KirinoAnalysisRun, decltype(&kirino_analysis_run_destroy)> run(
+      created, kirino_analysis_run_destroy);
+  KirinoAnalysisRunState state{};
+  for (size_t i = 0; i < 1024; ++i) {
+    CHECK_EQ(kirino_analysis_run_query(run.get(), &state), KIRINO_OK);
+    if (state.end != KIRINO_RUN_ACTIVE)
+      break;
+    CHECK_EQ(kirino_analysis_run_step(run.get()), KIRINO_OK);
+  }
+  CHECK_EQ(state.format.inner, KIRINO_INNER_MMT);
+  CHECK_EQ(state.end, KIRINO_RUN_SATISFIED);
+  CHECK_EQ(state.source_bytes, source.cursor);
+  CHECK_EQ(state.source_reads, source.reads.load());
+  CHECK(!state.media_backend_started);
+  KirinoAnalysisResult *result = nullptr;
+  CHECK_EQ(kirino_analysis_run_result(run.get(), &result), KIRINO_OK);
+  run.reset();
+  source.bytes.clear();
+  source.bytes.shrink_to_fit();
+  const auto &v = *kirino_analysis_result_view(result);
+  CHECK(v.si);
+  CHECK(!v.media);
+  const auto &si = *kirino_si_snapshot_view(v.si);
+  CHECK_EQ(si.event_count, 1u);
+  CHECK_EQ(si.service_count, 1u);
+  CHECK_EQ(si.services[0].transport.kind, KIRINO_TRANSPORT_MMT);
+  kirino_analysis_result_release(result);
+}
+
+void runner_parent_admission_preserves_terminal_result_before_backend_creation() {
+  input_test::Source source(classified_recording());
+  auto callbacks = source.callbacks();
+  KirinoAnalysisRequest request{};
+  request.information = KIRINO_INFO_EVENTS;
+  request.max_retained_bytes = 65536;
+  KirinoAnalysisRun *created = nullptr;
+  CHECK_EQ(kirino_analysis_run_create(&callbacks, &request, &created), KIRINO_OK);
+  std::unique_ptr<KirinoAnalysisRun, decltype(&kirino_analysis_run_destroy)> run(
+      created, kirino_analysis_run_destroy);
+  KirinoAnalysisResult *early = nullptr;
+  CHECK_EQ(kirino_analysis_run_result(run.get(), &early), KIRINO_OK);
+  CHECK(!kirino_analysis_result_view(early)->si);
+  KirinoAnalysisRunState state{};
+  CHECK_EQ(kirino_analysis_run_query(run.get(), &state), KIRINO_OK);
+  const auto envelope = sizeof(KirinoInformationBytes) + 64;
+  CHECK(state.retained_bytes + envelope < request.max_retained_bytes);
+  KirinoInformationBytes *held = nullptr;
+  CHECK_EQ(kirino_analysis_result_reserve_copied_bytes(
+               early, request.max_retained_bytes - state.retained_bytes - envelope, &held),
+           KIRINO_OK);
+  CHECK_EQ(kirino_analysis_run_step(run.get()), KIRINO_OK);
+  CHECK_EQ(kirino_analysis_run_query(run.get(), &state), KIRINO_OK);
+  CHECK_EQ(state.end, KIRINO_RUN_RETAIN_LIMIT);
+  CHECK_EQ(state.format.inner, KIRINO_INNER_MMT);
+  CHECK_LE(state.retained_bytes, request.max_retained_bytes);
+  KirinoAnalysisResult *terminal = nullptr;
+  CHECK_EQ(kirino_analysis_run_result(run.get(), &terminal), KIRINO_OK);
+  CHECK(terminal);
+  CHECK_EQ(kirino_analysis_result_view(terminal)->state.end, KIRINO_RUN_RETAIN_LIMIT);
+  run.reset();
+  kirino_analysis_result_release(early);
+  kirino_analysis_result_release(terminal);
+  kirino_information_bytes_release(held);
+}
+
+void unsupported_or_cancelled_data_requests_still_return_owned_result() {
+  for (const bool cancel : {false, true}) {
+    input_test::Source source(classified_recording());
+    auto callbacks = source.callbacks();
+    KirinoAnalysisRequest request{};
+    request.information = KIRINO_INFO_DATA_EVENTS;
+    KirinoAnalysisRun *created = nullptr;
+    CHECK_EQ(kirino_analysis_run_create(&callbacks, &request, &created), KIRINO_OK);
+    std::unique_ptr<KirinoAnalysisRun, decltype(&kirino_analysis_run_destroy)> run(
+        created, kirino_analysis_run_destroy);
+    if (cancel)
+      kirino_analysis_run_cancel(run.get());
+    CHECK_EQ(kirino_analysis_run_step(run.get()), KIRINO_OK);
+    KirinoAnalysisResult *result = nullptr;
+    CHECK_EQ(kirino_analysis_run_result(run.get(), &result), KIRINO_OK);
+    run.reset();
+    const auto &view = *kirino_analysis_result_view(result);
+    CHECK_EQ(view.state.end, cancel ? KIRINO_RUN_CANCELLED : KIRINO_RUN_UNSUPPORTED);
+    CHECK(!view.data_events && !view.broadcast_baseline && !view.si);
+    kirino_analysis_result_release(result);
+  }
+}
+
+void runner_waits_for_late_context_within_the_same_physical_read_budget() {
+  auto bytes = recording();
+  const auto padding = mmt_fixture::tlv(0xff, std::vector<uint8_t>(60000, 0xff));
+  for (size_t i = 0; i < 10; ++i)
+    input_test::append(bytes, padding);
+  const auto incomplete = bytes;
+  input_test::append(bytes, classified_recording());
+
+  struct Case {
+    uint32_t information, unsupported;
+    uint64_t max_bytes, max_reads;
+    KirinoAnalysisRunEnd end;
+    KirinoInputInner inner;
+    bool has_context;
+  };
+
+  const Case cases[]{
+      {KIRINO_INFO_EVENTS, 0, 0, 1024, KIRINO_RUN_SATISFIED, KIRINO_INNER_MMT, true},
+      {KIRINO_INFO_EVENTS, 0, 65536, 1024, KIRINO_RUN_BYTE_LIMIT, KIRINO_INNER_UNKNOWN, true},
+      {KIRINO_INFO_INPUT, 0, 0, 1024, KIRINO_RUN_SATISFIED, KIRINO_INNER_UNKNOWN, true},
+      {KIRINO_INFO_EVENTS, 0, 0, 1024, KIRINO_RUN_EOF, KIRINO_INNER_UNKNOWN, false},
+      {KIRINO_INFO_EVENTS, 0, 0, 2, KIRINO_RUN_READ_LIMIT, KIRINO_INNER_UNKNOWN, true},
+      {KIRINO_INFO_RAW_SI, KIRINO_INFO_RAW_SI, 0, 1024, KIRINO_RUN_UNSUPPORTED,
+       KIRINO_INNER_UNKNOWN, true}};
+  for (const auto &c : cases) {
+    input_test::Source source(c.has_context ? bytes : incomplete);
+    source.chunk = 4096;
+    auto callbacks = source.callbacks();
+    KirinoAnalysisRequest request{};
+    request.information = c.information;
+    request.max_input_bytes = c.max_bytes ? c.max_bytes : source.bytes.size() + 1;
+    request.max_reads = c.max_reads;
+    KirinoAnalysisRun *created = nullptr;
+    CHECK_EQ(kirino_analysis_run_create(&callbacks, &request, &created), KIRINO_OK);
+    std::unique_ptr<KirinoAnalysisRun, decltype(&kirino_analysis_run_destroy)> run(
+        created, kirino_analysis_run_destroy);
+    KirinoAnalysisRunState state{};
+    for (size_t i = 0; i < 1024; ++i) {
+      CHECK_EQ(kirino_analysis_run_query(run.get(), &state), KIRINO_OK);
+      if (state.end != KIRINO_RUN_ACTIVE)
+        break;
+      CHECK_EQ(kirino_analysis_run_step(run.get()), KIRINO_OK);
+    }
+    CHECK_EQ(state.end, c.end);
+    CHECK_EQ(state.unsupported, c.unsupported);
+    if (c.end == KIRINO_RUN_READ_LIMIT) {
+      CHECK_EQ(state.format.end_reason, KIRINO_INPUT_END_READ_LIMIT);
+      CHECK_EQ(state.format.read_count, state.source_reads);
+    }
+    CHECK_EQ(state.format.outer, KIRINO_OUTER_TLV);
+    CHECK_EQ(state.format.inner, c.inner);
+    CHECK_EQ(state.source_bytes, source.cursor);
+    CHECK_EQ(state.source_reads, source.reads.load());
+    CHECK_LE(state.source_bytes, request.max_input_bytes);
+    if (c.information == KIRINO_INFO_INPUT || c.information == KIRINO_INFO_RAW_SI)
+      CHECK(state.source_bytes < 600000);
+    CHECK(!state.media_backend_started);
+  }
+}
+
+void late_context_probe_preserves_cancellation_and_deadline_evidence() {
+  for (const bool deadline : {false, true}) {
+    auto bytes = recording();
+    input_test::append(bytes, mmt_fixture::tlv(0xff, std::vector<uint8_t>(60000, 0xff)));
+
+    struct Window {
+      input_test::Source source;
+    } window{input_test::Source(std::move(bytes))};
+
+    window.source.chunk = 4096;
+    KirinoSource callbacks{&window,
+                           [](void *p) {
+                             auto &s = static_cast<Window *>(p)->source;
+                             return s.callbacks().info(&s);
+                           },
+                           [](void *p, uint8_t *data, size_t size) {
+                             auto &s = static_cast<Window *>(p)->source;
+                             if (s.cursor >= 4096)
+                               s.blocked = true;
+                             return s.callbacks().read(&s, data, size);
+                           },
+                           nullptr,
+                           [](void *p) {
+                             auto &s = static_cast<Window *>(p)->source;
+                             s.callbacks().cancel(&s);
+                           },
+                           [](void *p) {
+                             auto &s = static_cast<Window *>(p)->source;
+                             s.callbacks().retain(&s);
+                           },
+                           [](void *p) {
+                             auto &s = static_cast<Window *>(p)->source;
+                             s.callbacks().release(&s);
+                           }};
+    KirinoAnalysisRequest request{};
+    request.information = KIRINO_INFO_EVENTS;
+    request.max_milliseconds = deadline ? 250 : 30000;
+    KirinoAnalysisRun *created = nullptr;
+    CHECK_EQ(kirino_analysis_run_create(&callbacks, &request, &created), KIRINO_OK);
+    std::unique_ptr<KirinoAnalysisRun, decltype(&kirino_analysis_run_destroy)> run(
+        created, kirino_analysis_run_destroy);
+    auto operation =
+        std::async(std::launch::async, [&] { return kirino_analysis_run_step(run.get()); });
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (window.source.reads.load() < 2 && std::chrono::steady_clock::now() < until &&
+           operation.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+      std::this_thread::yield();
+    if (!deadline)
+      kirino_analysis_run_cancel(run.get());
+    const auto ready = operation.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    if (!ready)
+      kirino_analysis_run_cancel(run.get());
+    CHECK_EQ(operation.get(), KIRINO_OK);
+    CHECK(ready);
+    CHECK_EQ(window.source.reads.load(), 2u);
+    KirinoAnalysisRunState state{};
+    CHECK_EQ(kirino_analysis_run_query(run.get(), &state), KIRINO_OK);
+    CHECK_EQ(state.end, deadline ? KIRINO_RUN_DEADLINE : KIRINO_RUN_CANCELLED);
+    CHECK_EQ(state.format.outer, KIRINO_OUTER_TLV);
+    CHECK_EQ(state.format.inner, KIRINO_INNER_UNKNOWN);
+    CHECK_EQ(state.format.state, KIRINO_INPUT_IDENTIFIED);
+    CHECK_EQ(state.format.read_count, state.source_reads);
+    CHECK_EQ(state.source_bytes, 4096u);
+    CHECK_EQ(state.unsupported, 0u);
+    CHECK_EQ(state.format.end_reason,
+             deadline ? KIRINO_INPUT_END_DEADLINE : KIRINO_INPUT_END_CANCELLED);
+    KirinoAnalysisResult *result = nullptr;
+    CHECK_EQ(kirino_analysis_run_result(run.get(), &result), KIRINO_OK);
+    CHECK(!kirino_analysis_result_view(result)->si);
+    kirino_analysis_result_release(result);
+  }
+}
+
 void incompatible_requests_do_not_dereference_ts_state() {
   auto analysis = create();
   KirinoSISnapshot *raw = nullptr;
@@ -307,7 +552,15 @@ void incompatible_requests_do_not_dereference_ts_state() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc == 3 && std::string_view(argv[1]) == "--write-fixture") {
+    const auto bytes = classified_recording();
+    std::ofstream out(argv[2], std::ios::binary);
+    out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    return out ? 0 : 1;
+  }
+  if (argc != 1)
+    return 2;
   typed_publication_survives_input_and_analysis();
   snapshots_share_views_and_copy_quota_outlives_producer();
   epochs_retire_authority_without_invalidating_old_snapshot();
@@ -316,5 +569,10 @@ int main() {
   inventory_without_mpt_does_not_become_stale_components();
   continuous_pressure_drops_input_and_reacquires_without_blocking_reads();
   eof_during_continuous_reacquisition_preserves_stale_publication();
+  runner_classifies_mmt_and_replays_prefix_without_extra_physical_reads();
+  runner_parent_admission_preserves_terminal_result_before_backend_creation();
+  unsupported_or_cancelled_data_requests_still_return_owned_result();
+  runner_waits_for_late_context_within_the_same_physical_read_budget();
+  late_context_probe_preserves_cancellation_and_deadline_evidence();
   incompatible_requests_do_not_dereference_ts_state();
 }

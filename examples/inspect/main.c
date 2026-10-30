@@ -32,8 +32,17 @@ static const char *state(KirinoSIState s) {
 
 static void summary(FILE *f, const char *reason, const KirinoSISnapshotView *v,
                     const KirinoInputInfo *format) {
+  if (!v) {
+    fprintf(
+        f,
+        "{\"reason\":\"%s\",\"si\":null,\"services\":null,\"events\":null,"
+        "\"input_bytes\":null,\"outer\":%u,\"inner\":%u,\"format_state\":%u,\"inner_reason\":%u}\n",
+        reason, (unsigned)format->outer, (unsigned)format->inner, (unsigned)format->state,
+        format->inner_reason);
+    return;
+  }
   fprintf(f,
-          "{\"reason\":\"%s\",\"pat\":\"%s\",\"pmt\":\"%s\",\"sdt\":\"%s\","
+          "{\"reason\":\"%s\",\"inventory\":\"%s\",\"components\":\"%s\",\"sdt\":\"%s\","
           "\"eit\":\"%s\",\"time\":\"%s\",\"services\":%zu,\"events\":%zu,"
           "\"input_bytes\":%" PRIu64
           ",\"outer\":%u,\"inner\":%u,\"format_state\":%u,\"inner_reason\":%u}\n",
@@ -94,6 +103,12 @@ static void subject(FILE *f, KirinoSISubjectView key, KirinoSISourceView source)
 }
 
 static void details(FILE *f, const char *reason, const KirinoSISnapshotView *v) {
+  if (!v) {
+    fprintf(f,
+            "{\"reason\":\"%s\",\"si\":null,\"services\":null,\"events\":null,\"programs\":null}\n",
+            reason);
+    return;
+  }
   fprintf(f, "{\"reason\":\"%s\",\"services\":[", reason);
   for (size_t i = 0; i < v->service_count; ++i) {
     if (i)
@@ -252,7 +267,7 @@ int main(int argc, char **argv) {
   file.length = file.finite ? (uint64_t)attributes.st_size : 0;
   KirinoSource source = {&file, file_info, file_read, NULL, file_cancel, file_retain, file_release};
   KirinoAnalysisRequest request = {0};
-  request.information = KIRINO_INFO_PAT | KIRINO_INFO_PMT | KIRINO_INFO_SERVICES |
+  request.information = KIRINO_INFO_INVENTORY | KIRINO_INFO_COMPONENTS | KIRINO_INFO_SERVICES |
                         KIRINO_INFO_EVENTS | KIRINO_INFO_BROADCAST_TIME;
   request.max_input_bytes = cap;
   request.service_id = (uint16_t)selected;
@@ -283,11 +298,6 @@ int main(int argc, char **argv) {
   }
   const KirinoAnalysisResultView *result_view = kirino_analysis_result_view(snapshot);
   const KirinoSISnapshotView *view = kirino_si_snapshot_view(result_view->si);
-  if (!view) {
-    kirino_analysis_result_release(snapshot);
-    fputs("snapshot storage limit\n", stderr);
-    return 3;
-  }
   const char *reason = "error";
   int result = 2;
   switch (acquisition.end) {

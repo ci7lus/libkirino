@@ -192,6 +192,7 @@ actor InformationExecutor {
   private struct ServiceKey: Equatable {
     let observation: AcquisitionIdentity?
     let content: UInt64
+    let hasSI, unsupportedTransport: Bool
     let services, events, publishedServices, publishedEvents: AcquisitionValue
   }
   private var serviceKey: ServiceKey?
@@ -200,8 +201,11 @@ actor InformationExecutor {
   private func convertServices(_ p: NativeInformationPublication?) -> ServiceInformationSnapshot {
     guard let p else { return .init() }
     let published = p.si.flatMap { kirino_si_snapshot_view($0.handle)?.pointee }
+    let unsupportedTransport =
+      p.format.state == .identified && p.format.outer == .tlv && p.format.inner != .mmt
     let key = ServiceKey(
       observation: p.stamp.observation, content: p.summary.typed_content_revision,
+      hasSI: p.si != nil, unsupportedTransport: unsupportedTransport,
       services: .init(state: .init(p.summary.services), reasons: p.summary.services.reasons),
       events: .init(state: .init(p.summary.events), reasons: p.summary.events.reasons),
       publishedServices: .init(
@@ -217,14 +221,18 @@ actor InformationExecutor {
       }
     }
     serviceKey = key
-    if p.format.outer == .tlv {
+    if unsupportedTransport {
       let value = ServiceInformationSnapshot(
         stamp: p.stamp, state: .unsupported, programState: .unsupported)
       cached = value
       return value
     }
     guard let si = p.si else {
-      return .init(stamp: p.stamp, state: .limited, programState: .limited)
+      let state: InformationState =
+        p.summary.observation.acquisition_epoch == 0 ? .unobserved : .limited
+      let value = ServiceInformationSnapshot(stamp: p.stamp, state: state, programState: state)
+      cached = value
+      return value
     }
     let next = SIValueProjector.services(
       si.handle, sharing: cached,

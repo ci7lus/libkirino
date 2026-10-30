@@ -12,8 +12,8 @@ typedef struct KirinoAnalysisResult KirinoAnalysisResult;
 
 enum {
   KIRINO_INFO_INPUT = 1u,
-  KIRINO_INFO_PAT = 2u,
-  KIRINO_INFO_PMT = 4u,
+  KIRINO_INFO_INVENTORY = 2u,
+  KIRINO_INFO_COMPONENTS = 4u,
   KIRINO_INFO_SERVICES = 8u,
   KIRINO_INFO_EVENTS = 16u,
   KIRINO_INFO_BROADCAST_TIME = 32u,
@@ -25,11 +25,11 @@ enum {
   KIRINO_INFO_RAW_SI = 2048u,
   KIRINO_INFO_RESOURCES = 4096u,
   KIRINO_INFO_DATA_EVENTS = 8192u,
-  KIRINO_INFO_ALL = KIRINO_INFO_INPUT | KIRINO_INFO_PAT | KIRINO_INFO_PMT | KIRINO_INFO_SERVICES |
-                    KIRINO_INFO_EVENTS | KIRINO_INFO_BROADCAST_TIME | KIRINO_INFO_CLOCK_MAPPING |
-                    KIRINO_INFO_TRACKS | KIRINO_INFO_CODEC_HEADERS | KIRINO_INFO_DURATION |
-                    KIRINO_INFO_APPLICATIONS | KIRINO_INFO_RAW_SI | KIRINO_INFO_RESOURCES |
-                    KIRINO_INFO_DATA_EVENTS
+  KIRINO_INFO_ALL = KIRINO_INFO_INPUT | KIRINO_INFO_INVENTORY | KIRINO_INFO_COMPONENTS |
+                    KIRINO_INFO_SERVICES | KIRINO_INFO_EVENTS | KIRINO_INFO_BROADCAST_TIME |
+                    KIRINO_INFO_CLOCK_MAPPING | KIRINO_INFO_TRACKS | KIRINO_INFO_CODEC_HEADERS |
+                    KIRINO_INFO_DURATION | KIRINO_INFO_APPLICATIONS | KIRINO_INFO_RAW_SI |
+                    KIRINO_INFO_RESOURCES | KIRINO_INFO_DATA_EVENTS
 };
 
 typedef enum {
@@ -90,6 +90,7 @@ typedef struct {
 
 typedef struct {
   KirinoAnalysisRunState state;
+  /* NULL when no SI view is retained, including before backend creation. */
   const KirinoSISnapshot *si;
   const KirinoClockSnapshot *clock;
   const KirinoRecordingOrigin *recording_origin;

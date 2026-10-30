@@ -64,6 +64,7 @@ typedef struct {
   uint64_t max_probe_bytes, max_probe_reads;
   uint32_t max_probe_milliseconds;
   size_t max_retained_bytes;
+  bool wait_for_mmt_context; /* Continue HCFB identification within probe limits. */
 } KirinoInputConfig;
 
 typedef struct {

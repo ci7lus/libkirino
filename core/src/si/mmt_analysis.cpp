@@ -266,8 +266,8 @@ struct MMTState::Impl {
   bool has_offset = false;
   KirinoStatus terminal = KIRINO_OK;
 
-  explicit Impl(KirinoAnalysisConfig c)
-      : config(normalize(c)), budget(std::make_shared<Budget>(config)),
+  explicit Impl(KirinoAnalysisConfig c, std::shared_ptr<Budget> shared)
+      : config(normalize(c)), budget(shared ? std::move(shared) : std::make_shared<Budget>(config)),
         owner(std::make_unique<Reservation>(
             budget, Usage{0, 0,
                           sizeof(Impl) + sizeof(Budget) + sizeof(MMTState) +
@@ -359,7 +359,8 @@ struct MMTState::Impl {
   }
 };
 
-MMTState::MMTState(KirinoAnalysisConfig c) : impl(std::make_unique<Impl>(c)) {}
+MMTState::MMTState(KirinoAnalysisConfig c, std::shared_ptr<Budget> budget)
+    : impl(std::make_unique<Impl>(c, std::move(budget))) {}
 
 MMTState::~MMTState() = default;
 

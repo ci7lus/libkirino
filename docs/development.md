@@ -45,6 +45,12 @@ cmake --build .local/build/core
 合成入力が必要な場合は次を実行します。共有先にある入力の再生成は元のチェックアウトで行ってください。
 
 ```sh
+python3 tests/probes/generate_apple_fixtures.py
+python3 tests/integration/generate_cases.py
+.local/build/core/mmt_analysis_tests --write-fixture .local/fixtures/mmt-information.mmts
+```
+
+```sh
 ctest --test-dir .local/build/core --output-on-failure
 swift test --package-path apple --scratch-path .local/build/apple
 ```

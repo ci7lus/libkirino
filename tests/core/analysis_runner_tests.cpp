@@ -176,8 +176,11 @@ static void runner_broadcast_without_media() {
     CHECK_EQ(state(r.get()).end, cancel ? KIRINO_RUN_CANCELLED : KIRINO_RUN_DEADLINE);
     CHECK_EQ(kirino_analysis_run_result(r.get(), &result), KIRINO_OK);
     auto raw = kirino_raw_page_view(kirino_analysis_result_view(result)->raw);
-    CHECK(raw);
-    CHECK_EQ(raw->section_count > 0, cancel);
+    if (cancel) {
+      CHECK(raw);
+      CHECK(raw->section_count > 0);
+    } else
+      CHECK(!raw);
     kirino_analysis_result_release(result);
   }
 }
@@ -234,10 +237,12 @@ static void limits_and_partial_eof() {
     CHECK_EQ(kirino_analysis_run_result(r.get(), &result), KIRINO_OK);
     r.reset();
     auto *v = kirino_analysis_result_view(result);
-    CHECK(v->si);
     CHECK_EQ(v->state.end, expected);
-    if (expected == KIRINO_RUN_EOF)
+    if (expected == KIRINO_RUN_EOF) {
+      CHECK(v->si);
       CHECK_EQ(kirino_si_snapshot_view(v->si)->service_count, 1u);
+    } else
+      CHECK(!v->si);
     kirino_analysis_result_release(result);
     CHECK_EQ(source.references.load(), 0u);
   }
@@ -310,7 +315,8 @@ static void unsupported_formats_and_masks() {
     auto count = kirino::analysis::work_counts.parse;
     drive(r.get());
     auto q = state(r.get());
-    CHECK_EQ(q.end, KIRINO_RUN_UNSUPPORTED);
+    CHECK_EQ(q.end, mmt ? KIRINO_RUN_EOF : KIRINO_RUN_UNSUPPORTED);
+    CHECK_EQ(q.unsupported & KIRINO_INFO_SERVICES, mmt ? 0u : uint32_t(KIRINO_INFO_SERVICES));
     CHECK_EQ(q.format.outer, KIRINO_OUTER_TLV);
     CHECK_EQ(q.format.inner, mmt ? KIRINO_INNER_MMT : KIRINO_INNER_UNKNOWN);
     CHECK_EQ(kirino::analysis::work_counts.parse, count);

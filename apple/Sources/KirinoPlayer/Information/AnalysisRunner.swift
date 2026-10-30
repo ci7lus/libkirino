@@ -6,8 +6,8 @@ public struct AnalysisInformation: OptionSet, Sendable, Hashable {
   public let rawValue: UInt32
   public init(rawValue: UInt32) { self.rawValue = rawValue }
   public static let input = Self(rawValue: UInt32(KIRINO_INFO_INPUT))
-  public static let pat = Self(rawValue: UInt32(KIRINO_INFO_PAT))
-  public static let pmt = Self(rawValue: UInt32(KIRINO_INFO_PMT))
+  public static let inventory = Self(rawValue: UInt32(KIRINO_INFO_INVENTORY))
+  public static let components = Self(rawValue: UInt32(KIRINO_INFO_COMPONENTS))
   public static let services = Self(rawValue: UInt32(KIRINO_INFO_SERVICES))
   public static let events = Self(rawValue: UInt32(KIRINO_INFO_EVENTS))
   public static let broadcastTime = Self(rawValue: UInt32(KIRINO_INFO_BROADCAST_TIME))
@@ -187,15 +187,13 @@ public final class AnalysisResult: @unchecked Sendable {
     let summary =
       handle.flatMap { kirino_analysis_result_view($0)?.pointee.state.acquisition }
       ?? KirinoAcquisitionSummary()
-    if !unsupported.intersection([.services, .events, .pat, .pmt, .broadcastTime]).isEmpty {
-      return .init(
-        stamp: InformationStamp(summary), state: .unsupported, programState: .unsupported)
-    }
-    if !omitted.intersection([.services, .events, .pat, .pmt, .broadcastTime]).isEmpty {
-      return .init(stamp: InformationStamp(summary), state: .limited, programState: .limited)
-    }
     guard let si = handle.flatMap({ kirino_analysis_result_view($0)?.pointee.si }) else {
-      return .init()
+      return .init(
+        stamp: InformationStamp(summary),
+        state: unsupported.contains(.services)
+          ? .unsupported : omitted.contains(.services) ? .limited : .unobserved,
+        programState: unsupported.contains(.events)
+          ? .unsupported : omitted.contains(.events) ? .limited : .unobserved)
     }
     kirino_si_snapshot_retain(si)
     let native = NativeSIInformation(adopting: si)

@@ -246,6 +246,10 @@ KirinoStatus KirinoInput::probe() {
         (config.hint_outer != KIRINO_OUTER_UNKNOWN && config.hint_outer != info.outer) ||
         (config.hint_inner != KIRINO_INNER_UNKNOWN && info.inner != KIRINO_INNER_UNKNOWN &&
          config.hint_inner != info.inner);
+    if (config.wait_for_mmt_context && info.outer == KIRINO_OUTER_TLV &&
+        info.inner == KIRINO_INNER_UNKNOWN &&
+        (info.inner_reason & KIRINO_INNER_REASON_CONTEXT_MISSING))
+      return false;
     return true;
   };
   while (true) {
@@ -277,7 +281,8 @@ KirinoStatus KirinoInput::probe() {
   }
   info.read_count = reader.read_count();
   if (result != KIRINO_OK) {
-    info.state = KIRINO_INPUT_UNRECOGNIZED;
+    if (info.outer == KIRINO_OUTER_UNKNOWN)
+      info.state = KIRINO_INPUT_UNRECOGNIZED;
     if (result == KIRINO_END)
       info.end_reason = KIRINO_INPUT_END_EOF;
     else if (result == KIRINO_CANCELLED)

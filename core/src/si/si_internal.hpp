@@ -235,7 +235,7 @@ struct TSState {
   bool program_history_enabled = false, preparing_programs = false;
   std::shared_ptr<const kirino::analysis::Roster> typed_roster_cache, raw_roster_cache;
   uint64_t content_cache_revision = UINT64_MAX, roster_cache_revision = UINT64_MAX;
-  explicit TSState(KirinoAnalysisConfig, TSState *borrowed = nullptr);
+  explicit TSState(KirinoAnalysisConfig, TSState *borrowed = nullptr, std::shared_ptr<Budget> = {});
   ~TSState();
   KirinoStatus feed(const uint8_t *, size_t, uint64_t);
   KirinoStatus finish();
@@ -266,7 +266,7 @@ struct TSState {
 struct MMTState {
   struct Impl;
   std::unique_ptr<Impl> impl;
-  explicit MMTState(KirinoAnalysisConfig);
+  explicit MMTState(KirinoAnalysisConfig, std::shared_ptr<Budget> = {});
   ~MMTState();
   KirinoStatus feed(const uint8_t *, size_t, uint64_t);
   KirinoStatus finish();
@@ -282,7 +282,8 @@ struct MMTState {
 
 struct KirinoAnalysis {
   std::atomic<size_t> references{1};
-  explicit KirinoAnalysis(KirinoAnalysisConfig config);
+  explicit KirinoAnalysis(KirinoAnalysisConfig config,
+                          std::shared_ptr<kirino::analysis::Budget> = {});
   ~KirinoAnalysis();
   kirino::analysis::TSState *ts() noexcept;
   const kirino::analysis::TSState *ts() const noexcept;

@@ -8,7 +8,7 @@
 #include <array>
 using namespace kirino::analysis;
 
-TSState::TSState(KirinoAnalysisConfig c, TSState *borrowed)
+TSState::TSState(KirinoAnalysisConfig c, TSState *borrowed, std::shared_ptr<Budget> shared)
     : config(c), assembler({188, 4096, 405, 16}) {
   programs_only = borrowed != nullptr;
   owns_roster = !borrowed;
@@ -30,7 +30,9 @@ TSState::TSState(KirinoAnalysisConfig c, TSState *borrowed)
     config.max_snapshot_bytes = 16 * 1024 * 1024;
   if (!config.max_retained_bytes)
     config.max_retained_bytes = 16 * 1024 * 1024;
-  budget = std::make_shared<Budget>(config, borrowed ? borrowed->budget->retained : nullptr);
+  budget = shared
+               ? std::move(shared)
+               : std::make_shared<Budget>(config, borrowed ? borrowed->budget->retained : nullptr);
   for (auto pid : {0, 0x11, 0x12, 0x14, 0x27})
     if ((!programs_only || pid == 0 || pid == 0x11) &&
         (assembler.subscribe(uint16_t(pid)) != kirino::broadcast::TSSectionStatus::accepted))
@@ -457,14 +459,14 @@ void TSState::update_broadcast_subscriptions() {
   broadcast_subscriptions = std::move(desired);
 }
 
-KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig config) {
+KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig config, std::shared_ptr<Budget> budget) {
   switch (config.transport) {
   case KIRINO_TRANSPORT_UNKNOWN:
   case KIRINO_TRANSPORT_TS:
-    state = std::make_unique<kirino::analysis::TSState>(config);
+    state = std::make_unique<kirino::analysis::TSState>(config, nullptr, std::move(budget));
     break;
   case KIRINO_TRANSPORT_MMT:
-    state = std::make_unique<kirino::analysis::MMTState>(config);
+    state = std::make_unique<kirino::analysis::MMTState>(config, std::move(budget));
     break;
   default:
     throw kirino::api::Error{KIRINO_INVALID_DATA};

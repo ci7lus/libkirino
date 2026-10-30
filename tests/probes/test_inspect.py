@@ -57,6 +57,7 @@ def main():
         assert full.returncode == 0, full.stderr + full.stdout
         summary = json.loads(full.stdout)
         assert summary['reason'] == 'ready' and summary['services'] == 1 and summary['events'] == 2, summary
+        assert summary['inventory'] == 'complete' and summary['components'] == 'complete', summary
         assert str(source) not in full.stdout+full.stderr and 'ＡＢ' not in full.stdout
         assert list(root.iterdir()) == [source]
         prefix = fixture()[:188*5]
@@ -109,11 +110,13 @@ def main():
         source.write_bytes(packet(0, section(0,42,bytes.fromhex('0064e100')))*3)
         eof = run(100000)
         assert eof.returncode == 0 and json.loads(eof.stdout)['reason'] == 'eof'
+        assert json.loads(eof.stdout)['si'] is None and json.loads(eof.stdout)['services'] is None
         source.write_bytes(bytes.fromhex('7ffe00030102037fff0002ffff7fff0002ffff'))
         unsupported = run(100000)
         assert unsupported.returncode == 4, unsupported.stdout+unsupported.stderr
         classified = json.loads(unsupported.stdout)
         assert classified['reason'] == 'unsupported' and classified['outer'] == 4, classified
+        assert classified['si'] is None and classified['services'] is None, classified
         missing = run(1000, input=root/'absent.ts')
         assert missing.returncode == 2 and str(root) not in missing.stderr+missing.stdout
         fifo = root/'stream.ts'

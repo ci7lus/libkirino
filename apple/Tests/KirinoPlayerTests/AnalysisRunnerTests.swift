@@ -8,6 +8,36 @@ import XCTest
 final class AnalysisRunnerTests: XCTestCase, @unchecked Sendable {
   private let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+  func testMMTRunnerCopiesTypedInformationAlongsideUnsupportedRawRequest() async throws {
+    var retained: ServiceInformationSnapshot?
+    do {
+      let result = try await AnalysisRunner.run(
+        source: .file(root.appendingPathComponent(".local/fixtures/mmt-information.mmts")),
+        request: .init(information: [.input, .services, .events, .broadcastTime, .rawSI]))
+      XCTAssertEqual(result.format.inner, .mmt)
+      XCTAssertEqual(result.termination, .unsupported)
+      XCTAssertTrue(result.unsupported.contains(.rawSI))
+      XCTAssertFalse(result.unsupported.contains(.services))
+      XCTAssertFalse(result.unsupported.contains(.events))
+      retained = await result.serviceInformation()
+    }
+    let copied = try XCTUnwrap(retained)
+    XCTAssertEqual(copied.state, .available)
+    XCTAssertEqual(copied.programState, .available)
+    XCTAssertEqual(copied.programs.count, 1)
+    let program = try XCTUnwrap(copied.programs.first)
+    guard case .mmt(let details) = program.details else {
+      return XCTFail("Expected MMT event details")
+    }
+    XCTAssertEqual(details.title.utf8, "録画された番組")
+    XCTAssertEqual(details.title.encoding, .utf8)
+    XCTAssertEqual(program.association, .unresolved)
+    XCTAssertTrue(
+      copied.services.contains { service in
+        guard case .mmt? = service.transport else { return false }
+        return service.components.count == 3
+      })
+  }
   func testStaleTerminationIsDistinctFromSourceChange() {
     XCTAssertEqual(AnalysisTermination(KIRINO_RUN_STALE), .stale)
     XCTAssertEqual(AnalysisTermination(KIRINO_RUN_SOURCE_CHANGED), .sourceChanged)

@@ -151,7 +151,7 @@ static void bounded_duration_does_not_seek_or_guess() {
   CHECK_EQ(s.seek_calls, 0u);
 }
 
-static void unsupported_transport_never_starts_media() {
+static void unsupported_media_preserves_mmt_service_acquisition() {
   for (bool mmt : {false, true}) {
     input_test::Bytes b;
     if (mmt) {
@@ -166,7 +166,9 @@ static void unsupported_transport_never_starts_media() {
     r.information = KIRINO_INFO_TRACKS | KIRINO_INFO_SERVICES;
     KirinoAnalysisRunState q{};
     auto result = run(s.callbacks(), r, q);
-    CHECK_EQ(q.end, KIRINO_RUN_UNSUPPORTED);
+    CHECK_EQ(q.end, mmt ? KIRINO_RUN_EOF : KIRINO_RUN_UNSUPPORTED);
+    CHECK_EQ(q.unsupported & KIRINO_INFO_SERVICES, mmt ? 0u : uint32_t(KIRINO_INFO_SERVICES));
+    CHECK(q.unsupported & KIRINO_INFO_TRACKS);
     CHECK(!q.media_backend_started);
     CHECK(!kirino_analysis_result_view(result.get())->media);
   }
@@ -192,7 +194,7 @@ int main() {
     duration_request_preserves_dual_mono_headers();
     sequential_duration_requires_packet_eof();
     bounded_duration_does_not_seek_or_guess();
-    unsupported_transport_never_starts_media();
+    unsupported_media_preserves_mmt_service_acquisition();
     missing_media_timestamps_stay_unknown_at_eof();
     std::cout << "media_analysis: 7/7 passed\n";
   } catch (const std::exception &e) {

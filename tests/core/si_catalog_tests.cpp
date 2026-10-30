@@ -31,7 +31,7 @@ static Snapshot compatibility_snapshot(const Bytes &pmt_wire, const Bytes &pat_w
 static void check_compatibility_roster(const Snapshot &snapshot, const Bytes &pmt_wire) {
   const auto &v = view(snapshot);
   CHECK_EQ(v.service_count, 1u);
-  CHECK_EQ(v.pmt_state, KIRINO_SI_COMPLETE);
+  CHECK_EQ(v.components_state, KIRINO_SI_COMPLETE);
   CHECK_EQ(v.services[0].component_count, 3u);
   CHECK_EQ(v.services[0].components[0].transport.value.ts.pid, 0x101);
   CHECK_EQ(v.services[0].components[1].transport.value.ts.pid, 0x102);
@@ -68,7 +68,7 @@ void program_table_reserved_fields_preserve_tracks() {
     replace_checksum(map);
     auto s = compatibility_snapshot(map, association);
     check_compatibility_roster(s, map);
-    CHECK_EQ(view(s).pat_state, KIRINO_SI_COMPLETE);
+    CHECK_EQ(view(s).inventory_state, KIRINO_SI_COMPLETE);
   }
 }
 
@@ -80,10 +80,10 @@ void program_table_syntax_and_descriptor_bounds_remain_required() {
     wire[1] &= 0x7f;
     replace_checksum(wire);
     auto s = compatibility_snapshot(map, programs);
-    CHECK(view(s).pmt_state != KIRINO_SI_COMPLETE);
+    CHECK(view(s).components_state != KIRINO_SI_COMPLETE);
   }
   auto s = compatibility_snapshot(compatibility_pmt({0x0a, 9, 'j'}));
-  CHECK(view(s).pmt_state != KIRINO_SI_COMPLETE);
+  CHECK(view(s).components_state != KIRINO_SI_COMPLETE);
 }
 
 void malformed_optional_pmt_descriptors_preserve_tracks() {
@@ -220,7 +220,7 @@ void repeated_elementary_pids_preserve_first_definition() {
     append_component(payload, 0x101, later_type, {0x52, 1, 0x10});
     append_component(payload, 0x102, 0x0f, {});
     auto s = compatibility_snapshot(section(2, 100, 0, 0, 0, payload));
-    CHECK_EQ(view(s).pmt_state, KIRINO_SI_COMPLETE);
+    CHECK_EQ(view(s).components_state, KIRINO_SI_COMPLETE);
     CHECK_EQ(view(s).services[0].component_count, 2u);
     CHECK_EQ(view(s).services[0].components[0].transport.value.ts.pid, 0x101);
     CHECK_EQ(view(s).services[0].components[0].transport.value.ts.stream_type, 0x1b);
@@ -242,7 +242,7 @@ void multisection_pmt_repeated_metadata_preserves_tracks() {
   auto a = analysis();
   feed(a.get(), input);
   auto s = snapshot(a.get());
-  CHECK_EQ(view(s).pmt_state, KIRINO_SI_COMPLETE);
+  CHECK_EQ(view(s).components_state, KIRINO_SI_COMPLETE);
   const auto &service = view(s).services[0];
   CHECK_EQ(service.component_count, 2u);
   CHECK_EQ(service.components[0].transport.value.ts.stream_type, 0x1b);
@@ -259,7 +259,7 @@ void pat_conflict_test() {
   feed(a.get(), input);
   auto s = snapshot(a.get());
   CHECK_EQ(view(s).service_count, 0);
-  CHECK_EQ(view(s).pat_state, KIRINO_SI_INVALID);
+  CHECK_EQ(view(s).inventory_state, KIRINO_SI_INVALID);
 }
 
 void catalog_tests() {
@@ -407,7 +407,7 @@ void catalog_tests() {
   CHECK_EQ(kirino_analysis_feed(one.get(), i.bytes.data(), i.bytes.size(), 0), KIRINO_LIMIT);
   auto limited = snapshot(one.get());
   CHECK_LE(view(limited).section_count, 1);
-  CHECK_EQ(view(limited).pat_state, KIRINO_SI_COMPLETE);
+  CHECK_EQ(view(limited).inventory_state, KIRINO_SI_COMPLETE);
   // Physical observation order chooses the clock when TOT and TDT coexist.
   auto clock = analysis();
   Input clocks;

@@ -13,19 +13,25 @@ KirinoStatus kirino_analysis_create(const KirinoAnalysisConfig *config, KirinoAn
 
 KirinoStatus kirino_analysis_feed(KirinoAnalysis *a, const uint8_t *data, size_t size,
                                   uint64_t offset) {
-  return a ? a->ts()->feed(data, size, offset) : KIRINO_INVALID_DATA;
+  if (!a)
+    return KIRINO_INVALID_DATA;
+  return a->ts() ? a->ts()->feed(data, size, offset) : a->mmt()->feed(data, size, offset);
 }
 
 KirinoStatus kirino_analysis_query(const KirinoAnalysis *a, KirinoAcquisitionSummary *out) {
   if (!a || !out)
     return KIRINO_INVALID_DATA;
-  *out = a->ts()->summary;
+  *out = a->ts() ? a->ts()->summary : a->mmt()->summary();
   return KIRINO_OK;
 }
 
 KirinoStatus kirino_analysis_progress(const KirinoAnalysis *a, KirinoAnalysisProgress *out) {
   if (!a || !out)
     return KIRINO_INVALID_DATA;
+  if (a->mmt()) {
+    *out = a->mmt()->progress();
+    return KIRINO_OK;
+  }
   const auto &state = *a->ts();
   auto usage = state.budget->usage();
   *out = {state.summary.observation,
@@ -50,20 +56,26 @@ KirinoStatus kirino_analysis_snapshot(KirinoAnalysis *a, uint32_t flags, KirinoS
   *out = nullptr;
   if (!a || (flags & ~KIRINO_SNAPSHOT_RAW))
     return KIRINO_INVALID_DATA;
+  if (a->mmt() && flags & KIRINO_SNAPSHOT_RAW)
+    return KIRINO_UNSUPPORTED;
   return kirino::api::boundary([&] {
-    *out = a->ts()->snapshot(flags);
+    *out = a->ts() ? a->ts()->snapshot(flags) : a->mmt()->snapshot();
     return KIRINO_OK;
   });
 }
 
 KirinoStatus kirino_analysis_finish(KirinoAnalysis *a) {
-  return a ? a->ts()->finish() : KIRINO_INVALID_DATA;
+  if (!a)
+    return KIRINO_INVALID_DATA;
+  return a->ts() ? a->ts()->finish() : a->mmt()->finish();
 }
 
 KirinoStatus kirino_analysis_begin_epoch(KirinoAnalysis *a, uint64_t offset,
                                          KirinoObservationID *out) {
   if (!a)
     return KIRINO_INVALID_DATA;
+  if (a->mmt())
+    return a->mmt()->begin_epoch(offset, out);
   if (a->ts()->config.mode != KIRINO_ANALYSIS_CONTINUOUS)
     return KIRINO_UNSUPPORTED;
   return kirino::api::boundary([&] {
@@ -78,7 +90,7 @@ void kirino_analysis_retain(KirinoAnalysis *a) {
 }
 
 KirinoSourceIdentity *kirino_analysis_identity(const KirinoAnalysis *a) {
-  return a ? a->ts()->identity : nullptr;
+  return a ? (a->ts() ? a->ts()->identity : a->mmt()->identity()) : nullptr;
 }
 
 void kirino_analysis_destroy(KirinoAnalysis *a) {

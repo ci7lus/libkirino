@@ -37,7 +37,7 @@ static void summary(FILE *f, const char *reason, const KirinoSISnapshotView *v,
           "\"eit\":\"%s\",\"time\":\"%s\",\"services\":%zu,\"events\":%zu,"
           "\"input_bytes\":%" PRIu64
           ",\"outer\":%u,\"inner\":%u,\"format_state\":%u,\"inner_reason\":%u}\n",
-          reason, state(v->pat_state), state(v->pmt_state), state(v->sdt_state),
+          reason, state(v->inventory_state), state(v->components_state), state(v->sdt_state),
           state(v->eit_state), state(v->time_state), v->service_count, v->event_count,
           v->input_bytes, (unsigned)format->outer, (unsigned)format->inner, (unsigned)format->state,
           format->inner_reason);

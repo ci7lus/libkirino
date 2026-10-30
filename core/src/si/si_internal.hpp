@@ -185,6 +185,7 @@ struct KirinoSISnapshot {
   std::shared_ptr<const kirino::analysis::Content> content;
   std::shared_ptr<const kirino::analysis::Roster> roster;
   std::shared_ptr<const kirino::timing::PFHistory> pf_history;
+  std::shared_ptr<const void> mmt_projection;
 };
 
 namespace kirino::analysis {
@@ -262,17 +263,35 @@ struct TSState {
   void enable_program_history();
 };
 
+struct MMTState {
+  struct Impl;
+  std::unique_ptr<Impl> impl;
+  explicit MMTState(KirinoAnalysisConfig);
+  ~MMTState();
+  KirinoStatus feed(const uint8_t *, size_t, uint64_t);
+  KirinoStatus finish();
+  KirinoStatus begin_epoch(uint64_t, KirinoObservationID *);
+  KirinoAcquisitionSummary summary() const;
+  KirinoAnalysisProgress progress() const;
+  KirinoSISnapshot *snapshot();
+  KirinoSourceIdentity *identity() const;
+  std::shared_ptr<Budget> budget() const;
+};
+
 } // namespace kirino::analysis
 
 struct KirinoAnalysis {
   std::atomic<size_t> references{1};
   explicit KirinoAnalysis(KirinoAnalysisConfig config);
   ~KirinoAnalysis();
-
-  kirino::analysis::TSState *ts() noexcept { return state.get(); }
-
-  const kirino::analysis::TSState *ts() const noexcept { return state.get(); }
+  kirino::analysis::TSState *ts() noexcept;
+  const kirino::analysis::TSState *ts() const noexcept;
+  kirino::analysis::MMTState *mmt() noexcept;
+  const kirino::analysis::MMTState *mmt() const noexcept;
+  std::shared_ptr<kirino::analysis::Budget> budget() const;
 
 private:
-  std::unique_ptr<kirino::analysis::TSState> state;
+  std::variant<std::unique_ptr<kirino::analysis::TSState>,
+               std::unique_ptr<kirino::analysis::MMTState>>
+      state;
 };

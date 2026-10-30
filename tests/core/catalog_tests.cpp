@@ -547,7 +547,7 @@ static void si_consumer_quotas_do_not_starve_playback_catalog() {
     KirinoAcquisitionSummary state{};
     CHECK_EQ(kirino_analysis_query(observer.get(), &state), KIRINO_OK);
     if (parsed_limit)
-      CHECK(state.pat.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
+      CHECK(state.inventory.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
     else {
       KirinoSISnapshot *extra = nullptr;
       CHECK_EQ(kirino_analysis_snapshot(observer.get(), 0, &extra), KIRINO_LIMIT);

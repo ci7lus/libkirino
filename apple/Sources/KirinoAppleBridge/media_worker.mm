@@ -603,7 +603,7 @@ struct KirinoAppleWorker {
       clock.observation = current.observation;
       clock.physical_offset = offset;
       clock.publication = publication.get();
-      if (caption_clock && offset >= 0 && demux->analysis->ts()->clocks) {
+      if (caption_clock && offset >= 0 && demux->analysis->ts() && demux->analysis->ts()->clocks) {
         clock.detection_time =
             demux->analysis->ts()->clocks->observation_time(uint64_t(offset), *caption_clock);
         clock.anchor = kirino::timing::evidence_stamp(caption_clock);

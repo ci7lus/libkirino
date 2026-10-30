@@ -245,7 +245,7 @@ public struct AcquisitionValue: Sendable, Equatable {
   public let reasons: UInt32
 }
 public struct AcquisitionDetailsValue: Sendable, Equatable {
-  public let pat, pmt, services, events, clock, clockMapping: AcquisitionValue
+  public let inventory, components, services, events, clock, clockMapping: AcquisitionValue
   public let finished: Bool
   public let terminalCode: Int32
 }

@@ -217,7 +217,7 @@ static void continuous_analysis_survives_identity_storage_pressure() {
     CHECK_EQ(kirino_analysis_query(analysis.get(), &state), KIRINO_OK);
     CHECK(!state.finished);
     CHECK_EQ(state.terminal_status, KIRINO_OK);
-    CHECK(state.pat.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
+    CHECK(state.inventory.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
   }
   si_test::Input retry;
   retry.cc[0] = 2;
@@ -226,7 +226,7 @@ static void continuous_analysis_survives_identity_storage_pressure() {
   KirinoAcquisitionSummary state{};
   CHECK_EQ(kirino_analysis_query(analysis.get(), &state), KIRINO_OK);
   CHECK(!state.finished);
-  CHECK_EQ(state.pat.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(state.inventory.state, KIRINO_ACQUISITION_AVAILABLE);
 }
 
 int main() {

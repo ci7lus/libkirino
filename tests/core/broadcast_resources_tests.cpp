@@ -435,7 +435,7 @@ static void processor_limit_invalidates_publication() {
   CHECK(query(b.get()).resources.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
   KirinoAcquisitionSummary si{};
   CHECK_EQ(kirino_analysis_query(a.get(), &si), KIRINO_OK);
-  CHECK_EQ(si.pmt.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(si.components.state, KIRINO_ACQUISITION_AVAILABLE);
 }
 
 int main() {

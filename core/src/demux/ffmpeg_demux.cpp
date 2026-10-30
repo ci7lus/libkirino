@@ -223,6 +223,8 @@ KirinoStatus KirinoDemux::initialize() {
     dvr_time.emplace(*dvr_binding);
   }
   if (config.observer) {
+    if (!config.observer->ts())
+      return KIRINO_UNSUPPORTED;
     KirinoAcquisitionSummary summary{};
     auto status = kirino_analysis_query(config.observer, &summary);
     if (status != KIRINO_OK || summary.observation.source.value != info.source.value)

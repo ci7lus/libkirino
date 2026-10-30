@@ -263,10 +263,10 @@ KirinoAnalysisRun::KirinoAnalysisRun(const KirinoSource &source, KirinoAnalysisR
     throw kirino::api::Error{status};
   analysis.reset(a);
   workspace = std::make_unique<Reservation>(
-      a->ts()->budget, Usage{0, 0, sizeof(*this) + filter_bytes + 4096 + prefix + 64, 0});
+      a->budget(), Usage{0, 0, sizeof(*this) + filter_bytes + 4096 + prefix + 64, 0});
   terminal_envelope = std::make_unique<KirinoAnalysisResult>();
-  terminal_envelope->reservation = std::make_unique<Reservation>(
-      a->ts()->budget, Usage{0, 0, sizeof(KirinoAnalysisResult) + 64, 1});
+  terminal_envelope->reservation =
+      std::make_unique<Reservation>(a->budget(), Usage{0, 0, sizeof(KirinoAnalysisResult) + 64, 1});
   if (wants_broadcast) {
     auto limits = request.broadcast_limits;
     const auto cap = request.max_retained_bytes - analysis_limit;
@@ -300,7 +300,7 @@ KirinoAnalysisRunState KirinoAnalysisRun::query() const {
   auto out = state;
   out.source_bytes = reader.byte_count();
   out.source_reads = reader.read_count();
-  out.retained_bytes = analysis->ts()->budget->usage().storage;
+  out.retained_bytes = analysis->budget()->usage().storage;
   if (broadcast) {
     KirinoBroadcastSummary summary{};
     kirino_broadcast_query(broadcast.get(), &summary);
@@ -460,8 +460,8 @@ void KirinoAnalysisRun::update() {
     state.raw_end = kirino_raw_page_view(raw.get())->end;
   uint32_t satisfied = state.format.state == KIRINO_INPUT_IDENTIFIED ? KIRINO_INFO_INPUT : 0;
   const std::array<std::pair<uint32_t, KirinoAcquisitionItem>, 11> items{
-      {{KIRINO_INFO_PAT, state.acquisition.pat},
-       {KIRINO_INFO_PMT, state.acquisition.pmt},
+      {{KIRINO_INFO_PAT, state.acquisition.inventory},
+       {KIRINO_INFO_PMT, state.acquisition.components},
        {KIRINO_INFO_SERVICES, state.acquisition.services},
        {KIRINO_INFO_EVENTS, state.acquisition.events},
        {KIRINO_INFO_BROADCAST_TIME, state.acquisition.clock},
@@ -560,7 +560,7 @@ KirinoStatus KirinoAnalysisRun::step() {
       finish(KIRINO_RUN_UNSUPPORTED, KIRINO_UNSUPPORTED);
     else {
       for (auto item :
-           {state.acquisition.pat, state.acquisition.pmt, state.acquisition.services,
+           {state.acquisition.inventory, state.acquisition.components, state.acquisition.services,
             state.acquisition.events, state.acquisition.clock, state.acquisition.clock_mapping})
         if (item.reasons & KIRINO_ACQUISITION_REASON_LIMIT) {
           finish(KIRINO_RUN_RETAIN_LIMIT, KIRINO_LIMIT);
@@ -598,7 +598,7 @@ KirinoAnalysisResult *KirinoAnalysisRun::result() {
   result->broadcast_budget = broadcast ? broadcast->budget : nullptr;
   try {
     result->reservation = std::make_unique<Reservation>(
-        analysis->ts()->budget,
+        analysis->budget(),
         Usage{0, 0,
               sizeof(KirinoAnalysisResult) + 64 +
                   selectors.size() * (sizeof(KirinoAnalysisModuleView) + sizeof(modules[0])),

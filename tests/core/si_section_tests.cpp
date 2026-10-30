@@ -39,8 +39,8 @@ static void wrappers_and_offsets() {
     CHECK_EQ(v.events[0].event_id, 1000);
     CHECK_EQ(v.events[0].observed_offset,
              900 + (expected / 188) * stride + (stride == 192 ? 4 : 0) + 5);
-    CHECK_EQ(v.pat_state, KIRINO_SI_COMPLETE);
-    CHECK_EQ(v.pmt_state, KIRINO_SI_COMPLETE);
+    CHECK_EQ(v.inventory_state, KIRINO_SI_COMPLETE);
+    CHECK_EQ(v.components_state, KIRINO_SI_COMPLETE);
     CHECK_EQ(v.sdt_state, KIRINO_SI_COMPLETE);
     CHECK_EQ(v.eit_state, KIRINO_SI_COMPLETE);
   }
@@ -85,7 +85,7 @@ static void split_pointer_and_gaps() {
 static void eof_and_input_limit() {
   auto a = analysis();
   auto empty = snapshot(a.get());
-  CHECK_EQ(view(empty).pat_state, KIRINO_SI_MISSING);
+  CHECK_EQ(view(empty).inventory_state, KIRINO_SI_MISSING);
   Input one;
   one.add(0x12, eit());
   feed(a.get(), one);

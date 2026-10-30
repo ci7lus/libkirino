@@ -313,7 +313,7 @@ void live_reads_continue_after_si_budget() {
   KirinoAcquisitionSummary q{};
   CHECK_EQ(kirino_analysis_query(observer.get(), &q), KIRINO_OK);
   CHECK(!q.finished);
-  CHECK(q.pat.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
+  CHECK(q.inventory.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
 }
 
 void public_seek_starts_acquisition() {

@@ -13,7 +13,7 @@ int main(void) {
   if (kirino_analysis_snapshot(analysis, KIRINO_SNAPSHOT_RAW, &snapshot) != KIRINO_OK)
     return 3;
   kirino_analysis_destroy(analysis);
-  if (kirino_si_snapshot_view(snapshot)->pat_state != KIRINO_SI_MISSING)
+  if (kirino_si_snapshot_view(snapshot)->inventory_state != KIRINO_SI_MISSING)
     return 4;
   kirino_si_snapshot_release(snapshot);
   KirinoAnalysisConfig config = {0};

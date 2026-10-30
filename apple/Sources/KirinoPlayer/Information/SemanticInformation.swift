@@ -66,7 +66,8 @@ enum SemanticInformation {
       .init(state: .init(x), reasons: x.reasons)
     }
     return .init(
-      pat: item(value.pat), pmt: item(value.pmt), services: item(value.services),
+      inventory: item(value.inventory), components: item(value.components),
+      services: item(value.services),
       events: item(value.events), clock: item(value.clock), clockMapping: item(value.clock_mapping),
       finished: value.finished, terminalCode: Int32(value.terminal_status.rawValue))
   }

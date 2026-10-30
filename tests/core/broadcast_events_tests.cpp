@@ -375,7 +375,7 @@ static void event_workspace_limit_preserves_si() {
   CHECK_EQ(summary.catalog.state, KIRINO_ACQUISITION_AVAILABLE);
   KirinoAcquisitionSummary si{};
   CHECK_EQ(kirino_analysis_query(a.get(), &si), KIRINO_OK);
-  CHECK_EQ(si.pmt.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(si.components.state, KIRINO_ACQUISITION_AVAILABLE);
   KirinoBroadcastEventPage *page = nullptr;
   CHECK_EQ(kirino_broadcast_events(b.get(), nullptr, 16, &page), KIRINO_OK);
   CHECK_EQ(kirino_broadcast_event_page_view(page)->event_count, 0);

@@ -278,7 +278,7 @@ public struct ServiceComponentInformation: Sendable {
   public let languages: [TrackLanguage]
   public let declaredAudioLayout: TrackAudioMetadata.Layout
   public let mainComponent: Bool?
-  public let observedOffset: UInt64
+  public let observedOffset: UInt64?
   private let storage: InformationStorage
   init(_ v: KirinoSIComponentView, _ storage: InformationStorage) {
     self.storage = storage
@@ -301,7 +301,7 @@ public struct ServiceComponentInformation: Sendable {
     languages = buffer(v.languages, v.language_count).map(TrackLanguage.init)
     declaredAudioLayout = TrackAudioMetadata.Layout(v.declared_audio_layout)
     mainComponent = v.has_main_component ? v.main_component : nil
-    observedOffset = v.observed_offset
+    observedOffset = v.has_observed_offset ? v.observed_offset : nil
   }
 }
 public struct BroadcastService: Sendable {

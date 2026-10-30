@@ -319,6 +319,7 @@ std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
                 if (proof.pid == c.elementary_pid && proof.stream_type == c.stream_type) {
                   component.id = proof.id;
                   component.observed_offset = proof.offset;
+                  component.has_observed_offset = proof.id.value != 0;
                   break;
                 }
             } else {
@@ -326,6 +327,7 @@ std::shared_ptr<Content> build_content(const kirino::analysis::TSState &a,
                   a.roster_owner, {{tsid, sid}, c.elementary_pid, c.stream_type});
               component.id = proof.id;
               component.observed_offset = proof.offset;
+              component.has_observed_offset = proof.id.value != 0;
             }
             component.languages = c.languages.data();
             component.language_count = c.languages.size();
@@ -463,8 +465,8 @@ KirinoAcquisitionSummary TSState::state_summary(bool include_fragments) const {
       combine(states[kind], KIRINO_SI_PARTIAL);
     }
   auto next = summary;
-  std::array<KirinoAcquisitionItem *, 5> items{&next.pat, &next.pmt, &next.services, &next.events,
-                                               &next.clock};
+  std::array<KirinoAcquisitionItem *, 5> items{&next.inventory, &next.components, &next.services,
+                                               &next.events, &next.clock};
   for (size_t i = 0; i < items.size(); ++i) {
     *items[i] = acquisition(states[i]);
     items[i]->reasons |= reasons[i];
@@ -508,10 +510,10 @@ void TSState::refresh_state() {
                                    !equal(published_events_state, published.events);
   published_services_state = published.services;
   published_events_state = published.events;
-  if (publication_changed || !equal(summary.pat, next.pat) || !equal(summary.pmt, next.pmt) ||
-      !equal(summary.services, next.services) || !equal(summary.events, next.events) ||
-      !equal(summary.clock, next.clock) || summary.finished != next.finished ||
-      summary.terminal_status != next.terminal_status) {
+  if (publication_changed || !equal(summary.inventory, next.inventory) ||
+      !equal(summary.components, next.components) || !equal(summary.services, next.services) ||
+      !equal(summary.events, next.events) || !equal(summary.clock, next.clock) ||
+      summary.finished != next.finished || summary.terminal_status != next.terminal_status) {
     ++next.state_revision;
     typed_roster_cache.reset();
     raw_roster_cache.reset();
@@ -606,8 +608,8 @@ KirinoSISnapshot *TSState::snapshot(uint32_t flags) {
   v.service_details_count = out->content->service_details.size();
   v.sections = roster->sections.data();
   v.section_count = roster->sections.size();
-  v.pat_state = legacy(summary.pat);
-  v.pmt_state = legacy(summary.pmt);
+  v.inventory_state = legacy(summary.inventory);
+  v.components_state = legacy(summary.components);
   v.published_services = published_services_state;
   v.published_events = published_events_state;
   v.sdt_state = legacy(summary.services);
@@ -620,6 +622,9 @@ KirinoSISnapshot *TSState::snapshot(uint32_t flags) {
   v.finished = finished;
   v.terminal_status = terminal;
   v.acquisition = summary;
+  v.raw_sections = {flags & KIRINO_SNAPSHOT_RAW ? KIRINO_ACQUISITION_AVAILABLE
+                                                : KIRINO_ACQUISITION_UNOBSERVED,
+                    0};
   return out.release();
 }
 

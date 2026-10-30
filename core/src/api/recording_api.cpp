@@ -8,6 +8,8 @@ KirinoStatus kirino_analysis_recording_origin(KirinoAnalysis *a, KirinoRecording
   *out = nullptr;
   if (!a)
     return KIRINO_INVALID_DATA;
+  if (!a->ts())
+    return KIRINO_UNSUPPORTED;
   return kirino::api::boundary([&] {
     *out = a->ts()->recording_origin.publication();
     return KIRINO_OK;
@@ -18,13 +20,19 @@ KirinoStatus kirino_analysis_query_recording_origin(const KirinoAnalysis *a,
                                                     KirinoRecordingOriginView *out) {
   if (!a || !out)
     return KIRINO_INVALID_DATA;
+  if (!a->ts())
+    return KIRINO_UNSUPPORTED;
   *out = a->ts()->recording_origin.view();
   return KIRINO_OK;
 }
 
 KirinoStatus kirino_analysis_seed_recording_origin(KirinoAnalysis *a,
                                                    const KirinoRecordingOrigin *p) {
-  if (!a || !p || a->ts()->has_offset)
+  if (!a || !p)
+    return KIRINO_INVALID_DATA;
+  if (!a->ts())
+    return KIRINO_UNSUPPORTED;
+  if (a->ts()->has_offset)
     return KIRINO_INVALID_DATA;
   if (p->view.source.value != a->ts()->summary.observation.source.value)
     return KIRINO_SOURCE_CHANGED;

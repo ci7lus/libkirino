@@ -95,8 +95,8 @@ static void bounded_observer_and_retained_generations() {
   KirinoAnalysisProgress p{};
   CHECK_EQ(kirino_analysis_progress(a.get(), &p), KIRINO_OK);
   CHECK_LE(p.retained_parsed_bytes, config.max_parsed_bytes);
-  CHECK(query(a.get()).pmt.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
-  CHECK_EQ(query(a.get()).pmt.state, KIRINO_ACQUISITION_STALE);
+  CHECK(query(a.get()).components.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
+  CHECK_EQ(query(a.get()).components.state, KIRINO_ACQUISITION_STALE);
 }
 
 static void unknown_codec_does_not_block_si() {
@@ -107,7 +107,7 @@ static void unknown_codec_does_not_block_si() {
   i.add(0x11, sdt());
   feed(a.get(), i);
   auto s = snapshot(a.get());
-  CHECK_EQ(query(a.get()).pmt.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(query(a.get()).components.state, KIRINO_ACQUISITION_AVAILABLE);
   CHECK_EQ(view(s).services[0].components[0].transport.value.ts.stream_type, 0x99);
 }
 
@@ -183,7 +183,7 @@ static void finished_optional_si_cannot_relabel_an_old_pmt() {
   auto old = snapshot(a.get());
   CHECK_EQ(view(old).services[0].details.ts.pmt_version, 0);
   CHECK_EQ(view(old).services[0].components[0].id.value, original.value);
-  CHECK_EQ(programs->summary.pmt.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(programs->summary.components.state, KIRINO_ACQUISITION_AVAILABLE);
   CHECK(query(a.get()).finished);
 }
 

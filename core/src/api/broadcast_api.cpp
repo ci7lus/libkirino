@@ -98,7 +98,9 @@ void kirino_broadcast_release(KirinoBroadcast *p) {
 
 KirinoStatus kirino_analysis_set_broadcast(KirinoAnalysis *a, KirinoBroadcast *b,
                                            const KirinoBroadcastRequest *r) {
-  return a ? a->ts()->set_broadcast(b, r) : KIRINO_INVALID_DATA;
+  if (!a)
+    return KIRINO_INVALID_DATA;
+  return a->ts() ? a->ts()->set_broadcast(b, r) : KIRINO_UNSUPPORTED;
 }
 
 KirinoStatus kirino_broadcast_process(KirinoBroadcast *b, size_t count) {

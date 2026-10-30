@@ -43,7 +43,7 @@ typedef struct {
   uint64_t content_revision, state_revision, clock_mapping_revision, program_history_revision;
   uint64_t typed_content_revision; /* Services/components/events; excludes
                                       time-table ticks. */
-  KirinoAcquisitionItem pat, pmt, services, events, clock, clock_mapping;
+  KirinoAcquisitionItem inventory, components, services, events, clock, clock_mapping;
   bool finished;
   KirinoStatus terminal_status;
 } KirinoAcquisitionSummary;
@@ -61,7 +61,7 @@ enum { KIRINO_SNAPSHOT_RAW = 1u };
 typedef enum { KIRINO_ANALYSIS_FINITE, KIRINO_ANALYSIS_CONTINUOUS } KirinoAnalysisMode;
 
 typedef struct {
-  uint16_t service_id;             /* 0 observes all services. */
+  uint16_t service_id;             /* TS service ID; 0 observes all. MMT requires 0. */
   size_t max_bytes;                /* Retained wire payload budget; 0 selects the default. */
   size_t max_sections, max_events; /* 0 selects the default. */
   uint64_t max_input_bytes;        /* Per-handle input budget; 0 selects the default. */
@@ -72,6 +72,7 @@ typedef struct {
   KirinoAnalysisMode mode;
   bool observe_clock;        /* Optional selected-service PCR/PES/UTC collection. */
   size_t max_retained_bytes; /* Aggregate retained storage; 0 selects 16 MiB. */
+  KirinoTransport transport; /* UNKNOWN selects TS; MMT consumes raw TLV. */
 } KirinoAnalysisConfig;
 
 typedef enum { KIRINO_SI_TEXT_ARIB, KIRINO_SI_TEXT_UTF8 } KirinoSITextEncoding;
@@ -151,6 +152,7 @@ typedef struct {
 
   KirinoTrackID id; /* Zero without retained identity proof. */
   uint64_t observed_offset;
+  bool has_observed_offset;
   const KirinoLanguageView *languages;
   size_t language_count;
   KirinoAudioPresentationLayout declared_audio_layout;
@@ -349,7 +351,7 @@ typedef struct {
   size_t section_count;
   const KirinoSITableView *tables;
   size_t table_count;
-  KirinoSIState pat_state, pmt_state, sdt_state, eit_state, time_state;
+  KirinoSIState inventory_state, components_state, sdt_state, eit_state, time_state;
   KirinoTime broadcast_time;
   size_t retained_bytes;
   uint64_t input_bytes, invalid_sections;
@@ -358,6 +360,7 @@ typedef struct {
   KirinoAcquisitionSummary acquisition;
   /* Retained table validity; excludes incomplete packet assembly. */
   KirinoAcquisitionItem published_services, published_events;
+  KirinoAcquisitionItem raw_sections; /* MMT flattened metadata has no raw sections. */
 } KirinoSISnapshotView;
 
 /* Retained consumer copies share the same optional-information storage quota.
@@ -368,7 +371,7 @@ KirinoStatus kirino_si_reserve_copied_bytes(const KirinoSISnapshot *, size_t,
 size_t kirino_si_available_copied_bytes(const KirinoSISnapshot *);
 void kirino_information_bytes_release(KirinoInformationBytes *);
 /* Single-threaded feed/snapshot/finish per handle. Feed contiguous physical
- * bytes of 188/192/204-byte TS, beginning at any offset. Discontinuities
+ * bytes of 188/192/204-byte TS or raw TLV, beginning at any offset. Discontinuities
  * require a new handle in finite mode, or begin_epoch in continuous mode.
  * Local corruption is counted and discarded. Finite LIMIT is terminal;
  * continuous storage pressure drops SI observations and reports missing/stale

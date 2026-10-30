@@ -669,5 +669,9 @@ std::shared_ptr<const Information> Parser::information() const {
 
 InformationState Parser::information_state() const { return impl_->metadata.state(); }
 
+KirinoAcquisitionItem Parser::program_state(const ProgramSubject &subject) const {
+  return impl_->metadata.program_state(subject);
+}
+
 Diagnostics Parser::diagnostics() const { return impl_->diagnostics; }
 } // namespace kirino::mmt

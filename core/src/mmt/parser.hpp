@@ -30,6 +30,7 @@ public:
   void cancel() noexcept;
   std::shared_ptr<const Information> information() const;
   InformationState information_state() const;
+  KirinoAcquisitionItem program_state(const ProgramSubject &) const;
   Diagnostics diagnostics() const;
 };
 } // namespace kirino::mmt

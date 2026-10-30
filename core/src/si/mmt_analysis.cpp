@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "catalog/catalog_internal.hpp"
+#include "input/input_internal.hpp"
+#include "mmt/parser.hpp"
+#include "si_internal.hpp"
+#include <algorithm>
+
+namespace kirino::analysis {
+namespace {
+KirinoAnalysisConfig normalize(KirinoAnalysisConfig c) {
+  if (c.service_id || (c.mode != KIRINO_ANALYSIS_FINITE && c.mode != KIRINO_ANALYSIS_CONTINUOUS))
+    throw api::Error{KIRINO_INVALID_DATA};
+  if (!c.max_bytes)
+    c.max_bytes = 1024 * 1024;
+  if (!c.max_sections)
+    c.max_sections = 256;
+  if (!c.max_events)
+    c.max_events = 256;
+  if (!c.max_input_bytes)
+    c.max_input_bytes = 64 * 1024 * 1024;
+  if (!c.max_parsed_bytes)
+    c.max_parsed_bytes = 4 * 1024 * 1024;
+  if (!c.max_snapshots)
+    c.max_snapshots = 32;
+  if (!c.max_snapshot_bytes)
+    c.max_snapshot_bytes = 16 * 1024 * 1024;
+  if (!c.max_retained_bytes)
+    c.max_retained_bytes = 16 * 1024 * 1024;
+  return c;
+}
+
+mmt::Limits limits(const KirinoAnalysisConfig &c) {
+  mmt::Limits l;
+  l.parser.bytes = std::min(c.max_bytes, c.max_retained_bytes / 4);
+  l.catalog.bytes = std::min(c.max_parsed_bytes, c.max_retained_bytes / 2);
+  l.caller_retention.bytes = c.max_retained_bytes;
+  l.max_information_sections = c.max_sections;
+  l.max_information_events = c.max_events;
+  l.max_information_subjects = c.max_sections;
+  return l;
+}
+
+KirinoSITextView text(const mmt::Text &t) {
+  return {reinterpret_cast<const uint8_t *>(t.bytes.data()),
+          t.bytes.size(),
+          t.invalid_count ? nullptr : t.bytes.data(),
+          t.invalid_count ? 0 : t.bytes.size(),
+          !t.invalid_count,
+          t.invalid_count,
+          KIRINO_SI_TEXT_UTF8};
+}
+
+KirinoSISourceView source(const mmt::TableSource &s) {
+  KirinoSISourceView v{};
+  v.kind = KIRINO_TRANSPORT_MMT;
+  v.table_id = s.table_id;
+  v.value.mmt = {s.context_id, s.packet_id};
+  return v;
+}
+
+KirinoSISubjectView subject(const mmt::TableSource &s, uint16_t sid) {
+  KirinoSISubjectView v{};
+  v.kind = KIRINO_TRANSPORT_MMT;
+  v.actual = s.table_id == 0x8b || s.table_id == 0x9f;
+  v.value.mmt = {s.context_id, s.original_network_id, s.tlv_stream_id, sid};
+  return v;
+}
+
+KirinoSIState quality(KirinoAcquisitionItem i) {
+  switch (i.state) {
+  case KIRINO_ACQUISITION_AVAILABLE:
+  case KIRINO_ACQUISITION_ABSENT:
+    return KIRINO_SI_COMPLETE;
+  case KIRINO_ACQUISITION_UNOBSERVED:
+  case KIRINO_ACQUISITION_UNSUPPORTED:
+    return KIRINO_SI_MISSING;
+  default:
+    return i.reasons & KIRINO_ACQUISITION_REASON_INVALID ? KIRINO_SI_INVALID : KIRINO_SI_PARTIAL;
+  }
+}
+
+struct Projection {
+  std::unique_ptr<Reservation> reservation;
+  std::shared_ptr<const mmt::Information> root;
+  std::vector<KirinoSIServiceView> services;
+  std::vector<KirinoSIComponentView> components;
+  std::vector<KirinoSIServiceDetailsView> descriptions;
+  std::vector<KirinoSIEventView> events;
+  std::vector<KirinoSIProgramView> programs;
+  std::vector<KirinoSIMMTExtendedItemView> items;
+  std::vector<KirinoSIGenreView> genres;
+};
+
+size_t add(size_t a, size_t n, size_t width = 1) {
+  if (n > (SIZE_MAX - a) / width)
+    throw Limit{};
+  return a + n * width;
+}
+
+std::shared_ptr<const Projection> project(std::shared_ptr<const mmt::Information> root,
+                                          const std::shared_ptr<Budget> &budget) {
+  size_t services = 0, components = 0, descriptions = 0, programs = 0, events = 0, items = 0,
+         genres = 0;
+  if (root) {
+    if (root->inventory) {
+      services = root->inventory->services.size();
+      components = root->inventory->tracks.size();
+    }
+    for (const auto &t : root->descriptions)
+      descriptions = add(descriptions, t->services.size());
+    programs = add(0, root->programs.size(), 2);
+    for (const auto &p : root->programs)
+      for (const auto &s : {p->present, p->following})
+        if (s->event) {
+          events = add(events, 1);
+          items = add(items, s->event->extended_items.size());
+          genres = add(genres, s->event->genres.size());
+        }
+  }
+  size_t charge = sizeof(Projection) + 128;
+  charge = add(charge, services, sizeof(KirinoSIServiceView));
+  charge = add(charge, components, sizeof(KirinoSIComponentView));
+  charge = add(charge, descriptions, sizeof(KirinoSIServiceDetailsView));
+  charge = add(charge, programs, sizeof(KirinoSIProgramView));
+  charge = add(charge, events, sizeof(KirinoSIEventView));
+  charge = add(charge, items, sizeof(KirinoSIMMTExtendedItemView));
+  charge = add(charge, genres, sizeof(KirinoSIGenreView));
+  auto reservation = std::make_unique<Reservation>(budget, Usage{0, charge, charge, 0});
+  auto out = std::make_shared<Projection>();
+  out->reservation = std::move(reservation);
+  out->root = std::move(root);
+  out->services.reserve(services);
+  out->components.reserve(components);
+  out->descriptions.reserve(descriptions);
+  out->programs.reserve(programs);
+  out->events.reserve(events);
+  out->items.reserve(items);
+  out->genres.reserve(genres);
+  if (!out->root)
+    return out;
+  if (const auto &inventory = out->root->inventory) {
+    for (const auto &s : inventory->services) {
+      const auto begin = out->components.size();
+      for (const auto &t : inventory->tracks) {
+        if (t->data.description.service.value != s.id.value)
+          continue;
+        const auto track = t->track_view();
+        KirinoSIComponentView v{};
+        v.transport = track.transport;
+        v.id = track.id;
+        v.has_component_tag = t->data.description.component_tag != 0;
+        v.component_tag = t->data.description.component_tag;
+        v.languages = t->data.languages.data();
+        v.language_count = t->data.languages.size();
+        v.declared_audio_layout = t->data.description.audio.declared_layout;
+        v.has_main_component = t->data.description.audio.has_main_component;
+        v.main_component = t->data.description.audio.main_component;
+        if (const auto &asset = t->data.description.mmt_asset) {
+          v.details.mmt.has_identifier_provenance = true;
+          v.details.mmt.identifier_type = asset->identifier_type;
+          v.details.mmt.identifier_scheme = asset->scheme;
+        }
+        out->components.push_back(v);
+      }
+      KirinoSIServiceView v{};
+      v.transport.kind = KIRINO_TRANSPORT_MMT;
+      v.transport.value.mmt = {s.transport.context,
+                               {s.transport.package.data(), s.transport.package.size()}};
+      v.id = s.id;
+      v.state = s.mpt_acquired ? KIRINO_SI_COMPLETE : KIRINO_SI_PARTIAL;
+      v.details.mmt = {s.mpt_acquired, s.mpt_source_packet.has_value(),
+                       s.mpt_source_packet.value_or(0), s.unsupported_assets};
+      v.component_count = out->components.size() - begin;
+      if (v.component_count)
+        v.components = out->components.data() + begin;
+      out->services.push_back(v);
+    }
+  }
+  for (const auto &table : out->root->descriptions)
+    for (const auto &s : table->services) {
+      KirinoSIServiceDetailsView v{};
+      v.subject = subject(table->source, s.service_id);
+      v.source = source(table->source);
+      v.service_type = s.service_type;
+      v.has_service_type = true;
+      v.eit_schedule = s.eit_schedule;
+      v.eit_present_following = s.eit_present_following;
+      v.free_ca_mode = s.free_ca_mode;
+      v.running_status = s.running_status;
+      v.version = table->version;
+      v.observed_offset = table->observed_offset;
+      v.provider = text(s.provider);
+      v.name = text(s.name);
+      out->descriptions.push_back(v);
+    }
+  for (const auto &p : out->root->programs)
+    for (const auto &section : {p->present, p->following}) {
+      const auto key = subject(p->subject.source, p->subject.service_id);
+      KirinoSIProgramView program{};
+      program.subject = key;
+      program.source = source(p->subject.source);
+      program.following = section->number == 1;
+      program.has_publication = true;
+      program.version = p->version;
+      program.observed_offset = section->observed_offset;
+      program.event_count = section->event.has_value();
+      out->programs.push_back(program);
+      if (!section->event)
+        continue;
+      const auto &e = *section->event;
+      KirinoSIEventView v{};
+      v.subject = key;
+      v.source = program.source;
+      v.event_id = e.id;
+      v.following = program.following;
+      if (e.start_unix_ms)
+        v.start_time = {*e.start_unix_ms, 1000, 0, true};
+      if (e.duration_seconds)
+        v.duration = {*e.duration_seconds, 1, 0, true};
+      v.running_status = e.running_status;
+      v.free_ca_mode = e.free_ca_mode;
+      v.version = p->version;
+      v.observed_offset = section->observed_offset;
+      v.state = KIRINO_SI_COMPLETE;
+      auto &d = v.details.mmt;
+      d.language = {reinterpret_cast<const uint8_t *>(e.language.data()), e.language.size()};
+      d.title = text(e.title);
+      d.description = text(e.description);
+      d.extended_description = text(e.extended_description);
+      const auto item_begin = out->items.size();
+      for (const auto &item : e.extended_items)
+        out->items.push_back({text(item.description), text(item.value)});
+      d.extended_item_count = out->items.size() - item_begin;
+      if (d.extended_item_count)
+        d.extended_items = out->items.data() + item_begin;
+      d.raw_descriptors = d.fragment_structure = {KIRINO_ACQUISITION_UNSUPPORTED, 0};
+      const auto genre_begin = out->genres.size();
+      for (const auto &g : e.genres)
+        out->genres.push_back({g[0], g[1], g[2], g[3]});
+      v.genre_count = out->genres.size() - genre_begin;
+      if (v.genre_count)
+        v.genres = out->genres.data() + genre_begin;
+      out->events.push_back(v);
+    }
+  return out;
+}
+} // namespace
+
+struct MMTState::Impl {
+  KirinoAnalysisConfig config;
+  std::shared_ptr<Budget> budget;
+  std::unique_ptr<Reservation> owner;
+  std::unique_ptr<KirinoSourceIdentity, decltype(&kirino_source_identity_release)> identity{
+      nullptr, kirino_source_identity_release};
+  mmt::Budget parser_budget;
+  std::unique_ptr<mmt::Parser> parser;
+  std::shared_ptr<const mmt::Information> root;
+  std::shared_ptr<const Projection> projection;
+  KirinoObservationID observation{};
+  mmt::InformationState acquired;
+  uint64_t state_revision = 0;
+  uint64_t input_bytes = 0, next_offset = 0, sequence = 0;
+  enum class Phase { collecting, reacquiring, finished, incomplete_eof };
+  Phase phase = Phase::collecting;
+  uint64_t discarded = 0, previous_invalid = 0;
+  bool has_offset = false;
+  KirinoStatus terminal = KIRINO_OK;
+
+  explicit Impl(KirinoAnalysisConfig c)
+      : config(normalize(c)), budget(std::make_shared<Budget>(config)),
+        owner(std::make_unique<Reservation>(
+            budget, Usage{0, 0,
+                          sizeof(Impl) + sizeof(Budget) + sizeof(MMTState) +
+                              sizeof(KirinoAnalysis) + sizeof(Reservation) + 512,
+                          0})),
+        parser_budget(limits(config), budget->retained) {
+    if (config.identity) {
+      kirino_source_identity_retain(config.identity);
+      identity.reset(config.identity);
+    } else {
+      KirinoSourceIdentity *created = nullptr;
+      const auto status = create_source_identity(budget->retained, &created);
+      if (status != KIRINO_OK)
+        throw api::Error{status};
+      identity.reset(created);
+    }
+    const auto status = next_acquisition(*identity, observation);
+    if (status != KIRINO_OK)
+      throw api::Error{status};
+    parser =
+        std::make_unique<mmt::Parser>(observation, identity->catalog, observation.acquisition_epoch,
+                                      parser_budget, mmt::Collection::information);
+  }
+
+  bool ended() const { return phase == Phase::finished || phase == Phase::incomplete_eof; }
+
+  bool current_parser() const {
+    return phase == Phase::collecting || (phase == Phase::finished && terminal == KIRINO_OK);
+  }
+
+  KirinoStatus update(KirinoStatus status) {
+    if (status == KIRINO_OK) {
+      const auto next = parser->information();
+      const auto state = parser->information_state();
+      if (root != next || acquired.revision != state.revision)
+        ++state_revision;
+      root = next;
+      acquired = state;
+    } else {
+      if (status == KIRINO_LIMIT && config.mode == KIRINO_ANALYSIS_CONTINUOUS)
+        phase = Phase::reacquiring;
+      else {
+        terminal = status;
+        phase = Phase::finished;
+      }
+      ++state_revision;
+      const auto reason = status == KIRINO_LIMIT ? KIRINO_ACQUISITION_REASON_LIMIT
+                                                 : KIRINO_ACQUISITION_REASON_INVALID;
+      for (auto *item : {&acquired.inventory, &acquired.services, &acquired.events, &acquired.clock,
+                         &acquired.clock_mapping}) {
+        item->state = item->state == KIRINO_ACQUISITION_AVAILABLE ? KIRINO_ACQUISITION_STALE
+                                                                  : KIRINO_ACQUISITION_PARTIAL;
+        item->reasons |= reason;
+      }
+    }
+    return status;
+  }
+
+  KirinoStatus start_epoch(uint64_t offset, KirinoObservationID *out) {
+    KirinoObservationID next{};
+    const auto allocated = next_acquisition(*identity, next);
+    if (allocated != KIRINO_OK)
+      return allocated;
+    previous_invalid += std::min(parser->diagnostics().malformed, UINT64_MAX - previous_invalid);
+    const auto status = parser->reset(next);
+    if (status != KIRINO_OK)
+      return status;
+    projection.reset();
+    root.reset();
+    acquired = {};
+    observation = next;
+    has_offset = true;
+    next_offset = offset;
+    phase = Phase::collecting;
+    terminal = KIRINO_OK;
+    ++state_revision;
+    if (out)
+      *out = next;
+    return KIRINO_OK;
+  }
+
+  void advance(size_t size, uint64_t offset, bool dropped) {
+    next_offset = offset + size;
+    has_offset = true;
+    input_bytes += std::min<uint64_t>(size, UINT64_MAX - input_bytes);
+    if (dropped)
+      discarded += std::min<uint64_t>(size, UINT64_MAX - discarded);
+    ++sequence;
+  }
+};
+
+MMTState::MMTState(KirinoAnalysisConfig c) : impl(std::make_unique<Impl>(c)) {}
+
+MMTState::~MMTState() = default;
+
+KirinoSourceIdentity *MMTState::identity() const { return impl->identity.get(); }
+
+std::shared_ptr<Budget> MMTState::budget() const { return impl->budget; }
+
+KirinoStatus MMTState::feed(const uint8_t *data, size_t size, uint64_t offset) {
+  auto &a = *impl;
+  using Phase = Impl::Phase;
+  if ((!data && size) || size > UINT64_MAX - offset || (a.has_offset && offset != a.next_offset))
+    return KIRINO_INVALID_DATA;
+  if (a.ended())
+    return a.terminal == KIRINO_OK ? KIRINO_END : a.terminal;
+  if (!size)
+    return KIRINO_OK;
+  if (a.phase == Phase::reacquiring) {
+    const auto reset = a.start_epoch(offset, nullptr);
+    if (reset == KIRINO_LIMIT) {
+      a.advance(size, offset, true);
+      return KIRINO_OK;
+    }
+    if (reset != KIRINO_OK)
+      return a.update(reset);
+  }
+  const auto count =
+      a.config.mode == KIRINO_ANALYSIS_FINITE
+          ? size_t(std::min<uint64_t>(size, a.config.max_input_bytes - a.input_bytes))
+          : size;
+  const auto status = a.update(a.parser->feed({data, count}, offset));
+  a.advance(count, offset, a.phase == Phase::reacquiring);
+  if (a.phase == Phase::reacquiring)
+    return KIRINO_OK;
+  if (status != KIRINO_OK)
+    return status;
+  return count != size ? a.update(KIRINO_LIMIT) : KIRINO_OK;
+}
+
+KirinoStatus MMTState::finish() {
+  auto &a = *impl;
+  if (a.ended())
+    return a.terminal;
+  if (a.phase == Impl::Phase::collecting)
+    (void)a.update(a.parser->finish());
+  a.phase =
+      a.phase == Impl::Phase::reacquiring ? Impl::Phase::incomplete_eof : Impl::Phase::finished;
+  ++a.state_revision;
+  return a.terminal;
+}
+
+KirinoStatus MMTState::begin_epoch(uint64_t offset, KirinoObservationID *out) {
+  auto &a = *impl;
+  if (a.config.mode != KIRINO_ANALYSIS_CONTINUOUS)
+    return KIRINO_UNSUPPORTED;
+  return api::boundary([&] {
+    const auto status = a.start_epoch(offset, out);
+    if (status != KIRINO_OK)
+      return a.update(status);
+    a.input_bytes = a.sequence = a.discarded = a.previous_invalid = 0;
+    return KIRINO_OK;
+  });
+}
+
+KirinoAcquisitionSummary MMTState::summary() const {
+  KirinoAcquisitionSummary v{};
+  const auto &a = *impl;
+  const auto &state = a.acquired;
+  v.observation = a.observation;
+  v.state_revision = a.state_revision;
+  if (a.root) {
+    v.content_revision = a.root->revision;
+    v.typed_content_revision = a.root->typed_revision;
+  }
+  v.inventory = state.inventory;
+  if (a.root && a.root->inventory) {
+    const auto &services = a.root->inventory->services;
+    const auto complete =
+        std::all_of(services.begin(), services.end(), [](const auto &s) { return s.mpt_acquired; });
+    v.components = {
+        complete ? (services.empty() ? KIRINO_ACQUISITION_ABSENT : KIRINO_ACQUISITION_AVAILABLE)
+                 : KIRINO_ACQUISITION_PARTIAL,
+        complete ? 0u : uint32_t(KIRINO_ACQUISITION_REASON_INCOMPLETE)};
+    if (!a.current_parser()) {
+      if (v.components.state == KIRINO_ACQUISITION_AVAILABLE ||
+          v.components.state == KIRINO_ACQUISITION_ABSENT)
+        v.components.state = KIRINO_ACQUISITION_STALE;
+      v.components.reasons |= state.inventory.reasons;
+    }
+  }
+  v.services = state.services;
+  v.events = state.events;
+  v.clock = state.clock;
+  v.clock_mapping = state.clock_mapping;
+  v.finished = a.ended();
+  v.terminal_status = a.terminal;
+  return v;
+}
+
+KirinoAnalysisProgress MMTState::progress() const {
+  const auto &a = *impl;
+  const auto usage = a.budget->usage();
+  KirinoAnalysisProgress v{};
+  v.observation = a.observation;
+  v.input_bytes = a.input_bytes;
+  v.next_offset = a.next_offset;
+  v.sequence = a.sequence;
+  v.discarded_input_bytes = a.discarded;
+  v.invalid_sections = a.previous_invalid + a.parser->diagnostics().malformed;
+  v.retained_wire_bytes = a.parser_budget.usage(mmt::StorageKind::parser).bytes;
+  v.retained_parsed_bytes = a.parser_budget.usage(mmt::StorageKind::catalog).bytes + usage.parsed;
+  v.snapshot_bytes = usage.storage;
+  v.outstanding_snapshots = usage.handles;
+  return v;
+}
+
+KirinoSISnapshot *MMTState::snapshot() {
+  auto &a = *impl;
+  auto out = std::make_unique<KirinoSISnapshot>();
+  out->reservation =
+      std::make_unique<Reservation>(a.budget, Usage{0, 0, sizeof(KirinoSISnapshot) + 64, 1});
+  const auto &state = a.acquired;
+  if (!a.projection || a.projection->root != a.root)
+    a.projection = project(a.root, a.budget);
+  out->mmt_projection = a.projection;
+  const auto &p = *a.projection;
+  auto &v = out->view;
+  v.services = p.services.data();
+  v.service_count = p.services.size();
+  v.events = p.events.data();
+  v.event_count = p.events.size();
+  auto programs = std::make_shared<Roster>();
+  const auto charge = add(sizeof(Roster) + 128, p.programs.size(), sizeof(KirinoSIProgramView));
+  programs->reservation = std::make_unique<Reservation>(a.budget, Usage{0, charge, charge, 0});
+  programs->programs = p.programs;
+  if (p.root)
+    for (size_t i = 0; i < p.root->programs.size(); ++i) {
+      const auto acquisition =
+          a.current_parser() ? a.parser->program_state(p.root->programs[i]->subject) : state.events;
+      programs->programs[i * 2].acquisition = programs->programs[i * 2 + 1].acquisition =
+          acquisition;
+    }
+  out->roster = std::move(programs);
+  v.programs = out->roster->programs.data();
+  v.program_count = out->roster->programs.size();
+  v.service_details = p.descriptions.data();
+  v.service_details_count = p.descriptions.size();
+  v.acquisition = summary();
+  v.raw_sections = {KIRINO_ACQUISITION_UNSUPPORTED, 0};
+  v.published_services = {
+      p.descriptions.empty() ? KIRINO_ACQUISITION_UNOBSERVED : KIRINO_ACQUISITION_AVAILABLE, 0};
+  v.published_events = {
+      p.programs.empty() ? KIRINO_ACQUISITION_UNOBSERVED : KIRINO_ACQUISITION_AVAILABLE, 0};
+  v.inventory_state = quality(v.acquisition.inventory);
+  v.components_state = quality(v.acquisition.components);
+  v.sdt_state = quality(state.services);
+  v.eit_state = quality(state.events);
+  v.time_state = quality(state.clock);
+  if (a.root && a.root->time_tables.size() == 1)
+    v.broadcast_time = {a.root->time_tables.front()->unix_ms, 1000, 0, true};
+  v.input_bytes = a.input_bytes;
+  v.invalid_sections = a.previous_invalid + a.parser->diagnostics().malformed;
+  v.retained_bytes = a.budget->retained->usage().bytes;
+  v.finished = a.ended();
+  v.terminal_status = a.terminal;
+  return out.release();
+}
+} // namespace kirino::analysis

@@ -722,6 +722,8 @@ extern "C" KirinoStatus kirino_analysis_clock_snapshot(KirinoAnalysis *a,
     *out = nullptr;
   if (!a || !out)
     return KIRINO_INVALID_DATA;
+  if (!a->ts())
+    return KIRINO_UNSUPPORTED;
   return kirino::api::boundary([&] {
     if (a->ts()->clocks) {
       *out = a->ts()->clocks->snapshot();
@@ -758,6 +760,8 @@ extern "C" KirinoStatus kirino_analysis_clock_publication(KirinoAnalysis *a,
     *out = nullptr;
   if (!a || !out)
     return KIRINO_INVALID_DATA;
+  if (!a->ts())
+    return KIRINO_UNSUPPORTED;
   return kirino::api::boundary([&] {
     if (!a->ts()->clocks)
       return KIRINO_UNSUPPORTED;

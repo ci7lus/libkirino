@@ -4,7 +4,7 @@
 
 namespace kirino {
 TSObserver::TSObserver(KirinoAnalysis *a, bool playback, bool shared_budget) : analysis(a) {
-  if (!a || a->ts()->config.mode != KIRINO_ANALYSIS_CONTINUOUS)
+  if (!a || !a->ts() || a->ts()->config.mode != KIRINO_ANALYSIS_CONTINUOUS)
     throw kirino::api::Error{KIRINO_INVALID_DATA};
   if (playback && a->ts()->program_authority)
     throw kirino::api::Error{KIRINO_INVALID_DATA};

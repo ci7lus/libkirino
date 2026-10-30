@@ -278,7 +278,7 @@ static void broadcast_limit_does_not_fail_si(bool metadata = false) {
   process(b.get());
   KirinoAcquisitionSummary si{};
   CHECK_EQ(kirino_analysis_query(a.get(), &si), KIRINO_OK);
-  CHECK_EQ(si.pmt.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(si.components.state, KIRINO_ACQUISITION_AVAILABLE);
   auto q = query(b.get());
   CHECK_EQ(q.catalog.state, KIRINO_ACQUISITION_STALE);
   CHECK(q.catalog.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
@@ -340,7 +340,7 @@ static void additional_service_does_not_change_si_scope() {
   CHECK_EQ(query(b.get()).catalog.state, KIRINO_ACQUISITION_AVAILABLE);
   KirinoAcquisitionSummary si{};
   CHECK_EQ(kirino_analysis_query(a.get(), &si), KIRINO_OK);
-  CHECK_EQ(si.pmt.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(si.components.state, KIRINO_ACQUISITION_AVAILABLE);
 }
 
 static void next_table_and_empty_complete_roster() {

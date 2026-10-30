@@ -457,7 +457,42 @@ void TSState::update_broadcast_subscriptions() {
   broadcast_subscriptions = std::move(desired);
 }
 
-KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig config)
-    : state(std::make_unique<kirino::analysis::TSState>(config)) {}
+KirinoAnalysis::KirinoAnalysis(KirinoAnalysisConfig config) {
+  switch (config.transport) {
+  case KIRINO_TRANSPORT_UNKNOWN:
+  case KIRINO_TRANSPORT_TS:
+    state = std::make_unique<kirino::analysis::TSState>(config);
+    break;
+  case KIRINO_TRANSPORT_MMT:
+    state = std::make_unique<kirino::analysis::MMTState>(config);
+    break;
+  default:
+    throw kirino::api::Error{KIRINO_INVALID_DATA};
+  }
+}
 
 KirinoAnalysis::~KirinoAnalysis() = default;
+
+kirino::analysis::TSState *KirinoAnalysis::ts() noexcept {
+  const auto *p = std::get_if<std::unique_ptr<kirino::analysis::TSState>>(&state);
+  return p ? p->get() : nullptr;
+}
+
+const kirino::analysis::TSState *KirinoAnalysis::ts() const noexcept {
+  const auto *p = std::get_if<std::unique_ptr<kirino::analysis::TSState>>(&state);
+  return p ? p->get() : nullptr;
+}
+
+kirino::analysis::MMTState *KirinoAnalysis::mmt() noexcept {
+  const auto *p = std::get_if<std::unique_ptr<kirino::analysis::MMTState>>(&state);
+  return p ? p->get() : nullptr;
+}
+
+const kirino::analysis::MMTState *KirinoAnalysis::mmt() const noexcept {
+  const auto *p = std::get_if<std::unique_ptr<kirino::analysis::MMTState>>(&state);
+  return p ? p->get() : nullptr;
+}
+
+std::shared_ptr<Budget> KirinoAnalysis::budget() const {
+  return ts() ? ts()->budget : mmt()->budget();
+}

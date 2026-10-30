@@ -568,6 +568,8 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
     }
     KirinoAnalysisProgress progress{};
     KirinoAcquisitionSummary summary{};
+    if (!c.observer->ts())
+      return KIRINO_UNSUPPORTED;
     if (kirino_analysis_progress(c.observer, &progress) != KIRINO_OK ||
         kirino_analysis_query(c.observer, &summary) != KIRINO_OK || progress.input_bytes ||
         summary.finished || c.observer->ts()->config.mode != KIRINO_ANALYSIS_CONTINUOUS ||

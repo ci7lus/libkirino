@@ -211,6 +211,22 @@ KirinoStatus Identities::package_list(uint64_t owner, KirinoObservationID observ
   });
 }
 
+void Identities::invalidate_mmt_context(uint64_t owner, uint32_t context) noexcept {
+  std::lock_guard lock(mutex);
+  const auto observer = mmt_state.observers.find(owner);
+  if (observer == mmt_state.observers.end())
+    return;
+  for (auto &[service, membership] : observer->second.roster) {
+    if (service.context != context)
+      continue;
+    membership.acquisition_epoch = 0;
+    for (auto &[track, proof] : membership.tracks) {
+      (void)track;
+      proof.acquisition_epoch = 0;
+    }
+  }
+}
+
 KirinoServiceID Identities::mmt_service(uint64_t owner, const MMTServiceKey &key) const {
   std::lock_guard lock(mutex);
   const auto observer = mmt_state.observers.find(owner);

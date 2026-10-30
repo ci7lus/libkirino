@@ -156,7 +156,8 @@ Catalog::Catalog(KirinoObservationID observation, Budget budget)
       route_issues_(evidence_limit(), &resource_), ntp_issues_(evidence_limit(), &resource_),
       mpt_issues_(evidence_limit(), &resource_) {}
 
-std::shared_ptr<Information> Catalog::updated_root(bool clock) {
+std::shared_ptr<Information> Catalog::updated_root(Change change) {
+  const bool typed = change != Change::clock, clock = change != Change::typed;
   const size_t descriptions = current_ ? current_->descriptions.size() : 0;
   const size_t programs = current_ ? current_->programs.size() : 0;
   const size_t times = current_ ? current_->time_tables.size() : 0;
@@ -167,7 +168,7 @@ std::shared_ptr<Information> Catalog::updated_root(bool clock) {
   const uint64_t revision = current_ ? current_->revision : 0;
   const uint64_t typed_revision = current_ ? current_->typed_revision : 0;
   const uint64_t clock_revision = current_ ? current_->clock_revision : 0;
-  if (revision == UINT64_MAX || (!clock && typed_revision == UINT64_MAX) ||
+  if (revision == UINT64_MAX || (typed && typed_revision == UINT64_MAX) ||
       (clock && clock_revision == UINT64_MAX))
     throw Error{KIRINO_LIMIT};
   auto reservation =
@@ -179,7 +180,7 @@ std::shared_ptr<Information> Catalog::updated_root(bool clock) {
   next->reservation_ = std::move(reservation);
   next->observation = observation_;
   next->revision = revision + 1;
-  next->typed_revision = typed_revision + !clock;
+  next->typed_revision = typed_revision + typed;
   next->clock_revision = clock_revision + clock;
   next->descriptions.reserve(descriptions + 1);
   next->programs.reserve(programs + 1);
@@ -475,7 +476,7 @@ void Catalog::accept_time(const aribtlv::MhTotInfo &value) {
   table->packet_id = value.source_packet_id;
   table->unix_ms = value.time_unix_milliseconds;
   table->observed_offset = value.input_offset;
-  auto next = updated_root(true);
+  auto next = updated_root(Change::clock);
   replace(next->time_tables, std::shared_ptr<const TimeTable>(table), [&](const auto &old) {
     return old->context_id == value.context_id && old->packet_id == value.source_packet_id;
   });

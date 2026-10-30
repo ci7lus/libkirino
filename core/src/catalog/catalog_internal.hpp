@@ -96,6 +96,7 @@ public:
 
   TrackProof track(uint64_t, TrackKey) const;
   KirinoStatus begin_mmt_observation(uint64_t, KirinoObservationID);
+  void invalidate_mmt_context(uint64_t, uint32_t) noexcept;
   KirinoStatus mpt(uint64_t, KirinoObservationID, const MMTServiceKey &,
                    std::span<const MMTTrackKey>, uint64_t);
   KirinoStatus package_list(uint64_t, KirinoObservationID, uint32_t,

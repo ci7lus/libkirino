@@ -130,8 +130,8 @@ class Catalog {
   size_t evidence_limit() const {
     return std::min<size_t>(64, budget_.limits().max_information_subjects);
   }
-
-  std::shared_ptr<Information> updated_root(bool clock = false);
+  enum class Change { typed, clock, route };
+  std::shared_ptr<Information> updated_root(Change = Change::typed);
   std::shared_ptr<const PFSection> copy_section(const aribtlv::MhEitSection &);
   void accept_section(const aribtlv::MhEitSection &);
   void accept_services(const aribtlv::MhSdtSnapshot &);

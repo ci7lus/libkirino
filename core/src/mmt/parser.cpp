@@ -522,6 +522,21 @@ struct Parser::Impl final : aribtlv::Sink {
 
   void onFlowBinding(const aribtlv::FlowBinding &binding) override {
     check_cancelled();
+    const UdpFlow tuple{binding.flow.ip_version, binding.flow.source, binding.flow.destination,
+                        binding.flow.source_port, binding.flow.destination_port};
+    const auto current = metadata.snapshot();
+    const bool changed =
+        current && std::any_of(current->flows.begin(), current->flows.end(), [&](const auto &old) {
+          return old->context_id == binding.context_id && old->flow != tuple;
+        });
+    if (changed) {
+      identities->invalidate_mmt_context(observer, binding.context_id);
+      std::erase_if(rows,
+                    [&](const auto &row) { return row.track.context_id == binding.context_id; });
+      std::erase_if(pending, [&](const auto &sample) {
+        return sample->configuration->data.transport.service.context == binding.context_id;
+      });
+    }
     require(metadata.accept(binding));
   }
 

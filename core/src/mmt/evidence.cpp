@@ -75,7 +75,39 @@ void Catalog::accept_flow(const aribtlv::FlowBinding &value) {
   binding->flow = tuple;
   binding->generation = generation + 1;
   binding->observed_offset = value.input_offset;
-  auto next = updated_root(true);
+  auto next = updated_root(previous ? Change::route : Change::clock);
+  if (previous)
+    std::erase_if(pending_, [&](const auto &entry) {
+      return entry.first.source.context_id == value.context_id;
+    });
+  if (previous && next->inventory) {
+    const auto &old = *next->inventory;
+    size_t cost = sizeof(Inventory) + 256;
+    charge(cost, old.services.size(), sizeof(Inventory::Service), budget_.limits());
+    charge(cost, old.tracks.size(), sizeof(std::shared_ptr<const TrackConfiguration>),
+           budget_.limits());
+    for (const auto &service : old.services)
+      charge(cost, service.transport.package.size(), 1, budget_.limits());
+    auto lease = budget_.reserve(StorageKind::catalog, cost);
+    auto inventory = std::make_shared<Inventory>();
+    inventory->reservation_ = std::move(lease);
+    inventory->revision = old.revision;
+    inventory->services.reserve(old.services.size());
+    inventory->tracks.reserve(old.tracks.size());
+    for (const auto &service : old.services) {
+      auto copy = service;
+      if (copy.transport.context == value.context_id) {
+        copy.mpt_acquired = false;
+        copy.mpt_source_packet.reset();
+        copy.unsupported_assets = 0;
+      }
+      inventory->services.push_back(std::move(copy));
+    }
+    for (const auto &track : old.tracks)
+      if (track->data.transport.service.context != value.context_id)
+        inventory->tracks.push_back(track);
+    next->inventory = std::move(inventory);
+  }
   replace(next->flows, std::move(binding),
           [&](const auto &old) { return old->context_id == value.context_id; });
   current_ = std::move(next);
@@ -98,7 +130,7 @@ void Catalog::accept_ntp(const aribtlv::NtpObservation &value) {
   observation->flow = tuple;
   observation->header = value.header;
   observation->observed_offset = value.input_offset;
-  auto next = updated_root(true);
+  auto next = updated_root(Change::clock);
   replace(next->ntp, std::move(observation), [&](const auto &old) { return old->flow == tuple; });
   current_ = std::move(next);
 }
@@ -171,7 +203,8 @@ void Catalog::accept_mpt(const aribtlv::MptSnapshot &value, KirinoServiceID id) 
     }
     evidence->assets.push_back(std::move(copy));
   }
-  auto next = updated_root(true);
+  auto next = updated_root(previous && previous->route_generation != generation ? Change::route
+                                                                                : Change::clock);
   replace(next->mpt_evidence, std::move(evidence),
           [&](const auto &old) { return old->id.value == id.value; });
   current_ = std::move(next);

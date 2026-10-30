@@ -94,6 +94,7 @@ public:
 
 class Inventory {
   friend class Parser;
+  friend class Catalog;
   std::shared_ptr<const Reservation> reservation_;
 
 public:

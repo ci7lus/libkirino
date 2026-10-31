@@ -97,19 +97,16 @@ struct Parser::Impl final : aribtlv::Sink {
     uint64_t begin = 0;
   };
 
-  std::array<HeaderReceipt, 64> header_receipts{};
-  size_t header_receipt_count = 0;
-
   struct RestartHistory {
     RestartReceipt first{}, latest{};
     std::optional<RestartReceipt> previous;
   };
 
-  std::array<RestartHistory, 64> restart_receipts{};
-  size_t restart_receipt_count = 0;
   Budget budget;
   std::shared_ptr<const Reservation> owner;
   std::shared_ptr<ParserStorage> storage;
+  std::pmr::vector<HeaderReceipt> header_receipts;
+  std::pmr::vector<RestartHistory> restart_receipts;
   Catalog metadata;
   std::shared_ptr<catalog::Identities> identities;
   uint64_t observer;
@@ -150,6 +147,7 @@ struct Parser::Impl final : aribtlv::Sink {
        Budget shared, Collection mode, std::optional<selection::Intent> intent,
        StorageAdmission admit, std::shared_ptr<const Reservation> lease)
       : budget(std::move(shared)), owner(std::move(lease)), storage(make_storage(budget)),
+        header_receipts(storage.get()), restart_receipts(storage.get()),
         metadata(acquisition, budget), identities(std::move(ids)), observer(id),
         observation(acquisition), collection(mode), selection(std::move(intent)),
         admission(std::move(admit)), bank(metadata.workspace().get()), rows(storage.get()),
@@ -187,8 +185,20 @@ struct Parser::Impl final : aribtlv::Sink {
       identities->detach(observer);
   }
 
+  template <class T> void remember_receipt(std::pmr::vector<T> &receipts, T receipt) {
+    if (receipts.size() == 64)
+      return;
+    const auto status = api::boundary([&] {
+      receipts.push_back(std::move(receipt));
+      return KIRINO_OK;
+    });
+    if (status != KIRINO_LIMIT && status != KIRINO_NO_MEMORY)
+      require(status);
+  }
+
   void construct_provider() {
-    header_receipt_count = restart_receipt_count = 0;
+    header_receipts.clear();
+    restart_receipts.clear();
     aribtlv::Limits limits;
     limits.max_access_unit = budget.limits().max_payload_bytes;
     limits.max_ttml_sample = budget.limits().max_payload_bytes;
@@ -847,31 +857,26 @@ struct Parser::Impl final : aribtlv::Sink {
         const auto status = metadata.accept(snapshot, service.id);
         if (status != KIRINO_LIMIT)
           require(status);
-        const auto header =
-            std::find_if(header_receipts.begin(), header_receipts.begin() + header_receipt_count,
-                         [&](const auto &r) { return r.context == context; });
-        if (header != header_receipts.begin() + header_receipt_count &&
-            header->begin <= snapshot.input_range.begin) {
-          auto receipt = std::find_if(
-              restart_receipts.begin(), restart_receipts.begin() + restart_receipt_count,
-              [&](const auto &r) { return r.latest.service.value == service.id.value; });
-          if (receipt != restart_receipts.begin() + restart_receipt_count ||
-              restart_receipt_count < restart_receipts.size()) {
-            const RestartReceipt next{service.id,
-                                      context,
-                                      header->begin,
-                                      generation,
-                                      {snapshot.input_range.begin, snapshot.input_range.end}};
-            if (receipt == restart_receipts.begin() + restart_receipt_count) {
-              ++restart_receipt_count;
-              *receipt = {next, next, std::nullopt};
-            } else if (receipt->latest.route_generation != generation ||
-                       receipt->latest.context != context) {
-              *receipt = {next, next, std::nullopt};
-            } else {
-              receipt->previous = receipt->latest;
-              receipt->latest = next;
-            }
+        const auto header = std::find_if(header_receipts.begin(), header_receipts.end(),
+                                         [&](const auto &r) { return r.context == context; });
+        if (header != header_receipts.end() && header->begin <= snapshot.input_range.begin) {
+          auto receipt =
+              std::find_if(restart_receipts.begin(), restart_receipts.end(), [&](const auto &r) {
+                return r.latest.service.value == service.id.value;
+              });
+          const RestartReceipt next{service.id,
+                                    context,
+                                    header->begin,
+                                    generation,
+                                    {snapshot.input_range.begin, snapshot.input_range.end}};
+          if (receipt == restart_receipts.end()) {
+            remember_receipt(restart_receipts, RestartHistory{next, next, std::nullopt});
+          } else if (receipt->latest.route_generation != generation ||
+                     receipt->latest.context != context) {
+            *receipt = {next, next, std::nullopt};
+          } else {
+            receipt->previous = receipt->latest;
+            receipt->latest = next;
           }
         }
         break;
@@ -1008,18 +1013,6 @@ struct Parser::Impl final : aribtlv::Sink {
   void onFlowBinding(const aribtlv::FlowBinding &binding) override {
     const auto context = from_provider(binding.context);
     check_cancelled();
-    if (!binding.compressed_mode || *binding.compressed_mode == 0x20 ||
-        *binding.compressed_mode == 0x60) {
-      auto receipt =
-          std::find_if(header_receipts.begin(), header_receipts.begin() + header_receipt_count,
-                       [&](const auto &r) { return r.context == context; });
-      if (receipt != header_receipts.begin() + header_receipt_count ||
-          header_receipt_count < header_receipts.size()) {
-        if (receipt == header_receipts.begin() + header_receipt_count)
-          ++header_receipt_count;
-        *receipt = {context, binding.input_offset};
-      }
-    }
     const auto tuple = from_provider(binding.flow);
     const auto current = metadata.snapshot();
     const bool changed =
@@ -1066,6 +1059,15 @@ struct Parser::Impl final : aribtlv::Sink {
     const bool added = !current || !flow(*current, context);
     if (changed || (added && !metadata.snapshot()->rosters.empty()))
       reconcile(metadata.prepare_membership(), Bank(bank, metadata.workspace().get()));
+    if (!binding.compressed_mode || *binding.compressed_mode == 0x20 ||
+        *binding.compressed_mode == 0x60) {
+      auto receipt = std::find_if(header_receipts.begin(), header_receipts.end(),
+                                  [&](const auto &r) { return r.context == context; });
+      if (receipt == header_receipts.end())
+        remember_receipt(header_receipts, HeaderReceipt{context, binding.input_offset});
+      else
+        *receipt = {context, binding.input_offset};
+    }
   }
 
   void onNtpObservation(const aribtlv::NtpObservation &observation) override {
@@ -1228,7 +1230,7 @@ Parser::~Parser() = default;
 
 std::optional<RestartReceipt> Parser::restart_receipt(KirinoServiceID service,
                                                       uint64_t dependencies_begin) const noexcept {
-  const auto end = impl_->restart_receipts.begin() + impl_->restart_receipt_count;
+  const auto end = impl_->restart_receipts.end();
   const auto found = std::find_if(impl_->restart_receipts.begin(), end, [&](const auto &r) {
     return r.latest.service.value == service.value;
   });

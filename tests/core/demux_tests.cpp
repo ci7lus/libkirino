@@ -3,12 +3,28 @@
 #include "demux/demux_internal.hpp"
 #include "kirino/demux.h"
 #include "ts_fixture.hpp"
+#include <fstream>
 #include <iostream>
 #include <kirino/recording.h>
 #include <memory>
 using Demux = std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)>;
 using Packet = std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)>;
 using Catalog = std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)>;
+
+static fixture::Bytes acceptance_bytes(const char *name) {
+  std::ifstream file(std::string(KIRINO_TEST_ROOT) + "/.local/acceptance/" + name,
+                     std::ios::binary | std::ios::ate);
+  CHECK(file.good());
+  const auto length = file.tellg();
+  CHECK_GT(length, 0);
+  fixture::Bytes result(static_cast<size_t>(length));
+  file.seekg(0);
+  CHECK(file.good());
+  file.read(reinterpret_cast<char *>(result.data()), static_cast<std::streamsize>(result.size()));
+  CHECK(file.good());
+  CHECK_EQ(file.gcount(), static_cast<std::streamsize>(result.size()));
+  return result;
+}
 
 Demux open(fixture::MemorySource &memory, uint16_t service = 100) {
   auto source = memory.source();
@@ -178,10 +194,7 @@ void seek_and_retained_outputs() {
 
 void reacquire_program_after_search() {
   for (auto outcome : {KIRINO_OK, KIRINO_LIMIT, KIRINO_CANCELLED}) {
-    std::ifstream file(std::string(KIRINO_TEST_ROOT) + "/.local/acceptance/duration-vbr.ts",
-                       std::ios::binary);
-    CHECK(file.good());
-    fixture::MemorySource memory(fixture::Bytes{std::istreambuf_iterator<char>(file), {}});
+    fixture::MemorySource memory(acceptance_bytes("duration-vbr.ts"));
     auto demux = open(memory, 1);
     KirinoPacket *first = nullptr;
     CHECK_EQ(kirino_demux_next(demux.get(), &first), KIRINO_OK);
@@ -277,10 +290,7 @@ void disconnect_is_not_finite_eof() {
 }
 
 void backward_timestamp_epoch() {
-  std::ifstream file(std::string(KIRINO_TEST_ROOT) + "/.local/acceptance/pts_backward.ts",
-                     std::ios::binary);
-  CHECK(file.good());
-  fixture::Bytes bytes{std::istreambuf_iterator<char>(file), {}};
+  auto bytes = acceptance_bytes("pts_backward.ts");
   fixture::MemorySource memory(std::move(bytes));
   auto demux = open(memory, 1);
   bool changed = false;
@@ -678,10 +688,7 @@ void byte_seek_rejects_nonlinear_bootstrap() {
 }
 
 void byte_seek_bounds_and_cancel() {
-  std::ifstream f(std::string(KIRINO_TEST_ROOT) + "/.local/acceptance/byte-seek-vbr.ts",
-                  std::ios::binary);
-  CHECK(f.good());
-  fixture::MemorySource m({std::istreambuf_iterator<char>(f), {}});
+  fixture::MemorySource m(acceptance_bytes("byte-seek-vbr.ts"));
   auto source = m.source();
   KirinoDemuxConfig c{};
   c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 1}};
@@ -696,9 +703,7 @@ void byte_seek_bounds_and_cancel() {
 }
 
 void wrapped_packets_and_seeks_share_source_origin() {
-  std::ifstream f(std::string(KIRINO_TEST_ROOT) + "/.local/acceptance/wrap.ts", std::ios::binary);
-  CHECK(f.good());
-  fixture::MemorySource memory({std::istreambuf_iterator<char>(f), {}});
+  fixture::MemorySource memory(acceptance_bytes("wrap.ts"));
   KirinoAnalysisConfig ac{};
   ac.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 1}};
   ac.observe_clock = true;
@@ -730,10 +735,7 @@ void wrapped_packets_and_seeks_share_source_origin() {
 }
 
 void late_tot_survives_probe_rewind() {
-  std::ifstream f(std::string(KIRINO_TEST_ROOT) + "/.local/acceptance/byte-seek-vbr.ts",
-                  std::ios::binary);
-  CHECK(f.good());
-  fixture::Bytes bytes{std::istreambuf_iterator<char>(f), {}};
+  auto bytes = acceptance_bytes("byte-seek-vbr.ts");
   clock_test::Stream tot;
   tot.utc(5);
   auto at = (bytes.size() * 8 / 10 / 188) * 188;

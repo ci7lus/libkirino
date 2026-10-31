@@ -42,6 +42,10 @@ class HEVCHeaderReferences {
       : reservation_(std::move(owner)), headers(std::move(facts)) {}
 
 public:
+  HEVCHeaderReferences(const HEVCHeaderReferences &) = delete;
+  HEVCHeaderReferences(HEVCHeaderReferences &&) = delete;
+  HEVCHeaderReferences &operator=(const HEVCHeaderReferences &) = delete;
+  HEVCHeaderReferences &operator=(HEVCHeaderReferences &&) = delete;
   const std::vector<HEVCHeaderFact> headers;
 };
 

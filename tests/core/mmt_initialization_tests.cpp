@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <iostream>
 #include <string>
+#include <type_traits>
 extern "C" {
 #include <libavcodec/bsf.h>
 #include <libavutil/sha.h>
@@ -16,6 +17,16 @@ using namespace kirino::mmt;
 using Reason = HEVCHeaderVerificationReason;
 using Bytes = std::vector<uint8_t>;
 using Units = std::vector<Bytes>;
+
+static void owned_result_type_contract() {
+  std::cerr << "owned result copy_constructible="
+            << std::is_copy_constructible_v<HEVCHeaderReferences> << " move_constructible="
+            << std::is_move_constructible_v<HEVCHeaderReferences> << '\n';
+  CHECK(!std::is_copy_constructible_v<HEVCHeaderReferences>);
+  CHECK(!std::is_move_constructible_v<HEVCHeaderReferences>);
+  CHECK(!std::is_copy_assignable_v<HEVCHeaderReferences>);
+  CHECK(!std::is_move_assignable_v<HEVCHeaderReferences>);
+}
 
 namespace observe {
 size_t calls = 0;
@@ -271,8 +282,13 @@ static void complete_owned_facts() {
   CHECK_EQ(budget.usage().bytes, 0u);
   auto owned = verify(budget, units(hevc_fixture::main));
   const auto facts = owned.references->headers;
+  auto retained_owner = owned.references;
+  const auto retained_charge = budget.usage().bytes;
   std::weak_ptr<const HEVCHeaderReferences> retained_control = owned.references;
   owned = {};
+  CHECK_EQ(retained_owner->headers, facts);
+  CHECK_EQ(budget.usage().bytes, retained_charge);
+  retained_owner.reset();
   CHECK_GT(budget.usage().bytes, 0u);
   retained_control.reset();
   CHECK_EQ(budget.usage().bytes, 0u);
@@ -494,6 +510,7 @@ static void admission_and_cleanup() {
 
 int main() {
   try {
+    owned_result_type_contract();
     same_picture_controls();
     complete_owned_facts();
     malformed_and_reference_controls();

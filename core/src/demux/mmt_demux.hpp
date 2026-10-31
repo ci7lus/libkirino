@@ -22,5 +22,8 @@ public:
   KirinoAnalysis *analysis() const noexcept;
   KirinoStatus clock_snapshot(KirinoClockSnapshot **);
   KirinoStatus clock_publication(KirinoClockPublication **);
+  KirinoStatus prepare_resume(KirinoInput &, const KirinoResumeRequest &, KirinoResumeProof **,
+                              KirinoResumeReport &);
+  KirinoTransportCapabilities transport_capabilities() const;
 };
 } // namespace kirino::demux

@@ -64,10 +64,10 @@ static void copied_data_and_shared_configuration_outlive_producers() {
     CHECK(configuration_bytes);
     std::array<Sample::ResourceView, 1> resources{{{1, 2, resource}}};
     Sample::BodyView body{payload, resources};
-    CHECK_EQ(Sample::copy(sample_header(), configuration, body, {}, producer, first), KIRINO_OK);
+    CHECK_EQ(Sample::copy(sample_header(), configuration, body, producer, first), KIRINO_OK);
     sample_bytes = meter->usage().bytes - configuration_bytes;
     CHECK(sample_bytes);
-    CHECK_EQ(Sample::copy(sample_header(), configuration, body, {}, producer, second), KIRINO_OK);
+    CHECK_EQ(Sample::copy(sample_header(), configuration, body, producer, second), KIRINO_OK);
     CHECK_EQ(meter->usage().bytes, configuration_bytes + 2 * sample_bytes);
     CHECK(first->configuration == second->configuration);
     codec.assign(2, 0xff);
@@ -99,7 +99,6 @@ static void copied_data_and_shared_configuration_outlive_producers() {
   CHECK_EQ(first->header.pts.timescale, 60000);
   CHECK_EQ(first->header.dts.value, -1001);
   CHECK(!first->header.duration.valid);
-  CHECK(!first->resume);
   CHECK_EQ(first->header.restart_candidate.value(), 10u);
   first.reset();
   CHECK_EQ(meter->usage().bytes, configuration_bytes + sample_bytes);
@@ -120,29 +119,25 @@ static void limits_and_stale_scope_refuse_without_a_published_owner() {
   CHECK_EQ(TrackConfiguration::copy(view, budget, configuration), KIRINO_OK);
   const auto configured = budget.usage().bytes;
   std::shared_ptr<const Sample> first, refused;
-  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, {}}, {}, budget, first), KIRINO_OK);
-  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, {}}, {}, budget, refused),
-           KIRINO_LIMIT);
+  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, {}}, budget, first), KIRINO_OK);
+  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, {}}, budget, refused), KIRINO_LIMIT);
   CHECK(!refused);
   first.reset();
   CHECK_EQ(budget.usage().bytes, configured);
   auto header = sample_header();
   header.observation.acquisition_epoch = 4;
-  CHECK_EQ(Sample::copy(header, configuration, {byte, {}}, {}, budget, refused), KIRINO_CANCELLED);
+  CHECK_EQ(Sample::copy(header, configuration, {byte, {}}, budget, refused), KIRINO_CANCELLED);
   header = sample_header();
   header.track.source.value = 99;
-  CHECK_EQ(Sample::copy(header, configuration, {byte, {}}, {}, budget, refused),
-           KIRINO_INVALID_DATA);
+  CHECK_EQ(Sample::copy(header, configuration, {byte, {}}, budget, refused), KIRINO_INVALID_DATA);
   header = sample_header();
   header.configuration_revision = 5;
-  CHECK_EQ(Sample::copy(header, configuration, {byte, {}}, {}, budget, refused),
-           KIRINO_INVALID_DATA);
+  CHECK_EQ(Sample::copy(header, configuration, {byte, {}}, budget, refused), KIRINO_INVALID_DATA);
   header = sample_header();
   header.duration = {0, 0, 1, true};
-  CHECK_EQ(Sample::copy(header, configuration, {byte, {}}, {}, budget, refused),
-           KIRINO_INVALID_DATA);
+  CHECK_EQ(Sample::copy(header, configuration, {byte, {}}, budget, refused), KIRINO_INVALID_DATA);
   std::array<uint8_t, 9> oversized{};
-  CHECK_EQ(Sample::copy(sample_header(), configuration, {oversized, {}}, {}, budget, refused),
+  CHECK_EQ(Sample::copy(sample_header(), configuration, {oversized, {}}, budget, refused),
            KIRINO_LIMIT);
   CHECK(!refused);
   CHECK_EQ(budget.usage().bytes, configured);
@@ -151,7 +146,7 @@ static void limits_and_stale_scope_refuse_without_a_published_owner() {
   CHECK_EQ(TrackConfiguration::copy(view, budget, bad), KIRINO_LIMIT);
   CHECK(!bad);
   CHECK_EQ(budget.usage().bytes, configured);
-  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, {}}, {}, budget, first), KIRINO_OK);
+  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, {}}, budget, first), KIRINO_OK);
 }
 
 static void zero_limits_remain_finite_and_resource_charges_are_aggregate() {
@@ -168,8 +163,7 @@ static void zero_limits_remain_finite_and_resource_charges_are_aggregate() {
   bool refused = false;
   for (size_t i = 0; i < 512; ++i) {
     std::shared_ptr<const Sample> sample;
-    const auto status =
-        Sample::copy(sample_header(), configuration, {byte, {}}, {}, budget, sample);
+    const auto status = Sample::copy(sample_header(), configuration, {byte, {}}, budget, sample);
     if (status == KIRINO_LIMIT) {
       CHECK(!sample);
       refused = true;
@@ -184,7 +178,7 @@ static void zero_limits_remain_finite_and_resource_charges_are_aggregate() {
   const auto configured = budget.usage().bytes;
   Budget foreign;
   std::shared_ptr<const Sample> sample;
-  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, {}}, {}, foreign, sample),
+  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, {}}, foreign, sample),
            KIRINO_INVALID_DATA);
   CHECK_EQ(foreign.usage().bytes, 0u);
   CHECK_EQ(budget.usage().bytes, configured);
@@ -195,15 +189,15 @@ static void zero_limits_remain_finite_and_resource_charges_are_aggregate() {
   CHECK_EQ(TrackConfiguration::copy(view, captions, configuration), KIRINO_OK);
   std::array<Sample::ResourceView, 1> resources{{{1, 1, byte}}};
   std::shared_ptr<const Sample> first, second;
-  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, resources}, {}, captions, first),
+  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, resources}, captions, first),
            KIRINO_OK);
-  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, resources}, {}, captions, second),
+  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, resources}, captions, second),
            KIRINO_OK);
-  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, resources}, {}, captions, sample),
+  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, resources}, captions, sample),
            KIRINO_LIMIT);
   CHECK(!sample);
   first.reset();
-  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, resources}, {}, captions, sample),
+  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, resources}, captions, sample),
            KIRINO_OK);
 }
 
@@ -232,7 +226,7 @@ static void failed_allocations_return_their_reservations() {
     Sample::BodyView body =
         resource ? Sample::BodyView{byte, resources} : Sample::BodyView{allocation, {}};
     allocation_failure::arm(17);
-    status = Sample::copy(sample_header(), configuration, body, {}, budget, sample);
+    status = Sample::copy(sample_header(), configuration, body, budget, sample);
     allocation_failure::next_size = 0;
     CHECK_EQ(status, KIRINO_NO_MEMORY);
     CHECK(allocation_failure::match_count.load());
@@ -258,11 +252,10 @@ static void replacing_the_output_keeps_borrowed_source_storage_alive() {
   CHECK_EQ(configuration->data.transport.asset, (std::vector<uint8_t>{0, 4}));
   std::array<uint8_t, 6> payload{0, 0, 1, 2, 3, 4};
   std::shared_ptr<const Sample> sample;
-  CHECK_EQ(Sample::copy(sample_header(), configuration, {payload, {}}, {}, budget, sample),
-           KIRINO_OK);
+  CHECK_EQ(Sample::copy(sample_header(), configuration, {payload, {}}, budget, sample), KIRINO_OK);
   const auto configured = budget.usage().bytes;
   Sample::BodyView body{sample->payload, {}};
-  CHECK_EQ(Sample::copy(sample_header(), configuration, body, {}, budget, sample), KIRINO_OK);
+  CHECK_EQ(Sample::copy(sample_header(), configuration, body, budget, sample), KIRINO_OK);
   CHECK_EQ(sample->payload, (std::vector<uint8_t>{0, 0, 1, 2, 3, 4}));
   CHECK_EQ(budget.usage().bytes, configured);
   CHECK(budget.usage().peak_bytes > configured);

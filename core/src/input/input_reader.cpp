@@ -28,6 +28,30 @@ InputReader::~InputReader() {
   source.release(source.context);
 }
 
+const InputReader *InputReader::physical_owner() const noexcept {
+  const auto *reader = this;
+  for (unsigned depth = 0; depth < 16; ++depth) {
+    const auto &source = reader->source;
+    const auto *input = static_cast<const KirinoInput *>(source.context);
+    const auto wrapper = kirino_input_source(const_cast<KirinoInput *>(input));
+    if (!input || source.info != wrapper.info || source.read != wrapper.read ||
+        source.seek != wrapper.seek || source.cancel != wrapper.cancel ||
+        source.retain != wrapper.retain || source.release != wrapper.release)
+      return reader;
+    reader = &input->reader;
+  }
+  return nullptr;
+}
+
+InputReader *InputReader::physical_owner() noexcept {
+  return const_cast<InputReader *>(static_cast<const InputReader *>(this)->physical_owner());
+}
+
+bool InputReader::aliases(const InputReader &other) const noexcept {
+  const auto *a = physical_owner(), *b = other.physical_owner();
+  return !a || !b || a->source.context == b->source.context;
+}
+
 void InputReader::set_status(KirinoStatus value) noexcept {
   auto expected = terminal.load();
   while (expected == KIRINO_OK || (value == KIRINO_SOURCE_CHANGED && expected == KIRINO_END)) {

@@ -15,7 +15,7 @@ using kirino::api::Error;
 Limits normalize(Limits value) {
   const Limits defaults;
   for (auto member : {&Limits::parser, &Limits::catalog, &Limits::samples, &Limits::index,
-                      &Limits::captions, &Limits::caller_retention}) {
+                      &Limits::raw, &Limits::captions, &Limits::caller_retention}) {
     if (!(value.*member).bytes)
       (value.*member).bytes = (defaults.*member).bytes;
     if (!(value.*member).objects)
@@ -93,6 +93,8 @@ struct BudgetState {
       return limits.samples;
     case StorageKind::index:
       return limits.index;
+    case StorageKind::raw:
+      return limits.raw;
     case StorageKind::caption:
       return limits.captions;
     case StorageKind::count:
@@ -348,11 +350,9 @@ KirinoStatus TrackConfiguration::copy(const View &view, Budget &budget,
 
 Sample::Sample(Header value, std::shared_ptr<const TrackConfiguration> config,
                std::vector<uint8_t> bytes, std::vector<SubtitleResource> sidecars,
-               std::shared_ptr<const ResumeProof> proof,
                std::shared_ptr<const Reservation> reservation)
     : reservation_(std::move(reservation)), header(std::move(value)),
-      configuration(std::move(config)), payload(std::move(bytes)), resources(std::move(sidecars)),
-      resume(std::move(proof)) {}
+      configuration(std::move(config)), payload(std::move(bytes)), resources(std::move(sidecars)) {}
 
 size_t Sample::storage_bytes() const noexcept { return reservation_->bytes; }
 
@@ -366,8 +366,7 @@ Sample::StorageCost Sample::storage_cost(size_t payload_bytes, size_t resource_c
 }
 
 KirinoStatus Sample::copy(Header header, std::shared_ptr<const TrackConfiguration> configuration,
-                          BodyView body, std::shared_ptr<const ResumeProof> proof, Budget &budget,
-                          std::shared_ptr<const Sample> &out) {
+                          BodyView body, Budget &budget, std::shared_ptr<const Sample> &out) {
   const auto borrowed_input_owner = std::move(out);
   if (!configuration || configuration->reservation_->state != budget.state_)
     return KIRINO_INVALID_DATA;
@@ -386,12 +385,6 @@ KirinoStatus Sample::copy(Header header, std::shared_ptr<const TrackConfiguratio
       return KIRINO_INVALID_DATA;
   if ((header.duration.valid && header.duration.value < 0) ||
       (header.input_range && header.input_range->begin >= header.input_range->end))
-    return KIRINO_INVALID_DATA;
-  if (proof &&
-      (!same(proof->observation(), header.observation) || !same(proof->track(), header.track) ||
-       proof->configuration_revision() != header.configuration_revision || !header.input_range ||
-       proof->raw_range().begin > header.input_range->begin ||
-       proof->raw_range().end < header.input_range->end))
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
     const auto &limits = budget.limits();
@@ -418,7 +411,7 @@ KirinoStatus Sample::copy(Header header, std::shared_ptr<const TrackConfiguratio
                            {resource.bytes.begin(), resource.bytes.end()}});
     out = std::shared_ptr<const Sample>(new Sample(std::move(header), std::move(configuration),
                                                    std::move(payload), std::move(resources),
-                                                   std::move(proof), std::move(reservation)));
+                                                   std::move(reservation)));
     return KIRINO_OK;
   });
 }

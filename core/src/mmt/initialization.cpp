@@ -52,7 +52,8 @@ public:
   explicit Work(const InitializationWork &limits) : limits_(limits) { check(); }
 
   void check() const {
-    if (limits_.cancelled && limits_.cancelled->load(std::memory_order_relaxed))
+    if ((limits_.cancelled && limits_.cancelled->load(std::memory_order_relaxed)) ||
+        (limits_.is_cancelled && limits_.is_cancelled(limits_.cancel_context)))
       refuse(Reason::cancelled);
     if (std::chrono::steady_clock::now() >= limits_.deadline)
       refuse(Reason::deadline);
@@ -62,6 +63,8 @@ public:
     if (bytes > limits_.max_scan_bytes - used_)
       refuse(Reason::limit);
     used_ += bytes;
+    if (limits_.consumed_scan_bytes)
+      *limits_.consumed_scan_bytes = used_;
     if (used_ >= next_check_) {
       check();
       next_check_ = add(used_, 4096);
@@ -389,6 +392,8 @@ HEVCHeaderVerificationResult verify(Budget &budget, Bytes bytes, AccessUnitExten
   if (extent != AccessUnitExtent::complete)
     refuse(Reason::incomplete_access_unit);
   const auto shape = scan(bytes, work);
+  if (shape.metadata > limits.max_metadata_bytes)
+    refuse(Reason::limit);
   // Pinned FFmpeg 9.0.2 arm64 allocation envelope. Metadata includes requested
   // capacities, hidden controls, realloc overlaps and 256 bytes per event.
   // This is the repository's conservative charge policy, not a libc/RSS bound.

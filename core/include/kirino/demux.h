@@ -5,6 +5,7 @@
 #include "kirino/broadcast.h"
 #include "kirino/catalog.h"
 #include "kirino/dvr.h"
+#include "kirino/resume.h"
 #include "kirino/source.h"
 #include "kirino/timing.h"
 #ifdef __cplusplus
@@ -15,6 +16,15 @@ extern "C" {
  * Consumers reset decoder/presentation state before accepting that new epoch.
  */
 typedef struct KirinoDemux KirinoDemux;
+/* Serialized with next. range_input must have the same identity owner and an
+ * independent source context, cursor and cancel path. It must already be probed.
+ * Never opens a connection. Cancel range_input to interrupt only this operation.
+ * Refusal preserves the primary input and any previously certified proof. */
+KirinoStatus kirino_demux_prepare_resume(KirinoDemux *, KirinoInput *range_input,
+                                         const KirinoResumeRequest *, KirinoResumeProof **,
+                                         KirinoResumeReport *);
+KirinoStatus kirino_demux_transport_capabilities(const KirinoDemux *,
+                                                 KirinoTransportCapabilities *);
 
 typedef enum { KIRINO_INSPECTION_PLAYBACK, KIRINO_INSPECTION_HEADERS_ONLY } KirinoInspectionMode;
 

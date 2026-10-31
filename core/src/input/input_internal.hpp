@@ -59,6 +59,10 @@ public:
 
   ReadLimit limit_reason() const noexcept { return limit.load(); }
 
+  bool aliases(const InputReader &other) const noexcept;
+  const InputReader *physical_owner() const noexcept;
+  InputReader *physical_owner() noexcept;
+
 private:
   KirinoSource source;
   std::atomic<KirinoStatus> terminal{KIRINO_OK};

@@ -3,6 +3,37 @@
 #include "demux/demux_internal.hpp"
 #include <algorithm>
 using kirino::api::boundary;
+
+extern "C" KirinoStatus kirino_demux_prepare_resume(KirinoDemux *demux, KirinoInput *input,
+                                                    const KirinoResumeRequest *request,
+                                                    KirinoResumeProof **out,
+                                                    KirinoResumeReport *report) {
+  if (out)
+    *out = nullptr;
+  if (report) {
+    *report = {};
+    report->reason = KIRINO_RESUME_SCOPE;
+  }
+  if (!demux || !input || !request || !out || !report)
+    return KIRINO_INVALID_DATA;
+  if (!demux->mmt) {
+    report->reason = KIRINO_RESUME_PROFILE;
+    return KIRINO_UNSUPPORTED;
+  }
+  return boundary([&] { return demux->mmt->prepare_resume(*input, *request, out, *report); });
+}
+
+extern "C" KirinoStatus kirino_demux_transport_capabilities(const KirinoDemux *demux,
+                                                            KirinoTransportCapabilities *out) {
+  if (!demux || !out)
+    return KIRINO_INVALID_DATA;
+  if (demux->mmt) {
+    *out = demux->mmt->transport_capabilities();
+    return KIRINO_OK;
+  }
+  return kirino_analysis_transport_capabilities(demux->analysis.get(), out);
+}
+
 #include "timing/clock_map.hpp"
 
 extern "C" KirinoClockStamp kirino_packet_clock_stamp(const KirinoPacket *p) {

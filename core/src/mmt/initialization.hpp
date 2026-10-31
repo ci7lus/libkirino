@@ -24,6 +24,10 @@ struct InitializationWork {
   std::chrono::steady_clock::time_point deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(2);
   size_t max_scan_bytes = 96 * 1024 * 1024;
+  size_t *consumed_scan_bytes = nullptr;
+  size_t max_metadata_bytes = 2 * 1024 * 1024;
+  bool (*is_cancelled)(const void *) = nullptr;
+  const void *cancel_context = nullptr;
 };
 
 struct HEVCHeaderFact {

@@ -620,9 +620,9 @@ void actual_binding_and_owner_budget() {
   auto header = sample->header;
   ++header.source_timing->timestamp_receipt.range.begin;
   std::shared_ptr<const mmt::Sample> damaged;
-  CHECK_EQ(mmt::Sample::copy(header, sample->configuration, {sample->payload, {}}, {}, h.budget,
-                             damaged),
-           KIRINO_OK);
+  CHECK_EQ(
+      mmt::Sample::copy(header, sample->configuration, {sample->payload, {}}, h.budget, damaged),
+      KIRINO_OK);
   CHECK(!h.bind(*damaged));
   auto pressure =
       h.budget.reserve(mmt::StorageKind::index, h.budget.available_bytes(mmt::StorageKind::index));

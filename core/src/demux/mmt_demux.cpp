@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "mmt_demux.hpp"
+#include "analysis/transport_capabilities.hpp"
 #include "demux_internal.hpp"
+#include "mmt/index.hpp"
 #include "si/si_internal.hpp"
 #include "timing/clock_map.hpp"
 #include "timing/mmt_clock_journal.hpp"
@@ -10,6 +12,9 @@ struct MMTDemux::Impl {
   mmt::Budget budget;
   std::shared_ptr<const mmt::Reservation> owner;
   InputReader reader;
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> primary{nullptr,
+                                                                        kirino_input_release};
+  mmt::Index index;
   KirinoSourceIdentity *identity;
   KirinoDemuxConfig config;
   std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> observer{
@@ -138,7 +143,10 @@ struct MMTDemux::Impl {
   Impl(KirinoInput &input, KirinoDemuxConfig requested, mmt::Budget shared,
        std::shared_ptr<const mmt::Reservation> reservation)
       : budget(std::move(shared)), owner(std::move(reservation)),
-        reader(kirino_input_source(&input)), identity(input.identity), config(requested) {
+        reader(kirino_input_source(&input)), index(budget), identity(input.identity),
+        config(requested) {
+    kirino_input_retain(&input);
+    primary.reset(&input);
     if (!config.max_prepare_bytes)
       config.max_prepare_bytes = 8 * 1024 * 1024;
     if (!config.max_recovery_bytes)
@@ -184,6 +192,7 @@ struct MMTDemux::Impl {
       return result.status;
     if (!observer_started) {
       input_head = result.physical_offset == 0;
+      index.source_head(input_head);
       KirinoAnalysisProgress progress{};
       KirinoAcquisitionSummary summary{};
       (void)kirino_analysis_progress(observer.get(), &progress);
@@ -193,7 +202,9 @@ struct MMTDemux::Impl {
       observer_started = true;
     }
     (void)kirino_analysis_feed(observer.get(), buffer.data(), result.count, result.physical_offset);
-    return parser->feed(std::span(buffer).first(result.count), result.physical_offset);
+    const auto status = parser->feed(std::span(buffer).first(result.count), result.physical_offset);
+    index.observe_raw(std::span(buffer).first(result.count), result.physical_offset, *parser);
+    return status;
   }
 };
 
@@ -317,6 +328,7 @@ KirinoStatus MMTDemux::next(KirinoPacket **out) {
     packet->clock = impl_->observer->mmt()->bind_sample_clock(impl_->identity, s, *impl_->parser,
                                                               impl_->budget);
     impl_->observe_media(s, packet->clock);
+    impl_->index.observe(s, *impl_->parser);
     *out = packet.release();
     return KIRINO_OK;
   });
@@ -468,4 +480,57 @@ KirinoStatus MMTDemux::clock_publication(KirinoClockPublication **out) {
 }
 
 KirinoAnalysis *MMTDemux::analysis() const noexcept { return impl_->observer.get(); }
+
+KirinoStatus MMTDemux::prepare_resume(KirinoInput &input, const KirinoResumeRequest &request,
+                                      KirinoResumeProof **out, KirinoResumeReport &report) {
+  *out = nullptr;
+  report = {};
+  if (&input == impl_->primary.get() || input.reader.aliases(impl_->primary->reader)) {
+    report.reason = KIRINO_RESUME_ALIAS;
+    return KIRINO_INVALID_DATA;
+  }
+  if (input.identity != impl_->identity) {
+    report.reason = KIRINO_RESUME_SOURCE;
+    return KIRINO_SOURCE_CHANGED;
+  }
+  if (request.track.value && request.track.source.value != impl_->identity->id.value) {
+    report.reason = KIRINO_RESUME_SCOPE;
+    return KIRINO_SOURCE_CHANGED;
+  }
+  if (request.target.valid && request.target.timescale <= 0) {
+    report.reason = KIRINO_RESUME_SCOPE;
+    return KIRINO_INVALID_DATA;
+  }
+  const auto result = api::boundary([&] {
+    const auto wrapper_bytes = sizeof(KirinoResumeProof) + 256;
+    auto bounded = request;
+    const auto metadata_limit = request.max_metadata_bytes
+                                    ? std::min<size_t>(request.max_metadata_bytes, 2 * 1024 * 1024)
+                                    : 2 * 1024 * 1024;
+    if (metadata_limit <= wrapper_bytes) {
+      report.reason = KIRINO_RESUME_LIMIT;
+      return KIRINO_LIMIT;
+    }
+    bounded.max_metadata_bytes = metadata_limit - wrapper_bytes;
+    auto reservation = impl_->budget.reserve(mmt::StorageKind::index, wrapper_bytes);
+    auto handle = std::make_unique<KirinoResumeProof>();
+    handle->reservation = std::move(reservation);
+    const auto status = impl_->index.resolve(bounded, input, *impl_->identity, *impl_->parser,
+                                             handle->value, report);
+    if (status == KIRINO_OK)
+      *out = handle.release();
+    return status;
+  });
+  if (result != KIRINO_OK && report.reason == KIRINO_RESUME_ACQUIRED)
+    report.reason = result == KIRINO_LIMIT || result == KIRINO_NO_MEMORY ? KIRINO_RESUME_LIMIT
+                                                                         : KIRINO_RESUME_IO;
+  return result;
+}
+
+KirinoTransportCapabilities MMTDemux::transport_capabilities() const {
+  auto value = analysis::transport_capabilities(KIRINO_TRANSPORT_MMT);
+  if (impl_->parser && impl_->index.current(*impl_->parser))
+    value.save = {KIRINO_CAPABILITY_AVAILABLE, 0};
+  return value;
+}
 } // namespace kirino::demux

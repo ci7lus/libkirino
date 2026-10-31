@@ -22,6 +22,13 @@ struct Diagnostics {
   uint64_t malformed = 0, unsupported = 0, discontinuities = 0, resource_limits = 0;
 };
 
+struct RestartReceipt {
+  KirinoServiceID service{};
+  ContextKey context{};
+  uint64_t header_begin = 0, route_generation = 0;
+  Range mpt_range{};
+};
+
 class Parser final {
   struct Impl;
   std::unique_ptr<Impl> impl_;
@@ -47,5 +54,6 @@ public:
   Diagnostics diagnostics() const;
   uint64_t native_epoch() const noexcept;
   const catalog::Identities *identity_registry() const noexcept;
+  std::optional<RestartReceipt> restart_receipt(KirinoServiceID) const noexcept;
 };
 } // namespace kirino::mmt

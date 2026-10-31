@@ -34,6 +34,7 @@ struct SourceTiming {
   std::optional<Range> mpu_head;
   bool ordinal_qualified = false;
   bool initial_media_head = false;
+  bool operator==(const SourceTiming &) const = default;
 };
 
 struct ByteLimit {
@@ -45,6 +46,7 @@ struct Limits {
   ByteLimit catalog{8 * 1024 * 1024, 256};
   ByteLimit samples{64 * 1024 * 1024, 64};
   ByteLimit index{8 * 1024 * 1024, 65536};
+  ByteLimit raw{64 * 1024 * 1024, 8};
   ByteLimit captions{16 * 1024 * 1024, 64};
   ByteLimit caller_retention{128 * 1024 * 1024, 1024};
   size_t max_identity_bytes = 1024;
@@ -58,7 +60,7 @@ struct Limits {
   size_t max_information_subjects = 64, max_information_sections = 256,
          max_information_events = 256;
 };
-enum class StorageKind { parser, catalog, sample, index, caption, count };
+enum class StorageKind { parser, catalog, sample, index, raw, caption, count };
 
 struct Usage {
   size_t bytes = 0, objects = 0, peak_bytes = 0;
@@ -188,25 +190,6 @@ private:
 };
 class Index;
 
-class ResumeProof {
-  friend class Index;
-  KirinoObservationID observation_{};
-  Range range_{};
-  KirinoTrackID track_{};
-  uint64_t revision_ = 0;
-  std::shared_ptr<const Reservation> reservation_;
-  ResumeProof() = default;
-
-public:
-  KirinoObservationID observation() const { return observation_; }
-
-  Range raw_range() const { return range_; }
-
-  KirinoTrackID track() const { return track_; }
-
-  uint64_t configuration_revision() const { return revision_; }
-};
-
 struct SubtitleResource {
   uint8_t subsample_number, data_type;
   std::vector<uint8_t> bytes;
@@ -253,16 +236,13 @@ public:
   const std::shared_ptr<const TrackConfiguration> configuration;
   const std::vector<uint8_t> payload;
   const std::vector<SubtitleResource> resources;
-  const std::shared_ptr<const ResumeProof> resume;
-  static KirinoStatus copy(Header, std::shared_ptr<const TrackConfiguration>, BodyView,
-                           std::shared_ptr<const ResumeProof>, Budget &,
+  static KirinoStatus copy(Header, std::shared_ptr<const TrackConfiguration>, BodyView, Budget &,
                            std::shared_ptr<const Sample> &);
   Sample(const Sample &) = delete;
   Sample &operator=(const Sample &) = delete;
 
 private:
   Sample(Header, std::shared_ptr<const TrackConfiguration>, std::vector<uint8_t>,
-         std::vector<SubtitleResource>, std::shared_ptr<const ResumeProof>,
-         std::shared_ptr<const Reservation>);
+         std::vector<SubtitleResource>, std::shared_ptr<const Reservation>);
 };
 } // namespace kirino::mmt

@@ -214,7 +214,6 @@ static void split_input_preserves_owned_samples() {
       CHECK_EQ(timing.leap_indicator, 0u);
       CHECK_EQ(timing.applied_leap_correction, 0);
     }
-    CHECK(!batch[i]->resume);
     CHECK(!batch[i]->header.duration.valid);
     CHECK_EQ(batch[i]->configuration->data.description.time_base_den,
              batch[i]->header.pts.timescale);

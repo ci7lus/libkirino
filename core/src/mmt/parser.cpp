@@ -92,6 +92,15 @@ struct Parser::Impl final : aribtlv::Sink {
     const aribtlv::TrackInfo &track() const { return actual->tracks[index]; }
   };
 
+  struct HeaderReceipt {
+    ContextKey context{};
+    uint64_t begin = 0;
+  };
+
+  std::array<HeaderReceipt, 64> header_receipts{};
+  size_t header_receipt_count = 0;
+  std::array<RestartReceipt, 64> restart_receipts{};
+  size_t restart_receipt_count = 0;
   Budget budget;
   std::shared_ptr<const Reservation> owner;
   std::shared_ptr<ParserStorage> storage;
@@ -173,6 +182,7 @@ struct Parser::Impl final : aribtlv::Sink {
   }
 
   void construct_provider() {
+    header_receipt_count = restart_receipt_count = 0;
     aribtlv::Limits limits;
     limits.max_access_unit = budget.limits().max_payload_bytes;
     limits.max_ttml_sample = budget.limits().max_payload_bytes;
@@ -831,6 +841,25 @@ struct Parser::Impl final : aribtlv::Sink {
         const auto status = metadata.accept(snapshot, service.id);
         if (status != KIRINO_LIMIT)
           require(status);
+        const auto header =
+            std::find_if(header_receipts.begin(), header_receipts.begin() + header_receipt_count,
+                         [&](const auto &r) { return r.context == context; });
+        if (header != header_receipts.begin() + header_receipt_count &&
+            header->begin <= snapshot.input_range.begin) {
+          auto receipt = std::find_if(
+              restart_receipts.begin(), restart_receipts.begin() + restart_receipt_count,
+              [&](const auto &r) { return r.service.value == service.id.value; });
+          if (receipt != restart_receipts.begin() + restart_receipt_count ||
+              restart_receipt_count < restart_receipts.size()) {
+            if (receipt == restart_receipts.begin() + restart_receipt_count)
+              ++restart_receipt_count;
+            *receipt = {service.id,
+                        context,
+                        header->begin,
+                        generation,
+                        {snapshot.input_range.begin, snapshot.input_range.end}};
+          }
+        }
         break;
       }
   }
@@ -965,6 +994,18 @@ struct Parser::Impl final : aribtlv::Sink {
   void onFlowBinding(const aribtlv::FlowBinding &binding) override {
     const auto context = from_provider(binding.context);
     check_cancelled();
+    if (!binding.compressed_mode || *binding.compressed_mode == 0x20 ||
+        *binding.compressed_mode == 0x60) {
+      auto receipt =
+          std::find_if(header_receipts.begin(), header_receipts.begin() + header_receipt_count,
+                       [&](const auto &r) { return r.context == context; });
+      if (receipt != header_receipts.begin() + header_receipt_count ||
+          header_receipt_count < header_receipts.size()) {
+        if (receipt == header_receipts.begin() + header_receipt_count)
+          ++header_receipt_count;
+        *receipt = {context, binding.input_offset};
+      }
+    }
     const auto tuple = from_provider(binding.flow);
     const auto current = metadata.snapshot();
     const bool changed =
@@ -1155,7 +1196,7 @@ struct Parser::Impl final : aribtlv::Sink {
     for (const auto &resource : unit.subtitle_resources)
       resources.push_back({resource.subsample_number, resource.data_type, resource.data});
     std::shared_ptr<const Sample> sample;
-    require(Sample::copy(header, row->configuration, {unit.data, resources}, {}, budget, sample));
+    require(Sample::copy(header, row->configuration, {unit.data, resources}, budget, sample));
     pending.push_back(std::move(sample));
   }
 };
@@ -1170,6 +1211,15 @@ Parser::Parser(KirinoObservationID observation, std::shared_ptr<catalog::Identit
 }
 
 Parser::~Parser() = default;
+
+std::optional<RestartReceipt> Parser::restart_receipt(KirinoServiceID service) const noexcept {
+  const auto end = impl_->restart_receipts.begin() + impl_->restart_receipt_count;
+  const auto found = std::find_if(impl_->restart_receipts.begin(), end,
+                                  [&](const auto &r) { return r.service.value == service.value; });
+  if (found == end)
+    return {};
+  return *found;
+}
 
 void Parser::set_information_sink(InformationSink *sink) noexcept {
   impl_->metadata.set_sink(sink);

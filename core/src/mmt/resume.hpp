@@ -21,7 +21,7 @@ struct Witness {
   bool has_flow = false;
   size_t payload_bytes = 0, resource_bytes = 0, resource_count = 0;
   uint64_t raw_begin = 0, raw_end = 0;
-  uint64_t bootstrap_begin = 0;
+  std::optional<uint64_t> bootstrap_begin;
   std::array<uint8_t, 32> raw_digest{};
 };
 

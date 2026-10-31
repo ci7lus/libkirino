@@ -108,6 +108,124 @@ static auto valid_wire(uint32_t mpu = 1, uint64_t anchor = uint64_t(100) << 32,
   return wire;
 }
 
+static void chronological_full_header_is_required_before_used_receipts() {
+  for (unsigned variant = 0; variant < 8; ++variant) {
+    auto wire = valid_wire();
+    const size_t full_size = 4 + (size_t(wire[2]) << 8 | wire[3]);
+    const std::vector<uint8_t> full(wire.begin(), wire.begin() + full_size);
+    uint64_t full_begin = 0;
+    if (variant == 1 || variant == 2 || variant == 4) {
+      if (variant == 1) {
+        wire.erase(wire.begin() + 7, wire.begin() + 49);
+        wire[6] = 0x61;
+        const size_t extent = full_size - 4 - 42;
+        wire[2] = uint8_t(extent >> 8);
+        wire[3] = uint8_t(extent);
+      }
+      size_t last_media = 0;
+      for (size_t at = 0; at + 4 <= wire.size();) {
+        if (wire[at + 1] != 0xff)
+          last_media = at;
+        at += 4 + (size_t(wire[at + 2]) << 8 | wire[at + 3]);
+      }
+      full_begin = last_media;
+      for (unsigned i = 0; i < (variant == 4 ? 3u : 1u); ++i)
+        wire.insert(wire.begin() + full_begin, full.begin(), full.end());
+    } else if (variant == 3) {
+      const auto leading = input_test::tlv(0xff, std::vector<uint8_t>(16, 0xff));
+      full_begin = leading.size();
+      wire.insert(wire.begin(), leading.begin(), leading.end());
+    } else if (variant >= 5) {
+      std::vector<uint8_t> converted;
+      for (size_t at = 0; at + 4 <= wire.size();) {
+        const size_t end = at + 4 + (size_t(wire[at + 2]) << 8 | wire[at + 3]);
+        if (wire[at + 1] == 3) {
+          const size_t payload = at + (wire[at + 6] == 0x60 ? 49 : 7);
+          const std::vector<uint8_t> mmtp(wire.begin() + payload, wire.begin() + end);
+          input_test::append(
+              converted, variant == 5 ? mmt_evidence_fixture::compressed(1, at ? 0x21 : 0x20, mmtp)
+                                      : mmt_evidence_fixture::ordinary(variant == 7, mmtp));
+        } else
+          converted.insert(converted.end(), wire.begin() + at, wire.begin() + end);
+        at = end;
+      }
+      wire = std::move(converted);
+    }
+    for (unsigned i = 0; i < 16; ++i)
+      input_test::pad_tlv(wire);
+    fixture::MemorySource primary(wire), independent(wire);
+    auto source = primary.source();
+    KirinoInputConfig primary_config{};
+    primary_config.wait_for_mmt_context = true;
+    primary_config.max_probe_bytes = 1024 * 1024;
+    KirinoInput *input = nullptr;
+    CHECK_EQ(kirino_input_create(&source, &primary_config, &input), KIRINO_OK);
+    KirinoDemuxConfig config{};
+    config.input = input;
+    KirinoDemux *demux = nullptr;
+    CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_OK);
+    KirinoPacket *packet = nullptr;
+    CHECK_EQ(kirino_demux_next(demux, &packet), KIRINO_OK);
+    const auto &sample = packet->mmt_sample;
+    auto other_source = independent.source();
+    KirinoInputConfig ic = primary_config;
+    ic.identity = input->identity;
+    KirinoInput *other = nullptr;
+    CHECK_EQ(kirino_input_create(&other_source, &ic, &other), KIRINO_OK);
+    CHECK_EQ(kirino_input_probe(other), KIRINO_OK);
+    const auto position = primary.position, reads = primary.read_calls, seeks = primary.seek_calls;
+    const auto cursor = input->cursor, prefix_cursor = uint64_t(input->prefix_cursor);
+    const auto prefix = input->prefix;
+    KirinoTransportCapabilities before{};
+    CHECK_EQ(kirino_demux_transport_capabilities(demux, &before), KIRINO_OK);
+    CHECK_EQ(before.save.state, KIRINO_CAPABILITY_PENDING);
+    KirinoResumeRequest request{};
+    KirinoResumeReport report{};
+    KirinoResumeProof *proof = nullptr;
+    const auto status = kirino_demux_prepare_resume(demux, other, &request, &proof, &report);
+    KirinoTransportCapabilities caps{};
+    CHECK_EQ(kirino_demux_transport_capabilities(demux, &caps), KIRINO_OK);
+    std::cerr << "chronology variant=" << variant << " later_header=" << full_begin
+              << " media=" << sample->header.input_range->begin << ".."
+              << sample->header.input_range->end
+              << " timestamp=" << sample->header.source_timing->timestamp_receipt.range.begin
+              << " status=" << status << " reason=" << report.reason << " save=" << caps.save.state;
+    if (proof)
+      std::cerr << " bootstrap=" << kirino_resume_proof_view(proof)->bootstrap_begin;
+    std::cerr << '\n';
+    if (variant == 1) {
+      CHECK_EQ(status, KIRINO_AGAIN);
+      CHECK_EQ(report.reason, KIRINO_RESUME_BOOTSTRAP);
+      CHECK(!proof);
+      CHECK_EQ(caps.save.state, KIRINO_CAPABILITY_PENDING);
+      CHECK_EQ(sample->header.input_range->end, full_begin);
+      CHECK_EQ(sample->header.source_timing->timestamp_receipt.range.begin, 0u);
+    } else {
+      CHECK_EQ(status, KIRINO_OK);
+      CHECK(proof);
+      CHECK_EQ(report.reason, KIRINO_RESUME_ACQUIRED);
+      CHECK_EQ(caps.save.state, KIRINO_CAPABILITY_AVAILABLE);
+      CHECK_EQ(kirino_resume_proof_view(proof)->bootstrap_begin, variant == 3 ? 20u : 0u);
+    }
+    CHECK_EQ(caps.decode.state, before.decode.state);
+    CHECK_EQ(caps.display.state, before.display.state);
+    CHECK_EQ(primary.position, position);
+    CHECK_EQ(primary.read_calls, reads);
+    CHECK_EQ(primary.seek_calls, seeks);
+    CHECK_EQ(input->cursor, cursor);
+    CHECK_EQ(input->prefix_cursor, prefix_cursor);
+    CHECK_EQ(input->prefix, prefix);
+    CHECK(!primary.cancelled);
+    kirino_resume_proof_release(proof);
+    kirino_input_release(other);
+    kirino_packet_release(packet);
+    kirino_demux_destroy(demux);
+    kirino_input_release(input);
+    CHECK_EQ(primary.references, 1);
+    CHECK_EQ(independent.references, 1);
+  }
+}
+
 static void repeated_actual_receipt_keeps_semantics_and_rebased_presentation_is_bound() {
   using namespace kirino::mmt;
   const auto first_wire = valid_wire();
@@ -1123,6 +1241,7 @@ static void real_ring_wrap_and_fresh_parse_after_original_destruction() {
 
 int main() {
   try {
+    chronological_full_header_is_required_before_used_receipts();
     primary_alias_is_rejected_before_io();
     independent_io_certifies_owned_raw_and_preserves_primary();
     refusals_preserve_primary_and_previous_proof();

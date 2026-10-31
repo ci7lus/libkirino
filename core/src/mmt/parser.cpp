@@ -99,7 +99,13 @@ struct Parser::Impl final : aribtlv::Sink {
 
   std::array<HeaderReceipt, 64> header_receipts{};
   size_t header_receipt_count = 0;
-  std::array<RestartReceipt, 64> restart_receipts{};
+
+  struct RestartHistory {
+    RestartReceipt first{}, latest{};
+    std::optional<RestartReceipt> previous;
+  };
+
+  std::array<RestartHistory, 64> restart_receipts{};
   size_t restart_receipt_count = 0;
   Budget budget;
   std::shared_ptr<const Reservation> owner;
@@ -848,16 +854,24 @@ struct Parser::Impl final : aribtlv::Sink {
             header->begin <= snapshot.input_range.begin) {
           auto receipt = std::find_if(
               restart_receipts.begin(), restart_receipts.begin() + restart_receipt_count,
-              [&](const auto &r) { return r.service.value == service.id.value; });
+              [&](const auto &r) { return r.latest.service.value == service.id.value; });
           if (receipt != restart_receipts.begin() + restart_receipt_count ||
               restart_receipt_count < restart_receipts.size()) {
-            if (receipt == restart_receipts.begin() + restart_receipt_count)
+            const RestartReceipt next{service.id,
+                                      context,
+                                      header->begin,
+                                      generation,
+                                      {snapshot.input_range.begin, snapshot.input_range.end}};
+            if (receipt == restart_receipts.begin() + restart_receipt_count) {
               ++restart_receipt_count;
-            *receipt = {service.id,
-                        context,
-                        header->begin,
-                        generation,
-                        {snapshot.input_range.begin, snapshot.input_range.end}};
+              *receipt = {next, next, std::nullopt};
+            } else if (receipt->latest.route_generation != generation ||
+                       receipt->latest.context != context) {
+              *receipt = {next, next, std::nullopt};
+            } else {
+              receipt->previous = receipt->latest;
+              receipt->latest = next;
+            }
           }
         }
         break;
@@ -1212,13 +1226,27 @@ Parser::Parser(KirinoObservationID observation, std::shared_ptr<catalog::Identit
 
 Parser::~Parser() = default;
 
-std::optional<RestartReceipt> Parser::restart_receipt(KirinoServiceID service) const noexcept {
+std::optional<RestartReceipt> Parser::restart_receipt(KirinoServiceID service,
+                                                      uint64_t dependencies_begin) const noexcept {
   const auto end = impl_->restart_receipts.begin() + impl_->restart_receipt_count;
-  const auto found = std::find_if(impl_->restart_receipts.begin(), end,
-                                  [&](const auto &r) { return r.service.value == service.value; });
+  const auto found = std::find_if(impl_->restart_receipts.begin(), end, [&](const auto &r) {
+    return r.latest.service.value == service.value;
+  });
   if (found == end)
-    return {};
-  return *found;
+    return std::nullopt;
+  std::optional<RestartReceipt> selected;
+  const auto consider = [&](const RestartReceipt &receipt) {
+    if (receipt.header_begin <= dependencies_begin &&
+        receipt.mpt_range.begin <= dependencies_begin &&
+        (!selected || std::tie(receipt.header_begin, receipt.mpt_range.begin) >
+                          std::tie(selected->header_begin, selected->mpt_range.begin)))
+      selected = receipt;
+  };
+  consider(found->first);
+  if (found->previous)
+    consider(*found->previous);
+  consider(found->latest);
+  return selected;
 }
 
 void Parser::set_information_sink(InformationSink *sink) noexcept {

@@ -260,15 +260,18 @@ void Index::observe(const Sample &s, const Parser &parser) noexcept {
       w.raw_end = raw_.end;
       w.raw_digest = raw_.value();
     }
-    const auto receipt = parser.restart_receipt(s.configuration->data.description.service);
+    const auto dependencies_begin =
+        std::min({h.input_range->begin, h.source_timing->timestamp_receipt.range.begin,
+                  h.source_timing->extended_timestamp_receipt.range.begin});
+    const auto receipt =
+        parser.restart_receipt(s.configuration->data.description.service, dependencies_begin);
+    if (receipt && receipt->mpt_range.end <= h.input_range->begin)
+      w.bootstrap_begin = receipt->header_begin;
     const auto use_restart = [&](const RawWitnessHash &hash, uint64_t begin, bool valid) {
-      if (valid && begin <= h.input_range->begin &&
-          begin <= h.source_timing->timestamp_receipt.range.begin &&
-          begin <= h.source_timing->extended_timestamp_receipt.range.begin) {
+      if (valid && w.bootstrap_begin && begin <= *w.bootstrap_begin) {
         w.raw_begin = begin;
         w.raw_end = hash.end;
         w.raw_digest = hash.value();
-        w.bootstrap_begin = begin;
       }
     };
     use_restart(previous_restart_raw_, previous_restart_begin_, previous_restart_valid_);
@@ -313,8 +316,6 @@ void Index::observe(const Sample &s, const Parser &parser) noexcept {
     if (receipt) {
       w.mpt_range = receipt->mpt_range;
       w.route_generation = receipt->route_generation;
-      if (!w.raw_end)
-        w.bootstrap_begin = receipt->header_begin;
     }
     for (const auto &flow : root->flows)
       if (flow->context == w.configuration->data.transport.service.context) {
@@ -533,14 +534,14 @@ KirinoStatus Index::resolve(const KirinoResumeRequest &request, KirinoInput &inp
     report.raw_end = raw_end;
     uint64_t bootstrap_end = 0;
     for (const auto &w : expected) {
-      if (w.bootstrap_begin < raw_begin || w.bootstrap_begin > raw_end ||
-          raw_end - w.bootstrap_begin < 4)
+      if (!w.bootstrap_begin || *w.bootstrap_begin < raw_begin || *w.bootstrap_begin > raw_end ||
+          raw_end - *w.bootstrap_begin < 4)
         fail(KIRINO_AGAIN, KIRINO_RESUME_BOOTSTRAP);
-      const auto at = size_t(w.bootstrap_begin - raw_begin);
+      const auto at = size_t(*w.bootstrap_begin - raw_begin);
       operation.consume(4);
       if (raw[at] != 0x7f || raw[at + 1] < 1 || raw[at + 1] > 3)
         fail(KIRINO_AGAIN, KIRINO_RESUME_BOOTSTRAP);
-      const uint64_t end = w.bootstrap_begin + 4 + (uint16_t(raw[at + 2]) << 8 | raw[at + 3]);
+      const uint64_t end = *w.bootstrap_begin + 4 + (uint16_t(raw[at + 2]) << 8 | raw[at + 3]);
       if (end > raw_end || end > w.mpt_range.end)
         fail(KIRINO_AGAIN, KIRINO_RESUME_BOOTSTRAP);
       bootstrap_end = std::max(bootstrap_end, end);
@@ -612,15 +613,17 @@ KirinoStatus Index::resolve(const KirinoResumeRequest &request, KirinoInput &inp
               digest(*actual, &operation) != w.digest)
             fail(KIRINO_SOURCE_CHANGED, KIRINO_RESUME_CHANGED);
           const auto replay_root = replay.information();
-          bool mpt = false, flow = !w.has_flow;
-          for (const auto &e : replay_root->mpt_evidence)
-            if (e->service == w.configuration->data.transport.service &&
-                e->input_range == w.mpt_range)
-              mpt = true;
+          bool flow = !w.has_flow;
           for (const auto &e : replay_root->flows)
             if (e->context == w.configuration->data.transport.service.context && e->flow == w.flow)
               flow = true;
-          if (!mpt || !flow)
+          const auto &timing = *actual->header.source_timing;
+          const auto receipt = replay.restart_receipt(
+              actual->configuration->data.description.service,
+              std::min({actual->header.input_range->begin, timing.timestamp_receipt.range.begin,
+                        timing.extended_timestamp_receipt.range.begin}));
+          if (!flow || !receipt || receipt->header_begin != w.bootstrap_begin ||
+              receipt->mpt_range != w.mpt_range)
             fail(KIRINO_AGAIN, KIRINO_RESUME_BOOTSTRAP);
           const auto kind = w.configuration->data.description.kind;
           InitializationWork work{};
@@ -736,7 +739,7 @@ KirinoStatus Index::resolve(const KirinoResumeRequest &request, KirinoInput &inp
       view.media_begin = std::min(view.media_begin, w.header.input_range->begin);
       view.media_end = std::max(view.media_end, w.header.input_range->end);
     }
-    view.bootstrap_begin = chosen->bootstrap_begin;
+    view.bootstrap_begin = *chosen->bootstrap_begin;
     view.bootstrap_end = bootstrap_end;
     view.original_pts = chosen->header.pts;
     view.replay_pts = replay_pts[0];

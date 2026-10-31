@@ -54,6 +54,7 @@ public:
   Diagnostics diagnostics() const;
   uint64_t native_epoch() const noexcept;
   const catalog::Identities *identity_registry() const noexcept;
-  std::optional<RestartReceipt> restart_receipt(KirinoServiceID) const noexcept;
+  std::optional<RestartReceipt>
+  restart_receipt(KirinoServiceID, uint64_t dependencies_begin = UINT64_MAX) const noexcept;
 };
 } // namespace kirino::mmt

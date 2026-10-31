@@ -1,36 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "storage.hpp"
 #include "api/status_boundary.hpp"
+#include "reservation_allocator.hpp"
 #include <algorithm>
 #include <cassert>
 #include <limits>
 
 namespace kirino::mmt {
-namespace {
-template <class T> struct OwnerAllocator {
-  using value_type = T;
-  std::shared_ptr<Reservation> owner;
-
-  explicit OwnerAllocator(std::shared_ptr<Reservation> value) : owner(std::move(value)) {}
-
-  template <class U> OwnerAllocator(const OwnerAllocator<U> &other) : owner(other.owner) {}
-
-  T *allocate(size_t count) {
-    if (count > 256 / sizeof(T))
-      throw api::Error{KIRINO_LIMIT};
-    return std::allocator<T>{}.allocate(count);
-  }
-
-  void deallocate(T *pointer, size_t count) noexcept {
-    std::allocator<T>{}.deallocate(pointer, count);
-  }
-
-  template <class U> bool operator==(const OwnerAllocator<U> &other) const noexcept {
-    return owner == other.owner;
-  }
-};
-} // namespace
-
 struct ParserStorage::Block {
   void *base;
   size_t size, alignment, charge;
@@ -58,7 +34,7 @@ KirinoStatus ParserStorage::create(Budget &budget, std::shared_ptr<ParserStorage
     auto reservation = budget.reserve_parser_storage(owner_bytes);
     out = std::shared_ptr<ParserStorage>(
         new ParserStorage(budget, reservation, capacity, budget.limits().max_parser_allocations),
-        std::default_delete<ParserStorage>{}, OwnerAllocator<ParserStorage>{reservation});
+        std::default_delete<ParserStorage>{}, ReservationAllocator<ParserStorage>{reservation});
     return KIRINO_OK;
   });
 }

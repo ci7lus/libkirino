@@ -50,7 +50,7 @@
         "--enable-demuxer=mpegts,aac,mov",
         "--enable-decoder=mpeg2video,h264,aac,hevc,aac_latm",
         "--enable-parser=mpegvideo,h264,aac,hevc,aac_latm",
-        "--enable-bsf=extract_extradata",
+        "--enable-bsf=extract_extradata,hevc_metadata",
         "--enable-protocol=file",
         "--enable-videotoolbox",
         "--enable-hwaccel=h264_videotoolbox,mpeg2_videotoolbox,hevc_videotoolbox",

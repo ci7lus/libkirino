@@ -100,8 +100,9 @@ KirinoStatus KirinoCaption::advance(KirinoTime at) {
   watermark = at;
   for (auto &items : timeline)
     while (items.size() > 1 && items[1]->caption->pts <= pts) {
-      retained -= items.front()->reservation->documents;
+      auto front = std::move(items.front());
       items.pop_front();
+      forget(*front);
       ++content_revision;
     }
   return KIRINO_OK;
@@ -201,8 +202,11 @@ KirinoStatus KirinoCaption::select(const KirinoCaptionSelection &selection, Kiri
   v.time_basis = doc.time_basis;
   v.end = {end, 1000, config.epoch, end != INT64_MAX};
   v.language = caption.iso6392_language_code;
-  v.state =
-      pts >= end || caption.regions.empty() ? KIRINO_CAPTION_ABSENT : KIRINO_CAPTION_AVAILABLE;
+  // A B62 cue showing only a resolved background image is available too.
+  const bool visible =
+      !caption.regions.empty() ||
+      (doc.b62 && kirino::caption::b62_background_at(*doc.b62->value, caption.pts));
+  v.state = pts >= end || !visible ? KIRINO_CAPTION_ABSENT : KIRINO_CAPTION_AVAILABLE;
   if (v.state == KIRINO_CAPTION_AVAILABLE) {
     v.text = caption.text.data();
     v.text_size = caption.text.size();

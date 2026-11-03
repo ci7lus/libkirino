@@ -12,6 +12,14 @@
 #include <memory>
 
 namespace kirino::caption {
+// The sidecar of one B62 document (ruby, font faces, audio, backgrounds and
+// their resolved resource bytes). Every cue of that document shares it and
+// it is charged once, independent of how many cues or snapshots hold it.
+struct B62Sidecar {
+  std::shared_ptr<const aribcaption::B62DocumentSidecar> value;
+  std::unique_ptr<Charge> reservation;
+};
+
 struct Document {
   std::shared_ptr<Charge> reservation;
   uint64_t serial = 0;
@@ -20,11 +28,15 @@ struct Document {
   KirinoCaptionTimeBasis time_basis = KIRINO_CAPTION_TIME_PES;
   int64_t start_lower = 0, start_upper = 0;
   std::shared_ptr<const aribcaption::Caption> caption;
+  std::shared_ptr<const B62Sidecar> b62;
 };
 
 bool milliseconds(KirinoTime, int64_t &) noexcept;
 size_t charge(const aribcaption::Caption &, int32_t max_width = 1920,
               int32_t max_height = 1080) noexcept;
+size_t charge(const aribcaption::B62DocumentSidecar &) noexcept;
+// True when a resolved background image of the sidecar is shown at pts.
+bool b62_background_at(const aribcaption::B62DocumentSidecar &, int64_t pts) noexcept;
 } // namespace kirino::caption
 
 struct KirinoCaptionSnapshot {
@@ -109,6 +121,7 @@ struct KirinoCaption {
   KirinoStatus publish_ready(const KirinoCaptionFeedClock *);
   std::optional<ResolvedTime> resolve_time(const Pending &, const KirinoCaptionFeedClock *) const;
   void reset(uint64_t);
+  void forget(const kirino::caption::Document &);
   std::unique_ptr<aribcaption::Decoder> stage(const kirino_b24::State &, uint8_t);
 
   uint32_t kind() const { return config.plane == KIRINO_CAPTION_PLANE_SUPERIMPOSE ? 1 : 0; }

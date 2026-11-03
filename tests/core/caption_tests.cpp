@@ -2,6 +2,7 @@
 #include "caption/caption_internal.hpp"
 #include "caption_fixture.hpp"
 #include "clock_fixture.hpp"
+#include "mmt/sample.hpp"
 #include "timing/clock_map.hpp"
 #include <functional>
 #include <future>
@@ -1628,6 +1629,278 @@ static void caption_formats_are_profile_scoped() {
   }
 }
 
+// Synthetic ARIB STD-B62 access units: one TTML document plus same-unit
+// subsample resources, carried as an MMT sample like the demuxer emits.
+namespace b62 {
+struct Resource {
+  uint8_t subsample, data_type;
+  Bytes bytes;
+};
+
+struct Unit {
+  kirino::mmt::Budget budget;
+  std::shared_ptr<const kirino::mmt::TrackConfiguration> configuration;
+  std::shared_ptr<const kirino::mmt::Sample> sample;
+  KirinoPacket packet;
+};
+
+std::unique_ptr<Unit> unit(const std::string &ttml, std::vector<Resource> resources = {},
+                           int64_t pts = 0) {
+  auto u = std::make_unique<Unit>();
+  kirino::mmt::TrackConfiguration::View view{};
+  auto &d = view.description;
+  d.track = {{20}, 42};
+  d.service = {{20}, 7};
+  d.observation = {{20}, 3};
+  d.revision = 1;
+  d.codec = KIRINO_CODEC_B62;
+  d.kind = KIRINO_MEDIA_CAPTION;
+  d.framing = KIRINO_PAYLOAD_B62_NATIVE;
+  d.caption_format = KIRINO_CAPTION_FORMAT_B62;
+  d.time_base_num = 1;
+  d.time_base_den = 1000;
+  kirino::mmt::SubtitleConfiguration subtitle{};
+  subtitle.operation_mode = 1; // segment
+  d.subtitle = subtitle;
+  view.context = kirino::mmt::HcfbContext{1};
+  const std::array<uint8_t, 2> package{0, 3}, asset{0, 4};
+  view.package = package;
+  view.asset = asset;
+  CHECK_EQ(kirino::mmt::TrackConfiguration::copy(view, u->budget, u->configuration), KIRINO_OK);
+  kirino::mmt::Sample::Header header{};
+  header.observation = d.observation;
+  header.track = d.track;
+  header.configuration_revision = 1;
+  header.epoch = 3;
+  header.pts = {pts, 1000, 3, true};
+  std::vector<kirino::mmt::Sample::ResourceView> views;
+  for (const auto &r : resources)
+    views.push_back({r.subsample, r.data_type, r.bytes});
+  const Bytes payload(ttml.begin(), ttml.end());
+  CHECK_EQ(
+      kirino::mmt::Sample::copy(header, u->configuration, {payload, views}, u->budget, u->sample),
+      KIRINO_OK);
+  auto &p = u->packet.view;
+  p.codec = KIRINO_CODEC_B62;
+  p.epoch = 0;
+  p.pts = {pts, 1000, 0, true};
+  p.payload = u->sample->payload.data();
+  p.payload_size = u->sample->payload.size();
+  u->packet.mmt_sample = u->sample;
+  return u;
+}
+
+Caption store(KirinoCaptionBudget *budget = nullptr) {
+  KirinoCaptionConfig config{};
+  config.format = KIRINO_CAPTION_FORMAT_B62;
+  config.plane = KIRINO_CAPTION_PLANE_CAPTION;
+  config.budget = budget;
+  return create(&config);
+}
+
+using Snapshot = std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)>;
+
+Snapshot select(KirinoCaption *c, int64_t at) {
+  KirinoCaptionSnapshot *s = nullptr;
+  CHECK_EQ(kirino_caption_select(c, nullptr, {at, 1000, 0, true}, &s), KIRINO_OK);
+  return {s, kirino_caption_snapshot_release};
+}
+
+KirinoCaptionState state(KirinoCaption *c, int64_t at) {
+  return kirino_caption_snapshot_view(select(c, at).get())->state;
+}
+
+KirinoStatus render(KirinoCaptionSnapshot *s, int w, int h, Image &out) {
+  KirinoCaptionRenderer *r = nullptr;
+  CHECK_EQ(kirino_caption_renderer_create(nullptr, &r), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionRenderer, decltype(&kirino_caption_renderer_destroy)> owned(
+      r, kirino_caption_renderer_destroy);
+  KirinoCaptionRenderRequest request{};
+  request.width = w;
+  request.height = h;
+  KirinoCaptionImage *image = nullptr;
+  auto status = kirino_caption_snapshot_render(r, s, &request, &image);
+  out.reset(image);
+  return status;
+}
+
+// 1x1 opaque blue PNG.
+const Bytes blue_png{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+                     0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+                     0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+                     0x0d, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0x60, 0x60, 0xf8, 0xff,
+                     0x1f, 0x00, 0x03, 0x02, 0x01, 0xff, 0x1d, 0x72, 0x64, 0xd4, 0x00, 0x00,
+                     0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+const std::string head =
+    R"(<tt xmlns="http://www.w3.org/ns/ttml" xmlns:tts="http://www.w3.org/ns/ttml#styling"
+ xmlns:ttp="http://www.w3.org/ns/ttml#parameter" xmlns:arib-tt="http://www.arib.or.jp/ns/arib-tt"
+ xmlns:smpte="http://www.smpte-ra.org/schemas/2052-1/2013/smpte-tt" xml:lang="ja" )";
+} // namespace b62
+
+// Ruby text renders with the document's sidecar, which every cue of the
+// document shares and the budget charges once.
+static void b62_ruby_sidecar_is_shared_and_charged_once() {
+  KirinoCaptionBudget *budget = nullptr;
+  CHECK_EQ(kirino_caption_budget_create(nullptr, &budget), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionBudget, decltype(&kirino_caption_budget_release)> owned(
+      budget, kirino_caption_budget_release);
+  auto c = b62::store(budget);
+  const auto base = kirino_caption_budget_usage(budget).document_bytes;
+  auto u = b62::unit(b62::head + R"(ttp:extent="1920px 1080px">
+ <head><layout><region xml:id="r" tts:origin="100px 700px" tts:extent="1700px 300px"/></layout></head>
+ <body><div>
+  <p region="r" begin="0s" end="2s"><span xml:id="base">本文</span><span arib-tt:ruby="base">ほんぶん</span></p>
+  <p region="r" begin="2s" end="4s">次の字幕</p>
+ </div></body></tt>)");
+  CHECK_EQ(kirino_caption_feed_at(c.get(), &u->packet, nullptr), KIRINO_OK);
+  const auto &items = c->timeline[0];
+  CHECK_GT(items.size(), 1u);
+  const auto sidecar = items.front()->b62;
+  CHECK(sidecar && sidecar->value);
+  size_t cues = 0;
+  for (const auto &doc : items) {
+    CHECK(doc->b62 == sidecar);
+    cues += doc->reservation->documents;
+  }
+  CHECK_EQ(kirino_caption_budget_usage(budget).document_bytes - base,
+           cues + sidecar->reservation->documents);
+  CHECK_EQ(c->retained, cues + sidecar->reservation->documents);
+  const auto &ruby = sidecar->value->ruby_associations();
+  CHECK_EQ(ruby.size(), 1u);
+  CHECK(ruby[0].annotation_text == "ほんぶん");
+  CHECK(ruby[0].target_text == "本文");
+  {
+    auto s = b62::select(c.get(), 500);
+    const auto &v = *kirino_caption_snapshot_view(s.get());
+    CHECK_EQ(v.state, KIRINO_CAPTION_AVAILABLE);
+    CHECK(std::string(v.text, v.text_size).find("本文") != std::string::npos);
+    CHECK(v.text_complete);
+    CHECK(s->document->b62 == sidecar);
+    const auto &regions = s->document->caption->regions;
+    CHECK(std::any_of(regions.begin(), regions.end(), [](auto &r) { return r.is_ruby; }));
+    Image image(nullptr, kirino_caption_image_release);
+    CHECK_EQ(b62::render(s.get(), 1920, 1080, image), KIRINO_OK);
+    CHECK_GT(kirino_caption_image_view(image.get())->region_count, 0u);
+    // The re-sent document publishes nothing new and adds no sidecar charge.
+    const auto revision = c->content_revision;
+    const auto retained = c->retained;
+    CHECK_EQ(kirino_caption_feed_at(c.get(), &u->packet, nullptr), KIRINO_OK);
+    CHECK_EQ(c->content_revision, revision);
+    CHECK_EQ(c->retained, retained);
+    // Advancing past every shared cue but the last keeps the sidecar charged.
+    const auto before = items.size();
+    CHECK_EQ(kirino_caption_advance(c.get(), {2000, 1000, 0, true}), KIRINO_OK);
+    CHECK_GT(before, items.size());
+    size_t remaining = 0;
+    for (const auto &doc : items)
+      remaining += doc->reservation->documents;
+    CHECK_EQ(c->retained, remaining + sidecar->reservation->documents);
+  }
+  kirino_caption_reset(c.get(), 0);
+  CHECK_EQ(c->retained, 0u);
+  CHECK(sidecar.use_count() == 1);
+  // The test's own reference keeps the one charge until released.
+  CHECK_EQ(kirino_caption_budget_usage(budget).document_bytes - base,
+           sidecar->reservation->documents);
+}
+
+// Background images are cues of their own: an image-only cue is available
+// with empty, incomplete text, and renders its PNG/SVG resource in place.
+static void b62_background_image_only_cues_render() {
+  const std::string svg =
+      R"(<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"><rect width="30" height="20" fill="#00ff00"/></svg>)";
+  auto u = b62::unit(b62::head + R"(ttp:extent="100px 100px">
+ <head><layout><region xml:id="png" tts:origin="10px 20px" tts:extent="20px 10px"/>
+  <region xml:id="svg" tts:origin="40px 50px" tts:extent="30px 20px"/></layout></head>
+ <body><div><div region="png" begin="0s" end="1s" smpte:backgroundImage="subt://1"/>
+  <div region="svg" begin="1s" end="2s" smpte:backgroundImage="subt://2"/></div></body></tt>)",
+                     {{1, 1, b62::blue_png}, {2, 2, Bytes(svg.begin(), svg.end())}});
+  auto c = b62::store();
+  CHECK_EQ(kirino_caption_feed_at(c.get(), &u->packet, nullptr), KIRINO_OK);
+
+  struct Expect {
+    int64_t at;
+    int x, y, w, h;
+    uint8_t r, g, b;
+  };
+
+  for (const auto &e :
+       {Expect{0, 10, 20, 20, 10, 0, 0, 255}, Expect{1500, 40, 50, 30, 20, 0, 255, 0}}) {
+    auto s = b62::select(c.get(), e.at);
+    const auto &v = *kirino_caption_snapshot_view(s.get());
+    CHECK_EQ(v.state, KIRINO_CAPTION_AVAILABLE);
+    CHECK_EQ(v.text_size, 0u);
+    CHECK(!v.text_complete);
+    Image image(nullptr, kirino_caption_image_release);
+    CHECK_EQ(b62::render(s.get(), 100, 100, image), KIRINO_OK);
+    const auto &iv = *kirino_caption_image_view(image.get());
+    CHECK_EQ(iv.region_count, 1u);
+    const auto &region = iv.regions[0];
+    CHECK_EQ(region.x, e.x);
+    CHECK_EQ(region.y, e.y);
+    CHECK_EQ(region.width, e.w);
+    CHECK_EQ(region.height, e.h);
+    CHECK_EQ(region.rgba[0], e.r);
+    CHECK(region.rgba[1] >= (e.g ? 254 : 0));
+    CHECK_EQ(region.rgba[2], e.b);
+    CHECK_EQ(region.rgba[3], 255);
+  }
+  CHECK_EQ(b62::state(c.get(), 2500), KIRINO_CAPTION_ABSENT);
+  // A PNG whose declared size exceeds the image budget is refused before decode.
+  Bytes huge = b62::blue_png;
+  huge[16] = huge[20] = 0;
+  huge[17] = huge[21] = 0;
+  huge[18] = huge[22] = 0x40;
+  huge[19] = huge[23] = 0;
+  auto large = b62::unit(b62::head + R"(ttp:extent="100px 100px">
+ <head><layout><region xml:id="png" tts:origin="10px 20px" tts:extent="20px 10px"/></layout></head>
+ <body><div region="png" begin="0s" end="1s" smpte:backgroundImage="subt://1"/></body></tt>)",
+                         {{1, 1, huge}});
+  auto limited = b62::store();
+  CHECK_EQ(kirino_caption_feed_at(limited.get(), &large->packet, nullptr), KIRINO_OK);
+  auto s = b62::select(limited.get(), 0);
+  CHECK_EQ(kirino_caption_snapshot_view(s.get())->state, KIRINO_CAPTION_AVAILABLE);
+  Image image(nullptr, kirino_caption_image_release);
+  CHECK_EQ(b62::render(s.get(), 100, 100, image), KIRINO_LIMIT);
+}
+
+// Only same-unit subt:// resources resolve. Network, file, cross-unit and
+// entity references are never fetched, so such a cue shows nothing.
+static void b62_external_references_are_refused() {
+  auto u = b62::unit(b62::head + R"(ttp:extent="100px 100px">
+ <head><layout><region xml:id="box" tts:origin="10px 20px" tts:extent="20px 10px"/></layout></head>
+ <body><div>
+  <div region="box" begin="0s" end="1s" smpte:backgroundImage="http://example.invalid/a.png"/>
+  <div region="box" begin="1s" end="2s" smpte:backgroundImage="file:///etc/hosts"/>
+  <div region="box" begin="2s" end="3s" smpte:backgroundImage="subt://9"/>
+  <div region="box" begin="3s" end="4s" smpte:backgroundImage="subt://1"/>
+ </div></body></tt>)",
+                     {{1, 6, Bytes{'<', 's', 'v', 'g', '/', '>'}}});
+  auto c = b62::store();
+  CHECK_EQ(kirino_caption_feed_at(c.get(), &u->packet, nullptr), KIRINO_OK);
+  CHECK(!c->timeline[0].empty());
+  CHECK_EQ(c->timeline[0].front()->b62->value->background_images().size(), 4u);
+  for (const auto &doc : c->timeline[0]) {
+    CHECK(doc->b62);
+    for (const auto &image : doc->b62->value->background_images())
+      CHECK(!image.source.resolved ||
+            image.source.resolved->kind == aribcaption::B62ResourceKind::kUnknown);
+  }
+  for (int64_t at : {500, 1500, 2500, 3500})
+    CHECK_EQ(b62::state(c.get(), at), KIRINO_CAPTION_ABSENT);
+  // An external entity is not expanded into caption text.
+  auto entity =
+      b62::unit(R"(<?xml version="1.0"?><!DOCTYPE tt [<!ENTITY x SYSTEM "file:///etc/hosts">]>)" +
+                b62::head + R"(><body><div><p begin="0s" end="1s">a&x;b</p></div></body></tt>)");
+  auto e = b62::store();
+  const auto status = kirino_caption_feed_at(e.get(), &entity->packet, nullptr);
+  std::cerr << "B62 external entity document status=" << int(status)
+            << " cues=" << e->timeline[0].size() << '\n';
+  CHECK(status == KIRINO_OK || status == KIRINO_INVALID_DATA);
+  for (const auto &doc : e->timeline[0])
+    CHECK(doc->caption->text.find("localhost") == std::string::npos);
+}
+
 int main() {
   int failures = 0;
   for (auto &[name, test] : std::vector<std::pair<const char *, std::function<void()>>>{
@@ -1690,7 +1963,11 @@ int main() {
            {"clear_releases_history", clear_releases_history},
            {"partial_context_limit", partial_context_limit},
            {"replacement_fragment_time", replacement_fragment_time},
-           {"oversized_character", oversized_character}}) {
+           {"oversized_character", oversized_character},
+           {"b62_ruby_sidecar_is_shared_and_charged_once",
+            b62_ruby_sidecar_is_shared_and_charged_once},
+           {"b62_background_image_only_cues_render", b62_background_image_only_cues_render},
+           {"b62_external_references_are_refused", b62_external_references_are_refused}}) {
     try {
       test();
       std::cout << "PASS " << name << '\n';

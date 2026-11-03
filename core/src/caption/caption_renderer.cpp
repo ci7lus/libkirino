@@ -116,11 +116,53 @@ KirinoStatus KirinoCaptionRenderer::render(const KirinoCaptionSnapshot &snapshot
       return KIRINO_LIMIT;
     estimate += size_t(bytes);
   }
+  // B62 background images shown at this cue add their scaled boxes to the
+  // output, and a PNG is first decoded at its own size.
+  const auto &b62 = snapshot.document->b62;
+  size_t images = caption.regions.size(), transient = 0;
+  if (b62) {
+    for (const auto &image : b62->value->background_images()) {
+      if (!image.source.resolved || image.begin_pts == PTS_NOPTS || image.begin_pts > caption.pts ||
+          (image.end_pts && caption.pts >= *image.end_pts))
+        continue;
+      const auto &box = image.layout_box;
+      if (box.width < 0 || box.height < 0)
+        return KIRINO_INVALID_DATA;
+      auto bw = uint64_t(std::ceil(double(box.width) * vw / caption.plane_width)) + 32;
+      auto bh = uint64_t(std::ceil(double(box.height) * vh / caption.plane_height)) + 32;
+      auto bytes = bw * bh * 4;
+      if (bytes > image_limit || estimate > image_limit - bytes)
+        return KIRINO_LIMIT;
+      estimate += size_t(bytes);
+      ++images;
+      const auto &blob = *image.source.resolved;
+      if (blob.kind == B62ResourceKind::kPNGImage) {
+        const auto *png = blob.bytes.get();
+        if (!png || png->size() < 24 || std::memcmp(png->data() + 12, "IHDR", 4))
+          return KIRINO_INVALID_DATA;
+        auto be32 = [&](size_t at) {
+          return uint64_t(png->at(at)) << 24 | uint64_t(png->at(at + 1)) << 16 |
+                 uint64_t(png->at(at + 2)) << 8 | uint64_t(png->at(at + 3));
+        };
+        const auto pw = be32(16), ph = be32(20);
+        if (pw > 16384 || ph > 16384) // the dependency's dimension bound
+          return KIRINO_INVALID_DATA;
+        auto decoded = pw * ph * 4;
+        if (decoded > image_limit || transient > image_limit - decoded)
+          return KIRINO_LIMIT;
+        transient += size_t(decoded);
+      }
+    }
+    if (transient > image_limit - estimate)
+      return KIRINO_LIMIT;
+  }
+  // The renderer holds the shared sidecar, not a copy; its font and image
+  // caches derive from the sidecar's resources and are bounded by them.
   auto workspace = std::make_unique<kirino::caption::Charge>(
-      budget, snapshot.document->reservation->documents, 0, estimate);
+      budget, snapshot.document->reservation->documents + (b62 ? b62->reservation->documents : 0),
+      0, estimate + transient);
   out.payload_reservation = std::make_unique<kirino::caption::Charge>(
-      budget, 2 * caption.regions.size() * (sizeof(KirinoCaptionRegionView) + sizeof(Image)), 0,
-      estimate);
+      budget, 2 * images * (sizeof(KirinoCaptionRegionView) + sizeof(Image)), 0, estimate);
 
   struct Flush {
     Renderer &renderer;
@@ -141,8 +183,20 @@ KirinoStatus KirinoCaptionRenderer::render(const KirinoCaptionSnapshot &snapshot
       return KIRINO_INVALID_DATA;
     applied_fonts = families;
   }
-  if (!renderer.SetFrameSize(w, h) || !renderer.SetMargins(vy, h - vy - vh, vx, w - vx - vw) ||
-      !renderer.AppendCaption(caption))
+  if (!renderer.SetFrameSize(w, h) || !renderer.SetMargins(vy, h - vy - vh, vx, w - vx - vw))
+    return KIRINO_INVALID_DATA;
+  // Only the selected cue is submitted, with its document's shared sidecar
+  // (ruby, font faces, backgrounds); competing cues are not appended.
+  bool appended = false;
+  if (b62) {
+    B62DocumentDecodeResult submission;
+    submission.captions.push_back(caption);
+    submission.sidecar = b62->value;
+    appended = renderer.AppendB62Document(std::move(submission));
+  } else {
+    appended = renderer.AppendCaption(caption);
+  }
+  if (!appended)
     return KIRINO_INVALID_DATA;
   auto status = renderer.Render(caption.pts, out.result);
   out.view.missing_font_families = missing_families;

@@ -58,9 +58,103 @@ size_t charge(const Caption &c, int32_t max_width, int32_t max_height) noexcept 
   }
   return total;
 }
+
+// Counts the sidecar graph as the decoder allocated it: element vectors,
+// their strings and each distinct resource blob with its shared bytes.
+size_t charge(const B62DocumentSidecar &sidecar) noexcept {
+  size_t total = sizeof(B62DocumentSidecar) + sizeof(B62Sidecar) + 256;
+  bool overflow = false;
+  auto add = [&](size_t n) {
+    if (n > SIZE_MAX - total)
+      overflow = true;
+    else
+      total += n;
+  };
+  auto elements = [&](size_t count, size_t size) {
+    if (count > SIZE_MAX / size)
+      overflow = true;
+    else
+      add(count * size);
+  };
+  std::vector<const B62ResourceBlob *> blobs;
+  auto reference = [&](const B62ResourceReference &r) {
+    add(r.uri.capacity());
+    const auto *blob = r.resolved.get();
+    if (!blob || std::find(blobs.begin(), blobs.end(), blob) != blobs.end())
+      return;
+    blobs.push_back(blob);
+    add(sizeof(B62ResourceBlob) + 64 + blob->mime_type.capacity());
+    if (blob->bytes)
+      add(sizeof(std::vector<uint8_t>) + 64 + blob->bytes->capacity());
+  };
+  const auto &ruby = sidecar.ruby_associations();
+  elements(ruby.capacity(), sizeof(B62RubyAssociation));
+  for (const auto &r : ruby)
+    for (const auto *text : {&r.annotation_id, &r.target_id, &r.annotation_text, &r.target_text})
+      add(text->capacity());
+  const auto &fonts = sidecar.font_faces();
+  elements(fonts.capacity(), sizeof(B62FontFace));
+  for (const auto &f : fonts) {
+    add(f.id.capacity());
+    add(f.family.capacity());
+    add(f.unicode_range.capacity());
+    elements(f.sources.capacity(), sizeof(B62FontSource));
+    for (const auto &source : f.sources)
+      reference(source.resource);
+  }
+  const auto &audio = sidecar.audio_cues();
+  elements(audio.capacity(), sizeof(B62AudioCue));
+  for (const auto &a : audio) {
+    add(a.owner_id.capacity());
+    add(a.id.capacity());
+    reference(a.source);
+  }
+  const auto &images = sidecar.background_images();
+  elements(images.capacity(), sizeof(B62BackgroundImage));
+  for (const auto &i : images) {
+    add(i.owner_id.capacity());
+    reference(i.source);
+  }
+  return overflow ? SIZE_MAX : total;
+}
+
+bool b62_background_at(const B62DocumentSidecar &sidecar, int64_t pts) noexcept {
+  for (const auto &image : sidecar.background_images())
+    if (image.source.resolved &&
+        (image.source.resolved->kind == B62ResourceKind::kPNGImage ||
+         image.source.resolved->kind == B62ResourceKind::kSVGImage) &&
+        image.begin_pts != PTS_NOPTS && image.begin_pts <= pts &&
+        (!image.end_pts || pts < *image.end_pts))
+      return true;
+  return false;
+}
 } // namespace kirino::caption
 
 namespace {
+// ARIB STD-B60 subtitle subsample data_type: 1 PNG, 2 SVG, 3 PCM (AIFF-C),
+// 4 MP3, 5 AAC, 6 SVG font, 7 WOFF font. Only the transported type is named
+// here; the decoder's resolver decides which reference may use a resource.
+const char *b62_mime_type(uint8_t data_type) noexcept {
+  switch (data_type) {
+  case 1:
+    return "image/png";
+  case 2:
+    return "image/svg+xml";
+  case 3:
+    return "audio/aiff";
+  case 4:
+    return "audio/mpeg";
+  case 5:
+    return "audio/aac";
+  case 6:
+    return "font/svg"; // never an SVG image for a background
+  case 7:
+    return "font/woff";
+  default:
+    return nullptr;
+  }
+}
+
 size_t context_cost(const kirino_b24::State &state) {
   size_t decoders = 0;
   for (unsigned i = 0; i < state.catalog.language_count; ++i)
@@ -391,15 +485,23 @@ KirinoStatus KirinoCaption::feed_b62(const KirinoPacket &packet) {
   std::vector<B62ResourceView> resources;
   resources.reserve(sample.resources.size());
   for (const auto &r : sample.resources)
-    resources.push_back({r.subsample_number, r.bytes.data(), r.bytes.size(), nullptr});
+    resources.push_back(
+        {r.subsample_number, r.bytes.data(), r.bytes.size(), b62_mime_type(r.data_type)});
+  // Resources resolve only within this access unit; a subt:// reference to
+  // another unit, and any network, file or entity reference, stays unresolved.
   const B62ResourceContextView context_view{0, resources.data(), resources.size()};
-  B62DecodeResult decoded;
-  const auto status = b62->Decode(p.payload, p.payload_size, options, context_view, decoded);
+  B62DocumentDecodeResult decoded;
+  const auto status =
+      b62->DecodeDocument(p.payload, p.payload_size, options, context_view, decoded);
   if (status == B62DecodeStatus::kError)
     return KIRINO_INVALID_DATA;
   if (status != B62DecodeStatus::kGotCaption)
     return KIRINO_OK;
   auto &items = timeline[0];
+  const auto *sidecar = decoded.sidecar.get();
+  auto image_at = [](const B62DocumentSidecar *s, int64_t pts) {
+    return s && kirino::caption::b62_background_at(*s, pts);
+  };
   // Admit the whole result or none of it. A repeated document yields cues
   // equal to published ones; a cue without a resolvable time stays unpublished.
   std::vector<std::pair<Caption *, size_t>> admitted;
@@ -407,10 +509,12 @@ KirinoStatus KirinoCaption::feed_b62(const KirinoPacket &packet) {
   for (auto &caption : decoded.captions) {
     if (caption.pts == PTS_NOPTS)
       continue;
+    const bool image = image_at(sidecar, caption.pts);
     if (std::any_of(items.begin(), items.end(), [&](const auto &d) {
-          return d->caption->pts == caption.pts &&
-                 d->caption->wait_duration == caption.wait_duration &&
-                 d->caption->text == caption.text;
+          const auto &c = *d->caption;
+          return c.pts == caption.pts && c.wait_duration == caption.wait_duration &&
+                 c.text == caption.text && c.regions.size() == caption.regions.size() &&
+                 image == image_at(d->b62 ? d->b62->value.get() : nullptr, c.pts);
         }))
       continue;
     const auto size = kirino::caption::charge(caption, 7680, 4320);
@@ -419,19 +523,39 @@ KirinoStatus KirinoCaption::feed_b62(const KirinoPacket &packet) {
     bytes += size;
     admitted.emplace_back(&caption, size);
   }
+  if (admitted.empty())
+    return KIRINO_OK;
+  // The admitted cues share the document's sidecar, charged once here.
+  size_t sidecar_bytes = 0;
+  if (sidecar) {
+    sidecar_bytes = kirino::caption::charge(*sidecar);
+    if (sidecar_bytes > config.max_retained_bytes - bytes)
+      return KIRINO_LIMIT;
+  }
+  bytes += sidecar_bytes;
   if (pending.size() + items.size() + admitted.size() > config.max_captions ||
       bytes > config.max_retained_bytes || retained > config.max_retained_bytes - bytes ||
       serial > UINT64_MAX - admitted.size())
     return KIRINO_LIMIT;
+  std::shared_ptr<kirino::caption::B62Sidecar> shared;
+  if (sidecar) {
+    shared = std::make_shared<kirino::caption::B62Sidecar>();
+    shared->reservation = std::make_unique<kirino::caption::Charge>(budget, sidecar_bytes);
+    shared->value = std::move(decoded.sidecar);
+  }
   std::vector<std::shared_ptr<kirino::caption::Document>> documents;
   for (auto [caption, size] : admitted) {
     auto doc = std::make_shared<kirino::caption::Document>();
     doc->reservation = std::make_shared<kirino::caption::Charge>(budget, size);
     doc->start_lower = doc->start_upper = caption->pts;
-    doc->text_complete = !(caption->flags & kCaptionFlagsIncompleteText);
+    // A cue without text regions, such as an image-only cue, has no complete text.
+    doc->text_complete =
+        !(caption->flags & kCaptionFlagsIncompleteText) && !caption->regions.empty();
     doc->caption = std::make_shared<const Caption>(std::move(*caption));
+    doc->b62 = shared;
     documents.push_back(std::move(doc));
   }
+  retained += sidecar_bytes;
   for (auto &doc : documents) {
     doc->serial = ++serial;
     retained += doc->reservation->documents;
@@ -443,6 +567,19 @@ KirinoStatus KirinoCaption::feed_b62(const KirinoPacket &packet) {
   if (!documents.empty())
     ++content_revision;
   return KIRINO_OK;
+}
+
+// Releases a document leaving the timeline from the store's retained bytes;
+// its B62 sidecar leaves with the last timeline cue that shares it.
+void KirinoCaption::forget(const kirino::caption::Document &doc) {
+  retained -= doc.reservation->documents;
+  if (!doc.b62)
+    return;
+  for (const auto &items : timeline)
+    for (const auto &other : items)
+      if (other->b62 == doc.b62)
+        return;
+  retained -= doc.b62->reservation->documents;
 }
 
 void KirinoCaption::reset(uint64_t epoch) {

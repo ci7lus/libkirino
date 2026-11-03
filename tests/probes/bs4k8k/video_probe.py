@@ -88,8 +88,8 @@ def generate_worker_transition():
     if not ffmpeg or not ffprobe:
         raise RuntimeError("external FFmpeg fixture tools are required")
     record = {"runner_sha256": sha256(Path(__file__)), "commands": [], "artifacts": {}}
-    elementary = []
-    for name, size, interlaced in (("fields", "320x240", True), ("progressive", "3840x2160", False)):
+
+    def encode(name, size, interlaced):
         path = BUILD / f"worker-{name}.m2v"
         command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
             f"color=c=gray:s={size}:r=25", "-vf", "setfield=tff" if interlaced else "setfield=prog",
@@ -100,26 +100,38 @@ def generate_worker_transition():
         record["commands"].append({"argv": command, "exit": result.returncode})
         if result.returncode:
             raise RuntimeError(result.stderr.decode())
-        elementary.append(path)
-    joined = BUILD / "worker-transition.m2v"
-    joined.write_bytes(b"\x00\x00\x01\xb7".join(path.read_bytes() for path in elementary))
-    target = ROOT / ".local/fixtures/t06-progressive-transition.ts"
-    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-fflags", "+genpts", "-r", "25", "-i", str(joined),
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-map", "0:v", "-map", "1:a",
-        "-c:v", "copy", "-bsf:v", "setts=pts=N:dts=N:duration=1",
-        "-c:a", "aac", "-t", "0.48", "-muxdelay", "0", "-f", "mpegts", "-y", str(target)]
-    result = subprocess.run(command, capture_output=True, timeout=60)
-    record["commands"].append({"argv": command, "exit": result.returncode})
-    if result.returncode:
-        raise RuntimeError(result.stderr.decode())
-    metadata = json.loads(subprocess.check_output([ffprobe, "-v", "error", "-select_streams", "v", "-show_frames", "-of", "json", str(target)]))
-    frames = metadata["frames"]
-    if len(frames) != 12 or any((f["width"], f["height"], f["interlaced_frame"]) !=
-            ((320, 240, 1) if i < 6 else (3840, 2160, 0)) for i, f in enumerate(frames)):
-        raise RuntimeError("worker transition fixture must contain six fields inputs then six progressive 4K inputs")
-    for path in [*elementary, joined, target]:
+        return path
+
+    def mux(name, parts, expected):
+        joined = BUILD / f"worker-{name}.m2v"
+        joined.write_bytes(b"\x00\x00\x01\xb7".join(path.read_bytes() for path in parts))
+        target = ROOT / f".local/fixtures/{name}.ts"
+        command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-fflags", "+genpts", "-r", "25", "-i", str(joined),
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-map", "0:v", "-map", "1:a",
+            "-c:v", "copy", "-bsf:v", "setts=pts=N:dts=N:duration=1",
+            "-c:a", "aac", "-t", str(0.04 * len(expected)), "-muxdelay", "0", "-f", "mpegts", "-y", str(target)]
+        result = subprocess.run(command, capture_output=True, timeout=60)
+        record["commands"].append({"argv": command, "exit": result.returncode})
+        if result.returncode:
+            raise RuntimeError(result.stderr.decode())
+        metadata = json.loads(subprocess.check_output([ffprobe, "-v", "error", "-select_streams", "v", "-show_frames", "-of", "json", str(target)]))
+        frames = metadata["frames"]
+        if [(f["width"], f["height"], f["interlaced_frame"]) for f in frames] != expected:
+            raise RuntimeError(f"{name} fixture frames do not match {expected}")
+        for path in [joined, target]:
+            record["artifacts"][str(path.relative_to(ROOT))] = {"sha256": sha256(path), "bytes": path.stat().st_size}
+        record[name] = frames
+
+    fields = encode("fields", "320x240", True)
+    progressive = encode("progressive", "3840x2160", False)
+    small = encode("progressive-fields-size", "320x240", False)
+    for path in (fields, progressive, small):
         record["artifacts"][str(path.relative_to(ROOT))] = {"sha256": sha256(path), "bytes": path.stat().st_size}
-    record["frames"] = frames
+    # Six interlaced 320x240 inputs, then six progressive 4K inputs.
+    mux("t06-progressive-transition", [fields, progressive], [(320, 240, 1)] * 6 + [(3840, 2160, 0)] * 6)
+    # Progressive pictures inside an interlaced programme of the same size.
+    mux("t07-progressive-in-interlaced", [fields, small, fields],
+        [(320, 240, 1)] * 6 + [(320, 240, 0)] * 6 + [(320, 240, 1)] * 6)
     (REPORT / "worker-transition.json").write_text(json.dumps(record, indent=2) + "\n")
 
 

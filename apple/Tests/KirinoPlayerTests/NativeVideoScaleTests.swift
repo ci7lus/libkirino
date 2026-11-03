@@ -27,7 +27,10 @@ private final class NativeScaleDriver {
   var view = KirinoAppleStepView()
   var status = KIRINO_AGAIN
   private var pressureCopies: [CMSampleBuffer] = []
-  init(_ fixture: String, height: UInt32, frames: Int = 32, maxKDBytes: Int? = nil) async throws {
+  init(
+    _ fixture: String, height: UInt32, frames: Int = 32, maxKDBytes: Int? = nil,
+    packetCount: Int = 0
+  ) async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
@@ -41,6 +44,7 @@ private final class NativeScaleDriver {
     config.video_budget = scale.budget
     config.decode.video_path = KIRINO_DECODE_SOFTWARE
     if let maxKDBytes { config.max_kd_bytes = maxKDBytes }
+    config.max_packet_count = packetCount
     var raw: OpaquePointer?
     XCTAssertEqual(openTestMediaWorker(&source, &config, &raw), KIRINO_OK)
     worker = try XCTUnwrap(raw)
@@ -135,6 +139,28 @@ final class NativeVideoScaleTests: XCTestCase, @unchecked Sendable {
     XCTAssertTrue(progressive.allSatisfy { $0.height == 2160 && $0.index == 0 })
     XCTAssertTrue(progressive.allSatisfy { $0.duration == CMTime(value: 1, timescale: 25) })
     XCTAssertFalse(driver.records.filter { !$0.video }.isEmpty)
+  }
+  func testProgressivePicturesInTheSameFormatStayInTheDeinterlacer() async throws {
+    let driver = try await NativeScaleDriver("t07-progressive-in-interlaced", height: 0)
+    var progressiveInKD = 0
+    for _ in 0..<8192 {
+      let before = driver.records.count
+      try driver.step()
+      if driver.records[before...].contains(where: { $0.video && $0.index == 0 })
+        && driver.view.kd_intervals > 0
+      {
+        progressiveInKD += 1
+      }
+      if driver.status == KIRINO_END { break }
+    }
+    XCTAssertEqual(driver.status, KIRINO_END)
+    let video = driver.records.filter(\.video)
+    XCTAssertTrue(video.allSatisfy { $0.width == 320 && $0.height == 240 })
+    XCTAssertEqual(video.filter { $0.index == 1 || $0.index == 2 }.count, 24)
+    XCTAssertEqual(video.filter { $0.index == 0 }.count, 6)
+    XCTAssertEqual(video.map(\.pts), video.map(\.pts).sorted { CMTimeCompare($0, $1) < 0 })
+    // A bypass would destroy the deinterlacer and its queued intervals first.
+    XCTAssertGreaterThan(progressiveInKD, 0)
   }
   func testProgressiveAndKDOffersUseScaledBytesAndStableIdentity() async throws {
     for fixture in ["avc-stereo", "audio-delivery-interlaced"] {
@@ -245,6 +271,47 @@ final class NativeVideoScaleTests: XCTestCase, @unchecked Sendable {
     held = nil
     try driver.drain()
     XCTAssertEqual(driver.records.filter(\.video), baseline.records.filter(\.video))
+  }
+  func testVideoRecoveryDiscardsTheFrameHeldForConversion() async throws {
+    let baseline = try await NativeScaleDriver("group3-images", height: 0)
+    try baseline.drain()
+    let reference = baseline.records.filter(\.video).map(\.pts)
+    let driver = try await NativeScaleDriver("group3-images", height: 0, packetCount: 16)
+    var held: Unmanaged<CMSampleBuffer>?
+    for _ in 0..<1024 {
+      try driver.step(onVideo: {
+        held = .passRetained($0)
+        try driver.holdCapacity(using: $0)
+      })
+      if held != nil { break }
+    }
+    XCTAssertNotNil(held)
+    driver.releaseOnePressureImage()
+    let heldPTS = try XCTUnwrap(driver.records.last(where: \.video)).pts
+    let successor = try XCTUnwrap(reference.firstIndex(of: heldPTS).map { reference[$0 + 1] })
+    let overflows = driver.view.video_overflows
+    var pending = false
+    var recovered = driver.records.count
+    for _ in 0..<4096 {
+      pending = pending || driver.view.pending_video_input
+      recovered = driver.records.count
+      try driver.step()
+      // Recovery releases converter storage, so a held frame could be
+      // offered within the same step.
+      if pending && driver.view.video_overflows > overflows { break }
+      if driver.status == KIRINO_END { break }
+    }
+    XCTAssertTrue(pending)
+    XCTAssertGreaterThan(driver.view.video_overflows, overflows)
+    driver.releasePressure()
+    held?.release()
+    held = nil
+    try driver.drain()
+    let after = driver.records[recovered...].filter(\.video).map(\.pts)
+    // Recovery restarts at a later random access point; the frame that was
+    // waiting for conversion belongs to the discarded generation.
+    XCTAssertFalse(after.isEmpty)
+    XCTAssertFalse(after.contains(successor))
   }
   func testDisabledVideoDoesNotAllocateScaleResources() async throws {
     let driver = try await NativeScaleDriver("avc-stereo", height: 540)

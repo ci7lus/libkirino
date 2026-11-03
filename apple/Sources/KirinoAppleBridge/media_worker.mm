@@ -685,6 +685,30 @@ struct KirinoAppleWorker {
   CVPixelBufferRef pending_pixel = nullptr;
   KDFrame pending_video{};
   VideoInterval pending_interval{};
+
+  /* Image format of the frames directed to kd, without the field order. A
+   * progressive picture in the same format, such as a film or pulldown frame in
+   * interlaced MPEG-2, keeps the deinterlacer and its history. A different
+   * format, such as HEVC P010 after MPEG-2, drains and replaces it. */
+  struct KDImage {
+    int32_t width, height, bit_depth;
+    KirinoPixelFormat pixel_format;
+    bool hardware;
+    int32_t sar_num, sar_den;
+    KirinoColourRange colour_range;
+    int32_t colour_primaries, colour_transfer, colour_matrix;
+    KirinoChromaLocation chroma_location;
+    bool operator==(const KDImage &) const = default;
+  };
+
+  static KDImage kd_image_of(const KirinoFrameView &v) {
+    return {v.width,           v.height,        v.bit_depth,
+            v.pixel_format,    v.hardware,      v.sar_num,
+            v.sar_den,         v.colour_range,  v.colour_primaries,
+            v.colour_transfer, v.colour_matrix, v.chroma_location};
+  }
+
+  std::optional<KDImage> kd_image;
   KirinoStatus terminal = KIRINO_AGAIN;
   CMTime seek_target = kCMTimeInvalid;
   std::vector<KirinoTrackID> seek_pending_tracks;
@@ -798,6 +822,7 @@ struct KirinoAppleWorker {
       kirino_apple_video_scaler_reset(video_scaler.get());
       intervals.clear();
       kd_draining = kd_ended = kd_format_reset = false;
+      kd_image.reset();
     }
   }
 
@@ -874,14 +899,18 @@ struct KirinoAppleWorker {
     if (kirino_demux_clock_publication(demux.get(), &raw) == KIRINO_OK)
       publication.reset(raw);
     const auto &current = *kirino_media_catalog_view(common.get());
+    // Detection times come from TS clock evidence. MMT has no TS analysis, so
+    // its offsets would never resolve.
+    const auto *ts_analysis = demux->analysis ? demux->analysis->ts() : nullptr;
+    const bool detectable = ts_analysis && ts_analysis->clocks;
     auto make_clock = [&](int64_t offset) {
       KirinoCaptionFeedClock clock{};
       clock.observation = current.observation;
       clock.physical_offset = offset;
       clock.publication = publication.get();
-      if (caption_clock && offset >= 0 && demux->analysis->ts() && demux->analysis->ts()->clocks) {
+      if (caption_clock && offset >= 0 && detectable) {
         clock.detection_time =
-            demux->analysis->ts()->clocks->observation_time(uint64_t(offset), *caption_clock);
+            ts_analysis->clocks->observation_time(uint64_t(offset), *caption_clock);
         clock.anchor = kirino::timing::evidence_stamp(caption_clock);
         if (clock.detection_time.valid)
           clock.anchor.time = clock.detection_time;
@@ -906,8 +935,8 @@ struct KirinoAppleWorker {
       if (same_identity(entry.identity, v.track)) {
         auto clock = make_clock(v.physical_offset);
         kirino_apple_captions_feed_at(entry.handle.get(), packet, &clock);
-        if (entry.plane == KIRINO_CAPTION_PLANE_SUPERIMPOSE && !clock.detection_time.valid &&
-            v.physical_offset >= 0) {
+        if (entry.plane == KIRINO_CAPTION_PLANE_SUPERIMPOSE && detectable &&
+            !clock.detection_time.valid && v.physical_offset >= 0) {
           if (pending_caption_offsets.size() < 128 &&
               std::find(pending_caption_offsets.begin(), pending_caption_offsets.end(),
                         v.physical_offset) == pending_caption_offsets.end())
@@ -968,44 +997,19 @@ struct KirinoAppleWorker {
       reset_captions();
       return KIRINO_OK;
     }
+    // A new epoch replaces every decoder; nothing from the old one is kept.
     remove_kind(KIRINO_MEDIA_AUDIO);
     remove_kind(KIRINO_MEDIA_VIDEO);
     auto next = std::make_unique<PipelineReplacement>();
     next->catalog.reset(raw);
-    const auto &catalog = *kirino_catalog_view(raw);
-    auto absent_unchanged = [&](KirinoMediaKind kind, const KirinoAudioSelectionCommand &command) {
-      return !changed_epoch && !lane(kind) &&
-             same_selected_track(*kirino_catalog_view(this->catalog.get()),
-                                 *kirino_media_catalog_view(previous_common.get()), catalog,
-                                 *kirino_media_catalog_view(common.get()), command, kind);
-    };
-    next->preserve_absent_audio = absent_unchanged(KIRINO_MEDIA_AUDIO, audio_command);
-    next->preserve_absent_video = absent_unchanged(KIRINO_MEDIA_VIDEO, video_command);
-    status = make_decoders(catalog, *kirino_media_catalog_view(common.get()), decode_config,
-                           audio_command, audio_revision + 1, next->audio_result, video_command,
-                           video_revision + 1, next->video_result, decoders, next->decoders,
-                           changed_epoch ? nullptr : &next->preserved, next->preserve_absent_audio,
-                           next->preserve_absent_video);
+    status = make_decoders(*kirino_catalog_view(raw), *kirino_media_catalog_view(common.get()),
+                           decode_config, audio_command, audio_revision + 1, next->audio_result,
+                           video_command, video_revision + 1, next->video_result, decoders,
+                           next->decoders);
     if (status != KIRINO_OK)
       return status;
-    auto preserved = [&](const auto &slot) {
-      return std::find(next->preserved.begin(), next->preserved.end(), slot.id) !=
-             next->preserved.end();
-    };
-    next->video_changed =
-        changed_epoch ||
-        (!next->preserve_absent_video && !lane(KIRINO_MEDIA_VIDEO) &&
-         (video_result.state != next->video_result.state ||
-          video_result.reason != next->video_result.reason ||
-          !same_identity(video_result.applied_track, next->video_result.applied_track))) ||
-        std::any_of(decoders.begin(), decoders.end(),
-                    [&](const auto &slot) {
-                      return slot.kind == KIRINO_MEDIA_VIDEO && !preserved(slot);
-                    }) ||
-        std::any_of(next->decoders.begin(), next->decoders.end(),
-                    [](const auto &slot) { return slot.kind == KIRINO_MEDIA_VIDEO; });
-    if (changed_epoch)
-      epoch_start = view.pts;
+    next->video_changed = true;
+    epoch_start = view.pts;
     next->first = std::move(packet);
     replacement = std::move(next);
     return install_replacement();
@@ -1058,6 +1062,7 @@ struct KirinoAppleWorker {
         kd_reset(kd.get(), decode_config.epoch);
       kirino_apple_video_converter_reset(video_converter.get());
       kd_draining = kd_ended = kd_format_reset = false;
+      kd_image.reset();
       kirino_apple_video_scaler_reset(video_scaler.get());
       intervals.clear();
     }
@@ -1250,7 +1255,9 @@ struct KirinoAppleWorker {
       return KIRINO_AGAIN;
     if (!view.pts.valid || !view.duration.valid)
       return KIRINO_INVALID_DATA;
-    if (view.field_order == KIRINO_FIELD_PROGRESSIVE && kd && !kd_ended) {
+    const bool kd_bypass =
+        view.field_order == KIRINO_FIELD_PROGRESSIVE && (!kd || kd_image != kd_image_of(view));
+    if (kd_bypass && kd && !kd_ended) {
       if (!kd_draining) {
         auto status = kd_drain(kd.get());
         if (status != KD_OK && status != KD_END && status != KD_AGAIN)
@@ -1261,10 +1268,11 @@ struct KirinoAppleWorker {
       conversion_retry = true;
       return KIRINO_AGAIN;
     }
-    if (view.field_order == KIRINO_FIELD_PROGRESSIVE && kd) {
+    if (kd_bypass && kd) {
       kd.reset();
       intervals.clear();
       kd_draining = kd_ended = kd_format_reset = false;
+      kd_image.reset();
     }
     auto status = kirino_apple_video_converter_copy_pixel_buffer(video_converter.get(), frame,
                                                                  &pending_pixel, &failure);
@@ -1282,7 +1290,7 @@ struct KirinoAppleWorker {
     const auto frame_serial = ++video_frame_serial;
     auto pts = CMTimeMake(view.pts.value, view.pts.timescale);
     auto duration = CMTimeMake(view.duration.value, view.duration.timescale);
-    if (view.field_order == KIRINO_FIELD_PROGRESSIVE) {
+    if (kd_bypass) {
       auto result = video_sample(pending_pixel, pts, duration, view.epoch, track, view.format_id,
                                  slot->public_id, slot->media_revision, frame->clock, frame_serial,
                                  0, view.source_position, out);
@@ -1297,6 +1305,7 @@ struct KirinoAppleWorker {
         return kd_status(status);
       kd.reset(raw);
     }
+    kd_image = kd_image_of(view);
     auto order = view.field_order == KIRINO_FIELD_TOP_FIRST      ? KD_TOP_FIRST
                  : view.field_order == KIRINO_FIELD_BOTTOM_FIRST ? KD_BOTTOM_FIRST
                  : view.field_order == KIRINO_FIELD_PROGRESSIVE  ? KD_PROGRESSIVE
@@ -1331,6 +1340,8 @@ struct KirinoAppleWorker {
     slot.packet_bytes = 0;
     slot.ready.reset();
     slot.scale_pending.reset();
+    // The held frame precedes the random access point recovery waits for.
+    slot.conversion_pending.reset();
     kirino_decoder_reset(slot.decoder.get(), decode_config.epoch);
     slot.media_revision = ++video_revision;
     video_result.media_revision = video_revision;
@@ -1352,6 +1363,7 @@ struct KirinoAppleWorker {
     intervals.clear();
     kirino_apple_video_scaler_reset(video_scaler.get());
     kd_draining = kd_ended = kd_format_reset = false;
+    kd_image.reset();
   }
 
   static void bind_run(DecoderSlot &slot, const KirinoDemuxRunView &run) {
@@ -1544,7 +1556,7 @@ struct KirinoAppleWorker {
     for (auto kind : {KIRINO_MEDIA_AUDIO, KIRINO_MEDIA_VIDEO}) {
       auto *active = lane(kind);
       const bool complete = active && active->ended && active->packets.empty() && !active->ready &&
-                            !active->scale_pending &&
+                            !active->scale_pending && !active->conversion_pending &&
                             (kind != KIRINO_MEDIA_VIDEO || (!pending_pixel && (!kd || kd_ended)));
       if (active && !complete)
         continue;
@@ -1561,6 +1573,7 @@ struct KirinoAppleWorker {
         intervals.clear();
         kirino_apple_video_converter_reset(video_converter.get());
         kd_draining = kd_ended = kd_format_reset = false;
+        kd_image.reset();
         kirino_apple_video_scaler_reset(video_scaler.get());
       }
       ++work_revision;

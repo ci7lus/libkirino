@@ -110,7 +110,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       if result.availability == .disabled { disabled.fulfill() }
     }
     let videoAfterOff = expectation(description: "video continues after audio OFF")
-    let state = Locked((off: false, audioAfterOff: 0, videoAfterOff: 0, video: 0))
+    let state = Locked((off: false, requested: false, audioAfterOff: 0, videoAfterOff: 0, video: 0))
     let consumer = Task {
       for await event in worker.events {
         if case .media(let media, _) = event {
@@ -125,7 +125,11 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
               }
             }
             if s.videoAfterOff == 20 { videoAfterOff.fulfill() }
-            if s.video == 5 && !s.off { request = source.withLock { $0 } }
+            // The source is known only after the first selection result.
+            if s.video >= 5 && !s.off && !s.requested, let id = source.withLock({ $0 }) {
+              s.requested = true
+              request = id
+            }
           }
           if let request {
             worker.selectAudio(
@@ -156,6 +160,8 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       (try FileManager.default.attributesOfItem(atPath: fixture.resolvingSymlinksInPath().path)[
         .size]
         as? NSNumber)?.uint64Value)
+    let first = try await play(audio: 1, video: 0)
+    let start = try XCTUnwrap(first.audio.first)
     let worker = MediaWorker()
     let selections = worker.events.consumeSelectionResults()
     let enough = expectation(description: "worker delivers media after byte seek")
@@ -193,7 +199,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     consumer.cancel()
     let (audio, video) = state.withLock { ($0.audio, $0.video) }
     // The recording is about ten minutes long, so its middle is well past the start.
-    XCTAssertGreaterThan(CMTimeGetSeconds(try XCTUnwrap(audio.first)), 60)
+    XCTAssertGreaterThan(CMTimeGetSeconds(CMTimeSubtract(try XCTUnwrap(audio.first), start)), 60)
     XCTAssertLessThan(
       abs(CMTimeGetSeconds(CMTimeSubtract(audio[0], try XCTUnwrap(video.first)))), 1)
   }

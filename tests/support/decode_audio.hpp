@@ -66,7 +66,7 @@ inline Decoder decoder(const Input &input, KirinoAACSelection selection = KIRINO
   KirinoDecoder *raw = nullptr;
   KirinoDecodeConfig config{};
   config.aac_selection = selection;
-  CHECK_EQ(kirino_decoder_create(&input.track, &config, &raw), KIRINO_OK);
+  CHECK_EQ(kirino_decoder_create(&input.track, &config, &raw, nullptr), KIRINO_OK);
   return {raw, kirino_decoder_destroy};
 }
 

@@ -583,7 +583,7 @@ static void decoder_trace_positive_control() {
   track.time_base_num = 1;
   track.time_base_den = 90000;
   KirinoDecoder *decoder = nullptr;
-  CHECK_EQ(kirino_decoder_create(&track, nullptr, &decoder), KIRINO_OK);
+  CHECK_EQ(kirino_decoder_create(&track, nullptr, &decoder, nullptr), KIRINO_OK);
   CHECK_EQ(kirino_decoder_drain(decoder), KIRINO_OK);
   KirinoFrame *frame = nullptr;
   CHECK_EQ(kirino_decoder_receive(decoder, &frame), KIRINO_END);

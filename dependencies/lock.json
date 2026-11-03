@@ -26,8 +26,20 @@
           "sha256": "70d4d2b278a3f9a77475979c93ebfc3b8d12def1c3ca618c388c24a804f71f5b"
         },
         {
+          "path": "dependencies/patches/ffmpeg/0005-video-storage-admission.patch",
+          "sha256": "ca665c0b59dcad3de88ca27d86aa88b6f141d2f8720a4a05c7b00603c025f7fc"
+        },
+        {
+          "path": "dependencies/patches/ffmpeg/0006-yadif-operation-texture-cache.patch",
+          "sha256": "129af9b154ce15f4b10e11e3188990b50b051e71db5aec2852345c9c074037d9"
+        },
+        {
+          "path": "dependencies/patches/ffmpeg/0007-parser-storage-admission.patch",
+          "sha256": "67763a5a5d3c24f175ba95dd3ff5c8882fa3359e07ff389e5d7cc5325f7d163c"
+        },
+        {
           "path": "dependencies/patches/ffmpeg/0013-modified-source-notices.patch",
-          "sha256": "eb581facc288b1a536162d6d4fe670b92bb94dec9758df822e88287efc8966fb"
+          "sha256": "1b22c76ad185c59118ea7a2a6dfd01175354832ea59a075a14320edd9747824e"
         }
       ],
       "configure": [
@@ -56,7 +68,8 @@
         "--enable-hwaccel=h264_videotoolbox,mpeg2_videotoolbox,hevc_videotoolbox",
         "--enable-filter=buffer,buffersink,yadif_videotoolbox",
         "--enable-metal",
-        "--install-name-dir=@rpath"
+        "--install-name-dir=@rpath",
+        "--extra-libs=-framework IOSurface"
       ]
     },
     "libaribcaption": {

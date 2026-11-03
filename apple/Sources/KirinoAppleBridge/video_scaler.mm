@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "api/status_boundary.hpp"
+#include "video_backing.hpp"
 #include "video_scale_internal.hpp"
 #include "video_scaler_shader.hpp"
 #import <Foundation/Foundation.h>
@@ -22,66 +23,17 @@ template <class T> struct ScaleCF {
   }
 };
 
-struct ScaleBudgetState {
-  std::mutex mutex;
-  size_t max_frames, max_live, max_cache;
-  KirinoAppleVideoScaleUsage usage{};
-};
-} // namespace
+using ScaleLease = std::shared_ptr<kirino::decode::VideoLease>;
+using ScaleBudgetState = kirino::decode::VideoBudgetState;
 
-@interface KirinoVideoScaleLease : NSObject {
-@public
-  std::shared_ptr<ScaleBudgetState> state;
-  size_t bytes;
-  bool cache;
-}
-@end
-@implementation KirinoVideoScaleLease
-
-- (void)dealloc {
-  if (!state)
-    return;
-  std::lock_guard lock(state->mutex);
-  if (cache)
-    state->usage.cache_bytes -= bytes;
-  else {
-    state->usage.live_bytes -= bytes;
-    --state->usage.live_frames;
-  }
-}
-
-@end
-
-namespace {
 KirinoStatus reserve(const std::shared_ptr<ScaleBudgetState> &state, size_t count, bool cache,
-                     KirinoVideoScaleLease **out) {
-  std::lock_guard lock(state->mutex);
-  size_t limit = cache ? state->max_cache : state->max_live;
-  auto &used = cache ? state->usage.cache_bytes : state->usage.live_bytes;
-  if (count > limit)
-    return KIRINO_LIMIT;
-  if (used > limit - count || (!cache && state->usage.live_frames >= state->max_frames))
-    return KIRINO_AGAIN;
-  KirinoVideoScaleLease *lease = [KirinoVideoScaleLease new];
-  if (!lease)
-    return KIRINO_NO_MEMORY;
-  lease->bytes = count;
-  lease->cache = cache;
-  used += count;
-  if (!cache)
-    ++state->usage.live_frames;
-  state->usage.peak_bytes =
-      std::max(state->usage.peak_bytes, state->usage.live_bytes + state->usage.cache_bytes);
-  lease->state = state;
-  *out = lease;
-  return KIRINO_OK;
+                     ScaleLease *out) {
+  return kirino::apple::reserve_video(
+      state, cache ? kirino::decode::VideoStorage::cache : kirino::decode::VideoStorage::image,
+      count, cache ? 2 : 1, *out);
 }
 
-void adjust(KirinoVideoScaleLease *lease, size_t count) {
-  std::lock_guard lock(lease->state->mutex);
-  lease->state->usage.live_bytes -= lease->bytes - count;
-  lease->bytes = count;
-}
+void adjust(const ScaleLease &lease, size_t count) { lease->resize(count); }
 
 bool chroma_phase(CVPixelBufferRef pixel, simd_float2 &phase) {
   auto top = CVBufferGetAttachment(pixel, kCVImageBufferChromaLocationTopFieldKey, nullptr);
@@ -155,11 +107,6 @@ void attach_origin(CMSampleBufferRef source, CVPixelBufferRef destination) {
 }
 } // namespace
 
-struct KirinoAppleVideoScaleBudget {
-  std::atomic<unsigned> references{1};
-  std::shared_ptr<ScaleBudgetState> state;
-};
-
 struct KirinoAppleVideoScaler {
   uint32_t minimum;
   size_t max_bytes;
@@ -173,17 +120,12 @@ struct KirinoAppleVideoScaler {
 
   std::optional<Key> key;
   CVPixelBufferPoolRef pool = nullptr;
-  KirinoVideoScaleLease *cache_lease = nil;
+  ScaleLease cache_lease;
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> queue = nil;
   id<MTLComputePipelineState> pipeline = nil;
-  CVMetalTextureCacheRef texture_cache = nullptr;
 
-  ~KirinoAppleVideoScaler() {
-    reset();
-    if (texture_cache)
-      CFRelease(texture_cache);
-  }
+  ~KirinoAppleVideoScaler() { reset(); }
 
   void reset() {
     if (pool) {
@@ -192,7 +134,7 @@ struct KirinoAppleVideoScaler {
       pool = nullptr;
     }
     key.reset();
-    cache_lease = nil;
+    cache_lease.reset();
   }
 
   KirinoStatus initialize_gpu() {
@@ -210,9 +152,6 @@ struct KirinoAppleVideoScaler {
     pipeline = function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
     if (!queue || !pipeline)
       return KIRINO_IO_ERROR;
-    if (CVMetalTextureCacheCreate(nullptr, nullptr, device, nullptr, &texture_cache) !=
-        kCVReturnSuccess)
-      return KIRINO_UNSUPPORTED;
     return KIRINO_OK;
   }
 
@@ -226,7 +165,7 @@ struct KirinoAppleVideoScaler {
     };
     if (!key || *key != requested) {
       reset();
-      KirinoVideoScaleLease *cache = nil;
+      ScaleLease cache;
       auto status = reserve(budget, max_bytes * 2, true, &cache);
       if (status != KIRINO_OK)
         return status;
@@ -246,7 +185,7 @@ struct KirinoAppleVideoScaler {
         return KIRINO_NO_MEMORY;
       if (pixel.value)
         CVBufferRemoveAttachment(pixel.value, CFSTR("org.libkirino.private.video-scale-lease"));
-      KirinoVideoScaleLease *lease = nil;
+      ScaleLease lease;
       auto status = reserve(budget, max_bytes, false, &lease);
       if (status != KIRINO_OK) {
         if (!attempt && status == KIRINO_AGAIN) {
@@ -263,73 +202,36 @@ struct KirinoAppleVideoScaler {
                                             requested.format, (__bridge CFDictionaryRef)attributes,
                                             &pixel.value) != kCVReturnSuccess)
         return KIRINO_NO_MEMORY;
-      auto bytes = CVPixelBufferGetDataSize(pixel.value);
+      auto bytes = kirino::apple::video_image_bytes(pixel.value);
       if (!bytes || bytes > max_bytes)
         return KIRINO_LIMIT;
       adjust(lease, bytes);
-      CVBufferSetAttachment(pixel.value, CFSTR("org.libkirino.private.video-scale-lease"),
-                            (__bridge CFTypeRef)lease, kCVAttachmentMode_ShouldNotPropagate);
-      *out = pixel.value;
-      pixel.value = nullptr;
+      ScaleCF<CVPixelBufferRef> wrapped;
+      status = kirino::apple::wrap_video_backing(pixel.value, nullptr, std::move(lease), budget,
+                                                 &wrapped.value);
+      if (status != KIRINO_OK)
+        return status;
+      *out = wrapped.value;
+      wrapped.value = nullptr;
       return KIRINO_OK;
     }
     return KIRINO_AGAIN;
   }
 };
 
-extern "C" KirinoStatus kirino_apple_video_scale_budget_create(size_t frames, size_t live,
-                                                               size_t cache,
-                                                               KirinoAppleVideoScaleBudget **out) {
-  if (!out)
-    return KIRINO_INVALID_DATA;
-  *out = nullptr;
-  if (!frames || !live || !cache || live > SIZE_MAX - cache)
-    return KIRINO_INVALID_DATA;
-  return kirino::api::boundary([&] {
-    auto b = std::make_unique<KirinoAppleVideoScaleBudget>();
-    b->state = std::make_shared<ScaleBudgetState>();
-    b->state->max_frames = frames;
-    b->state->max_live = live;
-    b->state->max_cache = cache;
-    *out = b.release();
-    return KIRINO_OK;
-  });
-}
-
-extern "C" void kirino_apple_video_scale_budget_retain(KirinoAppleVideoScaleBudget *b) {
-  if (b)
-    ++b->references;
-}
-
-extern "C" void kirino_apple_video_scale_budget_release(KirinoAppleVideoScaleBudget *b) {
-  if (b && --b->references == 0)
-    delete b;
-}
-
-extern "C" void kirino_apple_video_scale_budget_usage(const KirinoAppleVideoScaleBudget *b,
-                                                      KirinoAppleVideoScaleUsage *out) {
-  if (!out)
-    return;
-  *out = {};
-  if (b) {
-    std::lock_guard lock(b->state->mutex);
-    *out = b->state->usage;
-  }
-}
-
 extern "C" KirinoStatus kirino_apple_video_scaler_create(uint32_t height, size_t max_bytes,
-                                                         KirinoAppleVideoScaleBudget *b,
+                                                         KirinoVideoBudget *b,
                                                          KirinoAppleVideoScaler **out) {
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
-  if (height > 2160 || !max_bytes || max_bytes > SIZE_MAX / 2 || !b)
+  if (height > 2160 || !max_bytes || max_bytes > SIZE_MAX / 2)
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
     auto s = std::make_unique<KirinoAppleVideoScaler>();
     s->minimum = height;
     s->max_bytes = max_bytes;
-    s->budget = b->state;
+    s->budget = kirino::decode::video_budget_state(b);
     *out = s.release();
     return KIRINO_OK;
   });
@@ -409,6 +311,10 @@ extern "C" KirinoStatus kirino_apple_video_scaler_copy(KirinoAppleVideoScaler *s
       auto command = [s->queue commandBuffer];
       if (!command)
         return KIRINO_IO_ERROR;
+      ScaleCF<CVMetalTextureCacheRef> texture_cache;
+      if (CVMetalTextureCacheCreate(nullptr, nullptr, s->device, nullptr, &texture_cache.value) !=
+          kCVReturnSuccess)
+        return KIRINO_UNSUPPORTED;
       ScaleCF<CVMetalTextureRef> textures[4];
       struct Parameters {
         simd_float2 input_size, output_size, phase;
@@ -422,7 +328,7 @@ extern "C" KirinoStatus kirino_apple_video_scaler_copy(KirinoAppleVideoScaler *s
         for (size_t index = 0; index < 2; ++index) {
           auto pixel = index ? output.value : input;
           auto cv = CVMetalTextureCacheCreateTextureFromImage(
-              nullptr, s->texture_cache, pixel, nullptr, type,
+              nullptr, texture_cache.value, pixel, nullptr, type,
               CVPixelBufferGetWidthOfPlane(pixel, plane),
               CVPixelBufferGetHeightOfPlane(pixel, plane), plane,
               &textures[plane * 2 + index].value);

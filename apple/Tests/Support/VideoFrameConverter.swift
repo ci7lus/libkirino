@@ -6,9 +6,9 @@ import XCTest
 final class VideoFrameConverter {
   private(set) var pointer: OpaquePointer?
 
-  init() throws {
+  init(budget: OpaquePointer? = nil) throws {
     var converter: OpaquePointer?
-    XCTAssertEqual(kirino_apple_video_converter_create(&converter), KIRINO_OK)
+    XCTAssertEqual(kirino_apple_video_converter_create(budget, &converter), KIRINO_OK)
     pointer = try XCTUnwrap(converter)
   }
 

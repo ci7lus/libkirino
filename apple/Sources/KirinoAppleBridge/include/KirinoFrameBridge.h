@@ -12,7 +12,7 @@ extern "C" {
 typedef struct KirinoAppleVideoConverter KirinoAppleVideoConverter;
 /* Single-threaded per handle. Reset and destroy accept null and leave all
  * previously transferred pixel buffers valid. */
-KirinoStatus kirino_apple_video_converter_create(KirinoAppleVideoConverter **);
+KirinoStatus kirino_apple_video_converter_create(KirinoVideoBudget *, KirinoAppleVideoConverter **);
 void kirino_apple_video_converter_reset(KirinoAppleVideoConverter *);
 void kirino_apple_video_converter_destroy(KirinoAppleVideoConverter *);
 /* Each successful copy transfers one retained CF object. */
@@ -31,8 +31,8 @@ KirinoStatus kirino_apple_audio_copy_cost(CMSampleBufferRef, size_t *bytes);
 KirinoStatus kirino_apple_audio_copy_with_gain(CMSampleBufferRef, float gain, size_t max_bytes,
                                                CMSampleBufferRef *, uint64_t *nonfinite_count);
 /* Independent YUV storage, without decoder frame leases. */
-KirinoStatus kirino_apple_copy_video_sample(CMSampleBufferRef, size_t max_bytes,
-                                            CMSampleBufferRef *, size_t *bytes);
+KirinoStatus kirino_apple_copy_video_sample(CMSampleBufferRef, KirinoVideoBudget *,
+                                            size_t max_bytes, CMSampleBufferRef *, size_t *bytes);
 #ifdef __cplusplus
 }
 #endif

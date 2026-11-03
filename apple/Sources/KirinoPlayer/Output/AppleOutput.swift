@@ -104,7 +104,7 @@ import KirinoAppleBridge
     else { return .unavailable(.unknownSurface) }
     var copy: Unmanaged<CMSampleBuffer>?
     var bytes = 0
-    let status = kirino_apple_copy_video_sample(media.sample, max(0, maxBytes), &copy, &bytes)
+    let status = kirino_apple_copy_video_sample(media.sample, nil, max(0, maxBytes), &copy, &bytes)
     guard status == KIRINO_OK, let copy = copy?.takeRetainedValue() else {
       return .unavailable(status == KIRINO_LIMIT ? .limit : .unsupportedPixelFormat)
     }

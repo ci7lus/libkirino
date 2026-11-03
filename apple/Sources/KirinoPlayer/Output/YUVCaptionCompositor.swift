@@ -248,7 +248,7 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     }
     var raw: Unmanaged<CMSampleBuffer>?
     var bytes = 0
-    let status = kirino_apple_copy_video_sample(sample, estimate, &raw, &bytes)
+    let status = kirino_apple_copy_video_sample(sample, nil, estimate, &raw, &bytes)
     guard status == KIRINO_OK, let copied = raw?.takeRetainedValue(),
       let pixel = CMSampleBufferGetImageBuffer(copied),
       let description = CMSampleBufferGetFormatDescription(copied)

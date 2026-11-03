@@ -96,7 +96,7 @@ final class VideoScalerTests: XCTestCase {
       let scaler = try TestVideoScaler(height: height)
       let output = try XCTUnwrap(scaler.copy(sample))
       XCTAssertTrue(output === sample)
-      XCTAssertEqual(scaler.usage.live_frames, 0)
+      XCTAssertEqual(scaler.liveImages, 0)
       XCTAssertEqual(scaler.usage.cache_bytes, 0)
     }
   }
@@ -107,7 +107,7 @@ final class VideoScalerTests: XCTestCase {
     scaler.reset()
     scaler.destroy()
     XCTAssertEqual(try YUVReference.codes(output, plane: 0, depth: 8), before)
-    XCTAssertEqual(scaler.usage.live_frames, 1)
+    XCTAssertEqual(scaler.liveImages, 1)
     XCTAssertEqual(scaler.usage.cache_bytes, 0)
   }
   func testSharedBudgetIncludesOldFormatAndWorker() throws {
@@ -206,8 +206,8 @@ final class VideoScalerTests: XCTestCase {
         sampleBufferOut: &sample), noErr)
     let scaler = try TestVideoScaler(height: 12)
     _ = try scaler.copy(try XCTUnwrap(sample), expected: KIRINO_UNSUPPORTED)
-    XCTAssertEqual(scaler.usage.live_frames, 0)
-    XCTAssertEqual(scaler.usage.live_bytes, 0)
+    XCTAssertEqual(scaler.liveImages, 0)
+    XCTAssertEqual(scaler.usage.image_bytes, 0)
   }
   func testMissingColorMetadataDoesNotPreventYUVScale() throws {
     let source = try YUVReference.sample(depth: 8, full: false, matrix: 1)
@@ -240,7 +240,7 @@ final class VideoScalerTests: XCTestCase {
     XCTAssertEqual(bytes, 0)
     XCTAssertEqual(failure.operation, KIRINO_APPLE_FAILURE_FRAME_CONVERSION)
     XCTAssertEqual(failure.primary_status, KIRINO_UNSUPPORTED)
-    XCTAssertEqual(scaler.usage.live_frames, 0)
+    XCTAssertEqual(scaler.liveImages, 0)
   }
   func testNoopReleasesOldPoolWhileRetainedImageRemainsCharged() throws {
     let scaler = try TestVideoScaler(height: 12)
@@ -248,7 +248,7 @@ final class VideoScalerTests: XCTestCase {
     let sample = try videoScaleSample(width: 64, height: 48)
     XCTAssertTrue(try XCTUnwrap(scaler.copy(sample)) === sample)
     XCTAssertEqual(scaler.usage.cache_bytes, 0)
-    XCTAssertEqual(scaler.usage.live_frames, 1)
+    XCTAssertEqual(scaler.liveImages, 1)
     XCTAssertEqual(try YUVReference.codes(retained, plane: 0, depth: 8).first, 100)
   }
 }

@@ -119,7 +119,7 @@ enum ImageCapture {
     let lease = try budget.reserve(bytes: estimate)
     var copied: Unmanaged<CMSampleBuffer>?
     var bytes = 0
-    let status = kirino_apple_copy_video_sample(observed.sample, estimate, &copied, &bytes)
+    let status = kirino_apple_copy_video_sample(observed.sample, nil, estimate, &copied, &bytes)
     guard status == KIRINO_OK, let sample = copied?.takeRetainedValue(),
       let pixel = CMSampleBufferGetImageBuffer(sample)
     else {

@@ -8,6 +8,9 @@
 #include <kirino/demux.h>
 #include <map>
 #include <memory>
+#include <semaphore>
+#include <thread>
+#include <utility>
 using Decoder = std::unique_ptr<KirinoDecoder, decltype(&kirino_decoder_destroy)>;
 using Frame = std::unique_ptr<KirinoFrame, decltype(&kirino_frame_release)>;
 using Demux = std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)>;
@@ -93,7 +96,7 @@ static Result decode(fixture::Bytes input, KirinoDecodeConfig config = {}) {
     if (track.kind != KIRINO_MEDIA_VIDEO && track.kind != KIRINO_MEDIA_AUDIO)
       continue;
     KirinoDecoder *decoder = nullptr;
-    CHECK_EQ(kirino_decoder_create(&track, &config, &decoder), KIRINO_OK);
+    CHECK_EQ(kirino_decoder_create(&track, &config, &decoder, nullptr), KIRINO_OK);
     CHECK(decoder);
     decoders.emplace(track.id.value, Decoder(decoder, kirino_decoder_destroy));
   }
@@ -169,6 +172,7 @@ static void finite_decode() {
 struct VideoRecoveryOutput {
   size_t errors = 0;
   std::vector<int64_t> pts;
+  KirinoDecodeFailure storage_failure{};
 };
 
 static void damaged_h264_preserves_references() {
@@ -265,6 +269,10 @@ static void damaged_h264_preserves_references() {
             collect();
             continue;
           }
+          if (status == KIRINO_LIMIT) {
+            output.storage_failure = kirino_decoder_failure(d);
+            return output;
+          }
           if (status == KIRINO_INVALID_DATA)
             ++output.errors;
           else
@@ -278,27 +286,124 @@ static void damaged_h264_preserves_references() {
     collect();
     return output;
   };
-  auto create = [&] {
+  auto create = [&](KirinoVideoBudget *budget = nullptr) {
     KirinoDecoder *raw = nullptr;
     KirinoDecodeConfig config{};
     config.video_path = KIRINO_DECODE_SOFTWARE;
-    CHECK_EQ(kirino_decoder_create(track, &config, &raw), KIRINO_OK);
+    config.video_budget = budget;
+    CHECK_EQ(kirino_decoder_create(track, &config, &raw, nullptr), KIRINO_OK);
     return Decoder(raw, kirino_decoder_destroy);
   };
   auto reference = create();
+  reference->context->get_buffer2 = avcodec_default_get_buffer2;
+  reference->context->video_storage = nullptr;
   auto expected = run(true, true, 0, reference.get());
   CHECK_EQ(expected.errors, 1u);
   CHECK_EQ(expected.pts.size(), 24u);
   auto actual_decoder = create();
+
+  struct AllocationGate {
+    std::binary_semaphore reached{0}, resume{0};
+  };
+
+  static AllocationGate *gate = nullptr;
+  static size_t additional_backings;
+  additional_backings = 0;
+  static decltype(actual_decoder->context->get_buffer2) actual_buffer;
+  actual_buffer = actual_decoder->context->get_buffer2;
+  actual_decoder->context->get_buffer2 = [](AVCodecContext *context, AVFrame *frame, int flags) {
+    if (frame->opaque_ref && frame->opaque_ref->size >= sizeof(kirino::decode::PacketTime)) {
+      auto &packet = *reinterpret_cast<kirino::decode::PacketTime *>(frame->opaque_ref->data);
+      if (!packet.image) {
+        ++additional_backings;
+        if (auto *waiting = std::exchange(gate, nullptr)) {
+          waiting->reached.release();
+          waiting->resume.acquire();
+        }
+      }
+    }
+    return actual_buffer(context, frame, flags);
+  };
+  const auto gated_buffer = actual_decoder->context->get_buffer2;
   auto actual = run(false, true, 0, actual_decoder.get());
   std::cout << "damaged H264 direct=" << expected.pts.size() << " libkirino=" << actual.pts.size()
             << '\n';
   CHECK_EQ(actual.errors, expected.errors);
   CHECK_EQ(actual.pts, expected.pts);
+  CHECK_EQ(actual.storage_failure.reason, KIRINO_DECODE_REASON_NONE);
+  CHECK_GT(additional_backings, 0u);
   kirino_decoder_reset(actual_decoder.get(), 7);
   auto reset = run(false, false, 7, actual_decoder.get());
   CHECK_EQ(reset.errors, 0u);
   CHECK_EQ(reset.pts.size(), 25u);
+  actual_decoder.reset();
+
+  auto limits = kirino_video_default_limits();
+  limits.max_images = packets.size() + 1;
+  KirinoVideoBudget *budget = nullptr;
+  CHECK_EQ(kirino_video_budget_create(&limits, &budget), KIRINO_OK);
+  std::unique_ptr<KirinoVideoBudget, decltype(&kirino_video_budget_release)> scope(
+      budget, kirino_video_budget_release);
+  auto limited = create(budget);
+  limited->context->get_buffer2 = gated_buffer;
+  AllocationGate pressure;
+  gate = &pressure;
+  VideoRecoveryOutput refused;
+  std::exception_ptr error;
+  std::thread decoding([&] {
+    try {
+      refused = run(false, true, 0, limited.get());
+    } catch (...) {
+      error = std::current_exception();
+    }
+  });
+  const auto reached = pressure.reached.try_acquire_for(std::chrono::seconds(5));
+  std::vector<Decoder> peers;
+  try {
+    if (reached) {
+      for (;;) {
+        KirinoVideoUsage usage{};
+        kirino_video_budget_usage(budget, &usage);
+        CHECK_LE(usage.images, limits.max_images);
+        if (usage.images == limits.max_images)
+          break;
+        auto peer = create(budget);
+        CHECK_EQ(kirino_decoder_send(peer.get(), packets.front().get()), KIRINO_OK);
+        peers.push_back(std::move(peer));
+        KirinoVideoUsage admitted{};
+        kirino_video_budget_usage(budget, &admitted);
+        CHECK_GT(admitted.images, usage.images);
+      }
+    }
+  } catch (...) {
+    pressure.resume.release();
+    decoding.join();
+    gate = nullptr;
+    throw;
+  }
+  pressure.resume.release();
+  decoding.join();
+  gate = nullptr;
+  if (error)
+    std::rethrow_exception(error);
+  CHECK(reached);
+  CHECK_EQ(refused.storage_failure.reason, KIRINO_DECODE_RESOURCE_LIMIT);
+  CHECK(refused.storage_failure.input_consumed);
+  limited.reset();
+  KirinoVideoUsage usage{};
+  kirino_video_budget_usage(budget, &usage);
+  CHECK_EQ(usage.images, peers.size());
+  peers.clear();
+  kirino_video_budget_usage(budget, &usage);
+  CHECK_EQ(usage.images, 0u);
+  CHECK_EQ(usage.image_bytes, 0u);
+  auto recovered = create(budget);
+  auto retry = run(false, true, 0, recovered.get());
+  CHECK_EQ(retry.pts, expected.pts);
+  recovered.reset();
+  kirino_video_budget_usage(budget, &usage);
+  CHECK_EQ(usage.images, 0u);
+  CHECK_EQ(usage.image_bytes, 0u);
 }
 
 static void codec_receive_error_advances_input() {
@@ -478,16 +583,16 @@ static void decoder_requires_an_acquired_source_scoped_configuration() {
   track.time_base_num = 1;
   track.time_base_den = 90000;
   KirinoDecoder *raw = nullptr;
-  CHECK_EQ(kirino_decoder_create(&track, nullptr, &raw), KIRINO_INVALID_DATA);
+  CHECK_EQ(kirino_decoder_create(&track, nullptr, &raw, nullptr), KIRINO_INVALID_DATA);
   CHECK(!raw);
   track.id = {{3}, 42};
   track.service = {{3}, 7};
   track.observation = {{3}, 1};
-  CHECK_EQ(kirino_decoder_create(&track, nullptr, &raw), KIRINO_AGAIN);
+  CHECK_EQ(kirino_decoder_create(&track, nullptr, &raw, nullptr), KIRINO_AGAIN);
   CHECK(!raw);
   track.configuration_revision = 1;
   track.observation.source.value = 4;
-  CHECK_EQ(kirino_decoder_create(&track, nullptr, &raw), KIRINO_INVALID_DATA);
+  CHECK_EQ(kirino_decoder_create(&track, nullptr, &raw, nullptr), KIRINO_INVALID_DATA);
   CHECK(!raw);
 }
 

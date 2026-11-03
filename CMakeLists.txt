@@ -324,12 +324,29 @@ find_package(aribcaption CONFIG REQUIRED PATHS "${KIRINO_DEPS_PREFIX}/lib/cmake/
 add_library(kirino_core SHARED
   core/src/analysis/media_inspector.cpp core/src/timing/duration_probe.cpp core/src/timing/seek_rate.cpp core/src/api/demux_api.cpp core/src/api/decode_api.cpp core/src/api/caption_api.cpp core/src/catalog/media_catalog.cpp core/src/io/source.cpp core/src/demux/byte_seek.cpp core/src/demux/ffmpeg_demux.cpp core/src/demux/run_binding.cpp core/src/decode/video_decoder.cpp core/src/decode/audio_decoder.cpp)
 target_include_directories(kirino_core PUBLIC core/include PRIVATE core/src)
+target_sources(kirino_core PRIVATE core/src/decode/video_budget.cpp core/src/decode/video_storage.cpp)
 target_sources(kirino_core PRIVATE core/src/mmt/initialization.cpp core/src/mmt/latm.cpp core/src/mmt/index.cpp core/src/mmt/resume.cpp core/src/mmt/duration.cpp core/src/caption/caption_stream.cpp core/src/caption/caption_renderer.cpp core/src/caption/caption_snapshot.cpp core/src/caption/caption_timing.cpp core/src/demux/header_inspection.cpp core/src/demux/mmt_demux.cpp)
 target_link_libraries(kirino_core PRIVATE kirino_analysis FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil aribcaption::aribcaption)
 target_compile_options(kirino_core PRIVATE -Wall -Wextra -Werror)
 set_target_properties(kirino_core PROPERTIES BUILD_RPATH "${KIRINO_DEPS_PREFIX}/lib")
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(hevc_decode_tests tests/core/hevc_decode_tests.cpp)
+  target_include_directories(hevc_decode_tests PRIVATE tests/support core/src)
+  target_link_libraries(hevc_decode_tests PRIVATE kirino_core FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil)
+  if(APPLE)
+    enable_language(OBJCXX)
+    add_executable(hevc_output_tests tests/core/hevc_output_tests.mm
+      apple/Sources/KirinoAppleBridge/frame_bridge.mm
+      apple/Sources/KirinoAppleBridge/video_backing.mm
+      apple/Sources/KirinoAppleBridge/video_scaler.mm
+      apple/Sources/KirinoAppleBridge/video_scale_layout.mm)
+    target_include_directories(hevc_output_tests PRIVATE tests/support core/src apple/Sources/KirinoAppleBridge/include)
+    target_compile_options(hevc_output_tests PRIVATE -std=c++20 -fobjc-arc)
+    target_link_libraries(hevc_output_tests PRIVATE kirino_core FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil
+      FFmpeg::swscale FFmpeg::swresample "-framework Foundation" "-framework CoreGraphics"
+      "-framework CoreMedia" "-framework CoreVideo" "-framework Metal" "-framework IOSurface" "-framework AudioToolbox")
+  endif()
   add_executable(mmt_initialization_tests tests/core/mmt_initialization_tests.cpp core/src/mmt/initialization.cpp)
   add_executable(mmt_restart_tests tests/core/mmt_restart_tests.cpp)
   target_include_directories(mmt_restart_tests PRIVATE tests/support core/src)

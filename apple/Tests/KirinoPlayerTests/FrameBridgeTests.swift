@@ -74,7 +74,7 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
         configuration.video_path =
           hardware ? KIRINO_DECODE_REQUIRE_HARDWARE : KIRINO_DECODE_SOFTWARE
         var decoder: OpaquePointer?
-        guard kirino_decoder_create(&track, &configuration, &decoder) == KIRINO_OK, let decoder
+        guard kirino_decoder_create(&track, &configuration, &decoder, nil) == KIRINO_OK, let decoder
         else {
           continuation.resume(throwing: InputFailure.unsupported)
           return
@@ -210,7 +210,7 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
       ["primaries": 1, "transfer": 1, "matrix": 1, "range": 1] as CFDictionary, .shouldPropagate)
     var copied: Unmanaged<CMSampleBuffer>?
     var bytes = 0
-    XCTAssertEqual(kirino_apple_copy_video_sample(sample, 65536, &copied, &bytes), KIRINO_OK)
+    XCTAssertEqual(kirino_apple_copy_video_sample(sample, nil, 65536, &copied, &bytes), KIRINO_OK)
     let image = try XCTUnwrap(
       CMSampleBufferGetImageBuffer(try XCTUnwrap(copied?.takeRetainedValue())))
     let (metadata, _, _) = try ImageVideoMetadata.read(image)
@@ -402,12 +402,11 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
     let firstPixel = try first.copy(software.pointer)
     let secondPixel = try second.copy(software.pointer)
     let hardwarePixel = try first.copy(hardware.pointer)
-    XCTAssertNotNil(
-      CVBufferCopyAttachment(hardwarePixel, "org.libkirino.apple.native-frame" as CFString, nil))
+    XCTAssertFalse(CFGetAllocator(hardwarePixel) === kCFAllocatorSystemDefault)
     let hardwareBytes = try Self.visibleBytes(hardwarePixel)
+    CVBufferRemoveAllAttachments(hardwarePixel)
+    XCTAssertEqual(try Self.visibleBytes(hardwarePixel), hardwareBytes)
     let nextSoftware = try first.copy(software.pointer)
-    XCTAssertNil(
-      CVBufferCopyAttachment(nextSoftware, "org.libkirino.apple.native-frame" as CFString, nil))
     XCTAssertEqual(try Self.visibleBytes(nextSoftware), expected)
     first.reset()
     first.destroy()

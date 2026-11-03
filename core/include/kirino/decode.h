@@ -3,6 +3,7 @@
 #define KIRINO_DECODE_H
 #include "timing.h"
 #include "types.h"
+#include "video_budget.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -22,14 +23,33 @@ typedef struct {
   KirinoAACSelection aac_selection; /* DEFAULT preserves both source channels. */
   uint64_t epoch;
   size_t max_packet_bytes, max_frame_bytes; /* Zero selects bounded defaults. */
+  KirinoVideoBudget *video_budget;          /* Borrowed at create; shared state retained. */
 } KirinoDecodeConfig;
+
+typedef enum {
+  KIRINO_DECODE_REASON_NONE,
+  KIRINO_DECODE_CODEC_UNAVAILABLE,
+  KIRINO_DECODE_PROFILE_UNSUPPORTED,
+  KIRINO_DECODE_HARDWARE_UNAVAILABLE,
+  KIRINO_DECODE_PIXEL_FORMAT_UNSUPPORTED,
+  KIRINO_DECODE_RESOURCE_LIMIT,
+  KIRINO_DECODE_ALLOCATION_FAILED
+} KirinoDecodeReason;
+
+typedef struct {
+  KirinoDecodeReason reason;
+  int32_t native_code;
+  bool input_consumed;
+} KirinoDecodeFailure;
 
 typedef enum {
   KIRINO_PIXEL_UNKNOWN,
   KIRINO_PIXEL_YUV420P,
   KIRINO_PIXEL_NV12,
   KIRINO_PIXEL_BGRA,
-  KIRINO_PIXEL_HARDWARE
+  KIRINO_PIXEL_HARDWARE,
+  KIRINO_PIXEL_YUV420P10LE,
+  KIRINO_PIXEL_P010LE
 } KirinoPixelFormat;
 
 typedef enum {
@@ -97,7 +117,8 @@ typedef struct {
  * pending codec output, without invalidating owned frames. Hardware surfaces
  * have no CPU planes; native access belongs to an Apple adapter. */
 KirinoStatus kirino_decoder_create(const KirinoTrackView *, const KirinoDecodeConfig *,
-                                   KirinoDecoder **);
+                                   KirinoDecoder **, KirinoDecodeFailure *);
+KirinoDecodeFailure kirino_decoder_failure(const KirinoDecoder *);
 KirinoStatus kirino_decoder_send(KirinoDecoder *, const KirinoPacket *);
 KirinoStatus kirino_decoder_receive(KirinoDecoder *, KirinoFrame **);
 KirinoStatus kirino_decoder_drain(KirinoDecoder *);

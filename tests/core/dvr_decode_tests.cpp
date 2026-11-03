@@ -108,7 +108,7 @@ void test_positioned_packets_decode_in_admitted_clock_without_changing_ts() {
     if (track.kind != KIRINO_MEDIA_VIDEO && track.kind != KIRINO_MEDIA_AUDIO)
       continue;
     KirinoDecoder *decoder = nullptr;
-    CHECK_EQ(kirino_decoder_create(&track, &dc, &decoder), KIRINO_OK);
+    CHECK_EQ(kirino_decoder_create(&track, &dc, &decoder, nullptr), KIRINO_OK);
     decoders.emplace(track.id.value,
                      decltype(decoders)::mapped_type(decoder, kirino_decoder_destroy));
   }
@@ -187,7 +187,7 @@ DecodedArtifact decode_artifact(Bytes bytes) {
     if (track.kind != KIRINO_MEDIA_VIDEO && track.kind != KIRINO_MEDIA_AUDIO)
       continue;
     KirinoDecoder *d = nullptr;
-    CHECK_EQ(kirino_decoder_create(&track, &config, &d), KIRINO_OK);
+    CHECK_EQ(kirino_decoder_create(&track, &config, &d, nullptr), KIRINO_OK);
     decoders.emplace(track.id.value, decltype(decoders)::mapped_type(d, kirino_decoder_destroy));
   }
   DecodedArtifact result;

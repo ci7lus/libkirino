@@ -779,7 +779,7 @@ public actor PlaybackSession {
   /// Minimum coded output height before normal presentation and PiP composition.
   /// Configure while idle, before preparing an input. Nil preserves source dimensions.
   public private(set) var minimumVideoHeight: Int?
-  private var videoScaleBudget: VideoScaleBudget?
+  private var videoImageBudget: VideoImageBudget?
   private var videoConfigurationOperations = 0
   public private(set) var videoFit = CaptionFit.fit
   nonisolated let captionDisplayRegistration = CaptionDisplayRegistration()
@@ -1764,6 +1764,7 @@ public actor PlaybackSession {
     let chosen = PlaybackLimits(connectionTimeout: connectionTimeout)
     limits = chosen
     captionBudget = CaptionBudget(limits: chosen)
+    videoImageBudget = try? VideoImageBudget(limits: chosen)
     evidence = MediaEvidenceHistory(
       maxRecordsPerKind: chosen.maxPendingMedia + chosen.maxRetainedOutputFrames + 1)
     pending = PendingMedia(limits: chosen)
@@ -1807,6 +1808,7 @@ public actor PlaybackSession {
       didApply: { [invalidations = informationExecutor.invalidations] in invalidations.signal() })
     self.limits = limits
     captionBudget = CaptionBudget(limits: limits)
+    videoImageBudget = try? VideoImageBudget(limits: limits)
     evidence = MediaEvidenceHistory(
       maxRecordsPerKind: limits.maxPendingMedia + limits.maxRetainedOutputFrames + 1)
     pending = PendingMedia(limits: limits)
@@ -2065,8 +2067,8 @@ public actor PlaybackSession {
       videoConfigurationOperations == 0
     else { throw PlaybackFailure.invalidState }
     if let height, !(1...2160).contains(height) { throw PlaybackFailure.invalidValue }
-    if height != nil, videoScaleBudget == nil {
-      videoScaleBudget = try VideoScaleBudget(limits: limits)
+    if height != nil, videoImageBudget == nil {
+      videoImageBudget = try VideoImageBudget(limits: limits)
     }
     minimumVideoHeight = height
   }
@@ -3080,9 +3082,13 @@ public actor PlaybackSession {
     generation: UInt64,
     seek: RecordingSeekTarget?
   ) {
+    guard let videoImageBudget else {
+      fail(.failed(code: Int32(KIRINO_NO_MEMORY.rawValue)))
+      return
+    }
     let current = workerFactory()
     current.configureCaptionBudget(captionBudget)
-    current.configureVideoOutput(minimumHeight: minimumVideoHeight, budget: videoScaleBudget)
+    current.configureVideoOutput(minimumHeight: minimumVideoHeight, budget: videoImageBudget)
     current.configureBroadcast(broadcastControl.begin(broadcastRequest))
     current.events.admission.accept(
       generation: generation, epoch: nil, audio: audioRevision, video: videoRevision)

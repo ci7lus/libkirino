@@ -1,8 +1,9 @@
-#include "pixel_buffer.hpp"
 // SPDX-License-Identifier: MPL-2.0
 #include "KirinoFrameBridge.h"
 #include "api/frame_internal.hpp"
 #include "api/status_boundary.hpp"
+#include "pixel_buffer.hpp"
+#include "video_backing.hpp"
 #include <AudioToolbox/AudioToolbox.h>
 #import <Foundation/Foundation.h>
 extern "C" {
@@ -34,7 +35,12 @@ struct KirinoAppleVideoConverter {
   CVPixelBufferPoolRef pool = nullptr;
   std::optional<StorageKey> key;
 
-  KirinoAppleVideoConverter() = default;
+  std::shared_ptr<kirino::decode::VideoBudgetState> images;
+  std::shared_ptr<kirino::decode::VideoLease> cache, workspace;
+
+  explicit KirinoAppleVideoConverter(KirinoVideoBudget *budget)
+      : images(kirino::decode::video_budget_state(budget)) {}
+
   KirinoAppleVideoConverter(const KirinoAppleVideoConverter &) = delete;
   KirinoAppleVideoConverter &operator=(const KirinoAppleVideoConverter &) = delete;
 
@@ -43,9 +49,11 @@ struct KirinoAppleVideoConverter {
   void reset() {
     sws_freeContext(scaler);
     scaler = nullptr;
+    workspace.reset();
     if (pool)
       CVPixelBufferPoolRelease(pool);
     pool = nullptr;
+    cache.reset();
     key.reset();
   }
 
@@ -64,6 +72,19 @@ struct KirinoAppleVideoConverter {
     };
     if (!key || *key != requested) {
       reset();
+      auto bound = kirino::apple::video_image_bound(requested.width, requested.height);
+      std::shared_ptr<kirino::decode::VideoLease> candidate_workspace;
+      auto reserved = kirino::apple::reserve_video(
+          images, kirino::decode::VideoStorage::workspace,
+          64 * 1024 + 512 * (size_t(requested.width) + requested.height + 16), 0,
+          candidate_workspace);
+      if (reserved != KIRINO_OK)
+        return reserved;
+      std::shared_ptr<kirino::decode::VideoLease> candidate_cache;
+      reserved = kirino::apple::reserve_video(images, kirino::decode::VideoStorage::cache,
+                                              3 * bound, 3, candidate_cache);
+      if (reserved != KIRINO_OK)
+        return reserved;
       NSDictionary *attributes = @{
         (__bridge NSString *)kCVPixelBufferWidthKey : @(requested.width),
         (__bridge NSString *)kCVPixelBufferHeightKey : @(requested.height),
@@ -75,6 +96,8 @@ struct KirinoAppleVideoConverter {
                                         (__bridge CFDictionaryRef)attributes, &pool);
       if (cv != kCVReturnSuccess)
         return allocation_failure(cv);
+      cache = std::move(candidate_cache);
+      workspace = std::move(candidate_workspace);
       key = requested;
     }
     NSDictionary *threshold = @{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey : @3};
@@ -89,12 +112,13 @@ struct KirinoAppleVideoConverter {
   }
 };
 
-extern "C" KirinoStatus kirino_apple_video_converter_create(KirinoAppleVideoConverter **out) {
+extern "C" KirinoStatus kirino_apple_video_converter_create(KirinoVideoBudget *budget,
+                                                            KirinoAppleVideoConverter **out) {
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
   return kirino::api::boundary([&] {
-    *out = new KirinoAppleVideoConverter;
+    *out = new KirinoAppleVideoConverter(budget);
     return KIRINO_OK;
   });
 }
@@ -107,19 +131,6 @@ extern "C" void kirino_apple_video_converter_reset(KirinoAppleVideoConverter *co
 extern "C" void kirino_apple_video_converter_destroy(KirinoAppleVideoConverter *converter) {
   delete converter;
 }
-
-@interface KAppleFrameLease : NSObject {
-@public
-  KirinoFrame *frame;
-}
-@end
-@implementation KAppleFrameLease
-
-- (void)dealloc {
-  kirino_frame_release(frame);
-}
-
-@end
 
 template <auto StringForCode, auto CodeForString> static CFStringRef colour(int32_t code) {
   if (code <= 0 || code == 2)
@@ -231,10 +242,10 @@ kirino_apple_video_converter_copy_pixel_buffer(KirinoAppleVideoConverter *conver
   if (!native || !view || view->kind != KIRINO_MEDIA_VIDEO)
     return KIRINO_INVALID_DATA;
   const auto &v = *view;
-  if (v.bit_depth != 8 || v.width <= 0 || v.height <= 0 || v.width > 3840 || v.height > 2160 ||
-      v.colour_transfer == 16 || v.colour_transfer == 18)
+  if ((v.bit_depth != 8 && v.bit_depth != 10) || v.width <= 0 || v.height <= 0 || v.width > 7680 ||
+      v.height > 4320 || v.colour_transfer == 16)
     return KIRINO_UNSUPPORTED;
-  return kirino::api::boundary([&] {
+  auto result = kirino::api::boundary([&] {
     @autoreleasepool {
       CFGuard<CVPixelBufferRef> pixel;
       if (v.hardware) {
@@ -242,35 +253,26 @@ kirino_apple_video_converter_copy_pixel_buffer(KirinoAppleVideoConverter *conver
         auto surface = source ? CVPixelBufferGetIOSurface(source) : nullptr;
         if (!surface)
           return KIRINO_UNSUPPORTED;
-        NSDictionary *surface_attributes = @{
-          (__bridge NSString *)
-          kCVPixelBufferPixelFormatTypeKey : @(CVPixelBufferGetPixelFormatType(source)),
-          (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey : @YES
-        };
-        auto cv = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface,
-                                                   (__bridge CFDictionaryRef)surface_attributes,
-                                                   &pixel.value);
-        if (cv != kCVReturnSuccess) {
-          if (failure)
-            *failure = {KIRINO_APPLE_FAILURE_FRAME_CONVERSION,
-                        KIRINO_NO_MEMORY,
-                        KIRINO_OK,
-                        KIRINO_APPLE_PLATFORM_CORE_VIDEO,
-                        cv,
-                        false,
-                        true};
-          return KIRINO_NO_MEMORY;
-        }
+        auto wrapped =
+            kirino::apple::wrap_video_backing(source, frame, {}, converter->images, &pixel.value);
+        if (wrapped != KIRINO_OK)
+          return wrapped;
         CVBufferPropagateAttachments(source, pixel.value);
-        KAppleFrameLease *lease = [KAppleFrameLease new];
-        lease->frame = const_cast<KirinoFrame *>(frame);
-        kirino_frame_retain(lease->frame);
-        CVBufferSetAttachment(pixel.value, CFSTR("org.libkirino.apple.native-frame"),
-                              (__bridge CFTypeRef)lease, kCVAttachmentMode_ShouldNotPropagate);
       } else {
-        auto format = v.colour_range == KIRINO_RANGE_FULL
-                          ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                          : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        auto format = v.bit_depth == 10 ? (v.colour_range == KIRINO_RANGE_FULL
+                                               ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+                                               : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+                                        : (v.colour_range == KIRINO_RANGE_FULL
+                                               ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                                               : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        auto bound = kirino::apple::video_image_bound(v.width, v.height);
+        if (bound > converter->images->limits.max_image_bytes)
+          return KIRINO_LIMIT;
+        std::shared_ptr<kirino::decode::VideoLease> lease;
+        auto reserved = kirino::apple::reserve_video(
+            converter->images, kirino::decode::VideoStorage::image, bound, 1, lease);
+        if (reserved != KIRINO_OK)
+          return reserved;
         auto allocation =
             converter->acquire({v.width, v.height, native->format, format}, &pixel.value, failure);
         if (allocation != KIRINO_OK)
@@ -278,11 +280,14 @@ kirino_apple_video_converter_copy_pixel_buffer(KirinoAppleVideoConverter *conver
         CVBufferRemoveAllAttachments(pixel.value);
         converter->scaler = sws_getCachedContext(
             converter->scaler, v.width, v.height, static_cast<AVPixelFormat>(native->format),
-            v.width, v.height, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            v.width, v.height, v.bit_depth == 10 ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12,
+            SWS_BILINEAR, nullptr, nullptr, nullptr);
         if (!converter->scaler)
           return KIRINO_UNSUPPORTED;
         const int *coefficients =
-            sws_getCoefficients(v.colour_matrix == 1 ? SWS_CS_ITU709 : SWS_CS_ITU601);
+            sws_getCoefficients(v.colour_matrix == 9 || v.colour_matrix == 10 ? SWS_CS_BT2020
+                                : v.colour_matrix == 1                        ? SWS_CS_ITU709
+                                                                              : SWS_CS_ITU601);
         int range = v.colour_range == KIRINO_RANGE_FULL;
         if (sws_setColorspaceDetails(converter->scaler, coefficients, range, coefficients, range, 0,
                                      1 << 16, 1 << 16) < 0)
@@ -311,16 +316,30 @@ kirino_apple_video_converter_copy_pixel_buffer(KirinoAppleVideoConverter *conver
         CVPixelBufferUnlockBaseAddress(pixel.value, 0);
         if (rows != v.height)
           return KIRINO_IO_ERROR;
+        auto actual = kirino::apple::video_image_bytes(pixel.value);
+        if (!actual || actual > bound || !lease->resize(actual))
+          return KIRINO_LIMIT;
+        CFGuard<CVPixelBufferRef> wrapped;
+        auto status = kirino::apple::wrap_video_backing(pixel.value, nullptr, std::move(lease),
+                                                        converter->images, &wrapped.value);
+        if (status != KIRINO_OK)
+          return status;
+        CFRelease(pixel.value);
+        pixel.value = wrapped.value;
+        wrapped.value = nullptr;
       }
+      CVBufferRemoveAttachment(pixel.value, kCVImageBufferCGColorSpaceKey);
       metadata(pixel.value, v);
       *out = pixel.value;
       pixel.value = nullptr;
       return KIRINO_OK;
     }
   });
+  return result;
 }
 
-extern "C" KirinoStatus kirino_apple_copy_video_sample(CMSampleBufferRef source, size_t max_bytes,
+extern "C" KirinoStatus kirino_apple_copy_video_sample(CMSampleBufferRef source,
+                                                       KirinoVideoBudget *budget, size_t max_bytes,
                                                        CMSampleBufferRef *out, size_t *bytes) {
   if (!out || !bytes)
     return KIRINO_INVALID_DATA;
@@ -337,12 +356,24 @@ extern "C" KirinoStatus kirino_apple_copy_video_sample(CMSampleBufferRef source,
     return KIRINO_UNSUPPORTED;
   auto width = CVPixelBufferGetWidth(image);
   auto height = CVPixelBufferGetHeight(image);
-  if (!width || !height || width > 3840 || height > 2160 || CVPixelBufferGetPlaneCount(image) != 2)
+  if (!width || !height || width > 7680 || height > 4320 || CVPixelBufferGetPlaneCount(image) != 2)
     return KIRINO_UNSUPPORTED;
   if ((width * height * 3 * (ten_bit ? 2 : 1) + 1) / 2 > max_bytes)
     return KIRINO_LIMIT;
   return kirino::api::boundary([&] {
     @autoreleasepool {
+      auto images = budget ? kirino::decode::video_budget_state(budget)
+                           : kirino::apple::video_backing_budget(image);
+      if (!images)
+        images = kirino::decode::video_budget_state(nullptr);
+      auto bound = kirino::apple::video_image_bound(width, height);
+      if (bound > images->limits.max_image_bytes)
+        return KIRINO_LIMIT;
+      std::shared_ptr<kirino::decode::VideoLease> lease;
+      auto reserved = kirino::apple::reserve_video(images, kirino::decode::VideoStorage::image,
+                                                   bound, 1, lease);
+      if (reserved != KIRINO_OK)
+        return reserved;
       CFGuard<CVPixelBufferRef> copy;
       NSDictionary *attrs = @{
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
@@ -351,8 +382,8 @@ extern "C" KirinoStatus kirino_apple_copy_video_sample(CMSampleBufferRef source,
       if (CVPixelBufferCreate(nullptr, width, height, format, (__bridge CFDictionaryRef)attrs,
                               &copy.value) != kCVReturnSuccess)
         return KIRINO_NO_MEMORY;
-      auto size = CVPixelBufferGetDataSize(copy.value);
-      if (size > max_bytes)
+      auto size = kirino::apple::video_image_bytes(copy.value);
+      if (!size || size > bound || !lease->resize(size) || size > max_bytes)
         return KIRINO_LIMIT;
       if (CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
         return KIRINO_IO_ERROR;
@@ -376,6 +407,14 @@ extern "C" KirinoStatus kirino_apple_copy_video_sample(CMSampleBufferRef source,
       }
       CVPixelBufferUnlockBaseAddress(copy.value, 0);
       CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+      CFGuard<CVPixelBufferRef> wrapped;
+      auto wrapped_status = kirino::apple::wrap_video_backing(copy.value, nullptr, std::move(lease),
+                                                              images, &wrapped.value);
+      if (wrapped_status != KIRINO_OK)
+        return wrapped_status;
+      CFRelease(copy.value);
+      copy.value = wrapped.value;
+      wrapped.value = nullptr;
       CVBufferPropagateAttachments(image, copy.value);
       auto source_description = CMSampleBufferGetFormatDescription(source);
       for (auto key : {kCMFormatDescriptionExtension_ColorPrimaries,

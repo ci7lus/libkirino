@@ -10,7 +10,10 @@ extern "C" KirinoClockStamp kirino_frame_clock_stamp(const KirinoFrame *f) {
 using kirino::api::boundary;
 extern "C" {
 KirinoStatus kirino_decoder_create(const KirinoTrackView *track,
-                                   const KirinoDecodeConfig *requested, KirinoDecoder **out) {
+                                   const KirinoDecodeConfig *requested, KirinoDecoder **out,
+                                   KirinoDecodeFailure *failure) {
+  if (failure)
+    *failure = {};
   if (!out)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
@@ -28,26 +31,46 @@ KirinoStatus kirino_decoder_create(const KirinoTrackView *track,
     return KIRINO_LIMIT;
   if (!((track->kind == KIRINO_MEDIA_AUDIO && track->codec == KIRINO_CODEC_AAC) ||
         (track->kind == KIRINO_MEDIA_VIDEO &&
-         (track->codec == KIRINO_CODEC_H264 || track->codec == KIRINO_CODEC_MPEG2VIDEO))))
+         (track->codec == KIRINO_CODEC_H264 || track->codec == KIRINO_CODEC_HEVC ||
+          track->codec == KIRINO_CODEC_MPEG2VIDEO))))
     return KIRINO_UNSUPPORTED;
   auto config = requested ? *requested : KirinoDecodeConfig{};
+  const auto image_limit = config.video_budget ? config.video_budget->state->limits.max_image_bytes
+                                               : kirino_video_default_limits().max_image_bytes;
+  if (config.max_packet_bytes > INT_MAX ||
+      (track->kind == KIRINO_MEDIA_VIDEO && config.max_frame_bytes > image_limit))
+    return KIRINO_LIMIT;
   if (config.video_path < KIRINO_DECODE_SOFTWARE ||
       config.video_path > KIRINO_DECODE_REQUIRE_HARDWARE ||
       config.aac_selection < KIRINO_AAC_DEFAULT || config.aac_selection > KIRINO_AAC_SUB)
     return KIRINO_INVALID_DATA;
-  return boundary([&] {
+  auto result = boundary([&] {
     auto decoder = std::make_unique<KirinoDecoder>(*track, config);
     auto status = decoder->initialize();
+    if (status != KIRINO_OK)
+      decoder->failure.input_consumed = false;
+    if (failure)
+      *failure = decoder->failure;
     if (status == KIRINO_OK)
       *out = decoder.release();
     return status;
   });
+  if (result == KIRINO_NO_MEMORY && failure && failure->reason == KIRINO_DECODE_REASON_NONE)
+    *failure = {KIRINO_DECODE_ALLOCATION_FAILED, AVERROR(ENOMEM), false};
+  return result;
+}
+
+KirinoDecodeFailure kirino_decoder_failure(const KirinoDecoder *d) {
+  return d ? d->failure : KirinoDecodeFailure{};
 }
 
 KirinoStatus kirino_decoder_send(KirinoDecoder *d, const KirinoPacket *p) {
   if (!d)
     return KIRINO_INVALID_DATA;
-  return boundary([&] { return d->send(p); });
+  auto result = boundary([&] { return d->send(p); });
+  if (result == KIRINO_NO_MEMORY && d->failure.reason == KIRINO_DECODE_REASON_NONE)
+    d->failure = {KIRINO_DECODE_ALLOCATION_FAILED, AVERROR(ENOMEM), false};
+  return result;
 }
 
 KirinoStatus kirino_decoder_receive(KirinoDecoder *d, KirinoFrame **out) {
@@ -56,13 +79,19 @@ KirinoStatus kirino_decoder_receive(KirinoDecoder *d, KirinoFrame **out) {
   *out = nullptr;
   if (!d)
     return KIRINO_INVALID_DATA;
-  return boundary([&] { return d->receive(out); });
+  auto result = boundary([&] { return d->receive(out); });
+  if (result == KIRINO_NO_MEMORY && d->failure.reason == KIRINO_DECODE_REASON_NONE)
+    d->failure = {KIRINO_DECODE_ALLOCATION_FAILED, AVERROR(ENOMEM), false};
+  return result;
 }
 
 KirinoStatus kirino_decoder_drain(KirinoDecoder *d) {
   if (!d)
     return KIRINO_INVALID_DATA;
-  return boundary([&] { return d->drain(); });
+  auto result = boundary([&] { return d->drain(); });
+  if (result == KIRINO_NO_MEMORY && d->failure.reason == KIRINO_DECODE_REASON_NONE)
+    d->failure = {KIRINO_DECODE_ALLOCATION_FAILED, AVERROR(ENOMEM), false};
+  return result;
 }
 
 void kirino_decoder_reset(KirinoDecoder *d, uint64_t epoch) {

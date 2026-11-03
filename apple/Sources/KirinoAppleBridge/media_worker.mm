@@ -3,6 +3,7 @@
 #include "api/frame_internal.hpp"
 #include "api/status_boundary.hpp"
 #include "codec_recovery.hpp"
+#include "decode/video_budget.hpp"
 #include "demux/demux_internal.hpp"
 #include "kirino_deinterlace.h"
 #include "si/si_internal.hpp"
@@ -34,7 +35,6 @@ struct KirinoAppleMedia {
 };
 
 using Media = Owned<KirinoAppleMedia, kirino_apple_media_release>;
-static constexpr size_t media_limit = 32 * 1024 * 1024;
 
 static size_t packet_cost(const KirinoPacket *packet) {
   if (packet->mmt_sample) {
@@ -67,6 +67,7 @@ static size_t packet_cost(const KirinoPacket *packet) {
 }
 
 struct DecoderSlot {
+  Frame conversion_pending{nullptr, kirino_frame_release};
   Owned<KirinoDecoder, kirino_decoder_destroy> decoder{nullptr, kirino_decoder_destroy};
   std::deque<Packet> packets;
   size_t packet_bytes = 0;
@@ -153,7 +154,8 @@ static const KirinoTrackView *choose_track(const KirinoCatalogView &catalog,
     if (!metadata ||
         (kind == KIRINO_MEDIA_AUDIO
              ? track.codec != KIRINO_CODEC_AAC
-             : track.codec != KIRINO_CODEC_MPEG2VIDEO && track.codec != KIRINO_CODEC_H264) ||
+             : track.codec != KIRINO_CODEC_MPEG2VIDEO && track.codec != KIRINO_CODEC_H264 &&
+                   track.codec != KIRINO_CODEC_HEVC) ||
         metadata->decode.state == KIRINO_CAPABILITY_UNSUPPORTED) {
       if (command.mode == KIRINO_SELECT_SPECIFIED)
         result.reason = KIRINO_SELECTION_UNSUPPORTED;
@@ -184,7 +186,7 @@ static KirinoStatus create_slot(const KirinoTrackView &track, const KirinoMediaC
   if (metadata->observed_offset > uint64_t(INT64_MAX))
     return KIRINO_LIMIT;
   KirinoDecoder *decoder = nullptr;
-  auto status = kirino_decoder_create(&track, &config, &decoder);
+  auto status = kirino_decoder_create(&track, &config, &decoder, nullptr);
   if (status != KIRINO_OK)
     return status;
   slot.decoder.reset(decoder);
@@ -364,8 +366,7 @@ struct KirinoAppleOpenInput {
   KirinoAppleWorkerConfig config;
   Owned<KirinoCaptionBudget, kirino_caption_budget_release> caption{nullptr,
                                                                     kirino_caption_budget_release};
-  Owned<KirinoAppleVideoScaleBudget, kirino_apple_video_scale_budget_release> scale{
-      nullptr, kirino_apple_video_scale_budget_release};
+  Owned<KirinoVideoBudget, kirino_video_budget_release> scale{nullptr, kirino_video_budget_release};
   Owned<KirinoRecordingOrigin, kirino_recording_origin_release> origin{
       nullptr, kirino_recording_origin_release};
   std::optional<KirinoDVRClockBinding> dvr;
@@ -391,10 +392,18 @@ struct KirinoAppleOpenInput {
       kirino_caption_budget_retain(config.caption_budget);
       caption.reset(config.caption_budget);
     }
-    if (config.video_scale_budget) {
-      kirino_apple_video_scale_budget_retain(config.video_scale_budget);
-      scale.reset(config.video_scale_budget);
+    if (config.video_budget) {
+      kirino_video_budget_retain(config.video_budget);
+      scale.reset(config.video_budget);
+    } else {
+      KirinoVideoBudget *budget = nullptr;
+      auto status = kirino_video_budget_create(nullptr, &budget);
+      if (status != KIRINO_OK)
+        throw kirino::api::Error{status};
+      scale.reset(budget);
+      config.video_budget = budget;
     }
+    config.decode.video_budget = config.video_budget;
     if (config.demux.recording_origin) {
       auto *value = const_cast<KirinoRecordingOrigin *>(config.demux.recording_origin);
       kirino_recording_origin_retain(value);
@@ -581,8 +590,13 @@ struct KirinoAppleWorker {
   MeteredSource &input;
 
   explicit KirinoAppleWorker(std::unique_ptr<KirinoAppleOpenInput> prepared)
-      : opening(std::move(prepared)), input(opening->meter), byte_target(opening->byte_target) {}
+      : opening(std::move(prepared)), input(opening->meter), byte_target(opening->byte_target) {
+    media_limit = opening->config.decode.max_frame_bytes
+                      ? opening->config.decode.max_frame_bytes
+                      : opening->config.video_budget->state->limits.max_image_bytes;
+  }
 
+  size_t media_limit;
   std::optional<uint64_t> byte_target;
   KirinoAppleSeekStart seek_start{};
   Owned<KirinoDemux, kirino_demux_destroy> demux{nullptr, kirino_demux_destroy};
@@ -687,7 +701,7 @@ struct KirinoAppleWorker {
   void remember(KirinoPacket *packet) {
     const auto &v = *kirino_packet_view(packet);
     if (v.codec != KIRINO_CODEC_AAC && v.codec != KIRINO_CODEC_H264 &&
-        v.codec != KIRINO_CODEC_MPEG2VIDEO)
+        v.codec != KIRINO_CODEC_MPEG2VIDEO && v.codec != KIRINO_CODEC_HEVC)
       return;
     if (!packets.empty() && kirino_packet_view(packets.back().packet.get())->epoch != v.epoch) {
       packets.clear();
@@ -1218,6 +1232,21 @@ struct KirinoAppleWorker {
       return KIRINO_AGAIN;
     if (!view.pts.valid || !view.duration.valid)
       return KIRINO_INVALID_DATA;
+    if (view.field_order == KIRINO_FIELD_PROGRESSIVE && kd && !kd_ended) {
+      if (!kd_draining) {
+        auto status = kd_drain(kd.get());
+        if (status != KD_OK && status != KD_END && status != KD_AGAIN)
+          return kd_status(status);
+        if (status != KD_AGAIN)
+          kd_draining = true;
+      }
+      return KIRINO_AGAIN;
+    }
+    if (view.field_order == KIRINO_FIELD_PROGRESSIVE && kd) {
+      kd.reset();
+      intervals.clear();
+      kd_draining = kd_ended = kd_format_reset = false;
+    }
     auto status = kirino_apple_video_converter_copy_pixel_buffer(video_converter.get(), frame,
                                                                  &pending_pixel, &failure);
     if (status != KIRINO_OK)
@@ -1232,7 +1261,7 @@ struct KirinoAppleWorker {
     const auto frame_serial = ++video_frame_serial;
     auto pts = CMTimeMake(view.pts.value, view.pts.timescale);
     auto duration = CMTimeMake(view.duration.value, view.duration.timescale);
-    if (view.field_order == KIRINO_FIELD_PROGRESSIVE && !kd) {
+    if (view.field_order == KIRINO_FIELD_PROGRESSIVE) {
       auto result = video_sample(pending_pixel, pts, duration, view.epoch, track, view.format_id,
                                  slot->public_id, slot->media_revision, frame->clock, frame_serial,
                                  0, view.source_position, out);
@@ -1328,7 +1357,7 @@ struct KirinoAppleWorker {
     config.aac_selection = audio_command.dual_mono;
     slot.definition.codec_config = slot.configuration.data();
     KirinoDecoder *raw = nullptr;
-    auto status = kirino_decoder_create(&slot.definition, &config, &raw);
+    auto status = kirino_decoder_create(&slot.definition, &config, &raw, nullptr);
     if (status == KIRINO_OK)
       slot.decoder.reset(raw);
     return status;
@@ -1675,7 +1704,7 @@ struct KirinoAppleWorker {
                                     [=](const auto &s) { return s.kind == kind; });
     return !queued &&
            (!slot || (slot->ended && replay_packets.empty() && slot->packets.empty() &&
-                      !slot->ready && !slot->scale_pending &&
+                      !slot->ready && !slot->scale_pending && !slot->conversion_pending &&
                       (kind != KIRINO_MEDIA_VIDEO || (!pending_pixel && (!kd || kd_ended)))));
   }
 
@@ -1728,6 +1757,15 @@ struct KirinoAppleWorker {
         return KIRINO_OK;
       }
     }
+    if (slot.conversion_pending) {
+      KirinoAppleMedia *media = nullptr;
+      auto status = convert(slot.conversion_pending.get(), slot.id, &media);
+      if (status != KIRINO_AGAIN || pending_pixel)
+        slot.conversion_pending.reset();
+      if (status == KIRINO_OK)
+        return retain_offer(slot, media);
+      return status;
+    }
     using namespace kirino::apple;
     const bool has_packet = !slot.packets.empty();
     const auto *packet_view = has_packet ? kirino_packet_view(slot.packets.front().get()) : nullptr;
@@ -1771,6 +1809,8 @@ struct KirinoAppleWorker {
       auto converted = convert(frame.get(), slot.id, &media);
       if (converted == KIRINO_OK)
         return retain_offer(slot, media);
+      if (converted == KIRINO_AGAIN && !pending_pixel)
+        slot.conversion_pending = std::move(frame);
       return converted;
     }
     case CodecEvent::packet:
@@ -2003,9 +2043,12 @@ struct KirinoAppleWorker {
     out.epoch_start = epoch_start;
     if (seek_pending_tracks.empty() || seek_start.kind == KIRINO_APPLE_SEEK_END)
       out.seek_start = seek_start;
-    out.pending_video_input = pending_pixel != nullptr ||
-                              std::any_of(decoders.begin(), decoders.end(),
-                                          [](const auto &s) { return bool(s.scale_pending); });
+    out.pending_video_input =
+        pending_pixel != nullptr ||
+        std::any_of(decoders.begin(), decoders.end(),
+                    [](const auto &slot) { return bool(slot.conversion_pending); }) ||
+        std::any_of(decoders.begin(), decoders.end(),
+                    [](const auto &s) { return bool(s.scale_pending); });
     out.kd_intervals = intervals.size();
     out.peak_audio_packet_count = peak_audio_packet_count;
     out.peak_video_packet_count = peak_video_packet_count;
@@ -2090,19 +2133,18 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
       return KIRINO_INVALID_DATA;
     if (config.start_mode == KIRINO_APPLE_START_POSITIONED_DVR && !config.demux.dvr_clock)
       return KIRINO_INVALID_DATA;
-    if (config.minimum_video_height > 2160 ||
-        (config.minimum_video_height && !config.video_scale_budget))
+    if (config.minimum_video_height > 2160 || (config.minimum_video_height && !config.video_budget))
       return KIRINO_INVALID_DATA;
     auto worker = std::make_unique<KirinoAppleWorker>(std::move(prepared));
     KirinoAppleVideoConverter *converter = nullptr;
-    auto converter_status = kirino_apple_video_converter_create(&converter);
+    auto converter_status = kirino_apple_video_converter_create(config.video_budget, &converter);
     if (converter_status != KIRINO_OK)
       return converter_status;
     worker->video_converter.reset(converter);
     if (config.minimum_video_height) {
       KirinoAppleVideoScaler *scaler = nullptr;
-      auto status = kirino_apple_video_scaler_create(config.minimum_video_height, media_limit,
-                                                     config.video_scale_budget, &scaler);
+      auto status = kirino_apple_video_scaler_create(
+          config.minimum_video_height, worker->media_limit, config.video_budget, &scaler);
       if (status != KIRINO_OK)
         return status;
       worker->video_scaler.reset(scaler);
@@ -2226,6 +2268,7 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
     worker->catalog.reset(catalog);
     auto view = kirino_catalog_view(catalog);
     auto decode_config = config.decode;
+    decode_config.video_budget = config.video_budget;
     decode_config.epoch = view->epoch;
     worker->decode_config = decode_config;
     status = worker->refresh_common();

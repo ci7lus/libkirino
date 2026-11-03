@@ -1,0 +1,315 @@
+--- a/libavcodec/avcodec.h
++++ b/libavcodec/avcodec.h
+@@ -440,6 +440,29 @@
+  * structure field names for historic reasons or brevity.
+  * sizeof(AVCodecContext) must not be used outside libav*.
+  */
++
++/* Local storage admission extension. Callback leases are released by the actual
++ * allocation owner. A reserve callback must not return EAGAIN after codec input
++ * consumption. Pixel allocation sizes exclude opaque platform workspace. */
++enum AVVideoStorageKind {
++    AV_VIDEO_STORAGE_WORKSPACE,
++    AV_VIDEO_STORAGE_SESSION,
++    AV_VIDEO_STORAGE_IMAGE,
++};
++typedef struct AVVideoStorageRequest {
++    enum AVVideoStorageKind kind;
++    size_t bytes;
++    int width, height, depth, profile, chroma_format, tier, layers;
++    const AVFrame *frame;
++} AVVideoStorageRequest;
++typedef struct AVVideoStorageHooks {
++    void *opaque;
++    int require_hardware;
++    int (*reserve)(void *opaque, const AVVideoStorageRequest *, AVBufferRef **lease);
++    int (*image_size)(void *opaque, AVBufferRef *lease, size_t bytes);
++    void (*hardware_status)(void *opaque, int hardware);
++} AVVideoStorageHooks;
++
+ typedef struct AVCodecContext {
+     /**
+      * information on struct for av_log
+@@ -1935,6 +1958,9 @@
+      * - decoding: Set by libavcodec
+      */
+     enum AVAlphaMode alpha_mode;
++
++    /* Borrowed for the codec context lifetime; NULL preserves upstream behavior. */
++    const AVVideoStorageHooks *video_storage;
+ } AVCodecContext;
+ 
+ /**
+--- a/libavcodec/hevc/hevcdec.h
++++ b/libavcodec/hevc/hevcdec.h
+@@ -450,6 +450,7 @@
+ } HEVCLocalContext;
+ 
+ typedef struct HEVCLayerContext {
++    AVBufferRef *storage_lease;
+     HEVCFrame               DPB[32];
+     HEVCFrame              *cur_frame;
+ 
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -97,10 +97,11 @@
+ 
+     av_refstruct_pool_uninit(&l->tab_mvf_pool);
+     av_refstruct_pool_uninit(&l->rpl_tab_pool);
++    av_buffer_unref(&l->storage_lease);
+ }
+ 
+ /* allocate arrays that depend on frame dimensions */
+-static int pic_arrays_init(HEVCLayerContext *l, const HEVCSPS *sps)
++static int pic_arrays_init(AVCodecContext *avctx, HEVCLayerContext *l, const HEVCSPS *sps)
+ {
+     int log2_min_cb_size = sps->log2_min_cb_size;
+     int width            = sps->width;
+@@ -113,6 +114,37 @@
+     l->bs_width  = (width  >> 2) + 1;
+     l->bs_height = (height >> 2) + 1;
+ 
++    if (avctx->video_storage) {
++        const AVVideoStorageHooks *hooks = avctx->video_storage;
++        uint64_t bytes = (uint64_t)ctb_count * (sizeof(*l->sao) + sizeof(*l->deblock) + 1)
++            + (uint64_t)sps->min_cb_height * sps->min_cb_width * 2
++            + (uint64_t)sps->min_tb_width * sps->min_tb_height
++            + (uint64_t)min_pu_size
++            + (uint64_t)(sps->min_pu_width + 1) * (sps->min_pu_height + 1)
++            + (uint64_t)pic_size_in_ctb * (sizeof(*l->tab_slice_address) + sizeof(*l->qp_y_tab))
++            + (uint64_t)l->bs_width * l->bs_height * 2;
++        AVVideoStorageRequest request = {
++            .kind = AV_VIDEO_STORAGE_WORKSPACE,
++            .width = sps->width, .height = sps->height,
++            .depth = sps->bit_depth, .profile = sps->ptl.general_ptl.profile_idc,
++            .chroma_format = sps->chroma_format_idc,
++            .tier = sps->ptl.general_ptl.tier_flag, .layers = sps->vps->nb_layers,
++        };
++        if (sps->sao_enabled) {
++            int components = sps->chroma_format_idc ? 3 : 1;
++            for (int c = 0; c < components; c++)
++                bytes += ((uint64_t)(sps->width >> sps->hshift[c]) * 2 * sps->ctb_height
++                        + (uint64_t)(sps->height >> sps->vshift[c]) * 2 * sps->ctb_width)
++                         << sps->pixel_shift;
++        }
++        if (bytes > SIZE_MAX)
++            return AVERROR(ENOBUFS);
++        request.bytes = bytes;
++        int ret = hooks->reserve(hooks->opaque, &request, &l->storage_lease);
++        if (ret < 0)
++            return ret;
++    }
++
+     l->sao           = av_calloc(ctb_count, sizeof(*l->sao));
+     l->deblock       = av_calloc(ctb_count, sizeof(*l->deblock));
+     if (!l->sao || !l->deblock)
+@@ -142,10 +174,12 @@
+     if (!l->horizontal_bs || !l->vertical_bs)
+         goto fail;
+ 
++    if (!avctx->video_storage) {
+     l->tab_mvf_pool = av_refstruct_pool_alloc(min_pu_size * sizeof(MvField), 0);
+     l->rpl_tab_pool = av_refstruct_pool_alloc(ctb_count   * sizeof(RefPicListTab), 0);
+     if (!l->tab_mvf_pool || !l->rpl_tab_pool)
+         goto fail;
++    }
+ 
+     if (sps->sao_enabled) {
+         int c_count = (sps->chroma_format_idc != 0) ? 3 : 1;
+@@ -733,7 +767,7 @@
+     if (!sps)
+         return 0;
+ 
+-    ret = pic_arrays_init(l, sps);
++    ret = pic_arrays_init(s->avctx, l, sps);
+     if (ret < 0)
+         goto fail;
+ 
+--- a/libavcodec/hevc/refs.c
++++ b/libavcodec/hevc/refs.c
+@@ -107,6 +107,28 @@
+     return AVERROR_BUG;
+ }
+ 
++static void storage_refstruct_free(AVRefStructOpaque opaque, void *obj)
++{
++    AVBufferRef *lease = opaque.nc;
++    av_buffer_unref(&lease);
++}
++
++static void *storage_refstruct_alloc(AVCodecContext *avctx, size_t bytes)
++{
++    AVBufferRef *lease = NULL;
++    void *result;
++    if (avctx->video_storage) {
++        const AVVideoStorageHooks *hooks = avctx->video_storage;
++        AVVideoStorageRequest request = { .kind = AV_VIDEO_STORAGE_WORKSPACE, .bytes = bytes };
++        if (hooks->reserve(hooks->opaque, &request, &lease) < 0)
++            return NULL;
++    }
++    result = av_refstruct_alloc_ext(bytes, 0, lease, storage_refstruct_free);
++    if (!result)
++        av_buffer_unref(&lease);
++    return result;
++}
++
+ static HEVCFrame *alloc_frame(HEVCContext *s, HEVCLayerContext *l)
+ {
+     const HEVCVPS *vps = l->sps->vps;
+@@ -164,16 +186,20 @@
+         size_t rpl_bytes;
+         if (av_size_mult(s->pkt.nb_nals, sizeof(*frame->rpl), &rpl_bytes) < 0)
+             goto fail;
+-        frame->rpl = av_refstruct_allocz(rpl_bytes);
++        frame->rpl = storage_refstruct_alloc(s->avctx, rpl_bytes);
+         if (!frame->rpl)
+             goto fail;
+         frame->nb_rpl_elems = s->pkt.nb_nals;
+ 
+-        frame->tab_mvf = av_refstruct_pool_get(l->tab_mvf_pool);
++        frame->tab_mvf = s->avctx->video_storage ?
++            storage_refstruct_alloc(s->avctx, (size_t)l->sps->min_pu_width * l->sps->min_pu_height * sizeof(MvField)) :
++            av_refstruct_pool_get(l->tab_mvf_pool);
+         if (!frame->tab_mvf)
+             goto fail;
+ 
+-        frame->rpl_tab = av_refstruct_pool_get(l->rpl_tab_pool);
++        frame->rpl_tab = s->avctx->video_storage ?
++            storage_refstruct_alloc(s->avctx, (size_t)l->sps->ctb_width * l->sps->ctb_height * sizeof(RefPicListTab)) :
++            av_refstruct_pool_get(l->rpl_tab_pool);
+         if (!frame->rpl_tab)
+             goto fail;
+         frame->ctb_count = l->sps->ctb_width * l->sps->ctb_height;
+--- a/libavcodec/vt_internal.h
++++ b/libavcodec/vt_internal.h
+@@ -23,6 +23,7 @@
+ #include "videotoolbox.h"
+ 
+ typedef struct VTContext {
++    AVBufferRef *storage_lease;
+     // The current bitstream buffer.
+     uint8_t                     *bitstream;
+ 
+--- a/libavcodec/videotoolbox.c
++++ b/libavcodec/videotoolbox.c
+@@ -22,6 +22,7 @@
+ 
+ #include "config.h"
+ #include "config_components.h"
++#include <IOSurface/IOSurfaceRef.h>
+ #include "videotoolbox.h"
+ #include "libavutil/attributes.h"
+ #include "libavutil/hwcontext_videotoolbox.h"
+@@ -67,6 +68,7 @@
+ typedef struct VTHWFrame {
+     CVPixelBufferRef pixbuf;
+     AVBufferRef *hw_frames_ctx;
++    AVBufferRef *storage_lease;
+ } VTHWFrame;
+ 
+ static void videotoolbox_buffer_release(void *opaque, uint8_t *data)
+@@ -74,6 +76,7 @@
+     VTHWFrame *ref = (VTHWFrame *)data;
+     av_buffer_unref(&ref->hw_frames_ctx);
+     CVPixelBufferRelease(ref->pixbuf);
++    av_buffer_unref(&ref->storage_lease);
+ 
+     av_free(data);
+ }
+@@ -166,6 +169,16 @@
+     if (!buf) {
+         av_freep(&data);
+         return AVERROR(ENOMEM);
++    }
++    if (avctx->video_storage) {
++        const AVVideoStorageHooks *hooks = avctx->video_storage;
++        AVVideoStorageRequest request = { .kind = AV_VIDEO_STORAGE_IMAGE,
++            .width = frame->width, .height = frame->height, .frame = frame };
++        ret = hooks->reserve(hooks->opaque, &request, &((VTHWFrame *)data)->storage_lease);
++        if (ret < 0) {
++            av_buffer_unref(&buf);
++            return ret;
++        }
+     }
+     frame->buf[0] = buf;
+ 
+@@ -520,6 +533,7 @@
+         CFRelease(videotoolbox->session);
+         videotoolbox->session = NULL;
+     }
++    av_buffer_unref(&((VTContext *)avctx->internal->hwaccel_priv_data)->storage_lease);
+ }
+ 
+ int ff_videotoolbox_uninit(AVCodecContext *avctx)
+@@ -560,6 +574,14 @@
+     }
+ 
+     ref = (VTHWFrame *)frame->buf[0]->data;
++    if (avctx->video_storage) {
++        IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixbuf);
++        size_t bytes = surface ? IOSurfaceGetAllocSize(surface) : CVPixelBufferGetDataSize(pixbuf);
++        ret = avctx->video_storage->image_size(avctx->video_storage->opaque,
++                                              ref->storage_lease, bytes);
++        if (ret < 0)
++            return ret;
++    }
+ 
+     if (ref->pixbuf)
+         CVPixelBufferRelease(ref->pixbuf);
+@@ -853,6 +875,11 @@
+                             kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
+                          kCFBooleanTrue);
+ 
++    if (avctx->video_storage && avctx->video_storage->require_hardware) {
++        CFDictionaryRemoveValue(config_info, kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder);
++        CFDictionarySetValue(config_info, kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
++                             kCFBooleanTrue);
++    }
+     avc_info = CFDictionaryCreateMutable(kCFAllocatorDefault,
+                                          1,
+                                          &kCFTypeDictionaryKeyCallBacks,
+@@ -1004,6 +1031,18 @@
+     decoder_cb.decompressionOutputCallback = videotoolbox_decoder_callback;
+     decoder_cb.decompressionOutputRefCon   = avctx->internal->hwaccel_priv_data;
+ 
++    if (avctx->video_storage) {
++        const AVVideoStorageHooks *hooks = avctx->video_storage;
++        VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++        AVVideoStorageRequest request = { .kind = AV_VIDEO_STORAGE_SESSION,
++            .width = avctx->width, .height = avctx->height };
++        int ret = hooks->reserve(hooks->opaque, &request, &vtctx->storage_lease);
++        if (ret < 0) {
++            CFRelease(decoder_spec);
++            CFRelease(buf_attr);
++            return ret;
++        }
++    }
+     status = VTDecompressionSessionCreate(NULL,                      // allocator
+                                           videotoolbox->cm_fmt_desc, // videoFormatDescription
+                                           decoder_spec,              // videoDecoderSpecification
+@@ -1016,6 +1055,25 @@
+     if (buf_attr)
+         CFRelease(buf_attr);
+ 
++    if (status == noErr && avctx->video_storage) {
++        const AVVideoStorageHooks *hooks = avctx->video_storage;
++        CFTypeRef hardware = NULL;
++        OSStatus queried = VTSessionCopyProperty(videotoolbox->session,
++                            kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
++                            kCFAllocatorDefault, &hardware);
++        int actual = queried == noErr && hardware == kCFBooleanTrue;
++        if (hardware)
++            CFRelease(hardware);
++        hooks->hardware_status(hooks->opaque, actual);
++        if (hooks->require_hardware && !actual) {
++            videotoolbox_stop(avctx);
++            return AVERROR(ENOSYS);
++        }
++    }
++    if (status != noErr) {
++        VTContext *vtctx = avctx->internal->hwaccel_priv_data;
++        av_buffer_unref(&vtctx->storage_lease);
++    }
+     switch (status) {
+     case kVTVideoDecoderNotAvailableNowErr:
+         av_log(avctx, AV_LOG_VERBOSE, "VideoToolbox session not available.\n");

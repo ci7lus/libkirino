@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
+import KirinoAppleBridge
+
 struct PlaybackLimits: Sendable {
   let maxCaptionDocumentBytes, maxCaptionSnapshots, maxCaptionImageBytes, maxCaptionImages: Int
   let maxPiPInFlight = 2
   let maxPiPPending = 1
-  let maxPiPYUVBytes = 64 * 1024 * 1024
+  let maxPiPYUVBytes = 2 * Int(kirino_video_default_limits().max_image_bytes)
   let maxPiPRetainedFrames = 8
   let maxCaptionGPUBytes = 128 * 1024 * 1024
   let maxMediaBytes: Int
@@ -21,11 +23,6 @@ struct PlaybackLimits: Sendable {
   let monitorMilliseconds = 10
   let maxRetainedOutputFrames: Int
   let maxRetainedOutputBytes: Int
-  var maxScaledVideoFrames: Int {
-    maxRetainedOutputFrames + maxPendingMedia + maxPiPInFlight + maxPiPPending + 4
-  }
-  var maxScaledVideoLiveBytes: Int { maxRetainedOutputBytes + pendingBytesPerKind }
-  var maxScaledVideoCacheBytes: Int { 2 * maxMediaBytes }
   let seekPrerollMilliseconds: UInt32 = 2000
   init(connectionTimeout: Duration) {
     precondition(
@@ -41,10 +38,12 @@ struct PlaybackLimits: Sendable {
   init(
     maxCaptionDocumentBytes: Int = 16 * 1024 * 1024, maxCaptionSnapshots: Int = 32,
     maxCaptionImageBytes: Int = 512 * 1024 * 1024, maxCaptionImages: Int = 32,
-    maxMediaBytes: Int = 32 * 1024 * 1024, maxPendingBytes: Int = 64 * 1024 * 1024,
+    maxMediaBytes: Int = Int(kirino_video_default_limits().max_image_bytes),
+    maxPendingBytes: Int = 4 * Int(kirino_video_default_limits().max_image_bytes),
     maxPrepareMilliseconds: UInt32 = 60000, maxRecoveryMilliseconds: UInt32 = 5000,
     maxRecoveryBytes: UInt64 = 8 * 1024 * 1024,
-    maxRetainedOutputFrames: Int = 256, maxRetainedOutputBytes: Int = 64 * 1024 * 1024
+    maxRetainedOutputFrames: Int = 256,
+    maxRetainedOutputBytes: Int = 2 * Int(kirino_video_default_limits().max_image_bytes)
   ) {
     precondition(
       maxCaptionDocumentBytes > 0 && maxCaptionSnapshots > 0 && maxCaptionImageBytes > 0

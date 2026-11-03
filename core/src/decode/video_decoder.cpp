@@ -26,14 +26,32 @@ KirinoTime time_value(int64_t value, AVRational base, uint64_t epoch) {
 AVPixelFormat select_format(AVCodecContext *context, const AVPixelFormat *formats) {
   auto *decoder = static_cast<KirinoDecoder *>(context->opaque);
   for (auto p = formats; *p != AV_PIX_FMT_NONE; ++p)
-    if (*p == AV_PIX_FMT_VIDEOTOOLBOX)
+    if (*p == AV_PIX_FMT_VIDEOTOOLBOX) {
+      auto width = std::max(context->width, context->coded_width);
+      auto height = std::max(context->height, context->coded_height);
+      if (width < 1 || height < 1 || width > 7680 || height > 4320) {
+        decoder->resource_failure(AVERROR(ENOTSUP), KIRINO_DECODE_PROFILE_UNSUPPORTED);
+        return AV_PIX_FMT_NONE;
+      }
+      if (video_image_bound(width, height) > decoder->config.max_frame_bytes) {
+        if (decoder->config.video_path == KIRINO_DECODE_REQUIRE_HARDWARE) {
+          decoder->resource_failure(AVERROR(ENOBUFS));
+          return AV_PIX_FMT_NONE;
+        }
+        continue;
+      }
       return *p;
-  if (decoder->config.video_path == KIRINO_DECODE_REQUIRE_HARDWARE)
+    }
+  if (decoder->config.video_path == KIRINO_DECODE_REQUIRE_HARDWARE) {
+    decoder->failure = {KIRINO_DECODE_HARDWARE_UNAVAILABLE, AVERROR(ENOSYS), true};
     return AV_PIX_FMT_NONE;
+  }
   for (auto p = formats; *p != AV_PIX_FMT_NONE; ++p) {
     auto *d = av_pix_fmt_desc_get(*p);
-    if (d && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL))
+    if (d && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+      decoder->failure = {};
       return *p;
+    }
   }
   return AV_PIX_FMT_NONE;
 }
@@ -44,6 +62,8 @@ AVCodecID codec_id(KirinoCodec codec) {
     return AV_CODEC_ID_MPEG2VIDEO;
   case KIRINO_CODEC_H264:
     return AV_CODEC_ID_H264;
+  case KIRINO_CODEC_HEVC:
+    return AV_CODEC_ID_HEVC;
   case KIRINO_CODEC_AAC:
     return AV_CODEC_ID_AAC;
   default:
@@ -68,6 +88,8 @@ KirinoStatus status(int value) {
     return KIRINO_END;
   if (value == AVERROR(ENOMEM))
     return KIRINO_NO_MEMORY;
+  if (value == AVERROR(ENOBUFS))
+    return KIRINO_LIMIT;
   if (value == AVERROR_INVALIDDATA || value == AVERROR(EINVAL))
     return KIRINO_INVALID_DATA;
   if (value == AVERROR(ENOSYS) || value == AVERROR_DECODER_NOT_FOUND || value == AVERROR(ENOTSUP))
@@ -91,7 +113,7 @@ void describe_video(KirinoFrame &output, size_t maximum) {
   auto &v = output.view;
   v.width = frame->width;
   v.height = frame->height;
-  if (v.width < 1 || v.height < 1 || v.width > 1920 || v.height > 1080)
+  if (v.width < 1 || v.height < 1 || v.width > 7680 || v.height > 4320)
     throw Error{KIRINO_UNSUPPORTED};
   auto format = static_cast<AVPixelFormat>(frame->format);
   const auto *description = av_pix_fmt_desc_get(format);
@@ -103,8 +125,8 @@ void describe_video(KirinoFrame &output, size_t maximum) {
     description = av_pix_fmt_desc_get(frames->sw_format);
   }
   v.bit_depth = description && description->nb_components ? description->comp[0].depth : 0;
-  if (v.bit_depth > 8 || frame->color_trc == AVCOL_TRC_SMPTE2084 ||
-      frame->color_trc == AVCOL_TRC_ARIB_STD_B67)
+  if ((v.bit_depth != 8 && v.bit_depth != 10) || frame->color_trc == AVCOL_TRC_SMPTE2084 ||
+      (frame->color_trc == AVCOL_TRC_ARIB_STD_B67 && v.bit_depth != 10))
     throw Error{KIRINO_UNSUPPORTED};
   v.field_order = !(frame->flags & AV_FRAME_FLAG_INTERLACED)       ? KIRINO_FIELD_PROGRESSIVE
                   : (frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) ? KIRINO_FIELD_TOP_FIRST
@@ -143,8 +165,6 @@ void describe_video(KirinoFrame &output, size_t maximum) {
     v.chroma_location = KIRINO_CHROMA_UNKNOWN;
   }
   if (v.hardware) {
-    if (size_t(v.width) * size_t(v.height) * 2 > maximum)
-      throw Error{KIRINO_LIMIT};
     v.pixel_format = KIRINO_PIXEL_HARDWARE;
     return;
   }
@@ -156,6 +176,14 @@ void describe_video(KirinoFrame &output, size_t maximum) {
     break;
   case AV_PIX_FMT_NV12:
     v.pixel_format = KIRINO_PIXEL_NV12;
+    v.plane_count = 2;
+    break;
+  case AV_PIX_FMT_YUV420P10LE:
+    v.pixel_format = KIRINO_PIXEL_YUV420P10LE;
+    v.plane_count = 3;
+    break;
+  case AV_PIX_FMT_P010LE:
+    v.pixel_format = KIRINO_PIXEL_P010LE;
     v.plane_count = 2;
     break;
   case AV_PIX_FMT_BGRA:
@@ -186,28 +214,51 @@ KirinoDecoder::KirinoDecoder(const KirinoTrackView &t, KirinoDecodeConfig c)
                   t.transport.kind == KIRINO_TRANSPORT_TS && t.time_base_num == 1 &&
                           t.time_base_den == 90000
                       ? std::optional<uint8_t>{33}
-                      : std::nullopt}) {
-  if (t.codec_config_size)
-    extra.assign(t.codec_config, t.codec_config + t.codec_config_size);
-  track.codec_config = extra.data();
+                      : std::nullopt}),
+      images(video_budget_state(c.video_budget)) {
   if (!config.max_packet_bytes)
     config.max_packet_bytes = 8 * 1024 * 1024;
   if (!config.max_frame_bytes)
-    config.max_frame_bytes = 64 * 1024 * 1024;
+    config.max_frame_bytes =
+        track.kind == KIRINO_MEDIA_VIDEO ? images->limits.max_image_bytes : 64 * 1024 * 1024;
 }
 
 KirinoStatus KirinoDecoder::initialize() {
   auto id = codec_id(track.codec);
   auto *codec = avcodec_find_decoder(id);
-  if (!codec)
+  if (!codec) {
+    failure = {KIRINO_DECODE_CODEC_UNAVAILABLE, AVERROR_DECODER_NOT_FOUND, false};
     return KIRINO_UNSUPPORTED;
+  }
+  if (track.codec == KIRINO_CODEC_HEVC) {
+    constexpr size_t fixed = 2 * 1024 * 1024;
+    const auto configuration = 2 * (track.codec_config_size + AV_INPUT_BUFFER_PADDING_SIZE);
+    const auto slots = images->limits.max_images;
+    if (slots >= (SIZE_MAX - fixed - configuration) / 1024) {
+      failure = {KIRINO_DECODE_RESOURCE_LIMIT, AVERROR(ENOBUFS), false};
+      return KIRINO_LIMIT;
+    }
+    try {
+      context_storage = std::make_shared<VideoLease>(images, VideoStorage::workspace,
+                                                     fixed + configuration + 1024 * (slots + 1));
+    } catch (const Error &error) {
+      failure = {KIRINO_DECODE_RESOURCE_LIMIT, AVERROR(ENOBUFS), false};
+      return error.status;
+    } catch (const std::bad_alloc &) {
+      failure = {KIRINO_DECODE_ALLOCATION_FAILED, AVERROR(ENOMEM), false};
+      return KIRINO_NO_MEMORY;
+    }
+  }
+  if (track.codec_config_size)
+    extra.assign(track.codec_config, track.codec_config + track.codec_config_size);
+  track.codec_config = extra.data();
   context = avcodec_alloc_context3(codec);
   if (!context)
     return KIRINO_NO_MEMORY;
   context->pkt_timebase = {track.time_base_num, track.time_base_den};
   context->thread_count = 1;
   context->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
-  context->max_pixels = 4096 * 2160;
+  context->max_pixels = 7680 * 4320;
   context->max_samples = 1024 * 1024;
   if (!extra.empty()) {
     context->extradata =
@@ -223,12 +274,17 @@ KirinoStatus KirinoDecoder::initialize() {
                        : config.aac_selection == KIRINO_AAC_SUB ? "sub"
                                                                 : "both",
                        0));
-  } else if (config.video_path != KIRINO_DECODE_SOFTWARE) {
+  } else {
+    configure_video_storage(*this);
+    if (config.video_path == KIRINO_DECODE_SOFTWARE)
+      return status(avcodec_open2(context, codec, nullptr));
     AVBufferRef *device = nullptr;
     auto result =
         av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nullptr, nullptr, 0);
-    if (result < 0 && config.video_path == KIRINO_DECODE_REQUIRE_HARDWARE)
+    if (result < 0 && config.video_path == KIRINO_DECODE_REQUIRE_HARDWARE) {
+      failure = {KIRINO_DECODE_HARDWARE_UNAVAILABLE, result, false};
       return KIRINO_UNSUPPORTED;
+    }
     if (result >= 0) {
       context->hw_device_ctx = device;
       context->opaque = this;
@@ -256,6 +312,16 @@ KirinoStatus KirinoDecoder::send(const KirinoPacket *packet) {
     return KIRINO_INVALID_DATA;
   if (size_t(packet->native->size) > config.max_packet_bytes)
     return KIRINO_LIMIT;
+  failure = {};
+  std::shared_ptr<VideoLease> image;
+  if (track.kind == KIRINO_MEDIA_VIDEO) {
+    try {
+      image = std::make_shared<VideoLease>(images, VideoStorage::image, config.max_frame_bytes, 1);
+    } catch (const Error &error) {
+      failure = {KIRINO_DECODE_RESOURCE_LIMIT, AVERROR(ENOBUFS), false};
+      return error.status == KIRINO_LIMIT ? KIRINO_AGAIN : error.status;
+    }
+  }
   auto *raw = av_packet_clone(packet->native);
   if (!raw)
     return KIRINO_NO_MEMORY;
@@ -276,7 +342,7 @@ KirinoStatus KirinoDecoder::send(const KirinoPacket *packet) {
   av_buffer_unref(&raw->opaque_ref);
   auto metadata = std::make_unique<PacketTime>(
       PacketTime{packet->view.pts, packet->view.dts, packet->view.duration, epoch,
-                 packet->source_position(), packet->clock});
+                 packet->source_position(), packet->clock, std::move(image)});
   raw->opaque_ref = av_buffer_create(
       reinterpret_cast<uint8_t *>(metadata.get()), sizeof(PacketTime),
       [](void *, uint8_t *data) { delete reinterpret_cast<PacketTime *>(data); }, nullptr, 0);
@@ -284,6 +350,11 @@ KirinoStatus KirinoDecoder::send(const KirinoPacket *packet) {
     return KIRINO_NO_MEMORY;
   metadata.release();
   auto value = avcodec_send_packet(context, raw);
+  if (failure.reason == KIRINO_DECODE_REASON_NONE &&
+      (value == AVERROR(ENOMEM) || value == AVERROR(ENOBUFS)))
+    resource_failure(value);
+  if (failure.reason != KIRINO_DECODE_REASON_NONE && failure.input_consumed)
+    return recover_storage_failure();
   if (value >= 0)
     timestamps = candidate;
   auto classified = coded_data_status(value, track.codec);
@@ -351,7 +422,13 @@ KirinoStatus KirinoDecoder::receive(KirinoFrame **result) {
   output->native = av_frame_alloc();
   if (!output->native)
     return KIRINO_NO_MEMORY;
+  failure = {};
   auto value = avcodec_receive_frame(context, output->native);
+  if (failure.reason == KIRINO_DECODE_REASON_NONE &&
+      (value == AVERROR(ENOMEM) || value == AVERROR(ENOBUFS)))
+    resource_failure(value);
+  if (failure.reason != KIRINO_DECODE_REASON_NONE && failure.input_consumed)
+    return recover_storage_failure();
   if (value < 0) {
     auto classified = coded_data_status(value, track.codec);
     if (classified == KIRINO_INVALID_DATA)
@@ -392,7 +469,13 @@ KirinoStatus KirinoDecoder::receive(KirinoFrame **result) {
 KirinoStatus KirinoDecoder::drain() {
   if (draining)
     return KIRINO_OK;
+  failure = {};
   auto value = avcodec_send_packet(context, nullptr);
+  if (failure.reason == KIRINO_DECODE_REASON_NONE &&
+      (value == AVERROR(ENOMEM) || value == AVERROR(ENOBUFS)))
+    resource_failure(value);
+  if (failure.reason != KIRINO_DECODE_REASON_NONE && failure.input_consumed)
+    return recover_storage_failure();
   if (value >= 0 || value == AVERROR_EOF)
     draining = true;
   return status(value);
@@ -404,5 +487,6 @@ void KirinoDecoder::reset(uint64_t target) {
   draining = false;
   timestamps.reset();
   next_pts = {};
+  failure = {};
   format.reset();
 }

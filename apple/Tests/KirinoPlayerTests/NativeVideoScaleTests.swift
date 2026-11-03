@@ -26,7 +26,8 @@ private final class NativeScaleDriver {
   var records: [ScaleMediaRecord] = []
   var view = KirinoAppleStepView()
   var status = KIRINO_AGAIN
-  init(_ fixture: String, height: UInt32, frames: Int = 32) async throws {
+  private var pressureCopies: [CMSampleBuffer] = []
+  init(_ fixture: String, height: UInt32, frames: Int = 32, maxKDBytes: Int? = nil) async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
@@ -37,8 +38,9 @@ private final class NativeScaleDriver {
     var source = native.source
     var config = KirinoAppleWorkerConfig()
     config.minimum_video_height = height
-    config.video_scale_budget = scale.budget
+    config.video_budget = scale.budget
     config.decode.video_path = KIRINO_DECODE_SOFTWARE
+    if let maxKDBytes { config.max_kd_bytes = maxKDBytes }
     var raw: OpaquePointer?
     XCTAssertEqual(openTestMediaWorker(&source, &config, &raw), KIRINO_OK)
     worker = try XCTUnwrap(raw)
@@ -48,37 +50,57 @@ private final class NativeScaleDriver {
     kirino_apple_worker_destroy(worker)
     withExtendedLifetime(native) {}
   }
-  func step(audio: Bool = true, video: Bool = true, onVideo: ((CMSampleBuffer) -> Void)? = nil)
-    throws
-  {
-    var demand = KirinoAppleDemand(audio: audio, video: video, position: .init())
-    status = kirino_apple_worker_step(worker, &demand, &view)
-    XCTAssertTrue(
-      status == KIRINO_OK || status == KIRINO_AGAIN || status == KIRINO_END, "status \(status)")
-    for offer in [view.audio, view.video] where offer.available {
-      var raw: OpaquePointer?
-      XCTAssertEqual(
-        kirino_apple_worker_receive(worker, offer.media.kind, offer.sequence, &raw), KIRINO_OK)
-      let media = try XCTUnwrap(raw)
-      defer { kirino_apple_media_release(media) }
-      let sample = try XCTUnwrap(kirino_apple_media_sample(media))
-      let pixel = CMSampleBufferGetImageBuffer(sample)
-      if let pixel {
-        XCTAssertEqual(offer.media.byte_count, CVPixelBufferGetDataSize(pixel))
-        onVideo?(sample)
+  func step(
+    audio: Bool = true, video: Bool = true, onVideo: ((CMSampleBuffer) throws -> Void)? = nil
+  ) throws {
+    try autoreleasepool {
+      var demand = KirinoAppleDemand(audio: audio, video: video, position: .init())
+      status = kirino_apple_worker_step(worker, &demand, &view)
+      XCTAssertTrue(
+        status == KIRINO_OK || status == KIRINO_AGAIN || status == KIRINO_END, "status \(status)")
+      for offer in [view.audio, view.video] where offer.available {
+        var raw: OpaquePointer?
+        XCTAssertEqual(
+          kirino_apple_worker_receive(worker, offer.media.kind, offer.sequence, &raw), KIRINO_OK)
+        let media = try XCTUnwrap(raw)
+        defer { kirino_apple_media_release(media) }
+        let sample = try XCTUnwrap(kirino_apple_media_sample(media))
+        let pixel = CMSampleBufferGetImageBuffer(sample)
+        if let pixel {
+          XCTAssertEqual(offer.media.byte_count, CVPixelBufferGetDataSize(pixel))
+          try onVideo?(sample)
+        }
+        records.append(
+          ScaleMediaRecord(
+            video: pixel != nil,
+            pts: CMSampleBufferGetPresentationTimeStamp(sample),
+            duration: CMSampleBufferGetDuration(sample),
+            frame: offer.media.video_frame_serial, index: offer.media.video_output_index,
+            offset: offer.media.source_position.physical_offset,
+            width: pixel.map(CVPixelBufferGetWidth) ?? 0,
+            height: pixel.map(CVPixelBufferGetHeight) ?? 0,
+            bytes: offer.media.byte_count))
       }
-      records.append(
-        ScaleMediaRecord(
-          video: pixel != nil,
-          pts: CMSampleBufferGetPresentationTimeStamp(sample),
-          duration: CMSampleBufferGetDuration(sample),
-          frame: offer.media.video_frame_serial, index: offer.media.video_output_index,
-          offset: offer.media.source_position.physical_offset,
-          width: pixel.map(CVPixelBufferGetWidth) ?? 0,
-          height: pixel.map(CVPixelBufferGetHeight) ?? 0,
-          bytes: offer.media.byte_count))
     }
   }
+  func holdCapacity(using sample: CMSampleBuffer) throws {
+    for _ in 0..<512 {
+      var copy: Unmanaged<CMSampleBuffer>?
+      var bytes = 0
+      let status = kirino_apple_copy_video_sample(
+        sample, scale.budget, 32 * 1024 * 1024, &copy, &bytes)
+      if status == KIRINO_AGAIN {
+        XCTAssertNil(copy)
+        XCTAssertFalse(pressureCopies.isEmpty)
+        return
+      }
+      XCTAssertEqual(status, KIRINO_OK)
+      pressureCopies.append(try XCTUnwrap(copy?.takeRetainedValue()))
+    }
+    XCTFail("finite image scope did not refuse independent copies")
+  }
+  func releasePressure() { pressureCopies.removeAll() }
+  func releaseOnePressureImage() { pressureCopies.removeLast() }
   func drain() throws {
     for _ in 0..<8192 {
       try step()
@@ -101,6 +123,19 @@ private final class NativeScaleDriver {
 }
 
 final class NativeVideoScaleTests: XCTestCase, @unchecked Sendable {
+  func testProgressiveFormatTransitionBypassesTheExistingSmallKDAllowance() async throws {
+    let driver = try await NativeScaleDriver(
+      "t06-progressive-transition", height: 0, maxKDBytes: 1024 * 1024)
+    try driver.drain()
+    let fields = driver.records.filter { $0.video && $0.width == 320 }
+    let progressive = driver.records.filter { $0.video && $0.width == 3840 }
+    XCTAssertEqual(fields.count, 12)
+    XCTAssertTrue(fields.allSatisfy { $0.index == 1 || $0.index == 2 })
+    XCTAssertEqual(progressive.count, 6)
+    XCTAssertTrue(progressive.allSatisfy { $0.height == 2160 && $0.index == 0 })
+    XCTAssertTrue(progressive.allSatisfy { $0.duration == CMTime(value: 1, timescale: 25) })
+    XCTAssertFalse(driver.records.filter { !$0.video }.isEmpty)
+  }
   func testProgressiveAndKDOffersUseScaledBytesAndStableIdentity() async throws {
     for fixture in ["avc-stereo", "audio-delivery-interlaced"] {
       let baseline = try await NativeScaleDriver(fixture, height: 0)
@@ -120,10 +155,13 @@ final class NativeVideoScaleTests: XCTestCase, @unchecked Sendable {
   func testBlockedKDOfferResumesWithoutLosingAField() async throws {
     let baseline = try await NativeScaleDriver("audio-delivery-interlaced", height: 540)
     try baseline.drain()
-    let blocked = try await NativeScaleDriver("audio-delivery-interlaced", height: 540, frames: 1)
+    let blocked = try await NativeScaleDriver("audio-delivery-interlaced", height: 540)
     var held: Unmanaged<CMSampleBuffer>?
     for _ in 0..<4096 {
-      try blocked.step(onVideo: { held = .passRetained($0) })
+      try blocked.step(onVideo: {
+        held = .passRetained($0)
+        try blocked.holdCapacity(using: $0)
+      })
       if held != nil { break }
     }
     XCTAssertNotNil(held)
@@ -139,6 +177,7 @@ final class NativeVideoScaleTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual(blocked.view.input_bytes, inputBytes)
       XCTAssertEqual(blocked.view.produced_video_frames, frames)
     }
+    blocked.releasePressure()
     held?.release()
     held = nil
     let oldCount = blocked.records.filter(\.video).count
@@ -153,10 +192,13 @@ final class NativeVideoScaleTests: XCTestCase, @unchecked Sendable {
     let baseline = try await NativeScaleDriver("audio-delivery-interlaced", height: 0)
     try baseline.drain()
     XCTAssertFalse(baseline.records.filter { !$0.video }.isEmpty)
-    let driver = try await NativeScaleDriver("audio-delivery-interlaced", height: 540, frames: 1)
+    let driver = try await NativeScaleDriver("audio-delivery-interlaced", height: 540)
     var held: Unmanaged<CMSampleBuffer>?
     for _ in 0..<4096 {
-      try driver.step(onVideo: { held = .passRetained($0) })
+      try driver.step(onVideo: {
+        held = .passRetained($0)
+        try driver.holdCapacity(using: $0)
+      })
       if held != nil { break }
     }
     for _ in 0..<64 {
@@ -165,6 +207,7 @@ final class NativeVideoScaleTests: XCTestCase, @unchecked Sendable {
     }
     let count = driver.records.filter(\.video).count
     try driver.disableVideo()
+    driver.releasePressure()
     held?.release()
     held = nil
     try driver.drain()
@@ -173,13 +216,43 @@ final class NativeVideoScaleTests: XCTestCase, @unchecked Sendable {
       driver.records.filter { !$0.video }.map(\.timing),
       baseline.records.filter { !$0.video }.map(\.timing))
   }
+  func testPendingVideoConversionPreservesIndependentAudioProgress() async throws {
+    let baseline = try await NativeScaleDriver("avc-stereo", height: 0)
+    try baseline.drain()
+    let driver = try await NativeScaleDriver("avc-stereo", height: 0)
+    var held: Unmanaged<CMSampleBuffer>?
+    for _ in 0..<1024 {
+      try driver.step(onVideo: {
+        held = .passRetained($0)
+        try driver.holdCapacity(using: $0)
+      })
+      if held != nil { break }
+    }
+    XCTAssertNotNil(held)
+    driver.releaseOnePressureImage()
+    let audioBefore = driver.records.filter { !$0.video }.count
+    for _ in 0..<1024 {
+      try driver.step()
+      if driver.view.audio_drained { break }
+    }
+    XCTAssertTrue(driver.view.pending_video_input)
+    XCTAssertGreaterThan(driver.records.filter { !$0.video }.count, audioBefore)
+    XCTAssertEqual(
+      driver.records.filter { !$0.video }.map(\.timing),
+      baseline.records.filter { !$0.video }.map(\.timing))
+    driver.releasePressure()
+    held?.release()
+    held = nil
+    try driver.drain()
+    XCTAssertEqual(driver.records.filter(\.video), baseline.records.filter(\.video))
+  }
   func testDisabledVideoDoesNotAllocateScaleResources() async throws {
     let driver = try await NativeScaleDriver("avc-stereo", height: 540)
     try driver.disableVideo()
     try driver.drain()
     XCTAssertFalse(driver.records.isEmpty)
     XCTAssertTrue(driver.records.allSatisfy { !$0.video })
-    XCTAssertEqual(driver.scale.usage.live_frames, 0)
+    XCTAssertEqual(driver.scale.usage.images, 0)
     XCTAssertEqual(driver.scale.usage.cache_bytes, 0)
   }
   func testAudioOnlyDoesNotAllocateScaleResources() async throws {
@@ -187,7 +260,7 @@ final class NativeVideoScaleTests: XCTestCase, @unchecked Sendable {
     try driver.drain()
     XCTAssertFalse(driver.records.isEmpty)
     XCTAssertTrue(driver.records.allSatisfy { !$0.video })
-    XCTAssertEqual(driver.scale.usage.live_frames, 0)
+    XCTAssertEqual(driver.scale.usage.images, 0)
     XCTAssertEqual(driver.scale.usage.cache_bytes, 0)
   }
 }

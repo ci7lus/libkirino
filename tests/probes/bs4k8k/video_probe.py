@@ -24,14 +24,128 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def generate_codec_fixtures(storage=False):
+    BUILD.mkdir(parents=True, exist_ok=True)
+    REPORT.mkdir(parents=True, exist_ok=True)
+    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        raise RuntimeError("external FFmpeg fixture tools are required")
+    record = {"head": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+              "runner_sha256": sha256(Path(__file__)), "commands": [], "artifacts": {}}
+    record["ffmpeg_version"] = subprocess.check_output([ffmpeg, "-version"], text=True).splitlines()[0]
+    cases = (("4k", 3840, 2160, "5.1"), ("8k", 7680, 4320, "6.1"))
+    if storage:
+        cases = (("storage-oversize", 8192, 64, "6.1"), ("storage-profile", 128, 64, "6.1"),
+                 ("storage-pps", 3840, 2160, "5.1"))
+    for label, width, height, level in cases:
+        for depth in ((10,) if storage else (8, 10)):
+            pixel_format = "yuv444p10le" if label == "storage-profile" else f"yuv420p{10 if depth == 10 else ''}{'le' if depth == 10 else ''}"
+            profile = "main444-10" if label == "storage-profile" else "main10" if depth == 10 else "main"
+            fixture = BUILD / f"{label}-main{depth}-reorder.mov"
+            encoded = BUILD / f"{label}-main{depth}-encoded.mov"
+            command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                f"color=c=gray:s={width}x{height}:r=60000/1001", "-vf", f"format={pixel_format}",
+                "-frames:v", "3", "-c:v", "libx265", "-preset", "ultrafast", "-profile:v", profile,
+                "-x265-params", f"level-idc={level}:high-tier=0:pools=1:frame-threads=1:wpp=0:keyint=3:min-keyint=3:scenecut=0:bframes=2:b-adapt=0:ref=2:log-level=error" + (":cbqpoffs=1" if label == "storage-pps" else ""),
+                "-color_primaries", "bt2020", "-color_trc", "arib-std-b67" if depth == 10 else "bt709",
+                "-colorspace", "bt2020nc", "-color_range", "tv", "-chroma_sample_location", "left", "-tag:v", "hvc1", "-y", str(encoded)]
+            result = subprocess.run(command, capture_output=True, timeout=60)
+            record["commands"].append({"argv": command, "exit": result.returncode})
+            if result.returncode:
+                raise RuntimeError(result.stderr.decode())
+            metadata_command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(encoded),
+                "-map", "0:v:0", "-c", "copy", "-bsf:v",
+                f"hevc_metadata=colour_primaries=9:transfer_characteristics={18 if depth == 10 else 1}:matrix_coefficients=9:video_full_range_flag=0",
+                "-tag:v", "hvc1", "-y", str(fixture)]
+            metadata_result = subprocess.run(metadata_command, capture_output=True, timeout=60)
+            record["commands"].append({"argv": metadata_command, "exit": metadata_result.returncode})
+            if metadata_result.returncode:
+                raise RuntimeError(metadata_result.stderr.decode())
+            metadata = json.loads(subprocess.check_output([ffprobe, "-v", "error", "-show_streams", "-show_frames", "-of", "json", str(fixture)]))
+            trace = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "trace", "-i", str(fixture), "-c", "copy", "-bsf:v", "trace_headers", "-f", "null", "-"], capture_output=True, timeout=60)
+            trace_path = REPORT / f"{fixture.stem}-headers.log"
+            trace_path.write_bytes(trace.stderr)
+            tier = [line for line in trace.stderr.decode().splitlines() if "general_tier_flag" in line]
+            if trace.returncode or not tier or any(not line.endswith("= 0") for line in tier):
+                raise RuntimeError("generated fixture is not Main tier")
+            if len(metadata["frames"]) != 3 or not any(f["pict_type"] == "B" for f in metadata["frames"]):
+                raise RuntimeError("generated fixture must exercise reordered output")
+            stream = metadata["streams"][0]
+            if stream.get("color_primaries") != "bt2020" or stream.get("color_transfer") != ("arib-std-b67" if depth == 10 else "bt709"):
+                raise RuntimeError("generated fixture metadata was not encoded in the stream")
+            record["artifacts"][str(encoded.relative_to(ROOT))] = {"sha256": sha256(encoded), "bytes": encoded.stat().st_size,
+                "control": "external encoder missing primaries/transfer"}
+            record["artifacts"][str(fixture.relative_to(ROOT))] = {"sha256": sha256(fixture), "bytes": fixture.stat().st_size,
+                "profile": metadata["streams"][0]["profile"], "tier": "Main", "depth": depth,
+                "header_trace_sha256": sha256(trace_path), "frames": metadata["frames"]}
+    (REPORT / ("storage-codec-fixtures.json" if storage else "public-codec-fixtures.json")).write_text(json.dumps(record, indent=2) + "\n")
+
+
+def generate_worker_transition():
+    BUILD.mkdir(parents=True, exist_ok=True)
+    REPORT.mkdir(parents=True, exist_ok=True)
+    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        raise RuntimeError("external FFmpeg fixture tools are required")
+    record = {"runner_sha256": sha256(Path(__file__)), "commands": [], "artifacts": {}}
+    elementary = []
+    for name, size, interlaced in (("fields", "320x240", True), ("progressive", "3840x2160", False)):
+        path = BUILD / f"worker-{name}.m2v"
+        command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+            f"color=c=gray:s={size}:r=25", "-vf", "setfield=tff" if interlaced else "setfield=prog",
+            "-frames:v", "6", "-c:v", "mpeg2video", "-g", "6", "-bf", "0", "-q:v", "5"]
+        command += ["-flags", "+low_delay+ilme+ildct" if interlaced else "+low_delay"]
+        command += ["-f", "mpeg2video", "-y", str(path)]
+        result = subprocess.run(command, capture_output=True, timeout=60)
+        record["commands"].append({"argv": command, "exit": result.returncode})
+        if result.returncode:
+            raise RuntimeError(result.stderr.decode())
+        elementary.append(path)
+    joined = BUILD / "worker-transition.m2v"
+    joined.write_bytes(b"\x00\x00\x01\xb7".join(path.read_bytes() for path in elementary))
+    target = ROOT / ".local/fixtures/t06-progressive-transition.ts"
+    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-fflags", "+genpts", "-r", "25", "-i", str(joined),
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-map", "0:v", "-map", "1:a",
+        "-c:v", "copy", "-bsf:v", "setts=pts=N:dts=N:duration=1",
+        "-c:a", "aac", "-t", "0.48", "-muxdelay", "0", "-f", "mpegts", "-y", str(target)]
+    result = subprocess.run(command, capture_output=True, timeout=60)
+    record["commands"].append({"argv": command, "exit": result.returncode})
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode())
+    metadata = json.loads(subprocess.check_output([ffprobe, "-v", "error", "-select_streams", "v", "-show_frames", "-of", "json", str(target)]))
+    frames = metadata["frames"]
+    if len(frames) != 12 or any((f["width"], f["height"], f["interlaced_frame"]) !=
+            ((320, 240, 1) if i < 6 else (3840, 2160, 0)) for i, f in enumerate(frames)):
+        raise RuntimeError("worker transition fixture must contain six fields inputs then six progressive 4K inputs")
+    for path in [*elementary, joined, target]:
+        record["artifacts"][str(path.relative_to(ROOT))] = {"sha256": sha256(path), "bytes": path.stat().st_size}
+    record["frames"] = frames
+    (REPORT / "worker-transition.json").write_text(json.dumps(record, indent=2) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--label", choices=("restricted", "service"), required=True)
+    parser.add_argument("--label", choices=("restricted", "service"))
+    parser.add_argument("--generate-codec-fixtures", action="store_true")
+    parser.add_argument("--generate-worker-transition", action="store_true")
+    parser.add_argument("--generate-storage-fixtures", action="store_true")
     args = parser.parse_args()
+    if args.generate_codec_fixtures:
+        generate_codec_fixtures()
+        return 0
+    if args.generate_storage_fixtures:
+        generate_codec_fixtures(storage=True)
+        return 0
+    if args.generate_worker_transition:
+        generate_worker_transition()
+        return 0
+    if args.label is None:
+        parser.error("--label is required for the platform probe")
     BUILD.mkdir(parents=True, exist_ok=True)
     REPORT.mkdir(parents=True, exist_ok=True)
     commands = []
     manifest = {"label": args.label, "source_sha256": sha256(SOURCE),
+                "surface_helper_sha256": sha256(SOURCE.with_name("video_surface_evidence.hpp")),
                 "runner_sha256": sha256(Path(__file__)), "os": platform.platform(),
                 "commands": commands, "artifacts": {}, "results": {}}
     manifest_path = REPORT / f"{args.label}-manifest.json"

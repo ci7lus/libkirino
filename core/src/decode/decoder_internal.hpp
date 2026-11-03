@@ -4,6 +4,7 @@
 #include "api/status_boundary.hpp"
 #include "demux/demux_internal.hpp"
 #include "timing/timestamp_domain.hpp"
+#include "video_budget.hpp"
 #include <kirino/decode.h>
 extern "C" {
 #include <libavutil/hwcontext.h>
@@ -22,11 +23,13 @@ struct PacketTime {
   uint64_t epoch;
   KirinoSourcePosition source_position;
   std::shared_ptr<const KirinoClockEvidence> clock;
+  std::shared_ptr<VideoLease> image;
 };
 
 KirinoStatus status(int);
 void describe_audio(KirinoFrame &, size_t);
 void describe_video(KirinoFrame &, size_t);
+void configure_video_storage(KirinoDecoder &);
 } // namespace kirino::decode
 
 struct KirinoDecoder {
@@ -39,9 +42,18 @@ struct KirinoDecoder {
   kirino::time::TimestampNormalizer timestamps;
   std::optional<std::array<int64_t, 32>> format;
   KirinoTime next_pts{};
+  std::shared_ptr<kirino::decode::VideoBudgetState> images;
+  std::shared_ptr<kirino::decode::VideoLease> context_storage;
+  AVVideoStorageHooks storage_hooks{};
+  KirinoDecodeFailure failure{};
+  bool hardware_session = false;
   KirinoDecoder(const KirinoTrackView &, KirinoDecodeConfig);
 
-  ~KirinoDecoder() { avcodec_free_context(&context); }
+  ~KirinoDecoder() {
+    avcodec_free_context(&context);
+    std::vector<uint8_t>().swap(extra);
+    context_storage.reset();
+  }
 
   KirinoStatus initialize();
   KirinoStatus send(const KirinoPacket *);
@@ -49,4 +61,6 @@ struct KirinoDecoder {
   KirinoStatus drain();
   void reset(uint64_t);
   void timing(KirinoFrame &);
+  int resource_failure(int, KirinoDecodeReason = KIRINO_DECODE_RESOURCE_LIMIT);
+  KirinoStatus recover_storage_failure();
 };

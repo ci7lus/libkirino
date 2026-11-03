@@ -5,7 +5,8 @@ import PackageDescription
 let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
   .path
 let environment = ProcessInfo.processInfo.environment
-let dependencies = environment["KIRINO_DEPS_PREFIX"] ?? "\(root)/.local/prefix/macos-arm64"
+let dependencies =
+  environment["KIRINO_DEPS_PREFIX"] ?? "\(root)/.local/prefix/video-owned/macos-arm64"
 let coreBuild = environment["KIRINO_CORE_BUILD"] ?? "\(root)/.local/build/core"
 let deinterlaceBuild = environment["KIRINO_DEINTERLACE_BUILD"] ?? "\(root)/.local/build/deinterlace"
 let package = Package(

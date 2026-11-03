@@ -1,0 +1,53 @@
+--- a/libavfilter/vf_yadif_videotoolbox.m
++++ b/libavfilter/vf_yadif_videotoolbox.m
+@@ -216,6 +216,12 @@
+     YADIFContext *y = &s->yadif;
+     int i, ret = 0;
+ 
++    ret = CVMetalTextureCacheCreate(NULL, NULL, s->mtlDevice, NULL, &s->textureCache);
++    if (ret != kCVReturnSuccess) {
++        ret = AVERROR(ENOMEM);
++        goto exit;
++    }
++    ret = 0;
+     for (i = 0; i < y->csp->nb_components; i++) {
+         int pixel_size, channels;
+         const AVComponentDescriptor *comp = &y->csp->comp[i];
+@@ -293,6 +299,10 @@
+     }
+ 
+ exit:
++    if (s->textureCache) {
++        CFRelease(s->textureCache);
++        s->textureCache = NULL;
++    }
+     y->filter_error = ret;
+     return;
+ }
+@@ -332,7 +342,6 @@
+ {
+     YADIFVTContext *s = ctx->priv;
+     NSError *err = nil;
+-    CVReturn ret;
+ 
+     s->mtlDevice = MTLCreateSystemDefaultDevice();
+     if (!s->mtlDevice) {
+@@ -380,18 +389,6 @@
+         options:MTLResourceStorageModeShared];
+     if (!s->mtlParamsBuffer) {
+         av_log(ctx, AV_LOG_ERROR, "Failed to create Metal buffer for parameters\n");
+-        goto fail;
+-    }
+-
+-    ret = CVMetalTextureCacheCreate(
+-        NULL,
+-        NULL,
+-        s->mtlDevice,
+-        NULL,
+-        &s->textureCache
+-    );
+-    if (ret != kCVReturnSuccess) {
+-        av_log(ctx, AV_LOG_ERROR, "Failed to create CVMetalTextureCache: %d\n", ret);
+         goto fail;
+     }
+ 

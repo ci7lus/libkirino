@@ -38,7 +38,7 @@ static void retained_outputs() {
       track = &v->tracks[i];
   CHECK(track);
   KirinoDecoder *decoder = nullptr;
-  CHECK_EQ(kirino_decoder_create(track, nullptr, &decoder), KIRINO_OK);
+  CHECK_EQ(kirino_decoder_create(track, nullptr, &decoder, nullptr), KIRINO_OK);
   KirinoFrame *frame = nullptr;
   KirinoPacket *saved = nullptr;
   while (!frame) {

@@ -30,6 +30,14 @@ python3 tests/probes/bs4k8k/video_probe.py --label service
 ```
 
 圧縮データのHLGメタデータ、VideoToolboxが出力するサーフェス、Metalで読み戻した画素を調べます。画面上の輝度や実時間再生の測定は別途必要です。  
+圧縮データやパラメーターセットの保持を調べる場合は、Apple SiliconのMacで[開発手順](../../../docs/development.md)に従って依存ライブラリをビルドし、FFmpegのオブジェクトファイルと構成ヘッダーを残してください。入力生成用のFFmpegにはlibx265も必要です。以下の順で入力を生成し、同じビルドのプレフィックスを指定します。
+
+```sh
+python3 tests/probes/bs4k8k/video_probe.py --generate-codec-fixtures
+python3 tests/probes/bs4k8k/video_probe.py --generate-storage-fixtures
+python3 tests/probes/bs4k8k/video_storage_probe.py \
+  --deps-prefix .local/prefix/video-owned/macos-arm64
+```
 
 ## MediaExtensionのプロトコルを呼び出す
 

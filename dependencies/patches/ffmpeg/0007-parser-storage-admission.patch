@@ -1,0 +1,856 @@
+--- a/libavcodec/h2645_parse.c
++++ b/libavcodec/h2645_parse.c
+@@ -33,6 +33,44 @@
+ #include "vvc.h"
+ 
+ #include "hevc/hevc.h"
++
++static int storage_reserve(const AVVideoStorageHooks *hooks, size_t bytes,
++                           AVBufferRef **lease)
++{
++    AVVideoStorageRequest request = { .kind = AV_VIDEO_STORAGE_WORKSPACE,
++                                      .bytes = bytes };
++    *lease = NULL;
++    return hooks ? hooks->reserve(hooks->opaque, &request, lease) : 0;
++}
++
++static int storage_replace(void **data, size_t old_size, size_t size,
++                           AVBufferRef **lease, const AVVideoStorageHooks *hooks)
++{
++    AVBufferRef *candidate = NULL;
++    void *buffer;
++    int ret = storage_reserve(hooks, size, &candidate);
++    if (ret < 0)
++        return ret;
++    buffer = av_mallocz(size);
++    if (!buffer) {
++        av_buffer_unref(&candidate);
++        return AVERROR(ENOMEM);
++    }
++    if (*data)
++        memcpy(buffer, *data, FFMIN(old_size, size));
++    av_free(*data);
++    av_buffer_unref(lease);
++    *data = buffer;
++    *lease = candidate;
++    return 0;
++}
++
++static void storage_rbsp_free(void *opaque, uint8_t *data)
++{
++    AVBufferRef *lease = opaque;
++    av_free(data);
++    av_buffer_unref(&lease);
++}
+ 
+ int ff_h2645_extract_rbsp(const uint8_t *src, int length,
+                           H2645RBSP *rbsp, H2645NAL *nal, int small_padding)
+@@ -114,11 +152,20 @@
+                 if (nal->skipped_bytes_pos) {
+                     nal->skipped_bytes++;
+                     if (nal->skipped_bytes_pos_size < nal->skipped_bytes) {
+-                        nal->skipped_bytes_pos_size *= 2;
+-                        av_assert0(nal->skipped_bytes_pos_size >= nal->skipped_bytes);
+-                        av_reallocp_array(&nal->skipped_bytes_pos,
+-                                nal->skipped_bytes_pos_size,
+-                                sizeof(*nal->skipped_bytes_pos));
++                        int next_size = nal->skipped_bytes_pos_size * 2;
++                        av_assert0(next_size >= nal->skipped_bytes);
++                        if (nal->storage_hooks) {
++                            int ret = storage_replace((void **)&nal->skipped_bytes_pos,
++                                      (size_t)nal->skipped_bytes_pos_size * sizeof(*nal->skipped_bytes_pos),
++                                      (size_t)next_size * sizeof(*nal->skipped_bytes_pos),
++                                      &nal->storage_lease, nal->storage_hooks);
++                            if (ret < 0)
++                                return ret;
++                        } else {
++                            av_reallocp_array(&nal->skipped_bytes_pos, next_size,
++                                              sizeof(*nal->skipped_bytes_pos));
++                        }
++                        nal->skipped_bytes_pos_size = next_size;
+                         if (!nal->skipped_bytes_pos) {
+                             nal->skipped_bytes_pos_size = 0;
+                             return AVERROR(ENOMEM);
+@@ -477,51 +524,49 @@
+     return i + 3;
+ }
+ 
+-static void alloc_rbsp_buffer(H2645RBSP *rbsp, unsigned int size, int use_ref)
+-{
+-    int min_size = size;
++static int alloc_rbsp_buffer(H2645RBSP *rbsp, unsigned int size, int use_ref)
++{
++    AVBufferRef *lease = NULL, *buffer_ref = NULL;
++    uint8_t *buffer;
++    int ret, min_size = size;
+ 
+     if (size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)
+-        goto fail;
++        return AVERROR(ENOMEM);
+     size += AV_INPUT_BUFFER_PADDING_SIZE;
+-
+     if (rbsp->rbsp_buffer_alloc_size >= size &&
+         (!rbsp->rbsp_buffer_ref || av_buffer_is_writable(rbsp->rbsp_buffer_ref))) {
+         av_assert0(rbsp->rbsp_buffer);
+         memset(rbsp->rbsp_buffer + min_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+-        return;
+-    }
+-
++        return 0;
++    }
+     size = FFMIN(size + size / 16 + 32, INT_MAX);
+-
++    ret = storage_reserve(rbsp->storage_hooks, size, &lease);
++    if (ret < 0)
++        return ret;
++    buffer = av_mallocz(size);
++    if (!buffer) {
++        av_buffer_unref(&lease);
++        return AVERROR(ENOMEM);
++    }
++    if (use_ref) {
++        buffer_ref = av_buffer_create(buffer, size, storage_rbsp_free, lease, 0);
++        if (!buffer_ref) {
++            av_free(buffer);
++            av_buffer_unref(&lease);
++            return AVERROR(ENOMEM);
++        }
++        lease = NULL;
++    }
+     if (rbsp->rbsp_buffer_ref)
+         av_buffer_unref(&rbsp->rbsp_buffer_ref);
+     else
+         av_free(rbsp->rbsp_buffer);
+-
+-    rbsp->rbsp_buffer = av_mallocz(size);
+-    if (!rbsp->rbsp_buffer)
+-        goto fail;
++    av_buffer_unref(&rbsp->storage_lease);
++    rbsp->rbsp_buffer = buffer;
++    rbsp->rbsp_buffer_ref = buffer_ref;
+     rbsp->rbsp_buffer_alloc_size = size;
+-
+-    if (use_ref) {
+-        rbsp->rbsp_buffer_ref = av_buffer_create(rbsp->rbsp_buffer, size,
+-                                                 NULL, NULL, 0);
+-        if (!rbsp->rbsp_buffer_ref)
+-            goto fail;
+-    }
+-
+-    return;
+-
+-fail:
+-    rbsp->rbsp_buffer_alloc_size = 0;
+-    if (rbsp->rbsp_buffer_ref) {
+-        av_buffer_unref(&rbsp->rbsp_buffer_ref);
+-        rbsp->rbsp_buffer = NULL;
+-    } else
+-        av_freep(&rbsp->rbsp_buffer);
+-
+-    return;
++    rbsp->storage_lease = lease;
++    return 0;
+ }
+ 
+ int ff_h2645_packet_split(H2645Packet *pkt, const uint8_t *buf, int length,
+@@ -534,7 +579,10 @@
+     int64_t padding = (flags & H2645_FLAG_SMALL_PADDING) ? 0 : MAX_MBPAIR_SIZE;
+ 
+     bytestream2_init(&bc, buf, length);
+-    alloc_rbsp_buffer(&pkt->rbsp, length + padding, !!(flags & H2645_FLAG_USE_REF));
++    pkt->rbsp.storage_hooks = pkt->storage_hooks;
++    ret = alloc_rbsp_buffer(&pkt->rbsp, length + padding, !!(flags & H2645_FLAG_USE_REF));
++    if (ret < 0)
++        return ret;
+ 
+     if (!pkt->rbsp.rbsp_buffer)
+         return AVERROR(ENOMEM);
+@@ -594,7 +642,20 @@
+             if (new_size >= INT_MAX / sizeof(*pkt->nals))
+                 return AVERROR(ENOMEM);
+ 
+-            tmp = av_fast_realloc(pkt->nals, &pkt->nal_buffer_size, new_size * sizeof(*pkt->nals));
++            if (pkt->storage_hooks && new_size * sizeof(*pkt->nals) > pkt->nal_buffer_size) {
++                size_t size = new_size * sizeof(*pkt->nals);
++                size = FFMIN(size + size / 16 + 32, INT_MAX);
++                ret = storage_replace((void **)&pkt->nals, pkt->nal_buffer_size, size,
++                                      &pkt->storage_lease, pkt->storage_hooks);
++                if (ret < 0)
++                    return ret;
++                pkt->nal_buffer_size = size;
++                tmp = pkt->nals;
++            } else if (pkt->storage_hooks) {
++                tmp = pkt->nals;
++            } else {
++                tmp = av_fast_realloc(pkt->nals, &pkt->nal_buffer_size, new_size * sizeof(*pkt->nals));
++            }
+             if (!tmp)
+                 return AVERROR(ENOMEM);
+ 
+@@ -603,7 +664,16 @@
+ 
+             nal = &pkt->nals[pkt->nb_nals];
+             nal->skipped_bytes_pos_size = FFMIN(1024, extract_length/3+1); // initial buffer size
+-            nal->skipped_bytes_pos = av_malloc_array(nal->skipped_bytes_pos_size, sizeof(*nal->skipped_bytes_pos));
++            nal->storage_hooks = pkt->storage_hooks;
++            if (pkt->storage_hooks) {
++                ret = storage_replace((void **)&nal->skipped_bytes_pos, 0,
++                         (size_t)nal->skipped_bytes_pos_size * sizeof(*nal->skipped_bytes_pos),
++                         &nal->storage_lease, pkt->storage_hooks);
++                if (ret < 0)
++                    return ret;
++            } else {
++                nal->skipped_bytes_pos = av_malloc_array(nal->skipped_bytes_pos_size, sizeof(*nal->skipped_bytes_pos));
++            }
+             if (!nal->skipped_bytes_pos)
+                 return AVERROR(ENOMEM);
+ 
+@@ -687,13 +757,16 @@
+     int i;
+     for (i = 0; i < pkt->nals_allocated; i++) {
+         av_freep(&pkt->nals[i].skipped_bytes_pos);
++        av_buffer_unref(&pkt->nals[i].storage_lease);
+     }
+     av_freep(&pkt->nals);
++    av_buffer_unref(&pkt->storage_lease);
+     pkt->nals_allocated = pkt->nal_buffer_size = 0;
+     if (pkt->rbsp.rbsp_buffer_ref) {
+         av_buffer_unref(&pkt->rbsp.rbsp_buffer_ref);
+         pkt->rbsp.rbsp_buffer = NULL;
+     } else
+         av_freep(&pkt->rbsp.rbsp_buffer);
++    av_buffer_unref(&pkt->rbsp.storage_lease);
+     pkt->rbsp.rbsp_buffer_alloc_size = pkt->rbsp.rbsp_buffer_size = 0;
+ }
+--- a/libavcodec/h2645_parse.h
++++ b/libavcodec/h2645_parse.h
+@@ -26,10 +26,16 @@
+ #include "libavutil/buffer.h"
+ #include "libavutil/error.h"
+ #include "libavutil/log.h"
++#include "avcodec.h"
+ #include "codec_id.h"
+ #include "get_bits.h"
+ 
+ #define MAX_MBPAIR_SIZE (256*1024) // a tighter bound could be calculated if someone cares about a few bytes
++
++static inline int ff_h2645_storage_error(int ret)
++{
++    return ret == AVERROR(ENOBUFS) || ret == AVERROR(ENOMEM) || ret == AVERROR(ENOTSUP);
++}
+ 
+ typedef struct H2645NAL {
+     const uint8_t *data;
+@@ -69,6 +75,8 @@
+     int skipped_bytes;
+     int skipped_bytes_pos_size;
+     int *skipped_bytes_pos;
++    AVBufferRef *storage_lease;
++    const AVVideoStorageHooks *storage_hooks;
+ } H2645NAL;
+ 
+ typedef struct H2645RBSP {
+@@ -76,6 +84,8 @@
+     AVBufferRef *rbsp_buffer_ref;
+     int rbsp_buffer_alloc_size;
+     int rbsp_buffer_size;
++    AVBufferRef *storage_lease;
++    const AVVideoStorageHooks *storage_hooks;
+ } H2645RBSP;
+ 
+ /* an input packet split into unescaped NAL units */
+@@ -85,6 +95,8 @@
+     int nb_nals;
+     int nals_allocated;
+     unsigned nal_buffer_size;
++    AVBufferRef *storage_lease;
++    const AVVideoStorageHooks *storage_hooks;
+ } H2645Packet;
+ 
+ /**
+--- a/libavcodec/h2645_sei.c
++++ b/libavcodec/h2645_sei.c
+@@ -64,26 +64,82 @@
+     return ff_itut_t35_parse_payload_to_struct(&itut_t35, &aux, &h->itut_t35, 0);
+ }
+ 
++static int unregistered_array(H2645SEIUnregistered *h, unsigned count)
++{
++    AVBufferRef *lease = NULL;
++    AVBufferRef **array;
++    size_t bytes = (size_t)count * sizeof(*array);
++    AVVideoStorageRequest request = { .kind = AV_VIDEO_STORAGE_WORKSPACE, .bytes = bytes };
++    int ret;
++    if (!h->storage_hooks) {
++        array = av_realloc_array(h->buf_ref, count, sizeof(*array));
++        if (!array)
++            return AVERROR(ENOMEM);
++        h->buf_ref = array;
++        return 0;
++    }
++    ret = h->storage_hooks->reserve(h->storage_hooks->opaque, &request, &lease);
++    if (ret < 0)
++        return ret;
++    array = av_malloc(bytes);
++    if (!array) {
++        av_buffer_unref(&lease);
++        return AVERROR(ENOMEM);
++    }
++    if (h->nb_buf_ref)
++        memcpy(array, h->buf_ref, FFMIN(h->nb_buf_ref, count) * sizeof(*array));
++    av_free(h->buf_ref);
++    av_buffer_unref(&h->array_lease);
++    h->buf_ref = array;
++    h->array_lease = lease;
++    return 0;
++}
++
++static void unregistered_buffer_free(void *opaque, uint8_t *data)
++{
++    AVBufferRef *lease = opaque;
++    av_free(data);
++    av_buffer_unref(&lease);
++}
++
+ static int decode_unregistered_user_data(H2645SEIUnregistered *h,
+                                          GetByteContext *gb,
+                                          enum AVCodecID codec_id)
+ {
+     uint8_t *user_data;
+     int size = bytestream2_get_bytes_left(gb);
+-    AVBufferRef *buf_ref, **tmp;
++    AVBufferRef *buf_ref, *lease = NULL;
++    int ret;
+ 
+     if (size < 16 || size >= INT_MAX - 1)
+         return AVERROR_INVALIDDATA;
+ 
+-    tmp = av_realloc_array(h->buf_ref, h->nb_buf_ref + 1, sizeof(*h->buf_ref));
+-    if (!tmp)
+-        return AVERROR(ENOMEM);
+-    h->buf_ref = tmp;
+-
+-    buf_ref = av_buffer_alloc(size + 1);
+-    if (!buf_ref)
+-        return AVERROR(ENOMEM);
+-    user_data = buf_ref->data;
++    if (h->nb_buf_ref == UINT_MAX)
++        return AVERROR(ENOBUFS);
++    ret = unregistered_array(h, h->nb_buf_ref + 1);
++    if (ret < 0)
++        return ret;
++    if (h->storage_hooks) {
++        AVVideoStorageRequest request = { .kind = AV_VIDEO_STORAGE_WORKSPACE, .bytes = size + 1 };
++        ret = h->storage_hooks->reserve(h->storage_hooks->opaque, &request, &lease);
++        if (ret < 0)
++            return ret;
++        user_data = av_malloc(size + 1);
++        if (!user_data) {
++            av_buffer_unref(&lease);
++            return AVERROR(ENOMEM);
++        }
++        buf_ref = av_buffer_create(user_data, size + 1, unregistered_buffer_free, lease, 0);
++        if (!buf_ref) {
++            unregistered_buffer_free(lease, user_data);
++            return AVERROR(ENOMEM);
++        }
++    } else {
++        buf_ref = av_buffer_alloc(size + 1);
++        if (!buf_ref)
++            return AVERROR(ENOMEM);
++        user_data = buf_ref->data;
++    }
+ 
+     bytestream2_get_bufferu(gb, user_data, size);
+     user_data[size] = 0;
+@@ -332,10 +388,15 @@
+     if (ret < 0)
+         return ret;
+ 
++    if (!dst->unregistered.storage_hooks)
++        dst->unregistered.storage_hooks = src->unregistered.storage_hooks;
+     if (src->unregistered.nb_buf_ref) {
+-        ret = av_reallocp_array(&dst->unregistered.buf_ref,
+-                                src->unregistered.nb_buf_ref,
+-                                sizeof(*dst->unregistered.buf_ref));
++        if (dst->unregistered.storage_hooks)
++            ret = unregistered_array(&dst->unregistered, src->unregistered.nb_buf_ref);
++        else
++            ret = av_reallocp_array(&dst->unregistered.buf_ref,
++                                    src->unregistered.nb_buf_ref,
++                                    sizeof(*dst->unregistered.buf_ref));
+         if (ret < 0)
+             return ret;
+ 
+@@ -706,6 +767,7 @@
+         av_buffer_unref(&s->unregistered.buf_ref[i]);
+     s->unregistered.nb_buf_ref = 0;
+     av_freep(&s->unregistered.buf_ref);
++    av_buffer_unref(&s->unregistered.array_lease);
+     ff_itut_t35_unref(&s->itut_t35);
+     s->ambient_viewing_environment.present = 0;
+     s->mastering_display.present = 0;
+--- a/libavcodec/h2645_sei.h
++++ b/libavcodec/h2645_sei.h
+@@ -55,6 +55,8 @@
+ } HEVCSEILCEVC;
+ 
+ typedef struct H2645SEIUnregistered {
++    const AVVideoStorageHooks *storage_hooks;
++    AVBufferRef *array_lease;
+     AVBufferRef **buf_ref;
+     unsigned nb_buf_ref;
+     int x264_build;           //< H.264 only
+--- a/libavcodec/h264_parse.c
++++ b/libavcodec/h264_parse.c
+@@ -367,13 +367,13 @@
+ static int decode_extradata_ps(const uint8_t *data, int size, H264ParamSets *ps,
+                                int is_avc, void *logctx)
+ {
+-    H2645Packet pkt = { 0 };
++    H2645Packet pkt = { .storage_hooks = ps->storage_hooks };
+     int flags = (H2645_FLAG_IS_NALFF * !!is_avc) | H2645_FLAG_SMALL_PADDING;
+     int i, ret = 0;
+ 
+     ret = ff_h2645_packet_split(&pkt, data, size, logctx, 2, AV_CODEC_ID_H264, flags);
+     if (ret < 0) {
+-        ret = 0;
++        if (!ps->storage_hooks) ret = 0;
+         goto fail;
+     }
+ 
+@@ -424,6 +424,8 @@
+     int ret;
+ 
+     ret = decode_extradata_ps(buf, buf_size, ps, 1, logctx);
++    if (ps->storage_hooks && ff_h2645_storage_error(ret))
++        return ret;
+     if (ret < 0 && !(err_recognition & AV_EF_EXPLODE)) {
+         GetByteContext gbc;
+         PutByteContext pbc;
+@@ -455,9 +457,10 @@
+         escaped_buf_size = bytestream2_tell_p(&pbc);
+         AV_WB16(escaped_buf, escaped_buf_size - 2);
+ 
+-        (void)decode_extradata_ps(escaped_buf, escaped_buf_size, ps, 1, logctx);
++        ret = decode_extradata_ps(escaped_buf, escaped_buf_size, ps, 1, logctx);
+         // lorex.mp4 decodes ok even with extradata decoding failing
+         av_freep(&escaped_buf);
++        if (ps->storage_hooks && ff_h2645_storage_error(ret)) return ret;
+     }
+ 
+     return 0;
+--- a/libavcodec/h264_ps.h
++++ b/libavcodec/h264_ps.h
+@@ -142,6 +142,7 @@
+ } PPS;
+ 
+ typedef struct H264ParamSets {
++    const AVVideoStorageHooks *storage_hooks;
+     const SPS *sps_list[MAX_SPS_COUNT]; ///< RefStruct references
+     const PPS *pps_list[MAX_PPS_COUNT]; ///< RefStruct references
+ 
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -396,6 +396,7 @@
+         return AVERROR_UNKNOWN;
+     }
+ 
++    h->ps.storage_hooks = avctx->video_storage;
+     if (!avctx->internal->is_copy) {
+         if (avctx->extradata_size > 0 && avctx->extradata) {
+             ret = ff_h264_decode_extradata(avctx->extradata, avctx->extradata_size,
+@@ -405,7 +406,7 @@
+                int explode = avctx->err_recognition & AV_EF_EXPLODE;
+                av_log(avctx, explode ? AV_LOG_ERROR: AV_LOG_WARNING,
+                       "Error decoding the extradata\n");
+-               if (explode) {
++               if (explode || (avctx->video_storage && ff_h2645_storage_error(ret))) {
+                    return ret;
+                }
+                ret = 0;
+@@ -606,6 +607,7 @@
+             h->is_avc = 1;
+     }
+ 
++    h->pkt.storage_hooks = avctx->video_storage;
+     ret = ff_h2645_packet_split(&h->pkt, buf, buf_size, avctx, h->nal_length_size,
+                                 avctx->codec_id, !!h->is_avc * H2645_FLAG_IS_NALFF);
+     if (ret < 0) {
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -3741,6 +3741,7 @@
+ 
+     /* split the input packet into NAL units, so we know the upper bound on the
+      * number of slices in the frame */
++    s->pkt.storage_hooks = s->avctx->video_storage;
+     ret = ff_h2645_packet_split(&s->pkt, buf, length, s->avctx,
+                                 s->nal_length_size, s->avctx->codec_id, flags);
+     if (ret < 0) {
+@@ -4011,6 +4012,8 @@
+     HEVCContext *s = avctx->priv_data;
+ 
+     s->avctx = avctx;
++    s->ps.storage_hooks = avctx->video_storage;
++    s->sei.common.unregistered.storage_hooks = avctx->video_storage;
+ 
+     s->local_ctx = av_mallocz(sizeof(*s->local_ctx));
+     if (!s->local_ctx)
+--- a/libavcodec/hevc/parse.c
++++ b/libavcodec/hevc/parse.c
+@@ -28,7 +28,7 @@
+     int i;
+     int ret = 0;
+     int flags = (H2645_FLAG_IS_NALFF * !!is_nalff) | H2645_FLAG_SMALL_PADDING;
+-    H2645Packet pkt = { 0 };
++    H2645Packet pkt = { .storage_hooks = ps->storage_hooks };
+ 
+     ret = ff_h2645_packet_split(&pkt, buf, buf_size, logctx,
+                                 nal_length_size, AV_CODEC_ID_HEVC, flags);
+@@ -70,7 +70,7 @@
+ 
+ done:
+     ff_h2645_packet_uninit(&pkt);
+-    if (err_recognition & AV_EF_EXPLODE)
++    if ((ps->storage_hooks && ff_h2645_storage_error(ret)) || (err_recognition & AV_EF_EXPLODE))
+         return ret;
+ 
+     return 0;
+--- a/libavcodec/hevc/ps.c
++++ b/libavcodec/hevc/ps.c
+@@ -463,6 +463,68 @@
+                                 hdr->sub_pic_hrd_params_present_flag);
+     }
+ 
++    return 0;
++}
++
++typedef struct HEVCPSStorage {
++    const AVVideoStorageHooks *hooks;
++    AVBufferRef *leases[4];
++    unsigned count;
++} HEVCPSStorage;
++
++static int ps_storage_reserve(HEVCPSStorage *storage, size_t bytes)
++{
++    AVVideoStorageRequest request = { .kind = AV_VIDEO_STORAGE_WORKSPACE,
++                                      .bytes = bytes };
++    int ret;
++    if (!storage)
++        return 0;
++    av_assert0(storage->count < FF_ARRAY_ELEMS(storage->leases));
++    ret = storage->hooks->reserve(storage->hooks->opaque, &request,
++                                  &storage->leases[storage->count]);
++    if (ret >= 0)
++        storage->count++;
++    return ret;
++}
++
++static void ps_storage_free(void *opaque, uint8_t *data)
++{
++    HEVCPSStorage *storage = (HEVCPSStorage *)data;
++    AVBufferRef *leases[4];
++    unsigned count = storage->count;
++    memcpy(leases, storage->leases, sizeof(leases));
++    av_free(storage);
++    for (unsigned i = 0; i < count; i++)
++        av_buffer_unref(&leases[i]);
++}
++
++static int ps_storage_create(const AVVideoStorageHooks *hooks, size_t bytes,
++                             AVBufferRef **owner)
++{
++    AVVideoStorageRequest request = { .kind = AV_VIDEO_STORAGE_WORKSPACE,
++                                      .bytes = bytes + sizeof(HEVCPSStorage) };
++    HEVCPSStorage *storage;
++    AVBufferRef *lease = NULL;
++    int ret;
++    *owner = NULL;
++    if (!hooks)
++        return 0;
++    ret = hooks->reserve(hooks->opaque, &request, &lease);
++    if (ret < 0)
++        return ret;
++    storage = av_mallocz(sizeof(*storage));
++    if (!storage) {
++        av_buffer_unref(&lease);
++        return AVERROR(ENOMEM);
++    }
++    storage->hooks = hooks;
++    storage->leases[0] = lease;
++    storage->count = 1;
++    *owner = av_buffer_create((uint8_t *)storage, sizeof(*storage), ps_storage_free, NULL, 0);
++    if (!*owner) {
++        ps_storage_free(NULL, (uint8_t *)storage);
++        return AVERROR(ENOMEM);
++    }
+     return 0;
+ }
+ 
+@@ -801,10 +863,19 @@
+             return 0;
+     }
+ 
+-    vps = av_refstruct_alloc_ext(sizeof(*vps), 0, NULL, hevc_vps_free);
++    AVBufferRef *storage = NULL;
++    int storage_ret = ps_storage_create(ps->storage_hooks,
++                            av_refstruct_storage_size(sizeof(*vps)) + nal_size, &storage);
++    if (storage_ret < 0)
++        return storage_ret;
++    HEVCPSStorage *storage_data = storage ? (HEVCPSStorage *)storage->data : NULL;
++    vps = storage ? av_refstruct_alloc_ext_storage(sizeof(*vps), 0, NULL, hevc_vps_free, &storage)
++                  : av_refstruct_alloc_ext(sizeof(*vps), 0, NULL, hevc_vps_free);
++    av_buffer_unref(&storage);
+     if (!vps)
+         return AVERROR(ENOMEM);
+ 
++    vps->storage = storage_data;
+     av_log(avctx, AV_LOG_DEBUG, "Decoding VPS\n");
+ 
+     vps->data_size = nal_size;
+@@ -895,6 +966,12 @@
+         }
+ 
+         if (vps->vps_num_hrd_parameters) {
++            storage_ret = ps_storage_reserve(vps->storage,
++                      (size_t)vps->vps_num_hrd_parameters * sizeof(*vps->hdr));
++            if (storage_ret < 0) {
++                ret = storage_ret;
++                goto err;
++            }
+             vps->hdr = av_calloc(vps->vps_num_hrd_parameters, sizeof(*vps->hdr));
+             if (!vps->hdr)
+                 goto err;
+@@ -1736,13 +1813,21 @@
+                            HEVCParamSets *ps, unsigned nuh_layer_id,
+                            int apply_defdispwin)
+ {
+-    HEVCSPS *sps = av_refstruct_alloc_ext(sizeof(*sps), 0, NULL, hevc_sps_free);
++    AVBufferRef *storage = NULL;
++    HEVCSPS *sps;
+     unsigned int sps_id;
+-    int ret;
+-
++    int ret = ps_storage_create(ps->storage_hooks,
++                  av_refstruct_storage_size(sizeof(*sps)) + get_bits_bytesize(gb, 1), &storage);
++    HEVCPSStorage *storage_data = storage ? (HEVCPSStorage *)storage->data : NULL;
++    if (ret < 0)
++        return ret;
++    sps = storage ? av_refstruct_alloc_ext_storage(sizeof(*sps), 0, NULL, hevc_sps_free, &storage)
++                  : av_refstruct_alloc_ext(sizeof(*sps), 0, NULL, hevc_sps_free);
++    av_buffer_unref(&storage);
+     if (!sps)
+         return AVERROR(ENOMEM);
+ 
++    sps->storage = storage_data;
+     av_log(avctx, AV_LOG_DEBUG, "Decoding SPS\n");
+ 
+     sps->data_size = get_bits_bytesize(gb, 1);
+@@ -1758,6 +1843,18 @@
+     if (ret < 0)
+         goto err;
+ 
++    if (ps->storage_hooks) {
++        AVBufferRef *validation = NULL;
++        AVVideoStorageRequest request = { .kind = AV_VIDEO_STORAGE_WORKSPACE,
++            .width = sps->width, .height = sps->height, .depth = sps->bit_depth,
++            .profile = sps->ptl.general_ptl.profile_idc, .chroma_format = sps->chroma_format_idc,
++            .tier = sps->ptl.general_ptl.tier_flag,
++            .layers = sps->vps ? sps->vps->nb_layers : 1 };
++        ret = ps->storage_hooks->reserve(ps->storage_hooks->opaque, &request, &validation);
++        av_buffer_unref(&validation);
++        if (ret < 0)
++            goto err;
++    }
+     if (avctx->debug & FF_DEBUG_BITSTREAM) {
+         av_log(avctx, AV_LOG_DEBUG,
+                "Parsed SPS: id %d; coded wxh: %dx%d; "
+@@ -2073,6 +2170,20 @@
+     int pic_area_in_ctbs;
+     int i, j, x, y, ctb_addr_rs, tile_id;
+ 
++    size_t area = (size_t)sps->ctb_width * sps->ctb_height;
++    size_t bytes = (size_t)(pps->num_tile_columns + 1) * sizeof(*pps->col_bd) +
++                   (size_t)(pps->num_tile_rows + 1) * sizeof(*pps->row_bd) +
++                   (size_t)sps->ctb_width * sizeof(*pps->col_idxX) +
++                   area * (sizeof(*pps->ctb_addr_rs_to_ts) + sizeof(*pps->ctb_addr_ts_to_rs) + sizeof(*pps->tile_id)) +
++                   (size_t)(sps->tb_mask + 2) * (sps->tb_mask + 2) * sizeof(*pps->min_tb_addr_zs_tab) +
++                   (size_t)pps->num_tile_columns * pps->num_tile_rows * sizeof(*pps->tile_pos_rs);
++    if (!pps->column_width)
++        bytes += (size_t)pps->num_tile_columns * sizeof(*pps->column_width) +
++                 (size_t)pps->num_tile_rows * sizeof(*pps->row_height);
++    int ret = ps_storage_reserve(pps->storage, bytes);
++    if (ret < 0)
++        return ret;
++
+     // Inferred parameters
+     pps->col_bd   = av_malloc_array(pps->num_tile_columns + 1, sizeof(*pps->col_bd));
+     pps->row_bd   = av_malloc_array(pps->num_tile_rows + 1,    sizeof(*pps->row_bd));
+@@ -2223,10 +2334,19 @@
+             return 0;
+     }
+ 
+-    pps = av_refstruct_alloc_ext(sizeof(*pps), 0, NULL, hevc_pps_free);
++    AVBufferRef *storage = NULL;
++    ret = ps_storage_create(ps->storage_hooks,
++                            av_refstruct_storage_size(sizeof(*pps)) + nal_size, &storage);
++    if (ret < 0)
++        return ret;
++    HEVCPSStorage *storage_data = storage ? (HEVCPSStorage *)storage->data : NULL;
++    pps = storage ? av_refstruct_alloc_ext_storage(sizeof(*pps), 0, NULL, hevc_pps_free, &storage)
++                  : av_refstruct_alloc_ext(sizeof(*pps), 0, NULL, hevc_pps_free);
++    av_buffer_unref(&storage);
+     if (!pps)
+         return AVERROR(ENOMEM);
+ 
++    pps->storage = storage_data;
+     pps->data_size = nal_size;
+     pps->data = av_memdup(gb->buffer, nal_size);
+     if (!pps->data) {
+@@ -2341,6 +2461,11 @@
+         pps->num_tile_columns = num_tile_columns_minus1 + 1;
+         pps->num_tile_rows    = num_tile_rows_minus1    + 1;
+ 
++        ret = ps_storage_reserve(pps->storage,
++                 (size_t)pps->num_tile_columns * sizeof(*pps->column_width) +
++                 (size_t)pps->num_tile_rows * sizeof(*pps->row_height));
++        if (ret < 0)
++            goto err;
+         pps->column_width = av_malloc_array(pps->num_tile_columns, sizeof(*pps->column_width));
+         pps->row_height   = av_malloc_array(pps->num_tile_rows,    sizeof(*pps->row_height));
+         if (!pps->column_width || !pps->row_height) {
+--- a/libavcodec/hevc/ps.h
++++ b/libavcodec/hevc/ps.h
+@@ -166,6 +166,7 @@
+ } RepFormat;
+ 
+ typedef struct HEVCVPS {
++    struct HEVCPSStorage *storage;
+     unsigned int vps_id;
+ 
+     uint8_t vps_temporal_id_nesting_flag;
+@@ -250,6 +251,7 @@
+ } ScalingList;
+ 
+ typedef struct HEVCSPS {
++    struct HEVCPSStorage *storage;
+     unsigned vps_id;
+     int chroma_format_idc;
+ 
+@@ -369,6 +371,7 @@
+ } HEVCSPS;
+ 
+ typedef struct HEVCPPS {
++    struct HEVCPSStorage *storage;
+     unsigned int pps_id;
+     unsigned int sps_id; ///< seq_parameter_set_id
+ 
+@@ -506,6 +509,7 @@
+ } HEVCPPS;
+ 
+ typedef struct HEVCParamSets {
++    const AVVideoStorageHooks *storage_hooks;
+     const HEVCVPS *vps_list[HEVC_MAX_VPS_COUNT]; ///< RefStruct references
+     const HEVCSPS *sps_list[HEVC_MAX_SPS_COUNT]; ///< RefStruct references
+     const HEVCPPS *pps_list[HEVC_MAX_PPS_COUNT]; ///< RefStruct references
+--- a/libavcodec/hevc/refs.c
++++ b/libavcodec/hevc/refs.c
+@@ -107,23 +107,17 @@
+     return AVERROR_BUG;
+ }
+ 
+-static void storage_refstruct_free(AVRefStructOpaque opaque, void *obj)
+-{
+-    AVBufferRef *lease = opaque.nc;
+-    av_buffer_unref(&lease);
+-}
+-
+ static void *storage_refstruct_alloc(AVCodecContext *avctx, size_t bytes)
+ {
+     AVBufferRef *lease = NULL;
+     void *result;
+     if (avctx->video_storage) {
+         const AVVideoStorageHooks *hooks = avctx->video_storage;
+-        AVVideoStorageRequest request = { .kind = AV_VIDEO_STORAGE_WORKSPACE, .bytes = bytes };
++        AVVideoStorageRequest request = { .kind = AV_VIDEO_STORAGE_WORKSPACE, .bytes = av_refstruct_storage_size(bytes) };
+         if (hooks->reserve(hooks->opaque, &request, &lease) < 0)
+             return NULL;
+     }
+-    result = av_refstruct_alloc_ext(bytes, 0, lease, storage_refstruct_free);
++    result = av_refstruct_alloc_ext_storage(bytes, 0, NULL, NULL, &lease);
+     if (!result)
+         av_buffer_unref(&lease);
+     return result;
+--- a/libavutil/refstruct.c
++++ b/libavutil/refstruct.c
+@@ -114,6 +114,46 @@
+     if (!(flags & AV_REFSTRUCT_FLAG_NO_ZEROING))
+         memset(obj, 0, size);
+ 
++    return obj;
++}
++
++#define STORAGE_OFFSET FFALIGN(sizeof(AVBufferRef *), FFMAX(ALIGN_64, _Alignof(max_align_t)))
++
++size_t av_refstruct_storage_size(size_t size)
++{
++    return size > SIZE_MAX - REFCOUNT_OFFSET - STORAGE_OFFSET ? SIZE_MAX :
++           size + REFCOUNT_OFFSET + STORAGE_OFFSET;
++}
++
++static void storage_free(void *ref)
++{
++    uint8_t *allocation = (uint8_t *)ref - STORAGE_OFFSET;
++    AVBufferRef *owner = *(AVBufferRef **)allocation;
++    av_free(allocation);
++    av_buffer_unref(&owner);
++}
++
++void *av_refstruct_alloc_ext_storage(size_t size, unsigned flags, void *opaque,
++                    void (*free_cb)(AVRefStructOpaque opaque, void *obj),
++                    AVBufferRef **storage)
++{
++    size_t bytes = av_refstruct_storage_size(size);
++    uint8_t *allocation;
++    RefCount *ref;
++    void *obj;
++    if (bytes == SIZE_MAX || !storage)
++        return NULL;
++    allocation = av_malloc(bytes);
++    if (!allocation)
++        return NULL;
++    ref = (RefCount *)(allocation + STORAGE_OFFSET);
++    refcount_init(ref, (AVRefStructOpaque){ .nc = opaque }, free_cb);
++    ref->free = storage_free;
++    *(AVBufferRef **)allocation = *storage;
++    *storage = NULL;
++    obj = get_userdata(ref);
++    if (!(flags & AV_REFSTRUCT_FLAG_NO_ZEROING))
++        memset(obj, 0, size);
+     return obj;
+ }
+ 
+--- a/libavutil/refstruct.h
++++ b/libavutil/refstruct.h
+@@ -20,6 +20,7 @@
+ #define AVUTIL_REFSTRUCT_H
+ 
+ #include <stddef.h>
++#include "buffer.h"
+ 
+ /**
+  * RefStruct is an API for creating reference-counted objects
+@@ -81,6 +82,13 @@
+  *                it must not free the object itself.
+  * @return A pointer to an object of the desired size or NULL on failure.
+  */
++/* Local unpooled storage owner. The owner is adopted only on success and is
++ * released after payload bytes are freed. Existing/pool allocation is unchanged. */
++size_t av_refstruct_storage_size(size_t size);
++void *av_refstruct_alloc_ext_storage(size_t size, unsigned flags, void *opaque,
++                    void (*free_cb)(AVRefStructOpaque opaque, void *obj),
++                    AVBufferRef **storage);
++
+ void *av_refstruct_alloc_ext_c(size_t size, unsigned flags, AVRefStructOpaque opaque,
+                                void (*free_cb)(AVRefStructOpaque opaque, void *obj));
+ 

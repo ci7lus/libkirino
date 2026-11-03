@@ -35,7 +35,7 @@ static void owned_provenance(const char *name, bool clock_enabled = true) {
     if (t.kind != KIRINO_MEDIA_VIDEO)
       continue;
     KirinoDecoder *decoder = nullptr;
-    CHECK_EQ(kirino_decoder_create(&t, nullptr, &decoder), KIRINO_OK);
+    CHECK_EQ(kirino_decoder_create(&t, nullptr, &decoder, nullptr), KIRINO_OK);
     decoders.emplace(t.id.value,
                      Owned<KirinoDecoder, kirino_decoder_destroy>(decoder, kirino_decoder_destroy));
   }

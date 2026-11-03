@@ -21,18 +21,21 @@ struct Position {
   const char *cicp;
 };
 
-// Order and labels follow CoreAudioBaseTypes.h, CICP_13. LFE2/LFE3 are
+// Order and labels follow CoreAudioBaseTypes.h, CICP_13. The header names
+// positions 1/2 "Lc Rc", but they expand to LeftWide/RightWide: the +-60
+// degree pair that FFmpeg's aacdec decodes as FL/FR (CPE2) and outputs first.
+// Positions 7/8 (Left/Right) are its +-30 degree FLc/FRc. LFE2/LFE3 are
 // mapped to FFmpeg's first/second LFE for this synthetic permutation only.
 // Real broadcast stream assignment still requires configuration and fixtures.
 static constexpr std::array<Position, 24> positions{{
-    {kAudioChannelLabel_LeftWide, AV_CHAN_FRONT_LEFT_OF_CENTER, "Lc"},
-    {kAudioChannelLabel_RightWide, AV_CHAN_FRONT_RIGHT_OF_CENTER, "Rc"},
+    {kAudioChannelLabel_LeftWide, AV_CHAN_FRONT_LEFT, "Lc"},
+    {kAudioChannelLabel_RightWide, AV_CHAN_FRONT_RIGHT, "Rc"},
     {kAudioChannelLabel_Center, AV_CHAN_FRONT_CENTER, "C"},
     {kAudioChannelLabel_LFE2, AV_CHAN_LOW_FREQUENCY, "LFE2"},
     {kAudioChannelLabel_RearSurroundLeft, AV_CHAN_BACK_LEFT, "Rls"},
     {kAudioChannelLabel_RearSurroundRight, AV_CHAN_BACK_RIGHT, "Rrs"},
-    {kAudioChannelLabel_Left, AV_CHAN_FRONT_LEFT, "L"},
-    {kAudioChannelLabel_Right, AV_CHAN_FRONT_RIGHT, "R"},
+    {kAudioChannelLabel_Left, AV_CHAN_FRONT_LEFT_OF_CENTER, "L"},
+    {kAudioChannelLabel_Right, AV_CHAN_FRONT_RIGHT_OF_CENTER, "R"},
     {kAudioChannelLabel_CenterSurround, AV_CHAN_BACK_CENTER, "Cs"},
     {kAudioChannelLabel_LFE3, AV_CHAN_LOW_FREQUENCY_2, "LFE3"},
     {kAudioChannelLabel_LeftSideSurround, AV_CHAN_SIDE_LEFT, "Lss"},

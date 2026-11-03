@@ -164,15 +164,15 @@ final class MultichannelOutputTests: XCTestCase, @unchecked Sendable {
     let descriptions = (UnsafeRawPointer(layout) + offset).assumingMemoryBound(
       to: AudioChannelDescription.self)
     let labels = (0..<count).map { descriptions[$0].mChannelLabel }
-    // Decoded 22.2 order with its CoreAudio CICP_13 labels.
+    // Decoded 22.2 order with its CoreAudio CICP_13 labels: FL/FR are the
+    // +-60 degree pair (LeftWide), FLc/FRc the +-30 degree pair (Left).
     XCTAssertEqual(
       labels,
       [
-        kAudioChannelLabel_Left, kAudioChannelLabel_Right, kAudioChannelLabel_Center,
+        kAudioChannelLabel_LeftWide, kAudioChannelLabel_RightWide, kAudioChannelLabel_Center,
         kAudioChannelLabel_LFE2, kAudioChannelLabel_RearSurroundLeft,
         kAudioChannelLabel_RearSurroundRight,
-        kAudioChannelLabel_LeftWide, kAudioChannelLabel_RightWide,
-        kAudioChannelLabel_CenterSurround,
+        kAudioChannelLabel_Left, kAudioChannelLabel_Right, kAudioChannelLabel_CenterSurround,
         kAudioChannelLabel_LeftSideSurround, kAudioChannelLabel_RightSideSurround,
         kAudioChannelLabel_TopCenterSurround, kAudioChannelLabel_VerticalHeightLeft,
         kAudioChannelLabel_VerticalHeightCenter, kAudioChannelLabel_VerticalHeightRight,

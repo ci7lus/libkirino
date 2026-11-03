@@ -532,14 +532,17 @@ extern "C" KirinoStatus kirino_apple_copy_video_sample(CMSampleBufferRef source,
   });
 }
 
-// 22.2 labels follow the CoreAudio CICP_13 expansion; its two LFE positions
-// are LFE2 and LFE3, so a 22.2 frame keeps both LFE channels distinct.
+// 22.2 labels follow the CoreAudio CICP_13 expansion by position. FFmpeg's
+// 22.2 FL/FR are the +-60 degree pair (aacdec CPE2, output first), which
+// CICP_13 positions 1/2 expand to LeftWide/RightWide; FLc/FRc are the +-30
+// degree pair at positions 7/8, Left/Right. The two LFE positions are LFE2
+// and LFE3, so a 22.2 frame keeps both LFE channels distinct.
 static AudioChannelLabel channel_label(KirinoAudioChannel channel, bool arib) {
   switch (channel) {
   case KIRINO_CHANNEL_FRONT_LEFT:
-    return kAudioChannelLabel_Left;
+    return arib ? kAudioChannelLabel_LeftWide : kAudioChannelLabel_Left;
   case KIRINO_CHANNEL_FRONT_RIGHT:
-    return kAudioChannelLabel_Right;
+    return arib ? kAudioChannelLabel_RightWide : kAudioChannelLabel_Right;
   case KIRINO_CHANNEL_FRONT_CENTER:
     return kAudioChannelLabel_Center;
   case KIRINO_CHANNEL_LFE:
@@ -553,9 +556,9 @@ static AudioChannelLabel channel_label(KirinoAudioChannel channel, bool arib) {
   case KIRINO_CHANNEL_SIDE_RIGHT:
     return arib ? kAudioChannelLabel_RightSideSurround : kAudioChannelLabel_RightSurround;
   case KIRINO_CHANNEL_FRONT_LEFT_OF_CENTER:
-    return kAudioChannelLabel_LeftWide;
+    return arib ? kAudioChannelLabel_Left : kAudioChannelLabel_LeftWide;
   case KIRINO_CHANNEL_FRONT_RIGHT_OF_CENTER:
-    return kAudioChannelLabel_RightWide;
+    return arib ? kAudioChannelLabel_Right : kAudioChannelLabel_RightWide;
   case KIRINO_CHANNEL_BACK_CENTER:
     return kAudioChannelLabel_CenterSurround;
   case KIRINO_CHANNEL_TOP_CENTER:

@@ -9,6 +9,13 @@ struct PlaybackLimits: Sendable {
   let maxPiPRetainedFrames = 8
   let maxCaptionGPUBytes = 128 * 1024 * 1024
   let maxMediaBytes: Int
+  /// Shared native video storage for one session: decoder backing,
+  /// conversion, scaling and every retained copy. This is the memory bound.
+  /// The pending and retained byte totals admit two 8K images per lane and
+  /// are not scaled to the stream. Pending video is also limited to 31
+  /// frames and retained history to 256, so they hold about ten 4K frames
+  /// each, and history up to about eighty 1080 frames; all are charged here.
+  let maxVideoBytes: Int
   let maxPendingMedia = 32
   var pendingBytesPerKind: Int { maxPendingBytes / 2 }
   func pendingCount(_ kind: PlaybackTrack.Kind) -> Int { kind == .audio ? 127 : 31 }
@@ -39,6 +46,7 @@ struct PlaybackLimits: Sendable {
     maxCaptionDocumentBytes: Int = 16 * 1024 * 1024, maxCaptionSnapshots: Int = 32,
     maxCaptionImageBytes: Int = 512 * 1024 * 1024, maxCaptionImages: Int = 32,
     maxMediaBytes: Int = Int(kirino_video_default_limits().max_image_bytes),
+    maxVideoBytes: Int = Int(kirino_video_default_limits().max_bytes),
     maxPendingBytes: Int = 4 * Int(kirino_video_default_limits().max_image_bytes),
     maxPrepareMilliseconds: UInt32 = 60000, maxRecoveryMilliseconds: UInt32 = 5000,
     maxRecoveryBytes: UInt64 = 8 * 1024 * 1024,
@@ -55,6 +63,8 @@ struct PlaybackLimits: Sendable {
     precondition(maxMediaBytes > 0 && maxMediaBytes <= Int.max / 2)
     precondition(maxPendingBytes >= 2 * maxMediaBytes)
     self.maxMediaBytes = maxMediaBytes
+    precondition(maxVideoBytes >= maxMediaBytes)
+    self.maxVideoBytes = maxVideoBytes
     self.maxPendingBytes = maxPendingBytes
     precondition(maxRetainedOutputFrames > 0 && maxRetainedOutputBytes >= maxMediaBytes)
     self.maxRetainedOutputFrames = maxRetainedOutputFrames

@@ -73,7 +73,11 @@ extern "C" {
 KirinoVideoLimits kirino_video_default_limits() {
   constexpr size_t image = video_image_bound(7680, 4320);
   constexpr size_t images = 2u * (32u + 3u + 2u + 1u);
-  return {image, image * images, images};
+  /* The slot count covers two generations of small pictures. The byte total is
+   * the actual memory bound: sixteen 8K envelopes, about 2 GiB, which covers
+   * one 8K generation plus the session's pending and retained video. */
+  constexpr size_t bytes = 16u * image;
+  return {image, bytes, images};
 }
 
 KirinoStatus kirino_video_budget_create(const KirinoVideoLimits *limits, KirinoVideoBudget **out) {

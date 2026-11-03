@@ -459,7 +459,8 @@ func residentBytes() -> UInt64? {
             domain: "PlaybackProbe", code: 1,
             userInfo: [NSLocalizedDescriptionKey: "playback failed"])
         }
-        // The session's default bounds scale with the largest admitted image.
+        // The session's default pending and retained byte totals: two 8K image
+        // envelopes per lane. The shared native video total bounds them all.
         let image = Int(kirino_video_default_limits().max_image_bytes)
         if observation.limitsReached > 0 || observation.peakPendingBytes > 4 * image
           || observation.peakRetainedOutputBytes > 2 * image

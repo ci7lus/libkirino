@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "../../apple/Sources/KirinoAppleBridge/codec_recovery.hpp"
+#include "api/status_boundary.hpp"
 #include "decode/decoder_internal.hpp"
+#include "decode/video_budget.hpp"
 #include "ts_fixture.hpp"
 #include <functional>
 #include <iostream>
@@ -596,6 +598,27 @@ static void decoder_requires_an_acquired_source_scoped_configuration() {
   CHECK(!raw);
 }
 
+static void default_video_total_is_finite() {
+  const auto limits = kirino_video_default_limits();
+  CHECK_EQ(limits.max_image_bytes, kirino::decode::video_image_bound(7680, 4320));
+  CHECK_EQ(limits.max_bytes, 16 * limits.max_image_bytes);
+  KirinoVideoBudget *raw = nullptr;
+  CHECK_EQ(kirino_video_budget_create(nullptr, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoVideoBudget, decltype(&kirino_video_budget_release)> budget(
+      raw, kirino_video_budget_release);
+  std::vector<std::unique_ptr<kirino::decode::VideoLease>> images;
+  for (int n = 0; n < 16; ++n)
+    images.push_back(std::make_unique<kirino::decode::VideoLease>(
+        raw->state, kirino::decode::VideoStorage::image, limits.max_image_bytes, 1));
+  bool refused = false;
+  try {
+    kirino::decode::VideoLease extra(raw->state, kirino::decode::VideoStorage::image, 1, 1);
+  } catch (const kirino::api::Error &error) {
+    refused = error.status == KIRINO_LIMIT;
+  }
+  CHECK(refused);
+}
+
 static void explicit_hardware() {
   KirinoDecodeConfig config{};
   config.video_path = KIRINO_DECODE_REQUIRE_HARDWARE;
@@ -621,6 +644,7 @@ int main(int argc, char **argv) {
             codec_waits_preserve_recovery_and_fatal_errors},
            {"codec_drain_fault_cycle_is_finite", codec_drain_fault_cycle_is_finite},
            {"damaged_h264_preserves_references", damaged_h264_preserves_references},
+           {"default_video_total_is_finite", default_video_total_is_finite},
            {"explicit_hardware", explicit_hardware},
            {"audio_gap_and_damage", audio_gap_and_damage},
            {"truncated_pce_recovers_audio", truncated_pce_recovers_audio},

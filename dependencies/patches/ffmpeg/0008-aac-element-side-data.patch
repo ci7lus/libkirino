@@ -1,0 +1,236 @@
+--- a/libavcodec/aac/aacdec.c
++++ b/libavcodec/aac/aacdec.c
+@@ -56,6 +56,7 @@
+ 
+ #include "libavutil/attributes.h"
+ #include "libavutil/error.h"
++#include "libavutil/intreadwrite.h"
+ #include "libavutil/log.h"
+ #include "libavutil/macros.h"
+ #include "libavutil/mem.h"
+@@ -1250,6 +1251,7 @@ static av_cold int decode_close(AVCodecContext *avctx)
+     av_tx_uninit(&ac->mdct960);
+     av_tx_uninit(&ac->mdct1024);
+     av_tx_uninit(&ac->mdct_ltp);
++    av_freep(&ac->element_records);
+ 
+     // Compiler will optimize this branch away.
+     if (ac->is_fixed)
+@@ -1355,22 +1357,88 @@ av_cold int ff_aac_decode_init(AVCodecContext *avctx)
+     return init_dsp(avctx);
+ }
+ 
++static int record_element(AACDecContext *ac, enum RawDataBlockType type,
++                          int tag, unsigned begin, unsigned bits)
++{
++    struct AACElementRecord *record;
++
++    if (!(ac->avctx->export_side_data & AV_CODEC_EXPORT_DATA_AAC_ELEMENTS))
++        return 0;
++    if (ac->nb_element_records >= UINT16_MAX || bits > UINT16_MAX)
++        return AVERROR(ERANGE);
++    record = av_fast_realloc(ac->element_records, &ac->element_records_size,
++                             (ac->nb_element_records + 1) * sizeof(*record));
++    if (!record)
++        return AVERROR(ENOMEM);
++    ac->element_records = record;
++    ac->element_records[ac->nb_element_records++] =
++        (struct AACElementRecord){ type, tag, begin, bits };
++    return 0;
++}
++
++/**
++ * Attach the recorded elements of a successfully decoded raw_data_block.
++ */
++static int export_elements(AACDecContext *ac, const GetBitContext *gb,
++                           int payload_alignment)
++{
++    AVFrameSideData *sd;
++    uint8_t *out;
++    size_t size = 4;
++
++    for (unsigned i = 0; i < ac->nb_element_records; i++)
++        size += 6 + (ac->element_records[i].bits + 7) / 8;
++    sd = av_frame_new_side_data(ac->frame, AV_FRAME_DATA_AAC_ELEMENTS, size);
++    if (!sd)
++        return AVERROR(ENOMEM);
++    out = sd->data;
++    memset(out, 0, size);
++    out[0] = 1;
++    AV_WB16(out + 2, ac->nb_element_records);
++    out += 4;
++    for (unsigned i = 0; i < ac->nb_element_records; i++) {
++        const struct AACElementRecord *record = &ac->element_records[i];
++        GetBitContext reader;
++        unsigned bits = record->bits;
++
++        out[0] = record->type;
++        out[1] = record->tag;
++        out[2] = (record->begin - payload_alignment) & 7;
++        AV_WB16(out + 4, bits);
++        out += 6;
++        init_get_bits(&reader, gb->buffer, gb->size_in_bits);
++        skip_bits_long(&reader, record->begin);
++        for (; bits >= 8; bits -= 8)
++            *out++ = get_bits(&reader, 8);
++        if (bits)
++            *out++ = get_bits(&reader, bits) << (8 - bits);
++    }
++    return 0;
++}
++
+ /**
+  * Skip data_stream_element; reference: table 4.10.
++ * Byte alignment is relative to the raw_data_block start, as for the PCE
++ * comment field; in LATM the block need not start on a byte boundary.
+  */
+-static int skip_data_stream_element(AACDecContext *ac, GetBitContext *gb)
++static int skip_data_stream_element(AACDecContext *ac, GetBitContext *gb,
++                                    int elem_id, int byte_align_ref)
+ {
+     int byte_align = get_bits1(gb);
+     int count = get_bits(gb, 8);
++    int ret;
+     if (count == 255)
+         count += get_bits(gb, 8);
+     if (byte_align)
+-        align_get_bits(gb);
++        relative_align_get_bits(gb, byte_align_ref);
+ 
+     if (get_bits_left(gb) < 8 * count) {
+         av_log(ac->avctx, AV_LOG_ERROR, "skip_data_stream_element: "overread_err);
+         return AVERROR_INVALIDDATA;
+     }
++    ret = record_element(ac, TYPE_DSE, elem_id, get_bits_count(gb), 8 * count);
++    if (ret < 0)
++        return ret;
+     skip_bits_long(gb, 8 * count);
+     return 0;
+ }
+@@ -2334,6 +2402,7 @@ static int decode_frame_ga(AVCodecContext *avctx, AACDecContext *ac,
+     AVFrame *frame = ac->frame;
+ 
+     int payload_alignment = get_bits_count(gb);
++    ac->nb_element_records = 0;
+     // parse
+     while ((elem_type = get_bits(gb, 3)) != TYPE_END) {
+         elem_id = get_bits(gb, 4);
+@@ -2386,12 +2455,13 @@ static int decode_frame_ga(AVCodecContext *avctx, AACDecContext *ac,
+             break;
+ 
+         case TYPE_DSE:
+-            err = skip_data_stream_element(ac, gb);
++            err = skip_data_stream_element(ac, gb, elem_id, payload_alignment);
+             break;
+ 
+         case TYPE_PCE: {
+             uint8_t layout_map[MAX_ELEM_ID*4][3] = {{0}};
+             int tags;
++            unsigned begin = get_bits_count(gb);
+ 
+             int pushed = push_output_configuration(ac);
+             if (pce_found && !pushed)
+@@ -2411,6 +2481,9 @@ static int decode_frame_ga(AVCodecContext *avctx, AACDecContext *ac,
+                 err = ff_aac_output_configure(ac, layout_map, tags, OC_TRIAL_PCE, 1);
+                 if (!err)
+                     ac->oc[1].m4ac.chan_config = 0;
++                if (!err)
++                    err = record_element(ac, TYPE_PCE, elem_id, begin,
++                                         get_bits_count(gb) - begin);
+                 pce_found = 1;
+             }
+             break;
+@@ -2479,6 +2552,11 @@ static int decode_frame_ga(AVCodecContext *avctx, AACDecContext *ac,
+     }
+ 
+     if (samples) {
++        if (ac->nb_element_records) {
++            err = export_elements(ac, gb, payload_alignment);
++            if (err < 0)
++                return err;
++        }
+         ac->frame->nb_samples = samples;
+         ac->frame->sample_rate = avctx->sample_rate;
+         ac->frame->flags |= AV_FRAME_FLAG_KEY;
+--- a/libavcodec/aac/aacdec.h
++++ b/libavcodec/aac/aacdec.h
+@@ -590,6 +590,18 @@ struct AACDecContext {
+     int warned_he_aac_mono;
+ 
+     int is_fixed;
++
++    /**
++     * Data stream and program config elements of the current raw_data_block,
++     * exported with AV_CODEC_EXPORT_DATA_AAC_ELEMENTS. Positions are bit
++     * offsets into the block's input buffer.
++     */
++    struct AACElementRecord {
++        uint8_t type, tag;
++        unsigned begin, bits;
++    } *element_records;
++    unsigned element_records_size;
++    unsigned nb_element_records;
+ };
+ 
+ #if defined(USE_FIXED) && USE_FIXED
+--- a/libavcodec/avcodec.h
++++ b/libavcodec/avcodec.h
+@@ -409,6 +409,13 @@ typedef struct RcOverride{
+  */
+ #define AV_CODEC_EXPORT_DATA_ENHANCEMENTS (1 << 4)
+ 
++/**
++ * Decoding only.
++ * Export the data stream and program config elements of each decoded AAC
++ * raw_data_block through AV_FRAME_DATA_AAC_ELEMENTS frame side data.
++ */
++#define AV_CODEC_EXPORT_DATA_AAC_ELEMENTS (1 << 5)
++
+ /**
+  * The decoder will keep a reference to the frame and may reuse it later.
+  */
+--- a/libavcodec/options_table.h
++++ b/libavcodec/options_table.h
+@@ -92,6 +92,7 @@ static const AVOption avcodec_options[] = {
+ {"venc_params", "export video encoding parameters through frame side data", 0, AV_OPT_TYPE_CONST, {.i64 = AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS}, INT_MIN, INT_MAX, V|D, .unit = "export_side_data"},
+ {"film_grain", "export film grain parameters through frame side data", 0, AV_OPT_TYPE_CONST, {.i64 = AV_CODEC_EXPORT_DATA_FILM_GRAIN}, INT_MIN, INT_MAX, V|D, .unit = "export_side_data"},
+ {"enhancements", "export picture enhancement metadata through frame side data", 0, AV_OPT_TYPE_CONST, {.i64 = AV_CODEC_EXPORT_DATA_ENHANCEMENTS}, INT_MIN, INT_MAX, V|D, .unit = "export_side_data"},
++{"aac_elements", "export AAC data stream and program config elements through frame side data", 0, AV_OPT_TYPE_CONST, {.i64 = AV_CODEC_EXPORT_DATA_AAC_ELEMENTS}, INT_MIN, INT_MAX, A|D, .unit = "export_side_data"},
+ {"time_base", NULL, OFFSET(time_base), AV_OPT_TYPE_RATIONAL, {.dbl = 0}, 0, INT_MAX},
+ {"g", "set the group of picture (GOP) size", OFFSET(gop_size), AV_OPT_TYPE_INT, {.i64 = 12 }, INT_MIN, INT_MAX, V|E},
+ {"ar", "set audio sampling rate (in Hz)", OFFSET(sample_rate), AV_OPT_TYPE_INT, {.i64 = DEFAULT }, 0, INT_MAX, A|D|E},
+--- a/libavutil/frame.h
++++ b/libavutil/frame.h
+@@ -299,6 +299,22 @@ enum AVFrameSideDataType {
+      * libavutil/raw_color_params.h.
+      */
+     AV_FRAME_DATA_RAW_COLOR_PARAMS,
++
++    /**
++     * Data stream elements and applied program config elements of the AAC
++     * raw_data_block that produced this frame, in coded order. Attached only
++     * when the whole block decoded successfully. All integers are big-endian:
++     *
++     * - u8 version (1), u8 reserved (0), u16 element count;
++     * - per element: u8 syntactic element id (4 for DSE, 5 for PCE),
++     *   u8 element_instance_tag, u8 bit phase of the payload start relative
++     *   to the raw_data_block start modulo 8, u8 reserved (0), u16 payload
++     *   bit count, then the payload bits MSB first, zero-padded to a byte.
++     *
++     * A DSE payload is its data_stream_byte array. A PCE payload starts at
++     * object_type and ends after the comment field bytes.
++     */
++    AV_FRAME_DATA_AAC_ELEMENTS,
+ };
+ 
+ enum AVActiveFormatDescription {
+--- a/libavutil/side_data.c
++++ b/libavutil/side_data.c
+@@ -62,6 +62,7 @@ static const AVSideDataDescriptor sd_props[] = {
+     [AV_FRAME_DATA_IAMF_DEMIXING_INFO_PARAM]    = { "IAMF Demixing Info Parameter Data",            AV_SIDE_DATA_PROP_CHANNEL_DEPENDENT },
+     [AV_FRAME_DATA_IAMF_RECON_GAIN_INFO_PARAM]  = { "IAMF Recon Gain Info Parameter Data" },
+     [AV_FRAME_DATA_RAW_COLOR_PARAMS]            = { "RAW camera color parameters",                  AV_SIDE_DATA_PROP_GLOBAL | AV_SIDE_DATA_PROP_COLOR_DEPENDENT },
++    [AV_FRAME_DATA_AAC_ELEMENTS]                = { "AAC data stream and program config elements",  AV_SIDE_DATA_PROP_CHANNEL_DEPENDENT },
+ };
+ 
+ const AVSideDataDescriptor *av_frame_side_data_desc(enum AVFrameSideDataType type)

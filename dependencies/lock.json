@@ -38,8 +38,16 @@
           "sha256": "67763a5a5d3c24f175ba95dd3ff5c8882fa3359e07ff389e5d7cc5325f7d163c"
         },
         {
+          "path": "dependencies/patches/ffmpeg/0008-aac-element-side-data.patch",
+          "sha256": "3b17dece5c96b088383fb4a42c6c4ef6f9fc41ba8a2925866706b711e55314fe"
+        },
+        {
+          "path": "dependencies/patches/ffmpeg/0009-latm-full-configuration-change.patch",
+          "sha256": "35bd9db147494dcbd82e52b5f3208017a47e43df85afbd6883119dc8487b4595"
+        },
+        {
           "path": "dependencies/patches/ffmpeg/0013-modified-source-notices.patch",
-          "sha256": "d6702f9c42074455d10936b5a3f8b4fd1f0eca4c543f1c7f5e72589668dbf841"
+          "sha256": "17abce2d2148cd65b6c26fdd213466efd5cca63981e92a17a8650001734297ec"
         }
       ],
       "configure": [

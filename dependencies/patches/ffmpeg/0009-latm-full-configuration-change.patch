@@ -1,0 +1,54 @@
+--- a/libavcodec/aac/aacdec_latm.h
++++ b/libavcodec/aac/aacdec_latm.h
+@@ -51,6 +51,26 @@ static inline uint32_t latm_get_value(GetBitContext *b)
+     return get_bits_long(b, (length+1)*8);
+ }
+ 
++/**
++ * Compare the coded AudioSpecificConfig at gb with the configured extradata.
++ * Bits after the configuration in its last byte are ignored.
++ */
++static int latm_config_differs(const AVCodecContext *avctx,
++                               const GetBitContext *gb, int asclen)
++{
++    GetBitContext gbc = *gb;
++    int esize = (asclen + 7) / 8;
++
++    if (avctx->extradata_size != esize)
++        return 1;
++    for (int i = 0; i < esize; i++) {
++        int width = FFMIN(8, asclen - 8 * i);
++        if (get_bits(&gbc, width) != avctx->extradata[i] >> (8 - width))
++            return 1;
++    }
++    return 0;
++}
++
+ static int latm_decode_audio_specific_config(struct LATMContext *latmctx,
+                                              GetBitContext *gb, int asclen)
+ {
+@@ -88,9 +108,13 @@ static int latm_decode_audio_specific_config(struct LATMContext *latmctx,
+     if (asclen == 0)
+       asclen = bits_consumed;
+ 
++    // A program config element can change the layout under an equal
++    // sampling rate and channel configuration 0, so compare the whole
++    // configuration.
+     if (!latmctx->initialized ||
+         ac->oc[1].m4ac.sample_rate != m4ac->sample_rate ||
+-        ac->oc[1].m4ac.chan_config != m4ac->chan_config) {
++        ac->oc[1].m4ac.chan_config != m4ac->chan_config ||
++        latm_config_differs(avctx, gb, asclen)) {
+ 
+         if (latmctx->initialized) {
+             av_log(avctx, AV_LOG_INFO, "audio config changed (sample_rate=%d, chan_config=%d)\n",
+@@ -112,7 +136,8 @@ static int latm_decode_audio_specific_config(struct LATMContext *latmctx,
+         avctx->extradata_size = esize;
+         gbc = *gb;
+         for (i = 0; i < esize; i++) {
+-          avctx->extradata[i] = get_bits(&gbc, 8);
++          int width = FFMIN(8, asclen - 8 * i);
++          avctx->extradata[i] = get_bits(&gbc, width) << (8 - width);
+         }
+         memset(avctx->extradata+esize, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+     }

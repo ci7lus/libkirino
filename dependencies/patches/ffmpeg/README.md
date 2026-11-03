@@ -11,5 +11,9 @@
 | [0005-video-storage-admission](0005-video-storage-admission.patch) | デコード用の映像バッファを割り当てる際に容量を予約し、所有者が解放するまで使用量に計上します。 |
 | [0006-yadif-operation-texture-cache](0006-yadif-operation-texture-cache.patch) | MetalのテクスチャキャッシュをYADIFの処理単位で管理します。 |
 | [0007-parser-storage-admission](0007-parser-storage-admission.patch) | H.264・HEVCのNAL配列、RBSP、パラメーターセットなどの容量を、対応する所有者が解放するまで計上します。 |
+| [0008-aac-element-side-data](0008-aac-element-side-data.patch) | AAC・AAC-LATMで、DSEのペイロードと適用したPCEを符号化順にフレームの付加データとして渡します。 |
+| [0009-latm-full-configuration-change](0009-latm-full-configuration-change.patch) | LATMのAudioSpecificConfigの符号化ビットを比較し、内容が異なる場合にデコーダーを再構成します。 |
 | [0013-modified-source-notices](0013-modified-source-notices.patch) | 変更対象のFFmpegソースファイルに日付入りの変更告知を付けます。 |
+
+文字スーパーの識別はARIB TR-B14 Version 6.7-E1（Volume 2 fascicle 3 Part 1、4.2.8.1節・4.2.8.5節）とARIB STD-B24 Version 6.4-E1（Volume 3、5.1節・5.2節）を参照します。AACのマルチチャンネル音声に用いるDSEとPCEの対応はARIB STD-B32 Version 3.5（Part 2、6.2.3節）に基づきます。  
 各パッチのSHA-256は[依存ロック](../../lock.json)に記載しています。変更を配布する場合は、対象ファイルの著作権表示、LGPLの告知、日付入りの変更告知を保持してください。

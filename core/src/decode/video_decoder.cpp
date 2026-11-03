@@ -25,6 +25,9 @@ KirinoTime time_value(int64_t value, AVRational base, uint64_t epoch) {
 
 AVPixelFormat select_format(AVCodecContext *context, const AVPixelFormat *formats) {
   auto *decoder = static_cast<KirinoDecoder *>(context->opaque);
+  if (decoder->failure.reason == KIRINO_DECODE_RESOURCE_LIMIT ||
+      decoder->failure.reason == KIRINO_DECODE_ALLOCATION_FAILED)
+    return AV_PIX_FMT_NONE;
   for (auto p = formats; *p != AV_PIX_FMT_NONE; ++p)
     if (*p == AV_PIX_FMT_VIDEOTOOLBOX) {
       auto width = std::max(context->width, context->coded_width);
@@ -230,6 +233,15 @@ KirinoStatus KirinoDecoder::initialize() {
     failure = {KIRINO_DECODE_CODEC_UNAVAILABLE, AVERROR_DECODER_NOT_FOUND, false};
     return KIRINO_UNSUPPORTED;
   }
+  const auto open_codec = [&] {
+    auto result = avcodec_open2(context, codec, nullptr);
+    if (failure.reason == KIRINO_DECODE_RESOURCE_LIMIT ||
+        failure.reason == KIRINO_DECODE_ALLOCATION_FAILED) {
+      failure.input_consumed = false;
+      return failure.reason == KIRINO_DECODE_RESOURCE_LIMIT ? KIRINO_LIMIT : KIRINO_NO_MEMORY;
+    }
+    return status(result);
+  };
   if (track.codec == KIRINO_CODEC_HEVC) {
     constexpr size_t fixed = 2 * 1024 * 1024;
     const auto configuration = 2 * (track.codec_config_size + AV_INPUT_BUFFER_PADDING_SIZE);
@@ -277,7 +289,7 @@ KirinoStatus KirinoDecoder::initialize() {
   } else {
     configure_video_storage(*this);
     if (config.video_path == KIRINO_DECODE_SOFTWARE)
-      return status(avcodec_open2(context, codec, nullptr));
+      return open_codec();
     AVBufferRef *device = nullptr;
     auto result =
         av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nullptr, nullptr, 0);
@@ -291,7 +303,7 @@ KirinoStatus KirinoDecoder::initialize() {
       context->get_format = select_format;
     }
   }
-  return status(avcodec_open2(context, codec, nullptr));
+  return open_codec();
 }
 
 KirinoStatus KirinoDecoder::send(const KirinoPacket *packet) {

@@ -7,10 +7,13 @@
 #include <AudioToolbox/AudioToolbox.h>
 #import <Foundation/Foundation.h>
 extern "C" {
+#include <libavutil/ambient_viewing_environment.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -137,6 +140,78 @@ template <auto StringForCode, auto CodeForString> static CFStringRef colour(int3
     return nullptr;
   auto value = StringForCode(code);
   return value && CodeForString(value) == code ? value : nullptr;
+}
+
+static KirinoStatus hdr_metadata(CVPixelBufferRef pixel, const AVFrame *frame) {
+  for (auto key :
+       {kCVImageBufferMasteringDisplayColorVolumeKey, kCVImageBufferContentLightLevelInfoKey,
+        kCVImageBufferAmbientViewingEnvironmentKey})
+    CVBufferRemoveAttachment(pixel, key);
+  std::array<uint8_t, 24> bytes{};
+  size_t used = 0;
+  auto number = [&](int64_t value, unsigned width) {
+    if (value < 0 || uint64_t(value) >= (uint64_t(1) << (width * 8)))
+      return false;
+    for (unsigned n = width; n; --n)
+      bytes[used++] = uint64_t(value) >> ((n - 1) * 8);
+    return true;
+  };
+  auto rational = [&](AVRational value, int scale, unsigned width) {
+    if (value.den <= 0 || value.num < 0)
+      return false;
+    const int64_t scaled = int64_t(value.num) * scale;
+    return scaled % value.den == 0 && number(scaled / value.den, width);
+  };
+  auto attach = [&](CFStringRef key) {
+    CFGuard<CFDataRef> data{CFDataCreate(nullptr, bytes.data(), used)};
+    if (!data.value)
+      return KIRINO_NO_MEMORY;
+    CVBufferSetAttachment(pixel, key, data.value, kCVAttachmentMode_ShouldPropagate);
+    used = 0;
+    return KIRINO_OK;
+  };
+  if (auto side = av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)) {
+    if (side->size < sizeof(AVMasteringDisplayMetadata))
+      return KIRINO_INVALID_DATA;
+    const auto &m = *reinterpret_cast<const AVMasteringDisplayMetadata *>(side->data);
+    if (!m.has_primaries || !m.has_luminance)
+      return KIRINO_UNSUPPORTED;
+    // CoreVideo uses the standard G, B, R order; the native structure uses R, G, B.
+    for (auto primary : {1, 2, 0})
+      for (unsigned axis = 0; axis < 2; ++axis)
+        if (!rational(m.display_primaries[primary][axis], 50000, 2))
+          return KIRINO_INVALID_DATA;
+    for (auto coordinate : m.white_point)
+      if (!rational(coordinate, 50000, 2))
+        return KIRINO_INVALID_DATA;
+    if (!rational(m.max_luminance, 10000, 4) || !rational(m.min_luminance, 10000, 4))
+      return KIRINO_INVALID_DATA;
+    auto result = attach(kCVImageBufferMasteringDisplayColorVolumeKey);
+    if (result != KIRINO_OK)
+      return result;
+  }
+  if (auto side = av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL)) {
+    if (side->size < sizeof(AVContentLightMetadata))
+      return KIRINO_INVALID_DATA;
+    const auto &m = *reinterpret_cast<const AVContentLightMetadata *>(side->data);
+    if (!number(m.MaxCLL, 2) || !number(m.MaxFALL, 2))
+      return KIRINO_INVALID_DATA;
+    auto result = attach(kCVImageBufferContentLightLevelInfoKey);
+    if (result != KIRINO_OK)
+      return result;
+  }
+  if (auto side = av_frame_get_side_data(frame, AV_FRAME_DATA_AMBIENT_VIEWING_ENVIRONMENT)) {
+    if (side->size < sizeof(AVAmbientViewingEnvironment))
+      return KIRINO_INVALID_DATA;
+    const auto &m = *reinterpret_cast<const AVAmbientViewingEnvironment *>(side->data);
+    if (!rational(m.ambient_illuminance, 10000, 4) || !rational(m.ambient_light_x, 50000, 2) ||
+        !rational(m.ambient_light_y, 50000, 2))
+      return KIRINO_INVALID_DATA;
+    auto result = attach(kCVImageBufferAmbientViewingEnvironmentKey);
+    if (result != KIRINO_OK)
+      return result;
+  }
+  return KIRINO_OK;
 }
 
 static void metadata(CVPixelBufferRef pixel, const KirinoFrameView &v) {
@@ -330,6 +405,9 @@ kirino_apple_video_converter_copy_pixel_buffer(KirinoAppleVideoConverter *conver
       }
       CVBufferRemoveAttachment(pixel.value, kCVImageBufferCGColorSpaceKey);
       metadata(pixel.value, v);
+      auto hdr = hdr_metadata(pixel.value, native);
+      if (hdr != KIRINO_OK)
+        return hdr;
       *out = pixel.value;
       pixel.value = nullptr;
       return KIRINO_OK;
@@ -419,7 +497,10 @@ extern "C" KirinoStatus kirino_apple_copy_video_sample(CMSampleBufferRef source,
       auto source_description = CMSampleBufferGetFormatDescription(source);
       for (auto key : {kCMFormatDescriptionExtension_ColorPrimaries,
                        kCMFormatDescriptionExtension_TransferFunction,
-                       kCMFormatDescriptionExtension_YCbCrMatrix}) {
+                       kCMFormatDescriptionExtension_YCbCrMatrix,
+                       kCMFormatDescriptionExtension_MasteringDisplayColorVolume,
+                       kCMFormatDescriptionExtension_ContentLightLevelInfo,
+                       kCMFormatDescriptionExtension_AmbientViewingEnvironment}) {
         auto value = CMFormatDescriptionGetExtension(source_description, key);
         if (value)
           CVBufferSetAttachment(copy.value, key, value, kCVAttachmentMode_ShouldPropagate);

@@ -27,7 +27,7 @@
         },
         {
           "path": "dependencies/patches/ffmpeg/0005-video-storage-admission.patch",
-          "sha256": "ca665c0b59dcad3de88ca27d86aa88b6f141d2f8720a4a05c7b00603c025f7fc"
+          "sha256": "ac3246d6071bbc14428763082f7f050acfc103f4a842922f87b275c9664d8d7d"
         },
         {
           "path": "dependencies/patches/ffmpeg/0006-yadif-operation-texture-cache.patch",
@@ -39,7 +39,7 @@
         },
         {
           "path": "dependencies/patches/ffmpeg/0013-modified-source-notices.patch",
-          "sha256": "1b22c76ad185c59118ea7a2a6dfd01175354832ea59a075a14320edd9747824e"
+          "sha256": "d6702f9c42074455d10936b5a3f8b4fd1f0eca4c543f1c7f5e72589668dbf841"
         }
       ],
       "configure": [

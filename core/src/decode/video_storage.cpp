@@ -59,12 +59,6 @@ int reserve_storage(void *opaque, const AVVideoStorageRequest *request, AVBuffer
                                request->chroma_format != 1 || request->layers != 1))))
         return decoder.resource_failure(AVERROR(ENOTSUP), KIRINO_DECODE_PROFILE_UNSUPPORTED);
       size_t bytes = request->bytes;
-      if (request->kind == AV_VIDEO_STORAGE_SESSION) {
-        // Length-prefix expansion is at most 2x, then growth adds 1/16 + 32. Configuration is copied
-        // into escaped HVCC and CFData. Opaque VT workspace is separate.
-        bytes = decoder.config.max_packet_bytes * 2 + decoder.config.max_packet_bytes / 8 + 32 +
-                2 * (decoder.extra.size() * 2 + 32);
-      }
       lease = std::make_shared<VideoLease>(decoder.images, VideoStorage::workspace, bytes);
     }
     *out = lease_buffer(std::move(lease));
@@ -172,12 +166,22 @@ KirinoStatus KirinoDecoder::recover_storage_failure() {
 void kirino::decode::configure_video_storage(KirinoDecoder &d) {
   d.context->opaque = &d;
   d.context->get_buffer2 = software_buffer;
-  d.storage_hooks = {&d, d.config.video_path == KIRINO_DECODE_REQUIRE_HARDWARE, reserve_storage,
-                     image_size, [](void *p, int hardware) {
+  d.storage_hooks = {&d,
+                     d.config.video_path == KIRINO_DECODE_REQUIRE_HARDWARE,
+                     reserve_storage,
+                     image_size,
+                     [](void *p, int hardware) {
                        auto &decoder = *static_cast<KirinoDecoder *>(p);
                        decoder.hardware_session = hardware;
-                       if (!hardware && decoder.config.video_path == KIRINO_DECODE_REQUIRE_HARDWARE)
+                       if (!hardware &&
+                           decoder.config.video_path == KIRINO_DECODE_REQUIRE_HARDWARE &&
+                           decoder.failure.reason == KIRINO_DECODE_REASON_NONE)
                          decoder.failure = {KIRINO_DECODE_HARDWARE_UNAVAILABLE, 0, true};
+                     },
+                     [](void *p) {
+                       auto &decoder = *static_cast<KirinoDecoder *>(p);
+                       if (decoder.failure.reason == KIRINO_DECODE_REASON_NONE)
+                         decoder.resource_failure(AVERROR(ENOMEM));
                      }};
   d.context->video_storage = &d.storage_hooks;
 }

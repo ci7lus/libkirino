@@ -343,7 +343,7 @@ if(BUILD_TESTING)
       apple/Sources/KirinoAppleBridge/video_scale_layout.mm)
     target_include_directories(hevc_output_tests PRIVATE tests/support core/src apple/Sources/KirinoAppleBridge/include)
     target_compile_options(hevc_output_tests PRIVATE -std=c++20 -fobjc-arc)
-    target_link_libraries(hevc_output_tests PRIVATE kirino_core FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil
+    target_link_libraries(hevc_output_tests PRIVATE kirino_core decoder_entry_probe FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil
       FFmpeg::swscale FFmpeg::swresample "-framework Foundation" "-framework CoreGraphics"
       "-framework CoreMedia" "-framework CoreVideo" "-framework Metal" "-framework IOSurface" "-framework AudioToolbox")
   endif()
@@ -391,7 +391,7 @@ if(BUILD_TESTING)
   target_link_libraries(media_clock_tests PRIVATE kirino_core kirino_analysis)
   add_test(NAME media_clock COMMAND media_clock_tests)
   set_tests_properties(media_clock PROPERTIES TIMEOUT 30)
-  target_link_libraries(decoder_entry_probe PRIVATE FFmpeg::avcodec)
+  target_link_libraries(decoder_entry_probe PRIVATE FFmpeg::avcodec FFmpeg::avutil)
   add_executable(media_analysis_tests tests/core/media_analysis_tests.cpp)
   target_include_directories(media_analysis_tests PRIVATE tests/support core/src)
   target_compile_definitions(media_analysis_tests PRIVATE KIRINO_TEST_ROOT="${CMAKE_SOURCE_DIR}")

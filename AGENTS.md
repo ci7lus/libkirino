@@ -28,3 +28,4 @@
 ## Gitと公開
 
 - GitHubリポジトリの作成・forkは禁止。push、release、store uploadは利用者の指示に従い、個別作業の完成を公開承認と扱わない。
+- 作業したエージェントが自身の名義とメールアドレスを判断し、`git commit --trailer "Co-authored-by: エージェント名 <メールアドレス>"`でtrailerを付ける。本文との間に空行を置き、同一のtrailerは重複させない。コミット後に件名とtrailerを確認する。

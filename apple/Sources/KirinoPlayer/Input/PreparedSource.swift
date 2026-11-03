@@ -123,10 +123,9 @@ final class NativeAnalysis: @unchecked Sendable {
     handle = result
     if let origin {
       let seeded = kirino_analysis_seed_recording_origin(result, origin.handle)
-      guard seeded == KIRINO_OK else {
-        kirino_analysis_destroy(result)
-        throw InputFailure.invalidRequest
-      }
+      // Every stored property is set, so a throw here still runs deinit,
+      // which destroys the handle.
+      guard seeded == KIRINO_OK else { throw InputFailure.invalidRequest }
     }
   }
   deinit { kirino_analysis_destroy(handle) }

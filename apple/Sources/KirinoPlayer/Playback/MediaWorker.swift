@@ -613,6 +613,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       }
       var captions: CaptionTimeline? =
         captionHandles.isEmpty ? nil : CaptionTimeline(adopting: captionHandles)
+      var captionStoreRevision = kirino_apple_worker_caption_revision(worker)
       if let captions {
         guard events.send(.captions(captions, generation: generation)) else { return }
       }
@@ -779,6 +780,21 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           capabilities = currentCapabilities
           guard events.send(.capabilities(capabilities, generation: generation)) else {
             return
+          }
+        }
+        let storeRevision = kirino_apple_worker_caption_revision(worker)
+        if storeRevision != captionStoreRevision {
+          captionStoreRevision = storeRevision
+          let next = (0..<kirino_apple_worker_caption_count(worker)).compactMap {
+            kirino_apple_worker_caption_at(worker, $0)
+          }
+          if next == captionHandles {
+            for handle in next { kirino_apple_captions_release(handle) }
+          } else {
+            captionHandles = next
+            captions = next.isEmpty ? nil : CaptionTimeline(adopting: next)
+            rejectedCaptions = 0
+            guard events.send(.captions(captions, generation: generation)) else { return }
           }
         }
         let revision = kirino_apple_worker_media_catalog_revision(worker)

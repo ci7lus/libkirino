@@ -25,7 +25,9 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     var video: [CMTime] = []
   }
 
-  private func play(audio wantedAudio: Int, video wantedVideo: Int) async throws -> Collected {
+  private func play(
+    audio wantedAudio: Int, video wantedVideo: Int, source: PlaybackSourceContext? = nil
+  ) async throws -> Collected {
     let worker = MediaWorker()
     let selections = worker.events.consumeSelectionResults { result in
       if ProcessInfo.processInfo.environment["KIRINO_MMT_TRACE"] != nil {
@@ -69,9 +71,9 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       return collected
     }
     worker.start(
-      source: try PreparedSource(PlaybackSourceContext(.file(fixture))), purpose: .prepare,
-      service: .automatic,
-      generation: 1)
+      source: try PreparedSource(source ?? PlaybackSourceContext(.file(fixture))),
+      purpose: .prepare,
+      service: .automatic, generation: 1)
     await fulfillment(of: [enough], timeout: 60)
     worker.cancel()
     selections.cancel()
@@ -148,6 +150,80 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     consumer.cancel()
     // Offers already published before the command may still arrive once.
     XCTAssertLessThanOrEqual(state.withLock { $0.audioAfterOff }, 1)
+  }
+  func testByteSeekResumesLaterAudioAndVideo() async throws {
+    let size = try XCTUnwrap(
+      (try FileManager.default.attributesOfItem(atPath: fixture.resolvingSymlinksInPath().path)[
+        .size]
+        as? NSNumber)?.uint64Value)
+    let worker = MediaWorker()
+    let selections = worker.events.consumeSelectionResults()
+    let enough = expectation(description: "worker delivers media after byte seek")
+    let state = Locked((audio: [CMTime](), video: [CMTime](), done: false))
+    let consumer = Task {
+      for await event in worker.events {
+        switch event {
+        case .media(let media, _):
+          let time = CMSampleBufferGetPresentationTimeStamp(media.sample)
+          let fulfil = state.withLock { s -> Bool in
+            if media.kind == .audio {
+              s.audio.append(time)
+            } else if media.kind == .video {
+              s.video.append(time)
+            }
+            guard !s.done, s.audio.count >= 50, s.video.count >= 10 else { return false }
+            s.done = true
+            return true
+          }
+          if fulfil { enough.fulfill() }
+        case .failed(let failure, _, _): XCTFail("MMT byte seek failed \(failure)")
+        default: break
+        }
+        worker.events.acknowledgeUnstaged(event)
+      }
+    }
+    worker.start(
+      source: try PreparedSource(PlaybackSourceContext(.file(fixture))), purpose: .prepare,
+      service: .automatic,
+      generation: 1, seek: .byteOffset(size / 2))
+    await fulfillment(of: [enough], timeout: 120)
+    worker.cancel()
+    selections.cancel()
+    await worker.join()
+    consumer.cancel()
+    let (audio, video) = state.withLock { ($0.audio, $0.video) }
+    // The recording is about ten minutes long, so its middle is well past the start.
+    XCTAssertGreaterThan(CMTimeGetSeconds(try XCTUnwrap(audio.first)), 60)
+    XCTAssertLessThan(
+      abs(CMTimeGetSeconds(CMTimeSubtract(audio[0], try XCTUnwrap(video.first)))), 1)
+  }
+
+  /// The first 48 MB of the recording, served over local HTTP.
+  private func prefix() throws -> Data {
+    let handle = try FileHandle(forReadingFrom: fixture.resolvingSymlinksInPath())
+    defer { try? handle.close() }
+    return try XCTUnwrap(try handle.read(upToCount: 48 << 20))
+  }
+
+  func testHTTPRecordingDeliversAudioAndVideo() async throws {
+    let server = try HTTPFixtureServer(.range, body: try prefix())
+    defer { server.stop() }
+    let collected = try await play(
+      audio: 50, video: 10,
+      source: try PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
+    XCTAssertGreaterThanOrEqual(collected.video.count, 10)
+    XCTAssertLessThan(
+      abs(CMTimeGetSeconds(CMTimeSubtract(collected.audio[0], collected.video[0]))), 1)
+  }
+
+  func testHTTPLiveDeliversAudioAndVideo() async throws {
+    let server = try HTTPFixtureServer(.live, body: try prefix())
+    defer { server.stop() }
+    let collected = try await play(
+      audio: 50, video: 10,
+      source: try PlaybackSourceContext(.http(.init(url: server.url, kind: .live))))
+    XCTAssertLessThan(
+      abs(CMTimeGetSeconds(CMTimeSubtract(collected.audio[0], collected.video[0]))), 1)
   }
 }
 

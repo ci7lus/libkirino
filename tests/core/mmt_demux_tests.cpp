@@ -524,8 +524,15 @@ static void public_dispatch_extracts_without_entering_ts_only_operations() {
   kirino_si_snapshot_release(si);
   KirinoTime actual{};
   CHECK_EQ(kirino_demux_seek(raw, {0, 1, 0, true}, &actual), KIRINO_UNSUPPORTED);
+  // A byte seek on a seekable source reacquires and returns the first packet again.
   KirinoByteSeekResult byte_seek{};
-  CHECK_EQ(kirino_demux_seek_byte(raw, 0, &byte_seek), KIRINO_UNSUPPORTED);
+  CHECK_EQ(kirino_demux_seek_byte(raw, 0, &byte_seek), KIRINO_OK);
+  CHECK_EQ(byte_seek.seek_offset, 0u);
+  CHECK_EQ(kirino_demux_next(raw, &packet), KIRINO_OK);
+  CHECK_EQ(kirino_packet_view(packet)->codec, KIRINO_CODEC_HEVC);
+  CHECK(kirino_packet_view(packet)->observation.acquisition_epoch >
+        kirino_packet_view(sample.get())->observation.acquisition_epoch);
+  kirino_packet_release(packet);
   KirinoRecordingTimeInfo time{};
   CHECK_EQ(kirino_demux_time_info(raw, &time), KIRINO_UNSUPPORTED);
   KirinoClockSnapshot *clock = nullptr;

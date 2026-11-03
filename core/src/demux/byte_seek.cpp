@@ -6,7 +6,7 @@
 
 KirinoStatus KirinoDemux::seek_byte(uint64_t requested, KirinoByteSeekResult *out) {
   if (mmt)
-    return KIRINO_UNSUPPORTED;
+    return out ? mmt->seek_byte(requested, *out) : KIRINO_INVALID_DATA;
   const auto info = io.info();
   if (io.interrupted())
     return io.status();

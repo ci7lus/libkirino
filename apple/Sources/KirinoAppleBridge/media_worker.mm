@@ -652,6 +652,7 @@ struct KirinoAppleWorker {
 
   std::vector<CaptionStore> caption_stores;
   uint64_t caption_catalog_revision = 0;
+  uint64_t caption_store_revision = 0; // Advances whenever the store set changes.
   Owned<KirinoCaptionBudget, kirino_caption_budget_release> caption_budget{
       nullptr, kirino_caption_budget_release};
   std::shared_ptr<const KirinoClockEvidence> caption_clock;
@@ -852,6 +853,12 @@ struct KirinoAppleWorker {
             {track.id, track.caption_plane, {raw, kirino_apple_captions_release}});
     }
     caption_catalog_revision = current.revision;
+    const bool same =
+        old.size() == caption_stores.size() &&
+        std::equal(old.begin(), old.end(), caption_stores.begin(),
+                   [](const auto &a, const auto &b) { return a.handle.get() == b.handle.get(); });
+    if (!same)
+      ++caption_store_revision;
   }
 
   void observe_captions(const KirinoPacket *packet) {
@@ -1702,7 +1709,7 @@ struct KirinoAppleWorker {
         if (seek_pending_tracks.empty()) {
           seek_target = kCMTimeInvalid;
           input.limit = 0;
-          if (byte_target)
+          if (byte_target && !demux->mmt)
             demux->io.end_byte_seek();
         }
       }
@@ -2225,6 +2232,9 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
     worker->opening->completion.complete();
     if (config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK &&
         config.seek_target.kind == KIRINO_APPLE_SEEK_MEDIA_TIME) {
+      // MMT has no media-time lookup yet; callers seek it by byte position.
+      if (demux->mmt)
+        return KIRINO_UNSUPPORTED;
       if (!config.seek_target.media_time.valid || config.seek_target.media_time.timescale <= 0 ||
           config.seek_target.media_time.value < 0)
         return KIRINO_INVALID_DATA;
@@ -2255,9 +2265,11 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
       if (config.initialize_at_byte_seek) {
         worker->input.limit = demux->config.max_recovery_bytes;
         worker->input.bytes = 0;
-        demux->timing.sought = true;
-        demux->io.begin_byte_seek(demux->config.max_recovery_bytes,
-                                  demux->config.max_recovery_milliseconds);
+        if (!demux->mmt) {
+          demux->timing.sought = true;
+          demux->io.begin_byte_seek(demux->config.max_recovery_bytes,
+                                    demux->config.max_recovery_milliseconds);
+        }
       } else {
         worker->byte_target = config.seek_target.physical_byte;
         worker->input.limit = demux->config.max_recovery_bytes;
@@ -2375,6 +2387,10 @@ extern "C" KirinoAppleCaptions *kirino_apple_worker_caption_at(const KirinoApple
   auto *c = w && n < w->caption_stores.size() ? w->caption_stores[n].handle.get() : nullptr;
   kirino_apple_captions_retain(c);
   return c;
+}
+
+extern "C" uint64_t kirino_apple_worker_caption_revision(const KirinoAppleWorker *worker) {
+  return worker ? worker->caption_store_revision : 0;
 }
 
 extern "C" uint64_t kirino_apple_worker_media_catalog_revision(const KirinoAppleWorker *worker) {

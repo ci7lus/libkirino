@@ -124,6 +124,10 @@ struct Parser::Impl final : aribtlv::Sink {
   bool finished = false, attached = false;
   std::optional<uint64_t> cursor;
   uint64_t decode_order = 0, next_configuration = 1, next_information = 1;
+  // Media times count from the first acquisition. A later acquisition (after a
+  // reset for seeking) restarts its native ticks at zero, so it is shifted by
+  // the difference between its absolute-clock origin and the first one.
+  std::optional<int64_t> timeline_origin_us, acquisition_shift_us;
   Bank bank;
 
   struct ObservationPins {
@@ -381,6 +385,10 @@ struct Parser::Impl final : aribtlv::Sink {
                                          s.reference_start_time_leap_indicator,
                                          s.start_mpu_sequence_number,
                                          s.reference_start_ntp};
+      // ARIB STD-B60 Version 1.14-E1 Table 9-4: 0 closed caption, 1 superimposition.
+      d.caption_plane = s.type == 0   ? KIRINO_CAPTION_PLANE_CAPTION
+                        : s.type == 1 ? KIRINO_CAPTION_PLANE_SUPERIMPOSE
+                                      : KIRINO_CAPTION_PLANE_UNKNOWN;
     }
     std::array<KirinoLanguageView, 2> languages{};
     size_t count = 0;
@@ -1169,6 +1177,31 @@ struct Parser::Impl final : aribtlv::Sink {
     header.epoch = observation.acquisition_epoch;
     header.pts = time(unit.pts, header.epoch);
     header.dts = time(unit.dts, header.epoch);
+    if (unit.source_timing && !acquisition_shift_us) {
+      const auto &source = *unit.source_timing;
+      SourceTiming timing{};
+      timing.ntp = source.ntp;
+      timing.dts_offset = source.dts_offset;
+      timing.timescale = source.timescale;
+      timing.applied_leap_correction = source.applied_leap_correction;
+      if (const auto point = native_decode_point(timing);
+          point && point->timescale && header.dts.timescale > 0) {
+        const auto seconds = int64_t(point->ntp >> 32);
+        const auto fraction = int64_t(((point->ntp & 0xffffffffu) * 1000000u) >> 32);
+        const auto absolute =
+            seconds * 1000000 + fraction + point->ticks * 1000000 / int64_t(point->timescale);
+        const auto origin = absolute - header.dts.value * 1000000 / header.dts.timescale;
+        if (!timeline_origin_us)
+          timeline_origin_us = origin;
+        acquisition_shift_us = origin - *timeline_origin_us;
+      }
+    }
+    const auto shift = [&](KirinoTime &t) {
+      if (t.valid && acquisition_shift_us && *acquisition_shift_us)
+        t.value += *acquisition_shift_us * t.timescale / 1000000;
+    };
+    shift(header.pts);
+    shift(header.dts);
     if (decode_order == UINT64_MAX)
       throw api::Error{KIRINO_LIMIT};
     header.decode_order = decode_order++;
@@ -1205,8 +1238,10 @@ struct Parser::Impl final : aribtlv::Sink {
     header.subtitle_timing_mode = unit.subtitle_timing_mode;
     if (unit.source_ntp)
       header.source_ntp = time(*unit.source_ntp, header.epoch);
-    if (unit.subtitle_reference_start_pts)
+    if (unit.subtitle_reference_start_pts) {
       header.subtitle_reference_start_pts = time(*unit.subtitle_reference_start_pts, header.epoch);
+      shift(*header.subtitle_reference_start_pts);
+    }
     require(clock.observe(row->clock, row->configuration->data.description, header));
     std::pmr::vector<Sample::ResourceView> resources(storage.get());
     resources.reserve(unit.subtitle_resources.size());
@@ -1323,6 +1358,7 @@ KirinoStatus Parser::reset(KirinoObservationID observation) {
   impl_->cursor.reset();
   impl_->observation = observation;
   impl_->decode_order = 0;
+  impl_->acquisition_shift_us.reset();
   impl_->resolve_selection();
   impl_->diagnostics = {};
   const auto status = api::boundary([&] {
@@ -1360,6 +1396,8 @@ KirinoAcquisitionItem Parser::service_state(const TableSource &source) const {
 const catalog::Identities *Parser::identity_registry() const noexcept {
   return impl_->identities.get();
 }
+
+bool Parser::has_timeline_origin() const noexcept { return impl_->timeline_origin_us.has_value(); }
 
 uint64_t Parser::native_epoch() const noexcept { return impl_->clock.epoch(); }
 

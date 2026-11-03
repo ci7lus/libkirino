@@ -44,7 +44,14 @@ struct MMTDemux::Impl {
   std::shared_ptr<Run> inventory_owner;
   std::shared_ptr<const mmt::Inventory> checked_inventory;
   uint64_t next_run_id = 1;
-  uint64_t delivered_epoch = 0; // Native timing epoch of the last packet returned.
+  uint64_t delivered_epoch = 0;          // Native timing epoch of the last packet returned.
+  std::unique_ptr<KirinoPacket> pending; // First packet after a byte seek.
+
+  void invalidate_runs(KirinoDemuxRunEndReason reason) {
+    while (!open_runs.empty())
+      close_run(open_runs.begin(), reason);
+  }
+
   std::shared_ptr<KirinoMediaCatalog> media_cache;
   std::shared_ptr<const mmt::Inventory> media_inventory;
   uint64_t media_revision = 0;
@@ -371,6 +378,10 @@ KirinoStatus MMTDemux::next(KirinoPacket **out) {
   *out = nullptr;
   if (!impl_->parser)
     return KIRINO_INVALID_DATA;
+  if (impl_->pending) {
+    *out = impl_->pending.release();
+    return KIRINO_OK;
+  }
   return impl_->operation(false, [&] {
     std::shared_ptr<const mmt::Sample> sample;
     for (;;) {
@@ -722,6 +733,67 @@ KirinoTransportCapabilities MMTDemux::transport_capabilities() const {
   if (impl_->parser && impl_->index.current(*impl_->parser))
     value.save = {KIRINO_CAPABILITY_AVAILABLE, 0};
   return value;
+}
+
+// A byte seek starts a new acquisition: the parser, analysis feed and raw
+// index restart at the new position, and the old runs end. Signalling and a
+// random-access unit must be reacquired before media continues.
+KirinoStatus MMTDemux::seek_byte(uint64_t requested, KirinoByteSeekResult &out) {
+  if (!impl_->parser)
+    return KIRINO_INVALID_DATA;
+  const auto info = impl_->reader.info();
+  if (!info.finite || !info.seekable || !info.length_known || !info.length)
+    return KIRINO_UNSUPPORTED;
+  if (requested >= info.length || requested > uint64_t(INT64_MAX))
+    return KIRINO_INVALID_DATA;
+  impl_->pending.reset();
+  // Later acquisitions are placed on the timeline of the first timed sample,
+  // so read up to one when seeking straight after opening.
+  for (unsigned skipped = 0; !impl_->parser->has_timeline_origin() && skipped < 4096; ++skipped) {
+    KirinoPacket *head = nullptr;
+    const auto read = next(&head);
+    if (read != KIRINO_OK)
+      return read;
+    kirino_packet_release(head);
+  }
+  if (!impl_->parser->has_timeline_origin())
+    return KIRINO_LIMIT;
+  auto status = impl_->operation(false, [&] {
+    const auto begin = byte_seek_begin(requested, impl_->config.max_recovery_bytes);
+    const auto moved = impl_->reader.seek(int64_t(begin), KIRINO_SEEK_SET);
+    if (moved.status != KIRINO_OK)
+      return moved.status;
+    if (moved.actual_offset != int64_t(begin))
+      return KIRINO_IO_ERROR;
+    impl_->reader.seek_completed();
+    KirinoObservationID observation{};
+    const auto acquired = next_acquisition(*impl_->identity, observation);
+    if (acquired != KIRINO_OK)
+      return acquired;
+    const auto reset = impl_->parser->reset(observation);
+    if (reset != KIRINO_OK)
+      return reset;
+    impl_->invalidate_runs(KIRINO_RUN_END_SEEK_INVALIDATION);
+    std::destroy_at(&impl_->index);
+    std::construct_at(&impl_->index, impl_->budget);
+    impl_->eof = false;
+    impl_->observer_started = false;
+    impl_->input_head = false;
+    impl_->delivered_epoch = 0;
+    impl_->runs_finished = false;
+    impl_->checked_inventory.reset();
+    return KIRINO_OK;
+  });
+  if (status != KIRINO_OK)
+    return status;
+  KirinoPacket *first = nullptr;
+  status = next(&first);
+  if (status != KIRINO_OK)
+    return status;
+  impl_->pending.reset(first);
+  out = {requested, byte_seek_begin(requested, impl_->config.max_recovery_bytes),
+         first->view.pts.valid ? first->view.pts : first->view.dts};
+  return KIRINO_OK;
 }
 
 KirinoStatus MMTDemux::seal_run(uint64_t id) {

@@ -125,6 +125,9 @@ KirinoStatus kirino_apple_worker_analysis_snapshot(KirinoAppleWorker *, uint32_t
 /* Transfers a reference, independent of the worker lifetime. */
 KirinoStatus kirino_apple_worker_clock_snapshot(KirinoAppleWorker *, KirinoClockSnapshot **);
 size_t kirino_apple_worker_caption_count(const KirinoAppleWorker *);
+/* Changes whenever the worker replaces its caption stores, including on a
+ * native epoch change without a catalog change. */
+uint64_t kirino_apple_worker_caption_revision(const KirinoAppleWorker *);
 KirinoAppleCaptions *kirino_apple_worker_caption_at(const KirinoAppleWorker *, size_t);
 
 typedef struct {

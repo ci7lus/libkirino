@@ -26,6 +26,7 @@ public:
   KirinoStatus prepare_resume(KirinoInput &, const KirinoResumeRequest &, KirinoResumeProof **,
                               KirinoResumeReport &);
   KirinoTransportCapabilities transport_capabilities() const;
+  KirinoStatus seek_byte(uint64_t, KirinoByteSeekResult &);
   KirinoStatus seal_run(uint64_t);
   KirinoStatus poll_run_end(KirinoDemuxRunEnd &);
   KirinoStatus run_buffer_info(uint64_t, KirinoDemuxRunBufferInfo &) const;

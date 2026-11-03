@@ -472,6 +472,82 @@ void bs8k_b62_documents_select_and_render() {
   CHECK_EQ(documents, 2u);
   CHECK_EQ(rendered, 2u);
 }
+
+// A byte seek into the middle of the recording reacquires signalling and
+// continues with later media under a new acquisition that decodes again.
+void bs4k_byte_seek_reacquires_and_decodes() {
+  File file(path("bs4k-hlg.mmts"));
+  auto source = file.source();
+  KirinoInputConfig input_config{};
+  input_config.wait_for_mmt_context = true;
+  input_config.max_probe_bytes = input_config.max_retained_bytes = 2u << 20;
+  input_config.max_probe_milliseconds = 600000;
+  input_config.max_probe_reads = 1u << 20;
+  KirinoInput *input = nullptr;
+  CHECK_EQ(kirino_input_create(&source, &input_config, &input), KIRINO_OK);
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input_owner(input,
+                                                                            kirino_input_release);
+  CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
+  KirinoDemuxConfig config{};
+  config.input = input;
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
+  KirinoPacket *next = nullptr;
+  CHECK_EQ(kirino_demux_next(raw, &next), KIRINO_OK);
+  Packet before(next, kirino_packet_release);
+  const auto before_view = *kirino_packet_view(next);
+  const auto before_run = kirino_packet_run(next)->run_id;
+  KirinoByteSeekResult result{};
+  CHECK_EQ(kirino_demux_seek_byte(raw, file.size / 2, &result), KIRINO_OK);
+  CHECK_EQ(result.requested_offset, file.size / 2);
+  CHECK(result.seek_offset <= result.requested_offset);
+  CHECK(result.first_packet_time.valid);
+  // The timeline continues across the new acquisition: the middle of a
+  // recording several minutes long is well past one minute.
+  CHECK(result.first_packet_time.value / result.first_packet_time.timescale >
+        before_view.pts.value / before_view.pts.timescale + 60);
+  KirinoDemuxRunEnd end{};
+  bool invalidated = false;
+  while (kirino_demux_poll_run_end(raw, &end) == KIRINO_OK)
+    invalidated |= end.run_id == before_run && end.reason == KIRINO_RUN_END_SEEK_INVALIDATION;
+  CHECK(invalidated);
+  std::map<uint64_t, Decoder> decoders;
+  std::map<KirinoMediaKind, uint64_t> frames;
+  for (int n = 0; n < 2000 && (frames[KIRINO_MEDIA_VIDEO] < 2 || frames[KIRINO_MEDIA_AUDIO] < 20);
+       ++n) {
+    CHECK_EQ(kirino_demux_next(raw, &next), KIRINO_OK);
+    Packet packet(next, kirino_packet_release);
+    const auto &p = *kirino_packet_view(next);
+    CHECK(p.observation.acquisition_epoch > before_view.observation.acquisition_epoch);
+    if (p.codec != KIRINO_CODEC_HEVC && p.codec != KIRINO_CODEC_AAC_LATM)
+      continue;
+    CHECK(p.physical_offset >= int64_t(result.seek_offset));
+    const auto &run = *kirino_packet_run(next);
+    auto &decoder = decoders.try_emplace(run.run_id, nullptr, kirino_decoder_destroy).first->second;
+    if (!decoder) {
+      KirinoDecodeConfig decode{};
+      decode.epoch = run.epoch;
+      decode.video_path = KIRINO_DECODE_SOFTWARE;
+      KirinoDecoder *created = nullptr;
+      CHECK_EQ(kirino_decoder_create(&run.track, &decode, &created, nullptr), KIRINO_OK);
+      decoder.reset(created);
+    }
+    const auto sent = kirino_decoder_send(decoder.get(), next);
+    CHECK(sent == KIRINO_OK || sent == KIRINO_INVALID_DATA);
+    for (;;) {
+      KirinoFrame *out = nullptr;
+      if (kirino_decoder_receive(decoder.get(), &out) != KIRINO_OK)
+        break;
+      Frame frame(out, kirino_frame_release);
+      const auto &v = *kirino_frame_view(out);
+      CHECK(v.pts.valid);
+      ++frames[v.kind];
+    }
+  }
+  CHECK_GT(frames[KIRINO_MEDIA_VIDEO], 1u);
+  CHECK_GT(frames[KIRINO_MEDIA_AUDIO], 19u);
+}
 } // namespace
 
 int main() {
@@ -480,6 +556,7 @@ int main() {
     bs8k_multichannel_latm();
     bs8k_runs_follow_configuration_and_epoch();
     bs8k_b62_documents_select_and_render();
+    bs4k_byte_seek_reacquires_and_decodes();
     std::cout << "PASS MMT HEVC/LATM decode from supplied BS4K/BS8K recordings\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

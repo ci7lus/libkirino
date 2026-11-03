@@ -33,12 +33,12 @@ python3 scripts/generate_information_content.py --check
 
 ```sh
 python3 scripts/dependencies.py build --destination macos-arm64 \
-  --prefix .local/prefix/macos-arm64 --verify
+  --prefix .local/prefix/video-owned/macos-arm64 --verify
 cmake -S . -B .local/build/core -G Ninja -DBUILD_TESTING=ON \
   -DCMAKE_C_COMPILER="$(xcrun -f clang)" -DCMAKE_CXX_COMPILER="$(xcrun -f clang++)" \
   -DCMAKE_OSX_SYSROOT="$(xcrun --sdk macosx --show-sdk-path)" \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-  -DKIRINO_DEPS_PREFIX="$PWD/.local/prefix/macos-arm64"
+  -DKIRINO_DEPS_PREFIX="$PWD/.local/prefix/video-owned/macos-arm64"
 cmake --build .local/build/core
 ```
 

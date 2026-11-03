@@ -3,19 +3,27 @@ set -eu
 
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
-for destination in macos-arm64 ios-arm64 ios-simulator-arm64; do
-  if python3 - "$destination" <<'PY'
+# The package covers macOS and iOS devices only; iOS Simulator is not a target.
+prefix_root=.local/prefix/video-owned
+destinations='macos-arm64 ios-arm64'
+
+for destination in $destinations; do
+  prefix="$prefix_root/$destination"
+  if python3 - "$prefix" "$destination" <<'PY'
 from pathlib import Path
 import sys
 
 sys.path.insert(0, 'scripts')
 from apple_consumer import verify_prefix
 
-destination = sys.argv[1]
+prefix, destination = Path(sys.argv[1]), sys.argv[2]
 try:
-    verify_prefix(Path('.local/prefix') / destination, destination)
+    verify_prefix(prefix, destination)
 except (FileNotFoundError, ValueError) as error:
     print(f'Rebuilding missing or stale {destination} dependencies: {error}', file=sys.stderr)
+    if not prefix.resolve().is_relative_to(Path.cwd().resolve() / '.local'):
+        print(f'{prefix} resolves outside this checkout; refusing to replace it', file=sys.stderr)
+        sys.exit(11)
     sys.exit(10)
 PY
   then
@@ -23,16 +31,17 @@ PY
   else
     status=$?
     [ "$status" -eq 10 ] || exit "$status"
-    rm -rf ".local/prefix/$destination"
-    python3 scripts/dependencies.py build --destination "$destination" --verify
+    rm -rf "$prefix"
+    python3 scripts/dependencies.py build --destination "$destination" --prefix "$prefix" --verify
   fi
 done
 
 rm -rf .local/packages/KirinoPlayer .local/build/package
 
-python3 scripts/apple_package.py \
-  --prefix macos-arm64=.local/prefix/macos-arm64 \
-  --prefix ios-arm64=.local/prefix/ios-arm64 \
-  --prefix ios-simulator-arm64=.local/prefix/ios-simulator-arm64 \
+set --
+for destination in $destinations; do
+  set -- "$@" --prefix "$destination=$prefix_root/$destination"
+done
+python3 scripts/apple_package.py "$@" \
   --output .local/packages/KirinoPlayer \
   --build-root .local/build/package

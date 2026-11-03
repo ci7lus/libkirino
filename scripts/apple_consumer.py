@@ -49,12 +49,15 @@ def linked(file):
 
 def build_native(destination, prefix, root, log, jobs, configuration='Debug'):
     sdk, _, minimum = DESTINATIONS[destination]
+    # Pin the selected Xcode SDK for every destination, as dependencies.py does.
+    # Otherwise CMake may default macOS to another SDK than the one xcrun reports
+    # for zlib, placing that SDK's C headers ahead of the compiler's libc++.
+    sdk_path = subprocess.check_output(['xcrun', '--sdk', sdk, '--show-sdk-path'], text=True).strip()
     configure = ['-G', 'Ninja', f'-DCMAKE_BUILD_TYPE={configuration}', '-DBUILD_TESTING=OFF',
-                 '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}']
+                 '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}',
+                 f'-DCMAKE_OSX_SYSROOT={sdk_path}']
     if destination != 'macos-arm64':
-        sdk_path = subprocess.check_output(['xcrun', '--sdk', sdk, '--show-sdk-path'], text=True).strip()
-        configure += ['-DCMAKE_SYSTEM_NAME=iOS', '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY',
-                      f'-DCMAKE_OSX_SYSROOT={sdk_path}']
+        configure += ['-DCMAKE_SYSTEM_NAME=iOS', '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY']
     for source, subdir, key, target in [
         (ROOT, 'core', 'KIRINO_DEPS_PREFIX', 'kirino_core'),
         (ROOT / 'deinterlace', 'deinterlace', 'KD_FFMPEG_PREFIX', 'KirinoDeinterlace'),

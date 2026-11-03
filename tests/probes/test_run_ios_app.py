@@ -59,15 +59,6 @@ if os.environ.get('FAIL_INSTALL') and 'install' in sys.argv:
                                      '--device', 'phone-id', '--terminate-existing',
                                      'io.github.ci7lus.libkirino.test'])
 
-    def test_simulator_boot_install_launch_with_existing_package(self):
-        self.env.update(KIRINO_IOS_DEVICE='env-phone', KIRINO_DEVELOPMENT_TEAM='ENVTEAM')
-        result, commands = self.run_script('--simulator', 'sim-id', '--skip-package')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('ios-simulator-arm64', commands[0])
-        self.assertEqual(commands[1], ['xcrun', 'simctl', 'bootstatus', 'sim-id', '-b'])
-        self.assertEqual(commands[-1], ['xcrun', 'simctl', 'launch', '--terminate-running-process',
-                                      'sim-id', 'io.github.ci7lus.libkirino.test'])
-
     def test_device_and_team_from_environment(self):
         self.env.update(KIRINO_IOS_DEVICE='env-phone', KIRINO_DEVELOPMENT_TEAM='ENVTEAM')
         result, commands = self.run_script('--skip-package')
@@ -84,8 +75,8 @@ if os.environ.get('FAIL_INSTALL') and 'install' in sys.argv:
         self.assertEqual(commands[-1][6], 'argument-phone')
 
     def test_invalid_selection_does_not_build(self):
-        for arguments in ((), ('--device', 'phone'), ('--device', 'phone', '--simulator', 'sim'),
-                          ('--simulator',), ('--unknown',)):
+        for arguments in ((), ('--device', 'phone'), ('--device', 'phone', '--device', 'other'),
+                          ('--device',), ('--simulator', 'sim'), ('--unknown',)):
             with self.subTest(arguments=arguments):
                 result, commands = self.run_script(*arguments)
                 self.assertNotEqual(result.returncode, 0)

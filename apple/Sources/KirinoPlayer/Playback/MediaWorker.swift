@@ -806,19 +806,6 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           let updated = copyCatalog(catalog, capabilities: capabilities)
           kirino_media_catalog_release(catalog)
           guard events.send(.catalog(updated, generation: generation)) else { return }
-          let next = (0..<kirino_apple_worker_caption_count(worker)).compactMap {
-            kirino_apple_worker_caption_at(worker, $0)
-          }
-          if next == captionHandles {
-            for handle in next { kirino_apple_captions_release(handle) }
-          } else {
-            captionHandles = next
-            captions = next.isEmpty ? nil : CaptionTimeline(adopting: next)
-            rejectedCaptions = 0
-            guard events.send(.captions(captions, generation: generation)) else {
-              return
-            }
-          }
         }
         if let stats = captions?.stats, stats.rejected > rejectedCaptions {
           rejectedCaptions = stats.rejected

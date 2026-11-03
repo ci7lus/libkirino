@@ -166,6 +166,7 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     native.observation.source.value = catalog.sourceID.value
     native.observation.acquisition_epoch = 1
     native.epoch = 1
+    native.service_id = try XCTUnwrap(catalog.tsServiceID)
     native.track = try XCTUnwrap(catalog.tracks.first { $0.kind == kind }).id.native
     native.available = true
     native.byte_delta = 100

@@ -33,7 +33,7 @@ private final class RateRecordingSynchronizer: AVSampleBufferRenderSynchronizer 
     backend.setRate(1, at: .invalid)
 
     XCTAssertEqual(native.requests.map(\.rate), [1])
-    XCTAssertEqual(native.rate, 1)
+    XCTAssertEqual(CMTimebaseGetRate(native.timebase), 1)
     XCTAssertFalse(backend.audio.isMuted)
   }
 
@@ -78,7 +78,7 @@ private final class RateRecordingSynchronizer: AVSampleBufferRenderSynchronizer 
 
     XCTAssertEqual(native.requests.count, beforeRestart + 1)
     XCTAssertEqual(native.requests.last?.rate, 1)
-    XCTAssertEqual(native.rate, 1)
+    XCTAssertEqual(CMTimebaseGetRate(native.timebase), 1)
   }
 
   func testMatchingNativeRateStillUpdatesRunningAndMuteIntent() async {
@@ -149,10 +149,10 @@ private final class RateRecordingSynchronizer: AVSampleBufferRenderSynchronizer 
     guard flushed else { return }
     XCTAssertEqual(native.requests.map(\.rate), [1, 0])
     XCTAssertEqual(native.requests.last?.time, anchor)
-    XCTAssertEqual(native.rate, 0)
+    XCTAssertEqual(CMTimebaseGetRate(native.timebase), 0)
     backend.setRate(1, at: .invalid)
     backend.setRate(1, at: .invalid)
     XCTAssertEqual(native.requests.map(\.rate), [1, 0, 1])
-    XCTAssertEqual(native.rate, 1)
+    XCTAssertEqual(CMTimebaseGetRate(native.timebase), 1)
   }
 }

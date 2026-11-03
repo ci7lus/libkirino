@@ -115,7 +115,7 @@ enum ImageCapture {
     captionObservation: VideoObservationStamp? = nil, budget: PresentationBudget,
     captionsAreBurned: Bool = false
   ) throws -> DisplayImageSource {
-    let estimate = CVPixelBufferGetDataSize(observed.pixelBuffer)
+    let estimate = videoSampleCopyEstimate(observed.pixelBuffer)
     let lease = try budget.reserve(bytes: estimate)
     var copied: Unmanaged<CMSampleBuffer>?
     var bytes = 0

@@ -578,8 +578,9 @@ extension PictureInPictureTests {
     }
     let preparation = Task { try await lifecycle.prepare() }
     try await wait { gate.entered }
-    try await Task.sleep(for: .milliseconds(30))
-    XCTAssertEqual(lifecycle.state, .failed)
+    // The 10 ms timer must fail preparation while the factory is still
+    // blocked; wait for it instead of assuming when the scheduler runs it.
+    try await wait { lifecycle.state == .failed }
     // Opening the factory later must retire rather than publish ready.
     gate.open()
     do {

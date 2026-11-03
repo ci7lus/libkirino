@@ -302,10 +302,14 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
       let anchor = CMSampleBufferGetPresentationTimeStamp(a!.sample)
       let expectedLuma = Self.luma(a!.sample)
       autoreleasepool {
-        lease =
-          CVBufferCopyAttachment(
-            CMSampleBufferGetImageBuffer(a!.sample)!,
-            "org.libkirino.apple.native-frame" as CFString, nil) as? NSObject
+        // The bridge retains the decoder frame through the backing
+        // owner installed as the wrapped pixel buffer's allocator context.
+        var context = CFAllocatorContext()
+        CFAllocatorGetContext(
+          CFGetAllocator(CMSampleBufferGetImageBuffer(a!.sample)!), &context)
+        lease = context.info.map {
+          Unmanaged<NSObject>.fromOpaque($0).takeUnretainedValue()
+        }
       }
       XCTAssertNotNil(lease, "the hardware sample had no native decoder lease")
       let original = Self.surface(a!.sample)

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
+import CoreVideo
+import IOSurface
 import KirinoAppleBridge
 
 final class VideoImageBudget: @unchecked Sendable {
@@ -14,4 +16,17 @@ final class VideoImageBudget: @unchecked Sendable {
     native = pointer
   }
   deinit { kirino_video_budget_release(native) }
+}
+
+/// Upper estimate of the bytes `kirino_apple_copy_video_sample` accounts for a
+/// copy of `source`. The bridge measures an IOSurface-backed copy by its
+/// allocation, which exceeds `CVPixelBufferGetDataSize`; callers pass this as
+/// both the reservation and `max_bytes`, then adjust to the reported bytes.
+func videoSampleCopyEstimate(_ source: CVPixelBuffer) -> Int {
+  let height = CVPixelBufferGetHeight(source)
+  let row = IOSurfaceAlignProperty(
+    kIOSurfaceBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane(source, 0))
+  return max(
+    CVPixelBufferGetDataSize(source),
+    IOSurfaceAlignProperty(kIOSurfaceAllocSize, row * (height + (height + 1) / 2)) + 4096)
 }

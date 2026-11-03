@@ -266,7 +266,9 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
         audio.audioTimePitchAlgorithm = algorithm
       }
     }
-    if !time.isValid && synchronizer.rate == Float(rate) { return }
+    // The synchronizer's `rate` getter can briefly report the previous rate
+    // after a change; its timebase reflects the applied rate immediately.
+    if !time.isValid && Float(CMTimebaseGetRate(synchronizer.timebase)) == Float(rate) { return }
     synchronizer.setRate(Float(rate), time: time)
   }
   func enqueueVideo(_ sample: CMSampleBuffer, output: CaptionOutputID) -> EnqueueResult {

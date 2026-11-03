@@ -578,7 +578,8 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       await branch.pump()
       return backend.pipVideoPTS.count == 1
     }
-    XCTAssertEqual(CMTimeGetSeconds(backend.pipVideoPTS[0]), 4)
+    let accepted = try XCTUnwrap(backend.pipVideoPTS.first, "No PiP sample accepted")
+    XCTAssertEqual(CMTimeGetSeconds(accepted), 4)
     let dropped = await branch.usage.dropped
     XCTAssertGreaterThan(dropped, 0)
   }
@@ -706,7 +707,8 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       await branch.pump()
       return backend.pipVideoPTS.count == 1
     }
-    XCTAssertEqual(CMTimeGetSeconds(backend.pipVideoPTS[0]), 3.5)
+    let retried = try XCTUnwrap(backend.pipVideoPTS.first, "No PiP sample after recovery")
+    XCTAssertEqual(CMTimeGetSeconds(retried), 3.5)
   }
   @OutputActor func testStopAndEpochFlushInvalidateBothVideoBranches() async throws {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")

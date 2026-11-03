@@ -1192,7 +1192,13 @@ struct KirinoAppleWorker {
     return result;
   }
 
+  /* Set by convert() when KIRINO_AGAIN means "retry this same frame later"
+   * (deinterlacer drain or temporary video budget pressure). Other AGAIN
+   * results, such as frames before a seek minimum, consume the frame. */
+  bool conversion_retry = false;
+
   KirinoStatus convert(KirinoFrame *frame, KirinoTrackID track, KirinoAppleMedia **out) {
+    conversion_retry = false;
     const auto &view = *kirino_frame_view(frame);
     auto evidence_slot =
         std::find_if(decoders.begin(), decoders.end(), [=](auto &s) { return s.id == track; });
@@ -1244,6 +1250,7 @@ struct KirinoAppleWorker {
         if (status != KD_AGAIN)
           kd_draining = true;
       }
+      conversion_retry = true;
       return KIRINO_AGAIN;
     }
     if (view.field_order == KIRINO_FIELD_PROGRESSIVE && kd) {
@@ -1253,6 +1260,8 @@ struct KirinoAppleWorker {
     }
     auto status = kirino_apple_video_converter_copy_pixel_buffer(video_converter.get(), frame,
                                                                  &pending_pixel, &failure);
+    if (status == KIRINO_AGAIN)
+      conversion_retry = true;
     if (status != KIRINO_OK)
       return status;
     if (CVPixelBufferGetDataSize(pending_pixel) > media_limit) {
@@ -1764,7 +1773,7 @@ struct KirinoAppleWorker {
     if (slot.conversion_pending) {
       KirinoAppleMedia *media = nullptr;
       auto status = convert(slot.conversion_pending.get(), slot.id, &media);
-      if (status != KIRINO_AGAIN || pending_pixel)
+      if (status != KIRINO_AGAIN || !conversion_retry)
         slot.conversion_pending.reset();
       if (status == KIRINO_OK)
         return retain_offer(slot, media);
@@ -1813,7 +1822,7 @@ struct KirinoAppleWorker {
       auto converted = convert(frame.get(), slot.id, &media);
       if (converted == KIRINO_OK)
         return retain_offer(slot, media);
-      if (converted == KIRINO_AGAIN && !pending_pixel)
+      if (converted == KIRINO_AGAIN && conversion_retry)
         slot.conversion_pending = std::move(frame);
       return converted;
     }

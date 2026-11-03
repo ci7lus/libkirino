@@ -3,7 +3,6 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
-import IOSurface
 import KirinoAppleBridge
 import Metal
 
@@ -236,12 +235,7 @@ final class YUVCaptionCompositor: @unchecked Sendable {
   }
 
   private func copy(_ sample: CMSampleBuffer, source: CVPixelBuffer) throws -> CMSampleBuffer {
-    let height = CVPixelBufferGetHeight(source)
-    let row = IOSurfaceAlignProperty(
-      kIOSurfaceBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane(source, 0))
-    let estimate = max(
-      CVPixelBufferGetDataSize(source),
-      IOSurfaceAlignProperty(kIOSurfaceAllocSize, row * (height + (height + 1) / 2)) + 4096)
+    let estimate = videoSampleCopyEstimate(source)
     let lease: PresentationLease
     do { lease = try outputBudget.reserve(bytes: estimate) } catch {
       throw YUVCompositionFailure.resourceLimit

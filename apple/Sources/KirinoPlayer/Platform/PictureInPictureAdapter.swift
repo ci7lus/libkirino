@@ -458,7 +458,9 @@ final class PictureInPictureQueryCache: @unchecked Sendable {
     handler = nil
     timer?.cancel()
     timer = nil
-    callback?(success)
+    // A success reported after the deadline is a timeout, even when the
+    // timer task has not been scheduled yet.
+    callback?(success && ContinuousClock.now < deadline)
   }
   deinit {
     timer?.cancel()

@@ -107,6 +107,27 @@ static void copied_data_and_shared_configuration_outlive_producers() {
   CHECK_EQ(meter->usage().objects, 0u);
 }
 
+// A playback worker holds lane queues and a replay window of samples. The
+// default aggregate cap must not refuse them before the sample cap does.
+static void default_aggregate_admits_every_sample_the_sample_cap_allows() {
+  Budget budget;
+  std::array<uint8_t, 1> byte{1};
+  auto view = configuration_view(byte, byte, byte);
+  std::shared_ptr<const TrackConfiguration> configuration;
+  CHECK_EQ(TrackConfiguration::copy(view, budget, configuration), KIRINO_OK);
+  const auto cap = budget.limits().samples.objects;
+  std::vector<std::shared_ptr<const Sample>> retained;
+  retained.reserve(cap);
+  for (size_t i = 0; i < cap; ++i) {
+    std::shared_ptr<const Sample> sample;
+    CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, {}}, budget, sample), KIRINO_OK);
+    retained.push_back(std::move(sample));
+  }
+  std::shared_ptr<const Sample> refused;
+  CHECK_EQ(Sample::copy(sample_header(), configuration, {byte, {}}, budget, refused), KIRINO_LIMIT);
+  CHECK(!refused);
+}
+
 static void limits_and_stale_scope_refuse_without_a_published_owner() {
   Limits limits{};
   limits.samples.objects = 1;
@@ -271,6 +292,7 @@ int main(int argc, char **) {
     }
     copied_data_and_shared_configuration_outlive_producers();
     limits_and_stale_scope_refuse_without_a_published_owner();
+    default_aggregate_admits_every_sample_the_sample_cap_allows();
     zero_limits_remain_finite_and_resource_charges_are_aggregate();
     replacing_the_output_keeps_borrowed_source_storage_alive();
     std::cout << "PASS mmt_sample_ownership\n";

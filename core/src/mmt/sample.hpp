@@ -51,7 +51,9 @@ struct Limits {
   ByteLimit index{8 * 1024 * 1024, 65536};
   ByteLimit raw{64 * 1024 * 1024, 8};
   ByteLimit captions{16 * 1024 * 1024, 64};
-  ByteLimit caller_retention{128 * 1024 * 1024, 1024};
+  // The aggregate object cap exceeds the sum of the kinds' object caps, so a
+  // kind is refused by its own cap; the aggregate bytes remain the bound.
+  ByteLimit caller_retention{128 * 1024 * 1024, 131072};
   size_t max_identity_bytes = 1024;
   size_t max_configuration_bytes = 1024 * 1024;
   size_t max_payload_bytes = 16 * 1024 * 1024;

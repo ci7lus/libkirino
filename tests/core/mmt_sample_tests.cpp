@@ -161,7 +161,8 @@ static void zero_limits_remain_finite_and_resource_charges_are_aggregate() {
   CHECK_EQ(TrackConfiguration::copy(view, budget, configuration), KIRINO_OK);
   std::vector<std::shared_ptr<const Sample>> retained;
   bool refused = false;
-  for (size_t i = 0; i < 512; ++i) {
+  // Zero selects the finite default, so allocation must stop by that count.
+  for (size_t i = 0; i <= budget.limits().samples.objects; ++i) {
     std::shared_ptr<const Sample> sample;
     const auto status = Sample::copy(sample_header(), configuration, {byte, {}}, budget, sample);
     if (status == KIRINO_LIMIT) {

@@ -177,8 +177,8 @@ void ordinary_udp_runner_reports_analysis_without_media_or_restart_claims() {
         result, kirino_analysis_result_release);
     const auto &view = *kirino_analysis_result_view(result);
     CHECK_EQ(view.transport_capabilities.analyze.state, KIRINO_CAPABILITY_AVAILABLE);
-    CHECK_EQ(view.transport_capabilities.decode.state, KIRINO_CAPABILITY_UNSUPPORTED);
-    CHECK_EQ(view.transport_capabilities.display.state, KIRINO_CAPABILITY_UNSUPPORTED);
+    CHECK_EQ(view.transport_capabilities.decode.state, KIRINO_CAPABILITY_PENDING);
+    CHECK_EQ(view.transport_capabilities.display.state, KIRINO_CAPABILITY_PENDING);
     CHECK_EQ(view.transport_capabilities.save.state, KIRINO_CAPABILITY_PENDING);
     CHECK(view.transport_capabilities.save.reasons & KIRINO_CAPABILITY_REASON_BOOTSTRAP);
     CHECK_EQ(kirino_si_snapshot_view(view.si)->services[0].transport.value.mmt.context.kind,
@@ -399,10 +399,10 @@ void identified_profile_has_independent_capabilities() {
   CHECK_EQ(kirino_analysis_transport_capabilities(analysis.get(), &capabilities), KIRINO_OK);
   CHECK_EQ(capabilities.identify.state, KIRINO_CAPABILITY_AVAILABLE);
   CHECK_EQ(capabilities.analyze.state, KIRINO_CAPABILITY_AVAILABLE);
-  CHECK_EQ(capabilities.decode.state, KIRINO_CAPABILITY_UNSUPPORTED);
-  CHECK_EQ(capabilities.display.state, KIRINO_CAPABILITY_UNSUPPORTED);
-  CHECK(capabilities.decode.reasons & KIRINO_CAPABILITY_REASON_FORMAT);
-  CHECK(capabilities.display.reasons & KIRINO_CAPABILITY_REASON_FORMAT);
+  CHECK_EQ(capabilities.decode.state, KIRINO_CAPABILITY_PENDING);
+  CHECK_EQ(capabilities.display.state, KIRINO_CAPABILITY_PENDING);
+  CHECK(capabilities.decode.reasons & KIRINO_CAPABILITY_REASON_HEADER);
+  CHECK(capabilities.display.reasons & KIRINO_CAPABILITY_REASON_HEADER);
   CHECK_EQ(capabilities.save.state, KIRINO_CAPABILITY_PENDING);
   CHECK(capabilities.save.reasons & KIRINO_CAPABILITY_REASON_BOOTSTRAP);
   CHECK_EQ(kirino_analysis_transport_capabilities(nullptr, &capabilities), KIRINO_INVALID_DATA);
@@ -744,8 +744,8 @@ void runner_classifies_mmt_and_replays_prefix_without_extra_physical_reads() {
            uint32_t(KIRINO_IDENTIFY_TLV | KIRINO_IDENTIFY_MMTP_V0_HCFB));
   CHECK_EQ(v.transport_capabilities.identify.state, KIRINO_CAPABILITY_AVAILABLE);
   CHECK_EQ(v.transport_capabilities.analyze.state, KIRINO_CAPABILITY_AVAILABLE);
-  CHECK_EQ(v.transport_capabilities.decode.state, KIRINO_CAPABILITY_UNSUPPORTED);
-  CHECK_EQ(v.transport_capabilities.display.state, KIRINO_CAPABILITY_UNSUPPORTED);
+  CHECK_EQ(v.transport_capabilities.decode.state, KIRINO_CAPABILITY_PENDING);
+  CHECK_EQ(v.transport_capabilities.display.state, KIRINO_CAPABILITY_PENDING);
   CHECK_EQ(v.transport_capabilities.save.state, KIRINO_CAPABILITY_PENDING);
   CHECK(v.transport_capabilities.save.reasons & KIRINO_CAPABILITY_REASON_BOOTSTRAP);
   const auto &si = *kirino_si_snapshot_view(v.si);

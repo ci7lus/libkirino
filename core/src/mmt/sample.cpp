@@ -26,7 +26,7 @@ Limits normalize(Limits value) {
         &Limits::max_resource_bytes, &Limits::max_subtitle_resources, &Limits::max_metadata_bytes,
         &Limits::max_channel_positions, &Limits::max_parser_allocations,
         &Limits::max_information_subjects, &Limits::max_information_sections,
-        &Limits::max_information_events})
+        &Limits::max_information_events, &Limits::max_pending_samples})
     if (!(value.*member))
       value.*member = defaults.*member;
   return value;

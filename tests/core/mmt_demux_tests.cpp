@@ -422,8 +422,9 @@ static void classified_prefix_is_replayed_and_packets_survive_backend() {
     packet.reset(raw);
     CHECK_EQ(packet->view.codec, KIRINO_CODEC_HEVC);
     CHECK(packet->view.payload_size > 0);
-    CHECK_EQ(packet->view.physical_offset, -1);
-    CHECK(!packet->view.has_input_range);
+    CHECK(packet->view.has_input_range);
+    CHECK(packet->view.input_begin < packet->view.input_end);
+    CHECK_EQ(packet->view.physical_offset, int64_t(packet->view.input_begin));
     CHECK_EQ(backend.next(&raw), KIRINO_END);
     CHECK(!raw);
   }
@@ -454,13 +455,65 @@ static void public_dispatch_extracts_without_entering_ts_only_operations() {
   std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)> snapshot(
       catalog, kirino_catalog_release);
   CHECK(!kirino_demux_catalog_changed(raw, catalog));
+  KirinoMediaCatalog *rich = nullptr;
+  CHECK_EQ(kirino_demux_media_catalog(raw, &rich), KIRINO_OK);
+  std::unique_ptr<KirinoMediaCatalog, decltype(&kirino_media_catalog_release)> media(
+      rich, kirino_media_catalog_release);
+  const auto &mv = *kirino_media_catalog_view(rich);
+  CHECK_EQ(mv.selected_service.value, info.selection.selected_service.value);
+  CHECK_EQ(mv.track_count, snapshot->view.track_count);
+  CHECK_GT(mv.revision, 0u);
+  bool hevc = false;
+  for (size_t n = 0; n < mv.track_count; ++n) {
+    const auto &t = mv.tracks[n];
+    CHECK_EQ(t.transport.kind, KIRINO_TRANSPORT_MMT);
+    CHECK_EQ(t.demux.state, KIRINO_CAPABILITY_AVAILABLE);
+    if (t.codec == KIRINO_CODEC_HEVC) {
+      hevc = true;
+      CHECK_EQ(t.decode.state, KIRINO_CAPABILITY_PENDING);
+    }
+    if (t.kind == KIRINO_MEDIA_CAPTION)
+      CHECK_EQ(t.decode.state, KIRINO_CAPABILITY_UNSUPPORTED);
+  }
+  CHECK(hevc);
+  KirinoMediaCatalog *again = nullptr;
+  CHECK_EQ(kirino_demux_media_catalog(raw, &again), KIRINO_OK);
+  CHECK(again == rich);
+  kirino_media_catalog_release(again);
   KirinoPacket *packet = nullptr;
   CHECK_EQ(kirino_demux_next(raw, &packet), KIRINO_OK);
   std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> sample(packet,
                                                                          kirino_packet_release);
   CHECK(!packet->native);
+  CHECK(packet->view.physical_offset >= int64_t(mv.observed_offset));
   CHECK_EQ(packet->view.codec, KIRINO_CODEC_HEVC);
+  const auto *run = kirino_packet_run(packet);
+  CHECK(run && run->run_id);
+  CHECK_EQ(run->track.id.value, packet->view.track.value);
+  CHECK_EQ(run->track.configuration_revision, packet->view.configuration_revision);
+  CHECK_EQ(run->epoch, packet->view.epoch);
+  CHECK_EQ(run->track.transport.kind, KIRINO_TRANSPORT_MMT);
+  CHECK_EQ(kirino_demux_run_count(raw), 1u);
+  KirinoDemuxRunView listed{};
+  CHECK_EQ(kirino_demux_run_at(raw, 0, &listed), KIRINO_OK);
+  CHECK_EQ(listed.run_id, run->run_id);
+  KirinoDemuxRunBufferInfo buffer{};
+  CHECK_EQ(kirino_demux_run_buffer_info(raw, run->run_id, &buffer), KIRINO_OK);
+  CHECK(!buffer.retired && !buffer.input_closed);
+  CHECK_GT(buffer.configuration_bytes, 0u);
+  CHECK_EQ(kirino_demux_seal_run(raw, run->run_id), KIRINO_INVALID_DATA);
+  KirinoDemuxRunEnd end{};
+  CHECK_EQ(kirino_demux_poll_run_end(raw, &end), KIRINO_AGAIN);
   CHECK_EQ(kirino_demux_next(raw, &packet), KIRINO_END);
+  CHECK_EQ(kirino_demux_poll_run_end(raw, &end), KIRINO_OK);
+  CHECK_EQ(end.run_id, run->run_id);
+  CHECK_EQ(end.reason, KIRINO_RUN_END_SOURCE_END);
+  CHECK_EQ(kirino_demux_poll_run_end(raw, &end), KIRINO_AGAIN);
+  // The packet still owns the closed run, so it stays in the inventory.
+  CHECK_EQ(kirino_demux_run_count(raw), 1u);
+  CHECK_EQ(kirino_demux_seal_run(raw, run->run_id), KIRINO_OK);
+  CHECK_EQ(kirino_demux_run_buffer_info(raw, run->run_id, &buffer), KIRINO_OK);
+  CHECK(buffer.retired && buffer.sealing && buffer.input_closed);
   KirinoAcquisitionSummary information{};
   CHECK_EQ(kirino_demux_query_analysis(raw, &information), KIRINO_OK);
   CHECK(information.finished);
@@ -481,11 +534,13 @@ static void public_dispatch_extracts_without_entering_ts_only_operations() {
   CHECK(!kirino_clock_snapshot_view(clock)->recording_origin.estimated_utc.valid);
   kirino_clock_snapshot_release(clock);
   uint64_t late = 42;
-  CHECK_EQ(kirino_demux_retirement_late_bytes(raw, &late), KIRINO_UNSUPPORTED);
+  CHECK_EQ(kirino_demux_retirement_late_bytes(raw, &late), KIRINO_OK);
   CHECK_EQ(late, 0u);
-  CHECK_EQ(kirino_demux_run_count(raw), 0u);
   demux.reset();
   CHECK_EQ(sample->view.payload[0], 0u);
+  CHECK_EQ(kirino_packet_run(sample.get())->track.codec, KIRINO_CODEC_HEVC);
+  CHECK_GT(kirino_packet_run(sample.get())->track.transport.value.mmt.asset_id.size, 0u);
+  CHECK_GT(media->view.tracks[0].transport.value.mmt.asset_id.size, 0u);
   CHECK_EQ(snapshot->view.tracks[0].transport.kind, KIRINO_TRANSPORT_MMT);
   CHECK_EQ(memory.references.load(), 1);
 }

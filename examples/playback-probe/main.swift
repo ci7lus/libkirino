@@ -3,6 +3,7 @@ import AppKit
 import CryptoKit
 import Darwin
 import Foundation
+import KirinoAppleBridge
 import KirinoPlayer
 import MachO
 
@@ -401,7 +402,7 @@ func residentBytes() -> UInt64? {
           } else {
             current.unknownPresentedPrograms += 1
           }
-          guard input.format?.inner == .ts, tracks.tracks.count > 0 else {
+          guard [.ts, .mmt].contains(input.format?.inner), tracks.tracks.count > 0 else {
             throw NSError(domain: "PlaybackInformation", code: 1)
           }
           current.recentObservations.append(observation)
@@ -458,8 +459,10 @@ func residentBytes() -> UInt64? {
             domain: "PlaybackProbe", code: 1,
             userInfo: [NSLocalizedDescriptionKey: "playback failed"])
         }
-        if observation.limitsReached > 0 || observation.peakPendingBytes > 64 * 1024 * 1024
-          || observation.peakRetainedOutputBytes > 128 * 1024 * 1024
+        // The session's default bounds scale with the largest admitted image.
+        let image = Int(kirino_video_default_limits().max_image_bytes)
+        if observation.limitsReached > 0 || observation.peakPendingBytes > 4 * image
+          || observation.peakRetainedOutputBytes > 2 * image
         {
           throw NSError(
             domain: "PlaybackProbe", code: 1,

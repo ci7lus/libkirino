@@ -44,7 +44,10 @@ struct ByteLimit {
 struct Limits {
   ByteLimit parser{64 * 1024 * 1024, 256};
   ByteLimit catalog{8 * 1024 * 1024, 256};
-  ByteLimit samples{64 * 1024 * 1024, 64};
+  // Samples held by consumers, including a playback worker's lane queues and
+  // replay history; the parser's own queue has the separate pending cap.
+  ByteLimit samples{64 * 1024 * 1024, 16384};
+  size_t max_pending_samples = 64;
   ByteLimit index{8 * 1024 * 1024, 65536};
   ByteLimit raw{64 * 1024 * 1024, 8};
   ByteLimit captions{16 * 1024 * 1024, 64};

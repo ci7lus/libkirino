@@ -97,7 +97,9 @@ typedef enum {
   KIRINO_RUN_END_SOURCE_END,
   KIRINO_RUN_END_SEEK_INVALIDATION,
   KIRINO_RUN_END_LIMIT,
-  KIRINO_RUN_END_AMBIGUOUS_REUSE
+  KIRINO_RUN_END_AMBIGUOUS_REUSE,
+  KIRINO_RUN_END_SUCCESSOR,    /* A new configuration or epoch of the track began. */
+  KIRINO_RUN_END_TRACK_REMOVED /* Signalling removed the track and its pending media. */
 } KirinoDemuxRunEndReason;
 
 typedef struct {

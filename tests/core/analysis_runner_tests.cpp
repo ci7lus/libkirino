@@ -333,8 +333,8 @@ static void unsupported_formats_and_masks() {
     CHECK_EQ(capabilities.identify.state, KIRINO_CAPABILITY_AVAILABLE);
     if (mmt) {
       CHECK_EQ(capabilities.analyze.state, KIRINO_CAPABILITY_AVAILABLE);
-      CHECK_EQ(capabilities.decode.state, KIRINO_CAPABILITY_UNSUPPORTED);
-      CHECK_EQ(capabilities.display.state, KIRINO_CAPABILITY_UNSUPPORTED);
+      CHECK_EQ(capabilities.decode.state, KIRINO_CAPABILITY_PENDING);
+      CHECK_EQ(capabilities.display.state, KIRINO_CAPABILITY_PENDING);
       CHECK_EQ(capabilities.save.state, KIRINO_CAPABILITY_PENDING);
       CHECK(capabilities.save.reasons & KIRINO_CAPABILITY_REASON_BOOTSTRAP);
     }

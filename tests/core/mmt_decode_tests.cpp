@@ -94,6 +94,31 @@ std::map<uint64_t, Track> decode(const char *name, uint64_t probe_bytes, uint64_
   KirinoDemux *raw = nullptr;
   CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
+  {
+    // The rich catalog reports what the worker may select before any frame.
+    KirinoMediaCatalog *rich = nullptr;
+    CHECK_EQ(kirino_demux_media_catalog(raw, &rich), KIRINO_OK);
+    std::unique_ptr<KirinoMediaCatalog, decltype(&kirino_media_catalog_release)> owner(
+        rich, kirino_media_catalog_release);
+    const auto &v = *kirino_media_catalog_view(rich);
+    bool video = false, main_audio = false;
+    for (size_t n = 0; n < v.track_count; ++n) {
+      const auto &t = v.tracks[n];
+      CHECK_EQ(t.demux.state, KIRINO_CAPABILITY_AVAILABLE);
+      if (t.codec == KIRINO_CODEC_HEVC) {
+        video = true;
+        CHECK_EQ(t.decode.state, KIRINO_CAPABILITY_PENDING);
+      }
+      if (t.codec == KIRINO_CODEC_AAC_LATM && t.audio.main_component) {
+        main_audio = true;
+        CHECK_EQ(t.decode.state, KIRINO_CAPABILITY_PENDING);
+        CHECK(t.audio.channels == 2 || t.audio.channels == 6);
+      }
+      if (t.codec == KIRINO_CODEC_B62)
+        CHECK_EQ(t.decode.state, KIRINO_CAPABILITY_UNSUPPORTED);
+    }
+    CHECK(video && main_audio);
+  }
   std::map<uint64_t, Track> tracks;
   const auto receive = [](Track &t) {
     for (;;) {
@@ -260,12 +285,75 @@ void bs8k_multichannel_latm() {
     }
   CHECK_EQ(video, 1u);
 }
+
+// Runs split each track at configuration and epoch changes; every run ends
+// once, no packet uses an ended run, and EOF ends the open runs.
+void bs8k_runs_follow_configuration_and_epoch() {
+  File file(path("bs8k-multichannel.mmts"));
+  auto source = file.source();
+  KirinoInputConfig input_config{};
+  input_config.wait_for_mmt_context = true;
+  input_config.max_probe_bytes = input_config.max_retained_bytes = 16u << 20;
+  input_config.max_probe_milliseconds = 600000;
+  input_config.max_probe_reads = 1u << 20;
+  KirinoInput *input = nullptr;
+  CHECK_EQ(kirino_input_create(&source, &input_config, &input), KIRINO_OK);
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input_owner(input,
+                                                                            kirino_input_release);
+  CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
+  KirinoDemuxConfig config{};
+  config.input = input;
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
+  std::map<uint64_t, uint64_t> current; // track -> open run
+  std::map<uint64_t, KirinoDemuxRunEndReason> ended;
+  uint64_t runs = 0, successors = 0;
+  const auto poll = [&] {
+    KirinoDemuxRunEnd end{};
+    while (kirino_demux_poll_run_end(raw, &end) == KIRINO_OK) {
+      CHECK(!ended.count(end.run_id));
+      ended[end.run_id] = end.reason;
+      successors += end.reason == KIRINO_RUN_END_SUCCESSOR;
+    }
+  };
+  for (;;) {
+    KirinoPacket *next = nullptr;
+    const auto status = kirino_demux_next(raw, &next);
+    if (status == KIRINO_END)
+      break;
+    CHECK_EQ(status, KIRINO_OK);
+    Packet packet(next, kirino_packet_release);
+    const auto &p = *kirino_packet_view(next);
+    const auto *run = kirino_packet_run(next);
+    CHECK(run);
+    CHECK_EQ(run->track.id.value, p.track.value);
+    CHECK_EQ(run->track.configuration_revision, p.configuration_revision);
+    CHECK_EQ(run->epoch, p.epoch);
+    CHECK(p.has_input_range && p.physical_offset == int64_t(p.input_begin));
+    CHECK(!ended.count(run->run_id));
+    auto &open = current[p.track.value];
+    if (open != run->run_id) {
+      CHECK(open < run->run_id);
+      open = run->run_id;
+      ++runs;
+    }
+    poll();
+  }
+  poll();
+  CHECK_EQ(ended.size(), runs);
+  CHECK_GT(successors, 0u);
+  for (const auto &[track, id] : current)
+    CHECK_EQ(ended.at(id), KIRINO_RUN_END_SOURCE_END);
+  std::cerr << "8K runs=" << runs << " successor ends=" << successors << '\n';
+}
 } // namespace
 
 int main() {
   try {
     bs4k_hevc_main10_and_stereo_latm();
     bs8k_multichannel_latm();
+    bs8k_runs_follow_configuration_and_epoch();
     std::cout << "PASS MMT HEVC/LATM decode from supplied BS4K/BS8K recordings\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

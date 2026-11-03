@@ -6,6 +6,7 @@
 #include "si/si_internal.hpp"
 #include "timing/clock_map.hpp"
 #include "timing/mmt_clock_journal.hpp"
+#include <deque>
 
 namespace kirino::demux {
 struct MMTDemux::Impl {
@@ -28,6 +29,87 @@ struct MMTDemux::Impl {
   std::array<std::shared_ptr<const KirinoClockEvidence>, 256> head_components{};
   size_t head_count = 0;
   uint64_t head_epoch = 0;
+
+  // One open run per track; closed runs stay visible to run_at while packets
+  // still own them, independently of their queued end events.
+  struct Closed {
+    uint64_t id;
+    std::weak_ptr<Run> owner;
+  };
+
+  std::vector<std::shared_ptr<Run>> open_runs;
+  std::vector<Closed> closed_runs;
+  std::deque<KirinoDemuxRunEnd> run_ends;
+  std::shared_ptr<Run> inventory_owner;
+  std::shared_ptr<const mmt::Inventory> checked_inventory;
+  uint64_t next_run_id = 1;
+  uint64_t delivered_epoch = 0; // Native timing epoch of the last packet returned.
+  std::shared_ptr<KirinoMediaCatalog> media_cache;
+  std::shared_ptr<const mmt::Inventory> media_inventory;
+  uint64_t media_revision = 0;
+  bool runs_finished = false;
+
+  void close_run(std::vector<std::shared_ptr<Run>>::iterator run, KirinoDemuxRunEndReason reason) {
+    // Unowned closed runs leave the inventory even before their end is polled,
+    // so a consumer that never polls stays bounded by the runs it still holds.
+    std::erase_if(closed_runs, [](const auto &c) { return c.owner.expired(); });
+    if (closed_runs.size() >= 256)
+      throw api::Error{KIRINO_LIMIT};
+    if (run_ends.size() >= 4096)
+      run_ends.pop_front();
+    auto &r = **run;
+    r.retired = r.sealing = r.closed = true;
+    r.end_reason = reason;
+    run_ends.push_back({r.view.run_id, r.view.track.id, r.view.epoch, reason, -1});
+    closed_runs.push_back({r.view.run_id, *run});
+    open_runs.erase(run);
+  }
+
+  std::shared_ptr<const Run> bind_run(const mmt::Sample &sample, int64_t offset) {
+    const auto &h = sample.header;
+    auto run = std::find_if(open_runs.begin(), open_runs.end(),
+                            [&](const auto &r) { return r->view.track.id.value == h.track.value; });
+    if (run != open_runs.end()) {
+      if ((*run)->view.track.configuration_revision == h.configuration_revision &&
+          (*run)->view.epoch == h.epoch)
+        return *run;
+      close_run(run, KIRINO_RUN_END_SUCCESSOR);
+    }
+    auto created = std::make_shared<Run>();
+    created->mmt_configuration = sample.configuration;
+    created->view = {next_run_id++, sample.configuration->track_view(), h.epoch,
+                     uint64_t(std::max<int64_t>(offset, 0))};
+    open_runs.push_back(created);
+    return created;
+  }
+
+  // The parser drops a removed track's pending samples with its row, so no
+  // media of that run can still arrive.
+  void retire_removed_tracks() {
+    const auto information = parser ? parser->information() : nullptr;
+    if (!information || !information->inventory || information->inventory == checked_inventory)
+      return;
+    checked_inventory = information->inventory;
+    for (auto run = open_runs.begin(); run != open_runs.end();) {
+      const auto id = (*run)->view.track.id.value;
+      const bool present =
+          std::any_of(checked_inventory->tracks.begin(), checked_inventory->tracks.end(),
+                      [&](const auto &track) { return track->data.description.track.value == id; });
+      if (present)
+        ++run;
+      else
+        close_run(run, KIRINO_RUN_END_TRACK_REMOVED);
+    }
+  }
+
+  void finish_runs() {
+    if (runs_finished)
+      return;
+    while (!open_runs.empty())
+      close_run(open_runs.begin(), KIRINO_RUN_END_SOURCE_END);
+    runs_finished = true;
+  }
+
   KirinoRecordingOriginView established_origin{};
   std::shared_ptr<const timing::MMTClockRoot> origin_keys;
 
@@ -294,6 +376,8 @@ KirinoStatus MMTDemux::next(KirinoPacket **out) {
       if (impl_->parser->selection_info().acquisition.state == KIRINO_ACQUISITION_STALE)
         return KIRINO_UNSUPPORTED;
       const auto status = impl_->parser->next(sample);
+      if (status == KIRINO_END)
+        impl_->finish_runs();
       if (status != KIRINO_OK && status != KIRINO_AGAIN)
         return status;
       if (status == KIRINO_OK)
@@ -321,7 +405,12 @@ KirinoStatus MMTDemux::next(KirinoPacket **out) {
     view.corrupt = s.header.corrupt;
     view.payload = s.payload.data();
     view.payload_size = s.payload.size();
-    view.physical_offset = -1;
+    if (s.header.input_range) {
+      view.has_input_range = true;
+      view.input_begin = s.header.input_range->begin;
+      view.input_end = s.header.input_range->end;
+    }
+    view.physical_offset = view.has_input_range ? int64_t(view.input_begin) : -1;
     view.random_access = s.header.random_access;
     view.decode_order = s.header.decode_order;
     view.discontinuity = s.header.discontinuity;
@@ -329,6 +418,9 @@ KirinoStatus MMTDemux::next(KirinoPacket **out) {
                                                               impl_->budget);
     impl_->observe_media(s, packet->clock);
     impl_->index.observe(s, *impl_->parser);
+    impl_->retire_removed_tracks();
+    packet->run = impl_->bind_run(s, view.physical_offset);
+    impl_->delivered_epoch = s.header.epoch;
     *out = packet.release();
     return KIRINO_OK;
   });
@@ -369,14 +461,111 @@ std::unique_ptr<KirinoCatalog> MMTDemux::catalog() const {
   }
   for (const auto &track : information->inventory->tracks)
     result->tracks.push_back(track->track_view());
+  // Consumers decode packets under the catalog epoch, which is the native timing
+  // epoch packets carry, not the acquisition epoch.
+  const auto epoch =
+      impl_->delivered_epoch ? impl_->delivered_epoch : impl_->parser->native_epoch();
   result->view = {result->services.data(),
                   result->services.size(),
                   result->tracks.data(),
                   result->tracks.size(),
                   selected,
                   information->observation,
-                  information->observation.acquisition_epoch};
+                  epoch};
   return result;
+}
+
+namespace {
+// Decode support of the public decoder for an MMT track, before any frame.
+KirinoCapability decode_capability(const mmt::TrackConfiguration::Description &d) {
+  constexpr KirinoCapability pending{KIRINO_CAPABILITY_PENDING, KIRINO_CAPABILITY_REASON_FORMAT};
+  constexpr KirinoCapability unsupported{KIRINO_CAPABILITY_UNSUPPORTED,
+                                         KIRINO_CAPABILITY_REASON_FORMAT};
+  switch (d.codec) {
+  case KIRINO_CODEC_HEVC:
+    return pending;
+  // Frames above six channels are not described yet.
+  case KIRINO_CODEC_AAC_LATM:
+    return d.audio.channels <= 6 ? pending : unsupported;
+  case KIRINO_CODEC_UNKNOWN:
+    return {KIRINO_CAPABILITY_UNSUPPORTED, KIRINO_CAPABILITY_REASON_UNKNOWN_CODEC};
+  default:
+    return unsupported;
+  }
+}
+} // namespace
+
+KirinoMediaCatalog *MMTDemux::media_catalog() {
+  const auto information = impl_->parser ? impl_->parser->information() : nullptr;
+  if (!information || !information->inventory)
+    throw api::Error{KIRINO_AGAIN};
+  if (impl_->media_cache && impl_->media_inventory == information->inventory) {
+    kirino_media_catalog_retain(impl_->media_cache.get());
+    return impl_->media_cache.get();
+  }
+  const auto &inventory = information->inventory;
+  auto out = std::make_unique<KirinoMediaCatalog>();
+  out->budget_reservation = impl_->budget.reserve(
+      mmt::StorageKind::catalog, sizeof(KirinoMediaCatalog) + 256 +
+                                     inventory->services.size() * sizeof(KirinoMediaServiceView) +
+                                     inventory->tracks.size() * sizeof(KirinoMediaTrackView));
+  out->backing = inventory;
+  uint64_t offset = 0;
+  for (const auto &m : information->mpt_evidence)
+    offset = std::max(offset, m->input_range.end);
+  const auto selected = impl_->parser->selection_info().selected_service;
+  out->services.reserve(inventory->services.size());
+  out->tracks.reserve(inventory->tracks.size());
+  for (const auto &service : inventory->services) {
+    KirinoMediaServiceView view{};
+    view.id = service.id;
+    view.selected = service.id.value == selected.value;
+    view.transport.kind = KIRINO_TRANSPORT_MMT;
+    view.transport.value.mmt = {
+        mmt::context_view(service.transport.context),
+        {service.transport.package.data(), service.transport.package.size()}};
+    out->services.push_back(view);
+  }
+  for (const auto &track : inventory->tracks) {
+    const auto &data = track->data;
+    const auto &d = data.description;
+    KirinoMediaTrackView t{};
+    t.id = d.track;
+    t.observed_offset = offset;
+    t.service = d.service;
+    t.kind = d.kind;
+    t.codec = d.codec;
+    t.has_component_tag = d.component_tag.has_value();
+    t.component_tag = d.component_tag.value_or(0);
+    t.caption_plane = d.caption_plane;
+    t.caption_profile = d.caption_profile;
+    t.caption_format = d.caption_format;
+    t.languages = data.languages.data();
+    t.language_count = data.languages.size();
+    t.audio = d.audio;
+    t.video = d.video;
+    t.transport = track->track_view().transport;
+    t.demux = {KIRINO_CAPABILITY_AVAILABLE, 0};
+    t.decode = decode_capability(d);
+    t.output = t.decode.state == KIRINO_CAPABILITY_UNSUPPORTED
+                   ? t.decode
+                   : KirinoCapability{KIRINO_CAPABILITY_PENDING, KIRINO_CAPABILITY_REASON_OUTPUT};
+    t.selection = t.output;
+    out->tracks.push_back(t);
+  }
+  out->view = {impl_->identity->id,
+               information->observation,
+               ++impl_->media_revision,
+               offset,
+               selected,
+               out->services.data(),
+               out->services.size(),
+               out->tracks.data(),
+               out->tracks.size()};
+  impl_->media_cache.reset(out.release(), kirino_media_catalog_release);
+  impl_->media_inventory = inventory;
+  kirino_media_catalog_retain(impl_->media_cache.get());
+  return impl_->media_cache.get();
 }
 
 bool MMTDemux::catalog_changed(const KirinoCatalog &snapshot) const noexcept {
@@ -532,5 +721,85 @@ KirinoTransportCapabilities MMTDemux::transport_capabilities() const {
   if (impl_->parser && impl_->index.current(*impl_->parser))
     value.save = {KIRINO_CAPABILITY_AVAILABLE, 0};
   return value;
+}
+
+KirinoStatus MMTDemux::seal_run(uint64_t id) {
+  for (const auto &run : impl_->open_runs)
+    if (run->view.run_id == id)
+      return KIRINO_INVALID_DATA;
+  for (const auto &run : impl_->closed_runs)
+    if (run.id == id)
+      return KIRINO_OK;
+  return KIRINO_INVALID_DATA;
+}
+
+KirinoStatus MMTDemux::poll_run_end(KirinoDemuxRunEnd &out) {
+  if (impl_->run_ends.empty())
+    return KIRINO_AGAIN;
+  out = impl_->run_ends.front();
+  impl_->run_ends.pop_front();
+  return KIRINO_OK;
+}
+
+KirinoStatus MMTDemux::run_buffer_info(uint64_t id, KirinoDemuxRunBufferInfo &out) const {
+  const auto describe = [&](const Run &run) {
+    out = {run.mmt_configuration ? run.mmt_configuration->storage_bytes() : 0,
+           0,
+           0,
+           -1,
+           -1,
+           0,
+           run.retired,
+           run.sealing,
+           run.closed};
+    return KIRINO_OK;
+  };
+  for (const auto &run : impl_->open_runs)
+    if (run->view.run_id == id)
+      return describe(*run);
+  for (const auto &run : impl_->closed_runs)
+    if (run.id == id) {
+      if (const auto owner = run.owner.lock())
+        return describe(*owner);
+      out = {0, 0, 0, -1, -1, 0, true, true, true};
+      return KIRINO_OK;
+    }
+  return KIRINO_INVALID_DATA;
+}
+
+// MMT publishes whole access units, so a run holds no buffered tail to bound.
+KirinoStatus MMTDemux::set_run_buffer_limit(uint64_t id) const {
+  for (const auto &run : impl_->open_runs)
+    if (run->view.run_id == id)
+      return KIRINO_OK;
+  return KIRINO_INVALID_DATA;
+}
+
+size_t MMTDemux::run_count() {
+  return impl_->open_runs.size() +
+         size_t(std::count_if(impl_->closed_runs.begin(), impl_->closed_runs.end(),
+                              [](const auto &run) { return !run.owner.expired(); }));
+}
+
+KirinoStatus MMTDemux::run_at(size_t index, KirinoDemuxRunView &out) {
+  impl_->inventory_owner.reset();
+  if (index < impl_->open_runs.size())
+    impl_->inventory_owner = impl_->open_runs[index];
+  else {
+    index -= impl_->open_runs.size();
+    for (const auto &run : impl_->closed_runs) {
+      auto owner = run.owner.lock();
+      if (!owner)
+        continue;
+      if (index-- == 0) {
+        impl_->inventory_owner = std::move(owner);
+        break;
+      }
+    }
+  }
+  if (!impl_->inventory_owner)
+    return KIRINO_INVALID_DATA;
+  out = impl_->inventory_owner->view;
+  return KIRINO_OK;
 }
 } // namespace kirino::demux

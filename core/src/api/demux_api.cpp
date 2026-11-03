@@ -214,7 +214,7 @@ extern "C" KirinoStatus kirino_demux_seal_run(KirinoDemux *demux, uint64_t id) {
   if (!demux || !id)
     return KIRINO_INVALID_DATA;
   if (demux->mmt)
-    return KIRINO_UNSUPPORTED;
+    return boundary([&] { return demux->mmt->seal_run(id); });
   return boundary([&] { return demux->seal_run(id); });
 }
 
@@ -224,7 +224,7 @@ extern "C" KirinoStatus kirino_demux_poll_run_end(KirinoDemux *demux, KirinoDemu
   if (!demux || !out)
     return KIRINO_INVALID_DATA;
   if (demux->mmt)
-    return KIRINO_UNSUPPORTED;
+    return boundary([&] { return demux->mmt->poll_run_end(*out); });
   if (demux->run_ends.empty())
     return KIRINO_AGAIN;
   return boundary([&] {
@@ -243,7 +243,7 @@ extern "C" KirinoStatus kirino_demux_run_buffer_info(KirinoDemux *demux, uint64_
   if (!demux || !out || !id)
     return KIRINO_INVALID_DATA;
   if (demux->mmt)
-    return KIRINO_UNSUPPORTED;
+    return boundary([&] { return demux->mmt->run_buffer_info(id, *out); });
   return boundary([&] { return demux->run_buffer_info(id, out); });
 }
 
@@ -252,21 +252,23 @@ extern "C" KirinoStatus kirino_demux_set_run_buffer_limit(KirinoDemux *demux, ui
   if (!demux || !id)
     return KIRINO_INVALID_DATA;
   if (demux->mmt)
-    return KIRINO_UNSUPPORTED;
+    return boundary([&] { return demux->mmt->set_run_buffer_limit(id); });
   return boundary([&] { return demux->set_run_buffer_limit(id, max_bytes); });
 }
 
 extern "C" size_t kirino_demux_run_count(KirinoDemux *demux) {
-  return demux ? demux->run_count() : 0;
+  return !demux ? 0 : demux->mmt ? demux->mmt->run_count() : demux->run_count();
 }
 
 extern "C" KirinoStatus kirino_demux_run_at(KirinoDemux *demux, size_t index,
                                             KirinoDemuxRunView *out) {
   if (out)
     *out = {};
-  if (demux && demux->mmt)
-    return out ? KIRINO_UNSUPPORTED : KIRINO_INVALID_DATA;
-  return demux && out ? demux->run_at(index, out) : KIRINO_INVALID_DATA;
+  if (!demux || !out)
+    return KIRINO_INVALID_DATA;
+  if (demux->mmt)
+    return demux->mmt->run_at(index, *out);
+  return demux->run_at(index, out);
 }
 
 extern "C" KirinoStatus kirino_demux_retirement_late_bytes(KirinoDemux *demux, uint64_t *out) {
@@ -274,8 +276,9 @@ extern "C" KirinoStatus kirino_demux_retirement_late_bytes(KirinoDemux *demux, u
     *out = 0;
   if (!demux || !out)
     return KIRINO_INVALID_DATA;
+  // MMT publishes whole access units; nothing arrives late after a run closes.
   if (demux->mmt)
-    return KIRINO_UNSUPPORTED;
+    return KIRINO_OK;
   int64_t buffered = 0, late = 0;
   auto result = avformat_stream_retirement_status(demux->format, -1, &buffered, &late);
   if (result < 0)

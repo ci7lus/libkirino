@@ -1123,7 +1123,8 @@ struct Parser::Impl final : aribtlv::Sink {
         (selected.acquisition.state != KIRINO_ACQUISITION_AVAILABLE ||
          row->configuration->data.description.service.value != selected.selected_service.value))
       return;
-    if (pending.size() >= budget.limits().samples.objects ||
+    if (pending.size() >=
+            std::min(budget.limits().max_pending_samples, budget.limits().samples.objects) ||
         unit.subtitle_resources.size() > budget.limits().max_subtitle_resources)
       throw api::Error{KIRINO_LIMIT};
     if (admission) {

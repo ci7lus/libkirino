@@ -17,6 +17,7 @@ public:
   void cancel() noexcept;
   void suspend_deadline(bool);
   std::unique_ptr<KirinoCatalog> catalog() const;
+  KirinoMediaCatalog *media_catalog();
   bool catalog_changed(const KirinoCatalog &) const noexcept;
   KirinoServiceSelectionInfo selection_info() const;
   KirinoAnalysis *analysis() const noexcept;
@@ -25,5 +26,11 @@ public:
   KirinoStatus prepare_resume(KirinoInput &, const KirinoResumeRequest &, KirinoResumeProof **,
                               KirinoResumeReport &);
   KirinoTransportCapabilities transport_capabilities() const;
+  KirinoStatus seal_run(uint64_t);
+  KirinoStatus poll_run_end(KirinoDemuxRunEnd &);
+  KirinoStatus run_buffer_info(uint64_t, KirinoDemuxRunBufferInfo &) const;
+  KirinoStatus set_run_buffer_limit(uint64_t) const;
+  size_t run_count();
+  KirinoStatus run_at(size_t, KirinoDemuxRunView &);
 };
 } // namespace kirino::demux

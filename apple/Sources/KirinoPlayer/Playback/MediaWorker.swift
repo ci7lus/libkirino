@@ -519,7 +519,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                 kirino_analysis_query_recording_origin(opened.analysis.handle, &v)
                 return RecordingStartInformation(v)
               }(), connection: opened.connection,
-              transportCapabilities: openResult.input.inner == KIRINO_INNER_TS
+              transportCapabilities: openResult.input.inner != KIRINO_INNER_UNKNOWN
                 ? .init(analysis: opened.analysis.handle) : .init()))
           _ = events.send(
             .failed(
@@ -601,7 +601,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
               kirino_analysis_query_recording_origin(opened.analysis.handle, &v)
               return RecordingStartInformation(v)
             }(), connection: opened.connection,
-            transportCapabilities: format.inner == KIRINO_INNER_TS
+            transportCapabilities: format.inner != KIRINO_INNER_UNKNOWN
               ? .init(analysis: opened.analysis.handle) : .init()))
       }
       var sentSeekStart = false

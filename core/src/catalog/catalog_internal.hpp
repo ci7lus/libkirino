@@ -135,4 +135,5 @@ struct KirinoMediaCatalog {
   std::vector<KirinoMediaTrackView> tracks;
   std::vector<std::vector<KirinoLanguageView>> languages;
   std::shared_ptr<const void> budget_reservation;
+  std::shared_ptr<const void> backing; // Owns borrowed MMT transport and language bytes.
 };

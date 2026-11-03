@@ -9,10 +9,7 @@ inline KirinoTransportCapabilities transport_capabilities(KirinoTransport transp
     return {};
   const KirinoCapability available{KIRINO_CAPABILITY_AVAILABLE, 0};
   const KirinoCapability bootstrap{KIRINO_CAPABILITY_PENDING, KIRINO_CAPABILITY_REASON_BOOTSTRAP};
-  const KirinoCapability media =
-      transport == KIRINO_TRANSPORT_MMT
-          ? KirinoCapability{KIRINO_CAPABILITY_UNSUPPORTED, KIRINO_CAPABILITY_REASON_FORMAT}
-          : KirinoCapability{KIRINO_CAPABILITY_PENDING, KIRINO_CAPABILITY_REASON_HEADER};
+  const KirinoCapability media{KIRINO_CAPABILITY_PENDING, KIRINO_CAPABILITY_REASON_HEADER};
   return {available, available, media, media, bootstrap};
 }
 

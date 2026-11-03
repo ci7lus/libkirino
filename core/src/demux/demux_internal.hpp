@@ -48,6 +48,8 @@ struct RunBudget {
 struct Run {
   KirinoDemuxRunView view{};
   std::vector<uint8_t> configuration;
+  // MMT runs borrow their track view's codec and transport bytes from here.
+  std::shared_ptr<const mmt::TrackConfiguration> mmt_configuration;
   unsigned stream_index = 0;
   bool retired = false, sealing = false, closed = false;
   int64_t cutoff_offset = -1, retirement_offset = -1;

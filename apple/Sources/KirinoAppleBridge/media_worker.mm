@@ -153,7 +153,7 @@ static const KirinoTrackView *choose_track(const KirinoCatalogView &catalog,
       continue;
     if (!metadata ||
         (kind == KIRINO_MEDIA_AUDIO
-             ? track.codec != KIRINO_CODEC_AAC
+             ? track.codec != KIRINO_CODEC_AAC && track.codec != KIRINO_CODEC_AAC_LATM
              : track.codec != KIRINO_CODEC_MPEG2VIDEO && track.codec != KIRINO_CODEC_H264 &&
                    track.codec != KIRINO_CODEC_HEVC) ||
         metadata->decode.state == KIRINO_CAPABILITY_UNSUPPORTED) {
@@ -498,7 +498,7 @@ extern "C" KirinoStatus kirino_apple_open_input(const KirinoSource *source,
     KirinoInputConfig probe{};
     probe.identity = identity;
     probe.max_probe_bytes =
-        std::min(prepared->config.demux.max_prepare_bytes, kirino::input_probe_inner_bytes);
+        std::min(prepared->config.demux.max_prepare_bytes, kirino::input_probe_mmt_context_bytes);
     probe.max_retained_bytes = static_cast<size_t>(probe.max_probe_bytes);
     probe.max_probe_milliseconds = prepared->remaining();
     probe.wait_for_mmt_context = true;
@@ -700,8 +700,9 @@ struct KirinoAppleWorker {
 
   void remember(KirinoPacket *packet) {
     const auto &v = *kirino_packet_view(packet);
-    if (v.codec != KIRINO_CODEC_AAC && v.codec != KIRINO_CODEC_H264 &&
-        v.codec != KIRINO_CODEC_MPEG2VIDEO && v.codec != KIRINO_CODEC_HEVC)
+    if (v.codec != KIRINO_CODEC_AAC && v.codec != KIRINO_CODEC_AAC_LATM &&
+        v.codec != KIRINO_CODEC_H264 && v.codec != KIRINO_CODEC_MPEG2VIDEO &&
+        v.codec != KIRINO_CODEC_HEVC)
       return;
     if (!packets.empty() && kirino_packet_view(packets.back().packet.get())->epoch != v.epoch) {
       packets.clear();
@@ -812,6 +813,7 @@ struct KirinoAppleWorker {
     for (size_t n = 0; n < current.track_count && caption_stores.size() < 16; ++n) {
       const auto &track = current.tracks[n];
       if (track.caption_plane == KIRINO_CAPTION_PLANE_UNKNOWN ||
+          track.decode.state == KIRINO_CAPABILITY_UNSUPPORTED ||
           !same_identity(track.service, legacy.selected_service))
         continue;
       auto found = std::find_if(old.begin(), old.end(), [&](auto &entry) {
@@ -856,6 +858,8 @@ struct KirinoAppleWorker {
     if (packet->clock && packet->clock->point.kind == KIRINO_TRANSPORT_TS &&
         packet->clock->ts().sid == ts_service())
       caption_clock = packet->clock;
+    if (caption_stores.empty())
+      return;
     const auto &v = *kirino_packet_view(packet);
     Owned<KirinoClockPublication, kirino_clock_publication_release> publication(
         nullptr, kirino_clock_publication_release);

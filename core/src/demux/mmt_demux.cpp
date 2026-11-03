@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "mmt_demux.hpp"
 #include "analysis/transport_capabilities.hpp"
+#include "api/frame_internal.hpp"
 #include "demux_internal.hpp"
 #include "mmt/index.hpp"
 #include "si/si_internal.hpp"
@@ -483,10 +484,10 @@ KirinoCapability decode_capability(const mmt::TrackConfiguration::Description &d
                                          KIRINO_CAPABILITY_REASON_FORMAT};
   switch (d.codec) {
   case KIRINO_CODEC_HEVC:
+  case KIRINO_CODEC_B62:
     return pending;
-  // Frames above six channels are not described yet.
   case KIRINO_CODEC_AAC_LATM:
-    return d.audio.channels <= 6 ? pending : unsupported;
+    return d.audio.channels <= kirino::max_audio_channels ? pending : unsupported;
   case KIRINO_CODEC_UNKNOWN:
     return {KIRINO_CAPABILITY_UNSUPPORTED, KIRINO_CAPABILITY_REASON_UNKNOWN_CODEC};
   default:

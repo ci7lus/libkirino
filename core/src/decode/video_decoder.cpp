@@ -476,13 +476,14 @@ KirinoStatus KirinoDecoder::receive(KirinoFrame **result) {
     describe_audio(*output, config.max_frame_bytes);
   timing(*output);
   const auto &v = output->view;
-  std::array<int64_t, 32> signature{
+  constexpr size_t fixed = 20;
+  std::array<int64_t, fixed + kirino::max_audio_channels> signature{
       v.kind,          v.width,           v.height,       v.pixel_format,     v.field_order,
       v.sar_num,       v.sar_den,         v.colour_range, v.colour_primaries, v.colour_transfer,
       v.colour_matrix, v.chroma_location, v.sample_rate,  v.channels,         v.sample_format,
       v.planar,        v.audio_layout,    v.bit_depth,    v.hardware};
   for (int n = 0; n < v.channels; ++n)
-    signature[20 + n] = output->channels[n];
+    signature[fixed + n] = output->channels[n];
   if (!format || *format != signature) {
     if (format_id == UINT64_MAX)
       return KIRINO_LIMIT;

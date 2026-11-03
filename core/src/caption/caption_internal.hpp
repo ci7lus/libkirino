@@ -2,6 +2,7 @@
 #pragma once
 #include "b24_context.hpp"
 #include "caption_budget.hpp"
+#include <aribcaption/b62_decoder.hpp>
 #include <aribcaption/context.hpp>
 #include <aribcaption/decoder.hpp>
 #include <aribcaption/renderer.hpp>
@@ -22,7 +23,8 @@ struct Document {
 };
 
 bool milliseconds(KirinoTime, int64_t &) noexcept;
-size_t charge(const aribcaption::Caption &) noexcept;
+size_t charge(const aribcaption::Caption &, int32_t max_width = 1920,
+              int32_t max_height = 1080) noexcept;
 } // namespace kirino::caption
 
 struct KirinoCaptionSnapshot {
@@ -85,6 +87,7 @@ struct KirinoCaption {
   std::unique_ptr<kirino::caption::Charge> context_reservation;
   aribcaption::Context context;
   std::array<std::unique_ptr<aribcaption::Decoder>, 8> decoders;
+  std::unique_ptr<aribcaption::B62Decoder> b62;
   kirino_b24::State state;
   std::array<std::deque<std::shared_ptr<const kirino::caption::Document>>, 8> timeline;
   std::deque<Pending> pending;
@@ -97,7 +100,8 @@ struct KirinoCaption {
   int64_t assembly_offset = -1;
   explicit KirinoCaption(KirinoCaptionConfig);
   KirinoStatus initialize();
-  KirinoStatus feed(const KirinoPacketView &, const KirinoCaptionFeedClock *);
+  KirinoStatus feed(const KirinoPacket &, const KirinoCaptionFeedClock *);
+  KirinoStatus feed_b62(const KirinoPacket &);
   KirinoStatus select(const KirinoCaptionSelection &, KirinoTime, KirinoCaptionSnapshot &,
                       bool reserve = true, KirinoTime *next_change = nullptr) const;
   KirinoStatus advance(KirinoTime);

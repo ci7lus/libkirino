@@ -2,6 +2,7 @@
 #include "check.hpp"
 #include <cstdio>
 #include <iostream>
+#include <kirino/caption.h>
 #include <kirino/decode.h>
 #include <kirino/demux.h>
 #include <kirino/input.h>
@@ -115,7 +116,7 @@ std::map<uint64_t, Track> decode(const char *name, uint64_t probe_bytes, uint64_
         CHECK(t.audio.channels == 2 || t.audio.channels == 6);
       }
       if (t.codec == KIRINO_CODEC_B62)
-        CHECK_EQ(t.decode.state, KIRINO_CAPABILITY_UNSUPPORTED);
+        CHECK_EQ(t.decode.state, KIRINO_CAPABILITY_PENDING);
     }
     CHECK(video && main_audio);
   }
@@ -137,6 +138,36 @@ std::map<uint64_t, Track> decode(const char *name, uint64_t probe_bytes, uint64_
         t.first = v;
       if (v.kind == KIRINO_MEDIA_AUDIO)
         ++t.channels[v.channels];
+      if (v.kind == KIRINO_MEDIA_AUDIO && v.channels == 24) {
+        CHECK_EQ(v.audio_layout, KIRINO_LAYOUT_22_2);
+        CHECK_EQ(v.plane_count, 24u);
+        // FFmpeg's native 22.2 order, which the CoreAudio labelling relies on.
+        static constexpr KirinoAudioChannel order[24] = {KIRINO_CHANNEL_FRONT_LEFT,
+                                                         KIRINO_CHANNEL_FRONT_RIGHT,
+                                                         KIRINO_CHANNEL_FRONT_CENTER,
+                                                         KIRINO_CHANNEL_LFE,
+                                                         KIRINO_CHANNEL_BACK_LEFT,
+                                                         KIRINO_CHANNEL_BACK_RIGHT,
+                                                         KIRINO_CHANNEL_FRONT_LEFT_OF_CENTER,
+                                                         KIRINO_CHANNEL_FRONT_RIGHT_OF_CENTER,
+                                                         KIRINO_CHANNEL_BACK_CENTER,
+                                                         KIRINO_CHANNEL_SIDE_LEFT,
+                                                         KIRINO_CHANNEL_SIDE_RIGHT,
+                                                         KIRINO_CHANNEL_TOP_CENTER,
+                                                         KIRINO_CHANNEL_TOP_FRONT_LEFT,
+                                                         KIRINO_CHANNEL_TOP_FRONT_CENTER,
+                                                         KIRINO_CHANNEL_TOP_FRONT_RIGHT,
+                                                         KIRINO_CHANNEL_TOP_BACK_LEFT,
+                                                         KIRINO_CHANNEL_TOP_BACK_CENTER,
+                                                         KIRINO_CHANNEL_TOP_BACK_RIGHT,
+                                                         KIRINO_CHANNEL_LFE2,
+                                                         KIRINO_CHANNEL_TOP_SIDE_LEFT,
+                                                         KIRINO_CHANNEL_TOP_SIDE_RIGHT,
+                                                         KIRINO_CHANNEL_BOTTOM_FRONT_CENTER,
+                                                         KIRINO_CHANNEL_BOTTOM_FRONT_LEFT,
+                                                         KIRINO_CHANNEL_BOTTOM_FRONT_RIGHT};
+        CHECK(std::equal(order, order + 24, v.channel_order));
+      }
     }
   };
   for (;;) {
@@ -250,13 +281,12 @@ void bs4k_hevc_main10_and_stereo_latm() {
   CHECK(video && audio);
 }
 
-// Every LATM access unit yields a frame or, for 22.2 sections until the
-// 24-channel frame description exists, an UNSUPPORTED refusal.
+// Every LATM access unit, including the 22.2 section, yields a labelled frame.
 void bs8k_multichannel_latm() {
   const auto tracks =
       decode("bs8k-multichannel.mmts", 16u << 20, 1, [](const auto &) { return false; });
   size_t audio = 0, video = 0;
-  bool five_one = false, stereo = false;
+  bool five_one = false, stereo = false, arib = false;
   for (const auto &[id, t] : tracks) {
     if (t.view.kind != KIRINO_MEDIA_AUDIO)
       continue;
@@ -266,14 +296,14 @@ void bs8k_multichannel_latm() {
     CHECK_GT(t.epochs, 0u);
     CHECK_EQ(t.frames + t.refusals, t.sent);
     five_one |= t.channels.count(6) > 0;
+    arib |= t.channels.count(24) > 0;
     stereo |= t.channels.count(2) > 0;
-    for (const auto &[status, count] : t.refused)
-      CHECK_EQ(status, KIRINO_UNSUPPORTED);
+    CHECK(t.refused.empty());
     std::cerr << "8K audio track frames=" << t.frames
               << " refused=" << (t.refused.empty() ? 0 : t.refused.begin()->second) << '\n';
   }
   CHECK_EQ(audio, 3u);
-  CHECK(five_one && stereo);
+  CHECK(five_one && stereo && arib);
   for (const auto &[id, t] : tracks)
     if (t.view.kind == KIRINO_MEDIA_VIDEO) {
       ++video;
@@ -347,6 +377,101 @@ void bs8k_runs_follow_configuration_and_epoch() {
     CHECK_EQ(ended.at(id), KIRINO_RUN_END_SOURCE_END);
   std::cerr << "8K runs=" << runs << " successor ends=" << successors << '\n';
 }
+
+// The recording's B62 documents decode as type0 TTML into a caption store;
+// each selected document has text and renders to a caption image.
+void bs8k_b62_documents_select_and_render() {
+  File file(path("bs8k-multichannel.mmts"));
+  auto source = file.source();
+  KirinoInputConfig input_config{};
+  input_config.wait_for_mmt_context = true;
+  input_config.max_probe_bytes = input_config.max_retained_bytes = 16u << 20;
+  input_config.max_probe_milliseconds = 600000;
+  input_config.max_probe_reads = 1u << 20;
+  KirinoInput *input = nullptr;
+  CHECK_EQ(kirino_input_create(&source, &input_config, &input), KIRINO_OK);
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input_owner(input,
+                                                                            kirino_input_release);
+  CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
+  KirinoDemuxConfig config{};
+  config.input = input;
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
+  std::unique_ptr<KirinoCaption, decltype(&kirino_caption_destroy)> store(nullptr,
+                                                                          kirino_caption_destroy);
+  KirinoCaptionRenderConfig render{};
+  KirinoCaptionRenderer *renderer = nullptr;
+  CHECK_EQ(kirino_caption_renderer_create(&render, &renderer), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionRenderer, decltype(&kirino_caption_renderer_destroy)> renderer_owner(
+      renderer, kirino_caption_renderer_destroy);
+  size_t documents = 0, rendered = 0;
+  uint64_t epoch = 0;
+  KirinoTime previous_end{};
+  for (;;) {
+    KirinoPacket *next = nullptr;
+    const auto status = kirino_demux_next(raw, &next);
+    if (status == KIRINO_END)
+      break;
+    CHECK_EQ(status, KIRINO_OK);
+    Packet packet(next, kirino_packet_release);
+    const auto &p = *kirino_packet_view(next);
+    if (p.codec != KIRINO_CODEC_B62)
+      continue;
+    if (!store) {
+      KirinoCaptionConfig c{};
+      c.epoch = p.epoch;
+      c.source = p.track.source;
+      c.observation = p.observation;
+      c.component = p.track;
+      c.plane = KIRINO_CAPTION_PLANE_CAPTION;
+      c.format = KIRINO_CAPTION_FORMAT_B62;
+      KirinoCaption *created = nullptr;
+      CHECK_EQ(kirino_caption_create(&c, &created), KIRINO_OK);
+      store.reset(created);
+    }
+    if (epoch != p.epoch) {
+      kirino_caption_reset(store.get(), p.epoch);
+      epoch = p.epoch;
+      previous_end = {};
+    }
+    CHECK_EQ(kirino_caption_feed_at(store.get(), next, nullptr), KIRINO_OK);
+    KirinoCaptionSelection selection{};
+    KirinoCaptionContentCursor cursor{}, again{};
+    const KirinoTime arrival{p.pts.value * 1000 / p.pts.timescale, 1000, p.epoch, true};
+    CHECK_EQ(kirino_caption_content_cursor(store.get(), &selection, arrival, &cursor), KIRINO_OK);
+    CHECK(cursor.next_change.valid);
+    // A document starts shortly after the packet that carries it.
+    CHECK(cursor.next_change.value >= arrival.value &&
+          cursor.next_change.value - arrival.value < 1000);
+    if (previous_end.valid)
+      CHECK_EQ(cursor.next_change.value, previous_end.value);
+    // Re-sending the same document publishes nothing new.
+    CHECK_EQ(kirino_caption_feed_at(store.get(), next, nullptr), KIRINO_OK);
+    CHECK_EQ(kirino_caption_content_cursor(store.get(), &selection, arrival, &again), KIRINO_OK);
+    CHECK_EQ(again.revision, cursor.revision);
+    CHECK_EQ(kirino_caption_advance(store.get(), cursor.next_change), KIRINO_OK);
+    KirinoCaptionSnapshot *snapshot = nullptr;
+    CHECK_EQ(kirino_caption_select(store.get(), &selection, cursor.next_change, &snapshot),
+             KIRINO_OK);
+    std::unique_ptr<KirinoCaptionSnapshot, decltype(&kirino_caption_snapshot_release)> owned(
+        snapshot, kirino_caption_snapshot_release);
+    const auto &v = *kirino_caption_snapshot_view(snapshot);
+    CHECK_EQ(v.state, KIRINO_CAPTION_AVAILABLE);
+    CHECK_GT(v.text_size, 0u);
+    CHECK(v.text_complete);
+    CHECK(v.end.valid && v.end.value > v.start.value);
+    previous_end = v.end;
+    ++documents;
+    KirinoCaptionRenderRequest request{1920, 1080, 0, 0, 0, 0, 1, 1};
+    KirinoCaptionImage *image = nullptr;
+    CHECK_EQ(kirino_caption_snapshot_render(renderer, snapshot, &request, &image), KIRINO_OK);
+    rendered += kirino_caption_image_view(image)->region_count > 0;
+    kirino_caption_image_release(image);
+  }
+  CHECK_EQ(documents, 2u);
+  CHECK_EQ(rendered, 2u);
+}
 } // namespace
 
 int main() {
@@ -354,6 +479,7 @@ int main() {
     bs4k_hevc_main10_and_stereo_latm();
     bs8k_multichannel_latm();
     bs8k_runs_follow_configuration_and_epoch();
+    bs8k_b62_documents_select_and_render();
     std::cout << "PASS MMT HEVC/LATM decode from supplied BS4K/BS8K recordings\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

@@ -531,7 +531,9 @@ extern "C" KirinoStatus kirino_apple_copy_video_sample(CMSampleBufferRef source,
   });
 }
 
-static AudioChannelLabel channel_label(KirinoAudioChannel channel) {
+// 22.2 labels follow the CoreAudio CICP_13 expansion; its two LFE positions
+// are LFE2 and LFE3, so a 22.2 frame keeps both LFE channels distinct.
+static AudioChannelLabel channel_label(KirinoAudioChannel channel, bool arib) {
   switch (channel) {
   case KIRINO_CHANNEL_FRONT_LEFT:
     return kAudioChannelLabel_Left;
@@ -540,15 +542,47 @@ static AudioChannelLabel channel_label(KirinoAudioChannel channel) {
   case KIRINO_CHANNEL_FRONT_CENTER:
     return kAudioChannelLabel_Center;
   case KIRINO_CHANNEL_LFE:
-    return kAudioChannelLabel_LFEScreen;
+    return arib ? kAudioChannelLabel_LFE2 : kAudioChannelLabel_LFEScreen;
   case KIRINO_CHANNEL_BACK_LEFT:
     return kAudioChannelLabel_RearSurroundLeft;
   case KIRINO_CHANNEL_BACK_RIGHT:
     return kAudioChannelLabel_RearSurroundRight;
   case KIRINO_CHANNEL_SIDE_LEFT:
-    return kAudioChannelLabel_LeftSurround;
+    return arib ? kAudioChannelLabel_LeftSideSurround : kAudioChannelLabel_LeftSurround;
   case KIRINO_CHANNEL_SIDE_RIGHT:
-    return kAudioChannelLabel_RightSurround;
+    return arib ? kAudioChannelLabel_RightSideSurround : kAudioChannelLabel_RightSurround;
+  case KIRINO_CHANNEL_FRONT_LEFT_OF_CENTER:
+    return kAudioChannelLabel_LeftWide;
+  case KIRINO_CHANNEL_FRONT_RIGHT_OF_CENTER:
+    return kAudioChannelLabel_RightWide;
+  case KIRINO_CHANNEL_BACK_CENTER:
+    return kAudioChannelLabel_CenterSurround;
+  case KIRINO_CHANNEL_TOP_CENTER:
+    return kAudioChannelLabel_TopCenterSurround;
+  case KIRINO_CHANNEL_TOP_FRONT_LEFT:
+    return kAudioChannelLabel_VerticalHeightLeft;
+  case KIRINO_CHANNEL_TOP_FRONT_CENTER:
+    return kAudioChannelLabel_VerticalHeightCenter;
+  case KIRINO_CHANNEL_TOP_FRONT_RIGHT:
+    return kAudioChannelLabel_VerticalHeightRight;
+  case KIRINO_CHANNEL_TOP_BACK_LEFT:
+    return kAudioChannelLabel_LeftTopRear;
+  case KIRINO_CHANNEL_TOP_BACK_CENTER:
+    return kAudioChannelLabel_CenterTopRear;
+  case KIRINO_CHANNEL_TOP_BACK_RIGHT:
+    return kAudioChannelLabel_RightTopRear;
+  case KIRINO_CHANNEL_LFE2:
+    return kAudioChannelLabel_LFE3;
+  case KIRINO_CHANNEL_TOP_SIDE_LEFT:
+    return kAudioChannelLabel_LeftTopMiddle;
+  case KIRINO_CHANNEL_TOP_SIDE_RIGHT:
+    return kAudioChannelLabel_RightTopMiddle;
+  case KIRINO_CHANNEL_BOTTOM_FRONT_CENTER:
+    return kAudioChannelLabel_CenterBottom;
+  case KIRINO_CHANNEL_BOTTOM_FRONT_LEFT:
+    return kAudioChannelLabel_LeftBottom;
+  case KIRINO_CHANNEL_BOTTOM_FRONT_RIGHT:
+    return kAudioChannelLabel_RightBottom;
   default:
     return kAudioChannelLabel_Unknown;
   }
@@ -578,9 +612,19 @@ extern "C" KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *frame,
   if (!native || !view || view->kind != KIRINO_MEDIA_AUDIO || !view->pts.valid)
     return KIRINO_INVALID_DATA;
   const auto &v = *view;
-  if (v.channels < 1 || v.channels > 8 || v.sample_count < 1 || v.sample_rate < 1 ||
-      v.audio_layout == KIRINO_LAYOUT_UNKNOWN || v.audio_layout == KIRINO_LAYOUT_CUSTOM)
+  if (v.channels < 1 || size_t(v.channels) > kirino::max_audio_channels || v.sample_count < 1 ||
+      v.sample_rate < 1 || v.audio_layout == KIRINO_LAYOUT_UNKNOWN)
     return KIRINO_UNSUPPORTED;
+  // Any other layout passes when every channel has its own known label.
+  if (v.audio_layout == KIRINO_LAYOUT_CUSTOM) {
+    std::array<AudioChannelLabel, kirino::max_audio_channels> labels{};
+    for (int i = 0; i < v.channels; ++i) {
+      labels[i] = channel_label(v.channel_order[i], false);
+      if (labels[i] == kAudioChannelLabel_Unknown ||
+          std::find(labels.begin(), labels.begin() + i, labels[i]) != labels.begin() + i)
+        return KIRINO_UNSUPPORTED;
+    }
+  }
   return kirino::api::boundary([&] {
     SwrContext *raw = nullptr;
     auto cleanup = [](SwrContext *p) { swr_free(&p); };
@@ -593,7 +637,7 @@ extern "C" KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *frame,
       return KIRINO_UNSUPPORTED;
     std::vector<uint8_t> pcm(static_cast<size_t>(v.sample_count) * v.channels * sizeof(float));
     uint8_t *destination[] = {pcm.data()};
-    const uint8_t *source[8]{};
+    const uint8_t *source[kirino::max_audio_channels]{};
     for (size_t i = 0; i < v.plane_count; ++i)
       source[i] = native->extended_data[i];
     if (swr_convert(raw, destination, v.sample_count, source, v.sample_count) != v.sample_count)
@@ -612,7 +656,8 @@ extern "C" KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *frame,
     layout->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
     layout->mNumberChannelDescriptions = v.channels;
     for (int i = 0; i < v.channels; ++i)
-      layout->mChannelDescriptions[i].mChannelLabel = channel_label(v.channel_order[i]);
+      layout->mChannelDescriptions[i].mChannelLabel =
+          channel_label(v.channel_order[i], v.audio_layout == KIRINO_LAYOUT_22_2);
     CFGuard<CMAudioFormatDescriptionRef> format;
     auto platform = CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &asbd, layout_bytes.size(),
                                                    layout, 0, nullptr, nullptr, &format.value);

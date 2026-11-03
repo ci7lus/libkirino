@@ -18,13 +18,14 @@ KirinoStatus kirino_caption_create(const KirinoCaptionConfig *config, KirinoCapt
       (config->component.value &&
        (!config->source.value || config->component.source.value != config->source.value)))
     return KIRINO_INVALID_DATA;
-  if (config->format == KIRINO_CAPTION_FORMAT_B62)
-    return config->profile == KIRINO_CAPTION_PROFILE_UNKNOWN ? KIRINO_UNSUPPORTED
-                                                             : KIRINO_INVALID_DATA;
-  if ((config->profile != KIRINO_CAPTION_PROFILE_A &&
-       config->profile != KIRINO_CAPTION_PROFILE_C) ||
-      (config->profile == KIRINO_CAPTION_PROFILE_C &&
-       config->plane == KIRINO_CAPTION_PLANE_SUPERIMPOSE))
+  if (config->format == KIRINO_CAPTION_FORMAT_B62 &&
+      config->profile != KIRINO_CAPTION_PROFILE_UNKNOWN)
+    return KIRINO_INVALID_DATA;
+  if (config->format == KIRINO_CAPTION_FORMAT_B24 &&
+      ((config->profile != KIRINO_CAPTION_PROFILE_A &&
+        config->profile != KIRINO_CAPTION_PROFILE_C) ||
+       (config->profile == KIRINO_CAPTION_PROFILE_C &&
+        config->plane == KIRINO_CAPTION_PLANE_SUPERIMPOSE)))
     return KIRINO_INVALID_DATA;
   return boundary([&] {
     auto c = std::make_unique<KirinoCaption>(*config);
@@ -40,7 +41,7 @@ KirinoStatus kirino_caption_feed_at(KirinoCaption *c, const KirinoPacket *p,
   auto *v = kirino_packet_view(p);
   if (!c || !v)
     return KIRINO_INVALID_DATA;
-  return boundary([&] { return c->feed(*v, clock); },
+  return boundary([&] { return c->feed(*p, clock); },
                   [c](KirinoStatus) noexcept {
                     for (auto &decoder : c->decoders)
                       decoder.reset();

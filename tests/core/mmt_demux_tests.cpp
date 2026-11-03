@@ -472,8 +472,8 @@ static void public_dispatch_extracts_without_entering_ts_only_operations() {
       hevc = true;
       CHECK_EQ(t.decode.state, KIRINO_CAPABILITY_PENDING);
     }
-    if (t.kind == KIRINO_MEDIA_CAPTION)
-      CHECK_EQ(t.decode.state, KIRINO_CAPABILITY_UNSUPPORTED);
+    if (t.codec == KIRINO_CODEC_B62)
+      CHECK_EQ(t.decode.state, KIRINO_CAPABILITY_PENDING);
   }
   CHECK(hevc);
   KirinoMediaCatalog *again = nullptr;

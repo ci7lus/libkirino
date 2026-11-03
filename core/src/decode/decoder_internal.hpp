@@ -40,7 +40,7 @@ struct KirinoDecoder {
   uint64_t epoch = 0, format_id = 0;
   bool draining = false;
   kirino::time::TimestampNormalizer timestamps;
-  std::optional<std::array<int64_t, 32>> format;
+  std::optional<std::array<int64_t, 20 + kirino::max_audio_channels>> format;
   KirinoTime next_pts{};
   std::shared_ptr<kirino::decode::VideoBudgetState> images;
   std::shared_ptr<kirino::decode::VideoLease> context_storage;

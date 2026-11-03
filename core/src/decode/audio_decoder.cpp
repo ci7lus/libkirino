@@ -21,6 +21,38 @@ KirinoAudioChannel channel(AVChannel value) {
     return KIRINO_CHANNEL_SIDE_LEFT;
   case AV_CHAN_SIDE_RIGHT:
     return KIRINO_CHANNEL_SIDE_RIGHT;
+  case AV_CHAN_FRONT_LEFT_OF_CENTER:
+    return KIRINO_CHANNEL_FRONT_LEFT_OF_CENTER;
+  case AV_CHAN_FRONT_RIGHT_OF_CENTER:
+    return KIRINO_CHANNEL_FRONT_RIGHT_OF_CENTER;
+  case AV_CHAN_BACK_CENTER:
+    return KIRINO_CHANNEL_BACK_CENTER;
+  case AV_CHAN_TOP_CENTER:
+    return KIRINO_CHANNEL_TOP_CENTER;
+  case AV_CHAN_TOP_FRONT_LEFT:
+    return KIRINO_CHANNEL_TOP_FRONT_LEFT;
+  case AV_CHAN_TOP_FRONT_CENTER:
+    return KIRINO_CHANNEL_TOP_FRONT_CENTER;
+  case AV_CHAN_TOP_FRONT_RIGHT:
+    return KIRINO_CHANNEL_TOP_FRONT_RIGHT;
+  case AV_CHAN_TOP_BACK_LEFT:
+    return KIRINO_CHANNEL_TOP_BACK_LEFT;
+  case AV_CHAN_TOP_BACK_CENTER:
+    return KIRINO_CHANNEL_TOP_BACK_CENTER;
+  case AV_CHAN_TOP_BACK_RIGHT:
+    return KIRINO_CHANNEL_TOP_BACK_RIGHT;
+  case AV_CHAN_LOW_FREQUENCY_2:
+    return KIRINO_CHANNEL_LFE2;
+  case AV_CHAN_TOP_SIDE_LEFT:
+    return KIRINO_CHANNEL_TOP_SIDE_LEFT;
+  case AV_CHAN_TOP_SIDE_RIGHT:
+    return KIRINO_CHANNEL_TOP_SIDE_RIGHT;
+  case AV_CHAN_BOTTOM_FRONT_CENTER:
+    return KIRINO_CHANNEL_BOTTOM_FRONT_CENTER;
+  case AV_CHAN_BOTTOM_FRONT_LEFT:
+    return KIRINO_CHANNEL_BOTTOM_FRONT_LEFT;
+  case AV_CHAN_BOTTOM_FRONT_RIGHT:
+    return KIRINO_CHANNEL_BOTTOM_FRONT_RIGHT;
   default:
     return KIRINO_CHANNEL_UNKNOWN;
   }
@@ -33,7 +65,8 @@ void describe_audio(KirinoFrame &output, size_t maximum) {
   v.channels = frame->ch_layout.nb_channels;
   v.sample_count = frame->nb_samples;
   v.sample_rate = frame->sample_rate;
-  if (v.channels < 1 || v.channels > 6 || v.sample_rate <= 0 || v.sample_count <= 0)
+  if (v.channels < 1 || size_t(v.channels) > kirino::max_audio_channels || v.sample_rate <= 0 ||
+      v.sample_count <= 0)
     throw Error{KIRINO_UNSUPPORTED};
   auto format = static_cast<AVSampleFormat>(frame->format);
   v.planar = av_sample_fmt_is_planar(format) != 0;
@@ -59,12 +92,14 @@ void describe_audio(KirinoFrame &output, size_t maximum) {
   v.audio_layout = KIRINO_LAYOUT_UNKNOWN;
   if (frame->ch_layout.order != AV_CHANNEL_ORDER_UNSPEC) {
     AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO, stereo = AV_CHANNEL_LAYOUT_STEREO,
-                    back = AV_CHANNEL_LAYOUT_5POINT1_BACK, side = AV_CHANNEL_LAYOUT_5POINT1;
+                    back = AV_CHANNEL_LAYOUT_5POINT1_BACK, side = AV_CHANNEL_LAYOUT_5POINT1,
+                    arib = AV_CHANNEL_LAYOUT_22POINT2;
     v.audio_layout =
         av_channel_layout_compare(&frame->ch_layout, &mono) == 0     ? KIRINO_LAYOUT_MONO
         : av_channel_layout_compare(&frame->ch_layout, &stereo) == 0 ? KIRINO_LAYOUT_STEREO
         : av_channel_layout_compare(&frame->ch_layout, &back) == 0   ? KIRINO_LAYOUT_5_1_BACK
         : av_channel_layout_compare(&frame->ch_layout, &side) == 0   ? KIRINO_LAYOUT_5_1_SIDE
+        : av_channel_layout_compare(&frame->ch_layout, &arib) == 0   ? KIRINO_LAYOUT_22_2
                                                                      : KIRINO_LAYOUT_CUSTOM;
   }
   for (int n = 0; n < v.channels; ++n)

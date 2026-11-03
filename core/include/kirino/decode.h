@@ -76,7 +76,8 @@ typedef enum {
   KIRINO_LAYOUT_STEREO,
   KIRINO_LAYOUT_5_1_BACK,
   KIRINO_LAYOUT_5_1_SIDE,
-  KIRINO_LAYOUT_CUSTOM
+  KIRINO_LAYOUT_CUSTOM,
+  KIRINO_LAYOUT_22_2 /* ARIB 22.2; channel_order gives the decoded order. */
 } KirinoAudioLayout;
 
 typedef struct {

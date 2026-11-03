@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "caption_internal.hpp"
+#include "demux/demux_internal.hpp"
 #include "timing/clock_map.hpp"
 #include "timing/timestamp_domain.hpp"
+#include <algorithm>
 #include <cmath>
 #include <limits>
 using namespace aribcaption;
@@ -16,7 +18,7 @@ bool milliseconds(KirinoTime time, int64_t &out) noexcept {
   return out != PTS_NOPTS;
 }
 
-size_t charge(const Caption &c) noexcept {
+size_t charge(const Caption &c, int32_t max_width, int32_t max_height) noexcept {
   size_t total = sizeof(Caption) + sizeof(Document) + 128 + c.text.capacity();
   auto add = [&](size_t n) {
     if (n > SIZE_MAX - total)
@@ -27,16 +29,17 @@ size_t charge(const Caption &c) noexcept {
   add(c.regions.capacity() * sizeof(CaptionRegion));
   size_t chars = 0;
   for (const auto &r : c.regions) {
-    if (r.width < 0 || r.width > 3840 || r.height < 0 || r.height > 2160 || r.x < -3840 ||
-        r.x > 3840 || r.y < -2160 || r.y > 2160)
+    if (r.width < 0 || r.width > 2 * max_width || r.height < 0 || r.height > 2 * max_height ||
+        r.x < -2 * max_width || r.x > 2 * max_width || r.y < -2 * max_height ||
+        r.y > 2 * max_height)
       return SIZE_MAX;
     add(r.chars.capacity() * sizeof(CaptionChar));
     chars += r.chars.size();
     for (const auto &ch : r.chars) {
-      if (ch.char_width < 0 || ch.char_width > 1920 || ch.char_height < 0 ||
-          ch.char_height > 1080 || ch.char_horizontal_spacing < 0 ||
-          ch.char_horizontal_spacing > 1920 || ch.char_vertical_spacing < 0 ||
-          ch.char_vertical_spacing > 1080 || !std::isfinite(ch.char_horizontal_scale) ||
+      if (ch.char_width < 0 || ch.char_width > max_width || ch.char_height < 0 ||
+          ch.char_height > max_height || ch.char_horizontal_spacing < 0 ||
+          ch.char_horizontal_spacing > max_width || ch.char_vertical_spacing < 0 ||
+          ch.char_vertical_spacing > max_height || !std::isfinite(ch.char_horizontal_scale) ||
           ch.char_horizontal_scale <= 0 || ch.char_horizontal_scale > 4 ||
           !std::isfinite(ch.char_vertical_scale) || ch.char_vertical_scale <= 0 ||
           ch.char_vertical_scale > 4)
@@ -44,7 +47,7 @@ size_t charge(const Caption &c) noexcept {
     }
   }
   if (chars > 4096 || c.drcs_map.size() > 256 || c.plane_width <= 0 || c.plane_height <= 0 ||
-      c.plane_width > 1920 || c.plane_height > 1080)
+      c.plane_width > max_width || c.plane_height > max_height)
     return SIZE_MAX;
   for (const auto &[key, d] : c.drcs_map) {
     (void)key;
@@ -97,6 +100,10 @@ KirinoCaption::KirinoCaption(KirinoCaptionConfig requested) : config(requested) 
 
 KirinoStatus KirinoCaption::initialize() {
   context.SetLogcatCallback([](LogLevel, const char *) {});
+  if (config.format == KIRINO_CAPTION_FORMAT_B62) {
+    b62 = std::make_unique<B62Decoder>(context, caption_type());
+    return KIRINO_OK;
+  }
   decoders[0] = stage(state, 0);
   return decoders[0] ? KIRINO_OK : KIRINO_UNSUPPORTED;
 }
@@ -149,7 +156,14 @@ std::unique_ptr<Decoder> KirinoCaption::stage(const kirino_b24::State &s, uint8_
   return d;
 }
 
-KirinoStatus KirinoCaption::feed(const KirinoPacketView &p, const KirinoCaptionFeedClock *clock) {
+KirinoStatus KirinoCaption::feed(const KirinoPacket &packet, const KirinoCaptionFeedClock *clock) {
+  const auto &p = packet.view;
+  if (b62) {
+    if (clock && (clock->observation.source.value != config.observation.source.value ||
+                  clock->observation.acquisition_epoch != config.observation.acquisition_epoch))
+      return KIRINO_CANCELLED;
+    return feed_b62(packet);
+  }
   if (clock && (clock->observation.source.value != config.observation.source.value ||
                 clock->observation.acquisition_epoch != config.observation.acquisition_epoch))
     return KIRINO_CANCELLED;
@@ -349,7 +363,91 @@ KirinoStatus KirinoCaption::feed(const KirinoPacketView &p, const KirinoCaptionF
   return publish_ready(clock);
 }
 
+// B62 carries one TTML document per access unit with its native presentation
+// time; the document's own timing is relative to the reference start time.
+KirinoStatus KirinoCaption::feed_b62(const KirinoPacket &packet) {
+  const auto &p = packet.view;
+  if (p.epoch != config.epoch || (p.pts.valid && p.pts.epoch != config.epoch))
+    return KIRINO_CANCELLED;
+  if (p.codec != KIRINO_CODEC_B62 || !packet.mmt_sample)
+    return KIRINO_UNSUPPORTED;
+  if (p.payload_size > config.max_input_bytes)
+    return KIRINO_LIMIT;
+  if (p.corrupt || !p.payload || !p.payload_size)
+    return KIRINO_INVALID_DATA;
+  const auto &sample = *packet.mmt_sample;
+  B62DecodeOptions options;
+  int64_t ms = 0;
+  if (kirino::caption::milliseconds(p.pts, ms))
+    options.document_pts = ms;
+  if (sample.header.subtitle_reference_start_pts &&
+      kirino::caption::milliseconds(*sample.header.subtitle_reference_start_pts, ms))
+    options.time_base_pts = ms;
+  if (const auto &subtitle = sample.configuration->data.description.subtitle)
+    options.operation_mode = subtitle->operation_mode == 0   ? B62OperationMode::kLive
+                             : subtitle->operation_mode == 2 ? B62OperationMode::kProgram
+                                                             : B62OperationMode::kSegment;
+  options.discontinuity = p.discontinuity;
+  std::vector<B62ResourceView> resources;
+  resources.reserve(sample.resources.size());
+  for (const auto &r : sample.resources)
+    resources.push_back({r.subsample_number, r.bytes.data(), r.bytes.size(), nullptr});
+  const B62ResourceContextView context_view{0, resources.data(), resources.size()};
+  B62DecodeResult decoded;
+  const auto status = b62->Decode(p.payload, p.payload_size, options, context_view, decoded);
+  if (status == B62DecodeStatus::kError)
+    return KIRINO_INVALID_DATA;
+  if (status != B62DecodeStatus::kGotCaption)
+    return KIRINO_OK;
+  auto &items = timeline[0];
+  // Admit the whole result or none of it. A repeated document yields cues
+  // equal to published ones; a cue without a resolvable time stays unpublished.
+  std::vector<std::pair<Caption *, size_t>> admitted;
+  size_t bytes = 0;
+  for (auto &caption : decoded.captions) {
+    if (caption.pts == PTS_NOPTS)
+      continue;
+    if (std::any_of(items.begin(), items.end(), [&](const auto &d) {
+          return d->caption->pts == caption.pts &&
+                 d->caption->wait_duration == caption.wait_duration &&
+                 d->caption->text == caption.text;
+        }))
+      continue;
+    const auto size = kirino::caption::charge(caption, 7680, 4320);
+    if (caption.regions.size() > config.max_regions || size > config.max_retained_bytes - bytes)
+      return KIRINO_LIMIT;
+    bytes += size;
+    admitted.emplace_back(&caption, size);
+  }
+  if (pending.size() + items.size() + admitted.size() > config.max_captions ||
+      bytes > config.max_retained_bytes || retained > config.max_retained_bytes - bytes ||
+      serial > UINT64_MAX - admitted.size())
+    return KIRINO_LIMIT;
+  std::vector<std::shared_ptr<kirino::caption::Document>> documents;
+  for (auto [caption, size] : admitted) {
+    auto doc = std::make_shared<kirino::caption::Document>();
+    doc->reservation = std::make_shared<kirino::caption::Charge>(budget, size);
+    doc->start_lower = doc->start_upper = caption->pts;
+    doc->text_complete = !(caption->flags & kCaptionFlagsIncompleteText);
+    doc->caption = std::make_shared<const Caption>(std::move(*caption));
+    documents.push_back(std::move(doc));
+  }
+  for (auto &doc : documents) {
+    doc->serial = ++serial;
+    retained += doc->reservation->documents;
+    auto position =
+        std::upper_bound(items.begin(), items.end(), doc->caption->pts,
+                         [](int64_t pts, const auto &d) { return pts < d->caption->pts; });
+    items.insert(position, std::move(doc));
+  }
+  if (!documents.empty())
+    ++content_revision;
+  return KIRINO_OK;
+}
+
 void KirinoCaption::reset(uint64_t epoch) {
+  if (b62)
+    b62->Reset();
   for (auto &decoder : decoders)
     decoder.reset();
   for (auto &items : timeline)

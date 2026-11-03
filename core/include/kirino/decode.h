@@ -116,8 +116,12 @@ typedef enum {
 
 /* Effective broadcaster downmix after the block that produced the frame.
  * Surround: 22.2 to 5.1 per ARIB STD-B32 v3.5 Part 2 6.2.3(3)(d), indices
- * dmix_c/d/e/f/g/l and linear gains g1..g6. surround_resolved is false when a
- * signalled index has no value grounded there; its gain is then zero.
+ * dmix_c/d/e/f/g/l and linear gains g1..g6. Signalled indices apply only as a
+ * complete set whose gains B32 prints. A set with any other index is not
+ * applied: surround_unapplied becomes true and the indices, gains and origin
+ * stay those last applied in this decoder scope, the 6.2.3(3)(d) defaults when
+ * nothing was applied yet, so every frame stays convertible. The next applied
+ * set clears it.
  * Stereo: 5.1 to 2 per ARIB STD-B21 6.2.1(7-1), Lt = L + center*C +
  * surround*Ls; LFE does not contribute. A 22.2 source reaches stereo through
  * the surround mix first. The revision changes whenever any field changes,
@@ -126,7 +130,7 @@ typedef enum {
 typedef struct {
   uint64_t revision;
   KirinoMixOrigin surround_origin;
-  bool surround_resolved;
+  bool surround_unapplied;
   uint8_t surround_index[6];
   float surround_gain[6];
   KirinoMixOrigin stereo_origin;

@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "decode/decoder_internal.hpp"
 #include "timing/clock_map.hpp"
-
-extern "C" KirinoClockStamp kirino_frame_clock_stamp(const KirinoFrame *f) {
-  return f ? kirino::timing::evidence_stamp(f->clock) : KirinoClockStamp{};
-}
-
 #include <memory>
 using kirino::api::boundary;
 extern "C" {
+KirinoClockStamp kirino_frame_clock_stamp(const KirinoFrame *f) {
+  return f ? kirino::timing::evidence_stamp(f->clock) : KirinoClockStamp{};
+}
+
 KirinoStatus kirino_decoder_create(const KirinoTrackView *track,
                                    const KirinoDecodeConfig *requested, KirinoDecoder **out,
                                    KirinoDecodeFailure *failure) {

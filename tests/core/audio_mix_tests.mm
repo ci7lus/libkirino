@@ -222,6 +222,34 @@ void attach(AVFrame *frame, const std::vector<std::pair<uint8_t, Bytes>> &elemen
   std::copy(side.begin(), side.end(), sd->data);
 }
 
+// FFmpeg's native 22.2 order as the core reports it.
+std::array<KirinoAudioChannel, 24> arib_order() {
+  return {KIRINO_CHANNEL_FRONT_LEFT,
+          KIRINO_CHANNEL_FRONT_RIGHT,
+          KIRINO_CHANNEL_FRONT_CENTER,
+          KIRINO_CHANNEL_LFE,
+          KIRINO_CHANNEL_BACK_LEFT,
+          KIRINO_CHANNEL_BACK_RIGHT,
+          KIRINO_CHANNEL_FRONT_LEFT_OF_CENTER,
+          KIRINO_CHANNEL_FRONT_RIGHT_OF_CENTER,
+          KIRINO_CHANNEL_BACK_CENTER,
+          KIRINO_CHANNEL_SIDE_LEFT,
+          KIRINO_CHANNEL_SIDE_RIGHT,
+          KIRINO_CHANNEL_TOP_CENTER,
+          KIRINO_CHANNEL_TOP_FRONT_LEFT,
+          KIRINO_CHANNEL_TOP_FRONT_CENTER,
+          KIRINO_CHANNEL_TOP_FRONT_RIGHT,
+          KIRINO_CHANNEL_TOP_BACK_LEFT,
+          KIRINO_CHANNEL_TOP_BACK_CENTER,
+          KIRINO_CHANNEL_TOP_BACK_RIGHT,
+          KIRINO_CHANNEL_LFE2,
+          KIRINO_CHANNEL_TOP_SIDE_LEFT,
+          KIRINO_CHANNEL_TOP_SIDE_RIGHT,
+          KIRINO_CHANNEL_BOTTOM_FRONT_CENTER,
+          KIRINO_CHANNEL_BOTTOM_FRONT_LEFT,
+          KIRINO_CHANNEL_BOTTOM_FRONT_RIGHT};
+}
+
 void tracker_origin_and_revision() {
   kd::MixTracker tracker;
   auto next = [&](std::vector<std::pair<uint8_t, Bytes>> elements, KirinoAudioLayout layout) {
@@ -231,7 +259,7 @@ void tracker_origin_and_revision() {
     return tracker.update(f.frame, layout);
   };
   auto mix = next({}, KIRINO_LAYOUT_22_2);
-  CHECK(mix.revision == 1 && mix.surround_origin == KIRINO_MIX_DEFAULT && mix.surround_resolved);
+  CHECK(mix.revision == 1 && mix.surround_origin == KIRINO_MIX_DEFAULT && !mix.surround_unapplied);
   CHECK(std::equal(defaults.begin(), defaults.end(), mix.surround_index));
   CHECK(std::abs(mix.surround_gain[0] - std::pow(10., -4.5 / 20)) < 1e-6);
   CHECK(mix.surround_gain[2] == 1.f);
@@ -250,18 +278,35 @@ void tracker_origin_and_revision() {
   CHECK(next({{4, Bytes{0xbc, 0xbd, 0xb6}}}, KIRINO_LAYOUT_22_2).revision == 3);
   mix = next({}, KIRINO_LAYOUT_22_2);
   CHECK(mix.revision == 3 && mix.surround_index[0] == 0);
-  // An index without a gain grounded in B32 is reported, not guessed.
+  // An index without a gain grounded in B32 is reported, not guessed: the
+  // last applied mix is held, so the frame still converts.
   mix = next({{4, extension(true, {1, 3, 0, 4, 2, 7}, -1)}}, KIRINO_LAYOUT_22_2);
-  CHECK(mix.revision == 4 && !mix.surround_resolved && mix.surround_gain[0] == 0.f);
+  CHECK(mix.revision == 4 && mix.surround_unapplied && mix.surround_origin == KIRINO_MIX_SIGNALLED);
+  CHECK(mix.surround_index[0] == 0 && mix.surround_index[4] == 3 && mix.surround_gain[0] == 1.f);
+  {
+    const auto order = arib_order();
+    CHECK(kd::downmix_matrix(mix, order.data(), 24, KIRINO_LAYOUT_22_2, kd::MixTarget::surround));
+    CHECK(kd::downmix_matrix(mix, order.data(), 24, KIRINO_LAYOUT_22_2, kd::MixTarget::stereo));
+  }
+  CHECK(next({{4, extension(true, {0, 0, 2, 4, 7, 1}, -1)}}, KIRINO_LAYOUT_22_2).revision == 4);
+  // A later printed set applies and clears the report.
+  mix = next({{4, extension(true, defaults, -1)}}, KIRINO_LAYOUT_22_2);
+  CHECK(mix.revision == 5 && !mix.surround_unapplied && mix.surround_index[0] == 3);
+  // Unprinted indices before any applied signal hold the B32 defaults.
+  tracker.reset();
+  mix = next({{4, extension(true, {3, 3, 0, 4, 2, 0}, -1)}}, KIRINO_LAYOUT_22_2);
+  CHECK(mix.revision == 6 && mix.surround_unapplied && mix.surround_origin == KIRINO_MIX_DEFAULT);
+  CHECK(std::equal(defaults.begin(), defaults.end(), mix.surround_index));
+  CHECK(std::abs(mix.surround_gain[5] - std::pow(10., -3. / 20)) < 1e-6);
   // A 5.1 layout starts from defaults; its PCE signals the stereo mix.
   mix = next({}, KIRINO_LAYOUT_5_1_SIDE);
-  CHECK(mix.revision == 5 && mix.surround_origin == KIRINO_MIX_DEFAULT &&
-        mix.stereo_origin == KIRINO_MIX_DEFAULT);
+  CHECK(mix.revision == 7 && mix.surround_origin == KIRINO_MIX_DEFAULT &&
+        mix.stereo_origin == KIRINO_MIX_DEFAULT && !mix.surround_unapplied);
   CHECK(std::abs(mix.stereo_surround - M_SQRT1_2) < 1e-6 &&
         std::abs(mix.stereo_center - M_SQRT1_2) < 1e-6);
   // A 5.1 DSE does not touch the surround state.
   mix = next({{4, extension(true, {0, 0, 0, 0, 0, 7}, -1)}}, KIRINO_LAYOUT_5_1_SIDE);
-  CHECK(mix.revision == 5 && mix.surround_origin == KIRINO_MIX_DEFAULT);
+  CHECK(mix.revision == 7 && mix.surround_origin == KIRINO_MIX_DEFAULT);
   Bits pce;
   for (auto [value, width] : std::initializer_list<std::pair<uint32_t, unsigned>>{{1, 2},
                                                                                   {3, 4},
@@ -284,12 +329,12 @@ void tracker_origin_and_revision() {
                                                                                   {0, 8}})
     pce.put(value, width);
   mix = next({{5, pce.bytes}}, KIRINO_LAYOUT_5_1_SIDE);
-  CHECK(mix.revision == 6 && mix.stereo_origin == KIRINO_MIX_SIGNALLED &&
+  CHECK(mix.revision == 8 && mix.stereo_origin == KIRINO_MIX_SIGNALLED &&
         mix.stereo_surround == 0.5f);
   // Reset returns to defaults in a new revision.
   tracker.reset();
   mix = next({}, KIRINO_LAYOUT_5_1_SIDE);
-  CHECK(mix.revision == 7 && mix.stereo_origin == KIRINO_MIX_DEFAULT);
+  CHECK(mix.revision == 9 && mix.stereo_origin == KIRINO_MIX_DEFAULT);
 }
 
 // Independent statement of B32 6.2.3(3)(d) per input position: gains to
@@ -498,14 +543,17 @@ void matrix_impulses_and_stress() {
     for (float v : out)
       CHECK(std::isfinite(v));
   }
-  // Unresolved coefficients refuse instead of mixing with a guess.
-  auto unresolved = mix;
-  unresolved.surround_resolved = false;
+  // A reported unapplied signal still mixes with the held gains.
+  auto held = mix;
+  held.surround_unapplied = true;
   Synthetic arib(AV_CHANNEL_LAYOUT_22POINT2, samples);
+  arib.fill(0);
+  arib.plane(0)[0] = 0.5f;
   std::vector<float> out;
-  CHECK_EQ(kirino::apple::downmix_pcm(arib.owner.frame, arib.view, unresolved,
-                                      kd::MixTarget::surround, out),
-           KIRINO_UNSUPPORTED);
+  CHECK_EQ(
+      kirino::apple::downmix_pcm(arib.owner.frame, arib.view, held, kd::MixTarget::surround, out),
+      KIRINO_OK);
+  CHECK(out.size() == size_t(samples) * 6 && out[0] == 0.5f);
   // 5.1 to stereo for side and back surrounds, with a signalled k.
   const AVChannelLayout side = AV_CHANNEL_LAYOUT_5POINT1, back = AV_CHANNEL_LAYOUT_5POINT1_BACK;
   for (const auto *layout_pointer : {&side, &back}) {
@@ -695,7 +743,7 @@ void real_arib_frames(const std::string &fixture) {
         continue;
       KirinoAudioMix mix{};
       CHECK_EQ(kirino_frame_audio_mix(out, &mix), KIRINO_OK);
-      CHECK(mix.surround_origin == KIRINO_MIX_SIGNALLED && mix.surround_resolved);
+      CHECK(mix.surround_origin == KIRINO_MIX_SIGNALLED && !mix.surround_unapplied);
       CHECK(std::equal(defaults.begin(), defaults.end(), mix.surround_index));
       std::map<KirinoAppleAudioOutput, std::vector<float>> samples;
       for (auto mode :

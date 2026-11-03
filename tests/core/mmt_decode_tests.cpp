@@ -155,7 +155,7 @@ std::map<uint64_t, Track> decode(const char *name, uint64_t probe_bytes, uint64_
           // The recording signals the B32 6.2.3(3)(d) default indices.
           static constexpr uint8_t defaults[6] = {3, 3, 0, 4, 2, 7};
           CHECK(std::equal(defaults, defaults + 6, mix.surround_index));
-          CHECK(mix.surround_resolved);
+          CHECK(!mix.surround_unapplied);
           ++t.signalled_mix[24];
         }
         if (v.channels == 6 && mix.stereo_origin == KIRINO_MIX_SIGNALLED) {

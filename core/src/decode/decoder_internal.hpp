@@ -31,6 +31,9 @@ KirinoStatus status(int);
 void describe_audio(KirinoFrame &, size_t);
 void describe_video(KirinoFrame &, size_t);
 void configure_video_storage(KirinoDecoder &);
+// Frame view fields compared for format_id, then the decoded channel order.
+inline constexpr size_t format_fields = 19;
+using FormatSignature = std::array<int64_t, format_fields + kirino::max_audio_channels>;
 } // namespace kirino::decode
 
 struct KirinoDecoder {
@@ -41,7 +44,7 @@ struct KirinoDecoder {
   uint64_t epoch = 0, format_id = 0;
   bool draining = false;
   kirino::time::TimestampNormalizer timestamps;
-  std::optional<std::array<int64_t, 20 + kirino::max_audio_channels>> format;
+  std::optional<kirino::decode::FormatSignature> format;
   KirinoTime next_pts{};
   kirino::decode::MixTracker mix;
   std::shared_ptr<kirino::decode::VideoBudgetState> images;

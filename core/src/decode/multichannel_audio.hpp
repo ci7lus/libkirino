@@ -33,9 +33,9 @@ struct B32Extension {
 // the end of the payload: exactly one ancillary_data_sync2 0xBD position must
 // yield a well-formed extension that ends with the payload. Streams written
 // before ext_dialogue_status was added end right after the downmix fields;
-// both forms are accepted. Nullopt is malformed or absent.
-std::optional<B32Extension> parse_b32_extension(std::span<const uint8_t> dse,
-                                                unsigned channel_configuration = 13);
+// both forms are accepted. Dialogue fields are sized for channel_configuration
+// 13 (22.2), the only layout whose DSE is read. Nullopt is malformed or absent.
+std::optional<B32Extension> parse_b32_extension(std::span<const uint8_t> dse);
 // matrix_mixdown_idx of a raw PCE payload starting at object_type: inner
 // nullopt when matrix_mixdown_idx_present is zero, outer when truncated.
 std::optional<std::optional<uint8_t>> parse_pce_matrix_mixdown(std::span<const uint8_t> pce,
@@ -99,7 +99,7 @@ inline std::optional<MixMatrix> downmix_matrix(const KirinoAudioMix &mix,
     surround[size_t(row)][size_t(c)] += gain;
   };
   if (layout == KIRINO_LAYOUT_22_2) {
-    if (count != 24 || !mix.surround_resolved)
+    if (count != 24)
       return std::nullopt;
     const double g1 = mix.surround_gain[0], g2 = mix.surround_gain[1], g3 = mix.surround_gain[2],
                  g4 = mix.surround_gain[3], g5 = mix.surround_gain[4], g6 = mix.surround_gain[5];

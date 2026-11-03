@@ -481,8 +481,8 @@ KirinoStatus KirinoDecoder::receive(KirinoFrame **result) {
   }
   timing(*output);
   const auto &v = output->view;
-  constexpr size_t fixed = 20;
-  std::array<int64_t, fixed + kirino::max_audio_channels> signature{
+  constexpr size_t fixed = kirino::decode::format_fields;
+  kirino::decode::FormatSignature signature{
       v.kind,          v.width,           v.height,       v.pixel_format,     v.field_order,
       v.sar_num,       v.sar_den,         v.colour_range, v.colour_primaries, v.colour_transfer,
       v.colour_matrix, v.chroma_location, v.sample_rate,  v.channels,         v.sample_format,

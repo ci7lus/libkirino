@@ -34,30 +34,7 @@ struct Reader {
   }
 };
 
-// ARIB STD-B32 v3.5 Part 2 6.2.3(3)(d) audio_chans_table.
-unsigned audio_chans(unsigned configuration) {
-  switch (configuration) {
-  case 1:
-  case 2:
-  case 3:
-  case 4:
-  case 5:
-  case 6:
-    return configuration;
-  case 7:
-  case 12:
-  case 14:
-    return 8;
-  case 11:
-    return 7;
-  case 13:
-    return 24;
-  default:
-    return 0;
-  }
-}
-
-std::optional<B32Extension> extension_at(std::span<const uint8_t> tail, unsigned configuration) {
+std::optional<B32Extension> extension_at(std::span<const uint8_t> tail) {
   Reader r(tail);
   B32Extension out;
   uint32_t value = 0;
@@ -81,12 +58,9 @@ std::optional<B32Extension> extension_at(std::span<const uint8_t> tail, unsigned
     return std::nullopt;
   out.dialogue = value != 0;
   if (out.dialogue) {
-    const unsigned chans = audio_chans(configuration);
-    // chn_bits for a power-of-two channel count depends on how ceil() is
-    // read; only counts where both readings agree are accepted.
-    if (!chans || (chans & (chans - 1)) == 0)
-      return std::nullopt;
-    const unsigned chn_bits = unsigned(std::ceil(std::log2(double(chans))));
+    // 6.2.3(3)(d) audio_chans_table gives 24 for channel_configuration 13,
+    // the only configuration parsed here: chn_bits = ceil(log2(24)) = 5.
+    constexpr unsigned chn_bits = 5;
     uint32_t dialogue = 0, comment = 0, additional = 0;
     if (!r.read(chn_bits, dialogue) || !r.skip(3 + 3 + 24) || !r.read(8, comment) ||
         !r.skip(size_t(comment) * 8))
@@ -109,7 +83,7 @@ std::optional<B32Extension> extension_at(std::span<const uint8_t> tail, unsigned
 }
 
 bool same(const KirinoAudioMix &a, const KirinoAudioMix &b) {
-  return a.surround_origin == b.surround_origin && a.surround_resolved == b.surround_resolved &&
+  return a.surround_origin == b.surround_origin && a.surround_unapplied == b.surround_unapplied &&
          a.surround_index[0] == b.surround_index[0] && a.surround_index[1] == b.surround_index[1] &&
          a.surround_index[2] == b.surround_index[2] && a.surround_index[3] == b.surround_index[3] &&
          a.surround_index[4] == b.surround_index[4] && a.surround_index[5] == b.surround_index[5] &&
@@ -117,14 +91,20 @@ bool same(const KirinoAudioMix &a, const KirinoAudioMix &b) {
          a.stereo_surround == b.stereo_surround;
 }
 
-void set_surround(KirinoAudioMix &mix, const std::array<uint8_t, 6> &index) {
-  mix.surround_resolved = true;
+// Applies the set only when B32 prints every gain; otherwise mix is unchanged.
+bool set_surround(KirinoAudioMix &mix, const std::array<uint8_t, 6> &index) {
+  std::array<double, 6> gains{};
+  for (size_t i = 0; i < 6; ++i) {
+    auto gain = i < 5 ? b32_level_gain(index[i]) : b32_lfe_gain(index[i]);
+    if (!gain)
+      return false;
+    gains[i] = *gain;
+  }
   for (size_t i = 0; i < 6; ++i) {
     mix.surround_index[i] = index[i];
-    auto gain = i < 5 ? b32_level_gain(index[i]) : b32_lfe_gain(index[i]);
-    mix.surround_resolved &= gain.has_value();
-    mix.surround_gain[i] = float(gain.value_or(0));
+    mix.surround_gain[i] = float(gains[i]);
   }
+  return true;
 }
 
 double decibels(double value) { return std::pow(10., value / 20.); }
@@ -155,8 +135,7 @@ std::optional<std::vector<AacElement>> parse_aac_elements(std::span<const uint8_
   return out;
 }
 
-std::optional<B32Extension> parse_b32_extension(std::span<const uint8_t> dse,
-                                                unsigned configuration) {
+std::optional<B32Extension> parse_b32_extension(std::span<const uint8_t> dse) {
   if (dse.size() < 2 || dse[0] != 0xbc)
     return std::nullopt;
   std::optional<B32Extension> found;
@@ -164,7 +143,7 @@ std::optional<B32Extension> parse_b32_extension(std::span<const uint8_t> dse,
   for (size_t p = 1; p < dse.size(); ++p) {
     if (dse[p] != 0xbd)
       continue;
-    if (auto candidate = extension_at(dse.subspan(p + 1), configuration)) {
+    if (auto candidate = extension_at(dse.subspan(p + 1))) {
       found = candidate;
       ++matches;
     }
@@ -256,8 +235,10 @@ KirinoAudioMix MixTracker::update(const AVFrame *frame, KirinoAudioLayout layout
       if (e.kind == 4 && layout == KIRINO_LAYOUT_22_2) {
         const auto extension = parse_b32_extension(e.payload);
         if (extension && extension->coefficients) {
-          next.surround_origin = KIRINO_MIX_SIGNALLED;
-          set_surround(next, extension->index);
+          // An unprinted index is not guessed; the last applied set holds.
+          next.surround_unapplied = !set_surround(next, extension->index);
+          if (!next.surround_unapplied)
+            next.surround_origin = KIRINO_MIX_SIGNALLED;
         }
       } else if (e.kind == 5 &&
                  (layout == KIRINO_LAYOUT_5_1_SIDE || layout == KIRINO_LAYOUT_5_1_BACK)) {

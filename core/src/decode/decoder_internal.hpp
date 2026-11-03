@@ -3,6 +3,7 @@
 #include "api/frame_internal.hpp"
 #include "api/status_boundary.hpp"
 #include "demux/demux_internal.hpp"
+#include "multichannel_audio.hpp"
 #include "timing/timestamp_domain.hpp"
 #include "video_budget.hpp"
 #include <kirino/decode.h>
@@ -42,6 +43,7 @@ struct KirinoDecoder {
   kirino::time::TimestampNormalizer timestamps;
   std::optional<std::array<int64_t, 20 + kirino::max_audio_channels>> format;
   KirinoTime next_pts{};
+  kirino::decode::MixTracker mix;
   std::shared_ptr<kirino::decode::VideoBudgetState> images;
   std::shared_ptr<kirino::decode::VideoLease> context_storage;
   AVVideoStorageHooks storage_hooks{};

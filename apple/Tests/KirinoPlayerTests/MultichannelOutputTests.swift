@@ -23,8 +23,15 @@ final class MultichannelOutputTests: XCTestCase, @unchecked Sendable {
     var source: PlaybackSourceID?
   }
 
-  private func arib(_ count: Int) async throws -> [CMSampleBuffer] {
-    let worker = MediaWorker()
+  /// Runs the worker on the recording in one output mode and collects audio
+  /// samples that `keep` accepts until `done` holds.
+  private func collect(
+    output: AudioOutputMode, keep: @escaping @Sendable (CMSampleBuffer) -> Bool,
+    done: @escaping @Sendable ([CMSampleBuffer]) -> Bool
+  ) async throws -> [CMSampleBuffer] {
+    // Preparing the 8K recording can exceed the default 60 s deadline on a
+    // loaded host; the deadline is not what these cases measure.
+    let worker = MediaWorker(limits: PlaybackLimits(maxPrepareMilliseconds: 240_000))
     let collector = Collector()
     let selections = worker.events.consumeSelectionResults { result in
       let first = collector.lock.withLock {
@@ -34,26 +41,33 @@ final class MultichannelOutputTests: XCTestCase, @unchecked Sendable {
       // Video is not needed to reach the 22.2 section; turn it off before
       // 8K frames accumulate.
       if first {
+        let invalid = PlaybackTime(value: 0, timescale: 1, valid: false)
         worker.selectVideo(
           VideoSelectionCommand(
             AudioSelectionCommand(
               sourceID: result.sourceID, requestRevision: 1, target: .disabled, dualMono: .default,
-              position: .init(value: 0, timescale: 1, valid: false))))
+              position: invalid)))
+        if output != .direct {
+          worker.selectAudio(
+            AudioSelectionCommand(
+              sourceID: result.sourceID, requestRevision: 1, target: .automatic,
+              dualMono: .default, position: invalid, output: output))
+        }
       }
     }
-    let enough = expectation(description: "worker delivers 22.2 audio")
+    let enough = expectation(description: "worker delivers the requested audio")
     let consumer = Task {
       for await event in worker.events {
-        if case .failed(let failure, _, _) = event { XCTFail("8K worker failed \(failure)") }
-        if case .media(let media, _) = event, media.kind == .audio,
-          let format = CMSampleBufferGetFormatDescription(media.sample),
-          CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee.mChannelsPerFrame == 24
-        {
-          let done = collector.lock.withLock {
-            collector.samples.append(media.sample)
-            return collector.samples.count == count
+        if case .failed(let failure, _, let diagnostic) = event {
+          XCTFail("8K worker failed \(failure) \(diagnostic)")
+        }
+        if case .media(let media, _) = event, media.kind == .audio, keep(media.sample) {
+          let finished = collector.lock.withLock {
+            let was = done(collector.samples)
+            if !was { collector.samples.append(media.sample) }
+            return !was && done(collector.samples)
           }
-          if done { enough.fulfill() }
+          if finished { enough.fulfill() }
         }
         worker.events.acknowledgeUnstaged(event)
       }
@@ -68,6 +82,72 @@ final class MultichannelOutputTests: XCTestCase, @unchecked Sendable {
     await worker.join()
     consumer.cancel()
     return collector.lock.withLock { collector.samples }
+  }
+
+  private static func channels(_ sample: CMSampleBuffer) -> UInt32? {
+    guard let format = CMSampleBufferGetFormatDescription(sample) else { return nil }
+    return CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee.mChannelsPerFrame
+  }
+
+  private static func labels(_ sample: CMSampleBuffer) throws -> [AudioChannelLabel] {
+    let format = try XCTUnwrap(CMSampleBufferGetFormatDescription(sample))
+    var size = 0
+    let layout = try XCTUnwrap(CMAudioFormatDescriptionGetChannelLayout(format, sizeOut: &size))
+    XCTAssertEqual(layout.pointee.mChannelLayoutTag, kAudioChannelLayoutTag_UseChannelDescriptions)
+    let count = Int(layout.pointee.mNumberChannelDescriptions)
+    let offset = try XCTUnwrap(MemoryLayout<AudioChannelLayout>.offset(of: \.mChannelDescriptions))
+    let descriptions = (UnsafeRawPointer(layout) + offset).assumingMemoryBound(
+      to: AudioChannelDescription.self)
+    return (0..<count).map { descriptions[$0].mChannelLabel }
+  }
+
+  private func arib(_ count: Int) async throws -> [CMSampleBuffer] {
+    try await collect(
+      output: .direct, keep: { Self.channels($0) == 24 }, done: { $0.count == count })
+  }
+
+  /// The 22.2 section in 5.1 and stereo modes: the worker delivers the B32
+  /// downmix as labelled 6- and 2-channel PCM at the same presentation times.
+  func testDownmixModesDeliverLabelledPCMFromTheTwentyTwoPointTwoSection() async throws {
+    let direct = try await arib(24)
+    XCTAssertEqual(direct.count, 24, "worker delivered no 22.2 audio")
+    let times = Set(direct.map { CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp($0)) })
+    let expectations: [(AudioOutputMode, UInt32, [AudioChannelLabel])] = [
+      (
+        .surround51, 6,
+        [
+          kAudioChannelLabel_Left, kAudioChannelLabel_Right, kAudioChannelLabel_Center,
+          kAudioChannelLabel_LFEScreen, kAudioChannelLabel_LeftSurround,
+          kAudioChannelLabel_RightSurround,
+        ]
+      ),
+      (.stereo, 2, [kAudioChannelLabel_Left, kAudioChannelLabel_Right]),
+    ]
+    for (mode, channels, labels) in expectations {
+      let converted = try await collect(
+        output: mode,
+        keep: { times.contains(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp($0))) },
+        done: { $0.count == times.count })
+      XCTAssertEqual(converted.count, times.count, "\(mode)")
+      for (sample, source) in zip(converted, direct) {
+        XCTAssertEqual(Self.channels(sample), channels, "\(mode)")
+        XCTAssertEqual(try Self.labels(sample), labels, "\(mode)")
+        XCTAssertEqual(CMSampleBufferGetNumSamples(sample), CMSampleBufferGetNumSamples(source))
+      }
+      // Program audio is present after the downmix.
+      var peak: Float = 0
+      for sample in converted {
+        guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
+        var pcm = [Float](repeating: 0, count: CMBlockBufferGetDataLength(block) / 4)
+        pcm.withUnsafeMutableBytes {
+          _ = CMBlockBufferCopyDataBytes(
+            block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!)
+        }
+        XCTAssertTrue(pcm.allSatisfy { $0.isFinite && abs($0) <= 1 }, "\(mode)")
+        peak = max(peak, pcm.map(abs).max() ?? 0)
+      }
+      XCTAssertGreaterThan(peak, 0, "\(mode)")
+    }
   }
 
   func testDirectLabelledTwentyTwoPointTwoReachesTheRendererClock() async throws {

@@ -2,6 +2,7 @@
 #include "KirinoFrameBridge.h"
 #include "api/frame_internal.hpp"
 #include "api/status_boundary.hpp"
+#include "audio_downmix.hpp"
 #include "pixel_buffer.hpp"
 #include "video_backing.hpp"
 #include <AudioToolbox/AudioToolbox.h>
@@ -588,7 +589,44 @@ static AudioChannelLabel channel_label(KirinoAudioChannel channel, bool arib) {
   }
 }
 
+namespace kirino::apple {
+KirinoStatus downmix_pcm(const AVFrame *native, const KirinoFrameView &v, const KirinoAudioMix &mix,
+                         kirino::decode::MixTarget target, std::vector<float> &out) {
+  const auto matrix =
+      kirino::decode::downmix_matrix(mix, v.channel_order, v.channels, v.audio_layout, target);
+  if (!native || !matrix)
+    return KIRINO_UNSUPPORTED;
+  const AVChannelLayout five = AV_CHANNEL_LAYOUT_5POINT1, two = AV_CHANNEL_LAYOUT_STEREO;
+  const auto &layout = target == kirino::decode::MixTarget::surround ? five : two;
+  SwrContext *raw = nullptr;
+  auto cleanup = [](SwrContext *p) { swr_free(&p); };
+  if (swr_alloc_set_opts2(&raw, &layout, AV_SAMPLE_FMT_FLT, v.sample_rate, &native->ch_layout,
+                          static_cast<AVSampleFormat>(native->format), v.sample_rate, 0,
+                          nullptr) < 0)
+    return KIRINO_NO_MEMORY;
+  std::unique_ptr<SwrContext, decltype(cleanup)> context(raw, cleanup);
+  // The explicit matrix replaces swresample's automatic one, which drops
+  // most 22.2 positions; no rematrix volume or normalisation applies.
+  if (swr_set_matrix(raw, matrix->data(), int(kirino::decode::mix_inputs)) < 0 || swr_init(raw) < 0)
+    return KIRINO_UNSUPPORTED;
+  out.assign(size_t(v.sample_count) * size_t(layout.nb_channels), 0.f);
+  uint8_t *destination[] = {reinterpret_cast<uint8_t *>(out.data())};
+  const uint8_t *source[kirino::max_audio_channels]{};
+  for (size_t i = 0; i < v.plane_count; ++i)
+    source[i] = native->extended_data[i];
+  // Equal rates: the whole frame converts with no delayed tail.
+  if (swr_convert(raw, destination, v.sample_count, source, v.sample_count) != v.sample_count)
+    return KIRINO_IO_ERROR;
+  // ARIB STD-B21 6.2.1(7-1): an overload must not wrap. Clip at full scale
+  // here, before and independent of the downstream user gain.
+  for (auto &sample : out)
+    sample = std::isfinite(sample) ? std::clamp(sample, -1.f, 1.f) : 0.f;
+  return KIRINO_OK;
+}
+} // namespace kirino::apple
+
 extern "C" KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *frame,
+                                                       KirinoAppleAudioOutput output,
                                                        CMSampleBufferRef *out,
                                                        KirinoAppleFailureDetail *failure) {
   if (failure)
@@ -604,12 +642,14 @@ extern "C" KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *frame,
                   true};
     return status;
   };
-  if (!out)
+  if (!out || output < KIRINO_APPLE_AUDIO_DIRECT || output > KIRINO_APPLE_AUDIO_STEREO)
     return KIRINO_INVALID_DATA;
   *out = nullptr;
   auto *native = kirino::apple::native_frame(frame);
   auto *view = kirino_frame_view(frame);
-  if (!native || !view || view->kind != KIRINO_MEDIA_AUDIO || !view->pts.valid)
+  KirinoAudioMix mix{};
+  if (!native || !view || view->kind != KIRINO_MEDIA_AUDIO || !view->pts.valid ||
+      kirino_frame_audio_mix(frame, &mix) != KIRINO_OK)
     return KIRINO_INVALID_DATA;
   const auto &v = *view;
   if (v.channels < 1 || size_t(v.channels) > kirino::max_audio_channels || v.sample_count < 1 ||
@@ -625,39 +665,65 @@ extern "C" KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *frame,
         return KIRINO_UNSUPPORTED;
     }
   }
+  const int limit = output == KIRINO_APPLE_AUDIO_SURROUND ? 6
+                    : output == KIRINO_APPLE_AUDIO_STEREO ? 2
+                                                          : 24;
+  const bool convert = v.channels > limit;
   return kirino::api::boundary([&] {
-    SwrContext *raw = nullptr;
-    auto cleanup = [](SwrContext *p) { swr_free(&p); };
-    if (swr_alloc_set_opts2(&raw, &native->ch_layout, AV_SAMPLE_FMT_FLT, v.sample_rate,
-                            &native->ch_layout, static_cast<AVSampleFormat>(native->format),
-                            v.sample_rate, 0, nullptr) < 0)
-      return KIRINO_NO_MEMORY;
-    std::unique_ptr<SwrContext, decltype(cleanup)> context(raw, cleanup);
-    if (swr_init(raw) < 0)
-      return KIRINO_UNSUPPORTED;
-    std::vector<uint8_t> pcm(static_cast<size_t>(v.sample_count) * v.channels * sizeof(float));
-    uint8_t *destination[] = {pcm.data()};
-    const uint8_t *source[kirino::max_audio_channels]{};
-    for (size_t i = 0; i < v.plane_count; ++i)
-      source[i] = native->extended_data[i];
-    if (swr_convert(raw, destination, v.sample_count, source, v.sample_count) != v.sample_count)
-      return KIRINO_IO_ERROR;
+    std::vector<uint8_t> pcm;
+    std::array<AudioChannelLabel, kirino::max_audio_channels> labels{};
+    int channels = v.channels;
+    if (convert) {
+      std::vector<float> mixed;
+      const auto target = output == KIRINO_APPLE_AUDIO_SURROUND
+                              ? kirino::decode::MixTarget::surround
+                              : kirino::decode::MixTarget::stereo;
+      if (auto status = kirino::apple::downmix_pcm(native, v, mix, target, mixed);
+          status != KIRINO_OK)
+        return status;
+      static constexpr KirinoAudioChannel surround[] = {
+          KIRINO_CHANNEL_FRONT_LEFT, KIRINO_CHANNEL_FRONT_RIGHT, KIRINO_CHANNEL_FRONT_CENTER,
+          KIRINO_CHANNEL_LFE,        KIRINO_CHANNEL_SIDE_LEFT,   KIRINO_CHANNEL_SIDE_RIGHT};
+      channels = target == kirino::decode::MixTarget::surround ? 6 : 2;
+      for (int i = 0; i < channels; ++i)
+        labels[i] = channel_label(surround[i], false);
+      pcm.resize(mixed.size() * sizeof(float));
+      std::memcpy(pcm.data(), mixed.data(), pcm.size());
+    } else {
+      SwrContext *raw = nullptr;
+      auto cleanup = [](SwrContext *p) { swr_free(&p); };
+      if (swr_alloc_set_opts2(&raw, &native->ch_layout, AV_SAMPLE_FMT_FLT, v.sample_rate,
+                              &native->ch_layout, static_cast<AVSampleFormat>(native->format),
+                              v.sample_rate, 0, nullptr) < 0)
+        return KIRINO_NO_MEMORY;
+      std::unique_ptr<SwrContext, decltype(cleanup)> context(raw, cleanup);
+      if (swr_init(raw) < 0)
+        return KIRINO_UNSUPPORTED;
+      pcm.resize(static_cast<size_t>(v.sample_count) * v.channels * sizeof(float));
+      uint8_t *destination[] = {pcm.data()};
+      const uint8_t *source[kirino::max_audio_channels]{};
+      for (size_t i = 0; i < v.plane_count; ++i)
+        source[i] = native->extended_data[i];
+      if (swr_convert(raw, destination, v.sample_count, source, v.sample_count) != v.sample_count)
+        return KIRINO_IO_ERROR;
+      for (int i = 0; i < v.channels; ++i)
+        labels[i] = channel_label(v.channel_order[i], v.audio_layout == KIRINO_LAYOUT_22_2);
+    }
     AudioStreamBasicDescription asbd{};
     asbd.mSampleRate = v.sample_rate;
     asbd.mFormatID = kAudioFormatLinearPCM;
     asbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
     asbd.mFramesPerPacket = 1;
-    asbd.mChannelsPerFrame = v.channels;
+    asbd.mChannelsPerFrame = channels;
     asbd.mBitsPerChannel = 32;
-    asbd.mBytesPerFrame = asbd.mBytesPerPacket = v.channels * sizeof(float);
+    asbd.mBytesPerFrame = asbd.mBytesPerPacket = channels * sizeof(float);
     std::vector<uint8_t> layout_bytes(offsetof(AudioChannelLayout, mChannelDescriptions) +
-                                      v.channels * sizeof(AudioChannelDescription));
+                                      channels * sizeof(AudioChannelDescription));
     auto *layout = reinterpret_cast<AudioChannelLayout *>(layout_bytes.data());
     layout->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
-    layout->mNumberChannelDescriptions = v.channels;
-    for (int i = 0; i < v.channels; ++i)
-      layout->mChannelDescriptions[i].mChannelLabel =
-          channel_label(v.channel_order[i], v.audio_layout == KIRINO_LAYOUT_22_2);
+    layout->mNumberChannelDescriptions = channels;
+    for (int i = 0; i < channels; ++i)
+      layout->mChannelDescriptions[i].mChannelLabel = labels[i];
     CFGuard<CMAudioFormatDescriptionRef> format;
     auto platform = CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &asbd, layout_bytes.size(),
                                                    layout, 0, nullptr, nullptr, &format.value);

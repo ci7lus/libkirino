@@ -19,9 +19,19 @@ void kirino_apple_video_converter_destroy(KirinoAppleVideoConverter *);
 KirinoStatus kirino_apple_video_converter_copy_pixel_buffer(KirinoAppleVideoConverter *,
                                                             const KirinoFrame *, CVPixelBufferRef *,
                                                             KirinoAppleFailureDetail *);
-/* Each successful call transfers one retained CF object. */
-KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *, CMSampleBufferRef *,
-                                            KirinoAppleFailureDetail *);
+
+typedef enum {
+  KIRINO_APPLE_AUDIO_DIRECT,   /* Decoded channels with their own labels. */
+  KIRINO_APPLE_AUDIO_SURROUND, /* At most 5.1: 22.2 uses the frame's B32 mix. */
+  KIRINO_APPLE_AUDIO_STEREO    /* At most 2: 5.1 and 22.2 use the frame's mix. */
+} KirinoAppleAudioOutput;
+
+/* Each successful call transfers one retained CF object. Downmixed output is
+ * labelled 32-bit float PCM, clipped to full scale with nonfinite samples as
+ * zero; layouts without a defined downmix to the target are UNSUPPORTED.
+ * Sources already within the target pass through unchanged. */
+KirinoStatus kirino_apple_copy_audio_sample(const KirinoFrame *, KirinoAppleAudioOutput,
+                                            CMSampleBufferRef *, KirinoAppleFailureDetail *);
 /* Worst-case new payload plus timing/size workspace, independent of gain.
  * Performs no payload allocation. The immutable source must match supply. */
 KirinoStatus kirino_apple_audio_copy_cost(CMSampleBufferRef, size_t *bytes);

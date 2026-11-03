@@ -211,6 +211,8 @@ typedef struct {
   uint64_t revision;
   KirinoTime position;
   KirinoSelectionReason unavailable_reason;
+  /* Changing it reselects the track like dual_mono; DIRECT is the default. */
+  KirinoAppleAudioOutput output;
 } KirinoAudioSelectionCommand;
 
 typedef struct {

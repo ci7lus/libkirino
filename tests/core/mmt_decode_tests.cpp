@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "check.hpp"
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <iostream>
 #include <kirino/caption.h>
@@ -64,6 +66,10 @@ struct Track {
   std::map<int, uint64_t> channels;
   std::map<KirinoStatus, uint64_t> refused;
   KirinoFrameView first{};
+  // Downmix state: signalled frames per channel count and revision changes
+  // that a PCM format change does not explain.
+  std::map<int, uint64_t> signalled_mix;
+  uint64_t mix_revision = 0, mix_format = 0, coefficient_only_changes = 0;
 };
 
 // Drains one recording through the product MMT demux and public decoders.
@@ -136,8 +142,32 @@ std::map<uint64_t, Track> decode(const char *name, uint64_t probe_bytes, uint64_
       const auto &v = *kirino_frame_view(frame.get());
       if (!t.frames++)
         t.first = v;
-      if (v.kind == KIRINO_MEDIA_AUDIO)
+      if (v.kind == KIRINO_MEDIA_AUDIO) {
         ++t.channels[v.channels];
+        KirinoAudioMix mix{};
+        CHECK_EQ(kirino_frame_audio_mix(frame.get(), &mix), KIRINO_OK);
+        CHECK_GT(mix.revision, 0u);
+        if (t.mix_revision && mix.revision != t.mix_revision && v.format_id == t.mix_format)
+          ++t.coefficient_only_changes;
+        t.mix_revision = mix.revision;
+        t.mix_format = v.format_id;
+        if (v.channels == 24 && mix.surround_origin == KIRINO_MIX_SIGNALLED) {
+          // The recording signals the B32 6.2.3(3)(d) default indices.
+          static constexpr uint8_t defaults[6] = {3, 3, 0, 4, 2, 7};
+          CHECK(std::equal(defaults, defaults + 6, mix.surround_index));
+          CHECK(mix.surround_resolved);
+          ++t.signalled_mix[24];
+        }
+        if (v.channels == 6 && mix.stereo_origin == KIRINO_MIX_SIGNALLED) {
+          // In-block PCE matrix_mixdown_idx 0: k = 1/sqrt(2).
+          CHECK(std::abs(mix.stereo_surround - float(M_SQRT1_2)) < 1e-6f);
+          ++t.signalled_mix[6];
+        }
+        if (v.channels <= 2)
+          CHECK_EQ(mix.stereo_origin, KIRINO_MIX_DEFAULT);
+        if (v.channels != 24)
+          CHECK_EQ(mix.surround_origin, KIRINO_MIX_DEFAULT);
+      }
       if (v.kind == KIRINO_MEDIA_AUDIO && v.channels == 24) {
         CHECK_EQ(v.audio_layout, KIRINO_LAYOUT_22_2);
         CHECK_EQ(v.plane_count, 24u);
@@ -299,6 +329,14 @@ void bs8k_multichannel_latm() {
     arib |= t.channels.count(24) > 0;
     stereo |= t.channels.count(2) > 0;
     CHECK(t.refused.empty());
+    // Every 22.2 and 5.1 block carries its mix; nothing changes within a format.
+    const auto at = [](const std::map<int, uint64_t> &m, int k) {
+      const auto i = m.find(k);
+      return i == m.end() ? uint64_t(0) : i->second;
+    };
+    CHECK_EQ(at(t.signalled_mix, 24), at(t.channels, 24));
+    CHECK_EQ(at(t.signalled_mix, 6), at(t.channels, 6));
+    CHECK_EQ(t.coefficient_only_changes, 0u);
     std::cerr << "8K audio track frames=" << t.frames
               << " refused=" << (t.refused.empty() ? 0 : t.refused.begin()->second) << '\n';
   }

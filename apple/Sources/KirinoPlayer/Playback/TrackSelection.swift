@@ -43,6 +43,7 @@ struct AudioSelectionCommand: Sendable, Equatable {
   let target: ResolvedTrackTarget
   let dualMono: DualMonoSelection
   let position: PlaybackTime
+  var output: AudioOutputMode = .direct
 }
 struct TrackSelectionResult: Sendable, Equatable {
   let sourceID: PlaybackSourceID
@@ -62,6 +63,7 @@ struct TrackSelectionIntent: Sendable {
   let kind: PlaybackTrack.Kind
   let requested: TrackSelection
   let dualMono: DualMonoSelection
+  let output: AudioOutputMode
   let revision: UInt64
   private let reference: Reference?
   static let automatic = TrackSelectionIntent()
@@ -70,16 +72,19 @@ struct TrackSelectionIntent: Sendable {
     self.kind = kind
     requested = .automatic
     dualMono = .default
+    output = .direct
     revision = 0
     reference = nil
   }
   init(
     requested: TrackSelection, dualMono: DualMonoSelection, revision: UInt64,
-    catalog: PlaybackCatalog, kind: PlaybackTrack.Kind = .audio
+    catalog: PlaybackCatalog, kind: PlaybackTrack.Kind = .audio,
+    output: AudioOutputMode = .direct
   ) throws {
     self.kind = kind
     self.requested = requested
     self.dualMono = dualMono
+    self.output = output
     self.revision = revision
     if case .specified(let id) = requested {
       guard let track = catalog.tracks.first(where: { $0.id == id && $0.kind == kind })
@@ -127,7 +132,7 @@ struct TrackSelectionIntent: Sendable {
     }
     return AudioSelectionCommand(
       sourceID: catalog.sourceID, requestRevision: revision,
-      target: target, dualMono: dualMono, position: position)
+      target: target, dualMono: dualMono, position: position, output: output)
   }
 }
 
@@ -143,6 +148,11 @@ extension AudioSelectionCommand {
     case .default: command.dual_mono = KIRINO_AAC_DEFAULT
     case .main: command.dual_mono = KIRINO_AAC_MAIN
     case .sub: command.dual_mono = KIRINO_AAC_SUB
+    }
+    switch output {
+    case .direct: command.output = KIRINO_APPLE_AUDIO_DIRECT
+    case .surround51: command.output = KIRINO_APPLE_AUDIO_SURROUND
+    case .stereo: command.output = KIRINO_APPLE_AUDIO_STEREO
     }
     switch target {
     case .automatic: command.mode = KIRINO_SELECT_AUTOMATIC

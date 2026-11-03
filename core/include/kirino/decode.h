@@ -109,6 +109,30 @@ typedef struct {
   size_t plane_count;
 } KirinoFrameView;
 
+typedef enum {
+  KIRINO_MIX_DEFAULT,  /* Nothing signalled in this decoder scope; defaults apply. */
+  KIRINO_MIX_SIGNALLED /* Coefficients carried by this or an earlier block. */
+} KirinoMixOrigin;
+
+/* Effective broadcaster downmix after the block that produced the frame.
+ * Surround: 22.2 to 5.1 per ARIB STD-B32 v3.5 Part 2 6.2.3(3)(d), indices
+ * dmix_c/d/e/f/g/l and linear gains g1..g6. surround_resolved is false when a
+ * signalled index has no value grounded there; its gain is then zero.
+ * Stereo: 5.1 to 2 per ARIB STD-B21 6.2.1(7-1), Lt = L + center*C +
+ * surround*Ls; LFE does not contribute. A 22.2 source reaches stereo through
+ * the surround mix first. The revision changes whenever any field changes,
+ * including coefficient-only changes under an unchanged format_id. Decoder
+ * reset and a change of decoded layout return both mixes to their defaults. */
+typedef struct {
+  uint64_t revision;
+  KirinoMixOrigin surround_origin;
+  bool surround_resolved;
+  uint8_t surround_index[6];
+  float surround_gain[6];
+  KirinoMixOrigin stereo_origin;
+  float stereo_center, stereo_surround;
+} KirinoAudioMix;
+
 /* Single-threaded per handle. Track/config bytes are copied at creation.
  * OK consumes the packet reference needed by the decoder; AGAIN is unconsumed.
  * Drain may return AGAIN: receive pending frames, then retry it. Receive OK
@@ -128,6 +152,8 @@ void kirino_decoder_destroy(KirinoDecoder *);
 const KirinoFrameView *kirino_frame_view(const KirinoFrame *);
 /* Borrowed from this owned frame; absent provenance returns no evidence. */
 KirinoClockStamp kirino_frame_clock_stamp(const KirinoFrame *);
+/* Audio frames only; the snapshot is immutable for the frame's lifetime. */
+KirinoStatus kirino_frame_audio_mix(const KirinoFrame *, KirinoAudioMix *);
 void kirino_frame_retain(KirinoFrame *);
 void kirino_frame_release(KirinoFrame *);
 #ifdef __cplusplus

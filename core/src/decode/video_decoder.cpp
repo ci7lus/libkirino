@@ -285,6 +285,9 @@ KirinoStatus KirinoDecoder::initialize() {
     context->extradata_size = int(extra.size());
   }
   if (track.kind == KIRINO_MEDIA_AUDIO) {
+    // DSE/PCE records carry the ARIB STD-B32 downmix coefficients.
+    if (track.codec == KIRINO_CODEC_AAC || track.codec == KIRINO_CODEC_AAC_LATM)
+      context->export_side_data |= AV_CODEC_EXPORT_DATA_AAC_ELEMENTS;
     require(av_opt_set(context->priv_data, "dual_mono_mode",
                        config.aac_selection == KIRINO_AAC_MAIN  ? "main"
                        : config.aac_selection == KIRINO_AAC_SUB ? "sub"
@@ -472,8 +475,10 @@ KirinoStatus KirinoDecoder::receive(KirinoFrame **result) {
     describe_video(*output, config.max_frame_bytes);
     if (config.video_path == KIRINO_DECODE_REQUIRE_HARDWARE && !output->view.hardware)
       return KIRINO_UNSUPPORTED;
-  } else
+  } else {
     describe_audio(*output, config.max_frame_bytes);
+    output->mix = mix.update(output->native, output->view.audio_layout);
+  }
   timing(*output);
   const auto &v = output->view;
   constexpr size_t fixed = 20;
@@ -518,4 +523,5 @@ void KirinoDecoder::reset(uint64_t target) {
   next_pts = {};
   failure = {};
   format.reset();
+  mix.reset();
 }

@@ -1226,7 +1226,8 @@ struct KirinoAppleWorker {
         slot->minimum_time = kCMTimeInvalid;
       }
       auto media = std::make_unique<KirinoAppleMedia>();
-      auto status = kirino_apple_copy_audio_sample(frame, &media->sample, &failure);
+      auto status =
+          kirino_apple_copy_audio_sample(frame, audio_command.output, &media->sample, &failure);
       if (status != KIRINO_OK)
         return status;
       media->view = {view.kind,
@@ -2403,7 +2404,8 @@ static KirinoStatus select_track(KirinoAppleWorker *worker,
   if (!worker || !command || !out || command->mode < KIRINO_SELECT_AUTOMATIC ||
       command->mode > KIRINO_SELECT_UNAVAILABLE ||
       (command->dual_mono != KIRINO_AAC_DEFAULT && command->dual_mono != KIRINO_AAC_MAIN &&
-       command->dual_mono != KIRINO_AAC_SUB))
+       command->dual_mono != KIRINO_AAC_SUB) ||
+      command->output < KIRINO_APPLE_AUDIO_DIRECT || command->output > KIRINO_APPLE_AUDIO_STEREO)
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
     const auto &common = *kirino_media_catalog_view(worker->common.get());
@@ -2414,7 +2416,8 @@ static KirinoStatus select_track(KirinoAppleWorker *worker,
     auto &revision = kind == KIRINO_MEDIA_AUDIO ? worker->audio_revision : worker->video_revision;
     auto &intent = kind == KIRINO_MEDIA_AUDIO ? worker->audio_command : worker->video_command;
     if (command->revision == intent.revision && command->mode == intent.mode &&
-        same_identity(command->track, intent.track) && command->dual_mono == intent.dual_mono) {
+        same_identity(command->track, intent.track) && command->dual_mono == intent.dual_mono &&
+        command->output == intent.output) {
       *out = kind == KIRINO_MEDIA_AUDIO ? worker->audio_result : worker->video_result;
       return KIRINO_OK;
     }
@@ -2429,7 +2432,8 @@ static KirinoStatus select_track(KirinoAppleWorker *worker,
                          : current != worker->decoders.end() ? &*current
                                                              : nullptr;
     bool unchanged = track && active && same_identity(result.applied_track, active->public_id) &&
-                     (kind != KIRINO_MEDIA_AUDIO || intent.dual_mono == command->dual_mono);
+                     (kind != KIRINO_MEDIA_AUDIO ||
+                      (intent.dual_mono == command->dual_mono && intent.output == command->output));
     DecoderSlot next;
     auto config = worker->decode_config;
     config.epoch = catalog.epoch;

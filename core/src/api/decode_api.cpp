@@ -102,6 +102,13 @@ void kirino_decoder_reset(KirinoDecoder *d, uint64_t epoch) {
 
 void kirino_decoder_destroy(KirinoDecoder *d) { delete d; }
 
+KirinoStatus kirino_frame_audio_mix(const KirinoFrame *f, KirinoAudioMix *out) {
+  if (!f || !out || f->view.kind != KIRINO_MEDIA_AUDIO)
+    return KIRINO_INVALID_DATA;
+  *out = f->mix;
+  return KIRINO_OK;
+}
+
 const KirinoFrameView *kirino_frame_view(const KirinoFrame *f) { return f ? &f->view : nullptr; }
 
 void kirino_frame_retain(KirinoFrame *f) {

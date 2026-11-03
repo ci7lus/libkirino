@@ -144,7 +144,9 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
         }
       }
       var sample: Unmanaged<CMSampleBuffer>?
-      inputAssertEqual(kirino_apple_copy_audio_sample(frame!.pointer, &sample, nil), KIRINO_OK)
+      inputAssertEqual(
+        kirino_apple_copy_audio_sample(frame!.pointer, KIRINO_APPLE_AUDIO_DIRECT, &sample, nil),
+        KIRINO_OK)
       guard let sample else {
         XCTFail("no PCM output")
         continue

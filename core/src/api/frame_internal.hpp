@@ -20,6 +20,7 @@ struct KirinoFrame {
   std::shared_ptr<const KirinoClockEvidence> clock;
   std::array<KirinoPlaneView, kirino::max_audio_channels> planes{};
   std::array<KirinoAudioChannel, kirino::max_audio_channels> channels{};
+  KirinoAudioMix mix{}; // Audio frames: effective downmix after this block.
 
   ~KirinoFrame() { av_frame_free(&native); }
 };

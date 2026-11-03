@@ -10,6 +10,12 @@ public enum PlaybackState: Sendable, Equatable, Codable {
 public enum DualMonoSelection: Sendable, Equatable {
   case `default`, main, sub
 }
+/// Channel layout delivered to the OS. `direct` keeps the decoded channels;
+/// `surround51` and `stereo` apply the broadcast ARIB downmix to sources with
+/// more channels and pass smaller sources through.
+public enum AudioOutputMode: Sendable, Equatable {
+  case direct, surround51, stereo
+}
 public enum CaptionPlane: Sendable, Hashable {
   case caption, superimpose
   init?(_ value: KirinoCaptionPlane) {

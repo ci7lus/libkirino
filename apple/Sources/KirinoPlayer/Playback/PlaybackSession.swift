@@ -1942,16 +1942,17 @@ public actor PlaybackSession {
     intent.update(muted: value)
     await applyVolume()
   }
-  public func selectAudio(_ selection: TrackSelection, dualMono: DualMonoSelection = .default)
-    async throws
-  {
+  public func selectAudio(
+    _ selection: TrackSelection, dualMono: DualMonoSelection = .default,
+    output mode: AudioOutputMode = .direct
+  ) async throws {
     recordUserOperation()
     defer { reconcileMonitor() }
     guard let catalog, source != nil else { throw PlaybackFailure.invalidState }
     let revision = audioIntent.revision + 1
     audioIntent = try TrackSelectionIntent(
       requested: selection, dualMono: dualMono,
-      revision: revision, catalog: catalog)
+      revision: revision, catalog: catalog, output: mode)
     audioSelectionSnapshot = SelectionSnapshot(
       requested: selection, dualMono: dualMono, requestedRevision: revision,
       appliedRevision: audioSelectionSnapshot.appliedRevision,

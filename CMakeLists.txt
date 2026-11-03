@@ -322,7 +322,7 @@ endforeach()
 unset(aribcaption_DIR CACHE)
 find_package(aribcaption CONFIG REQUIRED PATHS "${KIRINO_DEPS_PREFIX}/lib/cmake/aribcaption" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
 add_library(kirino_core SHARED
-  core/src/analysis/media_inspector.cpp core/src/timing/duration_probe.cpp core/src/timing/seek_rate.cpp core/src/api/demux_api.cpp core/src/api/decode_api.cpp core/src/api/caption_api.cpp core/src/catalog/media_catalog.cpp core/src/io/source.cpp core/src/demux/byte_seek.cpp core/src/demux/ffmpeg_demux.cpp core/src/demux/run_binding.cpp core/src/decode/video_decoder.cpp core/src/decode/audio_decoder.cpp)
+  core/src/analysis/media_inspector.cpp core/src/timing/duration_probe.cpp core/src/timing/seek_rate.cpp core/src/api/demux_api.cpp core/src/api/decode_api.cpp core/src/api/caption_api.cpp core/src/catalog/media_catalog.cpp core/src/io/source.cpp core/src/demux/byte_seek.cpp core/src/demux/ffmpeg_demux.cpp core/src/demux/run_binding.cpp core/src/decode/video_decoder.cpp core/src/decode/audio_decoder.cpp core/src/decode/multichannel_audio.cpp)
 target_include_directories(kirino_core PUBLIC core/include PRIVATE core/src)
 target_sources(kirino_core PRIVATE core/src/decode/video_budget.cpp core/src/decode/video_storage.cpp)
 target_sources(kirino_core PRIVATE core/src/mmt/initialization.cpp core/src/mmt/latm.cpp core/src/mmt/index.cpp core/src/mmt/resume.cpp core/src/mmt/duration.cpp core/src/caption/caption_stream.cpp core/src/caption/caption_renderer.cpp core/src/caption/caption_snapshot.cpp core/src/caption/caption_timing.cpp core/src/demux/header_inspection.cpp core/src/demux/mmt_demux.cpp)
@@ -346,6 +346,19 @@ if(BUILD_TESTING)
     target_link_libraries(hevc_output_tests PRIVATE kirino_core decoder_entry_probe FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil
       FFmpeg::swscale FFmpeg::swresample "-framework Foundation" "-framework CoreGraphics"
       "-framework CoreMedia" "-framework CoreVideo" "-framework Metal" "-framework IOSurface" "-framework AudioToolbox")
+    add_executable(audio_mix_tests tests/core/audio_mix_tests.mm
+      apple/Sources/KirinoAppleBridge/frame_bridge.mm
+      apple/Sources/KirinoAppleBridge/video_backing.mm
+      apple/Sources/KirinoAppleBridge/video_scaler.mm
+      apple/Sources/KirinoAppleBridge/video_scale_layout.mm)
+    target_include_directories(audio_mix_tests PRIVATE tests/support core/src apple/Sources/KirinoAppleBridge
+      apple/Sources/KirinoAppleBridge/include)
+    target_compile_options(audio_mix_tests PRIVATE -std=c++20 -fobjc-arc)
+    target_link_libraries(audio_mix_tests PRIVATE kirino_core kirino_analysis FFmpeg::avcodec FFmpeg::avutil
+      FFmpeg::swscale FFmpeg::swresample "-framework Foundation" "-framework CoreGraphics"
+      "-framework CoreMedia" "-framework CoreVideo" "-framework Metal" "-framework IOSurface" "-framework AudioToolbox")
+    add_test(NAME audio_mix COMMAND audio_mix_tests "${CMAKE_SOURCE_DIR}/.local/fixtures/bs8k-multichannel.mmts")
+    set_tests_properties(audio_mix PROPERTIES TIMEOUT 600)
   endif()
   add_executable(mmt_initialization_tests tests/core/mmt_initialization_tests.cpp core/src/mmt/initialization.cpp)
   add_executable(mmt_restart_tests tests/core/mmt_restart_tests.cpp)

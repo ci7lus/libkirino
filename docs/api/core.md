@@ -32,6 +32,7 @@ nullに対する破棄、保持、解放は何も起こさず、ビュー取得�
 | `kirino_demux_destroy` | ワーカーの停止後に、入力とデマルチプレクサーの状態を解放します。 | 所有済みのパケットとカタログは有効です。 |
 | `kirino_packet_view`, `kirino_packet_retain`, `kirino_packet_release` | 順にパケットビューを借用し、所有参照を追加し、所有参照を解放します。 | 最後の参照を解放するとパケットデータを解放します。 |
 | `kirino_catalog_view`, `kirino_catalog_retain`, `kirino_catalog_release` | 順にカタログビューを借用し、所有参照を追加し、所有参照を解放します。 | 最後の参照を解放するとトラック、サービス、コーデック設定を解放します。 |
+| `kirino_decoder_create` | トラックとコーデック設定をコピーし、デコーダーを返します。 | 設定済みのMPEG-2 Video、AVC、HEVC、AAC ADTS・LATMに対応します。ハードウェアを必須とするモードで通知なしにソフトウェアへ切り替えることはできません。 |
 | `kirino_decoder_send` | 呼び出し中はパケットを借用し、`OK`の場合は必要なネイティブデータを内部で保持します。呼び出し元の所有権はそのままです。 | `AGAIN`の場合は入力を消費していません。受信してから再試行してください。古いエポックには`CANCELLED`を返します。 |
 | `kirino_decoder_receive` | 呼び出し元が所有するフレームを返します。CPUから参照できるプレーンがあれば読み取り専用で返します。 | `AGAIN`の場合は入力または排出が必要です。`END`は排出の完了を示します。 |
 | `kirino_decoder_drain` | 入力パケットはありません。 | `AGAIN`の場合は受信後に再試行し、`END`が返るまで受信します。 |

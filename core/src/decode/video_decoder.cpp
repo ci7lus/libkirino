@@ -69,6 +69,8 @@ AVCodecID codec_id(KirinoCodec codec) {
     return AV_CODEC_ID_HEVC;
   case KIRINO_CODEC_AAC:
     return AV_CODEC_ID_AAC;
+  case KIRINO_CODEC_AAC_LATM:
+    return AV_CODEC_ID_AAC_LATM;
   default:
     return AV_CODEC_ID_NONE;
   }
@@ -108,7 +110,9 @@ KirinoStatus status(int value) {
 
 static KirinoStatus coded_data_status(int value, KirinoCodec codec) {
   // FFmpeg AAC reports a truncated PCE channel map as bare -1.
-  return codec == KIRINO_CODEC_AAC && value == -1 ? KIRINO_INVALID_DATA : status(value);
+  return (codec == KIRINO_CODEC_AAC || codec == KIRINO_CODEC_AAC_LATM) && value == -1
+             ? KIRINO_INVALID_DATA
+             : status(value);
 }
 
 void describe_video(KirinoFrame &output, size_t maximum) {
@@ -307,7 +311,7 @@ KirinoStatus KirinoDecoder::initialize() {
 }
 
 KirinoStatus KirinoDecoder::send(const KirinoPacket *packet) {
-  if (!packet || !packet->native || !context)
+  if (!packet || (!packet->native && !packet->mmt_sample) || !context)
     return KIRINO_INVALID_DATA;
   if (packet->view.epoch != epoch)
     return KIRINO_CANCELLED;
@@ -320,9 +324,11 @@ KirinoStatus KirinoDecoder::send(const KirinoPacket *packet) {
     return KIRINO_INVALID_DATA;
   if (draining)
     return KIRINO_END;
-  if (packet->native->size <= 0)
+  const size_t size =
+      packet->native ? size_t(std::max(packet->native->size, 0)) : packet->view.payload_size;
+  if (!size)
     return KIRINO_INVALID_DATA;
-  if (size_t(packet->native->size) > config.max_packet_bytes)
+  if (size > config.max_packet_bytes)
     return KIRINO_LIMIT;
   failure = {};
   std::shared_ptr<VideoLease> image;
@@ -334,11 +340,21 @@ KirinoStatus KirinoDecoder::send(const KirinoPacket *packet) {
       return error.status == KIRINO_LIMIT ? KIRINO_AGAIN : error.status;
     }
   }
-  auto *raw = av_packet_clone(packet->native);
+  auto *raw = packet->native ? av_packet_clone(packet->native) : av_packet_alloc();
   if (!raw)
     return KIRINO_NO_MEMORY;
   std::unique_ptr<AVPacket, void (*)(AVPacket *)> owned(raw,
                                                         [](AVPacket *p) { av_packet_free(&p); });
+  if (!packet->native) {
+    // Decoders read past the payload, so copy it into padded packet storage.
+    if (av_new_packet(raw, int(size)) < 0)
+      return KIRINO_NO_MEMORY;
+    std::memcpy(raw->data, packet->view.payload, size);
+    if (packet->view.random_access)
+      raw->flags |= AV_PKT_FLAG_KEY;
+    if (packet->view.corrupt)
+      raw->flags |= AV_PKT_FLAG_CORRUPT;
+  }
   auto candidate = timestamps;
   kirino::time::TimestampOutput mapped;
   auto base = AVRational{track.time_base_num, track.time_base_den};

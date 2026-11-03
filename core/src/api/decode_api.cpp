@@ -29,7 +29,8 @@ KirinoStatus kirino_decoder_create(const KirinoTrackView *track,
     return KIRINO_AGAIN;
   if (track->codec_config_size > 1024 * 1024)
     return KIRINO_LIMIT;
-  if (!((track->kind == KIRINO_MEDIA_AUDIO && track->codec == KIRINO_CODEC_AAC) ||
+  if (!((track->kind == KIRINO_MEDIA_AUDIO &&
+         (track->codec == KIRINO_CODEC_AAC || track->codec == KIRINO_CODEC_AAC_LATM)) ||
         (track->kind == KIRINO_MEDIA_VIDEO &&
          (track->codec == KIRINO_CODEC_H264 || track->codec == KIRINO_CODEC_HEVC ||
           track->codec == KIRINO_CODEC_MPEG2VIDEO))))

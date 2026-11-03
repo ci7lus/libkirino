@@ -27,22 +27,21 @@
  static int latm_decode_audio_specific_config(struct LATMContext *latmctx,
                                               GetBitContext *gb, int asclen)
  {
-@@ -88,9 +108,13 @@ static int latm_decode_audio_specific_config(struct LATMContext *latmctx,
+@@ -88,9 +108,10 @@ static int latm_decode_audio_specific_config(struct LATMContext *latmctx,
      if (asclen == 0)
        asclen = bits_consumed;
  
-+    // A program config element can change the layout under an equal
-+    // sampling rate and channel configuration 0, so compare the whole
-+    // configuration.
-     if (!latmctx->initialized ||
-         ac->oc[1].m4ac.sample_rate != m4ac->sample_rate ||
+-    if (!latmctx->initialized ||
+-        ac->oc[1].m4ac.sample_rate != m4ac->sample_rate ||
 -        ac->oc[1].m4ac.chan_config != m4ac->chan_config) {
-+        ac->oc[1].m4ac.chan_config != m4ac->chan_config ||
-+        latm_config_differs(avctx, gb, asclen)) {
++    // Compare the whole configuration: a program config element can change
++    // the layout under an equal sampling rate and channel configuration, and
++    // an in-block PCE rewrites the decoder's channel configuration.
++    if (!latmctx->initialized || latm_config_differs(avctx, gb, asclen)) {
  
          if (latmctx->initialized) {
              av_log(avctx, AV_LOG_INFO, "audio config changed (sample_rate=%d, chan_config=%d)\n",
-@@ -112,7 +136,8 @@ static int latm_decode_audio_specific_config(struct LATMContext *latmctx,
+@@ -112,7 +133,8 @@ static int latm_decode_audio_specific_config(struct LATMContext *latmctx,
          avctx->extradata_size = esize;
          gbc = *gb;
          for (i = 0; i < esize; i++) {

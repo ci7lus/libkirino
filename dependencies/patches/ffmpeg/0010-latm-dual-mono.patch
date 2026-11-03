@@ -1,0 +1,61 @@
+--- a/libavcodec/aac/aacdec.c
++++ b/libavcodec/aac/aacdec.c
+@@ -2699,15 +2699,11 @@ static int aac_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+     return buf_size > buf_offset ? buf_consumed : buf_size;
+ }
+ 
+-#if CONFIG_AAC_LATM_DECODER
+-#include "aacdec_latm.h"
+-#endif
+-
+ #define AACDEC_FLAGS AV_OPT_FLAG_DECODING_PARAM | AV_OPT_FLAG_AUDIO_PARAM
+ #define OFF(field) offsetof(AACDecContext, field)
+ static const AVOption options[] = {
+     /**
+-     * AVOptions for Japanese DTV specific extensions (ADTS only)
++     * AVOptions for Japanese DTV specific extensions (ADTS and LATM)
+      */
+     {"dual_mono_mode", "Select the channel to decode for dual mono",
+      OFF(force_dmono_mode), AV_OPT_TYPE_INT, {.i64=-1}, -1, 2,
+@@ -2739,6 +2735,10 @@ static const AVClass decoder_class = {
+     .version    = LIBAVUTIL_VERSION_INT,
+ };
+ 
++#if CONFIG_AAC_LATM_DECODER
++#include "aacdec_latm.h"
++#endif
++
+ #if CONFIG_AAC_DECODER
+ const FFCodec ff_aac_decoder = {
+     .p.name          = "aac",
+--- a/libavcodec/aac/aacdec_latm.h
++++ b/libavcodec/aac/aacdec_latm.h
+@@ -297,6 +297,20 @@ static int latm_decode_frame(AVCodecContext *avctx, AVFrame *out,
+     if ((err = read_audio_mux_element(latmctx, &gb)))
+         return (err < 0) ? err : avpkt->size;
+ 
++    {
++        size_t jp_dualmono_size;
++        const uint8_t *jp_dualmono = av_packet_get_side_data(avpkt,
++                                         AV_PKT_DATA_JP_DUALMONO,
++                                         &jp_dualmono_size);
++        AACDecContext *ac = &latmctx->aac_ctx;
++
++        ac->dmono_mode = 0;
++        if (jp_dualmono && jp_dualmono_size > 0)
++            ac->dmono_mode = 1 + *jp_dualmono;
++        if (ac->force_dmono_mode >= 0)
++            ac->dmono_mode = ac->force_dmono_mode;
++    }
++
+     if (!latmctx->initialized) {
+         if (!avctx->extradata) {
+             *got_frame_ptr = 0;
+@@ -357,6 +371,7 @@ const FFCodec ff_aac_latm_decoder = {
+     CODEC_LONG_NAME("AAC LATM (Advanced Audio Coding LATM syntax)"),
+     .p.type          = AVMEDIA_TYPE_AUDIO,
+     .p.id            = AV_CODEC_ID_AAC_LATM,
++    .p.priv_class    = &decoder_class,
+     .priv_data_size  = sizeof(struct LATMContext),
+     .init            = latm_decode_init,
+     .close           = decode_close,

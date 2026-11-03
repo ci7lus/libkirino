@@ -10,6 +10,7 @@ extern "C" {
 #include <libavutil/channel_layout.h>
 #include <libavutil/frame.h>
 #include <libavutil/log.h>
+#include <libavutil/opt.h>
 }
 #include <atomic>
 #include <cstring>
@@ -105,7 +106,8 @@ struct Mux {
 };
 
 // One LOAS AudioMuxElement whose raw_data_block holds the given elements.
-// Elements of kind 5 write a raw PCE of front SCEs tagged by the payload bytes.
+// Elements of kind 5 write a raw PCE of front elements, one per payload byte:
+// the low nibble is the tag and 0x80 marks a CPE.
 std::vector<uint8_t> loas(const Mux &mux, const std::vector<Element> &elements,
                           size_t length_bytes = 1) {
   const auto configuration = mux.configuration;
@@ -164,7 +166,7 @@ std::vector<uint8_t> loas(const Mux &mux, const std::vector<Element> &elements,
     case 5: {
       Front front;
       for (auto tag : e.payload)
-        front.push_back({false, tag});
+        front.push_back({(tag & 0x80) != 0, uint8_t(tag & 15)});
       raw_pce(w, front, start);
       break;
     }
@@ -229,13 +231,16 @@ std::optional<std::vector<Record>> records(const AVFrame *frame) {
 struct Codec {
   AVCodecContext *context = nullptr;
 
-  explicit Codec(bool export_elements = true, const char *name = "aac_latm") {
+  explicit Codec(bool export_elements = true, const char *name = "aac_latm",
+                 const char *dual_mono = nullptr) {
     const auto *codec = avcodec_find_decoder_by_name(name);
     CHECK(codec);
     context = avcodec_alloc_context3(codec);
     CHECK(context);
     if (export_elements)
       context->export_side_data |= AV_CODEC_EXPORT_DATA_AAC_ELEMENTS;
+    if (dual_mono)
+      CHECK_EQ(av_opt_set(context->priv_data, "dual_mono_mode", dual_mono, 0), 0);
     CHECK_EQ(avcodec_open2(context, codec, nullptr), 0);
   }
 
@@ -427,6 +432,41 @@ void equal_rate_configuration_zero_change() {
   CHECK_EQ(config_changes.load(), 2u);
   av_log_set_callback(av_log_default_callback);
 }
+
+// An in-block PCE rewrites the decoder's channel configuration; repeating the
+// same nonzero in-band configuration must still not reconfigure.
+void in_block_pce_does_not_reconfigure() {
+  av_log_set_callback(count_changes);
+  config_changes = 0;
+  Codec codec;
+  for (int n = 0; n < 5; ++n) {
+    auto [status, frame] = codec.decode(loas({2}, {{5, 0, {0x80}}, {1, 0}}));
+    CHECK_EQ(status, 0);
+    CHECK(frame);
+    CHECK_EQ(frame->ch_layout.nb_channels, 2);
+  }
+  CHECK_EQ(config_changes.load(), 0u);
+  av_log_set_callback(av_log_default_callback);
+}
+
+// Dual mono carries two SCEs; the selection decides which decoded plane each
+// output channel presents.
+void dual_mono_selection() {
+  for (const char *mode : {"main", "sub", "both"}) {
+    Codec codec(false, "aac_latm", mode);
+    auto [status, frame] = codec.decode(loas({0, two_sce}, {{0, 0}, {0, 1}}));
+    CHECK_EQ(status, 0);
+    CHECK(frame);
+    CHECK_EQ(frame->ch_layout.nb_channels, 2);
+    // Each decoded plane has its own pool buffer; the selection repoints the
+    // output channels at the chosen one.
+    const std::string m(mode);
+    CHECK(frame->buf[0] && frame->buf[1]);
+    const auto *first = frame->buf[0]->data, *second = frame->buf[1]->data;
+    CHECK(frame->extended_data[0] == (m == "sub" ? second : first));
+    CHECK(frame->extended_data[1] == (m == "main" ? first : second));
+  }
+}
 } // namespace
 
 int main() {
@@ -438,8 +478,9 @@ int main() {
     flush_keeps_retained_and_starts_clean();
     raw_pce_is_reported_with_following_dse();
     equal_rate_configuration_zero_change();
-    std::cout
-        << "PASS AAC-LATM successful-block DSE/raw PCE observation and configuration change\n";
+    in_block_pce_does_not_reconfigure();
+    dual_mono_selection();
+    std::cout << "PASS AAC-LATM element observation, configuration change and dual mono\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

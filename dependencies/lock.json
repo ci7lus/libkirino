@@ -43,7 +43,11 @@
         },
         {
           "path": "dependencies/patches/ffmpeg/0009-latm-full-configuration-change.patch",
-          "sha256": "35bd9db147494dcbd82e52b5f3208017a47e43df85afbd6883119dc8487b4595"
+          "sha256": "155af82fb4cb3581ef68aa5944a4f8ee9f684e45cef106ae78ce214a85a74542"
+        },
+        {
+          "path": "dependencies/patches/ffmpeg/0010-latm-dual-mono.patch",
+          "sha256": "3dbb3f52dd7eb1d0c00e21df3d392cdf38381fbffe537190232edb81ca6068ed"
         },
         {
           "path": "dependencies/patches/ffmpeg/0013-modified-source-notices.patch",

@@ -32,7 +32,9 @@ struct MMTDemux::Impl {
   uint64_t head_epoch = 0;
 
   // One open run per track; closed runs stay visible to run_at while packets
-  // still own them, independently of their queued end events.
+  // still own them, independently of their queued end events. Packets own the
+  // Run itself, so the inventory below is only an index of the most recent
+  // closed runs: past its bound the oldest record is forgotten, not the run.
   struct Closed {
     uint64_t id;
     std::weak_ptr<Run> owner;
@@ -62,7 +64,7 @@ struct MMTDemux::Impl {
     // so a consumer that never polls stays bounded by the runs it still holds.
     std::erase_if(closed_runs, [](const auto &c) { return c.owner.expired(); });
     if (closed_runs.size() >= 256)
-      throw api::Error{KIRINO_LIMIT};
+      closed_runs.erase(closed_runs.begin());
     if (run_ends.size() >= 4096)
       run_ends.pop_front();
     auto &r = **run;
@@ -173,6 +175,8 @@ struct MMTDemux::Impl {
         first = head_components[i].get();
         out.media_origin = timing::micros(first->begin_us);
       }
+    if (!first)
+      return pending(KIRINO_RECORDING_REASON_HEAD_MISSING);
     out.reason = KIRINO_RECORDING_REASON_NO_UTC_ANCHOR;
     const auto projected = timing::project_mmt_clock(*first, history, first->begin_us);
     if (projected.state != KIRINO_PROJECTION_KNOWN)
@@ -378,11 +382,13 @@ KirinoStatus MMTDemux::next(KirinoPacket **out) {
   *out = nullptr;
   if (!impl_->parser)
     return KIRINO_INVALID_DATA;
-  if (impl_->pending) {
-    *out = impl_->pending.release();
-    return KIRINO_OK;
-  }
   return impl_->operation(false, [&] {
+    // The packet held after a byte seek is delivered under the same cancel and
+    // terminal checks as one read now.
+    if (impl_->pending) {
+      *out = impl_->pending.release();
+      return KIRINO_OK;
+    }
     std::shared_ptr<const mmt::Sample> sample;
     for (;;) {
       if (impl_->parser->selection_info().acquisition.state == KIRINO_ACQUISITION_STALE)
@@ -749,15 +755,25 @@ KirinoStatus MMTDemux::seek_byte(uint64_t requested, KirinoByteSeekResult &out) 
   impl_->pending.reset();
   // Later acquisitions are placed on the timeline of the first timed sample,
   // so read up to one when seeking straight after opening.
+  // The skipped packets are never seen by the caller, so a pre-roll that cannot
+  // reach one leaves the demux terminal rather than at an unseen position.
   for (unsigned skipped = 0; !impl_->parser->has_timeline_origin() && skipped < 4096; ++skipped) {
     KirinoPacket *head = nullptr;
     const auto read = next(&head);
-    if (read != KIRINO_OK)
+    if (read == KIRINO_AGAIN)
       return read;
+    if (read != KIRINO_OK) {
+      if (impl_->terminal == KIRINO_OK)
+        impl_->terminal = read;
+      return read;
+    }
     kirino_packet_release(head);
   }
-  if (!impl_->parser->has_timeline_origin())
+  if (!impl_->parser->has_timeline_origin()) {
+    if (impl_->terminal == KIRINO_OK)
+      impl_->terminal = KIRINO_LIMIT;
     return KIRINO_LIMIT;
+  }
   auto status = impl_->operation(false, [&] {
     const auto begin = byte_seek_begin(requested, impl_->config.max_recovery_bytes);
     const auto moved = impl_->reader.seek(int64_t(begin), KIRINO_SEEK_SET);
@@ -796,14 +812,13 @@ KirinoStatus MMTDemux::seek_byte(uint64_t requested, KirinoByteSeekResult &out) 
   return KIRINO_OK;
 }
 
+// Run ids are issued in order, so any issued id that is not open is closed,
+// whether or not the bounded inventory still lists it.
 KirinoStatus MMTDemux::seal_run(uint64_t id) {
   for (const auto &run : impl_->open_runs)
     if (run->view.run_id == id)
       return KIRINO_INVALID_DATA;
-  for (const auto &run : impl_->closed_runs)
-    if (run.id == id)
-      return KIRINO_OK;
-  return KIRINO_INVALID_DATA;
+  return id && id < impl_->next_run_id ? KIRINO_OK : KIRINO_INVALID_DATA;
 }
 
 KirinoStatus MMTDemux::poll_run_end(KirinoDemuxRunEnd &out) {
@@ -834,10 +849,12 @@ KirinoStatus MMTDemux::run_buffer_info(uint64_t id, KirinoDemuxRunBufferInfo &ou
     if (run.id == id) {
       if (const auto owner = run.owner.lock())
         return describe(*owner);
-      out = {0, 0, 0, -1, -1, 0, true, true, true};
-      return KIRINO_OK;
+      break;
     }
-  return KIRINO_INVALID_DATA;
+  if (!id || id >= impl_->next_run_id)
+    return KIRINO_INVALID_DATA;
+  out = {0, 0, 0, -1, -1, 0, true, true, true};
+  return KIRINO_OK;
 }
 
 // MMT publishes whole access units, so a run holds no buffered tail to bound.

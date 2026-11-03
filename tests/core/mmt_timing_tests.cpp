@@ -118,6 +118,7 @@ static Sample::Header timed_header(int64_t pts, int64_t dts) {
   header.pts = {pts, 60000, 77, true};
   header.dts = {dts, 60000, 77, true};
   header.source_timing = SourceTiming{100ULL << 32, pts, dts, 60000, 0, 0, 0};
+  header.source_timing->ordinal_qualified = true;
   return header;
 }
 
@@ -238,10 +239,24 @@ static void reorder_and_distinct_scopes_do_not_share_old_anchors() {
   auto after_gap = timed_header(1001, 1001);
   CHECK_EQ(clock.observe(audio, configuration, after_gap), KIRINO_OK);
   CHECK_EQ(after_gap.epoch, gap.epoch);
+  // A lost unit leaves the ordinal unproven: no descriptor time is published
+  // until a head re-qualifies the track, and both edges are discontinuities.
+  auto unqualified = timed_header(2002, 2002);
+  unqualified.source_timing->ordinal_qualified = false;
+  CHECK_EQ(clock.observe(audio, configuration, unqualified), KIRINO_OK);
+  CHECK(!unqualified.pts.valid);
+  CHECK(!unqualified.dts.valid);
+  CHECK(unqualified.discontinuity);
+  CHECK(unqualified.epoch != gap.epoch);
+  auto requalified = timed_header(3003, 3003);
+  CHECK_EQ(clock.observe(audio, configuration, requalified), KIRINO_OK);
+  CHECK(requalified.pts.valid);
+  CHECK(requalified.discontinuity);
+  CHECK(requalified.epoch != unqualified.epoch);
   configuration.revision = 2;
-  auto reconfigured = timed_header(2002, 2002);
+  auto reconfigured = timed_header(4004, 4004);
   CHECK_EQ(clock.observe(audio, configuration, reconfigured), KIRINO_OK);
-  CHECK(reconfigured.epoch != gap.epoch);
+  CHECK(reconfigured.epoch != requalified.epoch);
   CHECK(reconfigured.discontinuity);
   configuration.service = {{121}, 2};
   Clock::TrackState another_service;

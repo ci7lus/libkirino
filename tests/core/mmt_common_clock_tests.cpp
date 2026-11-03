@@ -10,6 +10,7 @@
 #include "timing/mmt_clock_journal.hpp"
 #include "ts_fixture.hpp"
 #include <iostream>
+#include <set>
 using namespace kirino;
 using Bytes = std::vector<uint8_t>;
 
@@ -660,27 +661,92 @@ void head_loss_duplicate_and_real_reacquisition() {
   auto missing = h.next();
   CHECK(!missing->header.source_timing->ordinal_qualified);
   CHECK(!h.bind(*missing));
+  CHECK(!missing->header.pts.valid);
+  CHECK(!missing->header.dts.valid);
   h.feed(media(2));
   auto head = h.next();
   CHECK(h.bind(*head));
   CHECK_EQ(head->header.source_timing->access_unit_index, 0u);
+  CHECK(head->header.pts.valid);
+  CHECK(head->header.discontinuity);
   auto duplicate = media(2);
   append(duplicate, media(3, false));
   h.feed(duplicate);
   auto second = h.next();
   CHECK_EQ(second->header.source_timing->access_unit_index, 1u);
   CHECK(h.bind(*second));
+  CHECK(second->header.pts.valid);
+  CHECK(!second->header.discontinuity);
+  // Packet 4 is lost, so the unit counted as index 2 may really be index 3:
+  // its descriptor time is withheld rather than inferred.
   h.feed(media(5, false));
   auto gap = h.next();
   CHECK(!gap->header.source_timing->ordinal_qualified);
   CHECK(!h.bind(*gap));
+  CHECK(!gap->header.pts.valid);
+  CHECK(!gap->header.dts.valid);
+  CHECK(gap->header.discontinuity);
   h.feed(media(6));
   auto reacquired = h.next();
   CHECK(h.bind(*reacquired));
   CHECK_EQ(reacquired->header.source_timing->access_unit_index, 0u);
+  CHECK(reacquired->header.pts.valid);
+  CHECK(reacquired->header.discontinuity);
   CHECK(!h.bind(*head));
   CHECK(head->header.source_timing->ordinal_qualified);
   CHECK_EQ(head->header.source_timing->access_unit_index, 0u);
+}
+
+// Every lost unit and every re-qualifying head starts a new run. Packets keep
+// owning closed runs well past the bounded inventory without ending playback.
+void frequent_head_loss_outlives_the_closed_run_inventory() {
+  auto wire = headers();
+  uint32_t sequence = 1;
+  for (unsigned cycle = 0; cycle < 200; ++cycle) {
+    append(wire, media(sequence, true));
+    append(wire, media(sequence + 2, false));
+    sequence += 3;
+  }
+  input_test::pad_tlv(wire);
+  fixture::MemorySource memory(wire);
+  auto source = memory.source();
+  KirinoDemux *opened = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, nullptr, &opened), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(opened, kirino_demux_destroy);
+  std::vector<std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)>> held;
+  std::set<uint64_t> runs;
+  KirinoPacket *raw_packet = nullptr;
+  KirinoStatus status;
+  while ((status = kirino_demux_next(opened, &raw_packet)) == KIRINO_OK) {
+    held.emplace_back(raw_packet, kirino_packet_release);
+    const auto &view = *kirino_packet_view(raw_packet);
+    const auto *run = kirino_packet_run(raw_packet);
+    CHECK(run);
+    runs.insert(run->run_id);
+    if (!view.random_access) {
+      CHECK(!view.pts.valid);
+      CHECK(!view.dts.valid);
+      CHECK(view.discontinuity);
+    } else
+      CHECK(view.pts.valid);
+  }
+  CHECK_EQ(status, KIRINO_END);
+  CHECK_EQ(held.size(), 400u);
+  CHECK(runs.size() > 300u);
+  CHECK(kirino_demux_run_count(opened) <= 256u);
+  // The oldest run left the inventory but stays closed and owned by its packet.
+  const auto *oldest = kirino_packet_run(held.front().get());
+  CHECK_EQ(oldest->run_id, *runs.begin());
+  KirinoDemuxRunBufferInfo info{};
+  CHECK_EQ(kirino_demux_run_buffer_info(opened, oldest->run_id, &info), KIRINO_OK);
+  CHECK(info.input_closed);
+  CHECK_EQ(kirino_demux_seal_run(opened, oldest->run_id), KIRINO_OK);
+  CHECK_EQ(kirino_demux_seal_run(opened, *runs.rbegin() + 1), KIRINO_INVALID_DATA);
+  size_t ends = 0;
+  KirinoDemuxRunEnd end{};
+  while (kirino_demux_poll_run_end(opened, &end) == KIRINO_OK)
+    ++ends;
+  CHECK_EQ(ends, runs.size());
 }
 
 void current_roster_and_no_plt_authority() {
@@ -980,6 +1046,8 @@ int main(int argc, char **argv) {
     actual_binding_and_owner_budget();
     std::cerr << "head qualification\n";
     head_loss_duplicate_and_real_reacquisition();
+    std::cerr << "run churn\n";
+    frequent_head_loss_outlives_the_closed_run_inventory();
     std::cerr << "authority\n";
     current_roster_and_no_plt_authority();
     optional_clock_refusal_recovers_without_pinning_catalog_history();

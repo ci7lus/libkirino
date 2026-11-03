@@ -126,7 +126,11 @@ typedef struct {
  * are used. */
 /* Fixed worker inventory, without I/O or allocation. Includes open bindings
  * and closed bindings still owned by compressed packets. A run_at view's codec
- * bytes are borrowed until the next inventory query or demux mutation. */
+ * bytes are borrowed until the next inventory query or demux mutation.
+ * MMT lists only the 256 most recently closed bindings; an older one stays
+ * valid on the packets that own it, and seal_run and run_buffer_info still
+ * report it as closed. MMT queues at most 4096 unpolled run ends and drops the
+ * oldest beyond that, so a consumer must poll while it reads packets. */
 size_t kirino_demux_run_count(KirinoDemux *);
 KirinoStatus kirino_demux_run_at(KirinoDemux *, size_t index, KirinoDemuxRunView *);
 /* Saturated cumulative discarded late payload, including closed bindings

@@ -1185,20 +1185,33 @@ struct Parser::Impl final : aribtlv::Sink {
       timing.timescale = source.timescale;
       timing.applied_leap_correction = source.applied_leap_correction;
       if (const auto point = native_decode_point(timing);
-          point && point->timescale && header.dts.timescale > 0) {
-        const auto seconds = int64_t(point->ntp >> 32);
-        const auto fraction = int64_t(((point->ntp & 0xffffffffu) * 1000000u) >> 32);
-        const auto absolute =
-            seconds * 1000000 + fraction + point->ticks * 1000000 / int64_t(point->timescale);
-        const auto origin = absolute - header.dts.value * 1000000 / header.dts.timescale;
-        if (!timeline_origin_us)
-          timeline_origin_us = origin;
-        acquisition_shift_us = origin - *timeline_origin_us;
+          point && point->timescale && header.dts.valid && header.dts.timescale > 0) {
+        // Wide arithmetic: descriptor ticks and timescales are wire values. An
+        // origin outside int64 microseconds is not seeded at all.
+        using Wide = __int128;
+        const auto seconds = Wide(point->ntp >> 32);
+        const auto fraction = Wide(((point->ntp & 0xffffffffu) * 1000000u) >> 32);
+        const auto origin = seconds * 1000000 + fraction +
+                            Wide(point->ticks) * 1000000 / point->timescale -
+                            Wide(header.dts.value) * 1000000 / header.dts.timescale;
+        const auto base = timeline_origin_us ? Wide(*timeline_origin_us) : origin;
+        if (origin >= INT64_MIN && origin <= INT64_MAX && origin - base >= INT64_MIN &&
+            origin - base <= INT64_MAX) {
+          if (!timeline_origin_us)
+            timeline_origin_us = int64_t(origin);
+          acquisition_shift_us = int64_t(origin - base);
+        }
       }
     }
     const auto shift = [&](KirinoTime &t) {
-      if (t.valid && acquisition_shift_us && *acquisition_shift_us)
-        t.value += *acquisition_shift_us * t.timescale / 1000000;
+      if (!t.valid || !acquisition_shift_us || !*acquisition_shift_us)
+        return;
+      const auto value =
+          __int128(t.value) + __int128(*acquisition_shift_us) * t.timescale / 1000000;
+      if (t.timescale <= 0 || value < INT64_MIN || value > INT64_MAX)
+        t.valid = false;
+      else
+        t.value = int64_t(value);
     };
     shift(header.pts);
     shift(header.dts);

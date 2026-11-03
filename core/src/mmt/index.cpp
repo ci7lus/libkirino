@@ -439,7 +439,11 @@ KirinoStatus Index::resolve(const KirinoResumeRequest &request, KirinoInput &inp
     auto metadata = budget_.reserve(StorageKind::index, metadata_bytes);
     std::vector<Witness> expected;
     expected.reserve(maximum_witnesses);
+    // The primary parser withdraws its information once cancelled or failed,
+    // which can happen between the authority checks above and here.
     const auto root = primary.information();
+    if (!root || !root->inventory)
+      fail(KIRINO_CANCELLED, KIRINO_RESUME_CANCELLED);
     uint64_t parse_end = *chosen->header.parse_dependency_end, raw_begin = chosen->raw_begin,
              raw_end = chosen->raw_end;
     const auto add = [&](const Witness &w) {
@@ -613,6 +617,8 @@ KirinoStatus Index::resolve(const KirinoResumeRequest &request, KirinoInput &inp
               digest(*actual, &operation) != w.digest)
             fail(KIRINO_SOURCE_CHANGED, KIRINO_RESUME_CHANGED);
           const auto replay_root = replay.information();
+          if (!replay_root)
+            fail(KIRINO_AGAIN, KIRINO_RESUME_BOOTSTRAP);
           bool flow = !w.has_flow;
           for (const auto &e : replay_root->flows)
             if (e->context == w.configuration->data.transport.service.context && e->flow == w.flow)

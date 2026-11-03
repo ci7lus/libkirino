@@ -86,8 +86,12 @@ KirinoStatus Clock::observe(TrackState &state, const TrackConfiguration::Descrip
     stamp(header, epoch_);
     return KIRINO_OK;
   }
-  const auto point =
-      header.source_timing ? native_decode_point(*header.source_timing) : std::nullopt;
+  // An access unit whose ordinal within its MPU is no longer proven (a lost
+  // packet or unit since the MPU head) cannot take a descriptor offset: until
+  // the next head re-qualifies the track it is treated as having no source time.
+  const auto point = header.source_timing && header.source_timing->ordinal_qualified
+                         ? native_decode_point(*header.source_timing)
+                         : std::nullopt;
   const bool same_generation = state.epoch_ == epoch_;
   bool changed = received_av_ && (header.discontinuity ||
                                   service_.source.value != configuration.service.source.value ||

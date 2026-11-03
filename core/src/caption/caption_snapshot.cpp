@@ -151,7 +151,10 @@ KirinoStatus KirinoCaption::select(const KirinoCaptionSelection &selection, Kiri
   v.state = state.catalog.observed || b62 ? KIRINO_CAPTION_PENDING : KIRINO_CAPTION_UNOBSERVED;
   out.max_image_bytes = config.max_image_bytes;
   out.max_regions = config.max_regions;
-  unsigned tag = selection.has_language_tag         ? selection.language_tag
+  // B62 has no B24 management tags; its one timeline is tag 0 whatever the
+  // selection names.
+  unsigned tag = b62                                ? 0
+                 : selection.has_language_tag       ? selection.language_tag
                  : state.catalog.selected_tag_valid ? state.catalog.selected_tag
                                                     : 0;
   v.language_tag = uint8_t(tag);

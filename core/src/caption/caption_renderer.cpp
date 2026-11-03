@@ -5,6 +5,12 @@
 #include <limits>
 using namespace aribcaption;
 
+namespace {
+// An SVG background or font is parsed whole before use; larger sources are
+// refused rather than parsed.
+constexpr size_t kMaxSVGBytes = 1024 * 1024;
+} // namespace
+
 KirinoStatus KirinoCaptionRenderer::set_fonts(const KirinoCaptionFonts &fonts) {
   auto copy = [](KirinoCaptionFontList list, FontList &out) {
     if (list.family_count > 16 || (list.family_count && !list.families))
@@ -117,13 +123,19 @@ KirinoStatus KirinoCaptionRenderer::render(const KirinoCaptionSnapshot &snapshot
     estimate += size_t(bytes);
   }
   // B62 background images shown at this cue add their scaled boxes to the
-  // output, and a PNG is first decoded at its own size.
+  // output, a PNG is first decoded at its own size and an SVG is parsed from
+  // its bounded source. Font faces are loaded from their resources.
   const auto &b62 = snapshot.document->b62;
   size_t images = caption.regions.size(), transient = 0;
+  auto add_transient = [&](uint64_t bytes) {
+    if (bytes > image_limit || transient > image_limit - bytes)
+      return false;
+    transient += size_t(bytes);
+    return true;
+  };
   if (b62) {
     for (const auto &image : b62->value->background_images()) {
-      if (!image.source.resolved || image.begin_pts == PTS_NOPTS || image.begin_pts > caption.pts ||
-          (image.end_pts && caption.pts >= *image.end_pts))
+      if (!kirino::caption::b62_background_shown(image, caption.pts))
         continue;
       const auto &box = image.layout_box;
       if (box.width < 0 || box.height < 0)
@@ -147,20 +159,45 @@ KirinoStatus KirinoCaptionRenderer::render(const KirinoCaptionSnapshot &snapshot
         const auto pw = be32(16), ph = be32(20);
         if (pw > 16384 || ph > 16384) // the dependency's dimension bound
           return KIRINO_INVALID_DATA;
-        auto decoded = pw * ph * 4;
-        if (decoded > image_limit || transient > image_limit - decoded)
+        if (!add_transient(pw * ph * 4))
           return KIRINO_LIMIT;
-        transient += size_t(decoded);
+      } else {
+        const auto *svg = blob.bytes.get();
+        if (!svg)
+          return KIRINO_INVALID_DATA;
+        if (svg->size() > kMaxSVGBytes || !add_transient(svg->size()))
+          return KIRINO_LIMIT;
       }
     }
+    for (const auto &face : b62->value->font_faces())
+      for (const auto &source : face.sources) {
+        const auto &blob = source.resource.resolved;
+        if (!blob || !blob->bytes ||
+            (blob->kind != B62ResourceKind::kWOFFFont && blob->kind != B62ResourceKind::kSVGFont))
+          continue;
+        // A WOFF font is decoded to its declared sfnt size (WOFF 1.0 header
+        // totalSfntSize); an SVG font is parsed from its source.
+        const auto &font = *blob->bytes;
+        uint64_t bytes = font.size();
+        if (blob->kind == B62ResourceKind::kWOFFFont) {
+          if (font.size() < 20)
+            continue;
+          bytes += uint64_t(font[16]) << 24 | uint64_t(font[17]) << 16 | uint64_t(font[18]) << 8 |
+                   uint64_t(font[19]);
+        } else if (bytes > kMaxSVGBytes) {
+          return KIRINO_LIMIT;
+        }
+        if (!add_transient(bytes))
+          return KIRINO_LIMIT;
+      }
     if (transient > image_limit - estimate)
       return KIRINO_LIMIT;
   }
-  // The renderer holds the shared sidecar, not a copy; its font and image
-  // caches derive from the sidecar's resources and are bounded by them.
+  // The renderer copies the submitted cue but holds the shared sidecar, which
+  // the store already charges once; only the cue copy and the transient
+  // decode workspace are charged here.
   auto workspace = std::make_unique<kirino::caption::Charge>(
-      budget, snapshot.document->reservation->documents + (b62 ? b62->reservation->documents : 0),
-      0, estimate + transient);
+      budget, snapshot.document->reservation->documents, 0, estimate + transient);
   out.payload_reservation = std::make_unique<kirino::caption::Charge>(
       budget, 2 * images * (sizeof(KirinoCaptionRegionView) + sizeof(Image)), 0, estimate);
 

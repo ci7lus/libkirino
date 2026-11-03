@@ -45,6 +45,8 @@ KirinoStatus kirino_caption_feed_at(KirinoCaption *c, const KirinoPacket *p,
                   [c](KirinoStatus) noexcept {
                     for (auto &decoder : c->decoders)
                       decoder.reset();
+                    if (c->b62)
+                      c->b62->Reset();
                     c->state.assembly.discard();
                   });
 }

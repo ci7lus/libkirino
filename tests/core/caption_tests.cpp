@@ -1644,8 +1644,16 @@ struct Unit {
   KirinoPacket packet;
 };
 
+// ARIB STD-B60 subtitle OPM/TMD of the unit. TMD 8 places TTML times from
+// the MPU presentation time, here the packet PTS.
+struct Timing {
+  uint8_t operation_mode = 1, timing_mode = 8;
+  std::optional<int64_t> reference_start;
+  bool has_pts = true, has_subtitle = true;
+};
+
 std::unique_ptr<Unit> unit(const std::string &ttml, std::vector<Resource> resources = {},
-                           int64_t pts = 0) {
+                           int64_t pts = 0, Timing timing = {}) {
   auto u = std::make_unique<Unit>();
   kirino::mmt::TrackConfiguration::View view{};
   auto &d = view.description;
@@ -1660,8 +1668,10 @@ std::unique_ptr<Unit> unit(const std::string &ttml, std::vector<Resource> resour
   d.time_base_num = 1;
   d.time_base_den = 1000;
   kirino::mmt::SubtitleConfiguration subtitle{};
-  subtitle.operation_mode = 1; // segment
-  d.subtitle = subtitle;
+  subtitle.operation_mode = timing.operation_mode;
+  subtitle.timing_mode = timing.timing_mode;
+  if (timing.has_subtitle)
+    d.subtitle = subtitle;
   view.context = kirino::mmt::HcfbContext{1};
   const std::array<uint8_t, 2> package{0, 3}, asset{0, 4};
   view.package = package;
@@ -1672,7 +1682,11 @@ std::unique_ptr<Unit> unit(const std::string &ttml, std::vector<Resource> resour
   header.track = d.track;
   header.configuration_revision = 1;
   header.epoch = 3;
-  header.pts = {pts, 1000, 3, true};
+  header.pts = {pts, 1000, 3, timing.has_pts};
+  if (timing.has_subtitle)
+    header.subtitle_timing_mode = timing.timing_mode;
+  if (timing.reference_start)
+    header.subtitle_reference_start_pts = KirinoTime{*timing.reference_start, 1000, 3, true};
   std::vector<kirino::mmt::Sample::ResourceView> views;
   for (const auto &r : resources)
     views.push_back({r.subsample, r.data_type, r.bytes});
@@ -1683,7 +1697,7 @@ std::unique_ptr<Unit> unit(const std::string &ttml, std::vector<Resource> resour
   auto &p = u->packet.view;
   p.codec = KIRINO_CODEC_B62;
   p.epoch = 0;
-  p.pts = {pts, 1000, 0, true};
+  p.pts = {pts, 1000, 0, timing.has_pts};
   p.payload = u->sample->payload.data();
   p.payload_size = u->sample->payload.size();
   u->packet.mmt_sample = u->sample;
@@ -1901,6 +1915,191 @@ static void b62_external_references_are_refused() {
     CHECK(doc->caption->text.find("localhost") == std::string::npos);
 }
 
+// The subtitle configuration's OPM and TMD place a document's TTML times; an
+// unsupported or reserved mode, or a missing time origin, refuses the document
+// instead of placing it at a guessed time.
+static void b62_timing_modes_place_or_refuse_documents() {
+  const auto ttml = b62::head + R"(ttp:extent="1920px 1080px">
+ <body><div><p begin="1s" end="2s">字幕</p></div></body></tt>)";
+
+  struct Case {
+    const char *name;
+    b62::Timing timing;
+    KirinoStatus status;
+    int64_t start;
+  };
+
+  // The document arrives at 10 s; with a 9.5 s reference start its cue at
+  // TTML 1 s lies after the document, as the decoder drops elapsed scenes.
+  const Case cases[] = {
+      {"reference start", {1, 2, 9500}, KIRINO_OK, 10500},
+      {"live reference start", {0, 2, 9500}, KIRINO_OK, 10500},
+      {"program reference start", {2, 2, 9500}, KIRINO_OK, 10500},
+      {"MPU timestamp", {1, 8}, KIRINO_OK, 11000},
+      {"no timing", {1, 15}, KIRINO_OK, 10000},
+      {"reference start missing", {1, 2}, KIRINO_INVALID_DATA, 0},
+      {"UTC", {1, 0, 9500}, KIRINO_UNSUPPORTED, 0},
+      {"reserved TMD", {1, 1, 9500}, KIRINO_UNSUPPORTED, 0},
+      {"reserved OPM", {3, 2, 9500}, KIRINO_UNSUPPORTED, 0},
+      {"no subtitle configuration", {1, 8, {}, true, false}, KIRINO_UNSUPPORTED, 0},
+      {"no document PTS", {1, 8, {}, false}, KIRINO_INVALID_DATA, 0},
+  };
+  for (const auto &c : cases) {
+    std::cerr << "B62 timing " << c.name << '\n';
+    auto u = b62::unit(ttml, {}, 10000, c.timing);
+    auto store = b62::store();
+    CHECK_EQ(kirino_caption_feed_at(store.get(), &u->packet, nullptr), c.status);
+    const auto &items = store->timeline[0];
+    if (c.status != KIRINO_OK) {
+      CHECK(items.empty());
+      CHECK_EQ(b62::state(store.get(), 11500), KIRINO_CAPTION_PENDING);
+      continue;
+    }
+    CHECK(!items.empty());
+    CHECK_EQ(items.front()->caption->pts, c.start);
+    auto s = b62::select(store.get(), c.start + 500);
+    const auto &v = *kirino_caption_snapshot_view(s.get());
+    CHECK_EQ(v.state, KIRINO_CAPTION_AVAILABLE);
+    CHECK(std::string(v.text, v.text_size) == "字幕");
+    // Without document timing a cue lasts until another document replaces it.
+    CHECK_EQ(v.end.valid, c.timing.timing_mode != 15);
+    CHECK_EQ(b62::state(store.get(), c.start - 1), KIRINO_CAPTION_ABSENT);
+  }
+}
+
+// A B24 management language tag names nothing in a B62 store, whose one
+// timeline serves every selection.
+static void b62_selection_ignores_b24_language_tag() {
+  auto u = b62::unit(b62::head + R"(ttp:extent="1920px 1080px">
+ <body><div><p begin="0s" end="2s">字幕</p></div></body></tt>)");
+  auto c = b62::store();
+  CHECK_EQ(kirino_caption_feed_at(c.get(), &u->packet, nullptr), KIRINO_OK);
+  for (uint8_t tag : {0, 1, 3, 7}) {
+    KirinoCaptionSelection selection{};
+    selection.has_language_tag = true;
+    selection.language_tag = tag;
+    KirinoCaptionSnapshot *raw = nullptr;
+    CHECK_EQ(kirino_caption_select(c.get(), &selection, {500, 1000, 0, true}, &raw), KIRINO_OK);
+    b62::Snapshot s(raw, kirino_caption_snapshot_release);
+    const auto &v = *kirino_caption_snapshot_view(s.get());
+    CHECK_EQ(v.state, KIRINO_CAPTION_AVAILABLE);
+    CHECK_EQ(v.language_tag, 0);
+    CHECK(std::string(v.text, v.text_size) == "字幕");
+  }
+}
+
+namespace b62 {
+uint32_t crc32(const uint8_t *data, size_t size) {
+  uint32_t crc = 0xffffffffu;
+  for (size_t i = 0; i < size; ++i) {
+    crc ^= data[i];
+    for (int k = 0; k < 8; ++k)
+      crc = crc & 1 ? 0xedb88320u ^ (crc >> 1) : crc >> 1;
+  }
+  return ~crc;
+}
+
+// blue_png with a private ancillary chunk of the given size after IHDR.
+Bytes padded_png(size_t padding) {
+  Bytes chunk{uint8_t(padding >> 24),
+              uint8_t(padding >> 16),
+              uint8_t(padding >> 8),
+              uint8_t(padding),
+              'p',
+              'r',
+              'V',
+              't'};
+  chunk.resize(chunk.size() + padding, 0x5a);
+  const auto crc = crc32(chunk.data() + 4, chunk.size() - 4);
+  for (int shift : {24, 16, 8, 0})
+    chunk.push_back(uint8_t(crc >> shift));
+  Bytes png(blue_png.begin(), blue_png.begin() + 33);
+  png.insert(png.end(), chunk.begin(), chunk.end());
+  png.insert(png.end(), blue_png.begin() + 33, blue_png.end());
+  return png;
+}
+} // namespace b62
+
+// Rendering charges only the cue copy and transient decode workspace: the
+// shared sidecar is already held once by the store, so a sidecar near the
+// budget does not keep its own cues from rendering.
+static void b62_large_sidecar_renders_within_budget() {
+  KirinoCaptionBudget *budget = nullptr;
+  CHECK_EQ(kirino_caption_budget_create(nullptr, &budget), KIRINO_OK);
+  std::unique_ptr<KirinoCaptionBudget, decltype(&kirino_caption_budget_release)> owned(
+      budget, kirino_caption_budget_release);
+  auto u = b62::unit(b62::head + R"(ttp:extent="1920px 1080px">
+ <head><layout><region xml:id="box" tts:origin="10px 20px" tts:extent="20px 10px"/></layout></head>
+ <body><div><p begin="0s" end="2s">字幕</p>
+  <div region="box" begin="5s" end="6s" smpte:backgroundImage="subt://1"/></div></body></tt>)",
+                     {{1, 1, b62::padded_png(2 * 1024 * 1024)}});
+  auto c = b62::store(budget);
+  CHECK_EQ(kirino_caption_feed_at(c.get(), &u->packet, nullptr), KIRINO_OK);
+  const auto sidecar = c->timeline[0].front()->b62;
+  CHECK(sidecar);
+  const auto sidecar_bytes = sidecar->reservation->documents;
+  CHECK_GT(sidecar_bytes, 2u * 1024 * 1024);
+  // Leave less headroom than the sidecar itself.
+  budget->limits.max_document_bytes =
+      kirino_caption_budget_usage(budget).document_bytes + sidecar_bytes / 2;
+  auto s = b62::select(c.get(), 500);
+  CHECK_EQ(kirino_caption_snapshot_view(s.get())->state, KIRINO_CAPTION_AVAILABLE);
+  Image image(nullptr, kirino_caption_image_release);
+  CHECK_EQ(b62::render(s.get(), 1920, 1080, image), KIRINO_OK);
+  CHECK_GT(kirino_caption_image_view(image.get())->region_count, 0u);
+}
+
+// A re-sent document neither restores cues that advance reclaimed nor
+// changes the content revision; a cue that differs only in geometry or
+// sidecar is new content and is selected over the one at its start.
+static void b62_duplicates_compare_geometry_sidecar_and_history() {
+  auto document = [](const std::string &origin, const std::string &extra = {}) {
+    return b62::head + R"(ttp:extent="1920px 1080px">
+ <head><layout><region xml:id="r" tts:origin=")" +
+           origin +
+           R"(" tts:extent="1700px 300px"/></layout></head>
+ <body><div>
+  <p region="r" begin="0s" end="2s"><span xml:id="base">本文</span><span arib-tt:ruby="base">ほんぶん</span></p>
+  <p region="r" begin="2s" end="4s">次の字幕</p>)" +
+           extra + R"(
+ </div></body></tt>)";
+  };
+  auto first = b62::unit(document("100px 700px"));
+  auto c = b62::store();
+  CHECK_EQ(kirino_caption_feed_at(c.get(), &first->packet, nullptr), KIRINO_OK);
+  const auto &items = c->timeline[0];
+  const auto count = items.size();
+  CHECK_GT(count, 1u);
+  CHECK_EQ(kirino_caption_advance(c.get(), {2500, 1000, 0, true}), KIRINO_OK);
+  const auto kept = items.size();
+  CHECK_GT(count, kept);
+  const auto revision = c->content_revision;
+  const auto retained = c->retained;
+  CHECK_EQ(kirino_caption_feed_at(c.get(), &first->packet, nullptr), KIRINO_OK);
+  CHECK_EQ(items.size(), kept);
+  CHECK_EQ(c->content_revision, revision);
+  CHECK_EQ(c->retained, retained);
+  // The same cues moved elsewhere, or sharing a sidecar with another
+  // background, are a new document.
+  const std::string background =
+      R"(<div region="r" begin="5s" end="6s" smpte:backgroundImage="subt://1"/>)";
+  for (const auto &[origin, extra] :
+       {std::pair<std::string, std::string>{"100px 500px", ""},
+        std::pair<std::string, std::string>{"100px 700px", background}}) {
+    auto changed = b62::unit(document(origin, extra), {{1, 1, b62::blue_png}});
+    auto fresh = b62::store();
+    CHECK_EQ(kirino_caption_feed_at(fresh.get(), &first->packet, nullptr), KIRINO_OK);
+    const auto before = fresh->timeline[0].size();
+    const auto newest = fresh->serial;
+    const auto at = fresh->content_revision;
+    CHECK_EQ(kirino_caption_feed_at(fresh.get(), &changed->packet, nullptr), KIRINO_OK);
+    CHECK_GT(fresh->timeline[0].size(), before);
+    CHECK_GT(fresh->content_revision, at);
+    auto s = b62::select(fresh.get(), 500);
+    CHECK_GT(s->document->serial, newest);
+  }
+}
+
 int main() {
   int failures = 0;
   for (auto &[name, test] : std::vector<std::pair<const char *, std::function<void()>>>{
@@ -1967,7 +2166,13 @@ int main() {
            {"b62_ruby_sidecar_is_shared_and_charged_once",
             b62_ruby_sidecar_is_shared_and_charged_once},
            {"b62_background_image_only_cues_render", b62_background_image_only_cues_render},
-           {"b62_external_references_are_refused", b62_external_references_are_refused}}) {
+           {"b62_external_references_are_refused", b62_external_references_are_refused},
+           {"b62_timing_modes_place_or_refuse_documents",
+            b62_timing_modes_place_or_refuse_documents},
+           {"b62_selection_ignores_b24_language_tag", b62_selection_ignores_b24_language_tag},
+           {"b62_large_sidecar_renders_within_budget", b62_large_sidecar_renders_within_budget},
+           {"b62_duplicates_compare_geometry_sidecar_and_history",
+            b62_duplicates_compare_geometry_sidecar_and_history}}) {
     try {
       test();
       std::cout << "PASS " << name << '\n';

@@ -2,6 +2,7 @@
 #pragma once
 #include "b24_context.hpp"
 #include "caption_budget.hpp"
+#include "mmt/sample.hpp"
 #include <aribcaption/b62_decoder.hpp>
 #include <aribcaption/context.hpp>
 #include <aribcaption/decoder.hpp>
@@ -35,7 +36,9 @@ bool milliseconds(KirinoTime, int64_t &) noexcept;
 size_t charge(const aribcaption::Caption &, int32_t max_width = 1920,
               int32_t max_height = 1080) noexcept;
 size_t charge(const aribcaption::B62DocumentSidecar &) noexcept;
-// True when a resolved background image of the sidecar is shown at pts.
+// True when a background image resolved to a PNG or SVG image is shown at pts.
+bool b62_background_shown(const aribcaption::B62BackgroundImage &, int64_t pts) noexcept;
+// True when any background image of the sidecar is shown at pts.
 bool b62_background_at(const aribcaption::B62DocumentSidecar &, int64_t pts) noexcept;
 } // namespace kirino::caption
 
@@ -100,6 +103,8 @@ struct KirinoCaption {
   aribcaption::Context context;
   std::array<std::unique_ptr<aribcaption::Decoder>, 8> decoders;
   std::unique_ptr<aribcaption::B62Decoder> b62;
+  // The subtitle configuration the B62 decoder state was built under.
+  std::optional<kirino::mmt::SubtitleConfiguration> b62_subtitle;
   kirino_b24::State state;
   std::array<std::deque<std::shared_ptr<const kirino::caption::Document>>, 8> timeline;
   std::deque<Pending> pending;

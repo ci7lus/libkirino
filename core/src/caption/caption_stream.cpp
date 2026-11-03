@@ -118,15 +118,17 @@ size_t charge(const B62DocumentSidecar &sidecar) noexcept {
   return overflow ? SIZE_MAX : total;
 }
 
+bool b62_background_shown(const B62BackgroundImage &image, int64_t pts) noexcept {
+  return image.source.resolved &&
+         (image.source.resolved->kind == B62ResourceKind::kPNGImage ||
+          image.source.resolved->kind == B62ResourceKind::kSVGImage) &&
+         image.begin_pts != PTS_NOPTS && image.begin_pts <= pts &&
+         (!image.end_pts || pts < *image.end_pts);
+}
+
 bool b62_background_at(const B62DocumentSidecar &sidecar, int64_t pts) noexcept {
-  for (const auto &image : sidecar.background_images())
-    if (image.source.resolved &&
-        (image.source.resolved->kind == B62ResourceKind::kPNGImage ||
-         image.source.resolved->kind == B62ResourceKind::kSVGImage) &&
-        image.begin_pts != PTS_NOPTS && image.begin_pts <= pts &&
-        (!image.end_pts || pts < *image.end_pts))
-      return true;
-  return false;
+  return std::any_of(sidecar.background_images().begin(), sidecar.background_images().end(),
+                     [&](const auto &image) { return b62_background_shown(image, pts); });
 }
 } // namespace kirino::caption
 
@@ -153,6 +155,131 @@ const char *b62_mime_type(uint8_t data_type) noexcept {
   default:
     return nullptr;
   }
+}
+
+// Maps the ARIB STD-B60 subtitle OPM and TMD to decoder options. OPM 0, 1
+// and 2 are live, segment and program; 3 is reserved. TMD selects the origin
+// of the document's TTML times:
+//   2  reference_start_time, carried as the sample's subtitle reference start;
+//   8  the MPU presentation time, which is the document's own PTS;
+//   15 none: each document shows from its PTS until another replaces it.
+// TMD 0 (UTC) needs a wall-clock mapping of TTML clock times the store does
+// not have; it and reserved values are refused rather than placed at a
+// guessed time. A document without its own PTS has no placement either.
+KirinoStatus b62_options(const kirino::mmt::SubtitleConfiguration &subtitle,
+                         const kirino::mmt::Sample::Header &header, KirinoTime pts,
+                         B62DecodeOptions &options) {
+  switch (subtitle.operation_mode) {
+  case 0:
+    options.operation_mode = B62OperationMode::kLive;
+    break;
+  case 1:
+    options.operation_mode = B62OperationMode::kSegment;
+    break;
+  case 2:
+    options.operation_mode = B62OperationMode::kProgram;
+    break;
+  default:
+    return KIRINO_UNSUPPORTED;
+  }
+  const auto mode = header.subtitle_timing_mode.value_or(subtitle.timing_mode);
+  if (mode != 2 && mode != 8 && mode != 15)
+    return KIRINO_UNSUPPORTED;
+  int64_t ms = 0;
+  if (!kirino::caption::milliseconds(pts, ms))
+    return KIRINO_INVALID_DATA;
+  options.document_pts = ms;
+  if (mode == 2) {
+    if (!header.subtitle_reference_start_pts ||
+        !kirino::caption::milliseconds(*header.subtitle_reference_start_pts, ms))
+      return KIRINO_INVALID_DATA;
+    options.time_base_pts = ms;
+  } else if (mode == 8) {
+    options.time_base_pts = options.document_pts;
+  } else {
+    options.ignore_document_timing = true;
+  }
+  return KIRINO_OK;
+}
+
+bool same_bytes(const std::shared_ptr<const B62ResourceBlob> &a,
+                const std::shared_ptr<const B62ResourceBlob> &b) {
+  if (!a || !b)
+    return !a && !b;
+  if (a->kind != b->kind || a->mime_type != b->mime_type || !a->bytes != !b->bytes)
+    return false;
+  return a->bytes == b->bytes || !a->bytes || *a->bytes == *b->bytes;
+}
+
+// Equal presentation content of two sidecars: ruby, font faces, audio and
+// background images with their resolved resources.
+bool same_sidecar(const B62DocumentSidecar *a, const B62DocumentSidecar *b) {
+  if (!a || !b)
+    return !a && !b;
+  if (a == b)
+    return true;
+  const auto &ra = a->ruby_associations(), &rb = b->ruby_associations();
+  if (!std::equal(ra.begin(), ra.end(), rb.begin(), rb.end(), [](auto &x, auto &y) {
+        return x.annotation_id == y.annotation_id && x.target_id == y.target_id &&
+               x.annotation_text == y.annotation_text && x.target_text == y.target_text;
+      }))
+    return false;
+  const auto &fa = a->font_faces(), &fb = b->font_faces();
+  if (!std::equal(fa.begin(), fa.end(), fb.begin(), fb.end(), [](auto &x, auto &y) {
+        return x.id == y.id && x.family == y.family && x.unicode_range == y.unicode_range &&
+               std::equal(x.sources.begin(), x.sources.end(), y.sources.begin(), y.sources.end(),
+                          [](auto &s, auto &t) {
+                            return s.format == t.format && s.resource.uri == t.resource.uri &&
+                                   same_bytes(s.resource.resolved, t.resource.resolved);
+                          });
+      }))
+    return false;
+  const auto &aa = a->audio_cues(), &ab = b->audio_cues();
+  if (!std::equal(aa.begin(), aa.end(), ab.begin(), ab.end(), [](auto &x, auto &y) {
+        return x.owner_type == y.owner_type && x.owner_id == y.owner_id && x.id == y.id &&
+               x.begin_pts == y.begin_pts && x.end_pts == y.end_pts && x.loop == y.loop &&
+               x.source.uri == y.source.uri && same_bytes(x.source.resolved, y.source.resolved);
+      }))
+    return false;
+  const auto &ia = a->background_images(), &ib = b->background_images();
+  return std::equal(ia.begin(), ia.end(), ib.begin(), ib.end(), [](auto &x, auto &y) {
+    return x.owner_type == y.owner_type && x.owner_id == y.owner_id &&
+           x.layout_box.x == y.layout_box.x && x.layout_box.y == y.layout_box.y &&
+           x.layout_box.width == y.layout_box.width && x.layout_box.height == y.layout_box.height &&
+           x.begin_pts == y.begin_pts && x.end_pts == y.end_pts && x.source.uri == y.source.uri &&
+           same_bytes(x.source.resolved, y.source.resolved);
+  });
+}
+
+// Equal timing, text and geometry of two decoded cues.
+bool same_cue(const Caption &a, const Caption &b) {
+  if (a.pts != b.pts || a.wait_duration != b.wait_duration || a.flags != b.flags ||
+      a.text != b.text || a.plane_width != b.plane_width || a.plane_height != b.plane_height ||
+      a.iso6392_language_code != b.iso6392_language_code)
+    return false;
+  return std::equal(
+      a.regions.begin(), a.regions.end(), b.regions.begin(), b.regions.end(),
+      [](const CaptionRegion &x, const CaptionRegion &y) {
+        return x.x == y.x && x.y == y.y && x.width == y.width && x.height == y.height &&
+               x.is_ruby == y.is_ruby &&
+               std::equal(x.chars.begin(), x.chars.end(), y.chars.begin(), y.chars.end(),
+                          [](const CaptionChar &c, const CaptionChar &d) {
+                            return c.type == d.type && c.codepoint == d.codepoint &&
+                                   c.pua_codepoint == d.pua_codepoint &&
+                                   c.drcs_code == d.drcs_code && c.x == d.x && c.y == d.y &&
+                                   c.char_width == d.char_width && c.char_height == d.char_height &&
+                                   c.char_horizontal_spacing == d.char_horizontal_spacing &&
+                                   c.char_vertical_spacing == d.char_vertical_spacing &&
+                                   c.char_horizontal_scale == d.char_horizontal_scale &&
+                                   c.char_vertical_scale == d.char_vertical_scale &&
+                                   c.text_color.u32 == d.text_color.u32 &&
+                                   c.back_color.u32 == d.back_color.u32 &&
+                                   c.stroke_color.u32 == d.stroke_color.u32 &&
+                                   c.enclosure_color.u32 == d.enclosure_color.u32 &&
+                                   c.style == d.style && c.enclosure_style == d.enclosure_style &&
+                                   c.enclosure_thickness == d.enclosure_thickness;
+                          });
+      });
 }
 
 size_t context_cost(const kirino_b24::State &state) {
@@ -458,7 +585,7 @@ KirinoStatus KirinoCaption::feed(const KirinoPacket &packet, const KirinoCaption
 }
 
 // B62 carries one TTML document per access unit with its native presentation
-// time; the document's own timing is relative to the reference start time.
+// time; the subtitle configuration's OPM and TMD place the document's times.
 KirinoStatus KirinoCaption::feed_b62(const KirinoPacket &packet) {
   const auto &p = packet.view;
   if (p.epoch != config.epoch || (p.pts.valid && p.pts.epoch != config.epoch))
@@ -470,18 +597,17 @@ KirinoStatus KirinoCaption::feed_b62(const KirinoPacket &packet) {
   if (p.corrupt || !p.payload || !p.payload_size)
     return KIRINO_INVALID_DATA;
   const auto &sample = *packet.mmt_sample;
+  const auto &subtitle = sample.configuration->data.description.subtitle;
+  if (!subtitle)
+    return KIRINO_UNSUPPORTED;
   B62DecodeOptions options;
-  int64_t ms = 0;
-  if (kirino::caption::milliseconds(p.pts, ms))
-    options.document_pts = ms;
-  if (sample.header.subtitle_reference_start_pts &&
-      kirino::caption::milliseconds(*sample.header.subtitle_reference_start_pts, ms))
-    options.time_base_pts = ms;
-  if (const auto &subtitle = sample.configuration->data.description.subtitle)
-    options.operation_mode = subtitle->operation_mode == 0   ? B62OperationMode::kLive
-                             : subtitle->operation_mode == 2 ? B62OperationMode::kProgram
-                                                             : B62OperationMode::kSegment;
-  options.discontinuity = p.discontinuity;
+  // A refused document leaves the decoder untouched.
+  if (auto status = b62_options(*subtitle, sample.header, p.pts, options); status != KIRINO_OK)
+    return status;
+  // Live presentation state belongs to one subtitle configuration; a new one
+  // starts it afresh, as does a transport discontinuity.
+  options.discontinuity = p.discontinuity || (b62_subtitle && *b62_subtitle != *subtitle);
+  b62_subtitle = *subtitle;
   std::vector<B62ResourceView> resources;
   resources.reserve(sample.resources.size());
   for (const auto &r : sample.resources)
@@ -493,33 +619,45 @@ KirinoStatus KirinoCaption::feed_b62(const KirinoPacket &packet) {
   B62DocumentDecodeResult decoded;
   const auto status =
       b62->DecodeDocument(p.payload, p.payload_size, options, context_view, decoded);
-  if (status == B62DecodeStatus::kError)
+  if (status == B62DecodeStatus::kError) {
+    b62->Reset();
     return KIRINO_INVALID_DATA;
+  }
   if (status != B62DecodeStatus::kGotCaption)
     return KIRINO_OK;
+  // A refused document must not survive in live presentation state, where
+  // later documents would rebuild its scenes.
+  auto refuse = [&](KirinoStatus refused) {
+    b62->Reset();
+    return refused;
+  };
   auto &items = timeline[0];
   const auto *sidecar = decoded.sidecar.get();
-  auto image_at = [](const B62DocumentSidecar *s, int64_t pts) {
-    return s && kirino::caption::b62_background_at(*s, pts);
-  };
+  // Cues before the current front are history that advance already
+  // reclaimed once the front became current; a re-send does not restore them.
+  std::optional<int64_t> floor;
+  int64_t advanced = 0;
+  if (!items.empty() && kirino::caption::milliseconds(watermark, advanced) &&
+      items.front()->caption->pts <= advanced)
+    floor = items.front()->caption->pts;
   // Admit the whole result or none of it. A repeated document yields cues
-  // equal to published ones; a cue without a resolvable time stays unpublished.
+  // equal to published ones in time, text, geometry and sidecar content.
   std::vector<std::pair<Caption *, size_t>> admitted;
   size_t bytes = 0;
   for (auto &caption : decoded.captions) {
+    // Every option set places each cue, so an untimed cue is malformed.
     if (caption.pts == PTS_NOPTS)
+      return refuse(KIRINO_INVALID_DATA);
+    if (floor && caption.pts < *floor)
       continue;
-    const bool image = image_at(sidecar, caption.pts);
     if (std::any_of(items.begin(), items.end(), [&](const auto &d) {
-          const auto &c = *d->caption;
-          return c.pts == caption.pts && c.wait_duration == caption.wait_duration &&
-                 c.text == caption.text && c.regions.size() == caption.regions.size() &&
-                 image == image_at(d->b62 ? d->b62->value.get() : nullptr, c.pts);
+          return same_cue(*d->caption, caption) &&
+                 same_sidecar(d->b62 ? d->b62->value.get() : nullptr, sidecar);
         }))
       continue;
     const auto size = kirino::caption::charge(caption, 7680, 4320);
     if (caption.regions.size() > config.max_regions || size > config.max_retained_bytes - bytes)
-      return KIRINO_LIMIT;
+      return refuse(KIRINO_LIMIT);
     bytes += size;
     admitted.emplace_back(&caption, size);
   }
@@ -530,30 +668,34 @@ KirinoStatus KirinoCaption::feed_b62(const KirinoPacket &packet) {
   if (sidecar) {
     sidecar_bytes = kirino::caption::charge(*sidecar);
     if (sidecar_bytes > config.max_retained_bytes - bytes)
-      return KIRINO_LIMIT;
+      return refuse(KIRINO_LIMIT);
   }
   bytes += sidecar_bytes;
   if (pending.size() + items.size() + admitted.size() > config.max_captions ||
       bytes > config.max_retained_bytes || retained > config.max_retained_bytes - bytes ||
       serial > UINT64_MAX - admitted.size())
-    return KIRINO_LIMIT;
+    return refuse(KIRINO_LIMIT);
   std::shared_ptr<kirino::caption::B62Sidecar> shared;
-  if (sidecar) {
-    shared = std::make_shared<kirino::caption::B62Sidecar>();
-    shared->reservation = std::make_unique<kirino::caption::Charge>(budget, sidecar_bytes);
-    shared->value = std::move(decoded.sidecar);
-  }
   std::vector<std::shared_ptr<kirino::caption::Document>> documents;
-  for (auto [caption, size] : admitted) {
-    auto doc = std::make_shared<kirino::caption::Document>();
-    doc->reservation = std::make_shared<kirino::caption::Charge>(budget, size);
-    doc->start_lower = doc->start_upper = caption->pts;
-    // A cue without text regions, such as an image-only cue, has no complete text.
-    doc->text_complete =
-        !(caption->flags & kCaptionFlagsIncompleteText) && !caption->regions.empty();
-    doc->caption = std::make_shared<const Caption>(std::move(*caption));
-    doc->b62 = shared;
-    documents.push_back(std::move(doc));
+  try {
+    if (sidecar) {
+      shared = std::make_shared<kirino::caption::B62Sidecar>();
+      shared->reservation = std::make_unique<kirino::caption::Charge>(budget, sidecar_bytes);
+      shared->value = std::move(decoded.sidecar);
+    }
+    for (auto [caption, size] : admitted) {
+      auto doc = std::make_shared<kirino::caption::Document>();
+      doc->reservation = std::make_shared<kirino::caption::Charge>(budget, size);
+      doc->start_lower = doc->start_upper = caption->pts;
+      // A cue without text regions, such as an image-only cue, has no complete text.
+      doc->text_complete =
+          !(caption->flags & kCaptionFlagsIncompleteText) && !caption->regions.empty();
+      doc->caption = std::make_shared<const Caption>(std::move(*caption));
+      doc->b62 = shared;
+      documents.push_back(std::move(doc));
+    }
+  } catch (const kirino::api::Error &) {
+    return refuse(KIRINO_LIMIT);
   }
   retained += sidecar_bytes;
   for (auto &doc : documents) {
@@ -564,8 +706,7 @@ KirinoStatus KirinoCaption::feed_b62(const KirinoPacket &packet) {
                          [](int64_t pts, const auto &d) { return pts < d->caption->pts; });
     items.insert(position, std::move(doc));
   }
-  if (!documents.empty())
-    ++content_revision;
+  ++content_revision;
   return KIRINO_OK;
 }
 

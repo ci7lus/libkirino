@@ -42,6 +42,7 @@ nullに対する破棄、保持、解放は何も起こさず、ビュー取得�
 | `kirino_caption_create` | 設定をコピーし、1コンポーネント・1プレーンのハンドルを返します。 | B24はプロファイルA・C、B62はプロファイル`UNKNOWN`を指定します。プロファイルCの文字スーパーには対応しません。 |
 | `kirino_caption_feed_at` | 呼び出し中はパケットと時計の根拠を借用し、受理した文書と定義を保持します。 | 局所的な不正データには`INVALID_DATA`、古いエポックや異なる観測には`CANCELLED`を返します。B24同期字幕の文データには有効なPTSが必要です。文字スーパーでは観測時刻や放送時計も使い、根拠が足りない文は保留します。 |
 | `kirino_caption_update_clock` | 新しい時計の根拠を呼び出し中だけ借用します。 | 保留中の文を新しい根拠で再評価します。 |
+| `kirino_caption_select` | 選択条件と時刻を借用し、不変の文書スナップショットを返します。呼び出し元が所有します。 | B24では`has_language_tag`が偽なら自動選択、真なら0〜7の管理言語タグを指定します。B62ではB24の言語タグ指定を使いません。選択しても共有時計の進行位置は変わりません。 |
 | `kirino_caption_advance` | 共有再生時計の時刻を受け取ります。 | 全言語の置換済み過去文書を回収し、現在と将来の文書を保ちます。時刻の逆行や異なるエポックには`CANCELLED`、無効な時刻には`INVALID_DATA`を返し、文書を回収しません。 |
 | `kirino_caption_snapshot_view`, `kirino_caption_snapshot_retain`, `kirino_caption_snapshot_release` | 順にビューを借用し、所有参照を追加し、所有参照を解放します。 | 生成側をリセット・破棄したあとも保持済みの文書を読めます。 |
 | `kirino_caption_renderer_create`, `kirino_caption_renderer_set_fonts`, `kirino_caption_renderer_destroy` | 順に独立したレンダラーを作成し、フォントを設定し、破棄します。 | レンダラーごとに呼び出しを直列化します。文書の生成側とは独立しています。 |

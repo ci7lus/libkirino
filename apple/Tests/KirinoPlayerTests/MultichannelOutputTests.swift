@@ -199,4 +199,72 @@ final class MultichannelOutputTests: XCTestCase, @unchecked Sendable {
     synchronizer.setRate(0, time: synchronizer.currentTime())
     renderer.flush()
   }
+
+  func testB62CaptionsReachTheWorkerStore() async throws {
+    let worker = MediaWorker(limits: PlaybackLimits(maxPrepareMilliseconds: 240_000))
+    let collector = Collector()
+    let selections = worker.events.consumeSelectionResults { result in
+      let first = collector.lock.withLock {
+        defer { collector.source = collector.source ?? result.sourceID }
+        return collector.source == nil
+      }
+      if first {
+        worker.selectVideo(
+          VideoSelectionCommand(
+            AudioSelectionCommand(
+              sourceID: result.sourceID, requestRevision: 1, target: .disabled, dualMono: .default,
+              position: .init(value: 0, timescale: 1, valid: false))))
+      }
+    }
+    let fedBoth = expectation(description: "both B62 documents reach a worker store")
+    // Stores are replaced at each native epoch; count every published one.
+    let timelines = Locked<[CaptionTimeline]>([])
+    let consumer = Task {
+      for await event in worker.events {
+        switch event {
+        case .captions(let captions, _):
+          if let captions { timelines.withLock { $0.append(captions) } }
+        case .failed(let failure, _, _): XCTFail("8K worker failed \(failure)")
+        default: break
+        }
+        worker.events.acknowledgeUnstaged(event)
+      }
+    }
+    worker.start(
+      source: try PreparedSource(PlaybackSourceContext(.file(fixture))), purpose: .prepare,
+      service: .automatic,
+      generation: 1)
+    let poll = Task {
+      while !Task.isCancelled {
+        if timelines.withLock({ $0 }).reduce(0, { $0 + $1.stats.fed }) >= 2 {
+          fedBoth.fulfill()
+          return
+        }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+      }
+    }
+    await fulfillment(of: [fedBoth], timeout: 600)
+    poll.cancel()
+    let published = timelines.withLock { $0 }
+    XCTAssertFalse(published.isEmpty, "no caption store was created")
+    let fed = published.reduce(0) { $0 + $1.stats.fed }
+    let rejected = published.reduce(0) { $0 + $1.stats.rejected }
+    worker.cancel()
+    selections.cancel()
+    await worker.join()
+    consumer.cancel()
+    XCTAssertEqual(fed, 2)
+    XCTAssertEqual(rejected, 0)
+  }
+}
+
+private final class Locked<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: Value
+  init(_ value: Value) { self.value = value }
+  func withLock<R>(_ body: (inout Value) -> R) -> R {
+    lock.lock()
+    defer { lock.unlock() }
+    return body(&value)
+  }
 }

@@ -386,6 +386,8 @@ struct MMTState::Impl {
   uint64_t recording_acquisition = 0, recording_native = 0, recording_malformed = 0,
            recording_discontinuities = 0;
   std::shared_ptr<const KirinoClockEvidence> head_first, head_anchor;
+  KirinoTime head_first_media{};
+  bool head_rounded = false;
   std::optional<uint64_t> head_anchor_revision;
   bool candidate_closed = false;
 
@@ -520,13 +522,18 @@ struct MMTState::Impl {
 
   // MMT media time is NTP time: the sample's UTC lies in the projected range at
   // its own begin time, so the clock relation is that single time.
-  void observe_anchor(const KirinoClockEvidence &e, const KirinoClockPointView &utc, bool head) {
+  void observe_anchor(const KirinoClockEvidence &e, const KirinoClockPointView &utc, bool head,
+                      bool rounded = false) {
     const auto source = identity->id;
     const auto service = e.point.service;
     const auto offset = e.point.physical_offset;
     const auto interval = continuity(e);
+    auto lower = utc.utc_lower, upper = utc.utc_upper;
+    if (rounded && (!timing::checked_sub(lower.value, 1, lower.value) ||
+                    !timing::checked_add(upper.value, 1, upper.value)))
+      return;
     recording_origin.observe_utc_anchor(
-        {source, service, offset, utc.utc_lower, utc.utc_upper, interval, head, timing::micros(1)});
+        {source, service, offset, lower, upper, interval, head, timing::micros(rounded ? 2 : 1)});
     recording_origin.observe_clock_relation({source, service, offset, timing::micros(e.begin_us),
                                              timing::micros(e.begin_us), interval});
   }
@@ -550,7 +557,7 @@ struct MMTState::Impl {
       return;
     const auto e = std::move(head_anchor);
     head_anchor.reset();
-    observe_anchor(*e, projected, true);
+    observe_anchor(*e, projected, true, head_rounded);
   }
 
   void advance(size_t size, uint64_t offset, bool dropped) {
@@ -595,6 +602,10 @@ KirinoClockPublication *MMTState::clock_publication() {
                       : nullptr;
 }
 
+uint64_t MMTState::clock_revision() const noexcept {
+  return impl->clocks ? impl->clocks->revision() : 0;
+}
+
 std::shared_ptr<const KirinoClockEvidence>
 MMTState::bind_sample_clock(KirinoSourceIdentity *identity, const mmt::SampleClockInput &sample,
                             const mmt::Parser &parser, mmt::Budget budget) {
@@ -618,12 +629,13 @@ void MMTState::observe_recording_continuity(const mmt::Sample &sample, const mmt
   auto &a = *impl;
   const auto acquisition = sample.header.observation.acquisition_epoch,
              native = sample.header.epoch;
-  const auto &d = parser.diagnostics();
+  (void)parser;
   // A new acquisition starts a new interval; the epoch that began it already
   // reported the lost head.
-  const bool lost = acquisition == a.recording_acquisition &&
-                    (native != a.recording_native || d.malformed > a.recording_malformed ||
-                     d.discontinuities > a.recording_discontinuities);
+  const bool lost =
+      acquisition == a.recording_acquisition &&
+      (native != a.recording_native || sample.header.malformed_count > a.recording_malformed ||
+       sample.header.discontinuity_count > a.recording_discontinuities);
   if (acquisition != a.recording_acquisition) {
     a.candidate_closed = false;
     a.candidate_attempt.reset();
@@ -632,8 +644,8 @@ void MMTState::observe_recording_continuity(const mmt::Sample &sample, const mmt
   }
   a.recording_acquisition = acquisition;
   a.recording_native = native;
-  a.recording_malformed = d.malformed;
-  a.recording_discontinuities = d.discontinuities;
+  a.recording_malformed = sample.header.malformed_count;
+  a.recording_discontinuities = sample.header.discontinuity_count;
   // Media time after a break is not continuous with the origin, so the
   // interval gives no unanchored candidate until the next acquisition.
   if (lost)
@@ -642,30 +654,41 @@ void MMTState::observe_recording_continuity(const mmt::Sample &sample, const mmt
 }
 
 void MMTState::observe_recording_head(const std::shared_ptr<const KirinoClockEvidence> &e,
-                                      size_t component_count, bool input_head) {
+                                      KirinoTime head_media, size_t component_count,
+                                      bool input_head, bool anchor, bool rounded) {
   auto &a = *impl;
-  if (!e || !input_head)
+  if (!e || !input_head || !head_media.valid || head_media.timescale != 1000000)
     return;
   auto root = std::get<std::shared_ptr<const timing::MMTClockRoot>>(e->source);
   const auto transport = Impl::transport(*e);
   if (a.head_first && Impl::continuity(*a.head_first) != Impl::continuity(*e))
     a.head_first.reset();
-  if (!a.head_first || e->begin_us < a.head_first->begin_us)
+  if (anchor) {
     a.head_first = e;
+    a.head_first_media = head_media;
+    a.head_rounded = rounded;
+  }
   a.recording_origin.observe_head_media({a.identity->id, e->point.service, transport,
                                          e->point.track, component_count, e->point.physical_offset,
-                                         timing::micros(e->begin_us), Impl::continuity(*e), true,
-                                         std::move(root)});
+                                         head_media, Impl::continuity(*e), true, std::move(root)});
   // The earliest component is the head anchor once the head is complete.
   const auto &view = a.recording_origin.view();
-  if (view.has_anchor || !view.head_coverage || !view.media_origin.valid ||
-      view.media_origin.timescale != 1000000 || view.media_origin.value != a.head_first->begin_us ||
+  if (!anchor || !a.head_first || view.has_anchor || !view.head_coverage ||
+      !view.media_origin.valid || view.media_origin.timescale != 1000000 ||
+      view.media_origin.value != a.head_first_media.value ||
       view.reliability == KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED ||
       a.head_anchor == a.head_first)
     return;
   a.head_anchor = a.head_first;
   a.head_anchor_revision.reset();
   a.try_head_anchor();
+}
+
+void MMTState::invalidate_recording_head(KirinoRecordingOriginReason reason) {
+  impl->recording_origin.lose_continuity(reason);
+  impl->head_first.reset();
+  impl->head_anchor.reset();
+  impl->candidate_closed = true;
 }
 
 void MMTState::observe_recording_sample(const KirinoClockEvidence &e) {

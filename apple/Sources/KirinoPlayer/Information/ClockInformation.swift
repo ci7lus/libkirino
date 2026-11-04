@@ -100,7 +100,7 @@ public struct MMTClockSource: Sendable {
   public let pts, dts: MMTSourcePoint
   public let inputRange, mpuHead: ClockInputRange
   public let usedReceipts: MMTMappingReceipts?
-  public let supportingReceipts: MMTMappingReceipts
+  public let supportingReceipts: MMTMappingReceipts?
   public let leapIndicator: UInt8
   public let appliedLeapCorrection: Int64
   public let mpuSequence: UInt32
@@ -112,8 +112,9 @@ public struct MMTClockSource: Sendable {
     dts = MMTSourcePoint(v.dts)
     inputRange = ClockInputRange(v.input_range)
     mpuHead = ClockInputRange(v.mpu_head)
-    usedReceipts = v.has_used_receipts ? MMTMappingReceipts(v.used_receipts) : nil
-    supportingReceipts = MMTMappingReceipts(v.supporting_receipts)
+    usedReceipts =
+      v.has_used_receipts ? v.used_receipts.map { MMTMappingReceipts($0.pointee) } : nil
+    supportingReceipts = v.supporting_receipts.map { MMTMappingReceipts($0.pointee) }
     leapIndicator = v.leap_indicator
     appliedLeapCorrection = v.applied_leap_correction
     mpuSequence = v.mpu_sequence

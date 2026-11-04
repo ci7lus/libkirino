@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "check.hpp"
+#include "demux/mmt_demux.hpp"
 #include "input/input_internal.hpp"
 #include "kirino/demux.h"
 #include "mmt/parser.hpp"
@@ -179,10 +180,10 @@ void equivalent_receipts_bind_without_observing_the_used_receipt() {
   CHECK_EQ(bound->point.value.mmt.pts.ntp32_32, sample->header.source_timing->ntp);
   const auto &point = bound->point.value.mmt;
   CHECK(point.has_used_receipts);
-  CHECK_EQ(point.used_receipts.timestamp.range.begin,
+  CHECK_EQ(point.used_receipts->timestamp.range.begin,
            sample->header.source_timing->timestamp_receipt.range.begin);
-  CHECK(point.used_receipts.timestamp.range.begin !=
-        point.supporting_receipts.timestamp.range.begin);
+  CHECK(point.used_receipts->timestamp.range.begin !=
+        point.supporting_receipts->timestamp.range.begin);
   CHECK(!h.clock()->points[0].value.mmt.has_used_receipts);
   for (unsigned changed = 0; changed < 10; ++changed) {
     auto used =
@@ -258,10 +259,10 @@ void split_receipts_and_repeated_overlapping_declarations() {
   auto sample = split.next();
   auto bound = split.bind(*sample);
   CHECK(bound);
-  CHECK(bound->point.value.mmt.used_receipts.timestamp.range.begin !=
-        bound->point.value.mmt.used_receipts.extended_timestamp.range.begin);
-  CHECK(bound->point.value.mmt.supporting_receipts.timestamp.range.begin !=
-        bound->point.value.mmt.supporting_receipts.extended_timestamp.range.begin);
+  CHECK(bound->point.value.mmt.used_receipts->timestamp.range.begin !=
+        bound->point.value.mmt.used_receipts->extended_timestamp.range.begin);
+  CHECK(bound->point.value.mmt.supporting_receipts->timestamp.range.begin !=
+        bound->point.value.mmt.supporting_receipts->extended_timestamp.range.begin);
   Harness repeated;
   wire = headers();
   append(wire, media());
@@ -533,7 +534,7 @@ void ambiguous_programs_affect_only_eligible_targets() {
   }
 }
 
-void actual_5994_reordered_access_units_keep_native_generation() {
+Bytes reordered_video_wire() {
   Bytes descriptors;
   mmt_fixture::descriptor(descriptors, 0x8011, {0, 0});
   Bytes basic;
@@ -567,6 +568,11 @@ void actual_5994_reordered_access_units_keep_native_generation() {
                      mmt_fixture::mmtp_packet(0xf300, sequence, 100U << 16, sequence == 1,
                                               mmt_fixture::mpu_payload(1, nal))));
   }
+  return wire;
+}
+
+void actual_5994_reordered_access_units_keep_native_generation() {
+  const auto wire = reordered_video_wire();
   Harness h;
   h.feed(wire);
   uint64_t epoch = 0;
@@ -1003,7 +1009,7 @@ void optional_clock_refusal_recovers_without_pinning_catalog_history() {
 }
 
 void origin_requires_the_actual_initial_component_head() {
-  for (unsigned mode = 0; mode < 3; ++mode) {
+  for (unsigned mode = 0; mode < 4; ++mode) {
     auto wire = headers();
     if (mode == 1)
       append(wire, media(1, false));
@@ -1012,6 +1018,14 @@ void origin_requires_the_actual_initial_component_head() {
     input_test::pad_tlv(wire);
     if (mode == 2)
       wire.insert(wire.begin(), 64, 0xaa);
+    if (mode == 3) {
+      auto before_configuration = mmt_evidence_fixture::compressed(
+          1, 0x60,
+          mmt_fixture::mmtp_packet(0xf310, 77, 100U << 16, false,
+                                   mmt_fixture::mpu_payload(1, {0x11, 0x22})));
+      before_configuration.insert(before_configuration.end(), wire.begin(), wire.end());
+      wire = std::move(before_configuration);
+    }
     fixture::MemorySource memory(wire);
     if (mode == 2)
       memory.position = 64;
@@ -1036,7 +1050,7 @@ void origin_requires_the_actual_initial_component_head() {
     std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)>
         publication(raw_publication, kirino_clock_publication_release);
     const auto *origin = kirino_clock_publication_recording_origin(raw_publication);
-    if (mode != 0) {
+    if (mode == 2) {
       CHECK(!origin->head_coverage);
       CHECK(!origin->estimated_utc.valid);
     } else {
@@ -1384,6 +1398,129 @@ void head_ntp_after_head_sample_resolves() {
            101u);
 }
 
+void submicrosecond_heads_choose_the_exact_earliest_component() {
+  Bytes body{0xfc, 2, 0, 101, 0, 0, 2};
+  for (unsigned component = 0; component < 2; ++component) {
+    Bytes descriptors;
+    mmt_fixture::descriptor(descriptors, 0x8011, {1, uint8_t(0x10 + component)});
+    mmt_fixture::descriptor(descriptors, 0x8014,
+                            {0xf3, 3, 1, 0x10, 0x11, 0xff, 0x5f, 'j', 'p', 'n'});
+    Bytes basic;
+    mmt_fixture::append_u32(basic, 1);
+    mmt_fixture::append_u64(basic, anchor_seconds << 32);
+    mmt_fixture::descriptor(descriptors, 1, basic);
+    Bytes extended{3};
+    mmt_fixture::append_u32(extended, component ? 6000000 : 3000000);
+    mmt_fixture::append_u16(extended, 0);
+    mmt_fixture::append_u32(extended, 1);
+    extended.push_back(0);
+    mmt_fixture::append_u16(extended, 0);
+    extended.push_back(2);
+    mmt_fixture::append_u16(extended, component ? 1 : 2);
+    mmt_fixture::append_u16(extended, component ? 0 : 1);
+    mmt_fixture::descriptor(descriptors, 0x8026, extended);
+    mmt_fixture::asset(body, uint16_t(0xf310 + component), "mp4a", descriptors);
+  }
+  Bytes table{0x20, 8};
+  mmt_fixture::append_u16(table, body.size());
+  append(table, body);
+  auto wire = signal(mmt_package_fixture::pa(table), 0x8000, 1, true);
+  append(wire, ntp(anchor_seconds << 32));
+  append(wire, media());
+  const auto later_offset = wire.size();
+  append(wire, mmt_evidence_fixture::compressed(
+                   1, 0x61,
+                   mmt_fixture::mmtp_packet(0xf311, 1, 100U << 16, true,
+                                            mmt_fixture::mpu_payload(1, {0x11, 0x22}))));
+  append(wire, filler());
+  auto id = source_identity();
+  Worker worker(wire, id.get());
+  worker.next();
+  CHECK(!worker.origin().media_origin.valid);
+  worker.next();
+  const auto origin = worker.origin();
+  CHECK(origin.head_coverage);
+  CHECK_EQ(origin.media_origin.value, -1);
+  CHECK_EQ(origin.first_anchor_offset, later_offset);
+  CHECK_EQ(origin.anchor_resolution.value, 2);
+  CHECK(origin.lower_utc.valid && origin.upper_utc.valid);
+  CHECK(origin.upper_utc.value - origin.lower_utc.value >= 5);
+}
+
+void head_metadata_limit_preserves_media_delivery() {
+  auto wire = headers();
+  append(wire, media());
+  append(wire, media(2, false));
+  append(wire, filler());
+  input_test::pad_tlv(wire);
+  fixture::MemorySource memory(wire);
+  auto source = memory.source();
+  KirinoInput *raw = nullptr;
+  CHECK_EQ(kirino_input_create(&source, nullptr, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input(raw, kirino_input_release);
+  CHECK_EQ(kirino_input_probe(input.get()), KIRINO_OK);
+  mmt::Budget budget;
+  KirinoDemuxConfig config{};
+  config.inspection = KIRINO_INSPECTION_PLAYBACK;
+  demux::MMTDemux demux(*input, config, budget);
+  CHECK_EQ(demux.initialize(), KIRINO_OK);
+  auto pressure =
+      budget.reserve(mmt::StorageKind::index, budget.available_bytes(mmt::StorageKind::index));
+  KirinoPacket *packet = nullptr;
+  CHECK_EQ(demux.next(&packet), KIRINO_OK);
+  CHECK(kirino_packet_view(packet)->payload_size > 0);
+  kirino_packet_release(packet);
+  KirinoRecordingOriginView origin{};
+  CHECK_EQ(kirino_analysis_query_recording_origin(demux.analysis(), &origin), KIRINO_OK);
+  CHECK_EQ(origin.reason, KIRINO_RECORDING_REASON_LIMIT);
+  CHECK(!origin.media_origin.valid);
+  pressure.reset();
+  CHECK_EQ(demux.next(&packet), KIRINO_OK);
+  kirino_packet_release(packet);
+  CHECK_EQ(kirino_analysis_query_recording_origin(demux.analysis(), &origin), KIRINO_OK);
+  CHECK(!origin.media_origin.valid);
+}
+
+void declared_minimum_head_preserves_real_sample_stamp() {
+  auto id = source_identity();
+  auto wire = reordered_video_wire();
+  append(wire, ntp(anchor_seconds << 32));
+  append(wire, filler());
+  Worker worker(wire, id.get());
+  KirinoPacket *packet = nullptr;
+  CHECK_EQ(kirino_demux_next(worker.demux.get(), &packet), KIRINO_OK);
+  const auto stamp = kirino_packet_clock_stamp(packet);
+  CHECK(stamp.evidence);
+  CHECK_EQ(stamp.evidence->point.value.mmt.pts.ticks, 3003);
+  CHECK_EQ(kirino_packet_view(packet)->pts.value, 0);
+  const auto origin = worker.origin();
+  CHECK(origin.head_coverage);
+  CHECK(origin.media_origin.valid);
+  CHECK_EQ(origin.media_origin.value, -33367);
+  CHECK_EQ(origin.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
+  CHECK(origin.estimated_utc.valid);
+  CHECK_EQ(origin.first_anchor_offset, stamp.evidence->point.physical_offset);
+  kirino_packet_release(packet);
+}
+
+void loss_after_the_first_sample_rejects_late_head_utc() {
+  auto wire = headers();
+  append(wire, media());
+  append(wire, filler(2048));
+  append(wire, media(3, false));
+  append(wire, ntp(anchor_seconds << 32));
+  append(wire, filler());
+  auto id = source_identity();
+  Worker worker(wire, id.get());
+  worker.next();
+  CHECK(worker.origin().media_origin.valid);
+  CHECK(!worker.origin().estimated_utc.valid);
+  worker.next();
+  const auto origin = worker.origin();
+  CHECK(!origin.estimated_utc.valid);
+  CHECK_EQ(origin.reason, KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+}
+
 void seeded_seek_matches_contiguous_head_estimate() {
   check_matches(seek_after_seed(Later::plain, true, false), contiguous_head_estimate());
 }
@@ -1429,6 +1566,64 @@ Bytes video_head() {
                                               mmt_fixture::mpu_payload(1, nal))));
   }
   return wire;
+}
+
+void conflicted_first_component_cannot_complete_a_new_head() {
+  auto wire = signal(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0, 1, true);
+  append(wire, av_mpt(video_anchor, audio_anchor, 8, 1));
+  append(wire, media());
+  append(wire, filler(2048));
+  auto changed = av_mpt(video_anchor, audio_anchor, 9, 1);
+  size_t extended = 0;
+  for (size_t i = 0; i + 2 < changed.size(); ++i)
+    if (changed[i] == 0x80 && changed[i + 1] == 0x26)
+      extended = i;
+  CHECK(extended);
+  changed[extended + 2 + changed[extended + 2]] = 1;
+  append(wire, changed);
+  append(wire, video_head());
+  append(wire, filler());
+  auto id = source_identity();
+  Worker worker(wire, id.get());
+  worker.next();
+  CHECK(!worker.origin().media_origin.valid);
+  worker.next();
+  CHECK(!worker.origin().media_origin.valid);
+  CHECK(!worker.origin().head_coverage);
+}
+
+void carried_initial_video_loss_must_predate_the_first_audio_sample() {
+  for (bool before_audio : {true, false}) {
+    auto wire = signal(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0, 1, true);
+    append(wire, av_mpt(video_anchor, audio_anchor, 8, 1));
+    const auto malformed = mmt_evidence_fixture::compressed(
+        1, 0x61,
+        mmt_fixture::mmtp_packet(
+            0xf300, 1, 100U << 16, false,
+            mmt_fixture::mpu_payload(1, {0}))); // A truncated pre-head video MFU.
+    if (before_audio)
+      append(wire, malformed);
+    append(wire, media());
+    if (!before_audio)
+      append(wire, malformed);
+    uint32_t sequence = 1;
+    for (const Bytes &nal : {Bytes{0, 0, 0, 2, 0x46, 1}, Bytes{0, 0, 0, 3, 0x26, 1, 0xac},
+                             Bytes{0, 0, 0, 2, 0x46, 1}}) {
+      ++sequence;
+      append(wire, mmt_evidence_fixture::compressed(
+                       1, 0x61,
+                       mmt_fixture::mmtp_packet(0xf300, sequence, 100U << 16, sequence == 2,
+                                                mmt_fixture::mpu_payload(1, nal))));
+    }
+    append(wire, ntp(anchor_seconds << 32));
+    append(wire, filler());
+    auto id = source_identity();
+    Worker worker(wire, id.get());
+    worker.next();
+    worker.next();
+    CHECK_EQ(worker.origin().media_origin.valid, before_audio);
+    CHECK_EQ(worker.origin().estimated_utc.valid, before_audio);
+  }
 }
 
 SeekWire av_seek_wire(bool head_ntp = false) {
@@ -1667,6 +1862,12 @@ int main(int argc, char **argv) {
     derived_clocks_do_not_pin_mandatory_configuration_slots();
     ambiguous_programs_affect_only_eligible_targets();
     actual_5994_reordered_access_units_keep_native_generation();
+    declared_minimum_head_preserves_real_sample_stamp();
+    head_metadata_limit_preserves_media_delivery();
+    submicrosecond_heads_choose_the_exact_earliest_component();
+    loss_after_the_first_sample_rejects_late_head_utc();
+    conflicted_first_component_cannot_complete_a_new_head();
+    carried_initial_video_loss_must_predate_the_first_audio_sample();
     actual_era_rollover_fraction_and_latest_unknown_clock();
     signed_precision_bounds_and_activation_are_not_exact_time();
     signalling_completion_brackets_are_after_interleaved_ntp();

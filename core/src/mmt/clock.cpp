@@ -80,6 +80,48 @@ std::optional<SourcePoint> native_decode_point(const SourceTiming &timing) noexc
   return SourcePoint{anchor, timing.dts_offset, timing.timescale};
 }
 
+std::optional<HeadCoordinate> declared_head(const Sample::Header &h) noexcept {
+  if (!h.source_timing || !h.source_timing->declaration || !h.pts.valid || h.pts.timescale <= 0)
+    return {};
+  const auto &t = *h.source_timing;
+  const auto &d = t.declaration->value;
+  const auto &e = d.extended;
+  if (!d.timescale || !e.uniform_pts_offsets || e.dts_pts_offsets.empty() ||
+      e.dts_pts_offsets.size() != e.pts_offsets.size())
+    return {};
+  int64_t minimum = INT64_MAX;
+  for (size_t i = 0; i < e.dts_pts_offsets.size(); ++i)
+    minimum = std::min(minimum, -int64_t(e.decoding_time_offset) + int64_t(i) * e.pts_offsets[0] +
+                                    e.dts_pts_offsets[i]);
+  const auto numerator =
+      __int128(h.pts.value) * d.timescale + (__int128(minimum) - t.pts_offset) * h.pts.timescale;
+  const auto denominator = uint64_t(h.pts.timescale) * d.timescale;
+  auto seconds = numerator / denominator, fraction = numerator % denominator;
+  if (fraction < 0) {
+    --seconds;
+    fraction += denominator;
+  }
+  const auto value = seconds * 1000000 + fraction * 1000000 / denominator;
+  if (value < INT64_MIN || value > INT64_MAX || seconds < INT64_MIN || seconds > INT64_MAX)
+    return {};
+  HeadCoordinate out;
+  out.media = {int64_t(value), 1000000, 0, true};
+  out.seconds = int64_t(seconds);
+  out.numerator = uint64_t(fraction);
+  out.denominator = denominator;
+  out.rounded =
+      fraction * 1000000 % denominator || __int128(h.pts.value) * 1000000 % h.pts.timescale;
+  return out;
+}
+
+int compare_heads(const HeadCoordinate &a, const HeadCoordinate &b) noexcept {
+  if (a.seconds != b.seconds)
+    return a.seconds < b.seconds ? -1 : 1;
+  int order = 0;
+  (void)time::compare_fractions(a.numerator, a.denominator, b.numerator, b.denominator, order);
+  return order;
+}
+
 KirinoStatus Clock::observe(TrackState &state, const TrackConfiguration::Description &configuration,
                             Sample::Header &header) noexcept {
   if (configuration.kind != KIRINO_MEDIA_VIDEO && configuration.kind != KIRINO_MEDIA_AUDIO) {
@@ -93,13 +135,21 @@ KirinoStatus Clock::observe(TrackState &state, const TrackConfiguration::Descrip
                          ? native_decode_point(*header.source_timing)
                          : std::nullopt;
   const bool same_generation = state.epoch_ == epoch_;
-  bool changed = received_av_ && (header.discontinuity ||
+  const bool initial =
+      !state.epoch_ &&
+      (header.discontinuity_reason == DiscontinuityReason::initial_track ||
+       (header.discontinuity_reason == DiscontinuityReason::continuity_loss &&
+        header.continuity_loss_offset && initial_av_offset_ &&
+        *header.continuity_loss_offset < *initial_av_offset_ && header.source_timing &&
+        header.source_timing->ordinal_qualified && header.source_timing->mpu_head &&
+        *header.continuity_loss_offset < header.source_timing->mpu_head->begin));
+  bool changed = received_av_ && ((header.discontinuity && !initial) ||
                                   service_.source.value != configuration.service.source.value ||
                                   service_.value != configuration.service.value);
   if (same_generation) {
     changed |=
         state.revision_ != configuration.revision || state.timescale_ != header.dts.timescale;
-    changed |= bool(point) != bool(state.decode_);
+    changed |= state.established_ && bool(point) != bool(state.decode_);
     if (point && state.decode_) {
       const auto order = compare(*point, *state.decode_);
       changed |= !order || *order < 0;
@@ -111,6 +161,8 @@ KirinoStatus Clock::observe(TrackState &state, const TrackConfiguration::Descrip
     ++epoch_;
     header.discontinuity = true;
   }
+  if (same_generation && !state.established_ && point && !state.decode_)
+    header.discontinuity = true;
   if (!point) {
     header.pts.valid = false;
     header.dts.valid = false;
@@ -120,7 +172,10 @@ KirinoStatus Clock::observe(TrackState &state, const TrackConfiguration::Descrip
   state.revision_ = configuration.revision;
   state.timescale_ = header.dts.timescale;
   state.decode_ = point;
+  state.established_ |= bool(point);
   service_ = configuration.service;
+  if (!received_av_ && header.input_range)
+    initial_av_offset_ = header.input_range->begin;
   received_av_ = true;
   return KIRINO_OK;
 }
@@ -130,6 +185,7 @@ KirinoStatus Clock::reset() noexcept {
     return KIRINO_LIMIT;
   ++epoch_;
   received_av_ = false;
+  initial_av_offset_.reset();
   return KIRINO_OK;
 }
 

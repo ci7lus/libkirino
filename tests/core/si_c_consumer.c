@@ -5,11 +5,14 @@
 
 int main(void) {
   KirinoMMTClockSourceView mmt_clock = {0};
+  KirinoMMTMappingReceiptsView used_receipts = {0}, supporting_receipts = {0};
+  mmt_clock.used_receipts = &used_receipts;
+  mmt_clock.supporting_receipts = &supporting_receipts;
   mmt_clock.has_used_receipts = true;
-  mmt_clock.used_receipts.timestamp.range.begin = 10;
-  mmt_clock.supporting_receipts.extended_timestamp.table_version = 3;
-  if (!mmt_clock.has_used_receipts || mmt_clock.used_receipts.timestamp.range.begin != 10 ||
-      mmt_clock.supporting_receipts.extended_timestamp.table_version != 3)
+  used_receipts.timestamp.range.begin = 10;
+  supporting_receipts.extended_timestamp.table_version = 3;
+  if (!mmt_clock.has_used_receipts || mmt_clock.used_receipts->timestamp.range.begin != 10 ||
+      mmt_clock.supporting_receipts->extended_timestamp.table_version != 3)
     return 1;
 
   KirinoAnalysis *analysis = NULL;

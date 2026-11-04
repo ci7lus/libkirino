@@ -224,6 +224,8 @@ public:
     uint64_t decode_order = 0;
     bool random_access = false, discontinuity = false, corrupt = false;
     DiscontinuityReason discontinuity_reason = DiscontinuityReason::none;
+    std::optional<uint64_t> continuity_loss_offset;
+    uint64_t malformed_count = 0, discontinuity_count = 0;
     std::optional<Range> input_range;
     std::optional<uint64_t> parse_dependency_end;
     std::optional<SourceTiming> source_timing;

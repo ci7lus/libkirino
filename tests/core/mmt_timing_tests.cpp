@@ -245,6 +245,89 @@ static void actual_configuration_and_acquisition_changes_preserve_old_samples() 
   CHECK_EQ(first->header.source_timing->ntp, 100ULL << 32U);
 }
 
+static void initial_tracks_share_epoch_but_loss_wins() {
+  for (bool audio_first : {false, true}) {
+    Clock clock;
+    Clock::TrackState first, second, third;
+    TrackConfiguration::Description config{};
+    config.revision = 1;
+    config.service = {{121}, 1};
+    config.kind = audio_first ? KIRINO_MEDIA_AUDIO : KIRINO_MEDIA_VIDEO;
+    auto a = timed_header(0, 0);
+    a.discontinuity = true;
+    a.discontinuity_reason = DiscontinuityReason::initial_track;
+    CHECK_EQ(clock.observe(first, config, a), KIRINO_OK);
+    config.kind = audio_first ? KIRINO_MEDIA_VIDEO : KIRINO_MEDIA_AUDIO;
+    auto b = timed_header(1, 1);
+    b.discontinuity = true;
+    b.discontinuity_reason = DiscontinuityReason::initial_track;
+    CHECK_EQ(clock.observe(second, config, b), KIRINO_OK);
+    CHECK_EQ(a.epoch, b.epoch);
+    config.kind = KIRINO_MEDIA_AUDIO;
+    auto c = timed_header(2, 2);
+    c.discontinuity = true;
+    c.discontinuity_reason = DiscontinuityReason::initial_track;
+    CHECK_EQ(clock.observe(third, config, c), KIRINO_OK);
+    CHECK_EQ(c.epoch, a.epoch);
+    Clock::TrackState lost;
+    auto gap = timed_header(3, 3);
+    gap.discontinuity = true;
+    gap.discontinuity_reason = DiscontinuityReason::continuity_loss;
+    CHECK_EQ(clock.observe(lost, config, gap), KIRINO_OK);
+    CHECK(gap.epoch != a.epoch);
+  }
+}
+
+static void recovered_prebaseline_loss_is_distinct_from_new_or_unknown_loss() {
+  for (unsigned cause = 0; cause < 3; ++cause) {
+    Clock clock;
+    Clock::TrackState audio, video;
+    TrackConfiguration::Description config{};
+    config.revision = 1;
+    config.service = {{121}, 1};
+    config.kind = KIRINO_MEDIA_AUDIO;
+    auto first = timed_header(0, 0);
+    first.input_range = Range{100, 110};
+    CHECK_EQ(clock.observe(audio, config, first), KIRINO_OK);
+    config.kind = KIRINO_MEDIA_VIDEO;
+    auto late = timed_header(1, 1);
+    late.input_range = Range{200, 220};
+    late.source_timing->mpu_head = Range{200, 220};
+    late.discontinuity = true;
+    late.discontinuity_reason = DiscontinuityReason::continuity_loss;
+    if (cause < 2)
+      late.continuity_loss_offset = cause ? 150 : 50;
+    CHECK_EQ(clock.observe(video, config, late), KIRINO_OK);
+    CHECK_EQ(late.epoch == first.epoch, cause == 0);
+  }
+}
+
+static void declared_head_checks_rational_offsets_and_overflow() {
+  auto h = timed_header(0, 0);
+  h.source_timing->pts_offset = 3003;
+  auto declaration = std::make_shared<UsedMpuDeclaration>();
+  declaration->value = {
+      60000, {1, 100ULL << 32}, {1, 1, 0, 0, {3003, 0, 0}, {1001, 1001, 1001}, true}};
+  h.source_timing->declaration = declaration;
+  const auto negative = declared_head(h);
+  CHECK(negative);
+  CHECK_EQ(negative->media.value, -33367);
+  CHECK(negative->rounded);
+  CHECK_EQ(h.pts.value, 0);
+  CHECK_EQ(h.source_timing->pts_offset, 3003);
+  h.pts = {INT64_MAX, 1, 0, true};
+  CHECK(!declared_head(h));
+  h.pts = {0, 60000, 0, true};
+  declaration->value.timescale = 0;
+  CHECK(!declared_head(h));
+  declaration->value.timescale = 60000;
+  declaration->value.extended.pts_offsets.clear();
+  CHECK(!declared_head(h));
+  declaration->value.extended.pts_offsets = {1001, 1001, 1001};
+  declaration->value.extended.uniform_pts_offsets = false;
+  CHECK(!declared_head(h));
+}
+
 static void reorder_and_distinct_scopes_do_not_share_old_anchors() {
   Clock clock;
   Clock::TrackState video, audio, caption;
@@ -322,6 +405,9 @@ int main() {
     used_declaration_survives_updates_and_payload_release();
     decreasing_source_dts_starts_a_new_native_epoch();
     source_points_preserve_fractions_and_refuse_unknown_relations();
+    initial_tracks_share_epoch_but_loss_wins();
+    recovered_prebaseline_loss_is_distinct_from_new_or_unknown_loss();
+    declared_head_checks_rational_offsets_and_overflow();
     reorder_and_distinct_scopes_do_not_share_old_anchors();
     replaced_flow_does_not_reuse_the_previous_native_epoch();
     missing_source_units_remain_unknown_until_reacquired();

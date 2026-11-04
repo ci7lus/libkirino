@@ -162,6 +162,7 @@ std::shared_ptr<MMTClockRoot> copy_mapping(const MMTClockRoot &old, ClockReserva
   record->extended_receipt = old.extended_receipt;
   record->timestamp = old.timestamp;
   record->extended = old.extended;
+  record->supporting_receipts = old.supporting_receipts;
   return record;
 }
 
@@ -359,8 +360,8 @@ void MMTClockJournal::collect(const mmt::Information &root) {
                                  (!service.mpt_route_generation && generation == 1));
                        });
   };
-  const auto publish = [&](std::shared_ptr<const MMTClockRoot> record)
-      -> std::shared_ptr<const KirinoClockEvidence> {
+  const auto publish =
+      [&](std::shared_ptr<MMTClockRoot> record) -> std::shared_ptr<const KirinoClockEvidence> {
     if (!record->route_generation || !record->has_timestamp || !record->has_extended ||
         !record->timescale || !record->extended.uniform_pts_offsets)
       return {};
@@ -394,8 +395,9 @@ void MMTClockJournal::collect(const mmt::Information &root) {
     const auto receipt_view = [](const mmt::MappingReceipt &r) -> KirinoMMTMappingReceiptView {
       return {{r.range.begin, r.range.end}, r.source_packet_id, r.table_version};
     };
-    p.value.mmt.supporting_receipts = {receipt_view(record->timestamp_receipt),
-                                       receipt_view(record->extended_receipt)};
+    record->supporting_receipts = {receipt_view(record->timestamp_receipt),
+                                   receipt_view(record->extended_receipt)};
+    p.value.mmt.supporting_receipts = &record->supporting_receipts;
     p.value.mmt.mpu_sequence = record->timestamp.sequence;
     p.state = KIRINO_PROJECTION_UNKNOWN;
     p.reason = KIRINO_PROJECTION_NO_EVIDENCE;
@@ -794,7 +796,7 @@ MMTClockJournal::bind(const mmt::SampleClockInput &sample, const mmt::Informatio
             return {};
       }
     }
-  std::shared_ptr<const MMTClockRoot> basic, extended;
+  std::shared_ptr<const MMTClockRoot> basic;
   for (const auto &entry : mappings_) {
     const auto &record = entry.source;
     if (record->context != key.service.context || record->package != key.service.package ||
@@ -808,7 +810,7 @@ MMTClockJournal::bind(const mmt::SampleClockInput &sample, const mmt::Informatio
     if (record->has_timestamp && record->has_extended &&
         record->timescale == used.value.timescale && record->timestamp == used.value.timestamp &&
         record->extended == used.value.extended)
-      basic = extended = record;
+      basic = record;
   }
   if (!basic)
     return {};
@@ -831,11 +833,8 @@ MMTClockJournal::bind(const mmt::SampleClockInput &sample, const mmt::Informatio
   auto out = std::make_shared<KirinoClockEvidence>();
   out->budget = budget;
   out->reservation = std::move(allocation);
-  out->used_mapping = t.declaration;
   out->origin = canonical;
   out->source = basic;
-  out->extended_mapping = extended;
-  out->media_configuration = std::move(expected);
   out->point = canonical->point;
   out->point.media_observation = h.observation;
   out->point.has_media_binding = true;
@@ -853,8 +852,15 @@ MMTClockJournal::bind(const mmt::SampleClockInput &sample, const mmt::Informatio
     return {{r.range.begin, r.range.end}, r.source_packet_id, r.table_version};
   };
   p.has_used_receipts = true;
-  p.used_receipts = {receipt_view(used.timestamp_receipt),
-                     receipt_view(used.extended_timestamp_receipt)};
+  auto binding_allocation =
+      reserve(budget, sizeof(MMTMediaClockBinding) + clock_allocation_overhead);
+  auto binding = std::make_shared<MMTMediaClockBinding>();
+  binding->reservation = std::move(binding_allocation);
+  binding->configuration = std::move(expected);
+  binding->used_receipts = {receipt_view(used.timestamp_receipt),
+                            receipt_view(used.extended_timestamp_receipt)};
+  p.used_receipts = &binding->used_receipts;
+  out->mmt_binding = std::move(binding);
   p.mpu_head = {t.mpu_head->begin, t.mpu_head->end};
   p.ordinal_qualified = true;
   p.initial_media_head = t.initial_media_head;

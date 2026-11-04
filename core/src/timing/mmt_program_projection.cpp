@@ -75,9 +75,8 @@ KirinoStatus project_mmt_program(const KirinoSISnapshot *si, const KirinoClockSn
         !current.inventory ||
         std::none_of(current.inventory->tracks.begin(), current.inventory->tracks.end(),
                      [&](const auto &track) {
-                       return e.media_configuration &&
-                              mmt::TrackConfiguration::equivalent(track->data,
-                                                                  e.media_configuration->data);
+                       return e.mmt_binding && mmt::TrackConfiguration::equivalent(
+                                                   track->data, e.mmt_binding->configuration->data);
                      })) {
       v.state = KIRINO_PROJECTION_STALE;
       v.reason = KIRINO_PROJECTION_FOREIGN_SCOPE;

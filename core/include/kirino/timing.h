@@ -207,7 +207,8 @@ typedef struct {
   KirinoMMTSourcePoint pts, dts;
   KirinoClockInputRange input_range, mpu_head;
   bool has_used_receipts;
-  KirinoMMTMappingReceiptsView used_receipts, supporting_receipts;
+  /* Borrowed from the point's owner, with the same lifetime as track bytes. */
+  const KirinoMMTMappingReceiptsView *used_receipts, *supporting_receipts;
   uint8_t leap_indicator;
   int64_t applied_leap_correction;
   uint32_t mpu_sequence;

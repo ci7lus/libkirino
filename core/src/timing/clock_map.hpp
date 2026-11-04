@@ -70,6 +70,12 @@ struct TSClockPayload {
   uint64_t raw_pts = 0, pts_offset = 0;
 };
 
+struct MMTMediaClockBinding {
+  kirino::timing::ClockReservation reservation;
+  std::shared_ptr<const kirino::mmt::TrackConfiguration> configuration;
+  KirinoMMTMappingReceiptsView used_receipts{};
+};
+
 struct KirinoClockEvidence : std::enable_shared_from_this<KirinoClockEvidence> {
   kirino::timing::ClockAllocator budget;
   kirino::timing::ClockReservation reservation;
@@ -82,9 +88,7 @@ struct KirinoClockEvidence : std::enable_shared_from_this<KirinoClockEvidence> {
 
   const TSClockPayload &ts() const { return std::get<TSClockPayload>(source); }
 
-  std::shared_ptr<const kirino::mmt::TrackConfiguration> media_configuration;
-  std::shared_ptr<const kirino::timing::MMTClockRoot> extended_mapping;
-  std::shared_ptr<const kirino::mmt::UsedMpuDeclaration> used_mapping;
+  std::shared_ptr<const MMTMediaClockBinding> mmt_binding;
   int64_t begin_us = 0, end_us = 0, clock_offset_us = 0;
   uint64_t native_epoch = 0, presentation_epoch = 0;
   std::shared_ptr<const KirinoClockEvidence> origin;

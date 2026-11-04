@@ -27,9 +27,20 @@ struct MMTDemux::Impl {
   KirinoStatus terminal = KIRINO_OK;
   bool eof = false, input_head = false;
   std::shared_ptr<const KirinoClockEvidence> last_clock;
-  std::array<std::shared_ptr<const KirinoClockEvidence>, 256> head_components{};
+
+  struct HeadComponent {
+    KirinoTrackID track{};
+    uint64_t revision = 0;
+    std::optional<mmt::SampleClockInput> input;
+    mmt::HeadCoordinate coordinate;
+    std::shared_ptr<const KirinoClockEvidence> clock;
+  };
+
+  std::array<HeadComponent, 256> head_components{};
   size_t head_count = 0;
-  uint64_t head_epoch = 0;
+  uint64_t head_epoch = 0, head_malformed = 0, head_discontinuities = 0;
+  bool head_started = false, head_lost = false;
+  std::optional<uint64_t> head_binding_revision;
 
   // One open run per track; closed runs stay visible to run_at while packets
   // still own them, independently of their queued end events. Packets own the
@@ -120,79 +131,167 @@ struct MMTDemux::Impl {
     runs_finished = true;
   }
 
-  // The analysis keeps the recording origin. The head is reported once every
-  // audio and video track of the selected service has its first qualified
-  // component in the first native epoch of an input that starts at the head,
-  // with no parser error; the earliest component goes last.
-  void report_head() {
-    if (!input_head || !parser || !head_count || parser->diagnostics().malformed ||
-        parser->diagnostics().discontinuities)
+  void lose_head(KirinoRecordingOriginReason reason) {
+    if (head_lost)
       return;
+    head_lost = true;
+    head_components = {};
+    head_count = 0;
+    observer->mmt()->invalidate_recording_head(reason);
+  }
+
+  void check_head_continuity() {
+    if (!head_started || head_lost)
+      return;
+    const auto d = parser->diagnostics();
+    if (parser->native_epoch() != head_epoch || d.malformed > head_malformed ||
+        d.discontinuities > head_discontinuities) {
+      lose_head(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+      return;
+    }
     const auto root = parser->information();
     if (!root || !root->inventory)
       return;
-    const auto service = last_clock->point.service;
-    size_t selected = 0;
-    for (const auto &track : root->inventory->tracks) {
-      const auto &d = track->data.description;
-      if (d.service.value != service.value ||
-          (d.kind != KIRINO_MEDIA_AUDIO && d.kind != KIRINO_MEDIA_VIDEO))
-        continue;
-      ++selected;
-      if (std::none_of(
-              head_components.begin(), head_components.begin() + head_count, [&](const auto &p) {
-                return p->point.track.value == d.track.value && p->native_epoch == head_epoch &&
-                       p->point.media_configuration_revision == d.revision;
-              }))
+    size_t count = 0;
+    for (size_t i = 0; i < head_count; ++i) {
+      const auto current = std::find_if(
+          root->inventory->tracks.begin(), root->inventory->tracks.end(), [&](const auto &track) {
+            return track->data.description.track.value == head_components[i].track.value &&
+                   track->data.description.revision == head_components[i].revision;
+          });
+      if (current == root->inventory->tracks.end()) {
+        lose_head(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
         return;
+      }
+      const auto service = (*current)->data.description.service;
+      if (!i)
+        for (const auto &track : root->inventory->tracks)
+          if (track->data.description.service.value == service.value &&
+              (track->data.description.kind == KIRINO_MEDIA_AUDIO ||
+               track->data.description.kind == KIRINO_MEDIA_VIDEO))
+            ++count;
     }
-    if (!selected || selected != head_count)
+    if (count != head_count)
+      lose_head(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+  }
+
+  void report_head() {
+    if (!input_head || !head_started || head_lost || !head_count)
       return;
-    size_t first = 0;
-    for (size_t i = 1; i < head_count; ++i)
-      if (head_components[i]->begin_us < head_components[first]->begin_us)
-        first = i;
+    check_head_continuity();
+    if (head_lost)
+      return;
     auto &analysis = *observer->mmt();
     for (size_t i = 0; i < head_count; ++i)
+      if (!head_components[i].input)
+        return;
+    if (head_binding_revision == analysis.clock_revision())
+      return;
+    head_binding_revision = analysis.clock_revision();
+    for (size_t i = 0; i < head_count; ++i) {
+      auto &head = head_components[i];
+      head.clock = analysis.bind_sample_clock(identity, *head.input, *parser, budget);
+      if (!head.clock)
+        return;
+    }
+    size_t first = 0;
+    const auto earlier = [&](size_t i, size_t j) {
+      const auto &a = head_components[i], &b = head_components[j];
+      const auto order = mmt::compare_heads(a.coordinate, b.coordinate);
+      if (order)
+        return order < 0;
+      return std::tie(a.clock->point.physical_offset, a.track.value) <
+             std::tie(b.clock->point.physical_offset, b.track.value);
+    };
+    for (size_t i = 1; i < head_count; ++i)
+      if (earlier(i, first))
+        first = i;
+    for (size_t i = 0; i < head_count; ++i)
       if (i != first)
-        analysis.observe_recording_head(head_components[i], selected, input_head);
-    analysis.observe_recording_head(head_components[first], selected, input_head);
+        analysis.observe_recording_head(head_components[i].clock,
+                                        head_components[i].coordinate.media, head_count, true,
+                                        false, head_components[i].coordinate.rounded);
+    analysis.observe_recording_head(head_components[first].clock,
+                                    head_components[first].coordinate.media, head_count, true, true,
+                                    head_components[first].coordinate.rounded);
   }
 
   void observe_media(const mmt::Sample &sample,
                      const std::shared_ptr<const KirinoClockEvidence> &clock) {
-    if (head_epoch && head_epoch != sample.header.epoch) {
-      head_components.fill({});
-      head_count = 0;
-      last_clock.reset();
+    const auto &h = sample.header;
+    const auto &description = sample.configuration->data.description;
+    if (clock)
+      last_clock = clock;
+    if (description.kind != KIRINO_MEDIA_AUDIO && description.kind != KIRINO_MEDIA_VIDEO)
+      return;
+    if (!input_head || head_lost)
+      return;
+    if (!head_started) {
+      head_started = true;
+      head_epoch = h.epoch;
+      head_malformed = h.malformed_count;
+      head_discontinuities = h.discontinuity_count;
+      const auto root = parser->information();
+      if (!root || !root->inventory) {
+        lose_head(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+        return;
+      }
+      for (const auto &track : root->inventory->tracks) {
+        const auto &d = track->data.description;
+        if (d.service.value != description.service.value ||
+            (d.kind != KIRINO_MEDIA_AUDIO && d.kind != KIRINO_MEDIA_VIDEO))
+          continue;
+        if (head_count == head_components.size()) {
+          lose_head(KIRINO_RECORDING_REASON_LIMIT);
+          return;
+        }
+        auto &head = head_components[head_count++];
+        head.track = d.track;
+        head.revision = d.revision;
+      }
     }
-    if (!clock)
+    check_head_continuity();
+    if (head_lost)
       return;
-    last_clock = clock;
-    if (!head_epoch)
-      head_epoch = clock->native_epoch;
-    const auto &s = clock->point.value.mmt;
-    const auto &mapping = *std::get<std::shared_ptr<const timing::MMTClockRoot>>(clock->source);
-    if (mapping.route_generation != 1)
+    auto head = std::find_if(head_components.begin(), head_components.begin() + head_count,
+                             [&](const auto &v) { return v.track.value == h.track.value; });
+    if (head != head_components.begin() + head_count &&
+        head->revision != h.configuration_revision) {
+      lose_head(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
       return;
-    const auto &declared = clock->extended_mapping->extended;
-    int64_t earliest = INT64_MAX;
-    for (size_t i = 0; i < declared.dts_pts_offsets.size(); ++i)
-      earliest = std::min(earliest, -int64_t(declared.decoding_time_offset) +
-                                        int64_t(i) * declared.pts_offsets[0] +
-                                        declared.dts_pts_offsets[i]);
-    if (s.pts.ticks != earliest)
-      return;
-    if (head_epoch != clock->native_epoch || !s.ordinal_qualified || !s.initial_media_head ||
-        s.access_unit_index || s.input_range.begin != s.mpu_head.begin ||
-        head_count == head_components.size())
-      return;
-    if (std::none_of(
-            head_components.begin(), head_components.begin() + head_count,
-            [&](const auto &p) { return p->point.track.value == clock->point.track.value; })) {
-      head_components[head_count++] = clock;
-      report_head();
     }
+    if (head == head_components.begin() + head_count || head->input || !h.source_timing ||
+        !h.mpu_sequence_number || !h.input_range || !h.pts.valid)
+      return;
+    const auto &t = *h.source_timing;
+    if (t.declaration_limited) {
+      lose_head(KIRINO_RECORDING_REASON_LIMIT);
+      return;
+    }
+    if (!t.declaration || t.declaration->route_generation != 1 || !t.ordinal_qualified ||
+        !t.mpu_head || t.access_unit_index || h.input_range->begin != t.mpu_head->begin ||
+        t.index_from_sample_number)
+      return;
+    const auto &declared = t.declaration->value;
+    const auto &e = declared.extended;
+    if (e.sequence != *h.mpu_sequence_number ||
+        declared.timestamp.sequence != *h.mpu_sequence_number)
+      return;
+    const auto coordinate = mmt::declared_head(h);
+    if (!coordinate) {
+      lose_head(KIRINO_RECORDING_REASON_LIMIT);
+      return;
+    }
+    mmt::SampleClockInput retained;
+    if (mmt::SampleClockInput::retain(sample, budget, retained) != KIRINO_OK) {
+      lose_head(KIRINO_RECORDING_REASON_LIMIT);
+      return;
+    }
+    head->input = std::move(retained);
+    head->coordinate = *coordinate;
+    head->clock = clock;
+    head_binding_revision.reset();
+    report_head();
   }
 
   Impl(KirinoInput &input, KirinoDemuxConfig requested, mmt::Budget shared,
@@ -256,8 +355,10 @@ struct MMTDemux::Impl {
         (void)kirino_analysis_begin_epoch(observer.get(), result.physical_offset, nullptr);
       observer_started = true;
     }
-    (void)kirino_analysis_feed(observer.get(), buffer.data(), result.count, result.physical_offset);
     const auto status = parser->feed(std::span(buffer).first(result.count), result.physical_offset);
+    check_head_continuity();
+    (void)kirino_analysis_feed(observer.get(), buffer.data(), result.count, result.physical_offset);
+    report_head();
     index.observe_raw(std::span(buffer).first(result.count), result.physical_offset, *parser);
     return status;
   }
@@ -758,6 +859,12 @@ KirinoStatus MMTDemux::seek_byte(uint64_t requested, KirinoByteSeekResult &out) 
     impl_->observer_started = false;
     impl_->input_head = false;
     impl_->delivered_epoch = 0;
+    impl_->head_components = {};
+    impl_->head_count = 0;
+    impl_->head_epoch = 0;
+    impl_->head_started = impl_->head_lost = false;
+    impl_->last_clock.reset();
+    impl_->head_binding_revision.reset();
     impl_->runs_finished = false;
     impl_->checked_inventory.reset();
     return KIRINO_OK;

@@ -20,8 +20,7 @@ bound(const std::shared_ptr<const KirinoClockEvidence> &parent, int64_t begin, i
     out->origin = parent->origin ? parent->origin : parent;
     out->point = parent->point;
     out->source = parent->source;
-    out->media_configuration = parent->media_configuration;
-    out->extended_mapping = parent->extended_mapping;
+    out->mmt_binding = parent->mmt_binding;
     out->begin_us = begin;
     out->end_us = end;
     out->clock_offset_us = offset;

@@ -17,6 +17,7 @@ struct MMTClockRoot {
   uint8_t version = 0;
   bool has_timestamp = false, has_extended = false;
   mmt::MappingReceipt timestamp_receipt{}, extended_receipt{};
+  KirinoMMTMappingReceiptsView supporting_receipts{};
   mmt::Range receipt{};
   uint32_t timescale = 0;
   mmt::MpuTimestamp timestamp;

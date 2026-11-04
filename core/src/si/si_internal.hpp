@@ -275,6 +275,7 @@ struct MMTState {
   const kirino::timing::RecordingOriginState &recording_origin() const;
   KirinoClockSnapshot *clock_snapshot();
   KirinoClockPublication *clock_publication();
+  uint64_t clock_revision() const noexcept;
   std::shared_ptr<const KirinoClockEvidence> bind_sample_clock(KirinoSourceIdentity *,
                                                                const mmt::SampleClockInput &,
                                                                const mmt::Parser &, mmt::Budget);
@@ -284,9 +285,11 @@ struct MMTState {
   // A qualified head component of the selected service; component_count is the
   // number of its audio and video tracks.
   void observe_recording_head(const std::shared_ptr<const KirinoClockEvidence> &,
-                              size_t component_count, bool input_head);
+                              KirinoTime head_media, size_t component_count, bool input_head,
+                              bool anchor, bool rounded);
   // A bound audio or video sample of the selected service.
   void observe_recording_sample(const KirinoClockEvidence &);
+  void invalidate_recording_head(KirinoRecordingOriginReason);
   std::shared_ptr<Budget> budget() const;
 };
 

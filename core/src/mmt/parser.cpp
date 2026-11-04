@@ -1225,6 +1225,9 @@ struct Parser::Impl final : aribtlv::Sink {
     header.decode_order = decode_order++;
     header.random_access = unit.random_access;
     header.discontinuity_reason = static_cast<DiscontinuityReason>(unit.discontinuity_reason);
+    header.continuity_loss_offset = unit.continuity_loss_offset;
+    header.malformed_count = diagnostics.malformed;
+    header.discontinuity_count = diagnostics.discontinuities;
     header.discontinuity = unit.discontinuity;
     header.restart_candidate = unit.restart_offset;
     header.input_range = Range{unit.input_range.begin, unit.input_range.end};

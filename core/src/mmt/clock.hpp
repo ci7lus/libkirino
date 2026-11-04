@@ -12,6 +12,16 @@ struct SourcePoint {
 std::optional<int> compare(SourcePoint, SourcePoint) noexcept;
 std::optional<SourcePoint> native_decode_point(const SourceTiming &) noexcept;
 
+struct HeadCoordinate {
+  KirinoTime media{};
+  int64_t seconds = 0;
+  uint64_t numerator = 0, denominator = 1;
+  bool rounded = false;
+};
+
+std::optional<HeadCoordinate> declared_head(const Sample::Header &) noexcept;
+int compare_heads(const HeadCoordinate &, const HeadCoordinate &) noexcept;
+
 class Clock final {
 public:
   class TrackState {
@@ -19,6 +29,7 @@ public:
     uint64_t epoch_ = 0, revision_ = 0;
     int32_t timescale_ = 0;
     std::optional<SourcePoint> decode_;
+    bool established_ = false;
 
   public:
     TrackState() = default;
@@ -35,5 +46,6 @@ private:
   uint64_t epoch_ = 1;
   KirinoServiceID service_{};
   bool received_av_ = false;
+  std::optional<uint64_t> initial_av_offset_;
 };
 } // namespace kirino::mmt

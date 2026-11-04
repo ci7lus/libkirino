@@ -42,6 +42,33 @@ struct InformationObservationSignature: Sendable, Equatable {
   let displayed: PlaybackTime?
   let materialization: UInt8
 }
+extension InformationObservationSignature {
+  func differsOnlyInDisplayed(from other: Self) -> Bool {
+    displayed != other.displayed && scope == other.scope && state == other.state
+      && input == other.input && tracks == other.tracks && content == other.content
+      && acquisition == other.acquisition && clock == other.clock && history == other.history
+      && caption == other.caption && materialization == other.materialization
+  }
+}
+/// Limits reconciliation caused only by a newly displayed frame. Each displayed frame
+/// changes the signature, but presented-program boundaries need no frame precision, and
+/// caption, SI and clock changes still reconcile immediately.
+struct PresentationInformationGate {
+  static let interval: Duration = .milliseconds(250)
+  private var reconciledAt: ContinuousClock.Instant?
+  /// Returns nil when reconciliation may start now, or the delay before it may.
+  mutating func delay(
+    _ signature: InformationObservationSignature, after last: InformationObservationSignature?,
+    now: ContinuousClock.Instant
+  ) -> Duration? {
+    if let last, let reconciledAt, signature.differsOnlyInDisplayed(from: last) {
+      let elapsed = now - reconciledAt
+      if elapsed < Self.interval { return Self.interval - elapsed }
+    }
+    reconciledAt = now
+    return nil
+  }
+}
 struct InformationObservationInputs: Sendable {
   let signature: InformationObservationSignature
   let publication: NativeInformationPublication?
@@ -99,6 +126,8 @@ extension PlaybackSession {
       informationReconciliation?.cancel()
       informationReconciliation = nil
       informationJob = nil
+      informationPresentationRetry?.cancel()
+      informationPresentationRetry = nil
       informationInvalidationConsumer?.cancel()
       informationInvalidationConsumer = nil
       informationLastSignature = nil
@@ -118,6 +147,18 @@ extension PlaybackSession {
     guard informationObservations.count > 0 else { return }
     let signature = observationSignature()
     guard force || signature != informationLastSignature else { return }
+    if !force,
+      let delay = informationPresentationGate.delay(
+        signature, after: informationLastSignature, now: .now)
+    {
+      guard informationPresentationRetry == nil else { return }
+      informationPresentationRetry = Task { [weak self] in
+        try? await Task.sleep(for: delay)
+        guard !Task.isCancelled else { return }
+        await self?.retryPresentationInformation()
+      }
+      return
+    }
     if force || signature.materialization != informationLastSignature?.materialization {
       requestObservationInformationRetry()
     }
@@ -127,6 +168,10 @@ extension PlaybackSession {
     let job = UUID()
     informationJob = job
     informationReconciliation = Task { [weak self] in await self?.reconcileInformation(job: job) }
+  }
+  private func retryPresentationInformation() {
+    informationPresentationRetry = nil
+    informationChanged()
   }
   private func reconcileInformation(job: UUID) async {
     while informationDirty && !Task.isCancelled && informationObservations.count > 0 {

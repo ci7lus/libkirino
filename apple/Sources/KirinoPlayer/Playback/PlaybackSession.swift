@@ -258,6 +258,8 @@ public actor PlaybackSession {
   var informationInvalidationConsumer: Task<Void, Never>?
   var informationLastSignature: InformationObservationSignature?
   var informationDirty = false
+  var informationPresentationGate = PresentationInformationGate()
+  var informationPresentationRetry: Task<Void, Never>?
   var informationJob: UUID?
   var observationExecutor: InformationExecutor { informationExecutor }
   var observationPosition: PlaybackPositionSnapshot { positionTracker.current }

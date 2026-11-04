@@ -544,12 +544,16 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       var capabilities = prepared.capabilities(for: opened.raw, format: format, time: time)
       let summary = copyCatalog(catalog, capabilities: capabilities)
       kirino_media_catalog_release(catalog)
-      if Self.efficientDecoding(
-        videoCodecs: summary.tracks.filter { $0.kind == .video }.map(\.codec))
-      {
-        // The run loop owns this queue thread until the input ends.
-        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0)
+      // The run loop owns this queue thread until the input ends. A live input
+      // can open before its PMT, so every catalog revision chooses again.
+      let callerQoS = qos_class_self()
+      func schedule(for catalog: PlaybackCatalog) {
+        let efficient = Self.efficientDecoding(
+          videoCodecs: catalog.tracks.filter { $0.kind == .video }.map(\.codec))
+        let target = efficient ? QOS_CLASS_UTILITY : callerQoS
+        if qos_class_self() != target { pthread_set_qos_class_self_np(target, 0) }
       }
+      schedule(for: summary)
       var retainedSI: NativeSIInformation?
       var retainedClock: NativeCorrelation?
       var lastSummary = KirinoAcquisitionSummary()
@@ -811,6 +815,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           }
           let updated = copyCatalog(catalog, capabilities: capabilities)
           kirino_media_catalog_release(catalog)
+          schedule(for: updated)
           guard events.send(.catalog(updated, generation: generation)) else { return }
         }
         if let stats = captions?.stats, stats.rejected > rejectedCaptions {

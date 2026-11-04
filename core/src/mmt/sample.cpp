@@ -9,6 +9,21 @@
 #include <tuple>
 
 namespace kirino::mmt {
+bool SourceTiming::operator==(const SourceTiming &other) const {
+  const auto scalar = [](const SourceTiming &v) {
+    return std::tie(v.ntp, v.pts_offset, v.dts_offset, v.timescale, v.access_unit_index,
+                    v.leap_indicator, v.applied_leap_correction, v.timestamp_receipt,
+                    v.extended_timestamp_receipt, v.sample_number, v.index_from_sample_number,
+                    v.mpu_head, v.ordinal_qualified, v.initial_media_head, v.declaration_limited);
+  };
+  if (scalar(*this) != scalar(other) || bool(declaration) != bool(other.declaration))
+    return false;
+  return !declaration ||
+         (declaration->value == other.declaration->value &&
+          declaration->timestamp_receipt == other.declaration->timestamp_receipt &&
+          declaration->extended_timestamp_receipt == other.declaration->extended_timestamp_receipt);
+}
+
 namespace {
 using kirino::api::Error;
 

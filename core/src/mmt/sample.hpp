@@ -46,7 +46,7 @@ struct SourceTiming {
   bool initial_media_head = false;
   std::shared_ptr<const UsedMpuDeclaration> declaration;
   bool declaration_limited = false;
-  bool operator==(const SourceTiming &) const = default;
+  bool operator==(const SourceTiming &) const;
 };
 
 struct ByteLimit {

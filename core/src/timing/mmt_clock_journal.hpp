@@ -78,7 +78,7 @@ class MMTClockJournal final : public mmt::InformationSink {
     std::shared_ptr<const MMTClockRoot> source;
     std::shared_ptr<const KirinoClockEvidence> evidence;
     uint64_t confirmed = 0;
-    bool conflict = false;
+    bool conflict = false, membership_confirmed = false;
   };
 
   std::vector<Mapping> mappings_;

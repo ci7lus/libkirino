@@ -941,6 +941,47 @@ static void selected_audio_and_video_are_both_replayed_before_save_promotion() {
   kirino_input_release(input);
 }
 
+static void supplementary_declaration_refusal_does_not_change_replay_receipts() {
+  using namespace kirino;
+  const auto wire = valid_wire();
+  fixture::MemorySource independent(wire);
+  auto source = independent.source();
+  KirinoInput *input = nullptr;
+  CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
+  CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
+  mmt::Budget budget;
+  {
+    KirinoObservationID observation{};
+    CHECK_EQ(next_acquisition(*input->identity, observation), KIRINO_OK);
+    mmt::Parser parser(observation, input->identity->catalog, observation.acquisition_epoch, budget,
+                       mmt::Collection::playback, selection::Automatic{});
+    auto pressure =
+        budget.reserve(mmt::StorageKind::index, budget.available_bytes(mmt::StorageKind::index));
+    CHECK_EQ(parser.feed(wire, 0), KIRINO_OK);
+    std::shared_ptr<const mmt::Sample> sample;
+    CHECK_EQ(parser.next(sample), KIRINO_OK);
+    CHECK(sample->header.source_timing->declaration_limited);
+    CHECK(!sample->header.source_timing->declaration);
+    pressure.reset();
+    mmt::Index index(budget);
+    index.source_head(true);
+    index.observe_raw(wire, 0, parser);
+    index.observe(*sample, parser);
+    CHECK_EQ(index.size(), 1u);
+    KirinoResumeRequest request{};
+    KirinoResumeReport report{};
+    std::shared_ptr<const mmt::ResumeProof> proof;
+    const auto status = index.resolve(request, *input, *input->identity, parser, proof, report);
+    std::cerr << "supplementary replay status=" << status << " reason=" << report.reason
+              << " witnesses=" << report.compared_witnesses << "\n";
+    CHECK_EQ(status, KIRINO_OK);
+    CHECK(proof);
+    CHECK_EQ(report.reason, KIRINO_RESUME_ACQUIRED);
+  }
+  CHECK_EQ(budget.usage().bytes, 0u);
+  kirino_input_release(input);
+}
+
 static void sparse_index_deduplicates_and_keeps_endpoints_under_pressure() {
   kirino::mmt::Limits limits;
   limits.index.bytes = 20 * 1024;
@@ -1241,6 +1282,7 @@ static void real_ring_wrap_and_fresh_parse_after_original_destruction() {
 
 int main() {
   try {
+    supplementary_declaration_refusal_does_not_change_replay_receipts();
     chronological_full_header_is_required_before_used_receipts();
     primary_alias_is_rejected_before_io();
     independent_io_certifies_owned_raw_and_preserves_primary();

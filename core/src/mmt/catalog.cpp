@@ -265,9 +265,12 @@ void Catalog::stage_inventory(Information &next, std::shared_ptr<const Inventory
   }
   next.inventory = std::move(inventory);
   std::erase_if(next.mpt_evidence, [&](const auto &evidence) {
-    return std::none_of(
-        next.inventory->services.begin(), next.inventory->services.end(),
-        [&](const auto &service) { return service.id.value == evidence->id.value; });
+    return std::none_of(next.inventory->services.begin(), next.inventory->services.end(),
+                        [&](const auto &service) {
+                          return service.id.value == evidence->id.value &&
+                                 (!service.mpt_source_packet ||
+                                  service.mpt_source_packet == evidence->source_packet_id);
+                        });
   });
 }
 

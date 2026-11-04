@@ -345,6 +345,30 @@ void flow_before_and_after_declaration_are_scoped() {
   CHECK(!h.bind(*sample));
 }
 
+void preflow_authority_switch_retires_pending_declarations() {
+  Harness h;
+  h.feed(signal(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0, 1));
+  h.feed(signal(audio_mpt(anchor_seconds << 32), 0x8000, 1));
+  const auto old = h.parser->information();
+  const auto service = old->inventory->services.front().id;
+  CHECK_EQ(old->mpt_evidence.size(), 1u);
+  h.feed(signal(mmt_package_fixture::package_list(2, {{101, 0x8001}}), 0, 2));
+  CHECK(h.parser->information()->mpt_evidence.empty());
+  CHECK_EQ(old->mpt_evidence.size(), 1u);
+  CHECK_EQ(old->mpt_evidence.front()->assets.front().timestamps.front().ntp, anchor_seconds << 32);
+  CHECK_EQ(h.parser->information()->inventory->services.front().id.value, service.value);
+  h.feed(signal(mmt_package_fixture::package_list(3, {{101, 0x8000}}), 0, 3));
+  h.feed(signal(audio_mpt((anchor_seconds + 1) << 32, 60000, 9), 0x8000, 2));
+  h.feed(mmt_evidence_fixture::compressed(
+      1, 0x60,
+      mmt_fixture::mmtp_packet(0xf310, 1, 100U << 16, true,
+                               mmt_fixture::mpu_payload(1, {0x11, 0x22})),
+      1));
+  auto sample = h.next();
+  CHECK(h.bind(*sample));
+  CHECK(h.clock()->mmt_history->conflicts.empty());
+}
+
 void independent_configuration_semantics_reject_raw_ahead_changes() {
   Harness h;
   auto wire = headers();
@@ -1822,6 +1846,21 @@ void initial_video_continuation_after_audio_is_startup_recovery() {
   }
 }
 
+void absent_basic_does_not_hide_a_known_extended_array_overrun() {
+  for (unsigned count : {4u, 5u}) {
+    Harness h;
+    auto wire = signal(declared_audio({1}, false, true), 0x8000, 1, true);
+    for (unsigned i = 1; i <= count; ++i)
+      append(wire, media(i, i == 1));
+    h.feed(wire);
+    std::cerr << "partial declaration count=" << count
+              << " initial=" << h.parser->diagnostics().initial_tracks
+              << " loss=" << h.parser->diagnostics().discontinuities << "\n";
+    CHECK_EQ(h.parser->diagnostics().initial_tracks, 4u);
+    CHECK_EQ(h.parser->diagnostics().discontinuities, count == 5 ? 1u : 0u);
+  }
+}
+
 void initial_mapping_wait_after_audio_preserves_real_loss() {
   for (bool sequence_loss : {false, true}) {
     Bytes body{0xfc, 2, 0, 101, 0, 0, 2};
@@ -2073,7 +2112,11 @@ int main(int argc, char **argv) {
   try {
     if (argc > 1) {
       const std::string_view selected = argv[1];
-      if (selected == "configuration")
+      if (selected == "preflow")
+        preflow_authority_switch_retires_pending_declarations();
+      else if (selected == "exhaustion")
+        absent_basic_does_not_hide_a_known_extended_array_overrun();
+      else if (selected == "configuration")
         independent_configuration_semantics_reject_raw_ahead_changes();
       else if (selected == "region")
         presentation_region_changes_are_configuration_changes();
@@ -2091,6 +2134,8 @@ int main(int argc, char **argv) {
     equivalent_receipts_bind_without_observing_the_used_receipt();
     split_receipts_and_repeated_overlapping_declarations();
     complete_array_conflict_is_sticky_and_bounded();
+    absent_basic_does_not_hide_a_known_extended_array_overrun();
+    preflow_authority_switch_retires_pending_declarations();
     flow_before_and_after_declaration_are_scoped();
     independent_configuration_semantics_reject_raw_ahead_changes();
     presentation_region_changes_are_configuration_changes();

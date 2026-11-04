@@ -133,7 +133,6 @@ final class RecordingStartTests: XCTestCase, @unchecked Sendable {
   func testMMTMediaAnalysisSeedsOnlyLocalInput() async throws {
     let fixture = MMTPlaybackTests.fixtureURL
     try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
-    // Local seeds stay private until the playback parser confirms the selected service.
     let source = try PreparedSource(PlaybackSourceContext(.file(fixture)))
     let head = try await MMTPlaybackTests.adoptHeadOrigin(source, wallLimit: 20)
     XCTAssertNotNil(head.information.mediaOrigin)

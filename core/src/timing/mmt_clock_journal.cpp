@@ -360,6 +360,17 @@ void MMTClockJournal::collect(const mmt::Information &root) {
                                  (!service.mpt_route_generation && generation == 1));
                        });
   };
+  const auto member = [&](const mmt::ContextKey &context, const std::vector<uint8_t> &package,
+                          KirinoServiceID id) {
+    if (!root.inventory)
+      return static_cast<const mmt::Inventory::Service *>(nullptr);
+    const auto found = std::find_if(
+        root.inventory->services.begin(), root.inventory->services.end(), [&](const auto &service) {
+          return service.id.value == id.value && service.transport.context == context &&
+                 service.transport.package == package;
+        });
+    return found == root.inventory->services.end() ? nullptr : &*found;
+  };
   const auto publish =
       [&](std::shared_ptr<MMTClockRoot> record) -> std::shared_ptr<const KirinoClockEvidence> {
     if (!record->route_generation || !record->has_timestamp || !record->has_extended ||
@@ -406,13 +417,19 @@ void MMTClockJournal::collect(const mmt::Information &root) {
   for (auto it = mappings_.begin(); it != mappings_.end();) {
     const auto &old = *it->source;
     const auto generation = mmt::route_generation(&root, old.context);
-    if ((old.route_generation && old.route_generation != generation) ||
+    const auto membership = member(old.context, old.package, old.service);
+    if ((it->membership_confirmed && !membership) ||
+        (membership && membership->mpt_source_packet &&
+         membership->mpt_source_packet != old.source_packet) ||
+        (old.route_generation && old.route_generation != generation) ||
         (!old.route_generation && generation > 1) ||
         (generation &&
          !authority(old.context, old.package, old.service, old.source_packet, generation))) {
       it = mappings_.erase(it);
       continue;
     }
+    if (membership)
+      it->membership_confirmed = true;
     if (!old.route_generation && generation == 1) {
       auto record =
           copy_mapping(old, reserve(budget_, sizeof(MMTClockRoot) + sizeof(KirinoClockEvidence) +
@@ -437,6 +454,10 @@ void MMTClockJournal::collect(const mmt::Information &root) {
           continue;
         const auto ingest = [&](uint32_t sequence, const mmt::MpuTimestamp *basic,
                                 const mmt::MpuExtendedTimestamp *extended) {
+          const auto membership = member(m->service.context, m->service.package, m->id);
+          if (membership && membership->mpt_source_packet &&
+              membership->mpt_source_packet != m->source_packet_id)
+            return;
           if (generation && !authority(m->service.context, m->service.package, m->id,
                                        m->source_packet_id, generation))
             return;
@@ -514,7 +535,8 @@ void MMTClockJournal::collect(const mmt::Information &root) {
           while (mappings_.size() >= entry_limit)
             if (!evict())
               throw analysis::Limit{};
-          mappings_.push_back({std::move(record), std::move(evidence), m->input_range.end, false});
+          mappings_.push_back({std::move(record), std::move(evidence), m->input_range.end, false,
+                               membership != nullptr});
         };
         for (const auto &timestamp : asset.timestamps) {
           const auto extended =

@@ -60,10 +60,13 @@ bool same_source_receipts(const std::optional<SourceTiming> &expected,
                           const std::optional<SourceTiming> &actual) {
   if (!expected || !actual)
     return false;
-  auto relative = *actual;
-  // Initial observed MPU is acquisition-relative, unlike its wire head/ordinal.
-  relative.initial_media_head = expected->initial_media_head;
-  return relative == *expected;
+  const auto receipt = [](const SourceTiming &v) {
+    return std::tie(v.ntp, v.pts_offset, v.dts_offset, v.timescale, v.access_unit_index,
+                    v.leap_indicator, v.applied_leap_correction, v.timestamp_receipt,
+                    v.extended_timestamp_receipt, v.sample_number, v.index_from_sample_number,
+                    v.mpu_head, v.ordinal_qualified);
+  };
+  return receipt(*expected) == receipt(*actual);
 }
 
 std::array<uint8_t, 32> digest(const Sample &sample, Operation *operation = nullptr) {
@@ -238,7 +241,8 @@ void Index::observe(const Sample &s, const Parser &parser) noexcept {
     for (const auto &e : entries_)
       if (e.header.track.value == h.track.value &&
           e.header.observation.acquisition_epoch == h.observation.acquisition_epoch &&
-          e.header.input_range == h.input_range && e.header.source_timing == h.source_timing &&
+          e.header.input_range == h.input_range &&
+          same_source_receipts(e.header.source_timing, h.source_timing) &&
           e.header.configuration_revision == h.configuration_revision)
         return;
     auto scratch = budget_.reserve(StorageKind::index, 1024);

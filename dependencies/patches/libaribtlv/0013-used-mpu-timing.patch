@@ -167,23 +167,22 @@
                  error(ErrorCode::Discontinuity, unit.input_range.begin, true,
                        "subtitle reference timestamp normalization overflowed");
              }
-@@ -933,8 +940,16 @@
+@@ -933,7 +940,15 @@
          if (reposition_epoch_ != 0 &&
              emitted_reposition_epochs_[unit.track_id] != reposition_epoch_) {
              unit.discontinuity = true;
 +            unit.discontinuity_reason = DiscontinuityReason::continuity_loss;
 +            unit.continuity_loss_offset.reset();
              emitted_reposition_epochs_[unit.track_id] = reposition_epoch_;
-         }
++        }
 +        if (!emitted_reposition_epochs_.contains(unit.track_id)) {
 +            try { emitted_reposition_epochs_.try_emplace(unit.track_id, reposition_epoch_); }
 +            catch (const std::bad_alloc &) {
 +                if (unit.source_timing) unit.source_timing->declaration_limited = true;
 +            }
-+        }
+         }
          sink_.onAccessUnit(std::move(unit));
      }
- 
 @@ -944,7 +959,7 @@
          auto& count = error_counts_[key];
          ++count;
@@ -442,22 +441,25 @@
          track.ordinal_qualified = false;
              on_error_(ErrorCode::Discontinuity, input_offset, true,
                        "dropped TTML sample without a delivery timestamp");
-@@ -576,9 +600,12 @@
+@@ -576,9 +600,14 @@
          // full NTP mapping received for the same context.
          ntp = expand_short_ntp(delivery->second, *latest_full_ntp_);
      } else {
 -        track.discontinuity = true;
-+        const bool initial_mapping = !track.emitted_access_unit &&
+-        track.ordinal_qualified = false;
+-        on_error_(ErrorCode::Discontinuity, input_offset, true,
++        const bool exhausted = extended != track.extended_timestamps.end() &&
++            (au_index >= extended->second.dts_pts_offsets.size() || au_index >= extended->second.pts_offsets.size());
++        const bool initial_mapping = !track.emitted_access_unit && !exhausted &&
 +            (timestamp == track.timestamps.end() || extended == track.extended_timestamps.end());
 +        if (initial_mapping) track.start_track();
 +        else track.lose_at(input_offset);
-         track.ordinal_qualified = false;
--        on_error_(ErrorCode::Discontinuity, input_offset, true,
++        track.ordinal_qualified = false;
 +        on_error_(initial_mapping ? ErrorCode::InitialTrack : ErrorCode::Discontinuity, input_offset, true,
                    "dropped access unit without a matching timestamp descriptor");
          return;
      }
-@@ -611,7 +638,12 @@
+@@ -611,7 +640,12 @@
      unit.source_timing = source_timing;
      unit.random_access = random_access;
      unit.discontinuity = track.discontinuity;
@@ -470,7 +472,7 @@
      const auto reference = track.info.subtitle ? track.info.subtitle->reference_start_ntp : std::nullopt;
      on_access_unit_(TimedAccessUnit{std::move(unit), ntp, track.info.kind, reference});
  }
-@@ -845,7 +877,7 @@
+@@ -845,7 +879,7 @@
      }
  
      if (aggregation && fragmentation != 0) {
@@ -479,7 +481,7 @@
          track.ordinal_qualified = false;
          on_error_(ErrorCode::MalformedInput, input_offset, true,
                    "aggregated MPU payload is also fragmented");
-@@ -857,16 +889,16 @@
+@@ -857,16 +891,16 @@
              const auto previous = track.extended_timestamps.find(*track.current_mpu_sequence);
              if (!track.wait_for_rap && previous != track.extended_timestamps.end() &&
                  track.au_index != previous->second.dts_pts_offsets.size()) {
@@ -499,7 +501,7 @@
          track.ordinal_qualified = false;
              }
          }
-@@ -889,7 +921,7 @@
+@@ -889,7 +923,7 @@
      }
      while (body_size != 0) {
          if (body_size < 2) {
@@ -508,7 +510,7 @@
          track.ordinal_qualified = false;
              on_error_(ErrorCode::MalformedInput, input_offset, true,
                        "truncated aggregated MFU length");
-@@ -899,7 +931,7 @@
+@@ -899,7 +933,7 @@
          body += 2;
          body_size -= 2;
          if (unit_size > body_size) {

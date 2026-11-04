@@ -25,6 +25,8 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
   {
     let first = try await source.open(purpose: .prepare)
     var config = KirinoAppleWorkerConfig()
+    config.demux.max_prepare_milliseconds = 240_000
+    config.demux.max_prepare_bytes = 32 << 20
     let firstMedia = try OpenedMediaInput(raw: first, prepared: source, config: &config)
     if wallLimit > 0 {
       var raw: OpaquePointer?
@@ -261,10 +263,8 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
         as? NSNumber)?.uint64Value)
     let source = try PreparedSource(PlaybackSourceContext(.file(fixture)))
     let head = try await Self.adoptHeadOrigin(source, wallLimit: 20)
-    try XCTSkipUnless(
-      head.information.mediaOrigin != nil,
-      "real MMT recording yields no clock evidence, so no head origin (pre-existing journal binding gap)"
-    )
+    XCTAssertNotNil(
+      head.information.mediaOrigin, "real MMT head must establish its shared media origin")
     let headStart = head.information
     let worker = MediaWorker()
     let selections = worker.events.consumeSelectionResults()
@@ -304,9 +304,10 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     await worker.join()
     consumer.cancel()
     let start = try XCTUnwrap(latest, "seek worker never published recordingStart")
+    XCTAssertEqual(start.originIdentity, headStart.originIdentity)
+    XCTAssertEqual(start.mediaOrigin, headStart.mediaOrigin)
     if start.estimatedDate == nil {
-      if headStart.estimatedDate == nil { throw XCTSkip("NTP not observed in the read window") }
-      XCTFail("head had an estimate but the seek worker published none: \(start)")
+      XCTAssertNil(headStart.estimatedDate, "a qualified head date must survive seek")
       return
     }
     XCTAssertTrue(
@@ -323,6 +324,47 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     }
     if ProcessInfo.processInfo.environment["KIRINO_MMT_TRACE"] != nil {
       print("MMT seek start \(start) head \(headStart)")
+    }
+  }
+
+  func testBS8KQualifiedRecordingOrigin() async throws {
+    let url = fixture.deletingLastPathComponent().appendingPathComponent("bs8k-multichannel.mmts")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "8K fixture missing")
+    let source = try PreparedSource(PlaybackSourceContext(.file(url)))
+    let origin = try await Self.adoptHeadOrigin(source, wallLimit: 240)
+    XCTAssertNotNil(origin.information.mediaOrigin)
+    XCTAssertNotNil(origin.information.estimatedDate, "qualified NTP input must establish UTC")
+    XCTAssertEqual(origin.information.reliability, .headVerified)
+    XCTAssertNotNil(origin.information.lowerBound)
+    XCTAssertNotNil(origin.information.upperBound)
+  }
+
+  @MainActor
+  func testRealMMTPositionAcrossTwoByteSeeks() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    let session = await PlaybackSession()
+    await session.setMuted(true)
+    do {
+      _ = try await session.prepare(PlaybackSourceContext(.file(fixture)))
+      var head = await session.position()
+      let deadline = Date().addingTimeInterval(20)
+      while head.recordingStart.mediaOrigin == nil && Date() < deadline {
+        try await Task.sleep(nanoseconds: 50_000_000)
+        head = await session.position()
+      }
+      XCTAssertNotNil(head.recordingStart.mediaOrigin)
+      let identity = head.recordingStart.originIdentity
+      for fraction in [0.5, 0.3] {
+        let result = try await session.seek(toByteFraction: fraction)
+        XCTAssertEqual(result.actual.recordingStart.originIdentity, identity)
+        XCTAssertEqual(result.actual.recordingStart.mediaOrigin, head.recordingStart.mediaOrigin)
+        XCTAssertNotNil(result.actual.elapsed)
+        XCTAssertNotNil(result.actual.bytePosition)
+      }
+      await session.stop()
+    } catch {
+      await session.stop()
+      throw error
     }
   }
 

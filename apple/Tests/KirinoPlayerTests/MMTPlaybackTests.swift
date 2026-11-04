@@ -293,9 +293,9 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     await fulfillment(of: [gotMedia], timeout: 120)
     var latest: RecordingStartInformation?
     for _ in 0..<200 {
-      if let value = worker.information?.latest()?.recordingStart, value.estimatedDate != nil {
+      if let value = worker.information?.latest()?.recordingStart {
         latest = value
-        break
+        if value.estimatedDate != nil { break }
       }
       try await Task.sleep(nanoseconds: 50_000_000)
     }
@@ -303,9 +303,11 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     selections.cancel()
     await worker.join()
     consumer.cancel()
-    let start = try XCTUnwrap(latest.map { $0 }, "seek worker never published recordingStart")
-    guard start.estimatedDate != nil else {
-      throw XCTSkip("NTP not observed in the seek read window")
+    let start = try XCTUnwrap(latest, "seek worker never published recordingStart")
+    if start.estimatedDate == nil {
+      if headStart.estimatedDate == nil { throw XCTSkip("NTP not observed in the read window") }
+      XCTFail("head had an estimate but the seek worker published none: \(start)")
+      return
     }
     XCTAssertTrue(
       start.reliability == .headVerified || start.reliability == .continuityAssumed, "\(start)")

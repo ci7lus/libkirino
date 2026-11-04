@@ -28,6 +28,9 @@ struct PlaybackLimits: Sendable {
   let maxKDFrames = 8
   let maxKDBytes = 128 * 1024 * 1024
   let monitorMilliseconds = 10
+  /// Steady playback is also pumped by every delivered media unit and the output keeps
+  /// a lead of many frames, so the monitor only needs about one 29.97 Hz frame period.
+  let steadyMonitorMilliseconds = 33
   let maxRetainedOutputFrames: Int
   let maxRetainedOutputBytes: Int
   let seekPrerollMilliseconds: UInt32 = 2000

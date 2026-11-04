@@ -3645,21 +3645,30 @@ public actor PlaybackSession {
     }
     guard timer == nil else { return }
     let id = UUID()
-    let interval = limits.monitorMilliseconds
+    let initial = monitorMilliseconds
     let task = Task { [weak self] in
+      var interval = initial
       while !Task.isCancelled {
         do { try await Task.sleep(for: .milliseconds(interval)) } catch { break }
-        guard !Task.isCancelled, await self?.monitorStep(id: id) == true else { break }
+        guard !Task.isCancelled, let next = await self?.monitorStep(id: id) else { break }
+        interval = next
       }
       await self?.monitorFinished(id: id)
     }
     timer = (id, task)
   }
 
-  private func monitorStep(id: UUID) async -> Bool {
-    guard timer?.id == id, shouldMonitor else { return false }
+  private var monitorMilliseconds: Int {
+    let steady =
+      state == .playing && startup == .running && seeking == nil
+      && !outputRecovering && !pipEnabled && pipTransition == nil && !holdingFrozen
+    return steady ? limits.steadyMonitorMilliseconds : limits.monitorMilliseconds
+  }
+
+  private func monitorStep(id: UUID) async -> Int? {
+    guard timer?.id == id, shouldMonitor else { return nil }
     _ = await pump()
-    return timer?.id == id && shouldMonitor
+    return timer?.id == id && shouldMonitor ? monitorMilliseconds : nil
   }
 
   private func monitorFinished(id: UUID) {

@@ -101,6 +101,36 @@ final class MonitorLifecycleTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await session.activeWorkers, 0)
   }
 
+  func testSteadyPlaybackMonitorsAtFramePeriod() async throws {
+    let worker = FakeMediaWorker(kinds: [.audio])
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let session = PlaybackSession(
+      output: await AppleOutput(backend: backend), workerFactory: { worker })
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
+    let generation = await session.generation
+    _ = await session.receive(.media(try audio(10), generation: generation))
+    try await session.play()
+    try await waitForAudio(backend, count: 1)
+    inputAssertEqual(await session.state, .playing)
+    try await Task.sleep(for: .milliseconds(50))
+    let limits = PlaybackLimits()
+    let before = await backend.observePresentation(output: .normal).stamp.revision
+    let start = ContinuousClock.now
+    try await Task.sleep(for: .milliseconds(limits.steadyMonitorMilliseconds * 12))
+    let elapsed = start.duration(to: .now).components
+    let milliseconds =
+      Double(elapsed.seconds) * 1000
+      + Double(elapsed.attoseconds) / 1_000_000_000_000_000
+    let after = await backend.observePresentation(output: .normal).stamp.revision
+    XCTAssertGreaterThan(after - before, 3, "steady playback must keep observing output")
+    XCTAssertLessThanOrEqual(
+      after - before,
+      UInt64(ceil(milliseconds / Double(limits.steadyMonitorMilliseconds))) + 2,
+      "steady playback polled output faster than the frame period")
+    await session.stop()
+  }
+
   func testRetiredMonitorCannotCreateExtraRetriesAfterResume() async throws {
     let worker = FakeMediaWorker(kinds: [.audio])
     let backend = await FakeOutput()

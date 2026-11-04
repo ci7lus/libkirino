@@ -11,6 +11,8 @@
 
 ## 作業と記録の分離
 
+- worktreeの作成・統合、記録の整理、build・packageの後片付け、履歴整理の前には、元checkoutの`.local/agent/agent-operations.md`の該当手順を読む。資料がない場合も、他者の変更、原本、実行中の成果物を変更・削除しない。
+- worktree・branchの削除は利用者の指示に従う。worktreeを削除する前に処理の停止と`summary.md`の保存を確認する。
 - `.local/`は`git check-ignore`で除外を確認し、コミットしない。`git add -f`で迂回しない。
 
 ## 実装と検証

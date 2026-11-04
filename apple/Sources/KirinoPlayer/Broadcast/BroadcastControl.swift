@@ -16,22 +16,37 @@ final class NativeBroadcastCollector: @unchecked Sendable {
   }
   deinit { kirino_broadcast_release(handle) }
 }
-private final class BroadcastPump {
+private final class BroadcastPump: @unchecked Sendable {
   let timer: DispatchSourceTimer
-  init(_ collector: NativeBroadcastCollector) {
+  // Touched only on the timer queue.
+  private var stamp: KirinoBroadcastStamp?
+  init(_ collector: NativeBroadcastCollector, changed: @escaping @Sendable () -> Void) {
     timer = DispatchSource.makeTimerSource(
       queue: DispatchQueue(label: "org.libkirino.broadcast-collector", qos: .userInitiated))
     // Sections wait in bounded ingress, so drain it in coalesced batches
     // instead of waking for every section.
     timer.schedule(deadline: .now(), repeating: .milliseconds(50), leeway: .milliseconds(10))
-    timer.setEventHandler {
+    timer.setEventHandler { [weak self] in
       var remaining = 0
       repeat {
         guard kirino_broadcast_process(collector.handle, 0, &remaining) == KIRINO_OK
         else { return }
       } while remaining > 0
+      var summary = KirinoBroadcastSummary()
+      guard let self, kirino_broadcast_query(collector.handle, &summary) == KIRINO_OK,
+        !Self.same(summary.stamp, self.stamp)
+      else { return }
+      self.stamp = summary.stamp
+      changed()
     }
     timer.resume()
+  }
+  private static func same(_ a: KirinoBroadcastStamp, _ b: KirinoBroadcastStamp?) -> Bool {
+    guard let b else { return false }
+    return a.observation.source.value == b.observation.source.value
+      && a.observation.acquisition_epoch == b.observation.acquisition_epoch
+      && a.content_revision == b.content_revision && a.state_revision == b.state_revision
+      && a.request_revision == b.request_revision
   }
   deinit { timer.cancel() }
 }
@@ -49,6 +64,27 @@ final class BroadcastControl: @unchecked Sendable {
   private var pump: BroadcastPump?
   private struct EventConsumer { weak var mailbox: BroadcastEventMailbox? }
   private var eventConsumers: [EventConsumer] = []
+  private var updateConsumers: [UUID: AsyncStream<Void>.Continuation] = [:]
+  /// Yields when the published snapshot stamp or the request changes. Module block
+  /// progress is not part of the stamp, so reception does not flood consumers.
+  func updates() throws -> AsyncStream<Void> {
+    let (stream, continuation) = AsyncStream<Void>.makeStream(
+      bufferingPolicy: .bufferingNewest(1))
+    let id = UUID()
+    try lock.withLock {
+      guard updateConsumers.count < 8 else { throw BroadcastAccessError.limited }
+      updateConsumers[id] = continuation
+    }
+    continuation.onTermination = { [weak self] _ in
+      self?.lock.withLock { _ = self?.updateConsumers.removeValue(forKey: id) }
+    }
+    return stream
+  }
+  private func announce() {
+    for continuation in lock.withLock({ Array(updateConsumers.values) }) {
+      continuation.yield()
+    }
+  }
   func registerEvents(_ mailbox: BroadcastEventMailbox, token: UInt64) throws {
     try lock.withLock {
       guard active, ready, token == self.token else { throw BroadcastAccessError.stale }
@@ -77,7 +113,9 @@ final class BroadcastControl: @unchecked Sendable {
           failure = error as? BroadcastAccessError ?? .limited
         }
       }
-      if active, failure == nil, let collector { pump = BroadcastPump(collector) }
+      if active, failure == nil, let collector {
+        pump = BroadcastPump(collector) { [weak self] in self?.announce() }
+      }
       return BroadcastCommand(control: self, request: request, token: token)
     }
   }
@@ -93,6 +131,7 @@ final class BroadcastControl: @unchecked Sendable {
       ready = failure == nil && active
       if !ready { pump = nil }
     }
+    announce()
   }
   func retire(_ command: BroadcastCommand) {
     lock.withLock {
@@ -104,6 +143,7 @@ final class BroadcastControl: @unchecked Sendable {
         pump = nil
       }
     }
+    announce()
   }
   func disable() {
     lock.withLock {
@@ -113,6 +153,7 @@ final class BroadcastControl: @unchecked Sendable {
       token &+= 1
       pump = nil
     }
+    announce()
   }
   func diagnostics() -> (NativeBroadcastCollector, Bool)? {
     lock.withLock { collector.map { ($0, active && ready) } }

@@ -394,6 +394,9 @@ public actor PlaybackSession {
     guard token == generation else { throw BroadcastAccessError.stale }
     return value
   }
+  /// Yields when a new broadcast snapshot is published or the request changes. A consumer
+  /// reads ``broadcastSnapshot()`` after each update instead of polling it.
+  public func broadcastUpdates() throws -> AsyncStream<Void> { try broadcastControl.updates() }
   public func broadcastChanges(after cursor: BroadcastCursor) async throws -> BroadcastDelta {
     let token = generation
     let value = try await broadcastExecutor.changes(broadcastControl, after: cursor)

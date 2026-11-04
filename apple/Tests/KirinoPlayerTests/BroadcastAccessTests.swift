@@ -6,6 +6,42 @@ import XCTest
 @testable import KirinoPlayer
 
 final class BroadcastAccessTests: XCTestCase, @unchecked Sendable {
+  private final class UpdateCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    var count: Int { lock.withLock { value } }
+    func increment() { lock.withLock { value += 1 } }
+  }
+  private func waitForCount(_ counter: UpdateCounter, above value: Int) async {
+    let deadline = ContinuousClock.now + .seconds(1)
+    while counter.count <= value, ContinuousClock.now < deadline {
+      try? await Task.sleep(for: .milliseconds(5))
+    }
+  }
+
+  func testUpdatesFollowPublishedChangesOnly() async throws {
+    let fixture = try BroadcastFixture()
+    let control = fixture.control()
+    let updates = try control.updates()
+    let counter = UpdateCounter()
+    let consumer = Task {
+      for await _ in updates { counter.increment() }
+    }
+    defer { consumer.cancel() }
+    try fixture.configure(.init(information: [.catalog]), control: control)
+    try await Task.sleep(for: .milliseconds(200))
+    let configured = counter.count
+    try fixture.headers()
+    try fixture.flush()
+    await waitForCount(counter, above: configured)
+    XCTAssertGreaterThan(counter.count, configured, "a new catalog publication was not announced")
+    try await Task.sleep(for: .milliseconds(100))
+    let published = counter.count
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(counter.count, published, "an unchanged collector announced an update")
+    control.disable()
+  }
+
   func testOmittedIndependentBroadcastViewsReportLimited() async throws {
     let fixture = try BroadcastFixture()
     try fixture.load([1, 2, 3])

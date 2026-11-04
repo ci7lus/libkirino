@@ -42,6 +42,13 @@ void RecordingOriginState::seed(const KirinoRecordingOrigin &publication) {
                              publication.anchor_utc,
                              view.continuity_identity,
                              view.head_coverage};
+  if (publication.assumed_anchor_utc.valid)
+    assumed_anchor_ = TOTObservation{view.source,
+                                     view.service,
+                                     publication.assumed_anchor_offset,
+                                     publication.assumed_anchor_utc,
+                                     publication.assumed_anchor_continuity,
+                                     false};
 }
 
 KirinoRecordingOrigin *RecordingOriginState::publication() {
@@ -57,6 +64,11 @@ KirinoRecordingOrigin *RecordingOriginState::publication() {
       analysis::Usage{0, 0, sizeof(KirinoRecordingOrigin) + sizeof(analysis::Reservation), 1});
   p->view = view_;
   p->anchor_utc = anchor_ ? anchor_->utc : KirinoTime{};
+  if (assumed_anchor_) {
+    p->assumed_anchor_utc = assumed_anchor_->utc;
+    p->assumed_anchor_offset = assumed_anchor_->physical_offset;
+    p->assumed_anchor_continuity = assumed_anchor_->continuity_identity;
+  }
   p->established_lower = established_lower_.valid ? established_lower_ : view_.lower_utc;
   p->established_upper = established_upper_.valid ? established_upper_ : view_.upper_utc;
   publication_ = p.release();
@@ -198,9 +210,12 @@ void RecordingOriginState::observe_tot(const TOTObservation &o) {
   view_.has_anchor = true;
   view_.first_anchor_offset = o.physical_offset;
   view_.anchor_resolution = {1, 1, 0, true};
-  view_.state = KIRINO_RECORDING_ORIGIN_PENDING;
-  view_.reason = view_.media_origin.valid ? KIRINO_RECORDING_REASON_MAPPING_PENDING
-                                          : KIRINO_RECORDING_REASON_ORIGIN_PENDING;
+  if (!view_.estimated_utc
+           .valid) { // An assumed estimate stays published until the head replaces it.
+    view_.state = KIRINO_RECORDING_ORIGIN_PENDING;
+    view_.reason = view_.media_origin.valid ? KIRINO_RECORDING_REASON_MAPPING_PENDING
+                                            : KIRINO_RECORDING_REASON_ORIGIN_PENDING;
+  }
   changed();
   resolve();
 }
@@ -232,6 +247,9 @@ void RecordingOriginState::lose_continuity(KirinoRecordingOriginReason reason) {
     return;
   revalidated_continuity_.reset();
   relation_.reset();
+  // A contradiction keeps its CONFLICT reason; a later loss adds nothing.
+  if (view_.reliability == KIRINO_RECORDING_RELIABILITY_CONTINUITY_CONTRADICTED)
+    return;
   view_.lower_utc = {};
   view_.upper_utc = {};
   view_.reason = reason;
@@ -251,7 +269,8 @@ void RecordingOriginState::lose_continuity(KirinoRecordingOriginReason reason) {
 void RecordingOriginState::resolve() {
   if (!relation_ || !view_.media_origin.valid)
     return;
-  if (view_.estimated_utc.valid) {
+  if (view_.estimated_utc.valid &&
+      view_.reliability == KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED) {
     const auto utc = anchor_ ? microseconds(anchor_->utc) : std::nullopt;
     const auto lo = microseconds(relation_->lower), hi = microseconds(relation_->upper),
                origin = microseconds(view_.media_origin);
@@ -298,6 +317,9 @@ void RecordingOriginState::resolve() {
     kirino_recording_origin_release(p);
     established_lower_ = view_.lower_utc;
     established_upper_ = view_.upper_utc;
+    assumed_anchor_.reset();
+    candidate_.reset();
+    candidate_interval_.reset();
   } catch (const analysis::Limit &) {
     view_ = previous;
     view_.reason = KIRINO_RECORDING_REASON_LIMIT;
@@ -317,14 +339,40 @@ void RecordingOriginState::resolve_assumed(const ClockRelation &o) {
     return;
   const auto limit =
       policy_.elapsed_limit.valid ? microseconds(policy_.elapsed_limit) : std::nullopt;
+  if (policy_.elapsed_limit.valid && !limit)
+    return;
   if (__int128(aligned->first) - *origin < 0 ||
       (limit && __int128(aligned->second) - *origin > *limit))
     return;
-  if (view_.estimated_utc.valid)
+  if (view_.estimated_utc.valid &&
+      view_.reliability != KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED)
     return;
   const __int128 lower = __int128(*utc) - aligned->second + *origin;
   const __int128 upper = __int128(*utc) + 1000000 - aligned->first + *origin;
   const __int128 middle = lower + (upper - lower) / 2;
+  if (view_.estimated_utc.valid) {
+    // Compare with the range the estimate was established on, not the published bounds.
+    if (!established_lower_.valid || !established_upper_.valid)
+      return;
+    if (upper <= established_lower_.value || lower >= established_upper_.value) {
+      view_.lower_utc = {};
+      view_.upper_utc = {};
+      view_.precision = KIRINO_RECORDING_PRECISION_DEGRADED;
+      view_.reason = KIRINO_RECORDING_REASON_CONFLICT;
+      view_.reliability = KIRINO_RECORDING_RELIABILITY_CONTINUITY_CONTRADICTED;
+      changed();
+    } else if (assumed_anchor_ && tot.physical_offset == assumed_anchor_->physical_offset &&
+               utc == microseconds(assumed_anchor_->utc) && lower == established_lower_.value &&
+               upper == established_upper_.value &&
+               (!view_.lower_utc.valid || view_.precision != KIRINO_RECORDING_PRECISION_BOUNDED)) {
+      view_.lower_utc = established_lower_;
+      view_.upper_utc = established_upper_;
+      view_.precision = KIRINO_RECORDING_PRECISION_BOUNDED;
+      view_.reason = KIRINO_RECORDING_REASON_NONE;
+      changed();
+    }
+    return;
+  }
   if (lower >= upper || lower < INT64_MIN || upper > INT64_MAX || middle < INT64_MIN ||
       middle > INT64_MAX)
     return;
@@ -346,6 +394,7 @@ void RecordingOriginState::resolve_assumed(const ClockRelation &o) {
   } catch (const analysis::Limit &) {
     view_ = previous;
     view_.reason = KIRINO_RECORDING_REASON_LIMIT;
+    candidate_interval_.reset();
     changed();
   }
 }

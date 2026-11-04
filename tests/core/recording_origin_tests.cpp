@@ -490,7 +490,187 @@ static void stream_seek_matches_contiguous_head_estimate() {
   CHECK_EQ(s.upper_utc.value, c.upper_utc.value);
 }
 
+static KirinoServiceID assume_base(KirinoAnalysis *a) {
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a);
+  auto service = seek_after_head(a);
+  auto c1 = v.continuity_identity + 1;
+  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_clock_relation(
+      {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c1});
+  auto o = query(a);
+  CHECK_EQ(o.estimated_utc.value, 388100000);
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
+  return service;
+}
+
+static void check_assumed_bounded(const KirinoRecordingOriginView &o) {
+  CHECK_EQ(o.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
+  CHECK(o.lower_utc.valid && o.upper_utc.valid);
+  CHECK_EQ(o.lower_utc.value, 387500000);
+  CHECK_EQ(o.upper_utc.value, 388700000);
+  CHECK_EQ(o.estimated_utc.value, 388100000);
+}
+
+static void assumed_rejects_unconvertible_limit() {
+  auto a = analysis_assumed({600, 1, 1, true});
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = seek_after_head(a.get());
+  auto c1 = v.continuity_identity + 1;
+  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_clock_relation(
+      {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c1});
+  CHECK(!query(a.get()).estimated_utc.valid);
+}
+
+static void assumed_survives_seed_and_revalidates() {
+  auto a = analysis_assumed();
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = assume_base(a.get());
+  r.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+  auto o = query(a.get());
+  CHECK_EQ(o.estimated_utc.value, 388100000);
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
+  CHECK_EQ(o.precision, KIRINO_RECORDING_PRECISION_DEGRADED);
+  CHECK(!o.lower_utc.valid && !o.upper_utc.valid);
+  auto p = publication(a.get());
+  KirinoAnalysisConfig c{};
+  c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
+  c.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  c.observe_clock = true;
+  c.assume_origin_continuity = true;
+  c.identity = kirino_analysis_identity(a.get());
+  auto b = analysis(&c);
+  CHECK_EQ(kirino_analysis_seed_recording_origin(b.get(), p.get()), KIRINO_OK);
+  CHECK_EQ(query(b.get()).reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
+  auto &next = b->ts()->recording_origin;
+  auto c2 = v.continuity_identity + 2;
+  next.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c2, false});
+  next.observe_clock_relation(
+      {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c2});
+  check_assumed_bounded(query(b.get()));
+}
+
+static void contradict(KirinoAnalysis *a, KirinoServiceID service) {
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a);
+  auto c2 = v.continuity_identity + 2;
+  r.observe_tot({v.source, service, 90000, {1000, 1, 0, true}, c2, false});
+  r.observe_clock_relation(
+      {v.source, service, 90000, {7223, 10, 0, true}, {7225, 10, 0, true}, c2});
+}
+
+static void check_contradicted(const KirinoRecordingOriginView &o) {
+  CHECK_EQ(o.estimated_utc.value, 388100000);
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_CONTRADICTED);
+  CHECK_EQ(o.precision, KIRINO_RECORDING_PRECISION_DEGRADED);
+  CHECK(!o.lower_utc.valid && !o.upper_utc.valid);
+  CHECK_EQ(o.reason, KIRINO_RECORDING_REASON_CONFLICT);
+  CHECK_EQ(o.state, KIRINO_RECORDING_ORIGIN_ESTIMATED);
+}
+
+static void disjoint_interval_contradicts_and_keeps_date() {
+  auto a = analysis_assumed();
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = assume_base(a.get());
+  contradict(a.get(), service);
+  check_contradicted(query(a.get()));
+  auto c3 = v.continuity_identity + 3, c4 = v.continuity_identity + 4;
+  r.observe_tot({v.source, service, 70000, {1000, 1, 0, true}, c3, false});
+  r.observe_clock_relation(
+      {v.source, service, 70000, {6223, 10, 0, true}, {6225, 10, 0, true}, c3});
+  check_contradicted(query(a.get()));
+  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c4, false});
+  r.observe_clock_relation(
+      {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c4});
+  check_contradicted(query(a.get()));
+  r.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+  check_contradicted(query(a.get()));
+}
+
+static void intersecting_interval_keeps_assumed() {
+  auto a = analysis_assumed();
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = assume_base(a.get());
+  auto c2 = v.continuity_identity + 2;
+  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c2, false});
+  r.observe_clock_relation(
+      {v.source, service, 50000, {6228, 10, 0, true}, {6230, 10, 0, true}, c2});
+  check_assumed_bounded(query(a.get()));
+}
+
+static void degraded_assumed_is_not_contradicted() {
+  auto a = analysis_assumed();
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = assume_base(a.get());
+  auto c2 = v.continuity_identity + 2;
+  r.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+  r.observe_tot({v.source, service, 60000, {1000, 1, 0, true}, c2, false});
+  r.observe_clock_relation(
+      {v.source, service, 60000, {6223, 10, 0, true}, {6225, 10, 0, true}, c2});
+  auto o = query(a.get());
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
+  CHECK_EQ(o.estimated_utc.value, 388100000);
+}
+
+static void replace_with_head(KirinoAnalysis *a, KirinoServiceID service) {
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a);
+  r.observe_tot({v.source, service, 500, {100, 1, 0, true}, v.continuity_identity, true});
+  r.observe_clock_relation(
+      {v.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, v.continuity_identity});
+}
+
+static void check_head_verified(const KirinoRecordingOriginView &o) {
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
+  CHECK_EQ(o.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+  CHECK_EQ(o.reason, KIRINO_RECORDING_REASON_NONE);
+  CHECK_EQ(o.estimated_utc.value, 88100000);
+  CHECK_EQ(o.lower_utc.value, 87500000);
+  CHECK_EQ(o.upper_utc.value, 88700000);
+}
+
+static void head_verified_replaces_assumed_once() {
+  auto a = analysis_assumed();
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = assume_base(a.get());
+  replace_with_head(a.get(), service);
+  auto o = query(a.get());
+  check_head_verified(o);
+  CHECK(!r.accepts_unanchored_tot());
+  auto c2 = v.continuity_identity + 2;
+  r.observe_tot({v.source, service, 90000, {1000, 1, 0, true}, c2, false});
+  r.observe_clock_relation(
+      {v.source, service, 90000, {7223, 10, 0, true}, {7225, 10, 0, true}, c2});
+  auto after = query(a.get());
+  check_head_verified(after);
+  CHECK_EQ(after.revision, o.revision);
+}
+
+static void head_verified_replaces_contradicted() {
+  auto a = analysis_assumed();
+  auto service = assume_base(a.get());
+  contradict(a.get(), service);
+  check_contradicted(query(a.get()));
+  replace_with_head(a.get(), service);
+  check_head_verified(query(a.get()));
+}
+
 int main() {
+  assumed_rejects_unconvertible_limit();
+  assumed_survives_seed_and_revalidates();
+  disjoint_interval_contradicts_and_keeps_date();
+  intersecting_interval_keeps_assumed();
+  degraded_assumed_is_not_contradicted();
+  head_verified_replaces_assumed_once();
+  head_verified_replaces_contradicted();
   assumed_tot_after_seek_estimates_with_assumed_reliability();
   assumed_disabled_without_policy();
   assumed_requires_media_origin();

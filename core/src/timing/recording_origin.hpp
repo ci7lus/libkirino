@@ -15,6 +15,8 @@ struct KirinoRecordingOrigin {
   std::atomic<size_t> references{1};
   KirinoRecordingOriginView view{};
   KirinoTime anchor_utc{}, established_lower{}, established_upper{};
+  KirinoTime assumed_anchor_utc{};
+  uint64_t assumed_anchor_offset = 0, assumed_anchor_continuity = 0;
   std::unique_ptr<kirino::analysis::Reservation> reservation;
   ~KirinoRecordingOrigin();
 };

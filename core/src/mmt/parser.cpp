@@ -209,6 +209,7 @@ struct Parser::Impl final : aribtlv::Sink {
     limits.max_access_unit = budget.limits().max_payload_bytes;
     limits.max_ttml_sample = budget.limits().max_payload_bytes;
     limits.collect_application_resources = false;
+    limits.rate_limit_error_callbacks = false;
     limits.collection_policy = collection == Collection::playback
                                    ? aribtlv::CollectionPolicy::Playback
                                    : aribtlv::CollectionPolicy::Information;
@@ -1115,6 +1116,9 @@ struct Parser::Impl final : aribtlv::Sink {
       break;
     case aribtlv::ErrorCode::ResourceLimit:
       count = &diagnostics.resource_limits;
+      break;
+    case aribtlv::ErrorCode::InitialTrack:
+      count = &diagnostics.initial_tracks;
       break;
     }
     if (*count != UINT64_MAX)

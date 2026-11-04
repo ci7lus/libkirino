@@ -240,7 +240,7 @@
         },
         {
           "path": "dependencies/patches/libaribtlv/0013-used-mpu-timing.patch",
-          "sha256": "b18e28193d0322687e1a5ea1f2641b1f8faf43cdade6eaa5efa4ae6ed56d4d2a"
+          "sha256": "11d17d2c7bb8621c7e945f8eb7771ec8c846e2312ff964a14f320fa94bb322bd"
         }
       ],
       "configure": [

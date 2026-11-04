@@ -5,11 +5,21 @@
  #define ARIBTLV_VERSION_INT \
      ((ARIBTLV_VERSION_MAJOR << 16) | (ARIBTLV_VERSION_MINOR << 8) | ARIBTLV_VERSION_PATCH)
 -#define ARIBTLV_C_API_VERSION 5
-+#define ARIBTLV_C_API_VERSION 6
++#define ARIBTLV_C_API_VERSION 7
  
  typedef struct aribtlv_demuxer aribtlv_demuxer;
  typedef struct aribtlv_duration_probe aribtlv_duration_probe;
-@@ -107,6 +107,14 @@
+@@ -56,7 +56,8 @@
+     ARIBTLV_ERROR_MALFORMED_INPUT = 0,
+     ARIBTLV_ERROR_UNSUPPORTED_FEATURE = 1,
+     ARIBTLV_ERROR_DISCONTINUITY = 2,
+-    ARIBTLV_ERROR_RESOURCE_LIMIT = 3
++    ARIBTLV_ERROR_RESOURCE_LIMIT = 3,
++    ARIBTLV_ERROR_INITIAL_TRACK = 4
+ } aribtlv_error_code;
+ 
+ typedef struct aribtlv_timestamp {
+@@ -107,6 +108,14 @@
      uint16_t source_packet_id;
      uint8_t table_version;
  } aribtlv_mapping_receipt;
@@ -24,7 +34,7 @@
  typedef struct aribtlv_source_timing {
      uint64_t ntp;
      int64_t pts_offset, dts_offset;
-@@ -120,6 +128,8 @@
+@@ -120,6 +129,8 @@
      uint8_t index_from_sample_number;
      uint8_t has_mpu_head, ordinal_qualified, initial_media_head;
      aribtlv_input_range mpu_head;
@@ -33,7 +43,7 @@
  } aribtlv_source_timing;
  
  typedef struct aribtlv_access_unit {
-@@ -137,6 +147,9 @@
+@@ -137,6 +148,9 @@
      aribtlv_source_timing source_timing;
      uint8_t random_access;
      uint8_t discontinuity;
@@ -77,9 +87,33 @@
  };
  
  enum class ErrorCode {
+@@ -645,6 +656,7 @@
+     UnsupportedFeature,
+     Discontinuity,
+     ResourceLimit,
++    InitialTrack,
+ };
+ 
+ struct Error {
+@@ -666,6 +678,7 @@
+     std::size_t max_packet_states = 256;
+     std::size_t max_packages = 64;
+     bool collect_application_resources = true;
++    bool rate_limit_error_callbacks = true;
+     std::size_t max_application_pending_units = 4096;
+     std::size_t max_application_pending_bytes = 64 * 1024 * 1024;
+     std::size_t max_application_resource = 16 * 1024 * 1024;
 --- a/src/c_api.cpp
 +++ b/src/c_api.cpp
-@@ -192,6 +192,14 @@
+@@ -82,6 +82,7 @@
+     case aribtlv::ErrorCode::UnsupportedFeature: return ARIBTLV_ERROR_UNSUPPORTED_FEATURE;
+     case aribtlv::ErrorCode::Discontinuity: return ARIBTLV_ERROR_DISCONTINUITY;
+     case aribtlv::ErrorCode::ResourceLimit: return ARIBTLV_ERROR_RESOURCE_LIMIT;
++    case aribtlv::ErrorCode::InitialTrack: return ARIBTLV_ERROR_INITIAL_TRACK;
+     }
+     return ARIBTLV_ERROR_MALFORMED_INPUT;
+ }
+@@ -192,6 +193,14 @@
  
      void onAccessUnit(aribtlv::AccessUnit&& source) override {
          if (!callbacks_.on_access_unit) return;
@@ -94,7 +128,7 @@
          const aribtlv_access_unit event{
              source.track_id,
              codec(source.codec),
-@@ -219,9 +227,14 @@
+@@ -219,9 +228,14 @@
                  static_cast<std::uint8_t>(source.source_timing->ordinal_qualified),
                  static_cast<std::uint8_t>(source.source_timing->initial_media_head),
                  {source.source_timing->mpu_head.value_or(aribtlv::InputRange{}).begin,
@@ -150,6 +184,15 @@
          sink_.onAccessUnit(std::move(unit));
      }
  
+@@ -944,7 +959,7 @@
+         auto& count = error_counts_[key];
+         ++count;
+         const bool power_of_two = (count & (count - 1U)) == 0;
+-        if (power_of_two) {
++        if (power_of_two || !limits_.rate_limit_error_callbacks || !recoverable || code == ErrorCode::ResourceLimit) {
+             sink_.onError(Error{code, offset, recoverable, std::move(message)});
+         }
+     }
 --- a/src/mmtp_media_parser.cpp
 +++ b/src/mmtp_media_parser.cpp
 @@ -90,7 +90,7 @@
@@ -233,16 +276,17 @@
          track.ordinal_qualified = false;
              on_error_(ErrorCode::MalformedInput, input_offset, true,
                        "HEVC NAL unit is shorter than its header");
-@@ -274,7 +274,7 @@
+@@ -274,7 +274,8 @@
              // RAP_flag in terms of carrying the head of the access point.
              pending = {};
              track.skipping_hevc_picture = true;
 -            track.discontinuity = true;
-+            track.lose_at(input_offset);
++            if (track.emitted_access_unit) track.lose_at(input_offset);
++            else track.start_track();
          track.ordinal_qualified = false;
              return;
          }
-@@ -302,7 +302,7 @@
+@@ -302,7 +303,7 @@
          if (pending.data.size() > limits_.max_access_unit ||
              limits_.max_access_unit - pending.data.size() < nal_size + 3) {
              pending = {};
@@ -251,7 +295,7 @@
          track.ordinal_qualified = false;
              on_error_(ErrorCode::ResourceLimit, input_offset, true,
                        "HEVC decoded access unit exceeds configured limit");
-@@ -325,7 +325,7 @@
+@@ -325,7 +326,7 @@
          }
  
          if (size > 0x1fff) {
@@ -260,7 +304,7 @@
          track.ordinal_qualified = false;
              on_error_(ErrorCode::ResourceLimit, input_offset, true,
                        "AAC AudioMuxElement exceeds the 13-bit LOAS length");
-@@ -343,7 +343,7 @@
+@@ -343,7 +344,7 @@
      }
  
      if (track.info.codec != Codec::Ttml || size < 7) {
@@ -269,7 +313,7 @@
          track.ordinal_qualified = false;
          on_error_(ErrorCode::MalformedInput, input_offset, true,
                    "truncated or unsupported TTML MFU");
-@@ -359,7 +359,7 @@
+@@ -359,7 +360,7 @@
      const bool info_list = ((flags >> 2U) & 1U) != 0;
      if (data_type > 7 || subsample_number > last_subsample ||
          (subsample_number == 0 && data_type != 0)) {
@@ -278,7 +322,7 @@
          track.ordinal_qualified = false;
          on_error_(ErrorCode::UnsupportedFeature, input_offset, true,
                    "unsupported TTML data type or invalid subsample number");
-@@ -368,7 +368,7 @@
+@@ -368,7 +369,7 @@
      std::size_t cursor = 5;
      const std::size_t length_size = length_extended ? 4 : 2;
      if (size - cursor < length_size) {
@@ -287,7 +331,7 @@
          track.ordinal_qualified = false;
          on_error_(ErrorCode::MalformedInput, input_offset, true,
                    "truncated TTML data length");
-@@ -381,7 +381,7 @@
+@@ -381,7 +382,7 @@
      if (subsample_number == 0 && last_subsample > 0 && info_list) {
          for (std::uint16_t index = 0; index < last_subsample; ++index) {
              if (size - cursor < 1 + length_size) {
@@ -296,7 +340,7 @@
          track.ordinal_qualified = false;
                  on_error_(ErrorCode::MalformedInput, input_offset, true,
                            "truncated TTML subsample information list");
-@@ -389,7 +389,7 @@
+@@ -389,7 +390,7 @@
              }
              const auto listed_data_type = static_cast<std::uint8_t>(data[cursor] >> 4U);
              if (listed_data_type > 7) {
@@ -305,7 +349,7 @@
          track.ordinal_qualified = false;
                  on_error_(ErrorCode::UnsupportedFeature, input_offset, true,
                            "unsupported TTML resource data type");
-@@ -399,7 +399,7 @@
+@@ -399,7 +400,7 @@
          }
      }
      if (data_size > size - cursor || data_size > limits_.max_ttml_sample) {
@@ -314,7 +358,7 @@
          track.ordinal_qualified = false;
          on_error_(data_size > limits_.max_ttml_sample
                        ? ErrorCode::ResourceLimit : ErrorCode::MalformedInput,
-@@ -411,7 +411,7 @@
+@@ -411,7 +412,7 @@
      if (!subtitle.active || subtitle.sequence != subtitle_sequence ||
          subtitle.last_subsample != last_subsample || subtitle.mpu_sequence != mpu_sequence) {
          if (subtitle.active) {
@@ -323,7 +367,7 @@
          track.ordinal_qualified = false;
              on_error_(ErrorCode::Discontinuity, input_offset, true,
                        "new TTML unit replaced an incomplete subsample group");
-@@ -442,7 +442,7 @@
+@@ -442,7 +443,7 @@
      for (const auto& value : subtitle.subsamples) total_size += value->data.size();
      if (total_size > limits_.max_ttml_sample) {
          subtitle = {};
@@ -332,7 +376,7 @@
          track.ordinal_qualified = false;
          on_error_(ErrorCode::ResourceLimit, input_offset, true,
                    "reassembled TTML sample exceeds configured limit");
-@@ -451,7 +451,7 @@
+@@ -451,7 +452,7 @@
      if (subtitle.subsamples.empty() || !subtitle.subsamples[0].has_value() ||
          subtitle.subsamples[0]->data_type != 0) {
          subtitle = {};
@@ -341,7 +385,7 @@
          track.ordinal_qualified = false;
          on_error_(ErrorCode::MalformedInput, input_offset, true,
                    "TTML subtitle group has no document in subsample zero");
-@@ -509,7 +509,7 @@
+@@ -509,7 +510,7 @@
          au_index < extended->second.dts_pts_offsets.size() &&
          au_index < extended->second.pts_offsets.size()) {
          if (!extended->second.uniform_pts_offsets) {
@@ -350,7 +394,7 @@
          track.ordinal_qualified = false;
              on_error_(ErrorCode::UnsupportedFeature, input_offset, true,
                        "dropped access unit: pts_offset_type 2 supplied a non-uniform "
-@@ -525,7 +525,7 @@
+@@ -525,7 +526,7 @@
              static_cast<std::int64_t>(au_index) * extended->second.pts_offsets[0];
          pts_offset = dts_offset + extended->second.dts_pts_offsets[au_index];
          if (track.last_emitted_dts.has_value() && dts_offset < *track.last_emitted_dts) {
@@ -359,7 +403,7 @@
          track.ordinal_qualified = false;
              on_error_(ErrorCode::MalformedInput, input_offset, true,
                        "dropped access unit with a decreasing decode timestamp inside an MPU");
-@@ -553,6 +553,29 @@
+@@ -553,6 +554,29 @@
              timestamp->second.receipt, extended->second.receipt, sample_number,
              false, track.mpu_head, track.ordinal_qualified,
              track.first_media_rap && !unconfigured_media_seen_ && track.mpu_head && track.first_media_offset == track.mpu_head->begin};
@@ -389,7 +433,7 @@
          // Deliberately corrects unit.source_ntp too, not just the media
          // timeline: TR-B39 Appendix 1 section 2.1 documents this model as
          // leaving the receiver a full second "asynchronous with respect to
-@@ -564,7 +587,7 @@
+@@ -564,7 +588,7 @@
      } else if (track.info.codec == Codec::Ttml && latest_full_ntp_.has_value()) {
          const auto delivery = track.delivery_timestamps.find(mpu_sequence);
          if (delivery == track.delivery_timestamps.end()) {
@@ -398,27 +442,35 @@
          track.ordinal_qualified = false;
              on_error_(ErrorCode::Discontinuity, input_offset, true,
                        "dropped TTML sample without a delivery timestamp");
-@@ -576,7 +599,7 @@
+@@ -576,9 +600,12 @@
          // full NTP mapping received for the same context.
          ntp = expand_short_ntp(delivery->second, *latest_full_ntp_);
      } else {
 -        track.discontinuity = true;
-+        track.lose_at(input_offset);
++        const bool initial_mapping = !track.emitted_access_unit &&
++            (timestamp == track.timestamps.end() || extended == track.extended_timestamps.end());
++        if (initial_mapping) track.start_track();
++        else track.lose_at(input_offset);
          track.ordinal_qualified = false;
-         on_error_(ErrorCode::Discontinuity, input_offset, true,
+-        on_error_(ErrorCode::Discontinuity, input_offset, true,
++        on_error_(initial_mapping ? ErrorCode::InitialTrack : ErrorCode::Discontinuity, input_offset, true,
                    "dropped access unit without a matching timestamp descriptor");
-@@ -611,7 +634,10 @@
+         return;
+     }
+@@ -611,7 +638,12 @@
      unit.source_timing = source_timing;
      unit.random_access = random_access;
      unit.discontinuity = track.discontinuity;
-+    if (unit.discontinuity) unit.discontinuity_reason = DiscontinuityReason::continuity_loss;
++    if (unit.discontinuity) unit.discontinuity_reason = track.discontinuity_reason;
 +    unit.continuity_loss_offset = track.continuity_loss_offset;
      track.discontinuity = false;
 +    track.continuity_loss_offset.reset();
++    track.discontinuity_reason = DiscontinuityReason::none;
++    track.emitted_access_unit = true;
      const auto reference = track.info.subtitle ? track.info.subtitle->reference_start_ntp : std::nullopt;
      on_access_unit_(TimedAccessUnit{std::move(unit), ntp, track.info.kind, reference});
  }
-@@ -845,7 +871,7 @@
+@@ -845,7 +877,7 @@
      }
  
      if (aggregation && fragmentation != 0) {
@@ -427,7 +479,7 @@
          track.ordinal_qualified = false;
          on_error_(ErrorCode::MalformedInput, input_offset, true,
                    "aggregated MPU payload is also fragmented");
-@@ -857,16 +883,16 @@
+@@ -857,16 +889,16 @@
              const auto previous = track.extended_timestamps.find(*track.current_mpu_sequence);
              if (!track.wait_for_rap && previous != track.extended_timestamps.end() &&
                  track.au_index != previous->second.dts_pts_offsets.size()) {
@@ -447,7 +499,7 @@
          track.ordinal_qualified = false;
              }
          }
-@@ -889,7 +915,7 @@
+@@ -889,7 +921,7 @@
      }
      while (body_size != 0) {
          if (body_size < 2) {
@@ -456,7 +508,7 @@
          track.ordinal_qualified = false;
              on_error_(ErrorCode::MalformedInput, input_offset, true,
                        "truncated aggregated MFU length");
-@@ -899,7 +925,7 @@
+@@ -899,7 +931,7 @@
          body += 2;
          body_size -= 2;
          if (unit_size > body_size) {
@@ -495,17 +547,25 @@
  #include <cstddef>
  #include <cstdint>
  #include <functional>
-@@ -184,6 +185,14 @@
+@@ -184,6 +185,22 @@
          bool ordinal_qualified = false;
          std::optional<std::uint64_t> first_media_offset;
          bool first_media_rap = false;
++        bool emitted_access_unit = false;
 +        std::shared_ptr<const UsedMpuDeclaration> used_declaration;
 +        std::optional<std::uint64_t> continuity_loss_offset;
++        DiscontinuityReason discontinuity_reason = DiscontinuityReason::none;
 +        void lose_at(std::optional<std::uint64_t> offset) {
-+            if (!discontinuity) continuity_loss_offset = offset;
++            if (!discontinuity || discontinuity_reason == DiscontinuityReason::initial_track) continuity_loss_offset = offset;
 +            else if (!offset || !continuity_loss_offset) continuity_loss_offset.reset();
 +            else continuity_loss_offset = std::max(*offset, *continuity_loss_offset);
 +            discontinuity = true;
++            discontinuity_reason = DiscontinuityReason::continuity_loss;
++        }
++        void start_track() {
++            if (discontinuity) return;
++            discontinuity = true;
++            discontinuity_reason = DiscontinuityReason::initial_track;
 +        }
          std::optional<std::int64_t> last_emitted_dts;
          // TR-B39 Appendix 1 Chapter 2: mpu_presentation_time_leap_indicator
@@ -528,13 +588,26 @@
      CHECK(aribtlv_demuxer_select_track(demuxer, (aribtlv_track_kind)99, 1) ==
            ARIBTLV_ERROR_INVALID_ARGUMENT);
 -    CHECK(ARIBTLV_C_API_VERSION == 5);
-+    CHECK(ARIBTLV_C_API_VERSION == 6);
++    CHECK(ARIBTLV_C_API_VERSION == 7);
      aribtlv_transport_context context = {0};
      context.kind = ARIBTLV_CONTEXT_HCFB;
      context.value.hcfb_cid = 4095;
 --- a/tests/demuxer_tests.cpp
 +++ b/tests/demuxer_tests.cpp
-@@ -1772,6 +1772,13 @@
+@@ -257,6 +257,12 @@
+         });
+     check(unsupported_callbacks > 0 && unsupported_callbacks < 10,
+           "identical recoverable errors were not rate-limited");
++    limits = {}; limits.rate_limit_error_callbacks = false;
++    TestSink exact_sink; aribtlv::Demuxer exact(exact_sink, limits);
++    exact.push(noisy_stream.data(), noisy_stream.size()); exact.flush();
++    check(std::count_if(exact_sink.errors.begin(), exact_sink.errors.end(), [](const auto &error) {
++        return error.code == aribtlv::ErrorCode::MalformedInput;
++    }) == 100, "exact diagnostic mode hid recoverable losses");
+ }
+ 
+ void append_u16(aribtlv::storage::Vector<std::uint8_t>& value, const std::size_t number) {
+@@ -1772,6 +1778,13 @@
      aribtlv_callbacks_init(&callbacks);
      callbacks.on_access_unit = [](void* opaque, const aribtlv_access_unit* unit) {
          auto& result = *static_cast<Output*>(opaque);
@@ -548,7 +621,7 @@
          result.unit = *unit;
          result.unit.data = nullptr;
          ++result.count;
-@@ -1865,6 +1872,10 @@
+@@ -1865,6 +1878,10 @@
                second_audio->source_timing->dts_offset == 3000 &&
                second_audio->source_timing->access_unit_index == 1,
            "second audio unit lost its indexed original offsets");

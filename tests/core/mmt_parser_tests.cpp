@@ -535,8 +535,25 @@ static void information_collection_preserves_budget_for_metadata() {
   CHECK_EQ(budget.usage().bytes, 0u);
 }
 
+static void repeated_real_diagnostics_are_not_throttled() {
+  auto wire = mmt_fixture::signalling_tlv(1, 0, mmt_fixture::video_discovery_message(1));
+  for (uint32_t sequence = 1; sequence <= 5; ++sequence) {
+    const auto packet =
+        mmt_fixture::tlv_for_mmtp(1, mmt_fixture::mmtp_packet(0xf300, sequence, 100U << 16, false,
+                                                              mmt_fixture::mpu_payload(1, {0})));
+    wire.insert(wire.end(), packet.begin(), packet.end());
+  }
+  input_test::pad_tlv(wire);
+  auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{124});
+  Parser parser({{124}, 1}, ids, 1, Budget{});
+  CHECK_EQ(parser.feed(wire, 0), KIRINO_OK);
+  CHECK_EQ(parser.finish(), KIRINO_OK);
+  CHECK_EQ(parser.diagnostics().malformed, 5u);
+}
+
 int main() {
   try {
+    repeated_real_diagnostics_are_not_throttled();
     delayed_picture_retains_the_completed_mapping_it_actually_uses();
     sample_range_ends_at_its_last_fragment_before_delayed_emission();
     ordinary_flow_identity_survives_independent_acquisition_order();

@@ -1792,6 +1792,72 @@ void carried_initial_video_loss_must_predate_the_first_audio_sample() {
   }
 }
 
+void initial_video_continuation_after_audio_is_startup_recovery() {
+  for (bool sequence_loss : {false, true}) {
+    auto wire = signal(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0, 1, true);
+    append(wire, av_mpt(video_anchor, audio_anchor, 8, 1));
+    append(wire, media());
+    append(wire, mmt_evidence_fixture::compressed(
+                     1, 0x61,
+                     mmt_fixture::mmtp_packet(0xf300, 1, 100U << 16, false,
+                                              mmt_fixture::mpu_payload(1, {0, 0, 0, 3, 2, 1, 0}))));
+    uint32_t sequence = sequence_loss ? 2 : 1;
+    for (const Bytes &nal : {Bytes{0, 0, 0, 2, 0x46, 1}, Bytes{0, 0, 0, 3, 0x26, 1, 0xac},
+                             Bytes{0, 0, 0, 2, 0x46, 1}}) {
+      ++sequence;
+      append(wire, mmt_evidence_fixture::compressed(
+                       1, 0x61,
+                       mmt_fixture::mmtp_packet(0xf300, sequence, 100U << 16,
+                                                sequence == (sequence_loss ? 3u : 2u),
+                                                mmt_fixture::mpu_payload(1, nal))));
+    }
+    append(wire, ntp(anchor_seconds << 32));
+    append(wire, filler());
+    auto id = source_identity();
+    Worker worker(wire, id.get());
+    worker.next();
+    worker.next();
+    CHECK_EQ(worker.origin().media_origin.valid, !sequence_loss);
+    CHECK_EQ(worker.origin().estimated_utc.valid, !sequence_loss);
+  }
+}
+
+void initial_mapping_wait_after_audio_preserves_real_loss() {
+  for (bool sequence_loss : {false, true}) {
+    Bytes body{0xfc, 2, 0, 101, 0, 0, 2};
+    for (unsigned track = 0; track < 2; ++track) {
+      Bytes descriptors;
+      mmt_fixture::descriptor(descriptors, 0x8011, {1, uint8_t(0x10 + track)});
+      mmt_fixture::descriptor(descriptors, 0x8014,
+                              {0xf3, 3, 1, 0x10, 0x11, 0xff, 0x5f, 'j', 'p', 'n'});
+      mmt_fixture::timing_descriptors(descriptors, track + 1, 60000, 4,
+                                      (anchor_seconds + track) << 32);
+      mmt_fixture::asset(body, uint16_t(0xf310 + track), "mp4a", descriptors);
+    }
+    Bytes table{0x20, 8};
+    mmt_fixture::append_u16(table, body.size());
+    append(table, body);
+    auto wire = signal(mmt_package_fixture::pa(table), 0x8000, 1, true);
+    append(wire, media());
+    append(wire, mmt_evidence_fixture::compressed(
+                     1, 0x61,
+                     mmt_fixture::mmtp_packet(0xf311, 1, 100U << 16, false,
+                                              mmt_fixture::mpu_payload(1, {0x11, 0x22}))));
+    append(wire, mmt_evidence_fixture::compressed(
+                     1, 0x61,
+                     mmt_fixture::mmtp_packet(0xf311, sequence_loss ? 3 : 2, 100U << 16, true,
+                                              mmt_fixture::mpu_payload(2, {0x11, 0x22}))));
+    append(wire, ntp(anchor_seconds << 32));
+    append(wire, filler());
+    auto id = source_identity();
+    Worker worker(wire, id.get());
+    worker.next();
+    worker.next();
+    CHECK_EQ(worker.origin().media_origin.valid, !sequence_loss);
+    CHECK_EQ(worker.origin().estimated_utc.valid, !sequence_loss);
+  }
+}
+
 SeekWire av_seek_wire(bool head_ntp = false) {
   SeekWire w;
   append(w.head, signal(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0, 1, true));
@@ -2037,6 +2103,8 @@ int main(int argc, char **argv) {
     loss_after_the_first_sample_rejects_late_head_utc();
     conflicted_first_component_cannot_complete_a_new_head();
     carried_initial_video_loss_must_predate_the_first_audio_sample();
+    initial_video_continuation_after_audio_is_startup_recovery();
+    initial_mapping_wait_after_audio_preserves_real_loss();
     actual_era_rollover_fraction_and_latest_unknown_clock();
     signed_precision_bounds_and_activation_are_not_exact_time();
     signalling_completion_brackets_are_after_interleaved_ntp();

@@ -4,12 +4,16 @@
 #include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <kirino/analysis.h>
 #include <kirino/caption.h>
 #include <kirino/decode.h>
 #include <kirino/demux.h>
 #include <kirino/input.h>
+#include <kirino/recording.h>
+#include <kirino/timing.h>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 
 namespace {
@@ -586,10 +590,130 @@ void bs4k_byte_seek_reacquires_and_decodes() {
   CHECK_GT(frames[KIRINO_MEDIA_VIDEO], 1u);
   CHECK_GT(frames[KIRINO_MEDIA_AUDIO], 19u);
 }
+
+void real_clock_origin_and_repeated_byte_seek(const char *name, bool require_utc) {
+  File file(path(name));
+  auto source = file.source();
+  KirinoSourceIdentity *source_identity = nullptr;
+  CHECK_EQ(kirino_source_identity_create(&source_identity), KIRINO_OK);
+  std::unique_ptr<KirinoSourceIdentity, decltype(&kirino_source_identity_release)> identity(
+      source_identity, kirino_source_identity_release);
+  KirinoInputConfig input_config{};
+  input_config.identity = source_identity;
+  input_config.wait_for_mmt_context = true;
+  input_config.max_probe_bytes = input_config.max_retained_bytes = 16u << 20;
+  input_config.max_probe_milliseconds = 240000;
+  input_config.max_probe_reads = 1u << 20;
+  KirinoInput *opened = nullptr;
+  CHECK_EQ(kirino_input_create(&source, &input_config, &opened), KIRINO_OK);
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input(opened, kirino_input_release);
+  CHECK_EQ(kirino_input_probe(opened), KIRINO_OK);
+  KirinoAnalysisConfig analysis_config{};
+  analysis_config.identity = source_identity;
+  analysis_config.transport = KIRINO_TRANSPORT_MMT;
+  analysis_config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  analysis_config.observe_clock = true;
+  KirinoAnalysis *raw = nullptr;
+  CHECK_EQ(kirino_analysis_create(&analysis_config, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> observer(
+      raw, kirino_analysis_destroy);
+  KirinoDemuxConfig config{};
+  config.input = opened;
+  config.observer = raw;
+  config.max_prepare_bytes = 32u << 20;
+  config.max_prepare_milliseconds = config.max_recovery_milliseconds = 240000;
+  KirinoDemux *d = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &d), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(d, kirino_demux_destroy);
+  std::set<uint64_t> bound_tracks;
+  size_t bound_audio = 0, bound_video = 0, packets = 0;
+  KirinoRecordingOriginView origin{};
+  while (packets < 200000 && uint64_t(ftello(file.f)) < (64u << 20)) {
+    KirinoPacket *p = nullptr;
+    const auto status = kirino_demux_next(d, &p);
+    if (status == KIRINO_END)
+      break;
+    CHECK_EQ(status, KIRINO_OK);
+    Packet packet(p, kirino_packet_release);
+    ++packets;
+    const auto *v = kirino_packet_view(p);
+    const auto stamp = kirino_packet_clock_stamp(p);
+    if (stamp.evidence) {
+      bound_tracks.insert(v->track.value);
+      if (v->codec == KIRINO_CODEC_HEVC)
+        ++bound_video;
+      if (v->codec == KIRINO_CODEC_AAC_LATM)
+        ++bound_audio;
+    }
+    CHECK_EQ(kirino_analysis_query_recording_origin(raw, &origin), KIRINO_OK);
+    if (origin.media_origin.valid && (!require_utc || origin.estimated_utc.valid))
+      break;
+  }
+
+  KirinoClockSnapshot *snapshot = nullptr;
+  CHECK_EQ(kirino_analysis_clock_snapshot(raw, &snapshot), KIRINO_OK);
+  const auto *clock = kirino_clock_snapshot_view(snapshot);
+  size_t qualified = 0;
+  for (size_t i = 0; i < clock->anchor_count; ++i)
+    if (clock->anchors[i].kind == KIRINO_TRANSPORT_MMT &&
+        clock->anchors[i].value.mmt.qualification == KIRINO_CLOCK_UTC_QUALIFIED)
+      ++qualified;
+
+  std::cout << "clock-origin " << name << " packets=" << packets
+            << " rawMappings=" << clock->point_count << " boundTracks=" << bound_tracks.size()
+            << " boundAudio=" << bound_audio << " boundVideo=" << bound_video
+            << " qualifiedNTP=" << qualified << " origin=" << origin.media_origin.value << "/"
+            << origin.media_origin.timescale << " UTC=" << origin.estimated_utc.valid
+            << " reliability=" << origin.reliability << " originState=" << origin.state
+            << " reason=" << origin.reason << " headCoverage=" << origin.head_coverage << std::endl;
+  CHECK(origin.media_origin.valid);
+  CHECK(origin.head_coverage);
+  CHECK_GT(bound_audio, 0u);
+  CHECK_GT(bound_video, 0u);
+  if (require_utc) {
+    CHECK_GT(qualified, 0u);
+    CHECK(origin.estimated_utc.valid);
+    CHECK_EQ(origin.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
+  }
+  kirino_clock_snapshot_release(snapshot);
+  const auto expected = origin;
+  for (unsigned seek = 0; seek < 2; ++seek) {
+    KirinoByteSeekResult result{};
+    CHECK_EQ(kirino_demux_seek_byte(d, file.size / (seek + 2), &result), KIRINO_OK);
+    bool bound = false;
+    for (unsigned n = 0; n < 30000 && !bound; ++n) {
+      KirinoPacket *p = nullptr;
+      CHECK_EQ(kirino_demux_next(d, &p), KIRINO_OK);
+      Packet packet(p, kirino_packet_release);
+      bound = kirino_packet_clock_stamp(p).evidence != nullptr;
+    }
+    CHECK(bound);
+    CHECK_EQ(kirino_analysis_query_recording_origin(raw, &origin), KIRINO_OK);
+    CHECK_EQ(origin.origin_identity, expected.origin_identity);
+    CHECK_EQ(origin.media_origin.value, expected.media_origin.value);
+    CHECK_EQ(origin.media_origin.timescale, expected.media_origin.timescale);
+    if (expected.estimated_utc.valid) {
+      CHECK(origin.estimated_utc.valid);
+      CHECK_EQ(origin.estimated_utc.value, expected.estimated_utc.value);
+    }
+    std::cout << "clock-seek " << name << " number=" << seek + 1
+              << " originIdentity=" << origin.origin_identity
+              << " origin=" << origin.media_origin.value << " UTC=" << origin.estimated_utc.valid
+              << " reliability=" << origin.reliability << " precision=" << origin.precision << '\n';
+  }
+}
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
   try {
+    if (argc > 1 && std::string(argv[1]) == "clock8") {
+      real_clock_origin_and_repeated_byte_seek("bs8k-multichannel.mmts", true);
+      return 0;
+    }
+    real_clock_origin_and_repeated_byte_seek("bs4k-hlg.mmts", false);
+    real_clock_origin_and_repeated_byte_seek("bs8k-multichannel.mmts", true);
+    if (argc > 1 && std::string(argv[1]) == "clock")
+      return 0;
     bs4k_hevc_main10_and_stereo_latm();
     bs8k_multichannel_latm();
     bs8k_runs_follow_configuration_and_epoch();

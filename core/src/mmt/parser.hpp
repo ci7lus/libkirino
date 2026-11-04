@@ -19,7 +19,8 @@ struct CompressedStorage {
 using StorageAdmission = std::function<KirinoStatus(const CompressedStorage &)>;
 
 struct Diagnostics {
-  uint64_t malformed = 0, unsupported = 0, discontinuities = 0, resource_limits = 0;
+  uint64_t malformed = 0, unsupported = 0, discontinuities = 0, resource_limits = 0,
+           initial_tracks = 0;
 };
 
 struct RestartReceipt {

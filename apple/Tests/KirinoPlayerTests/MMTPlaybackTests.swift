@@ -17,7 +17,6 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
   }
   private var fixture: URL { Self.fixtureURL }
 
-  /// Steps a bounded local worker and retains its origin in the shared source.
   static func adoptOrigin(
     _ source: PreparedSource, wallLimit: TimeInterval, byteOffset: UInt64? = nil
   ) async throws -> NativeRecordingOrigin {

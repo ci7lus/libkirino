@@ -79,7 +79,7 @@ static kirino::timing::UTCAnchorObservation tot(KirinoSourceID source, KirinoSer
                                                 uint64_t continuity, bool head) {
   const KirinoTime upper{utc.value == INT64_MAX ? INT64_MAX : utc.value + 1, utc.timescale,
                          utc.epoch, utc.valid};
-  return {source, service, offset, utc, upper, continuity, head};
+  return {source, service, offset, utc, upper, continuity, head, {1, 1, 0, true}};
 }
 
 static KirinoServiceTransportView ts(uint16_t service_id, uint16_t transport_stream_id) {
@@ -174,6 +174,8 @@ static void interval_arithmetic_pending_and_restoration() {
   CHECK_EQ(before.lower_utc.value, 87500000);
   CHECK_EQ(before.upper_utc.value, 88700000);
   CHECK_EQ(before.estimated_utc.value, 88100000);
+  CHECK_EQ(before.anchor_resolution.value, 1);
+  CHECK_EQ(before.anchor_resolution.timescale, 1);
   r.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
   auto degraded = query(a.get());
   CHECK_EQ(degraded.estimated_utc.value, before.estimated_utc.value);

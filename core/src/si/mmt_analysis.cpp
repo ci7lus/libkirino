@@ -705,6 +705,8 @@ KirinoStatus MMTState::feed(const uint8_t *data, size_t size, uint64_t offset) {
   if (a.phase == Phase::reacquiring) {
     // The input dropped since the limit breaks continuity with the origin.
     a.recording_origin.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+    a.head_first.reset();
+    a.head_anchor.reset();
     const auto reset = a.start_epoch(offset, nullptr);
     if (reset == KIRINO_LIMIT) {
       a.advance(size, offset, true);

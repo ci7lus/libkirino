@@ -62,6 +62,8 @@ typedef struct {
 /* Single analysis worker only. No I/O or media decoding. The fixed query
    allocates nothing; publication handles charge the shared snapshot budget. */
 KirinoStatus kirino_analysis_recording_origin(KirinoAnalysis *, KirinoRecordingOrigin **);
+/* For MMT, the transport bytes in a query copy are valid only until the next feed, demux step or seed
+   on that analysis; use kirino_analysis_recording_origin to retain them. */
 KirinoStatus kirino_analysis_query_recording_origin(const KirinoAnalysis *,
                                                     KirinoRecordingOriginView *);
 /* Before the first nonempty feed, same source and selected service only. */

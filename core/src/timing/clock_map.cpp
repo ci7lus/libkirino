@@ -289,7 +289,8 @@ void ClockJournal::utc(const std::shared_ptr<const SectionData> &section, uint64
                                                   {seconds, 1, 0, true},
                                                   {seconds + 1, 1, 0, true},
                                                   origin_continuity(),
-                                                  origin && !origin_continuity_lost});
+                                                  origin && !origin_continuity_lost,
+                                                  {1, 1, 0, true}});
   }
   if (intervals.empty() || !intervals.back().state.has_pcr)
     return;

@@ -18,6 +18,50 @@ final class MediaAdmissionTests: XCTestCase {
       presentationTime: PlaybackTime(value: pts, timescale: 1000, epoch: 1),
       duration: PlaybackTime(value: 16, timescale: 1000))
   }
+  func testVideoDemandRefillsInBatchesBetweenWatermarks() throws {
+    let limits = PlaybackLimits()
+    let ledger = MediaAdmission(limits: limits)
+    ledger.accept(generation: 1, epoch: 1, audio: 0, video: 0)
+    let capacity = limits.pendingCount(.video)
+    var held: [MediaReservation] = []
+    for sequence in 0..<capacity {
+      XCTAssertTrue(ledger.wants(.video), "demand stopped before the queue filled")
+      held.append(try XCTUnwrap(reserveVideo(ledger, sequence: UInt64(sequence), pts: 0)))
+    }
+    XCTAssertFalse(ledger.wants(.video))
+    while held.count > capacity / 2 + 1 {
+      held.removeFirst().release()
+      XCTAssertFalse(ledger.wants(.video), "one consumed frame restarted decoding")
+    }
+    held.removeFirst().release()
+    XCTAssertTrue(ledger.wants(.video), "demand did not resume at the low watermark")
+    var sequence = UInt64(capacity)
+    while held.count < capacity {
+      XCTAssertTrue(ledger.wants(.video), "refill stopped before the queue filled")
+      held.append(try XCTUnwrap(reserveVideo(ledger, sequence: sequence, pts: 0)))
+      sequence += 1
+    }
+    XCTAssertFalse(ledger.wants(.video))
+  }
+  func testReleaseAboveLowWatermarkDoesNotWakeTheWorker() throws {
+    let limits = PlaybackLimits()
+    let ledger = MediaAdmission(limits: limits)
+    ledger.accept(generation: 1, epoch: 1, audio: 0, video: 0)
+    var held = try (0..<limits.pendingCount(.video)).map {
+      try XCTUnwrap(reserveVideo(ledger, sequence: UInt64($0), pts: 0))
+    }
+    let woke = expectation(description: "worker woke")
+    woke.isInverted = true
+    let waiting = Thread {
+      ledger.wait()
+      woke.fulfill()
+    }
+    waiting.start()
+    Thread.sleep(forTimeInterval: 0.005)
+    held.removeFirst().release()
+    wait(for: [woke], timeout: 0.03)
+    ledger.cancel()
+  }
   func testPiPClockPacesVideoEvenWithNormalCapacity() throws {
     let ledger = MediaAdmission(limits: PlaybackLimits(maxMediaBytes: 16, maxPendingBytes: 64))
     ledger.accept(generation: 1, epoch: 1, audio: 0, video: 0)

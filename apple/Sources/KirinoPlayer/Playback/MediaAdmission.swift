@@ -89,8 +89,15 @@ final class MediaAdmission: @unchecked Sendable {
   }
   private var playbackPosition = PlaybackTime.invalid
   func updatePosition(_ position: PlaybackTime) {
-    condition.withLock { playbackPosition = position }
+    condition.withLock {
+      playbackPosition = position
+      // Clock-paced PiP admission depends on the position.
+      if pipEnabled { condition.broadcast() }
+    }
   }
+  /// Kinds whose staged queue is refilling from the low watermark up to its capacity.
+  private var filling: Set<PlaybackTrack.Kind> = [.audio, .video]
+  private func lowWatermark(_ kind: PlaybackTrack.Kind) -> Int { limits.pendingCount(kind) / 2 }
   var position: PlaybackTime { condition.withLock { playbackPosition } }
   private var highBytes = 0
   private var highAudioBytes = 0, highVideoBytes = 0
@@ -171,12 +178,21 @@ final class MediaAdmission: @unchecked Sendable {
       pts: pts.cmTime, duration: duration.cmTime,
       clock: playbackPosition.cmTime, frames: limits.maxPiPInFlight)
   }
+  /// Staged demand runs in batches: it stops when the queue is full and resumes only at
+  /// the low watermark, so the worker decodes a burst and sleeps instead of waking for
+  /// every consumed unit.
   func wants(_ kind: PlaybackTrack.Kind) -> Bool {
     condition.withLock {
       let used = occupancy(kind)
-      let staged =
+      let room =
         used.count < limits.pendingCount(kind)
         && used.bytes < limits.pendingBytesPerKind
+      if !room {
+        filling.remove(kind)
+      } else if used.count <= lowWatermark(kind) {
+        filling.insert(kind)
+      }
+      let staged = room && (filling.contains(kind) || refilling)
       let pip =
         kind == .video && pipEnabled && pipReady
         && pipReservations.count < limits.maxPiPInFlight + limits.maxPiPPending
@@ -187,7 +203,7 @@ final class MediaAdmission: @unchecked Sendable {
   fileprivate func release(_ key: MediaDeliveryKey) {
     condition.withLock {
       reservations.removeValue(forKey: key)
-      condition.broadcast()
+      if occupancy(key.kind).count <= lowWatermark(key.kind) { condition.broadcast() }
     }
   }
   fileprivate func releasePiP(_ key: MediaDeliveryKey) {
@@ -198,7 +214,9 @@ final class MediaAdmission: @unchecked Sendable {
   }
   func wait() {
     condition.lock()
-    if !closed { _ = condition.wait(until: Date(timeIntervalSinceNow: 0.01)) }
+    // State changes that open demand broadcast; the timeout only bounds polling of
+    // input that is not ready yet.
+    if !closed { _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05)) }
     condition.unlock()
   }
   func cancel() {

@@ -367,6 +367,7 @@ struct MMTState::Impl {
   mmt::Budget parser_budget;
   std::unique_ptr<mmt::Parser> parser;
   std::unique_ptr<timing::MMTClockJournal> clocks;
+  timing::RecordingOriginState recording_origin;
   std::shared_ptr<const mmt::Information> root;
   std::shared_ptr<const Projection> projection;
   KirinoObservationID observation{};
@@ -400,6 +401,10 @@ struct MMTState::Impl {
     const auto status = next_acquisition(*identity, observation);
     if (status != KIRINO_OK)
       throw api::Error{status};
+    // MMT timestamps carry no 33-bit cycle, so an assumed relation is taken as observed.
+    recording_origin.initialize(
+        observation, {KIRINO_TRANSPORT_MMT, {}}, budget,
+        {config.assume_origin_continuity, config.assumed_elapsed_limit, false});
     parser = std::make_unique<mmt::Parser>(
         observation, identity->catalog, observation.acquisition_epoch, parser_budget,
         mmt::Collection::information, selection::parse(config.selection));
@@ -490,12 +495,22 @@ bool MMTState::continuous() const { return impl->config.mode == KIRINO_ANALYSIS_
 
 std::shared_ptr<Budget> MMTState::budget() const { return impl->budget; }
 
+bool MMTState::has_offset() const { return impl->has_offset; }
+
+timing::RecordingOriginState &MMTState::recording_origin() { return impl->recording_origin; }
+
+const timing::RecordingOriginState &MMTState::recording_origin() const {
+  return impl->recording_origin;
+}
+
 KirinoClockSnapshot *MMTState::clock_snapshot() {
-  return impl->clocks ? impl->clocks->snapshot(impl->clocks->acquisition()) : nullptr;
+  return impl->clocks
+             ? impl->clocks->snapshot(impl->clocks->acquisition(), impl->recording_origin.view())
+             : nullptr;
 }
 
 KirinoClockPublication *MMTState::clock_publication() {
-  return impl->clocks ? impl->clocks->publication() : nullptr;
+  return impl->clocks ? impl->clocks->publication(impl->recording_origin.view()) : nullptr;
 }
 
 std::shared_ptr<const KirinoClockEvidence>
@@ -566,6 +581,9 @@ KirinoStatus MMTState::begin_epoch(uint64_t offset, KirinoObservationID *out) {
     const auto status = a.start_epoch(offset, out);
     if (status != KIRINO_OK)
       return a.update(status);
+    // As with TS, only an epoch that starts after the head loses it.
+    if (offset)
+      a.recording_origin.lose_continuity(KIRINO_RECORDING_REASON_HEAD_MISSING);
     a.input_bytes = a.sequence = a.discarded = a.previous_invalid = 0;
     return KIRINO_OK;
   });

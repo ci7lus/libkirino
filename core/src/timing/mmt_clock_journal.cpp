@@ -159,14 +159,6 @@ const mmt::UdpFlow *flow(const mmt::Information &root, const mmt::ContextKey &co
       return &f->flow;
   return nullptr;
 }
-
-KirinoRecordingOriginView raw_origin(KirinoObservationID observation) {
-  KirinoRecordingOriginView out{};
-  out.source = observation.source;
-  out.state = KIRINO_RECORDING_ORIGIN_PENDING;
-  out.reason = KIRINO_RECORDING_REASON_HEAD_MISSING;
-  return out;
-}
 } // namespace
 
 std::unique_ptr<MMTClockJournal> MMTClockJournal::create(std::shared_ptr<analysis::Budget> budget,
@@ -490,7 +482,8 @@ std::shared_ptr<const MMTClockHistory> MMTClockJournal::history() {
   return out;
 }
 
-KirinoClockSnapshot *MMTClockJournal::snapshot(KirinoAcquisitionItem acquisition) {
+KirinoClockSnapshot *MMTClockJournal::snapshot(KirinoAcquisitionItem acquisition,
+                                               const KirinoRecordingOriginView &recording_origin) {
   auto h = history();
   const auto bytes =
       sizeof(KirinoClockSnapshot) + 1024 + h->ntp.size() * sizeof(KirinoClockAnchorView) +
@@ -558,7 +551,7 @@ KirinoClockSnapshot *MMTClockJournal::snapshot(KirinoAcquisitionItem acquisition
   v.acquisition = acquisition;
   if (limited_)
     v.acquisition = {KIRINO_ACQUISITION_PARTIAL, KIRINO_ACQUISITION_REASON_LIMIT};
-  v.recording_origin = raw_origin(observation_);
+  v.recording_origin = recording_origin;
   v.intervals = out->intervals.data();
   v.interval_count = out->intervals.size();
   v.points = out->points.data();
@@ -566,7 +559,8 @@ KirinoClockSnapshot *MMTClockJournal::snapshot(KirinoAcquisitionItem acquisition
   return out.release();
 }
 
-KirinoClockPublication *MMTClockJournal::publication() {
+KirinoClockPublication *
+MMTClockJournal::publication(const KirinoRecordingOriginView &recording_origin) {
   auto h = history();
   auto allocation =
       reserve(budget_, sizeof(KirinoClockPublication) + clock_allocation_overhead, true);
@@ -579,7 +573,7 @@ KirinoClockPublication *MMTClockJournal::publication() {
   out->mmt_history = std::move(h);
   out->first_serial = mappings_.empty() ? serial_ + 1 : mappings_.front().evidence->retained_serial;
   out->last_serial = serial_;
-  out->recording_origin = raw_origin(observation_);
+  out->recording_origin = recording_origin;
   return out.release();
 }
 

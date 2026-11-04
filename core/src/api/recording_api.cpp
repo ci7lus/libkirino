@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "si/si_internal.hpp"
 #include "timing/recording_origin.hpp"
+
+namespace {
+kirino::timing::RecordingOriginState &reducer(KirinoAnalysis &a) {
+  return a.ts() ? a.ts()->recording_origin : a.mmt()->recording_origin();
+}
+
+const kirino::timing::RecordingOriginState &reducer(const KirinoAnalysis &a) {
+  return a.ts() ? a.ts()->recording_origin : a.mmt()->recording_origin();
+}
+} // namespace
+
 extern "C" {
 KirinoStatus kirino_analysis_recording_origin(KirinoAnalysis *a, KirinoRecordingOrigin **out) {
   if (!out)
@@ -9,18 +20,7 @@ KirinoStatus kirino_analysis_recording_origin(KirinoAnalysis *a, KirinoRecording
   if (!a)
     return KIRINO_INVALID_DATA;
   return kirino::api::boundary([&] {
-    if (a->ts()) {
-      *out = a->ts()->recording_origin.publication();
-      return KIRINO_OK;
-    }
-    auto reservation = std::make_unique<kirino::analysis::Reservation>(
-        a->budget(), kirino::analysis::Usage{0, 0, sizeof(KirinoRecordingOrigin) + 256, 1});
-    auto value = std::make_unique<KirinoRecordingOrigin>();
-    value->reservation = std::move(reservation);
-    const auto status = kirino_analysis_query_recording_origin(a, &value->view);
-    if (status != KIRINO_OK)
-      return status;
-    *out = value.release();
+    *out = reducer(*a).publication();
     return KIRINO_OK;
   });
 }
@@ -29,14 +29,7 @@ KirinoStatus kirino_analysis_query_recording_origin(const KirinoAnalysis *a,
                                                     KirinoRecordingOriginView *out) {
   if (!a || !out)
     return KIRINO_INVALID_DATA;
-  if (!a->ts()) {
-    *out = {};
-    out->source = a->mmt()->summary().observation.source;
-    out->state = KIRINO_RECORDING_ORIGIN_PENDING;
-    out->reason = KIRINO_RECORDING_REASON_HEAD_MISSING;
-    return KIRINO_OK;
-  }
-  *out = a->ts()->recording_origin.view();
+  *out = reducer(*a).view();
   return KIRINO_OK;
 }
 
@@ -44,8 +37,16 @@ KirinoStatus kirino_analysis_seed_recording_origin(KirinoAnalysis *a,
                                                    const KirinoRecordingOrigin *p) {
   if (!a || !p)
     return KIRINO_INVALID_DATA;
-  if (!a->ts())
-    return KIRINO_UNSUPPORTED;
+  if (auto *mmt = a->mmt()) {
+    if (p->view.transport.kind != KIRINO_TRANSPORT_MMT)
+      return KIRINO_UNSUPPORTED;
+    if (mmt->has_offset())
+      return KIRINO_INVALID_DATA;
+    if (p->view.source.value != mmt->summary().observation.source.value)
+      return KIRINO_SOURCE_CHANGED;
+    mmt->recording_origin().seed(*p);
+    return KIRINO_OK;
+  }
   if (p->view.transport.kind != KIRINO_TRANSPORT_TS)
     return KIRINO_UNSUPPORTED;
   if (a->ts()->has_offset)

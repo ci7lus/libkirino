@@ -15,6 +15,7 @@
 #include <memory>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 namespace {
 using Analysis = std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)>;
@@ -1292,6 +1293,9 @@ void incompatible_requests_do_not_dereference_ts_state() {
   KirinoRecordingOriginView origin_view{};
   CHECK_EQ(kirino_analysis_query_recording_origin(analysis.get(), &origin_view), KIRINO_OK);
   CHECK(!origin_view.head_coverage);
+  CHECK(!origin_view.media_origin.valid);
+  CHECK_EQ(origin_view.state, KIRINO_RECORDING_ORIGIN_UNOBSERVED);
+  CHECK_EQ(origin_view.transport.kind, KIRINO_TRANSPORT_MMT);
   KirinoClockSnapshot *clock = nullptr;
   CHECK_EQ(kirino_analysis_clock_snapshot(analysis.get(), &clock), KIRINO_OK);
   CHECK(clock);
@@ -1313,6 +1317,144 @@ void incompatible_requests_do_not_dereference_ts_state() {
   CHECK_EQ(kirino_analysis_create(&c, &out), KIRINO_LIMIT);
   CHECK(!out);
 }
+
+using Origin = std::unique_ptr<KirinoRecordingOrigin, decltype(&kirino_recording_origin_release)>;
+
+Origin origin_publication(KirinoAnalysis *a) {
+  KirinoRecordingOrigin *p = nullptr;
+  CHECK_EQ(kirino_analysis_recording_origin(a, &p), KIRINO_OK);
+  CHECK(p);
+  return {p, kirino_recording_origin_release};
+}
+
+KirinoRecordingOriginView origin_query(const KirinoAnalysis *a) {
+  KirinoRecordingOriginView v{};
+  CHECK_EQ(kirino_analysis_query_recording_origin(a, &v), KIRINO_OK);
+  return v;
+}
+
+KirinoAnalysisConfig continuous_config() {
+  KirinoAnalysisConfig c{};
+  c.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  return c;
+}
+
+void mmt_recording_origin_query_reflects_the_reducer() {
+  auto a = create(continuous_config());
+  const auto v = origin_query(a.get());
+  CHECK_EQ(v.state, KIRINO_RECORDING_ORIGIN_UNOBSERVED);
+  CHECK_EQ(v.reliability, KIRINO_RECORDING_RELIABILITY_NONE);
+  CHECK_EQ(v.transport.kind, KIRINO_TRANSPORT_MMT);
+  auto p = origin_publication(a.get());
+  const auto *pv = kirino_recording_origin_view(p.get());
+  CHECK_EQ(pv->state, v.state);
+  CHECK_EQ(pv->reliability, v.reliability);
+  CHECK_EQ(pv->reason, v.reason);
+  CHECK_EQ(pv->source.value, v.source.value);
+  CHECK_EQ(pv->transport.kind, v.transport.kind);
+  CHECK_EQ(pv->revision, v.revision);
+  CHECK_EQ(pv->origin_identity, v.origin_identity);
+  CHECK_EQ(pv->continuity_identity, v.continuity_identity);
+  CHECK_EQ(&a->mmt()->recording_origin().view(),
+           &std::as_const(*a->mmt()).recording_origin().view());
+}
+
+void mmt_seed_before_feed_only() {
+  auto c = continuous_config();
+  auto producer = create(c);
+  auto p = origin_publication(producer.get());
+  c.identity = kirino_analysis_identity(producer.get());
+  auto consumer = create(c);
+  CHECK_EQ(kirino_analysis_seed_recording_origin(consumer.get(), p.get()), KIRINO_OK);
+  feed(consumer.get(), recording());
+  CHECK_EQ(kirino_analysis_seed_recording_origin(consumer.get(), p.get()), KIRINO_INVALID_DATA);
+  KirinoAnalysisConfig ts_config{};
+  ts_config.identity = c.identity;
+  KirinoAnalysis *ts_raw = nullptr;
+  CHECK_EQ(kirino_analysis_create(&ts_config, &ts_raw), KIRINO_OK);
+  Analysis ts(ts_raw, kirino_analysis_destroy);
+  auto ts_publication = origin_publication(ts.get());
+  CHECK_EQ(kirino_recording_origin_view(ts_publication.get())->source.value,
+           kirino_recording_origin_view(p.get())->source.value);
+  auto fresh = create(c);
+  CHECK_EQ(kirino_analysis_seed_recording_origin(fresh.get(), ts_publication.get()),
+           KIRINO_UNSUPPORTED);
+  CHECK_EQ(kirino_analysis_seed_recording_origin(ts.get(), p.get()), KIRINO_UNSUPPORTED);
+  auto foreign = create(continuous_config());
+  CHECK_EQ(kirino_analysis_seed_recording_origin(foreign.get(), p.get()), KIRINO_SOURCE_CHANGED);
+  CHECK_EQ(kirino_analysis_seed_recording_origin(fresh.get(), nullptr), KIRINO_INVALID_DATA);
+  CHECK_EQ(kirino_analysis_seed_recording_origin(nullptr, p.get()), KIRINO_INVALID_DATA);
+}
+
+void mmt_nonzero_epoch_is_head_missing() {
+  auto a = create(continuous_config());
+  CHECK_EQ(kirino_analysis_begin_epoch(a.get(), 64, nullptr), KIRINO_OK);
+  const auto v = origin_query(a.get());
+  CHECK_EQ(v.state, KIRINO_RECORDING_ORIGIN_UNAVAILABLE);
+  CHECK(!v.estimated_utc.valid);
+  CHECK_EQ(v.reason, KIRINO_RECORDING_REASON_HEAD_MISSING);
+  auto head = create(continuous_config());
+  CHECK_EQ(kirino_analysis_begin_epoch(head.get(), 0, nullptr), KIRINO_OK);
+  CHECK_EQ(origin_query(head.get()).state, KIRINO_RECORDING_ORIGIN_UNOBSERVED);
+  CHECK_EQ(origin_query(head.get()).reason, KIRINO_RECORDING_REASON_NONE);
+}
+
+kirino::timing::HeadMediaObservation mmt_head(const KirinoRecordingOriginView &v,
+                                              KirinoServiceTransportView transport,
+                                              std::shared_ptr<const void> owner = {}) {
+  return {v.source,           {v.source, 7},         transport, {v.source, 1},   1, 0,
+          {100, 10, 0, true}, v.continuity_identity, true,      std::move(owner)};
+}
+
+void mmt_recording_origin_keeps_transport_bytes_alive() {
+  auto c = continuous_config();
+  auto producer = create(c);
+  auto &r = producer->mmt()->recording_origin();
+  auto bytes = std::make_shared<std::vector<uint8_t>>(std::vector<uint8_t>{0x12, 0x34, 0x56});
+  std::weak_ptr<std::vector<uint8_t>> weak = bytes;
+  KirinoServiceTransportView transport{};
+  transport.kind = KIRINO_TRANSPORT_MMT;
+  transport.value.mmt.package_id = {bytes->data(), bytes->size()};
+  r.observe_head_media(mmt_head(r.view(), transport, bytes));
+  bytes.reset();
+  CHECK(!weak.expired());
+  auto p = origin_publication(producer.get());
+  c.identity = kirino_analysis_identity(producer.get());
+  auto consumer = create(c);
+  CHECK_EQ(kirino_analysis_seed_recording_origin(consumer.get(), p.get()), KIRINO_OK);
+  producer.reset();
+  const auto *pv = kirino_recording_origin_view(p.get());
+  CHECK_EQ(pv->transport.value.mmt.package_id.size, 3u);
+  CHECK_EQ(pv->transport.value.mmt.package_id.data[1], 0x34);
+  p.reset();
+  CHECK(!weak.expired());
+  const auto seeded = origin_query(consumer.get());
+  CHECK_EQ(seeded.transport.value.mmt.package_id.size, 3u);
+  CHECK_EQ(seeded.transport.value.mmt.package_id.data[2], 0x56);
+  consumer.reset();
+  CHECK(weak.expired());
+}
+
+void mmt_recording_origin_rejects_a_head_of_another_transport() {
+  auto a = create(continuous_config());
+  auto &r = a->mmt()->recording_origin();
+  KirinoServiceTransportView ts{};
+  ts.kind = KIRINO_TRANSPORT_TS;
+  ts.value.ts = {1, 2};
+  const auto before = r.view();
+  r.observe_head_media(mmt_head(before, ts));
+  const auto after = origin_query(a.get());
+  CHECK_EQ(after.state, KIRINO_RECORDING_ORIGIN_UNOBSERVED);
+  CHECK_EQ(after.transport.kind, KIRINO_TRANSPORT_MMT);
+  CHECK(!after.head_coverage);
+  CHECK_EQ(after.revision, before.revision);
+  KirinoServiceTransportView mmt{};
+  mmt.kind = KIRINO_TRANSPORT_MMT;
+  r.observe_head_media(mmt_head(before, mmt));
+  CHECK(origin_query(a.get()).head_coverage);
+  CHECK(origin_query(a.get()).media_origin.valid);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1360,4 +1502,9 @@ int main(int argc, char **argv) {
   runner_waits_for_late_context_within_the_same_physical_read_budget();
   late_context_probe_preserves_cancellation_and_deadline_evidence();
   incompatible_requests_do_not_dereference_ts_state();
+  mmt_recording_origin_query_reflects_the_reducer();
+  mmt_seed_before_feed_only();
+  mmt_nonzero_epoch_is_head_missing();
+  mmt_recording_origin_keeps_transport_bytes_alive();
+  mmt_recording_origin_rejects_a_head_of_another_transport();
 }

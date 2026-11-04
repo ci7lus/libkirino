@@ -15,6 +15,7 @@ void RecordingOriginState::initialize(KirinoObservationID id, KirinoServiceTrans
   policy_ = policy;
   view_.source = id.source;
   view_.transport = transport;
+  transport_owner_.reset();
   view_.origin_identity = id.acquisition_epoch;
   view_.continuity_identity = (id.acquisition_epoch << 32) | 1;
   budget_ = std::move(budget);
@@ -39,6 +40,7 @@ void RecordingOriginState::seed(const KirinoRecordingOrigin &publication) {
   kirino_recording_origin_release(publication_);
   publication_ = nullptr;
   view_ = view;
+  transport_owner_ = publication.transport_owner;
   established_lower_ = publication.established_lower;
   established_upper_ = publication.established_upper;
   if (publication.anchor_utc.valid)
@@ -71,6 +73,7 @@ KirinoRecordingOrigin *RecordingOriginState::publication() {
       budget_,
       analysis::Usage{0, 0, sizeof(KirinoRecordingOrigin) + sizeof(analysis::Reservation), 1});
   p->view = view_;
+  p->transport_owner = transport_owner_;
   if (anchor_) {
     p->anchor_utc = anchor_->utc_lower;
     p->anchor_utc_upper = anchor_->utc_upper;
@@ -188,9 +191,8 @@ void RecordingOriginState::changed() noexcept {
 
 void RecordingOriginState::observe_head_media(const HeadMediaObservation &o) {
   if (!reservation_ || o.source.value != view_.source.value || !o.head_coverage ||
-      !same_service(view_.service, o.service) ||
-      (o.transport.kind == KIRINO_TRANSPORT_TS && view_.transport.kind == KIRINO_TRANSPORT_TS &&
-       view_.transport.value.ts.service_id &&
+      o.transport.kind != view_.transport.kind || !same_service(view_.service, o.service) ||
+      (o.transport.kind == KIRINO_TRANSPORT_TS && view_.transport.value.ts.service_id &&
        o.transport.value.ts.service_id != view_.transport.value.ts.service_id) ||
       !o.component_count || o.component_count > 256 || !microseconds(o.time))
     return;
@@ -215,8 +217,8 @@ void RecordingOriginState::observe_head_media(const HeadMediaObservation &o) {
   auto &components_ = head_->values;
   auto &component_count_ = head_->count;
   view_.service = o.service;
-  if (o.transport.kind == KIRINO_TRANSPORT_TS)
-    view_.transport = o.transport;
+  view_.transport = o.transport;
+  transport_owner_ = o.transport_owner;
   view_.head_coverage = true;
   auto found =
       std::find_if(components_.begin(), components_.begin() + component_count_, [&](const auto &c) {

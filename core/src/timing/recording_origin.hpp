@@ -14,6 +14,8 @@ struct Reservation;
 struct KirinoRecordingOrigin {
   std::atomic<size_t> references{1};
   KirinoRecordingOriginView view{};
+  // Keeps the bytes that view.transport points to alive.
+  std::shared_ptr<const void> transport_owner;
   KirinoTime anchor_utc{}, anchor_utc_upper{}, established_lower{}, established_upper{};
   KirinoTime assumed_anchor_utc{}, assumed_anchor_utc_upper{};
   uint64_t assumed_anchor_offset = 0, assumed_anchor_continuity = 0;
@@ -32,6 +34,8 @@ struct HeadMediaObservation {
   KirinoTime time;
   uint64_t continuity_identity;
   bool head_coverage;
+  // Owns the bytes that transport points to; empty for a transport without pointers.
+  std::shared_ptr<const void> transport_owner{};
 };
 
 // The UTC at physical_offset lies in [utc_lower, utc_upper).
@@ -61,6 +65,7 @@ struct AssumedContinuityPolicy {
 
 class RecordingOriginState {
   KirinoRecordingOriginView view_{};
+  std::shared_ptr<const void> transport_owner_;
   std::shared_ptr<analysis::Budget> budget_;
   std::unique_ptr<analysis::Reservation> reservation_;
   KirinoRecordingOrigin *publication_ = nullptr;

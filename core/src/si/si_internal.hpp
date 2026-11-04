@@ -270,6 +270,9 @@ struct MMTState {
   KirinoSISnapshot *snapshot();
   KirinoSourceIdentity *identity() const;
   bool continuous() const;
+  bool has_offset() const;
+  kirino::timing::RecordingOriginState &recording_origin();
+  const kirino::timing::RecordingOriginState &recording_origin() const;
   KirinoClockSnapshot *clock_snapshot();
   KirinoClockPublication *clock_publication();
   std::shared_ptr<const KirinoClockEvidence>

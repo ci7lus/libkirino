@@ -1,0 +1,420 @@
+--- a/libavfilter/vf_yadif_videotoolbox.m
++++ b/libavfilter/vf_yadif_videotoolbox.m
+@@ -33,6 +33,17 @@
+ extern char ff_vf_yadif_videotoolbox_metallib_data[];
+ extern unsigned int ff_vf_yadif_videotoolbox_metallib_len;
+ 
++#define YADIF_VT_WINDOW 3
++#define YADIF_VT_MAX_PLANES 2
++// Parameter slots are spaced for Metal constant buffer offset alignment.
++#define YADIF_VT_PARAMS_STRIDE 256
++
++typedef struct YADIFVTWindowTextures {
++    CVPixelBufferRef pixbuf; // identity only; retained by the textures
++    CVMetalTextureCacheRef cache;
++    CVMetalTextureRef planes[YADIF_VT_MAX_PLANES];
++} YADIFVTWindowTextures;
++
+ typedef struct API_AVAILABLE(macos(10.11), ios(8.0)) YADIFVTContext {
+     YADIFContext yadif;
+ 
+@@ -48,6 +59,7 @@
+     id<MTLBuffer> mtlParamsBuffer;
+ 
+     CVMetalTextureCacheRef textureCache;
++    YADIFVTWindowTextures window[YADIF_VT_WINDOW];
+ #ifdef KIRINO_YADIF_VIDEOTOOLBOX_TEST_INJECTION
+     int test_failure_stage;
+ #endif
+@@ -57,9 +69,9 @@
+ // if we're targeting an older OS version, so we need to calculate the size ourselves
+ // (we'll statically verify it's correct in yadif_videotoolbox_init behind a check)
+ #ifdef KIRINO_YADIF_VIDEOTOOLBOX_TEST_INJECTION
+-#define YADIF_VT_CTX_SIZE (sizeof(YADIFContext) + sizeof(void*) * 11)
++#define YADIF_VT_CTX_SIZE (sizeof(YADIFContext) + sizeof(void*) * 11 + sizeof(YADIFVTWindowTextures) * YADIF_VT_WINDOW)
+ #else
+-#define YADIF_VT_CTX_SIZE (sizeof(YADIFContext) + sizeof(void*) * 10)
++#define YADIF_VT_CTX_SIZE (sizeof(YADIFContext) + sizeof(void*) * 10 + sizeof(YADIFVTWindowTextures) * YADIF_VT_WINDOW)
+ #endif
+ 
+ struct mtlYadifParams {
+@@ -71,29 +83,14 @@
+     int field_mode;
+ };
+ 
+-static int call_kernel(AVFilterContext *ctx,
+-                       id<MTLTexture> dst,
+-                       id<MTLTexture> prev,
+-                       id<MTLTexture> cur,
+-                       id<MTLTexture> next,
+-                       int channels,
+-                       int parity,
+-                       int tff) API_AVAILABLE(macos(10.11), ios(8.0))
++static int begin_command(AVFilterContext *ctx,
++                         id<MTLCommandBuffer> *buffer,
++                         id<MTLComputeCommandEncoder> *encoder,
++                         int parity,
++                         int tff) API_AVAILABLE(macos(10.11), ios(8.0))
+ {
+     YADIFVTContext *s = ctx->priv;
+-    id<MTLCommandBuffer> buffer = nil;
+-    id<MTLComputeCommandEncoder> encoder = nil;
+-    struct mtlYadifParams *params;
+-    NSError *command_error;
+-    MTLCommandBufferStatus status;
+-    int encoder_ended = 0;
+-    int ret = AVERROR(ENOMEM);
+ 
+-    if (!dst || !prev || !cur || !next) {
+-        av_log(ctx, AV_LOG_ERROR, "Metal YADIF received a nil texture\n");
+-        return AVERROR(EINVAL);
+-    }
+-
+ #ifdef KIRINO_YADIF_VIDEOTOOLBOX_TEST_INJECTION
+     if (s->test_failure_stage == 7 && parity == tff)
+         s->test_failure_stage = 1;
+@@ -102,9 +99,9 @@
+     } else
+ #endif
+     {
+-        buffer = [s->mtlQueue.commandBuffer retain];
++        *buffer = [s->mtlQueue.commandBuffer retain];
+     }
+-    if (!buffer) {
++    if (!*buffer) {
+         av_log(ctx, AV_LOG_ERROR, "Failed to allocate Metal command buffer\n");
+         return AVERROR(ENOMEM);
+     }
+@@ -115,12 +112,33 @@
+     } else
+ #endif
+     {
+-        encoder = [buffer.computeCommandEncoder retain];
++        *encoder = [(*buffer).computeCommandEncoder retain];
+     }
+-    if (!encoder) {
++    if (!*encoder) {
+         av_log(ctx, AV_LOG_ERROR, "Failed to allocate Metal compute command encoder\n");
+-        goto exit;
++        return AVERROR(ENOMEM);
+     }
++    return 0;
++}
++
++static int encode_plane(AVFilterContext *ctx,
++                        id<MTLComputeCommandEncoder> encoder,
++                        int slot,
++                        id<MTLTexture> dst,
++                        id<MTLTexture> prev,
++                        id<MTLTexture> cur,
++                        id<MTLTexture> next,
++                        int channels,
++                        int parity,
++                        int tff) API_AVAILABLE(macos(10.11), ios(8.0))
++{
++    YADIFVTContext *s = ctx->priv;
++    struct mtlYadifParams *params;
++
++    if (!dst || !prev || !cur || !next) {
++        av_log(ctx, AV_LOG_ERROR, "Metal YADIF received a nil texture\n");
++        return AVERROR(EINVAL);
++    }
+     params = (struct mtlYadifParams *)s->mtlParamsBuffer.contents;
+ #ifdef KIRINO_YADIF_VIDEOTOOLBOX_TEST_INJECTION
+     if (s->test_failure_stage == 5) {
+@@ -130,8 +148,10 @@
+ #endif
+     if (!params) {
+         av_log(ctx, AV_LOG_ERROR, "Metal YADIF parameter buffer has no contents\n");
+-        goto exit;
++        return AVERROR(ENOMEM);
+     }
++    // Each plane reads its own parameter slot until the shared command completes.
++    params = (struct mtlYadifParams *)((uint8_t *)params + slot * YADIF_VT_PARAMS_STRIDE);
+     *params = (struct mtlYadifParams){
+         .channels = channels,
+         .parity = parity,
+@@ -145,15 +165,24 @@
+     [encoder setTexture:prev atIndex:1];
+     [encoder setTexture:cur  atIndex:2];
+     [encoder setTexture:next atIndex:3];
+-    [encoder setBuffer:s->mtlParamsBuffer offset:0 atIndex:4];
++    [encoder setBuffer:s->mtlParamsBuffer offset:slot * YADIF_VT_PARAMS_STRIDE atIndex:4];
+     ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlPipeline, encoder, dst.width, dst.height);
+-    [encoder endEncoding];
+-    encoder_ended = 1;
++    return 0;
++}
+ 
++static int finish_command(AVFilterContext *ctx,
++                          id<MTLCommandBuffer> buffer,
++                          id<MTLComputeCommandEncoder> encoder) API_AVAILABLE(macos(10.11), ios(8.0))
++{
++    NSError *command_error;
++    MTLCommandBufferStatus status;
++
++    [encoder endEncoding];
+     [buffer commit];
+     [buffer waitUntilCompleted];
+ 
+ #ifdef KIRINO_YADIF_VIDEOTOOLBOX_TEST_INJECTION
++    YADIFVTContext *s = ctx->priv;
+     if (s->test_failure_stage == 3) {
+         s->test_failure_stage = 0;
+         status = MTLCommandBufferStatusError;
+@@ -167,22 +196,14 @@
+     if (status != MTLCommandBufferStatusCompleted || command_error) {
+         av_log(ctx, AV_LOG_ERROR, "Metal command buffer failed (status %d): %s\n",
+                (int)status, command_error ? command_error.localizedDescription.UTF8String : "no NSError");
+-        ret = AVERROR_EXTERNAL;
+-        goto exit;
++        return AVERROR_EXTERNAL;
+     }
+-
+-    ret = 0;
+-
+-exit:
+-    if (encoder && !encoder_ended)
+-        [encoder endEncoding];
+-    ff_objc_release(&encoder);
+-    ff_objc_release(&buffer);
+-    return ret;
++    return 0;
+ }
+ 
+ static CVMetalTextureRef texture_from_pixbuf(AVFilterContext *ctx,
+                                               YADIFVTContext *s,
++                                              CVMetalTextureCacheRef cache,
+                                               CVPixelBufferRef pixbuf,
+                                               int plane,
+                                               MTLPixelFormat format) API_AVAILABLE(macos(10.11), ios(8.0))
+@@ -194,7 +215,7 @@
+         return NULL;
+     }
+ #endif
+-    return ff_metal_texture_from_pixbuf(ctx, s->textureCache, pixbuf, plane, format);
++    return ff_metal_texture_from_pixbuf(ctx, cache, pixbuf, plane, format);
+ }
+ 
+ static id<MTLTexture> metal_texture_from_cvtexture(YADIFVTContext *s,
+@@ -209,24 +230,105 @@
+     return CVMetalTextureGetTexture(texture);
+ }
+ 
++static void release_window_textures(YADIFVTWindowTextures *held)
++{
++    for (int plane = 0; plane < YADIF_VT_MAX_PLANES; plane++) {
++        if (held->planes[plane])
++            CFRelease(held->planes[plane]);
++        held->planes[plane] = NULL;
++    }
++    if (held->cache)
++        CFRelease(held->cache);
++    held->cache = NULL;
++    held->pixbuf = NULL;
++}
++
++static void release_window(YADIFVTContext *s)
++{
++    for (int i = 0; i < YADIF_VT_WINDOW; i++)
++        release_window_textures(&s->window[i]);
++}
++
++/**
++ * Keep textures for the frames YADIF still references. Each input frame is read
++ * by several consecutive fields; a frame leaving the window releases its
++ * textures together with its own texture cache, so no cache entry retains the
++ * input pixel buffer after YADIF releases it.
++ */
++static int update_window(YADIFVTContext *s, CVPixelBufferRef inputs[YADIF_VT_WINDOW],
++                         YADIFVTWindowTextures *slots[YADIF_VT_WINDOW]) API_AVAILABLE(macos(10.11), ios(8.0))
++{
++    YADIFVTWindowTextures next[YADIF_VT_WINDOW] = {{0}};
++    int ret = 0;
++
++    for (int i = 0; i < YADIF_VT_WINDOW; i++) {
++        int alias = -1;
++        for (int j = 0; j < i; j++) {
++            if (inputs[j] == inputs[i])
++                alias = j;
++        }
++        if (alias >= 0)
++            continue;
++        for (int k = 0; k < YADIF_VT_WINDOW; k++) {
++            if (s->window[k].pixbuf == inputs[i]) {
++                next[i] = s->window[k];
++                s->window[k] = (YADIFVTWindowTextures){0};
++                break;
++            }
++        }
++        if (!next[i].pixbuf) {
++            next[i].pixbuf = inputs[i];
++            if (CVMetalTextureCacheCreate(NULL, NULL, s->mtlDevice, NULL, &next[i].cache) != kCVReturnSuccess) {
++                next[i].cache = NULL;
++                ret = AVERROR(ENOMEM);
++            }
++        }
++    }
++    release_window(s);
++    memcpy(s->window, next, sizeof(next));
++    for (int i = 0; i < YADIF_VT_WINDOW; i++) {
++        slots[i] = &s->window[i];
++        for (int j = 0; j < i; j++) {
++            if (inputs[j] == inputs[i])
++                slots[i] = slots[j];
++        }
++    }
++    return ret;
++}
++
+ static void filter(AVFilterContext *ctx, AVFrame *dst,
+                    int parity, int tff) API_AVAILABLE(macos(10.11), ios(8.0))
+ {
+     YADIFVTContext *s = ctx->priv;
+     YADIFContext *y = &s->yadif;
+-    int i, ret = 0;
++    CVPixelBufferRef inputs[YADIF_VT_WINDOW] = {
++        (CVPixelBufferRef)y->prev->data[3],
++        (CVPixelBufferRef)y->cur->data[3],
++        (CVPixelBufferRef)y->next->data[3],
++    };
++    YADIFVTWindowTextures *slots[YADIF_VT_WINDOW];
++    CVMetalTextureRef dest[YADIF_VT_MAX_PLANES] = {NULL};
++    id<MTLCommandBuffer> buffer = nil;
++    id<MTLComputeCommandEncoder> encoder = nil;
++    int i, slot = 0, ret = 0;
+ 
+     ret = CVMetalTextureCacheCreate(NULL, NULL, s->mtlDevice, NULL, &s->textureCache);
+     if (ret != kCVReturnSuccess) {
++        s->textureCache = NULL;
+         ret = AVERROR(ENOMEM);
+         goto exit;
+     }
+-    ret = 0;
++    ret = update_window(s, inputs, slots);
++    if (ret < 0)
++        goto exit;
++    ret = begin_command(ctx, &buffer, &encoder, parity, tff);
++    if (ret < 0)
++        goto exit;
+     for (i = 0; i < y->csp->nb_components; i++) {
+         int pixel_size, channels;
+         const AVComponentDescriptor *comp = &y->csp->comp[i];
+-        CVMetalTextureRef prev = NULL, cur = NULL, next = NULL, dest = NULL;
+-        id<MTLTexture> tex_prev = nil, tex_cur = nil, tex_next = nil, tex_dest = nil;
++        id<MTLTexture> textures[YADIF_VT_WINDOW];
++        id<MTLTexture> tex_dest;
+         MTLPixelFormat format;
+ 
+         if (comp->plane < i) {
+@@ -237,7 +339,7 @@
+ 
+         pixel_size = (comp->depth + comp->shift) / 8;
+         channels = comp->step / pixel_size;
+-        if (pixel_size > 2 || channels > 2) {
++        if (pixel_size > 2 || channels > 2 || slot >= YADIF_VT_MAX_PLANES) {
+             av_log(ctx, AV_LOG_ERROR, "Unsupported pixel format: %s\n", y->csp->name);
+             ret = AVERROR(EINVAL);
+             goto exit;
+@@ -258,39 +360,42 @@
+                "Deinterlacing plane %d: pixel_size: %d channels: %d\n",
+                comp->plane, pixel_size, channels);
+ 
+-        prev = texture_from_pixbuf(ctx, s, (CVPixelBufferRef)y->prev->data[3], i, format);
+-        cur  = texture_from_pixbuf(ctx, s, (CVPixelBufferRef)y->cur->data[3], i, format);
+-        next = texture_from_pixbuf(ctx, s, (CVPixelBufferRef)y->next->data[3], i, format);
+-        dest = texture_from_pixbuf(ctx, s, (CVPixelBufferRef)dst->data[3], i, format);
+-
+-        if (!prev || !cur || !next || !dest) {
+-            av_log(ctx, AV_LOG_ERROR, "Failed to create all Metal textures for plane %d\n", comp->plane);
+-            ret = AVERROR(ENOMEM);
+-            goto release_textures;
++        // Stop at the first failure; an aliased window frame must not retry it.
++        for (int w = 0; w <= YADIF_VT_WINDOW; w++) {
++            CVMetalTextureRef *texture = w < YADIF_VT_WINDOW ? &slots[w]->planes[slot] : &dest[slot];
++            if (!*texture)
++                *texture = texture_from_pixbuf(ctx, s,
++                    w < YADIF_VT_WINDOW ? slots[w]->cache : s->textureCache,
++                    w < YADIF_VT_WINDOW ? slots[w]->pixbuf : (CVPixelBufferRef)dst->data[3],
++                    i, format);
++            if (!*texture) {
++                av_log(ctx, AV_LOG_ERROR, "Failed to create all Metal textures for plane %d\n", comp->plane);
++                ret = AVERROR(ENOMEM);
++                goto exit;
++            }
+         }
+ 
+-        tex_prev = metal_texture_from_cvtexture(s, prev);
+-        tex_cur  = metal_texture_from_cvtexture(s, cur);
+-        tex_next = metal_texture_from_cvtexture(s, next);
+-        tex_dest = metal_texture_from_cvtexture(s, dest);
+-
+-        if (!tex_prev || !tex_cur || !tex_next || !tex_dest) {
++        for (int w = 0; w < YADIF_VT_WINDOW; w++)
++            textures[w] = metal_texture_from_cvtexture(s, slots[w]->planes[slot]);
++        tex_dest = metal_texture_from_cvtexture(s, dest[slot]);
++        if (!textures[0] || !textures[1] || !textures[2] || !tex_dest) {
+             av_log(ctx, AV_LOG_ERROR, "CVMetalTexture did not provide an MTLTexture for plane %d\n", comp->plane);
+             ret = AVERROR_EXTERNAL;
+-            goto release_textures;
++            goto exit;
+         }
+ 
+-        ret = call_kernel(ctx, tex_dest, tex_prev, tex_cur, tex_next,
+-                          channels, parity, tff);
+-
+-release_textures:
+-        if (prev) CFRelease(prev);
+-        if (cur) CFRelease(cur);
+-        if (next) CFRelease(next);
+-        if (dest) CFRelease(dest);
++        ret = encode_plane(ctx, encoder, slot, tex_dest, textures[0], textures[1], textures[2],
++                           channels, parity, tff);
+         if (ret < 0)
+             goto exit;
++        slot++;
+     }
++
++    // One command and one completion wait cover every plane of the field.
++    ret = finish_command(ctx, buffer, encoder);
++    ff_objc_release(&encoder);
++    if (ret < 0)
++        goto exit;
+ 
+     CVBufferPropagateAttachments((CVPixelBufferRef)y->cur->data[3], (CVPixelBufferRef)dst->data[3]);
+ 
+@@ -299,6 +404,17 @@
+     }
+ 
+ exit:
++    if (encoder) {
++        [encoder endEncoding];
++        ff_objc_release(&encoder);
++    }
++    ff_objc_release(&buffer);
++    for (i = 0; i < YADIF_VT_MAX_PLANES; i++) {
++        if (dest[i])
++            CFRelease(dest[i]);
++    }
++    if (ret < 0)
++        release_window(s);
+     if (s->textureCache) {
+         CFRelease(s->textureCache);
+         s->textureCache = NULL;
+@@ -312,6 +428,7 @@
+     YADIFVTContext *s = ctx->priv;
+ 
+     ff_yadif_uninit(ctx);
++    release_window(s);
+ 
+     av_buffer_unref(&s->device_ref);
+     av_buffer_unref(&s->input_frames_ref);
+@@ -385,7 +502,7 @@
+     }
+ 
+     s->mtlParamsBuffer = [s->mtlDevice
+-        newBufferWithLength:sizeof(struct mtlYadifParams)
++        newBufferWithLength:YADIF_VT_PARAMS_STRIDE * YADIF_VT_MAX_PLANES
+         options:MTLResourceStorageModeShared];
+     if (!s->mtlParamsBuffer) {
+         av_log(ctx, AV_LOG_ERROR, "Failed to create Metal buffer for parameters\n");

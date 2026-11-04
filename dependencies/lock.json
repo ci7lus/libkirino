@@ -50,8 +50,12 @@
           "sha256": "3dbb3f52dd7eb1d0c00e21df3d392cdf38381fbffe537190232edb81ca6068ed"
         },
         {
+          "path": "dependencies/patches/ffmpeg/0011-yadif-window-textures-single-command.patch",
+          "sha256": "9e6f9200fcb49096c304d68b53a346b1b4deb591b1a13ed6b35dc162b1f3e42f"
+        },
+        {
           "path": "dependencies/patches/ffmpeg/0013-modified-source-notices.patch",
-          "sha256": "17abce2d2148cd65b6c26fdd213466efd5cca63981e92a17a8650001734297ec"
+          "sha256": "8775017fc848fca35579a3e859fc1d610d1a73b7f5829c56946c2d4c4e4fe674"
         }
       ],
       "configure": [

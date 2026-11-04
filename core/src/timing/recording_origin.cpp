@@ -30,6 +30,13 @@ void RecordingOriginState::initialize(KirinoObservationID id, uint16_t service,
 
 void RecordingOriginState::seed(const KirinoRecordingOrigin &publication) {
   const auto &view = publication.view;
+  // A later seed replaces an earlier one completely.
+  anchor_.reset();
+  assumed_anchor_.reset();
+  candidate_.reset();
+  candidate_interval_.reset();
+  relation_.reset();
+  revalidated_continuity_.reset();
   kirino_recording_origin_release(publication_);
   publication_ = nullptr;
   view_ = view;
@@ -64,7 +71,8 @@ KirinoRecordingOrigin *RecordingOriginState::publication() {
       analysis::Usage{0, 0, sizeof(KirinoRecordingOrigin) + sizeof(analysis::Reservation), 1});
   p->view = view_;
   p->anchor_utc = anchor_ ? anchor_->utc : KirinoTime{};
-  if (assumed_anchor_) {
+  // A head-verified estimate is not carried by the assumed anchor it replaced.
+  if (assumed_anchor_ && view_.reliability != KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED) {
     p->assumed_anchor_utc = assumed_anchor_->utc;
     p->assumed_anchor_offset = assumed_anchor_->physical_offset;
     p->assumed_anchor_continuity = assumed_anchor_->continuity_identity;
@@ -87,18 +95,44 @@ std::optional<int64_t> microseconds(KirinoTime t) {
 
 KirinoTime time_us(int64_t us) { return {us, 1000000, 0, true}; }
 
-// P = 2^33 / 90000 s = 858993459200 / 9 µs. Pick the cycle nearest the origin.
-std::optional<std::pair<int64_t, int64_t>> align_to_origin_cycle(int64_t lo, int64_t hi,
-                                                                 int64_t origin) {
-  const __int128 num = 858993459200, den = 9, mid = (__int128(lo) + hi) / 2;
-  const __int128 d = (__int128(origin) - mid) * den;
-  const __int128 k = d >= 0 ? (d + num / 2) / num : -((-d + num / 2) / num);
-  const __int128 s = k * num, lo_shift = s >= 0 ? s / den : -((-s + den - 1) / den);
-  const __int128 hi_shift = s >= 0 ? (s + den - 1) / den : -((-s) / den);
+// P = 2^33 / 90000 s = 858993459200 / 9 µs.
+constexpr __int128 cycle_num = 858993459200, cycle_den = 9;
+
+std::optional<std::pair<int64_t, int64_t>> shift_cycles(int64_t lo, int64_t hi, __int128 k) {
+  const __int128 s = k * cycle_num,
+                 lo_shift = s >= 0 ? s / cycle_den : -((-s + cycle_den - 1) / cycle_den);
+  const __int128 hi_shift = s >= 0 ? (s + cycle_den - 1) / cycle_den : -((-s) / cycle_den);
   const __int128 a = lo + lo_shift, b = hi + hi_shift;
   if (a < INT64_MIN || b > INT64_MAX)
     return {};
   return std::pair{int64_t(a), int64_t(b)};
+}
+
+// Without a limit below P, take the cycle nearest the origin and require a non-negative elapsed
+// time within any limit; this leaves elapsed times above P/2 unavailable. With such a limit, take the
+// only cycle next to the nearest one whose elapsed range lies in [0, limit].
+std::optional<std::pair<int64_t, int64_t>>
+align_to_origin_cycle(int64_t lo, int64_t hi, int64_t origin, std::optional<int64_t> limit) {
+  const __int128 mid = (__int128(lo) + hi) / 2, d = (__int128(origin) - mid) * cycle_den;
+  const __int128 k0 =
+      d >= 0 ? (d + cycle_num / 2) / cycle_num : -((-d + cycle_num / 2) / cycle_num);
+  const auto fits = [&](const std::pair<int64_t, int64_t> &r) {
+    return __int128(r.first) - origin >= 0 && (!limit || __int128(r.second) - origin <= *limit);
+  };
+  if (!limit || __int128(*limit) * cycle_den >= cycle_num) {
+    const auto r = shift_cycles(lo, hi, k0);
+    return r && fits(*r) ? r : std::nullopt;
+  }
+  std::optional<std::pair<int64_t, int64_t>> found;
+  for (__int128 k = k0 - 1; k <= k0 + 1; ++k) {
+    const auto r = shift_cycles(lo, hi, k);
+    if (!r || !fits(*r))
+      continue;
+    if (found)
+      return {};
+    found = r;
+  }
+  return found;
 }
 
 bool same_service(KirinoServiceID a, KirinoServiceID b) {
@@ -107,9 +141,10 @@ bool same_service(KirinoServiceID a, KirinoServiceID b) {
 } // namespace
 
 bool RecordingOriginState::accepts_unanchored_tot() const noexcept {
+  if (view_.reliability == KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED)
+    return false;
   return assumed_anchor_ ||
          (policy_.enabled && view_.media_origin.valid &&
-          view_.reliability != KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED &&
           view_.reliability != KIRINO_RECORDING_RELIABILITY_CONTINUITY_CONTRADICTED);
 }
 
@@ -171,8 +206,10 @@ void RecordingOriginState::observe_head_media(const HeadMediaObservation &o) {
       return;
     }
     view_.media_origin = time_us(first);
-    if (!view_.estimated_utc.valid) {
+    // Only a head-verified estimate keeps the interval it was established on.
+    if (view_.reliability != KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED)
       view_.continuity_identity = o.continuity_identity;
+    if (!view_.estimated_utc.valid) {
       view_.state = KIRINO_RECORDING_ORIGIN_PENDING;
       view_.reason = view_.has_anchor ? KIRINO_RECORDING_REASON_MAPPING_PENDING
                                       : KIRINO_RECORDING_REASON_NO_UTC_ANCHOR;
@@ -197,9 +234,10 @@ void RecordingOriginState::observe_tot(const TOTObservation &o) {
     if (!accepts_unanchored_tot())
       return;
     if (assumed_anchor_ && o.physical_offset == assumed_anchor_->physical_offset &&
-        microseconds(o.utc) == microseconds(assumed_anchor_->utc))
+        microseconds(o.utc) == microseconds(assumed_anchor_->utc)) {
+      candidate_interval_ = o.continuity_identity;
       candidate_ = o;
-    else if (candidate_interval_ != o.continuity_identity) {
+    } else if (candidate_interval_ != o.continuity_identity) {
       candidate_interval_ = o.continuity_identity;
       candidate_ = o;
     }
@@ -221,8 +259,9 @@ void RecordingOriginState::observe_tot(const TOTObservation &o) {
 }
 
 void RecordingOriginState::observe_clock_relation(const ClockRelation &o) {
-  if (candidate_ && o.source.value == view_.source.value &&
-      same_service(view_.service, o.service) && o.physical_offset == candidate_->physical_offset &&
+  if (candidate_ && view_.reliability != KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED &&
+      o.source.value == view_.source.value && same_service(view_.service, o.service) &&
+      o.physical_offset == candidate_->physical_offset &&
       o.continuity_identity == candidate_->continuity_identity) {
     resolve_assumed(o);
     return;
@@ -300,10 +339,18 @@ void RecordingOriginState::resolve() {
   const __int128 middle = lower + (upper - lower) / 2;
   if (*lo > *hi || lower >= upper || lower < INT64_MIN || upper > INT64_MAX || middle < INT64_MIN ||
       middle > INT64_MAX) {
+    // Any estimate here is assumed or contradicted; a malformed head observation does not contradict it.
+    if (view_.estimated_utc.valid) {
+      relation_.reset();
+      return;
+    }
     lose_continuity(KIRINO_RECORDING_REASON_CONFLICT);
     return;
   }
   const auto previous = view_;
+  const auto previous_lower = established_lower_, previous_upper = established_upper_;
+  const auto previous_assumed = assumed_anchor_, previous_candidate = candidate_;
+  const auto previous_interval = candidate_interval_;
   view_.lower_utc = time_us(int64_t(lower));
   view_.upper_utc = time_us(int64_t(upper));
   view_.estimated_utc = time_us(int64_t(middle));
@@ -312,17 +359,23 @@ void RecordingOriginState::resolve() {
   view_.reliability = KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED;
   view_.reason = KIRINO_RECORDING_REASON_NONE;
   changed();
+  // The cached publication must already carry the head evidence, not the replaced assumed one.
+  established_lower_ = view_.lower_utc;
+  established_upper_ = view_.upper_utc;
+  assumed_anchor_.reset();
+  candidate_.reset();
+  candidate_interval_.reset();
   try {
     auto *p = publication();
     kirino_recording_origin_release(p);
-    established_lower_ = view_.lower_utc;
-    established_upper_ = view_.upper_utc;
-    assumed_anchor_.reset();
-    candidate_.reset();
-    candidate_interval_.reset();
   } catch (const analysis::Limit &) {
     view_ = previous;
     view_.reason = KIRINO_RECORDING_REASON_LIMIT;
+    established_lower_ = previous_lower;
+    established_upper_ = previous_upper;
+    assumed_anchor_ = previous_assumed;
+    candidate_ = previous_candidate;
+    candidate_interval_ = previous_interval;
     changed();
   }
 }
@@ -334,15 +387,12 @@ void RecordingOriginState::resolve_assumed(const ClockRelation &o) {
              origin = microseconds(view_.media_origin);
   if (!reservation_ || !utc || !lo || !hi || !origin || *lo > *hi)
     return;
-  const auto aligned = align_to_origin_cycle(*lo, *hi, *origin);
-  if (!aligned)
-    return;
   const auto limit =
       policy_.elapsed_limit.valid ? microseconds(policy_.elapsed_limit) : std::nullopt;
   if (policy_.elapsed_limit.valid && !limit)
     return;
-  if (__int128(aligned->first) - *origin < 0 ||
-      (limit && __int128(aligned->second) - *origin > *limit))
+  const auto aligned = align_to_origin_cycle(*lo, *hi, *origin, limit);
+  if (!aligned)
     return;
   if (view_.estimated_utc.valid &&
       view_.reliability != KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED)
@@ -377,6 +427,8 @@ void RecordingOriginState::resolve_assumed(const ClockRelation &o) {
       middle > INT64_MAX)
     return;
   const auto previous = view_;
+  const auto previous_lower = established_lower_, previous_upper = established_upper_;
+  const auto previous_assumed = assumed_anchor_;
   view_.lower_utc = time_us(int64_t(lower));
   view_.upper_utc = time_us(int64_t(upper));
   view_.estimated_utc = time_us(int64_t(middle));
@@ -385,16 +437,20 @@ void RecordingOriginState::resolve_assumed(const ClockRelation &o) {
   view_.reliability = KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED;
   view_.reason = KIRINO_RECORDING_REASON_NONE;
   changed();
+  // The cached publication must already carry the assumed anchor and its range.
+  assumed_anchor_ = tot;
+  established_lower_ = view_.lower_utc;
+  established_upper_ = view_.upper_utc;
   try {
     auto *p = publication();
     kirino_recording_origin_release(p);
-    assumed_anchor_ = tot;
-    established_lower_ = view_.lower_utc;
-    established_upper_ = view_.upper_utc;
   } catch (const analysis::Limit &) {
     view_ = previous;
     view_.reason = KIRINO_RECORDING_REASON_LIMIT;
     candidate_interval_.reset();
+    established_lower_ = previous_lower;
+    established_upper_ = previous_upper;
+    assumed_anchor_ = previous_assumed;
     changed();
   }
 }

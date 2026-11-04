@@ -619,15 +619,26 @@ static void degraded_assumed_is_not_contradicted() {
   CHECK_EQ(o.estimated_utc.value, 388100000);
 }
 
-static void replace_with_head(KirinoAnalysis *a, KirinoServiceID service) {
+// A seek back to the head opens a new interval, so the head is re-read under a new identity.
+static uint64_t head_again(KirinoAnalysis *a, KirinoServiceID service) {
   auto &r = a->ts()->recording_origin;
   auto v = query(a);
-  r.observe_tot({v.source, service, 500, {100, 1, 0, true}, v.continuity_identity, true});
-  r.observe_clock_relation(
-      {v.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, v.continuity_identity});
+  auto head = (v.origin_identity << 32) | 5;
+  r.observe_head_media(
+      {v.source, service, 100, 42, {v.source, 0x101}, 1, 0, {100, 10, 0, true}, head, true});
+  r.observe_tot({v.source, service, 500, {100, 1, 0, true}, head, true});
+  return head;
+}
+
+static void replace_with_head(KirinoAnalysis *a, KirinoServiceID service) {
+  auto head = head_again(a, service);
+  auto v = query(a);
+  a->ts()->recording_origin.observe_clock_relation(
+      {v.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, head});
 }
 
 static void check_head_verified(const KirinoRecordingOriginView &o) {
+  CHECK_EQ(o.state, KIRINO_RECORDING_ORIGIN_ESTIMATED);
   CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
   CHECK_EQ(o.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
   CHECK_EQ(o.reason, KIRINO_RECORDING_REASON_NONE);
@@ -663,7 +674,301 @@ static void head_verified_replaces_contradicted() {
   check_head_verified(query(a.get()));
 }
 
+static void head_tot_before_relation_keeps_assumed() {
+  auto a = analysis_assumed();
+  auto service = assume_base(a.get());
+  auto head = head_again(a.get(), service);
+  auto o = query(a.get());
+  CHECK_EQ(o.state, KIRINO_RECORDING_ORIGIN_ESTIMATED);
+  CHECK_EQ(o.reason, KIRINO_RECORDING_REASON_NONE);
+  check_assumed_bounded(o);
+  a->ts()->recording_origin.observe_clock_relation(
+      {o.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, head});
+  check_head_verified(query(a.get()));
+}
+
+static Stream stream_head(bool tot) {
+  Stream s;
+  s.headers();
+  s.pcr(900000);
+  s.pes(904500);
+  s.pes(906000, 0x102);
+  s.pcr(909000);
+  if (tot) {
+    s.utc();
+    s.pcr(918000);
+  }
+  return s;
+}
+
+static Analysis seeded(KirinoAnalysis *producer, const KirinoRecordingOrigin *p,
+                       bool assumed = true) {
+  KirinoAnalysisConfig c{};
+  c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
+  c.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  c.observe_clock = true;
+  c.assume_origin_continuity = assumed;
+  c.identity = kirino_analysis_identity(producer);
+  auto b = analysis(&c);
+  CHECK_EQ(kirino_analysis_seed_recording_origin(b.get(), p), KIRINO_OK);
+  return b;
+}
+
+// Head without a TOT, then a seek into the middle that yields an assumed estimate.
+static Analysis assumed_after_stream_seek() {
+  auto head = stream_head(false);
+  Stream mid;
+  mid.headers();
+  mid.pcr(918000);
+  mid.utc();
+  mid.pcr(927000);
+  auto a = analysis_assumed();
+  feed(a.get(), head);
+  CHECK_EQ(kirino_analysis_begin_epoch(a.get(), head.bytes.size(), nullptr), KIRINO_OK);
+  feed(a.get(), mid, head.bytes.size());
+  CHECK_EQ(query(a.get()).reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
+  return a;
+}
+
+static KirinoRecordingOriginView head_estimate() {
+  auto control = analysis_clock();
+  auto s = stream_head(true);
+  feed(control.get(), s);
+  auto o = query(control.get());
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
+  return o;
+}
+
+static void check_matches_head(const KirinoRecordingOriginView &o,
+                               const KirinoRecordingOriginView &head) {
+  CHECK_EQ(o.state, KIRINO_RECORDING_ORIGIN_ESTIMATED);
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
+  CHECK_EQ(o.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+  CHECK_EQ(o.estimated_utc.value, head.estimated_utc.value);
+  CHECK_EQ(o.lower_utc.value, head.lower_utc.value);
+  CHECK_EQ(o.upper_utc.value, head.upper_utc.value);
+}
+
+static void stream_seek_back_replaces_assumed_with_head() {
+  auto expected = head_estimate();
+  auto a = assumed_after_stream_seek();
+  CHECK(query(a.get()).estimated_utc.value != expected.estimated_utc.value);
+  CHECK_EQ(kirino_analysis_begin_epoch(a.get(), 0, nullptr), KIRINO_OK);
+  auto replay = stream_head(true);
+  feed(a.get(), replay);
+  check_matches_head(query(a.get()), expected);
+}
+
+static void seeded_worker_head_replaces_assumed() {
+  auto expected = head_estimate();
+  auto a = assumed_after_stream_seek();
+  auto p = publication(a.get());
+  auto b = seeded(a.get(), p.get());
+  CHECK_EQ(query(b.get()).reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
+  auto replay = stream_head(true);
+  feed(b.get(), replay);
+  check_matches_head(query(b.get()), expected);
+}
+
+static void head_replaced_publication_keeps_head_revalidation() {
+  auto a = analysis_assumed();
+  auto v = query(a.get());
+  auto service = assume_base(a.get());
+  replace_with_head(a.get(), service);
+  auto verified = query(a.get());
+  check_head_verified(verified);
+  auto p = publication(a.get());
+  CHECK(!p->assumed_anchor_utc.valid);
+  // A head re-read in yet another interval does not move the verified interval.
+  a->ts()->recording_origin.observe_head_media({v.source,
+                                                service,
+                                                100,
+                                                42,
+                                                {v.source, 0x101},
+                                                1,
+                                                0,
+                                                {100, 10, 0, true},
+                                                (v.origin_identity << 32) | 6,
+                                                true});
+  CHECK_EQ(query(a.get()).continuity_identity, verified.continuity_identity);
+  auto b = seeded(a.get(), p.get());
+  auto &next = b->ts()->recording_origin;
+  CHECK(!next.accepts_unanchored_tot());
+  next.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+  CHECK_EQ(query(b.get()).precision, KIRINO_RECORDING_PRECISION_DEGRADED);
+  auto c9 = (v.origin_identity << 32) | 9;
+  next.observe_tot({v.source, service, 500, {100, 1, 0, true}, c9, false});
+  next.observe_clock_relation({v.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, c9});
+  check_head_verified(query(b.get()));
+}
+
+static void assumed_publication_carries_its_anchor() {
+  auto a = analysis_assumed();
+  auto v = query(a.get());
+  auto service = assume_base(a.get());
+  auto p = publication(a.get());
+  CHECK(p->assumed_anchor_utc.valid);
+  CHECK_EQ(p->assumed_anchor_offset, 50000u);
+  CHECK_EQ(p->established_lower.value, 387500000);
+  CHECK_EQ(p->established_upper.value, 388700000);
+  auto b = seeded(a.get(), p.get());
+  auto &next = b->ts()->recording_origin;
+  next.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+  auto c9 = (v.origin_identity << 32) | 9;
+  next.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c9, false});
+  next.observe_clock_relation(
+      {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c9});
+  check_assumed_bounded(query(b.get()));
+}
+
+// P = 2^33 / 90 kHz = 858993459200/9 us = 95443.717688... s; P/2 = 47721.86 s.
+// Head origin 10 s. The relation's raw PCR range is [72010.0, 72010.2] s with no wrap, so the true
+// elapsed range is [72000.0, 72000.2] s (20 h). Its midpoint is 72000.1 s > P/2 after the origin,
+// so the nearest cycle is k0 = round((10 - 72010.1) / P) = -1, which gives a negative elapsed time.
+// With the 24 h limit, k in {-2, -1, 0}: -2 and -1 are negative, 0 gives [72000.0, 72000.2] s
+// within [0, 86400] s, so k = 0 is the only choice. With TOT 100000 s:
+//   lower  = 100000 - 72010.2 + 10 = 27999.8 s  = 27999800000 us
+//   upper  = 100001 - 72010.0 + 10 = 28001.0 s  = 28001000000 us
+//   middle = lower + (upper - lower) / 2 = 27999.8 + 0.6 = 28000.4 s = 28000400000 us
+static void assumed_late_elapsed_within_limit() {
+  auto a = analysis_assumed({86400, 1, 0, true});
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = seek_after_head(a.get());
+  auto c1 = v.continuity_identity + 1;
+  r.observe_tot({v.source, service, 50000, {100000, 1, 0, true}, c1, false});
+  r.observe_clock_relation(
+      {v.source, service, 50000, {720100, 10, 0, true}, {720102, 10, 0, true}, c1});
+  auto o = query(a.get());
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
+  CHECK_EQ(o.lower_utc.value, 27999800000);
+  CHECK_EQ(o.upper_utc.value, 28001000000);
+  CHECK_EQ(o.estimated_utc.value, 28000400000);
+}
+
+// The same relation without a limit keeps the nearest cycle k0 = -1, whose elapsed range is
+// [72000.0 - P, 72000.2 - P] s, about -23443.7 s, so it is rejected. This is the known limit:
+// without a known duration only elapsed times below P/2 (about 13.26 h) are available.
+static void assumed_late_elapsed_without_limit_is_unavailable() {
+  auto a = analysis_assumed();
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = seek_after_head(a.get());
+  auto c1 = v.continuity_identity + 1;
+  r.observe_tot({v.source, service, 50000, {100000, 1, 0, true}, c1, false});
+  r.observe_clock_relation(
+      {v.source, service, 50000, {720100, 10, 0, true}, {720102, 10, 0, true}, c1});
+  CHECK(!query(a.get()).estimated_utc.valid);
+}
+
+// Head origin 36000 s (10 h). The TOT is about 20 h later, so its PCR wrapped once:
+// raw range [12556.2823, 12556.4823] s = [12556282300, 12556482300] us.
+// Midpoint 12556382300 us; k0 = round((36000000000 - 12556382300) / P) = round(0.2456) = 0, which
+// gives a negative elapsed time. With the 24 h limit, k in {-1, 0, 1}: only k = 1 qualifies.
+// k = 1 shifts lo by floor(P) = 95443717688 us and hi by ceil(P) = 95443717689 us:
+//   aligned = [107999999988, 108000199989] us, elapsed = [71999999988, 72000199989] us <= 86400 s.
+// With TOT 100000 s:
+//   lower  = 100000000000 - 108000199989 + 36000000000 = 27999800011 us
+//   upper  = 100001000000 - 107999999988 + 36000000000 = 28001000012 us
+//   middle = 27999800011 + 1200001 / 2 = 27999800011 + 600000 = 28000400011 us
+static void assumed_late_elapsed_across_wrap_within_limit() {
+  auto a = analysis_assumed({86400, 1, 0, true});
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = seek_after_head(a.get(), {36000, 1, 0, true});
+  auto c1 = v.continuity_identity + 1;
+  r.observe_tot({v.source, service, 50000, {100000, 1, 0, true}, c1, false});
+  r.observe_clock_relation(
+      {v.source, service, 50000, {125562823, 10000, 0, true}, {125564823, 10000, 0, true}, c1});
+  auto o = query(a.get());
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
+  CHECK_EQ(o.lower_utc.value, 27999800011);
+  CHECK_EQ(o.upper_utc.value, 28001000012);
+  CHECK_EQ(o.estimated_utc.value, 28000400011);
+}
+
+static void second_seed_replaces_first() {
+  auto a = analysis_assumed();
+  auto service = assume_base(a.get());
+  auto assumed = publication(a.get());
+  CHECK(assumed->assumed_anchor_utc.valid);
+  replace_with_head(a.get(), service);
+  check_head_verified(query(a.get()));
+  auto verified = publication(a.get());
+  auto pending_source = seeded(a.get(), assumed.get(), false);
+  CHECK_EQ(kirino_analysis_seed_recording_origin(pending_source.get(), verified.get()), KIRINO_OK);
+  CHECK(!pending_source->ts()->recording_origin.accepts_unanchored_tot());
+  // A pending publication has no head-verified reliability to hide stale assumed state.
+  KirinoAnalysisConfig c{};
+  c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
+  c.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  c.observe_clock = true;
+  c.identity = kirino_analysis_identity(a.get());
+  auto producer = analysis(&c);
+  seek_after_head(producer.get());
+  auto pending = publication(producer.get());
+  CHECK(!kirino_recording_origin_view(pending.get())->estimated_utc.valid);
+  auto b = seeded(a.get(), assumed.get(), false);
+  CHECK_EQ(kirino_analysis_seed_recording_origin(b.get(), pending.get()), KIRINO_OK);
+  CHECK(!b->ts()->recording_origin.accepts_unanchored_tot());
+}
+
+static void malformed_head_relation_keeps_assumed() {
+  auto a = analysis_assumed();
+  auto service = assume_base(a.get());
+  auto head = head_again(a.get(), service);
+  auto v = query(a.get());
+  a->ts()->recording_origin.observe_clock_relation(
+      {v.source, service, 500, {225, 10, 0, true}, {223, 10, 0, true}, head});
+  auto o = query(a.get());
+  check_assumed_bounded(o);
+  CHECK_EQ(o.reason, KIRINO_RECORDING_REASON_NONE);
+}
+
+static void reobserved_assumed_anchor_holds_its_interval() {
+  auto a = analysis_assumed();
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = assume_base(a.get());
+  auto c2 = v.continuity_identity + 2;
+  r.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
+  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c2, false});
+  r.observe_tot({v.source, service, 60000, {1001, 1, 0, true}, c2, false});
+  r.observe_clock_relation(
+      {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c2});
+  check_assumed_bounded(query(a.get()));
+}
+
+static void stream_seek_without_policy_has_no_estimate() {
+  auto head = stream_head(false);
+  Stream mid;
+  mid.headers();
+  mid.pcr(918000);
+  mid.utc();
+  mid.pcr(927000);
+  auto b = analysis_clock();
+  feed(b.get(), head);
+  CHECK_EQ(kirino_analysis_begin_epoch(b.get(), head.bytes.size(), nullptr), KIRINO_OK);
+  feed(b.get(), mid, head.bytes.size());
+  auto o = query(b.get());
+  CHECK(o.media_origin.valid);
+  CHECK(!o.estimated_utc.valid);
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_NONE);
+}
+
 int main() {
+  second_seed_replaces_first();
+  malformed_head_relation_keeps_assumed();
+  reobserved_assumed_anchor_holds_its_interval();
+  stream_seek_without_policy_has_no_estimate();
+  assumed_late_elapsed_within_limit();
+  assumed_late_elapsed_without_limit_is_unavailable();
+  assumed_late_elapsed_across_wrap_within_limit();
+  assumed_publication_carries_its_anchor();
+  head_replaced_publication_keeps_head_revalidation();
+  head_tot_before_relation_keeps_assumed();
+  stream_seek_back_replaces_assumed_with_head();
+  seeded_worker_head_replaces_assumed();
   assumed_rejects_unconvertible_limit();
   assumed_survives_seed_and_revalidates();
   disjoint_interval_contradicts_and_keeps_date();

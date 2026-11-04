@@ -80,7 +80,7 @@ typedef struct {
   size_t max_retained_bytes; /* Aggregate retained storage; 0 selects 16 MiB. */
   KirinoTransport transport; /* UNKNOWN uses a canonical hint, otherwise TS. */
   KirinoServiceSelector selection;
-  /* 有限・非live・非DVR入力だけで設定する。有効なlimitはTOT位置の経過上限。 */
+  /* Set only for finite, non-live, non-DVR input. A valid limit bounds the elapsed time at the TOT. */
   bool assume_origin_continuity;
   KirinoTime assumed_elapsed_limit;
 } KirinoAnalysisConfig;

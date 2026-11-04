@@ -21,8 +21,16 @@ private final class BroadcastPump {
   init(_ collector: NativeBroadcastCollector) {
     timer = DispatchSource.makeTimerSource(
       queue: DispatchQueue(label: "org.libkirino.broadcast-collector", qos: .userInitiated))
-    timer.schedule(deadline: .now(), repeating: .milliseconds(1))
-    timer.setEventHandler { _ = kirino_broadcast_process(collector.handle, 0) }
+    // Sections wait in bounded ingress, so drain it in coalesced batches
+    // instead of waking for every section.
+    timer.schedule(deadline: .now(), repeating: .milliseconds(50), leeway: .milliseconds(10))
+    timer.setEventHandler {
+      var remaining = 0
+      repeat {
+        guard kirino_broadcast_process(collector.handle, 0, &remaining) == KIRINO_OK
+        else { return }
+      } while remaining > 0
+    }
     timer.resume()
   }
   deinit { timer.cancel() }

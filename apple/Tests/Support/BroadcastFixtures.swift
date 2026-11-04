@@ -42,7 +42,7 @@ final class BroadcastFixture {
       kirino_analysis_destroy(analysis)
       self.analysis = nil
     }
-    _ = kirino_broadcast_process(collector, 0)
+    _ = kirino_broadcast_process(collector, 0, nil)
   }
   func control() -> BroadcastControl {
     let control = BroadcastControl(collector: NativeBroadcastCollector(retaining: collector))
@@ -62,7 +62,7 @@ final class BroadcastFixture {
     let status = request.withNative { kirino_analysis_set_broadcast(analysis, collector, &$0) }
     control.publish(command, status: status)
     try broadcastStatus(status)
-    try broadcastStatus(kirino_broadcast_process(collector, 0))
+    try broadcastStatus(kirino_broadcast_process(collector, 0, nil))
   }
   func headers() throws {
     packets.add(0, InformationFixture.section(0, 42, [0, 100, 0xe1, 0]))
@@ -88,7 +88,7 @@ final class BroadcastFixture {
     inputData.append(packets.data)
     offset += UInt64(packets.data.count)
     packets.data.removeAll(keepingCapacity: true)
-    try broadcastStatus(kirino_broadcast_process(collector, 0))
+    try broadcastStatus(kirino_broadcast_process(collector, 0, nil))
   }
   static func u16(_ value: Int) -> [UInt8] {
     [UInt8(truncatingIfNeeded: value >> 8), UInt8(truncatingIfNeeded: value)]

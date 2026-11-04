@@ -430,7 +430,7 @@ static void processor_limit_invalidates_publication() {
   headers.add(0x11, sdt());
   headers.add(0x24, bit());
   feed(a.get(), headers);
-  CHECK_EQ(kirino_broadcast_process(b.get(), 0), KIRINO_LIMIT);
+  CHECK_EQ(kirino_broadcast_process(b.get(), 0, nullptr), KIRINO_LIMIT);
   CHECK_EQ(query(b.get()).resources.state, KIRINO_ACQUISITION_STALE);
   CHECK(query(b.get()).resources.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
   KirinoAcquisitionSummary si{};

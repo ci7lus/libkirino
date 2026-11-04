@@ -213,7 +213,7 @@ int main(int argc, char **argv) {
     CC_SHA256_Update(&input_hash, bytes, (CC_LONG)count);
     require(kirino_analysis_feed(analysis, bytes, count, offset));
     offset += count;
-    require(kirino_broadcast_process(broadcast, 0));
+    require(kirino_broadcast_process(broadcast, 0, NULL));
   }
   if (probe_status != KIRINO_OK || format.inner != KIRINO_INNER_TS)
     terminal = interrupted                                ? "cancelled"
@@ -226,7 +226,7 @@ int main(int argc, char **argv) {
   kirino_input_release(classified);
   fclose(input);
   for (int i = 0; i < 64; i++)
-    require(kirino_broadcast_process(broadcast, 0));
+    require(kirino_broadcast_process(broadcast, 0, NULL));
   unsigned char digest[CC_SHA256_DIGEST_LENGTH];
   CC_SHA256_Final(digest, &input_hash);
   KirinoBroadcastDelta *delta = NULL;

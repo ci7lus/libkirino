@@ -103,10 +103,10 @@ KirinoStatus kirino_analysis_set_broadcast(KirinoAnalysis *a, KirinoBroadcast *b
   return a->ts() ? a->ts()->set_broadcast(b, r) : KIRINO_UNSUPPORTED;
 }
 
-KirinoStatus kirino_broadcast_process(KirinoBroadcast *b, size_t count) {
+KirinoStatus kirino_broadcast_process(KirinoBroadcast *b, size_t count, size_t *remaining) {
   if (!b)
     return KIRINO_INVALID_DATA;
-  return kirino::api::boundary(
+  auto status = kirino::api::boundary(
       [&] {
         b->process(count);
         return KIRINO_OK;
@@ -115,6 +115,11 @@ KirinoStatus kirino_broadcast_process(KirinoBroadcast *b, size_t count) {
         if (status == KIRINO_LIMIT || status == KIRINO_NO_MEMORY)
           b->note_gap(KIRINO_ACQUISITION_REASON_LIMIT);
       });
+  if (remaining) {
+    std::lock_guard lock(b->ingress_mutex);
+    *remaining = b->ingress.size();
+  }
+  return status;
 }
 
 KirinoStatus kirino_broadcast_query(const KirinoBroadcast *b, KirinoBroadcastSummary *out) {

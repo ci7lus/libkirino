@@ -427,7 +427,7 @@ void KirinoAnalysisRun::pump_broadcast() {
   do {
     if (past_deadline() || reader.interrupted())
       return;
-    auto status = kirino_broadcast_process(broadcast.get(), selectors.empty() ? 0 : 1);
+    auto status = kirino_broadcast_process(broadcast.get(), selectors.empty() ? 0 : 1, nullptr);
     if (status != KIRINO_OK) {
       if (status == KIRINO_LIMIT) {
         broadcast_limited = true;

@@ -341,7 +341,10 @@ void kirino_broadcast_release(KirinoBroadcast *);
    A collector can be attached to one analysis at a time. NULL detaches. */
 KirinoStatus kirino_analysis_set_broadcast(KirinoAnalysis *, KirinoBroadcast *,
                                            const KirinoBroadcastRequest *);
-KirinoStatus kirino_broadcast_process(KirinoBroadcast *, size_t max_sections);
+/* Optional remaining_sections receives the queued ingress left after this
+   batch, so a periodic caller can drain the queue without polling. */
+KirinoStatus kirino_broadcast_process(KirinoBroadcast *, size_t max_sections,
+                                      size_t *remaining_sections);
 KirinoStatus kirino_broadcast_query(const KirinoBroadcast *, KirinoBroadcastSummary *);
 KirinoStatus kirino_broadcast_diagnostics(const KirinoBroadcast *, KirinoBroadcastDiagnostics *);
 /* Same content shares immutable collections; acquisition state may differ. */

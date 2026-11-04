@@ -418,8 +418,32 @@ static void opaque_versions_replace_metadata_atomically() {
   CHECK_EQ(v.services[0].components[1].component_tag, 0x61);
 }
 
+static void process_reports_remaining_ingress() {
+  auto a = analysis();
+  auto b = collector();
+  attach(a.get(), b.get());
+  Input input;
+  input.add(0, pat());
+  input.add(0x100, data_pmt());
+  input.add(0x11, sdt());
+  input.add(0x24, bit());
+  feed(a.get(), input);
+  size_t remaining = 99;
+  CHECK_EQ(kirino_broadcast_process(b.get(), 1, &remaining), KIRINO_OK);
+  CHECK(remaining > 0);
+  size_t batches = 1;
+  while (remaining) {
+    CHECK_EQ(kirino_broadcast_process(b.get(), 1, &remaining), KIRINO_OK);
+    CHECK(++batches < 64);
+  }
+  CHECK(batches >= 4);
+  CHECK_EQ(query(b.get()).catalog.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK_EQ(kirino_broadcast_process(b.get(), 0, nullptr), KIRINO_OK);
+}
+
 int main() {
   try {
+    process_reports_remaining_ingress();
     opaque_versions_replace_metadata_atomically();
     repeated_component_tags_keep_distinct_pids();
     repeated_pid_keeps_first_metadata_with_one_component_budget();

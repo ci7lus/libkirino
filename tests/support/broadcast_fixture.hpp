@@ -79,5 +79,7 @@ inline void attach(KirinoAnalysis *a, KirinoBroadcast *b,
   CHECK_EQ(kirino_analysis_set_broadcast(a, b, &r), KIRINO_OK);
 }
 
-inline void process(KirinoBroadcast *b) { CHECK_EQ(kirino_broadcast_process(b, 256), KIRINO_OK); }
+inline void process(KirinoBroadcast *b) {
+  CHECK_EQ(kirino_broadcast_process(b, 256, nullptr), KIRINO_OK);
+}
 } // namespace broadcast_test

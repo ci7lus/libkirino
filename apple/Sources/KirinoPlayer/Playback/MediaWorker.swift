@@ -712,7 +712,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       publishSelection()
       var rejectedCaptions: UInt64 = 0
       var catalogRevision = kirino_apple_worker_media_catalog_revision(worker)
-      var lastProgress: WorkerProgress?
+      var progressGate = WorkerProgressGate()
       #if DEBUG
         var diagnosticAt: UInt64 = 0
         var diagnosticEpoch: UInt64?
@@ -829,16 +829,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             value: view.epoch_start.value,
             timescale: view.epoch_start.timescale,
             epoch: view.epoch, valid: view.epoch_start.valid))
-        if lastProgress == nil || lastProgress!.epoch != progress.epoch
-          || lastProgress!.audioDrained != progress.audioDrained
-          || lastProgress!.videoDrained != progress.videoDrained
-          || lastProgress!.videoOverflows != progress.videoOverflows
-          || lastProgress!.inputBytes != progress.inputBytes
-          || lastProgress!.metrics != progress.metrics
-          || lastProgress!.seekRate != progress.seekRate
-        {
+        if progressGate.consider(progress, now: .now) {
           guard events.send(.progress(progress, generation: generation)) else { return }
-          lastProgress = progress
         }
         var transferred = false
         for offer in [view.audio, view.video] where offer.available {
@@ -917,6 +909,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           else { return }
         } else {
           if status == KIRINO_END {
+            if let held = progressGate.flush(now: .now) {
+              guard events.send(.progress(held, generation: generation)) else { return }
+            }
             lock.withLock { reachedEnd = true }
             let endedAudio = lastResult?.outputRevision
             let endedVideo = lastVideoResult?.outputRevision

@@ -281,6 +281,46 @@ struct WorkerProgress: Sendable {
   var metrics = WorkerMetrics()
   var epochStart = PlaybackTime.invalid
 }
+/// Decides which worker progress reaches the session. State changes are delivered at
+/// once; byte and produced-media counters change on almost every step, so they are
+/// coalesced instead of waking the session for each decoded unit.
+struct WorkerProgressGate {
+  static let routineInterval: Duration = .milliseconds(250)
+  private(set) var last: WorkerProgress?
+  private var sentAt: ContinuousClock.Instant?
+  private var held: WorkerProgress?
+  mutating func consider(_ progress: WorkerProgress, now: ContinuousClock.Instant) -> Bool {
+    held = nil
+    if let last, let sentAt {
+      let urgent =
+        last.epoch != progress.epoch
+        || last.audioDrained != progress.audioDrained
+        || last.videoDrained != progress.videoDrained
+        || last.videoOverflows != progress.videoOverflows
+        || last.seekRate != progress.seekRate
+        || last.metrics.videoRecoveryLimits != progress.metrics.videoRecoveryLimits
+        || last.metrics.invalidData != progress.metrics.invalidData
+        || (last.metrics.producedAudioBuffers == 0) != (progress.metrics.producedAudioBuffers == 0)
+        || (last.metrics.producedVideoFrames == 0) != (progress.metrics.producedVideoFrames == 0)
+      let routine = last.inputBytes != progress.inputBytes || last.metrics != progress.metrics
+      guard urgent || routine && now - sentAt >= Self.routineInterval else {
+        if routine { held = progress }
+        return false
+      }
+    }
+    last = progress
+    sentAt = now
+    return true
+  }
+  /// Returns a held update so it is not lost when the worker stops stepping.
+  mutating func flush(now: ContinuousClock.Instant) -> WorkerProgress? {
+    guard let held else { return nil }
+    self.held = nil
+    last = held
+    sentAt = now
+    return held
+  }
+}
 enum WorkerSeekStart: Sendable {
   case sample(MediaSourceStamp)
   case end

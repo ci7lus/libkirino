@@ -144,13 +144,21 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
       }
       observation = await h.session.observation()
       if counts.0 > before.audio + 1 && counts.1 > before.video + 1,
-        observation.nativeProducedAudioBuffers > resumed.nativeProducedAudioBuffers,
         observation.audioSamples > resumed.audioSamples, observation.audioCoversClock
       {
         break
       }
       try await Task.sleep(for: .milliseconds(5))
     }
+    let presentation = await h.session.presentationInformation()
+    // Produced-media counters are coalesced, so they can trail accepted output.
+    let counted = ContinuousClock.now + .seconds(1)
+    while ContinuousClock.now < counted,
+      await h.session.observation().nativeProducedAudioBuffers <= resumed.nativeProducedAudioBuffers
+    {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    let produced = await h.session.observation().nativeProducedAudioBuffers
     let accepted = await OutputActor.run {
       let backend = h.output.backend as! FakeOutput
       return (
@@ -167,7 +175,7 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
       XCTAssertFalse(later.audioCoversClock)
       XCTAssertNotEqual(later.position, observation.position)
     }
-    XCTAssertGreaterThan(observation.nativeProducedAudioBuffers, resumed.nativeProducedAudioBuffers)
+    XCTAssertGreaterThan(produced, resumed.nativeProducedAudioBuffers)
     XCTAssertGreaterThan(observation.audioSamples, resumed.audioSamples)
     print(
       "sealed return \(selection), offset \(timestampOffset ?? 0), native audio \(resumed.nativeProducedAudioBuffers) -> \(observation.nativeProducedAudioBuffers), accepted samples \(resumed.audioSamples) -> \(observation.audioSamples)"
@@ -195,7 +203,6 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(selected.appliedTrack?.sourceID, newSource)
     inputAssertEqual(await h.input.statistics().connectionRevision, oldRevision + 1)
     XCTAssertEqual(h.server.requests.count, 2)
-    let presentation = await h.session.presentationInformation()
     inputAssertEqual(presentation.identity?.scope.generation, await h.session.generation)
     do {
       _ = try await h.session.playDVR(h.dvr, at: old)

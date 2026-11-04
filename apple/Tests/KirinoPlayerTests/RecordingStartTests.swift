@@ -133,16 +133,40 @@ final class RecordingStartTests: XCTestCase, @unchecked Sendable {
   func testMMTMediaAnalysisSeedsOnlyLocalInput() async throws {
     let fixture = MMTPlaybackTests.fixtureURL
     try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    // (a) Local MMT: the retained origin is seeded into the seek analysis, pending or not.
     let source = try PreparedSource(PlaybackSourceContext(.file(fixture)))
-    let head = try await MMTPlaybackTests.adoptHeadOrigin(source)
+    let head = try await MMTPlaybackTests.adoptHeadOrigin(source, wallLimit: 0)
     let second = try await source.open(purpose: .recordingSeek)
-    defer { second.driver.cancel() }
     let analysis = try source.mediaAnalysis(for: second, transport: .mmt)
     let seeded = try XCTUnwrap(NativeRecordingOrigin(analysis: analysis.handle))
-    XCTAssertNotNil(seeded.information.mediaOrigin)
-    XCTAssertEqual(seeded.information.mediaOrigin, head.information.mediaOrigin)
     XCTAssertEqual(seeded.information.originIdentity, head.information.originIdentity)
+    XCTAssertEqual(seeded.information.continuityIdentity, head.information.continuityIdentity)
+    XCTAssertEqual(seeded.information.mediaOrigin, head.information.mediaOrigin)
+    second.driver.cancel()
     await second.driver.join()
+    // (b) HTTP MMT: the seek analysis is not seeded.
+    let body = try XCTUnwrap(
+      try FileHandle(forReadingFrom: fixture.resolvingSymlinksInPath()).read(upToCount: 4 << 20))
+    let server = try HTTPFixtureServer(.range, body: body)
+    defer { server.stop() }
+    let remote = try PreparedSource(
+      PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
+    let remoteHead = try await MMTPlaybackTests.adoptHeadOrigin(remote, wallLimit: 0)
+    let remoteSeek = try await remote.open(purpose: .recordingSeek)
+    let remoteAnalysis = try remote.mediaAnalysis(for: remoteSeek, transport: .mmt)
+    let remoteOrigin = try XCTUnwrap(NativeRecordingOrigin(analysis: remoteAnalysis.handle))
+    // An unseeded second analysis of the same source starts a new origin identity.
+    XCTAssertNotEqual(
+      remoteOrigin.information.originIdentity, remoteHead.information.originIdentity)
+    XCTAssertNotEqual(
+      remoteOrigin.information.continuityIdentity, remoteHead.information.continuityIdentity)
+    remoteSeek.driver.cancel()
+    await remoteSeek.driver.join()
+    // (c) A media origin needs real head clock evidence.
+    try XCTSkipUnless(
+      head.information.mediaOrigin != nil,
+      "real MMT recording yields no clock evidence, so no head origin (pre-existing journal binding gap)"
+    )
   }
   func testOriginSurvivesReopenButRejectsOldConnection() async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

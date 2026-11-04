@@ -1,0 +1,225 @@
+--- a/include/aribtlv/aribtlv.h
++++ b/include/aribtlv/aribtlv.h
+@@ -27,7 +27,7 @@
+ #define ARIBTLV_VERSION_PATCH 0
+ #define ARIBTLV_VERSION_INT \
+     ((ARIBTLV_VERSION_MAJOR << 16) | (ARIBTLV_VERSION_MINOR << 8) | ARIBTLV_VERSION_PATCH)
+-#define ARIBTLV_C_API_VERSION 5
++#define ARIBTLV_C_API_VERSION 6
+ 
+ typedef struct aribtlv_demuxer aribtlv_demuxer;
+ typedef struct aribtlv_duration_probe aribtlv_duration_probe;
+@@ -107,6 +107,14 @@
+     uint16_t source_packet_id;
+     uint8_t table_version;
+ } aribtlv_mapping_receipt;
++typedef struct aribtlv_mpu_declaration {
++    uint32_t timescale, mpu_sequence;
++    uint64_t ntp;
++    uint8_t pts_offset_type, leap_indicator, uniform_pts_offsets;
++    uint16_t decoding_time_offset;
++    const uint16_t *dts_pts_offsets, *pts_offsets;
++    size_t dts_pts_offset_count, pts_offset_count;
++} aribtlv_mpu_declaration;
+ typedef struct aribtlv_source_timing {
+     uint64_t ntp;
+     int64_t pts_offset, dts_offset;
+@@ -120,6 +128,8 @@
+     uint8_t index_from_sample_number;
+     uint8_t has_mpu_head, ordinal_qualified, initial_media_head;
+     aribtlv_input_range mpu_head;
++    uint8_t has_declaration, declaration_limited;
++    aribtlv_mpu_declaration declaration;
+ } aribtlv_source_timing;
+ 
+ typedef struct aribtlv_access_unit {
+@@ -137,6 +147,7 @@
+     aribtlv_source_timing source_timing;
+     uint8_t random_access;
+     uint8_t discontinuity;
++    uint8_t discontinuity_reason; /* 0 none, 1 initial track, 2 continuity loss */
+ } aribtlv_access_unit;
+ 
+ typedef struct aribtlv_error {
+--- a/include/aribtlv/types.hpp
++++ b/include/aribtlv/types.hpp
+@@ -604,6 +604,13 @@
+     aribtlv::storage::Vector<std::uint8_t> data;
+ };
+ 
++enum class DiscontinuityReason { none, initial_track, continuity_loss };
++struct UsedMpuDeclaration {
++    std::uint32_t timescale = 0;
++    MpuTimestamp timestamp;
++    MpuExtendedTimestamp extended;
++    MappingReceipt timestamp_receipt{}, extended_timestamp_receipt{};
++};
+ struct SourceTiming {
+     std::uint64_t ntp = 0;
+     std::int64_t pts_offset = 0, dts_offset = 0;
+@@ -617,6 +624,8 @@
+     std::optional<InputRange> mpu_head;
+     bool ordinal_qualified = false;
+   bool initial_media_head = false;
++    std::shared_ptr<const UsedMpuDeclaration> declaration;
++    bool declaration_limited = false;
+ };
+ 
+ struct AccessUnit {
+@@ -638,6 +647,7 @@
+     std::optional<SourceTiming> source_timing;
+     bool random_access = false;
+     bool discontinuity = false;
++    DiscontinuityReason discontinuity_reason = DiscontinuityReason::none;
+ };
+ 
+ enum class ErrorCode {
+--- a/src/c_api.cpp
++++ b/src/c_api.cpp
+@@ -192,6 +192,14 @@
+ 
+     void onAccessUnit(aribtlv::AccessUnit&& source) override {
+         if (!callbacks_.on_access_unit) return;
++        aribtlv_mpu_declaration declaration{};
++        if (source.source_timing && source.source_timing->declaration) {
++            const auto &d = *source.source_timing->declaration;
++            declaration = {d.timescale, d.timestamp.sequence, d.timestamp.ntp,
++                d.extended.pts_offset_type, d.extended.leap_indicator, static_cast<uint8_t>(d.extended.uniform_pts_offsets),
++                d.extended.decoding_time_offset, d.extended.dts_pts_offsets.data(), d.extended.pts_offsets.data(),
++                d.extended.dts_pts_offsets.size(), d.extended.pts_offsets.size()};
++        }
+         const aribtlv_access_unit event{
+             source.track_id,
+             codec(source.codec),
+@@ -219,9 +227,12 @@
+                 static_cast<std::uint8_t>(source.source_timing->ordinal_qualified),
+                 static_cast<std::uint8_t>(source.source_timing->initial_media_head),
+                 {source.source_timing->mpu_head.value_or(aribtlv::InputRange{}).begin,
+-                 source.source_timing->mpu_head.value_or(aribtlv::InputRange{}).end}} : aribtlv_source_timing{},
++                 source.source_timing->mpu_head.value_or(aribtlv::InputRange{}).end},
++                static_cast<uint8_t>(bool(source.source_timing->declaration)),
++                static_cast<uint8_t>(source.source_timing->declaration_limited), declaration} : aribtlv_source_timing{},
+             static_cast<std::uint8_t>(source.random_access ? 1 : 0),
+             static_cast<std::uint8_t>(source.discontinuity ? 1 : 0),
++            static_cast<std::uint8_t>(source.discontinuity_reason),
+         };
+         callbacks_.on_access_unit(opaque_, &event);
+     }
+--- a/src/demuxer.cpp
++++ b/src/demuxer.cpp
+@@ -857,6 +857,8 @@
+         if (!bypass_selection && selection_pending_[kind_index]) {
+             if (unit.input_range.begin < selection_boundaries_[kind_index]) return;
+             if (selection_wait_for_rap_[kind_index] && !unit.random_access) return;
++            unit.discontinuity_reason = !unit.discontinuity && reposition_epoch_ == 0 &&
++                !emitted_reposition_epochs_.contains(unit.track_id) ? DiscontinuityReason::initial_track : DiscontinuityReason::continuity_loss;
+             unit.discontinuity = true;
+             selection_pending_[kind_index] = false;
+             selection_wait_for_rap_[kind_index] = false;
+@@ -926,6 +928,7 @@
+                     Timestamp{reference_pts, unit.pts.timescale};
+             } else {
+                 unit.discontinuity = true;
++                unit.discontinuity_reason = DiscontinuityReason::continuity_loss;
+                 error(ErrorCode::Discontinuity, unit.input_range.begin, true,
+                       "subtitle reference timestamp normalization overflowed");
+             }
+@@ -933,8 +936,10 @@
+         if (reposition_epoch_ != 0 &&
+             emitted_reposition_epochs_[unit.track_id] != reposition_epoch_) {
+             unit.discontinuity = true;
++            unit.discontinuity_reason = DiscontinuityReason::continuity_loss;
+             emitted_reposition_epochs_[unit.track_id] = reposition_epoch_;
+         }
++        emitted_reposition_epochs_[unit.track_id] = reposition_epoch_;
+         sink_.onAccessUnit(std::move(unit));
+     }
+ 
+--- a/src/mmtp_media_parser.cpp
++++ b/src/mmtp_media_parser.cpp
+@@ -553,6 +553,29 @@
+             timestamp->second.receipt, extended->second.receipt, sample_number,
+             false, track.mpu_head, track.ordinal_qualified,
+             track.first_media_rap && !unconfigured_media_seen_ && track.mpu_head && track.first_media_offset == track.mpu_head->begin};
++        const auto &basic = timestamp->second;
++        const auto &ext = extended->second;
++        const auto &old = track.used_declaration;
++        try {
++            if (!old || old->timestamp.sequence != mpu_sequence || old->timestamp.ntp != basic.ntp ||
++                old->timestamp_receipt != basic.receipt || old->extended_timestamp_receipt != ext.receipt ||
++                old->timescale != ext.declared_timescale || old->extended.pts_offset_type != ext.pts_offset_type ||
++                old->extended.leap_indicator != ext.leap_indicator || old->extended.decoding_time_offset != ext.decoding_time_offset ||
++                old->extended.dts_pts_offsets != ext.dts_pts_offsets || old->extended.pts_offsets != ext.pts_offsets ||
++                old->extended.uniform_pts_offsets != ext.uniform_pts_offsets) {
++                auto used = storage::make_shared<UsedMpuDeclaration>();
++                used->timescale = ext.declared_timescale;
++                used->timestamp = {mpu_sequence, basic.ntp};
++                used->extended = {mpu_sequence, ext.pts_offset_type, ext.leap_indicator,
++                    ext.decoding_time_offset, ext.dts_pts_offsets, ext.pts_offsets, ext.uniform_pts_offsets};
++                used->timestamp_receipt = basic.receipt;
++                used->extended_timestamp_receipt = ext.receipt;
++                track.used_declaration = std::move(used);
++            }
++            source_timing->declaration = track.used_declaration;
++        } catch (const std::bad_alloc &) {
++            source_timing->declaration_limited = true;
++        }
+         // Deliberately corrects unit.source_ntp too, not just the media
+         // timeline: TR-B39 Appendix 1 section 2.1 documents this model as
+         // leaving the receiver a full second "asynchronous with respect to
+@@ -611,6 +634,7 @@
+     unit.source_timing = source_timing;
+     unit.random_access = random_access;
+     unit.discontinuity = track.discontinuity;
++    if (unit.discontinuity) unit.discontinuity_reason = DiscontinuityReason::continuity_loss;
+     track.discontinuity = false;
+     const auto reference = track.info.subtitle ? track.info.subtitle->reference_start_ntp : std::nullopt;
+     on_access_unit_(TimedAccessUnit{std::move(unit), ntp, track.info.kind, reference});
+--- a/src/mmtp_parser.hpp
++++ b/src/mmtp_parser.hpp
+@@ -184,6 +184,7 @@
+         bool ordinal_qualified = false;
+         std::optional<std::uint64_t> first_media_offset;
+         bool first_media_rap = false;
++        std::shared_ptr<const UsedMpuDeclaration> used_declaration;
+         std::optional<std::int64_t> last_emitted_dts;
+         // TR-B39 Appendix 1 Chapter 2: mpu_presentation_time_leap_indicator
+         // transitions (1->0 insertion, 2->0 deletion) apply a persistent,
+--- a/tests/c_api_tests.c
++++ b/tests/c_api_tests.c
+@@ -40,7 +40,7 @@
+     CHECK(state.errors > 0 && state.callback_valid);
+     CHECK(aribtlv_demuxer_select_track(demuxer, (aribtlv_track_kind)99, 1) ==
+           ARIBTLV_ERROR_INVALID_ARGUMENT);
+-    CHECK(ARIBTLV_C_API_VERSION == 5);
++    CHECK(ARIBTLV_C_API_VERSION == 6);
+     aribtlv_transport_context context = {0};
+     context.kind = ARIBTLV_CONTEXT_HCFB;
+     context.value.hcfb_cid = 4095;
+--- a/tests/demuxer_tests.cpp
++++ b/tests/demuxer_tests.cpp
+@@ -1772,6 +1772,13 @@
+     aribtlv_callbacks_init(&callbacks);
+     callbacks.on_access_unit = [](void* opaque, const aribtlv_access_unit* unit) {
+         auto& result = *static_cast<Output*>(opaque);
++        if (unit->has_source_timing) {
++            check(unit->source_timing.has_declaration &&
++                unit->source_timing.declaration.timescale == unit->source_timing.timescale &&
++                unit->source_timing.declaration.dts_pts_offset_count == 1 &&
++                unit->source_timing.declaration.dts_pts_offsets[0] == 0,
++                "C callback lost full declaration arrays");
++        }
+         result.unit = *unit;
+         result.unit.data = nullptr;
+         ++result.count;
+@@ -1865,6 +1872,10 @@
+               second_audio->source_timing->dts_offset == 3000 &&
+               second_audio->source_timing->access_unit_index == 1,
+           "second audio unit lost its indexed original offsets");
++    check(audio->source_timing->declaration && second_audio->source_timing->declaration == audio->source_timing->declaration &&
++              audio->source_timing->declaration->extended.dts_pts_offsets.size() == 2 &&
++              audio->source_timing->declaration->timestamp_receipt == audio->source_timing->timestamp_receipt,
++          "MPU units did not share the complete immutable used declaration");
+     check(second_audio != sink.access_units.end() && second_audio->pts.value == 3000,
+           "multi-AU timestamp offsets were not applied in presentation order");
+     check(subtitle != sink.access_units.end() &&

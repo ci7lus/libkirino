@@ -13,12 +13,12 @@ using namespace kirino::mmt;
 static void append_audio_mpu(std::vector<uint8_t> &wire, uint32_t sequence, uint64_t anchor,
                              std::optional<uint8_t> binding = std::nullopt,
                              bool declared_timescale = true, uint32_t timescale = 180000,
-                             uint32_t sample_number = 0) {
+                             uint32_t sample_number = 0, uint8_t au_count = 1) {
   std::vector<uint8_t> descriptors;
   mmt_fixture::descriptor(descriptors, 0x8011, {0x01, 0x10});
   mmt_fixture::descriptor(descriptors, 0x8014,
                           {0xf3, 0x03, 0x01, 0x10, 0x11, 0xff, 0x5f, 'j', 'p', 'n'});
-  mmt_fixture::timing_descriptors(descriptors, sequence, timescale, 1, anchor, 0,
+  mmt_fixture::timing_descriptors(descriptors, sequence, timescale, au_count, anchor, 0,
                                   declared_timescale);
   std::vector<uint8_t> body{0xfc, 2, 0, 101, 0, 0, 1};
   mmt_fixture::asset(body, 0xf310, "mp4a", descriptors);
@@ -49,11 +49,55 @@ static void playback_ignores_unoperated_wire_sample_numbers() {
     CHECK_EQ(parser.next(sample), KIRINO_OK);
     CHECK(sample->header.source_timing);
     const auto &timing = *sample->header.source_timing;
+    CHECK(timing.declaration);
+    CHECK_EQ(timing.declaration->value.timescale, 180000u);
+    CHECK_EQ(timing.declaration->value.timestamp.ntp, 100ULL << 32U);
+    CHECK_EQ(timing.declaration->value.extended.dts_pts_offsets, (std::vector<uint16_t>{0}));
+    CHECK_EQ(timing.declaration->timestamp_receipt, timing.timestamp_receipt);
     CHECK_EQ(timing.sample_number.value(), number);
     CHECK_EQ(timing.access_unit_index, 0u);
     CHECK_EQ(timing.pts_offset, 0);
     CHECK_EQ(timing.dts_offset, 0);
   }
+}
+
+static void used_declaration_survives_updates_and_payload_release() {
+  Budget budget;
+  SampleClockInput retained;
+  std::shared_ptr<const UsedMpuDeclaration> declaration;
+  {
+    auto ids = std::make_shared<kirino::catalog::Identities>(KirinoSourceID{124});
+    Parser parser({{124}, 1}, ids, 1, budget);
+    std::vector<uint8_t> wire;
+    append_audio_mpu(wire, 1, 100ULL << 32U, std::nullopt, true, 180000, 0, 2);
+    const auto second_wire = mmt_fixture::tlv_for_mmtp(
+        1, mmt_fixture::mmtp_packet(0xf310, 2, 100U << 16U, false,
+                                    mmt_fixture::mpu_payload(1, {0x33, 0x44})));
+    wire.insert(wire.end(), second_wire.begin(), second_wire.end());
+    input_test::pad_tlv(wire);
+    CHECK_EQ(parser.feed(wire, 0), KIRINO_OK);
+    std::shared_ptr<const Sample> first, second;
+    CHECK_EQ(parser.next(first), KIRINO_OK);
+    CHECK_EQ(parser.next(second), KIRINO_OK);
+    declaration = first->header.source_timing->declaration;
+    CHECK(declaration);
+    CHECK_EQ(second->header.source_timing->declaration, declaration);
+    CHECK_EQ(declaration->value.extended.dts_pts_offsets.size(), 2u);
+    CHECK_EQ(SampleClockInput::retain(*first, budget, retained), KIRINO_OK);
+    std::vector<uint8_t> update;
+    append_audio_mpu(update, 1, 100ULL << 32U);
+    input_test::pad_tlv(update);
+    CHECK_EQ(parser.feed(update, wire.size()), KIRINO_OK);
+    CHECK_EQ(declaration->value.extended.dts_pts_offsets.size(), 2u);
+    CHECK_EQ(declaration->timestamp_receipt, first->header.source_timing->timestamp_receipt);
+  }
+  CHECK_EQ(budget.usage(StorageKind::sample).bytes, 0u);
+  CHECK_EQ(retained.header.source_timing->declaration, declaration);
+  CHECK_EQ(declaration->value.extended.pts_offsets, (std::vector<uint16_t>{3000, 3000}));
+  CHECK(retained.configuration);
+  retained = {};
+  declaration.reset();
+  CHECK_EQ(budget.usage().bytes, 0u);
 }
 
 static void decreasing_source_dts_starts_a_new_native_epoch() {
@@ -275,6 +319,7 @@ static void reorder_and_distinct_scopes_do_not_share_old_anchors() {
 int main() {
   try {
     playback_ignores_unoperated_wire_sample_numbers();
+    used_declaration_survives_updates_and_payload_release();
     decreasing_source_dts_starts_a_new_native_epoch();
     source_points_preserve_fractions_and_refuse_unknown_relations();
     reorder_and_distinct_scopes_do_not_share_old_anchors();

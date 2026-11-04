@@ -2,6 +2,7 @@
 #pragma once
 #include "catalog/mmt_identity.hpp"
 #include "kirino/catalog.h"
+#include "mpu_timing.hpp"
 #include "storage/retained_budget.hpp"
 #include <memory>
 #include <optional>
@@ -20,6 +21,15 @@ struct MappingReceipt {
   uint8_t table_version = 0;
   bool operator==(const MappingReceipt &) const = default;
 };
+class Reservation;
+
+struct UsedMpuDeclaration {
+  MpuDeclaration value;
+  MappingReceipt timestamp_receipt{}, extended_timestamp_receipt{};
+  uint64_t route_generation = 0;
+  std::shared_ptr<const Reservation> reservation;
+};
+enum class DiscontinuityReason { none, initial_track, continuity_loss };
 
 struct SourceTiming {
   uint64_t ntp = 0;
@@ -34,6 +44,8 @@ struct SourceTiming {
   std::optional<Range> mpu_head;
   bool ordinal_qualified = false;
   bool initial_media_head = false;
+  std::shared_ptr<const UsedMpuDeclaration> declaration;
+  bool declaration_limited = false;
   bool operator==(const SourceTiming &) const = default;
 };
 
@@ -211,6 +223,7 @@ public:
     KirinoTime pts{}, dts{}, duration{};
     uint64_t decode_order = 0;
     bool random_access = false, discontinuity = false, corrupt = false;
+    DiscontinuityReason discontinuity_reason = DiscontinuityReason::none;
     std::optional<Range> input_range;
     std::optional<uint64_t> parse_dependency_end;
     std::optional<SourceTiming> source_timing;
@@ -249,5 +262,12 @@ public:
 private:
   Sample(Header, std::shared_ptr<const TrackConfiguration>, std::vector<uint8_t>,
          std::vector<SubtitleResource>, std::shared_ptr<const Reservation>);
+};
+
+struct SampleClockInput {
+  Sample::Header header;
+  std::shared_ptr<const TrackConfiguration> configuration;
+  std::shared_ptr<const Reservation> reservation;
+  static KirinoStatus retain(const Sample &, Budget &, SampleClockInput &);
 };
 } // namespace kirino::mmt

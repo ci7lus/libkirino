@@ -29,21 +29,6 @@ public:
   uint64_t observed_offset = 0;
 };
 
-struct MpuTimestamp {
-  uint32_t sequence = 0;
-  uint64_t ntp = 0;
-  bool operator==(const MpuTimestamp &) const = default;
-};
-
-struct MpuExtendedTimestamp {
-  uint32_t sequence = 0;
-  uint8_t pts_offset_type = 0, leap_indicator = 0;
-  uint16_t decoding_time_offset = 0;
-  std::vector<uint16_t> dts_pts_offsets, pts_offsets;
-  bool uniform_pts_offsets = true;
-  bool operator==(const MpuExtendedTimestamp &) const = default;
-};
-
 struct AssetTiming {
   std::vector<uint8_t> asset;
   uint16_t packet_id = 0;

@@ -237,6 +237,10 @@
         {
           "path": "dependencies/patches/libaribtlv/0012-received-mpu-head.patch",
           "sha256": "57fcff2ed13d83ff95699c0fd182f5e3d217eb84b452d207496eb0e74af72b4d"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0013-used-mpu-timing.patch",
+          "sha256": "70c394a6595a8d5ffe742ba67cba489f3fca8ba20fb89562db07ebdafa3a9662"
         }
       ],
       "configure": [

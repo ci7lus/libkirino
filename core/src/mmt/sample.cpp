@@ -415,4 +415,18 @@ KirinoStatus Sample::copy(Header header, std::shared_ptr<const TrackConfiguratio
     return KIRINO_OK;
   });
 }
+
+KirinoStatus SampleClockInput::retain(const Sample &sample, Budget &budget, SampleClockInput &out) {
+  out = {};
+  return api::boundary([&] {
+    SampleClockInput value;
+    value.reservation = budget.reserve(StorageKind::index, sizeof(SampleClockInput) + 256);
+    const auto status = sample.configuration->copy_for_index(budget, value.configuration);
+    if (status != KIRINO_OK)
+      return status;
+    value.header = sample.header;
+    out = std::move(value);
+    return KIRINO_OK;
+  });
+}
 } // namespace kirino::mmt

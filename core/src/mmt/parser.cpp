@@ -88,6 +88,8 @@ struct Parser::Impl final : aribtlv::Sink {
     size_t index = 0;
     std::shared_ptr<const TrackConfiguration> configuration;
     Clock::TrackState clock;
+    std::weak_ptr<const aribtlv::UsedMpuDeclaration> provider_declaration;
+    std::shared_ptr<const UsedMpuDeclaration> declaration;
 
     const aribtlv::TrackInfo &track() const { return actual->tracks[index]; }
   };
@@ -762,7 +764,10 @@ struct Parser::Impl final : aribtlv::Sink {
                           : configuration(track, entry.service, service, id);
         inventory->tracks.push_back(config);
         updated.push_back({owner->fact, i, std::move(config),
-                           old == rows.end() ? Clock::TrackState{} : old->clock});
+                           old == rows.end() ? Clock::TrackState{} : old->clock,
+                           old == rows.end() ? std::weak_ptr<const aribtlv::UsedMpuDeclaration>{}
+                                             : old->provider_declaration,
+                           old == rows.end() ? nullptr : old->declaration});
       }
     }
     metadata.stage_inventory(*root, std::move(inventory));
@@ -1219,6 +1224,7 @@ struct Parser::Impl final : aribtlv::Sink {
       throw api::Error{KIRINO_LIMIT};
     header.decode_order = decode_order++;
     header.random_access = unit.random_access;
+    header.discontinuity_reason = static_cast<DiscontinuityReason>(unit.discontinuity_reason);
     header.discontinuity = unit.discontinuity;
     header.restart_candidate = unit.restart_offset;
     header.input_range = Range{unit.input_range.begin, unit.input_range.end};
@@ -1245,7 +1251,47 @@ struct Parser::Impl final : aribtlv::Sink {
           source.mpu_head ? std::optional<Range>{{source.mpu_head->begin, source.mpu_head->end}}
                           : std::nullopt,
           source.ordinal_qualified,
-          source.initial_media_head};
+          source.initial_media_head,
+          {},
+          false};
+      auto &timing = *header.source_timing;
+      timing.declaration_limited = source.declaration_limited;
+      if (source.declaration) {
+        try {
+          if (row->provider_declaration.lock() != source.declaration) {
+            const auto &used = *source.declaration;
+            const auto &e = used.extended;
+            auto reservation = budget.reserve(
+                StorageKind::index,
+                sizeof(UsedMpuDeclaration) + 256 +
+                    (e.dts_pts_offsets.size() + e.pts_offsets.size()) * sizeof(uint16_t));
+            auto owned = std::make_shared<UsedMpuDeclaration>();
+            owned->reservation = std::move(reservation);
+            owned->value = {used.timescale,
+                            {used.timestamp.sequence, used.timestamp.ntp},
+                            {e.sequence,
+                             e.pts_offset_type,
+                             e.leap_indicator,
+                             e.decoding_time_offset,
+                             {e.dts_pts_offsets.begin(), e.dts_pts_offsets.end()},
+                             {e.pts_offsets.begin(), e.pts_offsets.end()},
+                             e.uniform_pts_offsets}};
+            owned->timestamp_receipt = timing.timestamp_receipt;
+            owned->extended_timestamp_receipt = timing.extended_timestamp_receipt;
+            owned->route_generation = route_generation(
+                metadata.snapshot().get(), row->configuration->data.transport.service.context);
+            row->declaration = std::move(owned);
+            row->provider_declaration = source.declaration;
+          }
+          timing.declaration = row->declaration;
+        } catch (const api::Error &error) {
+          if (error.status != KIRINO_LIMIT)
+            throw;
+          timing.declaration_limited = true;
+        } catch (const std::bad_alloc &) {
+          timing.declaration_limited = true;
+        }
+      }
     }
     header.mpu_sequence_number = unit.mpu_sequence_number;
     header.subtitle_timing_mode = unit.subtitle_timing_mode;

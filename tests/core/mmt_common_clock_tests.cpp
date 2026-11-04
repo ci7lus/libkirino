@@ -138,7 +138,8 @@ struct Harness {
   }
 
   std::shared_ptr<const KirinoClockEvidence> bind(const mmt::Sample &s) {
-    return raw->mmt()->bind_sample_clock(identity.get(), s, *parser, budget);
+    return raw->mmt()->bind_sample_clock(identity.get(), {s.header, s.configuration, {}}, *parser,
+                                         budget);
   }
 
   std::unique_ptr<KirinoClockSnapshot, decltype(&kirino_clock_snapshot_release)> clock() {
@@ -162,6 +163,186 @@ struct Harness {
     return {out, kirino_program_projection_release};
   }
 };
+
+void equivalent_receipts_bind_without_observing_the_used_receipt() {
+  Harness h;
+  auto initial = headers();
+  input_test::pad_tlv(initial);
+  CHECK_EQ(h.parser->feed(initial, 0), KIRINO_OK);
+  h.offset = initial.size();
+  auto repeated = signal(audio_mpt((anchor_seconds << 32) | 0x80000000, 60000, 9), 0x8000, 2, true);
+  append(repeated, media());
+  h.feed(repeated);
+  auto sample = h.next();
+  auto bound = h.bind(*sample);
+  CHECK(bound);
+  CHECK_EQ(bound->point.value.mmt.pts.ntp32_32, sample->header.source_timing->ntp);
+  const auto &point = bound->point.value.mmt;
+  CHECK(point.has_used_receipts);
+  CHECK_EQ(point.used_receipts.timestamp.range.begin,
+           sample->header.source_timing->timestamp_receipt.range.begin);
+  CHECK(point.used_receipts.timestamp.range.begin !=
+        point.supporting_receipts.timestamp.range.begin);
+  CHECK(!h.clock()->points[0].value.mmt.has_used_receipts);
+  for (unsigned changed = 0; changed < 10; ++changed) {
+    auto used =
+        std::make_shared<mmt::UsedMpuDeclaration>(*sample->header.source_timing->declaration);
+    auto &v = used->value;
+    switch (changed) {
+    case 0:
+      ++v.timescale;
+      break;
+    case 1:
+      ++v.timestamp.sequence;
+      break;
+    case 2:
+      ++v.timestamp.ntp;
+      break;
+    case 3:
+      ++v.extended.sequence;
+      break;
+    case 4:
+      ++v.extended.pts_offset_type;
+      break;
+    case 5:
+      ++v.extended.leap_indicator;
+      break;
+    case 6:
+      ++v.extended.decoding_time_offset;
+      break;
+    case 7:
+      ++v.extended.dts_pts_offsets[3];
+      break;
+    case 8:
+      ++v.extended.pts_offsets[3];
+      break;
+    case 9:
+      v.extended.uniform_pts_offsets = false;
+      break;
+    }
+    auto header = sample->header;
+    header.source_timing->declaration = used;
+    CHECK(!h.raw->mmt()->bind_sample_clock(h.identity.get(), {header, sample->configuration, {}},
+                                           *h.parser, h.budget));
+  }
+}
+
+Bytes declared_audio(std::vector<uint32_t> sequences, bool basic = true, bool extended = true,
+                     uint8_t version = 8) {
+  Bytes descriptors;
+  mmt_fixture::descriptor(descriptors, 0x8011, {1, 0x10});
+  mmt_fixture::descriptor(descriptors, 0x8014, {0xf3, 3, 1, 0x10, 0x11, 0xff, 0x5f, 'j', 'p', 'n'});
+  for (auto sequence : sequences) {
+    Bytes declaration;
+    mmt_fixture::timing_descriptors(declaration, sequence, 60000, 4,
+                                    ((anchor_seconds + sequence - 1) << 32) | 0x80000000);
+    if (basic)
+      descriptors.insert(descriptors.end(), declaration.begin(), declaration.begin() + 15);
+    if (extended)
+      descriptors.insert(descriptors.end(), declaration.begin() + 15, declaration.end());
+  }
+  Bytes body{0xfc, 2, 0, 101, 0, 0, 1};
+  mmt_fixture::asset(body, 0xf310, "mp4a", descriptors);
+  Bytes table{0x20, version};
+  mmt_fixture::append_u16(table, body.size());
+  append(table, body);
+  return mmt_package_fixture::pa(table);
+}
+
+void split_receipts_and_repeated_overlapping_declarations() {
+  Harness split;
+  split.feed(signal(declared_audio({1}, false, true), 0x8000, 1, true));
+  auto wire = signal(declared_audio({1}, true, true, 9), 0x8000, 2);
+  append(wire, media());
+  split.feed(wire);
+  auto sample = split.next();
+  auto bound = split.bind(*sample);
+  CHECK(bound);
+  CHECK(bound->point.value.mmt.used_receipts.timestamp.range.begin !=
+        bound->point.value.mmt.used_receipts.extended_timestamp.range.begin);
+  CHECK(bound->point.value.mmt.supporting_receipts.timestamp.range.begin !=
+        bound->point.value.mmt.supporting_receipts.extended_timestamp.range.begin);
+  Harness repeated;
+  wire = headers();
+  append(wire, media());
+  repeated.feed(wire);
+  sample = repeated.next();
+  for (uint32_t i = 2; i < 90; ++i) {
+    repeated.feed(signal(declared_audio({1, i}, true, true, uint8_t(i & 31)), 0x8000, i));
+    CHECK(repeated.bind(*sample));
+    const auto history = repeated.clock()->mmt_history;
+    CHECK(history->mappings.size() <= 64u);
+    CHECK_EQ(std::count_if(history->mappings.begin(), history->mappings.end(),
+                           [](const auto &r) { return r->timestamp.sequence == 1; }),
+             1);
+  }
+}
+
+Bytes different_later_au(Bytes message) {
+  const Bytes marker{0x80, 0x26};
+  auto p = std::search(message.begin(), message.end(), marker.begin(), marker.end());
+  CHECK(p != message.end());
+  const auto last = size_t(p - message.begin()) + 2 + p[2];
+  CHECK(last < message.size());
+  message[last] = 1;
+  return message;
+}
+
+void complete_array_conflict_is_sticky_and_bounded() {
+  Harness h;
+  auto wire = headers();
+  append(wire, ntp(anchor_seconds << 32));
+  append(wire, media());
+  h.feed(wire);
+  auto sample = h.next();
+  auto original = h.bind(*sample);
+  CHECK(original);
+  auto before = h.clock();
+  auto raw_feed = [&](Bytes update) {
+    input_test::pad_tlv(update);
+    CHECK_EQ(kirino_analysis_feed(h.raw.get(), update.data(), update.size(), h.offset), KIRINO_OK);
+    h.offset += update.size();
+  };
+  raw_feed(signal(different_later_au(audio_mpt((anchor_seconds << 32) | 0x80000000, 60000, 9)),
+                  0x8000, 2));
+  CHECK(!h.bind(*sample));
+  auto current = h.clock();
+  CHECK_EQ(current->mmt_history->conflicts.size(), 1u);
+  CHECK_EQ(timing::project_mmt_clock(*original, *current->mmt_history, original->begin_us).reason,
+           KIRINO_PROJECTION_CONFLICT);
+  CHECK_EQ(timing::project_mmt_clock(*original, *before->mmt_history, original->begin_us).state,
+           KIRINO_PROJECTION_KNOWN);
+  raw_feed(signal(audio_mpt((anchor_seconds << 32) | 0x80000000, 60000, 10), 0x8000, 3));
+  CHECK(!h.bind(*sample));
+  for (unsigned i = 2; i < 68; ++i) {
+    raw_feed(
+        signal(audio_mpt((anchor_seconds + i) << 32, 60000, uint8_t(i & 31), i), 0x8000, 2 * i));
+    raw_feed(signal(
+        different_later_au(audio_mpt((anchor_seconds + i) << 32, 60000, uint8_t((i + 1) & 31), i)),
+        0x8000, 2 * i + 1));
+  }
+  current = h.clock();
+  CHECK(current->mmt_history->mappings.size() <= 64u);
+  CHECK(current->mmt_history->conflicts.size() <= 64u);
+  CHECK(current->view.acquisition.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
+  CHECK(!h.bind(*sample));
+}
+
+void flow_before_and_after_declaration_are_scoped() {
+  Harness h;
+  h.feed(signal(audio_mpt((anchor_seconds << 32) | 0x80000000), 0x8000, 1));
+  CHECK(h.clock()->points.empty());
+  auto wire = mmt_evidence_fixture::compressed(
+      1, 0x60,
+      mmt_fixture::mmtp_packet(0xf310, 1, 100U << 16, true,
+                               mmt_fixture::mpu_payload(1, {0x11, 0x22})),
+      1);
+  h.feed(wire);
+  auto sample = h.next();
+  CHECK(h.bind(*sample));
+  h.feed(signal(audio_mpt((anchor_seconds << 32) | 0x80000000, 60000, 9), 0x8000, 2, true, 2));
+  CHECK(!h.bind(*sample));
+}
 
 void independent_configuration_semantics_reject_raw_ahead_changes() {
   Harness h;
@@ -219,7 +400,7 @@ void derived_clocks_do_not_pin_mandatory_configuration_slots() {
     Harness h;
     std::vector<std::shared_ptr<const KirinoClockEvidence>> held;
     h.feed(headers());
-    for (unsigned i = 1; i <= 280; ++i) {
+    for (unsigned i = 2; i <= 281; ++i) {
       auto wire = signal(audio_mpt((anchor_seconds + 2 * i) << 32, 60000, uint8_t((i + 8) & 31), i,
                                    uint16_t(0x0110 + i)),
                          0x8000, i + 1);
@@ -247,24 +428,32 @@ void derived_clocks_do_not_pin_mandatory_configuration_slots() {
     const auto catalog = h.budget.usage(mmt::StorageKind::catalog);
     CHECK(catalog.objects < 100u);
     const auto index = h.budget.usage(mmt::StorageKind::index);
-    CHECK_EQ(index.bytes > 0, retain);
+    CHECK(index.bytes > 0);
     if (retain) {
-      CHECK_EQ(held.front()->point.value.mmt.pts.ntp32_32, (anchor_seconds + 2) << 32);
+      CHECK_EQ(held.front()->point.value.mmt.pts.ntp32_32, (anchor_seconds + 4) << 32);
       CHECK_EQ(held.back()->presentation_epoch, 55u);
     }
     held.clear();
     CHECK_EQ(h.budget.usage(mmt::StorageKind::catalog).objects, catalog.objects);
-    CHECK_EQ(h.budget.usage(mmt::StorageKind::index).bytes, 0u);
+    CHECK_EQ(h.budget.usage(mmt::StorageKind::index).objects, 1u);
     auto pressure = h.budget.reserve(mmt::StorageKind::index,
                                      h.budget.available_bytes(mmt::StorageKind::index));
     auto wire =
-        signal(audio_mpt((anchor_seconds + 600) << 32, 60000, 12, 281, 0x0300), 0x8000, 282);
-    append(wire, media(281, true, 281));
+        signal(audio_mpt((anchor_seconds + 600) << 32, 60000, 12, 282, 0x0300), 0x8000, 283);
+    append(wire, media(282, true, 282));
     h.feed(wire);
     auto next = h.next();
     CHECK(!h.bind(*next));
+    CHECK(next->header.source_timing->declaration_limited);
+    CHECK(h.clock()->view.acquisition.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
     pressure.reset();
-    CHECK(h.bind(*next));
+    CHECK(!h.bind(*next));
+    auto recover =
+        signal(audio_mpt((anchor_seconds + 602) << 32, 60000, 13, 283, 0x0300), 0x8000, 284);
+    append(recover, media(283, true, 283));
+    h.feed(recover);
+    auto recovered = h.next();
+    CHECK(h.bind(*recovered));
     std::cerr << "configuration pressure retain=" << retain
               << " admitted=280 released=1 recovered=1\n";
   }
@@ -611,13 +800,15 @@ void actual_binding_and_owner_budget() {
   CHECK(!raw->view.points[0].stamp.time.valid);
   CHECK(!raw->view.points[0].has_media_binding);
   auto foreign = Harness{};
-  CHECK(!h.raw->mmt()->bind_sample_clock(foreign.identity.get(), *sample, *h.parser, h.budget));
+  CHECK(!h.raw->mmt()->bind_sample_clock(
+      foreign.identity.get(), {sample->header, sample->configuration, {}}, *h.parser, h.budget));
   auto foreign_wire = headers();
   append(foreign_wire, media());
   foreign.feed(foreign_wire);
   auto foreign_sample = foreign.next();
-  CHECK(!h.raw->mmt()->bind_sample_clock(h.identity.get(), *foreign_sample, *foreign.parser,
-                                         foreign.budget));
+  CHECK(!h.raw->mmt()->bind_sample_clock(
+      h.identity.get(), {foreign_sample->header, foreign_sample->configuration, {}},
+      *foreign.parser, foreign.budget));
   auto header = sample->header;
   ++header.source_timing->timestamp_receipt.range.begin;
   std::shared_ptr<const mmt::Sample> damaged;
@@ -1467,6 +1658,10 @@ int main(int argc, char **argv) {
         CHECK(false);
       return 0;
     }
+    equivalent_receipts_bind_without_observing_the_used_receipt();
+    split_receipts_and_repeated_overlapping_declarations();
+    complete_array_conflict_is_sticky_and_bounded();
+    flow_before_and_after_declaration_are_scoped();
     independent_configuration_semantics_reject_raw_ahead_changes();
     presentation_region_changes_are_configuration_changes();
     derived_clocks_do_not_pin_mandatory_configuration_slots();

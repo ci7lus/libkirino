@@ -69,12 +69,6 @@ KirinoStatus project_mmt_program(const KirinoSISnapshot *si, const KirinoClockSn
       v.reason = KIRINO_PROJECTION_FOREIGN_SCOPE;
       return finish();
     }
-    const auto retained = std::find(h->points.begin(), h->points.end(), root);
-    if (retained == h->points.end()) {
-      v.state = KIRINO_PROJECTION_STALE;
-      v.reason = KIRINO_PROJECTION_EVICTED;
-      return finish();
-    }
     const auto &mapping = *std::get<std::shared_ptr<const MMTClockRoot>>(e.source);
     const auto &current = *si->mmt_information;
     if (mapping.route_generation != mmt::route_generation(&current, mapping.context) ||
@@ -87,6 +81,12 @@ KirinoStatus project_mmt_program(const KirinoSISnapshot *si, const KirinoClockSn
                      })) {
       v.state = KIRINO_PROJECTION_STALE;
       v.reason = KIRINO_PROJECTION_FOREIGN_SCOPE;
+      return finish();
+    }
+    const auto retained = std::find(h->points.begin(), h->points.end(), root);
+    if (retained == h->points.end()) {
+      v.state = KIRINO_PROJECTION_STALE;
+      v.reason = KIRINO_PROJECTION_EVICTED;
       return finish();
     }
     int64_t requested = 0;

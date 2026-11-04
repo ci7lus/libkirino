@@ -84,6 +84,7 @@ struct KirinoClockEvidence : std::enable_shared_from_this<KirinoClockEvidence> {
 
   std::shared_ptr<const kirino::mmt::TrackConfiguration> media_configuration;
   std::shared_ptr<const kirino::timing::MMTClockRoot> extended_mapping;
+  std::shared_ptr<const kirino::mmt::UsedMpuDeclaration> used_mapping;
   int64_t begin_us = 0, end_us = 0, clock_offset_us = 0;
   uint64_t native_epoch = 0, presentation_epoch = 0;
   std::shared_ptr<const KirinoClockEvidence> origin;

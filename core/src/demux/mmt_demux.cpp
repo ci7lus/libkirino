@@ -395,7 +395,8 @@ KirinoStatus MMTDemux::next(KirinoPacket **out) {
     view.discontinuity = s.header.discontinuity;
     auto &analysis = *impl_->observer->mmt();
     analysis.observe_recording_continuity(s, *impl_->parser);
-    packet->clock = analysis.bind_sample_clock(impl_->identity, s, *impl_->parser, impl_->budget);
+    packet->clock = analysis.bind_sample_clock(impl_->identity, {s.header, s.configuration, {}},
+                                               *impl_->parser, impl_->budget);
     impl_->observe_media(s, packet->clock);
     if (packet->clock && (d.kind == KIRINO_MEDIA_AUDIO || d.kind == KIRINO_MEDIA_VIDEO))
       analysis.observe_recording_sample(*packet->clock);

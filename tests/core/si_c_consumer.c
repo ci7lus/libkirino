@@ -4,6 +4,14 @@
 #include <kirino/timing.h>
 
 int main(void) {
+  KirinoMMTClockSourceView mmt_clock = {0};
+  mmt_clock.has_used_receipts = true;
+  mmt_clock.used_receipts.timestamp.range.begin = 10;
+  mmt_clock.supporting_receipts.extended_timestamp.table_version = 3;
+  if (!mmt_clock.has_used_receipts || mmt_clock.used_receipts.timestamp.range.begin != 10 ||
+      mmt_clock.supporting_receipts.extended_timestamp.table_version != 3)
+    return 1;
+
   KirinoAnalysis *analysis = NULL;
   KirinoSISnapshot *snapshot = NULL;
   if (kirino_analysis_create(NULL, &analysis) != KIRINO_OK)

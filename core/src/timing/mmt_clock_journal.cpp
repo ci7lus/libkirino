@@ -141,6 +141,30 @@ ClockReservation reserve(const ClockAllocator &budget, size_t n, bool handle = f
   return reserve_clock(budget, {0, n, n, handle ? 1u : 0u});
 }
 
+std::shared_ptr<MMTClockRoot> copy_mapping(const MMTClockRoot &old, ClockReservation allocation) {
+  auto record = std::make_shared<MMTClockRoot>();
+  record->reservation = std::move(allocation);
+  record->context = old.context;
+  record->flow = old.flow;
+  record->package = old.package;
+  record->asset = old.asset;
+  record->service = old.service;
+  record->packet = old.packet;
+  record->source_packet = old.source_packet;
+  record->route_generation = old.route_generation;
+  record->serial = old.serial;
+  record->version = old.version;
+  record->receipt = old.receipt;
+  record->timescale = old.timescale;
+  record->has_timestamp = old.has_timestamp;
+  record->has_extended = old.has_extended;
+  record->timestamp_receipt = old.timestamp_receipt;
+  record->extended_receipt = old.extended_receipt;
+  record->timestamp = old.timestamp;
+  record->extended = old.extended;
+  return record;
+}
+
 const mmt::Inventory::Service *eligible(const mmt::Information &root,
                                         const mmt::TrackConfiguration &track) {
   if (!root.inventory)
@@ -149,7 +173,9 @@ const mmt::Inventory::Service *eligible(const mmt::Information &root,
   const auto generation = mmt::route_generation(&root, key.context);
   for (const auto &s : root.inventory->services)
     if (s.mpt_acquired && s.id.value == track.data.description.service.value &&
-        s.transport == key && s.mpt_route_generation == generation && s.mpt_source_packet)
+        s.transport == key &&
+        (s.mpt_route_generation == generation || (!s.mpt_route_generation && generation == 1)) &&
+        s.mpt_source_packet)
       return &s;
   return nullptr;
 }
@@ -190,7 +216,7 @@ void MMTClockJournal::reset(KirinoObservationID observation) {
   observation_ = observation;
   identity_ = std::move(identity);
   serial_ = gap_serial_ = 0;
-  limited_ = conflicting_ = false;
+  limited_ = conflicting_ = mapping_limited_ = binding_limited_ = false;
   missed_through_.reset();
   evicted_count_ = 0;
   eviction_overflow_ = calendar_domain_unresolved_ = false;
@@ -198,9 +224,15 @@ void MMTClockJournal::reset(KirinoObservationID observation) {
 }
 
 bool MMTClockJournal::evict() noexcept {
-  if (!mappings_.empty()) {
-    mappings_.erase(mappings_.begin());
+  const auto discard =
+      std::find_if(mappings_.begin(), mappings_.end(), [](const auto &m) { return !m.conflict; });
+  if (discard != mappings_.end()) {
+    mappings_.erase(discard);
     return true;
+  }
+  if (!mappings_.empty()) {
+    mapping_limited_ = true;
+    return false;
   }
   if (!programs_.empty()) {
     drop_program();
@@ -314,85 +346,185 @@ void MMTClockJournal::collect(const mmt::Information &root) {
       if (ntp_count_ && ntp_[ntp_count_ - 1].qualified)
         calendar_->before = ntp_[ntp_count_ - 1];
     }
-  for (const auto &m : root.mpt_evidence)
-    for (const auto &asset : m->assets)
-      for (const auto &timestamp : asset.timestamps) {
-        const auto extended =
-            std::find_if(asset.extended_timestamps.begin(), asset.extended_timestamps.end(),
-                         [&](const auto &e) { return e.sequence == timestamp.sequence; });
-        if (extended == asset.extended_timestamps.end() || !asset.declared_timescale ||
-            !*asset.declared_timescale || !extended->uniform_pts_offsets)
+  const auto authority = [&](const mmt::ContextKey &context, const std::vector<uint8_t> &package,
+                             KirinoServiceID id, uint16_t source_packet, uint64_t generation) {
+    return root.inventory &&
+           std::any_of(root.inventory->services.begin(), root.inventory->services.end(),
+                       [&](const auto &service) {
+                         return service.id.value == id.value &&
+                                service.transport.context == context &&
+                                service.transport.package == package && service.mpt_acquired &&
+                                service.mpt_source_packet == source_packet &&
+                                (service.mpt_route_generation == generation ||
+                                 (!service.mpt_route_generation && generation == 1));
+                       });
+  };
+  const auto publish = [&](std::shared_ptr<const MMTClockRoot> record)
+      -> std::shared_ptr<const KirinoClockEvidence> {
+    if (!record->route_generation || !record->has_timestamp || !record->has_extended ||
+        !record->timescale || !record->extended.uniform_pts_offsets)
+      return {};
+    auto evidence = std::make_shared<KirinoClockEvidence>();
+    evidence->budget = budget_;
+    evidence->source = record;
+    evidence->journal = identity_;
+    evidence->retained_serial = record->serial;
+    auto &p = evidence->point;
+    p.kind = KIRINO_TRANSPORT_MMT;
+    p.observation = observation_;
+    p.service = record->service;
+    p.interval_id = record->serial;
+    p.physical_offset = record->receipt.begin;
+    if (root.inventory)
+      for (const auto &track : root.inventory->tracks)
+        if (track->data.transport.service.context == record->context &&
+            track->data.transport.service.package == record->package &&
+            track->data.transport.asset == record->asset &&
+            track->data.packet_id == record->packet) {
+          p.track = track->data.description.track;
+          p.value.mmt.configuration_revision = track->data.description.revision;
+        }
+    p.value.mmt.track = {KIRINO_TRANSPORT_MMT,
+                         {.mmt = {mmt::context_view(record->context),
+                                  {record->package.data(), record->package.size()},
+                                  {record->asset.data(), record->asset.size()},
+                                  record->packet}}};
+    p.value.mmt.pts = {record->timestamp.ntp, 0, record->timescale};
+    p.value.mmt.dts = p.value.mmt.pts;
+    const auto receipt_view = [](const mmt::MappingReceipt &r) -> KirinoMMTMappingReceiptView {
+      return {{r.range.begin, r.range.end}, r.source_packet_id, r.table_version};
+    };
+    p.value.mmt.supporting_receipts = {receipt_view(record->timestamp_receipt),
+                                       receipt_view(record->extended_receipt)};
+    p.value.mmt.mpu_sequence = record->timestamp.sequence;
+    p.state = KIRINO_PROJECTION_UNKNOWN;
+    p.reason = KIRINO_PROJECTION_NO_EVIDENCE;
+    return evidence;
+  };
+  for (auto it = mappings_.begin(); it != mappings_.end();) {
+    const auto &old = *it->source;
+    const auto generation = mmt::route_generation(&root, old.context);
+    if ((old.route_generation && old.route_generation != generation) ||
+        (!old.route_generation && generation > 1) ||
+        (generation &&
+         !authority(old.context, old.package, old.service, old.source_packet, generation))) {
+      it = mappings_.erase(it);
+      continue;
+    }
+    if (!old.route_generation && generation == 1) {
+      auto record =
+          copy_mapping(old, reserve(budget_, sizeof(MMTClockRoot) + sizeof(KirinoClockEvidence) +
+                                                 1024 + old.package.size() + old.asset.size() +
+                                                 (old.extended.dts_pts_offsets.size() +
+                                                  old.extended.pts_offsets.size()) *
+                                                     sizeof(uint16_t)));
+      record->flow = *flow(root, old.context);
+      record->route_generation = 1;
+      auto evidence = publish(record);
+      record->evidence = evidence;
+      it->source = std::move(record);
+      it->evidence = std::move(evidence);
+    }
+    ++it;
+  }
+  if (!mapping_limited_)
+    for (const auto &m : root.mpt_evidence)
+      for (const auto &asset : m->assets) {
+        const auto generation = mmt::route_generation(&root, m->service.context);
+        if (m->route_generation != generation && (m->route_generation || generation != 1))
           continue;
-        if (std::any_of(mappings_.begin(), mappings_.end(), [&](const auto &old) {
-              return old.source->service.value == m->id.value && old.source->asset == asset.asset &&
-                     old.source->timestamp.sequence == timestamp.sequence &&
-                     old.source->receipt == m->input_range;
-            }))
-          continue;
-        const auto *tuple = flow(root, m->service.context);
-        if (!tuple || m->route_generation != mmt::route_generation(&root, m->service.context))
-          continue;
-        const size_t bytes = sizeof(MMTClockRoot) + sizeof(KirinoClockEvidence) + 1024 +
-                             m->service.package.size() + asset.asset.size() +
-                             extended->dts_pts_offsets.size() * sizeof(uint16_t) +
-                             extended->pts_offsets.size() * sizeof(uint16_t);
-        while (mappings_.size() >= entry_limit)
-          evict();
-        auto allocation = reserve(budget_, bytes);
-        auto record = std::make_shared<MMTClockRoot>();
-        record->reservation = std::move(allocation);
-        record->context = m->service.context;
-        record->flow = *tuple;
-        record->package = m->service.package;
-        record->asset = asset.asset;
-        record->service = m->id;
-        record->packet = asset.packet_id;
-        record->source_packet = m->source_packet_id;
-        record->route_generation = m->route_generation;
-        record->version = m->version;
-        record->receipt = m->input_range;
-        record->timescale = *asset.declared_timescale;
-        record->timestamp = timestamp;
-        record->extended = *extended;
-        if (serial_ == UINT64_MAX)
-          throw analysis::Limit{};
-        record->serial = ++serial_;
-        auto evidence = std::make_shared<KirinoClockEvidence>();
-        evidence->budget = budget_;
-        evidence->source = record;
-        evidence->journal = identity_;
-        evidence->retained_serial = record->serial;
-        auto &p = evidence->point;
-        p.kind = KIRINO_TRANSPORT_MMT;
-        p.observation = observation_;
-        p.service = record->service;
-        p.interval_id = record->serial;
-        p.physical_offset = record->receipt.begin;
-        if (root.inventory)
-          for (const auto &track : root.inventory->tracks)
-            if (track->data.transport.service == m->service &&
-                track->data.transport.asset == record->asset &&
-                track->data.packet_id == record->packet) {
-              p.track = track->data.description.track;
-              p.value.mmt.configuration_revision = track->data.description.revision;
+        const auto ingest = [&](uint32_t sequence, const mmt::MpuTimestamp *basic,
+                                const mmt::MpuExtendedTimestamp *extended) {
+          if (generation && !authority(m->service.context, m->service.package, m->id,
+                                       m->source_packet_id, generation))
+            return;
+          auto old = std::find_if(mappings_.begin(), mappings_.end(), [&](const auto &entry) {
+            const auto &r = *entry.source;
+            return r.context == m->service.context && r.package == m->service.package &&
+                   r.asset == asset.asset && r.packet == asset.packet_id &&
+                   r.source_packet == m->source_packet_id && r.route_generation == generation &&
+                   r.timestamp.sequence == sequence;
+          });
+          if (old != mappings_.end()) {
+            const auto &r = *old->source;
+            const bool conflict = (basic && r.has_timestamp && r.timestamp != *basic) ||
+                                  (extended && r.has_extended && r.extended != *extended) ||
+                                  (asset.declared_timescale && r.timescale &&
+                                   r.timescale != *asset.declared_timescale);
+            old->conflict |= conflict;
+            if (old->conflict)
+              return;
+            if ((!basic || r.has_timestamp) && (!extended || r.has_extended) &&
+                (!asset.declared_timescale || r.timescale)) {
+              if (m->input_range.end > old->confirmed) {
+                old->confirmed = m->input_range.end;
+                std::rotate(old, old + 1, mappings_.end());
+              }
+              return;
             }
-        p.value.mmt.timestamp_packet_id = p.value.mmt.extended_timestamp_packet_id =
-            record->source_packet;
-        p.value.mmt.timestamp_version = p.value.mmt.extended_timestamp_version = record->version;
-        p.value.mmt.track = {KIRINO_TRANSPORT_MMT,
-                             {.mmt = {mmt::context_view(record->context),
-                                      {record->package.data(), record->package.size()},
-                                      {record->asset.data(), record->asset.size()},
-                                      record->packet}}};
-        p.value.mmt.pts = {timestamp.ntp, 0, record->timescale};
-        p.value.mmt.dts = p.value.mmt.pts;
-        p.value.mmt.timestamp_receipt =
-            p.value.mmt.extended_timestamp_receipt = {record->receipt.begin, record->receipt.end};
-        p.value.mmt.mpu_sequence = timestamp.sequence;
-        p.state = KIRINO_PROJECTION_UNKNOWN;
-        p.reason = KIRINO_PROJECTION_NO_EVIDENCE;
-        record->evidence = evidence;
-        mappings_.push_back({std::move(record), std::move(evidence)});
+          }
+          const auto extra =
+              extended ? (extended->dts_pts_offsets.size() + extended->pts_offsets.size()) *
+                             sizeof(uint16_t)
+              : old != mappings_.end() ? (old->source->extended.dts_pts_offsets.size() +
+                                          old->source->extended.pts_offsets.size()) *
+                                             sizeof(uint16_t)
+                                       : 0;
+          auto allocation =
+              reserve(budget_, sizeof(MMTClockRoot) + sizeof(KirinoClockEvidence) + 1024 +
+                                   m->service.package.size() + asset.asset.size() + extra);
+          auto record = old == mappings_.end() ? std::make_shared<MMTClockRoot>()
+                                               : copy_mapping(*old->source, std::move(allocation));
+          if (old == mappings_.end())
+            record->reservation = std::move(allocation);
+          record->context = m->service.context;
+          if (generation)
+            record->flow = *flow(root, m->service.context);
+          record->package = m->service.package;
+          record->asset = asset.asset;
+          record->service = m->id;
+          record->packet = asset.packet_id;
+          record->source_packet = m->source_packet_id;
+          record->route_generation = generation;
+          record->version = m->version;
+          record->receipt = m->input_range;
+          if (asset.declared_timescale)
+            record->timescale = *asset.declared_timescale;
+          record->timestamp.sequence = sequence;
+          const mmt::MappingReceipt receipt{m->input_range, m->source_packet_id, m->version};
+          if (basic && !record->has_timestamp) {
+            record->timestamp = *basic;
+            record->timestamp_receipt = receipt;
+            record->has_timestamp = true;
+          }
+          if (extended && !record->has_extended) {
+            record->extended = *extended;
+            record->extended_receipt = receipt;
+            record->has_extended = true;
+          }
+          if (serial_ == UINT64_MAX)
+            throw analysis::Limit{};
+          record->serial = ++serial_;
+          auto evidence = publish(record);
+          record->evidence = evidence;
+          if (old != mappings_.end())
+            mappings_.erase(old);
+          while (mappings_.size() >= entry_limit)
+            if (!evict())
+              throw analysis::Limit{};
+          mappings_.push_back({std::move(record), std::move(evidence), m->input_range.end, false});
+        };
+        for (const auto &timestamp : asset.timestamps) {
+          const auto extended =
+              std::find_if(asset.extended_timestamps.begin(), asset.extended_timestamps.end(),
+                           [&](const auto &e) { return e.sequence == timestamp.sequence; });
+          ingest(timestamp.sequence, &timestamp,
+                 extended == asset.extended_timestamps.end() ? nullptr : &*extended);
+        }
+        for (const auto &extended : asset.extended_timestamps)
+          if (std::none_of(asset.timestamps.begin(), asset.timestamps.end(),
+                           [&](const auto &t) { return t.sequence == extended.sequence; }))
+            ingest(extended.sequence, nullptr, &extended);
       }
   for (const auto &program : root.programs)
     for (const auto &receipt : root.scope_receipts)
@@ -459,16 +591,23 @@ void MMTClockJournal::program_received(const mmt::Information &root,
 
 std::shared_ptr<const MMTClockHistory> MMTClockJournal::history() {
   auto allocation = reserve(
-      budget_, sizeof(MMTClockHistory) + 1024 + mappings_.size() * sizeof(Mapping) +
-                   programs_.size() * sizeof(programs_[0]) + ntp_count_ * sizeof(MMTClockReceipt) +
-                   evicted_count_ * sizeof(KirinoServiceID));
+      budget_,
+      sizeof(MMTClockHistory) + 1024 +
+          mappings_.size() * (sizeof(Mapping) + sizeof(std::shared_ptr<const MMTClockRoot>)) +
+          programs_.size() * sizeof(programs_[0]) + ntp_count_ * sizeof(MMTClockReceipt) +
+          evicted_count_ * sizeof(KirinoServiceID));
   auto out = std::make_shared<MMTClockHistory>();
   out->reservation = std::move(allocation);
   out->mappings.reserve(mappings_.size());
   out->points.reserve(mappings_.size());
+  out->conflicts.reserve(mappings_.size());
   for (const auto &entry : mappings_) {
-    out->mappings.push_back(entry.source);
-    out->points.push_back(entry.evidence);
+    if (entry.conflict)
+      out->conflicts.push_back(entry.source);
+    if (entry.evidence) {
+      out->mappings.push_back(entry.source);
+      out->points.push_back(entry.evidence);
+    }
   }
   out->programs.assign(programs_.begin(), programs_.end());
   out->ntp.assign(ntp_.begin(), ntp_.begin() + ntp_count_);
@@ -478,7 +617,7 @@ std::shared_ptr<const MMTClockHistory> MMTClockJournal::history() {
   out->calendar_domain_unresolved = calendar_domain_unresolved_;
   out->calendar = calendar_;
   out->gap_serial = gap_serial_;
-  out->limited = limited_;
+  out->limited = limited_ || mapping_limited_ || binding_limited_;
   out->conflicting = conflicting_;
   return out;
 }
@@ -575,17 +714,16 @@ MMTClockJournal::publication(const KirinoRecordingOriginView &recording_origin,
   out->revision = revision_;
   out->journal = identity_;
   out->mmt_history = std::move(h);
-  out->first_serial = mappings_.empty() ? serial_ + 1 : mappings_.front().evidence->retained_serial;
+  out->first_serial = mappings_.empty() ? serial_ + 1 : mappings_.front().source->serial;
   out->last_serial = serial_;
   out->recording_origin = recording_origin;
   out->recording_origin_owner = std::move(recording_origin_owner);
   return out.release();
 }
 
-std::shared_ptr<const KirinoClockEvidence> MMTClockJournal::bind(const mmt::Sample &sample,
-                                                                 const mmt::Information &raw,
-                                                                 const mmt::Information &media,
-                                                                 mmt::Budget budget) {
+std::shared_ptr<const KirinoClockEvidence>
+MMTClockJournal::bind(const mmt::SampleClockInput &sample, const mmt::Information &raw,
+                      const mmt::Information &media, mmt::Budget budget) {
   const auto &h = sample.header;
   const auto &configuration = *sample.configuration;
   if (h.observation.source.value != observation_.source.value ||
@@ -605,69 +743,74 @@ std::shared_ptr<const KirinoClockEvidence> MMTClockJournal::bind(const mmt::Samp
   if (!r || !m || !raw_flow || !media_flow || *raw_flow != *media_flow ||
       r->mpt_source_packet != m->mpt_source_packet)
     return {};
-  const auto current = std::find(media.inventory->tracks.begin(), media.inventory->tracks.end(),
-                                 sample.configuration);
-  if (current == media.inventory->tracks.end())
+  if (t.declaration_limited) {
+    binding_limit();
     return {};
-  const auto raw_track = std::find_if(
-      raw.inventory->tracks.begin(), raw.inventory->tracks.end(), [&](const auto &track) {
-        return mmt::TrackConfiguration::equivalent(track->data, configuration.data);
-      });
-  if (raw_track == raw.inventory->tracks.end())
+  }
+  if (mapping_limited_ || !t.declaration)
     return {};
-  const auto compatible = [&](const mmt::Information &information) {
-    for (const auto &mpt : information.mpt_evidence)
-      if (mpt->id.value == configuration.data.description.service.value)
-        for (const auto &asset : mpt->assets)
-          if (asset.asset == key.asset && asset.packet_id == configuration.data.packet_id) {
-            if (!asset.declared_timescale || *asset.declared_timescale != t.timescale)
-              return false;
-            for (const auto &timestamp : asset.timestamps)
-              if (timestamp.sequence == *h.mpu_sequence_number && timestamp.ntp != t.ntp)
-                return false;
-            for (const auto &e : asset.extended_timestamps)
-              if (e.sequence == *h.mpu_sequence_number) {
-                if (!e.uniform_pts_offsets || e.leap_indicator != t.leap_indicator ||
-                    t.access_unit_index >= e.dts_pts_offsets.size() ||
-                    t.access_unit_index >= e.pts_offsets.size())
-                  return false;
-                const auto dts = -int64_t(e.decoding_time_offset) +
-                                 int64_t(t.access_unit_index) * e.pts_offsets[0];
-                if (dts != t.dts_offset ||
-                    dts + e.dts_pts_offsets[t.access_unit_index] != t.pts_offset)
-                  return false;
-              }
-          }
-    return true;
-  };
-  if (!compatible(raw) || !compatible(media))
+  const auto &used = *t.declaration;
+  if (used.route_generation != mmt::route_generation(&media, key.service.context) ||
+      used.timestamp_receipt != t.timestamp_receipt ||
+      used.extended_timestamp_receipt != t.extended_timestamp_receipt ||
+      used.timestamp_receipt.source_packet_id != *m->mpt_source_packet ||
+      used.extended_timestamp_receipt.source_packet_id != *m->mpt_source_packet ||
+      used.value.timestamp.sequence != *h.mpu_sequence_number ||
+      used.value.timestamp.ntp != t.ntp || used.value.timescale != t.timescale)
     return {};
+  const auto &declared = used.value.extended;
+  if (!declared.uniform_pts_offsets || declared.leap_indicator != t.leap_indicator ||
+      t.access_unit_index >= declared.dts_pts_offsets.size() ||
+      t.access_unit_index >= declared.pts_offsets.size() || declared.pts_offsets.empty())
+    return {};
+  const auto expected_dts = -int64_t(declared.decoding_time_offset) +
+                            int64_t(t.access_unit_index) * declared.pts_offsets[0];
+  if (expected_dts != t.dts_offset ||
+      expected_dts + declared.dts_pts_offsets[t.access_unit_index] != t.pts_offset)
+    return {};
+  for (const auto *information : {&raw, &media})
+    if (std::none_of(information->inventory->tracks.begin(), information->inventory->tracks.end(),
+                     [&](const auto &track) {
+                       return mmt::TrackConfiguration::equivalent(track->data, configuration.data);
+                     }))
+      return {};
+  for (const auto &information : {&raw, &media})
+    for (const auto &mpt : information->mpt_evidence) {
+      if (mpt->service != key.service ||
+          mpt->source_packet_id != used.timestamp_receipt.source_packet_id)
+        continue;
+      for (const auto &asset : mpt->assets) {
+        if (asset.asset != key.asset || asset.packet_id != configuration.data.packet_id)
+          continue;
+        if (asset.declared_timescale && *asset.declared_timescale != used.value.timescale)
+          return {};
+        for (const auto &timestamp : asset.timestamps)
+          if (timestamp.sequence == used.value.timestamp.sequence &&
+              timestamp != used.value.timestamp)
+            return {};
+        for (const auto &timestamp : asset.extended_timestamps)
+          if (timestamp.sequence == used.value.extended.sequence &&
+              timestamp != used.value.extended)
+            return {};
+      }
+    }
   std::shared_ptr<const MMTClockRoot> basic, extended;
   for (const auto &entry : mappings_) {
     const auto &record = entry.source;
     if (record->context != key.service.context || record->package != key.service.package ||
         record->asset != key.asset || record->packet != configuration.data.packet_id ||
-        record->flow != *raw_flow || record->route_generation != r->mpt_route_generation ||
-        record->timestamp.sequence != *h.mpu_sequence_number || record->timescale != t.timescale)
+        record->source_packet != *r->mpt_source_packet || record->flow != *raw_flow ||
+        record->route_generation != mmt::route_generation(&raw, key.service.context) ||
+        record->timestamp.sequence != *h.mpu_sequence_number)
       continue;
-    if (record->receipt == t.timestamp_receipt.range &&
-        record->source_packet == t.timestamp_receipt.source_packet_id &&
-        record->version == t.timestamp_receipt.table_version && record->timestamp.ntp == t.ntp)
-      basic = record;
-    const auto &e = record->extended;
-    if (record->receipt == t.extended_timestamp_receipt.range &&
-        record->source_packet == t.extended_timestamp_receipt.source_packet_id &&
-        record->version == t.extended_timestamp_receipt.table_version &&
-        e.leap_indicator == t.leap_indicator && e.uniform_pts_offsets &&
-        t.access_unit_index < e.dts_pts_offsets.size() &&
-        t.access_unit_index < e.pts_offsets.size()) {
-      const auto dts =
-          -int64_t(e.decoding_time_offset) + int64_t(t.access_unit_index) * e.pts_offsets[0];
-      if (dts == t.dts_offset && dts + e.dts_pts_offsets[t.access_unit_index] == t.pts_offset)
-        extended = record;
-    }
+    if (entry.conflict)
+      return {};
+    if (record->has_timestamp && record->has_extended &&
+        record->timescale == used.value.timescale && record->timestamp == used.value.timestamp &&
+        record->extended == used.value.extended)
+      basic = extended = record;
   }
-  if (!basic || !extended)
+  if (!basic)
     return {};
   auto canonical = basic->evidence.lock();
   if (!canonical)
@@ -688,6 +831,7 @@ std::shared_ptr<const KirinoClockEvidence> MMTClockJournal::bind(const mmt::Samp
   auto out = std::make_shared<KirinoClockEvidence>();
   out->budget = budget;
   out->reservation = std::move(allocation);
+  out->used_mapping = t.declaration;
   out->origin = canonical;
   out->source = basic;
   out->extended_mapping = extended;
@@ -705,13 +849,12 @@ std::shared_ptr<const KirinoClockEvidence> MMTClockJournal::bind(const mmt::Samp
   p.pts = {t.ntp, t.pts_offset, t.timescale};
   p.dts = {t.ntp, t.dts_offset, t.timescale};
   p.input_range = {h.input_range->begin, h.input_range->end};
-  p.timestamp_receipt = {t.timestamp_receipt.range.begin, t.timestamp_receipt.range.end};
-  p.extended_timestamp_receipt = {t.extended_timestamp_receipt.range.begin,
-                                  t.extended_timestamp_receipt.range.end};
-  p.timestamp_packet_id = t.timestamp_receipt.source_packet_id;
-  p.extended_timestamp_packet_id = t.extended_timestamp_receipt.source_packet_id;
-  p.timestamp_version = t.timestamp_receipt.table_version;
-  p.extended_timestamp_version = t.extended_timestamp_receipt.table_version;
+  const auto receipt_view = [](const mmt::MappingReceipt &r) -> KirinoMMTMappingReceiptView {
+    return {{r.range.begin, r.range.end}, r.source_packet_id, r.table_version};
+  };
+  p.has_used_receipts = true;
+  p.used_receipts = {receipt_view(used.timestamp_receipt),
+                     receipt_view(used.extended_timestamp_receipt)};
   p.mpu_head = {t.mpu_head->begin, t.mpu_head->end};
   p.ordinal_qualified = true;
   p.initial_media_head = t.initial_media_head;
@@ -725,6 +868,7 @@ std::shared_ptr<const KirinoClockEvidence> MMTClockJournal::bind(const mmt::Samp
   out->native_epoch = h.epoch;
   out->point.stamp = {out.get(), micros(begin), h.epoch, 0};
   out->point.stamp.time.epoch = h.epoch;
+  binding_limited_ = false;
   return out;
 }
 
@@ -794,15 +938,28 @@ KirinoClockPointView project_with(const KirinoClockEvidence &e, const Projection
 
 KirinoClockPointView project_mmt_clock(const KirinoClockEvidence &e, const MMTClockHistory &h,
                                        int64_t requested) {
+  const auto source = std::get<std::shared_ptr<const MMTClockRoot>>(e.source);
+  const bool conflict = std::any_of(h.conflicts.begin(), h.conflicts.end(), [&](const auto &r) {
+    return r->context == source->context && r->package == source->package &&
+           r->asset == source->asset && r->packet == source->packet &&
+           r->source_packet == source->source_packet &&
+           r->route_generation == source->route_generation &&
+           r->timestamp.sequence == source->timestamp.sequence;
+  });
   return project_with(
-      e, {h.limited, h.conflicting, h.calendar_domain_unresolved, h.ntp, h.calendar}, requested);
+      e, {h.limited, h.conflicting || conflict, h.calendar_domain_unresolved, h.ntp, h.calendar},
+      requested);
 }
 
 KirinoClockPointView MMTClockJournal::project(const KirinoClockEvidence &e,
                                               int64_t requested) const {
+  const auto source = std::get<std::shared_ptr<const MMTClockRoot>>(e.source);
+  const bool conflict = std::any_of(mappings_.begin(), mappings_.end(), [&](const auto &entry) {
+    return entry.conflict && entry.source == source;
+  });
   return project_with(e,
-                      {limited_, conflicting_, calendar_domain_unresolved_,
-                       std::span(ntp_).first(ntp_count_), calendar_},
+                      {limited_ || mapping_limited_ || binding_limited_, conflicting_ || conflict,
+                       calendar_domain_unresolved_, std::span(ntp_).first(ntp_count_), calendar_},
                       requested);
 }
 } // namespace kirino::timing

@@ -193,11 +193,22 @@ typedef struct {
 } KirinoTSClockSourceView;
 
 typedef struct {
+  KirinoClockInputRange range;
+  uint16_t source_packet_id;
+  uint8_t table_version;
+} KirinoMMTMappingReceiptView;
+
+typedef struct {
+  KirinoMMTMappingReceiptView timestamp, extended_timestamp;
+} KirinoMMTMappingReceiptsView;
+
+typedef struct {
   KirinoTrackTransportView track;
   KirinoMMTSourcePoint pts, dts;
-  KirinoClockInputRange input_range, timestamp_receipt, extended_timestamp_receipt, mpu_head;
-  uint16_t timestamp_packet_id, extended_timestamp_packet_id;
-  uint8_t timestamp_version, extended_timestamp_version, leap_indicator;
+  KirinoClockInputRange input_range, mpu_head;
+  bool has_used_receipts;
+  KirinoMMTMappingReceiptsView used_receipts, supporting_receipts;
+  uint8_t leap_indicator;
   int64_t applied_leap_correction;
   uint32_t mpu_sequence;
   uint64_t access_unit_index, configuration_revision;

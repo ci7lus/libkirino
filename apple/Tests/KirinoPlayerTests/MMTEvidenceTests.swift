@@ -6,6 +6,26 @@ import XCTest
 @testable import KirinoPlayer
 
 final class MMTEvidenceTests: XCTestCase, @unchecked Sendable {
+  func testUsedAndSupportingClockReceiptsCopyIndependently() {
+    var native = KirinoMMTClockSourceView()
+    native.has_used_receipts = true
+    native.used_receipts.timestamp.range = .init(begin: 10, end: 20)
+    native.used_receipts.timestamp.source_packet_id = 7
+    native.used_receipts.timestamp.table_version = 3
+    native.used_receipts.extended_timestamp.range = .init(begin: 30, end: 40)
+    native.supporting_receipts.timestamp.range = .init(begin: 50, end: 60)
+    native.supporting_receipts.extended_timestamp.range = .init(begin: 70, end: 80)
+    let copied = MMTClockSource(native, nil)
+    native.used_receipts.timestamp.range.begin = 999
+    XCTAssertEqual(copied.usedReceipts?.timestamp.range.begin, 10)
+    XCTAssertEqual(copied.usedReceipts?.timestamp.sourcePacketID, 7)
+    XCTAssertEqual(copied.usedReceipts?.timestamp.tableVersion, 3)
+    XCTAssertEqual(copied.usedReceipts?.extendedTimestamp.range.begin, 30)
+    XCTAssertEqual(copied.supportingReceipts.timestamp.range.begin, 50)
+    XCTAssertEqual(copied.supportingReceipts.extendedTimestamp.range.begin, 70)
+    native.has_used_receipts = false
+    XCTAssertNil(MMTClockSource(native, nil).usedReceipts)
+  }
   private var fixture: URL {
     URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

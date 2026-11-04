@@ -15,6 +15,8 @@ struct MMTClockRoot {
   uint16_t packet = 0, source_packet = 0;
   uint64_t route_generation = 0, serial = 0;
   uint8_t version = 0;
+  bool has_timestamp = false, has_extended = false;
+  mmt::MappingReceipt timestamp_receipt{}, extended_receipt{};
   mmt::Range receipt{};
   uint32_t timescale = 0;
   mmt::MpuTimestamp timestamp;
@@ -54,7 +56,7 @@ struct MMTPFPublication {
 
 struct MMTClockHistory {
   ClockReservation reservation;
-  std::vector<std::shared_ptr<const MMTClockRoot>> mappings;
+  std::vector<std::shared_ptr<const MMTClockRoot>> mappings, conflicts;
   std::vector<std::shared_ptr<const KirinoClockEvidence>> points;
   std::vector<MMTClockReceipt> ntp;
   std::vector<std::shared_ptr<const MMTPFPublication>> programs;
@@ -74,6 +76,8 @@ class MMTClockJournal final : public mmt::InformationSink {
   struct Mapping {
     std::shared_ptr<const MMTClockRoot> source;
     std::shared_ptr<const KirinoClockEvidence> evidence;
+    uint64_t confirmed = 0;
+    bool conflict = false;
   };
 
   std::vector<Mapping> mappings_;
@@ -86,7 +90,7 @@ class MMTClockJournal final : public mmt::InformationSink {
   std::array<KirinoServiceID, 64> evicted_services_{};
   size_t evicted_count_ = 0;
   bool eviction_overflow_ = false, calendar_domain_unresolved_ = false;
-  bool limited_ = false, conflicting_ = false;
+  bool limited_ = false, conflicting_ = false, mapping_limited_ = false, binding_limited_ = false;
   void collect(const mmt::Information &);
   void collect_program(const mmt::Information &, const mmt::PresentFollowing &,
                        const mmt::ScopeReceipt &);
@@ -105,8 +109,19 @@ public:
   KirinoAcquisitionItem acquisition() const noexcept {
     return {mappings_.empty() && !missed_through_ ? KIRINO_ACQUISITION_UNOBSERVED
                                                   : KIRINO_ACQUISITION_PARTIAL,
-            (limited_ || missed_through_) ? uint32_t(KIRINO_ACQUISITION_REASON_LIMIT)
-                                          : uint32_t(KIRINO_ACQUISITION_REASON_INCOMPLETE)};
+            (limited_ || mapping_limited_ || binding_limited_ || missed_through_)
+                ? uint32_t(KIRINO_ACQUISITION_REASON_LIMIT)
+                : (std::any_of(mappings_.begin(), mappings_.end(),
+                               [](const auto &m) { return m.conflict; })
+                       ? uint32_t(KIRINO_ACQUISITION_REASON_CONFLICT)
+                       : uint32_t(KIRINO_ACQUISITION_REASON_INCOMPLETE))};
+  }
+
+  void binding_limit() noexcept {
+    if (!binding_limited_) {
+      binding_limited_ = true;
+      ++revision_;
+    }
   }
 
   uint64_t revision() const noexcept { return revision_; }
@@ -119,7 +134,8 @@ public:
                                       std::shared_ptr<const void>);
   // project_mmt_clock over the current journal, without copying its history.
   KirinoClockPointView project(const KirinoClockEvidence &, int64_t requested) const;
-  std::shared_ptr<const KirinoClockEvidence> bind(const mmt::Sample &, const mmt::Information &raw,
+  std::shared_ptr<const KirinoClockEvidence> bind(const mmt::SampleClockInput &,
+                                                  const mmt::Information &raw,
                                                   const mmt::Information &media, mmt::Budget);
 };
 

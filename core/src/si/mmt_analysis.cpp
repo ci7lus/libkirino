@@ -596,7 +596,7 @@ KirinoClockPublication *MMTState::clock_publication() {
 }
 
 std::shared_ptr<const KirinoClockEvidence>
-MMTState::bind_sample_clock(KirinoSourceIdentity *identity, const mmt::Sample &sample,
+MMTState::bind_sample_clock(KirinoSourceIdentity *identity, const mmt::SampleClockInput &sample,
                             const mmt::Parser &parser, mmt::Budget budget) {
   const auto media = parser.information();
   if (identity != impl->identity.get() ||
@@ -606,8 +606,10 @@ MMTState::bind_sample_clock(KirinoSourceIdentity *identity, const mmt::Sample &s
   try {
     return impl->clocks->bind(sample, *impl->root, *media, std::move(budget));
   } catch (const Limit &) {
+    impl->clocks->binding_limit();
     return {};
   } catch (const std::bad_alloc &) {
+    impl->clocks->binding_limit();
     return {};
   }
 }

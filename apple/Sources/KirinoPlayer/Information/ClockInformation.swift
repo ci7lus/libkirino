@@ -78,12 +78,30 @@ public struct TSClockSource: Sendable {
     ptsOffset = v.pts_offset
   }
 }
+public struct MMTMappingReceipt: Sendable, Equatable {
+  public let range: ClockInputRange
+  public let sourcePacketID: UInt16
+  public let tableVersion: UInt8
+  init(_ v: KirinoMMTMappingReceiptView) {
+    range = ClockInputRange(v.range)
+    sourcePacketID = v.source_packet_id
+    tableVersion = v.table_version
+  }
+}
+public struct MMTMappingReceipts: Sendable, Equatable {
+  public let timestamp, extendedTimestamp: MMTMappingReceipt
+  init(_ v: KirinoMMTMappingReceiptsView) {
+    timestamp = MMTMappingReceipt(v.timestamp)
+    extendedTimestamp = MMTMappingReceipt(v.extended_timestamp)
+  }
+}
 public struct MMTClockSource: Sendable {
   public let track: TrackTransport
   public let pts, dts: MMTSourcePoint
-  public let inputRange, timestampReceipt, extendedTimestampReceipt, mpuHead: ClockInputRange
-  public let timestampPacketID, extendedTimestampPacketID: UInt16
-  public let timestampVersion, extendedTimestampVersion, leapIndicator: UInt8
+  public let inputRange, mpuHead: ClockInputRange
+  public let usedReceipts: MMTMappingReceipts?
+  public let supportingReceipts: MMTMappingReceipts
+  public let leapIndicator: UInt8
   public let appliedLeapCorrection: Int64
   public let mpuSequence: UInt32
   public let accessUnitIndex, configurationRevision: UInt64
@@ -93,13 +111,9 @@ public struct MMTClockSource: Sendable {
     pts = MMTSourcePoint(v.pts)
     dts = MMTSourcePoint(v.dts)
     inputRange = ClockInputRange(v.input_range)
-    timestampReceipt = ClockInputRange(v.timestamp_receipt)
-    extendedTimestampReceipt = ClockInputRange(v.extended_timestamp_receipt)
     mpuHead = ClockInputRange(v.mpu_head)
-    timestampPacketID = v.timestamp_packet_id
-    extendedTimestampPacketID = v.extended_timestamp_packet_id
-    timestampVersion = v.timestamp_version
-    extendedTimestampVersion = v.extended_timestamp_version
+    usedReceipts = v.has_used_receipts ? MMTMappingReceipts(v.used_receipts) : nil
+    supportingReceipts = MMTMappingReceipts(v.supporting_receipts)
     leapIndicator = v.leap_indicator
     appliedLeapCorrection = v.applied_leap_correction
     mpuSequence = v.mpu_sequence

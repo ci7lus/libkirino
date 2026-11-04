@@ -275,8 +275,9 @@ struct MMTState {
   const kirino::timing::RecordingOriginState &recording_origin() const;
   KirinoClockSnapshot *clock_snapshot();
   KirinoClockPublication *clock_publication();
-  std::shared_ptr<const KirinoClockEvidence>
-  bind_sample_clock(KirinoSourceIdentity *, const mmt::Sample &, const mmt::Parser &, mmt::Budget);
+  std::shared_ptr<const KirinoClockEvidence> bind_sample_clock(KirinoSourceIdentity *,
+                                                               const mmt::SampleClockInput &,
+                                                               const mmt::Parser &, mmt::Budget);
   // Recording origin evidence from the demux's playback parser. Every sample is
   // reported before it is bound, so lost media continuity is seen even without a clock.
   void observe_recording_continuity(const mmt::Sample &, const mmt::Parser &);

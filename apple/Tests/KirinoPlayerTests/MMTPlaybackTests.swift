@@ -10,10 +10,51 @@ import XCTest
 /// Ordinary playback of a local BS4K MMT recording through the shared worker.
 /// The recording is a local fixture that is not distributed.
 final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
-  private var fixture: URL {
+  static var fixtureURL: URL {
     URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()
       .appendingPathComponent(".local/fixtures/bs4k-hlg.mmts")
+  }
+  private var fixture: URL { Self.fixtureURL }
+
+  /// Steps a prepare worker from the head until the analysis holds a media origin, then
+  /// retains that origin in the source the way a session does.
+  static func adoptHeadOrigin(_ source: PreparedSource) async throws -> NativeRecordingOrigin {
+    let first = try await source.open(purpose: .prepare)
+    var config = KirinoAppleWorkerConfig()
+    let firstMedia = try OpenedMediaInput(raw: first, prepared: source, config: &config)
+    var raw: OpaquePointer?
+    var report = KirinoDemuxOpenInfo()
+    var failure = KirinoAppleFailureDetail()
+    XCTAssertEqual(firstMedia.consume(worker: &raw, report: &report, failure: &failure), KIRINO_OK)
+    let worker = try XCTUnwrap(raw)
+    defer { kirino_apple_worker_destroy(worker) }
+    var demand = KirinoAppleDemand(audio: true, video: true, position: KirinoTime())
+    var steps = 0
+    var origin: NativeRecordingOrigin?
+    while steps < 10000 && origin?.information.mediaOrigin == nil {
+      steps += 1
+      var step = KirinoAppleStepView()
+      let status = kirino_apple_worker_step(worker, &demand, &step)
+      for offer in [step.audio, step.video] where offer.available {
+        var media: OpaquePointer?
+        XCTAssertEqual(
+          kirino_apple_worker_receive(worker, offer.media.kind, offer.sequence, &media), KIRINO_OK)
+        kirino_apple_media_release(media)
+      }
+      if status != KIRINO_OK && status != KIRINO_AGAIN {
+        XCTFail("worker status \(status)")
+        break
+      }
+      origin = NativeRecordingOrigin(analysis: firstMedia.analysis.handle)
+    }
+    let found = try XCTUnwrap(origin, "no origin publication after \(steps) steps")
+    XCTAssertNotNil(
+      found.information.mediaOrigin, "head never produced a media origin after \(steps) steps")
+    XCTAssertTrue(source.adoptRecordingOrigin(found, connection: first.connection))
+    first.driver.cancel()
+    await first.driver.join()
+    return found
   }
 
   /// Only formats and times are kept: holding decoded 4K samples would
@@ -202,6 +243,73 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     XCTAssertGreaterThan(CMTimeGetSeconds(CMTimeSubtract(try XCTUnwrap(audio.first), start)), 60)
     XCTAssertLessThan(
       abs(CMTimeGetSeconds(CMTimeSubtract(audio[0], try XCTUnwrap(video.first)))), 1)
+  }
+
+  func testByteSeekKeepsRecordingStart() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    let size = try XCTUnwrap(
+      (try FileManager.default.attributesOfItem(atPath: fixture.resolvingSymlinksInPath().path)[
+        .size]
+        as? NSNumber)?.uint64Value)
+    let source = try PreparedSource(PlaybackSourceContext(.file(fixture)))
+    let head = try await Self.adoptHeadOrigin(source)
+    let headStart = head.information
+    let worker = MediaWorker()
+    let selections = worker.events.consumeSelectionResults()
+    let gotMedia = expectation(description: "worker delivers media after byte seek")
+    let state = Locked(false)
+    let consumer = Task {
+      for await event in worker.events {
+        switch event {
+        case .media:
+          if state.withLock({
+            let was = $0
+            $0 = true
+            return !was
+          }) {
+            gotMedia.fulfill()
+          }
+        case .failed(let failure, _, _): XCTFail("MMT byte seek failed \(failure)")
+        default: break
+        }
+        worker.events.acknowledgeUnstaged(event)
+      }
+    }
+    worker.start(
+      source: source, purpose: .recordingSeek, service: .automatic, generation: 1,
+      seek: .byteOffset(size / 2))
+    await fulfillment(of: [gotMedia], timeout: 120)
+    var latest: RecordingStartInformation?
+    for _ in 0..<200 {
+      if let value = worker.information?.latest()?.recordingStart, value.estimatedDate != nil {
+        latest = value
+        break
+      }
+      try await Task.sleep(nanoseconds: 50_000_000)
+    }
+    worker.cancel()
+    selections.cancel()
+    await worker.join()
+    consumer.cancel()
+    let start = try XCTUnwrap(latest.map { $0 }, "seek worker never published recordingStart")
+    guard start.estimatedDate != nil else {
+      throw XCTSkip("NTP not observed in the seek read window")
+    }
+    XCTAssertTrue(
+      start.reliability == .headVerified || start.reliability == .continuityAssumed, "\(start)")
+    if headStart.reliability == .headVerified, let a = headStart.estimatedDate,
+      let b = start.estimatedDate
+    {
+      if let l1 = headStart.lowerBound, let u1 = headStart.upperBound, let l2 = start.lowerBound,
+        let u2 = start.upperBound
+      {
+        XCTAssertLessThan(max(l1, l2), min(u1, u2), "ranges do not intersect")
+      }
+      XCTAssertLessThan(abs(a.timeIntervalSince(b)), 1)
+    }
+    if ProcessInfo.processInfo.environment["KIRINO_MMT_TRACE"] != nil {
+      print("MMT seek start \(start) head \(headStart)")
+    }
   }
 
   /// The first 48 MB of the recording, served over local HTTP.

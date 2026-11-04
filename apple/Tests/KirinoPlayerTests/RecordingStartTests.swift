@@ -47,18 +47,26 @@ final class RecordingStartTests: XCTestCase, @unchecked Sendable {
     func make(
       transport: MediaTransport = .ts, isLive: Bool = false, isDVR: Bool = false,
       finite: Bool = true,
-      hasDVRClock: Bool = false, time: RecordingTimeInformation? = nil
+      hasDVRClock: Bool = false, isHTTP: Bool = false, time: RecordingTimeInformation? = nil
     ) -> AssumedContinuityPolicy {
       .make(
         transport: transport, isLive: isLive, isDVR: isDVR, finite: finite,
-        hasDVRClock: hasDVRClock, time: time)
+        hasDVRClock: hasDVRClock,
+        isHTTP: isHTTP, time: time)
     }
     XCTAssertTrue(make().enabled)
     XCTAssertNil(make().elapsedLimit)
     XCTAssertFalse(make(isLive: true).enabled)
     XCTAssertFalse(make(isDVR: true).enabled)
     XCTAssertFalse(make(hasDVRClock: true).enabled)
-    XCTAssertFalse(make(transport: .mmt).enabled)
+    XCTAssertTrue(make(transport: .mmt).enabled)
+    XCTAssertNil(make(transport: .mmt).elapsedLimit)
+    XCTAssertFalse(make(transport: .mmt, isHTTP: true).enabled)
+    XCTAssertFalse(make(transport: .mmt, isLive: true).enabled)
+    XCTAssertFalse(make(transport: .mmt, isDVR: true).enabled)
+    XCTAssertFalse(make(transport: .mmt, hasDVRClock: true).enabled)
+    XCTAssertFalse(make(transport: .mmt, finite: false).enabled)
+    XCTAssertFalse(make(transport: .mmt, time: time(discontinuous: true)).enabled)
     XCTAssertFalse(make(finite: false).enabled)
     XCTAssertFalse(make(time: time(discontinuous: true)).enabled)
     let withDuration = make(time: time(duration: 90))
@@ -120,6 +128,20 @@ final class RecordingStartTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(seeded.information.originIdentity, origin.information.originIdentity)
     XCTAssertEqual(seeded.information.mediaOrigin, origin.information.mediaOrigin)
     second.driver.cancel()
+    await second.driver.join()
+  }
+  func testMMTMediaAnalysisSeedsOnlyLocalInput() async throws {
+    let fixture = MMTPlaybackTests.fixtureURL
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    let source = try PreparedSource(PlaybackSourceContext(.file(fixture)))
+    let head = try await MMTPlaybackTests.adoptHeadOrigin(source)
+    let second = try await source.open(purpose: .recordingSeek)
+    defer { second.driver.cancel() }
+    let analysis = try source.mediaAnalysis(for: second, transport: .mmt)
+    let seeded = try XCTUnwrap(NativeRecordingOrigin(analysis: analysis.handle))
+    XCTAssertNotNil(seeded.information.mediaOrigin)
+    XCTAssertEqual(seeded.information.mediaOrigin, head.information.mediaOrigin)
+    XCTAssertEqual(seeded.information.originIdentity, head.information.originIdentity)
     await second.driver.join()
   }
   func testOriginSurvivesReopenButRejectsOldConnection() async throws {

@@ -5,10 +5,11 @@ struct AssumedContinuityPolicy: Equatable {
   static let disabled = AssumedContinuityPolicy(enabled: false, elapsedLimit: nil)
   static func make(
     transport: MediaTransport, isLive: Bool, isDVR: Bool, finite: Bool, hasDVRClock: Bool,
-    time: RecordingTimeInformation?
+    isHTTP: Bool, time: RecordingTimeInformation?
   ) -> AssumedContinuityPolicy {
+    let supported = transport == .ts || (transport == .mmt && !isHTTP)
     let enabled =
-      transport == .ts && !isLive && !isDVR && finite && !hasDVRClock
+      supported && !isLive && !isDVR && finite && !hasDVRClock
       && time?.mediaTimelineDiscontinuous != true
     return AssumedContinuityPolicy(enabled: enabled, elapsedLimit: time?.duration)
   }

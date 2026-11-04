@@ -493,11 +493,14 @@ final class PreparedSource: @unchecked Sendable {
       _ = try context?.accept(opened.driver.identityWitness)
       var historyDVR = false
       if case .history = dvr { historyDVR = true }
+      var isHTTP = false
+      if case .http = source { isHTTP = true }
       let policy = AssumedContinuityPolicy.make(
         transport: transport, isLive: isLive, isDVR: historyDVR,
         finite: opened.driver.capabilities.finite,
-        hasDVRClock: opened.dvrClock != nil, time: timeState.latest)
-      return (transport == .ts ? retainedOrigin : nil, policy)
+        hasDVRClock: opened.dvrClock != nil, isHTTP: isHTTP, time: timeState.latest)
+      let seeds = transport == .ts || (transport == .mmt && !isHTTP)
+      return (seeds ? retainedOrigin : nil, policy)
     }
     if transport == .mmt, bufferingRequired || opened.dvrClock != nil {
       throw PlaybackFailure.bufferingUnsupported

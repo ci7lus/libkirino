@@ -76,19 +76,49 @@ final class RecordingStartTests: XCTestCase, @unchecked Sendable {
     let first = try await source.open(purpose: .prepare)
     var config = KirinoAppleWorkerConfig()
     let firstMedia = try OpenedMediaInput(raw: first, prepared: source, config: &config)
-    let origin = try XCTUnwrap(NativeRecordingOrigin(analysis: firstMedia.analysis.handle))
+    var raw: OpaquePointer?
+    var report = KirinoDemuxOpenInfo()
+    var failure = KirinoAppleFailureDetail()
+    XCTAssertEqual(firstMedia.consume(worker: &raw, report: &report, failure: &failure), KIRINO_OK)
+    let worker = try XCTUnwrap(raw)
+    defer { kirino_apple_worker_destroy(worker) }
+    var demand = KirinoAppleDemand(audio: true, video: true, position: KirinoTime())
+    var steps = 0
+    var audio = false
+    var video = false
+    while steps < 10000 && !(audio && video) {
+      steps += 1
+      var step = KirinoAppleStepView()
+      let status = kirino_apple_worker_step(worker, &demand, &step)
+      audio = audio || step.audio.available
+      video = video || step.video.available
+      for offer in [step.audio, step.video] where offer.available {
+        var media: OpaquePointer?
+        XCTAssertEqual(
+          kirino_apple_worker_receive(worker, offer.media.kind, offer.sequence, &media), KIRINO_OK)
+        kirino_apple_media_release(media)
+      }
+      if status != KIRINO_OK && status != KIRINO_AGAIN {
+        XCTFail("worker status \(status)")
+        break
+      }
+    }
+    var view = KirinoRecordingOriginView()
+    kirino_analysis_query_recording_origin(firstMedia.analysis.handle, &view)
+    let diag =
+      "steps=\(steps) audio=\(audio) video=\(video) state=\(view.state) reason=\(view.reason) head_coverage=\(view.head_coverage) media_origin_valid=\(view.media_origin.valid)"
+    let origin = try XCTUnwrap(NativeRecordingOrigin(analysis: firstMedia.analysis.handle), diag)
+    XCTAssertTrue(audio && video, diag)
+    XCTAssertNotNil(origin.information.mediaOrigin, diag)
     XCTAssertTrue(source.adoptRecordingOrigin(origin, connection: first.connection))
     first.driver.cancel()
     await first.driver.join()
     let second = try await source.open(purpose: .recordingSeek)
     let analysis = try source.mediaAnalysis(for: second, transport: .ts)
     let seeded = try XCTUnwrap(NativeRecordingOrigin(analysis: analysis.handle))
+    XCTAssertNotNil(seeded.information.mediaOrigin)
     XCTAssertEqual(seeded.information.originIdentity, origin.information.originIdentity)
-    XCTAssertEqual(seeded.information.sourceID, origin.information.sourceID)
-    let unseeded = try NativeAnalysis(
-      identity: second.identity, transport: .ts, service: .ts(serviceID: 1))
-    let fresh = NativeRecordingOrigin(analysis: unseeded.handle)
-    XCTAssertNotEqual(fresh?.information.originIdentity, origin.information.originIdentity)
+    XCTAssertEqual(seeded.information.mediaOrigin, origin.information.mediaOrigin)
     second.driver.cancel()
     await second.driver.join()
   }

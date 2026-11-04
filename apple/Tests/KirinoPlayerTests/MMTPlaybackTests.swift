@@ -17,16 +17,21 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
   }
   private var fixture: URL { Self.fixtureURL }
 
-  /// Steps a prepare worker from the head for at most `wallLimit` seconds (or until the analysis
-  /// holds a media origin), then retains the resulting origin, pending or not, in the source the
-  /// way a session does. A zero limit takes the origin without stepping.
-  static func adoptHeadOrigin(_ source: PreparedSource, wallLimit: TimeInterval) async throws
-    -> NativeRecordingOrigin
-  {
-    let first = try await source.open(purpose: .prepare)
+  /// Steps a bounded local worker and retains its origin in the shared source.
+  static func adoptOrigin(
+    _ source: PreparedSource, wallLimit: TimeInterval, byteOffset: UInt64? = nil
+  ) async throws -> NativeRecordingOrigin {
+    let first = try await source.open(
+      purpose: byteOffset == nil ? .prepare : .recordingSeek,
+      seek: byteOffset.map { .byteOffset($0) })
     var config = KirinoAppleWorkerConfig()
     config.demux.max_prepare_milliseconds = 240_000
     config.demux.max_prepare_bytes = 32 << 20
+    if let byteOffset {
+      config.start_mode = KIRINO_APPLE_START_RECORDING_SEEK
+      config.seek_target.kind = KIRINO_APPLE_SEEK_PHYSICAL_BYTE
+      config.seek_target.physical_byte = byteOffset
+    }
     let firstMedia = try OpenedMediaInput(raw: first, prepared: source, config: &config)
     if wallLimit > 0 {
       var raw: OpaquePointer?
@@ -40,8 +45,9 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       let deadline = Date().addingTimeInterval(wallLimit)
       var steps = 0
       while steps < 10000 && Date() < deadline
-        && NativeRecordingOrigin(analysis: firstMedia.analysis.handle)?.information.mediaOrigin
-          == nil
+        && (steps == 0
+          || NativeRecordingOrigin(analysis: firstMedia.analysis.handle)?.information.mediaOrigin
+            == nil)
       {
         steps += 1
         var step = KirinoAppleStepView()
@@ -262,7 +268,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
         .size]
         as? NSNumber)?.uint64Value)
     let source = try PreparedSource(PlaybackSourceContext(.file(fixture)))
-    let head = try await Self.adoptHeadOrigin(source, wallLimit: 20)
+    let head = try await Self.adoptOrigin(source, wallLimit: 20)
     XCTAssertNotNil(
       head.information.mediaOrigin, "real MMT head must establish its shared media origin")
     let headStart = head.information
@@ -331,12 +337,22 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     let url = fixture.deletingLastPathComponent().appendingPathComponent("bs8k-multichannel.mmts")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "8K fixture missing")
     let source = try PreparedSource(PlaybackSourceContext(.file(url)))
-    let origin = try await Self.adoptHeadOrigin(source, wallLimit: 240)
+    let origin = try await Self.adoptOrigin(source, wallLimit: 240)
     XCTAssertNotNil(origin.information.mediaOrigin)
     XCTAssertNotNil(origin.information.estimatedDate, "qualified NTP input must establish UTC")
     XCTAssertEqual(origin.information.reliability, .headVerified)
     XCTAssertNotNil(origin.information.lowerBound)
     XCTAssertNotNil(origin.information.upperBound)
+    let size = try XCTUnwrap(
+      (try FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.size]
+        as? NSNumber)?.uint64Value)
+    for offset in [size / 2, size / 3] {
+      let sought = try await Self.adoptOrigin(source, wallLimit: 240, byteOffset: offset)
+      XCTAssertEqual(sought.information.originIdentity, origin.information.originIdentity)
+      XCTAssertEqual(sought.information.mediaOrigin, origin.information.mediaOrigin)
+      XCTAssertEqual(sought.information.estimatedDate, origin.information.estimatedDate)
+      XCTAssertEqual(sought.information.reliability, .headVerified)
+    }
   }
 
   @MainActor

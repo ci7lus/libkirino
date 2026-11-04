@@ -134,7 +134,7 @@ final class RecordingStartTests: XCTestCase, @unchecked Sendable {
     let fixture = MMTPlaybackTests.fixtureURL
     try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
     let source = try PreparedSource(PlaybackSourceContext(.file(fixture)))
-    let head = try await MMTPlaybackTests.adoptHeadOrigin(source, wallLimit: 20)
+    let head = try await MMTPlaybackTests.adoptOrigin(source, wallLimit: 20)
     XCTAssertNotNil(head.information.mediaOrigin)
     let second = try await source.open(purpose: .recordingSeek)
     var config = KirinoAppleWorkerConfig()
@@ -178,7 +178,7 @@ final class RecordingStartTests: XCTestCase, @unchecked Sendable {
     defer { server.stop() }
     let remote = try PreparedSource(
       PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
-    let remoteHead = try await MMTPlaybackTests.adoptHeadOrigin(remote, wallLimit: 0)
+    let remoteHead = try await MMTPlaybackTests.adoptOrigin(remote, wallLimit: 0)
     let remoteSeek = try await remote.open(purpose: .recordingSeek)
     let remoteAnalysis = try remote.mediaAnalysis(for: remoteSeek, transport: .mmt)
     let remoteOrigin = try XCTUnwrap(NativeRecordingOrigin(analysis: remoteAnalysis.handle))

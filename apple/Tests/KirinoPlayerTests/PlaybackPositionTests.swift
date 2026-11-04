@@ -151,6 +151,7 @@ final class PlaybackPositionTests: XCTestCase, @unchecked Sendable {
     origin.source.value = 1
     origin.estimated_utc = .init(value: 100, timescale: 1, epoch: 0, valid: true)
     origin.state = KIRINO_RECORDING_ORIGIN_ESTIMATED
+    origin.reliability = KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED
     let value = tracker.update(
       clock: .invalid, sample: nil, origin: RecordingStartInformation(origin), capabilities: nil,
       scope: scope, state: .paused)

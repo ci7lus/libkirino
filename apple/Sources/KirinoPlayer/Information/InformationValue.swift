@@ -81,6 +81,7 @@ public struct RecordingStartValue: Sendable, Equatable {
   public let state: RecordingStartInformation.State
   public let precision: RecordingStartInformation.Precision
   public let reason: RecordingStartInformation.Reason
+  public let reliability: RecordingStartInformation.Reliability
   public let headCoverage: Bool
   public let anchorResolution: PlaybackTime?
   init(_ value: RecordingStartInformation) {
@@ -90,6 +91,7 @@ public struct RecordingStartValue: Sendable, Equatable {
     state = value.state
     precision = value.precision
     reason = value.reason
+    reliability = value.reliability
     headCoverage = value.headCoverage
     anchorResolution = value.anchorResolution
   }

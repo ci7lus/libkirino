@@ -5,6 +5,9 @@ import KirinoAppleBridge
 public struct RecordingStartInformation: Sendable, Equatable {
   public enum State: UInt32, Sendable { case unobserved, pending, estimated, unavailable }
   public enum Precision: UInt32, Sendable { case unknown, bounded, degraded }
+  public enum Reliability: UInt32, Sendable {
+    case none, headVerified, continuityAssumed, continuityContradicted
+  }
   public enum Reason: UInt32, Sendable {
     case none, noUTCAnchor, originPending, mappingPending, headMissing, continuityLost,
       evidenceEvicted, conflict, limit, sourceChanged
@@ -13,6 +16,7 @@ public struct RecordingStartInformation: Sendable, Equatable {
   public let state: State
   public let precision: Precision
   public let reason: Reason
+  public let reliability: Reliability
   public let sourceID: PlaybackSourceID?
   public let serviceID: PlaybackServiceID?
   public let transport: ServiceTransport
@@ -34,6 +38,7 @@ public struct RecordingStartInformation: Sendable, Equatable {
     state = State(rawValue: v.state.rawValue) ?? .unavailable
     precision = Precision(rawValue: v.precision.rawValue) ?? .unknown
     reason = Reason(rawValue: v.reason.rawValue) ?? .conflict
+    reliability = Reliability(rawValue: v.reliability.rawValue) ?? .continuityContradicted
     sourceID = v.source.value == 0 ? nil : PlaybackSourceID(value: v.source.value)
     serviceID = v.service.value == 0 ? nil : PlaybackServiceID(v.service)
     revision = v.revision

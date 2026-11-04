@@ -13,7 +13,12 @@ struct RecordingStartDetails: View {
           Text("Recording start is not available yet.")
         }
         Text(
-          "\(String(describing: information.state)) · \(String(describing: information.precision))")
+          "\(String(describing: information.state)) · \(String(describing: information.precision)) · \(String(describing: information.reliability))"
+        )
+        if information.reliability == .continuityAssumed { Text("Head continuity not verified") }
+        if information.reliability == .continuityContradicted {
+          Text("Contradicting timing evidence")
+        }
         DisclosureGroup("Start time details") {
           if let lower = information.lowerBound, let upper = information.upperBound {
             Text("From \(lower.formatted(date: .abbreviated, time: .standard)) (inclusive)")

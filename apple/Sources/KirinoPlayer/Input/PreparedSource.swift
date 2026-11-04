@@ -99,7 +99,8 @@ final class NativeAnalysis: @unchecked Sendable {
   let handle: OpaquePointer
   init(
     identity: SourceIdentity, transport: MediaTransport, service: PlaybackServiceSelector,
-    observeClock: Bool = true, origin: NativeRecordingOrigin? = nil
+    observeClock: Bool = true, origin: NativeRecordingOrigin? = nil,
+    policy: AssumedContinuityPolicy = .disabled
   ) throws {
     var config = KirinoAnalysisConfig()
     config.identity = identity.handle
@@ -107,6 +108,11 @@ final class NativeAnalysis: @unchecked Sendable {
     config.mode = KIRINO_ANALYSIS_CONTINUOUS
     config.selection = service.native
     config.observe_clock = observeClock
+    config.assume_origin_continuity = policy.enabled
+    if let limit = policy.elapsedLimit, limit.valid, limit.value > 0 {
+      config.assumed_elapsed_limit = KirinoTime(
+        value: limit.value, timescale: limit.timescale, epoch: 0, valid: true)
+    }
     var result: OpaquePointer?
     let status = kirino_analysis_create(&config, &result)
     guard status == KIRINO_OK, let result else {
@@ -479,19 +485,27 @@ final class PreparedSource: @unchecked Sendable {
   }
   func mediaAnalysis(for opened: OpenedRawInput, transport: MediaTransport) throws -> NativeAnalysis
   {
-    let origin = try lock.withLock { () throws -> NativeRecordingOrigin? in
+    let (origin, policy) = try lock.withLock {
+      () throws -> (NativeRecordingOrigin?, AssumedContinuityPolicy) in
       guard opened.isPrimary, opened.connection == connection, opened.id == primaryOpenID else {
         throw InputFailure.cancelled
       }
       _ = try context?.accept(opened.driver.identityWitness)
-      return transport == .ts ? retainedOrigin : nil
+      var historyDVR = false
+      if case .history = dvr { historyDVR = true }
+      let policy = AssumedContinuityPolicy.make(
+        transport: transport, isLive: isLive, isDVR: historyDVR,
+        finite: opened.driver.capabilities.finite,
+        hasDVRClock: opened.dvrClock != nil, time: timeState.latest)
+      return (transport == .ts ? retainedOrigin : nil, policy)
     }
     if transport == .mmt, bufferingRequired || opened.dvrClock != nil {
       throw PlaybackFailure.bufferingUnsupported
     }
     try remoteRecording?.confirm(transport)
     return try NativeAnalysis(
-      identity: opened.identity, transport: transport, service: service, origin: origin)
+      identity: opened.identity, transport: transport, service: service, origin: origin,
+      policy: policy)
   }
   func shutdown() async { await remoteRecording?.close() }
   func capabilities(

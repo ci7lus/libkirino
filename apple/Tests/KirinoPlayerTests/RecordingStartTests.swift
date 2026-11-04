@@ -10,6 +10,7 @@ final class RecordingStartTests: XCTestCase, @unchecked Sendable {
     var v = KirinoRecordingOriginView()
     v.estimated_utc = KirinoTime(value: 881, timescale: 10, epoch: 0, valid: true)
     v.state = KIRINO_RECORDING_ORIGIN_ESTIMATED
+    v.reliability = KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED
     v.precision = KIRINO_RECORDING_PRECISION_DEGRADED
     v.reason = KIRINO_RECORDING_REASON_CONTINUITY_LOST
     let value = RecordingStartInformation(v)
@@ -17,6 +18,79 @@ final class RecordingStartTests: XCTestCase, @unchecked Sendable {
     XCTAssertNil(value.lowerBound)
     XCTAssertNil(value.upperBound)
     XCTAssertEqual(value.precision, .degraded)
+  }
+  func testReliabilityConversion() {
+    let cases: [(KirinoRecordingOriginReliability, RecordingStartInformation.Reliability)] = [
+      (KIRINO_RECORDING_RELIABILITY_NONE, .none),
+      (KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED, .headVerified),
+      (KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED, .continuityAssumed),
+      (KIRINO_RECORDING_RELIABILITY_CONTINUITY_CONTRADICTED, .continuityContradicted),
+    ]
+    for (native, expected) in cases {
+      var v = KirinoRecordingOriginView()
+      v.reliability = native
+      XCTAssertEqual(RecordingStartInformation(v).reliability, expected)
+    }
+    var v = KirinoRecordingOriginView()
+    v.reliability = KirinoRecordingOriginReliability(rawValue: 99)
+    XCTAssertEqual(RecordingStartInformation(v).reliability, .continuityContradicted)
+  }
+  func testAssumedContinuityPolicy() {
+    func time(duration: Int64? = nil, discontinuous: Bool = false) -> RecordingTimeInformation {
+      var n = KirinoRecordingTimeInfo()
+      if let duration {
+        n.duration = KirinoTime(value: duration, timescale: 1, epoch: 0, valid: true)
+      }
+      n.media_timeline_discontinuous = discontinuous
+      return RecordingTimeInformation(n)
+    }
+    func make(
+      transport: MediaTransport = .ts, isLive: Bool = false, isDVR: Bool = false,
+      finite: Bool = true,
+      hasDVRClock: Bool = false, time: RecordingTimeInformation? = nil
+    ) -> AssumedContinuityPolicy {
+      .make(
+        transport: transport, isLive: isLive, isDVR: isDVR, finite: finite,
+        hasDVRClock: hasDVRClock, time: time)
+    }
+    XCTAssertTrue(make().enabled)
+    XCTAssertNil(make().elapsedLimit)
+    XCTAssertFalse(make(isLive: true).enabled)
+    XCTAssertFalse(make(isDVR: true).enabled)
+    XCTAssertFalse(make(hasDVRClock: true).enabled)
+    XCTAssertFalse(make(transport: .mmt).enabled)
+    XCTAssertFalse(make(finite: false).enabled)
+    XCTAssertFalse(make(time: time(discontinuous: true)).enabled)
+    let withDuration = make(time: time(duration: 90))
+    XCTAssertTrue(withDuration.enabled)
+    XCTAssertEqual(withDuration.elapsedLimit, PlaybackTime(value: 90, timescale: 1))
+    XCTAssertEqual(
+      AssumedContinuityPolicy.disabled, AssumedContinuityPolicy(enabled: false, elapsedLimit: nil))
+  }
+  func testPrepareSeedsOriginBeforeEarlySeek() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let fixture = root.appendingPathComponent(".local/fixtures/mpeg2-mono.ts")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "fixture missing")
+    let source = try PreparedSource(PlaybackSourceContext(.file(fixture)))
+    let first = try await source.open(purpose: .prepare)
+    var config = KirinoAppleWorkerConfig()
+    let firstMedia = try OpenedMediaInput(raw: first, prepared: source, config: &config)
+    let origin = try XCTUnwrap(NativeRecordingOrigin(analysis: firstMedia.analysis.handle))
+    XCTAssertTrue(source.adoptRecordingOrigin(origin, connection: first.connection))
+    first.driver.cancel()
+    await first.driver.join()
+    let second = try await source.open(purpose: .recordingSeek)
+    let analysis = try source.mediaAnalysis(for: second, transport: .ts)
+    let seeded = try XCTUnwrap(NativeRecordingOrigin(analysis: analysis.handle))
+    XCTAssertEqual(seeded.information.originIdentity, origin.information.originIdentity)
+    XCTAssertEqual(seeded.information.sourceID, origin.information.sourceID)
+    let unseeded = try NativeAnalysis(
+      identity: second.identity, transport: .ts, service: .ts(serviceID: 1))
+    let fresh = NativeRecordingOrigin(analysis: unseeded.handle)
+    XCTAssertNotEqual(fresh?.information.originIdentity, origin.information.originIdentity)
+    second.driver.cancel()
+    await second.driver.join()
   }
   func testOriginSurvivesReopenButRejectsOldConnection() async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

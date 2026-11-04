@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import Foundation
+import KirinoAppleBridge
 import XCTest
 
 @testable import KirinoPlayer
@@ -18,6 +19,29 @@ final class PositionPublicationTests: XCTestCase {
       recordingStart: .unobserved,
       seekCapabilities: .init(
         elapsed: .available, byteFraction: .available, approximateElapsed: .available))
+  }
+  func testReliabilityChangeIsPublished() {
+    func snapshot(_ r: KirinoRecordingOriginReliability) -> PlaybackPositionSnapshot {
+      var v = KirinoRecordingOriginView()
+      v.source.value = 1
+      v.state = KIRINO_RECORDING_ORIGIN_ESTIMATED
+      v.estimated_utc = .init(value: 100, timescale: 1, epoch: 0, valid: true)
+      v.reliability = r
+      return .init(
+        sourceID: .init(value: 1), generation: 1, epoch: 1, revision: 1, state: .paused,
+        mediaTime: .init(value: 1, timescale: 1), elapsed: nil, recordingTime: nil,
+        timeFraction: nil, bytePosition: nil,
+        recordingStart: RecordingStartInformation(v),
+        seekCapabilities: .init(
+          elapsed: .available, byteFraction: .available, approximateElapsed: .available))
+    }
+    var gate = PositionPublication()
+    let now = ContinuousClock.now
+    XCTAssertNotNil(
+      gate.consider(snapshot(KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED), now: now))
+    XCTAssertNil(gate.consider(snapshot(KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED), now: now))
+    XCTAssertNotNil(
+      gate.consider(snapshot(KIRINO_RECORDING_RELIABILITY_CONTINUITY_CONTRADICTED), now: now))
   }
   func testIntegerPlaybackSecondsAtHalfNormalAndDoubleRate() {
     for rate in [0.5, 1, 2] {

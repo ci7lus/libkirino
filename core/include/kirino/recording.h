@@ -21,6 +21,13 @@ typedef enum {
 } KirinoRecordingOriginPrecision;
 
 typedef enum {
+  KIRINO_RECORDING_RELIABILITY_NONE,
+  KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED,
+  KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED,
+  KIRINO_RECORDING_RELIABILITY_CONTINUITY_CONTRADICTED
+} KirinoRecordingOriginReliability;
+
+typedef enum {
   KIRINO_RECORDING_REASON_NONE,
   KIRINO_RECORDING_REASON_NO_UTC_ANCHOR,
   KIRINO_RECORDING_REASON_ORIGIN_PENDING,
@@ -47,6 +54,8 @@ typedef struct {
   bool has_anchor;
   KirinoRecordingOriginState state;
   KirinoRecordingOriginPrecision precision;
+  /* reliability is the trust in estimated_utc itself; precision says whether its range is confirmed. */
+  KirinoRecordingOriginReliability reliability;
   KirinoRecordingOriginReason reason;
 } KirinoRecordingOriginView;
 

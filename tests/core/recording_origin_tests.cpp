@@ -20,6 +20,7 @@ static void query_unobserved_is_owned_and_has_no_io() {
   CHECK_EQ(kirino_analysis_query_recording_origin(a.get(), &v), KIRINO_OK);
   CHECK_EQ(v.state, KIRINO_RECORDING_ORIGIN_UNOBSERVED);
   CHECK(!v.media_origin.valid && !v.estimated_utc.valid);
+  CHECK_EQ(v.reliability, KIRINO_RECORDING_RELIABILITY_NONE);
   auto p = publication(a.get());
   auto repeated = publication(a.get());
   CHECK_EQ(p.get(), repeated.get());
@@ -93,6 +94,7 @@ static void late_tot_resolves_without_duration() {
   CHECK(v.estimated_utc.valid);
   CHECK(v.head_coverage);
   CHECK_EQ(v.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+  CHECK_EQ(v.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
   CHECK_EQ(v.media_origin.value, 10050000);
   auto first = v.first_anchor_offset;
   Stream later;
@@ -171,6 +173,7 @@ static void interval_arithmetic_pending_and_restoration() {
   auto degraded = query(a.get());
   CHECK_EQ(degraded.estimated_utc.value, before.estimated_utc.value);
   CHECK_EQ(degraded.precision, KIRINO_RECORDING_PRECISION_DEGRADED);
+  CHECK_EQ(degraded.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
   CHECK(!degraded.lower_utc.valid && !degraded.upper_utc.valid);
   r.observe_clock_relation(relation);
   CHECK_EQ(query(a.get()).precision, KIRINO_RECORDING_PRECISION_BOUNDED);

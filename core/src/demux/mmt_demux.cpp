@@ -194,6 +194,7 @@ struct MMTDemux::Impl {
         out.first_anchor_offset = n.offset;
     out.state = KIRINO_RECORDING_ORIGIN_ESTIMATED;
     out.precision = KIRINO_RECORDING_PRECISION_BOUNDED;
+    out.reliability = KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED;
     out.reason = KIRINO_RECORDING_REASON_NONE;
     established_origin = out;
     origin_keys = std::get<std::shared_ptr<const timing::MMTClockRoot>>(first->source);

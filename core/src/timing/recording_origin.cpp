@@ -248,6 +248,7 @@ void RecordingOriginState::resolve() {
   view_.estimated_utc = time_us(int64_t(middle));
   view_.state = KIRINO_RECORDING_ORIGIN_ESTIMATED;
   view_.precision = KIRINO_RECORDING_PRECISION_BOUNDED;
+  view_.reliability = KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED;
   view_.reason = KIRINO_RECORDING_REASON_NONE;
   changed();
   try {

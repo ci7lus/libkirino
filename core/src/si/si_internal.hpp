@@ -277,6 +277,15 @@ struct MMTState {
   KirinoClockPublication *clock_publication();
   std::shared_ptr<const KirinoClockEvidence>
   bind_sample_clock(KirinoSourceIdentity *, const mmt::Sample &, const mmt::Parser &, mmt::Budget);
+  // Recording origin evidence from the demux's playback parser. Every sample is
+  // reported before it is bound, so lost media continuity is seen even without a clock.
+  void observe_recording_continuity(const mmt::Sample &, const mmt::Parser &);
+  // A qualified head component of the selected service; component_count is the
+  // number of its audio and video tracks.
+  void observe_recording_head(const std::shared_ptr<const KirinoClockEvidence> &,
+                              size_t component_count, bool input_head);
+  // A bound audio or video sample of the selected service.
+  void observe_recording_sample(const KirinoClockEvidence &);
   std::shared_ptr<Budget> budget() const;
 };
 

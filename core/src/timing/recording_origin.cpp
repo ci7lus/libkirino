@@ -189,6 +189,18 @@ void RecordingOriginState::changed() noexcept {
     ++view_.revision;
 }
 
+void RecordingOriginState::observe_service(KirinoServiceID service,
+                                           KirinoServiceTransportView transport,
+                                           std::shared_ptr<const void> owner) {
+  if (view_.head_coverage || transport_owner_ || transport.kind != view_.transport.kind ||
+      service.source.value != view_.source.value || !same_service(view_.service, service))
+    return;
+  view_.service = service;
+  view_.transport = transport;
+  transport_owner_ = std::move(owner);
+  changed();
+}
+
 void RecordingOriginState::observe_head_media(const HeadMediaObservation &o) {
   if (!reservation_ || o.source.value != view_.source.value || !o.head_coverage ||
       o.transport.kind != view_.transport.kind || !same_service(view_.service, o.service) ||
@@ -283,7 +295,8 @@ void RecordingOriginState::observe_utc_anchor(const UTCAnchorObservation &o) {
   anchor_ = o;
   view_.has_anchor = true;
   view_.first_anchor_offset = o.physical_offset;
-  view_.anchor_resolution = time_us(bounds->upper - bounds->lower);
+  view_.anchor_resolution =
+      o.resolution.valid ? o.resolution : time_us(bounds->upper - bounds->lower);
   if (!view_.estimated_utc
            .valid) { // An assumed estimate stays published until the head replaces it.
     view_.state = KIRINO_RECORDING_ORIGIN_PENDING;

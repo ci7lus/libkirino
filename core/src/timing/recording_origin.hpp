@@ -38,7 +38,8 @@ struct HeadMediaObservation {
   std::shared_ptr<const void> transport_owner{};
 };
 
-// The UTC at physical_offset lies in [utc_lower, utc_upper).
+// The UTC at physical_offset lies in [utc_lower, utc_upper). resolution is the
+// anchor's own time resolution; without it the width of the range is used.
 struct UTCAnchorObservation {
   KirinoSourceID source;
   KirinoServiceID service;
@@ -46,6 +47,7 @@ struct UTCAnchorObservation {
   KirinoTime utc_lower, utc_upper;
   uint64_t continuity_identity;
   bool head_coverage;
+  KirinoTime resolution{};
 };
 
 struct ClockRelation {
@@ -104,6 +106,12 @@ public:
 
   const KirinoRecordingOriginView &view() const noexcept { return view_; }
 
+  // Owns the bytes that view().transport points to.
+  const std::shared_ptr<const void> &transport_owner() const noexcept { return transport_owner_; }
+
+  // The selected service and its transport before any head media names them.
+  void observe_service(KirinoServiceID, KirinoServiceTransportView,
+                       std::shared_ptr<const void> transport_owner);
   void observe_head_media(const HeadMediaObservation &);
   void observe_utc_anchor(const UTCAnchorObservation &);
   void observe_clock_relation(const ClockRelation &);

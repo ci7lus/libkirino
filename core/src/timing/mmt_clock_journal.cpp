@@ -4,6 +4,7 @@
 #include "mmt/association.hpp"
 #include "mmt/provider_context.hpp"
 #include <cstring>
+#include <span>
 
 namespace kirino::timing {
 namespace {
@@ -483,7 +484,8 @@ std::shared_ptr<const MMTClockHistory> MMTClockJournal::history() {
 }
 
 KirinoClockSnapshot *MMTClockJournal::snapshot(KirinoAcquisitionItem acquisition,
-                                               const KirinoRecordingOriginView &recording_origin) {
+                                               const KirinoRecordingOriginView &recording_origin,
+                                               std::shared_ptr<const void> recording_origin_owner) {
   auto h = history();
   const auto bytes =
       sizeof(KirinoClockSnapshot) + 1024 + h->ntp.size() * sizeof(KirinoClockAnchorView) +
@@ -494,6 +496,7 @@ KirinoClockSnapshot *MMTClockJournal::snapshot(KirinoAcquisitionItem acquisition
   out->reservation = std::move(allocation);
   out->budget = budget_;
   out->mmt_history = h;
+  out->recording_origin_owner = std::move(recording_origin_owner);
   out->intervals.reserve(h->mappings.size());
   out->points.reserve(h->points.size());
   out->evidence = h->points;
@@ -560,7 +563,8 @@ KirinoClockSnapshot *MMTClockJournal::snapshot(KirinoAcquisitionItem acquisition
 }
 
 KirinoClockPublication *
-MMTClockJournal::publication(const KirinoRecordingOriginView &recording_origin) {
+MMTClockJournal::publication(const KirinoRecordingOriginView &recording_origin,
+                             std::shared_ptr<const void> recording_origin_owner) {
   auto h = history();
   auto allocation =
       reserve(budget_, sizeof(KirinoClockPublication) + clock_allocation_overhead, true);
@@ -574,6 +578,7 @@ MMTClockJournal::publication(const KirinoRecordingOriginView &recording_origin) 
   out->first_serial = mappings_.empty() ? serial_ + 1 : mappings_.front().evidence->retained_serial;
   out->last_serial = serial_;
   out->recording_origin = recording_origin;
+  out->recording_origin_owner = std::move(recording_origin_owner);
   return out.release();
 }
 
@@ -723,8 +728,15 @@ std::shared_ptr<const KirinoClockEvidence> MMTClockJournal::bind(const mmt::Samp
   return out;
 }
 
-KirinoClockPointView project_mmt_clock(const KirinoClockEvidence &e, const MMTClockHistory &h,
-                                       int64_t requested) {
+namespace {
+struct ProjectionState {
+  bool limited, conflicting, calendar_domain_unresolved;
+  std::span<const MMTClockReceipt> ntp;
+  const std::optional<MMTCalendarReceipt> &calendar;
+};
+
+KirinoClockPointView project_with(const KirinoClockEvidence &e, const ProjectionState &h,
+                                  int64_t requested) {
   auto out = e.point;
   out.state = KIRINO_PROJECTION_UNKNOWN;
   out.reason = KIRINO_PROJECTION_NO_UTC;
@@ -777,5 +789,20 @@ KirinoClockPointView project_mmt_clock(const KirinoClockEvidence &e, const MMTCl
   out.state = KIRINO_PROJECTION_KNOWN;
   out.reason = KIRINO_PROJECTION_NO_REASON;
   return out;
+}
+} // namespace
+
+KirinoClockPointView project_mmt_clock(const KirinoClockEvidence &e, const MMTClockHistory &h,
+                                       int64_t requested) {
+  return project_with(
+      e, {h.limited, h.conflicting, h.calendar_domain_unresolved, h.ntp, h.calendar}, requested);
+}
+
+KirinoClockPointView MMTClockJournal::project(const KirinoClockEvidence &e,
+                                              int64_t requested) const {
+  return project_with(e,
+                      {limited_, conflicting_, calendar_domain_unresolved_,
+                       std::span(ntp_).first(ntp_count_), calendar_},
+                      requested);
 }
 } // namespace kirino::timing

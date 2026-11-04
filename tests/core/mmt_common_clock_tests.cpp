@@ -927,6 +927,298 @@ void media_native_retirement_without_a_new_bound_stamp_preserves_only_estimate()
   CHECK_EQ(degraded->transport.value.mmt.package_id.data[1], 101u);
 }
 
+Bytes filler(size_t size = 4096) { return mmt_fixture::tlv(0xff, Bytes(size, 0xff)); }
+
+Bytes mpt(uint32_t mpu, uint64_t seconds, uint8_t version) {
+  return signal(audio_mpt((seconds << 32) | 0x80000000, 60000, version, mpu), 0x8000, version);
+}
+
+using Analysis = std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)>;
+using Origin = std::unique_ptr<KirinoRecordingOrigin, decltype(&kirino_recording_origin_release)>;
+
+// One demux over its own memory source; workers of one recording share the source identity.
+struct Worker {
+  std::unique_ptr<fixture::MemorySource> memory;
+  KirinoSource source{};
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input{nullptr,
+                                                                      kirino_input_release};
+  Analysis analysis{nullptr, kirino_analysis_destroy};
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux{nullptr,
+                                                                      kirino_demux_destroy};
+
+  Worker(Bytes wire, KirinoSourceIdentity *identity, bool assume = false,
+         const KirinoRecordingOrigin *seed = nullptr) {
+    input_test::pad_tlv(wire);
+    memory = std::make_unique<fixture::MemorySource>(wire);
+    source = memory->source();
+    KirinoInputConfig input_config{};
+    input_config.identity = identity;
+    KirinoInput *in = nullptr;
+    CHECK_EQ(kirino_input_create(&source, &input_config, &in), KIRINO_OK);
+    input.reset(in);
+    KirinoAnalysisConfig config{};
+    config.identity = identity;
+    config.transport = KIRINO_TRANSPORT_MMT;
+    config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+    config.observe_clock = true;
+    config.assume_origin_continuity = assume;
+    KirinoAnalysis *a = nullptr;
+    CHECK_EQ(kirino_analysis_create(&config, &a), KIRINO_OK);
+    analysis.reset(a);
+    if (seed)
+      CHECK_EQ(kirino_analysis_seed_recording_origin(a, seed), KIRINO_OK);
+    // A small recovery window lets the byte seek begin exactly at the later part.
+    KirinoDemuxConfig demux_config{};
+    demux_config.input = in;
+    demux_config.observer = a;
+    demux_config.max_recovery_bytes = 8192;
+    KirinoDemux *d = nullptr;
+    CHECK_EQ(kirino_demux_open(&source, &demux_config, &d), KIRINO_OK);
+    demux.reset(d);
+  }
+
+  void next() {
+    KirinoPacket *p = nullptr;
+    CHECK_EQ(kirino_demux_next(demux.get(), &p), KIRINO_OK);
+    kirino_packet_release(p);
+  }
+
+  void seek(uint64_t begin) {
+    KirinoByteSeekResult r{};
+    CHECK_EQ(kirino_demux_seek_byte(demux.get(), begin + 4096, &r), KIRINO_OK);
+    CHECK_EQ(r.seek_offset, begin);
+  }
+
+  KirinoRecordingOriginView origin() const {
+    KirinoRecordingOriginView v{};
+    CHECK_EQ(kirino_analysis_query_recording_origin(analysis.get(), &v), KIRINO_OK);
+    return v;
+  }
+
+  Origin publication() const {
+    KirinoRecordingOrigin *p = nullptr;
+    CHECK_EQ(kirino_analysis_recording_origin(analysis.get(), &p), KIRINO_OK);
+    return {p, kirino_recording_origin_release};
+  }
+};
+
+std::unique_ptr<KirinoSourceIdentity, decltype(&kirino_source_identity_release)> source_identity() {
+  KirinoSourceIdentity *id = nullptr;
+  CHECK_EQ(kirino_source_identity_create(&id), KIRINO_OK);
+  return {id, kirino_source_identity_release};
+}
+
+// The head (one media sample, no NTP) and the later part that a byte seek reaches.
+struct SeekWire {
+  Bytes head, later;
+};
+enum class Later { plain, unknown_first, discontinuity };
+
+SeekWire seek_wire(Later kind = Later::plain, bool head_ntp = false) {
+  SeekWire w;
+  w.head = headers();
+  if (head_ntp)
+    append(w.head, ntp(anchor_seconds << 32));
+  append(w.head, media(1));
+  append(w.head, filler());
+  append(w.later, signal(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0, 2, true));
+  append(w.later, mpt(2, anchor_seconds + 5, 9));
+  // The later samples are access units of one MPU: a changed MPT would change
+  // the track configuration, which is itself a break in the interval.
+  switch (kind) {
+  case Later::plain:
+    append(w.later, ntp((anchor_seconds + 4) << 32));
+    append(w.later, media(2, true, 2));
+    append(w.later, media(3, false, 2));
+    break;
+  case Later::unknown_first:
+    // The first sample is read before the NTP arrives; a later NTP widens the third sample's range.
+    append(w.later, media(2, true, 2));
+    append(w.later, filler(2048));
+    append(w.later, ntp((anchor_seconds + 4) << 32));
+    append(w.later, media(3, false, 2));
+    append(w.later, filler(2048));
+    append(w.later, ntp((anchor_seconds + 6) << 32, 0x25, 1, true, 0));
+    append(w.later, media(4, false, 2));
+    break;
+  case Later::discontinuity:
+    // Packet 3 is lost before the NTP, so the media time after it is not continuous with the origin.
+    append(w.later, media(2, true, 2));
+    append(w.later, media(4, false, 2));
+    append(w.later, filler(2048));
+    append(w.later, ntp((anchor_seconds + 4) << 32));
+    append(w.later, media(5, true, 2));
+    break;
+  }
+  append(w.later, filler(8192));
+  return w;
+}
+
+Bytes joined(const SeekWire &w) {
+  auto out = w.head;
+  append(out, w.later);
+  return out;
+}
+
+KirinoRecordingOriginView contiguous_head_estimate() {
+  auto id = source_identity();
+  Worker c(joined(seek_wire(Later::plain, true)), id.get());
+  c.next();
+  const auto v = c.origin();
+  CHECK_EQ(v.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
+  CHECK_EQ(v.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+  return v;
+}
+
+// The first worker reads only the head and publishes a media origin without an estimate.
+Origin head_only_publication(KirinoSourceIdentity *id, const SeekWire &w) {
+  Worker first(w.head, id);
+  first.next();
+  auto p = first.publication();
+  const auto &v = *kirino_recording_origin_view(p.get());
+  CHECK(v.media_origin.valid);
+  CHECK(v.head_coverage);
+  CHECK(!v.estimated_utc.valid);
+  return p;
+}
+
+KirinoRecordingOriginView seek_after_seed(Later kind, bool assume, bool read_head,
+                                          unsigned reads = 2) {
+  auto id = source_identity();
+  const auto w = seek_wire(kind);
+  auto seed = head_only_publication(id.get(), w);
+  Worker second(joined(w), id.get(), assume, seed.get());
+  if (read_head) {
+    second.next();
+    const auto partial = second.origin();
+    CHECK(partial.reason != KIRINO_RECORDING_REASON_CONFLICT);
+    CHECK(!partial.estimated_utc.valid);
+  }
+  second.seek(w.head.size());
+  for (unsigned i = 0; i < reads; ++i)
+    second.next();
+  const auto v = second.origin();
+  CHECK(v.reason != KIRINO_RECORDING_REASON_CONFLICT);
+  return v;
+}
+
+void check_matches(const KirinoRecordingOriginView &s, const KirinoRecordingOriginView &c) {
+  CHECK_EQ(s.state, KIRINO_RECORDING_ORIGIN_ESTIMATED);
+  CHECK_EQ(s.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+  CHECK_EQ(s.reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
+  CHECK(s.estimated_utc.valid && c.estimated_utc.valid);
+  CHECK_EQ(s.estimated_utc.value, c.estimated_utc.value);
+  CHECK_EQ(s.lower_utc.value, c.lower_utc.value);
+  CHECK_EQ(s.upper_utc.value, c.upper_utc.value);
+}
+
+// Values fixed from the same input before the analysis took over the head estimate.
+void head_ntp_after_head_sample_resolves() {
+  auto wire = headers();
+  append(wire, media());
+  append(wire, filler(2048));
+  append(wire, ntp(anchor_seconds << 32));
+  append(wire, media(2, false));
+  input_test::pad_tlv(wire);
+  fixture::MemorySource memory(wire);
+  auto source = memory.source();
+  KirinoDemux *opened = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, nullptr, &opened), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(opened, kirino_demux_destroy);
+  KirinoPacket *raw_packet = nullptr;
+  CHECK_EQ(kirino_demux_next(opened, &raw_packet), KIRINO_OK);
+  std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> head(raw_packet,
+                                                                       kirino_packet_release);
+  const auto *evidence = kirino_packet_clock_stamp(raw_packet).evidence;
+  CHECK(evidence);
+  const auto *root = std::get<std::shared_ptr<const timing::MMTClockRoot>>(evidence->source).get();
+  {
+    KirinoClockPublication *early = nullptr;
+    CHECK_EQ(kirino_demux_clock_publication(opened, &early), KIRINO_OK);
+    const auto pending = *kirino_clock_publication_recording_origin(early);
+    kirino_clock_publication_release(early);
+    CHECK(pending.head_coverage);
+    CHECK(!pending.estimated_utc.valid);
+  }
+  CHECK_EQ(kirino_demux_next(opened, &raw_packet), KIRINO_OK);
+  kirino_packet_release(raw_packet);
+  KirinoClockPublication *raw_publication = nullptr;
+  CHECK_EQ(kirino_demux_clock_publication(opened, &raw_publication), KIRINO_OK);
+  std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> publication(
+      raw_publication, kirino_clock_publication_release);
+  KirinoClockSnapshot *raw_snapshot = nullptr;
+  CHECK_EQ(kirino_demux_clock_snapshot(opened, &raw_snapshot), KIRINO_OK);
+  std::unique_ptr<KirinoClockSnapshot, decltype(&kirino_clock_snapshot_release)> snapshot(
+      raw_snapshot, kirino_clock_snapshot_release);
+  CHECK(kirino_clock_snapshot_view(raw_snapshot)->origin_observed);
+  CHECK_EQ(raw_publication->recording_origin_owner.get(), static_cast<const void *>(root));
+  CHECK_EQ(raw_snapshot->recording_origin_owner.get(), static_cast<const void *>(root));
+  for (const auto *o : {kirino_clock_publication_recording_origin(raw_publication),
+                        &kirino_clock_snapshot_view(raw_snapshot)->recording_origin}) {
+    CHECK_EQ(o->state, KIRINO_RECORDING_ORIGIN_ESTIMATED);
+    CHECK_EQ(o->precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+    CHECK_EQ(o->reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
+    CHECK_EQ(o->reason, KIRINO_RECORDING_REASON_NONE);
+    CHECK_EQ(o->lower_utc.value, INT64_C(750483902499999));
+    CHECK_EQ(o->upper_utc.value, INT64_C(750483902500002));
+    CHECK_EQ(o->estimated_utc.value, INT64_C(750483902500000));
+    CHECK_EQ(o->lower_utc.timescale, 1000000);
+    CHECK_EQ(o->anchor_resolution.value, 1);
+    CHECK_EQ(o->anchor_resolution.timescale, 1000000);
+    CHECK(o->media_origin.valid);
+    CHECK_EQ(o->media_origin.value, 0);
+    CHECK(o->head_coverage);
+    CHECK_EQ(o->transport.kind, KIRINO_TRANSPORT_MMT);
+    CHECK_EQ(o->transport.value.mmt.package_id.size, 2u);
+    CHECK_EQ(static_cast<const void *>(o->transport.value.mmt.package_id.data),
+             static_cast<const void *>(root->package.data()));
+  }
+  // The bytes the views point to outlive the demux, its analysis and the packets.
+  demux.reset();
+  head.reset();
+  CHECK_EQ(kirino_clock_publication_recording_origin(raw_publication)
+               ->transport.value.mmt.package_id.data[1],
+           101u);
+  CHECK_EQ(kirino_clock_snapshot_view(raw_snapshot)
+               ->recording_origin.transport.value.mmt.package_id.data[1],
+           101u);
+}
+
+void seeded_seek_matches_contiguous_head_estimate() {
+  check_matches(seek_after_seed(Later::plain, true, false), contiguous_head_estimate());
+}
+
+void seeded_worker_partial_head_does_not_conflict() {
+  check_matches(seek_after_seed(Later::plain, true, true), contiguous_head_estimate());
+}
+
+void only_first_projectable_sample_per_epoch() {
+  check_matches(seek_after_seed(Later::unknown_first, true, false, 3), contiguous_head_estimate());
+}
+
+void mmt_seek_without_policy_has_no_estimate() {
+  const auto v = seek_after_seed(Later::plain, false, false);
+  CHECK(!v.estimated_utc.valid);
+  CHECK(v.media_origin.valid);
+}
+
+void mmt_discontinuity_drops_the_candidate() {
+  const auto v = seek_after_seed(Later::discontinuity, true, false, 3);
+  CHECK(!v.estimated_utc.valid);
+  CHECK(v.media_origin.valid);
+}
+
+// As with TS, a first feed after the head loses the head without an explicit epoch.
+void mmt_first_feed_after_head_loses_head() {
+  Harness h;
+  h.offset = 188;
+  h.feed(headers());
+  KirinoRecordingOriginView v{};
+  CHECK_EQ(kirino_analysis_query_recording_origin(h.raw.get(), &v), KIRINO_OK);
+  CHECK_EQ(v.reason, KIRINO_RECORDING_REASON_HEAD_MISSING);
+  CHECK_EQ(v.state, KIRINO_RECORDING_ORIGIN_UNAVAILABLE);
+}
+
 void received_program_chronology_survives_one_feed() {
   Harness h;
   auto wire = headers();
@@ -1057,6 +1349,27 @@ int main(int argc, char **argv) {
     received_program_chronology_survives_one_feed();
     std::cerr << "UTC controls\n";
     utc_profile_unknown_and_conflict_controls();
+    std::cerr << "recording origin\n";
+    bool failed = false;
+    for (const auto &[name, test] : std::initializer_list<std::pair<const char *, void (*)()>>{
+             {"head_ntp_after_head_sample_resolves", head_ntp_after_head_sample_resolves},
+             {"seeded_seek_matches_contiguous_head_estimate",
+              seeded_seek_matches_contiguous_head_estimate},
+             {"seeded_worker_partial_head_does_not_conflict",
+              seeded_worker_partial_head_does_not_conflict},
+             {"only_first_projectable_sample_per_epoch", only_first_projectable_sample_per_epoch},
+             {"mmt_seek_without_policy_has_no_estimate", mmt_seek_without_policy_has_no_estimate},
+             {"mmt_discontinuity_drops_the_candidate", mmt_discontinuity_drops_the_candidate},
+             {"mmt_first_feed_after_head_loses_head", mmt_first_feed_after_head_loses_head}}) {
+      try {
+        test();
+      } catch (const std::exception &e) {
+        std::cerr << name << " FAILED: " << e.what() << '\n';
+        failed = true;
+      }
+    }
+    if (failed)
+      return 1;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

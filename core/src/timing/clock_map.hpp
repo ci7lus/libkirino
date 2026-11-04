@@ -100,7 +100,8 @@ struct KirinoClockSnapshot {
   std::vector<KirinoClockPointView> points;
   kirino::timing::ClockAllocator budget;
   std::shared_ptr<const KirinoClockEvidence> media_scope_evidence;
-  std::shared_ptr<const kirino::timing::MMTClockRoot> recording_origin_keys;
+  // Owns the bytes that view.recording_origin.transport points to.
+  std::shared_ptr<const void> recording_origin_owner;
   uint64_t media_native_epoch = 0;
   std::shared_ptr<const kirino::timing::MMTClockHistory> mmt_history;
 };
@@ -121,7 +122,8 @@ struct KirinoClockPublication {
   std::shared_ptr<const KirinoClockJournalIdentity> journal;
   std::vector<std::shared_ptr<const KirinoPublishedInterval>> intervals;
   std::shared_ptr<const KirinoClockEvidence> media_scope_evidence;
-  std::shared_ptr<const kirino::timing::MMTClockRoot> recording_origin_keys;
+  // Owns the bytes that recording_origin.transport points to.
+  std::shared_ptr<const void> recording_origin_owner;
   uint64_t media_native_epoch = 0;
   std::shared_ptr<const kirino::timing::MMTClockHistory> mmt_history;
   kirino::timing::ClockAllocator budget;

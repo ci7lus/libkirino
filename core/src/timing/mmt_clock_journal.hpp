@@ -111,9 +111,14 @@ public:
 
   uint64_t revision() const noexcept { return revision_; }
 
-  // The recording origin is the analysis reducer's view, carried as given.
-  KirinoClockSnapshot *snapshot(KirinoAcquisitionItem, const KirinoRecordingOriginView &);
-  KirinoClockPublication *publication(const KirinoRecordingOriginView &);
+  // The recording origin is the analysis reducer's view and the owner of its
+  // transport bytes, carried as given.
+  KirinoClockSnapshot *snapshot(KirinoAcquisitionItem, const KirinoRecordingOriginView &,
+                                std::shared_ptr<const void>);
+  KirinoClockPublication *publication(const KirinoRecordingOriginView &,
+                                      std::shared_ptr<const void>);
+  // project_mmt_clock over the current journal, without copying its history.
+  KirinoClockPointView project(const KirinoClockEvidence &, int64_t requested) const;
   std::shared_ptr<const KirinoClockEvidence> bind(const mmt::Sample &, const mmt::Information &raw,
                                                   const mmt::Information &media, mmt::Budget);
 };

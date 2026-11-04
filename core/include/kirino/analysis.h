@@ -80,6 +80,9 @@ typedef struct {
   size_t max_retained_bytes; /* Aggregate retained storage; 0 selects 16 MiB. */
   KirinoTransport transport; /* UNKNOWN uses a canonical hint, otherwise TS. */
   KirinoServiceSelector selection;
+  /* 有限・非live・非DVR入力だけで設定する。有効なlimitはTOT位置の経過上限。 */
+  bool assume_origin_continuity;
+  KirinoTime assumed_elapsed_limit;
 } KirinoAnalysisConfig;
 
 typedef enum { KIRINO_SI_TEXT_ARIB, KIRINO_SI_TEXT_UTF8 } KirinoSITextEncoding;

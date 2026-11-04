@@ -343,7 +343,162 @@ static void first_tot_after_rolling_history_eviction() {
   CHECK_EQ(v.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
 }
 
+static Analysis analysis_assumed(KirinoTime limit = {}) {
+  KirinoAnalysisConfig c{};
+  c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
+  c.mode = KIRINO_ANALYSIS_CONTINUOUS;
+  c.observe_clock = true;
+  c.assume_origin_continuity = true;
+  c.assumed_elapsed_limit = limit;
+  return analysis(&c);
+}
+
+static KirinoServiceID seek_after_head(KirinoAnalysis *a, KirinoTime head = {100, 10, 0, true}) {
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a);
+  KirinoServiceID service{v.source, 42};
+  r.observe_head_media(
+      {v.source, service, 100, 42, {v.source, 0x101}, 1, 0, head, v.continuity_identity, true});
+  r.lose_continuity(KIRINO_RECORDING_REASON_HEAD_MISSING);
+  return service;
+}
+
+static void assumed_tot_after_seek_estimates_with_assumed_reliability() {
+  auto a = analysis_assumed();
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = seek_after_head(a.get());
+  auto c1 = v.continuity_identity + 1;
+  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_clock_relation(
+      {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c1});
+  auto o = query(a.get());
+  CHECK_EQ(o.lower_utc.value, 387500000);
+  CHECK_EQ(o.upper_utc.value, 388700000);
+  CHECK_EQ(o.estimated_utc.value, 388100000);
+  CHECK_EQ(o.state, KIRINO_RECORDING_ORIGIN_ESTIMATED);
+  CHECK_EQ(o.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
+  CHECK_EQ(o.reason, KIRINO_RECORDING_REASON_NONE);
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
+}
+
+static void assumed_disabled_without_policy() {
+  auto a = analysis_clock();
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = seek_after_head(a.get());
+  auto c1 = v.continuity_identity + 1;
+  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_clock_relation(
+      {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c1});
+  auto o = query(a.get());
+  CHECK(!o.estimated_utc.valid);
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_NONE);
+}
+
+static void assumed_requires_media_origin() {
+  auto a = analysis_assumed();
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  KirinoServiceID service{v.source, 42};
+  auto c1 = v.continuity_identity + 1;
+  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_clock_relation(
+      {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c1});
+  CHECK(!query(a.get()).estimated_utc.valid);
+}
+
+static void assumed_rejects_negative_elapsed() {
+  auto a = analysis_assumed();
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = seek_after_head(a.get());
+  auto c1 = v.continuity_identity + 1;
+  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_clock_relation({v.source, service, 50000, {50, 10, 0, true}, {52, 10, 0, true}, c1});
+  CHECK(!query(a.get()).estimated_utc.valid);
+}
+
+static void assumed_rejects_beyond_limit() {
+  auto a = analysis_assumed({600, 1, 0, true});
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = seek_after_head(a.get());
+  auto c1 = v.continuity_identity + 1;
+  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_clock_relation(
+      {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c1});
+  CHECK(!query(a.get()).estimated_utc.valid);
+}
+
+static void assumed_aligns_across_pcr_wrap() {
+  auto a = analysis_assumed();
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = seek_after_head(a.get(), {95443, 1, 0, true});
+  auto c1 = v.continuity_identity + 1;
+  r.observe_tot({v.source, service, 50000, {2000, 1, 0, true}, c1, false});
+  r.observe_clock_relation(
+      {v.source, service, 50000, {1000, 10, 0, true}, {1002, 10, 0, true}, c1});
+  auto o = query(a.get());
+  CHECK_EQ(o.lower_utc.value, 1899082311);
+  CHECK_EQ(o.upper_utc.value, 1900282312);
+  CHECK_EQ(o.estimated_utc.value, 1899682311);
+}
+
+static void only_first_tot_per_interval_is_candidate() {
+  auto a = analysis_assumed();
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  auto service = seek_after_head(a.get());
+  auto c1 = v.continuity_identity + 1;
+  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_tot({v.source, service, 60000, {1001, 1, 0, true}, c1, false});
+  r.observe_clock_relation(
+      {v.source, service, 60000, {6233, 10, 0, true}, {6235, 10, 0, true}, c1});
+  CHECK(!query(a.get()).estimated_utc.valid);
+  r.observe_clock_relation(
+      {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c1});
+  CHECK(query(a.get()).estimated_utc.valid);
+}
+
+static void stream_seek_matches_contiguous_head_estimate() {
+  Stream head;
+  head.headers();
+  head.pcr(900000);
+  head.pes(904500);
+  head.pes(906000, 0x102);
+  head.pcr(909000);
+  Stream mid;
+  mid.headers();
+  mid.pcr(918000);
+  mid.utc();
+  mid.pcr(927000);
+  auto contiguous = analysis_clock();
+  feed(contiguous.get(), head);
+  feed(contiguous.get(), mid, head.bytes.size());
+  auto b = analysis_assumed();
+  feed(b.get(), head);
+  CHECK_EQ(kirino_analysis_begin_epoch(b.get(), head.bytes.size(), nullptr), KIRINO_OK);
+  feed(b.get(), mid, head.bytes.size());
+  auto c = query(contiguous.get()), s = query(b.get());
+  CHECK_EQ(c.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
+  CHECK_EQ(s.reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
+  CHECK(c.estimated_utc.valid && s.estimated_utc.valid);
+  CHECK_EQ(s.estimated_utc.value, c.estimated_utc.value);
+  CHECK_EQ(s.lower_utc.value, c.lower_utc.value);
+  CHECK_EQ(s.upper_utc.value, c.upper_utc.value);
+}
+
 int main() {
+  assumed_tot_after_seek_estimates_with_assumed_reliability();
+  assumed_disabled_without_policy();
+  assumed_requires_media_origin();
+  assumed_rejects_negative_elapsed();
+  assumed_rejects_beyond_limit();
+  assumed_aligns_across_pcr_wrap();
+  only_first_tot_per_interval_is_candidate();
+  stream_seek_matches_contiguous_head_estimate();
   replayed_head_resolves_first_late_tot();
   first_tot_after_rolling_history_eviction();
   query_unobserved_is_owned_and_has_no_io();

@@ -49,6 +49,11 @@ struct ClockRelation {
   uint64_t continuity_identity;
 };
 
+struct AssumedContinuityPolicy {
+  bool enabled = false;
+  KirinoTime elapsed_limit{};
+};
+
 class RecordingOriginState {
   KirinoRecordingOriginView view_{};
   std::shared_ptr<analysis::Budget> budget_;
@@ -73,13 +78,19 @@ class RecordingOriginState {
   std::optional<ClockRelation> relation_;
   std::optional<uint64_t> revalidated_continuity_;
   KirinoTime established_lower_{}, established_upper_{};
+  std::optional<TOTObservation> candidate_, assumed_anchor_;
+  std::optional<uint64_t> candidate_interval_;
+  AssumedContinuityPolicy policy_;
   void resolve();
+  void resolve_assumed(const ClockRelation &);
   void changed() noexcept;
 
 public:
   RecordingOriginState() = default;
   ~RecordingOriginState();
-  void initialize(KirinoObservationID, uint16_t, std::shared_ptr<analysis::Budget>);
+  void initialize(KirinoObservationID, uint16_t, std::shared_ptr<analysis::Budget>,
+                  AssumedContinuityPolicy = {});
+  bool accepts_unanchored_tot() const noexcept;
 
   const KirinoRecordingOriginView &view() const noexcept { return view_; }
 

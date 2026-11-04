@@ -10,7 +10,9 @@ KirinoRecordingOrigin::~KirinoRecordingOrigin() = default;
 RecordingOriginState::~RecordingOriginState() { kirino_recording_origin_release(publication_); }
 
 void RecordingOriginState::initialize(KirinoObservationID id, uint16_t service,
-                                      std::shared_ptr<analysis::Budget> budget) {
+                                      std::shared_ptr<analysis::Budget> budget,
+                                      AssumedContinuityPolicy policy) {
+  policy_ = policy;
   view_.source = id.source;
   view_.transport.kind = KIRINO_TRANSPORT_TS;
   view_.transport.value.ts.service_id = service;
@@ -73,10 +75,31 @@ std::optional<int64_t> microseconds(KirinoTime t) {
 
 KirinoTime time_us(int64_t us) { return {us, 1000000, 0, true}; }
 
+// P = 2^33 / 90000 s = 858993459200 / 9 µs. Pick the cycle nearest the origin.
+std::optional<std::pair<int64_t, int64_t>> align_to_origin_cycle(int64_t lo, int64_t hi,
+                                                                 int64_t origin) {
+  const __int128 num = 858993459200, den = 9, mid = (__int128(lo) + hi) / 2;
+  const __int128 d = (__int128(origin) - mid) * den;
+  const __int128 k = d >= 0 ? (d + num / 2) / num : -((-d + num / 2) / num);
+  const __int128 s = k * num, lo_shift = s >= 0 ? s / den : -((-s + den - 1) / den);
+  const __int128 hi_shift = s >= 0 ? (s + den - 1) / den : -((-s) / den);
+  const __int128 a = lo + lo_shift, b = hi + hi_shift;
+  if (a < INT64_MIN || b > INT64_MAX)
+    return {};
+  return std::pair{int64_t(a), int64_t(b)};
+}
+
 bool same_service(KirinoServiceID a, KirinoServiceID b) {
   return !a.value || !b.value || (a.source.value == b.source.value && a.value == b.value);
 }
 } // namespace
+
+bool RecordingOriginState::accepts_unanchored_tot() const noexcept {
+  return assumed_anchor_ ||
+         (policy_.enabled && view_.media_origin.valid &&
+          view_.reliability != KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED &&
+          view_.reliability != KIRINO_RECORDING_RELIABILITY_CONTINUITY_CONTRADICTED);
+}
 
 void RecordingOriginState::changed() noexcept {
   if (view_.revision != UINT64_MAX)
@@ -155,10 +178,21 @@ void RecordingOriginState::observe_tot(const TOTObservation &o) {
     if (anchor_ && o.physical_offset == view_.first_anchor_offset &&
         microseconds(o.utc) == microseconds(anchor_->utc))
       revalidated_continuity_ = o.continuity_identity;
+    if (o.head_coverage)
+      return;
+  }
+  if (!o.head_coverage) {
+    if (!accepts_unanchored_tot())
+      return;
+    if (assumed_anchor_ && o.physical_offset == assumed_anchor_->physical_offset &&
+        microseconds(o.utc) == microseconds(assumed_anchor_->utc))
+      candidate_ = o;
+    else if (candidate_interval_ != o.continuity_identity) {
+      candidate_interval_ = o.continuity_identity;
+      candidate_ = o;
+    }
     return;
   }
-  if (!o.head_coverage)
-    return;
   view_.service = o.service;
   anchor_ = o;
   view_.has_anchor = true;
@@ -172,6 +206,12 @@ void RecordingOriginState::observe_tot(const TOTObservation &o) {
 }
 
 void RecordingOriginState::observe_clock_relation(const ClockRelation &o) {
+  if (candidate_ && o.source.value == view_.source.value &&
+      same_service(view_.service, o.service) && o.physical_offset == candidate_->physical_offset &&
+      o.continuity_identity == candidate_->continuity_identity) {
+    resolve_assumed(o);
+    return;
+  }
   if (o.source.value != view_.source.value || !same_service(view_.service, o.service) ||
       !view_.has_anchor || o.physical_offset != view_.first_anchor_offset)
     return;
@@ -186,6 +226,8 @@ void RecordingOriginState::observe_clock_relation(const ClockRelation &o) {
 }
 
 void RecordingOriginState::lose_continuity(KirinoRecordingOriginReason reason) {
+  candidate_.reset();
+  candidate_interval_.reset();
   if (view_.reason == reason && !view_.lower_utc.valid)
     return;
   revalidated_continuity_.reset();
@@ -254,6 +296,51 @@ void RecordingOriginState::resolve() {
   try {
     auto *p = publication();
     kirino_recording_origin_release(p);
+    established_lower_ = view_.lower_utc;
+    established_upper_ = view_.upper_utc;
+  } catch (const analysis::Limit &) {
+    view_ = previous;
+    view_.reason = KIRINO_RECORDING_REASON_LIMIT;
+    changed();
+  }
+}
+
+void RecordingOriginState::resolve_assumed(const ClockRelation &o) {
+  const auto tot = *candidate_;
+  candidate_.reset();
+  const auto utc = microseconds(tot.utc), lo = microseconds(o.lower), hi = microseconds(o.upper),
+             origin = microseconds(view_.media_origin);
+  if (!reservation_ || !utc || !lo || !hi || !origin || *lo > *hi)
+    return;
+  const auto aligned = align_to_origin_cycle(*lo, *hi, *origin);
+  if (!aligned)
+    return;
+  const auto limit =
+      policy_.elapsed_limit.valid ? microseconds(policy_.elapsed_limit) : std::nullopt;
+  if (__int128(aligned->first) - *origin < 0 ||
+      (limit && __int128(aligned->second) - *origin > *limit))
+    return;
+  if (view_.estimated_utc.valid)
+    return;
+  const __int128 lower = __int128(*utc) - aligned->second + *origin;
+  const __int128 upper = __int128(*utc) + 1000000 - aligned->first + *origin;
+  const __int128 middle = lower + (upper - lower) / 2;
+  if (lower >= upper || lower < INT64_MIN || upper > INT64_MAX || middle < INT64_MIN ||
+      middle > INT64_MAX)
+    return;
+  const auto previous = view_;
+  view_.lower_utc = time_us(int64_t(lower));
+  view_.upper_utc = time_us(int64_t(upper));
+  view_.estimated_utc = time_us(int64_t(middle));
+  view_.state = KIRINO_RECORDING_ORIGIN_ESTIMATED;
+  view_.precision = KIRINO_RECORDING_PRECISION_BOUNDED;
+  view_.reliability = KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED;
+  view_.reason = KIRINO_RECORDING_REASON_NONE;
+  changed();
+  try {
+    auto *p = publication();
+    kirino_recording_origin_release(p);
+    assumed_anchor_ = tot;
     established_lower_ = view_.lower_utc;
     established_upper_ = view_.upper_utc;
   } catch (const analysis::Limit &) {

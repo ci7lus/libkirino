@@ -278,7 +278,8 @@ void ClockJournal::utc(const std::shared_ptr<const SectionData> &section, uint64
                        uint8_t table) {
   if (table == 0x73 &&
       ((origin && !origin_continuity_lost) ||
-       analysis.recording_origin.view().estimated_utc.valid) &&
+       analysis.recording_origin.view().estimated_utc.valid ||
+       analysis.recording_origin.accepts_unanchored_tot()) &&
       !intervals.empty())
     analysis.recording_origin.observe_tot(
         {analysis.summary.observation.source,

@@ -54,6 +54,10 @@ struct PictureInPictureSeedResetStamp: Equatable, Sendable {
   func flushAudio()
   func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool
   func observePresentation(output: CaptionOutputID) -> OutputPresentation
+  /// May return the displayed frame of an observation at most `limit` old. The
+  /// clock, rate and failure state are always current.
+  func observePresentation(output: CaptionOutputID, reusingDisplayedFor limit: Duration)
+    -> OutputPresentation
 }
 struct OutputPresentation: @unchecked Sendable {
   let clock: CMTime
@@ -76,4 +80,7 @@ extension OutputBackend {
   #endif
   var normalVideoState: VideoRendererState { .available }
   var pictureInPictureVideoState: VideoRendererState? { nil }
+  func observePresentation(output: CaptionOutputID, reusingDisplayedFor limit: Duration)
+    -> OutputPresentation
+  { observePresentation(output: output) }
 }

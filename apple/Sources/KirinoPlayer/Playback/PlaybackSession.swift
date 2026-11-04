@@ -3663,11 +3663,12 @@ public actor PlaybackSession {
     timer = (id, task)
   }
 
-  private var monitorMilliseconds: Int {
-    let steady =
-      state == .playing && startup == .running && seeking == nil
+  private var steadyPlayback: Bool {
+    state == .playing && startup == .running && seeking == nil
       && !outputRecovering && !pipEnabled && pipTransition == nil && !holdingFrozen
-    return steady ? limits.steadyMonitorMilliseconds : limits.monitorMilliseconds
+  }
+  private var monitorMilliseconds: Int {
+    steadyPlayback ? limits.steadyMonitorMilliseconds : limits.monitorMilliseconds
   }
 
   private func monitorStep(id: UUID) async -> Int? {
@@ -4135,7 +4136,8 @@ public actor PlaybackSession {
     #if DEBUG
       let diagnosticOperation = beginDiagnosticOutputOperation()
     #endif
-    let presentation = await output.observePresentation(output: .normal)
+    let presentation = await output.observePresentation(
+      output: .normal, reusingDisplayedFor: steadyPlayback ? limits.steadyDisplayedReuse : .zero)
     #if DEBUG
       endDiagnosticOutputOperation(diagnosticOperation)
     #endif

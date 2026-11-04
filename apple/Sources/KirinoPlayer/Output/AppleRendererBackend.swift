@@ -107,6 +107,28 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
   }
 }
 
+/// Copying the displayed pixel buffer is a round trip to the video queue service, so
+/// a steady pump may reuse a recent copy from the same renderer.
+struct DisplayedFrameReuse {
+  private var entry:
+    (renderer: ObjectIdentifier, buffer: CVPixelBuffer?, stamp: VideoObservationStamp)?
+  func reusable(for renderer: ObjectIdentifier, within limit: Duration, now: UInt64)
+    -> (buffer: CVPixelBuffer?, stamp: VideoObservationStamp)?
+  {
+    guard limit > .zero, let entry, entry.renderer == renderer,
+      now >= entry.stamp.uptimeNanoseconds,
+      Duration.nanoseconds(Int64(clamping: now - entry.stamp.uptimeNanoseconds)) <= limit
+    else { return nil }
+    return (entry.buffer, entry.stamp)
+  }
+  mutating func record(
+    _ renderer: ObjectIdentifier, buffer: CVPixelBuffer?, stamp: VideoObservationStamp
+  ) {
+    entry = (renderer, buffer, stamp)
+  }
+  mutating func invalidate() { entry = nil }
+}
+
 @OutputActor final class AppleRendererBackend: OutputBackend {
   let audio = AVSampleBufferAudioRenderer()
   let synchronizer: AVSampleBufferRenderSynchronizer
@@ -389,8 +411,10 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     return seconds.isFinite ? min(1, max(0, seconds)) : 0
   }
   func flushVideo(output: CaptionOutputID, preservingDisplayedImage: Bool = false) async -> Bool {
+    displayed[output] = nil
     guard let video = output == .normal ? video : pip else { return true }
     let gate = FlushCompletion()
+    defer { displayed[output] = nil }
     return await gate.wait { done in
       video.flush(
         removingDisplayedImage: !preservingDisplayedImage, completionHandler: { done(true) })
@@ -402,6 +426,7 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     audio.flush()
   }
   func replaceDisplayed(with sample: CMSampleBuffer) async -> Bool {
+    displayed[.normal] = nil
     flushAudio()
     let gate = FlushCompletion()
     guard
@@ -411,6 +436,7 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     else {
       return false
     }
+    displayed[.normal] = nil
     guard
       let expected = CMSampleBufferGetImageBuffer(sample).flatMap({
         CVPixelBufferGetIOSurface($0)?.takeUnretainedValue()
@@ -430,20 +456,45 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
     return false
   }
   private var observationRevision: UInt64 = 0
+  private var displayed: [CaptionOutputID: DisplayedFrameReuse] = [:]
   func observePresentation(output: CaptionOutputID) -> OutputPresentation {
+    observePresentation(output: output, reusingDisplayedFor: .zero)
+  }
+  func observePresentation(output: CaptionOutputID, reusingDisplayedFor limit: Duration)
+    -> OutputPresentation
+  {
     let renderer = output == .normal ? video : pip
-    let buffer = renderer?.displayedPixelBuffer()
-    let clock = currentTime
-    observationRevision &+= 1
+    let observed: (buffer: CVPixelBuffer?, stamp: VideoObservationStamp)
+    if let renderer,
+      let reused = displayed[output]?.reusable(
+        for: ObjectIdentifier(renderer), within: limit,
+        now: DispatchTime.now().uptimeNanoseconds)
+    {
+      observed = reused
+    } else {
+      let buffer = renderer?.displayedPixelBuffer()
+      observationRevision &+= 1
+      observed = (
+        buffer,
+        VideoObservationStamp(
+          revision: observationRevision,
+          uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds)
+      )
+      if let renderer {
+        displayed[output, default: .init()].record(
+          ObjectIdentifier(renderer), buffer: buffer, stamp: observed.stamp)
+      } else {
+        displayed[output] = nil
+      }
+    }
     return OutputPresentation(
-      clock: clock, pixelBuffer: buffer,
+      clock: currentTime, pixelBuffer: observed.buffer,
       rate: renderer.map { Float(CMTimebaseGetRate($0.timebase)) } ?? 0,
       failed: renderer?.status == .failed,
-      stamp: VideoObservationStamp(
-        revision: observationRevision,
-        uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds))
+      stamp: observed.stamp)
   }
   func flush(at time: CMTime, preservingDisplayedImage: Bool = false) async -> Bool {
+    displayed[.normal] = nil
     flushAudio()
     let pipFlushed =
       preservingDisplayedImage ? true : await flushVideo(output: .pictureInPicture)
@@ -453,6 +504,7 @@ private final class PresentationLayer: AVSampleBufferDisplayLayer {
         removingDisplayedImage: !preservingDisplayedImage, completionHandler: { done(true) }
       )
     }
+    displayed[.normal] = nil
     guard flushed, pipFlushed, audio.status != .failed, video.status != .failed else {
       return false
     }

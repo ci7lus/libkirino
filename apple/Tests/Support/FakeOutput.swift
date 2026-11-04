@@ -73,6 +73,13 @@ import IOSurface
     replacing = false
     return true
   }
+  private(set) var displayedReuse: [Duration] = []
+  func observePresentation(
+    output: CaptionOutputID, reusingDisplayedFor limit: Duration
+  ) -> OutputPresentation {
+    if output == .normal { displayedReuse.append(limit) }
+    return observePresentation(output: output)
+  }
   private var observationRevision: UInt64 = 0
   func observePresentation(output: CaptionOutputID) -> OutputPresentation {
     observationRevision &+= 1

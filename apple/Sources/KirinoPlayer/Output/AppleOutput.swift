@@ -75,8 +75,10 @@ import KirinoAppleBridge
   private var physicalFlush: (id: UUID, task: Task<Bool, Never>)?
   private var frozen: FrozenVideo?
   var currentTime: CMTime { backend.currentTime }
-  func observePresentation(output: CaptionOutputID) -> OutputPresentation {
-    let value = backend.observePresentation(output: output)
+  func observePresentation(
+    output: CaptionOutputID, reusingDisplayedFor limit: Duration = .zero
+  ) -> OutputPresentation {
+    let value = backend.observePresentation(output: output, reusingDisplayedFor: limit)
     #if DEBUG
       if output == .normal { publishDiagnostic() }
     #endif

@@ -31,6 +31,8 @@ struct PlaybackLimits: Sendable {
   /// Steady playback is also pumped by every delivered media unit and the output keeps
   /// a lead of many frames, so the monitor only needs about one 29.97 Hz frame period.
   let steadyMonitorMilliseconds = 33
+  /// Steady pumping may reuse the displayed-frame copy for one display refresh.
+  let steadyDisplayedReuse = Duration.milliseconds(16)
   let maxRetainedOutputFrames: Int
   let maxRetainedOutputBytes: Int
   let seekPrerollMilliseconds: UInt32 = 2000

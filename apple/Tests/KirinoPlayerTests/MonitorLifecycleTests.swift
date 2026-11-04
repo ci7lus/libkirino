@@ -131,6 +131,25 @@ final class MonitorLifecycleTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
+  func testOnlySteadyPlaybackMayReuseTheDisplayedFrame() async throws {
+    let worker = FakeMediaWorker(kinds: [.audio])
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let session = PlaybackSession(
+      output: await AppleOutput(backend: backend), workerFactory: { worker })
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
+    let generation = await session.generation
+    _ = await session.receive(.media(try audio(10), generation: generation))
+    try await session.play()
+    try await waitForAudio(backend, count: 1)
+    inputAssertEqual(await session.state, .playing)
+    try await Task.sleep(for: .milliseconds(PlaybackLimits().steadyMonitorMilliseconds * 3))
+    let observed = await backend.displayedReuse
+    XCTAssertEqual(observed.first, .zero, "startup must observe the displayed frame exactly")
+    XCTAssertEqual(observed.last, PlaybackLimits().steadyDisplayedReuse)
+    await session.stop()
+  }
+
   func testRetiredMonitorCannotCreateExtraRetriesAfterResume() async throws {
     let worker = FakeMediaWorker(kinds: [.audio])
     let backend = await FakeOutput()

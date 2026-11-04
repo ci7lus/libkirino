@@ -544,6 +544,12 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       var capabilities = prepared.capabilities(for: opened.raw, format: format, time: time)
       let summary = copyCatalog(catalog, capabilities: capabilities)
       kirino_media_catalog_release(catalog)
+      if Self.efficientDecoding(
+        videoCodecs: summary.tracks.filter { $0.kind == .video }.map(\.codec))
+      {
+        // The run loop owns this queue thread until the input ends.
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0)
+      }
       var retainedSI: NativeSIInformation?
       var retainedClock: NativeCorrelation?
       var lastSummary = KirinoAcquisitionSummary()
@@ -977,6 +983,12 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     case KIRINO_LIMIT: .limit
     default: .failed(code: Int32(status.rawValue))
     }
+  }
+
+  /// Software MPEG-2 keeps up on efficiency cores, so its worker runs at utility QoS.
+  /// Other video, which can need performance cores, keeps the caller's QoS.
+  static func efficientDecoding(videoCodecs: [PlaybackTrack.Codec]) -> Bool {
+    !videoCodecs.isEmpty && videoCodecs.allSatisfy { $0 == .mpeg2 }
   }
 
   private func copyCatalog(_ catalog: OpaquePointer, capabilities: InputCapabilitySnapshot)

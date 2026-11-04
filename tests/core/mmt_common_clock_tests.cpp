@@ -1152,7 +1152,8 @@ struct Worker {
                                                                       kirino_demux_destroy};
 
   Worker(Bytes wire, KirinoSourceIdentity *identity, bool assume = false,
-         const KirinoRecordingOrigin *seed = nullptr) {
+         const KirinoRecordingOrigin *seed = nullptr,
+         std::optional<KirinoServiceID> selected = {}) {
     input_test::pad_tlv(wire);
     memory = std::make_unique<fixture::MemorySource>(wire);
     source = memory->source();
@@ -1177,6 +1178,10 @@ struct Worker {
     demux_config.input = in;
     demux_config.observer = a;
     demux_config.max_recovery_bytes = 8192;
+    if (selected) {
+      demux_config.selection.kind = KIRINO_SERVICE_CANONICAL;
+      demux_config.selection.value.canonical = *selected;
+    }
     KirinoDemux *d = nullptr;
     CHECK_EQ(kirino_demux_open(&source, &demux_config, &d), KIRINO_OK);
     demux.reset(d);
@@ -1211,6 +1216,106 @@ std::unique_ptr<KirinoSourceIdentity, decltype(&kirino_source_identity_release)>
   KirinoSourceIdentity *id = nullptr;
   CHECK_EQ(kirino_source_identity_create(&id), KIRINO_OK);
   return {id, kirino_source_identity_release};
+}
+
+Bytes video_head();
+
+void origin_seed_waits_for_the_selected_service() {
+  auto id = source_identity();
+  auto wire = headers();
+  append(wire, media());
+  append(wire, filler());
+  Worker producer(wire, id.get());
+  producer.next();
+  auto seed = producer.publication();
+  const auto expected = seed->view;
+  CHECK(expected.media_origin.valid);
+  const auto make = [&](std::optional<KirinoServiceID> selected) {
+    KirinoAnalysisConfig config{};
+    config.identity = id.get();
+    config.transport = KIRINO_TRANSPORT_MMT;
+    config.mode = KIRINO_ANALYSIS_CONTINUOUS;
+    config.observe_clock = true;
+    if (selected) {
+      config.selection.kind = KIRINO_SERVICE_CANONICAL;
+      config.selection.value.canonical = *selected;
+    }
+    KirinoAnalysis *raw = nullptr;
+    CHECK_EQ(kirino_analysis_create(&config, &raw), KIRINO_OK);
+    return Analysis(raw, kirino_analysis_destroy);
+  };
+  auto other_wire = signal(mmt_package_fixture::video_mpt(102), 0x8000, 1, true);
+  append(other_wire, filler());
+  auto other = make(std::nullopt);
+  input_test::pad_tlv(other_wire);
+  CHECK_EQ(kirino_analysis_feed(other.get(), other_wire.data(), other_wire.size(), 0), KIRINO_OK);
+  KirinoAcquisitionSummary other_summary{};
+  CHECK_EQ(kirino_analysis_query(other.get(), &other_summary), KIRINO_OK);
+  KirinoSISnapshot *other_snapshot = nullptr;
+  CHECK_EQ(kirino_analysis_snapshot(other.get(), 0, &other_snapshot), KIRINO_OK);
+  CHECK(kirino_si_snapshot_view(other_snapshot)->service_count);
+  const auto wrong = kirino_si_snapshot_view(other_snapshot)->services[0].id;
+  kirino_si_snapshot_release(other_snapshot);
+  CHECK(wrong.value != expected.service.value);
+  auto explicit_wrong = make(wrong);
+  CHECK_EQ(kirino_analysis_seed_recording_origin(explicit_wrong.get(), seed.get()),
+           KIRINO_INVALID_DATA);
+  KirinoRecordingOriginView view{};
+  CHECK_EQ(kirino_analysis_query_recording_origin(explicit_wrong.get(), &view), KIRINO_OK);
+  CHECK(!view.media_origin.valid);
+  for (bool matches : {false, true}) {
+    auto automatic = make(std::nullopt);
+    CHECK_EQ(kirino_analysis_seed_recording_origin(automatic.get(), seed.get()), KIRINO_OK);
+    CHECK_EQ(kirino_analysis_query_recording_origin(automatic.get(), &view), KIRINO_OK);
+    CHECK(!view.media_origin.valid);
+    CHECK(!view.estimated_utc.valid);
+    auto current =
+        matches ? headers() : signal(mmt_package_fixture::video_mpt(102), 0x8000, 1, true);
+    input_test::pad_tlv(current);
+    CHECK_EQ(kirino_analysis_feed(automatic.get(), current.data(), current.size(), 0), KIRINO_OK);
+    CHECK_EQ(kirino_analysis_query_recording_origin(automatic.get(), &view), KIRINO_OK);
+    CHECK(!view.media_origin.valid); // Automatic SI does not select a playback service.
+    append(current, matches ? media() : video_head());
+    append(current, filler());
+    Worker consumer(current, id.get(), false, seed.get());
+    const auto confirmed = consumer.origin();
+    CHECK_EQ(confirmed.media_origin.valid, matches);
+    if (matches) {
+      CHECK_EQ(confirmed.origin_identity, expected.origin_identity);
+      CHECK_EQ(confirmed.media_origin.value, expected.media_origin.value);
+    }
+    CHECK_EQ(kirino_analysis_seed_recording_origin(automatic.get(), seed.get()),
+             KIRINO_INVALID_DATA);
+  }
+  auto multiple =
+      signal(mmt_package_fixture::package_list(1, {{101, 0x8000}, {102, 0x8001}}), 0, 1, true);
+  append(multiple, signal(audio_mpt((anchor_seconds << 32) | 0x80000000), 0x8000, 1));
+  append(multiple, signal(mmt_package_fixture::video_mpt(102), 0x8001, 1));
+  append(multiple, video_head());
+  append(multiple, filler());
+  Worker selected_other(multiple, id.get(), false, seed.get(), wrong);
+  CHECK(!selected_other.origin().media_origin.valid);
+  CHECK(!selected_other.origin().estimated_utc.valid);
+  KirinoClockPublication *clock = nullptr;
+  CHECK_EQ(kirino_demux_clock_publication(selected_other.demux.get(), &clock), KIRINO_OK);
+  CHECK(!kirino_clock_publication_recording_origin(clock)->media_origin.valid);
+  kirino_clock_publication_release(clock);
+  for (bool changed_package : {false, true}) {
+    Origin forged(new KirinoRecordingOrigin, kirino_recording_origin_release);
+    forged->view = expected;
+    forged->transport_owner = seed->transport_owner;
+    auto package = std::make_shared<Bytes>(Bytes{0, 102});
+    if (changed_package) {
+      forged->view.transport.value.mmt.package_id = {package->data(), package->size()};
+      forged->transport_owner = package;
+    } else
+      forged->view.transport.value.mmt.context.value.hcfb_cid = 2;
+    auto current = headers();
+    append(current, media());
+    append(current, filler());
+    Worker consumer(current, id.get(), false, forged.get());
+    CHECK(!consumer.origin().media_origin.valid);
+  }
 }
 
 // The head (one media sample, no NTP) and the later part that a byte seek reaches.
@@ -1523,6 +1628,67 @@ void loss_after_the_first_sample_rejects_late_head_utc() {
 
 void seeded_seek_matches_contiguous_head_estimate() {
   check_matches(seek_after_seed(Later::plain, true, false), contiguous_head_estimate());
+}
+
+void head_seed_roundtrip_preserves_both_anchor_bounds_and_transport_owner() {
+  auto id = source_identity();
+  const auto wire = seek_wire(Later::plain, true);
+  Origin seed(nullptr, kirino_recording_origin_release);
+  {
+    Worker producer(joined(wire), id.get());
+    producer.next();
+    seed = producer.publication();
+    CHECK_EQ(seed->view.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
+    CHECK_EQ(seed->anchor_utc_upper.value - seed->anchor_utc.value, 3);
+  }
+  Worker consumer(joined(wire), id.get(), false, seed.get());
+  auto copied = consumer.publication();
+  CHECK_EQ(copied->view.origin_identity, seed->view.origin_identity);
+  CHECK_EQ(copied->view.continuity_identity, seed->view.continuity_identity);
+  CHECK_EQ(copied->view.first_anchor_offset, seed->view.first_anchor_offset);
+  CHECK_EQ(copied->anchor_utc.value, seed->anchor_utc.value);
+  CHECK_EQ(copied->anchor_utc_upper.value, seed->anchor_utc_upper.value);
+  CHECK_EQ(copied->established_lower.value, seed->established_lower.value);
+  CHECK_EQ(copied->established_upper.value, seed->established_upper.value);
+  CHECK_EQ(copied->transport_owner.get(), seed->transport_owner.get());
+  CHECK_EQ(copied->view.transport.value.mmt.package_id.data[1], 101);
+}
+
+void repeated_native_seeks_preserve_the_origin_and_asymmetric_anchor() {
+  auto id = source_identity();
+  const auto wire = seek_wire(Later::plain);
+  auto seed = head_only_publication(id.get(), wire);
+  Worker worker(joined(wire), id.get(), true, seed.get());
+  worker.seek(wire.head.size());
+  worker.next();
+  worker.next();
+  const auto first = worker.origin();
+  CHECK_EQ(first.reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
+  auto established = worker.publication();
+  CHECK(established->assumed_anchor_utc.valid && established->assumed_anchor_utc_upper.valid);
+  CHECK_EQ(established->assumed_anchor_utc_upper.value - established->assumed_anchor_utc.value, 3);
+  worker.seek(wire.head.size());
+  worker.next();
+  worker.next();
+  const auto second = worker.origin();
+  CHECK_EQ(second.origin_identity, first.origin_identity);
+  CHECK_EQ(second.media_origin.value, first.media_origin.value);
+  CHECK_EQ(second.estimated_utc.value, first.estimated_utc.value);
+  CHECK_EQ(second.lower_utc.value, first.lower_utc.value);
+  CHECK_EQ(second.upper_utc.value, first.upper_utc.value);
+  Worker reopened(joined(wire), id.get(), true, established.get());
+  reopened.seek(wire.head.size());
+  reopened.next();
+  reopened.next();
+  const auto third = reopened.origin();
+  CHECK_EQ(third.origin_identity, first.origin_identity);
+  CHECK_EQ(third.estimated_utc.value, first.estimated_utc.value);
+  auto roundtrip = reopened.publication();
+  CHECK_EQ(roundtrip->assumed_anchor_utc.value, established->assumed_anchor_utc.value);
+  CHECK_EQ(roundtrip->assumed_anchor_utc_upper.value, established->assumed_anchor_utc_upper.value);
+  CHECK_EQ(roundtrip->assumed_anchor_offset, established->assumed_anchor_offset);
+  CHECK_EQ(roundtrip->established_lower.value, established->established_lower.value);
+  CHECK_EQ(roundtrip->established_upper.value, established->established_upper.value);
 }
 
 void seeded_worker_complete_one_track_head_does_not_conflict() {
@@ -1853,6 +2019,9 @@ int main(int argc, char **argv) {
         CHECK(false);
       return 0;
     }
+    origin_seed_waits_for_the_selected_service();
+    repeated_native_seeks_preserve_the_origin_and_asymmetric_anchor();
+    head_seed_roundtrip_preserves_both_anchor_bounds_and_transport_owner();
     equivalent_receipts_bind_without_observing_the_used_receipt();
     split_receipts_and_repeated_overlapping_declarations();
     complete_array_conflict_is_sticky_and_bounded();

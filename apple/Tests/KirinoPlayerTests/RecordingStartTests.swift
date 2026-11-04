@@ -133,12 +133,40 @@ final class RecordingStartTests: XCTestCase, @unchecked Sendable {
   func testMMTMediaAnalysisSeedsOnlyLocalInput() async throws {
     let fixture = MMTPlaybackTests.fixtureURL
     try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
-    // (a) Local MMT: the retained origin is seeded into the seek analysis, pending or not.
+    // Local seeds stay private until the playback parser confirms the selected service.
     let source = try PreparedSource(PlaybackSourceContext(.file(fixture)))
-    let head = try await MMTPlaybackTests.adoptHeadOrigin(source, wallLimit: 0)
+    let head = try await MMTPlaybackTests.adoptHeadOrigin(source, wallLimit: 20)
+    XCTAssertNotNil(head.information.mediaOrigin)
     let second = try await source.open(purpose: .recordingSeek)
-    let analysis = try source.mediaAnalysis(for: second, transport: .mmt)
-    let seeded = try XCTUnwrap(NativeRecordingOrigin(analysis: analysis.handle))
+    var config = KirinoAppleWorkerConfig()
+    let media = try OpenedMediaInput(raw: second, prepared: source, config: &config)
+    XCTAssertNil(NativeRecordingOrigin(analysis: media.analysis.handle)?.information.mediaOrigin)
+    var worker: OpaquePointer?
+    var report = KirinoDemuxOpenInfo()
+    var failure = KirinoAppleFailureDetail()
+    XCTAssertEqual(media.consume(worker: &worker, report: &report, failure: &failure), KIRINO_OK)
+    defer { kirino_apple_worker_destroy(worker) }
+    var demand = KirinoAppleDemand(audio: true, video: true, position: KirinoTime())
+    let deadline = Date().addingTimeInterval(20)
+    while Date() < deadline
+      && NativeRecordingOrigin(analysis: media.analysis.handle)?.information.mediaOrigin == nil
+    {
+      var step = KirinoAppleStepView()
+      let status = kirino_apple_worker_step(worker, &demand, &step)
+      for offer in [step.audio, step.video] where offer.available {
+        var offered: OpaquePointer?
+        XCTAssertEqual(
+          kirino_apple_worker_receive(worker, offer.media.kind, offer.sequence, &offered), KIRINO_OK
+        )
+        kirino_apple_media_release(offered)
+      }
+      if status != KIRINO_OK && status != KIRINO_AGAIN {
+        XCTFail("worker status \(status)")
+        break
+      }
+    }
+    let seeded = try XCTUnwrap(NativeRecordingOrigin(analysis: media.analysis.handle))
+    XCTAssertNotNil(seeded.information.mediaOrigin)
     XCTAssertEqual(seeded.information.originIdentity, head.information.originIdentity)
     XCTAssertEqual(seeded.information.continuityIdentity, head.information.continuityIdentity)
     second.driver.cancel()

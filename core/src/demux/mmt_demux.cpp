@@ -429,8 +429,10 @@ KirinoStatus MMTDemux::initialize() {
                         return description.service.value == selected.selected_service.value &&
                                (description.kind == KIRINO_MEDIA_AUDIO ||
                                 description.kind == KIRINO_MEDIA_VIDEO);
-                      }))
+                      })) {
+        impl_->observer->mmt()->confirm_recording_service(*impl_->parser);
         return KIRINO_OK;
+      }
       const auto status = impl_->read();
       if (status != KIRINO_OK)
         return status;

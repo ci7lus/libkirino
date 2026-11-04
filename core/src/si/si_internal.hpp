@@ -276,6 +276,8 @@ struct MMTState {
   KirinoClockSnapshot *clock_snapshot();
   KirinoClockPublication *clock_publication();
   uint64_t clock_revision() const noexcept;
+  KirinoStatus seed_recording_origin(const KirinoRecordingOrigin &);
+  void confirm_recording_service(const mmt::Parser &);
   std::shared_ptr<const KirinoClockEvidence> bind_sample_clock(KirinoSourceIdentity *,
                                                                const mmt::SampleClockInput &,
                                                                const mmt::Parser &, mmt::Budget);

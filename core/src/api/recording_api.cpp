@@ -38,14 +38,7 @@ KirinoStatus kirino_analysis_seed_recording_origin(KirinoAnalysis *a,
   if (!a || !p)
     return KIRINO_INVALID_DATA;
   if (auto *mmt = a->mmt()) {
-    if (p->view.transport.kind != KIRINO_TRANSPORT_MMT)
-      return KIRINO_UNSUPPORTED;
-    if (mmt->has_offset())
-      return KIRINO_INVALID_DATA;
-    if (p->view.source.value != mmt->summary().observation.source.value)
-      return KIRINO_SOURCE_CHANGED;
-    mmt->recording_origin().seed(*p);
-    return KIRINO_OK;
+    return kirino::api::boundary([&] { return mmt->seed_recording_origin(*p); });
   }
   if (p->view.transport.kind != KIRINO_TRANSPORT_TS)
     return KIRINO_UNSUPPORTED;

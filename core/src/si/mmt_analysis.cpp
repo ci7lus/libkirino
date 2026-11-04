@@ -378,6 +378,9 @@ struct MMTState::Impl {
   Phase phase = Phase::collecting;
   uint64_t discarded = 0, previous_invalid = 0;
   bool has_offset = false;
+  uint64_t acquisition_begin = 0;
+  std::unique_ptr<KirinoRecordingOrigin, decltype(&kirino_recording_origin_release)> pending_seed{
+      nullptr, kirino_recording_origin_release};
   KirinoStatus terminal = KIRINO_OK;
   // Recording origin evidence from the demux's parser: the acquisition and
   // native epoch of its last sample with the parser diagnostics then, the
@@ -492,6 +495,7 @@ struct MMTState::Impl {
     observation = next;
     has_offset = true;
     next_offset = offset;
+    acquisition_begin = offset;
     phase = Phase::collecting;
     terminal = KIRINO_OK;
     ++state_revision;
@@ -602,6 +606,94 @@ KirinoClockPublication *MMTState::clock_publication() {
                       : nullptr;
 }
 
+KirinoStatus MMTState::seed_recording_origin(const KirinoRecordingOrigin &seed) {
+  auto &a = *impl;
+  const auto &v = seed.view;
+  if (v.transport.kind != KIRINO_TRANSPORT_MMT)
+    return KIRINO_UNSUPPORTED;
+  if (a.has_offset)
+    return KIRINO_INVALID_DATA;
+  if (v.source.value != a.identity->id.value)
+    return KIRINO_SOURCE_CHANGED;
+  if (!v.media_origin.valid) {
+    a.pending_seed.reset();
+    return KIRINO_OK;
+  }
+  if (!v.service.value || v.service.source.value != a.identity->id.value)
+    return KIRINO_INVALID_DATA;
+  if (a.config.selection.kind == KIRINO_SERVICE_CANONICAL) {
+    const auto selected = a.config.selection.value.canonical;
+    if (selected.source.value != v.service.source.value || selected.value != v.service.value)
+      return KIRINO_INVALID_DATA;
+  }
+  auto *retained = const_cast<KirinoRecordingOrigin *>(&seed);
+  kirino_recording_origin_retain(retained);
+  a.pending_seed.reset(retained);
+  return KIRINO_OK;
+}
+
+void MMTState::confirm_recording_service(const mmt::Parser &parser) {
+  auto &a = *impl;
+  if (!a.pending_seed || !a.current_parser() || !a.root || !a.root->inventory ||
+      parser.identity_registry() != a.identity->catalog.get())
+    return;
+  const auto selected = parser.selection_info();
+  if (selected.acquisition.state != KIRINO_ACQUISITION_AVAILABLE ||
+      !selected.selected_service.value)
+    return;
+  const auto media = parser.information();
+  if (!media || !media->inventory)
+    return;
+  const auto current = std::find_if(
+      media->inventory->services.begin(), media->inventory->services.end(), [&](const auto &s) {
+        return s.id.value == selected.selected_service.value && s.mpt_acquired;
+      });
+  if (current == media->inventory->services.end())
+    return;
+  const auto raw = std::find_if(
+      a.root->inventory->services.begin(), a.root->inventory->services.end(), [&](const auto &s) {
+        return s.id.value == current->id.value && s.transport == current->transport &&
+               s.mpt_acquired && s.mpt_source_packet == current->mpt_source_packet;
+      });
+  if (raw == a.root->inventory->services.end())
+    return;
+  const auto raw_generation = mmt::route_generation(a.root.get(), current->transport.context);
+  const auto media_generation = mmt::route_generation(media.get(), current->transport.context);
+  const auto current_route = [](const auto &service, uint64_t generation) {
+    return generation && service.mpt_source_packet &&
+           (service.mpt_route_generation == generation ||
+            (!service.mpt_route_generation && generation == 1));
+  };
+  if (!current_route(*raw, raw_generation) || !current_route(*current, media_generation))
+    return;
+  const auto raw_flow =
+      std::find_if(a.root->flows.begin(), a.root->flows.end(),
+                   [&](const auto &f) { return f->context == current->transport.context; });
+  const auto media_flow =
+      std::find_if(media->flows.begin(), media->flows.end(),
+                   [&](const auto &f) { return f->context == current->transport.context; });
+  if (raw_flow == a.root->flows.end() || media_flow == media->flows.end() ||
+      (*raw_flow)->flow != (*media_flow)->flow)
+    return;
+  const auto &seed = *a.pending_seed;
+  const auto &v = seed.view;
+  const auto &transport = v.transport.value.mmt;
+  const bool matches = v.service.source.value == current->id.source.value &&
+                       v.service.value == current->id.value &&
+                       mmt::context_matches(transport.context, current->transport.context) &&
+                       transport.package_id.size == current->transport.package.size() &&
+                       (!transport.package_id.size ||
+                        (transport.package_id.data &&
+                         std::equal(current->transport.package.begin(),
+                                    current->transport.package.end(), transport.package_id.data)));
+  if (matches) {
+    a.recording_origin.seed(seed);
+    if (a.acquisition_begin)
+      a.recording_origin.lose_continuity(KIRINO_RECORDING_REASON_HEAD_MISSING);
+  }
+  a.pending_seed.reset();
+}
+
 uint64_t MMTState::clock_revision() const noexcept {
   return impl->clocks ? impl->clocks->revision() : 0;
 }
@@ -614,6 +706,7 @@ MMTState::bind_sample_clock(KirinoSourceIdentity *identity, const mmt::SampleClo
       parser.identity_registry() != impl->identity->catalog.get() || !impl->clocks || !impl->root ||
       !media || !impl->current_parser() || parser.native_epoch() != sample.header.epoch)
     return {};
+  confirm_recording_service(parser);
   try {
     return impl->clocks->bind(sample, *impl->root, *media, std::move(budget));
   } catch (const Limit &) {
@@ -725,6 +818,8 @@ KirinoStatus MMTState::feed(const uint8_t *data, size_t size, uint64_t offset) {
   if (!size)
     return KIRINO_OK;
   // As with TS, a first feed after the head loses it without an explicit epoch.
+  if (!a.has_offset)
+    a.acquisition_begin = offset;
   if (!a.has_offset && offset)
     a.recording_origin.lose_continuity(KIRINO_RECORDING_REASON_HEAD_MISSING);
   if (a.phase == Phase::reacquiring) {

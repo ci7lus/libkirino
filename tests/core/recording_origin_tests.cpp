@@ -106,6 +106,9 @@ static void late_tot_resolves_without_duration() {
   auto v = query(a.get());
   CHECK(v.estimated_utc.valid);
   CHECK(v.head_coverage);
+  CHECK(v.anchor_resolution.valid);
+  CHECK_EQ(v.anchor_resolution.value, 1);
+  CHECK_EQ(v.anchor_resolution.timescale, 1);
   CHECK_EQ(v.precision, KIRINO_RECORDING_PRECISION_BOUNDED);
   CHECK_EQ(v.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
   CHECK_EQ(v.media_origin.value, 10050000);

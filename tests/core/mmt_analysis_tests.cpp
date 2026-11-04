@@ -1406,7 +1406,7 @@ kirino::timing::HeadMediaObservation mmt_head(const KirinoRecordingOriginView &v
           {100, 10, 0, true}, v.continuity_identity, true,      std::move(owner)};
 }
 
-void mmt_recording_origin_keeps_transport_bytes_alive() {
+void mmt_pending_recording_origin_keeps_transport_bytes_alive() {
   auto c = continuous_config();
   auto producer = create(c);
   auto &r = producer->mmt()->recording_origin();
@@ -1429,8 +1429,8 @@ void mmt_recording_origin_keeps_transport_bytes_alive() {
   p.reset();
   CHECK(!weak.expired());
   const auto seeded = origin_query(consumer.get());
-  CHECK_EQ(seeded.transport.value.mmt.package_id.size, 3u);
-  CHECK_EQ(seeded.transport.value.mmt.package_id.data[2], 0x56);
+  CHECK(!seeded.media_origin.valid);
+  CHECK_EQ(seeded.transport.value.mmt.package_id.size, 0u);
   consumer.reset();
   CHECK(weak.expired());
 }
@@ -1505,6 +1505,6 @@ int main(int argc, char **argv) {
   mmt_recording_origin_query_reflects_the_reducer();
   mmt_seed_before_feed_only();
   mmt_nonzero_epoch_is_head_missing();
-  mmt_recording_origin_keeps_transport_bytes_alive();
+  mmt_pending_recording_origin_keeps_transport_bytes_alive();
   mmt_recording_origin_rejects_a_head_of_another_transport();
 }

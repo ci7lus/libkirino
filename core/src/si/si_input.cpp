@@ -70,7 +70,8 @@ TSState::TSState(KirinoAnalysisConfig c, TSState *borrowed, std::shared_ptr<Budg
     roster_owner = summary.observation.acquisition_epoch;
     owner->catalog->attach(roster_owner);
   }
-  recording_origin.initialize(summary.observation, selected_sid, budget,
+  recording_origin.initialize(summary.observation, {KIRINO_TRANSPORT_TS, {.ts = {0, selected_sid}}},
+                              budget,
                               {config.assume_origin_continuity, config.assumed_elapsed_limit});
   try {
     if (config.observe_clock && !programs_only) {

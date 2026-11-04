@@ -73,6 +73,19 @@ static KirinoRecordingOriginView query(KirinoAnalysis *a) {
   return v;
 }
 
+// A TOT anchors the second it names: [TOT, TOT + 1 s).
+static kirino::timing::UTCAnchorObservation tot(KirinoSourceID source, KirinoServiceID service,
+                                                uint64_t offset, KirinoTime utc,
+                                                uint64_t continuity, bool head) {
+  const KirinoTime upper{utc.value == INT64_MAX ? INT64_MAX : utc.value + 1, utc.timescale,
+                         utc.epoch, utc.valid};
+  return {source, service, offset, utc, upper, continuity, head};
+}
+
+static KirinoServiceTransportView ts(uint16_t service_id, uint16_t transport_stream_id) {
+  return {KIRINO_TRANSPORT_TS, {.ts = {transport_stream_id, service_id}}};
+}
+
 static void late_tot_resolves_without_duration() {
   auto a = analysis_clock();
   Stream s;
@@ -147,20 +160,12 @@ static void interval_arithmetic_pending_and_restoration() {
   auto &r = a->ts()->recording_origin;
   auto v = query(a.get());
   KirinoServiceID service{v.source, 42};
-  kirino::timing::HeadMediaObservation head{v.source,
-                                            service,
-                                            100,
-                                            42,
-                                            {v.source, 0x101},
-                                            1,
-                                            0,
-                                            {100, 10, 0, true},
-                                            v.continuity_identity,
-                                            true};
+  kirino::timing::HeadMediaObservation head{
+      v.source, service, ts(100, 42),        {v.source, 0x101},
+      1,        0,       {100, 10, 0, true}, v.continuity_identity,
+      true};
   r.observe_head_media(head);
-  kirino::timing::TOTObservation tot{
-      v.source, service, 500, {100, 1, 0, true}, v.continuity_identity, true};
-  r.observe_tot(tot);
+  r.observe_utc_anchor(tot(v.source, service, 500, {100, 1, 0, true}, v.continuity_identity, true));
   CHECK(!query(a.get()).estimated_utc.valid);
   kirino::timing::ClockRelation relation{
       v.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, v.continuity_identity};
@@ -232,8 +237,7 @@ static void invalid_and_overflow_observations() {
   KirinoServiceID service{v.source, 42};
   r.observe_head_media({v.source,
                         service,
-                        101,
-                        42,
+                        ts(101, 42),
                         {v.source, 0x101},
                         1,
                         0,
@@ -243,17 +247,18 @@ static void invalid_and_overflow_observations() {
   CHECK(!query(a.get()).media_origin.valid);
   r.observe_head_media({v.source,
                         service,
-                        100,
-                        42,
+                        ts(100, 42),
                         {v.source, 0x101},
                         1,
                         0,
                         {1, 1, 0, true},
                         v.continuity_identity,
                         true});
-  r.observe_tot({v.source, service, 500, {100, 1, 0, false}, v.continuity_identity, true});
+  r.observe_utc_anchor(
+      tot(v.source, service, 500, {100, 1, 0, false}, v.continuity_identity, true));
   CHECK(!query(a.get()).has_anchor);
-  r.observe_tot({v.source, service, 500, {INT64_MAX, 1, 0, true}, v.continuity_identity, true});
+  r.observe_utc_anchor(
+      tot(v.source, service, 500, {INT64_MAX, 1, 0, true}, v.continuity_identity, true));
   CHECK(!query(a.get()).has_anchor);
 }
 
@@ -264,15 +269,14 @@ static void degraded_publication_restores_original_evidence_after_seed() {
   KirinoServiceID service{v.source, 42};
   r.observe_head_media({v.source,
                         service,
-                        100,
-                        42,
+                        ts(100, 42),
                         {v.source, 0x101},
                         1,
                         0,
                         {10, 1, 0, true},
                         v.continuity_identity,
                         true});
-  r.observe_tot({v.source, service, 500, {100, 1, 0, true}, v.continuity_identity, true});
+  r.observe_utc_anchor(tot(v.source, service, 500, {100, 1, 0, true}, v.continuity_identity, true));
   r.observe_clock_relation(
       {v.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, v.continuity_identity});
   auto before = query(a.get());
@@ -285,7 +289,8 @@ static void degraded_publication_restores_original_evidence_after_seed() {
   auto b = analysis(&config);
   CHECK_EQ(kirino_analysis_seed_recording_origin(b.get(), p.get()), KIRINO_OK);
   auto &next = b->ts()->recording_origin;
-  next.observe_tot({v.source, service, 500, {100, 1, 0, true}, v.continuity_identity + 1, false});
+  next.observe_utc_anchor(
+      tot(v.source, service, 500, {100, 1, 0, true}, v.continuity_identity + 1, false));
   next.observe_clock_relation(
       {v.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, v.continuity_identity + 1});
   auto restored = query(b.get());
@@ -358,7 +363,7 @@ static KirinoServiceID seek_after_head(KirinoAnalysis *a, KirinoTime head = {100
   auto v = query(a);
   KirinoServiceID service{v.source, 42};
   r.observe_head_media(
-      {v.source, service, 100, 42, {v.source, 0x101}, 1, 0, head, v.continuity_identity, true});
+      {v.source, service, ts(100, 42), {v.source, 0x101}, 1, 0, head, v.continuity_identity, true});
   r.lose_continuity(KIRINO_RECORDING_REASON_HEAD_MISSING);
   return service;
 }
@@ -369,7 +374,7 @@ static void assumed_tot_after_seek_estimates_with_assumed_reliability() {
   auto v = query(a.get());
   auto service = seek_after_head(a.get());
   auto c1 = v.continuity_identity + 1;
-  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {1000, 1, 0, true}, c1, false));
   r.observe_clock_relation(
       {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c1});
   auto o = query(a.get());
@@ -388,7 +393,7 @@ static void assumed_disabled_without_policy() {
   auto v = query(a.get());
   auto service = seek_after_head(a.get());
   auto c1 = v.continuity_identity + 1;
-  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {1000, 1, 0, true}, c1, false));
   r.observe_clock_relation(
       {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c1});
   auto o = query(a.get());
@@ -402,7 +407,7 @@ static void assumed_requires_media_origin() {
   auto v = query(a.get());
   KirinoServiceID service{v.source, 42};
   auto c1 = v.continuity_identity + 1;
-  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {1000, 1, 0, true}, c1, false));
   r.observe_clock_relation(
       {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c1});
   CHECK(!query(a.get()).estimated_utc.valid);
@@ -414,7 +419,7 @@ static void assumed_rejects_negative_elapsed() {
   auto v = query(a.get());
   auto service = seek_after_head(a.get());
   auto c1 = v.continuity_identity + 1;
-  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {1000, 1, 0, true}, c1, false));
   r.observe_clock_relation({v.source, service, 50000, {50, 10, 0, true}, {52, 10, 0, true}, c1});
   CHECK(!query(a.get()).estimated_utc.valid);
 }
@@ -425,7 +430,7 @@ static void assumed_rejects_beyond_limit() {
   auto v = query(a.get());
   auto service = seek_after_head(a.get());
   auto c1 = v.continuity_identity + 1;
-  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {1000, 1, 0, true}, c1, false));
   r.observe_clock_relation(
       {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c1});
   CHECK(!query(a.get()).estimated_utc.valid);
@@ -437,7 +442,7 @@ static void assumed_aligns_across_pcr_wrap() {
   auto v = query(a.get());
   auto service = seek_after_head(a.get(), {95443, 1, 0, true});
   auto c1 = v.continuity_identity + 1;
-  r.observe_tot({v.source, service, 50000, {2000, 1, 0, true}, c1, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {2000, 1, 0, true}, c1, false));
   r.observe_clock_relation(
       {v.source, service, 50000, {1000, 10, 0, true}, {1002, 10, 0, true}, c1});
   auto o = query(a.get());
@@ -452,8 +457,8 @@ static void only_first_tot_per_interval_is_candidate() {
   auto v = query(a.get());
   auto service = seek_after_head(a.get());
   auto c1 = v.continuity_identity + 1;
-  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
-  r.observe_tot({v.source, service, 60000, {1001, 1, 0, true}, c1, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {1000, 1, 0, true}, c1, false));
+  r.observe_utc_anchor(tot(v.source, service, 60000, {1001, 1, 0, true}, c1, false));
   r.observe_clock_relation(
       {v.source, service, 60000, {6233, 10, 0, true}, {6235, 10, 0, true}, c1});
   CHECK(!query(a.get()).estimated_utc.valid);
@@ -495,7 +500,7 @@ static KirinoServiceID assume_base(KirinoAnalysis *a) {
   auto v = query(a);
   auto service = seek_after_head(a);
   auto c1 = v.continuity_identity + 1;
-  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {1000, 1, 0, true}, c1, false));
   r.observe_clock_relation(
       {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c1});
   auto o = query(a);
@@ -519,7 +524,7 @@ static void assumed_rejects_unconvertible_limit() {
   auto v = query(a.get());
   auto service = seek_after_head(a.get());
   auto c1 = v.continuity_identity + 1;
-  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c1, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {1000, 1, 0, true}, c1, false));
   r.observe_clock_relation(
       {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c1});
   CHECK(!query(a.get()).estimated_utc.valid);
@@ -548,7 +553,7 @@ static void assumed_survives_seed_and_revalidates() {
   CHECK_EQ(query(b.get()).reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
   auto &next = b->ts()->recording_origin;
   auto c2 = v.continuity_identity + 2;
-  next.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c2, false});
+  next.observe_utc_anchor(tot(v.source, service, 50000, {1000, 1, 0, true}, c2, false));
   next.observe_clock_relation(
       {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c2});
   check_assumed_bounded(query(b.get()));
@@ -558,7 +563,7 @@ static void contradict(KirinoAnalysis *a, KirinoServiceID service) {
   auto &r = a->ts()->recording_origin;
   auto v = query(a);
   auto c2 = v.continuity_identity + 2;
-  r.observe_tot({v.source, service, 90000, {1000, 1, 0, true}, c2, false});
+  r.observe_utc_anchor(tot(v.source, service, 90000, {1000, 1, 0, true}, c2, false));
   r.observe_clock_relation(
       {v.source, service, 90000, {7223, 10, 0, true}, {7225, 10, 0, true}, c2});
 }
@@ -580,11 +585,11 @@ static void disjoint_interval_contradicts_and_keeps_date() {
   contradict(a.get(), service);
   check_contradicted(query(a.get()));
   auto c3 = v.continuity_identity + 3, c4 = v.continuity_identity + 4;
-  r.observe_tot({v.source, service, 70000, {1000, 1, 0, true}, c3, false});
+  r.observe_utc_anchor(tot(v.source, service, 70000, {1000, 1, 0, true}, c3, false));
   r.observe_clock_relation(
       {v.source, service, 70000, {6223, 10, 0, true}, {6225, 10, 0, true}, c3});
   check_contradicted(query(a.get()));
-  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c4, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {1000, 1, 0, true}, c4, false));
   r.observe_clock_relation(
       {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c4});
   check_contradicted(query(a.get()));
@@ -598,7 +603,7 @@ static void intersecting_interval_keeps_assumed() {
   auto v = query(a.get());
   auto service = assume_base(a.get());
   auto c2 = v.continuity_identity + 2;
-  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c2, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {1000, 1, 0, true}, c2, false));
   r.observe_clock_relation(
       {v.source, service, 50000, {6228, 10, 0, true}, {6230, 10, 0, true}, c2});
   check_assumed_bounded(query(a.get()));
@@ -611,7 +616,7 @@ static void degraded_assumed_is_not_contradicted() {
   auto service = assume_base(a.get());
   auto c2 = v.continuity_identity + 2;
   r.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
-  r.observe_tot({v.source, service, 60000, {1000, 1, 0, true}, c2, false});
+  r.observe_utc_anchor(tot(v.source, service, 60000, {1000, 1, 0, true}, c2, false));
   r.observe_clock_relation(
       {v.source, service, 60000, {6223, 10, 0, true}, {6225, 10, 0, true}, c2});
   auto o = query(a.get());
@@ -625,8 +630,8 @@ static uint64_t head_again(KirinoAnalysis *a, KirinoServiceID service) {
   auto v = query(a);
   auto head = (v.origin_identity << 32) | 5;
   r.observe_head_media(
-      {v.source, service, 100, 42, {v.source, 0x101}, 1, 0, {100, 10, 0, true}, head, true});
-  r.observe_tot({v.source, service, 500, {100, 1, 0, true}, head, true});
+      {v.source, service, ts(100, 42), {v.source, 0x101}, 1, 0, {100, 10, 0, true}, head, true});
+  r.observe_utc_anchor(tot(v.source, service, 500, {100, 1, 0, true}, head, true));
   return head;
 }
 
@@ -655,9 +660,9 @@ static void head_verified_replaces_assumed_once() {
   replace_with_head(a.get(), service);
   auto o = query(a.get());
   check_head_verified(o);
-  CHECK(!r.accepts_unanchored_tot());
+  CHECK(!r.accepts_unanchored_anchor());
   auto c2 = v.continuity_identity + 2;
-  r.observe_tot({v.source, service, 90000, {1000, 1, 0, true}, c2, false});
+  r.observe_utc_anchor(tot(v.source, service, 90000, {1000, 1, 0, true}, c2, false));
   r.observe_clock_relation(
       {v.source, service, 90000, {7223, 10, 0, true}, {7225, 10, 0, true}, c2});
   auto after = query(a.get());
@@ -782,8 +787,7 @@ static void head_replaced_publication_keeps_head_revalidation() {
   // A head re-read in yet another interval does not move the verified interval.
   a->ts()->recording_origin.observe_head_media({v.source,
                                                 service,
-                                                100,
-                                                42,
+                                                ts(100, 42),
                                                 {v.source, 0x101},
                                                 1,
                                                 0,
@@ -793,11 +797,11 @@ static void head_replaced_publication_keeps_head_revalidation() {
   CHECK_EQ(query(a.get()).continuity_identity, verified.continuity_identity);
   auto b = seeded(a.get(), p.get());
   auto &next = b->ts()->recording_origin;
-  CHECK(!next.accepts_unanchored_tot());
+  CHECK(!next.accepts_unanchored_anchor());
   next.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
   CHECK_EQ(query(b.get()).precision, KIRINO_RECORDING_PRECISION_DEGRADED);
   auto c9 = (v.origin_identity << 32) | 9;
-  next.observe_tot({v.source, service, 500, {100, 1, 0, true}, c9, false});
+  next.observe_utc_anchor(tot(v.source, service, 500, {100, 1, 0, true}, c9, false));
   next.observe_clock_relation({v.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, c9});
   check_head_verified(query(b.get()));
 }
@@ -815,7 +819,7 @@ static void assumed_publication_carries_its_anchor() {
   auto &next = b->ts()->recording_origin;
   next.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
   auto c9 = (v.origin_identity << 32) | 9;
-  next.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c9, false});
+  next.observe_utc_anchor(tot(v.source, service, 50000, {1000, 1, 0, true}, c9, false));
   next.observe_clock_relation(
       {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c9});
   check_assumed_bounded(query(b.get()));
@@ -836,7 +840,7 @@ static void assumed_late_elapsed_within_limit() {
   auto v = query(a.get());
   auto service = seek_after_head(a.get());
   auto c1 = v.continuity_identity + 1;
-  r.observe_tot({v.source, service, 50000, {100000, 1, 0, true}, c1, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {100000, 1, 0, true}, c1, false));
   r.observe_clock_relation(
       {v.source, service, 50000, {720100, 10, 0, true}, {720102, 10, 0, true}, c1});
   auto o = query(a.get());
@@ -855,7 +859,7 @@ static void assumed_late_elapsed_without_limit_is_unavailable() {
   auto v = query(a.get());
   auto service = seek_after_head(a.get());
   auto c1 = v.continuity_identity + 1;
-  r.observe_tot({v.source, service, 50000, {100000, 1, 0, true}, c1, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {100000, 1, 0, true}, c1, false));
   r.observe_clock_relation(
       {v.source, service, 50000, {720100, 10, 0, true}, {720102, 10, 0, true}, c1});
   CHECK(!query(a.get()).estimated_utc.valid);
@@ -877,7 +881,7 @@ static void assumed_late_elapsed_across_wrap_within_limit() {
   auto v = query(a.get());
   auto service = seek_after_head(a.get(), {36000, 1, 0, true});
   auto c1 = v.continuity_identity + 1;
-  r.observe_tot({v.source, service, 50000, {100000, 1, 0, true}, c1, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {100000, 1, 0, true}, c1, false));
   r.observe_clock_relation(
       {v.source, service, 50000, {125562823, 10000, 0, true}, {125564823, 10000, 0, true}, c1});
   auto o = query(a.get());
@@ -897,7 +901,7 @@ static void second_seed_replaces_first() {
   auto verified = publication(a.get());
   auto pending_source = seeded(a.get(), assumed.get(), false);
   CHECK_EQ(kirino_analysis_seed_recording_origin(pending_source.get(), verified.get()), KIRINO_OK);
-  CHECK(!pending_source->ts()->recording_origin.accepts_unanchored_tot());
+  CHECK(!pending_source->ts()->recording_origin.accepts_unanchored_anchor());
   // A pending publication has no head-verified reliability to hide stale assumed state.
   KirinoAnalysisConfig c{};
   c.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
@@ -910,7 +914,7 @@ static void second_seed_replaces_first() {
   CHECK(!kirino_recording_origin_view(pending.get())->estimated_utc.valid);
   auto b = seeded(a.get(), assumed.get(), false);
   CHECK_EQ(kirino_analysis_seed_recording_origin(b.get(), pending.get()), KIRINO_OK);
-  CHECK(!b->ts()->recording_origin.accepts_unanchored_tot());
+  CHECK(!b->ts()->recording_origin.accepts_unanchored_anchor());
 }
 
 static void malformed_head_relation_keeps_assumed() {
@@ -932,8 +936,8 @@ static void reobserved_assumed_anchor_holds_its_interval() {
   auto service = assume_base(a.get());
   auto c2 = v.continuity_identity + 2;
   r.lose_continuity(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
-  r.observe_tot({v.source, service, 50000, {1000, 1, 0, true}, c2, false});
-  r.observe_tot({v.source, service, 60000, {1001, 1, 0, true}, c2, false});
+  r.observe_utc_anchor(tot(v.source, service, 50000, {1000, 1, 0, true}, c2, false));
+  r.observe_utc_anchor(tot(v.source, service, 60000, {1001, 1, 0, true}, c2, false));
   r.observe_clock_relation(
       {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c2});
   check_assumed_bounded(query(a.get()));
@@ -956,7 +960,99 @@ static void stream_seek_without_policy_has_no_estimate() {
   CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_NONE);
 }
 
+static void utc_anchor_width_sets_bounds() {
+  auto a = analysis_clock();
+  auto &r = a->ts()->recording_origin;
+  auto v = query(a.get());
+  KirinoServiceID service{v.source, 42};
+  r.observe_head_media({v.source,
+                        service,
+                        ts(100, 42),
+                        {v.source, 0x101},
+                        1,
+                        0,
+                        {100, 10, 0, true},
+                        v.continuity_identity,
+                        true});
+  r.observe_utc_anchor({v.source,
+                        service,
+                        500,
+                        {100000000, 1000000, 0, true},
+                        {100250000, 1000000, 0, true},
+                        v.continuity_identity,
+                        true});
+  r.observe_clock_relation(
+      {v.source, service, 500, {223, 10, 0, true}, {225, 10, 0, true}, v.continuity_identity});
+  auto o = query(a.get());
+  CHECK_EQ(o.lower_utc.value, 87500000);
+  CHECK_EQ(o.upper_utc.value, 87950000);
+  CHECK_EQ(o.estimated_utc.value, 87725000);
+  CHECK(o.anchor_resolution.valid);
+  CHECK_EQ(o.anchor_resolution.epoch, 0u);
+  CHECK_EQ(o.anchor_resolution.timescale, 1000000);
+  CHECK_EQ(o.anchor_resolution.value, 250000);
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
+}
+
+// The same preparation as analysis_assumed, on a state that does not align timestamp cycles.
+static void without_timestamp_cycle(KirinoAnalysis *a, kirino::timing::RecordingOriginState &r) {
+  r.initialize(a->ts()->summary.observation, ts(100, 0), a->ts()->budget, {true, {}, false});
+}
+
+static void assumed_without_timestamp_cycle_rejects_negative() {
+  auto a = analysis_assumed();
+  auto v = query(a.get());
+  kirino::timing::RecordingOriginState r;
+  without_timestamp_cycle(a.get(), r);
+  KirinoServiceID service{v.source, 42};
+  auto c1 = v.continuity_identity + 1;
+  r.observe_head_media({v.source,
+                        service,
+                        ts(100, 42),
+                        {v.source, 0x101},
+                        1,
+                        0,
+                        {95443, 1, 0, true},
+                        v.continuity_identity,
+                        true});
+  r.lose_continuity(KIRINO_RECORDING_REASON_HEAD_MISSING);
+  r.observe_utc_anchor(tot(v.source, service, 50000, {2000, 1, 0, true}, c1, false));
+  r.observe_clock_relation(
+      {v.source, service, 50000, {1000, 10, 0, true}, {1002, 10, 0, true}, c1});
+  CHECK(!r.view().estimated_utc.valid);
+}
+
+static void assumed_without_timestamp_cycle_estimates_exactly() {
+  auto a = analysis_assumed();
+  auto v = query(a.get());
+  kirino::timing::RecordingOriginState r;
+  without_timestamp_cycle(a.get(), r);
+  KirinoServiceID service{v.source, 42};
+  auto c1 = v.continuity_identity + 1;
+  r.observe_head_media({v.source,
+                        service,
+                        ts(100, 42),
+                        {v.source, 0x101},
+                        1,
+                        0,
+                        {100, 10, 0, true},
+                        v.continuity_identity,
+                        true});
+  r.lose_continuity(KIRINO_RECORDING_REASON_HEAD_MISSING);
+  r.observe_utc_anchor(tot(v.source, service, 50000, {1000, 1, 0, true}, c1, false));
+  r.observe_clock_relation(
+      {v.source, service, 50000, {6223, 10, 0, true}, {6225, 10, 0, true}, c1});
+  const auto &o = r.view();
+  CHECK_EQ(o.lower_utc.value, 387500000);
+  CHECK_EQ(o.upper_utc.value, 388700000);
+  CHECK_EQ(o.estimated_utc.value, 388100000);
+  CHECK_EQ(o.reliability, KIRINO_RECORDING_RELIABILITY_CONTINUITY_ASSUMED);
+}
+
 int main() {
+  utc_anchor_width_sets_bounds();
+  assumed_without_timestamp_cycle_rejects_negative();
+  assumed_without_timestamp_cycle_estimates_exactly();
   second_seed_replaces_first();
   malformed_head_relation_keeps_assumed();
   reobserved_assumed_anchor_holds_its_interval();

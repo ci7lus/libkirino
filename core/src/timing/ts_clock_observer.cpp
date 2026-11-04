@@ -550,8 +550,14 @@ void ClockJournal::resolve_head_pts() {
                                     [&](const auto &t) { return t.pid == head_pts[i].pid; });
     if (track == tracks.begin() + track_count)
       continue;
-    analysis.recording_origin.observe_head_media({analysis.summary.observation.source, service, sid,
-                                                  tsid, track->id, count, head_pts[i].offset,
-                                                  micros(*out.pts_us), origin_continuity(), true});
+    analysis.recording_origin.observe_head_media({analysis.summary.observation.source,
+                                                  service,
+                                                  {KIRINO_TRANSPORT_TS, {.ts = {tsid, sid}}},
+                                                  track->id,
+                                                  count,
+                                                  head_pts[i].offset,
+                                                  micros(*out.pts_us),
+                                                  origin_continuity(),
+                                                  true});
   }
 }

@@ -279,15 +279,18 @@ void ClockJournal::utc(const std::shared_ptr<const SectionData> &section, uint64
   if (table == 0x73 &&
       ((origin && !origin_continuity_lost) ||
        analysis.recording_origin.view().estimated_utc.valid ||
-       analysis.recording_origin.accepts_unanchored_tot()) &&
-      !intervals.empty())
-    analysis.recording_origin.observe_tot(
-        {analysis.summary.observation.source,
-         service,
-         offset,
-         {std::get<kirino::si::TotSnapshot>(section->parsed).unix_time_seconds, 1, 0, true},
-         origin_continuity(),
-         origin && !origin_continuity_lost});
+       analysis.recording_origin.accepts_unanchored_anchor()) &&
+      !intervals.empty()) {
+    // A TOT names the second the section was sent in: [TOT, TOT + 1 s).
+    const auto seconds = std::get<kirino::si::TotSnapshot>(section->parsed).unix_time_seconds;
+    analysis.recording_origin.observe_utc_anchor({analysis.summary.observation.source,
+                                                  service,
+                                                  offset,
+                                                  {seconds, 1, 0, true},
+                                                  {seconds + 1, 1, 0, true},
+                                                  origin_continuity(),
+                                                  origin && !origin_continuity_lost});
+  }
   if (intervals.empty() || !intervals.back().state.has_pcr)
     return;
   std::optional<PCRPoint> left, right;

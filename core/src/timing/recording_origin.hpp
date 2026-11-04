@@ -14,8 +14,8 @@ struct Reservation;
 struct KirinoRecordingOrigin {
   std::atomic<size_t> references{1};
   KirinoRecordingOriginView view{};
-  KirinoTime anchor_utc{}, established_lower{}, established_upper{};
-  KirinoTime assumed_anchor_utc{};
+  KirinoTime anchor_utc{}, anchor_utc_upper{}, established_lower{}, established_upper{};
+  KirinoTime assumed_anchor_utc{}, assumed_anchor_utc_upper{};
   uint64_t assumed_anchor_offset = 0, assumed_anchor_continuity = 0;
   std::unique_ptr<kirino::analysis::Reservation> reservation;
   ~KirinoRecordingOrigin();
@@ -25,7 +25,7 @@ namespace kirino::timing {
 struct HeadMediaObservation {
   KirinoSourceID source;
   KirinoServiceID service;
-  uint16_t ts_service_id, ts_transport_stream_id;
+  KirinoServiceTransportView transport;
   KirinoTrackID track;
   size_t component_count;
   uint64_t physical_offset;
@@ -34,11 +34,12 @@ struct HeadMediaObservation {
   bool head_coverage;
 };
 
-struct TOTObservation {
+// The UTC at physical_offset lies in [utc_lower, utc_upper).
+struct UTCAnchorObservation {
   KirinoSourceID source;
   KirinoServiceID service;
   uint64_t physical_offset;
-  KirinoTime utc;
+  KirinoTime utc_lower, utc_upper;
   uint64_t continuity_identity;
   bool head_coverage;
 };
@@ -51,9 +52,11 @@ struct ClockRelation {
   uint64_t continuity_identity;
 };
 
+// timestamp_cycle aligns a relation to the 33-bit cycle nearest the media origin.
 struct AssumedContinuityPolicy {
   bool enabled = false;
   KirinoTime elapsed_limit{};
+  bool timestamp_cycle = true;
 };
 
 class RecordingOriginState {
@@ -76,11 +79,11 @@ class RecordingOriginState {
   };
 
   std::unique_ptr<HeadComponents> head_;
-  std::optional<TOTObservation> anchor_;
+  std::optional<UTCAnchorObservation> anchor_;
   std::optional<ClockRelation> relation_;
   std::optional<uint64_t> revalidated_continuity_;
   KirinoTime established_lower_{}, established_upper_{};
-  std::optional<TOTObservation> candidate_, assumed_anchor_;
+  std::optional<UTCAnchorObservation> candidate_, assumed_anchor_;
   std::optional<uint64_t> candidate_interval_;
   AssumedContinuityPolicy policy_;
   void resolve();
@@ -90,14 +93,14 @@ class RecordingOriginState {
 public:
   RecordingOriginState() = default;
   ~RecordingOriginState();
-  void initialize(KirinoObservationID, uint16_t, std::shared_ptr<analysis::Budget>,
-                  AssumedContinuityPolicy = {});
-  bool accepts_unanchored_tot() const noexcept;
+  void initialize(KirinoObservationID, KirinoServiceTransportView,
+                  std::shared_ptr<analysis::Budget>, AssumedContinuityPolicy = {});
+  bool accepts_unanchored_anchor() const noexcept;
 
   const KirinoRecordingOriginView &view() const noexcept { return view_; }
 
   void observe_head_media(const HeadMediaObservation &);
-  void observe_tot(const TOTObservation &);
+  void observe_utc_anchor(const UTCAnchorObservation &);
   void observe_clock_relation(const ClockRelation &);
   void lose_continuity(KirinoRecordingOriginReason);
   void seed(const KirinoRecordingOrigin &);

@@ -110,8 +110,8 @@ actor BroadcastEventCoordinator {
     if task == nil {
       task = Task { [weak self] in
         while !Task.isCancelled {
-          guard await self?.tick() == true else { break }
-          try? await Task.sleep(for: .milliseconds(10))
+          guard let interval = await self?.tick() else { break }
+          try? await Task.sleep(for: interval)
         }
       }
     }
@@ -195,10 +195,13 @@ actor BroadcastEventCoordinator {
     value.reasons = reasons
     return BroadcastGap(value)
   }
-  private func tick() async -> Bool {
+  /// Returns the delay before the next tick, or nil when the loop ends. Events wait
+  /// for their presentation position, so only pending events need the short interval;
+  /// newly observed events are still ahead of presentation after the idle interval.
+  private func tick() async -> Duration? {
     guard !entries.isEmpty, let control, let clock else {
       task = nil
-      return false
+      return nil
     }
     let needsClock = entries.values.contains {
       !$0.mailbox.isCancelled && !$0.mailbox.requiresResynchronization
@@ -272,6 +275,7 @@ actor BroadcastEventCoordinator {
         entry.mailbox.enqueue(.gap(Self.gap(reasons)))
       }
     }
-    return true
+    let waiting = entries.values.contains { !$0.timeline.pending.isEmpty }
+    return waiting ? .milliseconds(10) : .milliseconds(100)
   }
 }

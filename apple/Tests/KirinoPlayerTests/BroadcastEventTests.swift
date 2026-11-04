@@ -10,7 +10,14 @@ final class BroadcastEventTests: XCTestCase, @unchecked Sendable {
     private let lock = NSLock()
     private var value: BroadcastPresentationClock
     init(_ value: BroadcastPresentationClock) { self.value = value }
-    func current() -> BroadcastPresentationClock { lock.withLock { value } }
+    private var reads = 0
+    var readCount: Int { lock.withLock { reads } }
+    func current() -> BroadcastPresentationClock {
+      lock.withLock {
+        reads += 1
+        return value
+      }
+    }
     func advanceOffset() { lock.withLock { value.sourceOffset = UInt64.max } }
     func replace(_ clock: BroadcastPresentationClock) { lock.withLock { value = clock } }
   }
@@ -189,6 +196,23 @@ final class BroadcastEventTests: XCTestCase, @unchecked Sendable {
       return XCTFail("wait quota not reclaimed")
     }
     mailbox.cancel()
+  }
+
+  func testIdleSubscriptionReadsClockSparingly() async throws {
+    let fixture = try BroadcastFixture()
+    let control = fixture.control()
+    try fixture.configure(.init(information: [.catalog, .events]), control: control)
+    try fixture.headers()
+    let box = ClockBox(try await nativeClock(fixture, control: control))
+    let coordinator = BroadcastEventCoordinator()
+    let subscription = try await coordinator.subscribe(
+      control, epoch: 3, clock: { box.current() })
+    try await Task.sleep(for: .milliseconds(500))
+    let reads = box.readCount
+    await subscription.cancel()
+    control.disable()
+    XCTAssertGreaterThan(reads, 0)
+    XCTAssertLessThanOrEqual(reads, 10, "idle subscription polled the presentation clock")
   }
 
   func testAtomicBaselineDoesNotReplayHistoricalOperations() async throws {

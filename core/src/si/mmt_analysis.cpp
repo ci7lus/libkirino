@@ -389,6 +389,19 @@ struct MMTState::Impl {
   std::optional<uint64_t> head_anchor_revision;
   bool candidate_closed = false;
 
+  // What decided the last unknown candidate projection: the journal revision
+  // and the sample's leap fields and NTP era. A later sample that agrees on all
+  // of them projects the same way, since descriptor offsets cannot overflow it.
+  struct CandidateAttempt {
+    uint64_t revision;
+    uint8_t leap;
+    int64_t correction;
+    bool era;
+    bool operator==(const CandidateAttempt &) const = default;
+  };
+
+  std::optional<CandidateAttempt> candidate_attempt;
+
   explicit Impl(KirinoAnalysisConfig c, std::shared_ptr<Budget> shared)
       : config(normalize(c)), budget(shared ? std::move(shared) : std::make_shared<Budget>(config)),
         owner(std::make_unique<Reservation>(
@@ -531,6 +544,8 @@ struct MMTState::Impl {
       return;
     head_anchor_revision = clocks->revision();
     const auto projected = clocks->project(*head_anchor, head_anchor->begin_us);
+    // A contradicting journal is reported; an unresolved one stays pending.
+    recording_origin.observe_mapping_conflict(projected.state == KIRINO_PROJECTION_AMBIGUOUS);
     if (projected.state != KIRINO_PROJECTION_KNOWN)
       return;
     const auto e = std::move(head_anchor);
@@ -609,6 +624,7 @@ void MMTState::observe_recording_continuity(const mmt::Sample &sample, const mmt
                      d.discontinuities > a.recording_discontinuities);
   if (acquisition != a.recording_acquisition) {
     a.candidate_closed = false;
+    a.candidate_attempt.reset();
     a.head_first.reset();
     a.head_anchor.reset();
   }
@@ -652,14 +668,21 @@ void MMTState::observe_recording_head(const std::shared_ptr<const KirinoClockEvi
 
 void MMTState::observe_recording_sample(const KirinoClockEvidence &e) {
   auto &a = *impl;
-  a.recording_origin.observe_service(
-      e.point.service, Impl::transport(e),
-      std::get<std::shared_ptr<const timing::MMTClockRoot>>(e.source));
+  if (!a.recording_origin.view().head_coverage && !a.recording_origin.transport_owner())
+    a.recording_origin.observe_service(
+        e.point.service, Impl::transport(e),
+        std::get<std::shared_ptr<const timing::MMTClockRoot>>(e.source));
   if (a.candidate_closed || a.head_anchor || !a.clocks ||
       !a.recording_origin.accepts_unanchored_anchor() ||
       e.point.media_observation.acquisition_epoch != a.recording_acquisition ||
       e.native_epoch != a.recording_native)
     return;
+  const auto &p = e.point.value.mmt;
+  const Impl::CandidateAttempt attempt{a.clocks->revision(), p.leap_indicator,
+                                       p.applied_leap_correction, bool(p.pts.ntp32_32 >> 63)};
+  if (a.candidate_attempt == attempt)
+    return;
+  a.candidate_attempt = attempt;
   const auto projected = a.clocks->project(e, e.begin_us);
   if (projected.state != KIRINO_PROJECTION_KNOWN)
     return;

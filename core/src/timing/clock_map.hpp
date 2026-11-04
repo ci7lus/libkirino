@@ -136,7 +136,6 @@ struct KirinoProgramProjection {
   std::shared_ptr<const kirino::timing::PFPublication> publication;
   std::shared_ptr<const KirinoClockEvidence> evidence;
   std::shared_ptr<const KirinoClockEvidence> media_scope_evidence;
-  std::shared_ptr<const kirino::timing::MMTClockRoot> recording_origin_keys;
   uint64_t media_native_epoch = 0;
   std::shared_ptr<const kirino::timing::MMTClockHistory> mmt_history;
   std::shared_ptr<const kirino::timing::MMTPFPublication> mmt_publication;

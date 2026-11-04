@@ -1023,8 +1023,10 @@ SeekWire seek_wire(Later kind = Later::plain, bool head_ntp = false) {
   append(w.head, filler());
   append(w.later, signal(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0, 2, true));
   append(w.later, mpt(2, anchor_seconds + 5, 9));
-  // The later samples are access units of one MPU: a changed MPT would change
-  // the track configuration, which is itself a break in the interval.
+  // The later samples are access units of one MPU. The track configuration
+  // ignores MPU timestamps, but in this fixture the TLV parser marks the first
+  // sample of an MPU named only by an updated MPT as discontinuous, which
+  // starts a new native epoch: a break in the interval.
   switch (kind) {
   case Later::plain:
     append(w.later, ntp((anchor_seconds + 4) << 32));
@@ -1095,8 +1097,15 @@ KirinoRecordingOriginView seek_after_seed(Later kind, bool assume, bool read_hea
     CHECK(!partial.estimated_utc.valid);
   }
   second.seek(w.head.size());
-  for (unsigned i = 0; i < reads; ++i)
+  for (unsigned i = 0; i < reads; ++i) {
     second.next();
+    // The first sample after the seek is read before any NTP receipt.
+    if (kind == Later::unknown_first && !i) {
+      const auto before = second.origin();
+      CHECK(!before.estimated_utc.valid);
+      CHECK(before.state != KIRINO_RECORDING_ORIGIN_ESTIMATED);
+    }
+  }
   const auto v = second.origin();
   CHECK(v.reason != KIRINO_RECORDING_REASON_CONFLICT);
   return v;
@@ -1188,12 +1197,145 @@ void seeded_seek_matches_contiguous_head_estimate() {
   check_matches(seek_after_seed(Later::plain, true, false), contiguous_head_estimate());
 }
 
-void seeded_worker_partial_head_does_not_conflict() {
+void seeded_worker_complete_one_track_head_does_not_conflict() {
   check_matches(seek_after_seed(Later::plain, true, true), contiguous_head_estimate());
+}
+
+// One MPT with a video and an audio asset of the selected service. The audio
+// MPU starts 0.1 s after the video one, so the video head is the media origin.
+constexpr uint64_t video_anchor = (anchor_seconds << 32) | 0x80000000,
+                   audio_anchor = (anchor_seconds << 32) | 0x9999999a;
+
+Bytes av_mpt(uint64_t video, uint64_t audio, uint8_t version, uint32_t mpu) {
+  Bytes video_descriptors;
+  mmt_fixture::descriptor(video_descriptors, 0x8011, {0, 0});
+  mmt_fixture::timing_descriptors(video_descriptors, mpu, 60000, 4, video);
+  Bytes audio_descriptors;
+  mmt_fixture::descriptor(audio_descriptors, 0x8011, {0x01, 0x10});
+  mmt_fixture::descriptor(audio_descriptors, 0x8014,
+                          {0xf3, 3, 1, 0x10, 0x11, 0xff, 0x5f, 'j', 'p', 'n'});
+  mmt_fixture::timing_descriptors(audio_descriptors, mpu, 60000, 4, audio);
+  Bytes body{0xfc, 2, 0, 101, 0, 0, 2};
+  mmt_fixture::asset(body, 0xf300, "hev1", video_descriptors);
+  mmt_fixture::asset(body, 0xf310, "mp4a", audio_descriptors);
+  Bytes table{0x20, version};
+  mmt_fixture::append_u16(table, body.size());
+  append(table, body);
+  return signal(mmt_package_fixture::pa(table), 0x8000, version);
+}
+
+// The first video access unit of MPU 1: a delimiter and an IDR slice, closed by
+// the next unit's delimiter.
+Bytes video_head() {
+  Bytes wire;
+  uint32_t sequence = 0;
+  for (const Bytes &nal :
+       {Bytes{0, 0, 0, 2, 0x46, 1}, Bytes{0, 0, 0, 3, 0x26, 1, 0xac}, Bytes{0, 0, 0, 2, 0x46, 1}}) {
+    ++sequence;
+    append(wire, mmt_evidence_fixture::compressed(
+                     1, 0x61,
+                     mmt_fixture::mmtp_packet(0xf300, sequence, 100U << 16, sequence == 1,
+                                              mmt_fixture::mpu_payload(1, nal))));
+  }
+  return wire;
+}
+
+SeekWire av_seek_wire(bool head_ntp = false) {
+  SeekWire w;
+  append(w.head, signal(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0, 1, true));
+  append(w.head, av_mpt(video_anchor, audio_anchor, 8, 1));
+  if (head_ntp)
+    append(w.head, ntp(anchor_seconds << 32));
+  // The later audio head comes first in source order.
+  append(w.head, media(1));
+  append(w.head, video_head());
+  append(w.head, filler());
+  // After the seek, audio alone gives the candidate.
+  append(w.later, signal(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0, 2, true));
+  append(w.later,
+         av_mpt(video_anchor + (UINT64_C(5) << 32), audio_anchor + (UINT64_C(5) << 32), 9, 2));
+  append(w.later, ntp((anchor_seconds + 4) << 32));
+  append(w.later, media(2, true, 2));
+  append(w.later, media(3, false, 2));
+  append(w.later, filler(8192));
+  return w;
+}
+
+// The seek worker reads only the audio head, which is not the earliest
+// component, before it seeks: an incomplete head neither conflicts with nor
+// replaces the seeded origin.
+void seeded_worker_partial_head_does_not_conflict() {
+  KirinoRecordingOriginView contiguous{};
+  {
+    auto id = source_identity();
+    Worker c(joined(av_seek_wire(true)), id.get());
+    c.next();
+    CHECK(!c.origin().head_coverage);
+    c.next();
+    contiguous = c.origin();
+    CHECK_EQ(contiguous.reliability, KIRINO_RECORDING_RELIABILITY_HEAD_VERIFIED);
+  }
+  auto id = source_identity();
+  const auto w = av_seek_wire();
+  Origin seed{nullptr, kirino_recording_origin_release};
+  {
+    Worker first(w.head, id.get());
+    first.next();
+    first.next();
+    seed = first.publication();
+  }
+  const auto seeded = *kirino_recording_origin_view(seed.get());
+  CHECK(seeded.head_coverage);
+  CHECK(seeded.media_origin.valid);
+  CHECK(!seeded.estimated_utc.valid);
+  CHECK_EQ(seeded.media_origin.value, contiguous.media_origin.value);
+  Worker second(joined(w), id.get(), true, seed.get());
+  KirinoPacket *packet = nullptr;
+  CHECK_EQ(kirino_demux_next(second.demux.get(), &packet), KIRINO_OK);
+  CHECK_EQ(kirino_packet_view(packet)->codec, KIRINO_CODEC_AAC_LATM);
+  kirino_packet_release(packet);
+  const auto partial = second.origin();
+  CHECK(partial.reason != KIRINO_RECORDING_REASON_CONFLICT);
+  CHECK(!partial.estimated_utc.valid);
+  CHECK(partial.media_origin.valid);
+  CHECK_EQ(partial.media_origin.value, seeded.media_origin.value);
+  second.seek(w.head.size());
+  second.next();
+  second.next();
+  const auto v = second.origin();
+  CHECK(v.reason != KIRINO_RECORDING_REASON_CONFLICT);
+  CHECK_EQ(v.media_origin.value, seeded.media_origin.value);
+  check_matches(v, contiguous);
 }
 
 void only_first_projectable_sample_per_epoch() {
   check_matches(seek_after_seed(Later::unknown_first, true, false, 3), contiguous_head_estimate());
+}
+
+// A contradicting clock journal is reported on the pending head, as before the
+// analysis took over the head estimate.
+void ambiguous_head_projection_reports_conflict() {
+  auto wire = headers();
+  append(wire, ntp((anchor_seconds << 32) | 0x80000000));
+  append(wire, ntp((anchor_seconds << 32) | 0x7fffffff));
+  append(wire, media());
+  input_test::pad_tlv(wire);
+  fixture::MemorySource memory(wire);
+  auto source = memory.source();
+  KirinoDemux *opened = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, nullptr, &opened), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(opened, kirino_demux_destroy);
+  KirinoPacket *packet = nullptr;
+  CHECK_EQ(kirino_demux_next(opened, &packet), KIRINO_OK);
+  kirino_packet_release(packet);
+  KirinoClockPublication *raw = nullptr;
+  CHECK_EQ(kirino_demux_clock_publication(opened, &raw), KIRINO_OK);
+  const auto o = *kirino_clock_publication_recording_origin(raw);
+  kirino_clock_publication_release(raw);
+  CHECK(o.head_coverage);
+  CHECK(!o.estimated_utc.valid);
+  CHECK_EQ(o.state, KIRINO_RECORDING_ORIGIN_PENDING);
+  CHECK_EQ(o.reason, KIRINO_RECORDING_REASON_CONFLICT);
 }
 
 void mmt_seek_without_policy_has_no_estimate() {
@@ -1355,8 +1497,12 @@ int main(int argc, char **argv) {
              {"head_ntp_after_head_sample_resolves", head_ntp_after_head_sample_resolves},
              {"seeded_seek_matches_contiguous_head_estimate",
               seeded_seek_matches_contiguous_head_estimate},
+             {"seeded_worker_complete_one_track_head_does_not_conflict",
+              seeded_worker_complete_one_track_head_does_not_conflict},
              {"seeded_worker_partial_head_does_not_conflict",
               seeded_worker_partial_head_does_not_conflict},
+             {"ambiguous_head_projection_reports_conflict",
+              ambiguous_head_projection_reports_conflict},
              {"only_first_projectable_sample_per_epoch", only_first_projectable_sample_per_epoch},
              {"mmt_seek_without_policy_has_no_estimate", mmt_seek_without_policy_has_no_estimate},
              {"mmt_discontinuity_drops_the_candidate", mmt_discontinuity_drops_the_candidate},

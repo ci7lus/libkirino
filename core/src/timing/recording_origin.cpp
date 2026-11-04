@@ -201,6 +201,20 @@ void RecordingOriginState::observe_service(KirinoServiceID service,
   changed();
 }
 
+void RecordingOriginState::observe_mapping_conflict(bool conflicting) {
+  if (!reservation_ || view_.estimated_utc.valid || !view_.media_origin.valid)
+    return;
+  const bool reported = view_.state == KIRINO_RECORDING_ORIGIN_PENDING &&
+                        view_.reason == KIRINO_RECORDING_REASON_CONFLICT;
+  if (conflicting == reported)
+    return;
+  view_.state = KIRINO_RECORDING_ORIGIN_PENDING;
+  view_.reason = conflicting        ? KIRINO_RECORDING_REASON_CONFLICT
+                 : view_.has_anchor ? KIRINO_RECORDING_REASON_MAPPING_PENDING
+                                    : KIRINO_RECORDING_REASON_NO_UTC_ANCHOR;
+  changed();
+}
+
 void RecordingOriginState::observe_head_media(const HeadMediaObservation &o) {
   if (!reservation_ || o.source.value != view_.source.value || !o.head_coverage ||
       o.transport.kind != view_.transport.kind || !same_service(view_.service, o.service) ||

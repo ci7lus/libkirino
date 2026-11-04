@@ -113,6 +113,9 @@ public:
   void observe_service(KirinoServiceID, KirinoServiceTransportView,
                        std::shared_ptr<const void> transport_owner);
   void observe_head_media(const HeadMediaObservation &);
+  // Whether the clock mapping for a pending head anchor contradicts itself;
+  // only an origin without an estimate reports it.
+  void observe_mapping_conflict(bool conflicting);
   void observe_utc_anchor(const UTCAnchorObservation &);
   void observe_clock_relation(const ClockRelation &);
   void lose_continuity(KirinoRecordingOriginReason);

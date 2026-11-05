@@ -19,11 +19,12 @@ State *active = nullptr;
 
 class Fake final : public kd::Backend {
   State &state;
+  const KDOutputRate rate;
   std::deque<CVPixelBufferRef> pending;
   bool draining = false;
 
 public:
-  explicit Fake(State &s) : state(s) { ++state.backends; }
+  Fake(State &s, KDOutputRate r) : state(s), rate(r) { ++state.backends; }
 
   ~Fake() override {
     for (auto b : pending)
@@ -31,12 +32,16 @@ public:
     --state.backends;
   }
 
+  unsigned outputs(KDFieldOrder order) const noexcept override {
+    return order == KD_PROGRESSIVE || rate == KD_OUTPUT_PER_FRAME ? 1 : 2;
+  }
+
   KDStatus send(const KDFrame &f) override {
     if (state.fault == Fault::Send) {
       state.fault = Fault::None;
       return KD_FAILED;
     }
-    for (int n = 0; n < (f.order == KD_PROGRESSIVE ? 1 : 2); ++n)
+    for (unsigned n = 0; n < outputs(f.order); ++n)
       pending.push_back(CVPixelBufferRetain(f.buffer));
     return KD_OK;
   }
@@ -104,7 +109,7 @@ Processor create(State &s, const KDConfig *config = nullptr) {
 void capacity() {
   State state;
   auto f = input(state), next = input(state);
-  KDConfig config{2, CVPixelBufferGetDataSize(f.buffer)};
+  KDConfig config{2, CVPixelBufferGetDataSize(f.buffer), {}};
   auto p = create(state, &config);
   CHECK_EQ(kd_send(p.get(), &f), KD_OK);
   auto refs = CFGetRetainCount(next.buffer);
@@ -135,7 +140,7 @@ void variable_stride_byte_limit() {
   size_t cap = 0;
   for (int n = 0; n < 4; ++n)
     cap += CVPixelBufferGetDataSize(frames[n].buffer);
-  KDConfig config{32, cap};
+  KDConfig config{32, cap, {}};
   auto p = create(state, &config);
   for (int n = 0; n < 4; ++n)
     CHECK_EQ(kd_send(p.get(), &frames[n]), KD_OK);
@@ -217,14 +222,60 @@ void drain_retry_blocks_send() {
   out.clear();
   CHECK_EQ(state.resources, 0);
 }
+
+void per_frame_reserves_one_slot() {
+  for (auto rate : {KD_OUTPUT_PER_FIELD, KD_OUTPUT_PER_FRAME}) {
+    State state;
+    auto f = input(state);
+    KDConfig config{1, CVPixelBufferGetDataSize(f.buffer), {KD_ALGORITHM_YADIF, rate}};
+    auto p = create(state, &config);
+    CHECK_EQ(kd_send(p.get(), &f), rate == KD_OUTPUT_PER_FRAME ? KD_OK : KD_LIMIT);
+    CFRelease(f.buffer);
+    p.reset();
+    CHECK_EQ(state.resources, 0);
+  }
+}
+
+void reset_keeps_method() {
+  State state;
+  KDConfig config{0, 0, {KD_ALGORITHM_YADIF, KD_OUTPUT_PER_FRAME}};
+  auto p = create(state, &config);
+  kd_reset(p.get(), 0);
+  auto f = input(state);
+  CHECK_EQ(kd_send(p.get(), &f), KD_OK);
+  CHECK_EQ(kd_drain(p.get()), KD_OK);
+  auto output = drain_outputs(p.get());
+  CHECK_EQ(output.size(), 1);
+  const auto *v = kd_output_view(output[0].get());
+  CHECK_EQ(CMTimeCompare(v->pts, f.pts), 0);
+  CHECK_EQ(CMTimeCompare(v->duration, f.duration), 0);
+  CFRelease(f.buffer);
+  p.reset();
+  output.clear();
+  CHECK_EQ(state.resources, 0);
+}
+
+void unknown_method() {
+  State state;
+  active = &state;
+  KDConfig algorithm{}, rate{};
+  algorithm.method.algorithm = static_cast<KDAlgorithm>(9);
+  rate.method.rate = static_cast<KDOutputRate>(7);
+  for (auto *config : {&algorithm, &rate}) {
+    auto *p = reinterpret_cast<KDProcessor *>(&state);
+    CHECK_EQ(kd_create(config, &p), KD_INVALID);
+    CHECK(!p);
+    CHECK_EQ(state.backends, 0);
+  }
+}
 } // namespace
 
 namespace kd {
-std::unique_ptr<Backend> make_backend() {
+std::unique_ptr<Backend> make_backend(const KDMethod &method) {
   CHECK(active);
   if (active->fault == Fault::Create)
     throw std::runtime_error("synthetic create failure");
-  return std::make_unique<Fake>(*active);
+  return std::make_unique<Fake>(*active, method.rate);
 }
 } // namespace kd
 
@@ -239,7 +290,10 @@ int main() {
              {"drain_failure", [] { failure(Fault::Drain); }},
              {"early_end", [] { failure(Fault::EarlyEnd); }},
              {"reset_create", reset_and_create_failure},
-             {"drain_retry", drain_retry_blocks_send}}) {
+             {"drain_retry", drain_retry_blocks_send},
+             {"per_frame_slots", per_frame_reserves_one_slot},
+             {"reset_keeps_method", reset_keeps_method},
+             {"unknown_method", unknown_method}}) {
       try {
         f();
         std::cout << "PASS " << name << '\n';

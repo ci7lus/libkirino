@@ -19,8 +19,26 @@ typedef struct {
   KDFieldOrder order;
 } KDFrame;
 
+/* Each algorithm selects a backend. */
+typedef enum { KD_ALGORITHM_YADIF } KDAlgorithm;
+
+/* Outputs for one interlaced input. Progressive input always produces one
+ * output covering its own interval. */
+typedef enum {
+  KD_OUTPUT_PER_FIELD, /* Two outputs, each covering half the input interval. */
+  KD_OUTPUT_PER_FRAME  /* One output covering the whole input interval, built
+                          from the first field. */
+} KDOutputRate;
+
+typedef struct {
+  KDAlgorithm algorithm;
+  KDOutputRate rate;
+} KDMethod;
+
+/* Zero values select 32 output slots, 128 MiB and YADIF per field. */
 typedef struct {
   size_t max_pending_frames, max_pending_bytes;
+  KDMethod method;
 } KDConfig;
 typedef struct KDProcessor KDProcessor;
 typedef struct KDOutput KDOutput;
@@ -31,7 +49,9 @@ typedef struct KDOutput KDOutput;
  * Dimensions, pixel format, color, SAR, aperture or chroma-location changes
  * return UNSUPPORTED without consuming the input. Reset history, then resend.
  * PTS and positive duration must be numeric; unknown duration is INVALID.
- * The Metal backend requires IOSurface-backed NV12 in video or full range. */
+ * The Metal backend requires IOSurface-backed NV12 in video or full range.
+ * An unknown method is INVALID and creates nothing. The method is fixed for the
+ * processor; reset keeps it. */
 KDStatus kd_create(const KDConfig *, KDProcessor **);
 KDStatus kd_send(KDProcessor *, const KDFrame *);
 KDStatus kd_receive(KDProcessor *, KDOutput **);

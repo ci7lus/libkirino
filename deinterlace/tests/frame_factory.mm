@@ -50,9 +50,9 @@ std::vector<OwnedOutput> drain_outputs(KDProcessor *processor) {
   throw std::runtime_error("output drain did not terminate");
 }
 
-std::vector<OwnedOutput> collect(const std::vector<KDFrame> &input) {
+std::vector<OwnedOutput> collect(const std::vector<KDFrame> &input, const KDConfig *config) {
   KDProcessor *raw = nullptr;
-  CHECK_EQ(kd_create(nullptr, &raw), KD_OK);
+  CHECK_EQ(kd_create(config, &raw), KD_OK);
   std::unique_ptr<KDProcessor, decltype(&kd_destroy)> processor(raw, kd_destroy);
   for (auto &frame : input)
     CHECK_EQ(kd_send(raw, &frame), KD_OK);

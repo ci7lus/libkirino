@@ -35,19 +35,19 @@ struct Interval {
 
 struct KDProcessor {
   enum class Phase { Accepting, Draining, Failed };
-  std::unique_ptr<kd::Backend> backend = kd::make_backend();
+  KDConfig config;
+  std::unique_ptr<kd::Backend> backend = kd::make_backend(config.method);
   std::list<Interval> intervals;
-  KDConfig limits;
   Phase phase = Phase::Accepting;
   bool epoch_set = false;
   size_t pending_bytes = 0;
   uint64_t epoch = 0;
 
-  explicit KDProcessor(const KDConfig *config) : limits(config ? *config : KDConfig{}) {
-    if (!limits.max_pending_frames)
-      limits.max_pending_frames = 32;
-    if (!limits.max_pending_bytes)
-      limits.max_pending_bytes = 128 * 1024 * 1024;
+  explicit KDProcessor(const KDConfig &accepted) : config(accepted) {
+    if (!config.max_pending_frames)
+      config.max_pending_frames = 32;
+    if (!config.max_pending_bytes)
+      config.max_pending_bytes = 128 * 1024 * 1024;
   }
 
   void fail() noexcept {
@@ -73,14 +73,31 @@ template <class F> KDStatus boundary(KDProcessor *processor, F &&operation) noex
 }
 
 bool numeric(CMTime time) { return CMTIME_IS_NUMERIC(time) && time.timescale > 0; }
+
+bool known(const KDMethod &method) {
+  bool algorithm = false, rate = false;
+  switch (method.algorithm) {
+  case KD_ALGORITHM_YADIF:
+    algorithm = true;
+  }
+  switch (method.rate) {
+  case KD_OUTPUT_PER_FIELD:
+  case KD_OUTPUT_PER_FRAME:
+    rate = true;
+  }
+  return algorithm && rate;
+}
 } // namespace
 
 extern "C" KDStatus kd_create(const KDConfig *config, KDProcessor **output) {
   if (!output)
     return KD_INVALID;
   *output = nullptr;
+  auto accepted = config ? *config : KDConfig{};
+  if (!known(accepted.method))
+    return KD_INVALID;
   return boundary(nullptr, [&] {
-    *output = new KDProcessor(config);
+    *output = new KDProcessor(accepted);
     return KD_OK;
   });
 }
@@ -119,23 +136,26 @@ extern "C" KDStatus kd_send(KDProcessor *p, const KDFrame *input) {
     if (format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
         format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
       return KD_UNSUPPORTED;
-    size_t outputs = input->order == KD_PROGRESSIVE ? 1 : 2;
+    size_t outputs = p->backend->outputs(input->order);
     size_t bytes = CVPixelBufferGetDataSize(input->buffer);
     if (!bytes)
       return KD_UNSUPPORTED;
-    if (outputs > p->limits.max_pending_frames ||
-        p->intervals.size() > p->limits.max_pending_frames - outputs ||
-        bytes > p->limits.max_pending_bytes ||
-        p->pending_bytes > p->limits.max_pending_bytes - bytes)
+    if (outputs > p->config.max_pending_frames ||
+        p->intervals.size() > p->config.max_pending_frames - outputs ||
+        bytes > p->config.max_pending_bytes ||
+        p->pending_bytes > p->config.max_pending_bytes - bytes)
       return KD_LIMIT;
     auto retained = std::make_shared<Input>(*input, bytes);
     std::list<Interval> pending;
-    auto half = input->order == KD_PROGRESSIVE ? input->duration
-                                               : CMTimeMultiplyByRatio(input->duration, 1, 2);
-    pending.push_back({retained, input->pts, half});
-    if (outputs == 2)
-      pending.push_back(
-          {retained, CMTimeAdd(input->pts, half), CMTimeSubtract(input->duration, half)});
+    auto start = input->pts, rest = input->duration;
+    for (size_t n = 1; n <= outputs; ++n) {
+      auto part = n == outputs
+                      ? rest
+                      : CMTimeMultiplyByRatio(input->duration, 1, static_cast<int32_t>(outputs));
+      pending.push_back({retained, start, part});
+      start = CMTimeAdd(start, part);
+      rest = CMTimeSubtract(rest, part);
+    }
     auto status = p->backend->send(*input);
     if (status == KD_FAILED)
       p->fail();
@@ -208,7 +228,7 @@ extern "C" void kd_reset(KDProcessor *p, uint64_t epoch) {
     p->backend.reset();
     p->intervals.clear();
     p->pending_bytes = 0;
-    p->backend = kd::make_backend();
+    p->backend = kd::make_backend(p->config.method);
     p->phase = KDProcessor::Phase::Accepting;
     p->epoch = epoch;
     p->epoch_set = true;

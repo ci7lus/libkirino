@@ -13,7 +13,16 @@ struct Inputs {
   }
 };
 
-static void cadence(const std::vector<KDFieldOrder> &orders, bool nonuniform = false) {
+static const KDConfig per_field{0, 0, {KD_ALGORITHM_YADIF, KD_OUTPUT_PER_FIELD}};
+static const KDConfig per_frame{0, 0, {KD_ALGORITHM_YADIF, KD_OUTPUT_PER_FRAME}};
+
+static size_t outputs_per_input(KDFieldOrder order, const KDConfig *config) {
+  bool frame = config && config->method.rate == KD_OUTPUT_PER_FRAME;
+  return order == KD_PROGRESSIVE || frame ? 1 : 2;
+}
+
+static void cadence(const std::vector<KDFieldOrder> &orders, bool nonuniform = false,
+                    const KDConfig *config = nullptr) {
   Inputs input;
   CMTime end = CMTimeMake(0, 30000);
   for (size_t i = 0; i < orders.size(); ++i) {
@@ -21,14 +30,14 @@ static void cadence(const std::vector<KDFieldOrder> &orders, bool nonuniform = f
     input.frames.push_back(make_frame(64, 48, end, duration, orders[i]));
     end = CMTimeAdd(end, duration);
   }
-  auto output = collect(input.frames);
+  auto output = collect(input.frames, config);
   size_t count = 0;
   for (auto order : orders)
-    count += order == KD_PROGRESSIVE ? 1 : 2;
+    count += outputs_per_input(order, config);
   CHECK_EQ(output.size(), count);
   size_t n = 0;
   for (auto &f : input.frames) {
-    auto fields = f.order == KD_PROGRESSIVE ? 1 : 2;
+    auto fields = outputs_per_input(f.order, config);
     auto duration = fields == 1 ? f.duration : CMTimeMultiplyByRatio(f.duration, 1, 2);
     auto pts = f.pts;
     for (int i = 0; i < fields; ++i) {
@@ -43,7 +52,7 @@ static void cadence(const std::vector<KDFieldOrder> &orders, bool nonuniform = f
   CHECK_EQ(CMTimeCompare(CMTimeAdd(last->pts, last->duration), end), 0);
 }
 
-static void field_order() {
+static void field_order(const KDConfig *config = nullptr) {
   for (int scenario = 0; scenario < 3; ++scenario) {
     Inputs input;
     for (int n = 0; n < 3; ++n) {
@@ -59,16 +68,17 @@ static void field_order() {
       CVPixelBufferUnlockBaseAddress(f.buffer, 0);
       input.frames.push_back(f);
     }
-    auto outputs = collect(input.frames);
-    CHECK_EQ(outputs.size(), 6);
+    auto outputs = collect(input.frames, config);
+    auto per_input = outputs_per_input(KD_TOP_FIRST, config);
+    CHECK_EQ(outputs.size(), 3 * per_input);
     for (size_t n = 0; n < outputs.size(); ++n) {
       auto *v = kd_output_view(outputs[n].get());
       CHECK_EQ(CVPixelBufferLockBaseAddress(v->buffer, kCVPixelBufferLock_ReadOnly),
                kCVReturnSuccess);
       auto *p = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(v->buffer, 0));
       auto stride = CVPixelBufferGetBytesPerRowOfPlane(v->buffer, 0);
-      auto order = input.frames[n / 2].order;
-      int parity = (n % 2) ^ (order == KD_BOTTOM_FIRST);
+      auto order = input.frames[n / per_input].order;
+      int parity = (n % per_input) ^ (order == KD_BOTTOM_FIRST);
       auto observed = p[(10 + parity) * stride + 16];
       if (observed != (parity ? 200 : 40))
         throw std::runtime_error(
@@ -130,7 +140,17 @@ int main() {
              {"single_frame_eof", [] { cadence({KD_TOP_FIRST}); }},
              {"nonuniform_mixed",
               [] { cadence({KD_TOP_FIRST, KD_PROGRESSIVE, KD_BOTTOM_FIRST}, true); }},
-             {"field_order", field_order},
+             {"field_order", [] { field_order(); }},
+             {"interlaced_3_per_field",
+              [] { cadence({KD_TOP_FIRST, KD_TOP_FIRST, KD_TOP_FIRST}, false, &per_field); }},
+             {"interlaced_3_per_frame",
+              [] { cadence({KD_TOP_FIRST, KD_TOP_FIRST, KD_TOP_FIRST}, false, &per_frame); }},
+             {"progressive_3_per_frame",
+              [] { cadence({KD_PROGRESSIVE, KD_PROGRESSIVE, KD_PROGRESSIVE}, false, &per_frame); }},
+             {"single_frame_eof_per_frame", [] { cadence({KD_TOP_FIRST}, false, &per_frame); }},
+             {"nonuniform_mixed_per_frame",
+              [] { cadence({KD_TOP_FIRST, KD_PROGRESSIVE, KD_BOTTOM_FIRST}, true, &per_frame); }},
+             {"field_order_per_frame", [] { field_order(&per_frame); }},
              {"retained_pixels", retained_pixels_stay_unchanged}}) {
       try {
         f();

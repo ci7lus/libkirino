@@ -128,7 +128,23 @@ void descriptors(AVFrame *frame, CVPixelBufferRef buffer) {
     CFRelease(value);
 }
 
+struct Cadence {
+  const char *mode;
+  unsigned interlaced_outputs;
+};
+
+Cadence yadif_cadence(KDOutputRate rate) {
+  switch (rate) {
+  case KD_OUTPUT_PER_FIELD:
+    return {"send_field", 2};
+  case KD_OUTPUT_PER_FRAME:
+    return {"send_frame", 1};
+  }
+  throw std::logic_error("unaccepted KD output rate");
+}
+
 class FFmpegBackend final : public Backend {
+  const Cadence cadence;
   AVBufferRef *device = nullptr;
   AVBufferRef *frames = nullptr;
   AVFilterGraph *graph = nullptr;
@@ -186,9 +202,9 @@ class FFmpegBackend final : public Backend {
     require(status);
     require(avfilter_init_str(source, nullptr));
     AVFilterContext *filter = nullptr;
+    auto arguments = std::string("mode=") + cadence.mode + ":parity=auto:deint=interlaced";
     require(avfilter_graph_create_filter(&filter, avfilter_get_by_name("yadif_videotoolbox"),
-                                         "yadif", "mode=send_field:parity=auto:deint=interlaced",
-                                         nullptr, graph));
+                                         "yadif", arguments.c_str(), nullptr, graph));
     require(avfilter_graph_create_filter(&sink, avfilter_get_by_name("buffersink"), "output",
                                          nullptr, nullptr, graph));
     require(avfilter_link(source, 0, filter, 0));
@@ -198,6 +214,13 @@ class FFmpegBackend final : public Backend {
   }
 
 public:
+  explicit FFmpegBackend(KDOutputRate rate) : cadence(yadif_cadence(rate)) {}
+
+  // deint=interlaced passes a progressive picture through once in either mode.
+  unsigned outputs(KDFieldOrder order) const noexcept override {
+    return order == KD_PROGRESSIVE ? 1 : cadence.interlaced_outputs;
+  }
+
   ~FFmpegBackend() override {
     avfilter_graph_free(&graph);
     av_buffer_unref(&frames);
@@ -301,5 +324,11 @@ public:
 };
 } // namespace
 
-std::unique_ptr<Backend> make_backend() { return std::make_unique<FFmpegBackend>(); }
+std::unique_ptr<Backend> make_backend(const KDMethod &method) {
+  switch (method.algorithm) {
+  case KD_ALGORITHM_YADIF:
+    return std::make_unique<FFmpegBackend>(method.rate);
+  }
+  throw std::logic_error("unaccepted KD algorithm");
+}
 } // namespace kd

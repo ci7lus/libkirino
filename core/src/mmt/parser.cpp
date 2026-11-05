@@ -791,9 +791,24 @@ struct Parser::Impl final : aribtlv::Sink {
     });
     if (configuration_changed && configuration_changes == UINT64_MAX)
       throw api::Error{KIRINO_LIMIT};
-    // A track leaving the inventory ends only its own timing state. The
-    // remaining tracks continue on the same timeline, so the common native
-    // epoch does not advance; route and context loss below still retire it.
+    // A track leaving the inventory ends only its own timing state while
+    // another A/V track continues the timeline. When none continues, as when
+    // another encoder replaces every asset, the removed tracks retire the
+    // clock so the new tracks start a new native epoch. Route and context loss
+    // below still retire it.
+    const bool av_continues = std::any_of(rows.begin(), rows.end(), [&](const Row &old) {
+      return av(old) && std::any_of(updated.begin(), updated.end(), [&](const auto &row) {
+               return row.configuration->data.description.track.value ==
+                      old.configuration->data.description.track.value;
+             });
+    });
+    if (!av_continues)
+      for (const auto &old : rows)
+        if (std::none_of(updated.begin(), updated.end(), [&](const auto &row) {
+              return row.configuration->data.description.track.value ==
+                     old.configuration->data.description.track.value;
+            }))
+          require(clock.retire(old.clock));
     prepared->commit();
     if (configuration_changed)
       ++configuration_changes;

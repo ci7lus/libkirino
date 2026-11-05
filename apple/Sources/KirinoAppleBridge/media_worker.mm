@@ -286,6 +286,25 @@ static KirinoStatus kd_status(KDStatus status) {
   return KIRINO_IO_ERROR;
 }
 
+static std::optional<KDMethod> kd_method(KirinoAppleDeinterlace mode) {
+  std::optional<KDAlgorithm> algorithm;
+  std::optional<KDOutputRate> rate;
+  switch (mode.algorithm) {
+  case KIRINO_APPLE_DEINTERLACE_YADIF:
+    algorithm = KD_ALGORITHM_YADIF;
+  }
+  switch (mode.output) {
+  case KIRINO_APPLE_DEINTERLACE_PER_FIELD:
+    rate = KD_OUTPUT_PER_FIELD;
+    break;
+  case KIRINO_APPLE_DEINTERLACE_PER_FRAME:
+    rate = KD_OUTPUT_PER_FRAME;
+  }
+  if (!algorithm || !rate)
+    return std::nullopt;
+  return KDMethod{*algorithm, *rate};
+}
+
 struct VideoInterval {
   CMTime start, end;
   KirinoTrackID track;
@@ -678,7 +697,7 @@ struct KirinoAppleWorker {
       nullptr, kirino_apple_video_converter_destroy};
   Owned<KirinoAppleVideoScaler, kirino_apple_video_scaler_destroy> video_scaler{
       nullptr, kirino_apple_video_scaler_destroy};
-  KDConfig kd_limits{8, 128 * 1024 * 1024};
+  KDConfig kd_config{8, 128 * 1024 * 1024, {}};
   bool kd_draining = false, kd_ended = false;
   bool kd_format_reset = false, pending_retried = false;
   std::deque<VideoInterval> intervals;
@@ -1300,7 +1319,7 @@ struct KirinoAppleWorker {
     }
     if (!kd) {
       KDProcessor *raw = nullptr;
-      auto status = kd_create(&kd_limits, &raw);
+      auto status = kd_create(&kd_config, &raw);
       if (status != KD_OK)
         return kd_status(status);
       kd.reset(raw);
@@ -1774,7 +1793,7 @@ struct KirinoAppleWorker {
           intervals.clear();
           kd_format_reset = kd_draining = kd_ended = false;
         }
-        if (intervals.size() >= kd_limits.max_pending_frames)
+        if (intervals.size() >= kd_config.max_pending_frames)
           return KIRINO_AGAIN;
         auto status = kd_send(kd.get(), &pending_video);
         if (status == KD_UNSUPPORTED && !pending_retried) {
@@ -2169,7 +2188,11 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
       return KIRINO_INVALID_DATA;
     if (config.minimum_video_height > 2160 || (config.minimum_video_height && !config.video_budget))
       return KIRINO_INVALID_DATA;
+    const auto method = kd_method(config.deinterlace);
+    if (!method)
+      return KIRINO_INVALID_DATA;
     auto worker = std::make_unique<KirinoAppleWorker>(std::move(prepared));
+    worker->kd_config.method = *method;
     KirinoAppleVideoConverter *converter = nullptr;
     auto converter_status = kirino_apple_video_converter_create(config.video_budget, &converter);
     if (converter_status != KIRINO_OK)
@@ -2205,9 +2228,9 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
     if (config.max_packet_count)
       worker->lane_packet_count = config.max_packet_count;
     if (config.max_kd_frames)
-      worker->kd_limits.max_pending_frames = config.max_kd_frames;
+      worker->kd_config.max_pending_frames = config.max_kd_frames;
     if (config.max_kd_bytes)
-      worker->kd_limits.max_pending_bytes = config.max_kd_bytes;
+      worker->kd_config.max_pending_bytes = config.max_kd_bytes;
     KirinoDemux *demux = nullptr;
     auto demux_config = config.demux;
     const auto ready = preparation_state(*worker->opening);

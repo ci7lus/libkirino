@@ -46,6 +46,20 @@ typedef struct {
   uint64_t track_revision;
 } KirinoAppleSeekStart;
 
+typedef enum { KIRINO_APPLE_DEINTERLACE_YADIF } KirinoAppleDeinterlaceAlgorithm;
+
+typedef enum {
+  KIRINO_APPLE_DEINTERLACE_PER_FIELD,
+  KIRINO_APPLE_DEINTERLACE_PER_FRAME
+} KirinoAppleDeinterlaceOutput;
+
+/* Zero is YADIF with one output per field. Progressive video is never
+ * deinterlaced. */
+typedef struct {
+  KirinoAppleDeinterlaceAlgorithm algorithm;
+  KirinoAppleDeinterlaceOutput output;
+} KirinoAppleDeinterlace;
+
 typedef struct {
   KirinoDemuxConfig demux;
   KirinoDecodeConfig decode;
@@ -64,6 +78,8 @@ typedef struct {
   /* Zero uses the demux recovery allowance for position lookup. */
   uint32_t seek_lookup_milliseconds;
   size_t max_kd_frames, max_kd_bytes;
+  /* Fixed for the worker. Unknown values fail open with INVALID_DATA. */
+  KirinoAppleDeinterlace deinterlace;
   size_t max_video_packet_bytes, max_audio_packet_bytes, max_packet_count;
   KirinoCaptionBudget *caption_budget; /* Borrowed at open; worker retains. */
   uint32_t minimum_video_height;       /* Zero preserves decoded output dimensions. */
@@ -102,7 +118,8 @@ typedef struct {
   uint64_t epoch, format_id, audio_revision, video_revision;
   size_t byte_count;
   /* Worker-scoped video identity, stable through offer retries. Audio is zero.
-   * Output index is 0 for progressive, 1/2 for deinterlaced fields. */
+   * Output index is 0 for a picture that was not deinterlaced, otherwise its
+   * 1-based output within the decoded frame: 1 and 2 per field, 1 per frame. */
   uint64_t video_sample_serial, video_frame_serial;
   uint8_t video_output_index;
   KirinoSourcePosition source_position;

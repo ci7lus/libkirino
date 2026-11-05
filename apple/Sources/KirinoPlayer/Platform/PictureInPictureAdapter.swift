@@ -809,7 +809,8 @@ struct PictureInPictureSeekReceipt: Sendable {
       }
     }
     private func refresh(notifyingPossible: Bool = false) async {
-      let snapshot = await session.pictureInPicturePlaybackSnapshot()
+      let active = system.isPictureInPictureActive
+      let snapshot = await session.pictureInPicturePlaybackSnapshot(observingVideo: active)
       guard !invalidated, bindingGate.isValid, callbacks.isCurrent() else { return }
       guard snapshot.hasSource, snapshot.sourceIncarnation == sourceIncarnation else {
         callbacks.event(self, .failed(.cancelled))
@@ -825,8 +826,7 @@ struct PictureInPictureSeekReceipt: Sendable {
         return
       }
       if let failure = observationGate.check(
-        active: system.isPictureInPictureActive,
-        submitted: snapshot.submittedVideo, observed: snapshot.observedVideo)
+        active: active, submitted: snapshot.submittedVideo, observed: snapshot.observedVideo)
       {
         callbacks.event(self, .failed(failure))
         return

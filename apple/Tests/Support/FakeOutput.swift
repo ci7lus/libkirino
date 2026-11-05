@@ -81,8 +81,10 @@ import IOSurface
     return observePresentation(output: output)
   }
   private var observationRevision: UInt64 = 0
+  private(set) var pipObservationCount = 0
   func observePresentation(output: CaptionOutputID) -> OutputPresentation {
     observationRevision &+= 1
+    if output == .pictureInPicture { pipObservationCount += 1 }
     return OutputPresentation(
       clock: currentTime,
       pixelBuffer: (output == .normal ? displayedSample : pipDisplayedSample).flatMap {

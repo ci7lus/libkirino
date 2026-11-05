@@ -52,6 +52,18 @@ import XCTest
     inputAssertEqual(await session.state, .paused)
     await session.stop()
   }
+  func testInactivePiPSnapshotSkipsTheDisplayedFrameCopy() async throws {
+    let (backend, _, session) = try await preparedPausedSession()
+    await session.setInlinePresentationVisible(false)
+    XCTAssertNotNil(backend.pipDisplayedSample)
+    let before = backend.pipObservationCount
+    let skipped = await session.pictureInPicturePlaybackSnapshot(observingVideo: false)
+    XCTAssertFalse(skipped.observedVideo)
+    XCTAssertEqual(backend.pipObservationCount, before)
+    _ = await session.pictureInPicturePlaybackSnapshot()
+    XCTAssertGreaterThan(backend.pipObservationCount, before)
+    await session.stop()
+  }
   private func preparedPausedSession() async throws -> (FakeOutput, AppleOutput, PlaybackSession) {
     let backend = FakeOutput()
     backend.autoComplete = true

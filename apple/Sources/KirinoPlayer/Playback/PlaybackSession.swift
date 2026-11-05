@@ -1036,7 +1036,11 @@ public actor PlaybackSession {
     await setPictureInPicturePrepared(false)
     _ = await output.attachPictureInPicture(nil, binding: nil)
   }
-  func pictureInPicturePlaybackSnapshot() async -> PictureInPicturePlaybackSnapshot {
+  /// The displayed PiP frame is observed only when asked, because reading it copies the
+  /// frame from the renderer and only an active PiP window checks it.
+  func pictureInPicturePlaybackSnapshot(observingVideo: Bool = true) async
+    -> PictureInPicturePlaybackSnapshot
+  {
     let token = generation
     let incarnation = sourceIncarnation
     let timeline = epoch
@@ -1044,9 +1048,12 @@ public actor PlaybackSession {
     let hasFrozen = await pipBranch.hasFrozen
     let failure = await pipBranch.lastFailure
     let submitted = await pipBranch.submittedEnd.isNumeric
-    let observed = await pipBranch.observation()
     let hasObserved: Bool
-    if case .available = observed { hasObserved = true } else { hasObserved = false }
+    if observingVideo, case .available = await pipBranch.observation() {
+      hasObserved = true
+    } else {
+      hasObserved = false
+    }
     let coherent = token == generation && incarnation == sourceIncarnation && timeline == epoch
     let range = PictureInPictureRange.make(
       hasContent: coherent && source != nil

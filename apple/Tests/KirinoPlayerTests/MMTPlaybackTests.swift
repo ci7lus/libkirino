@@ -332,6 +332,35 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  // While decoded 8K output waits for the clock, audio is read about 2.7 s
+  // ahead and compressed video queues behind it. At this recording's
+  // ~73 Mbit/s that backlog must not reset the video decoder.
+  func testBS8KCompressedVideoBacklogKeepsTheDecoder() async throws {
+    let url = fixture.deletingLastPathComponent().appendingPathComponent("bs8k-multichannel.mmts")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "8K fixture missing")
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let session = await PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+    _ = try await session.prepare(PlaybackSourceContext(.file(url)))
+    try await session.play()
+    // The first packet loss in the recording is near 6.5 s.
+    var observation = await session.observation()
+    let deadline = Date().addingTimeInterval(60)
+    while Date() < deadline, observation.state != .failed,
+      !observation.position.valid
+        || observation.position.value < 5 * Int64(observation.position.timescale)
+    {
+      try await Task.sleep(for: .milliseconds(100))
+      observation = await session.observation()
+    }
+    XCTAssertNotEqual(observation.state, .failed)
+    XCTAssertGreaterThanOrEqual(
+      observation.position.value, 5 * Int64(observation.position.timescale))
+    XCTAssertEqual(observation.limitsReached, 0)
+    await session.stop()
+  }
+
   func testBS8KQualifiedRecordingOrigin() async throws {
     let url = fixture.deletingLastPathComponent().appendingPathComponent("bs8k-multichannel.mmts")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "8K fixture missing")

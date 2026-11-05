@@ -310,81 +310,10 @@ static void native_allocation_refusal(const HEVCFixture &fixture) {
   CHECK_EQ(frames, 3u);
 }
 
-// A track whose configuration revision changes without a discontinuity keeps
-// its codec references and pending output; only the revision label moves on.
-static void continuation(const HEVCFixture &fixture) {
-  KirinoDecodeConfig config{};
-  config.epoch = 7;
-  KirinoDecoder *raw = nullptr;
-  CHECK_EQ(kirino_decoder_create(&fixture.track, &config, &raw, nullptr), KIRINO_OK);
-  Decoder decoder(raw, kirino_decoder_destroy);
-  CHECK_EQ(kirino_decoder_send(raw, fixture.packets.front().get()), KIRINO_OK);
-  KirinoFrame *early = nullptr;
-  CHECK_EQ(kirino_decoder_receive(raw, &early), KIRINO_AGAIN);
-
-  auto next = fixture.track;
-  next.configuration_revision = 2;
-  for (auto changed : {&KirinoTrackView::time_base_den, &KirinoTrackView::time_base_num}) {
-    auto other = next;
-    other.*changed += 1;
-    CHECK_EQ(kirino_decoder_continue(raw, &other), KIRINO_INVALID_DATA);
-  }
-  auto other = next;
-  other.codec = KIRINO_CODEC_H264;
-  CHECK_EQ(kirino_decoder_continue(raw, &other), KIRINO_INVALID_DATA);
-  other = next;
-  other.id.value += 1;
-  CHECK_EQ(kirino_decoder_continue(raw, &other), KIRINO_INVALID_DATA);
-  other = next;
-  other.configuration_revision = 0;
-  CHECK_EQ(kirino_decoder_continue(raw, &other), KIRINO_INVALID_DATA);
-  CHECK_EQ(kirino_decoder_send(raw, fixture.packets[1].get()), KIRINO_OK);
-
-  CHECK_EQ(kirino_decoder_continue(raw, &next), KIRINO_OK);
-  CHECK_EQ(kirino_decoder_send(raw, fixture.packets[2].get()), KIRINO_INVALID_DATA);
-  std::vector<std::unique_ptr<KirinoPacket>> later;
-  for (size_t i = 2; i < fixture.packets.size(); ++i) {
-    auto &packet = *later.emplace_back(std::make_unique<KirinoPacket>());
-    packet.native = av_packet_clone(fixture.packets[i]->native);
-    CHECK(packet.native);
-    packet.view = fixture.packets[i]->view;
-    packet.view.configuration_revision = 2;
-  }
-  std::vector<int64_t> pts;
-  auto receive = [&] {
-    for (;;) {
-      KirinoFrame *frame = nullptr;
-      auto status = kirino_decoder_receive(raw, &frame);
-      if (status == KIRINO_AGAIN || status == KIRINO_END)
-        return;
-      CHECK_EQ(status, KIRINO_OK);
-      const auto &v = *kirino_frame_view(frame);
-      CHECK_EQ(v.epoch, 7u);
-      CHECK_EQ(v.pts.epoch, 7u);
-      pts.push_back(av_rescale_q(v.source_pts.value, {1, v.source_pts.timescale}, {1, 60000}));
-      kirino_frame_release(frame);
-    }
-  };
-  for (const auto &packet : later) {
-    CHECK_EQ(kirino_decoder_send(raw, packet.get()), KIRINO_OK);
-    receive();
-  }
-  CHECK_EQ(kirino_decoder_drain(raw), KIRINO_OK);
-  receive();
-  CHECK_EQ(pts.size(), fixture.packets.size());
-  for (size_t i = 1; i < pts.size(); ++i)
-    CHECK_EQ(pts[i] - pts[i - 1], 1001);
-  std::cout << "HEVC continuation kept " << pts.size() << " frames across a revision\n";
-}
-
 int main(int argc, char **argv) {
   if (argc < 2 || argc > 3)
     return 2;
   HEVCFixture fixture(argv[1]);
-  if (argc == 3 && std::string(argv[2]) == "continue") {
-    continuation(fixture);
-    return 0;
-  }
   if (argc == 3 && std::string(argv[2]) == "allocation") {
     native_allocation_refusal(fixture);
     return 0;

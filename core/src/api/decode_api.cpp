@@ -99,12 +99,6 @@ void kirino_decoder_reset(KirinoDecoder *d, uint64_t epoch) {
     d->reset(epoch);
 }
 
-KirinoStatus kirino_decoder_continue(KirinoDecoder *d, const KirinoTrackView *track) {
-  if (!d || !track)
-    return KIRINO_INVALID_DATA;
-  return d->continue_track(*track);
-}
-
 void kirino_decoder_destroy(KirinoDecoder *d) { delete d; }
 
 KirinoStatus kirino_frame_audio_mix(const KirinoFrame *f, KirinoAudioMix *out) {

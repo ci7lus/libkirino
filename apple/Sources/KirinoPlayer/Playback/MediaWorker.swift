@@ -233,9 +233,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         opened = .failure(error)
       }
       await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-        // A dispatch block keeps its enqueuer's QoS as an override while it runs,
-        // so the run loop gets its own thread whose QoS it can lower.
-        let thread = Thread { [self] in
+        queue.async { [self] in
           defer {
             events.cancel()
             continuation.resume()
@@ -297,10 +295,6 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                   dvrContext: failure.diagnostic.dvrContext)))
           }
         }
-        thread.name = "org.libkirino.media-worker"
-        thread.qualityOfService =
-          QualityOfService(rawValue: Int(qos_class_self().rawValue)) ?? .default
-        thread.start()
       }
     }
     lock.unlock()
@@ -548,16 +542,6 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       var capabilities = prepared.capabilities(for: opened.raw, format: format, time: time)
       let summary = copyCatalog(catalog, capabilities: capabilities)
       kirino_media_catalog_release(catalog)
-      // The run loop owns its thread until the input ends. A live input
-      // can open before its PMT, so every catalog revision chooses again.
-      let callerQoS = qos_class_self()
-      func schedule(for catalog: PlaybackCatalog) {
-        let efficient = Self.efficientDecoding(
-          videoCodecs: catalog.tracks.filter { $0.kind == .video }.map(\.codec))
-        let target = efficient ? QOS_CLASS_UTILITY : callerQoS
-        if qos_class_self() != target { pthread_set_qos_class_self_np(target, 0) }
-      }
-      schedule(for: summary)
       var retainedSI: NativeSIInformation?
       var retainedClock: NativeCorrelation?
       var lastSummary = KirinoAcquisitionSummary()
@@ -819,7 +803,6 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           }
           let updated = copyCatalog(catalog, capabilities: capabilities)
           kirino_media_catalog_release(catalog)
-          schedule(for: updated)
           guard events.send(.catalog(updated, generation: generation)) else { return }
         }
         if let stats = captions?.stats, stats.rejected > rejectedCaptions {
@@ -992,12 +975,6 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     case KIRINO_LIMIT: .limit
     default: .failed(code: Int32(status.rawValue))
     }
-  }
-
-  /// Software MPEG-2 keeps up on efficiency cores, so its worker runs at utility QoS.
-  /// Other video, which can need performance cores, keeps the caller's QoS.
-  static func efficientDecoding(videoCodecs: [PlaybackTrack.Codec]) -> Bool {
-    !videoCodecs.isEmpty && videoCodecs.allSatisfy { $0 == .mpeg2 }
   }
 
   private func copyCatalog(_ catalog: OpaquePointer, capabilities: InputCapabilitySnapshot)

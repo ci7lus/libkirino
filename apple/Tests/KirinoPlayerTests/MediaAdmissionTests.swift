@@ -344,6 +344,20 @@ final class MediaAdmissionTests: XCTestCase {
     }
   }
 
+  // With two decoded 8K frames retained, the renderer holds no frame ahead
+  // of the displayed one and about a quarter of the pictures arrive late.
+  // Four frames play the BS8K broadcast without a drop.
+  func testDefaultOutputHistoryRetainsFour8KFrames() throws {
+    let limits = PlaybackLimits()
+    let frame = OwnedMedia(
+      sample: try SyntheticSamples.video(at: .zero), kind: .video, trackID: .fixture(100),
+      nativeEpoch: 1, formatID: 1, bytes: 7680 * 4320 * 3)
+    var history = OutputHistory(
+      maxFrames: limits.maxRetainedOutputFrames, maxBytes: limits.maxRetainedOutputBytes)
+    while case .available = history.admission(frame) { history.append(frame) }
+    XCTAssertGreaterThanOrEqual(history.samples.count, 4)
+  }
+
   func testFullVideoHistoryLeavesIndependentPCMAndGainCapacity() throws {
     let audio = OwnedMedia(
       sample: try SyntheticSamples.audio(at: .zero), kind: .audio, trackID: .fixture(101),

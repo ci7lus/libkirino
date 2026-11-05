@@ -76,6 +76,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private let lock = NSCondition()
   private let queue = DispatchQueue(label: "org.libkirino.media-worker")
   private let limits: PlaybackLimits
+  private let deinterlace: DeinterlaceMode
   private var captionBudget: CaptionBudget?
   private var minimumVideoHeight: UInt32 = 0
   private var videoImageBudget: VideoImageBudget?
@@ -99,8 +100,10 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private var informationRetry: (id: UUID, work: DispatchWorkItem)?
   private var informationRetryDeadline = InformationRetryDeadline()
   private var broadcastCommand: BroadcastCommand?
-  init(limits: PlaybackLimits = PlaybackLimits()) {
+  init(limits: PlaybackLimits = PlaybackLimits(), deinterlace: DeinterlaceMode = DeinterlaceMode())
+  {
     self.limits = limits
+    self.deinterlace = deinterlace
     events = WorkerEvents(limits: limits)
   }
   private var isCancelled: Bool { lock.withLock { cancelled } }
@@ -445,6 +448,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     config.decode.max_frame_bytes = limits.maxMediaBytes
     config.max_kd_frames = limits.maxKDFrames
     config.max_kd_bytes = limits.maxKDBytes
+    config.deinterlace = deinterlace.native
     if let seek {
       config.start_mode = KIRINO_APPLE_START_RECORDING_SEEK
       config.seek_preroll_milliseconds = limits.seekPrerollMilliseconds

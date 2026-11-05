@@ -10,6 +10,9 @@ private struct NativeVideo {
   let frame: UInt64
   let index: UInt8
 }
+@OutputActor private final class VideoDurations {
+  var values: [CMTime] = []
+}
 
 final class DeinterlaceModeTests: XCTestCase, @unchecked Sendable {
   private let perField = KirinoAppleDeinterlace()
@@ -107,5 +110,57 @@ final class DeinterlaceModeTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual(status, KIRINO_INVALID_DATA)
       XCTAssertNil(worker)
     }
+  }
+
+  func testEveryModeOpensANativeWorker() async throws {
+    for algorithm in DeinterlaceMode.Algorithm.allCases {
+      for output in DeinterlaceMode.Output.allCases {
+        let (status, worker, input) = try await open(
+          "p3-interlaced", DeinterlaceMode(algorithm, output: output).native)
+        if let worker { kirino_apple_worker_destroy(worker) }
+        withExtendedLifetime(input) {}
+        XCTAssertEqual(status, KIRINO_OK, "\(algorithm) \(output)")
+      }
+    }
+  }
+
+  @OutputActor func testSessionModeAppliesAcrossRecordingSeek() async throws {
+    let cases: [(DeinterlaceMode.Output, CMTime)] = [
+      (.perField, CMTime(value: 1001, timescale: 60000)),
+      (.perFrame, CMTime(value: 1001, timescale: 30000)),
+    ]
+    for (output, frameDuration) in cases {
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      let durations = VideoDurations()
+      backend.onVideoSample = { [weak backend] sample in
+        backend?.displayedSample = sample
+        backend?.currentTime = CMSampleBufferGetPresentationTimeStamp(sample)
+        durations.values.append(CMSampleBufferGetDuration(sample))
+      }
+      let mode = DeinterlaceMode(output: output)
+      let session = PlaybackSession(
+        output: AppleOutput(backend: backend),
+        workerFactory: { MediaWorker(deinterlace: mode) })
+      _ = try await session.prepare(
+        PlaybackSourceContext(.file(fixture("audio-delivery-interlaced"))))
+      try await session.play()
+      await waitForVideo(durations, after: 0)
+      await session.pause()
+      let beforeSeek = durations.values.count
+      _ = try await session.seek(toElapsed: PlaybackTime(value: 1000, timescale: 1000))
+      await waitForVideo(durations, after: beforeSeek)
+      await session.stop()
+      XCTAssertGreaterThan(beforeSeek, 0, "\(output)")
+      XCTAssertGreaterThan(durations.values.count, beforeSeek, "\(output) after seek")
+      XCTAssertTrue(
+        durations.values.allSatisfy { CMTimeCompare($0, frameDuration) == 0 },
+        "\(output) \(durations.values.prefix(4))")
+    }
+  }
+
+  @OutputActor private func waitForVideo(_ durations: VideoDurations, after count: Int) async {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while durations.values.count <= count, ContinuousClock.now < deadline { await Task.yield() }
   }
 }

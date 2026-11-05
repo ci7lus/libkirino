@@ -1772,7 +1772,11 @@ public actor PlaybackSession {
   private let eventStream: AsyncStream<PlaybackEvent>
   private let continuation: AsyncStream<PlaybackEvent>.Continuation
 
-  public init(connectionTimeout: Duration = .seconds(60)) async {
+  /// `deinterlace` is fixed for the session and applies to every playback it opens,
+  /// including recording seeks, live reconnection and DVR.
+  public init(
+    connectionTimeout: Duration = .seconds(60), deinterlace: DeinterlaceMode = DeinterlaceMode()
+  ) async {
     imageRenderer = { try ImageCapture.render($0, encoding: $1) }
     let chosen = PlaybackLimits(connectionTimeout: connectionTimeout)
     limits = chosen
@@ -1792,7 +1796,7 @@ public actor PlaybackSession {
       apply: { $0.apply(to: overlay, surface: surface) },
       coverIsReady: { surface.coverIsReady },
       didApply: { [invalidations = informationExecutor.invalidations] in invalidations.signal() })
-    workerFactory = { MediaWorker(limits: chosen) }
+    workerFactory = { MediaWorker(limits: chosen, deinterlace: deinterlace) }
     let stream = AsyncStream.makeStream(
       of: PlaybackEvent.self, bufferingPolicy: .bufferingNewest(32))
     eventStream = stream.stream

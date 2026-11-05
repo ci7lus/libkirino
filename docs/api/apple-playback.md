@@ -16,6 +16,21 @@ KirinoPlayerは共通のデマルチプレクサーとデコーダーをAppleの
 読み取りバイト数とメモリーにはそれぞれ上限があり、復帰処理の上限は5秒です。HTTP録画のシーク開始と時刻検索には`connectionTimeout`を使います。  
 セッションが所有するHTTP入力では、制限時間が60秒を超える場合、リクエストの無通信タイムアウトを延長します。短い場合はセッションの制限時間を使います。  
 再生の継続時間には上限を設けません。呼び出し側が渡した`LiveInputSession`は元の通信設定で動作し、再生セッション自身の準備には前述の時間制限が適用されます。  
+`PlaybackSession(deinterlace: DeinterlaceMode(output: .perFrame))`は、インターレースの1フレームにつき1枚の画像を出力します。  
+既定の`DeinterlaceMode()`では、YADIFがフィールドごとに出力するため、1080iを59.94 Hzで再生します。  
+`.perFrame`ではYADIFがフレームの最初のフィールドから画像を作り、フレームの全期間にわたって表示するため、1080iは29.97 Hzになります。  
+タイムスタンプや音声・映像の同期は変わりません。どちらのモードでもプログレッシブ映像には影響しません。  
+モードはセッションごとに固定され、録画のシーク、`pause()`後のライブ再接続、DVRを含め、そのセッションが開くすべての再生に適用されます。  
+モードを変更するには新しいセッションを作成してください。プラットフォームごとの既定値は設けていないため、アプリが選択します。
+
+```swift
+#if os(iOS)
+let deinterlace = DeinterlaceMode(output: .perFrame)
+#else
+let deinterlace = DeinterlaceMode()
+#endif
+let session = await PlaybackSession(connectionTimeout: .seconds(60), deinterlace: deinterlace)
+```
 
 録画では共通のApple同期器を使い、`setRate(_:)`で0.5倍から2.0倍まで設定できます。等速ではvarispeed、等速以外ではスペクトル方式の音程処理を使います。  
 ライブの倍速変更には対応していません。  

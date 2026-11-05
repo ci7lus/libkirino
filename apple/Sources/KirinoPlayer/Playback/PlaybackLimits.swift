@@ -11,10 +11,13 @@ struct PlaybackLimits: Sendable {
   let maxMediaBytes: Int
   /// Shared native video storage for one session: decoder backing,
   /// conversion, scaling and every retained copy. This is the memory bound.
-  /// The pending and retained byte totals admit two 8K images per lane and
-  /// are not scaled to the stream. Pending video is also limited to 31
-  /// frames and retained history to 256, so they hold about ten 4K frames
-  /// each, and history up to about eighty 1080 frames; all are charged here.
+  /// The pending total admits two 8K image envelopes per lane and retained
+  /// output three; neither is scaled to the stream. A 10-bit 8K frame is
+  /// smaller than an envelope, so output retains four of them: the displayed
+  /// frame and three ahead, which real-time 8K presentation needs. Pending
+  /// video is also limited to 31 frames and retained history to 256, so they
+  /// hold about ten and sixteen 10-bit 4K frames, and history up to about 128
+  /// 8-bit 1080 frames; all are charged here.
   let maxVideoBytes: Int
   let maxPendingMedia = 32
   var pendingBytesPerKind: Int { maxPendingBytes / 2 }
@@ -56,7 +59,7 @@ struct PlaybackLimits: Sendable {
     maxPrepareMilliseconds: UInt32 = 60000, maxRecoveryMilliseconds: UInt32 = 5000,
     maxRecoveryBytes: UInt64 = 8 * 1024 * 1024,
     maxRetainedOutputFrames: Int = 256,
-    maxRetainedOutputBytes: Int = 2 * Int(kirino_video_default_limits().max_image_bytes)
+    maxRetainedOutputBytes: Int = 3 * Int(kirino_video_default_limits().max_image_bytes)
   ) {
     precondition(
       maxCaptionDocumentBytes > 0 && maxCaptionSnapshots > 0 && maxCaptionImageBytes > 0

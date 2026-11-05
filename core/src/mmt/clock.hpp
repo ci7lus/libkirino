@@ -26,7 +26,7 @@ class Clock final {
 public:
   class TrackState {
     friend class Clock;
-    uint64_t epoch_ = 0, revision_ = 0;
+    uint64_t epoch_ = 0;
     int32_t timescale_ = 0;
     std::optional<SourcePoint> decode_;
     bool established_ = false;

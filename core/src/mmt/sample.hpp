@@ -29,7 +29,9 @@ struct UsedMpuDeclaration {
   uint64_t route_generation = 0;
   std::shared_ptr<const Reservation> reservation;
 };
-enum class DiscontinuityReason { none, initial_track, continuity_loss };
+// configuration_change: the provider kept the asset's MPU ordinal and timing
+// across an MPT update that changed only its declared configuration.
+enum class DiscontinuityReason { none, initial_track, continuity_loss, configuration_change };
 
 struct SourceTiming {
   uint64_t ntp = 0;
@@ -226,6 +228,8 @@ public:
     DiscontinuityReason discontinuity_reason = DiscontinuityReason::none;
     std::optional<uint64_t> continuity_loss_offset;
     uint64_t malformed_count = 0, discontinuity_count = 0;
+    // Inventory changes that removed or replaced an A/V track configuration.
+    uint64_t configuration_changes = 0;
     std::optional<Range> input_range;
     std::optional<uint64_t> parse_dependency_end;
     std::optional<SourceTiming> source_timing;

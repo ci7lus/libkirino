@@ -387,7 +387,7 @@ struct MMTState::Impl {
   // earliest reported head component, the head anchor waiting for an NTP
   // receipt, and whether this interval may still give an unanchored candidate.
   uint64_t recording_acquisition = 0, recording_native = 0, recording_malformed = 0,
-           recording_discontinuities = 0;
+           recording_discontinuities = 0, recording_configuration_changes = 0;
   std::shared_ptr<const KirinoClockEvidence> head_first, head_anchor;
   KirinoTime head_first_media{};
   bool head_rounded = false;
@@ -728,7 +728,8 @@ void MMTState::observe_recording_continuity(const mmt::Sample &sample, const mmt
   const bool lost =
       acquisition == a.recording_acquisition &&
       (native != a.recording_native || sample.header.malformed_count > a.recording_malformed ||
-       sample.header.discontinuity_count > a.recording_discontinuities);
+       sample.header.discontinuity_count > a.recording_discontinuities ||
+       sample.header.configuration_changes > a.recording_configuration_changes);
   if (acquisition != a.recording_acquisition) {
     a.candidate_closed = false;
     a.candidate_attempt.reset();
@@ -739,6 +740,7 @@ void MMTState::observe_recording_continuity(const mmt::Sample &sample, const mmt
   a.recording_native = native;
   a.recording_malformed = sample.header.malformed_count;
   a.recording_discontinuities = sample.header.discontinuity_count;
+  a.recording_configuration_changes = sample.header.configuration_changes;
   // Media time after a break is not continuous with the origin, so the
   // interval gives no unanchored candidate until the next acquisition.
   if (lost)

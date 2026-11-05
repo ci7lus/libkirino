@@ -380,16 +380,31 @@ static void reorder_and_distinct_scopes_do_not_share_old_anchors() {
   CHECK(requalified.pts.valid);
   CHECK(requalified.discontinuity);
   CHECK(requalified.epoch != unqualified.epoch);
+  // A configuration revision alone continues the timeline in decode order.
   configuration.revision = 2;
   auto reconfigured = timed_header(4004, 4004);
   CHECK_EQ(clock.observe(audio, configuration, reconfigured), KIRINO_OK);
-  CHECK(reconfigured.epoch != requalified.epoch);
-  CHECK(reconfigured.discontinuity);
+  CHECK_EQ(reconfigured.epoch, requalified.epoch);
+  CHECK(!reconfigured.discontinuity);
+  // A provider-carried configuration change is not a discontinuity either.
+  auto carried = timed_header(5005, 5005);
+  carried.discontinuity = true;
+  carried.discontinuity_reason = DiscontinuityReason::configuration_change;
+  CHECK_EQ(clock.observe(audio, configuration, carried), KIRINO_OK);
+  CHECK_EQ(carried.epoch, reconfigured.epoch);
+  CHECK(!carried.discontinuity);
+  // The same reason does not hide decode order going back.
+  auto regressed = timed_header(1001, 1001);
+  regressed.discontinuity = true;
+  regressed.discontinuity_reason = DiscontinuityReason::configuration_change;
+  CHECK_EQ(clock.observe(audio, configuration, regressed), KIRINO_OK);
+  CHECK(regressed.epoch != carried.epoch);
+  CHECK(regressed.discontinuity);
   configuration.service = {{121}, 2};
   Clock::TrackState another_service;
   auto other = timed_header(3003, 3003);
   CHECK_EQ(clock.observe(another_service, configuration, other), KIRINO_OK);
-  CHECK(other.epoch != reconfigured.epoch);
+  CHECK(other.epoch != regressed.epoch);
   CHECK(other.discontinuity);
   const auto retained = reconfigured;
   CHECK_EQ(clock.reset(), KIRINO_OK);

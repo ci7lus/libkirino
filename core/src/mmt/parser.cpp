@@ -126,6 +126,8 @@ struct Parser::Impl final : aribtlv::Sink {
   bool finished = false, attached = false;
   std::optional<uint64_t> cursor;
   uint64_t decode_order = 0, next_configuration = 1, next_information = 1;
+  // Inventory updates that removed or replaced an A/V track configuration.
+  uint64_t configuration_changes = 0;
   // Media times count from the first acquisition. A later acquisition (after a
   // reset for seeking) restarts its native ticks at zero, so it is shifted by
   // the difference between its absolute-clock origin and the first one.
@@ -774,10 +776,27 @@ struct Parser::Impl final : aribtlv::Sink {
     metadata.stage_inventory(*root, std::move(inventory));
     const bool unchanged =
         previous && root->inventory == previous->inventory && root->rosters == previous->rosters;
+    const auto av = [](const Row &row) {
+      const auto kind = row.configuration->data.description.kind;
+      return kind == KIRINO_MEDIA_VIDEO || kind == KIRINO_MEDIA_AUDIO;
+    };
+    const bool configuration_changed = std::any_of(rows.begin(), rows.end(), [&](const Row &old) {
+      if (!av(old))
+        return false;
+      const auto next = std::find_if(updated.begin(), updated.end(), [&](const auto &row) {
+        return row.configuration->data.description.track.value ==
+               old.configuration->data.description.track.value;
+      });
+      return next == updated.end() || next->configuration != old.configuration;
+    });
+    if (configuration_changed && configuration_changes == UINT64_MAX)
+      throw api::Error{KIRINO_LIMIT};
     // A track leaving the inventory ends only its own timing state. The
     // remaining tracks continue on the same timeline, so the common native
     // epoch does not advance; route and context loss below still retire it.
     prepared->commit();
+    if (configuration_changed)
+      ++configuration_changes;
     bank.swap(facts);
     rows.swap(updated);
     observation_pins.remaining = remaining_pins;
@@ -1229,6 +1248,7 @@ struct Parser::Impl final : aribtlv::Sink {
     header.continuity_loss_offset = unit.continuity_loss_offset;
     header.malformed_count = diagnostics.malformed;
     header.discontinuity_count = diagnostics.discontinuities;
+    header.configuration_changes = configuration_changes;
     header.discontinuity = unit.discontinuity;
     header.restart_candidate = unit.restart_offset;
     header.input_range = Range{unit.input_range.begin, unit.input_range.end};

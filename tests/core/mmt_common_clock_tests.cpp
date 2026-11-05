@@ -1793,6 +1793,79 @@ void removing_another_asset_keeps_the_native_epoch() {
   CHECK_EQ(b.epoch, a.epoch);
 }
 
+// The removal is still a configuration change for the recording origin
+// (clock-binding design section 8): the estimate survives, degraded.
+void removing_another_asset_loses_recording_continuity() {
+  auto wire = signal(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0, 1, true);
+  append(wire, av_mpt(video_anchor, audio_anchor, 8, 1));
+  append(wire, media(1));
+  append(wire, ntp(anchor_seconds << 32));
+  append(wire, video_head());
+  append(wire, signal(audio_mpt(audio_anchor, 60000, 9), 0x8000, 9));
+  append(wire, filler(2048));
+  append(wire, media(2, false));
+  append(wire, filler());
+  input_test::pad_tlv(wire);
+  fixture::MemorySource memory(wire);
+  auto source = memory.source();
+  KirinoDemux *opened = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, nullptr, &opened), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(opened, kirino_demux_destroy);
+  KirinoPacket *packet = nullptr;
+  CHECK_EQ(kirino_demux_next(opened, &packet), KIRINO_OK);
+  std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> first(packet,
+                                                                        kirino_packet_release);
+  KirinoClockPublication *published = nullptr;
+  CHECK_EQ(kirino_demux_clock_publication(opened, &published), KIRINO_OK);
+  std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> before(
+      published, kirino_clock_publication_release);
+  const auto origin = *kirino_clock_publication_recording_origin(published);
+  CHECK(origin.estimated_utc.valid);
+  std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> second(nullptr,
+                                                                         kirino_packet_release);
+  do {
+    CHECK_EQ(kirino_demux_next(opened, &packet), KIRINO_OK);
+    second.reset(packet);
+  } while (kirino_packet_view(packet)->track.value != kirino_packet_view(first.get())->track.value);
+  CHECK_EQ(kirino_demux_clock_publication(opened, &published), KIRINO_OK);
+  std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> after(
+      published, kirino_clock_publication_release);
+  const auto *degraded = kirino_clock_publication_recording_origin(published);
+  CHECK_EQ(degraded->estimated_utc.value, origin.estimated_utc.value);
+  CHECK_EQ(degraded->precision, KIRINO_RECORDING_PRECISION_DEGRADED);
+}
+
+// An audio layout change on the same asset (stereo to 5.1 component type) is a
+// configuration change, not a loss: the continuing MPU is still delivered, on
+// the same native epoch, under the new configuration revision.
+void audio_layout_change_keeps_the_native_epoch() {
+  auto wire = headers();
+  append(wire, media(1));
+  append(wire,
+         signal(audio_mpt((anchor_seconds << 32) | 0x80000000, 60000, 9, 1, 0x0110, 9), 0x8000, 2));
+  append(wire, filler(2048));
+  append(wire, media(2, false));
+  append(wire, filler());
+  input_test::pad_tlv(wire);
+  fixture::MemorySource memory(wire);
+  auto source = memory.source();
+  KirinoDemux *opened = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, nullptr, &opened), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(opened, kirino_demux_destroy);
+  KirinoPacket *packet = nullptr;
+  CHECK_EQ(kirino_demux_next(opened, &packet), KIRINO_OK);
+  std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> first(packet,
+                                                                        kirino_packet_release);
+  CHECK_EQ(kirino_demux_next(opened, &packet), KIRINO_OK);
+  std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> second(packet,
+                                                                         kirino_packet_release);
+  const auto &a = *kirino_packet_view(first.get()), &b = *kirino_packet_view(second.get());
+  CHECK_EQ(a.track.value, b.track.value);
+  CHECK(a.configuration_revision < b.configuration_revision);
+  CHECK(b.pts.valid);
+  CHECK_EQ(b.epoch, a.epoch);
+}
+
 void conflicted_first_component_cannot_complete_a_new_head() {
   auto wire = signal(mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0, 1, true);
   append(wire, av_mpt(video_anchor, audio_anchor, 8, 1));
@@ -2161,6 +2234,10 @@ int main(int argc, char **argv) {
         ambiguous_programs_affect_only_eligible_targets();
       else if (selected == "removal")
         removing_another_asset_keeps_the_native_epoch();
+      else if (selected == "removal-origin")
+        removing_another_asset_loses_recording_continuity();
+      else if (selected == "layout")
+        audio_layout_change_keeps_the_native_epoch();
       else
         CHECK(false);
       return 0;
@@ -2185,6 +2262,8 @@ int main(int argc, char **argv) {
     loss_after_the_first_sample_rejects_late_head_utc();
     conflicted_first_component_cannot_complete_a_new_head();
     removing_another_asset_keeps_the_native_epoch();
+    removing_another_asset_loses_recording_continuity();
+    audio_layout_change_keeps_the_native_epoch();
     carried_initial_video_loss_must_predate_the_first_audio_sample();
     initial_video_continuation_after_audio_is_startup_recovery();
     initial_mapping_wait_after_audio_preserves_real_loss();

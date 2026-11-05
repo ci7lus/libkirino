@@ -1,0 +1,87 @@
+--- a/include/aribtlv/aribtlv.h
++++ b/include/aribtlv/aribtlv.h
+@@ -27,7 +27,7 @@
+ #define ARIBTLV_VERSION_PATCH 0
+ #define ARIBTLV_VERSION_INT \
+     ((ARIBTLV_VERSION_MAJOR << 16) | (ARIBTLV_VERSION_MINOR << 8) | ARIBTLV_VERSION_PATCH)
+-#define ARIBTLV_C_API_VERSION 7
++#define ARIBTLV_C_API_VERSION 8
+ 
+ typedef struct aribtlv_demuxer aribtlv_demuxer;
+ typedef struct aribtlv_duration_probe aribtlv_duration_probe;
+@@ -148,7 +148,7 @@
+     aribtlv_source_timing source_timing;
+     uint8_t random_access;
+     uint8_t discontinuity;
+-    uint8_t discontinuity_reason; /* 0 none, 1 initial track, 2 continuity loss */
++    uint8_t discontinuity_reason; /* 0 none, 1 initial track, 2 continuity loss, 3 configuration change */
+     uint8_t has_continuity_loss_offset;
+     uint64_t continuity_loss_offset;
+ } aribtlv_access_unit;
+--- a/include/aribtlv/types.hpp
++++ b/include/aribtlv/types.hpp
+@@ -604,7 +604,10 @@
+     aribtlv::storage::Vector<std::uint8_t> data;
+ };
+ 
+-enum class DiscontinuityReason { none, initial_track, continuity_loss };
++// configuration_change: the asset's declared configuration changed at an MPT
++// update while its transport, codec and timescale continue. The unit keeps its
++// MPU ordinal and timing; it is not a loss.
++enum class DiscontinuityReason { none, initial_track, continuity_loss, configuration_change };
+ struct UsedMpuDeclaration {
+     std::uint32_t timescale = 0;
+     MpuTimestamp timestamp;
+--- a/src/mmtp_parser.hpp
++++ b/src/mmtp_parser.hpp
+@@ -201,6 +201,12 @@
+             discontinuity = true;
+             discontinuity_reason = DiscontinuityReason::initial_track;
+         }
++        // A pending initial start or loss stays the stronger reason.
++        void change_configuration() {
++            if (discontinuity) return;
++            discontinuity = true;
++            discontinuity_reason = DiscontinuityReason::configuration_change;
++        }
+         std::optional<std::int64_t> last_emitted_dts;
+         // TR-B39 Appendix 1 Chapter 2: mpu_presentation_time_leap_indicator
+         // transitions (1->0 insertion, 2->0 deletion) apply a persistent,
+--- a/src/mmtp_product.cpp
++++ b/src/mmtp_product.cpp
+@@ -5,6 +5,12 @@
+ 
+ namespace aribtlv::detail {
+ namespace {
++// The fields whose change ends the asset's parsing state. A change of only
++// the remaining declared fields keeps the MPU ordinal and timing.
++auto transport_fields(const TrackInfo& value) {
++    return std::tie(value.context, value.packet_id, value.asset_id, value.package_id,
++        value.kind, value.codec, value.timescale);
++}
+ auto asset_fields(const TrackInfo& value) {
+     return std::tie(value.context, value.packet_id, value.asset_id, value.package_id,
+         value.kind, value.codec, value.language, value.component_tag, value.timescale,
+@@ -96,7 +102,10 @@
+         if (old != package.tracks.end()) {
+             if (asset_fields(old->second.info) == asset_fields(value.info))
+                 state = std::move(old->second);
+-            else {
++            else if (transport_fields(old->second.info) == transport_fields(value.info)) {
++                state = std::move(old->second);
++                state.change_configuration();
++            } else {
+                 state.stable_track_id = old->second.stable_track_id;
+                 state.lose_at(std::nullopt);
+             }
+--- a/tests/c_api_tests.c
++++ b/tests/c_api_tests.c
+@@ -40,7 +40,7 @@
+     CHECK(state.errors > 0 && state.callback_valid);
+     CHECK(aribtlv_demuxer_select_track(demuxer, (aribtlv_track_kind)99, 1) ==
+           ARIBTLV_ERROR_INVALID_ARGUMENT);
+-    CHECK(ARIBTLV_C_API_VERSION == 7);
++    CHECK(ARIBTLV_C_API_VERSION == 8);
+     aribtlv_transport_context context = {0};
+     context.kind = ARIBTLV_CONTEXT_HCFB;
+     context.value.hcfb_cid = 4095;

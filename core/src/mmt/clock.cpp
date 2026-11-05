@@ -143,12 +143,16 @@ KirinoStatus Clock::observe(TrackState &state, const TrackConfiguration::Descrip
         *header.continuity_loss_offset < *initial_av_offset_ && header.source_timing &&
         header.source_timing->ordinal_qualified && header.source_timing->mpu_head &&
         *header.continuity_loss_offset < header.source_timing->mpu_head->begin));
-  bool changed = received_av_ && ((header.discontinuity && !initial) ||
+  // A configuration change that the provider carried across with the MPU
+  // ordinal and timing intact continues the timeline. The configuration
+  // revision alone does not start a new epoch; decode order still does.
+  const bool reconfigured =
+      header.discontinuity_reason == DiscontinuityReason::configuration_change;
+  bool changed = received_av_ && ((header.discontinuity && !initial && !reconfigured) ||
                                   service_.source.value != configuration.service.source.value ||
                                   service_.value != configuration.service.value);
   if (same_generation) {
-    changed |=
-        state.revision_ != configuration.revision || state.timescale_ != header.dts.timescale;
+    changed |= state.timescale_ != header.dts.timescale;
     changed |= state.established_ && bool(point) != bool(state.decode_);
     if (point && state.decode_) {
       const auto order = compare(*point, *state.decode_);
@@ -160,6 +164,8 @@ KirinoStatus Clock::observe(TrackState &state, const TrackConfiguration::Descrip
       return KIRINO_LIMIT;
     ++epoch_;
     header.discontinuity = true;
+  } else if (reconfigured) {
+    header.discontinuity = false;
   }
   if (same_generation && !state.established_ && point && !state.decode_)
     header.discontinuity = true;
@@ -169,7 +175,6 @@ KirinoStatus Clock::observe(TrackState &state, const TrackConfiguration::Descrip
   }
   stamp(header, epoch_);
   state.epoch_ = epoch_;
-  state.revision_ = configuration.revision;
   state.timescale_ = header.dts.timescale;
   state.decode_ = point;
   state.established_ |= bool(point);

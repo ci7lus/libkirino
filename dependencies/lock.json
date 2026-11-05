@@ -81,7 +81,7 @@
         "--enable-bsf=extract_extradata,hevc_metadata",
         "--enable-protocol=file",
         "--enable-videotoolbox",
-        "--enable-hwaccel=h264_videotoolbox,mpeg2_videotoolbox,hevc_videotoolbox",
+        "--enable-hwaccel=h264_videotoolbox,hevc_videotoolbox",
         "--enable-filter=buffer,buffersink,yadif_videotoolbox",
         "--enable-metal",
         "--install-name-dir=@rpath",

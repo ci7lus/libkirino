@@ -627,6 +627,49 @@ static void explicit_hardware() {
   CHECK_EQ(hw.video, 25);
 }
 
+static void mpeg2_decodes_in_software() {
+  KirinoDecodeConfig config{};
+  config.video_path = KIRINO_DECODE_PREFER_HARDWARE;
+  auto preferred = decode(load("mpeg2-mono"), config);
+  CHECK(!preferred.hardware);
+  CHECK_EQ(preferred.video, 30);
+
+  fixture::MemorySource memory(load("mpeg2-mono"));
+  auto source = memory.source();
+  KirinoDemux *raw_demux = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, nullptr, &raw_demux), KIRINO_OK);
+  Demux demux(raw_demux, kirino_demux_destroy);
+  KirinoCatalog *raw_catalog = nullptr;
+  CHECK_EQ(kirino_demux_catalog(raw_demux, &raw_catalog), KIRINO_OK);
+  Catalog catalog(raw_catalog, kirino_catalog_release);
+  auto *view = kirino_catalog_view(raw_catalog);
+  auto *track = std::find_if(view->tracks, view->tracks + view->track_count,
+                             [](const auto &t) { return t.codec == KIRINO_CODEC_MPEG2VIDEO; });
+  CHECK(track != view->tracks + view->track_count);
+  config.video_path = KIRINO_DECODE_REQUIRE_HARDWARE;
+  KirinoDecoder *raw = nullptr;
+  CHECK_EQ(kirino_decoder_create(track, &config, &raw, nullptr), KIRINO_OK);
+  Decoder decoder(raw, kirino_decoder_destroy);
+  auto status = KIRINO_OK;
+  while (status == KIRINO_OK) {
+    KirinoPacket *packet = nullptr;
+    CHECK_EQ(kirino_demux_next(raw_demux, &packet), KIRINO_OK);
+    Packet owned(packet, kirino_packet_release);
+    if (packet->view.track.value != track->id.value)
+      continue;
+    status = kirino_decoder_send(raw, packet);
+    while (status == KIRINO_OK) {
+      KirinoFrame *frame = nullptr;
+      status = kirino_decoder_receive(raw, &frame);
+      CHECK(!frame);
+    }
+    if (status == KIRINO_AGAIN)
+      status = KIRINO_OK;
+  }
+  CHECK_EQ(status, KIRINO_UNSUPPORTED);
+  CHECK_EQ(kirino_decoder_failure(raw).reason, KIRINO_DECODE_HARDWARE_UNAVAILABLE);
+}
+
 int main(int argc, char **argv) {
   if (argc != 2)
     return 2;
@@ -646,6 +689,7 @@ int main(int argc, char **argv) {
            {"damaged_h264_preserves_references", damaged_h264_preserves_references},
            {"default_video_total_is_finite", default_video_total_is_finite},
            {"explicit_hardware", explicit_hardware},
+           {"mpeg2_decodes_in_software", mpeg2_decodes_in_software},
            {"audio_gap_and_damage", audio_gap_and_damage},
            {"truncated_pce_recovers_audio", truncated_pce_recovers_audio},
            {"audio_format_and_epoch", audio_format_and_epoch},

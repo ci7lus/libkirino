@@ -8,6 +8,7 @@ func broadcastStatus(_ status: KirinoStatus) throws {
   case KIRINO_LIMIT: throw BroadcastAccessError.limited
   case KIRINO_CANCELLED: throw BroadcastAccessError.cancelled
   case KIRINO_SOURCE_CHANGED: throw BroadcastAccessError.stale
+  case KIRINO_UNSUPPORTED: throw BroadcastAccessError.unsupported
   default: throw BroadcastAccessError.nativeStatus(Int32(status.rawValue))
   }
 }

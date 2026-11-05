@@ -126,7 +126,10 @@ final class BroadcastControl: @unchecked Sendable {
     lock.withLock {
       guard command.token == token else { return }
       if status != KIRINO_OK {
-        failure = status == KIRINO_LIMIT ? .limited : .nativeStatus(Int32(status.rawValue))
+        failure =
+          status == KIRINO_LIMIT
+          ? .limited
+          : status == KIRINO_UNSUPPORTED ? .unsupported : .nativeStatus(Int32(status.rawValue))
       }
       ready = failure == nil && active
       if !ready { pump = nil }

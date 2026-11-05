@@ -147,6 +147,15 @@ final class MonitorLifecycleTests: XCTestCase, @unchecked Sendable {
     let observed = await backend.displayedReuse
     XCTAssertEqual(observed.first, .zero, "startup must observe the displayed frame exactly")
     XCTAssertEqual(observed.last, PlaybackLimits().steadyDisplayedReuse)
+    _ = await session.observationPresentation()
+    let receipt = await backend.displayedReuse.last
+    XCTAssertEqual(
+      receipt, PlaybackLimits().steadyDisplayedReuse,
+      "a steady presented receipt may reuse the displayed frame")
+    await session.pause()
+    _ = await session.observationPresentation()
+    let paused = await backend.displayedReuse.last
+    XCTAssertEqual(paused, .zero, "a paused presented receipt observes exactly")
     await session.stop()
   }
 

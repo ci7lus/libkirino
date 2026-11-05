@@ -547,7 +547,8 @@ public actor PlaybackSession {
     let token = generation
     let pe = epoch
     let route = outputRouteRevision
-    let observed = await output.observePresentation(output: .normal)
+    let observed = await output.observePresentation(
+      output: .normal, reusingDisplayedFor: steadyPlayback ? limits.steadyDisplayedReuse : .zero)
     guard token == generation, pe == epoch, route == outputRouteRevision, normalActivity == .active
     else {
       return (

@@ -515,6 +515,23 @@ KirinoStatus KirinoDecoder::drain() {
   return status(value);
 }
 
+KirinoStatus KirinoDecoder::continue_track(const KirinoTrackView &next) {
+  if (!next.configuration_revision || next.configuration_revision < track.configuration_revision ||
+      next.id.source.value != track.id.source.value || next.id.value != track.id.value ||
+      next.service.source.value != track.service.source.value ||
+      next.service.value != track.service.value ||
+      next.observation.source.value != track.observation.source.value ||
+      next.observation.acquisition_epoch != track.observation.acquisition_epoch ||
+      next.kind != track.kind || next.codec != track.codec ||
+      next.time_base_num != track.time_base_num || next.time_base_den != track.time_base_den ||
+      next.codec_config_size != extra.size() ||
+      (next.codec_config_size &&
+       (!next.codec_config || !std::equal(extra.begin(), extra.end(), next.codec_config))))
+    return KIRINO_INVALID_DATA;
+  track.configuration_revision = next.configuration_revision;
+  return KIRINO_OK;
+}
+
 void KirinoDecoder::reset(uint64_t target) {
   avcodec_flush_buffers(context);
   epoch = target;

@@ -65,6 +65,7 @@ struct KirinoDecoder {
   KirinoStatus receive(KirinoFrame **);
   KirinoStatus drain();
   void reset(uint64_t);
+  KirinoStatus continue_track(const KirinoTrackView &);
   void timing(KirinoFrame &);
   int resource_failure(int, KirinoDecodeReason = KIRINO_DECODE_RESOURCE_LIMIT);
   KirinoStatus recover_storage_failure();

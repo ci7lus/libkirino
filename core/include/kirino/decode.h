@@ -152,6 +152,15 @@ KirinoStatus kirino_decoder_send(KirinoDecoder *, const KirinoPacket *);
 KirinoStatus kirino_decoder_receive(KirinoDecoder *, KirinoFrame **);
 KirinoStatus kirino_decoder_drain(KirinoDecoder *);
 void kirino_decoder_reset(KirinoDecoder *, uint64_t epoch);
+/* Moves the decoder to a later configuration revision of the same track
+ * within its epoch, keeping codec references and pending output. Use it when
+ * the track continues across a configuration change without a discontinuity;
+ * use reset for a discontinuity. Afterwards only packets of the new revision
+ * are accepted. The track must match the decoder's in identity, service,
+ * observation, kind, codec, time base and codec configuration bytes, with a
+ * nonzero revision no lower than the current one; otherwise it returns
+ * INVALID_DATA and leaves the decoder unchanged. */
+KirinoStatus kirino_decoder_continue(KirinoDecoder *, const KirinoTrackView *);
 void kirino_decoder_destroy(KirinoDecoder *);
 const KirinoFrameView *kirino_frame_view(const KirinoFrame *);
 /* Borrowed from this owned frame; absent provenance returns no evidence. */

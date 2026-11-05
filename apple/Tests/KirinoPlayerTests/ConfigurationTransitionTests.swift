@@ -124,6 +124,18 @@ final class ConfigurationTransitionTests: XCTestCase, @unchecked Sendable {
     XCTAssertGreaterThan(later.count, 60, "video resumes after the loss")
   }
 
+  // The 8K recording lost video packets at three places. VideoToolbox fails
+  // the damaged pictures; playback continues from the next random access
+  // point instead of ending.
+  func testDamagedHardwarePictureDoesNotEndPlayback() async throws {
+    let played = try await play(Self.fixture("bs8k-multichannel.mmts"))
+    XCTAssertNil(played.failure)
+    Self.checkOrder(played.video)
+    let times = played.video.map { CMTimeGetSeconds($0.time) }
+    // The recording spans about 25 s; the first loss is near 6.5 s.
+    XCTAssertGreaterThan((times.max() ?? 0) - (times.min() ?? 0), 20)
+  }
+
   // A byte seek into the boundary uses the existing seek path.
   func testSeekIntoTheBoundaryResumes() async throws {
     let url = Self.fixture("bs4k-config-boundary.mmts")

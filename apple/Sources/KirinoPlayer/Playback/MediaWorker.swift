@@ -233,7 +233,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         opened = .failure(error)
       }
       await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-        queue.async { [self] in
+        // A dispatch block keeps its enqueuer's QoS as an override while it runs,
+        // so the run loop gets its own thread whose QoS it can lower.
+        let thread = Thread { [self] in
           defer {
             events.cancel()
             continuation.resume()
@@ -295,6 +297,10 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                   dvrContext: failure.diagnostic.dvrContext)))
           }
         }
+        thread.name = "org.libkirino.media-worker"
+        thread.qualityOfService =
+          QualityOfService(rawValue: Int(qos_class_self().rawValue)) ?? .default
+        thread.start()
       }
     }
     lock.unlock()
@@ -542,7 +548,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       var capabilities = prepared.capabilities(for: opened.raw, format: format, time: time)
       let summary = copyCatalog(catalog, capabilities: capabilities)
       kirino_media_catalog_release(catalog)
-      // The run loop owns this queue thread until the input ends. A live input
+      // The run loop owns its thread until the input ends. A live input
       // can open before its PMT, so every catalog revision chooses again.
       let callerQoS = qos_class_self()
       func schedule(for catalog: PlaybackCatalog) {

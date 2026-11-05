@@ -683,7 +683,9 @@ struct KirinoAppleWorker {
   uint64_t invalid_data = 0, video_recovery_limits = 0;
   KirinoTime position{};
   KirinoTime epoch_start{};
-  size_t video_packet_limit = 16 * 1024 * 1024, audio_packet_limit = 8 * 1024 * 1024;
+  // Audio is read up to about 2.7 s ahead of decoded video, and the video
+  // between them queues here. 64 MiB holds about 5 s of 100 Mbit/s 8K video.
+  size_t video_packet_limit = 64 * 1024 * 1024, audio_packet_limit = 8 * 1024 * 1024;
   size_t lane_packet_count = 4096;
   bool storage_video_recovery = false;
   void *parent_buffer_admission_context = nullptr;

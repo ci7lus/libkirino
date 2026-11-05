@@ -774,12 +774,9 @@ struct Parser::Impl final : aribtlv::Sink {
     metadata.stage_inventory(*root, std::move(inventory));
     const bool unchanged =
         previous && root->inventory == previous->inventory && root->rosters == previous->rosters;
-    for (const auto &old : rows)
-      if (std::none_of(updated.begin(), updated.end(), [&](const auto &row) {
-            return row.configuration->data.description.track.value ==
-                   old.configuration->data.description.track.value;
-          }))
-        require(clock.retire(old.clock));
+    // A track leaving the inventory ends only its own timing state. The
+    // remaining tracks continue on the same timeline, so the common native
+    // epoch does not advance; route and context loss below still retire it.
     prepared->commit();
     bank.swap(facts);
     rows.swap(updated);

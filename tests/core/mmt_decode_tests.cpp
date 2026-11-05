@@ -704,8 +704,68 @@ void real_clock_origin_and_repeated_byte_seek(const char *name, bool require_utc
 }
 } // namespace
 
+// A programme boundary that only changes configuration keeps one native epoch
+// while the tracks' runs follow their new configuration revisions.
+void configuration_boundary_keeps_the_native_epoch(const char *name) {
+  File file(path(name));
+  auto source = file.source();
+  KirinoInputConfig input_config{};
+  input_config.wait_for_mmt_context = true;
+  input_config.max_probe_bytes = input_config.max_retained_bytes = 16u << 20;
+  input_config.max_probe_milliseconds = 600000;
+  input_config.max_probe_reads = 1u << 20;
+  KirinoInput *input = nullptr;
+  CHECK_EQ(kirino_input_create(&source, &input_config, &input), KIRINO_OK);
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input_owner(input,
+                                                                            kirino_input_release);
+  CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
+  KirinoDemuxConfig config{};
+  config.input = input;
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
+  std::set<uint64_t> epochs;
+  std::map<uint64_t, std::set<uint64_t>> revisions;
+  std::map<uint64_t, std::pair<size_t, size_t>> spans; // track -> first and last A/V packet index
+  uint64_t previous = 0;
+  size_t count = 0;
+  for (;;) {
+    KirinoPacket *next = nullptr;
+    const auto status = kirino_demux_next(raw, &next);
+    if (status == KIRINO_END)
+      break;
+    CHECK_EQ(status, KIRINO_OK);
+    Packet packet(next, kirino_packet_release);
+    const auto &p = *kirino_packet_view(next);
+    if (p.codec != KIRINO_CODEC_HEVC && p.codec != KIRINO_CODEC_AAC_LATM)
+      continue;
+    if (previous && p.epoch != previous)
+      std::cerr << "epoch " << previous << " -> " << p.epoch << " codec=" << p.codec
+                << " track=" << p.track.value << " revision=" << p.configuration_revision
+                << " discontinuity=" << p.discontinuity << '\n';
+    previous = p.epoch;
+    epochs.insert(p.epoch);
+    revisions[p.track.value].insert(p.configuration_revision);
+    spans.try_emplace(p.track.value, count, count).first->second.second = count;
+    ++count;
+  }
+  // The boundary changes a track's configuration, or adds or removes a track.
+  bool changed = false;
+  for (const auto &[track, set] : revisions)
+    changed |= set.size() > 1;
+  for (const auto &[track, span] : spans)
+    changed |= span.first > count / 10 || span.second < count - count / 10;
+  std::cerr << "boundary epochs=" << epochs.size() << " tracks=" << revisions.size() << '\n';
+  CHECK(changed);
+  CHECK_EQ(epochs.size(), 1u);
+}
+
 int main(int argc, char **argv) {
   try {
+    if (argc > 2 && std::string(argv[1]) == "boundary") {
+      configuration_boundary_keeps_the_native_epoch(argv[2]);
+      return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "clock8") {
       real_clock_origin_and_repeated_byte_seek("bs8k-multichannel.mmts", true);
       return 0;

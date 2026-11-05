@@ -52,6 +52,8 @@ final class MMTBroadcastAccessTests: XCTestCase, @unchecked Sendable {
       output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
     _ = try await session.prepare(PlaybackSourceContext(.file(Self.url)))
     try await session.play()
+    let clock = await backend.advancingClock()
+    defer { clock.cancel() }
     var program = await session.presentedProgramInformation()
     let deadline = Date().addingTimeInterval(30)
     while Date() < deadline, program.state != .known {

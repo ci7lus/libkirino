@@ -13,23 +13,6 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       .deletingLastPathComponent().deletingLastPathComponent()
       .appendingPathComponent(".local/fixtures/audio-delivery.ts")
   }
-  @OutputActor private func advancingClock(_ backend: FakeOutput) -> Task<Void, Never> {
-    Task { @OutputActor in
-      var previous = ContinuousClock.now
-      while !Task.isCancelled {
-        try? await Task.sleep(for: .milliseconds(5))
-        let now = ContinuousClock.now
-        let elapsed = previous.duration(to: now).components
-        previous = now
-        if backend.rate > 0 {
-          let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
-          backend.currentTime = CMTimeAdd(
-            backend.currentTime,
-            CMTime(seconds: seconds * backend.rate, preferredTimescale: 90000))
-        }
-      }
-    }
-  }
   @OutputActor private func exercise(blocked: CaptionOutputID) async throws {
     let backend = FakeOutput()
     backend.autoComplete = true
@@ -45,7 +28,7 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
     await session.setPictureInPictureEnabled(true)
     _ = try await session.prepare(PlaybackSourceContext(.file(fixture)))
     try await session.play()
-    let clock = advancingClock(backend)
+    let clock = backend.advancingClock()
     defer { clock.cancel() }
     let deadline = ContinuousClock.now + .seconds(4)
     while (backend.audioPTS.count < 95
@@ -222,7 +205,7 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
             fixture.deletingLastPathComponent()
               .appendingPathComponent("audio-delivery-interlaced.ts"))))
       try await session.play()
-      let clock = advancingClock(backend)
+      let clock = backend.advancingClock()
       defer { clock.cancel() }
       try await wait { worker.hasReachedEnd }
       let observation = await session.observation()

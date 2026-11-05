@@ -29,6 +29,23 @@ import IOSurface
     set { time = newValue }
   }
   var rate: Double = 0
+  /// Advances the clock in real time at the current rate until cancelled.
+  func advancingClock() -> Task<Void, Never> {
+    Task { @OutputActor in
+      var previous = ContinuousClock.now
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .milliseconds(5))
+        let now = ContinuousClock.now
+        let elapsed = previous.duration(to: now).components
+        previous = now
+        if rate > 0 {
+          let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+          currentTime = CMTimeAdd(
+            currentTime, CMTime(seconds: seconds * rate, preferredTimescale: 90000))
+        }
+      }
+    }
+  }
   var onRate: (@OutputActor (Double) -> Void)?
   var onVideoSample: (@OutputActor (CMSampleBuffer) -> Void)?
   var onAudioSample: (@OutputActor (CMSampleBuffer) -> Void)?

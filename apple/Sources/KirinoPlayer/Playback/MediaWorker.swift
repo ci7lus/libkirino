@@ -38,7 +38,7 @@ extension PlaybackFailure {
     let code: KirinoStatus
     switch self {
     case .cancelled: code = KIRINO_CANCELLED
-    case .unsupported, .unavailableService, .bufferingUnsupported: code = KIRINO_UNSUPPORTED
+    case .unsupported, .unavailableService: code = KIRINO_UNSUPPORTED
     case .limit: code = KIRINO_LIMIT
     case .invalidState, .invalidValue: code = KIRINO_INVALID_DATA
     case .sourceChanged: code = KIRINO_SOURCE_CHANGED
@@ -223,9 +223,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             } catch { continuation.resume(throwing: error) }
           }
         }
-        if acquired.transport == .mmt, await source.associatedDVR() != nil {
-          throw PlaybackFailure.bufferingUnsupported
-        }
+        await source.releaseUnsupportedBuffering(for: acquired.transport)
         if purpose != .recordingSeek {
           try await prepareTimingInput(source, primary: acquired, service: service)
         }

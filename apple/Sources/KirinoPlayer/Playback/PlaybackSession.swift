@@ -2376,9 +2376,23 @@ public actor PlaybackSession {
       let prepared = try PreparedSource(
         sharedLive: input, service: service, bufferingRequired: true)
       do {
-        async let capture: Void = owner.start(input)
+        async let capture: Result<Void, any Error> = {
+          do {
+            try await owner.start(input)
+            return .success(())
+          } catch { return .failure(error) }
+        }()
         async let catalog = prepare(prepared, service: service, ownedDVR: owner)
-        let (_, result) = try await (capture, catalog)
+        let result = try await catalog
+        let started = await capture
+        // An MMT input plays unbuffered on the same connection; the
+        // worker has ended the capture, so its start result is moot.
+        if case .unsupported = result.capabilities.buffering {
+          _ = await owner.cancel()
+          if dvrSession === owner { dvrSession = nil }
+          return result
+        }
+        try started.get()
         return result
       } catch {
         _ = await owner.cancel()

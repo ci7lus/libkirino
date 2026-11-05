@@ -22,7 +22,6 @@ import UniformTypeIdentifiers
   var session: PlaybackSession?
   let input = SampleFileSelection()
   var isOpeningInput = false
-  var canRetryUnbuffered = false
   @ObservationIgnored var activeFile: SecurityScopedPlaybackFile?
   @ObservationIgnored var inputOperationID = UUID()
   var status = ""
@@ -385,7 +384,6 @@ import UniformTypeIdentifiers
       isOpeningInput = false
     }
     status = ""
-    canRetryUnbuffered = false
     recordingSeek = RecordingSeekTimeline(state: .preparing)
     #if os(iOS)
       pip?.automaticallyStartsFromInline = false
@@ -424,6 +422,9 @@ import UniformTypeIdentifiers
       }
       guard inputOperationID == operation else { return }
       catalog = preparedCatalog
+      if case .unsupported(.mmtTransport) = preparedCatalog.capabilities.buffering {
+        status = "MMTはバッファ再生に未対応のため、バッファなしで再生します。"
+      }
       await refreshDVR()
       guard inputOperationID == operation else { return }
       try await session.play()
@@ -432,12 +433,7 @@ import UniformTypeIdentifiers
       #endif
     } catch {
       guard inputOperationID == operation else { return }
-      if error as? PlaybackFailure == .bufferingUnsupported {
-        status = "MMTのバッファ再生には未対応です。バッファなしで再試行できます。"
-        canRetryUnbuffered = true
-      } else {
-        status = String(describing: error)
-      }
+      status = String(describing: error)
       await session.stop()
       if inputOperationID == operation { activeFile = nil }
     }
@@ -508,10 +504,6 @@ struct PlayerView: View {
         DVRControls(model: model)
         Text(String(describing: model.playbackState))
         Text(model.status).font(.caption)
-        if model.canRetryUnbuffered {
-          Button("バッファなしで再試行") { Task { await model.prepare(buffering: false) } }
-            .disabled(model.isOpeningInput)
-        }
         Text(model.inputSummary).font(.caption)
         Text(model.selectionSummary).font(.caption)
         Text(model.receivedSummary).font(.caption)

@@ -38,6 +38,18 @@ public enum InputCapabilityEvidence: Sendable, Equatable {
   case unobserved, fileAttributes, validatedHTTPRange, httpResponse
 }
 public enum RecordingCacheState: Sendable, Equatable { case inactive, hit, miss }
+/// Why requested buffering (live DVR or the remote recording cache) is off.
+public enum BufferingUnsupportedReason: Sendable, Equatable {
+  /// Buffering stores and indexes TS only; MMT inputs play unbuffered.
+  case mmtTransport
+}
+public enum BufferingAvailability: Sendable, Equatable {
+  /// No buffering was requested.
+  case inactive
+  case active
+  /// Buffering was requested but the input plays unbuffered.
+  case unsupported(BufferingUnsupportedReason)
+}
 public struct InputCapabilitySnapshot: Sendable, Equatable {
   public let sourceID: PlaybackSourceID
   public let revision: UInt64
@@ -51,12 +63,13 @@ public struct InputCapabilitySnapshot: Sendable, Equatable {
   public let evidence: InputCapabilityEvidence
   public let recordingTime: RecordingTimeInformation?
   public let recordingCache: RecordingCacheState
+  public let buffering: BufferingAvailability
   init(
     sourceID: PlaybackSourceID, revision: UInt64, finite: Bool, reopenable: Bool,
     byteLength: UInt64?, byteSeek: CapabilityAvailability, timeSeek: CapabilityAvailability,
     knownTimeRange: SeekTimeRange?, identityEvidence: InputIdentityEvidence,
     evidence: InputCapabilityEvidence, recordingTime: RecordingTimeInformation? = nil,
-    recordingCache: RecordingCacheState = .inactive
+    recordingCache: RecordingCacheState = .inactive, buffering: BufferingAvailability = .inactive
   ) {
     self.sourceID = sourceID
     self.revision = revision
@@ -70,6 +83,7 @@ public struct InputCapabilitySnapshot: Sendable, Equatable {
     self.evidence = evidence
     self.recordingTime = recordingTime
     self.recordingCache = recordingCache
+    self.buffering = buffering
   }
 
 }
@@ -177,6 +191,12 @@ final class PreparedSource: @unchecked Sendable {
     case live(owner: DVRSession)
   }
   private var dvr: DVRSource?
+  // Set when requested buffering cannot hold this input; playback continues unbuffered.
+  private var bufferingUnsupported: BufferingUnsupportedReason?
+  private var bufferingAvailability: BufferingAvailability {
+    guard bufferingRequired || remoteRecording != nil || dvr != nil else { return .inactive }
+    return bufferingUnsupported.map { .unsupported($0) } ?? .active
+  }
   private let service: PlaybackServiceSelector
   private let lock = NSLock()
   private var identity: SourceIdentity
@@ -249,6 +269,13 @@ final class PreparedSource: @unchecked Sendable {
     identity = dvr.scope.identity
   }
   var isDVR: Bool { currentDVR != nil }
+  /// Ends a DVR capture registered on this input when the input turned out
+  /// to be MMT, so live playback continues on the same connection.
+  func releaseUnsupportedBuffering(for transport: MediaTransport) async {
+    guard transport == .mmt, let owner = await associatedDVR() else { return }
+    lock.withLock { bufferingUnsupported = .mmtTransport }
+    _ = await owner.cancel()
+  }
   func associatedDVR() async -> DVRSession? {
     if let owner = lock.withLock({ () -> DVRSession? in
       switch dvr {
@@ -502,8 +529,11 @@ final class PreparedSource: @unchecked Sendable {
       let seeds = transport == .ts || (transport == .mmt && !isHTTP)
       return (seeds ? retainedOrigin : nil, policy)
     }
-    if transport == .mmt, bufferingRequired || opened.dvrClock != nil {
-      throw PlaybackFailure.bufferingUnsupported
+    // Buffering stores and indexes TS only. An MMT input plays unbuffered on
+    // the same input; capabilities report why.
+    if transport == .mmt, opened.dvrClock != nil { throw InputFailure.unsupported }
+    if transport == .mmt, bufferingRequired || remoteRecording != nil {
+      lock.withLock { bufferingUnsupported = .mmtTransport }
     }
     try remoteRecording?.confirm(transport)
     return try NativeAnalysis(
@@ -525,7 +555,8 @@ final class PreparedSource: @unchecked Sendable {
         return InputCapabilitySnapshot(
           sourceID: opened.sourceID, revision: 1, finite: false,
           reopenable: true, byteLength: nil, byteSeek: .unavailable, timeSeek: .unavailable,
-          knownTimeRange: nil, identityEvidence: opened.identityEvidence, evidence: .unobserved)
+          knownTimeRange: nil, identityEvidence: opened.identityEvidence, evidence: .unobserved,
+          buffering: .active)
       }
       let raw = opened.driver.capabilities
       let responseValidated = primaryHTTP?.hasValidatedResponse ?? true
@@ -564,7 +595,8 @@ final class PreparedSource: @unchecked Sendable {
         byteSeek: raw.seekable ? .available : .unavailable,
         timeSeek: timeSeek, knownTimeRange: recordingTime?.knownSeekRange,
         identityEvidence: opened.identityEvidence,
-        evidence: basis, recordingTime: recordingTime, recordingCache: recordingCache)
+        evidence: basis, recordingTime: recordingTime, recordingCache: recordingCache,
+        buffering: bufferingAvailability)
       if next != latestCapabilities {
         next = InputCapabilitySnapshot(
           sourceID: next.sourceID, revision: revision + 1, finite: next.finite,
@@ -572,7 +604,8 @@ final class PreparedSource: @unchecked Sendable {
           byteSeek: next.byteSeek,
           timeSeek: next.timeSeek, knownTimeRange: next.knownTimeRange,
           identityEvidence: next.identityEvidence, evidence: next.evidence,
-          recordingTime: next.recordingTime, recordingCache: next.recordingCache)
+          recordingTime: next.recordingTime, recordingCache: next.recordingCache,
+          buffering: next.buffering)
       }
       if primary { latestCapabilities = next }
       return next

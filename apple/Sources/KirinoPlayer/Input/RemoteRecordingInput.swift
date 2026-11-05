@@ -17,7 +17,9 @@ final class RemoteRecordingInput: @unchecked Sendable {
   private enum TransportAdmission {
     case pending([(Data, UInt64)], Int)
     case ts
-    case refused
+    // The cache stores TS only; other inputs read through without caching.
+    // The classification prefix stays available for its own replay.
+    case bypass([(Data, UInt64)])
   }
   private var transport: TransportAdmission = .pending([], 0)
   #if DEBUG
@@ -117,23 +119,16 @@ final class RemoteRecordingInput: @unchecked Sendable {
   func confirm(_ observed: MediaTransport) throws {
     try lock.withLock {
       guard !closed else { throw InputFailure.cancelled }
-      guard observed == .ts else {
-        transport = .refused
-        throw PlaybackFailure.bufferingUnsupported
-      }
-      if case .pending(let chunks, _) = transport {
+      guard case .pending(let chunks, _) = transport else { return }
+      if observed == .ts {
         for (bytes, offset) in chunks { cache.feed(bytes, at: offset) }
         transport = .ts
+      } else {
+        transport = .bypass(chunks)
       }
     }
   }
   func read(at cursor: UInt64, maximum: Int) -> InputRead {
-    if lock.withLock({
-      if case .refused = transport { return true }
-      return false
-    }) {
-      return .failure(.unsupported)
-    }
     let (input, tail) = lock.withLock { (self.input, self.tail) }
     #if DEBUG
       lock.withLock { diagnosticReadMode = cursor < tail ? "cacheReplay" : "network" }
@@ -141,9 +136,14 @@ final class RemoteRecordingInput: @unchecked Sendable {
     guard let input else { return .failure(.cancelled) }
     if cursor < tail {
       return lock.withLock {
-        if case .pending(let chunks, _) = transport,
-          let chunk = chunks.first(where: { $0.1 <= cursor && cursor - $0.1 < UInt64($0.0.count) })
-        {
+        let retained: [(Data, UInt64)]
+        switch transport {
+        case .pending(let chunks, _), .bypass(let chunks): retained = chunks
+        case .ts: retained = []
+        }
+        if let chunk = retained.first(where: {
+          $0.1 <= cursor && cursor - $0.1 < UInt64($0.0.count)
+        }) {
           let begin = Int(cursor - chunk.1)
           return .bytes(
             chunk.0.subdata(in: begin..<min(chunk.0.count, begin + maximum)), offset: cursor)
@@ -163,7 +163,7 @@ final class RemoteRecordingInput: @unchecked Sendable {
           chunks.append((data, offset))
           transport = .pending(chunks, bytes + data.count)
         case .ts: cache.feed(data, at: offset)
-        case .refused: return .failure(.unsupported)
+        case .bypass: break
         }
         self.tail = offset + UInt64(data.count)
         return result

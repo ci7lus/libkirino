@@ -50,7 +50,7 @@ final class MediaInputAcquisitionTests: XCTestCase, @unchecked Sendable {
     let media = try OpenedMediaInput(raw: current, prepared: prepared, config: &config)
     XCTAssertEqual(media.transport, .ts)
   }
-  func testBufferedMMTRequiresAnExplicitUnbufferedOpen() async throws {
+  func testBufferedMMTRecordingReadsThroughWithoutCaching() async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let data = try Data(
@@ -66,19 +66,11 @@ final class MediaInputAcquisitionTests: XCTestCase, @unchecked Sendable {
     let raw = try await prepared.open(purpose: .prepare)
     defer { raw.driver.cancel() }
     var config = KirinoAppleWorkerConfig()
-    XCTAssertThrowsError(try OpenedMediaInput(raw: raw, prepared: prepared, config: &config)) {
-      let failure = $0 as? MediaInputFailure
-      XCTAssertEqual(failure?.failure, .bufferingUnsupported)
-      XCTAssertEqual(failure?.report.input.inner, KIRINO_INNER_MMT)
-    }
-    XCTAssertEqual(raw.driver.read(1), .failure(.unsupported))
-    await prepared.shutdown()
-    let unbuffered = try PreparedSource(context)
-    let retry = try await unbuffered.open(purpose: .prepare)
-    defer { retry.driver.cancel() }
-    let media = try OpenedMediaInput(raw: retry, prepared: unbuffered, config: &config)
+    let media = try OpenedMediaInput(raw: raw, prepared: prepared, config: &config)
     XCTAssertEqual(media.transport, .mmt)
-    XCTAssertEqual(retry.sourceID, raw.sourceID)
+    XCTAssertEqual(prepared.capabilities(for: raw).buffering, .unsupported(.mmtTransport))
+    XCTAssertEqual(server.requests.count, 1, "the same response continues without the cache")
+    await prepared.shutdown()
   }
   func testLiveBufferingRequestDoesNotDependOnDVRRegistrationTiming() async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -93,9 +85,9 @@ final class MediaInputAcquisitionTests: XCTestCase, @unchecked Sendable {
     let prepared = try PreparedSource(sharedLive: input, bufferingRequired: true)
     let raw = try await prepared.open(purpose: .prepare)
     var config = KirinoAppleWorkerConfig()
-    XCTAssertThrowsError(try OpenedMediaInput(raw: raw, prepared: prepared, config: &config)) {
-      XCTAssertEqual(($0 as? MediaInputFailure)?.failure, .bufferingUnsupported)
-    }
+    let media = try OpenedMediaInput(raw: raw, prepared: prepared, config: &config)
+    XCTAssertEqual(media.transport, .mmt)
+    XCTAssertEqual(prepared.capabilities(for: raw).buffering, .unsupported(.mmtTransport))
     raw.driver.cancel()
     await raw.driver.join()
   }

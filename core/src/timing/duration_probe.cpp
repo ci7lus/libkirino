@@ -2,7 +2,9 @@
 #include "api/status_boundary.hpp"
 #include "demux/adts_inspection.hpp"
 #include "demux/demux_internal.hpp"
+#include "input/input_internal.hpp"
 #include "si/si_internal.hpp"
+#include "timing/timestamp_domain.hpp"
 #include <algorithm>
 #include <chrono>
 #include <limits>
@@ -511,8 +513,21 @@ extern "C" KirinoStatus kirino_demux_time_info(const KirinoDemux *d, KirinoRecor
     *out = {};
   if (!d || !out)
     return KIRINO_INVALID_DATA;
-  if (d->mmt)
-    return KIRINO_UNSUPPORTED;
+  if (d->mmt) {
+    if (!d->probed_time)
+      return KIRINO_UNSUPPORTED;
+    *out = *d->probed_time;
+    // Duration and playback use the same head-media zero once it exists.
+    KirinoRecordingOriginView origin{};
+    if (out->confidence != KIRINO_DURATION_UNKNOWN &&
+        kirino_analysis_query_recording_origin(d->mmt->analysis(), &origin) == KIRINO_OK &&
+        origin.media_origin.valid)
+      if (const auto duration = span_between(origin.media_origin.value, out->observed_end.value)) {
+        out->observed_start = micros(origin.media_origin.value);
+        out->duration = *duration;
+      }
+    return KIRINO_OK;
+  }
   return kirino::api::boundary([&] {
     *out = d->recording_time_info();
     return KIRINO_OK;
@@ -791,12 +806,212 @@ extern "C" KirinoStatus kirino_recording_time_probe(const KirinoSource *source,
   });
 }
 
+namespace {
+// MMT timestamps are NTP-based, so an endpoint estimate needs no wrap or
+// offset alignment: a tail demux that continues the head's media timeline
+// reports times directly comparable with the head's. BS8K repeats its full
+// TLV context about every 5 MB, so the tail window starts at 8 MiB and
+// doubles once.
+struct MMTEndpoint {
+  KirinoStatus status = KIRINO_OK;
+  std::optional<int64_t> first, last, timeline;
+  KirinoObservationID observation{};
+};
+
+MMTEndpoint read_mmt_endpoint(ProbeSource &budget, const KirinoSource &callbacks,
+                              KirinoDemux &demux, uint64_t begin, uint64_t end,
+                              std::optional<int64_t> timeline, Clock::time_point deadline) {
+  MMTEndpoint out;
+  budget.phase_begin = budget.reader.byte_count();
+  budget.phase_limit = end - begin;
+  budget.phase_read_end = UINT64_MAX;
+  budget.window_begin = begin;
+  budget.window_end = end;
+  // The head starts where the probe reader does; the tail is addressed from
+  // the end, as HTTP recording probes accept.
+  if (begin || budget.cursor) {
+    const auto moved =
+        begin ? callbacks.seek(callbacks.context, -int64_t(end - begin), KIRINO_SEEK_END)
+              : callbacks.seek(callbacks.context, 0, KIRINO_SEEK_SET);
+    if (moved.status != KIRINO_OK || moved.actual_offset != int64_t(begin)) {
+      out.status = moved.status == KIRINO_OK ? KIRINO_IO_ERROR : moved.status;
+      return out;
+    }
+  }
+  const auto remaining = [&] {
+    const auto left =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+    return uint32_t(std::clamp<int64_t>(left, 0, UINT32_MAX));
+  };
+  KirinoInputConfig ic{};
+  ic.identity = kirino_analysis_identity(demux.mmt->analysis());
+  ic.wait_for_mmt_context = true;
+  ic.max_probe_bytes = ic.max_retained_bytes =
+      size_t(std::min<uint64_t>(end - begin, kirino::input_probe_mmt_context_bytes));
+  ic.max_probe_reads = UINT64_MAX;
+  ic.max_probe_milliseconds = remaining();
+  if (!ic.max_probe_milliseconds) {
+    out.status = KIRINO_LIMIT;
+    return out;
+  }
+  KirinoInput *raw_input = nullptr;
+  out.status = kirino_input_create(&callbacks, &ic, &raw_input);
+  if (out.status != KIRINO_OK)
+    return out;
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input(raw_input,
+                                                                      kirino_input_release);
+  out.status = kirino_input_probe(raw_input);
+  if (out.status != KIRINO_OK)
+    return out;
+  KirinoDemuxConfig config{};
+  config.input = raw_input;
+  config.selection = demux.config.selection;
+  config.max_prepare_bytes = end - begin;
+  config.max_prepare_milliseconds = remaining();
+  if (timeline) {
+    config.has_mmt_timeline_origin = true;
+    config.mmt_timeline_origin_us = *timeline;
+  }
+  KirinoDemux *raw = nullptr;
+  out.status = kirino_demux_open(&callbacks, &config, &raw);
+  if (out.status != KIRINO_OK)
+    return out;
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> probe(raw, kirino_demux_destroy);
+  KirinoCatalog *catalog = nullptr;
+  out.status = kirino_demux_catalog(raw, &catalog);
+  if (out.status != KIRINO_OK)
+    return out;
+  std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)> owner(catalog,
+                                                                          kirino_catalog_release);
+  const auto &view = *kirino_catalog_view(catalog);
+  std::vector<uint64_t> media, seen;
+  for (size_t n = 0; n < view.track_count; ++n)
+    if (view.tracks[n].kind == KIRINO_MEDIA_AUDIO || view.tracks[n].kind == KIRINO_MEDIA_VIDEO)
+      media.push_back(view.tracks[n].id.value);
+  const bool head = !timeline;
+  for (;;) {
+    KirinoPacket *next = nullptr;
+    out.status = kirino_demux_next(raw, &next);
+    if (out.status != KIRINO_OK)
+      break;
+    std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> packet(next,
+                                                                           kirino_packet_release);
+    const auto &p = *kirino_packet_view(next);
+    if (!p.pts.valid || p.pts.timescale <= 0 ||
+        std::find(media.begin(), media.end(), p.track.value) == media.end())
+      continue;
+    out.observation = p.observation;
+    int64_t at = 0, length = 0;
+    if (!kirino::time::rescale_to_microseconds(p.pts.value, {1, uint32_t(p.pts.timescale)}, at))
+      continue;
+    if (p.duration.valid && p.duration.timescale > 0 &&
+        !kirino::time::rescale_to_microseconds(p.duration.value,
+                                               {1, uint32_t(p.duration.timescale)}, length))
+      length = 0;
+    if (head) {
+      if (std::find(seen.begin(), seen.end(), p.track.value) != seen.end())
+        continue;
+      seen.push_back(p.track.value);
+      out.first = std::min(out.first.value_or(at), at);
+      if (seen.size() == media.size())
+        break;
+    } else if (length >= 0 && at <= INT64_MAX - length)
+      out.last = std::max(out.last.value_or(at + length), at + length);
+  }
+  int64_t origin = 0;
+  if (kirino_demux_mmt_timeline_origin(raw, &origin) == KIRINO_OK)
+    out.timeline = origin;
+  return out;
+}
+
+KirinoStatus probe_mmt_time(KirinoDemux &demux, const KirinoSource &source,
+                            const KirinoRecordingProbeConfig &c, KirinoRecordingTimeInfo &out) {
+  const auto started = Clock::now();
+  out.source = kirino_analysis_identity(demux.mmt->analysis())->id;
+  out.reason = KIRINO_TIME_UNVERIFIED_INPUT;
+  out.probe_status = KIRINO_UNSUPPORTED;
+  if (!c.source_consistency_checked)
+    return KIRINO_UNSUPPORTED;
+  const auto info = source.info(source.context);
+  if (!info.finite || !info.seekable || !info.length_known || !info.length ||
+      info.length > uint64_t(INT64_MAX)) {
+    out.reason = KIRINO_TIME_RANGE_UNAVAILABLE;
+    return KIRINO_UNSUPPORTED;
+  }
+  const auto bytes = std::min<uint64_t>(c.max_bytes ? c.max_bytes : KIRINO_RECORDING_PROBE_BYTES,
+                                        KIRINO_RECORDING_PROBE_BYTES);
+  // MMT input classification reads 4 KiB at a time, so the read bound
+  // follows the byte bound instead of the TS policy's count.
+  const auto reads = bytes / 4096 + KIRINO_RECORDING_PROBE_READS;
+  const auto ms = std::min(c.max_milliseconds ? c.max_milliseconds
+                                              : uint32_t(KIRINO_RECORDING_PROBE_MILLISECONDS),
+                           uint32_t(KIRINO_RECORDING_PROBE_MILLISECONDS));
+  const auto deadline = started + std::chrono::milliseconds(ms);
+  ProbeSource budget(source, bytes, reads, ms);
+  const auto callbacks = budget.source();
+  KirinoStatus status = KIRINO_OK;
+  const auto head = read_mmt_endpoint(
+      budget, callbacks, demux, 0, std::min<uint64_t>(info.length, KIRINO_RECORDING_ENDPOINT_BYTES),
+      std::nullopt, deadline);
+  out.head_observation = head.observation;
+  out.origin_observed = head.first.has_value();
+  if (head.status != KIRINO_OK && head.status != KIRINO_END)
+    status = head.status;
+  std::optional<int64_t> last;
+  if (head.first && head.timeline) {
+    for (uint64_t window = 8u << 20;; window *= 2) {
+      const auto size = std::min<uint64_t>(window, info.length);
+      const auto tail = read_mmt_endpoint(budget, callbacks, demux, info.length - size, info.length,
+                                          head.timeline, deadline);
+      out.tail_observation = tail.observation;
+      last = tail.last;
+      status = tail.status == KIRINO_END ? KIRINO_END : tail.status;
+      if (last || size == info.length || window >= KIRINO_RECORDING_ENDPOINT_BYTES ||
+          status == KIRINO_SOURCE_CHANGED || status == KIRINO_CANCELLED)
+        break;
+    }
+  }
+  if (head.first && last) {
+    if (const auto duration = span_between(*head.first, *last)) {
+      out.observed_start = micros(*head.first);
+      out.observed_end = micros(*last);
+      out.duration = *duration;
+      out.confidence = KIRINO_DURATION_ESTIMATED;
+      out.basis = KIRINO_TIME_BOUNDED_ENDPOINTS;
+      out.reason = KIRINO_TIME_INCOMPLETE;
+      out.observed_end_offset = info.length;
+      status = KIRINO_END;
+    }
+  }
+  if (out.confidence == KIRINO_DURATION_UNKNOWN)
+    out.reason =
+        status == KIRINO_OK || status == KIRINO_END || (status == KIRINO_LIMIT && !head.first)
+            ? KIRINO_TIME_NO_TIMESTAMPS
+            : failure_reason(status);
+  out.read_bytes = budget.reader.byte_count();
+  out.read_count = budget.reader.read_count();
+  out.elapsed_milliseconds = uint32_t(std::min<int64_t>(
+      UINT32_MAX,
+      std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count()));
+  if (status == KIRINO_LIMIT && out.elapsed_milliseconds >= ms)
+    out.reason = KIRINO_TIME_DEADLINE;
+  out.probe_status = status;
+  return status == KIRINO_END ? KIRINO_OK : status;
+}
+} // namespace
+
 extern "C" KirinoStatus kirino_demux_probe_time_info(KirinoDemux *demux, const KirinoSource *source,
                                                      const KirinoRecordingProbeConfig *requested) {
   if (!demux || !source)
     return KIRINO_INVALID_DATA;
   if (demux->mmt)
-    return KIRINO_UNSUPPORTED;
+    return kirino::api::boundary([&] {
+      KirinoRecordingTimeInfo result{};
+      const auto status = probe_mmt_time(
+          *demux, *source, requested ? *requested : KirinoRecordingProbeConfig{}, result);
+      demux->probed_time = result;
+      return status;
+    });
   return kirino::api::boundary([&] {
     auto c = requested ? *requested : KirinoRecordingProbeConfig{};
     auto identity = kirino_analysis_identity(demux->analysis.get());

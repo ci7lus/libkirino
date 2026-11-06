@@ -524,6 +524,39 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     XCTAssertGreaterThan(CMTimeGetSeconds(value.cmTime), 2)
     await session.stop()
   }
+  /// A finite MMT recording reports its duration from its head and tail,
+  /// over a file and over HTTP ranges, and the position reports a fraction.
+  func testBS8KRecordingReportsDuration() async throws {
+    let fixture = Self.fixtureURL.deletingLastPathComponent().appendingPathComponent(
+      "bs8k-multichannel.mmts")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "BS8K fixture missing")
+    let server = try HTTPFixtureServer(.range, body: try Data(contentsOf: fixture))
+    for context in [
+      try PlaybackSourceContext(.file(fixture)),
+      try PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))),
+    ] {
+      let backend = await FakeOutput()
+      await OutputActor.run { backend.autoComplete = true }
+      let session = await PlaybackSession(
+        output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+      _ = try await session.prepare(context)
+      let display = await backend.displayingAtClock()
+      try await session.play()
+      let clock = await backend.advancingClock()
+      var position = await session.position()
+      for _ in 0..<30 where position.timeFraction == nil {
+        try await Task.sleep(for: .milliseconds(100))
+        position = await session.position()
+      }
+      clock.cancel()
+      display.cancel()
+      await session.stop()
+      let duration = try XCTUnwrap(position.recordingTime?.duration, "no MMT duration")
+      XCTAssertEqual(CMTimeGetSeconds(duration.cmTime), 26.0, accuracy: 0.2)
+      XCTAssertEqual(position.recordingTime?.confidence, .estimated)
+      XCTAssertNotNil(position.timeFraction)
+    }
+  }
   func testHTTPRecordingDeliversAudioAndVideo() async throws {
     let server = try HTTPFixtureServer(.range, body: try prefix())
     defer { server.stop() }

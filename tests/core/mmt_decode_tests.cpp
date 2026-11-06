@@ -900,10 +900,54 @@ void opened_demux_continues_a_carried_timeline() {
   CHECK(fresh.first().value != sought.value);
 }
 
+// A finite MMT recording's duration comes from its head and tail windows: a
+// tail demux continues the head's timeline, so the sequential end time of
+// the whole recording matches the estimate.
+void endpoint_duration(const char *name, double sequential_end) {
+  File file(path(name)), tail(path(name));
+  auto source = file.source(), probe = tail.source();
+  KirinoInputConfig input_config{};
+  input_config.wait_for_mmt_context = true;
+  input_config.max_probe_bytes = input_config.max_retained_bytes = 16u << 20;
+  input_config.max_probe_milliseconds = 600000;
+  input_config.max_probe_reads = 1u << 20;
+  KirinoInput *input = nullptr;
+  CHECK_EQ(kirino_input_create(&source, &input_config, &input), KIRINO_OK);
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input_owner(input,
+                                                                            kirino_input_release);
+  CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
+  KirinoDemuxConfig config{};
+  config.input = input;
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
+  KirinoRecordingTimeInfo time{};
+  CHECK_EQ(kirino_demux_time_info(raw, &time), KIRINO_UNSUPPORTED);
+  KirinoRecordingProbeConfig probe_config{};
+  probe_config.source_consistency_checked = true;
+  CHECK_EQ(kirino_demux_probe_time_info(raw, &probe, &probe_config), KIRINO_OK);
+  CHECK_EQ(kirino_demux_time_info(raw, &time), KIRINO_OK);
+  CHECK_EQ(time.confidence, KIRINO_DURATION_ESTIMATED);
+  CHECK_EQ(time.basis, KIRINO_TIME_BOUNDED_ENDPOINTS);
+  CHECK(time.origin_observed);
+  CHECK(!time.time_seek_supported);
+  CHECK(!time.known_seek_range);
+  const double duration = double(time.duration.value) / time.duration.timescale;
+  std::cerr << name << " duration=" << duration << " read=" << time.read_bytes
+            << " ms=" << time.elapsed_milliseconds << '\n';
+  CHECK(std::abs(duration - sequential_end) < 0.001);
+  CHECK(time.read_bytes <= KIRINO_RECORDING_PROBE_BYTES);
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc > 2 && std::string(argv[1]) == "boundary") {
       configuration_boundary_keeps_the_native_epoch(argv[2]);
+      return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "duration") {
+      endpoint_duration("bs8k-multichannel.mmts", 26.015);
+      endpoint_duration("bs4k-hlg.mmts", 251.831);
       return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "timeline") {
@@ -929,6 +973,8 @@ int main(int argc, char **argv) {
     bs8k_b62_documents_select_and_render();
     bs4k_byte_seek_reacquires_and_decodes();
     opened_demux_continues_a_carried_timeline();
+    endpoint_duration("bs8k-multichannel.mmts", 26.015);
+    endpoint_duration("bs4k-hlg.mmts", 251.831);
     std::cout << "PASS MMT HEVC/LATM decode from supplied BS4K/BS8K recordings\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

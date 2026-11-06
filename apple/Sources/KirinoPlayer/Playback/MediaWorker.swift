@@ -333,7 +333,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private func prepareTimingInput(
     _ prepared: PreparedSource, primary: OpenedMediaInput, service: PlaybackServiceSelector
   ) async throws {
-    guard primary.transport == .ts else { return }
+    guard primary.transport == .ts || primary.transport == .mmt else { return }
     guard !prepared.isDVR, primary.dvrClock == nil else { return }
     let raw = primary.driver.capabilities
     guard raw.finite, raw.seekable, raw.length != nil, !isCancelled
@@ -356,7 +356,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         return try await group.next()!
       }
       let analysis = try NativeAnalysis(
-        identity: opened.identity, transport: .ts, service: service, observeClock: false)
+        identity: opened.identity, transport: primary.transport, service: service,
+        observeClock: false)
       let stored = lock.withLock {
         guard !cancelled, ContinuousClock.now < deadline else { return false }
         pendingTiming = TimingInput(opened: opened, deadline: deadline, analysis: analysis)

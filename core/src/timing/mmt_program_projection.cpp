@@ -204,8 +204,12 @@ KirinoStatus project_mmt_program(const KirinoSISnapshot *si, const KirinoClockSn
           p.subject.value.mmt.service_id == s.service_id &&
           p.acquisition.state != KIRINO_ACQUISITION_AVAILABLE)
         v.acquisition = p.acquisition;
+    // A new version still being collected leaves the published one complete;
+    // it projects until the new version replaces it.
+    const bool collecting = v.acquisition.state == KIRINO_ACQUISITION_STALE &&
+                            v.acquisition.reasons == KIRINO_ACQUISITION_REASON_INCOMPLETE;
     if (v.acquisition.state != KIRINO_ACQUISITION_AVAILABLE &&
-        v.acquisition.state != KIRINO_ACQUISITION_ABSENT) {
+        v.acquisition.state != KIRINO_ACQUISITION_ABSENT && !collecting) {
       v.reason = KIRINO_PROJECTION_INCOMPLETE_PROGRAM;
       return finish();
     }

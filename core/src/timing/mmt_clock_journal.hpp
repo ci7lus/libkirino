@@ -85,7 +85,14 @@ class MMTClockJournal final : public mmt::InformationSink {
   std::vector<std::shared_ptr<const MMTPFPublication>> programs_;
   std::array<MMTClockReceipt, 64> ntp_{};
   size_t ntp_count_ = 0;
-  std::optional<MMTCalendarReceipt> calendar_;
+  // The newest MH-TOT is checked against the NTP after it; until then the
+  // previous checked one applies.
+  std::optional<MMTCalendarReceipt> calendar_, checked_calendar_;
+
+  const std::optional<MMTCalendarReceipt> &applied_calendar() const {
+    return calendar_ && !calendar_->after && checked_calendar_ ? checked_calendar_ : calendar_;
+  }
+
   uint64_t serial_ = 0, revision_ = 0, gap_serial_ = 0;
   std::optional<uint64_t> missed_through_;
   std::array<KirinoServiceID, 64> evicted_services_{};

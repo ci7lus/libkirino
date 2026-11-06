@@ -751,6 +751,18 @@ void signalling_completion_brackets_are_after_interleaved_ntp() {
   CHECK(c->mmt_history->calendar->before->offset > c->mmt_history->calendar->offset);
   CHECK_EQ(timing::project_mmt_clock(*e, *c->mmt_history, e->begin_us).state,
            KIRINO_PROJECTION_KNOWN);
+  // A repeated MH-TOT waits for the next NTP; the checked one still applies.
+  auto next_tot = mmt_fixture::mh_tot_message();
+  next_tot[8] = 0xc0;
+  next_tot[9] = 0x79;
+  next_tot[10] = 0x12;
+  next_tot[11] = 0x45;
+  next_tot[12] = 0x03;
+  mmt_information_fixture::seal(next_tot);
+  calendar.feed(signal(next_tot, 0xff03, 3));
+  c = calendar.clock();
+  CHECK_EQ(timing::project_mmt_clock(*e, *c->mmt_history, e->begin_us).state,
+           KIRINO_PROJECTION_KNOWN);
 }
 
 void complete_empty_partial_and_evicted_programs_remain_distinct() {
@@ -779,8 +791,14 @@ void complete_empty_partial_and_evicted_programs_remain_distinct() {
   auto section = mmt_fixture::mh_eit_message();
   section[10] = 0xc9;
   mmt_information_fixture::seal(section);
+  // While a new version is collected, the complete published version still
+  // projects; the acquisition reports the pending version.
   partial.feed(signal(section, 0xff02, 20));
-  CHECK_EQ(partial.project(e)->view.reason, KIRINO_PROJECTION_INCOMPLETE_PROGRAM);
+  auto pending = partial.project(e);
+  CHECK_EQ(pending->view.state, KIRINO_PROJECTION_KNOWN);
+  CHECK_EQ(pending->view.present->event_id, 1u);
+  CHECK_EQ(pending->view.acquisition.state, KIRINO_ACQUISITION_STALE);
+  CHECK_EQ(pending->view.acquisition.reasons, uint32_t(KIRINO_ACQUISITION_REASON_INCOMPLETE));
   Harness evicted;
   wire = headers(((anchor_seconds - 2) << 32) | 0x80000000);
   append(wire, ntp((anchor_seconds - 4) << 32));

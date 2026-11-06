@@ -224,6 +224,7 @@ void MMTClockJournal::reset(KirinoObservationID observation) {
   programs_.clear();
   ntp_count_ = 0;
   calendar_.reset();
+  checked_calendar_.reset();
   observation_ = observation;
   identity_ = std::move(identity);
   serial_ = gap_serial_ = 0;
@@ -353,6 +354,8 @@ void MMTClockJournal::collect(const mmt::Information &root) {
   calendar_domain_unresolved_ = root.time_tables.size() > 1;
   for (const auto &t : root.time_tables)
     if (!calendar_ || t->observed_offset > calendar_->offset) {
+      if (calendar_ && calendar_->after)
+        checked_calendar_ = calendar_;
       calendar_ = MMTCalendarReceipt{t->observed_offset, t->unix_ms, {}, {}};
       if (ntp_count_ && ntp_[ntp_count_ - 1].qualified)
         calendar_->before = ntp_[ntp_count_ - 1];
@@ -649,7 +652,7 @@ std::shared_ptr<const MMTClockHistory> MMTClockJournal::history() {
                                evicted_services_.begin() + evicted_count_);
   out->eviction_overflow = eviction_overflow_;
   out->calendar_domain_unresolved = calendar_domain_unresolved_;
-  out->calendar = calendar_;
+  out->calendar = applied_calendar();
   out->gap_serial = gap_serial_;
   out->limited = limited_ || mapping_limited_ || binding_limited_;
   out->conflicting = conflicting_;
@@ -997,7 +1000,8 @@ KirinoClockPointView MMTClockJournal::project(const KirinoClockEvidence &e,
   });
   return project_with(e,
                       {limited_ || mapping_limited_ || binding_limited_, conflicting_ || conflict,
-                       calendar_domain_unresolved_, std::span(ntp_).first(ntp_count_), calendar_},
+                       calendar_domain_unresolved_, std::span(ntp_).first(ntp_count_),
+                       applied_calendar()},
                       requested);
 }
 } // namespace kirino::timing

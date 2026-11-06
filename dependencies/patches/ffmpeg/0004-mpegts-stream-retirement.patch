@@ -4,7 +4,7 @@
 # Public extension is maintained locally and has not been submitted upstream.
 --- a/libavcodec/parser.c
 +++ b/libavcodec/parser.c
-@@ -210,6 +210,43 @@
+@@ -210,6 +210,45 @@
      }
  }
 
@@ -12,9 +12,11 @@
 +{
 +    switch (s->parser->codec_ids[0]) {
 +    case AV_CODEC_ID_AAC:
++    case AV_CODEC_ID_AAC_LATM:
 +    case AV_CODEC_ID_MPEG1VIDEO:
 +    case AV_CODEC_ID_MPEG2VIDEO:
 +    case AV_CODEC_ID_H264:
++    case AV_CODEC_ID_HEVC:
 +        return s->priv_data;
 +    default:
 +        return NULL;
@@ -124,7 +126,7 @@
 + * Nonnegative accepts; a negative AVERROR rejects terminally. The callback
 + * may release caller-owned packets, but must not call into this context.
 + * Install before open to cover probing and newly discovered streams. NULL
-+ * removes the callback. The aggregate 8 MiB audio/16 MiB other-kind default
++ * removes the callback. The aggregate 8 MiB audio/64 MiB other-kind default
 + * bounds and explicit per-stream limits remain enforced independently.
 + */
 +int avformat_set_compressed_buffer_admission(AVFormatContext *s,
@@ -144,7 +146,7 @@
 +
 +/**
 + * Bound compressed storage for an MPEG-TS stream, including seal staging.
-+ * The minimum is 64 KiB. Default limits are 8 MiB for audio and 16 MiB otherwise.
++ * The minimum is 64 KiB. Default limits are 8 MiB for audio and 64 MiB otherwise.
 + * A packet or parser exceeding the limit returns AVERROR(ENOBUFS); the caller
 + * must use its bounded damaged-input recovery rather than retrying indefinitely.
 + * This does not include the decoder, input AVIO buffer or caller-owned packets.
@@ -282,7 +284,7 @@
 +    if (sti->retirement_buffer_limit)
 +        return sti->retirement_buffer_limit;
 +    return st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO ?
-+           8 * 1024 * 1024 : 16 * 1024 * 1024;
++           8 * 1024 * 1024 : 64 * 1024 * 1024;
 +}
 +
 +static int64_t retirement_queue_size(const PacketList *list, int stream_index)
@@ -389,7 +391,7 @@
 +    FFFormatContext *fc = &ff_fc_internal(s)->fc;
 +    int64_t total = 0, own = 0;
 +    int64_t limit = st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO ?
-+                    8 * 1024 * 1024 : 16 * 1024 * 1024;
++                    8 * 1024 * 1024 : 64 * 1024 * 1024;
 +    if (extra < 0 || extra > limit)
 +        return AVERROR(ENOBUFS);
 +    for (unsigned i = 0; i < s->nb_streams; i++) {

@@ -24,7 +24,9 @@ struct PlaybackLimits: Sendable {
   func pendingCount(_ kind: PlaybackTrack.Kind) -> Int { kind == .audio ? 127 : 31 }
   let maxPendingBytes: Int
   let inputBufferBytes = 64 * 1024
-  let maxPrepareBytes: UInt64 = 16 * 1024 * 1024
+  // BS8K MMT carries about 8 MB/s and repeats its TLV context about every
+  // 4.2 MB; preparation covers a lost context plus demux initialization.
+  let maxPrepareBytes: UInt64 = 32 * 1024 * 1024
   let maxRecoveryBytes: UInt64
   let maxPrepareMilliseconds: UInt32
   let maxRecoveryMilliseconds: UInt32

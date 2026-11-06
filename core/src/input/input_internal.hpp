@@ -28,10 +28,11 @@ struct KirinoSourceIdentity {
 namespace kirino {
 inline constexpr uint64_t input_probe_outer_bytes = 256 * 1024;
 inline constexpr uint64_t input_probe_inner_bytes = 2 * 1024 * 1024;
-// Playback preparation that waits for an MMT context. A BS8K recording needed
-// about 4.5 MiB before its first complete context; the cap leaves half of the
-// default 16 MiB preparation budget for demux initialization.
-inline constexpr uint64_t input_probe_mmt_context_bytes = 8 * 1024 * 1024;
+// Playback preparation that waits for an MMT context. BS8K repeats its full
+// TLV context about every 4.2 MB, so joining live input can need about 13 MB
+// when one context is lost; the cap leaves half of the 32 MiB preparation
+// budget for demux initialization.
+inline constexpr uint64_t input_probe_mmt_context_bytes = 16 * 1024 * 1024;
 KirinoStatus create_source_identity(std::shared_ptr<storage::RetainedBudget>,
                                     KirinoSourceIdentity **);
 enum class ReadLimit { none, bytes, reads, deadline };

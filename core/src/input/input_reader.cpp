@@ -272,9 +272,13 @@ KirinoStatus KirinoInput::probe() {
         (config.hint_outer != KIRINO_OUTER_UNKNOWN && config.hint_outer != info.outer) ||
         (config.hint_inner != KIRINO_INNER_UNKNOWN && info.inner != KIRINO_INNER_UNKNOWN &&
          config.hint_inner != info.inner);
+    // Live input can begin with null, malformed or context-less packets;
+    // the caller expecting MMT reads on until its byte limit. At the end a
+    // missing context still leaves the inner format undecided.
     if (config.wait_for_mmt_context && info.outer == KIRINO_OUTER_TLV &&
         info.inner == KIRINO_INNER_UNKNOWN &&
-        (info.inner_reason & KIRINO_INNER_REASON_CONTEXT_MISSING))
+        (boundary == kirino::ProbeBoundary::more ||
+         (info.inner_reason & KIRINO_INNER_REASON_CONTEXT_MISSING)))
       return false;
     return true;
   };

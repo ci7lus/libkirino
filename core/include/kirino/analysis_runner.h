@@ -109,7 +109,7 @@ typedef struct {
 } KirinoAnalysisResultView;
 
 /* Already-open source. All operations are serialized except cancel. Zero
- * budgets choose 64 MiB /65536 reads /5000 ms /16 MiB retained /32 handles.
+ * budgets choose 64 MiB /65536 reads /5000 ms /32 MiB retained /32 handles.
  * Applications/raw/resources use the optional collector without starting media.
  * Resource requests require 1..256 unique module selectors. The first observed
  * DII identity is fixed per selector; a later change terminates STALE and keeps

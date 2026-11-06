@@ -350,6 +350,29 @@ static void unsupported_formats_and_masks() {
   CHECK(!r);
 }
 
+// BS8K repeats its full-header context about every 4.2 MB, so analysis that
+// needs the inner format waits for it as playback preparation does.
+static void late_mmt_context_identifies_the_inner_format() {
+  input_test::Bytes b;
+  const input_test::Bytes filler(1400, 0);
+  while (b.size() < 5500 * 1024)
+    input_test::append(b, input_test::tlv(3, input_test::compressed(7, 0x61, filler)));
+  input_test::append(b,
+                     input_test::tlv(3, input_test::compressed(7, 0x60, input_test::signalling())));
+  input_test::append(
+      b, input_test::tlv(3, input_test::compressed(7, 0x61, input_test::signalling(2))));
+  input_test::pad_tlv(b);
+  input_test::Source source(b);
+  KirinoAnalysisRequest request{};
+  request.information = KIRINO_INFO_SERVICES;
+  auto r = create(source, request);
+  drive(r.get());
+  auto q = state(r.get());
+  CHECK_EQ(q.format.outer, KIRINO_OUTER_TLV);
+  CHECK_EQ(q.format.inner, KIRINO_INNER_MMT);
+  CHECK_EQ(q.end, KIRINO_RUN_EOF);
+}
+
 static void unknown_codec_and_no_per_packet_snapshots() {
   Stream bytes;
   bytes.add(0, si_test::pat());
@@ -488,6 +511,7 @@ int main() {
     idle_query_observes_absolute_deadline();
     blocking_deadline_cancel_and_idle();
     unsupported_formats_and_masks();
+    late_mmt_context_identifies_the_inner_format();
     unknown_codec_and_no_per_packet_snapshots();
     retained_limit_preserves_terminal_envelope();
     source_failures_are_distinct();

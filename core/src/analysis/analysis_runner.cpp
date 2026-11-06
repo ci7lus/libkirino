@@ -169,21 +169,23 @@ KirinoAnalysisRun::KirinoAnalysisRun(const KirinoSource &source, KirinoAnalysisR
   if (!request.max_milliseconds)
     request.max_milliseconds = 5000;
   if (!request.max_retained_bytes)
-    request.max_retained_bytes = 16 * 1024 * 1024;
+    request.max_retained_bytes = 32 * 1024 * 1024;
   if (!request.max_snapshots)
     request.max_snapshots = 32;
   const bool wants_broadcast = request.information & broadcast_information;
-  const size_t analysis_limit =
-      wants_broadcast ? request.max_retained_bytes / 2 : request.max_retained_bytes;
   const bool needs_inner =
       (request.information & ~uint32_t(KIRINO_INFO_INPUT | broadcast_information)) != 0;
   const auto source_info = reader.info();
+  // The probe prefix is retained beside the analysis; an inner format waits
+  // for an MMT context as playback preparation does.
   auto prefix = std::min<uint64_t>(
-      {needs_inner ? kirino::input_probe_inner_bytes : kirino::input_probe_outer_bytes,
-       analysis_limit / 8, request.max_input_bytes});
+      {needs_inner ? kirino::input_probe_mmt_context_bytes : kirino::input_probe_outer_bytes,
+       request.max_retained_bytes / 2, request.max_input_bytes});
   if (source_info.finite && source_info.length_known && source_info.length < prefix)
     prefix = source_info.length + 1;
   prefix = std::max<uint64_t>(1, prefix);
+  const size_t shared = request.max_retained_bytes - size_t(prefix);
+  const size_t analysis_limit = size_t(prefix) + (wants_broadcast ? shared / 2 : shared);
   if (request.module_count > 256 || (wants_broadcast && (request.broadcast.service_count > 16 ||
                                                          request.broadcast.raw_pid_count > 64 ||
                                                          request.broadcast.component_count > 64)))

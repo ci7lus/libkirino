@@ -46,7 +46,7 @@ public struct AnalysisRequest: Sendable {
   public init(
     information: AnalysisInformation, service: PlaybackServiceSelector = .automatic,
     maxInputBytes: UInt64 = 64 * 1024 * 1024, maxReads: UInt64 = 65536,
-    maxRetainedBytes: Int = 16 * 1024 * 1024, maxSnapshots: Int = 32,
+    maxRetainedBytes: Int = 32 * 1024 * 1024, maxSnapshots: Int = 32,
     deadline: Duration = .seconds(5), rawPIDs: [UInt16] = [],
     maxRawSections: Int = 64, maxRawBytes: Int = 256 * 1024,
     modules: [BroadcastModuleSelector] = []

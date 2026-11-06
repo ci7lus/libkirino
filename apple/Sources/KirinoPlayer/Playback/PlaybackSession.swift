@@ -2479,7 +2479,7 @@ public actor PlaybackSession {
       fail(.failed(code: -1))
       throw PlaybackFailure.failed(code: -1)
     }
-    return try await withTaskCancellationHandler(
+    let catalog = try await withTaskCancellationHandler(
       operation: {
         try await withCheckedThrowingContinuation { completion in
           preparing = completion
@@ -2488,6 +2488,23 @@ public actor PlaybackSession {
             generation: token, seek: nil)
         }
       }, onCancel: { [weak self] in Task { await self?.cancelOperation(token) } })
+    await awaitHeadOrigin(of: prepared, generation: token)
+    return catalog
+  }
+  /// A local MMT recording's origin comes from its first audio and video
+  /// samples, which the worker reaches shortly after the catalog. A seek
+  /// carries the origin to its worker only once it exists, so prepare waits
+  /// for it, within a bound, before returning.
+  private func awaitHeadOrigin(of prepared: PreparedSource, generation token: UInt64) async {
+    guard case .file = prepared.source, !prepared.isLive else { return }
+    let deadline = ContinuousClock.now + .seconds(2)
+    while token == generation, source === prepared, ContinuousClock.now < deadline {
+      if let p = informationPublication() {
+        guard p.format.inner == .mmt else { return }
+        if p.recordingStart.mediaOrigin != nil || p.recordingStart.state == .unavailable { return }
+      }
+      try? await Task.sleep(for: .milliseconds(20))
+    }
   }
 
   public func presentedDVRSourcePosition() async throws -> DVRPresentedSourcePosition {

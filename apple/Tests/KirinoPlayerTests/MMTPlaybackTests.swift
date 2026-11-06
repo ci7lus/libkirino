@@ -257,6 +257,34 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     XCTAssertNil(failed.withLock { $0 }, "BS8K byte seek failed")
     XCTAssertTrue(state.withLock { $0.done })
   }
+  /// Restoring a position seeks right after prepare. The recording's origin
+  /// comes from its head, so prepare establishes it before returning.
+  func testBS8KByteSeekRightAfterPrepareReportsElapsed() async throws {
+    let fixture = Self.fixtureURL.deletingLastPathComponent().appendingPathComponent(
+      "bs8k-multichannel.mmts")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "BS8K fixture missing")
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let session = await PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+    _ = try await session.prepare(PlaybackSourceContext(.file(fixture)))
+    let display = await backend.displayingAtClock()
+    try await session.play()
+    let clock = await backend.advancingClock()
+    defer {
+      clock.cancel()
+      display.cancel()
+    }
+    _ = try await session.seek(toByteFraction: 0.5)
+    var elapsed: PlaybackTime?
+    for _ in 0..<50 where elapsed == nil {
+      try await Task.sleep(for: .milliseconds(100))
+      elapsed = await session.position().elapsed
+    }
+    let value = try XCTUnwrap(elapsed, "elapsed stays unknown after an early byte seek")
+    XCTAssertGreaterThan(CMTimeGetSeconds(value.cmTime), 10)
+    await session.stop()
+  }
   func testByteSeekResumesLaterAudioAndVideo() async throws {
     let size = try XCTUnwrap(
       (try FileManager.default.attributesOfItem(atPath: fixture.resolvingSymlinksInPath().path)[

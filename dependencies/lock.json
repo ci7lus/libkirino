@@ -123,6 +123,10 @@
         {
           "path": "dependencies/patches/libaribcaption/0007-b62-empty-document-clears.patch",
           "sha256": "a2f018654d10270304471805e3946aa807e87c13e1bcb49723e6baea3dd6aeef"
+        },
+        {
+          "path": "dependencies/patches/libaribcaption/0008-b62-segment-cues-last-until-replaced.patch",
+          "sha256": "baadc819fe98b4f6424563b1e64a199aa9c19b318ef760f6af7c0ece84cd2575"
         }
       ],
       "configure": [

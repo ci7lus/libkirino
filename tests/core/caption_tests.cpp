@@ -2093,7 +2093,10 @@ static void b62_duplicates_compare_geometry_sidecar_and_history() {
     const auto newest = fresh->serial;
     const auto at = fresh->content_revision;
     CHECK_EQ(kirino_caption_feed_at(fresh.get(), &changed->packet, nullptr), KIRINO_OK);
-    CHECK_GT(fresh->timeline[0].size(), before);
+    // In segment operation the changed document replaces the earlier one.
+    CHECK_GT(before, 0u);
+    for (const auto &doc : fresh->timeline[0])
+      CHECK_GT(doc->serial, newest);
     CHECK_GT(fresh->content_revision, at);
     auto s = b62::select(fresh.get(), 500);
     CHECK_GT(s->document->serial, newest);
@@ -2121,6 +2124,48 @@ static void b62_live_empty_document_clears() {
     CHECK_EQ(kirino_caption_feed_at(c.get(), &cleared->packet, nullptr), KIRINO_OK);
     CHECK_GT(kirino_caption_snapshot_view(b62::select(c.get(), 3000).get())->text_size, 0u);
     CHECK_EQ(kirino_caption_snapshot_view(b62::select(c.get(), 6000).get())->text_size, 0u);
+  }
+}
+
+// In segment operation each document replaces the previous segment. A cue
+// with no end lasts until the next document, and an earlier document's cues
+// after a later document starts no longer apply.
+static void b62_segment_documents_replace_earlier_ones() {
+  const auto document = [](const std::string &timing, const char *text) {
+    return b62::head + R"(ttp:extent="1920px 1080px"><head><layout>
+ <region xml:id="r" tts:origin="0px 0px" tts:extent="1920px 1080px"/></layout></head>
+ <body><div><p region="r" )" +
+           timing + "><span>" + text + "</span></p></div></body></tt>";
+  };
+  const auto text = [](KirinoCaption *c, int64_t at) {
+    const auto s = b62::select(c, at);
+    const auto *v = kirino_caption_snapshot_view(s.get());
+    return std::string(v->text ? v->text : "", v->text ? v->text_size : 0);
+  };
+  b62::Timing segment{};
+  segment.operation_mode = 1;
+  segment.timing_mode = 8;
+  {
+    auto c = b62::store();
+    auto open = b62::unit(document(R"(begin="0s")", "続く"), {}, 1000, segment);
+    CHECK_EQ(kirino_caption_feed_at(c.get(), &open->packet, nullptr), KIRINO_OK);
+    CHECK(text(c.get(), 7000).find("続く") != std::string::npos);
+    auto next = b62::unit(document(R"(begin="0s" end="2s")", "次"), {}, 10000, segment);
+    CHECK_EQ(kirino_caption_feed_at(c.get(), &next->packet, nullptr), KIRINO_OK);
+    CHECK(text(c.get(), 9000).find("続く") != std::string::npos);
+    CHECK(text(c.get(), 11000).find("次") != std::string::npos);
+    CHECK(text(c.get(), 13000).empty());
+  }
+  {
+    auto c = b62::store();
+    auto first = b62::unit(document(R"(begin="0s" end="10s")", "前"), {}, 0, segment);
+    CHECK_EQ(kirino_caption_feed_at(c.get(), &first->packet, nullptr), KIRINO_OK);
+    auto second = b62::unit(document(R"(begin="0s" end="8s")", "後"), {}, 5000, segment);
+    CHECK_EQ(kirino_caption_feed_at(c.get(), &second->packet, nullptr), KIRINO_OK);
+    CHECK(text(c.get(), 3000).find("前") != std::string::npos);
+    CHECK(text(c.get(), 6000).find("後") != std::string::npos);
+    CHECK(text(c.get(), 11000).find("後") != std::string::npos);
+    CHECK(text(c.get(), 14000).empty());
   }
 }
 
@@ -2192,6 +2237,8 @@ int main() {
            {"b62_background_image_only_cues_render", b62_background_image_only_cues_render},
            {"b62_external_references_are_refused", b62_external_references_are_refused},
            {"b62_live_empty_document_clears", b62_live_empty_document_clears},
+           {"b62_segment_documents_replace_earlier_ones",
+            b62_segment_documents_replace_earlier_ones},
            {"b62_timing_modes_place_or_refuse_documents",
             b62_timing_modes_place_or_refuse_documents},
            {"b62_selection_ignores_b24_language_tag", b62_selection_ignores_b24_language_tag},

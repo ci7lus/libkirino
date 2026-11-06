@@ -1,0 +1,18 @@
+--- a/src/decoder/b62_decoder_impl.cpp
++++ b/src/decoder/b62_decoder_impl.cpp
+@@ -159,6 +159,15 @@
+     if (timed_content.empty()) {
+         return B62DecodeStatus::kNoCaption;
+     }
++    // A segment document replaces the previous segment, so a paragraph
++    // without an end or duration stays until the next document.
++    if (options.operation_mode == B62OperationMode::kSegment) {
++        for (B62RawCue& raw : timed_content.cues) {
++            if (!raw.end) {
++                raw.indefinite = true;
++            }
++        }
++    }
+ 
+     std::vector<B62InlineTimeline> inline_timelines;
+     if (preserve_document_layout) {

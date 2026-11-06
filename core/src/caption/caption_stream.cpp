@@ -642,18 +642,34 @@ KirinoStatus KirinoCaption::feed_b62(const KirinoPacket &packet) {
     floor = items.front()->caption->pts;
   // Admit the whole result or none of it. A repeated document yields cues
   // equal to published ones in time, text, geometry and sidecar content.
-  std::vector<std::pair<Caption *, size_t>> admitted;
-  size_t bytes = 0;
-  for (auto &caption : decoded.captions) {
+  const auto published = [&](const Caption &caption, std::optional<int64_t> before) {
+    return std::any_of(items.begin(), items.end(), [&](const auto &d) {
+      return (!before || d->caption->pts < *before) && same_cue(*d->caption, caption) &&
+             same_sidecar(d->b62 ? d->b62->value.get() : nullptr, sidecar);
+    });
+  };
+  // A segment document replaces the previous segment: from its first cue on,
+  // earlier documents' cues, including their closing clears, no longer apply.
+  std::optional<int64_t> replaces;
+  bool repeated = true;
+  for (const auto &caption : decoded.captions) {
     // Every option set places each cue, so an untimed cue is malformed.
     if (caption.pts == PTS_NOPTS)
       return refuse(KIRINO_INVALID_DATA);
     if (floor && caption.pts < *floor)
       continue;
-    if (std::any_of(items.begin(), items.end(), [&](const auto &d) {
-          return same_cue(*d->caption, caption) &&
-                 same_sidecar(d->b62 ? d->b62->value.get() : nullptr, sidecar);
-        }))
+    repeated = repeated && published(caption, std::nullopt);
+    if (options.operation_mode == B62OperationMode::kSegment)
+      replaces = std::min(replaces.value_or(caption.pts), caption.pts);
+  }
+  if (repeated)
+    return KIRINO_OK;
+  std::vector<std::pair<Caption *, size_t>> admitted;
+  size_t bytes = 0;
+  for (auto &caption : decoded.captions) {
+    if (floor && caption.pts < *floor)
+      continue;
+    if (published(caption, replaces))
       continue;
     const auto size = kirino::caption::charge(caption, 7680, 4320);
     if (caption.regions.size() > config.max_regions || size > config.max_retained_bytes - bytes)
@@ -696,6 +712,15 @@ KirinoStatus KirinoCaption::feed_b62(const KirinoPacket &packet) {
     }
   } catch (const kirino::api::Error &) {
     return refuse(KIRINO_LIMIT);
+  }
+  if (replaces) {
+    std::vector<std::decay_t<decltype(items.back())>> superseded;
+    while (!items.empty() && items.back()->caption->pts >= *replaces) {
+      superseded.push_back(std::move(items.back()));
+      items.pop_back();
+    }
+    for (const auto &doc : superseded)
+      forget(*doc);
   }
   retained += sidecar_bytes;
   for (auto &doc : documents) {

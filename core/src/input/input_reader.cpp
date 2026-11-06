@@ -255,6 +255,7 @@ KirinoStatus KirinoInput::probe() {
 
   std::array<uint8_t, 4096> buffer{};
   KirinoStatus result = KIRINO_OK;
+  size_t classified = 0;
   auto identify = [&](kirino::ProbeBoundary boundary) {
     auto classified = kirino::classify_input(prefix, boundary);
     info.candidate_mask = classified.candidates;
@@ -297,8 +298,15 @@ KirinoStatus KirinoInput::probe() {
     info.observed_end = read.physical_offset + read.count;
     info.observed_bytes = prefix.size();
     info.retained_bytes = prefix.size();
-    if (identify(kirino::ProbeBoundary::more))
-      break;
+    // Classification rescans the whole prefix. Rescanning after every read
+    // is quadratic in a large MMT prefix whose context comes late, so past
+    // 64 KiB wait for an eighth more data.
+    if (prefix.size() == limit || prefix.size() <= 64 * 1024 ||
+        prefix.size() - classified >= classified / 8) {
+      classified = prefix.size();
+      if (identify(kirino::ProbeBoundary::more))
+        break;
+    }
     if (prefix.size() == limit) {
       result = KIRINO_LIMIT;
       break;

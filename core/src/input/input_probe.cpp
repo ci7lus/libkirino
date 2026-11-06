@@ -305,11 +305,9 @@ InputClassification classify_input(std::span<const uint8_t> bytes, ProbeBoundary
              best.packets);
   else
     complete |= ts_winners;
-  for (size_t start = 0; start + 4 <= bytes.size(); ++start) {
-    if (bytes[start] != 0x7f || !tlv_type(bytes[start + 1]))
-      continue;
-    size_t cursor = start, count = 0;
-    InnerProbe inner;
+  InnerProbe inner;
+  auto walk = [&](size_t &cursor) {
+    size_t count = 0;
     while (cursor + 4 <= bytes.size() && bytes[cursor] == 0x7f && tlv_type(bytes[cursor + 1])) {
       size_t length = u16(bytes, cursor + 2);
       if (length > bytes.size() - cursor - 4)
@@ -323,9 +321,26 @@ InputClassification classify_input(std::span<const uint8_t> bytes, ProbeBoundary
       ++count;
       cursor += 4 + length;
     }
+    return count;
+  };
+  for (size_t start = 0; start + 4 <= bytes.size(); ++start) {
+    if (bytes[start] != 0x7f || !tlv_type(bytes[start + 1]))
+      continue;
+    size_t cursor = start;
+    inner = InnerProbe{};
+    const auto count = walk(cursor);
     if (count)
       result.candidates |= KIRINO_CANDIDATE_TLV;
     if (count >= 3) {
+      // Damage inside the stream breaks one run. Later runs keep the
+      // same contexts, so a context sent after the break still counts.
+      for (size_t next = cursor + 1; !inner.mmt() && next + 4 <= bytes.size(); ++next) {
+        if (bytes[next] != 0x7f || !tlv_type(bytes[next + 1]))
+          continue;
+        size_t resumed = next;
+        if (walk(resumed))
+          next = resumed - 1;
+      }
       result.inner_reason = inner.mmt() ? 0 : inner.reason;
       identify(KIRINO_OUTER_TLV, inner.mmt() ? KIRINO_INNER_MMT : KIRINO_INNER_UNKNOWN,
                KIRINO_CANDIDATE_TLV, KIRINO_IDENTIFY_TLV | inner.profiles(), start, count);

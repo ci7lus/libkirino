@@ -249,6 +249,12 @@ def generate():
     commands['p4-services'] = ['-i', base, '-map', '0:v:0', '-map', '0:a:0', '-c', 'copy',
                                 '-program', 'program_num=1:st=0', '-program', 'program_num=2:st=1']
     commands['p5-multi-audio'] = ['-i', base, '-map', '0:v:0', '-map', '0:a:0', '-map', '0:a:0', '-c', 'copy']
+    # The codecs BS4K/8K TS uses: HEVC video and AAC in LATM (stream type 0x11).
+    commands['bs-hevc-latm'] = ['-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=60000/1001',
+                                '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
+                                '-t', '2', '-c:v', 'libx265', '-x265-params', 'log-level=error',
+                                '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '48000', '-ac', '2',
+                                '-mpegts_flags', 'latm']
     for name, arguments in commands.items():
         subprocess.run([str(x) for x in [tool, '-v', 'error', '-nostdin', '-y',
                          *arguments, '-f', 'mpegts', output / f'{name}.ts']], check=True,

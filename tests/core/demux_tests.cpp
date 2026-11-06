@@ -5,6 +5,7 @@
 #include "ts_fixture.hpp"
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <kirino/recording.h>
 #include <memory>
 using Demux = std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)>;
@@ -37,6 +38,41 @@ Demux open(fixture::MemorySource &memory, uint16_t service = 100) {
     throw std::runtime_error("demux open status " + std::to_string(status));
   CHECK(demux);
   return {demux, kirino_demux_destroy};
+}
+
+// BS4K/8K TS carries HEVC video and LATM audio: they open with their parser
+// storage accounted, and are delivered as media.
+void hevc_and_latm_streams_open() {
+  std::ifstream file(std::string(KIRINO_TEST_ROOT) + "/.local/fixtures/bs-hevc-latm.ts",
+                     std::ios::binary);
+  CHECK(file.good());
+  fixture::Bytes bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  fixture::MemorySource memory(std::move(bytes));
+  auto source = memory.source();
+  KirinoDemuxConfig config{};
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  Demux demux(raw, kirino_demux_destroy);
+  KirinoMediaCatalog *catalog = nullptr;
+  CHECK_EQ(kirino_demux_media_catalog(raw, &catalog), KIRINO_OK);
+  auto *view = kirino_media_catalog_view(catalog);
+  bool hevc = false, latm = false;
+  for (size_t i = 0; i < view->track_count; ++i) {
+    hevc |= view->tracks[i].codec == KIRINO_CODEC_HEVC;
+    latm |= view->tracks[i].codec == KIRINO_CODEC_AAC_LATM;
+  }
+  kirino_media_catalog_release(catalog);
+  CHECK(hevc);
+  CHECK(latm);
+  size_t video = 0, audio = 0;
+  for (KirinoPacket *raw_packet = nullptr; kirino_demux_next(raw, &raw_packet) == KIRINO_OK;) {
+    Packet packet(raw_packet, kirino_packet_release);
+    video += kirino_packet_view(raw_packet)->codec == KIRINO_CODEC_HEVC;
+    audio += kirino_packet_view(raw_packet)->codec == KIRINO_CODEC_AAC_LATM;
+  }
+  // Two seconds at 59.94 Hz, and 48 kHz AAC frames of 1024 samples.
+  CHECK_GT(video, 100u);
+  CHECK_GT(audio, 80u);
 }
 
 void compressed_storage_admission_covers_preparation_and_rejection() {
@@ -780,6 +816,7 @@ int main() {
     catalogs_reject_foreign_source_and_identity();
     default_pat_order();
     compressed_storage_admission_covers_preparation_and_rejection();
+    hevc_and_latm_streams_open();
     byte_seek_rejects_nonlinear_bootstrap();
     byte_seek_bounds_and_cancel();
     byte_seek_uses_physical_coordinates();

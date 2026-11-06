@@ -8,7 +8,10 @@
 
 namespace kirino::timing {
 namespace {
-constexpr size_t entry_limit = 64, entry_bytes = 60 * 1024;
+// A mapping exists per asset and MPU. MPT repeats the timestamps of about 30
+// upcoming audio MPUs per asset, and playback reads about 3 s ahead, so the
+// MPU of the displayed picture needs room beyond those repeated entries.
+constexpr size_t mapping_limit = 256, program_limit = 64, entry_bytes = 60 * 1024;
 
 uint64_t be64(const uint8_t *p) {
   uint64_t n = 0;
@@ -141,6 +144,12 @@ ClockReservation reserve(const ClockAllocator &budget, size_t n, bool handle = f
   return reserve_clock(budget, {0, n, n, handle ? 1u : 0u});
 }
 
+// History and snapshot copies grow with the mapping count; only the shared
+// budget bounds them.
+ClockReservation reserve_copy(const ClockAllocator &budget, size_t n, bool handle = false) {
+  return reserve_clock(budget, {0, n, n, handle ? 1u : 0u});
+}
+
 std::shared_ptr<MMTClockRoot> copy_mapping(const MMTClockRoot &old, ClockReservation allocation) {
   auto record = std::make_shared<MMTClockRoot>();
   record->reservation = std::move(allocation);
@@ -191,8 +200,9 @@ const mmt::UdpFlow *flow(const mmt::Information &root, const mmt::ContextKey &co
 
 std::unique_ptr<MMTClockJournal> MMTClockJournal::create(std::shared_ptr<analysis::Budget> budget,
                                                          KirinoObservationID observation) {
-  auto allocation = reserve(budget, sizeof(MMTClockJournal) + clock_allocation_overhead +
-                                        entry_limit * (sizeof(Mapping) + sizeof(programs_[0])));
+  auto allocation =
+      reserve(budget, sizeof(MMTClockJournal) + clock_allocation_overhead +
+                          mapping_limit * sizeof(Mapping) + program_limit * sizeof(programs_[0]));
   return std::unique_ptr<MMTClockJournal>(
       new MMTClockJournal(std::move(budget), observation, std::move(allocation)));
 }
@@ -200,8 +210,8 @@ std::unique_ptr<MMTClockJournal> MMTClockJournal::create(std::shared_ptr<analysi
 MMTClockJournal::MMTClockJournal(std::shared_ptr<analysis::Budget> budget,
                                  KirinoObservationID observation, ClockReservation allocation)
     : budget_(std::move(budget)), reservation_(std::move(allocation)) {
-  mappings_.reserve(entry_limit);
-  programs_.reserve(entry_limit);
+  mappings_.reserve(mapping_limit);
+  programs_.reserve(program_limit);
   reset(observation);
 }
 
@@ -532,7 +542,7 @@ void MMTClockJournal::collect(const mmt::Information &root) {
           record->evidence = evidence;
           if (old != mappings_.end())
             mappings_.erase(old);
-          while (mappings_.size() >= entry_limit)
+          while (mappings_.size() >= mapping_limit)
             if (!evict())
               throw analysis::Limit{};
           mappings_.push_back({std::move(record), std::move(evidence), m->input_range.end, false,
@@ -573,7 +583,7 @@ void MMTClockJournal::collect_program(const mmt::Information &root,
       mmt::associate(root, program.subject.source, program.subject.service_id, program.version, 3);
   const size_t bytes = sizeof(MMTPFPublication) + 1024 + event_bytes(program.present->event) +
                        event_bytes(program.following->event);
-  while (programs_.size() >= entry_limit)
+  while (programs_.size() >= program_limit)
     drop_program();
   auto allocation = reserve(budget_, bytes);
   auto copy = std::make_shared<MMTPFPublication>();
@@ -614,7 +624,7 @@ void MMTClockJournal::program_received(const mmt::Information &root,
 }
 
 std::shared_ptr<const MMTClockHistory> MMTClockJournal::history() {
-  auto allocation = reserve(
+  auto allocation = reserve_copy(
       budget_,
       sizeof(MMTClockHistory) + 1024 +
           mappings_.size() * (sizeof(Mapping) + sizeof(std::shared_ptr<const MMTClockRoot>)) +
@@ -654,7 +664,7 @@ KirinoClockSnapshot *MMTClockJournal::snapshot(KirinoAcquisitionItem acquisition
       sizeof(KirinoClockSnapshot) + 1024 + h->ntp.size() * sizeof(KirinoClockAnchorView) +
       h->mappings.size() * (sizeof(KirinoClockIntervalView) + sizeof(KirinoClockPointView) +
                             sizeof(std::shared_ptr<const KirinoClockEvidence>));
-  auto allocation = reserve(budget_, bytes, true);
+  auto allocation = reserve_copy(budget_, bytes, true);
   auto out = std::make_unique<KirinoClockSnapshot>();
   out->reservation = std::move(allocation);
   out->budget = budget_;

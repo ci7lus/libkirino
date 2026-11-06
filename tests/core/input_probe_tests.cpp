@@ -220,6 +220,42 @@ void context_after_tlv_damage() {
   CHECK_EQ(input.info().inner, KIRINO_INNER_MMT);
 }
 
+// Joining a live BS8K stream can begin in a stretch of null TLV packets. With
+// no inner evidence yet, a probe waiting for MMT context keeps reading.
+void null_packets_before_mmt() {
+  Bytes bytes;
+  for (int i = 0; i < 4; ++i)
+    append(bytes, tlv(0xff, Bytes(4297, 0xff)));
+  append(bytes, tlv(3, compressed(7, 0x60, signalling())));
+  append(bytes, tlv(3, compressed(7, 0x61, signalling(2))));
+  pad_tlv(bytes);
+  Source source(bytes);
+  KirinoInputConfig config{};
+  config.wait_for_mmt_context = true;
+  Input input(source, &config);
+  CHECK_EQ(kirino_input_probe(input.handle), KIRINO_OK);
+  CHECK_EQ(input.info().inner, KIRINO_INNER_MMT);
+}
+
+// Damaged live input can start with malformed inner packets. A probe waiting
+// for MMT context does not decide on them alone.
+void malformed_packets_before_mmt() {
+  Bytes bytes;
+  for (int i = 0; i < 3; ++i)
+    append(bytes, tlv(2, Bytes(48, 0x11)));
+  for (int i = 0; i < 4; ++i)
+    append(bytes, tlv(0xff, Bytes(4297, 0xff)));
+  append(bytes, tlv(3, compressed(7, 0x60, signalling())));
+  append(bytes, tlv(3, compressed(7, 0x61, signalling(2))));
+  pad_tlv(bytes);
+  Source source(bytes);
+  KirinoInputConfig config{};
+  config.wait_for_mmt_context = true;
+  Input input(source, &config);
+  CHECK_EQ(kirino_input_probe(input.handle), KIRINO_OK);
+  CHECK_EQ(input.info().inner, KIRINO_INNER_MMT);
+}
+
 void malformed_inner() {
   for (int mutation = 0; mutation != 3; ++mutation) {
     auto packet = ipv4(signalling());
@@ -505,6 +541,8 @@ int main(int argc, char **argv) {
       {"missing_context", missing_context},
       {"late_context", late_context_in_a_large_prefix},
       {"context_after_damage", context_after_tlv_damage},
+      {"null_packets_before_mmt", null_packets_before_mmt},
+      {"malformed_packets_before_mmt", malformed_packets_before_mmt},
       {"malformed_inner", malformed_inner},
       {"extension_bounds", extension_bounds},
       {"context_eviction", context_eviction},

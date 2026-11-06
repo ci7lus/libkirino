@@ -278,6 +278,49 @@ static void initial_tracks_share_epoch_but_loss_wins() {
   }
 }
 
+static void loss_with_continuing_source_time_keeps_the_epoch() {
+  for (int64_t resumed : {30000, 600000}) {
+    Clock clock;
+    Clock::TrackState video, audio;
+    TrackConfiguration::Description config{};
+    config.revision = 1;
+    config.service = {{121}, 1};
+    config.kind = KIRINO_MEDIA_VIDEO;
+    auto first = timed_header(0, 0);
+    first.discontinuity = true;
+    first.discontinuity_reason = DiscontinuityReason::initial_track;
+    CHECK_EQ(clock.observe(video, config, first), KIRINO_OK);
+    config.kind = KIRINO_MEDIA_AUDIO;
+    auto sound = timed_header(100, 100);
+    CHECK_EQ(clock.observe(audio, config, sound), KIRINO_OK);
+    CHECK_EQ(sound.epoch, first.epoch);
+    config.kind = KIRINO_MEDIA_VIDEO;
+    auto lost = timed_header(1001, 1001);
+    lost.source_timing->ordinal_qualified = false;
+    lost.discontinuity = true;
+    lost.discontinuity_reason = DiscontinuityReason::continuity_loss;
+    CHECK_EQ(clock.observe(video, config, lost), KIRINO_OK);
+    CHECK(lost.discontinuity);
+    CHECK(!lost.pts.valid);
+    CHECK_EQ(lost.epoch, first.epoch);
+    auto untimed = timed_header(2002, 2002);
+    untimed.source_timing->ordinal_qualified = false;
+    CHECK_EQ(clock.observe(video, config, untimed), KIRINO_OK);
+    CHECK(!untimed.pts.valid);
+    CHECK_EQ(untimed.epoch, first.epoch);
+    // The next MPU head re-qualifies the track. Half a second later continues
+    // the timeline; ten seconds later is a new one.
+    auto head = timed_header(resumed, resumed);
+    CHECK_EQ(clock.observe(video, config, head), KIRINO_OK);
+    CHECK(head.pts.valid);
+    CHECK_EQ(head.epoch == first.epoch, resumed == 30000);
+    config.kind = KIRINO_MEDIA_AUDIO;
+    auto later = timed_header(resumed + 100, resumed + 100);
+    CHECK_EQ(clock.observe(audio, config, later), KIRINO_OK);
+    CHECK_EQ(later.epoch, head.epoch);
+  }
+}
+
 static void recovered_prebaseline_loss_is_distinct_from_new_or_unknown_loss() {
   for (unsigned cause = 0; cause < 3; ++cause) {
     Clock clock;
@@ -421,6 +464,7 @@ int main() {
     decreasing_source_dts_starts_a_new_native_epoch();
     source_points_preserve_fractions_and_refuse_unknown_relations();
     initial_tracks_share_epoch_but_loss_wins();
+    loss_with_continuing_source_time_keeps_the_epoch();
     recovered_prebaseline_loss_is_distinct_from_new_or_unknown_loss();
     declared_head_checks_rational_offsets_and_overflow();
     reorder_and_distinct_scopes_do_not_share_old_anchors();

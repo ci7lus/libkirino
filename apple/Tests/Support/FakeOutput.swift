@@ -46,6 +46,28 @@ import IOSurface
       }
     }
   }
+  /// Shows the latest enqueued normal video sample whose presentation time
+  /// the clock has reached, as a renderer does, until cancelled.
+  func displayingAtClock() -> Task<Void, Never> {
+    var queued: [CMSampleBuffer] = []
+    let previous = onVideoSample
+    onVideoSample = { sample in
+      previous?(sample)
+      queued.append(sample)
+    }
+    return Task { @OutputActor in
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .milliseconds(5))
+        let now = time
+        while let first = queued.first,
+          CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(first), now) <= 0
+        {
+          displayedSample = first
+          queued.removeFirst()
+        }
+      }
+    }
+  }
   var onRate: (@OutputActor (Double) -> Void)?
   var onVideoSample: (@OutputActor (CMSampleBuffer) -> Void)?
   var onAudioSample: (@OutputActor (CMSampleBuffer) -> Void)?

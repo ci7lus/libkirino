@@ -70,4 +70,35 @@ final class MMTBroadcastAccessTests: XCTestCase, @unchecked Sendable {
     XCTAssertNotNil(details.title.utf8)
     await session.stop()
   }
+
+  // The renderer shows a picture when the clock reaches it, after the demux
+  // has read further ahead. Its programme stays known while it is displayed.
+  func testMMTPresentedProgramIsKnownForThePictureAtTheClock() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: Self.url.path), "MMT fixture missing")
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let session = await PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+    _ = try await session.prepare(PlaybackSourceContext(.file(Self.url)))
+    let display = await backend.displayingAtClock()
+    try await session.play()
+    let clock = await backend.advancingClock()
+    defer {
+      clock.cancel()
+      display.cancel()
+    }
+    var states: [ProgramProjectionState] = []
+    let end = Date().addingTimeInterval(12)
+    while Date() < end {
+      try await Task.sleep(for: .milliseconds(200))
+      states.append(await session.presentedProgramInformation().state)
+    }
+    // The first second precedes the programme's arrival, and the
+    // recording crosses a programme boundary.
+    let steady = states.dropFirst(5)
+    XCTAssertFalse(
+      steady.contains(.stale), "the displayed picture's clock stays retained: \(states)")
+    XCTAssertGreaterThan(steady.filter { $0 == .known }.count, steady.count / 2, "\(states)")
+    await session.stop()
+  }
 }

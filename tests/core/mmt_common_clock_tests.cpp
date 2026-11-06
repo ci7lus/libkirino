@@ -268,11 +268,11 @@ void split_receipts_and_repeated_overlapping_declarations() {
   append(wire, media());
   repeated.feed(wire);
   sample = repeated.next();
-  for (uint32_t i = 2; i < 90; ++i) {
+  for (uint32_t i = 2; i < 300; ++i) {
     repeated.feed(signal(declared_audio({1, i}, true, true, uint8_t(i & 31)), 0x8000, i));
     CHECK(repeated.bind(*sample));
     const auto history = repeated.clock()->mmt_history;
-    CHECK(history->mappings.size() <= 64u);
+    CHECK(history->mappings.size() <= 256u);
     CHECK_EQ(std::count_if(history->mappings.begin(), history->mappings.end(),
                            [](const auto &r) { return r->timestamp.sequence == 1; }),
              1);
@@ -315,7 +315,7 @@ void complete_array_conflict_is_sticky_and_bounded() {
            KIRINO_PROJECTION_KNOWN);
   raw_feed(signal(audio_mpt((anchor_seconds << 32) | 0x80000000, 60000, 10), 0x8000, 3));
   CHECK(!h.bind(*sample));
-  for (unsigned i = 2; i < 68; ++i) {
+  for (unsigned i = 2; i < 260; ++i) {
     raw_feed(
         signal(audio_mpt((anchor_seconds + i) << 32, 60000, uint8_t(i & 31), i), 0x8000, 2 * i));
     raw_feed(signal(
@@ -323,8 +323,8 @@ void complete_array_conflict_is_sticky_and_bounded() {
         0x8000, 2 * i + 1));
   }
   current = h.clock();
-  CHECK(current->mmt_history->mappings.size() <= 64u);
-  CHECK(current->mmt_history->conflicts.size() <= 64u);
+  CHECK(current->mmt_history->mappings.size() <= 256u);
+  CHECK(current->mmt_history->conflicts.size() <= 256u);
   CHECK(current->view.acquisition.reasons & KIRINO_ACQUISITION_REASON_LIMIT);
   CHECK(!h.bind(*sample));
 }

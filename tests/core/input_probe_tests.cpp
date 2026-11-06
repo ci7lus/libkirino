@@ -179,6 +179,47 @@ void missing_context() {
   CHECK_EQ(input.info().observed_profiles, uint32_t(KIRINO_IDENTIFY_TLV));
 }
 
+// A BS8K stream sends its full-header context about every 4 MB, so the
+// context can follow several megabytes of compressed packets. Identifying it
+// must stay within an ordinary probe deadline.
+void late_context_in_a_large_prefix() {
+  Bytes bytes;
+  const Bytes filler(1400, 0);
+  while (bytes.size() < 5500 * 1024)
+    append(bytes, tlv(3, compressed(7, 0x61, filler)));
+  append(bytes, tlv(3, compressed(7, 0x60, signalling())));
+  append(bytes, tlv(3, compressed(7, 0x61, signalling(2))));
+  pad_tlv(bytes);
+  Source source(bytes);
+  KirinoInputConfig config{};
+  config.wait_for_mmt_context = true;
+  config.max_probe_bytes = 8 * 1024 * 1024;
+  config.max_probe_milliseconds = 5000;
+  Input input(source, &config);
+  CHECK_EQ(kirino_input_probe(input.handle), KIRINO_OK);
+  CHECK_EQ(input.info().inner, KIRINO_INNER_MMT);
+}
+
+// Live BS8K reception loses a few bytes inside a TLV packet about every 4 MB.
+// A context after such a break still identifies MMT.
+void context_after_tlv_damage() {
+  Bytes bytes;
+  for (int i = 0; i < 8; ++i)
+    append(bytes, tlv(3, compressed(7, 0x61, signalling(i))));
+  auto damaged = tlv(0xff, Bytes(400, 0xff));
+  damaged.resize(damaged.size() - 5);
+  append(bytes, damaged);
+  append(bytes, tlv(3, compressed(7, 0x60, signalling())));
+  append(bytes, tlv(3, compressed(7, 0x61, signalling(2))));
+  pad_tlv(bytes);
+  Source source(bytes);
+  KirinoInputConfig config{};
+  config.wait_for_mmt_context = true;
+  Input input(source, &config);
+  CHECK_EQ(kirino_input_probe(input.handle), KIRINO_OK);
+  CHECK_EQ(input.info().inner, KIRINO_INNER_MMT);
+}
+
 void malformed_inner() {
   for (int mutation = 0; mutation != 3; ++mutation) {
     auto packet = ipv4(signalling());
@@ -462,6 +503,8 @@ int main(int argc, char **argv) {
       {"compressed_mmt", compressed_mmt},
       {"mixed_mmt_profiles", mixed_mmt_profiles_are_observed_independently},
       {"missing_context", missing_context},
+      {"late_context", late_context_in_a_large_prefix},
+      {"context_after_damage", context_after_tlv_damage},
       {"malformed_inner", malformed_inner},
       {"extension_bounds", extension_bounds},
       {"context_eviction", context_eviction},

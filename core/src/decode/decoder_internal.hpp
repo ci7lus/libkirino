@@ -68,4 +68,5 @@ struct KirinoDecoder {
   void timing(KirinoFrame &);
   int resource_failure(int, KirinoDecodeReason = KIRINO_DECODE_RESOURCE_LIMIT);
   KirinoStatus recover_storage_failure();
+  KirinoStatus decode_status(int) const;
 };

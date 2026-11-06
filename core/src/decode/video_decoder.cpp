@@ -388,10 +388,19 @@ KirinoStatus KirinoDecoder::send(const KirinoPacket *packet) {
     return recover_storage_failure();
   if (value >= 0)
     timestamps = candidate;
-  auto classified = coded_data_status(value, track.codec);
+  auto classified = decode_status(value);
   if (classified == KIRINO_INVALID_DATA)
     next_pts = {};
   return classified;
+}
+
+KirinoStatus KirinoDecoder::decode_status(int value) const {
+  // VideoToolbox outputs a picture it failed to decode as an empty frame,
+  // which FFmpeg reports as an external error from either call; it is
+  // damaged input.
+  return value == AVERROR_EXTERNAL && context->hw_device_ctx
+             ? KIRINO_INVALID_DATA
+             : coded_data_status(value, track.codec);
 }
 
 void KirinoDecoder::timing(KirinoFrame &output) {
@@ -461,11 +470,7 @@ KirinoStatus KirinoDecoder::receive(KirinoFrame **result) {
   if (failure.reason != KIRINO_DECODE_REASON_NONE && failure.input_consumed)
     return recover_storage_failure();
   if (value < 0) {
-    // VideoToolbox outputs a picture it failed to decode as an empty frame,
-    // which FFmpeg reports as an external error; it is damaged input.
-    auto classified = value == AVERROR_EXTERNAL && context->hw_device_ctx
-                          ? KIRINO_INVALID_DATA
-                          : coded_data_status(value, track.codec);
+    auto classified = decode_status(value);
     if (classified == KIRINO_INVALID_DATA)
       next_pts = {};
     return classified;

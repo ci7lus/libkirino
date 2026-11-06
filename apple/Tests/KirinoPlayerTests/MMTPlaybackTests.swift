@@ -344,7 +344,9 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
     _ = try await session.prepare(PlaybackSourceContext(.file(url)))
     try await session.play()
-    // The first packet loss in the recording is near 6.5 s.
+    let clock = await backend.advancingClock()
+    defer { clock.cancel() }
+    // The first packet loss in the recording is near 6.8 s.
     var observation = await session.observation()
     let deadline = Date().addingTimeInterval(60)
     while Date() < deadline, observation.state != .failed,

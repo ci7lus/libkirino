@@ -38,7 +38,7 @@ struct MMTDemux::Impl {
 
   std::array<HeadComponent, 256> head_components{};
   size_t head_count = 0;
-  uint64_t head_epoch = 0, head_malformed = 0, head_discontinuities = 0;
+  uint64_t head_epoch = 0, head_breaks = 0, head_malformed = 0, head_discontinuities = 0;
   bool head_started = false, head_lost = false;
   std::optional<uint64_t> head_binding_revision;
 
@@ -144,8 +144,8 @@ struct MMTDemux::Impl {
     if (!head_started || head_lost)
       return;
     const auto d = parser->diagnostics();
-    if (parser->native_epoch() != head_epoch || d.malformed > head_malformed ||
-        d.discontinuities > head_discontinuities) {
+    if (parser->native_epoch() != head_epoch || parser->timeline_breaks() != head_breaks ||
+        d.malformed > head_malformed || d.discontinuities > head_discontinuities) {
       lose_head(KIRINO_RECORDING_REASON_CONTINUITY_LOST);
       return;
     }
@@ -229,6 +229,7 @@ struct MMTDemux::Impl {
     if (!head_started) {
       head_started = true;
       head_epoch = h.epoch;
+      head_breaks = h.timeline_breaks;
       head_malformed = h.malformed_count;
       head_discontinuities = h.discontinuity_count;
       const auto root = parser->information();
@@ -864,6 +865,7 @@ KirinoStatus MMTDemux::seek_byte(uint64_t requested, KirinoByteSeekResult &out) 
     impl_->head_components = {};
     impl_->head_count = 0;
     impl_->head_epoch = 0;
+    impl_->head_breaks = 0;
     impl_->head_started = impl_->head_lost = false;
     impl_->last_clock.reset();
     impl_->head_binding_revision.reset();

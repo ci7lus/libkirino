@@ -245,7 +245,7 @@ static void actual_configuration_and_acquisition_changes_preserve_old_samples() 
   CHECK_EQ(first->header.source_timing->ntp, 100ULL << 32U);
 }
 
-static void initial_tracks_share_epoch_but_loss_wins() {
+static void initial_tracks_share_epoch_and_a_late_loss_counts_a_break() {
   for (bool audio_first : {false, true}) {
     Clock clock;
     Clock::TrackState first, second, third;
@@ -269,12 +269,15 @@ static void initial_tracks_share_epoch_but_loss_wins() {
     c.discontinuity_reason = DiscontinuityReason::initial_track;
     CHECK_EQ(clock.observe(third, config, c), KIRINO_OK);
     CHECK_EQ(c.epoch, a.epoch);
+    CHECK_EQ(clock.breaks(), 0u);
     Clock::TrackState lost;
     auto gap = timed_header(3, 3);
     gap.discontinuity = true;
     gap.discontinuity_reason = DiscontinuityReason::continuity_loss;
     CHECK_EQ(clock.observe(lost, config, gap), KIRINO_OK);
-    CHECK(gap.epoch != a.epoch);
+    CHECK_EQ(gap.epoch, a.epoch);
+    CHECK_EQ(clock.breaks(), 1u);
+    CHECK_EQ(gap.timeline_breaks, 1u);
   }
 }
 
@@ -341,7 +344,8 @@ static void recovered_prebaseline_loss_is_distinct_from_new_or_unknown_loss() {
     if (cause < 2)
       late.continuity_loss_offset = cause ? 150 : 50;
     CHECK_EQ(clock.observe(video, config, late), KIRINO_OK);
-    CHECK_EQ(late.epoch == first.epoch, cause == 0);
+    CHECK_EQ(late.epoch, first.epoch);
+    CHECK_EQ(late.timeline_breaks, cause == 0 ? 0u : 1u);
   }
 }
 
@@ -463,7 +467,7 @@ int main() {
     used_declaration_survives_updates_and_payload_release();
     decreasing_source_dts_starts_a_new_native_epoch();
     source_points_preserve_fractions_and_refuse_unknown_relations();
-    initial_tracks_share_epoch_but_loss_wins();
+    initial_tracks_share_epoch_and_a_late_loss_counts_a_break();
     loss_with_continuing_source_time_keeps_the_epoch();
     recovered_prebaseline_loss_is_distinct_from_new_or_unknown_loss();
     declared_head_checks_rational_offsets_and_overflow();

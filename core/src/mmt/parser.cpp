@@ -1499,5 +1499,7 @@ bool Parser::has_timeline_origin() const noexcept { return impl_->timeline_origi
 
 uint64_t Parser::native_epoch() const noexcept { return impl_->clock.epoch(); }
 
+uint64_t Parser::timeline_breaks() const noexcept { return impl_->clock.breaks(); }
+
 Diagnostics Parser::diagnostics() const { return impl_->diagnostics; }
 } // namespace kirino::mmt

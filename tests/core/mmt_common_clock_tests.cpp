@@ -918,14 +918,19 @@ void head_loss_duplicate_and_real_reacquisition() {
   CHECK_EQ(head->header.source_timing->access_unit_index, 0u);
 }
 
-// Every lost unit and every re-qualifying head starts a new run. Packets keep
-// owning closed runs well past the bounded inventory without ending playback.
+// Each MPU is declared a second before the previous one, so every head starts
+// a new epoch and run; a unit is also lost in each. Packets keep owning closed
+// runs well past the bounded inventory without ending playback.
 void frequent_head_loss_outlives_the_closed_run_inventory() {
   auto wire = headers();
   uint32_t sequence = 1;
-  for (unsigned cycle = 0; cycle < 200; ++cycle) {
-    append(wire, media(sequence, true));
-    append(wire, media(sequence + 2, false));
+  for (unsigned cycle = 0; cycle < 300; ++cycle) {
+    const uint32_t mpu = cycle + 2;
+    append(wire, signal(audio_mpt(((anchor_seconds - cycle) << 32) | 0x80000000, 60000,
+                                  uint8_t(9 + cycle), mpu),
+                        0x8000, cycle + 2));
+    append(wire, media(sequence, true, mpu));
+    append(wire, media(sequence + 2, false, mpu));
     sequence += 3;
   }
   input_test::pad_tlv(wire);
@@ -952,8 +957,8 @@ void frequent_head_loss_outlives_the_closed_run_inventory() {
       CHECK(view.pts.valid);
   }
   CHECK_EQ(status, KIRINO_END);
-  CHECK_EQ(held.size(), 400u);
-  CHECK(runs.size() > 300u);
+  CHECK_EQ(held.size(), 600u);
+  CHECK(runs.size() > 256u);
   CHECK(kirino_demux_run_count(opened) <= 256u);
   // The oldest run left the inventory but stays closed and owned by its packet.
   const auto *oldest = kirino_packet_run(held.front().get());
@@ -1102,7 +1107,9 @@ void origin_requires_the_actual_initial_component_head() {
   CHECK(!s->header.source_timing->initial_media_head);
 }
 
-void media_native_retirement_without_a_new_bound_stamp_preserves_only_estimate() {
+// A lost unit keeps the native epoch: the pre-loss stamp still projects, and
+// only the recording estimate degrades.
+void loss_without_a_new_bound_stamp_preserves_only_estimate() {
   auto wire = headers();
   append(wire, media());
   append(wire, ntp(anchor_seconds << 32));
@@ -1130,7 +1137,7 @@ void media_native_retirement_without_a_new_bound_stamp_preserves_only_estimate()
   std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)> second(packet,
                                                                          kirino_packet_release);
   CHECK(!kirino_packet_clock_stamp(packet).evidence);
-  CHECK(kirino_packet_view(packet)->epoch != stamp.native_epoch);
+  CHECK_EQ(kirino_packet_view(packet)->epoch, stamp.native_epoch);
   CHECK_EQ(kirino_demux_clock_publication(opened, &published), KIRINO_OK);
   std::unique_ptr<KirinoClockPublication, decltype(&kirino_clock_publication_release)> after(
       published, kirino_clock_publication_release);
@@ -1146,7 +1153,7 @@ void media_native_retirement_without_a_new_bound_stamp_preserves_only_estimate()
   CHECK_EQ(kirino_program_project_publication(
                si, published, kirino_packet_view(first.get())->service, stamp, &projected),
            KIRINO_OK);
-  CHECK_EQ(kirino_program_projection_view(projected)->reason, KIRINO_PROJECTION_FOREIGN_SCOPE);
+  CHECK(kirino_program_projection_view(projected)->reason != KIRINO_PROJECTION_FOREIGN_SCOPE);
   kirino_program_projection_release(projected);
   demux.reset();
   before.reset();
@@ -2281,7 +2288,7 @@ int main(int argc, char **argv) {
     current_roster_and_no_plt_authority();
     optional_clock_refusal_recovers_without_pinning_catalog_history();
     origin_requires_the_actual_initial_component_head();
-    media_native_retirement_without_a_new_bound_stamp_preserves_only_estimate();
+    loss_without_a_new_bound_stamp_preserves_only_estimate();
     std::cerr << "chronology\n";
     received_program_chronology_survives_one_feed();
     std::cerr << "UTC controls\n";

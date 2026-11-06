@@ -29,7 +29,7 @@ public:
     uint64_t epoch_ = 0;
     int32_t timescale_ = 0;
     std::optional<SourcePoint> decode_;
-    bool established_ = false;
+    bool established_ = false, bridging_ = false;
 
   public:
     TrackState() = default;
@@ -42,8 +42,10 @@ public:
 
   uint64_t epoch() const noexcept { return epoch_; }
 
+  uint64_t breaks() const noexcept { return breaks_; }
+
 private:
-  uint64_t epoch_ = 1;
+  uint64_t epoch_ = 1, breaks_ = 0;
   KirinoServiceID service_{};
   bool received_av_ = false;
   std::optional<uint64_t> initial_av_offset_;

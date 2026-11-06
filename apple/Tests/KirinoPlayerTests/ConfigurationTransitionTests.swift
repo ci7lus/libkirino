@@ -104,8 +104,9 @@ final class ConfigurationTransitionTests: XCTestCase, @unchecked Sendable {
     XCTAssertLessThan(Self.largestGap(played.audio), 0.03)
   }
 
-  // CT-01 with 64 KiB removed just after the boundary: a real loss.
-  func testLossAfterTheBoundaryStartsANewEpoch() async throws {
+  // CT-01 with 64 KiB removed just after the boundary: a real loss. The
+  // source time continues, so media read before the loss is kept.
+  func testLossAfterTheBoundaryKeepsTheEpoch() async throws {
     let source = Self.fixture("bs4k-config-boundary.mmts")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: source.path), "fixture missing")
     var data = try Data(contentsOf: source)
@@ -117,16 +118,21 @@ final class ConfigurationTransitionTests: XCTestCase, @unchecked Sendable {
     defer { try? FileManager.default.removeItem(at: damaged) }
     let played = try await play(damaged)
     XCTAssertNil(played.failure)
-    XCTAssertGreaterThan(Set(played.video.map(\.epoch)).count, 1, "the loss starts a new epoch")
+    XCTAssertEqual(Set(played.video.map(\.epoch)).count, 1, "the loss keeps the native epoch")
+    XCTAssertEqual(Set(played.audio.map(\.epoch)).count, 1)
     Self.checkOrder(played.video)
     Self.checkOrder(played.audio)
-    let later = played.video.filter { $0.epoch == played.video.last?.epoch }
-    XCTAssertGreaterThan(later.count, 60, "video resumes after the loss")
+    let steps = zip(played.video, played.video.dropFirst()).map {
+      CMTimeGetSeconds(CMTimeSubtract($1.time, $0.time))
+    }
+    let loss = try XCTUnwrap(steps.indices.max { steps[$0] < steps[$1] })
+    XCTAssertGreaterThan(played.video.count - loss, 60, "video resumes after the loss")
+    XCTAssertLessThan(steps[loss], 0.7, "video resumes at the next random access unit")
   }
 
   // The 8K recording lost video packets at three places. VideoToolbox fails
   // the damaged pictures; playback continues from the next random access
-  // point instead of ending.
+  // point instead of ending, on the same native epoch.
   func testDamagedHardwarePictureDoesNotEndPlayback() async throws {
     let played = try await play(Self.fixture("bs8k-multichannel.mmts"))
     XCTAssertNil(played.failure)
@@ -134,6 +140,13 @@ final class ConfigurationTransitionTests: XCTestCase, @unchecked Sendable {
     let times = played.video.map { CMTimeGetSeconds($0.time) }
     // The recording spans about 25 s; the first loss is near 6.5 s.
     XCTAssertGreaterThan((times.max() ?? 0) - (times.min() ?? 0), 20)
+    XCTAssertEqual(Set(played.video.map(\.epoch)).count, 1, "the losses keep the native epoch")
+    XCTAssertEqual(Set(played.audio.map(\.epoch)).count, 1)
+    // A random access unit every 32 pictures at 59.94 Hz, plus its seven
+    // leading pictures: at most about 0.67 s of video per damaged unit.
+    XCTAssertLessThan(Self.largestGap(played.video), 0.7)
+    // The audio itself lost one 85 ms span.
+    XCTAssertLessThan(Self.largestGap(played.audio), 0.1)
   }
 
   // A byte seek into the boundary uses the existing seek path.

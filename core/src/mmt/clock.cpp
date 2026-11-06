@@ -37,6 +37,19 @@ std::optional<Coordinate> coordinate(SourcePoint point) noexcept {
   return Coordinate{seconds, numerator, denominator};
 }
 
+// A loss that resumes within this much source time of the last qualified
+// decode point continues the timeline: an MPU (one GOP) is well under it.
+constexpr uint64_t max_bridged_loss_seconds = 2;
+
+bool resumes(SourcePoint point, SourcePoint last) noexcept {
+  const auto order = compare(point, last);
+  if (!order || *order < 0 || last.ntp > UINT64_MAX - (max_bridged_loss_seconds << 32))
+    return false;
+  last.ntp += max_bridged_loss_seconds << 32;
+  const auto bound = compare(point, last);
+  return bound && *bound <= 0;
+}
+
 void stamp(Sample::Header &header, uint64_t epoch) noexcept {
   header.epoch = epoch;
   for (auto *value : {&header.pts, &header.dts, &header.duration})
@@ -148,17 +161,31 @@ KirinoStatus Clock::observe(TrackState &state, const TrackConfiguration::Descrip
   // revision alone does not start a new epoch; decode order still does.
   const bool reconfigured =
       header.discontinuity_reason == DiscontinuityReason::configuration_change;
-  bool changed = received_av_ && ((header.discontinuity && !initial && !reconfigured) ||
+  // A continuity loss keeps the epoch, so media read before it still plays.
+  // A track first seen after a loss has no earlier time to contradict. A timed
+  // track's untimed units are dropped downstream, and the epoch holds if it
+  // resumes shortly after its last decode point.
+  const bool lost = header.discontinuity_reason == DiscontinuityReason::continuity_loss;
+  const bool bridging = same_generation && state.decode_ && (state.bridging_ || lost);
+  const bool bridged =
+      (!state.epoch_ && lost) || (bridging && (!point || resumes(*point, *state.decode_)));
+  bool changed = received_av_ && ((header.discontinuity && !initial && !reconfigured && !bridged) ||
                                   service_.source.value != configuration.service.source.value ||
                                   service_.value != configuration.service.value);
   if (same_generation) {
     changed |= state.timescale_ != header.dts.timescale;
-    changed |= state.established_ && bool(point) != bool(state.decode_);
+    changed |= bridging ? !bridged : state.established_ && bool(point) != bool(state.decode_);
     if (point && state.decode_) {
       const auto order = compare(*point, *state.decode_);
       changed |= !order || *order < 0;
     }
   }
+  if (received_av_ && header.discontinuity && !initial && lost) {
+    if (breaks_ == UINT64_MAX)
+      return KIRINO_LIMIT;
+    ++breaks_;
+  }
+  header.timeline_breaks = breaks_;
   if (changed) {
     if (epoch_ == UINT64_MAX)
       return KIRINO_LIMIT;
@@ -176,7 +203,9 @@ KirinoStatus Clock::observe(TrackState &state, const TrackConfiguration::Descrip
   stamp(header, epoch_);
   state.epoch_ = epoch_;
   state.timescale_ = header.dts.timescale;
-  state.decode_ = point;
+  state.bridging_ = !changed && bridging && !point;
+  if (!state.bridging_)
+    state.decode_ = point;
   state.established_ |= bool(point);
   service_ = configuration.service;
   if (!received_av_ && header.input_range)

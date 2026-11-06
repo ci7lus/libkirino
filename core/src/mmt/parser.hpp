@@ -54,6 +54,7 @@ public:
   KirinoAcquisitionItem service_state(const TableSource &) const;
   Diagnostics diagnostics() const;
   uint64_t native_epoch() const noexcept;
+  uint64_t timeline_breaks() const noexcept;
   bool has_timeline_origin() const noexcept;
   const catalog::Identities *identity_registry() const noexcept;
   std::optional<RestartReceipt>

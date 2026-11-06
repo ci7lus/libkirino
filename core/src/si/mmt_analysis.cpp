@@ -387,7 +387,7 @@ struct MMTState::Impl {
   // earliest reported head component, the head anchor waiting for an NTP
   // receipt, and whether this interval may still give an unanchored candidate.
   uint64_t recording_acquisition = 0, recording_native = 0, recording_malformed = 0,
-           recording_discontinuities = 0, recording_configuration_changes = 0;
+           recording_discontinuities = 0, recording_configuration_changes = 0, recording_breaks = 0;
   std::shared_ptr<const KirinoClockEvidence> head_first, head_anchor;
   KirinoTime head_first_media{};
   bool head_rounded = false;
@@ -513,8 +513,11 @@ struct MMTState::Impl {
     return out;
   }
 
-  static uint64_t continuity(const KirinoClockEvidence &e) {
-    return (e.point.media_observation.acquisition_epoch << 32) | (e.native_epoch & 0xffffffff);
+  // A loss may keep the native epoch, so the clock's breaks also separate
+  // intervals.
+  uint64_t continuity(const KirinoClockEvidence &e) const {
+    return (e.point.media_observation.acquisition_epoch << 32) |
+           ((e.native_epoch + recording_breaks) & 0xffffffff);
   }
 
   void lose_recording_continuity() {
@@ -729,7 +732,8 @@ void MMTState::observe_recording_continuity(const mmt::Sample &sample, const mmt
       acquisition == a.recording_acquisition &&
       (native != a.recording_native || sample.header.malformed_count > a.recording_malformed ||
        sample.header.discontinuity_count > a.recording_discontinuities ||
-       sample.header.configuration_changes > a.recording_configuration_changes);
+       sample.header.configuration_changes > a.recording_configuration_changes ||
+       sample.header.timeline_breaks > a.recording_breaks);
   if (acquisition != a.recording_acquisition) {
     a.candidate_closed = false;
     a.candidate_attempt.reset();
@@ -743,6 +747,7 @@ void MMTState::observe_recording_continuity(const mmt::Sample &sample, const mmt
   a.recording_configuration_changes = sample.header.configuration_changes;
   // Media time after a break is not continuous with the origin, so the
   // interval gives no unanchored candidate until the next acquisition.
+  a.recording_breaks = sample.header.timeline_breaks;
   if (lost)
     a.lose_recording_continuity();
   a.try_head_anchor();
@@ -756,7 +761,7 @@ void MMTState::observe_recording_head(const std::shared_ptr<const KirinoClockEvi
     return;
   auto root = std::get<std::shared_ptr<const timing::MMTClockRoot>>(e->source);
   const auto transport = Impl::transport(*e);
-  if (a.head_first && Impl::continuity(*a.head_first) != Impl::continuity(*e))
+  if (a.head_first && a.continuity(*a.head_first) != a.continuity(*e))
     a.head_first.reset();
   if (anchor) {
     a.head_first = e;
@@ -765,7 +770,7 @@ void MMTState::observe_recording_head(const std::shared_ptr<const KirinoClockEvi
   }
   a.recording_origin.observe_head_media({a.identity->id, e->point.service, transport,
                                          e->point.track, component_count, e->point.physical_offset,
-                                         head_media, Impl::continuity(*e), true, std::move(root)});
+                                         head_media, a.continuity(*e), true, std::move(root)});
   // The earliest component is the head anchor once the head is complete.
   const auto &view = a.recording_origin.view();
   if (!anchor || !a.head_first || view.has_anchor || !view.head_coverage ||

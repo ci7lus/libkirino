@@ -230,6 +230,8 @@ public:
     uint64_t malformed_count = 0, discontinuity_count = 0;
     // Inventory changes that removed or replaced an A/V track configuration.
     uint64_t configuration_changes = 0;
+    // Continuity losses the clock has seen, including those that kept the epoch.
+    uint64_t timeline_breaks = 0;
     std::optional<Range> input_range;
     std::optional<uint64_t> parse_dependency_end;
     std::optional<SourceTiming> source_timing;

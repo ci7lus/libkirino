@@ -2301,8 +2301,14 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
     if (config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK &&
         config.seek_target.kind == KIRINO_APPLE_SEEK_PHYSICAL_BYTE) {
       demux->byte_seek_preroll = true;
+      // A byte position in MMT joins the stream as preparation does: BS8K
+      // repeats its full TLV context about every 4.2 MB, and a random access
+      // point must follow it.
+      const auto preroll_bytes =
+          demux->mmt ? std::max(demux->config.max_recovery_bytes, config.demux.max_prepare_bytes)
+                     : demux->config.max_recovery_bytes;
       if (config.initialize_at_byte_seek) {
-        worker->input.limit = demux->config.max_recovery_bytes;
+        worker->input.limit = preroll_bytes;
         worker->input.bytes = 0;
         if (!demux->mmt) {
           demux->timing.sought = true;
@@ -2311,7 +2317,7 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
         }
       } else {
         worker->byte_target = config.seek_target.physical_byte;
-        worker->input.limit = demux->config.max_recovery_bytes;
+        worker->input.limit = preroll_bytes;
         worker->input.bytes = 0;
         KirinoByteSeekResult result{};
         status = kirino_demux_seek_byte(demux, *worker->byte_target, &result);

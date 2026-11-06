@@ -211,6 +211,52 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     // Offers already published before the command may still arrive once.
     XCTAssertLessThanOrEqual(state.withLock { $0.audioAfterOff }, 1)
   }
+  /// A resumed BS8K recording starts at a byte position. Its full TLV
+  /// context repeats about every 4.2 MB, so the worker must reach a context
+  /// and a random access point before its recovery bound.
+  func testBS8KByteSeekDeliversAudioAndVideo() async throws {
+    let fixture = Self.fixtureURL.deletingLastPathComponent().appendingPathComponent(
+      "bs8k-multichannel.mmts")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "BS8K fixture missing")
+    let size = try XCTUnwrap(
+      (try FileManager.default.attributesOfItem(atPath: fixture.resolvingSymlinksInPath().path)[
+        .size]
+        as? NSNumber)?.uint64Value)
+    let worker = MediaWorker()
+    let selections = worker.events.consumeSelectionResults()
+    let enough = expectation(description: "worker delivers media after byte seek")
+    let failed = Locked<String?>(nil)
+    let state = Locked((audio: 0, video: 0, done: false))
+    let consumer = Task {
+      for await event in worker.events {
+        switch event {
+        case .media(let media, _):
+          let fulfil = state.withLock { s -> Bool in
+            if media.kind == .audio { s.audio += 1 } else if media.kind == .video { s.video += 1 }
+            guard !s.done, s.audio >= 50, s.video >= 10 else { return false }
+            s.done = true
+            return true
+          }
+          if fulfil { enough.fulfill() }
+        case .failed(let failure, _, _):
+          failed.withLock { $0 = "\(failure)" }
+          enough.fulfill()
+        default: break
+        }
+        worker.events.acknowledgeUnstaged(event)
+      }
+    }
+    worker.start(
+      source: try PreparedSource(PlaybackSourceContext(.file(fixture))), purpose: .prepare,
+      service: .automatic, generation: 1, seek: .byteOffset(size / 2))
+    await fulfillment(of: [enough], timeout: 120)
+    worker.cancel()
+    selections.cancel()
+    await worker.join()
+    consumer.cancel()
+    XCTAssertNil(failed.withLock { $0 }, "BS8K byte seek failed")
+    XCTAssertTrue(state.withLock { $0.done })
+  }
   func testByteSeekResumesLaterAudioAndVideo() async throws {
     let size = try XCTUnwrap(
       (try FileManager.default.attributesOfItem(atPath: fixture.resolvingSymlinksInPath().path)[

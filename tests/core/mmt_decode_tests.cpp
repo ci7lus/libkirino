@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "check.hpp"
+#include "demux/demux_internal.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -760,10 +761,95 @@ void configuration_boundary_keeps_the_native_epoch(const char *name) {
   CHECK_EQ(epochs.size(), 1u);
 }
 
+// Broadcast LATM carries one program, so a frame that claims more is
+// damaged; the decoder reports it as invalid data and keeps decoding.
+void latm_claiming_several_programs_is_invalid_data() {
+  File file(path("bs8k-multichannel.mmts"));
+  auto source = file.source();
+  KirinoInputConfig input_config{};
+  input_config.wait_for_mmt_context = true;
+  input_config.max_probe_bytes = input_config.max_retained_bytes = 16u << 20;
+  input_config.max_probe_milliseconds = 600000;
+  input_config.max_probe_reads = 1u << 20;
+  KirinoInput *input = nullptr;
+  CHECK_EQ(kirino_input_create(&source, &input_config, &input), KIRINO_OK);
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input_owner(input,
+                                                                            kirino_input_release);
+  CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
+  KirinoDemuxConfig demux_config{};
+  demux_config.input = input;
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &demux_config, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
+  Decoder decoder{nullptr, kirino_decoder_destroy};
+  KirinoTrackID track{};
+  uint64_t before = 0, after = 0;
+  bool damaged = false;
+  const std::vector<uint8_t> several_programs{0x56, 0xe0, 0x02, 0x20, 0x08};
+  const auto drain = [&](uint64_t &frames) {
+    for (;;) {
+      KirinoFrame *frame = nullptr;
+      const auto status = kirino_decoder_receive(decoder.get(), &frame);
+      if (status != KIRINO_OK) {
+        CHECK(status == KIRINO_AGAIN || status == KIRINO_INVALID_DATA);
+        return;
+      }
+      Frame owner(frame, kirino_frame_release);
+      ++frames;
+    }
+  };
+  while (after < 8) {
+    KirinoPacket *next = nullptr;
+    const auto status = kirino_demux_next(raw, &next);
+    CHECK_EQ(status, KIRINO_OK);
+    Packet packet(next, kirino_packet_release);
+    const auto &p = *kirino_packet_view(next);
+    if (p.codec != KIRINO_CODEC_AAC_LATM || (decoder && p.track.value != track.value))
+      continue;
+    if (!decoder) {
+      KirinoCatalog *catalog = nullptr;
+      CHECK_EQ(kirino_demux_catalog(raw, &catalog), KIRINO_OK);
+      std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)> owner(
+          catalog, kirino_catalog_release);
+      const auto &c = *kirino_catalog_view(catalog);
+      const KirinoTrackView *view = nullptr;
+      for (size_t n = 0; n < c.track_count; ++n)
+        if (c.tracks[n].id.value == p.track.value)
+          view = &c.tracks[n];
+      CHECK(view);
+      KirinoDecodeConfig config{};
+      config.epoch = p.epoch;
+      KirinoDecoder *created = nullptr;
+      CHECK_EQ(kirino_decoder_create(view, &config, &created, nullptr), KIRINO_OK);
+      decoder.reset(created);
+      track = p.track;
+    }
+    if (before >= 4 && !damaged) {
+      KirinoPacket bad;
+      bad.view = p;
+      bad.mmt_sample = next->mmt_sample;
+      bad.view.payload = several_programs.data();
+      bad.view.payload_size = several_programs.size();
+      bad.view.pts = bad.view.dts = bad.view.duration = {};
+      CHECK_EQ(kirino_decoder_send(decoder.get(), &bad), KIRINO_INVALID_DATA);
+      damaged = true;
+    }
+    const auto sent = kirino_decoder_send(decoder.get(), next);
+    CHECK(sent == KIRINO_OK || sent == KIRINO_INVALID_DATA);
+    drain(damaged ? after : before);
+  }
+  CHECK(damaged);
+  CHECK(after >= 8u);
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc > 2 && std::string(argv[1]) == "boundary") {
       configuration_boundary_keeps_the_native_epoch(argv[2]);
+      return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "latm") {
+      latm_claiming_several_programs_is_invalid_data();
       return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "clock8") {
@@ -776,6 +862,7 @@ int main(int argc, char **argv) {
       return 0;
     bs4k_hevc_main10_and_stereo_latm();
     bs8k_multichannel_latm();
+    latm_claiming_several_programs_is_invalid_data();
     bs8k_runs_follow_configuration_and_epoch();
     bs8k_b62_documents_select_and_render();
     bs4k_byte_seek_reacquires_and_decodes();

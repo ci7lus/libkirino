@@ -110,9 +110,13 @@ KirinoStatus status(int value) {
 
 static KirinoStatus coded_data_status(int value, KirinoCodec codec) {
   // FFmpeg AAC reports a truncated PCE channel map as bare -1.
-  return (codec == KIRINO_CODEC_AAC || codec == KIRINO_CODEC_AAC_LATM) && value == -1
-             ? KIRINO_INVALID_DATA
-             : status(value);
+  if ((codec == KIRINO_CODEC_AAC || codec == KIRINO_CODEC_AAC_LATM) && value == -1)
+    return KIRINO_INVALID_DATA;
+  // Broadcast LATM carries one program, layer and sub-frame, so a
+  // StreamMuxConfig that FFmpeg cannot handle comes from damaged data.
+  if (codec == KIRINO_CODEC_AAC_LATM && value == AVERROR_PATCHWELCOME)
+    return KIRINO_INVALID_DATA;
+  return status(value);
 }
 
 void describe_video(KirinoFrame &output, size_t maximum) {

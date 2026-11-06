@@ -429,7 +429,10 @@ public actor PlaybackSession {
     } else {
       guard publicationSource == source?.sourceID else { return nil }
     }
-    if let origin = p.origin { _ = source?.adoptRecordingOrigin(origin, connection: p.connection) }
+    if let origin = p.origin {
+      _ = source?.adoptRecordingOrigin(
+        origin, timeline: p.mmtTimelineOrigin, connection: p.connection)
+    }
     receivedInformation = p
     return p
   }
@@ -2491,12 +2494,12 @@ public actor PlaybackSession {
     await awaitHeadOrigin(of: prepared, generation: token)
     return catalog
   }
-  /// A local MMT recording's origin comes from its first audio and video
-  /// samples, which the worker reaches shortly after the catalog. A seek
-  /// carries the origin to its worker only once it exists, so prepare waits
-  /// for it, within a bound, before returning.
+  /// An MMT recording's origin comes from its first audio and video samples,
+  /// which the worker reaches shortly after the catalog. A seek carries the
+  /// origin to its worker only once it exists, so prepare waits for it,
+  /// within a bound, before returning.
   private func awaitHeadOrigin(of prepared: PreparedSource, generation token: UInt64) async {
-    guard case .file = prepared.source, !prepared.isLive else { return }
+    guard !prepared.isLive, catalog?.finite == true else { return }
     let deadline = ContinuousClock.now + .seconds(2)
     while token == generation, source === prepared, ContinuousClock.now < deadline {
       if let p = informationPublication() {

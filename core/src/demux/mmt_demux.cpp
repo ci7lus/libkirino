@@ -417,6 +417,8 @@ KirinoStatus MMTDemux::initialize() {
     impl_->parser = std::make_unique<mmt::Parser>(
         observation, impl_->identity->catalog, observation.acquisition_epoch, impl_->budget,
         mmt::Collection::playback, selection::parse(config.selection), std::move(admission));
+    if (config.has_mmt_timeline_origin)
+      impl_->parser->continue_timeline(config.mmt_timeline_origin_us);
     for (;;) {
       const auto selected = impl_->parser->selection_info();
       if (selected.acquisition.state == KIRINO_ACQUISITION_STALE)
@@ -810,6 +812,10 @@ KirinoTransportCapabilities MMTDemux::transport_capabilities() const {
 // A byte seek starts a new acquisition: the parser, analysis feed and raw
 // index restart at the new position, and the old runs end. Signalling and a
 // random-access unit must be reacquired before media continues.
+std::optional<int64_t> MMTDemux::timeline_origin() const noexcept {
+  return impl_->parser ? impl_->parser->timeline_origin() : std::nullopt;
+}
+
 KirinoStatus MMTDemux::seek_byte(uint64_t requested, KirinoByteSeekResult &out) {
   if (!impl_->parser)
     return KIRINO_INVALID_DATA;

@@ -842,10 +842,72 @@ void latm_claiming_several_programs_is_invalid_data() {
   CHECK(after >= 8u);
 }
 
+// A demux opened at a byte position continues an earlier demux's timeline
+// when given its origin, so both report the same time for the same sample.
+void opened_demux_continues_a_carried_timeline() {
+  struct Opened {
+    File file;
+    KirinoSource source;
+    std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input{nullptr,
+                                                                        kirino_input_release};
+    std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux{nullptr,
+                                                                        kirino_demux_destroy};
+
+    Opened(uint64_t offset, const int64_t *timeline)
+        : file(path("bs4k-hlg.mmts")), source(file.source()) {
+      fseeko(file.f, off_t(offset), SEEK_SET);
+      KirinoInputConfig input_config{};
+      input_config.wait_for_mmt_context = true;
+      input_config.max_probe_bytes = input_config.max_retained_bytes = 16u << 20;
+      input_config.max_probe_milliseconds = 600000;
+      input_config.max_probe_reads = 1u << 20;
+      KirinoInput *created = nullptr;
+      CHECK_EQ(kirino_input_create(&source, &input_config, &created), KIRINO_OK);
+      input.reset(created);
+      CHECK_EQ(kirino_input_probe(created), KIRINO_OK);
+      KirinoDemuxConfig config{};
+      config.input = created;
+      if (timeline) {
+        config.has_mmt_timeline_origin = true;
+        config.mmt_timeline_origin_us = *timeline;
+      }
+      KirinoDemux *raw = nullptr;
+      CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+      demux.reset(raw);
+    }
+
+    KirinoTime first() {
+      KirinoPacket *next = nullptr;
+      CHECK_EQ(kirino_demux_next(demux.get(), &next), KIRINO_OK);
+      Packet packet(next, kirino_packet_release);
+      return kirino_packet_view(next)->pts;
+    }
+  };
+
+  Opened head(0, nullptr);
+  int64_t timeline = 0;
+  CHECK_EQ(kirino_demux_mmt_timeline_origin(head.demux.get(), &timeline), KIRINO_AGAIN);
+  head.first();
+  CHECK_EQ(kirino_demux_mmt_timeline_origin(head.demux.get(), &timeline), KIRINO_OK);
+  KirinoByteSeekResult result{};
+  CHECK_EQ(kirino_demux_seek_byte(head.demux.get(), head.file.size / 2, &result), KIRINO_OK);
+  const auto sought = head.first();
+  Opened carried(result.seek_offset, &timeline);
+  const auto continued = carried.first();
+  CHECK_EQ(continued.timescale, sought.timescale);
+  CHECK_EQ(continued.value, sought.value);
+  Opened fresh(result.seek_offset, nullptr);
+  CHECK(fresh.first().value != sought.value);
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc > 2 && std::string(argv[1]) == "boundary") {
       configuration_boundary_keeps_the_native_epoch(argv[2]);
+      return 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "timeline") {
+      opened_demux_continues_a_carried_timeline();
       return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "latm") {
@@ -866,6 +928,7 @@ int main(int argc, char **argv) {
     bs8k_runs_follow_configuration_and_epoch();
     bs8k_b62_documents_select_and_render();
     bs4k_byte_seek_reacquires_and_decodes();
+    opened_demux_continues_a_carried_timeline();
     std::cout << "PASS MMT HEVC/LATM decode from supplied BS4K/BS8K recordings\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

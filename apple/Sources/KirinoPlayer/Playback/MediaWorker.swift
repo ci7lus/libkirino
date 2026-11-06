@@ -463,6 +463,10 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       case .byteOffset(let offset):
         config.seek_target.kind = KIRINO_APPLE_SEEK_PHYSICAL_BYTE
         config.seek_target.physical_byte = offset
+        if let timeline = prepared.mmtTimelineOrigin {
+          config.demux.has_mmt_timeline_origin = true
+          config.demux.mmt_timeline_origin_us = timeline
+        }
         if case .http = prepared.source { config.initialize_at_byte_seek = true }
       }
     }
@@ -604,7 +608,12 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
               return RecordingStartInformation(v)
             }(), connection: opened.connection,
             transportCapabilities: format.inner != KIRINO_INNER_UNKNOWN
-              ? .init(analysis: opened.analysis.handle) : .init()))
+              ? .init(analysis: opened.analysis.handle) : .init(),
+            mmtTimelineOrigin: {
+              var origin: Int64 = 0
+              return kirino_apple_worker_mmt_timeline_origin(worker, &origin) == KIRINO_OK
+                ? origin : nil
+            }()))
       }
       var sentSeekStart = false
       publishInformation(force: true)

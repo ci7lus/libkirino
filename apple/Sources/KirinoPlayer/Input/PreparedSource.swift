@@ -204,6 +204,7 @@ final class PreparedSource: @unchecked Sendable {
   private var latestCapabilities: InputCapabilitySnapshot?
   private var latestFormat: KirinoInputInfo?
   private var retainedOrigin: NativeRecordingOrigin?
+  private var retainedTimeline: Int64?
   private var timeState = RecordingTimeState()
   private var primaryOpenID: UUID?
   private var baseline: InputWitness? { context?.witness }
@@ -306,15 +307,22 @@ final class PreparedSource: @unchecked Sendable {
     return false
   }
   var sourceID: PlaybackSourceID { lock.withLock { identity.id } }
-  func adoptRecordingOrigin(_ origin: NativeRecordingOrigin, connection expected: UInt64) -> Bool {
+  func adoptRecordingOrigin(
+    _ origin: NativeRecordingOrigin, timeline: Int64? = nil,
+    connection expected: UInt64
+  ) -> Bool {
     lock.withLock {
       guard expected == connection, origin.information.sourceID == identity.id,
         retainedOrigin == nil || origin.information.revision >= retainedOrigin!.information.revision
       else { return false }
       retainedOrigin = origin
+      if let timeline { retainedTimeline = timeline }
       return true
     }
   }
+  /// The MMT media timeline of this source's earlier demux. A demux opened at
+  /// a byte position continues it, so the retained origin applies there.
+  var mmtTimelineOrigin: Int64? { lock.withLock { retainedTimeline } }
   var recordingStart: RecordingStartInformation {
     lock.withLock { retainedOrigin?.information ?? .unobserved }
   }
@@ -443,6 +451,7 @@ final class PreparedSource: @unchecked Sendable {
         guard isLive else { throw InputFailure.invalidRequest }
         identity = try SourceIdentity()
         retainedOrigin = nil
+        retainedTimeline = nil
       }
       if purpose == .recordingSeek || purpose == .durationProbe {
         guard !isLive, let baseline else { throw InputFailure.unsupported }
@@ -525,8 +534,9 @@ final class PreparedSource: @unchecked Sendable {
       let policy = AssumedContinuityPolicy.make(
         transport: transport, isLive: isLive, isDVR: historyDVR,
         finite: opened.driver.capabilities.finite,
-        hasDVRClock: opened.dvrClock != nil, isHTTP: isHTTP, time: timeState.latest)
-      let seeds = transport == .ts || (transport == .mmt && !isHTTP)
+        hasDVRClock: opened.dvrClock != nil, isHTTP: isHTTP,
+        timelineCarried: retainedTimeline != nil, time: timeState.latest)
+      let seeds = transport == .ts || (transport == .mmt && (!isHTTP || retainedTimeline != nil))
       return (seeds ? retainedOrigin : nil, policy)
     }
     // Buffering stores and indexes TS only. An MMT input plays unbuffered on

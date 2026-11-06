@@ -42,6 +42,8 @@ struct NativeInformationPublication: @unchecked Sendable {
   let si: NativeSIInformation?
   let clock: NativeCorrelation?
   let origin: NativeRecordingOrigin?
+  /// The MMT media timeline the origin's media times are on.
+  let mmtTimelineOrigin: Int64?
   let recordingStart: RecordingStartInformation
   let connection: UInt64
   let capabilities: InputCapabilitySnapshot?
@@ -51,7 +53,7 @@ struct NativeInformationPublication: @unchecked Sendable {
     time: RecordingTimeInformation, si: NativeSIInformation?, clock: NativeCorrelation?,
     capabilities: InputCapabilitySnapshot? = nil, origin: NativeRecordingOrigin? = nil,
     recordingStart: RecordingStartInformation = .unobserved, connection: UInt64 = 0,
-    transportCapabilities: TransportCapabilitySnapshot = .init()
+    transportCapabilities: TransportCapabilitySnapshot = .init(), mmtTimelineOrigin: Int64? = nil
   ) {
     self.generation = generation
     self.summary = summary
@@ -64,6 +66,7 @@ struct NativeInformationPublication: @unchecked Sendable {
     self.origin = origin
     self.recordingStart = recordingStart
     self.connection = connection
+    self.mmtTimelineOrigin = mmtTimelineOrigin
   }
   var stamp: InformationStamp { InformationStamp(summary) }
 }

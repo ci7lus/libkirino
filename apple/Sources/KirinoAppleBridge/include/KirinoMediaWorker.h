@@ -273,6 +273,8 @@ void kirino_apple_media_retain(KirinoAppleMedia *);
 KirinoStatus kirino_apple_media_program_projection(
     const KirinoAppleMedia *, const KirinoSISnapshot *, const KirinoClockSnapshot *,
     KirinoServiceID, uint64_t presentation_epoch, KirinoTime presented, KirinoProgramProjection **);
+/* The MMT media timeline origin; see kirino_demux_mmt_timeline_origin. */
+KirinoStatus kirino_apple_worker_mmt_timeline_origin(KirinoAppleWorker *, int64_t *);
 KirinoStatus kirino_apple_worker_clock_publication(KirinoAppleWorker *, KirinoClockPublication **);
 typedef struct KirinoOwnedClockProof KirinoOwnedClockProof;
 KirinoStatus kirino_apple_media_detach_clock_proof(const KirinoAppleMedia *,

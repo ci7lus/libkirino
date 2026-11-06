@@ -2729,6 +2729,15 @@ kirino_owned_clock_proof_project(const KirinoOwnedClockProof *p, const KirinoSIS
   });
 }
 
+extern "C" KirinoStatus kirino_apple_worker_mmt_timeline_origin(KirinoAppleWorker *w,
+                                                                int64_t *out) {
+  if (out)
+    *out = 0;
+  if (!w || !w->demux)
+    return KIRINO_INVALID_DATA;
+  return kirino_demux_mmt_timeline_origin(w->demux.get(), out);
+}
+
 extern "C" KirinoStatus kirino_apple_worker_clock_publication(KirinoAppleWorker *w,
                                                               KirinoClockPublication **out) {
   return kirino_demux_clock_publication(w ? w->demux.get() : nullptr, out);

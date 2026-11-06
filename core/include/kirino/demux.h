@@ -60,6 +60,11 @@ typedef struct {
   void *buffer_admission_context;
   KirinoStatus (*buffer_admission)(void *, KirinoMediaKind, uint64_t projected_bytes);
   KirinoServiceSelector selection;
+  /* MMT only: continue the media timeline of an earlier demux of the same
+   * source, as kirino_demux_mmt_timeline_origin reported it. A demux opened
+   * at a byte position then reports the times the earlier one would. */
+  bool has_mmt_timeline_origin;
+  int64_t mmt_timeline_origin_us;
 } KirinoDemuxConfig;
 
 /* Single worker per handle; only cancel may run concurrently. Open retains the
@@ -165,6 +170,9 @@ typedef struct {
 /* Full finite resource, physical bytes including TS wrappers. Bounded lookup
    may start before requested_offset; decoded playback chooses its own start. */
 KirinoStatus kirino_demux_seek_byte(KirinoDemux *, uint64_t, KirinoByteSeekResult *);
+/* The NTP-based origin of an MMT demux's media timeline, in microseconds.
+   AGAIN until the first timed sample; UNSUPPORTED for other transports. */
+KirinoStatus kirino_demux_mmt_timeline_origin(const KirinoDemux *, int64_t *);
 KirinoStatus kirino_demux_seek(KirinoDemux *, KirinoTime, KirinoTime *);
 KirinoStatus kirino_demux_catalog(KirinoDemux *, KirinoCatalog **);
 KirinoStatus kirino_demux_media_catalog(KirinoDemux *, KirinoMediaCatalog **);

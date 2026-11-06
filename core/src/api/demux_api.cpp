@@ -288,6 +288,20 @@ extern "C" KirinoStatus kirino_demux_retirement_late_bytes(KirinoDemux *demux, u
   return KIRINO_OK;
 }
 
+extern "C" KirinoStatus kirino_demux_mmt_timeline_origin(const KirinoDemux *d, int64_t *out) {
+  if (out)
+    *out = 0;
+  if (!d || !out)
+    return KIRINO_INVALID_DATA;
+  if (!d->mmt)
+    return KIRINO_UNSUPPORTED;
+  const auto origin = d->mmt->timeline_origin();
+  if (!origin)
+    return KIRINO_AGAIN;
+  *out = *origin;
+  return KIRINO_OK;
+}
+
 extern "C" KirinoStatus kirino_demux_seek_byte(KirinoDemux *d, uint64_t offset,
                                                KirinoByteSeekResult *out) {
   if (out)

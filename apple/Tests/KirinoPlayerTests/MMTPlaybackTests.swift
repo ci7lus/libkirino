@@ -495,6 +495,35 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     return try XCTUnwrap(try handle.read(upToCount: 48 << 20))
   }
 
+  /// An HTTP byte seek opens a new demux at the target. It continues the
+  /// head's timeline, so the position restored right after prepare reports
+  /// elapsed time as a local seek does.
+  func testHTTPByteSeekRightAfterPrepareReportsElapsed() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    let server = try HTTPFixtureServer(.range, body: try prefix())
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let session = await PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+    _ = try await session.prepare(
+      PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
+    let display = await backend.displayingAtClock()
+    try await session.play()
+    let clock = await backend.advancingClock()
+    defer {
+      clock.cancel()
+      display.cancel()
+    }
+    _ = try await session.seek(toByteFraction: 0.5)
+    var elapsed: PlaybackTime?
+    for _ in 0..<50 where elapsed == nil {
+      try await Task.sleep(for: .milliseconds(100))
+      elapsed = await session.position().elapsed
+    }
+    let value = try XCTUnwrap(elapsed, "elapsed stays unknown after an early HTTP byte seek")
+    XCTAssertGreaterThan(CMTimeGetSeconds(value.cmTime), 2)
+    await session.stop()
+  }
   func testHTTPRecordingDeliversAudioAndVideo() async throws {
     let server = try HTTPFixtureServer(.range, body: try prefix())
     defer { server.stop() }

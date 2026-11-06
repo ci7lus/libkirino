@@ -1497,6 +1497,15 @@ const catalog::Identities *Parser::identity_registry() const noexcept {
 
 bool Parser::has_timeline_origin() const noexcept { return impl_->timeline_origin_us.has_value(); }
 
+std::optional<int64_t> Parser::timeline_origin() const noexcept {
+  return impl_->timeline_origin_us;
+}
+
+void Parser::continue_timeline(int64_t origin_us) noexcept {
+  if (!impl_->timeline_origin_us)
+    impl_->timeline_origin_us = origin_us;
+}
+
 uint64_t Parser::native_epoch() const noexcept { return impl_->clock.epoch(); }
 
 uint64_t Parser::timeline_breaks() const noexcept { return impl_->clock.breaks(); }

@@ -119,6 +119,10 @@
         {
           "path": "dependencies/patches/libaribcaption/0006-profile-c-initialization.patch",
           "sha256": "3a9c411c62d30f8a113ff3d459adbaf3230600b297b096fd6ef114785f069abe"
+        },
+        {
+          "path": "dependencies/patches/libaribcaption/0007-b62-empty-document-clears.patch",
+          "sha256": "a2f018654d10270304471805e3946aa807e87c13e1bcb49723e6baea3dd6aeef"
         }
       ],
       "configure": [

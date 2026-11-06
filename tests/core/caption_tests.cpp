@@ -2100,6 +2100,30 @@ static void b62_duplicates_compare_geometry_sidecar_and_history() {
   }
 }
 
+// A superimposition in live or segment operation shows each document until
+// the next one, and the broadcaster ends it with a document whose body holds
+// no content. The recorded BS4K superimposition uses segment operation
+// without timing control (ARIB STD-B60 OPM 1, TMD 15).
+static void b62_live_empty_document_clears() {
+  for (auto [operation, mode] : {std::pair<uint8_t, uint8_t>{0, 8}, {0, 15}, {1, 15}}) {
+    auto c = b62::store();
+    b62::Timing live{};
+    live.operation_mode = operation;
+    live.timing_mode = mode;
+    auto shown = b62::unit(b62::head + R"(ttp:extent="1920px 1080px"><head><layout>
+ <region xml:id="r" tts:origin="0px 0px" tts:extent="1920px 1080px"/></layout></head>
+ <body><div><p region="r"><span>震度３</span></p></div></body></tt>)",
+                           {}, 1000, live);
+    CHECK_EQ(kirino_caption_feed_at(c.get(), &shown->packet, nullptr), KIRINO_OK);
+    CHECK_GT(kirino_caption_snapshot_view(b62::select(c.get(), 3000).get())->text_size, 0u);
+    auto cleared = b62::unit(b62::head + R"(><head/><body><div><p><span/></p></div></body></tt>)",
+                             {}, 5000, live);
+    CHECK_EQ(kirino_caption_feed_at(c.get(), &cleared->packet, nullptr), KIRINO_OK);
+    CHECK_GT(kirino_caption_snapshot_view(b62::select(c.get(), 3000).get())->text_size, 0u);
+    CHECK_EQ(kirino_caption_snapshot_view(b62::select(c.get(), 6000).get())->text_size, 0u);
+  }
+}
+
 int main() {
   int failures = 0;
   for (auto &[name, test] : std::vector<std::pair<const char *, std::function<void()>>>{
@@ -2167,6 +2191,7 @@ int main() {
             b62_ruby_sidecar_is_shared_and_charged_once},
            {"b62_background_image_only_cues_render", b62_background_image_only_cues_render},
            {"b62_external_references_are_refused", b62_external_references_are_refused},
+           {"b62_live_empty_document_clears", b62_live_empty_document_clears},
            {"b62_timing_modes_place_or_refuse_documents",
             b62_timing_modes_place_or_refuse_documents},
            {"b62_selection_ignores_b24_language_tag", b62_selection_ignores_b24_language_tag},

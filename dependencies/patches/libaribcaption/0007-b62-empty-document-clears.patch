@@ -1,0 +1,26 @@
+--- a/src/decoder/b62_decoder_impl.cpp
++++ b/src/decoder/b62_decoder_impl.cpp
+@@ -429,7 +429,9 @@
+         if (has_presentation_content) {
+             presentation_state.Commit(std::move(presentation));
+         } else if (!continuation_applied) {
+-            return B62DecodeStatus::kNoCaption;
++            // A live document replaces the presentation, so one whose
++            // paragraphs present nothing ends it.
++            return emit_clear();
+         }
+         presentation_state.Prune(options.document_pts);
+         presentation_state.BuildScenes(
+@@ -437,6 +439,12 @@
+             document_metadata);
+     } else {
+         if (!has_presentation_content) {
++            // A segment document replaces the previous segment, so one whose
++            // paragraphs present nothing ends it, as a superimposition's
++            // closing document does.
++            if (options.operation_mode == B62OperationMode::kSegment) {
++                return emit_clear();
++            }
+             return B62DecodeStatus::kNoCaption;
+         }
+         B62PresentationState document_state;

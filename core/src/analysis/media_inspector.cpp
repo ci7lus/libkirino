@@ -87,9 +87,10 @@ struct Inspector {
       if (p.codec_type != AVMEDIA_TYPE_AUDIO && p.codec_type != AVMEDIA_TYPE_VIDEO)
         continue;
       av = true;
-      if (p.codec_id == AV_CODEC_ID_AAC)
+      if (p.codec_id == AV_CODEC_ID_AAC || p.codec_id == AV_CODEC_ID_AAC_LATM)
         complete &= p.sample_rate > 0;
-      else if (p.codec_id == AV_CODEC_ID_H264 || p.codec_id == AV_CODEC_ID_MPEG2VIDEO)
+      else if (p.codec_id == AV_CODEC_ID_H264 || p.codec_id == AV_CODEC_ID_HEVC ||
+               p.codec_id == AV_CODEC_ID_MPEG2VIDEO)
         complete &= p.width > 0 && p.height > 0;
       else
         unsupported = true;

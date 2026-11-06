@@ -14,8 +14,12 @@ KirinoCodec codec_id(AVCodecID codec) {
     return KIRINO_CODEC_MPEG2VIDEO;
   case AV_CODEC_ID_H264:
     return KIRINO_CODEC_H264;
+  case AV_CODEC_ID_HEVC:
+    return KIRINO_CODEC_HEVC;
   case AV_CODEC_ID_AAC:
     return KIRINO_CODEC_AAC;
+  case AV_CODEC_ID_AAC_LATM:
+    return KIRINO_CODEC_AAC_LATM;
   case AV_CODEC_ID_ARIB_CAPTION:
     return KIRINO_CODEC_ARIB_CAPTION;
   default:
@@ -27,8 +31,10 @@ KirinoMediaKind kind(AVCodecID codec) {
   switch (codec_id(codec)) {
   case KIRINO_CODEC_MPEG2VIDEO:
   case KIRINO_CODEC_H264:
+  case KIRINO_CODEC_HEVC:
     return KIRINO_MEDIA_VIDEO;
   case KIRINO_CODEC_AAC:
+  case KIRINO_CODEC_AAC_LATM:
     return KIRINO_MEDIA_AUDIO;
   case KIRINO_CODEC_ARIB_CAPTION:
     return KIRINO_MEDIA_CAPTION;
@@ -650,9 +656,11 @@ std::unique_ptr<KirinoCatalog> KirinoDemux::catalog() {
       track.transport = metadata_track.transport;
       track.codec = codec_id(parameters->codec_id);
       track.kind = kind(parameters->codec_id);
-      track.framing = track.codec == KIRINO_CODEC_MPEG2VIDEO     ? KIRINO_PAYLOAD_MPEG_ES
-                      : track.codec == KIRINO_CODEC_H264         ? KIRINO_PAYLOAD_ANNEX_B
+      track.framing = track.codec == KIRINO_CODEC_MPEG2VIDEO ? KIRINO_PAYLOAD_MPEG_ES
+                      : track.codec == KIRINO_CODEC_H264 || track.codec == KIRINO_CODEC_HEVC
+                          ? KIRINO_PAYLOAD_ANNEX_B
                       : track.codec == KIRINO_CODEC_AAC          ? KIRINO_PAYLOAD_AAC_ADTS
+                      : track.codec == KIRINO_CODEC_AAC_LATM     ? KIRINO_PAYLOAD_AAC_LATM_LOAS
                       : track.codec == KIRINO_CODEC_ARIB_CAPTION ? KIRINO_PAYLOAD_B24_PES
                                                                  : KIRINO_PAYLOAD_UNKNOWN;
       track.caption_format = metadata_track.caption_format;

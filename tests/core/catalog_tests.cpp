@@ -465,7 +465,8 @@ static void caption_plane_declarations() {
 static void declarations_and_unknown_headers() {
   si_test::Input input;
   input.add(0, fixture::pat());
-  std::vector<fixture::Component> components{{0x1b, 0x100, {}}, {0x24, 0x110, {}}};
+  // MPEG-4 Visual is declared video that the player does not decode.
+  std::vector<fixture::Component> components{{0x1b, 0x100, {}}, {0x10, 0x110, {}}};
   for (auto type : {1, 2, 3, 9}) {
     const auto pid = uint16_t(0x120 + type);
     components.push_back(

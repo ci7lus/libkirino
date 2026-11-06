@@ -86,7 +86,8 @@ KirinoStatus KirinoDemux::read_header_packet() {
     clear_metadata(p);
   if (catalog_inspection)
     observe_header_audio(*packet);
-  if ((p.codec_id == AV_CODEC_ID_H264 || p.codec_id == AV_CODEC_ID_MPEG2VIDEO) &&
+  if ((p.codec_id == AV_CODEC_ID_H264 || p.codec_id == AV_CODEC_ID_HEVC ||
+       p.codec_id == AV_CODEC_ID_MPEG2VIDEO) &&
       packet->size <= 1024 * 1024) {
     auto found = h.parsers.find(packet->stream_index);
     if (found == h.parsers.end()) {

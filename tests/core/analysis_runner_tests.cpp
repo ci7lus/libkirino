@@ -354,7 +354,7 @@ static void unknown_codec_and_no_per_packet_snapshots() {
   Stream bytes;
   bytes.add(0, si_test::pat());
   auto pmt = si_test::pmt();
-  pmt[12] = 0x24;
+  pmt[12] = 0x10;
   pmt.resize(pmt.size() - 4);
   si_test::checksum(pmt);
   bytes.add(0x100, pmt);

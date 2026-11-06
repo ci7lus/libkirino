@@ -10,8 +10,12 @@ KirinoCodec codec(AVCodecID c) {
     return KIRINO_CODEC_MPEG2VIDEO;
   case AV_CODEC_ID_H264:
     return KIRINO_CODEC_H264;
+  case AV_CODEC_ID_HEVC:
+    return KIRINO_CODEC_HEVC;
   case AV_CODEC_ID_AAC:
     return KIRINO_CODEC_AAC;
+  case AV_CODEC_ID_AAC_LATM:
+    return KIRINO_CODEC_AAC_LATM;
   case AV_CODEC_ID_ARIB_CAPTION:
     return KIRINO_CODEC_ARIB_CAPTION;
   default:
@@ -23,8 +27,10 @@ KirinoMediaKind kind(KirinoCodec c) {
   switch (c) {
   case KIRINO_CODEC_MPEG2VIDEO:
   case KIRINO_CODEC_H264:
+  case KIRINO_CODEC_HEVC:
     return KIRINO_MEDIA_VIDEO;
   case KIRINO_CODEC_AAC:
+  case KIRINO_CODEC_AAC_LATM:
     return KIRINO_MEDIA_AUDIO;
   case KIRINO_CODEC_ARIB_CAPTION:
     return KIRINO_MEDIA_CAPTION;
@@ -39,8 +45,12 @@ uint8_t stream_type(KirinoCodec c) {
     return 2;
   case KIRINO_CODEC_H264:
     return 0x1b;
+  case KIRINO_CODEC_HEVC:
+    return 0x24;
   case KIRINO_CODEC_AAC:
     return 0xf;
+  case KIRINO_CODEC_AAC_LATM:
+    return 0x11;
   case KIRINO_CODEC_ARIB_CAPTION:
     return 6;
   default:
@@ -80,11 +90,12 @@ make_run(KirinoDemux &demux, const AVPacket *packet, uint64_t id, const AVStream
   track.transport = metadata.transport;
   track.codec = c;
   track.kind = kind(c);
-  track.framing = c == KIRINO_CODEC_MPEG2VIDEO     ? KIRINO_PAYLOAD_MPEG_ES
-                  : c == KIRINO_CODEC_H264         ? KIRINO_PAYLOAD_ANNEX_B
-                  : c == KIRINO_CODEC_AAC          ? KIRINO_PAYLOAD_AAC_ADTS
-                  : c == KIRINO_CODEC_ARIB_CAPTION ? KIRINO_PAYLOAD_B24_PES
-                                                   : KIRINO_PAYLOAD_UNKNOWN;
+  track.framing = c == KIRINO_CODEC_MPEG2VIDEO                       ? KIRINO_PAYLOAD_MPEG_ES
+                  : c == KIRINO_CODEC_H264 || c == KIRINO_CODEC_HEVC ? KIRINO_PAYLOAD_ANNEX_B
+                  : c == KIRINO_CODEC_AAC                            ? KIRINO_PAYLOAD_AAC_ADTS
+                  : c == KIRINO_CODEC_AAC_LATM                       ? KIRINO_PAYLOAD_AAC_LATM_LOAS
+                  : c == KIRINO_CODEC_ARIB_CAPTION                   ? KIRINO_PAYLOAD_B24_PES
+                                                                     : KIRINO_PAYLOAD_UNKNOWN;
   track.caption_format = metadata.caption_format;
   track.caption_profile = metadata.caption_profile;
   track.caption_plane = metadata.caption_plane;

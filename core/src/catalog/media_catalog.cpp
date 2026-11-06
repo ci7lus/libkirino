@@ -11,8 +11,12 @@ KirinoCodec codec(uint8_t type) {
     return KIRINO_CODEC_MPEG2VIDEO;
   case 0x1b:
     return KIRINO_CODEC_H264;
+  case 0x24:
+    return KIRINO_CODEC_HEVC;
   case 0xf:
     return KIRINO_CODEC_AAC;
+  case 0x11:
+    return KIRINO_CODEC_AAC_LATM;
   default:
     return KIRINO_CODEC_UNKNOWN;
   }
@@ -24,8 +28,12 @@ AVCodecID native_codec(KirinoCodec c) {
     return AV_CODEC_ID_MPEG2VIDEO;
   case KIRINO_CODEC_H264:
     return AV_CODEC_ID_H264;
+  case KIRINO_CODEC_HEVC:
+    return AV_CODEC_ID_HEVC;
   case KIRINO_CODEC_AAC:
     return AV_CODEC_ID_AAC;
+  case KIRINO_CODEC_AAC_LATM:
+    return AV_CODEC_ID_AAC_LATM;
   case KIRINO_CODEC_ARIB_CAPTION:
     return AV_CODEC_ID_ARIB_CAPTION;
   default:

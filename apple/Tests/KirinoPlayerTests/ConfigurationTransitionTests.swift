@@ -149,6 +149,20 @@ final class ConfigurationTransitionTests: XCTestCase, @unchecked Sendable {
     XCTAssertLessThan(Self.largestGap(played.audio), 0.1)
   }
 
+  // BS8K delivered as MPEG-TS carries HEVC video and 22.2-channel LATM
+  // audio, besides AAC 5.1 and stereo. Both play to the end of the input.
+  func testBS8KTransportStreamPlaysHEVCAndLATM() async throws {
+    let played = try await play(Self.fixture("bs8k-mirakurun-ts.ts"))
+    XCTAssertNil(played.failure)
+    Self.checkOrder(played.video)
+    Self.checkOrder(played.audio)
+    let times = played.video.map { CMTimeGetSeconds($0.time) }
+    // The recording spans about 21 s of media.
+    XCTAssertGreaterThan((times.max() ?? 0) - (times.min() ?? 0), 15)
+    XCTAssertEqual(
+      Set(played.audio.map(\.channels)), [24], "the 22.2 LATM component is the main audio")
+  }
+
   // A byte seek into the boundary uses the existing seek path.
   func testSeekIntoTheBoundaryResumes() async throws {
     let url = Self.fixture("bs4k-config-boundary.mmts")

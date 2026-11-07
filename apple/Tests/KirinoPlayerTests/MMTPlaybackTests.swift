@@ -207,6 +207,18 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       ])
   }
 
+  func testRealBS4KSDRVideoCapturesAsSRGB() async throws {
+    let url = fixture.deletingLastPathComponent().appendingPathComponent("bs4k-sdr.mmts")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "BS4K SDR fixture missing")
+    let outcomes = try await captureFirstVideo(PlaybackSourceContext(.file(url)))
+    XCTAssertEqual(
+      outcomes,
+      [
+        .success(.init(color: .sRGB, width: 3840, height: 2160)),
+        .success(.init(color: .sRGB, width: 3840, height: 2160)),
+      ])
+  }
+
   func testRealBS8KVideoCapturesAtFullSize() async throws {
     let url = fixture.deletingLastPathComponent().appendingPathComponent("bs8k-multichannel.mmts")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "8K fixture missing")

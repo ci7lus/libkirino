@@ -224,6 +224,28 @@ final class FrameBridgeTests: XCTestCase, @unchecked Sendable {
       unspecified as String)
   }
 
+  func testBT2020TransferIsAttachedAsTheBT709Function() async throws {
+    let converter = try VideoFrameConverter()
+    for hardware in [false, true] {
+      let decoded = try await Self.frame(
+        "p3-bt2020-sdr", kind: KIRINO_MEDIA_VIDEO, hardware: hardware)
+      let view = kirino_frame_view(decoded.pointer)!.pointee
+      inputAssertEqual(view.colour_transfer, 14)
+      let pixel = try converter.copy(decoded.pointer)
+      inputAssertEqual(
+        CVBufferCopyAttachment(pixel, kCVImageBufferTransferFunctionKey, nil) as? String,
+        kCVImageBufferTransferFunction_ITU_R_709_2 as String)
+      inputAssertEqual(
+        CVBufferCopyAttachment(pixel, kCVImageBufferColorPrimariesKey, nil) as? String,
+        kCVImageBufferColorPrimaries_ITU_R_2020 as String)
+      let original =
+        CVBufferCopyAttachment(pixel, "org.libkirino.video-format" as CFString, nil)
+        as? [String: NSNumber]
+      inputAssertEqual(original?["transfer"]?.int32Value, 14)
+      XCTAssertNoThrow(try ImageVideoMetadata.read(pixel))
+    }
+  }
+
   func testKnownSDRColourAndNonSquarePixels() async throws {
     let converter = try VideoFrameConverter()
     for hardware in [false, true] {

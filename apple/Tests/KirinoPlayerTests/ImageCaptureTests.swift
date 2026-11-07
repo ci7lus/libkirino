@@ -637,6 +637,26 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       }
     }
   }
+  func testTransfersSharingTheBT709FunctionAreNotContradictions() throws {
+    for transfer in [1, 6, 14, 15] {
+      let value = try source()
+      CVBufferSetAttachment(
+        value.pixelBuffer, "org.libkirino.video-format" as CFString,
+        ["primaries": 1, "transfer": transfer, "matrix": 1, "range": 1] as CFDictionary,
+        .shouldPropagate)
+      XCTAssertEqual(
+        try ImageCapture.render(value, request: .init(sdrVideo: .jpeg(quality: 0.9)))
+          .metadata.outputColor, .sRGB, "transfer \(transfer)")
+    }
+    let hlg = try source()
+    CVBufferSetAttachment(
+      hlg.pixelBuffer, "org.libkirino.video-format" as CFString,
+      ["primaries": 1, "transfer": 18, "matrix": 1, "range": 1] as CFDictionary,
+      .shouldPropagate)
+    XCTAssertThrowsError(try ImageCapture.render(hlg, request: .init())) {
+      XCTAssertEqual($0 as? ImageCaptureFailure, .unsupportedColorMetadata)
+    }
+  }
   func testBT2020SDRVideoIsAnSRGBImage() throws {
     let (value, _) = try hlgSource(
       code: 502, transfer: kCVImageBufferTransferFunction_ITU_R_2020)

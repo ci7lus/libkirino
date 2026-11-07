@@ -246,6 +246,13 @@ def generate():
     commands['p3-colour'] = commands['p3-full-range'] + [
         '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
         '-vf', 'setsar=4/3,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709']
+    # BS4K SDR programmes signal BT.2020 colour with transfer 14, which uses the
+    # BT.709 transfer function.
+    commands['p3-bt2020-sdr'] = [
+        '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=25', '-frames:v', '6',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        '-color_primaries', 'bt2020', '-color_trc', 'bt2020-10', '-colorspace', 'bt2020nc',
+        '-vf', 'setparams=color_primaries=bt2020:color_trc=bt2020-10:colorspace=bt2020nc']
     commands['p4-services'] = ['-i', base, '-map', '0:v:0', '-map', '0:a:0', '-c', 'copy',
                                 '-program', 'program_num=1:st=0', '-program', 'program_num=2:st=1']
     commands['p5-multi-audio'] = ['-i', base, '-map', '0:v:0', '-map', '0:a:0', '-map', '0:a:0', '-c', 'copy']

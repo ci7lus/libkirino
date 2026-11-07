@@ -101,8 +101,14 @@ enum ImageVideoMetadata {
     guard [1, 5, 6, 9].contains(primaries), [1, 6, 13, 14, 15, 18].contains(transfer),
       [1, 5, 6, 9].contains(matrix)
     else { throw ImageCaptureFailure.unsupportedColorMetadata }
-    for (key, value) in [("primaries", primaries), ("transfer", transfer), ("matrix", matrix)] {
-      if let original = raw?[key], original.int32Value != value {
+    // Transfers 6, 14 and 15 use the BT.709 function, which CoreVideo names as 1.
+    func function(_ code: Int32) -> Int32 { [6, 14, 15].contains(code) ? 1 : code }
+    for (key, value, same) in [
+      ("primaries", primaries, { (a: Int32, b: Int32) in a == b }),
+      ("transfer", transfer, { function($0) == function($1) }),
+      ("matrix", matrix, { (a: Int32, b: Int32) in a == b }),
+    ] {
+      if let original = raw?[key], !same(original.int32Value, value) {
         throw ImageCaptureFailure.unsupportedColorMetadata
       }
     }

@@ -143,6 +143,13 @@ template <auto StringForCode, auto CodeForString> static CFStringRef colour(int3
   return value && CodeForString(value) == code ? value : nullptr;
 }
 
+// H.273 transfer characteristics 6, 14 and 15 use the BT.709 transfer function.
+// CoreVideo has no separate string for them and names them ITU_R_709_2, which
+// reads back as 1; the original code stays in the libkirino video-format record.
+static int32_t transfer_function(int32_t code) {
+  return code == 6 || code == 14 || code == 15 ? 1 : code;
+}
+
 static KirinoStatus hdr_metadata(CVPixelBufferRef pixel, const AVFrame *frame) {
   for (auto key :
        {kCVImageBufferMasteringDisplayColorVolumeKey, kCVImageBufferContentLightLevelInfoKey,
@@ -232,9 +239,9 @@ static void metadata(CVPixelBufferRef pixel, const KirinoFrameView &v) {
       {kCVImageBufferColorPrimariesKey,
        colour<CVColorPrimariesGetStringForIntegerCodePoint,
               CVColorPrimariesGetIntegerCodePointForString>(v.colour_primaries)},
-      {kCVImageBufferTransferFunctionKey,
-       colour<CVTransferFunctionGetStringForIntegerCodePoint,
-              CVTransferFunctionGetIntegerCodePointForString>(v.colour_transfer)},
+      {kCVImageBufferTransferFunctionKey, colour<CVTransferFunctionGetStringForIntegerCodePoint,
+                                                 CVTransferFunctionGetIntegerCodePointForString>(
+                                              transfer_function(v.colour_transfer))},
       {kCVImageBufferYCbCrMatrixKey,
        colour<CVYCbCrMatrixGetStringForIntegerCodePoint, CVYCbCrMatrixGetIntegerCodePointForString>(
            v.colour_matrix)}};

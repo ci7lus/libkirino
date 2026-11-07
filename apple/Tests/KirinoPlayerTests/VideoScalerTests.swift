@@ -90,6 +90,47 @@ final class VideoScalerTests: XCTestCase {
       }
     }
   }
+  /// BS8K frames are at least as tall as any minimum height, so the scaler hands back the
+  /// decoded HLG sample itself and allocates nothing: the 4K scale limit never applies.
+  func testEightKHLGPassesThroughUntouched() throws {
+    let sample = try HLGSamples.sample(width: 7680, height: 4320)
+    for height: UInt32 in [0, 540, 2160] {
+      let scaler = try TestVideoScaler(height: height)
+      let output = try XCTUnwrap(scaler.copy(sample))
+      XCTAssertTrue(output === sample, "height \(height)")
+      XCTAssertEqual(scaler.liveImages, 0)
+      XCTAssertEqual(scaler.usage.cache_bytes, 0)
+    }
+    HLGSamples.assertHLG(sample)
+  }
+  func testScaledHLGKeepsMetadataThroughResetAndCapacity() throws {
+    let source = try HLGSamples.sample(width: 16, height: 8)
+    let scaler = try TestVideoScaler(height: 12, frames: 1)
+    try autoreleasepool {
+      let held = try XCTUnwrap(scaler.copy(source))
+      HLGSamples.assertHLG(held, "scaled")
+      var origin = KirinoAppleVideoSourceMetadata()
+      XCTAssertEqual(kirino_apple_video_source_metadata(held, &origin), KIRINO_OK)
+      XCTAssertEqual([origin.video.width, origin.video.height], [16, 8])
+      XCTAssertEqual(origin.video.transfer_characteristics, 18)
+      XCTAssertEqual(origin.video.color_primaries, 9)
+      XCTAssertEqual(origin.video.matrix_coefficients, 9)
+      let codes = try YUVReference.codes(held, plane: 0, depth: 10)
+      _ = try scaler.copy(source, expected: KIRINO_AGAIN)
+      scaler.reset()
+      XCTAssertEqual(try YUVReference.codes(held, plane: 0, depth: 10), codes, "held across reset")
+      HLGSamples.assertHLG(held, "held across reset")
+      XCTAssertEqual(scaler.liveImages, 1)
+      _ = try scaler.copy(source, expected: KIRINO_AGAIN)
+    }
+    XCTAssertEqual(scaler.liveImages, 0, "releasing the held frame returns its capacity")
+    let next = try XCTUnwrap(scaler.copy(source))
+    HLGSamples.assertHLG(next, "after capacity returned")
+    let codes = try YUVReference.codes(next, plane: 0, depth: 10)
+    scaler.destroy()
+    XCTAssertEqual(try YUVReference.codes(next, plane: 0, depth: 10), codes, "held across destroy")
+    HLGSamples.assertHLG(next, "held across destroy")
+  }
   func testNoopRetainsOriginalSample() throws {
     let sample = try videoScaleSample()
     for height: UInt32 in [0, 120, 180] {

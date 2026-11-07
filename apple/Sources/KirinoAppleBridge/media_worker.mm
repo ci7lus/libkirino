@@ -2352,8 +2352,13 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
     };
     auto status = kirino_demux_open_with_info(&metered, &demux_config, &demux, config.open_result);
     const auto acquired = preparation_state(*worker->opening);
-    if (status != KIRINO_OK)
+    if (status != KIRINO_OK) {
+      if (acquired == KIRINO_OK && status == KIRINO_LIMIT && config.failure_result) {
+        kirino::apple::adopt(config.failure_result->limit, worker->admission_limit);
+        kirino::apple::adopt(config.failure_result->limit, worker->input.exceeded);
+      }
       return acquired == KIRINO_OK ? status : acquired;
+    }
     worker->demux.reset(demux);
     if (acquired != KIRINO_OK)
       return acquired;

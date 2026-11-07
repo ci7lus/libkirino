@@ -70,6 +70,33 @@ final class NativeLimitDetailTests: XCTestCase, @unchecked Sendable {
     XCTAssertGreaterThan(outcome.limit.used + outcome.limit.requested, outcome.limit.limit)
   }
 
+  func testOpenReportsThePacketBudgetThatRefusedPreparation() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let input = FileInput(url: root.appendingPathComponent(".local/fixtures/group3-images.ts"))
+    _ = try await input.open()
+    defer { input.cancel() }
+    let native = try NativeInput(input)
+    var source = native.source
+    var failure = KirinoAppleFailureDetail()
+    var raw: OpaquePointer?
+    let status = withUnsafeMutablePointer(to: &failure) { detail in
+      var config = KirinoAppleWorkerConfig()
+      config.max_audio_packet_bytes = 64
+      config.failure_result = detail
+      return openTestMediaWorker(&source, &config, &raw)
+    }
+    withExtendedLifetime(native) {}
+    XCTAssertNil(raw)
+    XCTAssertEqual(status, KIRINO_LIMIT)
+    XCTAssertEqual(failure.operation, KIRINO_APPLE_FAILURE_WORKER_OPEN)
+    XCTAssertEqual(failure.limit.budget, KIRINO_APPLE_BUDGET_PACKET_BYTES)
+    XCTAssertEqual(failure.limit.kind, KIRINO_MEDIA_AUDIO)
+    XCTAssertTrue(failure.limit.limit_valid && failure.limit.requested_valid)
+    XCTAssertEqual(failure.limit.limit, 64)
+    XCTAssertGreaterThan(failure.limit.requested, 64)
+  }
+
   func testUnconsumedAudioReportsItsPacketCountBudget() async throws {
     let outcome = try await run("group3-images.ts", audio: false) { $0.max_packet_count = 2 }
     XCTAssertEqual(outcome.status, KIRINO_LIMIT)

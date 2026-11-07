@@ -773,6 +773,7 @@ public actor PlaybackSession {
   private var peakAudioStagingBytes = 0, peakVideoStagingBytes = 0
   private var diagnosticCount = 0
   private var limitCount = 0
+  private var recentDiagnostics = PlaybackDiagnosticLog()
   private let presentationBudget = PresentationBudget()
   private let imageRenderer:
     @Sendable (DisplayImageSource, ImageCaptureRequest) throws -> CapturedImage
@@ -3896,13 +3897,10 @@ public actor PlaybackSession {
         (overflows, PlaybackDiagnosticCause.videoOverflow),
         (recoveryLimit, .videoRecoveryLimit),
       ] where observed {
-        diagnosticCount += 1
-        limitCount += 1
-        continuation.yield(
-          .diagnostic(
-            PlaybackDiagnostic(
-              code: Int32(KIRINO_LIMIT.rawValue), recoverable: true, cause: cause,
-              origin: .workerStep, context: .init(generation: generation))))
+        report(
+          PlaybackDiagnostic(
+            code: Int32(KIRINO_LIMIT.rawValue), recoverable: true, cause: cause,
+            origin: .workerStep, context: .init(generation: generation)))
       }
       publishAdmission()
       updateAudioSearch()
@@ -4121,9 +4119,7 @@ public actor PlaybackSession {
         _ = await pump()
       }
     case .diagnostic(let diagnostic, _):
-      diagnosticCount += 1
-      if diagnostic.reachedLimit { limitCount += 1 }
-      continuation.yield(.diagnostic(diagnostic))
+      report(diagnostic)
     case .failed(let failure, _, let diagnostic, let worker):
       if seeking == nil, failure == .failed(code: 6), !pending.isEmpty || lastEnd.isNumeric {
         terminalFailure = failure
@@ -4464,9 +4460,7 @@ public actor PlaybackSession {
     let diagnostic = PlaybackDiagnostic(
       code: Int32(KIRINO_LIMIT.rawValue), recoverable: true, cause: cause,
       origin: .outputControl, context: .init(generation: generation))
-    diagnosticCount += 1
-    limitCount += 1
-    continuation.yield(.diagnostic(diagnostic))
+    report(diagnostic)
   }
 
   private func videoIsLate(_ media: OwnedMedia, at position: CMTime) -> Bool {
@@ -4824,6 +4818,18 @@ public actor PlaybackSession {
     }
   }
 
+  /// Sends a diagnostic that playback continues after.
+  private func report(_ diagnostic: PlaybackDiagnostic) {
+    record(diagnostic)
+    continuation.yield(.diagnostic(diagnostic))
+  }
+  private func record(_ diagnostic: PlaybackDiagnostic) {
+    diagnosticCount += 1
+    if diagnostic.reachedLimit { limitCount += 1 }
+    recentDiagnostics.record(
+      diagnostic, at: DispatchTime.now().uptimeNanoseconds,
+      position: positionClock.valid ? positionClock : nil)
+  }
   private func failOutput(
     code: Int, origin: PlaybackDiagnosticOrigin, platform: PlaybackPlatformError?
   ) {
@@ -4904,14 +4910,13 @@ public actor PlaybackSession {
       Task { [weak self] in await self?.releaseFailedRecordingPresentation(generation: token) }
     }
     if source?.isLive == true { livePhase = .failed }
-    diagnosticCount += 1
     let diagnostic =
       diagnostic
       ?? PlaybackDiagnostic(
         code: failure.diagnostic.code, recoverable: false,
         cause: failure.diagnostic.cause, origin: .outputControl,
         context: .init(generation: generation))
-    if diagnostic.reachedLimit { limitCount += 1 }
+    record(diagnostic)
     operationDeadline?.cancel()
     operationDeadline = nil
     run?.worker.cancel()
@@ -4920,7 +4925,8 @@ public actor PlaybackSession {
     continuation.yield(
       .failure(
         PlaybackFailureReport(
-          diagnostic: diagnostic, budgets: budgets, worker: worker)))
+          diagnostic: diagnostic, budgets: budgets, recent: recentDiagnostics.ordered,
+          worker: worker)))
     let output = output
     let intent = intent
     Task { @OutputActor in output.setRate(intent.rate, at: .invalid) }

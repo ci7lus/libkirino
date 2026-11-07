@@ -64,7 +64,7 @@ final class PlaybackControlMediaTests: XCTestCase, @unchecked Sendable {
           .pointee
           .mChannelsPerFrame
         if channels == nil || channels == actualChannels { result.append(media) }
-      case .failed(let failure, _, _): XCTFail("native worker failed \(failure)")
+      case .failed(let failure, _, _, _): XCTFail("native worker failed \(failure)")
       default: break
       }
       worker.events.acknowledgeUnstaged(event)

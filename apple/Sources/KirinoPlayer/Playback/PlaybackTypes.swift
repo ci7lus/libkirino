@@ -138,18 +138,18 @@ public struct SeekResult: Sendable, Equatable {
 public struct PlaybackDiagnostic: Sendable, Equatable {
   public let code: Int32
   public let recoverable: Bool
-  public let limitReached: Bool
+  public let cause: PlaybackDiagnosticCause?
   public let dvrContext: DVRFailureContext?
   public let origin: PlaybackDiagnosticOrigin
   public let context: PlaybackFailureContext?
   public init(
-    code: Int32, recoverable: Bool, limitReached: Bool,
+    code: Int32, recoverable: Bool, cause: PlaybackDiagnosticCause? = nil,
     origin: PlaybackDiagnosticOrigin = .unknown, context: PlaybackFailureContext? = nil,
     dvrContext: DVRFailureContext? = nil
   ) {
     self.code = code
     self.recoverable = recoverable
-    self.limitReached = limitReached
+    self.cause = cause
     self.dvrContext = dvrContext
     self.origin = origin
     self.context = context
@@ -159,7 +159,10 @@ public enum PlaybackEvent: Sendable, Equatable {
   case state(PlaybackState)
   case catalog(PlaybackCatalog)
   case capabilities(InputCapabilitySnapshot)
+  /// A diagnostic that playback continued after.
   case diagnostic(PlaybackDiagnostic)
+  /// Sent once after `.state(.failed)` with the evidence of the failure.
+  case failure(PlaybackFailureReport)
   case audioSelection(SelectionSnapshot)
   case videoSelection(SelectionSnapshot)
 }
@@ -361,7 +364,9 @@ enum WorkerEvent: Sendable {
   case capabilities(InputCapabilitySnapshot, generation: UInt64)
   case media(OwnedMedia, generation: UInt64)
   case diagnostic(PlaybackDiagnostic, generation: UInt64)
-  case failed(PlaybackFailure, generation: UInt64, diagnostic: PlaybackDiagnostic? = nil)
+  case failed(
+    PlaybackFailure, generation: UInt64, diagnostic: PlaybackDiagnostic? = nil,
+    worker: PlaybackWorkerFailureState? = nil)
   case ended(generation: UInt64, audioRevision: UInt64? = nil, videoRevision: UInt64? = nil)
   var generation: UInt64 {
     switch self {
@@ -372,7 +377,7 @@ enum WorkerEvent: Sendable {
       .catalog(_, let generation),
       .capabilities(_, let generation), .media(_, let generation),
       .diagnostic(_, let generation),
-      .failed(_, let generation, _), .ended(let generation, _, _):
+      .failed(_, let generation, _, _), .ended(let generation, _, _):
       generation
     }
   }

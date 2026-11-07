@@ -32,6 +32,11 @@ struct PlaybackLimits: Sendable {
   let maxRecoveryBytes: UInt64
   let maxPrepareMilliseconds: UInt32
   let maxRecoveryMilliseconds: UInt32
+  /// Compressed packets the native worker queues per kind. The bridge accepts
+  /// at most its own defaults, 64 MiB video, 8 MiB audio and 4096 packets.
+  let maxVideoPacketBytes: Int
+  let maxAudioPacketBytes: Int
+  let maxPacketCount: Int
   let maxKDFrames = 8
   let maxKDBytes = 128 * 1024 * 1024
   let monitorMilliseconds = 10
@@ -64,7 +69,9 @@ struct PlaybackLimits: Sendable {
     maxRecoveryBytes: UInt64 = 8 * 1024 * 1024,
     maxRetainedOutputFrames: Int = 256,
     maxRetainedOutputBytes: Int = 3 * Int(kirino_video_default_limits().max_image_bytes),
-    maxSDRDisplayBytes: Int = 384 * 1024 * 1024
+    maxSDRDisplayBytes: Int = 384 * 1024 * 1024,
+    maxVideoPacketBytes: Int = 64 * 1024 * 1024, maxAudioPacketBytes: Int = 8 * 1024 * 1024,
+    maxPacketCount: Int = 4096
   ) {
     self.maxSDRDisplayBytes = maxSDRDisplayBytes
     precondition(
@@ -88,5 +95,9 @@ struct PlaybackLimits: Sendable {
     self.maxRecoveryMilliseconds = maxRecoveryMilliseconds
     precondition(maxRecoveryBytes > 0)
     self.maxRecoveryBytes = maxRecoveryBytes
+    precondition(maxVideoPacketBytes > 0 && maxAudioPacketBytes > 0 && maxPacketCount > 0)
+    self.maxVideoPacketBytes = maxVideoPacketBytes
+    self.maxAudioPacketBytes = maxAudioPacketBytes
+    self.maxPacketCount = maxPacketCount
   }
 }

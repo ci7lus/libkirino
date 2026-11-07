@@ -56,13 +56,14 @@ extension PlaybackFailure {
         }
       }
       return PlaybackDiagnostic(
-        code: raw, recoverable: false, limitReached: value.kind == .limit,
+        code: raw, recoverable: false, cause: value.kind == .limit ? .unnamedLimit : nil,
         origin: .dvrInput, dvrContext: value.context)
     case .failed(let value):
-      return PlaybackDiagnostic(code: value, recoverable: false, limitReached: false)
+      return PlaybackDiagnostic(code: value, recoverable: false)
     }
     return PlaybackDiagnostic(
-      code: Int32(code.rawValue), recoverable: false, limitReached: code == KIRINO_LIMIT)
+      code: Int32(code.rawValue), recoverable: false,
+      cause: code == KIRINO_LIMIT ? .unnamedLimit : nil)
   }
 }
 
@@ -290,7 +291,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                 failure, generation: generation,
                 diagnostic: PlaybackDiagnostic(
                   code: failure.diagnostic.code, recoverable: false,
-                  limitReached: failure.diagnostic.limitReached,
+                  cause: failure.diagnostic.cause,
                   origin: error is DVRFailure ? .dvrInput : .workerOpen,
                   context: .init(
                     generation: generation,
@@ -447,6 +448,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     config.demux.max_recovery_milliseconds = limits.maxRecoveryMilliseconds
     config.decode.video_path = KIRINO_DECODE_PREFER_HARDWARE
     config.decode.max_frame_bytes = limits.maxMediaBytes
+    config.max_video_packet_bytes = limits.maxVideoPacketBytes
+    config.max_audio_packet_bytes = limits.maxAudioPacketBytes
+    config.max_packet_count = limits.maxPacketCount
     config.max_kd_frames = limits.maxKDFrames
     config.max_kd_bytes = limits.maxKDBytes
     config.deinterlace = deinterlace.native
@@ -821,9 +825,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         }
         if let stats = captions?.stats, stats.rejected > rejectedCaptions {
           rejectedCaptions = stats.rejected
-          let diagnostic = PlaybackDiagnostic(
-            code: Int32(stats.last_status.rawValue), recoverable: true,
-            limitReached: stats.last_status == KIRINO_LIMIT)
+          let diagnostic = PlaybackDiagnostic.captionRejected(
+            stats.last_status, generation: generation)
           guard events.send(.diagnostic(diagnostic, generation: generation)) else {
             return
           }
@@ -914,9 +917,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           guard
             events.send(
               .diagnostic(
-                PlaybackDiagnostic(
-                  code: Int32(status.rawValue), recoverable: true,
-                  limitReached: false),
+                PlaybackDiagnostic(view.failure, generation: generation, recoverable: true),
                 generation: generation))
           else { return }
         } else {
@@ -950,7 +951,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             _ = events.send(
               .failed(
                 failure(status, dvr: prepared.currentDVR), generation: generation,
-                diagnostic: PlaybackDiagnostic(view.failure, generation: generation)))
+                diagnostic: PlaybackDiagnostic(view.failure, generation: generation),
+                worker: PlaybackWorkerFailureState(view)))
           }
           return
         }

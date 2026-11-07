@@ -29,21 +29,27 @@ extension PlaybackDiagnostic {
   init(nativeStatus: KirinoStatus, origin: PlaybackDiagnosticOrigin, generation: UInt64) {
     self.init(
       code: Int32(nativeStatus.rawValue), recoverable: false,
-      limitReached: nativeStatus == KIRINO_LIMIT, origin: origin,
+      cause: nativeStatus == KIRINO_LIMIT ? .unnamedLimit : nil, origin: origin,
       context: .init(generation: generation, nativeStatus: Int32(nativeStatus.rawValue)))
+  }
+  static func captionRejected(_ status: KirinoStatus, generation: UInt64) -> Self {
+    Self(
+      code: Int32(status.rawValue), recoverable: true,
+      cause: .captionRejected(status: Int32(status.rawValue)), origin: .workerStep,
+      context: .init(generation: generation, nativeStatus: Int32(status.rawValue)))
   }
   static func platform(
     _ error: NSError, origin: PlaybackDiagnosticOrigin,
     generation: UInt64
   ) -> Self {
     Self(
-      code: Int32(clamping: error.code), recoverable: false, limitReached: false,
+      code: Int32(clamping: error.code), recoverable: false,
       origin: origin,
       context: .init(
         generation: generation,
         platformError: .nsError(domain: error.domain, code: error.code)))
   }
-  init(_ detail: KirinoAppleFailureDetail, generation: UInt64) {
+  init(_ detail: KirinoAppleFailureDetail, generation: UInt64, recoverable: Bool = false) {
     let origin: PlaybackDiagnosticOrigin
     switch detail.operation {
     case KIRINO_APPLE_FAILURE_WORKER_OPEN: origin = .workerOpen
@@ -66,11 +72,19 @@ extension PlaybackDiagnostic {
     let effective =
       status == KIRINO_OK || status == KIRINO_AGAIN || status == KIRINO_END
       ? (detail.metadata_valid ? detail.metadata_status : status) : status
+    let cause: PlaybackDiagnosticCause? =
+      switch effective {
+      case KIRINO_LIMIT: PlaybackBudgetExceeded(detail.limit).map { .budget($0) } ?? .unnamedLimit
+      case KIRINO_INVALID_DATA: .invalidData
+      default: nil
+      }
     self.init(
-      code: Int32(effective.rawValue), recoverable: false,
-      limitReached: effective == KIRINO_LIMIT, origin: origin,
+      code: Int32(effective.rawValue), recoverable: recoverable, cause: cause, origin: origin,
       context: .init(
         generation: generation, nativeStatus: Int32(status.rawValue),
         metadataStatus: metadata, platformError: platform))
   }
+}
+extension PlaybackDiagnostic {
+  var reachedLimit: Bool { cause?.reachedLimit ?? false }
 }

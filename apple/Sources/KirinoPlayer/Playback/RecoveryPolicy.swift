@@ -18,6 +18,11 @@ struct AcquisitionEpisode {
   let firstByte: UInt64
   var active = Duration.zero
   var lastTick: ContinuousClock.Instant?
+  var activeMilliseconds: UInt64 {
+    let parts = active.components
+    return UInt64(max(parts.seconds, 0)) * 1000
+      + UInt64(max(parts.attoseconds, 0) / 1_000_000_000_000_000)
+  }
   mutating func update(at now: ContinuousClock.Instant, acquiring: Bool) {
     if acquiring, let lastTick { active += lastTick.duration(to: now) }
     lastTick = acquiring ? now : nil

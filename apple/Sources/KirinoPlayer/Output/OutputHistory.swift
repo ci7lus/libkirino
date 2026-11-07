@@ -128,6 +128,13 @@ struct OutputHistory: Sendable {
     return overflow ? Int.max : total
   }
   var bytes: Int { samples.reduce(frozenVideoBytes) { $0 + reservedBytes($1) } }
+  /// Matches the per-kind bounds `admission` applies, including the frozen video frame.
+  func usage(_ kind: PlaybackTrack.Kind) -> (bytes: Int, frames: Int) {
+    let frozen = kind == .video && frozenVideoBytes > 0
+    return samples.reduce((frozen ? frozenVideoBytes : 0, frozen ? 1 : 0)) {
+      $1.kind == kind ? ($0.0 + reservedBytes($1), $0.1 + 1) : $0
+    }
+  }
   mutating func reserveFrozenVideo(bytes: Int) {
     precondition(bytes >= 0 && bytes <= maxBytes)
     frozenVideoBytes = bytes

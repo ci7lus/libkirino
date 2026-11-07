@@ -217,7 +217,7 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
 
   func testLimitDiagnosticsIncludeDVRResourceLimit() {
     XCTAssertEqual(PlaybackFailure.limit.diagnostic.code, Int32(KIRINO_LIMIT.rawValue))
-    XCTAssertTrue(PlaybackFailure.limit.diagnostic.limitReached)
+    XCTAssertEqual(PlaybackFailure.limit.diagnostic.cause, .unnamedLimit)
     for (native, limited) in [
       (KIRINO_LIMIT, true), (KIRINO_NO_MEMORY, false), (KIRINO_CANCELLED, false),
       (KIRINO_UNSUPPORTED, false),
@@ -227,12 +227,11 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
         cause: .native(status: Int32(native.rawValue), reason: nil))
       let diagnostic = PlaybackFailure.dvr(DVRFailure(context: context)).diagnostic
       XCTAssertEqual(diagnostic.code, Int32(native.rawValue))
-      XCTAssertEqual(diagnostic.limitReached, limited)
+      XCTAssertEqual(diagnostic.cause, limited ? .unnamedLimit : nil)
       XCTAssertEqual(diagnostic.dvrContext, context)
     }
-    XCTAssertFalse(PlaybackFailure.unsupported.diagnostic.limitReached)
-    XCTAssertFalse(
-      PlaybackFailure.failed(code: Int32(KIRINO_LIMIT.rawValue)).diagnostic.limitReached)
+    XCTAssertNil(PlaybackFailure.unsupported.diagnostic.cause)
+    XCTAssertNil(PlaybackFailure.failed(code: Int32(KIRINO_LIMIT.rawValue)).diagnostic.cause)
   }
 
   func testPlayDVRReturnsRequestedAndActuallyPresentedPosition() async throws {

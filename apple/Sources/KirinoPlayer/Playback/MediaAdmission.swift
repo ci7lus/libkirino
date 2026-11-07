@@ -228,6 +228,9 @@ final class MediaAdmission: @unchecked Sendable {
     }
   }
   var bytes: Int { condition.withLock { reservations.values.reduce(0, +) } }
+  func usage(_ kind: PlaybackTrack.Kind) -> (bytes: Int, count: Int) {
+    condition.withLock { occupancy(kind) }
+  }
   #if DEBUG
     func diagnosticSnapshot() -> MediaQueueDiagnosticSnapshot {
       condition.withLock {

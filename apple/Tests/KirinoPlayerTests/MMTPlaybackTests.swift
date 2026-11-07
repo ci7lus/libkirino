@@ -115,7 +115,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
             fulfilled = true
             enough.fulfill()
           }
-        case .failed(let failure, _, _):
+        case .failed(let failure, _, _, _):
           XCTFail("MMT worker failed \(failure)")
         case .ended:
           if !fulfilled { XCTFail("MMT worker ended early") }
@@ -313,7 +313,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
             return true
           }
           if fulfil { enough.fulfill() }
-        case .failed(let failure, _, _):
+        case .failed(let failure, _, _, _):
           failed.withLock { $0 = "\(failure)" }
           enough.fulfill()
         default: break
@@ -387,7 +387,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
             return true
           }
           if fulfil { enough.fulfill() }
-        case .failed(let failure, _, _): XCTFail("MMT byte seek failed \(failure)")
+        case .failed(let failure, _, _, _): XCTFail("MMT byte seek failed \(failure)")
         default: break
         }
         worker.events.acknowledgeUnstaged(event)
@@ -435,7 +435,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
           }) {
             gotMedia.fulfill()
           }
-        case .failed(let failure, _, _): XCTFail("MMT byte seek failed \(failure)")
+        case .failed(let failure, _, _, _): XCTFail("MMT byte seek failed \(failure)")
         default: break
         }
         worker.events.acknowledgeUnstaged(event)

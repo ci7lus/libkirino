@@ -109,7 +109,7 @@ extension CaptionSelectionTests {
       if case .catalog(let next, _) = event { catalog = next }
       worker.events.acknowledgeUnstaged(event)
       if case .ended = event { break }
-      if case .failed(let error, _, _) = event { throw error }
+      if case .failed(let error, _, _, _) = event { throw error }
     }
     worker.cancel()
     await worker.join()
@@ -281,7 +281,7 @@ extension CaptionSelectionTests {
       }
       worker.events.acknowledgeUnstaged(event)
       if case .ended = event { break }
-      if case .failed(let error, _, _) = event {
+      if case .failed(let error, _, _, _) = event {
         await gate.release()
         throw error
       }
@@ -333,7 +333,7 @@ extension CaptionSelectionTests {
       }
       worker.events.acknowledgeUnstaged(event)
       if case .ended = event { break }
-      if case .failed(let error, _, _) = event { throw error }
+      if case .failed(let error, _, _, _) = event { throw error }
     }
     worker.cancel()
     await worker.join()

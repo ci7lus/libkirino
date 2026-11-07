@@ -62,7 +62,7 @@ final class AnalysisRunnerTests: XCTestCase, @unchecked Sendable {
         case .catalog(let catalog, _):
           received.fulfill()
           return catalog
-        case .failed(let failure, _, _):
+        case .failed(let failure, _, _, _):
           XCTFail("native preparation failed: \(failure)")
           received.fulfill()
           return nil

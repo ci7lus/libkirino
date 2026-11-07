@@ -52,7 +52,7 @@ final class ConfigurationTransitionTests: XCTestCase, @unchecked Sendable {
           } else if media.kind == .audio {
             played.audio.append(sample)
           }
-        case .failed(let failure, _, _):
+        case .failed(let failure, _, _, _):
           played.failure = failure
           ended.fulfill()
         case .ended:

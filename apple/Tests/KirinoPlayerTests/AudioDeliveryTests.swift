@@ -26,7 +26,7 @@ final class AudioDeliveryTests: XCTestCase, @unchecked Sendable {
           worker.events.acknowledgeUnstaged(event)
           finished.fulfill()
           return samples
-        case .failed(let failure, _, _): XCTFail("reference worker failed \(failure)")
+        case .failed(let failure, _, _, _): XCTFail("reference worker failed \(failure)")
         default: break
         }
         worker.events.acknowledgeUnstaged(event)

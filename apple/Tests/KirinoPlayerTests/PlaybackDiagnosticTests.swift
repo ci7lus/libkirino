@@ -40,7 +40,7 @@ final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
       generation: 77)
     var diagnostic: PlaybackDiagnostic?
     for await event in worker.events {
-      if case .failed(_, _, let value) = event {
+      if case .failed(_, _, let value, _) = event {
         diagnostic = value
         break
       }
@@ -68,11 +68,11 @@ final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(audio.context?.platformError, .nsError(domain: "AudioDomain", code: 8))
     XCTAssertNil(audio.context?.nativeStatus)
     XCTAssertEqual(video.origin, .outputVideo)
-    XCTAssertFalse(
+    XCTAssertNil(
       PlaybackDiagnostic.platform(
         NSError(domain: "AudioDomain", code: 7),
         origin: .outputAudio, generation: 2
-      ).limitReached)
+      ).cause)
   }
 
   func testWorkerFailurePreservesNativeStatusAndGeneration() async throws {
@@ -93,8 +93,8 @@ final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
       .failed(.failed(code: 8), generation: generation, diagnostic: diagnostic))
     var observed: PlaybackDiagnostic?
     while let event = await iterator.next() {
-      if case .diagnostic(let value) = event {
-        observed = value
+      if case .failure(let report) = event {
+        observed = report.diagnostic
         break
       }
     }
@@ -143,8 +143,8 @@ final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
     var iterator = stream.makeAsyncIterator()
     var diagnostic: PlaybackDiagnostic?
     while let event = await iterator.next() {
-      if case .diagnostic(let value) = event {
-        diagnostic = value
+      if case .failure(let report) = event {
+        diagnostic = report.diagnostic
         break
       }
     }
@@ -182,7 +182,7 @@ final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
       let stream = await session.events()
       let observed = Task<PlaybackDiagnostic?, Never> {
         for await event in stream {
-          if case .diagnostic(let value) = event { return value }
+          if case .failure(let report) = event { return report.diagnostic }
         }
         return nil as PlaybackDiagnostic?
       }

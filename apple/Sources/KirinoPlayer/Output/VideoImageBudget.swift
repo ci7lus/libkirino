@@ -5,6 +5,7 @@ import KirinoAppleBridge
 
 final class VideoImageBudget: @unchecked Sendable {
   let native: OpaquePointer
+  let policy: KirinoVideoLimits
   init(limits: PlaybackLimits) throws {
     var pointer: OpaquePointer?
     var policy = kirino_video_default_limits()
@@ -15,6 +16,12 @@ final class VideoImageBudget: @unchecked Sendable {
       throw status == KIRINO_LIMIT ? PlaybackFailure.limit : .failed(code: Int32(status.rawValue))
     }
     native = pointer
+    self.policy = policy
+  }
+  var usage: KirinoVideoUsage {
+    var value = KirinoVideoUsage()
+    kirino_video_budget_usage(native, &value)
+    return value
   }
   deinit { kirino_video_budget_release(native) }
 }

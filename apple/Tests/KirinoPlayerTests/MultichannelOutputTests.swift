@@ -58,7 +58,7 @@ final class MultichannelOutputTests: XCTestCase, @unchecked Sendable {
     let enough = expectation(description: "worker delivers the requested audio")
     let consumer = Task {
       for await event in worker.events {
-        if case .failed(let failure, _, let diagnostic) = event {
+        if case .failed(let failure, _, let diagnostic, _) = event {
           XCTFail("8K worker failed \(failure) \(diagnostic)")
         }
         if case .media(let media, _) = event, media.kind == .audio, keep(media.sample) {
@@ -224,7 +224,7 @@ final class MultichannelOutputTests: XCTestCase, @unchecked Sendable {
         switch event {
         case .captions(let captions, _):
           if let captions { timelines.withLock { $0.append(captions) } }
-        case .failed(let failure, _, _): XCTFail("8K worker failed \(failure)")
+        case .failed(let failure, _, _, _): XCTFail("8K worker failed \(failure)")
         default: break
         }
         worker.events.acknowledgeUnstaged(event)

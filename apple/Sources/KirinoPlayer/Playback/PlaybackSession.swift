@@ -1761,6 +1761,7 @@ public actor PlaybackSession {
   private var acquisitionBytes: UInt64 = 0
   private var terminalFailure: PlaybackFailure?
   private var terminalDiagnostic: PlaybackDiagnostic?
+  private var terminalWorker: PlaybackWorkerFailureState?
   private var pipSubmittedEnd = CMTime.invalid
   private var lastEnd: CMTime {
     [
@@ -2418,6 +2419,7 @@ public actor PlaybackSession {
     pipSubmittedEnd = .invalid
     terminalFailure = nil
     terminalDiagnostic = nil
+    terminalWorker = nil
     audioSupply.submittedEnd = .invalid
     videoSupply.submittedEnd = .invalid
     setState(state)
@@ -3890,13 +3892,17 @@ public actor PlaybackSession {
         progress.metrics.videoRecoveryLimits > nativeMetrics.videoRecoveryLimits
       nativeMetrics = progress.metrics
       nativeVideoOverflows = progress.videoOverflows
-      if overflows || recoveryLimit {
-        let diagnostic = PlaybackDiagnostic(
-          code: Int32(KIRINO_LIMIT.rawValue),
-          recoverable: true, limitReached: true)
+      for (observed, cause) in [
+        (overflows, PlaybackDiagnosticCause.videoOverflow),
+        (recoveryLimit, .videoRecoveryLimit),
+      ] where observed {
         diagnosticCount += 1
         limitCount += 1
-        continuation.yield(.diagnostic(diagnostic))
+        continuation.yield(
+          .diagnostic(
+            PlaybackDiagnostic(
+              code: Int32(KIRINO_LIMIT.rawValue), recoverable: true, cause: cause,
+              origin: .workerStep, context: .init(generation: generation))))
       }
       publishAdmission()
       updateAudioSearch()
@@ -4116,18 +4122,19 @@ public actor PlaybackSession {
       }
     case .diagnostic(let diagnostic, _):
       diagnosticCount += 1
-      if diagnostic.limitReached { limitCount += 1 }
+      if diagnostic.reachedLimit { limitCount += 1 }
       continuation.yield(.diagnostic(diagnostic))
-    case .failed(let failure, _, let diagnostic):
+    case .failed(let failure, _, let diagnostic, let worker):
       if seeking == nil, failure == .failed(code: 6), !pending.isEmpty || lastEnd.isNumeric {
         terminalFailure = failure
         terminalDiagnostic = diagnostic
+        terminalWorker = worker
         inputEnded = true
         if startup == .waitingForAudio { startup = .waitingForMedia }
         if state == .buffering { setState(.playing) }
         _ = await pump()
       } else {
-        fail(failure, diagnostic: diagnostic)
+        fail(failure, diagnostic: diagnostic, worker: worker)
       }
     case .ended(_, let endedAudio, let endedVideo):
       guard endedAudio == nil || endedAudio == audioRevision,
@@ -4371,7 +4378,7 @@ public actor PlaybackSession {
       !lastEnd.isNumeric || CMTimeCompare(position, lastEnd) >= 0
     {
       if let failure = terminalFailure {
-        fail(failure, diagnostic: terminalDiagnostic)
+        fail(failure, diagnostic: terminalDiagnostic, worker: terminalWorker)
       } else {
         setState(.ended)
         await applyRate()
@@ -4438,18 +4445,25 @@ public actor PlaybackSession {
     audioSupply.search?.update(at: .now, acquiring: acquiring)
     guard let search = audioSupply.search else { return }
     let bytes = acquisitionBytes - min(acquisitionBytes, search.firstByte)
-    guard
-      acquiring
-        && (bytes >= limits.maxRecoveryBytes
-          || search.active >= .milliseconds(limits.maxRecoveryMilliseconds))
-    else { return }
+    guard acquiring else { return }
+    let cause: PlaybackDiagnosticCause
+    if bytes >= limits.maxRecoveryBytes {
+      cause = .audioTemporarilyMissing(.bytes, limit: limits.maxRecoveryBytes, used: bytes)
+    } else if search.active >= .milliseconds(limits.maxRecoveryMilliseconds) {
+      cause = .audioTemporarilyMissing(
+        .milliseconds, limit: UInt64(limits.maxRecoveryMilliseconds),
+        used: search.activeMilliseconds)
+    } else {
+      return
+    }
     audioSupply.phase = .temporarilyMissing
     temporaryAudioMissingEpisodes += 1
     audioSupply.search = nil
     if startup == .waitingForAudio { startup = .waitingForMedia }
     if state == .buffering { setState(.playing) }
     let diagnostic = PlaybackDiagnostic(
-      code: Int32(KIRINO_LIMIT.rawValue), recoverable: true, limitReached: true)
+      code: Int32(KIRINO_LIMIT.rawValue), recoverable: true, cause: cause,
+      origin: .outputControl, context: .init(generation: generation))
     diagnosticCount += 1
     limitCount += 1
     continuation.yield(.diagnostic(diagnostic))
@@ -4816,10 +4830,70 @@ public actor PlaybackSession {
     fail(
       .failed(code: Int32(clamping: code)),
       diagnostic: PlaybackDiagnostic(
-        code: Int32(clamping: code), recoverable: false, limitReached: false, origin: origin,
+        code: Int32(clamping: code), recoverable: false, origin: origin,
         context: .init(generation: generation, platformError: platform)))
   }
-  private func fail(_ failure: PlaybackFailure, diagnostic: PlaybackDiagnostic? = nil) {
+  private func failureBudgets(worker: PlaybackWorkerFailureState?) -> [PlaybackBudgetUsage] {
+    var budgets: [PlaybackBudgetUsage] = []
+    let admission = run?.worker.events.admission
+    for kind in [PlaybackTrack.Kind.audio, .video] {
+      if let staged = admission?.usage(kind) {
+        let peak =
+          kind == .audio
+          ? max(peakAudioStagingBytes, admission?.peakAudioBytes ?? 0)
+          : max(peakVideoStagingBytes, admission?.peakVideoBytes ?? 0)
+        budgets.append(
+          .init(
+            .stagedBytes(kind), used: staged.bytes,
+            limit: limits.pendingBytesPerKind, peak: peak))
+        budgets.append(
+          .init(.stagedCount(kind), used: staged.count, limit: limits.pendingCount(kind)))
+      }
+      let retained = history.usage(kind)
+      budgets.append(
+        .init(.retainedBytes(kind), used: retained.bytes, limit: limits.maxRetainedOutputBytes))
+      budgets.append(
+        .init(.retainedFrames(kind), used: retained.frames, limit: limits.maxRetainedOutputFrames))
+      if let worker {
+        let packets = kind == .audio ? worker.audioPackets : worker.videoPackets
+        budgets.append(
+          .init(
+            .packetBytes(kind), used: packets.bytes,
+            limit: kind == .audio ? limits.maxAudioPacketBytes : limits.maxVideoPacketBytes,
+            peak: packets.peakBytes))
+        budgets.append(
+          .init(
+            .packetCount(kind), used: packets.count, limit: limits.maxPacketCount,
+            peak: packets.peakCount))
+      }
+    }
+    if let videoImageBudget {
+      let usage = videoImageBudget.usage
+      budgets.append(
+        .init(
+          .sharedVideoBytes,
+          used: usage.image_bytes + usage.workspace_bytes + usage.cache_bytes,
+          limit: videoImageBudget.policy.max_bytes, peak: usage.peak_bytes))
+      budgets.append(
+        .init(.sharedVideoImages, used: usage.images, limit: videoImageBudget.policy.max_images))
+    }
+    if let search = audioSupply.search {
+      budgets.append(
+        .init(
+          .audioSearchBytes, used: acquisitionBytes - min(acquisitionBytes, search.firstByte),
+          limit: limits.maxRecoveryBytes))
+      budgets.append(
+        .init(
+          .audioSearchMilliseconds, used: search.activeMilliseconds,
+          limit: UInt64(limits.maxRecoveryMilliseconds)))
+    }
+    return budgets
+  }
+  private func fail(
+    _ failure: PlaybackFailure, diagnostic: PlaybackDiagnostic? = nil,
+    worker: PlaybackWorkerFailureState? = nil
+  ) {
+    let budgets = failureBudgets(worker: worker)
     #if DEBUG
       finishVideoDiagnostics(.failed)
     #endif
@@ -4835,15 +4909,18 @@ public actor PlaybackSession {
       diagnostic
       ?? PlaybackDiagnostic(
         code: failure.diagnostic.code, recoverable: false,
-        limitReached: failure.diagnostic.limitReached, origin: .outputControl,
+        cause: failure.diagnostic.cause, origin: .outputControl,
         context: .init(generation: generation))
-    if diagnostic.limitReached { limitCount += 1 }
+    if diagnostic.reachedLimit { limitCount += 1 }
     operationDeadline?.cancel()
     operationDeadline = nil
     run?.worker.cancel()
     wake.signal()
     setState(.failed)
-    continuation.yield(.diagnostic(diagnostic))
+    continuation.yield(
+      .failure(
+        PlaybackFailureReport(
+          diagnostic: diagnostic, budgets: budgets, worker: worker)))
     let output = output
     let intent = intent
     Task { @OutputActor in output.setRate(intent.rate, at: .invalid) }

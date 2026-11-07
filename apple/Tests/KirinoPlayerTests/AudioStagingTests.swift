@@ -365,6 +365,28 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await session.state, .buffering)
     await session.stop()
   }
+  @OutputActor func testTemporaryMissingAudioNamesTheRecoveryBoundItReached() async throws {
+    let limits = PlaybackLimits(maxRecoveryBytes: 1024)
+    let (session, backend, generation) = try await setup(limits: limits)
+    let stream = await session.events()
+    let observed = Task<PlaybackDiagnostic?, Never> {
+      for await event in stream { if case .diagnostic(let value) = event { return value } }
+      return nil
+    }
+    _ = await session.receive(progress(generation))
+    _ = await session.receive(.media(try media(.video, at: 1), generation: generation))
+    _ = await session.receive(.media(try media(.audio, at: 1), generation: generation))
+    try await session.play()
+    backend.currentTime = CMTime(value: 12, timescale: 10)
+    _ = await session.pump()
+    _ = await session.receive(progress(generation, bytes: 2048))
+    let value = await observed.value
+    let diagnostic = try XCTUnwrap(value)
+    await session.stop()
+    XCTAssertEqual(diagnostic.cause, .audioTemporarilyMissing(.bytes, limit: 1024, used: 2048))
+    XCTAssertTrue(diagnostic.recoverable)
+    XCTAssertEqual(diagnostic.context?.generation, generation)
+  }
   @OutputActor func testAudioEOFReleasesBarrierWithVideoPending() async throws {
     let (session, backend, generation) = try await setup()
     _ = await session.receive(.media(try media(.video, at: 5), generation: generation))

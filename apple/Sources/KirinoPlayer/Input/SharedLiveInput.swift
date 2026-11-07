@@ -37,6 +37,9 @@ final class SharedLiveInput: InputDriver, @unchecked Sendable {
   func open() async throws -> InputCapabilities { capabilities }
   var failureResource: DVRResourceFailure? { queue.failureResource }
   func read(_ maximum: Int) -> InputRead { queue.read(maximum) }
+  func read(_ maximum: Int, whileWaiting: (() -> Void)?) -> InputRead {
+    queue.read(maximum, whileWaiting: whileWaiting)
+  }
   func seek(_ offset: Int64, whence: KirinoSeekWhence) -> KirinoSeekResult {
     KirinoSeekResult(status: KIRINO_UNSUPPORTED, actual_offset: -1)
   }

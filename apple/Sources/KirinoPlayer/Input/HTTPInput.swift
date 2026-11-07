@@ -33,14 +33,17 @@ final class HTTPInput: InputDriver, @unchecked Sendable {
     bootstrapLock.withLock { bootstrap = value }
   }
   var recordingBootstrap: HTTPRecordingBootstrap? { bootstrapLock.withLock { bootstrap } }
-  func read(_ maximum: Int) -> InputRead {
+  func read(_ maximum: Int) -> InputRead { read(maximum, whileWaiting: nil) }
+  func read(_ maximum: Int, whileWaiting: (() -> Void)?) -> InputRead {
     if let bootstrap = bootstrapLock.withLock({ bootstrap }) {
-      return bootstrap.readPlayback(maximum)
+      return bootstrap.readPlayback(maximum, whileWaiting: whileWaiting)
     }
-    return connection.read(maximum)
+    return connection.read(maximum, whileWaiting: whileWaiting)
   }
-  func rawRead(_ maximum: Int, coalescing: Bool = false) -> InputRead {
-    connection.read(maximum, coalescing: coalescing)
+  func rawRead(
+    _ maximum: Int, coalescing: Bool = false, whileWaiting: (() -> Void)? = nil
+  ) -> InputRead {
+    connection.read(maximum, coalescing: coalescing, whileWaiting: whileWaiting)
   }
   func rawInterrupt() { connection.interrupt() }
   func seek(_ offset: Int64, whence: KirinoSeekWhence) -> KirinoSeekResult {
@@ -381,8 +384,12 @@ private final class HTTPConnection: @unchecked Sendable {
       }, onCancel: { self.cancel() })
   }
 
-  func read(_ maximum: Int, coalescing: Bool? = nil) -> InputRead {
-    lock.withLock { buffer }.read(maximum, minimum: (coalescing ?? coalescingReads) ? capacity : 1)
+  func read(
+    _ maximum: Int, coalescing: Bool? = nil, whileWaiting: (() -> Void)? = nil
+  ) -> InputRead {
+    lock.withLock { buffer }.read(
+      maximum, minimum: (coalescing ?? coalescingReads) ? capacity : 1,
+      whileWaiting: whileWaiting)
   }
   func interrupt() { lock.withLock { buffer }.interrupt() }
 

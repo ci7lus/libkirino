@@ -795,6 +795,65 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       abs(CMTimeGetSeconds(CMTimeSubtract(collected.audio[0], collected.video[0]))), 1)
   }
 
+  /// Some live servers send about 1.25 s of media at once and then nothing for 1.2 s. The
+  /// worker's input read waits through each pause; decoding and delivering the video it
+  /// already holds meanwhile keeps the 4K picture with the clock instead of dropping
+  /// each burst's frames as late. Live input and a recording read through the remote
+  /// recording cache take different readers; live DVR buffering does not take MMT.
+  func testBurstyHTTPLiveKeepsVideoWithTheClock() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    let handle = try FileHandle(forReadingFrom: fixture.resolvingSymlinksInPath())
+    defer { try? handle.close() }
+    // About 3.1 MB per media second.
+    let perSecond = 3_095_000
+    let data = try XCTUnwrap(try handle.read(upToCount: perSecond * 20))
+    let burst = perSecond * 5 / 4
+    let buffering = PlaybackBufferConfiguration(
+      pastBufferBytes: 64 << 20, futureBufferBytes: 64 << 20)
+    for kind in [HTTPRequest.Kind.live, .recording] {
+      let server = try HTTPFixtureServer(.persistent, body: data.prefix(perSecond * 3))
+      defer { server.stop() }
+      let feeder = Task.detached {
+        while server.requests.isEmpty, !Task.isCancelled {
+          try? await Task.sleep(for: .milliseconds(5))
+        }
+        var offset = perSecond * 3
+        while offset < data.count, !Task.isCancelled {
+          try? await Task.sleep(for: .milliseconds(1250))
+          let end = min(data.count, offset + burst)
+          server.sendLive(data.subdata(in: offset..<end))
+          offset = end
+        }
+      }
+      defer { feeder.cancel() }
+      let backend = await FakeOutput()
+      await OutputActor.run { backend.autoComplete = true }
+      let session = await PlaybackSession(
+        output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+      let context = try PlaybackSourceContext(.http(.init(url: server.url, kind: kind)))
+      _ =
+        kind == .live
+        ? try await session.prepare(context)
+        : try await session.prepare(context, buffering: buffering)
+      let display = await backend.displayingAtClock()
+      try await session.play()
+      let clock = await backend.advancingClock()
+      try await Task.sleep(for: .seconds(4))
+      let settled = await session.observation()
+      try await Task.sleep(for: .seconds(10))
+      let observed = await session.observation()
+      clock.cancel()
+      display.cancel()
+      let shown = observed.videoFrames - settled.videoFrames
+      let dropped = observed.droppedVideoFrames - settled.droppedVideoFrames
+      XCTAssertGreaterThan(
+        shown, 500, "\(kind): about 60 frames per second for 10 s, \(observed.state)")
+      XCTAssertLessThanOrEqual(
+        dropped, shown / 50, "\(kind): late drops \(dropped) of \(shown + dropped)")
+      await session.stop()
+    }
+  }
+
   func testHTTPLiveDeliversAudioAndVideo() async throws {
     let server = try HTTPFixtureServer(.live, body: try prefix())
     defer { server.stop() }

@@ -729,6 +729,91 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       var rejectedCaptions: UInt64 = 0
       var catalogRevision = kirino_apple_worker_media_catalog_revision(worker)
       var progressGate = WorkerProgressGate()
+      /// Hands the worker's ready offers to the session. Nil when the session stopped.
+      func deliver(_ view: KirinoAppleStepView) throws -> Bool? {
+        var transferred = false
+        for offer in [view.audio, view.video] where offer.available {
+          let kind: PlaybackTrack.Kind =
+            offer.media.kind == KIRINO_MEDIA_AUDIO ? .audio : .video
+          let key = MediaDeliveryKey(
+            generation: generation, epoch: offer.media.epoch,
+            revision: kind == .audio
+              ? offer.media.audio_revision : offer.media.video_revision,
+            sequence: offer.sequence, kind: kind)
+          guard
+            let reservation = events.admission.reserve(
+              key, bytes: offer.media.byte_count,
+              presentationTime: PlaybackTime(
+                value: offer.pts.value, timescale: offer.pts.timescale,
+                epoch: offer.media.epoch, valid: offer.pts.valid),
+              duration: PlaybackTime(
+                value: offer.duration.value, timescale: offer.duration.timescale,
+                epoch: offer.media.epoch, valid: offer.duration.valid))
+          else { continue }
+          var raw: OpaquePointer?
+          let received = kirino_apple_worker_receive(
+            worker, offer.media.kind, offer.sequence, &raw)
+          guard received == KIRINO_OK, let raw else {
+            reservation.release()
+            continue
+          }
+          defer { kirino_apple_media_release(raw) }
+          let media: OwnedMedia? = autoreleasepool {
+            guard let sample = kirino_apple_media_sample(raw) else { return nil }
+            return OwnedMedia(
+              sample: sample, kind: kind,
+              trackID: PlaybackTrackID(offer.media.track_id),
+              nativeEpoch: offer.media.epoch,
+              formatID: offer.media.format_id, bytes: offer.media.byte_count,
+              audioRevision: offer.media.audio_revision,
+              videoRevision: offer.media.video_revision,
+              workerGeneration: generation,
+              sampleID: kind == .video
+                ? VideoSampleIdentity(
+                  serial: offer.media.video_sample_serial,
+                  decodedFrameSerial: offer.media.video_frame_serial,
+                  outputIndex: offer.media.video_output_index) : nil,
+              clockProof: NativeClockProof(media: raw),
+              sourceStamp: MediaSourceStamp(
+                offer.media.source_position,
+                workerGeneration: generation, nativeEpoch: offer.media.epoch,
+                trackRevision: kind == .video
+                  ? offer.media.video_revision : offer.media.audio_revision,
+                pts: PlaybackTime(
+                  value: offer.pts.value, timescale: offer.pts.timescale, epoch: offer.media.epoch,
+                  valid: offer.pts.valid),
+                duration: PlaybackTime(
+                  value: offer.duration.value, timescale: offer.duration.timescale,
+                  epoch: offer.media.epoch, valid: offer.duration.valid)),
+              staging: reservation)
+          }
+          guard let media else {
+            reservation.release()
+            throw InputFailure.ioError
+          }
+          guard events.send(.media(media, generation: generation)) else { return nil }
+          transferred = true
+        }
+        return transferred
+      }
+      func demand() -> KirinoAppleDemand {
+        let position = events.admission.position
+        return KirinoAppleDemand(
+          audio: events.admission.wants(.audio), video: events.admission.wants(.video),
+          position: KirinoTime(
+            value: position.value, timescale: position.timescale,
+            epoch: position.epoch, valid: position.valid))
+      }
+      // A step reading input waits until a bursty live source sends again; meanwhile
+      // decode what the worker holds and deliver it, so video keeps up with the clock.
+      native.whileWaiting = {
+        var current = demand()
+        var view = KirinoAppleStepView()
+        guard kirino_apple_worker_service(worker, &current, &view) != KIRINO_UNSUPPORTED
+        else { return }
+        _ = try? deliver(view)
+      }
+      defer { native.whileWaiting = nil }
       #if DEBUG
         var diagnosticAt: UInt64 = 0
         var diagnosticEpoch: UInt64?
@@ -737,12 +822,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         processSelections()
         if isCancelled { return }
         var view = KirinoAppleStepView()
-        let position = events.admission.position
-        var demand = KirinoAppleDemand(
-          audio: events.admission.wants(.audio), video: events.admission.wants(.video),
-          position: KirinoTime(
-            value: position.value, timescale: position.timescale,
-            epoch: position.epoch, valid: position.valid))
+        var demand = demand()
         lock.withLock { reachedEnd = false }
         kirino_apple_worker_suspend_read_deadline(worker, !demand.audio && !demand.video)
         let status = kirino_apple_worker_step(worker, &demand, &view)
@@ -847,69 +927,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         if progressGate.consider(progress, now: .now) {
           guard events.send(.progress(progress, generation: generation)) else { return }
         }
-        var transferred = false
-        for offer in [view.audio, view.video] where offer.available {
-          let kind: PlaybackTrack.Kind =
-            offer.media.kind == KIRINO_MEDIA_AUDIO ? .audio : .video
-          let key = MediaDeliveryKey(
-            generation: generation, epoch: offer.media.epoch,
-            revision: kind == .audio
-              ? offer.media.audio_revision : offer.media.video_revision,
-            sequence: offer.sequence, kind: kind)
-          guard
-            let reservation = events.admission.reserve(
-              key, bytes: offer.media.byte_count,
-              presentationTime: PlaybackTime(
-                value: offer.pts.value, timescale: offer.pts.timescale,
-                epoch: offer.media.epoch, valid: offer.pts.valid),
-              duration: PlaybackTime(
-                value: offer.duration.value, timescale: offer.duration.timescale,
-                epoch: offer.media.epoch, valid: offer.duration.valid))
-          else { continue }
-          var raw: OpaquePointer?
-          let received = kirino_apple_worker_receive(
-            worker, offer.media.kind, offer.sequence, &raw)
-          guard received == KIRINO_OK, let raw else {
-            reservation.release()
-            continue
-          }
-          defer { kirino_apple_media_release(raw) }
-          let media: OwnedMedia? = autoreleasepool {
-            guard let sample = kirino_apple_media_sample(raw) else { return nil }
-            return OwnedMedia(
-              sample: sample, kind: kind,
-              trackID: PlaybackTrackID(offer.media.track_id),
-              nativeEpoch: offer.media.epoch,
-              formatID: offer.media.format_id, bytes: offer.media.byte_count,
-              audioRevision: offer.media.audio_revision,
-              videoRevision: offer.media.video_revision,
-              workerGeneration: generation,
-              sampleID: kind == .video
-                ? VideoSampleIdentity(
-                  serial: offer.media.video_sample_serial,
-                  decodedFrameSerial: offer.media.video_frame_serial,
-                  outputIndex: offer.media.video_output_index) : nil,
-              clockProof: NativeClockProof(media: raw),
-              sourceStamp: MediaSourceStamp(
-                offer.media.source_position,
-                workerGeneration: generation, nativeEpoch: offer.media.epoch,
-                trackRevision: kind == .video
-                  ? offer.media.video_revision : offer.media.audio_revision,
-                pts: PlaybackTime(
-                  value: offer.pts.value, timescale: offer.pts.timescale, epoch: offer.media.epoch,
-                  valid: offer.pts.valid),
-                duration: PlaybackTime(
-                  value: offer.duration.value, timescale: offer.duration.timescale,
-                  epoch: offer.media.epoch, valid: offer.duration.valid)),
-              staging: reservation)
-          }
-          guard let media else {
-            reservation.release()
-            throw InputFailure.ioError
-          }
-          guard events.send(.media(media, generation: generation)) else { return }
-          transferred = true
-        }
+        guard let transferred = try deliver(view) else { return }
         if status == KIRINO_AGAIN || status == KIRINO_OK {
           if !transferred && !view.did_work { events.admission.wait() }
           continue

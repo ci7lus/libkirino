@@ -46,6 +46,15 @@ final class DVRInput: InputDriver, @unchecked Sendable {
     default: return .failure(.ioError)
     }
   }
+  func read(_ maximum: Int, whileWaiting: (() -> Void)?) -> InputRead {
+    if let whileWaiting {
+      while kirino_dvr_reader_would_wait(reader.handle) {
+        whileWaiting()
+        usleep(4000)
+      }
+    }
+    return read(maximum)
+  }
   func seek(_ offset: Int64, whence: KirinoSeekWhence) -> KirinoSeekResult {
     source.seek!(source.context, offset, whence)
   }

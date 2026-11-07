@@ -1994,6 +1994,31 @@ struct KirinoAppleWorker {
     return KIRINO_AGAIN;
   }
 
+  // True while step waits in the demux for input. Only then may service() decode packets
+  // that are already queued; a failure there is returned by the step after the read.
+  bool reading_input = false;
+  KirinoStatus serviced_failure = KIRINO_OK;
+
+  KirinoStatus service(const KirinoAppleDemand &demand) {
+    if (!reading_input)
+      return KIRINO_UNSUPPORTED;
+    if (serviced_failure != KIRINO_OK)
+      return KIRINO_AGAIN;
+    bool progress = false;
+    for (auto kind : {KIRINO_MEDIA_AUDIO, KIRINO_MEDIA_VIDEO}) {
+      auto *slot = lane(kind);
+      if (!slot || slot->ready || !(kind == KIRINO_MEDIA_AUDIO ? demand.audio : demand.video))
+        continue;
+      auto status = advance(*slot);
+      if (status != KIRINO_OK && status != KIRINO_AGAIN && status != KIRINO_END) {
+        serviced_failure = status;
+        return KIRINO_AGAIN;
+      }
+      progress |= status == KIRINO_OK;
+    }
+    return progress ? KIRINO_OK : KIRINO_AGAIN;
+  }
+
   KirinoStatus step(const KirinoAppleDemand &demand) {
     initial_admission = false;
     position = demand.position;
@@ -2005,6 +2030,8 @@ struct KirinoAppleWorker {
     for (unsigned work = 0; work < step_work_quantum; ++work) {
       if (demux->io.status() == KIRINO_CANCELLED)
         return KIRINO_CANCELLED;
+      if (serviced_failure != KIRINO_OK)
+        return std::exchange(serviced_failure, KIRINO_OK);
       if (storage_video_recovery) {
         storage_video_recovery = false;
         const auto recovered = recover_video_backlog();
@@ -2091,7 +2118,9 @@ struct KirinoAppleWorker {
         KirinoPacket *raw = nullptr;
         admission_limit = {};
         input.exceeded = {};
+        reading_input = true;
         auto status = kirino_demux_next(demux.get(), &raw);
+        reading_input = false;
         if (status == KIRINO_LIMIT)
           classify_demux_limit();
         Packet packet(raw, kirino_packet_release);
@@ -2520,6 +2549,18 @@ extern "C" KirinoStatus kirino_apple_worker_step(KirinoAppleWorker *worker,
   if (!out->failure.metadata_valid)
     out->failure.primary_status = result;
   return result;
+}
+
+extern "C" KirinoStatus kirino_apple_worker_service(KirinoAppleWorker *worker,
+                                                    const KirinoAppleDemand *demand,
+                                                    KirinoAppleStepView *out) {
+  if (!worker || !demand || !out)
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    const auto status = worker->service(*demand);
+    worker->view(*out);
+    return status;
+  });
 }
 
 extern "C" KirinoStatus kirino_apple_worker_receive(KirinoAppleWorker *worker, KirinoMediaKind kind,

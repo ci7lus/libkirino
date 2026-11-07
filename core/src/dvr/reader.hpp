@@ -22,6 +22,7 @@ struct KirinoDVRReader {
 
   ~KirinoDVRReader();
   KirinoReadResult read(uint8_t *, size_t);
+  bool would_wait();
   KirinoSeekResult seek(int64_t, KirinoSeekWhence);
   KirinoSourceInfo info() const;
   void cancel();

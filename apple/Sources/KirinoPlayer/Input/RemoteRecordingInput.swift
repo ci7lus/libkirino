@@ -128,7 +128,7 @@ final class RemoteRecordingInput: @unchecked Sendable {
       }
     }
   }
-  func read(at cursor: UInt64, maximum: Int) -> InputRead {
+  func read(at cursor: UInt64, maximum: Int, whileWaiting: (() -> Void)? = nil) -> InputRead {
     let (input, tail) = lock.withLock { (self.input, self.tail) }
     #if DEBUG
       lock.withLock { diagnosticReadMode = cursor < tail ? "cacheReplay" : "network" }
@@ -152,7 +152,7 @@ final class RemoteRecordingInput: @unchecked Sendable {
       }
     }
     guard cursor == tail else { return .failure(.invalidRequest) }
-    let result = input.read(min(maximum, 4096))
+    let result = input.read(min(maximum, 4096), whileWaiting: whileWaiting)
     if case .bytes(let data, let offset) = result {
       return lock.withLock {
         switch transport {
@@ -213,14 +213,17 @@ private final class RemoteRecordingReader: InputDriver, @unchecked Sendable {
   var capabilities: InputCapabilities { owner.capabilities }
   var identityWitness: InputWitness { owner.witness }
   func open() async throws -> InputCapabilities { capabilities }
-  func read(_ maximum: Int) -> InputRead {
+  func read(_ maximum: Int) -> InputRead { read(maximum, whileWaiting: nil) }
+  func read(_ maximum: Int, whileWaiting: (() -> Void)?) -> InputRead {
     guard maximum > 0 else { return .failure(.invalidRequest) }
     let (cancelled, cursor, replay) = lock.withLock { (self.cancelled, self.cursor, self.replay) }
     guard !cancelled else { return .failure(.cancelled) }
-    var result = replay?.read(maximum) ?? owner.read(at: cursor, maximum: maximum)
+    var result =
+      replay?.read(maximum)
+      ?? owner.read(at: cursor, maximum: maximum, whileWaiting: whileWaiting)
     if replay != nil, result == .end {
       lock.withLock { self.replay = nil }
-      result = owner.read(at: cursor, maximum: maximum)
+      result = owner.read(at: cursor, maximum: maximum, whileWaiting: whileWaiting)
     }
     return lock.withLock {
       guard !self.cancelled else { return .failure(.cancelled) }

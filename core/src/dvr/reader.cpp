@@ -103,6 +103,18 @@ KirinoReadResult KirinoDVRReader::read(uint8_t *bytes, size_t maximum) {
   }
 }
 
+bool KirinoDVRReader::would_wait() {
+  if (remote)
+    return false;
+  std::lock_guard lock(owner->mutex);
+  if (state != State::active || clock.dvr_id != owner->id || cancelled || interrupted ||
+      owner->finished || owner->window.state == KIRINO_DVR_SEALED || cursor < owner->read_begin())
+    return false;
+  auto boundary =
+      owner->index->boundary_end(requested.service, requested.timeline_epoch, UINT64_MAX);
+  return cursor < boundary && cursor >= std::min(boundary, owner->read_end());
+}
+
 KirinoSeekResult KirinoDVRReader::seek(int64_t offset, KirinoSeekWhence whence) {
   if (remote)
     return remote->seek(offset, whence);
@@ -254,6 +266,8 @@ void kirino_dvr_reader_interrupt(KirinoDVRReader *r) {
   r->interrupted = true;
   r->owner->changed.notify_all();
 }
+
+bool kirino_dvr_reader_would_wait(KirinoDVRReader *r) { return r && r->would_wait(); }
 
 void kirino_dvr_reader_retain(KirinoDVRReader *r) {
   if (r)

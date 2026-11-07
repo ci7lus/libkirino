@@ -146,7 +146,11 @@ final class InputBuffer: @unchecked Sendable {
     }
   }
 
-  func read(_ maximum: Int, minimum: Int = 1) -> InputRead {
+  /// `whileWaiting` runs on the reading thread every few milliseconds while no data is
+  /// available, without the buffer's lock.
+  func read(
+    _ maximum: Int, minimum: Int = 1, whileWaiting: (() -> Void)? = nil
+  ) -> InputRead {
     guard maximum > 0, minimum > 0 else { return .failure(.invalidRequest) }
     condition.lock()
     let required = min(maximum, minimum, storage.count)
@@ -163,8 +167,18 @@ final class InputBuffer: @unchecked Sendable {
       switch state {
       case .running:
         readers += 1
-        condition.wait()
-        readers -= 1
+        if let whileWaiting {
+          let signalled = condition.wait(until: Date(timeIntervalSinceNow: 0.004))
+          readers -= 1
+          if !signalled {
+            condition.unlock()
+            whileWaiting()
+            condition.lock()
+          }
+        } else {
+          condition.wait()
+          readers -= 1
+        }
       case .ended:
         condition.unlock()
         return .end

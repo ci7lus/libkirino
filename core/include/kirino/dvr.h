@@ -255,6 +255,8 @@ KirinoStatus kirino_dvr_reader_create(KirinoDVR *, const KirinoDVRPosition *,
 KirinoSource kirino_dvr_reader_source(KirinoDVRReader *); /* Borrowed callbacks. */
 KirinoDVRReason kirino_dvr_reader_reason(const KirinoDVRReader *);
 void kirino_dvr_reader_interrupt(KirinoDVRReader *);
+/* True when a read now would wait for more retained input. */
+bool kirino_dvr_reader_would_wait(KirinoDVRReader *);
 void kirino_dvr_reader_retain(KirinoDVRReader *);
 void kirino_dvr_reader_release(KirinoDVRReader *);
 

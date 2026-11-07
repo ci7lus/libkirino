@@ -64,10 +64,13 @@ protocol InputDriver: AnyObject, Sendable {
   func cancel()
   func interrupt()
   func join() async
+  /// A read that runs `whileWaiting` on the reading thread while the source has no data.
+  func read(_ maximum: Int, whileWaiting: (() -> Void)?) -> InputRead
 }
 
 extension InputDriver {
   var identityWitness: InputWitness { .unobserved }
+  func read(_ maximum: Int, whileWaiting: (() -> Void)?) -> InputRead { read(maximum) }
   func interrupt() {}
   func join() async {}
 }
@@ -93,6 +96,7 @@ func inputSeekPosition(_ offset: Int64, whence: KirinoSeekWhence, cursor: UInt64
 private final class InputContext: @unchecked Sendable {
   let driver: any InputDriver
   var control: (() -> Void)?
+  var whileWaiting: (() -> Void)?
   init(_ driver: any InputDriver) { self.driver = driver }
 }
 
@@ -102,6 +106,10 @@ final class NativeInput: @unchecked Sendable {
   var onControl: (() -> Void)? {
     get { context.control }
     set { context.control = newValue }
+  }
+  var whileWaiting: (() -> Void)? {
+    get { context.whileWaiting }
+    set { context.whileWaiting = newValue }
   }
   private let handle: OpaquePointer
   var source: KirinoSource { kirino_apple_input_source(handle) }
@@ -120,9 +128,10 @@ final class NativeInput: @unchecked Sendable {
           return KirinoReadResult(
             status: KIRINO_INVALID_DATA, count: 0, physical_offset: 0)
         }
-        let driver = Unmanaged<InputContext>.fromOpaque(p!).takeUnretainedValue().driver
+        let context = Unmanaged<InputContext>.fromOpaque(p!).takeUnretainedValue()
+        let driver = context.driver
         while true {
-          switch driver.read(min(count, 65536)) {
+          switch driver.read(min(count, 65536), whileWaiting: context.whileWaiting) {
           case .bytes(let data, let offset):
             data.copyBytes(to: bytes, count: data.count)
             return KirinoReadResult(

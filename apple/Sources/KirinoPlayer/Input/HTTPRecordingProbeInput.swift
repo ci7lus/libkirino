@@ -80,7 +80,7 @@ final class HTTPRecordingBootstrap: @unchecked Sendable {
     }
   }
 
-  func readPlayback(_ maximum: Int) -> InputRead {
+  func readPlayback(_ maximum: Int, whileWaiting: (() -> Void)? = nil) -> InputRead {
     guard maximum > 0 else { return .failure(.invalidRequest) }
     consumption.lock()
     defer { consumption.unlock() }
@@ -109,7 +109,7 @@ final class HTTPRecordingBootstrap: @unchecked Sendable {
       guard result.status == KIRINO_OK else { return .failure(.ioError) }
       state.withLock { seededInitialization = false }
     }
-    let result = input.rawRead(maximum)
+    let result = input.rawRead(maximum, whileWaiting: whileWaiting)
     return state.withLock {
       guard !cancelled else { return .failure(.cancelled) }
       if case .bytes(let bytes, let offset) = result {

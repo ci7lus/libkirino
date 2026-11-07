@@ -194,6 +194,12 @@ typedef struct {
 
 KirinoStatus kirino_apple_worker_step(KirinoAppleWorker *, const KirinoAppleDemand *,
                                       KirinoAppleStepView *);
+/* Called from the step's input read while the source has no data: decodes packets the
+   worker already holds, without reading input. KIRINO_AGAIN when nothing progressed;
+   KIRINO_UNSUPPORTED when the worker is not waiting for input, so its offers must not be
+   received. */
+KirinoStatus kirino_apple_worker_service(KirinoAppleWorker *, const KirinoAppleDemand *,
+                                         KirinoAppleStepView *);
 KirinoStatus kirino_apple_worker_receive(KirinoAppleWorker *, KirinoMediaKind, uint64_t sequence,
                                          KirinoAppleMedia **);
 

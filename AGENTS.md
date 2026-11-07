@@ -12,9 +12,11 @@
 
 ## 作業と記録の分離
 
+- 配置は`scripts/worktree.py`を正とする。共有symlinkは読み取り専用とする。ただし、`scripts/dependencies.py`は共有先の`.local/cache`に依存アーカイブを一時ファイルとして取得し、チェックサムが一致したものだけを保存する。依存・patch変更後は`setup`を再実行する。他worktreeのbuild、生成プロジェクト、実行中の成果物を共有して書き換えない。
 - libkirinoの台帳・手順・引き継ぎは元checkoutの`.local/agent/`に置く。linked worktreeの`.local/agent/`は元checkoutの`.local/agent/worktrees/<task>/`を指す。記録は自身のtask領域に書き、検証レポートは`.local/reports/`に置く。linked worktreeからは他taskと元checkoutの台帳を参照するだけにとどめる。
 - worktreeの作成・統合、記録の整理、build・packageの後片付け、履歴整理の前には、元checkoutの`.local/agent/agent-operations.md`の該当手順を読む。資料がない場合も、他者の変更、原本、実行中の成果物を変更・削除しない。
 - worktree・branchの削除は利用者の指示に従う。worktreeを削除する前に処理の停止と`summary.md`の保存を確認する。
+- task記録を削除するのは、利用者が対象のtaskを指定して削除を指示した場合に限る。`python3 scripts/worktree.py records`で対象が`finished`であることを確かめる。変更を統合または放棄し、後続作業に必要な判断と検証結果を転記してから`python3 scripts/worktree.py prune <task>`を実行する。
 - `.local/`は`git check-ignore`で除外を確認し、コミットしない。`git add -f`で迂回しない。
 
 ## 実装と検証

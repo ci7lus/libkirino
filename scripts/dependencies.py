@@ -42,9 +42,10 @@ def source_for(name, dep):
     cache.mkdir(parents=True, exist_ok=True)
     archive = cache / (f'{name}-{dep["version"]}' + ('.tar.xz' if name == 'ffmpeg' else '.tar.gz'))
     if not archive.exists():
-        temporary = archive.with_suffix('.download')
+        handle, temporary = tempfile.mkstemp(dir=cache, prefix=archive.name + '.', suffix='.download')
+        temporary = Path(temporary)
         try:
-            with urllib.request.urlopen(dep['url'], timeout=60) as response, temporary.open('wb') as stream:
+            with os.fdopen(handle, 'wb') as stream, urllib.request.urlopen(dep['url'], timeout=60) as response:
                 shutil.copyfileobj(response, stream)
             if digest(temporary) != dep['sha256']:
                 raise ValueError(f'{name}: source checksum mismatch')
@@ -56,6 +57,7 @@ def source_for(name, dep):
     # Extract afresh for a cache miss: never reuse an edited source as a locked source.
     source_root = ROOT / '.local/src/locked'
     source_root.mkdir(parents=True, exist_ok=True)
+    patch_log = source_root.parent / f'{name}-{dep["version"]}-patch.log'
     source = source_root / dep['source_dir']
     if source.exists():
         shutil.rmtree(source)
@@ -65,8 +67,7 @@ def source_for(name, dep):
         file = ROOT / patch['path']
         if digest(file) != patch['sha256']:
             raise ValueError(f'{name}: patch checksum mismatch')
-        run(['patch', '-p1', '--batch', '--forward', '-i', file], source,
-            cache / f'{name}-{dep["version"]}-patch.log')
+        run(['patch', '-p1', '--batch', '--forward', '-i', file], source, patch_log)
     return source
 
 

@@ -52,6 +52,8 @@ class WorktreeTests(unittest.TestCase):
         (local / 'fixtures/sample.ts').write_text('fixture')
         (local / 'fixtures.json').write_text('{}')
         (local / 'debug-capture').mkdir()
+        (local / 'cache').mkdir()
+        (local / 'cache/source.tar.gz').write_bytes(b'archive')
         write_prefix(local / 'prefix/video-owned/macos-arm64', 'macos-arm64', self.lock)
         write_prefix(local / 'prefix/video-owned/ios-arm64', 'ios-arm64', {})
 
@@ -70,6 +72,15 @@ class WorktreeTests(unittest.TestCase):
                 states[path] = rest.split(' -> ')[0]
         return result, states
 
+    def run_script(self, checkout, *args):
+        return subprocess.run([sys.executable, checkout / 'scripts/worktree.py', *args],
+                              cwd=checkout, env=ENV, capture_output=True, text=True)
+
+    def records(self, checkout):
+        result = self.run_script(checkout, 'records')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return {line.split(' ', 1)[0]: line.split(' ')[1:] for line in result.stdout.splitlines()}
+
     def test_setup_links_primary_state_and_routes_task_notes_to_primary(self):
         worktree = self.add_worktree(self.base / 'trees/feature')
         result, states = self.setup_worktree(worktree, '--task', 'alpha')
@@ -79,6 +90,8 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual((local / 'fixtures').resolve(), self.primary / '.local/fixtures')
         self.assertEqual((local / 'fixtures/sample.ts').read_text(), 'fixture')
         self.assertEqual((local / 'fixtures.json').resolve(), self.primary / '.local/fixtures.json')
+        self.assertEqual((local / 'cache/source.tar.gz').read_bytes(), b'archive')
+        self.assertEqual((local / 'cache').resolve(), self.primary / '.local/cache')
         self.assertEqual(states['.local/tools'], 'absent')
         self.assertFalse(os.path.lexists(local / 'tools'))
         prefixes = local / 'prefix/video-owned'
@@ -144,11 +157,14 @@ class WorktreeTests(unittest.TestCase):
         (worktree / '.superpowers').symlink_to(legacy)
         reports = self.primary / '.local/worktrees/old/reports'
         reports.mkdir(parents=True)
+        self.assertEqual(self.records(self.primary)['old'][0], 'active')
+        self.assertEqual(self.run_script(self.primary, 'prune', 'old').returncode, 1)
         result, _ = self.setup_worktree(worktree)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(os.path.lexists(worktree / '.local/agent'))
         self.assertTrue(reports.is_dir())
         git(self.primary, 'worktree', 'remove', worktree)
+        self.assertNotEqual(self.run_script(self.primary, 'prune', 'old').returncode, 0)
         fresh = self.add_worktree(self.base / 'fresh')
         result, _ = self.setup_worktree(fresh, '--task', 'old')
         self.assertNotEqual(result.returncode, 0)
@@ -196,6 +212,55 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual((self.primary / '.local/agent/worktrees/removable/notes.md').read_text(), 'keep')
         self.assertTrue((self.primary / '.local/worktrees/removable/reports').is_dir())
 
+    def test_records_show_a_live_task_as_active_and_a_removed_one_as_finished(self):
+        worktree = self.add_worktree(self.base / 'recorded')
+        result, _ = self.setup_worktree(worktree, '--task', 'recorded')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (worktree / '.local/agent/summary.md').write_text('done')
+        for checkout in (self.primary, worktree):
+            fields = self.records(checkout)['recorded']
+            self.assertEqual(fields[0], 'active')
+            self.assertIn('summary=yes', fields)
+            self.assertEqual(fields[-1], str(worktree))
+
+        git(self.primary, 'worktree', 'remove', worktree)
+        fields = self.records(self.primary)['recorded']
+        self.assertEqual(fields[0], 'finished')
+        self.assertEqual(fields[1], 'notes=4B')
+        self.assertTrue(fields[-1].startswith('summary='))
+
+    def test_prune_refuses_active_and_unknown_tasks(self):
+        worktree = self.add_worktree(self.base / 'busy')
+        result, _ = self.setup_worktree(worktree, '--task', 'busy')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (worktree / '.local/agent/notes.md').write_text('busy')
+        for task in ('busy', 'missing'):
+            pruned = self.run_script(self.primary, 'prune', task)
+            self.assertEqual(pruned.returncode, 1, task)
+            self.assertIn(task, pruned.stderr)
+        self.assertEqual((worktree / '.local/agent/notes.md').read_text(), 'busy')
+        self.assertTrue((self.primary / '.local/worktrees/busy/reports').is_dir())
+
+    def test_prune_deletes_both_namespaces_of_a_finished_task_but_not_linked_targets(self):
+        keep = self.add_worktree(self.base / 'keep')
+        gone = self.add_worktree(self.base / 'gone')
+        for worktree, task in ((keep, 'keep'), (gone, 'gone')):
+            result, _ = self.setup_worktree(worktree, '--task', task)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        (gone / '.local/agent/notes.md').write_text('notes')
+        (gone / '.local/agent/fixtures').symlink_to(self.primary / '.local/fixtures')
+        (gone / '.local/reports/fixture.ts').symlink_to(self.primary / '.local/fixtures/sample.ts')
+        git(self.primary, 'worktree', 'remove', gone)
+
+        pruned = self.run_script(keep, 'prune', 'gone', 'keep')
+        self.assertEqual(pruned.returncode, 1)
+        self.assertIn('pruned gone', pruned.stdout)
+        self.assertFalse(os.path.lexists(self.primary / '.local/agent/worktrees/gone'))
+        self.assertFalse(os.path.lexists(self.primary / '.local/worktrees/gone'))
+        self.assertEqual((self.primary / '.local/fixtures/sample.ts').read_text(), 'fixture')
+        self.assertTrue((self.primary / '.local/agent/worktrees/keep').is_dir())
+        self.assertEqual(set(self.records(self.primary)), {'keep'})
+
     def test_primary_checkout_is_refused(self):
         result, _ = self.setup_worktree(self.primary, '--task', 'primary')
         self.assertNotEqual(result.returncode, 0)
@@ -207,6 +272,8 @@ class WorktreeTests(unittest.TestCase):
         for task in ['.hidden', 'a/b', '']:
             result, _ = self.setup_worktree(worktree, '--task', task)
             self.assertNotEqual(result.returncode, 0, task)
+            self.assertNotEqual(self.run_script(worktree, 'prune', task).returncode, 0, task)
+        self.assertTrue((self.primary / '.local/fixtures/sample.ts').is_file())
         self.assertFalse(os.path.lexists(worktree / '.local/agent'))
 
 

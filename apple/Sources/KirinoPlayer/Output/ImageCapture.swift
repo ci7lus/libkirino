@@ -6,9 +6,26 @@ import Foundation
 import KirinoAppleBridge
 
 enum ImageCapture {
+  static let bandRows = 256
+  /// Peak footprint beyond the raster, measured per capture in a fresh process on
+  /// Apple M1 Pro (ImageCaptureFootprintTests): PNG/JPEG about 16 MiB at 8K;
+  /// CoreImage HEIF 7.1 (4K) and 5.7 (8K) bytes per pixel for HLG, 4.1 and 3.1
+  /// for sRGB. Bands finish before encoding starts, so the larger one counts.
+  static func workBytes(
+    layout: ImageOutputLayout, color: ImageOutputColor, bandRows: Int,
+    encoding: ImageEncoding?
+  ) -> Int {
+    let pixels = layout.width * layout.height
+    let band = layout.width * min(bandRows, layout.height) * 24
+    switch encoding {
+    case nil: return band
+    case .png, .jpeg: return band + pixels / 4
+    case .heif: return max(band, pixels * (color == .hlg ? 7 : 4) + 16 * 1024 * 1024)
+    }
+  }
   static func render(
     _ source: DisplayImageSource, dynamicRange: ImageDynamicRange = .source,
-    encoding: ImageEncoding?
+    encoding: ImageEncoding?, bandRows: Int = ImageCapture.bandRows
   ) throws -> CapturedImage {
     return try autoreleasepool {
       try ImageCaptureRequest(dynamicRange: dynamicRange, encoding: encoding).validate()
@@ -40,7 +57,9 @@ enum ImageCapture {
         sarNumerator: numerator, sarDenominator: denominator)
       let capacity = encoding == nil ? 0 : ImageEncoder.capacity(for: layout)
       try source.lease.adjust(
-        to: CVPixelBufferGetDataSize(pixel) + layout.byteCount * 2 + capacity)
+        to: CVPixelBufferGetDataSize(pixel) + layout.byteCount
+          + workBytes(
+            layout: layout, color: color, bandRows: bandRows, encoding: encoding))
       guard let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
         let colorSpace =
           color == .hlg ? CGColorSpace(name: CGColorSpace.itur_2100_HLG) : sRGB,
@@ -102,24 +121,39 @@ enum ImageCapture {
         .cacheIntermediates: false,
         .workingColorSpace: working, .outputColorSpace: colorSpace,
       ])
-      let destination = CIRenderDestination(
-        bitmapData: raster.pointer, width: layout.width,
-        height: layout.height, bytesPerRow: layout.rowBytes,
-        format: color == .hlg ? .RGB10 : .RGBA8)
-      destination.colorSpace = colorSpace
-      destination.alphaMode = color == .hlg ? .none : .premultiplied
-      do {
-        let task = try context.startTask(toRender: image, to: destination)
-        _ = try task.waitUntilCompleted()
-      } catch { throw ImageCaptureFailure.encodingFailed }
+      var top = 0
+      while top < layout.height {
+        let rows = min(bandRows, layout.height - top)
+        let destination = CIRenderDestination(
+          bitmapData: raster.pointer.advanced(by: top * layout.rowBytes),
+          width: layout.width, height: rows, bytesPerRow: layout.rowBytes,
+          format: color == .hlg ? .RGB10 : .RGBA8)
+        destination.colorSpace = colorSpace
+        destination.alphaMode = color == .hlg ? .none : .premultiplied
+        let band = CGRect(
+          x: 0, y: layout.height - top - rows, width: layout.width, height: rows)
+        do {
+          _ = try context.startTask(
+            toRender: image, from: band, to: destination, at: .zero
+          ).waitUntilCompleted()
+        } catch { throw ImageCaptureFailure.encodingFailed }
+        top += rows
+      }
       let output = try raster.image(layout: layout, color: color, colorSpace: colorSpace)
       if Task.isCancelled { throw ImageCaptureFailure.cancelled }
-      let data = try encoding.map {
-        try ImageEncoder.encode(
-          output, encoding: $0,
-          capacity: capacity, lease: source.lease)
+      let data = try encoding.map { encoding -> Data in
+        if case .heif(let quality) = encoding {
+          return try ImageEncoder.encodeHEIF(
+            image, context: context, color: color, colorSpace: colorSpace,
+            quality: quality, capacity: capacity, lease: source.lease)
+        }
+        return try ImageEncoder.encode(
+          output, encoding: encoding, capacity: capacity, lease: source.lease)
       }
       if Task.isCancelled { throw ImageCaptureFailure.cancelled }
+      // The YUV copy and working memory end with this job; the result keeps the
+      // raster and the encoded bytes.
+      try source.lease.adjust(to: layout.byteCount + (data?.count ?? 0))
       return CapturedImage(
         image: output, encodedData: data,
         metadata: CapturedImageMetadata(

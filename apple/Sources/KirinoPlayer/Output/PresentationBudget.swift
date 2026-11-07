@@ -12,7 +12,9 @@ final class PresentationBudget: @unchecked Sendable {
   let maxOwners: Int
   let maxBytes: Int
   private var owners = 0, bytes = 0, peakBytes = 0, jobs = 0
-  init(maxOwners: Int = 4, maxBytes: Int = 128 * 1024 * 1024) {
+  /// The default holds the largest 8K capture job (HLG HEIF, about 460 MiB) beside
+  /// one retained 8K image (about 127 MiB).
+  init(maxOwners: Int = 4, maxBytes: Int = 640 * 1024 * 1024) {
     precondition(maxOwners > 0 && maxBytes > 0)
     self.maxOwners = maxOwners
     self.maxBytes = maxBytes
@@ -72,6 +74,7 @@ final class PresentationLease: NSObject, @unchecked Sendable {
     self.budget = budget
     self.bytes = bytes
   }
+  var reservedBytes: Int { lock.withLock { bytes } }
   func adjust(to actual: Int) throws {
     try lock.withLock {
       try budget.adjust(from: bytes, to: actual)

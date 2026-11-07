@@ -158,34 +158,65 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       abs(CMTimeGetSeconds(CMTimeSubtract(collected.audio[0], collected.video[0]))), 1)
   }
 
-  func testRealHLGVideoCapturesAsHLGAndAsMappedSDR() async throws {
-    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
-    let outputs = Locked<[Result<ImageOutputColor, ImageCaptureFailure>]>([])
-    _ = try await play(audio: 1, video: 1) { sample in
+  private struct CaptureOutcome: Equatable {
+    let color: ImageOutputColor
+    let width, height: Int
+  }
+  /// Captures the first decoded video frame as `.source` and as `.sdr` HEIF.
+  private func captureFirstVideo(
+    _ source: PlaybackSourceContext? = nil
+  ) async throws -> [Result<CaptureOutcome, ImageCaptureFailure>] {
+    let outputs = Locked<[Result<CaptureOutcome, ImageCaptureFailure>]>([])
+    _ = try await play(audio: 1, video: 1, source: source) { sample in
       guard let pixel = CMSampleBufferGetImageBuffer(sample) else { return }
-      let source = PlaybackSourceID(value: 1)
+      let id = PlaybackSourceID(value: 1)
       let identity = PresentationIdentity(
-        scope: PresentationScope(sourceID: source, generation: 1, epoch: 0),
+        scope: PresentationScope(sourceID: id, generation: 1, epoch: 0),
         nativeEpoch: 0,
         sampleID: VideoSampleIdentity(serial: 1, decodedFrameSerial: 1, outputIndex: 0),
-        trackID: PlaybackTrackID(sourceID: source, value: 1), pts: .invalid,
+        trackID: PlaybackTrackID(sourceID: id, value: 1), pts: .invalid,
         duration: .invalid)
       for range in [ImageDynamicRange.source, .sdr] {
         let result = Result {
-          try ImageCapture.render(
+          let captured = try ImageCapture.render(
             ImageCapture.copy(
               ObservedVideo(
                 pixelBuffer: pixel, sample: sample, identity: identity,
                 output: .normal,
                 stamp: VideoObservationStamp(revision: 1, uptimeNanoseconds: 1)),
               captions: nil, budget: PresentationBudget()),
-            dynamicRange: range, encoding: .heif(quality: 0.8)
-          ).metadata.outputColor
+            dynamicRange: range, encoding: .heif(quality: 0.8))
+          return CaptureOutcome(
+            color: captured.metadata.outputColor, width: captured.image.width,
+            height: captured.image.height)
         }.mapError { $0 as? ImageCaptureFailure ?? .encodingFailed }
         outputs.withLock { $0.append(result) }
       }
     }
-    XCTAssertEqual(outputs.withLock { $0 }, [.success(.hlg), .success(.sRGBMappedFromHLG)])
+    return outputs.withLock { $0 }
+  }
+
+  func testRealHLGVideoCapturesAsHLGAndAsMappedSDR() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    let outcomes = try await captureFirstVideo()
+    XCTAssertEqual(
+      outcomes,
+      [
+        .success(.init(color: .hlg, width: 3840, height: 2160)),
+        .success(.init(color: .sRGBMappedFromHLG, width: 3840, height: 2160)),
+      ])
+  }
+
+  func testRealBS8KVideoCapturesAtFullSize() async throws {
+    let url = fixture.deletingLastPathComponent().appendingPathComponent("bs8k-multichannel.mmts")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "8K fixture missing")
+    let outcomes = try await captureFirstVideo(PlaybackSourceContext(.file(url)))
+    XCTAssertEqual(
+      outcomes,
+      [
+        .success(.init(color: .hlg, width: 7680, height: 4320)),
+        .success(.init(color: .sRGBMappedFromHLG, width: 7680, height: 4320)),
+      ])
   }
 
   func testAudioOffKeepsVideoAndStopsAudio() async throws {

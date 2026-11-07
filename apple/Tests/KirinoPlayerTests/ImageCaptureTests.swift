@@ -118,6 +118,12 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       try ImageOutputLayout.make(
         width: 8192, height: 8192, sarNumerator: 1, sarDenominator: 1))
     XCTAssertThrowsError(
+      try ImageOutputLayout.make(
+        width: 8192, height: 4321, sarNumerator: 1, sarDenominator: 1))
+    XCTAssertNoThrow(
+      try ImageOutputLayout.make(
+        width: 8192, height: 4320, sarNumerator: 1, sarDenominator: 1))
+    XCTAssertThrowsError(
       try ImageOutputLayout.make(width: 720, height: 480, sarNumerator: 1, sarDenominator: 0))
   }
   func testCleanApertureIsCroppedBeforeSARRounding() throws {
@@ -342,12 +348,13 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
   /// A uniform 10-bit limited-range HLG frame; `code` is the luma code, chroma is neutral.
   private func hlgSource(
     code: UInt16, chroma: (cb: UInt16, cr: UInt16) = (512, 512),
-    transfer: CFString = kCVImageBufferTransferFunction_ITU_R_2100_HLG
+    transfer: CFString = kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+    width: Int = 64, height: Int = 48, budget: PresentationBudget = PresentationBudget()
   ) throws -> (DisplayImageSource, CVPixelBuffer) {
     let pixel = try XCTUnwrap(
       CMSampleBufferGetImageBuffer(
         ImageSamples.video(
-          width: 64, height: 48,
+          width: width, height: height,
           pixelFormat: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)))
     CVPixelBufferLockBaseAddress(pixel, [])
     for (plane, values) in [(0, [code]), (1, [chroma.cb, chroma.cr])] {
@@ -356,7 +363,11 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       let count =
         CVPixelBufferGetBytesPerRowOfPlane(pixel, plane)
         * CVPixelBufferGetHeightOfPlane(pixel, plane) / 2
-      for index in 0..<count { base[index] = values[index % values.count] << 6 }
+      if Set(values).count == 1 {
+        base.update(repeating: values[0] << 6, count: count)
+      } else {
+        for index in 0..<count { base[index] = values[index % values.count] << 6 }
+      }
     }
     CVPixelBufferUnlockBaseAddress(pixel, [])
     CVBufferSetAttachment(
@@ -388,7 +399,7 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       ObservedVideo(
         pixelBuffer: pixel, sample: sample, identity: identity, output: .normal,
         stamp: VideoObservationStamp(revision: 1, uptimeNanoseconds: 10)),
-      captions: nil, budget: PresentationBudget())
+      captions: nil, budget: budget)
     return (copy, pixel)
   }
   private func hlgSignal(_ image: CGImage) throws -> Float { try hlgRGB(image)[0] }
@@ -473,6 +484,111 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
     let pixels = try rgba(mapped.image)
     let center = (mapped.image.height / 2 * mapped.image.width + mapped.image.width / 2) * 4
     XCTAssertGreaterThan(Int(pixels[center]), Int(pixels[center + 2]) + 50)
+  }
+  /// Writes a diagonal luma ramp and varying chroma so that band seams would show.
+  private func fillPattern(_ pixel: CVPixelBuffer) throws {
+    let ten =
+      CVPixelBufferGetPixelFormatType(pixel)
+      == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+    CVPixelBufferLockBaseAddress(pixel, [])
+    defer { CVPixelBufferUnlockBaseAddress(pixel, []) }
+    for plane in 0..<2 {
+      let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixel, plane))
+      let row = CVPixelBufferGetBytesPerRowOfPlane(pixel, plane)
+      let width = CVPixelBufferGetWidthOfPlane(pixel, plane) * (plane == 0 ? 1 : 2)
+      for y in 0..<CVPixelBufferGetHeightOfPlane(pixel, plane) {
+        for x in 0..<width {
+          let value = plane == 0 ? 16 + (x + 3 * y) % 220 : 64 + (x * 7 + y * 5) % 128
+          if ten {
+            base.advanced(by: y * row).assumingMemoryBound(to: UInt16.self)[x] =
+              UInt16(value * 4) << 6
+          } else {
+            base.advanced(by: y * row).assumingMemoryBound(to: UInt8.self)[x] =
+              UInt8(value)
+          }
+        }
+      }
+    }
+  }
+  private func raster(_ image: CGImage) throws -> Data {
+    try XCTUnwrap(image.dataProvider?.data as Data?)
+  }
+  func testBandedRenderMatchesOneRenderAcrossColorAndGeometry() throws {
+    let caption = AppliedCaptionSnapshot(
+      scope: .init(generation: 1, revision: 1), sequence: 1,
+      image: try YUVReference.overlay(), position: nil)
+    for dynamicRange in [ImageDynamicRange.source, .sdr] {
+      for hlg in [false, true] {
+        func make() throws -> DisplayImageSource {
+          let value =
+            hlg
+            ? try hlgSource(code: 600, width: 96, height: 70).0
+            : try source(
+              width: 96, height: 70, sar: (4, 3),
+              aperture: CGSize(width: 90, height: 66), captions: caption)
+          try fillPattern(value.pixelBuffer)
+          return value
+        }
+        let banded = try ImageCapture.render(
+          make(), dynamicRange: dynamicRange, encoding: nil, bandRows: 7)
+        let whole = try ImageCapture.render(
+          make(), dynamicRange: dynamicRange, encoding: nil, bandRows: 4096)
+        XCTAssertEqual(banded.image.width, whole.image.width)
+        XCTAssertEqual(
+          try raster(banded.image), try raster(whole.image),
+          "hlg \(hlg) \(dynamicRange)")
+      }
+    }
+  }
+  func testEightKCapturesAtFullSize() throws {
+    let budget = PresentationBudget()
+    let hlg = try ImageCapture.render(
+      hlgSource(code: 600, width: 7680, height: 4320, budget: budget).0,
+      encoding: .heif(quality: 0.8))
+    XCTAssertEqual(hlg.metadata.outputColor, .hlg)
+    XCTAssertEqual([hlg.image.width, hlg.image.height], [7680, 4320])
+    XCTAssertNotNil(hlg.encodedData)
+    for encoding in [ImageEncoding.png, .jpeg(quality: 0.8), .heif(quality: 0.8)] {
+      for hdr in [false, true] {
+        let value =
+          hdr
+          ? try hlgSource(code: 600, width: 7680, height: 4320, budget: budget).0
+          : try source(width: 7680, height: 4320, budget: budget)
+        let captured = try ImageCapture.render(
+          value, dynamicRange: .sdr, encoding: encoding)
+        XCTAssertEqual([captured.image.width, captured.image.height], [7680, 4320])
+        let data = try XCTUnwrap(captured.encodedData)
+        let decoded = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+        let properties = try XCTUnwrap(
+          CGImageSourceCopyPropertiesAtIndex(decoded, 0, nil) as? [String: Any])
+        XCTAssertEqual(properties[kCGImagePropertyPixelWidth as String] as? Int, 7680)
+      }
+    }
+  }
+  func testOneEightKCaptureFitsBesideARetainedEightKImageButTwoDoNot() throws {
+    let budget = PresentationBudget()
+    let held = try ImageCapture.render(
+      hlgSource(code: 600, width: 7680, height: 4320, budget: budget).0,
+      encoding: .heif(quality: 0.8))
+    XCTAssertLessThan(budget.usage.bytes, 160 << 20, "only the raster and HEIF stay")
+    let next = try ImageCapture.render(
+      hlgSource(code: 600, width: 7680, height: 4320, budget: budget).0,
+      encoding: .heif(quality: 0.8))
+    withExtendedLifetime(next) {}
+    let waiting = try hlgSource(code: 600, width: 7680, height: 4320, budget: budget).0
+    let rendering = try hlgSource(code: 600, width: 7680, height: 4320, budget: budget).0
+    XCTAssertThrowsError(try ImageCapture.render(rendering, encoding: .heif(quality: 0.8))) {
+      XCTAssertEqual($0 as? ImageCaptureFailure, .limit)
+    }
+    withExtendedLifetime((held, waiting)) {}
+  }
+  func testEncodedOutputIsReservedAtItsActualSize() throws {
+    let budget = PresentationBudget()
+    let captured = try ImageCapture.render(
+      hlgSource(code: 600, width: 1920, height: 1080, budget: budget).0,
+      encoding: .heif(quality: 0.8))
+    let data = try XCTUnwrap(captured.encodedData)
+    XCTAssertEqual(budget.usage.bytes, 1920 * 1080 * 4 + data.count)
   }
   func testBT2020SDRVideoIsAnSRGBImage() throws {
     let (value, _) = try hlgSource(

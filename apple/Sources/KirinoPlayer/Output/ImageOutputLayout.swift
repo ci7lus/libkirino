@@ -21,7 +21,7 @@ struct ImageOutputLayout {
       divided.remainder >= threshold ? 1 : 0)
     let output = max(1, rounded)
     guard !overflow, output <= 8192, height <= 8192,
-      output <= 16_777_216 / UInt64(height)
+      output <= 8192 * 4320 / UInt64(height)
     else { throw ImageCaptureFailure.limit }
     let outputWidth = Int(output)
     return Self(

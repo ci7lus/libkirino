@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreGraphics
+import CoreImage
 import Foundation
 import ImageIO
 
@@ -46,25 +47,37 @@ final class ImageRasterOwner {
   }
 }
 
+/// Grows its storage and the lease with the bytes written, up to `capacity`.
 private final class ImageEncodingSink {
   private var pointer: UnsafeMutableRawPointer?
   private let capacity: Int
   private let lease: PresentationLease
-  private var count = 0
+  private let reservedBefore: Int
+  private var count = 0, allocated = 0
   private(set) var exceeded = false
-  init(capacity: Int, lease: PresentationLease) throws {
-    guard let pointer = malloc(capacity) else { throw ImageCaptureFailure.limit }
-    self.pointer = pointer
+  init(capacity: Int, lease: PresentationLease) {
     self.capacity = capacity
     self.lease = lease
+    reservedBefore = lease.reservedBytes
   }
   deinit { free(pointer) }
-  private func append(_ bytes: UnsafeRawPointer, count size: Int) -> Int {
-    guard size >= 0, size <= capacity - count, let pointer else {
+  func append(_ bytes: UnsafeRawPointer, count size: Int) -> Int {
+    guard size >= 0, size <= capacity - count else {
       exceeded = true
       return 0
     }
-    memcpy(pointer.advanced(by: count), bytes, size)
+    if count + size > allocated {
+      let next = min(capacity, max(count + size, allocated * 2, 65_536))
+      guard (try? lease.adjust(to: reservedBefore + next)) != nil,
+        let grown = realloc(pointer, next)
+      else {
+        exceeded = true
+        return 0
+      }
+      pointer = grown
+      allocated = next
+    }
+    memcpy(pointer!.advanced(by: count), bytes, size)
     count += size
     return size
   }
@@ -88,6 +101,7 @@ private final class ImageEncodingSink {
   func data() throws -> Data {
     guard let pointer, count > 0 else { throw ImageCaptureFailure.encodingFailed }
     self.pointer = nil
+    try? lease.adjust(to: reservedBefore + count)
     return Data(
       bytesNoCopy: pointer, count: count,
       deallocator: .custom { [lease] data, _ in
@@ -105,7 +119,7 @@ enum ImageEncoder {
     _ image: CGImage, encoding: ImageEncoding, capacity: Int,
     lease: PresentationLease
   ) throws -> Data {
-    let sink = try ImageEncodingSink(capacity: capacity, lease: lease)
+    let sink = ImageEncodingSink(capacity: capacity, lease: lease)
     let type: CFString
     var properties: CFDictionary?
     switch encoding {
@@ -113,9 +127,7 @@ enum ImageEncoder {
     case .jpeg(let quality):
       type = "public.jpeg" as CFString
       properties = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
-    case .heif(let quality):
-      type = "public.heic" as CFString
-      properties = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
+    case .heif: preconditionFailure("HEIF is encoded from the CoreImage graph")
     }
     guard
       let destination = CGImageDestinationCreateWithDataConsumer(
@@ -125,6 +137,30 @@ enum ImageEncoder {
     let finished = CGImageDestinationFinalize(destination)
     if sink.exceeded { throw ImageCaptureFailure.limit }
     guard finished else { throw ImageCaptureFailure.encodingFailed }
+    return try sink.data()
+  }
+  /// Encoding the composed CoreImage graph peaked at 316 MiB (HLG) and 230 MiB
+  /// (sRGB) for 8K, against 683 MiB and 351 MiB for ImageIO from the raster.
+  static func encodeHEIF(
+    _ image: CIImage, context: CIContext, color: ImageOutputColor, colorSpace: CGColorSpace,
+    quality: Double, capacity: Int, lease: PresentationLease
+  ) throws -> Data {
+    let options = [
+      CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String):
+        quality
+    ]
+    let encoded: Data?
+    if color == .hlg {
+      encoded = try? context.heif10Representation(
+        of: image, colorSpace: colorSpace, options: options)
+    } else {
+      encoded = context.heifRepresentation(
+        of: image, format: .RGBA8, colorSpace: colorSpace, options: options)
+    }
+    guard let encoded, !encoded.isEmpty else { throw ImageCaptureFailure.encodingFailed }
+    let sink = ImageEncodingSink(capacity: capacity, lease: lease)
+    let written = encoded.withUnsafeBytes { sink.append($0.baseAddress!, count: $0.count) }
+    if sink.exceeded || written != encoded.count { throw ImageCaptureFailure.limit }
     return try sink.data()
   }
 }

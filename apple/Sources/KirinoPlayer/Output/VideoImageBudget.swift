@@ -23,11 +23,15 @@ final class VideoImageBudget: @unchecked Sendable {
 /// copy of `source`. The bridge measures an IOSurface-backed copy by its
 /// allocation, which exceeds `CVPixelBufferGetDataSize`; callers pass this as
 /// both the reservation and `max_bytes`, then adjust to the reported bytes.
+/// Plane padding grows with size: an 8K P010 surface allocates 17,344 bytes
+/// beyond its plane rows.
 func videoSampleCopyEstimate(_ source: CVPixelBuffer) -> Int {
   let height = CVPixelBufferGetHeight(source)
   let row = IOSurfaceAlignProperty(
     kIOSurfaceBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane(source, 0))
   return max(
     CVPixelBufferGetDataSize(source),
-    IOSurfaceAlignProperty(kIOSurfaceAllocSize, row * (height + (height + 1) / 2)) + 4096)
+    CVPixelBufferGetIOSurface(source).map { IOSurfaceGetAllocSize($0.takeUnretainedValue()) }
+      ?? 0,
+    IOSurfaceAlignProperty(kIOSurfaceAllocSize, row * (height + (height + 1) / 2)) + 65_536)
 }

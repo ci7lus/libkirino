@@ -174,6 +174,12 @@ Swift側で2つ目のAACデコーダーや独立した提示時計は作成し�
 `audioCoversClock`は受理済みで保持しているPCMの時間区間にその時計の時刻が含まれることを示します。物理的な音声出力の有無を表す値ではありません。  
 取得できない提示データは空のままです。
 
+<a name="ios-picture-in-picture"></a>
+
+## iOSのピクチャ・イン・ピクチャ
+
+事前準備、ソースビュー、字幕の焼き込み、自動起動と復元は[PiPの組み込み](../guides/picture-in-picture.md)を参照してください。
+
 <a name="ios-audio-interruptions"></a>
 
 ## iOSのオーディオ割り込み

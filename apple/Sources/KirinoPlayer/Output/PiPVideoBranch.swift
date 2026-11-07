@@ -44,7 +44,9 @@ actor PiPVideoBranch {
       self.plan = plan
       self.selection = selection
     }
-    func copy(budget: PresentationBudget) throws -> DisplayImageSource {
+    /// Without burned-in captions nothing writes to the picture, so the decoded buffer is
+    /// shared rather than copied; its bytes stay with the decoder's own budget.
+    func copy(budget: PresentationBudget, borrowing: Bool) throws -> DisplayImageSource {
       if let ownedSource {
         self.ownedSource = nil
         return ownedSource
@@ -56,12 +58,16 @@ actor PiPVideoBranch {
         media.releasePiPStaging()
         self.media = nil
       }
-      return try ImageCapture.copy(
-        ObservedVideo(
-          pixelBuffer: pixel, sample: media.sample,
-          identity: identity, output: .pictureInPicture,
-          stamp: VideoObservationStamp(revision: 0, uptimeNanoseconds: 0)),
-        captions: nil, budget: budget)
+      let observed = ObservedVideo(
+        pixelBuffer: pixel, sample: media.sample,
+        identity: identity, output: .pictureInPicture,
+        stamp: VideoObservationStamp(revision: 0, uptimeNanoseconds: 0))
+      if borrowing {
+        return DisplayImageSource(
+          sample: media.sample, pixelBuffer: pixel, observed: observed, captions: nil,
+          captionObservation: nil, lease: try budget.reserveBorrowed())
+      }
+      return try ImageCapture.copy(observed, captions: nil, budget: budget)
     }
     deinit { media?.releasePiPStaging() }
   }
@@ -151,6 +157,9 @@ actor PiPVideoBranch {
   private var seedProof: NativeClockProof?
   private var seedCaption: AppliedCaptionSnapshot?
   private var seedStationary = false
+  /// False shows PiP video without captions: no raster, composition or copy per frame.
+  private(set) var burnsCaptions = true
+  func setBurnsCaptions(_ value: Bool) { burnsCaptions = value }
   func setPrepared(_ value: Bool) async {
     guard prepared != value else { return }
     prepared = value
@@ -574,13 +583,48 @@ actor PiPVideoBranch {
     if pending?.ordered == true { return .backpressure }
     if pending != nil { dropped += 1 }
     lastOffered = sampleID
-    pending = Job(
+    let job = Job(
       media, identity: identity, plan: plan, stationary: stationary,
       ordered: order == .ordered)
+    if !burnsCaptions {
+      // Without captions there is nothing to raster or composite, and a job's task and
+      // actor hops cost more than the frame interval on a phone: present it now. The
+      // planning reservation, released on return, keeps the next offer from
+      // overtaking this frame while it is enqueued.
+      await presentUncomposited(job, token: token)
+      return token == revision && active && self.scope == scope ? .admitted : .stale
+    }
     planning = nil
+    pending = job
     launch()
     await capacity(running.count < limits.maxPiPInFlight || pending == nil)
     return token == revision && active && self.scope == scope ? .admitted : .stale
+  }
+  private func presentUncomposited(_ job: Job, token: UInt64) async {
+    do {
+      let source = try job.copy(budget: budget, borrowing: true)
+      let receipt = AppliedCaptionSnapshot(
+        scope: job.plan.results[0].key.scope, sequence: 0, results: job.plan.results,
+        position: job.identity.pts, output: .pictureInPicture, identity: job.identity)
+      let sample = try YUVCaptionCompositor.share(source.sample, pixel: source.pixelBuffer)
+      if job.stationary,
+        let array = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true)
+          as? [NSMutableDictionary]
+      {
+        array.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
+      }
+      if token == revision { lastFailure = nil }
+      ready[UUID()] = Frame(
+        source: source, clockProof: job.clockProof, formatID: job.formatID,
+        video: CompositedVideo(
+          sample: sample, identity: job.identity, captions: receipt, gpuSeconds: nil,
+          textures: []),
+        results: job.plan.results, selection: job.selection, stationary: job.stationary)
+      await pump()
+    } catch {
+      if token == revision { lastFailure = Self.failure(error) }
+      dropped += 1
+    }
   }
   func recover(
     scope: PresentationScope, captionScope: CaptionScope,
@@ -665,6 +709,7 @@ actor PiPVideoBranch {
       } else {
         tracedActivation = nil
       }
+      let borrowing = !burnsCaptions
       running[id] = Task { [self, job, budget, captions, composer] in
         do {
           if let tracedActivation {
@@ -672,7 +717,9 @@ actor PiPVideoBranch {
               "copyBegin", activation: tracedActivation, pts: job.identity.pts.cmTime,
               detail: "job=\(id)")
           }
-          let source = try await Task.detached { try job.copy(budget: budget) }.value
+          let source = try await Task.detached {
+            try job.copy(budget: budget, borrowing: borrowing)
+          }.value
           if let tracedActivation {
             traceHandover(
               "copyEnd", activation: tracedActivation, pts: job.identity.pts.cmTime,
@@ -812,7 +859,7 @@ actor PiPVideoBranch {
       CMTimeCompare($0.value.video.identity.pts.cmTime, $1.value.video.identity.pts.cmTime)
         < 0
     }
-    for (id, frame) in sorted {
+    enqueue: for (id, frame) in sorted {
       guard token == revision else { return }
       let position = await output.currentTime
       guard token == revision else { return }
@@ -871,7 +918,8 @@ actor PiPVideoBranch {
           history.remove(at: remove)
         }
         finish(id, dropped: false)
-      case .backpressure: break
+      // A later frame enqueued now would make this one older than the renderer's last.
+      case .backpressure: break enqueue
       case .stale, .failed: finish(id, dropped: true)
       }
     }

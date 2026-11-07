@@ -129,6 +129,13 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     guard width > 0, height > 0, PiPVideoBranch.supports(source) else {
       throw YUVCompositionFailure.unsupportedPixelFormat
     }
+    // Without a caption the output is the input picture: share its buffer in a sample of
+    // its own instead of copying a full frame.
+    if captions.image == nil {
+      return CompositedVideo(
+        sample: try Self.share(sample, pixel: source), identity: identity,
+        captions: captions, gpuSeconds: nil, textures: [])
+    }
     let rowBytes = ((width * 4 + 255) / 256) * 256
     let allocationBytes =
       ((rowBytes * height + MemoryLayout<CaptionYUVParameters>.stride + 16383) / 16384)
@@ -259,6 +266,30 @@ final class YUVCaptionCompositor: @unchecked Sendable {
         full ? 0 : 16 * multiplier, 128 * multiplier, ten ? 65535 / 64 : 255, maximum),
       layout: SIMD4(phase.x, phase.y, 0, hlg ? 2 : wide ? 1 : 0),
       red: primaries[0], green: primaries[1], blue: primaries[2])
+  }
+
+  /// A sample with the input's buffer, timing and format but attachments of its own.
+  static func share(_ sample: CMSampleBuffer, pixel: CVPixelBuffer) throws
+    -> CMSampleBuffer
+  {
+    var described: CMVideoFormatDescription?
+    guard
+      CMVideoFormatDescriptionCreateForImageBuffer(
+        allocator: nil, imageBuffer: pixel, formatDescriptionOut: &described) == noErr,
+      let description = described
+    else { throw YUVCompositionFailure.unsupportedPixelFormat }
+    var timing = CMSampleTimingInfo(
+      duration: CMSampleBufferGetDuration(sample),
+      presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sample),
+      decodeTimeStamp: CMSampleBufferGetDecodeTimeStamp(sample))
+    var result: CMSampleBuffer?
+    guard
+      CMSampleBufferCreateReadyWithImageBuffer(
+        allocator: nil, imageBuffer: pixel, formatDescription: description,
+        sampleTiming: &timing, sampleBufferOut: &result) == noErr,
+      let result
+    else { throw YUVCompositionFailure.gpuFailure }
+    return result
   }
 
   private func copy(_ sample: CMSampleBuffer, source: CVPixelBuffer) throws -> CMSampleBuffer {

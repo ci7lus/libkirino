@@ -140,6 +140,9 @@ actor CaptionCoordinator {
   private var geometries: [CaptionOutputID: CaptionRasterGeometry] = [:]
   private var targetRevisions: [CaptionOutputID: UInt64] = [:]
   private var configurations: [CaptionPlane: Configuration] = [:]
+  /// False plans every PiP plane as hidden, so nothing is rasterized for PiP, and results
+  /// planned under the other setting stop being current.
+  private(set) var pictureInPictureBurned = true
   private var pending: [Slot: Request] = [:]
   private var running: [Slot: CaptionRequestKey] = [:]
   private var failures: [Slot: Failure] = [:]
@@ -503,6 +506,7 @@ extension CaptionCoordinator {
     return AppliedCaptionSnapshot(
       scope: scope, sequence: 0, image: nil, position: nil, output: output)
   }
+  func setPictureInPictureBurned(_ value: Bool) { pictureInPictureBurned = value }
   func videoPlan(
     timeline: CaptionTimeline?, catalog: PlaybackCatalog, identity: PresentationIdentity,
     scope: CaptionScope, target: CaptionTarget
@@ -528,8 +532,9 @@ extension CaptionCoordinator {
       {
         document = nil
       }
+      let visible = config.settings.visible && pictureInPictureBurned
       let state: CaptionDisplayState =
-        !config.settings.visible
+        !visible
         ? .hidden
         : failure != nil
           ? .failed
@@ -541,7 +546,7 @@ extension CaptionCoordinator {
         output: .pictureInPicture, selectionRevision: config.selection,
         renderRevision: config.render &+ (targetRevisions[.pictureInPicture] ?? 0),
         fontRevision: config.font, documentSerial: document?.serial ?? 0,
-        visible: config.settings.visible, documentState: state,
+        visible: visible, documentState: state,
         documentEnd: document?.end ?? .invalid,
         managementRevision: document?.managementRevision ?? 0,
         nativeEpoch: document?.nativeEpoch ?? 0, storeIdentity: document?.storeIdentity)
@@ -600,7 +605,7 @@ extension CaptionCoordinator {
     return key.output == .pictureInPicture && key.scope.generation >= minimumGeneration
       && key.selectionRevision == config.selection && key.fontRevision == config.font
       && key.renderRevision == config.render &+ (targetRevisions[.pictureInPicture] ?? 0)
-      && key.visible == config.settings.visible
+      && key.visible == (config.settings.visible && pictureInPictureBurned)
   }
   func videoResultsAreCurrent(_ results: [CaptionRenderResult]) -> Bool {
     results.count == 2 && Set(results.map { $0.key.plane }).count == 2

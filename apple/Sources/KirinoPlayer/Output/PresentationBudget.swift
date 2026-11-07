@@ -42,6 +42,15 @@ final class PresentationBudget: @unchecked Sendable {
       return PresentationLease(budget: self, bytes: count)
     }
   }
+  /// An owner of a buffer whose bytes another budget already charges, such as a decoded
+  /// picture shown without a copy.
+  func reserveBorrowed() throws -> PresentationLease {
+    try lock.withLock {
+      guard owners < maxOwners else { throw ImageCaptureFailure.busy }
+      owners += 1
+      return PresentationLease(budget: self, bytes: 0)
+    }
+  }
   fileprivate func adjust(from old: Int, to new: Int) throws {
     try lock.withLock {
       guard new > 0, new <= maxBytes, bytes - old <= maxBytes - new else {

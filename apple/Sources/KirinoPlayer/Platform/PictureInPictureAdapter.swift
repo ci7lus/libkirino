@@ -5,6 +5,9 @@ import Foundation
 public enum PictureInPictureState: Sendable, Equatable {
   case unavailable, idle, preparing, ready, starting, active, stopping, failed
 }
+/// Captions in PiP video. Burning them in renders and composites a copy of every frame;
+/// `.off` shows the video alone at the cost of normal playback.
+public enum PictureInPictureCaptions: Sendable, Equatable { case burnedIn, off }
 public enum PictureInPictureFailure: Error, Sendable, Equatable {
   case notSupported, notPossible, unsupportedPixelFormat, observationUnavailable, resourceLimit,
     startFailed, timeout, cancelled

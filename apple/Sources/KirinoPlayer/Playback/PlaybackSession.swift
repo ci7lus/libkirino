@@ -1487,6 +1487,22 @@ public actor PlaybackSession {
     }
   }
   private var pipEnabled = false
+  /// Whether PiP video carries captions. `.off` shows the decoded picture as it is, so PiP
+  /// costs what normal playback does and can read as far ahead.
+  public private(set) var pictureInPictureCaptions = PictureInPictureCaptions.burnedIn
+  public func setPictureInPictureCaptions(_ value: PictureInPictureCaptions) async {
+    guard value != pictureInPictureCaptions else { return }
+    pictureInPictureCaptions = value
+    await captionCoordinator.setPictureInPictureBurned(value == .burnedIn)
+    await pipBranch.setBurnsCaptions(value == .burnedIn)
+    run?.worker.events.admission.configurePiP(
+      enabled: pipEnabled, ready: pipReady, leadFrames: pipLeadFrames)
+    wake.signal()
+  }
+  /// About 0.27 s at 60 frames per second. Borrowed frames ahead, the retained history
+  /// and jobs stay within the PiP budget's 32 owners; burned-in captions keep the
+  /// in-flight bound because each frame carries two full copies.
+  private var pipLeadFrames: Int { pictureInPictureCaptions == .off ? 16 : 0 }
   private var pipTransition: (id: UUID, enabled: Bool)?
   private var pipReady = true
   private lazy var pipBranch = PiPVideoBranch(
@@ -1536,7 +1552,8 @@ public actor PlaybackSession {
     pipEnabled = enabled
     await pipBranch.setEnabled(enabled)
     guard current(), pipEnabled == enabled else { return }
-    run?.worker.events.admission.configurePiP(enabled: enabled, ready: pipReady)
+    run?.worker.events.admission.configurePiP(
+      enabled: enabled, ready: pipReady, leadFrames: pipLeadFrames)
     if enabled, state == .playing || state == .buffering {
       await pumpPiPHandover(at: position, activation: operation)
       return
@@ -1665,7 +1682,8 @@ public actor PlaybackSession {
 
   private func pipCapacityChanged(_ ready: Bool) {
     pipReady = ready
-    run?.worker.events.admission.configurePiP(enabled: pipEnabled, ready: ready)
+    run?.worker.events.admission.configurePiP(
+      enabled: pipEnabled, ready: ready, leadFrames: pipLeadFrames)
     wake.signal()
   }
   func pictureInPictureFailure() async -> PictureInPictureFailure? { await pipBranch.lastFailure }
@@ -3262,7 +3280,8 @@ public actor PlaybackSession {
     current.events.admission.accept(
       generation: generation, epoch: nil, audio: audioRevision, video: videoRevision)
     current.events.admission.setNormalActive(normalActivity == .active)
-    current.events.admission.configurePiP(enabled: pipEnabled, ready: pipReady)
+    current.events.admission.configurePiP(
+      enabled: pipEnabled, ready: pipReady, leadFrames: pipLeadFrames)
     current.events.admission.setRefilling(state == .buffering)
     run = Run(worker: current, generation: generation)
     activeGenerations.insert(generation)
@@ -4534,7 +4553,7 @@ public actor PlaybackSession {
         videoIsWithinActiveLead(
           pts: CMSampleBufferGetPresentationTimeStamp(media.sample),
           duration: CMSampleBufferGetDuration(media.sample),
-          clock: anchored ? position : .invalid, frames: limits.maxPiPInFlight)
+          clock: anchored ? position : .invalid, frames: max(limits.maxPiPInFlight, pipLeadFrames))
       else { return .backpressure }
       let offered = await pipBranch.offer(
         media,

@@ -321,6 +321,69 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
       sampleID: VideoSampleIdentity(
         serial: serial, decodedFrameSerial: serial, outputIndex: 0))
   }
+  /// Without burned-in captions PiP shows the decoded picture itself: no raster, no
+  /// copy charged to the PiP budget, and the applied caption reads hidden.
+  @OutputActor func testUncompositedPiPSharesTheDecodedPicture() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let captions = CaptionCoordinator(apply: { _ in })
+    await captions.setPictureInPictureBurned(false)
+    let branch = PiPVideoBranch(output: output, captions: captions)
+    await branch.setBurnsCaptions(false)
+    await branch.setEnabled(true)
+    let scope = CaptionScope(generation: 4, revision: 0)
+    let presentation = PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8)
+    var submitted: CMSampleBuffer?
+    backend.onPiPVideoSample = { submitted = $0 }
+    let offered = try media(1, time: 3, catalog: catalog, timeline: timeline)
+    await branch.offer(
+      offered, scope: presentation, captionScope: scope, timeline: timeline, catalog: catalog)
+    try await wait { backend.pipVideoPTS.count == 1 }
+    let shown = try XCTUnwrap(submitted.flatMap(CMSampleBufferGetImageBuffer))
+    XCTAssertTrue(shown === CMSampleBufferGetImageBuffer(offered.sample))
+    inputAssertEqual(await branch.usage.peakYUVBytes, 0)
+    backend.pipDisplayedSample = submitted
+    await branch.pump()
+    let receipt = await captions.information(output: .pictureInPicture, scope: scope)
+    XCTAssertEqual(receipt.caption.state, .hidden)
+    XCTAssertNil(receipt.caption.image)
+  }
+
+  /// A frame the renderer refuses for backpressure stays first: a later frame enqueued in
+  /// the same pass would make it older than the renderer's last and drop it.
+  @OutputActor func testPiPBackpressureKeepsFramesInOrder() async throws {
+    let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: 8))
+    let captions = CaptionCoordinator(apply: { _ in })
+    await captions.setPictureInPictureBurned(false)
+    let branch = PiPVideoBranch(output: output, captions: captions)
+    await branch.setBurnsCaptions(false)
+    await branch.setEnabled(true)
+    let scope = CaptionScope(generation: 4, revision: 0)
+    let presentation = PresentationScope(sourceID: catalog.sourceID, generation: 4, epoch: 8)
+    backend.pipVideoResult = .backpressure
+    await branch.offer(
+      try media(1, time: 3, catalog: catalog, timeline: timeline),
+      scope: presentation, captionScope: scope, timeline: timeline, catalog: catalog)
+    // The first frame is refused once more while the second is offered; the second
+    // would be accepted.
+    backend.pipVideoResult = .accepted
+    backend.pipVideoResults = [.backpressure]
+    await branch.offer(
+      try media(2, time: 4, catalog: catalog, timeline: timeline),
+      scope: presentation, captionScope: scope, timeline: timeline, catalog: catalog)
+    XCTAssertEqual(backend.pipVideoPTS, [])
+    await branch.pump()
+    XCTAssertEqual(backend.pipVideoPTS.map(CMTimeGetSeconds), [3, 4])
+    inputAssertEqual(await branch.usage.dropped, 0)
+  }
+
   @OutputActor func testPiPReceiptChangesOnlyAfterObservedMatchingSample() async throws {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
     let backend = FakeOutput()

@@ -71,6 +71,7 @@ final class MediaAdmission: @unchecked Sendable {
   }
   private var pipEnabled = false
   private var pipReady = true
+  private var pipLeadFrames = 0
   private var refilling = false
   func setRefilling(_ value: Bool) {
     condition.withLock {
@@ -79,10 +80,13 @@ final class MediaAdmission: @unchecked Sendable {
     }
   }
   private var pipReservations: [MediaDeliveryKey: Int] = [:]
-  func configurePiP(enabled: Bool, ready: Bool = true) {
+  /// `leadFrames` is how far ahead of the clock PiP video is received; zero keeps the
+  /// in-flight bound.
+  func configurePiP(enabled: Bool, ready: Bool = true, leadFrames: Int = 0) {
     condition.withLock {
       pipEnabled = enabled
       pipReady = ready
+      pipLeadFrames = leadFrames
       if !enabled { pipReservations.removeAll() }
       condition.broadcast()
     }
@@ -176,7 +180,7 @@ final class MediaAdmission: @unchecked Sendable {
   private func permitsVideoReceive(_ pts: PlaybackTime, duration: PlaybackTime) -> Bool {
     videoIsWithinActiveLead(
       pts: pts.cmTime, duration: duration.cmTime,
-      clock: playbackPosition.cmTime, frames: limits.maxPiPInFlight)
+      clock: playbackPosition.cmTime, frames: max(limits.maxPiPInFlight, pipLeadFrames))
   }
   /// Staged demand runs in batches: it stops when the queue is full and resumes only at
   /// the low watermark, so the worker decodes a burst and sleeps instead of waking for

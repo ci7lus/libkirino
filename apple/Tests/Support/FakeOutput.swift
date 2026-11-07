@@ -79,6 +79,8 @@ import IOSurface
   var pipDisplayedSample: CMSampleBuffer?
   var onPiPVideoSample: (@OutputActor (CMSampleBuffer) -> Void)?
   var pipVideoResult = EnqueueResult.accepted
+  /// Results for the next PiP enqueues, before `pipVideoResult` applies.
+  var pipVideoResults: [EnqueueResult] = []
   var pipRequiresFlush = false
   private(set) var pipPhysicalFlushCount = 0
   var pipAutoComplete = true
@@ -212,11 +214,12 @@ import IOSurface
     if output == .pictureInPicture {
       pipVideoEnqueueAttempts += 1
       if pipRequiresFlush { return .failed }
-      if pipVideoResult == .accepted {
+      let result = pipVideoResults.isEmpty ? pipVideoResult : pipVideoResults.removeFirst()
+      if result == .accepted {
         pipVideoPTS.append(CMSampleBufferGetPresentationTimeStamp(sample))
         onPiPVideoSample?(sample)
       }
-      return pipVideoResult
+      return result
     }
     if normalRequiresFlush {
       onEvent?(.normalVideoRequiresFlush)

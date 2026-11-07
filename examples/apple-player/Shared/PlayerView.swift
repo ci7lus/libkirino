@@ -5,6 +5,10 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor @Observable final class PlayerModel {
+  /// Playback, PiP and scene events are printed for launches that open a sample input.
+  static let logsSamplePlayback =
+    CommandLine.arguments.contains("--sample-fixture")
+    || CommandLine.arguments.contains("--sample-url")
   @ObservationIgnored var performanceUIUpdates = 0
   @ObservationIgnored var performanceInformationUpdates = 0
   @ObservationIgnored var performancePositionUpdates = 0
@@ -230,7 +234,7 @@ import UniformTypeIdentifiers
           pipState = update.state
           pipIsPossible = update.isPossible
           pipStatus = String(describing: update.state)
-          if CommandLine.arguments.contains("--sample-fixture") {
+          if Self.logsSamplePlayback {
             print(
               "[KirinoTest PiP] t=\(Date().timeIntervalSince1970) state=\(update.state) possible=\(update.isPossible) automaticPolicy=\(automaticPiP) adapterAutomatic=\(pip.automaticallyStartsFromInline) sceneActive=\(sceneIsActive) failure=\(String(describing: update.failure))"
             )
@@ -298,6 +302,14 @@ import UniformTypeIdentifiers
       muted = true
       await session.setMuted(true)
       await prepare()
+    } else if let flag = CommandLine.arguments.firstIndex(of: "--sample-url"),
+      flag + 1 < CommandLine.arguments.count
+    {
+      input.text = CommandLine.arguments[flag + 1]
+      live = CommandLine.arguments.contains("--sample-live")
+      muted = true
+      await session.setMuted(true)
+      await prepare()
     }
     for await event in await session.events() {
       #if DEBUG && os(macOS)
@@ -312,7 +324,7 @@ import UniformTypeIdentifiers
       #endif
       if case .state(let value) = event { playbackState = value }
       if case .catalog(let value) = event { catalog = value }
-      if CommandLine.arguments.contains("--sample-fixture") {
+      if Self.logsSamplePlayback {
         switch event {
         case .state(let value):
           let observation = await session.observation()
@@ -338,7 +350,7 @@ import UniformTypeIdentifiers
   #if os(iOS)
     func scenePhaseChanged(_ phase: ScenePhase) async {
       sceneIsActive = phase == .active
-      if CommandLine.arguments.contains("--sample-fixture") {
+      if Self.logsSamplePlayback {
         print(
           "[KirinoTest PiP scene] t=\(Date().timeIntervalSince1970) phase=\(phase) automaticPolicy=\(automaticPiP) adapterAutomatic=\(pip?.automaticallyStartsFromInline ?? false)"
         )
@@ -364,7 +376,7 @@ import UniformTypeIdentifiers
         if preparingPiPOperation == operation { preparingPiPOperation = nil }
       }
       let state = await session.state
-      if CommandLine.arguments.contains("--sample-fixture") {
+      if Self.logsSamplePlayback {
         print(
           "[KirinoTest PiP prepare] t=\(Date().timeIntervalSince1970) playback=\(state) sceneActive=\(sceneIsActive) automaticPolicy=\(automaticPiP) currentInput=\(inputOperationID == operation)"
         )

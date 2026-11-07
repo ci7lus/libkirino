@@ -69,7 +69,7 @@ final class PublicPresentationConsumerTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual(after.sequence, before.sequence)
       XCTAssertNotNil(image.metadata.identity.sampleID)
       XCTAssertEqual(image.metadata.output, .normal)
-      XCTAssertEqual(image.metadata.outputColorSpace, "sRGB")
+      XCTAssertEqual(image.metadata.outputColor, .sRGB)
       XCTAssertGreaterThan(image.metadata.videoObservation.revision, 0)
       XCTAssertEqual(image.metadata.pixelWidth, image.image.width)
       await session.stop()

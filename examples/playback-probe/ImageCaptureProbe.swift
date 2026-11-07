@@ -55,7 +55,7 @@ private struct ImageCaptureProbeReport: Encodable {
       let encoding: ImageEncoding? = index == 0 ? .png : index == 1 ? .jpeg(quality: 1) : nil
       let captured = try await session.captureImage(ImageCaptureRequest(encoding: encoding))
       guard captured.metadata.identity.sampleID != nil,
-        captured.metadata.outputColorSpace == "sRGB"
+        captured.metadata.outputColor == .sRGB
       else {
         throw NSError(domain: "ImageCaptureProbe", code: 1)
       }

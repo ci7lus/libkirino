@@ -82,7 +82,8 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
   }
 
   private func play(
-    audio wantedAudio: Int, video wantedVideo: Int, source: PlaybackSourceContext? = nil
+    audio wantedAudio: Int, video wantedVideo: Int, source: PlaybackSourceContext? = nil,
+    firstVideo: (@Sendable (CMSampleBuffer) -> Void)? = nil
   ) async throws -> Collected {
     let worker = MediaWorker()
     let selections = worker.events.consumeSelectionResults { result in
@@ -104,6 +105,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
             collected.audio.append(time)
           }
           if media.kind == .video {
+            if collected.videoFormat == nil { firstVideo?(media.sample) }
             collected.videoFormat =
               collected.videoFormat ?? CMSampleBufferGetFormatDescription(media.sample)
             collected.video.append(time)
@@ -154,6 +156,36 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     }
     XCTAssertLessThan(
       abs(CMTimeGetSeconds(CMTimeSubtract(collected.audio[0], collected.video[0]))), 1)
+  }
+
+  func testRealHLGVideoCapturesAsHLGAndAsMappedSDR() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    let outputs = Locked<[Result<ImageOutputColor, ImageCaptureFailure>]>([])
+    _ = try await play(audio: 1, video: 1) { sample in
+      guard let pixel = CMSampleBufferGetImageBuffer(sample) else { return }
+      let source = PlaybackSourceID(value: 1)
+      let identity = PresentationIdentity(
+        scope: PresentationScope(sourceID: source, generation: 1, epoch: 0),
+        nativeEpoch: 0,
+        sampleID: VideoSampleIdentity(serial: 1, decodedFrameSerial: 1, outputIndex: 0),
+        trackID: PlaybackTrackID(sourceID: source, value: 1), pts: .invalid,
+        duration: .invalid)
+      for range in [ImageDynamicRange.source, .sdr] {
+        let result = Result {
+          try ImageCapture.render(
+            ImageCapture.copy(
+              ObservedVideo(
+                pixelBuffer: pixel, sample: sample, identity: identity,
+                output: .normal,
+                stamp: VideoObservationStamp(revision: 1, uptimeNanoseconds: 1)),
+              captions: nil, budget: PresentationBudget()),
+            dynamicRange: range, encoding: .heif(quality: 0.8)
+          ).metadata.outputColor
+        }.mapError { $0 as? ImageCaptureFailure ?? .encodingFailed }
+        outputs.withLock { $0.append(result) }
+      }
+    }
+    XCTAssertEqual(outputs.withLock { $0 }, [.success(.hlg), .success(.sRGBMappedFromHLG)])
   }
 
   func testAudioOffKeepsVideoAndStopsAudio() async throws {

@@ -6,14 +6,23 @@ import Foundation
 import KirinoAppleBridge
 
 enum ImageCapture {
-  static func render(_ source: DisplayImageSource, encoding: ImageEncoding?) throws
-    -> CapturedImage
-  {
+  static func render(
+    _ source: DisplayImageSource, dynamicRange: ImageDynamicRange = .source,
+    encoding: ImageEncoding?
+  ) throws -> CapturedImage {
     return try autoreleasepool {
-      try ImageCaptureRequest(encoding: encoding).validate()
+      try ImageCaptureRequest(dynamicRange: dynamicRange, encoding: encoding).validate()
       if Task.isCancelled { throw ImageCaptureFailure.cancelled }
       let pixel = source.pixelBuffer
-      let (_, numerator, denominator) = try ImageVideoMetadata.read(pixel)
+      let (video, numerator, denominator) = try ImageVideoMetadata.read(pixel)
+      let color: ImageOutputColor =
+        video.transferCharacteristics != 18
+        ? .sRGB
+        : dynamicRange == .sdr ? .sRGBMappedFromHLG : .hlg
+      switch encoding {
+      case .png, .jpeg: if color == .hlg { throw ImageCaptureFailure.invalidRequest }
+      case .heif, nil: break
+      }
       guard let description = CMSampleBufferGetFormatDescription(source.sample) else {
         throw ImageCaptureFailure.unsupportedPixelFormat
       }
@@ -32,10 +41,21 @@ enum ImageCapture {
       let capacity = encoding == nil ? 0 : ImageEncoder.capacity(for: layout)
       try source.lease.adjust(
         to: CVPixelBufferGetDataSize(pixel) + layout.byteCount * 2 + capacity)
-      guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+      guard let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
+        let colorSpace =
+          color == .hlg ? CGColorSpace(name: CGColorSpace.itur_2100_HLG) : sRGB,
+        let working =
+          color == .hlg ? CGColorSpace(name: CGColorSpace.extendedLinearSRGB) : sRGB
+      else {
         throw ImageCaptureFailure.unsupportedColorMetadata
       }
       let raster = try ImageRasterOwner(count: layout.byteCount, lease: source.lease)
+      if color == .sRGBMappedFromHLG {
+        do { try HLGToSDRMapper.shared().map(pixel, into: pixel) } catch {
+          throw error as? HLGMappingFailure == .unsupportedPixelFormat
+            ? ImageCaptureFailure.unsupportedPixelFormat : .encodingFailed
+        }
+      }
       var image = CIImage(cvPixelBuffer: pixel)
       if !source.captionsAreBurned, let captions = source.captions?.image,
         captions.size.width > 0,
@@ -56,7 +76,7 @@ enum ImageCapture {
         let scaleX = bounds.width / videoRect.width
         let scaleY = bounds.height / videoRect.height
         for region in captions.regions {
-          let overlay = CIImage(cgImage: region.image, options: [.colorSpace: colorSpace])
+          let overlay = CIImage(cgImage: region.image, options: [.colorSpace: sRGB])
             .transformed(
               by: CGAffineTransform(
                 scaleX: region.rect.width * scaleX / Double(region.image.width),
@@ -80,18 +100,19 @@ enum ImageCapture {
             y: Double(layout.height) / crop.height))
       let context = CIContext(options: [
         .cacheIntermediates: false,
-        .workingColorSpace: colorSpace, .outputColorSpace: colorSpace,
+        .workingColorSpace: working, .outputColorSpace: colorSpace,
       ])
       let destination = CIRenderDestination(
         bitmapData: raster.pointer, width: layout.width,
-        height: layout.height, bytesPerRow: layout.rowBytes, format: .RGBA8)
+        height: layout.height, bytesPerRow: layout.rowBytes,
+        format: color == .hlg ? .RGB10 : .RGBA8)
       destination.colorSpace = colorSpace
-      destination.alphaMode = .premultiplied
+      destination.alphaMode = color == .hlg ? .none : .premultiplied
       do {
         let task = try context.startTask(toRender: image, to: destination)
         _ = try task.waitUntilCompleted()
       } catch { throw ImageCaptureFailure.encodingFailed }
-      let output = try raster.image(layout: layout, colorSpace: colorSpace)
+      let output = try raster.image(layout: layout, color: color, colorSpace: colorSpace)
       if Task.isCancelled { throw ImageCaptureFailure.cancelled }
       let data = try encoding.map {
         try ImageEncoder.encode(
@@ -107,7 +128,7 @@ enum ImageCapture {
           captionObservation: source.captionObservation,
           pixelWidth: layout.width, pixelHeight: layout.height,
           sourceVideoMetadata: sourceMetadata,
-          cleanAperture: sourceAperture, outputColorSpace: "sRGB"), captions: source.captions)
+          cleanAperture: sourceAperture, outputColor: color), captions: source.captions)
     }
   }
   static func copy(

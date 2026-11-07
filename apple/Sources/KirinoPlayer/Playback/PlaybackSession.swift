@@ -639,7 +639,7 @@ public actor PlaybackSession {
     let route = outputRouteRevision
     let source = try await acquireImageSource(
       output: request.output, includeCaptions: request.includeCaptions)
-    let task = Task.detached { [imageRenderer] in try imageRenderer(source, request.encoding) }
+    let task = Task.detached { [imageRenderer] in try imageRenderer(source, request) }
     let result = try await withTaskCancellationHandler(
       operation: { try await task.value },
       onCancel: { task.cancel() })
@@ -774,7 +774,8 @@ public actor PlaybackSession {
   private var diagnosticCount = 0
   private var limitCount = 0
   private let presentationBudget = PresentationBudget()
-  private let imageRenderer: @Sendable (DisplayImageSource, ImageEncoding?) throws -> CapturedImage
+  private let imageRenderer:
+    @Sendable (DisplayImageSource, ImageCaptureRequest) throws -> CapturedImage
   private let output: AppleOutput
   private let videoSurface: VideoSurface?
   @MainActor public let captionOverlay: CaptionOverlay
@@ -1780,7 +1781,9 @@ public actor PlaybackSession {
   public init(
     connectionTimeout: Duration = .seconds(60), deinterlace: DeinterlaceMode = DeinterlaceMode()
   ) async {
-    imageRenderer = { try ImageCapture.render($0, encoding: $1) }
+    imageRenderer = {
+      try ImageCapture.render($0, dynamicRange: $1.dynamicRange, encoding: $1.encoding)
+    }
     let chosen = PlaybackLimits(connectionTimeout: connectionTimeout)
     limits = chosen
     captionBudget = CaptionBudget(limits: chosen)
@@ -1813,8 +1816,8 @@ public actor PlaybackSession {
   init(
     output: AppleOutput, limits: PlaybackLimits = PlaybackLimits(),
     imageRenderer:
-      @escaping @Sendable (DisplayImageSource, ImageEncoding?) throws -> CapturedImage = {
-        try ImageCapture.render($0, encoding: $1)
+      @escaping @Sendable (DisplayImageSource, ImageCaptureRequest) throws -> CapturedImage = {
+        try ImageCapture.render($0, dynamicRange: $1.dynamicRange, encoding: $1.encoding)
       },
     workerFactory: @escaping @Sendable () -> any MediaWorking
   ) {

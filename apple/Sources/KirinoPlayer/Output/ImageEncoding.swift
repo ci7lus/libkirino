@@ -14,7 +14,9 @@ final class ImageRasterOwner {
     self.lease = lease
   }
   deinit { free(pointer) }
-  func image(layout: ImageOutputLayout, colorSpace: CGColorSpace) throws -> CGImage {
+  func image(layout: ImageOutputLayout, color: ImageOutputColor, colorSpace: CGColorSpace)
+    throws -> CGImage
+  {
     let reference = Unmanaged.passRetained(self)
     guard
       let provider = CGDataProvider(
@@ -29,9 +31,15 @@ final class ImageRasterOwner {
     }
     guard
       let image = CGImage(
-        width: layout.width, height: layout.height, bitsPerComponent: 8,
+        width: layout.width, height: layout.height,
+        bitsPerComponent: color == .hlg ? 10 : 8,
         bitsPerPixel: 32, bytesPerRow: layout.rowBytes, space: colorSpace,
-        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+        bitmapInfo: color == .hlg
+          ? CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue
+              | CGBitmapInfo.byteOrder32Little.rawValue
+              | CGImagePixelFormatInfo.RGB101010.rawValue)
+          : CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
         provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     else { throw ImageCaptureFailure.encodingFailed }
     return image
@@ -104,6 +112,9 @@ enum ImageEncoder {
     case .png: type = "public.png" as CFString
     case .jpeg(let quality):
       type = "public.jpeg" as CFString
+      properties = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
+    case .heif(let quality):
+      type = "public.heic" as CFString
       properties = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
     }
     guard

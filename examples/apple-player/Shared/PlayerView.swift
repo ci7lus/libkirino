@@ -58,6 +58,7 @@ import UniformTypeIdentifiers
 
   var imageDocument: SnapshotDocument?
   var exportImage = false
+  var mapImageToSDR = false
   #if os(iOS)
     let pipSourceView = PictureInPictureSourceView(frame: .zero)
     var pip: PictureInPictureAdapter?
@@ -74,7 +75,9 @@ import UniformTypeIdentifiers
   func captureImage() async {
     guard let session else { return }
     do {
-      let image = try await session.captureImage(ImageCaptureRequest(encoding: .png))
+      let image = try await session.captureImage(
+        ImageCaptureRequest(
+          dynamicRange: mapImageToSDR ? .sdr : .source, encoding: .heif(quality: 0.9)))
       guard let data = image.encodedData else { return }
       imageDocument = SnapshotDocument(data: data)
       exportImage = true
@@ -512,7 +515,8 @@ struct PlayerView: View {
         Text("Presented broadcast events: \(model.presentedBroadcastEvents)")
         Text(model.captionSummary).font(.caption)
         HStack {
-          Button("Save PNG") { Task { await model.captureImage() } }
+          Button("Save HEIF") { Task { await model.captureImage() } }
+          Toggle("HLG image as SDR", isOn: $model.mapImageToSDR)
           #if os(iOS)
             Button("Start PiP") {
               Task {
@@ -594,7 +598,7 @@ struct PlayerView: View {
       }
       .fileExporter(
         isPresented: $model.exportImage, document: model.imageDocument,
-        contentType: .png, defaultFilename: "kirino-frame"
+        contentType: .heic, defaultFilename: "kirino-frame"
       ) { result in
         if case .failure(let error) = result { model.status = String(describing: error) }
         model.imageDocument = nil
@@ -659,7 +663,7 @@ struct PlayerView: View {
 #endif
 
 struct SnapshotDocument: FileDocument {
-  static var readableContentTypes: [UTType] { [.png] }
+  static var readableContentTypes: [UTType] { [.heic] }
   let data: Data
   init(data: Data) { self.data = data }
   init(configuration: ReadConfiguration) throws {

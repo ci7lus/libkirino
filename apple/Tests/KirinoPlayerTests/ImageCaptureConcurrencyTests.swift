@@ -9,8 +9,10 @@ private final class ImageRenderGate: @unchecked Sendable {
   let entered = DispatchSemaphore(value: 0)
   let release = DispatchSemaphore(value: 0)
   func waitForEntry() -> DispatchTimeoutResult { entered.wait(timeout: .now() + 2) }
-  func render(_ source: DisplayImageSource, _ encoding: ImageEncoding?) throws -> CapturedImage {
-    let result = try ImageCapture.render(source, encoding: encoding)
+  func render(_ source: DisplayImageSource, _ request: ImageCaptureRequest) throws -> CapturedImage
+  {
+    let result = try ImageCapture.render(
+      source, dynamicRange: request.dynamicRange, encoding: request.encoding)
     entered.signal()
     _ = release.wait(timeout: .now() + 3)
     return result

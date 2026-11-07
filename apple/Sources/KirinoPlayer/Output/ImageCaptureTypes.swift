@@ -7,24 +7,38 @@ import Foundation
 public enum ImageEncoding: Sendable, Equatable {
   case png
   case jpeg(quality: Double)
+  /// Ten-bit for an HLG image, eight-bit for an sRGB image.
+  case heif(quality: Double)
+}
+/// `source` keeps HLG video as an HLG image; `sdr` maps it to sRGB with the
+/// fixed curve. Other video is sRGB either way.
+public enum ImageDynamicRange: Sendable, Equatable {
+  case source, sdr
+}
+public enum ImageOutputColor: Sendable, Equatable {
+  case sRGB, sRGBMappedFromHLG, hlg
 }
 public struct ImageCaptureRequest: Sendable {
   public let output: CaptionOutputID
   public let includeCaptions: Bool
+  public let dynamicRange: ImageDynamicRange
   public let encoding: ImageEncoding?
   public init(
     output: CaptionOutputID = .normal, includeCaptions: Bool = true,
-    encoding: ImageEncoding? = nil
+    dynamicRange: ImageDynamicRange = .source, encoding: ImageEncoding? = nil
   ) {
     self.output = output
     self.includeCaptions = includeCaptions
+    self.dynamicRange = dynamicRange
     self.encoding = encoding
   }
   func validate() throws {
-    if case .jpeg(let quality) = encoding,
-      !quality.isFinite || !(0...1).contains(quality)
-    {
-      throw ImageCaptureFailure.invalidRequest
+    switch encoding {
+    case .jpeg(let quality), .heif(let quality):
+      guard quality.isFinite, (0...1).contains(quality) else {
+        throw ImageCaptureFailure.invalidRequest
+      }
+    case .png, nil: break
     }
   }
 }
@@ -37,7 +51,7 @@ public struct CapturedImageMetadata: Sendable {
   public let pixelHeight: Int
   public let sourceVideoMetadata: TrackVideoMetadata
   public let cleanAperture: CGRect
-  public let outputColorSpace: String
+  public let outputColor: ImageOutputColor
 }
 public final class CapturedImage: @unchecked Sendable {
   public let image: CGImage

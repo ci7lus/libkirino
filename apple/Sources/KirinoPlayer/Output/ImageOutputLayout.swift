@@ -98,8 +98,8 @@ enum ImageVideoMetadata {
       kCVImageBufferTransferFunctionKey, CVTransferFunctionGetIntegerCodePointForString)
     let matrix = try code(
       kCVImageBufferYCbCrMatrixKey, CVYCbCrMatrixGetIntegerCodePointForString)
-    guard [1, 5, 6].contains(primaries), [1, 6, 13].contains(transfer),
-      [1, 5, 6].contains(matrix)
+    guard [1, 5, 6, 9].contains(primaries), [1, 6, 13, 14, 15, 18].contains(transfer),
+      [1, 5, 6, 9].contains(matrix)
     else { throw ImageCaptureFailure.unsupportedColorMetadata }
     for (key, value) in [("primaries", primaries), ("transfer", transfer), ("matrix", matrix)] {
       if let original = raw?[key], original.int32Value != value {

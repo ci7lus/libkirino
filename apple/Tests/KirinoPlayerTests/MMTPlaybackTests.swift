@@ -219,6 +219,35 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       ])
   }
 
+  /// The recording's first B62 caption appears about 19 s in.
+  func testRealBS8KCaptionsRenderAtVideoResolution() async throws {
+    let url = fixture.deletingLastPathComponent().appendingPathComponent("bs8k-multichannel.mmts")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "8K fixture missing")
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let session = await PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+    _ = try await session.prepare(PlaybackSourceContext(.file(url)))
+    let display = await backend.displayingAtClock()
+    try await session.play()
+    let clock = await backend.advancingClock()
+    defer {
+      clock.cancel()
+      display.cancel()
+    }
+    var applied = await session.captionInformation()
+    let deadline = ContinuousClock.now + .seconds(45)
+    while applied.caption.state != .available, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(250))
+      applied = await session.captionInformation()
+    }
+    XCTAssertEqual(
+      applied.caption.state, .available, "failure \(String(describing: applied.caption.failure))")
+    XCTAssertEqual(applied.geometry?.target.pixelWidth, 7680)
+    XCTAssertEqual(applied.caption.image?.size, CGSize(width: 7680, height: 4320))
+    await session.stop()
+  }
+
   func testRealBS8KVideoCapturesAtFullSize() async throws {
     let url = fixture.deletingLastPathComponent().appendingPathComponent("bs8k-multichannel.mmts")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "8K fixture missing")

@@ -148,7 +148,52 @@ final class CaptionResolutionTests: XCTestCase {
         .pixelWidth, 41)
     XCTAssertEqual(
       CaptionResolutionResolver.resolve(
-        resolution: .video, fit: .fit, video: video(5000), display: nil), .failed(.limit))
+        resolution: .video, fit: .fit, video: video(8193), display: nil, oversize: .fail),
+      .failed(.limit))
+    XCTAssertEqual(
+      CaptionResolutionResolver.resolve(
+        resolution: .video, fit: .fit, video: video(8192, 4321), display: nil,
+        oversize: .fail),
+      .failed(.limit))
+    XCTAssertEqual(try ready(.video, video(7680, 4320)).target.pixelWidth, 7680)
+    // A 4K display scaled to 2560 × 1440 points renders at 5120 × 2880 pixels.
+    XCTAssertEqual(
+      try ready(.display, video(7680, 4320), size: CGSize(width: 2560, height: 1440)).target
+        .pixelWidth, 5120)
+  }
+  func testOversizedRasterReducesOrFails() throws {
+    func resolve(_ resolution: CaptionResolution, _ oversize: CaptionOversize, size: CGSize? = nil)
+      -> CaptionResolutionAvailability
+    {
+      CaptionResolutionResolver.resolve(
+        resolution: resolution, fit: .fit, video: video(15360, 8640),
+        display: size.map { CaptionDisplayGeometry(pointSize: $0, backingScale: 2) },
+        oversize: oversize)
+    }
+    guard case .ready(let reduced) = resolve(.video, .reduce) else { return XCTFail("video") }
+    // 15360 × 8640 is reduced to the 8192 × 4320 pixel budget at 16:9: 7931 × 4461.
+    XCTAssertEqual(reduced.target.pixelWidth, 7931)
+    XCTAssertEqual(reduced.target.pixelHeight, 4461)
+    XCTAssertTrue(reduced.target.isValid)
+    XCTAssertEqual(resolve(.video, .fail), .failed(.limit))
+    guard
+      case .ready(let shown) = resolve(.display, .reduce, size: CGSize(width: 5000, height: 2000))
+    else { return XCTFail("display") }
+    let target = shown.target
+    XCTAssertLessThanOrEqual(Int(target.pixelWidth), 8192)
+    XCTAssertLessThanOrEqual(Int(target.pixelWidth) * Int(target.pixelHeight), 8192 * 4320)
+    XCTAssertEqual(
+      Double(target.pixelWidth) / Double(target.pixelHeight), 2.5, accuracy: 0.01,
+      "the reduced canvas keeps the display's aspect ratio")
+    XCTAssertTrue(target.isValid)
+    XCTAssertLessThanOrEqual(target.videoRect.maxX, CGFloat(target.pixelWidth))
+    XCTAssertEqual(
+      resolve(.display, .fail, size: CGSize(width: 5000, height: 2000)), .failed(.limit))
+    XCTAssertEqual(
+      CaptionResolutionResolver.resolve(
+        resolution: .fixed(.init(pixelWidth: 9000, pixelHeight: 100)), fit: .fit,
+        video: nil, display: nil, oversize: .reduce),
+      .failed(.limit), "a fixed target is never reduced")
     XCTAssertEqual(
       CaptionResolutionResolver.resolve(
         resolution: .video, fit: .fit, video: video(sar: (0, 1)), display: nil),
@@ -412,6 +457,16 @@ extension CaptionResolutionTests {
     await session.updateCaptionDisplay(
       token: token, sequence: 2,
       geometry: .init(pointSize: CGSize(width: 10000, height: 500), backingScale: 2))
+    deadline = ContinuousClock.now + .seconds(2)
+    repeat {
+      await Task.yield()
+      value = await session.captionInformation()
+    } while value.caption.image?.size != CGSize(width: 8192, height: 409)
+      && ContinuousClock.now < deadline
+    XCTAssertEqual(
+      value.caption.image?.size, CGSize(width: 8192, height: 409),
+      "an oversized display raster is reduced by default")
+    await session.setCaptionOversize(.fail)
     deadline = ContinuousClock.now + .seconds(2)
     repeat {
       await Task.yield()

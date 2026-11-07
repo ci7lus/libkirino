@@ -106,9 +106,23 @@ enum CaptionResolutionAvailability: Sendable, Equatable {
   }
 }
 enum CaptionResolutionResolver {
+  /// The size within the raster limit, or nil when it is over and `oversize` is `.fail`.
+  /// A reduced size keeps the aspect ratio and rounds down.
+  static func fitted(width: CGFloat, height: CGFloat, oversize: CaptionOversize) -> CGSize? {
+    let side = CGFloat(CaptionTarget.maxSide)
+    let pixels = CGFloat(CaptionTarget.maxPixels)
+    if width <= side, height <= side, width * height <= pixels {
+      return CGSize(width: width, height: height)
+    }
+    guard oversize == .reduce else { return nil }
+    let scale = min(side / width, side / height, (pixels / (width * height)).squareRoot())
+    let reduced = CGSize(
+      width: (width * scale).rounded(.down), height: (height * scale).rounded(.down))
+    return reduced.width >= 1 && reduced.height >= 1 ? reduced : nil
+  }
   static func resolve(
     resolution: CaptionResolution, fit: CaptionFit, video: CaptionVideoGeometry?,
-    display: CaptionDisplayGeometry?
+    display: CaptionDisplayGeometry?, oversize: CaptionOversize = .reduce
   ) -> CaptionResolutionAvailability {
     if case .fixed(let target) = resolution {
       return target.isValid
@@ -123,24 +137,28 @@ enum CaptionResolutionResolver {
       }),
       aperture.width > 0, aperture.height > 0, bounds.contains(aperture)
     else { return .failed(.unsupported) }
-    let layout: ImageOutputLayout
-    do {
-      layout = try ImageOutputLayout.make(
-        width: video.width, height: video.height, sarNumerator: video.sarNumerator,
-        sarDenominator: video.sarDenominator)
-    } catch { return .failed(.limit) }
+    // Square pixels, rounded as image capture rounds them, before any reduction.
+    let squareWidth =
+      (Double(video.width) * Double(video.sarNumerator) / Double(video.sarDenominator))
+      .rounded()
+    guard squareWidth.isFinite, squareWidth >= 1, squareWidth <= Double(Int32.max) else {
+      return .failed(.limit)
+    }
+    let layout = (width: Int(squareWidth), height: video.height)
     let normalized = CGRect(
       x: aperture.minX / bounds.width, y: aperture.minY / bounds.height,
       width: aperture.width / bounds.width, height: aperture.height / bounds.height)
     let presentation = CaptionPresentationGeometry(normalizedAperture: normalized, fit: fit)
     if resolution == .video {
-      guard layout.width <= 4096, layout.height <= 4096,
-        layout.width * layout.height <= 4096 * 2160
+      guard
+        let size = fitted(
+          width: CGFloat(layout.width), height: CGFloat(layout.height),
+          oversize: oversize)
       else { return .failed(.limit) }
       return .ready(
         .init(
           target: CaptionTarget(
-            pixelWidth: Int32(layout.width), pixelHeight: Int32(layout.height)),
+            pixelWidth: Int32(size.width), pixelHeight: Int32(size.height)),
           presentation: presentation))
     }
     guard let display else { return .pending }
@@ -149,10 +167,14 @@ enum CaptionResolutionResolver {
       display.backingScale > 0
     else { return .failed(.unsupported) }
     guard size.width > 0, size.height > 0 else { return .pending }
-    let width = (size.width * display.backingScale).rounded()
-    let height = (size.height * display.backingScale).rounded()
-    guard width >= 1, height >= 1, width <= 4096, height <= 4096, width * height <= 4096 * 2160
+    let pixels = CGSize(
+      width: (size.width * display.backingScale).rounded(),
+      height: (size.height * display.backingScale).rounded())
+    guard pixels.width >= 1, pixels.height >= 1,
+      let canvas = fitted(width: pixels.width, height: pixels.height, oversize: oversize)
     else { return .failed(.limit) }
+    let width = canvas.width
+    let height = canvas.height
     let frame = presentation.frame(
       in: CGSize(width: width, height: height),
       raster: CGSize(width: layout.width, height: layout.height))

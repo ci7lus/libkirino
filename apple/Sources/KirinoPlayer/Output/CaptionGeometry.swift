@@ -4,7 +4,18 @@ import Foundation
 import KirinoAppleBridge
 
 public enum CaptionFit: Sendable, Equatable { case fit, fill }
+/// What a `.video` or `.display` caption raster does when it would exceed the raster
+/// limit of 8192 pixels per side and 8192 × 4320 pixels in all.
+public enum CaptionOversize: Sendable, Equatable {
+  /// Render at the largest size within the limit with the same aspect ratio.
+  case reduce
+  /// Report `limit` and show no captions.
+  case fail
+}
 public struct CaptionTarget: Sendable, Equatable {
+  /// BS8K video, 7680 × 4320, fits; so do 8K and scaled 5K displays.
+  static let maxSide = 8192
+  static let maxPixels = 8192 * 4320
   public let pixelWidth: Int32
   public let pixelHeight: Int32
   public let videoRect: CGRect
@@ -18,14 +29,16 @@ public struct CaptionTarget: Sendable, Equatable {
   }
   var isValid: Bool {
     let r = videoRect
-    return pixelWidth > 0 && pixelHeight > 0 && pixelWidth <= 4096 && pixelHeight <= 4096
-      && Int64(pixelWidth) * Int64(pixelHeight) <= 4096 * 2160
+    let side = CGFloat(Self.maxSide)
+    return pixelWidth > 0 && pixelHeight > 0 && Int(pixelWidth) <= Self.maxSide
+      && Int(pixelHeight) <= Self.maxSide
+      && Int(pixelWidth) * Int(pixelHeight) <= Self.maxPixels
       && [r.origin.x, r.origin.y, r.width, r.height].allSatisfy {
         $0.isFinite && $0 == $0.rounded()
       }
-      && r.width > 0 && r.height > 0 && r.width <= 4096 && r.height <= 4096
-      && r.width * r.height <= 4096 * 2160 && abs(r.origin.x) <= 4096
-      && abs(r.origin.y) <= 4096
+      && r.width > 0 && r.height > 0 && r.width <= side && r.height <= side
+      && r.width * r.height <= CGFloat(Self.maxPixels) && abs(r.origin.x) <= side
+      && abs(r.origin.y) <= side
   }
   var request: KirinoCaptionRenderRequest {
     var result = KirinoCaptionRenderRequest()
@@ -49,7 +62,8 @@ public enum CaptionGeometry {
     else { throw PlaybackFailure.invalidValue }
     let width = (pointSize.width * backingScale).rounded()
     let height = (pointSize.height * backingScale).rounded()
-    guard width >= 1, height >= 1, width <= 4096, height <= 4096, width * height <= 4096 * 2160
+    guard width >= 1, height >= 1, width <= CGFloat(CaptionTarget.maxSide),
+      height <= CGFloat(CaptionTarget.maxSide), width * height <= CGFloat(CaptionTarget.maxPixels)
     else { throw PlaybackFailure.limit }
     let videoWidth = videoSize.width * CGFloat(sarNumerator) / CGFloat(sarDenominator)
     guard videoWidth.isFinite else { throw PlaybackFailure.invalidValue }

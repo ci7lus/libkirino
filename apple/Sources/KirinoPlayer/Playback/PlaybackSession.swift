@@ -2086,6 +2086,14 @@ public actor PlaybackSession {
   private var hasEffectiveOutput: Bool {
     hasVideoOutput || audioAccepted
   }
+  public private(set) var captionOversize = CaptionOversize.reduce
+  /// Chooses whether a `.video` or `.display` caption raster over the limit is reduced
+  /// or fails. `.fixed` targets must always be within the limit.
+  public func setCaptionOversize(_ value: CaptionOversize) async {
+    guard value != captionOversize else { return }
+    captionOversize = value
+    requestCaptions(at: await output.currentTime)
+  }
   public func setCaptionResolution(_ value: CaptionResolution) async throws {
     if case .fixed(let target) = value, !target.isValid { throw PlaybackFailure.invalidValue }
     guard value != captionResolution else { return }
@@ -2231,7 +2239,7 @@ public actor PlaybackSession {
   ) async {
     let value = CaptionResolutionResolver.resolve(
       resolution: captionResolution, fit: videoFit, video: video,
-      display: captionDisplayGeometry)
+      display: captionDisplayGeometry, oversize: captionOversize)
     guard value != resolvedCaptionGeometry else { return }
     let rasterChanged = value.raster != resolvedCaptionGeometry.raster
     resolvedCaptionGeometry = value

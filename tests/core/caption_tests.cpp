@@ -246,13 +246,24 @@ static void canvas_limits_and_overflow() {
   CHECK_EQ(kirino_caption_renderer_create(nullptr, &r), KIRINO_OK);
   std::unique_ptr<KirinoCaptionRenderer, decltype(&kirino_caption_renderer_destroy)> renderer(
       r, kirino_caption_renderer_destroy);
-  for (auto size : {std::pair{0, 540}, {-1, 540}, {INT32_MAX, INT32_MAX}, {4096, 4096}}) {
+  for (auto size :
+       {std::pair{0, 540}, {-1, 540}, {INT32_MAX, INT32_MAX}, {8193, 1}, {8192, 8192}}) {
     KirinoCaptionRenderRequest request{};
     request.width = size.first;
     request.height = size.second;
     KirinoCaptionImage *image = nullptr;
     CHECK(kirino_caption_snapshot_render(r, s, &request, &image) != KIRINO_OK);
     CHECK(!image);
+  }
+  {
+    // BS8K captions render at the full 7680 x 4320 video resolution.
+    KirinoCaptionRenderRequest request{};
+    request.width = 7680;
+    request.height = 4320;
+    KirinoCaptionImage *image = nullptr;
+    CHECK_EQ(kirino_caption_snapshot_render(r, s, &request, &image), KIRINO_OK);
+    Image full(image, kirino_caption_image_release);
+    CHECK(full);
   }
   KirinoCaptionRenderRequest request{};
   request.width = 960;

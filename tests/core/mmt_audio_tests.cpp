@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "check.hpp"
+#include "decode/decoder_internal.hpp"
 #include "latm_initialization_fixture.hpp"
 #include "mmt/latm.hpp"
+#include <algorithm>
 #include <iostream>
+#include <kirino/decode.h>
 #include <memory>
 #include <optional>
+#include <set>
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
@@ -467,6 +471,327 @@ void dual_mono_selection() {
     CHECK(frame->extended_data[1] == (m == "main" ? first : second));
   }
 }
+
+// --- The public decoder over generated LOAS access units -------------------
+// Element order per channel_configuration (ISO/IEC 14496-3 Table 1.19).
+std::vector<Element> configuration_elements(unsigned configuration) {
+  switch (configuration) {
+  case 1:
+    return {{0, 0}};
+  case 2:
+    return {{1, 0}};
+  case 6:
+    return {{0, 0}, {1, 0}, {1, 1}, {3, 0}};
+  case 7:
+  case 12:
+    return {{0, 0}, {1, 0}, {1, 1}, {1, 2}, {3, 0}};
+  case 13:
+    return surround();
+  default:
+    CHECK(false);
+    return {};
+  }
+}
+
+using PublicFrame = std::unique_ptr<KirinoFrame, decltype(&kirino_frame_release)>;
+
+// One selected LATM track as the MMT demux reports it: 90 kHz time base, the
+// configuration carried in band. Access unit n is stamped n * 1920 ticks.
+struct Public {
+  KirinoTrackView track{};
+  std::unique_ptr<KirinoDecoder, decltype(&kirino_decoder_destroy)> decoder{nullptr,
+                                                                            kirino_decoder_destroy};
+
+  explicit Public(KirinoAACSelection selection = KIRINO_AAC_DEFAULT) {
+    track.id = {{1}, 1};
+    track.service = {{1}, 1};
+    track.observation = {{1}, 1};
+    track.configuration_revision = 1;
+    track.kind = KIRINO_MEDIA_AUDIO;
+    track.codec = KIRINO_CODEC_AAC_LATM;
+    track.transport.kind = KIRINO_TRANSPORT_MMT;
+    track.time_base_num = 1;
+    track.time_base_den = 90000;
+    KirinoDecodeConfig config{};
+    config.aac_selection = selection;
+    KirinoDecoder *raw = nullptr;
+    CHECK_EQ(kirino_decoder_create(&track, &config, &raw, nullptr), KIRINO_OK);
+    decoder.reset(raw);
+  }
+
+  KirinoStatus send(const std::vector<uint8_t> &bytes, int64_t unit) {
+    KirinoPacket packet;
+    packet.native = av_packet_alloc();
+    CHECK(packet.native);
+    CHECK_EQ(av_new_packet(packet.native, int(bytes.size())), 0);
+    std::copy(bytes.begin(), bytes.end(), packet.native->data);
+    auto &v = packet.view;
+    v.track = track.id;
+    v.observation = track.observation;
+    v.configuration_revision = track.configuration_revision;
+    v.codec = track.codec;
+    v.payload = packet.native->data;
+    v.payload_size = bytes.size();
+    v.pts = v.dts = {unit * 1920, 90000, 0, true};
+    v.duration = {1920, 90000, 0, true};
+    return kirino_decoder_send(decoder.get(), &packet);
+  }
+
+  // Every frame the decoder holds. Damaged blocks are counted, not returned.
+  std::vector<PublicFrame> receive(size_t *invalid = nullptr, KirinoStatus *last = nullptr) {
+    std::vector<PublicFrame> out;
+    for (;;) {
+      KirinoFrame *raw = nullptr;
+      const auto status = kirino_decoder_receive(decoder.get(), &raw);
+      if (status == KIRINO_INVALID_DATA) {
+        CHECK(invalid);
+        ++*invalid;
+        continue;
+      }
+      if (status != KIRINO_OK) {
+        if (last)
+          *last = status;
+        CHECK(status == KIRINO_AGAIN || status == KIRINO_END);
+        return out;
+      }
+      out.emplace_back(raw, kirino_frame_release);
+    }
+  }
+
+  PublicFrame one(const std::vector<uint8_t> &bytes, int64_t unit) {
+    CHECK_EQ(send(bytes, unit), KIRINO_OK);
+    auto frames = receive();
+    CHECK_EQ(frames.size(), 1u);
+    return std::move(frames.front());
+  }
+};
+
+std::vector<KirinoAudioChannel> labels(const KirinoFrame *frame) {
+  const auto &v = *kirino_frame_view(frame);
+  return {v.channel_order, v.channel_order + v.channels};
+}
+
+int64_t ticks(const KirinoTime &t) {
+  CHECK(t.valid);
+  return av_rescale_q(t.value, {1, t.timescale}, {1, 90000});
+}
+
+KirinoAudioMix mix_of(const KirinoFrame *frame) {
+  KirinoAudioMix mix{};
+  CHECK_EQ(kirino_frame_audio_mix(frame, &mix), KIRINO_OK);
+  return mix;
+}
+
+bool converts(const KirinoFrame *frame, kirino::decode::MixTarget target) {
+  const auto &v = *kirino_frame_view(frame);
+  return kirino::decode::downmix_matrix(mix_of(frame), v.channel_order, v.channels, v.audio_layout,
+                                        target)
+      .has_value();
+}
+
+constexpr KirinoAudioChannel FL = KIRINO_CHANNEL_FRONT_LEFT;
+constexpr KirinoAudioChannel FR = KIRINO_CHANNEL_FRONT_RIGHT;
+constexpr KirinoAudioChannel FC = KIRINO_CHANNEL_FRONT_CENTER;
+constexpr KirinoAudioChannel LFE = KIRINO_CHANNEL_LFE;
+constexpr KirinoAudioChannel BL = KIRINO_CHANNEL_BACK_LEFT;
+constexpr KirinoAudioChannel BR = KIRINO_CHANNEL_BACK_RIGHT;
+constexpr KirinoAudioChannel SL = KIRINO_CHANNEL_SIDE_LEFT;
+constexpr KirinoAudioChannel SR = KIRINO_CHANNEL_SIDE_RIGHT;
+constexpr KirinoAudioChannel FLC = KIRINO_CHANNEL_FRONT_LEFT_OF_CENTER;
+constexpr KirinoAudioChannel FRC = KIRINO_CHANNEL_FRONT_RIGHT_OF_CENTER;
+constexpr KirinoAudioChannel BC = KIRINO_CHANNEL_BACK_CENTER;
+constexpr KirinoAudioChannel TC = KIRINO_CHANNEL_TOP_CENTER;
+constexpr KirinoAudioChannel TFL = KIRINO_CHANNEL_TOP_FRONT_LEFT;
+constexpr KirinoAudioChannel TFC = KIRINO_CHANNEL_TOP_FRONT_CENTER;
+constexpr KirinoAudioChannel TFR = KIRINO_CHANNEL_TOP_FRONT_RIGHT;
+constexpr KirinoAudioChannel TBL = KIRINO_CHANNEL_TOP_BACK_LEFT;
+constexpr KirinoAudioChannel TBC = KIRINO_CHANNEL_TOP_BACK_CENTER;
+constexpr KirinoAudioChannel TBR = KIRINO_CHANNEL_TOP_BACK_RIGHT;
+constexpr KirinoAudioChannel LFE2 = KIRINO_CHANNEL_LFE2;
+constexpr KirinoAudioChannel TSL = KIRINO_CHANNEL_TOP_SIDE_LEFT;
+constexpr KirinoAudioChannel TSR = KIRINO_CHANNEL_TOP_SIDE_RIGHT;
+constexpr KirinoAudioChannel BFC = KIRINO_CHANNEL_BOTTOM_FRONT_CENTER;
+constexpr KirinoAudioChannel BFL = KIRINO_CHANNEL_BOTTOM_FRONT_LEFT;
+constexpr KirinoAudioChannel BFR = KIRINO_CHANNEL_BOTTOM_FRONT_RIGHT;
+
+struct Expected {
+  unsigned configuration;
+  KirinoAudioLayout layout;
+  std::vector<KirinoAudioChannel> order;
+  bool surround, stereo; // Explicit downmix available to 5.1 / stereo.
+};
+
+const std::vector<Expected> &expected_layouts() {
+  static const std::vector<Expected> value{
+      {1, KIRINO_LAYOUT_MONO, {FC}, false, false},
+      {2, KIRINO_LAYOUT_STEREO, {FL, FR}, false, false},
+      {6, KIRINO_LAYOUT_5_1_BACK, {FL, FR, FC, LFE, BL, BR}, false, true},
+      // ISO/IEC 14496-3 configuration 12: C, L/R, Ls/Rs, Lrs/Rrs, LFE.
+      {12, KIRINO_LAYOUT_CUSTOM, {FL, FR, FC, LFE, BL, BR, SL, SR}, false, false},
+      // Configuration 7 is 7.1(wide) in ISO/IEC 14496-3, but the FFmpeg AAC
+      // decoder below FF_COMPLIANCE_STRICT reads its second front pair as
+      // sides, giving the configuration 12 labels. Neither 7.1 form is an
+      // ARIB layout; both are reported as custom and have no downmix.
+      {7, KIRINO_LAYOUT_CUSTOM, {FL, FR, FC, LFE, BL, BR, SL, SR}, false, false},
+      // ARIB 22.2 in the decoder's output order (FFmpeg 22.2 layout).
+      {13,
+       KIRINO_LAYOUT_22_2,
+       {FL,  FR,  FC,  LFE, BL,  BR,  FLC,  FRC, BC,  SL,  SR,  TC,
+        TFL, TFC, TFR, TBL, TBC, TBR, LFE2, TSL, TSR, BFC, BFL, BFR},
+       true,
+       true},
+  };
+  return value;
+}
+
+void check_layout(const KirinoFrame *frame, const Expected &e) {
+  const auto &v = *kirino_frame_view(frame);
+  CHECK_EQ(v.kind, KIRINO_MEDIA_AUDIO);
+  CHECK_EQ(v.sample_rate, 48000);
+  CHECK_EQ(v.sample_count, 1024);
+  CHECK_EQ(v.channels, int(e.order.size()));
+  CHECK_EQ(v.plane_count, e.order.size());
+  CHECK_EQ(v.audio_layout, e.layout);
+  CHECK(labels(frame) == e.order);
+  CHECK_EQ(converts(frame, kirino::decode::MixTarget::surround), e.surround);
+  CHECK_EQ(converts(frame, kirino::decode::MixTarget::stereo), e.stereo);
+}
+
+// Each broadcast configuration decodes through the public decoder with its
+// layout class and per-channel labels; 7.1 is reported, never downmixed.
+void public_layouts_and_channel_labels() {
+  for (const auto &e : expected_layouts()) {
+    Public p;
+    auto frame = p.one(loas({e.configuration}, configuration_elements(e.configuration)), 0);
+    check_layout(frame.get(), e);
+    CHECK_EQ(ticks(kirino_frame_view(frame.get())->pts), 0);
+  }
+}
+
+// Dual mono (two SCEs under a PCE) through the public selection.
+void public_dual_mono_selection() {
+  for (auto selection : {KIRINO_AAC_DEFAULT, KIRINO_AAC_MAIN, KIRINO_AAC_SUB}) {
+    Public p(selection);
+    auto frame = p.one(loas({0, two_sce}, {{0, 0}, {0, 1}}), 0);
+    const auto &v = *kirino_frame_view(frame.get());
+    CHECK_EQ(v.audio_layout, KIRINO_LAYOUT_STEREO);
+    CHECK(labels(frame.get()) == (std::vector<KirinoAudioChannel>{FL, FR}));
+    const auto *native = frame->native;
+    CHECK(native->buf[0] && native->buf[1]);
+    const auto *main = native->buf[0]->data, *sub = native->buf[1]->data;
+    CHECK(v.planes[0].data == (selection == KIRINO_AAC_SUB ? sub : main));
+    CHECK(v.planes[1].data == (selection == KIRINO_AAC_MAIN ? main : sub));
+  }
+}
+
+// One decoder follows in-band configuration changes; each change starts a
+// new format_id with the default mix of the new layout, equal blocks keep the
+// format and the mix revision.
+void public_configuration_changes() {
+  Public p;
+  const auto &all = expected_layouts();
+  std::vector<const Expected *> sequence;
+  for (unsigned c : {1u, 2u, 6u, 13u, 12u, 2u})
+    sequence.push_back(
+        &*std::find_if(all.begin(), all.end(), [&](auto &e) { return e.configuration == c; }));
+  int64_t unit = 0;
+  uint64_t format = 0, revision = 0;
+  std::set<uint64_t> formats;
+  for (const auto *e : sequence) {
+    for (int repeat = 0; repeat < 2; ++repeat, ++unit) {
+      auto frame = p.one(loas({e->configuration}, configuration_elements(e->configuration)), unit);
+      check_layout(frame.get(), *e);
+      const auto &v = *kirino_frame_view(frame.get());
+      CHECK_EQ(ticks(v.pts), unit * 1920);
+      CHECK(!v.pts_estimated);
+      const auto mix = mix_of(frame.get());
+      CHECK_EQ(mix.surround_origin, KIRINO_MIX_DEFAULT);
+      if (repeat) {
+        CHECK_EQ(v.format_id, format);
+        CHECK_EQ(mix.revision, revision);
+      } else {
+        CHECK(v.format_id != format);
+      }
+      format = v.format_id;
+      revision = mix.revision;
+      formats.insert(format);
+    }
+  }
+  // Returning to stereo is a new format instance, not the earlier one.
+  CHECK_EQ(formats.size(), sequence.size());
+}
+
+// Lost access units leave a gap in presentation time and are not filled; a
+// damaged block is reported as recoverable and publishes nothing.
+void public_access_unit_loss() {
+  Public p;
+  const auto stereo = configuration_elements(2);
+  std::vector<int64_t> pts;
+  size_t invalid = 0;
+  auto collect = [&] {
+    for (auto &frame : p.receive(&invalid)) {
+      const auto &v = *kirino_frame_view(frame.get());
+      CHECK_EQ(v.channels, 2);
+      CHECK(!v.pts_estimated);
+      pts.push_back(ticks(v.pts));
+    }
+  };
+  // Units 4 and 5 never arrive; unit 6 follows the gap undamaged.
+  for (int64_t unit : {0, 1, 2, 3, 6}) {
+    CHECK_EQ(p.send(loas({2}, stereo), unit), KIRINO_OK);
+    collect();
+  }
+  // Unit 7 is cut inside a channel pair element.
+  const auto damaged = p.send(loas({2, two_sce, 0, true}, stereo), 7);
+  if (damaged == KIRINO_INVALID_DATA)
+    ++invalid;
+  else
+    CHECK_EQ(damaged, KIRINO_OK);
+  collect();
+  CHECK_EQ(invalid, 1u);
+  for (int64_t unit : {8, 9, 10}) {
+    CHECK_EQ(p.send(loas({2}, stereo), unit), KIRINO_OK);
+    collect();
+  }
+  CHECK(pts == (std::vector<int64_t>{0, 1920, 3840, 5760, 11520, 15360, 17280, 19200}));
+  CHECK_EQ(invalid, 1u);
+}
+
+// End of stream: every sent block is delivered before END, with no extra or
+// held-back tail frame, and the decoder refuses input until reset.
+void public_tail_is_drained() {
+  for (unsigned configuration : {2u, 13u}) {
+    Public p;
+    const auto elements = configuration_elements(configuration);
+    std::vector<PublicFrame> frames;
+    for (int64_t unit = 0; unit < 5; ++unit) {
+      CHECK_EQ(p.send(loas({configuration}, elements), unit), KIRINO_OK);
+      for (auto &frame : p.receive())
+        frames.push_back(std::move(frame));
+    }
+    KirinoStatus drained = KIRINO_AGAIN;
+    for (int attempt = 0; drained == KIRINO_AGAIN; ++attempt) {
+      CHECK_LE(attempt, 4);
+      drained = kirino_decoder_drain(p.decoder.get());
+      for (auto &frame : p.receive())
+        frames.push_back(std::move(frame));
+    }
+    CHECK_EQ(drained, KIRINO_OK);
+    KirinoStatus last = KIRINO_OK;
+    CHECK(p.receive(nullptr, &last).empty());
+    CHECK_EQ(last, KIRINO_END);
+    CHECK_EQ(frames.size(), 5u);
+    int64_t samples = 0;
+    for (size_t n = 0; n < frames.size(); ++n) {
+      const auto &v = *kirino_frame_view(frames[n].get());
+      CHECK_EQ(ticks(v.pts), int64_t(n) * 1920);
+      CHECK_EQ(v.channels, configuration == 2 ? 2 : 24);
+      samples += v.sample_count;
+    }
+    CHECK_EQ(samples, 5 * 1024);
+    CHECK_EQ(p.send(loas({configuration}, elements), 5), KIRINO_END);
+  }
+}
 } // namespace
 
 int main() {
@@ -480,7 +805,13 @@ int main() {
     equal_rate_configuration_zero_change();
     in_block_pce_does_not_reconfigure();
     dual_mono_selection();
-    std::cout << "PASS AAC-LATM element observation, configuration change and dual mono\n";
+    public_layouts_and_channel_labels();
+    public_dual_mono_selection();
+    public_configuration_changes();
+    public_access_unit_loss();
+    public_tail_is_drained();
+    std::cout << "PASS AAC-LATM element observation, layouts and labels, configuration change, "
+                 "dual mono, loss and tail\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

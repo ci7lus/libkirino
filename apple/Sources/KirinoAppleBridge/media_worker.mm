@@ -2497,8 +2497,6 @@ extern "C" KirinoStatus kirino_apple_worker_step(KirinoAppleWorker *worker,
     worker->failure = {};
     worker->limit = {};
     auto status = kirino::api::boundary([&] { return worker->step(*demand); });
-    if (status == KIRINO_LIMIT)
-      worker->exceed(KIRINO_APPLE_BUDGET_DEMUX, KIRINO_MEDIA_UNKNOWN);
     if (status == KIRINO_END && worker->byte_target &&
         worker->seek_start.kind == KIRINO_APPLE_SEEK_PENDING)
       worker->seek_start.kind = KIRINO_APPLE_SEEK_END;
@@ -2508,8 +2506,11 @@ extern "C" KirinoStatus kirino_apple_worker_step(KirinoAppleWorker *worker,
     worker->view(*out);
     out->did_work = worker->work_revision != before_work;
     out->failure = worker->failure;
-    out->failure.limit = status == KIRINO_LIMIT ? worker->limit : KirinoAppleLimitDetail{};
-    return kirino_apple_record_step_failure(status, metadata, &out->failure);
+    const auto result = kirino_apple_record_step_failure(status, metadata, &out->failure);
+    if (result == KIRINO_LIMIT)
+      worker->exceed(KIRINO_APPLE_BUDGET_DEMUX, KIRINO_MEDIA_UNKNOWN);
+    out->failure.limit = result == KIRINO_LIMIT ? worker->limit : KirinoAppleLimitDetail{};
+    return result;
   });
   if (!out->failure.metadata_valid)
     out->failure.primary_status = result;

@@ -77,6 +77,8 @@ import UniformTypeIdentifiers
     var pipStatus = "unavailable"
     var pipIsPossible = false
     var automaticPiP = true
+    /// Off shows PiP without captions, at the cost of normal playback.
+    var pipCaptions = true
     private var sceneIsActive = true
     private var preparingPiPOperation: UUID?
     var audioStatus = "inactive"
@@ -295,6 +297,12 @@ import UniformTypeIdentifiers
       presentation.cancel()
       performance.cancel()
     }
+    #if os(iOS)
+      if CommandLine.arguments.contains("--pip-captions-off") {
+        pipCaptions = false
+        await session.setPictureInPictureCaptions(.off)
+      }
+    #endif
     if let flag = CommandLine.arguments.firstIndex(of: "--sample-fixture"),
       flag + 1 < CommandLine.arguments.count
     {
@@ -549,6 +557,10 @@ struct PlayerView: View {
             Toggle("Automatic PiP", isOn: $model.automaticPiP)
               .onChange(of: model.automaticPiP) { _, _ in
                 Task { await model.automaticPiPChanged() }
+              }
+            Toggle("PiP captions", isOn: $model.pipCaptions)
+              .onChange(of: model.pipCaptions) { _, on in
+                Task { await model.session?.setPictureInPictureCaptions(on ? .burnedIn : .off) }
               }
             Button("Declare multichannel") {
               do { try model.audioSession?.configureMultichannel(true) } catch {

@@ -119,6 +119,39 @@ final class SDRDisplayMappingTests: XCTestCase, @unchecked Sendable {
     withExtendedLifetime(held) {}
   }
 
+  func testSurfaceStillReadElsewhereIsNotReused() async throws {
+    let width = 640
+    let height = 360
+    let converter = SDRDisplayConverter(maxBytes: 2 * width * height * 3 / 2)
+    var first: CMSampleBuffer? = try await converter.convert(
+      DisplaySample(sample: hlgSample(width: width, height: height))
+    ).sample
+    let second = try await converter.convert(
+      DisplaySample(sample: hlgSample(width: width, height: height))
+    ).sample
+    XCTAssertTrue(
+      CMSampleBufferGetFormatDescription(try XCTUnwrap(first))
+        === CMSampleBufferGetFormatDescription(second), "one format description is reused")
+    let surface = try XCTUnwrap(
+      CMSampleBufferGetImageBuffer(try XCTUnwrap(first)).flatMap { CVPixelBufferGetIOSurface($0) }
+    ).takeUnretainedValue()
+    IOSurfaceIncrementUseCount(surface)
+    first = nil
+    do {
+      _ = try await converter.convert(
+        DisplaySample(sample: hlgSample(width: width, height: height)))
+      XCTFail("a surface a compositor still reads was handed out")
+    } catch {
+      XCTAssertEqual(error as? SDRDisplayConverter.Failure, .busy)
+    }
+    IOSurfaceDecrementUseCount(surface)
+    let reused = try await converter.convert(
+      DisplaySample(sample: hlgSample(width: width, height: height))
+    ).sample
+    XCTAssertEqual(surfaceID(reused), IOSurfaceGetID(surface))
+    withExtendedLifetime((first, second)) {}
+  }
+
   func testTooSmallBudgetIsUnavailable() async throws {
     let converter = SDRDisplayConverter(maxBytes: 64 * 48)
     do {

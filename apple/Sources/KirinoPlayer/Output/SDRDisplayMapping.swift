@@ -33,7 +33,7 @@ struct DisplaySample: @unchecked Sendable {
   let sample: CMSampleBuffer
 }
 
-/// Maps HLG samples for an SDR screen into pooled 8-bit SDR buffers. Each mapped
+/// Maps HLG samples for an SDR screen into a ring of 8-bit SDR surfaces. Each mapped
 /// surface records the IOSurface ID of its source so that display observation still
 /// identifies the original sample.
 final class SDRDisplayConverter: @unchecked Sendable {
@@ -45,9 +45,19 @@ final class SDRDisplayConverter: @unchecked Sendable {
   /// The renderer held at most 8 queued frames while paused (measured at 1080p, 4K
   /// and 8K); with the displayed and the in-flight frame that is 10 buffers.
   static let maxBuffers = 10
+
+  /// A surface whose textures are made once. Each frame wraps it in a new pixel buffer;
+  /// a live pixel buffer and a compositor reading the surface both raise its IOSurface
+  /// use count, and the textures do not, so a use count of zero means the slot is free.
+  private struct Slot {
+    let surface: IOSurface
+    let planes: HLGToSDRMapper.Planes
+  }
+
   private let maxBytes: Int
   private let lock = NSLock()
-  private var pool: (width: Int, height: Int, pool: CVPixelBufferPool, count: Int)?
+  private var ring: (width: Int, height: Int, count: Int, slots: [Slot])?
+  private var description: CMVideoFormatDescription?
   init(maxBytes: Int) { self.maxBytes = maxBytes }
 
   static func isHLG(_ sample: CMSampleBuffer) -> Bool {
@@ -61,13 +71,14 @@ final class SDRDisplayConverter: @unchecked Sendable {
     guard let source = CMSampleBufferGetImageBuffer(sample),
       let sourceSurface = CVPixelBufferGetIOSurface(source)?.takeUnretainedValue()
     else { throw Failure.unavailable(.gpuFailure) }
-    let destination = try buffer(
-      width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source))
     let mapper: HLGToSDRMapper
     do { mapper = try HLGToSDRMapper.shared() } catch {
       throw Failure.unavailable(.gpuUnavailable)
     }
-    do { try await mapper.map(source, into: destination) } catch {
+    let (destination, planes) = try lease(
+      width: CVPixelBufferGetWidth(source), height: CVPixelBufferGetHeight(source),
+      mapper: mapper)
+    do { try await mapper.map(source, into: destination, planes: planes) } catch {
       throw Failure.unavailable(.gpuFailure)
     }
     guard let surface = CVPixelBufferGetIOSurface(destination)?.takeUnretainedValue() else {
@@ -75,52 +86,77 @@ final class SDRDisplayConverter: @unchecked Sendable {
     }
     IOSurfaceSetValue(
       surface, Self.sourceSurfaceKey, NSNumber(value: IOSurfaceGetID(sourceSurface)))
-    return DisplaySample(sample: try Self.sample(destination, timedLike: sample))
+    return DisplaySample(sample: try mappedSample(destination, timedLike: sample))
   }
 
-  private func buffer(width: Int, height: Int) throws -> CVPixelBuffer {
-    let entry = try lock.withLock { () throws -> (CVPixelBufferPool, Int) in
-      if let pool, pool.width == width, pool.height == height {
-        return (pool.pool, pool.count)
+  private func lease(width: Int, height: Int, mapper: HLGToSDRMapper) throws
+    -> (CVPixelBuffer, HLGToSDRMapper.Planes)
+  {
+    // The wrapper is made under the lock so that the slot is in use before another
+    // conversion looks for a free one.
+    try lock.withLock { () throws -> (CVPixelBuffer, HLGToSDRMapper.Planes) in
+      if ring?.width != width || ring?.height != height {
+        let bytes = width * height * 3 / 2
+        let count = min(Self.maxBuffers, maxBytes / max(1, bytes))
+        guard count >= 2 else { throw Failure.unavailable(.resourceLimit) }
+        ring = (width, height, count, [])
+        description = nil
       }
-      let bytes = width * height * 3 / 2
-      let count = min(Self.maxBuffers, maxBytes / max(1, bytes))
-      guard count >= 2 else { throw Failure.unavailable(.resourceLimit) }
-      var created: CVPixelBufferPool?
-      let attributes: [CFString: Any] = [
-        kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-        kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: height,
-        kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
-        kCVPixelBufferMetalCompatibilityKey: true,
-      ]
+      let slot: Slot
+      if let free = ring!.slots.first(where: { IOSurfaceGetUseCount($0.surface) == 0 }) {
+        slot = free
+      } else {
+        guard ring!.slots.count < ring!.count else { throw Failure.busy }
+        slot = try Self.slot(width: width, height: height, mapper: mapper)
+        ring!.slots.append(slot)
+      }
+      var created: Unmanaged<CVPixelBuffer>?
       guard
-        CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &created)
-          == kCVReturnSuccess, let created
+        CVPixelBufferCreateWithIOSurface(nil, slot.surface, nil, &created)
+          == kCVReturnSuccess,
+        let pixel = created?.takeRetainedValue()
       else { throw Failure.unavailable(.resourceLimit) }
-      pool = (width, height, created, count)
-      return (created, count)
+      return (pixel, slot.planes)
     }
-    var pixel: CVPixelBuffer?
-    let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
-      nil, entry.0, [kCVPixelBufferPoolAllocationThresholdKey: entry.1] as CFDictionary,
-      &pixel)
-    if status == kCVReturnWouldExceedAllocationThreshold { throw Failure.busy }
-    guard status == kCVReturnSuccess, let pixel else {
-      throw Failure.unavailable(.resourceLimit)
-    }
-    return pixel
   }
 
-  private static func sample(_ pixel: CVPixelBuffer, timedLike original: CMSampleBuffer) throws
+  private static func slot(width: Int, height: Int, mapper: HLGToSDRMapper) throws -> Slot {
+    var pixel: CVPixelBuffer?
+    let attributes: [CFString: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+      kCVPixelBufferMetalCompatibilityKey: true,
+    ]
+    guard
+      CVPixelBufferCreate(
+        nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        attributes as CFDictionary, &pixel) == kCVReturnSuccess,
+      let pixel, let surface = CVPixelBufferGetIOSurface(pixel)?.takeUnretainedValue()
+    else { throw Failure.unavailable(.resourceLimit) }
+    do { return Slot(surface: surface, planes: try mapper.planes(of: pixel)) } catch {
+      throw Failure.unavailable(.gpuFailure)
+    }
+  }
+
+  private func mappedSample(_ pixel: CVPixelBuffer, timedLike original: CMSampleBuffer) throws
     -> CMSampleBuffer
   {
-    var description: CMVideoFormatDescription?
+    let description = try lock.withLock { () throws -> CMVideoFormatDescription in
+      if let description,
+        CMVideoFormatDescriptionMatchesImageBuffer(description, imageBuffer: pixel)
+      {
+        return description
+      }
+      var made: CMVideoFormatDescription?
+      guard
+        CMVideoFormatDescriptionCreateForImageBuffer(
+          allocator: nil, imageBuffer: pixel, formatDescriptionOut: &made) == noErr,
+        let made
+      else { throw Failure.unavailable(.gpuFailure) }
+      description = made
+      return made
+    }
     var timing = CMSampleTimingInfo()
-    guard
-      CMVideoFormatDescriptionCreateForImageBuffer(
-        allocator: nil, imageBuffer: pixel, formatDescriptionOut: &description) == noErr,
-      let description,
-      CMSampleBufferGetSampleTimingInfo(original, at: 0, timingInfoOut: &timing) == noErr
+    guard CMSampleBufferGetSampleTimingInfo(original, at: 0, timingInfoOut: &timing) == noErr
     else { throw Failure.unavailable(.gpuFailure) }
     var result: CMSampleBuffer?
     guard

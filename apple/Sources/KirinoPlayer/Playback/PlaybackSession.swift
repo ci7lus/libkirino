@@ -2118,6 +2118,37 @@ public actor PlaybackSession {
   private func mapsForDisplay(_ sample: CMSampleBuffer) -> Bool {
     sdrDisplayMappingState == .active && SDRDisplayConverter.isHLG(sample)
   }
+  /// Mapping starts when HLG video enters pending, so the pump hands over a finished
+  /// frame. Waiting for each mapping in the pump stalled pending and the decoder behind
+  /// it: 8K fell from 57 to about 42 displayed frames per second.
+  private var displayForms: [(media: OwnedMedia, task: Task<DisplaySample?, Never>)] = []
+  private static let maxPrefetchedDisplayForms = 2
+  private func prefetchDisplayForm(_ media: OwnedMedia) {
+    displayForms.removeAll { !pending.contains($0.media) }
+    guard media.kind == .video, mapsForDisplay(media.sample),
+      displayForms.count < Self.maxPrefetchedDisplayForms
+    else { return }
+    let converter = sdrDisplayConverter
+    let sample = DisplaySample(sample: media.sample)
+    displayForms.append((media, Task { try? await converter.convert(sample) }))
+  }
+  private func enqueueMapped(_ media: OwnedMedia) async -> EnqueueResult {
+    guard let index = displayForms.firstIndex(where: { $0.media === media }) else {
+      return await output.enqueueNormalVideo(
+        media.sample, epoch: epoch, revision: media.videoRevision)
+    }
+    let task = displayForms.remove(at: index).task
+    guard let mapped = await task.value else {
+      return await output.enqueueNormalVideo(
+        media.sample, epoch: epoch, revision: media.videoRevision)
+    }
+    let result = await output.enqueueVideo(
+      mapped.sample, output: .normal, epoch: epoch, revision: media.videoRevision)
+    if result == .backpressure, mapsForDisplay(media.sample) {
+      displayForms.insert((media, Task { mapped }), at: 0)
+    }
+    return result
+  }
   private func sdrDisplayFailed(_ reason: SDRDisplayMappingUnavailable) async {
     sdrDisplayFailure = reason
     await reconcileSDRDisplay()
@@ -2131,6 +2162,7 @@ public actor PlaybackSession {
     let wasActive = sdrDisplayMappingState == .active
     sdrDisplayMappingState = next
     guard (next == .active) != wasActive else { return }
+    displayForms.removeAll()
     let converter = next == .active ? sdrDisplayConverter : nil
     let token = generation
     await output.setSDRDisplayFailureHandler { [weak self] reason in
@@ -4076,6 +4108,7 @@ public actor PlaybackSession {
         return false
       }
       pending.append(media, deferredPiP: deferredPiP)
+      prefetchDisplayForm(media)
       if seeking != nil {
         await finishSeekIfReady()
       } else {
@@ -4554,8 +4587,7 @@ public actor PlaybackSession {
           media.sample, epoch: epoch, revision: media.audioRevision,
           maxCopyBytes: media.audioCopyBytes)
       } else if mapsForDisplay(media.sample) {
-        result = await output.enqueueNormalVideo(
-          media.sample, epoch: epoch, revision: media.videoRevision)
+        result = await enqueueMapped(media)
       } else {
         result = await output.enqueueVideo(
           media.sample, output: .normal, epoch: epoch, revision: media.videoRevision)

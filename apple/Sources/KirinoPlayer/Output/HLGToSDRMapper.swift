@@ -71,9 +71,38 @@ final class HLGToSDRMapper: @unchecked Sendable {
     Self.tagSDR(destination, from: source)
   }
 
+  /// Textures for a buffer that is mapped into again and again. Making them once saves
+  /// the kernel work of making the surface GPU-resident at every submission; they keep
+  /// the surface in use for as long as they live.
+  struct Planes: @unchecked Sendable {
+    fileprivate let textures: [any MTLTexture]
+  }
+  func planes(of pixel: CVPixelBuffer) throws -> Planes {
+    guard let surface = CVPixelBufferGetIOSurface(pixel)?.takeUnretainedValue(),
+      let coding = YUVCoding(CVPixelBufferGetPixelFormatType(pixel))
+    else { throw HLGMappingFailure.unsupportedPixelFormat }
+    return Planes(
+      textures: try (0..<2).map { plane in
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+          pixelFormat: plane == 0
+            ? (coding.ten ? .r16Unorm : .r8Unorm) : (coding.ten ? .rg16Unorm : .rg8Unorm),
+          width: CVPixelBufferGetWidthOfPlane(pixel, plane),
+          height: CVPixelBufferGetHeightOfPlane(pixel, plane), mipmapped: false)
+        descriptor.usage = [.shaderRead, .shaderWrite]
+        descriptor.storageMode = .shared
+        guard
+          let texture = device.makeTexture(
+            descriptor: descriptor, iosurface: surface, plane: plane)
+        else { throw HLGMappingFailure.gpuFailure }
+        return texture
+      })
+  }
+
   /// Waits for the GPU without holding a thread.
-  func map(_ source: CVPixelBuffer, into destination: CVPixelBuffer) async throws {
-    let (command, textures) = try encode(source, into: destination)
+  func map(_ source: CVPixelBuffer, into destination: CVPixelBuffer, planes: Planes? = nil)
+    async throws
+  {
+    let (command, textures) = try encode(source, into: destination, planes: planes)
     let completed = await withCheckedContinuation { continuation in
       command.addCompletedHandler { continuation.resume(returning: $0.status == .completed) }
       command.commit()
@@ -95,9 +124,9 @@ final class HLGToSDRMapper: @unchecked Sendable {
     }
   }
 
-  private func encode(_ source: CVPixelBuffer, into destination: CVPixelBuffer) throws
-    -> (any MTLCommandBuffer, PlaneTextures)
-  {
+  private func encode(
+    _ source: CVPixelBuffer, into destination: CVPixelBuffer, planes prepared: Planes? = nil
+  ) throws -> (any MTLCommandBuffer, PlaneTextures) {
     guard let input = YUVCoding(CVPixelBufferGetPixelFormatType(source)),
       let output = YUVCoding(CVPixelBufferGetPixelFormatType(destination)),
       CVPixelBufferGetWidth(destination) == CVPixelBufferGetWidth(source),
@@ -124,11 +153,12 @@ final class HLGToSDRMapper: @unchecked Sendable {
       planes.references.append(reference)
       return texture
     }
-    let textures = try [
-      texture(source, plane: 0, ten: input.ten), texture(source, plane: 1, ten: input.ten),
-      texture(destination, plane: 0, ten: output.ten),
-      texture(destination, plane: 1, ten: output.ten),
-    ]
+    let textures =
+      try [texture(source, plane: 0, ten: input.ten), texture(source, plane: 1, ten: input.ten)]
+      + (try prepared?.textures ?? [
+        texture(destination, plane: 0, ten: output.ten),
+        texture(destination, plane: 1, ten: output.ten),
+      ])
     guard let command = queue.makeCommandBuffer(),
       let encoder = command.makeComputeCommandEncoder()
     else { throw HLGMappingFailure.gpuFailure }

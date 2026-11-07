@@ -6,6 +6,8 @@ struct PlaybackLimits: Sendable {
   let maxPiPInFlight = 2
   let maxPiPPending = 1
   let maxPiPYUVBytes = 2 * Int(kirino_video_default_limits().max_image_bytes)
+  /// Pooled 8-bit buffers mapped for an SDR screen: ten at 4K, seven at 8K.
+  let maxSDRDisplayBytes: Int
   let maxPiPRetainedFrames = 8
   let maxCaptionGPUBytes = 128 * 1024 * 1024
   let maxMediaBytes: Int
@@ -61,8 +63,10 @@ struct PlaybackLimits: Sendable {
     maxPrepareMilliseconds: UInt32 = 60000, maxRecoveryMilliseconds: UInt32 = 5000,
     maxRecoveryBytes: UInt64 = 8 * 1024 * 1024,
     maxRetainedOutputFrames: Int = 256,
-    maxRetainedOutputBytes: Int = 3 * Int(kirino_video_default_limits().max_image_bytes)
+    maxRetainedOutputBytes: Int = 3 * Int(kirino_video_default_limits().max_image_bytes),
+    maxSDRDisplayBytes: Int = 384 * 1024 * 1024
   ) {
+    self.maxSDRDisplayBytes = maxSDRDisplayBytes
     precondition(
       maxCaptionDocumentBytes > 0 && maxCaptionSnapshots > 0 && maxCaptionImageBytes > 0
         && maxCaptionImages > 0)

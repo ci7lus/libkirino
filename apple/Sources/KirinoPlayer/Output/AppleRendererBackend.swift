@@ -293,6 +293,7 @@ struct DisplayedFrameReuse {
     if !time.isValid && Float(CMTimebaseGetRate(synchronizer.timebase)) == Float(rate) { return }
     synchronizer.setRate(Float(rate), time: time)
   }
+  var normalVideoReady: Bool { video.isReadyForMoreMediaData }
   func enqueueVideo(_ sample: CMSampleBuffer, output: CaptionOutputID) -> EnqueueResult {
     guard let video = output == .normal ? video : pip else { return .stale }
     switch state(of: video) {

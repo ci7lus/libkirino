@@ -2,11 +2,16 @@
 #include <metal_stdlib>
 using namespace metal;
 
-struct HLGToSDRParameters {
+struct YUVCoding {
     float codeScale;
     float multiplier;
     float maximum;
     uint full;
+};
+
+struct HLGToSDRParameters {
+    YUVCoding source;
+    YUVCoding destination;
 };
 
 static float hlg_inverse_oetf(float e) {
@@ -46,24 +51,29 @@ kernel void hlg_to_sdr(texture2d<float, access::read> sourceY [[texture(0)]],
                        constant HLGToSDRParameters &p [[buffer(0)]],
                        uint2 position [[thread_position_in_grid]]) {
     if (position.x >= sourceUV.get_width() || position.y >= sourceUV.get_height()) return;
-    const float m = p.multiplier;
-    const float lumaOffset = p.full ? 0.0f : 16.0f * m;
-    const float lumaRange = p.full ? p.maximum : 219.0f * m;
-    const float chromaRange = p.full ? p.maximum : 224.0f * m;
-    float2 chroma = (sourceUV.read(position).rg * p.codeScale - 128.0f * m) / chromaRange;
+    const YUVCoding in = p.source, out = p.destination;
+    const float lumaOffset = in.full ? 0.0f : 16.0f * in.multiplier;
+    const float lumaRange = in.full ? in.maximum : 219.0f * in.multiplier;
+    const float chromaRange = in.full ? in.maximum : 224.0f * in.multiplier;
+    const float outLumaOffset = out.full ? 0.0f : 16.0f * out.multiplier;
+    const float outLumaRange = out.full ? out.maximum : 219.0f * out.multiplier;
+    const float outChromaRange = out.full ? out.maximum : 224.0f * out.multiplier;
+    float2 chroma =
+        (sourceUV.read(position).rg * in.codeScale - 128.0f * in.multiplier) / chromaRange;
     float3 sum = 0;
     float count = 0;
     for (uint dy = 0; dy < 2; ++dy) {
         for (uint dx = 0; dx < 2; ++dx) {
             uint2 pixel = position * 2 + uint2(dx, dy);
             if (pixel.x >= sourceY.get_width() || pixel.y >= sourceY.get_height()) continue;
-            float luma = (sourceY.read(pixel).r * p.codeScale - lumaOffset) / lumaRange;
+            float luma = (sourceY.read(pixel).r * in.codeScale - lumaOffset) / lumaRange;
             float r = luma + 2.0f * (1.0f - 0.2627f) * chroma.y;
             float b = luma + 2.0f * (1.0f - 0.0593f) * chroma.x;
             float g = (luma - 0.2627f * r - 0.0593f * b) / 0.6780f;
             float3 mapped = hlg_to_sdr(max(float3(r, g, b), 0.0f));
-            float code = dot(mapped, float3(0.2126f, 0.7152f, 0.0722f)) * lumaRange + lumaOffset;
-            destinationY.write(float4(clamp(round(code), 0.0f, p.maximum) / p.codeScale), pixel);
+            float code =
+                dot(mapped, float3(0.2126f, 0.7152f, 0.0722f)) * outLumaRange + outLumaOffset;
+            destinationY.write(float4(clamp(round(code), 0.0f, out.maximum) / out.codeScale), pixel);
             sum += mapped;
             count += 1;
         }
@@ -72,6 +82,7 @@ kernel void hlg_to_sdr(texture2d<float, access::read> sourceY [[texture(0)]],
     float y = dot(average, float3(0.2126f, 0.7152f, 0.0722f));
     float2 difference = float2((average.b - y) / (2.0f * (1.0f - 0.0722f)),
                                (average.r - y) / (2.0f * (1.0f - 0.2126f)));
-    float2 code = clamp(round(difference * chromaRange + 128.0f * m), 0.0f, p.maximum);
-    destinationUV.write(float4(code / p.codeScale, 0, 0), position);
+    float2 code = clamp(
+        round(difference * outChromaRange + 128.0f * out.multiplier), 0.0f, out.maximum);
+    destinationUV.write(float4(code / out.codeScale, 0, 0), position);
 }

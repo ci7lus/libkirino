@@ -18,8 +18,11 @@ final class CaptionDisplayRegistration: @unchecked Sendable {
   private var sequence: UInt64 = 0
   private var revision: UInt64 = 0
   private var geometry: CaptionDisplayGeometry?
-  var snapshot: (revision: UInt64, geometry: CaptionDisplayGeometry?) {
-    lock.withLock { (revision, geometry) }
+  private var dynamicRange = DisplayDynamicRange.unknown
+  var snapshot:
+    (revision: UInt64, geometry: CaptionDisplayGeometry?, dynamicRange: DisplayDynamicRange)
+  {
+    lock.withLock { (revision, geometry, dynamicRange) }
   }
   func reserve() -> UInt64 {
     lock.withLock {
@@ -27,6 +30,7 @@ final class CaptionDisplayRegistration: @unchecked Sendable {
       token = serial
       sequence = 0
       geometry = nil
+      dynamicRange = .unknown
       revision &+= 1
       return serial
     }
@@ -36,17 +40,20 @@ final class CaptionDisplayRegistration: @unchecked Sendable {
       guard token == value else { return false }
       token = nil
       geometry = nil
+      dynamicRange = .unknown
       revision &+= 1
       return true
     }
   }
   @discardableResult func publish(
-    token value: UInt64, sequence next: UInt64, geometry valueGeometry: CaptionDisplayGeometry?
+    token value: UInt64, sequence next: UInt64, geometry valueGeometry: CaptionDisplayGeometry?,
+    dynamicRange valueRange: DisplayDynamicRange = .unknown
   ) -> Bool {
     lock.withLock {
       guard token == value, next > sequence else { return false }
       sequence = next
       geometry = valueGeometry
+      dynamicRange = valueRange
       revision &+= 1
       return true
     }
@@ -113,19 +120,32 @@ private final class CaptionDisplayLease: @unchecked Sendable {
   private func report() {
     guard let host, let lease else { return }
     let geometry: CaptionDisplayGeometry?
+    let dynamicRange: DisplayDynamicRange
     #if os(macOS)
       geometry = host.window.map {
         CaptionDisplayGeometry(
           pointSize: host.bounds.size, backingScale: $0.backingScaleFactor)
       }
+      dynamicRange =
+        host.window?.screen.map {
+          DisplayDynamicRange(
+            potentialHeadroom: $0.maximumPotentialExtendedDynamicRangeColorComponentValue)
+        } ?? .unknown
     #else
       geometry = host.window.map { _ in
         CaptionDisplayGeometry(
           pointSize: host.bounds.size, backingScale: host.traitCollection.displayScale)
       }
+      dynamicRange =
+        host.window?.windowScene.map {
+          DisplayDynamicRange(potentialHeadroom: $0.screen.potentialEDRHeadroom)
+        } ?? .unknown
     #endif
     sequence &+= 1
-    guard lease.registration.publish(token: lease.token, sequence: sequence, geometry: geometry)
+    guard
+      lease.registration.publish(
+        token: lease.token, sequence: sequence, geometry: geometry,
+        dynamicRange: dynamicRange)
     else { return }
     notifySession()
   }
@@ -157,6 +177,22 @@ private final class CaptionDisplayLease: @unchecked Sendable {
 #if os(macOS)
   @MainActor private final class CaptionTrackingView: NSView {
     var changed: (() -> Void)?
+    private var screenObservers: [NSObjectProtocol] = []
+    private var windowObserver: NSObjectProtocol?
+    override init(frame: NSRect) {
+      super.init(frame: frame)
+      screenObservers.append(
+        NotificationCenter.default.addObserver(
+          forName: NSApplication.didChangeScreenParametersNotification, object: nil,
+          queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.changed?() } })
+    }
+    required init?(coder: NSCoder) { nil }
+    isolated deinit {
+      for observer in screenObservers + [windowObserver].compactMap({ $0 }) {
+        NotificationCenter.default.removeObserver(observer)
+      }
+    }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func isAccessibilityElement() -> Bool { false }
     override func layout() {
@@ -169,6 +205,12 @@ private final class CaptionDisplayLease: @unchecked Sendable {
     }
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
+      windowObserver.map { NotificationCenter.default.removeObserver($0) }
+      windowObserver = window.map {
+        NotificationCenter.default.addObserver(
+          forName: NSWindow.didChangeScreenNotification, object: $0, queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.changed?() } }
+      }
       changed?()
     }
     override func viewDidChangeBackingProperties() {
@@ -179,15 +221,28 @@ private final class CaptionDisplayLease: @unchecked Sendable {
 #else
   @MainActor private final class CaptionTrackingView: UIView {
     var changed: (() -> Void)?
+    private var screenObservers: [NSObjectProtocol] = []
     override init(frame: CGRect) {
       super.init(frame: frame)
       isUserInteractionEnabled = false
       isAccessibilityElement = false
+      for name in [
+        UIScreen.didConnectNotification, UIScreen.didDisconnectNotification,
+        UIScreen.modeDidChangeNotification,
+      ] {
+        screenObservers.append(
+          NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) {
+            [weak self] _ in MainActor.assumeIsolated { self?.changed?() }
+          })
+      }
       registerForTraitChanges([UITraitDisplayScale.self]) {
         (view: CaptionTrackingView, _: UITraitCollection) in view.changed?()
       }
     }
     required init?(coder: NSCoder) { nil }
+    isolated deinit {
+      for observer in screenObservers { NotificationCenter.default.removeObserver(observer) }
+    }
     override func layoutSubviews() {
       super.layoutSubviews()
       changed?()

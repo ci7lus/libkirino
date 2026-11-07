@@ -87,5 +87,69 @@ import XCTest
       inputAssertEqual(await session.captionDisplayGeometry, nil)
       binding.detach()
     }
+    func testScreenNotificationsJudgeTheScreenAgain() async throws {
+      let session = await PlaybackSession()
+      let window = NSWindow(
+        contentRect: CGRect(x: 0, y: 0, width: 320, height: 180), styleMask: [.borderless],
+        backing: .buffered, defer: false)
+      let host = NSView(frame: window.contentView!.bounds)
+      window.contentView!.addSubview(host)
+      let binding = CaptionDisplayBinding(session: session, view: host)
+      defer { binding.detach() }
+      for (name, object) in [
+        (NSWindow.didChangeScreenNotification, window as AnyObject?),
+        (NSApplication.didChangeScreenParametersNotification, nil),
+      ] {
+        for _ in 0..<20 { await Task.yield() }
+        let before = session.captionDisplayRegistration.snapshot.revision
+        NotificationCenter.default.post(name: name, object: object)
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertGreaterThan(
+          session.captionDisplayRegistration.snapshot.revision, before, "\(name.rawValue)")
+      }
+    }
+    /// Needs an HDR-capable and an SDR screen for the move; with one kind only, the
+    /// initial judgment is checked and the move is not performed.
+    func testBindingJudgesTheWindowScreenAndFollowsAMoveBetweenScreens() async throws {
+      let session = await PlaybackSession()
+      await session.setSDRDisplayMapping(.fixedCurve)
+      func expected(_ screen: NSScreen?) -> SDRDisplayMappingState {
+        guard let screen else { return .inactive }
+        return screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1
+          ? .inactive : .active
+      }
+      func settled(_ state: SDRDisplayMappingState) async -> Bool {
+        for _ in 0..<100 {
+          if await session.sdrDisplayMappingState == state { return true }
+          try? await Task.sleep(for: .milliseconds(20))
+        }
+        return false
+      }
+      let first = try XCTUnwrap(NSScreen.screens.first)
+      let window = NSWindow(
+        contentRect: CGRect(origin: first.frame.origin, size: CGSize(width: 320, height: 180)),
+        styleMask: [.borderless], backing: .buffered, defer: false)
+      window.orderFrontRegardless()
+      defer { window.orderOut(nil) }
+      let host = NSView(frame: window.contentView!.bounds)
+      window.contentView!.addSubview(host)
+      let binding = CaptionDisplayBinding(session: session, view: host)
+      defer { binding.detach() }
+      let start = try XCTUnwrap(window.screen)
+      let initial = await settled(expected(start))
+      XCTAssertTrue(initial, "judged by the window's screen")
+      let startHDR = start.maximumPotentialExtendedDynamicRangeColorComponentValue > 1
+      guard
+        let other = NSScreen.screens.first(where: {
+          ($0.maximumPotentialExtendedDynamicRangeColorComponentValue > 1) != startHDR
+        })
+      else {
+        throw XCTSkip("one kind of screen only; the move was not performed")
+      }
+      window.setFrameOrigin(CGPoint(x: other.frame.midX, y: other.frame.midY))
+      XCTAssertEqual(window.screen, other)
+      let moved = await settled(expected(other))
+      XCTAssertTrue(moved, "a move to the other kind of screen is followed")
+    }
   #endif
 }

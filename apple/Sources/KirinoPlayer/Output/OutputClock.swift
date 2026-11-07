@@ -40,6 +40,8 @@ struct PictureInPictureSeedResetStamp: Equatable, Sendable {
     func diagnosticSnapshot() -> OutputDiagnosticSnapshot
   #endif
   var normalVideoState: VideoRendererState { get }
+  /// Whether the normal renderer accepts another sample now.
+  var normalVideoReady: Bool { get }
   var pictureInPictureVideoState: VideoRendererState? { get }
   var currentTime: CMTime { get }
   var onEvent: (@OutputActor (OutputEvent) -> Void)? { get set }
@@ -66,9 +68,14 @@ struct OutputPresentation: @unchecked Sendable {
   let failed: Bool
   let stamp: VideoObservationStamp
   var videoWasDisplayed: Bool { pixelBuffer != nil }
+  /// The displayed sample's surface; for a buffer mapped for an SDR screen, the
+  /// surface of the sample it was mapped from.
   var surfaceID: UInt32? {
     pixelBuffer.flatMap { CVPixelBufferGetIOSurface($0)?.takeUnretainedValue() }
-      .map { IOSurfaceGetID($0) }
+      .map {
+        (IOSurfaceCopyValue($0, SDRDisplayConverter.sourceSurfaceKey) as? NSNumber)?
+          .uint32Value ?? IOSurfaceGetID($0)
+      }
   }
 }
 
@@ -79,6 +86,7 @@ extension OutputBackend {
     }
   #endif
   var normalVideoState: VideoRendererState { .available }
+  var normalVideoReady: Bool { true }
   var pictureInPictureVideoState: VideoRendererState? { nil }
   func observePresentation(output: CaptionOutputID, reusingDisplayedFor limit: Duration)
     -> OutputPresentation

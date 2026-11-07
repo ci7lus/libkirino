@@ -59,6 +59,12 @@ import UniformTypeIdentifiers
   var imageDocument: SnapshotDocument?
   var exportImage = false
   var mapImageToSDR = false
+  var fixedCurveOnSDRScreen = false {
+    didSet {
+      let mapping: SDRDisplayMapping = fixedCurveOnSDRScreen ? .fixedCurve : .system
+      Task { [session] in await session?.setSDRDisplayMapping(mapping) }
+    }
+  }
   #if os(iOS)
     let pipSourceView = PictureInPictureSourceView(frame: .zero)
     var pip: PictureInPictureAdapter?
@@ -518,6 +524,7 @@ struct PlayerView: View {
         HStack {
           Button("Save HEIF") { Task { await model.captureImage() } }
           Toggle("HLG image as SDR", isOn: $model.mapImageToSDR)
+          Toggle("Fixed curve on SDR screen", isOn: $model.fixedCurveOnSDRScreen)
           #if os(iOS)
             Button("Start PiP") {
               Task {

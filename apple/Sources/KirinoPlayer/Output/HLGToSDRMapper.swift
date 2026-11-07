@@ -7,13 +7,39 @@ enum HLGMappingFailure: Error, Sendable, Equatable {
   case unsupportedPixelFormat, gpuUnavailable, gpuFailure
 }
 
-private struct HLGToSDRParameters {
+private struct YUVCoding {
   let codeScale, multiplier, maximum: Float
   let full: UInt32
+  let ten: Bool
+  init?(_ format: OSType) {
+    ten =
+      format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+      || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+    let fullRange =
+      format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+      || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+    guard ten || fullRange || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    else { return nil }
+    codeScale = ten ? 65535 / 64 : 255
+    multiplier = ten ? 4 : 1
+    maximum = ten ? 1023 : 255
+    full = fullRange ? 1 : 0
+  }
+}
+
+private struct HLGToSDRParameters {
+  let source, destination: (Float, Float, Float, UInt32)
+  init(_ source: YUVCoding, _ destination: YUVCoding) {
+    self.source = (source.codeScale, source.multiplier, source.maximum, source.full)
+    self.destination = (
+      destination.codeScale, destination.multiplier, destination.maximum, destination.full
+    )
+  }
 }
 
 /// Maps HLG 4:2:0 YUV to SDR YUV with the fixed curve of the BS4K/BS8K design §6.4.
-/// The destination may be the source buffer itself.
+/// The destination may be the source buffer itself, or a buffer of the same size in
+/// another 4:2:0 format.
 final class HLGToSDRMapper: @unchecked Sendable {
   private static let made = Result { try HLGToSDRMapper() }
   static func shared() throws -> HLGToSDRMapper { try made.get() }
@@ -37,27 +63,53 @@ final class HLGToSDRMapper: @unchecked Sendable {
   }
 
   func map(_ source: CVPixelBuffer, into destination: CVPixelBuffer) throws {
-    let format = CVPixelBufferGetPixelFormatType(source)
-    let ten =
-      format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-      || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-    let full =
-      format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-      || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-    guard ten || full || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-      CVPixelBufferGetPixelFormatType(destination) == format,
+    let (command, textures) = try encode(source, into: destination)
+    command.commit()
+    command.waitUntilCompleted()
+    textures.release()
+    guard command.status == .completed else { throw HLGMappingFailure.gpuFailure }
+    Self.tagSDR(destination, from: source)
+  }
+
+  /// Waits for the GPU without holding a thread.
+  func map(_ source: CVPixelBuffer, into destination: CVPixelBuffer) async throws {
+    let (command, textures) = try encode(source, into: destination)
+    let completed = await withCheckedContinuation { continuation in
+      command.addCompletedHandler { continuation.resume(returning: $0.status == .completed) }
+      command.commit()
+    }
+    textures.release()
+    guard completed else { throw HLGMappingFailure.gpuFailure }
+    Self.tagSDR(destination, from: source)
+  }
+
+  /// Textures made from the buffers' IOSurfaces keep the surfaces in use, which stops a
+  /// pool from reusing them, until the cache that made them is flushed.
+  private final class PlaneTextures {
+    let cache: CVMetalTextureCache
+    var references: [CVMetalTexture] = []
+    init(cache: CVMetalTextureCache) { self.cache = cache }
+    func release() {
+      references.removeAll()
+      CVMetalTextureCacheFlush(cache, 0)
+    }
+  }
+
+  private func encode(_ source: CVPixelBuffer, into destination: CVPixelBuffer) throws
+    -> (any MTLCommandBuffer, PlaneTextures)
+  {
+    guard let input = YUVCoding(CVPixelBufferGetPixelFormatType(source)),
+      let output = YUVCoding(CVPixelBufferGetPixelFormatType(destination)),
       CVPixelBufferGetWidth(destination) == CVPixelBufferGetWidth(source),
       CVPixelBufferGetHeight(destination) == CVPixelBufferGetHeight(source)
     else { throw HLGMappingFailure.unsupportedPixelFormat }
-    var parameters = HLGToSDRParameters(
-      codeScale: ten ? 65535 / 64 : 255, multiplier: ten ? 4 : 1,
-      maximum: ten ? 1023 : 255, full: full ? 1 : 0)
+    var parameters = HLGToSDRParameters(input, output)
     var cache: CVMetalTextureCache?
     guard CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess,
       let cache
     else { throw HLGMappingFailure.gpuFailure }
-    var references: [CVMetalTexture] = []
-    func texture(_ pixel: CVPixelBuffer, plane: Int) throws -> any MTLTexture {
+    let planes = PlaneTextures(cache: cache)
+    func texture(_ pixel: CVPixelBuffer, plane: Int, ten: Bool) throws -> any MTLTexture {
       let pixelFormat: MTLPixelFormat =
         plane == 0 ? (ten ? .r16Unorm : .r8Unorm) : (ten ? .rg16Unorm : .rg8Unorm)
       var reference: CVMetalTexture?
@@ -69,12 +121,13 @@ final class HLGToSDRMapper: @unchecked Sendable {
           == kCVReturnSuccess,
         let reference, let texture = CVMetalTextureGetTexture(reference)
       else { throw HLGMappingFailure.gpuFailure }
-      references.append(reference)
+      planes.references.append(reference)
       return texture
     }
     let textures = try [
-      texture(source, plane: 0), texture(source, plane: 1),
-      texture(destination, plane: 0), texture(destination, plane: 1),
+      texture(source, plane: 0, ten: input.ten), texture(source, plane: 1, ten: input.ten),
+      texture(destination, plane: 0, ten: output.ten),
+      texture(destination, plane: 1, ten: output.ten),
     ]
     guard let command = queue.makeCommandBuffer(),
       let encoder = command.makeComputeCommandEncoder()
@@ -89,14 +142,11 @@ final class HLGToSDRMapper: @unchecked Sendable {
         width: width, height: max(1, pipeline.maxTotalThreadsPerThreadgroup / width),
         depth: 1))
     encoder.endEncoding()
-    command.commit()
-    command.waitUntilCompleted()
-    withExtendedLifetime(references) {}
-    guard command.status == .completed else { throw HLGMappingFailure.gpuFailure }
-    Self.tagSDR(destination)
+    return (command, planes)
   }
 
-  private static func tagSDR(_ pixel: CVPixelBuffer) {
+  private static func tagSDR(_ pixel: CVPixelBuffer, from source: CVPixelBuffer) {
+    if pixel !== source { CVBufferPropagateAttachments(source, pixel) }
     CVBufferSetAttachment(
       pixel, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
       .shouldPropagate)
@@ -108,7 +158,7 @@ final class HLGToSDRMapper: @unchecked Sendable {
       .shouldPropagate)
     for key in [
       kCVImageBufferContentLightLevelInfoKey, kCVImageBufferMasteringDisplayColorVolumeKey,
-      kCVImageBufferAmbientViewingEnvironmentKey,
+      kCVImageBufferAmbientViewingEnvironmentKey, kCVImageBufferCGColorSpaceKey,
     ] {
       CVBufferRemoveAttachment(pixel, key)
     }
@@ -118,6 +168,7 @@ final class HLGToSDRMapper: @unchecked Sendable {
       updated["primaries"] = 1
       updated["transfer"] = 13
       updated["matrix"] = 1
+      updated["range"] = YUVCoding(CVPixelBufferGetPixelFormatType(pixel))?.full == 1 ? 2 : 1
       CVBufferSetAttachment(pixel, key, updated as CFDictionary, .shouldPropagate)
     }
   }

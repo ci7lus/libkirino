@@ -163,7 +163,10 @@ enum ImageCapture {
     captionObservation: VideoObservationStamp? = nil, budget: PresentationBudget,
     captionsAreBurned: Bool = false
   ) throws -> DisplayImageSource {
-    let estimate = videoSampleCopyEstimate(observed.pixelBuffer)
+    // The copy is of the sample; the displayed buffer differs when it was mapped for
+    // an SDR screen.
+    let estimate = videoSampleCopyEstimate(
+      CMSampleBufferGetImageBuffer(observed.sample) ?? observed.pixelBuffer)
     let lease = try budget.reserve(bytes: estimate)
     var copied: Unmanaged<CMSampleBuffer>?
     var bytes = 0

@@ -74,6 +74,14 @@ import KirinoAppleBridge
   private var videoFlushSerial: UInt64 = 0
   private var physicalFlush: (id: UUID, task: Task<Bool, Never>)?
   private var frozen: FrozenVideo?
+  private var sdrDisplay: SDRDisplayConverter?
+  /// Called when mapping for an SDR screen fails; the output then shows video unmapped.
+  private var onSDRDisplayFailure: (@OutputActor (SDRDisplayMappingUnavailable) -> Void)?
+  func setSDRDisplayFailureHandler(
+    _ handler: @escaping @OutputActor (SDRDisplayMappingUnavailable) -> Void
+  ) {
+    onSDRDisplayFailure = handler
+  }
   var currentTime: CMTime { backend.currentTime }
   func observePresentation(
     output: CaptionOutputID, reusingDisplayedFor limit: Duration = .zero
@@ -120,8 +128,10 @@ import KirinoAppleBridge
     let video = FrozenVideo(
       sample: copy, bytes: bytes, identity: identity, captions: captions,
       captionScope: captionScope, proof: media.clockProof)
+    let shown = await displayForm(DisplaySample(sample: video.sample))
+    guard request == revision else { return .unavailable(.rendererFailed) }
     let task = Task { @OutputActor [backend] in
-      await backend.replaceDisplayed(with: video.sample)
+      await backend.replaceDisplayed(with: shown.sample)
     }
     let flushID = UUID()
     physicalFlush = (flushID, task)
@@ -296,23 +306,98 @@ import KirinoAppleBridge
     }
     return success
   }
+  /// `displayed` is `sample` in the form the normal display shows; captures keep `sample`.
   func restoreInlineFrozen(
-    sample: CMSampleBuffer, bytes: Int, identity: PresentationIdentity,
-    captions: CaptionPresentationMailbox, captionScope: CaptionScope, proof: NativeClockProof?
+    sample: CMSampleBuffer, displayed: CMSampleBuffer, bytes: Int,
+    identity: PresentationIdentity, captions: CaptionPresentationMailbox,
+    captionScope: CaptionScope, proof: NativeClockProof?
   ) -> Bool {
     guard !failed, !blocked, normalActivity.activity == .active, normalActivityReady,
       !videoBlocked
     else { return false }
-    if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true)
+    if let attachments = CMSampleBufferGetSampleAttachmentsArray(displayed, createIfNecessary: true)
       as? [NSMutableDictionary]
     {
       attachments.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
     }
-    guard backend.enqueueVideo(sample, output: .normal) == .accepted else { return false }
+    guard backend.enqueueVideo(displayed, output: .normal) == .accepted else { return false }
     frozen = FrozenVideo(
       sample: sample, bytes: bytes, identity: identity,
       captions: captions, captionScope: captionScope, proof: proof)
     return true
+  }
+  /// Maps for the normal display when needed. Rejection and backpressure are decided
+  /// before mapping, so a refused sample costs no GPU work.
+  func enqueueNormalVideo(_ sample: CMSampleBuffer, epoch: UInt64, revision: UInt64)
+    async -> EnqueueResult
+  {
+    guard sdrDisplay != nil, SDRDisplayConverter.isHLG(sample),
+      normalVideoRefusal(epoch: epoch, revision: revision) == nil, backend.normalVideoReady
+    else { return enqueueVideo(sample, output: .normal, epoch: epoch, revision: revision) }
+    switch await mappedForDisplay(sample) {
+    case .mapped(let mapped):
+      return enqueueVideo(mapped, output: .normal, epoch: epoch, revision: revision)
+    case .busy: return .backpressure
+    case .unmapped:
+      return enqueueVideo(sample, output: .normal, epoch: epoch, revision: revision)
+    }
+  }
+  private enum DisplayForm {
+    case mapped(CMSampleBuffer)
+    case busy, unmapped
+  }
+  private func mappedForDisplay(_ sample: CMSampleBuffer) async -> DisplayForm {
+    guard let converter = sdrDisplay, SDRDisplayConverter.isHLG(sample) else { return .unmapped }
+    do { return .mapped(try await converter.convert(DisplaySample(sample: sample)).sample) } catch {
+      switch error as? SDRDisplayConverter.Failure {
+      case .busy: return .busy
+      case .unavailable(let reason)?:
+        if sdrDisplay === converter {
+          sdrDisplay = nil
+          onSDRDisplayFailure?(reason)
+        }
+        return .unmapped
+      case nil: return .unmapped
+      }
+    }
+  }
+  /// `sample` as the normal display shows it now; the original when it is busy or unmapped.
+  func displayForm(_ value: DisplaySample) async -> DisplaySample {
+    if case .mapped(let mapped) = await mappedForDisplay(value.sample) {
+      return DisplaySample(sample: mapped)
+    }
+    return value
+  }
+  /// Changes how HLG reaches the normal display. Queued video is flushed with the
+  /// displayed image kept, and a frozen frame is shown again in the new form; the caller
+  /// enqueues later video again.
+  func setSDRDisplay(_ converter: SDRDisplayConverter?) async -> Bool {
+    sdrDisplay = converter
+    if let previous = physicalFlush { _ = await previous.task.value }
+    guard sdrDisplay === converter else { return false }
+    let held = frozen
+    let task = Task { @OutputActor [weak self, backend] () -> Bool in
+      guard let self else { return false }
+      guard let held else {
+        return await backend.flushVideo(output: .normal, preservingDisplayedImage: true)
+      }
+      let shown = await self.displayForm(DisplaySample(sample: held.sample))
+      return await backend.replaceDisplayed(with: shown.sample)
+    }
+    let flushID = UUID()
+    physicalFlush = (flushID, task)
+    let success = await task.value
+    if physicalFlush?.id == flushID { physicalFlush = nil }
+    return success
+  }
+  private func normalVideoRefusal(epoch: UInt64, revision: UInt64) -> EnqueueResult? {
+    if failed { return .failed }
+    if normalActivity.activity != .active || !normalActivityReady || blocked || routeBlocked {
+      return .backpressure
+    }
+    if epoch != videoEpoch || revision != videoSelectionRevision { return .stale }
+    if videoBlocked { return .backpressure }
+    return nil
   }
   func enqueueVideo(
     _ sample: CMSampleBuffer, output: CaptionOutputID, epoch: UInt64, revision: UInt64 = 0

@@ -1346,10 +1346,11 @@ public actor PlaybackSession {
       guard bytes <= limits.maxMediaBytes, bytes <= limits.maxRetainedOutputBytes else {
         return nil
       }
+      let displayed = await output.displayForm(DisplaySample(sample: seed.sample))
       let restored = await output.restoreInlineFrozen(
-        sample: seed.sample, bytes: bytes,
-        identity: seed.identity, captions: captionPresentation, captionScope: captionScope,
-        proof: proof)
+        sample: seed.sample, displayed: displayed.sample,
+        bytes: bytes, identity: seed.identity, captions: captionPresentation,
+        captionScope: captionScope, proof: proof)
       guard restored, token == generation, route == outputRouteRevision, normalActivity == .active
       else { return nil }
       holdingFrozen = true
@@ -1440,9 +1441,14 @@ public actor PlaybackSession {
       guard pts.isNumeric, CMTimeCompare(pts, clock) <= 0,
         state == .paused || (end.isNumeric && CMTimeCompare(clock, end) < 0)
       else { return false }
-      let result = await output.enqueueVideo(
-        submitted.sample, output: .normal, epoch: epoch,
-        revision: media.videoRevision)
+      let result =
+        mapsForDisplay(submitted.sample)
+        ? await output.enqueueNormalVideo(
+          submitted.sample, epoch: epoch,
+          revision: media.videoRevision)
+        : await output.enqueueVideo(
+          submitted.sample, output: .normal, epoch: epoch,
+          revision: media.videoRevision)
       guard valid() else { return false }
       switch result {
       case .accepted: return true
@@ -2094,17 +2100,82 @@ public actor PlaybackSession {
     }
     minimumVideoHeight = height
   }
+  /// How HLG video reaches the normal display while the screen of the view attached
+  /// with `CaptionDisplayBinding` cannot show HDR (potential EDR headroom of 1).
+  public private(set) var sdrDisplayMapping = SDRDisplayMapping.system
+  public private(set) var sdrDisplayMappingState = SDRDisplayMappingState.inactive
+  private var displayDynamicRange = DisplayDynamicRange.unknown
+  private var sdrDisplayFailure: SDRDisplayMappingUnavailable?
+  private lazy var sdrDisplayConverter = SDRDisplayConverter(maxBytes: limits.maxSDRDisplayBytes)
+  public func setSDRDisplayMapping(_ value: SDRDisplayMapping) async {
+    guard value != sdrDisplayMapping else { return }
+    sdrDisplayMapping = value
+    sdrDisplayFailure = nil
+    await reconcileSDRDisplay()
+  }
+  /// Only mapped samples take the asynchronous enqueue, so unmapped video keeps the
+  /// synchronous hand-off and its ordering.
+  private func mapsForDisplay(_ sample: CMSampleBuffer) -> Bool {
+    sdrDisplayMappingState == .active && SDRDisplayConverter.isHLG(sample)
+  }
+  private func sdrDisplayFailed(_ reason: SDRDisplayMappingUnavailable) async {
+    sdrDisplayFailure = reason
+    await reconcileSDRDisplay()
+  }
+  /// Applies a change of choice, screen or failure. Queued video is flushed and
+  /// enqueued again in the new form; paused video shows its frame again.
+  private func reconcileSDRDisplay() async {
+    let wanted = sdrDisplayMapping == .fixedCurve && displayDynamicRange == .sdr
+    let next: SDRDisplayMappingState =
+      !wanted ? .inactive : sdrDisplayFailure.map { .unavailable($0) } ?? .active
+    let wasActive = sdrDisplayMappingState == .active
+    sdrDisplayMappingState = next
+    guard (next == .active) != wasActive else { return }
+    let converter = next == .active ? sdrDisplayConverter : nil
+    let token = generation
+    await output.setSDRDisplayFailureHandler { [weak self] reason in
+      Task { await self?.sdrDisplayFailed(reason) }
+    }
+    guard await output.setSDRDisplay(converter), token == generation, state != .idle,
+      normalActivity == .active, !holdingFrozen
+    else { return }
+    let clock = await output.currentTime
+    guard token == generation, clock.isNumeric else { return }
+    let video = history.samples.filter { $0.kind == .video && acceptsVideo($0) }
+    for media in video
+    where CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(media.sample), clock) > 0
+      && !replay.contains(where: { $0 === media })
+    {
+      replay.append(media)
+    }
+    replay.sort {
+      CMTimeCompare(
+        CMSampleBufferGetPresentationTimeStamp($0.sample),
+        CMSampleBufferGetPresentationTimeStamp($1.sample)) < 0
+    }
+    if state == .paused,
+      let shown = video.last(where: {
+        CMTimeCompare(CMSampleBufferGetPresentationTimeStamp($0.sample), clock) <= 0
+      })
+    {
+      _ = await enqueueInlineSeed(
+        shown, deadline: .now + .seconds(1), isCurrent: { token == generation })
+    }
+    wake.signal()
+  }
   public func setVideoFit(_ value: CaptionFit) async {
     guard value != videoFit else { return }
     videoFit = value
     await videoSurface?.setGeometry(mode: value)
     requestCaptions(at: await output.currentTime)
   }
-  func updateCaptionDisplay(token: UInt64, sequence: UInt64, geometry: CaptionDisplayGeometry?)
-    async
-  {
+  func updateCaptionDisplay(
+    token: UInt64, sequence: UInt64, geometry: CaptionDisplayGeometry?,
+    dynamicRange: DisplayDynamicRange = .unknown
+  ) async {
     guard
-      captionDisplayRegistration.publish(token: token, sequence: sequence, geometry: geometry)
+      captionDisplayRegistration.publish(
+        token: token, sequence: sequence, geometry: geometry, dynamicRange: dynamicRange)
     else { return }
     await synchronizeCaptionDisplay()
   }
@@ -2112,6 +2183,10 @@ public actor PlaybackSession {
     let value = captionDisplayRegistration.snapshot
     guard value.revision > captionDisplayRevision else { return }
     captionDisplayRevision = value.revision
+    if value.dynamicRange != displayDynamicRange {
+      displayDynamicRange = value.dynamicRange
+      await reconcileSDRDisplay()
+    }
     guard value.geometry != captionDisplayGeometry else { return }
     captionDisplayGeometry = value.geometry
     requestCaptions(at: await output.currentTime)
@@ -3371,12 +3446,16 @@ public actor PlaybackSession {
       history.reserveFrozenVideo(bytes: video.bytes)
       switch video.presentation {
       case .available(let frame):
+        let shown = await output.displayForm(DisplaySample(sample: frame.sample))
+        guard token == generation else { throw PlaybackFailure.cancelled }
         captionPresentation.restoreFrozen(
-          FrozenCoverFrame(sample: frame.sample),
-          caption: frame.caption, scope: captionScope)
+          FrozenCoverFrame(sample: shown.sample), caption: frame.caption,
+          scope: captionScope)
       case .unavailable:
+        let shown = await output.displayForm(DisplaySample(sample: video.sample))
+        guard token == generation else { throw PlaybackFailure.cancelled }
         captionPresentation.holdFrozen(
-          FrozenCoverFrame(sample: video.sample), scope: video.captionScope)
+          FrozenCoverFrame(sample: shown.sample), scope: video.captionScope)
       }
     } else {
       captionPresentation.update(captionScope)
@@ -4470,14 +4549,17 @@ public actor PlaybackSession {
       #if DEBUG
         let diagnosticOperation = beginDiagnosticOutputOperation()
       #endif
-      result =
-        await
-        (media.kind == .video
-        ? output.enqueueVideo(
-          media.sample, output: .normal, epoch: epoch, revision: media.videoRevision)
-        : output.enqueueAudio(
+      if media.kind != .video {
+        result = await output.enqueueAudio(
           media.sample, epoch: epoch, revision: media.audioRevision,
-          maxCopyBytes: media.audioCopyBytes))
+          maxCopyBytes: media.audioCopyBytes)
+      } else if mapsForDisplay(media.sample) {
+        result = await output.enqueueNormalVideo(
+          media.sample, epoch: epoch, revision: media.videoRevision)
+      } else {
+        result = await output.enqueueVideo(
+          media.sample, output: .normal, epoch: epoch, revision: media.videoRevision)
+      }
       #if DEBUG
         endDiagnosticOutputOperation(diagnosticOperation)
       #endif

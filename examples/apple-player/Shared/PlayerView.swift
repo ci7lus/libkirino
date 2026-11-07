@@ -453,7 +453,7 @@ import UniformTypeIdentifiers
       guard inputOperationID == operation else { return }
       catalog = preparedCatalog
       if case .unsupported(.mmtTransport) = preparedCatalog.capabilities.buffering {
-        status = "MMTはバッファ再生に未対応のため、バッファなしで再生します。"
+        status = "MMT録画は過去キャッシュに未対応のため、キャッシュなしで再生します。"
       }
       await refreshDVR()
       guard inputOperationID == operation else { return }

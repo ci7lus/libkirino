@@ -87,7 +87,8 @@ final class MediaInputAcquisitionTests: XCTestCase, @unchecked Sendable {
     var config = KirinoAppleWorkerConfig()
     let media = try OpenedMediaInput(raw: raw, prepared: prepared, config: &config)
     XCTAssertEqual(media.transport, .mmt)
-    XCTAssertEqual(prepared.capabilities(for: raw).buffering, .unsupported(.mmtTransport))
+    // Live DVR retains native TLV, so MMT keeps the requested buffering.
+    XCTAssertEqual(prepared.capabilities(for: raw).buffering, .active)
     raw.driver.cancel()
     await raw.driver.join()
   }

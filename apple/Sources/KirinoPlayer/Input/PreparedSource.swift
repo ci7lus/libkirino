@@ -40,7 +40,7 @@ public enum InputCapabilityEvidence: Sendable, Equatable {
 public enum RecordingCacheState: Sendable, Equatable { case inactive, hit, miss }
 /// Why requested buffering (live DVR or the remote recording cache) is off.
 public enum BufferingUnsupportedReason: Sendable, Equatable {
-  /// Buffering stores and indexes TS only; MMT inputs play unbuffered.
+  /// The remote recording cache indexes TS only; MMT recordings play unbuffered.
   case mmtTransport
 }
 public enum BufferingAvailability: Sendable, Equatable {
@@ -266,17 +266,10 @@ final class PreparedSource: @unchecked Sendable {
     sharedLive = dvr.input
     source = .http(dvr.input.request)
     capacity = 0
-    service = .ts(serviceID: dvr.clock.native.ts_service_id)
+    service = dvr.clock.tsServiceID.map { .ts(serviceID: $0) } ?? .automatic
     identity = dvr.scope.identity
   }
   var isDVR: Bool { currentDVR != nil }
-  /// Ends a DVR capture registered on this input when the input turned out
-  /// to be MMT, so live playback continues on the same connection.
-  func releaseUnsupportedBuffering(for transport: MediaTransport) async {
-    guard transport == .mmt, let owner = await associatedDVR() else { return }
-    lock.withLock { bufferingUnsupported = .mmtTransport }
-    _ = await owner.cancel()
-  }
   func associatedDVR() async -> DVRSession? {
     if let owner = lock.withLock({ () -> DVRSession? in
       switch dvr {
@@ -411,7 +404,13 @@ final class PreparedSource: @unchecked Sendable {
         identityEvidence: lease.driver.identityWitness.evidence,
         connection: lease.connectionRevision, isPrimary: true)
       lock.withLock {
-        if case .history(let playback) = dvr { dvr = .live(owner: playback.owner) }
+        if case .history(let playback) = dvr {
+          dvr = .live(owner: playback.owner)
+          // The history reader's origin and MMT timeline belong to the
+          // history identity, not the live input joined here.
+          retainedOrigin = nil
+          retainedTimeline = nil
+        }
         identity = lease.identity
         connection = lease.connectionRevision
         latestFormat = nil
@@ -539,10 +538,14 @@ final class PreparedSource: @unchecked Sendable {
       let seeds = transport == .ts || (transport == .mmt && (!isHTTP || retainedTimeline != nil))
       return (seeds ? retainedOrigin : nil, policy)
     }
-    // Buffering stores and indexes TS only. An MMT input plays unbuffered on
-    // the same input; capabilities report why.
-    if transport == .mmt, opened.dvrClock != nil { throw InputFailure.unsupported }
-    if transport == .mmt, bufferingRequired || remoteRecording != nil {
+    // Live DVR history retains TS or native TLV. The remote recording
+    // cache indexes TS only; an MMT recording plays unbuffered on the
+    // same input and capabilities report why.
+    if transport == .mmt, let clock = opened.dvrClock, !clock.isTLV {
+      throw InputFailure.unsupported
+    }
+    if transport == .ts, let clock = opened.dvrClock, clock.isTLV { throw InputFailure.unsupported }
+    if transport == .mmt, remoteRecording != nil {
       lock.withLock { bufferingUnsupported = .mmtTransport }
     }
     try remoteRecording?.confirm(transport)

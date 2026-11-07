@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import CoreMedia
 import Foundation
 import KirinoAppleBridge
 
@@ -75,15 +76,43 @@ public struct DVRPosition: @unchecked Sendable, Equatable {
   let native: KirinoDVRPosition
   init(_ native: KirinoDVRPosition) { self.native = native }
   public var sourceID: PlaybackSourceID { .init(value: native.source.value) }
+  /// Whether the history retains MMT/TLV rather than TS.
+  public var isTLV: Bool { native.transport == KIRINO_DVR_TRANSPORT_TLV }
+  /// TS positions count 90 kHz; TLV positions keep the parser's timescale.
   public var time: PlaybackTime {
-    .init(value: native.pts90k, timescale: 90000, epoch: native.timeline_epoch)
+    isTLV
+      ? .init(value: native.tlv.pts, timescale: native.timescale, epoch: native.timeline_epoch)
+      : .init(value: native.pts90k, timescale: 90000, epoch: native.timeline_epoch)
+  }
+  /// A time-only request in the same history scope, floored onto its clock.
+  func at(_ time: CMTime) -> DVRPosition? {
+    var position = native
+    let scale = isTLV ? native.timescale : 90000
+    guard time.isNumeric, scale > 0 else { return nil }
+    let ticks = CMTimeConvertScale(time, timescale: scale, method: .roundTowardNegativeInfinity)
+    guard ticks.isNumeric else { return nil }
+    if isTLV {
+      position.tlv.pts = ticks.value
+      position.tlv.tlv_offset = UInt64.max
+    } else {
+      position.pts90k = ticks.value
+      position.pes_offset = UInt64.max
+    }
+    return DVRPosition(position)
   }
   public static func == (a: Self, b: Self) -> Bool {
-    a.native.dvr_id == b.native.dvr_id && a.native.source.value == b.native.source.value
-      && a.native.timeline_epoch == b.native.timeline_epoch
-      && a.native.service.value == b.native.service.value && a.native.pts90k == b.native.pts90k
-      && a.native.pes_offset == b.native.pes_offset
-      && a.native.index_revision == b.native.index_revision
+    guard
+      a.native.dvr_id == b.native.dvr_id && a.native.source.value == b.native.source.value
+        && a.native.timeline_epoch == b.native.timeline_epoch
+        && a.native.service.value == b.native.service.value
+        && a.native.index_revision == b.native.index_revision
+        && a.native.transport == b.native.transport
+    else { return false }
+    if a.isTLV {
+      return a.native.timescale == b.native.timescale && a.native.tlv.pts == b.native.tlv.pts
+        && a.native.tlv.tlv_offset == b.native.tlv.tlv_offset
+    }
+    return a.native.pts90k == b.native.pts90k && a.native.pes_offset == b.native.pes_offset
   }
 }
 public struct DVRRange: Sendable, Equatable {
@@ -97,6 +126,19 @@ public struct DVRRange: Sendable, Equatable {
 public struct DVRClockBinding: @unchecked Sendable {
   let native: KirinoDVRClockBinding
   init(_ native: KirinoDVRClockBinding) { self.native = native }
+  var isTLV: Bool { native.transport == KIRINO_DVR_TRANSPORT_TLV }
+  /// The requested presentation time on the reader's timeline.
+  var target: CMTime {
+    isTLV
+      ? CMTime(value: native.tlv.target.value, timescale: native.tlv.target.timescale)
+      : CMTime(value: native.target_pts90k, timescale: 90000)
+  }
+  /// The history index timeline a TLV reader's demux continues.
+  var mmtTimelineOrigin: Int64? {
+    isTLV && native.tlv.has_timeline_origin ? native.tlv.timeline_origin_us : nil
+  }
+  /// The TS program a TS reader selects; a TLV reader keeps the session's selector.
+  var tsServiceID: UInt16? { isTLV ? nil : native.ts_service_id }
 }
 public struct DVRSnapshot: Sendable {
   let owner: NativeDVRSnapshot?

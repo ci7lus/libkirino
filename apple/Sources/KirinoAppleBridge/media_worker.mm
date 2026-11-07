@@ -2483,9 +2483,26 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
       }
     }
     if (config.start_mode == KIRINO_APPLE_START_POSITIONED_DVR) {
-      worker->seek_target = CMTimeMake(config.demux.dvr_clock->target_pts90k, 90000);
+      const auto &clock = *config.demux.dvr_clock;
+      if (clock.transport == KIRINO_DVR_TRANSPORT_TLV) {
+        // The demux continues the history index timeline by a whole-microsecond
+        // origin shift; allow that rounding so the target access unit is kept.
+        const auto &t = clock.tlv.target;
+        if (!t.valid || t.timescale <= 0)
+          return KIRINO_INVALID_DATA;
+        worker->seek_target =
+            CMTimeMake(t.value - 1 - (t.timescale + 999999) / 1000000, t.timescale);
+      } else {
+        worker->seek_target = CMTimeMake(clock.target_pts90k, 90000);
+      }
       worker->input.limit =
           config.demux.max_recovery_bytes ? config.demux.max_recovery_bytes : 8 * 1024 * 1024;
+      // A TLV reader first rereads its full bootstrap (IP header context and
+      // MPT) before the access point, which can span several megabytes.
+      if (clock.transport == KIRINO_DVR_TRANSPORT_TLV &&
+          clock.bootstrap_end > clock.bootstrap_begin &&
+          clock.bootstrap_end - clock.bootstrap_begin <= UINT64_MAX - worker->input.limit)
+        worker->input.limit += clock.bootstrap_end - clock.bootstrap_begin;
       worker->input.bytes = 0;
     }
     KirinoCatalog *catalog = nullptr;
@@ -2863,6 +2880,18 @@ extern "C" KirinoStatus kirino_owned_clock_proof_source_position(const KirinoOwn
   if (!p->clock)
     return KIRINO_UNSUPPORTED;
   const auto &root = p->clock->origin ? p->clock->origin : p->clock;
+  if (root->point.kind == KIRINO_TRANSPORT_MMT) {
+    // The presented access unit's first input byte and its time on the
+    // playback timeline; the caller supplies that timeline's origin.
+    if (!root->point.observation.source.value || !root->point.observation.acquisition_epoch ||
+        !p->pts.valid || p->pts.timescale <= 0)
+      return KIRINO_UNSUPPORTED;
+    out->raw_observation = root->point.observation;
+    out->transport = KIRINO_DVR_TRANSPORT_TLV;
+    out->tlv_raw_offset = root->point.physical_offset;
+    out->tlv_time = p->pts;
+    return KIRINO_OK;
+  }
   if (root->point.kind != KIRINO_TRANSPORT_TS)
     return KIRINO_UNSUPPORTED;
   if (!root->point.observation.source.value || !root->point.observation.acquisition_epoch ||

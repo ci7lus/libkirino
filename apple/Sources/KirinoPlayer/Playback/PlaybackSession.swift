@@ -2061,8 +2061,7 @@ public actor PlaybackSession {
     if let seeking { return seeking.requested }
     if !sourceClockAnchored, source?.isLive == true {
       if let payload = source?.currentDVR {
-        return PlaybackTime(
-          value: payload.clock.native.target_pts90k, timescale: 90000, epoch: epoch)
+        return PlaybackTime(payload.clock.target, epoch: epoch)
       }
       return .invalid
     }
@@ -2535,13 +2534,6 @@ public actor PlaybackSession {
         async let catalog = prepare(prepared, service: service, ownedDVR: owner)
         let result = try await catalog
         let started = await capture
-        // An MMT input plays unbuffered on the same connection; the
-        // worker has ended the capture, so its start result is moot.
-        if case .unsupported = result.capabilities.buffering {
-          _ = await owner.cancel()
-          if dvrSession === owner { dvrSession = nil }
-          return result
-        }
         try started.get()
         return result
       } catch {
@@ -2655,9 +2647,11 @@ public actor PlaybackSession {
       throw PlaybackFailure.dvr(
         .rejected(DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE), operation: .resolve, stage: .resolve))
     }
-    do { return try proof.dvrPosition(scope: reception, at: receipt.position) } catch let failure
-      as DVRFailure
-    { throw PlaybackFailure.dvr(failure) }
+    do {
+      return try proof.dvrPosition(
+        scope: reception, at: receipt.position,
+        mmtTimelineOrigin: informationPublication()?.mmtTimelineOrigin)
+    } catch let failure as DVRFailure { throw PlaybackFailure.dvr(failure) }
   }
   public func enterDVR(_ dvr: DVRSession) async throws -> DVRSnapshot {
     recordUserOperation()
@@ -2781,7 +2775,7 @@ public actor PlaybackSession {
       throw PlaybackFailure.cancelled
     }
     source = PreparedSource(dvr: payload)
-    service = .ts(serviceID: payload.clock.native.ts_service_id)
+    if let serviceID = payload.clock.tsServiceID { service = .ts(serviceID: serviceID) }
     commandIntent = .playing
     try await reconnectLive(purpose: .dvrPlayback)
     let token = generation
@@ -2795,7 +2789,8 @@ public actor PlaybackSession {
       if let first = dvrFirstPresented, first.generation == token {
         do {
           let proof = try first.proof.dvrPosition(
-            scope: payload.reception, at: first.snapshot.position)
+            scope: payload.reception, at: first.snapshot.position,
+            mmtTimelineOrigin: payload.clock.mmtTimelineOrigin)
           let actual = try await dvr.resolvePresentedPosition(proof)
           guard token == generation, presentationEpoch == epoch else {
             throw PlaybackFailure.cancelled
@@ -2885,17 +2880,21 @@ public actor PlaybackSession {
       let videoRevision = videoSelectionSnapshot.appliedRevision
       var selection = KirinoDVRPlaybackSelection()
       selection.scope = payload.requested.native
-      if let pid = catalog?.tracks.first(where: { $0.id == videoSelectionSnapshot.appliedTrack })?
-        .transport.tsInformation?.pid
-      {
-        selection.has_video = true
-        selection.video_pid = pid
-      }
-      if let pid = catalog?.tracks.first(where: { $0.id == audioSelectionSnapshot.appliedTrack })?
-        .transport.tsInformation?.pid
-      {
-        selection.has_audio = true
-        selection.audio_pid = pid
+      let video = catalog?.tracks.first(where: { $0.id == videoSelectionSnapshot.appliedTrack })
+      let audio = catalog?.tracks.first(where: { $0.id == audioSelectionSnapshot.appliedTrack })
+      if payload.requested.isTLV {
+        // The history index has its own track identities; select by kind.
+        selection.has_video = video != nil
+        selection.has_audio = audio != nil
+      } else {
+        if let pid = video?.transport.tsInformation?.pid {
+          selection.has_video = true
+          selection.video_pid = pid
+        }
+        if let pid = audio?.transport.tsInformation?.pid {
+          selection.has_audio = true
+          selection.audio_pid = pid
+        }
       }
       requested = try await currentDVRPosition()
       dvrTemporaryRate = rate
@@ -2955,26 +2954,31 @@ public actor PlaybackSession {
         }
         let tolerance = DVRReturnPolicy.tolerance(
           videoDuration: selection.has_video ? receipt.identity?.duration.cmTime : nil)
-        let (gap, overflow) = edge.edge.pts90k.subtractingReportingOverflow(current.native.pts90k)
-        guard !overflow else {
+        // Gaps are compared and published in 90 kHz ticks for both transports.
+        let currentTime = current.time.cmTime
+        let gapTime = CMTimeSubtract(DVRPosition(edge.edge).time.cmTime, currentTime)
+        let beginTime = CMTimeSubtract(currentTime, DVRPosition(edge.begin).time.cmTime)
+        let gap = CMTimeConvertScale(gapTime, timescale: 90000, method: .roundTowardZero)
+        let distanceFromBegin = CMTimeConvertScale(
+          beginTime, timescale: 90000, method: .roundTowardZero)
+        guard gap.isNumeric, distanceFromBegin.isNumeric else {
           throw DVRFailure.rejected(
             DVRReason(KIRINO_DVR_POSITION_UNAVAILABLE), operation: .returnToLive,
             stage: .returnToLive)
         }
         publishDVRReturn(
           id, mode: mode, phase: .catchingUp, requested: requested,
-          current: current, edge: DVRPosition(edge.edge), gap: max(0, gap))
-        let (distanceFromBegin, beginOverflow) = current.native.pts90k.subtractingReportingOverflow(
-          edge.begin.pts90k)
-        guard !beginOverflow, distanceFromBegin >= -tolerance else {
+          current: current, edge: DVRPosition(edge.edge), gap: max(0, gap.value))
+        guard distanceFromBegin.value >= -tolerance else {
           throw DVRFailure.rejected(
             DVRReason(KIRINO_DVR_POSITION_EVICTED), operation: .returnToLive, stage: .returnToLive)
         }
-        if gap >= -tolerance && gap <= tolerance {
+        if gap.value >= -tolerance && gap.value <= tolerance {
+          let at = current.time
           try checkDVRResult(
             kirino_dvr_complete_catch_up(
               payload.scope.handle, &selection,
-              KirinoTime(value: current.native.pts90k, timescale: 90000, epoch: 0, valid: true),
+              KirinoTime(value: at.value, timescale: at.timescale, epoch: 0, valid: true),
               KirinoTime(value: tolerance, timescale: 90000, epoch: 0, valid: true), &edge, nil),
             operation: .returnToLive, stage: .returnToLive)
           guard edge.reason == KIRINO_DVR_AVAILABLE else {
@@ -3030,12 +3034,7 @@ public actor PlaybackSession {
       identity.scope.sourceID == payload.scope.identity.id,
       let time = receipt.position, time.valid
     else { return nil }
-    let ticks = CMTimeConvertScale(time.cmTime, timescale: 90000, method: .default)
-    guard ticks.isNumeric else { return nil }
-    var position = payload.requested.native
-    position.pts90k = ticks.value
-    position.pes_offset = UInt64.max
-    return DVRPosition(position)
+    return payload.requested.at(time.cmTime)
   }
   private func currentDVRPosition() async throws -> DVRPosition {
     guard let payload = source?.currentDVR,
@@ -3598,7 +3597,7 @@ public actor PlaybackSession {
     }
     let position: CMTime
     if purpose == .dvrPlayback, let payload = source.currentDVR {
-      position = CMTime(value: payload.clock.native.target_pts90k, timescale: 90000)
+      position = payload.clock.target
     } else {
       position = await output.currentTime
     }

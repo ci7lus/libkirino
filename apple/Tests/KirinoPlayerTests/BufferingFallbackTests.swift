@@ -4,9 +4,9 @@ import XCTest
 
 @testable import KirinoPlayer
 
-/// Buffering (live DVR and the remote recording cache) supports TS only. An
-/// MMT input requested with buffering plays unbuffered on the same input and
-/// reports why, instead of failing the request.
+/// Live DVR retains TS and native TLV. The remote recording cache supports TS
+/// only; an MMT recording requested with buffering plays unbuffered on the
+/// same input and reports why, instead of failing the request.
 final class BufferingFallbackTests: XCTestCase, @unchecked Sendable {
   private static let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -41,15 +41,17 @@ final class BufferingFallbackTests: XCTestCase, @unchecked Sendable {
     XCTAssertNotEqual(observation.state, .failed)
   }
 
-  func testLiveDVRBufferingPlaysMMTUnbufferedOnTheSameConnection() async throws {
+  func testLiveDVRBufferingRetainsMMTOnTheSameConnection() async throws {
     let server = try HTTPFixtureServer(.live, body: try Self.mmt())
     defer { server.stop() }
     let session = await session()
     let catalog = try await session.prepare(
-      PlaybackSourceContext(.http(.init(url: server.url, kind: .live))), buffering: Self.buffers)
-    XCTAssertEqual(catalog.capabilities.buffering, .unsupported(.mmtTransport))
-    let dvr = await session.dvrSession
-    XCTAssertNil(dvr)
+      PlaybackSourceContext(.http(.init(url: server.url, kind: .live))), buffering: Self.buffers,
+      resourceLimits: DVRResourceLimits(maxTotalBytes: 128 << 20))
+    XCTAssertEqual(catalog.capabilities.buffering, .active)
+    let current = await session.dvrSession
+    let dvr = try XCTUnwrap(current)
+    inputAssertEqual(await dvr.status().transport, .tlv)
     try await playsAudioAndVideo(session)
     XCTAssertEqual(server.requests.count, 1, "the live input is not reopened")
     await session.stop()

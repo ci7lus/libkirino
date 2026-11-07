@@ -21,7 +21,10 @@ final class NativeClockProof: @unchecked Sendable {
     }
     handle = p
   }
-  func dvrPosition(scope: DVRReceptionScope, at time: PlaybackTime?) throws
+  /// MMT positions need the playback timeline's origin to reach the history index timeline.
+  func dvrPosition(
+    scope: DVRReceptionScope, at time: PlaybackTime?, mmtTimelineOrigin: Int64? = nil
+  ) throws
     -> DVRPresentedSourcePosition
   {
     var result = KirinoDVRSourcePosition()
@@ -30,6 +33,10 @@ final class NativeClockProof: @unchecked Sendable {
       stage: .resolve)
     result.reception_id = scope.receptionID
     result.connection_revision = scope.connectionRevision
+    if result.transport == KIRINO_DVR_TRANSPORT_TLV, let origin = mmtTimelineOrigin {
+      result.has_timeline_origin = true
+      result.timeline_origin_us = origin
+    }
     return DVRPresentedSourcePosition(result, presentationTime: time)
   }
   deinit { kirino_owned_clock_proof_release(handle) }

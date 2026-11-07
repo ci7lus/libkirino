@@ -158,8 +158,17 @@ public enum DVRRecordingAvailability: Sendable, Equatable {
   case requiresRecovery(DVRPreconditionFailure)
   case blocked(DVRPreconditionFailure)
 }
+/// What the history retains, chosen from the first received bytes.
+public enum DVRHistoryTransport: Sendable, Equatable {
+  /// Normalized 188-byte TS packets.
+  case ts
+  /// Complete raw TLV packets carrying MMT.
+  case tlv
+}
 public struct DVRStatus: Sendable, Equatable {
   public let lifecycle: DVRLifecycle
+  /// Nil until the first received bytes identify the transport.
+  public let transport: DVRHistoryTransport?
   public let captureActive: Bool
   public let dvrID: UInt64?
   public let sourceID, rawSourceID: PlaybackSourceID?
@@ -182,6 +191,9 @@ public struct DVRStatus: Sendable, Equatable {
     self.lastReceiveEnd = lastReceiveEnd
     dvrID = native?.dvr_id
     sourceID = native.map { .init(value: $0.source.value) }
+    transport = native.flatMap {
+      !$0.transport_identified ? nil : $0.transport == KIRINO_DVR_TRANSPORT_TLV ? .tlv : .ts
+    }
     rawSourceID = native.flatMap {
       $0.raw_source.value == 0 ? nil : .init(value: $0.raw_source.value)
     }

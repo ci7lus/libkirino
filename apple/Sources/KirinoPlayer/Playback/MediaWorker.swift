@@ -227,7 +227,6 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             } catch { continuation.resume(throwing: error) }
           }
         }
-        await source.releaseUnsupportedBuffering(for: acquired.transport)
         if purpose != .recordingSeek {
           try await prepareTimingInput(source, primary: acquired, service: service)
         }

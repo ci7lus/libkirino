@@ -47,7 +47,8 @@ extension PlaybackDiagnostic {
     let origin: PlaybackDiagnosticOrigin
     switch detail.operation {
     case KIRINO_APPLE_FAILURE_WORKER_OPEN: origin = .workerOpen
-    case KIRINO_APPLE_FAILURE_WORKER_STEP: origin = .workerStep
+    case KIRINO_APPLE_FAILURE_WORKER_STEP, KIRINO_APPLE_FAILURE_FRAME_CONVERSION:
+      origin = .workerStep
     default: origin = .unknown
     }
     let platform: PlaybackPlatformError?

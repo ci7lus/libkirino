@@ -115,6 +115,16 @@ final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(diagnostic.origin, .workerStep)
   }
 
+  func testStepRecordKeepsAnOperationSetByTheConverter() {
+    var detail = KirinoAppleFailureDetail()
+    detail.operation = KIRINO_APPLE_FAILURE_FRAME_CONVERSION
+    XCTAssertEqual(
+      kirino_apple_record_step_failure(KIRINO_IO_ERROR, KIRINO_OK, &detail), KIRINO_IO_ERROR)
+    XCTAssertEqual(detail.operation, KIRINO_APPLE_FAILURE_FRAME_CONVERSION)
+    XCTAssertEqual(detail.primary_status, KIRINO_IO_ERROR)
+    XCTAssertEqual(PlaybackDiagnostic(detail, generation: 1).origin, .workerStep)
+  }
+
   func testNativeOpenFailureReachesPublishedDiagnostic() async throws {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try Data(repeating: 0, count: 8192).write(to: url)

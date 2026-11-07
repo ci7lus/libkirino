@@ -27,7 +27,8 @@ typedef struct {
 static inline KirinoStatus kirino_apple_record_step_failure(KirinoStatus primary,
                                                             KirinoStatus metadata,
                                                             KirinoAppleFailureDetail *detail) {
-  detail->operation = KIRINO_APPLE_FAILURE_WORKER_STEP;
+  if (detail->operation == KIRINO_APPLE_FAILURE_UNKNOWN)
+    detail->operation = KIRINO_APPLE_FAILURE_WORKER_STEP;
   detail->primary_status = primary;
   detail->metadata_status = metadata;
   detail->metadata_valid = true;

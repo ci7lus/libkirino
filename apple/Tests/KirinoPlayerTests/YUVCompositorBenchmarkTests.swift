@@ -105,7 +105,7 @@ final class YUVCompositorBenchmarkTests: XCTestCase, @unchecked Sendable {
       stamp: VideoObservationStamp(
         revision: 1, uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds))
     let owned = try ImageCapture.copy(observed, captions: nil, budget: PresentationBudget())
-    let image = try ImageCapture.render(owned, encoding: .png)
+    let image = try ImageCapture.render(owned, request: .init(sdrVideo: .png))
     try XCTUnwrap(image.encodedData).write(to: url)
   }
   private func changed(source: CMSampleBuffer, destination: CMSampleBuffer) throws -> Bool {

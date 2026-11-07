@@ -14,13 +14,13 @@ final class PublicPresentationConsumerTests: XCTestCase, @unchecked Sendable {
     await session.stop()
     let before = await session.captionInformation()
     do {
-      _ = try await session.captureImage(ImageCaptureRequest(encoding: .jpeg(quality: .nan)))
+      _ = try await session.captureImage(ImageCaptureRequest(sdrVideo: .jpeg(quality: .nan)))
       XCTFail("Invalid JPEG quality accepted")
     } catch { XCTAssertEqual(error as? ImageCaptureFailure, .invalidRequest) }
     for output in [CaptionOutputID.normal, .pictureInPicture] {
       do {
         _ = try await session.captureImage(
-          ImageCaptureRequest(output: output, includeCaptions: false, encoding: .png))
+          ImageCaptureRequest(output: output, includeCaptions: false, sdrVideo: .png))
         XCTFail("Stopped output returned an image")
       } catch ImageCaptureFailure.unavailable {}
     }
@@ -65,12 +65,13 @@ final class PublicPresentationConsumerTests: XCTestCase, @unchecked Sendable {
       let before = await session.captionInformation()
       let image = try await session.captureImage(
         ImageCaptureRequest(
-          includeCaptions: false, encoding: .png, hlgEncoding: .heif(quality: 0.9)))
+          includeCaptions: false, sdrVideo: .png, hlgVideo: .sdr(.heif(quality: 0.9))))
       let after = await session.captionInformation()
       XCTAssertEqual(after.sequence, before.sequence)
       XCTAssertNotNil(image.metadata.identity.sampleID)
       XCTAssertEqual(image.metadata.output, .normal)
       XCTAssertEqual(image.metadata.outputColor, .sRGB)
+      XCTAssertEqual(image.encoding, .png)
       XCTAssertGreaterThan(image.metadata.videoObservation.revision, 0)
       XCTAssertEqual(image.metadata.pixelWidth, image.image.width)
       await session.stop()

@@ -87,7 +87,7 @@ private struct MinimumVideoHeightReport: Encodable {
       }
     }
     do {
-      let captured = try await session.captureImage(.init(includeCaptions: false, encoding: .png))
+      let captured = try await session.captureImage(.init(includeCaptions: false, sdrVideo: .png))
       report.capturedDimensions = [captured.image.width, captured.image.height]
       if let w = captured.metadata.sourceVideoMetadata.width,
         let h = captured.metadata.sourceVideoMetadata.height

@@ -11,9 +11,7 @@ private final class ImageRenderGate: @unchecked Sendable {
   func waitForEntry() -> DispatchTimeoutResult { entered.wait(timeout: .now() + 2) }
   func render(_ source: DisplayImageSource, _ request: ImageCaptureRequest) throws -> CapturedImage
   {
-    let result = try ImageCapture.render(
-      source, dynamicRange: request.dynamicRange, encoding: request.encoding,
-      hlgEncoding: request.hlgEncoding)
+    let result = try ImageCapture.render(source, request: request)
     entered.signal()
     _ = release.wait(timeout: .now() + 3)
     return result
@@ -60,7 +58,7 @@ final class ImageCaptureConcurrencyTests: XCTestCase, @unchecked Sendable {
     let gate = ImageRenderGate()
     let (session, _, _) = try await setup(gate)
     let task = Task {
-      try await session.captureImage(.init(includeCaptions: false, encoding: .png))
+      try await session.captureImage(.init(includeCaptions: false, sdrVideo: .png))
     }
     await wait(gate)
     task.cancel()
@@ -77,7 +75,7 @@ final class ImageCaptureConcurrencyTests: XCTestCase, @unchecked Sendable {
     let gate = ImageRenderGate()
     let (session, backend, catalog) = try await setup(gate)
     let task = Task {
-      try await session.captureImage(.init(includeCaptions: false, encoding: .png))
+      try await session.captureImage(.init(includeCaptions: false, sdrVideo: .png))
     }
     await wait(gate)
     let before = await OutputActor.run { backend.audioPTS.count }

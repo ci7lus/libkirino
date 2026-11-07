@@ -93,16 +93,15 @@ final class ImageCaptureFootprintTests: XCTestCase, @unchecked Sendable {
       captions: nil, budget: budget)
   }
 
-  private static let cases:
-    [String: (hlg: Bool, range: ImageDynamicRange, encoding: ImageEncoding)] = [
-      "hlg-heif": (true, .source, .heif(quality: 0.8)),
-      "hlg-sdr-png": (true, .sdr, .png),
-      "hlg-sdr-jpeg": (true, .sdr, .jpeg(quality: 0.8)),
-      "hlg-sdr-heif": (true, .sdr, .heif(quality: 0.8)),
-      "sdr-png": (false, .sdr, .png),
-      "sdr-jpeg": (false, .sdr, .jpeg(quality: 0.8)),
-      "sdr-heif": (false, .sdr, .heif(quality: 0.8)),
-    ]
+  private static let cases: [String: (hlg: Bool, request: ImageCaptureRequest)] = [
+    "hlg-heif": (true, .init(hlgVideo: .hlg(.heif(quality: 0.8)))),
+    "hlg-sdr-png": (true, .init(hlgVideo: .sdr(.png))),
+    "hlg-sdr-jpeg": (true, .init(hlgVideo: .sdr(.jpeg(quality: 0.8)))),
+    "hlg-sdr-heif": (true, .init(hlgVideo: .sdr(.heif(quality: 0.8)))),
+    "sdr-png": (false, .init(sdrVideo: .png)),
+    "sdr-jpeg": (false, .init(sdrVideo: .jpeg(quality: 0.8))),
+    "sdr-heif": (false, .init(sdrVideo: .heif(quality: 0.8))),
+  ]
 
   /// Each case runs in a fresh child process, because freed memory that the
   /// allocator keeps would hide the growth of later cases in one process.
@@ -147,14 +146,14 @@ final class ImageCaptureFootprintTests: XCTestCase, @unchecked Sendable {
     let chosen = try XCTUnwrap(Self.cases[name])
     _ = try ImageCapture.render(
       source(width: 64, height: 48, hlg: chosen.hlg, budget: PresentationBudget()),
-      dynamicRange: chosen.range, encoding: chosen.encoding)
+      request: chosen.request)
     let budget = PresentationBudget()
     let value = try source(width: width, height: height, hlg: chosen.hlg, budget: budget)
     let copy = budget.usage.bytes
     let before = Self.footprint()
     let sampler = Sampler()
     let captured = try ImageCapture.render(
-      value, dynamicRange: chosen.range, encoding: chosen.encoding)
+      value, request: chosen.request)
     let growth = sampler.stop() - before
     let reserved = budget.usage.peakBytes - copy
     print(

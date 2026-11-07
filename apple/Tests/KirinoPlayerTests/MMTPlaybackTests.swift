@@ -176,7 +176,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
         sampleID: VideoSampleIdentity(serial: 1, decodedFrameSerial: 1, outputIndex: 0),
         trackID: PlaybackTrackID(sourceID: id, value: 1), pts: .invalid,
         duration: .invalid)
-      for range in [ImageDynamicRange.source, .sdr] {
+      for hlgVideo in [HLGVideoImage.hlg(.heif(quality: 0.8)), .sdr(.heif(quality: 0.8))] {
         let result = Result {
           let captured = try ImageCapture.render(
             ImageCapture.copy(
@@ -185,7 +185,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
                 output: .normal,
                 stamp: VideoObservationStamp(revision: 1, uptimeNanoseconds: 1)),
               captions: nil, budget: PresentationBudget()),
-            dynamicRange: range, encoding: .heif(quality: 0.8))
+            request: .init(hlgVideo: hlgVideo))
           return CaptureOutcome(
             color: captured.metadata.outputColor, width: captured.image.width,
             height: captured.image.height)

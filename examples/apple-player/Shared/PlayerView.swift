@@ -77,7 +77,8 @@ import UniformTypeIdentifiers
     do {
       let image = try await session.captureImage(
         ImageCaptureRequest(
-          dynamicRange: mapImageToSDR ? .sdr : .source, encoding: .heif(quality: 0.9)))
+          sdrVideo: .heif(quality: 0.9),
+          hlgVideo: mapImageToSDR ? .sdr(.heif(quality: 0.9)) : .hlg(.heif(quality: 0.9))))
       guard let data = image.encodedData else { return }
       imageDocument = SnapshotDocument(data: data)
       exportImage = true

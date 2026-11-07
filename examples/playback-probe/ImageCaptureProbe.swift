@@ -53,7 +53,7 @@ private struct ImageCaptureProbeReport: Encodable {
     report.audioBefore = await session.observation().audioSamples
     for index in 0..<4 {
       let encoding: ImageEncoding? = index == 0 ? .png : index == 1 ? .jpeg(quality: 1) : nil
-      let captured = try await session.captureImage(ImageCaptureRequest(encoding: encoding))
+      let captured = try await session.captureImage(ImageCaptureRequest(sdrVideo: encoding))
       guard captured.metadata.identity.sampleID != nil,
         captured.metadata.outputColor == .sRGB
       else {

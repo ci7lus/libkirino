@@ -14,51 +14,56 @@ public enum ImageEncoding: Sendable, Equatable {
 public enum HLGImageEncoding: Sendable, Equatable {
   case heif(quality: Double)
 }
-/// `source` keeps HLG video as an HLG image; `sdr` maps it to sRGB with the
-/// fixed curve. Other video is sRGB either way.
-public enum ImageDynamicRange: Sendable, Equatable {
-  case source, sdr
+/// What a capture of HLG video returns. Video that is not HLG is always sRGB.
+public enum HLGVideoImage: Sendable, Equatable {
+  /// A 10-bit BT.2100 HLG image.
+  case hlg(HLGImageEncoding?)
+  /// An 8-bit sRGB image mapped with the fixed curve.
+  case sdr(ImageEncoding?)
 }
 public enum ImageOutputColor: Sendable, Equatable {
   case sRGB, sRGBMappedFromHLG, hlg
 }
+/// The source's colour is known only after capture, so the request says what to
+/// return for each kind of video.
 public struct ImageCaptureRequest: Sendable {
   public let output: CaptionOutputID
   public let includeCaptions: Bool
-  public let dynamicRange: ImageDynamicRange
-  /// Encodes an sRGB result.
-  public let encoding: ImageEncoding?
-  /// Encodes an HLG result. Without it, an HLG result uses `encoding` when that is
-  /// HEIF and is `invalidRequest` when that is PNG or JPEG.
-  public let hlgEncoding: HLGImageEncoding?
+  /// Encodes the sRGB image of video that is not HLG.
+  public let sdrVideo: ImageEncoding?
+  public let hlgVideo: HLGVideoImage
   public init(
     output: CaptionOutputID = .normal, includeCaptions: Bool = true,
-    dynamicRange: ImageDynamicRange = .source, encoding: ImageEncoding? = nil,
-    hlgEncoding: HLGImageEncoding? = nil
+    sdrVideo: ImageEncoding? = nil, hlgVideo: HLGVideoImage = .hlg(nil)
   ) {
     self.output = output
     self.includeCaptions = includeCaptions
-    self.dynamicRange = dynamicRange
-    self.encoding = encoding
-    self.hlgEncoding = hlgEncoding
+    self.sdrVideo = sdrVideo
+    self.hlgVideo = hlgVideo
   }
   func validate() throws {
-    var qualities: [Double] = []
-    switch encoding {
-    case .jpeg(let quality), .heif(let quality): qualities.append(quality)
-    case .png, nil: break
-    }
-    if case .heif(let quality) = hlgEncoding { qualities.append(quality) }
-    for quality in qualities where !quality.isFinite || !(0...1).contains(quality) {
-      throw ImageCaptureFailure.invalidRequest
+    let hlgEncoding: ImageEncoding? =
+      switch hlgVideo {
+      case .hlg(.heif(let quality)?): .heif(quality: quality)
+      case .hlg(nil): nil
+      case .sdr(let encoding): encoding
+      }
+    for encoding in [sdrVideo, hlgEncoding] {
+      switch encoding {
+      case .jpeg(let quality), .heif(let quality):
+        guard quality.isFinite, (0...1).contains(quality) else {
+          throw ImageCaptureFailure.invalidRequest
+        }
+      case .png, nil: break
+      }
     }
   }
-  func encoding(for color: ImageOutputColor) throws -> ImageEncoding? {
-    guard color == .hlg else { return encoding }
-    if case .heif(let quality) = hlgEncoding { return .heif(quality: quality) }
-    switch encoding {
-    case .png, .jpeg: throw ImageCaptureFailure.invalidRequest
-    case .heif, nil: return encoding
+  func plan(hlgSource: Bool) -> (ImageOutputColor, ImageEncoding?) {
+    guard hlgSource else { return (.sRGB, sdrVideo) }
+    switch hlgVideo {
+    case .hlg(.heif(let quality)?): return (.hlg, .heif(quality: quality))
+    case .hlg(nil): return (.hlg, nil)
+    case .sdr(let encoding): return (.sRGBMappedFromHLG, encoding)
     }
   }
 }
@@ -76,14 +81,17 @@ public struct CapturedImageMetadata: Sendable {
 public final class CapturedImage: @unchecked Sendable {
   public let image: CGImage
   public let encodedData: Data?
+  /// The encoding of `encodedData`, chosen from the request for this video.
+  public let encoding: ImageEncoding?
   public let metadata: CapturedImageMetadata
   public let captions: AppliedCaptionSnapshot?
   init(
-    image: CGImage, encodedData: Data?, metadata: CapturedImageMetadata,
-    captions: AppliedCaptionSnapshot?
+    image: CGImage, encodedData: Data?, encoding: ImageEncoding?,
+    metadata: CapturedImageMetadata, captions: AppliedCaptionSnapshot?
   ) {
     self.image = image
     self.encodedData = encodedData
+    self.encoding = encodedData == nil ? nil : encoding
     self.metadata = metadata
     self.captions = captions
   }

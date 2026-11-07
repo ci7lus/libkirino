@@ -24,22 +24,15 @@ enum ImageCapture {
     }
   }
   static func render(
-    _ source: DisplayImageSource, dynamicRange: ImageDynamicRange = .source,
-    encoding requested: ImageEncoding?, hlgEncoding: HLGImageEncoding? = nil,
+    _ source: DisplayImageSource, request: ImageCaptureRequest,
     bandRows: Int = ImageCapture.bandRows
   ) throws -> CapturedImage {
     return try autoreleasepool {
-      let request = ImageCaptureRequest(
-        dynamicRange: dynamicRange, encoding: requested, hlgEncoding: hlgEncoding)
       try request.validate()
       if Task.isCancelled { throw ImageCaptureFailure.cancelled }
       let pixel = source.pixelBuffer
       let (video, numerator, denominator) = try ImageVideoMetadata.read(pixel)
-      let color: ImageOutputColor =
-        video.transferCharacteristics != 18
-        ? .sRGB
-        : dynamicRange == .sdr ? .sRGBMappedFromHLG : .hlg
-      let encoding = try request.encoding(for: color)
+      let (color, encoding) = request.plan(hlgSource: video.transferCharacteristics == 18)
       guard let description = CMSampleBufferGetFormatDescription(source.sample) else {
         throw ImageCaptureFailure.unsupportedPixelFormat
       }
@@ -155,7 +148,7 @@ enum ImageCapture {
       // raster and the encoded bytes.
       try source.lease.adjust(to: layout.byteCount + (data?.count ?? 0))
       return CapturedImage(
-        image: output, encodedData: data,
+        image: output, encodedData: data, encoding: encoding,
         metadata: CapturedImageMetadata(
           identity: source.identity, output: source.output,
           videoObservation: source.videoObservation,

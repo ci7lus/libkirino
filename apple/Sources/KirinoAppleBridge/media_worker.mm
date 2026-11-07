@@ -6,6 +6,7 @@
 #include "decode/video_budget.hpp"
 #include "demux/demux_internal.hpp"
 #include "kirino_deinterlace.h"
+#include "limit_detail.hpp"
 #include "si/si_internal.hpp"
 #include "timing/clock_map.hpp"
 #include "timing/seek_rate.hpp"
@@ -320,6 +321,7 @@ struct VideoInterval {
 struct MeteredSource {
   KirinoSource original{};
   uint64_t limit = 0, bytes = 0, total = 0;
+  KirinoAppleLimitDetail exceeded{};
 
   KirinoSource callbacks() {
     return {this,
@@ -330,14 +332,22 @@ struct MeteredSource {
             [](void *p, uint8_t *data, size_t size) {
               auto &s = *static_cast<MeteredSource *>(p);
               if (s.limit && s.bytes >= s.limit)
-                return KirinoReadResult{KIRINO_LIMIT, 0, 0};
+                return KirinoReadResult{kirino::apple::exceed(s.exceeded, KIRINO_APPLE_BUDGET_INPUT,
+                                                              KIRINO_MEDIA_UNKNOWN, s.limit,
+                                                              s.bytes, size,
+                                                              KIRINO_APPLE_INPUT_LIMIT_BYTES),
+                                        0, 0};
               if (s.limit)
                 size = static_cast<size_t>(std::min<uint64_t>(size, s.limit - s.bytes));
               auto result = s.original.read(s.original.context, data, size);
               if (result.count > size)
                 return KirinoReadResult{KIRINO_INVALID_DATA, 0, 0};
               if (result.count > UINT64_MAX - s.total)
-                return KirinoReadResult{KIRINO_LIMIT, 0, 0};
+                return KirinoReadResult{
+                    kirino::apple::exceed(s.exceeded, KIRINO_APPLE_BUDGET_COUNTER,
+                                          KIRINO_MEDIA_UNKNOWN, UINT64_MAX, s.total, result.count,
+                                          KIRINO_APPLE_COUNTER_INPUT_BYTES),
+                    0, 0};
               s.total += result.count;
               if (s.limit)
                 s.bytes += result.count;
@@ -605,6 +615,69 @@ extern "C" void kirino_apple_open_input_destroy(KirinoAppleOpenInput *input) { d
 
 struct KirinoAppleWorker {
   KirinoAppleFailureDetail failure{};
+  /* Kept apart from failure, which each converter call clears on entry. */
+  KirinoAppleLimitDetail limit{};
+  /* A refusal from admit_storage counts only if the demux call fails with it. */
+  KirinoAppleLimitDetail admission_limit{};
+
+  KirinoStatus exceed(KirinoAppleBudget budget, KirinoMediaKind kind,
+                      kirino::apple::LimitValue bound = {}, kirino::apple::LimitValue used = {},
+                      kirino::apple::LimitValue requested = {}, uint32_t reason = 0) {
+    return kirino::apple::exceed(limit, budget, kind, bound, used, requested, reason);
+  }
+
+  KirinoStatus adopt_conversion_limit(KirinoStatus status) {
+    if (status == KIRINO_LIMIT)
+      kirino::apple::adopt(limit, failure.limit);
+    return status;
+  }
+
+  KirinoStatus lane_limit(KirinoMediaKind kind, size_t bytes_limit, size_t used, size_t cost,
+                          size_t count, bool admitting) {
+    const bool bytes =
+        admitting ? cost > bytes_limit || used > bytes_limit - cost : used > bytes_limit;
+    if (bytes)
+      return exceed(KIRINO_APPLE_BUDGET_PACKET_BYTES, kind, bytes_limit, used,
+                    admitting ? kirino::apple::LimitValue(cost) : std::nullopt);
+    return exceed(KIRINO_APPLE_BUDGET_PACKET_COUNT, kind, lane_packet_count, count,
+                  admitting ? kirino::apple::LimitValue(1) : std::nullopt);
+  }
+
+  KirinoStatus kd_result(KDStatus status, kirino::apple::LimitValue bytes = {}) {
+    const auto result = kd_status(status);
+    if (result != KIRINO_LIMIT)
+      return result;
+    // KD does not expose its pending counters or which bound refused, so only
+    // an input above the byte bound names the bound.
+    if (bytes && *bytes > kd_config.max_pending_bytes)
+      return exceed(KIRINO_APPLE_BUDGET_DEINTERLACE, KIRINO_MEDIA_VIDEO,
+                    kd_config.max_pending_bytes, {}, bytes);
+    return exceed(KIRINO_APPLE_BUDGET_DEINTERLACE, KIRINO_MEDIA_VIDEO, {}, {}, bytes);
+  }
+
+  void classify_demux_limit() {
+    kirino::apple::adopt(limit, admission_limit);
+    kirino::apple::adopt(limit, input.exceeded);
+    if (limit.budget != KIRINO_APPLE_BUDGET_NONE || demux->io.status() != KIRINO_LIMIT)
+      return;
+    switch (demux->io.limit_reason()) {
+    case kirino::ReadLimit::bytes:
+      exceed(KIRINO_APPLE_BUDGET_INPUT, KIRINO_MEDIA_UNKNOWN, {}, demux->io.byte_count(), {},
+             KIRINO_APPLE_INPUT_LIMIT_BYTES);
+      break;
+    case kirino::ReadLimit::reads:
+      exceed(KIRINO_APPLE_BUDGET_INPUT, KIRINO_MEDIA_UNKNOWN, {}, demux->io.read_count(), {},
+             KIRINO_APPLE_INPUT_LIMIT_READS);
+      break;
+    case kirino::ReadLimit::deadline:
+      exceed(KIRINO_APPLE_BUDGET_INPUT, KIRINO_MEDIA_UNKNOWN, {}, {}, {},
+             KIRINO_APPLE_INPUT_LIMIT_DEADLINE);
+      break;
+    case kirino::ReadLimit::none:
+      break;
+    }
+  }
+
   std::unique_ptr<KirinoAppleOpenInput> opening;
   MeteredSource &input;
 
@@ -1119,7 +1192,8 @@ struct KirinoAppleWorker {
                             uint64_t frame_serial, uint8_t output_index,
                             KirinoSourcePosition source_position, KirinoAppleMedia **out) {
     if (video_sample_serial == UINT64_MAX)
-      return KIRINO_LIMIT;
+      return exceed(KIRINO_APPLE_BUDGET_COUNTER, KIRINO_MEDIA_VIDEO, UINT64_MAX,
+                    video_sample_serial, 1, KIRINO_APPLE_COUNTER_VIDEO_SAMPLE_SERIAL);
     if (!CMTIME_IS_NUMERIC(pts) || !CMTIME_IS_NUMERIC(duration) ||
         CMTimeCompare(duration, kCMTimeZero) <= 0)
       return KIRINO_INVALID_DATA;
@@ -1136,7 +1210,8 @@ struct KirinoAppleWorker {
       slot->recovering = false;
     }
     if (CVPixelBufferGetDataSize(pixel) > media_limit)
-      return KIRINO_LIMIT;
+      return exceed(KIRINO_APPLE_BUDGET_FRAME_BYTES, KIRINO_MEDIA_VIDEO, media_limit, {},
+                    CVPixelBufferGetDataSize(pixel));
     auto media = std::make_unique<KirinoAppleMedia>();
     NSDictionary *timing_info = @{
       @"value" : @(pts.value),
@@ -1204,7 +1279,7 @@ struct KirinoAppleWorker {
         kd_ended = true;
         ++work_revision;
       }
-      return kd_status(status);
+      return kd_result(status);
     }
     ++work_revision;
     const auto &frame = *kd_output_view(raw);
@@ -1282,7 +1357,7 @@ struct KirinoAppleWorker {
       if (!kd_draining) {
         auto status = kd_drain(kd.get());
         if (status != KD_OK && status != KD_END && status != KD_AGAIN)
-          return kd_status(status);
+          return kd_result(status);
         if (status != KD_AGAIN)
           kd_draining = true;
       }
@@ -1295,19 +1370,20 @@ struct KirinoAppleWorker {
       kd_draining = kd_ended = kd_format_reset = false;
       kd_image.reset();
     }
-    auto status = kirino_apple_video_converter_copy_pixel_buffer(video_converter.get(), frame,
-                                                                 &pending_pixel, &failure);
+    auto status = adopt_conversion_limit(kirino_apple_video_converter_copy_pixel_buffer(
+        video_converter.get(), frame, &pending_pixel, &failure));
     if (status == KIRINO_AGAIN)
       conversion_retry = true;
     if (status != KIRINO_OK)
       return status;
-    if (CVPixelBufferGetDataSize(pending_pixel) > media_limit) {
+    if (const auto bytes = CVPixelBufferGetDataSize(pending_pixel); bytes > media_limit) {
       CVPixelBufferRelease(pending_pixel);
       pending_pixel = nullptr;
-      return KIRINO_LIMIT;
+      return exceed(KIRINO_APPLE_BUDGET_FRAME_BYTES, KIRINO_MEDIA_VIDEO, media_limit, {}, bytes);
     }
     if (video_frame_serial == UINT64_MAX)
-      return KIRINO_LIMIT;
+      return exceed(KIRINO_APPLE_BUDGET_COUNTER, KIRINO_MEDIA_VIDEO, UINT64_MAX, video_frame_serial,
+                    1, KIRINO_APPLE_COUNTER_VIDEO_FRAME_SERIAL);
     const auto frame_serial = ++video_frame_serial;
     auto pts = CMTimeMake(view.pts.value, view.pts.timescale);
     auto duration = CMTimeMake(view.duration.value, view.duration.timescale);
@@ -1323,7 +1399,7 @@ struct KirinoAppleWorker {
       KDProcessor *raw = nullptr;
       auto status = kd_create(&kd_config, &raw);
       if (status != KD_OK)
-        return kd_status(status);
+        return kd_result(status);
       kd.reset(raw);
     }
     kd_image = kd_image_of(view);
@@ -1411,9 +1487,12 @@ struct KirinoAppleWorker {
     config.aac_selection = audio_command.dual_mono;
     slot.definition.codec_config = slot.configuration.data();
     KirinoDecoder *raw = nullptr;
-    auto status = kirino_decoder_create(&slot.definition, &config, &raw, nullptr);
+    KirinoDecodeFailure failure{};
+    auto status = kirino_decoder_create(&slot.definition, &config, &raw, &failure);
     if (status == KIRINO_OK)
       slot.decoder.reset(raw);
+    if (status == KIRINO_LIMIT)
+      exceed(KIRINO_APPLE_BUDGET_DECODER, slot.kind, {}, {}, {}, failure.reason);
     return status;
   }
 
@@ -1441,12 +1520,16 @@ struct KirinoAppleWorker {
     if (kind != KIRINO_MEDIA_AUDIO && kind != KIRINO_MEDIA_VIDEO)
       return KIRINO_OK;
     const auto limit = kind == KIRINO_MEDIA_AUDIO ? audio_packet_limit : video_packet_limit;
+    const auto refuse = [&] {
+      return kirino::apple::exceed(admission_limit, KIRINO_APPLE_BUDGET_PACKET_BYTES, kind, limit,
+                                   queued_bytes(kind), projected);
+    };
     if (projected > limit)
-      return KIRINO_LIMIT;
+      return refuse();
     if (queued_bytes(kind) <= limit - projected)
       return KIRINO_OK;
     if (kind != KIRINO_MEDIA_VIDEO)
-      return KIRINO_LIMIT;
+      return refuse();
     auto release_video_packets = [&](DecoderSlot &slot) {
       if (slot.kind == KIRINO_MEDIA_VIDEO && !slot.packets.empty()) {
         slot.packets.clear();
@@ -1458,7 +1541,7 @@ struct KirinoAppleWorker {
       release_video_packets(slot);
     for (auto &slot : queued_runs)
       release_video_packets(slot);
-    return queued_bytes(kind) <= limit - projected ? KIRINO_OK : KIRINO_LIMIT;
+    return queued_bytes(kind) <= limit - projected ? KIRINO_OK : refuse();
   }
 
   size_t compressed_bytes(KirinoMediaKind kind, size_t *count = nullptr) {
@@ -1481,7 +1564,7 @@ struct KirinoAppleWorker {
     });
     if (chosen == queued_runs.rend()) {
       if (!active)
-        return KIRINO_LIMIT;
+        return exceed(KIRINO_APPLE_BUDGET_RECOVERY_TARGET, KIRINO_MEDIA_VIDEO);
       recover_video(*active);
       std::erase_if(queued_runs, [](auto &s) { return s.kind == KIRINO_MEDIA_VIDEO; });
       return KIRINO_OK;
@@ -1537,7 +1620,7 @@ struct KirinoAppleWorker {
         used = compressed_bytes(kind, &count);
       }
       if (used > limit || count > lane_packet_count)
-        return KIRINO_LIMIT;
+        return lane_limit(kind, limit, used, 0, count, false);
       for (size_t n = 0; n < runs; ++n) {
         KirinoDemuxRunView run{};
         KirinoDemuxRunBufferInfo info{};
@@ -1631,7 +1714,7 @@ struct KirinoAppleWorker {
           !same_identity(selection.applied_track, run->track.id))
         return KIRINO_OK;
       if (queued_runs.size() >= 256)
-        return KIRINO_LIMIT;
+        return exceed(KIRINO_APPLE_BUDGET_QUEUED_RUNS, run->track.kind, 256, queued_runs.size(), 1);
       KirinoDemuxRunBufferInfo info{};
       auto status = kirino_demux_run_buffer_info(demux.get(), run->run_id, &info);
       if (status != KIRINO_OK)
@@ -1659,7 +1742,7 @@ struct KirinoAppleWorker {
     auto used = compressed_bytes(run->track.kind, &count);
     if (cost > limit || used > limit - cost || count >= lane_packet_count) {
       if (run->track.kind != KIRINO_MEDIA_VIDEO || cost > limit)
-        return KIRINO_LIMIT;
+        return lane_limit(run->track.kind, limit, used, cost, count, true);
       auto status = recover_video_backlog();
       if (status != KIRINO_OK)
         return status;
@@ -1669,7 +1752,7 @@ struct KirinoAppleWorker {
       count = 0;
       used = compressed_bytes(KIRINO_MEDIA_VIDEO, &count);
       if (used > limit - cost || count >= lane_packet_count)
-        return KIRINO_LIMIT;
+        return lane_limit(KIRINO_MEDIA_VIDEO, limit, used, cost, count, true);
     }
     target->packet_bytes += cost;
     target->packets.push_back(std::move(packet));
@@ -1686,8 +1769,8 @@ struct KirinoAppleWorker {
     if (slot.kind == KIRINO_MEDIA_VIDEO && video_scaler) {
       CMSampleBufferRef sample = nullptr;
       size_t bytes = 0;
-      auto status = kirino_apple_video_scaler_copy(video_scaler.get(), media->sample, &sample,
-                                                   &bytes, &failure);
+      auto status = adopt_conversion_limit(kirino_apple_video_scaler_copy(
+          video_scaler.get(), media->sample, &sample, &bytes, &failure));
       if (status == KIRINO_AGAIN) {
         slot.scale_pending = std::move(media);
         return status;
@@ -1711,7 +1794,8 @@ struct KirinoAppleWorker {
   KirinoStatus retain_offer(DecoderSlot &slot, KirinoAppleMedia *raw) {
     Media media(raw, kirino_apple_media_release);
     if (!media || media->view.byte_count > media_limit)
-      return KIRINO_LIMIT;
+      return exceed(KIRINO_APPLE_BUDGET_FRAME_BYTES, slot.kind, media_limit, {},
+                    media ? kirino::apple::LimitValue(media->view.byte_count) : std::nullopt);
     if (slot.needs_positioned_provenance && !media->clock)
       return KIRINO_AGAIN;
     const bool primary =
@@ -1782,7 +1866,7 @@ struct KirinoAppleWorker {
           if (!kd_draining) {
             auto status = kd_drain(kd.get());
             if (status != KD_OK && status != KD_END && status != KD_AGAIN)
-              return kd_status(status);
+              return kd_result(status);
             if (status != KD_AGAIN) {
               kd_draining = true;
               ++work_revision;
@@ -1804,7 +1888,7 @@ struct KirinoAppleWorker {
           return KIRINO_AGAIN;
         }
         if (status != KD_OK)
-          return kd_status(status);
+          return kd_result(status, CVPixelBufferGetDataSize(pending_video.buffer));
         ++work_revision;
         intervals.push_back(pending_interval);
         CVPixelBufferRelease(pending_pixel);
@@ -1857,6 +1941,19 @@ struct KirinoAppleWorker {
           }
           return {status, std::chrono::steady_clock::now() - started};
         });
+    if (outcome.status == KIRINO_LIMIT) {
+      if (const auto &bound = slot.codec_recovery.exceeded) {
+        const auto reason = bound->bound == RecoveryBound::calls ? KIRINO_APPLE_CODEC_RECOVERY_CALLS
+                            : bound->bound == RecoveryBound::bytes
+                                ? KIRINO_APPLE_CODEC_RECOVERY_BYTES
+                                : KIRINO_APPLE_CODEC_RECOVERY_MILLISECONDS;
+        exceed(KIRINO_APPLE_BUDGET_CODEC_RECOVERY, slot.kind, bound->limit, bound->used, {},
+               reason);
+      } else {
+        exceed(KIRINO_APPLE_BUDGET_DECODER, slot.kind, {}, {}, {},
+               kirino_decoder_failure(slot.decoder.get()).reason);
+      }
+    }
     switch (outcome.event) {
     case CodecEvent::frame: {
       ++work_revision;
@@ -1892,7 +1989,7 @@ struct KirinoAppleWorker {
         kd_draining = true;
         ++work_revision;
       } else if (status != KD_AGAIN)
-        return kd_status(status);
+        return kd_result(status);
     }
     return KIRINO_AGAIN;
   }
@@ -1992,7 +2089,11 @@ struct KirinoAppleWorker {
         continue;
       if (terminal == KIRINO_AGAIN) {
         KirinoPacket *raw = nullptr;
+        admission_limit = {};
+        input.exceeded = {};
         auto status = kirino_demux_next(demux.get(), &raw);
+        if (status == KIRINO_LIMIT)
+          classify_demux_limit();
         Packet packet(raw, kirino_packet_release);
         if (storage_video_recovery) {
           storage_video_recovery = false;
@@ -2002,8 +2103,12 @@ struct KirinoAppleWorker {
         }
         if (status == KIRINO_OK) {
           ++work_revision;
-          if (packet_cost(raw) > replay_limit)
-            return KIRINO_LIMIT;
+          if (packet_cost(raw) > replay_limit) {
+            const auto *run = kirino_packet_run(raw);
+            return exceed(KIRINO_APPLE_BUDGET_REPLAY_PACKET,
+                          run ? run->track.kind : KIRINO_MEDIA_UNKNOWN, replay_limit, {},
+                          packet_cost(raw));
+          }
           kirino_packet_retain(raw);
           Packet observed(raw, kirino_packet_release);
           auto epoch = decode_config.epoch;
@@ -2390,7 +2495,10 @@ extern "C" KirinoStatus kirino_apple_worker_step(KirinoAppleWorker *worker,
   auto result = kirino::api::boundary([&] {
     const auto before_work = worker->work_revision;
     worker->failure = {};
+    worker->limit = {};
     auto status = kirino::api::boundary([&] { return worker->step(*demand); });
+    if (status == KIRINO_LIMIT)
+      worker->exceed(KIRINO_APPLE_BUDGET_DEMUX, KIRINO_MEDIA_UNKNOWN);
     if (status == KIRINO_END && worker->byte_target &&
         worker->seek_start.kind == KIRINO_APPLE_SEEK_PENDING)
       worker->seek_start.kind = KIRINO_APPLE_SEEK_END;
@@ -2400,6 +2508,7 @@ extern "C" KirinoStatus kirino_apple_worker_step(KirinoAppleWorker *worker,
     worker->view(*out);
     out->did_work = worker->work_revision != before_work;
     out->failure = worker->failure;
+    out->failure.limit = status == KIRINO_LIMIT ? worker->limit : KirinoAppleLimitDetail{};
     return kirino_apple_record_step_failure(status, metadata, &out->failure);
   });
   if (!out->failure.metadata_valid)

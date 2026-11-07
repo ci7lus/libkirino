@@ -191,6 +191,8 @@ static KirinoStatus send_packet(KirinoDecoder *decoder, const KirinoPacket *pack
     }
 }
 ```
+
+各送信後にも`receive_ready`で出力を回収します。入力EOFでは`drain`を呼び、`AGAIN`なら受信して再試行し、排出を受理したあとも`receive`が`END`を返すまで受信します。`INVALID_DATA`は局所的な不正データとして扱えますが、`NO_MEMORY`、`LIMIT`、`UNSUPPORTED`、`IO_ERROR`は別に処理します。`kirino_decoder_failure`には理由、ネイティブコード、入力消費の有無が含まれます。  
 `source_pts`・`source_dts`・`source_duration`は入力の観測値、`pts`・`duration`は出力に使う時刻です。  
 代替値には推定フラグが付き、元の時刻がなければ無効のままです。不正データで推定の連続性を失った区間を、直前の音声へ詰めてはいけません。デコーダーは再生時計を管理しません。  
 映像のstrideは行あたりのバイト数、PCMのstrideは1サンプル進むバイト数です。  

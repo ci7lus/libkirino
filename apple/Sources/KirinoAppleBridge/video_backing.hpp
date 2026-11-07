@@ -3,6 +3,7 @@
 #include "api/frame_internal.hpp"
 #include "api/status_boundary.hpp"
 #include "decode/video_budget.hpp"
+#include "limit_detail.hpp"
 #include <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #include <IOSurface/IOSurfaceRef.h>
@@ -40,9 +41,14 @@ std::shared_ptr<kirino::decode::VideoBudgetState> video_backing_budget(CVPixelBu
 
 inline KirinoStatus reserve_video(const std::shared_ptr<kirino::decode::VideoBudgetState> &budget,
                                   kirino::decode::VideoStorage kind, size_t bytes, size_t images,
-                                  std::shared_ptr<kirino::decode::VideoLease> &out) {
-  if (images && bytes > budget->limits.max_image_bytes * images)
+                                  std::shared_ptr<kirino::decode::VideoLease> &out,
+                                  KirinoAppleLimitDetail *limit = nullptr) {
+  if (images && bytes > budget->limits.max_image_bytes * images) {
+    if (limit)
+      exceed(*limit, KIRINO_APPLE_BUDGET_IMAGE_BOUND, KIRINO_MEDIA_VIDEO,
+             budget->limits.max_image_bytes * images, {}, bytes);
     return KIRINO_LIMIT;
+  }
   try {
     out = std::make_shared<kirino::decode::VideoLease>(budget, kind, bytes, images);
   } catch (const kirino::api::Error &error) {

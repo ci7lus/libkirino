@@ -20,6 +20,12 @@ struct CodecStep {
   KirinoStatus status;
   CodecEvent event = CodecEvent::none;
 };
+enum class RecoveryBound { calls, bytes, milliseconds };
+
+struct RecoveryExceeded {
+  RecoveryBound bound;
+  uint64_t limit, used;
+};
 
 class CodecRecovery {
   bool input_first_ = false, recovering_ = false;
@@ -30,6 +36,7 @@ class CodecRecovery {
 
   KirinoStatus observe(CodecOperation op, CodecCallResult result, uint64_t bytes,
                        uint64_t max_bytes, std::chrono::milliseconds max_time) {
+    exceeded.reset();
     if (result.status != KIRINO_OK && result.status != KIRINO_AGAIN &&
         result.status != KIRINO_END && result.status != KIRINO_INVALID_DATA)
       return result.status;
@@ -52,14 +59,27 @@ class CodecRecovery {
     else if (recovering_ && (result.status == KIRINO_INVALID_DATA ||
                              (op != CodecOperation::receive && result.status == KIRINO_AGAIN)))
       ++no_progress_calls_;
-    if (recovering_ && (no_progress_calls_ >= max_no_progress_codec_calls ||
-                        recovery_bytes_ >= max_bytes || active_time_ >= max_time))
-      return KIRINO_LIMIT;
-    return result.status;
+    if (!recovering_)
+      return result.status;
+    const auto milliseconds = [](auto value) {
+      return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(value).count());
+    };
+    if (no_progress_calls_ >= max_no_progress_codec_calls)
+      exceeded = {RecoveryBound::calls, max_no_progress_codec_calls, no_progress_calls_};
+    else if (recovery_bytes_ >= max_bytes)
+      exceeded = {RecoveryBound::bytes, max_bytes, recovery_bytes_};
+    else if (active_time_ >= max_time)
+      exceeded = {RecoveryBound::milliseconds, milliseconds(max_time), milliseconds(active_time_)};
+    else
+      return result.status;
+    return KIRINO_LIMIT;
   }
 
 public:
   bool drain_sent = false, ended = false;
+  /* Set when advance returns KIRINO_LIMIT for its own bound rather than the
+   * codec's. */
+  std::optional<RecoveryExceeded> exceeded;
 
   template <class Call>
   CodecStep advance(std::optional<uint64_t> packet_bytes, bool closed, uint64_t max_bytes,

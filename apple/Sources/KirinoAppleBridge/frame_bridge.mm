@@ -349,11 +349,14 @@ kirino_apple_video_converter_copy_pixel_buffer(KirinoAppleVideoConverter *conver
                                                ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
                                                : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
         auto bound = kirino::apple::video_image_bound(v.width, v.height);
+        KirinoAppleLimitDetail ignored{};
+        auto &limit = failure ? failure->limit : ignored;
         if (bound > converter->images->limits.max_image_bytes)
-          return KIRINO_LIMIT;
+          return kirino::apple::exceed(limit, KIRINO_APPLE_BUDGET_IMAGE_BOUND, KIRINO_MEDIA_VIDEO,
+                                       converter->images->limits.max_image_bytes, {}, bound);
         std::shared_ptr<kirino::decode::VideoLease> lease;
         auto reserved = kirino::apple::reserve_video(
-            converter->images, kirino::decode::VideoStorage::image, bound, 1, lease);
+            converter->images, kirino::decode::VideoStorage::image, bound, 1, lease, &limit);
         if (reserved != KIRINO_OK)
           return reserved;
         auto allocation =
@@ -401,7 +404,8 @@ kirino_apple_video_converter_copy_pixel_buffer(KirinoAppleVideoConverter *conver
           return KIRINO_IO_ERROR;
         auto actual = kirino::apple::video_image_bytes(pixel.value);
         if (!actual || actual > bound || !lease->resize(actual))
-          return KIRINO_LIMIT;
+          return kirino::apple::exceed(limit, KIRINO_APPLE_BUDGET_IMAGE_BOUND, KIRINO_MEDIA_VIDEO,
+                                       bound, {}, actual);
         CFGuard<CVPixelBufferRef> wrapped;
         auto status = kirino::apple::wrap_video_backing(pixel.value, nullptr, std::move(lease),
                                                         converter->images, &wrapped.value);

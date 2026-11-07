@@ -1037,7 +1037,10 @@ public actor PlaybackSession {
     let timeline = epoch
     let position = PlaybackTime(await output.currentTime, epoch: timeline)
     let hasFrozen = await pipBranch.hasFrozen
-    let failure = await pipBranch.lastFailure
+    let latestVideo = history.samples.last { $0.kind == .video }
+      .flatMap { CMSampleBufferGetImageBuffer($0.sample) }
+    let oversized = latestVideo.map { !PiPVideoBranch.supports($0) } ?? false
+    let failure = await pipBranch.lastFailure ?? (oversized ? .notSupported : nil)
     let submitted = await pipBranch.submittedEnd.isNumeric
     let hasObserved: Bool
     if observingVideo, case .available = await pipBranch.observation() {

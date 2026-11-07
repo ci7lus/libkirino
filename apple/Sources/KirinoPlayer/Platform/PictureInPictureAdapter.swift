@@ -604,6 +604,7 @@ struct PictureInPictureSeekReceipt: Sendable {
     public func prepare() async throws {
       let initial = await session.pictureInPicturePlaybackSnapshot()
       guard initial.hasSource, !initial.ended else { throw PictureInPictureFailure.notPossible }
+      guard initial.failure != .notSupported else { throw PictureInPictureFailure.notSupported }
       try await lifecycle.prepare()
       let current = await session.pictureInPicturePlaybackSnapshot()
       guard current.hasSource, !current.ended,
@@ -625,6 +626,7 @@ struct PictureInPictureSeekReceipt: Sendable {
       guard initial.hasSource, !initial.ended else {
         throw PictureInPictureFailure.notPossible
       }
+      guard initial.failure != .notSupported else { throw PictureInPictureFailure.notSupported }
       let source = initial.sourceIncarnation
       try await lifecycle.start()
       let current = await session.pictureInPicturePlaybackSnapshot()

@@ -238,35 +238,14 @@ final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
     }
   }
 
-  func testEightKFrameReadsAReducedOverlay() async throws {
+  func testFrameAboveFourKIsRefused() async throws {
     let compositor = try await YUVCaptionCompositor.make(outputLimit: 256 * 1024 * 1024)
-    XCTAssertEqual(YUVCaptionCompositor.overlayScale(width: 7680, height: 4320), 2)
-    XCTAssertEqual(YUVCaptionCompositor.overlayScale(width: 3840, height: 2160), 1)
     let sample = try hlgSample(width: 7680, height: 4320)
-    let result = try await compositor.compose(
-      sample: sample, identity: identity,
-      captions: captions(
-        opaque(
-          red: 255, green: 255, blue: 255, canvas: CGSize(width: 3840, height: 2160),
-          rect: CGRect(x: 100, y: 50, width: 100, height: 30))))
-    XCTAssertEqual(
-      result.textures.first { $0.purpose == "captionRGBA" }.map { [$0.width, $0.height] },
-      [3840, 2160])
-    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(result.sample))
-    CVPixelBufferLockBaseAddress(pixel, .readOnly)
-    defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
-    let row = CVPixelBufferGetBytesPerRowOfPlane(pixel, 0)
-    let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixel, 0))
-    func code(_ x: Int, _ y: Int) -> Int {
-      Int(base.advanced(by: y * row).assumingMemoryBound(to: UInt16.self)[x] >> 6)
-    }
-    for (x, y, expected) in [
-      (200, 100, 721), (399, 159, 721), (199, 100, 400), (400, 100, 400), (300, 160, 400),
-      (7679, 4319, 400),
-    ] {
-      XCTAssertLessThanOrEqual(abs(code(x, y) - expected), 1, "x=\(x) y=\(y)")
-    }
-    XCTAssertLessThan(compositor.gpuUsage.peakBytes, 40 * 1024 * 1024)
+    do {
+      _ = try await compositor.compose(sample: sample, identity: identity, captions: captions(nil))
+      XCTFail("8K frame was composed")
+    } catch { XCTAssertEqual(error as? YUVCompositionFailure, .unsupportedPixelFormat) }
+    XCTAssertEqual(compositor.outputUsage.peakBytes, 0)
   }
 
   func testCaptionlessYUVDoesNotRequireColorConversionMetadata() async throws {

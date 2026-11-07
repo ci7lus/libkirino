@@ -165,12 +165,21 @@ actor PiPVideoBranch {
       _ = await output.flushPictureInPicture()
     }
   }
+  /// PiP shows video up to 3840×2160. Larger video is refused rather than reduced.
+  static func supports(_ pixel: CVPixelBuffer) -> Bool {
+    CVPixelBufferGetWidth(pixel) <= 3840 && CVPixelBufferGetHeight(pixel) <= 2160
+  }
   func offerSeed(_ media: OwnedMedia, scope: PresentationScope, stationary: Bool = false) async {
     defer { media.releasePiPStaging() }
     guard rendererRecovery == nil, prepared, !active, media.kind == .video,
       media.workerGeneration == scope.generation, media.trackID.sourceID == scope.sourceID,
       let pixel = CMSampleBufferGetImageBuffer(media.sample), let sampleID = media.sampleID
     else { return }
+    guard Self.supports(pixel) else {
+      lastFailure = .notSupported
+      return
+    }
+    if lastFailure == .notSupported { lastFailure = nil }
     let token = revision
     var resetStamp = await output.pictureInPictureSeedResetStamp
     guard token == revision, prepared, !active, rendererRecovery == nil else { return }
@@ -508,6 +517,12 @@ actor PiPVideoBranch {
       return .stale
     }
     guard rendererRecovery == nil else { return .backpressure }
+    guard Self.supports(pixel) else {
+      media.releasePiPStaging()
+      lastFailure = .notSupported
+      return .stale
+    }
+    if lastFailure == .notSupported { lastFailure = nil }
     if self.scope != scope {
       await clear()
       self.scope = scope
@@ -633,10 +648,8 @@ actor PiPVideoBranch {
     let layout = try ImageOutputLayout.make(
       width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel),
       sarNumerator: numerator, sarDenominator: denominator)
-    let scale = YUVCaptionCompositor.overlayScale(
-      width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))
     let target = CaptionTarget(
-      pixelWidth: Int32(layout.width / scale), pixelHeight: Int32(layout.height / scale))
+      pixelWidth: Int32(layout.width), pixelHeight: Int32(layout.height))
     guard target.isValid else { throw YUVCompositionFailure.resourceLimit }
     return target
   }

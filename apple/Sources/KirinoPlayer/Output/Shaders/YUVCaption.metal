@@ -54,7 +54,7 @@ kernel void caption_luma(texture2d<float, access::read> source [[texture(0)]],
                          constant CaptionYUVParameters &p [[buffer(0)]],
                          uint2 position [[thread_position_in_grid]]) {
     if (position.x >= destination.get_width() || position.y >= destination.get_height()) return;
-    float4 caption = caption_signal(overlay.read(position / uint(p.layout.z)), p);
+    float4 caption = caption_signal(overlay.read(position), p);
     float original = source.read(position).r;
     if (caption.a == 0) {
         destination.write(float4(original), position);
@@ -80,8 +80,7 @@ kernel void caption_chroma(texture2d<float, access::read> source [[texture(0)]],
                            constant CaptionYUVParameters &p [[buffer(0)]],
                            uint2 position [[thread_position_in_grid]]) {
     if (position.x >= destination.get_width() || position.y >= destination.get_height()) return;
-    const uint scale = uint(p.layout.z);
-    const int2 last = int2(overlay.get_width(), overlay.get_height()) * int(scale) - 1;
+    const int2 last = int2(overlay.get_width(), overlay.get_height()) - 1;
     float4 caption = 0;
     for (int y = -1; y <= 2; ++y) {
         float vertical = chroma_tap(p.layout.y, y);
@@ -90,7 +89,7 @@ kernel void caption_chroma(texture2d<float, access::read> source [[texture(0)]],
             float horizontal = chroma_tap(p.layout.x, x);
             if (horizontal == 0) continue;
             int2 pixel = clamp(int2(position * 2) + int2(x, y), int2(0), last);
-            caption += caption_signal(overlay.read(uint2(pixel) / scale), p) * horizontal * vertical;
+            caption += caption_signal(overlay.read(uint2(pixel)), p) * horizontal * vertical;
         }
     }
     float2 original = source.read(position).rg;

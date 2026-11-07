@@ -248,19 +248,17 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
-  /// Burns a white caption into the first decoded frame of each broadcast format, as
-  /// Picture in Picture does: 4K SDR, 4K HLG and 8K HLG with their own color metadata.
+  /// Burns a white caption into the first decoded frame of each 4K broadcast format, as
+  /// Picture in Picture does, with their own color metadata.
   func testRealMMTVideoComposesPiPCaptions() async throws {
     let directory = fixture.deletingLastPathComponent()
-    let cases = [
-      ("bs4k-sdr.mmts", 3840), ("bs4k-hlg.mmts", 3840), ("bs8k-multichannel.mmts", 3840),
-    ]
+    let cases = ["bs4k-sdr.mmts", "bs4k-hlg.mmts"]
     let available = cases.filter {
-      FileManager.default.fileExists(atPath: directory.appendingPathComponent($0.0).path)
+      FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
     }
     try XCTSkipIf(available.isEmpty, "MMT fixtures missing")
-    let compositor = try await YUVCaptionCompositor.make(outputLimit: 256 * 1024 * 1024)
-    for (name, overlayWidth) in available {
+    let compositor = try await YUVCaptionCompositor.make()
+    for name in available {
       let copied = Locked<DisplayImageSource?>(nil)
       _ = try await play(
         audio: 1, video: 1,
@@ -278,10 +276,8 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       }
       let source = try XCTUnwrap(copied.withLock { $0 }, name)
       let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(source.sample))
-      let scale = YUVCaptionCompositor.overlayScale(
-        width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))
       let canvas = CGSize(
-        width: CVPixelBufferGetWidth(pixel) / scale, height: CVPixelBufferGetHeight(pixel) / scale)
+        width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))
       let white = Data(repeating: 255, count: 64 * 64 * 4)
       let image = try XCTUnwrap(
         CGImage(
@@ -299,8 +295,6 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       do {
         let result = try await compositor.compose(
           sample: source.sample, identity: Self.identity, captions: captions)
-        XCTAssertEqual(
-          result.textures.first { $0.purpose == "captionRGBA" }?.width, overlayWidth, name)
         XCTAssertNotEqual(
           try YUVReference.codes(result.sample, plane: 0, depth: 10).prefix(8),
           try YUVReference.codes(source.sample, plane: 0, depth: 10).prefix(8), name)
@@ -310,10 +304,9 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     }
   }
 
-  /// One retained 8K PiP frame holds an owned source copy and a composited copy, about
-  /// 190 MiB, so the next source copy exceeds the PiP budget of two 8K images. The branch
-  /// names the budget instead of a start failure.
-  func testRealBS8KPiPReportsItsByteBudget() async throws {
+  /// PiP does not show video above 3840×2160: the 8K recording is refused before any
+  /// PiP copy is made, and playback itself continues.
+  func testRealBS8KPiPIsNotSupported() async throws {
     let url = fixture.deletingLastPathComponent().appendingPathComponent("bs8k-multichannel.mmts")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "8K fixture missing")
     let backend = await FakeOutput()
@@ -332,9 +325,13 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       try await Task.sleep(for: .milliseconds(100))
       failure = await session.pictureInPictureFailure()
     }
-    XCTAssertEqual(failure, .resourceLimit)
+    XCTAssertEqual(failure, .notSupported)
+    let snapshot = await session.pictureInPicturePlaybackSnapshot()
+    XCTAssertEqual(snapshot.failure, .notSupported)
     let usage = await session.pictureInPictureUsage()
-    XCTAssertLessThanOrEqual(usage.peakYUVBytes, PlaybackLimits().maxPiPYUVBytes)
+    XCTAssertEqual(usage.peakYUVBytes, 0)
+    let state = await session.state
+    XCTAssertEqual(state, .playing)
     await session.stop()
   }
 

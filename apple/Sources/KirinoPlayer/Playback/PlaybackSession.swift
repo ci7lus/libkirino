@@ -637,8 +637,7 @@ public actor PlaybackSession {
     let token = generation
     let timeline = epoch
     let route = outputRouteRevision
-    let source = try await acquireImageSource(
-      output: request.output, includeCaptions: request.includeCaptions)
+    let source = try await acquireImageSource(includeCaptions: request.includeCaptions)
     let task = Task.detached { [imageRenderer] in try imageRenderer(source, request) }
     let result = try await withTaskCancellationHandler(
       operation: { try await task.value },
@@ -661,35 +660,22 @@ public actor PlaybackSession {
       pipDroppedFrames: UInt64(pip.dropped))
   }
 
-  func acquireImageSource(output outputID: CaptionOutputID, includeCaptions: Bool) async throws
-    -> DisplayImageSource
-  {
+  func acquireImageSource(includeCaptions: Bool) async throws -> DisplayImageSource {
     let token = generation
     let timeline = epoch
     let route = outputRouteRevision
-    guard outputID != .normal || normalActivity == .active else {
+    guard normalActivity == .active else {
       throw ImageCaptureFailure.unavailable(.outputUnavailable)
     }
     guard source != nil, state != .idle, state != .failed else {
       throw ImageCaptureFailure.unavailable(.noDisplayedVideo)
-    }
-    if outputID == .pictureInPicture {
-      guard pipEnabled else { throw ImageCaptureFailure.unavailable(.outputUnavailable) }
-      let source = try await pipBranch.capture(
-        includeCaptions: includeCaptions, budget: presentationBudget)
-      guard imageAcquisitionIsCurrent(token, timeline: timeline), route == outputRouteRevision,
-        pipEnabled
-      else {
-        throw ImageCaptureFailure.stale
-      }
-      return source
     }
     let acquired = try await ImageCapture.acquire(
       includeCaptions: includeCaptions,
       mailbox: captionPresentation, budget: presentationBudget,
       isCurrent: { [self] in await imageAcquisitionIsCurrent(token, timeline: timeline) },
       observe: { [self] in
-        try await imageObservation(output: outputID)
+        try await imageObservation()
       }
     )
     guard token == generation, timeline == epoch, state != .idle,
@@ -702,21 +688,21 @@ public actor PlaybackSession {
   private func imageAcquisitionIsCurrent(_ token: UInt64, timeline: UInt64) -> Bool {
     token == generation && timeline == epoch && state != .idle && state != .failed
   }
-  private func imageObservation(output outputID: CaptionOutputID) async throws -> ObservedVideo {
-    guard outputID == .normal, normalActivity == .active else {
+  private func imageObservation() async throws -> ObservedVideo {
+    guard normalActivity == .active else {
       throw ImageCaptureFailure.unavailable(.outputUnavailable)
     }
-    if outputID == .normal, holdingFrozen, let video = await output.frozenVideo,
+    if holdingFrozen, let video = await output.frozenVideo,
       let pixel = CMSampleBufferGetImageBuffer(video.sample)
     {
       return ObservedVideo(
         pixelBuffer: pixel, sample: video.sample, identity: video.identity,
-        output: outputID,
+        output: .normal,
         stamp: VideoObservationStamp(
           revision: generation,
           uptimeNanoseconds: DispatchTime.now().uptimeNanoseconds))
     }
-    switch await observeDisplayedVideo(output: outputID) {
+    switch await observeDisplayedVideo(output: .normal) {
     case .available(let video): return video
     case .unavailable(let reason):
       switch reason {

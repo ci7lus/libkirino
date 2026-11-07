@@ -354,26 +354,16 @@ final class PiPOutputTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(receipt.caption.state, .available)
     XCTAssertEqual(receipt.superimpose.state, .available)
     XCTAssertEqual(receipt.identity?.sampleID?.serial, 1)
-    let withCaptions = try await branch.capture(
-      includeCaptions: true, budget: PresentationBudget())
-    let withoutCaptions = try await branch.capture(
-      includeCaptions: false, budget: PresentationBudget())
-    XCTAssertEqual(withCaptions.captions?.sequence, receipt.sequence)
-    XCTAssertTrue(withCaptions.captionsAreBurned)
-    XCTAssertNil(withoutCaptions.captions)
-    XCTAssertEqual(withCaptions.identity, withoutCaptions.identity)
     let inlineCandidate = await branch.inlineSeed(
       at: CMTime(value: 3, timescale: 1), scope: presentation)
     let inline = try XCTUnwrap(inlineCandidate)
+    let original = try media(1, time: 3, catalog: catalog, timeline: timeline).sample
     XCTAssertEqual(
       try YUVReference.codes(inline.sample, plane: 0, depth: 8),
-      try YUVReference.codes(withoutCaptions.sample, plane: 0, depth: 8))
+      try YUVReference.codes(original, plane: 0, depth: 8))
     XCTAssertNotEqual(
       try YUVReference.codes(inline.sample, plane: 0, depth: 8),
-      try YUVReference.codes(withCaptions.sample, plane: 0, depth: 8))
-    XCTAssertNotEqual(
-      try YUVReference.codes(withCaptions.sample, plane: 0, depth: 8),
-      try YUVReference.codes(withoutCaptions.sample, plane: 0, depth: 8))
+      try YUVReference.codes(XCTUnwrap(submitted), plane: 0, depth: 8))
     await branch.pump()
     inputAssertEqual(
       await captions.information(output: .pictureInPicture, scope: scope).sequence, 1)

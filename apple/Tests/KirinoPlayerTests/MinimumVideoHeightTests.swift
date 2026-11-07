@@ -187,10 +187,6 @@ final class MinimumVideoHeightTests: XCTestCase, @unchecked Sendable {
       output.pipDisplayedSample.flatMap(CMSampleBufferGetImageBuffer).map(CVPixelBufferGetHeight),
       540)
     await session.pause()
-    let captured = try await session.captureImage(
-      .init(output: .pictureInPicture, includeCaptions: false))
-    XCTAssertEqual(captured.image.height, 540)
-    XCTAssertEqual(captured.metadata.sourceVideoMetadata.height, 240)
     await session.setPictureInPictureEnabled(false)
     let frozen = try await session.captureImage(.init(includeCaptions: false))
     XCTAssertEqual(frozen.image.height, 540)

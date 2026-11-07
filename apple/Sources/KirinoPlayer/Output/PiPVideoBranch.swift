@@ -957,48 +957,6 @@ actor PiPVideoBranch {
     await pump()
     return (nil, frozen != nil)
   }
-  func capture(includeCaptions: Bool, budget: PresentationBudget) async throws
-    -> DisplayImageSource
-  {
-    for _ in 0..<2 {
-      guard let (frame, observed) = await observedFrame(), let pixel = observed.pixelBuffer
-      else {
-        throw ImageCaptureFailure.unavailable(.noDisplayedVideo)
-      }
-      let token = revision
-      let receipt: AppliedCaptionSnapshot?
-      if frozen?.video.identity == frame.video.identity {
-        receipt = frozenCaption
-      } else {
-        receipt = await confirm(frame)
-      }
-      if includeCaptions, receipt == nil {
-        throw ImageCaptureFailure.unavailable(.captionUnobserved)
-      }
-      let captionStamp = receipt.map {
-        VideoObservationStamp(
-          revision: $0.sequence,
-          uptimeNanoseconds: observed.stamp.uptimeNanoseconds)
-      }
-      let sample = includeCaptions ? frame.video.sample : frame.source.sample
-      let input = ObservedVideo(
-        pixelBuffer: includeCaptions ? pixel : frame.source.pixelBuffer,
-        sample: sample, identity: frame.video.identity, output: .pictureInPicture,
-        stamp: observed.stamp)
-      let source = try await Task.detached {
-        try ImageCapture.copy(
-          input, captions: includeCaptions ? receipt : nil,
-          captionObservation: includeCaptions ? captionStamp : nil, budget: budget,
-          captionsAreBurned: includeCaptions)
-      }.value
-      if token == revision, let (after, _) = await observedFrame(),
-        after.video.identity == frame.video.identity
-      {
-        return source
-      }
-    }
-    throw ImageCaptureFailure.unavailable(.captionApplying)
-  }
   var usage: Usage {
     Usage(
       running: running.count, pending: pending == nil ? 0 : 1,

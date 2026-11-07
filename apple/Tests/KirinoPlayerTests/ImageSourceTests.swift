@@ -201,8 +201,7 @@ final class ImageSourceTests: XCTestCase, @unchecked Sendable {
         try JSONEncoder().encode(evidence).write(
           to: directory.appendingPathComponent("image-source-display-failure.json"))
       }
-      let source = try await session!.acquireImageSource(
-        output: .normal, includeCaptions: false)
+      let source = try await session!.acquireImageSource(includeCaptions: false)
       await session!.stop()
       session = nil
       XCTAssertEqual(CVPixelBufferGetWidth(source.pixelBuffer), 320)

@@ -27,16 +27,14 @@ public enum ImageOutputColor: Sendable, Equatable {
 /// The source's colour is known only after capture, so the request says what to
 /// return for each kind of video.
 public struct ImageCaptureRequest: Sendable {
-  public let output: CaptionOutputID
   public let includeCaptions: Bool
   /// Encodes the sRGB image of video that is not HLG.
   public let sdrVideo: ImageEncoding?
   public let hlgVideo: HLGVideoImage
   public init(
-    output: CaptionOutputID = .normal, includeCaptions: Bool = true,
+    includeCaptions: Bool = true,
     sdrVideo: ImageEncoding? = nil, hlgVideo: HLGVideoImage = .hlg(nil)
   ) {
-    self.output = output
     self.includeCaptions = includeCaptions
     self.sdrVideo = sdrVideo
     self.hlgVideo = hlgVideo
@@ -69,7 +67,6 @@ public struct ImageCaptureRequest: Sendable {
 }
 public struct CapturedImageMetadata: Sendable {
   public let identity: PresentationIdentity
-  public let output: CaptionOutputID
   public let videoObservation: VideoObservationStamp
   public let captionObservation: VideoObservationStamp?
   public let pixelWidth: Int
@@ -122,13 +119,11 @@ final class DisplayImageSource: @unchecked Sendable {
   let captions: AppliedCaptionSnapshot?
   let captionObservation: VideoObservationStamp?
   let lease: PresentationLease
-  let captionsAreBurned: Bool
   init(
     sample: CMSampleBuffer, pixelBuffer: CVPixelBuffer, observed: ObservedVideo,
     captions: AppliedCaptionSnapshot?, captionObservation: VideoObservationStamp?,
-    lease: PresentationLease, captionsAreBurned: Bool = false
+    lease: PresentationLease
   ) {
-    self.captionsAreBurned = captionsAreBurned
     self.sample = sample
     self.pixelBuffer = pixelBuffer
     identity = observed.identity

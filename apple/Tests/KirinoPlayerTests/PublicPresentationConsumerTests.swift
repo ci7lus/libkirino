@@ -17,13 +17,11 @@ final class PublicPresentationConsumerTests: XCTestCase, @unchecked Sendable {
       _ = try await session.captureImage(ImageCaptureRequest(sdrVideo: .jpeg(quality: .nan)))
       XCTFail("Invalid JPEG quality accepted")
     } catch { XCTAssertEqual(error as? ImageCaptureFailure, .invalidRequest) }
-    for output in [CaptionOutputID.normal, .pictureInPicture] {
-      do {
-        _ = try await session.captureImage(
-          ImageCaptureRequest(output: output, includeCaptions: false, sdrVideo: .png))
-        XCTFail("Stopped output returned an image")
-      } catch ImageCaptureFailure.unavailable {}
-    }
+    do {
+      _ = try await session.captureImage(
+        ImageCaptureRequest(includeCaptions: false, sdrVideo: .png))
+      XCTFail("Stopped output returned an image")
+    } catch ImageCaptureFailure.unavailable {}
     let after = await session.captionInformation()
     XCTAssertEqual(after.sequence, before.sequence)
     let usage = await session.presentationResourceUsage()
@@ -69,7 +67,6 @@ final class PublicPresentationConsumerTests: XCTestCase, @unchecked Sendable {
       let after = await session.captionInformation()
       XCTAssertEqual(after.sequence, before.sequence)
       XCTAssertNotNil(image.metadata.identity.sampleID)
-      XCTAssertEqual(image.metadata.output, .normal)
       XCTAssertEqual(image.metadata.outputColor, .sRGB)
       XCTAssertEqual(image.encoding, .png)
       XCTAssertGreaterThan(image.metadata.videoObservation.revision, 0)

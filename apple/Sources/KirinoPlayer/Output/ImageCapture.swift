@@ -69,7 +69,7 @@ enum ImageCapture {
         }
       }
       var image = CIImage(cvPixelBuffer: pixel)
-      if !source.captionsAreBurned, let captions = source.captions?.image,
+      if let captions = source.captions?.image,
         captions.size.width > 0,
         captions.size.height > 0
       {
@@ -150,7 +150,7 @@ enum ImageCapture {
       return CapturedImage(
         image: output, encodedData: data, encoding: encoding,
         metadata: CapturedImageMetadata(
-          identity: source.identity, output: source.output,
+          identity: source.identity,
           videoObservation: source.videoObservation,
           captionObservation: source.captionObservation,
           pixelWidth: layout.width, pixelHeight: layout.height,
@@ -160,8 +160,7 @@ enum ImageCapture {
   }
   static func copy(
     _ observed: ObservedVideo, captions: AppliedCaptionSnapshot?,
-    captionObservation: VideoObservationStamp? = nil, budget: PresentationBudget,
-    captionsAreBurned: Bool = false
+    captionObservation: VideoObservationStamp? = nil, budget: PresentationBudget
   ) throws -> DisplayImageSource {
     // The copy is of the sample; the displayed buffer differs when it was mapped for
     // an SDR screen.
@@ -182,8 +181,7 @@ enum ImageCapture {
     CVBufferSetAttachment(pixel, PresentationLease.attachmentKey, lease, .shouldNotPropagate)
     return DisplayImageSource(
       sample: sample, pixelBuffer: pixel, observed: observed,
-      captions: captions, captionObservation: captionObservation, lease: lease,
-      captionsAreBurned: captionsAreBurned)
+      captions: captions, captionObservation: captionObservation, lease: lease)
   }
 
   static func acquire(

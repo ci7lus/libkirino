@@ -572,7 +572,7 @@ import KirinoAppleBridge
           sample: copied, pixelBuffer: source.pixelBuffer,
           observed: observed, captions: source.captions,
           captionObservation: source.captionObservation,
-          lease: source.lease, captionsAreBurned: source.captionsAreBurned))
+          lease: source.lease))
     case .composed(let video):
       return .composed(
         CompositedVideo(

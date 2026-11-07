@@ -416,6 +416,31 @@ extension PictureInPictureTests {
       successor.didStop()
     }
   }
+  /// EOF retires the controller without closing the automatic episode, so preparing again
+  /// for a replay arms the new controller from the app's unchanged policy.
+  func testPreparationAfterPlaybackEndRearmsAutomaticPolicy() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    lifecycle.automaticallyStartsFromInline = true
+    try await lifecycle.prepare()
+    let first = factory.controllers[0]
+    XCTAssertTrue(first.automaticStartEnabled)
+    first.callbacks.event(first, .playbackEnded)
+    try await wait { lifecycle.state == .idle }
+    lifecycle.automaticallyStartsFromInline = true
+    try await lifecycle.prepare()
+    let second = factory.controllers[1]
+    XCTAssertTrue(second.automaticStartEnabled)
+    second.callbacks.event(second, .willStart)
+    second.didStart()
+    try await wait { lifecycle.state == .active }
+    XCTAssertEqual(second.stops, 0)
+    second.didStop(.closed)
+    try await wait { lifecycle.state == .ready }
+    XCTAssertFalse(second.automaticStartEnabled, "the OS close still ends the episode")
+    try await lifecycle.prepare()
+    XCTAssertFalse(second.automaticStartEnabled)
+  }
   func testPlaybackEndInsideFactoryNeverStartsControllerOrFails() async throws {
     let factory = FakePictureInPictureFactory()
     let lifecycle = PictureInPictureLifecycle(supported: true, timeout: .milliseconds(100)) {

@@ -268,6 +268,9 @@ extension PictureInPictureControlling {
       sender.stop()
       retireController()
       finishStop()
+      // Only an explicit stop or the OS close ends the automatic episode; the next
+      // controller prepared for a replay follows the app's unchanged policy.
+      automaticArmed = automaticallyStartsFromInline
     case .possibleChanged:
       beginIfPossible()
       for subscriber in subscribers.values { subscriber.yield(update) }

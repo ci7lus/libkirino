@@ -109,13 +109,13 @@ import XCTest
 }
 
 extension PictureInPictureTests {
-  func testUnknownDurationIsNotZeroRangeAndSkipCompletesOnce() async throws {
+  func testUnknownDurationIsOpenEndedAndSkipCompletesOnce() async throws {
     let current = PlaybackTime(value: 8, timescale: 1)
-    XCTAssertFalse(
+    XCTAssertTrue(
       PictureInPictureRange.make(
         hasContent: true, live: false,
         known: nil, current: current
-      ).isValid)
+      ).duration.isPositiveInfinity)
     let live = PictureInPictureRange.make(
       hasContent: true, live: true, known: nil, current: current)
     XCTAssertTrue(live.duration.isPositiveInfinity)
@@ -128,11 +128,11 @@ extension PictureInPictureTests {
         known: known, current: current),
       CMTimeRange(
         start: CMTime(value: 7, timescale: 1), duration: CMTime(value: 5, timescale: 1)))
-    XCTAssertFalse(
+    XCTAssertTrue(
       PictureInPictureRange.make(
         hasContent: true, live: false,
         known: known, current: known.end
-      ).isValid)
+      ).duration.isPositiveInfinity)
     XCTAssertFalse(
       PictureInPictureRange.make(
         hasContent: false, live: true,

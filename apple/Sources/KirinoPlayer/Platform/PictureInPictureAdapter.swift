@@ -404,14 +404,17 @@ enum PictureInPictureRange {
     -> CMTimeRange
   {
     guard hasContent, current.valid else { return .invalid }
-    if live { return CMTimeRange(start: .zero, duration: .positiveInfinity) }
+    // AVKit shows a loading spinner instead of the video for an invalid range, so
+    // content whose span is unknown, or already passed, is open-ended like live.
+    let unbounded = CMTimeRange(start: .zero, duration: .positiveInfinity)
+    if live { return unbounded }
     guard let known, known.start.valid, known.end.valid,
       CMTimeCompare(known.end.cmTime, known.start.cmTime) > 0,
       CMTimeCompare(current.cmTime, known.start.cmTime) >= 0,
       CMTimeCompare(current.cmTime, known.end.cmTime) < 0
-    else { return .invalid }
+    else { return unbounded }
     let duration = CMTimeSubtract(known.end.cmTime, known.start.cmTime)
-    guard duration.isNumeric, CMTimeCompare(duration, .zero) > 0 else { return .invalid }
+    guard duration.isNumeric, CMTimeCompare(duration, .zero) > 0 else { return unbounded }
     return CMTimeRange(start: known.start.cmTime, duration: duration)
   }
 }

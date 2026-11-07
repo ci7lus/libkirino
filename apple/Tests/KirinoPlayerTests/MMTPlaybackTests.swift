@@ -344,6 +344,33 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       trackID: PlaybackTrackID(sourceID: id, value: 1), pts: .invalid, duration: .invalid)
   }
 
+  /// AVKit shows a spinner for an invalid PiP range. MMT recordings have no seekable
+  /// range, so PiP uses their estimated observed span.
+  func testRealMMTRecordingGivesPiPAValidRange() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let session = await PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+    _ = try await session.prepare(PlaybackSourceContext(.file(fixture)))
+    let display = await backend.displayingAtClock()
+    try await session.play()
+    let clock = await backend.advancingClock()
+    defer {
+      clock.cancel()
+      display.cancel()
+    }
+    var range = CMTimeRange.invalid
+    let deadline = ContinuousClock.now + .seconds(10)
+    while !range.isValid || range.duration.isPositiveInfinity, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(100))
+      range = await session.pictureInPicturePlaybackSnapshot().range
+    }
+    XCTAssertTrue(range.isValid)
+    XCTAssertEqual(CMTimeGetSeconds(range.duration), 251.8, accuracy: 1)
+    await session.stop()
+  }
+
   func testRealBS8KVideoCapturesAtFullSize() async throws {
     let url = fixture.deletingLastPathComponent().appendingPathComponent("bs8k-multichannel.mmts")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "8K fixture missing")

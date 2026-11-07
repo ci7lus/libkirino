@@ -1027,6 +1027,14 @@ public actor PlaybackSession {
     await setPictureInPicturePrepared(false)
     _ = await output.attachPictureInPicture(nil, binding: nil)
   }
+  /// The estimated span of a recording without a seekable range, such as MMT, in the
+  /// playback clock's domain.
+  private static func observedRange(_ time: RecordingTimeInformation?) -> SeekTimeRange? {
+    guard let time, !time.mediaTimelineDiscontinuous, let start = time.observedStart,
+      let end = time.observedEnd
+    else { return nil }
+    return SeekTimeRange(evidence: .observedMedia, start: start, end: end)
+  }
   /// The displayed PiP frame is observed only when asked, because reading it copies the
   /// frame from the renderer and only an active PiP window checks it.
   func pictureInPicturePlaybackSnapshot(observingVideo: Bool = true) async
@@ -1055,7 +1063,8 @@ public actor PlaybackSession {
         && (((seeking?.hasVideo ?? hasVideoOutput) && videoIntent.requested != .disabled)
           || hasFrozen),
       live: source?.isLive ?? false,
-      known: seeking?.range ?? catalog?.capabilities.knownTimeRange,
+      known: seeking?.range ?? catalog?.capabilities.knownTimeRange
+        ?? Self.observedRange(positionTracker.current.recordingTime),
       current: position)
     return PictureInPicturePlaybackSnapshot(
       sourceIncarnation: incarnation, generation: token, epoch: timeline,

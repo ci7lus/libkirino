@@ -34,7 +34,7 @@
     }
     @MainActor static func normalLaunch(_ directory: URL) async throws {
       let model = PlayerModel()
-      let logger = PlaybackDiagnosticLog(directory: directory)
+      let logger = KirinoTest.PlaybackDiagnosticLog(directory: directory)
       model.diagnosticLog = logger
       let starting = Task { await model.start() }
       let deadline = ContinuousClock.now + .seconds(3)
@@ -92,7 +92,7 @@
       let slow = root.appending(path: "slow")
       let entered = DispatchSemaphore(value: 0)
       let release = DispatchSemaphore(value: 0)
-      let log = PlaybackDiagnosticLog(
+      let log = KirinoTest.PlaybackDiagnosticLog(
         directory: slow,
         io: .init(beforeWrite: {
           entered.signal()
@@ -116,10 +116,10 @@
         records.contains { (($0["loss"] as? [String: Any])?["droppedRecords"] as? Int ?? 0) > 0 })
 
       let privacy = root.appending(path: "privacy")
-      let privateLog = PlaybackDiagnosticLog(directory: privacy)
+      let privateLog = KirinoTest.PlaybackDiagnosticLog(directory: privacy)
       let secret = "URL_PATH_HEADER_PROGRAM_CAPTION_SECRET"
       let diagnostic = PlaybackDiagnostic(
-        code: -1, recoverable: false, limitReached: false,
+        code: -1, recoverable: false, cause: .unnamedLimit,
         origin: .outputVideo,
         context: .init(
           generation: 1,
@@ -136,6 +136,7 @@
       let privacyLines = try lines(privacy)
       let encodedError = (privacyLines[0]["record"] as! [String: Any])["error"] as! [String: Any]
       precondition((encodedError["platformDomain"] as! String).utf8.count <= 96)
+      precondition(encodedError["cause"] as? String == "unnamedLimit")
 
       let rotate = root.appending(path: "rotation")
       try manager.createDirectory(at: rotate, withIntermediateDirectories: true)
@@ -146,7 +147,8 @@
         if index == 0 { data.append(Data("incomplete".utf8)) }
         try data.write(to: rotate.appending(path: "playback-\(index).jsonl"))
       }
-      var rotating: PlaybackDiagnosticLog? = PlaybackDiagnosticLog(directory: rotate)
+      var rotating: KirinoTest.PlaybackDiagnosticLog? = KirinoTest.PlaybackDiagnosticLog(
+        directory: rotate)
       _ = rotating!.offer(record(textBytes: 1800))
       await rotating!.finish()
       rotating = nil
@@ -155,7 +157,7 @@
       precondition(
         rotated.contains { (($0["loss"] as? [String: Any])?["truncatedSamples"] as? Int ?? 0) > 0 })
       // Restart appends under a new process-lock owner and preserves complete lines.
-      let restarted = PlaybackDiagnosticLog(directory: rotate)
+      let restarted = KirinoTest.PlaybackDiagnosticLog(directory: rotate)
       _ = restarted.offer(.init(kind: .close))
       await restarted.finish()
       rotated = try lines(rotate)
@@ -165,7 +167,7 @@
       for short in [false, true] {
         let warnings = NSLockCounter()
         let target = root.appending(path: short ? "short" : "full")
-        let failing = PlaybackDiagnosticLog(
+        let failing = KirinoTest.PlaybackDiagnosticLog(
           directory: target,
           io: .init(
             write: { fd, data in
@@ -181,7 +183,7 @@
       }
       let notDirectory = root.appending(path: "not-a-directory")
       try Data().write(to: notDirectory)
-      let denied = PlaybackDiagnosticLog(directory: notDirectory, io: .init(warning: {}))
+      let denied = KirinoTest.PlaybackDiagnosticLog(directory: notDirectory, io: .init(warning: {}))
       _ = denied.offer(.init(kind: .startup))
       await denied.finish()
       precondition(denied.statistics.disabled)
@@ -199,14 +201,14 @@
         child.terminate()
         child.waitUntilExit()
       }
-      let contended = PlaybackDiagnosticLog(directory: locked, io: .init(warning: {}))
+      let contended = KirinoTest.PlaybackDiagnosticLog(directory: locked, io: .init(warning: {}))
       _ = contended.offer(.init(kind: .startup))
       await contended.finish()
       precondition(contended.statistics.disabled)
       precondition(!manager.fileExists(atPath: locked.appending(path: "playback-0.jsonl").path))
 
       let gate = DispatchSemaphore(value: 0)
-      let blocked = PlaybackDiagnosticLog(
+      let blocked = KirinoTest.PlaybackDiagnosticLog(
         directory: root.appending(path: "blocked"),
         io: .init(beforeWrite: { _ = gate.wait(timeout: .now() + 5) }))
       _ = blocked.offer(.init(kind: .state))

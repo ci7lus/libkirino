@@ -35,7 +35,7 @@ class PlaybackDiagnosticReleaseTests(unittest.TestCase):
             rejected = compile(RELEASE)
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("has no member 'videoDiagnostics'", rejected.stderr)
-            source.write_text('import KirinoPlayer\nlet existing = PlaybackDiagnostic(code: -1, recoverable: false, limitReached: false)\n')
+            source.write_text('import KirinoPlayer\nlet existing = PlaybackDiagnostic(code: -1, recoverable: false)\n')
             preserved = compile(RELEASE)
             self.assertEqual(preserved.returncode, 0, preserved.stderr)
 

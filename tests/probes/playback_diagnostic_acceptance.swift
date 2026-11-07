@@ -14,7 +14,7 @@
       ]
       for stage in stages {
         let directory = root.appending(path: stage.rawValue)
-        let log = PlaybackDiagnosticLog(directory: directory)
+        let log = KirinoTest.PlaybackDiagnosticLog(directory: directory)
         let backend = await OutputActor.run {
           let b = FakeOutput()
           b.autoComplete = true
@@ -31,7 +31,8 @@
             if value.trigger == .stopped { return }
           }
         }
-        _ = try await session.prepare(.file(URL(fileURLWithPath: "/controlled-fixture")))
+        _ = try await session.prepare(
+          PlaybackSourceContext(.file(URL(fileURLWithPath: "/controlled-fixture"))))
         let generation = await session.generation
         _ = await session.receive(
           .media(

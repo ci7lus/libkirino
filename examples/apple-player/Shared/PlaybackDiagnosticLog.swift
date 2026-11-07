@@ -7,7 +7,8 @@
 
   struct PlaybackLogError: Encodable, Sendable {
     let code: Int32
-    let recoverable, limitReached: Bool
+    let recoverable: Bool
+    let cause: String?
     let origin: String
     let generation: UInt64?
     let nativeStatus, metadataStatus: Int32?
@@ -16,7 +17,7 @@
     init(_ diagnostic: PlaybackDiagnostic) {
       code = diagnostic.code
       recoverable = diagnostic.recoverable
-      limitReached = diagnostic.limitReached
+      cause = diagnostic.cause.map { String(describing: $0) }
       origin = String(describing: diagnostic.origin)
       generation = diagnostic.context?.generation
       nativeStatus = diagnostic.context?.nativeStatus

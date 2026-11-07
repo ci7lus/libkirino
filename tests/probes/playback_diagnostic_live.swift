@@ -8,7 +8,7 @@
     @MainActor static func main() async throws {
       let root = URL(fileURLWithPath: CommandLine.arguments[2])
       let model = PlayerModel()
-      let log = PlaybackDiagnosticLog(directory: root)
+      let log = KirinoTest.PlaybackDiagnosticLog(directory: root)
       model.diagnosticLog = log
       let starting = Task { await model.start() }
       let deadline = ContinuousClock.now + .seconds(3)

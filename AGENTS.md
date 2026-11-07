@@ -2,15 +2,17 @@
 
 ## 着手時
 
-1. `git status --short`と`git log -8 --oneline`を確認する。他者の変更を巻き戻さず、混在するcheckoutでbranch切替・stash・checkoutをしない。指示なくworktreeを作成したりbranchを移動したりしない。
-2. [対応表](docs/support-matrix.md)、[開発と試験](docs/development.md)、依頼に対応するコード・試験を読む。実装済みと検証済みを区別する。
-3. `git rev-parse --path-format=absolute --git-common-dir`の出力の親を元checkoutとして、その`.local/agent/project-context.md`を読む。そこから再利用許諾の確定・訂正記録、参照先、task記録へ進む。
-4. 過去の引き継ぎは元checkoutの`.local/agent/worktree-archives/*/handoff.md`も探す。親ディレクトリ名が`.tmp-`で始まるものは除く。該当する`handoff.md`があれば先に読み、相対パスは元checkout、コードは記録の適用commitを基準に解決する。
+1. `git rev-parse --git-dir`と`git rev-parse --git-common-dir`を比較する。linked worktreeなら、再開時も含め、最初に`python3 scripts/worktree.py setup`を実行する。`conflict`・`collision`は解消してから進む。
+2. `git status --short`と`git log -8 --oneline`を確認する。他者の変更を巻き戻さず、混在するcheckoutでbranch切替・stash・checkoutをしない。指示なくworktreeを作成したりbranchを移動したりしない。
+3. [対応表](docs/support-matrix.md)、[開発と試験](docs/development.md)、依頼に対応するコード・試験を読む。実装済みと検証済みを区別する。
+4. `git rev-parse --path-format=absolute --git-common-dir`の出力の親を元checkoutとして、その`.local/agent/project-context.md`を読む。そこから再利用許諾の確定・訂正記録、参照先、task記録へ進む。
+5. 過去の引き継ぎは元checkoutの`.local/agent/worktree-archives/*/handoff.md`も探す。親ディレクトリ名が`.tmp-`で始まるものは除く。該当する`handoff.md`があれば先に読み、相対パスは元checkout、コードは記録の適用commitを基準に解決する。
 
 コミット外資料がなければ不足を報告し、その資料に依存する判断だけを保留する。公開コードで可能な作業は続け、ホーム全体を探索しない。古いメモより現在の依頼・コード・確定済み設計を優先する。
 
 ## 作業と記録の分離
 
+- libkirinoの台帳・手順・引き継ぎは元checkoutの`.local/agent/`に置く。linked worktreeの`.local/agent/`は元checkoutの`.local/agent/worktrees/<task>/`を指す。記録は自身のtask領域に書き、検証レポートは`.local/reports/`に置く。linked worktreeからは他taskと元checkoutの台帳を参照するだけにとどめる。
 - worktreeの作成・統合、記録の整理、build・packageの後片付け、履歴整理の前には、元checkoutの`.local/agent/agent-operations.md`の該当手順を読む。資料がない場合も、他者の変更、原本、実行中の成果物を変更・削除しない。
 - worktree・branchの削除は利用者の指示に従う。worktreeを削除する前に処理の停止と`summary.md`の保存を確認する。
 - `.local/`は`git check-ignore`で除外を確認し、コミットしない。`git add -f`で迂回しない。

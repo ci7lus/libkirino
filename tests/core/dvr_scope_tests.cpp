@@ -19,7 +19,7 @@ void test_presented_source_position_requires_exact_scope_and_pes() {
     }
     auto bytes = clock_test::wrap(stream.bytes, stride);
     CHECK_EQ(kirino_dvr_feed(d, bytes.data(), bytes.size(), 912, nullptr), KIRINO_OK);
-    auto p = d->index->points().back();
+    auto p = d->ts_index()->points().back();
     KirinoDVRSourcePosition proof{
         3,        4, {{901}, 1}, 100, 912 + p.pes_offset / 188 * stride + (stride == 192 ? 4 : 0),
         p.raw_pts};
@@ -74,7 +74,7 @@ void test_clear_keeps_recording_cutoff_and_raw_reception() {
            KIRINO_OK);
   auto cutoff = a.input.bytes.size();
   auto observation = a.handle->normalization_observation;
-  auto pos = a.handle->index->points().back().position;
+  auto pos = a.handle->ts_index()->points().back().position;
   KirinoDVRWindowResult window{};
   CHECK_EQ(dvr_test::enter_window(a.handle, &pos, &window, nullptr), KIRINO_OK);
   CHECK_EQ(window.state, KIRINO_DVR_SEALED);
@@ -197,8 +197,8 @@ void test_missing_bootstrap_resolves_receipt_but_rejects_playback() {
   KirinoDVREdgeResult edge{};
   CHECK_EQ(kirino_dvr_live_edge(d, &selection, &edge, nullptr), KIRINO_OK);
   CHECK_EQ(edge.reason, KIRINO_DVR_POSITION_UNAVAILABLE);
-  d->index->trim(target + 188);
-  CHECK(d->index->points().empty());
+  d->ts_index()->trim(target + 188);
+  CHECK(d->ts_index()->points().empty());
   CHECK_EQ(kirino_dvr_resolve_source_position(d, &proof, &position, nullptr), KIRINO_OK);
   CHECK_EQ(position.reason, KIRINO_DVR_POSITION_UNAVAILABLE);
   kirino_dvr_release(d);
@@ -206,10 +206,11 @@ void test_missing_bootstrap_resolves_receipt_but_rejects_playback() {
 
 void test_bootstrap_eviction_does_not_erase_retained_pes_receipt() {
   Archive a;
-  auto point = a.handle->index->points().back();
-  a.handle->index->trim(point.pes_offset);
-  CHECK(a.handle->index->find(point.position));
-  CHECK(!a.handle->index->access_point(point.position, point.pes_offset, a.handle->read_end()));
+  auto point = a.handle->ts_index()->points().back();
+  a.handle->ts_index()->trim(point.pes_offset);
+  CHECK(a.handle->ts_index()->find(point.position));
+  CHECK(
+      !a.handle->ts_index()->access_point(point.position, point.pes_offset, a.handle->read_end()));
 }
 
 void test_receipt_only_entries_obey_index_quota() {
@@ -226,7 +227,7 @@ void test_receipt_only_entries_obey_index_quota() {
       s.pes(90000 + n * 9000, Bytes{0, 0, 1, 0, 0, 0x17, 0xff, 0xf8});
     auto status = kirino_dvr_feed(d, s.bytes.data(), s.bytes.size(), 0, nullptr);
     CHECK_EQ(status, KIRINO_OK);
-    CHECK_EQ(d->index->points().size(), 8u);
+    CHECK_EQ(d->ts_index()->points().size(), 8u);
     KirinoDVRWindowResult window{};
     CHECK_EQ(kirino_dvr_window(d, &window), KIRINO_OK);
     if (protect) {
@@ -286,7 +287,7 @@ void test_default_snapshot_quota_allows_retained_refresh_at_8192_points() {
     stream.pes(90000 + n * 3000, mpeg2());
   }
   CHECK_EQ(kirino_dvr_feed(raw, stream.bytes.data(), stream.bytes.size(), 0, nullptr), KIRINO_OK);
-  CHECK_EQ(raw->index->points().size(), 8192u);
+  CHECK_EQ(raw->ts_index()->points().size(), 8192u);
   auto before = raw->budget->used();
   for (unsigned round = 0; round < 2; ++round) {
     KirinoDVRSnapshot *snapshots[3]{};

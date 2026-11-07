@@ -11,6 +11,37 @@ std::atomic<uint64_t> next_dvr_id{1};
 }
 
 namespace kirino::dvr {
+std::optional<KirinoDVRTransport> classify(std::span<const uint8_t> bytes, bool final) noexcept {
+  // TS: five sync bytes at a 188, 192 (4-byte prefix) or 204 byte stride.
+  for (auto [stride, skip] : {std::pair<size_t, size_t>{188, 0}, {192, 4}, {204, 0}})
+    for (size_t start = 0; start < stride && start + skip + 4 * stride < bytes.size(); ++start) {
+      size_t k = 0;
+      while (k < 5 && bytes[start + skip + k * stride] == 0x47)
+        ++k;
+      if (k == 5)
+        return KIRINO_DVR_TRANSPORT_TS;
+    }
+  // TLV: three chained complete packets.
+  for (size_t start = 0; start + 4 <= bytes.size(); ++start) {
+    size_t at = start, chained = 0;
+    while (chained < 3 && at + 4 <= bytes.size() && TLVFramer::header(bytes.subspan(at, 2))) {
+      const auto next = at + 4 + (size_t(bytes[at + 2]) << 8 | bytes[at + 3]);
+      if (next > bytes.size())
+        break;
+      at = next;
+      ++chained;
+    }
+    if (chained == 3)
+      return KIRINO_DVR_TRANSPORT_TLV;
+  }
+  if (!final) {
+    if (!bytes.empty() && bytes[0] == 0x47)
+      return KIRINO_DVR_TRANSPORT_TS;
+    return {};
+  }
+  return KIRINO_DVR_TRANSPORT_TS;
+}
+
 static size_t history_capacity(const KirinoDVRLimits &limits) {
   if ((limits.max_past_bytes && limits.max_past_bytes < 188) ||
       (limits.max_future_bytes && limits.max_future_bytes < 188) ||
@@ -68,7 +99,7 @@ KirinoDVR::KirinoDVR(KirinoSourceIdentity *source, KirinoDVRLimits l)
 
 KirinoDVR::~KirinoDVR() { kirino_source_identity_release(identity); }
 
-void KirinoDVR::packet(std::span<const uint8_t> bytes, uint64_t raw, size_t stride) {
+template <class Observe> void KirinoDVR::retain(std::span<const uint8_t> bytes, Observe &&observe) {
   auto offset = received_end;
   if (received_end > UINT64_MAX - bytes.size())
     throw kirino::api::Error{KIRINO_LIMIT};
@@ -88,7 +119,7 @@ void KirinoDVR::packet(std::span<const uint8_t> bytes, uint64_t raw, size_t stri
   }
   try {
     store->append(bytes, offset);
-    index->observe(bytes, offset, raw, stride, store->begin());
+    observe(offset);
   } catch (const kirino::dvr::ResourceError &error) {
     fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, error), offset);
     return;
@@ -109,26 +140,138 @@ void KirinoDVR::packet(std::span<const uint8_t> bytes, uint64_t raw, size_t stri
   }
 }
 
-void KirinoDVR::gap(uint64_t) {
-  if (index && window.state != KIRINO_DVR_SEALED) {
-    reason = KIRINO_DVR_TIMELINE_BOUNDARY;
-    try {
-      index->gap(store->end());
-    } catch (const kirino::dvr::ResourceError &error) {
-      fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_GAP, error), store->end());
-    } catch (const kirino::api::Error &error) {
-      fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_GAP, error), store->end());
-    } catch (const std::bad_alloc &) {
-      fail_history(
-          kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_GAP, kirino::api::Error{KIRINO_NO_MEMORY}),
-          store->end());
-    }
+void KirinoDVR::packet(std::span<const uint8_t> bytes, uint64_t raw, size_t stride) {
+  retain(bytes,
+         [&](uint64_t offset) { ts_index()->observe(bytes, offset, raw, stride, store->begin()); });
+}
+
+void KirinoDVR::tlv_packet(std::span<const uint8_t> bytes, uint64_t raw) {
+  retain(bytes, [&](uint64_t offset) { tlv_index()->observe(bytes, offset, raw, store->begin()); });
+}
+
+template <class Gap> static void history_gap(KirinoDVR &d, Gap &&gap) {
+  if (!d.index || d.window.state == KIRINO_DVR_SEALED)
+    return;
+  d.reason = KIRINO_DVR_TIMELINE_BOUNDARY;
+  try {
+    gap(d.store->end());
+  } catch (const kirino::dvr::ResourceError &error) {
+    d.fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_GAP, error), d.store->end());
+  } catch (const kirino::api::Error &error) {
+    d.fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_GAP, error), d.store->end());
+  } catch (const std::bad_alloc &) {
+    d.fail_history(
+        kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_GAP, kirino::api::Error{KIRINO_NO_MEMORY}),
+        d.store->end());
   }
+}
+
+void KirinoDVR::gap(uint64_t) {
+  history_gap(*this, [&](uint64_t end) { ts_index()->gap(end); });
   for (auto &[id, job] : jobs) {
     (void)id;
     if (job->recording)
       job->recording->gap();
   }
+}
+
+void KirinoDVR::tlv_gap(uint64_t) {
+  history_gap(*this, [&](uint64_t end) { tlv_index()->gap(end); });
+}
+
+kirino::dvr::TransportIndex *KirinoDVR::ts_index() const {
+  return index && index->transport() == KIRINO_DVR_TRANSPORT_TS
+             ? static_cast<kirino::dvr::TransportIndex *>(index.get())
+             : nullptr;
+}
+
+kirino::dvr::TLVIndex *KirinoDVR::tlv_index() const {
+  return index && index->transport() == KIRINO_DVR_TRANSPORT_TLV
+             ? static_cast<kirino::dvr::TLVIndex *>(index.get())
+             : nullptr;
+}
+
+std::unique_ptr<kirino::dvr::HistoryIndex> KirinoDVR::make_index(uint64_t next) {
+  if (transport == KIRINO_DVR_TRANSPORT_TLV) {
+    // One parser reservation per history, kept across restarts.
+    if (!tlv_allocation)
+      tlv_allocation =
+          budget->reserve(kirino::dvr::TLVIndex::parse_bytes + sizeof(kirino::dvr::TLVFramer) +
+                              kirino::dvr::TLVFramer::capacity,
+                          kirino::dvr::LeaseKind::reservation);
+    return std::make_unique<kirino::dvr::TLVIndex>(identity, next, limits, budget);
+  }
+  return std::make_unique<kirino::dvr::TransportIndex>(identity, next, limits, budget);
+}
+
+void KirinoDVR::identify(KirinoDVRTransport kind) {
+  transport_identified = true;
+  transport = kind;
+  if (kind != KIRINO_DVR_TRANSPORT_TLV)
+    return;
+  // Native TLV is retained and saved by its own framing; TS recordings
+  // admitted before identification cannot represent it.
+  for (auto &[job_id, job] : jobs) {
+    (void)job_id;
+    if (job->recording)
+      job->recording->finish(KIRINO_TS_INPUT_FAILED);
+  }
+  if (!store)
+    return;
+  // On failure the empty TS index stays in place and never observes TLV.
+  try {
+    auto next = make_index(id);
+    tlv_framer = std::make_unique<kirino::dvr::TLVFramer>();
+    index = std::move(next);
+  } catch (const kirino::dvr::ResourceError &error) {
+    fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, error), received_end);
+  } catch (const kirino::api::Error &error) {
+    fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, error), received_end);
+  }
+}
+
+void KirinoDVR::ingest(std::span<const uint8_t> bytes, uint64_t offset, bool eof) {
+  if (transport == KIRINO_DVR_TRANSPORT_TLV) {
+    if (tlv_framer && !bytes.empty())
+      tlv_framer->feed(bytes, offset, *this);
+    return;
+  }
+  if (framer)
+    framer->feed(bytes, offset, eof, *this);
+}
+
+void KirinoDVR::flush_prefix(bool final) {
+  auto kind = kirino::dvr::classify(prefix, final || prefix.size() >= classify_bytes);
+  if (!kind)
+    return;
+  identify(*kind);
+  std::vector<uint8_t> held;
+  held.swap(prefix);
+  ingest(held, prefix_offset, false);
+}
+
+void KirinoDVR::feed(std::span<const uint8_t> bytes, uint64_t offset) {
+  if (transport_identified) {
+    ingest(bytes, offset, false);
+    return;
+  }
+  if (!prefix.empty() && prefix_offset + prefix.size() != offset) {
+    // A raw discontinuity before identification: decide on what was held.
+    flush_prefix(true);
+    ingest(bytes, offset, false);
+    return;
+  }
+  if (prefix.empty())
+    prefix_offset = offset;
+  while (!bytes.empty() && !transport_identified) {
+    auto n = std::min(bytes.size(), classify_bytes - prefix.size());
+    prefix.insert(prefix.end(), bytes.begin(), bytes.begin() + ptrdiff_t(n));
+    bytes = bytes.subspan(n);
+    offset += n;
+    flush_prefix(false);
+  }
+  if (!bytes.empty())
+    ingest(bytes, offset, false);
 }
 
 uint64_t KirinoDVR::read_begin() const {
@@ -201,9 +344,7 @@ KirinoStatus KirinoDVR::reset(bool preserve_reception, KirinoDVRFailureDetail *d
                   : nullptr;
         if (ring)
           ring->start_at(received_end);
-        auto next_index =
-            index ? std::make_unique<kirino::dvr::TransportIndex>(identity, next, limits, budget)
-                  : nullptr;
+        auto next_index = store ? make_index(next) : nullptr;
         KirinoObservationID observation = normalization_observation;
         if (!preserve_reception && framer) {
           auto status = kirino::next_acquisition(*identity, observation);
@@ -219,6 +360,8 @@ KirinoStatus KirinoDVR::reset(bool preserve_reception, KirinoDVRFailureDetail *d
         if (!preserve_reception) {
           if (framer)
             framer->clear();
+          if (tlv_framer)
+            tlv_framer->clear();
           fed = false;
           raw_source = raw;
           reception_id = reception;

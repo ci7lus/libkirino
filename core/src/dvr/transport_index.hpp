@@ -2,6 +2,7 @@
 #pragma once
 #include "access_unit.hpp"
 #include "budget.hpp"
+#include "history_index.hpp"
 #include "kirino/dvr.h"
 #include "si/si_internal.hpp"
 #include "timing/timestamp_domain.hpp"
@@ -56,7 +57,7 @@ struct RawSpan {
   std::shared_ptr<Lease> lease;
 };
 
-class TransportIndex {
+class TransportIndex final : public HistoryIndex {
   struct Track {
     uint8_t type;
     PESProbe pes;
@@ -120,22 +121,29 @@ public:
 
   const std::deque<AccessPoint> &points() const { return points_; }
 
-  size_t resident_bytes() const;
+  KirinoDVRTransport transport() const noexcept override { return KIRINO_DVR_TRANSPORT_TS; }
 
-  void protect_window(bool enabled) { protected_window_ = enabled; }
+  size_t resident_bytes() const override;
 
-  uint64_t revision() const { return revision_; }
+  void protect_window(bool enabled) override { protected_window_ = enabled; }
+
+  uint64_t revision() const override { return revision_; }
 
   size_t visit_ranges(uint64_t begin, uint64_t end, void *context,
-                      void (*emit)(void *, const KirinoDVRRange &)) const;
-  size_t range_count(uint64_t begin = 0, uint64_t end = UINT64_MAX) const;
-  void copy_ranges(uint64_t begin, uint64_t end, std::span<KirinoDVRRange>) const;
+                      void (*emit)(void *, const KirinoDVRRange &)) const override;
   const AccessPoint *find(const KirinoDVRPosition &) const;
   const AccessPoint *access_point(const KirinoDVRPosition &, uint64_t begin, uint64_t end) const;
-  uint64_t boundary_end(KirinoServiceID, uint64_t epoch, uint64_t end) const;
+  std::optional<uint64_t> position_end(const KirinoDVRPosition &, uint64_t,
+                                       uint64_t) const override;
+  std::optional<EntryPoint> entry(const KirinoDVRPosition &, uint64_t begin,
+                                  uint64_t end) const override;
+  bool observed_from(const KirinoDVRPosition &, uint64_t end) const override;
+  uint64_t boundary_end(KirinoServiceID, uint64_t epoch, uint64_t end) const override;
   std::optional<std::pair<KirinoDVRPosition, KirinoDVRPosition>>
-  selected_edge(const KirinoDVRPlaybackSelection &, uint64_t begin, uint64_t end) const;
-  uint64_t playable_end(uint64_t begin, uint64_t end) const;
+  selected_edge(const KirinoDVRPlaybackSelection &, uint64_t begin, uint64_t end) const override;
+  uint64_t playable_end(uint64_t begin, uint64_t end) const override;
+  std::optional<KirinoDVRPosition> resolve(const KirinoDVRSourcePosition &, bool normalized,
+                                           uint64_t begin, uint64_t end) const override;
   bool history_intervals(const KirinoDVRPosition &, uint64_t begin, uint64_t end,
                          std::vector<KirinoTSSavedRange> &, size_t maximum) const;
   std::optional<std::pair<uint64_t, size_t>> raw_packet(uint64_t normalized) const;

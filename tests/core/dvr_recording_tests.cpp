@@ -58,7 +58,7 @@ void test_future_limit_seals_history_but_keeps_recording() {
   l.max_future_bytes = 188 * 4;
   Archive a(l);
   auto pos = a.range.end;
-  pos = a.handle->index->points().back().position;
+  pos = a.handle->ts_index()->points().back().position;
   KirinoDVRRecordingStart start{KIRINO_DVR_RECORD_LIVE_EDGE, {}};
   KirinoTSWriteJob *job = nullptr;
   CHECK_EQ(kirino_dvr_record_create(a.handle, &start, dir.file().c_str(), nullptr, &job, nullptr),
@@ -201,7 +201,7 @@ void test_index_limit_stops_only_history_not_recording() {
   KirinoTSWriteJob *job = nullptr;
   CHECK_EQ(kirino_dvr_record_create(a.handle, &start, dir.file().c_str(), nullptr, &job, nullptr),
            KIRINO_OK);
-  auto pos = a.handle->index->points().back().position;
+  auto pos = a.handle->ts_index()->points().back().position;
   KirinoDVRWindowResult window{};
   CHECK_EQ(dvr_test::enter_window(a.handle, &pos, &window, nullptr), KIRINO_OK);
   auto cutoff = a.input.bytes.size();

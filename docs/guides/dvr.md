@@ -78,3 +78,4 @@ func saveRange(
 宣言は[`kirino/dvr.h`](../../core/include/kirino/dvr.h)、入力と解析の契約は[コアC API](../api/core.md)を参照してください。
 
 3. `kirino_dvr_snapshot`と`kirino_dvr_position`から位置を取得します。提示位置から移る場合は`kirino_dvr_resolve_source_position`で同じ受信との対応を解決します。`kirino_dvr_entry_prepare`後に準備内容を確認し、`kirino_dvr_entry_commit`で固定範囲とリーダーを確定します。未確定のリーダーは読めません。中止時は`kirino_dvr_entry_abort`を使います。
+4. `kirino_dvr_reader_source`の借用コールバックを、返された時計の関連付けとともにデマルチプレクサーへ接続します。コールバックの利用中はリーダーを保持します。TSとTLVの座標・タイムスケールを混同しないでください。

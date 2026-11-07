@@ -2,6 +2,7 @@
 #pragma once
 #include "kirino/dvr.h"
 #include "packet_store.hpp"
+#include "tlv_index.hpp"
 #include "transport/ts_framer.hpp"
 #include <atomic>
 #include <condition_variable>
@@ -9,6 +10,8 @@
 
 namespace kirino::dvr {
 class TransportIndex;
+// Chooses the retained transport from the first fed bytes.
+std::optional<KirinoDVRTransport> classify(std::span<const uint8_t>, bool final) noexcept;
 struct RecordingIngress;
 
 struct WriteControl {
@@ -17,7 +20,7 @@ struct WriteControl {
 };
 } // namespace kirino::dvr
 
-struct KirinoDVR : kirino::transport::PacketSink {
+struct KirinoDVR : kirino::transport::PacketSink, kirino::dvr::TLVSink {
   std::atomic<size_t> references{1};
   KirinoDVRLimits limits;
   uint64_t id = 0, received_end = 0;
@@ -33,7 +36,16 @@ struct KirinoDVR : kirino::transport::PacketSink {
   std::shared_ptr<kirino::dvr::Lease> control;
   std::unique_ptr<kirino::dvr::BytePageRing> store;
   std::unique_ptr<kirino::transport::TSFramer> framer;
-  std::unique_ptr<kirino::dvr::TransportIndex> index;
+  std::unique_ptr<kirino::dvr::HistoryIndex> index;
+  // TLV history: complete TLV packets at contiguous retained offsets.
+  std::unique_ptr<kirino::dvr::TLVFramer> tlv_framer;
+  std::shared_ptr<kirino::dvr::Lease> tlv_allocation;
+  KirinoDVRTransport transport = KIRINO_DVR_TRANSPORT_TS;
+  bool transport_identified = false;
+  // Bytes held until the transport is identified; at most classify_bytes.
+  static constexpr size_t classify_bytes = 4 * kirino::dvr::TLVFramer::max_packet;
+  std::vector<uint8_t> prefix;
+  uint64_t prefix_offset = 0;
   std::shared_ptr<kirino::dvr::Budget> snapshots, readers, export_pins;
   std::shared_ptr<std::mutex> receive_mutex = std::make_shared<std::mutex>();
   std::mutex &mutex = *receive_mutex;
@@ -48,6 +60,17 @@ struct KirinoDVR : kirino::transport::PacketSink {
   ~KirinoDVR();
   void packet(std::span<const uint8_t>, uint64_t, size_t) override;
   void gap(uint64_t) override;
+  void tlv_packet(std::span<const uint8_t>, uint64_t) override;
+  void tlv_gap(uint64_t) override;
+  kirino::dvr::TransportIndex *ts_index() const;
+  kirino::dvr::TLVIndex *tlv_index() const;
+  std::unique_ptr<kirino::dvr::HistoryIndex> make_index(uint64_t id);
+  void identify(KirinoDVRTransport);
+  // Feeds bytes through the identified transport's framer.
+  void ingest(std::span<const uint8_t>, uint64_t offset, bool eof);
+  void feed(std::span<const uint8_t>, uint64_t offset);
+  void flush_prefix(bool final);
+  template <class Observe> void retain(std::span<const uint8_t>, Observe &&);
   uint64_t read_begin() const;
   uint64_t read_end() const;
   KirinoStatus clear(bool preserve_reception, KirinoDVRFailureDetail *detail);

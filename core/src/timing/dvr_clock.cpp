@@ -8,7 +8,8 @@ constexpr uint64_t mask = (uint64_t(1) << 33) - 1, half = uint64_t(1) << 32;
 
 bool valid_dvr_clock(const KirinoDVRClockBinding &c, KirinoSourceID source,
                      uint16_t service) noexcept {
-  if ((c.coordinate_kind != KIRINO_DVR_NORMALIZED_TS && c.coordinate_kind != KIRINO_DVR_RAW_HTTP) ||
+  if (c.transport != KIRINO_DVR_TRANSPORT_TS ||
+      (c.coordinate_kind != KIRINO_DVR_NORMALIZED_TS && c.coordinate_kind != KIRINO_DVR_RAW_HTTP) ||
       !c.dvr_id || !source.value || c.source.value != source.value ||
       c.service.source.value != source.value || !c.service.value || !c.timeline_epoch ||
       !c.ts_service_id || (service && c.ts_service_id != service) ||

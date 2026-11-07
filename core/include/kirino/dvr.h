@@ -109,14 +109,35 @@ typedef struct {
   uint64_t max_writer_queue_bytes, max_snapshot_bytes;
 } KirinoDVRLimits;
 
+/* History retains either normalized TS packets or complete raw TLV packets.
+ * TS is zero so zero-initialized TS values keep their meaning. */
+typedef enum { KIRINO_DVR_TRANSPORT_TS, KIRINO_DVR_TRANSPORT_TLV } KirinoDVRTransport;
+
+/* MMT/TLV coordinates: pts counts the position's timescale on the history
+ * index timeline; tlv_offset is the access unit's first retained TLV byte, or
+ * UINT64_MAX for a time-only request. */
+typedef struct {
+  int64_t pts;
+  uint64_t tlv_offset;
+} KirinoDVRTLVCoordinate;
+
 typedef struct {
   uint64_t dvr_id;
   KirinoSourceID source;
   uint64_t timeline_epoch;
   KirinoServiceID service;
-  int64_t pts90k;
   uint64_t index_revision;
-  uint64_t pes_offset; /* UINT64_MAX for a time-only seek request. */
+  KirinoDVRTransport transport;
+  int32_t timescale; /* 90000 for TS; the parser's rational timescale for TLV. */
+
+  union {
+    struct {
+      int64_t pts90k;
+      uint64_t pes_offset; /* UINT64_MAX for a time-only seek request. */
+    }; /* TS */
+
+    KirinoDVRTLVCoordinate tlv;
+  };
 } KirinoDVRPosition;
 
 typedef struct {
@@ -147,21 +168,39 @@ typedef struct {
   KirinoDVRLimits limits;
   uint64_t snapshot_bytes, reader_bytes, export_pin_bytes;
   KirinoDVRHistoryEnd last_history_end;
+  /* Chosen from the first fed bytes; TS until then. */
+  KirinoDVRTransport transport;
+  bool transport_identified;
 } KirinoDVRStatus;
 
 KirinoStatus kirino_dvr_status(KirinoDVR *, KirinoDVRStatus *);
 
-typedef enum { KIRINO_DVR_NORMALIZED_TS, KIRINO_DVR_RAW_HTTP } KirinoDVRCoordinateKind;
+typedef enum {
+  KIRINO_DVR_NORMALIZED_TS,
+  KIRINO_DVR_RAW_HTTP,
+  KIRINO_DVR_NORMALIZED_TLV
+} KirinoDVRCoordinateKind;
+
+/* An MMT reader starts at a complete TLV packet from which a new parser
+ * reacquires the IP header context, signalling and the access point. A demux
+ * opened on it continues the history index timeline. */
+typedef struct {
+  KirinoTime target;
+  bool has_timeline_origin;
+  int64_t timeline_origin_us;
+} KirinoDVRTLVClock;
 
 typedef struct {
   KirinoDVRCoordinateKind coordinate_kind;
   uint64_t dvr_id;
   KirinoSourceID source;
   KirinoServiceID service;
-  uint64_t timeline_epoch, bootstrap_begin, bootstrap_end, pcr_offset;
-  uint64_t raw_pcr90k;
-  int64_t expanded_pcr90k, target_pts90k;
-  uint16_t ts_service_id;
+  uint64_t timeline_epoch, bootstrap_begin, bootstrap_end, pcr_offset; /* pcr_offset: TS only. */
+  uint64_t raw_pcr90k;                                                 /* TS only. */
+  int64_t expanded_pcr90k, target_pts90k;                              /* TS only. */
+  uint16_t ts_service_id;                                              /* TS only. */
+  KirinoDVRTransport transport;
+  KirinoDVRTLVClock tlv; /* TLV only. */
 } KirinoDVRClockBinding;
 
 typedef struct {
@@ -203,8 +242,16 @@ KirinoStatus kirino_dvr_entry_restore_admission(KirinoDVR *, uint64_t expected_r
 typedef struct {
   uint64_t reception_id, connection_revision;
   KirinoObservationID raw_observation;
-  uint16_t ts_service_id;
-  uint64_t pes_offset, raw_pts90k;
+  uint16_t ts_service_id;          /* TS only. */
+  uint64_t pes_offset, raw_pts90k; /* TS only. */
+  KirinoDVRTransport transport;
+  /* TLV only: the presented sample's time on the playback timeline and its
+   * first raw input byte. The playback timeline origin converts the time to
+   * the history index timeline. */
+  KirinoTime tlv_time;
+  uint64_t tlv_raw_offset;
+  bool has_timeline_origin;
+  int64_t timeline_origin_us;
 } KirinoDVRSourcePosition;
 
 typedef struct {
@@ -222,7 +269,10 @@ KirinoStatus kirino_dvr_clear(KirinoDVR *, bool preserve_reception, KirinoDVRFai
 typedef struct {
   KirinoDVRPosition scope;
   bool has_video, has_audio;
-  uint16_t video_pid, audio_pid;
+  uint16_t video_pid, audio_pid; /* TS only. */
+  /* TLV only: history index tracks; zero selects the scoped service's
+   * indexed tracks of that kind. */
+  KirinoTrackID video_track, audio_track;
 } KirinoDVRPlaybackSelection;
 
 typedef struct {
@@ -246,8 +296,9 @@ KirinoReadResult kirino_remote_cache_copy(KirinoRemoteCache *, uint64_t raw_offs
                                           size_t);
 KirinoStatus kirino_dvr_live_edge(KirinoDVR *, const KirinoDVRPlaybackSelection *,
                                   KirinoDVREdgeResult *, KirinoDVRFailureDetail *detail);
+/* current is on the timeline of selection.scope; tolerance is at most 0.5 s. */
 KirinoStatus kirino_dvr_complete_catch_up(KirinoDVR *, const KirinoDVRPlaybackSelection *,
-                                          int64_t current_pts90k, int64_t tolerance90k,
+                                          KirinoTime current, KirinoTime tolerance,
                                           KirinoDVREdgeResult *, KirinoDVRFailureDetail *detail);
 KirinoStatus kirino_dvr_resume_rolling(KirinoDVR *, KirinoDVRFailureDetail *detail);
 KirinoStatus kirino_dvr_reader_create(KirinoDVR *, const KirinoDVRPosition *,

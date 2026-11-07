@@ -2974,8 +2974,9 @@ public actor PlaybackSession {
           try checkDVRResult(
             kirino_dvr_complete_catch_up(
               payload.scope.handle, &selection,
-              current.native.pts90k, tolerance, &edge, nil), operation: .returnToLive,
-            stage: .returnToLive)
+              KirinoTime(value: current.native.pts90k, timescale: 90000, epoch: 0, valid: true),
+              KirinoTime(value: tolerance, timescale: 90000, epoch: 0, valid: true), &edge, nil),
+            operation: .returnToLive, stage: .returnToLive)
           guard edge.reason == KIRINO_DVR_AVAILABLE else {
             throw DVRFailure.rejected(
               DVRReason(edge.reason), operation: .returnToLive, stage: .returnToLive)

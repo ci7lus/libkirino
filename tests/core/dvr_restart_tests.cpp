@@ -34,7 +34,7 @@ void test_restart_keeps_snapshot_export_and_invalidates_positions() {
   a.input.pcr(600000);
   a.input.pes(600000, mpeg2());
   a.feed();
-  auto pos = a.handle->index->points().back().position;
+  auto pos = a.handle->ts_index()->points().back().position;
   KirinoDVRPreparedEntry *entry = nullptr;
   CHECK_EQ(kirino_dvr_entry_prepare(a.handle, &pos, &entry, nullptr), KIRINO_OK);
   kirino_dvr_entry_release(entry);
@@ -102,7 +102,7 @@ void test_restart_preserves_previous_history_end() {
   auto l = write_limits();
   l.max_future_bytes = 0;
   Archive a(l);
-  auto position = a.handle->index->points().back().position;
+  auto position = a.handle->ts_index()->points().back().position;
   KirinoDVRWindowResult window{};
   CHECK_EQ(enter_window(a.handle, &position, &window, nullptr), KIRINO_OK);
   auto previous = a.handle->last_history_end;

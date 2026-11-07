@@ -19,6 +19,15 @@ KirinoDVRPreparedEntry::~KirinoDVRPreparedEntry() {
 }
 
 namespace {
+bool same_position(const KirinoDVRPosition &a, const KirinoDVRPosition &b) {
+  if (a.transport != b.transport)
+    return false;
+  if (a.transport == KIRINO_DVR_TRANSPORT_TLV)
+    return a.tlv.tlv_offset == b.tlv.tlv_offset && a.tlv.pts == b.tlv.pts &&
+           a.timescale == b.timescale;
+  return a.pes_offset == b.pes_offset;
+}
+
 KirinoStatus reject(KirinoDVRFailureDetail *detail, KirinoDVRReason reason) {
   if (detail) {
     detail->has_reason = true;
@@ -48,17 +57,19 @@ KirinoStatus kirino_dvr_entry_prepare(KirinoDVR *d, const KirinoDVRPosition *pos
     if (pos->dvr_id != d->id || pos->source.value != kirino_source_identity_id(d->identity).value ||
         pos->service.source.value != pos->source.value)
       return reject(detail, KIRINO_DVR_STALE_IDENTITY);
-    auto point = d->index->find(*pos);
+    if (pos->transport != d->index->transport())
+      return reject(detail, KIRINO_DVR_STALE_IDENTITY);
+    auto point = d->index->position_end(*pos, d->store->begin(), d->store->end());
     if (!point)
       return reject(detail, KIRINO_DVR_POSITION_UNAVAILABLE);
-    auto anchor = point->end_offset;
+    auto anchor = *point;
     auto past = d->limits.max_past_bytes / 188 * 188,
          future = d->limits.max_future_bytes / 188 * 188;
     if (anchor > UINT64_MAX - future)
       return KIRINO_INVALID_DATA;
     auto lower = std::max(d->store->begin(), anchor > past ? anchor - past : 0);
     auto upper = std::min(d->store->end(), anchor + future);
-    auto rap = d->index->access_point(*pos, lower, upper);
+    auto rap = d->index->entry(*pos, lower, upper);
     if (!rap)
       return reject(detail, KIRINO_DVR_INSUFFICIENT_BOOTSTRAP);
     if (d->reader_count >= d->limits.max_readers) {
@@ -82,18 +93,7 @@ KirinoStatus kirino_dvr_entry_prepare(KirinoDVR *d, const KirinoDVRPosition *pos
     ticket->view.prepared_window = window;
     ticket->view.history_generation = d->id;
     ticket->view.snapshot = d->snapshot(window).release();
-    auto clock = KirinoDVRClockBinding{KIRINO_DVR_NORMALIZED_TS,
-                                       d->id,
-                                       pos->source,
-                                       pos->service,
-                                       pos->timeline_epoch,
-                                       rap->bootstrap->begin,
-                                       rap->end_offset,
-                                       rap->bootstrap->pcr_offset,
-                                       rap->bootstrap->raw_pcr,
-                                       rap->bootstrap->expanded_pcr,
-                                       pos->pts90k,
-                                       rap->ts_service_id};
+    auto clock = rap->clock;
     ticket->view.reader = new KirinoDVRReader(d, *pos, clock, true);
     ticket->view.requested = *pos;
     ticket->view.access_point = rap->position;
@@ -131,16 +131,17 @@ KirinoStatus kirino_dvr_entry_commit(KirinoDVRPreparedEntry *entry, KirinoDVREnt
       return reject(detail, KIRINO_DVR_STALE_IDENTITY);
     if (d->store->begin() > v.prepared_window.begin_offset)
       return reject(detail, KIRINO_DVR_POSITION_EVICTED);
-    auto point = d->index->find(v.requested);
-    auto rap = d->index->access_point(v.requested, v.prepared_window.begin_offset, d->store->end());
-    if (!point || !rap || rap->position.pes_offset != v.access_point.pes_offset ||
-        !rap->bootstrap || rap->bootstrap->begin != v.clock.bootstrap_begin ||
+    auto point =
+        d->index->position_end(v.requested, v.prepared_window.begin_offset, d->store->end());
+    auto rap = d->index->entry(v.requested, v.prepared_window.begin_offset, d->store->end());
+    if (!point || !rap || !same_position(rap->position, v.access_point) ||
+        rap->bootstrap_begin != v.clock.bootstrap_begin ||
         d->index->boundary_end(v.requested.service, v.requested.timeline_epoch, UINT64_MAX) !=
             entry->boundary_end)
       return reject(detail, KIRINO_DVR_TIMELINE_BOUNDARY);
     const auto snapshot = kirino_dvr_snapshot_view(v.snapshot);
     for (size_t i = 0; i < snapshot->range_count; ++i)
-      if (!d->index->find(snapshot->ranges[i].begin))
+      if (!d->index->position_end(snapshot->ranges[i].begin, d->store->begin(), d->store->end()))
         return reject(detail, KIRINO_DVR_POSITION_EVICTED);
     d->window = v.prepared_window;
     d->window.state = KIRINO_DVR_ACTIVE;

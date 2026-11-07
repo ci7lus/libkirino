@@ -28,9 +28,17 @@ KirinoStatus edge_locked(KirinoDVR *d, const KirinoDVRPlaybackSelection &selecti
     out.reason = d->reason;
     return KIRINO_OK;
   }
-  if ((selection.has_video && selection.video_pid >= 8191) ||
-      (selection.has_audio && selection.audio_pid >= 8191) ||
-      (selection.has_video && selection.has_audio && selection.video_pid == selection.audio_pid))
+  if (scope.transport != d->index->transport()) {
+    out.reason = KIRINO_DVR_STALE_IDENTITY;
+    return KIRINO_OK;
+  }
+  if (scope.transport == KIRINO_DVR_TRANSPORT_TS &&
+      ((selection.has_video && selection.video_pid >= 8191) ||
+       (selection.has_audio && selection.audio_pid >= 8191) ||
+       (selection.has_video && selection.has_audio && selection.video_pid == selection.audio_pid)))
+    return KIRINO_INVALID_DATA;
+  if (scope.transport == KIRINO_DVR_TRANSPORT_TLV && selection.has_video && selection.has_audio &&
+      selection.video_track.value && selection.video_track.value == selection.audio_track.value)
     return KIRINO_INVALID_DATA;
   if (!selection.has_video && !selection.has_audio)
     return KIRINO_OK;
@@ -110,7 +118,9 @@ KirinoStatus kirino_dvr_status(KirinoDVR *d, KirinoDVRStatus *out) {
           d->snapshots->used(),
           d->readers->used(),
           d->export_pins->used(),
-          d->last_history_end};
+          d->last_history_end,
+          d->transport,
+          d->transport_identified};
   return KIRINO_OK;
 }
 
@@ -152,6 +162,8 @@ KirinoStatus kirino_dvr_resume_capture(KirinoDVR *d, KirinoSourceID raw, uint64_
     }
     if (d->framer)
       d->framer->clear();
+    if (d->tlv_framer)
+      d->tlv_framer->clear();
     return KIRINO_OK;
   });
 }
@@ -165,11 +177,9 @@ KirinoStatus kirino_dvr_feed(KirinoDVR *d, const uint8_t *bytes, size_t size, ui
     if (d->finished)
       return d->reason == KIRINO_DVR_CANCELLED ? KIRINO_CANCELLED : KIRINO_END;
     d->fed = d->fed || size;
-    if (!d->framer)
-      return KIRINO_OK;
     return kirino::dvr::boundary(
         [&] {
-          d->framer->feed({bytes, size}, offset, false, *d);
+          d->feed({bytes, size}, offset);
           d->changed.notify_all();
           return KIRINO_OK;
         },
@@ -200,8 +210,12 @@ KirinoStatus kirino_dvr_finish(KirinoDVR *d, KirinoDVRReason reason,
     return kirino::dvr::boundary(
         [&] {
           if (!d->finished) {
-            if (d->framer)
+            if (!d->transport_identified && !d->prefix.empty())
+              d->flush_prefix(true);
+            if (d->transport == KIRINO_DVR_TRANSPORT_TS && d->framer)
               d->framer->feed({}, d->framer->next_offset(), true, *d);
+            if (d->tlv_framer)
+              d->tlv_framer->clear();
             d->finished = true;
             d->reason = reason;
             for (auto &[id, job] : d->jobs) {
@@ -312,17 +326,11 @@ KirinoStatus kirino_dvr_resolve_source_position(KirinoDVR *d, const KirinoDVRSou
       out->reason = KIRINO_DVR_STALE_IDENTITY;
       return KIRINO_OK;
     }
-    auto offset = normalized ? std::optional<uint64_t>(proof->pes_offset)
-                             : d->index->resolve_raw(proof->pes_offset);
-    if (!offset)
-      return KIRINO_OK;
-    for (const auto &p : d->index->points())
-      if (p.pes_offset == *offset && p.raw_pts == proof->raw_pts90k &&
-          p.ts_service_id == proof->ts_service_id && p.retained(d->read_begin(), d->read_end())) {
-        out->reason = KIRINO_DVR_AVAILABLE;
-        out->position = p.position;
-        break;
-      }
+    auto position = d->index->resolve(*proof, normalized, d->read_begin(), d->read_end());
+    if (position) {
+      out->reason = KIRINO_DVR_AVAILABLE;
+      out->position = *position;
+    }
     return KIRINO_OK;
   });
 }
@@ -338,26 +346,37 @@ KirinoStatus kirino_dvr_live_edge(KirinoDVR *d, const KirinoDVRPlaybackSelection
 }
 
 KirinoStatus kirino_dvr_complete_catch_up(KirinoDVR *d, const KirinoDVRPlaybackSelection *selection,
-                                          int64_t current, int64_t tolerance,
+                                          KirinoTime current, KirinoTime tolerance,
                                           KirinoDVREdgeResult *out,
                                           KirinoDVRFailureDetail *detail) {
   return kirino::dvr::call(detail, KIRINO_DVR_STAGE_RETURN, [&]() -> KirinoStatus {
-    if (!d || !selection || !out || tolerance < 0 || tolerance > 45000)
+    if (!d || !selection || !out || !current.valid || current.timescale <= 0 || !tolerance.valid ||
+        tolerance.timescale <= 0 || tolerance.value < 0 ||
+        __int128(tolerance.value) * 2 > tolerance.timescale)
       return KIRINO_INVALID_DATA;
     std::lock_guard lock(d->mutex);
     auto status = edge_locked(d, *selection, *out);
     if (status != KIRINO_OK || out->reason != KIRINO_DVR_AVAILABLE)
       return status;
-    if (__int128(current) < __int128(out->begin.pts90k) - tolerance) {
+    // Compare on a common denominator: (x - y) against the tolerance.
+    const auto begin = kirino::dvr::position_time(out->begin),
+               edge = kirino::dvr::position_time(out->edge);
+    auto distance = [&](KirinoTime x, KirinoTime y) {
+      return std::pair{(__int128(x.value) * y.timescale - __int128(y.value) * x.timescale) *
+                           tolerance.timescale,
+                       __int128(tolerance.value) * x.timescale * y.timescale};
+    };
+    auto [before, limit] = distance(begin, current);
+    if (before > limit) {
       out->reason = KIRINO_DVR_POSITION_EVICTED;
       return KIRINO_OK;
     }
-    auto gap = __int128(out->edge.pts90k) - current;
-    if (gap < -__int128(tolerance)) {
+    auto [gap, bound] = distance(edge, current);
+    if (gap < -bound) {
       out->reason = KIRINO_DVR_POSITION_UNAVAILABLE;
       return KIRINO_OK;
     }
-    if (gap <= tolerance) {
+    if (gap <= bound) {
       d->index->protect_window(false);
       d->window = {};
       d->reason = KIRINO_DVR_AVAILABLE;
@@ -424,6 +443,27 @@ KirinoStatus kirino_dvr_position(const KirinoDVRSnapshot *s, size_t index, Kirin
     const auto &range = s->ranges[index];
     if (time.epoch && time.epoch != range.begin.timeline_epoch)
       return KIRINO_INVALID_DATA;
+    if (range.begin.transport == KIRINO_DVR_TRANSPORT_TLV) {
+      const auto scale = range.begin.timescale;
+      auto value = __int128(time.value) * scale;
+      // Floor onto the range's timescale.
+      value =
+          value >= 0 ? value / time.timescale : -((-value + time.timescale - 1) / time.timescale);
+      if (value < INT64_MIN || value > INT64_MAX)
+        return KIRINO_INVALID_DATA;
+      *out = range.begin;
+      out->tlv.pts = int64_t(value);
+      out->tlv.tlv_offset = UINT64_MAX;
+      if (kirino::dvr::compare_time(kirino::dvr::position_time(*out),
+                                    kirino::dvr::position_time(range.begin)) < 0 ||
+          kirino::dvr::compare_time(kirino::dvr::position_time(*out),
+                                    kirino::dvr::position_time(range.end)) >= 0) {
+        *out = {};
+        return KIRINO_INVALID_DATA;
+      }
+      out->index_revision = s->view.index_revision;
+      return KIRINO_OK;
+    }
     auto ticks = __int128(time.value) * 90000 / time.timescale;
     if (ticks < range.begin.pts90k || ticks >= range.end.pts90k)
       return KIRINO_INVALID_DATA;

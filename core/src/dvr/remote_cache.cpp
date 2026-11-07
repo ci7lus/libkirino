@@ -302,7 +302,9 @@ KirinoStatus kirino_remote_cache_reader_create(KirinoRemoteCache *c, KirinoTime 
                         rap->bootstrap->raw_pcr,
                         rap->bootstrap->expanded_pcr,
                         int64_t(ticks),
-                        rap->ts_service_id};
+                        rap->ts_service_id,
+                        KIRINO_DVR_TRANSPORT_TS,
+                        {}};
           out->reason = KIRINO_DVR_AVAILABLE;
           return KIRINO_OK;
         },

@@ -226,7 +226,9 @@ KirinoStatus KirinoDemux::initialize() {
       return KIRINO_UNSUPPORTED;
   }
   if (info.outer == KIRINO_OUTER_TLV && info.inner == KIRINO_INNER_MMT) {
-    if (dvr_binding)
+    // Only a TLV history reader positioned at its bootstrap opens MMT.
+    if (dvr_binding && (dvr_binding->transport != KIRINO_DVR_TRANSPORT_TLV ||
+                        info.observed_begin != dvr_binding->bootstrap_begin))
       return KIRINO_UNSUPPORTED;
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - started)
@@ -235,6 +237,7 @@ KirinoStatus KirinoDemux::initialize() {
       return KIRINO_LIMIT;
     auto remaining = config;
     remaining.max_prepare_milliseconds -= static_cast<uint32_t>(elapsed);
+    remaining.dvr_clock = dvr_binding ? &*dvr_binding : nullptr;
     mmt = std::make_unique<kirino::demux::MMTDemux>(*input, remaining, kirino::mmt::Budget{});
     return mmt->initialize();
   }

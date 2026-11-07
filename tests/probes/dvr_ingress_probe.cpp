@@ -30,8 +30,8 @@ int main() {
       seed.pes(90000 + n * 3003, mpeg2());
     }
     CHECK_EQ(kirino_dvr_feed(raw, seed.bytes.data(), seed.bytes.size(), 0, nullptr), KIRINO_OK);
-    CHECK_EQ(raw->index->points().size(), 6000u);
-    auto position = raw->index->points().back().position;
+    CHECK_EQ(raw->ts_index()->points().size(), 6000u);
+    auto position = raw->ts_index()->points().back().position;
     KirinoDVRWindowResult window{};
     KirinoDVRFailureDetail detail{};
     auto entered = dvr_test::enter_window(raw, &position, &window, &detail);

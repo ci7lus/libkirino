@@ -62,7 +62,7 @@ void test_positioned_packets_decode_in_admitted_clock_without_changing_ts() {
   CHECK_EQ(kirino_dvr_feed(raw, bytes.data(), bytes.size(), 0, nullptr), KIRINO_OK);
   CHECK_EQ(kirino_dvr_finish(raw, KIRINO_DVR_INPUT_ENDED, nullptr), KIRINO_OK);
   const kirino::dvr::AccessPoint *point = nullptr;
-  for (const auto &p : raw->index->points())
+  for (const auto &p : raw->ts_index()->points())
     if (p.random_access() && p.pid == 0x100) {
       point = &p;
       break;

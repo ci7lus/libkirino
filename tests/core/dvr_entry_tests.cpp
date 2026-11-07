@@ -24,7 +24,7 @@ void test_entry_all_admission_failures_leave_window_rolling() {
     Archive a(l);
     if (failure == 0)
       a.handle->snapshots = std::make_shared<kirino::dvr::Budget>(1, KIRINO_DVR_RESOURCE_SNAPSHOT);
-    auto pos = a.handle->index->points().back().position;
+    auto pos = a.handle->ts_index()->points().back().position;
     std::shared_ptr<kirino::dvr::Lease> blocker;
     if (failure == 3)
       blocker = a.handle->budget->reserve(l.max_total_bytes - a.handle->budget->used() - 1);
@@ -51,7 +51,7 @@ void test_entry_all_admission_failures_leave_window_rolling() {
 
 void test_entry_allows_append_between_prepare_and_commit_and_owns_results() {
   Archive a;
-  auto pos = a.handle->index->points().back().position;
+  auto pos = a.handle->ts_index()->points().back().position;
   KirinoDVRPreparedEntry *entry = nullptr;
   CHECK_EQ(kirino_dvr_entry_prepare(a.handle, &pos, &entry, nullptr), KIRINO_OK);
   CHECK(entry);
@@ -84,7 +84,7 @@ void test_entry_abort_is_idempotent_and_zero_future_seals_only_on_commit() {
   auto l = write_limits();
   l.max_future_bytes = 0;
   Archive a(l);
-  auto pos = a.handle->index->points().back().position;
+  auto pos = a.handle->ts_index()->points().back().position;
   auto used = a.handle->budget->used();
   auto id = a.handle->id;
   KirinoDVRPreparedEntry *entry = nullptr;

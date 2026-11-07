@@ -377,9 +377,21 @@ KirinoStatus MMTDemux::initialize() {
     if (impl_->parser)
       return KIRINO_INVALID_DATA;
     const auto &config = impl_->config;
-    if (config.dvr_clock || config.recording_origin ||
-        config.inspection != KIRINO_INSPECTION_PLAYBACK)
+    if (config.recording_origin || config.inspection != KIRINO_INSPECTION_PLAYBACK)
       return KIRINO_UNSUPPORTED;
+    // A positioned TLV history reader continues its history index timeline.
+    std::optional<int64_t> dvr_origin;
+    if (const auto *c = config.dvr_clock) {
+      if (c->transport != KIRINO_DVR_TRANSPORT_TLV ||
+          (c->coordinate_kind != KIRINO_DVR_NORMALIZED_TLV &&
+           c->coordinate_kind != KIRINO_DVR_RAW_HTTP) ||
+          !c->dvr_id || c->source.value != kirino_source_identity_id(impl_->identity).value ||
+          !c->service.value || !c->timeline_epoch || c->bootstrap_begin >= c->bootstrap_end ||
+          !c->tlv.target.valid || c->tlv.target.timescale <= 0)
+        return KIRINO_UNSUPPORTED;
+      if (c->tlv.has_timeline_origin)
+        dvr_origin = c->tlv.timeline_origin_us;
+    }
     if (config.observer) {
       if (kirino_analysis_identity(config.observer) != impl_->identity)
         return KIRINO_SOURCE_CHANGED;
@@ -417,7 +429,9 @@ KirinoStatus MMTDemux::initialize() {
     impl_->parser = std::make_unique<mmt::Parser>(
         observation, impl_->identity->catalog, observation.acquisition_epoch, impl_->budget,
         mmt::Collection::playback, selection::parse(config.selection), std::move(admission));
-    if (config.has_mmt_timeline_origin)
+    if (dvr_origin)
+      impl_->parser->continue_timeline(*dvr_origin);
+    else if (config.has_mmt_timeline_origin)
       impl_->parser->continue_timeline(config.mmt_timeline_origin_us);
     for (;;) {
       const auto selected = impl_->parser->selection_info();

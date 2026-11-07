@@ -46,14 +46,14 @@ int main() {
     CHECK_EQ(packets, 1000000u);
     CHECK_EQ(d->store->capacity_bytes(), 188 * 256u);
     CHECK_GT(d->store->begin(), 188 * 999000u);
-    CHECK_GT(d->index->points().size(), 0u);
+    CHECK_GT(d->ts_index()->points().size(), 0u);
     KirinoDVRMemoryUsage memory{};
     CHECK_EQ(kirino_dvr_memory_usage(d, &memory), KIRINO_OK);
     CHECK_LE(memory.peak_bytes, limits.max_total_bytes);
     std::sort(timings.begin(), timings.end());
     std::cout << "{\"packets\":" << packets << ",\"bytes\":" << offset
               << ",\"retained_begin\":" << d->store->begin()
-              << ",\"points\":" << d->index->points().size()
+              << ",\"points\":" << d->ts_index()->points().size()
               << ",\"peak_bytes\":" << memory.peak_bytes
               << ",\"feed_us_p50\":" << timings[timings.size() / 2]
               << ",\"feed_us_p95\":" << timings[timings.size() * 95 / 100]

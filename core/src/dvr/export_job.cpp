@@ -21,7 +21,8 @@ KirinoStatus export_create(KirinoDVR *d, const KirinoDVRRange *range, const char
   if (!d || !range || !path || !*path || ::strnlen(path, 4097) > 4096)
     return KIRINO_INVALID_DATA;
   std::lock_guard lock(d->mutex);
-  if (!d->index)
+  auto *index = d->ts_index();
+  if (!index)
     return KIRINO_UNSUPPORTED;
   const auto &begin = range->begin;
   const auto &end = range->end;
@@ -29,14 +30,15 @@ KirinoStatus export_create(KirinoDVR *d, const KirinoDVRRange *range, const char
       begin.source.value != kirino_source_identity_id(d->identity).value ||
       begin.timeline_epoch != end.timeline_epoch || begin.service.value != end.service.value ||
       begin.service.source.value != begin.source.value ||
-      end.service.source.value != end.source.value || begin.index_revision > d->index->revision() ||
-      end.index_revision > d->index->revision() || begin.pts90k >= end.pts90k)
+      end.service.source.value != end.source.value || begin.index_revision > index->revision() ||
+      end.index_revision > index->revision() || begin.transport != KIRINO_DVR_TRANSPORT_TS ||
+      end.transport != KIRINO_DVR_TRANSPORT_TS || begin.pts90k >= end.pts90k)
     return KIRINO_INVALID_DATA;
-  auto rap = d->index->access_point(begin, d->read_begin(), d->read_end());
+  auto rap = index->access_point(begin, d->read_begin(), d->read_end());
   if (!rap)
     return KIRINO_UNSUPPORTED;
   int64_t first = INT64_MAX, last = INT64_MIN;
-  for (const auto &p : d->index->points())
+  for (const auto &p : index->points())
     if (p.position.service.value == begin.service.value &&
         p.position.timeline_epoch == begin.timeline_epoch &&
         p.has_bootstrap(d->read_begin(), d->read_end())) {
@@ -48,12 +50,12 @@ KirinoStatus export_create(KirinoDVR *d, const KirinoDVRRange *range, const char
   if (begin.pts90k < first || end.pts90k > last)
     return KIRINO_UNSUPPORTED;
   uint64_t end_offset = rap->end_offset;
-  for (const auto &p : d->index->points())
+  for (const auto &p : index->points())
     if (p.position.service.value == end.service.value &&
         p.position.timeline_epoch == end.timeline_epoch && p.position.pts90k < end.pts90k &&
         p.has_bootstrap(d->read_begin(), d->read_end()))
       end_offset = std::max(end_offset, p.end_offset);
-  if (d->index->boundary_end(begin.service, begin.timeline_epoch, end_offset) < end_offset)
+  if (index->boundary_end(begin.service, begin.timeline_epoch, end_offset) < end_offset)
     return KIRINO_UNSUPPORTED;
   if (d->jobs.size() >= d->limits.max_jobs)
     return resource_limit(detail, KIRINO_DVR_RESOURCE_JOB_COUNT, KIRINO_DVR_UNIT_COUNT, 1,
@@ -81,7 +83,7 @@ KirinoStatus admit_write_locked(KirinoDVR *d, const KirinoDVRRange *range, const
         auto metadata = sizeof(KirinoTSWriteJob) + chunk + sizeof(TSWriter) +
                         (end_offset - begin_offset) / (188 * 64) * sizeof(PageSlice) +
                         2 * sizeof(PageSlice) +
-                        (d->index ? d->index->points().size() : 0) * sizeof(AccessPoint);
+                        (d->ts_index() ? d->ts_index()->points().size() : 0) * sizeof(AccessPoint);
         auto allocation = d->budget->reserve(sizeof(KirinoTSWriteJob) + sizeof(TSWriter) +
                                              sizeof(WriteControl) + 64);
         auto buffer_allocation =
@@ -112,9 +114,9 @@ KirinoStatus admit_write_locked(KirinoDVR *d, const KirinoDVRRange *range, const
         job->buffer_lease = std::move(buffer_allocation);
         job->pin_quota = std::move(pin);
         job->scratch.resize(chunk);
-        job->receipts.reserve((d->index ? d->index->points().size() : 0));
-        if (d->index)
-          for (const auto &p : d->index->points())
+        job->receipts.reserve((d->ts_index() ? d->ts_index()->points().size() : 0));
+        if (d->ts_index())
+          for (const auto &p : d->ts_index()->points())
             if ((!range || p.position.service.value == range->begin.service.value) &&
                 p.end_offset <= end_offset && p.pes_offset >= begin_offset)
               job->receipts.push_back(p);

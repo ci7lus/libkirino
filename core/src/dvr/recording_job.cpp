@@ -111,6 +111,9 @@ KirinoStatus record_create(KirinoDVR *d, const KirinoDVRRecordingStart *start, c
   std::lock_guard lock(d->mutex);
   if (d->finished)
     return KIRINO_END;
+  // Native TLV recording is saved by its own writer, not normalized TS.
+  if (d->transport == KIRINO_DVR_TRANSPORT_TLV)
+    return KIRINO_UNSUPPORTED;
   if (d->jobs.size() >= d->limits.max_jobs)
     return resource_limit(detail, KIRINO_DVR_RESOURCE_JOB_COUNT, KIRINO_DVR_UNIT_COUNT, 1,
                           d->jobs.size(), d->limits.max_jobs);
@@ -118,13 +121,13 @@ KirinoStatus record_create(KirinoDVR *d, const KirinoDVRRecordingStart *start, c
   const AccessPoint *rap = nullptr;
   KirinoDVRRange request{};
   if (start->kind == KIRINO_DVR_RECORD_POSITION) {
-    if (!d->index)
+    if (!d->ts_index())
       return KIRINO_UNSUPPORTED;
     const auto &pos = start->position;
     if (pos.dvr_id != d->id || pos.source.value != kirino_source_identity_id(d->identity).value ||
         pos.service.source.value != pos.source.value)
       return KIRINO_INVALID_DATA;
-    rap = d->index->access_point(pos, d->read_begin(), d->read_end());
+    rap = d->ts_index()->access_point(pos, d->read_begin(), d->read_end());
     if (!rap || d->read_end() != d->received_end)
       return KIRINO_UNSUPPORTED;
     begin = rap->bootstrap->begin;
@@ -141,8 +144,8 @@ KirinoStatus record_create(KirinoDVR *d, const KirinoDVRRecordingStart *start, c
                                                           d->received_end, begin,
                                                           kirino_source_identity_id(d->identity));
         if (rap) {
-          if (!d->index->history_intervals(start->position, begin, d->received_end,
-                                           ingress->intervals, ranges))
+          if (!d->ts_index()->history_intervals(start->position, begin, d->received_end,
+                                                ingress->intervals, ranges))
             return KIRINO_LIMIT;
           if (!ingress->intervals.empty())
             ingress->transport_epoch = ingress->intervals.back().transport_epoch;

@@ -24,13 +24,15 @@ typedef enum {
   KIRINO_APPLE_SEEK_PHYSICAL_BYTE
 } KirinoAppleSeekKind;
 
+/* MEDIA_TIME uses media_time. PHYSICAL_BYTE starts at physical_byte; a valid
+ * media_time then also drops output before that time, so a byte position
+ * estimated before a time lands on it. trim_read_bytes widens the pre-roll
+ * read bound by the span between the two. */
 typedef struct {
   KirinoAppleSeekKind kind;
-
-  union {
-    KirinoTime media_time;
-    uint64_t physical_byte;
-  };
+  KirinoTime media_time;
+  uint64_t physical_byte;
+  uint64_t trim_read_bytes;
 } KirinoAppleSeekTarget;
 
 typedef enum {

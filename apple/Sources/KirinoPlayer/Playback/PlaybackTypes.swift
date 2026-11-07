@@ -98,6 +98,9 @@ public struct PlaybackTrack: Sendable, Equatable {
 public struct PlaybackCatalog: Sendable, Equatable {
   public let serviceID: PlaybackServiceID
   public let tsServiceID: UInt16?
+  /// The selected service is carried by MMT, which seeks a time by an
+  /// estimated byte position.
+  let mmtService: Bool
   public let revision: UInt64
   public let observation: AcquisitionIdentity
   public let tracks: [PlaybackTrack]
@@ -109,12 +112,14 @@ public struct PlaybackCatalog: Sendable, Equatable {
   init(
     serviceID: PlaybackServiceID, tracks: [PlaybackTrack],
     capabilities: InputCapabilitySnapshot,
-    tsServiceID: UInt16? = nil, revision: UInt64 = 1, observation: AcquisitionIdentity? = nil
+    tsServiceID: UInt16? = nil, mmtService: Bool = false, revision: UInt64 = 1,
+    observation: AcquisitionIdentity? = nil
   ) {
     self.serviceID = serviceID
     self.tracks = tracks
     self.capabilities = capabilities
     self.tsServiceID = tsServiceID
+    self.mmtService = mmtService
     self.revision = revision
     self.observation =
       observation ?? AcquisitionIdentity(source: capabilities.sourceID, acquisitionEpoch: 1)
@@ -122,7 +127,8 @@ public struct PlaybackCatalog: Sendable, Equatable {
   func updating(capabilities: InputCapabilitySnapshot) -> PlaybackCatalog {
     PlaybackCatalog(
       serviceID: serviceID, tracks: tracks, capabilities: capabilities,
-      tsServiceID: tsServiceID, revision: revision, observation: observation)
+      tsServiceID: tsServiceID, mmtService: mmtService, revision: revision, observation: observation
+    )
   }
 }
 public enum PlaybackFailure: Error, Sendable, Equatable {

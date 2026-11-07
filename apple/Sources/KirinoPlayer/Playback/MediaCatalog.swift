@@ -322,7 +322,8 @@ extension PlaybackCatalog {
       serviceID: PlaybackServiceID(value.selected_service), tracks: tracks,
       capabilities: capabilities,
       tsServiceID: service?.transport.kind == KIRINO_TRANSPORT_TS
-        ? service?.transport.value.ts.service_id : nil, revision: value.revision,
+        ? service?.transport.value.ts.service_id : nil,
+      mmtService: service?.transport.kind == KIRINO_TRANSPORT_MMT, revision: value.revision,
       observation: AcquisitionIdentity(value.observation))
   }
 }

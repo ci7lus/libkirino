@@ -3121,11 +3121,16 @@ public actor PlaybackSession {
       ?? (seeking != nil ? catalog?.tracks.first { $0.kind == kind }?.id : nil)
     let observation =
       info?.stamp.observation ?? recordingSeekRate?.scope.observation ?? catalog?.observation
+    // MMT has no TS service ID; its seek rate is reported for service 0.
+    let service: UInt16? =
+      if catalog?.mmtService == true { 0 } else {
+        catalog?.tsServiceID.flatMap { $0 != 0 ? $0 : nil }
+      }
     let scope: RecordingSeekScope? =
-      if let track, let observation, let tsService = catalog?.tsServiceID, tsService != 0 {
+      if let track, let observation, let service {
         RecordingSeekScope(
           observation: observation, nativeEpoch: nativeEpoch ?? 0,
-          serviceID: tsService, track: track,
+          serviceID: service, track: track,
           mediaRevision: kind == .video ? videoRevision : audioRevision, generation: generation)
       } else { nil }
     let anchor: MediaSourceStamp?
@@ -3164,6 +3169,17 @@ public actor PlaybackSession {
     else { throw PlaybackFailure.unsupported }
     let media = CMTimeAdd(origin.cmTime, requested.cmTime)
     guard media.isNumeric else { throw PlaybackFailure.invalidValue }
+    if catalog?.mmtService == true {
+      guard catalog?.seekable == true else { throw PlaybackFailure.unsupported }
+      let start = try ApproximateSeekPlanner.estimatedStart(
+        toElapsed: requested,
+        backoff: PlaybackTime(value: limits.mmtSeekBackoffMilliseconds, timescale: 1000, epoch: 0),
+        context: recordingSeekContext(information: currentRecordingSeekInformation))
+      return try await performSeek(
+        .estimatedMediaTime(
+          PlaybackTime(media, epoch: 0),
+          byteOffset: start.offset, readAllowance: start.readAllowance), requested: requested)
+    }
     return try await performSeek(.mediaTime(PlaybackTime(media, epoch: 0)), requested: requested)
   }
   public func seek(toByteFraction fraction: Double) async throws -> ByteSeekResult {
@@ -3192,9 +3208,18 @@ public actor PlaybackSession {
     case .mediaTime: guard catalog.seekable else { throw PlaybackFailure.unsupported }
     case .byteOffset:
       guard catalog.capabilities.byteSeek == .available else { throw PlaybackFailure.unsupported }
+    case .estimatedMediaTime:
+      guard catalog.seekable, catalog.capabilities.byteSeek == .available else {
+        throw PlaybackFailure.unsupported
+      }
     }
     guard enabledSeekKind != nil else { throw PlaybackFailure.unsupported }
-    if case .mediaTime(let media) = target {
+    let media: PlaybackTime? =
+      switch target {
+      case .mediaTime(let media), .estimatedMediaTime(let media, _, _): media
+      case .byteOffset: nil
+      }
+    if let media {
       guard media.valid, media.value >= 0 else { throw PlaybackFailure.invalidValue }
       if let range = catalog.capabilities.knownTimeRange,
         CMTimeCompare(media.cmTime, range.start.cmTime) < 0
@@ -3328,6 +3353,9 @@ public actor PlaybackSession {
       seek: seek)
     let milliseconds: UInt32
     if seek == nil {
+      milliseconds = limits.maxPrepareMilliseconds
+    } else if case .estimatedMediaTime = seek {
+      // The trim decodes forward from before the time, further than a lookup.
       milliseconds = limits.maxPrepareMilliseconds
     } else if case .http(let request) = source.source, request.kind == .recording {
       milliseconds = limits.maxPrepareMilliseconds

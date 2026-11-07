@@ -47,22 +47,24 @@ import IOSurface
     }
   }
   /// Shows the latest enqueued normal video sample whose presentation time
-  /// the clock has reached, as a renderer does, until cancelled.
+  /// the clock has reached, as a renderer does, until cancelled. A flush
+  /// discards the samples enqueued before it.
   func displayingAtClock() -> Task<Void, Never> {
-    var queued: [CMSampleBuffer] = []
+    var queued: [(sample: CMSampleBuffer, flush: Int)] = []
     let previous = onVideoSample
-    onVideoSample = { sample in
+    onVideoSample = { [unowned self] sample in
       previous?(sample)
-      queued.append(sample)
+      queued.append((sample, physicalFlushCount))
     }
     return Task { @OutputActor in
       while !Task.isCancelled {
         try? await Task.sleep(for: .milliseconds(5))
         let now = time
+        queued.removeAll { $0.flush != physicalFlushCount }
         while let first = queued.first,
-          CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(first), now) <= 0
+          CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(first.sample), now) <= 0
         {
-          displayedSample = first
+          displayedSample = first.sample
           queued.removeFirst()
         }
       }

@@ -385,7 +385,7 @@ final class PreparedSource: @unchecked Sendable {
     let deferredUntilSeek: Bool
     if prefix != nil {
       deferredUntilSeek = true
-    } else if purpose == .recordingSeek, case .byteOffset = seek {
+    } else if purpose == .recordingSeek, seek?.startsAtByte == true {
       deferredUntilSeek = true
     } else {
       deferredUntilSeek = false
@@ -575,20 +575,36 @@ final class PreparedSource: @unchecked Sendable {
       {
         timeState.update(time, sourceConsistent: !isLive && responseValidated)
       }
-      let recordingTime = primary && responseValidated ? timeState.latest : nil
       if primary, let format,
         format.source.value == opened.sourceID.value
       {
         latestFormat = format
       }
       let observed = format ?? (primary ? latestFormat : nil)
+      if primary, responseValidated, !isLive, time?.source.value != opened.sourceID.value,
+        let observed, observed.source.value == opened.sourceID.value,
+        observed.inner == KIRINO_INNER_MMT
+      {
+        timeState.continueMeasurement(timeSeekSupported: raw.finite && raw.seekable)
+      }
+      let recordingTime = primary && responseValidated ? timeState.latest : nil
       let timeSeek: CapabilityAvailability
       if let observed, observed.source.value == opened.sourceID.value,
         observed.state == KIRINO_INPUT_IDENTIFIED
       {
-        timeSeek =
-          observed.inner == KIRINO_INNER_TS
-          ? (raw.seekable && raw.finite ? .available : .unavailable) : .unsupported
+        switch observed.inner {
+        case KIRINO_INNER_TS:
+          timeSeek = raw.seekable && raw.finite ? .available : .unavailable
+        case KIRINO_INNER_MMT:
+          // MMT seeks a time from a byte position estimated over
+          // the recording's observed span, so it needs that span.
+          let span = recordingTime?.duration.map { $0.valid && $0.value > 0 } == true
+          timeSeek =
+            raw.seekable && raw.finite && (raw.length ?? 0) > 0 && span
+            ? .available : .unavailable
+        default:
+          timeSeek = .unsupported
+        }
       } else {
         timeSeek = .unknown
       }

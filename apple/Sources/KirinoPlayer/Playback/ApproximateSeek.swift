@@ -98,6 +98,15 @@ enum ApproximateSeekPlanner {
     {
       throw PlaybackFailure.invalidValue
     }
+    let offset = try offset(of: requested, evidence: evidence, length: length)
+    return .init(
+      requested: requested, physicalOffset: offset, scope: scope,
+      rateRevision: c.rate?.revision ?? 0,
+      durationRevision: c.capabilities?.recordingTime?.revision ?? 0)
+  }
+  private static func offset(of requested: PlaybackTime, evidence: Evidence, length: UInt64) throws
+    -> UInt64
+  {
     let seconds = requested.cmTime.seconds
     let position: Double
     switch evidence {
@@ -105,17 +114,33 @@ enum ApproximateSeekPlanner {
     case .duration(let duration): position = (seconds / duration) * Double(length)
     }
     guard position.isFinite else { throw PlaybackFailure.invalidValue }
-    let offset: UInt64
-    if requested.value == 0 || position <= 0 {
-      offset = 0
-    } else if position >= Double(length - 1) {
-      offset = length - 1
-    } else {
-      offset = UInt64(position.rounded(.down))
+    if requested.value == 0 || position <= 0 { return 0 }
+    if position >= Double(length - 1) { return length - 1 }
+    return UInt64(position.rounded(.down))
+  }
+  /// A media-time seek without a time lookup (MMT): the byte position
+  /// estimated `backoff` before the time, and the bytes estimated from there
+  /// to `backoff` after it, which bound the read that trims to the time.
+  static func estimatedStart(
+    toElapsed requested: PlaybackTime, backoff: PlaybackTime,
+    context c: ApproximateSeekContext
+  ) throws -> (offset: UInt64, readAllowance: UInt64) {
+    guard requested.valid, requested.timescale > 0, requested.value >= 0, requested.epoch == 0,
+      backoff.valid, backoff.value >= 0
+    else { throw PlaybackFailure.invalidValue }
+    guard availability(c) == .available, let length = c.capabilities?.byteLength,
+      let evidence = evidence(c)
+    else { throw PlaybackFailure.unsupported }
+    if let duration = c.capabilities?.recordingTime?.duration,
+      duration.valid, duration.value > 0, CMTimeCompare(requested.cmTime, duration.cmTime) >= 0
+    {
+      throw PlaybackFailure.invalidValue
     }
-    return .init(
-      requested: requested, physicalOffset: offset, scope: scope,
-      rateRevision: c.rate?.revision ?? 0,
-      durationRevision: c.capabilities?.recordingTime?.revision ?? 0)
+    let early = CMTimeMaximum(CMTimeSubtract(requested.cmTime, backoff.cmTime), .zero)
+    let start = try offset(of: PlaybackTime(early, epoch: 0), evidence: evidence, length: length)
+    let late = try offset(
+      of: PlaybackTime(CMTimeAdd(requested.cmTime, backoff.cmTime), epoch: 0),
+      evidence: evidence, length: length)
+    return (start, late > start ? late - start : 0)
   }
 }

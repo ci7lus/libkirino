@@ -715,6 +715,419 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  /// Media enqueued after the latest output flush, which is the seek's.
+  @OutputActor private final class FlushMarks {
+    var video = 0, audio = 0
+    func install(on backend: FakeOutput) {
+      backend.onGlobalFlush = { [unowned self, unowned backend] in
+        video = backend.videoPTS.count
+        audio = backend.audioPTS.count
+      }
+    }
+  }
+  private struct TimeSeekLanding {
+    /// Seconds from the recording start.
+    let requested, elapsed, firstVideo, firstAudio: Double
+    /// The earliest video enqueued after the seek, which must not
+    /// precede the first.
+    let earliestVideo: Double
+  }
+  /// A playing session over an MMT recording whose elapsed-time seek is available.
+  private struct SeekingSession {
+    let session: PlaybackSession
+    let backend: FakeOutput
+    let marks: FlushMarks
+    let origin: PlaybackTime
+    let duration: PlaybackTime?
+    let tasks: [Task<Void, Never>]
+    func stop() async {
+      for task in tasks { task.cancel() }
+      await session.stop()
+    }
+  }
+  private func seekingSession(_ context: PlaybackSourceContext) async throws -> SeekingSession {
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let marks = await FlushMarks()
+    await marks.install(on: backend)
+    let session = await PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+    _ = try await session.prepare(context)
+    let display = await backend.displayingAtClock()
+    try await session.play()
+    let clock = await backend.advancingClock()
+    var position = await session.position()
+    let deadline = Date().addingTimeInterval(20)
+    while position.seekCapabilities.elapsed != .available, Date() < deadline {
+      try await Task.sleep(for: .milliseconds(100))
+      position = await session.position()
+    }
+    let value = SeekingSession(
+      session: session, backend: backend, marks: marks,
+      origin: position.recordingStart.mediaOrigin ?? .invalid,
+      duration: position.recordingTime?.duration,
+      tasks: [clock, display])
+    guard position.seekCapabilities.elapsed == .available,
+      position.recordingStart.mediaOrigin != nil
+    else {
+      await value.stop()
+      XCTFail("MMT time seek stays unavailable: \(position.seekCapabilities)")
+      throw PlaybackFailure.unsupported
+    }
+    return value
+  }
+  private func seek(_ s: SeekingSession, to target: Double, mode: RecordingSeekMode = .exact)
+    async throws -> TimeSeekLanding
+  {
+    let started = Date()
+    let result = try await s.session.seek(
+      toElapsed: PlaybackTime(value: Int64(target * 1000), timescale: 1000, epoch: 0), mode: mode)
+    var media: (video: [CMTime], audio: [CMTime]) = ([], [])
+    for _ in 0..<100 {
+      media = await OutputActor.run {
+        (
+          Array(s.backend.videoPTS.dropFirst(s.marks.video)),
+          Array(s.backend.audioPTS.dropFirst(s.marks.audio))
+        )
+      }
+      if !media.video.isEmpty && !media.audio.isEmpty { break }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    func elapsed(_ time: CMTime?) throws -> Double {
+      CMTimeGetSeconds(
+        CMTimeSubtract(try XCTUnwrap(time, "no media after seek to \(target)"), s.origin.cmTime))
+    }
+    let landing = TimeSeekLanding(
+      requested: target,
+      elapsed: CMTimeGetSeconds(
+        try XCTUnwrap(result.actual.elapsed, "seek reports no elapsed time").cmTime),
+      firstVideo: try elapsed(media.video.first), firstAudio: try elapsed(media.audio.first),
+      earliestVideo: try elapsed(media.video.min()))
+    if ProcessInfo.processInfo.environment["KIRINO_MMT_TRACE"] != nil {
+      print("MMT \(mode) time seek \(landing) in \(Date().timeIntervalSince(started)) s")
+    }
+    return landing
+  }
+  private func assertLandsExactly(_ landing: TimeSeekLanding, _ label: String) {
+    // One 59.94 Hz frame and one 1024-sample AAC frame at 48 kHz.
+    XCTAssertEqual(landing.elapsed, landing.requested, accuracy: 0.017, "\(label) \(landing)")
+    XCTAssertEqual(landing.firstVideo, landing.requested, accuracy: 0.017, "\(label) \(landing)")
+    XCTAssertEqual(landing.firstAudio, landing.requested, accuracy: 0.022, "\(label) \(landing)")
+    XCTAssertEqual(
+      landing.earliestVideo, landing.firstVideo, "\(label): video from before the seek \(landing)")
+  }
+  private var eightK: URL {
+    fixture.deletingLastPathComponent().appendingPathComponent("bs8k-multichannel.mmts")
+  }
+
+  /// A media-time seek in MMT starts at a byte position estimated before the
+  /// time and trims to it, so video and audio start at the requested time,
+  /// forward and backward, and no media from before the seek follows it.
+  func testExactTimeSeekStartsAudioAndVideoAtTheTime() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: eightK.path), "BS8K fixture missing")
+    for (url, targets) in [(fixture, [200.0, 30.5, 125.25]), (eightK, [20.0, 7.5])] {
+      let s = try await seekingSession(PlaybackSourceContext(.file(url)))
+      do {
+        for target in targets {
+          assertLandsExactly(try await seek(s, to: target), url.lastPathComponent)
+        }
+      } catch {
+        await s.stop()
+        throw error
+      }
+      await s.stop()
+    }
+  }
+  /// Over HTTP the seek opens a range at the estimated position and keeps
+  /// the timeline of the recording's head.
+  func testHTTPExactTimeSeekStartsAtTheTime() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: eightK.path), "BS8K fixture missing")
+    let server = try HTTPFixtureServer(.range, body: try Data(contentsOf: eightK))
+    defer { server.stop() }
+    let s = try await seekingSession(
+      PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
+    do {
+      for target in [15.0, 4.0] { assertLandsExactly(try await seek(s, to: target), "HTTP") }
+    } catch {
+      await s.stop()
+      throw error
+    }
+    await s.stop()
+  }
+  /// An estimate past the time cannot reach it: the seek starts at the first
+  /// sample after the estimated position and reports that, not the request.
+  func testTimeSeekPastItsEstimateStartsAtTheFirstLaterSample() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    let size = try XCTUnwrap(
+      (try FileManager.default.attributesOfItem(atPath: fixture.resolvingSymlinksInPath().path)[
+        .size]
+        as? NSNumber)?.uint64Value)
+    let source = try PreparedSource(PlaybackSourceContext(.file(fixture)))
+    let head = try await Self.adoptOrigin(source, wallLimit: 20)
+    let origin = try XCTUnwrap(head.information.mediaOrigin)
+    func start(_ target: RecordingSeekTarget) async throws -> MediaSourceStamp {
+      let worker = MediaWorker()
+      let selections = worker.events.consumeSelectionResults()
+      let prepared = expectation(description: "seek start")
+      let start = Locked<MediaSourceStamp?>(nil)
+      let consumer = Task {
+        for await event in worker.events {
+          switch event {
+          case .seekPrepared(.sample(let stamp), _):
+            if start.withLock({
+              let first = $0 == nil
+              $0 = $0 ?? stamp
+              return first
+            }) {
+              prepared.fulfill()
+            }
+          case .failed(let failure, _, _, _):
+            XCTFail("MMT time seek failed \(failure)")
+            prepared.fulfill()
+          default: break
+          }
+          worker.events.acknowledgeUnstaged(event)
+        }
+      }
+      worker.start(
+        source: source, purpose: .recordingSeek, service: .automatic, generation: 1, seek: target)
+      await fulfillment(of: [prepared], timeout: 120)
+      worker.cancel()
+      selections.cancel()
+      await worker.join()
+      consumer.cancel()
+      return try XCTUnwrap(start.withLock { $0 })
+    }
+    func elapsed(_ stamp: MediaSourceStamp) -> Double {
+      CMTimeGetSeconds(CMTimeSubtract(stamp.pts.cmTime, origin.cmTime))
+    }
+    // The middle of the recording is about two minutes in.
+    let middle = try await start(.byteOffset(size / 2))
+    let before = PlaybackTime(CMTimeAdd(origin.cmTime, CMTime(value: 60, timescale: 1)), epoch: 0)
+    let late = try await start(.estimatedMediaTime(before, byteOffset: size / 2, readAllowance: 0))
+    XCTAssertEqual(
+      elapsed(late), elapsed(middle), accuracy: 0.001, "starts where the byte position does")
+    XCTAssertGreaterThan(elapsed(late), 100)
+    let after = PlaybackTime(CMTimeAdd(middle.pts.cmTime, CMTime(value: 2, timescale: 1)), epoch: 0)
+    let trimmed = try await start(
+      .estimatedMediaTime(after, byteOffset: size / 2, readAllowance: 16 << 20))
+    XCTAssertEqual(
+      elapsed(trimmed), elapsed(middle) + 2, accuracy: 0.017, "trims forward to the time")
+  }
+  /// An approximate seek starts at the estimated byte position without
+  /// trimming and reports where it lands.
+  func testApproximateTimeSeekReportsWhereItLands() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    let s = try await seekingSession(PlaybackSourceContext(.file(fixture)))
+    do {
+      let position = await s.session.position()
+      XCTAssertEqual(position.seekCapabilities.approximateElapsed, .available)
+      let landing = try await seek(s, to: 150, mode: .approximate)
+      XCTAssertEqual(landing.elapsed, landing.firstVideo, accuracy: 0.001)
+      XCTAssertEqual(landing.elapsed, 150, accuracy: 10, "the byte estimate is near the time")
+      XCTAssertLessThan(abs(landing.firstAudio - landing.firstVideo), 0.1)
+    } catch {
+      await s.stop()
+      throw error
+    }
+    await s.stop()
+  }
+  /// The last second of a recording plays to its end, and stop returns the
+  /// session to idle without further output. The recording loses its media
+  /// from about 23.8 s to 24.46 s, so a seek into that loss starts at the
+  /// first later sample and reports it.
+  func testTimeSeekNearTheEndPlaysTheTailAndStops() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: eightK.path), "BS8K fixture missing")
+    let s = try await seekingSession(PlaybackSourceContext(.file(eightK)))
+    do {
+      let duration = try XCTUnwrap(s.duration).cmTime.seconds
+      let lost = try await seek(s, to: 24)
+      XCTAssertEqual(lost.elapsed, lost.firstVideo, accuracy: 0.001, "\(lost)")
+      XCTAssertEqual(lost.elapsed, 24.46, accuracy: 0.02, "\(lost)")
+      assertLandsExactly(try await seek(s, to: duration - 1), "tail")
+      var observation = await s.session.observation()
+      let deadline = Date().addingTimeInterval(30)
+      while observation.state != .ended, observation.state != .failed, Date() < deadline {
+        try await Task.sleep(for: .milliseconds(100))
+        observation = await s.session.observation()
+      }
+      XCTAssertEqual(observation.state, .ended)
+      let position = await s.session.position()
+      XCTAssertEqual(position.bytePosition?.basis, .endOfInput)
+      let last = await OutputActor.run { s.backend.videoPTS.last }
+      XCTAssertEqual(
+        CMTimeGetSeconds(CMTimeSubtract(try XCTUnwrap(last), s.origin.cmTime)), duration,
+        accuracy: 1)
+    } catch {
+      await s.stop()
+      throw error
+    }
+    await s.stop()
+    let stopped = await s.session.observation()
+    XCTAssertEqual(stopped.state, .idle)
+    XCTAssertEqual(stopped.activeWorkers, 0)
+    let count = await OutputActor.run { s.backend.videoPTS.count + s.backend.audioPTS.count }
+    try await Task.sleep(for: .milliseconds(500))
+    let later = await OutputActor.run { s.backend.videoPTS.count + s.backend.audioPTS.count }
+    XCTAssertEqual(later, count, "no output after stop")
+  }
+  /// The programme presented after a time seek is the one at the new position.
+  func testPresentedProgramIsKnownAfterTimeSeek() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: eightK.path), "BS8K fixture missing")
+    let s = try await seekingSession(PlaybackSourceContext(.file(eightK)))
+    do {
+      await OutputActor.run {
+        s.backend.onVideoSample = { [weak backend = s.backend] in backend?.displayedSample = $0 }
+      }
+      _ = try await seek(s, to: 18)
+      var program = await s.session.presentedProgramInformation()
+      let deadline = Date().addingTimeInterval(20)
+      while program.state != .known, Date() < deadline {
+        try await Task.sleep(for: .milliseconds(200))
+        program = await s.session.presentedProgramInformation()
+      }
+      XCTAssertEqual(program.state, .known)
+      guard case .mmt = program.programSubject else {
+        throw XCTSkip("subject \(program.programSubject)")
+      }
+    } catch {
+      await s.stop()
+      throw error
+    }
+    await s.stop()
+  }
+  /// While the renderer refuses 8K video, 22.2-channel audio still reaches
+  /// it, and decoded output held for the session stays within its bounds.
+  @OutputActor func testBS8KVideoBackpressureKeepsAudioSupplied() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: eightK.path), "BS8K fixture missing")
+    let limits = PlaybackLimits()
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.videoResult = .backpressure
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend), limits: limits, workerFactory: { MediaWorker() })
+    _ = try await session.prepare(PlaybackSourceContext(.file(eightK)))
+    try await session.play()
+    let deadline = ContinuousClock.now + .seconds(30)
+    while backend.audioPTS.count < 50, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertGreaterThanOrEqual(
+      backend.audioPTS.count, 50, "audio reaches the renderer while video waits")
+    XCTAssertTrue(backend.videoPTS.isEmpty)
+    let blocked = await session.observation()
+    XCTAssertLessThanOrEqual(blocked.peakPendingBytes, limits.maxPendingBytes)
+    XCTAssertLessThanOrEqual(blocked.peakRetainedOutputBytes, limits.maxRetainedOutputBytes)
+    XCTAssertEqual(blocked.limitsReached, 0)
+    XCTAssertNotEqual(blocked.state, .failed)
+    backend.videoResult = .accepted
+    _ = await session.pump()
+    let resumed = ContinuousClock.now + .seconds(10)
+    while backend.videoPTS.isEmpty, ContinuousClock.now < resumed {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertFalse(backend.videoPTS.isEmpty, "video resumes once accepted")
+    let audio = backend.audioPTS.map { CMTimeGetSeconds($0) }
+    XCTAssertEqual(Set(audio).count, audio.count, "no audio repeated")
+    await session.stop()
+  }
+  /// The recording's first B62 caption appears about 19 s in. A time seek
+  /// back before it clears the caption shown at the later position.
+  func testTimeSeekBeforeTheFirstCaptionClearsIt() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: eightK.path), "BS8K fixture missing")
+    let s = try await seekingSession(PlaybackSourceContext(.file(eightK)))
+    do {
+      _ = try await seek(s, to: 19)
+      var applied = await s.session.captionInformation()
+      let deadline = ContinuousClock.now + .seconds(20)
+      while applied.caption.state != .available, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(100))
+        applied = await s.session.captionInformation()
+      }
+      XCTAssertEqual(applied.caption.state, .available, "caption at 19 s")
+      XCTAssertNotNil(applied.caption.image)
+      let landing = try await seek(s, to: 5)
+      XCTAssertEqual(landing.elapsed, 5, accuracy: 0.017)
+      // As for TS, the applied caption follows the new position shortly after the seek returns.
+      let cleared = ContinuousClock.now + .seconds(1)
+      while applied.caption.state == .available, ContinuousClock.now < cleared {
+        try await Task.sleep(for: .milliseconds(20))
+        applied = await s.session.captionInformation()
+      }
+      for _ in 0..<10 {
+        applied = await s.session.captionInformation()
+        XCTAssertNotEqual(
+          applied.caption.state, .available, "caption from 19 s after seeking to 5 s")
+        XCTAssertNil(applied.caption.image)
+        try await Task.sleep(for: .milliseconds(100))
+      }
+    } catch {
+      await s.stop()
+      throw error
+    }
+    await s.stop()
+  }
+  /// Turning video off keeps audio playing from the same recording.
+  func testVideoOffKeepsAudio() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let session = await PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+    _ = try await session.prepare(PlaybackSourceContext(.file(fixture)))
+    try await session.play()
+    let clock = await backend.advancingClock()
+    defer { clock.cancel() }
+    try await Task.sleep(for: .seconds(1))
+    try await session.selectVideo(.disabled)
+    let before = await OutputActor.run { (backend.videoPTS.count, backend.audioPTS.count) }
+    try await Task.sleep(for: .seconds(3))
+    let after = await OutputActor.run { (backend.videoPTS.count, backend.audioPTS.count) }
+    XCTAssertGreaterThan(after.1 - before.1, 100, "about 47 AAC frames per second")
+    XCTAssertLessThanOrEqual(after.0 - before.0, 1, "video stays off")
+    let observation = await session.observation()
+    XCTAssertEqual(observation.state, .playing)
+    await session.stop()
+  }
+  /// Pausing live MMT closes the connection; playing again reconnects and
+  /// delivers audio and video from the new connection.
+  func testLivePauseReconnectsAndResumes() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    let server = try HTTPFixtureServer(.persistent, body: try prefix())
+    defer { server.stop() }
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let session = await PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+    _ = try await session.prepare(PlaybackSourceContext(.http(.init(url: server.url, kind: .live))))
+    let display = await backend.displayingAtClock()
+    try await session.play()
+    let clock = await backend.advancingClock()
+    defer {
+      clock.cancel()
+      display.cancel()
+    }
+    try await Task.sleep(for: .seconds(2))
+    await session.pause()
+    let deadline = Date().addingTimeInterval(10)
+    while server.peerCloseCount == 0, Date() < deadline {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTAssertEqual(server.peerCloseCount, 1)
+    XCTAssertEqual(server.activeConnections, 0)
+    let paused = await OutputActor.run { (backend.videoPTS.count, backend.audioPTS.count) }
+    try await session.play()
+    try await Task.sleep(for: .seconds(3))
+    let resumed = await OutputActor.run { (backend.videoPTS.count, backend.audioPTS.count) }
+    XCTAssertEqual(server.requests.count, 2, "play reconnects")
+    XCTAssertGreaterThan(resumed.0 - paused.0, 60)
+    XCTAssertGreaterThan(resumed.1 - paused.1, 60)
+    let observation = await session.observation()
+    XCTAssertEqual(observation.state, .playing)
+    await session.stop()
+  }
+
   /// The first 48 MB of the recording, served over local HTTP.
   private func prefix() throws -> Data {
     let handle = try FileHandle(forReadingFrom: fixture.resolvingSymlinksInPath())

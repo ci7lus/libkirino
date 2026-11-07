@@ -473,6 +473,17 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           config.demux.mmt_timeline_origin_us = timeline
         }
         if case .http = prepared.source { config.initialize_at_byte_seek = true }
+      case .estimatedMediaTime(let time, let offset, let allowance):
+        config.seek_target.kind = KIRINO_APPLE_SEEK_PHYSICAL_BYTE
+        config.seek_target.physical_byte = offset
+        config.seek_target.media_time = KirinoTime(
+          value: time.value, timescale: time.timescale, epoch: 0, valid: time.valid)
+        config.seek_target.trim_read_bytes = allowance
+        if let timeline = prepared.mmtTimelineOrigin {
+          config.demux.has_mmt_timeline_origin = true
+          config.demux.mmt_timeline_origin_us = timeline
+        }
+        if case .http = prepared.source { config.initialize_at_byte_seek = true }
       }
     }
     if var clock = opened.dvrClock?.native {

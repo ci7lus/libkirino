@@ -37,6 +37,22 @@ struct RecordingTimeState {
     }
     selected.revision = revision
     let next = RecordingTimeInformation(selected)
+    publish(next, selected)
+  }
+  /// An MMT demux opened at a seek has no time information of its own. Its
+  /// timeline continues the recording's, so the measurement taken when the
+  /// recording was prepared still applies.
+  mutating func continueMeasurement(timeSeekSupported: Bool) {
+    guard latest == nil, var selected = measurement else { return }
+    selected.media_timeline_discontinuous = false
+    selected.time_seek_supported = timeSeekSupported
+    selected.known_seek_range = selected.known_seek_range && timeSeekSupported
+    selected.revision = revision
+    publish(RecordingTimeInformation(selected), selected)
+  }
+  private mutating func publish(_ next: RecordingTimeInformation, _ value: KirinoRecordingTimeInfo)
+  {
+    var selected = value
     if next != latest {
       revision += 1
       selected.revision = revision

@@ -805,6 +805,8 @@ struct KirinoAppleWorker {
   std::optional<KDImage> kd_image;
   KirinoStatus terminal = KIRINO_AGAIN;
   CMTime seek_target = kCMTimeInvalid;
+  // A byte seek that estimates a media time keeps dropping output before it.
+  CMTime seek_trim = kCMTimeInvalid;
   std::vector<KirinoTrackID> seek_pending_tracks;
 
   struct Remembered {
@@ -1805,7 +1807,10 @@ struct KirinoAppleWorker {
       if (!primary || pos.observation.source.value == 0 || pos.physical_offset < 0 ||
           uint64_t(pos.physical_offset) < *byte_target)
         return KIRINO_AGAIN;
-      seek_target = CMSampleBufferGetPresentationTimeStamp(media->sample);
+      const auto pts = CMSampleBufferGetPresentationTimeStamp(media->sample);
+      // An estimate that overshoots the time starts at its first sample.
+      seek_target =
+          CMTIME_IS_NUMERIC(seek_trim) && CMTimeCompare(seek_trim, pts) > 0 ? seek_trim : pts;
     }
     if (CMTIME_IS_NUMERIC(seek_target)) {
       auto pending = std::find(seek_pending_tracks.begin(), seek_pending_tracks.end(), slot.id);
@@ -2410,7 +2415,8 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
     worker->opening->completion.complete();
     if (config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK &&
         config.seek_target.kind == KIRINO_APPLE_SEEK_MEDIA_TIME) {
-      // MMT has no media-time lookup yet; callers seek it by byte position.
+      // MMT has no media-time lookup; callers start it at an estimated byte
+      // position and trim to the time.
       if (demux->mmt)
         return KIRINO_UNSUPPORTED;
       if (!config.seek_target.media_time.valid || config.seek_target.media_time.timescale <= 0 ||
@@ -2443,9 +2449,21 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
       // A byte position in MMT joins the stream as preparation does: BS8K
       // repeats its full TLV context about every 4.2 MB, and a random access
       // point must follow it.
-      const auto preroll_bytes =
+      auto preroll_bytes =
           demux->mmt ? std::max(demux->config.max_recovery_bytes, config.demux.max_prepare_bytes)
                      : demux->config.max_recovery_bytes;
+      const auto &trim = config.seek_target.media_time;
+      if (trim.valid) {
+        // Only MMT estimates a time by byte position; TS looks the time up.
+        if (!demux->mmt)
+          return KIRINO_UNSUPPORTED;
+        if (trim.timescale <= 0 || trim.value < 0)
+          return KIRINO_INVALID_DATA;
+        worker->seek_trim = CMTimeMake(trim.value, trim.timescale);
+        if (config.seek_target.trim_read_bytes > UINT64_MAX - preroll_bytes)
+          return KIRINO_INVALID_DATA;
+        preroll_bytes += config.seek_target.trim_read_bytes;
+      }
       if (config.initialize_at_byte_seek) {
         worker->input.limit = preroll_bytes;
         worker->input.bytes = 0;

@@ -560,7 +560,11 @@ final class CaptionTimeline: @unchecked Sendable {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     layer.masksToBounds = true
-    layer.isGeometryFlipped = true
+    // Region rects have a top-left origin. AppKit layers start at the bottom left and
+    // need flipping; UIKit layers already start at the top left.
+    #if os(macOS)
+      layer.isGeometryFlipped = true
+    #endif
     layer.frame = bounds
     layer.bounds = CGRect(origin: .zero, size: bounds.size)
     layer.sublayers = nil

@@ -53,7 +53,13 @@ private final class YUVPipelines: @unchecked Sendable {
 }
 
 private struct CaptionYUVParameters {
-  let y, cb, cr, offsets, chromaSiting: SIMD4<Float>
+  let y, cb, cr, offsets: SIMD4<Float>
+  /// Chroma sample phase in luma pixels, frame pixels per overlay texel, and the
+  /// caption transfer: 0 uses the sRGB codes as they are, 1 re-encodes them for other
+  /// primaries, 2 encodes them as HLG.
+  let layout: SIMD4<Float>
+  /// Linear BT.709 to the video's primaries, one row each.
+  let red, green, blue: SIMD4<Float>
 }
 private final class YUVGPUResources: @unchecked Sendable {
   let source, destination: CMSampleBuffer
@@ -109,6 +115,12 @@ final class YUVCaptionCompositor: @unchecked Sendable {
       gpuLimit: gpuLimit, beforeEncode: beforeEncode, afterGPU: afterGPU)
   }
 
+  /// Overlay texels stay within 3840×2160; a larger frame reads each texel for a square of
+  /// pixels, and the caption raster for it is reduced by the same factor.
+  static func overlayScale(width: Int, height: Int) -> Int {
+    max(1, (width + 3839) / 3840, (height + 2159) / 2160)
+  }
+
   func compose(
     sample: CMSampleBuffer, identity: PresentationIdentity,
     captions: AppliedCaptionSnapshot
@@ -121,13 +133,17 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     }
     let width = CVPixelBufferGetWidth(source)
     let height = CVPixelBufferGetHeight(source)
-    guard width > 0, height > 0, width <= 3840, height <= 2160 else {
+    guard width > 0, height > 0, width <= CaptionTarget.maxSide,
+      height <= CaptionTarget.maxSide, width * height <= CaptionTarget.maxPixels
+    else {
       throw YUVCompositionFailure.unsupportedPixelFormat
     }
-    let rowBytes = ((width * 4 + 255) / 256) * 256
+    let scale = Self.overlayScale(width: width, height: height)
+    let overlaySize = (width: (width + scale - 1) / scale, height: (height + scale - 1) / scale)
+    let rowBytes = ((overlaySize.width * 4 + 255) / 256) * 256
     let allocationBytes =
-      ((rowBytes * height + MemoryLayout<CaptionYUVParameters>.stride + 16383) / 16384)
-      * 16384
+      ((rowBytes * overlaySize.height + MemoryLayout<CaptionYUVParameters>.stride + 16383)
+        / 16384) * 16384
     var gpuLease: PresentationLease?
     if captions.image != nil {
       do { gpuLease = try gpuBudget.reserve(bytes: allocationBytes) } catch {
@@ -140,12 +156,12 @@ final class YUVCaptionCompositor: @unchecked Sendable {
         sample: destination, identity: identity, captions: captions, gpuSeconds: nil,
         textures: [])
     }
-    let parameters = try Self.parameters(source)
+    let parameters = try Self.parameters(source, overlayScale: scale)
     let (command, resources) = try autoreleasepool {
       try encode(
         source: sample, destination: destination, image: image,
-        parameters: parameters, rowBytes: rowBytes, allocationBytes: allocationBytes,
-        reservation: gpuLease)
+        parameters: parameters, overlaySize: overlaySize, scale: scale,
+        rowBytes: rowBytes, allocationBytes: allocationBytes, reservation: gpuLease)
     }
     let afterGPU = afterGPU
     try await withCheckedThrowingContinuation {
@@ -186,7 +202,9 @@ final class YUVCaptionCompositor: @unchecked Sendable {
       gpuSeconds: elapsed, textures: textureDescriptions)
   }
 
-  private static func parameters(_ pixel: CVPixelBuffer) throws -> CaptionYUVParameters {
+  private static func parameters(_ pixel: CVPixelBuffer, overlayScale: Int) throws
+    -> CaptionYUVParameters
+  {
     let format = CVPixelBufferGetPixelFormatType(pixel)
     let ten =
       format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
@@ -206,6 +224,9 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     } else if matrix == kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String {
       kr = 0.299
       kb = 0.114
+    } else if matrix == kCVImageBufferYCbCrMatrix_ITU_R_2020 as String {
+      kr = 0.2627
+      kb = 0.0593
     } else {
       throw YUVCompositionFailure.unsupportedColorMetadata
     }
@@ -214,12 +235,31 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     let bottom =
       CVBufferCopyAttachment(pixel, kCVImageBufferChromaLocationBottomFieldKey, nil)
       as? String
-    let location = top ?? bottom
-    guard
-      location == kCVImageBufferChromaLocation_Left as String
-        || location == kCVImageBufferChromaLocation_Center as String,
+    let phases: [CFString: SIMD2<Float>] = [
+      kCVImageBufferChromaLocation_Left: [0, 0.5],
+      kCVImageBufferChromaLocation_Center: [0.5, 0.5],
+      kCVImageBufferChromaLocation_TopLeft: [0, 0],
+      kCVImageBufferChromaLocation_Top: [0.5, 0],
+      kCVImageBufferChromaLocation_BottomLeft: [0, 1],
+      kCVImageBufferChromaLocation_Bottom: [0.5, 1],
+    ]
+    guard let location = top ?? bottom, let phase = phases[location as CFString],
       bottom == nil || bottom == location
     else { throw YUVCompositionFailure.unsupportedColorMetadata }
+    let transferFunction =
+      CVBufferCopyAttachment(pixel, kCVImageBufferTransferFunctionKey, nil) as? String
+    guard transferFunction != kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String else {
+      throw YUVCompositionFailure.unsupportedColorMetadata
+    }
+    let hlg = transferFunction == kCVImageBufferTransferFunction_ITU_R_2100_HLG as String
+    let wide =
+      CVBufferCopyAttachment(pixel, kCVImageBufferColorPrimariesKey, nil) as? String
+      == kCVImageBufferColorPrimaries_ITU_R_2020 as String
+    // BT.2087 linear BT.709 to BT.2020.
+    let primaries: [SIMD4<Float>] =
+      wide
+      ? [[0.6274, 0.3293, 0.0433, 0], [0.0691, 0.9195, 0.0114, 0], [0.0164, 0.0880, 0.8956, 0]]
+      : [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
     let multiplier: Float = ten ? 4 : 1
     let maximum: Float = ten ? 1023 : 255
     let kg: Float = 1 - kr - kb
@@ -230,8 +270,8 @@ final class YUVCaptionCompositor: @unchecked Sendable {
       cr: SIMD4(0.5, -kg / (2 * (1 - kr)), -kb / (2 * (1 - kr)), 0),
       offsets: SIMD4(
         full ? 0 : 16 * multiplier, 128 * multiplier, ten ? 65535 / 64 : 255, maximum),
-      chromaSiting: SIMD4(
-        location == kCVImageBufferChromaLocation_Left as String ? 0 : 0.5, 0, 0, 0))
+      layout: SIMD4(phase.x, phase.y, Float(overlayScale), hlg ? 2 : wide ? 1 : 0),
+      red: primaries[0], green: primaries[1], blue: primaries[2])
   }
 
   private func copy(_ sample: CMSampleBuffer, source: CVPixelBuffer) throws -> CMSampleBuffer {
@@ -269,8 +309,8 @@ final class YUVCaptionCompositor: @unchecked Sendable {
 
   private func encode(
     source: CMSampleBuffer, destination: CMSampleBuffer, image: CaptionImage,
-    parameters: CaptionYUVParameters, rowBytes: Int, allocationBytes: Int,
-    reservation: PresentationLease
+    parameters: CaptionYUVParameters, overlaySize: (width: Int, height: Int), scale: Int,
+    rowBytes: Int, allocationBytes: Int, reservation: PresentationLease
   ) throws
     -> (any MTLCommandBuffer, YUVGPUResources)
   {
@@ -279,8 +319,7 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     else {
       throw YUVCompositionFailure.unsupportedPixelFormat
     }
-    let width = CVPixelBufferGetWidth(input)
-    let height = CVPixelBufferGetHeight(input)
+    let (width, height) = overlaySize
     guard
       let buffer = pipelines.device.makeBuffer(
         length: allocationBytes, options: .storageModeShared),
@@ -296,8 +335,9 @@ final class YUVCaptionCompositor: @unchecked Sendable {
       throw YUVCompositionFailure.resourceLimit
     }
     memset(buffer.contents(), 0, buffer.length)
-    context.scaleBy(
-      x: CGFloat(width) / image.size.width, y: CGFloat(height) / image.size.height)
+    let frameWidth = CGFloat(CVPixelBufferGetWidth(input)) / CGFloat(scale)
+    let frameHeight = CGFloat(CVPixelBufferGetHeight(input)) / CGFloat(scale)
+    context.scaleBy(x: frameWidth / image.size.width, y: frameHeight / image.size.height)
     context.interpolationQuality = .none
     for region in image.regions {
       context.draw(

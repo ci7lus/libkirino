@@ -248,6 +248,105 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
+  /// Burns a white caption into the first decoded frame of each broadcast format, as
+  /// Picture in Picture does: 4K SDR, 4K HLG and 8K HLG with their own color metadata.
+  func testRealMMTVideoComposesPiPCaptions() async throws {
+    let directory = fixture.deletingLastPathComponent()
+    let cases = [
+      ("bs4k-sdr.mmts", 3840), ("bs4k-hlg.mmts", 3840), ("bs8k-multichannel.mmts", 3840),
+    ]
+    let available = cases.filter {
+      FileManager.default.fileExists(atPath: directory.appendingPathComponent($0.0).path)
+    }
+    try XCTSkipIf(available.isEmpty, "MMT fixtures missing")
+    let compositor = try await YUVCaptionCompositor.make(outputLimit: 256 * 1024 * 1024)
+    for (name, overlayWidth) in available {
+      let copied = Locked<DisplayImageSource?>(nil)
+      _ = try await play(
+        audio: 1, video: 1,
+        source: PlaybackSourceContext(.file(directory.appendingPathComponent(name)))
+      ) { sample in
+        guard let pixel = CMSampleBufferGetImageBuffer(sample) else { return }
+        copied.withLock {
+          $0 = try? ImageCapture.copy(
+            ObservedVideo(
+              pixelBuffer: pixel, sample: sample, identity: Self.identity,
+              output: .pictureInPicture,
+              stamp: VideoObservationStamp(revision: 1, uptimeNanoseconds: 1)),
+            captions: nil, budget: PresentationBudget())
+        }
+      }
+      let source = try XCTUnwrap(copied.withLock { $0 }, name)
+      let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(source.sample))
+      let scale = YUVCaptionCompositor.overlayScale(
+        width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))
+      let canvas = CGSize(
+        width: CVPixelBufferGetWidth(pixel) / scale, height: CVPixelBufferGetHeight(pixel) / scale)
+      let white = Data(repeating: 255, count: 64 * 64 * 4)
+      let image = try XCTUnwrap(
+        CGImage(
+          width: 64, height: 64, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 256,
+          space: CGColorSpace(name: CGColorSpace.sRGB)!,
+          bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+          provider: XCTUnwrap(CGDataProvider(data: white as CFData)), decode: nil,
+          shouldInterpolate: false, intent: .defaultIntent))
+      let captions = AppliedCaptionSnapshot(
+        scope: CaptionScope(generation: 1, revision: 1), sequence: 1,
+        image: CaptionImage(
+          start: .invalid, end: .invalid, size: canvas,
+          regions: [.init(rect: CGRect(x: 0, y: 0, width: 64, height: 64), image: image)]),
+        position: .invalid)
+      do {
+        let result = try await compositor.compose(
+          sample: source.sample, identity: Self.identity, captions: captions)
+        XCTAssertEqual(
+          result.textures.first { $0.purpose == "captionRGBA" }?.width, overlayWidth, name)
+        XCTAssertNotEqual(
+          try YUVReference.codes(result.sample, plane: 0, depth: 10).prefix(8),
+          try YUVReference.codes(source.sample, plane: 0, depth: 10).prefix(8), name)
+      } catch {
+        XCTFail("\(name): \(error)")
+      }
+    }
+  }
+
+  /// One retained 8K PiP frame holds an owned source copy and a composited copy, about
+  /// 190 MiB, so the next source copy exceeds the PiP budget of two 8K images. The branch
+  /// names the budget instead of a start failure.
+  func testRealBS8KPiPReportsItsByteBudget() async throws {
+    let url = fixture.deletingLastPathComponent().appendingPathComponent("bs8k-multichannel.mmts")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "8K fixture missing")
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let session = await PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+    _ = try await session.prepare(PlaybackSourceContext(.file(url)))
+    await session.setPictureInPictureEnabled(true)
+    try await session.play()
+    await session.setPictureInPictureActive(true)
+    let clock = await backend.advancingClock()
+    defer { clock.cancel() }
+    var failure: PictureInPictureFailure?
+    let deadline = ContinuousClock.now + .seconds(20)
+    while failure == nil, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(100))
+      failure = await session.pictureInPictureFailure()
+    }
+    XCTAssertEqual(failure, .resourceLimit)
+    let usage = await session.pictureInPictureUsage()
+    XCTAssertLessThanOrEqual(usage.peakYUVBytes, PlaybackLimits().maxPiPYUVBytes)
+    await session.stop()
+  }
+
+  private static var identity: PresentationIdentity {
+    let id = PlaybackSourceID(value: 1)
+    return PresentationIdentity(
+      scope: PresentationScope(sourceID: id, generation: 1, epoch: 0),
+      nativeEpoch: 0,
+      sampleID: VideoSampleIdentity(serial: 1, decodedFrameSerial: 1, outputIndex: 0),
+      trackID: PlaybackTrackID(sourceID: id, value: 1), pts: .invalid, duration: .invalid)
+  }
+
   func testRealBS8KVideoCapturesAtFullSize() async throws {
     let url = fixture.deletingLastPathComponent().appendingPathComponent("bs8k-multichannel.mmts")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "8K fixture missing")

@@ -633,8 +633,10 @@ actor PiPVideoBranch {
     let layout = try ImageOutputLayout.make(
       width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel),
       sarNumerator: numerator, sarDenominator: denominator)
+    let scale = YUVCaptionCompositor.overlayScale(
+      width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))
     let target = CaptionTarget(
-      pixelWidth: Int32(layout.width), pixelHeight: Int32(layout.height))
+      pixelWidth: Int32(layout.width / scale), pixelHeight: Int32(layout.height / scale))
     guard target.isValid else { throw YUVCompositionFailure.resourceLimit }
     return target
   }
@@ -751,6 +753,10 @@ actor PiPVideoBranch {
     }
     if let caption = error as? PiPCaptionRasterFailure {
       return caption.failure == .limit ? .resourceLimit : .startFailed
+    }
+    // The source copy reserves from the same byte and owner budget as composition.
+    if error as? ImageCaptureFailure == .limit || error as? ImageCaptureFailure == .busy {
+      return .resourceLimit
     }
     switch error as? YUVCompositionFailure {
     case .unsupportedPixelFormat, .unsupportedColorMetadata: return .unsupportedPixelFormat

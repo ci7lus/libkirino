@@ -138,6 +138,137 @@ final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  /// A 10-bit video-range HLG frame with BT.2020 coding, as BS4K and BS8K decode.
+  private func hlgSample(width: Int, height: Int) throws -> CMSampleBuffer {
+    let sample = try ImageSamples.video(
+      width: width, height: height,
+      pixelFormat: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+    for (key, value) in [
+      (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020),
+      (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020),
+      (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG),
+      (kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_TopLeft),
+    ] {
+      CVBufferSetAttachment(pixel, key, value, .shouldPropagate)
+    }
+    CVPixelBufferLockBaseAddress(pixel, [])
+    for plane in 0..<2 {
+      let words = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixel, plane))
+        .assumingMemoryBound(to: UInt16.self)
+      let count =
+        CVPixelBufferGetBytesPerRowOfPlane(pixel, plane)
+        * CVPixelBufferGetHeightOfPlane(pixel, plane) / 2
+      for i in 0..<count { words[i] = UInt16(plane == 0 ? 400 : 512) << 6 }
+    }
+    CVPixelBufferUnlockBaseAddress(pixel, [])
+    return sample
+  }
+  private func opaque(
+    red: UInt8, green: UInt8, blue: UInt8, canvas: CGSize, rect: CGRect
+  ) throws -> CaptionImage {
+    let width = Int(rect.width)
+    let height = Int(rect.height)
+    let bytes = Data((0..<(width * height)).flatMap { _ in [red, green, blue, 255] })
+    let image = try XCTUnwrap(
+      CGImage(
+        width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+        bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+        provider: XCTUnwrap(CGDataProvider(data: bytes as CFData)), decode: nil,
+        shouldInterpolate: false, intent: .defaultIntent))
+    return CaptionImage(
+      start: .invalid, end: .invalid, size: canvas, regions: [.init(rect: rect, image: image)])
+  }
+
+  func testHLGCaptionWhiteIsReferenceWhite() async throws {
+    let compositor = try await YUVCaptionCompositor.make()
+    let sample = try hlgSample(width: 8, height: 6)
+    let size = CGSize(width: 8, height: 6)
+    let result = try await compositor.compose(
+      sample: sample, identity: identity,
+      captions: captions(
+        opaque(
+          red: 255, green: 255, blue: 255, canvas: size, rect: CGRect(origin: .zero, size: size))))
+    // BT.2408: reference white is the 75% HLG signal, 64 + 0.75 · 876 in 10-bit video range.
+    XCTAssertTrue(
+      try YUVReference.codes(result.sample, plane: 0, depth: 10).allSatisfy { abs($0 - 721) <= 1 })
+    XCTAssertTrue(
+      try YUVReference.codes(result.sample, plane: 1, depth: 10).allSatisfy { abs($0 - 512) <= 1 })
+  }
+
+  func testHLGCaptionColorUsesBT2020AndTopLeftChromaRows() async throws {
+    let compositor = try await YUVCaptionCompositor.make()
+    // BT.709 red in BT.2020 at reference white, through the BT.2100 inverse OOTF and OETF.
+    func oetf(_ e: Double) -> Double {
+      e <= 1 / 12 ? (3 * e).squareRoot() : 0.17883277 * log(12 * e - 0.28466892) + 0.55991073
+    }
+    let display = [0.6274, 0.0691, 0.0164].map { $0 * 0.203 }
+    let yd = 0.2627 * display[0] + 0.6780 * display[1] + 0.0593 * display[2]
+    let signal = display.map { oetf($0 * pow(yd, -1.0 / 6)) }
+    let luma = 0.2627 * signal[0] + 0.6780 * signal[1] + 0.0593 * signal[2]
+    let cb = (signal[2] - luma) / (2 * (1 - 0.0593))
+    let cr = (signal[0] - luma) / (2 * (1 - 0.2627))
+    for row in 0..<6 {
+      let sample = try hlgSample(width: 8, height: 6)
+      let result = try await compositor.compose(
+        sample: sample, identity: identity,
+        captions: captions(
+          opaque(
+            red: 255, green: 0, blue: 0, canvas: CGSize(width: 8, height: 6),
+            rect: CGRect(x: 0, y: row, width: 8, height: 1))))
+      let lumaCodes = try YUVReference.codes(result.sample, plane: 0, depth: 10)
+      for y in 0..<6 {
+        let expected = y == row ? Int((64 + luma * 876).rounded()) : 400
+        XCTAssertLessThanOrEqual(abs(lumaCodes[y * 8] - expected), 1, "row=\(row) y=\(y)")
+      }
+      let chromaCodes = try YUVReference.codes(result.sample, plane: 1, depth: 10)
+      for line in 0..<3 {
+        // Top-left siting puts chroma line j on luma row 2j: [1 2 1] / 4 over rows 2j−1…2j+1.
+        let alpha = [(-1, 0.25), (0, 0.5), (1, 0.25)].reduce(0.0) { sum, tap in
+          sum + (min(5, max(0, line * 2 + tap.0)) == row ? tap.1 : 0)
+        }
+        for (channel, value) in [cb, cr].enumerated() {
+          let expected = Int((512 + value * 896 * alpha).rounded())
+          XCTAssertLessThanOrEqual(
+            abs(chromaCodes[line * 8 + channel] - expected), 1,
+            "row=\(row) line=\(line) channel=\(channel)")
+        }
+      }
+    }
+  }
+
+  func testEightKFrameReadsAReducedOverlay() async throws {
+    let compositor = try await YUVCaptionCompositor.make(outputLimit: 256 * 1024 * 1024)
+    XCTAssertEqual(YUVCaptionCompositor.overlayScale(width: 7680, height: 4320), 2)
+    XCTAssertEqual(YUVCaptionCompositor.overlayScale(width: 3840, height: 2160), 1)
+    let sample = try hlgSample(width: 7680, height: 4320)
+    let result = try await compositor.compose(
+      sample: sample, identity: identity,
+      captions: captions(
+        opaque(
+          red: 255, green: 255, blue: 255, canvas: CGSize(width: 3840, height: 2160),
+          rect: CGRect(x: 100, y: 50, width: 100, height: 30))))
+    XCTAssertEqual(
+      result.textures.first { $0.purpose == "captionRGBA" }.map { [$0.width, $0.height] },
+      [3840, 2160])
+    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(result.sample))
+    CVPixelBufferLockBaseAddress(pixel, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
+    let row = CVPixelBufferGetBytesPerRowOfPlane(pixel, 0)
+    let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixel, 0))
+    func code(_ x: Int, _ y: Int) -> Int {
+      Int(base.advanced(by: y * row).assumingMemoryBound(to: UInt16.self)[x] >> 6)
+    }
+    for (x, y, expected) in [
+      (200, 100, 721), (399, 159, 721), (199, 100, 400), (400, 100, 400), (300, 160, 400),
+      (7679, 4319, 400),
+    ] {
+      XCTAssertLessThanOrEqual(abs(code(x, y) - expected), 1, "x=\(x) y=\(y)")
+    }
+    XCTAssertLessThan(compositor.gpuUsage.peakBytes, 40 * 1024 * 1024)
+  }
+
   func testCaptionlessYUVDoesNotRequireColorConversionMetadata() async throws {
     let compositor = try await YUVCaptionCompositor.make()
     let sample = try YUVReference.sample(depth: 8, full: false, matrix: 1)

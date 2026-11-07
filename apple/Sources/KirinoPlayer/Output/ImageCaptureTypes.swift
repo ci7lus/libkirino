@@ -10,6 +10,10 @@ public enum ImageEncoding: Sendable, Equatable {
   /// Ten-bit for an HLG image, eight-bit for an sRGB image.
   case heif(quality: Double)
 }
+/// The only encoding that keeps an HLG image.
+public enum HLGImageEncoding: Sendable, Equatable {
+  case heif(quality: Double)
+}
 /// `source` keeps HLG video as an HLG image; `sdr` maps it to sRGB with the
 /// fixed curve. Other video is sRGB either way.
 public enum ImageDynamicRange: Sendable, Equatable {
@@ -22,23 +26,39 @@ public struct ImageCaptureRequest: Sendable {
   public let output: CaptionOutputID
   public let includeCaptions: Bool
   public let dynamicRange: ImageDynamicRange
+  /// Encodes an sRGB result.
   public let encoding: ImageEncoding?
+  /// Encodes an HLG result. Without it, an HLG result uses `encoding` when that is
+  /// HEIF and is `invalidRequest` when that is PNG or JPEG.
+  public let hlgEncoding: HLGImageEncoding?
   public init(
     output: CaptionOutputID = .normal, includeCaptions: Bool = true,
-    dynamicRange: ImageDynamicRange = .source, encoding: ImageEncoding? = nil
+    dynamicRange: ImageDynamicRange = .source, encoding: ImageEncoding? = nil,
+    hlgEncoding: HLGImageEncoding? = nil
   ) {
     self.output = output
     self.includeCaptions = includeCaptions
     self.dynamicRange = dynamicRange
     self.encoding = encoding
+    self.hlgEncoding = hlgEncoding
   }
   func validate() throws {
+    var qualities: [Double] = []
     switch encoding {
-    case .jpeg(let quality), .heif(let quality):
-      guard quality.isFinite, (0...1).contains(quality) else {
-        throw ImageCaptureFailure.invalidRequest
-      }
+    case .jpeg(let quality), .heif(let quality): qualities.append(quality)
     case .png, nil: break
+    }
+    if case .heif(let quality) = hlgEncoding { qualities.append(quality) }
+    for quality in qualities where !quality.isFinite || !(0...1).contains(quality) {
+      throw ImageCaptureFailure.invalidRequest
+    }
+  }
+  func encoding(for color: ImageOutputColor) throws -> ImageEncoding? {
+    guard color == .hlg else { return encoding }
+    if case .heif(let quality) = hlgEncoding { return .heif(quality: quality) }
+    switch encoding {
+    case .png, .jpeg: throw ImageCaptureFailure.invalidRequest
+    case .heif, nil: return encoding
     }
   }
 }

@@ -1782,7 +1782,8 @@ public actor PlaybackSession {
     connectionTimeout: Duration = .seconds(60), deinterlace: DeinterlaceMode = DeinterlaceMode()
   ) async {
     imageRenderer = {
-      try ImageCapture.render($0, dynamicRange: $1.dynamicRange, encoding: $1.encoding)
+      try ImageCapture.render(
+        $0, dynamicRange: $1.dynamicRange, encoding: $1.encoding, hlgEncoding: $1.hlgEncoding)
     }
     let chosen = PlaybackLimits(connectionTimeout: connectionTimeout)
     limits = chosen
@@ -1817,7 +1818,9 @@ public actor PlaybackSession {
     output: AppleOutput, limits: PlaybackLimits = PlaybackLimits(),
     imageRenderer:
       @escaping @Sendable (DisplayImageSource, ImageCaptureRequest) throws -> CapturedImage = {
-        try ImageCapture.render($0, dynamicRange: $1.dynamicRange, encoding: $1.encoding)
+        try ImageCapture.render(
+          $0, dynamicRange: $1.dynamicRange, encoding: $1.encoding,
+          hlgEncoding: $1.hlgEncoding)
       },
     workerFactory: @escaping @Sendable () -> any MediaWorking
   ) {

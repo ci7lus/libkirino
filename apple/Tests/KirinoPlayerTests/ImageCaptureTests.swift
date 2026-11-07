@@ -590,6 +590,42 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
     let data = try XCTUnwrap(captured.encodedData)
     XCTAssertEqual(budget.usage.bytes, 1920 * 1080 * 4 + data.count)
   }
+  func testHLGEncodingIsChosenOnlyWhenTheResultIsHLG() throws {
+    let sdr = try ImageCapture.render(
+      source(), encoding: .jpeg(quality: 0.9), hlgEncoding: .heif(quality: 0.9))
+    XCTAssertEqual(sdr.metadata.outputColor, .sRGB)
+    let jpeg = try XCTUnwrap(sdr.encodedData)
+    XCTAssertEqual(
+      CGImageSourceGetType(try XCTUnwrap(CGImageSourceCreateWithData(jpeg as CFData, nil)))
+        as String?, "public.jpeg")
+    let hlg = try ImageCapture.render(
+      hlgSource(code: 721).0, encoding: .jpeg(quality: 0.9),
+      hlgEncoding: .heif(quality: 0.9))
+    XCTAssertEqual(hlg.metadata.outputColor, .hlg)
+    let heif = try XCTUnwrap(
+      CGImageSourceCreateWithData(try XCTUnwrap(hlg.encodedData) as CFData, nil))
+    XCTAssertEqual(CGImageSourceGetType(heif) as String?, "public.heic")
+    let properties = try XCTUnwrap(
+      CGImageSourceCopyPropertiesAtIndex(heif, 0, nil) as? [String: Any])
+    XCTAssertEqual(properties[kCGImagePropertyDepth as String] as? Int, 10)
+    let mapped = try ImageCapture.render(
+      hlgSource(code: 721).0, dynamicRange: .sdr, encoding: .jpeg(quality: 0.9),
+      hlgEncoding: .heif(quality: 0.9))
+    XCTAssertEqual(mapped.metadata.outputColor, .sRGBMappedFromHLG)
+    XCTAssertEqual(
+      CGImageSourceGetType(
+        try XCTUnwrap(
+          CGImageSourceCreateWithData(try XCTUnwrap(mapped.encodedData) as CFData, nil)))
+        as String?, "public.jpeg")
+    let hlgOnly = try ImageCapture.render(
+      source(), encoding: nil, hlgEncoding: .heif(quality: 0.9))
+    XCTAssertNil(hlgOnly.encodedData, "an sRGB result follows `encoding`")
+    XCTAssertThrowsError(
+      try ImageCaptureRequest(encoding: .png, hlgEncoding: .heif(quality: 2)).validate()
+    ) {
+      XCTAssertEqual($0 as? ImageCaptureFailure, .invalidRequest)
+    }
+  }
   func testBT2020SDRVideoIsAnSRGBImage() throws {
     let (value, _) = try hlgSource(
       code: 502, transfer: kCVImageBufferTransferFunction_ITU_R_2020)

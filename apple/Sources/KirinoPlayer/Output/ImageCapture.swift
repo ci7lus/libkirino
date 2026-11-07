@@ -25,10 +25,13 @@ enum ImageCapture {
   }
   static func render(
     _ source: DisplayImageSource, dynamicRange: ImageDynamicRange = .source,
-    encoding: ImageEncoding?, bandRows: Int = ImageCapture.bandRows
+    encoding requested: ImageEncoding?, hlgEncoding: HLGImageEncoding? = nil,
+    bandRows: Int = ImageCapture.bandRows
   ) throws -> CapturedImage {
     return try autoreleasepool {
-      try ImageCaptureRequest(dynamicRange: dynamicRange, encoding: encoding).validate()
+      let request = ImageCaptureRequest(
+        dynamicRange: dynamicRange, encoding: requested, hlgEncoding: hlgEncoding)
+      try request.validate()
       if Task.isCancelled { throw ImageCaptureFailure.cancelled }
       let pixel = source.pixelBuffer
       let (video, numerator, denominator) = try ImageVideoMetadata.read(pixel)
@@ -36,10 +39,7 @@ enum ImageCapture {
         video.transferCharacteristics != 18
         ? .sRGB
         : dynamicRange == .sdr ? .sRGBMappedFromHLG : .hlg
-      switch encoding {
-      case .png, .jpeg: if color == .hlg { throw ImageCaptureFailure.invalidRequest }
-      case .heif, nil: break
-      }
+      let encoding = try request.encoding(for: color)
       guard let description = CMSampleBufferGetFormatDescription(source.sample) else {
         throw ImageCaptureFailure.unsupportedPixelFormat
       }

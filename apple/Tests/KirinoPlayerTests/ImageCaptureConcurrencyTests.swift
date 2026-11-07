@@ -12,7 +12,8 @@ private final class ImageRenderGate: @unchecked Sendable {
   func render(_ source: DisplayImageSource, _ request: ImageCaptureRequest) throws -> CapturedImage
   {
     let result = try ImageCapture.render(
-      source, dynamicRange: request.dynamicRange, encoding: request.encoding)
+      source, dynamicRange: request.dynamicRange, encoding: request.encoding,
+      hlgEncoding: request.hlgEncoding)
     entered.signal()
     _ = release.wait(timeout: .now() + 3)
     return result

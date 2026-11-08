@@ -312,11 +312,12 @@ TSSectionFeedResult TSSectionExtractor::feed_packet(std::span<const std::byte> p
       if (!state.partial.empty()) {
         (void)append(payload_bytes.first(pointer), source_offset + payload + 1u, false);
         if (!state.partial.empty()) {
+          // A lost packet would already have cleared the partial section, so
+          // this one was cut short by the sender and nothing else is missing.
           state.partial.clear();
           state.expected_size.reset();
-          state.sticky_gap = true;
-          if (status != TSSectionStatus::capacity_exceeded)
-            status = TSSectionStatus::gap;
+          if (status == TSSectionStatus::incomplete)
+            status = TSSectionStatus::malformed;
         }
       }
       (void)append(payload_bytes.subspan(pointer), section_start_offset, true);

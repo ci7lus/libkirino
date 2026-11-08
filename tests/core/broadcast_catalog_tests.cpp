@@ -107,6 +107,32 @@ static void caption_pes_is_not_collected_as_sections() {
   CHECK_EQ(view.services[0].component_count, 2);
 }
 
+static void carousel_section_loss_is_reported_only_for_missing_packets(bool missing_packets) {
+  auto a = analysis();
+  auto b = collector();
+  attach(a.get(), b.get(), KIRINO_BROADCAST_CATALOG | KIRINO_BROADCAST_RESOURCES);
+  Input input;
+  input.add(0, pat());
+  input.add(0x100, data_pmt());
+  input.add(0x11, sdt());
+  input.add(0x24, bit());
+  feed(a.get(), input);
+  process(b.get());
+  CHECK_EQ(query(b.get()).catalog.state, KIRINO_ACQUISITION_AVAILABLE);
+  Bytes unfinished{0x3c, 0xbf, 0xfd};
+  unfinished.resize(183, 0);
+  Input carousel;
+  auto first = packet(0x150, carousel.cc[0x150]++, true, unfinished);
+  carousel.bytes.insert(carousel.bytes.end(), first.begin(), first.end());
+  if (missing_packets)
+    carousel.cc[0x150] += 5;
+  carousel.add(0x150, section(0x3c, 0x1234, 0, 0, 0, {0, 0, 0, 0}));
+  feed(a.get(), carousel, input.bytes.size());
+  process(b.get());
+  CHECK_EQ(query(b.get()).catalog.state,
+           missing_packets ? KIRINO_ACQUISITION_STALE : KIRINO_ACQUISITION_AVAILABLE);
+}
+
 static void catalog_complete_current_scope() {
   auto a = analysis();
   auto b = collector();
@@ -483,6 +509,8 @@ int main() {
     repeated_pid_keeps_first_metadata_with_one_component_budget();
     repeated_pid_cannot_add_data_subscription_to_first_video_definition();
     caption_pes_is_not_collected_as_sections();
+    carousel_section_loss_is_reported_only_for_missing_packets(false);
+    carousel_section_loss_is_reported_only_for_missing_packets(true);
     catalog_complete_current_scope();
     same_content_has_no_collection_work();
     request_scope_is_not_absence();

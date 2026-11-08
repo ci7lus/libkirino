@@ -243,6 +243,7 @@ struct GapInput {
     incomplete[1] = 0xbf;
     incomplete[2] = 0xfd;
     input.add(0x150, incomplete);
+    input.cc[0x150] += 5;
   }
 
   void flush() {

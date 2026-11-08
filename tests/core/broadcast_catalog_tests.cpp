@@ -73,6 +73,40 @@ static void repeated_pid_cannot_add_data_subscription_to_first_video_definition(
   CHECK_EQ(view.services[0].component_count, 0);
 }
 
+static void caption_pes_is_not_collected_as_sections() {
+  auto a = analysis();
+  auto b = collector();
+  attach(a.get(), b.get(), KIRINO_BROADCAST_CATALOG | KIRINO_BROADCAST_RESOURCES);
+  Input input;
+  input.add(0, pat());
+  input.add(0x100, section(2, 100, 0, 0, 0,
+                           {0xe1, 1,    0xf0, 0,    0x06, 0xe1, 0x30, 0xf0, 8,    0x52, 1,
+                            0x30, 0xfd, 3,    0,    8,    0x3d, 0x0d, 0xe1, 0x50, 0xf0, 10,
+                            0x52, 1,    0x40, 0xfd, 5,    0,    7,    0x1f, 0xf8, 0}));
+  input.add(0x11, sdt());
+  input.add(0x24, bit());
+  feed(a.get(), input);
+  process(b.get());
+  CHECK_EQ(query(b.get()).catalog.state, KIRINO_ACQUISITION_AVAILABLE);
+  // Read as sections, this PES prefix is a 445-byte PAT. A short packet leaves
+  // it unfinished, so the long packet that follows would report a false gap.
+  Bytes short_pes{0, 1, 0xbd, 0, 46};
+  short_pes.resize(51, 0x20);
+  Bytes long_pes{0, 1, 0xbd, 0x01, 0xf3};
+  long_pes.resize(504, 0x20);
+  Input captions;
+  captions.add(0x130, short_pes);
+  captions.add(0x130, long_pes);
+  feed(a.get(), captions, input.bytes.size());
+  process(b.get());
+  CHECK_EQ(query(b.get()).catalog.state, KIRINO_ACQUISITION_AVAILABLE);
+  CHECK(!a->ts()->broadcast_pids.contains(0x130));
+  CHECK(a->ts()->broadcast_pids.contains(0x150));
+  auto result = snapshot(b.get());
+  const auto &view = *kirino_broadcast_snapshot_view(result.get());
+  CHECK_EQ(view.services[0].component_count, 2);
+}
+
 static void catalog_complete_current_scope() {
   auto a = analysis();
   auto b = collector();
@@ -448,6 +482,7 @@ int main() {
     repeated_component_tags_keep_distinct_pids();
     repeated_pid_keeps_first_metadata_with_one_component_budget();
     repeated_pid_cannot_add_data_subscription_to_first_video_definition();
+    caption_pes_is_not_collected_as_sections();
     catalog_complete_current_scope();
     same_content_has_no_collection_work();
     request_scope_is_not_absence();

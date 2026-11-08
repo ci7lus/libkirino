@@ -433,7 +433,10 @@ void TSState::update_broadcast_subscriptions() {
         desired.insert(service->view.pmt_pid);
         if (mask & (KIRINO_BROADCAST_RESOURCES | KIRINO_BROADCAST_EVENTS))
           for (auto &c : service->components)
-            desired.insert(c.pid);
+            // Other data components, such as captions, are PES rather than
+            // sections. Assembling them would report false continuity gaps.
+            if (c.stream_type == 0x0d)
+              desired.insert(c.pid);
       }
     }
   }

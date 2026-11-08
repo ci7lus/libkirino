@@ -145,6 +145,33 @@ static void atomic_roster_and_version_wrap() {
   CHECK_EQ(old->key.version, 255);
 }
 
+static void transaction_only_roster_keeps_module_identity() {
+  auto budget = std::make_shared<BroadcastBudget>(64 * 1024 * 1024, 128);
+  Carousel carousel(budget);
+  auto context = component_context();
+  auto payload = std::array{std::byte{1}, std::byte{2}};
+  std::array<ModuleFixture, 2> modules{{{7, payload, 1, {}, {}}, {8, payload, 1, {}, {}}}};
+  CHECK_EQ(carousel.ingest(dii_multi(modules, 1, {}, 0x20000001, 0x80000005), context).status,
+           CarouselStatus::accepted);
+  auto first = std::span(payload).first(1), second = std::span(payload).subspan(1);
+  CHECK_EQ(carousel.ingest(ddb(0, first, 1, 1), context).status, CarouselStatus::incomplete);
+  CHECK_EQ(carousel.ingest(ddb(1, second, 1, 1), context).status, CarouselStatus::complete);
+  CHECK_EQ(carousel.ingest(ddb(0, first, 1, 1, 8), context).status, CarouselStatus::incomplete);
+  const auto completed_key = *carousel.module_key(7);
+  const auto pending_key = *carousel.module_key(8);
+  const auto retained = carousel.completed(7);
+  CHECK_EQ(carousel.ingest(dii_multi(modules, 1, {}, 0x20000001, 0x80000009), context).status,
+           CarouselStatus::accepted);
+  CHECK_EQ(carousel.module_list().transaction_id, 0x80000009u);
+  CHECK_EQ(carousel.module_key(7)->transaction, 0x80000009u);
+  CHECK_EQ(carousel.module_key(8)->transaction, 0x80000009u);
+  CHECK(*carousel.module_key(7) == completed_key);
+  CHECK(*carousel.module_key(8) == pending_key);
+  CHECK(carousel.completed(7) == retained);
+  CHECK_EQ(carousel.ingest(ddb(1, second, 1, 1, 8), context).status, CarouselStatus::complete);
+  CHECK_EQ(carousel.completed(8)->key.transaction, 0x80000009u);
+}
+
 static void retained_capacity_retry(bool changed_roster = true) {
   constexpr size_t cap = 128 * 1024;
   auto budget = std::make_shared<BroadcastBudget>(cap, 128);
@@ -292,6 +319,7 @@ int main() {
     exact_scope_and_block_cap();
     roster_and_progress_baseline();
     atomic_roster_and_version_wrap();
+    transaction_only_roster_keeps_module_identity();
     const std::string entity = "Content-Location: index.bml\r\nContent-Type: "
                                "text/html; charset=utf-8\r\n\r\nhello";
     std::vector<std::byte> module;

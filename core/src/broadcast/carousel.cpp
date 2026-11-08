@@ -436,6 +436,7 @@ CarouselStatus Carousel::accept_impl(const ParseResult &parsed, const KirinoBroa
           previous->second.carousel_id == state.carousel_id &&
           previous->second.component_id == state.component_id) {
         state = std::move(previous->second);
+        state.transaction_id = dii.transaction_id;
         if (dii_content_changed && !state.published && !state.conflict &&
             state.completion_capacity_failed && state.blocks.size() == state.expected_block_count)
           state.retry_after_dii_change = true;

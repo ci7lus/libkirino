@@ -4,6 +4,7 @@
 #include "dsmcc_parser.hpp"
 #include <compare>
 #include <map>
+#include <tuple>
 
 namespace kirino::broadcast {
 struct ModuleKey {
@@ -11,7 +12,16 @@ struct ModuleKey {
   uint32_t download = 0, transaction = 0;
   uint16_t pid = 0, module_id = 0;
   uint8_t component = 0, data_event = 0, version = 0;
-  auto operator<=>(const ModuleKey &) const = default;
+
+  // A transaction-only DII update keeps the module, so identity excludes it.
+  auto identity() const {
+    return std::tie(source, epoch, request, service, generation, download, pid, module_id,
+                    component, data_event, version);
+  }
+
+  bool operator==(const ModuleKey &other) const { return identity() == other.identity(); }
+
+  auto operator<=>(const ModuleKey &other) const { return identity() <=> other.identity(); }
 };
 
 struct ModuleCompression {

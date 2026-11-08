@@ -38,6 +38,28 @@ public struct BroadcastModuleKey: Sendable, Hashable {
       pid: pid, module_id: moduleID, component_tag: componentTag,
       data_event_id: dataEventID, wire_version: wireVersion)
   }
+  /// Identity excludes `transactionID`: a DII update that leaves the module unchanged
+  /// reports the current transaction for the same module.
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.observation == rhs.observation && lhs.service == rhs.service
+      && lhs.requestRevision == rhs.requestRevision
+      && lhs.moduleRevision == rhs.moduleRevision && lhs.downloadID == rhs.downloadID
+      && lhs.pid == rhs.pid && lhs.moduleID == rhs.moduleID
+      && lhs.componentTag == rhs.componentTag && lhs.dataEventID == rhs.dataEventID
+      && lhs.wireVersion == rhs.wireVersion
+  }
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(observation)
+    hasher.combine(service)
+    hasher.combine(requestRevision)
+    hasher.combine(moduleRevision)
+    hasher.combine(downloadID)
+    hasher.combine(pid)
+    hasher.combine(moduleID)
+    hasher.combine(componentTag)
+    hasher.combine(dataEventID)
+    hasher.combine(wireVersion)
+  }
 }
 public struct BroadcastResourceKey: Sendable, Hashable {
   public let module: BroadcastModuleKey

@@ -337,6 +337,29 @@ static void valid_unknown_size_dii_clears_prior_faults() {
   CHECK(all_changes_reported);
 }
 
+static void transaction_only_update_keeps_members_with_their_dii() {
+  DIIInput input;
+  std::array<std::byte, 3> body{std::byte{'o'}, std::byte{'n'}, std::byte{'e'}};
+  std::array<carousel_test::ModuleFixture, 1> members{{{7, body, 1, {}, 3}}};
+  input.section(carousel_test::dii_multi(members, 16, {}, 0x20000001, 0x80000005));
+  input.section(carousel_test::ddb(0, body));
+  auto before = input.read();
+  auto key = kirino_broadcast_delta_view(before.get())->diis[0].modules[0].key;
+  input.section(carousel_test::dii_multi(members, 16, {}, 0x20000001, 0x80000009));
+  auto after = input.read();
+  const auto *view = kirino_broadcast_delta_view(after.get());
+  CHECK_EQ(view->diis[0].transaction_id, 0x80000009u);
+  CHECK_EQ(view->diis[0].modules[0].key.transaction_id, 0x80000009u);
+  CHECK_EQ(view->diis[0].modules[0].key.module_revision, key.module_revision);
+  CHECK_EQ(view->module_count, 1);
+  CHECK_EQ(view->modules[0].state, KIRINO_BROADCAST_ACCESS_AVAILABLE);
+  CHECK_EQ(view->modules[0].key.transaction_id, 0x80000009u);
+  KirinoModuleResult held{};
+  CHECK_EQ(kirino_broadcast_acquire_module(input.b.get(), &key, &held), KIRINO_OK);
+  CHECK_EQ(held.state, KIRINO_BROADCAST_ACCESS_AVAILABLE);
+  kirino_module_bundle_release(held.bundle);
+}
+
 int main() {
   empty_dii_is_not_unobserved();
   pending_roster_sizes_flags_and_semantic_updates();
@@ -346,5 +369,6 @@ int main() {
   failed_dii_staging_withdraws_currentness_and_recovers();
   deltas_touch_one_complete_component_and_gaps_require_full_read();
   valid_unknown_size_dii_clears_prior_faults();
-  std::cout << "broadcast_dii: 8/8 passed\n";
+  transaction_only_update_keeps_members_with_their_dii();
+  std::cout << "broadcast_dii: 9/9 passed\n";
 }

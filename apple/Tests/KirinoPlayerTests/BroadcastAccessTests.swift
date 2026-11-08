@@ -202,6 +202,17 @@ final class BroadcastAccessTests: XCTestCase, @unchecked Sendable {
       executor.work.value.swiftMetadataConversions - before.swiftMetadataConversions, 16)
     XCTAssertEqual(executor.work.value.bodyCopyBytes, 0)
   }
+  func testModuleIdentityIgnoresCurrentTransaction() throws {
+    let fixture = try BroadcastFixture()
+    try fixture.load([1, 2, 3])
+    var native = try fixture.key()
+    let original = BroadcastModuleKey(native)
+    native.transaction_id &+= 4
+    let updated = BroadcastModuleKey(native)
+    XCTAssertNotEqual(updated.transactionID, original.transactionID)
+    XCTAssertEqual(updated, original)
+    XCTAssertEqual(Set([original, updated]).count, 1)
+  }
   func testDeletedModulesDoNotRepopulateCache() async throws {
     let fixture = try BroadcastFixture()
     let control = fixture.control()

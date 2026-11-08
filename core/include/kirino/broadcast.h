@@ -231,6 +231,9 @@ typedef struct KirinoModuleMetadata KirinoModuleMetadata;
 typedef struct KirinoResource KirinoResource;
 typedef struct KirinoBroadcastWait KirinoBroadcastWait;
 
+/* transaction_id reports the DII that last listed the module and is not part of
+   its identity. A DII update that leaves the module unchanged keeps the module
+   and its bundles; keys from before the update still identify it. */
 typedef struct {
   KirinoObservationID observation;
   KirinoServiceID service;

@@ -1796,6 +1796,7 @@ public actor PlaybackSession {
   private var history: OutputHistory
   private var replay: [OwnedMedia] = []
   private var outputRecovering = false
+  private var lateAudioRefusedSince: ContinuousClock.Instant?
   private var outputMonitor: Task<Void, Never>?
   private let eventStream: AsyncStream<PlaybackEvent>
   private let continuation: AsyncStream<PlaybackEvent>.Continuation
@@ -3846,6 +3847,12 @@ public actor PlaybackSession {
     } else {
       position = current
     }
+    guard await restartOutputEpoch(at: position, generation: token) else { return }
+    _ = await pump()
+    wake.signal()
+  }
+
+  private func restartOutputEpoch(at position: CMTime, generation token: UInt64) async -> Bool {
     epoch &+= 1
     let resetEpoch = epoch
     outputRecovering = true
@@ -3855,11 +3862,10 @@ public actor PlaybackSession {
     replay = history.samples
     await applyRate()
     await output.beginEpoch(at: position, epoch: resetEpoch, preservingFrozen: holdingFrozen)
-    guard token == generation, resetEpoch == epoch else { return }
+    guard token == generation, resetEpoch == epoch else { return false }
     outputRecovering = false
     refreshIntent()
-    _ = await pump()
-    wake.signal()
+    return true
   }
 
   private var pausedSeekVideo: Bool {
@@ -4485,6 +4491,12 @@ public actor PlaybackSession {
       || CMTimeCompare(
         CMTimeSubtract(supplied, position), CMTime(value: 250, timescale: 1000)) >= 0
       || audioBackpressured || inputEnded || audioSupply.phase == .drained
+    if audioBackpressured, let audio, audioRefusalExpired(audio, at: position) {
+      _ = await restartOutputEpoch(
+        at: CMSampleBufferGetPresentationTimeStamp(audio.sample), generation: token)
+      return .progress
+    }
+    if !audioBackpressured { lateAudioRefusedSince = nil }
     if exhausted && (!inputEnded || audioGates && hasPendingAudio) {
       if state != .buffering {
         setState(.buffering)
@@ -4499,6 +4511,27 @@ public actor PlaybackSession {
     updateAudioSearch()
     if state == .playing { await applyRate() }
     return backpressured ? .backpressure : .progress
+  }
+
+  /// When time passes without the audio renderer running, as in a suspended process, the
+  /// clock can stop past audio the full renderer refuses. At rate 0 the renderer never drains.
+  private func audioRefusalExpired(_ audio: OwnedMedia, at position: CMTime) -> Bool {
+    guard state == .buffering, anchored, seeking == nil, position.isNumeric,
+      CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(audio.sample), position) < 0
+    else {
+      lateAudioRefusedSince = nil
+      return false
+    }
+    let now = ContinuousClock.now
+    guard let since = lateAudioRefusedSince else {
+      lateAudioRefusedSince = now
+      return false
+    }
+    guard since.duration(to: now) >= .milliseconds(limits.maxLateAudioRefusalMilliseconds) else {
+      return false
+    }
+    lateAudioRefusedSince = nil
+    return true
   }
 
   private var hasPendingAudio: Bool {

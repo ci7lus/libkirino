@@ -427,6 +427,37 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     await session.stop()
   }
 
+  @OutputActor func testRefusedLateAudioMovesBufferingClockBackToTheAudio() async throws {
+    let limits = PlaybackLimits(maxLateAudioRefusalMilliseconds: 30)
+    let (session, backend, generation) = try await setup(limits: limits)
+    _ = await session.receive(.media(try media(.audio, at: 1), generation: generation))
+    try await session.play()
+    let flushes = backend.physicalFlushCount
+    backend.currentTime = CMTime(value: 3, timescale: 1)
+    backend.audioResult = .backpressure
+    let audioPTS = (0..<3).map { CMTime(value: 20 + $0, timescale: 10) }
+    for time in audioPTS {
+      _ = await session.receive(.media(try audio(at: time), generation: generation))
+    }
+    _ = await session.pump()
+    inputAssertEqual(await session.state, .buffering)
+    XCTAssertEqual(backend.physicalFlushCount, flushes, "A brief refusal keeps the output")
+    XCTAssertEqual(backend.currentTime, CMTime(value: 3, timescale: 1))
+
+    try await Task.sleep(for: .milliseconds(50))
+    _ = await session.pump()
+    XCTAssertEqual(backend.physicalFlushCount, flushes + 1)
+    XCTAssertEqual(backend.currentTime, audioPTS[0])
+
+    backend.audioResult = .accepted
+    _ = await session.pump()
+    await waitUntil { backend.rate == 1 }
+    inputAssertEqual(await session.state, .playing)
+    XCTAssertEqual(backend.rate, 1)
+    XCTAssertEqual(backend.audioPTS, [CMTime(value: 1, timescale: 1)] + audioPTS)
+    await session.stop()
+  }
+
   @OutputActor func testActiveUnderflowDeadlineExcludesPauseAndRendererWait() async throws {
     let limits = PlaybackLimits(maxRecoveryMilliseconds: 30)
     let (session, backend, generation) = try await setup(limits: limits)

@@ -1664,12 +1664,19 @@ struct KirinoAppleWorker {
       const bool complete = active && active->ended && active->packets.empty() && !active->ready &&
                             !active->scale_pending && !active->conversion_pending &&
                             (kind != KIRINO_MEDIA_VIDEO || (!pending_pixel && (!kd || kd_ended)));
-      if (active && !complete)
+      // A lane opened from a catalog that signalling replaced before any of
+      // its packets arrived has no run that could ever end.
+      const auto &applied = kind == KIRINO_MEDIA_AUDIO ? audio_result : video_result;
+      const bool superseded =
+          active && !active->run_id && !same_identity(active->public_id, applied.applied_track);
+      if (active && !complete && !superseded)
         continue;
       auto next = std::find_if(queued_runs.begin(), queued_runs.end(),
                                [=](const auto &s) { return s.kind == kind; });
       if (next == queued_runs.end())
         continue;
+      if (active)
+        std::replace(seek_pending_tracks.begin(), seek_pending_tracks.end(), active->id, next->id);
       std::erase_if(decoders, [=](auto &s) { return s.kind == kind; });
       auto status = start_run(*next);
       if (status != KIRINO_OK)

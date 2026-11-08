@@ -240,4 +240,17 @@ final class ConfigurationTransitionTests: XCTestCase, @unchecked Sendable {
     XCTAssertLessThanOrEqual(Self.largestGap(played.audio), 0.2134)
   }
 
+  // CT-03 after a byte seek. The worker opens the head's PMT, whose PIDs end
+  // at byte 7433896. From 102383117 the first media packets precede the next
+  // PMT naming the new PIDs; from 11375901 the pre-roll crosses the change.
+  func testByteSeekPastAPIDChangeStartsTheNewTracks() async throws {
+    for offset: UInt64 in [102_383_117, 11_375_901] {
+      let played = try await play(
+        Self.fixture("ts-resolution-change.ts"), seek: .byteOffset(offset))
+      XCTAssertNil(played.failure, "\(offset)")
+      XCTAssertFalse(played.video.isEmpty, "\(offset)")
+      XCTAssertFalse(played.audio.isEmpty, "\(offset)")
+    }
+  }
+
 }

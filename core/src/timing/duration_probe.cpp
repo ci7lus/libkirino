@@ -161,6 +161,8 @@ struct EndpointPhase {
   std::span<const Member> roster() const { return std::span(members).first(member_count); }
 };
 
+constexpr int64_t kPtsWrapMicros = (int64_t(1) << 33) * 100 / 9;
+
 struct EndpointJoin {
   std::optional<int64_t> end;
   bool discontinuous = false;
@@ -175,7 +177,13 @@ EndpointJoin continuing_end(const EndpointPhase &head, const EndpointPhase &tail
       if (head.members[h] != tail.members[t] || !tail.observations[t])
         continue;
       const auto before = *head.observations[h];
-      const auto after = *tail.observations[t];
+      auto after = *tail.observations[t];
+      // Each endpoint unwraps only its own packets, so a 33-bit wrap between
+      // them appears as a regression of nearly the whole period.
+      if (before.end - after.first > kPtsWrapMicros / 2) {
+        after.first += kPtsWrapMicros;
+        after.end += kPtsWrapMicros;
+      }
       const bool overlaps = before.first_physical_offset >= 0 && before.last_physical_offset >= 0 &&
                             after.first_physical_offset >= 0 && after.last_physical_offset >= 0 &&
                             after.first_physical_offset <= before.last_physical_offset &&

@@ -908,22 +908,9 @@ static void incompatible_or_unobserved_endpoints_stay_unknown() {
   }
 }
 
-static void disjoint_endpoints_reject_a_monotonic_earlier_tail(bool descriptor_conflict = false) {
-  auto head = bytes("steady.ts");
-  auto tail = head;
-  if (descriptor_conflict) {
-    for (size_t n = ((tail.size() / 2) / 188) * 188; n + 188 <= tail.size(); n += 188) {
-      auto *packet = tail.data() + n;
-      if ((((packet[1] & 31) << 8) | packet[2]) != 0x1000 || !(packet[1] & 0x40))
-        continue;
-      const auto pmt =
-          fixture::pmt_tracks(1, 0x100, 0, {{0x02, 0x100, {0x80, 1, 0}}, {0x0f, 0x101, {}}});
-      const auto replacement = si_test::packet(0x1000, packet[3] & 15, true, pmt);
-      std::copy(replacement.begin(), replacement.end(), packet);
-    }
-  }
-  for (size_t n = 0; n + 188 <= head.size(); n += 188) {
-    auto *packet = head.data() + n;
+static void shift_timestamps(fixture::Bytes &data, uint64_t ticks) {
+  for (size_t n = 0; n + 188 <= data.size(); n += 188) {
+    auto *packet = data.data() + n;
     const auto pid = ((packet[1] & 31) << 8) | packet[2];
     if (pid != 0x100 && pid != 0x101)
       continue;
@@ -931,7 +918,7 @@ static void disjoint_endpoints_reject_a_monotonic_earlier_tail(bool descriptor_c
       auto *p = packet + 6;
       uint64_t pcr = (uint64_t(p[0]) << 25) | (uint64_t(p[1]) << 17) | (uint64_t(p[2]) << 9) |
                      (uint64_t(p[3]) << 1) | (p[4] >> 7);
-      pcr = (pcr + 120 * 90000) & ((uint64_t(1) << 33) - 1);
+      pcr = (pcr + ticks) & ((uint64_t(1) << 33) - 1);
       p[0] = pcr >> 25;
       p[1] = pcr >> 17;
       p[2] = pcr >> 9;
@@ -946,7 +933,7 @@ static void disjoint_endpoints_reject_a_monotonic_earlier_tail(bool descriptor_c
       auto *t = pes + i;
       uint64_t pts = (uint64_t(t[0] & 14) << 29) | (uint64_t(t[1]) << 22) |
                      (uint64_t(t[2] & 254) << 14) | (uint64_t(t[3]) << 7) | (t[4] >> 1);
-      pts = (pts + 120 * 90000) & ((uint64_t(1) << 33) - 1);
+      pts = (pts + ticks) & ((uint64_t(1) << 33) - 1);
       t[0] = (t[0] & 0xf1) | ((pts >> 29) & 14);
       t[1] = pts >> 22;
       t[2] = ((pts >> 14) & 254) | 1;
@@ -954,6 +941,23 @@ static void disjoint_endpoints_reject_a_monotonic_earlier_tail(bool descriptor_c
       t[4] = (pts << 1) | 1;
     }
   }
+}
+
+static void disjoint_endpoints_reject_a_monotonic_earlier_tail(bool descriptor_conflict = false) {
+  auto head = bytes("steady.ts");
+  auto tail = head;
+  if (descriptor_conflict) {
+    for (size_t n = ((tail.size() / 2) / 188) * 188; n + 188 <= tail.size(); n += 188) {
+      auto *packet = tail.data() + n;
+      if ((((packet[1] & 31) << 8) | packet[2]) != 0x1000 || !(packet[1] & 0x40))
+        continue;
+      const auto pmt =
+          fixture::pmt_tracks(1, 0x100, 0, {{0x02, 0x100, {0x80, 1, 0}}, {0x0f, 0x101, {}}});
+      const auto replacement = si_test::packet(0x1000, packet[3] & 15, true, pmt);
+      std::copy(replacement.begin(), replacement.end(), packet);
+    }
+  }
+  shift_timestamps(head, 120 * 90000);
   const auto null_packet = si_test::packet(0x1fff, 0, false, {});
   const auto padding_end = head.size() + 32 * 1024 * 1024;
   while (head.size() < padding_end)
@@ -970,6 +974,31 @@ static void disjoint_endpoints_reject_a_monotonic_earlier_tail(bool descriptor_c
   CHECK_EQ(result.reason, KIRINO_TIME_DISCONTINUITY);
   CHECK(!result.duration.valid);
   CHECK_EQ(input.tails.size(), 1u);
+}
+
+static KirinoRecordingTimeInfo endpoints_starting_at(uint64_t start, uint64_t distance) {
+  constexpr uint64_t modulus = uint64_t(1) << 33;
+  auto head = bytes("steady.ts");
+  auto tail = head;
+  shift_timestamps(head, start);
+  shift_timestamps(tail, (start + distance) % modulus);
+  const auto null_packet = si_test::packet(0x1fff, 0, false, {});
+  const auto padding_end = head.size() + 32 * 1024 * 1024;
+  while (head.size() < padding_end)
+    head.insert(head.end(), null_packet.begin(), null_packet.end());
+  head.insert(head.end(), tail.begin(), tail.end());
+  return probe_bytes(std::move(head));
+}
+
+static void endpoints_spanning_a_wrap_keep_their_duration() {
+  constexpr uint64_t modulus = uint64_t(1) << 33;
+  const auto wrapped = endpoints_starting_at(modulus - 1000 * 90000, 1800 * 90000);
+  const auto plain = endpoints_starting_at(1000 * 90000, 1800 * 90000);
+  CHECK_EQ(plain.confidence, KIRINO_DURATION_ESTIMATED);
+  CHECK_EQ(wrapped.confidence, KIRINO_DURATION_ESTIMATED);
+  CHECK_EQ(wrapped.basis, KIRINO_TIME_BOUNDED_ENDPOINTS);
+  CHECK(wrapped.known_seek_range);
+  CHECK_LE(std::llabs(wrapped.duration.value - plain.duration.value), 1);
 }
 
 static void continuing_member_regression_is_not_hidden_by_other_tracks() {
@@ -1229,6 +1258,7 @@ int main() {
     complete_roster_requires_one_observed_survivor();
     incompatible_or_unobserved_endpoints_stay_unknown();
     continuing_member_regression_is_not_hidden_by_other_tracks();
+    endpoints_spanning_a_wrap_keep_their_duration();
     disjoint_endpoints_reject_a_monotonic_earlier_tail();
     disjoint_endpoints_reject_a_monotonic_earlier_tail(true);
     seeking_preserves_estimated_recording_range();

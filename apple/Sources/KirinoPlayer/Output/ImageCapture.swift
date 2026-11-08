@@ -31,6 +31,7 @@ enum ImageCapture {
       try request.validate()
       if Task.isCancelled { throw ImageCaptureFailure.cancelled }
       let pixel = source.pixelBuffer
+      ImageVideoMetadata.assumeBT709WhenNoColorDeclared(pixel)
       let (video, numerator, denominator) = try ImageVideoMetadata.read(pixel)
       let (color, encoding) = request.plan(hlgSource: video.transferCharacteristics == 18)
       guard let description = CMSampleBufferGetFormatDescription(source.sample) else {

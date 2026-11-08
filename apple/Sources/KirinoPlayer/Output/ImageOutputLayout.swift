@@ -82,10 +82,31 @@ enum ImageVideoMetadata {
     }
     return (numerator, denominator)
   }
-  static func read(_ pixel: CVPixelBuffer) throws -> (TrackVideoMetadata, UInt64, UInt64) {
-    let raw =
-      CVBufferCopyAttachment(pixel, "org.libkirino.video-format" as CFString, nil)
+  private static func videoFormat(_ pixel: CVPixelBuffer) -> [String: NSNumber]? {
+    CVBufferCopyAttachment(pixel, "org.libkirino.video-format" as CFString, nil)
       as? [String: NSNumber]
+  }
+  private static func declaresNoColor(_ raw: [String: NSNumber]?) -> Bool {
+    ["primaries", "transfer", "matrix"].allSatisfy { raw?[$0]?.int32Value == -1 }
+  }
+  /// ARIB STD-B32 part 1 5.1.1 has receivers read MPEG-2 video without a colour
+  /// description as BT.709. HEVC must carry one (5.1.3); video that omits it is read the same.
+  static func assumeBT709WhenNoColorDeclared(_ pixel: CVPixelBuffer) {
+    let attachments: [(CFString, CFString)] = [
+      (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2),
+      (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2),
+      (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+    ]
+    guard declaresNoColor(videoFormat(pixel)),
+      attachments.allSatisfy({ CVBufferCopyAttachment(pixel, $0.0, nil) == nil })
+    else { return }
+    for (key, value) in attachments {
+      CVBufferSetAttachment(pixel, key, value, .shouldPropagate)
+    }
+  }
+  static func read(_ pixel: CVPixelBuffer) throws -> (TrackVideoMetadata, UInt64, UInt64) {
+    let raw = videoFormat(pixel)
+    let undeclared = declaresNoColor(raw)
     func code(_ key: CFString, _ convert: (CFString) -> Int32) throws -> Int32 {
       guard let text = CVBufferCopyAttachment(pixel, key, nil) as? String else {
         throw ImageCaptureFailure.unsupportedColorMetadata
@@ -99,7 +120,8 @@ enum ImageVideoMetadata {
     let matrix = try code(
       kCVImageBufferYCbCrMatrixKey, CVYCbCrMatrixGetIntegerCodePointForString)
     guard [1, 5, 6, 9].contains(primaries), [1, 6, 13, 14, 15, 18].contains(transfer),
-      [1, 5, 6, 9].contains(matrix)
+      [1, 5, 6, 9].contains(matrix),
+      !undeclared || (primaries == 1 && transfer == 1 && matrix == 1)
     else { throw ImageCaptureFailure.unsupportedColorMetadata }
     // Transfers 6, 14 and 15 use the BT.709 function, which CoreVideo names as 1.
     func function(_ code: Int32) -> Int32 { [6, 14, 15].contains(code) ? 1 : code }
@@ -108,7 +130,7 @@ enum ImageVideoMetadata {
       ("transfer", transfer, { function($0) == function($1) }),
       ("matrix", matrix, { (a: Int32, b: Int32) in a == b }),
     ] {
-      if let original = raw?[key], !same(original.int32Value, value) {
+      if !undeclared, let original = raw?[key], !same(original.int32Value, value) {
         throw ImageCaptureFailure.unsupportedColorMetadata
       }
     }
@@ -127,13 +149,13 @@ enum ImageVideoMetadata {
     let hasSAR = CVBufferCopyAttachment(pixel, kCVImageBufferPixelAspectRatioKey, nil) != nil
     metadata.sar_num = hasSAR ? Int32(numerator) : 0
     metadata.sar_den = hasSAR ? Int32(denominator) : 0
-    metadata.color_primaries = UInt16(primaries)
-    metadata.transfer_characteristics = UInt16(transfer)
-    metadata.matrix_coefficients = UInt16(matrix)
+    metadata.color_primaries = undeclared ? 0 : UInt16(primaries)
+    metadata.transfer_characteristics = undeclared ? 0 : UInt16(transfer)
+    metadata.matrix_coefficients = undeclared ? 0 : UInt16(matrix)
     metadata.color_range = range
     metadata.dimensions_evidence = KIRINO_EVIDENCE_DECODED
     metadata.sar_evidence = hasSAR ? KIRINO_EVIDENCE_DECODED : KIRINO_EVIDENCE_UNKNOWN
-    metadata.color_evidence = KIRINO_EVIDENCE_DECODED
+    metadata.color_evidence = undeclared ? KIRINO_EVIDENCE_UNKNOWN : KIRINO_EVIDENCE_DECODED
     return (TrackVideoMetadata(metadata), numerator, denominator)
   }
 }

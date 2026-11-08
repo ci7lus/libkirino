@@ -345,6 +345,64 @@ final class ImageCaptureTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual(captured.metadata.sourceVideoMetadata.colorRange, full ? 2 : 1)
     }
   }
+  func testVideoDeclaringNoColorIsConvertedAsBT709AndReportedUnknown() throws {
+    let value = try source()
+    let pixel = value.pixelBuffer
+    removeColorAttachments(pixel)
+    setVideoFormat(pixel, primaries: -1, transfer: -1, matrix: -1)
+    // BT.709 red; read as BT.601 its green channel is far from zero.
+    CVPixelBufferLockBaseAddress(pixel, [])
+    let luma = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixel, 0))
+    memset(luma, 63, CVPixelBufferGetBytesPerRowOfPlane(pixel, 0) * 48)
+    let chroma = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pixel, 1))
+      .assumingMemoryBound(to: UInt8.self)
+    for offset in stride(from: 0, to: CVPixelBufferGetBytesPerRowOfPlane(pixel, 1) * 24, by: 2) {
+      chroma[offset] = 102
+      chroma[offset + 1] = 240
+    }
+    CVPixelBufferUnlockBaseAddress(pixel, [])
+    let captured = try ImageCapture.render(value, request: .init(sdrVideo: .png))
+    let bytes = try XCTUnwrap(captured.image.dataProvider?.data) as Data
+    let offset = 8 * captured.image.bytesPerRow + 8 * 4
+    XCTAssertGreaterThanOrEqual(bytes[offset], 243)
+    XCTAssertLessThanOrEqual(bytes[offset + 1], 12)
+    XCTAssertLessThanOrEqual(bytes[offset + 2], 12)
+    XCTAssertEqual(captured.metadata.outputColor, .sRGB)
+    let reported = captured.metadata.sourceVideoMetadata
+    XCTAssertNil(reported.colorPrimaries)
+    XCTAssertNil(reported.transferCharacteristics)
+    XCTAssertNil(reported.matrixCoefficients)
+    XCTAssertEqual(reported.colorEvidence, .unknown)
+  }
+  func testPartlyKnownOrUnrecordedColorIsStillUnavailable() throws {
+    let partial = try source()
+    removeColorAttachments(partial.pixelBuffer)
+    setVideoFormat(partial.pixelBuffer, primaries: -1, transfer: -1, matrix: 1)
+    let attached = try source()
+    CVBufferRemoveAttachment(attached.pixelBuffer, kCVImageBufferColorPrimariesKey)
+    CVBufferRemoveAttachment(attached.pixelBuffer, kCVImageBufferTransferFunctionKey)
+    setVideoFormat(attached.pixelBuffer, primaries: -1, transfer: -1, matrix: -1)
+    let unrecorded = try source()
+    removeColorAttachments(unrecorded.pixelBuffer)
+    CVBufferRemoveAttachment(unrecorded.pixelBuffer, "org.libkirino.video-format" as CFString)
+    for value in [partial, attached, unrecorded] {
+      XCTAssertThrowsError(try ImageCapture.render(value, request: .init())) {
+        XCTAssertEqual($0 as? ImageCaptureFailure, .unsupportedColorMetadata)
+      }
+    }
+  }
+  private func removeColorAttachments(_ pixel: CVPixelBuffer) {
+    for key in [
+      kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey,
+      kCVImageBufferYCbCrMatrixKey,
+    ] { CVBufferRemoveAttachment(pixel, key) }
+  }
+  private func setVideoFormat(_ pixel: CVPixelBuffer, primaries: Int, transfer: Int, matrix: Int) {
+    CVBufferSetAttachment(
+      pixel, "org.libkirino.video-format" as CFString,
+      ["primaries": primaries, "transfer": transfer, "matrix": matrix, "range": 1] as CFDictionary,
+      .shouldPropagate)
+  }
   /// A uniform 10-bit limited-range HLG frame; `code` is the luma code, chroma is neutral.
   private func hlgSource(
     code: UInt16, chroma: (cb: UInt16, cr: UInt16) = (512, 512),

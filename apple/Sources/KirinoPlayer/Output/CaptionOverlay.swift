@@ -533,6 +533,8 @@ final class CaptionTimeline: @unchecked Sendable {
   public private(set) var image: CaptionImage?
   public private(set) var position: PlaybackTime?
   public private(set) var generation: UInt64 = 0
+  private(set) var hdrGain: Double?
+  private var hdrContents: (image: CaptionImage, regions: [CGImage])?
   public var isVisible: Bool { !layer.isHidden }
   nonisolated public init() {}
   public func setVisible(_ visible: Bool) { layer.isHidden = !visible }
@@ -540,8 +542,45 @@ final class CaptionTimeline: @unchecked Sendable {
     guard generation >= self.generation else { return }
     self.generation = generation
     image = nil
+    hdrContents = nil
     position = nil
     layer.sublayers = nil
+  }
+  /// Gain over SDR white for captions above HDR video, or nil for plain SDR contents.
+  func setHDRGain(_ gain: Double?) {
+    guard gain != hdrGain else { return }
+    hdrGain = gain
+    hdrContents = nil
+    layout(in: layer.bounds)
+  }
+  private func hdrRegions(of image: CaptionImage) -> [CGImage]? {
+    guard let hdrGain else { return nil }
+    if let hdrContents, hdrContents.image === image { return hdrContents.regions }
+    let regions = image.regions.compactMap { Self.extended($0.image, gain: hdrGain) }
+    guard regions.count == image.regions.count else { return nil }
+    hdrContents = (image, regions)
+    return regions
+  }
+  /// The gain applies to premultiplied components, so edge alpha and black stay as drawn.
+  static func extended(_ source: CGImage, gain: Double) -> CGImage? {
+    guard let space = CGColorSpace(name: CGColorSpace.extendedLinearSRGB),
+      let context = CGContext(
+        data: nil, width: source.width, height: source.height, bitsPerComponent: 16,
+        bytesPerRow: 0, space: space,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+          | CGBitmapInfo.floatComponents.rawValue
+          | CGBitmapInfo.byteOrder16Little.rawValue)
+    else { return nil }
+    context.draw(source, in: CGRect(x: 0, y: 0, width: source.width, height: source.height))
+    guard let data = context.data else { return nil }
+    let scale = Float16(gain)
+    for row in 0..<context.height {
+      let pixels = (data + row * context.bytesPerRow).assumingMemoryBound(to: Float16.self)
+      for column in 0..<context.width {
+        for channel in 0..<3 { pixels[column * 4 + channel] *= scale }
+      }
+    }
+    return context.makeImage()
   }
   public func present(_ image: CaptionImage?, at time: PlaybackTime, generation: UInt64) {
     present(image, at: time, generation: generation, presentation: nil)
@@ -551,6 +590,7 @@ final class CaptionTimeline: @unchecked Sendable {
     presentation: CaptionPresentationGeometry?
   ) {
     guard generation == self.generation else { return }
+    if image !== self.image { hdrContents = nil }
     self.image = image
     self.presentation = presentation ?? CaptionPresentationGeometry()
     position = time
@@ -574,9 +614,11 @@ final class CaptionTimeline: @unchecked Sendable {
       let container = CALayer()
       container.frame = clip
       container.masksToBounds = true
-      container.sublayers = image.regions.map { region in
+      let hdr = hdrRegions(of: image)
+      container.sublayers = image.regions.enumerated().map { index, region in
         let child = CALayer()
-        child.contents = region.image
+        child.contents = hdr?[index] ?? region.image
+        child.wantsExtendedDynamicRangeContent = hdr != nil
         child.frame = CGRect(
           x: frame.minX - clip.minX + region.rect.minX * frame.width / image.size.width,
           y: frame.minY - clip.minY + region.rect.minY * frame.height / image.size.height,

@@ -63,6 +63,12 @@ import UniformTypeIdentifiers
   var imageDocument: SnapshotDocument?
   var exportImage = false
   var mapImageToSDR = false
+  var brightHLGCaptions = false {
+    didSet {
+      let brightness: HDRCaptionBrightness = brightHLGCaptions ? .scaled(1.5) : .sdrWhite
+      Task { [session] in try? await session?.setHDRCaptionBrightness(brightness) }
+    }
+  }
   var fixedCurveOnSDRScreen = false {
     didSet {
       let mapping: SDRDisplayMapping = fixedCurveOnSDRScreen ? .fixedCurve : .system
@@ -297,6 +303,7 @@ import UniformTypeIdentifiers
       presentation.cancel()
       performance.cancel()
     }
+    if brightHLGCaptions { try? await session.setHDRCaptionBrightness(.scaled(1.5)) }
     #if os(iOS)
       if CommandLine.arguments.contains("--pip-captions-off") {
         pipCaptions = false
@@ -545,6 +552,7 @@ struct PlayerView: View {
           Button("Save HEIF") { Task { await model.captureImage() } }
           Toggle("HLG image as SDR", isOn: $model.mapImageToSDR)
           Toggle("Fixed curve on SDR screen", isOn: $model.fixedCurveOnSDRScreen)
+          Toggle("Bright captions on HLG", isOn: $model.brightHLGCaptions)
           #if os(iOS)
             Button("Start PiP") {
               Task {

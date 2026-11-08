@@ -2138,6 +2138,28 @@ public actor PlaybackSession {
     sdrDisplayFailure = nil
     await reconcileSDRDisplay()
   }
+  public private(set) var hdrCaptionBrightness = HDRCaptionBrightness.sdrWhite
+  private var videoIsHLG = false
+  private var appliedCaptionHDRGain: Double?
+  public func setHDRCaptionBrightness(_ value: HDRCaptionBrightness) throws {
+    if case .scaled(let gain) = value, !gain.isFinite || gain < 1 {
+      throw PlaybackFailure.invalidValue
+    }
+    hdrCaptionBrightness = value
+    applyCaptionHDRGain()
+  }
+  private func applyCaptionHDRGain() {
+    var gain: Double?
+    if videoIsHLG, displayDynamicRange == .hdr, case .scaled(let value) = hdrCaptionBrightness,
+      value > 1
+    {
+      gain = value
+    }
+    guard gain != appliedCaptionHDRGain else { return }
+    appliedCaptionHDRGain = gain
+    let overlay = captionOverlay
+    Task { @MainActor in overlay.setHDRGain(gain) }
+  }
   /// Only mapped samples take the asynchronous enqueue, so unmapped video keeps the
   /// synchronous hand-off and its ordering.
   private func mapsForDisplay(_ sample: CMSampleBuffer) -> Bool {
@@ -2242,6 +2264,7 @@ public actor PlaybackSession {
     captionDisplayRevision = value.revision
     if value.dynamicRange != displayDynamicRange {
       displayDynamicRange = value.dynamicRange
+      applyCaptionHDRGain()
       await reconcileSDRDisplay()
     }
     guard value.geometry != captionDisplayGeometry else { return }
@@ -4165,6 +4188,10 @@ public actor PlaybackSession {
         return false
       }
       pending.append(media, deferredPiP: deferredPiP)
+      if media.kind == .video {
+        videoIsHLG = SDRDisplayConverter.isHLG(media.sample)
+        applyCaptionHDRGain()
+      }
       prefetchDisplayForm(media)
       if seeking != nil {
         await finishSeekIfReady()

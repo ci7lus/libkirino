@@ -22,6 +22,15 @@ public enum SDRDisplayMappingState: Sendable, Equatable {
   /// `fixedCurve` was chosen for an SDR screen, but mapping failed and the OS tone maps.
   case unavailable(SDRDisplayMappingUnavailable)
 }
+/// How bright captions are drawn above HLG video on an HDR screen. SDR video and SDR
+/// screens always use SDR white.
+public enum HDRCaptionBrightness: Sendable, Equatable {
+  case sdrWhite
+  /// Multiplies caption pixels by a gain of at least 1 over SDR white. Bright picture
+  /// content sits above SDR white, so SDR-white captions can look dull beside HLG video.
+  case scaled(Double)
+}
+
 /// Whether the screen showing the video can show HDR, judged by its potential EDR headroom.
 enum DisplayDynamicRange: Sendable, Equatable {
   case hdr, sdr, unknown

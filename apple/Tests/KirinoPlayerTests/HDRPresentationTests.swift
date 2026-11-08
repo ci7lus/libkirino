@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import KirinoAppleBridge
+import QuartzCore
 import XCTest
 
 @testable import KirinoPlayer
@@ -306,5 +307,92 @@ final class HDRPresentationTests: XCTestCase, @unchecked Sendable {
       try YUVReference.codes(shown, plane: 0, depth: 10).allSatisfy {
         abs($0 - whiteCode(full: false)) <= 1
       }, "the composed caption white is not tone mapped")
+  }
+
+  private func captionRaster() throws -> CGImage {
+    let context = try XCTUnwrap(
+      CGContext(
+        data: nil, width: 2, height: 1, bitsPerComponent: 8, bytesPerRow: 8,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
+    context.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+    context.fill(CGRect(x: 1, y: 0, width: 1, height: 1))
+    return try XCTUnwrap(context.makeImage())
+  }
+
+  @MainActor func testHDRCaptionGainScalesWhiteAndKeepsBlackAndAlpha() throws {
+    let image = try XCTUnwrap(CaptionOverlay.extended(try captionRaster(), gain: 1.5))
+    let data = try XCTUnwrap(image.dataProvider?.data as Data?)
+    let pixels = data.withUnsafeBytes { Array($0.bindMemory(to: Float16.self)) }
+    XCTAssertEqual(image.colorSpace?.name, CGColorSpace.extendedLinearSRGB)
+    let first = Array(pixels[0..<4])
+    let second = Array(pixels[4..<8])
+    let (white, black) = first[0] > second[0] ? (first, second) : (second, first)
+    XCTAssertEqual(Double(white[0]), 1.5, accuracy: 0.01)
+    XCTAssertEqual(Double(white[3]), 1, accuracy: 0.01)
+    XCTAssertEqual(Double(black[0]), 0, accuracy: 0.01)
+    XCTAssertEqual(Double(black[3]), 1, accuracy: 0.01)
+  }
+
+  @MainActor func testOverlayUsesHDRContentsOnlyWhileAGainIsSet() throws {
+    let raster = try captionRaster()
+    let image = CaptionImage(
+      start: .invalid, end: .invalid, size: CGSize(width: 2, height: 1),
+      regions: [.init(rect: CGRect(x: 0, y: 0, width: 2, height: 1), image: raster)])
+    let overlay = CaptionOverlay()
+    overlay.clear(generation: 1)
+    overlay.present(image, at: .invalid, generation: 1)
+    overlay.layout(in: CGRect(x: 0, y: 0, width: 2, height: 1))
+    func child() throws -> CALayer {
+      try XCTUnwrap(overlay.layer.sublayers?.first?.sublayers?.first)
+    }
+    XCTAssertFalse(try child().wantsExtendedDynamicRangeContent)
+    XCTAssertTrue(try child().contents as! CGImage === raster, "SDR keeps the raster")
+    overlay.setHDRGain(1.5)
+    XCTAssertTrue(try child().wantsExtendedDynamicRangeContent)
+    XCTAssertEqual(
+      (try child().contents as! CGImage).colorSpace?.name, CGColorSpace.extendedLinearSRGB)
+    overlay.setHDRGain(nil)
+    XCTAssertFalse(try child().wantsExtendedDynamicRangeContent)
+    XCTAssertTrue(try child().contents as! CGImage === raster)
+  }
+
+  func testSessionBrightensCaptionsOnlyForHLGOnAnHDRScreen() async throws {
+    let fixture = MMTPlaybackTests.fixtureURL
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let session = await PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+    let overlay = await session.captionOverlay
+    func gain(becomes expected: Double?) async throws {
+      for _ in 0..<300 where await overlay.hdrGain != expected {
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      let actual = await overlay.hdrGain
+      XCTAssertEqual(actual, expected)
+    }
+    let token = session.captionDisplayRegistration.reserve()
+    _ = try await session.prepare(PlaybackSourceContext(.file(fixture)))
+    try await session.play()
+    await session.updateCaptionDisplay(token: token, sequence: 2, geometry: nil, dynamicRange: .hdr)
+    inputAssertEqual(await session.hdrCaptionBrightness, .sdrWhite)
+    try await gain(becomes: nil)
+    try await session.setHDRCaptionBrightness(.scaled(1.5))
+    try await gain(becomes: 1.5)
+    try await session.setHDRCaptionBrightness(.sdrWhite)
+    try await gain(becomes: nil)
+    try await session.setHDRCaptionBrightness(.scaled(2))
+    try await gain(becomes: 2)
+    do {
+      try await session.setHDRCaptionBrightness(.scaled(0.5))
+      XCTFail("a gain below 1 is refused")
+    } catch PlaybackFailure.invalidValue {}
+    try await gain(becomes: 2)
+    await session.updateCaptionDisplay(token: token, sequence: 3, geometry: nil, dynamicRange: .sdr)
+    try await gain(becomes: nil)
+    await session.stop()
   }
 }

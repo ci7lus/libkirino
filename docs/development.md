@@ -50,6 +50,19 @@ python3 tests/integration/generate_cases.py
 .local/build/core/mmt_analysis_tests --write-fixture .local/fixtures/mmt-information.mmts
 ```
 
+<a name="choose-the-test-scope"></a>
+
+変更した機能から試験を選びます。たとえばDVRのネイティブ試験とSwift試験は次のように指定します。
+
+```sh
+ctest --test-dir .local/build/core -R 'dvr|remote_cache|recording_origin' \
+  --no-tests=error --output-on-failure
+swift test --package-path apple --scratch-path .local/build/apple \
+  --filter 'DVR|RemoteRecordingCache|LivePause'
+```
+
+再生制御、時刻処理、デコード、複数の機能にまたがる変更、依存やパッチの変更には全スイートを使います。実時間のSwift試験は直列に実行してください。全件実行で失敗した試験は同じ入力・構成で個別にも実行し、両方の結果を記録します。
+
 ```sh
 ctest --test-dir .local/build/core --output-on-failure
 swift test --package-path apple --scratch-path .local/build/apple

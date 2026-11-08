@@ -212,7 +212,9 @@ final class YUVCaptionCompositor: @unchecked Sendable {
     let matrix = CVBufferCopyAttachment(pixel, kCVImageBufferYCbCrMatrixKey, nil) as? String
     let kr: Float
     let kb: Float
-    if matrix == kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String {
+    if matrix == kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String
+      || ImageVideoMetadata.readsAsBT709ForLackOfColor(pixel)
+    {
       kr = 0.2126
       kb = 0.0722
     } else if matrix == kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String {

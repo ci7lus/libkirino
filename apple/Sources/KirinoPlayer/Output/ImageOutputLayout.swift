@@ -89,18 +89,22 @@ enum ImageVideoMetadata {
   private static func declaresNoColor(_ raw: [String: NSNumber]?) -> Bool {
     ["primaries", "transfer", "matrix"].allSatisfy { raw?[$0]?.int32Value == -1 }
   }
-  /// ARIB STD-B32 part 1 5.1.1 has receivers read MPEG-2 video without a colour
-  /// description as BT.709. HEVC must carry one (5.1.3); video that omits it is read the same.
-  static func assumeBT709WhenNoColorDeclared(_ pixel: CVPixelBuffer) {
-    let attachments: [(CFString, CFString)] = [
+  private static var bt709Attachments: [(CFString, CFString)] {
+    [
       (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2),
       (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2),
       (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
     ]
-    guard declaresNoColor(videoFormat(pixel)),
-      attachments.allSatisfy({ CVBufferCopyAttachment(pixel, $0.0, nil) == nil })
-    else { return }
-    for (key, value) in attachments {
+  }
+  /// ARIB STD-B32 part 1 5.1.1 has receivers read MPEG-2 video without a colour
+  /// description as BT.709. HEVC must carry one (5.1.3); video that omits it is read the same.
+  static func readsAsBT709ForLackOfColor(_ pixel: CVPixelBuffer) -> Bool {
+    declaresNoColor(videoFormat(pixel))
+      && bt709Attachments.allSatisfy { CVBufferCopyAttachment(pixel, $0.0, nil) == nil }
+  }
+  static func assumeBT709WhenNoColorDeclared(_ pixel: CVPixelBuffer) {
+    guard readsAsBT709ForLackOfColor(pixel) else { return }
+    for (key, value) in bt709Attachments {
       CVBufferSetAttachment(pixel, key, value, .shouldPropagate)
     }
   }

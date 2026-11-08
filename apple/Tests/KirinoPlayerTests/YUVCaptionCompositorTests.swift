@@ -337,6 +337,47 @@ final class YUVCaptionCompositorTests: XCTestCase, @unchecked Sendable {
       XCTFail("Unknown matrix was accepted")
     } catch { XCTAssertEqual(error as? YUVCompositionFailure, .unsupportedColorMetadata) }
   }
+  func testVideoDeclaringNoColorComposesCaptionsAsBT709() async throws {
+    let compositor = try await YUVCaptionCompositor.make()
+    let sample = try YUVReference.sample(depth: 8, full: false, matrix: 1)
+    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+    removeColor(pixel)
+    setVideoFormat(pixel, primaries: -1, transfer: -1, matrix: -1)
+    let result = try await compositor.compose(
+      sample: sample, identity: identity, captions: captions(YUVReference.overlay()))
+    for plane in 0..<2 {
+      let actual = try YUVReference.codes(result.sample, plane: plane, depth: 8)
+      let expected = YUVReference.expected(depth: 8, full: false, matrix: 1, plane: plane)
+      XCTAssertEqual(actual.count, expected.count)
+      XCTAssertLessThanOrEqual(
+        zip(actual, expected).map { abs($0 - $1) }.max() ?? Int.max, 1, "plane=\(plane)")
+    }
+    XCTAssertNil(CVBufferCopyAttachment(pixel, kCVImageBufferYCbCrMatrixKey, nil))
+  }
+  func testPartlyDeclaredColorIsRefused() async throws {
+    let compositor = try await YUVCaptionCompositor.make()
+    let sample = try YUVReference.sample(depth: 8, full: false, matrix: 1)
+    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample))
+    CVBufferRemoveAttachment(pixel, kCVImageBufferYCbCrMatrixKey)
+    setVideoFormat(pixel, primaries: -1, transfer: -1, matrix: -1)
+    do {
+      _ = try await compositor.compose(
+        sample: sample, identity: identity, captions: captions(YUVReference.overlay()))
+      XCTFail("Partly declared colour was accepted")
+    } catch { XCTAssertEqual(error as? YUVCompositionFailure, .unsupportedColorMetadata) }
+  }
+  private func removeColor(_ pixel: CVPixelBuffer) {
+    for key in [
+      kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey,
+      kCVImageBufferYCbCrMatrixKey,
+    ] { CVBufferRemoveAttachment(pixel, key) }
+  }
+  private func setVideoFormat(_ pixel: CVPixelBuffer, primaries: Int, transfer: Int, matrix: Int) {
+    CVBufferSetAttachment(
+      pixel, "org.libkirino.video-format" as CFString,
+      ["primaries": primaries, "transfer": transfer, "matrix": matrix, "range": 1] as CFDictionary,
+      .shouldPropagate)
+  }
   func testOffscreenRegionsClipAndKeepTenBitShiftCoding() async throws {
     let compositor = try await YUVCaptionCompositor.make()
     let sample = try YUVReference.sample(depth: 10, full: false, matrix: 1)

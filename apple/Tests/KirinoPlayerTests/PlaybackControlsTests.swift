@@ -203,8 +203,11 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await session.captionOverlay.image?.start.value, 2000)
     inputAssertEqual(await session.captionDecodeCount, 3)
     let before = saved?.regions.first?.image.dataProvider?.data as Data?
+    let previousPosition = await MainActor.run { session.captionOverlay.position }
+    let previousEpoch = try XCTUnwrap(previousPosition?.epoch)
     _ = try await session.seek(toElapsed: PlaybackTime(value: 400, timescale: 1000))
-    await waitForCaption(session) { $0.image == nil && $0.position == nil }
+    // A caption evaluation after the seek may already have recorded the new position.
+    await waitForCaption(session) { $0.image == nil && $0.position?.epoch != previousEpoch }
     inputAssertEqual(await session.captionOverlay.image?.regions.count ?? 0, 0)
     await session.stop()
     inputAssertEqual(saved?.regions.first?.image.dataProvider?.data as Data?, before)
@@ -303,19 +306,29 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     _ = try await session.prepare(PlaybackSourceContext(source))
     let generation = await session.generation
     try await session.play()
+    func waitForVideo(_ count: Int) async throws {
+      let deadline = ContinuousClock.now + .seconds(1)
+      while backend.videoPTS.count < count, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(1))
+      }
+    }
     for index in 0..<3 {
       let time = CMTime(value: 300 + Int64(index), timescale: 30)
-      _ = await session.receive(
-        .media(
-          OwnedMedia(
-            sample: try SyntheticSamples.video(at: time), kind: .video,
-            trackID: .fixture(100),
-            nativeEpoch: 0, formatID: 1, bytes: 12288), generation: generation))
+      let media = OwnedMedia(
+        sample: try SyntheticSamples.video(at: time), kind: .video,
+        trackID: .fixture(100),
+        nativeEpoch: 0, formatID: 1, bytes: 12288)
+      // A rejected event stays with the producer, which delivers it again.
+      while await !session.receive(.media(media, generation: generation)) {
+        try await Task.sleep(for: .milliseconds(1))
+      }
     }
+    try await waitForVideo(2)
     inputAssertEqual(backend.videoPTS.count, 2)
     inputAssertEqual(await session.peakRetainedOutputBytes, 24576)
     backend.currentTime = CMTime(value: 301, timescale: 30)
     _ = await session.pump()
+    try await waitForVideo(3)
     inputAssertEqual(backend.videoPTS.count, 3)
     inputAssertEqual(await session.peakRetainedOutputBytes, 24576)
     await session.stop()

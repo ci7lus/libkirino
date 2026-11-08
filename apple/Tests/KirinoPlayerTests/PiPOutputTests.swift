@@ -1143,7 +1143,7 @@ extension PiPOutputTests {
       _ = await session.receive(
         .media(
           OwnedMedia(
-            sample: try SyntheticSamples.audio(at: pts),
+            sample: try SyntheticSamples.audio(at: pts, frames: 14400),
             kind: .audio, trackID: audioTrack, nativeEpoch: 0, formatID: 1, bytes: 8192,
             workerGeneration: generation), generation: generation))
     }

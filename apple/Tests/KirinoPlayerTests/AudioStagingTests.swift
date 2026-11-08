@@ -222,6 +222,7 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(recoveryRates.filter { $0 > 0 }, [])
     _ = await session.receive(
       .media(try audio(at: CMTime(value: 13, timescale: 10)), generation: generation))
+    await waitUntil { await session.state == .playing && backend.rate == 1 }
     inputAssertEqual(await session.state, .playing)
     XCTAssertEqual(backend.rate, 1)
     XCTAssertEqual(backend.currentTime, CMTime(value: 11, timescale: 10))
@@ -283,6 +284,9 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     backend.videoResult = .accepted
     _ = await session.receive(
       .media(try audio(at: CMTime(value: 12, timescale: 10)), generation: generation))
+    await waitUntil {
+      await session.state == .playing && backend.rate == 1 && backend.videoPTS.count == 1
+    }
     inputAssertEqual(await session.state, .playing)
     XCTAssertEqual(backend.rate, 1)
     XCTAssertEqual(backend.audioPTS.count, 2)
@@ -357,11 +361,13 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(backend.rate, 1)
     _ = await session.receive(.media(try media(.audio, at: 0), generation: generation))
     _ = await session.receive(.media(try media(.audio, at: 4), generation: generation))
+    await waitUntil { backend.audioPTS.count == 2 }
     XCTAssertEqual(
       backend.audioPTS, [CMTime(value: 1, timescale: 1), CMTime(value: 4, timescale: 1)])
     inputAssertEqual(await session.audioSelectionSnapshot.requestedRevision, 0)
     backend.currentTime = CMTime(value: 42, timescale: 10)
     _ = await session.pump()
+    await waitUntil { await session.state == .buffering }
     inputAssertEqual(await session.state, .buffering)
     await session.stop()
   }

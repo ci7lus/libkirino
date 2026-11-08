@@ -68,6 +68,11 @@ private struct HTTPTransferInterruption: Error {
   let acceptedBytes: UInt64
 }
 
+/// An I/O failure of the HTTP exchange that names what the server or URL loading reported.
+struct HTTPOpenFailure: Error {
+  let platformError: PlaybackPlatformError
+}
+
 private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   private let buffer: InputBuffer
   private let validateResponse: @Sendable (HTTPURLResponse, URLRequest?) throws -> UInt64?
@@ -82,6 +87,7 @@ private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked S
   private var responseValidated = false
   private var received: UInt64 = 0
   private var failure: InputFailure?
+  private var refusedStatus: Int?
 
   init(
     configuration: URLSessionConfiguration, request: URLRequest, buffer: InputBuffer,
@@ -135,6 +141,11 @@ private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked S
       completionHandler(.allow)
     } catch {
       failure = error as? InputFailure ?? .ioError
+      if failure == .ioError, let status = (response as? HTTPURLResponse)?.statusCode,
+        !(200...299).contains(status)
+      {
+        refusedStatus = status
+      }
       completionHandler(.cancel)
     }
   }
@@ -164,6 +175,8 @@ private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked S
     let outcome: Result<UInt64, Error>
     if lock.withLock({ cancelled }) {
       outcome = .failure(InputFailure.cancelled)
+    } else if let refusedStatus {
+      outcome = .failure(HTTPOpenFailure(platformError: .httpStatus(code: refusedStatus)))
     } else if let failure {
       outcome = .failure(failure)
     } else if let expectedBytes, received == expectedBytes {
@@ -174,8 +187,9 @@ private final class HTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked S
           == true)
     {
       outcome = .failure(HTTPTransferInterruption(acceptedBytes: received))
-    } else if error != nil {
-      outcome = .failure(InputFailure.ioError)
+    } else if let error = error as NSError? {
+      outcome = .failure(
+        HTTPOpenFailure(platformError: .nsError(domain: error.domain, code: error.code)))
     } else {
       outcome = .success(received)
     }
@@ -479,7 +493,8 @@ private final class HTTPConnection: @unchecked Sendable {
     opening?.resume(returning: capabilities)
   }
 
-  private func fail(_ error: InputFailure, buffer: InputBuffer, token: UInt64) {
+  private func fail(_ error: Error, buffer: InputBuffer, token: UInt64) {
+    let failure = error as? InputFailure ?? .ioError
     lock.lock()
     var opening: CheckedContinuation<InputCapabilities, Error>?
     if token == revision {
@@ -488,8 +503,8 @@ private final class HTTPConnection: @unchecked Sendable {
       info = InputCapabilities(finite: info.finite, seekable: false, length: info.length)
     }
     lock.unlock()
-    buffer.finish(error)
-    opening?.resume(throwing: error)
+    buffer.finish(failure)
+    opening?.resume(throwing: error is HTTPOpenFailure ? error : failure)
   }
 
   private func pump(buffer: InputBuffer, revision token: UInt64, offset: UInt64) async {
@@ -566,7 +581,7 @@ private final class HTTPConnection: @unchecked Sendable {
         return
       }
     } catch {
-      if current(token) { fail(error as? InputFailure ?? .ioError, buffer: buffer, token: token) }
+      if current(token) { fail(error, buffer: buffer, token: token) }
     }
   }
 

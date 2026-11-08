@@ -599,6 +599,8 @@ final class HTTPInputTests: XCTestCase, @unchecked Sendable {
       do {
         _ = try await input.open()
         XCTFail("invalid range accepted")
+      } catch  where mode == .unsatisfied {
+        XCTAssertEqual((error as? HTTPOpenFailure)?.platformError, .httpStatus(code: 416))
       } catch { inputAssertEqual(error as? InputFailure, .ioError) }
       input.cancel()
       server.stop()

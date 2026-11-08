@@ -9,6 +9,7 @@ public enum PlaybackPlatformError: Sendable, Equatable {
   case nsError(domain: String, code: Int)
   case coreVideo(code: Int32)
   case osStatus(code: Int32)
+  case httpStatus(code: Int)
 }
 public struct PlaybackFailureContext: Sendable, Equatable {
   public let generation: UInt64

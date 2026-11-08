@@ -348,7 +348,7 @@ final class HTTPRecordingRecoveryTests: XCTestCase, @unchecked Sendable {
     do {
       _ = try await input.open()
       XCTFail("headerless transfer opened")
-    } catch { inputAssertEqual(error as? InputFailure, .ioError) }
+    } catch { XCTAssertNotNil(error as? HTTPOpenFailure) }
     let calls = await headers.calls
     XCTAssertEqual(calls, 1)
     inputAssertEqual(await InputTestDriver.read(input), .failure(.ioError))

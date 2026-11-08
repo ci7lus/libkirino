@@ -138,6 +138,41 @@ final class PlaybackFailureReportTests: XCTestCase, @unchecked Sendable {
       "packet use is reported only with the worker state it is read from")
   }
 
+  @OutputActor private func failedLiveOpen(_ mode: HTTPFixtureServer.Mode) async throws
+    -> PlaybackFailureReport
+  {
+    let server = try HTTPFixtureServer(mode, size: 16384)
+    defer { server.stop() }
+    let limits = PlaybackLimits()
+    let session = session(limits: limits) { MediaWorker(limits: limits) }
+    let reported = firstReport(await session.events())
+    do {
+      _ = try await session.prepare(
+        PlaybackSourceContext(.http(.init(url: server.url, kind: .live))))
+      XCTFail("the live input opened")
+    } catch {}
+    let value = await reported.value
+    await session.stop()
+    return try XCTUnwrap(value)
+  }
+
+  @OutputActor func testRefusedLiveOpenReportsTheHTTPStatus() async throws {
+    let report = try await failedLiveOpen(.unauthorized)
+    XCTAssertEqual(report.diagnostic.origin, .workerOpen)
+    XCTAssertEqual(report.diagnostic.code, Int32(KIRINO_IO_ERROR.rawValue))
+    XCTAssertEqual(report.diagnostic.context?.platformError, .httpStatus(code: 401))
+  }
+
+  @OutputActor func testUnreachableLiveOpenReportsTheURLError() async throws {
+    let report = try await failedLiveOpen(.disconnectBeforeHeaders)
+    XCTAssertEqual(report.diagnostic.origin, .workerOpen)
+    XCTAssertEqual(report.diagnostic.code, Int32(KIRINO_IO_ERROR.rawValue))
+    guard case .nsError(let domain, _) = report.diagnostic.context?.platformError else {
+      return XCTFail("no URL error: \(String(reflecting: report.diagnostic))")
+    }
+    XCTAssertEqual(domain, NSURLErrorDomain)
+  }
+
   @OutputActor func testSessionBudgetsCarryTheirLimits() async throws {
     let limits = PlaybackLimits(maxRetainedOutputFrames: 64)
     let fake = FakeMediaWorker()

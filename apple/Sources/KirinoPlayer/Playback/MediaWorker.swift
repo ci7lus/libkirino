@@ -273,6 +273,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
               failure = playback
             } else if let dvr = error as? DVRFailure {
               failure = .dvr(dvr)
+            } else if error is HTTPOpenFailure {
+              failure = .failed(code: Int32(KIRINO_IO_ERROR.rawValue))
             } else {
               switch error as? InputFailure {
               case .cancelled: failure = .cancelled
@@ -294,7 +296,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                   origin: error is DVRFailure ? .dvrInput : .workerOpen,
                   context: .init(
                     generation: generation,
-                    nativeStatus: (error as? MediaInputFailure).map { Int32($0.status.rawValue) }),
+                    nativeStatus: (error as? MediaInputFailure).map { Int32($0.status.rawValue) },
+                    platformError: (error as? HTTPOpenFailure)?.platformError),
                   dvrContext: failure.diagnostic.dvrContext)))
           }
         }

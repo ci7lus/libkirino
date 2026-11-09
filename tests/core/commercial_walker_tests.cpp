@@ -92,6 +92,8 @@ void economical_tries_older_anchors_only_without_an_end() {
   Script a{secs({0, 30, 100})};
   walk(a, {0, 100 * S}, 0); // Newest anchor 0 finds 30: older never probed.
   CHECK(a.probed.front() == 30 * S);
+  for (int64_t target : a.probed)
+    CHECK(target < 100 * S);
   Script b{secs({-40, -10})};
   auto r = walk(b, {0, -40 * S}, -45 * S); // Newest 0 finds nothing, older -40 is walked.
   CHECK_EQ(*r.end_us, -10 * S);

@@ -224,6 +224,38 @@ OSの出力制限が解除される前に再生を要求した場合は、その
 iOSアプリはバックグラウンドでの音声を設定し、明示的に再生を有効にして、画面の復元コールバックを渡します。  
 アダプターはセッションと一緒に保持してください。バックグラウンドとフォアグラウンドの切り替えでセッションを停止したり、新しく再生を要求したりすることはありません。
 
+<a name="commercial-skip"></a>
+
+## CMスキップ
+
+```swift
+try await session.setCommercialSkip(.init(searchEffort: .automatic, probeWindowSeconds: 2))
+let result = try await session.skipCommercial()
+if case .skipped = result.outcome, let target = result.target {
+    print(result.origin, target)
+}
+try await session.undoCommercialSkip()
+```
+すでに再生でデコードした無音区間を基に15秒間隔の候補をたどり、上限内で音声を調べます。  
+準備完了、再生中、一時停止中、バッファリング中はスキップを開始できます。別のシーク中は開始できません。  
+自動設定ではネットワークソースに`.economical`、ファイルに`.thorough`を使います。  
+`.thorough`は直近の無音をすべて試し、+60秒と+45秒の位置も調べます。60秒のCMにも追従できますが、読み取りが増えます。  
+`probeWindowSeconds`は長い方の調査窓で、範囲は1.5から4.0です。範囲外の値は`PlaybackFailure.invalidValue`で拒否します。  
+`CommercialSkipResult.outcome`は次のいずれかです。
+
+| 結果 | 意味 |
+| --- | --- |
+| `.skipped(reason:)` | 移動しました。`reason`は探索の終了理由で、`gridEnded`、`budgetExhausted`、`readFailed`、`sourceEnded`のいずれかです。移動に失敗した場合も、`target`のない`.skipped(.readFailed)`になります。 |
+| `.passed` | 探索中に再生が移動先に達しました。シークしません。 |
+| `.sourceChanged` | 調査時の応答の合計長が変わりました。シークしません。 |
+
+`origin`は操作時の視聴位置、`target`は移動した位置で、どちらもメディア時刻です。移動しなかった場合、`target`はnilです。  
+`readFailed`、`budgetExhausted`、`sourceEnded`で探索を終了すると、現在位置より先で最後に確認できた無音へ移動します。スキップでソースの末尾にシークすることはありません。  
+シーク直後など、直近45秒に無音がない場合は、`skipCommercial`は読み取りをせずに待ち、再生処理が次に無音をデコードした時点で探索を始めます。  
+再生が20秒進んでも無音がなければ`.noBreakFound`を報告します。  
+スキップ中に次のスキップを要求すると`PlaybackFailure.invalidState`を投げます。  
+`PlaybackEvent.commercialSkip`は`.started(automatic:)`と`.finished(result)`を通知します。  
+
 <a name="explicit-dvr-playback-and-live-return"></a>
 
 ## DVR内の位置を指定した再生とライブ復帰

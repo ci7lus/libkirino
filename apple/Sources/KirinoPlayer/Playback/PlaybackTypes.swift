@@ -171,6 +171,7 @@ public enum PlaybackEvent: Sendable, Equatable {
   case failure(PlaybackFailureReport)
   case audioSelection(SelectionSnapshot)
   case videoSelection(SelectionSnapshot)
+  case commercialSkip(CommercialSkipEvent)
 }
 /// How interlaced video becomes progressive output. Progressive video is unaffected.
 public struct DeinterlaceMode: Sendable, Hashable {

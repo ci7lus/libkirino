@@ -1702,6 +1702,30 @@ public actor PlaybackSession {
   /// Outlives each worker, because a seek replaces the worker and keeps the silences.
   nonisolated let commercialDetector = CommercialDetector()
   private var commercialTrack: PlaybackTrackID?
+  private var commercialSkipConfiguration = CommercialSkipConfiguration()
+  private var commercialSkipPhase = CommercialSkipPhase.idle
+  private var commercialSkipUndo: CommercialSkipUndo?
+  /// Media time before which an automatic skip does not start, after a result other than `gridEnded`.
+  private var commercialSkipAutomaticPauseUS: Int64?
+  /// After an undo, an automatic skip waits until playback passes this media time.
+  private var commercialSkipUndoHoldUS: Int64?
+  private var commercialSkipIdentity: UInt64 = 0
+  private var commercialSkipCompletion: CheckedContinuation<CommercialSkipResult, Never>?
+  private var commercialSkipReader: CommercialProbeReader?
+  private var commercialSkipWaiter: Task<Void, Never>?
+  #if DEBUG
+    private(set) var lastCommercialWalkEffort: KirinoCommercialSearchEffort?
+    private var commercialSkipAfterWalk: (@Sendable () async -> Void)?
+    var commercialUndoSnapshot: CommercialSkipUndo? { commercialSkipUndo }
+    var catalogSnapshot: PlaybackCatalog? { catalog }
+    var commercialSkipIsWaiting: Bool {
+      if case .waiting = commercialSkipPhase { true } else { false }
+    }
+    func setCommercialSkipAfterWalk(_ hook: (@Sendable () async -> Void)?) {
+      commercialSkipAfterWalk = hook
+    }
+    func simulateFailure() { fail(.failed(code: -1)) }
+  #endif
   private var run: Run?
   private var retirement: Task<Void, Never>?
   private var activeGenerations: Set<UInt64> = []
@@ -1996,6 +2020,7 @@ public actor PlaybackSession {
     output mode: AudioOutputMode = .direct
   ) async throws {
     recordUserOperation()
+    cancelCommercialSkip()
     defer { reconcileMonitor() }
     guard let catalog, source != nil else { throw PlaybackFailure.invalidState }
     let revision = audioIntent.revision + 1
@@ -2591,6 +2616,8 @@ public actor PlaybackSession {
     #if DEBUG
       finishVideoDiagnostics(.sourceReplaced)
     #endif
+    endCommercialSkipForSourceChange()
+    if commercialDetector == nil { prepared.disableCommercialSkip() }
     let previousSource = source
     let previousDVR = dvrSession
     dvrSession = ownedDVR
@@ -3232,6 +3259,275 @@ public actor PlaybackSession {
         byteOffset: byte > oneSecond ? byte - oneSecond : 0, readAllowance: oneSecond * 2),
       requested: requested)
   }
+  public func setCommercialSkip(_ configuration: CommercialSkipConfiguration) throws {
+    commercialSkipConfiguration = try configuration.validated()
+  }
+  /// Skips the commercial break playing now. Throws `unsupported` when the
+  /// source cannot be walked and `invalidState` while a skip is running.
+  public func skipCommercial() async throws -> CommercialSkipResult {
+    guard commercialDetector != nil, let catalog, source != nil,
+      catalog.capabilities.commercialSkip == .available,
+      audioSelectionSnapshot.appliedTrack != nil
+    else { throw PlaybackFailure.unsupported }
+    guard commercialSkipPhase == .idle else { throw PlaybackFailure.invalidState }
+    guard seeking == nil,
+      state == .ready || state == .playing || state == .paused || state == .buffering
+    else {
+      throw PlaybackFailure.invalidState
+    }
+    let position = await self.position()
+    guard commercialSkipPhase == .idle else { throw PlaybackFailure.invalidState }
+    guard position.mediaTime.valid, position.mediaTime.timescale > 0,
+      let detector = commercialDetector
+    else {
+      throw PlaybackFailure.invalidState
+    }
+    let positionUS = CommercialSkipLanding.microseconds(position.mediaTime)
+    let continuing =
+      commercialSkipUndo.map { undo -> Bool in
+        let distance = positionUS - CommercialSkipLanding.microseconds(undo.end)
+        return distance >= 0 && distance < 60_000_000
+      } == true
+    let origin =
+      continuing ? commercialSkipUndo!.origin : PlaybackTime(position.mediaTime.cmTime, epoch: 0)
+    let anchors = detector.anchors(before: positionUS)
+    if anchors.isEmpty {
+      guard state == .playing || state == .buffering else {
+        let result = CommercialSkipResult(outcome: .noBreakFound, origin: origin, target: nil)
+        continuation.yield(.commercialSkip(.started(automatic: false)))
+        continuation.yield(.commercialSkip(.finished(result)))
+        return result
+      }
+      commercialSkipPhase = .waiting(
+        origin: origin, trigger: .manual,
+        deadline: PlaybackTime(
+          CMTimeAdd(position.mediaTime.cmTime, CMTime(value: 20, timescale: 1)), epoch: 0))
+    } else {
+      commercialSkipPhase = .walking(origin: origin, trigger: .manual)
+    }
+    commercialSkipIdentity &+= 1
+    let identity = commercialSkipIdentity
+    return await withCheckedContinuation { completion in
+      commercialSkipCompletion = completion
+      continuation.yield(.commercialSkip(.started(automatic: false)))
+      if anchors.isEmpty {
+        commercialSkipWaiter = Task { [weak self] in await self?.waitForCommercialSilence(identity)
+        }
+      } else {
+        commercialSkipWaiter = Task { [weak self] in
+          await self?.walkCommercialBreak(identity, anchors: anchors, positionUS: positionUS)
+        }
+      }
+    }
+  }
+  /// Returns to where the last skip started.
+  public func undoCommercialSkip() async throws {
+    guard let undo = commercialSkipUndo else { throw PlaybackFailure.invalidState }
+    guard let origin = continuousRecordingOrigin(informationPublication()) else {
+      throw PlaybackFailure.unsupported
+    }
+    let elapsed = CMTimeSubtract(undo.origin.cmTime, origin.cmTime)
+    guard elapsed.isNumeric else { throw PlaybackFailure.invalidValue }
+    do {
+      _ = try await seek(
+        toElapsed: PlaybackTime(CMTimeMaximum(elapsed, .zero), epoch: 0), mode: .exact)
+      commercialSkipUndo = nil
+      commercialSkipUndoHoldUS = CommercialSkipLanding.microseconds(undo.end)
+    } catch {
+      commercialSkipUndo = undo
+      throw error
+    }
+  }
+  private func waitForCommercialSilence(_ identity: UInt64) async {
+    guard let detector = commercialDetector else { return }
+    while !Task.isCancelled {
+      guard commercialSkipIdentity == identity,
+        case .waiting(let origin, let trigger, let deadline) = commercialSkipPhase
+      else { return }
+      let now = await position()
+      guard commercialSkipIdentity == identity, case .waiting = commercialSkipPhase else { return }
+      if state == .ended || state == .failed {
+        finishCommercialSkip(.noBreakFound, target: nil)
+        return
+      }
+      if now.mediaTime.valid {
+        let positionUS = CommercialSkipLanding.microseconds(now.mediaTime)
+        let anchors = detector.anchors(before: positionUS)
+        if !anchors.isEmpty {
+          commercialSkipPhase = .walking(origin: origin, trigger: trigger)
+          await walkCommercialBreak(identity, anchors: anchors, positionUS: positionUS)
+          return
+        }
+        if CMTimeCompare(now.mediaTime.cmTime, deadline.cmTime) >= 0 {
+          finishCommercialSkip(.noBreakFound, target: nil)
+          return
+        }
+      }
+      try? await Task.sleep(for: .milliseconds(100))
+    }
+  }
+  private func commercialWalkParameters(anchors: [Int64], positionUS: Int64) -> CommercialSkipWalk
+    .Parameters?
+  {
+    guard let catalog, let source, let length = catalog.capabilities.byteLength, length > 0,
+      let serviceID = catalog.tsServiceID, serviceID != 0,
+      let track = audioSelectionSnapshot.appliedTrack,
+      let pid = catalog.tracks.first(where: { $0.id == track })?.transport.tsInformation?.pid,
+      let origin = continuousRecordingOrigin(informationPublication())
+    else { return nil }
+    let seconds = Double(positionUS) / 1e6 - origin.cmTime.seconds
+    guard
+      let estimate = ApproximateSeekPlanner.byteEstimate(
+        atElapsed: seconds,
+        context: recordingSeekContext(information: currentRecordingSeekInformation))
+    else { return nil }
+    let effort: KirinoCommercialSearchEffort
+    switch commercialSkipConfiguration.searchEffort {
+    case .economical: effort = KIRINO_COMMERCIAL_SEARCH_ECONOMICAL
+    case .thorough: effort = KIRINO_COMMERCIAL_SEARCH_THOROUGH
+    case .automatic:
+      if case .file = source.source {
+        effort = KIRINO_COMMERCIAL_SEARCH_THOROUGH
+      } else {
+        effort = KIRINO_COMMERCIAL_SEARCH_ECONOMICAL
+      }
+    }
+    return .init(
+      anchors: anchors, positionUS: positionUS, positionByte: estimate.byte,
+      bytesPerSecond: estimate.bytesPerSecond, sourceLength: length, serviceID: serviceID,
+      audioPID: pid,
+      effort: effort,
+      probeWindowMS: UInt32((commercialSkipConfiguration.probeWindowSeconds * 1000).rounded()))
+  }
+  private func walkCommercialBreak(_ identity: UInt64, anchors: [Int64], positionUS: Int64) async {
+    guard let parameters = commercialWalkParameters(anchors: anchors, positionUS: positionUS),
+      let source,
+      let reader = CommercialProbeReader(source: source.source, length: parameters.sourceLength)
+    else {
+      finishCommercialSkip(.noBreakFound, target: nil)
+      return
+    }
+    #if DEBUG
+      lastCommercialWalkEffort = parameters.effort
+    #endif
+    commercialSkipReader = reader
+    let walk = await CommercialSkipWalk.run(parameters, reader: reader)
+    reader.close()
+    guard commercialSkipIdentity == identity, case .walking(let origin, _) = commercialSkipPhase
+    else { return }
+    commercialSkipReader = nil
+    #if DEBUG
+      if let hook = commercialSkipAfterWalk { await hook() }
+      guard commercialSkipIdentity == identity, case .walking = commercialSkipPhase else { return }
+    #endif
+    switch walk.reason {
+    case KIRINO_WALK_SOURCE_CHANGED:
+      finishCommercialSkip(.sourceChanged, target: nil)
+      return
+    case KIRINO_WALK_CANCELLED:
+      finishCommercialSkip(.cancelled, target: nil)
+      return
+    default: break
+    }
+    let pressed = PlaybackTime(value: positionUS, timescale: 1_000_000, epoch: 0)
+    guard let target = CommercialSkipLanding.target(walk: walk, position: pressed) else {
+      finishCommercialSkip(.noBreakFound, target: nil)
+      return
+    }
+    // Playback may have reached the target during the walk. Never seek back.
+    let now = await position()
+    guard commercialSkipIdentity == identity, case .walking = commercialSkipPhase else { return }
+    if now.mediaTime.valid, CMTimeCompare(now.mediaTime.cmTime, target.cmTime) >= 0 {
+      finishCommercialSkip(.passed, target: nil)
+      return
+    }
+    guard let mediaOrigin = continuousRecordingOrigin(informationPublication()) else {
+      finishCommercialSkip(.noBreakFound, target: nil)
+      return
+    }
+    commercialSkipPhase = .seeking(origin: origin, target: target)
+    let elapsed = PlaybackTime(
+      CMTimeMaximum(CMTimeSubtract(target.cmTime, mediaOrigin.cmTime), .zero), epoch: 0)
+    do {
+      if walk.has_end_byte, catalog?.capabilities.byteSeek == .available {
+        _ = try await seek(
+          toElapsed: elapsed, fromKnownByte: walk.end_byte,
+          bytesPerSecond: parameters.bytesPerSecond)
+      } else {
+        _ = try await seek(toElapsed: elapsed, mode: .exact)
+      }
+    } catch {
+      guard commercialSkipIdentity == identity else { return }
+      let cancelled = (error as? PlaybackFailure) == .cancelled
+      finishCommercialSkip(cancelled ? .cancelled : .skipped(reason: .readFailed), target: nil)
+      return
+    }
+    guard commercialSkipIdentity == identity else { return }
+    commercialSkipUndo = CommercialSkipUndo(origin: origin, end: target)
+    finishCommercialSkip(.skipped(reason: Self.landingReason(walk.reason)), target: target)
+  }
+  private static func landingReason(_ reason: KirinoCommercialWalkReason)
+    -> CommercialSkipResult.Reason
+  {
+    switch reason {
+    case KIRINO_WALK_BUDGET_EXHAUSTED: .budgetExhausted
+    case KIRINO_WALK_READ_FAILED: .readFailed
+    case KIRINO_WALK_SOURCE_ENDED: .sourceEnded
+    default: .gridEnded
+    }
+  }
+  private func finishCommercialSkip(_ outcome: CommercialSkipResult.Outcome, target: PlaybackTime?)
+  {
+    guard let origin = commercialSkipPhase.origin else { return }
+    let result = CommercialSkipResult(outcome: outcome, origin: origin, target: target)
+    commercialSkipPhase = .idle
+    commercialSkipIdentity &+= 1
+    commercialSkipReader = nil
+    commercialSkipWaiter?.cancel()
+    commercialSkipWaiter = nil
+    if case .skipped(.gridEnded) = outcome {
+      commercialSkipAutomaticPauseUS = nil
+    } else {
+      commercialSkipAutomaticPauseUS =
+        CommercialSkipLanding.microseconds(target ?? origin) &+ 60_000_000
+    }
+    continuation.yield(.commercialSkip(.finished(result)))
+    commercialSkipCompletion?.resume(returning: result)
+    commercialSkipCompletion = nil
+  }
+  /// A walk or wait in progress reports `cancelled` and leaves the position.
+  private func cancelCommercialSkip() {
+    switch commercialSkipPhase {
+    case .waiting, .walking:
+      commercialSkipReader?.cancel()
+      finishCommercialSkip(.cancelled, target: nil)
+    case .idle, .seeking: break
+    }
+  }
+  /// A viewer's seek moves the position, so a skip in progress cannot land.
+  /// Undo keeps only what a seek outside a skip would clear.
+  private func commercialSkipUserSeek() {
+    switch commercialSkipPhase {
+    case .seeking: return
+    case .waiting, .walking:
+      cancelCommercialSkip()
+    case .idle:
+      commercialSkipUndo = nil
+      commercialSkipUndoHoldUS = nil
+    }
+  }
+  private func endCommercialSkipForSourceChange() {
+    cancelCommercialSkip()
+    commercialSkipUndo = nil
+    commercialSkipUndoHoldUS = nil
+    commercialSkipAutomaticPauseUS = nil
+  }
+  /// A change of source, service, audio track, or timeline: nothing the
+  /// detector held applies, and a skip in progress cannot finish.
+  private func resetCommercialDetection() {
+    commercialDetector?.reset()
+    cancelCommercialSkip()
+  }
   public func seek(toByteFraction fraction: Double) async throws -> ByteSeekResult {
     guard fraction.isFinite, fraction >= 0, fraction <= 1 else {
       throw PlaybackFailure.invalidValue
@@ -3252,6 +3548,7 @@ public actor PlaybackSession {
     _ target: RecordingSeekTarget, requested: PlaybackTime, endOfInput: Bool = false
   ) async throws -> SeekResult {
     recordUserOperation()
+    commercialSkipUserSeek()
     guard let source, let catalog else { throw PlaybackFailure.invalidState }
     guard catalog.finite else { throw PlaybackFailure.unsupported }
     switch target {
@@ -3352,7 +3649,7 @@ public actor PlaybackSession {
     current.configureCaptionBudget(captionBudget)
     current.configureCommercialDetector(commercialDetector)
     if purpose == .prepare {
-      commercialDetector?.reset()
+      resetCommercialDetection()
       commercialTrack = nil
     } else {
       commercialDetector?.beginRange()
@@ -3484,6 +3781,7 @@ public actor PlaybackSession {
   }
   public func pause() async {
     recordUserOperation()
+    cancelCommercialSkip()
     commandIntent = .paused
     await pausePlayback()
   }
@@ -3512,6 +3810,7 @@ public actor PlaybackSession {
       finishVideoDiagnostics(.stopped)
     #endif
     recordUserOperation()
+    endCommercialSkipForSourceChange()
     let previousSource = source
     let previousDVR = dvrSession
     dvrSession = nil
@@ -4045,7 +4344,7 @@ public actor PlaybackSession {
         audioRevision == result.outputRevision
       else { return true }
       if let track = result.appliedTrack {
-        if let heard = commercialTrack, heard != track { commercialDetector?.reset() }
+        if let heard = commercialTrack, heard != track { resetCommercialDetection() }
         commercialTrack = track
       }
       audioSelectionSnapshot = SelectionSnapshot(
@@ -4140,7 +4439,7 @@ public actor PlaybackSession {
         return true
       }
       if let previous = self.catalog, previous.serviceID != catalog.serviceID {
-        commercialDetector?.reset()
+        resetCommercialDetection()
       }
       self.catalog = catalog
       if startup != .running { resetStartup() }
@@ -4289,7 +4588,7 @@ public actor PlaybackSession {
     guard incoming >= previous else { return false }
     guard incoming != previous else { return true }
     nativeEpoch = incoming
-    commercialDetector?.reset()
+    resetCommercialDetection()
     recordingSeekRate = nil
     publishAdmission()
     guard position.isNumeric else {
@@ -5071,6 +5370,7 @@ public actor PlaybackSession {
         cause: failure.diagnostic.cause, origin: .outputControl,
         context: .init(generation: generation))
     record(diagnostic)
+    cancelCommercialSkip()
     operationDeadline?.cancel()
     operationDeadline = nil
     run?.worker.cancel()

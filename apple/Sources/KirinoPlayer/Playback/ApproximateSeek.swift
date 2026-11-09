@@ -104,6 +104,26 @@ enum ApproximateSeekPlanner {
       rateRevision: c.rate?.revision ?? 0,
       durationRevision: c.capabilities?.recordingTime?.revision ?? 0)
   }
+  /// The byte of an elapsed time and the byte rate that placed it.
+  static func byteEstimate(atElapsed seconds: Double, context c: ApproximateSeekContext) -> (
+    byte: UInt64, bytesPerSecond: Double
+  )? {
+    guard let length = c.capabilities?.byteLength, length > 0, seconds.isFinite, seconds >= 0,
+      let evidence = evidence(c)
+    else { return nil }
+    let position: Double
+    let rate: Double
+    switch evidence {
+    case .local(let anchor, let byte, let bytesPerSecond):
+      rate = bytesPerSecond
+      position = Double(byte) + (seconds - anchor) * rate
+    case .duration(let duration):
+      rate = Double(length) / duration
+      position = seconds * rate
+    }
+    guard position.isFinite, rate.isFinite, rate > 0 else { return nil }
+    return (UInt64(min(max(0, position), Double(length - 1))), rate)
+  }
   private static func offset(of requested: PlaybackTime, evidence: Evidence, length: UInt64) throws
     -> UInt64
   {

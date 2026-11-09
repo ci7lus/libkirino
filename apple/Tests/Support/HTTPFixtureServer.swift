@@ -29,6 +29,12 @@ final class HTTPFixtureServer: @unchecked Sendable {
   var activeConnections: Int { lock.withLock { connections.count } }
   var peerCloseCount: Int { lock.withLock { closedByPeer } }
   private var requestHeaders: [String] = []
+  private var modeOverride: (range: ClosedRange<Int>, mode: Mode)?
+  /// Requests whose 1-based index is within `index...last` use `mode`, or
+  /// return to the fixed modes when nil. Replaces an earlier override.
+  func setResponseMode(fromIndex index: Int, through last: Int = .max, _ mode: Mode?) {
+    lock.withLock { modeOverride = mode.map { (index...last, $0) } }
+  }
   private var completedBodyBytes: [Int: Int] = [:]
   var bodyBytesSentByRequest: [Int: Int] { lock.withLock { completedBodyBytes } }
   private var delayedBodies: [(NWConnection, Data)] = []
@@ -141,7 +147,10 @@ final class HTTPFixtureServer: @unchecked Sendable {
 
   private func respond(_ connection: NWConnection, request: String) {
     let mode = lock.withLock {
-      responseModes[requestHeaders.count]
+      if let modeOverride, modeOverride.range.contains(requestHeaders.count) {
+        return modeOverride.mode
+      }
+      return responseModes[requestHeaders.count]
         ?? (requestHeaders.count > 1 ? (reopenMode ?? self.mode) : self.mode)
     }
     if mode == .disconnectBeforeHeaders {

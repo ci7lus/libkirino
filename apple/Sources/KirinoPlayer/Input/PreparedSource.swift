@@ -58,6 +58,10 @@ public struct InputCapabilitySnapshot: Sendable, Equatable {
   public let byteLength: UInt64?
   public let byteSeek: CapabilityAvailability
   public let timeSeek: CapabilityAvailability
+  /// Whether a commercial skip can run on this source: finite, seekable with
+  /// a known length, MPEG-2 TS, and a continuous timeline. MMT is unsupported.
+  /// A skip also needs a selected audio track when it starts.
+  public let commercialSkip: CapabilityAvailability
   public let knownTimeRange: SeekTimeRange?
   public let identityEvidence: InputIdentityEvidence
   public let evidence: InputCapabilityEvidence
@@ -67,7 +71,8 @@ public struct InputCapabilitySnapshot: Sendable, Equatable {
   init(
     sourceID: PlaybackSourceID, revision: UInt64, finite: Bool, reopenable: Bool,
     byteLength: UInt64?, byteSeek: CapabilityAvailability, timeSeek: CapabilityAvailability,
-    knownTimeRange: SeekTimeRange?, identityEvidence: InputIdentityEvidence,
+    commercialSkip: CapabilityAvailability = .unknown, knownTimeRange: SeekTimeRange?,
+    identityEvidence: InputIdentityEvidence,
     evidence: InputCapabilityEvidence, recordingTime: RecordingTimeInformation? = nil,
     recordingCache: RecordingCacheState = .inactive, buffering: BufferingAvailability = .inactive
   ) {
@@ -78,6 +83,7 @@ public struct InputCapabilitySnapshot: Sendable, Equatable {
     self.byteLength = byteLength
     self.byteSeek = byteSeek
     self.timeSeek = timeSeek
+    self.commercialSkip = commercialSkip
     self.knownTimeRange = knownTimeRange
     self.identityEvidence = identityEvidence
     self.evidence = evidence
@@ -312,6 +318,16 @@ final class PreparedSource: @unchecked Sendable {
       if let timeline { retainedTimeline = timeline }
       return true
     }
+  }
+  private var commercialDetectionUnavailable = false
+  func disableCommercialSkip() { lock.withLock { commercialDetectionUnavailable = true } }
+  static func commercialSkipAvailability(
+    finite: Bool, seekable: Bool, length: UInt64?, inner: KirinoInputInner,
+    timelineDiscontinuous: Bool
+  ) -> CapabilityAvailability {
+    guard inner == KIRINO_INNER_TS else { return .unsupported }
+    return finite && seekable && (length ?? 0) > 0 && !timelineDiscontinuous
+      ? .available : .unavailable
   }
   /// The MMT media timeline of this source's earlier demux. A demux opened at
   /// a byte position continues it, so the retained origin applies there.
@@ -611,6 +627,19 @@ final class PreparedSource: @unchecked Sendable {
       } else {
         timeSeek = .unknown
       }
+      let commercialSkip: CapabilityAvailability
+      if commercialDetectionUnavailable {
+        commercialSkip = .unavailable
+      } else if let observed, observed.source.value == opened.sourceID.value,
+        observed.state == KIRINO_INPUT_IDENTIFIED
+      {
+        commercialSkip = Self.commercialSkipAvailability(
+          finite: raw.finite, seekable: raw.seekable,
+          length: raw.length, inner: observed.inner,
+          timelineDiscontinuous: recordingTime?.mediaTimelineDiscontinuous == true)
+      } else {
+        commercialSkip = .unknown
+      }
       let basis: InputCapabilityEvidence
       switch opened.driver.identityWitness {
       case .file: basis = .fileAttributes
@@ -622,7 +651,8 @@ final class PreparedSource: @unchecked Sendable {
         sourceID: opened.sourceID, revision: revision, finite: raw.finite,
         reopenable: true, byteLength: raw.length,
         byteSeek: raw.seekable ? .available : .unavailable,
-        timeSeek: timeSeek, knownTimeRange: recordingTime?.knownSeekRange,
+        timeSeek: timeSeek, commercialSkip: commercialSkip,
+        knownTimeRange: recordingTime?.knownSeekRange,
         identityEvidence: opened.identityEvidence,
         evidence: basis, recordingTime: recordingTime, recordingCache: recordingCache,
         buffering: bufferingAvailability)
@@ -631,7 +661,8 @@ final class PreparedSource: @unchecked Sendable {
           sourceID: next.sourceID, revision: revision + 1, finite: next.finite,
           reopenable: next.reopenable, byteLength: next.byteLength,
           byteSeek: next.byteSeek,
-          timeSeek: next.timeSeek, knownTimeRange: next.knownTimeRange,
+          timeSeek: next.timeSeek, commercialSkip: next.commercialSkip,
+          knownTimeRange: next.knownTimeRange,
           identityEvidence: next.identityEvidence, evidence: next.evidence,
           recordingTime: next.recordingTime, recordingCache: next.recordingCache,
           buffering: next.buffering)

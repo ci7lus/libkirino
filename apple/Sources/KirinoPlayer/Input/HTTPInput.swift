@@ -2,6 +2,19 @@
 import Foundation
 import KirinoAppleBridge
 
+/// Every URLSession that reads a source uses this configuration.
+func httpSessionConfiguration(connectionTimeout: TimeInterval) -> URLSessionConfiguration {
+  let configuration = URLSessionConfiguration.ephemeral
+  configuration.timeoutIntervalForRequest = max(60, connectionTimeout)
+  configuration.timeoutIntervalForResource = max(
+    configuration.timeoutIntervalForResource, connectionTimeout)
+  configuration.urlCache = nil
+  configuration.httpCookieStorage = nil
+  configuration.urlCredentialStorage = nil
+  configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+  return configuration
+}
+
 final class HTTPInput: InputDriver, @unchecked Sendable {
   // The producer owns its connection, never this facade. Last source release
   // therefore cancels a producer even while its queue is full.
@@ -288,15 +301,7 @@ private final class HTTPConnection: @unchecked Sendable {
       seekable: expected?.rangeValidated ?? false, length: expected?.byteLength)
     validator = expected?.validator
     representationURL = expected?.representationURL
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.timeoutIntervalForRequest = requestTimeout
-    configuration.timeoutIntervalForResource = max(
-      configuration.timeoutIntervalForResource, connectionTimeout)
-    configuration.urlCache = nil
-    configuration.httpCookieStorage = nil
-    configuration.urlCredentialStorage = nil
-    configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-    self.configuration = configuration
+    self.configuration = httpSessionConfiguration(connectionTimeout: connectionTimeout)
   }
 
   var capabilities: InputCapabilities { lock.withLock { info } }

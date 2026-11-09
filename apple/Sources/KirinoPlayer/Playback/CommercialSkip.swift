@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MPL-2.0
+import CoreMedia
+import Foundation
+import KirinoAppleBridge
+
+public struct CommercialSkipConfiguration: Sendable, Equatable {
+  public var automatic: Bool
+  public var searchEffort: CommercialSkipSearchEffort
+  /// The longer probe window, in seconds of media. 1.5...4.0.
+  public var probeWindowSeconds: Double
+  public init(
+    automatic: Bool = false, searchEffort: CommercialSkipSearchEffort = .automatic,
+    probeWindowSeconds: Double = 2.0
+  ) {
+    self.automatic = automatic
+    self.searchEffort = searchEffort
+    self.probeWindowSeconds = probeWindowSeconds
+  }
+  func validated() throws -> CommercialSkipConfiguration {
+    guard (1.5...4.0).contains(probeWindowSeconds) else { throw PlaybackFailure.invalidValue }
+    return self
+  }
+}
+public enum CommercialSkipSearchEffort: Sendable, Equatable { case automatic, economical, thorough }
+public struct CommercialSkipResult: Sendable, Equatable {
+  public enum Reason: Sendable, Equatable {
+    case gridEnded, budgetExhausted, readFailed, sourceEnded
+  }
+  public enum Outcome: Sendable, Equatable {
+    case skipped(reason: Reason)
+    case noBreakFound, passed, sourceChanged, cancelled
+  }
+  public let outcome: Outcome
+  /// Where the viewer was, in media time. `undoCommercialSkip` returns here.
+  public let origin: PlaybackTime
+  /// The media time landed at. nil unless the skip landed.
+  public let target: PlaybackTime?
+}
+public enum CommercialSkipEvent: Sendable, Equatable {
+  case started(automatic: Bool)
+  case finished(CommercialSkipResult)
+  case landingChecked(logoReturned: Bool?)
+}
+
+enum CommercialSkipTrigger: Sendable, Equatable { case manual, automatic }
+/// One value for the whole of a skip, owned by the session.
+enum CommercialSkipPhase: Sendable, Equatable {
+  case idle
+  /// No recent silence to start from; the walk starts at the next one.
+  case waiting(origin: PlaybackTime, trigger: CommercialSkipTrigger, deadline: PlaybackTime)
+  case walking(origin: PlaybackTime, trigger: CommercialSkipTrigger)
+  case seeking(origin: PlaybackTime, target: PlaybackTime)
+  var origin: PlaybackTime? {
+    switch self {
+    case .idle: nil
+    case .waiting(let origin, _, _), .walking(let origin, _), .seeking(let origin, _): origin
+    }
+  }
+}
+/// One level of undo, kept apart from the phase so it survives `idle`.
+struct CommercialSkipUndo: Sendable, Equatable {
+  let origin: PlaybackTime
+  let end: PlaybackTime
+}
+
+enum CommercialSkipLanding {
+  /// A landing sits half a second before the end the walk found.
+  static let marginMicroseconds: Int64 = 500_000
+  /// The time to land at, or nil when the walk gives no landing: no silence
+  /// past the position, a changed source, or a cancelled walk.
+  static func target(walk: KirinoCommercialWalkResult, position: PlaybackTime) -> PlaybackTime? {
+    switch walk.reason {
+    case KIRINO_WALK_GRID_ENDED, KIRINO_WALK_BUDGET_EXHAUSTED, KIRINO_WALK_READ_FAILED,
+      KIRINO_WALK_SOURCE_ENDED:
+      break
+    default: return nil
+    }
+    guard walk.has_end, walk.end_us > microseconds(position) else { return nil }
+    return PlaybackTime(value: walk.end_us - marginMicroseconds, timescale: 1_000_000, epoch: 0)
+  }
+  static func microseconds(_ time: PlaybackTime) -> Int64 {
+    CMTimeConvertScale(time.cmTime, timescale: 1_000_000, method: .roundHalfAwayFromZero).value
+  }
+}

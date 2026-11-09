@@ -1705,10 +1705,6 @@ public actor PlaybackSession {
   private var commercialSkipConfiguration = CommercialSkipConfiguration()
   private var commercialSkipPhase = CommercialSkipPhase.idle
   private var commercialSkipUndo: CommercialSkipUndo?
-  /// Media time before which an automatic skip does not start, after a result other than `gridEnded`.
-  private var commercialSkipAutomaticPauseUS: Int64?
-  /// After an undo, an automatic skip waits until playback passes this media time.
-  private var commercialSkipUndoHoldUS: Int64?
   private var commercialSkipIdentity: UInt64 = 0
   private var commercialSkipCompletion: CheckedContinuation<CommercialSkipResult, Never>?
   private var commercialSkipReader: CommercialProbeReader?
@@ -1722,6 +1718,9 @@ public actor PlaybackSession {
     }
     var commercialSkipIsSeeking: Bool {
       if case .seeking = commercialSkipPhase { true } else { false }
+    }
+    var commercialSkipIsWalking: Bool {
+      if case .walking = commercialSkipPhase { true } else { false }
     }
     private(set) var lastCommercialWalkEffort: KirinoCommercialSearchEffort?
     private var commercialSkipAfterWalk: (@Sendable () async -> Void)?
@@ -3353,7 +3352,6 @@ public actor PlaybackSession {
       _ = try await seek(
         toElapsed: PlaybackTime(CMTimeMaximum(elapsed, .zero), epoch: 0), mode: .exact)
       commercialSkipUndo = nil
-      commercialSkipUndoHoldUS = CommercialSkipLanding.microseconds(undo.end)
     } catch {
       commercialSkipUndo = undo
       throw error
@@ -3421,6 +3419,7 @@ public actor PlaybackSession {
       probeWindowMS: UInt32((commercialSkipConfiguration.probeWindowSeconds * 1000).rounded()))
   }
   private func walkCommercialBreak(_ identity: UInt64, anchors: [Int64], positionUS: Int64) async {
+    guard commercialSkipIdentity == identity, case .walking = commercialSkipPhase else { return }
     guard let parameters = commercialWalkParameters(anchors: anchors, positionUS: positionUS),
       let source,
       let reader = CommercialProbeReader(source: source.source, length: parameters.sourceLength)
@@ -3508,12 +3507,6 @@ public actor PlaybackSession {
     commercialSkipReader = nil
     commercialSkipWaiter?.cancel()
     commercialSkipWaiter = nil
-    if case .skipped(.gridEnded) = outcome {
-      commercialSkipAutomaticPauseUS = nil
-    } else {
-      commercialSkipAutomaticPauseUS =
-        CommercialSkipLanding.microseconds(target ?? origin) &+ 60_000_000
-    }
     continuation.yield(.commercialSkip(.finished(result)))
     commercialSkipCompletion?.resume(returning: result)
     commercialSkipCompletion = nil
@@ -3527,8 +3520,9 @@ public actor PlaybackSession {
     case .idle, .seeking: break
     }
   }
-  /// A viewer's seek ends any skip in progress, including its landing, and
-  /// ends undo. The landing's own seek passes through here and changes nothing.
+  /// An accepted viewer seek ends any skip in progress, including its landing,
+  /// and ends undo. A rejected seek does not reach this. The landing's own seek
+  /// passes through here and changes nothing.
   private func commercialSkipUserSeek() {
     if commercialSkipLandingSeek {
       commercialSkipLandingSeek = false
@@ -3540,13 +3534,10 @@ public actor PlaybackSession {
     case .idle: break
     }
     commercialSkipUndo = nil
-    commercialSkipUndoHoldUS = nil
   }
   private func endCommercialSkipForSourceChange() {
     cancelCommercialSkip()
     commercialSkipUndo = nil
-    commercialSkipUndoHoldUS = nil
-    commercialSkipAutomaticPauseUS = nil
   }
   /// A change of source, service, audio track, or timeline: nothing the
   /// detector held applies, and a skip in progress cannot finish.
@@ -3574,7 +3565,6 @@ public actor PlaybackSession {
     _ target: RecordingSeekTarget, requested: PlaybackTime, endOfInput: Bool = false
   ) async throws -> SeekResult {
     recordUserOperation()
-    commercialSkipUserSeek()
     guard let source, let catalog else { throw PlaybackFailure.invalidState }
     guard catalog.finite else { throw PlaybackFailure.unsupported }
     switch target {
@@ -3612,6 +3602,7 @@ public actor PlaybackSession {
     let range = seeking?.range ?? catalog.capabilities.knownTimeRange
     let hasVideo = seeking?.hasVideo ?? hasVideoOutput
     let selected = service
+    commercialSkipUserSeek()
     let (token, joined) = try await beginPreservingPresentationOperation(
       .preparing,
       seek: Seeking(requested: requested, resume: resume, range: range, hasVideo: hasVideo))

@@ -4,15 +4,12 @@ import Foundation
 import KirinoAppleBridge
 
 public struct CommercialSkipConfiguration: Sendable, Equatable {
-  public var automatic: Bool
   public var searchEffort: CommercialSkipSearchEffort
   /// The longer probe window, in seconds of media. 1.5...4.0.
   public var probeWindowSeconds: Double
   public init(
-    automatic: Bool = false, searchEffort: CommercialSkipSearchEffort = .automatic,
-    probeWindowSeconds: Double = 2.0
+    searchEffort: CommercialSkipSearchEffort = .automatic, probeWindowSeconds: Double = 2.0
   ) {
-    self.automatic = automatic
     self.searchEffort = searchEffort
     self.probeWindowSeconds = probeWindowSeconds
   }
@@ -39,7 +36,6 @@ public struct CommercialSkipResult: Sendable, Equatable {
 public enum CommercialSkipEvent: Sendable, Equatable {
   case started(automatic: Bool)
   case finished(CommercialSkipResult)
-  case landingChecked(logoReturned: Bool?)
 }
 
 enum CommercialSkipTrigger: Sendable, Equatable { case manual, automatic }

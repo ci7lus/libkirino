@@ -99,7 +99,8 @@ final class CommercialProbeReader: NSObject, URLSessionDataDelegate, @unchecked 
     case .file(let descriptor):
       var info = Darwin.stat()
       guard fstat(descriptor, &info) == 0 else { return KIRINO_IO_ERROR }
-      guard UInt64(info.st_size) == length else { return KIRINO_SOURCE_CHANGED }
+      // A file still being written is limited to the length it had at the start.
+      guard UInt64(info.st_size) >= length else { return KIRINO_SOURCE_CHANGED }
       guard offset < length else {
         received = 0
         return KIRINO_OK
@@ -122,7 +123,9 @@ final class CommercialProbeReader: NSObject, URLSessionDataDelegate, @unchecked 
       result.value = try? validatedHTTPHeaders(await request.headers())
       semaphore.signal()
     }
-    // The refresh is bounded by the session deadline; cancellation returns first.
+    // Nothing bounds the header provider, so one that never returns holds this
+    // read until the walk is cancelled. Cancelling returns here and leaves the
+    // refresh to finish on its own.
     while semaphore.wait(timeout: .now() + 0.05) == .timedOut {
       if isCancelled { return nil }
     }

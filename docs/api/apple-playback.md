@@ -242,6 +242,7 @@ try await session.undoCommercialSkip()
 利用できない場合や音声トラックを選択していない場合、`skipCommercial`は`PlaybackFailure.unsupported`を投げます。音声トラックを選択しているかは、機能の利用可否の判定に含まれません。  
 スキップを開始する前に後続のシークや一時停止の要求があった場合は`PlaybackFailure.cancelled`を投げます。  
 準備完了、再生中、一時停止中、バッファリング中はスキップを開始できます。別のシーク中は開始できません。  
+`CommercialSkipConfiguration`の`searchEffort`は`.automatic`、`.economical`、`.thorough`から選べます。  
 自動設定ではネットワークソースに`.economical`、ファイルに`.thorough`を使います。  
 `.thorough`は直近の無音をすべて試し、+60秒と+45秒の位置も調べます。60秒のCMにも追従できますが、読み取りが増えます。  
 `probeWindowSeconds`は長い方の調査窓で、範囲は1.5から4.0です。範囲外の値は`PlaybackFailure.invalidValue`で拒否します。  
@@ -257,6 +258,9 @@ try await session.undoCommercialSkip()
 
 `origin`は操作時の視聴位置、`target`は移動した位置で、どちらもメディア時刻です。移動しなかった場合、`target`はnilです。  
 `readFailed`、`budgetExhausted`、`sourceEnded`で探索を終了すると、現在位置より先で最後に確認できた無音へ移動します。スキップでソースの末尾にシークすることはありません。  
+`target`がnilの`.skipped(.readFailed)`は移動先へのシークに失敗したことを表します。  
+移動が成立していないため、このスキップは取り消せません。以前のスキップを取り消せる状態なら、そのまま維持します。  
+`skipCommercial`を呼び出したタスクをキャンセルしても、スキップは続きます。上表の`.cancelled`のとおり、一時停止やシークで終了します。  
 シーク直後など、直近45秒に無音がない場合は、`skipCommercial`は読み取りをせずに待ち、再生処理が次に無音をデコードした時点で探索を始めます。  
 再生が20秒進んでも無音がなければ`.noBreakFound`を報告します。  
 スキップ中に次のスキップを要求すると`PlaybackFailure.invalidState`を投げます。  

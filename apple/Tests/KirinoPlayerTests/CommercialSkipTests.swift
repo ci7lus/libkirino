@@ -392,6 +392,83 @@ final class CommercialSkipTests: XCTestCase {
     let undo = await rig.session.commercialUndoSnapshot
     XCTAssertNil(undo)
   }
+  /// A seek past the end of the recording, which the session refuses.
+  private func assertSeekRejected(_ rig: Rig, file: StaticString = #filePath, line: UInt = #line)
+    async throws
+  {
+    do {
+      _ = try await rig.session.seek(toElapsed: elapsed(1_000_000))
+      XCTFail("seek accepted", file: file, line: line)
+    } catch let failure as PlaybackFailure {
+      XCTAssertEqual(failure, .invalidValue, file: file, line: line)
+    }
+  }
+  private func releaseServer(_ rig: Rig) {
+    rig.server!.setResponseMode(fromIndex: 1, nil)
+    rig.server!.releaseDelayedBodies()
+  }
+  func testRejectedSeekDuringTheLandingKeepsItAndUndo() async throws {
+    let (rig, undo) = try await firstLandingShort()
+    await rig.session.setCommercialSkipAfterWalk {
+      rig.server!.setResponseMode(fromIndex: rig.requestCount() + 1, .rangeOpenDelayed)
+    }
+    let task = skipping(rig)
+    try await until { await rig.session.commercialSkipIsSeeking }
+    try await assertSeekRejected(rig)
+    // A cancelled landing stops the session from a task of its own.
+    try await Task.sleep(for: .milliseconds(200))
+    let seeking = await rig.session.commercialSkipIsSeeking
+    XCTAssertTrue(seeking)
+    let during = await rig.session.commercialUndoSnapshot
+    XCTAssertEqual(during, undo)
+    releaseServer(rig)
+    let result = try await task.value
+    guard case .skipped = result.outcome else { return XCTFail("\(result)") }
+    XCTAssertNotNil(result.target)
+    XCTAssertEqual(result.origin, undo.origin)
+    let state = await rig.session.state
+    XCTAssertNotEqual(state, .idle)
+  }
+  func testRejectedSeekDuringWalkLeavesItRunning() async throws {
+    let (rig, undo) = try await firstLandingShort()
+    let (task, _) = try await heldWalk(rig)
+    try await assertSeekRejected(rig)
+    try await Task.sleep(for: .milliseconds(200))
+    let walking = await rig.session.commercialSkipIsWalking
+    XCTAssertTrue(walking)
+    let during = await rig.session.commercialUndoSnapshot
+    XCTAssertEqual(during, undo)
+    releaseServer(rig)
+    let result = try await task.value
+    guard case .skipped = result.outcome else { return XCTFail("\(result)") }
+    XCTAssertNotNil(result.target)
+  }
+  func testGrowingFileIsLimitedToItsKnownLengthAndShrinkingFileIsAChange() throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+    try Data(repeating: 1, count: 100).write(to: url)
+    let reader = try XCTUnwrap(CommercialProbeReader(source: .file(url), length: 100))
+    var buffer = [UInt8](repeating: 0, count: 200)
+    func read(offset: UInt64) -> (KirinoStatus, Int) {
+      var received = 0
+      let status = buffer.withUnsafeMutableBufferPointer {
+        reader.read(offset: offset, count: 200, out: $0.baseAddress!, received: &received)
+      }
+      return (status, received)
+    }
+    let handle = try FileHandle(forWritingTo: url)
+    defer { try? handle.close() }
+    try handle.seekToEnd()
+    try handle.write(contentsOf: Data(repeating: 2, count: 50))
+    var outcome = read(offset: 90)
+    XCTAssertEqual(outcome.0, KIRINO_OK)
+    XCTAssertEqual(outcome.1, 10)
+    outcome = read(offset: 100)
+    XCTAssertEqual(outcome.0, KIRINO_OK)
+    XCTAssertEqual(outcome.1, 0)
+    try handle.truncate(atOffset: 99)
+    XCTAssertEqual(read(offset: 0).0, KIRINO_SOURCE_CHANGED)
+  }
   func testFailedLandingKeepsUndo() async throws {
     let (rig, undo) = try await firstLandingShort()
     await rig.session.setCommercialSkipAfterWalk {

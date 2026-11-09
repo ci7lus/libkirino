@@ -3836,7 +3836,7 @@ public actor PlaybackSession {
       finishVideoDiagnostics(.stopped)
     #endif
     recordUserOperation()
-    endCommercialSkipForSourceChange()
+    cancelCommercialSkip()
     let previousSource = source
     let previousDVR = dvrSession
     dvrSession = nil

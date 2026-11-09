@@ -305,8 +305,15 @@ final class CommercialSkipTests: XCTestCase {
       try await $0.session.selectAudio(.specified(track.id))
     }
     try await during { await $0.session.simulateFailure() }
-    // stop clears the source, and undo with it.
-    try await during(endsUndo: true) { await $0.session.stop() }
+    try await during { await $0.session.stop() }
+  }
+  func testNewSourceClearsUndo() async throws {
+    let (rig, _) = try await landedRig()
+    await rig.session.stop()
+    _ = try await rig.session.prepare(
+      PlaybackSourceContext(.http(HTTPRequest(url: rig.server!.url, kind: .recording))))
+    let undo = await rig.session.commercialUndoSnapshot
+    XCTAssertNil(undo)
   }
   func testInterruptionPauseCancelsAWalkAndAWait() async throws {
     func observe(_ rig: Rig) async throws -> (FakeAudioSession, AudioSessionObservation) {

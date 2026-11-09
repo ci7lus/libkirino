@@ -23,6 +23,7 @@ constexpr double kTransferFloorSeconds = 15;
 constexpr double kMinWindowSeconds = 1.5;
 constexpr double kShorterWindowSeconds = 0.5;
 constexpr int64_t kCoverToleranceUs = 100'000;
+constexpr double kOpenSilenceLeadSeconds = 0.2;
 constexpr int64_t kMinPointGapUs = 1'000'000;
 constexpr int64_t kMinWindowGapUs = 200'000;
 constexpr uint64_t kMinPrepareBytes = 16 * 1024 * 1024;
@@ -223,6 +224,8 @@ std::optional<WindowResult> decode_window(std::span<const uint8_t> bytes, uint16
   result.silences_us.assign(newest_first.rbegin(), newest_first.rend());
   for (auto &silence : result.silences_us)
     silence += shift;
+  if (const auto open = detector.open_silence_start())
+    result.open_silence_start_us = *open + shift;
   return result;
 }
 
@@ -264,6 +267,7 @@ public:
       const double middle_byte = double(offset) + double(count) / 2;
       known_[middle] = middle_byte;
       decoded_.push_back(*std::move(window));
+      const WindowResult &latest = decoded_.back();
       if (resolved(target)) {
         shorten_next_ = attempt == 0;
         return {Kind::located, all_silences()};
@@ -272,6 +276,12 @@ public:
       if (have_previous && std::llabs(previous_time - middle) > kMinWindowGapUs)
         rate = clamp_rate((previous_byte - middle_byte) * 1e6 / double(previous_time - middle));
       predicted = middle_byte + double(target - middle) / 1e6 * rate;
+      if (open_silence_near(latest, target)) {
+        // Starts just before the silence, so the window reaches past its end.
+        const double start =
+            middle_byte + double(*latest.open_silence_start_us - middle) / 1e6 * rate;
+        predicted = start + double(window_bytes(false)) / 2 - kOpenSilenceLeadSeconds * rate;
+      }
       have_previous = true;
       previous_time = middle;
       previous_byte = middle_byte;
@@ -339,16 +349,22 @@ private:
     return base->second + double(target - base->first) / 1e6 * local_rate(target);
   }
 
-  // A silence within 0.6 s, or a window that covers the target.
+  static bool open_silence_near(const WindowResult &window, int64_t target) {
+    return window.open_silence_start_us &&
+           std::llabs(*window.open_silence_start_us - target) <= kGridHitUs;
+  }
+
+  // A silence within 0.6 s, or a window that covers the target. A window that
+  // stops inside a silence near the target says nothing about that silence.
   bool resolved(int64_t target) const {
-    for (const auto &window : decoded_) {
+    for (const auto &window : decoded_)
       for (int64_t silence : window.silences_us)
         if (std::llabs(silence - target) <= kGridHitUs)
           return true;
+    for (const auto &window : decoded_)
       if (window.first_us - kCoverToleranceUs <= target &&
-          target <= window.last_us + kCoverToleranceUs)
+          target <= window.last_us + kCoverToleranceUs && !open_silence_near(window, target))
         return true;
-    }
     return false;
   }
 

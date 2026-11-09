@@ -399,13 +399,79 @@ void walk_corrects_a_wrong_byte_prediction() {
   r.bytes_per_second = f.rate * 0.7;
   auto result = run(r, s);
   CHECK(result.has_end);
-  CHECK(result.end_us >= f.silences[2] - 50'000);
+  CHECK(std::llabs(result.end_us - f.silences[6]) < 50'000);
   // The first window of the +30 target lands 7 s early and is corrected.
   CHECK(s.calls.size() >= 2u);
   const auto first = double(s.calls[0].offset) + double(s.calls[0].count) / 2;
   const auto corrected = double(s.calls[1].offset) + double(s.calls[1].count) / 2;
   CHECK(std::fabs(first - double(f.byte(90))) > 4 * f.rate);
   CHECK(std::fabs(corrected - double(f.byte(90))) < 1.0 * f.rate);
+}
+
+void a_low_rate_estimate_still_reaches_the_last_silence() {
+  const auto &f = base();
+  Script s;
+  s.f = &f;
+  std::vector<int64_t> anchors{f.silences[0]};
+  auto r = request(f, anchors, f.silences[0], f.byte(60));
+  r.bytes_per_second = f.rate * 0.7;
+  r.search_effort = KIRINO_COMMERCIAL_SEARCH_THOROUGH;
+  auto result = run(r, s);
+  CHECK(result.has_end);
+  CHECK(std::llabs(result.end_us - f.silences[6]) < 50'000);
+}
+
+void window_ending_in_a_silence_reports_where_it_began() {
+  const auto &f = base();
+  // Cut inside the silence around 90 s.
+  std::optional<WindowResult> open;
+  for (double end = 89.6; end < 90.4 && !open; end += 0.02) {
+    auto window = decode_window(slice(f, 88, end - 88), kSid, kAudio, f.at(90));
+    CHECK(window.has_value());
+    if (window->open_silence_start_us && window->last_us > f.silences[2] - 200'000 &&
+        window->last_us < f.silences[2] + 400'000)
+      open = window;
+  }
+  CHECK(open.has_value());
+  CHECK(!has_near(open->silences_us, f.silences[2], 600'000));
+  CHECK(std::llabs(*open->open_silence_start_us - (f.silences[2] - S / 2)) < 50'000);
+  // A window past the end of the silence has closed it.
+  auto closed = decode_window(slice(f, 88, 4), kSid, kAudio, f.at(90));
+  CHECK(closed.has_value());
+  CHECK(!closed->open_silence_start_us);
+  CHECK(has_near(closed->silences_us, f.silences[2], 50'000));
+}
+
+void a_window_ending_in_a_silence_is_read_once_more() {
+  const auto &f = base();
+  Script s;
+  s.f = &f;
+  // Stop after the first target's reads, to count them.
+  s.override = [&](size_t call, uint64_t offset, size_t count, uint8_t *out, size_t *received) {
+    if (call == 2)
+      return KIRINO_IO_ERROR;
+    std::memcpy(out, f.bytes.data() + offset, count);
+    *received = count;
+    return KIRINO_OK;
+  };
+  std::vector<int64_t> anchors{f.silences[0]};
+  // The position's byte is early, so the first window stops inside the silence.
+  auto r = request(f, anchors, f.silences[0], f.byte(60) - uint64_t(0.8 * f.rate));
+  auto result = run(r, s);
+  CHECK_EQ(s.calls.size(), 3u);
+  CHECK(result.reason == KIRINO_WALK_READ_FAILED);
+  CHECK(result.has_end);
+  CHECK(std::llabs(result.end_us - f.silences[2]) < 50'000);
+  // The first window really stopped inside it, and the retry read only new bytes.
+  const auto &first = s.calls[0];
+  std::vector<uint8_t> held(f.bytes.begin() + int64_t(first.offset),
+                            f.bytes.begin() + int64_t(first.offset + first.count));
+  auto window = decode_window(held, kSid, kAudio, f.silences[2]);
+  CHECK(window.has_value());
+  CHECK(window->open_silence_start_us.has_value());
+  CHECK(!has_near(window->silences_us, f.silences[2], 600'000));
+  CHECK(window->last_us + 100'000 >= f.silences[2]);
+  CHECK(s.calls[1].offset >= first.offset + first.count);
 }
 
 void walk_gives_up_after_four_locate_attempts() {
@@ -804,6 +870,9 @@ int main() {
   RUN(reader_failure_is_read_failed);
   RUN(walk_reads_only_the_predicted_windows);
   RUN(walk_corrects_a_wrong_byte_prediction);
+  RUN(a_low_rate_estimate_still_reaches_the_last_silence);
+  RUN(window_ending_in_a_silence_reports_where_it_began);
+  RUN(a_window_ending_in_a_silence_is_read_once_more);
   RUN(walk_gives_up_after_four_locate_attempts);
   RUN(walk_reuses_a_cached_window);
   RUN(target_past_source_length_ends_the_walk);

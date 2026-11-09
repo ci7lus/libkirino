@@ -11,6 +11,8 @@ namespace kirino::commercial {
 struct WindowResult {
   int64_t first_us = 0, last_us = 0;
   std::vector<int64_t> silences_us;
+  // A quiet run still open at the window's end, whatever its length so far.
+  std::optional<int64_t> open_silence_start_us;
 };
 
 // Decodes a TS byte window, audio only. Times are moved to the value congruent

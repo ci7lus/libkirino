@@ -147,6 +147,11 @@ public:
     have_expected_ = true;
   }
 
+  std::optional<int64_t> open_silence_start() const {
+    std::lock_guard lock(mutex_);
+    return meter_.open_start_us();
+  }
+
   size_t anchors(int64_t position_us, int64_t *out, size_t capacity) const {
     std::lock_guard lock(mutex_);
     return history_.anchors(position_us, kAnchorWindowUs, out, capacity);

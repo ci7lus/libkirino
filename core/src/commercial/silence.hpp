@@ -32,6 +32,11 @@ public:
   // A seek: the open silence has no known end and is dropped.
   void begin_range();
 
+  // Start of the quiet run still open after the last window, of any length.
+  std::optional<int64_t> open_start_us() const {
+    return silent_ ? std::optional<int64_t>(begin_us_) : std::nullopt;
+  }
+
 private:
   std::optional<Silence> close();
   uint64_t range_ = 0;

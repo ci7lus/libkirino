@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""Writes an MPEG-2 TS with a commercial break and a JSON file of its silences.
+
+180 s: 60 s of tone, six 15 s tones with a 1 s silence at each join, 30 s of
+tone. The last segment also holds a 0.4 s silence off the 15 s grid. An existing
+output made by the same script and options is left in place.
+"""
+import argparse
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+
+PROGRAM_S = 60
+SPOT_S = 15
+SPOTS = 6
+TAIL_S = 30
+DURATION_S = PROGRAM_S + SPOT_S * SPOTS + TAIL_S
+JOINS_S = [PROGRAM_S + SPOT_S * n for n in range(SPOTS + 1)]
+SILENCE_S = 1.0
+OFF_GRID_SILENCE_S = (170.0, 170.4)
+PTS_PERIOD_TICKS = 1 << 33
+SERVICE_ID = 1
+VIDEO_PID = 0x100
+AUDIO_PID = 0x101
+SECOND_AUDIO_PID = 0x102
+PMT_PID = 0x1000
+
+
+def parse():
+    p = argparse.ArgumentParser()
+    p.add_argument("output", type=pathlib.Path)
+    p.add_argument("--pts-offset", type=int, default=0, help="90 kHz ticks added to every timestamp")
+    p.add_argument("--video-bitrate", type=int, default=1_000_000)
+    p.add_argument("--m2ts", action="store_true", help="192-byte packets")
+    p.add_argument("--second-audio", action="store_true", help="add a tone-only audio PID")
+    return p.parse_args()
+
+
+def tone_expression():
+    # A silence is 1 s centered on each join; each segment has its own pitch.
+    begin = JOINS_S[0] - SILENCE_S / 2
+    end = JOINS_S[-1] + SILENCE_S / 2
+    pitch = f"440+110*max(0,floor((t-{PROGRAM_S})/{SPOT_S})+1)"
+    silent = f"between(t,{begin},{end})*lt(mod(t-{begin},{SPOT_S}),{SILENCE_S})"
+    off_grid = f"between(t,{OFF_GRID_SILENCE_S[0]},{OFF_GRID_SILENCE_S[1]})"
+    return f"0.25*sin(2*PI*({pitch})*t)*if({silent}+{off_grid},0,1)"
+
+
+def run(command):
+    subprocess.run(command, check=True, stdin=subprocess.DEVNULL)
+
+
+def first_audio_packet(path):
+    out = subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_packets", "-select_streams", "a:0",
+        "-read_intervals", "%+#1", "-of", "json", str(path)],
+        stdin=subprocess.DEVNULL)
+    packet = json.loads(out)["packets"][0]
+    return int(packet["pts"]), int(packet["pos"])
+
+
+def to_m2ts(path):
+    # A 4-byte timestamp field before each packet; demuxers read it as padding.
+    data = path.read_bytes()
+    out = bytearray(len(data) // 188 * 192)
+    for n in range(len(data) // 188):
+        out[n * 192 + 4:n * 192 + 192] = data[n * 188:n * 188 + 188]
+    path.write_bytes(out)
+
+
+def main():
+    args = parse()
+    source = pathlib.Path(__file__).read_bytes()
+    stamp = hashlib.sha256(source).hexdigest()
+    settings = {"pts_offset": args.pts_offset, "video_bitrate": args.video_bitrate,
+                "m2ts": args.m2ts, "second_audio": args.second_audio}
+    meta = args.output.with_suffix(".json")
+    if args.output.exists() and meta.exists():
+        try:
+            known = json.loads(meta.read_text())
+        except json.JSONDecodeError:
+            known = {}
+        if known.get("script") == stamp and known.get("settings") == settings:
+            return
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = args.output.with_name(args.output.name + ".partial")
+    tone = tone_expression()
+    filters = [f"aevalsrc='{tone}|{tone}':s=48000:d={DURATION_S}[a]"]
+    maps = ["-map", "0:v", "-map", "[a]"]
+    if args.second_audio:
+        filters.append(f"aevalsrc='0.25*sin(2*PI*1000*t)|0.25*sin(2*PI*1000*t)':s=48000:d={DURATION_S}[b]")
+        maps += ["-map", "[b]"]
+    mux_rate = int(args.video_bitrate * 1.1) + 1_000_000
+    command = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+               "-f", "lavfi", "-i", f"testsrc2=s=320x240:r=30000/1001:d={DURATION_S}",
+               "-filter_complex", ";".join(filters), *maps,
+               "-c:v", "mpeg2video", "-b:v", str(args.video_bitrate),
+               "-maxrate", str(args.video_bitrate), "-bufsize", str(args.video_bitrate // 2),
+               "-g", "15",
+               "-c:a", "aac", "-b:a", "192k",
+               "-f", "mpegts", "-muxrate", str(mux_rate),
+               "-mpegts_service_id", str(SERVICE_ID), "-mpegts_pmt_start_pid", str(PMT_PID),
+               "-mpegts_start_pid", str(VIDEO_PID)]
+    if args.pts_offset:
+        command += ["-output_ts_offset", f"{args.pts_offset / 90000:.6f}"]
+    command.append(str(temporary))
+    run(command)
+    first_pts, first_pos = first_audio_packet(temporary)
+    if args.m2ts:
+        first_pos = first_pos // 188 * 192
+        to_m2ts(temporary)
+    temporary.rename(args.output)
+    base_us = first_pts * 1_000_000 // 90000
+    meta.write_text(json.dumps({
+        "script": stamp,
+        "settings": settings,
+        "service_id": SERVICE_ID,
+        "audio_pid": AUDIO_PID,
+        "second_audio_pid": SECOND_AUDIO_PID if args.second_audio else None,
+        "video_pid": VIDEO_PID,
+        "pmt_pid": PMT_PID,
+        "duration_s": DURATION_S,
+        "packet_size": 192 if args.m2ts else 188,
+        "size": args.output.stat().st_size,
+        "first_audio_pts_ticks": first_pts,
+        "first_audio_pos": first_pos,
+        "silence_centers_us": [j * 1_000_000 + base_us for j in JOINS_S],
+        "off_grid_silence_us": [int(v * 1_000_000) + base_us for v in OFF_GRID_SILENCE_S],
+        "pts_period_ticks": PTS_PERIOD_TICKS,
+    }, indent=1) + "\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

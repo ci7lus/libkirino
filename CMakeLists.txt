@@ -322,7 +322,7 @@ endforeach()
 unset(aribcaption_DIR CACHE)
 find_package(aribcaption CONFIG REQUIRED PATHS "${KIRINO_DEPS_PREFIX}/lib/cmake/aribcaption" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
 add_library(kirino_core SHARED
-  core/src/analysis/media_inspector.cpp core/src/timing/duration_probe.cpp core/src/timing/seek_rate.cpp core/src/api/demux_api.cpp core/src/api/decode_api.cpp core/src/api/caption_api.cpp core/src/catalog/media_catalog.cpp core/src/io/source.cpp core/src/demux/byte_seek.cpp core/src/demux/ffmpeg_demux.cpp core/src/demux/run_binding.cpp core/src/decode/video_decoder.cpp core/src/decode/audio_decoder.cpp core/src/decode/multichannel_audio.cpp core/src/commercial/silence.cpp core/src/commercial/grid_walk.cpp core/src/api/commercial_api.cpp)
+  core/src/analysis/media_inspector.cpp core/src/timing/duration_probe.cpp core/src/timing/seek_rate.cpp core/src/api/demux_api.cpp core/src/api/decode_api.cpp core/src/api/caption_api.cpp core/src/catalog/media_catalog.cpp core/src/io/source.cpp core/src/demux/byte_seek.cpp core/src/demux/ffmpeg_demux.cpp core/src/demux/run_binding.cpp core/src/decode/video_decoder.cpp core/src/decode/audio_decoder.cpp core/src/decode/multichannel_audio.cpp core/src/commercial/silence.cpp core/src/commercial/grid_walk.cpp core/src/commercial/probe.cpp core/src/api/commercial_api.cpp)
 target_include_directories(kirino_core PUBLIC core/include PRIVATE core/src)
 target_sources(kirino_core PRIVATE core/src/decode/video_budget.cpp core/src/decode/video_storage.cpp)
 target_sources(kirino_core PRIVATE core/src/mmt/initialization.cpp core/src/mmt/latm.cpp core/src/mmt/index.cpp core/src/mmt/resume.cpp core/src/mmt/duration.cpp core/src/caption/caption_stream.cpp core/src/caption/caption_renderer.cpp core/src/caption/caption_snapshot.cpp core/src/caption/caption_timing.cpp core/src/demux/header_inspection.cpp core/src/demux/mmt_demux.cpp)
@@ -421,6 +421,34 @@ if(BUILD_TESTING)
   target_link_libraries(commercial_walker_tests PRIVATE kirino_core)
   add_test(NAME commercial_walker COMMAND commercial_walker_tests)
   set_tests_properties(commercial_walker PROPERTIES TIMEOUT 30)
+  set(commercial_fixture_script "${CMAKE_SOURCE_DIR}/tests/probes/make_commercial_fixture.py")
+  set(commercial_fixture_dir "${CMAKE_SOURCE_DIR}/.local/build")
+  foreach(variant IN ITEMS
+      "grid|commercial-grid.ts|"
+      "wrap|commercial-grid-wrap.ts|--pts-offset;8581834592"
+      "30mbps|commercial-grid-30mbps.ts|--video-bitrate;30000000"
+      "m2ts|commercial-grid-m2ts.ts|--m2ts"
+      "two_audio|commercial-grid-two-audio.ts|--second-audio")
+    string(REPLACE "|" ";" fields "${variant}")
+    list(GET fields 0 variant_name)
+    list(GET fields 1 variant_file)
+    list(LENGTH fields field_count)
+    set(variant_options "")
+    if(field_count GREATER 2)
+      list(SUBLIST fields 2 -1 variant_options)
+    endif()
+    add_test(NAME commercial_fixture_${variant_name}
+      COMMAND "${Python3_EXECUTABLE}" "${commercial_fixture_script}"
+              "${commercial_fixture_dir}/${variant_file}" ${variant_options})
+    set_tests_properties(commercial_fixture_${variant_name} PROPERTIES
+      FIXTURES_SETUP commercial_fixtures TIMEOUT 300)
+  endforeach()
+  add_executable(commercial_probe_tests tests/core/commercial_probe_tests.cpp)
+  target_include_directories(commercial_probe_tests PRIVATE tests/support core/src)
+  target_compile_definitions(commercial_probe_tests PRIVATE KIRINO_TEST_ROOT="${CMAKE_SOURCE_DIR}")
+  target_link_libraries(commercial_probe_tests PRIVATE kirino_core kirino_analysis FFmpeg::avcodec FFmpeg::avformat)
+  add_test(NAME commercial_probe COMMAND commercial_probe_tests)
+  set_tests_properties(commercial_probe PROPERTIES FIXTURES_REQUIRED commercial_fixtures TIMEOUT 300)
   add_executable(seek_rate_tests tests/core/seek_rate_tests.cpp)
   target_include_directories(seek_rate_tests PRIVATE tests/support core/src)
   target_link_libraries(seek_rate_tests PRIVATE kirino_core)

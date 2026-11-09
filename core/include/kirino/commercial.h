@@ -21,6 +21,57 @@ void kirino_commercial_detector_feed_audio(KirinoCommercialDetector *, const Kir
 /* Newest first, at most 45 s before position_us. Returns the count written. */
 size_t kirino_commercial_detector_anchors(const KirinoCommercialDetector *, int64_t position_us,
                                           int64_t *out, size_t capacity);
+
+typedef struct {
+  void *context;
+  /* Blocking. Fills out and sets *received. A different total length returns
+   * KIRINO_SOURCE_CHANGED. Cancellation returns KIRINO_CANCELLED. */
+  KirinoStatus (*read)(void *context, uint64_t offset, size_t count, uint8_t *out,
+                       size_t *received);
+} KirinoCommercialReader;
+
+typedef enum {
+  KIRINO_COMMERCIAL_SEARCH_ECONOMICAL,
+  KIRINO_COMMERCIAL_SEARCH_THOROUGH
+} KirinoCommercialSearchEffort;
+
+typedef enum {
+  KIRINO_WALK_GRID_ENDED,
+  KIRINO_WALK_BUDGET_EXHAUSTED,
+  KIRINO_WALK_SOURCE_ENDED,
+  KIRINO_WALK_READ_FAILED,
+  KIRINO_WALK_SOURCE_CHANGED,
+  KIRINO_WALK_CANCELLED
+} KirinoCommercialWalkReason;
+
+typedef struct {
+  const int64_t *anchors_us;
+  size_t anchor_count;
+  int64_t position_us;
+  uint64_t position_byte;
+  double bytes_per_second;
+  uint64_t source_length;
+  uint16_t ts_service_id; /* Resolved, because a new demux has a new identity. */
+  uint16_t audio_pid;     /* The selected audio track. */
+  KirinoCommercialSearchEffort search_effort;
+  uint32_t probe_window_ms; /* 1500...4000 */
+} KirinoCommercialWalkRequest;
+
+typedef struct {
+  bool has_end;
+  int64_t end_us;
+  bool has_end_byte;
+  uint64_t end_byte;
+  KirinoCommercialWalkReason reason;
+  uint32_t reads;
+  uint64_t bytes;
+} KirinoCommercialWalkResult;
+
+/* Finds where a commercial break ends with few bounded reads of TS audio.
+ * Blocks in reader->read. KIRINO_UNSUPPORTED for a probe window outside
+ * 1500...4000 ms or an unknown search effort. */
+KirinoStatus kirino_commercial_walk(const KirinoCommercialWalkRequest *,
+                                    const KirinoCommercialReader *, KirinoCommercialWalkResult *);
 #ifdef __cplusplus
 }
 #endif

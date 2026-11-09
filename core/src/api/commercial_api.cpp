@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "api/status_boundary.hpp"
 #include "commercial/detector.hpp"
+#include "commercial/probe.hpp"
+#include <cmath>
 #include <memory>
 using kirino::api::boundary;
 
@@ -46,5 +48,25 @@ size_t kirino_commercial_detector_anchors(const KirinoCommercialDetector *d, int
   if (!d || !out)
     return 0;
   return d->detector.anchors(position_us, out, capacity);
+}
+
+KirinoStatus kirino_commercial_walk(const KirinoCommercialWalkRequest *request,
+                                    const KirinoCommercialReader *reader,
+                                    KirinoCommercialWalkResult *result) {
+  if (!request || !reader || !reader->read || !result)
+    return KIRINO_INVALID_DATA;
+  *result = {};
+  if (request->probe_window_ms < 1500 || request->probe_window_ms > 4000 ||
+      (request->search_effort != KIRINO_COMMERCIAL_SEARCH_ECONOMICAL &&
+       request->search_effort != KIRINO_COMMERCIAL_SEARCH_THOROUGH))
+    return KIRINO_UNSUPPORTED;
+  if ((!request->anchors_us && request->anchor_count) || request->source_length == 0 ||
+      !std::isfinite(request->bytes_per_second) || request->bytes_per_second <= 0 ||
+      request->bytes_per_second > 1e12)
+    return KIRINO_INVALID_DATA;
+  return boundary([&] {
+    kirino::commercial::run_walk(*request, *reader, *result);
+    return KIRINO_OK;
+  });
 }
 }

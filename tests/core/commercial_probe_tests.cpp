@@ -759,6 +759,93 @@ void budget_stops_at_256_mib() {
   CHECK_EQ(result.bytes, 3u * 80 * 1024 * 1024);
 }
 
+// Anchors whose +30 s targets are silence-free and located on their only read.
+// The first read is 2 s and the seven after it 1.5 s, so against position 61.5
+// they spend 12.5 s of the 15 s floor. Each +15 s target is behind the position.
+std::vector<int64_t> anchors_spending_the_limit(const Fixture &f) {
+  std::vector<int64_t> anchors{f.at(62.5) - 30 * S};
+  for (int n = 64; n <= 70; ++n)
+    anchors.push_back(f.at(n) - 30 * S);
+  return anchors;
+}
+
+void a_silence_retry_is_not_refused_by_the_transfer_limit() {
+  const auto &f = base();
+  Script s;
+  s.f = &f;
+  // Stop after the retry, so that the walk does not go on to the next target.
+  s.override = [&](size_t call, uint64_t offset, size_t count, uint8_t *out, size_t *received) {
+    if (call == 10)
+      return KIRINO_IO_ERROR;
+    std::memcpy(out, f.bytes.data() + offset, count);
+    *received = count;
+    return KIRINO_OK;
+  };
+  auto anchors = anchors_spending_the_limit(f);
+  // The 1.5 s window around this target ends inside the silence of 74.5 to 75.5.
+  const int64_t target = f.at(74.45);
+  anchors.push_back(target - 30 * S);
+  auto r = request(f, anchors, f.at(61.5), f.byte(61.5));
+  auto result = run(r, s);
+  CHECK_EQ(s.calls.size(), 11u);
+  CHECK(result.reason == KIRINO_WALK_READ_FAILED);
+  CHECK(result.has_end);
+  CHECK(std::llabs(result.end_us - f.silences[1]) < 50'000);
+  // The retry read only new bytes, and those bytes pass the transfer limit.
+  CHECK(s.calls[9].offset >= s.calls[8].offset + s.calls[8].count);
+  uint64_t through_retry = 0;
+  for (size_t n = 0; n < 10; ++n)
+    through_retry += s.calls[n].count;
+  CHECK(through_retry > uint64_t(15 * f.rate));
+  CHECK(s.calls[9].offset + s.calls[9].count - r.position_byte < uint64_t(15 * f.rate));
+}
+
+void a_prediction_retry_is_still_limited() {
+  const auto &f = base();
+  Script s;
+  s.f = &f;
+  // The window for the last target holds earlier media and no silence.
+  s.override = [&](size_t call, uint64_t offset, size_t count, uint8_t *out, size_t *received) {
+    const uint64_t from = call == 8 ? f.byte(69.5) - count / 2 : offset;
+    std::memcpy(out, f.bytes.data() + from, count);
+    *received = count;
+    return KIRINO_OK;
+  };
+  auto anchors = anchors_spending_the_limit(f);
+  anchors.push_back(f.at(71) - 30 * S);
+  auto r = request(f, anchors, f.at(61.5), f.byte(61.5));
+  auto result = run(r, s);
+  CHECK(result.reason == KIRINO_WALK_BUDGET_EXHAUSTED);
+  CHECK(!result.has_end);
+  CHECK_EQ(s.calls.size(), 9u);
+}
+
+void a_silence_retry_still_counts_toward_the_read_budget() {
+  const auto &f = base();
+  Script s;
+  s.f = &f;
+  // The 64th window ends inside the silence of 59.5 to 60.5, and every later
+  // target is at or past that silence, so its retry would be the 65th read.
+  s.override = [&](size_t call, uint64_t offset, size_t count, uint8_t *out, size_t *received) {
+    const uint64_t from = call == 63 ? f.byte(60.1) - count : offset;
+    std::memcpy(out, f.bytes.data() + from, count);
+    *received = count;
+    return KIRINO_OK;
+  };
+  // A first target far ahead keeps the transfer limit out of reach.
+  std::vector<int64_t> anchors{f.at(162) - 30 * S};
+  for (int n = 3; n <= 56; ++n)
+    anchors.push_back(f.at(n) - 30 * S);
+  for (int n = 62; n <= 72; ++n)
+    anchors.push_back(f.at(n) - 30 * S);
+  auto r = request(f, anchors, f.at(2), f.byte(2));
+  auto result = run(r, s);
+  CHECK(result.reason == KIRINO_WALK_BUDGET_EXHAUSTED);
+  CHECK_EQ(result.reads, 64u);
+  CHECK_EQ(s.calls.size(), 64u);
+  CHECK(!result.has_end);
+}
+
 void a_retry_requests_only_bytes_it_does_not_hold() {
   const auto &f = base();
   Script s;
@@ -1087,6 +1174,9 @@ int main() {
   RUN(target_past_source_length_ends_the_walk);
   RUN(budget_stops_at_64_reads);
   RUN(budget_stops_at_256_mib);
+  RUN(a_silence_retry_is_not_refused_by_the_transfer_limit);
+  RUN(a_prediction_retry_is_still_limited);
+  RUN(a_silence_retry_still_counts_toward_the_read_budget);
   RUN(a_retry_requests_only_bytes_it_does_not_hold);
   RUN(a_second_miss_uses_the_rate_between_two_windows);
   RUN(walk_never_exceeds_a_continuous_read);

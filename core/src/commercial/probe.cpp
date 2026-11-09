@@ -256,6 +256,7 @@ public:
     bool have_previous = false;
     int64_t previous_time = 0;
     double previous_byte = 0;
+    bool finishes_silence = false;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
       if (predicted >= double(request_.source_length))
         return finish({Kind::ended, {}});
@@ -263,7 +264,7 @@ public:
       const double half = double(count_max) / 2;
       const uint64_t offset = predicted > half ? uint64_t(predicted - half) : 0;
       const uint64_t count = std::min(count_max, request_.source_length - offset);
-      if (auto stop = fetch(offset, count, held))
+      if (auto stop = fetch(offset, count, held, finishes_silence))
         return finish(*std::move(stop));
       const auto bytes = assemble(held, offset, count);
       auto window = decode_window(bytes, request_.ts_service_id, request_.audio_pid, target);
@@ -283,6 +284,7 @@ public:
         rate = clamp_rate((previous_byte - middle_byte) * 1e6 / double(previous_time - middle));
       predicted = middle_byte + double(target - middle) / 1e6 * rate;
       const double half_window = double(window_bytes(false)) / 2;
+      finishes_silence = open_tail_near(latest, target) || open_head_near(latest, target);
       if (open_tail_near(latest, target)) {
         // Starts just before the silence, so the window reaches past its end.
         const double start =
@@ -395,7 +397,8 @@ private:
 
   // Reads the parts of [offset, offset + count) that are not held yet.
   std::optional<ProbeOutcome> fetch(uint64_t offset, uint64_t count,
-                                    std::map<uint64_t, std::vector<uint8_t>> &held) {
+                                    std::map<uint64_t, std::vector<uint8_t>> &held,
+                                    bool finishes_silence) {
     const uint64_t end = offset + count;
     uint64_t at = offset;
     while (at < end) {
@@ -408,7 +411,7 @@ private:
         }
       }
       const uint64_t gap_end = chunk == held.end() ? end : std::min(end, chunk->first);
-      auto stop = read(at, gap_end - at, held);
+      auto stop = read(at, gap_end - at, held, finishes_silence);
       if (stop)
         return stop;
       at = gap_end;
@@ -416,14 +419,17 @@ private:
     return std::nullopt;
   }
 
+  // A retry for a silence a window cut is exempt from the transfer limit only:
+  // the silence is already in hand, and the read and byte budgets still apply.
   std::optional<ProbeOutcome> read(uint64_t offset, uint64_t count,
-                                   std::map<uint64_t, std::vector<uint8_t>> &held) {
+                                   std::map<uint64_t, std::vector<uint8_t>> &held,
+                                   bool finishes_silence) {
     furthest_ = std::max(furthest_, offset + count);
     const uint64_t distance =
         furthest_ > request_.position_byte ? furthest_ - request_.position_byte : 0;
     const uint64_t floor = uint64_t(kTransferFloorSeconds * request_.bytes_per_second);
     if (reads_ >= kMaxReads || bytes_ + count > kMaxBytes ||
-        bytes_ + count > std::max(distance, floor))
+        (!finishes_silence && bytes_ + count > std::max(distance, floor)))
       return ProbeOutcome{Kind::budget_exhausted, {}};
     ++reads_;
     bytes_ += count;

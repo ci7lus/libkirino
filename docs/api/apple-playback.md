@@ -237,6 +237,10 @@ if case .skipped = result.outcome, let target = result.target {
 try await session.undoCommercialSkip()
 ```
 すでに再生でデコードした無音区間を基に15秒間隔の候補をたどり、上限内で音声を調べます。  
+`capabilities.commercialSkip`はソースについての機能です。  
+有限かつシークでき、長さが既知でメディアの時間軸が連続したMPEG-2 TSでは`.available`、MMTでは`.unsupported`になります。  
+利用できない場合や音声トラックを選択していない場合、`skipCommercial`は`PlaybackFailure.unsupported`を投げます。音声トラックを選択しているかは、機能の利用可否の判定に含まれません。  
+スキップを開始する前に後続のシークや一時停止の要求があった場合は`PlaybackFailure.cancelled`を投げます。  
 準備完了、再生中、一時停止中、バッファリング中はスキップを開始できます。別のシーク中は開始できません。  
 自動設定ではネットワークソースに`.economical`、ファイルに`.thorough`を使います。  
 `.thorough`は直近の無音をすべて試し、+60秒と+45秒の位置も調べます。60秒のCMにも追従できますが、読み取りが増えます。  
@@ -246,8 +250,10 @@ try await session.undoCommercialSkip()
 | 結果 | 意味 |
 | --- | --- |
 | `.skipped(reason:)` | 移動しました。`reason`は探索の終了理由で、`gridEnded`、`budgetExhausted`、`readFailed`、`sourceEnded`のいずれかです。移動に失敗した場合も、`target`のない`.skipped(.readFailed)`になります。 |
+| `.noBreakFound` | 現在位置より先に無音がない、再生時間20秒以内に無音が見つからない、または停止中で直近の無音がありません。シークしません。 |
 | `.passed` | 探索中に再生が移動先に達しました。シークしません。 |
 | `.sourceChanged` | 調査時の応答の合計長が変わりました。シークしません。 |
+| `.cancelled` | 探索中にユーザーがシークした、音声割り込みや経路の拒否を含む理由で一時停止した、`stop`した、トラックを変更した、ソースエラーが起きた、または移動中に別の操作が優先されました。移動しません。 |
 
 `origin`は操作時の視聴位置、`target`は移動した位置で、どちらもメディア時刻です。移動しなかった場合、`target`はnilです。  
 `readFailed`、`budgetExhausted`、`sourceEnded`で探索を終了すると、現在位置より先で最後に確認できた無音へ移動します。スキップでソースの末尾にシークすることはありません。  
@@ -255,6 +261,7 @@ try await session.undoCommercialSkip()
 再生が20秒進んでも無音がなければ`.noBreakFound`を報告します。  
 スキップ中に次のスキップを要求すると`PlaybackFailure.invalidState`を投げます。  
 `PlaybackEvent.commercialSkip`は`.started(automatic:)`と`.finished(result)`を通知します。  
+ほかの操作で移動が成立しなければ、取り消せる状態を維持します。  
 
 <a name="explicit-dvr-playback-and-live-return"></a>
 

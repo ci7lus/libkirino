@@ -6,12 +6,12 @@
 #include <vector>
 
 namespace kirino::commercial {
-inline constexpr int64_t kWindowUs = 20000;
+inline constexpr int64_t kWindowUs = 5000;
 // -55 dBFS, 10^(-55/20).
 inline constexpr float kSilentPeak = 0.0017783f;
-// Seven 20 ms windows: a 0.15 s silence always covers this many whole windows
-// when it lines up with them, and a tone's edge only costs a window at each end.
-inline constexpr size_t kMinSilentWindows = 7;
+// 29 whole 5 ms windows: a 150 ms silence covers at least this many at any
+// phase against the window grid, and a 140 ms silence never does.
+inline constexpr size_t kMinSilentWindows = 29;
 inline constexpr int64_t kMaxGapUs = 40000;
 inline constexpr int64_t kHistoryUs = 120'000'000;
 inline constexpr int64_t kDuplicateUs = 20000;
@@ -22,7 +22,7 @@ struct Silence {
   uint64_t range; // Silences of different ranges are not linked.
 };
 
-// Turns window peaks into silences. Windows are 20 ms of the loudest channel.
+// Turns window peaks into silences. Windows are 5 ms of the loudest channel.
 class SilenceMeter {
 public:
   // Windows are contiguous from start_us. Returns the silence that ended in

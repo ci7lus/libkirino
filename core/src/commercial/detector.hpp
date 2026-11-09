@@ -93,7 +93,7 @@ public:
 
   void feed_audio(const KirinoFrameView &f) {
     if (f.kind != KIRINO_MEDIA_AUDIO || !f.pts.valid || f.pts.timescale <= 0 ||
-        f.sample_format == KIRINO_SAMPLE_UNKNOWN || f.sample_rate < 50 || f.channels <= 0 ||
+        f.sample_format == KIRINO_SAMPLE_UNKNOWN || f.sample_rate < 200 || f.channels <= 0 ||
         f.sample_count <= 0 || !f.planes)
       return;
     int64_t pts_us = 0;
@@ -125,7 +125,7 @@ public:
       if (!f.planes[n].data || f.planes[n].size < need)
         return;
     std::lock_guard lock(mutex_);
-    const size_t window = size_t(f.sample_rate / 50);
+    const size_t window = size_t(f.sample_rate / 200);
     if (filled_ && (f.sample_rate != rate_ || !have_expected_ ||
                     std::llabs(pts_us - expected_us_) > kMaxGapUs))
       drop_window();
@@ -161,7 +161,7 @@ private:
   mutable std::mutex mutex_;
   SilenceMeter meter_;
   SilenceHistory history_;
-  // The 20 ms window being filled, possibly across frames.
+  // The 5 ms window being filled, possibly across frames.
   size_t filled_ = 0;
   float peak_ = 0;
   int64_t window_start_us_ = 0;

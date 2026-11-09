@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "check.hpp"
 #include "commercial/silence.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -114,7 +115,39 @@ size_t anchors_after(int silence_ms, double silence_dbfs,
   feed_segments(d, at, {{1000, -20}, {silence_ms, silence_dbfs}, {1000, -20}}, format, planar);
   return anchors(d, at).size();
 }
+
+// A silence of silence_us starting phase_us after a 5 ms grid line, fed in
+// frames of frame_samples (1024 is an AAC frame).
+size_t anchors_at_phase(int64_t silence_us, int64_t phase_us, size_t frame_samples) {
+  Detector d;
+  const int64_t loud_us = 1'000'000 + phase_us, total_us = loud_us + silence_us + 1'000'000;
+  const size_t total = size_t(total_us * kRate / 1'000'000);
+  std::vector<float> all(total);
+  const size_t from = size_t(loud_us * kRate / 1'000'000),
+               to = size_t((loud_us + silence_us) * kRate / 1'000'000);
+  auto loud = tone(total, -20), quiet = tone(total, -60);
+  for (size_t n = 0; n < total; ++n)
+    all[n] = n >= from && n < to ? quiet[n] : loud[n];
+  for (size_t at = 0; at < total; at += frame_samples) {
+    auto end = std::min(total, at + frame_samples);
+    auto frame = make(int64_t(at) * 1'000'000 / kRate, {{all.begin() + at, all.begin() + end}});
+    kirino_commercial_detector_feed_audio(d.raw, &frame->view);
+  }
+  return anchors(d, total_us).size();
+}
 } // namespace
+
+void silence_of_150ms_is_found_at_every_phase() {
+  for (int64_t phase_ms = 0; phase_ms < 5; ++phase_ms)
+    for (size_t frame : {size_t(480), size_t(1024)})
+      CHECK_EQ(anchors_at_phase(150000, phase_ms * 1000, frame), 1u);
+}
+
+void silence_of_140ms_is_rejected_at_every_phase() {
+  for (int64_t phase_ms = 0; phase_ms < 5; ++phase_ms)
+    for (size_t frame : {size_t(480), size_t(1024)})
+      CHECK_EQ(anchors_at_phase(140000, phase_ms * 1000, frame), 0u);
+}
 
 void silence_of_150ms_is_reported_at_its_center() {
   Detector d;
@@ -280,6 +313,8 @@ void reset_clears_anchors() {
 int main() {
   try {
     silence_of_150ms_is_reported_at_its_center();
+    silence_of_150ms_is_found_at_every_phase();
+    silence_of_140ms_is_rejected_at_every_phase();
     silence_of_100ms_is_not_reported();
     threshold_is_minus_55_dbfs();
     one_loud_channel_prevents_silence();

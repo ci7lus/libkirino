@@ -163,13 +163,13 @@ final class CommercialSkipTests: XCTestCase {
     XCTAssertNil(result.target, file: file, line: line)
   }
 
-  func testSkipLandsHalfASecondBeforeTheBreakEnd() async throws {
+  func testSkipLandsOneSecondBeforeTheBreakEnd() async throws {
     let rig = try await rig()
     try await hear(rig)
     let result = try await rig.session.skipCommercial()
     guard case .skipped = result.outcome else { return XCTFail("\(result)") }
     let target = try XCTUnwrap(result.target).cmTime.seconds
-    XCTAssertEqual(target, rig.lastCenter - 0.5, accuracy: 0.1, "target \(target)")
+    XCTAssertEqual(target, rig.lastCenter - 1.0, accuracy: 0.1, "target \(target)")
   }
   func testSkipReadsLessThanTheBreak() async throws {
     let rig = try await rig()
@@ -593,7 +593,7 @@ final class CommercialSkipTests: XCTestCase {
       let result = try await rig.session.skipCommercial()
       XCTAssertEqual(result.outcome, .skipped(reason: .readFailed))
       let target = try XCTUnwrap(result.target).cmTime.seconds
-      XCTAssertEqual(target, rig.firstCenter + 30 - 0.5, accuracy: 0.1)
+      XCTAssertEqual(target, rig.firstCenter + 30 - 1.0, accuracy: 0.1)
       await rig.session.stop()
     }
     let rig = try await rig()
@@ -624,7 +624,7 @@ final class CommercialSkipTests: XCTestCase {
     let result = try await rig.session.skipCommercial()
     let target = try XCTUnwrap(result.target).cmTime.seconds
     XCTAssertLessThanOrEqual(target, rig.lastCenter)
-    XCTAssertEqual(target, rig.lastCenter - 0.5, accuracy: 0.1)
+    XCTAssertEqual(target, rig.lastCenter - 1.0, accuracy: 0.1)
   }
   func testUndoReturnsToOrigin() async throws {
     let rig = try await rig()
@@ -780,10 +780,10 @@ final class CommercialSkipTests: XCTestCase {
         XCTAssertNil(landing, line: line)
       }
     }
-    expect(KIRINO_WALK_GRID_ENDED, end: 160, target: 159.5)
-    expect(KIRINO_WALK_BUDGET_EXHAUSTED, end: 160, target: 159.5)
-    expect(KIRINO_WALK_READ_FAILED, end: 160, target: 159.5)
-    expect(KIRINO_WALK_SOURCE_ENDED, end: 160, target: 159.5)
+    expect(KIRINO_WALK_GRID_ENDED, end: 160, target: 159)
+    expect(KIRINO_WALK_BUDGET_EXHAUSTED, end: 160, target: 159)
+    expect(KIRINO_WALK_READ_FAILED, end: 160, target: 159)
+    expect(KIRINO_WALK_SOURCE_ENDED, end: 160, target: 159)
     expect(KIRINO_WALK_GRID_ENDED, end: nil, target: nil)
     expect(KIRINO_WALK_BUDGET_EXHAUSTED, end: nil, target: nil)
     expect(KIRINO_WALK_READ_FAILED, end: 90, target: nil)

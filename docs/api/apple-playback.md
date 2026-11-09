@@ -236,6 +236,8 @@ if case .skipped = result.outcome, let target = result.target {
 }
 try await session.undoCommercialSkip()
 ```
+
+`skipCommercial`はCM区間の終了位置を探し、その1秒前に移動します。  
 すでに再生でデコードした無音区間を基に15秒間隔の候補をたどり、上限内で音声を調べます。  
 `capabilities.commercialSkip`はソースについての機能です。  
 有限かつシークでき、長さが既知でメディアの時間軸が連続したMPEG-2 TSでは`.available`、MMTでは`.unsupported`になります。  

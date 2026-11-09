@@ -60,8 +60,8 @@ struct CommercialSkipUndo: Sendable, Equatable {
 }
 
 enum CommercialSkipLanding {
-  /// A landing sits half a second before the end the walk found.
-  static let marginMicroseconds: Int64 = 500_000
+  /// A landing sits one second before the end the walk found, so the viewer sees the commercial finish.
+  static let marginMicroseconds: Int64 = 1_000_000
   /// The time to land at, or nil when the walk gives no landing: no silence
   /// past the position, a changed source, or a cancelled walk.
   static func target(walk: KirinoCommercialWalkResult, position: PlaybackTime) -> PlaybackTime? {

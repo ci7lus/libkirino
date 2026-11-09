@@ -172,6 +172,8 @@ final class PreparedSource: @unchecked Sendable {
   private let connectionTimeout: TimeInterval
   private let capacity: Int
   private let sharedLive: LiveInputSession?
+  private var liveReader: SharedLiveInput?
+  var liveReaderFellBehind: Bool { lock.withLock { liveReader?.fellBehind ?? false } }
   private let bufferingRequired: Bool
   #if DEBUG
     func diagnosticSnapshot() -> InputDiagnosticSnapshot {
@@ -427,6 +429,7 @@ final class PreparedSource: @unchecked Sendable {
           retainedOrigin = nil
           retainedTimeline = nil
         }
+        liveReader = lease.driver
         identity = lease.identity
         connection = lease.connectionRevision
         latestFormat = nil

@@ -4005,6 +4005,36 @@ public actor PlaybackSession {
     wake.signal()
   }
 
+  /// A live reader that fell behind has lost its place in the broadcast. Crossing the hole
+  /// would leave samples ahead of the clock and stop the reader again, so playback restarts
+  /// at the live position with a new clock.
+  private func rejoinLive() {
+    report(
+      PlaybackDiagnostic(
+        code: Int32(KIRINO_IO_ERROR.rawValue), recoverable: true,
+        origin: .workerStep, context: .init(generation: generation)))
+    let id = UUID()
+    let task = Task<Void, Error> { [weak self] in
+      guard let self else { return }
+      await self.pauseLive()
+      do { try await self.reconnectLive() } catch {
+        if error as? PlaybackFailure != .cancelled {
+          await self.failRejoin(error as? PlaybackFailure ?? .failed(code: -1))
+        }
+        throw error
+      }
+    }
+    liveReconnect = (id, task)
+    Task { [weak self] in
+      _ = try? await task.value
+      await self?.finishRejoin(id)
+    }
+  }
+  private func failRejoin(_ failure: PlaybackFailure) { fail(failure) }
+  private func finishRejoin(_ id: UUID) {
+    if liveReconnect?.id == id { liveReconnect = nil }
+  }
+
   private func cancelReconnect(_ token: UInt64) async {
     guard token == generation else { return }
     await pause()
@@ -4564,7 +4594,11 @@ public actor PlaybackSession {
     case .diagnostic(let diagnostic, _):
       report(diagnostic)
     case .failed(let failure, _, let diagnostic, let worker):
-      if seeking == nil, failure == .failed(code: 6), !pending.isEmpty || lastEnd.isNumeric {
+      if seeking == nil, commandIntent == .playing, livePhase == .connected,
+        source?.liveReaderFellBehind == true
+      {
+        rejoinLive()
+      } else if seeking == nil, failure == .failed(code: 6), !pending.isEmpty || lastEnd.isNumeric {
         terminalFailure = failure
         terminalDiagnostic = diagnostic
         terminalWorker = worker

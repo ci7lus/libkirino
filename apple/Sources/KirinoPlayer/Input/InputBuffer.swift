@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 import Foundation
 
+/// What becomes of a reader that falls behind a sender that cannot wait for it.
+enum InputOverflowPolicy: Sendable { case discard, stopReader }
+
 final class InputBuffer: @unchecked Sendable {
   private enum State {
     case running, ended
@@ -39,8 +42,10 @@ final class InputBuffer: @unchecked Sendable {
     }
   #endif
 
-  init(capacity: Int, offset: UInt64 = 0) {
+  private let overflow: InputOverflowPolicy
+  init(capacity: Int, offset: UInt64 = 0, overflow: InputOverflowPolicy = .discard) {
     precondition(capacity > 0)
+    self.overflow = overflow
     storage = [UInt8](repeating: 0, count: capacity)
     self.offset = offset
   }
@@ -87,14 +92,33 @@ final class InputBuffer: @unchecked Sendable {
   }
 
   private var admissionFailure: DVRResourceFailure?
+  private var discarded = 0
+  private var discarding = false
   var failureResource: DVRResourceFailure? { condition.withLock { admissionFailure } }
 
   var bufferedBytes: Int { condition.withLock { count } }
+  var discardedBytes: Int { condition.withLock { discarded } }
+  var fellBehind: Bool {
+    condition.withLock {
+      if case .failed(.readerFellBehind) = state { return true }
+      return false
+    }
+  }
+  #if DEBUG
+    func stopReaderForTesting() {
+      condition.withLock {
+        state = .failed(.readerFellBehind)
+        condition.broadcast()
+      }
+    }
+  #endif
 
+  /// A reader that has fallen behind loses what arrives until it has caught up, so one
+  /// stall leaves one hole in its contiguous bytes instead of many small ones.
   func appendWithoutWaiting(_ data: Data) -> Bool {
     condition.withLock {
       guard case .running = state else { return false }
-      guard data.count <= storage.count - count else {
+      guard data.count <= storage.count else {
         admissionFailure = .init(
           kind: .captureQueue, requested: UInt64(data.count),
           used: UInt64(count), limit: UInt64(storage.count))
@@ -102,6 +126,17 @@ final class InputBuffer: @unchecked Sendable {
         condition.broadcast()
         return false
       }
+      guard !discarding || count == 0, data.count <= storage.count - count else {
+        if overflow == .stopReader {
+          state = .failed(.readerFellBehind)
+          condition.broadcast()
+          return false
+        }
+        discarding = true
+        discarded += data.count
+        return true
+      }
+      discarding = false
       copyIn(data, offset: 0, length: data.count)
       count += data.count
       peak = max(peak, count)

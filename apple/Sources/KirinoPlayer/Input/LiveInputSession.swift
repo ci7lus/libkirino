@@ -18,6 +18,8 @@ public struct LiveInputStatistics: Sendable {
   public let connectionRevision: UInt64
   public let residentBytes, reservedBytes, peakBytes: Int
   public let subscriberQueueBytes: Int
+  /// Bytes lost because capture fell behind the broadcast.
+  public let discardedCaptureBytes: Int
 }
 enum LiveReceptionState: Sendable, Equatable {
   case absent
@@ -49,6 +51,7 @@ private final class LiveConnection: @unchecked Sendable {
       let queues = fanout.diagnosticQueueBytes()
       value.playbackQueueBytes = queues.playback
       value.captureQueueBytes = queues.capture
+      value.discardedCaptureBytes = fanout.discardedCaptureBytes
       let reserved = budget.diagnosticReservations()
       value.reservedBytes = reserved.used
       value.peakReservedBytes = reserved.peak
@@ -158,9 +161,8 @@ public actor LiveInputSession {
       #endif
     }
     let current = connection!
-    let queue = current.fanout.add(id, capacity: capacity)
+    let queue = current.fanout.add(id, kind: kind, capacity: capacity)
     #if DEBUG
-      current.fanout.setDiagnosticKind(id, kind: kind)
       current.publishDiagnostic(diagnosticPublisher, budget: budget, force: true)
     #endif
     let offset = queue.position
@@ -251,6 +253,9 @@ public actor LiveInputSession {
     closing = joined
     await joined.value
   }
+  #if DEBUG
+    func stopLivePlaybackForTesting() { connection?.fanout.stopLivePlaybackForTesting() }
+  #endif
   func receptionState() -> LiveReceptionState {
     guard let connection else { return lastTerminal ?? .absent }
     return connection.terminal.state
@@ -261,6 +266,7 @@ public actor LiveInputSession {
     return LiveInputStatistics(
       activeHTTPRequests: connection == nil ? 0 : 1,
       connectionRevision: revision, residentBytes: counts.resident, reservedBytes: counts.used,
-      peakBytes: counts.peak, subscriberQueueBytes: connection?.fanout.bufferedBytes ?? 0)
+      peakBytes: counts.peak, subscriberQueueBytes: connection?.fanout.bufferedBytes ?? 0,
+      discardedCaptureBytes: connection?.fanout.discardedCaptureBytes ?? 0)
   }
 }

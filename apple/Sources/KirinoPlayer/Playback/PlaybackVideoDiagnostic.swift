@@ -91,6 +91,7 @@
     public internal(set) var validatedResponse: Bool?
     public internal(set) var playbackQueueBytes: Int?
     public internal(set) var captureQueueBytes: Int?
+    public internal(set) var discardedCaptureBytes: Int?
     public internal(set) var reservedBytes: Int?
     public internal(set) var peakReservedBytes: Int?
     public internal(set) var dvrLifecycle: String?

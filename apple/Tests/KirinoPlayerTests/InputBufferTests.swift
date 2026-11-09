@@ -66,6 +66,48 @@ final class InputBufferTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  func testFullQueueDiscardsUntilTheReaderHasCaughtUp() {
+    let queue = InputBuffer(capacity: 8)
+    inputAssertTrue(queue.appendWithoutWaiting(Data([0, 1, 2, 3, 4, 5, 6, 7])))
+    inputAssertTrue(queue.appendWithoutWaiting(Data([8, 9, 10, 11])))
+    XCTAssertEqual(queue.discardedBytes, 4)
+    inputAssertEqual(queue.read(4), .bytes(Data([0, 1, 2, 3]), offset: 0))
+    inputAssertTrue(queue.appendWithoutWaiting(Data([12, 13, 14, 15])))
+    XCTAssertEqual(queue.discardedBytes, 8, "room alone must not end the hole")
+    inputAssertEqual(queue.read(8), .bytes(Data([4, 5, 6, 7]), offset: 4))
+    inputAssertTrue(queue.appendWithoutWaiting(Data([16, 17])))
+    XCTAssertEqual(queue.discardedBytes, 8)
+    inputAssertEqual(queue.read(8), .bytes(Data([16, 17]), offset: 8))
+  }
+
+  func testChunkLargerThanTheQueueStillFails() {
+    let queue = InputBuffer(capacity: 2)
+    inputAssertFalse(queue.appendWithoutWaiting(Data([0, 1, 2])))
+    XCTAssertEqual(queue.failureResource?.kind, .captureQueue)
+    inputAssertEqual(queue.read(1), .failure(.noMemory))
+  }
+
+  func testPlaybackQueueStopsItsReaderWhenItFallsBehind() {
+    let queue = InputBuffer(capacity: 4, overflow: .stopReader)
+    inputAssertTrue(queue.appendWithoutWaiting(Data([0, 1, 2, 3])))
+    inputAssertFalse(queue.appendWithoutWaiting(Data([4])))
+    XCTAssertTrue(queue.fellBehind)
+    XCTAssertEqual(queue.discardedBytes, 0)
+    inputAssertEqual(queue.read(4), .bytes(Data([0, 1, 2, 3]), offset: 0))
+    inputAssertEqual(queue.read(1), .failure(.readerFellBehind))
+  }
+
+  func testFanoutCountsCaptureDiscardsAfterTheReaderLeaves() {
+    let fanout = LiveInputFanout()
+    let lagging = UUID()
+    _ = fanout.add(lagging, kind: .captureFeed, capacity: 8)
+    fanout.publish(Data(repeating: 2, count: 6), offset: 0)
+    fanout.publish(Data(repeating: 3, count: 6), offset: 6)
+    XCTAssertEqual(fanout.discardedCaptureBytes, 6)
+    fanout.remove(lagging, drain: false)
+    XCTAssertEqual(fanout.discardedCaptureBytes, 6)
+  }
+
   func testAsyncAppendWrapsAfterPartialRead() async {
     let queue = InputBuffer(capacity: 8)
     inputAssertTrue(await queue.append(Data([0, 1, 2, 3, 4, 5])))

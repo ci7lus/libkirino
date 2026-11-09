@@ -3,22 +3,18 @@ import Foundation
 
 final class LiveInputFanout: @unchecked Sendable {
   private let lock = NSLock()
-  private var queues: [UUID: InputBuffer] = [:]
+  private var queues: [UUID: (kind: LiveInputKind, queue: InputBuffer)] = [:]
+  private var departedCaptureDiscards = 0
   #if DEBUG
-    private var diagnosticKinds: [UUID: LiveInputKind] = [:]
-    func setDiagnosticKind(_ id: UUID, kind: LiveInputKind) {
-      lock.withLock { diagnosticKinds[id] = kind }
-    }
     func diagnosticQueueBytes() -> (playback: Int?, capture: Int?) {
       lock.withLock {
         var playback: Int?
         var capture: Int?
-        for (id, kind) in diagnosticKinds {
-          guard let queue = queues[id] else { continue }
-          if kind == .livePlayback {
-            playback = queue.bufferedBytes
+        for entry in queues.values {
+          if entry.kind == .livePlayback {
+            playback = entry.queue.bufferedBytes
           } else {
-            capture = queue.bufferedBytes
+            capture = entry.queue.bufferedBytes
           }
         }
         return (playback, capture)
@@ -28,27 +24,38 @@ final class LiveInputFanout: @unchecked Sendable {
   private var tail: UInt64 = 0
   private var ended = false
   private var failure: InputFailure?
-  func add(_ id: UUID, capacity: Int) -> InputBuffer {
+  var discardedCaptureBytes: Int {
+    lock.withLock { queues.values.reduce(departedCaptureDiscards) { $0 + $1.queue.discardedBytes } }
+  }
+  #if DEBUG
+    func stopLivePlaybackForTesting() {
+      lock.withLock {
+        queues.values.first { $0.kind == .livePlayback }?.queue.stopReaderForTesting()
+      }
+    }
+  #endif
+  func add(_ id: UUID, kind: LiveInputKind, capacity: Int) -> InputBuffer {
     lock.withLock {
-      let queue = InputBuffer(capacity: capacity, offset: tail)
-      queues[id] = queue
+      // Playback paces its reader by the clock, so it can never win back what it lost.
+      let queue = InputBuffer(
+        capacity: capacity, offset: tail, overflow: kind == .livePlayback ? .stopReader : .discard)
+      queues[id] = (kind, queue)
       if ended { queue.finish(failure) }
       return queue
     }
   }
   func remove(_ id: UUID, drain: Bool) {
-    let queue = lock.withLock {
-      #if DEBUG
-        diagnosticKinds.removeValue(forKey: id)
-      #endif
-      return queues.removeValue(forKey: id)
+    let entry = lock.withLock {
+      let entry = queues.removeValue(forKey: id)
+      if let entry { departedCaptureDiscards += entry.queue.discardedBytes }
+      return entry
     }
-    if drain { queue?.finish() } else { queue?.cancel() }
+    if drain { entry?.queue.finish() } else { entry?.queue.cancel() }
   }
   func publish(_ data: Data, offset: UInt64) {
     let targets = lock.withLock { () -> [InputBuffer] in
       tail = offset + UInt64(data.count)
-      return Array(queues.values)
+      return queues.values.map(\.queue)
     }
     for queue in targets { _ = queue.appendWithoutWaiting(data) }
   }
@@ -56,12 +63,14 @@ final class LiveInputFanout: @unchecked Sendable {
     let targets = lock.withLock {
       ended = true
       failure = error
-      return Array(queues.values)
+      return queues.values.map(\.queue)
     }
     for queue in targets { queue.finish(error) }
   }
   var offset: UInt64 { lock.withLock { tail } }
-  var bufferedBytes: Int { lock.withLock { queues.values.reduce(0) { $0 + $1.bufferedBytes } } }
+  var bufferedBytes: Int {
+    lock.withLock { queues.values.reduce(0) { $0 + $1.queue.bufferedBytes } }
+  }
 }
 
 final class LiveInputBudget: @unchecked Sendable {

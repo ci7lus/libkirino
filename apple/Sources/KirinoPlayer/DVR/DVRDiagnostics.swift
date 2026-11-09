@@ -83,7 +83,7 @@ public enum DVRInputFailureReason: Sendable, Equatable {
   init(_ error: InputFailure) {
     switch error {
     case .cancelled: self = .cancelled
-    case .ioError: self = .ioError
+    case .ioError, .readerFellBehind: self = .ioError
     case .unsupported: self = .unsupported
     case .invalidRequest: self = .invalidRequest
     case .notOpen: self = .notOpen

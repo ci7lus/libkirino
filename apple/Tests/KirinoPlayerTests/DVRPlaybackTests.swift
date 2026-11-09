@@ -388,6 +388,38 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(h.server.requests.count, 1)
   }
 
+  func testLiveReaderThatFellBehindRejoinsLiveWithoutFailing() async throws {
+    let h = try await DVRPlaybackHarness()
+    addTeardownBlock {
+      await h.session.stop()
+      _ = await h.dvr.cancel()
+      h.server.stop()
+    }
+    try await h.session.play()
+    await waitForPresentation(h.session)
+    let revision = await h.input.statistics().connectionRevision
+    var sawReconnect = false
+    await h.input.stopLivePlaybackForTesting()
+    let deadline = ContinuousClock.now + .seconds(5)
+    while ContinuousClock.now < deadline {
+      let state = await h.session.state
+      XCTAssertNotEqual(state, .failed)
+      if state == .paused || state == .preparing { sawReconnect = true }
+      if sawReconnect, await h.input.statistics().subscriberQueueBytes > 0 || state == .playing {
+        break
+      }
+      if sawReconnect { h.server.sendLive(h.data) }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertTrue(sawReconnect, "the reader must be restarted")
+    h.server.sendLive(h.data)
+    let playing = ContinuousClock.now + .seconds(5)
+    while await h.session.state != .playing, ContinuousClock.now < playing { await Task.yield() }
+    inputAssertEqual(await h.session.state, .playing)
+    inputAssertEqual(await h.input.statistics().connectionRevision, revision)
+    XCTAssertEqual(h.server.requests.count, 1)
+  }
+
   func testSealedExitClearsTokensAndStartsFreshReception() async throws {
     let h = try await DVRPlaybackHarness(futureBytes: 0)
     addTeardownBlock {

@@ -36,6 +36,7 @@ final class SharedLiveInput: InputDriver, @unchecked Sendable {
   }
   func open() async throws -> InputCapabilities { capabilities }
   var failureResource: DVRResourceFailure? { queue.failureResource }
+  var fellBehind: Bool { queue.fellBehind }
   func read(_ maximum: Int) -> InputRead { queue.read(maximum) }
   func read(_ maximum: Int, whileWaiting: (() -> Void)?) -> InputRead {
     queue.read(maximum, whileWaiting: whileWaiting)

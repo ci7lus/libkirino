@@ -24,7 +24,7 @@ final class LiveInputSessionTests: XCTestCase, @unchecked Sendable {
     await input.detach(second)
     inputAssertEqual(await input.statistics().activeHTTPRequests, 0)
   }
-  func testSlowSubscriberFailsWithoutBlockingOther() async throws {
+  func testSlowSubscriberWithoutBlockingOther() async throws {
     for slowKind in [LiveInputKind.livePlayback, .captureFeed] {
       let server = try HTTPFixtureServer(.persistentDelayed, size: 32768, initialBytes: 4096)
       defer { server.stop() }
@@ -46,9 +46,23 @@ final class LiveInputSessionTests: XCTestCase, @unchecked Sendable {
         }
         total += bytes.count
       }
-      let (_, error) = await InputTestDriver.drain(slow.driver)
-      XCTAssertEqual(error, .noMemory)
       XCTAssertEqual(total, server.body.count)
+      if slowKind == .livePlayback {
+        let (_, error) = await InputTestDriver.drain(slow.driver)
+        XCTAssertEqual(error, .readerFellBehind)
+      } else {
+        guard case .bytes(let kept, let offset) = await InputTestDriver.read(slow.driver) else {
+          XCTFail("capture failed instead of losing bytes")
+          continue
+        }
+        XCTAssertEqual(offset, slow.startOffset)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await input.statistics().discardedCaptureBytes != server.body.count - kept.count,
+          ContinuousClock.now < deadline
+        { await Task.yield() }
+        inputAssertEqual(
+          await input.statistics().discardedCaptureBytes, server.body.count - kept.count)
+      }
       await input.detach(slow)
       await input.detach(fast)
     }

@@ -13,6 +13,20 @@ final class SemanticInformationTests: XCTestCase {
     XCTAssertEqual(MMTSourcePoint(native).ntpTimestamp, native.ntp32_32)
   }
 
+  func testTrackContentIncludesSubtitleTagButNotObservationOffset() {
+    func content(_ tag: UInt8?, offset: UInt64 = 0) -> TrackContent {
+      TrackContent(
+        PlaybackTrack(
+          id: .fixture(100), kind: .caption, codec: .b62,
+          observedOffset: offset, captionSubtitleTag: tag))
+    }
+    XCTAssertNil(content(nil).captionSubtitleTag)
+    XCTAssertEqual(content(0).captionSubtitleTag, 0)
+    XCTAssertNotEqual(content(nil), content(0))
+    XCTAssertNotEqual(content(0), content(1))
+    XCTAssertEqual(content(1), content(1, offset: 42))
+  }
+
   func testServiceSelectionChangesAreContentAndObservationChangesAreEvidence() {
     func input(_ selection: KirinoServiceSelectionInfo) -> InputInformationSnapshot {
       InputInformationSnapshot(

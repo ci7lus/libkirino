@@ -112,6 +112,7 @@ public struct TrackContent: Sendable, Equatable {
   public var captionProfile: CaptionProfile { value.captionProfile }
   public var dataComponentID: UInt16? { value.dataComponentID }
   public var captionTiming: UInt8? { value.captionTiming }
+  public var captionSubtitleTag: UInt8? { value.captionSubtitleTag }
   public var languages: [TrackLanguage] { value.languages }
   public var audio: TrackAudioMetadata? { value.audio }
   public var video: TrackVideoMetadata? { value.video }
@@ -129,12 +130,13 @@ public struct TrackContent: Sendable, Equatable {
     else { return false }
     guard lhs.captionFormat == rhs.captionFormat, lhs.captionProfile == rhs.captionProfile,
       lhs.dataComponentID == rhs.dataComponentID, lhs.captionTiming == rhs.captionTiming,
-      lhs.languages == rhs.languages
+      lhs.captionSubtitleTag == rhs.captionSubtitleTag
     else { return false }
-    guard lhs.audio == rhs.audio, lhs.video == rhs.video, lhs.demux == rhs.demux,
-      lhs.decode == rhs.decode, lhs.output == rhs.output
+    guard lhs.languages == rhs.languages, lhs.audio == rhs.audio, lhs.video == rhs.video,
+      lhs.demux == rhs.demux, lhs.decode == rhs.decode
     else { return false }
-    guard lhs.selection == rhs.selection, lhs.transport == rhs.transport else { return false }
+    guard lhs.output == rhs.output, lhs.selection == rhs.selection, lhs.transport == rhs.transport
+    else { return false }
     return true
   }
 }

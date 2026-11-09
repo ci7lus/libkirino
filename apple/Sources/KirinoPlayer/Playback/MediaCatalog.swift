@@ -297,6 +297,7 @@ extension PlaybackTrack {
       captionFormat: CaptionFormat(value.caption_format),
       dataComponentID: value.has_data_component_id ? value.data_component_id : nil,
       captionTiming: value.has_caption_timing ? value.caption_timing : nil,
+      captionSubtitleTag: value.has_caption_subtitle_tag ? value.caption_subtitle_tag : nil,
       languages: UnsafeBufferPointer(start: value.languages, count: value.language_count).map(
         TrackLanguage.init),
       audio: kind == .audio ? TrackAudioMetadata(value.audio) : nil,

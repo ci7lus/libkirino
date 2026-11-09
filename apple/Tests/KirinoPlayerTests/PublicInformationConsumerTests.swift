@@ -51,6 +51,15 @@ final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(caption.componentTag, 0x30)
     XCTAssertEqual(caption.id.sourceID, catalog.sourceID)
     XCTAssertEqual(caption.captionTiming, 1)
+    let observation = try await session.observeInformation([.tracks])
+    var iterator = observation.makeAsyncIterator()
+    let baseline = try await iterator.next()
+    guard case .tracks(let tracks) = baseline?.values.first else {
+      return XCTFail("missing track information")
+    }
+    let content = try XCTUnwrap(tracks.tracks.first { $0.id == caption.id })
+    XCTAssertNil(content.captionSubtitleTag)
+    await observation.cancel()
     await session.stop()
     XCTAssertEqual(caption.captionPlane, .caption)
   }

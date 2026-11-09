@@ -50,7 +50,12 @@ public struct CaptionSettings: Sendable, Equatable {
   func selectedComponent(in tracks: [PlaybackTrack], plane: CaptionPlane) -> PlaybackTrackID? {
     switch component {
     case .automatic:
-      return tracks.first { $0.kind == .caption && $0.captionPlane == plane }?.id
+      let captions = tracks.filter { $0.kind == .caption && $0.captionPlane == plane }
+      // A B62 language is its own asset, chosen here; B24 tags select inside a store.
+      if case .tag(let tag) = language, captions.contains(where: { $0.captionSubtitleTag != nil }) {
+        return captions.first { $0.captionSubtitleTag == tag }?.id
+      }
+      return captions.first?.id
     case .specified(let id):
       return tracks.first { $0.kind == .caption && $0.captionPlane == plane && $0.id == id }?.id
     }

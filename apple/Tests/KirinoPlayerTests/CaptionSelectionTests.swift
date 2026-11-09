@@ -32,6 +32,21 @@ final class CaptionSelectionTests: XCTestCase {
     XCTAssertEqual(settings.language, .tag(4))
     XCTAssertEqual(CaptionSettings().language, .automatic)
   }
+  func testB62LanguageTagSelectsItsSubtitleAsset() {
+    let japanese = PlaybackTrack(
+      id: .fixture(100), kind: .caption, codec: .b62, captionPlane: .caption, captionSubtitleTag: 0)
+    let english = PlaybackTrack(
+      id: .fixture(101), kind: .caption, codec: .b62, captionPlane: .caption, captionSubtitleTag: 1)
+    let tracks = [japanese, english]
+    XCTAssertEqual(CaptionSettings().selectedComponent(in: tracks, plane: .caption), japanese.id)
+    var settings = CaptionSettings()
+    settings.language = .tag(1)
+    XCTAssertEqual(settings.selectedComponent(in: tracks, plane: .caption), english.id)
+    settings.language = .tag(2)
+    XCTAssertNil(settings.selectedComponent(in: tracks, plane: .caption))
+    settings.component = .specified(japanese.id)
+    XCTAssertEqual(settings.selectedComponent(in: tracks, plane: .caption), japanese.id)
+  }
   func testExplicitMissingComponentDoesNotFallback() {
     let track = PlaybackTrack(
       id: .fixture(100), kind: .caption, codec: .b24, captionPlane: .caption)

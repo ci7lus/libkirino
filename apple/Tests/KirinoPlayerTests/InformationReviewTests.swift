@@ -17,6 +17,21 @@ extension InformationExecutor {
   }
 }
 final class InformationReviewTests: XCTestCase, @unchecked Sendable {
+  func testSubtitleTagChangeRefreshesCachedTrackContent() async throws {
+    let publication = try publication()
+    let executor = InformationExecutor()
+    for tag: UInt8 in [0, 1] {
+      let track = PlaybackTrack(
+        id: .fixture(100), kind: .caption, codec: .b62, captionSubtitleTag: tag)
+      let raw = TrackInformationSnapshot(
+        observation: publication.stamp.observation,
+        revision: UInt64(tag) + 1, tracks: [track], audioSelection: .initial,
+        videoSelection: .initialVideo)
+      let value = await executor.trackContent(raw, publication: publication)
+      XCTAssertEqual(value.tracks.first?.captionSubtitleTag, tag)
+    }
+  }
+
   private func publication() throws -> NativeInformationPublication {
     var config = KirinoAnalysisConfig()
     config.mode = KIRINO_ANALYSIS_CONTINUOUS

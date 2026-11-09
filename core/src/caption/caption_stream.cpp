@@ -613,9 +613,12 @@ KirinoStatus KirinoCaption::feed_b62(const KirinoPacket &packet) {
   for (const auto &r : sample.resources)
     resources.push_back(
         {r.subsample_number, r.bytes.data(), r.bytes.size(), b62_mime_type(r.data_type)});
-  // Resources resolve only within this access unit; a subt:// reference to
-  // another unit, and any network, file or entity reference, stays unresolved.
-  const B62ResourceContextView context_view{0, resources.data(), resources.size()};
+  // A subt:// reference resolves only within its MPU; a reference to another
+  // MPU, and any network, file or entity reference, stays unresolved. Zero is
+  // the decoder's transient scope, so MPU sequence numbers shift up by one.
+  const uint64_t scope =
+      sample.header.mpu_sequence_number ? uint64_t(*sample.header.mpu_sequence_number) + 1 : 0;
+  const B62ResourceContextView context_view{scope, resources.data(), resources.size()};
   B62DocumentDecodeResult decoded;
   const auto status =
       b62->DecodeDocument(p.payload, p.payload_size, options, context_view, decoded);

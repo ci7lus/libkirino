@@ -643,6 +643,8 @@ KirinoMediaCatalog *MMTDemux::media_catalog() {
     t.caption_plane = d.caption_plane;
     t.caption_profile = d.caption_profile;
     t.caption_format = d.caption_format;
+    t.has_caption_subtitle_tag = d.subtitle.has_value();
+    t.caption_subtitle_tag = d.subtitle ? d.subtitle->tag : 0;
     t.languages = data.languages.data();
     t.language_count = data.languages.size();
     t.audio = d.audio;

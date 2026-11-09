@@ -56,6 +56,8 @@ public struct PlaybackTrack: Sendable, Equatable {
   public let captionProfile: CaptionProfile
   public let dataComponentID: UInt16?
   public let captionTiming: UInt8?
+  /// ARIB STD-B60 subtitle_tag of a B62 asset. Nil for B24.
+  public let captionSubtitleTag: UInt8?
   public let languages: [TrackLanguage]
   public let audio: TrackAudioMetadata?
   public let video: TrackVideoMetadata?
@@ -68,7 +70,7 @@ public struct PlaybackTrack: Sendable, Equatable {
     id: PlaybackTrackID, kind: Kind, codec: Codec, observedOffset: UInt64 = 0,
     componentTag: UInt16? = nil, captionPlane: CaptionPlane? = nil,
     captionProfile: CaptionProfile = .unknown, captionFormat: CaptionFormat? = nil,
-    dataComponentID: UInt16? = nil, captionTiming: UInt8? = nil,
+    dataComponentID: UInt16? = nil, captionTiming: UInt8? = nil, captionSubtitleTag: UInt8? = nil,
     languages: [TrackLanguage] = [], audio: TrackAudioMetadata? = nil,
     video: TrackVideoMetadata? = nil,
     demux: TrackCapability = TrackCapability(), decode: TrackCapability = TrackCapability(),
@@ -80,6 +82,7 @@ public struct PlaybackTrack: Sendable, Equatable {
     self.codec = codec
     self.componentTag = componentTag
     self.captionPlane = captionPlane
+    self.captionSubtitleTag = captionSubtitleTag
     self.captionProfile = captionProfile
     self.captionFormat = captionFormat ?? (codec == .b24 ? .b24 : codec == .b62 ? .b62 : .unknown)
     self.dataComponentID = dataComponentID

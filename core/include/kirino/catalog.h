@@ -84,6 +84,8 @@ typedef struct {
   bool has_data_component_id, has_caption_timing;
   uint16_t data_component_id;
   uint8_t caption_timing; /* PMT Timing, not the statement's TMD. */
+  bool has_caption_subtitle_tag;
+  uint8_t caption_subtitle_tag; /* ARIB STD-B60 subtitle_tag of a B62 asset. */
   const KirinoLanguageView *languages;
   size_t language_count;
   KirinoAudioMetadata audio;

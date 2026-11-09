@@ -1661,6 +1661,8 @@ struct Timing {
   uint8_t operation_mode = 1, timing_mode = 8;
   std::optional<int64_t> reference_start;
   bool has_pts = true, has_subtitle = true;
+  uint8_t tag = 0;
+  std::optional<uint32_t> mpu;
 };
 
 std::unique_ptr<Unit> unit(const std::string &ttml, std::vector<Resource> resources = {},
@@ -1681,6 +1683,7 @@ std::unique_ptr<Unit> unit(const std::string &ttml, std::vector<Resource> resour
   kirino::mmt::SubtitleConfiguration subtitle{};
   subtitle.operation_mode = timing.operation_mode;
   subtitle.timing_mode = timing.timing_mode;
+  subtitle.tag = timing.tag;
   if (timing.has_subtitle)
     d.subtitle = subtitle;
   view.context = kirino::mmt::HcfbContext{1};
@@ -1694,6 +1697,7 @@ std::unique_ptr<Unit> unit(const std::string &ttml, std::vector<Resource> resour
   header.configuration_revision = 1;
   header.epoch = 3;
   header.pts = {pts, 1000, 3, timing.has_pts};
+  header.mpu_sequence_number = timing.mpu;
   if (timing.has_subtitle)
     header.subtitle_timing_mode = timing.timing_mode;
   if (timing.reference_start)
@@ -1999,6 +2003,41 @@ static void b62_selection_ignores_b24_language_tag() {
   }
 }
 
+// The asset's subtitle_tag is reported, and the selection's tag is not a filter.
+static void b62_snapshot_reports_the_subtitle_tag() {
+  b62::Timing timing;
+  timing.tag = 3;
+  auto u = b62::unit(b62::head + R"(ttp:extent="1920px 1080px">
+ <body><div><p begin="0s" end="2s">字幕</p></div></body></tt>)",
+                     {}, 0, timing);
+  auto c = b62::store();
+  CHECK_EQ(kirino_caption_feed_at(c.get(), &u->packet, nullptr), KIRINO_OK);
+  KirinoCaptionSnapshot *raw = nullptr;
+  KirinoCaptionSelection selection{};
+  CHECK_EQ(kirino_caption_select(c.get(), &selection, {500, 1000, 0, true}, &raw), KIRINO_OK);
+  b62::Snapshot s(raw, kirino_caption_snapshot_release);
+  CHECK_EQ(kirino_caption_snapshot_view(s.get())->language_tag, 3);
+}
+
+// A resource sent earlier in the MPU resolves for a later unit of that MPU,
+// and stays out of reach of the next MPU.
+static void b62_resources_scope_to_their_mpu() {
+  const auto cue = b62::head + R"(ttp:extent="100px 100px">
+ <head><layout><region xml:id="box" tts:origin="10px 20px" tts:extent="20px 10px"/></layout></head>
+ <body><div region="box" begin="0s" end="1s" smpte:backgroundImage="subt://1"/></body></tt>)";
+  auto resolved = [&](int64_t pts, uint32_t mpu, std::vector<b62::Resource> resources, Caption &c) {
+    b62::Timing timing;
+    timing.mpu = mpu;
+    auto u = b62::unit(cue, std::move(resources), pts, timing);
+    CHECK_EQ(kirino_caption_feed_at(c.get(), &u->packet, nullptr), KIRINO_OK);
+    return b62::state(c.get(), pts + 500) == KIRINO_CAPTION_AVAILABLE;
+  };
+  auto c = b62::store();
+  CHECK(resolved(0, 5, {{1, 1, b62::blue_png}}, c));
+  CHECK(resolved(2000, 5, {}, c));
+  CHECK(!resolved(4000, 6, {}, c));
+}
+
 namespace b62 {
 uint32_t crc32(const uint8_t *data, size_t size) {
   uint32_t crc = 0xffffffffu;
@@ -2252,6 +2291,8 @@ int main() {
             b62_segment_documents_replace_earlier_ones},
            {"b62_timing_modes_place_or_refuse_documents",
             b62_timing_modes_place_or_refuse_documents},
+           {"b62_snapshot_reports_the_subtitle_tag", b62_snapshot_reports_the_subtitle_tag},
+           {"b62_resources_scope_to_their_mpu", b62_resources_scope_to_their_mpu},
            {"b62_selection_ignores_b24_language_tag", b62_selection_ignores_b24_language_tag},
            {"b62_large_sidecar_renders_within_budget", b62_large_sidecar_renders_within_budget},
            {"b62_duplicates_compare_geometry_sidecar_and_history",

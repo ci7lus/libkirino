@@ -99,15 +99,6 @@ void economical_tries_older_anchors_only_without_an_end() {
   CHECK_EQ(*r.end_us, -10 * S);
 }
 
-void economical_tries_at_most_two_anchors() {
-  Script s{secs({1000})};
-  auto r = walk(s, {0, -50 * S, -100 * S}, -200 * S); // Neither of the first two finds an end.
-  CHECK(!r.end_us);
-  for (int64_t target : s.probed)
-    CHECK(target > -100 * S + 45 * S);
-  CHECK(!s.probed.empty());
-}
-
 void thorough_tries_every_anchor() {
   Script s{secs({0, 30, 200, 230})};
   auto r = walk(s, {0, 200 * S}, 0, SearchEffort::thorough);
@@ -231,7 +222,6 @@ int main() {
     economical_located_misses_do_not_extend();
     thorough_always_extends();
     economical_tries_older_anchors_only_without_an_end();
-    economical_tries_at_most_two_anchors();
     thorough_tries_every_anchor();
     hit_is_within_600ms();
     hit_moves_the_anchor_to_the_real_silence();

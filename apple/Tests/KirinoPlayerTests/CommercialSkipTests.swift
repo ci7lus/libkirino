@@ -766,6 +766,12 @@ final class CommercialSkipTests: XCTestCase {
     }
     return result
   }
+  func testEconomicalWalkTriesAtMostTwoAnchors() {
+    XCTAssertEqual(
+      CommercialSkipWalk.anchors([3, 2, 1], effort: KIRINO_COMMERCIAL_SEARCH_ECONOMICAL), [3, 2])
+    XCTAssertEqual(
+      CommercialSkipWalk.anchors([3, 2, 1], effort: KIRINO_COMMERCIAL_SEARCH_THOROUGH), [3, 2, 1])
+  }
   func testLandingTable() {
     let position = PlaybackTime(value: 100, timescale: 1, epoch: 0)
     func expect(

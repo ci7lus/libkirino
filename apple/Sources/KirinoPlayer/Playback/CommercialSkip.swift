@@ -59,6 +59,13 @@ struct CommercialSkipUndo: Sendable, Equatable {
   let end: PlaybackTime
 }
 
+extension CommercialSkipWalk {
+  /// A press outside a break finds no end, so older silences would only add requests.
+  static func anchors(_ anchors: [Int64], effort: KirinoCommercialSearchEffort) -> [Int64] {
+    effort == KIRINO_COMMERCIAL_SEARCH_ECONOMICAL ? Array(anchors.prefix(2)) : anchors
+  }
+}
+
 enum CommercialSkipLanding {
   /// A landing sits one second before the end the walk found, so the viewer sees the commercial finish.
   static let marginMicroseconds: Int64 = 1_000_000

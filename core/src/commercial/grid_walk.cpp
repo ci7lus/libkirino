@@ -14,14 +14,12 @@ public:
       : position_us_(position_us), probe_(probe), options_(options) {}
 
   WalkResult run(std::span<const int64_t> anchors_us) {
-    size_t walked = 0;
     for (int64_t anchor : anchors_us) {
       ended_seen_ = false;
       walk_from(anchor);
       if (stop_)
         break;
-      // A press outside a break finds no end, so older anchors would only add requests.
-      if (options_.effort == SearchEffort::economical && (end_us_ || ++walked == 2))
+      if (options_.effort == SearchEffort::economical && end_us_)
         break;
     }
     WalkResult result;

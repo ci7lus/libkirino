@@ -443,7 +443,8 @@ public actor PlaybackSession {
   }
   public func inputInformation() async -> InputInformationSnapshot { currentInputInformation() }
   public func transportCapabilities() -> TransportCapabilitySnapshot {
-    informationPublication()?.transportCapabilities ?? .init()
+    (informationPublication()?.transportCapabilities ?? .init()).observing(
+      videoDecode: observedVideoDecode)
   }
   private func currentInputInformation() -> InputInformationSnapshot {
     let p = informationPublication()
@@ -742,6 +743,8 @@ public actor PlaybackSession {
   public private(set) var state = PlaybackState.idle
   private(set) var generation: UInt64 = 0
   private(set) var recordingSeekRate: RecordingSeekRate?
+  private var observedVideoDecode: ObservedVideoDecode?
+  private var reportedUltraHDSoftwareDecode = false
   private(set) var epoch: UInt64 = 0 {
     didSet { if oldValue != epoch { broadcastControl.invalidatePresentation() } }
   }
@@ -2522,6 +2525,20 @@ public actor PlaybackSession {
     activeGenerations.remove(generation)
     activeWorkers = activeGenerations.count
   }
+  private func noteVideoDecoded(_ media: OwnedMedia) {
+    observedVideoDecode = .delivered
+    guard media.videoSoftwareDecoded, !reportedUltraHDSoftwareDecode,
+      let image = CMSampleBufferGetImageBuffer(media.sample),
+      CVPixelBufferGetHeight(image) > 2160
+    else { return }
+    reportedUltraHDSoftwareDecode = true
+    report(
+      PlaybackDiagnostic(
+        code: Int32(KIRINO_UNSUPPORTED.rawValue), recoverable: true,
+        cause: .ultraHDSoftwareDecode(
+          width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image)),
+        origin: .workerStep))
+  }
   private func resetStatistics() {
     deliveredVideoFrames = 0
     deliveredAudioSamples = 0
@@ -2646,6 +2663,8 @@ public actor PlaybackSession {
     frozenService = nil
     frozenProgram = nil
     catalog = nil
+    observedVideoDecode = nil
+    reportedUltraHDSoftwareDecode = false
     audioRevision = 0
     audioIntent = .automatic
     videoIntent = .automaticVideo
@@ -4535,6 +4554,7 @@ public actor PlaybackSession {
         fail(.limit)
         return true
       }
+      if media.kind == .video { noteVideoDecoded(media) }
       let total = media.bytes + pending.bytes
       peakPendingBytes = max(
         peakPendingBytes, total, run?.worker.events.admission.peakBytes ?? 0)
@@ -4617,6 +4637,7 @@ public actor PlaybackSession {
     case .diagnostic(let diagnostic, _):
       report(diagnostic)
     case .failed(let failure, _, let diagnostic, let worker):
+      if diagnostic?.refusedVideoFormat == true { observedVideoDecode = .refused }
       if seeking == nil, commandIntent == .playing, livePhase == .connected,
         source?.liveReaderFellBehind == true
       {

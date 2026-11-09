@@ -17,12 +17,14 @@ public enum PlaybackDiagnosticCause: Sendable, Equatable {
   case audioTemporarilyMissing(PlaybackAudioSearchBound, limit: UInt64, used: UInt64)
   /// A caption unit was rejected with this native status.
   case captionRejected(status: Int32)
+  /// Video larger than 4K is decoded without hardware, so it may not keep up.
+  case ultraHDSoftwareDecode(width: Int, height: Int)
 
   var reachedLimit: Bool {
     switch self {
     case .budget, .unnamedLimit, .videoOverflow, .videoRecoveryLimit, .audioTemporarilyMissing: true
     case .captionRejected(let status): status == Int32(KIRINO_LIMIT.rawValue)
-    case .invalidData: false
+    case .invalidData, .ultraHDSoftwareDecode: false
     }
   }
 }

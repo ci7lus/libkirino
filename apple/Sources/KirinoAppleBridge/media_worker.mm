@@ -1396,6 +1396,8 @@ struct KirinoAppleWorker {
       auto result = video_sample(pending_pixel, pts, duration, view.epoch, track, view.format_id,
                                  slot->public_id, slot->media_revision, frame->clock, frame_serial,
                                  0, view.source_position, out);
+      if (result == KIRINO_OK)
+        (*out)->view.video_software_decoded = !view.hardware;
       CVPixelBufferRelease(pending_pixel);
       pending_pixel = nullptr;
       return result;

@@ -129,6 +129,7 @@ typedef struct {
   uint64_t video_sample_serial, video_frame_serial;
   uint8_t video_output_index;
   KirinoSourcePosition source_position;
+  bool video_software_decoded;
 } KirinoAppleMediaView;
 
 /* All calls on one dedicated worker. Cancellation uses the retained source.

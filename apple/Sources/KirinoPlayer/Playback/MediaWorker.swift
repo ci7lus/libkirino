@@ -805,7 +805,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                 duration: PlaybackTime(
                   value: offer.duration.value, timescale: offer.duration.timescale,
                   epoch: offer.media.epoch, valid: offer.duration.valid)),
-              staging: reservation)
+              staging: reservation,
+              videoSoftwareDecoded: offer.media.video_software_decoded)
           }
           guard let media else {
             reservation.release()

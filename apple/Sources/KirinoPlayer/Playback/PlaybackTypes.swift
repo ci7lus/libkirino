@@ -144,6 +144,16 @@ public struct SeekResult: Sendable, Equatable {
   public let requested: PlaybackTime
   public let actual: PlaybackPositionSnapshot
 }
+extension PlaybackDiagnostic {
+  /// The decoder reported that it cannot handle the video's format.
+  var refusedVideoFormat: Bool {
+    guard case .budget(let exceeded) = cause, case .decoder(let reason) = exceeded.budget else {
+      return false
+    }
+    return reason == .codecUnavailable || reason == .profileUnsupported
+      || reason == .pixelFormatUnsupported
+  }
+}
 public struct PlaybackDiagnostic: Sendable, Equatable {
   public let code: Int32
   public let recoverable: Bool
@@ -244,6 +254,7 @@ final class OwnedMedia: @unchecked Sendable {
   let videoRevision: UInt64
   let workerGeneration: UInt64?
   let sampleID: VideoSampleIdentity?
+  let videoSoftwareDecoded: Bool
   private let staging: MediaReservation?
   var sharedStaged: Bool { staging?.staged ?? true }
   func releaseStaging() { staging?.release() }
@@ -254,9 +265,11 @@ final class OwnedMedia: @unchecked Sendable {
     formatID: UInt64, bytes: Int, audioRevision: UInt64 = 0, videoRevision: UInt64 = 0,
     workerGeneration: UInt64? = nil, sampleID: VideoSampleIdentity? = nil,
     clockProof: NativeClockProof? = nil, sourceStamp: MediaSourceStamp? = nil,
-    staging: MediaReservation? = nil
+    staging: MediaReservation? = nil,
+    videoSoftwareDecoded: Bool = false
   ) {
     self.sample = sample
+    self.videoSoftwareDecoded = videoSoftwareDecoded
     captionGeometry = kind == .video ? CaptionVideoGeometry.read(sample) : nil
     self.sampleID = sampleID
     let image = CMSampleBufferGetImageBuffer(sample)

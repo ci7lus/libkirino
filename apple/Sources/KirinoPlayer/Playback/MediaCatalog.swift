@@ -116,8 +116,27 @@ public struct TrackCapability: Sendable, Equatable {
     reasons = Reasons(rawValue: value.reasons)
   }
 }
+enum ObservedVideoDecode: Sendable, Equatable {
+  case delivered, refused
+  var capability: KirinoCapability {
+    self == .delivered
+      ? KirinoCapability(state: KIRINO_CAPABILITY_AVAILABLE, reasons: 0)
+      : KirinoCapability(
+        state: KIRINO_CAPABILITY_UNSUPPORTED, reasons: UInt32(KIRINO_CAPABILITY_REASON_FORMAT))
+  }
+}
 public struct TransportCapabilitySnapshot: Sendable, Equatable {
   public let identify, analyze, decode, display, save: TrackCapability
+  init(
+    identify: TrackCapability, analyze: TrackCapability, decode: TrackCapability,
+    display: TrackCapability, save: TrackCapability
+  ) {
+    self.identify = identify
+    self.analyze = analyze
+    self.decode = decode
+    self.display = display
+    self.save = save
+  }
   init(_ value: KirinoTransportCapabilities = .init()) {
     identify = TrackCapability(value.identify)
     analyze = TrackCapability(value.analyze)
@@ -129,6 +148,13 @@ public struct TransportCapabilitySnapshot: Sendable, Equatable {
     var value = KirinoTransportCapabilities()
     kirino_analysis_transport_capabilities(analysis, &value)
     self.init(value)
+  }
+  /// The result of decoding this source, which the transport alone cannot tell.
+  func observing(videoDecode: ObservedVideoDecode?) -> TransportCapabilitySnapshot {
+    guard let videoDecode else { return self }
+    let decoded = TrackCapability(videoDecode.capability)
+    return TransportCapabilitySnapshot(
+      identify: identify, analyze: analyze, decode: decoded, display: decoded, save: save)
   }
 }
 public struct TrackLanguage: Sendable, Equatable {

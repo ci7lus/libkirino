@@ -55,7 +55,10 @@ struct PlaybackLimits: Sendable {
   let seekPrerollMilliseconds: UInt32 = 2000
   /// An MMT time seek starts this far before the time at its estimated byte
   /// position, so that an estimate error rarely starts it after the time.
-  let mmtSeekBackoffMilliseconds: Int64 = 3000
+  var mmtSeekBackoffMilliseconds: Int64 = 3000
+  /// An MMT time seek that lands this much after the time is estimated once
+  /// more from where it landed.
+  let mmtSeekRetryLatenessMilliseconds: Int64 = 1000
   init(connectionTimeout: Duration) {
     precondition(
       connectionTimeout >= .milliseconds(1)

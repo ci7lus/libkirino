@@ -3227,16 +3227,39 @@ public actor PlaybackSession {
     guard media.isNumeric else { throw PlaybackFailure.invalidValue }
     if catalog?.mmtService == true {
       guard catalog?.seekable == true else { throw PlaybackFailure.unsupported }
+      let target = PlaybackTime(media, epoch: 0)
       let start = try ApproximateSeekPlanner.estimatedStart(
         toElapsed: requested,
         backoff: PlaybackTime(value: limits.mmtSeekBackoffMilliseconds, timescale: 1000, epoch: 0),
         context: recordingSeekContext(information: currentRecordingSeekInformation))
+      let landed = try await performSeek(
+        .estimatedMediaTime(
+          target,
+          byteOffset: start.offset, readAllowance: start.readAllowance), requested: requested)
+      guard let retry = try lateMMTLandingRetry(landed, requested: requested) else { return landed }
       return try await performSeek(
         .estimatedMediaTime(
-          PlaybackTime(media, epoch: 0),
-          byteOffset: start.offset, readAllowance: start.readAllowance), requested: requested)
+          target,
+          byteOffset: retry.offset, readAllowance: retry.readAllowance), requested: requested)
     }
     return try await performSeek(.mediaTime(PlaybackTime(media, epoch: 0)), requested: requested)
+  }
+  /// A byte-rate estimate is off by however much the rate varies, so a landing
+  /// well after the time starts again that much earlier, from the new position.
+  private func lateMMTLandingRetry(_ landed: SeekResult, requested: PlaybackTime) throws
+    -> (offset: UInt64, readAllowance: UInt64)?
+  {
+    guard let elapsed = landed.actual.elapsed, elapsed.valid else { return nil }
+    let late = CMTimeSubtract(elapsed.cmTime, requested.cmTime)
+    guard
+      CMTimeCompare(late, CMTime(value: limits.mmtSeekRetryLatenessMilliseconds, timescale: 1000))
+        > 0
+    else { return nil }
+    let backoff = CMTimeAdd(
+      late, CMTime(value: max(limits.mmtSeekBackoffMilliseconds, 0), timescale: 1000))
+    return try? ApproximateSeekPlanner.estimatedStart(
+      toElapsed: requested, backoff: PlaybackTime(backoff, epoch: 0),
+      context: recordingSeekContext(information: currentRecordingSeekInformation))
   }
   /// The media time of elapsed zero, or nil on a discontinuous timeline.
   private func continuousRecordingOrigin(_ info: NativeInformationPublication?) -> PlaybackTime? {

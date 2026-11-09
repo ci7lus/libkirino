@@ -146,7 +146,7 @@ enum ApproximateSeekPlanner {
     context c: ApproximateSeekContext
   ) throws -> (offset: UInt64, readAllowance: UInt64) {
     guard requested.valid, requested.timescale > 0, requested.value >= 0, requested.epoch == 0,
-      backoff.valid, backoff.value >= 0
+      backoff.valid
     else { throw PlaybackFailure.invalidValue }
     guard availability(c) == .available, let length = c.capabilities?.byteLength,
       let evidence = evidence(c)

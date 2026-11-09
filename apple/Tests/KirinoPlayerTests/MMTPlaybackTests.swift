@@ -745,13 +745,15 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       await session.stop()
     }
   }
-  private func seekingSession(_ context: PlaybackSourceContext) async throws -> SeekingSession {
+  private func seekingSession(
+    _ context: PlaybackSourceContext, limits: PlaybackLimits = PlaybackLimits()
+  ) async throws -> SeekingSession {
     let backend = await FakeOutput()
     await OutputActor.run { backend.autoComplete = true }
     let marks = await FlushMarks()
     await marks.install(on: backend)
     let session = await PlaybackSession(
-      output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+      output: AppleOutput(backend: backend), limits: limits, workerFactory: { MediaWorker() })
     _ = try await session.prepare(context)
     let display = await backend.displayingAtClock()
     try await session.play()
@@ -849,6 +851,21 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
     do {
       for target in [15.0, 4.0] { assertLandsExactly(try await seek(s, to: target), "HTTP") }
+    } catch {
+      await s.stop()
+      throw error
+    }
+    await s.stop()
+  }
+  /// A landing well after the time is estimated again from where it landed.
+  func testLateTimeSeekRetriesFromItsLanding() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "MMT fixture missing")
+    var limits = PlaybackLimits()
+    limits.mmtSeekBackoffMilliseconds = -8000
+    let s = try await seekingSession(PlaybackSourceContext(.file(fixture)), limits: limits)
+    do {
+      let landing = try await seek(s, to: 60)
+      XCTAssertEqual(landing.elapsed, 60, accuracy: 0.017, "\(landing)")
     } catch {
       await s.stop()
       throw error

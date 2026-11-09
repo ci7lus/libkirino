@@ -1713,7 +1713,16 @@ public actor PlaybackSession {
   private var commercialSkipCompletion: CheckedContinuation<CommercialSkipResult, Never>?
   private var commercialSkipReader: CommercialProbeReader?
   private var commercialSkipWaiter: Task<Void, Never>?
+  /// Set just before the landing's own seek, so it is not taken for a viewer's.
+  private var commercialSkipLandingSeek = false
   #if DEBUG
+    private var commercialSkipAfterPosition: (@Sendable () async -> Void)?
+    func setCommercialSkipAfterPosition(_ hook: (@Sendable () async -> Void)?) {
+      commercialSkipAfterPosition = hook
+    }
+    var commercialSkipIsSeeking: Bool {
+      if case .seeking = commercialSkipPhase { true } else { false }
+    }
     private(set) var lastCommercialWalkEffort: KirinoCommercialSearchEffort?
     private var commercialSkipAfterWalk: (@Sendable () async -> Void)?
     var commercialUndoSnapshot: CommercialSkipUndo? { commercialSkipUndo }
@@ -3275,8 +3284,20 @@ public actor PlaybackSession {
     else {
       throw PlaybackFailure.invalidState
     }
+    let token = generation
+    let incarnation = sourceIncarnation
+    let wasPlaying = state == .playing || state == .buffering
     let position = await self.position()
+    #if DEBUG
+      if let hook = commercialSkipAfterPosition { await hook() }
+    #endif
     guard commercialSkipPhase == .idle else { throw PlaybackFailure.invalidState }
+    // The press was overtaken while the position was read. A landing must
+    // not replace a seek or a pause that came after it.
+    guard token == generation, incarnation == sourceIncarnation, seeking == nil,
+      state == .ready || state == .playing || state == .paused || state == .buffering,
+      !wasPlaying || state == .playing || state == .buffering
+    else { throw PlaybackFailure.cancelled }
     guard position.mediaTime.valid, position.mediaTime.timescale > 0,
       let detector = commercialDetector
     else {
@@ -3448,6 +3469,8 @@ public actor PlaybackSession {
     commercialSkipPhase = .seeking(origin: origin, target: target)
     let elapsed = PlaybackTime(
       CMTimeMaximum(CMTimeSubtract(target.cmTime, mediaOrigin.cmTime), .zero), epoch: 0)
+    commercialSkipLandingSeek = true
+    defer { commercialSkipLandingSeek = false }
     do {
       if walk.has_end_byte, catalog?.capabilities.byteSeek == .available {
         _ = try await seek(
@@ -3504,17 +3527,20 @@ public actor PlaybackSession {
     case .idle, .seeking: break
     }
   }
-  /// A viewer's seek moves the position, so a skip in progress cannot land.
-  /// Undo keeps only what a seek outside a skip would clear.
+  /// A viewer's seek ends any skip in progress, including its landing, and
+  /// ends undo. The landing's own seek passes through here and changes nothing.
   private func commercialSkipUserSeek() {
-    switch commercialSkipPhase {
-    case .seeking: return
-    case .waiting, .walking:
-      cancelCommercialSkip()
-    case .idle:
-      commercialSkipUndo = nil
-      commercialSkipUndoHoldUS = nil
+    if commercialSkipLandingSeek {
+      commercialSkipLandingSeek = false
+      return
     }
+    switch commercialSkipPhase {
+    case .waiting, .walking: cancelCommercialSkip()
+    case .seeking: finishCommercialSkip(.cancelled, target: nil)
+    case .idle: break
+    }
+    commercialSkipUndo = nil
+    commercialSkipUndoHoldUS = nil
   }
   private func endCommercialSkipForSourceChange() {
     cancelCommercialSkip()
@@ -3781,11 +3807,11 @@ public actor PlaybackSession {
   }
   public func pause() async {
     recordUserOperation()
-    cancelCommercialSkip()
     commandIntent = .paused
     await pausePlayback()
   }
   private func pausePlayback() async {
+    cancelCommercialSkip()
     if source?.isLive == true {
       if let pause = livePause { return await pause.task.value }
       let id = UUID()

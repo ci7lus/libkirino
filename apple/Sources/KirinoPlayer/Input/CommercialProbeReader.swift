@@ -19,6 +19,8 @@ final class CommercialProbeReader: NSObject, URLSessionDataDelegate, @unchecked 
       var value: Int { lock.withLock { count } }
     }
     static let sessionsOpened = Counter()
+    static let httpReadsStarted = Counter()
+    static let httpReadsEnded = Counter()
   #endif
   private let length: UInt64
   private var backing: Backing!
@@ -147,6 +149,10 @@ final class CommercialProbeReader: NSObject, URLSessionDataDelegate, @unchecked 
       return true
     }
     guard start else { return KIRINO_CANCELLED }
+    #if DEBUG
+      Self.httpReadsStarted.increment()
+      defer { Self.httpReadsEnded.increment() }
+    #endif
     task.resume()
     read.semaphore.wait()
     lock.withLock {

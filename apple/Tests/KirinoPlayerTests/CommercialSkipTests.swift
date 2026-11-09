@@ -87,9 +87,10 @@ final class CommercialSkipTests: XCTestCase {
     else { throw XCTSkip("commercial-grid fixture missing") }
     return try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: json))
   }
-  private func rig(http: Bool = true, server make: ((Data) throws -> HTTPFixtureServer)? = nil)
-    async throws -> Rig
-  {
+  private func rig(
+    http: Bool = true, pastBufferBytes: Int = 0,
+    server make: ((Data) throws -> HTTPFixtureServer)? = nil
+  ) async throws -> Rig {
     let fixture = try gridFixture()
     let data = try Data(contentsOf: transportStream, options: .alwaysMapped)
     let server = http ? try (make ?? { try HTTPFixtureServer(.range, body: $0) })(data) : nil
@@ -104,7 +105,8 @@ final class CommercialSkipTests: XCTestCase {
     let source: PlaybackSource =
       http ? .http(HTTPRequest(url: server!.url, kind: .recording)) : .file(transportStream)
     let catalog = try await session.prepare(
-      PlaybackSourceContext(source), buffering: .init(pastBufferBytes: 0, futureBufferBytes: 65536))
+      PlaybackSourceContext(source),
+      buffering: .init(pastBufferBytes: pastBufferBytes, futureBufferBytes: 65536))
     let origin = try XCTUnwrap(catalog.capabilities.recordingTime?.observedStart).cmTime.seconds
     return Rig(
       session: session, backend: backend, server: server,
@@ -211,22 +213,27 @@ final class CommercialSkipTests: XCTestCase {
     try await rig.session.setCommercialSkip(.init(probeWindowSeconds: 4))
   }
   func testConfigurationReachesTheWalk() async throws {
-    func sizes(_ configuration: CommercialSkipConfiguration) async throws -> [Int] {
+    func walk(_ configuration: CommercialSkipConfiguration) async throws -> (
+      sizes: [Int], effort: KirinoCommercialSearchEffort?
+    ) {
       let rig = try await rig()
       try await rig.session.setCommercialSkip(configuration)
       try await hear(rig)
       let before = rig.requestCount()
       _ = try await rig.session.skipCommercial()
+      let effort = await rig.session.lastCommercialWalkEffort
       await rig.session.stop()
       rig.server!.stop()
-      return probes(rig.server!, from: before).map { $0.end - $0.start }
+      return (probes(rig.server!, from: before).map { $0.end - $0.start }, effort)
     }
-    let thorough = try await sizes(.init(searchEffort: .thorough, probeWindowSeconds: 4))
-    let economical = try await sizes(.init(searchEffort: .economical, probeWindowSeconds: 1.5))
-    XCTAssertFalse(thorough.isEmpty)
-    XCTAssertFalse(economical.isEmpty)
-    XCTAssertNotEqual(thorough, economical)
-    XCTAssertGreaterThan(thorough[0], economical[0])
+    let thorough = try await walk(.init(searchEffort: .thorough, probeWindowSeconds: 4))
+    let wide = try await walk(.init(searchEffort: .economical, probeWindowSeconds: 4))
+    let narrow = try await walk(.init(searchEffort: .economical, probeWindowSeconds: 1.5))
+    XCTAssertEqual(thorough.effort, KIRINO_COMMERCIAL_SEARCH_THOROUGH)
+    XCTAssertEqual(wide.effort, KIRINO_COMMERCIAL_SEARCH_ECONOMICAL)
+    XCTAssertEqual(narrow.effort, KIRINO_COMMERCIAL_SEARCH_ECONOMICAL)
+    // Effort does not change the first window, so this difference is the window's.
+    XCTAssertGreaterThan(try XCTUnwrap(wide.sizes.first), try XCTUnwrap(narrow.sizes.first))
   }
   func testAutomaticEffortIsThoroughOnAFileAndEconomicalOverHTTP() async throws {
     for http in [true, false] {
@@ -246,35 +253,164 @@ final class CommercialSkipTests: XCTestCase {
     _ = try await rig.session.skipCommercial()
     XCTAssertEqual(CommercialProbeReader.sessionsOpened.value - before, 1)
   }
+  /// Lands a skip, so undo is set, and hears the last silence for another press.
+  private func landedRig() async throws -> (Rig, CommercialSkipUndo) {
+    let rig = try await rig()
+    try await hear(rig)
+    _ = try await rig.session.skipCommercial()
+    let snapshot = await rig.session.commercialUndoSnapshot
+    let undo = try XCTUnwrap(snapshot)
+    try await waitUntilAnchored(rig, center: rig.lastCenter)
+    await rig.setClock(rig.lastCenter + 0.6)
+    return (rig, undo)
+  }
+  private func assertBlockedReadEnded(file: StaticString = #filePath, line: UInt = #line)
+    async throws
+  {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while CommercialProbeReader.httpReadsEnded.value != CommercialProbeReader.httpReadsStarted.value
+    {
+      guard ContinuousClock.now < deadline else {
+        return XCTFail("the blocked read did not end", file: file, line: line)
+      }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+  }
   func testCancellationTable() async throws {
-    func during(_ event: @escaping @Sendable (Rig) async throws -> Void) async throws {
-      let rig = try await rig()
-      try await hear(rig)
-      let undo = await rig.session.commercialUndoSnapshot
+    func during(endsUndo: Bool = false, _ event: @escaping @Sendable (Rig) async throws -> Void)
+      async throws
+    {
+      let (rig, undo) = try await landedRig()
       let (task, before) = try await heldWalk(rig)
       try await event(rig)
       let result = try await task.value
       assertStayed(result, .cancelled)
-      let afterUndo = await rig.session.commercialUndoSnapshot
-      XCTAssertEqual(afterUndo, undo)
-      // No landing: nothing past the probe held open, and the probe is its own request.
+      // The server still holds the response, so only the cancel can end this read.
+      try await assertBlockedReadEnded()
+      let after = await rig.session.commercialUndoSnapshot
+      XCTAssertEqual(after, endsUndo ? nil : undo)
       rig.server!.releaseDelayedBodies()
       XCTAssertEqual(probes(rig.server!, from: before).count, 1)
       await rig.session.stop()
       rig.server!.stop()
     }
     try await during { await $0.session.pause() }
-    try await during {
+    try await during(endsUndo: true) {
       $0.server!.setResponseMode(fromIndex: 1, nil)
       _ = try await $0.session.seek(toElapsed: elapsed(10))
     }
-    try await during { await $0.session.stop() }
     try await during {
       let catalog = await $0.session.catalogSnapshot
       let track = try XCTUnwrap(catalog?.tracks.first { $0.kind == .audio })
       try await $0.session.selectAudio(.specified(track.id))
     }
     try await during { await $0.session.simulateFailure() }
+    // stop clears the source, and undo with it.
+    try await during(endsUndo: true) { await $0.session.stop() }
+  }
+  func testInterruptionPauseCancelsAWalkAndAWait() async throws {
+    func observe(_ rig: Rig) async throws -> (FakeAudioSession, AudioSessionObservation) {
+      let (audio, observer) = await MainActor.run {
+        let audio = FakeAudioSession()
+        let observer = AudioSessionObservation(
+          session: rig.session, audioSession: audio, policy: .manual)
+        observer.startObserving()
+        return (audio, observer)
+      }
+      try await until { await MainActor.run { audio.observerCount == 1 } }
+      return (audio, observer)
+    }
+    do {
+      let rig = try await rig()
+      try await hear(rig)
+      let (audio, observer) = try await observe(rig)
+      let (task, _) = try await heldWalk(rig)
+      let epoch = await rig.epoch()
+      await MainActor.run { audio.send(.began(wasSuspended: false)) }
+      assertStayed(try await task.value, .cancelled)
+      try await assertBlockedReadEnded()
+      let after = await rig.epoch()
+      XCTAssertEqual(epoch, after)
+      await MainActor.run { observer.stopObserving() }
+      rig.server!.releaseDelayedBodies()
+      await rig.session.stop()
+    }
+    let rig = try await rig()
+    _ = try await rig.session.seek(toElapsed: elapsed(29))
+    try await rig.session.play()
+    await rig.setClock(rig.origin + 31)
+    let (audio, observer) = try await observe(rig)
+    let task = skipping(rig)
+    try await until { await rig.session.commercialSkipIsWaiting }
+    await MainActor.run { audio.send(.began(wasSuspended: false)) }
+    assertStayed(try await task.value, .cancelled)
+    await MainActor.run { observer.stopObserving() }
+  }
+  func testSeekDuringThePressIsNotOverridden() async throws {
+    let rig = try await rig()
+    try await hear(rig)
+    let before = rig.requestCount()
+    await rig.session.setCommercialSkipAfterPosition {
+      _ = try? await rig.session.seek(toElapsed: elapsed(10))
+    }
+    do {
+      _ = try await rig.session.skipCommercial()
+      XCTFail("skip ran after the seek")
+    } catch let failure as PlaybackFailure { XCTAssertEqual(failure, .cancelled) }
+    XCTAssertTrue(probes(rig.server!, from: before).isEmpty)
+    let position = await rig.session.position()
+    XCTAssertEqual(try XCTUnwrap(position.elapsed).cmTime.seconds, 10, accuracy: 0.5)
+  }
+  func testPauseDuringThePressIsNotOverridden() async throws {
+    let rig = try await rig()
+    try await hear(rig)
+    let before = rig.requestCount()
+    await rig.session.setCommercialSkipAfterPosition { await rig.session.pause() }
+    do {
+      _ = try await rig.session.skipCommercial()
+      XCTFail("skip ran after the pause")
+    } catch let failure as PlaybackFailure { XCTAssertEqual(failure, .cancelled) }
+    XCTAssertTrue(probes(rig.server!, from: before).isEmpty)
+  }
+  func testViewerSeekDuringTheLandingEndsUndo() async throws {
+    let (rig, _) = try await firstLandingShort()
+    await rig.session.setCommercialSkipAfterWalk {
+      rig.server!.setResponseMode(fromIndex: rig.requestCount() + 1, .rangeOpenDelayed)
+    }
+    let task = skipping(rig)
+    try await until { await rig.session.commercialSkipIsSeeking }
+    rig.server!.setResponseMode(fromIndex: 1, nil)
+    _ = try await rig.session.seek(toElapsed: elapsed(10))
+    assertStayed(try await task.value, .cancelled)
+    let undo = await rig.session.commercialUndoSnapshot
+    XCTAssertNil(undo)
+  }
+  func testFailedLandingKeepsUndo() async throws {
+    let (rig, undo) = try await firstLandingShort()
+    await rig.session.setCommercialSkipAfterWalk {
+      rig.server!.setResponseMode(fromIndex: rig.requestCount() + 1, .disconnectBeforeHeaders)
+    }
+    let result = try await rig.session.skipCommercial()
+    XCTAssertEqual(result.outcome, .skipped(reason: .readFailed))
+    XCTAssertNil(result.target)
+    let after = await rig.session.commercialUndoSnapshot
+    XCTAssertEqual(after, undo)
+  }
+  /// Lands at the first probed silence, then hears the next one, so another walk can land.
+  private func firstLandingShort() async throws -> (Rig, CommercialSkipUndo) {
+    let rig = try await rig()
+    try await hear(rig)
+    let before = rig.requestCount()
+    rig.server!.setResponseMode(
+      fromIndex: before + 2, through: before + 5, .disconnectBeforeHeaders)
+    let first = try await rig.session.skipCommercial()
+    XCTAssertEqual(first.outcome, .skipped(reason: .readFailed))
+    let snapshot = await rig.session.commercialUndoSnapshot
+    let undo = try XCTUnwrap(snapshot)
+    let next = Double(rig.fixture.silenceCentersMicroseconds[2]) / 1e6
+    try await waitUntilAnchored(rig, center: next)
+    await rig.setClock(next + 0.6)
+    return (rig, undo)
   }
   func testResultWithoutLandingKeepsUndo() async throws {
     let rig = try await rig()
@@ -310,16 +446,25 @@ final class CommercialSkipTests: XCTestCase {
     XCTAssertFalse(probes(rig.server!, from: before).isEmpty)
   }
   func testProbeBytesDoNotEnterTheRecordingCache() async throws {
-    let rig = try await rig()
+    let rig = try await rig(pastBufferBytes: 64 * 1024 * 1024)
     try await hear(rig)
-    let before = await rig.session.catalogSnapshot?.capabilities.recordingCache
-    let task = skipping(rig)
-    let result = try await task.value
-    XCTAssertNotNil(result.target)
-    let after = await rig.session.catalogSnapshot?.capabilities.recordingCache
-    XCTAssertEqual(before, after)
-    // The probe reader only writes into the walk's own memory; it has no
-    // reference to the cache, so this checks the cache state did not move.
+    // Let playback reach the cache around the position.
+    try await Task.sleep(for: .milliseconds(300))
+    let position = rig.firstCenter + 0.6
+    await rig.session.setCommercialSkipAfterWalk { await rig.setClock(rig.lastCenter + 1) }
+    let before = rig.requestCount()
+    let result = try await rig.session.skipCommercial()
+    assertStayed(result, .passed)
+    XCTAssertFalse(probes(rig.server!, from: before).isEmpty)
+    await rig.setClock(position)
+    await rig.session.pause()
+    // The cache holds one contiguous range. A probe far ahead that entered
+    // it would replace that range, and this seek would need the network.
+    let requests = rig.requestCount()
+    _ = try await rig.session.seek(toElapsed: elapsed(position - rig.origin))
+    XCTAssertEqual(rig.requestCount(), requests)
+    let cache = await rig.session.inputCapabilities?.recordingCache
+    XCTAssertEqual(cache, .hit)
   }
   func testNoRecentSilenceWaitsAndReadsNothing() async throws {
     let rig = try await rig()

@@ -16,7 +16,12 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
   func testCatchUpSurvivesOutputFlushDuringRateApplication() async throws {
     try await checkCatchUp(outputFlush: true, flushOnRate: true)
   }
-  private func checkCatchUp(outputFlush: Bool, flushOnRate: Bool = false) async throws {
+  func testCatchUpSurvivesDisplayTrailingTheClock() async throws {
+    try await checkCatchUp(outputFlush: false, displayTrailsClock: true)
+  }
+  private func checkCatchUp(
+    outputFlush: Bool, flushOnRate: Bool = false, displayTrailsClock: Bool = false
+  ) async throws {
     let h = try await DVRPlaybackHarness()
     addTeardownBlock {
       await h.session.stop()
@@ -73,6 +78,13 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
     let parked = await h.session.presentationInformation()
     XCTAssertEqual(parked.position?.value, before.position?.value)
     inputAssertEqual(try await h.dvr.snapshot().window, .active)
+    if displayTrailsClock {
+      inputAssertTrue(
+        await OutputActor.run { shelf.moveClockPastNext(on: h.output.backend as! FakeOutput) })
+      try await Task.sleep(for: .milliseconds(100))
+      await OutputActor.run { shelf.showTrailing(on: h.output.backend as! FakeOutput) }
+      try await Task.sleep(for: .milliseconds(60))
+    }
     let deadline = ContinuousClock.now + .seconds(5)
     while try await h.dvr.snapshot().window == .active, ContinuousClock.now < deadline {
       await OutputActor.run { shelf.displayNext(on: h.output.backend as! FakeOutput) }
@@ -212,6 +224,19 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
     if samples.count < 64 { samples.append(sample) }
   }
   func clear() { samples.removeAll() }
+  private var trailing: CMSampleBuffer?
+  func moveClockPastNext(on backend: FakeOutput) -> Bool {
+    while !samples.isEmpty {
+      let sample = samples.removeFirst()
+      let time = CMSampleBufferGetPresentationTimeStamp(sample)
+      guard CMTimeCompare(time, backend.currentTime) > 0 else { continue }
+      backend.currentTime = CMTimeAdd(time, CMSampleBufferGetDuration(sample))
+      trailing = sample
+      return true
+    }
+    return false
+  }
+  func showTrailing(on backend: FakeOutput) { backend.displayedSample = trailing }
   func displayNext(on backend: FakeOutput) {
     while !samples.isEmpty {
       let sample = samples.removeFirst()

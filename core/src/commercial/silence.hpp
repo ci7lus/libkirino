@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+namespace kirino::commercial {
+inline constexpr int64_t kWindowUs = 20000;
+// -55 dBFS, 10^(-55/20).
+inline constexpr float kSilentPeak = 0.0017783f;
+// Seven 20 ms windows: a 0.15 s silence always covers this many whole windows
+// when it lines up with them, and a tone's edge only costs a window at each end.
+inline constexpr size_t kMinSilentWindows = 7;
+inline constexpr int64_t kMaxGapUs = 40000;
+inline constexpr int64_t kHistoryUs = 120'000'000;
+inline constexpr int64_t kDuplicateUs = 20000;
+
+struct Silence {
+  int64_t center_us;
+  int64_t duration_us;
+  uint64_t range; // Silences of different ranges are not linked.
+};
+
+// Turns window peaks into silences. Windows are 20 ms of the loudest channel.
+class SilenceMeter {
+public:
+  // Windows are contiguous from start_us. Returns the silence that ended in
+  // them; when several ended, the last. A gap of more than 40 ms before the
+  // first window ends the open silence there.
+  std::optional<Silence> feed(int64_t start_us, const float *peaks, size_t window_count);
+  // A seek: the open silence has no known end and is dropped.
+  void begin_range();
+
+private:
+  std::optional<Silence> close();
+  uint64_t range_ = 0;
+  bool seen_ = false;
+  int64_t end_us_ = 0;   // End of the last window.
+  size_t silent_ = 0;    // Windows in the open silence.
+  int64_t begin_us_ = 0; // Start of the open silence.
+};
+
+// Silences within 120 s of the newest one, ordered by center.
+class SilenceHistory {
+public:
+  // A silence within 20 ms of a recorded one is the same silence heard again.
+  void add(const Silence &);
+  // Newest first, centers in [position_us - window_us, position_us].
+  size_t anchors(int64_t position_us, int64_t window_us, int64_t *out, size_t capacity) const;
+
+  size_t size() const { return entries_.size(); }
+
+  void clear() { entries_.clear(); }
+
+private:
+  std::vector<Silence> entries_;
+};
+} // namespace kirino::commercial

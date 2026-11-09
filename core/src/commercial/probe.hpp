@@ -13,6 +13,10 @@ struct WindowResult {
   std::vector<int64_t> silences_us;
   // A quiet run still open at the window's end, whatever its length so far.
   std::optional<int64_t> open_silence_start_us;
+  // End of a quiet run that begins at the window's first audio and closes
+  // inside the window. Its true start and center are unknown, so that run is
+  // not in silences_us.
+  std::optional<int64_t> open_head_end_us;
 };
 
 // Decodes a TS byte window, audio only. Times are moved to the value congruent

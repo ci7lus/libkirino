@@ -222,8 +222,14 @@ std::optional<WindowResult> decode_window(std::span<const uint8_t> bytes, uint16
   std::vector<int64_t> newest_first(256);
   newest_first.resize(detector.anchors(range.last_us, newest_first.data(), newest_first.size()));
   result.silences_us.assign(newest_first.rbegin(), newest_first.rend());
+  // A run from the first audio is cut, so its center is later than the real one.
+  const auto head = detector.head_silence_end();
+  if (head)
+    std::erase_if(result.silences_us, [&](int64_t silence) { return silence < *head; });
   for (auto &silence : result.silences_us)
     silence += shift;
+  if (head)
+    result.open_head_end_us = *head + shift;
   if (const auto open = detector.open_silence_start())
     result.open_silence_start_us = *open + shift;
   return result;
@@ -276,11 +282,16 @@ public:
       if (have_previous && std::llabs(previous_time - middle) > kMinWindowGapUs)
         rate = clamp_rate((previous_byte - middle_byte) * 1e6 / double(previous_time - middle));
       predicted = middle_byte + double(target - middle) / 1e6 * rate;
-      if (open_silence_near(latest, target)) {
+      const double half_window = double(window_bytes(false)) / 2;
+      if (open_tail_near(latest, target)) {
         // Starts just before the silence, so the window reaches past its end.
         const double start =
             middle_byte + double(*latest.open_silence_start_us - middle) / 1e6 * rate;
-        predicted = start + double(window_bytes(false)) / 2 - kOpenSilenceLeadSeconds * rate;
+        predicted = start + half_window - kOpenSilenceLeadSeconds * rate;
+      } else if (open_head_near(latest, target)) {
+        // Ends just after the silence, so the window starts before its start.
+        const double end = middle_byte + double(*latest.open_head_end_us - middle) / 1e6 * rate;
+        predicted = end - half_window + kOpenSilenceLeadSeconds * rate;
       }
       have_previous = true;
       previous_time = middle;
@@ -349,13 +360,18 @@ private:
     return base->second + double(target - base->first) / 1e6 * local_rate(target);
   }
 
-  static bool open_silence_near(const WindowResult &window, int64_t target) {
-    return window.open_silence_start_us &&
-           std::llabs(*window.open_silence_start_us - target) <= kGridHitUs;
+  // A silence still open at the window's end continues past it, so there is no
+  // upper bound on the target.
+  static bool open_tail_near(const WindowResult &window, int64_t target) {
+    return window.open_silence_start_us && target >= *window.open_silence_start_us - kGridHitUs;
+  }
+
+  static bool open_head_near(const WindowResult &window, int64_t target) {
+    return window.open_head_end_us && target <= *window.open_head_end_us + kGridHitUs;
   }
 
   // A silence within 0.6 s, or a window that covers the target. A window that
-  // stops inside a silence near the target says nothing about that silence.
+  // cuts a silence near the target says nothing about that silence.
   bool resolved(int64_t target) const {
     for (const auto &window : decoded_)
       for (int64_t silence : window.silences_us)
@@ -363,7 +379,8 @@ private:
           return true;
     for (const auto &window : decoded_)
       if (window.first_us - kCoverToleranceUs <= target &&
-          target <= window.last_us + kCoverToleranceUs && !open_silence_near(window, target))
+          target <= window.last_us + kCoverToleranceUs && !open_tail_near(window, target) &&
+          !open_head_near(window, target))
         return true;
     return false;
   }

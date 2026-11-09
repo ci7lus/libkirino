@@ -152,6 +152,11 @@ public:
     return meter_.open_start_us();
   }
 
+  std::optional<int64_t> head_silence_end() const {
+    std::lock_guard lock(mutex_);
+    return meter_.head_end_us();
+  }
+
   size_t anchors(int64_t position_us, int64_t *out, size_t capacity) const {
     std::lock_guard lock(mutex_);
     return history_.anchors(position_us, kAnchorWindowUs, out, capacity);

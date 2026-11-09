@@ -37,6 +37,10 @@ public:
     return silent_ ? std::optional<int64_t>(begin_us_) : std::nullopt;
   }
 
+  // End of the quiet run that began at the first window of the range and has
+  // closed, of any length. Its true start lies before the range.
+  std::optional<int64_t> head_end_us() const { return head_end_us_; }
+
 private:
   std::optional<Silence> close();
   uint64_t range_ = 0;
@@ -44,6 +48,8 @@ private:
   int64_t end_us_ = 0;   // End of the last window.
   size_t silent_ = 0;    // Windows in the open silence.
   int64_t begin_us_ = 0; // Start of the open silence.
+  bool in_head_ = false; // The open silence began at the range's first window.
+  std::optional<int64_t> head_end_us_;
 };
 
 // Silences within 120 s of the newest one, ordered by center.

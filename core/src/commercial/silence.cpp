@@ -5,6 +5,9 @@
 
 namespace kirino::commercial {
 std::optional<Silence> SilenceMeter::close() {
+  if (silent_ && in_head_)
+    head_end_us_ = end_us_;
+  in_head_ = false;
   std::optional<Silence> out;
   if (silent_ >= kMinSilentWindows) {
     auto duration = int64_t(silent_) * kWindowUs;
@@ -23,12 +26,15 @@ std::optional<Silence> SilenceMeter::feed(int64_t start_us, const float *peaks,
     if (auto closed = close())
       out = closed;
   }
+  const bool first_feed = !seen_;
   seen_ = true;
   for (size_t n = 0; n < window_count; ++n) {
     auto start = start_us + int64_t(n) * kWindowUs;
     if (peaks[n] <= kSilentPeak) {
-      if (!silent_)
+      if (!silent_) {
         begin_us_ = start;
+        in_head_ = first_feed && n == 0;
+      }
       ++silent_;
     } else if (auto closed = close()) {
       out = closed;
@@ -41,6 +47,8 @@ std::optional<Silence> SilenceMeter::feed(int64_t start_us, const float *peaks,
 void SilenceMeter::begin_range() {
   silent_ = 0;
   seen_ = false;
+  in_head_ = false;
+  head_end_us_.reset();
   ++range_;
 }
 

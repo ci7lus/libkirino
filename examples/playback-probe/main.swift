@@ -83,6 +83,7 @@ struct Options {
       [
         "playback", "live-pause", "captions", "display-observation", "image-capture",
         "broadcast-data", "broadcast-observation", "dvr", "minimum-video-height",
+        "commercial-skip",
       ].contains(
         scenario)
     else {
@@ -318,7 +319,7 @@ func residentBytes() -> UInt64? {
   private func run() async {
     if [
       "captions", "display-observation", "image-capture", "broadcast-data",
-      "broadcast-observation", "dvr", "minimum-video-height",
+      "broadcast-observation", "dvr", "minimum-video-height", "commercial-skip",
     ].contains(
       options.scenario)
     {

@@ -247,6 +247,9 @@ private func elapsedMilliseconds(_ begin: ContinuousClock.Instant) -> Double {
   -> Bool
 {
   if options.scenario == "dvr" { return await runDVRScenario(options: options, show: show) }
+  if options.scenario == "commercial-skip" {
+    return await runCommercialSkipProbe(options: options, show: show)
+  }
   if options.scenario == "broadcast-observation" {
     return await runBroadcastObservation(options: options, show: show)
   }

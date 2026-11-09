@@ -20,6 +20,7 @@ protocol MediaWorking: AnyObject, Sendable {
   func requestInformationRetry()
   func configureBroadcast(_ command: BroadcastCommand)
   func configureCaptionBudget(_ budget: CaptionBudget?)
+  func configureCommercialDetector(_ detector: CommercialDetector?)
   func configureVideoOutput(minimumHeight: Int?, budget: VideoImageBudget?)
 }
 
@@ -31,6 +32,7 @@ extension MediaWorking {
   func requestInformation() {}
   func requestInformationRetry() { requestInformation() }
   func configureBroadcast(_ command: BroadcastCommand) {}
+  func configureCommercialDetector(_ detector: CommercialDetector?) {}
 }
 
 extension PlaybackFailure {
@@ -79,6 +81,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private let limits: PlaybackLimits
   private let deinterlace: DeinterlaceMode
   private var captionBudget: CaptionBudget?
+  private var commercialDetector: CommercialDetector?
   private var minimumVideoHeight: UInt32 = 0
   private var videoImageBudget: VideoImageBudget?
   private var input: (any InputDriver)?
@@ -131,6 +134,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
 
   func configureCaptionBudget(_ budget: CaptionBudget?) {
     lock.withLock { if task == nil { captionBudget = budget } }
+  }
+  func configureCommercialDetector(_ detector: CommercialDetector?) {
+    lock.withLock { if task == nil { commercialDetector = detector } }
   }
   func configureVideoOutput(minimumHeight: Int?, budget: VideoImageBudget?) {
     lock.withLock {
@@ -440,6 +446,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   ) throws -> OpenedMediaInput {
     var config = KirinoAppleWorkerConfig()
     config.caption_budget = captionBudget?.native
+    config.commercial_detector = commercialDetector?.native
     config.minimum_video_height = minimumVideoHeight
     config.video_budget = videoImageBudget?.native
     config.worker_generation = generation

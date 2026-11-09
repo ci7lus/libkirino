@@ -5,6 +5,7 @@
 #include "KirinoFrameBridge.h"
 #include "KirinoInputBridge.h"
 #include "KirinoVideoScaler.h"
+#include "kirino/commercial.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -86,6 +87,9 @@ typedef struct {
   KirinoCaptionBudget *caption_budget; /* Borrowed at open; worker retains. */
   uint32_t minimum_video_height;       /* Zero preserves decoded output dimensions. */
   KirinoVideoBudget *video_budget; /* Borrowed at open; one scope retained across worker output. */
+  /* Borrowed; must outlive the worker. Fed the decoded audio of an MPEG-2 TS
+   * source. An MMT source never feeds it. */
+  KirinoCommercialDetector *commercial_detector;
 } KirinoAppleWorkerConfig;
 
 typedef struct {

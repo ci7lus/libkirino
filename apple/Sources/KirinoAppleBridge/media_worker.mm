@@ -747,6 +747,7 @@ struct KirinoAppleWorker {
   uint64_t caption_store_revision = 0; // Advances whenever the store set changes.
   Owned<KirinoCaptionBudget, kirino_caption_budget_release> caption_budget{
       nullptr, kirino_caption_budget_release};
+  KirinoCommercialDetector *commercial_detector = nullptr;
   std::shared_ptr<const KirinoClockEvidence> caption_clock;
   std::deque<int64_t> pending_caption_offsets;
 
@@ -1328,6 +1329,8 @@ struct KirinoAppleWorker {
           return KIRINO_AGAIN;
         slot->minimum_time = kCMTimeInvalid;
       }
+      if (commercial_detector && !demux->mmt)
+        kirino_commercial_detector_feed_audio(commercial_detector, &view);
       auto media = std::make_unique<KirinoAppleMedia>();
       auto status =
           kirino_apple_copy_audio_sample(frame, audio_command.output, &media->sample, &failure);
@@ -2359,6 +2362,7 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
       kirino_caption_budget_retain(config.caption_budget);
       worker->caption_budget.reset(config.caption_budget);
     }
+    worker->commercial_detector = config.commercial_detector;
     worker->audio_recovery_bytes =
         config.demux.max_recovery_bytes ? config.demux.max_recovery_bytes : 8 * 1024 * 1024;
     worker->audio_recovery_milliseconds =

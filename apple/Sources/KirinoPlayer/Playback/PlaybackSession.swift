@@ -1699,6 +1699,9 @@ public actor PlaybackSession {
   private let workerFactory: @Sendable () -> any MediaWorking
   private let limits: PlaybackLimits
   private let captionBudget: CaptionBudget?
+  /// Outlives each worker, because a seek replaces the worker and keeps the silences.
+  nonisolated let commercialDetector = CommercialDetector()
+  private var commercialTrack: PlaybackTrackID?
   private var run: Run?
   private var retirement: Task<Void, Never>?
   private var activeGenerations: Set<UInt64> = []
@@ -3324,6 +3327,13 @@ public actor PlaybackSession {
     }
     let current = workerFactory()
     current.configureCaptionBudget(captionBudget)
+    current.configureCommercialDetector(commercialDetector)
+    if purpose == .prepare {
+      commercialDetector?.reset()
+      commercialTrack = nil
+    } else {
+      commercialDetector?.beginRange()
+    }
     current.configureVideoOutput(minimumHeight: minimumVideoHeight, budget: videoImageBudget)
     current.configureBroadcast(broadcastControl.begin(broadcastRequest))
     current.events.admission.accept(
@@ -4011,6 +4021,10 @@ public actor PlaybackSession {
       guard token == generation, result.requestRevision == audioIntent.revision,
         audioRevision == result.outputRevision
       else { return true }
+      if let track = result.appliedTrack {
+        if let heard = commercialTrack, heard != track { commercialDetector?.reset() }
+        commercialTrack = track
+      }
       audioSelectionSnapshot = SelectionSnapshot(
         requested: audioIntent.requested, dualMono: audioIntent.dualMono,
         requestedRevision: audioIntent.revision, appliedRevision: result.appliedRevision,
@@ -4101,6 +4115,9 @@ public actor PlaybackSession {
       guard catalog.tracks.contains(where: { $0.kind == .audio || $0.kind == .video }) else {
         fail(.unsupported)
         return true
+      }
+      if let previous = self.catalog, previous.serviceID != catalog.serviceID {
+        commercialDetector?.reset()
       }
       self.catalog = catalog
       if startup != .running { resetStartup() }
@@ -4249,6 +4266,7 @@ public actor PlaybackSession {
     guard incoming >= previous else { return false }
     guard incoming != previous else { return true }
     nativeEpoch = incoming
+    commercialDetector?.reset()
     recordingSeekRate = nil
     publishAdmission()
     guard position.isNumeric else {

@@ -472,6 +472,15 @@ void a_window_ending_in_a_silence_is_read_once_more() {
   CHECK(!has_near(window->silences_us, f.silences[2], 600'000));
   CHECK(window->last_us + 100'000 >= f.silences[2]);
   CHECK(s.calls[1].offset >= first.offset + first.count);
+  // The retry window starts 0.2 s before the silence, so it ends a window later.
+  const double middle_byte = double(first.offset) + double(first.count) / 2;
+  const int64_t middle = window->first_us + (window->last_us - window->first_us) / 2;
+  const double slope =
+      (middle_byte - double(r.position_byte)) * 1e6 / double(middle - r.position_us);
+  const double rate = std::clamp(slope, 0.5 * f.rate, 1.5 * f.rate);
+  const double start = middle_byte + double(*window->open_silence_start_us - middle) / 1e6 * rate;
+  const double expected_end = start + double(size_t(2.0 * f.rate)) - 0.2 * rate;
+  CHECK(std::fabs(double(s.calls[1].offset + s.calls[1].count) - expected_end) < 0.05 * f.rate);
 }
 
 void walk_gives_up_after_four_locate_attempts() {

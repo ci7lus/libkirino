@@ -15,9 +15,10 @@ final class NativeRecordingOrigin: @unchecked Sendable {
 enum RecordingSeekTarget: Sendable, Equatable {
   case mediaTime(PlaybackTime)
   case byteOffset(UInt64)
-  /// MMT has no media-time lookup. The seek starts at a byte position
-  /// estimated before the time and drops output before it; `readAllowance`
-  /// widens the pre-roll read bound by the bytes estimated between the two.
+  /// A media-time seek without a lookup: MMT has none, and a commercial skip
+  /// already knows the byte. The seek starts at a byte position before the
+  /// time and drops output before it; `readAllowance` widens the pre-roll
+  /// read bound by the bytes estimated between the two.
   case estimatedMediaTime(PlaybackTime, byteOffset: UInt64, readAllowance: UInt64)
   var startsAtByte: Bool {
     if case .mediaTime = self { return false }

@@ -101,6 +101,7 @@ struct KirinoDemux {
   uint16_t requested_sid = 0;
   KirinoServiceSelectionInfo selection_info() const;
   bool byte_seek_preroll = false;
+  uint64_t byte_seek_allowance = 0; // Read beyond the recovery budget to trim to a time.
   KirinoStatus seek_byte(uint64_t, KirinoByteSeekResult *);
   void invalidate_seek();
   std::optional<KirinoDVRClockBinding> dvr_binding;

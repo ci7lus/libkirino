@@ -3185,15 +3185,9 @@ public actor PlaybackSession {
     guard source != nil, catalog != nil else { throw PlaybackFailure.invalidState }
     guard requested.valid, requested.timescale > 0, requested.value >= 0, requested.epoch == 0
     else { throw PlaybackFailure.invalidValue }
-    let info = informationPublication()
-    let time = info?.capabilities?.recordingTime ?? catalog?.capabilities.recordingTime
-    guard time?.mediaTimelineDiscontinuous != true else { throw PlaybackFailure.unsupported }
-    guard
-      let origin = info?.recordingStart.mediaOrigin ?? source?.recordingStart.mediaOrigin
-        ?? catalog?.capabilities.recordingTime.flatMap({
-          $0.originObserved ? $0.observedStart : nil
-        })
-    else { throw PlaybackFailure.unsupported }
+    guard let origin = continuousRecordingOrigin(informationPublication()) else {
+      throw PlaybackFailure.unsupported
+    }
     let media = CMTimeAdd(origin.cmTime, requested.cmTime)
     guard media.isNumeric else { throw PlaybackFailure.invalidValue }
     if catalog?.mmtService == true {
@@ -3208,6 +3202,35 @@ public actor PlaybackSession {
           byteOffset: start.offset, readAllowance: start.readAllowance), requested: requested)
     }
     return try await performSeek(.mediaTime(PlaybackTime(media, epoch: 0)), requested: requested)
+  }
+  /// The media time of elapsed zero, or nil on a discontinuous timeline.
+  private func continuousRecordingOrigin(_ info: NativeInformationPublication?) -> PlaybackTime? {
+    let time = info?.capabilities?.recordingTime ?? catalog?.capabilities.recordingTime
+    guard time?.mediaTimelineDiscontinuous != true else { return nil }
+    return info?.recordingStart.mediaOrigin ?? source?.recordingStart.mediaOrigin
+      ?? catalog?.capabilities.recordingTime.flatMap { $0.originObserved ? $0.observedStart : nil }
+  }
+  /// A landing at a time whose byte is already known: decoding starts 1 s of
+  /// bytes before it and trims to the time, with no time lookup. Video at a
+  /// byte is later than audio at that byte, which the 1 s covers.
+  func seek(toElapsed requested: PlaybackTime, fromKnownByte byte: UInt64, bytesPerSecond: Double)
+    async throws -> SeekResult
+  {
+    guard source != nil, catalog != nil else { throw PlaybackFailure.invalidState }
+    guard requested.valid, requested.timescale > 0, requested.value >= 0, requested.epoch == 0,
+      bytesPerSecond.isFinite, bytesPerSecond > 0, bytesPerSecond < 1e12
+    else { throw PlaybackFailure.invalidValue }
+    guard let origin = continuousRecordingOrigin(informationPublication()) else {
+      throw PlaybackFailure.unsupported
+    }
+    let media = CMTimeAdd(origin.cmTime, requested.cmTime)
+    guard media.isNumeric else { throw PlaybackFailure.invalidValue }
+    let oneSecond = UInt64(bytesPerSecond.rounded(.up))
+    return try await performSeek(
+      .estimatedMediaTime(
+        PlaybackTime(media, epoch: 0),
+        byteOffset: byte > oneSecond ? byte - oneSecond : 0, readAllowance: oneSecond * 2),
+      requested: requested)
   }
   public func seek(toByteFraction fraction: Double) async throws -> ByteSeekResult {
     guard fraction.isFinite, fraction >= 0, fraction <= 1 else {

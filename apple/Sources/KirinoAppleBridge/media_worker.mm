@@ -2465,22 +2465,20 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
                      : demux->config.max_recovery_bytes;
       const auto &trim = config.seek_target.media_time;
       if (trim.valid) {
-        // Only MMT estimates a time by byte position; TS looks the time up.
-        if (!demux->mmt)
-          return KIRINO_UNSUPPORTED;
         if (trim.timescale <= 0 || trim.value < 0)
           return KIRINO_INVALID_DATA;
         worker->seek_trim = CMTimeMake(trim.value, trim.timescale);
         if (config.seek_target.trim_read_bytes > UINT64_MAX - preroll_bytes)
           return KIRINO_INVALID_DATA;
         preroll_bytes += config.seek_target.trim_read_bytes;
+        demux->byte_seek_allowance = config.seek_target.trim_read_bytes;
       }
       if (config.initialize_at_byte_seek) {
         worker->input.limit = preroll_bytes;
         worker->input.bytes = 0;
         if (!demux->mmt) {
           demux->timing.sought = true;
-          demux->io.begin_byte_seek(demux->config.max_recovery_bytes,
+          demux->io.begin_byte_seek(demux->config.max_recovery_bytes + demux->byte_seek_allowance,
                                     demux->config.max_recovery_milliseconds);
         }
       } else {

@@ -129,6 +129,96 @@ import XCTest
       XCTAssertEqual(backend.rate, 0)
     }
   }
+  private func stuckOutput(epoch: UInt64 = 3) async throws -> (
+    FakeOutput, AppleOutput, CMSampleBuffer
+  ) {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.flush(at: .zero, epoch: epoch))
+    let sample = try SyntheticSamples.video()
+    XCTAssertEqual(output.enqueueVideo(sample, output: .normal, epoch: epoch), .accepted)
+    backend.displayedSample = sample
+    backend.videoResult = .backpressure
+    return (backend, output, sample)
+  }
+
+  func testRendererRefusingAfterItsVideoRanOutResumesKeepingPictureAndClock() async throws {
+    let (backend, output, sample) = try await stuckOutput()
+    output.setRate(1, at: .invalid)
+    backend.currentTime = .init(value: 10, timescale: 1)
+    let flushes = backend.physicalFlushCount
+    let audioFlushes = backend.audioFlushCount
+    XCTAssertEqual(output.enqueueVideo(sample, output: .normal, epoch: 3), .backpressure)
+    try await wait { backend.physicalFlushCount == flushes + 1 && !backend.isFlushing }
+    backend.videoResult = .accepted
+    try await wait { output.enqueueVideo(sample, output: .normal, epoch: 3) == .accepted }
+    XCTAssertNotNil(backend.displayedSample)
+    XCTAssertEqual(backend.audioFlushCount, audioFlushes)
+    XCTAssertEqual(backend.rate, 1)
+    XCTAssertEqual(backend.currentTime, .init(value: 10, timescale: 1))
+  }
+
+  func testRendererRefusingWhileItStillHoldsVideoIsLeftAlone() async throws {
+    let (backend, output, sample) = try await stuckOutput()
+    let flushes = backend.physicalFlushCount
+    for _ in 0..<5 {
+      XCTAssertEqual(output.enqueueVideo(sample, output: .normal, epoch: 3), .backpressure)
+      await Task.yield()
+    }
+    XCTAssertEqual(backend.physicalFlushCount, flushes)
+  }
+
+  func testRendererThatStaysStuckIsFlushedOncePerClockInterval() async throws {
+    let (backend, output, sample) = try await stuckOutput()
+    backend.currentTime = .init(value: 10, timescale: 1)
+    let flushes = backend.physicalFlushCount
+    XCTAssertEqual(output.enqueueVideo(sample, output: .normal, epoch: 3), .backpressure)
+    try await wait { backend.physicalFlushCount == flushes + 1 && !backend.isFlushing }
+    for _ in 0..<5 {
+      _ = output.enqueueVideo(sample, output: .normal, epoch: 3)
+      await Task.yield()
+    }
+    XCTAssertEqual(backend.physicalFlushCount, flushes + 1)
+    backend.currentTime = .init(value: 11, timescale: 1)
+    try await wait {
+      _ = output.enqueueVideo(sample, output: .normal, epoch: 3)
+      return backend.physicalFlushCount == flushes + 2
+    }
+  }
+
+  func testVideoSuppliedBeforeANewEpochCannotLookStuck() async throws {
+    let (backend, output, sample) = try await stuckOutput()
+    inputAssertTrue(await output.flush(at: .init(value: 10, timescale: 1), epoch: 4))
+    let flushes = backend.physicalFlushCount
+    XCTAssertEqual(output.enqueueVideo(sample, output: .normal, epoch: 4), .backpressure)
+    await Task.yield()
+    XCTAssertEqual(backend.physicalFlushCount, flushes)
+  }
+
+  func testRendererDemandingAFlushIsNotTreatedAsStuck() async throws {
+    let (backend, output, sample) = try await stuckOutput()
+    backend.currentTime = .init(value: 10, timescale: 1)
+    backend.normalRequiresFlush = true
+    let flushes = backend.physicalFlushCount
+    XCTAssertEqual(output.enqueueVideo(sample, output: .normal, epoch: 3), .backpressure)
+    await Task.yield()
+    XCTAssertEqual(backend.physicalFlushCount, flushes)
+  }
+
+  func testFlushThatNeverCompletesFailsTheOutput() async throws {
+    let (backend, output, sample) = try await stuckOutput()
+    backend.currentTime = .init(value: 10, timescale: 1)
+    backend.flushSucceeds = false
+    var failed = false
+    let listener = Task { @OutputActor in
+      for await event in output.events { if case .failed = event { failed = true } }
+    }
+    defer { listener.cancel() }
+    XCTAssertEqual(output.enqueueVideo(sample, output: .normal, epoch: 3), .backpressure)
+    try await wait { failed }
+  }
+
   private func wait(_ predicate: @OutputActor () async -> Bool) async throws {
     let deadline = ContinuousClock.now + .seconds(3)
     while !(await predicate()), ContinuousClock.now < deadline { await Task.yield() }

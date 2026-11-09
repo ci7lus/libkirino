@@ -67,6 +67,12 @@ import KirinoAppleBridge
   private var audioSelectionRevision: UInt64 = 0
   private var videoSelectionRevision: UInt64 = 0
   private var videoBlocked = false
+  private struct NormalVideoSupply {
+    let epoch, revision: UInt64
+    var end: CMTime
+  }
+  private var normalSupply: NormalVideoSupply?
+  private static let normalStarvationLimit = CMTime(value: 1, timescale: 2)
   private var pipBlocked = false
   private var pipFlushSerial: UInt64 = 0
   private var pipFrozen = false
@@ -242,6 +248,7 @@ import KirinoAppleBridge
     guard activity.routeRevision >= normalActivity.routeRevision else { return false }
     let previous = normalActivity.activity
     normalActivity = activity
+    normalSupply = nil
     normalActivityReady = false
     normalActivitySerial &+= 1
     let serial = normalActivitySerial
@@ -460,7 +467,47 @@ import KirinoAppleBridge
     #if DEBUG
       diagnosticOutcome = result
     #endif
+    if output == .normal { noteNormalVideo(result, sample, epoch: epoch, revision: revision) }
     return result
+  }
+  private func noteNormalVideo(
+    _ result: EnqueueResult, _ sample: CMSampleBuffer, epoch: UInt64, revision: UInt64
+  ) {
+    switch result {
+    case .accepted:
+      let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+      let duration = CMSampleBufferGetDuration(sample)
+      normalSupply = .init(
+        epoch: epoch, revision: revision,
+        end: duration.isNumeric ? CMTimeAdd(pts, duration) : pts)
+    case .backpressure:
+      guard let supply = normalSupply, supply.epoch == epoch, supply.revision == revision,
+        physicalFlush == nil, backend.normalVideoState == .available,
+        CMTimeCompare(backend.currentTime, CMTimeAdd(supply.end, Self.normalStarvationLimit)) >= 0
+      else { return }
+      normalSupply?.end = backend.currentTime
+      flushStarvedNormalVideo()
+    case .failed, .stale: break
+    }
+  }
+  /// The renderer can keep reporting not ready with its queue empty and no error, until a
+  /// flush. Nothing is queued to lose, and the displayed image stays until the next frame.
+  private func flushStarvedNormalVideo() {
+    let serial = videoFlushSerial
+    let global = revision
+    videoBlocked = true
+    let task = Task { @OutputActor [backend] in
+      await backend.flushVideo(output: .normal, preservingDisplayedImage: true)
+    }
+    let flushID = UUID()
+    physicalFlush = (flushID, task)
+    Task { @OutputActor [weak self] in
+      let success = await task.value
+      guard let self else { return }
+      if self.physicalFlush?.id == flushID { self.physicalFlush = nil }
+      if serial == self.videoFlushSerial { self.videoBlocked = false }
+      if !success, global == self.revision { self.continuation.yield(.failed(code: -1)) }
+    }
   }
   private var pipAttachment: Task<Bool, Never>?
   private var pipAttachmentID: UUID?

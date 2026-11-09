@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import CoreMedia
 import KirinoAppleBridge
 
 struct PlaybackLimits: Sendable {
@@ -47,6 +48,8 @@ struct PlaybackLimits: Sendable {
   let steadyMonitorMilliseconds = 33
   /// Steady pumping may reuse the displayed-frame copy for one display refresh.
   let steadyDisplayedReuse = Duration.milliseconds(16)
+  /// How far behind the clock the renderer may still put a frame on screen.
+  let maxDisplayLag = CMTime(value: 1, timescale: 5)
   let maxRetainedOutputFrames: Int
   let maxRetainedOutputBytes: Int
   let seekPrerollMilliseconds: UInt32 = 2000

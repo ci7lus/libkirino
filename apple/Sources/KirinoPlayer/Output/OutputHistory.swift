@@ -163,7 +163,10 @@ struct OutputHistory: Sendable {
     }
     return match
   }
-  mutating func trim(at position: CMTime, protecting surfaceID: UInt32? = nil) {
+  mutating func trim(
+    at position: CMTime, protecting surfaceID: UInt32? = nil,
+    retainingDisplayLag displayLag: CMTime = .zero
+  ) {
     if let handover = pipHandover, position.isNumeric,
       CMTimeCompare(position, handover.end) >= 0
     {
@@ -184,11 +187,19 @@ struct OutputHistory: Sendable {
     let protected = surfaceID.flatMap { id in
       samples.first(where: { Self.matches($0, surfaceID: id) })
     }
+    let displayedPTS = protected.map { CMSampleBufferGetPresentationTimeStamp($0.sample) }
+    let lagBegin = CMTimeSubtract(position, displayLag)
     samples.removeAll {
       if $0 === protected { return false }
-      let end = CMTimeAdd(
-        CMSampleBufferGetPresentationTimeStamp($0.sample),
-        CMSampleBufferGetDuration($0.sample))
+      let pts = CMSampleBufferGetPresentationTimeStamp($0.sample)
+      let end = CMTimeAdd(pts, CMSampleBufferGetDuration($0.sample))
+      // The renderer shows frames in order and can trail the clock, so a
+      // frame after the observed one may still reach the screen.
+      if $0.kind == .video, let displayedPTS, CMTimeCompare(pts, displayedPTS) >= 0,
+        CMTimeCompare(end, lagBegin) > 0
+      {
+        return false
+      }
       return end.isNumeric && CMTimeCompare(end, position) <= 0
     }
   }

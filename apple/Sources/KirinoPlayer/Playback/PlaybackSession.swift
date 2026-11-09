@@ -4814,7 +4814,8 @@ public actor PlaybackSession {
     }
     publishInformationNotice()
     history.trim(
-      at: currentPosition, protecting: normalActivity == .active ? presentation.surfaceID : nil)
+      at: currentPosition, protecting: normalActivity == .active ? presentation.surfaceID : nil,
+      retainingDisplayLag: limits.maxDisplayLag)
     evidence.trim(at: currentPosition)
     await pumpPiPHandover(at: currentPosition)
     guard token == generation, outputEpoch == epoch else { return .progress }

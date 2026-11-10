@@ -76,9 +76,11 @@ final class FrozenPresentationTests: XCTestCase, @unchecked Sendable {
     XCTAssertTrue(
       mailbox.appliedCaption?.image === image, "sealed caption accepted later timeline work")
     mailbox.setVisible(false)
-    await Task.yield()
-    XCTAssertTrue(
-      mailbox.appliedCaption?.image === image, "hiding discarded the frozen caption")
+    await waitUntil { !mailbox.captureSnapshot().isApplying }
+    XCTAssertNil(mailbox.appliedCaption?.image)
+    XCTAssertEqual(mailbox.appliedCaption?.caption.state, .hidden)
+    XCTAssertEqual(mailbox.appliedCaption?.superimpose.state, .hidden)
+    XCTAssertTrue(frozen.caption.image === image, "hiding discarded the frozen caption")
   }
 
   func testNoVideoBeforeFirstDisplayOrAudioOnly() async throws {

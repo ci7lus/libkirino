@@ -744,6 +744,7 @@ public actor PlaybackSession {
   private(set) var generation: UInt64 = 0
   private(set) var recordingSeekRate: RecordingSeekRate?
   private var observedVideoDecode: ObservedVideoDecode?
+  private var appliedAudioOutput = AudioOutputMode.direct
   private var reportedUltraHDSoftwareDecode = false
   private(set) var epoch: UInt64 = 0 {
     didSet { if oldValue != epoch { broadcastControl.invalidatePresentation() } }
@@ -2032,6 +2033,20 @@ public actor PlaybackSession {
   ) async throws {
     recordUserOperation()
     cancelCommercialSkip()
+    try await applyAudioSelection(selection, dualMono: dualMono, output: mode)
+  }
+  /// A route change reselects the same track, so the selection and gain stay.
+  private func followRouteWithAudioOutput() async {
+    guard audioIntent.output == .matchingRoute,
+      audioIntent.output.resolved(on: audioRoute.snapshot) != appliedAudioOutput
+    else { return }
+    try? await applyAudioSelection(
+      audioIntent.requested, dualMono: audioIntent.dualMono, output: .matchingRoute)
+  }
+  private func applyAudioSelection(
+    _ selection: TrackSelection, dualMono: DualMonoSelection,
+    output mode: AudioOutputMode
+  ) async throws {
     defer { reconcileMonitor() }
     guard let catalog, source != nil else { throw PlaybackFailure.invalidState }
     let revision = audioIntent.revision + 1
@@ -2057,7 +2072,7 @@ public actor PlaybackSession {
     await applyRate()
     let position = await trackSelectionPosition()
     guard token == generation, revision == audioIntent.revision else { return }
-    run?.worker.selectAudio(audioIntent.resolve(in: catalog, position: position))
+    sendAudioSelection(in: catalog, position: position)
     wake.signal()
   }
   public func selectVideo(_ selection: TrackSelection) async throws {
@@ -2524,6 +2539,11 @@ public actor PlaybackSession {
   private func joined(_ generation: UInt64) {
     activeGenerations.remove(generation)
     activeWorkers = activeGenerations.count
+  }
+  private func sendAudioSelection(in catalog: PlaybackCatalog, position: PlaybackTime) {
+    let command = audioIntent.resolve(in: catalog, position: position, route: audioRoute.snapshot)
+    appliedAudioOutput = command.output
+    run?.worker.selectAudio(command)
   }
   private func noteVideoDecoded(_ media: OwnedMedia) {
     observedVideoDecode = .delivered
@@ -4154,6 +4174,8 @@ public actor PlaybackSession {
       outputRecovering = false
       await output.setRouteBlocked(false, revision: gateRevision)
       guard sourceIncarnation == sourceToken, !audioRoute.blocksOutput else { return }
+      await followRouteWithAudioOutput()
+      guard sourceIncarnation == sourceToken, !audioRoute.blocksOutput else { return }
       if pipEnabled, let catalog, state == .playing || state == .buffering {
         await pipBranch.recover(
           scope: PresentationScope(
@@ -4538,7 +4560,7 @@ public actor PlaybackSession {
       let token = generation
       let position = await trackSelectionPosition()
       guard token == generation else { return true }
-      run?.worker.selectAudio(audioIntent.resolve(in: catalog, position: position))
+      sendAudioSelection(in: catalog, position: position)
       run?.worker.selectVideo(
         VideoSelectionCommand(videoIntent.resolve(in: catalog, position: position)))
     case .media(let media, _):

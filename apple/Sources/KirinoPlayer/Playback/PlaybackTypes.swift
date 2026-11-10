@@ -12,9 +12,17 @@ public enum DualMonoSelection: Sendable, Equatable {
 }
 /// Channel layout delivered to the OS. `direct` keeps the decoded channels;
 /// `surround51` and `stereo` apply the broadcast ARIB downmix to sources with
-/// more channels and pass smaller sources through.
+/// more channels and pass smaller sources through. `matchingRoute` applies the
+/// stereo downmix on a route the audio session reports as stereo without spatial
+/// audio, and `direct` otherwise, following route changes.
 public enum AudioOutputMode: Sendable, Equatable {
-  case direct, surround51, stereo
+  case direct, surround51, stereo, matchingRoute
+  func resolved(on route: AudioRouteSnapshot?) -> AudioOutputMode {
+    guard self == .matchingRoute else { return self }
+    guard let route, route.outputChannels > 0, route.outputChannels < 6, !route.spatialAudioEnabled
+    else { return .direct }
+    return .stereo
+  }
 }
 public enum CaptionPlane: Sendable, Hashable {
   case caption, superimpose
@@ -43,6 +51,9 @@ public struct PlaybackTime: Sendable, Equatable, Codable {
     self.init(value: time.value, timescale: time.timescale, epoch: epoch, valid: time.isNumeric)
   }
 }
+public struct AudioDownmixCapabilities: Sendable, Equatable {
+  public let surround51, stereo: Bool
+}
 public struct PlaybackTrack: Sendable, Equatable {
   public enum Kind: Sendable, Equatable { case unknown, video, audio, caption }
   public enum Codec: Sendable, Equatable { case unknown, mpeg2, h264, aac, b24, hevc, aacLatm, b62 }
@@ -61,6 +72,11 @@ public struct PlaybackTrack: Sendable, Equatable {
   public let languages: [TrackLanguage]
   public let audio: TrackAudioMetadata?
   public let video: TrackVideoMetadata?
+  /// Which output modes change this audio track's channels. Decode support is
+  /// `decode`; the OS spatialization request and route are in the audio session update.
+  public var audioDownmix: AudioDownmixCapabilities? {
+    audio?.channels.map { AudioDownmixCapabilities(surround51: $0 > 6, stereo: $0 > 2) }
+  }
   public let demux: TrackCapability
   public let decode: TrackCapability
   public let output: TrackCapability

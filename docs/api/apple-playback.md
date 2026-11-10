@@ -42,6 +42,13 @@ let session = await PlaybackSession(connectionTimeout: .seconds(60), deinterlace
 要求した選択、実際に適用したトラック、利用可否と理由、要求時と適用時のリビジョンは、`audioSelectionSnapshot`や`videoSelectionSnapshot`、または対応する選択イベントで取得できます。  
 要求を送っても、ネイティブワーカーが受理するまでは保留になる場合があります。  
 指定したトラックを利用できない場合は利用不可のままです。自動選択では選択中のサービスで利用できる既定のトラックを選びます。  
+`selectAudio(_:dualMono:output:)`では`AudioOutputMode`を指定します。  
+既定の`.direct`はデコードしたチャンネルをOSに渡します。`.surround51`と`.stereo`は、それぞれの出力よりチャンネル数が多いソースにARIBのダウンミックスを適用し、少ないソースは変更せずに渡します。この3つは手動で指定するモードです。  
+`.matchingRoute`は、オーディオセッションが空間オーディオなしの6チャンネル未満の経路を報告すると、ステレオにダウンミックスします。それ以外は`.direct`を使い、経路が変わると同じトラックを選び直します。  
+macOSなど、オーディオセッションを登録していない場合は`.direct`のままです。  
+入力のチャンネル構成は`PlaybackTrack.audio`、デコードの可否は`decode`、チャンネル構成を変えるモードは`audioDownmix`で確認できます。  
+マルチチャンネルの宣言、空間オーディオの方針、音声経路はオーディオセッションの更新で確認します。  
+実際にどのように聞こえるかは、これらの情報では判断できません。  
 B62字幕では`CaptionSettings.language = .tag(n)`によって、ARIB STD-B60の`subtitle_tag`が`n`のアセットを選択します。タグは`PlaybackTrack.captionSubtitleTag`から取得し、一致するアセットがなければ字幕を表示しません。  
 B24では、このタグがトラック内の言語を指定します。  
 映像がデコードされるまで、`transportCapabilities()`の`decode`と`display`は保留です。  

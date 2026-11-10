@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import AVFoundation
+import KirinoAppleBridge
 import XCTest
 
 @testable import KirinoPlayer
@@ -53,6 +54,59 @@ import XCTest
     XCTAssertEqual(audio.multichannelWrites, 4)
     observer.stopObserving()
     await session.stop()
+  }
+  func testMatchingRouteDownmixesOnlyOnAStereoRoute() {
+    func route(_ channels: Int, spatial: Bool = false) -> AudioRouteSnapshot {
+      AudioRouteSnapshot(
+        revision: 1, reason: 0, outputPorts: [], previousOutputPorts: nil,
+        outputChannels: channels, sampleRate: 48000, spatialAudioEnabled: spatial)
+    }
+    XCTAssertEqual(AudioOutputMode.matchingRoute.resolved(on: nil), .direct)
+    XCTAssertEqual(AudioOutputMode.matchingRoute.resolved(on: route(2)), .stereo)
+    XCTAssertEqual(AudioOutputMode.matchingRoute.resolved(on: route(2, spatial: true)), .direct)
+    XCTAssertEqual(AudioOutputMode.matchingRoute.resolved(on: route(6)), .direct)
+    XCTAssertEqual(AudioOutputMode.surround51.resolved(on: route(2)), .surround51)
+  }
+  func testMatchingRouteFollowsARouteChangeOnce() async throws {
+    let backend = await OutputActor.run {
+      let value = FakeOutput()
+      value.autoComplete = true
+      return value
+    }
+    let worker = FakeMediaWorker()
+    let session = PlaybackSession(
+      output: await AppleOutput(backend: backend), workerFactory: { worker })
+    _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture.ts"))))
+    try await session.play()
+    let audio = FakeAudioSession()
+    let observer = AudioSessionObservation(session: session, audioSession: audio, policy: .manual)
+    observer.startObserving()
+    try await wait { audio.routeObserverCount == 1 }
+    try await session.selectAudio(.automatic, output: .matchingRoute)
+    audio.sendRoute(route(1, channels: 6, port: "HDMI"))
+    try await wait { worker.latestAudioSelection?.output == .direct }
+    audio.sendRoute(route(2, channels: 2))
+    try await wait { worker.latestAudioSelection?.output == .stereo }
+    let stereoRevision = worker.latestAudioSelection?.requestRevision
+    audio.sendRoute(route(3, channels: 2, port: "Speaker"))
+    try await wait {
+      observer.latest?.route?.outputPorts == ["Speaker"] && observer.latest?.routeAccepted == true
+    }
+    XCTAssertEqual(worker.latestAudioSelection?.requestRevision, stereoRevision)
+    observer.stopObserving()
+    await session.stop()
+  }
+  func testDownmixCapabilitiesFollowTheChannelCount() {
+    func track(_ channels: UInt32) -> PlaybackTrack {
+      var audio = KirinoAudioMetadata()
+      audio.channels = channels
+      return PlaybackTrack(
+        id: .fixture(1), kind: .audio, codec: .aacLatm, audio: TrackAudioMetadata(audio))
+    }
+    XCTAssertEqual(track(24).audioDownmix, AudioDownmixCapabilities(surround51: true, stereo: true))
+    XCTAssertEqual(track(6).audioDownmix, AudioDownmixCapabilities(surround51: false, stereo: true))
+    XCTAssertEqual(
+      track(2).audioDownmix, AudioDownmixCapabilities(surround51: false, stereo: false))
   }
   func testDeclarationDoesNotChangeCategoryModeOrActivation() async throws {
     let (session, audio, observer, _, _) = try await observer()

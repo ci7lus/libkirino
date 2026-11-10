@@ -97,7 +97,9 @@ struct TrackSelectionIntent: Sendable {
       reference = nil
     }
   }
-  func resolve(in catalog: PlaybackCatalog, position: PlaybackTime) -> AudioSelectionCommand {
+  func resolve(
+    in catalog: PlaybackCatalog, position: PlaybackTime, route: AudioRouteSnapshot? = nil
+  ) -> AudioSelectionCommand {
     let target: ResolvedTrackTarget
     switch requested {
     case .automatic: target = .automatic
@@ -132,7 +134,7 @@ struct TrackSelectionIntent: Sendable {
     }
     return AudioSelectionCommand(
       sourceID: catalog.sourceID, requestRevision: revision,
-      target: target, dualMono: dualMono, position: position, output: output)
+      target: target, dualMono: dualMono, position: position, output: output.resolved(on: route))
   }
 }
 
@@ -150,7 +152,7 @@ extension AudioSelectionCommand {
     case .sub: command.dual_mono = KIRINO_AAC_SUB
     }
     switch output {
-    case .direct: command.output = KIRINO_APPLE_AUDIO_DIRECT
+    case .direct, .matchingRoute: command.output = KIRINO_APPLE_AUDIO_DIRECT
     case .surround51: command.output = KIRINO_APPLE_AUDIO_SURROUND
     case .stereo: command.output = KIRINO_APPLE_AUDIO_STEREO
     }

@@ -591,7 +591,6 @@ void KirinoAnalysisRun::update() {
   if (state.format.state == KIRINO_INPUT_IDENTIFIED && state.format.outer == KIRINO_OUTER_TLV)
     state.unsupported |= state.requested & broadcast_information;
   if (state.format.state == KIRINO_INPUT_IDENTIFIED && state.format.inner == KIRINO_INNER_MMT) {
-    state.unsupported |= state.requested & media_information;
     if (transport_capabilities(state.format).analyze.state == KIRINO_CAPABILITY_UNSUPPORTED)
       state.unsupported |= state.requested & ~uint32_t(KIRINO_INFO_INPUT);
   } else if (state.format.state == KIRINO_INPUT_IDENTIFIED &&
@@ -636,7 +635,7 @@ KirinoStatus KirinoAnalysisRun::step() {
       create_backend();
     }
     KirinoStatus status;
-    if (media.context && analysis->ts())
+    if (media.context)
       status = media.step(media.context, input.get(), analysis.get(), &request);
     else {
       std::array<uint8_t, 4096> bytes{};
@@ -813,7 +812,7 @@ KirinoAnalysisResult *KirinoAnalysisRun::result() {
       result->raw.reset(raw.get());
       result->view.raw = raw.get();
     }
-    if (media.context && analysis && analysis->ts()) {
+    if (media.context && analysis) {
       KirinoMediaCatalog *m = nullptr;
       status = media.snapshot(media.context, &m);
       if (status != KIRINO_OK)
@@ -840,6 +839,8 @@ KirinoAnalysisResult *KirinoAnalysisRun::result() {
     result->view.transport_capabilities.decode = backend.decode;
     result->view.transport_capabilities.display = backend.display;
     result->view.transport_capabilities.save = backend.save;
+    if (media.context)
+      media.capabilities(media.context, &result->view.transport_capabilities);
   }
   cache_observation = state.acquisition.observation;
   cache_content = state.acquisition.content_revision;

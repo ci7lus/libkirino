@@ -116,6 +116,28 @@ final class AnalysisRunnerTests: XCTestCase, @unchecked Sendable {
       request: .init(information: .input, service: .canonical(selected)))
     XCTAssertEqual(refused.termination, .sourceChanged)
   }
+  func testMMTRecordingReportsTracksHeadersAndDurationWithoutDecoding() async throws {
+    for (name, width, height) in [
+      ("bs4k-sdr.mmts", 3840, 2160), ("bs8k-multichannel.mmts", 7680, 4320),
+    ] {
+      let url = root.appendingPathComponent(".local/fixtures/\(name)")
+      try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "\(name) missing")
+      let result = try await AnalysisRunner.run(
+        source: PlaybackSourceContext(.file(url)),
+        request: .init(information: [.tracks, .codecHeaders, .duration], deadline: .seconds(30)))
+      XCTAssertEqual(result.termination, .satisfied, name)
+      let tracks = (await result.trackInformation()).tracks
+      let video = try XCTUnwrap(tracks.first { $0.kind == .video }, name)
+      XCTAssertEqual(video.video?.width, Int32(width), name)
+      XCTAssertEqual(video.video?.height, Int32(height), name)
+      XCTAssertEqual(video.decode.state, .available, name)
+      XCTAssertTrue(tracks.contains { $0.kind == .audio }, name)
+      XCTAssertEqual(result.transportCapabilities.decode.state, .available, name)
+      let duration = try XCTUnwrap(result.recordingTime?.duration, name)
+      XCTAssertTrue(duration.valid, name)
+      XCTAssertGreaterThan(duration.cmTime.seconds, 1, name)
+    }
+  }
   func testMMTEvidenceComesFromTheActualInformationParserWithoutAMediaOrigin() async throws {
     let result = try await AnalysisRunner.run(
       source: PlaybackSourceContext(

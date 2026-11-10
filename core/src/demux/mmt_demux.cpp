@@ -3,11 +3,13 @@
 #include "analysis/transport_capabilities.hpp"
 #include "api/frame_internal.hpp"
 #include "demux_internal.hpp"
+#include "mmt/hevc_format.hpp"
 #include "mmt/index.hpp"
 #include "si/si_internal.hpp"
 #include "timing/clock_map.hpp"
 #include "timing/mmt_clock_journal.hpp"
 #include <deque>
+#include <map>
 
 namespace kirino::demux {
 struct MMTDemux::Impl {
@@ -68,6 +70,8 @@ struct MMTDemux::Impl {
   std::shared_ptr<KirinoMediaCatalog> media_cache;
   std::shared_ptr<const mmt::Inventory> media_inventory;
   uint64_t media_revision = 0;
+  // Header inspection only: formats read from each video track's first unit.
+  std::map<uint64_t, mmt::HEVCFormat> video_formats;
   bool runs_finished = false;
 
   void close_run(std::vector<std::shared_ptr<Run>>::iterator run, KirinoDemuxRunEndReason reason) {
@@ -377,7 +381,7 @@ KirinoStatus MMTDemux::initialize() {
     if (impl_->parser)
       return KIRINO_INVALID_DATA;
     const auto &config = impl_->config;
-    if (config.recording_origin || config.inspection != KIRINO_INSPECTION_PLAYBACK)
+    if (config.recording_origin)
       return KIRINO_UNSUPPORTED;
     // A positioned TLV history reader continues its history index timeline.
     std::optional<int64_t> dvr_origin;
@@ -522,6 +526,12 @@ KirinoStatus MMTDemux::next(KirinoPacket **out) {
       analysis.observe_recording_sample(*packet->clock);
     impl_->index.observe(s, *impl_->parser);
     impl_->retire_removed_tracks();
+    if (impl_->config.inspection == KIRINO_INSPECTION_HEADERS_ONLY &&
+        d.kind == KIRINO_MEDIA_VIDEO && !impl_->video_formats.contains(d.track.value))
+      if (const auto format = mmt::parse_hevc_format(s.payload)) {
+        impl_->video_formats.emplace(d.track.value, *format);
+        impl_->media_cache.reset();
+      }
     packet->run = impl_->bind_run(s, view.physical_offset);
     impl_->delivered_epoch = s.header.epoch;
     *out = packet.release();
@@ -655,6 +665,15 @@ KirinoMediaCatalog *MMTDemux::media_catalog() {
     t.output = t.decode.state == KIRINO_CAPABILITY_UNSUPPORTED
                    ? t.decode
                    : KirinoCapability{KIRINO_CAPABILITY_PENDING, KIRINO_CAPABILITY_REASON_OUTPUT};
+    if (const auto format = impl_->video_formats.find(d.track.value);
+        format != impl_->video_formats.end()) {
+      t.video.width = format->second.width;
+      t.video.height = format->second.height;
+      t.video.dimensions_evidence = KIRINO_EVIDENCE_HEADER;
+      t.decode = format->second.capability;
+      if (t.decode.state == KIRINO_CAPABILITY_UNSUPPORTED)
+        t.output = t.decode;
+    }
     t.selection = t.output;
     out->tracks.push_back(t);
   }
@@ -822,6 +841,19 @@ KirinoTransportCapabilities MMTDemux::transport_capabilities() const {
   auto value = analysis::transport_capabilities(KIRINO_TRANSPORT_MMT);
   if (impl_->parser && impl_->index.current(*impl_->parser))
     value.save = {KIRINO_CAPABILITY_AVAILABLE, 0};
+  if (const auto information = impl_->parser ? impl_->parser->information() : nullptr;
+      information && information->inventory) {
+    const auto selected = impl_->parser->selection_info().selected_service;
+    for (const auto &track : information->inventory->tracks) {
+      const auto &d = track->data.description;
+      if (d.kind != KIRINO_MEDIA_VIDEO || d.service.value != selected.value)
+        continue;
+      if (const auto format = impl_->video_formats.find(d.track.value);
+          format != impl_->video_formats.end())
+        value.decode = value.display = format->second.capability;
+      break;
+    }
+  }
   return value;
 }
 

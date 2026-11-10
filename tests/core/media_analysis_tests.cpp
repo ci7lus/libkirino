@@ -2,6 +2,7 @@
 #include "aac_catalog_fixture.hpp"
 #include "decoder_entry_probe.h"
 #include "input_probe_fixture.hpp"
+#include "mmt_live_fixture.hpp"
 #include "ts_fixture.hpp"
 #include <iostream>
 #include <kirino/analysis_runner.h>
@@ -92,6 +93,27 @@ static void requested_headers() {
   CHECK_EQ(audio, 1u);
 }
 
+// The first access unit of an MMT recording gives its format, with no decoder.
+static void mmt_headers_are_read_without_decoding() {
+  fixture::MemorySource s(mmt_live_fixture::live_wire(6));
+  KirinoAnalysisRequest r{};
+  r.information = KIRINO_INFO_TRACKS | KIRINO_INFO_CODEC_HEADERS;
+  KirinoAnalysisRunState q{};
+  auto result = run(s.source(), r, q);
+  CHECK_EQ(q.end, KIRINO_RUN_SATISFIED);
+  CHECK(q.media_backend_started);
+  auto *view = kirino_analysis_result_view(result.get());
+  CHECK(view->media);
+  auto *m = kirino_media_catalog_view(view->media);
+  CHECK_EQ(m->track_count, 1u);
+  CHECK_EQ(m->tracks[0].kind, KIRINO_MEDIA_VIDEO);
+  CHECK_GT(m->tracks[0].video.width, 0);
+  CHECK_EQ(m->tracks[0].video.dimensions_evidence, KIRINO_EVIDENCE_HEADER);
+  CHECK_EQ(m->tracks[0].decode.state, KIRINO_CAPABILITY_AVAILABLE);
+  CHECK_EQ(view->transport_capabilities.decode.state, KIRINO_CAPABILITY_AVAILABLE);
+  CHECK_EQ(view->transport_capabilities.display.state, KIRINO_CAPABILITY_AVAILABLE);
+}
+
 static void duration_request_preserves_dual_mono_headers() {
   for (bool duration : {false, true}) {
     fixture::MemorySource source(aac_fixture::transport({aac_fixture::pce()}));
@@ -177,8 +199,8 @@ static void classified_profiles_keep_analysis_independent_of_media() {
     auto result = run(s.callbacks(), r, q);
     CHECK_EQ(q.end, profile ? KIRINO_RUN_EOF : KIRINO_RUN_UNSUPPORTED);
     CHECK_EQ(q.unsupported & KIRINO_INFO_SERVICES, profile ? 0u : uint32_t(KIRINO_INFO_SERVICES));
-    CHECK(q.unsupported & KIRINO_INFO_TRACKS);
-    CHECK(!q.media_backend_started);
+    CHECK_EQ(q.unsupported & KIRINO_INFO_TRACKS, profile ? 0u : uint32_t(KIRINO_INFO_TRACKS));
+    CHECK_EQ(q.media_backend_started, profile != 0);
     CHECK(!kirino_analysis_result_view(result.get())->media);
     CHECK_EQ(kirino_analysis_result_view(result.get())->transport_capabilities.identify.state,
              KIRINO_CAPABILITY_AVAILABLE);
@@ -199,6 +221,7 @@ static void missing_media_timestamps_stay_unknown_at_eof() {
 }
 
 int main() {
+  mmt_headers_are_read_without_decoding();
   try {
     positive_control();
     requested_headers();

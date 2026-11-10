@@ -17,6 +17,8 @@ struct MediaInspector {
                        const KirinoAnalysisRequest *) = nullptr;
   void (*query)(const void *, KirinoAnalysisRunState *) = nullptr;
   KirinoStatus (*snapshot)(void *, KirinoMediaCatalog **) = nullptr;
+  // Decode and display as far as the inspected headers establish them.
+  void (*capabilities)(const void *, KirinoTransportCapabilities *) = nullptr;
   void (*destroy)(void *) = nullptr;
 };
 

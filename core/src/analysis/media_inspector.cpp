@@ -4,6 +4,8 @@
 #include "demux/demux_internal.hpp"
 #include <algorithm>
 #include <climits>
+#include <memory>
+#include <set>
 using namespace kirino::analysis;
 
 namespace {
@@ -14,9 +16,121 @@ struct Inspector {
   size_t shape_count = 0;
   uint64_t si_revision = 0, audio_header_revision = 0;
   bool prepared = false;
+  KirinoSource original{};
+  std::set<uint64_t> seen_tracks;
+  bool probed_duration = false;
+
+  KirinoStatus step_mmt(KirinoInput *input, KirinoAnalysis *analysis,
+                        const KirinoAnalysisRequest &request) {
+    if (!demux) {
+      auto source = kirino_input_source(input);
+      KirinoDemuxConfig c{};
+      c.input = input;
+      c.observer = analysis;
+      c.selection = request.selection;
+      c.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
+      c.max_prepare_bytes = c.max_recovery_bytes = request.max_input_bytes;
+      c.max_prepare_milliseconds = c.max_recovery_milliseconds = UINT32_MAX;
+      demux = std::make_unique<KirinoDemux>(source, &c);
+      observed.media_backend_started = true;
+      const auto status = demux->initialize();
+      prepared = status == KIRINO_OK;
+      if (prepared)
+        refresh_mmt();
+      return status;
+    }
+    KirinoPacket *packet = nullptr;
+    const auto status = demux->mmt->next(&packet);
+    if (status == KIRINO_OK) {
+      seen_tracks.insert(kirino_packet_view(packet)->track.value);
+      kirino_packet_release(packet);
+      refresh_mmt();
+      if ((request.information & KIRINO_INFO_DURATION) && !probed_duration &&
+          observed.codec_headers.state == KIRINO_ACQUISITION_AVAILABLE)
+        return probe_mmt_duration();
+    } else if (status == KIRINO_END && (request.information & KIRINO_INFO_DURATION) &&
+               !probed_duration) {
+      (void)probe_mmt_duration();
+    }
+    return status;
+  }
+
+  // The probe moves the source, so reading resumes where the demux stopped.
+  KirinoStatus probe_mmt_duration() {
+    probed_duration = true;
+    KirinoRecordingProbeConfig probe{};
+    probe.source_consistency_checked = true;
+    const auto info = original.info(original.context);
+    KirinoSeekResult resume{KIRINO_OK, 0};
+    if (info.seekable)
+      resume = original.seek(original.context, 0, KIRINO_SEEK_CUR);
+    if (resume.status != KIRINO_OK)
+      return resume.status;
+    if (info.seekable) {
+      const auto head = original.seek(original.context, 0, KIRINO_SEEK_SET);
+      if (head.status != KIRINO_OK)
+        return head.status;
+    }
+    const auto result = kirino_demux_probe_time_info(demux.get(), &original, &probe);
+    if (info.seekable) {
+      const auto restored = original.seek(original.context, resume.actual_offset, KIRINO_SEEK_SET);
+      if (restored.status != KIRINO_OK)
+        return restored.status;
+    }
+    KirinoRecordingTimeInfo time{};
+    kirino_demux_time_info(demux.get(), &time);
+    if (time.revision != observed.recording_time.revision)
+      ++observed.media_revision;
+    observed.recording_time = time;
+    observed.duration = {time.confidence != KIRINO_DURATION_UNKNOWN ? KIRINO_ACQUISITION_AVAILABLE
+                         : !info.finite || !info.seekable           ? KIRINO_ACQUISITION_UNSUPPORTED
+                                                                    : KIRINO_ACQUISITION_PARTIAL,
+                         0};
+    return result == KIRINO_SOURCE_CHANGED || result == KIRINO_CANCELLED ? result : KIRINO_OK;
+  }
+
+  void refresh_mmt() {
+    KirinoMediaCatalog *raw = nullptr;
+    if (kirino_demux_media_catalog(demux.get(), &raw) != KIRINO_OK)
+      return;
+    std::unique_ptr<KirinoMediaCatalog, decltype(&kirino_media_catalog_release)> owned(
+        raw, kirino_media_catalog_release);
+    const auto &view = *kirino_media_catalog_view(raw);
+    bool video = false, audio = false, video_seen = false, audio_seen = false, sized = true;
+    size_t tracks = 0;
+    for (size_t i = 0; i < view.track_count; ++i) {
+      const auto &t = view.tracks[i];
+      if (t.service.value != view.selected_service.value)
+        continue;
+      ++tracks;
+      const bool seen = seen_tracks.contains(t.id.value);
+      if (t.kind == KIRINO_MEDIA_VIDEO) {
+        video = true;
+        video_seen |= seen;
+        sized &= !seen || t.video.width > 0;
+      } else if (t.kind == KIRINO_MEDIA_AUDIO) {
+        audio = true;
+        audio_seen |= seen;
+      }
+    }
+    const KirinoAcquisitionItem track_item{
+        tracks ? KIRINO_ACQUISITION_AVAILABLE : KIRINO_ACQUISITION_ABSENT, 0};
+    const KirinoAcquisitionItem header_item{
+        !video && !audio                                            ? KIRINO_ACQUISITION_ABSENT
+        : (!video || video_seen) && (!audio || audio_seen) && sized ? KIRINO_ACQUISITION_AVAILABLE
+                                                                    : KIRINO_ACQUISITION_PARTIAL,
+        0};
+    if (track_item.state != observed.tracks.state ||
+        header_item.state != observed.codec_headers.state)
+      ++observed.media_revision;
+    observed.tracks = track_item;
+    observed.codec_headers = header_item;
+  }
 
   KirinoStatus step(KirinoInput *input, KirinoAnalysis *analysis,
                     const KirinoAnalysisRequest &request) {
+    if (analysis->mmt())
+      return step_mmt(input, analysis, request);
     KirinoStatus status;
     if (!demux) {
       auto source = kirino_input_source(input);
@@ -119,6 +233,7 @@ extern "C" KirinoStatus kirino_media_analysis_run_create(const KirinoSource *s,
     return kirino_analysis_run_create(s, r, out);
   return kirino::api::boundary([&] {
     auto inspector = std::make_unique<Inspector>();
+    inspector->original = *s;
     MediaInspector capability{
         inspector.get(),
         [](void *p, KirinoInput *i, KirinoAnalysis *a, const KirinoAnalysisRequest *r) {
@@ -138,10 +253,20 @@ extern "C" KirinoStatus kirino_media_analysis_run_create(const KirinoSource *s,
           *out = nullptr;
           if (!i.prepared)
             return KIRINO_OK;
+          if (i.demux->mmt)
+            return kirino_demux_media_catalog(i.demux.get(), out);
           return kirino::api::boundary([&] {
             *out = i.demux->media_catalog();
             return KIRINO_OK;
           });
+        },
+        [](const void *p, KirinoTransportCapabilities *out) {
+          const auto &i = *static_cast<const Inspector *>(p);
+          if (!i.prepared || !i.demux->mmt)
+            return;
+          const auto value = i.demux->mmt->transport_capabilities();
+          out->decode = value.decode;
+          out->display = value.display;
         },
         [](void *p) { delete static_cast<Inspector *>(p); }};
     auto status = create_run(s, r, capability, out);

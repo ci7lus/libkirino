@@ -25,6 +25,43 @@ class PackageTests(unittest.TestCase):
                                 ROOT / '.swift-format', '--assume-filename', 'Package.swift', '-'],
                                input=apple_package.package_manifest(targets), text=True, check=True)
 
+    def test_consumer_resigns_framework_after_headers_are_stripped(self):
+        import apple_consumer
+        import apple_package
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'value.c'
+            source.write_text('int value(void) { return 1; }\n')
+            library = root / 'libvalue.dylib'
+            subprocess.run(['xcrun', 'clang', '-dynamiclib', '-target', 'arm64-apple-macos15.4',
+                            source, '-o', library, '-Wl,-headerpad_max_install_names',
+                            '-Wl,-install_name,@rpath/libvalue.dylib'], check=True)
+            app = root / 'Consumer.app'
+            frameworks = app / 'Contents/Frameworks'
+            frameworks.mkdir(parents=True)
+            framework = apple_package.native_frameworks(
+                {'libvalue.dylib': library}, 'macos-arm64', frameworks,
+                root / 'package.log')['libvalue.dylib']
+            headers = framework / 'Versions/A/Headers'
+            headers.mkdir()
+            (headers / 'value.h').write_text('int value(void);\n')
+            (framework / 'Headers').symlink_to('Versions/Current/Headers')
+            subprocess.run(['codesign', '--force', '--sign', '-', framework], check=True)
+            shutil.rmtree(headers)
+            (framework / 'Headers').unlink()
+            unsigned = subprocess.run(['codesign', '--verify', '--strict', framework],
+                                      capture_output=True)
+            self.assertNotEqual(unsigned.returncode, 0)
+            executable = app / 'Contents/MacOS/Consumer'
+            executable.parent.mkdir()
+            source.write_text('int main(void) { return 0; }\n')
+            subprocess.run(['xcrun', 'clang', source, '-o', executable], check=True)
+            (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+                'CFBundleExecutable': 'Consumer', 'CFBundleIdentifier': 'io.github.ci7lus.libkirino.test.signature',
+                'CFBundlePackageType': 'APPL'}))
+            apple_consumer.sign_app(app, frameworks, '-')
+            subprocess.run(['codesign', '--verify', '--deep', '--strict', app], check=True)
+
     def test_native_framework_chain_survives_relocation_and_replacement(self):
         import apple_package
         with tempfile.TemporaryDirectory() as folder:

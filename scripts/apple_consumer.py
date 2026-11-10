@@ -114,6 +114,16 @@ def embed(app, executable, libraries, macos, identity):
     return frameworks
 
 
+def sign_app(app, frameworks, identity, entitlements=()):
+    for framework in sorted(frameworks.glob('*.framework')):
+        subprocess.run(['codesign', '--force', '--sign', identity, framework], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    subprocess.run(['codesign', '--force', '--sign', identity, *entitlements, app], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    subprocess.run(['codesign', '--verify', '--deep', '--strict', app], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
 def copy_playback_probe(consumer, spec):
     sources = sorted(p for p in (ROOT / 'examples/playback-probe').glob('*.swift')
                      if p.name != 'Package.swift')
@@ -237,8 +247,7 @@ def build(args):
         platform = {'macos-arm64': 'MACOS', 'ios-arm64': 'IOS', 'ios-simulator-arm64': 'IOSSIMULATOR'}[destination]
         if not re.search(rf'platform {platform}\s', version) or not re.search(rf'minos {re.escape(minimum)}(?:\s|\.0\s)', version):
             raise ValueError(f'wrong target/minimum OS: {binary.name}')
-    subprocess.run(['codesign', '--force', '--sign', identity, *entitlements, app], check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    sign_app(app, frameworks, identity, entitlements)
     record = {'destination': destination, 'configuration': args.configuration, 'app': str(app), 'executable': str(executable),
               'inputMode': 'package' if package else 'source',
               'packageProvenanceSHA256' if package else 'dependencyManifestSHA256': manifest_hash,

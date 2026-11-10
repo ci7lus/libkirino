@@ -375,6 +375,8 @@ typedef struct {
   size_t saved_range_count;
   KirinoDVRRange requested_range, actual_range;
   bool has_actual_range;
+  /* TLV saves original TLV packets; complete_packet_bytes ends on a whole one. */
+  KirinoDVRTransport transport;
   uint64_t begin_offset, end_offset, complete_packet_bytes, file_size;
   bool destination_created, partial_file;
   KirinoTSWriteEnd end;

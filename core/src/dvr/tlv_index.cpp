@@ -348,10 +348,10 @@ std::optional<uint64_t> TLVIndex::position_end(const KirinoDVRPosition &pos, uin
   return pos.tlv.tlv_offset + 1;
 }
 
-std::optional<EntryPoint> TLVIndex::entry(const KirinoDVRPosition &pos, uint64_t begin,
-                                          uint64_t end) const {
+const TLVIndex::Point *TLVIndex::access_point(const KirinoDVRPosition &pos, uint64_t begin,
+                                              uint64_t end) const {
   if (pos.transport != KIRINO_DVR_TRANSPORT_TLV || pos.timescale <= 0)
-    return {};
+    return nullptr;
   const Point *best = nullptr;
   for (const auto &p : points_)
     if (p.position.service.value == pos.service.value &&
@@ -360,6 +360,20 @@ std::optional<EntryPoint> TLVIndex::entry(const KirinoDVRPosition &pos, uint64_t
         (pos.tlv.tlv_offset == UINT64_MAX || p.begin <= pos.tlv.tlv_offset) &&
         (!best || compare_time(p.time(), best->time()) > 0))
       best = &p;
+  return best;
+}
+
+const TLVIndex::Point *TLVIndex::latest_access_point(uint64_t begin, uint64_t end) const {
+  const Point *best = nullptr;
+  for (const auto &p : points_)
+    if (p.playback_accessible() && p.has_bootstrap(begin, end) && (!best || p.begin > best->begin))
+      best = &p;
+  return best;
+}
+
+std::optional<EntryPoint> TLVIndex::entry(const KirinoDVRPosition &pos, uint64_t begin,
+                                          uint64_t end) const {
+  const auto *best = access_point(pos, begin, end);
   if (!best)
     return {};
   const auto origin = parser_->timeline_origin();

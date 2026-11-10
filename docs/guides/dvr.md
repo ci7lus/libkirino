@@ -69,6 +69,8 @@ func saveRange(
 }
 ```
 
+継続録画は`let job = try await dvr.record(from: .liveEdge, to: destination)`で始め、`try await job.finish()`で終了を要求してから`await job.result()`を待ちます。取消は`await job.cancel()`です。`TSWriteJob`という名前でも、MMTでは元のTLVを保存し、`savedOriginalTLV`が真になります。TSでは全PIDを保ち、192・204バイトの外装を除いた188バイトパケットを保存します。別形式への変換や再エンコードはしません。  
+
 ## 障害を扱う
 
 `status()`は履歴を列挙するスナップショットとは別に、受信・窓・メモリ・録画可否を取得します。`DVRFailure.context`には操作、失敗段階、原因、資源の要求量・使用量・上限、取得可能な状態が含まれます。容量不足、初期化情報不足、位置の追い出し、入力終了、入力失敗を分けて扱ってください。  
@@ -81,3 +83,5 @@ func saveRange(
 
 3. `kirino_dvr_snapshot`と`kirino_dvr_position`から位置を取得します。提示位置から移る場合は`kirino_dvr_resolve_source_position`で同じ受信との対応を解決します。`kirino_dvr_entry_prepare`後に準備内容を確認し、`kirino_dvr_entry_commit`で固定範囲とリーダーを確定します。未確定のリーダーは読めません。中止時は`kirino_dvr_entry_abort`を使います。
 4. `kirino_dvr_reader_source`の借用コールバックを、返された時計の関連付けとともにデマルチプレクサーへ接続します。コールバックの利用中はリーダーを保持します。TSとTLVの座標・タイムスケールを混同しないでください。
+
+Cの戻り値と結果の`reason`は別々に確認します。保存可否は再開根拠、デコード可否はコーデックと機器に依存します。録画開始UTCの根拠が不足する場合も、推測値で補わず不明として扱います。

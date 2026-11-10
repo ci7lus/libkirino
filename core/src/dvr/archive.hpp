@@ -66,6 +66,8 @@ struct KirinoDVR : kirino::transport::PacketSink, kirino::dvr::TLVSink {
   kirino::dvr::TLVIndex *tlv_index() const;
   std::unique_ptr<kirino::dvr::HistoryIndex> make_index(uint64_t id);
   void identify(KirinoDVRTransport);
+  // A recording without history still needs complete TLV packets.
+  void framed_recording();
   // Feeds bytes through the identified transport's framer.
   void ingest(std::span<const uint8_t>, uint64_t offset, bool eof);
   void feed(std::span<const uint8_t>, uint64_t offset);

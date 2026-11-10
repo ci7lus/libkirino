@@ -131,6 +131,10 @@ public:
 
   std::optional<int64_t> timeline_origin() const noexcept { return parser_->timeline_origin(); }
 
+  // The playable access point at or before a position, and the newest one.
+  const Point *access_point(const KirinoDVRPosition &, uint64_t begin, uint64_t end) const;
+  const Point *latest_access_point(uint64_t begin, uint64_t end) const;
+
   KirinoDVRTransport transport() const noexcept override { return KIRINO_DVR_TRANSPORT_TLV; }
 
   size_t resident_bytes() const override;

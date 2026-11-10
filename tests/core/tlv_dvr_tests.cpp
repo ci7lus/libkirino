@@ -543,19 +543,7 @@ void disabled_history_and_ts_jobs_are_explicit() {
     Snapshot snapshot(dvr.d);
     CHECK_EQ(snapshot.view().reason, KIRINO_DVR_DISABLED);
     CHECK_EQ(snapshot.view().range_count, 0u);
-    KirinoTSWriteJob *job = nullptr;
-    KirinoDVRRecordingStart start{KIRINO_DVR_RECORD_LIVE_EDGE, {}};
-    CHECK_EQ(kirino_dvr_record_create(dvr.d, &start, "/nonexistent/tlv.ts", nullptr, &job, nullptr),
-             KIRINO_UNSUPPORTED);
   }
-  DVR dvr(limits(64 * 1024, 0));
-  dvr.feed(mmt_live_fixture::live_wire(3), 0);
-  Snapshot snapshot(dvr.d);
-  KirinoTSWriteJob *job = nullptr;
-  CHECK_EQ(kirino_dvr_export_create(dvr.d, &snapshot.view().ranges[0], "/nonexistent/tlv.ts",
-                                    nullptr, &job, nullptr),
-           KIRINO_UNSUPPORTED);
-  CHECK(!job);
 }
 
 void parser_budget_failure_keeps_status_and_capture() {

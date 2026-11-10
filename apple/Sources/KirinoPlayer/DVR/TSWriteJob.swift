@@ -27,7 +27,9 @@ public struct TSWriteResult: Sendable {
   public var bootstrapReason: DVRReason { DVRReason(view.bootstrap_reason) }
   public var end: TSWriteEnd { TSWriteEnd(rawValue: view.end.rawValue) }
   public var destination: URL { URL(fileURLWithPath: String(cString: view.destination)) }
+  /// Bytes ending on a whole packet: 188-byte TS, or a whole TLV packet for an MMT source.
   public var completePacketBytes: UInt64 { view.complete_packet_bytes }
+  public var savedOriginalTLV: Bool { view.transport == KIRINO_DVR_TRANSPORT_TLV }
   public var fileSize: UInt64 { view.file_size }
   public var unsavedAcceptedBytes: UInt64 { view.unsaved_accepted_bytes }
   public var destinationCreated: Bool { view.destination_created }

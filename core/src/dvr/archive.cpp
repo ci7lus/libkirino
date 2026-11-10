@@ -177,6 +177,11 @@ void KirinoDVR::gap(uint64_t) {
 
 void KirinoDVR::tlv_gap(uint64_t) {
   history_gap(*this, [&](uint64_t end) { tlv_index()->gap(end); });
+  for (auto &[id, job] : jobs) {
+    (void)id;
+    if (job->recording)
+      job->recording->gap();
+  }
 }
 
 kirino::dvr::TransportIndex *KirinoDVR::ts_index() const {
@@ -204,20 +209,39 @@ std::unique_ptr<kirino::dvr::HistoryIndex> KirinoDVR::make_index(uint64_t next) 
   return std::make_unique<kirino::dvr::TransportIndex>(identity, next, limits, budget);
 }
 
+void KirinoDVR::framed_recording() {
+  if (tlv_framer)
+    return;
+  control = budget->reserve(sizeof(KirinoDVR) + sizeof(kirino::dvr::TLVFramer) +
+                            kirino::dvr::TLVFramer::capacity);
+  tlv_framer = std::make_unique<kirino::dvr::TLVFramer>();
+}
+
 void KirinoDVR::identify(KirinoDVRTransport kind) {
   transport_identified = true;
   transport = kind;
   if (kind != KIRINO_DVR_TRANSPORT_TLV)
     return;
-  // Native TLV is retained and saved by its own framing; TS recordings
-  // admitted before identification cannot represent it.
+  // A recording admitted before identification saves the original TLV too.
   for (auto &[job_id, job] : jobs) {
     (void)job_id;
     if (job->recording)
-      job->recording->finish(KIRINO_TS_INPUT_FAILED);
+      job->recording->use_tlv();
   }
-  if (!store)
+  if (!store) {
+    if (jobs.empty())
+      return;
+    try {
+      framed_recording();
+    } catch (const std::exception &) {
+      for (auto &[job_id, job] : jobs) {
+        (void)job_id;
+        if (job->recording)
+          job->recording->finish(KIRINO_TS_QUEUE_LIMIT);
+      }
+    }
     return;
+  }
   // On failure the empty TS index stays in place and never observes TLV.
   try {
     auto next = make_index(id);

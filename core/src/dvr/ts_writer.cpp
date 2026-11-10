@@ -53,6 +53,8 @@ int TSWriter::write(std::span<const uint8_t> bytes, const std::atomic<bool> &can
     }
     if (!n || size_t(n) > bytes.size())
       return EIO;
+    if (tlv)
+      tlv_end_.feed(bytes.first(size_t(n)));
     written += uint64_t(n);
     bytes = bytes.subspan(size_t(n));
   }
@@ -94,6 +96,6 @@ void TSWriter::finish(KirinoTSWriteResultView &view, bool synchronize) {
     promote(KIRINO_TS_CLOSE_FAILED, errno);
   } else
     view.close_completed = true;
-  view.complete_packet_bytes = written / 188 * 188;
+  view.complete_packet_bytes = tlv ? tlv_end_.complete : written / 188 * 188;
 }
 } // namespace kirino::dvr

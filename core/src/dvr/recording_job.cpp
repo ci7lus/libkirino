@@ -2,6 +2,7 @@
 #include "recording_job.hpp"
 #include "dvr/failure.hpp"
 #include "input/input_internal.hpp"
+#include "tlv_index.hpp"
 #include <algorithm>
 #include <cstring>
 
@@ -34,17 +35,19 @@ void RecordingIngress::append(std::span<const uint8_t> packet, uint64_t offset) 
     end = KIRINO_TS_INPUT_FAILED;
     return;
   }
-  auto pid = uint16_t((packet[1] & 31) << 8 | packet[2]);
-  bool adaptation = (packet[3] & 0x20) && packet[4] && packet[4] <= 183;
-  bool discontinuity = adaptation && (packet[5] & 0x80);
-  if (discontinuity || (packet[1] & 0x80))
-    pending_gap = true;
-  if (packet[3] & 0x10) {
-    auto cc = int8_t(packet[3] & 15);
-    auto previous = continuity[pid];
-    if (previous >= 0 && cc != previous && cc != ((previous + 1) & 15))
+  if (!tlv) {
+    auto pid = uint16_t((packet[1] & 31) << 8 | packet[2]);
+    bool adaptation = (packet[3] & 0x20) && packet[4] && packet[4] <= 183;
+    bool discontinuity = adaptation && (packet[5] & 0x80);
+    if (discontinuity || (packet[1] & 0x80))
       pending_gap = true;
-    continuity[pid] = cc;
+    if (packet[3] & 0x10) {
+      auto cc = int8_t(packet[3] & 15);
+      auto previous = continuity[pid];
+      if (previous >= 0 && cc != previous && cc != ((previous + 1) & 15))
+        pending_gap = true;
+      continuity[pid] = cc;
+    }
   }
   bool new_range = intervals.empty() || pending_gap;
   if (packet.size() > bytes.size() - occupied || (new_range && intervals.size() == max_ranges)) {
@@ -91,12 +94,78 @@ void RecordingIngress::gap() {
   pending_gap = true;
 }
 
+void RecordingIngress::use_tlv() {
+  std::lock_guard lock(mutex);
+  tlv = true;
+}
+
 void RecordingIngress::release_storage() {
   std::lock_guard lock(mutex);
   std::vector<uint8_t>().swap(bytes);
   std::vector<KirinoTSSavedRange>().swap(intervals);
   occupied = 0;
   storage_lease.reset();
+}
+
+// Saves original TLV from the bootstrap of the access point it starts at, so the
+// file plays on its own. Without history, the file starts at the next packet and
+// plays from the first repeated context.
+static KirinoStatus record_tlv_locked(KirinoDVR *d, const KirinoDVRRecordingStart *start,
+                                      const char *path, const KirinoTSWriteOptions *options,
+                                      const FileOps &ops, KirinoTSWriteJob **out,
+                                      KirinoDVRFailureDetail *detail) {
+  if (d->jobs.size() >= d->limits.max_jobs)
+    return resource_limit(detail, KIRINO_DVR_RESOURCE_JOB_COUNT, KIRINO_DVR_UNIT_COUNT, 1,
+                          d->jobs.size(), d->limits.max_jobs);
+  const auto *index = d->tlv_index();
+  uint64_t begin = d->received_end;
+  const TLVIndex::Point *anchor = nullptr;
+  KirinoDVRRange request{};
+  if (start->kind == KIRINO_DVR_RECORD_POSITION) {
+    if (!index)
+      return KIRINO_UNSUPPORTED;
+    const auto &pos = start->position;
+    if (pos.dvr_id != d->id || pos.source.value != kirino_source_identity_id(d->identity).value ||
+        pos.service.source.value != pos.source.value || pos.transport != KIRINO_DVR_TRANSPORT_TLV)
+      return KIRINO_INVALID_DATA;
+    anchor = index->access_point(pos, d->read_begin(), d->read_end());
+    if (!anchor || d->read_end() != d->received_end ||
+        index->boundary_end(pos.service, pos.timeline_epoch, d->received_end) < d->received_end)
+      return KIRINO_UNSUPPORTED;
+    request = {pos, pos};
+  } else if (index && d->read_end() == d->received_end) {
+    anchor = index->latest_access_point(d->read_begin(), d->read_end());
+  }
+  if (anchor)
+    begin = *anchor->bootstrap;
+  return kirino::dvr::boundary(
+      [&] {
+        const auto capacity = d->limits.max_writer_queue_bytes;
+        if (!capacity || capacity > SIZE_MAX)
+          return resource_limit(detail, KIRINO_DVR_RESOURCE_WRITER_QUEUE, KIRINO_DVR_UNIT_BYTES, 1,
+                                0, capacity);
+        auto ranges = size_t(std::clamp(d->limits.max_index_entries, uint64_t(1), uint64_t(4096)));
+        auto ingress =
+            std::make_shared<RecordingIngress>(d->budget, size_t(capacity), ranges, d->received_end,
+                                               begin, kirino_source_identity_id(d->identity));
+        ingress->tlv = true;
+        ingress->receive_mutex = d->receive_mutex;
+        d->framed_recording();
+        const bool positioned = start->kind == KIRINO_DVR_RECORD_POSITION;
+        const auto status =
+            admit_write_locked(d, positioned ? &request : nullptr, path, options, ops, begin,
+                               d->received_end, nullptr, ingress, out, detail);
+        if (status != KIRINO_OK)
+          return status;
+        auto &view = (*out)->result->view;
+        view.live_edge = !positioned;
+        if (anchor) {
+          view.bootstrap_reason = KIRINO_DVR_AVAILABLE;
+          view.actual_range = {anchor->position, anchor->position};
+        }
+        return KIRINO_OK;
+      },
+      detail);
 }
 
 KirinoStatus record_create(KirinoDVR *d, const KirinoDVRRecordingStart *start, const char *path,
@@ -111,9 +180,8 @@ KirinoStatus record_create(KirinoDVR *d, const KirinoDVRRecordingStart *start, c
   std::lock_guard lock(d->mutex);
   if (d->finished)
     return KIRINO_END;
-  // Native TLV recording is saved by its own writer, not normalized TS.
-  if (d->transport == KIRINO_DVR_TRANSPORT_TLV)
-    return KIRINO_UNSUPPORTED;
+  if (d->transport_identified && d->transport == KIRINO_DVR_TRANSPORT_TLV)
+    return record_tlv_locked(d, start, path, options, ops, out, detail);
   if (d->jobs.size() >= d->limits.max_jobs)
     return resource_limit(detail, KIRINO_DVR_RESOURCE_JOB_COUNT, KIRINO_DVR_UNIT_COUNT, 1,
                           d->jobs.size(), d->limits.max_jobs);

@@ -3,6 +3,7 @@
 #include "api/monotonic_id.hpp"
 #include "dvr/failure.hpp"
 #include "recording_job.hpp"
+#include "tlv_index.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -12,6 +13,52 @@ std::atomic<uint64_t> next_job_id{1};
 }
 
 namespace kirino::dvr {
+static KirinoStatus export_tlv_locked(KirinoDVR *d, const KirinoDVRRange *range, const char *path,
+                                      const KirinoTSWriteOptions *options, const FileOps &ops,
+                                      KirinoTSWriteJob **out, KirinoDVRFailureDetail *detail) {
+  const auto *index = d->tlv_index();
+  const auto &begin = range->begin;
+  const auto &end = range->end;
+  if (begin.dvr_id != d->id || end.dvr_id != d->id || begin.source.value != end.source.value ||
+      begin.source.value != kirino_source_identity_id(d->identity).value ||
+      begin.timeline_epoch != end.timeline_epoch || begin.service.value != end.service.value ||
+      begin.service.source.value != begin.source.value ||
+      end.service.source.value != end.source.value || begin.index_revision > index->revision() ||
+      end.index_revision > index->revision() || begin.transport != KIRINO_DVR_TRANSPORT_TLV ||
+      end.transport != KIRINO_DVR_TRANSPORT_TLV ||
+      compare_time(position_time(begin), position_time(end)) >= 0)
+    return KIRINO_INVALID_DATA;
+  const auto *anchor = index->access_point(begin, d->read_begin(), d->read_end());
+  if (!anchor)
+    return KIRINO_UNSUPPORTED;
+  uint64_t end_offset = anchor->end;
+  bool reached = false;
+  for (const auto &p : index->points())
+    if (p.position.service.value == end.service.value &&
+        p.position.timeline_epoch == end.timeline_epoch &&
+        p.retained(d->read_begin(), d->read_end())) {
+      if (compare_time(p.time(), position_time(end)) < 0)
+        end_offset = std::max(end_offset, p.end);
+      else
+        reached = true;
+    }
+  if (!reached && compare_time(anchor->time(), position_time(end)) >= 0)
+    return KIRINO_UNSUPPORTED;
+  if (index->boundary_end(begin.service, begin.timeline_epoch, end_offset) < end_offset)
+    return KIRINO_UNSUPPORTED;
+  if (d->jobs.size() >= d->limits.max_jobs)
+    return resource_limit(detail, KIRINO_DVR_RESOURCE_JOB_COUNT, KIRINO_DVR_UNIT_COUNT, 1,
+                          d->jobs.size(), d->limits.max_jobs);
+  const auto status = admit_write_locked(d, range, path, options, ops, *anchor->bootstrap,
+                                         end_offset, nullptr, {}, out, detail);
+  if (status != KIRINO_OK)
+    return status;
+  auto &view = (*out)->result->view;
+  view.bootstrap_reason = KIRINO_DVR_AVAILABLE;
+  view.actual_range = {anchor->position, anchor->position};
+  return KIRINO_OK;
+}
+
 KirinoStatus export_create(KirinoDVR *d, const KirinoDVRRange *range, const char *path,
                            const KirinoTSWriteOptions *options, const FileOps &ops,
                            KirinoTSWriteJob **out, KirinoDVRFailureDetail *detail) {
@@ -21,6 +68,8 @@ KirinoStatus export_create(KirinoDVR *d, const KirinoDVRRange *range, const char
   if (!d || !range || !path || !*path || ::strnlen(path, 4097) > 4096)
     return KIRINO_INVALID_DATA;
   std::lock_guard lock(d->mutex);
+  if (d->tlv_index())
+    return export_tlv_locked(d, range, path, options, ops, out, detail);
   auto *index = d->ts_index();
   if (!index)
     return KIRINO_UNSUPPORTED;
@@ -121,6 +170,8 @@ KirinoStatus admit_write_locked(KirinoDVR *d, const KirinoDVRRange *range, const
                 p.end_offset <= end_offset && p.pes_offset >= begin_offset)
               job->receipts.push_back(p);
         job->writer = std::make_unique<TSWriter>(ops);
+        job->writer->tlv = d->tlv_index() != nullptr ||
+                           (d->transport_identified && d->transport == KIRINO_DVR_TRANSPORT_TLV);
         job->cursor = begin_offset;
         job->end_offset = end_offset;
         job->options = options ? *options : KirinoTSWriteOptions{};
@@ -170,6 +221,7 @@ void KirinoTSWriteJob::finish(KirinoTSWriteEnd end, int error) {
   auto &view = result->view;
   view.end = end;
   view.io_errno = error;
+  view.transport = writer->tlv ? KIRINO_DVR_TRANSPORT_TLV : KIRINO_DVR_TRANSPORT_TS;
   writer->finish(view, options.synchronize_to_storage);
   view.end_offset = view.begin_offset + view.complete_packet_bytes;
   bool mixed_time = false;
@@ -189,6 +241,30 @@ void KirinoTSWriteJob::finish(KirinoTSWriteEnd end, int error) {
       view.destination_created && view.end != KIRINO_TS_COMPLETED && view.end != KIRINO_TS_FINISHED;
   {
     std::lock_guard lock(owner->mutex);
+    if (const auto *tlv = writer->tlv ? owner->tlv_index() : nullptr) {
+      using kirino::dvr::compare_time;
+      using kirino::dvr::TLVIndex;
+      const TLVIndex::Point *last = nullptr;
+      bool have_first = view.bootstrap_reason == KIRINO_DVR_AVAILABLE;
+      auto first = view.actual_range.begin;
+      for (const auto &p : tlv->points()) {
+        if (p.begin < view.begin_offset || p.end > view.end_offset)
+          continue;
+        if (!have_first && p.playback_accessible()) {
+          first = p.position;
+          have_first = true;
+        }
+        if (have_first && p.position.timeline_epoch == first.timeline_epoch &&
+            p.position.service.value == first.service.value &&
+            (!last || compare_time(p.time(), last->time()) >= 0))
+          last = &p;
+      }
+      if (last) {
+        view.actual_range = {first, last->position};
+        ++view.actual_range.end.tlv.pts;
+        view.has_actual_range = true;
+      }
+    }
     if (ingress) {
       std::lock_guard ingress_lock(ingress->mutex);
       auto accepted = ingress->accepted_end - ingress->initial_begin;
@@ -229,6 +305,7 @@ void KirinoTSWriteJob::finish(KirinoTSWriteEnd end, int error) {
     owner->jobs.erase(result->view.job_id);
     if (!owner->store && owner->jobs.empty()) {
       owner->framer.reset();
+      owner->tlv_framer.reset();
       owner->control.reset();
     }
   }
@@ -263,6 +340,10 @@ KirinoStatus KirinoTSWriteJob::step() {
   }
   if (control->recording && cursor == end_offset) {
     auto ingress = control->recording;
+    {
+      std::lock_guard queue_lock(ingress->mutex);
+      writer->tlv = ingress->tlv;
+    }
     std::span<const uint8_t> bytes;
     bool ended;
     KirinoTSWriteEnd end;

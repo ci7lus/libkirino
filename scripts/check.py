@@ -54,6 +54,8 @@ def native(args, report):
         if args.case in {'PlaybackAcceptanceTests', 'LivePauseTests', 'AnalysisRunnerTests'}:
             logged([sys.executable, ROOT / 'tests/integration/generate_cases.py'], report / 'fixtures.log')
         text = logged(['swift', 'test', '--package-path', package.parent, '--scratch-path', ROOT / '.local/build/apple', '--filter', rf'\.{re.escape(args.case)}/'], report / 'swift.log')
+        if 'SWIFT TASK CONTINUATION MISUSE:' in text:
+            raise RuntimeError('Swift continuation misuse; see swift.log')
         matches = re.findall(r'Executed (\d+) tests?, with (\d+) tests? skipped and (\d+) failures?', text)
         if matches:
             count, skipped, failed = map(int, matches[-1])

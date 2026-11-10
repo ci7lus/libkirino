@@ -52,6 +52,15 @@ class NativeGate(unittest.TestCase):
             self.assertRegex('KirinoPlayerTests.InputTests/testRead', expression)
             self.assertNotRegex('KirinoPlayerTests.HTTPInputTests/testRead', expression)
 
+    def test_swift_continuation_misuse_rejects_successful_assertions(self):
+        args = SimpleNamespace(suite='apple', case='InputTests')
+        output = ('SWIFT TASK CONTINUATION MISUSE: wait() leaked its continuation without resuming it.\n'
+                  'Executed 7 tests, with 0 failures\n')
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(DRIVER, 'logged', return_value=output):
+                with self.assertRaisesRegex(RuntimeError, 'continuation misuse'):
+                    DRIVER.native(args, Path(directory))
+
     def test_deadline_terminates_descendant_holding_resource(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

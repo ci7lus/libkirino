@@ -251,15 +251,19 @@ extension AudioInterruptionTests {
   }
 }
 private actor AudioInterruptionGate {
-  private var continuation: CheckedContinuation<Void, Never>?
+  private var continuations: [CheckedContinuation<Void, Never>] = []
+  private var isOpen = false
   private(set) var entered = false
   func wait() async {
     entered = true
-    await withCheckedContinuation { continuation = $0 }
+    guard !isOpen else { return }
+    await withCheckedContinuation { continuations.append($0) }
   }
   func open() {
-    continuation?.resume()
-    continuation = nil
+    isOpen = true
+    let waiting = continuations
+    continuations.removeAll()
+    for continuation in waiting { continuation.resume() }
   }
 }
 private final class AudioInterruptionWorkers: @unchecked Sendable {

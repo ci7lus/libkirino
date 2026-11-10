@@ -2035,7 +2035,6 @@ public actor PlaybackSession {
     cancelCommercialSkip()
     try await applyAudioSelection(selection, dualMono: dualMono, output: mode)
   }
-  /// A route change reselects the same track, so the selection and gain stay.
   private func followRouteWithAudioOutput() async {
     guard audioIntent.output == .matchingRoute,
       audioIntent.output.resolved(on: audioRoute.snapshot) != appliedAudioOutput

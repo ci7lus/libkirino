@@ -32,6 +32,9 @@
       case .osStatus(let code):
         platformDomain = "OSStatus"
         platformCode = Int(code)
+      case .httpStatus(let code):
+        platformDomain = "HTTP"
+        platformCode = Int(code)
       case nil:
         platformDomain = nil
         platformCode = nil

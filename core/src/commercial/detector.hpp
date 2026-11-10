@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "commercial/break_classifier.hpp"
 #include "commercial/silence.hpp"
 #include "kirino/commercial.h"
 #include "timing/timestamp_domain.hpp"
@@ -78,6 +79,7 @@ class Detector {
 public:
   void reset() {
     std::lock_guard lock(mutex_);
+    breaks_.reset();
     meter_ = {};
     history_.clear();
     drop_window();
@@ -86,19 +88,45 @@ public:
 
   void begin_range() {
     std::lock_guard lock(mutex_);
+    breaks_.begin_range();
     meter_.begin_range();
     drop_window();
     have_expected_ = false;
   }
 
-  void feed_audio(const KirinoFrameView &f) {
+  void configure_notifications(bool enabled, uint64_t generation) {
+    std::lock_guard lock(mutex_);
+    breaks_.configure(enabled, generation);
+  }
+
+  void require_scope(KirinoCommercialScope scope) {
+    std::lock_guard lock(mutex_);
+    breaks_.require_scope(scope);
+  }
+
+  size_t take_breaks(int64_t position, KirinoCommercialScope scope, KirinoCommercialBreak *out,
+                     size_t capacity) {
+    std::lock_guard lock(mutex_);
+    return breaks_.take(position, scope, out, capacity);
+  }
+
+  void feed_audio(const KirinoFrameView &f, std::optional<KirinoCommercialScope> scope = {}) {
+    std::lock_guard lock(mutex_);
+    if (scope && !breaks_.admit(*scope))
+      return;
+    auto invalid = [&] { breaks_.discontinuity(); };
     if (f.kind != KIRINO_MEDIA_AUDIO || !f.pts.valid || f.pts.timescale <= 0 ||
         f.sample_format == KIRINO_SAMPLE_UNKNOWN || f.sample_rate < 200 || f.channels <= 0 ||
-        f.sample_count <= 0 || !f.planes)
+        f.sample_count <= 0 || !f.planes) {
+      invalid();
       return;
+    }
     int64_t pts_us = 0;
-    if (!kirino::time::rescale_to_microseconds(f.pts.value, {1, uint32_t(f.pts.timescale)}, pts_us))
+    if (!kirino::time::rescale_to_microseconds(f.pts.value, {1, uint32_t(f.pts.timescale)},
+                                               pts_us)) {
+      invalid();
       return;
+    }
     // Every plane must hold the samples the frame claims.
     size_t width = 0;
     switch (f.sample_format) {
@@ -112,19 +140,30 @@ public:
     case KIRINO_SAMPLE_F64:
       width = 8;
       break;
-    default:
+    case KIRINO_SAMPLE_U8:
       width = 1;
       break;
+    default:
+      invalid();
+      return;
     }
     const size_t channels = size_t(f.channels), count = size_t(f.sample_count);
     const size_t planes = f.planar ? channels : 1;
-    const size_t need = f.planar ? count * width : count * width * channels;
-    if (f.plane_count < planes)
+    if (count > SIZE_MAX / width || (!f.planar && count * width > SIZE_MAX / channels)) {
+      invalid();
       return;
+    }
+    const size_t need = f.planar ? count * width : count * width * channels;
+    if (f.plane_count < planes) {
+      invalid();
+      return;
+    }
     for (size_t n = 0; n < planes; ++n)
-      if (!f.planes[n].data || f.planes[n].size < need)
+      if (!f.planes[n].data || f.planes[n].size < need) {
+        invalid();
         return;
-    std::lock_guard lock(mutex_);
+      }
+    breaks_.feed(f, pts_us, width);
     const size_t window = size_t(f.sample_rate / 200);
     if (filled_ && (f.sample_rate != rate_ || !have_expected_ ||
                     std::llabs(pts_us - expected_us_) > kMaxGapUs))
@@ -169,6 +208,7 @@ private:
   }
 
   mutable std::mutex mutex_;
+  BreakClassifier breaks_;
   SilenceMeter meter_;
   SilenceHistory history_;
   // The 5 ms window being filled, possibly across frames.

@@ -23,6 +23,28 @@ size_t kirino_commercial_detector_anchors(const KirinoCommercialDetector *, int6
                                           int64_t *out, size_t capacity);
 
 typedef struct {
+  uint64_t generation, native_epoch, audio_revision;
+} KirinoCommercialScope;
+
+typedef struct {
+  int64_t start_us, decision_us;
+  KirinoCommercialScope scope;
+} KirinoCommercialBreak;
+
+/* Configure before launching a worker. A new generation rejects older workers
+ * and starts a new range while retaining the first observed audio origin. */
+void kirino_commercial_detector_configure_notifications(KirinoCommercialDetector *, bool enabled,
+                                                        uint64_t generation);
+/* Raise the admission floor before an audio selection or timeline change. */
+void kirino_commercial_detector_require_scope(KirinoCommercialDetector *, KirinoCommercialScope);
+void kirino_commercial_detector_feed_audio_scoped(KirinoCommercialDetector *,
+                                                  const KirinoFrameView *, KirinoCommercialScope);
+/* Removes matching results up to the playback position, oldest first. */
+size_t kirino_commercial_detector_take_breaks(KirinoCommercialDetector *, int64_t position_us,
+                                              KirinoCommercialScope, KirinoCommercialBreak *,
+                                              size_t capacity);
+
+typedef struct {
   void *context;
   /* Blocking. Fills out and sets *received. A different total length returns
    * KIRINO_SOURCE_CHANGED. Cancellation returns KIRINO_CANCELLED. */

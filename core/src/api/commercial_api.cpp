@@ -50,6 +50,38 @@ size_t kirino_commercial_detector_anchors(const KirinoCommercialDetector *d, int
   return d->detector.anchors(position_us, out, capacity);
 }
 
+void kirino_commercial_detector_configure_notifications(KirinoCommercialDetector *d, bool enabled,
+                                                        uint64_t generation) {
+  if (d)
+    d->detector.configure_notifications(enabled, generation);
+}
+
+void kirino_commercial_detector_require_scope(KirinoCommercialDetector *d,
+                                              KirinoCommercialScope scope) {
+  if (d)
+    d->detector.require_scope(scope);
+}
+
+void kirino_commercial_detector_feed_audio_scoped(KirinoCommercialDetector *d,
+                                                  const KirinoFrameView *frame,
+                                                  KirinoCommercialScope scope) {
+  if (!d || !frame)
+    return;
+  try {
+    d->detector.feed_audio(*frame, scope);
+  } catch (...) {
+    d->detector.begin_range();
+  }
+}
+
+size_t kirino_commercial_detector_take_breaks(KirinoCommercialDetector *d, int64_t position,
+                                              KirinoCommercialScope scope,
+                                              KirinoCommercialBreak *out, size_t capacity) {
+  if (!d || !out)
+    return 0;
+  return d->detector.take_breaks(position, scope, out, capacity);
+}
+
 KirinoStatus kirino_commercial_walk(const KirinoCommercialWalkRequest *request,
                                     const KirinoCommercialReader *reader,
                                     KirinoCommercialWalkResult *result) {

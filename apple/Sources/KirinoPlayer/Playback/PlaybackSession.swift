@@ -1707,6 +1707,7 @@ public actor PlaybackSession {
   nonisolated let commercialDetector = CommercialDetector()
   private var commercialTrack: PlaybackTrackID?
   private var commercialSkipConfiguration = CommercialSkipConfiguration()
+  private var commercialNotificationsSuspended = false
   private var commercialSkipPhase = CommercialSkipPhase.idle
   private var commercialSkipUndo: CommercialSkipUndo?
   private var commercialSkipIdentity: UInt64 = 0
@@ -2015,6 +2016,7 @@ public actor PlaybackSession {
     guard let catalog else { throw PlaybackFailure.invalidState }
     guard catalog.finite else { throw PlaybackFailure.unsupported }
     playbackRate = value
+    configureCommercialNotifications()
     refreshIntent()
     await applyRate()
   }
@@ -2057,6 +2059,8 @@ public actor PlaybackSession {
       appliedRevision: audioSelectionSnapshot.appliedRevision,
       appliedTrack: audioSelectionSnapshot.appliedTrack, availability: .pending, reason: nil)
     audioPermit = nil
+    commercialNotificationsSuspended = true
+    configureCommercialNotifications()
     audioRevision = .max
     clearAudio()
     if startup != .running {
@@ -3330,6 +3334,28 @@ public actor PlaybackSession {
   }
   public func setCommercialSkip(_ configuration: CommercialSkipConfiguration) throws {
     commercialSkipConfiguration = try configuration.validated()
+    configureCommercialNotifications()
+  }
+  private func configureCommercialNotifications() {
+    commercialDetector?.configureNotifications(
+      enabled: commercialSkipConfiguration.notifyBreakStarts && playbackRate == 1
+        && !commercialNotificationsSuspended,
+      generation: generation)
+  }
+  private func publishCommercialBreaks(at position: CMTime) {
+    guard commercialSkipConfiguration.notifyBreakStarts, state == .playing,
+      playbackRate == 1, intent.rate == 1, anchored, position.isNumeric,
+      catalog?.capabilities.commercialSkip == .available, catalog?.tsServiceID != nil,
+      audioSelectionSnapshot.availability == .available, audioRevision != .max,
+      let nativeEpoch, let detector = commercialDetector
+    else { return }
+    let us = CMTimeConvertScale(position, timescale: 1_000_000, method: .roundTowardZero).value
+    for value in detector.takeBreaks(
+      at: us, generation: generation, nativeEpoch: nativeEpoch,
+      audioRevision: audioRevision)
+    {
+      continuation.yield(.commercialSkip(.breakSuspected(value)))
+    }
   }
   /// Skips the commercial break playing now. Throws `unsupported` when the
   /// source cannot be walked and `invalidState` while a skip is running.
@@ -3665,6 +3691,7 @@ public actor PlaybackSession {
     let hasVideo = seeking?.hasVideo ?? hasVideoOutput
     let selected = service
     commercialSkipUserSeek()
+    commercialDetector?.beginRange()
     let (token, joined) = try await beginPreservingPresentationOperation(
       .preparing,
       seek: Seeking(requested: requested, resume: resume, range: range, hasVideo: hasVideo))
@@ -3727,12 +3754,14 @@ public actor PlaybackSession {
     let current = workerFactory()
     current.configureCaptionBudget(captionBudget)
     current.configureCommercialDetector(commercialDetector)
+    commercialNotificationsSuspended = false
     if purpose == .prepare {
       resetCommercialDetection()
       commercialTrack = nil
     } else {
       commercialDetector?.beginRange()
     }
+    configureCommercialNotifications()
     current.configureVideoOutput(minimumHeight: minimumVideoHeight, budget: videoImageBudget)
     current.configureBroadcast(broadcastControl.begin(broadcastRequest))
     current.events.admission.accept(
@@ -4463,6 +4492,13 @@ public actor PlaybackSession {
         requestedRevision: audioIntent.revision, appliedRevision: result.appliedRevision,
         appliedTrack: result.appliedTrack, availability: result.availability,
         reason: result.reason)
+      commercialNotificationsSuspended = false
+      if let nativeEpoch {
+        commercialDetector?.requireScope(
+          generation: generation, nativeEpoch: nativeEpoch,
+          audioRevision: result.outputRevision)
+      }
+      configureCommercialNotifications()
       if result.availability == .available, let track = result.appliedTrack {
         audioPermit = TrackOutputPermit(
           sourceID: track.sourceID, revision: result.outputRevision)
@@ -4551,6 +4587,8 @@ public actor PlaybackSession {
       }
       if let previous = self.catalog, previous.serviceID != catalog.serviceID {
         resetCommercialDetection()
+        commercialNotificationsSuspended = true
+        configureCommercialNotifications()
       }
       self.catalog = catalog
       if startup != .running { resetStartup() }
@@ -4706,6 +4744,11 @@ public actor PlaybackSession {
     guard incoming != previous else { return true }
     nativeEpoch = incoming
     resetCommercialDetection()
+    if audioRevision != .max {
+      commercialDetector?.requireScope(
+        generation: generation, nativeEpoch: incoming,
+        audioRevision: audioRevision)
+    }
     recordingSeekRate = nil
     publishAdmission()
     guard position.isNumeric else {
@@ -4848,6 +4891,7 @@ public actor PlaybackSession {
     #endif
     guard token == generation, outputEpoch == epoch else { return .progress }
     let currentPosition = presentation.clock
+    publishCommercialBreaks(at: currentPosition)
     positionClock = PlaybackTime(currentPosition, epoch: epoch)
     if anchored { captions?.advance(at: positionClock, nativeEpoch: nativeEpoch) }
     run?.worker.events.admission.updatePosition(
@@ -4908,6 +4952,7 @@ public actor PlaybackSession {
     guard token == generation, outputEpoch == epoch, canPump || state == .paused else {
       return .stopped
     }
+    publishCommercialBreaks(at: position)
     positionClock = PlaybackTime(position, epoch: epoch)
     if anchored { captions?.advance(at: positionClock, nativeEpoch: nativeEpoch) }
     publishPosition()

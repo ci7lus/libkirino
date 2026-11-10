@@ -35,6 +35,7 @@ def parse():
     p.add_argument("--pts-offset", type=int, default=0, help="90 kHz ticks added to every timestamp")
     p.add_argument("--video-bitrate", type=int, default=1_000_000)
     p.add_argument("--m2ts", action="store_true", help="192-byte packets")
+    p.add_argument("--stereo", action="store_true", help="different left and right signals for break notification")
     p.add_argument("--second-audio", action="store_true", help="add a tone-only audio PID")
     return p.parse_args()
 
@@ -76,7 +77,7 @@ def main():
     source = pathlib.Path(__file__).read_bytes()
     stamp = hashlib.sha256(source).hexdigest()
     settings = {"pts_offset": args.pts_offset, "video_bitrate": args.video_bitrate,
-                "m2ts": args.m2ts, "second_audio": args.second_audio}
+                "m2ts": args.m2ts, "second_audio": args.second_audio, "stereo": args.stereo}
     meta = args.output.with_suffix(".json")
     if args.output.exists() and meta.exists():
         try:
@@ -88,7 +89,8 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.output.with_name(args.output.name + ".partial")
     tone = tone_expression()
-    filters = [f"aevalsrc='{tone}|{tone}':s=48000:d={DURATION_S}[a]"]
+    right = tone.replace("sin(2*PI*", "sin(2*PI*1.17*") if args.stereo else tone
+    filters = [f"aevalsrc='{tone}|{right}':s=48000:d={DURATION_S}[a]"]
     maps = ["-map", "0:v", "-map", "[a]"]
     if args.second_audio:
         filters.append(f"aevalsrc='0.25*sin(2*PI*1000*t)|0.25*sin(2*PI*1000*t)':s=48000:d={DURATION_S}[b]")

@@ -8,6 +8,7 @@ enum CommercialFixtures {
 
   private static let options = [
     "commercial-grid": [String](),
+    "commercial-grid-stereo": ["--stereo"],
     "commercial-grid-30mbps": ["--video-bitrate", "30000000"],
   ]
   private static let lock = NSLock()

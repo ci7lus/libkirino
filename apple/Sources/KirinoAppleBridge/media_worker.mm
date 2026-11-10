@@ -1330,7 +1330,8 @@ struct KirinoAppleWorker {
         slot->minimum_time = kCMTimeInvalid;
       }
       if (commercial_detector && !demux->mmt)
-        kirino_commercial_detector_feed_audio(commercial_detector, &view);
+        kirino_commercial_detector_feed_audio_scoped(
+            commercial_detector, &view, {generation, view.epoch, slot->media_revision});
       auto media = std::make_unique<KirinoAppleMedia>();
       auto status =
           kirino_apple_copy_audio_sample(frame, audio_command.output, &media->sample, &failure);

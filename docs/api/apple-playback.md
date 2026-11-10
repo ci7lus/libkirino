@@ -284,6 +284,35 @@ try await session.undoCommercialSkip()
 `PlaybackEvent.commercialSkip`は`.started(automatic:)`と`.finished(result)`を通知します。  
 ほかの操作で移動が成立しなければ、取り消せる状態を維持します。  
 
+<a name="suspected-commercial-break-starts"></a>
+
+### CM開始候補の通知
+
+`CommercialSkipConfiguration.notifyBreakStarts`を有効にすると`.commercialSkip(.breakSuspected(candidate))`を受け取れます。既定値は`false`です。
+
+```swift
+let events = await session.events()
+try await session.setCommercialSkip(.init(notifyBreakStarts: true))
+for await event in events {
+    if case .commercialSkip(.breakSuspected(let candidate)) = event {
+        print(candidate.start, candidate.decision)
+    }
+}
+```
+
+`start`は無音の開始、`decision`は判定可能な最も早い時刻で、どちらもメディア時刻です。再生時計が`decision`に達してから通知します。  
+イベントはCM開始の可能性を知らせ、シークや一時停止は行いません。アプリは`skipCommercial()`を呼び出すボタンを用意できます。  
+通知するのは、TS録画を1倍速で再生し、`commercialSkip`を利用でき、選択した音声がデコード後に2チャンネルの場合です。  
+ライブ、MMT、モノラル、マルチチャンネルの音声では通知しません。  
+解析は出力変換の前に行うため、消音や出力音量の影響は受けません。追加の読み取りやデコードは開始しません。  
+判定時刻は`max(start + 3 seconds, end + 2.1 seconds)`です。  
+通知すると、開始が`decision + 120 seconds`より前の候補は抑止されます。  
+この判定はヒューリスティックなので、番組中に通知したり、CM区間を見逃したりする場合があります。  
+リセットしてから初めて観測したデコード済み音声を起点に、最初の30秒は対象外です。  
+ソース、サービス、音声選択、時間軸が変わると対象範囲をリセットします。シークでは起点を維持しますが、候補、待機中の通知、再通知までの待機時間を破棄します。  
+シーク直後に続いていた無音で、開始を観測していない場合も除外します。  
+通知を無効にするか1倍速を外れると、保留中の処理は破棄されます。一時停止中は再開まで通知を保留します。
+
 <a name="explicit-dvr-playback-and-live-return"></a>
 
 ## DVR内の位置を指定した再生とライブ復帰

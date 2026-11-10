@@ -90,6 +90,7 @@ final class CommercialDetectionTests: XCTestCase, @unchecked Sendable {
     let fixture = try gridFixture()
     let detector = try XCTUnwrap(CommercialDetector())
     let worker = MediaWorker()
+    detector.configureNotifications(enabled: false, generation: 1)
     worker.configureCommercialDetector(detector)
     let selections = worker.events.consumeSelectionResults()
     defer {

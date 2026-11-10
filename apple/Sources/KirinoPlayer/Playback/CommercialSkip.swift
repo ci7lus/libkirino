@@ -4,12 +4,16 @@ import Foundation
 import KirinoAppleBridge
 
 public struct CommercialSkipConfiguration: Sendable, Equatable {
+  /// Emits suspected break starts at the playback clock. Playback continues normally.
+  public var notifyBreakStarts: Bool
   public var searchEffort: CommercialSkipSearchEffort
   /// The longer probe window, in seconds of media. 1.5...4.0.
   public var probeWindowSeconds: Double
   public init(
-    searchEffort: CommercialSkipSearchEffort = .automatic, probeWindowSeconds: Double = 2.0
+    searchEffort: CommercialSkipSearchEffort = .automatic, probeWindowSeconds: Double = 2.0,
+    notifyBreakStarts: Bool = false
   ) {
+    self.notifyBreakStarts = notifyBreakStarts
     self.searchEffort = searchEffort
     self.probeWindowSeconds = probeWindowSeconds
   }
@@ -33,9 +37,16 @@ public struct CommercialSkipResult: Sendable, Equatable {
   /// The media time landed at. nil unless the skip landed.
   public let target: PlaybackTime?
 }
+public struct CommercialBreakSuspected: Sendable, Equatable {
+  /// Start of the silence, in media time.
+  public let start: PlaybackTime
+  /// Earliest media time at which the rule can decide.
+  public let decision: PlaybackTime
+}
 public enum CommercialSkipEvent: Sendable, Equatable {
   case started(automatic: Bool)
   case finished(CommercialSkipResult)
+  case breakSuspected(CommercialBreakSuspected)
 }
 
 enum CommercialSkipTrigger: Sendable, Equatable { case manual, automatic }

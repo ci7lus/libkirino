@@ -13,7 +13,8 @@ import sys
 import tempfile
 
 from apple_consumer import ROOT, build_native, linked, run, verify_prefix
-from dependencies import DESTINATIONS, digest
+from dependencies import DESTINATIONS, digest, ensure_archive
+import source_archive
 
 BRIDGE = 'KirinoAppleBridge'
 
@@ -163,11 +164,13 @@ def native_frameworks(closure, destination, root, log):
 
 
 def build_slice(destination, prefix, root, log, jobs):
-    root.mkdir(parents=True)
+    root.mkdir(parents=True, exist_ok=True)
     build_native(destination, prefix, root, log, jobs, 'Release')
     sdk, triple, _ = DESTINATIONS[destination]
     sdk_path = subprocess.check_output(['xcrun', '--sdk', sdk, '--show-sdk-path'], text=True).strip()
     framework = root / f'{BRIDGE}.framework'
+    if framework.exists():
+        shutil.rmtree(framework)
     bridge_headers(framework)
     binary = framework / BRIDGE
     source = ROOT / 'apple/Sources/KirinoAppleBridge'
@@ -183,6 +186,8 @@ def build_slice(destination, prefix, root, log, jobs):
          '-framework', 'Metal', '-o', binary], log)
     closure = runtime_closure(binary, [root / 'core', root / 'deinterlace', prefix / 'lib'])
     libraries = root / 'libraries'
+    if libraries.exists():
+        shutil.rmtree(libraries)
     libraries.mkdir()
     frameworks = native_frameworks(closure, destination, libraries, log)
     install_names = {
@@ -243,11 +248,22 @@ def generate(args):
     root = args.build_root.resolve()
     if root == output or root in output.parents or output in root.parents:
         raise ValueError('output and build root must not overlap')
-    if root.exists():
-        raise ValueError('build root already exists; choose a new build directory')
-    root.mkdir(parents=True)
+    state = source_archive.snapshot(ROOT)
+    input_paths = {str(file.relative_to(ROOT))
+                   for folder in ['core', 'deinterlace', 'apple/Sources', 'dependencies', 'docs']
+                   for file in (ROOT / folder).rglob('*')
+                   if (file.is_file() or file.is_symlink()) and '__pycache__' not in file.parts}
+    input_paths.update(['scripts/apple_package.py', 'scripts/apple_consumer.py',
+                        'scripts/dependencies.py', 'scripts/source_archive.py'])
+    missing = input_paths - state['files'].keys()
+    if missing:
+        raise ValueError(f'build source paths absent from snapshot; stage new inputs first: {sorted(missing)}')
+    for name, dependency in lock['dependencies'].items():
+        ensure_archive(name, dependency)
+    root.mkdir(parents=True, exist_ok=True)
     output.parent.mkdir(parents=True, exist_ok=True)
     log = root / 'build.log'
+    log.write_text('')
     stage = Path(tempfile.mkdtemp(prefix='package-', dir=root))
     artifacts = stage / 'Artifacts'
     artifacts.mkdir()
@@ -281,13 +297,16 @@ Xcodeがブリッジとネイティブ依存ライブラリのフレームワー
 `Provenance.json` に記載したビルド先だけを収録しています。
 
 パッケージ内のSwiftソースは編集できます。ネイティブコードやブリッジを変更したら、
-libkirinoのソースチェックアウトで `scripts/apple_package.py` を実行し、ネイティブ成果物を再生成してください。
+対応するソースツリーで `scripts/apple_package.py` を実行し、ネイティブ成果物を再生成してください。
 `Provenance.json` には、リビジョン、未コミットの変更の有無、ソースのハッシュ、
 依存ライブラリの元のインストール先にあるマニフェストのハッシュ、依存関係の固定情報を記録しています。
 対応するソースチェックアウトとツールチェーンを使ってください。
-このパッケージには、ネイティブコードのソースツリー全体は収録していません。
+`CorrespondingSource.tar.xz` には、Gitインデックスに基づくソース一式と、依存ライブラリのアーカイブ、
+ライセンス、ロックファイル、パッチ、再ビルド用スクリプトを収録しています。
+`SOURCE-MANIFEST.json` の一覧を使用するため、Gitなしで再ビルドできます。必要なツールは `REBUILD.md` を参照してください。
+ソースアーカイブのハッシュは `Provenance.json` に記録しています。
 `scripts/dependencies.py` で依存ライブラリをビルドし、ビルド先ごとに `--prefix DESTINATION=PATH` を1つ指定してください。
-`--output` と `--build-root` には新しいパスを指定してください。
+`--output` には新しい出力先を指定し、ネイティブビルドの `--build-root` キャッシュを再利用してください。
 ソースURL、ライセンス、パッチ、依存ライブラリの再ビルド、検証範囲は
 `Provenance/docs/development.md` と `Provenance/dependencies/NOTICE.md` を参照してください。
 
@@ -304,16 +323,16 @@ libkirinoには `LICENSE` が適用されます。
                                     'dependencyLock': identity['lock'], 'sdkVersion': identity['sdk_version']}
             if verify_prefix(prefix, destination) != manifest_hash:
                 raise ValueError(f'dependency manifest changed during packaging: {destination}')
+        corresponding_source = source_archive.write_archive(
+            ROOT, ROOT / '.local/cache', stage / 'CorrespondingSource.tar.xz', state)
         record = {'schema': 1, 'privateDevelopmentOnly': True,
-                  'revision': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT,
-                                                      text=True).strip(),
-                  'dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT)),
+                  'revision': state['revision'], 'dirty': state['dirty'],
+                  'correspondingSource': corresponding_source,
                   'generatorSHA256': digest(Path(__file__)), 'destinations': records,
                   'nativeTargets': native_targets,
-                  'sourceHashes': {str(p.relative_to(ROOT)): digest(p)
-                                   for folder in ['core', 'deinterlace', 'apple/Sources']
-                                   for p in sorted((ROOT / folder).rglob('*'))
-                                   if p.is_file() and not p.is_symlink()},
+                  'sourceHashes': {name: entry['sha256'] for name, entry in state['files'].items()
+                                   if name.startswith(('core/', 'deinterlace/', 'apple/Sources/'))
+                                   and 'sha256' in entry},
                   'files': {str(p.relative_to(stage)): digest(p) for p in sorted(stage.rglob('*'))
                             if p.is_file()}}
         (stage / 'Provenance.json').write_text(json.dumps(record, indent=2) + '\n')

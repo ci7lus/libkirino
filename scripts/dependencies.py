@@ -37,16 +37,24 @@ def run(cmd, cwd, log, env=None):
                        stderr=subprocess.STDOUT, check=True, env=env)
 
 
-def source_for(name, dep):
+def archive_name(name, dep):
+    return f'{name}-{dep["version"]}' + ('.tar.xz' if name == 'ffmpeg' else '.tar.gz')
+
+
+def ensure_archive(name, dep):
     cache = ROOT / '.local/cache'
     cache.mkdir(parents=True, exist_ok=True)
-    archive = cache / (f'{name}-{dep["version"]}' + ('.tar.xz' if name == 'ffmpeg' else '.tar.gz'))
+    archive = cache / archive_name(name, dep)
     if not archive.exists():
         handle, temporary = tempfile.mkstemp(dir=cache, prefix=archive.name + '.', suffix='.download')
         temporary = Path(temporary)
         try:
-            with os.fdopen(handle, 'wb') as stream, urllib.request.urlopen(dep['url'], timeout=60) as response:
-                shutil.copyfileobj(response, stream)
+            bundled = ROOT / 'upstream' / archive.name
+            with os.fdopen(handle, 'wb') as stream:
+                response = (bundled.open('rb') if (ROOT / 'SOURCE-MANIFEST.json').is_file()
+                            else urllib.request.urlopen(dep['url'], timeout=60))
+                with response:
+                    shutil.copyfileobj(response, stream)
             if digest(temporary) != dep['sha256']:
                 raise ValueError(f'{name}: source checksum mismatch')
             temporary.replace(archive)
@@ -54,6 +62,11 @@ def source_for(name, dep):
             temporary.unlink(missing_ok=True)
     if digest(archive) != dep['sha256']:
         raise ValueError(f'{name}: cached source checksum mismatch')
+    return archive
+
+
+def source_for(name, dep):
+    archive = ensure_archive(name, dep)
     # Extract afresh for a cache miss: never reuse an edited source as a locked source.
     source_root = ROOT / '.local/src/locked'
     source_root.mkdir(parents=True, exist_ok=True)

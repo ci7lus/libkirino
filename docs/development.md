@@ -1,6 +1,6 @@
 # 開発と試験
 
-KirinoTestはファイル・HTTP入力を使ってKirinoPlayerを操作するサンプルアプリです。入力形式と機能の組み合わせは[対応表](support-matrix.md)を参照してください。以下のコマンドはリポジトリのルートで実行します。
+KirinoTestはファイル・HTTP入力を使ってKirinoPlayerを操作するサンプルアプリです。入力形式と機能の組み合わせは[対応表](support-matrix.md)、ビルドツールと依存ライブラリの用意は[SDKの再ビルド手順](../packaging/REBUILD.md)を参照してください。以下のコマンドはリポジトリのルートで実行します。
 
 ## サンプルアプリを起動する
 

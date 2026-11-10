@@ -16,11 +16,15 @@ libaribcaptionとlibaribtlvには、それぞれ[makeding/libaribcaption](https:
 
 ## 著作権表示
 
+SDKの`Licenses/`には、ビルド対象ごとに依存元のライセンス本文を収録しています。libaribcaptionのISC、TinyXML2、MD5の各表示、plutovgのFreeType由来のファイル、`FTL.TXT`、stbの表示全文も含みます。  
+以下は、plutovgに含まれるFreeType由来のコードの著作権表示です。
+
+Parts of this software are copyright © 2000–2014 The FreeType Project (www.freetype.org). All rights reserved.
+
 YADIFのVideoToolbox実装とMetalシェーダーはFFmpegに含まれます。これらにはPhilip LangdaleとAman Karmaniの著作権表示およびLGPL-2.1-or-laterの告知が適用されます。[LGPL-2.1のライセンス本文](patches/ffmpeg/COPYING.LGPLv2.1)  
 Apple環境では解析ライブラリがSDKのヘッダーとリンク用スタブを使い、OSの`libz.1.dylib`を利用します。
 
 ## パッチと対応ソース
 
-依存ソースの取得先、アーカイブのSHA-256、パッチの適用順とSHA-256は[lock.json](lock.json)に記載しています。各パッチの対象と動作は[FFmpeg](patches/ffmpeg/README.md)、[libaribcaption](patches/libaribcaption/README.md)、[libaribtlv](patches/libaribtlv/README.md)を参照してください。
-
-ビルドした依存ライブラリのプレフィックスの`share/licenses/`には、依存元のライセンス本文と著作権表示を収録します。libaribcaptionのISCとMD5の許諾表示も保持します。変更した依存ソースを配布する際は、元の著作権表示とライセンス告知、パッチ、再ビルドに必要なソースと手順を保持してください。
+依存ソースの取得先、アーカイブのSHA-256、パッチの適用順とSHA-256は[lock.json](lock.json)に記載しています。各パッチの対象と動作は[FFmpeg](patches/ffmpeg/README.md)、[libaribcaption](patches/libaribcaption/README.md)、[libaribtlv](patches/libaribtlv/README.md)を参照してください。  
+SDKの`CorrespondingSource.tar.xz`には、libkirinoのソース、依存元のアーカイブ、パッチ、ライセンス、ビルドスクリプトを収録しています。展開した`libkirino-source/packaging/REBUILD.md`に、依存ライブラリの差し替えと再ビルドの手順があります。

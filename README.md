@@ -17,4 +17,4 @@ libkirinoは、統合デジタル放送サービス（ISDB-T/S/S3）のストリ
 ## ライセンス
 
 libkirino本体は[Mozilla Public License 2.0（MPL-2.0）](LICENSE)です。  
-依存ライブラリには、それぞれのライセンスが適用されます。[依存ライブラリの告知](dependencies/NOTICE.md)を参照してください。
+依存ライブラリには、それぞれのライセンスが適用されます。[依存ライブラリの告知](dependencies/NOTICE.md)と[対応ソースと再ビルド手順](packaging/REBUILD.md)を参照してください。

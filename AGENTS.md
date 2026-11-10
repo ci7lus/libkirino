@@ -4,7 +4,7 @@
 
 1. `git rev-parse --git-dir`と`git rev-parse --git-common-dir`を比較する。linked worktreeなら、再開時も含め、最初に`python3 scripts/worktree.py setup`を実行する。`conflict`・`collision`は解消してから進む。
 2. `git status --short`と`git log -8 --oneline`を確認する。他者の変更を巻き戻さず、混在するcheckoutでbranch切替・stash・checkoutをしない。指示なくworktreeを作成したりbranchを移動したりしない。
-3. [対応表](docs/support-matrix.md)、[開発と試験](docs/development.md)、依頼に対応するコード・試験を読む。実装済みと検証済みを区別する。
+3. [対応表](docs/support-matrix.md)、[開発と試験](docs/development.md)、[再ビルド手順](packaging/REBUILD.md)、依頼に対応するコード・試験を読む。実装済みと検証済みを区別する。
 4. `git rev-parse --path-format=absolute --git-common-dir`の出力の親を元checkoutとして、その`.local/agent/project-context.md`を読む。そこから再利用許諾の確定・訂正記録、参照先、task記録へ進む。
 5. 過去の引き継ぎは元checkoutの`.local/agent/worktree-archives/*/handoff.md`も探す。親ディレクトリ名が`.tmp-`で始まるものは除く。該当する`handoff.md`があれば先に読み、相対パスは元checkout、コードは記録の適用commitを基準に解決する。
 

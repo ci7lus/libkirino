@@ -36,7 +36,7 @@ PY
   fi
 done
 
-rm -rf .local/packages/KirinoPlayer .local/build/package
+rm -rf .local/packages/KirinoPlayer
 
 set --
 for destination in $destinations; do

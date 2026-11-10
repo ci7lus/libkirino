@@ -114,7 +114,6 @@ private:
   void note_receipt();
   void record(const mmt::Sample &);
   void push(Point);
-  template <class F> void each(F &&) const;
   std::optional<uint64_t> normalized(uint64_t raw) const;
   uint64_t epoch_at(uint64_t offset) const;
 
@@ -128,6 +127,17 @@ public:
   void trim(uint64_t retained_begin);
 
   const std::deque<Point> &points() const noexcept { return points_; }
+
+  size_t point_count() const noexcept { return points_.size() + tails_.size(); }
+
+  template <class F> void each(F &&visit) const {
+    for (const auto &p : points_)
+      visit(p);
+    for (const auto &[track, p] : tails_) {
+      (void)track;
+      visit(p);
+    }
+  }
 
   std::optional<int64_t> timeline_origin() const noexcept { return parser_->timeline_origin(); }
 

@@ -13,7 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <set>
+#include <map>
 #include <string_view>
 #include <unistd.h>
 
@@ -98,6 +98,10 @@ Bytes contents(const std::string &file) {
 struct Sample {
   KirinoTime pts;
   Bytes payload;
+  uint16_t packet_id;
+  KirinoCodec codec;
+  bool corrupt, has_input_range;
+  uint64_t begin, end;
 };
 
 std::vector<Sample> demuxed(const Bytes &bytes) {
@@ -122,7 +126,11 @@ std::vector<Sample> demuxed(const Bytes &bytes) {
     if (kirino_demux_next(demux, &packet) != KIRINO_OK)
       break;
     const auto &v = *kirino_packet_view(packet);
-    out.push_back({v.pts, Bytes(v.payload, v.payload + v.payload_size)});
+    const auto *run = kirino_packet_run(packet);
+    CHECK(run && run->track.transport.kind == KIRINO_TRANSPORT_MMT);
+    out.push_back({v.pts, Bytes(v.payload, v.payload + v.payload_size),
+                   run->track.transport.value.mmt.packet_id, v.codec, v.corrupt, v.has_input_range,
+                   v.input_begin, v.input_end});
     kirino_packet_release(packet);
   }
   kirino_demux_destroy(demux);
@@ -183,6 +191,152 @@ void export_saves_original_tlv_from_the_bootstrap() {
     CHECK(replayed[i].payload == original[i + 2].payload);
   kirino_ts_write_result_release(result);
   kirino_ts_write_job_release(job);
+}
+
+struct TwoPictures {
+  Bytes wire;
+  size_t first_complete;
+};
+
+TwoPictures two_picture_wire(bool second_rap) {
+  Bytes descriptors;
+  mmt_fixture::timing_descriptors(descriptors, 1, 180000, 2);
+  Bytes body{0xfc, 2, 0x00, 0x65, 0x00, 0x00, 1};
+  mmt_fixture::asset(body, 0xf300, "hev1", descriptors);
+  Bytes mpt{0x20, 8};
+  mmt_fixture::append_u16(mpt, body.size());
+  mpt.insert(mpt.end(), body.begin(), body.end());
+  Bytes message{0, 0, 0};
+  mmt_fixture::append_u32(message, 1 + mpt.size());
+  message.push_back(0);
+  message.insert(message.end(), mpt.begin(), mpt.end());
+  auto wire =
+      mmt_evidence_fixture::compressed(1, 0x60, mmt_fixture::signalling_mmtp(1, 0, message));
+  const auto first = mmt_live_fixture::valid_wire(1, uint64_t(100) << 32, 1, false);
+  const size_t old_header = 4 + (size_t(first[2]) << 8 | first[3]);
+  wire.insert(wire.end(), first.begin() + old_header, first.end());
+  uint32_t sequence = 6;
+  size_t first_complete = 0;
+  for (const Bytes &nal :
+       {Bytes{0, 0, 0, 2, 0x46, 1}, Bytes{0, 0, 0, 3, uint8_t(second_rap ? 0x28 : 0x02), 1, 0x80},
+        Bytes{0, 0, 0, 2, 0x46, 1}}) {
+    const auto packet =
+        mmt_fixture::tlv_for_mmtp(1, mmt_fixture::mmtp_packet(0xf300, sequence++, 100U << 16, false,
+                                                              mmt_fixture::mpu_payload(1, nal)));
+    wire.insert(wire.end(), packet.begin(), packet.end());
+    if (sequence == 7)
+      first_complete = wire.size();
+  }
+  return {std::move(wire), first_complete};
+}
+
+void export_includes_the_uncheckpointed_terminal_sample() {
+  // The non-RAP second picture is 1/60 s after the first, so only the
+  // track's tail retains it between the 250 ms checkpoints.
+  const auto fixture = two_picture_wire(false);
+  DVR dvr(limits(64 * 1024));
+  dvr.feed(fixture.wire);
+  Snapshot snapshot(dvr.d);
+  const auto &snapshot_view = *kirino_dvr_snapshot_view(snapshot.s);
+  CHECK_EQ(snapshot_view.range_count, 1u);
+  const auto range = snapshot_view.ranges[0];
+  CHECK_GT(range.end.tlv.pts, range.begin.tlv.pts + 1);
+  const auto expected_end =
+      dvr.d->tlv_index()->position_end(range.end, dvr.d->read_begin(), dvr.d->read_end());
+  CHECK(expected_end);
+  Directory directory;
+  KirinoTSWriteJob *job = nullptr;
+  CHECK_EQ(
+      kirino_dvr_export_create(dvr.d, &range, directory.file().c_str(), nullptr, &job, nullptr),
+      KIRINO_OK);
+  KirinoTSWriteResult *result = nullptr;
+  const auto *view = drain(job, result);
+  CHECK_EQ(view->end_offset, *expected_end);
+  CHECK(view->has_actual_range);
+  CHECK_EQ(view->actual_range.end.tlv.pts, range.end.tlv.pts);
+  kirino_ts_write_result_release(result);
+  kirino_ts_write_job_release(job);
+}
+
+void partial_export_does_not_report_an_unwritten_anchor() {
+  const auto fixture = two_picture_wire(true);
+  DVR dvr(limits(64 * 1024));
+  dvr.feed(fixture.wire);
+  Snapshot snapshot(dvr.d);
+  const auto &snapshot_view = *kirino_dvr_snapshot_view(snapshot.s);
+  CHECK_EQ(snapshot_view.range_count, 1u);
+  auto range = snapshot_view.ranges[0];
+  range.begin = range.end;
+  --range.begin.tlv.pts;
+  CHECK_GT(range.begin.tlv.pts, int64_t(0));
+  Directory directory;
+  auto remaining = fixture.first_complete;
+  auto ops = kirino::dvr::FileOps::system();
+  ops.context = &remaining;
+  ops.write = [](void *context, int fd, const void *bytes, size_t count) -> ssize_t {
+    auto &remaining = *static_cast<size_t *>(context);
+    if (!remaining) {
+      errno = ENOSPC;
+      return -1;
+    }
+    const auto written = ::write(fd, bytes, std::min(count, remaining));
+    if (written > 0)
+      remaining -= size_t(written);
+    return written;
+  };
+  KirinoTSWriteJob *job = nullptr;
+  CHECK_EQ(kirino::dvr::export_create(dvr.d, &range, directory.file().c_str(), nullptr, ops, &job,
+                                      nullptr),
+           KIRINO_OK);
+  KirinoTSWriteResult *result = nullptr;
+  const auto *view = drain(job, result);
+  CHECK_EQ(view->end, KIRINO_TS_WRITE_FAILED);
+  CHECK_EQ(view->begin_offset, uint64_t(0));
+  CHECK_EQ(view->complete_packet_bytes, fixture.first_complete);
+  CHECK(view->partial_file);
+  CHECK(!view->has_actual_range);
+  kirino_ts_write_result_release(result);
+  kirino_ts_write_job_release(job);
+}
+
+void export_result_survives_history_eviction() {
+  const auto wire = mmt_live_fixture::live_wire(6);
+  DVR dvr(limits(8 * 1024));
+  dvr.feed(wire);
+  Snapshot snapshot(dvr.d);
+  KirinoDVRRange range{snapshot.at(2000), snapshot.at(4000)};
+  Directory directory;
+  KirinoTSWriteJob *job = nullptr;
+  CHECK_EQ(
+      kirino_dvr_export_create(dvr.d, &range, directory.file().c_str(), nullptr, &job, nullptr),
+      KIRINO_OK);
+  dvr.feed(mmt_live_fixture::live_wire(16, 7));
+  CHECK_GT(dvr.d->read_begin(), uint64_t(6 * part));
+  KirinoTSWriteResult *result = nullptr;
+  const auto *view = drain(job, result);
+  CHECK_EQ(view->end, KIRINO_TS_COMPLETED);
+  CHECK(view->has_actual_range);
+  CHECK_EQ(view->actual_range.begin.tlv.pts, int64_t(2) * view->actual_range.begin.timescale);
+  CHECK_EQ(view->actual_range.end.tlv.pts, int64_t(3) * view->actual_range.end.timescale + 1);
+  CHECK_EQ(view->saved_range_count, 1u);
+  CHECK(view->saved_ranges[0].has_observed_time);
+  kirino_ts_write_result_release(result);
+  kirino_ts_write_job_release(job);
+}
+
+void export_rejects_an_end_beyond_retained_time() {
+  DVR dvr(limits(64 * 1024));
+  dvr.feed(mmt_live_fixture::live_wire(6));
+  Snapshot snapshot(dvr.d);
+  KirinoDVRRange range{snapshot.at(2000), snapshot.at(4000)};
+  range.end.tlv.pts += int64_t(range.end.timescale) * 60;
+  Directory directory;
+  KirinoTSWriteJob *job = nullptr;
+  CHECK_EQ(
+      kirino_dvr_export_create(dvr.d, &range, directory.file().c_str(), nullptr, &job, nullptr),
+      KIRINO_UNSUPPORTED);
+  CHECK(!job);
+  CHECK(!std::filesystem::exists(directory.file()));
 }
 
 void recording_extends_to_the_bootstrap_before_its_position() {
@@ -390,15 +544,44 @@ void local_recording_round_trips(const char *fixtures) {
     CHECK_EQ(saved->end, KIRINO_TS_COMPLETED);
     CHECK_EQ(saved->complete_packet_bytes, saved->file_size);
     CHECK(saved->has_actual_range);
-    std::set<Bytes> known;
-    for (auto &sample : demuxed(wire))
-      known.insert(std::move(sample.payload));
-    const auto replayed = demuxed(contents(directory.file()));
+    const auto original = demuxed(wire);
+    const auto file_bytes = contents(directory.file());
+    const auto physical_begin =
+        std::search(wire.begin(), wire.end(), file_bytes.begin(), file_bytes.end());
+    CHECK(physical_begin != wire.end());
+    const uint64_t raw_begin = uint64_t(physical_begin - wire.begin());
+    const uint64_t raw_end = raw_begin + file_bytes.size();
+    std::multimap<std::pair<uint16_t, uint64_t>, const Sample *> known;
+    for (const auto &sample : original) {
+      CHECK(sample.has_input_range);
+      known.emplace(std::pair{sample.packet_id, sample.begin}, &sample);
+    }
+    const auto replayed = demuxed(file_bytes);
     CHECK_GT(replayed.size(), 10u);
-    // The range ends on one track's unit, so another track's last unit can be cut.
-    for (size_t i = 0; i + 4 < replayed.size(); ++i)
-      CHECK(known.contains(replayed[i].payload));
+    size_t cut_samples = 0;
+    for (const auto &sample : replayed) {
+      CHECK(sample.has_input_range);
+      CHECK_LE(sample.end, saved->complete_packet_bytes);
+      const auto [begin, end] = known.equal_range({sample.packet_id, raw_begin + sample.begin});
+      const auto found = std::find_if(begin, end, [&](const auto &entry) {
+        const auto &expected = *entry.second;
+        if (sample.codec != expected.codec)
+          return false;
+        if (expected.end <= raw_end)
+          return raw_begin + sample.end == expected.end && sample.payload == expected.payload &&
+                 (!sample.corrupt || expected.corrupt);
+        // Only a source sample whose physical range crosses this file's
+        // right boundary may be shorter after the new parser drains at EOF.
+        return expected.begin < raw_end && sample.payload.size() <= expected.payload.size() &&
+               std::equal(sample.payload.begin(), sample.payload.end(), expected.payload.begin());
+      });
+      CHECK(found != end);
+      if (found->second->end > raw_end)
+        ++cut_samples;
+      known.erase(found);
+    }
     std::cerr << name << ": " << saved->file_size << " bytes, " << replayed.size() << " samples\n";
+    std::cerr << "right-boundary samples " << cut_samples << '\n';
     kirino_ts_write_result_release(result);
     kirino_ts_write_job_release(job);
   }
@@ -411,12 +594,30 @@ int main(int argc, char **argv) {
       local_recording_round_trips(argv[2]);
       return 0;
     }
+    if (argc > 2 && std::string_view(argv[1]) == "--regression") {
+      const std::string_view name(argv[2]);
+      if (name == "tail")
+        export_includes_the_uncheckpointed_terminal_sample();
+      else if (name == "eviction")
+        export_result_survives_history_eviction();
+      else if (name == "end")
+        export_rejects_an_end_beyond_retained_time();
+      else if (name == "partial-anchor")
+        partial_export_does_not_report_an_unwritten_anchor();
+      else
+        CHECK(false);
+      return 0;
+    }
     export_saves_original_tlv_from_the_bootstrap();
+    export_includes_the_uncheckpointed_terminal_sample();
+    export_result_survives_history_eviction();
+    export_rejects_an_end_beyond_retained_time();
+    partial_export_does_not_report_an_unwritten_anchor();
     recording_extends_to_the_bootstrap_before_its_position();
     recording_without_history_and_before_identification();
     write_failures_end_on_whole_packets_and_leave_capture_running();
     cancel_and_a_lost_connection_are_reported();
-    std::cerr << "tlv_recording: 5 passed\n";
+    std::cerr << "tlv_recording: 9 passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

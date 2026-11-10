@@ -292,15 +292,6 @@ void TLVIndex::record(const mmt::Sample &s) {
   tails_.insert_or_assign(d.track.value, std::move(point));
 }
 
-template <class F> void TLVIndex::each(F &&visit) const {
-  for (const auto &p : points_)
-    visit(p);
-  for (const auto &[track, p] : tails_) {
-    (void)track;
-    visit(p);
-  }
-}
-
 size_t TLVIndex::visit_ranges(uint64_t begin, uint64_t end, void *context,
                               void (*emit)(void *, const KirinoDVRRange &)) const {
   std::vector<std::pair<uint64_t, uint64_t>> seen;

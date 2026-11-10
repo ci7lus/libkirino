@@ -25,24 +25,33 @@ static KirinoStatus export_tlv_locked(KirinoDVR *d, const KirinoDVRRange *range,
       begin.service.source.value != begin.source.value ||
       end.service.source.value != end.source.value || begin.index_revision > index->revision() ||
       end.index_revision > index->revision() || begin.transport != KIRINO_DVR_TRANSPORT_TLV ||
-      end.transport != KIRINO_DVR_TRANSPORT_TLV ||
+      end.transport != KIRINO_DVR_TRANSPORT_TLV || begin.timescale <= 0 || end.timescale <= 0 ||
       compare_time(position_time(begin), position_time(end)) >= 0)
     return KIRINO_INVALID_DATA;
   const auto *anchor = index->access_point(begin, d->read_begin(), d->read_end());
   if (!anchor)
     return KIRINO_UNSUPPORTED;
   uint64_t end_offset = anchor->end;
-  bool reached = false;
-  for (const auto &p : index->points())
+  const TLVIndex::Point *first = nullptr, *last = nullptr;
+  index->each([&](const TLVIndex::Point &p) {
     if (p.position.service.value == end.service.value &&
         p.position.timeline_epoch == end.timeline_epoch &&
         p.retained(d->read_begin(), d->read_end())) {
+      if (p.playback_accessible() && p.has_bootstrap(d->read_begin(), d->read_end()) &&
+          (!first || compare_time(p.time(), first->time()) < 0))
+        first = &p;
+      if (!last || compare_time(p.time(), last->time()) >= 0)
+        last = &p;
       if (compare_time(p.time(), position_time(end)) < 0)
         end_offset = std::max(end_offset, p.end);
-      else
-        reached = true;
     }
-  if (!reached && compare_time(anchor->time(), position_time(end)) >= 0)
+  });
+  if (!first || !last || compare_time(position_time(begin), first->time()) < 0)
+    return KIRINO_UNSUPPORTED;
+  auto available_end = last->time();
+  if (available_end.value < INT64_MAX)
+    ++available_end.value;
+  if (compare_time(position_time(end), available_end) > 0)
     return KIRINO_UNSUPPORTED;
   if (index->boundary_end(begin.service, begin.timeline_epoch, end_offset) < end_offset)
     return KIRINO_UNSUPPORTED;
@@ -129,10 +138,12 @@ KirinoStatus admit_write_locked(KirinoDVR *d, const KirinoDVRRange *range, const
                 : 0;
         if (begin_offset < end_offset && !chunk)
           return KIRINO_LIMIT;
+        const auto tlv_count = d->tlv_index() ? d->tlv_index()->point_count() : 0;
         auto metadata = sizeof(KirinoTSWriteJob) + chunk + sizeof(TSWriter) +
                         (end_offset - begin_offset) / (188 * 64) * sizeof(PageSlice) +
                         2 * sizeof(PageSlice) +
-                        (d->ts_index() ? d->ts_index()->points().size() : 0) * sizeof(AccessPoint);
+                        (d->ts_index() ? d->ts_index()->points().size() : 0) * sizeof(AccessPoint) +
+                        tlv_count * sizeof(KirinoTSWriteJob::TLVReceipt);
         auto allocation = d->budget->reserve(sizeof(KirinoTSWriteJob) + sizeof(TSWriter) +
                                              sizeof(WriteControl) + 64);
         auto buffer_allocation =
@@ -169,6 +180,15 @@ KirinoStatus admit_write_locked(KirinoDVR *d, const KirinoDVRRange *range, const
             if ((!range || p.position.service.value == range->begin.service.value) &&
                 p.end_offset <= end_offset && p.pes_offset >= begin_offset)
               job->receipts.push_back(p);
+        job->tlv_receipts.reserve(tlv_count);
+        if (const auto *tlv = d->tlv_index())
+          tlv->each([&](const TLVIndex::Point &p) {
+            if ((!range || p.position.service.value == range->begin.service.value) &&
+                p.end <= end_offset && p.begin >= begin_offset)
+              job->tlv_receipts.push_back(
+                  {p.position, p.begin, p.end,
+                   p.playback_accessible() && p.bootstrap && *p.bootstrap >= begin_offset});
+          });
         job->writer = std::make_unique<TSWriter>(ops);
         job->writer->tlv = d->tlv_index() != nullptr ||
                            (d->transport_identified && d->transport == KIRINO_DVR_TRANSPORT_TLV);
@@ -237,34 +257,45 @@ void KirinoTSWriteJob::finish(KirinoTSWriteEnd end, int error) {
     }
   if (mixed_time)
     view.has_actual_range = false;
+  if (writer->tlv) {
+    using kirino::dvr::compare_time;
+    using kirino::dvr::position_time;
+    const TLVReceipt *last = nullptr;
+    const bool anchored = view.bootstrap_reason == KIRINO_DVR_AVAILABLE;
+    auto first = view.actual_range.begin;
+    bool have_first =
+        anchored && std::any_of(tlv_receipts.begin(), tlv_receipts.end(), [&](const auto &p) {
+          return p.position.service.value == first.service.value &&
+                 p.position.timeline_epoch == first.timeline_epoch &&
+                 p.position.tlv.tlv_offset == first.tlv.tlv_offset && p.end <= view.end_offset;
+        });
+    uint64_t first_offset = UINT64_MAX;
+    for (const auto &p : tlv_receipts) {
+      if (p.begin < view.begin_offset || p.end > view.end_offset)
+        continue;
+      if (!anchored && p.playback_accessible && p.begin < first_offset) {
+        first = p.position;
+        first_offset = p.begin;
+        have_first = true;
+      }
+    }
+    for (const auto &p : tlv_receipts)
+      if (have_first && p.begin >= view.begin_offset && p.end <= view.end_offset &&
+          p.position.timeline_epoch == first.timeline_epoch &&
+          p.position.service.value == first.service.value &&
+          compare_time(position_time(p.position), position_time(first)) >= 0 &&
+          (!last || compare_time(position_time(p.position), position_time(last->position)) >= 0))
+        last = &p;
+    if (last && last->position.tlv.pts < INT64_MAX) {
+      view.actual_range = {first, last->position};
+      ++view.actual_range.end.tlv.pts;
+      view.has_actual_range = true;
+    }
+  }
   view.partial_file =
       view.destination_created && view.end != KIRINO_TS_COMPLETED && view.end != KIRINO_TS_FINISHED;
   {
     std::lock_guard lock(owner->mutex);
-    if (const auto *tlv = writer->tlv ? owner->tlv_index() : nullptr) {
-      using kirino::dvr::compare_time;
-      using kirino::dvr::TLVIndex;
-      const TLVIndex::Point *last = nullptr;
-      bool have_first = view.bootstrap_reason == KIRINO_DVR_AVAILABLE;
-      auto first = view.actual_range.begin;
-      for (const auto &p : tlv->points()) {
-        if (p.begin < view.begin_offset || p.end > view.end_offset)
-          continue;
-        if (!have_first && p.playback_accessible()) {
-          first = p.position;
-          have_first = true;
-        }
-        if (have_first && p.position.timeline_epoch == first.timeline_epoch &&
-            p.position.service.value == first.service.value &&
-            (!last || compare_time(p.time(), last->time()) >= 0))
-          last = &p;
-      }
-      if (last) {
-        view.actual_range = {first, last->position};
-        ++view.actual_range.end.tlv.pts;
-        view.has_actual_range = true;
-      }
-    }
     if (ingress) {
       std::lock_guard ingress_lock(ingress->mutex);
       auto accepted = ingress->accepted_end - ingress->initial_begin;
@@ -311,6 +342,7 @@ void KirinoTSWriteJob::finish(KirinoTSWriteEnd end, int error) {
   }
   std::vector<kirino::dvr::PageSlice>().swap(pages);
   std::vector<kirino::dvr::AccessPoint>().swap(receipts);
+  std::vector<TLVReceipt>().swap(tlv_receipts);
   std::vector<uint8_t>().swap(scratch);
   if (ingress)
     ingress->release_storage();

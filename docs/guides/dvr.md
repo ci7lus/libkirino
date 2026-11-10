@@ -70,6 +70,7 @@ func saveRange(
 ```
 
 継続録画は`let job = try await dvr.record(from: .liveEdge, to: destination)`で始め、`try await job.finish()`で終了を要求してから`await job.result()`を待ちます。取消は`await job.cancel()`です。`TSWriteJob`という名前でも、MMTでは元のTLVを保存し、`savedOriginalTLV`が真になります。TSでは全PIDを保ち、192・204バイトの外装を除いた188バイトパケットを保存します。別形式への変換や再エンコードはしません。  
+結果の`end`で完了・終了要求・取消・入力終了・キュー上限・I/O失敗を区別します。`actualRange`は初期化情報を含む実際の範囲で、要求範囲と一致するとは限りません。`partialFile`、`completePacketBytes`、`fileSize`、`unsavedAcceptedBytes`、`savedRange(at:)`も確認してください。`flushCompleted`、`closeCompleted`、`storageSyncCompleted`は別々の完了条件です。ジョブ開始の成功だけで保存完了とは判断しません。部分ファイルは結果を確認したうえで利用側が扱います。
 
 ## 障害を扱う
 

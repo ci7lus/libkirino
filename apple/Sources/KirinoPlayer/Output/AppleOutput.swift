@@ -257,7 +257,7 @@ import KirinoAppleBridge
     let leaving = previous == .active && activity.activity != .active
     if tracePiPHandover, leaving {
       print(
-        "[Kirino Normal Handover] t=\(Date().timeIntervalSince1970) uptime=\(ProcessInfo.processInfo.systemUptime) event=leaveRequested route=\(activity.routeRevision) next=\(activity.activity)"
+        "[Kirino Normal Handover] t=\(Date().timeIntervalSince1970) event=leaveRequested route=\(activity.routeRevision) next=\(activity.activity)"
       )
     }
     if leaving { frozen = nil }
@@ -270,13 +270,13 @@ import KirinoAppleBridge
         // Only inline video is flushed; audio and the shared timebase keep running.
         if self.tracePiPHandover {
           print(
-            "[Kirino Normal Handover] t=\(Date().timeIntervalSince1970) uptime=\(ProcessInfo.processInfo.systemUptime) event=flushBegin route=\(activity.routeRevision)"
+            "[Kirino Normal Handover] t=\(Date().timeIntervalSince1970) event=flushBegin route=\(activity.routeRevision)"
           )
         }
         let result = await backend.flushVideo(output: .normal, preservingDisplayedImage: false)
         if self.tracePiPHandover {
           print(
-            "[Kirino Normal Handover] t=\(Date().timeIntervalSince1970) uptime=\(ProcessInfo.processInfo.systemUptime) event=flushEnd route=\(activity.routeRevision) success=\(result)"
+            "[Kirino Normal Handover] t=\(Date().timeIntervalSince1970) event=flushEnd route=\(activity.routeRevision) success=\(result)"
           )
         }
         return result

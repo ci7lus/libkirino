@@ -126,7 +126,7 @@ class PackageTests(unittest.TestCase):
             self.assertIn('kirino_dvr_complete_catch_up', header.read_text())
             self.assertNotIn('"kirino/', header.read_text())
 
-    def test_source_and_generated_packages_copy_shader_resources(self):
+    def test_source_and_generated_packages_copy_runtime_resources(self):
         import apple_package
         with tempfile.TemporaryDirectory() as folder:
             generated = Path(folder)
@@ -135,9 +135,35 @@ class PackageTests(unittest.TestCase):
                 result = subprocess.check_output(
                     ['swift', 'package', '--package-path', root, 'dump-package'], text=True)
                 target = next(t for t in json.loads(result)['targets'] if t['name'] == 'KirinoPlayer')
-                self.assertEqual(target['resources'], [{'path': 'Output/Shaders', 'rule': {'copy': {}}}])
+                self.assertEqual(target['resources'], [
+                    {'path': 'Output/Shaders', 'rule': {'copy': {}}},
+                    {'path': 'PrivacyInfo.xcprivacy', 'rule': {'copy': {}}},
+                ])
             shader = ROOT / 'apple/Sources/KirinoPlayer/Output/Shaders/YUVCaption.metal'
             self.assertTrue(shader.is_file())
+
+    def test_native_file_metadata_api_includes_privacy_manifest(self):
+        import apple_package
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'metadata.c'
+            source.write_text('#include <sys/stat.h>\nint size(int fd) { struct stat s; return fstat(fd, &s) ? -1 : (int)s.st_size; }\n')
+            library = root / 'libmetadata.dylib'
+            subprocess.run(['xcrun', 'clang', '-dynamiclib', '-target', 'arm64-apple-macos15.4',
+                            source, '-o', library, '-Wl,-headerpad_max_install_names',
+                            '-Wl,-install_name,@rpath/libmetadata.dylib'], check=True)
+            packaged = apple_package.native_frameworks(
+                {'libmetadata.dylib': library}, 'macos-arm64', root, root / 'package.log')
+            manifest = packaged['libmetadata.dylib'] / 'Resources/PrivacyInfo.xcprivacy'
+            self.assertTrue(manifest.is_file(), 'Metadata APIs need a manifest in their framework bundle')
+            contents = plistlib.loads(manifest.read_bytes())
+            self.assertFalse(contents['NSPrivacyTracking'])
+            self.assertEqual(contents['NSPrivacyCollectedDataTypes'], [])
+            self.assertEqual(contents['NSPrivacyAccessedAPITypes'], [{
+                'NSPrivacyAccessedAPIType': 'NSPrivacyAccessedAPICategoryFileTimestamp',
+                'NSPrivacyAccessedAPITypeReasons': ['C617.1', '3B52.1'],
+            }])
+            subprocess.run(['codesign', '--verify', '--strict', packaged['libmetadata.dylib']], check=True)
 
     def test_consumer_rejects_a_stale_dependency_lock(self):
         import apple_consumer

@@ -865,7 +865,7 @@ struct PictureInPictureSeekReceipt: Sendable {
       guard force || fields != lastTrace else { return }
       lastTrace = fields
       print(
-        "[Kirino PiP Readiness] t=\(Date().timeIntervalSince1970) uptime=\(ProcessInfo.processInfo.systemUptime) eventT=\(eventTime.map { String($0) } ?? "none") reason=\(reason) \(fields) timebaseClock=\(CMTimeGetSeconds(CMTimebaseGetTime(renderer.timebase))) \(sourceGeometryTrace())"
+        "[Kirino PiP Readiness] t=\(Date().timeIntervalSince1970) eventT=\(eventTime.map { String($0) } ?? "none") reason=\(reason) \(fields) timebaseClock=\(CMTimeGetSeconds(CMTimebaseGetTime(renderer.timebase))) \(sourceGeometryTrace())"
       )
     }
     private func sourceGeometryTrace() -> String {

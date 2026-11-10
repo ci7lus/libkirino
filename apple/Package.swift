@@ -36,7 +36,7 @@ let package = Package(
       ]),
     .target(
       name: "KirinoPlayer", dependencies: ["KirinoAppleBridge"],
-      resources: [.copy("Output/Shaders")]),
+      resources: [.copy("Output/Shaders"), .copy("PrivacyInfo.xcprivacy")]),
     .testTarget(
       name: "KirinoPlayerTests", dependencies: ["KirinoPlayer", "KirinoAppleBridge"],
       path: "Tests"),

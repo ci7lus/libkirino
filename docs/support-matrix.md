@@ -73,5 +73,6 @@ MMTは資源上限付きパーサーを使い、IP経路、シグナリング、
 - [DVR](guides/dvr.md)
 - [TSデータ放送](guides/ts-broadcast-data.md)
 - [Picture in Picture](guides/picture-in-picture.md)
+- [プライバシー](guides/privacy.md)
 - [開発・試験・Finder拡張のビルド](development.md)
 - [SDKの再ビルド](../packaging/REBUILD.md)

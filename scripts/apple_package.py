@@ -131,6 +131,12 @@ def finish_framework(framework, destination, install_names, log):
         metadata['CFBundleSupportedPlatforms'] = ['iPhoneOS' if destination == 'ios-arm64' else 'iPhoneSimulator']
         info = framework / 'Info.plist'
     info.write_bytes(plistlib.dumps(metadata))
+    symbols = {line.split()[-1].split('$')[0]
+               for line in subprocess.check_output(['xcrun', 'nm', '-u', binary], text=True).splitlines()
+               if line.split()}
+    if symbols & {'_stat', '_fstat', '_lstat', '_fstatat'}:
+        shutil.copy2(ROOT / 'apple/Sources/KirinoPlayer/PrivacyInfo.xcprivacy',
+                     info.parent / 'PrivacyInfo.xcprivacy')
     prepare_binary(binary, '@loader_path/../../..' if destination == 'macos-arm64'
                    else '@loader_path/..', log)
     validate_binary(binary, destination)
@@ -210,7 +216,7 @@ let package = Package(
     .target(
       name: "KirinoPlayer",
       dependencies: {dependencies},
-      resources: [.copy("Output/Shaders")]),
+      resources: [.copy("Output/Shaders"), .copy("PrivacyInfo.xcprivacy")]),
   ]
 )
 '''

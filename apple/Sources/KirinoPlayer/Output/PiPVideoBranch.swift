@@ -131,7 +131,7 @@ actor PiPVideoBranch {
     guard traceEnabled else { return }
     let age = clock.isNumeric && pts.isNumeric ? CMTimeGetSeconds(CMTimeSubtract(clock, pts)) : .nan
     print(
-      "[Kirino PiP Handover] t=\(Date().timeIntervalSince1970) uptime=\(ProcessInfo.processInfo.systemUptime) activation=\((activation ?? traceActivation).map { $0.uuidString } ?? "none") revision=\(revision) event=\(event) pts=\(CMTimeGetSeconds(pts)) clock=\(CMTimeGetSeconds(clock)) age=\(age) active=\(active) \(detail)"
+      "[Kirino PiP Handover] t=\(Date().timeIntervalSince1970) activation=\((activation ?? traceActivation).map { $0.uuidString } ?? "none") revision=\(revision) event=\(event) pts=\(CMTimeGetSeconds(pts)) clock=\(CMTimeGetSeconds(clock)) age=\(age) active=\(active) \(detail)"
     )
   }
   init(

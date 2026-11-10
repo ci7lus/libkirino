@@ -37,10 +37,8 @@ final class CommercialDetectionTests: XCTestCase, @unchecked Sendable {
     root.appendingPathComponent(".local/build/commercial-grid.ts")
   }
   private func gridFixture() throws -> Fixture {
-    let json = root.appendingPathComponent(".local/build/commercial-grid.json")
-    guard FileManager.default.fileExists(atPath: transportStream.path),
-      FileManager.default.fileExists(atPath: json.path)
-    else { throw XCTSkip("commercial-grid fixture missing") }
+    let json = try CommercialFixtures.transportStream("commercial-grid").deletingPathExtension()
+      .appendingPathExtension("json")
     return try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: json))
   }
   /// Feeds one mono 48 kHz frame of silence or tone at a media time.

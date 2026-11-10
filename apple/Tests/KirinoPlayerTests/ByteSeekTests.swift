@@ -365,13 +365,7 @@ final class ByteSeekTests: XCTestCase {
   private func assertStartFromKnownByte(
     fixture name: String, overFile: Bool = false, knownAfterTarget: Double = 0.5
   ) async throws {
-    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    let url = root.appendingPathComponent(".local/build/\(name).ts")
-    guard FileManager.default.fileExists(atPath: url.path) else {
-      XCTFail("\(name) is missing; run tests/probes/make_commercial_fixture.py")
-      return
-    }
+    let url = try CommercialFixtures.transportStream(name)
     let data = try Data(contentsOf: url, options: .alwaysMapped)
     let server = try HTTPFixtureServer(.range, body: data)
     let backend = await FakeOutput()

@@ -238,7 +238,9 @@ KirinoStatus KirinoDemux::initialize() {
     auto remaining = config;
     remaining.max_prepare_milliseconds -= static_cast<uint32_t>(elapsed);
     remaining.dvr_clock = dvr_binding ? &*dvr_binding : nullptr;
-    mmt = std::make_unique<kirino::demux::MMTDemux>(*input, remaining, kirino::mmt::Budget{});
+    auto retention = share_analysis_budget && catalog_budget ? catalog_budget->retained : nullptr;
+    mmt = std::make_unique<kirino::demux::MMTDemux>(*input, remaining,
+                                                    kirino::mmt::Budget{{}, std::move(retention)});
     return mmt->initialize();
   }
   if (dvr_binding) {

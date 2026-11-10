@@ -13,11 +13,10 @@ constexpr uint32_t media_information =
 // media symbol is referenced by the SI implementation.
 struct MediaInspector {
   void *context = nullptr;
-  KirinoStatus (*step)(void *, KirinoInput *, KirinoAnalysis *,
-                       const KirinoAnalysisRequest *) = nullptr;
+  KirinoStatus (*step)(void *, KirinoInput *, KirinoAnalysis *, const KirinoAnalysisRequest *,
+                       kirino::InputReader *) = nullptr;
   void (*query)(const void *, KirinoAnalysisRunState *) = nullptr;
   KirinoStatus (*snapshot)(void *, KirinoMediaCatalog **) = nullptr;
-  // Decode and display as far as the inspected headers establish them.
   void (*capabilities)(const void *, KirinoTransportCapabilities *) = nullptr;
   void (*destroy)(void *) = nullptr;
 };

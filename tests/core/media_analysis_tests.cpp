@@ -2,12 +2,16 @@
 #include "aac_catalog_fixture.hpp"
 #include "decoder_entry_probe.h"
 #include "input_probe_fixture.hpp"
+#include "mmt/hevc_format.hpp"
 #include "mmt_live_fixture.hpp"
 #include "ts_fixture.hpp"
 #include <iostream>
 #include <kirino/analysis_runner.h>
 #include <kirino/decode.h>
+#include <kirino/demux.h>
 #include <memory>
+#include <sys/mman.h>
+#include <unistd.h>
 using Run = std::unique_ptr<KirinoAnalysisRun, decltype(&kirino_analysis_run_destroy)>;
 using Result = std::unique_ptr<KirinoAnalysisResult, decltype(&kirino_analysis_result_release)>;
 
@@ -64,6 +68,89 @@ static Result run(KirinoSource source, KirinoAnalysisRequest request,
   return {out, kirino_analysis_result_release};
 }
 
+static void null_media_source_is_invalid() {
+  KirinoAnalysisRequest request{};
+  request.information = KIRINO_INFO_TRACKS;
+  KirinoAnalysisRun *created = nullptr;
+  CHECK_EQ(kirino_media_analysis_run_create(nullptr, &request, &created), KIRINO_INVALID_DATA);
+  CHECK(!created);
+}
+
+static void hevc_headers_accept_an_unpadded_access_unit() {
+  const auto page = size_t(sysconf(_SC_PAGESIZE));
+  auto *region = static_cast<uint8_t *>(
+      mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0));
+  CHECK(region != MAP_FAILED);
+  CHECK_EQ(mprotect(region + page, page, PROT_NONE), 0);
+  const auto &bytes = hevc_fixture::main;
+  auto *unit = region + page - bytes.size();
+  std::memcpy(unit, bytes.data(), bytes.size());
+  kirino::mmt::Budget budget;
+  const auto format = kirino::mmt::parse_hevc_format({unit, bytes.size()}, budget);
+  CHECK(format);
+  CHECK_GT(format->width, 0);
+  CHECK_EQ(munmap(region, 2 * page), 0);
+}
+
+static void mmt_headers_follow_in_band_format_changes() {
+  auto wire = mmt_live_fixture::valid_wire(1, uint64_t(100) << 32, 1, false);
+  input_test::append(wire, mmt_live_fixture::valid_wire(2, uint64_t(101) << 32, 100, false,
+                                                        hevc_fixture::multislice));
+  input_test::append(wire, mmt_live_fixture::valid_wire(3, uint64_t(102) << 32, 200, true,
+                                                        hevc_fixture::multislice));
+  fixture::MemorySource memory(wire);
+  auto source = memory.source();
+  KirinoDemuxConfig config{};
+  config.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
+  int first_width = 0, last_width = 0;
+  for (;;) {
+    KirinoPacket *packet = nullptr;
+    const auto status = kirino_demux_next(raw, &packet);
+    if (status == KIRINO_END)
+      break;
+    CHECK_EQ(status, KIRINO_OK);
+    kirino_packet_release(packet);
+    KirinoMediaCatalog *catalog = nullptr;
+    CHECK_EQ(kirino_demux_media_catalog(raw, &catalog), KIRINO_OK);
+    const auto *view = kirino_media_catalog_view(catalog);
+    CHECK_EQ(view->track_count, 1u);
+    last_width = view->tracks[0].video.width;
+    if (!first_width)
+      first_width = last_width;
+    kirino_media_catalog_release(catalog);
+  }
+  CHECK_EQ(first_width, 64);
+  CHECK_EQ(last_width, 256);
+}
+
+static void mmt_duration_obeys_the_run_read_budget() {
+  fixture::MemorySource source(mmt_live_fixture::live_wire(100));
+  KirinoAnalysisRequest request{};
+  request.information = KIRINO_INFO_TRACKS | KIRINO_INFO_CODEC_HEADERS | KIRINO_INFO_DURATION;
+  request.max_input_bytes = 8192;
+  request.max_reads = 3;
+  KirinoAnalysisRunState state{};
+  auto result = run(source.source(), request, state);
+  CHECK_LE(source.read_calls, request.max_reads);
+  CHECK_EQ(state.source_reads, source.read_calls);
+  CHECK_LE(state.source_bytes, request.max_input_bytes);
+  CHECK(state.end == KIRINO_RUN_BYTE_LIMIT || state.end == KIRINO_RUN_READ_LIMIT);
+}
+
+static void mmt_headers_share_the_run_retention_budget() {
+  fixture::MemorySource source(mmt_live_fixture::live_wire(6));
+  KirinoAnalysisRequest request{};
+  request.information = KIRINO_INFO_TRACKS | KIRINO_INFO_CODEC_HEADERS;
+  request.max_retained_bytes = 256 * 1024;
+  KirinoAnalysisRunState state{};
+  auto result = run(source.source(), request, state);
+  CHECK_EQ(state.end, KIRINO_RUN_RETAIN_LIMIT);
+  CHECK_LE(state.retained_bytes, request.max_retained_bytes);
+}
+
 static void requested_headers() {
   fixture::MemorySource s(load("avc-stereo"));
   KirinoAnalysisRequest r{};
@@ -93,7 +180,6 @@ static void requested_headers() {
   CHECK_EQ(audio, 1u);
 }
 
-// The first access unit of an MMT recording gives its format, with no decoder.
 static void mmt_headers_are_read_without_decoding() {
   fixture::MemorySource s(mmt_live_fixture::live_wire(6));
   KirinoAnalysisRequest r{};
@@ -220,9 +306,34 @@ static void missing_media_timestamps_stay_unknown_at_eof() {
   CHECK(!q.recording_time.duration.valid);
 }
 
-int main() {
-  mmt_headers_are_read_without_decoding();
+int main(int argc, char **argv) {
   try {
+    if (argc > 1 && std::string_view(argv[1]) == "mmt-budget") {
+      mmt_duration_obeys_the_run_read_budget();
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "null-source") {
+      null_media_source_is_invalid();
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "hevc-padding") {
+      hevc_headers_accept_an_unpadded_access_unit();
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "mmt-format") {
+      mmt_headers_follow_in_band_format_changes();
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "mmt-retention") {
+      mmt_headers_share_the_run_retention_budget();
+      return 0;
+    }
+    mmt_headers_are_read_without_decoding();
+    mmt_duration_obeys_the_run_read_budget();
+    null_media_source_is_invalid();
+    hevc_headers_accept_an_unpadded_access_unit();
+    mmt_headers_follow_in_band_format_changes();
+    mmt_headers_share_the_run_retention_budget();
     positive_control();
     requested_headers();
     duration_request_preserves_dual_mono_headers();
@@ -230,7 +341,7 @@ int main() {
     bounded_duration_does_not_seek_or_guess();
     classified_profiles_keep_analysis_independent_of_media();
     missing_media_timestamps_stay_unknown_at_eof();
-    std::cout << "media_analysis: 7/7 passed\n";
+    std::cout << "media_analysis: 13/13 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

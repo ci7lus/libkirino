@@ -70,8 +70,14 @@ struct MMTDemux::Impl {
   std::shared_ptr<KirinoMediaCatalog> media_cache;
   std::shared_ptr<const mmt::Inventory> media_inventory;
   uint64_t media_revision = 0;
-  // Header inspection only: formats read from each video track's first unit.
-  std::map<uint64_t, mmt::HEVCFormat> video_formats;
+
+  struct InspectedVideo {
+    uint64_t revision;
+    mmt::HEVCFormat value;
+    std::shared_ptr<const mmt::Reservation> allocation;
+  };
+
+  std::map<uint64_t, InspectedVideo> video_formats;
   bool runs_finished = false;
 
   void close_run(std::vector<std::shared_ptr<Run>>::iterator run, KirinoDemuxRunEndReason reason) {
@@ -115,6 +121,14 @@ struct MMTDemux::Impl {
     if (!information || !information->inventory || information->inventory == checked_inventory)
       return;
     checked_inventory = information->inventory;
+    std::erase_if(video_formats, [&](const auto &entry) {
+      return std::none_of(checked_inventory->tracks.begin(), checked_inventory->tracks.end(),
+                          [&](const auto &track) {
+                            const auto &d = track->data.description;
+                            return d.track.value == entry.first &&
+                                   d.revision == entry.second.revision;
+                          });
+    });
     for (auto run = open_runs.begin(); run != open_runs.end();) {
       const auto id = (*run)->view.track.id.value;
       const bool present =
@@ -527,9 +541,17 @@ KirinoStatus MMTDemux::next(KirinoPacket **out) {
     impl_->index.observe(s, *impl_->parser);
     impl_->retire_removed_tracks();
     if (impl_->config.inspection == KIRINO_INSPECTION_HEADERS_ONLY &&
-        d.kind == KIRINO_MEDIA_VIDEO && !impl_->video_formats.contains(d.track.value))
-      if (const auto format = mmt::parse_hevc_format(s.payload)) {
-        impl_->video_formats.emplace(d.track.value, *format);
+        d.kind == KIRINO_MEDIA_VIDEO &&
+        (!impl_->video_formats.contains(d.track.value) || s.header.random_access))
+      if (const auto format = mmt::parse_hevc_format(s.payload, impl_->budget)) {
+        auto found = impl_->video_formats.find(d.track.value);
+        if (found == impl_->video_formats.end()) {
+          auto allocation = impl_->budget.reserve(
+              mmt::StorageKind::catalog, sizeof(Impl::InspectedVideo) + 4 * sizeof(void *));
+          impl_->video_formats.emplace(
+              d.track.value, Impl::InspectedVideo{d.revision, *format, std::move(allocation)});
+        } else
+          found->second.value = *format;
         impl_->media_cache.reset();
       }
     packet->run = impl_->bind_run(s, view.physical_offset);
@@ -666,11 +688,11 @@ KirinoMediaCatalog *MMTDemux::media_catalog() {
                    ? t.decode
                    : KirinoCapability{KIRINO_CAPABILITY_PENDING, KIRINO_CAPABILITY_REASON_OUTPUT};
     if (const auto format = impl_->video_formats.find(d.track.value);
-        format != impl_->video_formats.end()) {
-      t.video.width = format->second.width;
-      t.video.height = format->second.height;
+        format != impl_->video_formats.end() && format->second.revision == d.revision) {
+      t.video.width = format->second.value.width;
+      t.video.height = format->second.value.height;
       t.video.dimensions_evidence = KIRINO_EVIDENCE_HEADER;
-      t.decode = format->second.capability;
+      t.decode = format->second.value.capability;
       if (t.decode.state == KIRINO_CAPABILITY_UNSUPPORTED)
         t.output = t.decode;
     }
@@ -849,8 +871,8 @@ KirinoTransportCapabilities MMTDemux::transport_capabilities() const {
       if (d.kind != KIRINO_MEDIA_VIDEO || d.service.value != selected.value)
         continue;
       if (const auto format = impl_->video_formats.find(d.track.value);
-          format != impl_->video_formats.end())
-        value.decode = value.display = format->second.capability;
+          format != impl_->video_formats.end() && format->second.revision == d.revision)
+        value.decode = value.display = format->second.value.capability;
       break;
     }
   }
@@ -925,6 +947,7 @@ KirinoStatus MMTDemux::seek_byte(uint64_t requested, KirinoByteSeekResult &out) 
     impl_->head_binding_revision.reset();
     impl_->runs_finished = false;
     impl_->checked_inventory.reset();
+    impl_->video_formats.clear();
     return KIRINO_OK;
   });
   if (status != KIRINO_OK)

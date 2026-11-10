@@ -636,7 +636,7 @@ KirinoStatus KirinoAnalysisRun::step() {
     }
     KirinoStatus status;
     if (media.context)
-      status = media.step(media.context, input.get(), analysis.get(), &request);
+      status = media.step(media.context, input.get(), analysis.get(), &request, &reader);
     else {
       std::array<uint8_t, 4096> bytes{};
       auto source = kirino_input_source(input.get());

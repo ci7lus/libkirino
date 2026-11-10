@@ -10,7 +10,8 @@ namespace mmt_live_fixture {
 // then an HEVC random access unit split over MFUs. Each MPU repeats the
 // complete bootstrap a new parser needs.
 inline std::vector<uint8_t> valid_wire(uint32_t mpu = 1, uint64_t anchor = uint64_t(100) << 32,
-                                       uint32_t first_sequence = 1, bool trigger = true) {
+                                       uint32_t first_sequence = 1, bool trigger = true,
+                                       std::span<const uint8_t> bytes = hevc_fixture::main) {
   using Bytes = std::vector<uint8_t>;
   Bytes wire = mmt_evidence_fixture::compressed(
       1, 0x60,
@@ -23,7 +24,6 @@ inline std::vector<uint8_t> valid_wire(uint32_t mpu = 1, uint64_t anchor = uint6
   };
   uint32_t sequence = first_sequence;
   add(sequence++, true, {0, 0, 0, 2, 0x46, 1});
-  const auto bytes = std::span<const uint8_t>(hevc_fixture::main);
   size_t start = 0;
   while (start < bytes.size()) {
     const auto prefix = bytes[start + 2] == 1 ? 3u : 4u;

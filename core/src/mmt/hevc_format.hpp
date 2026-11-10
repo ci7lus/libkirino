@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "kirino/catalog.h"
+#include "mmt/sample.hpp"
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -13,5 +14,5 @@ struct HEVCFormat {
 
 // Reads the format of a complete Annex B access unit without decoding it.
 // Nil when the unit does not carry the parameter sets of its slices.
-std::optional<HEVCFormat> parse_hevc_format(std::span<const uint8_t>);
+std::optional<HEVCFormat> parse_hevc_format(std::span<const uint8_t>, Budget &);
 } // namespace kirino::mmt

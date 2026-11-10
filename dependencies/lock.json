@@ -85,7 +85,8 @@
         "--enable-filter=buffer,buffersink,yadif_videotoolbox",
         "--enable-metal",
         "--install-name-dir=@rpath",
-        "--extra-libs=-framework IOSurface"
+        "--extra-libs=-framework IOSurface",
+        "--extra-ldflags=-Wl,-headerpad_max_install_names"
       ]
     },
     "libaribcaption": {
@@ -135,7 +136,8 @@
         "-DARIBCC_USE_CORETEXT=ON",
         "-DCMAKE_BUILD_TYPE=Release",
         "-DCMAKE_INSTALL_NAME_DIR=@rpath",
-        "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+        "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-headerpad_max_install_names"
       ]
     },
     "libpng": {
@@ -154,7 +156,8 @@
         "-DPNG_FRAMEWORK=OFF",
         "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
         "-DCMAKE_BUILD_TYPE=Release",
-        "-DCMAKE_INSTALL_NAME_DIR=@rpath"
+        "-DCMAKE_INSTALL_NAME_DIR=@rpath",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-headerpad_max_install_names"
       ]
     },
     "plutovg": {
@@ -170,7 +173,8 @@
         "-DPLUTOVG_BUILD_EXAMPLES=OFF",
         "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
         "-DCMAKE_BUILD_TYPE=Release",
-        "-DCMAKE_INSTALL_NAME_DIR=@rpath"
+        "-DCMAKE_INSTALL_NAME_DIR=@rpath",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-headerpad_max_install_names"
       ]
     },
     "plutosvg": {
@@ -187,7 +191,8 @@
         "-DPLUTOSVG_ENABLE_FREETYPE=OFF",
         "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
         "-DCMAKE_BUILD_TYPE=Release",
-        "-DCMAKE_INSTALL_NAME_DIR=@rpath"
+        "-DCMAKE_INSTALL_NAME_DIR=@rpath",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-headerpad_max_install_names"
       ]
     },
     "libaribtlv": {
@@ -260,7 +265,8 @@
         "-DBUILD_TESTING=OFF",
         "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
         "-DCMAKE_BUILD_TYPE=Release",
-        "-DCMAKE_INSTALL_NAME_DIR=@rpath"
+        "-DCMAKE_INSTALL_NAME_DIR=@rpath",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-headerpad_max_install_names"
       ]
     }
   },

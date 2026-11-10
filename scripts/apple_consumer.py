@@ -54,6 +54,7 @@ def build_native(destination, prefix, root, log, jobs, configuration='Debug'):
     # for zlib, placing that SDK's C headers ahead of the compiler's libc++.
     sdk_path = subprocess.check_output(['xcrun', '--sdk', sdk, '--show-sdk-path'], text=True).strip()
     configure = ['-G', 'Ninja', f'-DCMAKE_BUILD_TYPE={configuration}', '-DBUILD_TESTING=OFF',
+                 '-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-headerpad_max_install_names',
                  '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}',
                  f'-DCMAKE_OSX_SYSROOT={sdk_path}']
     if destination != 'macos-arm64':
@@ -220,9 +221,17 @@ def build(args):
                     raise ValueError(f'unembedded runtime dependency: {name}')
             elif not name.startswith(('/System/Library/', '/usr/lib/')):
                 raise ValueError(f'nonportable dependency: {name}')
-    for name in ['libkirino_core.dylib', 'libKirinoDeinterlace.dylib']:
-        if not (frameworks / name).is_file():
-            raise ValueError(f'missing {name}')
+    if package:
+        if any(not file.name.startswith('libswift') for file in frameworks.glob('*.dylib')):
+            raise ValueError('package consumer embeds raw native dylibs')
+        provenance = json.loads((package / 'Provenance.json').read_text())
+        for name in ['KirinoAppleBridge', *provenance['nativeTargets']]:
+            if not (frameworks / f'{name}.framework' / name).is_file():
+                raise ValueError(f'missing framework: {name}')
+    else:
+        for name in ['libkirino_core.dylib', 'libKirinoDeinterlace.dylib']:
+            if not (frameworks / name).is_file():
+                raise ValueError(f'missing {name}')
     for binary in binaries:
         version = subprocess.check_output(['xcrun', 'vtool', '-show-build', binary], text=True)
         platform = {'macos-arm64': 'MACOS', 'ios-arm64': 'IOS', 'ios-simulator-arm64': 'IOSSIMULATOR'}[destination]

@@ -30,6 +30,8 @@
       let allowed: Set<String> = [
         "KirinoTest.debug.dylib", "libkirino_core.dylib",
         "libkirino_analysis.dylib", "libKirinoDeinterlace.dylib",
+        "KirinoNative_kirino_core", "KirinoNative_kirino_analysis",
+        "KirinoNative_KirinoDeinterlace",
       ]
       var images: [Image] = []
       for index in 0..<_dyld_image_count() {

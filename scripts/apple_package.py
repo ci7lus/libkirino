@@ -86,6 +86,76 @@ def validate_binary(binary, destination):
         raise ValueError(f'absolute runtime search path: {binary.name}')
 
 
+def framework_name(library):
+    return 'KirinoNative_' + re.sub(r'[^A-Za-z0-9_]', '_',
+                                   library.removeprefix('lib').removesuffix('.dylib'))
+
+
+def framework_install_name(name, destination):
+    version = 'Versions/A/' if destination == 'macos-arm64' else ''
+    return f'@rpath/{name}.framework/{version}{name}'
+
+
+def finish_framework(framework, destination, install_names, log):
+    name = framework.stem
+    binary = framework / name
+    install_name = framework_install_name(name, destination)
+    run(['install_name_tool', '-id', install_name, binary], log)
+    for dependency in linked(binary):
+        if dependency in install_names:
+            run(['install_name_tool', '-change', dependency, install_names[dependency], binary], log)
+    allowed = {*install_names.values(), install_name}
+    for dependency in linked(binary):
+        if dependency not in allowed and not dependency.startswith(('/System/Library/', '/usr/lib/')):
+            raise ValueError(f'unmapped framework dependency: {dependency}')
+    metadata = {'CFBundleExecutable': name,
+                'CFBundleIdentifier': 'io.github.ci7lus.libkirino.framework.' + name.replace('_', '-').lower(),
+                'CFBundleName': name, 'CFBundlePackageType': 'FMWK',
+                'CFBundleInfoDictionaryVersion': '6.0', 'CFBundleVersion': '1',
+                'CFBundleShortVersionString': '0.1.0'}
+    if destination == 'macos-arm64':
+        metadata['LSMinimumSystemVersion'] = DESTINATIONS[destination][2]
+        metadata['CFBundleSupportedPlatforms'] = ['MacOSX']
+        version = framework / 'Versions/A'
+        (version / 'Resources').mkdir(parents=True)
+        for child in list(framework.iterdir()):
+            if child.name != 'Versions':
+                child.rename(version / child.name)
+                child.symlink_to(f'Versions/Current/{child.name}')
+        (framework / 'Versions/Current').symlink_to('A')
+        (framework / 'Resources').symlink_to('Versions/Current/Resources')
+        info = version / 'Resources/Info.plist'
+        binary = version / name
+    else:
+        metadata['MinimumOSVersion'] = DESTINATIONS[destination][2]
+        metadata['CFBundleSupportedPlatforms'] = ['iPhoneOS' if destination == 'ios-arm64' else 'iPhoneSimulator']
+        info = framework / 'Info.plist'
+    info.write_bytes(plistlib.dumps(metadata))
+    prepare_binary(binary, '@loader_path/../../..' if destination == 'macos-arm64'
+                   else '@loader_path/..', log)
+    validate_binary(binary, destination)
+    run(['codesign', '--force', '--sign', '-', '--timestamp=none', framework], log)
+
+
+def native_frameworks(closure, destination, root, log):
+    names = {name: framework_name(name) for name in closure}
+    if len({name.lower() for name in names.values()}) != len(names):
+        raise ValueError('native framework name collision')
+    install_names = {
+        subprocess.check_output(['otool', '-D', source], text=True).splitlines()[-1].strip():
+        framework_install_name(names[name], destination)
+        for name, source in closure.items()
+    }
+    frameworks = {}
+    for name, source in closure.items():
+        framework = root / f'{names[name]}.framework'
+        framework.mkdir()
+        shutil.copy2(source, framework / names[name])
+        finish_framework(framework, destination, install_names, log)
+        frameworks[name] = framework
+    return frameworks
+
+
 def build_slice(destination, prefix, root, log, jobs):
     root.mkdir(parents=True)
     build_native(destination, prefix, root, log, jobs, 'Release')
@@ -108,32 +178,14 @@ def build_slice(destination, prefix, root, log, jobs):
     closure = runtime_closure(binary, [root / 'core', root / 'deinterlace', prefix / 'lib'])
     libraries = root / 'libraries'
     libraries.mkdir()
-    for name, source_library in closure.items():
-        target = libraries / name
-        shutil.copy2(source_library, target)
-        prepare_binary(target, '@loader_path', log)
-        validate_binary(target, destination)
-    metadata = {'CFBundleExecutable': BRIDGE, 'CFBundleIdentifier': 'org.libkirino.apple-bridge',
-                'CFBundleName': BRIDGE, 'CFBundlePackageType': 'FMWK', 'CFBundleVersion': '1',
-                'CFBundleShortVersionString': '0.1.0',
-                'MinimumOSVersion': DESTINATIONS[destination][2]}
-    if destination == 'macos-arm64':
-        version = framework / 'Versions/A'
-        (version / 'Resources').mkdir(parents=True)
-        for name in [BRIDGE, 'Headers', 'Modules']:
-            (framework / name).rename(version / name)
-            (framework / name).symlink_to(f'Versions/Current/{name}')
-        (framework / 'Versions/Current').symlink_to('A')
-        (framework / 'Resources').symlink_to('Versions/Current/Resources')
-        info = version / 'Resources/Info.plist'
-        binary = version / BRIDGE
-    else:
-        info = framework / 'Info.plist'
-    info.write_bytes(plistlib.dumps(metadata))
-    prepare_binary(binary, '@loader_path/../../..' if destination == 'macos-arm64'
-                   else '@loader_path/..', log)
-    validate_binary(binary, destination)
-    return framework, libraries
+    frameworks = native_frameworks(closure, destination, libraries, log)
+    install_names = {
+        subprocess.check_output(['otool', '-D', source], text=True).splitlines()[-1].strip():
+        framework_install_name(frameworks[name].stem, destination)
+        for name, source in closure.items()
+    }
+    finish_framework(framework, destination, install_names, log)
+    return framework, frameworks
 
 
 def package_manifest(native_targets):
@@ -197,20 +249,18 @@ def generate(args):
     try:
         for destination, (prefix, _, _) in bindings.items():
             framework, libraries = build_slice(destination, prefix, root / destination, log, args.jobs)
-            names = sorted(p.name for p in libraries.iterdir())
+            names = sorted(libraries)
             if library_names is not None and names != library_names:
                 raise ValueError('destinations have different native runtime closures')
             library_names = names
             slices[destination] = (framework, libraries)
-        native_targets = {'KirinoNative_' + re.sub(r'[^A-Za-z0-9_]', '_',
-                          name.removeprefix('lib').removesuffix('.dylib')): name
-                          for name in library_names}
+        native_targets = {framework_name(name): name for name in library_names}
         for target, name in {BRIDGE: None, **native_targets}.items():
             command = ['xcodebuild', '-create-xcframework']
             for framework, libraries in slices.values():
-                command += ['-framework', framework] if name is None else ['-library', libraries / name]
+                command += ['-framework', framework if name is None else libraries[name]]
             run([*command, '-output', artifacts / f'{target}.xcframework'], log)
-        for framework in (artifacts / f'{BRIDGE}.xcframework').rglob(f'{BRIDGE}.framework'):
+        for framework in artifacts.rglob('*.framework'):
             run(['codesign', '--force', '--sign', '-', '--timestamp=none', framework], log)
         shutil.copytree(ROOT / 'apple/Sources/KirinoPlayer', stage / 'Sources/KirinoPlayer')
         (stage / 'Package.swift').write_text(package_manifest(native_targets))
@@ -220,7 +270,7 @@ def generate(args):
         (stage / 'README.md').write_text('''# KirinoPlayerのローカル開発用パッケージ
 
 このディレクトリをローカルのSwiftパッケージとして追加し、`KirinoPlayer` 製品を選択してください。
-Xcodeがブリッジのフレームワークとネイティブの動的ライブラリを自動で組み込みます。
+Xcodeがブリッジとネイティブ依存ライブラリのフレームワークを自動で組み込みます。
 `KIRINO_*` 環境変数やリンカーの検索パスの設定、手動のコピーフェーズは不要です。
 `Provenance.json` に記載したビルド先だけを収録しています。
 

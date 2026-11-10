@@ -4,6 +4,9 @@
 from pathlib import Path
 import argparse
 import json
+import os
+import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +24,97 @@ class PackageTests(unittest.TestCase):
                 subprocess.run(['swift-format', 'lint', '--strict', '--configuration',
                                 ROOT / '.swift-format', '--assume-filename', 'Package.swift', '-'],
                                input=apple_package.package_manifest(targets), text=True, check=True)
+
+    def test_native_framework_chain_survives_relocation_and_replacement(self):
+        import apple_package
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            original = root / 'original'
+            original.mkdir()
+            leaf = original / 'libleaf.1.dylib'
+            entry = original / 'libentry.dylib'
+            source = original / 'value.c'
+            source.write_text('int value(void) { return 41; }\n')
+            subprocess.run(['xcrun', 'clang', '-dynamiclib', '-target', 'arm64-apple-macos15.4',
+                            source, '-o', leaf, '-Wl,-headerpad_max_install_names',
+                            '-Wl,-install_name,@rpath/libleaf.1.dylib'], check=True)
+            source.write_text('extern int value(void); int entry(void) { return value()+1; }\n')
+            subprocess.run(['xcrun', 'clang', '-dynamiclib', '-target', 'arm64-apple-macos15.4',
+                            source, leaf, '-o', entry, '-Wl,-headerpad_max_install_names',
+                            '-Wl,-install_name,@rpath/libentry.dylib'], check=True)
+            frameworks = root / 'Frameworks'
+            frameworks.mkdir()
+            packaged = apple_package.native_frameworks(
+                {'libentry.dylib': entry, 'libleaf.1.dylib': leaf},
+                'macos-arm64', frameworks, root / 'package.log')
+            expected = {
+                'libentry.dylib': 'KirinoNative_entry',
+                'libleaf.1.dylib': 'KirinoNative_leaf_1',
+            }
+            for original_name, name in expected.items():
+                framework = packaged[original_name]
+                self.assertEqual(framework.name, name + '.framework')
+                info = plistlib.loads((framework / 'Resources/Info.plist').read_bytes())
+                self.assertEqual(info['CFBundleExecutable'], name)
+                self.assertTrue((framework / name).is_symlink())
+                subprocess.run(['codesign', '--verify', '--strict', framework], check=True)
+            entry_binary = packaged['libentry.dylib'] / 'KirinoNative_entry'
+            self.assertIn('@rpath/KirinoNative_leaf_1.framework/Versions/A/KirinoNative_leaf_1',
+                          apple_package.linked(entry_binary))
+            source.write_text('#include <stdio.h>\nextern int entry(void); int main(void) { printf("%d\\n", entry()); }\n')
+            consumer = root / 'consumer'
+            subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-macos15.4', source,
+                            entry_binary, '-F', frameworks, '-o', consumer,
+                            '-Wl,-rpath,@executable_path/Frameworks'], check=True)
+            moved = root / 'relocated'
+            moved.mkdir()
+            shutil.move(frameworks, moved / 'Frameworks')
+            shutil.move(consumer, moved / 'consumer')
+            shutil.rmtree(original)
+            environment = {key: value for key, value in os.environ.items() if not key.startswith('DYLD_')}
+            self.assertEqual(subprocess.check_output([moved / 'consumer'], env=environment), b'42\n')
+            replacement = root / 'replacement.c'
+            replacement.write_text('int value(void) { return 99; }\n')
+            binary = moved / 'Frameworks/KirinoNative_leaf_1.framework/Versions/A/KirinoNative_leaf_1'
+            subprocess.run(['xcrun', 'clang', '-dynamiclib', '-target', 'arm64-apple-macos15.4',
+                            replacement, '-o', binary,
+                            '-Wl,-install_name,@rpath/KirinoNative_leaf_1.framework/Versions/A/KirinoNative_leaf_1'], check=True)
+            subprocess.run(['codesign', '--force', '--sign', '-', binary.parents[2]], check=True)
+            self.assertEqual(subprocess.check_output([moved / 'consumer'], env=environment), b'100\n')
+
+    def test_ios_native_framework_has_flat_signed_xcframework_slice(self):
+        import apple_package
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / 'value.c'
+            source.write_text('int value(void) { return 1; }\n')
+            library = root / 'libvalue.dylib'
+            subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-dynamiclib',
+                            '-target', 'arm64-apple-ios18.4', source, '-o', library,
+                            '-Wl,-headerpad_max_install_names', '-Wl,-install_name,@rpath/libvalue.dylib'], check=True)
+            packaged = apple_package.native_frameworks(
+                {'libvalue.dylib': library}, 'ios-arm64', root, root / 'package.log')
+            framework = packaged['libvalue.dylib']
+            info = plistlib.loads((framework / 'Info.plist').read_bytes())
+            self.assertEqual(info['CFBundleExecutable'], 'KirinoNative_value')
+            self.assertFalse((framework / 'Versions').exists())
+            self.assertIn('@rpath/KirinoNative_value.framework/KirinoNative_value',
+                          apple_package.linked(framework / 'KirinoNative_value'))
+            subprocess.run(['codesign', '--verify', '--strict', framework], check=True)
+            output = root / 'Value.xcframework'
+            subprocess.run(['xcodebuild', '-create-xcframework', '-framework', framework,
+                            '-output', output], check=True, stdout=subprocess.DEVNULL)
+            contents = plistlib.loads((output / 'Info.plist').read_bytes())['AvailableLibraries']
+            self.assertEqual(contents[0]['LibraryPath'], 'KirinoNative_value.framework')
+
+    def test_native_framework_name_collision_is_rejected(self):
+        import apple_package
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with self.assertRaisesRegex(ValueError, 'collision'):
+                apple_package.native_frameworks(
+                    {'liba-b.dylib': root / 'one', 'liba_b.dylib': root / 'two'},
+                    'macos-arm64', root, root / 'log')
 
     def test_framework_exports_public_dvr_header(self):
         import apple_package

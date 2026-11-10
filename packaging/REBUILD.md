@@ -7,3 +7,5 @@ macOSで、Metalツールを含むXcode、Swift 6、Python 3.12以降、CMake 3.
 ```sh
 ./scripts/build_package.sh
 ```
+
+パッケージにはKirinoPlayerのSwiftソース、KirinoAppleBridgeと各動的依存ライブラリのXCFrameworkが入ります。利用側はXcodeでパッケージを追加すればビルドできます。依存ライブラリのプレフィックスやビルド用の環境変数をアプリに設定する必要はありません。

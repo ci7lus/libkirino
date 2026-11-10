@@ -32,7 +32,7 @@ struct InputCapabilities: Equatable, Sendable {
   }
 }
 
-enum InputFailure: Error, Equatable, Sendable {
+public enum InputFailure: String, Error, Equatable, Sendable, Codable {
   case cancelled, ioError, unsupported, invalidRequest, notOpen, noMemory, sourceChanged,
     resourceLimit
   case readerFellBehind
@@ -157,7 +157,9 @@ final class NativeInput: @unchecked Sendable {
       retain: { p in _ = Unmanaged<InputContext>.fromOpaque(p!).retain() },
       release: { p in Unmanaged<InputContext>.fromOpaque(p!).release() })
     guard let created = kirino_apple_input_create(callbacks) else {
-      throw InputFailure.noMemory
+      throw MediaOpenFailure(
+        phase: .inputBridge, error: InputFailure.noMemory,
+        nativeStatus: KIRINO_NO_MEMORY)
     }
     handle = created
     withExtendedLifetime(context) {}

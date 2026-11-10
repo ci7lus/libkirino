@@ -11,19 +11,34 @@ public enum PlaybackPlatformError: Sendable, Equatable {
   case osStatus(code: Int32)
   case httpStatus(code: Int)
 }
+public enum PlaybackOpenPhase: String, Sendable, Equatable, Codable {
+  case inputOpen, inputBridge, inputClassification, analysisCreate, analysisSeed, nativeWorker
+}
+
+struct MediaOpenFailure: Error {
+  let phase: PlaybackOpenPhase
+  let error: any Error
+  var nativeStatus: KirinoStatus? = nil
+}
+
 public struct PlaybackFailureContext: Sendable, Equatable {
   public let generation: UInt64
   public let nativeStatus: Int32?
   public let metadataStatus: Int32?
   public let platformError: PlaybackPlatformError?
+  public let inputFailure: InputFailure?
+  public let openPhase: PlaybackOpenPhase?
   public init(
     generation: UInt64, nativeStatus: Int32? = nil, metadataStatus: Int32? = nil,
-    platformError: PlaybackPlatformError? = nil
+    platformError: PlaybackPlatformError? = nil, inputFailure: InputFailure? = nil,
+    openPhase: PlaybackOpenPhase? = nil
   ) {
     self.generation = generation
     self.nativeStatus = nativeStatus
     self.metadataStatus = metadataStatus
     self.platformError = platformError
+    self.inputFailure = inputFailure
+    self.openPhase = openPhase
   }
 }
 extension PlaybackDiagnostic {
@@ -83,7 +98,8 @@ extension PlaybackDiagnostic {
       code: Int32(effective.rawValue), recoverable: recoverable, cause: cause, origin: origin,
       context: .init(
         generation: generation, nativeStatus: Int32(status.rawValue),
-        metadataStatus: metadata, platformError: platform))
+        metadataStatus: metadata, platformError: platform,
+        openPhase: origin == .workerOpen ? .nativeWorker : nil))
   }
 }
 extension PlaybackDiagnostic {

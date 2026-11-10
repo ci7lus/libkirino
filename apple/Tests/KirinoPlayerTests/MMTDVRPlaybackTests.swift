@@ -47,6 +47,174 @@ final class MMTDVRPlaybackTests: XCTestCase, @unchecked Sendable {
   private static let buffers = PlaybackBufferConfiguration(
     pastBufferBytes: 64 << 20, futureBufferBytes: 32 << 20)
 
+  func testFreshSharedMMTReceptionDoesNotSeedTheEarlierSource() async throws {
+    try await freshSharedReception(Self.capture(32 << 20))
+  }
+
+  func testFreshSharedTSReceptionDoesNotSeedTheEarlierSource() async throws {
+    try await freshSharedReception(
+      Data(contentsOf: Self.root.appendingPathComponent(".local/fixtures/avc-stereo.ts")))
+  }
+
+  private func freshSharedReception(_ data: Data) async throws {
+    let split = min(1 << 20, data.count)
+    let server = try HTTPFixtureServer(.persistent, body: Data(data.prefix(split)))
+    defer { server.stop() }
+    let pacer = Task {
+      var request = 0
+      var offset = split
+      while !Task.isCancelled {
+        let current = server.requests.count
+        if current != request {
+          request = current
+          offset = split
+        }
+        if current > 0, offset < data.count {
+          let end = min(data.count, offset + (256 << 10))
+          server.sendLive(Data(data[offset..<end]))
+          offset = end
+        }
+        try? await Task.sleep(for: .milliseconds(60))
+      }
+    }
+    defer { pacer.cancel() }
+    let input = try LiveInputSession(
+      request: .init(url: server.url, kind: .live),
+      configuration: .init(maxTotalBytes: 32 << 20, liveReaderBytes: 4 << 20))
+    let session = await session()
+    addTeardownBlock { await session.stop() }
+    let failures = DiagnosticMailbox<PlaybackFailureReport?>(nil)
+    let openedCatalog = DiagnosticMailbox<PlaybackCatalog?>(nil)
+    let observing = Task {
+      for await event in await session.events() {
+        if case .failure(let value) = event { failures.publish(value) }
+        if case .catalog(let value) = event { openedCatalog.publish(value) }
+      }
+    }
+    defer { observing.cancel() }
+    let catalog = try await session.prepare(input)
+    try await session.play()
+    await waitForVideo(session)
+    inputAssertTrue(await session.observation().videoFrames > 0)
+    _ = await session.inputInformation()
+    let original = await session.generation
+    await input.stopLivePlaybackForTesting()
+    let deadline = ContinuousClock.now + .seconds(15)
+    while ContinuousClock.now < deadline, failures.load() == nil {
+      if openedCatalog.load().map({ $0.sourceID != catalog.sourceID }) == true { break }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertNil(failures.load()?.diagnostic)
+    XCTAssertNotEqual(try XCTUnwrap(openedCatalog.load()).sourceID, catalog.sourceID)
+    inputAssertTrue(await session.generation > original)
+    inputAssertTrue(await session.state != .failed)
+    inputAssertEqual(await input.statistics().connectionRevision, 2)
+    XCTAssertEqual(server.requests.count, 2)
+    let refreshed = await session.inputInformation()
+    XCTAssertNotEqual(refreshed.format?.sourceID, catalog.capabilities.sourceID)
+  }
+
+  func testMMTPlaybackQueueOverflowReopensOnTheSameReception() async throws {
+    let data = try Self.capture(128 << 20)
+    let split = 1 << 20
+    let server = try HTTPFixtureServer(.persistent, body: Data(data.prefix(split)))
+    defer { server.stop() }
+    let pacer = Task {
+      while server.requests.isEmpty, !Task.isCancelled {
+        try? await Task.sleep(for: .milliseconds(10))
+      }
+      var offset = split
+      while offset < data.count, !Task.isCancelled {
+        try? await Task.sleep(for: .milliseconds(60))
+        let end = min(data.count, offset + (256 << 10))
+        server.sendLive(Data(data[offset..<end]))
+        offset = end
+      }
+    }
+    defer { pacer.cancel() }
+    let input = try LiveInputSession(
+      request: .init(url: server.url, kind: .live),
+      configuration: .init(
+        maxTotalBytes: 256 << 20, liveReaderBytes: 4 << 20,
+        dvrIngressBytes: 4 << 20))
+    let dvr = try DVRSession(
+      configuration: .init(
+        buffers: Self.buffers,
+        resourceLimits: .init(maxTotalBytes: 160 << 20)))
+    let backend = await OutputActor.run {
+      let b = FakeOutput()
+      b.autoComplete = true
+      return b
+    }
+    let output = await AppleOutput(backend: backend)
+    let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    addTeardownBlock {
+      await session.stop()
+      _ = await dvr.cancel()
+    }
+    let failures = DiagnosticMailbox<PlaybackFailureReport?>(nil)
+    let sawRecovery = DiagnosticMailbox(false)
+    let observing = Task {
+      for await event in await session.events() {
+        if case .failure(let value) = event { failures.publish(value) }
+        if case .diagnostic(let value) = event,
+          value.context?.inputFailure == .readerFellBehind
+        {
+          sawRecovery.publish(true)
+        }
+      }
+    }
+    defer { observing.cancel() }
+    async let capture: Void = dvr.start(input)
+    _ = try await session.prepare(input)
+    try await capture
+    try await session.play()
+    let clock = await backend.advancingClock()
+    defer { clock.cancel() }
+    await waitForVideo(session)
+    inputAssertTrue(await session.observation().videoFrames > 0)
+    let original = await session.generation
+    let releaseOutput = DispatchSemaphore(value: 0)
+    defer { releaseOutput.signal() }
+    let blockedOnce = DiagnosticMailbox(false)
+    await OutputActor.run {
+      backend.onVideoSample = { _ in
+        if !blockedOnce.load() {
+          blockedOnce.publish(true)
+          _ = releaseOutput.wait(timeout: .now() + 8)
+        }
+      }
+    }
+    let overflowDeadline = ContinuousClock.now + .seconds(7)
+    var overflow: PlaybackInputQueueState?
+    while ContinuousClock.now < overflowDeadline, failures.load() == nil {
+      let reader = await input.statistics().playbackReader
+      if reader?.failure == .readerFellBehind {
+        overflow = reader
+        break
+      }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    releaseOutput.signal()
+    await OutputActor.run { backend.onVideoSample = nil }
+    let queue = try XCTUnwrap(overflow, "no real overflow: \(String(reflecting: failures.load()))")
+    XCTAssertGreaterThan(try XCTUnwrap(queue.failedWriteBytes), 0)
+    XCTAssertLessThanOrEqual(queue.bytes, queue.capacity)
+    print("MMT queue overflow \(String(reflecting: queue))")
+    let returnDeadline = ContinuousClock.now + .seconds(20)
+    while ContinuousClock.now < returnDeadline, failures.load() == nil {
+      if sawRecovery.load(), await session.generation > original, await session.state == .playing {
+        break
+      }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    if let failure = failures.load() { print("MMT reopen failure \(String(reflecting: failure))") }
+    XCTAssertTrue(sawRecovery.load())
+    XCTAssertNil(failures.load())
+    inputAssertEqual(await session.state, .playing)
+    XCTAssertEqual(server.requests.count, 1)
+  }
+
   func testLiveMMTBufferingEntersSeeksAndReturnsToLive() async throws {
     let data = try Self.capture(96 << 20)
     let split = 1 << 20

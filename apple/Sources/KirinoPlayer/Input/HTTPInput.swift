@@ -520,7 +520,10 @@ private final class HTTPConnection: @unchecked Sendable {
         let headers: [String: String]
         do { headers = try validatedHTTPHeaders(try await request.headers()) } catch let error
           as InputFailure
-        { throw error } catch { throw InputFailure.ioError }
+        { throw error } catch {
+          let native = error as NSError
+          throw HTTPOpenFailure(platformError: .nsError(domain: native.domain, code: native.code))
+        }
         guard current(token), !Task.isCancelled else { return }
         var urlRequest = URLRequest(url: request.url, timeoutInterval: requestTimeout)
         applyingHTTPHeaders(headers, to: &urlRequest)

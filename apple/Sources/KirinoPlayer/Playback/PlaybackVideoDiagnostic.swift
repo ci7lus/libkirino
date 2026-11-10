@@ -29,7 +29,7 @@
   public enum PlaybackVideoDiagnosticTrigger: Sendable, Equatable, Codable {
     case suspected(PlaybackVideoStallStage)
     case resolved(PlaybackVideoDiagnosticResolution)
-    case checkpoint, stopped, failed, sourceReplaced
+    case checkpoint, stopped, failed, sourceReplaced, liveRecovery
   }
 
   public struct PlaybackVideoDiagnosticEpisode: Sendable, Equatable, Codable {
@@ -97,6 +97,7 @@
     public internal(set) var dvrLifecycle: String?
     public internal(set) var captureActive: Bool?
     public internal(set) var receptionRevision: UInt64?
+    public internal(set) var playbackReader: PlaybackInputQueueState?
   }
 
   public struct MediaQueueDiagnosticSnapshot: Sendable, Equatable, Codable {

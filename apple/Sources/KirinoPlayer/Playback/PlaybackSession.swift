@@ -102,6 +102,7 @@ public actor PlaybackSession {
         value.outputOperationStartedAt = operation.startedAt
       }
       value.input = source?.diagnosticSnapshot()
+      value.input?.playbackReader = source?.liveReaderState
       if let dvr = dvrSession?.diagnosticMailbox.load() {
         value.input?.dvrLifecycle = dvr.dvrLifecycle
         value.input?.captureActive = dvr.captureActive
@@ -764,6 +765,7 @@ public actor PlaybackSession {
   private var diagnosticCount = 0
   private var limitCount = 0
   private var recentDiagnostics = PlaybackDiagnosticLog()
+  private var recoveryStates: [PlaybackRecoveryState] = []
   private let presentationBudget = PresentationBudget()
   private let imageRenderer:
     @Sendable (DisplayImageSource, ImageCaptureRequest) throws -> CapturedImage
@@ -1792,7 +1794,11 @@ public actor PlaybackSession {
   private var preparing: CheckedContinuation<PlaybackCatalog, Error>?
   private var seeking: Seeking?
   private var completingSeek: CheckedContinuation<SeekResult, Error>?
-  private var source: PreparedSource?
+  private var source: PreparedSource? {
+    didSet {
+      if source !== oldValue { recoveryStates.removeAll(keepingCapacity: true) }
+    }
+  }
   private var dvrFirstPresented:
     (generation: UInt64, snapshot: PresentationSnapshot, proof: NativeClockProof)?
   private var service = PlaybackServiceSelector.automatic
@@ -4098,11 +4104,27 @@ public actor PlaybackSession {
   /// A live reader that fell behind has lost its place in the broadcast. Crossing the hole
   /// would leave samples ahead of the clock and stop the reader again, so playback restarts
   /// at the live position with a new clock.
-  private func rejoinLive() {
+  private func rejoinLive(worker: PlaybackWorkerFailureState?) {
+    let cached = output.recoveryCache.load()
+    let matching = cached.flatMap {
+      $0.epoch == epoch && $0.videoRevision == videoRevision ? $0 : nil
+    }
+    recoveryStates.append(
+      .init(
+        observedAt: DispatchTime.now().uptimeNanoseconds,
+        generation: generation, epoch: epoch, videoRevision: videoRevision,
+        input: source?.liveReaderState, output: matching, worker: worker,
+        pendingMediaBytes: pending.bytes, retainedOutputBytes: history.bytes))
+    if recoveryStates.count > 4 { recoveryStates.removeFirst() }
+    #if DEBUG
+      videoDiagnosticTick(at: diagnosticUptime(), force: true)
+      finishVideoDiagnostics(.liveRecovery)
+    #endif
     report(
       PlaybackDiagnostic(
         code: Int32(KIRINO_IO_ERROR.rawValue), recoverable: true,
-        origin: .workerStep, context: .init(generation: generation)))
+        origin: .workerStep, context: .init(generation: generation, inputFailure: .readerFellBehind)
+      ))
     let id = UUID()
     let task = Task<Void, Error> { [weak self] in
       guard let self else { return }
@@ -4120,7 +4142,10 @@ public actor PlaybackSession {
       await self?.finishRejoin(id)
     }
   }
-  private func failRejoin(_ failure: PlaybackFailure) { fail(failure) }
+  private func failRejoin(_ failure: PlaybackFailure) {
+    guard state != .failed else { return }
+    fail(failure)
+  }
   private func finishRejoin(_ id: UUID) {
     if liveReconnect?.id == id { liveReconnect = nil }
   }
@@ -4700,7 +4725,7 @@ public actor PlaybackSession {
       if seeking == nil, commandIntent == .playing, livePhase == .connected,
         source?.liveReaderFellBehind == true
       {
-        rejoinLive()
+        rejoinLive(worker: worker)
       } else if seeking == nil, failure == .failed(code: 6), !pending.isEmpty || lastEnd.isNumeric {
         terminalFailure = failure
         terminalDiagnostic = diagnostic
@@ -5543,7 +5568,7 @@ public actor PlaybackSession {
       .failure(
         PlaybackFailureReport(
           diagnostic: diagnostic, budgets: budgets, recent: recentDiagnostics.ordered,
-          worker: worker)))
+          worker: worker, recoveries: recoveryStates)))
     let output = output
     let intent = intent
     Task { @OutputActor in output.setRate(intent.rate, at: .invalid) }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #if DEBUG
-  enum VideoDiagnosticBoundary { case stopped, failed, sourceReplaced }
+  enum VideoDiagnosticBoundary { case stopped, failed, sourceReplaced, liveRecovery }
 
   struct VideoStallRecorder {
     private(set) var history: [PlaybackVideoDiagnosticSample] = []
@@ -119,6 +119,7 @@
       case .stopped: trigger = .stopped
       case .failed: trigger = .failed
       case .sourceReplaced: trigger = .sourceReplaced
+      case .liveRecovery: trigger = .liveRecovery
       }
       let result = report(trigger)
       history.removeAll(keepingCapacity: true)

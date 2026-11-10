@@ -173,6 +173,67 @@ final class PlaybackFailureReportTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(domain, NSURLErrorDomain)
   }
 
+  @OutputActor func testInputOpenFailureKeepsItsOriginalStatus() async throws {
+    for error in [InputFailure.noMemory, .invalidRequest, .notOpen, .resourceLimit] {
+      let limits = PlaybackLimits()
+      let session = session(limits: limits) { MediaWorker(limits: limits) }
+      let reported = firstReport(await session.events())
+      do {
+        _ = try await session.prepare(
+          PlaybackSourceContext(
+            .http(
+              .init(
+                url: URL(string: "http://127.0.0.1:1/live")!, kind: .live,
+                headers: { throw error }))))
+        XCTFail("the rejected headers opened")
+      } catch {}
+      let value = await reported.value
+      let report = try XCTUnwrap(value)
+      await session.stop()
+      XCTAssertEqual(report.diagnostic.code, Int32(error.status.rawValue), "\(error)")
+      XCTAssertEqual(report.diagnostic.context?.inputFailure, error)
+      XCTAssertEqual(report.diagnostic.context?.openPhase, .inputOpen)
+    }
+  }
+
+  func testNativeAnalysisRefusalKeepsTheSetupPhaseAndNativeStatus() throws {
+    let identity = try SourceIdentity()
+    XCTAssertThrowsError(
+      try NativeAnalysis(
+        identity: identity, transport: .mmt,
+        service: .ts(serviceID: 1))
+    ) { error in
+      guard let failure = error as? MediaOpenFailure else { return XCTFail("\(error)") }
+      XCTAssertEqual(failure.phase, .analysisCreate)
+      XCTAssertEqual(failure.nativeStatus, KIRINO_UNSUPPORTED)
+    }
+  }
+
+  @OutputActor func testHeaderProviderFailureKeepsItsDomainAndCode() async throws {
+    let limits = PlaybackLimits()
+    let session = session(limits: limits) { MediaWorker(limits: limits) }
+    let reported = firstReport(await session.events())
+    do {
+      _ = try await session.prepare(
+        PlaybackSourceContext(
+          .http(
+            .init(
+              url: URL(string: "http://127.0.0.1:1/live")!, kind: .live,
+              headers: {
+                throw NSError(
+                  domain: "HeaderProvider", code: 42,
+                  userInfo: [NSLocalizedDescriptionKey: "private description"])
+              }))))
+      XCTFail("the rejected headers opened")
+    } catch {}
+    let value = await reported.value
+    let report = try XCTUnwrap(value)
+    await session.stop()
+    XCTAssertEqual(
+      report.diagnostic.context?.platformError, .nsError(domain: "HeaderProvider", code: 42))
+    XCTAssertFalse(String(reflecting: report).contains("private description"))
+  }
+
   @OutputActor func testSessionBudgetsCarryTheirLimits() async throws {
     let limits = PlaybackLimits(maxRetainedOutputFrames: 64)
     let fake = FakeMediaWorker()

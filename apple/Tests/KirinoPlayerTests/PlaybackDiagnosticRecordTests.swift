@@ -6,6 +6,20 @@ import XCTest
 @testable import KirinoPlayer
 
 final class PlaybackDiagnosticRecordTests: XCTestCase, @unchecked Sendable {
+  func testDifferentOpeningPhasesDoNotHideEachOther() {
+    var log = PlaybackDiagnosticLog()
+    for (index, phase) in [PlaybackOpenPhase.inputOpen, .analysisCreate].enumerated() {
+      log.record(
+        .init(
+          code: 6, recoverable: false, origin: .workerOpen,
+          context: .init(generation: 3, inputFailure: .ioError, openPhase: phase)),
+        at: UInt64(index), position: nil)
+    }
+    XCTAssertEqual(log.ordered.count, 2)
+    XCTAssertEqual(
+      log.ordered.map { $0.diagnostic.context?.openPhase }, [.inputOpen, .analysisCreate])
+  }
+
   private var fixture: URL {
     URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()

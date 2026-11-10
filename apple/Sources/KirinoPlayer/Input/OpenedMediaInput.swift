@@ -21,6 +21,7 @@ struct MediaInputFailure: Error, @unchecked Sendable {
   let report: KirinoDemuxOpenInfo
   let raw: OpenedRawInput
   var failure: PlaybackFailure? = nil
+  var phase: PlaybackOpenPhase = .inputClassification
 }
 
 final class OpenedMediaInput: @unchecked Sendable {
@@ -51,20 +52,24 @@ final class OpenedMediaInput: @unchecked Sendable {
     guard status == KIRINO_OK, let created else {
       throw MediaInputFailure(status: status, report: report, raw: raw)
     }
+    var phase = PlaybackOpenPhase.inputClassification
     do {
       var value = KirinoAppleOpenInputInfo()
       kirino_apple_open_input_info(created, &value)
       transport = try MediaTransport(value.input)
+      phase = .analysisCreate
       analysis = try prepared.mediaAnalysis(for: raw, transport: transport)
       info = value
       handle = created
     } catch let failure as PlaybackFailure {
       kirino_apple_open_input_destroy(created)
       throw MediaInputFailure(
-        status: KIRINO_UNSUPPORTED, report: report, raw: raw, failure: failure)
+        status: KIRINO_UNSUPPORTED, report: report, raw: raw,
+        failure: failure, phase: phase)
     } catch {
       kirino_apple_open_input_destroy(created)
-      throw error
+      if error is MediaOpenFailure { throw error }
+      throw MediaOpenFailure(phase: phase, error: error)
     }
   }
   func consume(

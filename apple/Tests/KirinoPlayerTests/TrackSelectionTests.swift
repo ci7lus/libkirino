@@ -21,13 +21,19 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
     let id = PlaybackServiceID(sourceID: other.id, value: 1 << 40)
     XCTAssertThrowsError(
       try NativeAnalysis(identity: owner, transport: .ts, service: .canonical(id))
-    ) {
-      XCTAssertEqual($0 as? InputFailure, .sourceChanged)
+    ) { error in
+      guard let failure = error as? MediaOpenFailure else { return XCTFail("\(error)") }
+      XCTAssertEqual(failure.error as? InputFailure, .sourceChanged)
+      XCTAssertEqual(failure.phase, .analysisCreate)
+      XCTAssertEqual(failure.nativeStatus, KIRINO_SOURCE_CHANGED)
     }
     XCTAssertThrowsError(
       try NativeAnalysis(identity: owner, transport: .ts, service: .ts(serviceID: 0))
-    ) {
-      XCTAssertEqual($0 as? InputFailure, .invalidRequest)
+    ) { error in
+      guard let failure = error as? MediaOpenFailure else { return XCTFail("\(error)") }
+      XCTAssertEqual(failure.error as? InputFailure, .invalidRequest)
+      XCTAssertEqual(failure.phase, .analysisCreate)
+      XCTAssertEqual(failure.nativeStatus, KIRINO_INVALID_DATA)
     }
   }
   private func catalog(

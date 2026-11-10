@@ -18,6 +18,20 @@ final class InputBuffer: @unchecked Sendable {
   private var state = State.running
   private var capacityWaiter: CheckedContinuation<Bool, Never>?
   private var peak = 0
+  private var lastReadAt: UInt64?
+  private var firstFailure: PlaybackInputQueueState?
+  var failureState: PlaybackInputQueueState {
+    condition.withLock { firstFailure ?? snapshot(failure: nil, write: nil) }
+  }
+  private func snapshot(failure: InputFailure?, write: Int?) -> PlaybackInputQueueState {
+    .init(
+      observedAt: DispatchTime.now().uptimeNanoseconds, bytes: count,
+      capacity: storage.count, peakBytes: peak, position: offset, lastReadAt: lastReadAt,
+      failure: failure, failedWriteBytes: write)
+  }
+  private func rememberFailure(_ failure: InputFailure, write: Int? = nil) {
+    if firstFailure == nil { firstFailure = snapshot(failure: failure, write: write) }
+  }
   private var readers = 0
   private var controlPending = false
   var waitingReaders: Int { condition.withLock { readers } }
@@ -100,6 +114,7 @@ final class InputBuffer: @unchecked Sendable {
   var discardedBytes: Int { condition.withLock { discarded } }
   var fellBehind: Bool {
     condition.withLock {
+      if firstFailure?.failure == .readerFellBehind { return true }
       if case .failed(.readerFellBehind) = state { return true }
       return false
     }
@@ -107,6 +122,7 @@ final class InputBuffer: @unchecked Sendable {
   #if DEBUG
     func stopReaderForTesting() {
       condition.withLock {
+        rememberFailure(.readerFellBehind)
         state = .failed(.readerFellBehind)
         condition.broadcast()
       }
@@ -123,11 +139,13 @@ final class InputBuffer: @unchecked Sendable {
           kind: .captureQueue, requested: UInt64(data.count),
           used: UInt64(count), limit: UInt64(storage.count))
         state = .failed(.noMemory)
+        rememberFailure(.noMemory, write: data.count)
         condition.broadcast()
         return false
       }
       guard !discarding || count == 0, data.count <= storage.count - count else {
         if overflow == .stopReader {
+          rememberFailure(.readerFellBehind, write: data.count)
           state = .failed(.readerFellBehind)
           condition.broadcast()
           return false
@@ -243,6 +261,7 @@ final class InputBuffer: @unchecked Sendable {
     offset += UInt64(size)
     head = (head + size) % storage.count
     count -= size
+    lastReadAt = DispatchTime.now().uptimeNanoseconds
     condition.broadcast()
     let waiter = capacityWaiter
     capacityWaiter = nil
@@ -253,7 +272,10 @@ final class InputBuffer: @unchecked Sendable {
 
   func finish(_ error: InputFailure? = nil) {
     condition.lock()
-    if case .running = state { state = error.map(State.failed) ?? .ended }
+    if case .running = state {
+      if let error { rememberFailure(error) }
+      state = error.map(State.failed) ?? .ended
+    }
     let waiter = capacityWaiter
     capacityWaiter = nil
     condition.broadcast()

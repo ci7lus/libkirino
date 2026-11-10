@@ -334,6 +334,11 @@ import UniformTypeIdentifiers
         case .diagnostic(let value):
           sink.offer(
             .init(kind: .error, sessionID: sessionID, windowID: windowID, error: .init(value)))
+        case .failure(let value):
+          sink.offer(
+            .init(
+              kind: .error, sessionID: sessionID, windowID: windowID,
+              error: .init(value.diagnostic), recoveries: value.recoveries))
         default: break
         }
       #endif

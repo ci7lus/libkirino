@@ -24,6 +24,9 @@ final class LiveInputFanout: @unchecked Sendable {
   private var tail: UInt64 = 0
   private var ended = false
   private var failure: InputFailure?
+  var playbackState: PlaybackInputQueueState? {
+    lock.withLock { queues.values.first { $0.kind == .livePlayback }?.queue }?.failureState
+  }
   var discardedCaptureBytes: Int {
     lock.withLock { queues.values.reduce(departedCaptureDiscards) { $0 + $1.queue.discardedBytes } }
   }

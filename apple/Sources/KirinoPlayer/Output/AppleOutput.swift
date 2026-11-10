@@ -5,6 +5,58 @@ import Foundation
 import KirinoAppleBridge
 
 @OutputActor final class AppleOutput: OutputClock {
+  nonisolated let recoveryCache = RecoveryOutputCache()
+  private var recoveryPublished:
+    (at: UInt64, outcome: EnqueueResult, epoch: UInt64, revision: UInt64)?
+
+  private func publishRecovery(
+    _ outcome: EnqueueResult, sample: CMSampleBuffer,
+    epoch: UInt64, revision: UInt64, force: Bool = false
+  ) {
+    guard epoch == requestedEpoch, revision == videoSelectionRevision else { return }
+    let now = DispatchTime.now().uptimeNanoseconds
+    let previous = recoveryPublished
+    guard
+      force || previous?.outcome != outcome || previous?.epoch != epoch
+        || previous?.revision != revision
+        || now - (previous?.at ?? 0) >= 100_000_000
+    else { return }
+    let renderer: PlaybackVideoOutputState.Renderer
+    let errorCode: Int?
+    switch backend.normalVideoState {
+    case .available:
+      renderer = .available
+      errorCode = nil
+    case .requiresFlush:
+      renderer = .requiresFlush
+      errorCode = nil
+    case .failed(let code, _):
+      renderer = .failed
+      errorCode = code
+    }
+    let enqueue: PlaybackVideoOutputState.Enqueue
+    switch outcome {
+    case .accepted: enqueue = .accepted
+    case .backpressure: enqueue = .backpressure
+    case .stale: enqueue = .stale
+    case .failed: enqueue = .failed
+    }
+    func seconds(_ time: CMTime) -> Double? {
+      guard time.isNumeric else { return nil }
+      let value = CMTimeGetSeconds(time)
+      return value.isFinite ? value : nil
+    }
+    let supply = normalSupply.flatMap { $0.epoch == epoch && $0.revision == revision ? $0 : nil }
+    recoveryCache.publish(
+      .init(
+        observedAt: now, epoch: epoch, videoRevision: revision,
+        ready: backend.normalVideoReady, renderer: renderer, errorCode: errorCode,
+        enqueue: enqueue, clockSeconds: seconds(backend.currentTime),
+        samplePTS: seconds(CMSampleBufferGetPresentationTimeStamp(sample)),
+        lastAcceptedEnd: supply.flatMap { seconds($0.end) }, flushing: physicalFlush != nil))
+    recoveryPublished = (now, outcome, epoch, revision)
+  }
+
   #if DEBUG
     nonisolated let diagnosticMailbox = DiagnosticMailbox<OutputDiagnosticSnapshot?>(nil)
     private var diagnosticPublishedAt: UInt64 = 0
@@ -69,7 +121,8 @@ import KirinoAppleBridge
   private var videoBlocked = false
   private struct NormalVideoSupply {
     let epoch, revision: UInt64
-    var end: CMTime
+    let end: CMTime
+    var recoveryAt: CMTime? = nil
   }
   private var normalSupply: NormalVideoSupply?
   private static let normalStarvationLimit = CMTime(value: 1, timescale: 2)
@@ -411,45 +464,36 @@ import KirinoAppleBridge
   )
     -> EnqueueResult
   {
-    #if DEBUG
-      var diagnosticOutcome = EnqueueResult.failed
-      defer {
-        if output == .normal {
+    var diagnosticOutcome = EnqueueResult.failed
+    defer {
+      if output == .normal {
+        publishRecovery(diagnosticOutcome, sample: sample, epoch: epoch, revision: revision)
+        #if DEBUG
           publishDiagnostic(
             force: diagnosticOutcome == .failed, outcome: diagnosticOutcome,
             attemptedEpoch: epoch, attemptedRevision: revision)
-        }
+        #endif
       }
-    #endif
+    }
     guard !failed else { return .failed }
     guard output != .normal || normalActivity.activity == .active else {
-      #if DEBUG
-        diagnosticOutcome = .backpressure
-      #endif
+      diagnosticOutcome = .backpressure
       return .backpressure
     }
     guard output != .normal || normalActivityReady else {
-      #if DEBUG
-        diagnosticOutcome = .backpressure
-      #endif
+      diagnosticOutcome = .backpressure
       return .backpressure
     }
     guard !blocked, !routeBlocked else {
-      #if DEBUG
-        diagnosticOutcome = .backpressure
-      #endif
+      diagnosticOutcome = .backpressure
       return .backpressure
     }
     guard epoch == videoEpoch, revision == videoSelectionRevision else {
-      #if DEBUG
-        diagnosticOutcome = .stale
-      #endif
+      diagnosticOutcome = .stale
       return .stale
     }
     guard !videoBlocked else {
-      #if DEBUG
-        diagnosticOutcome = .backpressure
-      #endif
+      diagnosticOutcome = .backpressure
       return .backpressure
     }
     if output == .pictureInPicture {
@@ -464,9 +508,7 @@ import KirinoAppleBridge
       guard !pipBlocked else { return .backpressure }
     }
     let result = backend.enqueueVideo(sample, output: output)
-    #if DEBUG
-      diagnosticOutcome = result
-    #endif
+    diagnosticOutcome = result
     if output == .normal { noteNormalVideo(result, sample, epoch: epoch, revision: revision) }
     return result
   }
@@ -483,9 +525,12 @@ import KirinoAppleBridge
     case .backpressure:
       guard let supply = normalSupply, supply.epoch == epoch, supply.revision == revision,
         physicalFlush == nil, backend.normalVideoState == .available,
-        CMTimeCompare(backend.currentTime, CMTimeAdd(supply.end, Self.normalStarvationLimit)) >= 0
+        CMTimeCompare(
+          backend.currentTime,
+          CMTimeAdd(supply.recoveryAt ?? supply.end, Self.normalStarvationLimit)) >= 0
       else { return }
-      normalSupply?.end = backend.currentTime
+      publishRecovery(result, sample: sample, epoch: epoch, revision: revision, force: true)
+      normalSupply?.recoveryAt = backend.currentTime
       flushStarvedNormalVideo()
     case .failed, .stale: break
     }

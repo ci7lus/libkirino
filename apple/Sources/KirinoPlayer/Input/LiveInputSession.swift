@@ -20,6 +20,7 @@ public struct LiveInputStatistics: Sendable {
   public let subscriberQueueBytes: Int
   /// Bytes lost because capture fell behind the broadcast.
   public let discardedCaptureBytes: Int
+  public let playbackReader: PlaybackInputQueueState?
 }
 enum LiveReceptionState: Sendable, Equatable {
   case absent
@@ -267,6 +268,7 @@ public actor LiveInputSession {
       activeHTTPRequests: connection == nil ? 0 : 1,
       connectionRevision: revision, residentBytes: counts.resident, reservedBytes: counts.used,
       peakBytes: counts.peak, subscriberQueueBytes: connection?.fanout.bufferedBytes ?? 0,
-      discardedCaptureBytes: connection?.fanout.discardedCaptureBytes ?? 0)
+      discardedCaptureBytes: connection?.fanout.discardedCaptureBytes ?? 0,
+      playbackReader: connection?.fanout.playbackState)
   }
 }

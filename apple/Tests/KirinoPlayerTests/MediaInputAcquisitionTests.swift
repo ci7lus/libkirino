@@ -45,7 +45,10 @@ final class MediaInputAcquisitionTests: XCTestCase, @unchecked Sendable {
     }
     var config = KirinoAppleWorkerConfig()
     XCTAssertThrowsError(try OpenedMediaInput(raw: old, prepared: prepared, config: &config)) {
-      XCTAssertEqual($0 as? InputFailure, .cancelled)
+      error in
+      guard let failure = error as? MediaOpenFailure else { return XCTFail("\(error)") }
+      XCTAssertEqual(failure.error as? InputFailure, .cancelled)
+      XCTAssertEqual(failure.phase, .analysisCreate)
     }
     let media = try OpenedMediaInput(raw: current, prepared: prepared, config: &config)
     XCTAssertEqual(media.transport, .ts)

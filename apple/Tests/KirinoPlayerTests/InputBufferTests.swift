@@ -5,6 +5,22 @@ import XCTest
 @testable import KirinoPlayer
 
 final class InputBufferTests: XCTestCase, @unchecked Sendable {
+  func testPlaybackOverflowRemainsIdentifiableAfterCancellation() {
+    let queue = InputBuffer(capacity: 8, overflow: .stopReader)
+    XCTAssertTrue(queue.appendWithoutWaiting(Data(repeating: 1, count: 8)))
+    XCTAssertFalse(queue.appendWithoutWaiting(Data([2])))
+    queue.cancel()
+    XCTAssertTrue(queue.fellBehind, "retirement must not erase the overflow that triggered it")
+    let evidence = queue.failureState
+    XCTAssertEqual(evidence.failure, .readerFellBehind)
+    XCTAssertEqual(evidence.bytes, 8)
+    XCTAssertEqual(evidence.capacity, 8)
+    XCTAssertEqual(evidence.peakBytes, 8)
+    XCTAssertEqual(evidence.failedWriteBytes, 1)
+    XCTAssertEqual(queue.bufferedBytes, 0)
+    XCTAssertGreaterThan(evidence.observedAt, 0)
+  }
+
   func testMinimumReadWaitsAndClampsToCapacityAndMaximum() async {
     let queue = InputBuffer(capacity: 8)
     inputAssertTrue(await queue.append(Data([0, 1])))
@@ -85,6 +101,8 @@ final class InputBufferTests: XCTestCase, @unchecked Sendable {
     inputAssertFalse(queue.appendWithoutWaiting(Data([0, 1, 2])))
     XCTAssertEqual(queue.failureResource?.kind, .captureQueue)
     inputAssertEqual(queue.read(1), .failure(.noMemory))
+    XCTAssertEqual(queue.failureState.failure, .noMemory)
+    XCTAssertEqual(queue.failureState.failedWriteBytes, 3)
   }
 
   func testPlaybackQueueStopsItsReaderWhenItFallsBehind() {

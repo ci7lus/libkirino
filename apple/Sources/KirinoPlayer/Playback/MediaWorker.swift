@@ -257,8 +257,10 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             run(
               opened: opened, prepared: source, service: service,
               generation: generation, seek: seek)
-          case .failure(let error):
+          case .failure(let original):
             guard !isCancelled else { return }
+            let detail = original as? MediaOpenFailure
+            let error = detail?.error ?? original
             let failure: PlaybackFailure
             if let acquisition = error as? MediaInputFailure {
               failure =
@@ -281,17 +283,19 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
               failure = .dvr(dvr)
             } else if error is HTTPOpenFailure {
               failure = .failed(code: Int32(KIRINO_IO_ERROR.rawValue))
-            } else {
-              switch error as? InputFailure {
+            } else if let inputFailure = error as? InputFailure {
+              switch inputFailure {
               case .cancelled: failure = .cancelled
               case .sourceChanged: failure = .sourceChanged
               case .resourceLimit: failure = .limit
               case .unsupported: failure = .unsupported
-              default:
-                failure =
-                  error is CancellationError
-                  ? .cancelled : .failed(code: Int32(KIRINO_IO_ERROR.rawValue))
+              case .noMemory, .invalidRequest, .notOpen, .ioError, .readerFellBehind:
+                failure = .failed(code: Int32(inputFailure.status.rawValue))
               }
+            } else {
+              failure =
+                error is CancellationError
+                ? .cancelled : .failed(code: Int32(KIRINO_IO_ERROR.rawValue))
             }
             _ = events.send(
               .failed(
@@ -302,8 +306,11 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                   origin: error is DVRFailure ? .dvrInput : .workerOpen,
                   context: .init(
                     generation: generation,
-                    nativeStatus: (error as? MediaInputFailure).map { Int32($0.status.rawValue) },
-                    platformError: (error as? HTTPOpenFailure)?.platformError),
+                    nativeStatus: ((error as? MediaInputFailure)?.status ?? detail?.nativeStatus)
+                      .map { Int32($0.rawValue) },
+                    platformError: (error as? HTTPOpenFailure)?.platformError,
+                    inputFailure: error as? InputFailure,
+                    openPhase: detail?.phase ?? (error as? MediaInputFailure)?.phase ?? .inputOpen),
                   dvrContext: failure.diagnostic.dvrContext)))
           }
         }

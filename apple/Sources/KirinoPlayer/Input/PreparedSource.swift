@@ -136,25 +136,34 @@ final class NativeAnalysis: @unchecked Sendable {
     var result: OpaquePointer?
     let status = kirino_analysis_create(&config, &result)
     guard status == KIRINO_OK, let result else {
-      switch status {
-      case KIRINO_SOURCE_CHANGED: throw InputFailure.sourceChanged
-      case KIRINO_UNSUPPORTED: throw InputFailure.unsupported
-      case KIRINO_LIMIT: throw InputFailure.resourceLimit
-      case KIRINO_NO_MEMORY: throw InputFailure.noMemory
-      case KIRINO_CANCELLED: throw InputFailure.cancelled
-      case KIRINO_INVALID_DATA: throw InputFailure.invalidRequest
-      default: throw InputFailure.ioError
-      }
+      throw MediaOpenFailure(
+        phase: .analysisCreate,
+        error: Self.inputFailure(status), nativeStatus: status)
     }
     handle = result
     if let origin {
       let seeded = kirino_analysis_seed_recording_origin(result, origin.handle)
       // Every stored property is set, so a throw here still runs deinit,
       // which destroys the handle.
-      guard seeded == KIRINO_OK else { throw InputFailure.invalidRequest }
+      guard seeded == KIRINO_OK else {
+        throw MediaOpenFailure(
+          phase: .analysisSeed,
+          error: Self.inputFailure(seeded), nativeStatus: seeded)
+      }
     }
   }
   deinit { kirino_analysis_destroy(handle) }
+  private static func inputFailure(_ status: KirinoStatus) -> InputFailure {
+    switch status {
+    case KIRINO_SOURCE_CHANGED: .sourceChanged
+    case KIRINO_UNSUPPORTED: .unsupported
+    case KIRINO_LIMIT: .resourceLimit
+    case KIRINO_NO_MEMORY: .noMemory
+    case KIRINO_CANCELLED: .cancelled
+    case KIRINO_INVALID_DATA: .invalidRequest
+    default: .ioError
+    }
+  }
 }
 struct OpenedRawInput: Sendable {
   let driver: any InputDriver
@@ -174,6 +183,7 @@ final class PreparedSource: @unchecked Sendable {
   private let sharedLive: LiveInputSession?
   private var liveReader: SharedLiveInput?
   var liveReaderFellBehind: Bool { lock.withLock { liveReader?.fellBehind ?? false } }
+  var liveReaderState: PlaybackInputQueueState? { lock.withLock { liveReader }?.failureState }
   private let bufferingRequired: Bool
   #if DEBUG
     func diagnosticSnapshot() -> InputDiagnosticSnapshot {

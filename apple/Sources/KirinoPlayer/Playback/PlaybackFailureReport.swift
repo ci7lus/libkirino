@@ -2,7 +2,7 @@
 import KirinoAppleBridge
 
 /// The evidence sent with a terminal failure. Every value is read when playback
-/// fails; nothing is sampled before it.
+/// fails, with any outgoing state retained from prior automatic live recoveries.
 public struct PlaybackFailureReport: Sendable, Equatable {
   public let diagnostic: PlaybackDiagnostic
   /// Each bounded resource with its limit, in a fixed order.
@@ -11,6 +11,7 @@ public struct PlaybackFailureReport: Sendable, Equatable {
   public let recent: [PlaybackDiagnosticRecord]
   /// The worker's step state when the failure came from a worker step.
   public let worker: PlaybackWorkerFailureState?
+  public internal(set) var recoveries: [PlaybackRecoveryState] = []
 }
 
 public struct PlaybackDiagnosticRecord: Sendable, Equatable {
@@ -39,7 +40,8 @@ struct PlaybackDiagnosticLog {
     let newest = entries.isEmpty ? nil : (start + entries.count - 1) % entries.count
     if let newest, entries[newest].diagnostic.origin == diagnostic.origin,
       entries[newest].diagnostic.code == diagnostic.code,
-      entries[newest].diagnostic.cause == diagnostic.cause
+      entries[newest].diagnostic.cause == diagnostic.cause,
+      entries[newest].diagnostic.context == diagnostic.context
     {
       entries[newest].lastAt = now
       if entries[newest].repeats < .max { entries[newest].repeats += 1 }
@@ -94,8 +96,8 @@ public struct PlaybackBudgetUsage: Sendable, Equatable {
 }
 
 /// Native worker state copied from the step that failed.
-public struct PlaybackWorkerFailureState: Sendable, Equatable {
-  public struct PacketQueue: Sendable, Equatable {
+public struct PlaybackWorkerFailureState: Sendable, Equatable, Codable {
+  public struct PacketQueue: Sendable, Equatable, Codable {
     public let bytes, peakBytes, count, peakCount: Int
   }
   public let inputBytes: UInt64

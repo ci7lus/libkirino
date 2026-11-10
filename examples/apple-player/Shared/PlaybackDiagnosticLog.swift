@@ -12,6 +12,8 @@
     let origin: String
     let generation: UInt64?
     let nativeStatus, metadataStatus: Int32?
+    let inputFailure: InputFailure?
+    let openPhase: PlaybackOpenPhase?
     let platformDomain: String?
     let platformCode: Int?
     init(_ diagnostic: PlaybackDiagnostic) {
@@ -22,6 +24,8 @@
       generation = diagnostic.context?.generation
       nativeStatus = diagnostic.context?.nativeStatus
       metadataStatus = diagnostic.context?.metadataStatus
+      inputFailure = diagnostic.context?.inputFailure
+      openPhase = diagnostic.context?.openPhase
       switch diagnostic.context?.platformError {
       case .nsError(let domain, let code):
         platformDomain = Self.boundedDomain(domain)
@@ -77,6 +81,7 @@
     var context: WindowContext? = nil
     var error: PlaybackLogError? = nil
     var video: PlaybackLogVideo? = nil
+    var recoveries: [PlaybackRecoveryState]? = nil
     var wallTime = Date().timeIntervalSince1970
     var uptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
 
@@ -102,6 +107,10 @@
         }
       }
       count += error?.platformDomain?.utf8.count ?? 0
+      if let recoveries {
+        guard recoveries.count <= 4 else { return Int.max }
+        count += recoveries.count * 4096
+      }
       return count
     }
   }

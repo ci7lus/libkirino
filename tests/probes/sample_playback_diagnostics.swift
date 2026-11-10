@@ -123,12 +123,20 @@
         origin: .outputVideo,
         context: .init(
           generation: 1,
-          platformError: .nsError(domain: String(repeating: "あ", count: 100), code: -2)))
+          platformError: .nsError(domain: String(repeating: "あ", count: 100), code: -2),
+          inputFailure: .invalidRequest, openPhase: .analysisSeed))
       let surroundingError = NSError(
         domain: "NSCocoaErrorDomain", code: 1,
         userInfo: [NSLocalizedDescriptionKey: secret, NSFilePathErrorKey: secret])
       precondition(surroundingError.userInfo.count == 2)
-      _ = privateLog.offer(.init(kind: .error, error: .init(diagnostic)))
+      let queue = PlaybackInputQueueState(
+        observedAt: 1, bytes: 4096, capacity: 4096,
+        peakBytes: 4096, position: 0, lastReadAt: nil, failure: .readerFellBehind,
+        failedWriteBytes: 4096)
+      let recovery = PlaybackRecoveryState(
+        observedAt: 2, generation: 1, epoch: 1, videoRevision: 0,
+        input: queue, output: nil, worker: nil, pendingMediaBytes: 0, retainedOutputBytes: 0)
+      _ = privateLog.offer(.init(kind: .error, error: .init(diagnostic), recoveries: [recovery]))
       precondition(privateLog.offer(record(samples: 129)) == .dropped)
       await privateLog.finish()
       let privacyData = try Data(contentsOf: privacy.appending(path: "playback-0.jsonl"))
@@ -137,6 +145,13 @@
       let encodedError = (privacyLines[0]["record"] as! [String: Any])["error"] as! [String: Any]
       precondition((encodedError["platformDomain"] as! String).utf8.count <= 96)
       precondition(encodedError["cause"] as? String == "unnamedLimit")
+      precondition(encodedError["inputFailure"] as? String == "invalidRequest")
+      precondition(encodedError["openPhase"] as? String == "analysisSeed")
+      let encodedRecoveries =
+        (privacyLines[0]["record"] as! [String: Any])["recoveries"] as! [[String: Any]]
+      let encodedQueue = encodedRecoveries[0]["input"] as! [String: Any]
+      precondition(encodedQueue["failedWriteBytes"] as? Int == 4096)
+      precondition(encodedQueue["failure"] as? String == "readerFellBehind")
 
       let rotate = root.appending(path: "rotation")
       try manager.createDirectory(at: rotate, withIntermediateDirectories: true)

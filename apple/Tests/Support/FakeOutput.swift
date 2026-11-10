@@ -206,6 +206,8 @@ import IOSurface
     onEvent?(.normalVideoRequiresFlush)
   }
   var videoResult = EnqueueResult.accepted
+  var normalVideoReadyOverride: Bool?
+  var normalVideoReady: Bool { normalVideoReadyOverride ?? true }
   private(set) var normalVideoEnqueueAttempts = 0
   func setRate(_ rate: Double, at time: CMTime) {
     self.rate = rate

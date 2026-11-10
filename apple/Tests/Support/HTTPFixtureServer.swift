@@ -99,7 +99,7 @@ final class HTTPFixtureServer: @unchecked Sendable {
           completion: .contentProcessed { _ in
             if keepOpen { return }
             connection.send(
-              content: nil, isComplete: true,
+              content: nil, contentContext: .finalMessage, isComplete: true,
               completion: .contentProcessed { _ in connection.cancel() })
           })
       }
@@ -284,7 +284,7 @@ final class HTTPFixtureServer: @unchecked Sendable {
           self.lock.withLock { self.completedBodyBytes[requestIndex, default: 0] += data.count }
         }
         connection.send(
-          content: nil, isComplete: true,
+          content: nil, contentContext: .finalMessage, isComplete: true,
           completion: .contentProcessed { _ in connection.cancel() }
         )
       })

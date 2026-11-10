@@ -181,7 +181,10 @@ final class RecordingTimeTests: XCTestCase, @unchecked Sendable {
         time.reason,
         mode == .range
           ? KIRINO_TIME_BYTE_LIMIT
-          : mode == .reopenChanged ? KIRINO_TIME_SOURCE_CHANGED : KIRINO_TIME_IO_FAILURE)
+          : mode == .reopenChanged ? KIRINO_TIME_SOURCE_CHANGED : KIRINO_TIME_IO_FAILURE,
+        "mode=\(mode), bytes=\(time.read_bytes), reads=\(time.read_count), "
+          + "elapsed=\(time.elapsed_milliseconds)ms, requests=\(server.requests.count), "
+          + "sent=\(server.bodyBytesSentByRequest)")
       probe.driver.cancel()
       await probe.driver.join()
       switch primary.driver.read(4096) {

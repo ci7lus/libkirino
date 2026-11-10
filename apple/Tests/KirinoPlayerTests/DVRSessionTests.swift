@@ -12,7 +12,7 @@ final class DVRSessionTests: XCTestCase, @unchecked Sendable {
     for index in 0..<512 {
       body.append(dvrShiftedTimestamps(part, ticks: UInt64(index * 16 * 90000)))
     }
-    let server = try HTTPFixtureServer(.persistent, body: body)
+    let server = try HTTPFixtureServer(.live, body: body)
     let input = try LiveInputSession(
       request: .init(url: server.url, kind: .live),
       configuration: .init(maxTotalBytes: 64 << 20, dvrIngressBytes: 16 << 20))
@@ -27,10 +27,14 @@ final class DVRSessionTests: XCTestCase, @unchecked Sendable {
     try await dvr.start(input)
     var latest: DVRSnapshot? = try await dvr.snapshot()
     let deadline = ContinuousClock.now + .seconds(5)
-    while latest!.retainedEnd < UInt64(body.count - 188), ContinuousClock.now < deadline {
-      latest = try await dvr.snapshot()
-      await Task.yield()
+    while await dvr.status().lifecycle == .receiving, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(1))
     }
+    let completed = await dvr.status()
+    // EOF is an input error for a live stream; retained history remains readable.
+    XCTAssertEqual(completed.lifecycle, .failed)
+    XCTAssertEqual(completed.lastReceiveEnd?.cause, .inputFailure(.ioError, nil))
+    latest = try await dvr.snapshot()
     XCTAssertGreaterThanOrEqual(latest!.retainedEnd, UInt64(body.count - 188))
     XCTAssertEqual(latest!.ranges.count, 1)
     let native = await dvr.native

@@ -7,19 +7,46 @@ import XCTest
 @testable import KirinoPlayer
 
 private actor VideoHeightJoinGate {
-  var entered = false
-  private var continuation: CheckedContinuation<Void, Never>?
+  private(set) var enteredCount = 0
+  var entered: Bool { enteredCount > 0 }
+  private var continuations: [CheckedContinuation<Void, Never>] = []
+  private var isOpen = false
   func wait() async {
-    entered = true
-    await withCheckedContinuation { continuation = $0 }
+    enteredCount += 1
+    guard !isOpen else { return }
+    await withCheckedContinuation { continuations.append($0) }
   }
   func release() {
-    continuation?.resume()
-    continuation = nil
+    isOpen = true
+    let waiting = continuations
+    continuations.removeAll()
+    for continuation in waiting { continuation.resume() }
   }
 }
 
 final class MinimumVideoHeightTests: XCTestCase, @unchecked Sendable {
+  func testJoinGateReleasesConcurrentAndLaterWaiters() async {
+    let gate = VideoHeightJoinGate()
+    let completed = expectation(description: "all join waiters released")
+    completed.expectedFulfillmentCount = 3
+    Task {
+      await gate.wait()
+      completed.fulfill()
+    }
+    Task {
+      await gate.wait()
+      completed.fulfill()
+    }
+    let deadline = ContinuousClock.now + .seconds(2)
+    while await gate.enteredCount < 2, ContinuousClock.now < deadline { await Task.yield() }
+    inputAssertEqual(await gate.enteredCount, 2)
+    await gate.release()
+    Task {
+      await gate.wait()
+      completed.fulfill()
+    }
+    await fulfillment(of: [completed], timeout: 1)
+  }
   private var root: URL {
     URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent()

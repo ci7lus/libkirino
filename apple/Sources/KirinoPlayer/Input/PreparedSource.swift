@@ -432,6 +432,10 @@ final class PreparedSource: @unchecked Sendable {
         identityEvidence: lease.driver.identityWitness.evidence,
         connection: lease.connectionRevision, isPrimary: true)
       lock.withLock {
+        if identity.id != lease.identity.id || connection != lease.connectionRevision {
+          retainedOrigin = nil
+          retainedTimeline = nil
+        }
         if case .history(let playback) = dvr {
           dvr = .live(owner: playback.owner)
           // The history reader's origin and MMT timeline belong to the

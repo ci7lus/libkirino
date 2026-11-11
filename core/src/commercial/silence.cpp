@@ -65,17 +65,23 @@ void SilenceHistory::add(const Silence &s) {
   });
 }
 
-size_t SilenceHistory::anchors(int64_t position_us, int64_t window_us, int64_t *out,
-                               size_t capacity) const {
-  size_t count = 0;
+std::span<const Silence> SilenceHistory::in_window(int64_t position_us, int64_t window_us) const {
+  if (window_us < 0)
+    return {};
+  const int64_t start = std::max(position_us, INT64_MIN + window_us) - window_us;
   auto end = std::upper_bound(entries_.begin(), entries_.end(), position_us,
                               [](int64_t p, const Silence &e) { return p < e.center_us; });
-  for (auto it = end; it != entries_.begin() && count < capacity;) {
-    --it;
-    if (it->center_us < position_us - window_us)
-      break;
-    out[count++] = it->center_us;
-  }
+  auto begin = std::lower_bound(entries_.begin(), end, start,
+                                [](const Silence &e, int64_t p) { return e.center_us < p; });
+  return {begin, end};
+}
+
+size_t SilenceHistory::anchors(int64_t position_us, int64_t window_us, int64_t *out,
+                               size_t capacity) const {
+  const auto entries = in_window(position_us, window_us);
+  const size_t count = std::min(entries.size(), capacity);
+  for (size_t i = 0; i < count; ++i)
+    out[i] = entries[entries.size() - 1 - i].center_us;
   return count;
 }
 } // namespace kirino::commercial

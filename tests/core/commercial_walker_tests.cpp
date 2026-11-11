@@ -2,6 +2,7 @@
 #include "check.hpp"
 #include "commercial/grid_walk.hpp"
 #include <iostream>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -24,7 +25,10 @@ struct Script {
         return {Kind::unlocated, {}};
     if (target >= source_end)
       return {Kind::ended, {}};
-    return {Kind::located, silences};
+    std::vector<ProbeSilence> found;
+    for (int64_t center : silences)
+      found.push_back({center, S});
+    return {Kind::located, std::move(found)};
   }
 };
 
@@ -37,7 +41,8 @@ std::vector<int64_t> secs(std::initializer_list<double> v) {
 
 WalkResult walk(Script &script, std::vector<int64_t> anchors, int64_t position,
                 SearchEffort effort = SearchEffort::economical) {
-  return walk_grid(anchors, position, [&](int64_t t) { return script(t); }, {effort});
+  return walk_grid(anchors, position, [&](ProbePoint point) { return script(point.time_us); },
+                   {effort});
 }
 
 void expect_probed(const Script &s, std::initializer_list<double> v) { CHECK(s.probed == secs(v)); }
@@ -134,10 +139,10 @@ void an_anchor_that_stays_behind_position_is_no_end() {
 void budget_exhausted_returns_the_furthest_so_far() {
   int calls = 0;
   auto r = walk_grid(std::vector<int64_t>{0}, 0,
-                     [&](int64_t t) -> ProbeOutcome {
+                     [&](ProbePoint) -> ProbeOutcome {
                        if (++calls == 3)
                          return {Kind::budget_exhausted, {}};
-                       return {Kind::located, {0, 30 * S, 60 * S}};
+                       return {Kind::located, {{0, S}, {30 * S, S}, {60 * S, S}}};
                      },
                      {});
   CHECK(r.reason == WalkReason::budget_exhausted);
@@ -147,10 +152,10 @@ void budget_exhausted_returns_the_furthest_so_far() {
 void failed_probe_returns_read_failed_with_the_furthest_so_far() {
   int calls = 0;
   auto r = walk_grid(std::vector<int64_t>{0}, 0,
-                     [&](int64_t) -> ProbeOutcome {
+                     [&](ProbePoint) -> ProbeOutcome {
                        if (++calls == 2)
                          return {Kind::failed, {}};
-                       return {Kind::located, {0, 30 * S}};
+                       return {Kind::located, {{0, S}, {30 * S, S}}};
                      },
                      {});
   CHECK(r.reason == WalkReason::read_failed);
@@ -185,10 +190,10 @@ void source_changed_and_cancelled_stop_with_no_end() {
   for (Kind k : {Kind::source_changed, Kind::cancelled}) {
     int calls = 0;
     auto r = walk_grid(std::vector<int64_t>{0, -10 * S}, 0,
-                       [&](int64_t) -> ProbeOutcome {
+                       [&](ProbePoint) -> ProbeOutcome {
                          if (++calls == 2)
                            return {k, {}};
-                         return {Kind::located, {0, 30 * S}};
+                         return {Kind::located, {{0, S}, {30 * S, S}}};
                        },
                        {});
     CHECK(!r.end_us);

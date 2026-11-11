@@ -34,11 +34,11 @@ public:
 private:
   enum class Step { hit, miss, unlocated, stopped };
 
-  // Probes one target. A hit is the silence nearest the target within 600 ms.
-  Step probe(int64_t target, int64_t &hit) {
+  Step probe(ProbePoint point, int64_t &hit) {
+    const int64_t target = point.time_us;
     auto found = done_.find(target);
     if (found == done_.end())
-      found = done_.emplace(target, probe_(target)).first;
+      found = done_.emplace(target, probe_(point)).first;
     const ProbeOutcome &o = found->second;
     switch (o.kind) {
     case Kind::budget_exhausted:
@@ -62,10 +62,14 @@ private:
       break;
     }
     std::optional<int64_t> best;
-    for (int64_t s : o.silences_us)
-      if (std::llabs(s - target) <= kGridHitUs &&
-          (!best || std::llabs(s - target) < std::llabs(*best - target)))
-        best = s;
+    for (const auto &silence : o.silences) {
+      if (point.check_scene && silence.duration_us < kShortSilenceUs && silence.continuous_scene)
+        continue;
+      const int64_t center = silence.center_us;
+      if (std::llabs(center - target) <= kGridHitUs &&
+          (!best || std::llabs(center - target) < std::llabs(*best - target)))
+        best = center;
+    }
     if (!best)
       return Step::miss;
     hit = *best;
@@ -73,12 +77,13 @@ private:
   }
 
   void walk_from(int64_t anchor) {
+    bool found_forward_silence = false;
     for (;;) {
       bool unlocated = false;
       int64_t hit = 0;
       bool moved = false;
       for (int64_t offset : {2 * kStepUs, kStepUs}) {
-        Step s = probe(anchor + offset, hit);
+        Step s = probe({anchor + offset}, hit);
         if (s == Step::stopped)
           return;
         if (s == Step::hit) {
@@ -89,7 +94,7 @@ private:
       }
       if (!moved && (unlocated || options_.effort == SearchEffort::thorough)) {
         for (int64_t offset : {4 * kStepUs, 3 * kStepUs}) {
-          Step s = probe(anchor + offset, hit);
+          Step s = probe({anchor + offset, found_forward_silence}, hit);
           if (s == Step::stopped)
             return;
           if (s == Step::hit) {
@@ -101,8 +106,11 @@ private:
       if (!moved || hit <= anchor)
         return;
       anchor = hit;
-      if (hit > position_us_ && (!end_us_ || hit > *end_us_))
-        end_us_ = hit;
+      if (hit > position_us_) {
+        found_forward_silence = true;
+        if (!end_us_ || hit > *end_us_)
+          end_us_ = hit;
+      }
     }
   }
 

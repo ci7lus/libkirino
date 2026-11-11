@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "commercial/grid_walk.hpp"
 #include "kirino/commercial.h"
 #include <cstdint>
 #include <optional>
@@ -10,12 +11,14 @@ namespace kirino::commercial {
 // Audio range of a decoded window, and the silences closed inside it.
 struct WindowResult {
   int64_t first_us = 0, last_us = 0;
-  std::vector<int64_t> silences_us;
+  bool continuous_audio = true;
+  uint16_t audio_pid = 0;
+  std::vector<ProbeSilence> silences;
   // A quiet run still open at the window's end, whatever its length so far.
   std::optional<int64_t> open_silence_start_us;
   // End of a quiet run that begins at the window's first audio and closes
   // inside the window. Its true start and center are unknown, so that run is
-  // not in silences_us.
+  // not in silences.
   std::optional<int64_t> open_head_end_us;
 };
 

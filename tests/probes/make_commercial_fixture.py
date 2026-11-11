@@ -37,6 +37,7 @@ def parse():
     p.add_argument("--m2ts", action="store_true", help="192-byte packets")
     p.add_argument("--stereo", action="store_true", help="different left and right signals for break notification")
     p.add_argument("--second-audio", action="store_true", help="add a tone-only audio PID")
+    p.add_argument("--scene", action="store_true", help="short silences with and without a video cut")
     return p.parse_args()
 
 
@@ -77,7 +78,8 @@ def main():
     source = pathlib.Path(__file__).read_bytes()
     stamp = hashlib.sha256(source).hexdigest()
     settings = {"pts_offset": args.pts_offset, "video_bitrate": args.video_bitrate,
-                "m2ts": args.m2ts, "second_audio": args.second_audio, "stereo": args.stereo}
+                "m2ts": args.m2ts, "second_audio": args.second_audio, "stereo": args.stereo,
+                "scene": args.scene}
     meta = args.output.with_suffix(".json")
     if args.output.exists() and meta.exists():
         try:
@@ -88,26 +90,36 @@ def main():
             return
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.output.with_name(args.output.name + ".partial")
-    tone = tone_expression()
+    duration = 218 if args.scene else DURATION_S
+    joins = [30, 60, 120, 150, 210] if args.scene else JOINS_S
+    video = "smptebars" if args.scene else "testsrc2"
+    if args.scene:
+        quiet = "+".join(f"between(t,{t - half},{t + half})"
+                         for t, half in zip(joins, (0.5, 0.5, 0.1, 0.5, 0.1)))
+        tone = f"0.25*sin(2*PI*440*t)*if({quiet},0,1)"
+    else:
+        tone = tone_expression()
     right = tone.replace("sin(2*PI*", "sin(2*PI*1.17*") if args.stereo else tone
-    filters = [f"aevalsrc='{tone}|{right}':s=48000:d={DURATION_S}[a]"]
+    filters = [f"aevalsrc='{tone}|{right}':s=48000:d={duration}[a]"]
     maps = ["-map", "0:v", "-map", "[a]"]
     if args.second_audio:
-        filters.append(f"aevalsrc='0.25*sin(2*PI*1000*t)|0.25*sin(2*PI*1000*t)':s=48000:d={DURATION_S}[b]")
+        filters.append(f"aevalsrc='0.25*sin(2*PI*1000*t)|0.25*sin(2*PI*1000*t)':s=48000:d={duration}[b]")
         maps += ["-map", "[b]"]
     mux_rate = int(args.video_bitrate * 1.1) + 1_000_000
     command = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-               "-f", "lavfi", "-i", f"testsrc2=s=320x240:r=30000/1001:d={DURATION_S}",
+               "-f", "lavfi", "-i", f"{video}=s=320x240:r=30000/1001:d={duration}",
                "-filter_complex", ";".join(filters), *maps,
                "-c:v", "mpeg2video", "-b:v", str(args.video_bitrate),
                "-maxrate", str(args.video_bitrate), "-bufsize", str(args.video_bitrate // 2),
-               "-g", "15",
+               "-g", "60" if args.scene else "15",
                "-c:a", "aac", "-b:a", "192k",
                "-f", "mpegts", "-muxrate", str(mux_rate),
                "-mpegts_service_id", str(SERVICE_ID), "-mpegts_pmt_start_pid", str(PMT_PID),
                "-mpegts_start_pid", str(VIDEO_PID)]
     if args.pts_offset:
         command += ["-output_ts_offset", f"{args.pts_offset / 90000:.6f}"]
+    if args.scene:
+        command += ["-vf", "drawbox=x=0:y=0:w=iw:h=ih/2:color=white:t=fill:enable='gte(t,210)'"]
     command.append(str(temporary))
     run(command)
     first_pts, first_pos = first_audio_packet(temporary)
@@ -124,13 +136,13 @@ def main():
         "second_audio_pid": SECOND_AUDIO_PID if args.second_audio else None,
         "video_pid": VIDEO_PID,
         "pmt_pid": PMT_PID,
-        "duration_s": DURATION_S,
+        "duration_s": duration,
         "packet_size": 192 if args.m2ts else 188,
         "size": args.output.stat().st_size,
         "first_audio_pts_ticks": first_pts,
         "first_audio_pos": first_pos,
-        "silence_centers_us": [j * 1_000_000 + base_us for j in JOINS_S],
-        "off_grid_silence_us": [int(v * 1_000_000) + base_us for v in OFF_GRID_SILENCE_S],
+        "silence_centers_us": [j * 1_000_000 + base_us for j in joins],
+        "off_grid_silence_us": [] if args.scene else [int(v * 1_000_000) + base_us for v in OFF_GRID_SILENCE_S],
         "pts_period_ticks": PTS_PERIOD_TICKS,
     }, indent=1) + "\n")
 

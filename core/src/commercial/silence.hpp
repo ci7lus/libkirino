@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace kirino::commercial {
@@ -59,6 +60,7 @@ public:
   void add(const Silence &);
   // Newest first, centers in [position_us - window_us, position_us].
   size_t anchors(int64_t position_us, int64_t window_us, int64_t *out, size_t capacity) const;
+  std::span<const Silence> in_window(int64_t position_us, int64_t window_us) const;
 
   size_t size() const { return entries_.size(); }
 

@@ -8,6 +8,18 @@
 
 namespace kirino::commercial {
 inline constexpr int64_t kGridHitUs = 600'000;
+inline constexpr int64_t kShortSilenceUs = 400'000;
+
+struct ProbePoint {
+  int64_t time_us;
+  bool check_scene = false;
+};
+
+struct ProbeSilence {
+  int64_t center_us;
+  int64_t duration_us;
+  bool continuous_scene = false;
+};
 
 struct ProbeOutcome {
   enum class Kind {
@@ -19,7 +31,7 @@ struct ProbeOutcome {
     source_changed,
     cancelled
   } kind = Kind::unlocated;
-  std::vector<int64_t> silences_us; // Set when located.
+  std::vector<ProbeSilence> silences; // Set when located.
 };
 enum class WalkReason {
   grid_ended,
@@ -37,7 +49,7 @@ struct WalkResult {
   uint64_t bytes = 0;
 };
 
-using Probe = std::function<ProbeOutcome(int64_t target_us)>;
+using Probe = std::function<ProbeOutcome(ProbePoint)>;
 enum class SearchEffort { economical, thorough };
 
 struct WalkOptions {

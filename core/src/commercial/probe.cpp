@@ -2,7 +2,9 @@
 #include "commercial/probe.hpp"
 #include "commercial/detector.hpp"
 #include "commercial/grid_walk.hpp"
+#include "commercial/scene.hpp"
 #include "commercial/silence.hpp"
+#include "commercial/window_source.hpp"
 #include "kirino/decode.h"
 #include "kirino/demux.h"
 #include <algorithm>
@@ -16,7 +18,6 @@
 
 namespace kirino::commercial {
 namespace {
-constexpr double kPtsPeriodUs = double(int64_t(1) << 33) * 1'000'000.0 / 90000.0;
 constexpr int kMaxAttempts = 4;
 constexpr uint32_t kMaxReads = 64;
 constexpr uint64_t kMaxBytes = uint64_t(256) * 1024 * 1024;
@@ -27,92 +28,58 @@ constexpr int64_t kCoverToleranceUs = 100'000;
 constexpr double kOpenSilenceLeadSeconds = 0.2;
 constexpr int64_t kMinPointGapUs = 1'000'000;
 constexpr int64_t kMinWindowGapUs = 200'000;
-constexpr uint64_t kMinPrepareBytes = 16 * 1024 * 1024;
 constexpr int kMaxAgain = 1024;
+constexpr unsigned kMaxSceneDecodes = 4;
 
-using Demux = std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)>;
 using Catalog = std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)>;
 using Packet = std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)>;
 using Decoder = std::unique_ptr<KirinoDecoder, decltype(&kirino_decoder_destroy)>;
 using Frame = std::unique_ptr<KirinoFrame, decltype(&kirino_frame_release)>;
 
-struct Memory {
-  std::span<const uint8_t> bytes;
-  size_t at = 0;
+struct AudioTrack {
+  KirinoTrackID id;
+  uint16_t pid;
 };
-
-// The source stays on the stack of decode_window, which destroys the demux
-// before returning, so retain and release have nothing to count.
-KirinoSource memory_source(Memory &memory) {
-  return {&memory,
-          [](void *c) {
-            auto &m = *static_cast<Memory *>(c);
-            return KirinoSourceInfo{true, true, true, m.bytes.size()};
-          },
-          [](void *c, uint8_t *out, size_t count) {
-            auto &m = *static_cast<Memory *>(c);
-            if (m.at >= m.bytes.size())
-              return KirinoReadResult{KIRINO_END, 0, uint64_t(m.at)};
-            const size_t take = std::min(count, m.bytes.size() - m.at);
-            std::memcpy(out, m.bytes.data() + m.at, take);
-            KirinoReadResult result{KIRINO_OK, take, uint64_t(m.at)};
-            m.at += take;
-            return result;
-          },
-          [](void *c, int64_t offset, KirinoSeekWhence whence) {
-            auto &m = *static_cast<Memory *>(c);
-            int64_t base = whence == KIRINO_SEEK_SET   ? 0
-                           : whence == KIRINO_SEEK_CUR ? int64_t(m.at)
-                                                       : int64_t(m.bytes.size());
-            const int64_t target = base + offset;
-            if (target < 0 || target > int64_t(m.bytes.size()))
-              return KirinoSeekResult{KIRINO_INVALID_DATA, -1};
-            m.at = size_t(target);
-            return KirinoSeekResult{KIRINO_OK, target};
-          },
-          [](void *) {},
-          [](void *) {},
-          [](void *) {}};
-}
-
-int64_t near_expected(int64_t raw_us, int64_t expected_us) {
-  const double cycles = std::round(double(expected_us - raw_us) / kPtsPeriodUs);
-  return raw_us + std::llround(cycles * kPtsPeriodUs);
-}
 
 // Picks the audio track of audio_pid, or the service's first audio when the
 // PMT no longer lists that PID.
-std::optional<KirinoTrackID> audio_track(KirinoDemux *demux, uint16_t audio_pid) {
+std::optional<AudioTrack> audio_track(KirinoDemux *demux, uint16_t audio_pid) {
   KirinoCatalog *raw = nullptr;
   if (kirino_demux_catalog(demux, &raw) != KIRINO_OK)
     return std::nullopt;
   Catalog catalog(raw, kirino_catalog_release);
   const auto *view = kirino_catalog_view(catalog.get());
-  std::optional<KirinoTrackID> first;
+  std::optional<AudioTrack> first;
   for (size_t n = 0; n < view->track_count; ++n) {
     const auto &track = view->tracks[n];
     if (track.kind != KIRINO_MEDIA_AUDIO || track.service.value != view->selected_service.value ||
         track.transport.kind != KIRINO_TRANSPORT_TS)
       continue;
-    if (track.transport.value.ts.pid == audio_pid)
-      return track.id;
+    const AudioTrack candidate{track.id, track.transport.value.ts.pid};
+    if (candidate.pid == audio_pid)
+      return candidate;
     if (!first)
-      first = track.id;
+      first = candidate;
   }
   return first;
 }
 
 struct Range {
   bool seen = false;
+  bool continuous = true;
   int64_t first_us = 0, last_us = 0;
 };
 
 void observe(const KirinoFrameView &view, Range &range, Detector &detector) {
   if (view.kind != KIRINO_MEDIA_AUDIO || !view.pts.valid || view.pts.timescale <= 0 ||
-      view.sample_rate <= 0 || view.sample_count <= 0)
+      view.sample_rate <= 0 || view.sample_count <= 0) {
+    range.continuous = false;
     return;
+  }
   const int64_t begin = view.pts.value * 1'000'000 / view.pts.timescale;
   const int64_t end = begin + int64_t(view.sample_count) * 1'000'000 / view.sample_rate;
+  if (view.pts_estimated || (range.seen && std::llabs(begin - range.last_us) > kMaxGapUs))
+    range.continuous = false;
   if (!range.seen || begin < range.first_us)
     range.first_us = begin;
   if (!range.seen || end > range.last_us)
@@ -161,16 +128,9 @@ Decoder open_decoder(const KirinoPacket *packet, uint64_t epoch) {
 std::optional<WindowResult> decode_window(std::span<const uint8_t> bytes, uint16_t ts_service_id,
                                           uint16_t audio_pid, int64_t expected_us) {
   Memory memory{bytes};
-  KirinoSource source = memory_source(memory);
-  KirinoDemuxConfig config{};
-  config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = ts_service_id}};
-  // The whole window may be walked over, and it is already in memory.
-  config.max_prepare_bytes = std::max<uint64_t>(uint64_t(bytes.size()) * 2, kMinPrepareBytes);
-  config.max_recovery_bytes = config.max_prepare_bytes;
-  KirinoDemux *raw_demux = nullptr;
-  if (kirino_demux_open(&source, &config, &raw_demux) != KIRINO_OK)
+  auto demux = open_probe_demux(memory, ts_service_id);
+  if (!demux)
     return std::nullopt;
-  Demux demux(raw_demux, kirino_demux_destroy);
   const auto track = audio_track(demux.get(), audio_pid);
   if (!track)
     return std::nullopt;
@@ -189,11 +149,13 @@ std::optional<WindowResult> decode_window(std::span<const uint8_t> bytes, uint16
     again = 0;
     Packet packet(raw, kirino_packet_release);
     const auto *view = kirino_packet_view(packet.get());
-    if (view->track.value != track->value)
+    if (view->track.value != track->id.value)
       continue;
     const auto *run = kirino_packet_run(packet.get());
     if (!run)
       continue;
+    if (range.seen && (run->run_id != run_id || view->epoch != epoch || view->discontinuity))
+      range.continuous = false;
     if (!decoder || run->run_id != run_id || view->epoch != epoch) {
       if (decoder)
         drain(decoder.get(), range, detector);
@@ -220,15 +182,13 @@ std::optional<WindowResult> decode_window(std::span<const uint8_t> bytes, uint16
   WindowResult result;
   result.first_us = range.first_us + shift;
   result.last_us = range.last_us + shift;
-  std::vector<int64_t> newest_first(256);
-  newest_first.resize(detector.anchors(range.last_us, newest_first.data(), newest_first.size()));
-  result.silences_us.assign(newest_first.rbegin(), newest_first.rend());
+  result.continuous_audio = range.continuous;
+  result.audio_pid = track->pid;
   // A run from the first audio is cut, so its center is later than the real one.
   const auto head = detector.head_silence_end();
-  if (head)
-    std::erase_if(result.silences_us, [&](int64_t silence) { return silence < *head; });
-  for (auto &silence : result.silences_us)
-    silence += shift;
+  for (const auto &silence : detector.silences(range.last_us, 256))
+    if (!head || silence.center_us >= *head)
+      result.silences.push_back({silence.center_us + shift, silence.duration_us});
   if (head)
     result.open_head_end_us = *head + shift;
   if (const auto open = detector.open_silence_start())
@@ -285,12 +245,14 @@ std::optional<ByteRange> range_around_cut_silence(const ProbeWindow &previous,
 class Locator {
 public:
   Locator(const KirinoCommercialWalkRequest &request, const KirinoCommercialReader &reader)
-      : request_(request), reader_(reader),
-        anchors_(request.anchors_us, request.anchors_us + request.anchor_count) {
+      : request_(request), reader_(reader) {
+    for (int64_t center : std::span(request.anchors_us, request.anchor_count))
+      anchors_.push_back({center, 0});
     known_[request.position_us] = double(request.position_byte);
   }
 
-  ProbeOutcome probe(int64_t target) {
+  ProbeOutcome probe(ProbePoint point) {
+    const int64_t target = point.time_us;
     if (target <= request_.position_us)
       return {Kind::located, anchors_};
     if (resolved(target))
@@ -308,8 +270,19 @@ public:
       const uint64_t count = std::min(count_max, request_.source_length - offset);
       if (auto stop = fetch(offset, count, held, finishes_silence))
         return finish(*std::move(stop));
-      auto window = decode_window(assemble(held, offset, count), request_.ts_service_id,
-                                  request_.audio_pid, target);
+      std::optional<WindowResult> window;
+      {
+        const auto bytes = assemble(held, offset, count);
+        window = decode_window(bytes, request_.ts_service_id, request_.audio_pid, target);
+        if (window) {
+          const auto needs_lead_in = observe_scene(point, bytes, *window);
+          if (!needs_lead_in.empty() && attempt == 0 && bytes.size() == count) {
+            if (auto stop = complete_scene_lead_in(point, {offset, offset + count}, held, *window,
+                                                   needs_lead_in))
+              return finish(*std::move(stop));
+          }
+        }
+      }
       if (!window)
         return finish({Kind::unlocated, {}});
       auto &latest =
@@ -322,7 +295,7 @@ public:
       if (!located && previous && finishes_silence && !tried_join) {
         if (auto range = range_around_cut_silence(*previous, latest, target)) {
           tried_join = true;
-          located = recover_silence(held, *range, target, latest.audio);
+          located = recover_silence(held, *range, point, latest.audio);
         }
       }
       if (located) {
@@ -366,19 +339,97 @@ public:
   uint64_t bytes() const { return bytes_; }
 
 private:
-  bool recover_silence(const HeldBytes &held, ByteRange range, int64_t target,
-                       WindowResult &audio) const {
+  SceneWindow sample_scene(ProbePoint point, std::span<const uint8_t> bytes,
+                           const WindowResult &window) {
+    if (!point.check_scene || !window.continuous_audio || scene_decodes_ >= kMaxSceneDecodes ||
+        bytes.size() > kMaxSceneWindowBytes ||
+        std::none_of(window.silences.begin(), window.silences.end(),
+                     [&](const ProbeSilence &silence) {
+                       return short_silence_near(silence, point.time_us);
+                     }))
+      return {};
+    ++scene_decodes_;
+    return decode_scene_window(bytes, request_.ts_service_id, point.time_us);
+  }
+
+  std::vector<size_t> observe_scene(ProbePoint point, std::span<const uint8_t> bytes,
+                                    WindowResult &window) {
+    const auto scene = sample_scene(point, bytes, window);
+    std::vector<size_t> needs_lead_in;
+    if (scene.empty())
+      return needs_lead_in;
+    for (size_t i = 0; i < window.silences.size(); ++i) {
+      auto &silence = window.silences[i];
+      if (!short_silence_near(silence, point.time_us))
+        continue;
+      const auto evidence = scene_evidence(scene, silence.center_us, silence.duration_us);
+      silence.continuous_scene = evidence == SceneEvidence::continuous;
+      if (evidence == SceneEvidence::needs_lead_in)
+        needs_lead_in.push_back(i);
+    }
+    return needs_lead_in;
+  }
+
+  std::optional<ProbeOutcome> complete_scene_lead_in(ProbePoint point, ByteRange range,
+                                                     HeldBytes &held, WindowResult &window,
+                                                     std::span<const size_t> needs_lead_in) {
+    if (tried_scene_lead_in_ || scene_decodes_ >= kMaxSceneDecodes ||
+        range.size() >= kMaxSceneWindowBytes)
+      return std::nullopt;
+    const uint64_t prefix =
+        std::min({range.begin, range.size(), kMaxSceneWindowBytes - range.size()});
+    if (!prefix)
+      return std::nullopt;
+    tried_scene_lead_in_ = true;
+    if (auto stop = fetch(range.begin - prefix, prefix, held, false)) {
+      if (stop->kind == Kind::source_changed || stop->kind == Kind::cancelled)
+        return stop;
+      return std::nullopt;
+    }
+    const auto bytes = assemble(held, range.begin - prefix, range.size() + prefix);
+    if (bytes.size() != range.size() + prefix)
+      return std::nullopt;
+    const auto extended =
+        decode_window(bytes, request_.ts_service_id, request_.audio_pid, point.time_us);
+    if (!extended || extended->audio_pid != window.audio_pid)
+      return std::nullopt;
+    const auto scene = sample_scene(point, bytes, *extended);
+    for (size_t index : needs_lead_in) {
+      auto &silence = window.silences[index];
+      if (scene_evidence(scene, silence.center_us, silence.duration_us) !=
+          SceneEvidence::continuous)
+        continue;
+      silence.continuous_scene = std::any_of(
+          extended->silences.begin(), extended->silences.end(), [&](const ProbeSilence &other) {
+            return other.duration_us < kShortSilenceUs &&
+                   std::llabs(other.center_us - silence.center_us) <=
+                       std::min(other.duration_us, silence.duration_us) / 2;
+          });
+    }
+    return std::nullopt;
+  }
+
+  static bool short_silence_near(const ProbeSilence &silence, int64_t target) {
+    return silence.duration_us < kShortSilenceUs &&
+           std::llabs(silence.center_us - target) <= kGridHitUs;
+  }
+
+  bool recover_silence(const HeldBytes &held, ByteRange range, ProbePoint point,
+                       WindowResult &audio) {
     const auto bytes = assemble(held, range.begin, range.size());
     if (bytes.size() != range.size())
       return false;
-    const auto joined = decode_window(bytes, request_.ts_service_id, request_.audio_pid, target);
+    auto joined = decode_window(bytes, request_.ts_service_id, request_.audio_pid, point.time_us);
     if (!joined)
       return false;
-    const auto before = audio.silences_us.size();
-    std::copy_if(joined->silences_us.begin(), joined->silences_us.end(),
-                 std::back_inserter(audio.silences_us),
-                 [target](int64_t silence) { return std::llabs(silence - target) <= kGridHitUs; });
-    return audio.silences_us.size() > before;
+    if (joined->audio_pid == audio.audio_pid)
+      observe_scene(point, bytes, *joined);
+    const auto before = audio.silences.size();
+    std::copy_if(joined->silences.begin(), joined->silences.end(),
+                 std::back_inserter(audio.silences), [&](const ProbeSilence &silence) {
+                   return std::llabs(silence.center_us - point.time_us) <= kGridHitUs;
+                 });
+    return audio.silences.size() > before;
   }
 
   ProbeOutcome finish(ProbeOutcome outcome) {
@@ -442,8 +493,8 @@ private:
   // cuts a silence near the target says nothing about that silence.
   bool resolved(int64_t target) const {
     for (const auto &window : decoded_)
-      for (int64_t silence : window.audio.silences_us)
-        if (std::llabs(silence - target) <= kGridHitUs)
+      for (const auto &silence : window.audio.silences)
+        if (std::llabs(silence.center_us - target) <= kGridHitUs)
           return true;
     for (const auto &decoded : decoded_) {
       const auto &window = decoded.audio;
@@ -455,11 +506,13 @@ private:
     return false;
   }
 
-  std::vector<int64_t> all_silences() const {
-    std::vector<int64_t> out;
+  std::vector<ProbeSilence> all_silences() const {
+    std::vector<ProbeSilence> out;
     for (const auto &window : decoded_)
-      out.insert(out.end(), window.audio.silences_us.begin(), window.audio.silences_us.end());
-    std::sort(out.begin(), out.end());
+      out.insert(out.end(), window.audio.silences.begin(), window.audio.silences.end());
+    std::sort(out.begin(), out.end(), [](const ProbeSilence &a, const ProbeSilence &b) {
+      return a.center_us < b.center_us;
+    });
     return out;
   }
 
@@ -544,9 +597,11 @@ private:
 
   KirinoCommercialWalkRequest request_;
   KirinoCommercialReader reader_;
-  std::vector<int64_t> anchors_;
+  std::vector<ProbeSilence> anchors_;
   std::map<int64_t, double> known_; // Located (time, byte) points.
   std::vector<ProbeWindow> decoded_;
+  unsigned scene_decodes_ = 0;
+  bool tried_scene_lead_in_ = false;
   uint32_t reads_ = 0;
   uint64_t bytes_ = 0;
   uint64_t furthest_ = 0;
@@ -581,7 +636,7 @@ void run_walk(const KirinoCommercialWalkRequest &request, const KirinoCommercial
                        : SearchEffort::economical;
   const auto walked = walk_grid(
       std::span<const int64_t>(request.anchors_us, request.anchor_count), request.position_us,
-      [&](int64_t target) { return locator.probe(target); }, options);
+      [&](ProbePoint point) { return locator.probe(point); }, options);
   result = {};
   result.reason = c_reason(walked.reason);
   result.reads = locator.reads();

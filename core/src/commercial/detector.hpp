@@ -201,6 +201,13 @@ public:
     return history_.anchors(position_us, kAnchorWindowUs, out, capacity);
   }
 
+  std::vector<Silence> silences(int64_t position_us, size_t capacity) const {
+    std::lock_guard lock(mutex_);
+    auto recent = history_.in_window(position_us, kAnchorWindowUs);
+    recent = recent.last(std::min(recent.size(), capacity));
+    return {recent.begin(), recent.end()};
+  }
+
 private:
   void drop_window() {
     filled_ = 0;

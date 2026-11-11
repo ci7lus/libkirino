@@ -122,15 +122,15 @@ void mask_pid(std::vector<uint8_t> &bytes, uint16_t pid, int packet = 188) {
   }
 }
 
-int64_t nearest(const std::vector<int64_t> &values, int64_t to) {
+int64_t nearest(const std::vector<ProbeSilence> &values, int64_t to) {
   int64_t best = INT64_MAX;
-  for (int64_t v : values)
-    if (std::llabs(v - to) < std::llabs(best - to))
-      best = v;
+  for (const auto &silence : values)
+    if (std::llabs(silence.center_us - to) < std::llabs(best - to))
+      best = silence.center_us;
   return best;
 }
 
-bool has_near(const std::vector<int64_t> &values, int64_t to, int64_t within) {
+bool has_near(const std::vector<ProbeSilence> &values, int64_t to, int64_t within) {
   return !values.empty() && std::llabs(nearest(values, to) - to) <= within;
 }
 
@@ -141,7 +141,7 @@ void window_reports_audio_range_and_silences() {
   CHECK(window.has_value());
   CHECK(window->first_us >= f.at(89) - S / 2 && window->first_us <= f.at(89) + S / 2);
   CHECK(window->last_us >= f.at(92) - S / 2 && window->last_us <= f.at(92) + S / 2);
-  CHECK(has_near(window->silences_us, f.silences[2], 50'000));
+  CHECK(has_near(window->silences, f.silences[2], 50'000));
 }
 
 void window_times_follow_a_pts_wrap() {
@@ -152,14 +152,14 @@ void window_times_follow_a_pts_wrap() {
   CHECK(window.has_value());
   CHECK(std::llabs(window->first_us - f.at(104)) < S);
   CHECK(std::llabs(window->last_us - f.at(107)) < S);
-  CHECK(has_near(window->silences_us, f.silences[3], 50'000));
+  CHECK(has_near(window->silences, f.silences[3], 50'000));
   // A window across the wrap keeps times continuous.
   auto across = slice(f, 87.5, 3);
   auto crossing = decode_window(across, kSid, kAudio, f.at(89));
   CHECK(crossing.has_value());
   CHECK(std::llabs(crossing->first_us - f.at(87.5)) < S);
   CHECK(std::llabs(crossing->last_us - f.at(90.5)) < S);
-  CHECK(has_near(crossing->silences_us, f.silences[2], 50'000));
+  CHECK(has_near(crossing->silences, f.silences[2], 50'000));
 }
 
 void window_starting_mid_packet_still_decodes() {
@@ -167,7 +167,7 @@ void window_starting_mid_packet_still_decodes() {
   auto bytes = slice(f, 89, 3, 101);
   auto window = decode_window(bytes, kSid, kAudio, f.at(90));
   CHECK(window.has_value());
-  CHECK(has_near(window->silences_us, f.silences[2], 50'000));
+  CHECK(has_near(window->silences, f.silences[2], 50'000));
 }
 
 void window_without_audio_is_empty() {
@@ -185,7 +185,7 @@ void drain_recovers_the_last_decoded_silence() {
   for (double end = 89.6; end < 90.8; end += 0.005) {
     auto bytes = slice(f, 88, end - 88);
     auto window = decode_window(bytes, kSid, kAudio, f.at(90));
-    if (!window || !has_near(window->silences_us, center, 50'000))
+    if (!window || !has_near(window->silences, center, 50'000))
       continue;
     auto after = window->last_us - (center + S / 2);
     if (!tightest || after < *tightest)
@@ -200,10 +200,10 @@ void window_decodes_only_the_requested_pid() {
   auto bytes = slice(f, 89, 3);
   auto primary = decode_window(bytes, kSid, kAudio, f.at(90));
   CHECK(primary.has_value());
-  CHECK(has_near(primary->silences_us, f.silences[2], 50'000));
+  CHECK(has_near(primary->silences, f.silences[2], 50'000));
   auto second = decode_window(bytes, kSid, kSecondAudio, f.at(90));
   CHECK(second.has_value());
-  CHECK(second->silences_us.empty());
+  CHECK(second->silences.empty());
 }
 
 void window_after_a_pid_change_uses_the_first_audio() {
@@ -211,7 +211,7 @@ void window_after_a_pid_change_uses_the_first_audio() {
   auto bytes = slice(f, 89, 3);
   auto window = decode_window(bytes, kSid, 0x1abc, f.at(90));
   CHECK(window.has_value());
-  CHECK(has_near(window->silences_us, f.silences[2], 50'000));
+  CHECK(has_near(window->silences, f.silences[2], 50'000));
 }
 
 void window_with_192_byte_packets_decodes() {
@@ -219,7 +219,7 @@ void window_with_192_byte_packets_decodes() {
   auto bytes = slice(f, 89, 3);
   auto window = decode_window(bytes, kSid, kAudio, f.at(90));
   CHECK(window.has_value());
-  CHECK(has_near(window->silences_us, f.silences[2], 50'000));
+  CHECK(has_near(window->silences, f.silences[2], 50'000));
 }
 
 void window_in_a_30_mbps_stream_decodes() {
@@ -227,7 +227,7 @@ void window_in_a_30_mbps_stream_decodes() {
   auto bytes = slice(f, 89, 2);
   auto window = decode_window(bytes, kSid, kAudio, f.at(90));
   CHECK(window.has_value());
-  CHECK(has_near(window->silences_us, f.silences[2], 50'000));
+  CHECK(has_near(window->silences, f.silences[2], 50'000));
 }
 
 struct Call {
@@ -369,6 +369,86 @@ void reader_failure_is_read_failed() {
   CHECK(result.reason == KIRINO_WALK_READ_FAILED);
 }
 
+void a_short_pause_in_the_same_scene_does_not_extend_a_break() {
+  const auto &f = load("commercial-grid-scene");
+  Script source;
+  source.f = &f;
+  std::vector<int64_t> anchors{f.silences[0]};
+  auto r = request(f, anchors, f.at(31), f.byte(31));
+  r.source_length = f.byte(130);
+  r.search_effort = KIRINO_COMMERCIAL_SEARCH_THOROUGH;
+  const auto result = run(r, source);
+  CHECK(result.has_end);
+  CHECK(std::llabs(result.end_us - f.silences[1]) < 50'000);
+}
+
+void a_short_end_with_a_picture_cut_is_kept() {
+  const auto &f = load("commercial-grid-scene");
+  Script source;
+  source.f = &f;
+  std::vector<int64_t> anchors{f.silences[2]};
+  auto r = request(f, anchors, f.at(121), f.byte(121));
+  r.search_effort = KIRINO_COMMERCIAL_SEARCH_THOROUGH;
+  const auto result = run(r, source);
+  CHECK(result.has_end);
+  CHECK(std::llabs(result.end_us - f.silences[4]) < 50'000);
+}
+
+void a_short_end_with_no_decodable_video_is_kept() {
+  const auto &f = load("commercial-grid-scene");
+  Script source;
+  source.f = &f;
+  source.transform = [](auto &bytes) { mask_pid(bytes, 0x100); };
+  std::vector<int64_t> anchors{f.silences[0]};
+  auto r = request(f, anchors, f.at(31), f.byte(31));
+  r.source_length = f.byte(130);
+  r.search_effort = KIRINO_COMMERCIAL_SEARCH_THOROUGH;
+  const auto result = run(r, source);
+  CHECK(result.has_end);
+  CHECK(std::llabs(result.end_us - f.silences[2]) < 50'000);
+}
+
+void a_scene_lead_in_failure_keeps_only_current_source_evidence() {
+  const auto &f = load("commercial-grid-scene");
+  for (const auto status : {KIRINO_SOURCE_CHANGED, KIRINO_CANCELLED, KIRINO_IO_ERROR, KIRINO_OK}) {
+    Script source;
+    source.f = &f;
+    bool saw_lead_in = false;
+    source.override = [&](size_t call, uint64_t offset, size_t count, uint8_t *out,
+                          size_t *received) {
+      if (call > 0) {
+        const auto &later = source.calls[call - 1];
+        if (offset + count == later.offset &&
+            std::fabs(double(later.offset) - f.byte(120)) < 2 * f.rate) {
+          saw_lead_in = true;
+          if (status == KIRINO_OK) {
+            std::memcpy(out, f.bytes.data() + offset, count - 1);
+            *received = count - 1;
+          }
+          return status;
+        }
+      }
+      std::memcpy(out, f.bytes.data() + offset, count);
+      *received = count;
+      return KIRINO_OK;
+    };
+    std::vector<int64_t> anchors{f.silences[0]};
+    auto r = request(f, anchors, f.at(31), f.byte(31));
+    r.source_length = f.byte(130);
+    r.search_effort = KIRINO_COMMERCIAL_SEARCH_THOROUGH;
+    const auto result = run(r, source);
+    CHECK(saw_lead_in);
+    if (status == KIRINO_IO_ERROR || status == KIRINO_OK) {
+      CHECK(result.has_end);
+      CHECK(std::llabs(result.end_us - f.silences[2]) < 50'000);
+    } else {
+      CHECK(!result.has_end);
+      CHECK(result.reason ==
+            (status == KIRINO_SOURCE_CHANGED ? KIRINO_WALK_SOURCE_CHANGED : KIRINO_WALK_CANCELLED));
+    }
+  }
+}
+
 void walk_reads_only_the_predicted_windows() {
   const auto &f = base();
   Script s;
@@ -433,13 +513,13 @@ void window_ending_in_a_silence_reports_where_it_began() {
       open = window;
   }
   CHECK(open.has_value());
-  CHECK(!has_near(open->silences_us, f.silences[2], 600'000));
+  CHECK(!has_near(open->silences, f.silences[2], 600'000));
   CHECK(std::llabs(*open->open_silence_start_us - (f.silences[2] - S / 2)) < 50'000);
   // A window past the end of the silence has closed it.
   auto closed = decode_window(slice(f, 88, 4), kSid, kAudio, f.at(90));
   CHECK(closed.has_value());
   CHECK(!closed->open_silence_start_us);
-  CHECK(has_near(closed->silences_us, f.silences[2], 50'000));
+  CHECK(has_near(closed->silences, f.silences[2], 50'000));
 }
 
 void a_window_ending_in_a_silence_is_read_once_more() {
@@ -469,7 +549,7 @@ void a_window_ending_in_a_silence_is_read_once_more() {
   auto window = decode_window(held, kSid, kAudio, f.silences[2]);
   CHECK(window.has_value());
   CHECK(window->open_silence_start_us.has_value());
-  CHECK(!has_near(window->silences_us, f.silences[2], 600'000));
+  CHECK(!has_near(window->silences, f.silences[2], 600'000));
   CHECK(window->last_us + 100'000 >= f.silences[2]);
   CHECK(s.calls[1].offset >= first.offset + first.count);
   // The retry window starts 0.2 s before the silence, so it ends a window later.
@@ -568,7 +648,7 @@ void a_head_silence_is_not_reported_as_a_silence() {
   const auto &f = base();
   auto window = decode_window(slice(f, 90.2, 2), kSid, kAudio, f.at(91.2));
   CHECK(window.has_value());
-  CHECK(window->silences_us.empty());
+  CHECK(window->silences.empty());
   CHECK(window->open_head_end_us.has_value());
   CHECK(std::llabs(*window->open_head_end_us - (f.silences[2] + S / 2)) < 50'000);
   CHECK(!window->open_silence_start_us);
@@ -634,7 +714,7 @@ void a_window_inside_a_silence_uses_the_tail_rule() {
   CHECK(window.has_value());
   CHECK(window->open_silence_start_us.has_value());
   CHECK(!window->open_head_end_us);
-  CHECK(window->silences_us.empty());
+  CHECK(window->silences.empty());
   // Over 0.6 s past the start of the silence, and still covered by the audio.
   const int64_t target = *window->open_silence_start_us + 700'000;
   CHECK(window->first_us <= target && target <= window->last_us + 100'000);
@@ -678,9 +758,9 @@ void the_next_anchor_is_the_true_center_after_a_head_retry() {
   };
   const auto cut = decoded(s.calls[0].offset), whole = decoded(s.calls[1].offset);
   CHECK(cut.open_head_end_us.has_value());
-  CHECK(cut.silences_us.empty());
-  CHECK(has_near(whole.silences_us, f.silences[2], 50'000));
-  const int64_t center = nearest(whole.silences_us, f.silences[2]);
+  CHECK(cut.silences.empty());
+  CHECK(has_near(whole.silences, f.silences[2], 50'000));
+  const int64_t center = nearest(whole.silences, f.silences[2]);
   // The next target is 30 s after the true center, whatever the byte estimate.
   const auto middle = [](const WindowResult &w) {
     return w.first_us + (w.last_us - w.first_us) / 2;
@@ -1055,7 +1135,7 @@ void a_silence_near_an_uncovered_target_is_a_hit() {
   auto window = decode_window(probe_bytes(*cut), kSid, kAudio, target);
   CHECK(window.has_value());
   CHECK(target > window->last_us + 100'000);
-  CHECK(has_near(window->silences_us, silence_end - 200'000, 50'000));
+  CHECK(has_near(window->silences, silence_end - 200'000, 50'000));
   Script s;
   s.f = &f;
   const uint64_t limit = *cut;
@@ -1177,6 +1257,10 @@ int main() {
   RUN(source_change_and_cancel_are_not_retried);
   RUN(reader_failure_is_read_failed);
   RUN(walk_reads_only_the_predicted_windows);
+  RUN(a_short_pause_in_the_same_scene_does_not_extend_a_break);
+  RUN(a_short_end_with_a_picture_cut_is_kept);
+  RUN(a_short_end_with_no_decodable_video_is_kept);
+  RUN(a_scene_lead_in_failure_keeps_only_current_source_evidence);
   RUN(walk_corrects_a_wrong_byte_prediction);
   RUN(a_low_rate_estimate_still_reaches_the_last_silence);
   RUN(window_ending_in_a_silence_reports_where_it_began);

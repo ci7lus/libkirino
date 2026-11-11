@@ -8,11 +8,13 @@ extern "C" {
 
 typedef struct KirinoMMTApplicationData KirinoMMTApplicationData;
 typedef struct KirinoMMTApplicationPage KirinoMMTApplicationPage;
+typedef struct KirinoMMTApplicationResource KirinoMMTApplicationResource;
 
 typedef struct {
   size_t max_history;        /* Zero selects 64 changes. */
   size_t max_retained_bytes; /* Zero selects 8 MiB, including retained pages.
                                Must cover the collector and a one-change page. */
+  size_t max_resource_bytes; /* Zero selects 32 MiB for published files and their handles. */
 } KirinoMMTApplicationLimits;
 
 typedef struct {
@@ -90,17 +92,57 @@ typedef struct {
 } KirinoMMTApplicationRouteView;
 
 typedef struct {
+  uint64_t collector_id, request_revision;
+  KirinoObservationID observation;
+  KirinoServiceID service;
+  uint64_t dt_incarnation, directory_incarnation;
+  size_t directory_index;
+} KirinoMMTApplicationResourceScope;
+
+typedef struct {
+  KirinoMMTApplicationResourceScope scope;
+  KirinoBytesView base_directory;
+} KirinoMMTApplicationDirectoryView;
+
+typedef struct {
+  KirinoMMTApplicationResourceScope scope;
+  uint64_t file_incarnation;
+} KirinoMMTApplicationResourceReceipt;
+
+typedef struct {
+  KirinoMMTApplicationResourceReceipt receipt;
+  KirinoBytesView content_type, body;
+} KirinoMMTApplicationResourceView;
+
+typedef enum {
+  KIRINO_MMT_APPLICATION_RESOURCE_PENDING,
+  KIRINO_MMT_APPLICATION_RESOURCE_ABSENT,
+  KIRINO_MMT_APPLICATION_RESOURCE_STALE,
+  KIRINO_MMT_APPLICATION_RESOURCE_LIMITED,
+  KIRINO_MMT_APPLICATION_RESOURCE_AVAILABLE
+} KirinoMMTApplicationResourceStatus;
+
+typedef struct {
+  KirinoMMTApplicationResourceStatus status;
+  KirinoMMTApplicationResource *resource; /* Owned when AVAILABLE. */
+} KirinoMMTApplicationResourceResult;
+
+typedef struct {
   KirinoServiceID service; /* The requested service; zero after detach. */
   bool has_route, has_ait;
   KirinoMMTApplicationRouteView route;
   KirinoMMTApplicationReceipt receipt;
   const KirinoMMTApplicationView *applications;
   size_t application_count;
+  const KirinoMMTApplicationDirectoryView *directories;
+  size_t directory_count;
+  KirinoStatus resource_status; /* Resource acquisition limit or failure, independent of AIT. */
 } KirinoMMTApplicationStateView;
 
 typedef enum {
   KIRINO_MMT_APPLICATION_ROUTE,
-  KIRINO_MMT_APPLICATION_AIT
+  KIRINO_MMT_APPLICATION_AIT,
+  KIRINO_MMT_APPLICATION_DIRECTORY
 } KirinoMMTApplicationChangeKind;
 
 typedef struct {
@@ -167,6 +209,28 @@ const KirinoMMTApplicationPageView *
 kirino_mmt_application_page_view(const KirinoMMTApplicationPage *);
 void kirino_mmt_application_page_retain(KirinoMMTApplicationPage *);
 void kirino_mmt_application_page_release(KirinoMMTApplicationPage *);
+
+/* Path is a UTF-8, query-free path relative to the scope's base directory.
+ * A valid request returns OK and a resource status. Handles own their views
+ * until release even when a later request with the same scope returns STALE. */
+KirinoStatus kirino_mmt_application_data_resource(KirinoMMTApplicationData *,
+                                                  const KirinoMMTApplicationResourceScope *,
+                                                  const uint8_t *path, size_t path_size,
+                                                  KirinoMMTApplicationResourceResult *);
+bool kirino_mmt_application_data_is_resource_current(const KirinoMMTApplicationData *,
+                                                     const KirinoMMTApplicationResourceReceipt *);
+const KirinoMMTApplicationResourceView *
+kirino_mmt_application_resource_view(const KirinoMMTApplicationResource *);
+void kirino_mmt_application_resource_retain(KirinoMMTApplicationResource *);
+void kirino_mmt_application_resource_release(KirinoMMTApplicationResource *);
+
+/* One coalescible wake signal per collector. It can run on an input or
+ * resource worker thread. The callback must only signal a reader and must
+ * return without calling into this collector. Unregistering waits for any
+ * callback in progress, after which its context may be freed. */
+typedef void (*KirinoMMTApplicationWake)(void *context);
+void kirino_mmt_application_data_set_wake(KirinoMMTApplicationData *, KirinoMMTApplicationWake,
+                                          void *context);
 
 #ifdef __cplusplus
 }

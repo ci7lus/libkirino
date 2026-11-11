@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "kirino/mmt_application_data.h"
+#include "mmt/application_resources.hpp"
 #include "mmt/application_signalling.hpp"
 #include "storage/retained_budget.hpp"
 #include <atomic>
@@ -20,11 +21,22 @@ struct KirinoMMTApplicationPage {
   std::shared_ptr<const kirino::mmt::ApplicationTable> baseline;
   std::unique_ptr<KirinoMMTApplicationChangeView[]> changes;
   std::unique_ptr<std::shared_ptr<const kirino::mmt::ApplicationTable>[]> tables;
+  std::shared_ptr<const kirino::mmt::ApplicationDirectories> baseline_directories;
+  std::unique_ptr<std::shared_ptr<const kirino::mmt::ApplicationDirectories>[]> directories;
+};
+
+struct KirinoMMTApplicationResource {
+  std::atomic<size_t> references{1};
+  kirino::storage::RetainedLease lease;
+  KirinoMMTApplicationResourceView view{};
+  std::string content_type;
+  std::vector<uint8_t> body;
 };
 
 struct KirinoMMTApplicationData final : kirino::mmt::ApplicationSink {
   std::atomic<size_t> references{1};
   explicit KirinoMMTApplicationData(KirinoMMTApplicationLimits);
+  ~KirinoMMTApplicationData() override;
 
   KirinoStatus attach(const kirino::analysis::MMTState *, KirinoObservationID, KirinoServiceID);
   void detach() noexcept;
@@ -32,14 +44,26 @@ struct KirinoMMTApplicationData final : kirino::mmt::ApplicationSink {
   void invalidate(KirinoStatus) noexcept;
   KirinoStatus read(const KirinoMMTApplicationCursor *, KirinoMMTApplicationPage **) const;
   bool is_current(const KirinoMMTApplicationReceipt &) const noexcept;
+  KirinoStatus read_resource(const KirinoMMTApplicationResourceScope &, std::string_view,
+                             KirinoMMTApplicationResourceResult &) const;
+  bool is_current(const KirinoMMTApplicationResourceReceipt &) const noexcept;
+  void set_wake(KirinoMMTApplicationWake, void *) noexcept;
 
   void on_application_route(const std::optional<kirino::mmt::ApplicationRoute> &) noexcept override;
   bool on_mh_ait(const kirino::mmt::MhAit &) noexcept override;
+  aribtlv::storage::Resource application_data_storage() const noexcept override;
+  void on_data_directory(const aribtlv::DataDirectoryTable &, size_t) noexcept override;
+  void on_data_management(const aribtlv::DataAssetManagementTable &, size_t) noexcept override;
+  void on_data_unit(aribtlv::DataUnit &&) noexcept override;
+  void on_application_data_loss(KirinoStatus) noexcept override;
 
 private:
+  friend class kirino::mmt::ApplicationResources;
+
   struct Change {
     KirinoMMTApplicationChangeView view{};
     std::shared_ptr<const kirino::mmt::ApplicationTable> table;
+    std::shared_ptr<const kirino::mmt::ApplicationDirectories> directories;
   };
 
   const uint64_t id_;
@@ -59,7 +83,14 @@ private:
   size_t first_ = 0, count_ = 0;
   uint64_t evicted_through_ = 0, lost_at_ = 0;
   KirinoStatus loss_status_ = KIRINO_OK;
+  mutable std::mutex wake_mutex_;
+  KirinoMMTApplicationWake wake_ = nullptr;
+  void *wake_context_ = nullptr;
+  std::unique_ptr<kirino::mmt::ApplicationResources> resources_;
 
+  void signal_update() const noexcept;
+  bool accepts_resource_input() const noexcept;
+  template <class T, class... Args> void enqueue_resource(T &&, Args...) noexcept;
   KirinoMMTApplicationStateView state() const noexcept;
   void publish(KirinoMMTApplicationChangeKind) noexcept;
   void evict() noexcept;

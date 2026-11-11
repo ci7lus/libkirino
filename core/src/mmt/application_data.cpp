@@ -11,8 +11,9 @@ constexpr size_t shared_control_bytes = 2 * sizeof(void *);
 constexpr size_t default_history = 64;
 constexpr size_t default_bytes = 8 * 1024 * 1024;
 constexpr size_t page_bytes = sizeof(KirinoMMTApplicationPage);
-constexpr size_t page_change_bytes =
-    sizeof(KirinoMMTApplicationChangeView) + sizeof(std::shared_ptr<const ApplicationTable>);
+constexpr size_t page_change_bytes = sizeof(KirinoMMTApplicationChangeView) +
+                                     sizeof(std::shared_ptr<const ApplicationTable>) +
+                                     sizeof(std::shared_ptr<const ApplicationDirectories>);
 constexpr size_t minimum_change_page_bytes = page_bytes + page_change_bytes;
 
 uint64_t next_collector_id() {
@@ -178,12 +179,15 @@ KirinoMMTApplicationData::KirinoMMTApplicationData(KirinoMMTApplicationLimits li
   if (budget_->available() < minimum_change_page_bytes)
     throw api::Error{KIRINO_LIMIT};
   history_ = std::make_unique<Change[]>(history_limit_);
+  resources_ = std::make_unique<ApplicationResources>(*this, limits.max_resource_bytes);
 }
+
+KirinoMMTApplicationData::~KirinoMMTApplicationData() { resources_->stop(); }
 
 KirinoStatus KirinoMMTApplicationData::attach(const analysis::MMTState *owner,
                                               KirinoObservationID observation,
                                               KirinoServiceID service) {
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
   if (owner_ && owner_ != owner)
     return KIRINO_INVALID_DATA;
   if (owner_ == owner && equal(service_, service))
@@ -193,28 +197,36 @@ KirinoStatus KirinoMMTApplicationData::attach(const analysis::MMTState *owner,
   service_ = service;
   ++request_;
   reset(KIRINO_OK);
+  lock.unlock();
+  signal_update();
   return KIRINO_OK;
 }
 
 void KirinoMMTApplicationData::detach() noexcept {
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
   owner_ = nullptr;
   service_ = {};
   ++request_;
   reset(KIRINO_CANCELLED);
+  lock.unlock();
+  signal_update();
 }
 
 void KirinoMMTApplicationData::begin_epoch(KirinoObservationID observation) noexcept {
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
   observation_ = observation;
   reset(KIRINO_OK);
+  lock.unlock();
+  signal_update();
 }
 
 void KirinoMMTApplicationData::invalidate(KirinoStatus status) noexcept {
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
   route_.reset();
   dt_incarnation_ = 0;
   lose_publication(status);
+  lock.unlock();
+  signal_update();
 }
 
 KirinoMMTApplicationStateView KirinoMMTApplicationData::state() const noexcept {
@@ -236,7 +248,13 @@ KirinoMMTApplicationStateView KirinoMMTApplicationData::state() const noexcept {
     view.receipt = table_->receipt;
     view.applications = table_->applications(view.route.has_dt_packet);
     view.application_count = table_->count;
+    if (table_->dt_rows.items)
+      if (const auto &directories = resources_->directories()) {
+        view.directories = directories->views.data();
+        view.directory_count = directories->views.size();
+      }
   }
+  view.resource_status = resources_->status();
   return view;
 }
 
@@ -251,7 +269,10 @@ void KirinoMMTApplicationData::evict() noexcept {
 void KirinoMMTApplicationData::publish(KirinoMMTApplicationChangeKind kind) noexcept {
   if (count_ == history_limit_)
     evict();
-  history_[(first_ + count_) % history_limit_] = {{kind, ++sequence_, state()}, table_};
+  ++sequence_;
+  const auto view = state();
+  history_[(first_ + count_) % history_limit_] = {
+      {kind, sequence_, view}, table_, view.directory_count ? resources_->directories() : nullptr};
   ++count_;
 }
 
@@ -259,6 +280,7 @@ void KirinoMMTApplicationData::reset(KirinoStatus status) noexcept {
   route_.reset();
   dt_incarnation_ = 0;
   table_.reset();
+  resources_->reset();
   while (count_)
     evict();
   evicted_through_ = sequence_;
@@ -268,6 +290,7 @@ void KirinoMMTApplicationData::reset(KirinoStatus status) noexcept {
 
 void KirinoMMTApplicationData::lose_publication(KirinoStatus status) noexcept {
   table_.reset();
+  resources_->reset();
   while (count_)
     evict();
   lost_at_ = ++sequence_;
@@ -276,7 +299,7 @@ void KirinoMMTApplicationData::lose_publication(KirinoStatus status) noexcept {
 
 void KirinoMMTApplicationData::on_application_route(
     const std::optional<ApplicationRoute> &next) noexcept {
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
   if (!owner_ || route_ == next)
     return;
   const bool same_source = route_ && next && route_->same_ait_source(*next);
@@ -284,16 +307,22 @@ void KirinoMMTApplicationData::on_application_route(
     table_.reset();
     status_ = KIRINO_OK;
   }
+  const auto previous_dt = dt_incarnation_;
   if (!next || !next->dt_packet)
     dt_incarnation_ = 0;
-  else if (!same_source || route_->dt_packet != next->dt_packet)
+  else if (!same_source || route_->dt_packet != next->dt_packet ||
+           route_->data_generation != next->data_generation)
     dt_incarnation_ = sequence_ + 1;
+  if (dt_incarnation_ != previous_dt)
+    resources_->reset();
   route_ = next;
   publish(KIRINO_MMT_APPLICATION_ROUTE);
+  lock.unlock();
+  signal_update();
 }
 
 bool KirinoMMTApplicationData::on_mh_ait(const MhAit &ait) noexcept {
-  std::lock_guard lock(mutex_);
+  std::unique_lock lock(mutex_);
   if (!owner_ || !route_)
     return false;
 
@@ -314,11 +343,15 @@ bool KirinoMMTApplicationData::on_mh_ait(const MhAit &ait) noexcept {
   });
   if (status != KIRINO_OK) {
     lose_publication(status);
-    return false;
+  } else {
+    if (!table_->dt_rows.items)
+      resources_->reset();
+    status_ = KIRINO_OK;
+    publish(KIRINO_MMT_APPLICATION_AIT);
   }
-  status_ = KIRINO_OK;
-  publish(KIRINO_MMT_APPLICATION_AIT);
-  return true;
+  lock.unlock();
+  signal_update();
+  return status == KIRINO_OK;
 }
 
 KirinoStatus KirinoMMTApplicationData::read(const KirinoMMTApplicationCursor *cursor,
@@ -369,13 +402,17 @@ KirinoStatus KirinoMMTApplicationData::read(const KirinoMMTApplicationCursor *cu
   if (!cursor) {
     page->view.baseline = state();
     page->baseline = table_;
+    if (page->view.baseline.directory_count)
+      page->baseline_directories = resources_->directories();
   } else if (count) {
     page->changes = std::make_unique<KirinoMMTApplicationChangeView[]>(count);
     page->tables = std::make_unique<std::shared_ptr<const ApplicationTable>[]>(count);
+    page->directories = std::make_unique<std::shared_ptr<const ApplicationDirectories>[]>(count);
     for (size_t i = 0; i < count; ++i) {
       const auto &entry = history_[(first_ + offset + i) % history_limit_];
       page->changes[i] = entry.view;
       page->tables[i] = entry.table;
+      page->directories[i] = entry.directories;
     }
     page->view.changes = page->changes.get();
     page->view.change_count = count;
@@ -393,4 +430,82 @@ bool KirinoMMTApplicationData::is_current(
   return r.collector_id == receipt.collector_id && r.request_revision == receipt.request_revision &&
          equal(r.observation, receipt.observation) && equal(r.service, receipt.service) &&
          r.ait_incarnation == receipt.ait_incarnation && r.wire_version == receipt.wire_version;
+}
+
+void KirinoMMTApplicationData::set_wake(KirinoMMTApplicationWake callback, void *context) noexcept {
+  std::lock_guard lock(wake_mutex_);
+  wake_ = callback;
+  wake_context_ = context;
+}
+
+void KirinoMMTApplicationData::signal_update() const noexcept {
+  std::lock_guard lock(wake_mutex_);
+  if (wake_)
+    wake_(wake_context_);
+}
+
+aribtlv::storage::Resource KirinoMMTApplicationData::application_data_storage() const noexcept {
+  return resources_->storage();
+}
+
+bool KirinoMMTApplicationData::accepts_resource_input() const noexcept {
+  return dt_incarnation_ && (!table_ || table_->dt_rows.items);
+}
+
+template <class T, class... Args>
+void KirinoMMTApplicationData::enqueue_resource(T &&value, Args... args) noexcept {
+  std::unique_lock lock(mutex_);
+  if (!accepts_resource_input())
+    return;
+  const auto sequence = sequence_;
+  const auto status = api::boundary([&] {
+    resources_->enqueue(std::forward<T>(value), args...);
+    return KIRINO_OK;
+  });
+  if (status != KIRINO_OK)
+    resources_->lose(status);
+  const bool changed = sequence != sequence_;
+  lock.unlock();
+  if (changed)
+    signal_update();
+}
+
+void KirinoMMTApplicationData::on_data_directory(const aribtlv::DataDirectoryTable &table,
+                                                 size_t size) noexcept {
+  enqueue_resource(table, size);
+}
+
+void KirinoMMTApplicationData::on_data_management(const aribtlv::DataAssetManagementTable &table,
+                                                  size_t size) noexcept {
+  enqueue_resource(table, size);
+}
+
+void KirinoMMTApplicationData::on_data_unit(aribtlv::DataUnit &&unit) noexcept {
+  enqueue_resource(std::move(unit));
+}
+
+void KirinoMMTApplicationData::on_application_data_loss(KirinoStatus status) noexcept {
+  std::unique_lock lock(mutex_);
+  if (!accepts_resource_input())
+    return;
+  const auto sequence = sequence_;
+  resources_->lose(status);
+  const bool changed = sequence != sequence_;
+  lock.unlock();
+  if (changed)
+    signal_update();
+}
+
+KirinoStatus
+KirinoMMTApplicationData::read_resource(const KirinoMMTApplicationResourceScope &scope,
+                                        std::string_view path,
+                                        KirinoMMTApplicationResourceResult &out) const {
+  std::lock_guard lock(mutex_);
+  return resources_->read(scope, path, out);
+}
+
+bool KirinoMMTApplicationData::is_current(
+    const KirinoMMTApplicationResourceReceipt &receipt) const noexcept {
+  std::lock_guard lock(mutex_);
+  return resources_->is_current(receipt);
 }

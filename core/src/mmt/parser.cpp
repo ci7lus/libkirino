@@ -21,6 +21,20 @@ void require(KirinoStatus status) {
     throw api::Error{status};
 }
 
+aribtlv::TransportContext provider_context(const ContextKey &context) {
+  if (const auto cid = std::get_if<HcfbContext>(&context))
+    return aribtlv::HcfbContext{cid->cid};
+  const auto &flow = std::get<OrdinaryUdpContext>(context).flow;
+  return aribtlv::OrdinaryUdpContext{aribtlv::UdpFlow{
+      flow.ip_version, flow.source, flow.destination, flow.source_port, flow.destination_port}};
+}
+
+bool same_declaration(const aribtlv::ProductApplicationRoute &a,
+                      const aribtlv::ProductApplicationRoute &b) noexcept {
+  return a.ait_packet_id == b.ait_packet_id && a.dt_message_flag == b.dt_message_flag &&
+         a.dt_packet_id == b.dt_packet_id && a.document_resolution == b.document_resolution;
+}
+
 KirinoTime time(aribtlv::Timestamp value, uint64_t epoch) {
   if (!value.timescale || value.timescale > INT32_MAX)
     throw api::Error{KIRINO_INVALID_DATA};
@@ -75,6 +89,7 @@ struct Parser::Impl final : aribtlv::Sink {
   struct ApplicationMpt {
     uint8_t version;
     std::optional<aribtlv::ProductApplicationRoute> declaration;
+    std::optional<aribtlv::ProductApplicationDataSelection> data;
   };
 
   struct Slot {
@@ -154,6 +169,7 @@ struct Parser::Impl final : aribtlv::Sink {
   KirinoServiceID application_service{};
   std::optional<ApplicationRoute> application_route;
   std::optional<uint8_t> ait_version;
+  uint64_t active_data_generation = 0;
 
   static std::shared_ptr<ParserStorage> make_storage(Budget &budget) {
     std::shared_ptr<ParserStorage> result;
@@ -230,28 +246,41 @@ struct Parser::Impl final : aribtlv::Sink {
       provider->setApplicationSignalling(true, std::nullopt);
   }
 
-  void publish_application_route(std::optional<ApplicationRoute> next) {
-    if (application_route == next)
-      return;
-    if (!application_route || !next || !application_route->same_ait_source(*next)) {
+  void publish_application_route(std::optional<ApplicationRoute> next,
+                                 const aribtlv::ProductApplicationDataSelection *data = nullptr) {
+    const bool same_ait = application_route && next && application_route->same_ait_source(*next);
+    if (!same_ait && (application_route || next)) {
       ait_version.reset();
       if (provider) {
         provider->setApplicationSignalling(application_sink != nullptr, std::nullopt);
-        if (next) {
-          aribtlv::TransportContext context;
-          if (const auto cid = std::get_if<HcfbContext>(&next->context)) {
-            context = aribtlv::HcfbContext{cid->cid};
-          } else {
-            const auto &flow = std::get<OrdinaryUdpContext>(next->context).flow;
-            context = aribtlv::OrdinaryUdpContext{
-                aribtlv::UdpFlow{flow.ip_version, flow.source, flow.destination, flow.source_port,
-                                 flow.destination_port}};
-          }
+        if (next)
           provider->setApplicationSignalling(
-              true, aribtlv::ApplicationSignallingSource{context, next->ait_packet});
-        }
+              true, aribtlv::ApplicationSignallingSource{provider_context(next->context),
+                                                         next->ait_packet});
       }
     }
+    const auto generation = data && next && next->dt_packet ? data->mpt_generation : 0;
+    if (provider && (active_data_generation != generation || (!same_ait && generation))) {
+      provider->setApplicationData(std::nullopt);
+      active_data_generation = 0;
+      if (generation) {
+        const auto status = api::boundary([&] {
+          const auto payloads = application_sink->application_data_storage();
+          aribtlv::storage::Scope allocation(payloads);
+          return provider->setApplicationData(*data, payloads) ? KIRINO_OK : KIRINO_INVALID_DATA;
+        });
+        if (status == KIRINO_OK)
+          active_data_generation = generation;
+      }
+    }
+    if (next && next->dt_packet) {
+      if (active_data_generation)
+        next->data_generation = active_data_generation;
+      else
+        next->dt_packet.reset();
+    }
+    if (application_route == next)
+      return;
     application_route = std::move(next);
     if (application_sink)
       application_sink->on_application_route(application_route);
@@ -261,11 +290,11 @@ struct Parser::Impl final : aribtlv::Sink {
     if (!application_sink)
       return;
     std::optional<ApplicationRoute> next;
+    const aribtlv::ProductApplicationDataSelection *data = nullptr;
     const auto current = metadata.snapshot();
     if (current && current->inventory) {
       const auto &services = current->inventory->services;
-      const auto declaration =
-          [&](const Inventory::Service &service) -> const aribtlv::ProductApplicationRoute * {
+      const auto evidence = [&](const Inventory::Service &service) -> const ApplicationMpt * {
         if (!service.mpt_acquired)
           return nullptr;
         const auto slot = std::find_if(bank.begin(), bank.end(), [&](const auto &entry) {
@@ -276,31 +305,36 @@ struct Parser::Impl final : aribtlv::Sink {
         });
         if (slot == bank.end() || !slot->application || !slot->application->declaration)
           return nullptr;
-        return &*slot->application->declaration;
+        return &*slot->application;
       };
       const auto service = std::find_if(services.begin(), services.end(), [&](const auto &entry) {
         return entry.id.value == application_service.value;
       });
       if (service != services.end())
-        if (const auto app = declaration(*service)) {
+        if (const auto app = evidence(*service)) {
           const bool shared_ait =
               std::any_of(services.begin(), services.end(), [&](const auto &other) {
                 if (&other == &*service || other.transport.context != service->transport.context)
                   return false;
-                const auto route = declaration(other);
-                return route && route->ait_packet_id == app->ait_packet_id;
+                const auto route = evidence(other);
+                return route &&
+                       route->declaration->ait_packet_id == app->declaration->ait_packet_id;
               });
-          if (!shared_ait)
+          if (!shared_ait) {
+            const auto &route = *app->declaration;
             next = ApplicationRoute{service->id,
                                     service->transport.context,
                                     route_generation(current.get(), service->transport.context),
-                                    app->ait_packet_id,
-                                    app->dt_message_flag,
-                                    app->dt_packet_id,
-                                    app->document_resolution};
+                                    route.ait_packet_id,
+                                    route.dt_message_flag,
+                                    route.dt_packet_id,
+                                    route.document_resolution};
+            if (app->data)
+              data = &*app->data;
+          }
         }
     }
-    publish_application_route(std::move(next));
+    publish_application_route(std::move(next), data);
   }
 
   void set_application_sink(ApplicationSink *sink, KirinoServiceID service) noexcept {
@@ -335,6 +369,51 @@ struct Parser::Impl final : aribtlv::Sink {
       ait_version = table->version;
     else
       ait_version.reset();
+  }
+
+  bool accepts_application_data(const aribtlv::TransportContext &context,
+                                std::optional<uint64_t> generation) const {
+    return application_sink && application_route && active_data_generation &&
+           generation == active_data_generation &&
+           from_provider(context) == application_route->context;
+  }
+
+  void onDataDirectoryTable(const aribtlv::DataDirectoryTable &table) override {
+    if (accepts_application_data(table.context, table.product_data_generation))
+      application_sink->on_data_directory(table, table.section_size);
+  }
+
+  void onDataAssetManagementTable(const aribtlv::DataAssetManagementTable &table) override {
+    if (accepts_application_data(table.context, table.product_data_generation))
+      application_sink->on_data_management(table, table.section_size);
+  }
+
+  void onDataUnit(aribtlv::DataUnit &&unit) override {
+    if (accepts_application_data(unit.context, unit.product_data_generation))
+      application_sink->on_data_unit(std::move(unit));
+  }
+
+  void onApplicationDataLoss(const aribtlv::ApplicationDataLoss &loss) override {
+    if (!accepts_application_data(loss.context, loss.product_data_generation))
+      return;
+    const bool retired = loss.reason == aribtlv::ApplicationDataLossReason::RouteRetired;
+    if (retired) {
+      active_data_generation = 0;
+      for (auto &slot : bank) {
+        if (slot.application && slot.application->data &&
+            slot.application->data->mpt_generation == loss.product_data_generation)
+          slot.application->data.reset();
+      }
+    }
+    application_sink->on_application_data_loss(retired ? KIRINO_OK : KIRINO_LIMIT);
+  }
+
+  void onInputResynchronized(uint64_t) override {
+    if (!application_sink)
+      return;
+    publish_application_route(std::nullopt);
+    for (auto &slot : bank)
+      slot.application.reset();
   }
 
   void check_cancelled() const {
@@ -1037,10 +1116,29 @@ struct Parser::Impl final : aribtlv::Sink {
         if (application_sink && service.mpt_source_packet == snapshot.source_packet_id &&
             service.mpt_route_generation == generation) {
           const auto slot = unchanged ? old : find_slot();
-          if (slot != bank.end() &&
-              (!slot->application || slot->application->version != snapshot.version))
-            slot->application =
-                ApplicationMpt{snapshot.version, snapshot.product_application_route};
+          if (slot != bank.end()) {
+            if (!slot->application || slot->application->version != snapshot.version)
+              slot->application =
+                  ApplicationMpt{snapshot.version, snapshot.product_application_route, {}};
+            auto &app = *slot->application;
+            if (service.id.value == application_service.value &&
+                snapshot.product_data_mpt_generation && app.declaration &&
+                app.declaration->dt_packet_id && snapshot.product_application_route &&
+                same_declaration(*app.declaration, *snapshot.product_application_route)) {
+              if (app.data && app.data->assets == snapshot.data_assets) {
+                app.data->mpt_generation = *snapshot.product_data_mpt_generation;
+              } else if (!app.data) {
+                (void)api::boundary([&] {
+                  aribtlv::storage::Scope allocation(application_sink->application_data_storage());
+                  app.data = aribtlv::ProductApplicationDataSelection{
+                      {snapshot.context, *app.declaration->dt_packet_id},
+                      *snapshot.product_data_mpt_generation,
+                      snapshot.data_assets};
+                  return KIRINO_OK;
+                });
+              }
+            }
+          }
         }
         refresh_application_route();
         const auto status = metadata.accept(snapshot, service.id);

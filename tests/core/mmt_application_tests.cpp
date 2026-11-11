@@ -2,10 +2,12 @@
 #include "check.hpp"
 #include "kirino/mmt_application_data.h"
 #include "mmt_application_fixture.hpp"
+#include <chrono>
 #include <future>
 #include <iostream>
 #include <memory>
 #include <string_view>
+#include <thread>
 
 namespace {
 using namespace mmt_application_fixture;
@@ -15,6 +17,8 @@ using Data =
     std::unique_ptr<KirinoMMTApplicationData, decltype(&kirino_mmt_application_data_release)>;
 using Page =
     std::unique_ptr<KirinoMMTApplicationPage, decltype(&kirino_mmt_application_page_release)>;
+using Resource = std::unique_ptr<KirinoMMTApplicationResource,
+                                 decltype(&kirino_mmt_application_resource_release)>;
 
 Data create(KirinoMMTApplicationLimits limits = {}) {
   KirinoMMTApplicationData *out = nullptr;
@@ -547,6 +551,189 @@ void concurrent_reader_observes_owned_pages_during_feed() {
   reader.get();
   CHECK_EQ(view(read(data)).baseline.receipt.wire_version, 0u);
 }
+
+template <class Ready> auto await_resource_update(Ready ready) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  auto result = ready();
+  while (!result && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    result = ready();
+  }
+  CHECK(result);
+  return result;
+}
+
+Resource lookup(Data &data, const KirinoMMTApplicationResourceScope &scope, std::string_view path,
+                KirinoMMTApplicationResourceStatus *status = nullptr) {
+  KirinoMMTApplicationResourceResult out{};
+  CHECK_EQ(kirino_mmt_application_data_resource(data.get(), &scope,
+                                                reinterpret_cast<const uint8_t *>(path.data()),
+                                                path.size(), &out),
+           KIRINO_OK);
+  CHECK_EQ(out.resource != nullptr, out.status == KIRINO_MMT_APPLICATION_RESOURCE_AVAILABLE);
+  if (status)
+    *status = out.status;
+  return {out.resource, kirino_mmt_application_resource_release};
+}
+
+Page await_directory(Data &data, size_t count = 1) {
+  return await_resource_update([&]() -> Page {
+    auto page = read(data);
+    if (view(page).baseline.directory_count != count)
+      page.reset();
+    return page;
+  });
+}
+
+void attach_type1(Input &input, Data &data) {
+  input.attach(data);
+  input.feed(signal(2,
+                    mpt(declaration(ait_packet, dt_packet), 9, service_package,
+                        {{data_packet, data_tag}, {other_asset_packet, other_asset_tag}}),
+                    mpt_packet));
+  input.table(1, 1, true);
+}
+
+void type1_resources_are_owned_and_retire_with_the_route() {
+  Input input;
+  auto data = create();
+  attach_type1(input, data);
+  input.feed(signal(1, ddmt(), dt_packet));
+  CHECK_EQ(view(read(data)).baseline.directory_count, 0u);
+
+  Bytes wire;
+  append_resources(wire, data_packet, data_tag, dt_packet, 2, html);
+  append_resources(wire, other_asset_packet, other_asset_tag, dt_packet, 3, "other asset", 4);
+  input.feed(std::move(wire));
+  const auto directory = await_directory(data);
+  const auto &state = view(directory).baseline;
+  CHECK_EQ(state.directory_count, 1u);
+  CHECK_EQ(string(state.directories[0].base_directory), base_directory);
+  const auto scope = state.directories[0].scope;
+  const auto page = await_resource_update([&] { return lookup(data, scope, "ui/INDEX.HTML"); });
+  const auto style = await_resource_update([&] { return lookup(data, scope, "ui/theme.css"); });
+  const auto &html_view = *kirino_mmt_application_resource_view(page.get());
+  CHECK_EQ(string(html_view.body), html);
+  CHECK_EQ(string(html_view.content_type), "text/html");
+  const auto &css_view = *kirino_mmt_application_resource_view(style.get());
+  CHECK_EQ(string(css_view.body), css);
+  CHECK_EQ(string(css_view.content_type), "text/css");
+  CHECK(kirino_mmt_application_data_is_resource_current(data.get(), &html_view.receipt));
+  KirinoMMTApplicationResourceStatus status{};
+  CHECK(!lookup(data, scope, "ui/missing.css", &status));
+  CHECK_EQ(status, KIRINO_MMT_APPLICATION_RESOURCE_ABSENT);
+
+  input.route({}, 10);
+  input.table(2, 2);
+  CHECK(!lookup(data, scope, broadcast_path, &status));
+  CHECK_EQ(status, KIRINO_MMT_APPLICATION_RESOURCE_STALE);
+  CHECK(!kirino_mmt_application_data_is_resource_current(data.get(), &html_view.receipt));
+  CHECK_EQ(string(html_view.body), html);
+  CHECK_EQ(view(read(data)).baseline.applications[0].entry.kind, KIRINO_MMT_APPLICATION_ENTRY_HTTP);
+}
+
+void directory_sections_must_be_complete_in_one_session() {
+  Input input;
+  auto data = create();
+  attach_type1(input, data);
+  input.feed(signal(1, ddmt(), dt_packet));
+  input.feed(signal(2, damt(data_tag, 3, 1000), dt_packet));
+  const auto old = await_directory(data);
+  const auto scope = view(old).baseline.directories[0].scope;
+  auto corrupt = ddmt(4, 2, 0, 1);
+  corrupt.back() ^= 1;
+  input.feed(signal(3, corrupt, dt_packet));
+  CHECK_EQ(view(read(data)).baseline.directories[0].scope.directory_incarnation,
+           scope.directory_incarnation);
+
+  input.feed(signal(4, ddmt(4, 2, 0, 1), dt_packet));
+  input.feed(signal(5, damt(data_tag, 3, 1000, 3, 1), dt_packet));
+  input.feed(signal(6, ddmt(4, 2, 1, 1, "help/", 2), dt_packet));
+  CHECK_EQ(view(read(data)).baseline.directory_count, 0u);
+  KirinoMMTApplicationResourceStatus status{};
+  CHECK(!lookup(data, scope, broadcast_path, &status));
+  CHECK_EQ(status, KIRINO_MMT_APPLICATION_RESOURCE_STALE);
+  input.feed(signal(7, damt(data_tag, 3, 1000, 4, 2), dt_packet));
+  const auto current = await_directory(data, 2);
+  const auto &state = view(current).baseline;
+  CHECK_EQ(string(state.directories[0].base_directory), base_directory);
+  CHECK_EQ(string(state.directories[1].base_directory), "help/");
+  CHECK(state.directories[0].scope.directory_incarnation > scope.directory_incarnation);
+  CHECK(!lookup(data, state.directories[0].scope, broadcast_path, &status));
+  CHECK_EQ(status, KIRINO_MMT_APPLICATION_RESOURCE_PENDING);
+}
+
+void resource_fragments_cannot_cross_directory_replacement() {
+  Input input;
+  auto data = create();
+  attach_type1(input, data);
+  const auto index = resource_index(html);
+  input.feed(signal(1, ddmt(), dt_packet));
+  input.feed(signal(2, damt(data_tag, 3, index.size() + html.size() + css.size()), dt_packet));
+  const auto old = await_directory(data);
+  const auto split = html.size() / 2;
+  input.feed(data_unit(data_packet, 1, 3, 1, bytes(html.substr(0, split)), 1));
+  input.feed(signal(3, ddmt(4), dt_packet));
+  const auto new_directory = await_directory(data);
+  const auto scope = view(new_directory).baseline.directories[0].scope;
+  CHECK(scope.directory_incarnation >
+        view(old).baseline.directories[0].scope.directory_incarnation);
+  input.feed(data_unit(data_packet, 2, 3, 1, bytes(html.substr(split)), 3));
+  input.feed(data_unit(data_packet, 3, 3, 0, index));
+  input.feed(data_unit(data_packet, 4, 3, 2, bytes(css)));
+  const auto style = await_resource_update([&] { return lookup(data, scope, "ui/theme.css"); });
+  CHECK_EQ(string(kirino_mmt_application_resource_view(style.get())->body), css);
+  KirinoMMTApplicationResourceStatus status{};
+  CHECK(!lookup(data, scope, broadcast_path, &status));
+  CHECK_EQ(status, KIRINO_MMT_APPLICATION_RESOURCE_PENDING);
+  input.feed(data_unit(data_packet, 5, 3, 1, bytes(html)));
+  const auto page = await_resource_update([&] { return lookup(data, scope, broadcast_path); });
+  CHECK_EQ(string(kirino_mmt_application_resource_view(page.get())->body), html);
+}
+
+void retained_body_pressure_recovers_without_losing_ait() {
+  Input input;
+  auto data = create({0, 0, 4000});
+  attach_type1(input, data);
+  input.feed(signal(1, ddmt(), dt_packet));
+  const std::string first(3000, 'a'), replacement(3000, 'b');
+  Bytes first_wire;
+  append_resources(first_wire, data_packet, data_tag, dt_packet, 2, first);
+  input.feed(std::move(first_wire));
+  const auto old = await_directory(data);
+  const auto &state = view(old).baseline;
+  const auto old_scope = state.directories[0].scope;
+  auto owned = await_resource_update([&] { return lookup(data, old_scope, broadcast_path); });
+  const auto old_receipt = kirino_mmt_application_resource_view(owned.get())->receipt;
+
+  Bytes next_wire;
+  append_resources(next_wire, data_packet, data_tag, dt_packet, 3, replacement, 4, 4, 4);
+  input.feed(std::move(next_wire));
+  const auto current = await_directory(data);
+  const auto scope = view(current).baseline.directories[0].scope;
+  await_resource_update([&] {
+    KirinoMMTApplicationResourceStatus status{};
+    CHECK(!lookup(data, scope, broadcast_path, &status));
+    return status == KIRINO_MMT_APPLICATION_RESOURCE_LIMITED;
+  });
+  CHECK(!kirino_mmt_application_data_is_resource_current(data.get(), &old_receipt));
+  CHECK_EQ(string(kirino_mmt_application_resource_view(owned.get())->body), first);
+  CHECK(kirino_mmt_application_data_is_current(data.get(), &state.receipt));
+  owned.reset();
+  input.feed(data_unit(data_packet, 7, 4, 1, bytes(replacement)));
+  const auto latest = await_resource_update([&] { return lookup(data, scope, broadcast_path); });
+  const auto &latest_view = *kirino_mmt_application_resource_view(latest.get());
+  CHECK_EQ(string(latest_view.body), replacement);
+  CHECK(kirino_mmt_application_data_is_resource_current(data.get(), &latest_view.receipt));
+
+  input.feed(signal(2,
+                    mpt(declaration(ait_packet + 2, other_dt_packet), 9, other_package,
+                        {{data_packet, other_package_tag}}),
+                    other_mpt_packet));
+  CHECK(!kirino_mmt_application_data_is_resource_current(data.get(), &latest_view.receipt));
+  CHECK(kirino_mmt_application_data_is_current(data.get(), &state.receipt));
+  CHECK_EQ(string(latest_view.body), replacement);
+}
 } // namespace
 
 int main() {
@@ -562,6 +749,10 @@ int main() {
     held_pages_cap_retention_without_stopping_analysis();
     analysis_input_failure_clears_application_authority();
     concurrent_reader_observes_owned_pages_during_feed();
+    type1_resources_are_owned_and_retire_with_the_route();
+    directory_sections_must_be_complete_in_one_session();
+    resource_fragments_cannot_cross_directory_replacement();
+    retained_body_pressure_recovers_without_losing_ait();
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

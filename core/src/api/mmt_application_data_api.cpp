@@ -64,3 +64,41 @@ kirino_mmt_application_page_view(const KirinoMMTApplicationPage *page) {
 void kirino_mmt_application_page_retain(KirinoMMTApplicationPage *page) { retain(page); }
 
 void kirino_mmt_application_page_release(KirinoMMTApplicationPage *page) { release(page); }
+
+KirinoStatus kirino_mmt_application_data_resource(KirinoMMTApplicationData *data,
+                                                  const KirinoMMTApplicationResourceScope *scope,
+                                                  const uint8_t *path, size_t size,
+                                                  KirinoMMTApplicationResourceResult *out) {
+  if (!out)
+    return KIRINO_INVALID_DATA;
+  *out = {};
+  if (!data || !scope || !path || !size)
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    return data->read_resource(*scope, {reinterpret_cast<const char *>(path), size}, *out);
+  });
+}
+
+bool kirino_mmt_application_data_is_resource_current(
+    const KirinoMMTApplicationData *data, const KirinoMMTApplicationResourceReceipt *receipt) {
+  return data && receipt && data->is_current(*receipt);
+}
+
+const KirinoMMTApplicationResourceView *
+kirino_mmt_application_resource_view(const KirinoMMTApplicationResource *resource) {
+  return resource ? &resource->view : nullptr;
+}
+
+void kirino_mmt_application_resource_retain(KirinoMMTApplicationResource *resource) {
+  retain(resource);
+}
+
+void kirino_mmt_application_resource_release(KirinoMMTApplicationResource *resource) {
+  release(resource);
+}
+
+void kirino_mmt_application_data_set_wake(KirinoMMTApplicationData *data,
+                                          KirinoMMTApplicationWake wake, void *context) {
+  if (data)
+    data->set_wake(wake, context);
+}

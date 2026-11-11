@@ -262,6 +262,14 @@
         {
           "path": "dependencies/patches/libaribtlv/0015-product-application-signalling.patch",
           "sha256": "12433564c42b60f78004add050f2cdef74ac61f722752923feebb8b69566d346"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0016-product-application-data.patch",
+          "sha256": "2192e3810ae38aa51ba6f8ac89f95169e59065204a0106d6fe0b86a83f658cc2"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0017-bs4k-application-resources.patch",
+          "sha256": "6bbc782037c7b05d161a8c32f20383b9017419769e14ed529f9cac82ab5ff658"
         }
       ],
       "configure": [

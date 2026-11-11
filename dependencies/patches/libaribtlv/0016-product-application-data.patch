@@ -1,0 +1,1859 @@
+diff --git a/include/aribtlv/demuxer.hpp b/include/aribtlv/demuxer.hpp
+index 54c4754..1a7a695 100644
+--- a/include/aribtlv/demuxer.hpp
++++ b/include/aribtlv/demuxer.hpp
+@@ -54,6 +54,8 @@ public:
+     virtual void onApplicationResourceRemoved(const ApplicationResourceRemoval&) {}
+     virtual void onApplicationResourcesReset() {}
+     virtual void onMhEitSection(const MhEitSection&) {}
++    virtual void onApplicationDataLoss(const ApplicationDataLoss&) {}
++    virtual void onInputResynchronized(std::uint64_t) {}
+ };
+ 
+ class Demuxer {
+@@ -78,6 +80,9 @@ public:
+     // Product profiles expose MPT application routes and raw selected MH-AIT
+     // messages through onMptSnapshot and onSignallingMessage.
+     void setApplicationSignalling(bool enabled, std::optional<ApplicationSignallingSource>);
++    // Product only. Empty selection retires the scope. An invalid selection
++    // leaves the current scope intact. Payload storage has its own allocator.
++    bool setApplicationData(std::optional<ProductApplicationDataSelection>, storage::Resource = {});
+     std::optional<BroadcastClock> broadcastClock() const;
+ 
+ private:
+diff --git a/include/aribtlv/types.hpp b/include/aribtlv/types.hpp
+index acec392..39f5c1d 100644
+--- a/include/aribtlv/types.hpp
++++ b/include/aribtlv/types.hpp
+@@ -223,6 +223,9 @@ struct DataAssetInfo {
+     aribtlv::storage::String asset_type;
+     std::uint16_t component_tag = 0;
+     aribtlv::storage::Vector<MpuPresentationRegion> presentation_regions;
++    std::uint8_t identifier_type = 0;
++    std::uint32_t asset_id_scheme = 0;
++    bool operator==(const DataAssetInfo&) const = default;
+ };
+ 
+ struct DataUnit {
+@@ -239,6 +242,7 @@ struct DataUnit {
+     aribtlv::storage::Vector<std::uint8_t> data;
+     std::uint64_t input_offset = 0;
+     bool discontinuity = false;
++    std::optional<std::uint64_t> product_data_generation;
+ };
+ 
+ struct SignallingMessage {
+@@ -488,6 +492,8 @@ struct DataDirectoryTable {
+     aribtlv::storage::String base_path;
+     aribtlv::storage::Vector<DataDirectoryNode> directories;
+     std::uint64_t input_offset = 0;
++    std::size_t section_size = 0;
++    std::optional<std::uint64_t> product_data_generation;
+ };
+ 
+ struct DataAssetItem {
+@@ -523,6 +529,8 @@ struct DataAssetManagementTable {
+     aribtlv::storage::Vector<DataAssetMpu> mpus;
+     aribtlv::storage::Vector<std::uint8_t> component_info;
+     std::uint64_t input_offset = 0;
++    std::size_t section_size = 0;
++    std::optional<std::uint64_t> product_data_generation;
+ };
+ 
+ struct TrackInfo {
+@@ -556,6 +564,22 @@ struct ApplicationSignallingSource {
+     bool operator==(const ApplicationSignallingSource&) const = default;
+ };
+ 
++// Select only assets from the current MPT snapshot for this DT packet.
++struct ProductApplicationDataSelection {
++    ApplicationSignallingSource source;
++    std::uint64_t mpt_generation = 0;
++    aribtlv::storage::Vector<DataAssetInfo> assets;
++    bool operator==(const ProductApplicationDataSelection&) const = default;
++};
++
++enum class ApplicationDataLossReason { ResourceLimit, RouteRetired };
++
++struct ApplicationDataLoss {
++    TransportContext context;
++    std::uint64_t product_data_generation = 0;
++    ApplicationDataLossReason reason = ApplicationDataLossReason::ResourceLimit;
++};
++
+ // A complete, validated MPT version.  Consumers should treat this as the
+ // authoritative service inventory; the item callbacks on Sink are retained as
+ // a compatibility view derived from committing this snapshot.
+@@ -569,6 +593,7 @@ struct MptSnapshot {
+     std::uint64_t input_offset = 0;
+     aribtlv::storage::Vector<ApplicationServiceInfo> application_services;
+     std::optional<ProductApplicationRoute> product_application_route;
++    std::optional<std::uint64_t> product_data_mpt_generation;
+     aribtlv::storage::Vector<TrackInfo> tracks;
+     aribtlv::storage::Vector<AssetTiming> asset_timing;
+     aribtlv::storage::Vector<DataAssetInfo> data_assets;
+diff --git a/src/compressed_ip_parser.cpp b/src/compressed_ip_parser.cpp
+index 13c092b..a0cb314 100644
+--- a/src/compressed_ip_parser.cpp
++++ b/src/compressed_ip_parser.cpp
+@@ -45,8 +45,9 @@ CompressedIpParser::CompressedIpParser(const Limits& limits, ServiceCallback on_
+                                        DataAssetManagementCallback on_data_asset_management,
+                                        FlowCallback on_flow,
+                                        NtpCallback on_ntp,
+-                                       ErrorCallback on_error)
+-    : limits_(limits), on_service_(std::move(on_service)), on_track_(std::move(on_track)),
++                                       ErrorCallback on_error,
++                                       storage::Function<void(const ApplicationDataLoss&)> on_data_loss)
++    : limits_(limits), application_data_{.on_loss = std::move(on_data_loss)}, on_service_(std::move(on_service)), on_track_(std::move(on_track)),
+       on_access_unit_(std::move(on_access_unit)),
+       on_application_service_(std::move(on_application_service)),
+       on_layout_(std::move(on_layout)),
+@@ -68,6 +69,7 @@ CompressedIpParser::CompressedIpParser(const Limits& limits, ServiceCallback on_
+       on_error_(std::move(on_error)) {}
+ 
+ void CompressedIpParser::reset() {
++    set_application_data(std::nullopt, {});
+     contexts_.clear();
+     active_packet_states_ = 0;
+     active_packages_ = 0;
+@@ -82,7 +84,10 @@ void CompressedIpParser::select_service(std::optional<TransportContext> context)
+ void CompressedIpParser::set_application_signalling(
+         bool enabled, std::optional<ApplicationSignallingSource> source) {
+     if (limits_.collection_policy == CollectionPolicy::Full) return;
+-    if (!enabled) source.reset();
++    if (!enabled) {
++        source.reset();
++        if (application_signalling_.enabled) input_resynchronized();
++    }
+     application_signalling_.enabled = enabled;
+     if (application_signalling_.source == source) return;
+     if (application_signalling_.source) {
+@@ -94,6 +99,68 @@ void CompressedIpParser::set_application_signalling(
+     ++application_signalling_.generation;
+ }
+ 
++bool CompressedIpParser::set_application_data(
++        std::optional<ProductApplicationDataSelection> selection, storage::Resource resource) {
++    if (selection) {
++        if (!application_signalling_.enabled ||
++            (selected_service_ && *selected_service_ != selection->source.context)) return false;
++        const auto found = contexts_.find(selection->source.context);
++        if (found == contexts_.end() || !found->second.parser ||
++            !found->second.parser->accepts_application_data(*selection)) return false;
++        if (!resource) {
++            storage::Scope fallback({});
++            resource = storage::current_resource();
++        }
++    } else {
++        resource.reset();
++    }
++    if (application_data_.selection == selection &&
++        application_data_.payload_resource == resource) return true;
++    if (const auto& previous = application_data_.selection) {
++        const auto found = contexts_.find(previous->source.context);
++        if (found != contexts_.end() && found->second.parser)
++            found->second.parser->discard_application_data();
++    }
++    application_data_.selection = std::move(selection);
++    application_data_.payload_resource = std::move(resource);
++    ++application_data_.ingress_generation;
++    return true;
++}
++
++bool CompressedIpParser::accepts_application_data(
++        TransportContext context, std::uint16_t packet, std::uint64_t generation) const {
++    const auto& selected = application_data_.selection;
++    return selected && selected->source == ApplicationSignallingSource{context, packet} &&
++        selected->mpt_generation == generation;
++}
++
++bool CompressedIpParser::accepts_application_data(const DataUnit& unit) const {
++    const auto& selected = application_data_.selection;
++    if (!selected || selected->source.context != unit.context ||
++        selected->mpt_generation != unit.product_data_generation) return false;
++    return std::any_of(selected->assets.begin(), selected->assets.end(), [&](const auto& asset) {
++        return asset.packet_id == unit.packet_id && asset.asset_id == unit.asset_id &&
++            asset.component_tag == unit.component_tag && asset.asset_type == unit.asset_type;
++    });
++}
++
++void CompressedIpParser::retire_application_data(TransportContext context) {
++    const auto& selected = application_data_.selection;
++    if (!selected || selected->source.context != context) return;
++    const auto generation = selected->mpt_generation;
++    set_application_data(std::nullopt, {});
++    application_data_.on_loss({context, generation, ApplicationDataLossReason::RouteRetired});
++}
++
++void CompressedIpParser::input_resynchronized() {
++    set_application_data(std::nullopt, {});
++    for (auto& [context, entry] : contexts_) {
++        (void)context;
++        if (entry.parser) entry.parser->forget_application_data_routes();
++    }
++    set_application_signalling(application_signalling_.enabled, std::nullopt);
++}
++
+ void CompressedIpParser::flush() {
+     for (auto& entry : contexts_) {
+         if (entry.second.parser) entry.second.parser->flush();
+@@ -120,7 +187,7 @@ MmtpParser* CompressedIpParser::media_context(const TransportContext context,
+     if (entry == nullptr) return nullptr;
+     if (entry->parser) return entry->parser.get();
+     auto parser = aribtlv::storage::make_unique<MmtpParser>(
+-        context, limits_, application_signalling_,
++        context, limits_, application_signalling_, application_data_,
+         [this](const TransportContext id, aribtlv::storage::Vector<std::uint8_t> package_id) {
+             on_service_(ServiceInfo{id, std::move(package_id)});
+         },
+@@ -323,7 +390,10 @@ void CompressedIpParser::parse_compressed(const TlvPacketView& packet) {
+         }
+         auto* entry = state(context, packet.input_offset);
+         if (entry == nullptr) return;
+-        if (entry->flow && *entry->flow != flow) entry->parser.reset();
++        if (entry->flow && *entry->flow != flow) {
++            entry->parser.reset();
++            retire_application_data(context);
++        }
+         entry->flow = flow;
+         on_flow_(FlowBinding{context, flow, packet.input_offset, mode});
+     }
+diff --git a/src/compressed_ip_parser.hpp b/src/compressed_ip_parser.hpp
+index eab5612..92e8087 100644
+--- a/src/compressed_ip_parser.hpp
++++ b/src/compressed_ip_parser.hpp
+@@ -46,13 +46,18 @@ public:
+                        StreamEventCallback, ViewerParticipationCallback,
+                        ApplicationCallback, MptSnapshotCallback, PackageListCallback, MhAitSnapshotCallback,
+                        DataTransmissionCallback, DataDirectoryCallback,
+-                       DataAssetManagementCallback, FlowCallback, NtpCallback, ErrorCallback);
++                       DataAssetManagementCallback, FlowCallback, NtpCallback, ErrorCallback,
++                       storage::Function<void(const ApplicationDataLoss&)>);
+ 
+     void consume(const TlvPacketView&);
+     void flush();
+     void reset();
+     void select_service(std::optional<TransportContext> context);
+     void set_application_signalling(bool enabled, std::optional<ApplicationSignallingSource>);
++    bool set_application_data(std::optional<ProductApplicationDataSelection>, storage::Resource);
++    bool accepts_application_data(TransportContext, std::uint16_t, std::uint64_t) const;
++    bool accepts_application_data(const DataUnit&) const;
++    void input_resynchronized();
+ 
+ private:
+     struct ContextState {
+@@ -61,6 +66,7 @@ private:
+     };
+     ContextState* state(TransportContext context, std::uint64_t input_offset);
+     MmtpParser* media_context(TransportContext context, std::uint64_t input_offset);
++    void retire_application_data(TransportContext);
+     void parse_ipv6(const TlvPacketView&);
+     void parse_ipv4(const TlvPacketView&);
+     void parse_compressed(const TlvPacketView&);
+@@ -68,6 +74,7 @@ private:
+ 
+     Limits limits_;
+     ProductApplicationSignalling application_signalling_;
++    ProductApplicationData application_data_;
+     ServiceCallback on_service_;
+     TrackCallback on_track_;
+     AccessUnitCallback on_access_unit_;
+diff --git a/src/demuxer.cpp b/src/demuxer.cpp
+index 93c1060..c6c16ea 100644
+--- a/src/demuxer.cpp
++++ b/src/demuxer.cpp
+@@ -86,12 +86,18 @@ public:
+               [this](const ErrorCode code, const std::uint64_t offset,
+                      const bool recoverable, aribtlv::storage::String message) {
+                   error(code, offset, recoverable, std::move(message));
+-              }),
++              },
++              [this](const ApplicationDataLoss& loss) { sink_.onApplicationDataLoss(loss); }),
+           tlv_(limits_,
+                [this](const detail::TlvPacketView& packet) { ip_.consume(packet); },
+                [this](const ErrorCode code, const std::uint64_t offset,
+                       const bool recoverable, aribtlv::storage::String message) {
+                    error(code, offset, recoverable, std::move(message));
++               },
++               [this](std::uint64_t offset) {
++                   if (limits_.collection_policy == CollectionPolicy::Full) return;
++                   ip_.input_resynchronized();
++                   sink_.onInputResynchronized(offset);
+                }) {}
+ 
+     void push(const std::uint8_t* data, const std::size_t size) {
+@@ -112,6 +118,11 @@ public:
+         ip_.set_application_signalling(enabled, std::move(source));
+     }
+ 
++    bool set_application_data(std::optional<ProductApplicationDataSelection> selection,
++                              storage::Resource resource) {
++        return ip_.set_application_data(std::move(selection), std::move(resource));
++    }
++
+     void flush() {
+         tlv_.flush();
+         ip_.flush();
+@@ -612,6 +623,10 @@ private:
+ 
+     void data_unit(DataUnit unit) {
+         if (selected_service_.has_value() && *selected_service_ != unit.context) return;
++        if (limits_.collection_policy != CollectionPolicy::Full) {
++            if (ip_.accepts_application_data(unit)) sink_.onDataUnit(std::move(unit));
++            return;
++        }
+         application_resources_.onDataUnit(unit);
+         sink_.onDataUnit(std::move(unit));
+     }
+@@ -764,6 +779,12 @@ private:
+ 
+     void data_directory(DataDirectoryTable table) {
+         if (selected_service_.has_value() && *selected_service_ != table.context) return;
++        if (limits_.collection_policy != CollectionPolicy::Full) {
++            if (table.product_data_generation && ip_.accepts_application_data(
++                    table.context, table.source_packet_id, *table.product_data_generation))
++                sink_.onDataDirectoryTable(table);
++            return;
++        }
+         const auto key = aribtlv::detail::context_key(table.context) + ':' +
+             aribtlv::storage::to_string(table.session_id) + ':' + aribtlv::storage::to_string(table.section_number);
+         const auto found = data_directory_versions_.find(key);
+@@ -775,6 +796,12 @@ private:
+ 
+     void data_asset_management(DataAssetManagementTable table) {
+         if (selected_service_.has_value() && *selected_service_ != table.context) return;
++        if (limits_.collection_policy != CollectionPolicy::Full) {
++            if (table.product_data_generation && ip_.accepts_application_data(
++                    table.context, table.source_packet_id, *table.product_data_generation))
++                sink_.onDataAssetManagementTable(table);
++            return;
++        }
+         const auto key = aribtlv::detail::context_key(table.context) + ':' +
+             aribtlv::storage::to_string(table.session_id) + ':' + aribtlv::storage::to_string(table.section_number);
+         const auto found = data_asset_management_versions_.find(key);
+@@ -1064,6 +1091,12 @@ void Demuxer::setApplicationSignalling(bool enabled, std::optional<ApplicationSi
+     impl_->set_application_signalling(enabled, std::move(source));
+ }
+ 
++bool Demuxer::setApplicationData(std::optional<ProductApplicationDataSelection> selection,
++                                 storage::Resource resource) {
++    storage::Scope scope(resource_);
++    return impl_->set_application_data(std::move(selection), std::move(resource));
++}
++
+ void Demuxer::setSubtitlePassthroughEnabled(const bool enabled) {
+     storage::Scope scope(resource_);
+     impl_->set_subtitle_passthrough_enabled(enabled);
+diff --git a/src/mmtp_media_parser.cpp b/src/mmtp_media_parser.cpp
+index 8801b3f..5811147 100644
+--- a/src/mmtp_media_parser.cpp
++++ b/src/mmtp_media_parser.cpp
+@@ -655,23 +655,40 @@ void MmtpParser::emit_data_unit(DataAssetState& asset,
+                                 const std::uint32_t item_id,
+                                 const std::uint8_t* data, const std::size_t size,
+                                 const std::uint64_t input_offset,
+-                                const PacketExtensions& extensions) {
+-    DataUnit unit;
+-    unit.context = context_;
+-    unit.packet_id = asset.info.packet_id;
+-    unit.asset_id = asset.info.asset_id;
+-    unit.asset_type = asset.info.asset_type;
+-    unit.component_tag = asset.info.component_tag;
+-    unit.mpu_sequence_number = mpu_sequence;
+-    unit.item_id = item_id;
+-    unit.download_id = extensions.download_id;
+-    unit.item_fragment_number = extensions.item_fragment_number;
+-    unit.last_item_fragment_number = extensions.last_item_fragment_number;
+-    unit.data.assign(data, data + size);
+-    unit.input_offset = input_offset;
+-    unit.discontinuity = asset.discontinuity;
++                                const PacketExtensions& extensions,
++                                const std::optional<std::uint64_t> product_generation,
++                                const bool assembled) {
++    std::optional<DataUnit> output;
++    try {
++        storage::Scope domain(product_generation ? application_data_.payload_resource
++                                                 : storage::active_resource());
++        auto& unit = output.emplace();
++        unit.context = context_;
++        unit.packet_id = asset.info.packet_id;
++        unit.asset_id = asset.info.asset_id;
++        unit.asset_type = asset.info.asset_type;
++        unit.component_tag = asset.info.component_tag;
++        unit.mpu_sequence_number = mpu_sequence;
++        unit.item_id = item_id;
++        unit.download_id = extensions.download_id;
++        unit.item_fragment_number = extensions.item_fragment_number;
++        unit.last_item_fragment_number = extensions.last_item_fragment_number;
++        if (assembled && product_generation) unit.data = std::move(asset.media.data);
++        else unit.data.assign(data, data + size);
++        unit.input_offset = input_offset;
++        unit.discontinuity = asset.discontinuity;
++        unit.product_data_generation = product_generation;
++    } catch (const std::bad_alloc&) {
++        if (!product_generation) throw;
++        output.reset();
++        asset.media.data = storage::Vector<std::uint8_t>{
++            storage::Allocator<std::uint8_t>{application_data_.payload_resource}};
++        asset.discontinuity = true;
++        application_data_pressure(*product_generation);
++        return;
++    }
+     asset.discontinuity = false;
+-    on_data_unit_(std::move(unit));
++    on_data_unit_(std::move(*output));
+ }
+ 
+ void MmtpParser::consume_data_piece(DataAssetState& asset,
+@@ -681,7 +698,8 @@ void MmtpParser::consume_data_piece(DataAssetState& asset,
+                                     const bool aggregation,
+                                     const std::uint8_t* data, const std::size_t size,
+                                     const std::uint64_t input_offset,
+-                                    const PacketExtensions& extensions) {
++                                    const PacketExtensions& extensions,
++                                    const std::optional<std::uint64_t> product_generation) {
+     if (size < 4) {
+         asset.discontinuity = true;
+         on_error_(ErrorCode::MalformedInput, input_offset, true,
+@@ -692,6 +710,7 @@ void MmtpParser::consume_data_piece(DataAssetState& asset,
+     const auto* payload = data + 4;
+     const auto payload_size = size - 4;
+     auto& assembler = asset.media;
++    const auto ingress = application_data_.ingress_generation;
+     if (assembler.state != FragmentState::Initial &&
+         packet_sequence != assembler.last_packet_sequence + 1U &&
+         !(aggregation && fragmentation == 0 &&
+@@ -700,24 +719,40 @@ void MmtpParser::consume_data_piece(DataAssetState& asset,
+         if (!assembler.data.empty()) {
+             on_error_(ErrorCode::Discontinuity, input_offset, true,
+                       "MMTP data sequence jump dropped an incomplete MFU");
++            if (product_generation && ingress != application_data_.ingress_generation) return;
+         }
+         assembler.data.clear();
+         assembler.state = FragmentState::Skipping;
+         asset.discontinuity = true;
+     }
+     assembler.last_packet_sequence = packet_sequence;
+-    auto append_data = [&]() {
+-        if (assembler.data.size() > limits_.max_access_unit ||
+-            payload_size > limits_.max_access_unit - assembler.data.size()) {
+-            assembler.data.clear();
+-            assembler.state = FragmentState::Skipping;
+-            asset.discontinuity = true;
++    const auto limit = product_generation ? limits_.max_application_resource : limits_.max_access_unit;
++    auto reject_size = [&]() {
++        assembler.data.clear();
++        assembler.state = FragmentState::Skipping;
++        asset.discontinuity = true;
++        if (product_generation) {
++            assembler.data = storage::Vector<std::uint8_t>{
++                storage::Allocator<std::uint8_t>{application_data_.payload_resource}};
++            application_data_pressure(*product_generation);
++        } else {
+             on_error_(ErrorCode::ResourceLimit, input_offset, true,
+                       "fragmented data MFU exceeds configured access-unit limit");
++        }
++    };
++    auto append_data = [&]() {
++        if (assembler.data.size() > limit || payload_size > limit - assembler.data.size()) {
++            reject_size();
++            return false;
++        }
++        try {
++            assembler.data.insert(assembler.data.end(), payload, payload + payload_size);
++            return true;
++        } catch (const std::bad_alloc&) {
++            if (!product_generation) throw;
++            reject_size();
+             return false;
+         }
+-        assembler.data.insert(assembler.data.end(), payload, payload + payload_size);
+-        return true;
+     };
+     switch (fragmentation) {
+     case 0:
+@@ -726,8 +761,12 @@ void MmtpParser::consume_data_piece(DataAssetState& asset,
+             asset.discontinuity = true;
+         }
+         assembler.state = FragmentState::Idle;
++        if (product_generation && payload_size > limit) {
++            reject_size();
++            break;
++        }
+         emit_data_unit(asset, mpu_sequence, item_id, payload, payload_size,
+-                       input_offset, extensions);
++                       input_offset, extensions, product_generation);
+         break;
+     case 1:
+         assembler.data.clear();
+@@ -771,7 +810,7 @@ void MmtpParser::consume_data_piece(DataAssetState& asset,
+             collected.last_item_fragment_number = assembler.last_item_fragment_number;
+             emit_data_unit(asset, assembler.mpu_sequence, assembler.sample_number,
+                            assembler.data.data(), assembler.data.size(),
+-                           assembler.input_range.begin, collected);
++                           assembler.input_range.begin, collected, product_generation, true);
+         }
+         assembler.data.clear();
+         assembler.state = FragmentState::Idle;
+@@ -781,6 +820,59 @@ void MmtpParser::consume_data_piece(DataAssetState& asset,
+     }
+ }
+ 
++void MmtpParser::consume_product_data(const std::uint16_t packet_id,
++                                      const std::uint32_t packet_sequence,
++                                      const std::uint8_t* data, const std::size_t size,
++                                      const std::uint64_t input_offset,
++                                      const PacketExtensions& extensions) {
++    const auto& selected = application_data_.selection;
++    if (!selected || selected->source.context != context_ || size < 8 ||
++        (data[2] & 0xf8U) != 0x20U) return; // non-timed MFU
++    const auto identity = std::find_if(selected->assets.begin(), selected->assets.end(),
++        [packet_id](const auto& asset) { return asset.packet_id == packet_id; });
++    if (identity == selected->assets.end() || read_be16(data) != size - 2) return;
++    const auto ingress = application_data_.ingress_generation;
++    const auto generation = selected->mpt_generation;
++    const auto fragmentation = static_cast<std::uint8_t>((data[2] >> 1U) & 0x03U);
++    const bool aggregation = (data[2] & 1U) != 0;
++    if (aggregation && fragmentation != 0) return;
++    const auto sequence = read_be32(data + 4);
++    const auto* body = data + 8;
++    auto remaining = size - 8;
++
++    auto position = std::find_if(product_data_media_.begin(), product_data_media_.end(),
++        [packet_id](const auto& asset) { return asset->info.packet_id == packet_id; });
++    std::shared_ptr<DataAssetState> asset;
++    if (position == product_data_media_.end()) {
++        try {
++            storage::Scope domain(application_data_.payload_resource);
++            asset = storage::make_shared<DataAssetState>();
++            asset->info = *identity;
++            product_data_media_.push_back(asset);
++        } catch (const std::bad_alloc&) {
++            application_data_pressure(generation);
++            return;
++        }
++    } else {
++        asset = *position;
++    }
++    if (!aggregation) {
++        consume_data_piece(*asset, packet_sequence, sequence, fragmentation, false,
++                           body, remaining, input_offset, extensions, generation);
++        return;
++    }
++    while (remaining >= 2 && ingress == application_data_.ingress_generation) {
++        const auto unit_size = static_cast<std::size_t>(read_be16(body));
++        body += 2;
++        remaining -= 2;
++        if (unit_size > remaining) return;
++        consume_data_piece(*asset, packet_sequence, sequence, 0, true,
++                           body, unit_size, input_offset, extensions, generation);
++        body += unit_size;
++        remaining -= unit_size;
++    }
++}
++
+ void MmtpParser::parse_mpu(const std::uint16_t packet_id,
+                            const std::uint32_t packet_sequence,
+                            const std::uint32_t delivery_timestamp,
+diff --git a/src/mmtp_parser.cpp b/src/mmtp_parser.cpp
+index 92ac6c9..031e96f 100644
+--- a/src/mmtp_parser.cpp
++++ b/src/mmtp_parser.cpp
+@@ -60,7 +60,7 @@ bool parse_packet_extensions(const std::uint16_t extension_type,
+ 
+ MmtpParser::MmtpParser(const TransportContext context, const Limits& limits,
+                        const ProductApplicationSignalling& application_signalling,
+-                       PackageCallback on_package, TrackCallback on_track,
++                       ProductApplicationData& application_data, PackageCallback on_package, TrackCallback on_track,
+                        AccessUnitCallback on_access_unit,
+                        ApplicationServiceCallback on_application_service,
+                        LayoutCallback on_layout,
+@@ -84,6 +84,7 @@ MmtpParser::MmtpParser(const TransportContext context, const Limits& limits,
+                        StateAcquireCallback acquire_package,
+                        StateReleaseCallback release_package, ErrorCallback on_error)
+     : context_(context), limits_(limits), application_signalling_(application_signalling),
++      application_data_(application_data),
+       on_package_(std::move(on_package)),
+       on_track_(std::move(on_track)), on_access_unit_(std::move(on_access_unit)),
+       on_application_service_(std::move(on_application_service)),
+@@ -126,6 +127,7 @@ void MmtpParser::reset() {
+     signalling_.clear();
+     tracks_.clear();
+     packages_.clear();
++    discard_application_data();
+     package_list_.reset();
+     data_assets_.clear();
+     event_message_tags_.clear();
+@@ -188,6 +190,7 @@ void MmtpParser::flush() {
+     }
+     for (std::size_t index = 0; index < signalling_.size(); ++index) release_state_();
+     signalling_.clear();
++    discard_application_data();
+ }
+ 
+ void MmtpParser::push(const std::uint8_t* data, const std::size_t size,
+@@ -260,7 +263,10 @@ void MmtpParser::push(const std::uint8_t* data, const std::size_t size,
+     if (payload_type == 0x02) {
+         parse_signalling(packet_id, sequence, payload, payload_size, input_range);
+     } else if (payload_type == 0x00) {
+-        if (limits_.collection_policy == CollectionPolicy::Information) return;
++        if (limits_.collection_policy != CollectionPolicy::Full) {
++            consume_product_data(packet_id, sequence, payload, payload_size, input_offset, extensions);
++            if (limits_.collection_policy == CollectionPolicy::Information) return;
++        }
+         parse_mpu(packet_id, sequence, delivery_timestamp, random_access,
+                   payload, payload_size, input_range, extensions);
+     } else {
+diff --git a/src/mmtp_parser.hpp b/src/mmtp_parser.hpp
+index bddbdec..c9b1d45 100644
+--- a/src/mmtp_parser.hpp
++++ b/src/mmtp_parser.hpp
+@@ -72,6 +72,14 @@ struct ProductApplicationSignalling {
+     std::uint64_t generation = 0;
+ };
+ 
++struct ProductApplicationData {
++    std::optional<ProductApplicationDataSelection> selection;
++    storage::Resource payload_resource;
++    storage::Function<void(const ApplicationDataLoss&)> on_loss;
++    std::uint64_t ingress_generation = 0;
++    std::uint64_t next_mpt_generation = 0;
++};
++
+ class MmtpParser {
+ public:
+     using PackageCallback = aribtlv::storage::Function<void(TransportContext, aribtlv::storage::Vector<std::uint8_t>)>;
+@@ -98,7 +106,8 @@ public:
+     using StateAcquireCallback = aribtlv::storage::Function<bool()>;
+     using StateReleaseCallback = aribtlv::storage::Function<void()>;
+ 
+-    MmtpParser(TransportContext context, const Limits&, const ProductApplicationSignalling&, PackageCallback,
++    MmtpParser(TransportContext context, const Limits&, const ProductApplicationSignalling&,
++               ProductApplicationData&, PackageCallback,
+                TrackCallback, AccessUnitCallback, ApplicationServiceCallback,
+                LayoutCallback, DataAssetCallback, DataUnitCallback, SignallingCallback, MhEitCallback,
+                MhSdtCallback, MhTotCallback,
+@@ -121,6 +130,9 @@ public:
+     };
+ 
+     void discard_application_signalling(std::uint16_t packet);
++    bool accepts_application_data(const ProductApplicationDataSelection&) const;
++    void discard_application_data();
++    void forget_application_data_routes();
+ 
+ private:
+     enum class FragmentState { Initial, Idle, Collecting, Skipping };
+@@ -129,6 +141,7 @@ private:
+         FragmentState state = FragmentState::Initial;
+         std::uint32_t last_sequence = 0;
+         std::optional<std::uint64_t> application_generation;
++        std::optional<std::uint64_t> dt_generation;
+         InputRange input_range;
+         aribtlv::storage::Vector<std::uint8_t> data;
+     };
+@@ -237,6 +250,13 @@ private:
+     struct ProductPackage {
+         std::uint16_t source_packet_id = 0;
+         aribtlv::storage::Map<std::uint16_t, TrackState> tracks;
++        std::optional<std::uint8_t> data_mpt_version;
++        std::optional<std::uint16_t> dt_packet;
++        aribtlv::storage::Vector<DataAssetInfo> data_assets;
++        aribtlv::storage::Vector<std::uint16_t> occupied_packets;
++        aribtlv::storage::Vector<std::uint16_t> admitted_data_packets;
++        std::optional<std::uint16_t> admitted_dt_packet;
++        std::optional<std::uint64_t> data_mpt_generation;
+     };
+     struct TimedMpu {
+         std::uint32_t packet_sequence, delivery_timestamp, mpu_sequence;
+@@ -288,10 +308,13 @@ private:
+     void consume_data_piece(DataAssetState&, std::uint32_t packet_sequence,
+                             std::uint32_t mpu_sequence, std::uint8_t fragmentation,
+                             bool aggregation, const std::uint8_t*, std::size_t,
+-                            std::uint64_t input_offset, const PacketExtensions&);
++                            std::uint64_t input_offset, const PacketExtensions&,
++                            std::optional<std::uint64_t> product_generation = {});
+     void emit_data_unit(DataAssetState&, std::uint32_t mpu_sequence,
+                         std::uint32_t item_id, const std::uint8_t*, std::size_t,
+-                        std::uint64_t input_offset, const PacketExtensions&);
++                        std::uint64_t input_offset, const PacketExtensions&,
++                        std::optional<std::uint64_t> product_generation,
++                        bool assembled = false);
+     void consume_mfu_piece(TrackState&, std::uint32_t packet_sequence,
+                            std::uint32_t mpu_sequence, bool timed,
+                            std::uint8_t fragmentation, bool aggregation,
+@@ -314,12 +337,19 @@ private:
+     void update_track(TrackState&, TrackInfo, AssetMetadata, std::uint64_t);
+     void consume_timed_mpu(TrackState&, const TimedMpu&);
+     void flush_track(TrackState&);
+-    bool commit_product_mpt(MptSnapshot, aribtlv::storage::Vector<ParsedTrack>);
++    bool commit_product_mpt(MptSnapshot, aribtlv::storage::Vector<ParsedTrack>,
++                            aribtlv::storage::Vector<std::uint16_t> occupied_packets);
++    void refresh_application_data_routes(ProductPackage* changed);
++    void retire_invalid_application_data();
++    void consume_product_data(std::uint16_t packet_id, std::uint32_t packet_sequence,
++                              const std::uint8_t* payload, std::size_t size,
++                              std::uint64_t input_offset, const PacketExtensions&);
+     bool commit_package_list(PackageListSnapshot);
+     void release_all_states();
+     void accept_signalling_unit(std::uint16_t packet_id,
+                                 const std::uint8_t* data, std::size_t size,
+-                                InputRange input_range, std::optional<std::uint64_t> application_receipt);
++                                InputRange input_range, std::optional<std::uint64_t> application_receipt,
++                                std::optional<std::uint64_t> dt_receipt);
+     bool parse_pa_message(std::uint16_t packet_id,
+                           const std::uint8_t* data, std::size_t size,
+                           InputRange input_range);
+@@ -331,7 +361,8 @@ private:
+                                 InputRange input_range);
+     bool parse_data_transmission_message(std::uint16_t packet_id,
+                                          const std::uint8_t* data, std::size_t size,
+-                                         std::uint64_t input_offset);
++                                         std::uint64_t input_offset,
++                                         std::optional<std::uint64_t> dt_receipt);
+     bool parse_tables(const std::uint8_t* data, std::size_t size,
+                       std::uint16_t packet_id,
+                       InputRange input_range);
+@@ -351,8 +382,10 @@ private:
+                       std::uint16_t packet_id, std::uint64_t input_offset);
+     bool parse_emt(const std::uint8_t* data, std::size_t size,
+                    std::uint16_t packet_id, std::uint64_t input_offset);
+-    bool parse_data_directory_table(const DataTransmissionTable&);
+-    bool parse_data_asset_management_table(const DataTransmissionTable&);
++    bool parse_data_directory_table(const std::uint8_t*, std::size_t, DataDirectoryTable&);
++    bool parse_data_asset_management_table(const std::uint8_t*, std::size_t, DataAssetManagementTable&);
++    std::optional<std::uint64_t> dt_generation(std::uint16_t packet) const;
++    void application_data_pressure(std::uint64_t mpt_generation);
+     std::optional<std::uint64_t> application_generation(std::uint16_t packet) const;
+     bool append(SignallingAssembler&, std::uint16_t packet, const std::uint8_t*, std::size_t,
+                 std::uint64_t input_offset);
+@@ -360,6 +393,7 @@ private:
+     TransportContext context_;
+     Limits limits_;
+     const ProductApplicationSignalling& application_signalling_;
++    ProductApplicationData& application_data_;
+     PackageCallback on_package_;
+     TrackCallback on_track_;
+     AccessUnitCallback on_access_unit_;
+@@ -386,10 +420,12 @@ private:
+     StateReleaseCallback release_package_;
+     ErrorCallback on_error_;
+     aribtlv::storage::UnorderedMap<std::uint16_t, SignallingAssembler> signalling_;
++    std::optional<SignallingAssembler> product_dt_fragment_;
+     aribtlv::storage::UnorderedMap<std::uint16_t, TrackState> tracks_;
+     aribtlv::storage::Map<aribtlv::storage::Vector<std::uint8_t>, ProductPackage> packages_;
+     std::optional<PackageListSnapshot> package_list_;
+     aribtlv::storage::UnorderedMap<std::uint16_t, DataAssetState> data_assets_;
++    aribtlv::storage::Vector<std::shared_ptr<DataAssetState>> product_data_media_;
+     aribtlv::storage::UnorderedMap<std::uint16_t, std::uint8_t> event_message_tags_;
+     aribtlv::storage::Vector<std::uint16_t> ait_packet_ids_;
+     aribtlv::storage::Vector<std::uint16_t> data_transmission_packet_ids_;
+diff --git a/src/mmtp_product.cpp b/src/mmtp_product.cpp
+index d2029ac..f89e51e 100644
+--- a/src/mmtp_product.cpp
++++ b/src/mmtp_product.cpp
+@@ -47,8 +47,93 @@ AssetTiming asset_timing(const TrackInfo& track, const AssetMetadata& metadata)
+     return result;
+ }
+ 
++bool MmtpParser::accepts_application_data(const ProductApplicationDataSelection& selection) const {
++    if (selection.source.context != context_ || selection.assets.size() > 255) return false;
++    const auto current = std::find_if(packages_.begin(), packages_.end(), [&](const auto& entry) {
++        return entry.second.data_mpt_generation == selection.mpt_generation &&
++            entry.second.admitted_dt_packet == selection.source.packet_id;
++    });
++    if (current == packages_.end()) return false;
++    const auto& package = current->second;
++    for (auto asset = selection.assets.begin(); asset != selection.assets.end(); ++asset) {
++        if (!std::binary_search(package.admitted_data_packets.begin(),
++                package.admitted_data_packets.end(), asset->packet_id) ||
++            std::find(package.data_assets.begin(), package.data_assets.end(), *asset) ==
++                package.data_assets.end() ||
++            std::any_of(selection.assets.begin(), asset, [&](const auto& earlier) {
++                return earlier.packet_id == asset->packet_id;
++            })) return false;
++    }
++    return true;
++}
++
++void MmtpParser::discard_application_data() {
++    product_data_media_.clear();
++    product_dt_fragment_.reset();
++}
++
++void MmtpParser::forget_application_data_routes() {
++    for (auto& [id, package] : packages_) {
++        (void)id;
++        package.data_mpt_version.reset();
++        package.dt_packet.reset();
++        package.data_assets = {};
++        package.occupied_packets = {};
++        package.admitted_data_packets = {};
++        package.admitted_dt_packet.reset();
++        package.data_mpt_generation.reset();
++    }
++}
++
++void MmtpParser::retire_invalid_application_data() {
++    const auto& selected = application_data_.selection;
++    if (!selected || selected->source.context != context_ || accepts_application_data(*selected)) return;
++    const auto loss = ApplicationDataLoss{context_, selected->mpt_generation,
++        ApplicationDataLossReason::RouteRetired};
++    discard_application_data();
++    application_data_.selection.reset();
++    application_data_.payload_resource.reset();
++    ++application_data_.ingress_generation;
++    application_data_.on_loss(loss);
++}
++
++void MmtpParser::refresh_application_data_routes(ProductPackage* changed) {
++    for (auto& [id, package] : packages_) {
++        (void)id;
++        auto dt = package.dt_packet;
++        if (dt && std::any_of(packages_.begin(), packages_.end(), [&](const auto& other) {
++                return &other.second != &package && other.second.dt_packet == dt;
++            })) dt.reset();
++
++        storage::Vector<std::uint16_t> admitted;
++        for (const auto& asset : package.data_assets) {
++            std::size_t claims = 0;
++            for (const auto& [owner, other] : packages_) {
++                (void)owner;
++                const auto& pids = other.occupied_packets;
++                const auto range = std::equal_range(pids.begin(), pids.end(), asset.packet_id);
++                claims += static_cast<std::size_t>(range.second - range.first);
++                if (claims > 1) break;
++            }
++            const auto same_tag = std::count_if(package.data_assets.begin(), package.data_assets.end(),
++                [&](const auto& other) { return other.component_tag == asset.component_tag; });
++            if (claims == 1 && same_tag == 1) admitted.push_back(asset.packet_id);
++        }
++        if (&package == changed || package.admitted_dt_packet != dt ||
++            package.admitted_data_packets != admitted) {
++            package.admitted_dt_packet = dt;
++            package.admitted_data_packets = std::move(admitted);
++            if (dt && application_data_.next_mpt_generation != UINT64_MAX)
++                package.data_mpt_generation = ++application_data_.next_mpt_generation;
++            else package.data_mpt_generation.reset();
++        }
++    }
++    retire_invalid_application_data();
++}
++
+ bool MmtpParser::commit_product_mpt(MptSnapshot snapshot,
+-                                    aribtlv::storage::Vector<ParsedTrack> parsed) {
++                                    aribtlv::storage::Vector<ParsedTrack> parsed,
++                                    aribtlv::storage::Vector<std::uint16_t> occupied_packets) {
+     const auto& package_id = snapshot.package_id;
+     const auto input_offset = snapshot.input_offset;
+     const auto source_packet_id = snapshot.source_packet_id;
+@@ -121,7 +206,35 @@ bool MmtpParser::commit_product_mpt(MptSnapshot snapshot,
+         release_state_();
+     }
+     package.tracks = std::move(updated);
++    const bool changed_source = package.source_packet_id != source_packet_id;
+     package.source_packet_id = source_packet_id;
++    if (application_signalling_.enabled) {
++        // A conflicting repeat may refresh track timing, but it cannot change
++        // the data transport authorized by the first MPT on this source/version.
++        if (changed_source || package.data_mpt_version != snapshot.version) {
++            std::sort(occupied_packets.begin(), occupied_packets.end());
++            std::sort(snapshot.data_assets.begin(), snapshot.data_assets.end(),
++                [](const auto& a, const auto& b) { return a.packet_id < b.packet_id; });
++            const auto& route = snapshot.product_application_route;
++            const auto dt = route && route->dt_message_flag ? route->dt_packet_id : std::nullopt;
++            const bool changed_data = changed_source || package.dt_packet != dt ||
++                package.data_assets != snapshot.data_assets;
++            package.data_mpt_version = snapshot.version;
++            if (changed_data || package.occupied_packets != occupied_packets) {
++                package.dt_packet = dt;
++                package.data_assets = std::move(snapshot.data_assets);
++                package.occupied_packets = std::move(occupied_packets);
++                refresh_application_data_routes(changed_data ? &package : nullptr);
++            }
++        }
++        snapshot.data_assets.clear();
++        for (const auto& asset : package.data_assets) {
++            if (std::binary_search(package.admitted_data_packets.begin(),
++                    package.admitted_data_packets.end(), asset.packet_id))
++                snapshot.data_assets.push_back(asset);
++        }
++        snapshot.product_data_mpt_generation = package.data_mpt_generation;
++    }
+     on_mpt_snapshot_(std::move(snapshot));
+     return true;
+ }
+@@ -142,6 +255,7 @@ bool MmtpParser::commit_package_list(PackageListSnapshot snapshot) {
+     }
+     if (package_list_ && package_list_->version == snapshot.version &&
+         !same_roster(*package_list_, snapshot)) return false;
++    bool retired = false;
+     for (auto entry = packages_.begin(); entry != packages_.end();) {
+         const auto location = std::find_if(snapshot.packages.begin(), snapshot.packages.end(),
+             [&](const auto& value) { return value.package_id == entry->first; });
+@@ -154,7 +268,9 @@ bool MmtpParser::commit_package_list(PackageListSnapshot snapshot) {
+         }
+         release_package_();
+         entry = packages_.erase(entry);
++        retired = true;
+     }
++    if (retired && application_signalling_.enabled) refresh_application_data_routes(nullptr);
+     on_package_list_(snapshot);
+     snapshot.removed_track_ids = aribtlv::storage::Vector<std::uint64_t>{};
+     package_list_ = std::move(snapshot);
+diff --git a/src/mmtp_signalling_parser.cpp b/src/mmtp_signalling_parser.cpp
+index c5cecb8..2ce01f4 100644
+--- a/src/mmtp_signalling_parser.cpp
++++ b/src/mmtp_signalling_parser.cpp
+@@ -13,6 +13,18 @@ namespace {
+ bool information_message(const std::uint16_t id) {
+     return id == 0x0000 || id == 0x8000 || id == 0x8002;
+ }
++
++constexpr std::size_t max_dt_message = 7 + 4096;
++
++std::uint32_t mpeg2_crc(const std::uint8_t* data, std::size_t size) {
++    std::uint32_t crc = 0xffffffffU;
++    for (std::size_t i = 0; i < size; ++i) {
++        crc ^= static_cast<std::uint32_t>(data[i]) << 24U;
++        for (unsigned bit = 0; bit < 8; ++bit)
++            crc = (crc << 1U) ^ (crc >> 31U ? 0x04c11db7U : 0U);
++    }
++    return crc;
++}
+ }
+ 
+ std::optional<std::uint64_t> MmtpParser::application_generation(const std::uint16_t packet) const {
+@@ -21,6 +33,17 @@ std::optional<std::uint64_t> MmtpParser::application_generation(const std::uint1
+     return application_signalling_.generation;
+ }
+ 
++std::optional<std::uint64_t> MmtpParser::dt_generation(const std::uint16_t packet) const {
++    const auto& selected = application_data_.selection;
++    if (!selected || selected->source != ApplicationSignallingSource{context_, packet})
++        return std::nullopt;
++    return application_data_.ingress_generation;
++}
++
++void MmtpParser::application_data_pressure(std::uint64_t mpt_generation) {
++    application_data_.on_loss({context_, mpt_generation, ApplicationDataLossReason::ResourceLimit});
++}
++
+ void MmtpParser::discard_application_signalling(const std::uint16_t packet) {
+     const auto found = signalling_.find(packet);
+     if (found == signalling_.end()) return;
+@@ -45,13 +68,40 @@ bool MmtpParser::append(SignallingAssembler& assembler, const std::uint16_t pack
+             (prefix > 5 ? assembler.data[5] : data[5 - prefix]) == 0x9c;
+         const bool wanted_ait = assembler.application_generation &&
+             assembler.application_generation == application_generation(packet);
+-        if ((id && !information_message(*id)) || (ait && (!wanted_ait || prefix + size > 4101))) {
++        const bool dt = id == 0x8003;
++        const bool wanted_dt = dt && assembler.dt_generation &&
++            assembler.dt_generation == dt_generation(packet);
++        if ((id && !information_message(*id) && !wanted_dt) ||
++            (ait && (!wanted_ait || prefix + size > 4101)) ||
++            (dt && prefix + size > std::min(max_dt_message, limits_.max_signalling_message))) {
+             assembler.data.clear();
+             assembler.input_range = {};
+             assembler.state = FragmentState::Skipping;
+             return false;
+         }
+     }
++    if (limits_.collection_policy != CollectionPolicy::Full &&
++        ((assembler.data.size() >= 2 && read_be16(assembler.data.data()) == 0x8003) ||
++         (assembler.data.size() == 1 && size && assembler.data[0] == 0x80 && data[0] == 0x03) ||
++         (assembler.data.empty() && size >= 2 && read_be16(data) == 0x8003))) {
++        const auto generation = application_data_.selection->mpt_generation;
++        try {
++            const auto& resource = application_data_.payload_resource;
++            if (assembler.data.get_allocator().resource() != resource) {
++                storage::Vector<std::uint8_t> isolated(assembler.data.begin(), assembler.data.end(),
++                    storage::Allocator<std::uint8_t>{resource});
++                assembler.data = std::move(isolated);
++            }
++            assembler.data.insert(assembler.data.end(), data, data + size);
++        } catch (const std::bad_alloc&) {
++            assembler.data = {};
++            assembler.input_range = {};
++            assembler.state = FragmentState::Skipping;
++            application_data_pressure(generation);
++            return false;
++        }
++        return true;
++    }
+     if (size > limits_.max_signalling_message - assembler.data.size()) {
+         assembler.data.clear();
+         assembler.input_range = {};
+@@ -67,7 +117,8 @@ bool MmtpParser::append(SignallingAssembler& assembler, const std::uint16_t pack
+ void MmtpParser::accept_signalling_unit(const std::uint16_t packet_id,
+                                         const std::uint8_t* data, const std::size_t size,
+                                         const InputRange input_range,
+-                                        const std::optional<std::uint64_t> application_receipt) {
++                                        const std::optional<std::uint64_t> application_receipt,
++                                        const std::optional<std::uint64_t> dt_receipt) {
+     const auto input_offset = input_range.begin;
+     if (size < 2) {
+         on_error_(ErrorCode::MalformedInput, input_offset, true,
+@@ -76,7 +127,7 @@ void MmtpParser::accept_signalling_unit(const std::uint16_t packet_id,
+     }
+     const auto message_id = read_be16(data);
+     if (limits_.collection_policy != CollectionPolicy::Full &&
+-        !information_message(message_id)) return;
++        !information_message(message_id) && message_id != 0x8003) return;
+     if (limits_.collection_policy != CollectionPolicy::Full &&
+         message_id == 0x8000 && size >= 6 && data[5] == 0x9c) {
+         if (size <= 4101 && application_receipt && application_receipt == application_generation(packet_id)) {
+@@ -98,7 +149,7 @@ void MmtpParser::accept_signalling_unit(const std::uint16_t packet_id,
+     } else if (message_id == 0x8002) {
+         valid = parse_m2_short_message(packet_id, data, size, input_range);
+     } else if (message_id == 0x8003) {
+-        valid = parse_data_transmission_message(packet_id, data, size, input_offset);
++        valid = parse_data_transmission_message(packet_id, data, size, input_offset, dt_receipt);
+     }
+     if (!valid) {
+         on_error_(ErrorCode::MalformedInput, input_offset, true,
+@@ -621,12 +672,30 @@ bool MmtpParser::parse_m2_short_message(const std::uint16_t packet_id,
+     return parse_tables(data + 5, length, packet_id, input_range);
+ }
+ 
++namespace {
++template<class Table>
++void read_dt_header(Table& result, TransportContext context, std::uint16_t packet,
++                    const std::uint8_t* table, std::uint64_t input_offset) {
++    result.context = context;
++    result.source_packet_id = packet;
++    result.session_id = table[3];
++    result.version = static_cast<std::uint8_t>((table[5] >> 1U) & 0x1fU);
++    result.current_next = (table[5] & 0x01U) != 0;
++    result.section_number = table[6];
++    result.last_section_number = table[7];
++    result.input_offset = input_offset;
++}
++}
++
+ bool MmtpParser::parse_data_transmission_message(const std::uint16_t packet_id,
+                                                  const std::uint8_t* data,
+                                                  const std::size_t size,
+-                                                 const std::uint64_t input_offset) {
++                                                 const std::uint64_t input_offset,
++                                                 std::optional<std::uint64_t> dt_receipt) {
++    const bool product = limits_.collection_policy != CollectionPolicy::Full;
++    if (product && (!dt_receipt || dt_receipt != dt_generation(packet_id))) return true;
+     if (size < 7 || read_be16(data) != 0x8003) return false;
+-    if (!committed_mpt_raw_.empty() &&
++    if (!product && !committed_mpt_raw_.empty() &&
+         std::find(data_transmission_packet_ids_.begin(),
+                   data_transmission_packet_ids_.end(), packet_id) ==
+             data_transmission_packet_ids_.end()) {
+@@ -636,38 +705,65 @@ bool MmtpParser::parse_data_transmission_message(const std::uint16_t packet_id,
+     if (length != size - 7 || length < 12) return false;
+     const auto* table = data + 7;
+     const auto section_size = 3 + static_cast<std::size_t>(read_be16(table + 1) & 0x0fffU);
+-    if (section_size != length || section_size < 12) return false;
++    if (section_size != length) return false;
++
++    const auto id = table[0];
++    std::optional<std::uint64_t> generation;
++    if (product) {
++        if (id != 0xa3 && id != 0xa4) return true;
++        if (data[2] != 0 || size > std::min(max_dt_message, limits_.max_signalling_message) ||
++            (table[1] & 0x80U) == 0 ||
++            table[6] > table[7] || mpeg2_crc(table, section_size) != 0) return false;
++        if ((table[5] & 0x01U) == 0) return true;
++        const auto& selected = *application_data_.selection;
++        if (id == 0xa4) {
++            if (section_size < 24) return false;
++            const auto tag = read_be16(table + 12);
++            if (std::none_of(selected.assets.begin(), selected.assets.end(),
++                    [tag](const auto& asset) { return asset.component_tag == tag; })) return true;
++        }
++        generation = selected.mpt_generation;
++    }
++
++    const auto parse = [&]<class Table>(
++            bool (MmtpParser::*parser)(const std::uint8_t*, std::size_t, Table&),
++            const auto& callback) {
++        std::optional<Table> result;
++        try {
++            storage::Scope domain(product ? application_data_.payload_resource
++                                          : storage::active_resource());
++            result.emplace();
++            read_dt_header(*result, context_, packet_id, table, input_offset);
++            result->section_size = section_size;
++            result->product_data_generation = generation;
++            if (!(this->*parser)(table, section_size, *result)) return false;
++        } catch (const std::bad_alloc&) {
++            if (!generation) throw;
++            application_data_pressure(*generation);
++            return true;
++        }
++        if (!product || dt_receipt == dt_generation(packet_id)) callback(std::move(*result));
++        return true;
++    };
+ 
+-    DataTransmissionTable result;
+-    result.context = context_;
+-    result.source_packet_id = packet_id;
+-    result.table_id = table[0];
+-    result.session_id = table[3];
+-    result.version = static_cast<std::uint8_t>((table[5] >> 1U) & 0x1fU);
+-    result.current_next = (table[5] & 0x01U) != 0;
+-    result.section_number = table[6];
+-    result.last_section_number = table[7];
+-    result.data.assign(table, table + section_size);
+-    result.input_offset = input_offset;
+-    if (result.table_id == 0xa3 && !parse_data_directory_table(result)) return false;
+-    if (result.table_id == 0xa4 && !parse_data_asset_management_table(result)) return false;
+-    on_data_transmission_(std::move(result));
++    if (id == 0xa3) {
++        if (!parse(&MmtpParser::parse_data_directory_table, on_data_directory_)) return false;
++    } else if (id == 0xa4) {
++        if (!parse(&MmtpParser::parse_data_asset_management_table, on_data_asset_management_)) return false;
++    }
++    if (!product) {
++        DataTransmissionTable result;
++        read_dt_header(result, context_, packet_id, table, input_offset);
++        result.table_id = id;
++        result.data.assign(table, table + section_size);
++        on_data_transmission_(std::move(result));
++    }
+     return true;
+ }
+ 
+-bool MmtpParser::parse_data_directory_table(const DataTransmissionTable& table) {
+-    if (table.data.size() < 12) return false;
+-    ByteReader body(table.data.data() + 8, table.data.size() - 12);
+-    DataDirectoryTable result;
+-    result.context = table.context;
+-    result.source_packet_id = table.source_packet_id;
+-    result.session_id = table.session_id;
+-    result.version = table.version;
+-    result.current_next = table.current_next;
+-    result.section_number = table.section_number;
+-    result.last_section_number = table.last_section_number;
+-    result.input_offset = table.input_offset;
+-
++bool MmtpParser::parse_data_directory_table(const std::uint8_t* table, std::size_t size,
++                                            DataDirectoryTable& result) {
++    ByteReader body(table + 8, size - 12);
+     std::uint8_t base_path_length = 0;
+     aribtlv::storage::Vector<std::uint8_t> base_path;
+     std::uint8_t directory_count = 0;
+@@ -676,6 +772,7 @@ bool MmtpParser::parse_data_directory_table(const DataTransmissionTable& table)
+         return false;
+     }
+     result.base_path.assign(reinterpret_cast<const char*>(base_path.data()), base_path.size());
++    if (directory_count > body.remaining() / 6) return false;
+     result.directories.reserve(directory_count);
+     for (std::uint16_t directory_index = 0; directory_index < directory_count;
+          ++directory_index) {
+@@ -689,6 +786,7 @@ bool MmtpParser::parse_data_directory_table(const DataTransmissionTable& table)
+             return false;
+         }
+         directory.path.assign(reinterpret_cast<const char*>(path.data()), path.size());
++        if (file_count > body.remaining() / 3) return false;
+         directory.files.reserve(file_count);
+         for (std::uint32_t file_index = 0; file_index < file_count; ++file_index) {
+             DataDirectoryFile file;
+@@ -704,27 +802,18 @@ bool MmtpParser::parse_data_directory_table(const DataTransmissionTable& table)
+         result.directories.push_back(std::move(directory));
+     }
+     if (body.remaining() != 0) return false;
+-    on_data_directory_(std::move(result));
+     return true;
+ }
+ 
+-bool MmtpParser::parse_data_asset_management_table(const DataTransmissionTable& table) {
+-    if (table.data.size() < 23) return false;
+-    ByteReader body(table.data.data() + 8, table.data.size() - 12);
+-    DataAssetManagementTable result;
+-    result.context = table.context;
+-    result.source_packet_id = table.source_packet_id;
+-    result.session_id = table.session_id;
+-    result.version = table.version;
+-    result.current_next = table.current_next;
+-    result.section_number = table.section_number;
+-    result.last_section_number = table.last_section_number;
+-    result.input_offset = table.input_offset;
++bool MmtpParser::parse_data_asset_management_table(const std::uint8_t* table, std::size_t size,
++                                                   DataAssetManagementTable& result) {
++    ByteReader body(table + 8, size - 12);
+     std::uint8_t mpu_count = 0;
+     if (!body.read_u32(result.transaction_id) || !body.read_u16(result.component_tag) ||
+         !body.read_u32(result.download_id) || !body.read_u8(mpu_count)) {
+         return false;
+     }
++    if (mpu_count > body.remaining() / 12) return false;
+     result.mpus.reserve(mpu_count);
+     for (std::uint16_t mpu_index = 0; mpu_index < mpu_count; ++mpu_index) {
+         DataAssetMpu mpu;
+@@ -743,6 +832,7 @@ bool MmtpParser::parse_data_asset_management_table(const DataTransmissionTable&
+         }
+         std::uint16_t item_count = 0;
+         if (!body.read_u16(item_count)) return false;
++        if (item_count > body.remaining() / (mpu.index_item ? 2 : 13)) return false;
+         mpu.items.reserve(item_count);
+         for (std::uint32_t item_index = 0; item_index < item_count; ++item_index) {
+             DataAssetItem item;
+@@ -783,7 +873,6 @@ bool MmtpParser::parse_data_asset_management_table(const DataTransmissionTable&
+         body.remaining() != 0) {
+         return false;
+     }
+-    on_data_asset_management_(std::move(result));
+     return true;
+ }
+ 
+@@ -1290,6 +1379,9 @@ bool MmtpParser::parse_mpt(const std::uint8_t* data, const std::size_t size,
+ 
+     aribtlv::storage::Vector<ParsedTrack> parsed_tracks;
+     aribtlv::storage::Vector<DataAssetInfo> parsed_data_assets;
++    aribtlv::storage::Vector<std::uint16_t> occupied_packets;
++    const bool product_data = limits_.collection_policy != CollectionPolicy::Full &&
++        application_signalling_.enabled;
+     std::size_t unsupported_assets = 0;
+     bool ambiguous_locations = false;
+ 
+@@ -1309,7 +1401,11 @@ bool MmtpParser::parse_mpt(const std::uint8_t* data, const std::size_t size,
+         }
+         (void)clock_flags;
+ 
++        const std::string_view asset_type(reinterpret_cast<const char*>(asset_type_data), 4);
++        const bool data_asset = asset_type == "aapp" || asset_type == "asgd" || asset_type == "aagd";
++        bool ambiguous_asset = false;
+         std::optional<std::uint16_t> packet_id;
++        const auto first_claim = occupied_packets.size();
+         for (std::uint16_t location_index = 0; location_index < location_count; ++location_index) {
+             if (limits_.collection_policy == CollectionPolicy::Full) {
+                 if (!skip_general_location(body, packet_id)) return false;
+@@ -1317,8 +1413,11 @@ bool MmtpParser::parse_mpt(const std::uint8_t* data, const std::size_t size,
+                 std::optional<std::uint16_t> candidate;
+                 if (!skip_general_location(body, candidate)) return false;
+                 if (candidate) {
+-                    ambiguous_locations |= packet_id && packet_id != candidate;
++                    ambiguous_asset |= packet_id && packet_id != candidate;
+                     packet_id = candidate;
++                    if (product_data && std::find(occupied_packets.begin() +
++                            static_cast<std::ptrdiff_t>(first_claim), occupied_packets.end(), *candidate) ==
++                            occupied_packets.end()) occupied_packets.push_back(*candidate);
+                 }
+             }
+         }
+@@ -1332,9 +1431,24 @@ bool MmtpParser::parse_mpt(const std::uint8_t* data, const std::size_t size,
+         AssetMetadata metadata;
+         ByteReader descriptor_reader(descriptors, descriptors_length);
+         if (!parse_descriptors(descriptor_reader, metadata, on_error_, input_offset)) return false;
+-        const std::string_view asset_type(reinterpret_cast<const char*>(asset_type_data), 4);
+-        if (limits_.collection_policy != CollectionPolicy::Full &&
+-            (asset_type == "aapp" || asset_type == "asgd" || asset_type == "aagd")) continue;
++        if (limits_.collection_policy != CollectionPolicy::Full && data_asset) {
++            if (product_data && packet_id && !ambiguous_asset && metadata.component_tag &&
++                !asset_id.empty()) {
++                DataAssetInfo info;
++                info.context = context_;
++                info.packet_id = *packet_id;
++                info.asset_id = std::move(asset_id);
++                info.asset_type = asset_type;
++                info.component_tag = *metadata.component_tag;
++                info.identifier_type = identifier_type;
++                info.asset_id_scheme = asset_id_scheme;
++                parsed_data_assets.push_back(std::move(info));
++            } else if (!product_data) {
++                ambiguous_locations |= ambiguous_asset;
++            }
++            continue;
++        }
++        ambiguous_locations |= ambiguous_asset;
+         if (!packet_id.has_value()) {
+             if (limits_.collection_policy != CollectionPolicy::Full) ++unsupported_assets;
+             continue;
+@@ -1370,8 +1484,7 @@ bool MmtpParser::parse_mpt(const std::uint8_t* data, const std::size_t size,
+         }
+         if (supported) {
+             parsed_tracks.push_back(ParsedTrack{std::move(track), std::move(metadata)});
+-        } else if (limits_.collection_policy == CollectionPolicy::Full &&
+-                   (asset_type == "aapp" || asset_type == "asgd" || asset_type == "aagd")) {
++        } else if (limits_.collection_policy == CollectionPolicy::Full && data_asset) {
+             DataAssetInfo info;
+             info.context = context_;
+             info.packet_id = *packet_id;
+@@ -1417,7 +1530,9 @@ bool MmtpParser::parse_mpt(const std::uint8_t* data, const std::size_t size,
+             snapshot.product_application_route = product_application_route(program_descriptor_reader);
+         snapshot.unsupported_assets = unsupported_assets;
+         snapshot.asset_timing = std::move(timing);
+-        return commit_product_mpt(std::move(snapshot), std::move(parsed_tracks));
++        snapshot.data_assets = std::move(parsed_data_assets);
++        return commit_product_mpt(std::move(snapshot), std::move(parsed_tracks),
++                                  std::move(occupied_packets));
+     }
+     aribtlv::storage::Vector<std::uint16_t> track_packet_ids;
+     track_packet_ids.reserve(parsed_tracks.size());
+@@ -1572,6 +1687,8 @@ bool MmtpParser::parse_signalling_aggregate(const std::uint16_t packet_id,
+                                              const bool length_extension) {
+     const auto input_offset = input_range.begin;
+     const std::size_t length_size = length_extension ? 4 : 2;
++    const auto ait_receipt = application_generation(packet_id);
++    const auto dt_receipt = dt_generation(packet_id);
+     while (body_size != 0) {
+         if (body_size < length_size) {
+             on_error_(ErrorCode::MalformedInput, input_offset, true,
+@@ -1589,7 +1706,7 @@ bool MmtpParser::parse_signalling_aggregate(const std::uint16_t packet_id,
+                       input_offset, true, "aggregated signalling unit length exceeds bounds");
+             return false;
+         }
+-        accept_signalling_unit(packet_id, body, unit_size, input_range, application_generation(packet_id));
++        accept_signalling_unit(packet_id, body, unit_size, input_range, ait_receipt, dt_receipt);
+         body += unit_size;
+         body_size -= unit_size;
+     }
+@@ -1608,11 +1725,13 @@ void MmtpParser::parse_signalling(const std::uint16_t packet_id,
+     }
+     const auto flags = data[0];
+     const auto fragmentation = static_cast<std::uint8_t>(flags >> 6U);
++    const auto ingress = dt_generation(packet_id);
+     const bool length_extension = ((flags >> 1U) & 1U) != 0;
+     const bool aggregation = (flags & 1U) != 0;
+     const auto* body = data + 2;
+     auto body_size = size - 2;
+     if (limits_.collection_policy != CollectionPolicy::Full && fragmentation == 0) {
++        if (ingress) product_dt_fragment_.reset();
+         auto previous = signalling_.find(packet_id);
+         if (previous != signalling_.end()) {
+             signalling_.erase(previous);
+@@ -1621,7 +1740,8 @@ void MmtpParser::parse_signalling(const std::uint16_t packet_id,
+         if (aggregation)
+             parse_signalling_aggregate(packet_id, body, body_size, input_range, length_extension);
+         else
+-            accept_signalling_unit(packet_id, body, body_size, input_range, application_generation(packet_id));
++            accept_signalling_unit(packet_id, body, body_size, input_range,
++                                   application_generation(packet_id), ingress);
+         return;
+     }
+     if (limits_.collection_policy != CollectionPolicy::Full && aggregation) {
+@@ -1629,53 +1749,76 @@ void MmtpParser::parse_signalling(const std::uint16_t packet_id,
+                   "aggregated signalling payload is also fragmented");
+         return;
+     }
+-    if (limits_.collection_policy != CollectionPolicy::Full && !(data[0] & 1U)) {
+-        const auto fragment = data[0] >> 6U;
+-        if (fragment <= 1 && size >= 4 && !information_message(read_be16(data + 2))) {
+-            auto previous = signalling_.find(packet_id);
+-            if (previous != signalling_.end()) {
+-                signalling_.erase(previous);
+-                release_state_();
++    auto entry = signalling_.find(packet_id);
++    const auto discard_regular = [&] {
++        if (entry == signalling_.end()) return;
++        signalling_.erase(entry);
++        entry = signalling_.end();
++        release_state_();
++    };
++    bool isolated = false;
++    if (limits_.collection_policy != CollectionPolicy::Full) {
++        const auto id = body_size >= 2 ? read_be16(body) : std::uint16_t{0};
++        if (fragmentation == 1) {
++            if (ingress) {
++                product_dt_fragment_.reset();
++                // The first two bytes may arrive in different fragments.
++                isolated = id == 0x8003 || body_size == 0 ||
++                    (body_size == 1 && body[0] == 0x80);
+             }
+-            return;
++            if (isolated) {
++                discard_regular();
++                product_dt_fragment_.emplace();
++            } else if (body_size >= 2 && !information_message(id)) {
++                discard_regular();
++                return;
++            }
++        } else {
++            isolated = ingress && product_dt_fragment_.has_value();
++            if (!isolated && entry == signalling_.end()) return;
+         }
+-        if (fragment >= 2 && !signalling_.contains(packet_id)) return;
+     }
+-    auto assembler_entry = signalling_.find(packet_id);
+-    if (assembler_entry == signalling_.end()) {
++    if (!isolated && entry == signalling_.end()) {
+         if (!acquire_state_()) {
+             on_error_(ErrorCode::ResourceLimit, input_offset, true,
+                       "global MMTP packet/track-state limit exceeded");
+             return;
+         }
+-        assembler_entry = signalling_.emplace(packet_id, SignallingAssembler{}).first;
++        entry = signalling_.emplace(packet_id, SignallingAssembler{}).first;
+     }
+     struct RetireCompleted {
+         MmtpParser& parser;
+         std::uint16_t packet;
++        bool isolated;
+         ~RetireCompleted() {
+             if (parser.limits_.collection_policy == CollectionPolicy::Full) return;
++            if (isolated) {
++                auto& slot = parser.product_dt_fragment_;
++                if (slot && slot->state != FragmentState::Collecting) slot.reset();
++                return;
++            }
+             const auto entry = parser.signalling_.find(packet);
+             if (entry != parser.signalling_.end() && entry->second.state != FragmentState::Collecting) {
+                 parser.signalling_.erase(entry);
+                 parser.release_state_();
+             }
+         }
+-    } retire{*this, packet_id};
+-    auto& assembler = assembler_entry->second;
+-
++    } retire{*this, packet_id, isolated};
++    auto& assembler = isolated ? *product_dt_fragment_ : entry->second;
+ 
+     if (assembler.state != FragmentState::Initial && sequence == assembler.last_sequence) {
+         return; // duplicate signalling packet
+     }
+     if (assembler.state != FragmentState::Initial && sequence != assembler.last_sequence + 1U) {
+-        if (!assembler.data.empty()) {
+-            on_error_(ErrorCode::Discontinuity, input_offset, true,
+-                      "MMTP signalling sequence jump dropped an incomplete unit");
+-        }
++        const bool incomplete = !assembler.data.empty();
+         assembler.data.clear();
+         assembler.input_range = {};
+         assembler.state = FragmentState::Skipping;
++        if (incomplete) {
++            on_error_(ErrorCode::Discontinuity, input_offset, true,
++                      "MMTP signalling sequence jump dropped an incomplete unit");
++            if (isolated && ingress != dt_generation(packet_id)) return;
++        }
+     }
+     assembler.last_sequence = sequence;
+ 
+@@ -1699,13 +1842,14 @@ void MmtpParser::parse_signalling(const std::uint16_t packet_id,
+         assembler.data.clear();
+         assembler.input_range = {};
+         assembler.state = FragmentState::Idle;
+-        accept_signalling_unit(packet_id, body, body_size, input_range, std::nullopt);
++        accept_signalling_unit(packet_id, body, body_size, input_range, std::nullopt, std::nullopt);
+         break;
+     case 1:
+         assembler.data.clear();
+         assembler.input_range = input_range;
+         assembler.state = FragmentState::Collecting;
+         assembler.application_generation = application_generation(packet_id);
++        assembler.dt_generation = ingress;
+         append(assembler, packet_id, body, body_size, input_offset);
+         break;
+     case 2:
+@@ -1713,9 +1857,9 @@ void MmtpParser::parse_signalling(const std::uint16_t packet_id,
+             return;
+         }
+         if (assembler.state != FragmentState::Collecting) {
++            assembler.state = FragmentState::Skipping;
+             on_error_(ErrorCode::MalformedInput, input_offset, true,
+                       "middle signalling fragment has no first fragment");
+-            assembler.state = FragmentState::Skipping;
+             return;
+         }
+         append(assembler, packet_id, body, body_size, input_offset);
+@@ -1738,13 +1882,14 @@ void MmtpParser::parse_signalling(const std::uint16_t packet_id,
+                 // An MPT callback can change the application source during
+                 // dispatch. Retire the completed fragment slot first.
+                 auto complete = std::move(assembler);
+-                signalling_.erase(assembler_entry);
+-                release_state_();
++                if (isolated) product_dt_fragment_.reset();
++                else discard_regular();
+                 accept_signalling_unit(packet_id, complete.data.data(), complete.data.size(),
+-                                       range, complete.application_generation);
++                                       range, complete.application_generation, complete.dt_generation);
+                 return;
+             }
+-            accept_signalling_unit(packet_id, assembler.data.data(), assembler.data.size(), range, std::nullopt);
++            accept_signalling_unit(packet_id, assembler.data.data(), assembler.data.size(), range,
++                                   std::nullopt, std::nullopt);
+         } else if (limits_.collection_policy != CollectionPolicy::Full) {
+             return;
+         }
+diff --git a/src/tlv_parser.cpp b/src/tlv_parser.cpp
+index 335e1d7..fa251fd 100644
+--- a/src/tlv_parser.cpp
++++ b/src/tlv_parser.cpp
+@@ -6,8 +6,10 @@
+ 
+ namespace aribtlv::detail {
+ 
+-TlvParser::TlvParser(const Limits& limits, PacketCallback on_packet, ErrorCallback on_error)
+-    : limits_(limits), on_packet_(std::move(on_packet)), on_error_(std::move(on_error)) {}
++TlvParser::TlvParser(const Limits& limits, PacketCallback on_packet, ErrorCallback on_error,
++                     ResyncCallback on_resync)
++    : limits_(limits), on_packet_(std::move(on_packet)), on_error_(std::move(on_error)),
++      on_resync_(std::move(on_resync)) {}
+ 
+ void TlvParser::push(const std::uint8_t* data, const std::size_t size) {
+     if (size == 0) return;
+@@ -209,6 +211,7 @@ void TlvParser::process(const bool end_of_stream) {
+ 
+         const auto* header = buffer_.data() + cursor_;
+         if (header[0] != 0x7f) {
++            on_resync_(current_offset());
+             on_error_(ErrorCode::MalformedInput, current_offset(), true,
+                       "lost TLV synchronization");
+             synchronized_ = false;
+@@ -218,6 +221,7 @@ void TlvParser::process(const bool end_of_stream) {
+ 
+         const auto payload_size = static_cast<std::size_t>(read_be16(header + 2));
+         if (payload_size > limits_.max_tlv_payload) {
++            on_resync_(current_offset());
+             on_error_(ErrorCode::ResourceLimit, current_offset(), true,
+                       "TLV payload length exceeds configured limit");
+             synchronized_ = false;
+diff --git a/src/tlv_parser.hpp b/src/tlv_parser.hpp
+index 3f294f8..b25c299 100644
+--- a/src/tlv_parser.hpp
++++ b/src/tlv_parser.hpp
+@@ -22,7 +22,8 @@ class TlvParser {
+ public:
+     using PacketCallback = aribtlv::storage::Function<void(const TlvPacketView&)>;
+ 
+-    TlvParser(const Limits&, PacketCallback, ErrorCallback);
++    using ResyncCallback = storage::Function<void(std::uint64_t)>;
++    TlvParser(const Limits&, PacketCallback, ErrorCallback, ResyncCallback);
+ 
+     void push(const std::uint8_t* data, std::size_t size);
+     void flush();
+@@ -40,6 +41,7 @@ private:
+     Limits limits_;
+     PacketCallback on_packet_;
+     ErrorCallback on_error_;
++    ResyncCallback on_resync_;
+     aribtlv::storage::Vector<std::uint8_t> buffer_;
+     std::size_t cursor_ = 0;
+     std::uint64_t buffer_offset_ = 0;
+diff --git a/tests/demuxer_tests.cpp b/tests/demuxer_tests.cpp
+index e52f497..1a45da7 100644
+--- a/tests/demuxer_tests.cpp
++++ b/tests/demuxer_tests.cpp
+@@ -1813,6 +1813,314 @@ void test_c_api_projects_complete_media_provenance() {
+           "C event lost complete ranges or original source timing");
+ }
+ 
++struct ProductDataSink final : aribtlv::Sink {
++    std::vector<aribtlv::MptSnapshot> mpts;
++    std::vector<aribtlv::DataDirectoryTable> directories;
++    std::vector<aribtlv::DataAssetManagementTable> management;
++    std::vector<aribtlv::DataUnit> units;
++    std::vector<aribtlv::ApplicationDataLoss> losses;
++    std::size_t resynchronizations = 0;
++    std::size_t timed_units = 0;
++    void onService(const aribtlv::ServiceInfo&) override {}
++    void onTrack(const aribtlv::TrackInfo&) override {}
++    void onAccessUnit(aribtlv::AccessUnit&&) override { ++timed_units; }
++    void onError(const aribtlv::Error&) override {}
++    void onInputResynchronized(std::uint64_t) override { ++resynchronizations; }
++    void onMptSnapshot(const aribtlv::MptSnapshot& value) override { mpts.push_back(value); }
++    void onDataDirectoryTable(const aribtlv::DataDirectoryTable& value) override {
++        directories.push_back(value);
++    }
++    void onDataAssetManagementTable(const aribtlv::DataAssetManagementTable& value) override {
++        management.push_back(value);
++    }
++    void onDataUnit(aribtlv::DataUnit&& value) override { units.push_back(std::move(value)); }
++    void onApplicationDataLoss(const aribtlv::ApplicationDataLoss& value) override {
++        losses.push_back(value);
++    }
++};
++
++void feed(aribtlv::Demuxer& demuxer, const aribtlv::storage::Vector<std::uint8_t>& packet) {
++    demuxer.push(packet.data(), packet.size());
++}
++
++aribtlv::storage::Vector<std::uint8_t> product_mpt(
++    std::uint8_t package, std::optional<std::uint16_t> dt, std::uint16_t data_pid,
++    std::uint8_t version, std::uint8_t resolution = 0x0f) {
++    aribtlv::storage::Vector<std::uint8_t> program;
++    aribtlv::storage::Vector<std::uint8_t> declaration{
++        0x1f, resolution, static_cast<std::uint8_t>(dt ? 0xc0 : 0x80), 0, 0xf0, 0x10};
++    if (dt) {
++        declaration.push_back(0);
++        append_u16(declaration, *dt);
++    }
++    descriptor(program, 0x8034, declaration);
++    aribtlv::storage::Vector<std::uint8_t> component;
++    descriptor(component, 0x8011, {0x12, 0x34});
++    aribtlv::storage::Vector<std::uint8_t> body{0xfc, 2, 0, package};
++    append_u16(body, program.size());
++    body.insert(body.end(), program.begin(), program.end());
++    body.push_back(4);
++    asset(body, data_pid, "aapp", component);
++    component.back() = 0x35;
++    asset(body, 0xf032, "asgd", component);
++    component.back() = 0x36;
++    asset(body, 0xf033, "aagd", component);
++    asset(body, 0xf040, "hev1", {});
++    aribtlv::storage::Vector<std::uint8_t> mpt{0x20, version};
++    append_u16(mpt, body.size());
++    mpt.insert(mpt.end(), body.begin(), body.end());
++    aribtlv::storage::Vector<std::uint8_t> message{0, 0, 0};
++    append_u32(message, 1 + mpt.size());
++    message.push_back(0);
++    message.insert(message.end(), mpt.begin(), mpt.end());
++    return message;
++}
++
++aribtlv::storage::Vector<std::uint8_t> product_dt(
++    std::uint8_t id, std::uint8_t version = 0, std::uint8_t flags = 0xc9,
++    std::uint8_t section = 0, std::uint8_t last = 0) {
++    aribtlv::storage::Vector<std::uint8_t> table{id, 0xf0, 0, 0x2a, 0xff, flags, section, last};
++    if (id == 0xa3) table.insert(table.end(), {1, '/', 0});
++    else table.insert(table.end(), {0, 0, 0, 1, 0x12, 0x34, 0, 0, 0, 2, 0, 0});
++    table[2] = static_cast<std::uint8_t>(table.size() + 1);
++    std::uint32_t crc = 0xffffffffU;
++    for (const auto byte : table) {
++        crc ^= static_cast<std::uint32_t>(byte) << 24U;
++        for (int bit = 0; bit < 8; ++bit)
++            crc = (crc << 1U) ^ (crc >> 31U ? 0x04c11db7U : 0);
++    }
++    append_u32(table, crc);
++    aribtlv::storage::Vector<std::uint8_t> message{0x80, 0x03, version};
++    append_u32(message, table.size());
++    message.insert(message.end(), table.begin(), table.end());
++    return message;
++}
++
++void feed_mpt(aribtlv::Demuxer& demuxer, std::uint8_t package, std::uint16_t dt,
++              std::uint16_t data_pid, std::uint8_t version, std::uint16_t mpt_pid = 0) {
++    const auto packet = signalling_tlv(version, 0, product_mpt(package, dt, data_pid, version), mpt_pid);
++    feed(demuxer, packet);
++    feed(demuxer, packet);
++}
++
++aribtlv::ProductApplicationDataSelection product_selection(const ProductDataSink& sink) {
++    const auto& snapshot = sink.mpts.back();
++    check(snapshot.product_data_mpt_generation && snapshot.data_assets.size() == 3,
++          "MPT did not project all three opted-in data asset types");
++    const auto& asset = snapshot.data_assets.front();
++    check(asset.context == aribtlv::TransportContext{aribtlv::HcfbContext{1}} &&
++          asset.packet_id == 0xf031 && asset.component_tag == 0x1234 &&
++          asset.asset_id == aribtlv::storage::Vector<std::uint8_t>{0xf0, 0x31} &&
++          asset.asset_type == "aapp" && snapshot.data_assets[1].asset_type == "asgd" &&
++          snapshot.data_assets[2].asset_type == "aagd", "MPT lost selected asset provenance");
++    return {{snapshot.context, *snapshot.product_application_route->dt_packet_id},
++            *snapshot.product_data_mpt_generation, {asset}};
++}
++
++void test_product_dt_requires_selected_route_and_valid_current_sections() {
++    ProductDataSink sink;
++    aribtlv::Limits limits;
++    limits.collection_policy = aribtlv::CollectionPolicy::Information;
++    aribtlv::Demuxer demuxer(sink, limits);
++    feed_mpt(demuxer, 0x65, 0xf020, 0xf031, 1);
++    check(!sink.mpts.empty() && sink.mpts.back().data_assets.empty() &&
++          !sink.mpts.back().product_data_mpt_generation, "disabled MPT projected application assets");
++    const auto ddmt = product_dt(0xa3);
++    feed(demuxer, signalling_tlv(1, 0, ddmt, 0xf020));
++    check(sink.directories.empty(), "Information default admitted DT");
++    demuxer.setApplicationSignalling(true, std::nullopt);
++    feed_mpt(demuxer, 0x65, 0xf020, 0xf031, 2);
++    const auto select = product_selection(sink);
++    auto wrong = select;
++    wrong.source.packet_id = 0xf021;
++    check(!demuxer.setApplicationData(wrong), "DT selected a PID without current MPT provenance");
++    wrong = select;
++    wrong.assets.front().asset_id[0] = 0;
++    check(!demuxer.setApplicationData(wrong), "DT selected a different asset on the same PID");
++    check(demuxer.setApplicationData(select), "current DT route could not be selected");
++
++    auto corrupt = ddmt;
++    corrupt.back() ^= 1;
++    feed(demuxer, signalling_tlv(2, 0, corrupt, 0xf020));
++    feed(demuxer, signalling_tlv(3, 0, product_dt(0xa3, 1), 0xf020));
++    feed(demuxer, signalling_tlv(4, 0, product_dt(0xa3, 0, 0xc8), 0xf020));
++    feed(demuxer, signalling_tlv(5, 0, product_dt(0xa3, 0, 0xc9, 1, 0), 0xf020));
++    feed(demuxer, signalling_tlv(6, 0, ddmt, 0xf021));
++    feed(demuxer, tlv_for_mmtp(2, signalling_mmtp(6, 0, ddmt, 0xf020)));
++    auto corrupt_damt = product_dt(0xa4);
++    corrupt_damt.back() ^= 1;
++    feed(demuxer, signalling_tlv(7, 0, corrupt_damt, 0xf020));
++    check(sink.directories.empty() && sink.management.empty() && !sink.resynchronizations,
++          "DT exposed invalid, noncurrent, or wrong-source sections");
++
++    feed(demuxer, signalling_tlv(8, 0, ddmt, 0xf020));
++    feed(demuxer, signalling_tlv(9, 0, product_dt(0xa4, 0, 0xc9, 1, 1), 0xf020));
++    check(sink.directories.size() == 1 && sink.directories.front().base_path == "/" &&
++          sink.directories.front().section_size == 15 &&
++          sink.directories.front().product_data_generation == select.mpt_generation &&
++          sink.management.size() == 1 && sink.management.front().component_tag == 0x1234 &&
++          sink.management.front().section_number == 1 && sink.management.front().section_size == 24,
++          "DT lost valid DDMT/DAMT content or section provenance");
++}
++
++void test_product_dt_and_media_fragments_cannot_cross_a_rebind() {
++    ProductDataSink sink;
++    aribtlv::Limits limits;
++    limits.collection_policy = aribtlv::CollectionPolicy::Information;
++    aribtlv::Demuxer demuxer(sink, limits);
++    demuxer.setApplicationSignalling(true, std::nullopt);
++    feed_mpt(demuxer, 0x65, 0xf020, 0xf031, 1);
++    const auto old = product_selection(sink);
++    check(demuxer.setApplicationData(old), "initial DT route could not be selected");
++    feed(demuxer, signalling_tlv(2, 0, product_mpt(0x65, 0xf020, 0xf031, 2, 0x1f), 0));
++    check(product_selection(sink).mpt_generation == old.mpt_generation,
++          "unchanged DT provenance was retired by an MPT version or resolution change");
++    const auto ddmt = product_dt(0xa3);
++    const aribtlv::storage::Vector<std::uint8_t> head(ddmt.begin(), ddmt.begin() + 1);
++    const aribtlv::storage::Vector<std::uint8_t> tail(ddmt.begin() + 1, ddmt.end());
++    feed(demuxer, signalling_tlv(3, 0x40, head, 0xf020));
++    const auto media = [&](std::uint16_t pid, std::uint32_t seq, std::uint8_t fragmentation,
++                           std::uint16_t context = 1, bool timed = false) {
++        auto payload = non_timed_mpu_payload(3, {0xa5}, 7);
++        payload[2] |= static_cast<std::uint8_t>((fragmentation << 1U) | (timed ? 0x08 : 0));
++        feed(demuxer, tlv_for_mmtp(context, mmtp_packet(pid, seq, 0, false, payload)));
++    };
++    media(0xf031, 1, 1);
++    feed_mpt(demuxer, 0x65, 0xf021, 0xf031, 3);
++    check(!demuxer.setApplicationData(old), "old DT route authorized after MPT replacement");
++    feed_mpt(demuxer, 0x65, 0xf020, 0xf031, 4);
++    const auto next = product_selection(sink);
++    check(next.mpt_generation != old.mpt_generation && !demuxer.setApplicationData(old) &&
++          demuxer.setApplicationData(next), "return to the same DT PID accepted stale provenance");
++    feed(demuxer, signalling_tlv(4, 0xc0, tail, 0xf020));
++    media(0xf031, 2, 3);
++    media(0xf031, 3, 0, 2);
++    media(0xf032, 3, 0);
++    media(0xf031, 3, 0, 1, true);
++    check(sink.directories.empty() && sink.units.empty() && sink.timed_units == 0,
++          "prior-generation fragments or unadmitted media reached product sinks");
++    media(0xf031, 4, 0);
++    check(sink.units.size() == 1 && sink.units.front().item_id == 7 &&
++          sink.units.front().data == aribtlv::storage::Vector<std::uint8_t>{0xa5} &&
++          sink.units.front().product_data_generation == next.mpt_generation,
++          "selected non-timed data did not reach the product sink");
++}
++
++void test_product_dt_preserves_first_facts_for_each_mpt_version() {
++    ProductDataSink sink;
++    aribtlv::Limits limits;
++    limits.collection_policy = aribtlv::CollectionPolicy::Information;
++    aribtlv::Demuxer demuxer(sink, limits);
++    demuxer.setApplicationSignalling(true, std::nullopt);
++    feed_mpt(demuxer, 0x65, 0xf020, 0xf031, 9);
++    const auto selected = product_selection(sink);
++    check(demuxer.setApplicationData(selected), "initial DT selection failed");
++    const auto accepted_assets = sink.mpts.back().data_assets;
++
++    const auto disabled = product_mpt(0x65, std::nullopt, 0xf034, 9);
++    feed(demuxer, signalling_tlv(10, 0, disabled, 0));
++    check(sink.mpts.back().product_application_route &&
++          !sink.mpts.back().product_application_route->dt_message_flag,
++          "conflicting MPT did not reach the ordinary snapshot path");
++    check(sink.mpts.back().product_data_mpt_generation == selected.mpt_generation &&
++          sink.mpts.back().data_assets == accepted_assets && sink.losses.empty(),
++          "conflicting same-version MPT changed the accepted DT or asset facts");
++    feed(demuxer, signalling_tlv(11, 0, product_dt(0xa3), 0xf020));
++    check(sink.directories.size() == 1, "same-version conflict disabled DT dispatch");
++
++    feed(demuxer, signalling_tlv(12, 0, product_mpt(0x65, std::nullopt, 0xf034, 10), 0));
++    check(!sink.mpts.back().product_data_mpt_generation && !demuxer.setApplicationData(selected),
++          "new MPT version did not withdraw its prior DT route");
++    const auto disabled_assets = sink.mpts.back().data_assets;
++    feed(demuxer, signalling_tlv(13, 0, product_mpt(0x65, 0xf020, 0xf031, 10), 0));
++    check(!sink.mpts.back().product_data_mpt_generation &&
++          sink.mpts.back().data_assets == disabled_assets,
++          "conflicting same-version MPT rearmed DT after withdrawal");
++
++    feed_mpt(demuxer, 0x65, 0xf020, 0xf031, 11);
++    const auto fresh = product_selection(sink);
++    check(fresh.mpt_generation != selected.mpt_generation && demuxer.setApplicationData(fresh),
++          "new MPT version did not admit fresh DT evidence");
++}
++
++void test_product_dt_fragments_do_not_use_playback_packet_slots() {
++    ProductDataSink sink;
++    aribtlv::Limits limits;
++    limits.collection_policy = aribtlv::CollectionPolicy::Information;
++    limits.max_packet_states = 1; // the fixture's sole video track takes this slot
++    aribtlv::Demuxer demuxer(sink, limits);
++    demuxer.setApplicationSignalling(true, std::nullopt);
++    feed_mpt(demuxer, 0x65, 0xf020, 0xf031, 1);
++    check(demuxer.setApplicationData(product_selection(sink)), "initial DT selection failed");
++    const auto ddmt = product_dt(0xa3);
++    const aribtlv::storage::Vector<std::uint8_t> head(ddmt.begin(), ddmt.begin() + 1);
++    const aribtlv::storage::Vector<std::uint8_t> tail(ddmt.begin() + 1, ddmt.end());
++    feed(demuxer, signalling_tlv(3, 0x40, head, 0xf020));
++    feed(demuxer, signalling_tlv(4, 0xc0, tail, 0xf020));
++    check(sink.directories.size() == 1, "DT fragments competed for a playback packet slot");
++}
++
++void test_product_dt_retires_a_colliding_same_flow_package() {
++    ProductDataSink sink;
++    aribtlv::Limits limits;
++    limits.collection_policy = aribtlv::CollectionPolicy::Information;
++    aribtlv::Demuxer demuxer(sink, limits);
++    demuxer.setApplicationSignalling(true, std::nullopt);
++    feed_mpt(demuxer, 0x65, 0xf020, 0xf031, 1);
++    const auto old = product_selection(sink);
++    check(demuxer.setApplicationData(old), "initial package did not select its DT route");
++    feed_mpt(demuxer, 0x66, 0xf020, 0xf031, 2, 0xf009);
++    feed(demuxer, signalling_tlv(5, 0, product_dt(0xa3), 0xf020));
++    check(!demuxer.setApplicationData(old) && sink.directories.empty(),
++          "DT was dispatched after a second package claimed the physical source");
++}
++
++void test_product_dt_reports_isolated_storage_pressure_and_framing_loss() {
++    class Budget final : public std::pmr::memory_resource {
++    public:
++        bool refuse = true;
++    private:
++        void* do_allocate(std::size_t size, std::size_t align) override {
++            if (refuse) throw std::bad_alloc{};
++            return std::pmr::new_delete_resource()->allocate(size, align);
++        }
++        void do_deallocate(void* data, std::size_t size, std::size_t align) override {
++            std::pmr::new_delete_resource()->deallocate(data, size, align);
++        }
++        bool do_is_equal(const memory_resource& other) const noexcept override { return this == &other; }
++    };
++
++    ProductDataSink sink;
++    aribtlv::Limits limits;
++    limits.collection_policy = aribtlv::CollectionPolicy::Information;
++    aribtlv::Demuxer demuxer(sink, limits);
++    demuxer.setApplicationSignalling(true, std::nullopt);
++    feed_mpt(demuxer, 0x65, 0xf020, 0xf031, 1);
++    const auto selected = product_selection(sink);
++    auto budget = std::make_shared<Budget>();
++    check(demuxer.setApplicationData(selected, budget), "DT selection required payload allocation");
++    const auto packet = signalling_tlv(5, 0, product_dt(0xa3), 0xf020);
++    feed(demuxer, packet);
++    check(sink.losses.size() == 1 && sink.directories.empty(),
++          "external storage refusal escaped the data path or published data");
++    budget->refuse = false;
++    feed(demuxer, packet);
++    const auto media = tlv_for_mmtp(1, mmtp_packet(0xf031, 1, 0, false,
++        non_timed_mpu_payload(3, {0xa5}, 7)));
++    feed(demuxer, media);
++    check(sink.directories.size() == 1 && sink.units.size() == 1 &&
++          sink.units.back().data.get_allocator().resource() == budget,
++          "same-route retransmission failed or bypassed the payload allocator");
++    feed(demuxer, {0x00, 0x00, 0x00, 0x00});
++    feed(demuxer, packet);
++    feed(demuxer, packet);
++    check(sink.resynchronizations == 1 && sink.directories.size() == 1 &&
++          !demuxer.setApplicationData(selected), "framing loss kept stale DT authorization");
++    feed_mpt(demuxer, 0x65, 0xf020, 0xf031, 1);
++    check(demuxer.setApplicationData(product_selection(sink), budget),
++          "fresh MPT did not restore DT authorization after framing loss");
++}
++
+ void test_physical_range_overflow_refuses_before_dispatch() {
+     TestSink sink;
+     aribtlv::Demuxer parser(sink);
+@@ -2890,6 +3198,12 @@ int main() {
+     test_wire_anchor_preserves_fraction_after_normalization();
+     test_missing_declared_scale_stays_unknown_in_source_timing();
+     test_c_api_projects_complete_media_provenance();
++    test_product_dt_requires_selected_route_and_valid_current_sections();
++    test_product_dt_and_media_fragments_cannot_cross_a_rebind();
++    test_product_dt_retires_a_colliding_same_flow_package();
++    test_product_dt_preserves_first_facts_for_each_mpt_version();
++    test_product_dt_fragments_do_not_use_playback_packet_slots();
++    test_product_dt_reports_isolated_storage_pressure_and_framing_loss();
+     test_physical_range_overflow_refuses_before_dispatch();
+     test_codec_output_and_timeline();
+     test_timestamp_overflow_rejection();

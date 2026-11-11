@@ -1,0 +1,847 @@
+diff --git a/include/aribtlv/application_resources.hpp b/include/aribtlv/application_resources.hpp
+index 8462144..7196463 100644
+--- a/include/aribtlv/application_resources.hpp
++++ b/include/aribtlv/application_resources.hpp
+@@ -6,7 +6,10 @@
+ #include <chrono>
+ #include <memory>
+ #include <optional>
++#include <span>
+ #include <string>
++#include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ #include <aribtlv/types.hpp>
+@@ -74,6 +77,27 @@ struct ApplicationResourceMetadata {
+     std::uint64_t generation = 0;
+ };
+ 
++struct ApplicationResourceCatalogueView {
++    std::span<const DataDirectoryTable> directories;
++    std::span<const DataAssetManagementTable> management;
++};
++
++struct ApplicationResourceIndexItemView {
++    std::uint32_t item_id;
++    std::uint8_t version;
++    std::string_view path;
++};
++
++struct ApplicationResourceIndexView {
++    TransportContext context;
++    std::uint16_t component_tag;
++    std::uint32_t transaction_id;
++    std::uint32_t download_id;
++    std::uint32_t mpu_sequence_number;
++    std::uint16_t directory_node_tag;
++    std::span<const ApplicationResourceIndexItemView> files;
++};
++
+ class ApplicationResourceSink {
+ public:
+     virtual ~ApplicationResourceSink() = default;
+@@ -82,14 +106,26 @@ public:
+     virtual void onApplicationResourceRemoved(const ApplicationResourceRemoval&) {}
+     virtual void onApplicationResourcesReset() {}
+     virtual void onApplicationResourceError(const Error&) {}
++    // Bs4k only. These views are borrowed for the duration of the callback.
++    virtual void onApplicationResourceCatalogue(const ApplicationResourceCatalogueView&) {}
++    virtual void onApplicationResourceIndex(const ApplicationResourceIndexView&) {}
++    // Return false to decline this body and accept another offer on retransmission.
++    virtual bool onBs4kApplicationResource(ApplicationResource&& resource) {
++        onApplicationResource(std::move(resource));
++        return true;
++    }
+ };
+ 
++enum class ApplicationResourcePolicy { Full, Bs4k };
++
+ // Reassembles the directory, asset-management and data-unit signalling into
+ // browser-ready files. It is synchronous and does not create worker threads;
+ // callers may run the owning Demuxer on their own worker/thread.
+ class ApplicationResourceAssembler {
+ public:
+     ApplicationResourceAssembler(ApplicationResourceSink&, Limits = {});
++    // Bs4k expects DDMT, DAMT and MFUs from one independently validated route.
++    ApplicationResourceAssembler(ApplicationResourceSink&, Limits, ApplicationResourcePolicy);
+     ~ApplicationResourceAssembler();
+ 
+     ApplicationResourceAssembler(ApplicationResourceAssembler&&) noexcept;
+diff --git a/src/application_resources.cpp b/src/application_resources.cpp
+index dae6013..58f7ee4 100644
+--- a/src/application_resources.cpp
++++ b/src/application_resources.cpp
+@@ -3,7 +3,9 @@
+ #include <aribtlv/application_resources.hpp>
+ 
+ #include <algorithm>
++#include <array>
+ #include <condition_variable>
++#include <limits>
+ #include <map>
+ #include <mutex>
+ #include <optional>
+@@ -55,11 +57,6 @@ struct Cursor {
+         at += size;
+         return true;
+     }
+-    bool skip(const std::size_t size) {
+-        if (size > data.size() - at) return false;
+-        at += size;
+-        return true;
+-    }
+ };
+ 
+ struct MpuKey {
+@@ -87,6 +84,7 @@ struct MpuMap {
+     std::uint32_t transaction_id = 0;
+     std::uint32_t download_id = 0;
+     std::uint32_t index_item_id = 0;
++    std::uint8_t index_compression = 3;
+     aribtlv::storage::Vector<std::uint16_t> node_tags;
+     std::optional<std::uint16_t> mpu_node_tag;
+     bool operator==(const MpuMap&) const = default;
+@@ -100,6 +98,7 @@ struct FileRecord {
+     aribtlv::storage::String content_type;
+     std::uint8_t compression_type = 0xff;
+     std::optional<std::uint32_t> original_size;
++    std::optional<std::uint32_t> checksum;
+ };
+ 
+ struct FileTarget {
+@@ -109,6 +108,7 @@ struct FileTarget {
+     std::uint8_t version = 0;
+     std::uint8_t compression_type = 0xff;
+     std::optional<std::uint32_t> original_size;
++    std::optional<std::uint32_t> checksum;
+     bool operator==(const FileTarget&) const = default;
+ };
+ 
+@@ -209,10 +209,17 @@ std::optional<aribtlv::storage::String> join_path(const aribtlv::storage::String
+     return result;
+ }
+ 
+-bool parse_index(const aribtlv::storage::Vector<std::uint8_t>& data, aribtlv::storage::Vector<FileRecord>& records) {
++constexpr std::size_t max_bs4k_index_items = 1024;
++constexpr std::size_t max_bs4k_filename_bytes = 40;
++// All fixed fields, maximum name and MIME sizes, checksum and original size.
++constexpr std::size_t max_bs4k_index_bytes = 2 + max_bs4k_index_items *
++    (4 + 4 + 1 + 1 + max_bs4k_filename_bytes + 1 + 4 + 1 + 255 + 1 + 4);
++
++bool parse_index(const aribtlv::storage::Vector<std::uint8_t>& data, aribtlv::storage::Vector<FileRecord>& records,
++                 const bool strict) {
+     Cursor cursor{data};
+     std::uint16_t count = 0;
+-    if (!cursor.u16(count)) return false;
++    if (!cursor.u16(count) || (strict && count > max_bs4k_index_items)) return false;
+     records.reserve(count);
+     for (std::uint32_t index = 0; index < count; ++index) {
+         FileRecord record;
+@@ -224,7 +231,11 @@ bool parse_index(const aribtlv::storage::Vector<std::uint8_t>& data, aribtlv::st
+             !cursor.text(filename_size, record.filename) || !cursor.u8(checksum)) {
+             return false;
+         }
+-        if ((checksum & 0x80U) != 0 && !cursor.skip(4)) return false;
++        if ((checksum & 0x80U) != 0) {
++            std::uint32_t value = 0;
++            if (!cursor.u32(value)) return false;
++            if (strict) record.checksum = value;
++        }
+         if (!cursor.u8(type_size) || !cursor.text(type_size, record.content_type) ||
+             !cursor.u8(record.compression_type)) {
+             return false;
+@@ -239,6 +250,113 @@ bool parse_index(const aribtlv::storage::Vector<std::uint8_t>& data, aribtlv::st
+     return cursor.at == data.size();
+ }
+ 
++bool normalize_bs4k_filename(aribtlv::storage::String& filename) {
++    if (filename.empty() || filename.size() > max_bs4k_filename_bytes || filename == "." || filename == "..")
++        return false;
++    for (auto& c : filename) {
++        if (c == '\0' || c == '/' || c == '\\') return false;
++        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
++    }
++    return true;
++}
++
++std::uint32_t item_crc(const aribtlv::storage::Vector<std::uint8_t>& bytes) {
++    static constexpr auto table = [] {
++        std::array<std::uint32_t, 256> result{};
++        for (std::uint32_t i = 0; i < result.size(); ++i) {
++            auto value = i << 24U;
++            for (unsigned bit = 0; bit < 8; ++bit)
++                value = (value << 1U) ^ ((value & 0x80000000U) ? 0x04c11db7U : 0U);
++            result[i] = value;
++        }
++        return result;
++    }();
++    std::uint32_t crc = 0xffffffffU;
++    for (const auto byte : bytes)
++        crc = (crc << 8U) ^ table[(crc >> 24U) ^ byte];
++    return crc;
++}
++
++struct InflateWorkspace {
++    struct alignas(std::max_align_t) Allocation { std::size_t size; };
++    static constexpr std::size_t limit = 64 * 1024;
++    aribtlv::storage::Resource resource = aribtlv::storage::current_resource();
++    std::size_t used = 0;
++
++    static voidpf allocate(voidpf opaque, uInt count, uInt size) noexcept {
++        auto& self = *static_cast<InflateWorkspace*>(opaque);
++        const auto available = limit - self.used;
++        if (available < sizeof(Allocation) ||
++            (size && count > (available - sizeof(Allocation)) / size)) return nullptr;
++        const auto bytes = sizeof(Allocation) + std::size_t(count) * size;
++        try {
++            auto* ptr = self.resource->allocate(bytes, alignof(Allocation));
++            auto* allocation = new (ptr) Allocation{bytes};
++            self.used += bytes;
++            return allocation + 1;
++        } catch (...) {
++            // zlib allocation callbacks cannot propagate C++ exceptions.
++            return nullptr;
++        }
++    }
++
++    static void release(voidpf opaque, voidpf pointer) noexcept {
++        if (!pointer) return;
++        auto& self = *static_cast<InflateWorkspace*>(opaque);
++        auto* allocation = static_cast<Allocation*>(pointer) - 1;
++        const auto bytes = allocation->size;
++        self.used -= bytes;
++        self.resource->deallocate(allocation, bytes, alignof(Allocation));
++    }
++};
++
++std::optional<ErrorCode> inflate_bs4k(const aribtlv::storage::Vector<std::uint8_t>& wire,
++                                     aribtlv::storage::Vector<std::uint8_t>& output,
++                                     const std::size_t limit,
++                                     const std::optional<std::uint32_t> expected = std::nullopt) {
++    if (wire.size() > std::numeric_limits<uInt>::max() || (expected && *expected > limit))
++        return ErrorCode::ResourceLimit;
++    const auto maximum = expected.value_or(0) ? std::size_t(*expected) : limit;
++    InflateWorkspace workspace;
++    z_stream stream{};
++    stream.zalloc = InflateWorkspace::allocate;
++    stream.zfree = InflateWorkspace::release;
++    stream.opaque = &workspace;
++    const auto initialized = inflateInit(&stream);
++    if (initialized != Z_OK)
++        return initialized == Z_MEM_ERROR ? ErrorCode::ResourceLimit : ErrorCode::MalformedInput;
++    struct EndInflate {
++        z_stream& stream;
++        ~EndInflate() { inflateEnd(&stream); }
++    } cleanup{stream};
++    stream.next_in = const_cast<Bytef*>(wire.data());
++    stream.avail_in = static_cast<uInt>(wire.size());
++    std::array<std::uint8_t, 4096> chunk;
++    for (;;) {
++        const auto remaining = maximum - output.size();
++        // One byte past the cap distinguishes an exact-size stream from an oversized one.
++        const auto capacity = remaining < chunk.size() ? remaining + 1 : chunk.size();
++        stream.next_out = chunk.data();
++        stream.avail_out = static_cast<uInt>(capacity);
++        const auto status = inflate(&stream, Z_NO_FLUSH);
++        if (status == Z_MEM_ERROR) return ErrorCode::ResourceLimit;
++        if (status != Z_OK && status != Z_STREAM_END) return ErrorCode::MalformedInput;
++        const auto count = capacity - stream.avail_out;
++        if (count > remaining)
++            return expected ? ErrorCode::MalformedInput : ErrorCode::ResourceLimit;
++        if (output.size() + count > output.capacity()) {
++            const auto growth = std::min(output.capacity(), maximum - output.capacity());
++            output.reserve(std::max(output.size() + count, output.capacity() + growth));
++        }
++        output.insert(output.end(), chunk.data(), chunk.data() + count);
++        if (status == Z_STREAM_END) {
++            if (stream.avail_in != 0 || (expected && output.size() != *expected))
++                return ErrorCode::MalformedInput;
++            return std::nullopt;
++        }
++    }
++}
++
+ aribtlv::storage::String application_key(const ApplicationInfo& info) {
+     return aribtlv::detail::context_key(info.context) + ':' + aribtlv::storage::to_string(info.application_type) + ':' +
+         aribtlv::storage::to_string(info.organization_id) + ':' + aribtlv::storage::to_string(info.application_id);
+@@ -263,8 +381,8 @@ ApplicationLifecycleState application_lifecycle(const ApplicationInfo& info,
+ 
+ class ApplicationResourceAssembler::Impl {
+ public:
+-    Impl(ApplicationResourceSink& sink, Limits limits)
+-        : sink_(sink), limits_(std::move(limits)) {}
++    Impl(ApplicationResourceSink& sink, Limits limits, const ApplicationResourcePolicy policy)
++        : sink_(sink), limits_(std::move(limits)), strict_(policy == ApplicationResourcePolicy::Bs4k) {}
+ 
+     void application(const ApplicationInfo& info) {
+         if (!limits_.collect_application_resources) return;
+@@ -318,7 +436,10 @@ public:
+         if (!limits_.collect_application_resources) return;
+         const ItemKey key{{value.context, value.component_tag, value.mpu_sequence_number},
+                           value.item_id};
+-        if (try_consume(key, value)) return;
++        if (try_consume(key, value)) {
++            if (strict_ && key.item == 0) retry();
++            return;
++        }
+ 
+         const auto existing = pending_.find(key);
+         const auto previous_size = existing == pending_.end() ? 0U : existing->second.data.size();
+@@ -341,6 +462,7 @@ public:
+         node_paths_.clear();
+         mpu_maps_.clear();
+         item_paths_.clear();
++        accepted_indices_.clear();
+         pending_.clear();
+         published_.clear();
+         published_paths_.clear();
+@@ -358,12 +480,21 @@ public:
+     }
+ 
+ private:
+-    static MpuMap make_mpu_map(const DataAssetManagementTable& table,
+-                               const DataAssetMpu& mpu) {
++    std::optional<MpuMap> make_mpu_map(const DataAssetManagementTable& table,
++                                      const DataAssetMpu& mpu) const {
+         MpuMap map;
+         map.transaction_id = table.transaction_id;
+         map.download_id = table.download_id;
+         map.index_item_id = mpu.index_item_id.value_or(0);
++        if (strict_) {
++            if (!mpu.index_item || mpu.index_item_id || !mpu.items.empty() ||
++                (mpu.index_item_compression_type != 0 && mpu.index_item_compression_type != 3) ||
++                mpu.info.size() != 5 || be16(mpu.info.data()) != 0x8035 || mpu.info[2] != 2)
++                return std::nullopt;
++            map.index_compression = mpu.index_item_compression_type;
++            map.mpu_node_tag = be16(mpu.info.data() + 3);
++            return map;
++        }
+         for (const auto& item : mpu.items) map.node_tags.push_back(item.node_tag);
+         for (std::size_t at = 0; at + 3 <= mpu.info.size();) {
+             const auto length = static_cast<std::size_t>(mpu.info[at + 2]);
+@@ -410,14 +541,19 @@ private:
+             for (const auto& mpu : table.mpus) {
+                 const MpuKey key{context, table.component_tag, mpu.sequence_number};
+                 auto map = make_mpu_map(table, mpu);
+-                if (!mpus.emplace(key, map).second) {
++                if (!map) {
++                    report(ErrorCode::MalformedInput, table.input_offset, true,
++                           "DAMT MPU has no valid BS4K index and MPU node descriptor");
++                    return false;
++                }
++                if (!mpus.emplace(key, *map).second) {
+                     report(ErrorCode::MalformedInput, 0, true,
+                            "application catalogue repeats an MPU");
+                     return false;
+                 }
+-                auto referenced_nodes = map.node_tags;
+-                if (referenced_nodes.empty() && map.mpu_node_tag.has_value()) {
+-                    referenced_nodes.push_back(*map.mpu_node_tag);
++                auto referenced_nodes = map->node_tags;
++                if (referenced_nodes.empty() && map->mpu_node_tag.has_value()) {
++                    referenced_nodes.push_back(*map->mpu_node_tag);
+                 }
+                 for (const auto node : referenced_nodes) {
+                     if (nodes.find({context, node}) == nodes.end()) {
+@@ -443,6 +579,9 @@ private:
+         const bool same_active_session = state.active.has_value() &&
+             state.active->source_packet_id == source_packet_id &&
+             state.active->session_id == session_id;
++        if (strict_ &&
++            ((candidate.directories.version && !candidate.directories.complete()) ||
++             (candidate.management.version && !candidate.management.complete()))) return;
+         if (!candidate.directories.complete() && !same_active_session) return;
+         if (!candidate.management.complete() && !same_active_session) return;
+         if (!candidate.directories.complete() && !candidate.management.complete()) return;
+@@ -463,6 +602,8 @@ private:
+         state.active = ActiveCatalogue{source_packet_id, session_id, directory_version,
+                                        management_version, directories, management};
+         state.candidates.clear();
++        if (strict_)
++            sink_.onApplicationResourceCatalogue({state.active->directories, state.active->management});
+         retry();
+     }
+ 
+@@ -494,6 +635,11 @@ private:
+             }
+         }
+         for (const auto& key : retired) {
++            if (strict_) {
++                accepted_indices_.erase(key);
++                erase_mpu_targets(key, false);
++                continue;
++            }
+             if (new_mpus.find(key) != new_mpus.end()) {
+                 // Metadata for the same MPU key changed. Keep its last
+                 // published bytes until the replacement index/items arrive.
+@@ -559,8 +705,20 @@ private:
+     }
+ 
+     bool consume_index(const MpuKey& key, const DataUnit& unit, const MpuMap& map) {
++        aribtlv::storage::Vector<std::uint8_t> decoded;
++        const auto* bytes = &unit.data;
++        if (map.index_compression == 0) {
++            if (const auto failure = inflate_bs4k(unit.data, decoded, max_bs4k_index_bytes)) {
++                report(*failure, unit.input_offset, true, "cannot expand BS4K index item");
++                return true;
++            }
++            bytes = &decoded;
++        } else if (strict_ && bytes->size() > max_bs4k_index_bytes) {
++            report(ErrorCode::ResourceLimit, unit.input_offset, true, "BS4K index item exceeds size limit");
++            return true;
++        }
+         aribtlv::storage::Vector<FileRecord> records;
+-        if (!parse_index(unit.data, records)) {
++        if (!parse_index(*bytes, records, strict_)) {
+             report(ErrorCode::MalformedInput, unit.input_offset, true,
+                    "cannot parse application resource index item");
+             return true;
+@@ -589,18 +747,29 @@ private:
+         }
+ 
+         aribtlv::storage::Map<std::uint32_t, FileTarget> targets;
++        aribtlv::storage::Set<aribtlv::storage::String> paths;
+         for (std::size_t index = 0; index < records.size(); ++index) {
+             const auto directory = node_paths_.at({key.context, node_tags[index]});
+-            const auto path = join_path(directory, records[index].filename);
++            auto& record = records[index];
++            if (strict_ && (record.item_id == map.index_item_id || !normalize_bs4k_filename(record.filename))) {
++                report(ErrorCode::MalformedInput, unit.input_offset, true,
++                       "invalid BS4K index filename or file item ID");
++                return true;
++            }
++            const auto path = join_path(directory, record.filename);
+             if (!path.has_value()) {
+                 report(ErrorCode::MalformedInput, unit.input_offset, true,
+                        "broadcast file path escapes its virtual root");
+                 continue;
+             }
+-            const auto inserted = targets.emplace(records[index].item_id, FileTarget{
+-                *path, records[index].content_type, records[index].item_size,
+-                records[index].version, records[index].compression_type,
+-                records[index].original_size});
++            if (strict_ && !paths.insert(*path).second) {
++                report(ErrorCode::MalformedInput, unit.input_offset, true,
++                       "BS4K resource index repeats a file path");
++                return true;
++            }
++            const auto inserted = targets.emplace(record.item_id, FileTarget{
++                *path, record.content_type, record.item_size, record.version, record.compression_type,
++                record.original_size, record.checksum});
+             if (!inserted.second) {
+                 report(ErrorCode::MalformedInput, unit.input_offset, true,
+                        "application resource index repeats an item id");
+@@ -608,6 +777,33 @@ private:
+             }
+         }
+ 
++        aribtlv::storage::Vector<ApplicationResourceIndexItemView> manifest;
++        if (strict_) {
++            if (accepted_indices_.contains(key)) {
++                std::size_t previous = 0;
++                for (auto it = item_paths_.lower_bound({key, 0});
++                     it != item_paths_.end() && it->first.mpu == key; ++it) {
++                    const auto target = targets.find(it->first.item);
++                    if (target == targets.end() || target->second != it->second) break;
++                    ++previous;
++                }
++                if (previous != previous_count || previous != targets.size())
++                    report(ErrorCode::MalformedInput, unit.input_offset, true,
++                           "BS4K MPU has conflicting index retransmissions");
++                return true;
++            }
++            for (const auto& [item, target] : item_paths_) {
++                if (item.mpu.context == key.context && item.mpu != key && paths.contains(target.path)) {
++                    report(ErrorCode::MalformedInput, unit.input_offset, true,
++                           "BS4K resource index claims a path declared by another MPU");
++                    return true;
++                }
++            }
++            manifest.reserve(targets.size());
++            for (const auto& [item, target] : targets)
++                manifest.push_back({item, target.version, target.path});
++        }
++
+         aribtlv::storage::Vector<ItemKey> retired;
+         for (const auto& existing : item_paths_) {
+             if (!(existing.first.mpu == key)) continue;
+@@ -627,6 +823,11 @@ private:
+         for (const auto& target : targets) {
+             item_paths_[{key, target.first}] = target.second;
+         }
++        if (strict_) {
++            accepted_indices_.insert(key);
++            sink_.onApplicationResourceIndex({key.context, key.component, map.transaction_id, map.download_id,
++                key.sequence, *map.mpu_node_tag, manifest});
++        }
+         finish_mpu_update_if_ready(key);
+         update_application_states(key.context);
+         return true;
+@@ -644,11 +845,16 @@ private:
+             emitted->second.path == signature.path) {
+             return true;
+         }
+-        if (unit.data.size() != target.item_size) {
++        if ((!strict_ || target.item_size != 0) && unit.data.size() != target.item_size) {
+             report(ErrorCode::MalformedInput, unit.input_offset, true,
+                    "application resource size does not match its index");
+             return true;
+         }
++        if (target.checksum && item_crc(unit.data) != *target.checksum) {
++            report(ErrorCode::MalformedInput, unit.input_offset, true,
++                   "BS4K resource does not match its declared checksum");
++            return true;
++        }
+ 
+         aribtlv::storage::Vector<std::uint8_t> bytes;
+         if (target.compression_type == 0xff) {
+@@ -658,6 +864,22 @@ private:
+                 return true;
+             }
+             bytes = unit.data;
++        } else if (strict_) {
++            if (target.compression_type != 0 || !target.original_size) {
++                report(ErrorCode::UnsupportedFeature, unit.input_offset, true,
++                       "unsupported application resource compression type");
++                return true;
++            }
++            if (*target.original_size == 0 && target.item_size != 0) {
++                report(ErrorCode::MalformedInput, unit.input_offset, true,
++                       "indefinite expanded resource size with a fixed transmitted size");
++                return true;
++            }
++            const auto expected = *target.original_size != 0 ? target.original_size : std::nullopt;
++            if (const auto failure = inflate_bs4k(unit.data, bytes, limits_.max_application_resource, expected)) {
++                report(*failure, unit.input_offset, true, "cannot expand BS4K application resource");
++                return true;
++            }
+         } else {
+             if (target.compression_type != 0 || !target.original_size.has_value()) {
+                 report(ErrorCode::UnsupportedFeature, unit.input_offset, true,
+@@ -680,6 +902,22 @@ private:
+             }
+         }
+ 
++        const auto make_resource = [&] {
++            ApplicationResource resource;
++            resource.context = key.mpu.context;
++            resource.component_tag = key.mpu.component;
++            resource.transaction_id = map.transaction_id;
++            resource.download_id = map.download_id;
++            resource.mpu_sequence_number = key.mpu.sequence;
++            resource.item_id = key.item;
++            resource.version = target.version;
++            resource.path = target.path;
++            resource.content_type = target.content_type;
++            resource.data = std::move(bytes);
++            return resource;
++        };
++        if (strict_ && !sink_.onBs4kApplicationResource(make_resource())) return true;
++
+         const auto previous = published_.find(key);
+         if (previous != published_.end() && previous->second.path != target.path) {
+             const auto old_path = previous->second.path;
+@@ -694,18 +932,7 @@ private:
+         }
+         published_[key] = signature;
+         published_paths_[{key.mpu.context, target.path}] = key;
+-        ApplicationResource resource;
+-        resource.context = key.mpu.context;
+-        resource.component_tag = key.mpu.component;
+-        resource.transaction_id = map.transaction_id;
+-        resource.download_id = map.download_id;
+-        resource.mpu_sequence_number = key.mpu.sequence;
+-        resource.item_id = key.item;
+-        resource.version = target.version;
+-        resource.path = target.path;
+-        resource.content_type = target.content_type;
+-        resource.data = std::move(bytes);
+-        sink_.onApplicationResource(std::move(resource));
++        if (!strict_) sink_.onApplicationResource(make_resource());
+         finish_mpu_update_if_ready(key.mpu);
+         update_application_states(key.mpu.context);
+         return true;
+@@ -843,10 +1070,12 @@ private:
+ 
+     ApplicationResourceSink& sink_;
+     Limits limits_;
++    bool strict_;
+     aribtlv::storage::Map<TransportContext, ContextCatalogueState> catalogues_;
+     aribtlv::storage::Map<std::pair<TransportContext, std::uint16_t>, aribtlv::storage::String> node_paths_;
+     aribtlv::storage::Map<MpuKey, MpuMap> mpu_maps_;
+     aribtlv::storage::Map<ItemKey, FileTarget> item_paths_;
++    aribtlv::storage::Set<MpuKey> accepted_indices_;
+     aribtlv::storage::Map<ItemKey, DataUnit> pending_;
+     aribtlv::storage::Map<ItemKey, PublishedItem> published_;
+     aribtlv::storage::Map<std::pair<TransportContext, aribtlv::storage::String>, ItemKey> published_paths_;
+@@ -858,7 +1087,11 @@ private:
+ 
+ ApplicationResourceAssembler::ApplicationResourceAssembler(ApplicationResourceSink& sink,
+                                                            Limits limits)
+-    : impl_(aribtlv::storage::make_unique<Impl>(sink, std::move(limits))) {}
++    : ApplicationResourceAssembler(sink, std::move(limits), ApplicationResourcePolicy::Full) {}
++
++ApplicationResourceAssembler::ApplicationResourceAssembler(ApplicationResourceSink& sink,
++                                                           Limits limits, const ApplicationResourcePolicy policy)
++    : impl_(aribtlv::storage::make_unique<Impl>(sink, std::move(limits), policy)) {}
+ 
+ ApplicationResourceAssembler::~ApplicationResourceAssembler() = default;
+ ApplicationResourceAssembler::ApplicationResourceAssembler(ApplicationResourceAssembler&&) noexcept =
+diff --git a/tests/application_resources_tests.cpp b/tests/application_resources_tests.cpp
+index 9584032..4eec44a 100644
+--- a/tests/application_resources_tests.cpp
++++ b/tests/application_resources_tests.cpp
+@@ -18,14 +18,28 @@ struct TestSink final : aribtlv::ApplicationResourceSink {
+     aribtlv::storage::Vector<aribtlv::ApplicationResource> resources;
+     aribtlv::storage::Vector<aribtlv::ApplicationResourceRemoval> removals;
+     aribtlv::storage::Vector<aribtlv::Error> errors;
++    std::vector<std::pair<std::uint8_t, std::uint8_t>> catalogues;
++    std::vector<std::pair<std::uint32_t, std::vector<std::string>>> indexes;
++    std::vector<char> resource_events;
+     std::size_t resets = 0;
+ 
+     void onApplicationState(const aribtlv::ApplicationState& value) override {
+         states.push_back(value);
+     }
+     void onApplicationResource(aribtlv::ApplicationResource&& value) override {
++        resource_events.push_back('R');
+         resources.push_back(std::move(value));
+     }
++    void onApplicationResourceCatalogue(const aribtlv::ApplicationResourceCatalogueView& value) override {
++        catalogues.emplace_back(value.directories.front().version, value.management.front().version);
++        resource_events.push_back('C');
++    }
++    void onApplicationResourceIndex(const aribtlv::ApplicationResourceIndexView& value) override {
++        std::vector<std::string> files;
++        for (const auto& file : value.files) files.emplace_back(file.path);
++        indexes.emplace_back(value.mpu_sequence_number, std::move(files));
++        resource_events.push_back('I');
++    }
+     void onApplicationResourceRemoved(
+         const aribtlv::ApplicationResourceRemoval& value) override {
+         removals.push_back(value);
+@@ -175,6 +189,206 @@ aribtlv::ApplicationInfo application(const std::uint16_t context) {
+     return value;
+ }
+ 
++aribtlv::ApplicationResourceAssembler bs4k_assembler(TestSink& sink, aribtlv::Limits limits = {}) {
++    return aribtlv::ApplicationResourceAssembler(sink, limits, aribtlv::ApplicationResourcePolicy::Bs4k);
++}
++
++aribtlv::DataAssetManagementTable bs4k_management(const std::uint8_t index_compression = 3,
++                                               const std::uint8_t descriptor_tag = 0x35) {
++    auto result = management(1, 10, 20);
++    auto& mpu = result.mpus.front();
++    mpu.index_item_id.reset();
++    mpu.index_item_compression_type = index_compression;
++    mpu.items.clear();
++    mpu.info = {0x80, descriptor_tag, 2, 0, 7};
++    return result;
++}
++
++aribtlv::storage::Vector<std::uint8_t> zlib_fixture(const aribtlv::storage::Vector<std::uint8_t>& plain) {
++    aribtlv::storage::Vector<std::uint8_t> wire(compressBound(plain.size()));
++    auto length = static_cast<uLongf>(wire.size());
++    check(compress(wire.data(), &length, plain.data(), plain.size()) == Z_OK, "cannot compress test fixture");
++    wire.resize(length);
++    return wire;
++}
++
++void test_bs4k_file_checksum() {
++    TestSink sink;
++    auto assembler = bs4k_assembler(sink);
++    assembler.onDataDirectoryTable(directory(1));
++    assembler.onDataAssetManagementTable(bs4k_management());
++    const aribtlv::storage::Vector<std::uint8_t> plain{'1','2','3','4','5','6','7','8','9'};
++    const aribtlv::storage::Vector<std::uint8_t> wire{
++        0x78, 0x9c, 0x33, 0x34, 0x32, 0x36, 0x31, 0x35, 0x33, 0xb7, 0xb0, 0x04, 0, 0x09, 0x1e, 0x01, 0xde};
++    auto index = index_item(5, wire.size(), 1, "main.htm", "text/html", 0, plain.size());
++    index[20] = 0x80;
++    // CRC-32/MPEG-2 of the transmitted zlib stream, not the expanded text.
++    index.insert(index.begin() + 21, {0x2c, 0xe7, 0xa2, 0xa9});
++    assembler.onDataUnit(unit(1, 0, index));
++    auto changed = wire;
++    // The second byte can change to another valid zlib header while the body stays valid.
++    changed[1] = 0x01;
++    assembler.onDataUnit(unit(1, 5, changed));
++    check(sink.resources.empty() && !sink.errors.empty() &&
++              sink.errors.back().code == aribtlv::ErrorCode::MalformedInput,
++          "file whose transmitted bytes fail the declared CRC reached the resource sink");
++    assembler.onDataUnit(unit(1, 5, wire));
++    check(sink.resources.size() == 1 && sink.resources.front().data == plain,
++          "valid retransmission did not pass CRC of compressed wire bytes");
++}
++
++void test_bs4k_compressed_index() {
++    TestSink sink;
++    auto assembler = bs4k_assembler(sink);
++    assembler.onDataDirectoryTable(directory(1));
++    assembler.onDataAssetManagementTable(bs4k_management(0));
++    assembler.onDataUnit(unit(1, 5, {'o', 'k'}));
++    assembler.onDataUnit(unit(1, 0, zlib_fixture(index_item(5, 2, 1, "Index.HTML", "text/html"))));
++    check(sink.resources.size() == 1 && sink.resources.front().path == "sh4/60/001/top/source/index.html" &&
++              sink.resources.front().data == aribtlv::storage::Vector<std::uint8_t>({'o', 'k'}),
++          "compressed index did not publish a pending body under its normalized filename");
++}
++
++void test_bs4k_indefinite_file_sizes() {
++    TestSink sink;
++    aribtlv::Limits limits;
++    limits.max_application_resource = 64;
++    auto assembler = bs4k_assembler(sink, limits);
++    assembler.onDataDirectoryTable(directory(1));
++    assembler.onDataAssetManagementTable(bs4k_management());
++    assembler.onDataUnit(unit(1, 0, index_item(5, 0, 1, "main.htm", "text/html", 0, 0)));
++    const aribtlv::storage::Vector<std::uint8_t> excessive(65, 'a');
++    assembler.onDataUnit(unit(1, 5, zlib_fixture(excessive)));
++    check(sink.resources.empty() && !sink.errors.empty() &&
++              sink.errors.back().code == aribtlv::ErrorCode::ResourceLimit,
++          "indefinite compressed file exceeded the expanded byte budget without a limit error");
++    const aribtlv::storage::Vector<std::uint8_t> maximum(64, 'b');
++    assembler.onDataUnit(unit(1, 5, zlib_fixture(maximum)));
++    check(sink.resources.size() == 1 && sink.resources.front().data == maximum,
++          "indefinite compressed file could not expand up to its exact cap");
++}
++
++void test_bs4k_mpu_node_descriptor() {
++    TestSink sink;
++    auto assembler = bs4k_assembler(sink);
++    assembler.onDataDirectoryTable(directory(1));
++    assembler.onDataAssetManagementTable(bs4k_management(3, 0x34));
++    assembler.onDataUnit(unit(1, 0, index_item(5, 1, 1, "main.htm", "text/html")));
++    assembler.onDataUnit(unit(1, 5, {'x'}));
++    check(sink.resources.empty() && !sink.errors.empty() &&
++              sink.errors.back().code == aribtlv::ErrorCode::MalformedInput,
++          "wrong descriptor tag claimed an MPU node");
++}
++
++void test_bs4k_index_path_conflict() {
++    TestSink sink;
++    auto assembler = bs4k_assembler(sink);
++    assembler.onDataDirectoryTable(directory(1));
++    assembler.onDataAssetManagementTable(bs4k_management());
++    assembler.onDataUnit(unit(1, 0, two_index_items(5, "Index.HTML", 6, "index.html", 1, 1)));
++    assembler.onDataUnit(unit(1, 5, {'x'}));
++    assembler.onDataUnit(unit(1, 6, {'y'}));
++    check(sink.resources.empty() && !sink.errors.empty() &&
++              sink.errors.back().code == aribtlv::ErrorCode::MalformedInput,
++          "case-insensitive filename collision produced a partial or ambiguous index");
++}
++
++void test_bs4k_manifest_precedes_bodies() {
++    TestSink sink;
++    auto assembler = bs4k_assembler(sink);
++    assembler.onDataAssetManagementTable(bs4k_management());
++    check(sink.catalogues.empty(), "incomplete catalogue was announced");
++    assembler.onDataDirectoryTable(directory(1));
++    check(sink.catalogues == std::vector<std::pair<std::uint8_t, std::uint8_t>>{{0, 0}},
++          "completed catalogue was not announced");
++    assembler.onDataUnit(unit(1, 5, {'x'}));
++    auto index = two_index_items(5, "Index.HTML", 6, "style.css", 1, 1);
++    assembler.onDataUnit(unit(1, 0, index));
++    assembler.onDataUnit(unit(1, 0, index));
++    check(sink.indexes.size() == 1 && sink.indexes[0].first == 9 &&
++              sink.indexes[0].second == std::vector<std::string>{
++                  "sh4/60/001/top/source/index.html", "sh4/60/001/top/source/style.css"},
++          "accepted index did not list known paths before all file bodies");
++    check(sink.resource_events == std::vector<char>{'C', 'I', 'R'},
++          "resource callbacks arrived before their catalogue and index");
++}
++
++void test_bs4k_incomplete_replacement_pair() {
++    TestSink sink;
++    auto assembler = bs4k_assembler(sink);
++    assembler.onDataDirectoryTable(directory(1));
++    assembler.onDataAssetManagementTable(bs4k_management());
++    auto first = bs4k_management();
++    first.version = 1;
++    first.last_section_number = 1;
++    assembler.onDataAssetManagementTable(first);
++    assembler.onDataDirectoryTable(directory(1, 0, 1));
++    check(sink.catalogues.size() == 1, "new DDMT paired with old DAMT despite partial replacement DAMT");
++    assembler.onDataAssetManagementTable(management(1, 10, 20, 9, 0, 1, 1, 1, 0x41, 7, false));
++    check(sink.catalogues == std::vector<std::pair<std::uint8_t, std::uint8_t>>{{0, 0}, {1, 1}},
++          "complete replacement catalogue was not announced");
++}
++
++void test_bs4k_conflicting_retransmitted_index() {
++    TestSink sink;
++    auto assembler = bs4k_assembler(sink);
++    assembler.onDataDirectoryTable(directory(1));
++    assembler.onDataAssetManagementTable(bs4k_management());
++    assembler.onDataUnit(unit(1, 0, index_item(5, 1, 1, "original.htm", "text/html")));
++    assembler.onDataUnit(unit(1, 0, index_item(5, 1, 1, "replacement.htm", "text/html")));
++    assembler.onDataUnit(unit(1, 5, {'x'}));
++    check(!sink.errors.empty() && sink.errors.back().code == aribtlv::ErrorCode::MalformedInput &&
++              sink.resources.size() == 1 && sink.resources.front().path.ends_with("/original.htm"),
++          "conflicting retransmission rewrote the accepted index");
++}
++
++void test_bs4k_conflicting_index_from_another_mpu() {
++    TestSink sink;
++    auto assembler = bs4k_assembler(sink);
++    assembler.onDataDirectoryTable(directory(1));
++    auto damt = bs4k_management();
++    auto another = damt.mpus.front();
++    another.sequence_number = 10;
++    damt.mpus.push_back(another);
++    assembler.onDataAssetManagementTable(damt);
++    assembler.onDataUnit(unit(1, 0, index_item(5, 1, 1, "original.htm", "text/html")));
++    assembler.onDataUnit(unit(1, 0, index_item(6, 1, 1, "Original.htm", "text/html"), 10));
++    assembler.onDataUnit(unit(1, 5, {'x'}));
++    assembler.onDataUnit(unit(1, 6, {'y'}, 10));
++    check(!sink.errors.empty() && sink.errors.back().code == aribtlv::ErrorCode::MalformedInput &&
++              sink.resources.size() == 1 && sink.resources.front().data.front() == 'x',
++          "second MPU claimed an already declared path");
++}
++
++void test_bs4k_retries_a_resource_the_sink_declined() {
++    struct Sink final : aribtlv::ApplicationResourceSink {
++        unsigned attempts = 0;
++        aribtlv::storage::Vector<aribtlv::ApplicationResource> resources;
++
++        void onApplicationResource(aribtlv::ApplicationResource&& resource) override {
++            resources.push_back(std::move(resource));
++        }
++
++        bool onBs4kApplicationResource(aribtlv::ApplicationResource&& resource) override {
++            if (++attempts == 1) return false;
++            onApplicationResource(std::move(resource));
++            return true;
++        }
++    } sink;
++    aribtlv::ApplicationResourceAssembler assembler(sink, {}, aribtlv::ApplicationResourcePolicy::Bs4k);
++    assembler.onDataDirectoryTable(directory(1));
++    assembler.onDataAssetManagementTable(bs4k_management());
++    assembler.onDataUnit(unit(1, 0, index_item(5, 1, 1, "index.html", "text/html")));
++    const auto body = unit(1, 5, {'x'});
++    assembler.onDataUnit(body);
++    check(sink.attempts == 1 && sink.resources.empty(), "strict publication bypassed sink refusal");
++    assembler.onDataUnit(body);
++    check(sink.attempts == 2 && sink.resources.size() == 1 && sink.resources.front().data == body.data,
++          "same wire body was not retried after sink refusal");
++    assembler.onDataUnit(body);
++    check(sink.attempts == 2 && sink.resources.size() == 1, "accepted body was published twice");
++}
++
+ void test_out_of_order_collection_and_update() {
+     TestSink sink;
+     aribtlv::ApplicationResourceAssembler assembler(sink);
+@@ -416,6 +630,16 @@ int main() {
+     test_session_snapshot_and_reposition_lifecycle();
+     test_same_session_single_table_update();
+     test_download_id_and_snapshot_diff();
++    test_bs4k_file_checksum();
++    test_bs4k_compressed_index();
++    test_bs4k_indefinite_file_sizes();
++    test_bs4k_mpu_node_descriptor();
++    test_bs4k_index_path_conflict();
++    test_bs4k_manifest_precedes_bodies();
++    test_bs4k_incomplete_replacement_pair();
++    test_bs4k_conflicting_retransmitted_index();
++    test_bs4k_conflicting_index_from_another_mpu();
++    test_bs4k_retries_a_resource_the_sink_declined();
+     std::cout << "application resource tests passed\n";
+     return 0;
+ }

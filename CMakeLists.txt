@@ -65,7 +65,7 @@ set(KIRINO_ANALYSIS_SOURCES core/src/api/recording_api.cpp core/src/timing/recor
   core/src/si/section_assembler.cpp core/src/si/ts_observer.cpp core/src/si/si_input.cpp core/src/si/si_feed.cpp core/src/si/si_catalog.cpp
   core/src/si/si_pf.cpp core/src/si/si_memory.cpp core/src/si/si_snapshot.cpp core/src/si/mmt_analysis.cpp core/src/si/si_tables.cpp core/src/si/time_table.cpp core/src/si/si_text.cpp)
 list(APPEND KIRINO_ANALYSIS_SOURCES core/src/catalog/mmt_identity.cpp
-  core/src/api/mmt_application_data_api.cpp core/src/mmt/application_data.cpp
+  core/src/api/mmt_application_data_api.cpp core/src/mmt/application_data.cpp core/src/mmt/application_resources.cpp
   core/src/mmt/sample.cpp core/src/mmt/storage.cpp core/src/mmt/catalog.cpp
   core/src/mmt/evidence.cpp core/src/mmt/association.cpp core/src/mmt/clock.cpp core/src/mmt/application_signalling.cpp core/src/mmt/parser.cpp)
 add_library(kirino_analysis SHARED ${KIRINO_ANALYSIS_SOURCES})

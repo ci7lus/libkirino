@@ -134,9 +134,11 @@ inline Bytes signal(uint32_t sequence, const Bytes &message, uint16_t packet, ui
       address);
 }
 
-inline Bytes dtm(uint8_t table, const Bytes &body, uint8_t version = 3) {
-  Bytes message{0x80, 3, 0, 0, 0, 0, 0, table, 0xf0, 0, 1, 0xff, uint8_t(0xc1 | (version << 1)),
-                0,    0};
+inline Bytes dtm(uint8_t table, const Bytes &body, uint8_t version = 3, uint8_t session = 1,
+                 uint8_t section = 0, uint8_t last = 0) {
+  Bytes message{
+      0x80,    3,   0, 0, 0, 0, 0, table, 0xf0, 0, session, 0xff, uint8_t(0xc1 | (version << 1)),
+      section, last};
   append(message, body);
   append_u32(message, 0);
   const auto size = message.size() - 7;
@@ -150,15 +152,16 @@ inline Bytes dtm(uint8_t table, const Bytes &body, uint8_t version = 3) {
   return message;
 }
 
-inline Bytes ddmt() {
+inline Bytes ddmt(uint8_t version = 3, uint8_t session = 1, uint8_t section = 0, uint8_t last = 0,
+                  std::string_view base = base_directory, uint16_t node = 1) {
   Bytes body;
-  string8(body, base_directory);
+  string8(body, base);
   body.push_back(1);
-  append_u16(body, 1); // directory node tag
+  append_u16(body, node);
   body.push_back(1);
   string8(body, "ui/");
   append_u16(body, 0); // names are carried in the index item
-  return dtm(0xa3, body);
+  return dtm(0xa3, body, version, session, section, last);
 }
 
 inline void management(Bytes &body, uint32_t mpu, size_t size) {
@@ -169,7 +172,8 @@ inline void management(Bytes &body, uint32_t mpu, size_t size) {
   body.insert(body.end(), {5, 0x80, 0x35, 2, 0, 1}); // MPU node descriptor
 }
 
-inline Bytes damt(uint16_t component_tag, uint32_t mpu, size_t size) {
+inline Bytes damt(uint16_t component_tag, uint32_t mpu, size_t size, uint8_t version = 3,
+                  uint8_t session = 1, uint8_t section = 0, uint8_t last = 0) {
   Bytes body;
   append_u32(body, 9);
   append_u16(body, component_tag);
@@ -177,7 +181,7 @@ inline Bytes damt(uint16_t component_tag, uint32_t mpu, size_t size) {
   body.push_back(1);
   management(body, mpu, size);
   body.push_back(0);
-  return dtm(0xa4, body);
+  return dtm(0xa4, body, version, session, section, last);
 }
 
 inline void index_record(Bytes &out, uint32_t item, std::string_view name, std::string_view mime,
@@ -192,10 +196,10 @@ inline void index_record(Bytes &out, uint32_t item, std::string_view name, std::
 }
 
 inline Bytes data_unit(uint16_t packet, uint32_t sequence, uint32_t mpu, uint32_t item,
-                       const Bytes &content) {
+                       const Bytes &content, uint8_t fragment = 0) {
   Bytes payload;
   append_u16(payload, 10 + content.size());
-  payload.insert(payload.end(), {0x20, 0}); // complete, non-timed MFU
+  payload.insert(payload.end(), {uint8_t(0x20 | (fragment << 1)), 0}); // non-timed MFU
   append_u32(payload, mpu);
   append_u32(payload, item);
   append(payload, content);
@@ -207,16 +211,23 @@ inline Bytes data_unit(uint16_t packet, uint32_t sequence, uint32_t mpu, uint32_
   return mmt_fixture::tlv_for_mmtp(1, wire);
 }
 
-inline void append_resources(Bytes &stream, uint16_t packet, uint16_t tag, uint16_t dt,
-                             uint32_t dt_sequence, std::string_view page, uint32_t mpu = 3) {
+inline Bytes resource_index(std::string_view page) {
   Bytes index;
   append_u16(index, 2);
   index_record(index, 1, "index.html", "text/html", page);
   index_record(index, 2, "theme.css", "text/css", css);
-  append(stream, signal(dt_sequence, damt(tag, mpu, index.size() + page.size() + css.size()), dt));
-  append(stream, data_unit(packet, 1, mpu, 0, index));
-  append(stream, data_unit(packet, 2, mpu, 1, bytes(page)));
-  append(stream, data_unit(packet, 3, mpu, 2, bytes(css)));
+  return index;
+}
+
+inline void append_resources(Bytes &stream, uint16_t packet, uint16_t tag, uint16_t dt,
+                             uint32_t dt_sequence, std::string_view page, uint32_t mpu = 3,
+                             uint32_t unit_sequence = 1, uint8_t version = 3) {
+  auto index = resource_index(page);
+  append(stream,
+         signal(dt_sequence, damt(tag, mpu, index.size() + page.size() + css.size(), version), dt));
+  append(stream, data_unit(packet, unit_sequence, mpu, 0, index));
+  append(stream, data_unit(packet, unit_sequence + 1, mpu, 1, bytes(page)));
+  append(stream, data_unit(packet, unit_sequence + 2, mpu, 2, bytes(css)));
 }
 
 inline Bytes type1() {

@@ -30,6 +30,14 @@ KirinoStatus attach_applications(KirinoAnalysis *analysis, KirinoServiceID servi
 }
 ```
 
+解析はコレクターを保持し、同時に接続できる解析は1個です。`NULL`で取り外します。  
+`kirino_mmt_application_data_read`は入力処理と並行して呼べます。  
+最初はnullカーソルでアトミックな`BASELINE`を取得し、`next`から`CHANGES`を読み、`KIRINO_AGAIN`になるまで進めます。`GAP`ではカーソルと反映待ちの処理を捨て、基準を取り直します。  
+関数のステータスに加えてページの`status`も確認してください。ページは解放まで全ビューを所有します。  
+最小のページ1個も予算に収まらない場合は`LIMIT`です。  
+wakeコールバックは入力または資源ワーカーで呼ばれます。読み手への通知だけを行い、コレクターへ再入しないでください。  
+解除は実行中のコールバックを待つため、解除後にcontextを解放できます。
+
 ## MH-AIT、経路、権限を評価する
 
 permissionの欠落・不正・宣言済みも区別し、bitmapとmanaged URLを文書ごとに適用します。  
@@ -37,4 +45,42 @@ URLを持たない明示的なルールは管理対象URL全体を対象とし�
 録画向けの起動先・期限の記述子がある場合は、録画対応状態を別途確認してください。  
 放送エントリーは基準ディレクトリと初期パス、HTTPエントリーはHTTP(S) URLを返します。  
 Type 1の放送経路は`DT_message_flag=1`と`protocol_id 0x0005`、Type 2の通信経路は`DT_message_flag=0`と`protocol_id 0x0003`を使います。Type 1サービスにも通信経路があり得るため、個々のアプリが参照する入口を使います。HTTP取得、リダイレクト、権限と取得先の検証は利用側の責任です。  
-非同期HTTP応答を採用する直前にもAITのreceiptを照合してください。
+非同期HTTP応答を採用する直前にもAITのreceiptを照合してください。  
+
+## 放送資源とscope
+
+AITの基準ディレクトリと、確定したdirectoryを照合し、その`KirinoMMTApplicationResourceScope`で取得します。  
+scopeにはコレクター、要求、観測、サービス、DTとdirectoryの世代が含まれます。  
+初期パスのクエリとフラグメントは資源検索から取り除き、基準ディレクトリからのUTF-8相対パスを渡します。
+
+```c
+#include <kirino/mmt_application_data.h>
+
+/* scopeは現在採用するdirectoryから取得する。 */
+KirinoStatus read_html(KirinoMMTApplicationData *data,
+                       const KirinoMMTApplicationResourceScope *scope) {
+    static const uint8_t path[] = "index.html";
+    KirinoMMTApplicationResourceResult result = {0};
+    KirinoStatus status = kirino_mmt_application_data_resource(
+        data, scope, path, sizeof(path) - 1, &result);
+    if (status != KIRINO_OK) return status;
+    if (result.status == KIRINO_MMT_APPLICATION_RESOURCE_AVAILABLE) {
+        const KirinoMMTApplicationResourceView *view =
+            kirino_mmt_application_resource_view(result.resource);
+        /* bodyとcontent_typeは長さ付き。採用直前にreceiptを照合する。 */
+        if (kirino_mmt_application_data_is_resource_current(data, &view->receipt)) {
+            (void)view->body;
+        }
+        kirino_mmt_application_resource_release(result.resource);
+    }
+    /* PENDING、ABSENT、STALE、LIMITEDは呼び出し側で別々に扱う。 */
+    return KIRINO_OK;
+}
+```
+
+`OK`だけで本文があるとは限りません。`PENDING`は未着、`ABSENT`は不在、`STALE`は失効、`LIMITED`は上限、`AVAILABLE`だけが所有resourceを返します。AITの現在性とファイルの現在性は別々に確認します。  
+AIT receiptはDTだけの更新や解像度変更では失効しませんが、ファイルの資格は保証しません。  
+directoryの差し替え後に旧scopeで再取得すると失効します。取得済み本文は解放まで読み続けられます。  
+収集器は同じ伝送セッションの完全なDDMTとDAMT集合を使い、選択MPTが許可したpacket IDと非時刻型assetを照合します。セクションCRCと宣言された各チェックサムを検査してからファイルを公開します。  
+展開は有限のメモリーとキューを使う資源ワーカーで行います。ファイル到着は読み手を起こしますが、AITの変更とは区別します。  
+`resource_status`はAITの取得状態とは独立した資源取得の失敗・上限を表します。

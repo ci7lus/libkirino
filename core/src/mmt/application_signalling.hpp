@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "mmt/context.hpp"
+#include <memory_resource>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
+
+namespace aribtlv {
+struct DataDirectoryTable;
+struct DataAssetManagementTable;
+struct DataUnit;
+} // namespace aribtlv
 
 namespace kirino::mmt {
 struct ApplicationRoute {
@@ -15,6 +22,7 @@ struct ApplicationRoute {
   bool dt_message_flag = false;
   std::optional<uint16_t> dt_packet;
   uint8_t document_resolution = 0;
+  uint64_t data_generation = 0;
 
   bool same_ait_source(const ApplicationRoute &other) const noexcept;
   bool operator==(const ApplicationRoute &other) const noexcept;
@@ -68,5 +76,17 @@ struct ApplicationSink {
   virtual void on_application_route(const std::optional<ApplicationRoute> &) noexcept = 0;
   // A failed publication can retry on the next wire repeat.
   virtual bool on_mh_ait(const MhAit &) noexcept = 0;
+
+  virtual std::shared_ptr<std::pmr::memory_resource> application_data_storage() const noexcept {
+    return {};
+  }
+
+  virtual void on_data_directory(const aribtlv::DataDirectoryTable &, size_t) noexcept {}
+
+  virtual void on_data_management(const aribtlv::DataAssetManagementTable &, size_t) noexcept {}
+
+  virtual void on_data_unit(aribtlv::DataUnit &&) noexcept {}
+
+  virtual void on_application_data_loss(KirinoStatus) noexcept {}
 };
 } // namespace kirino::mmt

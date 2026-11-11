@@ -2,6 +2,7 @@
 #include "catalog.hpp"
 #include "api/status_boundary.hpp"
 #include "association.hpp"
+#include "utf8.hpp"
 #include <algorithm>
 #include <aribtlv/types.hpp>
 #include <set>
@@ -12,36 +13,6 @@ namespace {
 using api::Error;
 
 auto bytes(const auto &value) { return std::string_view(value.data(), value.size()); }
-
-size_t invalid_utf8(std::string_view value) {
-  size_t invalid = value.starts_with("\xef\xbb\xbf") ? 1 : 0;
-  for (size_t i = 0; i < value.size();) {
-    const auto first = uint8_t(value[i]);
-    if (first < 0x80) {
-      ++i;
-      continue;
-    }
-    const size_t length = first >= 0xc2 && first <= 0xdf   ? 2
-                          : first >= 0xe0 && first <= 0xef ? 3
-                          : first >= 0xf0 && first <= 0xf4 ? 4
-                                                           : 0;
-    bool valid = length && length <= value.size() - i;
-    for (size_t n = 1; valid && n < length; ++n)
-      valid = (uint8_t(value[i + n]) & 0xc0) == 0x80;
-    if (valid) {
-      const auto second = uint8_t(value[i + 1]);
-      valid = !(first == 0xe0 && second < 0xa0) && !(first == 0xed && second >= 0xa0) &&
-              !(first == 0xf0 && second < 0x90) && !(first == 0xf4 && second >= 0x90);
-    }
-    if (valid)
-      i += length;
-    else {
-      ++invalid;
-      ++i;
-    }
-  }
-  return invalid;
-}
 
 Text text(const auto &value) {
   return {std::string(value.data(), value.size()), invalid_utf8(bytes(value))};

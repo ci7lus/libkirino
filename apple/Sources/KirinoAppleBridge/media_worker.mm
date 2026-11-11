@@ -2081,9 +2081,15 @@ struct KirinoAppleWorker {
           continue;
         if (slot->recovering && position.valid && position.timescale > 0)
           slot->minimum_time = CMTimeMake(position.value, position.timescale);
+        const bool uses_positioned_preroll_budget =
+            !slot->recovering && opening->config.start_mode == KIRINO_APPLE_START_POSITIONED_DVR &&
+            demux->mmt &&
+            std::find(seek_pending_tracks.begin(), seek_pending_tracks.end(), slot->id) !=
+                seek_pending_tracks.end();
         if ((slot->recovering || CMTIME_IS_NUMERIC(slot->minimum_time)) &&
             !slot->recovery_limited &&
-            (input.total - slot->alignment_offset + slot->replay_bytes >= audio_recovery_bytes ||
+            ((!uses_positioned_preroll_budget &&
+              input.total - slot->alignment_offset + slot->replay_bytes >= audio_recovery_bytes) ||
              std::chrono::steady_clock::now() - slot->alignment_started >=
                  std::chrono::milliseconds(audio_recovery_milliseconds))) {
           if (slot->recovering) {

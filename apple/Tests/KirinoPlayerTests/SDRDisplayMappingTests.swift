@@ -193,6 +193,82 @@ final class SDRDisplayMappingTests: XCTestCase, @unchecked Sendable {
   }
 
   @OutputActor
+  func testMappingReadinessBackpressureRecoversStarvedVideoAndPublishesEvidence() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.setSDRDisplay(SDRDisplayConverter(maxBytes: 64 << 20)))
+    let source = try hlgSample()
+    inputAssertEqual(await output.enqueueNormalVideo(source, epoch: 0, revision: 0), .accepted)
+    backend.displayedSample = source
+    backend.normalVideoReadyOverride = false
+    backend.videoResult = .backpressure
+    output.setRate(1, at: CMTime(value: 10, timescale: 1))
+    let flushes = backend.physicalFlushCount
+    let audioFlushes = backend.audioFlushCount
+
+    inputAssertEqual(await output.enqueueNormalVideo(source, epoch: 0, revision: 0), .backpressure)
+    XCTAssertEqual(backend.normalVideoEnqueueAttempts, 1)
+    let evidence = try XCTUnwrap(output.recoveryCache.load())
+    XCTAssertEqual(evidence.enqueue, .backpressure)
+    XCTAssertFalse(evidence.ready)
+    XCTAssertEqual(evidence.clockSeconds, 10)
+    XCTAssertNotNil(evidence.lastAcceptedEnd)
+    let deadline = ContinuousClock.now + .seconds(2)
+    while backend.physicalFlushCount == flushes, ContinuousClock.now < deadline {
+      await Task.yield()
+    }
+    XCTAssertEqual(backend.physicalFlushCount, flushes + 1)
+    XCTAssertTrue(backend.displayedSample === source)
+    XCTAssertEqual(backend.audioFlushCount, audioFlushes)
+    XCTAssertEqual(backend.currentTime, CMTime(value: 10, timescale: 1))
+    XCTAssertEqual(backend.rate, 1)
+    #if DEBUG
+      try await Task.sleep(for: .milliseconds(1050))
+      _ = output.observePresentation(output: .normal)
+      XCTAssertEqual(output.diagnosticMailbox.load()?.enqueueOutcome, "backpressure")
+      XCTAssertNotNil(output.diagnosticMailbox.load()?.enqueueObservedAt)
+    #endif
+  }
+
+  @OutputActor
+  func testMappingReadinessRefusalPreservesRendererFailure() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.setSDRDisplay(SDRDisplayConverter(maxBytes: 64 << 20)))
+    backend.normalVideoReadyOverride = false
+    backend.videoResult = .failed
+
+    inputAssertEqual(
+      await output.enqueueNormalVideo(try hlgSample(), epoch: 0, revision: 0), .failed)
+    XCTAssertEqual(backend.normalVideoEnqueueAttempts, 0)
+    XCTAssertEqual(output.recoveryCache.load()?.enqueue, .failed)
+    #if DEBUG
+      XCTAssertEqual(output.diagnosticMailbox.load()?.enqueueOutcome, "failed")
+    #endif
+  }
+
+  @OutputActor
+  func testMappingReadinessRefusalReportsRequiresFlushBeforeNotification() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.setSDRDisplay(SDRDisplayConverter(maxBytes: 64 << 20)))
+    let source = try hlgSample()
+    backend.normalVideoReadyOverride = false
+    backend.normalRequiresFlush = true
+    inputAssertEqual(await output.enqueueNormalVideo(source, epoch: 0, revision: 0), .backpressure)
+    backend.normalVideoReadyOverride = true
+    backend.normalRequiresFlush = false
+    inputAssertEqual(await output.enqueueNormalVideo(source, epoch: 0, revision: 0), .backpressure)
+    XCTAssertEqual(backend.normalVideoEnqueueAttempts, 0)
+
+    inputAssertTrue(await output.setNormalActivity(.init(activity: .active, routeRevision: 0)))
+    inputAssertEqual(await output.enqueueNormalVideo(source, epoch: 0, revision: 0), .accepted)
+  }
+
+  @OutputActor
   func testInactiveMappingLeavesHLGAdmissionToRendererDespiteNotReadyHint() async throws {
     let backend = FakeOutput()
     backend.normalVideoReadyOverride = false

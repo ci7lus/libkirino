@@ -392,8 +392,26 @@ import KirinoAppleBridge
     async -> EnqueueResult
   {
     guard sdrDisplay != nil, SDRDisplayConverter.isHLG(sample),
-      normalVideoRefusal(epoch: epoch, revision: revision) == nil, backend.normalVideoReady
+      normalVideoRefusal(epoch: epoch, revision: revision) == nil
     else { return enqueueVideo(sample, output: .normal, epoch: epoch, revision: revision) }
+    guard backend.normalVideoReady else {
+      let result: EnqueueResult
+      switch backend.normalVideoState {
+      case .available: result = .backpressure
+      case .requiresFlush:
+        receive(.normalVideoRequiresFlush)
+        result = .backpressure
+      case .failed: result = .failed
+      }
+      noteNormalVideo(result, sample, epoch: epoch, revision: revision)
+      publishRecovery(result, sample: sample, epoch: epoch, revision: revision)
+      #if DEBUG
+        publishDiagnostic(
+          force: result == .failed, outcome: result,
+          attemptedEpoch: epoch, attemptedRevision: revision)
+      #endif
+      return result
+    }
     switch await mappedForDisplay(sample) {
     case .mapped(let mapped):
       return enqueueVideo(mapped, output: .normal, epoch: epoch, revision: revision)

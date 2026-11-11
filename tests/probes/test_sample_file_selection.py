@@ -22,23 +22,12 @@ class SampleFileSelectionTests(unittest.TestCase):
             self.assertIn('PASS selection and access lifetime', result.stdout)
 
     def test_actual_sample_playback_lifecycle(self):
-        products = ROOT / '.local/build/package-consumer/xcode/Build/Products/Debug'
-        libraries = products / 'KirinoTest.app/Contents/MacOS'
         fixture = ROOT / '.local/fixtures/avc-stereo.ts'
         captions = ROOT / '.local/fixtures/p5-captions.ts'
-        if not (libraries / 'KirinoTest.debug.dylib').is_file() or not fixture.is_file() or not captions.is_file():
-            self.skipTest('Build the Debug macOS package consumer and generate Apple fixtures first')
+        if not fixture.is_file() or not captions.is_file():
+            self.skipTest('Generate Apple fixtures first')
         with tempfile.TemporaryDirectory(prefix='kirino-sample-playback-') as directory:
-            executable = Path(directory) / 'model-tests'
-            subprocess.run([
-                'xcrun', 'swiftc', '-swift-version', '6', '-parse-as-library',
-                '-I', products, '-F', products, '-F', products / 'PackageFrameworks',
-                ROOT / 'tests/probes/sample_playback_input.swift',
-                libraries / 'KirinoTest.debug.dylib',
-                '-Xlinker', '-rpath', '-Xlinker', libraries,
-                '-Xlinker', '-rpath', '-Xlinker', products / 'KirinoTest.app/Contents/Frameworks',
-                '-o', executable,
-            ], check=True)
+            executable = self.build_sample_playback_probe(directory)
             release = Event()
 
             class StalledInput(BaseHTTPRequestHandler):
@@ -65,6 +54,33 @@ class SampleFileSelectionTests(unittest.TestCase):
                     server.shutdown()
                     thread.join()
             self.assertIn('PASS actual sample prepare', result.stdout)
+
+    def test_actual_sample_playback_known_end(self):
+        fixture = ROOT / '.local/acceptance/duration-vbr.ts'
+        if not fixture.is_file():
+            self.skipTest('Generate acceptance fixtures first')
+        with tempfile.TemporaryDirectory(prefix='kirino-sample-playback-') as directory:
+            executable = self.build_sample_playback_probe(directory)
+            result = subprocess.run([executable, '--known-end', fixture], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('PASS actual sample recording endpoint', result.stdout)
+
+    def build_sample_playback_probe(self, directory):
+        products = ROOT / '.local/build/package-consumer/xcode/Build/Products/Debug'
+        libraries = products / 'KirinoTest.app/Contents/MacOS'
+        app_library = libraries / 'KirinoTest.debug.dylib'
+        if not app_library.is_file():
+            self.skipTest('Build the Debug macOS package consumer first')
+        executable = Path(directory) / 'model-tests'
+        subprocess.run([
+            'xcrun', 'swiftc', '-swift-version', '6', '-parse-as-library',
+            '-I', products, '-F', products, '-F', products / 'PackageFrameworks',
+            ROOT / 'tests/probes/sample_playback_input.swift', app_library,
+            '-Xlinker', '-rpath', '-Xlinker', libraries,
+            '-Xlinker', '-rpath', '-Xlinker', products / 'KirinoTest.app/Contents/Frameworks',
+            '-o', executable,
+        ], check=True)
+        return executable
 
 
 if __name__ == '__main__':

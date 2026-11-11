@@ -6,6 +6,10 @@ import KirinoPlayer
 
 @main struct ModelCheck {
   @MainActor static func main() async throws {
+    if CommandLine.arguments[1] == "--known-end" {
+      try await checkRecordingEnd(URL(fileURLWithPath: CommandLine.arguments[2]))
+      return
+    }
     let model = PlayerModel()
     let session = await PlaybackSession()
     model.session = session
@@ -78,6 +82,78 @@ import KirinoPlayer
     precondition(captionWasReceived, "Sample caption text must update with caption display OFF")
     print(
       "PASS actual sample prepare, pause, selection, stop, reopen, failure and cancelled prepare")
+  }
+
+  @MainActor static func checkRecordingEnd(_ url: URL) async throws {
+    let model = PlayerModel()
+    let session = await PlaybackSession()
+    model.session = session
+    await session.setMuted(true)
+
+    let modes: [(RecordingSeekTimeline.Mode, RecordingSeekMode)] = [
+      (.time, .exact), (.time, .approximate), (.bytes, .approximate),
+    ]
+    for (display, seekMode) in modes {
+      _ = try await session.prepare(PlaybackSourceContext(.file(url)))
+      let nearEnd = try await session.seek(toElapsed: .init(value: 15, timescale: 1)).actual
+      model.recordingSeek.receive(nearEnd)
+      model.recordingSeek.selectMode(display)
+      model.recordingSeek.seekMode = seekMode
+      let before = try requireElapsed(model)
+      let duration = model.recordingSeek.duration
+      precondition(
+        before < duration && before + 10 >= duration
+          && model.recordingSeek.timeCapability == .available,
+        "The fixture must support \(seekMode) and exercise its recording endpoint")
+
+      await model.skipRecording(seconds: 10)
+      let end = await session.position()
+      precondition(
+        end.state == .ended, "\(display) \(seekMode) reached \(end.state): \(model.status)")
+      precondition(end.bytePosition?.fraction == 1 && end.bytePosition?.basis == .endOfInput)
+      let shownEnd = try requireElapsed(model)
+      precondition(
+        (19..<21).contains(shownEnd) && model.recordingSeek.elapsedLabel == "0:\(Int(shownEnd))")
+      precondition(model.recordingSeek.snapshot?.elapsed == end.elapsed)
+      if display == .bytes { precondition(model.recordingSeek.selectedSeconds == 1) }
+      model.recordingSeek.receive(nearEnd)
+      precondition(
+        model.recordingSeek.state == .ended, "Older progress must not overwrite a completed seek")
+
+      await model.skipRecording(seconds: 10)
+      let repeated = await session.position()
+      precondition(repeated == end, "+10 s at end must leave the session untouched")
+
+      await model.skipRecording(seconds: -10)
+      let earlier = await session.position()
+      let shownEarlier = try requireElapsed(model)
+      precondition(
+        earlier.state == .paused && shownEarlier < shownEnd && model.status.isEmpty,
+        "−10 s must seek back from end: \(earlier.state), \(shownEarlier), \(model.status)")
+      precondition(model.recordingSeek.seekMode == seekMode)
+      if seekMode == .exact || end.seekCapabilities.approximateElapsed != .available {
+        precondition(abs(shownEarlier - (shownEnd - 10)) < 1)
+      }
+      if seekMode == .exact {
+        model.recordingSeek.receive(
+          try await session.seek(toElapsed: .init(value: 5, timescale: 1)).actual)
+        await model.skipRecording(seconds: -10)
+        let nearStart = try requireElapsed(model)
+        precondition(nearStart < 1, "−10 s near the start must land near zero")
+        await model.skipRecording(seconds: 10)
+        let withinRange = await session.position()
+        let shownWithinRange = try requireElapsed(model)
+        precondition(withinRange.state == .paused && withinRange.bytePosition?.basis != .endOfInput)
+        precondition(abs(shownWithinRange - (nearStart + 10)) < 1)
+      }
+      await model.stopPlayback()
+    }
+    print("PASS actual sample recording endpoint for Exact, Approximate and Bytes")
+  }
+
+  @MainActor static func requireElapsed(_ model: PlayerModel) throws -> Double {
+    guard let elapsed = model.recordingSeek.elapsed else { throw CocoaError(.coderValueNotFound) }
+    return elapsed
   }
 
   static func requireSession(_ session: PlaybackSession?) throws -> PlaybackSession {

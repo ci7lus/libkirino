@@ -1,0 +1,378 @@
+--- a/include/aribtlv/demuxer.hpp
++++ b/include/aribtlv/demuxer.hpp
+@@ -75,6 +75,9 @@
+     void selectService(std::optional<TransportContext> context);
+     void selectTrack(TrackKind kind, std::optional<std::uint64_t> track_id);
+     void setSubtitlePassthroughEnabled(bool enabled);
++    // Product profiles expose MPT application routes and raw selected MH-AIT
++    // messages through onMptSnapshot and onSignallingMessage.
++    void setApplicationSignalling(bool enabled, std::optional<ApplicationSignallingSource>);
+     std::optional<BroadcastClock> broadcastClock() const;
+ 
+ private:
+--- a/include/aribtlv/types.hpp
++++ b/include/aribtlv/types.hpp
+@@ -543,9 +543,21 @@
+     aribtlv::storage::Vector<MpuPresentationRegion> presentation_regions;
+ };
+ 
++struct ProductApplicationRoute {
++    std::uint16_t ait_packet_id = 0;
++    bool dt_message_flag = false;
++    std::optional<std::uint16_t> dt_packet_id;
++};
++
++struct ApplicationSignallingSource {
++    TransportContext context;
++    std::uint16_t packet_id = 0;
++    bool operator==(const ApplicationSignallingSource&) const = default;
++};
++
+ // A complete, validated MPT version.  Consumers should treat this as the
+ // authoritative service inventory; the item callbacks on Sink are retained as
+ // a compatibility view derived from committing this snapshot.
+ struct MptSnapshot {
+     InputRange input_range;
+     TransportContext context;
+@@ -555,6 +567,7 @@
+     std::uint8_t mode = 0;
+     std::uint64_t input_offset = 0;
+     aribtlv::storage::Vector<ApplicationServiceInfo> application_services;
++    std::optional<ProductApplicationRoute> product_application_route;
+     aribtlv::storage::Vector<TrackInfo> tracks;
+     aribtlv::storage::Vector<AssetTiming> asset_timing;
+     aribtlv::storage::Vector<DataAssetInfo> data_assets;
+--- a/src/compressed_ip_parser.cpp
++++ b/src/compressed_ip_parser.cpp
+@@ -79,6 +79,21 @@
+     reset();
+ }
+ 
++void CompressedIpParser::set_application_signalling(
++        bool enabled, std::optional<ApplicationSignallingSource> source) {
++    if (limits_.collection_policy == CollectionPolicy::Full) return;
++    if (!enabled) source.reset();
++    application_signalling_.enabled = enabled;
++    if (application_signalling_.source == source) return;
++    if (application_signalling_.source) {
++        const auto old = contexts_.find(application_signalling_.source->context);
++        if (old != contexts_.end() && old->second.parser)
++            old->second.parser->discard_application_signalling(application_signalling_.source->packet_id);
++    }
++    application_signalling_.source = std::move(source);
++    ++application_signalling_.generation;
++}
++
+ void CompressedIpParser::flush() {
+     for (auto& entry : contexts_) {
+         if (entry.second.parser) entry.second.parser->flush();
+@@ -105,7 +120,7 @@
+     if (entry == nullptr) return nullptr;
+     if (entry->parser) return entry->parser.get();
+     auto parser = aribtlv::storage::make_unique<MmtpParser>(
+-        context, limits_,
++        context, limits_, application_signalling_,
+         [this](const TransportContext id, aribtlv::storage::Vector<std::uint8_t> package_id) {
+             on_service_(ServiceInfo{id, std::move(package_id)});
+         },
+--- a/src/compressed_ip_parser.hpp
++++ b/src/compressed_ip_parser.hpp
+@@ -52,6 +52,7 @@
+     void flush();
+     void reset();
+     void select_service(std::optional<TransportContext> context);
++    void set_application_signalling(bool enabled, std::optional<ApplicationSignallingSource>);
+ 
+ private:
+     struct ContextState {
+@@ -66,6 +67,7 @@
+     void udp_payload(const UdpFlow&, const std::uint8_t*, std::size_t, InputRange);
+ 
+     Limits limits_;
++    ProductApplicationSignalling application_signalling_;
+     ServiceCallback on_service_;
+     TrackCallback on_track_;
+     AccessUnitCallback on_access_unit_;
+--- a/src/demuxer.cpp
++++ b/src/demuxer.cpp
+@@ -106,6 +106,10 @@
+         }
+         tlv_.push(data, size);
+         input_end_offset_ += size;
++    }
++
++    void set_application_signalling(bool enabled, std::optional<ApplicationSignallingSource> source) {
++        ip_.set_application_signalling(enabled, std::move(source));
+     }
+ 
+     void flush() {
+@@ -1055,6 +1059,11 @@
+     impl_->select_track(kind, track_id);
+ }
+ 
++void Demuxer::setApplicationSignalling(bool enabled, std::optional<ApplicationSignallingSource> source) {
++    storage::Scope scope(resource_);
++    impl_->set_application_signalling(enabled, std::move(source));
++}
++
+ void Demuxer::setSubtitlePassthroughEnabled(const bool enabled) {
+     storage::Scope scope(resource_);
+     impl_->set_subtitle_passthrough_enabled(enabled);
+--- a/src/mmtp_parser.cpp
++++ b/src/mmtp_parser.cpp
+@@ -59,6 +59,7 @@
+ } // namespace
+ 
+ MmtpParser::MmtpParser(const TransportContext context, const Limits& limits,
++                       const ProductApplicationSignalling& application_signalling,
+                        PackageCallback on_package, TrackCallback on_track,
+                        AccessUnitCallback on_access_unit,
+                        ApplicationServiceCallback on_application_service,
+@@ -82,7 +83,8 @@
+                        StateReleaseCallback release_state,
+                        StateAcquireCallback acquire_package,
+                        StateReleaseCallback release_package, ErrorCallback on_error)
+-    : context_(context), limits_(limits), on_package_(std::move(on_package)),
++    : context_(context), limits_(limits), application_signalling_(application_signalling),
++      on_package_(std::move(on_package)),
+       on_track_(std::move(on_track)), on_access_unit_(std::move(on_access_unit)),
+       on_application_service_(std::move(on_application_service)),
+       on_layout_(std::move(on_layout)),
+--- a/src/mmtp_parser.hpp
++++ b/src/mmtp_parser.hpp
+@@ -66,6 +66,12 @@
+     std::optional<std::uint64_t> subtitle_reference_ntp;
+ };
+ 
++struct ProductApplicationSignalling {
++    bool enabled = false;
++    std::optional<ApplicationSignallingSource> source;
++    std::uint64_t generation = 0;
++};
++
+ class MmtpParser {
+ public:
+     using PackageCallback = aribtlv::storage::Function<void(TransportContext, aribtlv::storage::Vector<std::uint8_t>)>;
+@@ -92,7 +98,7 @@
+     using StateAcquireCallback = aribtlv::storage::Function<bool()>;
+     using StateReleaseCallback = aribtlv::storage::Function<void()>;
+ 
+-    MmtpParser(TransportContext context, const Limits&, PackageCallback,
++    MmtpParser(TransportContext context, const Limits&, const ProductApplicationSignalling&, PackageCallback,
+                TrackCallback, AccessUnitCallback, ApplicationServiceCallback,
+                LayoutCallback, DataAssetCallback, DataUnitCallback, SignallingCallback, MhEitCallback,
+                MhSdtCallback, MhTotCallback,
+@@ -114,12 +120,15 @@
+         std::optional<std::uint32_t> last_item_fragment_number;
+     };
+ 
++    void discard_application_signalling(std::uint16_t packet);
++
+ private:
+     enum class FragmentState { Initial, Idle, Collecting, Skipping };
+ 
+     struct SignallingAssembler {
+         FragmentState state = FragmentState::Initial;
+         std::uint32_t last_sequence = 0;
++        std::optional<std::uint64_t> application_generation;
+         InputRange input_range;
+         aribtlv::storage::Vector<std::uint8_t> data;
+     };
+@@ -310,7 +319,7 @@
+     void release_all_states();
+     void accept_signalling_unit(std::uint16_t packet_id,
+                                 const std::uint8_t* data, std::size_t size,
+-                                InputRange input_range);
++                                InputRange input_range, std::optional<std::uint64_t> application_receipt);
+     bool parse_pa_message(std::uint16_t packet_id,
+                           const std::uint8_t* data, std::size_t size,
+                           InputRange input_range);
+@@ -344,11 +353,13 @@
+                    std::uint16_t packet_id, std::uint64_t input_offset);
+     bool parse_data_directory_table(const DataTransmissionTable&);
+     bool parse_data_asset_management_table(const DataTransmissionTable&);
+-    bool append(SignallingAssembler&, const std::uint8_t*, std::size_t,
++    std::optional<std::uint64_t> application_generation(std::uint16_t packet) const;
++    bool append(SignallingAssembler&, std::uint16_t packet, const std::uint8_t*, std::size_t,
+                 std::uint64_t input_offset);
+ 
+     TransportContext context_;
+     Limits limits_;
++    const ProductApplicationSignalling& application_signalling_;
+     PackageCallback on_package_;
+     TrackCallback on_track_;
+     AccessUnitCallback on_access_unit_;
+--- a/src/mmtp_signalling_parser.cpp
++++ b/src/mmtp_signalling_parser.cpp
+@@ -15,14 +15,37 @@
+ }
+ }
+ 
+-bool MmtpParser::append(SignallingAssembler& assembler, const std::uint8_t* data,
++std::optional<std::uint64_t> MmtpParser::application_generation(const std::uint16_t packet) const {
++    const auto& source = application_signalling_.source;
++    if (!source || source->context != context_ || source->packet_id != packet) return std::nullopt;
++    return application_signalling_.generation;
++}
++
++void MmtpParser::discard_application_signalling(const std::uint16_t packet) {
++    const auto found = signalling_.find(packet);
++    if (found == signalling_.end()) return;
++    const auto& bytes = found->second.data;
++    if (bytes.size() < 6 || read_be16(bytes.data()) != 0x8000 || bytes[5] != 0x9c) return;
++    signalling_.erase(found);
++    release_state_();
++}
++
++bool MmtpParser::append(SignallingAssembler& assembler, const std::uint16_t packet,
++                        const std::uint8_t* data,
+                         const std::size_t size, const std::uint64_t input_offset) {
+     if (limits_.collection_policy != CollectionPolicy::Full) {
+         std::optional<std::uint16_t> id;
+         if (assembler.data.size() >= 2) id = read_be16(assembler.data.data());
+         else if (assembler.data.size() == 1 && size) id = static_cast<std::uint16_t>((assembler.data[0] << 8U) | data[0]);
+         else if (size >= 2) id = read_be16(data);
+-        if (id && !information_message(*id)) {
++        // The message id alone is shared with ordinary SI. Inspect the
++        // table id as soon as it is available, including split headers.
++        const auto prefix = assembler.data.size();
++        const bool ait = id == 0x8000 && (prefix > 5 || size > 5 - prefix) &&
++            (prefix > 5 ? assembler.data[5] : data[5 - prefix]) == 0x9c;
++        const bool wanted_ait = assembler.application_generation &&
++            assembler.application_generation == application_generation(packet);
++        if ((id && !information_message(*id)) || (ait && (!wanted_ait || prefix + size > 4101))) {
+             assembler.data.clear();
+             assembler.input_range = {};
+             assembler.state = FragmentState::Skipping;
+@@ -43,7 +66,8 @@
+ 
+ void MmtpParser::accept_signalling_unit(const std::uint16_t packet_id,
+                                         const std::uint8_t* data, const std::size_t size,
+-                                        const InputRange input_range) {
++                                        const InputRange input_range,
++                                        const std::optional<std::uint64_t> application_receipt) {
+     const auto input_offset = input_range.begin;
+     if (size < 2) {
+         on_error_(ErrorCode::MalformedInput, input_offset, true,
+@@ -53,6 +77,19 @@
+     const auto message_id = read_be16(data);
+     if (limits_.collection_policy != CollectionPolicy::Full &&
+         !information_message(message_id)) return;
++    if (limits_.collection_policy != CollectionPolicy::Full &&
++        message_id == 0x8000 && size >= 6 && data[5] == 0x9c) {
++        if (size <= 4101 && application_receipt && application_receipt == application_generation(packet_id)) {
++            SignallingMessage message;
++            message.context = context_;
++            message.packet_id = packet_id;
++            message.message_id = message_id;
++            message.data.assign(data, data + size);
++            message.input_offset = input_offset;
++            on_signalling_(std::move(message));
++        }
++        return;
++    }
+     bool valid = true;
+     if (message_id == 0x0000) {
+         valid = parse_pa_message(packet_id, data, size, input_range);
+@@ -344,6 +381,25 @@
+     return true;
+ }
+ 
++std::optional<ProductApplicationRoute> product_application_route(ByteReader reader) {
++    while (reader.remaining()) {
++        std::uint16_t tag = 0;
++        std::uint32_t length = 0;
++        const std::uint8_t* payload = nullptr;
++        if (!reader.read_u16(tag) || !descriptor_length(reader, tag, length) ||
++            !reader.read_view(length, payload)) return std::nullopt;
++        if (tag != 0x8034 || length == 0 || payload[0] >> 4U != 1) continue;
++        if (length < 6 || !(payload[2] & 0x80U) || payload[3] != 0) return std::nullopt;
++        ProductApplicationRoute route;
++        route.ait_packet_id = read_be16(payload + 4);
++        route.dt_message_flag = (payload[2] & 0x40U) != 0;
++        if (route.dt_message_flag && length >= 9 && payload[6] == 0)
++            route.dt_packet_id = read_be16(payload + 7);
++        return route;
++    }
++    return std::nullopt;
++}
++
+ bool parse_program_descriptors(ByteReader& reader, const TransportContext context,
+                                aribtlv::storage::Vector<ApplicationServiceInfo>& services) {
+     while (reader.remaining() != 0) {
+@@ -1356,6 +1412,8 @@
+         snapshot.package_id = std::move(package_id); snapshot.version = data[1];
+         snapshot.mode = mode & 3U; snapshot.input_offset = input_offset;
+         snapshot.input_range = input_range;
++        if (application_signalling_.enabled)
++            snapshot.product_application_route = product_application_route(program_descriptor_reader);
+         snapshot.unsupported_assets = unsupported_assets;
+         snapshot.asset_timing = std::move(timing);
+         return commit_product_mpt(std::move(snapshot), std::move(parsed_tracks));
+@@ -1530,7 +1588,7 @@
+                       input_offset, true, "aggregated signalling unit length exceeds bounds");
+             return false;
+         }
+-        accept_signalling_unit(packet_id, body, unit_size, input_range);
++        accept_signalling_unit(packet_id, body, unit_size, input_range, application_generation(packet_id));
+         body += unit_size;
+         body_size -= unit_size;
+     }
+@@ -1562,7 +1620,7 @@
+         if (aggregation)
+             parse_signalling_aggregate(packet_id, body, body_size, input_range, length_extension);
+         else
+-            accept_signalling_unit(packet_id, body, body_size, input_range);
++            accept_signalling_unit(packet_id, body, body_size, input_range, application_generation(packet_id));
+         return;
+     }
+     if (limits_.collection_policy != CollectionPolicy::Full && aggregation) {
+@@ -1640,13 +1698,14 @@
+         assembler.data.clear();
+         assembler.input_range = {};
+         assembler.state = FragmentState::Idle;
+-        accept_signalling_unit(packet_id, body, body_size, input_range);
++        accept_signalling_unit(packet_id, body, body_size, input_range, std::nullopt);
+         break;
+     case 1:
+         assembler.data.clear();
+         assembler.input_range = input_range;
+         assembler.state = FragmentState::Collecting;
+-        append(assembler, body, body_size, input_offset);
++        assembler.application_generation = application_generation(packet_id);
++        append(assembler, packet_id, body, body_size, input_offset);
+         break;
+     case 2:
+         if (assembler.state == FragmentState::Skipping) {
+@@ -1658,7 +1717,7 @@
+             assembler.state = FragmentState::Skipping;
+             return;
+         }
+-        append(assembler, body, body_size, input_offset);
++        append(assembler, packet_id, body, body_size, input_offset);
+         break;
+     case 3:
+         if (assembler.state == FragmentState::Skipping) {
+@@ -1672,9 +1731,19 @@
+                       "last signalling fragment has no first fragment");
+             return;
+         }
+-        if (append(assembler, body, body_size, input_offset)) {
+-            accept_signalling_unit(packet_id, assembler.data.data(), assembler.data.size(),
+-                                   {assembler.input_range.begin, input_range.end});
++        if (append(assembler, packet_id, body, body_size, input_offset)) {
++            const InputRange range{assembler.input_range.begin, input_range.end};
++            if (limits_.collection_policy != CollectionPolicy::Full) {
++                // An MPT callback can change the application source during
++                // dispatch. Retire the completed fragment slot first.
++                auto complete = std::move(assembler);
++                signalling_.erase(assembler_entry);
++                release_state_();
++                accept_signalling_unit(packet_id, complete.data.data(), complete.data.size(),
++                                       range, complete.application_generation);
++                return;
++            }
++            accept_signalling_unit(packet_id, assembler.data.data(), assembler.data.size(), range, std::nullopt);
+         } else if (limits_.collection_policy != CollectionPolicy::Full) {
+             return;
+         }

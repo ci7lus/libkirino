@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "catalog/service_selection.hpp"
+#include "mmt/application_signalling.hpp"
 #include "mmt/information.hpp"
 #include <functional>
 
@@ -40,6 +41,8 @@ public:
          StorageAdmission = {});
   ~Parser();
   void set_information_sink(InformationSink *) noexcept;
+  // Attaching starts with an unavailable route. A null sink detaches silently.
+  void set_application_sink(ApplicationSink *, KirinoServiceID) noexcept;
   Parser(const Parser &) = delete;
   Parser &operator=(const Parser &) = delete;
   KirinoStatus feed(std::span<const uint8_t>, uint64_t physical_offset);

@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: MPL-2.0
+#pragma once
+#include "mmt/context.hpp"
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace kirino::mmt {
+struct ApplicationRoute {
+  KirinoServiceID service{};
+  ContextKey context;
+  uint64_t flow_generation = 0;
+  uint16_t ait_packet = 0;
+  bool dt_message_flag = false;
+  std::optional<uint16_t> dt_packet;
+
+  bool same_ait_source(const ApplicationRoute &other) const noexcept;
+  bool operator==(const ApplicationRoute &other) const noexcept;
+};
+
+struct BroadcastApplicationEntry {
+  std::string base_directory, initial_path;
+};
+
+struct HttpApplicationEntry {
+  std::string url;
+};
+
+using ApplicationEntry = std::variant<BroadcastApplicationEntry, HttpApplicationEntry>;
+
+struct ApplicationProfile {
+  uint16_t id = 0;
+  uint8_t major = 0, minor = 0, micro = 0;
+};
+
+struct ApplicationPermission {
+  uint16_t bitmap = 0;
+  // An explicit rule with no URLs covers all managed URLs.
+  std::vector<std::string> managed_urls;
+};
+enum class ApplicationPermissionState { missing, invalid, declared };
+
+struct Application {
+  uint16_t organization_id = 0;
+  uint32_t application_id = 0;
+  uint8_t control_code = 0;
+  std::optional<bool> present_application_priority;
+  std::vector<ApplicationProfile> profiles;
+  ApplicationPermissionState permission_state = ApplicationPermissionState::missing;
+  std::vector<ApplicationPermission> permissions;
+  std::optional<ApplicationEntry> transport;
+
+  const ApplicationEntry *entry(const ApplicationRoute &) const noexcept;
+};
+
+struct MhAit {
+  uint8_t version = 0;
+  std::vector<Application> applications;
+};
+
+std::optional<MhAit> parse_mh_ait(std::span<const uint8_t> message);
+
+// Synchronous, ordered notifications with arguments borrowed for the call.
+struct ApplicationSink {
+  virtual ~ApplicationSink() = default;
+  virtual void on_application_route(const std::optional<ApplicationRoute> &) noexcept = 0;
+  virtual void on_mh_ait(const MhAit &) noexcept = 0;
+};
+} // namespace kirino::mmt

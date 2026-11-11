@@ -2,6 +2,7 @@
 #include "catalog/catalog_internal.hpp"
 #include "check.hpp"
 #include "mmt/parser.hpp"
+#include "mmt_application_fixture.hpp"
 #include "mmt_evidence_fixture.hpp"
 #include "mmt_fixture.hpp"
 #include "mmt_package_fixture.hpp"
@@ -551,8 +552,308 @@ static void repeated_real_diagnostics_are_not_throttled() {
   CHECK_EQ(parser.diagnostics().malformed, 5u);
 }
 
+namespace app = mmt_application_fixture;
+
+struct ApplicationCapture final : ApplicationSink {
+  std::vector<std::optional<ApplicationRoute>> routes;
+  std::vector<MhAit> tables;
+
+  void on_application_route(const std::optional<ApplicationRoute> &route) noexcept override {
+    routes.push_back(route);
+  }
+
+  void on_mh_ait(const MhAit &table) noexcept override { tables.push_back(table); }
+};
+
+struct ApplicationInput {
+  std::shared_ptr<kirino::catalog::Identities> ids =
+      std::make_shared<kirino::catalog::Identities>(KirinoSourceID{151});
+  ApplicationCapture sink;
+  Parser parser;
+  uint64_t offset = 0;
+
+  explicit ApplicationInput(Collection collection = Collection::information)
+      : parser({{151}, 1}, ids, 1, Budget{}, collection, kirino::selection::Automatic{}) {}
+
+  void send(app::Bytes bytes) {
+    input_test::pad_tlv(bytes);
+    CHECK_EQ(parser.feed(bytes, offset), KIRINO_OK);
+    offset += bytes.size();
+  }
+
+  void signal(uint32_t seq, const app::Bytes &message, uint16_t packet, uint16_t cid = 1,
+              uint8_t fragment = 0, uint8_t address = 1) {
+    send(app::signal(seq, message, packet, cid, fragment, address));
+  }
+
+  void mpt(uint32_t seq, const app::Bytes &message, uint8_t address = 1) {
+    signal(seq, message, app::mpt_packet, 1, 0, address);
+  }
+
+  KirinoServiceID attach() {
+    auto service = parser.information()->inventory->services.front().id;
+    parser.set_application_sink(&sink, service);
+    return service;
+  }
+};
+
+static void type2_uses_only_the_selected_package_mpt_and_current_mh_ait() {
+  ApplicationInput input;
+  auto program = app::declaration(app::ait_packet + 1);
+  program[3] = 0x2f; // first descriptor declares another application format
+  app::append(program, app::declaration());
+  app::append(program, app::declaration(app::ait_packet + 2)); // later HTML5 declaration is ignored
+  const auto selected = app::mpt(std::move(program));
+  const auto version31 = app::ait(app::application_descriptors());
+  input.mpt(1, selected);
+  const auto service = input.attach();
+  input.signal(1, version31, app::ait_packet);
+  CHECK(input.sink.tables.empty());
+  input.signal(1, app::mpt(app::declaration(), 8, app::other_package), app::other_mpt_packet, 2, 0,
+               2);
+  input.signal(2, version31, app::ait_packet, 2, 0, 2);
+  CHECK(input.sink.tables.empty());
+  input.mpt(2, selected); // identical MPT is accepted after the request
+  CHECK(!input.sink.routes.empty());
+  CHECK(input.sink.routes.back());
+  CHECK_EQ(input.sink.routes.back()->service.value, service.value);
+  CHECK_EQ(input.sink.routes.back()->ait_packet, app::ait_packet);
+  CHECK(!input.sink.routes.back()->dt_message_flag);
+  CHECK(!input.sink.routes.back()->dt_packet);
+  input.signal(3, version31, app::ait_packet, 2, 0, 2);
+  CHECK(input.sink.tables.empty());
+
+  auto corrupt = version31;
+  corrupt.back() ^= 1;
+  input.signal(4, corrupt, app::ait_packet);
+  input.signal(5, app::ait(app::application_descriptors(), 31, 1, false), app::ait_packet);
+  input.signal(6, app::ait(app::application_descriptors(), 31, 1, true, 0, 1), app::ait_packet);
+  input.signal(7, app::ait(app::application_descriptors(), 31, 1, true, 1, 1, {0, 0, 0}),
+               app::ait_packet);
+  input.signal(8, {version31.begin(), version31.begin() + 11}, app::ait_packet, 1, 1);
+  input.signal(10, {version31.begin() + 11, version31.end()}, app::ait_packet, 1, 3);
+  CHECK(input.sink.tables.empty());
+
+  input.signal(11, {version31.begin(), version31.begin() + 1}, app::ait_packet, 1, 1);
+  input.signal(12, {version31.begin() + 1, version31.begin() + 10}, app::ait_packet, 1, 2);
+  input.signal(13, {version31.begin() + 10, version31.end()}, app::ait_packet, 1, 3);
+  CHECK_EQ(input.sink.tables.size(), 1u);
+  const auto &first = input.sink.tables.front();
+  CHECK_EQ(first.version, 31);
+  CHECK_EQ(first.applications.size(), 1u);
+  const auto &application = first.applications.front();
+  CHECK_EQ(application.organization_id, 0x1234);
+  CHECK_EQ(application.application_id, 0x01020304u);
+  CHECK_EQ(application.control_code, 1);
+  CHECK_EQ(application.present_application_priority, std::optional(true));
+  CHECK_EQ(application.profiles.size(), 1u);
+  CHECK_EQ(application.profiles.front().id, 0x0010);
+  CHECK_EQ(application.profiles.front().major, 1);
+  CHECK_EQ(application.permission_state, ApplicationPermissionState::declared);
+  CHECK_EQ(application.permissions.size(), 1u);
+  CHECK_EQ(application.permissions.front().bitmap, 0x0020);
+  CHECK(application.permissions.front().managed_urls.empty());
+  const auto *entry = application.entry(*input.sink.routes.back());
+  CHECK(entry);
+  CHECK_EQ(std::get<HttpApplicationEntry>(*entry).url, app::http_url);
+
+  input.signal(14, version31, app::ait_packet);
+  input.signal(15, app::ait({}, 31, 4), app::ait_packet);
+  CHECK_EQ(input.sink.tables.size(), 1u);
+  auto sdt = mmt_fixture::mh_sdt_message();
+  mmt_information_fixture::seal(sdt);
+  const auto kill = app::ait({}, 0, 4);
+  app::Bytes aggregate;
+  app::append_u16(aggregate, sdt.size());
+  app::append(aggregate, sdt);
+  app::append_u16(aggregate, kill.size());
+  app::append(aggregate, kill);
+  input.send(mmt_fixture::signalling_tlv(16, 1, aggregate, app::ait_packet));
+  CHECK(!input.parser.information()->descriptions.empty());
+  CHECK_EQ(input.sink.tables.size(), 2u);
+  CHECK_EQ(input.sink.tables.back().version, 0);
+  CHECK_EQ(input.sink.tables.back().applications.front().control_code, 4);
+  CHECK_EQ(input.sink.tables.back().applications.front().permission_state,
+           ApplicationPermissionState::missing);
+  CHECK(!input.sink.tables.back().applications.front().entry(*input.sink.routes.back()));
+}
+
+static void dt_only_changes_preserve_control_and_reproject_the_entry() {
+  ApplicationInput input(Collection::playback);
+  input.mpt(1, app::mpt(app::declaration()));
+  const auto service = input.attach();
+  input.mpt(2, app::mpt(app::declaration()));
+  CHECK(input.sink.routes.back());
+  const auto old_route = *input.sink.routes.back();
+  const auto broadcast = app::ait(app::application_descriptors(true));
+  input.signal(1, broadcast, app::ait_packet);
+  CHECK_EQ(input.sink.tables.size(), 1u);
+  CHECK(!input.sink.tables.front().applications.front().entry(old_route));
+  auto video = app::Bytes{};
+  mmt_fixture::append_video_access_unit(video, 1);
+  input.send(video);
+  const auto track = input.parser.information()->inventory->tracks.front();
+
+  const auto enabled = app::mpt(app::declaration(app::ait_packet, app::dt_packet), 9);
+  input.mpt(3, enabled);
+  CHECK_EQ(input.parser.information()->inventory->tracks.front(), track);
+  CHECK(input.sink.routes.back());
+  const auto new_route = *input.sink.routes.back();
+  CHECK(old_route.same_ait_source(new_route));
+  CHECK(new_route.dt_message_flag);
+  CHECK_EQ(new_route.dt_packet, app::dt_packet);
+  const auto *entry = input.sink.tables.front().applications.front().entry(new_route);
+  CHECK(entry);
+  CHECK_EQ(std::get<BroadcastApplicationEntry>(*entry).base_directory, app::base_directory);
+  CHECK_EQ(std::get<BroadcastApplicationEntry>(*entry).initial_path, app::broadcast_path);
+  input.mpt(4, app::mpt(app::declaration(), 9)); // conflicting same-version MPT
+  CHECK_EQ(input.sink.routes.back(), new_route);
+  input.signal(2, broadcast, app::ait_packet);
+  CHECK_EQ(input.sink.tables.size(), 1u);
+
+  input.signal(3, app::ait(app::application_descriptors(), 0, 1, true, 0, 0), app::ait_packet);
+  CHECK_EQ(input.sink.tables.size(), 2u);
+  CHECK_EQ(std::get<HttpApplicationEntry>(
+               *input.sink.tables.back().applications.front().entry(new_route))
+               .url,
+           app::http_url);
+  auto malformed = app::declaration();
+  malformed[3] = 0x10;
+  malformed.resize(4);
+  malformed[2] = 1;
+  input.mpt(5, app::mpt(malformed, 10));
+  CHECK(!input.sink.routes.back());
+  CHECK_EQ(input.parser.information()->inventory->tracks.front(), track);
+  CHECK_EQ(input.parser.selection_info().selected_service.value, service.value);
+
+  auto sdt = mmt_fixture::mh_sdt_message();
+  mmt_information_fixture::seal(sdt);
+  input.signal(1, sdt, 0x8004);
+  CHECK(!input.parser.information()->descriptions.empty());
+  input.parser.set_application_sink(nullptr, {});
+  input.mpt(6, app::mpt(app::declaration(), 11));
+  input.signal(4, app::ait(app::application_descriptors(), 1), app::ait_packet);
+  CHECK_EQ(input.sink.tables.size(), 2u);
+  CHECK_EQ(input.parser.finish(), KIRINO_OK);
+  std::shared_ptr<const Sample> sample;
+  CHECK_EQ(input.parser.next(sample), KIRINO_OK);
+  CHECK_EQ(sample->configuration->data.description.service.value, service.value);
+}
+
+static void route_replacement_discards_old_fragment_and_same_flow_package_ambiguity() {
+  ApplicationInput input;
+  const auto mpt = app::mpt(app::declaration());
+  const auto ait = app::ait(app::application_descriptors(), 0, 1, true, 0, 0);
+  const auto first = app::Bytes(ait.begin(), ait.begin() + 11);
+  const auto last = app::Bytes(ait.begin() + 11, ait.end());
+  input.mpt(1, mpt);
+  input.attach();
+  input.signal(1, first, app::ait_packet, 1, 1); // first fragment before MPT
+  input.mpt(2, mpt);
+  input.signal(2, last, app::ait_packet, 1, 3);
+  CHECK(input.sink.tables.empty());
+
+  input.signal(3, first, app::ait_packet, 1, 1);
+  input.mpt(3, app::mpt(app::declaration(app::ait_packet + 1), 9));
+  CHECK_EQ(input.sink.routes.back()->ait_packet, app::ait_packet + 1);
+  input.mpt(4, app::mpt(app::declaration(), 10));
+  input.signal(4, last, app::ait_packet, 1, 3);
+  CHECK(input.sink.tables.empty());
+
+  input.signal(5, first, app::ait_packet, 1, 1);
+  const auto flow_generation = input.sink.routes.back()->flow_generation;
+  input.mpt(1, mpt, 2);
+  CHECK(input.sink.routes.back());
+  CHECK_GT(input.sink.routes.back()->flow_generation, flow_generation);
+  input.signal(6, last, app::ait_packet, 1, 3, 2);
+  CHECK(input.sink.tables.empty());
+
+  input.signal(7, first, app::ait_packet, 1, 1, 2);
+  input.signal(1,
+               mmt_package_fixture::package_list(1, {{app::service_package, app::mpt_packet},
+                                                     {app::other_package, app::other_mpt_packet}}),
+               0, 1, 0, 2);
+  input.signal(1, app::mpt(app::declaration(), 8, app::other_package), app::other_mpt_packet, 1, 0,
+               2);
+  CHECK(!input.sink.routes.back());
+  input.signal(2, mmt_package_fixture::package_list(2, {{app::service_package, app::mpt_packet}}),
+               0, 1, 0, 2);
+  CHECK(input.sink.routes.back());
+  input.signal(8, last, app::ait_packet, 1, 3, 2);
+  CHECK(input.sink.tables.empty());
+  input.signal(9, ait, app::ait_packet, 1, 0, 2);
+  CHECK_EQ(input.sink.tables.size(), 1u);
+
+  input.signal(10, first, app::ait_packet, 1, 1, 2);
+  input.signal(3, mmt_package_fixture::package_list(3, {}), 0, 1, 0, 2);
+  CHECK(!input.sink.routes.back());
+  input.signal(4, mmt_package_fixture::package_list(4, {{app::service_package, app::mpt_packet}}),
+               0, 1, 0, 2);
+  input.mpt(2, mpt, 2);
+  CHECK(!input.sink.routes.back()); // the canonical service was retired
+  input.attach();
+  input.mpt(3, mpt, 2);
+  CHECK(input.sink.routes.back());
+  input.signal(11, last, app::ait_packet, 1, 3, 2);
+  CHECK_EQ(input.sink.tables.size(), 1u);
+  input.signal(12, ait, app::ait_packet, 1, 0, 2);
+  CHECK_EQ(input.sink.tables.size(), 2u);
+}
+
+static void invalid_entry_descriptors_still_deliver_current_control_and_rights() {
+  ApplicationInput input;
+  const auto mpt = app::mpt(app::declaration());
+  input.mpt(1, mpt);
+  input.attach();
+  input.mpt(2, mpt);
+  const auto send = [&](app::Bytes selectors, std::string_view path, uint8_t version) {
+    auto descriptors = app::application_descriptor();
+    app::append(descriptors, selectors);
+    app::descriptor(descriptors, 0x802b, app::bytes(path));
+    app::descriptor(descriptors, 0x802c, {1, 0x20, version, 0});
+    input.signal(version, app::ait(descriptors, version, 4), app::ait_packet);
+    CHECK_EQ(input.sink.tables.size(), version);
+    const auto &application = input.sink.tables.back().applications.front();
+    CHECK_EQ(application.control_code, 4);
+    CHECK_EQ(application.permissions.front().bitmap, 0x2000 | version);
+    CHECK(!application.entry(*input.sink.routes.back()));
+  };
+  const auto valid = app::selector(0x0003, app::http_base);
+  send({}, app::http_path, 1);
+  send(app::selector(0x0003, app::http_base, 0x43), app::http_path, 2);
+  auto duplicated = valid;
+  app::append(duplicated, valid);
+  send(duplicated, app::http_path, 3);
+  auto truncated_base = valid;
+  truncated_base[6] = 0xff;
+  send(truncated_base, app::http_path, 4);
+  auto extensions = valid;
+  extensions.back() = 1;
+  extensions[2] += 2;
+  app::append(extensions, {1, 'x'});
+  send(extensions, app::http_path, 5);
+  auto duplicate_base = valid;
+  duplicate_base[2] += 3;
+  app::append(duplicate_base, {1, '/', 0});
+  send(duplicate_base, app::http_path, 6);
+  send(valid, "https://elsewhere.test/index.html", 7);
+  send(valid, "/ui/index.html", 8);
+  send(valid, "//elsewhere.test/index.html", 9);
+  send(app::selector(0x0003, "https://app.example.test/bs4k"), app::http_path, 10);
+  auto bad_permission = app::application_descriptor();
+  app::descriptor(bad_permission, 0x802c, {1, 0, 0x20, 1, 4, 'x'});
+  input.signal(11, app::ait(bad_permission, 11, 4), app::ait_packet);
+  CHECK_EQ(input.sink.tables.size(), 11u);
+  CHECK_EQ(input.sink.tables.back().applications.front().permission_state,
+           ApplicationPermissionState::invalid);
+}
+
 int main() {
   try {
+    type2_uses_only_the_selected_package_mpt_and_current_mh_ait();
+    dt_only_changes_preserve_control_and_reproject_the_entry();
+    route_replacement_discards_old_fragment_and_same_flow_package_ambiguity();
+    invalid_entry_descriptors_still_deliver_current_control_and_rights();
     repeated_real_diagnostics_are_not_throttled();
     delayed_picture_retains_the_completed_mapping_it_actually_uses();
     sample_range_ends_at_its_last_fragment_before_delayed_emission();

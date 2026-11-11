@@ -258,6 +258,10 @@
         {
           "path": "dependencies/patches/libaribtlv/0014-configuration-change-continuity.patch",
           "sha256": "f33bf603708984374680185dea076f3499d5c135f88fdce41f28a9ad4fba1767"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0015-product-application-signalling.patch",
+          "sha256": "f9b0a86f4e1e1df2fb7bef9bd5b2c8360335e0ed36bdfb11eb07d1496114909d"
         }
       ],
       "configure": [

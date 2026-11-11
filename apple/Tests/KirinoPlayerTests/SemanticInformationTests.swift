@@ -121,7 +121,7 @@ final class SemanticInformationTests: XCTestCase {
     }
     XCTAssertNotEqual(descriptor([1, 2, 3]), descriptor([1, 2, 4]))
   }
-  func testSameCaptionTextDoesNotHidePlacementChanges() throws {
+  func testSameCaptionTextDoesNotHidePlacementOrFontFallbackChanges() throws {
     let bytes = Data([255, 0, 0, 255]) as CFData
     let provider = try XCTUnwrap(CGDataProvider(data: bytes))
     let pixel = try XCTUnwrap(
@@ -130,10 +130,14 @@ final class SemanticInformationTests: XCTestCase {
         bitsPerPixel: 32, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
         bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
         provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
-    func value(x: CGFloat) -> CaptionInformationValue {
+    func value(
+      x: CGFloat, missingFamilies: Int = 0, missingGlyphs: Int = 0
+    ) -> CaptionInformationValue {
       let image = CaptionImage(
         start: .invalid, end: .invalid, size: CGSize(width: 10, height: 10),
-        regions: [.init(rect: CGRect(x: x, y: 0, width: 1, height: 1), image: pixel)])
+        regions: [.init(rect: CGRect(x: x, y: 0, width: 1, height: 1), image: pixel)],
+        fontFallbackDiagnostics: .init(
+          missingFontFamilies: missingFamilies, missingFontGlyphs: missingGlyphs))
       let receipt = AppliedCaptionSnapshot(
         scope: .init(generation: 1, revision: 0),
         sequence: 1, image: image, position: nil)
@@ -141,6 +145,21 @@ final class SemanticInformationTests: XCTestCase {
     }
     XCTAssertEqual(value(x: 0), value(x: 0))
     XCTAssertNotEqual(value(x: 0), value(x: 1))
+    let fallback = value(x: 0, missingFamilies: 2, missingGlyphs: 3)
+    XCTAssertEqual(fallback, value(x: 0, missingFamilies: 2, missingGlyphs: 3))
+    XCTAssertNotEqual(fallback, value(x: 0, missingFamilies: 3, missingGlyphs: 3))
+    XCTAssertNotEqual(fallback, value(x: 0, missingFamilies: 2, missingGlyphs: 2))
+  }
+  func testCompositeFontFallbackCountsSaturateIndependently() throws {
+    let first = CaptionImage(
+      start: .invalid, end: .invalid, size: CGSize(width: 10, height: 10), regions: [],
+      fontFallbackDiagnostics: .init(missingFontFamilies: Int.max, missingFontGlyphs: 2))
+    let second = CaptionImage(
+      start: .invalid, end: .invalid, size: first.size, regions: [],
+      fontFallbackDiagnostics: .init(missingFontFamilies: 1, missingFontGlyphs: 4))
+    let combined = try XCTUnwrap(CaptionImage(combining: [first, second]))
+    XCTAssertEqual(combined.fontFallbackDiagnostics.missingFontFamilies, Int.max)
+    XCTAssertEqual(combined.fontFallbackDiagnostics.missingFontGlyphs, 6)
   }
   func testRetransmittedVersionAndOffsetsShareTheSameServiceContent() throws {
     var config = KirinoAnalysisConfig()

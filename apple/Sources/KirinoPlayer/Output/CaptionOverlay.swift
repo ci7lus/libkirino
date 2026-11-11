@@ -388,17 +388,31 @@ public final class CaptionImage: @unchecked Sendable {
     public let rect: CGRect
     public let image: CGImage
   }
+  public struct FontFallbackDiagnostics: Sendable, Equatable {
+    /// Number of times the renderer reported an unavailable font family.
+    public let missingFontFamilies: Int
+    /// Number of times the renderer reported a missing glyph in a font.
+    public let missingFontGlyphs: Int
+
+    fileprivate static let zero = Self(missingFontFamilies: 0, missingFontGlyphs: 0)
+  }
   public let start: PlaybackTime
   public let end: PlaybackTime
   public let size: CGSize
   public let regions: [Region]
+  /// Font fallback diagnostics for this raster, summed across planes in a composite.
+  public let fontFallbackDiagnostics: FontFallbackDiagnostics
   private let nativeImage: NativeCaptionImage?
-  init(start: PlaybackTime, end: PlaybackTime, size: CGSize, regions: [Region]) {
+  init(
+    start: PlaybackTime, end: PlaybackTime, size: CGSize, regions: [Region],
+    fontFallbackDiagnostics: FontFallbackDiagnostics = .zero
+  ) {
     nativeImage = nil
     self.start = start
     self.end = end
     self.size = size
     self.regions = regions
+    self.fontFallbackDiagnostics = fontFallbackDiagnostics
   }
   convenience init?(combining images: [CaptionImage], canvas: CGSize? = nil) {
     guard let first = images.first else { return nil }
@@ -414,7 +428,19 @@ public final class CaptionImage: @unchecked Sendable {
           image: region.image)
       }
     }
-    self.init(start: first.start, end: first.end, size: canvasSize, regions: regions)
+    let diagnostics = images.reduce(FontFallbackDiagnostics.zero) { total, image in
+      let counts = image.fontFallbackDiagnostics
+      let (families, familyOverflow) = total.missingFontFamilies.addingReportingOverflow(
+        counts.missingFontFamilies)
+      let (glyphs, glyphOverflow) = total.missingFontGlyphs.addingReportingOverflow(
+        counts.missingFontGlyphs)
+      return FontFallbackDiagnostics(
+        missingFontFamilies: familyOverflow ? Int.max : families,
+        missingFontGlyphs: glyphOverflow ? Int.max : glyphs)
+    }
+    self.init(
+      start: first.start, end: first.end, size: canvasSize, regions: regions,
+      fontFallbackDiagnostics: diagnostics)
   }
   init(adopting native: OpaquePointer) {
     nativeImage = NativeCaptionImage(adopting: native)
@@ -426,6 +452,9 @@ public final class CaptionImage: @unchecked Sendable {
       value: view.end.value, timescale: view.end.timescale, epoch: view.epoch,
       valid: view.end.valid)
     size = CGSize(width: Int(view.width), height: Int(view.height))
+    fontFallbackDiagnostics = FontFallbackDiagnostics(
+      missingFontFamilies: view.missing_font_families,
+      missingFontGlyphs: view.missing_font_glyphs)
     regions = UnsafeBufferPointer(start: view.regions, count: view.region_count).enumerated()
       .compactMap {
         index, region in

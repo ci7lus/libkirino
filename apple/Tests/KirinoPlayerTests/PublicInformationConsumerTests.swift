@@ -74,7 +74,11 @@ final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
         .file(root.appendingPathComponent(".local/fixtures/group2-captions.ts"))))
     try await session.setVolume(2)
     try await session.setCaptionSettings(CaptionSettings(language: .tag(0)), for: .caption)
-    try await session.setCaptionSettings(CaptionSettings(language: .tag(1)), for: .superimpose)
+    try await session.setCaptionSettings(
+      CaptionSettings(
+        language: .tag(1),
+        fonts: .init(families: ["Kirino-Deliberately-Missing-Family", "Hiragino Maru Gothic ProN"])),
+      for: .superimpose)
     try await session.setCaptionResolution(
       .fixed(CaptionTarget(pixelWidth: 3840, pixelHeight: 2160)))
     try await session.play()
@@ -89,12 +93,26 @@ final class PublicInformationConsumerTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(receipt.caption.state, .available)
     XCTAssertEqual(
       receipt.superimpose.state, .available, "\(String(describing: receipt.superimpose.failure))")
-    XCTAssertEqual(receipt.image?.size, CGSize(width: 3840, height: 2160))
+    let image = try XCTUnwrap(receipt.image)
+    XCTAssertEqual(image.size, CGSize(width: 3840, height: 2160))
+    let caption = try XCTUnwrap(receipt.caption.image)
+    let superimpose = try XCTUnwrap(receipt.superimpose.image)
+    let counts: CaptionImage.FontFallbackDiagnostics = image.fontFallbackDiagnostics
+    let superimposeCounts = superimpose.fontFallbackDiagnostics
+    XCTAssertGreaterThan(superimposeCounts.missingFontFamilies, 0)
+    XCTAssertEqual(
+      counts.missingFontFamilies,
+      caption.fontFallbackDiagnostics.missingFontFamilies + superimposeCounts.missingFontFamilies)
+    XCTAssertEqual(
+      counts.missingFontGlyphs,
+      caption.fontFallbackDiagnostics.missingFontGlyphs + superimposeCounts.missingFontGlyphs)
     let notice = try await notifications.next()
     XCTAssertNotNil(notice)
     await session.stop()
     XCTAssertEqual(receipt.caption.languageTag, 0)
     XCTAssertEqual(receipt.superimpose.languageTag, 1)
+    XCTAssertEqual(image.fontFallbackDiagnostics, counts)
+    XCTAssertEqual(superimpose.fontFallbackDiagnostics, superimposeCounts)
     let pip = await session.captionInformation(output: .pictureInPicture)
     XCTAssertEqual(pip.output, .pictureInPicture)
     XCTAssertEqual(pip.sequence, 0)

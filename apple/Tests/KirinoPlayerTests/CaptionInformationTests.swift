@@ -15,6 +15,11 @@ private final class CaptionApplicationGate: @unchecked Sendable {
   }
 }
 final class CaptionInformationTests: XCTestCase, @unchecked Sendable {
+  private static let fallbackFonts = CaptionFontSettings(
+    families: [
+      "Kirino-Deliberately-Missing-Family", "Zapf Dingbats", "Hiragino Maru Gothic ProN",
+    ])
+
   private func wait(_ condition: @Sendable () -> Bool) async {
     let deadline = ContinuousClock.now + .seconds(2)
     while !condition() && ContinuousClock.now < deadline { await Task.yield() }
@@ -23,7 +28,7 @@ final class CaptionInformationTests: XCTestCase, @unchecked Sendable {
   static func result(
     plane: CaptionPlane = .caption, state: CaptionDisplayState = .available,
     scope: CaptionScope = CaptionScope(generation: 1, revision: 1),
-    width: Int32 = 960, height: Int32 = 540
+    width: Int32 = 960, height: Int32 = 540, fonts: CaptionFontSettings = .init()
   ) async throws -> CaptionRenderResult {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
     let component = try XCTUnwrap(
@@ -36,7 +41,7 @@ final class CaptionInformationTests: XCTestCase, @unchecked Sendable {
     var request = KirinoCaptionRenderRequest()
     request.width = width
     request.height = height
-    let image = try await doc.render(request: request, fonts: .init())
+    let image = try await doc.render(request: request, fonts: fonts)
     return CaptionRenderResult(
       key: CaptionRequestKey(
         source: catalog.sourceID, observation: catalog.observation, scope: scope, epoch: 0,
@@ -44,6 +49,31 @@ final class CaptionInformationTests: XCTestCase, @unchecked Sendable {
         renderRevision: 1, fontRevision: 0, documentSerial: doc.serial,
         visible: state != .hidden), document: doc, image: state == .available ? image : nil,
       position: time, state: state, failure: state == .failed ? .limit : nil)
+  }
+  func testNativeFontFallbackDiagnosticsSurviveImageAdoption() async throws {
+    let result = try await Self.result()
+    let document = try XCTUnwrap(result.document)
+    let renderer = try Self.fallbackFonts.withNative { nativeFonts in
+      var config = KirinoCaptionRenderConfig()
+      config.fonts = nativeFonts
+      var renderer: OpaquePointer?
+      XCTAssertEqual(kirino_caption_renderer_create(&config, &renderer), KIRINO_OK)
+      return try XCTUnwrap(renderer)
+    }
+    defer { kirino_caption_renderer_destroy(renderer) }
+    var request = CaptionTarget(pixelWidth: 960, pixelHeight: 540).request
+    var rendered: OpaquePointer?
+    XCTAssertEqual(
+      kirino_caption_snapshot_render(renderer, document.native, &request, &rendered),
+      KIRINO_OK)
+    let nativeImage = try XCTUnwrap(rendered)
+    let image = CaptionImage(adopting: nativeImage)
+    let view = try XCTUnwrap(kirino_caption_image_view(nativeImage)).pointee
+    XCTAssertFalse(image.regions.isEmpty)
+    XCTAssertGreaterThan(view.missing_font_families, 0)
+    XCTAssertGreaterThan(view.missing_font_glyphs, 0)
+    XCTAssertEqual(image.fontFallbackDiagnostics.missingFontFamilies, view.missing_font_families)
+    XCTAssertEqual(image.fontFallbackDiagnostics.missingFontGlyphs, view.missing_font_glyphs)
   }
   func testDRCSCanHaveImageWithIncompleteText() async throws {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-drcs")
@@ -103,7 +133,8 @@ final class CaptionInformationTests: XCTestCase, @unchecked Sendable {
     let latest = CaptionScope(generation: 1, revision: 2)
     let caption = try await Self.result(scope: older)
     let superimpose = try await Self.result(
-      plane: .superimpose, scope: latest, width: 640, height: 480)
+      plane: .superimpose, scope: latest, width: 640, height: 480,
+      fonts: Self.fallbackFonts)
     let overlay = CaptionOverlay()
     let mailbox = CaptionPresentationMailbox { $0.apply(to: overlay) }
     mailbox.update(latest)
@@ -111,11 +142,29 @@ final class CaptionInformationTests: XCTestCase, @unchecked Sendable {
     mailbox.presentPlanes(
       [caption, superimpose], at: superimpose.position, scope: latest, identity: nil)
     await wait { mailbox.appliedCaption?.superimpose.state == .available }
-    let applied = try XCTUnwrap(mailbox.appliedCaption?.image)
+    let receipt = try XCTUnwrap(mailbox.appliedCaption)
+    let applied = try XCTUnwrap(receipt.image)
     let actual = try XCTUnwrap(overlay.image)
     XCTAssertEqual(applied.size, CGSize(width: 640, height: 480))
     XCTAssertEqual(actual.size, applied.size)
     XCTAssertEqual(actual.regions.map(\.rect), applied.regions.map(\.rect))
+    let captionCounts = try XCTUnwrap(receipt.caption.image).fontFallbackDiagnostics
+    let superimposeCounts = try XCTUnwrap(receipt.superimpose.image).fontFallbackDiagnostics
+    XCTAssertEqual(captionCounts, try XCTUnwrap(caption.image).fontFallbackDiagnostics)
+    XCTAssertEqual(superimposeCounts, try XCTUnwrap(superimpose.image).fontFallbackDiagnostics)
+    XCTAssertNotEqual(captionCounts, superimposeCounts)
+    XCTAssertGreaterThan(superimposeCounts.missingFontGlyphs, 0)
+    XCTAssertEqual(
+      applied.fontFallbackDiagnostics.missingFontFamilies,
+      captionCounts.missingFontFamilies + superimposeCounts.missingFontFamilies)
+    XCTAssertEqual(
+      applied.fontFallbackDiagnostics.missingFontGlyphs,
+      captionCounts.missingFontGlyphs + superimposeCounts.missingFontGlyphs)
+    XCTAssertEqual(actual.fontFallbackDiagnostics, applied.fontFallbackDiagnostics)
+
+    mailbox.presentPlanes([caption], at: caption.position, scope: latest, identity: nil)
+    await wait { mailbox.appliedCaption?.superimpose.state == .unobserved }
+    XCTAssertEqual(mailbox.appliedCaption?.image?.fontFallbackDiagnostics, captionCounts)
   }
   func testImageJobCannotPublishCurrentCaption() async throws {
     let overlay = CaptionOverlay()

@@ -75,7 +75,9 @@ enum SemanticInformation {
   }
   static func sameImage(_ a: CaptionImage?, _ b: CaptionImage?) -> Bool {
     if a === b { return true }
-    guard let a, let b, a.size == b.size, a.regions.count == b.regions.count else { return false }
+    guard let a, let b, a.fontFallbackDiagnostics == b.fontFallbackDiagnostics,
+      a.size == b.size, a.regions.count == b.regions.count
+    else { return false }
     return zip(a.regions, b.regions).allSatisfy { x, y in
       guard x.rect == y.rect else { return false }
       if x.image === y.image { return true }

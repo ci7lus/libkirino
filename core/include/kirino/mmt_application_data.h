@@ -11,7 +11,8 @@ typedef struct KirinoMMTApplicationPage KirinoMMTApplicationPage;
 
 typedef struct {
   size_t max_history;        /* Zero selects 64 changes. */
-  size_t max_retained_bytes; /* Zero selects 8 MiB, including retained pages. */
+  size_t max_retained_bytes; /* Zero selects 8 MiB, including retained pages.
+                               Must cover the collector and a one-change page. */
 } KirinoMMTApplicationLimits;
 
 typedef struct {
@@ -149,9 +150,11 @@ KirinoStatus kirino_analysis_set_mmt_application_data(KirinoAnalysis *, KirinoMM
                                                       KirinoServiceID);
 
 /* Concurrent with analysis input and other readers. Pass NULL for an atomic
- * baseline; after a gap discard the cursor and read a baseline again. AGAIN
- * means caught up. LIMIT means the requested page exceeded the available
- * budget. A returned page and all its views remain readable until released. */
+ * baseline; after a gap discard the cursor and read a baseline again. Each
+ * change page contains the earliest changes that fit. Continue from next
+ * until AGAIN means caught up. LIMIT means the budget could not fit even
+ * one requested change, baseline or gap page. A returned page and all its
+ * views remain readable until released. */
 KirinoStatus kirino_mmt_application_data_read(KirinoMMTApplicationData *,
                                               const KirinoMMTApplicationCursor *,
                                               KirinoMMTApplicationPage **);

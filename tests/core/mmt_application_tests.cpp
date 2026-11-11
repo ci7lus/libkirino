@@ -337,14 +337,99 @@ void attachment_scopes_request_and_epoch() {
   CHECK_EQ(view(read(data)).status, KIRINO_OK);
 }
 
-void held_pages_cap_retention_without_stopping_analysis() {
+size_t minimum_readable_budget(size_t history) {
+  const auto readable = [&](size_t bytes) {
+    const KirinoMMTApplicationLimits limits{history, bytes};
+    KirinoMMTApplicationData *raw = nullptr;
+    auto status = kirino_mmt_application_data_create(&limits, &raw);
+    Data data(raw, kirino_mmt_application_data_release);
+    if (status == KIRINO_LIMIT)
+      return false;
+    CHECK_EQ(status, KIRINO_OK);
+    KirinoMMTApplicationPage *result = nullptr;
+    status = kirino_mmt_application_data_read(data.get(), nullptr, &result);
+    Page page(result, kirino_mmt_application_page_release);
+    if (status == KIRINO_LIMIT)
+      return false;
+    CHECK_EQ(status, KIRINO_OK);
+    return true;
+  };
+  size_t low = 1, high = 16 * 1024;
+  CHECK(readable(high));
+  while (low < high) {
+    const auto middle = low + (high - low) / 2;
+    if (readable(middle))
+      high = middle;
+    else
+      low = middle + 1;
+  }
+  return low;
+}
+
+void application_publication_keeps_baseline_readable() {
+  constexpr size_t history = 2;
+  const auto minimum = minimum_readable_budget(history);
+  bool saw_accepted = false, saw_publication_limit = false;
+  for (size_t extra = 0; extra <= 1024; extra += 32) {
+    Input input;
+    auto data = create({history, minimum + extra});
+    input.attach(data);
+    input.route();
+    const auto cursor = view(read(data)).next;
+    input.table(1, 1);
+    input.table(2, 2);
+
+    auto page = read(data);
+    const auto &current = view(page);
+    CHECK(current.baseline.has_route);
+    if (current.baseline.has_ait) {
+      CHECK_EQ(current.status, KIRINO_OK);
+      CHECK_EQ(current.baseline.receipt.wire_version, 2u);
+      saw_accepted = true;
+    } else {
+      CHECK_EQ(current.status, KIRINO_LIMIT);
+      page.reset();
+      const auto gap = read(data, &cursor);
+      CHECK_EQ(view(gap).gap, KIRINO_MMT_APPLICATION_PUBLICATION_LOST);
+      CHECK_EQ(view(gap).status, KIRINO_LIMIT);
+      saw_publication_limit = true;
+    }
+  }
+  CHECK(saw_accepted && saw_publication_limit);
+}
+
+void limited_change_pages_resume_in_order() {
+  constexpr size_t history = 4;
   Input input;
-  auto data = create({2, 4096});
+  auto data = create({history, minimum_readable_budget(history)});
   input.attach(data);
-  input.route();
-  input.table(1, 1);
-  const auto initial = read(data);
-  const auto old_receipt = view(initial).baseline.receipt;
+  auto cursor = view(read(data)).next;
+  for (uint8_t i = 0; i < history; ++i)
+    input.route({}, 8 + i, i);
+
+  size_t seen = 0, pages = 0;
+  while (seen < history) {
+    const auto page = read(data, &cursor);
+    const auto &batch = view(page);
+    CHECK_EQ(batch.kind, KIRINO_MMT_APPLICATION_CHANGES);
+    CHECK_GT(batch.change_count, 0u);
+    CHECK_LE(batch.change_count, history - seen);
+    for (size_t i = 0; i < batch.change_count; ++i) {
+      const auto &change = batch.changes[i];
+      CHECK_EQ(change.kind, KIRINO_MMT_APPLICATION_ROUTE);
+      CHECK_EQ(change.sequence, cursor.sequence + i + 1);
+      CHECK_EQ(change.state.route.document_resolution, seen);
+      ++seen;
+    }
+    CHECK_EQ(batch.next.sequence, cursor.sequence + batch.change_count);
+    cursor = batch.next;
+    ++pages;
+  }
+  CHECK_GT(pages, 1u);
+  read(data, &cursor, KIRINO_AGAIN);
+}
+
+std::vector<Page> exhaust_page_budget(Data &data) {
   std::vector<Page> held;
   for (size_t i = 0; i < 128; ++i) {
     KirinoMMTApplicationPage *out = nullptr;
@@ -357,6 +442,18 @@ void held_pages_cap_retention_without_stopping_analysis() {
     held.emplace_back(out, kirino_mmt_application_page_release);
   }
   CHECK(!held.empty() && held.size() < 128);
+  return held;
+}
+
+void held_pages_cap_retention_without_stopping_analysis() {
+  Input input;
+  auto data = create({2, 4096});
+  input.attach(data);
+  input.route();
+  input.table(1, 1);
+  const auto initial = read(data);
+  const auto old_receipt = view(initial).baseline.receipt;
+  auto held = exhaust_page_budget(data);
   input.table(2, 2);
   CHECK(!kirino_mmt_application_data_is_current(data.get(), &old_receipt));
   CHECK_EQ(string(view(held.front()).baseline.applications[0].entry.value.http_url), http_url);
@@ -374,6 +471,33 @@ void held_pages_cap_retention_without_stopping_analysis() {
   KirinoAcquisitionSummary summary{};
   CHECK_EQ(kirino_analysis_query(input.analysis.get(), &summary), KIRINO_OK);
   CHECK_EQ(summary.inventory.state, KIRINO_ACQUISITION_AVAILABLE);
+}
+
+void wire_version_wrap_recovers_after_publication_loss() {
+  Input input;
+  auto data = create({2, 4096});
+  input.attach(data);
+  input.route();
+  input.table(1, 1);
+  const auto old = read(data);
+  auto held = exhaust_page_budget(data);
+
+  for (uint8_t sequence = 2; sequence <= 32; ++sequence)
+    input.table(sequence, sequence & 31);
+  held.clear();
+  CHECK(!kirino_mmt_application_data_is_current(data.get(), &view(old).baseline.receipt));
+  const auto lost = read(data, &view(old).next);
+  CHECK_EQ(view(lost).gap, KIRINO_MMT_APPLICATION_PUBLICATION_LOST);
+  CHECK_EQ(view(lost).status, KIRINO_LIMIT);
+
+  input.table(33, 1, false, 4);
+  const auto recovered = read(data);
+  const auto &state = view(recovered).baseline;
+  CHECK(state.has_ait);
+  CHECK_EQ(state.receipt.wire_version, 1u);
+  CHECK_EQ(state.application_count, 1u);
+  CHECK_EQ(state.applications[0].control_code, 4u);
+  CHECK(kirino_mmt_application_data_is_current(data.get(), &state.receipt));
 }
 
 void analysis_input_failure_clears_application_authority() {
@@ -427,11 +551,14 @@ void concurrent_reader_observes_owned_pages_during_feed() {
 
 int main() {
   try {
+    wire_version_wrap_recovers_after_publication_loss();
     same_feed_orders_control_and_owns_exact_facts();
     small_history_reports_gap_then_atomic_baseline();
     dt_and_resolution_changes_keep_ait_authority();
     withdrawn_route_drops_old_message_and_fragment();
     attachment_scopes_request_and_epoch();
+    application_publication_keeps_baseline_readable();
+    limited_change_pages_resume_in_order();
     held_pages_cap_retention_without_stopping_analysis();
     analysis_input_failure_clears_application_authority();
     concurrent_reader_observes_owned_pages_during_feed();

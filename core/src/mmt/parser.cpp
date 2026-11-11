@@ -333,6 +333,8 @@ struct Parser::Impl final : aribtlv::Sink {
       return;
     if (application_sink->on_mh_ait(*table))
       ait_version = table->version;
+    else
+      ait_version.reset();
   }
 
   void check_cancelled() const {

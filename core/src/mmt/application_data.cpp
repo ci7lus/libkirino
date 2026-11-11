@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "mmt/application_data.hpp"
+#include <algorithm>
 #include <cstring>
 #include <string_view>
 
@@ -9,6 +10,10 @@ using namespace kirino::mmt;
 constexpr size_t shared_control_bytes = 2 * sizeof(void *);
 constexpr size_t default_history = 64;
 constexpr size_t default_bytes = 8 * 1024 * 1024;
+constexpr size_t page_bytes = sizeof(KirinoMMTApplicationPage);
+constexpr size_t page_change_bytes =
+    sizeof(KirinoMMTApplicationChangeView) + sizeof(std::shared_ptr<const ApplicationTable>);
+constexpr size_t minimum_change_page_bytes = page_bytes + page_change_bytes;
 
 uint64_t next_collector_id() {
   static std::atomic<uint64_t> next{1};
@@ -169,8 +174,11 @@ KirinoMMTApplicationData::KirinoMMTApplicationData(KirinoMMTApplicationLimits li
           limits.max_retained_bytes ? limits.max_retained_bytes : default_bytes)),
       lease_(budget_,
              array_bytes(sizeof(*this) + sizeof(storage::RetainedBudget) + shared_control_bytes,
-                         history_limit_, sizeof(Change))),
-      history_(std::make_unique<Change[]>(history_limit_)) {}
+                         history_limit_, sizeof(Change))) {
+  if (budget_->available() < minimum_change_page_bytes)
+    throw api::Error{KIRINO_LIMIT};
+  history_ = std::make_unique<Change[]>(history_limit_);
+}
 
 KirinoStatus KirinoMMTApplicationData::attach(const analysis::MMTState *owner,
                                               KirinoObservationID observation,
@@ -292,9 +300,12 @@ bool KirinoMMTApplicationData::on_mh_ait(const MhAit &ait) noexcept {
   table_.reset();
   const TableSize sizes(ait);
   const auto retained = ApplicationTable::retained_bytes(sizes);
-  while (count_ && (count_ == history_limit_ || budget_->available() < retained))
+  const auto required = retained + minimum_change_page_bytes;
+  while (count_ && (count_ == history_limit_ || budget_->available() < required))
     evict();
   const auto status = api::boundary([&] {
+    if (budget_->available() < required)
+      return KIRINO_LIMIT;
     const KirinoMMTApplicationReceipt receipt{
         id_, request_, observation_, route_->service, sequence_ + 1, ait.version};
     storage::RetainedLease reservation(budget_, retained);
@@ -316,7 +327,8 @@ KirinoStatus KirinoMMTApplicationData::read(const KirinoMMTApplicationCursor *cu
   auto kind = KIRINO_MMT_APPLICATION_BASELINE;
   auto gap = KIRINO_MMT_APPLICATION_NO_GAP;
   auto status = status_;
-  size_t count = 0;
+  uint64_t next_sequence = sequence_;
+  size_t count = 0, offset = 0;
   if (cursor) {
     if (cursor->collector_id != id_ || cursor->request_revision > request_ ||
         cursor->sequence > sequence_)
@@ -336,21 +348,24 @@ KirinoStatus KirinoMMTApplicationData::read(const KirinoMMTApplicationCursor *cu
     else if (cursor->sequence == sequence_)
       return KIRINO_AGAIN;
     else {
+      const auto available = budget_->available();
+      if (available < minimum_change_page_bytes)
+        return KIRINO_LIMIT;
       kind = KIRINO_MMT_APPLICATION_CHANGES;
-      count = size_t(sequence_ - cursor->sequence);
+      const auto pending = size_t(sequence_ - cursor->sequence);
+      count = std::min(pending, (available - page_bytes) / page_change_bytes);
+      offset = count_ - pending;
+      next_sequence = cursor->sequence + count;
     }
   }
-  storage::RetainedLease reservation(
-      budget_, array_bytes(sizeof(KirinoMMTApplicationPage), count,
-                           sizeof(KirinoMMTApplicationChangeView) +
-                               sizeof(std::shared_ptr<const ApplicationTable>)));
+  storage::RetainedLease reservation(budget_, array_bytes(page_bytes, count, page_change_bytes));
   auto page = std::make_unique<KirinoMMTApplicationPage>();
   page->lease = std::move(reservation);
   page->view.kind = kind;
   page->view.status = status;
   page->view.gap = gap;
   if (kind != KIRINO_MMT_APPLICATION_GAP)
-    page->view.next = {id_, request_, observation_, sequence_};
+    page->view.next = {id_, request_, observation_, next_sequence};
   if (!cursor) {
     page->view.baseline = state();
     page->baseline = table_;
@@ -358,7 +373,7 @@ KirinoStatus KirinoMMTApplicationData::read(const KirinoMMTApplicationCursor *cu
     page->changes = std::make_unique<KirinoMMTApplicationChangeView[]>(count);
     page->tables = std::make_unique<std::shared_ptr<const ApplicationTable>[]>(count);
     for (size_t i = 0; i < count; ++i) {
-      const auto &entry = history_[(first_ + count_ - count + i) % history_limit_];
+      const auto &entry = history_[(first_ + offset + i) % history_limit_];
       page->changes[i] = entry.view;
       page->tables[i] = entry.table;
     }

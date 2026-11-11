@@ -41,7 +41,12 @@ std::vector<int64_t> secs(std::initializer_list<double> v) {
 
 WalkResult walk(Script &script, std::vector<int64_t> anchors, int64_t position,
                 SearchEffort effort = SearchEffort::economical) {
-  return walk_grid(anchors, position, [&](ProbePoint point) { return script(point.time_us); },
+  return walk_grid(anchors, position,
+                   [&](ProbePoint point) {
+                     if (point.check == ProbeCheck::end_marker)
+                       return ProbeOutcome{};
+                     return script(point.time_us);
+                   },
                    {effort});
 }
 
@@ -216,6 +221,35 @@ void a_finished_target_is_not_probed_twice() {
     for (size_t j = i + 1; j < s.probed.size(); ++j)
       CHECK(s.probed[i] != s.probed[j]);
 }
+
+void another_path_through_the_midpoint_keeps_the_later_end() {
+  Script script{secs({15, 30.5})};
+  const auto result = walk_grid(std::vector<int64_t>{0, -15 * S}, S,
+                                [&](ProbePoint point) -> ProbeOutcome {
+                                  if (point.check == ProbeCheck::end_marker)
+                                    return {Kind::located, {}, 15 * S};
+                                  return script(point.time_us);
+                                },
+                                {SearchEffort::thorough});
+  CHECK_EQ(*result.end_us, int64_t(30.5 * S));
+}
+
+void two_measurements_of_one_silence_share_the_same_end_evidence() {
+  const auto result = walk_grid(std::vector<int64_t>{0, -15 * S}, S,
+                                [](ProbePoint point) -> ProbeOutcome {
+                                  if (point.check == ProbeCheck::end_marker)
+                                    return {Kind::located, {}, 15 * S};
+                                  if (point.time_us == 30 * S)
+                                    return {Kind::located, {{30 * S + 505'000, S}}};
+                                  if (point.time_us == 15 * S)
+                                    return {Kind::located, {{15 * S + 3'000, S}}};
+                                  if (point.time_us == 30 * S + 3'000)
+                                    return {Kind::located, {{30 * S + 503'000, S}}};
+                                  return {};
+                                },
+                                {SearchEffort::thorough});
+  CHECK_EQ(*result.end_us, 30 * S + 505'000);
+}
 } // namespace
 
 int main() {
@@ -240,6 +274,8 @@ int main() {
     source_changed_and_cancelled_stop_with_no_end();
     unlocated_extends_then_continues_from_a_hit();
     a_finished_target_is_not_probed_twice();
+    another_path_through_the_midpoint_keeps_the_later_end();
+    two_measurements_of_one_silence_share_the_same_end_evidence();
   } catch (const std::exception &e) {
     std::cerr << e.what() << "\n";
     return 1;

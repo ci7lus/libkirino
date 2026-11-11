@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "carousel_fixture.hpp"
 #include "check.hpp"
 #include "commercial/probe.hpp"
 #include "kirino/commercial.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -367,6 +369,184 @@ void reader_failure_is_read_failed() {
   auto result = run(r, s);
   CHECK_EQ(s.calls.size(), 1u);
   CHECK(result.reason == KIRINO_WALK_READ_FAILED);
+}
+
+constexpr uint16_t kEventPid = 0x150;
+
+enum class Marker {
+  valid,
+  early,
+  unrelated_pid,
+  bad_crc,
+  stale,
+  marker_only,
+  wrong_sequence,
+  aged,
+  superseded
+};
+
+Fixture with_end_marker(Marker variant = Marker::valid) {
+  auto f = load("commercial-grid-terminal");
+  constexpr uint16_t kVideoPid = 0x100;
+  auto pmt =
+      si_test::section(2, kSid, 0, 0, 0, {0xe1, 0x00, 0xf0, 0, 0x02, 0xe1, 0x00, 0xf0, 0,  0x0f,
+                                          0xe1, 0x01, 0xf0, 0, 0x0d, 0xe1, 0x50, 0xf0, 10, 0x52,
+                                          1,    0x40, 0xfd, 5, 0,    7,    0x1f, 0xf8, 0});
+  const std::array<uint8_t, 19> descriptor{0x40, 17, 0x12, 0x30, 0,   0xff, 0xff, 0xff, 0xff, 0xff,
+                                           1,    0,  9,    'C',  'M', '_',  'E',  'N',  'D'};
+  auto event = carousel_test::es_section(2, 0x123, std::as_bytes(std::span(descriptor)), 13);
+  if (variant == Marker::bad_crc)
+    event.back() ^= std::byte{1};
+  const auto *data = reinterpret_cast<const uint8_t *>(event.data());
+  const auto pid = variant == Marker::unrelated_pid ? kEventPid + 1 : kEventPid;
+  const bool marker_only = variant == Marker::marker_only;
+  const bool superseded = variant == Marker::superseded;
+  const auto marker = si_test::packet(pid,
+                                      superseded    ? 2
+                                      : marker_only ? 0
+                                                    : 1,
+                                      true, {data, event.size()});
+  auto preceding = descriptor;
+  constexpr std::array<uint8_t, 6> cue{'N', 'C', '0', '0', '1', ' '};
+  std::copy(cue.begin(), cue.end(), preceding.begin() + 13);
+  preceding[12] = variant == Marker::wrong_sequence ? 7 : 8;
+  const auto previous = carousel_test::es_section(
+      2, 0x123,
+      variant == Marker::stale ? std::span<const std::byte>{}
+                               : std::span<const std::byte>(std::as_bytes(std::span(preceding))),
+      20);
+  const auto *previous_data = reinterpret_cast<const uint8_t *>(previous.data());
+  const auto previous_packet = si_test::packet(pid, 0, true, {previous_data, previous.size()});
+  const auto newer = carousel_test::es_section(2, 0x123, {}, 21);
+  const auto *newer_data = reinterpret_cast<const uint8_t *>(newer.data());
+  const auto newer_packet = si_test::packet(pid, 1, true, {newer_data, newer.size()});
+  bool inserted = false;
+  bool sent_previous = marker_only;
+  bool sent_newer = !superseded;
+  const auto previous_time =
+      f.silences[1] - (variant == Marker::aged || variant == Marker::early ? 650'000 : 350'000);
+  const auto marker_time = f.silences[1] + (variant == Marker::early ? -400'000 : 400'000);
+  int64_t clock_us = 0;
+  for (size_t at = 0; at + 188 <= f.bytes.size(); at += 188) {
+    auto *packet = f.bytes.data() + at;
+    const auto pid = uint16_t((packet[1] & 0x1f) << 8 | packet[2]);
+    if (pid == kPmt) {
+      const auto replacement = si_test::packet(kPmt, packet[3] & 0x0f, true, pmt);
+      std::copy(replacement.begin(), replacement.end(), packet);
+    } else if (pid == kVideoPid && (packet[3] & 0x20) && packet[4] >= 7 && (packet[5] & 0x10)) {
+      const auto ticks = uint64_t(packet[6]) << 25 | uint64_t(packet[7]) << 17 |
+                         uint64_t(packet[8]) << 9 | uint64_t(packet[9]) << 1 | (packet[10] >> 7);
+      clock_us = int64_t(ticks * 100 / 9);
+    } else if (pid == 0x1fff) {
+      if (!sent_previous && clock_us >= previous_time) {
+        std::copy(previous_packet.begin(), previous_packet.end(), packet);
+        sent_previous = true;
+      } else if (!sent_newer && clock_us >= f.silences[1]) {
+        std::copy(newer_packet.begin(), newer_packet.end(), packet);
+        sent_newer = true;
+      } else if (!inserted && clock_us >= marker_time) {
+        std::copy(marker.begin(), marker.end(), packet);
+        inserted = true;
+      }
+    }
+  }
+  CHECK(inserted);
+  return f;
+}
+
+void a_verified_middle_boundary_prevents_a_terminal_overskip() {
+  const auto f = with_end_marker();
+  std::vector<int64_t> anchors{f.silences[0]};
+  const auto r = request(f, anchors, f.at(20), f.byte(20));
+  Script without_marker;
+  without_marker.f = &f;
+  without_marker.transform = [](auto &bytes) { mask_pid(bytes, kEventPid); };
+  const auto unconfirmed = run(r, without_marker);
+  CHECK(unconfirmed.has_end);
+  CHECK(std::llabs(unconfirmed.end_us - f.silences[2]) < 50'000);
+
+  Script with_marker;
+  with_marker.f = &f;
+  const auto confirmed = run(r, with_marker);
+  CHECK(confirmed.has_end);
+  CHECK(std::llabs(confirmed.end_us - f.silences[1]) < 50'000);
+  CHECK(confirmed.has_end_byte);
+  CHECK(std::fabs(double(confirmed.end_byte) - double(f.byte(30))) < f.rate);
+
+  Script just_before_end;
+  just_before_end.f = &f;
+  const auto late_press = request(f, anchors, f.at(29.6), f.byte(29.6));
+  const auto at_boundary = run(late_press, just_before_end);
+  CHECK(at_boundary.has_end);
+  CHECK(std::llabs(at_boundary.end_us - f.silences[1]) < 50'000);
+}
+
+void an_unverified_event_does_not_move_a_terminal_landing() {
+  for (auto variant :
+       {Marker::early, Marker::unrelated_pid, Marker::bad_crc, Marker::stale, Marker::marker_only,
+        Marker::wrong_sequence, Marker::aged, Marker::superseded}) {
+    const auto f = with_end_marker(variant);
+    std::vector<int64_t> anchors{f.silences[0]};
+    const auto r = request(f, anchors, f.at(20), f.byte(20));
+    Script source;
+    source.f = &f;
+    const auto result = run(r, source);
+    CHECK(result.has_end);
+    CHECK(std::llabs(result.end_us - f.silences[2]) < 50'000);
+  }
+}
+
+void a_short_step_past_a_verified_boundary_keeps_that_boundary() {
+  const auto f = with_end_marker();
+  // This anchor's +30 s target misses the short pause. The walk reaches it
+  // with +15 s from the earlier silence.
+  std::vector<int64_t> anchors{f.silences[0] - 200'000};
+  const auto r = request(f, anchors, f.at(20), f.byte(20));
+  Script without_marker;
+  without_marker.f = &f;
+  without_marker.transform = [](auto &bytes) { mask_pid(bytes, kEventPid); };
+  const auto unconfirmed = run(r, without_marker);
+  CHECK(unconfirmed.has_end);
+  CHECK(std::llabs(unconfirmed.end_us - f.silences[2]) < 50'000);
+
+  Script with_marker;
+  with_marker.f = &f;
+  const auto confirmed = run(r, with_marker);
+  CHECK(confirmed.has_end);
+  CHECK(std::llabs(confirmed.end_us - f.silences[1]) < 50'000);
+}
+
+void an_unavailable_end_confirmation_respects_the_source_status() {
+  const auto f = with_end_marker();
+  std::vector<int64_t> anchors{f.silences[0]};
+  const auto r = request(f, anchors, f.at(20), f.byte(20));
+  for (auto status : {KIRINO_IO_ERROR, KIRINO_OK, KIRINO_SOURCE_CHANGED, KIRINO_CANCELLED}) {
+    Script source;
+    source.f = &f;
+    int confirmations = 0;
+    source.override = [&](size_t, uint64_t offset, size_t count, uint8_t *out, size_t *received) {
+      if (offset <= f.byte(30) && offset + count > f.byte(30)) {
+        ++confirmations;
+        if (status != KIRINO_OK)
+          return status;
+        --count;
+      }
+      std::memcpy(out, f.bytes.data() + offset, count);
+      *received = count;
+      return KIRINO_OK;
+    };
+    const auto result = run(r, source);
+    CHECK_EQ(confirmations, 1);
+    if (status == KIRINO_SOURCE_CHANGED || status == KIRINO_CANCELLED) {
+      CHECK(!result.has_end);
+      CHECK(result.reason ==
+            (status == KIRINO_SOURCE_CHANGED ? KIRINO_WALK_SOURCE_CHANGED : KIRINO_WALK_CANCELLED));
+    } else {
+      CHECK(result.has_end);
+      CHECK(result.reason == KIRINO_WALK_GRID_ENDED);
+      CHECK(std::llabs(result.end_us - f.silences[2]) < 50'000);
+    }
+  }
 }
 
 void a_short_pause_in_the_same_scene_does_not_extend_a_break() {
@@ -1256,6 +1436,10 @@ int main() {
   RUN(transfer_limit_has_a_15s_floor);
   RUN(source_change_and_cancel_are_not_retried);
   RUN(reader_failure_is_read_failed);
+  RUN(a_verified_middle_boundary_prevents_a_terminal_overskip);
+  RUN(an_unverified_event_does_not_move_a_terminal_landing);
+  RUN(a_short_step_past_a_verified_boundary_keeps_that_boundary);
+  RUN(an_unavailable_end_confirmation_respects_the_source_status);
   RUN(walk_reads_only_the_predicted_windows);
   RUN(a_short_pause_in_the_same_scene_does_not_extend_a_break);
   RUN(a_short_end_with_a_picture_cut_is_kept);

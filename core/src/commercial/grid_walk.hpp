@@ -8,11 +8,13 @@
 
 namespace kirino::commercial {
 inline constexpr int64_t kGridHitUs = 600'000;
+inline constexpr int64_t kTightGridHitUs = 300'000;
 inline constexpr int64_t kShortSilenceUs = 400'000;
+enum class ProbeCheck { silence, scene, end_marker };
 
 struct ProbePoint {
   int64_t time_us;
-  bool check_scene = false;
+  ProbeCheck check = ProbeCheck::silence;
 };
 
 struct ProbeSilence {
@@ -31,7 +33,8 @@ struct ProbeOutcome {
     source_changed,
     cancelled
   } kind = Kind::unlocated;
-  std::vector<ProbeSilence> silences; // Set when located.
+  std::vector<ProbeSilence> silences;
+  std::optional<int64_t> confirmed_end_us = std::nullopt;
 };
 enum class WalkReason {
   grid_ended,
@@ -43,7 +46,7 @@ enum class WalkReason {
 };
 
 struct WalkResult {
-  std::optional<int64_t> end_us; // Furthest confirmed silence past the position.
+  std::optional<int64_t> end_us;
   WalkReason reason = WalkReason::grid_ended;
   uint32_t reads = 0; // Filled by the caller of the walk, which knows the bytes.
   uint64_t bytes = 0;

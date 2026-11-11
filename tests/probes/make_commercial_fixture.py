@@ -37,7 +37,9 @@ def parse():
     p.add_argument("--m2ts", action="store_true", help="192-byte packets")
     p.add_argument("--stereo", action="store_true", help="different left and right signals for break notification")
     p.add_argument("--second-audio", action="store_true", help="add a tone-only audio PID")
-    p.add_argument("--scene", action="store_true", help="short silences with and without a video cut")
+    pattern = p.add_mutually_exclusive_group()
+    pattern.add_argument("--scene", action="store_true", help="short silences with and without a video cut")
+    pattern.add_argument("--terminal", action="store_true", help="a true 15 s boundary and a late 30 s candidate")
     return p.parse_args()
 
 
@@ -79,7 +81,7 @@ def main():
     stamp = hashlib.sha256(source).hexdigest()
     settings = {"pts_offset": args.pts_offset, "video_bitrate": args.video_bitrate,
                 "m2ts": args.m2ts, "second_audio": args.second_audio, "stereo": args.stereo,
-                "scene": args.scene}
+                "scene": args.scene, "terminal": args.terminal}
     meta = args.output.with_suffix(".json")
     if args.output.exists() and meta.exists():
         try:
@@ -93,9 +95,15 @@ def main():
     duration = 218 if args.scene else DURATION_S
     joins = [30, 60, 120, 150, 210] if args.scene else JOINS_S
     video = "smptebars" if args.scene else "testsrc2"
-    if args.scene:
+    if args.terminal:
+        duration = 110
+        joins = [15, 30, 45.55]
+        halves = [0.5, 0.25, 0.15]
+    elif args.scene:
+        halves = [0.5, 0.5, 0.1, 0.5, 0.1]
+    if args.scene or args.terminal:
         quiet = "+".join(f"between(t,{t - half},{t + half})"
-                         for t, half in zip(joins, (0.5, 0.5, 0.1, 0.5, 0.1)))
+                         for t, half in zip(joins, halves))
         tone = f"0.25*sin(2*PI*440*t)*if({quiet},0,1)"
     else:
         tone = tone_expression()
@@ -141,8 +149,8 @@ def main():
         "size": args.output.stat().st_size,
         "first_audio_pts_ticks": first_pts,
         "first_audio_pos": first_pos,
-        "silence_centers_us": [j * 1_000_000 + base_us for j in joins],
-        "off_grid_silence_us": [] if args.scene else [int(v * 1_000_000) + base_us for v in OFF_GRID_SILENCE_S],
+        "silence_centers_us": [round(j * 1_000_000) + base_us for j in joins],
+        "off_grid_silence_us": [] if args.scene or args.terminal else [int(v * 1_000_000) + base_us for v in OFF_GRID_SILENCE_S],
         "pts_period_ticks": PTS_PERIOD_TICKS,
     }, indent=1) + "\n")
 

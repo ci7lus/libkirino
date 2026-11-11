@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "commercial/probe.hpp"
 #include "commercial/detector.hpp"
+#include "commercial/end_marker.hpp"
 #include "commercial/grid_walk.hpp"
 #include "commercial/scene.hpp"
 #include "commercial/silence.hpp"
@@ -30,6 +31,9 @@ constexpr int64_t kMinPointGapUs = 1'000'000;
 constexpr int64_t kMinWindowGapUs = 200'000;
 constexpr int kMaxAgain = 1024;
 constexpr unsigned kMaxSceneDecodes = 4;
+constexpr double kEndMarkerLeadSeconds = 1.75;
+constexpr double kEndMarkerTailSeconds = 1.5;
+constexpr int64_t kEndMarkerDelayUs = 2'500'000;
 
 using Catalog = std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)>;
 using Packet = std::unique_ptr<KirinoPacket, decltype(&kirino_packet_release)>;
@@ -253,6 +257,8 @@ public:
 
   ProbeOutcome probe(ProbePoint point) {
     const int64_t target = point.time_us;
+    if (point.check == ProbeCheck::end_marker)
+      return confirm_end(target);
     if (target <= request_.position_us)
       return {Kind::located, anchors_};
     if (resolved(target))
@@ -339,10 +345,49 @@ public:
   uint64_t bytes() const { return bytes_; }
 
 private:
+  ProbeOutcome confirm_end(int64_t target) {
+    const double predicted = predict(target);
+    if (predicted >= double(request_.source_length))
+      return {};
+    const double seconds = kEndMarkerLeadSeconds + kEndMarkerTailSeconds;
+    const double span = std::min(seconds * request_.bytes_per_second, double(kMaxEndMarkerBytes));
+    const double lead = span * (kEndMarkerLeadSeconds / seconds);
+    const uint64_t offset = predicted > lead ? uint64_t(predicted - lead) : 0;
+    const uint64_t count = std::min(uint64_t(span), request_.source_length - offset);
+    if (!count)
+      return {};
+    HeldBytes held;
+    if (auto stop = read(offset, count, held, false))
+      return *std::move(stop);
+    const auto &bytes = held.begin()->second;
+    if (bytes.size() != count)
+      return {};
+    const auto audio = decode_window(bytes, request_.ts_service_id, request_.audio_pid, target);
+    if (!audio || !audio->continuous_audio || audio->audio_pid != request_.audio_pid)
+      return {};
+    const auto closest = std::min_element(audio->silences.begin(), audio->silences.end(),
+                                          [&](const ProbeSilence &a, const ProbeSilence &b) {
+                                            return std::llabs(a.center_us - target) <
+                                                   std::llabs(b.center_us - target);
+                                          });
+    if (closest == audio->silences.end() ||
+        std::llabs(closest->center_us - target) > kTightGridHitUs ||
+        closest->center_us <= request_.position_us)
+      return {};
+    const EndMarkerInterval interval{
+        closest->center_us + closest->duration_us / 2,
+        std::min(audio->last_us, closest->center_us + kEndMarkerDelayUs)};
+    if (!has_break_end_marker(bytes, request_.ts_service_id, audio->audio_pid, interval))
+      return {};
+    known_[audio->first_us + (audio->last_us - audio->first_us) / 2] =
+        ByteRange{offset, offset + count}.middle();
+    return {Kind::located, {}, closest->center_us};
+  }
+
   SceneWindow sample_scene(ProbePoint point, std::span<const uint8_t> bytes,
                            const WindowResult &window) {
-    if (!point.check_scene || !window.continuous_audio || scene_decodes_ >= kMaxSceneDecodes ||
-        bytes.size() > kMaxSceneWindowBytes ||
+    if (point.check != ProbeCheck::scene || !window.continuous_audio ||
+        scene_decodes_ >= kMaxSceneDecodes || bytes.size() > kMaxSceneWindowBytes ||
         std::none_of(window.silences.begin(), window.silences.end(),
                      [&](const ProbeSilence &silence) {
                        return short_silence_near(silence, point.time_us);

@@ -514,6 +514,24 @@ void open_silence_starting_over_600ms_before_the_target_is_read_again() {
   CHECK(std::llabs(result.end_us - f.silences[2]) < 50'000);
 }
 
+void overlapping_retries_finish_a_silence_without_another_read() {
+  const auto &f = base();
+  std::vector<int64_t> anchors{f.silences[0]};
+  // The low rate estimate gives windows shorter than the silence. Each
+  // starting estimate cuts a different side of the silence on the first read.
+  for (double position_estimate : {76.07, 76.36}) {
+    Script s;
+    s.f = &f;
+    auto r = request(f, anchors, f.silences[0], f.byte(position_estimate));
+    r.bytes_per_second = f.rate * 0.46;
+    r.source_length = f.byte(93);
+    const auto result = run(r, s);
+    CHECK(result.has_end);
+    CHECK(std::llabs(result.end_us - f.silences[2]) < 50'000);
+    CHECK_EQ(result.reads, 2u);
+  }
+}
+
 void a_window_opening_inside_a_silence_is_read_earlier() {
   const auto &f = base();
   const uint64_t center = f.byte(91.2);
@@ -1164,6 +1182,7 @@ int main() {
   RUN(window_ending_in_a_silence_reports_where_it_began);
   RUN(a_window_ending_in_a_silence_is_read_once_more);
   RUN(open_silence_starting_over_600ms_before_the_target_is_read_again);
+  RUN(overlapping_retries_finish_a_silence_without_another_read);
   RUN(a_window_opening_inside_a_silence_is_read_earlier);
   RUN(a_head_silence_is_not_reported_as_a_silence);
   RUN(a_head_silence_far_from_the_target_does_not_cost_a_read);

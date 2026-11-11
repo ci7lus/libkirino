@@ -2,6 +2,7 @@
 #include "commercial/probe.hpp"
 #include "commercial/detector.hpp"
 #include "commercial/grid_walk.hpp"
+#include "commercial/silence.hpp"
 #include "kirino/decode.h"
 #include "kirino/demux.h"
 #include <algorithm>
@@ -237,6 +238,49 @@ std::optional<WindowResult> decode_window(std::span<const uint8_t> bytes, uint16
 
 namespace {
 using Kind = ProbeOutcome::Kind;
+using HeldBytes = std::map<uint64_t, std::vector<uint8_t>>;
+
+struct ByteRange {
+  uint64_t begin, end;
+
+  uint64_t size() const { return end - begin; }
+
+  double middle() const { return double(begin) + double(size()) / 2; }
+};
+
+struct ProbeWindow {
+  ByteRange requested;
+  WindowResult audio;
+
+  int64_t middle_us() const { return audio.first_us + (audio.last_us - audio.first_us) / 2; }
+};
+
+std::optional<ByteRange> range_around_cut_silence(const ProbeWindow &previous,
+                                                  const ProbeWindow &latest, int64_t target) {
+  const auto *left = &previous;
+  const auto *right = &latest;
+  if (left->requested.begin > right->requested.begin)
+    std::swap(left, right);
+  if (left->requested.begin == right->requested.begin ||
+      left->requested.end >= right->requested.end || left->requested.end < right->requested.begin)
+    return std::nullopt;
+
+  const auto &earlier = left->audio;
+  const auto &later = right->audio;
+  if (!earlier.open_silence_start_us || !later.open_head_end_us)
+    return std::nullopt;
+  const int64_t start = *earlier.open_silence_start_us;
+  const int64_t end = *later.open_head_end_us;
+  if (earlier.first_us >= start || end >= later.last_us ||
+      std::max(start, later.first_us) >= std::min(earlier.last_us, end))
+    return std::nullopt;
+  // Each decode aligns the meter's 5 ms windows to its own first audio.
+  if (start > later.first_us + kWindowUs || earlier.last_us > end + kWindowUs)
+    return std::nullopt;
+  if (std::llabs(start + (end - start) / 2 - target) > kGridHitUs)
+    return std::nullopt;
+  return ByteRange{left->requested.begin, right->requested.end};
+}
 
 class Locator {
 public:
@@ -251,12 +295,10 @@ public:
       return {Kind::located, anchors_};
     if (resolved(target))
       return {Kind::located, all_silences()};
-    std::map<uint64_t, std::vector<uint8_t>> held;
+    HeldBytes held;
     double predicted = predict(target);
-    bool have_previous = false;
-    int64_t previous_time = 0;
-    double previous_byte = 0;
     bool finishes_silence = false;
+    bool tried_join = false;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
       if (predicted >= double(request_.source_length))
         return finish({Kind::ended, {}});
@@ -266,38 +308,47 @@ public:
       const uint64_t count = std::min(count_max, request_.source_length - offset);
       if (auto stop = fetch(offset, count, held, finishes_silence))
         return finish(*std::move(stop));
-      const auto bytes = assemble(held, offset, count);
-      auto window = decode_window(bytes, request_.ts_service_id, request_.audio_pid, target);
+      auto window = decode_window(assemble(held, offset, count), request_.ts_service_id,
+                                  request_.audio_pid, target);
       if (!window)
         return finish({Kind::unlocated, {}});
-      const int64_t middle = window->first_us + (window->last_us - window->first_us) / 2;
-      const double middle_byte = double(offset) + double(count) / 2;
+      auto &latest =
+          decoded_.emplace_back(ProbeWindow{{offset, offset + count}, std::move(*window)});
+      const auto *previous = attempt == 0 ? nullptr : &decoded_[decoded_.size() - 2];
+      const int64_t middle = latest.middle_us();
+      const double middle_byte = latest.requested.middle();
       known_[middle] = middle_byte;
-      decoded_.push_back(*std::move(window));
-      const WindowResult &latest = decoded_.back();
-      if (resolved(target)) {
+      bool located = resolved(target);
+      if (!located && previous && finishes_silence && !tried_join) {
+        if (auto range = range_around_cut_silence(*previous, latest, target)) {
+          tried_join = true;
+          located = recover_silence(held, *range, target, latest.audio);
+        }
+      }
+      if (located) {
         shorten_next_ = attempt == 0;
         return {Kind::located, all_silences()};
       }
       double rate = local_rate(target);
-      if (have_previous && std::llabs(previous_time - middle) > kMinWindowGapUs)
-        rate = clamp_rate((previous_byte - middle_byte) * 1e6 / double(previous_time - middle));
+      if (previous && std::llabs(previous->middle_us() - middle) > kMinWindowGapUs)
+        rate = clamp_rate((previous->requested.middle() - middle_byte) * 1e6 /
+                          double(previous->middle_us() - middle));
       predicted = middle_byte + double(target - middle) / 1e6 * rate;
       const double half_window = double(window_bytes(false)) / 2;
-      finishes_silence = open_tail_near(latest, target) || open_head_near(latest, target);
-      if (open_tail_near(latest, target)) {
+      const auto &audio = latest.audio;
+      const bool open_tail = open_tail_near(audio, target);
+      const bool open_head = open_head_near(audio, target);
+      finishes_silence = open_tail || open_head;
+      if (open_tail) {
         // Starts just before the silence, so the window reaches past its end.
         const double start =
-            middle_byte + double(*latest.open_silence_start_us - middle) / 1e6 * rate;
+            middle_byte + double(*audio.open_silence_start_us - middle) / 1e6 * rate;
         predicted = start + half_window - kOpenSilenceLeadSeconds * rate;
-      } else if (open_head_near(latest, target)) {
+      } else if (open_head) {
         // Ends just after the silence, so the window starts before its start.
-        const double end = middle_byte + double(*latest.open_head_end_us - middle) / 1e6 * rate;
+        const double end = middle_byte + double(*audio.open_head_end_us - middle) / 1e6 * rate;
         predicted = end - half_window + kOpenSilenceLeadSeconds * rate;
       }
-      have_previous = true;
-      previous_time = middle;
-      previous_byte = middle_byte;
     }
     shorten_next_ = false;
     return {Kind::unlocated, {}};
@@ -315,6 +366,21 @@ public:
   uint64_t bytes() const { return bytes_; }
 
 private:
+  bool recover_silence(const HeldBytes &held, ByteRange range, int64_t target,
+                       WindowResult &audio) const {
+    const auto bytes = assemble(held, range.begin, range.size());
+    if (bytes.size() != range.size())
+      return false;
+    const auto joined = decode_window(bytes, request_.ts_service_id, request_.audio_pid, target);
+    if (!joined)
+      return false;
+    const auto before = audio.silences_us.size();
+    std::copy_if(joined->silences_us.begin(), joined->silences_us.end(),
+                 std::back_inserter(audio.silences_us),
+                 [target](int64_t silence) { return std::llabs(silence - target) <= kGridHitUs; });
+    return audio.silences_us.size() > before;
+  }
+
   ProbeOutcome finish(ProbeOutcome outcome) {
     shorten_next_ = false;
     return outcome;
@@ -376,28 +442,29 @@ private:
   // cuts a silence near the target says nothing about that silence.
   bool resolved(int64_t target) const {
     for (const auto &window : decoded_)
-      for (int64_t silence : window.silences_us)
+      for (int64_t silence : window.audio.silences_us)
         if (std::llabs(silence - target) <= kGridHitUs)
           return true;
-    for (const auto &window : decoded_)
+    for (const auto &decoded : decoded_) {
+      const auto &window = decoded.audio;
       if (window.first_us - kCoverToleranceUs <= target &&
           target <= window.last_us + kCoverToleranceUs && !open_tail_near(window, target) &&
           !open_head_near(window, target))
         return true;
+    }
     return false;
   }
 
   std::vector<int64_t> all_silences() const {
     std::vector<int64_t> out;
     for (const auto &window : decoded_)
-      out.insert(out.end(), window.silences_us.begin(), window.silences_us.end());
+      out.insert(out.end(), window.audio.silences_us.begin(), window.audio.silences_us.end());
     std::sort(out.begin(), out.end());
     return out;
   }
 
   // Reads the parts of [offset, offset + count) that are not held yet.
-  std::optional<ProbeOutcome> fetch(uint64_t offset, uint64_t count,
-                                    std::map<uint64_t, std::vector<uint8_t>> &held,
+  std::optional<ProbeOutcome> fetch(uint64_t offset, uint64_t count, HeldBytes &held,
                                     bool finishes_silence) {
     const uint64_t end = offset + count;
     uint64_t at = offset;
@@ -421,8 +488,7 @@ private:
 
   // A retry for a silence a window cut is exempt from the transfer limit only:
   // the silence is already in hand, and the read and byte budgets still apply.
-  std::optional<ProbeOutcome> read(uint64_t offset, uint64_t count,
-                                   std::map<uint64_t, std::vector<uint8_t>> &held,
+  std::optional<ProbeOutcome> read(uint64_t offset, uint64_t count, HeldBytes &held,
                                    bool finishes_silence) {
     furthest_ = std::max(furthest_, offset + count);
     const uint64_t distance =
@@ -455,8 +521,7 @@ private:
   }
 
   // The contiguous bytes held from offset.
-  static std::vector<uint8_t> assemble(const std::map<uint64_t, std::vector<uint8_t>> &held,
-                                       uint64_t offset, uint64_t count) {
+  static std::vector<uint8_t> assemble(const HeldBytes &held, uint64_t offset, uint64_t count) {
     std::vector<uint8_t> out;
     out.reserve(count);
     uint64_t at = offset;
@@ -481,7 +546,7 @@ private:
   KirinoCommercialReader reader_;
   std::vector<int64_t> anchors_;
   std::map<int64_t, double> known_; // Located (time, byte) points.
-  std::vector<WindowResult> decoded_;
+  std::vector<ProbeWindow> decoded_;
   uint32_t reads_ = 0;
   uint64_t bytes_ = 0;
   uint64_t furthest_ = 0;

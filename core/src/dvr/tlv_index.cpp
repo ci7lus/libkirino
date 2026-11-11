@@ -483,13 +483,14 @@ std::optional<KirinoDVRPosition> TLVIndex::resolve(const KirinoDVRSourcePosition
   if (!offset || *offset < begin || *offset >= end || !origin)
     return {};
   const auto epoch = epoch_at(*offset);
-  // Both timelines count microseconds from an NTP origin; move the presented
-  // time onto the index timeline.
-  const auto shift = __int128(proof.timeline_origin_us) - *origin;
-  const auto scaled = shift * time.timescale;
-  if (scaled % 1000000)
-    return {};
-  const auto value = __int128(time.value) + scaled / 1000000;
+  // Independent NTP origins can differ by a fraction of a media tick.
+  constexpr int64_t microseconds_per_second = 1000000;
+  const auto shift_us = __int128(proof.timeline_origin_us) - *origin;
+  const auto scaled_shift = shift_us * time.timescale;
+  const auto half_tick = microseconds_per_second / 2;
+  const auto tick_shift = (scaled_shift < 0 ? scaled_shift - half_tick : scaled_shift + half_tick) /
+                          microseconds_per_second;
+  const auto value = __int128(time.value) + tick_shift;
   if (value < INT64_MIN || value > INT64_MAX)
     return {};
   KirinoTime pts{int64_t(value), time.timescale, epoch, true};

@@ -329,22 +329,35 @@ void presented_position_enters_seals_and_returns_to_live() {
     KirinoDVRPositionResult rejected{};
     CHECK_EQ(kirino_dvr_resolve_source_position(dvr.d, &stale, &rejected, nullptr), KIRINO_OK);
     CHECK_EQ(rejected.reason, KIRINO_DVR_STALE_IDENTITY);
-    // A presented time on a later playback origin is moved onto the index timeline.
-    auto shifted = proof;
-    shifted.timeline_origin_us -= 1000000;
-    shifted.tlv_time.value += 180000;
-    CHECK_EQ(kirino_dvr_resolve_source_position(dvr.d, &shifted, &rejected, nullptr), KIRINO_OK);
-    CHECK_EQ(rejected.reason, KIRINO_DVR_AVAILABLE);
-    CHECK(same_time(time_of(rejected.position), rap->time()));
-
-    // Abort leaves the rolling window and admission unchanged.
     KirinoDVRPreparedEntry *entry = nullptr;
-    CHECK_EQ(kirino_dvr_entry_prepare(dvr.d, &resolved.position, &entry, nullptr), KIRINO_OK);
-    CHECK_EQ(dvr.d->reader_count, 1u);
-    kirino_dvr_entry_abort(entry);
-    kirino_dvr_entry_release(entry);
-    CHECK_EQ(dvr.d->reader_count, 0u);
-    CHECK_EQ(dvr.d->window.state, KIRINO_DVR_ROLLING);
+    // An origin shift of 12,527 microseconds is 2,254.86 ticks at 180 kHz.
+    CHECK_EQ(proof.tlv_time.timescale, 180000);
+
+    struct PlaybackShift {
+      int64_t origin_us, pts_ticks;
+    };
+
+    constexpr PlaybackShift shifts[] = {{-1000000, 180000}, {12527, -2255}, {-12527, 2255}};
+    for (const auto [origin_us, pts_ticks] : shifts) {
+      auto shifted = proof;
+      shifted.timeline_origin_us += origin_us;
+      shifted.tlv_time.value += pts_ticks;
+      KirinoDVRPositionResult result{};
+      CHECK_EQ(kirino_dvr_resolve_source_position(dvr.d, &shifted, &result, nullptr), KIRINO_OK);
+      CHECK_EQ(result.reason, KIRINO_DVR_AVAILABLE);
+      CHECK_EQ(result.position.tlv.tlv_offset, rap->begin);
+      CHECK(same_time(time_of(result.position), rap->time()));
+
+      CHECK_EQ(kirino_dvr_entry_prepare(dvr.d, &result.position, &entry, nullptr), KIRINO_OK);
+      const auto *view = kirino_dvr_entry_view(entry);
+      CHECK(view);
+      CHECK_EQ(view->access_point.tlv.tlv_offset, rap->begin);
+      CHECK_EQ(dvr.d->reader_count, 1u);
+      kirino_dvr_entry_abort(entry);
+      kirino_dvr_entry_release(entry);
+      CHECK_EQ(dvr.d->reader_count, 0u);
+      CHECK_EQ(dvr.d->window.state, KIRINO_DVR_ROLLING);
+    }
 
     CHECK_EQ(kirino_dvr_entry_prepare(dvr.d, &resolved.position, &entry, nullptr), KIRINO_OK);
     const auto *view = kirino_dvr_entry_view(entry);

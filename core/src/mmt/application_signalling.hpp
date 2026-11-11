@@ -66,6 +66,7 @@ std::optional<MhAit> parse_mh_ait(std::span<const uint8_t> message);
 struct ApplicationSink {
   virtual ~ApplicationSink() = default;
   virtual void on_application_route(const std::optional<ApplicationRoute> &) noexcept = 0;
-  virtual void on_mh_ait(const MhAit &) noexcept = 0;
+  // A failed publication can retry on the next wire repeat.
+  virtual bool on_mh_ait(const MhAit &) noexcept = 0;
 };
 } // namespace kirino::mmt

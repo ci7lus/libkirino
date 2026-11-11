@@ -72,6 +72,7 @@ MMTは資源上限付きパーサーを使い、IP経路、シグナリング、
 - [Apple再生API](api/apple-playback.md)
 - [DVR](guides/dvr.md)
 - [TSデータ放送](guides/ts-broadcast-data.md)
+- [MMTデータ放送](guides/mmt-broadcast-data.md)
 - [Picture in Picture](guides/picture-in-picture.md)
 - [プライバシー](guides/privacy.md)
 - [開発・試験・Finder拡張のビルド](development.md)

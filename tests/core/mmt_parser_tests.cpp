@@ -562,7 +562,10 @@ struct ApplicationCapture final : ApplicationSink {
     routes.push_back(route);
   }
 
-  void on_mh_ait(const MhAit &table) noexcept override { tables.push_back(table); }
+  bool on_mh_ait(const MhAit &table) noexcept override {
+    tables.push_back(table);
+    return true;
+  }
 };
 
 struct ApplicationInput {

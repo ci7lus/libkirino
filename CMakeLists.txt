@@ -65,6 +65,7 @@ set(KIRINO_ANALYSIS_SOURCES core/src/api/recording_api.cpp core/src/timing/recor
   core/src/si/section_assembler.cpp core/src/si/ts_observer.cpp core/src/si/si_input.cpp core/src/si/si_feed.cpp core/src/si/si_catalog.cpp
   core/src/si/si_pf.cpp core/src/si/si_memory.cpp core/src/si/si_snapshot.cpp core/src/si/mmt_analysis.cpp core/src/si/si_tables.cpp core/src/si/time_table.cpp core/src/si/si_text.cpp)
 list(APPEND KIRINO_ANALYSIS_SOURCES core/src/catalog/mmt_identity.cpp
+  core/src/api/mmt_application_data_api.cpp core/src/mmt/application_data.cpp
   core/src/mmt/sample.cpp core/src/mmt/storage.cpp core/src/mmt/catalog.cpp
   core/src/mmt/evidence.cpp core/src/mmt/association.cpp core/src/mmt/clock.cpp core/src/mmt/application_signalling.cpp core/src/mmt/parser.cpp)
 add_library(kirino_analysis SHARED ${KIRINO_ANALYSIS_SOURCES})
@@ -83,6 +84,10 @@ if(BUILD_TESTING)
   target_include_directories(mmt_analysis_tests PRIVATE tests/support core/src)
   target_link_libraries(mmt_analysis_tests PRIVATE kirino_analysis)
   add_test(NAME mmt_analysis COMMAND mmt_analysis_tests)
+  add_executable(mmt_application_tests tests/core/mmt_application_tests.cpp)
+  target_include_directories(mmt_application_tests PRIVATE tests/support)
+  target_link_libraries(mmt_application_tests PRIVATE kirino_analysis)
+  add_test(NAME mmt_application COMMAND mmt_application_tests)
   add_executable(retained_budget_tests tests/core/retained_budget_tests.cpp)
   target_include_directories(retained_budget_tests PRIVATE tests/support core/src)
   target_link_libraries(retained_budget_tests PRIVATE kirino_analysis)

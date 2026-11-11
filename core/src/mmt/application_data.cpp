@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "mmt/application_data.hpp"
+#include <cstring>
+#include <string_view>
+
+namespace {
+using namespace kirino;
+using namespace kirino::mmt;
+constexpr size_t shared_control_bytes = 2 * sizeof(void *);
+constexpr size_t default_history = 64;
+constexpr size_t default_bytes = 8 * 1024 * 1024;
+
+uint64_t next_collector_id() {
+  static std::atomic<uint64_t> next{1};
+  auto id = next.load(std::memory_order_relaxed);
+  do {
+    if (id == UINT64_MAX)
+      throw api::Error{KIRINO_LIMIT};
+  } while (!next.compare_exchange_weak(id, id + 1, std::memory_order_relaxed));
+  return id;
+}
+
+size_t array_bytes(size_t base, size_t count, size_t each) {
+  if (count > (SIZE_MAX - base) / each)
+    throw api::Error{KIRINO_LIMIT};
+  return base + count * each;
+}
+
+bool equal(KirinoServiceID a, KirinoServiceID b) {
+  return a.source.value == b.source.value && a.value == b.value;
+}
+
+bool equal(KirinoObservationID a, KirinoObservationID b) {
+  return a.source.value == b.source.value && a.acquisition_epoch == b.acquisition_epoch;
+}
+
+template <class T> struct TableArray {
+  std::unique_ptr<T[]> items;
+  size_t used = 0;
+
+  explicit TableArray(size_t count) : items(count ? std::make_unique<T[]>(count) : nullptr) {}
+
+  T *append(size_t count) {
+    if (!count)
+      return nullptr;
+    auto *out = items.get() + used;
+    used += count;
+    return out;
+  }
+};
+
+struct TableSize {
+  size_t applications, profiles = 0, permissions = 0, urls = 0, bytes = 0;
+  bool broadcast = false;
+
+  explicit TableSize(const MhAit &ait) : applications(ait.applications.size()) {
+    // All counts and string bytes come from a single checked MH-AIT section.
+    for (const auto &app : ait.applications) {
+      profiles += app.profiles.size();
+      permissions += app.permissions.size();
+      for (const auto &rule : app.permissions) {
+        urls += rule.managed_urls.size();
+        for (const auto &url : rule.managed_urls)
+          bytes += url.size();
+      }
+      if (app.transport) {
+        if (const auto *b = std::get_if<BroadcastApplicationEntry>(&*app.transport)) {
+          broadcast = true;
+          bytes += b->base_directory.size() + b->initial_path.size();
+        } else {
+          bytes += std::get<HttpApplicationEntry>(*app.transport).url.size();
+        }
+      }
+    }
+  }
+};
+
+KirinoMMTApplicationPermissionState permission_state(ApplicationPermissionState state) noexcept {
+  switch (state) {
+  case ApplicationPermissionState::missing:
+    return KIRINO_MMT_APPLICATION_PERMISSION_MISSING;
+  case ApplicationPermissionState::invalid:
+    return KIRINO_MMT_APPLICATION_PERMISSION_INVALID;
+  case ApplicationPermissionState::declared:
+    return KIRINO_MMT_APPLICATION_PERMISSION_DECLARED;
+  }
+}
+} // namespace
+
+namespace kirino::mmt {
+struct ApplicationTable {
+  storage::RetainedLease lease;
+  const KirinoMMTApplicationReceipt receipt;
+  const size_t count;
+  TableArray<KirinoMMTApplicationView> rows, dt_rows;
+  TableArray<KirinoMMTApplicationProfileView> profiles;
+  TableArray<KirinoMMTApplicationPermissionView> permissions;
+  TableArray<KirinoBytesView> urls;
+  TableArray<uint8_t> bytes;
+
+  static size_t retained_bytes(const TableSize &n) {
+    return sizeof(ApplicationTable) + shared_control_bytes +
+           (n.broadcast ? 2 : 1) * n.applications * sizeof(KirinoMMTApplicationView) +
+           n.profiles * sizeof(KirinoMMTApplicationProfileView) +
+           n.permissions * sizeof(KirinoMMTApplicationPermissionView) +
+           n.urls * sizeof(KirinoBytesView) + n.bytes;
+  }
+
+  ApplicationTable(storage::RetainedLease reservation, KirinoMMTApplicationReceipt r,
+                   const MhAit &ait, const TableSize &n)
+      : lease(std::move(reservation)), receipt(r), count(n.applications), rows(count),
+        dt_rows(n.broadcast ? count : 0), profiles(n.profiles), permissions(n.permissions),
+        urls(n.urls), bytes(n.bytes) {
+    for (const auto &app : ait.applications) {
+      auto &row = *rows.append(1);
+      row.organization_id = app.organization_id;
+      row.application_id = app.application_id;
+      row.control_code = app.control_code;
+      row.has_present_application_priority = app.present_application_priority.has_value();
+      row.present_application_priority = app.present_application_priority.value_or(false);
+      row.permission_state = permission_state(app.permission_state);
+      auto *p = profiles.append(app.profiles.size());
+      row.profiles = p;
+      row.profile_count = app.profiles.size();
+      for (const auto &profile : app.profiles)
+        *p++ = {profile.id, profile.major, profile.minor, profile.micro};
+
+      auto *rules = permissions.append(app.permissions.size());
+      row.permissions = rules;
+      row.permission_count = app.permissions.size();
+      for (const auto &rule : app.permissions) {
+        auto *managed = urls.append(rule.managed_urls.size());
+        *rules++ = {rule.bitmap, managed, rule.managed_urls.size()};
+        for (const auto &url : rule.managed_urls)
+          *managed++ = text(url);
+      }
+      if (app.transport) {
+        if (const auto *http = std::get_if<HttpApplicationEntry>(&*app.transport))
+          row.entry = {KIRINO_MMT_APPLICATION_ENTRY_HTTP, {.http_url = text(http->url)}};
+      }
+      if (dt_rows.items) {
+        auto &dt_row = *dt_rows.append(1);
+        dt_row = row;
+        if (app.transport)
+          if (const auto *b = std::get_if<BroadcastApplicationEntry>(&*app.transport))
+            dt_row.entry = {KIRINO_MMT_APPLICATION_ENTRY_BROADCAST,
+                            {.broadcast = {text(b->base_directory), text(b->initial_path)}}};
+      }
+    }
+  }
+
+  const KirinoMMTApplicationView *applications(bool has_dt) const noexcept {
+    return has_dt && dt_rows.items ? dt_rows.items.get() : rows.items.get();
+  }
+
+  KirinoBytesView text(std::string_view string) noexcept {
+    auto *out = bytes.append(string.size());
+    if (out)
+      std::memcpy(out, string.data(), string.size());
+    return {out, string.size()};
+  }
+};
+} // namespace kirino::mmt
+
+KirinoMMTApplicationData::KirinoMMTApplicationData(KirinoMMTApplicationLimits limits)
+    : id_(next_collector_id()),
+      history_limit_(limits.max_history ? limits.max_history : default_history),
+      budget_(std::make_shared<storage::RetainedBudget>(
+          limits.max_retained_bytes ? limits.max_retained_bytes : default_bytes)),
+      lease_(budget_,
+             array_bytes(sizeof(*this) + sizeof(storage::RetainedBudget) + shared_control_bytes,
+                         history_limit_, sizeof(Change))),
+      history_(std::make_unique<Change[]>(history_limit_)) {}
+
+KirinoStatus KirinoMMTApplicationData::attach(const analysis::MMTState *owner,
+                                              KirinoObservationID observation,
+                                              KirinoServiceID service) {
+  std::lock_guard lock(mutex_);
+  if (owner_ && owner_ != owner)
+    return KIRINO_INVALID_DATA;
+  if (owner_ == owner && equal(service_, service))
+    return KIRINO_OK;
+  owner_ = owner;
+  observation_ = observation;
+  service_ = service;
+  ++request_;
+  reset(KIRINO_OK);
+  return KIRINO_OK;
+}
+
+void KirinoMMTApplicationData::detach() noexcept {
+  std::lock_guard lock(mutex_);
+  owner_ = nullptr;
+  service_ = {};
+  ++request_;
+  reset(KIRINO_CANCELLED);
+}
+
+void KirinoMMTApplicationData::begin_epoch(KirinoObservationID observation) noexcept {
+  std::lock_guard lock(mutex_);
+  observation_ = observation;
+  reset(KIRINO_OK);
+}
+
+void KirinoMMTApplicationData::invalidate(KirinoStatus status) noexcept {
+  std::lock_guard lock(mutex_);
+  route_.reset();
+  dt_incarnation_ = 0;
+  lose_publication(status);
+}
+
+KirinoMMTApplicationStateView KirinoMMTApplicationData::state() const noexcept {
+  KirinoMMTApplicationStateView view{};
+  view.service = service_;
+  if (route_) {
+    view.has_route = true;
+    view.route = {context_view(route_->context),
+                  route_->flow_generation,
+                  route_->ait_packet,
+                  route_->dt_message_flag,
+                  route_->dt_packet.has_value(),
+                  route_->dt_packet.value_or(0),
+                  dt_incarnation_,
+                  route_->document_resolution};
+  }
+  if (table_) {
+    view.has_ait = true;
+    view.receipt = table_->receipt;
+    view.applications = table_->applications(view.route.has_dt_packet);
+    view.application_count = table_->count;
+  }
+  return view;
+}
+
+void KirinoMMTApplicationData::evict() noexcept {
+  auto &old = history_[first_];
+  evicted_through_ = old.view.sequence;
+  old = {};
+  first_ = (first_ + 1) % history_limit_;
+  --count_;
+}
+
+void KirinoMMTApplicationData::publish(KirinoMMTApplicationChangeKind kind) noexcept {
+  if (count_ == history_limit_)
+    evict();
+  history_[(first_ + count_) % history_limit_] = {{kind, ++sequence_, state()}, table_};
+  ++count_;
+}
+
+void KirinoMMTApplicationData::reset(KirinoStatus status) noexcept {
+  route_.reset();
+  dt_incarnation_ = 0;
+  table_.reset();
+  while (count_)
+    evict();
+  evicted_through_ = sequence_;
+  lost_at_ = 0;
+  status_ = status;
+}
+
+void KirinoMMTApplicationData::lose_publication(KirinoStatus status) noexcept {
+  table_.reset();
+  while (count_)
+    evict();
+  lost_at_ = ++sequence_;
+  loss_status_ = status_ = status;
+}
+
+void KirinoMMTApplicationData::on_application_route(
+    const std::optional<ApplicationRoute> &next) noexcept {
+  std::lock_guard lock(mutex_);
+  if (!owner_ || route_ == next)
+    return;
+  const bool same_source = route_ && next && route_->same_ait_source(*next);
+  if (!same_source) {
+    table_.reset();
+    status_ = KIRINO_OK;
+  }
+  if (!next || !next->dt_packet)
+    dt_incarnation_ = 0;
+  else if (!same_source || route_->dt_packet != next->dt_packet)
+    dt_incarnation_ = sequence_ + 1;
+  route_ = next;
+  publish(KIRINO_MMT_APPLICATION_ROUTE);
+}
+
+bool KirinoMMTApplicationData::on_mh_ait(const MhAit &ait) noexcept {
+  std::lock_guard lock(mutex_);
+  if (!owner_ || !route_)
+    return false;
+
+  table_.reset();
+  const TableSize sizes(ait);
+  const auto retained = ApplicationTable::retained_bytes(sizes);
+  while (count_ && (count_ == history_limit_ || budget_->available() < retained))
+    evict();
+  const auto status = api::boundary([&] {
+    const KirinoMMTApplicationReceipt receipt{
+        id_, request_, observation_, route_->service, sequence_ + 1, ait.version};
+    storage::RetainedLease reservation(budget_, retained);
+    table_ = std::make_shared<ApplicationTable>(std::move(reservation), receipt, ait, sizes);
+    return KIRINO_OK;
+  });
+  if (status != KIRINO_OK) {
+    lose_publication(status);
+    return false;
+  }
+  status_ = KIRINO_OK;
+  publish(KIRINO_MMT_APPLICATION_AIT);
+  return true;
+}
+
+KirinoStatus KirinoMMTApplicationData::read(const KirinoMMTApplicationCursor *cursor,
+                                            KirinoMMTApplicationPage **out) const {
+  std::lock_guard lock(mutex_);
+  auto kind = KIRINO_MMT_APPLICATION_BASELINE;
+  auto gap = KIRINO_MMT_APPLICATION_NO_GAP;
+  auto status = status_;
+  size_t count = 0;
+  if (cursor) {
+    if (cursor->collector_id != id_ || cursor->request_revision > request_ ||
+        cursor->sequence > sequence_)
+      return KIRINO_INVALID_DATA;
+    if (cursor->request_revision != request_)
+      gap = KIRINO_MMT_APPLICATION_REQUEST_CHANGED;
+    else if (!equal(cursor->observation, observation_))
+      gap = KIRINO_MMT_APPLICATION_ACQUISITION_CHANGED;
+    else if (cursor->sequence < lost_at_) {
+      gap = KIRINO_MMT_APPLICATION_PUBLICATION_LOST;
+      status = loss_status_;
+    } else if (cursor->sequence < evicted_through_)
+      gap = KIRINO_MMT_APPLICATION_HISTORY_LOST;
+
+    if (gap != KIRINO_MMT_APPLICATION_NO_GAP)
+      kind = KIRINO_MMT_APPLICATION_GAP;
+    else if (cursor->sequence == sequence_)
+      return KIRINO_AGAIN;
+    else {
+      kind = KIRINO_MMT_APPLICATION_CHANGES;
+      count = size_t(sequence_ - cursor->sequence);
+    }
+  }
+  storage::RetainedLease reservation(
+      budget_, array_bytes(sizeof(KirinoMMTApplicationPage), count,
+                           sizeof(KirinoMMTApplicationChangeView) +
+                               sizeof(std::shared_ptr<const ApplicationTable>)));
+  auto page = std::make_unique<KirinoMMTApplicationPage>();
+  page->lease = std::move(reservation);
+  page->view.kind = kind;
+  page->view.status = status;
+  page->view.gap = gap;
+  if (kind != KIRINO_MMT_APPLICATION_GAP)
+    page->view.next = {id_, request_, observation_, sequence_};
+  if (!cursor) {
+    page->view.baseline = state();
+    page->baseline = table_;
+  } else if (count) {
+    page->changes = std::make_unique<KirinoMMTApplicationChangeView[]>(count);
+    page->tables = std::make_unique<std::shared_ptr<const ApplicationTable>[]>(count);
+    for (size_t i = 0; i < count; ++i) {
+      const auto &entry = history_[(first_ + count_ - count + i) % history_limit_];
+      page->changes[i] = entry.view;
+      page->tables[i] = entry.table;
+    }
+    page->view.changes = page->changes.get();
+    page->view.change_count = count;
+  }
+  *out = page.release();
+  return KIRINO_OK;
+}
+
+bool KirinoMMTApplicationData::is_current(
+    const KirinoMMTApplicationReceipt &receipt) const noexcept {
+  std::lock_guard lock(mutex_);
+  if (!table_)
+    return false;
+  const auto &r = table_->receipt;
+  return r.collector_id == receipt.collector_id && r.request_revision == receipt.request_revision &&
+         equal(r.observation, receipt.observation) && equal(r.service, receipt.service) &&
+         r.ait_incarnation == receipt.ait_incarnation && r.wire_version == receipt.wire_version;
+}

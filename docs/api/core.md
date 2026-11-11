@@ -199,4 +199,4 @@ static KirinoStatus send_packet(KirinoDecoder *decoder, const KirinoPacket *pack
 プレーナーPCMでは1チャンネル分、インターリーブPCMでは全チャンネル分になります。  
 ハードウェアフレームにはCPUプレーンがなく、ネイティブ画像へのアクセスにはAppleアダプターを使います。  
 チャンネル数だけでスピーカー配置を推定しないでください。  
-TSの放送データは[TSガイド](../guides/ts-broadcast-data.md)、MMTのアプリケーション制御と資源はMMTガイド、履歴と保存は[DVRガイド](../guides/dvr.md)を参照してください。
+TSの放送データは[TSガイド](../guides/ts-broadcast-data.md)、MMTのアプリケーション制御と資源は[MMTガイド](../guides/mmt-broadcast-data.md)、履歴と保存は[DVRガイド](../guides/dvr.md)を参照してください。

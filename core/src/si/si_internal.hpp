@@ -25,6 +25,7 @@ class BroadcastBudget;
 struct CatalogContent;
 } // namespace kirino::broadcast
 struct KirinoBroadcast;
+struct KirinoMMTApplicationData;
 
 namespace kirino::timing {
 class ClockJournal;
@@ -262,6 +263,7 @@ struct MMTState {
   std::unique_ptr<Impl> impl;
   explicit MMTState(KirinoAnalysisConfig, std::shared_ptr<Budget> = {});
   ~MMTState();
+  KirinoStatus set_application_data(KirinoMMTApplicationData *, KirinoServiceID);
   KirinoStatus feed(const uint8_t *, size_t, uint64_t);
   KirinoStatus finish();
   KirinoStatus begin_epoch(uint64_t, KirinoObservationID *);

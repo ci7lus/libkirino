@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "catalog/catalog_internal.hpp"
 #include "input/input_internal.hpp"
+#include "mmt/application_data.hpp"
 #include "mmt/association.hpp"
 #include "mmt/parser.hpp"
 #include "si_internal.hpp"
@@ -366,6 +367,8 @@ struct MMTState::Impl {
       nullptr, kirino_source_identity_release};
   mmt::Budget parser_budget;
   std::unique_ptr<mmt::Parser> parser;
+  std::unique_ptr<KirinoMMTApplicationData, decltype(&kirino_mmt_application_data_release)>
+      application_data{nullptr, kirino_mmt_application_data_release};
   std::unique_ptr<timing::MMTClockJournal> clocks;
   timing::RecordingOriginState recording_origin;
   std::shared_ptr<const mmt::Information> root;
@@ -456,6 +459,8 @@ struct MMTState::Impl {
       root = next;
       acquired = state;
     } else {
+      if (application_data)
+        application_data->invalidate(status);
       if (status == KIRINO_LIMIT && config.mode == KIRINO_ANALYSIS_CONTINUOUS)
         phase = Phase::reacquiring;
       else {
@@ -482,6 +487,8 @@ struct MMTState::Impl {
     if (allocated != KIRINO_OK)
       return allocated;
     previous_invalid += std::min(parser->diagnostics().malformed, UINT64_MAX - previous_invalid);
+    if (application_data)
+      application_data->begin_epoch(next);
     const auto status = parser->reset(next);
     if (status != KIRINO_OK)
       return status;
@@ -580,7 +587,34 @@ struct MMTState::Impl {
 MMTState::MMTState(KirinoAnalysisConfig c, std::shared_ptr<Budget> budget)
     : impl(std::make_unique<Impl>(c, std::move(budget))) {}
 
-MMTState::~MMTState() = default;
+MMTState::~MMTState() { set_application_data(nullptr, {}); }
+
+KirinoStatus MMTState::set_application_data(KirinoMMTApplicationData *data,
+                                            KirinoServiceID service) {
+  auto &a = *impl;
+  auto *previous = a.application_data.get();
+  if (data) {
+    if (!service.value || !service.source.value)
+      return KIRINO_INVALID_DATA;
+    if (service.source.value != a.observation.source.value)
+      return KIRINO_SOURCE_CHANGED;
+    if (a.identity->catalog->service_transport(service) != KIRINO_TRANSPORT_MMT)
+      return KIRINO_INVALID_DATA;
+    if (a.ended())
+      return a.terminal == KIRINO_OK ? KIRINO_END : a.terminal;
+    const auto status = data->attach(this, a.observation, service);
+    if (status != KIRINO_OK)
+      return status;
+  }
+  if (previous && previous != data)
+    previous->detach();
+  a.parser->set_application_sink(data, service);
+  if (previous != data) {
+    kirino_mmt_application_data_retain(data);
+    a.application_data.reset(data);
+  }
+  return KIRINO_OK;
+}
 
 KirinoSourceIdentity *MMTState::identity() const { return impl->identity.get(); }
 

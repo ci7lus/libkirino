@@ -331,8 +331,8 @@ struct Parser::Impl final : aribtlv::Sink {
     // the previously accepted control information in force.
     if (!table || ait_version == table->version)
       return;
-    ait_version = table->version;
-    application_sink->on_mh_ait(*table);
+    if (application_sink->on_mh_ait(*table))
+      ait_version = table->version;
   }
 
   void check_cancelled() const {

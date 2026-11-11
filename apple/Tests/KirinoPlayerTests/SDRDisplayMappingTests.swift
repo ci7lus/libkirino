@@ -162,6 +162,69 @@ final class SDRDisplayMappingTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  @OutputActor
+  func testActiveMappingWaitsWithoutSubmittingHLGWhenRendererIsNotReady() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.normalVideoReadyOverride = false
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.setSDRDisplay(SDRDisplayConverter(maxBytes: 64 << 20)))
+    let source = try hlgSample()
+    var samples: [CMSampleBuffer] = []
+    backend.onVideoSample = { samples.append($0) }
+
+    inputAssertEqual(
+      await output.enqueueNormalVideo(source, epoch: 0, revision: 0), .backpressure)
+    XCTAssertEqual(backend.normalVideoEnqueueAttempts, 0)
+    XCTAssertEqual(samples.count, 0, "a readiness change must not admit unmapped HLG")
+
+    backend.normalVideoReadyOverride = true
+    inputAssertEqual(await output.enqueueNormalVideo(source, epoch: 0, revision: 0), .accepted)
+    XCTAssertEqual(backend.normalVideoEnqueueAttempts, 1)
+    XCTAssertEqual(samples.count, 1)
+    let mapped = try XCTUnwrap(samples.last)
+    let pixel = try XCTUnwrap(CMSampleBufferGetImageBuffer(mapped))
+    XCTAssertEqual(
+      CVPixelBufferGetPixelFormatType(pixel), kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+    XCTAssertEqual(
+      CVBufferCopyAttachment(pixel, kCVImageBufferTransferFunctionKey, nil) as? String,
+      kCVImageBufferTransferFunction_sRGB as String)
+    XCTAssertEqual(backend.videoPTS, [CMSampleBufferGetPresentationTimeStamp(source)])
+  }
+
+  @OutputActor
+  func testInactiveMappingLeavesHLGAdmissionToRendererDespiteNotReadyHint() async throws {
+    let backend = FakeOutput()
+    backend.normalVideoReadyOverride = false
+    let output = AppleOutput(backend: backend)
+    let source = try hlgSample()
+    var received: CMSampleBuffer?
+    backend.onVideoSample = { received = $0 }
+
+    inputAssertEqual(await output.enqueueNormalVideo(source, epoch: 0, revision: 0), .accepted)
+    XCTAssertEqual(backend.normalVideoEnqueueAttempts, 1)
+    XCTAssertTrue(received === source)
+  }
+
+  @OutputActor
+  func testActiveMappingPreservesStaleAndBlockedRefusalsWhenRendererIsNotReady() async throws {
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    backend.normalVideoReadyOverride = false
+    let output = AppleOutput(backend: backend)
+    inputAssertTrue(await output.setSDRDisplay(SDRDisplayConverter(maxBytes: 64 << 20)))
+    let source = try hlgSample()
+
+    inputAssertEqual(await output.enqueueNormalVideo(source, epoch: 1, revision: 0), .stale)
+    inputAssertEqual(await output.enqueueNormalVideo(source, epoch: 0, revision: 1), .stale)
+    output.setRouteBlocked(true, revision: 1)
+    inputAssertEqual(
+      await output.enqueueNormalVideo(source, epoch: 0, revision: 0), .backpressure)
+    inputAssertEqual(
+      await output.enqueueNormalVideo(source, epoch: 1, revision: 1), .backpressure)
+    XCTAssertEqual(backend.normalVideoEnqueueAttempts, 0)
+  }
+
   private final class Transfers: @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String?] = []

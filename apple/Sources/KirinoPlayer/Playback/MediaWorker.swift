@@ -19,6 +19,7 @@ protocol MediaWorking: AnyObject, Sendable {
   func requestInformation()
   func requestInformationRetry()
   func configureBroadcast(_ command: BroadcastCommand)
+  func configureMMTApplication(_ observation: MMTApplicationObservation?)
   func configureCaptionBudget(_ budget: CaptionBudget?)
   func configureCommercialDetector(_ detector: CommercialDetector?)
   func configureVideoOutput(minimumHeight: Int?, budget: VideoImageBudget?)
@@ -32,6 +33,9 @@ extension MediaWorking {
   func requestInformation() {}
   func requestInformationRetry() { requestInformation() }
   func configureBroadcast(_ command: BroadcastCommand) {}
+  func configureMMTApplication(_ observation: MMTApplicationObservation?) {
+    observation?.finish(.unsupported)
+  }
   func configureCommercialDetector(_ detector: CommercialDetector?) {}
 }
 
@@ -104,6 +108,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private var informationRetry: (id: UUID, work: DispatchWorkItem)?
   private var informationRetryDeadline = InformationRetryDeadline()
   private var broadcastCommand: BroadcastCommand?
+  private var mmtApplication: MMTApplicationObservation?
+  private var mmtApplicationRevision: UInt64 = 0
   init(limits: PlaybackLimits = PlaybackLimits(), deinterlace: DeinterlaceMode = DeinterlaceMode())
   {
     self.limits = limits
@@ -203,6 +209,17 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     driver?.interrupt()
   }
 
+  func configureMMTApplication(_ observation: MMTApplicationObservation?) {
+    let driver = lock.withLock {
+      mmtApplication = observation
+      mmtApplicationRevision &+= 1
+      lock.broadcast()
+      return input
+    }
+    events.wake()
+    driver?.interrupt()
+  }
+
   func start(
     source: PreparedSource, purpose: OpenPurpose, service: PlaybackServiceSelector,
     generation: UInt64,
@@ -244,6 +261,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
         queue.async { [self] in
           defer {
+            lock.withLock { mmtApplication }?.finish()
             events.cancel()
             continuation.resume()
           }
@@ -327,6 +345,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     informationRetryDeadline.cancel()
     let driver = input
     let broadcast = broadcastCommand
+    let application = mmtApplication
     let probe = pendingTiming?.opened.driver
     pendingTiming = nil
     let activeProbe = activeTiming
@@ -334,6 +353,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     lock.broadcast()
     lock.unlock()
     if let broadcast { broadcast.control.retire(broadcast) }
+    application?.finish()
     driver?.cancel()
     probe?.cancel()
     activeProbe?.cancel()
@@ -582,6 +602,51 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       var capabilities = prepared.capabilities(for: opened.raw, format: format, time: time)
       let summary = copyCatalog(catalog, capabilities: capabilities)
       kirino_media_catalog_release(catalog)
+      var attachedApplication: (observation: MMTApplicationObservation, service: PlaybackServiceID)?
+      var handledApplicationRevision: UInt64 = 0
+      func detachApplication() {
+        if attachedApplication != nil {
+          _ = kirino_analysis_set_mmt_application_data(opened.analysis.handle, nil, .init())
+          attachedApplication = nil
+        }
+      }
+      defer { detachApplication() }
+      func applyApplicationSelection(_ q: KirinoAcquisitionSummary) {
+        let (requested, revision) = lock.withLock { (mmtApplication, mmtApplicationRevision) }
+        handledApplicationRevision = revision
+        if let current = attachedApplication, current.observation !== requested {
+          detachApplication()
+        }
+        guard let requested else { return }
+        guard opened.transport == .mmt, prepared.isLive, !prepared.isDVR else {
+          requested.finish(.unsupported)
+          return
+        }
+        let selected = q.selection.selected_service
+        let source = opened.sourceID.value
+        let service: PlaybackServiceID? =
+          q.selection.acquisition.state == KIRINO_ACQUISITION_AVAILABLE
+            && q.observation.source.value == source
+            && q.selection.observation.source.value == source
+            && selected.source.value == source && selected.value != 0
+          ? PlaybackServiceID(selected) : nil
+        if let current = attachedApplication {
+          if service != current.service {
+            current.observation.finish(.stale)
+            detachApplication()
+          }
+          return
+        }
+        guard requested.isPending, let service else { return }
+        let status = kirino_analysis_set_mmt_application_data(
+          opened.analysis.handle, requested.handle, selected)
+        guard status == KIRINO_OK else {
+          requested.finish(MMTApplicationDataError(status))
+          return
+        }
+        attachedApplication = (requested, service)
+        requested.attached()
+      }
       var retainedSI: NativeSIInformation?
       var retainedClock: NativeCorrelation?
       var lastSummary = KirinoAcquisitionSummary()
@@ -593,6 +658,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       func publishInformation(force: Bool = false) {
         var q = KirinoAcquisitionSummary()
         guard kirino_apple_worker_query_analysis(worker, &q) == KIRINO_OK else { return }
+        applyApplicationSelection(q)
         let changed =
           !attemptedSI
           || q.observation.acquisition_epoch != lastSummary.observation.acquisition_epoch
@@ -740,6 +806,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           while !cancelled && !informationRequested && audioSelection == handled
             && videoSelection == handledVideo
             && (broadcastCommand?.token ?? 0) == handledBroadcast
+            && mmtApplicationRevision == handledApplicationRevision
           { lock.wait() }
           lock.unlock()
           kirino_apple_worker_suspend_read_deadline(worker, false)
@@ -989,6 +1056,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             lock.lock()
             while !cancelled && audioSelection == handled
               && videoSelection == handledVideo
+              && mmtApplicationRevision == handledApplicationRevision
             { lock.wait() }
             lock.unlock()
             kirino_apple_worker_suspend_read_deadline(worker, false)

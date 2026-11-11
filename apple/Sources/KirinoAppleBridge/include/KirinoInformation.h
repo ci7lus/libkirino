@@ -4,6 +4,7 @@
 #include "kirino/analysis.h"
 #include "kirino/analysis_runner.h"
 #include "kirino/broadcast_events.h"
+#include "kirino/mmt_application_data.h"
 #include "kirino/recording.h"
 #include "kirino/timing.h"
 #endif

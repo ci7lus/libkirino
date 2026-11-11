@@ -275,7 +275,12 @@ class PackageTests(unittest.TestCase):
             framework = root / 'KirinoAppleBridge.framework'
             apple_package.bridge_headers(framework)
             source = root / 'consumer.m'
-            source.write_text('@import KirinoAppleBridge;\nKirinoStatus status = KIRINO_OK;\n')
+            source.write_text(
+                '@import KirinoAppleBridge;\n'
+                'KirinoStatus status = KIRINO_OK;\n'
+                'KirinoMMTApplicationPageView page;\n'
+                'KirinoMMTApplicationResourceReceipt resource;\n'
+                'KirinoMMTApplicationWake wake;\n')
             subprocess.run(['xcrun', 'clang', '-fsyntax-only', '-fmodules',
                             f'-fmodules-cache-path={root / "cache"}', '-F', root, source], check=True)
             self.assertFalse(any(p.is_symlink() for p in framework.rglob('*')))

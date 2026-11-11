@@ -367,6 +367,35 @@ public actor PlaybackSession {
       programStartUTC: PlaybackTime(view.program_start_utc),
       intervalFirstPCROffset: view.interval_first_pcr_offset)
   }
+  private var mmtApplication: MMTApplicationObservation?
+
+  /// Observes the actual service selected by a live MMT playback worker.
+  /// A new observation retires the previous one. After pausing, reconnecting or
+  /// entering DVR, start a new observation when live playback resumes.
+  public func observeMMTApplicationData() async throws -> MMTApplicationObservation {
+    guard source?.isLive == true, source?.isDVR == false, livePhase == .connected,
+      livePause == nil, let run, run.generation == generation,
+      state == .preparing || state == .ready || state == .playing || state == .buffering
+    else { throw MMTApplicationDataError.notLive }
+    if catalog?.mmtService == false { throw MMTApplicationDataError.unsupported }
+    try Task.checkCancellation()
+    let id = UUID()
+    let observation = try MMTApplicationObservation(id: id) { [weak self] in
+      await self?.retireMMTApplication(id: id)
+    }
+    mmtApplication?.finish()
+    mmtApplication = observation
+    run.worker.configureMMTApplication(observation)
+    return observation
+  }
+
+  private func retireMMTApplication(id: UUID? = nil) {
+    guard let observation = mmtApplication, id == nil || observation.id == id else { return }
+    observation.finish()
+    mmtApplication = nil
+    run?.worker.configureMMTApplication(nil)
+  }
+
   private let broadcastControl = BroadcastControl()
   private var broadcastRequest = BroadcastRequest.disabled
   public func setBroadcastRequest(_ request: BroadcastRequest) async {
@@ -748,7 +777,12 @@ public actor PlaybackSession {
   private var appliedAudioOutput = AudioOutputMode.direct
   private var reportedUltraHDSoftwareDecode = false
   private(set) var epoch: UInt64 = 0 {
-    didSet { if oldValue != epoch { broadcastControl.invalidatePresentation() } }
+    didSet {
+      if oldValue != epoch {
+        broadcastControl.invalidatePresentation()
+        retireMMTApplication()
+      }
+    }
   }
   private(set) var acceptedStaleEvents = 0
   private(set) var deliveredVideoFrames = 0
@@ -1796,7 +1830,10 @@ public actor PlaybackSession {
   private var completingSeek: CheckedContinuation<SeekResult, Error>?
   private var source: PreparedSource? {
     didSet {
-      if source !== oldValue { recoveryStates.removeAll(keepingCapacity: true) }
+      if source !== oldValue {
+        retireMMTApplication()
+        recoveryStates.removeAll(keepingCapacity: true)
+      }
     }
   }
   private var dvrFirstPresented:
@@ -1921,6 +1958,7 @@ public actor PlaybackSession {
     informationReconciliation?.cancel()
     informationInvalidationConsumer?.cancel()
     informationObservations.cancelAll()
+    mmtApplication?.finish()
     run?.worker.cancel()
     consumer?.cancel()
     selectionConsumer?.cancel()
@@ -2779,6 +2817,7 @@ public actor PlaybackSession {
     let incarnation = sourceIncarnation
     let originalSource = source
     let originalIntent = commandIntent
+    retireMMTApplication()
     do {
       _ = try await dvr.resolvePresentedPosition(presentedDVRSourcePosition())
       guard operation == userOperationRevision, !Task.isCancelled else {
@@ -2873,6 +2912,7 @@ public actor PlaybackSession {
     -> DVRSeekResult
   {
     let operation = userOperationRevision
+    retireMMTApplication()
     let payload: DVRPlaybackSource
     do { payload = try await dvr.playbackSource(at: position) } catch let failure as DVRFailure {
       throw PlaybackFailure.dvr(failure)
@@ -3901,6 +3941,7 @@ public actor PlaybackSession {
   private func pausePlayback() async {
     cancelCommercialSkip()
     if source?.isLive == true {
+      retireMMTApplication()
       if let pause = livePause { return await pause.task.value }
       let id = UUID()
       let task = Task { await pauseLive() }
@@ -4023,6 +4064,7 @@ public actor PlaybackSession {
 
   private func pauseLive() async {
     guard let source, source.isLive else { return }
+    retireMMTApplication()
     if livePhase == .suspended {
       await retirement?.value
       return
@@ -5613,6 +5655,7 @@ public actor PlaybackSession {
     #endif
     publishInformationNotice()
     state = value
+    if value == .ended || value == .failed { retireMMTApplication() }
     if value == .ended {
       pipBindingGate?.invalidate(.ended)
     } else if value == .idle || value == .failed {

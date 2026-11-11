@@ -981,18 +981,17 @@ struct Parser::Impl final : aribtlv::Sink {
     if (snapshot.package_id.empty() || snapshot.package_id.size() > limits.max_identity_bytes ||
         snapshot.tracks.size() > 256)
       throw api::Error{KIRINO_LIMIT};
-    const auto old = std::find_if(bank.begin(), bank.end(), [&](const auto &fact) {
-      return fact->service.context == context &&
-             fact->service.package.size() == snapshot.package_id.size() &&
-             std::equal(snapshot.package_id.begin(), snapshot.package_id.end(),
-                        fact->service.package.begin());
-    });
+    const auto matches_package = [&](const catalog::MMTServiceKey &key) {
+      return key.context == context && std::ranges::equal(key.package, snapshot.package_id);
+    };
+    const auto find_slot = [&] {
+      return std::find_if(bank.begin(), bank.end(),
+                          [&](const auto &fact) { return matches_package(fact->service); });
+    };
+    const auto old = find_slot();
     const bool same_mpt_source = old != bank.end() && old->current &&
                                  (*old)->generation == generation &&
                                  (*old)->packet == snapshot.source_packet_id;
-    auto application = same_mpt_source ? old->application : std::optional<ApplicationMpt>{};
-    if (application_sink && (!application || application->version != snapshot.version))
-      application = ApplicationMpt{snapshot.version, snapshot.product_application_route};
     const bool unchanged = same_mpt_source && (*old)->unsupported == snapshot.unsupported_assets &&
                            (*old)->tracks.size() == snapshot.tracks.size() &&
                            std::equal((*old)->tracks.begin(), (*old)->tracks.end(),
@@ -1020,22 +1019,28 @@ struct Parser::Impl final : aribtlv::Sink {
       fact->tracks = snapshot.tracks;
       Bank facts(bank, metadata.workspace().get());
       if (old == bank.end())
-        facts.push_back({std::move(fact), true, application});
+        facts.push_back({std::move(fact), true, std::nullopt});
       else
-        facts[old - bank.begin()] = {std::move(fact), true, application};
+        facts[old - bank.begin()] = {std::move(fact), true,
+                                     same_mpt_source ? old->application : std::nullopt};
       reconcile(metadata.prepare_membership(), std::move(facts));
-    } else {
-      old->application = std::move(application);
     }
-    refresh_application_route();
     const auto current = metadata.snapshot();
     if (current && current->inventory)
       for (const auto &service : current->inventory->services) {
-        if (!service.mpt_acquired || service.transport.context != context ||
-            service.transport.package.size() != snapshot.package_id.size() ||
-            !std::equal(snapshot.package_id.begin(), snapshot.package_id.end(),
-                        service.transport.package.begin()))
+        if (!service.mpt_acquired || !matches_package(service.transport))
           continue;
+        // The provider can report an MPT before a foreign PLT has authorized its
+        // route. Only a receipt on the currently proven packet can arm MH-AIT.
+        if (application_sink && service.mpt_source_packet == snapshot.source_packet_id &&
+            service.mpt_route_generation == generation) {
+          const auto slot = unchanged ? old : find_slot();
+          if (slot != bank.end() &&
+              (!slot->application || slot->application->version != snapshot.version))
+            slot->application =
+                ApplicationMpt{snapshot.version, snapshot.product_application_route};
+        }
+        refresh_application_route();
         const auto status = metadata.accept(snapshot, service.id);
         if (status != KIRINO_LIMIT)
           require(status);
@@ -1061,8 +1066,9 @@ struct Parser::Impl final : aribtlv::Sink {
             receipt->latest = next;
           }
         }
-        break;
+        return;
       }
+    refresh_application_route();
   }
 
   void onMhEitSection(const aribtlv::MhEitSection &section) override {

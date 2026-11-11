@@ -800,11 +800,18 @@ static void route_replacement_discards_old_fragment_and_same_flow_package_ambigu
   CHECK_EQ(input.sink.tables.size(), 2u);
 }
 
-static void returning_to_a_prior_mpt_packet_requires_a_fresh_receipt() {
+static void returning_to_a_prior_mpt_packet_requires_a_fresh_receipt(bool foreign_roster) {
   ApplicationInput input;
   const auto advertise = [&](uint8_t version, uint16_t packet) {
-    input.signal(version,
-                 mmt_package_fixture::package_list(version, {{app::service_package, packet}}), 0);
+    if (foreign_roster) {
+      const auto message = mmt_package_fixture::advertised_packages(
+          version, {{{0, uint8_t(app::service_package)},
+                     mmt_package_fixture::foreign_location(2, 1, packet)}});
+      input.signal(version, message, 0, 2, 0, 2);
+    } else {
+      input.signal(version,
+                   mmt_package_fixture::package_list(version, {{app::service_package, packet}}), 0);
+    }
   };
   const auto mpt = app::mpt(app::declaration());
   const auto ait = app::ait(app::application_descriptors());
@@ -818,6 +825,8 @@ static void returning_to_a_prior_mpt_packet_requires_a_fresh_receipt() {
 
   advertise(2, app::other_mpt_packet);
   CHECK(!input.sink.routes.back());
+  input.mpt(3, mpt); // off-current repeat while the roster advertises a different PID
+  CHECK(!input.sink.routes.back());
   advertise(3, app::mpt_packet);
   const auto &restored = input.parser.information()->inventory->services.front();
   CHECK_EQ(restored.id.value, service.value);
@@ -826,7 +835,7 @@ static void returning_to_a_prior_mpt_packet_requires_a_fresh_receipt() {
   CHECK_EQ(input.sink.tables.size(), 1u);
   CHECK(!input.sink.routes.back());
 
-  input.mpt(3, mpt); // same wire version is a fresh receipt
+  input.mpt(4, mpt); // same wire version is a fresh receipt
   CHECK(input.sink.routes.back());
   input.signal(3, ait, app::ait_packet);
   CHECK_EQ(input.sink.tables.size(), 2u);
@@ -946,7 +955,8 @@ int main() {
     type2_uses_only_the_selected_package_mpt_and_current_mh_ait();
     dt_only_changes_preserve_control_and_reproject_the_entry();
     route_replacement_discards_old_fragment_and_same_flow_package_ambiguity();
-    returning_to_a_prior_mpt_packet_requires_a_fresh_receipt();
+    returning_to_a_prior_mpt_packet_requires_a_fresh_receipt(false);
+    returning_to_a_prior_mpt_packet_requires_a_fresh_receipt(true);
     document_resolution_change_preserves_the_current_ait_source();
     invalid_entry_descriptors_still_deliver_current_control_and_rights();
     bracketed_http_entry_requires_a_valid_ip_literal();

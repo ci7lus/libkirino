@@ -14,7 +14,7 @@ constexpr KirinoCommercialScope scope{7, 1, 2};
 struct Detector {
   KirinoCommercialDetector *raw = nullptr;
   int rate = 48000, channels = 2;
-  int64_t sample = 0;
+  int64_t sample = 0, pts_offset_us = 0;
 
   Detector() {
     CHECK_EQ(kirino_commercial_detector_create(&raw), KIRINO_OK);
@@ -62,6 +62,8 @@ struct Detector {
       f.kind = KIRINO_MEDIA_AUDIO;
       f.pts = {sample, rate, 0, true};
       f.sample_rate = rate;
+      if (pts_offset_us)
+        f.pts = {sample * 1'000'000 / rate + pts_offset_us, 1'000'000, 0, true};
       f.channels = channels;
       f.sample_count = int32_t(n);
       f.sample_format = format;
@@ -161,6 +163,67 @@ void f70_counts_only_complete_twenty_ms_runs() {
     d.loud(4);
     CHECK_EQ(d.take().size(), deep ? 1u : 0u);
   }
+}
+
+void long_quiet_transition_can_notify_after_mono_programme() {
+  Detector d;
+  d.loud(16);
+  d.loud(15, .25);
+  d.feed(d.rate * 4 / 5, .0008, .0008);
+  d.feed(d.rate / 5, .0012, .0012);
+  d.loud(3);
+  CHECK_EQ(d.take(34'099'999).size(), 0u);
+  const auto out = d.take(34'100'000);
+  CHECK_EQ(out.size(), 1u);
+  CHECK_EQ(out[0].start_us, 31'000'000);
+  CHECK_EQ(out[0].decision_us, 34'100'000);
+}
+
+void long_quiet_transition_needs_observed_mono_and_stereo_change() {
+  struct Case {
+    double before_right, after_right, quiet_seconds, quiet_level;
+    bool gap;
+  };
+
+  for (const auto &c : {Case{.1, .1, 1, .0008, false}, Case{.2475, .24, 1, .0008, false},
+                        Case{.25, .1, .79, .0008, false}, Case{.25, .1, 1, .0012, false},
+                        Case{.25, .1, 1, .0008, true}}) {
+    Detector d;
+    d.loud(31, c.before_right);
+    if (c.gap) {
+      d.sample += d.rate;
+      d.loud(1, c.before_right);
+    }
+    d.feed(size_t(std::llround(c.quiet_seconds * d.rate)), c.quiet_level, c.quiet_level);
+    d.loud(3, c.after_right);
+    CHECK_EQ(d.take().size(), 0u);
+  }
+}
+
+void fragmented_quiet_does_not_qualify_for_the_long_transition() {
+  Detector d;
+  d.loud(31, .25);
+  for (int n = 0; n < 50; ++n) {
+    d.feed(912, .0008, .0008);
+    d.feed(48, .0012, .0012);
+  }
+  d.loud(3);
+  CHECK_EQ(d.take().size(), 0u);
+}
+
+void backwards_frame_start_cannot_use_pruned_stereo_history() {
+  Detector d;
+  d.rate = 200;
+  d.feed(3200, .25, 0, 3200);
+  d.pts_offset_us = -1000;
+  d.feed(1400, .25, 0, 1400);
+  d.feed(1600, .25, .2475, 1600);
+  d.pts_offset_us = 0;
+  d.feed(1, .25, 0, 1);
+  d.pts_offset_us = -7000;
+  d.feed(160, .0008, .0008, 160);
+  d.feed(600, .25, .1, 20);
+  CHECK_EQ(d.take().size(), 0u);
 }
 
 void range_scope_toggle_and_gap_discard_pending() {
@@ -344,6 +407,10 @@ void formats_layouts_cooldown_and_bounded_queue() {
 
 int main() {
   try {
+    long_quiet_transition_can_notify_after_mono_programme();
+    long_quiet_transition_needs_observed_mono_and_stereo_change();
+    fragmented_quiet_does_not_qualify_for_the_long_transition();
+    backwards_frame_start_cannot_use_pruned_stereo_history();
     exact_runs_and_playback_deadline();
     rejects_incomplete_short_long_warmup_and_mono_equivalent();
     f70_counts_only_complete_twenty_ms_runs();

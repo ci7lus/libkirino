@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -20,12 +21,9 @@ public:
   }
 
   void begin_range() {
-    run_ = {};
-    candidates_.clear();
+    begin_range_preserving_results();
     results_.clear();
     cooldown_.reset();
-    expected_.reset();
-    trusted_ = false;
   }
 
   void configure(bool enabled, uint64_t generation) {
@@ -92,9 +90,12 @@ public:
       discontinuity();
       return;
     }
+    if (!expected_)
+      history_start_ = start;
     const double ratio =
         mid > 0 ? 10 * std::log10((side + 1e-12) / mid) : std::numeric_limits<double>::infinity();
     if (energy / (2.0 * f.sample_count) > 1e-5) {
+      remember_active_frame(start, ratio);
       for (auto &c : candidates_) {
         if (start >= c.end + .1 - 1e-9 && start < c.end + 2.1 - 1e-9) {
           if (c.ratios.size() == kMaxFrameStatistics)
@@ -105,7 +106,8 @@ public:
       }
     }
     constexpr double quiet = 0.0017782794100389228; // 10^(-55/20)
-    constexpr double deep = 0.00031622776601683794; // 10^(-70/20)
+    constexpr double deep60 = 0.001;
+    constexpr double deep70 = 0.00031622776601683794;
     for (int32_t n = 0; n < f.sample_count; ++n) {
       const double peak =
           std::max(std::abs(sample(f, n, 0, width)), std::abs(sample(f, n, 1, width)));
@@ -116,24 +118,13 @@ public:
           run_.trusted = trusted_;
         }
         // Long silence is rejected, so its counters need not grow without bound.
-        if (run_.samples <= uint64_t(rate_) * 3)
+        if (run_.samples <= uint64_t(rate_) * kMaxSilenceSeconds)
           ++run_.samples;
-        if (peak < deep) {
-          if (run_.deep <= uint64_t(rate_) * 3)
-            ++run_.deep;
-        } else
-          close_deep();
+        track_depth(run_.at60, peak < deep60);
+        track_depth(run_.at70, peak < deep70);
       } else {
         if (run_.samples) {
-          close_deep();
-          const double length = double(run_.samples) / rate_;
-          if (run_.trusted && run_.start >= *origin_ + 30 - 1e-9 &&
-              run_.samples * 10 >= uint64_t(rate_) * 4 && run_.samples <= uint64_t(rate_) * 3 &&
-              run_.qualified * 4 >= run_.samples * 3 && candidates_.size() < kMaxCandidates) {
-            const double end = run_.start + length;
-            candidates_.push_back(
-                {run_.start, end, std::max(run_.start + 3, end + 2.1), {}, false});
-          }
+          close_silence();
           run_ = {};
         }
         trusted_ = true;
@@ -145,10 +136,8 @@ public:
       candidates_.pop_front();
       if (c.overflow || c.ratios.empty() || (cooldown_ && c.start < *cooldown_ - 1e-9))
         continue;
-      std::sort(c.ratios.begin(), c.ratios.end());
-      const size_t n = c.ratios.size();
-      const double median = n % 2 ? c.ratios[n / 2] : (c.ratios[n / 2 - 1] + c.ratios[n / 2]) / 2;
-      if (median >= -35) {
+      const double post = median(c.ratios);
+      if (post >= -35 && (!c.pre_ratio || post - *c.pre_ratio >= 15)) {
         cooldown_ = c.decision + 120;
         if (results_.size() < kMaxResults)
           results_.push_back({int64_t(std::llround(c.start * 1e6)),
@@ -173,6 +162,15 @@ public:
 
 private:
   static constexpr size_t kMaxCandidates = 8, kMaxFrameStatistics = 8192, kMaxResults = 64;
+  static constexpr int kPreSeconds = 15, kMaxSilenceSeconds = 3;
+
+  struct Depth {
+    uint64_t samples = 0, qualified = 0;
+  };
+
+  struct FrameRatio {
+    double start, ratio;
+  };
 
   static bool same(KirinoCommercialScope a, KirinoCommercialScope b) {
     return a.generation == b.generation && a.native_epoch == b.native_epoch &&
@@ -202,10 +200,81 @@ private:
     }
   }
 
-  void close_deep() {
-    if (run_.deep * 50 >= uint64_t(rate_))
-      run_.qualified = std::min(run_.qualified + run_.deep, uint64_t(rate_) * 3 + 1);
-    run_.deep = 0;
+  static double median(std::vector<double> &values) {
+    std::sort(values.begin(), values.end());
+    const size_t n = values.size();
+    return n % 2 ? values[n / 2] : (values[n / 2 - 1] + values[n / 2]) / 2;
+  }
+
+  void remember_active_frame(double start, double ratio) {
+    const double earliest = run_.samples ? std::min(run_.start, start) : start;
+    const double first_needed = earliest - kPreSeconds;
+    while (!history_.empty() && (history_.front().start < first_needed - 1e-9 ||
+                                 history_.size() == kMaxFrameStatistics)) {
+      const double discarded = history_.front().start;
+      history_discarded_ = std::max(history_discarded_.value_or(discarded), discarded);
+      history_.pop_front();
+    }
+    history_.push_back({start, ratio});
+  }
+
+  std::optional<double> pre_silence_median(double start) const {
+    const double first = start - kPreSeconds, last = start - .1;
+    if (first < history_start_ - 1e-9 ||
+        (history_discarded_ && *history_discarded_ >= first - 1e-9))
+      return std::nullopt;
+    std::vector<double> ratios;
+    for (const auto &frame : history_) {
+      if (frame.start >= first - 1e-9 && frame.start < last - 1e-9)
+        ratios.push_back(frame.ratio);
+    }
+    if (ratios.empty())
+      return std::nullopt;
+    return median(ratios);
+  }
+
+  void close_depth(Depth &depth) {
+    if (depth.samples * 50 >= uint64_t(rate_))
+      depth.qualified =
+          std::min(depth.qualified + depth.samples, uint64_t(rate_) * kMaxSilenceSeconds + 1);
+    depth.samples = 0;
+  }
+
+  void track_depth(Depth &depth, bool below_threshold) {
+    if (!below_threshold)
+      close_depth(depth);
+    else if (depth.samples <= uint64_t(rate_) * kMaxSilenceSeconds)
+      ++depth.samples;
+  }
+
+  void close_silence() {
+    close_depth(run_.at60);
+    close_depth(run_.at70);
+    if (!run_.trusted || run_.start < *origin_ + 30 - 1e-9 ||
+        run_.samples * 10 < uint64_t(rate_) * 4 ||
+        run_.samples > uint64_t(rate_) * kMaxSilenceSeconds)
+      return;
+    std::optional<double> pre_ratio;
+    if (run_.at70.qualified * 4 < run_.samples * 3) {
+      if (run_.samples * 5 < uint64_t(rate_) * 4 || run_.at60.qualified * 5 < run_.samples * 4)
+        return;
+      pre_ratio = pre_silence_median(run_.start);
+      if (!pre_ratio || *pre_ratio >= -45)
+        return;
+    }
+    if (candidates_.size() == kMaxCandidates) {
+      if (pre_ratio)
+        return;
+      const auto newest_fallback =
+          std::find_if(candidates_.rbegin(), candidates_.rend(),
+                       [](const auto &c) { return c.pre_ratio.has_value(); });
+      if (newest_fallback == candidates_.rend())
+        return;
+      candidates_.erase(std::prev(newest_fallback.base()));
+    }
+    const double end = run_.start + double(run_.samples) / rate_;
+    candidates_.push_back(
+        {run_.start, end, std::max(run_.start + 3, end + 2.1), pre_ratio, {}, false});
   }
 
   void begin_range_preserving_results() {
@@ -213,16 +282,20 @@ private:
     candidates_.clear();
     expected_.reset();
     trusted_ = false;
+    history_.clear();
+    history_discarded_.reset();
   }
 
   struct Run {
     double start = 0;
-    uint64_t samples = 0, deep = 0, qualified = 0;
+    uint64_t samples = 0;
+    Depth at60, at70;
     bool trusted = false;
   } run_;
 
   struct Candidate {
     double start, end, decision;
+    std::optional<double> pre_ratio;
     std::vector<double> ratios;
     bool overflow;
   };
@@ -232,7 +305,9 @@ private:
   int32_t rate_ = 0;
   KirinoSampleFormat format_ = KIRINO_SAMPLE_UNKNOWN;
   std::optional<KirinoCommercialScope> scope_;
-  std::optional<double> origin_, expected_, cooldown_;
+  std::optional<double> origin_, expected_, cooldown_, history_discarded_;
+  double history_start_ = 0;
+  std::deque<FrameRatio> history_;
   std::deque<Candidate> candidates_;
   std::deque<KirinoCommercialBreak> results_;
 };

@@ -296,7 +296,8 @@ struct Parser::Impl final : aribtlv::Sink {
                                     route_generation(current.get(), service->transport.context),
                                     app->ait_packet_id,
                                     app->dt_message_flag,
-                                    app->dt_packet_id};
+                                    app->dt_packet_id,
+                                    app->document_resolution};
         }
     }
     publish_application_route(std::move(next));
@@ -833,6 +834,18 @@ struct Parser::Impl final : aribtlv::Sink {
         const auto found =
             std::find_if(memberships.begin() + position, memberships.end(),
                          [&](const auto &entry) { return entry.service == old.transport; });
+        const auto proof = found == memberships.end() ? nullptr : found->proof;
+        if (application_sink && old.mpt_acquired &&
+            (!proof || proof->packet != old.mpt_source_packet ||
+             proof->generation != old.mpt_route_generation)) {
+          // The media inventory can re-prove a retained MPT if the roster returns to its
+          // earlier packet. Application signalling needs a fresh MPT receipt in that case.
+          for (auto &slot : facts)
+            if (slot.application && slot->service == old.transport &&
+                slot->packet == old.mpt_source_packet &&
+                slot->generation == old.mpt_route_generation)
+              slot.application.reset();
+        }
         if (found != memberships.end())
           std::rotate(memberships.begin() + position++, found, found + 1);
       }

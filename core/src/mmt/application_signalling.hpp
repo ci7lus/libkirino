@@ -14,6 +14,7 @@ struct ApplicationRoute {
   uint16_t ait_packet = 0;
   bool dt_message_flag = false;
   std::optional<uint16_t> dt_packet;
+  uint8_t document_resolution = 0;
 
   bool same_ait_source(const ApplicationRoute &other) const noexcept;
   bool operator==(const ApplicationRoute &other) const noexcept;

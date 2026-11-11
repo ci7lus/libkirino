@@ -261,7 +261,7 @@
         },
         {
           "path": "dependencies/patches/libaribtlv/0015-product-application-signalling.patch",
-          "sha256": "f9b0a86f4e1e1df2fb7bef9bd5b2c8360335e0ed36bdfb11eb07d1496114909d"
+          "sha256": "12433564c42b60f78004add050f2cdef74ac61f722752923feebb8b69566d346"
         }
       ],
       "configure": [

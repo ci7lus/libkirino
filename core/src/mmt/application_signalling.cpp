@@ -2,6 +2,7 @@
 #include "application_signalling.hpp"
 #include "si/detail/section_crc.hpp"
 #include <algorithm>
+#include <arpa/inet.h>
 #include <array>
 #include <span>
 #include <string_view>
@@ -41,6 +42,10 @@ bool hex(char c) noexcept {
   return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
 }
 
+bool alphanumeric(char c) noexcept {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
 bool uri_characters(std::string_view value) noexcept {
   constexpr std::string_view punctuation = "-._~:/?#[]@!$&'()*+,;=";
   for (size_t i = 0; i < value.size(); ++i) {
@@ -49,11 +54,28 @@ bool uri_characters(std::string_view value) noexcept {
       if (value.size() - i < 3 || !hex(value[i + 1]) || !hex(value[i + 2]))
         return false;
       i += 2;
-    } else if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') &&
-               punctuation.find(c) == std::string_view::npos)
+    } else if (!alphanumeric(c) && punctuation.find(c) == std::string_view::npos)
       return false;
   }
   return true;
+}
+
+bool ip_literal(std::string_view host) noexcept {
+  if (host.starts_with('v') || host.starts_with('V')) {
+    const auto dot = host.find('.');
+    return dot != std::string_view::npos && dot > 1 && dot + 1 < host.size() &&
+           std::ranges::all_of(host.substr(1, dot - 1), hex) &&
+           std::ranges::all_of(host.substr(dot + 1), [](char c) {
+             constexpr std::string_view punctuation = "-._~!$&'()*+,;=:";
+             return alphanumeric(c) || punctuation.find(c) != std::string_view::npos;
+           });
+  }
+  std::array<char, INET6_ADDRSTRLEN> address_text{};
+  if (host.size() >= address_text.size())
+    return false;
+  std::ranges::copy(host, address_text.begin());
+  in6_addr address{};
+  return inet_pton(AF_INET6, address_text.data(), &address) == 1;
 }
 
 bool http_base(std::string_view base) noexcept {
@@ -73,7 +95,7 @@ bool http_base(std::string_view base) noexcept {
   std::string_view port;
   if (authority.starts_with('[')) {
     const auto bracket = authority.find(']');
-    if (bracket == std::string_view::npos || bracket == 1)
+    if (bracket == std::string_view::npos || !ip_literal(authority.substr(1, bracket - 1)))
       return false;
     const auto suffix = authority.substr(bracket + 1);
     if (suffix.empty())
@@ -225,7 +247,7 @@ bool ApplicationRoute::same_ait_source(const ApplicationRoute &other) const noex
 
 bool ApplicationRoute::operator==(const ApplicationRoute &other) const noexcept {
   return same_ait_source(other) && dt_message_flag == other.dt_message_flag &&
-         dt_packet == other.dt_packet;
+         dt_packet == other.dt_packet && document_resolution == other.document_resolution;
 }
 
 const ApplicationEntry *Application::entry(const ApplicationRoute &route) const noexcept {

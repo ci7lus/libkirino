@@ -800,6 +800,63 @@ static void route_replacement_discards_old_fragment_and_same_flow_package_ambigu
   CHECK_EQ(input.sink.tables.size(), 2u);
 }
 
+static void returning_to_a_prior_mpt_packet_requires_a_fresh_receipt() {
+  ApplicationInput input;
+  const auto advertise = [&](uint8_t version, uint16_t packet) {
+    input.signal(version,
+                 mmt_package_fixture::package_list(version, {{app::service_package, packet}}), 0);
+  };
+  const auto mpt = app::mpt(app::declaration());
+  const auto ait = app::ait(app::application_descriptors());
+  advertise(1, app::mpt_packet);
+  input.mpt(1, mpt);
+  const auto service = input.attach();
+  input.mpt(2, mpt);
+  CHECK(input.sink.routes.back());
+  input.signal(1, ait, app::ait_packet);
+  CHECK_EQ(input.sink.tables.size(), 1u);
+
+  advertise(2, app::other_mpt_packet);
+  CHECK(!input.sink.routes.back());
+  advertise(3, app::mpt_packet);
+  const auto &restored = input.parser.information()->inventory->services.front();
+  CHECK_EQ(restored.id.value, service.value);
+  CHECK(restored.mpt_acquired); // inventory can still use its retained MPT
+  input.signal(2, ait, app::ait_packet);
+  CHECK_EQ(input.sink.tables.size(), 1u);
+  CHECK(!input.sink.routes.back());
+
+  input.mpt(3, mpt); // same wire version is a fresh receipt
+  CHECK(input.sink.routes.back());
+  input.signal(3, ait, app::ait_packet);
+  CHECK_EQ(input.sink.tables.size(), 2u);
+}
+
+static void document_resolution_change_preserves_the_current_ait_source() {
+  ApplicationInput input;
+  const auto mpt = app::mpt(app::declaration());
+  input.mpt(1, mpt);
+  input.attach();
+  input.mpt(2, mpt);
+  CHECK(input.sink.routes.back());
+  const auto initial_route = *input.sink.routes.back();
+  CHECK_EQ(initial_route.document_resolution, 1);
+  const auto ait = app::ait(app::application_descriptors());
+  input.signal(1, ait, app::ait_packet);
+  CHECK_EQ(input.sink.tables.size(), 1u);
+  const auto route_receipts = input.sink.routes.size();
+
+  auto declaration = app::declaration();
+  declaration[4] = 0xef; // reserved document_resolution, reserved low nibble
+  input.mpt(3, app::mpt(std::move(declaration), 9));
+  CHECK_EQ(input.sink.routes.size(), route_receipts + 1);
+  CHECK(input.sink.routes.back());
+  CHECK(input.sink.routes.back()->same_ait_source(initial_route));
+  CHECK_EQ(input.sink.routes.back()->document_resolution, 0x0e);
+  input.signal(2, ait, app::ait_packet);
+  CHECK_EQ(input.sink.tables.size(), 1u);
+}
+
 static void invalid_entry_descriptors_still_deliver_current_control_and_rights() {
   ApplicationInput input;
   const auto mpt = app::mpt(app::declaration());
@@ -848,12 +905,51 @@ static void invalid_entry_descriptors_still_deliver_current_control_and_rights()
            ApplicationPermissionState::invalid);
 }
 
+static void bracketed_http_entry_requires_a_valid_ip_literal() {
+  ApplicationInput input;
+  const auto mpt = app::mpt(app::declaration());
+  input.mpt(1, mpt);
+  input.attach();
+  input.mpt(2, mpt);
+  CHECK(input.sink.routes.back());
+  const auto send = [&](std::string_view base, uint8_t version,
+                        uint8_t control) -> const Application & {
+    auto descriptors = app::application_descriptor();
+    app::append(descriptors, app::selector(0x0003, base));
+    app::descriptor(descriptors, 0x802b, app::bytes(app::http_path));
+    app::descriptor(descriptors, 0x802c, {1, 0, 0x20, 0});
+    input.signal(version, app::ait(descriptors, version, control), app::ait_packet);
+    CHECK_EQ(input.sink.tables.size(), version);
+    return input.sink.tables.back().applications.front();
+  };
+
+  const auto &invalid = send("https://[not-an-ip-address]/", 1, 4);
+  CHECK_EQ(invalid.control_code, 4);
+  CHECK_EQ(invalid.permission_state, ApplicationPermissionState::declared);
+  CHECK_EQ(invalid.permissions.front().bitmap, 0x0020);
+  CHECK(!invalid.entry(*input.sink.routes.back()));
+
+  const auto &ipv6 = send("https://[2001:db8::1]:8443/bs4k/", 2, 1);
+  const auto *entry = ipv6.entry(*input.sink.routes.back());
+  CHECK(entry);
+  CHECK_EQ(std::get<HttpApplicationEntry>(*entry).url,
+           "https://[2001:db8::1]:8443/bs4k/ui/index.html?lang=ja&k=%2F");
+  const auto &future = send("https://[v1.example]/", 3, 1);
+  const auto *future_entry = future.entry(*input.sink.routes.back());
+  CHECK(future_entry);
+  CHECK_EQ(std::get<HttpApplicationEntry>(*future_entry).url,
+           "https://[v1.example]/ui/index.html?lang=ja&k=%2F");
+}
+
 int main() {
   try {
     type2_uses_only_the_selected_package_mpt_and_current_mh_ait();
     dt_only_changes_preserve_control_and_reproject_the_entry();
     route_replacement_discards_old_fragment_and_same_flow_package_ambiguity();
+    returning_to_a_prior_mpt_packet_requires_a_fresh_receipt();
+    document_resolution_change_preserves_the_current_ait_source();
     invalid_entry_descriptors_still_deliver_current_control_and_rights();
+    bracketed_http_entry_requires_a_valid_ip_literal();
     repeated_real_diagnostics_are_not_throttled();
     delayed_picture_retains_the_completed_mapping_it_actually_uses();
     sample_range_ends_at_its_last_fragment_before_delayed_emission();

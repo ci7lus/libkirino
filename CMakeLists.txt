@@ -335,8 +335,188 @@ target_sources(kirino_core PRIVATE core/src/mmt/initialization.cpp core/src/mmt/
 target_link_libraries(kirino_core PRIVATE kirino_analysis FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil FFmpeg::swscale aribcaption::aribcaption)
 target_compile_options(kirino_core PRIVATE -Wall -Wextra -Werror)
 set_target_properties(kirino_core PROPERTIES BUILD_RPATH "${KIRINO_DEPS_PREFIX}/lib")
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  enable_language(OBJCXX)
+  add_library(kirino_media_reader STATIC
+    apple/Sources/KirinoAppleBridge/audio_frame_bridge.mm
+    extensions/media-reader/recording.mm
+    extensions/media-reader/annex_b.mm
+    extensions/media-reader/cursor_navigation.mm
+    extensions/media-reader/format_reader.mm
+    extensions/media-reader/track_reader.mm)
+  target_include_directories(kirino_media_reader PUBLIC extensions/media-reader
+    PRIVATE core/src apple/Sources/KirinoAppleBridge apple/Sources/KirinoAppleBridge/include)
+  set_target_properties(kirino_media_reader PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON OBJCXX_EXTENSIONS OFF)
+  target_compile_options(kirino_media_reader PRIVATE -fobjc-arc -Wall -Wextra -Werror)
+  target_link_libraries(kirino_media_reader PUBLIC kirino_core
+    "-framework CoreMedia" "-framework Foundation" "-framework MediaExtension"
+    PRIVATE kirino_analysis FFmpeg::avcodec FFmpeg::avutil FFmpeg::swresample
+    "-framework AudioToolbox" "-framework CoreFoundation" "-framework CoreGraphics" "-framework CoreVideo")
+endif()
 include(CTest)
 if(BUILD_TESTING)
+  if(TARGET kirino_media_reader)
+    add_executable(media_reader_tests tests/core/media_reader_tests.mm)
+    target_include_directories(media_reader_tests PRIVATE tests/support)
+    target_compile_definitions(media_reader_tests PRIVATE KIRINO_TEST_ROOT="${CMAKE_SOURCE_DIR}")
+    set_target_properties(media_reader_tests PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON OBJCXX_EXTENSIONS OFF)
+    target_compile_options(media_reader_tests PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(media_reader_tests PRIVATE kirino_media_reader)
+    set(media_reader_short_seconds 0.4)
+    set(media_reader_long_seconds 8)
+    set(media_reader_budget_seconds 1.5)
+    set(media_reader_retained_cursors_seconds 26)
+    foreach(fixture IN ITEMS short long budget retained_cursors)
+      set(duration "${media_reader_${fixture}_seconds}")
+      set(audio_duration "${duration}")
+      if(fixture STREQUAL "short")
+        set(audio_duration 0.38)
+      endif()
+      add_test(NAME media_reader_fixture_${fixture}
+        COMMAND ffmpeg -nostdin -hide_banner -loglevel error
+          -f lavfi -i "testsrc2=size=160x96:rate=25:duration=${duration}"
+          -f lavfi -i "sine=frequency=880:sample_rate=48000:duration=${audio_duration}"
+          -c:v mpeg2video -pix_fmt yuv420p -threads:v 1 -vf setfield=tff -flags:v +ildct+ilme
+          -seq_disp_ext 1 -color_primaries bt709 -color_trc bt709 -colorspace bt709
+          -g 6 -bf 2 -q:v 5 -c:a aac -profile:a aac_low -ac 2 -muxdelay 0
+          -map 0:v:0 -map 1:a:0 -streamid 1:0x101
+          -f mpegts -y "${CMAKE_CURRENT_BINARY_DIR}/media-reader-${fixture}.ts")
+      set_tests_properties(media_reader_fixture_${fixture} PROPERTIES
+        FIXTURES_SETUP media_reader_inputs TIMEOUT 30)
+    endforeach()
+    add_test(NAME media_reader COMMAND media_reader_tests
+      "${CMAKE_CURRENT_BINARY_DIR}/media-reader-short.ts" "${CMAKE_CURRENT_BINARY_DIR}/media-reader-long.ts"
+      "${CMAKE_CURRENT_BINARY_DIR}/media-reader-budget.ts")
+    set_tests_properties(media_reader PROPERTIES FIXTURES_REQUIRED media_reader_inputs TIMEOUT 30)
+    add_executable(media_extension_reader_tests tests/core/media_extension_reader_tests.mm)
+    target_include_directories(media_extension_reader_tests PRIVATE tests/support)
+    set_target_properties(media_extension_reader_tests PROPERTIES
+      OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON OBJCXX_EXTENSIONS OFF)
+    target_compile_options(media_extension_reader_tests PRIVATE -fobjc-arc -Wall -Wextra -Werror)
+    target_link_libraries(media_extension_reader_tests PRIVATE kirino_media_reader)
+    add_test(NAME media_extension_reader_mmt_pcm COMMAND media_extension_reader_tests mmt-pcm)
+    add_test(NAME media_extension_reader_mmt_selection COMMAND media_extension_reader_tests mmt-selection)
+    set(multi_service_fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-services.ts")
+    add_test(NAME media_reader_fixture_services
+      COMMAND ffmpeg -nostdin -hide_banner -loglevel error
+        -f lavfi -i "testsrc2=size=160x96:rate=25:duration=0.6"
+        -f lavfi -i "sine=frequency=330:sample_rate=48000:duration=0.6"
+        -f lavfi -i "testsrc2=size=320x180:rate=25:duration=0.6"
+        -f lavfi -i "sine=frequency=880:sample_rate=48000:duration=0.6"
+        -map 0:v -map 1:a -map 2:v -map 3:a
+        -program program_num=220:st=0:st=1 -program program_num=110:st=2:st=3
+        -c:v mpeg2video -threads:v 1 -g 6 -bf 2 -c:a aac -ac 2 -muxdelay 0
+        -f mpegts -y "${multi_service_fixture}")
+    set_tests_properties(media_reader_fixture_services PROPERTIES
+      FIXTURES_SETUP media_reader_services_input TIMEOUT 30)
+    add_test(NAME media_extension_reader_services COMMAND media_extension_reader_tests
+      "${multi_service_fixture}" services)
+    set_tests_properties(media_extension_reader_services PROPERTIES
+      FIXTURES_REQUIRED media_reader_services_input TIMEOUT 30)
+    add_test(NAME media_extension_reader COMMAND media_extension_reader_tests
+      "${CMAKE_CURRENT_BINARY_DIR}/media-reader-short.ts")
+    set_tests_properties(media_extension_reader PROPERTIES FIXTURES_REQUIRED media_reader_inputs TIMEOUT 30)
+    add_test(NAME media_extension_reader_head COMMAND media_extension_reader_tests
+      "${CMAKE_CURRENT_BINARY_DIR}/media-reader-long.ts" head)
+    set_tests_properties(media_extension_reader_head PROPERTIES FIXTURES_REQUIRED media_reader_inputs TIMEOUT 30)
+    add_test(NAME media_extension_reader_retained_cursors COMMAND media_extension_reader_tests
+      "${CMAKE_CURRENT_BINARY_DIR}/media-reader-retained_cursors.ts" retained-cursors)
+    set_tests_properties(media_extension_reader_retained_cursors PROPERTIES
+      FIXTURES_REQUIRED media_reader_inputs TIMEOUT 30)
+    set(avc_window_fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-avc-window.ts")
+    add_test(NAME media_reader_fixture_avc_window
+      COMMAND ffmpeg -nostdin -hide_banner -loglevel error
+        -f lavfi -i "testsrc2=size=320x180:rate=25:duration=6"
+        -f lavfi -i "sine=frequency=880:sample_rate=48000:duration=6"
+        -c:v libx264 -threads:v 1 -g 25 -bf 2 -sc_threshold 0 -c:a aac -profile:a aac_low -ac 2
+        -map 0:v -map 1:a -f mpegts -y "${avc_window_fixture}")
+    set_tests_properties(media_reader_fixture_avc_window PROPERTIES FIXTURES_SETUP media_reader_avc_window_input TIMEOUT 30)
+    add_test(NAME media_extension_reader_avc_window
+      COMMAND media_extension_reader_tests "${avc_window_fixture}" avc-window)
+    set_tests_properties(media_extension_reader_avc_window PROPERTIES
+      FIXTURES_REQUIRED media_reader_avc_window_input TIMEOUT 30)
+    set(pcm_preroll_fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-pcm-preroll.ts")
+    add_test(NAME media_reader_fixture_pcm_preroll
+      COMMAND ffmpeg -nostdin -hide_banner -loglevel error
+        -f lavfi -i "testsrc2=size=160x96:rate=60000/1001:duration=6.4"
+        -f lavfi -i "sine=frequency=730:sample_rate=48000:duration=6.4"
+        -map 0:v:0 -map 1:a:0 -c:v libx264 -threads:v 1 -x264-params scenecut=0
+        -g 48 -bf 4 -c:a aac -profile:a aac_low -ac 6 -muxrate 32000000 -muxdelay 0
+        -f mpegts -y "${pcm_preroll_fixture}")
+    set_tests_properties(media_reader_fixture_pcm_preroll PROPERTIES
+      FIXTURES_SETUP media_reader_pcm_preroll_input TIMEOUT 30)
+    add_test(NAME media_extension_reader_pcm_preroll
+      COMMAND media_extension_reader_tests "${pcm_preroll_fixture}" pcm-preroll)
+    set_tests_properties(media_extension_reader_pcm_preroll PROPERTIES
+      FIXTURES_REQUIRED media_reader_pcm_preroll_input TIMEOUT 30)
+    set(surround_fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-adts-surround.ts")
+    add_test(NAME media_reader_fixture_adts_surround
+      COMMAND ffmpeg -nostdin -hide_banner -loglevel error
+        -f lavfi -i "testsrc2=size=160x96:rate=25:duration=0.5"
+        -f lavfi -i "sine=frequency=330:sample_rate=48000:duration=0.5"
+        -map 0:v -map 1:a -c:v mpeg2video -threads:v 1 -g 6 -bf 2
+        -c:a aac -ac 6 -muxdelay 0 -f mpegts -y "${surround_fixture}")
+    set_tests_properties(media_reader_fixture_adts_surround PROPERTIES
+      FIXTURES_SETUP media_reader_adts_surround_input TIMEOUT 30)
+    add_test(NAME media_extension_reader_adts_surround
+      COMMAND media_extension_reader_tests "${surround_fixture}" adts-surround)
+    set_tests_properties(media_extension_reader_adts_surround PROPERTIES
+      FIXTURES_REQUIRED media_reader_adts_surround_input TIMEOUT 30)
+    foreach(profile IN ITEMS adts-he-aac adts-he-aac-mono adts-he-aac-v2)
+      set(fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-${profile}.ts")
+      add_test(NAME media_reader_fixture_${profile}
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/probes/make_media_reader_fixture.py"
+          "${profile}" "${fixture}")
+      set_tests_properties(media_reader_fixture_${profile} PROPERTIES
+        FIXTURES_SETUP media_reader_${profile}_input TIMEOUT 30)
+      add_test(NAME media_extension_reader_${profile}
+        COMMAND media_extension_reader_tests "${fixture}" adts-sbr)
+      set_tests_properties(media_extension_reader_${profile} PROPERTIES
+        FIXTURES_REQUIRED media_reader_${profile}_input TIMEOUT 30)
+    endforeach()
+    foreach(codec IN ITEMS avc hevc hevc-latm)
+      if(codec STREQUAL "avc")
+        set(encoder libx264 -pix_fmt yuv420p -threads:v 1 -x264-params scenecut=0)
+      else()
+        set(encoder libx265 -pix_fmt yuv420p10le -x265-params
+          pools=1:frame-threads=1:log-level=error:scenecut=0:b-adapt=0:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc)
+      endif()
+      set(audio_mux -map 1:a:0 -streamid 1:0x101)
+      if(codec STREQUAL "hevc-latm")
+        list(APPEND audio_mux -map 1:a:0 -streamid 2:0x102 -ac:a:1 1 -mpegts_flags +latm)
+      endif()
+      set(fixture "${CMAKE_CURRENT_BINARY_DIR}/media-reader-${codec}.ts")
+      add_test(NAME media_reader_fixture_${codec}
+        COMMAND ffmpeg -nostdin -hide_banner -loglevel error
+          -f lavfi -i "testsrc2=size=160x96:rate=25:duration=0.48"
+          -f lavfi -i "sine=frequency=880:sample_rate=48000:duration=0.48"
+          -c:v ${encoder} -g 6 -bf 2 -vf setsar=4/3
+          -c:a aac -profile:a aac_low -ac 2 -muxdelay 0
+          -map 0:v:0 ${audio_mux} -f mpegts -y "${fixture}")
+      set_tests_properties(media_reader_fixture_${codec} PROPERTIES
+        FIXTURES_SETUP media_reader_${codec}_input TIMEOUT 30)
+      add_test(NAME media_extension_reader_${codec}
+        COMMAND media_extension_reader_tests "${fixture}" "${codec}")
+      set_tests_properties(media_extension_reader_${codec} PROPERTIES
+        FIXTURES_REQUIRED media_reader_${codec}_input TIMEOUT 30)
+    endforeach()
+    foreach(fixture IN ITEMS avc-active-sets hevc-pps mpeg2-change mpeg2-pid-change avc-change hevc-change
+                             avc-loss hevc-loss avc-reset)
+      set(file "${CMAKE_CURRENT_BINARY_DIR}/media-reader-${fixture}.ts")
+      add_test(NAME media_reader_fixture_${fixture}
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/probes/make_media_reader_fixture.py"
+          "${fixture}" "${file}")
+      set_tests_properties(media_reader_fixture_${fixture} PROPERTIES
+        FIXTURES_SETUP media_reader_${fixture}_input TIMEOUT 30)
+      add_test(NAME media_extension_reader_${fixture} COMMAND media_extension_reader_tests "${file}" "${fixture}")
+      set_tests_properties(media_extension_reader_${fixture} PROPERTIES
+        FIXTURES_REQUIRED media_reader_${fixture}_input TIMEOUT 30)
+    endforeach()
+    add_test(NAME media_extension_reader_hevc_start COMMAND media_extension_reader_tests
+      "${CMAKE_CURRENT_BINARY_DIR}/media-reader-hevc.ts" hevc-start)
+    set_tests_properties(media_extension_reader_hevc_start PROPERTIES
+      FIXTURES_REQUIRED media_reader_hevc_input TIMEOUT 30)
+  endif()
   add_executable(hevc_decode_tests tests/core/hevc_decode_tests.cpp)
   target_include_directories(hevc_decode_tests PRIVATE tests/support core/src)
   target_link_libraries(hevc_decode_tests PRIVATE kirino_core FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil)
@@ -350,19 +530,15 @@ if(BUILD_TESTING)
     target_include_directories(hevc_output_tests PRIVATE tests/support core/src apple/Sources/KirinoAppleBridge/include)
     target_compile_options(hevc_output_tests PRIVATE -std=c++20 -fobjc-arc)
     target_link_libraries(hevc_output_tests PRIVATE kirino_core decoder_entry_probe FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil
-      FFmpeg::swscale FFmpeg::swresample "-framework Foundation" "-framework CoreGraphics"
-      "-framework CoreMedia" "-framework CoreVideo" "-framework Metal" "-framework IOSurface" "-framework AudioToolbox")
+      FFmpeg::swscale "-framework Foundation" "-framework CoreGraphics"
+      "-framework CoreMedia" "-framework CoreVideo" "-framework Metal" "-framework IOSurface")
     add_executable(audio_mix_tests tests/core/audio_mix_tests.mm
-      apple/Sources/KirinoAppleBridge/frame_bridge.mm
-      apple/Sources/KirinoAppleBridge/video_backing.mm
-      apple/Sources/KirinoAppleBridge/video_scaler.mm
-      apple/Sources/KirinoAppleBridge/video_scale_layout.mm)
+      apple/Sources/KirinoAppleBridge/audio_frame_bridge.mm)
     target_include_directories(audio_mix_tests PRIVATE tests/support core/src apple/Sources/KirinoAppleBridge
       apple/Sources/KirinoAppleBridge/include)
     target_compile_options(audio_mix_tests PRIVATE -std=c++20 -fobjc-arc)
     target_link_libraries(audio_mix_tests PRIVATE kirino_core kirino_analysis FFmpeg::avcodec FFmpeg::avutil
-      FFmpeg::swscale FFmpeg::swresample "-framework Foundation" "-framework CoreGraphics"
-      "-framework CoreMedia" "-framework CoreVideo" "-framework Metal" "-framework IOSurface" "-framework AudioToolbox")
+      FFmpeg::swresample "-framework Foundation" "-framework CoreMedia" "-framework AudioToolbox")
     add_test(NAME audio_mix COMMAND audio_mix_tests "${CMAKE_SOURCE_DIR}/.local/fixtures/bs8k-multichannel.mmts")
     set_tests_properties(audio_mix PROPERTIES TIMEOUT 600)
   endif()

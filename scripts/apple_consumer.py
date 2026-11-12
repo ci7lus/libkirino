@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build a private source consumer and embed its exact shared-library closure."""
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -14,7 +15,15 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from dependencies import DESTINATIONS, digest  # noqa: E402
+from dependencies import APP_EXTENSION_FLAG, DESTINATIONS, digest  # noqa: E402
+
+FORMAT_READER = 'KirinoFormatReader'
+FORMAT_READER_ID = 'io.github.ci7lus.libkirino.test.formatreader'
+FORMAT_READER_ENTITLEMENT = 'com.apple.developer.mediaextension.formatreader'
+TRANSPORT_PREVIEW = 'KirinoTransportPreview'
+TRANSPORT_PREVIEW_ID = 'io.github.ci7lus.libkirino.test.transportpreview'
+TRANSPORT_TYPES = {'public.mpeg-2-transport-stream', 'public.avchd-mpeg-2-transport-stream'}
+APP_SANDBOX = 'com.apple.security.app-sandbox'
 
 
 def run(command, log, env=None):
@@ -25,10 +34,12 @@ def run(command, log, env=None):
                        stderr=subprocess.STDOUT, check=True)
 
 
-def verify_prefix(prefix, destination):
+def verify_prefix(prefix, destination, media_extension=False):
     record = json.loads((prefix / 'manifest.json').read_text())
     if record['identity']['destination'] != destination:
         raise ValueError('dependency destination mismatch')
+    if media_extension and record['identity'].get('application_extension_safe') is not True:
+        raise ValueError('app-extension-safe dependency prefix required')
     if record['identity'].get('lock') != json.loads((ROOT / 'dependencies/lock.json').read_text()):
         raise ValueError('dependency lock mismatch')
     for dependency in record['identity']['lock']['dependencies'].values():
@@ -47,7 +58,72 @@ def linked(file):
     return [line.strip().split(' (')[0] for line in output.splitlines()[1:]]
 
 
-def build_native(destination, prefix, root, log, jobs, configuration='Debug'):
+def load_commands(binary):
+    output = subprocess.check_output(['otool', '-l', binary], text=True)
+    return re.findall(r'^\s+cmd (LC_RPATH|LC_(?:LOAD|LOAD_WEAK|REEXPORT|LOAD_UPWARD|LAZY_LOAD)_DYLIB)\n'
+                      r'\s+cmdsize \d+\n\s+(?:path|name) (.+) \(offset \d+\)$',
+                      output, re.MULTILINE)
+
+
+def verify_build_version(binary, destination):
+    minimum = DESTINATIONS[destination][2]
+    version = subprocess.check_output(['xcrun', 'vtool', '-show-build', binary], text=True)
+    platform = {'macos-arm64': 'MACOS', 'ios-arm64': 'IOS',
+                'ios-simulator-arm64': 'IOSSIMULATOR'}[destination]
+    if not re.search(rf'platform {platform}\s', version) or not re.search(
+            rf'minos {re.escape(minimum)}(?:\s|\.0\s)', version):
+        raise ValueError(f'wrong target/minimum OS: {binary.name}')
+
+
+def verify_media_extension_closure(executable, frameworks):
+    frameworks = frameworks.resolve()
+    executable = executable.resolve()
+    if frameworks.parent != executable.parents[4]:
+        raise ValueError('extension and Frameworks must belong to the same app')
+    closure = set()
+
+    def relative_path(name, binary):
+        token, _, suffix = name.partition('/')
+        base = {'@executable_path': executable.parent, '@loader_path': binary.parent}.get(token)
+        if base is None:
+            raise ValueError(f'nonportable extension path: {name}')
+        path = (base / suffix).resolve()
+        if not path.is_relative_to(frameworks.parent):
+            raise ValueError(f'extension path escapes the app: {name}')
+        return path
+
+    def visit(binary, inherited_rpaths):
+        verify_build_version(binary, 'macos-arm64')
+        if subprocess.check_output(['lipo', '-archs', binary], text=True).strip() != 'arm64':
+            raise ValueError(f'wrong extension architecture: {binary.name}')
+        if binary != executable:
+            flags = subprocess.check_output(['otool', '-hv', binary], text=True)
+            if 'APP_EXTENSION_SAFE' not in flags.split():
+                raise ValueError(f'extension dylib lacks APP_EXTENSION_SAFE: {binary.name}')
+        commands = load_commands(binary)
+        # Swift binaries can declare the system Swift runtime search path.
+        rpaths = [relative_path(path, binary) for kind, path in commands
+                  if kind == 'LC_RPATH' and path != '/usr/lib/swift']
+        rpaths.extend(inherited_rpaths)
+        for kind, name in commands:
+            if kind == 'LC_RPATH' or name.startswith(('/System/Library/', '/usr/lib/')):
+                continue
+            if name.startswith('@rpath/'):
+                candidates = ((path / name.removeprefix('@rpath/')).resolve() for path in rpaths)
+                target = next((path for path in candidates if path.is_file()), None)
+            else:
+                target = relative_path(name, binary)
+            if target is None or not target.is_file() or not target.is_relative_to(frameworks):
+                raise ValueError(f'unembedded extension dependency: {name} in {binary.name}')
+            if target not in closure:
+                closure.add(target)
+                visit(target, rpaths)
+
+    visit(executable, [])
+    return closure
+
+
+def build_native(destination, prefix, root, log, jobs, configuration='Debug', media_extension=False):
     sdk, _, minimum = DESTINATIONS[destination]
     # Pin the selected Xcode SDK for every destination, as dependencies.py does.
     # Otherwise CMake may default macOS to another SDK than the one xcrun reports
@@ -63,11 +139,17 @@ def build_native(destination, prefix, root, log, jobs, configuration='Debug'):
         (ROOT, 'core', 'KIRINO_DEPS_PREFIX', 'kirino_core'),
         (ROOT / 'deinterlace', 'deinterlace', 'KD_FFMPEG_PREFIX', 'KirinoDeinterlace'),
     ]:
-        run(['cmake', '-S', source, '-B', root / subdir, *configure, f'-D{key}={prefix}'], log)
+        extension_flags = []
+        if media_extension and subdir == 'core':
+            extension_flags = [f'-DCMAKE_{language}_FLAGS={APP_EXTENSION_FLAG}'
+                               for language in ('C', 'CXX', 'OBJCXX')]
+            target = 'kirino_media_reader'
+        run(['cmake', '-S', source, '-B', root / subdir, *configure, *extension_flags,
+             f'-D{key}={prefix}'], log)
         run(['cmake', '--build', root / subdir, '--target', target, '--parallel', str(jobs)], log)
 
 
-def embed(app, executable, libraries, macos, identity):
+def embed(app, executable, libraries, macos, identity, extension_executable=None):
     frameworks = app / ('Contents/Frameworks' if macos else 'Frameworks')
     frameworks.mkdir(exist_ok=True, parents=True)
     candidates = {}
@@ -84,6 +166,8 @@ def embed(app, executable, libraries, macos, identity):
     for file in frameworks.glob('*.dylib'):
         file.unlink()
     pending = [executable, *executable.parent.glob('*.dylib')]
+    if extension_executable:
+        pending.append(extension_executable)
     copied = set()
     while pending:
         binary = pending.pop()
@@ -102,10 +186,9 @@ def embed(app, executable, libraries, macos, identity):
     # Remove development absolute rpaths from copied libraries. This makes the
     # embedded closure, not another checkout's libraries, satisfy every load.
     for file in frameworks.glob('*.dylib'):
-        output = subprocess.check_output(['otool', '-l', file], text=True).splitlines()
-        paths = [output[i + 2].strip().split(' ')[1] for i, line in enumerate(output)
-                 if line.strip() == 'cmd LC_RPATH']
-        for path in paths:
+        for kind, path in load_commands(file):
+            if kind != 'LC_RPATH':
+                continue
             if path.startswith('/'):
                 subprocess.run(['install_name_tool', '-delete_rpath', path, file], check=True,
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -114,14 +197,113 @@ def embed(app, executable, libraries, macos, identity):
     return frameworks
 
 
-def sign_app(app, frameworks, identity, entitlements=()):
+def sign_app(app, frameworks, identity, options=()):
     for framework in sorted(frameworks.glob('*.framework')):
         subprocess.run(['codesign', '--force', '--sign', identity, framework], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    subprocess.run(['codesign', '--force', '--sign', identity, *entitlements, app], check=True,
+    subprocess.run(['codesign', '--force', '--sign', identity, *options, app], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     subprocess.run(['codesign', '--verify', '--deep', '--strict', app], check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def verify_media_extension_metadata(bundle, minimum):
+    metadata = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
+    attrs = metadata['EXAppExtensionAttributes']
+    exported_extensions = {
+        'io.github.ci7lus.libkirino.mmt-tlv': 'mmts',
+        'io.github.ci7lus.libkirino.test.recording': 'kirinoql',
+    }
+    if (metadata['CFBundleIdentifier'] != FORMAT_READER_ID
+            or metadata['CFBundlePackageType'] != 'XPC!'
+            or metadata['CFBundleExecutable'] != FORMAT_READER
+            or metadata['LSMinimumSystemVersion'] != minimum
+            or attrs['ClassImplementationID'] != FORMAT_READER_ID
+            or attrs['EXExtensionPointIdentifier'] != 'com.apple.mediaextension.formatreader'
+            or attrs['EXPrincipalClass'] != 'KirinoFormatReaderExtension'
+            or not attrs['ObjectName']
+            or set(attrs['MTFileNameExtensionArray']) != {'ts', 'm2ts', 'mts', *exported_extensions.values()}
+            or set(attrs['MTUTTypeArray']) != TRANSPORT_TYPES | exported_extensions.keys()):
+        raise ValueError('unexpected format reader registration')
+    declarations = metadata['UTExportedTypeDeclarations']
+    by_type = {item['UTTypeIdentifier']: item for item in declarations}
+    if len(declarations) != len(exported_extensions) or by_type.keys() != exported_extensions.keys():
+        raise ValueError('unexpected format reader type declarations')
+    for identifier, extension in exported_extensions.items():
+        declaration = by_type[identifier]
+        if (declaration['UTTypeConformsTo'][:1] != ['com.apple.mediaextension-content']
+                or declaration['UTTypeTagSpecification']['public.filename-extension'] != [extension]):
+            raise ValueError(f'unexpected format reader type declaration: {identifier}')
+    executable = bundle / 'Contents/MacOS' / FORMAT_READER
+    symbols = subprocess.check_output(['nm', '-U', executable], text=True).splitlines()
+    if not any(line.endswith(' _OBJC_CLASS_$_KirinoFormatReaderExtension') for line in symbols):
+        raise ValueError('format reader principal class was not linked')
+    undefined = subprocess.check_output(['nm', '-u', executable], text=True).split()
+    if '_NSExtensionMain' not in undefined:
+        raise ValueError('format reader is missing the system extension entry point')
+    return executable
+
+
+def verify_media_extension_signature(bundle, app, team, profile_specifier):
+    subprocess.run(['codesign', '--verify', '--strict', bundle], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    entitlements = plistlib.loads(subprocess.check_output(
+        ['codesign', '--display', '--entitlements', '-', '--xml', bundle], stderr=subprocess.DEVNULL))
+    if entitlements.get(APP_SANDBOX) is not True:
+        raise ValueError('format reader signature lacks app sandbox entitlement')
+    if not team:
+        return {'signing': 'ad-hoc structural check'}
+
+    profile = bundle / 'Contents/embedded.provisionprofile'
+    record = plistlib.loads(subprocess.check_output(['security', 'cms', '-D', '-i', profile]))
+    authorized = record['Entitlements']
+    app_identifier = 'com.apple.application-identifier'
+    app_id = authorized.get(app_identifier, '')
+    team_identifier = 'com.apple.developer.team-identifier'
+    if (profile_specifier not in (record['Name'], record['UUID'])
+            or team not in record['TeamIdentifier']
+            or record['ExpirationDate'].replace(tzinfo=timezone.utc) <= datetime.now(timezone.utc)
+            or app_id.partition('.')[2] != FORMAT_READER_ID
+            or authorized.get(FORMAT_READER_ENTITLEMENT) is not True
+            or entitlements.get(FORMAT_READER_ENTITLEMENT) is not True
+            or entitlements.get(app_identifier) != app_id
+            or entitlements.get(team_identifier) != team):
+        raise ValueError('embedded format reader profile or signed entitlements do not match the selected team and App ID')
+    for product in (app, bundle):
+        details = subprocess.check_output(['codesign', '--display', '--verbose=4', product],
+                                          stderr=subprocess.STDOUT, text=True).splitlines()
+        if f'TeamIdentifier={team}' not in details:
+            raise ValueError(f'wrong signing team: {product.name}')
+    return {'signing': 'development', 'profileSHA256': digest(profile)}
+
+
+def verify_transport_preview(bundle, frameworks, minimum, team):
+    metadata = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
+    extension = metadata['NSExtension']
+    attributes = extension['NSExtensionAttributes']
+    if (metadata['CFBundleIdentifier'] != TRANSPORT_PREVIEW_ID
+            or metadata['CFBundlePackageType'] != 'XPC!'
+            or metadata['CFBundleExecutable'] != TRANSPORT_PREVIEW
+            or metadata['LSMinimumSystemVersion'] != minimum
+            or extension['NSExtensionPointIdentifier'] != 'com.apple.quicklook.preview'
+            or extension['NSExtensionPrincipalClass'] != f'{TRANSPORT_PREVIEW}.PreviewViewController'
+            or set(attributes['QLSupportedContentTypes']) != TRANSPORT_TYPES
+            or attributes['QLIsDataBasedPreview'] is not False):
+        raise ValueError('unexpected transport preview registration')
+    executable = bundle / 'Contents/MacOS' / TRANSPORT_PREVIEW
+    if verify_media_extension_closure(executable, frameworks):
+        raise ValueError('transport preview must use system libraries')
+    entitlements = plistlib.loads(subprocess.check_output(
+        ['codesign', '--display', '--entitlements', '-', '--xml', bundle], stderr=subprocess.DEVNULL))
+    if (entitlements.get(APP_SANDBOX) is not True
+            or entitlements.get('com.apple.security.files.user-selected.read-only') is not True):
+        raise ValueError('transport preview signature lacks sandbox or read-only file access')
+    if team:
+        details = subprocess.check_output(['codesign', '--display', '--verbose=4', bundle],
+                                          stderr=subprocess.STDOUT, text=True).splitlines()
+        if f'TeamIdentifier={team}' not in details:
+            raise ValueError('wrong transport preview signing team')
+    return {'bundle': str(bundle), 'executableSHA256': digest(executable)}
 
 
 def copy_playback_probe(consumer, spec):
@@ -139,7 +321,7 @@ def build(args):
     prefix = args.deps_prefix.resolve() if args.deps_prefix else None
     package = args.package.resolve() if args.package else None
     manifest_hash = (digest(package / 'Provenance.json') if package
-                     else verify_prefix(prefix, destination))
+                     else verify_prefix(prefix, destination, args.media_extension))
     root = args.build_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     log = root / 'build.log'
@@ -153,7 +335,7 @@ def build(args):
     else:
         env.update(KIRINO_DEPS_PREFIX=str(prefix), KIRINO_CORE_BUILD=str(root / 'core'),
                    KIRINO_DEINTERLACE_BUILD=str(root / 'deinterlace'))
-        build_native(destination, prefix, root, log, args.jobs, args.configuration)
+        build_native(destination, prefix, root, log, args.jobs, args.configuration, args.media_extension)
     native_seconds = time.monotonic() - started
     tool = shutil.which('xcodegen')
     required = json.loads((ROOT / 'dependencies/lock.json').read_text())['tools']['xcodegen']['version']
@@ -169,6 +351,18 @@ def build(args):
     if args.playback_seconds:
         spec = copy_playback_probe(consumer, spec)
     (consumer / 'project.yml').write_text(spec)
+    project_spec = consumer / 'project.yml'
+    if args.media_extension:
+        project_spec = consumer / 'media-extension.yml'
+        overlay = project_spec.read_text()
+        for source in ('extensions/media-reader/format_reader.mm',
+                       'extensions/transport-preview/PreviewViewController.swift'):
+            overlay = overlay.replace(f'../../{source}', json.dumps(os.path.relpath(ROOT / source, consumer)))
+        project_spec.write_text(overlay)
+        shutil.copy2(ROOT / 'extensions/media-reader/format-reader.entitlements',
+                     consumer / 'FormatReader.entitlements')
+        shutil.copy2(ROOT / 'extensions/transport-preview/transport-preview.entitlements',
+                     consumer / 'TransportPreview.entitlements')
     identity_file = consumer / 'Shared/BuildIdentity.json'
     identity_file.unlink(missing_ok=True)
     if args.configuration == 'Debug':
@@ -188,24 +382,40 @@ def build(args):
             sample_inputs=consumer),
             sort_keys=True) + '\n')
     project = consumer / 'KirinoExample.xcodeproj'
-    run([tool, 'generate', '--spec', consumer / 'project.yml'], log, env)
+    run([tool, 'generate', '--spec', project_spec], log, env)
     scheme = 'KirinoMac' if macos else 'KirinoIOS'
     generic = {'macos-arm64': 'macOS', 'ios-arm64': 'iOS', 'ios-simulator-arm64': 'iOS Simulator'}[destination]
     xcode_started = time.monotonic()
-    signing = (['CODE_SIGNING_ALLOWED=YES', f'DEVELOPMENT_TEAM={args.development_team}',
-                'CODE_SIGN_STYLE=Automatic'] if args.development_team else ['CODE_SIGNING_ALLOWED=NO'])
+    signing = ['CODE_SIGNING_ALLOWED=NO']
+    if args.development_team:
+        signing = ['CODE_SIGNING_ALLOWED=YES', f'DEVELOPMENT_TEAM={args.development_team}']
+        if not args.media_extension:
+            signing.append('CODE_SIGN_STYLE=Automatic')
+    if args.media_extension_profile:
+        signing.append(f'KIRINO_MEDIA_EXTENSION_PROFILE={args.media_extension_profile}')
+    paths = []
+    if args.media_extension:
+        paths = [f'{key}={env[key]}' for key in ('KIRINO_DEPS_PREFIX', 'KIRINO_CORE_BUILD')]
+        paths.append(f'KIRINO_CORE_INCLUDE={ROOT / "core/include"}')
     run(['xcodebuild', '-project', project, '-scheme', scheme, '-configuration', args.configuration,
          '-destination', f'generic/platform={generic}', '-derivedDataPath', root / 'xcode',
-         '-jobs', str(args.jobs), 'ARCHS=arm64', *signing, 'build'], log, env)
+         '-jobs', str(args.jobs), 'ARCHS=arm64', *paths, *signing, 'build'], log, env)
     xcode_seconds = time.monotonic() - xcode_started
     product_dir = args.configuration if macos else f'{args.configuration}-{sdk}'
     app = root / f'xcode/Build/Products/{product_dir}/KirinoTest.app'
     info = app / ('Contents/Info.plist' if macos else 'Info.plist')
     metadata = plistlib.loads(info.read_bytes())
     executable = app / ('Contents/MacOS' if macos else '') / metadata['CFBundleExecutable']
+    extension = None
+    extension_executable = None
+    transport_preview = None
+    if args.media_extension:
+        extension = app / 'Contents/Extensions' / f'{FORMAT_READER}.appex'
+        extension_executable = verify_media_extension_metadata(extension, minimum)
+        transport_preview = app / 'Contents/PlugIns' / f'{TRANSPORT_PREVIEW}.appex'
     assembly_started = time.monotonic()
     identity = '-'
-    entitlements = []
+    signing_options = []
     if args.development_team:
         certificate = root / 'signer-'
         Path(str(certificate) + '0').unlink(missing_ok=True)
@@ -214,12 +424,10 @@ def build(args):
         # Select the exact leaf certificate already chosen by Xcode. Display
         # names can be shared by multiple valid development certificates.
         identity = hashlib.sha1(Path(str(certificate) + '0').read_bytes()).hexdigest()
-        file = root / 'entitlements.plist'
-        file.write_bytes(subprocess.check_output(['codesign', '-d', '--entitlements', ':-', app],
-                                                stderr=subprocess.DEVNULL))
-        entitlements = ['--entitlements', file]
+        signing_options = ['--preserve-metadata=entitlements']
     frameworks = (app / ('Contents/Frameworks' if macos else 'Frameworks') if package else
-                  embed(app, executable, [root / 'core', root / 'deinterlace', prefix / 'lib'], macos, identity))
+                  embed(app, executable, [root / 'core', root / 'deinterlace', prefix / 'lib'],
+                        macos, identity, extension_executable))
     embedded = [*frameworks.glob('*.dylib'),
                 *(f / f.stem for f in frameworks.glob('*.framework'))]
     binaries = [executable, *executable.parent.glob('*.dylib'), *embedded]
@@ -243,11 +451,14 @@ def build(args):
             if not (frameworks / name).is_file():
                 raise ValueError(f'missing {name}')
     for binary in binaries:
-        version = subprocess.check_output(['xcrun', 'vtool', '-show-build', binary], text=True)
-        platform = {'macos-arm64': 'MACOS', 'ios-arm64': 'IOS', 'ios-simulator-arm64': 'IOSSIMULATOR'}[destination]
-        if not re.search(rf'platform {platform}\s', version) or not re.search(rf'minos {re.escape(minimum)}(?:\s|\.0\s)', version):
-            raise ValueError(f'wrong target/minimum OS: {binary.name}')
-    sign_app(app, frameworks, identity, entitlements)
+        verify_build_version(binary, destination)
+    if extension and not args.development_team:
+        sandbox = root / 'FormatReaderSandbox.entitlements'
+        sandbox.write_bytes(plistlib.dumps({APP_SANDBOX: True}))
+        run(['codesign', '--force', '--sign', '-', '--entitlements', sandbox, extension], log)
+        run(['codesign', '--force', '--sign', '-', '--entitlements',
+             consumer / 'TransportPreview.entitlements', transport_preview], log)
+    sign_app(app, frameworks, identity, signing_options)
     record = {'destination': destination, 'configuration': args.configuration, 'app': str(app), 'executable': str(executable),
               'inputMode': 'package' if package else 'source',
               'packageProvenanceSHA256' if package else 'dependencyManifestSHA256': manifest_hash,
@@ -256,6 +467,17 @@ def build(args):
               'elapsedSeconds': time.monotonic() - started,
               'embedded': {str(f.relative_to(frameworks)): digest(f) for f in embedded},
               'runtime': 'unperformed', 'log': str(log)}
+    if extension:
+        closure = verify_media_extension_closure(extension_executable, frameworks)
+        if (frameworks / 'libkirino_core.dylib').resolve() not in closure:
+            raise ValueError('format reader did not load the embedded core')
+        extension_signing = verify_media_extension_signature(
+            extension, app, args.development_team, args.media_extension_profile)
+        record['mediaExtension'] = {'bundle': str(extension), 'executableSHA256': digest(extension_executable),
+                                    'dependencies': sorted(str(file.relative_to(frameworks)) for file in closure),
+                                    **extension_signing}
+        record['transportPreview'] = verify_transport_preview(
+            transport_preview, frameworks, minimum, args.development_team)
     if args.playback_seconds:
         command = [executable, '--fixture', args.fixture.resolve(), '--duration', str(args.playback_seconds),
                    '--report', root / 'playback.json', '--audio', 'audible' if args.audible else 'muted']
@@ -324,10 +546,19 @@ def main():
     parser.add_argument('--service-id', type=int)
     parser.add_argument('--audible', action='store_true')
     parser.add_argument('--development-team')
+    parser.add_argument('--media-extension', action='store_true',
+                        help='embed the format reader in the macOS source consumer')
+    parser.add_argument('--media-extension-profile', help='installed macOS development profile name for the reader')
     parser.add_argument('--device', help='install and execute the development check on this physical device')
     parser.add_argument('--jobs', type=int, default=4)
     parser.add_argument('--configuration', choices=['Debug', 'Release'], default='Debug')
     args = parser.parse_args()
+    if args.media_extension and (args.package or args.destination != 'macos-arm64'):
+        parser.error('--media-extension requires --deps-prefix and macos-arm64')
+    if args.media_extension_profile and (not args.media_extension or not args.development_team):
+        parser.error('--media-extension-profile requires --media-extension and --development-team')
+    if args.media_extension and args.development_team and not args.media_extension_profile:
+        parser.error('development signing for --media-extension requires --media-extension-profile')
     if args.playback_scenario != 'playback' and args.playback_seconds is None:
         parser.error('--playback-scenario requires --playback-seconds')
     if args.minimum_video_height is not None and (args.playback_scenario != 'minimum-video-height'
@@ -348,6 +579,8 @@ def main():
     if args.jobs < 1:
         parser.error('jobs must be positive')
     default_root = '.local/build/package-consumer' if args.package else '.local/build/consumer'
+    if args.media_extension:
+        default_root = '.local/build/media-extension-consumer'
     args.build_root = args.build_root or ROOT / default_root / args.destination
     try:
         build(args)

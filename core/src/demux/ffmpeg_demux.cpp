@@ -6,6 +6,7 @@
 #include <chrono>
 #include <climits>
 #include <new>
+#include <span>
 
 namespace {
 KirinoCodec codec_id(AVCodecID codec) {
@@ -53,6 +54,31 @@ bool playable(const AVFormatContext *format, const AVProgram *program) {
   }
   return false;
 }
+
+std::optional<unsigned> hevc_probe_stream(const AVFormatContext &format, uint16_t service,
+                                          kirino::demux::TsHevcProbeTarget target) {
+  const auto programs = std::span(format.programs, format.nb_programs);
+  const auto program = std::ranges::find(programs, service, &AVProgram::program_num);
+  if (program == programs.end())
+    return std::nullopt;
+  const auto streams = std::span((*program)->stream_index, (*program)->nb_stream_indexes);
+  const auto matches = [&](unsigned index) { return format.streams[index]->id == target.pid; };
+  const auto stream = std::ranges::find_if(streams, matches);
+  if (stream == streams.end() ||
+      std::find_if(stream + 1, streams.end(), matches) != streams.end() ||
+      format.streams[*stream]->codecpar->codec_id != AV_CODEC_ID_HEVC)
+    return std::nullopt;
+  return *stream;
+}
+
+struct StreamProbeOptions {
+  std::vector<AVDictionary *> entries;
+
+  ~StreamProbeOptions() {
+    for (auto &entry : entries)
+      av_dict_free(&entry);
+  }
+};
 
 KirinoTime time_value(int64_t value, AVRational base, uint64_t epoch) {
   if (value == AV_NOPTS_VALUE || base.num <= 0 || base.den <= 0)
@@ -182,7 +208,7 @@ AVProgram *KirinoDemux::selected() const noexcept {
   return nullptr;
 }
 
-KirinoStatus KirinoDemux::initialize() {
+KirinoStatus KirinoDemux::initialize(std::optional<kirino::demux::TsHevcProbeTarget> probe_target) {
   if (config.inspection != KIRINO_INSPECTION_PLAYBACK &&
       config.inspection != KIRINO_INSPECTION_HEADERS_ONLY)
     return KIRINO_INVALID_DATA;
@@ -357,7 +383,20 @@ KirinoStatus KirinoDemux::initialize() {
     io.programs()->initial_programs.clear();
     return KIRINO_OK;
   }
-  result = avformat_find_stream_info(format, nullptr);
+  {
+    StreamProbeOptions options;
+    if (probe_target) {
+      if (const auto stream = hevc_probe_stream(*format, requested_sid, *probe_target)) {
+        // The sample reader obtains its HEVC format from parameter sets.
+        options.entries.resize(format->nb_streams);
+        result = av_dict_set(&options.entries[*stream], "skip_frame", "all", 0);
+        if (result < 0)
+          return error(result);
+      }
+    }
+    result = avformat_find_stream_info(format,
+                                       options.entries.empty() ? nullptr : options.entries.data());
+  }
   if (io.interrupted())
     return io.status();
   for (unsigned i = 0; i < format->nb_programs; ++i) {

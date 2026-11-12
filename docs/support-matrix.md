@@ -54,6 +54,11 @@ MMTは資源上限付きパーサーを使い、IP経路、シグナリング、
 | 通常表示・画像取得 | 対応 | Metalによる表示とPNG/JPEG取得。画像とジョブの保持量に上限があります。 |
 | Picture in Picture | 条件付き | iOSのPiP。OSの利用条件、音声セッション、アプリの構成が必要です。 |
 | OS音声統合 | 条件付き | 割り込みと出力経路を扱います。マルチチャンネル・空間オーディオはOSと機器の能力に依存します。 |
+| Finderのクイックルック | 条件付き | macOSのKirinoTestに含む拡張を使います。SDKの追加だけでは登録されません。 |
+
+<a name="finder-quick-look"></a>
+
+Finder用の`KirinoFormatReader`と`KirinoTransportPreview`は復号済みローカル録画の`.ts`、`.m2ts`、`.mts`、`.mmts`を扱います。MPEG-2・AVC・HEVC映像とAAC由来のPCMを供給し、デュアルモノは主音声、22.2チャンネルは5.1チャンネルへ変換します。高解像度・高フレームレートの再生は機器の処理能力に依存します。
 
 ## 実装が参照する放送・符号化規格
 

@@ -1,0 +1,102 @@
+include:
+  - project.yml
+settings:
+  base:
+    CURRENT_PROJECT_VERSION: 1
+    MARKETING_VERSION: '1.0'
+targets:
+  KirinoMac:
+    settings:
+      CODE_SIGN_STYLE: Automatic
+    dependencies:
+      - target: KirinoFormatReader
+        link: false
+        embed: true
+      - target: KirinoTransportPreview
+        link: false
+        embed: true
+  KirinoFormatReader:
+    type: extensionkit-extension
+    platform: macOS
+    deploymentTarget: '15.4'
+    sources:
+      - path: ../../extensions/media-reader/format_reader.mm
+    settings:
+      PRODUCT_NAME: KirinoFormatReader
+      PRODUCT_BUNDLE_IDENTIFIER: io.github.ci7lus.libkirino.test.formatreader
+      APPLICATION_EXTENSION_API_ONLY: YES
+      ENABLE_APP_SANDBOX: YES
+      CODE_SIGN_STYLE: Manual
+      CODE_SIGN_IDENTITY: Apple Development
+      CODE_SIGN_ENTITLEMENTS: FormatReader.entitlements
+      PROVISIONING_PROFILE_SPECIFIER: $(KIRINO_MEDIA_EXTENSION_PROFILE)
+      ENABLE_DEBUG_DYLIB: NO
+      CLANG_ENABLE_OBJC_ARC: YES
+      HEADER_SEARCH_PATHS: ['$(inherited)', '$(KIRINO_CORE_INCLUDE)']
+      LD_RUNPATH_SEARCH_PATHS: '$(inherited) @executable_path/../../../../Frameworks'
+      LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(KIRINO_CORE_BUILD)', '$(KIRINO_DEPS_PREFIX)/lib']
+      OTHER_LDFLAGS:
+        - $(inherited)
+        - -lkirino_media_reader
+        - -lkirino_core
+        - -lkirino_analysis
+        - -lavcodec
+        - -lavutil
+        - -lswresample
+        - -lc++
+    dependencies:
+      - sdk: AudioToolbox.framework
+      - sdk: CoreFoundation.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: Foundation.framework
+      - sdk: MediaExtension.framework
+    info:
+      path: FormatReader-Info.plist
+      properties:
+        EXAppExtensionAttributes:
+          ClassImplementationID: $(PRODUCT_BUNDLE_IDENTIFIER)
+          EXExtensionPointIdentifier: com.apple.mediaextension.formatreader
+          EXPrincipalClass: KirinoFormatReaderExtension
+          MTFileNameExtensionArray: [ts, m2ts, mts, mmts, kirinoql]
+          MTUTTypeArray:
+            - public.mpeg-2-transport-stream
+            - public.avchd-mpeg-2-transport-stream
+            - io.github.ci7lus.libkirino.mmt-tlv
+            - io.github.ci7lus.libkirino.test.recording
+          ObjectName: Kirino Recording Reader
+        UTExportedTypeDeclarations:
+          - UTTypeDescription: MMT/TLV Recording
+            UTTypeConformsTo: [com.apple.mediaextension-content, public.movie]
+            UTTypeIdentifier: io.github.ci7lus.libkirino.mmt-tlv
+            UTTypeTagSpecification:
+              public.filename-extension: [mmts]
+          - UTTypeDescription: Kirino Quick Look Test Recording
+            UTTypeConformsTo: [com.apple.mediaextension-content, public.movie]
+            UTTypeIdentifier: io.github.ci7lus.libkirino.test.recording
+            UTTypeTagSpecification:
+              public.filename-extension: [kirinoql]
+  KirinoTransportPreview:
+    type: app-extension
+    platform: macOS
+    deploymentTarget: '15.4'
+    sources:
+      - path: ../../extensions/transport-preview/PreviewViewController.swift
+    settings:
+      PRODUCT_NAME: KirinoTransportPreview
+      PRODUCT_BUNDLE_IDENTIFIER: io.github.ci7lus.libkirino.test.transportpreview
+      APPLICATION_EXTENSION_API_ONLY: YES
+      CODE_SIGN_STYLE: Manual
+      CODE_SIGN_IDENTITY: Apple Development
+      CODE_SIGN_ENTITLEMENTS: TransportPreview.entitlements
+      ENABLE_DEBUG_DYLIB: NO
+    info:
+      path: TransportPreview-Info.plist
+      properties:
+        NSExtension:
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PreviewViewController
+          NSExtensionPointIdentifier: com.apple.quicklook.preview
+          NSExtensionAttributes:
+            QLSupportedContentTypes: [public.mpeg-2-transport-stream, public.avchd-mpeg-2-transport-stream]
+            QLIsDataBasedPreview: false

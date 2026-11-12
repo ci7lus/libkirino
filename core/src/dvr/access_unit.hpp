@@ -20,6 +20,14 @@ public:
   void align() { bit_ = (bit_ + 7) / 8 * 8; }
 };
 
+struct AVCPictureParameterSet {
+  uint32_t id, sequence_id;
+};
+
+std::optional<uint32_t> avc_sps_id(std::span<const uint8_t> nal);
+std::optional<AVCPictureParameterSet> avc_pps_reference(std::span<const uint8_t> nal);
+std::optional<uint32_t> avc_slice_pps_id(std::span<const uint8_t> nal);
+
 struct AccessProof {
   bool random_access = false;
   uint64_t bootstrap_offset = 0;

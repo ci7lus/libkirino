@@ -54,8 +54,12 @@
           "sha256": "9e6f9200fcb49096c304d68b53a346b1b4deb591b1a13ed6b35dc162b1f3e42f"
         },
         {
+          "path": "dependencies/patches/ffmpeg/0012-aac-restart-state.patch",
+          "sha256": "6ba23fa212f4784dd87cc13f0fef297359abd8373a10a9708c4613db3708e696"
+        },
+        {
           "path": "dependencies/patches/ffmpeg/0013-modified-source-notices.patch",
-          "sha256": "3355a1d78020bcd1bbd07bf2c1ef534bbfa35a4d83122e4dd3decca993e55abc"
+          "sha256": "3c33b691e2d7db44636bd616659f1a67fa025ac1f8d30005edc84b01c52dd8aa"
         }
       ],
       "configure": [

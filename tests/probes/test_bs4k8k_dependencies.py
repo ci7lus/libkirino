@@ -68,6 +68,50 @@ class PrefixValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'changed dependency artifact'):
             apple_consumer.verify_prefix(self.prefix, 'macos-arm64')
 
+    def test_media_extension_consumer_requires_extension_safe_prefix(self):
+        result = subprocess.run([sys.executable, ROOT / 'scripts/apple_consumer.py', 'build',
+                                 '--destination', 'macos-arm64', '--media-extension',
+                                 '--deps-prefix', self.prefix, '--build-root', self.root / 'build'],
+                                capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('app-extension-safe dependency prefix required', result.stderr)
+        self.assertFalse((self.root / 'build').exists())
+
+
+class MediaExtensionClosureTests(unittest.TestCase):
+    def test_extension_resolves_transitive_dependencies_from_containing_app(self):
+        with tempfile.TemporaryDirectory(prefix='kirino reader ') as folder:
+            contents = Path(folder).resolve() / 'KirinoTest.app/Contents'
+            frameworks = contents / 'Frameworks'
+            executable = contents / 'Extensions/Reader.appex/Contents/MacOS/Reader'
+            frameworks.mkdir(parents=True)
+            executable.parent.mkdir(parents=True)
+            source = Path(folder) / 'value.c'
+            clang = ['xcrun', 'clang', '-target', 'arm64-apple-macos15.4']
+            safe = '-fapplication-extension'
+            leaf = frameworks / 'libleaf.dylib'
+            leaf_command = [*clang, '-dynamiclib', source, '-o', leaf,
+                            '-Wl,-install_name,@rpath/libleaf.dylib']
+            source.write_text('int leaf(void) { return 1; }\n')
+            subprocess.run([*leaf_command, safe], check=True, capture_output=True)
+            entry = frameworks / 'libentry.dylib'
+            source.write_text('int leaf(void); int entry(void) { return leaf(); }\n')
+            subprocess.run([*clang, safe, '-dynamiclib', source, leaf, '-o', entry,
+                            '-Wl,-install_name,@rpath/libentry.dylib'], check=True, capture_output=True)
+            source.write_text('int entry(void); int main(void) { return entry(); }\n')
+            command = [*clang, safe, source, entry, '-o', executable]
+            subprocess.run(command, check=True, capture_output=True)
+            with self.assertRaisesRegex(ValueError, 'unembedded extension dependency'):
+                apple_consumer.verify_media_extension_closure(executable, frameworks)
+            subprocess.run([*command, '-Wl,-rpath,@executable_path/../../../../Frameworks'],
+                           check=True, capture_output=True)
+            self.assertEqual(apple_consumer.verify_media_extension_closure(executable, frameworks),
+                             {entry, leaf})
+            source.write_text('int leaf(void) { return 1; }\n')
+            subprocess.run(leaf_command, check=True, capture_output=True)
+            with self.assertRaisesRegex(ValueError, 'APP_EXTENSION_SAFE'):
+                apple_consumer.verify_media_extension_closure(executable, frameworks)
+
 
 class InstalledMediaTests(unittest.TestCase):
     def test_mmt_allocation_domain_and_callback_lifetime(self):
@@ -155,9 +199,10 @@ int main() {
         for name in ('mpeg2video', 'h264', 'aac', 'hevc', 'aac_latm'):
             with self.subTest(decoder=name):
                 self.assertIn('decoder ' + name, lines)
-        for name in ('mpeg2video', 'h264', 'hevc'):
+        for name in ('h264', 'hevc'):
             with self.subTest(hardware=name):
                 self.assertIn('hardware ' + name, lines)
+        self.assertNotIn('hardware mpeg2video', lines)
 
 
 if __name__ == '__main__':

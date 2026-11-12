@@ -58,10 +58,10 @@ extern "C" KirinoStatus kirino_demux_open(const KirinoSource *source,
   return kirino_demux_open_with_info(source, config, output, nullptr);
 }
 
-extern "C" KirinoStatus kirino_demux_open_with_info(const KirinoSource *source,
-                                                    const KirinoDemuxConfig *config,
-                                                    KirinoDemux **output,
-                                                    KirinoDemuxOpenInfo *info) {
+namespace {
+KirinoStatus open_demux(const KirinoSource *source, const KirinoDemuxConfig *config,
+                        KirinoDemux **output, KirinoDemuxOpenInfo *info,
+                        std::optional<kirino::demux::TsHevcProbeTarget> probe_target) {
   if (info)
     *info = {};
   if (output)
@@ -71,7 +71,7 @@ extern "C" KirinoStatus kirino_demux_open_with_info(const KirinoSource *source,
     return KIRINO_INVALID_DATA;
   return boundary([&] {
     auto demux = std::make_unique<KirinoDemux>(*source, config);
-    auto status = demux->initialize();
+    auto status = demux->initialize(probe_target);
     if (info) {
       kirino_demux_input_info(demux.get(), &info->input);
       info->selection = demux->selection_info();
@@ -80,6 +80,20 @@ extern "C" KirinoStatus kirino_demux_open_with_info(const KirinoSource *source,
       *output = demux.release();
     return status;
   });
+}
+} // namespace
+
+extern "C" KirinoStatus kirino_demux_open_with_info(const KirinoSource *source,
+                                                    const KirinoDemuxConfig *config,
+                                                    KirinoDemux **output,
+                                                    KirinoDemuxOpenInfo *info) {
+  return open_demux(source, config, output, info, std::nullopt);
+}
+
+KirinoStatus kirino::demux::open_ts_window(const KirinoSource &source,
+                                           const KirinoDemuxConfig &config,
+                                           TsHevcProbeTarget probe_target, KirinoDemux **output) {
+  return open_demux(&source, &config, output, nullptr, probe_target);
 }
 
 extern "C" KirinoStatus kirino_demux_next(KirinoDemux *demux, KirinoPacket **output) {

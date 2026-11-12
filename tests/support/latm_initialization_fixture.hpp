@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace latm_fixture {
@@ -19,7 +20,8 @@ struct Bits {
   }
 };
 
-inline std::vector<uint8_t> silence(bool surround = true) {
+inline std::vector<uint8_t> raw_data_block(bool surround, std::span<const uint8_t> ancillary,
+                                           bool tone) {
   Bits w;
   constexpr std::array<std::array<uint8_t, 2>, 16> order{{{0, 0},
                                                           {1, 0},
@@ -43,15 +45,22 @@ inline std::vector<uint8_t> silence(bool surround = true) {
     if (kind == 1)
       w.write(0, 1);
     for (unsigned channel = 0; channel < (kind == 1 ? 2u : 1u); ++channel) {
-      w.write(0, 8);
+      w.write(tone ? 150 : 0, 8);
       w.write(0, 1);
       w.write(0, 2);
       w.write(0, 1);
-      w.write(0, 6);
+      w.write(tone ? 1 : 0, 6);
+      w.write(0, 1);
+      if (tone) {
+        w.write(1, 4);
+        w.write(1, 5); // Spectral codebook 1, one band.
+        w.write(0, 1); // Zero differential scale factor.
+      }
       w.write(0, 1);
       w.write(0, 1);
       w.write(0, 1);
-      w.write(0, 1);
+      if (tone)
+        w.write(0x10, 5); // Codebook 1 tuple (1, 0, 0, 0).
     }
   };
   if (surround)
@@ -59,11 +68,22 @@ inline std::vector<uint8_t> silence(bool surround = true) {
       element(e[0], e[1]);
   else
     element(1, 0);
+  if (!ancillary.empty()) {
+    w.write(4, 3); // data_stream_element
+    w.write(0, 4);
+    w.write(1, 1); // data_byte_align_flag
+    w.write(uint32_t(ancillary.size()), 8);
+    while (w.count % 8)
+      w.write(0, 1);
+    for (auto byte : ancillary)
+      w.write(byte, 8);
+  }
   w.write(7, 3);
   return w.bytes;
 }
 
-inline std::vector<uint8_t> loas(unsigned configuration = 13, bool same = false, bool crc = true) {
+inline std::vector<uint8_t> loas(unsigned configuration = 13, bool same = false, bool crc = true,
+                                 std::span<const uint8_t> ancillary = {}, bool tone = false) {
   Bits w;
   w.write(same, 1);
   if (!same) {
@@ -102,7 +122,7 @@ inline std::vector<uint8_t> loas(unsigned configuration = 13, bool same = false,
     if (crc)
       w.write(0, 8);
   }
-  const auto raw = silence(configuration == 13);
+  const auto raw = raw_data_block(configuration == 13, ancillary, tone);
   w.write(uint32_t(raw.size()), 8);
   for (auto b : raw)
     w.write(b, 8);

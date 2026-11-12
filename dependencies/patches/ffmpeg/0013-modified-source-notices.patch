@@ -1,7 +1,7 @@
 --- a/libavcodec/aac/aacdec.c
 +++ b/libavcodec/aac/aacdec.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-12. */
 +
  /*
   * Common parts of the AAC decoders
@@ -9,7 +9,7 @@
 --- a/libavcodec/aac/aacdec.h
 +++ b/libavcodec/aac/aacdec.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-12. */
 +
  /*
   * AAC decoder definitions and structures
@@ -22,10 +22,34 @@
  /*
   * AAC decoder
   * Copyright (c) 2005-2006 Oded Shimon ( ods15 ods15 dyndns org )
+--- a/libavcodec/aacps.h
++++ b/libavcodec/aacps.h
+@@ -1,3 +1,5 @@
++/* Modified by the libkirino project: 2026-11-12. */
++
+ /*
+  * MPEG-4 Parametric Stereo definitions and declarations
+  * Copyright (c) 2010 Alex Converse <alex.converse@gmail.com>
+--- a/libavcodec/aacps_common.c
++++ b/libavcodec/aacps_common.c
+@@ -1,3 +1,5 @@
++/* Modified by the libkirino project: 2026-11-12. */
++
+ /*
+  * Functions common to fixed/float MPEG-4 Parametric Stereo decoding
+  * Copyright (c) 2010 Alex Converse <alex.converse@gmail.com>
+--- a/libavcodec/aacsbr_template.c
++++ b/libavcodec/aacsbr_template.c
+@@ -1,3 +1,5 @@
++/* Modified by the libkirino project: 2026-11-12. */
++
+ /*
+  * AAC Spectral Band Replication decoding functions
+  * Copyright (c) 2008-2009 Robert Swain ( rob opendot cl )
 --- a/libavcodec/avcodec.h
 +++ b/libavcodec/avcodec.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-12. */
 +
  /*
   * copyright (c) 2001 Fabrice Bellard
@@ -158,6 +182,14 @@
  /*
   * AVCodecParser prototypes and definitions
   * Copyright (c) 2003 Fabrice Bellard
+--- a/libavcodec/sbr.h
++++ b/libavcodec/sbr.h
+@@ -1,3 +1,5 @@
++/* Modified by the libkirino project: 2026-11-12. */
++
+ /*
+  * Spectral Band Replication definitions and structures
+  * Copyright (c) 2008-2009 Robert Swain ( rob opendot cl )
 --- a/libavcodec/videotoolbox.c
 +++ b/libavcodec/videotoolbox.c
 @@ -1,3 +1,5 @@
@@ -273,7 +305,7 @@
 --- a/libavutil/frame.h
 +++ b/libavutil/frame.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-12. */
 +
  /*
   * This file is part of FFmpeg.
@@ -297,7 +329,7 @@
 --- a/libavutil/side_data.c
 +++ b/libavutil/side_data.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-12. */
 +
  /*
   * This file is part of FFmpeg.

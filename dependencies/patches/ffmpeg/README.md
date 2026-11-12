@@ -15,6 +15,7 @@
 | [0009-latm-full-configuration-change](0009-latm-full-configuration-change.patch) | LATMのAudioSpecificConfigの符号化ビットを比較し、内容が異なる場合にデコーダーを再構成します。 |
 | [0010-latm-dual-mono](0010-latm-dual-mono.patch) | AAC-LATMの各フレームにデュアルモノの選択を適用します。 |
 | [0011-yadif-window-textures-single-command](0011-yadif-window-textures-single-command.patch) | YADIFが参照する入力フレームのテクスチャを保持し、出力フィールドごとにMetalコマンドを1回送ります。 |
+| [0012-aac-restart-state](0012-aac-restart-state.patch) | AACの再開時に、SBRとパラメトリックステレオの準備状態をフレームの付加データで通知します。 |
 | [0013-modified-source-notices](0013-modified-source-notices.patch) | 変更対象のFFmpegソースファイルに日付入りの変更告知を付けます。 |
 
 文字スーパーの識別はARIB TR-B14 Version 6.7-E1（Volume 2 fascicle 3 Part 1、4.2.8.1節・4.2.8.5節）とARIB STD-B24 Version 6.4-E1（Volume 3、5.1節・5.2節）を参照します。AACのマルチチャンネル音声に用いるDSEとPCEの対応はARIB STD-B32 Version 3.5（Part 2、6.2.3節）に基づきます。  

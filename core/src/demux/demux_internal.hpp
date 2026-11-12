@@ -18,6 +18,7 @@ extern "C" {
 #include <chrono>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace kirino::analysis {
@@ -26,11 +27,21 @@ struct Budget;
 } // namespace kirino::analysis
 
 namespace kirino::demux {
+struct TsHevcProbeTarget {
+  uint16_t pid;
+};
+
+KirinoStatus open_ts_window(const KirinoSource &, const KirinoDemuxConfig &, TsHevcProbeTarget,
+                            KirinoDemux **);
 inline constexpr uint64_t default_prepare_bytes = 16 * 1024 * 1024;
 inline constexpr uint32_t default_prepare_milliseconds = 5000;
 
+inline uint64_t byte_seek_preroll(uint64_t recovery_bytes) {
+  return std::min<uint64_t>(4 * 1024 * 1024, recovery_bytes / 2);
+}
+
 inline uint64_t byte_seek_begin(uint64_t requested, uint64_t recovery_bytes) {
-  const auto back = std::min<uint64_t>(4 * 1024 * 1024, recovery_bytes / 2);
+  const auto back = byte_seek_preroll(recovery_bytes);
   return requested > back ? requested - back : 0;
 }
 struct HeaderInspection;
@@ -194,7 +205,7 @@ struct KirinoDemux {
   void invalidate_runs(KirinoDemuxRunEndReason);
   explicit KirinoDemux(const KirinoSource &, const KirinoDemuxConfig *);
   ~KirinoDemux();
-  KirinoStatus initialize();
+  KirinoStatus initialize(std::optional<kirino::demux::TsHevcProbeTarget> = std::nullopt);
   KirinoStatus next(KirinoPacket **);
   KirinoStatus read_packet(KirinoPacket **);
   KirinoStatus seek(KirinoTime, KirinoTime *, uint32_t lookup_milliseconds = 0);

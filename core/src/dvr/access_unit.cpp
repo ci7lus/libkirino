@@ -2,7 +2,6 @@
 #include "access_unit.hpp"
 #include "transport/pes_timestamp.hpp"
 #include <algorithm>
-#include <vector>
 
 namespace kirino::dvr {
 std::optional<uint32_t> BitReader::read(unsigned n) {
@@ -41,19 +40,28 @@ std::optional<uint32_t> BitReader::ue() {
 }
 
 namespace {
-std::vector<uint8_t> rbsp(std::span<const uint8_t> nal) {
-  std::vector<uint8_t> bytes;
-  unsigned zeros = 0;
-  for (auto b : nal.subspan(1)) {
-    if (zeros >= 2 && b == 3) {
-      zeros = 0;
-      continue;
+class AVCPrefix {
+  // Three unsigned Exp-Golomb values fit in 189 bits with at most 31 leading zeros each.
+  std::array<uint8_t, 24> bytes_{};
+  size_t size_ = 0;
+
+public:
+  explicit AVCPrefix(std::span<const uint8_t> nal) {
+    unsigned zeros = 0;
+    for (auto byte : nal.subspan(1)) {
+      if (size_ == bytes_.size())
+        break;
+      if (zeros >= 2 && byte == 3) {
+        zeros = 0;
+        continue;
+      }
+      bytes_[size_++] = byte;
+      zeros = byte == 0 ? zeros + 1 : 0;
     }
-    bytes.push_back(b);
-    zeros = b == 0 ? zeros + 1 : 0;
   }
-  return bytes;
-}
+
+  BitReader reader() const { return BitReader(std::span(bytes_).first(size_)); }
+};
 
 bool valid_pce(std::span<const uint8_t> frame) {
   BitReader r(frame);
@@ -80,6 +88,35 @@ bool valid_pce(std::span<const uint8_t> frame) {
   return comment && r.skip(*comment * 8);
 }
 } // namespace
+
+std::optional<uint32_t> avc_sps_id(std::span<const uint8_t> nal) {
+  if (nal.empty() || (nal.front() & 31) != 7)
+    return {};
+  const AVCPrefix prefix(nal);
+  auto bits = prefix.reader();
+  const auto id = bits.skip(24) ? bits.ue() : std::nullopt;
+  return id && *id < 32 ? id : std::nullopt;
+}
+
+std::optional<AVCPictureParameterSet> avc_pps_reference(std::span<const uint8_t> nal) {
+  if (nal.empty() || (nal.front() & 31) != 8)
+    return {};
+  const AVCPrefix prefix(nal);
+  auto bits = prefix.reader();
+  const auto id = bits.ue(), sequence = bits.ue();
+  if (!id || !sequence || *id >= 256 || *sequence >= 32)
+    return {};
+  return AVCPictureParameterSet{*id, *sequence};
+}
+
+std::optional<uint32_t> avc_slice_pps_id(std::span<const uint8_t> nal) {
+  if (nal.empty() || ((nal.front() & 31) != 1 && (nal.front() & 31) != 5))
+    return {};
+  const AVCPrefix prefix(nal);
+  auto bits = prefix.reader();
+  const auto first_macroblock = bits.ue(), type = bits.ue(), id = bits.ue();
+  return first_macroblock && type && *type <= 9 && id && *id < 256 ? id : std::nullopt;
+}
 
 std::optional<AACFrameProbe::Header> AACFrameProbe::parse(std::span<const uint8_t> bytes) {
   if (bytes.size() < 7 || bytes[0] != 0xff || (bytes[1] & 0xf6) != 0xf0 ||
@@ -193,26 +230,19 @@ AccessProof CodecProbe::inspect(uint8_t type, std::span<const uint8_t> bytes, ui
       if (nal[0] == 0 && nal.size() >= 3 && ((nal[2] >> 3) & 7) == 1 && sequence_)
         proof = {true, *sequence_};
     } else if (type == 0x1b && !nal.empty()) {
-      auto data = rbsp(nal);
-      BitReader r(data);
       switch (nal[0] & 31) {
       case 7: {
-        if (!r.skip(24))
-          break;
-        auto id = r.ue();
-        if (id && *id < sps_.size())
+        if (const auto id = avc_sps_id(nal))
           sps_[*id] = {true, 0, context};
         break;
       }
       case 8: {
-        auto id = r.ue(), parent = r.ue();
-        if (id && parent && *id < pps_.size() && *parent < sps_.size())
-          pps_[*id] = {true, *parent, context};
+        if (const auto pps = avc_pps_reference(nal))
+          pps_[pps->id] = {true, pps->sequence_id, context};
         break;
       }
       case 5: {
-        auto first = r.ue(), slice = r.ue(), id = r.ue();
-        if (first && slice && id && *slice <= 9 && *id < pps_.size()) {
+        if (const auto id = avc_slice_pps_id(nal)) {
           const auto &pps = pps_[*id];
           if (pps.present && sps_[pps.parent].present)
             proof = {true, std::min(pps.offset, sps_[pps.parent].offset)};

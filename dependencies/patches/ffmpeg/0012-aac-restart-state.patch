@@ -1,0 +1,270 @@
+--- a/libavcodec/aac/aacdec.c
++++ b/libavcodec/aac/aacdec.c
+@@ -2192,6 +2192,8 @@
+ {
+     int i, type;
+     void (*imdct_and_window)(AACDecContext *ac, SingleChannelElement *sce);
++
++    ac->restart_seen = ac->restart_missing = 0;
+     switch (ac->oc[1].m4ac.object_type) {
+     case AOT_ER_AAC_LD:
+         imdct_and_window = ac->dsp.imdct_and_windowing_ld;
+@@ -2552,6 +2554,18 @@
+     }
+ 
+     if (samples) {
++        if (avctx->export_side_data & AV_CODEC_EXPORT_DATA_AAC_ELEMENTS) {
++            AVFrameSideData *state = av_frame_new_side_data(
++                ac->frame, AV_FRAME_DATA_AAC_RESTART_STATE, 2);
++            if (!state)
++                return AVERROR(ENOMEM);
++            state->data[0] = 1;
++            state->data[1] = ac->restart_seen & ~ac->restart_missing;
++            if (ac->oc[1].m4ac.sbr == 1)
++                state->data[1] |= AV_AAC_RESTART_EXPECT_SBR;
++            if (ac->oc[1].m4ac.ps == 1)
++                state->data[1] |= AV_AAC_RESTART_EXPECT_PS;
++        }
+         if (ac->nb_element_records) {
+             err = export_elements(ac, gb, payload_alignment);
+             if (err < 0)
+--- a/libavcodec/aac/aacdec.h
++++ b/libavcodec/aac/aacdec.h
+@@ -602,6 +602,7 @@
+     } *element_records;
+     unsigned element_records_size;
+     unsigned nb_element_records;
++    uint8_t restart_seen, restart_missing;
+ };
+ 
+ #if defined(USE_FIXED) && USE_FIXED
+--- a/libavcodec/aacps.h
++++ b/libavcodec/aacps.h
+@@ -66,7 +66,17 @@
+     int8_t opd_par[PS_MAX_NUM_ENV][PS_MAX_NR_IIDICC]; ///< Overall Phase Difference Parameters
+     int    is34bands;
+     int    is34bands_old;
++    uint8_t restart_iid, restart_icc, restart_phase, restart_ipd, restart_opd;
+ } PSCommonContext;
++
++static inline int ff_ps_restart_ready(const PSCommonContext *ps)
++{
++    return ps->start &&
++           (!ps->enable_iid || ps->restart_iid) &&
++           (!ps->enable_icc || ps->restart_icc) &&
++           (!ps->enable_ext || (ps->restart_phase &&
++                                (!ps->enable_ipdopd || (ps->restart_ipd && ps->restart_opd))));
++}
+ 
+ typedef struct PSContext {
+     PSCommonContext common;
+--- a/libavcodec/aacps_common.c
++++ b/libavcodec/aacps_common.c
+@@ -117,12 +117,17 @@
+     if (ps_extension_id)
+         return 0;
+ 
++    ps->restart_phase = 1;
+     ps->enable_ipdopd = get_bits1(gb);
+     if (ps->enable_ipdopd) {
+         for (e = 0; e < ps->num_env; e++) {
+             int dt = get_bits1(gb);
++            if (!dt)
++                ps->restart_ipd = 1;
+             read_ipdopd_data(NULL, gb, ps, ps->ipd_par, dt ? huff_ipd_dt : huff_ipd_df, e, dt);
+             dt = get_bits1(gb);
++            if (!dt)
++                ps->restart_opd = 1;
+             read_ipdopd_data(NULL, gb, ps, ps->opd_par, dt ? huff_opd_dt : huff_opd_df, e, dt);
+         }
+     }
+@@ -141,6 +146,8 @@
+ 
+     header = get_bits1(gb);
+     if (header) {     //enable_ps_header
++        int old_enable_iid = ps->enable_iid, old_nr_iid = ps->nr_iid_par, old_iid_quant = ps->iid_quant;
++        int old_enable_icc = ps->enable_icc, old_nr_icc = ps->nr_icc_par, old_enable_ext = ps->enable_ext;
+         ps->enable_iid = get_bits1(gb);
+         if (ps->enable_iid) {
+             int iid_mode = get_bits(gb, 3);
+@@ -164,6 +171,15 @@
+             ps->nr_icc_par = nr_iidicc_par_tab[ps->icc_mode];
+         }
+         ps->enable_ext = get_bits1(gb);
++        if (!ps->start || old_enable_iid != ps->enable_iid || old_nr_iid != ps->nr_iid_par ||
++            old_iid_quant != ps->iid_quant) {
++            ps->restart_iid = 0;
++            ps->restart_ipd = ps->restart_opd = 0;
++        }
++        if (!ps->start || old_enable_icc != ps->enable_icc || old_nr_icc != ps->nr_icc_par)
++            ps->restart_icc = 0;
++        if (!ps->start || old_enable_ext != ps->enable_ext)
++            ps->restart_phase = ps->restart_ipd = ps->restart_opd = 0;
+     }
+ 
+     ps->frame_class = get_bits1(gb);
+@@ -186,6 +202,8 @@
+     if (ps->enable_iid) {
+         for (e = 0; e < ps->num_env; e++) {
+             int dt = get_bits1(gb);
++            if (!dt)
++                ps->restart_iid = 1;
+             if (read_iid_data(logctx, gb, ps, ps->iid_par, huff_iid[2*dt+ps->iid_quant], e, dt))
+                 goto err;
+         }
+@@ -195,6 +213,8 @@
+     if (ps->enable_icc)
+         for (e = 0; e < ps->num_env; e++) {
+             int dt = get_bits1(gb);
++            if (!dt)
++                ps->restart_icc = 1;
+             if (read_icc_data(logctx, gb, ps, ps->icc_par, dt ? huff_icc_dt : huff_icc_df, e, dt))
+                 goto err;
+         }
+--- a/libavcodec/aacsbr_template.c
++++ b/libavcodec/aacsbr_template.c
+@@ -59,6 +59,8 @@
+     sbr->start = 0;
+     sbr->usac = 0;
+     sbr->ready_for_dequant = 0;
++    sbr->data[0].restart_env = sbr->data[1].restart_env = 0;
++    sbr->data[0].restart_noise = sbr->data[1].restart_noise = 0;
+     // Init defaults used in pure upsampling mode
+     sbr->kx[1] = 32; //Typo in spec, kx' inits to 32
+     sbr->m[1] = 0;
+@@ -225,8 +227,11 @@
+     }
+ 
+     // Check if spectrum parameters changed
+-    if (memcmp(&old_spectrum_params, &sbr->spectrum_params, sizeof(SpectrumParameters)))
++    if (memcmp(&old_spectrum_params, &sbr->spectrum_params, sizeof(SpectrumParameters))) {
+         sbr->reset = 1;
++        sbr->data[0].restart_env = sbr->data[1].restart_env = 0;
++        sbr->data[0].restart_noise = sbr->data[1].restart_noise = 0;
++    }
+ 
+     if (bs_header_extra_2) {
+         sbr->bs_limiter_bands  = get_bits(gb, 2);
+@@ -895,6 +900,7 @@
+                 }
+             }
+         } else {
++            ch_data->restart_env = 1;
+             ch_data->env_facs_q[i + 1][0] = delta * get_bits(gb, bits); // bs_env_start_value_balance
+             for (j = 1; j < sbr->n[ch_data->bs_freq_res[i + 1]]; j++) {
+                 ch_data->env_facs_q[i + 1][j] = ch_data->env_facs_q[i + 1][j - 1] + delta * get_vlc2(gb, f_huff, 9, 3);
+@@ -945,6 +951,7 @@
+                 }
+             }
+         } else {
++            ch_data->restart_noise = 1;
+             ch_data->noise_facs_q[i + 1][0] = delta * get_bits(gb, 5); // bs_noise_start_value_balance or bs_noise_start_value_level
+             for (j = 1; j < sbr->n_q; j++) {
+                 ch_data->noise_facs_q[i + 1][j] = ch_data->noise_facs_q[i + 1][j - 1] + delta * get_vlc2(gb, f_huff, 9, 3);
+@@ -973,7 +980,15 @@
+             skip_bits_long(gb, *num_bits_left); // bs_fill_bits
+             *num_bits_left = 0;
+         } else {
+-            *num_bits_left -= ff_ps_read_data(ac->avctx, gb, &sbr->ps.common, *num_bits_left);
++            sbr->restart_ps_present = 1;
++            if (!sbr->ps.common.start && !show_bits1(gb)) {
++                // Without PS configuration the length of a headerless PS
++                // payload is unknown. Do not parse it as more extensions.
++                skip_bits_long(gb, *num_bits_left);
++                *num_bits_left = 0;
++            } else {
++                *num_bits_left -= ff_ps_read_data(ac->avctx, gb, &sbr->ps.common, *num_bits_left);
++            }
+             ac->avctx->profile = AV_PROFILE_AAC_HE_V2;
+             // ensure the warning is not printed if PS extension is present
+             ac->warned_he_aac_mono = 1;
+@@ -1757,7 +1772,19 @@
+                          (const INTFLOAT (*)[40][2]) sbr->X_low, ch, numTimeSlots);
+     }
+ 
++    if (id_aac != TYPE_LFE) {
++        ac->restart_seen |= AV_AAC_RESTART_SBR_READY;
++        for (ch = 0; ch < nch; ch++)
++            if (!sbr->start || !sbr->data[ch].restart_env || !sbr->data[ch].restart_noise)
++                ac->restart_missing |= AV_AAC_RESTART_SBR_READY;
++    }
++
+     if (ac->oc[1].m4ac.ps == 1) {
++        ac->restart_seen |= AV_AAC_RESTART_PS_READY;
++        if (sbr->restart_ps_present)
++            ac->restart_seen |= AV_AAC_RESTART_PS_PRESENT;
++        if (!ff_ps_restart_ready(&sbr->ps.common))
++            ac->restart_missing |= AV_AAC_RESTART_PS_READY;
+         if (sbr->ps.common.start) {
+             AAC_RENAME(ff_ps_apply)(&sbr->ps, sbr->X[0], sbr->X[1], sbr->kx[1] + sbr->m[1]);
+         } else {
+--- a/libavcodec/avcodec.h
++++ b/libavcodec/avcodec.h
+@@ -412,7 +412,8 @@
+ /**
+  * Decoding only.
+  * Export the data stream and program config elements of each decoded AAC
+- * raw_data_block through AV_FRAME_DATA_AAC_ELEMENTS frame side data.
++ * raw_data_block through AV_FRAME_DATA_AAC_ELEMENTS frame side data,
++ * and AAC decoder state through AV_FRAME_DATA_AAC_RESTART_STATE.
+  */
+ #define AV_CODEC_EXPORT_DATA_AAC_ELEMENTS (1 << 5)
+ 
+--- a/libavcodec/sbr.h
++++ b/libavcodec/sbr.h
+@@ -75,6 +75,7 @@
+     uint8_t            bs_invf_mode[2][5];
+     uint8_t            bs_add_harmonic[48];
+     unsigned           bs_amp_res;
++    uint8_t            restart_env, restart_noise;
+     /** @} */
+ 
+     /**
+@@ -172,6 +173,7 @@
+     AAC_SIGNE          n_master;
+     SBRData            data[2];
+     PSContext          ps;
++    uint8_t            restart_ps_present;
+     ///N_Low and N_High respectively, the number of frequency bands for low and high resolution
+     AAC_SIGNE          n[2];
+     ///Number of noise floor bands
+--- a/libavutil/frame.h
++++ b/libavutil/frame.h
+@@ -315,7 +315,27 @@
+      * object_type and ends after the comment field bytes.
+      */
+     AV_FRAME_DATA_AAC_ELEMENTS,
++
++    /**
++     * Decoder state for the AAC raw_data_block that produced this frame.
++     * Two bytes: u8 version (1), then u8 flags (AV_AAC_RESTART_*).
++     * READY describes state used for this output block, and requires
++     * initialized configuration and differential parameters on each
++     * participating non-LFE output element. PS_PRESENT identifies a PS
++     * extension that this decoder has seen in the current channel element.
++     * EXPECT_PS indicates that the decoder selected the PS output
++     * path, which can precede actual PS signalling for implicit SBR.
++     * This side data does not guarantee filterbank settling or that
++     * the state was acquired after a decoder flush.
++     */
++    AV_FRAME_DATA_AAC_RESTART_STATE,
+ };
++
++#define AV_AAC_RESTART_EXPECT_SBR  (1 << 0)
++#define AV_AAC_RESTART_SBR_READY   (1 << 1)
++#define AV_AAC_RESTART_EXPECT_PS   (1 << 2)
++#define AV_AAC_RESTART_PS_READY    (1 << 3)
++#define AV_AAC_RESTART_PS_PRESENT  (1 << 4)
+ 
+ enum AVActiveFormatDescription {
+     AV_AFD_SAME         = 8,
+--- a/libavutil/side_data.c
++++ b/libavutil/side_data.c
+@@ -63,6 +63,7 @@
+     [AV_FRAME_DATA_IAMF_RECON_GAIN_INFO_PARAM]  = { "IAMF Recon Gain Info Parameter Data" },
+     [AV_FRAME_DATA_RAW_COLOR_PARAMS]            = { "RAW camera color parameters",                  AV_SIDE_DATA_PROP_GLOBAL | AV_SIDE_DATA_PROP_COLOR_DEPENDENT },
+     [AV_FRAME_DATA_AAC_ELEMENTS]                = { "AAC data stream and program config elements",  AV_SIDE_DATA_PROP_CHANNEL_DEPENDENT },
++    [AV_FRAME_DATA_AAC_RESTART_STATE]           = { "AAC decoder restart state", AV_SIDE_DATA_PROP_CHANNEL_DEPENDENT },
+ };
+ 
+ const AVSideDataDescriptor *av_frame_side_data_desc(enum AVFrameSideDataType type)

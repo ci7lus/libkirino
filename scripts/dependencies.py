@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ DESTINATIONS = {
     'ios-arm64': ('iphoneos', 'arm64-apple-ios18.4', '18.4'),
     'ios-simulator-arm64': ('iphonesimulator', 'arm64-apple-ios18.4-simulator', '18.4'),
 }
+APP_EXTENSION_FLAG = '-fapplication-extension'
 
 
 def digest(path):
@@ -106,8 +108,11 @@ def build(args):
     if version < (3, 28):
         raise ValueError('CMake >= 3.28 is required; put a recent cmake on PATH before building')
     sdkpath = output('xcrun', '--sdk', sdk, '--show-sdk-path')
-    prefix = (args.prefix or ROOT / '.local/prefix' / args.destination).resolve()
-    default = (ROOT / '.local/prefix' / args.destination).resolve()
+    prefix_root = ROOT / '.local/prefix'
+    if args.app_extension:
+        prefix_root /= 'media-extension'
+    default = (prefix_root / args.destination).resolve()
+    prefix = (args.prefix or default).resolve()
     if args.command == 'rebuild' and (prefix == default or default in prefix.parents):
         raise ValueError('rebuild requires a separate prefix, outside the default prefix')
     compiler = output('xcrun', '--sdk', sdk, '--find', 'clang')
@@ -127,6 +132,8 @@ def build(args):
                 'compiler': output(compiler, '--version'), 'strip': strip,
                 'metal': metal, 'metallib': metallib, 'metal_target': metal_target,
                 'cmake': cmake_version, 'builder': digest(Path(__file__))}
+    if args.app_extension:
+        identity['application_extension_safe'] = True
     sources = {}
     if args.command == 'rebuild':
         for name in lock['dependencies']:
@@ -154,10 +161,19 @@ def build(args):
             sources[name] = source_for(name, dep)
     prefix.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=prefix.name + '-stage-', dir=prefix.parent))
-    buildroot = ROOT / '.local/build/dependencies' / args.destination / prefix.name
+    buildroot = ROOT / '.local/build/dependencies' / args.destination
+    if args.app_extension:
+        buildroot /= 'media-extension'
+    buildroot /= prefix.name
     buildroot.mkdir(parents=True, exist_ok=True)
     log = buildroot / 'build.log'
     flags = f'-target {target} -isysroot {sdkpath}'
+    extension_flags = []
+    if args.app_extension:
+        flags += ' ' + APP_EXTENSION_FLAG
+        extension_flags = [f'-DCMAKE_{language}_FLAGS={APP_EXTENSION_FLAG}'
+                           for language in ('C', 'CXX', 'OBJC', 'OBJCXX')]
+    metal_cache = shlex.quote(str(buildroot / 'metal-module-cache'))
     env = os.environ.copy()
     # Never pick up Homebrew libraries/headers through the caller's build environment.
     for key in ('CPATH', 'LIBRARY_PATH', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'PKG_CONFIG_PATH'):
@@ -169,7 +185,8 @@ def build(args):
         cmd = [sources['ffmpeg'] / 'configure', *dep['configure'], f'--prefix={stage}',
                '--arch=aarch64', '--target-os=darwin', '--enable-cross-compile',
                f'--cc={compiler}', f'--strip={strip}', f'--sysroot={sdkpath}',
-               f'--metalcc={metal} -target {metal_target}', f'--metallib={metallib}',
+               f'--metalcc={metal} -target {metal_target} -fmodules-cache-path={metal_cache}',
+               f'--metallib={metallib}',
                f'--extra-cflags={flags}', f'--extra-ldflags={flags}']
         run(cmd, ff, log, env)
         config = (ff / 'config.h').read_text()
@@ -187,6 +204,7 @@ def build(args):
             cc = buildroot / name
             cmd = ['cmake', '-S', sources[name], '-B', cc, '-G', 'Ninja',
                    *lock['dependencies'][name]['configure'],
+                   *extension_flags,
                    f'-DCMAKE_INSTALL_PREFIX={stage}', f'-DCMAKE_PREFIX_PATH={stage}',
                    f'-DCMAKE_FIND_ROOT_PATH={stage}',
                    '-DCMAKE_OSX_ARCHITECTURES=arm64',
@@ -230,6 +248,10 @@ def build(args):
                         'aribcaption', 'aribtlv', 'png16', 'plutovg', 'plutosvg'):
             if not (stage / 'lib' / f'lib{library}.dylib').exists():
                 raise ValueError(f'missing shared library: {library}')
+        if args.app_extension:
+            for library in sorted({file.resolve() for file in (stage / 'lib').glob('*.dylib')}):
+                if 'APP_EXTENSION_SAFE' not in output('otool', '-hv', library).split():
+                    raise ValueError(f'library lacks APP_EXTENSION_SAFE: {library.name}')
         files = [{'path': str(f.relative_to(stage)), 'size': f.stat().st_size, 'sha256': digest(f)}
                  for f in sorted(stage.rglob('*')) if f.is_file()]
         record = {'identity': identity, 'files': files, 'local_build_log': str(log),
@@ -259,9 +281,13 @@ def main():
         p.add_argument('--work-source', type=Path, required=command == 'rebuild')
         p.add_argument('--jobs', type=int, default=min(os.cpu_count() or 2, 8))
         p.add_argument('--verify', action='store_true', help='verify all installed hashes on reuse')
+        p.add_argument('--app-extension', action='store_true',
+                       help='build macOS libraries with app-extension-safe compiler and linker flags')
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error('--jobs must be positive')
+    if args.app_extension and args.destination != 'macos-arm64':
+        parser.error('--app-extension requires macos-arm64')
     try:
         build(args)
     except (ValueError, OSError, subprocess.SubprocessError) as error:

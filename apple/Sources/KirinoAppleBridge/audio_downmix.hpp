@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
+#include "KirinoFrameBridge.h"
 #include "decode/multichannel_audio.hpp"
 #include <cmath>
 #include <cstring>
@@ -15,4 +16,7 @@ namespace kirino::apple {
 // (FL FR FC LFE SL SR, or FL FR), clipped to full scale, nonfinite as zero.
 KirinoStatus downmix_pcm(const AVFrame *, const KirinoFrameView &, const KirinoAudioMix &,
                          kirino::decode::MixTarget, std::vector<float> &out);
+KirinoStatus copy_audio_sample(const KirinoFrame *, KirinoAppleAudioOutput,
+                               const KirinoAudioMix *proven_mix, CMSampleBufferRef *,
+                               KirinoAppleFailureDetail *);
 } // namespace kirino::apple

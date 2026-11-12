@@ -67,3 +67,17 @@ swift test --package-path apple --scratch-path .local/build/apple \
 ctest --test-dir .local/build/core --output-on-failure
 swift test --package-path apple --scratch-path .local/build/apple
 ```
+
+## Finderで録画を開く
+
+Apple SiliconのMacでKirinoTestのMediaExtensionを使うには、フォーマットリーダー用のエンタイトルメントと、`io.github.ci7lus.libkirino.test.formatreader`用の開発プロファイルが必要です。`KIRINO_DEVELOPMENT_TEAM`にTeam ID、`KIRINO_FORMAT_READER_PROFILE`にインストール済みのプロファイル名を設定してください。
+
+```sh
+python3 scripts/dependencies.py build --destination macos-arm64 --app-extension --verify
+python3 scripts/apple_consumer.py build --destination macos-arm64 --media-extension \
+  --configuration Release --deps-prefix .local/prefix/media-extension/macos-arm64 \
+  --development-team "$KIRINO_DEVELOPMENT_TEAM" \
+  --media-extension-profile "$KIRINO_FORMAT_READER_PROFILE"
+```
+
+生成したKirinoTest.appを開き、システム設定でKirinoFormatReaderとKirinoTransportPreviewを有効にします。Finderでローカルの録画を選択し、スペースキーで開きます。配布用SDKの作成はSDKリリース手順を参照してください。

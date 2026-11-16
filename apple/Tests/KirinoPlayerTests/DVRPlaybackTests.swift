@@ -332,7 +332,7 @@ final class DVRPlaybackTests: XCTestCase, @unchecked Sendable {
     let frozen = await h.session.presentationInformation()
     XCTAssertTrue(frozen.frozen)
     XCTAssertNotNil(frozen.identity)
-    XCTAssertGreaterThan(snapshot.retainedEnd, before.native.pes_offset)
+    XCTAssertGreaterThan(snapshot.retainedEnd, before.native.ts.pes_offset)
     XCTAssertTrue(snapshot.window == .active || snapshot.window == .sealed)
     let result = try await h.session.seekDVR(to: try XCTUnwrap(snapshot.ranges.first?.begin))
     XCTAssertEqual(result.actual.sourceID, before.sourceID)

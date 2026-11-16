@@ -249,8 +249,8 @@ void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint
   position.index_revision = ++revision_;
   position.transport = KIRINO_DVR_TRANSPORT_TS;
   position.timescale = 90000;
-  position.pts90k = *pts;
-  position.pes_offset = pes.offset;
+  position.ts.pts90k = *pts;
+  position.ts.pes_offset = pes.offset;
   points_.push_back({position, uint16_t(0), pid, pes.offset, end, *pes.pts, bootstrap,
                      track.type == 2 || track.type == 0x1b,
                      std::any_of(program.tracks.begin(), program.tracks.end(),
@@ -372,7 +372,7 @@ void TransportIndex::observe(std::span<const uint8_t> packet, uint64_t offset, u
 size_t TransportIndex::visit_ranges(uint64_t begin, uint64_t end_offset, void *context,
                                     void (*emit)(void *, const KirinoDVRRange &)) const {
   auto eligible = [&](const AccessPoint &p) {
-    return p.has_bootstrap(begin, end_offset) && p.position.pts90k != INT64_MAX;
+    return p.has_bootstrap(begin, end_offset) && p.position.ts.pts90k != INT64_MAX;
   };
   auto same = [](const AccessPoint &a, const AccessPoint &b) {
     return a.position.service.value == b.position.service.value &&
@@ -387,15 +387,15 @@ size_t TransportIndex::visit_ranges(uint64_t begin, uint64_t end_offset, void *c
         }))
       continue;
     KirinoDVRRange range{first->position, first->position};
-    ++range.end.pts90k;
+    ++range.end.ts.pts90k;
     for (auto point = std::next(first); point != points_.end(); ++point) {
       if (!eligible(*point) || !same(*point, *first))
         continue;
-      if (point->playback_accessible() && point->position.pts90k < range.begin.pts90k)
+      if (point->playback_accessible() && point->position.ts.pts90k < range.begin.ts.pts90k)
         range.begin = point->position;
-      if (point->position.pts90k >= range.end.pts90k) {
+      if (point->position.ts.pts90k >= range.end.ts.pts90k) {
         range.end = point->position;
-        ++range.end.pts90k;
+        ++range.end.ts.pts90k;
       }
     }
     if (emit)
@@ -428,8 +428,8 @@ const AccessPoint *TransportIndex::find(const KirinoDVRPosition &pos) const {
     if (p.position.dvr_id == pos.dvr_id && p.position.source.value == pos.source.value &&
         p.position.service.value == pos.service.value &&
         p.position.service.source.value == pos.service.source.value &&
-        p.position.timeline_epoch == pos.timeline_epoch && p.position.pts90k == pos.pts90k &&
-        p.pes_offset == pos.pes_offset)
+        p.position.timeline_epoch == pos.timeline_epoch && p.position.ts.pts90k == pos.ts.pts90k &&
+        p.pes_offset == pos.ts.pes_offset)
       return &p;
   return nullptr;
 }
@@ -441,8 +441,8 @@ const AccessPoint *TransportIndex::access_point(const KirinoDVRPosition &pos, ui
     return nullptr;
   for (const auto &p : points_)
     if (p.playback_accessible() && p.position.service.value == pos.service.value &&
-        p.position.timeline_epoch == pos.timeline_epoch && p.position.pts90k <= pos.pts90k &&
-        p.has_bootstrap(begin, end) && (!best || p.position.pts90k > best->position.pts90k))
+        p.position.timeline_epoch == pos.timeline_epoch && p.position.ts.pts90k <= pos.ts.pts90k &&
+        p.has_bootstrap(begin, end) && (!best || p.position.ts.pts90k > best->position.ts.pts90k))
       best = &p;
   return best;
 }
@@ -472,7 +472,7 @@ std::optional<EntryPoint> TransportIndex::entry(const KirinoDVRPosition &pos, ui
                               rap->bootstrap->pcr_offset,
                               rap->bootstrap->raw_pcr,
                               rap->bootstrap->expanded_pcr,
-                              pos.pts90k,
+                              pos.ts.pts90k,
                               rap->ts_service_id,
                               KIRINO_DVR_TRANSPORT_TS,
                               {}};
@@ -482,8 +482,8 @@ std::optional<EntryPoint> TransportIndex::entry(const KirinoDVRPosition &pos, ui
 bool TransportIndex::observed_from(const KirinoDVRPosition &p, uint64_t end) const {
   for (const auto &point : points_)
     if (point.position.service.value == p.service.value &&
-        point.position.timeline_epoch == p.timeline_epoch && point.position.pts90k >= p.pts90k &&
-        point.end_offset <= end)
+        point.position.timeline_epoch == p.timeline_epoch &&
+        point.position.ts.pts90k >= p.ts.pts90k && point.end_offset <= end)
       return true;
   return false;
 }
@@ -521,9 +521,9 @@ TransportIndex::selected_edge(const KirinoDVRPlaybackSelection &selection, uint6
       if (p.position.service.value == selection.scope.service.value &&
           p.position.timeline_epoch == selection.scope.timeline_epoch && p.pid == pid &&
           p.video == video && p.has_bootstrap(begin, end)) {
-        if (p.random_access() && (!first || p.position.pts90k < first->position.pts90k))
+        if (p.random_access() && (!first || p.position.ts.pts90k < first->position.ts.pts90k))
           first = &p;
-        if (!last || p.position.pts90k > last->position.pts90k)
+        if (!last || p.position.ts.pts90k > last->position.ts.pts90k)
           last = &p;
       }
     if (!first || !last)
@@ -531,9 +531,9 @@ TransportIndex::selected_edge(const KirinoDVRPlaybackSelection &selection, uint6
     if (!result)
       result = std::pair{first->position, last->position};
     else {
-      if (first->position.pts90k > result->first.pts90k)
+      if (first->position.ts.pts90k > result->first.ts.pts90k)
         result->first = first->position;
-      if (last->position.pts90k < result->second.pts90k)
+      if (last->position.ts.pts90k < result->second.ts.pts90k)
         result->second = last->position;
     }
     return true;
@@ -541,7 +541,7 @@ TransportIndex::selected_edge(const KirinoDVRPlaybackSelection &selection, uint6
   if ((selection.has_video && !include(selection.video_pid, true)) ||
       (selection.has_audio && !include(selection.audio_pid, false)))
     return {};
-  if (result && result->first.pts90k > result->second.pts90k)
+  if (result && result->first.ts.pts90k > result->second.ts.pts90k)
     return {};
   return result;
 }

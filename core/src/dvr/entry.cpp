@@ -25,7 +25,7 @@ bool same_position(const KirinoDVRPosition &a, const KirinoDVRPosition &b) {
   if (a.transport == KIRINO_DVR_TRANSPORT_TLV)
     return a.tlv.tlv_offset == b.tlv.tlv_offset && a.tlv.pts == b.tlv.pts &&
            a.timescale == b.timescale;
-  return a.pes_offset == b.pes_offset;
+  return a.ts.pes_offset == b.ts.pes_offset;
 }
 
 KirinoStatus reject(KirinoDVRFailureDetail *detail, KirinoDVRReason reason) {

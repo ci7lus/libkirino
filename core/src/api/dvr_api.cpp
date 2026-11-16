@@ -465,11 +465,11 @@ KirinoStatus kirino_dvr_position(const KirinoDVRSnapshot *s, size_t index, Kirin
       return KIRINO_OK;
     }
     auto ticks = __int128(time.value) * 90000 / time.timescale;
-    if (ticks < range.begin.pts90k || ticks >= range.end.pts90k)
+    if (ticks < range.begin.ts.pts90k || ticks >= range.end.ts.pts90k)
       return KIRINO_INVALID_DATA;
     *out = range.begin;
-    out->pts90k = int64_t(ticks);
-    out->pes_offset = UINT64_MAX;
+    out->ts.pts90k = int64_t(ticks);
+    out->ts.pes_offset = UINT64_MAX;
     out->index_revision = s->view.index_revision;
     return KIRINO_OK;
   });

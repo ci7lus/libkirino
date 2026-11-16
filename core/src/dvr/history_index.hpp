@@ -57,6 +57,6 @@ inline int compare_time(KirinoTime a, KirinoTime b) noexcept {
 inline KirinoTime position_time(const KirinoDVRPosition &p) noexcept {
   if (p.transport == KIRINO_DVR_TRANSPORT_TLV)
     return {p.tlv.pts, p.timescale, p.timeline_epoch, true};
-  return {p.pts90k, 90000, p.timeline_epoch, true};
+  return {p.ts.pts90k, 90000, p.timeline_epoch, true};
 }
 } // namespace kirino::dvr

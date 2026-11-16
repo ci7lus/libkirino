@@ -96,8 +96,8 @@ void test_wrap_reordered_pts_and_discontinuity_ranges() {
   const auto &points = d->ts_index()->points();
   CHECK_EQ(points.size(), 3u);
   CHECK_EQ(points[0].position.timeline_epoch, points[1].position.timeline_epoch);
-  CHECK_GT(points[1].position.pts90k, points[0].position.pts90k);
-  CHECK(points[2].position.pts90k < points[1].position.pts90k);
+  CHECK_GT(points[1].position.ts.pts90k, points[0].position.ts.pts90k);
+  CHECK(points[2].position.ts.pts90k < points[1].position.ts.pts90k);
   auto v = snapshot(d);
   KirinoDVRPosition pos{};
   CHECK_EQ(kirino_dvr_position(v.get(), 0, {90000, 90000, 0, true}, &pos, nullptr),
@@ -129,7 +129,7 @@ void test_open_gop_preroll_does_not_present_unresolved_leading_b_frames() {
   feed(d, s, used);
   auto v = snapshot(d);
   CHECK_GT(kirino_dvr_snapshot_view(v.get())->range_count, 0u);
-  CHECK(d->ts_index()->points().front().position.pts90k >= 90000);
+  CHECK(d->ts_index()->points().front().position.ts.pts90k >= 90000);
   kirino_dvr_release(d);
 }
 
@@ -177,7 +177,7 @@ void test_pts_prefix_tolerance_preserves_dvr_ranges_and_original_positions() {
       const auto *v = kirino_dvr_snapshot_view(snap.get());
       CHECK_EQ(v->range_count, bad_marker < 0 ? 1u : 0u);
       if (bad_marker < 0) {
-        CHECK_EQ(d->ts_index()->points().front().position.pts90k, 90000);
+        CHECK_EQ(d->ts_index()->points().front().position.ts.pts90k, 90000);
         CHECK_EQ(d->ts_index()->points().front().pes_offset, at);
         CHECK_EQ(d->ts_index()->points().front().bootstrap->begin, 0u);
       }
@@ -198,7 +198,7 @@ void test_non_rap_complete_pes_extends_playable_range() {
   auto snap = snapshot(d);
   const auto *v = kirino_dvr_snapshot_view(snap.get());
   CHECK_EQ(v->range_count, 1u);
-  CHECK_GT(v->ranges[0].end.pts90k, 180000);
+  CHECK_GT(v->ranges[0].end.ts.pts90k, 180000);
   CHECK_EQ(d->ts_index()->points().size(), 2u);
   CHECK(!d->ts_index()->points().back().random_access());
   kirino_dvr_release(d);
@@ -419,14 +419,14 @@ void test_selected_edge_requires_both_completed_tracks() {
   KirinoDVREdgeResult result{};
   CHECK_EQ(kirino_dvr_live_edge(d, &selection, &result, nullptr), KIRINO_OK);
   CHECK_EQ(result.reason, KIRINO_DVR_AVAILABLE);
-  CHECK_EQ(result.edge.pts90k, 120000);
+  CHECK_EQ(result.edge.ts.pts90k, 120000);
   selection.has_audio = false;
   CHECK_EQ(kirino_dvr_live_edge(d, &selection, &result, nullptr), KIRINO_OK);
-  CHECK_EQ(result.edge.pts90k, 180000);
+  CHECK_EQ(result.edge.ts.pts90k, 180000);
   selection.has_audio = true;
   selection.has_video = false;
   CHECK_EQ(kirino_dvr_live_edge(d, &selection, &result, nullptr), KIRINO_OK);
-  CHECK_EQ(result.edge.pts90k, 120000);
+  CHECK_EQ(result.edge.ts.pts90k, 120000);
   selection.has_audio = false;
   CHECK_EQ(kirino_dvr_live_edge(d, &selection, &result, nullptr), KIRINO_OK);
   CHECK_EQ(result.reason, KIRINO_DVR_POSITION_UNAVAILABLE);
@@ -464,7 +464,7 @@ void test_future_limit_and_catch_up_completion_are_serialized() {
     if (seal_first)
       receive();
     CHECK_EQ(kirino_dvr_complete_catch_up(d, &selection,
-                                          KirinoTime{position.pts90k, 90000, 0, true},
+                                          KirinoTime{position.ts.pts90k, 90000, 0, true},
                                           KirinoTime{22500, 90000, 0, true}, &edge, nullptr),
              KIRINO_OK);
     CHECK_EQ(edge.completed, !seal_first);
@@ -796,7 +796,7 @@ void test_snapshot_charges_actual_fragmented_ranges() {
   CHECK_EQ(kirino_dvr_snapshot_view(snap.get())->range_count, 3u);
   CHECK_EQ(d->snapshots->used(), sizeof(KirinoDVRSnapshot) + 3 * sizeof(KirinoDVRRange));
   auto &points = const_cast<std::deque<kirino::dvr::AccessPoint> &>(d->ts_index()->points());
-  points.back().position.pts90k = INT64_MAX;
+  points.back().position.ts.pts90k = INT64_MAX;
   CHECK_EQ(d->index->range_count(), 2u);
   points.front().bootstrap.reset();
   CHECK_EQ(d->index->range_count(), 1u);

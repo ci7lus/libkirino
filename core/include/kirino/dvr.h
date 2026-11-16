@@ -113,6 +113,11 @@ typedef struct {
  * TS is zero so zero-initialized TS values keep their meaning. */
 typedef enum { KIRINO_DVR_TRANSPORT_TS, KIRINO_DVR_TRANSPORT_TLV } KirinoDVRTransport;
 
+typedef struct {
+  int64_t pts90k;
+  uint64_t pes_offset; /* UINT64_MAX for a time-only seek request. */
+} KirinoDVRTSCoordinate;
+
 /* MMT/TLV coordinates: pts counts the position's timescale on the history
  * index timeline; tlv_offset is the access unit's first retained TLV byte, or
  * UINT64_MAX for a time-only request. */
@@ -131,11 +136,7 @@ typedef struct {
   int32_t timescale; /* 90000 for TS; the parser's rational timescale for TLV. */
 
   union {
-    struct {
-      int64_t pts90k;
-      uint64_t pes_offset; /* UINT64_MAX for a time-only seek request. */
-    }; /* TS */
-
+    KirinoDVRTSCoordinate ts;
     KirinoDVRTLVCoordinate tlv;
   };
 } KirinoDVRPosition;

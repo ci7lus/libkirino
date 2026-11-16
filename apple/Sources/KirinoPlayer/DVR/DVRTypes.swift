@@ -82,7 +82,7 @@ public struct DVRPosition: @unchecked Sendable, Equatable {
   public var time: PlaybackTime {
     isTLV
       ? .init(value: native.tlv.pts, timescale: native.timescale, epoch: native.timeline_epoch)
-      : .init(value: native.pts90k, timescale: 90000, epoch: native.timeline_epoch)
+      : .init(value: native.ts.pts90k, timescale: 90000, epoch: native.timeline_epoch)
   }
   /// A time-only request in the same history scope, floored onto its clock.
   func at(_ time: CMTime) -> DVRPosition? {
@@ -95,8 +95,8 @@ public struct DVRPosition: @unchecked Sendable, Equatable {
       position.tlv.pts = ticks.value
       position.tlv.tlv_offset = UInt64.max
     } else {
-      position.pts90k = ticks.value
-      position.pes_offset = UInt64.max
+      position.ts.pts90k = ticks.value
+      position.ts.pes_offset = UInt64.max
     }
     return DVRPosition(position)
   }
@@ -112,7 +112,8 @@ public struct DVRPosition: @unchecked Sendable, Equatable {
       return a.native.timescale == b.native.timescale && a.native.tlv.pts == b.native.tlv.pts
         && a.native.tlv.tlv_offset == b.native.tlv.tlv_offset
     }
-    return a.native.pts90k == b.native.pts90k && a.native.pes_offset == b.native.pes_offset
+    return a.native.ts.pts90k == b.native.ts.pts90k
+      && a.native.ts.pes_offset == b.native.ts.pes_offset
   }
 }
 public struct DVRRange: Sendable, Equatable {

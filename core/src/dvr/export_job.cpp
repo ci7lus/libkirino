@@ -90,7 +90,7 @@ KirinoStatus export_create(KirinoDVR *d, const KirinoDVRRange *range, const char
       begin.service.source.value != begin.source.value ||
       end.service.source.value != end.source.value || begin.index_revision > index->revision() ||
       end.index_revision > index->revision() || begin.transport != KIRINO_DVR_TRANSPORT_TS ||
-      end.transport != KIRINO_DVR_TRANSPORT_TS || begin.pts90k >= end.pts90k)
+      end.transport != KIRINO_DVR_TRANSPORT_TS || begin.ts.pts90k >= end.ts.pts90k)
     return KIRINO_INVALID_DATA;
   auto rap = index->access_point(begin, d->read_begin(), d->read_end());
   if (!rap)
@@ -101,16 +101,16 @@ KirinoStatus export_create(KirinoDVR *d, const KirinoDVRRange *range, const char
         p.position.timeline_epoch == begin.timeline_epoch &&
         p.has_bootstrap(d->read_begin(), d->read_end())) {
       if (p.playback_accessible())
-        first = std::min(first, p.position.pts90k);
-      if (p.position.pts90k < INT64_MAX)
-        last = std::max(last, p.position.pts90k + 1);
+        first = std::min(first, p.position.ts.pts90k);
+      if (p.position.ts.pts90k < INT64_MAX)
+        last = std::max(last, p.position.ts.pts90k + 1);
     }
-  if (begin.pts90k < first || end.pts90k > last)
+  if (begin.ts.pts90k < first || end.ts.pts90k > last)
     return KIRINO_UNSUPPORTED;
   uint64_t end_offset = rap->end_offset;
   for (const auto &p : index->points())
     if (p.position.service.value == end.service.value &&
-        p.position.timeline_epoch == end.timeline_epoch && p.position.pts90k < end.pts90k &&
+        p.position.timeline_epoch == end.timeline_epoch && p.position.ts.pts90k < end.ts.pts90k &&
         p.has_bootstrap(d->read_begin(), d->read_end()))
       end_offset = std::max(end_offset, p.end_offset);
   if (index->boundary_end(begin.service, begin.timeline_epoch, end_offset) < end_offset)
@@ -250,9 +250,10 @@ void KirinoTSWriteJob::finish(KirinoTSWriteEnd end, int error) {
       if (p.position.timeline_epoch != view.actual_range.begin.timeline_epoch)
         mixed_time = true;
       view.has_actual_range = true;
-      if (view.actual_range.end.pts90k <= p.position.pts90k && p.position.pts90k < INT64_MAX) {
+      if (view.actual_range.end.ts.pts90k <= p.position.ts.pts90k &&
+          p.position.ts.pts90k < INT64_MAX) {
         view.actual_range.end = p.position;
-        ++view.actual_range.end.pts90k;
+        ++view.actual_range.end.ts.pts90k;
       }
     }
   if (mixed_time)
@@ -310,12 +311,12 @@ void KirinoTSWriteJob::finish(KirinoTSWriteEnd end, int error) {
             if (!interval.has_observed_time)
               interval.observed_time = {p.position, p.position};
             interval.has_observed_time = true;
-            if (p.position.pts90k < interval.observed_time.begin.pts90k)
+            if (p.position.ts.pts90k < interval.observed_time.begin.ts.pts90k)
               interval.observed_time.begin = p.position;
-            if (p.position.pts90k >= interval.observed_time.end.pts90k &&
-                p.position.pts90k < INT64_MAX) {
+            if (p.position.ts.pts90k >= interval.observed_time.end.ts.pts90k &&
+                p.position.ts.pts90k < INT64_MAX) {
               interval.observed_time.end = p.position;
-              ++interval.observed_time.end.pts90k;
+              ++interval.observed_time.end.ts.pts90k;
             }
           }
         result->saved_ranges.push_back(interval);

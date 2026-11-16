@@ -250,14 +250,14 @@ KirinoStatus kirino_remote_cache_reader_create(KirinoRemoteCache *c, KirinoTime 
           c->index->visit_ranges(
               0, UINT64_MAX, &search, [](void *context, const KirinoDVRRange &range) {
                 auto &s = *static_cast<Search *>(context);
-                if (s.ticks >= range.begin.pts90k && s.ticks < range.end.pts90k) {
+                if (s.ticks >= range.begin.ts.pts90k && s.ticks < range.end.ts.pts90k) {
                   if (s.target) {
                     s.ambiguous = true;
                     return;
                   }
                   s.target = range.begin;
-                  s.target->pts90k = int64_t(s.ticks);
-                  s.target->pes_offset = UINT64_MAX;
+                  s.target->ts.pts90k = int64_t(s.ticks);
+                  s.target->ts.pes_offset = UINT64_MAX;
                 }
               });
           if (search.ambiguous)

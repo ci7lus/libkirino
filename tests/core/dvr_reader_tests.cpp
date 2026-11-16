@@ -245,7 +245,7 @@ void test_bootstrap_before_epoch_boundary_is_not_admitted() {
   s.pcr(690000);
   s.pes(690000, mpeg2());
   append(d, s, at);
-  CHECK_EQ(d->ts_index()->points().back().position.pts90k, 690000);
+  CHECK_EQ(d->ts_index()->points().back().position.ts.pts90k, 690000);
   KirinoDVRReaderResult resumed{};
   CHECK_EQ(kirino_dvr_reader_create(d, &d->ts_index()->points().back().position, &resumed, nullptr),
            KIRINO_OK);

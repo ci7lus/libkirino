@@ -1,7 +1,7 @@
 --- a/libavcodec/aac/aacdec.c
 +++ b/libavcodec/aac/aacdec.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03, 2026-11-12. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-12, 2026-11-17. */
 +
  /*
   * Common parts of the AAC decoders
@@ -9,7 +9,7 @@
 --- a/libavcodec/aac/aacdec.h
 +++ b/libavcodec/aac/aacdec.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03, 2026-11-12. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-12, 2026-11-17. */
 +
  /*
   * AAC decoder definitions and structures
@@ -17,7 +17,7 @@
 --- a/libavcodec/aac/aacdec_latm.h
 +++ b/libavcodec/aac/aacdec_latm.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * AAC decoder
@@ -25,7 +25,7 @@
 --- a/libavcodec/aacps.h
 +++ b/libavcodec/aacps.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-12. */
++/* Modified by the libkirino project: 2026-11-12, 2026-11-17. */
 +
  /*
   * MPEG-4 Parametric Stereo definitions and declarations
@@ -33,7 +33,7 @@
 --- a/libavcodec/aacps_common.c
 +++ b/libavcodec/aacps_common.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-12. */
++/* Modified by the libkirino project: 2026-11-12, 2026-11-17. */
 +
  /*
   * Functions common to fixed/float MPEG-4 Parametric Stereo decoding
@@ -41,7 +41,7 @@
 --- a/libavcodec/aacsbr_template.c
 +++ b/libavcodec/aacsbr_template.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-12. */
++/* Modified by the libkirino project: 2026-11-12, 2026-11-17. */
 +
  /*
   * AAC Spectral Band Replication decoding functions
@@ -49,7 +49,7 @@
 --- a/libavcodec/avcodec.h
 +++ b/libavcodec/avcodec.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03, 2026-11-12. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-12, 2026-11-17. */
 +
  /*
   * copyright (c) 2001 Fabrice Bellard
@@ -57,7 +57,7 @@
 --- a/libavcodec/h2645_parse.c
 +++ b/libavcodec/h2645_parse.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * H.264/HEVC common parsing code
@@ -65,7 +65,7 @@
 --- a/libavcodec/h2645_parse.h
 +++ b/libavcodec/h2645_parse.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * H.264/HEVC common parsing code
@@ -73,7 +73,7 @@
 --- a/libavcodec/h2645_sei.c
 +++ b/libavcodec/h2645_sei.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * Common H.264 and HEVC Supplementary Enhancement Information messages
@@ -81,7 +81,7 @@
 --- a/libavcodec/h2645_sei.h
 +++ b/libavcodec/h2645_sei.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * This file is part of FFmpeg.
@@ -89,7 +89,7 @@
 --- a/libavcodec/h264_parse.c
 +++ b/libavcodec/h264_parse.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * This file is part of FFmpeg.
@@ -97,7 +97,7 @@
 --- a/libavcodec/h264_ps.h
 +++ b/libavcodec/h264_ps.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * This file is part of FFmpeg.
@@ -105,7 +105,7 @@
 --- a/libavcodec/h264dec.c
 +++ b/libavcodec/h264dec.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * H.26L/H.264/AVC/JVT/14496-10/... decoder
@@ -113,7 +113,7 @@
 --- a/libavcodec/hevc/hevcdec.c
 +++ b/libavcodec/hevc/hevcdec.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * HEVC video Decoder
@@ -121,7 +121,7 @@
 --- a/libavcodec/hevc/hevcdec.h
 +++ b/libavcodec/hevc/hevcdec.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * HEVC video decoder
@@ -129,7 +129,7 @@
 --- a/libavcodec/hevc/parse.c
 +++ b/libavcodec/hevc/parse.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * This file is part of FFmpeg.
@@ -137,7 +137,7 @@
 --- a/libavcodec/hevc/ps.c
 +++ b/libavcodec/hevc/ps.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * HEVC Parameter Set decoding
@@ -145,7 +145,7 @@
 --- a/libavcodec/hevc/ps.h
 +++ b/libavcodec/hevc/ps.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * HEVC parameter set parsing
@@ -153,7 +153,7 @@
 --- a/libavcodec/hevc/refs.c
 +++ b/libavcodec/hevc/refs.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * HEVC video decoder
@@ -161,7 +161,7 @@
 --- a/libavcodec/options_table.h
 +++ b/libavcodec/options_table.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * Copyright (c) 2001 Fabrice Bellard
@@ -169,7 +169,7 @@
 --- a/libavcodec/parser.c
 +++ b/libavcodec/parser.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-22, 2026-10-26, 2026-11-06. */
++/* Modified by the libkirino project: 2026-10-22, 2026-10-26, 2026-11-06, 2026-11-17. */
 +
  /*
   * Audio and Video frame extraction
@@ -177,7 +177,7 @@
 --- a/libavcodec/parser.h
 +++ b/libavcodec/parser.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-22, 2026-10-26. */
++/* Modified by the libkirino project: 2026-10-22, 2026-10-26, 2026-11-06, 2026-11-17. */
 +
  /*
   * AVCodecParser prototypes and definitions
@@ -185,7 +185,7 @@
 --- a/libavcodec/sbr.h
 +++ b/libavcodec/sbr.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-12. */
++/* Modified by the libkirino project: 2026-11-12, 2026-11-17. */
 +
  /*
   * Spectral Band Replication definitions and structures
@@ -193,7 +193,7 @@
 --- a/libavcodec/videotoolbox.c
 +++ b/libavcodec/videotoolbox.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * Videotoolbox hardware acceleration
@@ -201,7 +201,7 @@
 --- a/libavcodec/videotoolbox_av1.c
 +++ b/libavcodec/videotoolbox_av1.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * Videotoolbox hardware acceleration for AV1
@@ -209,7 +209,7 @@
 --- a/libavcodec/videotoolbox_vp9.c
 +++ b/libavcodec/videotoolbox_vp9.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * Videotoolbox hardware acceleration for VP9
@@ -217,7 +217,7 @@
 --- a/libavcodec/vt_internal.h
 +++ b/libavcodec/vt_internal.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * This file is part of FFmpeg.
@@ -225,7 +225,7 @@
 --- a/libavfilter/metal/vf_yadif_videotoolbox.metal
 +++ b/libavfilter/metal/vf_yadif_videotoolbox.metal
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-17. */
++/* Modified by the libkirino project: 2026-10-17, 2026-11-17. */
 +
  /*
   * Copyright (C) 2018 Philip Langdale <philipl@overt.org>
@@ -233,7 +233,7 @@
 --- a/libavfilter/vf_yadif_videotoolbox.m
 +++ b/libavfilter/vf_yadif_videotoolbox.m
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-17, 2026-11-03, 2026-11-05. */
++/* Modified by the libkirino project: 2026-10-17, 2026-11-03, 2026-11-05, 2026-11-17. */
 +
  /*
   * Copyright (C) 2018 Philip Langdale <philipl@overt.org>
@@ -241,7 +241,7 @@
 --- a/libavfilter/yadif.h
 +++ b/libavfilter/yadif.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-17. */
++/* Modified by the libkirino project: 2026-10-17, 2026-11-17. */
 +
  /*
   * This file is part of FFmpeg.
@@ -249,7 +249,7 @@
 --- a/libavfilter/yadif_common.c
 +++ b/libavfilter/yadif_common.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-17. */
++/* Modified by the libkirino project: 2026-10-17, 2026-11-17. */
 +
  /*
   * Copyright (C) 2006-2011 Michael Niedermayer <michaelni@gmx.at>
@@ -257,7 +257,7 @@
 --- a/libavformat/avformat.h
 +++ b/libavformat/avformat.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-22, 2026-10-26, 2026-11-06. */
++/* Modified by the libkirino project: 2026-10-22, 2026-10-26, 2026-11-06, 2026-11-17. */
 +
  /*
   * copyright (c) 2001 Fabrice Bellard
@@ -265,7 +265,7 @@
 --- a/libavformat/demux.c
 +++ b/libavformat/demux.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-22, 2026-10-26, 2026-11-06. */
++/* Modified by the libkirino project: 2026-10-22, 2026-10-26, 2026-11-06, 2026-11-17. */
 +
  /*
   * Core demuxing component
@@ -273,7 +273,7 @@
 --- a/libavformat/internal.h
 +++ b/libavformat/internal.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-22, 2026-10-26. */
++/* Modified by the libkirino project: 2026-10-22, 2026-10-26, 2026-11-06, 2026-11-17. */
 +
  /*
   * copyright (c) 2001 Fabrice Bellard
@@ -281,7 +281,7 @@
 --- a/libavformat/mpegts.c
 +++ b/libavformat/mpegts.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-19, 2026-10-22, 2026-10-26. */
++/* Modified by the libkirino project: 2026-10-19, 2026-10-22, 2026-10-26, 2026-11-06, 2026-11-17. */
 +
  /*
   * MPEG-2 transport stream (aka DVB) demuxer
@@ -289,7 +289,7 @@
 --- a/libavformat/mpegts.h
 +++ b/libavformat/mpegts.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-22, 2026-10-26. */
++/* Modified by the libkirino project: 2026-10-22, 2026-10-26, 2026-11-06, 2026-11-17. */
 +
  /*
   * MPEG-2 transport stream defines
@@ -297,7 +297,7 @@
 --- a/libavformat/seek.c
 +++ b/libavformat/seek.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-10-22. */
++/* Modified by the libkirino project: 2026-10-22, 2026-10-26, 2026-11-06, 2026-11-17. */
 +
  /*
   * Seeking and index-related functions
@@ -305,7 +305,7 @@
 --- a/libavutil/frame.h
 +++ b/libavutil/frame.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03, 2026-11-12. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-12, 2026-11-17. */
 +
  /*
   * This file is part of FFmpeg.
@@ -313,7 +313,7 @@
 --- a/libavutil/refstruct.c
 +++ b/libavutil/refstruct.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * This file is part of FFmpeg.
@@ -321,7 +321,7 @@
 --- a/libavutil/refstruct.h
 +++ b/libavutil/refstruct.h
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-17. */
 +
  /*
   * This file is part of FFmpeg.
@@ -329,7 +329,7 @@
 --- a/libavutil/side_data.c
 +++ b/libavutil/side_data.c
 @@ -1,3 +1,5 @@
-+/* Modified by the libkirino project: 2026-11-03, 2026-11-12. */
++/* Modified by the libkirino project: 2026-11-03, 2026-11-12, 2026-11-17. */
 +
  /*
   * This file is part of FFmpeg.

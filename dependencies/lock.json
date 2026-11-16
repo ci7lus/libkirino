@@ -59,7 +59,7 @@
         },
         {
           "path": "dependencies/patches/ffmpeg/0013-modified-source-notices.patch",
-          "sha256": "3c33b691e2d7db44636bd616659f1a67fa025ac1f8d30005edc84b01c52dd8aa"
+          "sha256": "c60e46fd0c932555bcc83c22742c78048d36d764cf1b5452cf85de083ef102eb"
         }
       ],
       "configure": [

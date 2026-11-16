@@ -310,6 +310,7 @@ import UniformTypeIdentifiers
         await session.setPictureInPictureCaptions(.off)
       }
     #endif
+    let events = await session.events()
     if let flag = CommandLine.arguments.firstIndex(of: "--sample-fixture"),
       flag + 1 < CommandLine.arguments.count
     {
@@ -326,7 +327,7 @@ import UniformTypeIdentifiers
       await session.setMuted(true)
       await prepare()
     }
-    for await event in await session.events() {
+    for await event in events {
       #if DEBUG && os(macOS)
         switch event {
         case .state(let value):

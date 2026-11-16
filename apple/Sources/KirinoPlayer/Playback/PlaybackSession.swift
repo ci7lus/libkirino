@@ -1766,7 +1766,6 @@ public actor PlaybackSession {
     private(set) var lastCommercialWalkEffort: KirinoCommercialSearchEffort?
     private var commercialSkipAfterWalk: (@Sendable () async -> Void)?
     var commercialUndoSnapshot: CommercialSkipUndo? { commercialSkipUndo }
-    var catalogSnapshot: PlaybackCatalog? { catalog }
     var commercialSkipIsWaiting: Bool {
       if case .waiting = commercialSkipPhase { true } else { false }
     }
@@ -1881,8 +1880,7 @@ public actor PlaybackSession {
   private var outputRecovering = false
   private var lateAudioRefusedSince: ContinuousClock.Instant?
   private var outputMonitor: Task<Void, Never>?
-  private let eventStream: AsyncStream<PlaybackEvent>
-  private let continuation: AsyncStream<PlaybackEvent>.Continuation
+  private var eventSubscribers: [UUID: AsyncStream<PlaybackEvent>.Continuation] = [:]
 
   /// `deinterlace` is fixed for the session and applies to every playback it opens,
   /// including recording seeks, live reconnection and DVR.
@@ -1909,10 +1907,6 @@ public actor PlaybackSession {
       coverIsReady: { surface.coverIsReady },
       didApply: { [invalidations = informationExecutor.invalidations] in invalidations.signal() })
     workerFactory = { MediaWorker(limits: chosen, deinterlace: deinterlace) }
-    let stream = AsyncStream.makeStream(
-      of: PlaybackEvent.self, bufferingPolicy: .bufferingNewest(32))
-    eventStream = stream.stream
-    continuation = stream.continuation
   }
 
   @MainActor public var displayLayer: AVSampleBufferDisplayLayer? {
@@ -1944,10 +1938,6 @@ public actor PlaybackSession {
     history = OutputHistory(
       maxFrames: limits.maxRetainedOutputFrames, maxBytes: limits.maxRetainedOutputBytes)
     self.workerFactory = workerFactory
-    let stream = AsyncStream.makeStream(
-      of: PlaybackEvent.self, bufferingPolicy: .bufferingNewest(32))
-    eventStream = stream.stream
-    continuation = stream.continuation
   }
 
   deinit {
@@ -1967,10 +1957,35 @@ public actor PlaybackSession {
     operationDeadline?.cancel()
     outputMonitor?.cancel()
     wake.signal()
-    continuation.finish()
+    for subscriber in eventSubscribers.values { subscriber.finish() }
   }
   var informationConversionCount: UInt64 { get async { await informationExecutor.conversions } }
-  public func events() -> AsyncStream<PlaybackEvent> { eventStream }
+  /// Opens a single-reader subscription with the current state and catalog.
+  /// It keeps the newest 32 events and drops older ones if the reader falls behind.
+  /// The session accepts up to eight concurrent subscriptions.
+  public func events() -> AsyncStream<PlaybackEvent> {
+    let (stream, subscriber) = AsyncStream.makeStream(
+      of: PlaybackEvent.self, bufferingPolicy: .bufferingNewest(32))
+    guard eventSubscribers.count < 8 else {
+      subscriber.finish()
+      return stream
+    }
+    let id = UUID()
+    subscriber.onTermination = { [weak self] _ in
+      Task { await self?.removeEventSubscriber(id) }
+    }
+    eventSubscribers[id] = subscriber
+    subscriber.yield(.state(state))
+    if let catalog { subscriber.yield(.catalog(catalog)) }
+    return stream
+  }
+  private func removeEventSubscriber(_ id: UUID) {
+    eventSubscribers.removeValue(forKey: id)
+  }
+  private func publishEvent(_ event: PlaybackEvent) {
+    for subscriber in eventSubscribers.values { subscriber.yield(event) }
+  }
+  public var catalogSnapshot: PlaybackCatalog? { catalog }
   public var inputCapabilities: InputCapabilitySnapshot? { catalog?.capabilities }
   var pendingMediaBytes: Int { pending.bytes }
   var retainedAudioBytes: Int {
@@ -2117,7 +2132,7 @@ public actor PlaybackSession {
       resetStartup()
     }
     if !hasVideoOutput { startup = .waitingForAudio }
-    continuation.yield(.audioSelection(audioSelectionSnapshot))
+    publishEvent(.audioSelection(audioSelectionSnapshot))
     refreshIntent()
     let token = generation
     await output.flushAudio(revision: .max)
@@ -2145,7 +2160,7 @@ public actor PlaybackSession {
     await clearVideo()
     guard token == generation, revision == videoIntent.revision else { return }
     if !audioAccepted { startup = .waitingForMedia }
-    continuation.yield(.videoSelection(videoSelectionSnapshot))
+    publishEvent(.videoSelection(videoSelectionSnapshot))
     refreshIntent()
     if pipEnabled || pipPrepared { await pipBranch.reset() }
     guard token == generation, revision == videoIntent.revision else { return }
@@ -3405,7 +3420,7 @@ public actor PlaybackSession {
       at: us, generation: generation, nativeEpoch: nativeEpoch,
       audioRevision: audioRevision)
     {
-      continuation.yield(.commercialSkip(.breakSuspected(value)))
+      publishEvent(.commercialSkip(.breakSuspected(value)))
     }
   }
   /// Skips the commercial break playing now. Throws `unsupported` when the
@@ -3452,8 +3467,8 @@ public actor PlaybackSession {
     if anchors.isEmpty {
       guard state == .playing || state == .buffering else {
         let result = CommercialSkipResult(outcome: .noBreakFound, origin: origin, target: nil)
-        continuation.yield(.commercialSkip(.started(automatic: false)))
-        continuation.yield(.commercialSkip(.finished(result)))
+        publishEvent(.commercialSkip(.started(automatic: false)))
+        publishEvent(.commercialSkip(.finished(result)))
         return result
       }
       commercialSkipPhase = .waiting(
@@ -3467,7 +3482,7 @@ public actor PlaybackSession {
     let identity = commercialSkipIdentity
     return await withCheckedContinuation { completion in
       commercialSkipCompletion = completion
-      continuation.yield(.commercialSkip(.started(automatic: false)))
+      publishEvent(.commercialSkip(.started(automatic: false)))
       if anchors.isEmpty {
         commercialSkipWaiter = Task { [weak self] in await self?.waitForCommercialSilence(identity)
         }
@@ -3646,7 +3661,7 @@ public actor PlaybackSession {
     commercialSkipReader = nil
     commercialSkipWaiter?.cancel()
     commercialSkipWaiter = nil
-    continuation.yield(.commercialSkip(.finished(result)))
+    publishEvent(.commercialSkip(.finished(result)))
     commercialSkipCompletion?.resume(returning: result)
     commercialSkipCompletion = nil
   }
@@ -4579,7 +4594,7 @@ public actor PlaybackSession {
       }
       publishAdmission()
       if !preserving, startup != .running { resetStartup() }
-      continuation.yield(.audioSelection(audioSelectionSnapshot))
+      publishEvent(.audioSelection(audioSelectionSnapshot))
       refreshIntent()
       await applyRate()
       completePrepareIfReady()
@@ -4628,7 +4643,7 @@ public actor PlaybackSession {
       }
       publishAdmission()
       if !preserving, startup != .running { resetStartup() }
-      continuation.yield(.videoSelection(videoSelectionSnapshot))
+      publishEvent(.videoSelection(videoSelectionSnapshot))
       refreshIntent()
       await applyRate()
       completePrepareIfReady()
@@ -4642,7 +4657,7 @@ public actor PlaybackSession {
       else { return true }
       self.catalog = catalog.updating(capabilities: capabilities)
       pipBindingGate?.signal()
-      continuation.yield(.capabilities(capabilities))
+      publishEvent(.capabilities(capabilities))
     case .captions(let timeline, _):
       captions = timeline
       captionResults.removeAll()
@@ -4665,7 +4680,7 @@ public actor PlaybackSession {
       self.catalog = catalog
       if startup != .running { resetStartup() }
       if !catalog.finite { playbackRate = 1 }
-      continuation.yield(.catalog(catalog))
+      publishEvent(.catalog(catalog))
       let token = generation
       let position = await trackSelectionPosition()
       guard token == generation else { return true }
@@ -5500,7 +5515,7 @@ public actor PlaybackSession {
       Array(captionResults.values), at: result.position, scope: captionScope,
       identity: identity, frozen: holdingFrozen, geometry: readyCaptionGeometry)
     if let failure = result.failure {
-      continuation.yield(
+      publishEvent(
         .diagnostic(
           (failure == .limit ? PlaybackFailure.limit : .failed(code: -1)).diagnostic))
     }
@@ -5509,7 +5524,7 @@ public actor PlaybackSession {
   /// Sends a diagnostic that playback continues after.
   private func report(_ diagnostic: PlaybackDiagnostic) {
     record(diagnostic)
-    continuation.yield(.diagnostic(diagnostic))
+    publishEvent(.diagnostic(diagnostic))
   }
   private func record(_ diagnostic: PlaybackDiagnostic) {
     diagnosticCount += 1
@@ -5611,7 +5626,7 @@ public actor PlaybackSession {
     run?.worker.cancel()
     wake.signal()
     setState(.failed)
-    continuation.yield(
+    publishEvent(
       .failure(
         PlaybackFailureReport(
           diagnostic: diagnostic, budgets: budgets, recent: recentDiagnostics.ordered,
@@ -5682,6 +5697,6 @@ public actor PlaybackSession {
         videoDiagnosticTick(at: now, force: true)
       }
     #endif
-    continuation.yield(.state(value))
+    publishEvent(.state(value))
   }
 }

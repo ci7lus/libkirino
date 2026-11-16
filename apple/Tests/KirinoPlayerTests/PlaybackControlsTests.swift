@@ -20,6 +20,76 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
   }
   private var source: PlaybackSource { .file(URL(fileURLWithPath: "/fixture")) }
 
+  func testEventsHaveIndependentSubscriptionsAndCanBeResubscribed() async {
+    let (session, _, _) = await setup()
+    let firstStream = await session.events()
+    let secondStream = await session.events()
+    let firstFailure = expectation(description: "first listener receives failure state")
+    let secondFailure = expectation(description: "second listener receives failure state")
+    let secondIdle = expectation(description: "second listener survives first cancellation")
+    let first = Task {
+      for await event in firstStream where event == .state(.failed) {
+        firstFailure.fulfill()
+      }
+    }
+    let second = Task {
+      var hasFailed = false
+      for await event in secondStream {
+        if event == .state(.failed) {
+          hasFailed = true
+          secondFailure.fulfill()
+        }
+        if hasFailed, event == .state(.idle) {
+          secondIdle.fulfill()
+          break
+        }
+      }
+    }
+    defer {
+      first.cancel()
+      second.cancel()
+    }
+    await session.simulateFailure()
+    await fulfillment(of: [firstFailure, secondFailure], timeout: 1)
+    first.cancel()
+    await first.value
+    let renewedStream = await session.events()
+    let renewedIdle = expectation(description: "new listener receives subsequent idle state")
+    let renewed = Task {
+      for await event in renewedStream where event == .state(.idle) {
+        renewedIdle.fulfill()
+        break
+      }
+    }
+    defer { renewed.cancel() }
+    await session.stop()
+    await fulfillment(of: [secondIdle, renewedIdle], timeout: 1)
+  }
+
+  func testSlowEventSubscriberKeepsNewestEvents() async {
+    let (session, _, _) = await setup()
+    let stream = await session.events()
+    for _ in 0..<16 {
+      await session.simulateFailure()
+      await session.stop()
+    }
+    let drained = expectation(description: "receive the 32 events retained by the stream")
+    let reader = Task {
+      var iterator = stream.makeAsyncIterator()
+      var events = [PlaybackEvent]()
+      for _ in 0..<32 {
+        guard let event = await iterator.next() else { break }
+        events.append(event)
+      }
+      XCTAssertEqual(events.count, 32)
+      XCTAssertEqual(events.last, .state(.idle))
+      inputAssertEqual(await session.state, .idle)
+      drained.fulfill()
+    }
+    defer { reader.cancel() }
+    await fulfillment(of: [drained], timeout: 1)
+  }
+
   func testPiPPlayCannotOverwriteStopOrPauseWhileAwaitingOutput() async throws {
     for stop in [true, false] {
       let (session, _, _) = await setup(kinds: [.audio])

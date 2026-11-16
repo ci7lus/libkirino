@@ -4,6 +4,41 @@ import CoreMedia
 import Foundation
 import KirinoAppleBridge
 
+private final class PlaybackEventSubscribers: @unchecked Sendable {
+  private let lock = NSLock()
+  private var values: [UUID: AsyncStream<PlaybackEvent>.Continuation] = [:]
+
+  func subscribe(state: PlaybackState, catalog: PlaybackCatalog?) -> AsyncStream<PlaybackEvent> {
+    let (stream, subscriber) = AsyncStream.makeStream(
+      of: PlaybackEvent.self, bufferingPolicy: .bufferingNewest(32))
+    let id = UUID()
+    subscriber.onTermination = { [weak self] _ in self?.remove(id) }
+    let admitted = lock.withLock {
+      guard values.count < 8 else { return false }
+      values[id] = subscriber
+      return true
+    }
+    if admitted {
+      subscriber.yield(.state(state))
+      if let catalog { subscriber.yield(.catalog(catalog)) }
+    } else {
+      subscriber.finish()
+    }
+    return stream
+  }
+
+  private func remove(_ id: UUID) {
+    lock.withLock { _ = values.removeValue(forKey: id) }
+  }
+
+  func publish(_ event: PlaybackEvent) {
+    let subscribers = lock.withLock { values.values }
+    for subscriber in subscribers { subscriber.yield(event) }
+  }
+
+  deinit { for subscriber in values.values { subscriber.finish() } }
+}
+
 public actor PlaybackSession {
   #if DEBUG
     private var videoDiagnosticState = SessionVideoDiagnostics()
@@ -1880,7 +1915,7 @@ public actor PlaybackSession {
   private var outputRecovering = false
   private var lateAudioRefusedSince: ContinuousClock.Instant?
   private var outputMonitor: Task<Void, Never>?
-  private var eventSubscribers: [UUID: AsyncStream<PlaybackEvent>.Continuation] = [:]
+  private let eventSubscribers = PlaybackEventSubscribers()
 
   /// `deinterlace` is fixed for the session and applies to every playback it opens,
   /// including recording seeks, live reconnection and DVR.
@@ -1957,33 +1992,16 @@ public actor PlaybackSession {
     operationDeadline?.cancel()
     outputMonitor?.cancel()
     wake.signal()
-    for subscriber in eventSubscribers.values { subscriber.finish() }
   }
   var informationConversionCount: UInt64 { get async { await informationExecutor.conversions } }
   /// Opens a single-reader subscription with the current state and catalog.
   /// It keeps the newest 32 events and drops older ones if the reader falls behind.
   /// The session accepts up to eight concurrent subscriptions.
   public func events() -> AsyncStream<PlaybackEvent> {
-    let (stream, subscriber) = AsyncStream.makeStream(
-      of: PlaybackEvent.self, bufferingPolicy: .bufferingNewest(32))
-    guard eventSubscribers.count < 8 else {
-      subscriber.finish()
-      return stream
-    }
-    let id = UUID()
-    subscriber.onTermination = { [weak self] _ in
-      Task { await self?.removeEventSubscriber(id) }
-    }
-    eventSubscribers[id] = subscriber
-    subscriber.yield(.state(state))
-    if let catalog { subscriber.yield(.catalog(catalog)) }
-    return stream
-  }
-  private func removeEventSubscriber(_ id: UUID) {
-    eventSubscribers.removeValue(forKey: id)
+    eventSubscribers.subscribe(state: state, catalog: catalog)
   }
   private func publishEvent(_ event: PlaybackEvent) {
-    for subscriber in eventSubscribers.values { subscriber.yield(event) }
+    eventSubscribers.publish(event)
   }
   public var catalogSnapshot: PlaybackCatalog? { catalog }
   public var inputCapabilities: InputCapabilitySnapshot? { catalog?.capabilities }

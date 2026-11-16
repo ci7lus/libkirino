@@ -90,6 +90,17 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     await fulfillment(of: [drained], timeout: 1)
   }
 
+  func testDroppingAnEventStreamFreesItsSlot() async {
+    let (session, _, _) = await setup()
+    func replaceLastStream(_ session: isolated PlaybackSession) -> AsyncStream<PlaybackEvent> {
+      var streams = (0..<8).map { _ in session.events() }
+      _ = streams.removeLast()
+      return withExtendedLifetime(streams) { session.events() }
+    }
+    var iterator = await replaceLastStream(session).makeAsyncIterator()
+    inputAssertEqual(await iterator.next(), .state(.idle))
+  }
+
   func testPiPPlayCannotOverwriteStopOrPauseWhileAwaitingOutput() async throws {
     for stop in [true, false] {
       let (session, _, _) = await setup(kinds: [.audio])

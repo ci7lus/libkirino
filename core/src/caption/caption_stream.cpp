@@ -61,7 +61,7 @@ size_t charge(const Caption &c, int32_t max_width, int32_t max_height) noexcept 
 
 // Counts the sidecar graph as the decoder allocated it: element vectors,
 // their strings and each distinct resource blob with its shared bytes.
-size_t charge(const B62DocumentSidecar &sidecar) noexcept {
+size_t charge(const B62DocumentSidecar &sidecar) {
   size_t total = sizeof(B62DocumentSidecar) + sizeof(B62Sidecar) + 256;
   bool overflow = false;
   auto add = [&](size_t n) {

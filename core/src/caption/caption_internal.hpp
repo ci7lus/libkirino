@@ -35,7 +35,7 @@ struct Document {
 bool milliseconds(KirinoTime, int64_t &) noexcept;
 size_t charge(const aribcaption::Caption &, int32_t max_width = 1920,
               int32_t max_height = 1080) noexcept;
-size_t charge(const aribcaption::B62DocumentSidecar &) noexcept;
+size_t charge(const aribcaption::B62DocumentSidecar &);
 // True when a background image resolved to a PNG or SVG image is shown at pts.
 bool b62_background_shown(const aribcaption::B62BackgroundImage &, int64_t pts) noexcept;
 // True when any background image of the sidecar is shown at pts.

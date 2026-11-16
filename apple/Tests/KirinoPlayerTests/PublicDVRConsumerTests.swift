@@ -55,9 +55,16 @@ final class PublicDVRConsumerTests: XCTestCase, @unchecked Sendable {
     let range = try XCTUnwrap(snapshot.ranges.first)
     let position = try snapshot.position(in: 0, at: range.begin.time)
     XCTAssertEqual(position.sourceID, range.begin.sourceID)
-    let job = try await owner.export(range, to: folder.appendingPathComponent("export.ts"))
+    let midpoint = PlaybackTime(
+      value: range.begin.time.value + (range.end.time.value - range.begin.time.value) / 2,
+      timescale: range.begin.time.timescale, epoch: range.begin.time.epoch)
+    let end = try snapshot.position(in: 0, at: midpoint)
+    let selection = DVRRange(begin: position, end: end)
+    let job = try await owner.export(selection, to: folder.appendingPathComponent("export.ts"))
     let result = await job.result()
     XCTAssertEqual(result.end, .completed)
+    let saved = try XCTUnwrap(result.actualRange)
+    XCTAssertLessThan(saved.end.time.value, range.end.time.value)
     XCTAssertTrue(result.flushCompleted && result.closeCompleted)
     let cancellation = await owner.cancel()
     XCTAssertEqual(cancellation.snapshot.lifecycle, .cancelled)

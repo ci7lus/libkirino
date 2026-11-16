@@ -118,9 +118,14 @@ public struct DVRPosition: @unchecked Sendable, Equatable {
 }
 public struct DVRRange: Sendable, Equatable {
   public let begin, end: DVRPosition
+  /// Combines positions from the same DVR history interval. The end is exclusive.
+  /// Export checks the positions against the current retained history.
+  public init(begin: DVRPosition, end: DVRPosition) {
+    self.begin = begin
+    self.end = end
+  }
   init(_ value: KirinoDVRRange) {
-    begin = .init(value.begin)
-    end = .init(value.end)
+    self.init(begin: .init(value.begin), end: .init(value.end))
   }
   var native: KirinoDVRRange { .init(begin: begin.native, end: end.native) }
 }

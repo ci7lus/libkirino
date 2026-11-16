@@ -23,7 +23,7 @@ def rebuild(root, report, xcode_build):
     state = source_archive.snapshot(root)
     if state['dirty']:
         raise ValueError('source revision must be clean')
-    report.mkdir(parents=True, exist_ok=True)
+    report.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix='kirino-source-rebuild-', dir='/private/tmp') as scratch:
         temporary = Path(scratch)
         archive = temporary / 'CorrespondingSource.tar.xz'
@@ -63,7 +63,7 @@ def rebuild(root, report, xcode_build):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xcode-build', required=True, help='exact Xcode build version')
-    parser.add_argument('--report', required=True, type=Path)
+    parser.add_argument('--report', required=True, type=Path, help='new directory for verification results')
     args = parser.parse_args()
     rebuild(Path(__file__).resolve().parents[1], args.report.resolve(), args.xcode_build)
 

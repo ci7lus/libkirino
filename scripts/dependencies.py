@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
 import sys
@@ -20,6 +19,7 @@ DESTINATIONS = {
     'ios-simulator-arm64': ('iphonesimulator', 'arm64-apple-ios18.4-simulator', '18.4'),
 }
 APP_EXTENSION_FLAG = '-fapplication-extension'
+FFMPEG_PREFIX = '/usr/local'
 
 
 def digest(path):
@@ -96,6 +96,15 @@ def tree_digest(path):
     return h.hexdigest()
 
 
+def ffmpeg_build_links(build, source, sdk, tools):
+    (build / 'tools').mkdir(exist_ok=True)
+    for name, target in {'src': source, 'sdk': sdk, **tools}.items():
+        path = build / name
+        if path.is_symlink():
+            path.unlink()
+        path.symlink_to(target)
+
+
 def build(args):
     lock = json.loads((ROOT / 'dependencies/lock.json').read_text())
     for name, dep in lock['dependencies'].items():
@@ -167,13 +176,10 @@ def build(args):
     buildroot /= prefix.name
     buildroot.mkdir(parents=True, exist_ok=True)
     log = buildroot / 'build.log'
-    flags = f'-target {target} -isysroot {sdkpath}'
     extension_flags = []
     if args.app_extension:
-        flags += ' ' + APP_EXTENSION_FLAG
         extension_flags = [f'-DCMAKE_{language}_FLAGS={APP_EXTENSION_FLAG}'
                            for language in ('C', 'CXX', 'OBJC', 'OBJCXX')]
-    metal_cache = shlex.quote(str(buildroot / 'metal-module-cache'))
     env = os.environ.copy()
     # Never pick up Homebrew libraries/headers through the caller's build environment.
     for key in ('CPATH', 'LIBRARY_PATH', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'PKG_CONFIG_PATH'):
@@ -181,13 +187,21 @@ def build(args):
     try:
         ff = buildroot / 'ffmpeg'
         ff.mkdir(exist_ok=True)
+        ffmpeg_build_links(ff, sources['ffmpeg'], sdkpath, {
+            'tools/clang': compiler, 'tools/strip': strip,
+            'tools/metal': metal, 'tools/metallib': metallib,
+        })
         dep = lock['dependencies']['ffmpeg']
-        cmd = [sources['ffmpeg'] / 'configure', *dep['configure'], f'--prefix={stage}',
+        ff_flags = f'-target {target} -isysroot ./sdk'
+        if args.app_extension:
+            ff_flags += ' ' + APP_EXTENSION_FLAG
+        # FFmpeg embeds its configure arguments in each library.
+        cmd = ['./src/configure', *dep['configure'], f'--prefix={FFMPEG_PREFIX}',
                '--arch=aarch64', '--target-os=darwin', '--enable-cross-compile',
-               f'--cc={compiler}', f'--strip={strip}', f'--sysroot={sdkpath}',
-               f'--metalcc={metal} -target {metal_target} -fmodules-cache-path={metal_cache}',
-               f'--metallib={metallib}',
-               f'--extra-cflags={flags}', f'--extra-ldflags={flags}']
+               '--cc=./tools/clang', '--strip=./tools/strip', '--sysroot=./sdk',
+               f'--metalcc=./tools/metal -target {metal_target} -fmodules-cache-path=./metal-module-cache',
+               '--metallib=./tools/metallib',
+               f'--extra-cflags={ff_flags}', f'--extra-ldflags={ff_flags}']
         run(cmd, ff, log, env)
         config = (ff / 'config.h').read_text()
         components = (ff / 'config_components.h').read_text()
@@ -197,7 +211,12 @@ def build(args):
         if '#define CONFIG_YADIF_VIDEOTOOLBOX_FILTER 1' not in components:
             raise ValueError('YADIF VideoToolbox was not enabled')
         run(['make', f'-j{args.jobs}'], ff, log, env)
-        run(['make', 'install'], ff, log, env)
+        with tempfile.TemporaryDirectory(prefix='ffmpeg-install-', dir=stage) as install:
+            run(['make', 'install', f'DESTDIR={install}'], ff, log, env)
+            for child in (Path(install) / FFMPEG_PREFIX.lstrip('/')).iterdir():
+                child.rename(stage / child.name)
+        for file in (stage / 'lib/pkgconfig').glob('lib*.pc'):
+            file.write_text(file.read_text().replace(f'prefix={FFMPEG_PREFIX}\n', f'prefix={stage}\n'))
         env['PKG_CONFIG_LIBDIR'] = str(stage / 'lib/pkgconfig')
         env['PKG_CONFIG_PATH'] = str(stage / 'lib/pkgconfig')
         for name in ('libpng', 'plutovg', 'plutosvg', 'libaribtlv', 'libaribcaption'):

@@ -85,6 +85,10 @@ def validate_binary(binary, destination):
         raise ValueError(f'wrong architecture: {binary.name}')
     if any(path.startswith('/') for path in rpaths(binary)):
         raise ValueError(f'absolute runtime search path: {binary.name}')
+    data = binary.read_bytes()
+    if any(marker in data for marker in (os.fsencode(ROOT) + b'/', b'/Users/', b'/home/',
+                                         b'/private/var/folders/', b'/.local/')):
+        raise ValueError(f'private build path in {binary.name}')
 
 
 def framework_name(library):

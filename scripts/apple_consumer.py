@@ -15,7 +15,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from dependencies import APP_EXTENSION_FLAG, DESTINATIONS, digest  # noqa: E402
+from dependencies import APP_EXTENSION_FLAG, DESTINATIONS, FFMPEG_PREFIX, digest  # noqa: E402
 
 FORMAT_READER = 'KirinoFormatReader'
 FORMAT_READER_ID = 'io.github.ci7lus.libkirino.test.formatreader'
@@ -42,6 +42,9 @@ def verify_prefix(prefix, destination, media_extension=False):
         raise ValueError('app-extension-safe dependency prefix required')
     if record['identity'].get('lock') != json.loads((ROOT / 'dependencies/lock.json').read_text()):
         raise ValueError('dependency lock mismatch')
+    ffmpeg_config = record.get('ffmpeg_configuration')
+    if ffmpeg_config is not None and f'--prefix={FFMPEG_PREFIX}' not in ffmpeg_config.split():
+        raise ValueError('FFmpeg configuration lacks the portable install prefix')
     for dependency in record['identity']['lock']['dependencies'].values():
         for patch in dependency['patches']:
             if digest(ROOT / patch['path']) != patch['sha256']:

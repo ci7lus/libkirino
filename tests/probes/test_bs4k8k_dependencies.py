@@ -47,6 +47,12 @@ class PrefixValidationTests(unittest.TestCase):
         self.assertEqual(apple_consumer.verify_prefix(self.prefix, 'macos-arm64'),
                          digest(self.prefix / 'manifest.json'))
 
+    def test_legacy_ffmpeg_build_prefix_is_rejected(self):
+        self.record['ffmpeg_configuration'] = '#define FFMPEG_CONFIGURATION "--prefix=/tmp/build-stage"'
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, 'portable install prefix'):
+            apple_consumer.verify_prefix(self.prefix, 'macos-arm64')
+
     def test_other_destination_is_rejected(self):
         with self.assertRaisesRegex(ValueError, 'destination mismatch'):
             apple_consumer.verify_prefix(self.prefix, 'ios-arm64')

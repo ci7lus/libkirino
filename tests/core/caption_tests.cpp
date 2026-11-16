@@ -2219,6 +2219,23 @@ static void b62_segment_documents_replace_earlier_ones() {
   }
 }
 
+static void b62_segment_replacement_keeps_capacity() {
+  auto c = b62::store();
+  for (int n = 0; n < 12; ++n) {
+    const auto label = std::to_string(n);
+    auto unit =
+        b62::unit(b62::head + R"(ttp:extent="1920px 1080px">
+ <head><layout><region xml:id="r" tts:origin="0px 0px" tts:extent="1920px 1080px"/></layout></head>
+ <body><div><p region="r" begin="0s" end="2s">)" +
+                  label + R"(</p><p region="r" begin="2s" end="4s">next</p></div></body></tt>)");
+    CHECK_EQ(kirino_caption_feed_at(c.get(), &unit->packet, nullptr), KIRINO_OK);
+    auto snapshot = b62::select(c.get(), 500);
+    const auto &view = *kirino_caption_snapshot_view(snapshot.get());
+    CHECK_EQ(view.state, KIRINO_CAPTION_AVAILABLE);
+    CHECK_EQ(std::string(view.text, view.text_size), label);
+  }
+}
+
 int main() {
   int failures = 0;
   for (auto &[name, test] : std::vector<std::pair<const char *, std::function<void()>>>{
@@ -2289,6 +2306,7 @@ int main() {
            {"b62_live_empty_document_clears", b62_live_empty_document_clears},
            {"b62_segment_documents_replace_earlier_ones",
             b62_segment_documents_replace_earlier_ones},
+           {"b62_segment_replacement_keeps_capacity", b62_segment_replacement_keeps_capacity},
            {"b62_timing_modes_place_or_refuse_documents",
             b62_timing_modes_place_or_refuse_documents},
            {"b62_snapshot_reports_the_subtitle_tag", b62_snapshot_reports_the_subtitle_tag},

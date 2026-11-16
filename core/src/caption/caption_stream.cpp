@@ -717,13 +717,11 @@ KirinoStatus KirinoCaption::feed_b62(const KirinoPacket &packet) {
     return refuse(KIRINO_LIMIT);
   }
   if (replaces) {
-    std::vector<std::decay_t<decltype(items.back())>> superseded;
     while (!items.empty() && items.back()->caption->pts >= *replaces) {
-      superseded.push_back(std::move(items.back()));
+      auto superseded = std::move(items.back());
       items.pop_back();
+      forget(*superseded);
     }
-    for (const auto &doc : superseded)
-      forget(*doc);
   }
   retained += sidecar_bytes;
   for (auto &doc : documents) {

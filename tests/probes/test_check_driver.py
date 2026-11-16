@@ -17,29 +17,37 @@ SPEC.loader.exec_module(DRIVER)
 
 
 class NativeGate(unittest.TestCase):
-    def test_playback_gate_requires_completed_measured_work(self):
-        data = {'status': 'completed', 'activeSeconds': 10, 'timingStatus': 'pass',
+    def playback_report(self):
+        return {'status': 'completed', 'activeSeconds': 10, 'timingStatus': 'pass',
                 'runtimeUnchanged': True, 'sourceUnchanged': True,
                 'stalePresentationSamples': 0, 'limitsReached': 0,
                 'suppliedVideoFrames': 60, 'suppliedAudioSamples': 48000,
                 'displayedSamples': 100, 'clockAdvanceSamples': 100,
-                'peakPendingBytes': 4096, 'peakRetainedOutputBytes': 4096,
+                'peakPendingBytes': 96 << 20, 'peakRetainedOutputBytes': 192 << 20,
+                'lastObservation': {'storage': {
+                    'pendingBytesLimit': 384 << 20, 'retainedOutputBytesLimit': 576 << 20,
+                    'sharedVideoBytesLimit': 1536 << 20, 'peakSharedVideoBytes': 384 << 20}},
                 'histogram': {'samples': 100}}
-        self.assertEqual(DRIVER.validate_playback_report(data, 10), 1)
+
+    def test_playback_gate_accepts_large_images_within_effective_limits(self):
+        self.assertEqual(DRIVER.validate_playback_report(self.playback_report(), 10), 1)
+
+    def test_playback_gate_requires_shared_video_measurement_and_checks_its_limit(self):
+        data = self.playback_report()
+        storage = data['lastObservation']['storage']
+        for peak in (None, storage['sharedVideoBytesLimit'] + 1):
+            storage['peakSharedVideoBytes'] = peak
+            with self.subTest(peak=peak), self.assertRaises(RuntimeError):
+                DRIVER.validate_playback_report(data, 10)
 
     def test_playback_gate_rejects_short_unverified_or_changed_runs(self):
-        data = {'status': 'completed', 'activeSeconds': 10, 'timingStatus': 'pass',
-                'runtimeUnchanged': True, 'sourceUnchanged': True,
-                'stalePresentationSamples': 0, 'limitsReached': 0,
-                'suppliedVideoFrames': 60, 'suppliedAudioSamples': 48000,
-                'displayedSamples': 100, 'clockAdvanceSamples': 100,
-                'peakPendingBytes': 4096, 'peakRetainedOutputBytes': 4096,
-                'histogram': {'samples': 100}}
+        data = self.playback_report()
         for key, value in [('status', 'running'), ('activeSeconds', 9.9),
                            ('timingStatus', 'unverified'), ('runtimeUnchanged', False),
                            ('sourceUnchanged', False), ('stalePresentationSamples', 1),
                            ('suppliedVideoFrames', 0), ('displayedSamples', 0),
-                           ('limitsReached', 1), ('peakPendingBytes', 64 * 1024 * 1024 + 1)]:
+                           ('limitsReached', 1), ('peakPendingBytes', (384 << 20) + 1),
+                           ('peakRetainedOutputBytes', (576 << 20) + 1)]:
             with self.subTest(key=key), self.assertRaises(RuntimeError):
                 DRIVER.validate_playback_report({**data, key: value}, 10)
 

@@ -2000,6 +2000,11 @@ public actor PlaybackSession {
       peakPendingBytes: max(peakPendingBytes, run?.worker.events.admission.peakBytes ?? 0),
       retainedOutputBytes: history.bytes,
       peakRetainedOutputBytes: history.peakBytes,
+      storage: PlaybackStorageObservation(
+        pendingBytesLimit: 2 * limits.pendingBytesPerKind,
+        retainedOutputBytesLimit: 2 * history.maxBytes,
+        sharedVideoBytesLimit: limits.maxVideoBytes,
+        peakSharedVideoBytes: videoImageBudget.map { Int($0.usage.peak_bytes) }),
       activeWorkers: activeWorkers, diagnostics: diagnosticCount, limitsReached: limitCount,
       rendererRate: presentation.rate, rendererFailed: presentation.failed,
       rawDisplayedSurfaceID: coherent ? presentation.surfaceID : nil,

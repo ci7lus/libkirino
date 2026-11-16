@@ -92,10 +92,17 @@ def validate_playback_report(data, duration):
                  and data.get('sourceUnchanged') is True)
     work = all(data.get(key, 0) > 0 for key in
                ('suppliedVideoFrames', 'suppliedAudioSamples', 'displayedSamples', 'clockAdvanceSamples'))
+    observation = data.get('lastObservation') or {}
+    storage = observation.get('storage') or {}
+
+    def within(peak, limit):
+        return type(peak) is int and type(limit) is int and limit > 0 and 0 <= peak <= limit
+
     bounds = (data.get('stalePresentationSamples', -1) == 0
               and data.get('limitsReached', -1) == 0
-              and 0 <= data.get('peakPendingBytes', -1) <= 64 * 1024 * 1024
-              and 0 <= data.get('peakRetainedOutputBytes', -1) <= 128 * 1024 * 1024)
+              and within(data.get('peakPendingBytes'), storage.get('pendingBytesLimit'))
+              and within(data.get('peakRetainedOutputBytes'), storage.get('retainedOutputBytesLimit'))
+              and within(storage.get('peakSharedVideoBytes'), storage.get('sharedVideoBytesLimit')))
     if not completed or not work or not bounds or data.get('histogram', {}).get('samples', 0) < 100:
         raise RuntimeError('UNPERFORMED or failed playback: duration, timing, work, identity or bounds')
     return 1

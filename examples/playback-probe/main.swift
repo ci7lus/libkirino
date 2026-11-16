@@ -460,13 +460,12 @@ func residentBytes() -> UInt64? {
             domain: "PlaybackProbe", code: 1,
             userInfo: [NSLocalizedDescriptionKey: "playback failed"])
         }
-        // The session's default pending and retained byte totals: two 8K image
-        // envelopes per pending lane and three per retained lane, audio and
-        // video. The shared native video total bounds them all.
-        let image = Int(kirino_video_default_limits().max_image_bytes)
-        if observation.limitsReached > 0 || observation.peakPendingBytes > 4 * image
-          || observation.peakRetainedOutputBytes > 6 * image
-        {
+        let storage = observation.storage
+        guard observation.limitsReached == 0,
+          current.peakPendingBytes <= storage.pendingBytesLimit,
+          current.peakRetainedOutputBytes <= storage.retainedOutputBytesLimit,
+          let peakVideo = storage.peakSharedVideoBytes, peakVideo <= storage.sharedVideoBytesLimit
+        else {
           throw NSError(
             domain: "PlaybackProbe", code: 1,
             userInfo: [NSLocalizedDescriptionKey: "resource bound reached"])

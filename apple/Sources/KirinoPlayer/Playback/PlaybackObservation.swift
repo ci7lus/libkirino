@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
 
+/// Effective byte limits and peak shared video reservations for the session.
+public struct PlaybackStorageObservation: Sendable, Codable {
+  public let pendingBytesLimit: Int
+  public let retainedOutputBytesLimit: Int
+  public let sharedVideoBytesLimit: Int
+  public let peakSharedVideoBytes: Int?
+}
+
 public struct PlaybackObservation: Sendable, Codable {
   public let state: PlaybackState
   public let generation: UInt64
@@ -13,6 +21,7 @@ public struct PlaybackObservation: Sendable, Codable {
   public let peakPendingBytes: Int
   public let retainedOutputBytes: Int
   public let peakRetainedOutputBytes: Int
+  public let storage: PlaybackStorageObservation
   public let activeWorkers: Int
   public let diagnostics: Int
   public let limitsReached: Int

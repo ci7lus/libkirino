@@ -29,6 +29,13 @@ python3 scripts/generate_information_content.py --check
 
 ## 変更に対応する試験を実行する
 
+Apple SiliconのMacでは次のコマンドで、依存の準備、入力の生成、CヘッダーのC11・C++20でのコンパイル、ネイティブ試験、対象のSwiftスイートの実行までを行えます。入力の生成にはlibx264、AAC、MPEG-2でエンコードできる`ffmpeg`を用意してください。生成先の`.local/fixtures/`と`.local/acceptance/`を他のチェックアウトと共有する環境では、個別の試験を使います。
+
+```sh
+python3 scripts/check_public.py
+```
+
+このコマンドはCTestの`acceptance`ラベルを除外します。実録画、GPU、実表示・実音、iOS実機が必要な試験は、それぞれ必要な入力やデバイスを用意して実行してください。  
 個別に実行する場合は、macOS用の依存とコアを先にビルドします。下記はApple Silicon向けです。
 
 ```sh

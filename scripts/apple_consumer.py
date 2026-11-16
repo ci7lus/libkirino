@@ -126,7 +126,8 @@ def verify_media_extension_closure(executable, frameworks):
     return closure
 
 
-def build_native(destination, prefix, root, log, jobs, configuration='Debug', media_extension=False):
+def build_native(destination, prefix, root, log, jobs, configuration='Debug',
+                 media_extension=False, package_archives=False):
     sdk, _, minimum = DESTINATIONS[destination]
     # Pin the selected Xcode SDK for every destination, as dependencies.py does.
     # Otherwise CMake may default macOS to another SDK than the one xcrun reports
@@ -143,9 +144,11 @@ def build_native(destination, prefix, root, log, jobs, configuration='Debug', me
         (ROOT / 'deinterlace', 'deinterlace', 'KD_FFMPEG_PREFIX', 'KirinoDeinterlace'),
     ]:
         extension_flags = []
+        if subdir == 'core':
+            extension_flags.append(f'-DKIRINO_PACKAGE_ARCHIVES={"ON" if package_archives else "OFF"}')
         if media_extension and subdir == 'core':
-            extension_flags = [f'-DCMAKE_{language}_FLAGS={APP_EXTENSION_FLAG}'
-                               for language in ('C', 'CXX', 'OBJCXX')]
+            extension_flags.extend(f'-DCMAKE_{language}_FLAGS={APP_EXTENSION_FLAG}'
+                                   for language in ('C', 'CXX', 'OBJCXX'))
             target = 'kirino_media_reader'
         run(['cmake', '-S', source, '-B', root / subdir, *configure, *extension_flags,
              f'-D{key}={prefix}'], log)

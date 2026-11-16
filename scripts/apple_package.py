@@ -91,6 +91,15 @@ def validate_binary(binary, destination):
         raise ValueError(f'private build path in {binary.name}')
 
 
+def validate_exports(binary, prefix, headers):
+    pattern = re.compile(r'\b(' + re.escape(prefix) + r'\w+)\s*\(')
+    declared = {'_' + name for header in headers for name in pattern.findall(header.read_text())}
+    symbols = subprocess.check_output(['xcrun', 'nm', '-gUj', binary], text=True).splitlines()
+    unexpected = sorted(set(symbols) - declared)
+    if not symbols or unexpected:
+        raise ValueError(f'expected only public C exports in {binary.name}; unexpected: {unexpected}')
+
+
 def framework_name(library):
     return 'KirinoNative_' + re.sub(r'[^A-Za-z0-9_]', '_',
                                    library.removeprefix('lib').removesuffix('.dylib'))
@@ -169,7 +178,7 @@ def native_frameworks(closure, destination, root, log):
 
 def build_slice(destination, prefix, root, log, jobs):
     root.mkdir(parents=True, exist_ok=True)
-    build_native(destination, prefix, root, log, jobs, 'Release')
+    build_native(destination, prefix, root, log, jobs, 'Release', package_archives=True)
     sdk, triple, _ = DESTINATIONS[destination]
     sdk_path = subprocess.check_output(['xcrun', '--sdk', sdk, '--show-sdk-path'], text=True).strip()
     framework = root / f'{BRIDGE}.framework'
@@ -181,14 +190,21 @@ def build_slice(destination, prefix, root, log, jobs):
     run(['xcrun', '--sdk', sdk, 'clang++', '-dynamiclib', '-std=c++20', '-fobjc-arc', '-O2',
          '-target', triple, '-isysroot', sdk_path, '-Wl,-headerpad_max_install_names',
          '-install_name', f'@rpath/{BRIDGE}.framework/{BRIDGE}',
+         '-Wl,-exported_symbol,_kirino_*',
          '-I', source / 'include', '-I', ROOT / 'core/src', '-I', ROOT / 'deinterlace/include',
          '-I', prefix / 'include', *sorted(source.glob('*.mm')),
-         '-L', root / 'core', '-lkirino_core', '-lkirino_analysis', '-L', root / 'deinterlace', '-lKirinoDeinterlace',
-         '-L', prefix / 'lib', '-lavutil', '-lswscale', '-lswresample',
+         '-Xlinker', '-force_load', '-Xlinker', root / 'core/libkirino_core.a',
+         '-Xlinker', '-force_load', '-Xlinker', root / 'core/libkirino_analysis.a',
+         '-L', root / 'deinterlace', '-lKirinoDeinterlace',
+         '-L', prefix / 'lib', '-lavformat', '-lavcodec', '-lavutil', '-lswscale', '-lswresample',
+         '-laribcaption', '-laribtlv', '-liconv', '-lz',
          '-framework', 'Foundation', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
          '-framework', 'AudioToolbox', '-framework', 'CoreGraphics', '-framework', 'IOSurface',
          '-framework', 'Metal', '-o', binary], log)
-    closure = runtime_closure(binary, [root / 'core', root / 'deinterlace', prefix / 'lib'])
+    validate_exports(binary, 'kirino_', (framework / 'Headers').glob('*.h'))
+    validate_exports(root / 'deinterlace/libKirinoDeinterlace.dylib', 'kd_',
+                     (ROOT / 'deinterlace/include').glob('*.h'))
+    closure = runtime_closure(binary, [root / 'deinterlace', prefix / 'lib'])
     libraries = root / 'libraries'
     if libraries.exists():
         shutil.rmtree(libraries)

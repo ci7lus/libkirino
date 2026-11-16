@@ -8,6 +8,14 @@ KirinoPlayerは共通のデマルチプレクサーとデコーダーをAppleの
 次の表示が成功するかセッションが停止するまで、静止表示には元の番組と適用済み字幕の記録が残ります。  
 録画の一時停止・再開や、接続を維持したライブ再生での停滞からの復帰は、それぞれ別の動作です。[ライブと録画の再生操作](#live-controls)を参照してください。
 
+```swift
+let session = await PlaybackSession()
+let catalog = try await session.prepare(PlaybackSourceContext(.file(url)))
+try await session.play()
+await session.pause()
+await session.stop()
+```
+
 `PlaybackSession(connectionTimeout: .seconds(90))`で再生準備の制限時間を指定できます。既定値は60秒です。  
 ソースを開いてデマルチプレクサーを準備するまでを対象とし、一時停止したライブ入力を`play()`で開き直すときにも適用します。  
 制限時間を超えると`PlaybackFailure.limit`を投げます。準備中でも停止やキャンセルができます。  

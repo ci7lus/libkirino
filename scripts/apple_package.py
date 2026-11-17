@@ -216,20 +216,17 @@ def build_slice(destination, prefix, root, log, jobs, sdk_version):
          '-target', triple, '-isysroot', sdk_path, '-Wl,-headerpad_max_install_names',
          '-install_name', f'@rpath/{BRIDGE}.framework/{BRIDGE}',
          '-Wl,-exported_symbol,_kirino_*',
-         '-I', source / 'include', '-I', ROOT / 'core/src', '-I', ROOT / 'deinterlace/include',
-         '-I', prefix / 'include', *sorted(source.glob('*.mm')),
+         '-I', source / 'include', '-I', ROOT / 'core/src',
+         '-I', prefix / 'include', *sorted(source.rglob('*.mm')),
          '-Xlinker', '-force_load', '-Xlinker', root / 'core/libkirino_core.a',
          '-Xlinker', '-force_load', '-Xlinker', root / 'core/libkirino_analysis.a',
-         '-L', root / 'deinterlace', '-lKirinoDeinterlace',
-         '-L', prefix / 'lib', '-lavformat', '-lavcodec', '-lavutil', '-lswscale', '-lswresample',
+         '-L', prefix / 'lib', '-lavformat', '-lavcodec', '-lavfilter', '-lavutil', '-lswscale', '-lswresample',
          '-laribcaption', '-laribtlv', '-liconv', '-lz',
          '-framework', 'Foundation', '-framework', 'CoreMedia', '-framework', 'CoreVideo',
          '-framework', 'AudioToolbox', '-framework', 'CoreGraphics', '-framework', 'IOSurface',
          '-framework', 'Metal', '-o', binary], log)
     validate_exports(binary, 'kirino_', (framework / 'Headers').glob('*.h'))
-    validate_exports(root / 'deinterlace/libKirinoDeinterlace.dylib', 'kd_',
-                     (ROOT / 'deinterlace/include').glob('*.h'))
-    closure = runtime_closure(binary, [root / 'deinterlace', prefix / 'lib'])
+    closure = runtime_closure(binary, [prefix / 'lib'])
     libraries = root / 'libraries'
     if libraries.exists():
         shutil.rmtree(libraries)
@@ -327,7 +324,7 @@ def generate(args):
         raise ValueError('output and build root must not overlap')
     state = source_archive.snapshot(ROOT)
     input_paths = {str(file.relative_to(ROOT))
-                   for folder in ['core', 'deinterlace', 'apple/Sources', 'dependencies', 'docs']
+                   for folder in ['core', 'apple/Sources', 'dependencies', 'docs']
                    for file in (ROOT / folder).rglob('*')
                    if (file.is_file() or file.is_symlink()) and '__pycache__' not in file.parts}
     input_paths.update([SDK_VERSION_FILE, 'scripts/apple_package.py', 'scripts/apple_consumer.py',
@@ -411,7 +408,7 @@ libkirinoには `LICENSE` が適用されます。
                   'generatorSHA256': digest(Path(__file__)), 'destinations': records,
                   'nativeTargets': native_targets,
                   'sourceHashes': {name: entry['sha256'] for name, entry in state['files'].items()
-                                   if name.startswith(('core/', 'deinterlace/', 'apple/Sources/'))
+                                   if name.startswith(('core/', 'apple/Sources/'))
                                    and 'sha256' in entry},
                   **package_inventory(stage)}
         (stage / 'Provenance.json').write_text(json.dumps(record, indent=2) + '\n')

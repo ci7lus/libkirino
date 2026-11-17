@@ -365,6 +365,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     "-framework CoreMedia" "-framework Foundation" "-framework MediaExtension"
     PRIVATE kirino_analysis FFmpeg::avcodec FFmpeg::avutil FFmpeg::swresample
     "-framework AudioToolbox" "-framework CoreFoundation" "-framework CoreGraphics" "-framework CoreVideo")
+  if(BUILD_TESTING)
+    add_subdirectory(tests/apple/deinterlace)
+  endif()
 endif()
 include(CTest)
 if(BUILD_TESTING)

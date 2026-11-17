@@ -185,7 +185,7 @@ def probe(args, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('suite', choices=['core', 'deinterlace', 'apple', 'probe', 'consumer'])
+    parser.add_argument('suite', choices=['core', 'apple', 'probe', 'consumer'])
     parser.add_argument('--case', required=True)
     parser.add_argument('--build-dir', type=Path)
     parser.add_argument('--destination', choices=['macos-arm64', 'ios-arm64', 'ios-simulator-arm64'])

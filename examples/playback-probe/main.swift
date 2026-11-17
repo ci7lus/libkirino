@@ -230,7 +230,7 @@ func sourceHash(_ url: URL) throws -> String {
 
 func runtimeImages() throws -> [RuntimeImage] {
   let prefixes = [
-    "libkirino_", "libKirinoDeinterlace", "libavcodec", "libavformat", "libavfilter",
+    "libkirino_", "libavcodec", "libavformat", "libavfilter",
     "libavutil",
     "libswscale", "libswresample", "libaribcaption", "KirinoAppleBridge",
   ]

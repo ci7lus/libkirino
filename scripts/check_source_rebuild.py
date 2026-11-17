@@ -35,7 +35,7 @@ def rebuild(root, report, xcode_build):
             f'(deny file-read-data (subpath {json.dumps(str(root), ensure_ascii=False)}))')
         env = os.environ.copy()
         for key in ('PYTHONPATH', 'KIRINO_DEPS_PREFIX', 'KIRINO_CORE_BUILD',
-                    'KIRINO_DEINTERLACE_BUILD', 'DYLD_LIBRARY_PATH', 'DYLD_FRAMEWORK_PATH'):
+                    'DYLD_LIBRARY_PATH', 'DYLD_FRAMEWORK_PATH'):
             env.pop(key, None)
         env['PWD'] = str(tree)
         with (report / 'rebuild.log').open('w') as log:

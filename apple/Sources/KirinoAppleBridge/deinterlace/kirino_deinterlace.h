@@ -52,6 +52,7 @@ typedef struct KDOutput KDOutput;
  * The Metal backend requires IOSurface-backed NV12 in video or full range.
  * An unknown method is INVALID and creates nothing. The method is fixed for the
  * processor; reset keeps it. */
+#pragma GCC visibility push(hidden)
 KDStatus kd_create(const KDConfig *, KDProcessor **);
 KDStatus kd_send(KDProcessor *, const KDFrame *);
 KDStatus kd_receive(KDProcessor *, KDOutput **);
@@ -61,6 +62,7 @@ void kd_destroy(KDProcessor *);
 const KDFrame *kd_output_view(const KDOutput *);
 void kd_output_retain(KDOutput *);
 void kd_output_release(KDOutput *);
+#pragma GCC visibility pop
 #ifdef __cplusplus
 }
 #endif

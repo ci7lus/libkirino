@@ -13,7 +13,7 @@ def compile_probe(products, executable, source, support=()):
         'xcrun', 'swiftc', '-DDEBUG', '-swift-version', '6', '-parse-as-library',
         '-I', products, '-I', ROOT / 'apple/Sources/KirinoAppleBridge/include',
         '-Xcc', '-I' + str(ROOT / 'core/include'),
-        '-Xcc', '-I' + str(ROOT / 'deinterlace/include'), '-F', products,
+        '-F', products,
         '-F', products / 'PackageFrameworks', source, *support,
         libraries / 'KirinoTest.debug.dylib',
         '-Xlinker', '-rpath', '-Xlinker', libraries,

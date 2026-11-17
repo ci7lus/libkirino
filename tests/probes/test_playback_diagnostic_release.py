@@ -28,7 +28,7 @@ class PlaybackDiagnosticReleaseTests(unittest.TestCase):
                 return subprocess.run(['xcrun', 'swiftc', '-typecheck', '-I', products,
                     '-I', ROOT / 'apple/Sources/KirinoAppleBridge/include',
                     '-Xcc', '-I' + str(ROOT / 'core/include'),
-                    '-Xcc', '-I' + str(ROOT / 'deinterlace/include'), source],
+                    source],
                     capture_output=True, text=True)
             source.write_text('import KirinoPlayer\nfunc inspect(_ session: PlaybackSession) async { _ = await session.videoDiagnostics() }\n')
             self.assertEqual(compile(DEBUG).returncode, 0)

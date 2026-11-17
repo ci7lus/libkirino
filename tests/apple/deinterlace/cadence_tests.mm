@@ -40,7 +40,7 @@ static void cadence(const std::vector<KDFieldOrder> &orders, bool nonuniform = f
     auto fields = outputs_per_input(f.order, config);
     auto duration = fields == 1 ? f.duration : CMTimeMultiplyByRatio(f.duration, 1, 2);
     auto pts = f.pts;
-    for (int i = 0; i < fields; ++i) {
+    for (size_t i = 0; i < fields; ++i) {
       const auto *v = kd_output_view(output[n++].get());
       CHECK_EQ(CMTimeCompare(v->pts, pts), 0);
       CHECK_EQ(CMTimeCompare(v->duration, duration), 0);

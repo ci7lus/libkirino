@@ -22,7 +22,6 @@ extern "C" {
 
 - (void)dealloc {
   av_frame_free(&frame);
-  [super dealloc];
 }
 
 @end
@@ -57,11 +56,13 @@ KDStatus owned_buffer(AVFrame *frame, CVPixelBufferRef *output) {
   auto surface = CVPixelBufferGetIOSurface(native);
   CVPixelBufferRef wrapper = nullptr;
   auto attributes = @{
-    (id)kCVPixelBufferPixelFormatTypeKey : @(CVPixelBufferGetPixelFormatType(native)),
-    (id)kCVPixelBufferMetalCompatibilityKey : @YES
+    (__bridge NSString *)
+    kCVPixelBufferPixelFormatTypeKey : @(CVPixelBufferGetPixelFormatType(native)),
+    (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey : @YES
   };
-  if (!surface || CVPixelBufferCreateWithIOSurface(nullptr, surface, (CFDictionaryRef)attributes,
-                                                   &wrapper) != kCVReturnSuccess) {
+  if (!surface ||
+      CVPixelBufferCreateWithIOSurface(nullptr, surface, (__bridge CFDictionaryRef)attributes,
+                                       &wrapper) != kCVReturnSuccess) {
     av_frame_free(&frame);
     return KD_FAILED;
   }
@@ -74,9 +75,8 @@ KDStatus owned_buffer(AVFrame *frame, CVPixelBufferRef *output) {
   // cycle.
   auto lease = [[KDNativeFrameLease alloc] init];
   lease->frame = frame;
-  CVBufferSetAttachment(wrapper, CFSTR("org.libkirino.deinterlace.native-frame"), (CFTypeRef)lease,
-                        kCVAttachmentMode_ShouldNotPropagate);
-  [lease release];
+  CVBufferSetAttachment(wrapper, CFSTR("org.libkirino.deinterlace.native-frame"),
+                        (__bridge CFTypeRef)lease, kCVAttachmentMode_ShouldNotPropagate);
   CVBufferPropagateAttachments(native, wrapper);
   *output = wrapper;
   return KD_OK;

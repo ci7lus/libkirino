@@ -136,23 +136,18 @@ def build_native(destination, prefix, root, log, jobs, configuration='Debug',
     configure = ['-G', 'Ninja', f'-DCMAKE_BUILD_TYPE={configuration}', '-DBUILD_TESTING=OFF',
                  '-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-headerpad_max_install_names',
                  '-DCMAKE_OSX_ARCHITECTURES=arm64', f'-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}',
-                 f'-DCMAKE_OSX_SYSROOT={sdk_path}']
+                 f'-DCMAKE_OSX_SYSROOT={sdk_path}', f'-DKIRINO_DEPS_PREFIX={prefix}',
+                 f'-DKIRINO_PACKAGE_ARCHIVES={"ON" if package_archives else "OFF"}']
     if destination != 'macos-arm64':
         configure += ['-DCMAKE_SYSTEM_NAME=iOS', '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY']
-    for source, subdir, key, target in [
-        (ROOT, 'core', 'KIRINO_DEPS_PREFIX', 'kirino_core'),
-        (ROOT / 'deinterlace', 'deinterlace', 'KD_FFMPEG_PREFIX', 'KirinoDeinterlace'),
-    ]:
-        extension_flags = []
-        if subdir == 'core':
-            extension_flags.append(f'-DKIRINO_PACKAGE_ARCHIVES={"ON" if package_archives else "OFF"}')
-        if media_extension and subdir == 'core':
-            extension_flags.extend(f'-DCMAKE_{language}_FLAGS={APP_EXTENSION_FLAG}'
-                                   for language in ('C', 'CXX', 'OBJCXX'))
-            target = 'kirino_media_reader'
-        run(['cmake', '-S', source, '-B', root / subdir, *configure, *extension_flags,
-             f'-D{key}={prefix}'], log)
-        run(['cmake', '--build', root / subdir, '--target', target, '--parallel', str(jobs)], log)
+    target = 'kirino_core'
+    if media_extension:
+        configure.extend(f'-DCMAKE_{language}_FLAGS={APP_EXTENSION_FLAG}'
+                         for language in ('C', 'CXX', 'OBJCXX'))
+        target = 'kirino_media_reader'
+    core = root / 'core'
+    run(['cmake', '-S', ROOT, '-B', core, *configure], log)
+    run(['cmake', '--build', core, '--target', target, '--parallel', str(jobs)], log)
 
 
 def embed(app, executable, libraries, macos, identity, extension_executable=None):
@@ -336,11 +331,10 @@ def build(args):
     macos = destination == 'macos-arm64'
     env = os.environ.copy()
     if package:
-        for key in ('KIRINO_DEPS_PREFIX', 'KIRINO_CORE_BUILD', 'KIRINO_DEINTERLACE_BUILD'):
+        for key in ('KIRINO_DEPS_PREFIX', 'KIRINO_CORE_BUILD'):
             env.pop(key, None)
     else:
-        env.update(KIRINO_DEPS_PREFIX=str(prefix), KIRINO_CORE_BUILD=str(root / 'core'),
-                   KIRINO_DEINTERLACE_BUILD=str(root / 'deinterlace'))
+        env.update(KIRINO_DEPS_PREFIX=str(prefix), KIRINO_CORE_BUILD=str(root / 'core'))
         build_native(destination, prefix, root, log, args.jobs, args.configuration, args.media_extension)
     native_seconds = time.monotonic() - started
     tool = shutil.which('xcodegen')
@@ -372,12 +366,12 @@ def build(args):
     identity_file = consumer / 'Shared/BuildIdentity.json'
     identity_file.unlink(missing_ok=True)
     if args.configuration == 'Debug':
-        from playback_build_identity import generate
+        from playback_build_identity import generate, input_files
         native_files = (list((package / 'Frameworks').rglob('*.dylib')) +
                         [file for file in (package / 'Frameworks').rglob('*')
                          if file.is_file() and file.parent.suffix == '.framework' and file.name == file.parent.stem]
-                        if package else [root / 'core/libkirino_core.dylib',
-                            root / 'core/libkirino_analysis.dylib', root / 'deinterlace/libKirinoDeinterlace.dylib'])
+                        if package else [root / 'core/libkirino_core.dylib', root / 'core/libkirino_analysis.dylib',
+                            *input_files([ROOT / 'apple/Sources/KirinoAppleBridge/deinterlace'])])
         if package and not native_files:
             native_files = [file for file in package.rglob('*') if file.is_file()
                             and (file.suffix == '.dylib' or file.parent.suffix == '.framework'
@@ -432,7 +426,7 @@ def build(args):
         identity = hashlib.sha1(Path(str(certificate) + '0').read_bytes()).hexdigest()
         signing_options = ['--preserve-metadata=entitlements']
     frameworks = (app / ('Contents/Frameworks' if macos else 'Frameworks') if package else
-                  embed(app, executable, [root / 'core', root / 'deinterlace', prefix / 'lib'],
+                  embed(app, executable, [root / 'core', prefix / 'lib'],
                         macos, identity, extension_executable))
     embedded = [*frameworks.glob('*.dylib'),
                 *(f / f.stem for f in frameworks.glob('*.framework'))]
@@ -453,7 +447,7 @@ def build(args):
             if not (frameworks / f'{name}.framework' / name).is_file():
                 raise ValueError(f'missing framework: {name}')
     else:
-        for name in ['libkirino_core.dylib', 'libKirinoDeinterlace.dylib']:
+        for name in ['libkirino_core.dylib', 'libkirino_analysis.dylib']:
             if not (frameworks / name).is_file():
                 raise ValueError(f'missing {name}')
     for binary in binaries:

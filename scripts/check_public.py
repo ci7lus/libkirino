@@ -36,8 +36,7 @@ def require(command, log, env=None):
 
 def strict_headers(report):
     public = ROOT / 'core/include'
-    deinterlace = ROOT / 'deinterlace/include'
-    headers = sorted([*(public / 'kirino').glob('*.h'), *deinterlace.glob('*.h')])
+    headers = sorted((public / 'kirino').glob('*.h'))
     if not headers:
         raise RuntimeError('no public headers found')
     log = report / 'headers.log'
@@ -86,7 +85,6 @@ def missing_swift_suites(output):
 def swift(build, report, prefix, jobs):
     env = {**os.environ, 'KIRINO_DEPS_PREFIX': str(prefix),
            'KIRINO_CORE_BUILD': str(build / 'core'),
-           'KIRINO_DEINTERLACE_BUILD': str(build / 'deinterlace'),
            'CLANG_MODULE_CACHE_PATH': str(build / 'apple' / 'ModuleCache')}
     log = report / 'swift.log'
     tests = '|'.join(SWIFT_SUITES)
@@ -131,19 +129,15 @@ def main():
     verify_prefix(prefix, 'macos-arm64')
     require([sys.executable, 'tests/probes/generate_apple_fixtures.py'], report / 'fixtures.log')
     require([sys.executable, 'tests/integration/generate_cases.py'], report / 'acceptance-fixtures.log')
-    for target, source, key in (
-        ('core', ROOT, 'KIRINO_DEPS_PREFIX'),
-        ('deinterlace', ROOT / 'deinterlace', 'KD_FFMPEG_PREFIX'),
-    ):
-        require(['cmake', '-S', source, '-B', build / target, '-G', 'Ninja',
-                 '-DBUILD_TESTING=ON', f'-D{key}={prefix}'], report / f'{target}-configure.log')
-        require(['cmake', '--build', build / target, '--parallel', str(args.jobs)],
-                report / f'{target}-build.log')
+    core = build / 'core'
+    require(['cmake', '-S', ROOT, '-B', core, '-G', 'Ninja',
+             '-DBUILD_TESTING=ON', f'-DKIRINO_DEPS_PREFIX={prefix}'], report / 'core-configure.log')
+    require(['cmake', '--build', core, '--parallel', str(args.jobs)], report / 'core-build.log')
     require([build / 'core/mmt_analysis_tests', '--write-fixture', ROOT / '.local/fixtures/mmt-information.mmts'],
             report / 'mmt-fixture.log')
-    results = [native(build / target, report, args.jobs) for target in ('core', 'deinterlace')]
-    results.append(swift(build, report, prefix, args.jobs))
-    return 0 if all(results) else 1
+    native_passed = native(core, report, args.jobs)
+    swift_passed = swift(build, report, prefix, args.jobs)
+    return 0 if native_passed and swift_passed else 1
 
 
 if __name__ == '__main__':

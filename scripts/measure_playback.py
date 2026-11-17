@@ -132,7 +132,7 @@ def main():
     parser.add_argument('--telemetry-only', action='store_true',
                         help='Keep missing displayed pixels unverified while measuring media telemetry')
     parser.add_argument('--diagnostic-comparison', action='store_true',
-                        help='Require both apps to be Debug and their native image UUIDs to match')
+                        help='Require Debug apps with matching core image UUIDs and deinterlacer build inputs')
     args = parser.parse_args()
     if args.runs < 1 or not 0 <= args.warmup < args.seconds <= 86400:
         parser.error('require positive runs and 0 <= warmup < seconds <= 86400')
@@ -145,18 +145,25 @@ def main():
     hashes = {key: artifact_hashes(app) for key, app in apps.items()}
     if any(not files for files in hashes.values()):
         raise ValueError('missing app artifact')
+    shared_core = {'libkirino_core.dylib', 'libkirino_analysis.dylib'}
     native_uuids = {}
+    native_inputs = {}
     if args.diagnostic_comparison:
         for side, app in apps.items():
             if not (app / 'Contents/MacOS/KirinoTest.debug.dylib').is_file():
                 raise ValueError('diagnostic comparison requires two Debug apps')
             native_uuids[side] = {}
-            for name in ('libkirino_core.dylib', 'libkirino_analysis.dylib', 'libKirinoDeinterlace.dylib'):
+            for name in sorted(shared_core):
                 value = subprocess.check_output(['xcrun', 'dwarfdump', '--uuid', app / 'Contents/Frameworks' / name], text=True)
                 native_uuids[side][name] = value.split()[1]
+            identity = json.loads((app / 'Contents/Resources/BuildIdentity.json').read_text())
+            native_inputs[side] = identity['nativeSHA256']
         if native_uuids['baseline'] != native_uuids['candidate']:
             raise ValueError('native image identities differ')
+        if native_inputs['baseline'] != native_inputs['candidate']:
+            raise ValueError('native build inputs differ')
     record = {'diagnosticComparison': args.diagnostic_comparison, 'nativeImageUUIDs': native_uuids,
+              'nativeInputsSHA256': native_inputs,
               'telemetryOnly': args.telemetry_only,
               'exitEvidence': 'NSWorkspace launcher termination; app exit code unavailable; report and media work validated', 'cpuUnit': '100 percent = one CPU core; process user plus system CPU',
               'seconds': args.seconds, 'warmup': args.warmup,
@@ -195,7 +202,7 @@ def main():
                                 if not file.is_relative_to(app):
                                     raise ValueError('native image loaded outside selected app closure')
                                 loaded[file.name] = str(file)
-                        if not {'libkirino_core.dylib', 'libkirino_analysis.dylib', 'libKirinoDeinterlace.dylib'} <= loaded.keys():
+                        if not shared_core <= loaded.keys():
                             raise ValueError('loaded native closure unavailable')
                         while run.poll() is None:
                             try:

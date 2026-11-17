@@ -62,7 +62,7 @@ class AppleReleaseTests(unittest.TestCase):
             'revision': state['revision'],
             'dirty': False,
             'packageVersion': {'version': '0.1.0', 'build': 1},
-            'destinations': {'macos-arm64': {}, 'ios-arm64': {}},
+            'destinations': {'macos-arm64': {}, 'ios-arm64': {}, 'ios-simulator-arm64': {}},
             'nativeTargets': {},
             'correspondingSource': archive,
             **package_inventory(self.package),
@@ -117,6 +117,15 @@ class AppleReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'outside Package.swift'):
             apple_release.finalize(self.package, self.candidate)
         self.assertFalse((self.candidate / 'Assets').exists())
+
+    def test_refuses_package_without_simulator(self):
+        record = self.package / 'Provenance.json'
+        provenance = json.loads(record.read_text())
+        del provenance['destinations']['ios-simulator-arm64']
+        record.write_text(json.dumps(provenance))
+        with self.assertRaisesRegex(ValueError, 'iOS Simulator'):
+            apple_release.prepare(self.package, self.candidate)
+        self.assertFalse(self.candidate.exists())
 
     def test_excludes_local_swiftpm_state_from_published_package(self):
         settings = self.package / '.swiftpm/xcode/xcuserdata/local.plist'

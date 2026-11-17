@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Rebuild the macOS and iOS package from a clean corresponding-source export."""
+"""Rebuild the Apple SDK from a clean corresponding-source export."""
 import argparse
 import json
 import os
@@ -45,8 +45,7 @@ def rebuild(root, report, xcode_build):
         provenance = json.loads((package / 'Provenance.json').read_text())
         if provenance['revision'] != state['revision'] or provenance['dirty']:
             raise ValueError('rebuilt package does not identify the exported revision')
-        expected = set(DESTINATIONS) - {'ios-simulator-arm64'}
-        if set(provenance['destinations']) != expected:
+        if provenance['destinations'].keys() != DESTINATIONS.keys():
             raise ValueError('rebuilt package has unexpected destinations')
         for file, sha256 in provenance['files'].items():
             if digest(package / file) != sha256:

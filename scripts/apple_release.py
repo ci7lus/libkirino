@@ -15,11 +15,10 @@ import tempfile
 
 from apple_package import (BRIDGE, PACKAGE_LOCAL_STATE, ROOT, package_inventory,
                            package_manifest, read_sdk_version)
-from dependencies import digest
+from dependencies import DESTINATIONS, digest
 import source_archive
 
 REPOSITORY = 'https://github.com/ci7lus/libkirino'
-DESTINATIONS = {'macos-arm64', 'ios-arm64'}
 SOURCE_ARCHIVE = 'CorrespondingSource.tar.xz'
 MANIFEST = 'Package.swift'
 
@@ -45,8 +44,8 @@ def built_package(package, version):
         raise ValueError('SDK provenance must be a regular file')
     provenance = json.loads(record.read_text())
     if (provenance.get('packageVersion') != asdict(version)
-            or provenance['dirty'] or set(provenance['destinations']) != DESTINATIONS):
-        raise ValueError('build a clean macOS and iOS package for the current SDK version')
+            or provenance['dirty'] or provenance['destinations'].keys() != DESTINATIONS.keys()):
+        raise ValueError('build a clean SDK for macOS, iOS devices and iOS Simulator at the current SDK version')
     verify_inventory(package, provenance)
     source = provenance['correspondingSource']
     if (source['path'] != SOURCE_ARCHIVE or source['sha256'] != provenance['files'][SOURCE_ARCHIVE]):
@@ -175,7 +174,7 @@ def finalize(package, candidate):
         (sdk / 'README.md').write_text(f'''# KirinoPlayer {version.tag}
 
 XcodeでこのディレクトリをローカルのSwiftパッケージとして追加し、`KirinoPlayer` 製品を選択してください。
-対応する環境はarm64のMacでmacOS 15.4以降、iOS実機でiOS 18.4以降です。
+パッケージにはmacOS 15.4以降、iOS 18.4以降の実機、Apple Silicon上のiOS 18.4以降のSimulator向けのarm64スライスが入っています。
 
 `Provenance.json` にビルド時とリリース時のコミットを記録しています。
 `CorrespondingSource.tar.xz` にソースと再ビルド手順を収録しています。

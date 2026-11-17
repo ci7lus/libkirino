@@ -3,9 +3,16 @@ set -eu
 
 cd "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
-# The package covers macOS and iOS devices only; iOS Simulator is not a target.
 prefix_root=.local/prefix/video-owned
-destinations='macos-arm64 ios-arm64'
+destinations=$(python3 - <<'PY'
+import sys
+
+sys.path.insert(0, 'scripts')
+from dependencies import DESTINATIONS
+
+print(*DESTINATIONS)
+PY
+)
 
 for destination in $destinations; do
   prefix="$prefix_root/$destination"

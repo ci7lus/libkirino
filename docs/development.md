@@ -87,4 +87,4 @@ python3 scripts/apple_consumer.py build --destination macos-arm64 --media-extens
   --media-extension-profile "$KIRINO_FORMAT_READER_PROFILE"
 ```
 
-生成したKirinoTest.appを開き、システム設定でKirinoFormatReaderとKirinoTransportPreviewを有効にします。Finderでローカルの録画を選択し、スペースキーで開きます。配布用SDKの作成はSDKリリース手順を参照してください。
+生成したKirinoTest.appを開き、システム設定でKirinoFormatReaderとKirinoTransportPreviewを有効にします。Finderでローカルの録画を選択し、スペースキーで開きます。配布用SDKの作成は[SDKリリース手順](validation/sdk-release.md)を参照してください。

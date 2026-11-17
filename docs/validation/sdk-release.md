@@ -1,0 +1,31 @@
+# KirinoPlayer SDKの導入と配布
+
+<a name="install-a-release"></a>
+
+## リリースをインストールする
+
+Xcodeで`https://github.com/ci7lus/libkirino.git`をパッケージ依存関係に追加し、公開されているタグのバージョンを選びます。アプリのターゲットに`KirinoPlayer`製品を追加してください。SwiftPMはXCFrameworkのZIPをタグの`Package.swift`に記載されたチェックサムと照合します。  
+手動で導入する場合は、同じリリースから`KirinoPlayer-<タグ>.zip`と`SHA256SUMS`を取得します。`shasum -a 256`でZIPのSHA-256を求め、対応する行と照合してください。ZIPを展開し、`KirinoPlayer`ディレクトリをXcodeのローカルパッケージとして追加します。  
+SDKに同梱する`CorrespondingSource.tar.xz`は、リリースの`KirinoPlayer-<タグ>-Source.tar.xz`からも取得できます。展開した`libkirino-source/packaging/REBUILD.md`に、SDKの再ビルド手順と、変更した依存ライブラリをアプリに組み込む方法があります。
+
+## 配布ファイルを作成する
+
+リリース担当者は、ビルド前に`SDKVersion.json`のバージョンとビルド番号を設定します。タグはバージョンの先頭に`v`を付けたものです。配布済みの成果物を変更するときは新しいバージョンを使います。
+
+1. ビルド対象のコミットに作業ツリーが一致する状態で、リポジトリのルートから次を実行します。
+
+   ```sh
+   ./scripts/build_package.sh
+   python3 scripts/apple_release.py prepare
+   ```
+
+2. `.local/releases/<タグ>/Package.swift`をリポジトリのルートにコピーし、そのファイルだけをコミットします。生成されたマニフェストは、準備したXCFrameworkのZIPとそのSHA-256を指定しています。
+
+3. 作業ツリーがコミットと一致する状態で配布ファイルを確定します。ビルド元のコミットと異なる箇所はルートの`Package.swift`だけにしてください。
+
+   ```sh
+   python3 scripts/apple_release.py finalize
+   ```
+
+ビルド対象のコードや依存を変更した場合はSDKから作り直してください。別のリリース候補を用意するには、`prepare`と`finalize`に同じ新しいディレクトリを`--candidate`で指定します。  
+公開時は`finalize`が示すコミットにタグを付け、リリースの下書きに`Assets/`の全ファイルを添付します。公開後は、そのタグを指定してXcodeからパッケージを解決し、ダウンロードした成果物のチェックサムを照合してください。

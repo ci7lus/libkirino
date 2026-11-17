@@ -19,6 +19,7 @@ import source_archive
 
 BRIDGE = 'KirinoAppleBridge'
 SDK_VERSION_FILE = 'SDKVersion.json'
+PACKAGE_LOCAL_STATE = frozenset({'.build', '.swiftpm'})
 
 
 @dataclass(frozen=True)
@@ -243,15 +244,25 @@ def build_slice(destination, prefix, root, log, jobs, sdk_version):
     return framework, frameworks
 
 
-def package_manifest(native_targets):
+def package_manifest(native_targets, *, remote_artifacts=None):
     targets = [BRIDGE, *native_targets]
     dependencies = json.dumps(targets)
     if len(targets) > 1:
         dependencies = '[\n' + ''.join(f'        "{name}",\n' for name in targets) + '      ]'
-    binaries = '\n'.join(f'    .binaryTarget(\n'
-                         f'      name: "{name}",\n'
-                         f'      path: "Artifacts/{name}.xcframework"),'
-                         for name in targets)
+    if remote_artifacts is None:
+        binaries = '\n'.join(f'    .binaryTarget(\n'
+                             f'      name: "{name}",\n'
+                             f'      path: "Artifacts/{name}.xcframework"),'
+                             for name in targets)
+        source_path = ''
+    else:
+        binaries = '\n'.join(f'    .binaryTarget(\n'
+                             f'      name: "{name}",\n'
+                             f'      url:\n'
+                             f'        "{remote_artifacts[name][0]}",\n'
+                             f'      checksum: "{remote_artifacts[name][1]}"),'
+                             for name in targets)
+        source_path = '\n      path: "apple/Sources/KirinoPlayer",'
     return f'''// swift-tools-version: 6.0
 // SPDX-License-Identifier: MPL-2.0
 import PackageDescription
@@ -264,11 +275,33 @@ let package = Package(
 {binaries}
     .target(
       name: "KirinoPlayer",
-      dependencies: {dependencies},
+      dependencies: {dependencies},{source_path}
       resources: [.copy("Output/Shaders"), .copy("PrivacyInfo.xcprivacy")]),
   ]
 )
 '''
+
+
+def package_inventory(root):
+    root = root.resolve()
+    files, symlinks = {}, {}
+    paths = []
+    for entry in root.iterdir():
+        if entry.name in PACKAGE_LOCAL_STATE:
+            continue
+        paths.append(entry)
+        if entry.is_dir() and not entry.is_symlink():
+            paths.extend(entry.rglob('*'))
+    for path in sorted(paths):
+        name = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            link = os.readlink(path)
+            if Path(link).is_absolute() or not path.resolve(strict=True).is_relative_to(root):
+                raise ValueError(f'unsafe package symlink: {name}')
+            symlinks[name] = link
+        if path.is_file() and name != 'Provenance.json':
+            files[name] = digest(path)
+    return {'files': files, 'symlinks': symlinks}
 
 
 def generate(args):
@@ -380,8 +413,7 @@ libkirinoには `LICENSE` が適用されます。
                   'sourceHashes': {name: entry['sha256'] for name, entry in state['files'].items()
                                    if name.startswith(('core/', 'deinterlace/', 'apple/Sources/'))
                                    and 'sha256' in entry},
-                  'files': {str(p.relative_to(stage)): digest(p) for p in sorted(stage.rglob('*'))
-                            if p.is_file()}}
+                  **package_inventory(stage)}
         (stage / 'Provenance.json').write_text(json.dumps(record, indent=2) + '\n')
         shutil.move(stage, output)
         (root / 'report.json').write_text(json.dumps(

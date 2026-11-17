@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Generate a private, relocatable Swift package with shared native dependencies."""
 import argparse
+from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,29 @@ from dependencies import DESTINATIONS, digest, ensure_archive
 import source_archive
 
 BRIDGE = 'KirinoAppleBridge'
+SDK_VERSION_FILE = 'SDKVersion.json'
+
+
+@dataclass(frozen=True)
+class SDKVersion:
+    version: str
+    build: int
+
+    def __post_init__(self):
+        number = r'(?:0|[1-9][0-9]*)'
+        if not isinstance(self.version, str) or not re.fullmatch(rf'{number}\.{number}\.{number}', self.version):
+            raise ValueError('SDK version must use MAJOR.MINOR.PATCH')
+        if type(self.build) is not int or self.build < 1:
+            raise ValueError('SDK build must be a positive integer')
+
+    @property
+    def tag(self):
+        return 'v' + self.version
+
+
+def read_sdk_version(root):
+    value = json.loads((root / SDK_VERSION_FILE).read_text())
+    return SDKVersion(value['version'], value['build'])
 
 
 def runtime_closure(entry, directories):
@@ -110,7 +134,7 @@ def framework_install_name(name, destination):
     return f'@rpath/{name}.framework/{version}{name}'
 
 
-def finish_framework(framework, destination, install_names, log):
+def finish_framework(framework, destination, install_names, log, sdk_version):
     name = framework.stem
     binary = framework / name
     install_name = framework_install_name(name, destination)
@@ -125,8 +149,8 @@ def finish_framework(framework, destination, install_names, log):
     metadata = {'CFBundleExecutable': name,
                 'CFBundleIdentifier': 'io.github.ci7lus.libkirino.framework.' + name.replace('_', '-').lower(),
                 'CFBundleName': name, 'CFBundlePackageType': 'FMWK',
-                'CFBundleInfoDictionaryVersion': '6.0', 'CFBundleVersion': '1',
-                'CFBundleShortVersionString': '0.1.0'}
+                'CFBundleInfoDictionaryVersion': '6.0', 'CFBundleVersion': str(sdk_version.build),
+                'CFBundleShortVersionString': sdk_version.version}
     if destination == 'macos-arm64':
         metadata['LSMinimumSystemVersion'] = DESTINATIONS[destination][2]
         metadata['CFBundleSupportedPlatforms'] = ['MacOSX']
@@ -157,7 +181,7 @@ def finish_framework(framework, destination, install_names, log):
     run(['codesign', '--force', '--sign', '-', '--timestamp=none', framework], log)
 
 
-def native_frameworks(closure, destination, root, log):
+def native_frameworks(closure, destination, root, log, sdk_version):
     names = {name: framework_name(name) for name in closure}
     if len({name.lower() for name in names.values()}) != len(names):
         raise ValueError('native framework name collision')
@@ -171,12 +195,12 @@ def native_frameworks(closure, destination, root, log):
         framework = root / f'{names[name]}.framework'
         framework.mkdir()
         shutil.copy2(source, framework / names[name])
-        finish_framework(framework, destination, install_names, log)
+        finish_framework(framework, destination, install_names, log, sdk_version)
         frameworks[name] = framework
     return frameworks
 
 
-def build_slice(destination, prefix, root, log, jobs):
+def build_slice(destination, prefix, root, log, jobs, sdk_version):
     root.mkdir(parents=True, exist_ok=True)
     build_native(destination, prefix, root, log, jobs, 'Release', package_archives=True)
     sdk, triple, _ = DESTINATIONS[destination]
@@ -209,13 +233,13 @@ def build_slice(destination, prefix, root, log, jobs):
     if libraries.exists():
         shutil.rmtree(libraries)
     libraries.mkdir()
-    frameworks = native_frameworks(closure, destination, libraries, log)
+    frameworks = native_frameworks(closure, destination, libraries, log, sdk_version)
     install_names = {
         subprocess.check_output(['otool', '-D', source], text=True).splitlines()[-1].strip():
         framework_install_name(frameworks[name].stem, destination)
         for name, source in closure.items()
     }
-    finish_framework(framework, destination, install_names, log)
+    finish_framework(framework, destination, install_names, log, sdk_version)
     return framework, frameworks
 
 
@@ -273,11 +297,12 @@ def generate(args):
                    for folder in ['core', 'deinterlace', 'apple/Sources', 'dependencies', 'docs']
                    for file in (ROOT / folder).rglob('*')
                    if (file.is_file() or file.is_symlink()) and '__pycache__' not in file.parts}
-    input_paths.update(['scripts/apple_package.py', 'scripts/apple_consumer.py',
+    input_paths.update([SDK_VERSION_FILE, 'scripts/apple_package.py', 'scripts/apple_consumer.py',
                         'scripts/dependencies.py', 'scripts/source_archive.py'])
     missing = input_paths - state['files'].keys()
     if missing:
         raise ValueError(f'build source paths absent from snapshot; stage new inputs first: {sorted(missing)}')
+    sdk_version = read_sdk_version(ROOT)
     for name, dependency in lock['dependencies'].items():
         ensure_archive(name, dependency)
     root.mkdir(parents=True, exist_ok=True)
@@ -290,7 +315,8 @@ def generate(args):
     slices, library_names = {}, None
     try:
         for destination, (prefix, _, _) in bindings.items():
-            framework, libraries = build_slice(destination, prefix, root / destination, log, args.jobs)
+            framework, libraries = build_slice(destination, prefix, root / destination, log,
+                                               args.jobs, sdk_version)
             names = sorted(libraries)
             if library_names is not None and names != library_names:
                 raise ValueError('destinations have different native runtime closures')
@@ -347,6 +373,7 @@ libkirinoには `LICENSE` が適用されます。
             ROOT, ROOT / '.local/cache', stage / 'CorrespondingSource.tar.xz', state)
         record = {'schema': 1, 'privateDevelopmentOnly': True,
                   'revision': state['revision'], 'dirty': state['dirty'],
+                  'packageVersion': asdict(sdk_version),
                   'correspondingSource': corresponding_source,
                   'generatorSHA256': digest(Path(__file__)), 'destinations': records,
                   'nativeTargets': native_targets,

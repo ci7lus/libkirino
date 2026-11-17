@@ -16,6 +16,7 @@ class SourceArchiveTests(unittest.TestCase):
     def source_tree(self, root):
         (root / 'dependencies').mkdir()
         (root / 'cache').mkdir()
+        (root / 'SDKVersion.json').write_text('{"version": "0.1.0", "build": 1}\n')
         (root / 'value.cpp').write_text('int value() { return 42; }\n')
         upstream = root / 'cache/ffmpeg-test.tar.xz'
         upstream.write_bytes(b'pinned upstream archive')
@@ -23,7 +24,7 @@ class SourceArchiveTests(unittest.TestCase):
                 'sha256': hashlib.sha256(upstream.read_bytes()).hexdigest(), 'patches': []}}}
         (root / 'dependencies/lock.json').write_text(json.dumps(lock))
         files = {name: {'sha256': hashlib.sha256((root / name).read_bytes()).hexdigest(), 'mode': 0o644}
-                 for name in ['value.cpp', 'dependencies/lock.json']}
+                 for name in ['value.cpp', 'dependencies/lock.json', 'SDKVersion.json']}
         (root / 'SOURCE-MANIFEST.json').write_text(json.dumps({
             'schema': 1, 'revision': 'a' * 40, 'dirty': False, 'files': files}))
 

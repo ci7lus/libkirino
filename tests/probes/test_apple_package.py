@@ -41,7 +41,7 @@ class PackageTests(unittest.TestCase):
             frameworks.mkdir(parents=True)
             framework = apple_package.native_frameworks(
                 {'libvalue.dylib': library}, 'macos-arm64', frameworks,
-                root / 'package.log')['libvalue.dylib']
+                root / 'package.log', apple_package.read_sdk_version(ROOT))['libvalue.dylib']
             headers = framework / 'Versions/A/Headers'
             headers.mkdir()
             (headers / 'value.h').write_text('int value(void);\n')
@@ -83,7 +83,7 @@ class PackageTests(unittest.TestCase):
             frameworks.mkdir()
             packaged = apple_package.native_frameworks(
                 {'libentry.dylib': entry, 'libleaf.1.dylib': leaf},
-                'macos-arm64', frameworks, root / 'package.log')
+                'macos-arm64', frameworks, root / 'package.log', apple_package.read_sdk_version(ROOT))
             expected = {
                 'libentry.dylib': 'KirinoNative_entry',
                 'libleaf.1.dylib': 'KirinoNative_leaf_1',
@@ -129,11 +129,14 @@ class PackageTests(unittest.TestCase):
             subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-dynamiclib',
                             '-target', 'arm64-apple-ios18.4', source, '-o', library,
                             '-Wl,-headerpad_max_install_names', '-Wl,-install_name,@rpath/libvalue.dylib'], check=True)
+            version = apple_package.SDKVersion('0.2.4', 7)
             packaged = apple_package.native_frameworks(
-                {'libvalue.dylib': library}, 'ios-arm64', root, root / 'package.log')
+                {'libvalue.dylib': library}, 'ios-arm64', root, root / 'package.log', version)
             framework = packaged['libvalue.dylib']
             info = plistlib.loads((framework / 'Info.plist').read_bytes())
             self.assertEqual(info['CFBundleExecutable'], 'KirinoNative_value')
+            self.assertEqual(info['CFBundleShortVersionString'], '0.2.4')
+            self.assertEqual(info['CFBundleVersion'], '7')
             self.assertFalse((framework / 'Versions').exists())
             self.assertIn('@rpath/KirinoNative_value.framework/KirinoNative_value',
                           apple_package.linked(framework / 'KirinoNative_value'))
@@ -151,7 +154,7 @@ class PackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'collision'):
                 apple_package.native_frameworks(
                     {'liba-b.dylib': root / 'one', 'liba_b.dylib': root / 'two'},
-                    'macos-arm64', root, root / 'log')
+                    'macos-arm64', root, root / 'log', apple_package.read_sdk_version(ROOT))
 
     def test_framework_exports_public_dvr_header(self):
         import apple_package
@@ -190,7 +193,8 @@ class PackageTests(unittest.TestCase):
                             source, '-o', library, '-Wl,-headerpad_max_install_names',
                             '-Wl,-install_name,@rpath/libmetadata.dylib'], check=True)
             packaged = apple_package.native_frameworks(
-                {'libmetadata.dylib': library}, 'macos-arm64', root, root / 'package.log')
+                {'libmetadata.dylib': library}, 'macos-arm64', root, root / 'package.log',
+                apple_package.read_sdk_version(ROOT))
             manifest = packaged['libmetadata.dylib'] / 'Resources/PrivacyInfo.xcprivacy'
             self.assertTrue(manifest.is_file(), 'Metadata APIs need a manifest in their framework bundle')
             contents = plistlib.loads(manifest.read_bytes())

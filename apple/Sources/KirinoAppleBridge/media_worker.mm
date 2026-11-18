@@ -178,18 +178,39 @@ static const KirinoTrackView *choose_track(const KirinoCatalogView &catalog,
   return chosen;
 }
 
-static KirinoStatus create_slot(const KirinoTrackView &track, const KirinoMediaCatalogView &common,
-                                KirinoDecodeConfig config, uint64_t revision, DecoderSlot &slot) {
+static void decoder_selection_failure(KirinoSelectionResult &result, KirinoStatus status,
+                                      KirinoDecodeFailure failure = {}) {
+  result.state = KIRINO_SELECTION_UNAVAILABLE;
+  result.reason = status == KIRINO_AGAIN || status == KIRINO_END
+                      ? KIRINO_SELECTION_DECODER_CONFIGURATION
+                      : KIRINO_SELECTION_DECODER_FAILURE;
+  result.applied_track = {};
+  result.decoder_status = status;
+  result.decoder_failure = failure;
+}
+
+static bool create_slot(const KirinoTrackView &track, const KirinoMediaCatalogView &common,
+                        KirinoDecodeConfig config, uint64_t revision, DecoderSlot &slot,
+                        KirinoSelectionResult &result) {
   auto identity = track.id;
   auto metadata = common_track(common, identity);
-  if (!identity.value || !metadata)
-    return KIRINO_INVALID_DATA;
-  if (metadata->observed_offset > uint64_t(INT64_MAX))
-    return KIRINO_LIMIT;
+  if (!identity.value || !metadata) {
+    decoder_selection_failure(result, KIRINO_INVALID_DATA);
+    return false;
+  }
+  if (metadata->observed_offset > uint64_t(INT64_MAX)) {
+    decoder_selection_failure(result, KIRINO_LIMIT);
+    return false;
+  }
   KirinoDecoder *decoder = nullptr;
-  auto status = kirino_decoder_create(&track, &config, &decoder, nullptr);
+  KirinoDecodeFailure failure{};
+  auto status = kirino_decoder_create(&track, &config, &decoder, &failure);
   if (status != KIRINO_OK)
-    return status;
+    decoder_selection_failure(result, status, failure);
+  if (status != KIRINO_OK && status != KIRINO_AGAIN)
+    return false;
+  if (status == KIRINO_AGAIN)
+    result.state = KIRINO_SELECTION_PENDING;
   slot.decoder.reset(decoder);
   slot.id = track.id;
   slot.public_id = identity;
@@ -200,7 +221,7 @@ static KirinoStatus create_slot(const KirinoTrackView &track, const KirinoMediaC
   slot.codec = track.codec;
   slot.time_base_num = track.time_base_num;
   slot.time_base_den = track.time_base_den;
-  return KIRINO_OK;
+  return true;
 }
 
 static KirinoStatus
@@ -234,14 +255,8 @@ make_decoders(const KirinoCatalogView &catalog, const KirinoMediaCatalogView &co
       continue;
     }
     DecoderSlot slot;
-    auto status = create_slot(*chosen, common, config, media_revision, slot);
-    if (status != KIRINO_OK) {
-      result.state = KIRINO_SELECTION_UNAVAILABLE;
-      result.reason = KIRINO_SELECTION_UNSUPPORTED;
-      result.applied_track = {};
-      continue;
-    }
-    out.push_back(std::move(slot));
+    if (create_slot(*chosen, common, config, media_revision, slot, result))
+      out.push_back(std::move(slot));
   }
   return KIRINO_OK;
 }
@@ -493,8 +508,7 @@ extern "C" KirinoStatus kirino_apple_open_input(const KirinoSource *source,
     if (!out || !identity || !source || !source->info || !source->read || !source->seek ||
         !source->cancel || !source->retain || !source->release)
       return KIRINO_INVALID_DATA;
-    if (config.demux.input || config.demux.observer || config.time_probe_source ||
-        config.time_probe.observer)
+    if (config.demux.observer || config.time_probe_source || config.time_probe.observer)
       return KIRINO_INVALID_DATA;
     const auto selection = kirino::selection::parse(config.demux.selection);
     evidence.selection = {{KIRINO_ACQUISITION_PARTIAL, KIRINO_ACQUISITION_REASON_INCOMPLETE},
@@ -1084,10 +1098,23 @@ struct KirinoAppleWorker {
                                                   *kirino_media_catalog_view(previous_common.get()),
                                                   current, information, command, kind);
       };
-      if (!preserve_absent(KIRINO_MEDIA_AUDIO, audio_command))
-        choose_track(current, information, audio_command, KIRINO_MEDIA_AUDIO, audio_result);
-      if (!preserve_absent(KIRINO_MEDIA_VIDEO, video_command))
-        choose_track(current, information, video_command, KIRINO_MEDIA_VIDEO, video_result);
+      auto refresh_selection = [&](KirinoMediaKind kind, const KirinoAudioSelectionCommand &command,
+                                   KirinoSelectionResult &result) {
+        if (preserve_absent(kind, command))
+          return;
+        KirinoSelectionResult updated{};
+        const auto *chosen = choose_track(current, information, command, kind, updated);
+        if (result.state == KIRINO_SELECTION_PENDING) {
+          const auto *slot = lane(kind);
+          if (slot && chosen && same_identity(slot->public_id, chosen->id))
+            return;
+          if (slot)
+            remove_kind(kind);
+        }
+        result = updated;
+      };
+      refresh_selection(KIRINO_MEDIA_AUDIO, audio_command, audio_result);
+      refresh_selection(KIRINO_MEDIA_VIDEO, video_command, video_result);
       catalog.reset(raw);
       audio_result.media_revision = audio_revision;
       video_result.media_revision = video_revision;
@@ -1176,8 +1203,9 @@ struct KirinoAppleWorker {
                             [=](auto &slot) { return slot.id == id; });
       });
       for (const auto &slot : decoders)
-        if (!slot.has_start && std::find(seek_pending_tracks.begin(), seek_pending_tracks.end(),
-                                         slot.id) == seek_pending_tracks.end())
+        if (slot.decoder && !slot.has_start &&
+            std::find(seek_pending_tracks.begin(), seek_pending_tracks.end(), slot.id) ==
+                seek_pending_tracks.end())
           seek_pending_tracks.push_back(slot.id);
     }
     return KIRINO_OK;
@@ -1487,7 +1515,7 @@ struct KirinoAppleWorker {
     slot.membership_offset = run.observed_offset;
   }
 
-  KirinoStatus start_run(DecoderSlot &slot) {
+  KirinoStatus start_run(DecoderSlot &slot, KirinoDecodeFailure *detail = nullptr) {
     slot.decoder.reset();
     slot.codec_recovery = {};
     slot.ended = false;
@@ -1497,11 +1525,35 @@ struct KirinoAppleWorker {
     KirinoDecoder *raw = nullptr;
     KirinoDecodeFailure failure{};
     auto status = kirino_decoder_create(&slot.definition, &config, &raw, &failure);
+    if (detail)
+      *detail = failure;
     if (status == KIRINO_OK)
       slot.decoder.reset(raw);
     if (status == KIRINO_LIMIT)
       exceed(KIRINO_APPLE_BUDGET_DECODER, slot.kind, {}, {}, {}, failure.reason);
     return status;
+  }
+
+  void finish_pending_decoder(KirinoMediaKind kind, KirinoStatus status,
+                              KirinoDecodeFailure failure = {}) {
+    auto &result = kind == KIRINO_MEDIA_AUDIO ? audio_result : video_result;
+    if (result.state != KIRINO_SELECTION_PENDING)
+      return;
+    result.applied_revision = result.requested_revision;
+    if (status == KIRINO_OK) {
+      auto *slot = lane(kind);
+      result.state = KIRINO_SELECTION_AVAILABLE;
+      result.reason = KIRINO_SELECTION_NO_REASON;
+      result.applied_track = slot->public_id;
+      result.decoder_status = KIRINO_OK;
+      result.decoder_failure = {};
+      if (CMTIME_IS_NUMERIC(seek_target) ||
+          (byte_target && seek_start.kind == KIRINO_APPLE_SEEK_PENDING))
+        seek_pending_tracks.push_back(slot->id);
+    } else {
+      decoder_selection_failure(result, status, failure);
+      remove_kind(kind);
+    }
   }
 
   size_t queued_bytes(KirinoMediaKind kind, size_t *count = nullptr) const {
@@ -1715,7 +1767,14 @@ struct KirinoAppleWorker {
       if (status != KIRINO_OK)
         return status;
       slot->input_closed = info.input_closed;
-      status = start_run(*slot);
+      KirinoDecodeFailure failure{};
+      status = start_run(*slot, &failure);
+      const auto &selection = run->track.kind == KIRINO_MEDIA_AUDIO ? audio_result : video_result;
+      if (selection.state == KIRINO_SELECTION_PENDING) {
+        finish_pending_decoder(run->track.kind, status, failure);
+        if (status != KIRINO_OK)
+          return KIRINO_OK;
+      }
       if (status != KIRINO_OK)
         return status;
     }
@@ -1813,8 +1872,9 @@ struct KirinoAppleWorker {
                     media ? kirino::apple::LimitValue(media->view.byte_count) : std::nullopt);
     if (slot.needs_positioned_provenance && !media->clock)
       return KIRINO_AGAIN;
+    const auto *video = lane(KIRINO_MEDIA_VIDEO);
     const bool primary =
-        slot.kind == (lane(KIRINO_MEDIA_VIDEO) ? KIRINO_MEDIA_VIDEO : KIRINO_MEDIA_AUDIO);
+        slot.kind == (video && video->decoder ? KIRINO_MEDIA_VIDEO : KIRINO_MEDIA_AUDIO);
     if (byte_target && seek_start.kind == KIRINO_APPLE_SEEK_PENDING) {
       const auto pos = media->view.source_position;
       if (!primary || pos.observation.source.value == 0 || pos.physical_offset < 0 ||
@@ -1866,7 +1926,7 @@ struct KirinoAppleWorker {
   }
 
   KirinoStatus advance(DecoderSlot &slot) {
-    if (slot.ready)
+    if (!slot.decoder || slot.ready)
       return KIRINO_AGAIN;
     if (slot.scale_pending)
       return publish_offer(slot, std::move(slot.scale_pending));
@@ -2180,6 +2240,8 @@ struct KirinoAppleWorker {
             return KIRINO_AGAIN;
         } else if (status == KIRINO_END || status == KIRINO_IO_ERROR) {
           terminal = status;
+          finish_pending_decoder(KIRINO_MEDIA_AUDIO, status);
+          finish_pending_decoder(KIRINO_MEDIA_VIDEO, status);
           ++work_revision;
         } else
           return status;
@@ -2333,7 +2395,6 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
         return KIRINO_UNSUPPORTED;
     }
     auto config = prepared->config;
-    config.demux.input = prepared->input.get();
     config.demux.observer = observer;
     config.time_probe_source = time_source;
     if (time_probe)
@@ -2376,7 +2437,6 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
         config.demux.max_recovery_bytes ? config.demux.max_recovery_bytes : 8 * 1024 * 1024;
     worker->audio_recovery_milliseconds =
         config.demux.max_recovery_milliseconds ? config.demux.max_recovery_milliseconds : 5000;
-    auto metered = worker->input.callbacks();
     if (config.max_video_packet_bytes > worker->video_packet_limit ||
         config.max_audio_packet_bytes > worker->audio_packet_limit ||
         config.max_packet_count > 4096 || config.max_kd_frames > 8 ||
@@ -2404,9 +2464,17 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
     demux_config.buffer_admission = [](void *context, KirinoMediaKind kind, uint64_t projected) {
       return static_cast<KirinoAppleWorker *>(context)->admit_storage(kind, projected);
     };
-    auto status = kirino_demux_open_with_info(&metered, &demux_config, &demux, config.open_result);
+    auto status = kirino_demux_open_input(worker->opening->input.get(), &demux_config, &demux,
+                                          config.open_result);
     const auto acquired = preparation_state(*worker->opening);
     if (status != KIRINO_OK) {
+      // The demux watchdog cancels the underlying reader to interrupt I/O.
+      // Preserve its timeout when that cancellation reaches the reader first.
+      if (status == KIRINO_LIMIT && acquired == KIRINO_CANCELLED &&
+          worker->opening->deadline_expired()) {
+        deadline_expired = true;
+        return KIRINO_LIMIT;
+      }
       if (acquired == KIRINO_OK && status == KIRINO_LIMIT && config.failure_result) {
         kirino::apple::adopt(config.failure_result->limit, worker->admission_limit);
         kirino::apple::adopt(config.failure_result->limit, worker->input.exceeded);
@@ -2437,7 +2505,7 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
         config.seek_target.kind == KIRINO_APPLE_SEEK_MEDIA_TIME) {
       // MMT has no media-time lookup; callers start it at an estimated byte
       // position and trim to the time.
-      if (demux->mmt)
+      if (info.inner == KIRINO_INNER_MMT)
         return KIRINO_UNSUPPORTED;
       if (!config.seek_target.media_time.valid || config.seek_target.media_time.timescale <= 0 ||
           config.seek_target.media_time.value < 0)
@@ -2453,11 +2521,9 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
           config.demux.max_recovery_bytes ? config.demux.max_recovery_bytes : 8 * 1024 * 1024;
       worker->input.bytes = 0;
       KirinoTime actual{};
-      const auto direct = demux->avio->direct;
-      if (config.initialization_complete)
-        demux->avio->direct = 1;
-      status = demux->seek(target, &actual, config.seek_lookup_milliseconds);
-      demux->avio->direct = direct;
+      const auto seek_io = config.initialization_complete ? KirinoDemux::SeekIO::direct
+                                                          : KirinoDemux::SeekIO::buffered;
+      status = demux->seek(target, &actual, config.seek_lookup_milliseconds, seek_io);
       if (status != KIRINO_OK)
         return status;
       // Position lookup and forward preroll each retain their own read bound.
@@ -2465,35 +2531,19 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
     }
     if (config.start_mode == KIRINO_APPLE_START_RECORDING_SEEK &&
         config.seek_target.kind == KIRINO_APPLE_SEEK_PHYSICAL_BYTE) {
-      demux->byte_seek_preroll = true;
-      // A byte position in MMT joins the stream as preparation does: BS8K
-      // repeats its full TLV context about every 4.2 MB, and a random access
-      // point must follow it.
-      auto preroll_bytes =
-          demux->mmt ? std::max(demux->config.max_recovery_bytes, config.demux.max_prepare_bytes)
-                     : demux->config.max_recovery_bytes;
       const auto &trim = config.seek_target.media_time;
       if (trim.valid) {
         if (trim.timescale <= 0 || trim.value < 0)
           return KIRINO_INVALID_DATA;
         worker->seek_trim = CMTimeMake(trim.value, trim.timescale);
-        if (config.seek_target.trim_read_bytes > UINT64_MAX - preroll_bytes)
-          return KIRINO_INVALID_DATA;
-        preroll_bytes += config.seek_target.trim_read_bytes;
-        demux->byte_seek_allowance = config.seek_target.trim_read_bytes;
       }
-      if (config.initialize_at_byte_seek) {
-        worker->input.limit = preroll_bytes;
-        worker->input.bytes = 0;
-        if (!demux->mmt) {
-          demux->timing.sought = true;
-          demux->io.begin_byte_seek(demux->config.max_recovery_bytes + demux->byte_seek_allowance,
-                                    demux->config.max_recovery_milliseconds);
-        }
-      } else {
+      status = demux->begin_byte_preroll(trim.valid ? config.seek_target.trim_read_bytes : 0,
+                                         config.initialize_at_byte_seek, worker->input.limit);
+      if (status != KIRINO_OK)
+        return status;
+      worker->input.bytes = 0;
+      if (!config.initialize_at_byte_seek) {
         worker->byte_target = config.seek_target.physical_byte;
-        worker->input.limit = preroll_bytes;
-        worker->input.bytes = 0;
         KirinoByteSeekResult result{};
         status = kirino_demux_seek_byte(demux, *worker->byte_target, &result);
         if (status != KIRINO_OK)
@@ -2547,7 +2597,8 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
     worker->reset_captions();
     if (config.start_mode != KIRINO_APPLE_START_NORMAL) {
       for (const auto &slot : worker->decoders)
-        worker->seek_pending_tracks.push_back(slot.id);
+        if (slot.decoder)
+          worker->seek_pending_tracks.push_back(slot.id);
     } else {
       for (auto &slot : worker->decoders)
         slot.minimum_offset = -1;
@@ -2691,17 +2742,16 @@ static KirinoStatus select_track(KirinoAppleWorker *worker,
     auto config = worker->decode_config;
     config.epoch = catalog.epoch;
     config.aac_selection = command->dual_mono;
+    if (unchanged && !active->decoder) {
+      decoder_selection_failure(result, KIRINO_AGAIN);
+      result.state = KIRINO_SELECTION_PENDING;
+    }
     if (!unchanged) {
       ++revision;
       worker->remove_kind(kind);
       if (track) {
-        auto status = create_slot(*track, common, config, revision, next);
-        if (status != KIRINO_OK) {
-          result.state = KIRINO_SELECTION_UNAVAILABLE;
-          result.reason = KIRINO_SELECTION_UNSUPPORTED;
-          result.applied_track = {};
+        if (!create_slot(*track, common, config, revision, next, result))
           track = nullptr;
-        }
         if (track && worker->initial_admission && !CMTIME_IS_NUMERIC(worker->seek_target))
           next.minimum_offset = -1;
         if (track && command->position.valid && command->position.timescale > 0)
@@ -2716,6 +2766,8 @@ static KirinoStatus select_track(KirinoAppleWorker *worker,
           result.state = KIRINO_SELECTION_UNAVAILABLE;
           result.reason = KIRINO_SELECTION_ALIGNMENT_LIMIT;
           result.applied_track = {};
+          result.decoder_status = KIRINO_OK;
+          result.decoder_failure = {};
           track = nullptr;
         }
         if (track)
@@ -2723,6 +2775,9 @@ static KirinoStatus select_track(KirinoAppleWorker *worker,
       }
     }
     intent = *command;
+    if (result.state == KIRINO_SELECTION_PENDING)
+      result.applied_revision = kind == KIRINO_MEDIA_AUDIO ? worker->audio_result.applied_revision
+                                                           : worker->video_result.applied_revision;
     if (kind == KIRINO_MEDIA_AUDIO)
       worker->decode_config.aac_selection = command->dual_mono;
     result.media_revision = revision;

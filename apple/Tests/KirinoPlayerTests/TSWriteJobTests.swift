@@ -72,6 +72,28 @@ final class TSWriteJobTests: XCTestCase, @unchecked Sendable {
     XCTAssertTrue(result.recording)
     XCTAssertEqual(result.bootstrapReason, .insufficientBootstrap)
   }
+
+  func testExportReportsNamedOpenFailure() async throws {
+    let (_, scope) = try archive()
+    let snapshot = try scope.snapshot(lifecycle: .receiving)
+    var range = try XCTUnwrap(snapshot.ranges.first).native
+    let destination = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+      .appendingPathComponent("recording.ts")
+    var handle: OpaquePointer?
+    try destination.path.withCString {
+      try checkDVRResult(
+        kirino_dvr_export_create(scope.handle, &range, $0, nil, &handle, nil),
+        operation: .export, stage: .exportCreate)
+    }
+    let job = TSWriteJob(
+      native: NativeWriteJob(handle: try XCTUnwrap(handle), scope: scope), recording: false,
+      onCompletion: {})
+    let result = await job.result()
+    XCTAssertEqual(result.end, .openFailed)
+    XCTAssertFalse(result.destinationCreated)
+  }
+
   func testParentReservationOutlivesProducerUntilResultReleased() async throws {
     let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer {

@@ -4,6 +4,7 @@ import KirinoAppleBridge
 /// The evidence sent with a terminal failure. Every value is read when playback
 /// fails, with any outgoing state retained from prior automatic live recoveries.
 public struct PlaybackFailureReport: Sendable, Equatable {
+  public let failure: PlaybackFailure
   public let diagnostic: PlaybackDiagnostic
   /// Each bounded resource with its limit, in a fixed order.
   public let budgets: [PlaybackBudgetUsage]

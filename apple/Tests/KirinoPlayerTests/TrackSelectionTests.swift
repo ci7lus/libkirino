@@ -188,7 +188,8 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
       .deletingLastPathComponent().deletingLastPathComponent()
   }
   private func nativeFile<T: Sendable>(
-    _ path: String, _ body: @escaping @Sendable (OpaquePointer) throws -> T
+    _ path: String, maxFrameBytes: Int = 0,
+    _ body: @escaping @Sendable (OpaquePointer) throws -> T
   ) async throws -> T {
     let driver = FileInput(url: root.appendingPathComponent(path))
     _ = try await driver.open()
@@ -199,7 +200,9 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
           let input = try NativeInput(driver)
           var source = input.source
           var worker: OpaquePointer?
-          inputAssertEqual(openTestMediaWorker(&source, nil, &worker), KIRINO_OK)
+          var configuration = KirinoAppleWorkerConfig()
+          configuration.decode.max_frame_bytes = maxFrameBytes
+          inputAssertEqual(openTestMediaWorker(&source, &configuration, &worker), KIRINO_OK)
           let handle = try XCTUnwrap(worker)
           defer {
             kirino_apple_worker_destroy(handle)
@@ -208,6 +211,38 @@ final class TrackSelectionTests: XCTestCase, @unchecked Sendable {
           completion.resume(returning: try body(handle))
         } catch { completion.resume(throwing: error) }
       }
+    }
+  }
+  func testNativeDecoderBudgetRefusalRetainsItsCause() async throws {
+    try await nativeFile(".local/fixtures/mpeg2-mono.ts", maxFrameBytes: Int.max) { worker in
+      var video = KirinoSelectionResult()
+      var audio = KirinoSelectionResult()
+      kirino_apple_worker_video_selection(worker, &video)
+      for _ in 0..<1000 where video.state != KIRINO_SELECTION_UNAVAILABLE {
+        var raw: OpaquePointer?
+        let status = receiveNextNativeMedia(worker, &raw)
+        if let raw { kirino_apple_media_release(raw) }
+        kirino_apple_worker_video_selection(worker, &video)
+        if status == KIRINO_END { break }
+        XCTAssertTrue(status == KIRINO_OK || status == KIRINO_AGAIN)
+      }
+      XCTAssertEqual(video.state, KIRINO_SELECTION_UNAVAILABLE)
+      XCTAssertEqual(video.reason, KIRINO_SELECTION_DECODER_FAILURE)
+      XCTAssertEqual(video.decoder_status, KIRINO_LIMIT)
+      XCTAssertEqual(
+        TrackSelectionResult(video).reason,
+        .decoderFailure(.resourceLimit, reason: .unknown, nativeCode: 0))
+      var command = KirinoVideoSelectionCommand()
+      command.source = video.source
+      command.mode = KIRINO_SELECT_AUTOMATIC
+      command.revision = 1
+      XCTAssertEqual(kirino_apple_worker_select_video(worker, &command, &video), KIRINO_OK)
+      XCTAssertEqual(video.requested_revision, 1)
+      XCTAssertEqual(video.state, KIRINO_SELECTION_UNAVAILABLE)
+      XCTAssertEqual(video.reason, KIRINO_SELECTION_DECODER_FAILURE)
+      XCTAssertEqual(video.decoder_status, KIRINO_LIMIT)
+      kirino_apple_worker_audio_selection(worker, &audio)
+      XCTAssertEqual(audio.state, KIRINO_SELECTION_AVAILABLE)
     }
   }
   func testNativeDisabledAudioOnlyWaitAndReenable() async throws {

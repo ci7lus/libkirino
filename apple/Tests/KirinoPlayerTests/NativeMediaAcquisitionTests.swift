@@ -14,6 +14,7 @@ private final class AcquisitionInput: InputDriver, @unchecked Sendable {
   private var reads = 0
   private var seeks: [Int64] = []
   private var completions = 0
+  private var nextCapabilitiesDelay: TimeInterval?
   let requiresSeek: Bool
   let blocksSeek: Bool
   let seekable: Bool
@@ -31,7 +32,15 @@ private final class AcquisitionInput: InputDriver, @unchecked Sendable {
     self.readFailure = readFailure
   }
   var capabilities: InputCapabilities {
-    .init(finite: true, seekable: seekable, length: UInt64(data.count))
+    let delay = lock.withLock {
+      defer { nextCapabilitiesDelay = nil }
+      return nextCapabilitiesDelay
+    }
+    if let delay { Thread.sleep(forTimeInterval: delay) }
+    return .init(finite: true, seekable: seekable, length: UInt64(data.count))
+  }
+  func delayNextCapabilitiesQuery(by duration: TimeInterval) {
+    lock.withLock { nextCapabilitiesDelay = duration }
   }
   func open() async throws -> InputCapabilities { capabilities }
   func read(_ maximum: Int) -> InputRead {
@@ -274,12 +283,11 @@ final class NativeMediaAcquisitionTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(input.snapshot.completions, 1)
     XCTAssertEqual(failure.primary_status, KIRINO_SOURCE_CHANGED)
   }
-  func testConsumeConstructionCannotRestartThePreparationDeadline() throws {
+  func testConsumeWithDelayedCapabilitiesKeepsThePreparationDeadline() throws {
     let input = AcquisitionInput(try fixture())
     let native = try NativeInput(input)
-    let delayed = RetainDelaySource(native.source)
-    var source = delayed.source
-    defer { withExtendedLifetime((native, delayed)) {} }
+    var source = native.source
+    defer { withExtendedLifetime(native) {} }
     let identity = try SourceIdentity()
     var request = config(input)
     request.demux.max_prepare_milliseconds = 100
@@ -287,13 +295,14 @@ final class NativeMediaAcquisitionTests: XCTestCase, @unchecked Sendable {
     var report = KirinoDemuxOpenInfo()
     XCTAssertEqual(
       kirino_apple_open_input(&source, identity.handle, &request, &acquired, &report), KIRINO_OK)
-    delayed.delay = 0.15
+    input.delayNextCapabilitiesQuery(by: 0.15)
     var worker: OpaquePointer?
     var failure = KirinoAppleFailureDetail()
     let status = kirino_apple_worker_open_prepared(
       &acquired, nil, nil, nil, &worker, &report, &failure)
     if let worker { kirino_apple_worker_destroy(worker) }
     XCTAssertEqual(status, KIRINO_LIMIT)
+    XCTAssertEqual(report.input.end_reason, KIRINO_INPUT_END_DEADLINE)
     XCTAssertNil(acquired)
     XCTAssertNil(worker)
     XCTAssertEqual(input.snapshot.completions, 1)

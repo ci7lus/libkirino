@@ -4,6 +4,23 @@
 #include <algorithm>
 #include <climits>
 
+KirinoStatus KirinoDemux::begin_byte_preroll(uint64_t extra_bytes, bool already_positioned,
+                                             uint64_t &read_limit) {
+  // MMT needs to acquire the TLV context and a random access point again.
+  const auto recovery = mmt ? std::max(config.max_recovery_bytes, config.max_prepare_bytes)
+                            : config.max_recovery_bytes;
+  if (extra_bytes > UINT64_MAX - recovery)
+    return KIRINO_INVALID_DATA;
+  read_limit = recovery + extra_bytes;
+  byte_seek_preroll = true;
+  byte_seek_allowance = extra_bytes;
+  if (already_positioned && !mmt) {
+    timing.sought = true;
+    io.begin_byte_seek(read_limit, config.max_recovery_milliseconds);
+  }
+  return KIRINO_OK;
+}
+
 KirinoStatus KirinoDemux::seek_byte(uint64_t requested, KirinoByteSeekResult *out) {
   if (mmt)
     return out ? mmt->seek_byte(requested, *out) : KIRINO_INVALID_DATA;

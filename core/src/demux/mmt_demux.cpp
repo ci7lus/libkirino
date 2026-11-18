@@ -1007,11 +1007,14 @@ KirinoStatus MMTDemux::run_buffer_info(uint64_t id, KirinoDemuxRunBufferInfo &ou
   return KIRINO_OK;
 }
 
-// MMT publishes whole access units, so a run holds no buffered tail to bound.
-KirinoStatus MMTDemux::set_run_buffer_limit(uint64_t id) const {
-  for (const auto &run : impl_->open_runs)
-    if (run->view.run_id == id)
-      return KIRINO_OK;
+KirinoStatus MMTDemux::set_run_buffer_limit(uint64_t id, uint64_t max_bytes) const {
+  for (const auto &run : impl_->open_runs) {
+    if (run->view.run_id != id)
+      continue;
+    const auto configuration_bytes =
+        run->mmt_configuration ? run->mmt_configuration->storage_bytes() : 0;
+    return configuration_bytes <= max_bytes ? KIRINO_OK : KIRINO_LIMIT;
+  }
   return KIRINO_INVALID_DATA;
 }
 

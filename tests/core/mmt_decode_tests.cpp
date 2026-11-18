@@ -65,7 +65,9 @@ using Frame = std::unique_ptr<KirinoFrame, decltype(&kirino_frame_release)>;
 using Decoder = std::unique_ptr<KirinoDecoder, decltype(&kirino_decoder_destroy)>;
 
 struct Track {
-  KirinoTrackView view{};
+  KirinoMediaKind kind = KIRINO_MEDIA_UNKNOWN;
+  KirinoCodec codec = KIRINO_CODEC_UNKNOWN;
+  uint64_t configuration_revision = 0;
   Decoder decoder{nullptr, kirino_decoder_destroy};
   uint64_t sent = 0, frames = 0, invalid = 0, epoch = 0, epochs = 0, refusals = 0;
   std::map<int, uint64_t> channels;
@@ -102,9 +104,8 @@ std::map<uint64_t, Track> decode(const char *name, uint64_t probe_bytes, uint64_
     CHECK_EQ(probed, KIRINO_OK);
   }
   KirinoDemuxConfig config{};
-  config.input = input;
   KirinoDemux *raw = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &raw, nullptr), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
   {
     // The rich catalog reports what the worker may select before any frame.
@@ -218,25 +219,19 @@ std::map<uint64_t, Track> decode(const char *name, uint64_t probe_bytes, uint64_
     auto &t = tracks[p.track.value];
     if (p.codec == KIRINO_CODEC_HEVC && t.frames >= video_limit)
       continue;
-    if (!t.decoder || t.view.configuration_revision != p.configuration_revision) {
-      KirinoCatalog *catalog = nullptr;
-      CHECK_EQ(kirino_demux_catalog(raw, &catalog), KIRINO_OK);
-      std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)> owner(
-          catalog, kirino_catalog_release);
-      const auto &c = *kirino_catalog_view(catalog);
-      const KirinoTrackView *view = nullptr;
-      for (size_t n = 0; n < c.track_count; ++n)
-        if (c.tracks[n].id.value == p.track.value)
-          view = &c.tracks[n];
-      CHECK(view);
-      CHECK_EQ(view->configuration_revision, p.configuration_revision);
-      t.view = *view;
+    if (!t.decoder || t.configuration_revision != p.configuration_revision) {
+      const auto *run = kirino_packet_run(next);
+      CHECK(run);
+      CHECK_EQ(run->track.configuration_revision, p.configuration_revision);
       KirinoDecodeConfig decode{};
-      decode.epoch = p.epoch;
+      decode.epoch = run->epoch;
       decode.video_path = KIRINO_DECODE_SOFTWARE;
       KirinoDecoder *created = nullptr;
-      CHECK_EQ(kirino_decoder_create(&t.view, &decode, &created, nullptr), KIRINO_OK);
+      CHECK_EQ(kirino_decoder_create(&run->track, &decode, &created, nullptr), KIRINO_OK);
       t.decoder.reset(created);
+      t.configuration_revision = run->track.configuration_revision;
+      t.kind = run->track.kind;
+      t.codec = run->track.codec;
     }
     if (t.epoch != p.epoch) {
       if (t.epoch)
@@ -270,7 +265,7 @@ std::map<uint64_t, Track> decode(const char *name, uint64_t probe_bytes, uint64_
 uint64_t audio_frames(const std::map<uint64_t, Track> &tracks) {
   uint64_t n = 0;
   for (const auto &[id, t] : tracks)
-    if (t.view.kind == KIRINO_MEDIA_AUDIO)
+    if (t.kind == KIRINO_MEDIA_AUDIO)
       n += t.frames;
   return n;
 }
@@ -278,7 +273,7 @@ uint64_t audio_frames(const std::map<uint64_t, Track> &tracks) {
 uint64_t video_frames(const std::map<uint64_t, Track> &tracks) {
   uint64_t n = 0;
   for (const auto &[id, t] : tracks)
-    if (t.view.kind == KIRINO_MEDIA_VIDEO)
+    if (t.kind == KIRINO_MEDIA_VIDEO)
       n += t.frames;
   return n;
 }
@@ -289,9 +284,9 @@ void bs4k_hevc_main10_and_stereo_latm() {
   });
   bool video = false, audio = false;
   for (const auto &[id, t] : tracks) {
-    if (t.view.kind == KIRINO_MEDIA_VIDEO) {
+    if (t.kind == KIRINO_MEDIA_VIDEO) {
       video = true;
-      CHECK_EQ(t.view.codec, KIRINO_CODEC_HEVC);
+      CHECK_EQ(t.codec, KIRINO_CODEC_HEVC);
       CHECK_GT(t.frames, 7u);
       CHECK_EQ(t.invalid, 0u);
       CHECK(t.refused.empty());
@@ -302,7 +297,7 @@ void bs4k_hevc_main10_and_stereo_latm() {
       CHECK_EQ(t.first.field_order, KIRINO_FIELD_PROGRESSIVE);
     } else {
       audio = true;
-      CHECK_EQ(t.view.codec, KIRINO_CODEC_AAC_LATM);
+      CHECK_EQ(t.codec, KIRINO_CODEC_AAC_LATM);
       CHECK_GT(t.frames, 199u);
       CHECK_EQ(t.invalid, 0u);
       CHECK(t.refused.empty());
@@ -323,7 +318,7 @@ void bs8k_multichannel_latm() {
   size_t audio = 0, video = 0;
   bool five_one = false, stereo = false, arib = false;
   for (const auto &[id, t] : tracks) {
-    if (t.view.kind != KIRINO_MEDIA_AUDIO)
+    if (t.kind != KIRINO_MEDIA_AUDIO)
       continue;
     ++audio;
     CHECK_EQ(t.invalid, 0u);
@@ -348,7 +343,7 @@ void bs8k_multichannel_latm() {
   CHECK_EQ(audio, 3u);
   CHECK(five_one && stereo && arib);
   for (const auto &[id, t] : tracks)
-    if (t.view.kind == KIRINO_MEDIA_VIDEO) {
+    if (t.kind == KIRINO_MEDIA_VIDEO) {
       ++video;
       CHECK_EQ(t.invalid, 0u);
       CHECK_GT(t.frames, 0u);
@@ -375,9 +370,8 @@ void bs8k_runs_follow_configuration_and_epoch() {
                                                                             kirino_input_release);
   CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   KirinoDemux *raw = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &raw, nullptr), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
   std::map<uint64_t, uint64_t> current; // track -> open run
   std::map<uint64_t, KirinoDemuxRunEndReason> ended;
@@ -437,9 +431,8 @@ void bs8k_b62_documents_select_and_render() {
                                                                             kirino_input_release);
   CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   KirinoDemux *raw = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &raw, nullptr), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
   std::unique_ptr<KirinoCaption, decltype(&kirino_caption_destroy)> store(nullptr,
                                                                           kirino_caption_destroy);
@@ -532,9 +525,8 @@ void bs4k_byte_seek_reacquires_and_decodes() {
                                                                             kirino_input_release);
   CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   KirinoDemux *raw = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &raw, nullptr), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
   KirinoPacket *next = nullptr;
   CHECK_EQ(kirino_demux_next(raw, &next), KIRINO_OK);
@@ -619,12 +611,11 @@ void real_clock_origin_and_repeated_byte_seek(const char *name, bool require_utc
   std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> observer(
       raw, kirino_analysis_destroy);
   KirinoDemuxConfig config{};
-  config.input = opened;
   config.observer = raw;
   config.max_prepare_bytes = 32u << 20;
   config.max_prepare_milliseconds = config.max_recovery_milliseconds = 240000;
   KirinoDemux *d = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &d), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(opened, &config, &d, nullptr), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(d, kirino_demux_destroy);
   std::set<uint64_t> bound_tracks;
   size_t bound_audio = 0, bound_video = 0, packets = 0;
@@ -721,9 +712,8 @@ void configuration_boundary_keeps_the_native_epoch(const char *name) {
                                                                             kirino_input_release);
   CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   KirinoDemux *raw = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &raw, nullptr), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
   std::set<uint64_t> epochs;
   std::map<uint64_t, std::set<uint64_t>> revisions;
@@ -777,9 +767,8 @@ void latm_claiming_several_programs_is_invalid_data() {
                                                                             kirino_input_release);
   CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
   KirinoDemuxConfig demux_config{};
-  demux_config.input = input;
   KirinoDemux *raw = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &demux_config, &raw), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &demux_config, &raw, nullptr), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
   Decoder decoder{nullptr, kirino_decoder_destroy};
   KirinoTrackID track{};
@@ -866,13 +855,12 @@ void opened_demux_continues_a_carried_timeline() {
       input.reset(created);
       CHECK_EQ(kirino_input_probe(created), KIRINO_OK);
       KirinoDemuxConfig config{};
-      config.input = created;
       if (timeline) {
         config.has_mmt_timeline_origin = true;
         config.mmt_timeline_origin_us = *timeline;
       }
       KirinoDemux *raw = nullptr;
-      CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+      CHECK_EQ(kirino_demux_open_input(created, &config, &raw, nullptr), KIRINO_OK);
       demux.reset(raw);
     }
 
@@ -917,9 +905,8 @@ void endpoint_duration(const char *name, double sequential_end) {
                                                                             kirino_input_release);
   CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   KirinoDemux *raw = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &raw, nullptr), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
   KirinoRecordingTimeInfo time{};
   CHECK_EQ(kirino_demux_time_info(raw, &time), KIRINO_UNSUPPORTED);

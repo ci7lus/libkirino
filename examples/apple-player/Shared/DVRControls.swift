@@ -91,8 +91,17 @@ extension PlayerModel {
       }
       let result = await job.result()
       if recordingJob === job { recordingJob = nil }
+      let outcome =
+        switch result.end {
+        case .openFailed: "open failed"
+        case .writeFailed: "write failed"
+        case .flushFailed: "flush failed"
+        case .closeFailed: "close failed"
+        case .storageSyncFailed: "storage sync failed"
+        default: "end \(result.end.rawValue)"
+        }
       storageSummary =
-        "\(result.destination.lastPathComponent): \(result.fileSize) bytes; end \(result.end.rawValue); partial \(result.partialFile); errno \(result.ioErrno)"
+        "\(result.destination.lastPathComponent): \(result.fileSize) bytes; \(outcome); partial \(result.partialFile); errno \(result.ioErrno)"
     } catch { storageSummary = dvrFailureMessage(error) }
   }
 }

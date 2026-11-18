@@ -87,6 +87,52 @@ void cancel_wakes_read(bool again) {
     CHECK_GT(input.calls, 1);
 }
 
+void classified_open_cancels_its_input() {
+  FakeSource upstream;
+  auto source = upstream.source();
+  KirinoInput *input = nullptr;
+  CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
+  KirinoDemuxOpenInfo report{};
+  auto open = std::async(std::launch::async, [&] {
+    KirinoDemux *demux = nullptr;
+    const auto status = kirino_demux_open_input(input, nullptr, &demux, &report);
+    kirino_demux_destroy(demux);
+    return status;
+  });
+  const auto entered = upstream.wait_for_read();
+  const auto waiting = !upstream.read_completed();
+  kirino_input_cancel(input);
+  const auto timely = open.wait_for(2s) == std::future_status::ready;
+  const auto status = open.get();
+  kirino_input_release(input);
+  CHECK(entered);
+  CHECK(waiting);
+  CHECK(timely);
+  CHECK_EQ(status, KIRINO_CANCELLED);
+  CHECK_EQ(report.input.end_reason, KIRINO_INPUT_END_CANCELLED);
+  CHECK_EQ(upstream.references, 1);
+}
+
+void classified_open_uses_the_current_cursor() {
+  auto segment = fixture::baseline();
+  auto bytes = segment;
+  bytes.insert(bytes.end(), segment.begin(), segment.end());
+  fixture::MemorySource upstream(std::move(bytes));
+  auto source = upstream.source();
+  KirinoInput *raw = nullptr;
+  CHECK_EQ(kirino_input_create(&source, nullptr, &raw), KIRINO_OK);
+  std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input(raw, kirino_input_release);
+  CHECK_EQ(kirino_input_probe(raw), KIRINO_OK);
+  auto positioned = kirino_input_source(raw);
+  CHECK_EQ(positioned.seek(positioned.context, int64_t(segment.size()), KIRINO_SEEK_SET).status,
+           KIRINO_OK);
+  KirinoDemux *opened = nullptr;
+  CHECK_EQ(kirino_demux_open_input(raw, nullptr, &opened, nullptr), KIRINO_OK);
+  std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(opened, kirino_demux_destroy);
+  CHECK_EQ(demux->io.logical_position(), upstream.position - segment.size());
+  CHECK_EQ(demux->io.physical_position(0), int64_t(segment.size()));
+}
+
 void bounded_prepare() {
   FakeSource input;
   auto source = input.source();
@@ -388,6 +434,8 @@ int main() {
   try {
     cancel_wakes_read(false);
     cancel_wakes_read(true);
+    classified_open_cancels_its_input();
+    classified_open_uses_the_current_cursor();
     bounded_prepare();
     suspended_control_wait_preserves_deadline();
     empty_finite_eof();
@@ -400,7 +448,7 @@ int main() {
     size_and_seek_use_current_capabilities();
     changed_source_is_terminal();
     discontinuous_physical_positions_are_bounded_and_never_inferred();
-    std::cout << "PASS input 14\n";
+    std::cout << "PASS input 15\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

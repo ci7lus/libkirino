@@ -31,7 +31,7 @@ struct TsHevcProbeTarget {
   uint16_t pid;
 };
 
-KirinoStatus open_ts_window(const KirinoSource &, const KirinoDemuxConfig &, TsHevcProbeTarget,
+KirinoStatus open_ts_window(KirinoInput &, const KirinoDemuxConfig &, TsHevcProbeTarget,
                             KirinoDemux **);
 inline constexpr uint64_t default_prepare_bytes = 16 * 1024 * 1024;
 inline constexpr uint32_t default_prepare_milliseconds = 5000;
@@ -111,8 +111,8 @@ struct KirinoDemux {
   kirino::selection::Intent selection;
   uint16_t requested_sid = 0;
   KirinoServiceSelectionInfo selection_info() const;
-  bool byte_seek_preroll = false;
-  uint64_t byte_seek_allowance = 0; // Read beyond the recovery budget to trim to a time.
+  KirinoStatus begin_byte_preroll(uint64_t extra_bytes, bool already_positioned,
+                                  uint64_t &read_limit);
   KirinoStatus seek_byte(uint64_t, KirinoByteSeekResult *);
   void invalidate_seek();
   std::optional<KirinoDVRClockBinding> dvr_binding;
@@ -204,11 +204,14 @@ struct KirinoDemux {
   int read_sealed_packet(AVPacket *);
   void invalidate_runs(KirinoDemuxRunEndReason);
   explicit KirinoDemux(const KirinoSource &, const KirinoDemuxConfig *);
+  explicit KirinoDemux(KirinoInput &, const KirinoDemuxConfig *);
   ~KirinoDemux();
   KirinoStatus initialize(std::optional<kirino::demux::TsHevcProbeTarget> = std::nullopt);
   KirinoStatus next(KirinoPacket **);
   KirinoStatus read_packet(KirinoPacket **);
-  KirinoStatus seek(KirinoTime, KirinoTime *, uint32_t lookup_milliseconds = 0);
+  enum class SeekIO { buffered, direct };
+  KirinoStatus seek(KirinoTime, KirinoTime *, uint32_t lookup_milliseconds = 0,
+                    SeekIO = SeekIO::buffered);
   std::unique_ptr<KirinoCatalog> catalog();
   bool catalog_changed(const KirinoCatalog &) const noexcept;
   KirinoMediaCatalog *media_catalog();
@@ -219,5 +222,7 @@ struct KirinoDemux {
   KirinoStatus error(int) const noexcept;
 
 private:
+  bool byte_seek_preroll = false;
+  uint64_t byte_seek_allowance = 0;
   AVProgram *selected() const noexcept;
 };

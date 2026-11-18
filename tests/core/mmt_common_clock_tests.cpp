@@ -1224,7 +1224,6 @@ struct Worker {
       CHECK_EQ(kirino_analysis_seed_recording_origin(a, seed), KIRINO_OK);
     // A small recovery window lets the byte seek begin exactly at the later part.
     KirinoDemuxConfig demux_config{};
-    demux_config.input = in;
     demux_config.observer = a;
     demux_config.max_recovery_bytes = 8192;
     if (selected) {
@@ -1232,7 +1231,7 @@ struct Worker {
       demux_config.selection.value.canonical = *selected;
     }
     KirinoDemux *d = nullptr;
-    CHECK_EQ(kirino_demux_open(&source, &demux_config, &d), KIRINO_OK);
+    CHECK_EQ(kirino_demux_open_input(in, &demux_config, &d, nullptr), KIRINO_OK);
     demux.reset(d);
   }
 

@@ -86,11 +86,10 @@ static void canonical_ts_selection_reacquires_its_own_program() {
     std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input_owner(input,
                                                                               kirino_input_release);
     KirinoDemuxConfig config{};
-    config.input = input;
     config.selection = {KIRINO_SERVICE_CANONICAL, {.canonical = selected}};
     config.inspection = headers ? KIRINO_INSPECTION_HEADERS_ONLY : KIRINO_INSPECTION_PLAYBACK;
     KirinoDemux *raw = nullptr;
-    CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+    CHECK_EQ(kirino_demux_open_input(input, &config, &raw, nullptr), KIRINO_OK);
     Demux demux(raw, kirino_demux_destroy);
     KirinoServiceSelectionInfo selection{};
     CHECK_EQ(kirino_demux_selection_info(raw, &selection), KIRINO_OK);

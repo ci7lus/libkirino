@@ -115,11 +115,10 @@ std::vector<Sample> demuxed(const Bytes &bytes) {
   ic.max_probe_milliseconds = 60000;
   CHECK_EQ(kirino_input_create(&callbacks, &ic, &input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   config.max_prepare_bytes = config.max_recovery_bytes = uint64_t(64) << 20;
   config.max_prepare_milliseconds = config.max_recovery_milliseconds = 60000;
   KirinoDemux *demux = nullptr;
-  CHECK_EQ(kirino_demux_open(&callbacks, &config, &demux), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &demux, nullptr), KIRINO_OK);
   std::vector<Sample> out;
   for (;;) {
     KirinoPacket *packet = nullptr;

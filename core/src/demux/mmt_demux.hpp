@@ -31,7 +31,7 @@ public:
   KirinoStatus seal_run(uint64_t);
   KirinoStatus poll_run_end(KirinoDemuxRunEnd &);
   KirinoStatus run_buffer_info(uint64_t, KirinoDemuxRunBufferInfo &) const;
-  KirinoStatus set_run_buffer_limit(uint64_t) const;
+  KirinoStatus set_run_buffer_limit(uint64_t id, uint64_t max_bytes) const;
   size_t run_count();
   KirinoStatus run_at(size_t, KirinoDemuxRunView &);
 };

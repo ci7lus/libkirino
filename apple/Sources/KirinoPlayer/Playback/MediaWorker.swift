@@ -282,7 +282,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             let failure: PlaybackFailure
             if let acquisition = error as? MediaInputFailure {
               failure =
-                acquisition.failure ?? self.failure(acquisition.status, requestedService: service)
+                acquisition.failure
+                ?? self.failureOpeningMedia(
+                  acquisition.status, report: acquisition.report, service: service)
               var summary = KirinoAcquisitionSummary()
               summary.observation = acquisition.report.selection.observation
               summary.selection = acquisition.report.selection
@@ -581,9 +583,9 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                 ? .init(analysis: opened.analysis.handle) : .init()))
           _ = events.send(
             .failed(
-              failure(
-                openStatus, requestedService: seek == nil ? service : .automatic,
-                dvr: prepared.currentDVR),
+              failureOpeningMedia(
+                openStatus, report: openResult,
+                service: seek == nil ? service : .automatic, dvr: prepared.currentDVR),
               generation: generation,
               diagnostic: PlaybackDiagnostic(openFailure, generation: generation)))
         }
@@ -746,6 +748,17 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           _ = events.selections.send(.audioSelection(copied, generation: generation))
         }
       }
+      func waitForControl() {
+        kirino_apple_worker_suspend_read_deadline(worker, true)
+        lock.lock()
+        while !cancelled && !informationRequested && audioSelection == handled
+          && videoSelection == handledVideo
+          && (broadcastCommand?.token ?? 0) == handledBroadcast
+          && mmtApplicationRevision == handledApplicationRevision
+        { lock.wait() }
+        lock.unlock()
+        kirino_apple_worker_suspend_read_deadline(worker, false)
+      }
       func processSelections() {
         while !isCancelled {
           lock.withLock { informationRequested = false }
@@ -775,7 +788,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                 requestRevision: command.requestRevision,
                 appliedRevision: command.requestRevision,
                 outputRevision: lastResult?.outputRevision ?? 0, appliedTrack: nil,
-                availability: .unavailable, reason: .unsupported)
+                availability: .unavailable, reason: .commandRejected(SelectionFailureStatus(status))
+              )
               _ = events.selections.send(
                 .audioSelection(rejected, generation: generation))
             }
@@ -795,21 +809,14 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
                 appliedRevision: videoCommand.requestRevision,
                 outputRevision: lastVideoResult?.outputRevision ?? 0,
                 appliedTrack: nil,
-                availability: .unavailable, reason: .unsupported)
+                availability: .unavailable, reason: .commandRejected(SelectionFailureStatus(status))
+              )
               _ = events.selections.send(
                 .videoSelection(rejected, generation: generation))
             }
           }
           guard kirino_apple_worker_waiting_for_selection(worker) else { return }
-          kirino_apple_worker_suspend_read_deadline(worker, true)
-          lock.lock()
-          while !cancelled && !informationRequested && audioSelection == handled
-            && videoSelection == handledVideo
-            && (broadcastCommand?.token ?? 0) == handledBroadcast
-            && mmtApplicationRevision == handledApplicationRevision
-          { lock.wait() }
-          lock.unlock()
-          kirino_apple_worker_suspend_read_deadline(worker, false)
+          waitForControl()
         }
       }
       events.serviceControl = processSelections
@@ -1052,14 +1059,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
             {
               continue
             }
-            kirino_apple_worker_suspend_read_deadline(worker, true)
-            lock.lock()
-            while !cancelled && audioSelection == handled
-              && videoSelection == handledVideo
-              && mmtApplicationRevision == handledApplicationRevision
-            { lock.wait() }
-            lock.unlock()
-            kirino_apple_worker_suspend_read_deadline(worker, false)
+            waitForControl()
             continue
           } else if !isCancelled {
             _ = events.send(
@@ -1083,10 +1083,25 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     }
   }
 
-  private func failure(
-    _ status: KirinoStatus, requestedService: PlaybackServiceSelector = .automatic,
+  private func failureOpeningMedia(
+    _ status: KirinoStatus, report: KirinoDemuxOpenInfo, service: PlaybackServiceSelector,
     dvr: DVRPlaybackSource? = nil
   ) -> PlaybackFailure {
+    if dvr == nil, status == KIRINO_UNSUPPORTED, service != .automatic {
+      if report.selection.acquisition.state == KIRINO_ACQUISITION_STALE {
+        return .unavailableService
+      }
+      var input = report.input
+      if kirino_demux_input_support(&input) == KIRINO_DEMUX_INPUT_SUPPORTED,
+        report.selection.selected_service.value == 0
+      {
+        return .unavailableService
+      }
+    }
+    return failure(status, dvr: dvr)
+  }
+
+  private func failure(_ status: KirinoStatus, dvr: DVRPlaybackSource? = nil) -> PlaybackFailure {
     if let dvr {
       let reason = kirino_dvr_reader_reason(dvr.reader.handle)
       if reason != KIRINO_DVR_AVAILABLE {
@@ -1101,7 +1116,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     return switch status {
     case KIRINO_CANCELLED: .cancelled
     case KIRINO_SOURCE_CHANGED: .sourceChanged
-    case KIRINO_UNSUPPORTED: requestedService == .automatic ? .unsupported : .unavailableService
+    case KIRINO_UNSUPPORTED: .unsupported
     case KIRINO_LIMIT: .limit
     default: .failed(code: Int32(status.rawValue))
     }

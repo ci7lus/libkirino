@@ -872,7 +872,6 @@ MMTEndpoint read_mmt_endpoint(ProbeSource &budget, const KirinoSource &callbacks
   if (out.status != KIRINO_OK)
     return out;
   KirinoDemuxConfig config{};
-  config.input = raw_input;
   config.selection = demux.config.selection;
   config.max_prepare_bytes = end - begin;
   config.max_prepare_milliseconds = remaining();
@@ -881,7 +880,7 @@ MMTEndpoint read_mmt_endpoint(ProbeSource &budget, const KirinoSource &callbacks
     config.mmt_timeline_origin_us = *timeline;
   }
   KirinoDemux *raw = nullptr;
-  out.status = kirino_demux_open(&callbacks, &config, &raw);
+  out.status = kirino_demux_open_input(raw_input, &config, &raw, nullptr);
   if (out.status != KIRINO_OK)
     return out;
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> probe(raw, kirino_demux_destroy);

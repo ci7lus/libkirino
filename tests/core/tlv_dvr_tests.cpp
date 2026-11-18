@@ -111,10 +111,9 @@ std::vector<Sample> demux_all(KirinoSource source, KirinoSourceIdentity *identit
   KirinoInput *input = nullptr;
   CHECK_EQ(kirino_input_create(&source, &ic, &input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   config.dvr_clock = clock;
   KirinoDemux *demux = nullptr;
-  const auto opened = kirino_demux_open(&source, &config, &demux);
+  const auto opened = kirino_demux_open_input(input, &config, &demux, nullptr);
   std::vector<Sample> out;
   if (opened == KIRINO_OK) {
     for (size_t n = 0; n < limit; ++n) {
@@ -239,10 +238,9 @@ void reader_rejects_a_foreign_ts_binding_and_ts_rejects_tlv() {
   KirinoInput *input = nullptr;
   CHECK_EQ(kirino_input_create(&source, &ic, &input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   config.dvr_clock = &clock;
   KirinoDemux *demux = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_UNSUPPORTED);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &demux, nullptr), KIRINO_UNSUPPORTED);
   kirino_input_release(input);
   kirino_dvr_reader_release(reader.reader);
   // A TS position is a different transport's coordinate.

@@ -11,6 +11,11 @@ public struct TSWriteEnd: RawRepresentable, Sendable, Equatable {
   public static let inputEnded = Self(rawValue: KIRINO_TS_INPUT_ENDED.rawValue)
   public static let inputFailed = Self(rawValue: KIRINO_TS_INPUT_FAILED.rawValue)
   public static let queueLimit = Self(rawValue: KIRINO_TS_QUEUE_LIMIT.rawValue)
+  public static let openFailed = Self(rawValue: KIRINO_TS_OPEN_FAILED.rawValue)
+  public static let writeFailed = Self(rawValue: KIRINO_TS_WRITE_FAILED.rawValue)
+  public static let flushFailed = Self(rawValue: KIRINO_TS_FLUSH_FAILED.rawValue)
+  public static let closeFailed = Self(rawValue: KIRINO_TS_CLOSE_FAILED.rawValue)
+  public static let storageSyncFailed = Self(rawValue: KIRINO_TS_STORAGE_SYNC_FAILED.rawValue)
 }
 public struct TSSavedRange: Sendable {
   public let sourceID: PlaybackSourceID

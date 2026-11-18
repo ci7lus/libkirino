@@ -35,9 +35,8 @@ static void primary_alias_is_rejected_before_io() {
     KirinoInput *input = nullptr;
     CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
     KirinoDemuxConfig config{};
-    config.input = input;
     KirinoDemux *demux = nullptr;
-    CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_OK);
+    CHECK_EQ(kirino_demux_open_input(input, &config, &demux, nullptr), KIRINO_OK);
     KirinoPacket *packet = nullptr;
     CHECK_EQ(kirino_demux_next(demux, &packet), KIRINO_OK);
     kirino_packet_release(packet);
@@ -124,9 +123,8 @@ static void chronological_full_header_is_required_before_used_receipts() {
     KirinoInput *input = nullptr;
     CHECK_EQ(kirino_input_create(&source, &primary_config, &input), KIRINO_OK);
     KirinoDemuxConfig config{};
-    config.input = input;
     KirinoDemux *demux = nullptr;
-    CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_OK);
+    CHECK_EQ(kirino_demux_open_input(input, &config, &demux, nullptr), KIRINO_OK);
     KirinoPacket *packet = nullptr;
     CHECK_EQ(kirino_demux_next(demux, &packet), KIRINO_OK);
     const auto &sample = packet->mmt_sample;
@@ -226,9 +224,8 @@ static void repeated_actual_receipt_keeps_semantics_and_rebased_presentation_is_
   KirinoInput *input = nullptr;
   CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   KirinoDemux *demux = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &demux, nullptr), KIRINO_OK);
   KirinoTrackID track{};
   KirinoTime target{};
   for (unsigned i = 0; i < 3; ++i) {
@@ -277,9 +274,8 @@ static void independent_io_certifies_owned_raw_and_preserves_primary() {
   KirinoInput *input = nullptr;
   CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   KirinoDemux *demux = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &demux, nullptr), KIRINO_OK);
   KirinoPacket *packet = nullptr;
   const auto next = kirino_demux_next(demux, &packet);
   std::cerr << "first packet status=" << next << '\n';
@@ -349,9 +345,8 @@ static void refusals_preserve_primary_and_previous_proof() {
     KirinoInput *input = nullptr;
     CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
     KirinoDemuxConfig config{};
-    config.input = input;
     KirinoDemux *demux = nullptr;
-    CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_OK);
+    CHECK_EQ(kirino_demux_open_input(input, &config, &demux, nullptr), KIRINO_OK);
     KirinoPacket *packet = nullptr;
     CHECK_EQ(kirino_demux_next(demux, &packet), KIRINO_OK);
     kirino_packet_release(packet);
@@ -508,9 +503,8 @@ static void physical_again_retries_obey_the_operation_read_cap() {
       KirinoInput *input = nullptr;
       CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
       KirinoDemuxConfig config{};
-      config.input = input;
       KirinoDemux *demux = nullptr;
-      CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_OK);
+      CHECK_EQ(kirino_demux_open_input(input, &config, &demux, nullptr), KIRINO_OK);
       KirinoPacket *packet = nullptr;
       CHECK_EQ(kirino_demux_next(demux, &packet), KIRINO_OK);
       kirino_packet_release(packet);
@@ -671,9 +665,8 @@ static void current_proof_expires_on_actual_configuration_change() {
   KirinoInput *input = nullptr;
   CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   KirinoDemux *demux = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &demux, nullptr), KIRINO_OK);
   KirinoPacket *packet = nullptr;
   CHECK_EQ(kirino_demux_next(demux, &packet), KIRINO_OK);
   kirino_packet_release(packet);
@@ -737,9 +730,8 @@ static void actual_missing_parameter_and_selected_subtitle_closure_refuse() {
     KirinoInput *input = nullptr;
     CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
     KirinoDemuxConfig config{};
-    config.input = input;
     KirinoDemux *demux = nullptr;
-    CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_OK);
+    CHECK_EQ(kirino_demux_open_input(input, &config, &demux, nullptr), KIRINO_OK);
     KirinoPacket *packet = nullptr;
     CHECK_EQ(kirino_demux_next(demux, &packet), KIRINO_OK);
     kirino_packet_release(packet);
@@ -874,9 +866,8 @@ static void selected_audio_and_video_are_both_replayed_before_save_promotion() {
   KirinoInput *input = nullptr;
   CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   KirinoDemux *demux = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &demux, nullptr), KIRINO_OK);
   for (unsigned i = 0; i < 2; ++i) {
     KirinoPacket *packet = nullptr;
     CHECK_EQ(kirino_demux_next(demux, &packet), KIRINO_OK);
@@ -999,9 +990,8 @@ static void suffix_from_an_actual_bootstrap_is_replayed_at_physical_offsets() {
   KirinoInput *input = nullptr;
   CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   KirinoDemux *demux = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &demux, nullptr), KIRINO_OK);
   KirinoPacket *packet = nullptr;
   CHECK_EQ(kirino_demux_next(demux, &packet), KIRINO_OK);
   CHECK(packet->mmt_sample->header.source_timing->ordinal_qualified);
@@ -1073,9 +1063,8 @@ static void bounded_latm_header_facts_and_actual_audio_resume() {
     KirinoInput *input = nullptr;
     CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
     KirinoDemuxConfig config{};
-    config.input = input;
     KirinoDemux *demux = nullptr;
-    const auto opened = kirino_demux_open(&source, &config, &demux);
+    const auto opened = kirino_demux_open_input(input, &config, &demux, nullptr);
     std::cerr << "LATM open config=" << configuration << " status=" << opened << '\n';
     CHECK_EQ(opened, KIRINO_OK);
     KirinoPacket *packet = nullptr;
@@ -1155,9 +1144,8 @@ static void real_ring_wrap_and_fresh_parse_after_original_destruction() {
   KirinoInput *input = nullptr;
   CHECK_EQ(kirino_input_create(&source, nullptr, &input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   KirinoDemux *demux = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &demux), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &demux, nullptr), KIRINO_OK);
   KirinoPacket *packet = nullptr;
   CHECK_EQ(kirino_demux_next(demux, &packet), KIRINO_OK);
   kirino_packet_release(packet);

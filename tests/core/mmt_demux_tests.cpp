@@ -93,10 +93,9 @@ static void actual_media_clock_binding_retains_distinct_observation_scopes() {
   std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> analysis(
       observer, kirino_analysis_destroy);
   KirinoDemuxConfig config{};
-  config.input = input;
   config.observer = observer;
   KirinoDemux *opened = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &opened), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &opened, nullptr), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(opened, kirino_demux_destroy);
   KirinoPacket *created = nullptr;
   CHECK_EQ(kirino_demux_next(opened, &created), KIRINO_OK);
@@ -147,10 +146,9 @@ static void optional_mmt_observation_does_not_gate_selected_media() {
       KirinoAcquisitionSummary previous{};
       CHECK_EQ(kirino_analysis_query(observer, &previous), KIRINO_OK);
       KirinoDemuxConfig config{};
-      config.input = input;
       config.observer = observer;
       KirinoDemux *raw = nullptr;
-      CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+      CHECK_EQ(kirino_demux_open_input(input, &config, &raw, nullptr), KIRINO_OK);
       std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw,
                                                                           kirino_demux_destroy);
       observer_owner.reset();
@@ -222,13 +220,12 @@ static void mmt_observer_requires_the_actual_source_transport_and_continuous_mod
     std::unique_ptr<KirinoAnalysis, decltype(&kirino_analysis_destroy)> observer_owner(
         observer, kirino_analysis_destroy);
     KirinoDemuxConfig config{};
-    config.input = input;
     config.observer = observer;
     KirinoDemux *raw = nullptr;
     const auto expected = invalid == 0   ? KIRINO_SOURCE_CHANGED
                           : invalid == 1 ? KIRINO_UNSUPPORTED
                                          : KIRINO_INVALID_DATA;
-    CHECK_EQ(kirino_demux_open(&source, &config, &raw), expected);
+    CHECK_EQ(kirino_demux_open_input(input, &config, &raw, nullptr), expected);
     CHECK(!raw);
     CHECK_EQ(memory.read_calls, reads);
     KirinoAnalysisProgress progress{};
@@ -275,11 +272,10 @@ static void public_selection_admits_only_the_chosen_package() {
       std::unique_ptr<KirinoInput, decltype(&kirino_input_release)> input(opened,
                                                                           kirino_input_release);
       KirinoDemuxConfig config{};
-      config.input = opened;
       if (canonical)
         config.selection = {KIRINO_SERVICE_CANONICAL, {.canonical = expected}};
       KirinoDemux *raw = nullptr;
-      CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+      CHECK_EQ(kirino_demux_open_input(opened, &config, &raw, nullptr), KIRINO_OK);
       std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw,
                                                                           kirino_demux_destroy);
       std::set<uint64_t> emitted;
@@ -501,6 +497,10 @@ static void public_dispatch_extracts_without_entering_ts_only_operations() {
   CHECK_EQ(kirino_demux_run_buffer_info(raw, run->run_id, &buffer), KIRINO_OK);
   CHECK(!buffer.retired && !buffer.input_closed);
   CHECK_GT(buffer.configuration_bytes, 0u);
+  CHECK_EQ(kirino_demux_set_run_buffer_limit(raw, run->run_id, buffer.configuration_bytes - 1),
+           KIRINO_LIMIT);
+  CHECK_EQ(kirino_demux_set_run_buffer_limit(raw, run->run_id, buffer.configuration_bytes),
+           KIRINO_OK);
   CHECK_EQ(kirino_demux_seal_run(raw, run->run_id), KIRINO_INVALID_DATA);
   KirinoDemuxRunEnd end{};
   CHECK_EQ(kirino_demux_poll_run_end(raw, &end), KIRINO_AGAIN);

@@ -6,6 +6,27 @@ import XCTest
 @testable import KirinoPlayer
 
 final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
+  func testUnrecognizedInputRemainsUnsupportedWithExplicitService() async throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data(repeating: 0x41, count: 1024).write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
+    let output = await OutputActor.run {
+      let backend = FakeOutput()
+      backend.autoComplete = true
+      return AppleOutput(backend: backend)
+    }
+    let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
+    for selector in [PlaybackServiceSelector.automatic, .ts(serviceID: 1)] {
+      do {
+        _ = try await session.prepare(PlaybackSourceContext(.file(url)), service: selector)
+        XCTFail("unrecognized input was admitted")
+      } catch {
+        XCTAssertEqual(error as? PlaybackFailure, .unsupported)
+      }
+      await session.stop()
+    }
+  }
+
   func testDVROpenFailurePublishesResourceContext() async throws {
     let input = try LiveInputSession(
       request: .init(url: URL(string: "http://127.0.0.1/unused")!, kind: .live),
@@ -152,8 +173,19 @@ final class PlaybackDiagnosticTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(diagnostic?.context?.generation, await session.generation)
     XCTAssertEqual(diagnostic?.context?.nativeStatus, diagnostic?.code)
     XCTAssertNotNil(diagnostic?.context?.nativeStatus)
+    inputAssertEqual(await session.failureReport?.diagnostic, diagnostic)
+    let late = await session.events()
     print("native open published diagnostic \(String(describing: diagnostic))")
     await session.stop()
+    inputAssertTrue(await session.failureReport == nil)
+    var lateIterator = late.makeAsyncIterator()
+    inputAssertEqual(await lateIterator.next(), .state(.failed))
+    let next = await lateIterator.next()
+    if case .failure(let report) = next {
+      XCTAssertEqual(report.diagnostic, diagnostic)
+    } else {
+      XCTFail("late subscription lost terminal failure: \(String(describing: next))")
+    }
   }
 
   func testNativeOpenWritesBorrowedFailureBeforeReturning() {

@@ -670,6 +670,45 @@ static void mpeg2_decodes_in_software() {
   CHECK_EQ(kirino_decoder_failure(raw).reason, KIRINO_DECODE_HARDWARE_UNAVAILABLE);
 }
 
+static void byte_seek_recreates_decoder_from_packet_run() {
+  fixture::MemorySource memory(load("mpeg2-mono"));
+  auto source = memory.source();
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, nullptr, &raw), KIRINO_OK);
+  Demux demux(raw, kirino_demux_destroy);
+  const auto next_video = [&] {
+    for (;;) {
+      KirinoPacket *packet = nullptr;
+      CHECK_EQ(kirino_demux_next(raw, &packet), KIRINO_OK);
+      Packet owned(packet, kirino_packet_release);
+      if (kirino_packet_view(packet)->codec == KIRINO_CODEC_MPEG2VIDEO)
+        return owned;
+    }
+  };
+  const auto open_run = [](const KirinoDemuxRunView &run) {
+    KirinoDecodeConfig config{};
+    config.epoch = run.epoch;
+    KirinoDecoder *decoder = nullptr;
+    CHECK_EQ(kirino_decoder_create(&run.track, &config, &decoder, nullptr), KIRINO_OK);
+    return Decoder(decoder, kirino_decoder_destroy);
+  };
+
+  const auto first = next_video();
+  const auto &old_run = *kirino_packet_run(first.get());
+  auto decoder = open_run(old_run);
+  CHECK_EQ(kirino_decoder_send(decoder.get(), first.get()), KIRINO_OK);
+  KirinoByteSeekResult seek{};
+  CHECK_EQ(kirino_demux_seek_byte(raw, 0, &seek), KIRINO_OK);
+  const auto next = next_video();
+  const auto &run = *kirino_packet_run(next.get());
+  CHECK_EQ(run.track.id.value, old_run.track.id.value);
+  CHECK(run.track.configuration_revision != old_run.track.configuration_revision);
+  kirino_decoder_reset(decoder.get(), run.epoch);
+  CHECK_EQ(kirino_decoder_send(decoder.get(), next.get()), KIRINO_INVALID_DATA);
+  decoder = open_run(run);
+  CHECK_EQ(kirino_decoder_send(decoder.get(), next.get()), KIRINO_OK);
+}
+
 int main(int argc, char **argv) {
   if (argc != 2)
     return 2;
@@ -678,6 +717,8 @@ int main(int argc, char **argv) {
            {"decoder_requires_an_acquired_source_scoped_configuration",
             decoder_requires_an_acquired_source_scoped_configuration},
            {"finite_decode", finite_decode},
+           {"byte_seek_recreates_decoder_from_packet_run",
+            byte_seek_recreates_decoder_from_packet_run},
            {"codec_receive_error_advances_input", codec_receive_error_advances_input},
            {"codec_fault_cycle_is_finite", codec_fault_cycle_is_finite},
            {"codec_active_recovery_budgets", codec_active_recovery_budgets},

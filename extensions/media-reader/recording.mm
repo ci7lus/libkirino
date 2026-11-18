@@ -1579,11 +1579,10 @@ static WindowResult acquire_recording(const KirinoSource &source, const WindowRe
     Handle<KirinoDemux, kirino_demux_destroy> demux(nullptr, kirino_demux_destroy);
     const auto open_demux = [&] {
       KirinoDemux *raw = nullptr;
-      config.input = input.get();
       const auto opened =
           status_of(positioned && !mmt && identity->ts_hevc_pid
-                        ? demux::open_ts_window(callbacks, config, {*identity->ts_hevc_pid}, &raw)
-                        : kirino_demux_open(&callbacks, &config, &raw));
+                        ? demux::open_ts_window(*input, config, {*identity->ts_hevc_pid}, &raw)
+                        : kirino_demux_open_input(input.get(), &config, &raw, nullptr));
       demux.reset(raw);
       return opened;
     };

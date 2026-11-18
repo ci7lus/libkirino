@@ -678,15 +678,13 @@ void real_arib_frames(const std::string &fixture) {
                                                                             kirino_input_release);
   CHECK_EQ(kirino_input_probe(input), KIRINO_OK);
   KirinoDemuxConfig config{};
-  config.input = input;
   KirinoDemux *raw = nullptr;
-  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  CHECK_EQ(kirino_demux_open_input(input, &config, &raw, nullptr), KIRINO_OK);
   std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw, kirino_demux_destroy);
 
   struct Track {
-    KirinoTrackView view{};
     KirinoDecoder *decoder = nullptr;
-    uint64_t epoch = 0;
+    uint64_t configuration_revision = 0, epoch = 0;
   };
 
   std::map<uint64_t, Track> tracks;
@@ -710,21 +708,16 @@ void real_arib_frames(const std::string &fixture) {
     if (p.codec != KIRINO_CODEC_AAC_LATM)
       continue;
     auto &t = tracks[p.track.value];
-    if (!t.decoder || t.view.configuration_revision != p.configuration_revision) {
+    if (!t.decoder || t.configuration_revision != p.configuration_revision) {
       kirino_decoder_destroy(t.decoder);
       t.decoder = nullptr;
-      KirinoCatalog *catalog = nullptr;
-      CHECK_EQ(kirino_demux_catalog(raw, &catalog), KIRINO_OK);
-      std::unique_ptr<KirinoCatalog, decltype(&kirino_catalog_release)> owner(
-          catalog, kirino_catalog_release);
-      const auto &c = *kirino_catalog_view(catalog);
-      for (size_t n = 0; n < c.track_count; ++n)
-        if (c.tracks[n].id.value == p.track.value)
-          t.view = c.tracks[n];
+      const auto *run = kirino_packet_run(next);
+      CHECK(run);
       KirinoDecodeConfig decode{};
-      decode.epoch = p.epoch;
-      CHECK_EQ(kirino_decoder_create(&t.view, &decode, &t.decoder, nullptr), KIRINO_OK);
-      t.epoch = p.epoch;
+      decode.epoch = run->epoch;
+      CHECK_EQ(kirino_decoder_create(&run->track, &decode, &t.decoder, nullptr), KIRINO_OK);
+      t.configuration_revision = run->track.configuration_revision;
+      t.epoch = run->epoch;
     }
     if (p.epoch != t.epoch) {
       kirino_decoder_reset(t.decoder, p.epoch);

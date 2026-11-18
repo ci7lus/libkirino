@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 import CoreMedia
+import Foundation
 import KirinoAppleBridge
 import XCTest
 
 @testable import KirinoPlayer
 
 final class PlaybackPositionTests: XCTestCase, @unchecked Sendable {
+  func testTimeDecodingAppliesInitializerValidation() throws {
+    let data = Data(#"{"value":123,"timescale":0,"epoch":5,"valid":true}"#.utf8)
+    let time = try JSONDecoder().decode(PlaybackTime.self, from: data)
+    XCTAssertEqual(time, PlaybackTime(value: 123, timescale: 0, epoch: 5))
+    let original = PlaybackTime(value: 123, timescale: 90_000, epoch: 5)
+    XCTAssertEqual(
+      try JSONDecoder().decode(PlaybackTime.self, from: JSONEncoder().encode(original)), original)
+  }
+
   private func stamp(_ offset: Int64, at seconds: Int64 = 10, revision: UInt64 = 1)
     -> MediaSourceStamp
   {

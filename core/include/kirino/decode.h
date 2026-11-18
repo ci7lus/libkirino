@@ -138,12 +138,17 @@ typedef struct {
 } KirinoAudioMix;
 
 /* Single-threaded per handle. Track/config bytes are copied at creation.
- * OK consumes the packet reference needed by the decoder; AGAIN is unconsumed.
+ * For packets from a demux, create the decoder with kirino_packet_run(packet)->track
+ * and that run's epoch. Recreate it when the packet's acquired track, observation
+ * or configuration revision changes, including after a seek.
+ * OK retains the data needed by the decoder; the caller keeps its packet reference.
+ * AGAIN leaves the input unconsumed.
  * Drain may return AGAIN: receive pending frames, then retry it. Receive OK
  * transfers an owned frame. INVALID_DATA is local and recoverable; resources
  * and unsupported formats have distinct statuses. Stale packet epochs return
  * CANCELLED; stale native output tokens are rejected as well. Reset drops
- * pending codec output, without invalidating owned frames. Hardware surfaces
+ * pending codec output within the original configuration, without rebinding the
+ * decoder or invalidating owned frames. Hardware surfaces
  * have no CPU planes; native access belongs to an Apple adapter. */
 KirinoStatus kirino_decoder_create(const KirinoTrackView *, const KirinoDecodeConfig *,
                                    KirinoDecoder **, KirinoDecodeFailure *);

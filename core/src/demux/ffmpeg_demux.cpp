@@ -170,6 +170,12 @@ KirinoDemux::KirinoDemux(const KirinoSource &source, const KirinoDemuxConfig *re
     config.max_recovery_milliseconds = 5000;
 }
 
+KirinoDemux::KirinoDemux(KirinoInput &prepared, const KirinoDemuxConfig *requested)
+    : KirinoDemux(kirino_input_source(&prepared), requested) {
+  kirino_input_retain(&prepared);
+  input.reset(&prepared);
+}
+
 KirinoDemux::~KirinoDemux() {
   if (auto programs = io.programs()) {
     programs->preparing_programs = false;
@@ -213,10 +219,7 @@ KirinoStatus KirinoDemux::initialize(std::optional<kirino::demux::TsHevcProbeTar
       config.inspection != KIRINO_INSPECTION_HEADERS_ONLY)
     return KIRINO_INVALID_DATA;
   const auto started = std::chrono::steady_clock::now();
-  if (config.input) {
-    kirino_input_retain(config.input);
-    input.reset(config.input);
-  } else {
+  if (!input) {
     KirinoInputConfig probe{};
     probe.max_probe_bytes = std::min<uint64_t>(config.max_prepare_bytes, 256 * 1024);
     probe.max_probe_milliseconds = config.max_prepare_milliseconds;
@@ -245,6 +248,7 @@ KirinoStatus KirinoDemux::initialize(std::optional<kirino::demux::TsHevcProbeTar
     return probed == KIRINO_END && info.observed_bytes ? KIRINO_UNSUPPORTED : probed;
   if (kirino_demux_input_support(&info) != KIRINO_DEMUX_INPUT_SUPPORTED)
     return KIRINO_UNSUPPORTED;
+  const auto start_offset = input->cursor;
   if (const auto *canonical = std::get_if<kirino::selection::Canonical>(&selection)) {
     const auto transport = input->identity->catalog->service_transport(canonical->value);
     if ((info.inner == KIRINO_INNER_TS && transport != KIRINO_TRANSPORT_TS) ||
@@ -254,7 +258,7 @@ KirinoStatus KirinoDemux::initialize(std::optional<kirino::demux::TsHevcProbeTar
   if (info.outer == KIRINO_OUTER_TLV && info.inner == KIRINO_INNER_MMT) {
     // Only a TLV history reader positioned at its bootstrap opens MMT.
     if (dvr_binding && (dvr_binding->transport != KIRINO_DVR_TRANSPORT_TLV ||
-                        info.observed_begin != dvr_binding->bootstrap_begin))
+                        start_offset != dvr_binding->bootstrap_begin))
       return KIRINO_UNSUPPORTED;
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - started)
@@ -272,7 +276,7 @@ KirinoStatus KirinoDemux::initialize(std::optional<kirino::demux::TsHevcProbeTar
   if (dvr_binding) {
     if (info.inner != KIRINO_INNER_TS ||
         !kirino::time::valid_dvr_clock(*dvr_binding, info.source, requested_sid) ||
-        info.observed_begin != dvr_binding->bootstrap_begin)
+        start_offset != dvr_binding->bootstrap_begin)
       return KIRINO_INVALID_DATA;
     requested_sid = dvr_binding->ts_service_id;
     if (config.selection.kind == KIRINO_SERVICE_AUTOMATIC)
@@ -309,8 +313,8 @@ KirinoStatus KirinoDemux::initialize(std::optional<kirino::demux::TsHevcProbeTar
   }
   if (dvr_binding && (!analysis->ts()->clocks || !analysis->ts()->clocks->seed_dvr(*dvr_binding)))
     return KIRINO_INVALID_DATA;
-  io.attach(kirino_input_source(input.get()), analysis.get(), info.observed_begin,
-            share_analysis_budget, config.selection);
+  io.attach(kirino_input_source(input.get()), analysis.get(), start_offset, share_analysis_budget,
+            config.selection);
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                            std::chrono::steady_clock::now() - started)
                            .count();
@@ -779,7 +783,7 @@ bool KirinoDemux::catalog_changed(const KirinoCatalog &snapshot) const noexcept 
 }
 
 KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual,
-                               uint32_t lookup_milliseconds) {
+                               uint32_t lookup_milliseconds, SeekIO seek_io) {
   if (mmt)
     return KIRINO_UNSUPPORTED;
   if (config.inspection == KIRINO_INSPECTION_HEADERS_ONLY)
@@ -790,6 +794,16 @@ KirinoStatus KirinoDemux::seek(KirinoTime requested, KirinoTime *actual,
     return KIRINO_UNSUPPORTED;
   if (!requested.valid || requested.timescale <= 0 || requested.value < 0)
     return KIRINO_INVALID_DATA;
+
+  struct RestoreDirectIO {
+    AVIOContext *context;
+    int direct;
+
+    ~RestoreDirectIO() { context->direct = direct; }
+  } restore{avio, avio->direct};
+
+  if (seek_io == SeekIO::direct)
+    avio->direct = 1;
   timing.sought = true;
   Operation operation(io, config.max_recovery_bytes,
                       lookup_milliseconds ? lookup_milliseconds : config.max_recovery_milliseconds);

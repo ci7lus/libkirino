@@ -99,7 +99,7 @@ typedef struct {
 } KirinoAppleOpenInputInfo;
 
 /* Classification owns one positioned reader and creates no analysis or decoder.
- * The request must not supply input, observer or time_probe_source. Completion
+ * The request must not supply observer or time_probe_source. Completion
  * context is borrowed until initialization finishes or this owner is destroyed.
  * All other retained request values survive the caller's configuration storage.
  */
@@ -220,7 +220,8 @@ typedef enum {
 typedef enum {
   KIRINO_SELECTION_AVAILABLE,
   KIRINO_SELECTION_UNAVAILABLE,
-  KIRINO_SELECTION_DISABLED
+  KIRINO_SELECTION_DISABLED,
+  KIRINO_SELECTION_PENDING
 } KirinoSelectionState;
 
 typedef enum {
@@ -230,7 +231,9 @@ typedef enum {
   KIRINO_SELECTION_MISSING_IDENTITY,
   KIRINO_SELECTION_AMBIGUOUS_IDENTITY,
   KIRINO_SELECTION_SERVICE_CHANGED,
-  KIRINO_SELECTION_ALIGNMENT_LIMIT
+  KIRINO_SELECTION_ALIGNMENT_LIMIT,
+  KIRINO_SELECTION_DECODER_CONFIGURATION,
+  KIRINO_SELECTION_DECODER_FAILURE
 } KirinoSelectionReason;
 
 typedef struct {
@@ -260,6 +263,9 @@ typedef struct {
   KirinoTrackID applied_track;
   KirinoSelectionState state;
   KirinoSelectionReason reason;
+  /* Valid for DECODER_CONFIGURATION or DECODER_FAILURE. */
+  KirinoStatus decoder_status;
+  KirinoDecodeFailure decoder_failure;
 } KirinoSelectionResult;
 
 /* Selection is also safe in a source read callback on this same worker. The

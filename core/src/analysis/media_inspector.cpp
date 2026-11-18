@@ -21,15 +21,13 @@ struct Inspector {
   KirinoStatus step_mmt(KirinoInput *input, KirinoAnalysis *analysis,
                         const KirinoAnalysisRequest &request, kirino::InputReader &reader) {
     if (!demux) {
-      auto source = kirino_input_source(input);
       KirinoDemuxConfig c{};
-      c.input = input;
       c.observer = analysis;
       c.selection = request.selection;
       c.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
       c.max_prepare_bytes = c.max_recovery_bytes = request.max_input_bytes;
       c.max_prepare_milliseconds = c.max_recovery_milliseconds = UINT32_MAX;
-      demux = std::make_unique<KirinoDemux>(source, &c);
+      demux = std::make_unique<KirinoDemux>(*input, &c);
       demux->share_analysis_budget = true;
       demux->catalog_budget = analysis->budget();
       observed.media_backend_started = true;
@@ -163,9 +161,7 @@ struct Inspector {
       return step_mmt(input, analysis, request, reader);
     KirinoStatus status;
     if (!demux) {
-      auto source = kirino_input_source(input);
       KirinoDemuxConfig c{};
-      c.input = input;
       c.observer = analysis;
       c.selection = request.selection;
       c.inspection = KIRINO_INSPECTION_HEADERS_ONLY;
@@ -174,7 +170,7 @@ struct Inspector {
       // The run's outer InputReader owns the absolute deadline. These inner
       // operation scopes cannot introduce another earlier timeout/cancel cause.
       c.max_prepare_milliseconds = c.max_recovery_milliseconds = UINT32_MAX;
-      demux = std::make_unique<KirinoDemux>(source, &c);
+      demux = std::make_unique<KirinoDemux>(*input, &c);
       demux->timing_inspection = (request.information & KIRINO_INFO_DURATION) != 0;
       demux->share_analysis_budget = true;
       demux->catalog_budget = analysis->budget();

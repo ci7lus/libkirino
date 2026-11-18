@@ -174,8 +174,15 @@ import UniformTypeIdentifiers
         inputValue = input
         refreshInputSummary()
       case .tracks(let tracks):
+        func selectionText(_ value: TrackSelectionValue) -> String {
+          let applied = value.appliedTrack.map { String($0.value) } ?? "none"
+          let status =
+            value.reason.map { "\(value.availability), \($0)" }
+            ?? String(describing: value.availability)
+          return "\(value.requested) → \(applied) (\(status))"
+        }
         let text =
-          "Audio: \(tracks.audioSelection.requested) → \(String(describing: tracks.audioSelection.appliedTrack?.value)) (\(tracks.audioSelection.availability)); video: \(tracks.videoSelection.requested) → \(String(describing: tracks.videoSelection.appliedTrack?.value)) (\(tracks.videoSelection.availability))"
+          "Audio: \(selectionText(tracks.audioSelection)) · Video: \(selectionText(tracks.videoSelection))"
         if selectionSummary != text { selectionSummary = text }
       case .services(let received):
         receivedInformation = received

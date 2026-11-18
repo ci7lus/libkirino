@@ -73,6 +73,101 @@ final class ConnectionTimeoutTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await session.activeWorkers, 0)
   }
 
+  private func checkCancellationDuringRecordingOriginWait(stop: Bool) async throws {
+    let worker = FakeMediaWorker()
+    let session = PlaybackSession(output: await output(), workerFactory: { worker })
+    let source = try PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture")))
+    let preparation = Task { try await session.prepare(source) }
+    let deadline = ContinuousClock.now + .seconds(2)
+    while ContinuousClock.now < deadline {
+      let state = await session.state
+      if state != .idle && state != .preparing { break }
+      try await Task.sleep(for: .milliseconds(1))
+    }
+    inputAssertEqual(await session.state, .ready)
+    if stop { await session.stop() } else { preparation.cancel() }
+    do {
+      _ = try await preparation.value
+      XCTFail("cancelled prepare returned a catalog")
+    } catch {
+      XCTAssertEqual(error as? PlaybackFailure, .cancelled)
+    }
+    inputAssertEqual(await session.state, .idle)
+    let retirementDeadline = ContinuousClock.now + .seconds(2)
+    while await session.activeWorkers > 0, ContinuousClock.now < retirementDeadline {
+      try await Task.sleep(for: .milliseconds(1))
+    }
+    inputAssertEqual(await session.activeWorkers, 0)
+    await session.stop()
+  }
+
+  func testStopDuringRecordingOriginWaitCancelsPrepare() async throws {
+    try await checkCancellationDuringRecordingOriginWait(stop: true)
+  }
+
+  func testTaskCancellationDuringRecordingOriginWaitCancelsPrepare() async throws {
+    try await checkCancellationDuringRecordingOriginWait(stop: false)
+  }
+
+  func testFailedDVRStartupDoesNotCompletePreparation() async throws {
+    let worker = FakeMediaWorker(finite: false, seekable: false)
+    let session = PlaybackSession(output: await output(), workerFactory: { worker })
+    let request = HTTPRequest(url: URL(string: "http://127.0.0.1:1/unused")!, kind: .live)
+    let source = try PlaybackSourceContext(.http(request))
+    var limits = DVRResourceLimits()
+    limits.indexEntries = 0
+    let events = await session.events()
+    do {
+      _ = try await session.prepare(
+        source,
+        buffering: .init(pastBufferBytes: 1024 * 1024, futureBufferBytes: 0), resourceLimits: limits
+      )
+      XCTFail("invalid DVR configuration was accepted")
+    } catch let error as DVRFailure {
+      XCTAssertEqual(error.context.stage, .nativeCreate)
+    }
+    inputAssertEqual(await session.state, .idle)
+    inputAssertTrue(await session.catalogSnapshot == nil)
+    inputAssertTrue(await session.dvrSession == nil)
+    inputAssertEqual(await session.activeWorkers, 0)
+    await session.stop()
+    var iterator = events.makeAsyncIterator()
+    _ = await iterator.next()
+    while let event = await iterator.next(), event != .state(.idle) {
+      XCTAssertNotEqual(event, .state(.ready))
+    }
+  }
+
+  func testTaskCancellationWhileStartingDVRCaptureCancelsPrepare() async throws {
+    let worker = FakeMediaWorker(finite: false, seekable: false)
+    let session = PlaybackSession(output: await output(), workerFactory: { worker })
+    let requestingHeaders = expectation(description: "DVR is opening the shared live input")
+    let request = HTTPRequest(
+      url: URL(string: "http://127.0.0.1:1/unused")!, kind: .live,
+      headers: {
+        requestingHeaders.fulfill()
+        try await Task.sleep(for: .seconds(60))
+        return [:]
+      })
+    let source = try PlaybackSourceContext(.http(request))
+    let preparation = Task {
+      try await session.prepare(
+        source, buffering: .init(pastBufferBytes: 1024 * 1024, futureBufferBytes: 0))
+    }
+    await fulfillment(of: [requestingHeaders], timeout: 2)
+    inputAssertEqual(await session.state, .preparing)
+    preparation.cancel()
+    do {
+      _ = try await preparation.value
+      XCTFail("cancelled DVR prepare returned a catalog")
+    } catch {
+      XCTAssertEqual(error as? PlaybackFailure, .cancelled)
+    }
+    inputAssertEqual(await session.state, .idle)
+    inputAssertTrue(await session.dvrSession == nil)
+    await session.stop()
+  }
+
   func testCustomDeadlineAllowsSlowerPreparation() async throws {
     let limits = PlaybackLimits(connectionTimeout: .milliseconds(500))
     let worker = FakeMediaWorker(startDelay: 0.2)

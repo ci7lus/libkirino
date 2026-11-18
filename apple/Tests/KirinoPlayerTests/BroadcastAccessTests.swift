@@ -6,6 +6,41 @@ import XCTest
 @testable import KirinoPlayer
 
 final class BroadcastAccessTests: XCTestCase, @unchecked Sendable {
+  @OutputActor func testBroadcastRequestReachesWorkerAfterEOF() async throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let url = root.appendingPathComponent(".local/fixtures/p3-audio-only.ts")
+    let backend = FakeOutput()
+    backend.autoComplete = true
+    let clock = backend.advancingClock()
+    defer { clock.cancel() }
+    let session = PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+    await session.setBroadcastRequest(.init(information: [.catalog]))
+    _ = try await session.prepare(PlaybackSourceContext(.file(url)))
+    try await session.play()
+    let endDeadline = ContinuousClock.now + .seconds(10)
+    while await session.state != .ended, ContinuousClock.now < endDeadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let ended = await session.state
+    XCTAssertEqual(ended, .ended)
+    _ = try await session.broadcastSnapshot()
+    await session.setBroadcastRequest(.init(information: [.catalog, .resources]))
+    let requestDeadline = ContinuousClock.now + .seconds(1)
+    var applied = false
+    while !applied, ContinuousClock.now < requestDeadline {
+      do {
+        _ = try await session.broadcastSnapshot()
+        applied = true
+      } catch BroadcastAccessError.pending {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+    }
+    await session.stop()
+    XCTAssertTrue(applied)
+  }
+
   private final class UpdateCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var value = 0

@@ -10,9 +10,30 @@ public enum TrackSelection: Sendable, Equatable {
 public enum SelectionAvailability: Sendable, Equatable {
   case pending, available, unavailable, disabled
 }
+public enum SelectionFailureStatus: Sendable, Equatable {
+  case unsupported, invalidData, ioError, resourceLimit, outOfMemory, cancelled, sourceChanged
+  case unknown(UInt32)
+
+  init(_ status: KirinoStatus) {
+    self =
+      switch status {
+      case KIRINO_UNSUPPORTED: .unsupported
+      case KIRINO_INVALID_DATA: .invalidData
+      case KIRINO_IO_ERROR: .ioError
+      case KIRINO_LIMIT: .resourceLimit
+      case KIRINO_NO_MEMORY: .outOfMemory
+      case KIRINO_CANCELLED: .cancelled
+      case KIRINO_SOURCE_CHANGED: .sourceChanged
+      default: .unknown(status.rawValue)
+      }
+  }
+}
 public enum SelectionReason: Sendable, Equatable {
   case trackMissing, unsupported, missingIdentity, ambiguousIdentity, serviceChanged,
     alignmentLimit
+  case awaitingConfiguration, configurationUnavailable
+  case decoderFailure(SelectionFailureStatus, reason: PlaybackDecoderReason, nativeCode: Int32)
+  case commandRejected(SelectionFailureStatus)
 }
 public struct SelectionSnapshot: Sendable, Equatable {
   public let requested: TrackSelection
@@ -32,10 +53,13 @@ public struct SelectionSnapshot: Sendable, Equatable {
 }
 
 enum ResolvedTrackTarget: Sendable, Equatable {
+  enum UnavailableReason: Sendable, Equatable {
+    case trackMissing, missingIdentity, ambiguousIdentity, serviceChanged
+  }
   case automatic
   case specified(PlaybackTrackID)
   case disabled
-  case unavailable(SelectionReason)
+  case unavailable(UnavailableReason)
 }
 struct AudioSelectionCommand: Sendable, Equatable {
   let sourceID: PlaybackSourceID
@@ -166,12 +190,10 @@ extension AudioSelectionCommand {
       command.mode = KIRINO_SELECT_UNAVAILABLE
       switch reason {
       case .trackMissing: command.unavailable_reason = KIRINO_SELECTION_TRACK_MISSING
-      case .unsupported: command.unavailable_reason = KIRINO_SELECTION_UNSUPPORTED
       case .missingIdentity: command.unavailable_reason = KIRINO_SELECTION_MISSING_IDENTITY
       case .ambiguousIdentity:
         command.unavailable_reason = KIRINO_SELECTION_AMBIGUOUS_IDENTITY
       case .serviceChanged: command.unavailable_reason = KIRINO_SELECTION_SERVICE_CHANGED
-      case .alignmentLimit: command.unavailable_reason = KIRINO_SELECTION_ALIGNMENT_LIMIT
       }
     }
     return command
@@ -187,6 +209,7 @@ extension TrackSelectionResult {
     switch value.state {
     case KIRINO_SELECTION_AVAILABLE: availability = .available
     case KIRINO_SELECTION_DISABLED: availability = .disabled
+    case KIRINO_SELECTION_PENDING: availability = .pending
     default: availability = .unavailable
     }
     switch value.reason {
@@ -196,6 +219,13 @@ extension TrackSelectionResult {
     case KIRINO_SELECTION_AMBIGUOUS_IDENTITY: reason = .ambiguousIdentity
     case KIRINO_SELECTION_SERVICE_CHANGED: reason = .serviceChanged
     case KIRINO_SELECTION_ALIGNMENT_LIMIT: reason = .alignmentLimit
+    case KIRINO_SELECTION_DECODER_CONFIGURATION:
+      reason = availability == .pending ? .awaitingConfiguration : .configurationUnavailable
+    case KIRINO_SELECTION_DECODER_FAILURE:
+      reason = .decoderFailure(
+        SelectionFailureStatus(value.decoder_status),
+        reason: PlaybackDecoderReason(native: value.decoder_failure.reason),
+        nativeCode: value.decoder_failure.native_code)
     default: reason = nil
     }
   }

@@ -8,7 +8,10 @@ private final class PlaybackEventSubscribers: @unchecked Sendable {
   private let lock = NSLock()
   private var values: [UUID: AsyncStream<PlaybackEvent>.Continuation] = [:]
 
-  func subscribe(state: PlaybackState, catalog: PlaybackCatalog?) -> AsyncStream<PlaybackEvent> {
+  func subscribe(
+    state: PlaybackState, catalog: PlaybackCatalog?,
+    failureReport: PlaybackFailureReport?
+  ) -> AsyncStream<PlaybackEvent> {
     let (stream, subscriber) = AsyncStream.makeStream(
       of: PlaybackEvent.self, bufferingPolicy: .bufferingNewest(32))
     let id = UUID()
@@ -21,6 +24,7 @@ private final class PlaybackEventSubscribers: @unchecked Sendable {
     if admitted {
       subscriber.yield(.state(state))
       if let catalog { subscriber.yield(.catalog(catalog)) }
+      if let failureReport { subscriber.yield(.failure(failureReport)) }
     } else {
       subscriber.finish()
     }
@@ -806,6 +810,8 @@ public actor PlaybackSession {
   }
 
   public private(set) var state = PlaybackState.idle
+  /// The current terminal failure. Cleared when the session leaves the failed state.
+  public private(set) var failureReport: PlaybackFailureReport?
   private(set) var generation: UInt64 = 0
   private(set) var recordingSeekRate: RecordingSeekRate?
   private var observedVideoDecode: ObservedVideoDecode?
@@ -1860,6 +1866,7 @@ public actor PlaybackSession {
   private var videoPermit: TrackOutputPermit?
   private var videoAccepted: Bool { videoPermit != nil }
   private var preparing: CheckedContinuation<PlaybackCatalog, Error>?
+  private var dvrPreparationPending = false
   private var seeking: Seeking?
   private var completingSeek: CheckedContinuation<SeekResult, Error>?
   private var source: PreparedSource? {
@@ -1994,11 +2001,11 @@ public actor PlaybackSession {
     wake.signal()
   }
   var informationConversionCount: UInt64 { get async { await informationExecutor.conversions } }
-  /// Opens a single-reader subscription with the current state and catalog.
+  /// Opens a single-reader subscription with the current state, catalog and terminal failure.
   /// It keeps the newest 32 events and drops older ones if the reader falls behind.
   /// The session accepts up to eight concurrent subscriptions.
   public func events() -> AsyncStream<PlaybackEvent> {
-    eventSubscribers.subscribe(state: state, catalog: catalog)
+    eventSubscribers.subscribe(state: state, catalog: catalog, failureReport: failureReport)
   }
   private func publishEvent(_ event: PlaybackEvent) {
     eventSubscribers.publish(event)
@@ -2567,6 +2574,7 @@ public actor PlaybackSession {
     wake.signal()
     preparing?.resume(throwing: PlaybackFailure.cancelled)
     preparing = nil
+    dvrPreparationPending = false
     seeking?.completion?.resume(throwing: PlaybackFailure.cancelled)
     seeking = nil
     decodedSeekStart = nil
@@ -2707,19 +2715,12 @@ public actor PlaybackSession {
       let prepared = try PreparedSource(
         sharedLive: input, service: service, bufferingRequired: true)
       do {
-        async let capture: Result<Void, any Error> = {
-          do {
-            try await owner.start(input)
-            return .success(())
-          } catch { return .failure(error) }
-        }()
-        async let catalog = prepare(prepared, service: service, ownedDVR: owner)
-        let result = try await catalog
-        let started = await capture
-        try started.get()
-        return result
+        return try await prepare(prepared, service: service, dvr: (owner, input))
       } catch {
-        _ = await owner.cancel()
+        if dvrSession === owner {
+          dvrSession = nil
+          _ = await owner.cancel()
+        }
         throw error
       }
     }
@@ -2741,7 +2742,8 @@ public actor PlaybackSession {
   }
 
   private func prepare(
-    _ prepared: PreparedSource, service: PlaybackServiceSelector, ownedDVR: DVRSession? = nil
+    _ prepared: PreparedSource, service: PlaybackServiceSelector,
+    dvr: (owner: DVRSession, input: LiveInputSession)? = nil
   ) async throws -> PlaybackCatalog {
     #if DEBUG
       finishVideoDiagnostics(.sourceReplaced)
@@ -2750,7 +2752,7 @@ public actor PlaybackSession {
     if commercialDetector == nil { prepared.disableCommercialSkip() }
     let previousSource = source
     let previousDVR = dvrSession
-    dvrSession = ownedDVR
+    dvrSession = dvr?.owner
     advanceSourceIncarnation()
     let oldPiPBinding = pipBinding
     liveReconnect?.task.cancel()
@@ -2758,6 +2760,7 @@ public actor PlaybackSession {
     livePause = nil
     monitorOutput()
     let (token, joined) = beginOperation(.preparing)
+    dvrPreparationPending = dvr != nil
     self.source = prepared
     commandIntent = .paused
     livePhase = prepared.isLive ? .connected : nil
@@ -2795,18 +2798,50 @@ public actor PlaybackSession {
       fail(.failed(code: -1))
       throw PlaybackFailure.failed(code: -1)
     }
-    let catalog = try await withTaskCancellationHandler(
-      operation: {
-        try await withCheckedThrowingContinuation { completion in
+    return try await withTaskCancellationHandler {
+      do {
+        try Task.checkCancellation()
+        async let capture: Void = prepareDVRCapture(dvr, generation: token)
+        let result: PlaybackCatalog = try await withCheckedThrowingContinuation { completion in
           preparing = completion
           launch(
             source: prepared, purpose: .prepare, service: service,
             generation: token, seek: nil)
         }
-      }, onCancel: { [weak self] in Task { await self?.cancelOperation(token) } })
-    await awaitHeadOrigin(of: prepared, generation: token)
-    return catalog
+        await capture
+        await awaitHeadOrigin(of: prepared, generation: token)
+        try Task.checkCancellation()
+        guard token == generation, source === prepared else { throw PlaybackFailure.cancelled }
+        if let failure = failureReport?.failure { throw failure }
+        return result
+      } catch  where Task.isCancelled {
+        await cancelOperation(token)
+        throw PlaybackFailure.cancelled
+      }
+    } onCancel: { [weak self] in
+      Task { await self?.cancelOperation(token) }
+    }
   }
+
+  private func prepareDVRCapture(
+    _ dvr: (owner: DVRSession, input: LiveInputSession)?,
+    generation token: UInt64
+  ) async {
+    guard let dvr, token == generation, !Task.isCancelled else { return }
+    do {
+      try await dvr.owner.start(dvr.input)
+    } catch {
+      guard token == generation, !Task.isCancelled, let completion = preparing else { return }
+      preparing = nil
+      await stop()
+      completion.resume(throwing: error)
+      return
+    }
+    guard token == generation else { return }
+    dvrPreparationPending = false
+    completePrepareIfReady()
+  }
+
   /// An MMT recording's origin comes from its first audio and video samples,
   /// which the worker reaches shortly after the catalog. A seek carries the
   /// origin to its worker only once it exists, so prepare waits for it,
@@ -2814,12 +2849,14 @@ public actor PlaybackSession {
   private func awaitHeadOrigin(of prepared: PreparedSource, generation token: UInt64) async {
     guard !prepared.isLive, catalog?.finite == true else { return }
     let deadline = ContinuousClock.now + .seconds(2)
-    while token == generation, source === prepared, ContinuousClock.now < deadline {
+    while token == generation, source === prepared, failureReport == nil,
+      ContinuousClock.now < deadline
+    {
       if let p = informationPublication() {
         guard p.format.inner == .mmt else { return }
         if p.recordingStart.mediaOrigin != nil || p.recordingStart.state == .unavailable { return }
       }
-      try? await Task.sleep(for: .milliseconds(20))
+      do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
     }
   }
 
@@ -4712,7 +4749,7 @@ public actor PlaybackSession {
       }
       guard
         state == .ready || state == .playing || state == .paused || state == .buffering
-          || seeking != nil
+          || state == .preparing && dvrPreparationPending || seeking != nil
       else { return true }
       guard media.bytes <= limits.maxMediaBytes else {
         fail(.limit)
@@ -4893,9 +4930,11 @@ public actor PlaybackSession {
   }
 
   private func completePrepareIfReady() {
-    guard state == .preparing, seeking == nil, let catalog,
-      audioSelectionSnapshot.availability != .pending,
+    guard state == .preparing, seeking == nil, !dvrPreparationPending, let catalog,
+      audioSelectionSnapshot.availability != .pending
+        || audioSelectionSnapshot.reason == .awaitingConfiguration && videoAccepted,
       videoSelectionSnapshot.availability != .pending
+        || videoSelectionSnapshot.reason == .awaitingConfiguration && audioAccepted
     else { return }
     operationDeadline?.cancel()
     operationDeadline = nil
@@ -4906,7 +4945,9 @@ public actor PlaybackSession {
   }
   private func resetStartup() {
     startup =
-      (audioSelectionSnapshot.availability == .pending || audioAccepted)
+      (audioAccepted
+        || audioSelectionSnapshot.availability == .pending
+          && audioSelectionSnapshot.reason != .awaitingConfiguration)
         && catalog?.tracks.contains(where: { $0.kind == .audio }) == true
       ? .waitingForAudio : .waitingForMedia
   }
@@ -5643,12 +5684,12 @@ public actor PlaybackSession {
     operationDeadline = nil
     run?.worker.cancel()
     wake.signal()
+    let report = PlaybackFailureReport(
+      failure: failure, diagnostic: diagnostic, budgets: budgets, recent: recentDiagnostics.ordered,
+      worker: worker, recoveries: recoveryStates)
+    failureReport = report
     setState(.failed)
-    publishEvent(
-      .failure(
-        PlaybackFailureReport(
-          diagnostic: diagnostic, budgets: budgets, recent: recentDiagnostics.ordered,
-          worker: worker, recoveries: recoveryStates)))
+    publishEvent(.failure(report))
     let output = output
     let intent = intent
     Task { @OutputActor in output.setRate(intent.rate, at: .invalid) }
@@ -5693,6 +5734,7 @@ public actor PlaybackSession {
     #endif
     publishInformationNotice()
     state = value
+    if value != .failed { failureReport = nil }
     if value == .ended || value == .failed { retireMMTApplication() }
     if value == .ended {
       pipBindingGate?.invalidate(.ended)

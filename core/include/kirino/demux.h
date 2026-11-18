@@ -40,7 +40,6 @@ typedef enum {
 typedef struct {
   uint64_t max_prepare_bytes, max_recovery_bytes;
   uint32_t max_prepare_milliseconds, max_recovery_milliseconds;
-  KirinoInput *input;       /* Optional classified input; retained. */
   KirinoAnalysis *observer; /* Optional continuous observer; retained.
      It must belong to the same source identity as input. Its optional SI
      budgets and finish state do not limit playback program acquisition. */
@@ -82,6 +81,12 @@ typedef struct {
  * incomplete. The report owns no pointers and remains readable on failure. */
 KirinoStatus kirino_demux_open_with_info(const KirinoSource *, const KirinoDemuxConfig *,
                                          KirinoDemux **, KirinoDemuxOpenInfo *);
+/* Opens the input's cursor, reusing any classified prefix. Keeps an independent
+ * reference on success. Keep the caller's reference until open returns and use
+ * kirino_input_cancel(input) to interrupt open from another thread.
+ * The optional report follows the same contract as open_with_info. */
+KirinoStatus kirino_demux_open_input(KirinoInput *, const KirinoDemuxConfig *, KirinoDemux **,
+                                     KirinoDemuxOpenInfo *);
 KirinoStatus kirino_demux_next(KirinoDemux *, KirinoPacket **);
 KirinoStatus kirino_demux_selection_info(const KirinoDemux *, KirinoServiceSelectionInfo *);
 
@@ -146,8 +151,10 @@ KirinoStatus kirino_demux_poll_run_end(KirinoDemux *, KirinoDemuxRunEnd *);
 /* Payload and configuration ownership must be charged to the caller's shared
  * compressed-media budget. late_bytes_after_cutoff is a saturated diagnostic;
  * callers must inspect it while acquiring subsequent input. */
-/* Sets this run's share of the common compressed budget, including its
- * configuration_bytes. KIRINO_LIMIT means existing ownership exceeds it. */
+/* Sets the active run's share of the compressed budget, including its immutable
+ * configuration. TS also requires space for its parser tail. An MMT run has no
+ * parser tail, so this checks the retained configuration against the limit.
+ * KIRINO_LIMIT means the requested budget is too small. */
 KirinoStatus kirino_demux_set_run_buffer_limit(KirinoDemux *, uint64_t run_id, uint64_t max_bytes);
 KirinoStatus kirino_demux_run_buffer_info(KirinoDemux *, uint64_t run_id,
                                           KirinoDemuxRunBufferInfo *);

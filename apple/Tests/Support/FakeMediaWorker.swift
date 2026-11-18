@@ -5,6 +5,17 @@ import KirinoAppleBridge
 
 @testable import KirinoPlayer
 
+extension ResolvedTrackTarget.UnavailableReason {
+  fileprivate var selectionReason: SelectionReason {
+    switch self {
+    case .trackMissing: .trackMissing
+    case .missingIdentity: .missingIdentity
+    case .ambiguousIdentity: .ambiguousIdentity
+    case .serviceChanged: .serviceChanged
+    }
+  }
+}
+
 final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
   #if DEBUG
     let diagnosticMailbox = DiagnosticMailbox<WorkerDiagnosticSnapshot?>(nil)
@@ -164,7 +175,7 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
     case .unavailable(let why):
       track = nil
       state = .unavailable
-      reason = why
+      reason = why.selectionReason
     }
     let result = TrackSelectionResult(
       sourceID: command.sourceID,
@@ -209,7 +220,7 @@ final class FakeMediaWorker: MediaWorking, @unchecked Sendable {
     case .unavailable(let why):
       track = nil
       state = .unavailable
-      reason = why
+      reason = why.selectionReason
     }
     let result = TrackSelectionResult(
       sourceID: command.sourceID,

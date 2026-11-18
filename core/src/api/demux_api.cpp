@@ -59,18 +59,20 @@ extern "C" KirinoStatus kirino_demux_open(const KirinoSource *source,
 }
 
 namespace {
-KirinoStatus open_demux(const KirinoSource *source, const KirinoDemuxConfig *config,
-                        KirinoDemux **output, KirinoDemuxOpenInfo *info,
+KirinoStatus open_demux(const KirinoSource *source, KirinoInput *input,
+                        const KirinoDemuxConfig *config, KirinoDemux **output,
+                        KirinoDemuxOpenInfo *info,
                         std::optional<kirino::demux::TsHevcProbeTarget> probe_target) {
   if (info)
     *info = {};
   if (output)
     *output = nullptr;
-  if (!source || !output || !source->info || !source->read || !source->cancel || !source->retain ||
-      !source->release)
+  if (!output || (!input && (!source || !source->info || !source->read || !source->cancel ||
+                             !source->retain || !source->release)))
     return KIRINO_INVALID_DATA;
   return boundary([&] {
-    auto demux = std::make_unique<KirinoDemux>(*source, config);
+    auto demux = input ? std::make_unique<KirinoDemux>(*input, config)
+                       : std::make_unique<KirinoDemux>(*source, config);
     auto status = demux->initialize(probe_target);
     if (info) {
       kirino_demux_input_info(demux.get(), &info->input);
@@ -87,13 +89,17 @@ extern "C" KirinoStatus kirino_demux_open_with_info(const KirinoSource *source,
                                                     const KirinoDemuxConfig *config,
                                                     KirinoDemux **output,
                                                     KirinoDemuxOpenInfo *info) {
-  return open_demux(source, config, output, info, std::nullopt);
+  return open_demux(source, nullptr, config, output, info, std::nullopt);
 }
 
-KirinoStatus kirino::demux::open_ts_window(const KirinoSource &source,
-                                           const KirinoDemuxConfig &config,
+extern "C" KirinoStatus kirino_demux_open_input(KirinoInput *input, const KirinoDemuxConfig *config,
+                                                KirinoDemux **output, KirinoDemuxOpenInfo *info) {
+  return open_demux(nullptr, input, config, output, info, std::nullopt);
+}
+
+KirinoStatus kirino::demux::open_ts_window(KirinoInput &input, const KirinoDemuxConfig &config,
                                            TsHevcProbeTarget probe_target, KirinoDemux **output) {
-  return open_demux(&source, &config, output, nullptr, probe_target);
+  return open_demux(nullptr, &input, &config, output, nullptr, probe_target);
 }
 
 extern "C" KirinoStatus kirino_demux_next(KirinoDemux *demux, KirinoPacket **output) {
@@ -266,7 +272,7 @@ extern "C" KirinoStatus kirino_demux_set_run_buffer_limit(KirinoDemux *demux, ui
   if (!demux || !id)
     return KIRINO_INVALID_DATA;
   if (demux->mmt)
-    return boundary([&] { return demux->mmt->set_run_buffer_limit(id); });
+    return boundary([&] { return demux->mmt->set_run_buffer_limit(id, max_bytes); });
   return boundary([&] { return demux->set_run_buffer_limit(id, max_bytes); });
 }
 

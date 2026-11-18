@@ -35,6 +35,8 @@ public enum CaptionPlane: Sendable, Hashable {
   }
 }
 public struct PlaybackTime: Sendable, Equatable, Codable {
+  private enum CodingKeys: String, CodingKey { case value, timescale, epoch, valid }
+
   public let value: Int64
   public let timescale: Int32
   public let epoch: UInt64
@@ -44,6 +46,14 @@ public struct PlaybackTime: Sendable, Equatable, Codable {
     self.timescale = timescale
     self.epoch = epoch
     self.valid = valid && timescale > 0
+  }
+  public init(from decoder: any Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    self.init(
+      value: try fields.decode(Int64.self, forKey: .value),
+      timescale: try fields.decode(Int32.self, forKey: .timescale),
+      epoch: try fields.decode(UInt64.self, forKey: .epoch),
+      valid: try fields.decode(Bool.self, forKey: .valid))
   }
   public static let invalid = PlaybackTime(value: 0, timescale: 0, valid: false)
   var cmTime: CMTime { valid ? CMTime(value: value, timescale: timescale) : .invalid }

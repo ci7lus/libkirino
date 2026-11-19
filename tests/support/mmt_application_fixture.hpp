@@ -98,11 +98,12 @@ inline Bytes event_message(uint8_t version, uint8_t mode = 0, uint64_t time = 0,
   return emt(version, 1, descriptors, current);
 }
 
-inline Bytes npt_reference(uint8_t version, uint8_t scale = 3) {
+inline Bytes npt_reference(uint8_t version, uint8_t scale = 3, uint64_t utc = uint64_t(200) << 32,
+                           uint8_t leap = 0) {
   Bytes body;
-  mmt_fixture::append_u64(body, uint64_t(200) << 32);
+  mmt_fixture::append_u64(body, utc);
   mmt_fixture::append_u64(body, uint64_t(10) << 32);
-  body.push_back(uint8_t((scale << 4) | 0x0f));
+  body.push_back(uint8_t((leap << 6) | (scale << 4) | 0x0f));
   Bytes descriptors;
   descriptor(descriptors, 0x8021, body);
   return emt(version, 0xfff, descriptors);

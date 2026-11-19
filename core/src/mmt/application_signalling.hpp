@@ -35,6 +35,7 @@ struct ApplicationRoute {
   uint16_t mpt_packet = 0;
   std::array<ApplicationEventRoute, 10> event_routes{};
   uint8_t event_route_count = 0;
+  uint64_t completion_offset = 0;
 
   bool same_ait_source(const ApplicationRoute &other) const noexcept;
   bool operator==(const ApplicationRoute &other) const noexcept;
@@ -93,6 +94,8 @@ struct ApplicationSink {
   virtual void on_application_route(const std::optional<ApplicationRoute> &) noexcept = 0;
   // A failed publication can retry on the next wire repeat.
   virtual bool on_mh_ait(const MhAit &) noexcept = 0;
+
+  virtual void on_application_input_end(uint64_t) noexcept {}
 
   virtual void on_layout(const aribtlv::LayoutConfiguration &) noexcept {}
 

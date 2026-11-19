@@ -171,6 +171,7 @@ typedef struct {
   uint8_t document_resolution;
   KirinoMMTApplicationEventRouteView event_routes[10];
   size_t event_route_count;
+  uint64_t completion_offset;
 } KirinoMMTApplicationRouteView;
 
 typedef struct {
@@ -239,6 +240,8 @@ typedef struct {
   const KirinoMMTApplicationEventView *event;
   const KirinoMMTApplicationNPTReferenceView *npt_reference;
   const KirinoMMTViewerParticipationView *viewer;
+  /* Async directory publications use a conservative input-completion bound. */
+  uint64_t completion_offset;
 } KirinoMMTApplicationChangeView;
 
 typedef enum {

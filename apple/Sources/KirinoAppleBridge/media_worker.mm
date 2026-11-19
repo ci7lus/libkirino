@@ -3079,3 +3079,27 @@ kirino_owned_clock_proof_broadcast(const KirinoOwnedClockProof *p, const KirinoS
   out->valid = true;
   return KIRINO_OK;
 }
+
+extern "C" KirinoStatus kirino_owned_clock_proof_mmt_application(
+    const KirinoOwnedClockProof *p, const KirinoMMTApplicationSnapshot *snapshot,
+    const KirinoClockPublication *clock, KirinoServiceID service, KirinoTrackID track,
+    uint64_t native, uint64_t presentation, KirinoTime time, KirinoMMTApplicationProjection **out) {
+  if (out)
+    *out = nullptr;
+  if (!p || !snapshot || !clock || !out)
+    return KIRINO_INVALID_DATA;
+  return kirino::api::boundary([&] {
+    auto evidence =
+        (p->native == native && p->track.value == track.value &&
+         p->track.source.value == track.source.value)
+            ? kirino::timing::bind_media_clock(p->clock, p->pts, p->duration, native, presentation)
+            : nullptr;
+    auto stamp = kirino::timing::evidence_stamp(evidence);
+    stamp.time = time;
+    if (!evidence) {
+      stamp.native_epoch = native;
+      stamp.presentation_epoch = presentation;
+    }
+    return kirino_mmt_application_project(snapshot, clock, service, stamp, out);
+  });
+}

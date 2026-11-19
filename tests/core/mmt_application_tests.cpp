@@ -404,7 +404,7 @@ std::vector<Page> exhaust_page_budget(Data &data) {
 
 void held_pages_cap_retention_without_stopping_analysis() {
   Input input;
-  auto data = create({2, 4096});
+  auto data = create({2, 8192});
   input.attach(data);
   input.route();
   input.table(1, 1);
@@ -432,7 +432,7 @@ void held_pages_cap_retention_without_stopping_analysis() {
 
 void wire_version_wrap_recovers_after_publication_loss() {
   Input input;
-  auto data = create({2, 4096});
+  auto data = create({2, 8192});
   input.attach(data);
   input.route();
   input.table(1, 1);

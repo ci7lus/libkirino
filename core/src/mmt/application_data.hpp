@@ -57,6 +57,12 @@ struct KirinoMMTApplicationData final : kirino::mmt::ApplicationSink {
 
   void on_application_route(const std::optional<kirino::mmt::ApplicationRoute> &) noexcept override;
   bool on_mh_ait(const kirino::mmt::MhAit &) noexcept override;
+
+  void on_application_input_end(uint64_t end) noexcept override {
+    std::lock_guard lock(mutex_);
+    input_end_ = end;
+  }
+
   void on_layout(const aribtlv::LayoutConfiguration &) noexcept override;
   bool on_stream_event(const aribtlv::StreamEvent &, uint8_t) noexcept override;
   bool on_viewer(const aribtlv::ViewerParticipationNotification &, uint8_t) noexcept override;
@@ -77,6 +83,7 @@ private:
     std::shared_ptr<const kirino::mmt::ApplicationLayout> layout;
     std::shared_ptr<const kirino::mmt::ApplicationNotification> notification;
     std::shared_ptr<const kirino::mmt::ApplicationResourceVersion> resources;
+    std::shared_ptr<const kirino::mmt::ApplicationReferenceSet> references;
   };
 
   const uint64_t id_;
@@ -94,6 +101,9 @@ private:
   std::shared_ptr<const kirino::mmt::ApplicationTable> table_;
   std::shared_ptr<const kirino::mmt::ApplicationLayout> layout_;
   bool presentation_history_ = false;
+  std::shared_ptr<const kirino::mmt::ApplicationReferenceSet> references_;
+  uint64_t input_end_ = 0;
+  uint64_t state_completion_ = 0;
   KirinoStatus status_ = KIRINO_CANCELLED;
   size_t first_ = 0, count_ = 0;
   uint64_t evicted_through_ = 0, lost_at_ = 0;

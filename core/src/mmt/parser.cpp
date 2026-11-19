@@ -91,6 +91,7 @@ struct Parser::Impl final : aribtlv::Sink {
     uint8_t version;
     std::optional<aribtlv::ProductApplicationRoute> declaration;
     std::optional<aribtlv::ProductApplicationDataSelection> data;
+    uint64_t completion_offset = 0;
   };
 
   struct Slot {
@@ -336,6 +337,7 @@ struct Parser::Impl final : aribtlv::Sink {
                                     route.dt_packet_id,
                                     route.document_resolution};
             next->mpt_packet = *service->mpt_source_packet;
+            next->completion_offset = app->completion_offset;
             next->event_route_count = route.event_route_count;
             for (size_t i = 0; i < route.event_route_count; ++i) {
               next->event_routes[i] = {route.event_routes[i].tag, route.event_routes[i].packet_id};
@@ -1183,8 +1185,10 @@ struct Parser::Impl final : aribtlv::Sink {
           const auto slot = unchanged ? old : find_slot();
           if (slot != bank.end()) {
             if (!slot->application || slot->application->version != snapshot.version)
-              slot->application =
-                  ApplicationMpt{snapshot.version, snapshot.product_application_route, {}};
+              slot->application = ApplicationMpt{snapshot.version,
+                                                 snapshot.product_application_route,
+                                                 {},
+                                                 snapshot.input_range.end};
             auto &app = *slot->application;
             if (service.id.value == application_service.value &&
                 snapshot.product_data_mpt_generation && app.declaration &&
@@ -1715,6 +1719,8 @@ KirinoStatus Parser::feed(std::span<const uint8_t> bytes, uint64_t offset) {
     for (size_t i = 0; i < bytes.size(); i += std::min(quantum, bytes.size() - i)) {
       impl_->check_cancelled();
       const auto part = bytes.subspan(i, std::min(quantum, bytes.size() - i));
+      if (impl_->application_sink)
+        impl_->application_sink->on_application_input_end(offset + i + part.size());
       impl_->provider->push(part.data(), part.size());
     }
     impl_->cursor = offset + bytes.size();

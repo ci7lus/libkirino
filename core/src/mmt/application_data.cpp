@@ -262,7 +262,8 @@ KirinoMMTApplicationStateView KirinoMMTApplicationData::state() const noexcept {
                   dt_incarnation_,
                   route_->document_resolution,
                   {},
-                  0};
+                  0,
+                  route_->completion_offset};
     view.route.event_route_count = route_->event_route_count;
     for (size_t i = 0; i < route_->event_route_count; ++i)
       view.route.event_routes[i] = {route_->event_routes[i].tag, route_->event_routes[i].packet};
@@ -298,8 +299,20 @@ void KirinoMMTApplicationData::publish(
     evict();
   ++sequence_;
   const auto view = state();
-  KirinoMMTApplicationChangeView change{kind, sequence_, view, nullptr, nullptr, nullptr};
+  KirinoMMTApplicationChangeView change{kind,    sequence_, view,      nullptr,
+                                        nullptr, nullptr,   input_end_};
+  if (kind == KIRINO_MMT_APPLICATION_ROUTE && route_)
+    change.completion_offset = route_->completion_offset;
+  if (kind == KIRINO_MMT_APPLICATION_AIT && table_)
+    change.completion_offset = table_->receipt.completion_offset;
+  if (kind == KIRINO_MMT_APPLICATION_LAYOUT && layout_)
+    change.completion_offset = layout_->view.completion_offset;
   if (notification) {
+    change.completion_offset = kind == KIRINO_MMT_APPLICATION_EVENT
+                                   ? notification->event.receipt.completion_offset
+                               : kind == KIRINO_MMT_APPLICATION_NPT_REFERENCE
+                                   ? notification->reference.receipt.completion_offset
+                                   : notification->viewer.receipt.completion_offset;
     if (kind == KIRINO_MMT_APPLICATION_EVENT)
       change.event = &notification->event;
     if (kind == KIRINO_MMT_APPLICATION_NPT_REFERENCE)
@@ -307,17 +320,22 @@ void KirinoMMTApplicationData::publish(
     if (kind == KIRINO_MMT_APPLICATION_VIEWER_PARTICIPATION)
       change.viewer = &notification->viewer;
   }
+  if (!notification)
+    state_completion_ = change.completion_offset;
   history_[(first_ + count_) % history_limit_] = {
       change,
       table_,
       view.directory_count ? resources_->directories() : nullptr,
       layout_,
       std::move(notification),
-      presentation_history_ ? resources_->snapshot() : nullptr};
+      presentation_history_ ? resources_->snapshot() : nullptr,
+      references_};
   ++count_;
 }
 
 void KirinoMMTApplicationData::reset(KirinoStatus status) noexcept {
+  state_completion_ = 0;
+  references_.reset();
   layout_.reset();
   route_.reset();
   dt_incarnation_ = 0;
@@ -331,6 +349,7 @@ void KirinoMMTApplicationData::reset(KirinoStatus status) noexcept {
 }
 
 void KirinoMMTApplicationData::lose_publication(KirinoStatus status) noexcept {
+  references_.reset();
   layout_.reset();
   table_.reset();
   resources_->reset();
@@ -346,6 +365,9 @@ void KirinoMMTApplicationData::on_application_route(
   if (!owner_ || route_ == next)
     return;
   const bool same_source = route_ && next && route_->same_ait_source(*next);
+  if (!same_source || route_->event_routes != next->event_routes ||
+      route_->event_route_count != next->event_route_count)
+    references_.reset();
   if (!same_source) {
     table_.reset();
     layout_.reset();
@@ -429,8 +451,10 @@ bool KirinoMMTApplicationData::receive_notification(const T &source, uint8_t tag
   size_t payload = 0;
   if constexpr (std::is_same_v<T, aribtlv::StreamEvent>)
     payload = source.private_data.size();
-  const auto required =
-      ApplicationNotification::retained_bytes(payload) + minimum_change_page_bytes;
+  size_t required = ApplicationNotification::retained_bytes(payload) + minimum_change_page_bytes;
+  if constexpr (std::is_same_v<T, aribtlv::StreamEvent>)
+    if (source.npt_reference_message)
+      required += sizeof(ApplicationReferenceSet) + 64;
   while (count_ && budget_->available() < required)
     evict();
   const auto status = api::boundary([&] {
@@ -447,6 +471,8 @@ bool KirinoMMTApplicationData::receive_notification(const T &source, uint8_t tag
                                               version};
     auto notification = std::make_shared<ApplicationNotification>(budget_, source, receipt);
     const auto kind = notification->kind;
+    if (kind == KIRINO_MMT_APPLICATION_NPT_REFERENCE)
+      references_ = std::make_shared<ApplicationReferenceSet>(budget_, references_, notification);
     publish(kind, std::move(notification));
     return KIRINO_OK;
   });

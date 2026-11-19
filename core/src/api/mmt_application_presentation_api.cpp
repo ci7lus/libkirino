@@ -33,3 +33,58 @@ KirinoStatus kirino_mmt_application_snapshot_resource(
   });
 }
 }
+
+extern "C" {
+KirinoStatus kirino_mmt_application_project(const KirinoMMTApplicationSnapshot *snapshot,
+                                            const KirinoClockPublication *clock,
+                                            KirinoServiceID service, KirinoClockStamp stamp,
+                                            KirinoMMTApplicationProjection **out) {
+  if (out)
+    *out = nullptr;
+  return kirino::api::boundary([&] {
+    if (!snapshot || !clock || !out || !service.source.value || !service.value)
+      return KIRINO_INVALID_DATA;
+    return kirino::mmt::project_application(snapshot, clock, service, stamp, out);
+  });
+}
+
+const KirinoMMTApplicationProjectionView *
+kirino_mmt_application_projection_view(const KirinoMMTApplicationProjection *p) {
+  return p ? &p->view : nullptr;
+}
+
+void kirino_mmt_application_projection_retain(KirinoMMTApplicationProjection *p) {
+  if (p)
+    ++p->references;
+}
+
+void kirino_mmt_application_projection_release(KirinoMMTApplicationProjection *p) {
+  if (p && --p->references == 0)
+    delete p;
+}
+
+KirinoStatus kirino_mmt_application_projection_resource(
+    const KirinoMMTApplicationProjection *p, const KirinoMMTApplicationResourceScope *scope,
+    const uint8_t *path, size_t size, KirinoMMTApplicationResourceResult *out) {
+  if (out)
+    *out = {};
+  return kirino::api::boundary([&] {
+    if (!p || !scope || !path || !size || !out)
+      return KIRINO_INVALID_DATA;
+    return kirino::mmt::read_resource_version(p->resources, *scope,
+                                              {reinterpret_cast<const char *>(path), size}, *out);
+  });
+}
+
+KirinoStatus kirino_mmt_application_event_timing(const KirinoMMTApplicationProjection *p,
+                                                 const KirinoMMTApplicationSignalReceipt *receipt,
+                                                 bool has_reference, uint8_t reference_tag,
+                                                 KirinoMMTApplicationEventTimingView *out) {
+  if (out)
+    *out = {};
+  if (!p || !receipt || !out)
+    return KIRINO_INVALID_DATA;
+  p->timing(*receipt, has_reference, reference_tag, *out);
+  return KIRINO_OK;
+}
+}

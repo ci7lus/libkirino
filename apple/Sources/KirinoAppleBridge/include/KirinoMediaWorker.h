@@ -6,6 +6,7 @@
 #include "KirinoInputBridge.h"
 #include "KirinoVideoScaler.h"
 #include "kirino/commercial.h"
+#include "kirino/mmt_application_presentation.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -325,6 +326,10 @@ KirinoStatus kirino_owned_clock_proof_project(const KirinoOwnedClockProof *,
                                               KirinoTrackID, uint64_t native_epoch,
                                               uint64_t presentation_epoch, KirinoTime,
                                               KirinoProgramProjection **);
+KirinoStatus kirino_owned_clock_proof_mmt_application(
+    const KirinoOwnedClockProof *, const KirinoMMTApplicationSnapshot *,
+    const KirinoClockPublication *, KirinoServiceID, KirinoTrackID, uint64_t native_epoch,
+    uint64_t presentation_epoch, KirinoTime, KirinoMMTApplicationProjection **);
 #ifdef __cplusplus
 }
 #endif

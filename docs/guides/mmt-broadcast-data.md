@@ -3,6 +3,7 @@
 # MMTのアプリケーション制御と資源を利用する
 
 TLV/MMTの選択サービスでは、MPTで宣言した経路からMH-AIT、配置、イベント、放送ファイルを収集します。  
+TSのBML・DSM-CCとは[別のAPI](ts-broadcast-data.md)です。受信順の状態と、提示時計で有効になった状態を区別してください。  
 libkirinoはHTMLの実行・描画、HTTP通信、受信機API、キー入力、dボタン、文書の権限適用、映像との合成を行いません。
 
 ## 受信状態を読む
@@ -48,6 +49,8 @@ URLを持たない明示的なルールは管理対象URL全体を対象とし�
 放送エントリーは基準ディレクトリと初期パス、HTTPエントリーはHTTP(S) URLを返します。  
 Type 1の放送経路は`DT_message_flag=1`と`protocol_id 0x0005`、Type 2の通信経路は`DT_message_flag=0`と`protocol_id 0x0003`を使います。Type 1サービスにも通信経路があり得るため、個々のアプリが参照する入口を使います。HTTP取得、リダイレクト、権限と取得先の検証は利用側の責任です。  
 非同期HTTP応答を採用する直前にもAITのreceiptを照合してください。  
+LCTはdevice、region、座標、layer order、任意の背景色を返します。未指定の背景色と黒は別です。  
+受信した配置を直ちに適用せず、提示用projectionで対象MPUの宣言との一致を確認します。
 
 ## 放送資源とscope
 
@@ -89,7 +92,11 @@ directoryの差し替え後に旧scopeで再取得すると失効します。取
 
 ## 提示時計に合わせる
 
+受信先行がある再生では、`kirino_mmt_application_data_snapshot`から版付き履歴を保持し、`kirino_mmt_application_project`に時計publication、サービス、所有メディア由来のclock stampを渡します。  
+受信位置だけでは適用可能になりません。stampの所有元もprojectionが終わるまで保持してください。  
+時計不明、範囲外、履歴欠損、上限を、空の正常状態に置き換えてはいけません。  
 snapshotが固定したdirectoryの次版を先読みしても、その旧版の本文を置き換えません。  
 同じ版の未着ファイルはsnapshot作成後も到着でき、取り外し後も固定した版を読み出せます。  
 EMTは一般イベント、NPT参照、視聴者参加を別種で公開します。一般イベントは即時・NPT指定を扱い、他のモードやscale 3以外の参照は未対応として生値とsupport statusを保持します。  
-非現行、CRC不正、宣言外経路、1024バイトを超えるprivate dataは受理しません。
+非現行、CRC不正、宣言外経路、1024バイトを超えるprivate dataは受理しません。  
+`kirino_mmt_application_event_timing`ではNPT参照タグを最大1個選び、一般イベントとは別タグを使います。

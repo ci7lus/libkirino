@@ -351,6 +351,7 @@ private:
       std::lock_guard lock(owner.mutex_);
       if (stopping || revision != generation)
         return false;
+      result->completion_offset = owner.input_end_;
       for (size_t i = 0; i < result->views.size(); ++i) {
         result->views[i] = {{owner.id_, owner.request_, owner.observation_, owner.service_,
                              owner.dt_incarnation_, owner.sequence_ + 1, i},

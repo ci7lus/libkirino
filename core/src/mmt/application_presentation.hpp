@@ -5,6 +5,7 @@
 
 struct KirinoMMTApplicationSnapshot {
   kirino::storage::RetainedLease lease;
+  std::shared_ptr<kirino::storage::RetainedBudget> budget;
   std::atomic<size_t> references{1};
   KirinoMMTApplicationCursor cursor{};
   uint64_t evicted_through = 0;
@@ -14,3 +15,28 @@ struct KirinoMMTApplicationSnapshot {
   KirinoStatus resource(const KirinoMMTApplicationResourceScope &, std::string_view,
                         KirinoMMTApplicationResourceResult &) const;
 };
+
+namespace kirino::timing {
+struct MMTClockHistory;
+}
+
+struct KirinoMMTApplicationProjection {
+  kirino::storage::RetainedLease lease;
+  std::atomic<size_t> references{1};
+  KirinoMMTApplicationProjectionView view{};
+  const KirinoMMTApplicationSnapshot *snapshot = nullptr;
+  std::shared_ptr<const KirinoClockEvidence> evidence;
+  std::shared_ptr<const kirino::timing::MMTClockHistory> clocks;
+  std::shared_ptr<const kirino::mmt::ApplicationResourceVersion> resources;
+  std::vector<KirinoMMTApplicationProjectedChangeView> changes;
+  std::vector<KirinoMMTApplicationNPTReferenceView> npt_references;
+  ~KirinoMMTApplicationProjection();
+  void timing(const KirinoMMTApplicationSignalReceipt &, bool, uint8_t,
+              KirinoMMTApplicationEventTimingView &) const;
+};
+
+namespace kirino::mmt {
+KirinoStatus project_application(const KirinoMMTApplicationSnapshot *,
+                                 const KirinoClockPublication *, KirinoServiceID, KirinoClockStamp,
+                                 KirinoMMTApplicationProjection **);
+}

@@ -16,6 +16,7 @@ KirinoStatus read_resource_version(const std::shared_ptr<const ApplicationResour
                                    KirinoMMTApplicationResourceResult &);
 
 struct ApplicationDirectories {
+  uint64_t completion_offset = 0;
   aribtlv::storage::Vector<aribtlv::storage::String> bases;
   aribtlv::storage::Vector<KirinoMMTApplicationDirectoryView> views;
 };

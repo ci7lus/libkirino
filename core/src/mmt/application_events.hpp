@@ -35,4 +35,23 @@ struct ApplicationNotification {
                           const aribtlv::ViewerParticipationNotification &,
                           KirinoMMTApplicationSignalReceipt);
 };
+
+struct ApplicationReferenceSet {
+  storage::RetainedLease lease;
+  std::array<std::shared_ptr<const ApplicationNotification>, 10> values{};
+
+  ApplicationReferenceSet(std::shared_ptr<storage::RetainedBudget> budget,
+                          const std::shared_ptr<const ApplicationReferenceSet> &previous,
+                          const std::shared_ptr<const ApplicationNotification> &reference)
+      : lease(std::move(budget), sizeof(ApplicationReferenceSet) + 64) {
+    if (previous)
+      values = previous->values;
+    for (auto &slot : values)
+      if (!slot || slot->reference.receipt.tag == reference->reference.receipt.tag) {
+        slot = reference;
+        return;
+      }
+    throw api::Error{KIRINO_LIMIT};
+  }
+};
 } // namespace kirino::mmt

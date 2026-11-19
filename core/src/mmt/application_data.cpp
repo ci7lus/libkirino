@@ -308,8 +308,12 @@ void KirinoMMTApplicationData::publish(
       change.viewer = &notification->viewer;
   }
   history_[(first_ + count_) % history_limit_] = {
-      change, table_, view.directory_count ? resources_->directories() : nullptr, layout_,
-      std::move(notification)};
+      change,
+      table_,
+      view.directory_count ? resources_->directories() : nullptr,
+      layout_,
+      std::move(notification),
+      presentation_history_ ? resources_->snapshot() : nullptr};
   ++count_;
 }
 

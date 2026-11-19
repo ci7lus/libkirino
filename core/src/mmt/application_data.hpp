@@ -14,6 +14,7 @@ struct MMTState;
 namespace kirino::mmt {
 struct ApplicationTable;
 }
+struct KirinoMMTApplicationSnapshot;
 
 struct KirinoMMTApplicationPage {
   kirino::storage::RetainedLease lease;
@@ -51,6 +52,7 @@ struct KirinoMMTApplicationData final : kirino::mmt::ApplicationSink {
   KirinoStatus read_resource(const KirinoMMTApplicationResourceScope &, std::string_view,
                              KirinoMMTApplicationResourceResult &) const;
   bool is_current(const KirinoMMTApplicationResourceReceipt &) const noexcept;
+  KirinoStatus snapshot(KirinoMMTApplicationSnapshot **);
   void set_wake(KirinoMMTApplicationWake, void *) noexcept;
 
   void on_application_route(const std::optional<kirino::mmt::ApplicationRoute> &) noexcept override;
@@ -66,6 +68,7 @@ struct KirinoMMTApplicationData final : kirino::mmt::ApplicationSink {
 
 private:
   friend class kirino::mmt::ApplicationResources;
+  friend struct KirinoMMTApplicationSnapshot;
 
   struct Change {
     KirinoMMTApplicationChangeView view{};
@@ -73,6 +76,7 @@ private:
     std::shared_ptr<const kirino::mmt::ApplicationDirectories> directories;
     std::shared_ptr<const kirino::mmt::ApplicationLayout> layout;
     std::shared_ptr<const kirino::mmt::ApplicationNotification> notification;
+    std::shared_ptr<const kirino::mmt::ApplicationResourceVersion> resources;
   };
 
   const uint64_t id_;
@@ -89,6 +93,7 @@ private:
   uint64_t dt_incarnation_ = 0;
   std::shared_ptr<const kirino::mmt::ApplicationTable> table_;
   std::shared_ptr<const kirino::mmt::ApplicationLayout> layout_;
+  bool presentation_history_ = false;
   KirinoStatus status_ = KIRINO_CANCELLED;
   size_t first_ = 0, count_ = 0;
   uint64_t evicted_through_ = 0, lost_at_ = 0;

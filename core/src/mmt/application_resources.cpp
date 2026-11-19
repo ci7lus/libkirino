@@ -65,15 +65,14 @@ struct Catalogue {
 };
 
 using Job = std::variant<Catalogue, aribtlv::DataUnit>;
-using Resource = std::unique_ptr<KirinoMMTApplicationResource,
-                                 decltype(&kirino_mmt_application_resource_release)>;
+using Resource = std::shared_ptr<KirinoMMTApplicationResource>;
 
 struct File {
   size_t directory;
   uint16_t component;
   uint32_t mpu, item;
   uint8_t version;
-  Resource resource{nullptr, kirino_mmt_application_resource_release};
+  Resource resource{};
   bool limited = false;
 };
 
@@ -119,6 +118,55 @@ bool same_scope(const KirinoMMTApplicationResourceScope &a,
 }
 } // namespace
 
+struct ApplicationResourceVersion {
+  storage::RetainedLease lease;
+  mutable std::mutex mutex;
+  const std::shared_ptr<const ApplicationDirectories> directories;
+  Files files;
+  size_t remaining_indices = 0;
+
+  ApplicationResourceVersion(std::shared_ptr<storage::RetainedBudget> budget,
+                             std::shared_ptr<const ApplicationDirectories> dirs,
+                             const aribtlv::storage::Resource &storage)
+      : lease(std::move(budget), sizeof(ApplicationResourceVersion) + 64),
+        directories(std::move(dirs)),
+        files(std::less<>{}, aribtlv::storage::Allocator<Files::value_type>{storage}) {}
+};
+
+KirinoStatus read_resource_version(const std::shared_ptr<const ApplicationResourceVersion> &version,
+                                   const KirinoMMTApplicationResourceScope &scope,
+                                   std::string_view path, KirinoMMTApplicationResourceResult &out) {
+  if (!valid_path(path))
+    return KIRINO_INVALID_DATA;
+  if (!version || scope.directory_index >= version->directories->views.size() ||
+      !same_scope(version->directories->views[scope.directory_index].scope, scope)) {
+    out.status = KIRINO_MMT_APPLICATION_RESOURCE_STALE;
+    return KIRINO_OK;
+  }
+  std::lock_guard lock(version->mutex);
+  const auto &base = version->directories->bases[scope.directory_index];
+  std::string full(base.data(), base.size());
+  if (!full.empty() && !full.ends_with('/'))
+    full.push_back('/');
+  full += path;
+  const auto filename = full.find_last_of('/');
+  for (size_t i = filename == full.npos ? 0 : filename + 1; i < full.size(); ++i)
+    if (full[i] >= 'A' && full[i] <= 'Z')
+      full[i] += 'a' - 'A';
+  const auto file = version->files.find(std::string_view(full));
+  if (file == version->files.end() || file->second.directory != scope.directory_index) {
+    out.status = version->remaining_indices ? KIRINO_MMT_APPLICATION_RESOURCE_PENDING
+                                            : KIRINO_MMT_APPLICATION_RESOURCE_ABSENT;
+  } else if (auto *resource = file->second.resource.get()) {
+    kirino_mmt_application_resource_retain(resource);
+    out = {KIRINO_MMT_APPLICATION_RESOURCE_AVAILABLE, resource};
+  } else {
+    out.status = file->second.limited ? KIRINO_MMT_APPLICATION_RESOURCE_LIMITED
+                                      : KIRINO_MMT_APPLICATION_RESOURCE_PENDING;
+  }
+  return KIRINO_OK;
+}
+
 class ApplicationResources::Impl {
 public:
   KirinoMMTApplicationData &owner;
@@ -131,8 +179,7 @@ public:
 
   explicit Impl(KirinoMMTApplicationData &data, size_t max_bytes)
       : owner(data),
-        retained(std::make_shared<storage::RetainedBudget>(max_bytes ? max_bytes : 32 * MiB)),
-        files(std::less<>{}, aribtlv::storage::Allocator<Files::value_type>{work_storage}) {}
+        retained(std::make_shared<storage::RetainedBudget>(max_bytes ? max_bytes : 32 * MiB)) {}
 
   ~Impl() { stop(); }
 
@@ -219,6 +266,8 @@ public:
       queue(std::move(unit));
   }
 
+  std::shared_ptr<ApplicationResourceVersion> version;
+
   KirinoStatus read(const KirinoMMTApplicationResourceScope &scope, std::string_view path,
                     KirinoMMTApplicationResourceResult &out) const {
     if (!valid_path(path))
@@ -227,37 +276,18 @@ public:
       out.status = KIRINO_MMT_APPLICATION_RESOURCE_STALE;
       return KIRINO_OK;
     }
-    const auto &base = directories->bases[scope.directory_index];
-    std::string full(base.data(), base.size());
-    if (!full.empty() && !full.ends_with('/'))
-      full.push_back('/');
-    full += path;
-    const auto filename = full.find_last_of('/');
-    for (size_t i = filename == full.npos ? 0 : filename + 1; i < full.size(); ++i)
-      if (full[i] >= 'A' && full[i] <= 'Z')
-        full[i] += 'a' - 'A';
-    const auto file = files.find(std::string_view(full));
-    if (file == files.end() || file->second.directory != scope.directory_index) {
-      out.status = !remaining_indices       ? KIRINO_MMT_APPLICATION_RESOURCE_ABSENT
-                   : status == KIRINO_LIMIT ? KIRINO_MMT_APPLICATION_RESOURCE_LIMITED
-                                            : KIRINO_MMT_APPLICATION_RESOURCE_PENDING;
-    } else if (auto *resource = file->second.resource.get()) {
-      kirino_mmt_application_resource_retain(resource);
-      out = {KIRINO_MMT_APPLICATION_RESOURCE_AVAILABLE, resource};
-    } else {
-      out.status = file->second.limited || status == KIRINO_LIMIT
-                       ? KIRINO_MMT_APPLICATION_RESOURCE_LIMITED
-                       : KIRINO_MMT_APPLICATION_RESOURCE_PENDING;
-    }
-    return KIRINO_OK;
+    return read_resource_version(version, scope, path, out);
   }
 
   bool is_current(const KirinoMMTApplicationResourceReceipt &receipt) const noexcept {
-    return current(receipt.scope) && std::ranges::any_of(files, [&](const auto &entry) {
-             const auto &file = entry.second;
-             return file.directory == receipt.scope.directory_index && file.resource &&
-                    file.resource->view.receipt.file_incarnation == receipt.file_incarnation;
-           });
+    if (!current(receipt.scope) || !version)
+      return false;
+    std::lock_guard lock(version->mutex);
+    return std::ranges::any_of(version->files, [&](const auto &entry) {
+      const auto &file = entry.second;
+      return file.directory == receipt.scope.directory_index && file.resource &&
+             file.resource->view.receipt.file_incarnation == receipt.file_incarnation;
+    });
   }
 
 private:
@@ -265,7 +295,6 @@ private:
   Sections<aribtlv::DataDirectoryTable> ddmt;
   Sections<aribtlv::DataAssetManagementTable> damt;
   std::optional<uint8_t> session, previous_session;
-  Files files;
   size_t remaining_indices = 0;
   uint64_t generation = 1, file_incarnation = 0, input_floor = 0;
   std::deque<Job> jobs;
@@ -283,7 +312,7 @@ private:
     ++generation;
     directories.reset();
     remaining_indices = 0;
-    files.clear();
+    version.reset();
     jobs.clear();
     status = next;
     ready.notify_one();
@@ -327,8 +356,10 @@ private:
                              owner.dt_incarnation_, owner.sequence_ + 1, i},
                             bytes(result->bases[i])};
       }
+      version = std::make_shared<ApplicationResourceVersion>(owner.budget_, result, work_storage);
       directories = std::move(result);
       remaining_indices = indices;
+      version->remaining_indices = indices;
       status = KIRINO_OK;
       owner.publish(KIRINO_MMT_APPLICATION_DIRECTORY);
     }
@@ -349,20 +380,30 @@ private:
       std::lock_guard lock(owner.mutex_);
       if (stopping || revision != generation || !directories)
         return;
-      if (additions.size() > max_files - files.size())
+      std::lock_guard resource_lock(version->mutex);
+      if (additions.size() > max_files - version->files.size())
         throw api::Error{KIRINO_LIMIT};
-      files.merge(additions);
+      version->files.merge(additions);
       --remaining_indices;
+      version->remaining_indices = remaining_indices;
     }
     owner.signal_update();
   }
 
   bool publish_file(uint64_t revision, const aribtlv::ApplicationResource &value) {
-    Resource body(nullptr, kirino_mmt_application_resource_release);
+    const auto required =
+        sizeof(KirinoMMTApplicationResource) + 64 + value.content_type.size() + value.data.size();
+    {
+      std::lock_guard lock(owner.mutex_);
+      if (stopping || revision != generation)
+        return false;
+      while (owner.count_ && retained->available() < required)
+        owner.evict();
+    }
+    Resource body;
     const auto result = api::boundary([&] {
-      storage::RetainedLease lease(retained, sizeof(KirinoMMTApplicationResource) + 64 +
-                                                 value.content_type.size() + value.data.size());
-      body.reset(new KirinoMMTApplicationResource);
+      storage::RetainedLease lease(retained, required);
+      body.reset(new KirinoMMTApplicationResource, kirino_mmt_application_resource_release);
       body->lease = std::move(lease);
       body->content_type.assign(value.content_type.data(), value.content_type.size());
       body->body.assign(value.data.begin(), value.data.end());
@@ -372,8 +413,9 @@ private:
       std::lock_guard lock(owner.mutex_);
       if (stopping || revision != generation || !directories)
         return false;
-      const auto found = files.find(std::string_view(value.path));
-      if (found == files.end())
+      std::lock_guard resource_lock(version->mutex);
+      const auto found = version->files.find(std::string_view(value.path));
+      if (found == version->files.end())
         return false;
       auto &file = found->second;
       if (file.component != value.component_tag || file.mpu != value.mpu_sequence_number ||
@@ -503,6 +545,10 @@ ApplicationResources::directories() const noexcept {
 }
 
 KirinoStatus ApplicationResources::status() const noexcept { return impl_->status; }
+
+std::shared_ptr<const ApplicationResourceVersion> ApplicationResources::snapshot() const noexcept {
+  return impl_->version;
+}
 
 void ApplicationResources::reset(KirinoStatus status) noexcept { impl_->reset(status); }
 

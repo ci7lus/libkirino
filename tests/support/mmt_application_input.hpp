@@ -3,9 +3,11 @@
 #include "check.hpp"
 #include "kirino/mmt_application_data.h"
 #include "mmt_application_fixture.hpp"
+#include <chrono>
 #include <memory>
 #include <source_location>
 #include <string_view>
+#include <thread>
 
 namespace mmt_application_test {
 using namespace mmt_application_fixture;
@@ -110,5 +112,54 @@ struct Input {
     feed(signal(sequence, ait(application_descriptors(broadcast), version, control), ait_packet));
   }
 };
+
+template <class Ready>
+auto await_resource_update(Ready ready,
+                           std::source_location caller = std::source_location::current()) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  auto result = ready();
+  while (!result && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    result = ready();
+  }
+  if (!result)
+    throw std::runtime_error(std::string(caller.file_name()) + ":" + std::to_string(caller.line()) +
+                             ": resource wait expired");
+  return result;
+}
+
+Resource lookup(Data &data, const KirinoMMTApplicationResourceScope &scope, std::string_view path,
+                KirinoMMTApplicationResourceStatus *status = nullptr) {
+  KirinoMMTApplicationResourceResult out{};
+  CHECK_EQ(kirino_mmt_application_data_resource(data.get(), &scope,
+                                                reinterpret_cast<const uint8_t *>(path.data()),
+                                                path.size(), &out),
+           KIRINO_OK);
+  CHECK_EQ(out.resource != nullptr, out.status == KIRINO_MMT_APPLICATION_RESOURCE_AVAILABLE);
+  if (status)
+    *status = out.status;
+  return {out.resource, kirino_mmt_application_resource_release};
+}
+
+Page await_directory(Data &data, size_t count = 1,
+                     std::source_location caller = std::source_location::current()) {
+  return await_resource_update(
+      [&]() -> Page {
+        auto page = read(data);
+        if (view(page).baseline.directory_count != count)
+          page.reset();
+        return page;
+      },
+      caller);
+}
+
+void attach_type1(Input &input, Data &data) {
+  input.attach(data);
+  input.feed(signal(2,
+                    mpt(declaration(ait_packet, dt_packet), 9, service_package,
+                        {{data_packet, data_tag}, {other_asset_packet, other_asset_tag}}),
+                    mpt_packet));
+  input.table(1, 1, true);
+}
 
 } // namespace mmt_application_test

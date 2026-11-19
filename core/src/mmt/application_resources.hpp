@@ -10,6 +10,11 @@ struct DataUnit;
 } // namespace aribtlv
 
 namespace kirino::mmt {
+struct ApplicationResourceVersion;
+KirinoStatus read_resource_version(const std::shared_ptr<const ApplicationResourceVersion> &,
+                                   const KirinoMMTApplicationResourceScope &, std::string_view,
+                                   KirinoMMTApplicationResourceResult &);
+
 struct ApplicationDirectories {
   aribtlv::storage::Vector<aribtlv::storage::String> bases;
   aribtlv::storage::Vector<KirinoMMTApplicationDirectoryView> views;
@@ -25,6 +30,7 @@ public:
   aribtlv::storage::Resource storage() const noexcept;
   const std::shared_ptr<const ApplicationDirectories> &directories() const noexcept;
   KirinoStatus status() const noexcept;
+  std::shared_ptr<const ApplicationResourceVersion> snapshot() const noexcept;
 
   void reset(KirinoStatus = KIRINO_OK) noexcept;
   void enqueue(const aribtlv::DataDirectoryTable &, size_t);

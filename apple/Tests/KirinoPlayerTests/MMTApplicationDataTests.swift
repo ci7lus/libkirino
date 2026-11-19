@@ -251,9 +251,9 @@ final class MMTApplicationDataTests: XCTestCase, @unchecked Sendable {
     }
     do {
       _ = try await session.observeMMTApplicationPresentation()
-      XCTFail("DVR history must not acquire a live application")
+      XCTFail("DVR history must not acquire an application")
     } catch let error as MMTApplicationDataError {
-      XCTAssertEqual(error, .notActive)
+      XCTAssertEqual(error, .unsupported)
     }
     let returning = Task { try await session.returnToLive() }
     defer { returning.cancel() }

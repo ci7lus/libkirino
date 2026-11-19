@@ -86,6 +86,7 @@ public enum MMTApplicationPresentationStatus: Sendable, Equatable {
 }
 public struct MMTApplicationPresentationState: Sendable {
   public let status: MMTApplicationPresentationStatus
+  public let reason: ProgramProjectionReason
   public let service: PlaybackServiceID?
   public let observation: AcquisitionIdentity?
   public let presentationEpoch: UInt64
@@ -99,12 +100,26 @@ public struct MMTApplicationPresentationState: Sendable {
       status: .pending, service: nil, observation: nil, presentationEpoch: epoch,
       route: nil, ait: nil, directories: [], layout: nil, resourceError: nil)
   }
+  static func unavailable(
+    epoch: UInt64, state: ProgramProjectionState, reason: ProgramProjectionReason
+  ) -> Self {
+    let status: MMTApplicationPresentationStatus =
+      state == .stale
+      ? .stale
+      : (reason == .noEvidence || reason == .noClock || reason == .noUTC
+        || reason == .outsideCoverage ? .pending : .unknown)
+    return .init(
+      status: status, reason: reason, service: nil, observation: nil,
+      presentationEpoch: epoch, route: nil, ait: nil, directories: [], layout: nil,
+      resourceError: nil)
+  }
   init(
     native v: KirinoMMTApplicationStateView, observation: KirinoObservationID,
     presentationEpoch: UInt64, recording: Bool,
     projection: KirinoMMTApplicationProjectionView? = nil
   ) {
-    status = .available
+    status = v.has_ait ? .available : .pending
+    reason = v.has_ait ? .none : .noEvidence
     service = PlaybackServiceID(v.service)
     self.observation = AcquisitionIdentity(observation)
     self.presentationEpoch = presentationEpoch
@@ -124,13 +139,14 @@ public struct MMTApplicationPresentationState: Sendable {
       v.resource_status == KIRINO_OK ? nil : MMTApplicationDataError(v.resource_status)
   }
   private init(
-    status: MMTApplicationPresentationStatus, service: PlaybackServiceID?,
-    observation: AcquisitionIdentity?,
+    status: MMTApplicationPresentationStatus, reason: ProgramProjectionReason = .noEvidence,
+    service: PlaybackServiceID?, observation: AcquisitionIdentity?,
     presentationEpoch: UInt64, route: MMTApplicationRoute?, ait: MMTApplicationAIT?,
     directories: [MMTApplicationDirectory], layout: MMTApplicationLayout?,
     resourceError: MMTApplicationDataError?
   ) {
     self.status = status
+    self.reason = reason
     self.service = service
     self.observation = observation
     self.presentationEpoch = presentationEpoch
@@ -149,6 +165,7 @@ public struct MMTApplicationPresentationChange: Sendable {
 }
 public struct MMTApplicationSignalReceipt: Sendable {
   let native: KirinoMMTApplicationSignalReceipt
+  public let presentationEpoch: UInt64
   public var observation: AcquisitionIdentity { AcquisitionIdentity(native.observation) }
   public var service: PlaybackServiceID { PlaybackServiceID(native.service) }
   public var tag: UInt8 { native.tag }
@@ -166,7 +183,7 @@ public struct MMTApplicationEvent: Sendable {
   public let timeValue: UInt64
   public let privateData: Data
   init(_ payload: MMTApplicationEventPayload, application: MMTApplicationReceipt) {
-    signal = .init(native: payload.receipt)
+    signal = .init(native: payload.receipt, presentationEpoch: application.presentationEpoch)
     self.application = application
     dataEventID = payload.dataEventID
     messageID = payload.messageID
@@ -221,24 +238,30 @@ public final class MMTApplicationPresentationObservation: AsyncSequence, @unchec
   }
   public func makeAsyncIterator() -> AsyncIterator { .init(observation: self) }
   let id: UUID
-  let reception: MMTApplicationReception
+  private let receptionLock = NSLock()
+  private var receptionStorage: MMTApplicationReception
+  var reception: MMTApplicationReception { receptionLock.withLock { receptionStorage } }
+  private let limits: MMTApplicationPresentationLimits
   let coordinator: MMTApplicationPresentationCoordinator
   let lifetime: MMTApplicationPresentationLifetime
   private let onCancel: @Sendable () async -> Void
   init(
-    id: UUID = UUID(), limits: MMTApplicationPresentationLimits = .init(), recording: Bool = false,
-    clock: @escaping @Sendable () async -> MMTApplicationPresentationClock?,
+    id: UUID = UUID(), epoch: UInt64 = 1, limits: MMTApplicationPresentationLimits = .init(),
+    recording: Bool = false,
+    clock: @escaping @Sendable (Bool) async -> MMTApplicationPresentationClock?,
     onCancel: @escaping @Sendable () async -> Void
   ) throws {
     try limits.validate()
     self.id = id
     self.onCancel = onCancel
+    self.limits = limits
     let lifetime = MMTApplicationPresentationLifetime()
     self.lifetime = lifetime
+    lifetime.begin(epoch)
     let reception = try MMTApplicationReception(id: id, limits: limits.native, onCancel: onCancel)
-    self.reception = reception
+    self.receptionStorage = reception
     coordinator = MMTApplicationPresentationCoordinator(
-      limits: limits, reception: reception,
+      limits: limits, epoch: epoch, reception: reception,
       lifetime: lifetime, recording: recording, clock: clock)
     Task { [coordinator] in await coordinator.start() }
   }
@@ -247,6 +270,26 @@ public final class MMTApplicationPresentationObservation: AsyncSequence, @unchec
     reception.finish()
     let coordinator = coordinator
     Task { await coordinator.close() }
+  }
+  func resetPresentation(epoch: UInt64) {
+    guard lifetime.canRead else { return }
+    lifetime.begin(epoch)
+    do {
+      let next = try MMTApplicationReception(id: id, limits: limits.native, onCancel: onCancel)
+      let previous = receptionLock.withLock {
+        let old = receptionStorage
+        receptionStorage = next
+        return old
+      }
+      previous.finish()
+      Task { [coordinator] in await coordinator.resetPresentation(epoch: epoch, reception: next) }
+    } catch { finish(.limited) }
+  }
+  func endPresentation() {
+    Task { [coordinator, lifetime] in
+      await coordinator.endPresentation()
+      lifetime.end()
+    }
   }
   public func setEventSelection(_ selection: MMTApplicationEventSelection) async throws {
     try await coordinator.setEventSelection(selection)
@@ -263,14 +306,14 @@ public final class MMTApplicationPresentationObservation: AsyncSequence, @unchec
     Task { [coordinator] in await coordinator.close(error) }
   }
   public func isCurrent(_ receipt: MMTApplicationReceipt) async -> Bool {
-    guard lifetime.canRead else { return false }
+    guard lifetime.matches(receipt.presentationEpoch) else { return false }
     let current = await coordinator.isCurrent(receipt)
-    return lifetime.canRead && current
+    return lifetime.matches(receipt.presentationEpoch) && current
   }
   public func isCurrent(_ receipt: MMTApplicationResourceReceipt) async -> Bool {
-    guard lifetime.canRead else { return false }
+    guard lifetime.matches(receipt.presentationEpoch) else { return false }
     let current = await coordinator.isCurrent(receipt)
-    return lifetime.canRead && current
+    return lifetime.matches(receipt.presentationEpoch) && current
   }
   public func resource(
     path: String, in scope: MMTApplicationResourceScope, timeout: Duration = .seconds(2)
@@ -279,7 +322,11 @@ public final class MMTApplicationPresentationObservation: AsyncSequence, @unchec
     while true {
       try Task.checkCancellation()
       guard lifetime.canRead else { throw lifetime.failure ?? .cancelled }
-      if let resource = try await coordinator.resource(path: path, scope: scope) { return resource }
+      guard lifetime.matches(scope.presentationEpoch) else { throw MMTApplicationDataError.stale }
+      if let resource = try await coordinator.resource(path: path, scope: scope) {
+        guard lifetime.matches(scope.presentationEpoch) else { throw MMTApplicationDataError.stale }
+        return resource
+      }
       if lifetime.atEnd { throw MMTApplicationDataError.unavailableAtEnd }
       guard ContinuousClock.now < deadline else { throw MMTApplicationDataError.timedOut }
       try await Task.sleep(for: .milliseconds(10))

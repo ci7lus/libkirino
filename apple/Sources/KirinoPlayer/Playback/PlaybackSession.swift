@@ -413,16 +413,18 @@ public actor PlaybackSession {
   public func observeMMTApplicationPresentation(limits: MMTApplicationPresentationLimits = .init())
     async throws -> MMTApplicationPresentationObservation
   {
-    guard source?.isLive == true, source?.isDVR == false, livePhase == .connected,
-      livePause == nil, let run, run.generation == generation,
+    if source?.isDVR == true { throw MMTApplicationDataError.unsupported }
+    guard let source, !source.isDVR,
+      !source.isLive || livePhase == .connected && livePause == nil,
+      let run, run.generation == generation,
       state == .preparing || state == .ready || state == .playing || state == .buffering
     else { throw MMTApplicationDataError.notActive }
     if catalog?.mmtService == false { throw MMTApplicationDataError.unsupported }
     try Task.checkCancellation()
     let id = UUID()
     let observation = try MMTApplicationPresentationObservation(
-      id: id, limits: limits,
-      clock: { [weak self] in await self?.mmtApplicationClock(id: id) },
+      id: id, epoch: epoch, limits: limits, recording: !source.isLive,
+      clock: { [weak self] final in await self?.mmtApplicationClock(id: id, final: final) },
       onCancel: { [weak self] in await self?.retireMMTApplication(id: id) })
     mmtApplication?.finish()
     mmtApplication = observation
@@ -430,13 +432,39 @@ public actor PlaybackSession {
     return observation
   }
 
-  private func mmtApplicationClock(id: UUID) async -> MMTApplicationPresentationClock? {
+  private func mmtApplicationClock(id: UUID, final: Bool) async -> MMTApplicationPresentationClock?
+  {
     let token = generation
-    let (receipt, proof) = await presentedReceipt()
-    guard mmtApplication?.id == id, token == generation, let identity = receipt.identity,
-      let proof, let clock = informationPublication()?.clock, let service = catalog?.serviceID
+    let (receipt, presentedProof) = await presentedReceipt()
+    guard mmtApplication?.id == id, token == generation,
+      let clock = informationPublication()?.clock, let service = catalog?.serviceID
     else { return nil }
-    var time = (receipt.position ?? identity.pts).native
+    var identity = receipt.identity
+    var proof = presentedProof
+    // The ended transition follows output drain. Audio has no sample covering its
+    // exclusive end; retain the last submitted sample's own proof for that boundary.
+    if final, identity == nil,
+      let media = history.samples.last(where: {
+        $0.workerGeneration == generation && $0.clockProof != nil
+      })
+    {
+      identity = .init(
+        scope: .init(sourceID: service.sourceID, generation: generation, epoch: epoch),
+        nativeEpoch: media.nativeEpoch, sampleID: media.sampleID, trackID: media.trackID,
+        pts: PlaybackTime(CMSampleBufferGetPresentationTimeStamp(media.sample), epoch: epoch),
+        duration: PlaybackTime(CMSampleBufferGetDuration(media.sample), epoch: epoch))
+      proof = media.clockProof
+    }
+    guard let identity, let proof else { return nil }
+    var position = receipt.position ?? identity.pts
+    if final, identity.duration.valid, identity.duration.value > 0 {
+      let end = CMTimeAdd(identity.pts.cmTime, identity.duration.cmTime)
+      position = PlaybackTime(
+        CMTimeMaximum(
+          identity.pts.cmTime,
+          CMTimeSubtract(end, CMTime(value: 1, timescale: 1_000_000))), epoch: epoch)
+    }
+    var time = position.native
     time.epoch = identity.nativeEpoch
     return .init(
       proof: proof, correlation: clock, service: service, identity: identity, time: time,
@@ -832,11 +860,17 @@ public actor PlaybackSession {
   private var observedVideoDecode: ObservedVideoDecode?
   private var appliedAudioOutput = AudioOutputMode.direct
   private var reportedUltraHDSoftwareDecode = false
+  private var changingOperation = false
   private(set) var epoch: UInt64 = 0 {
     didSet {
       if oldValue != epoch {
         broadcastControl.invalidatePresentation()
-        retireMMTApplication()
+        if source?.isLive == false, source?.isDVR == false {
+          mmtApplication?.resetPresentation(epoch: epoch)
+          if !changingOperation { run?.worker.configureMMTApplication(mmtApplication?.reception) }
+        } else {
+          retireMMTApplication()
+        }
       }
     }
   }
@@ -2553,8 +2587,10 @@ public actor PlaybackSession {
     _ state: PlaybackState, presentation: OperationPresentation = .clear
   ) -> (UInt64, Task<Void, Never>) {
     recordingSeekRate = nil
+    changingOperation = true
     generation &+= 1
     epoch &+= 1
+    changingOperation = false
     Task { [pipBranch, generation] in
       await pipBranch.invalidate(
         beforeGeneration: generation, preservingDisplayed: presentation == .preserveFrozen)
@@ -3900,6 +3936,7 @@ public actor PlaybackSession {
     configureCommercialNotifications()
     current.configureVideoOutput(minimumHeight: minimumVideoHeight, budget: videoImageBudget)
     current.configureBroadcast(broadcastControl.begin(broadcastRequest))
+    current.configureMMTApplication(mmtApplication?.reception)
     current.events.admission.accept(
       generation: generation, epoch: nil, audio: audioRevision, video: videoRevision)
     current.events.admission.setNormalActive(normalActivity == .active)
@@ -5750,7 +5787,11 @@ public actor PlaybackSession {
     publishInformationNotice()
     state = value
     if value != .failed { failureReport = nil }
-    if value == .ended || value == .failed { retireMMTApplication() }
+    if value == .ended, source?.isLive == false, source?.isDVR == false {
+      mmtApplication?.endPresentation()
+    } else if value == .ended || value == .failed {
+      retireMMTApplication()
+    }
     if value == .ended {
       pipBindingGate?.invalidate(.ended)
     } else if value == .idle || value == .failed {

@@ -620,7 +620,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
           detachApplication()
         }
         guard let requested else { return }
-        guard opened.transport == .mmt, prepared.isLive, !prepared.isDVR else {
+        guard opened.transport == .mmt, !prepared.isDVR else {
           requested.finish(.unsupported)
           return
         }

@@ -5,9 +5,17 @@ final class MMTApplicationPresentationLifetime: @unchecked Sendable {
   private let lock = NSLock()
   private var cancelled = false, ended = false
   private var error: MMTApplicationDataError?
+  private var epoch: UInt64 = 1
   var canRead: Bool { lock.withLock { !cancelled } }
   var atEnd: Bool { lock.withLock { ended } }
   var failure: MMTApplicationDataError? { lock.withLock { error } }
+  func matches(_ epoch: UInt64) -> Bool { lock.withLock { !cancelled && self.epoch == epoch } }
+  func begin(_ epoch: UInt64) {
+    lock.withLock {
+      self.epoch = epoch
+      ended = false
+    }
+  }
   func end() { lock.withLock { ended = true } }
   func cancel(_ error: MMTApplicationDataError? = nil) {
     lock.withLock {

@@ -131,10 +131,16 @@ public struct MMTApplication: Sendable, Equatable {
   }
 }
 
+public struct MMTApplicationEventRoute: Sendable, Equatable {
+  public let tag: UInt8
+  public let packetID: UInt16
+}
+
 public struct MMTApplicationRoute: Sendable, Equatable {
   public let context: MMTContext
   public let flowGeneration: UInt64
   public let aitPacketID: UInt16
+  public let eventRoutes: [MMTApplicationEventRoute]
   public let dtMessageFlag: Bool
   public let dtPacketID: UInt16?
   public let dtIncarnation: UInt64
@@ -145,6 +151,9 @@ public struct MMTApplicationRoute: Sendable, Equatable {
     context = MMTContext(view.context)
     flowGeneration = view.flow_generation
     aitPacketID = view.ait_packet
+    let r = view.event_routes
+    eventRoutes = [r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9]
+      .prefix(min(10, view.event_route_count)).map { .init(tag: $0.tag, packetID: $0.packet) }
     dtMessageFlag = view.dt_message_flag
     dtPacketID = view.has_dt_packet ? view.dt_packet : nil
     dtIncarnation = view.dt_incarnation

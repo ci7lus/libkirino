@@ -4,27 +4,31 @@ import KirinoAppleBridge
 
 actor MMTApplicationPresentationCoordinator {
   private let limits: MMTApplicationPresentationLimits
-  private let reception: MMTApplicationReception?
+  private var reception: MMTApplicationReception?
   private let lifetime: MMTApplicationPresentationLifetime?
   private let recording: Bool
-  private let clock: (@Sendable () async -> MMTApplicationPresentationClock?)?
+  private let clock: (@Sendable (Bool) async -> MMTApplicationPresentationClock?)?
   private var task: Task<Void, Never>?
   private var closed = false
   private var mailboxes: [UUID: MMTApplicationPresentationMailbox] = [:]
   private var current = MMTApplicationPresentationState.pending(epoch: 1)
   private var projection: MMTApplicationNativeProjection?
   private var selection = MMTApplicationEventSelection()
+  private var acknowledgedSequence: UInt64 = 0
   private var receiverSequence: UInt64 = 0, selectionFloor: UInt64 = 0, stateFloor: UInt64 = 0,
     signalFloor: UInt64 = 0
   private var pending: [UInt64: MMTApplicationPresentationEventCandidate] = [:]
   private var fired: Set<UInt64> = []
   private var stateSignature = ""
+  private var firstUTC: Int64?
   private var acquisition: AcquisitionIdentity?
   init(
-    limits: MMTApplicationPresentationLimits = .init(), reception: MMTApplicationReception? = nil,
+    limits: MMTApplicationPresentationLimits = .init(), epoch: UInt64 = 1,
+    reception: MMTApplicationReception? = nil,
     lifetime: MMTApplicationPresentationLifetime? = nil, recording: Bool = false,
-    clock: (@Sendable () async -> MMTApplicationPresentationClock?)? = nil
+    clock: (@Sendable (Bool) async -> MMTApplicationPresentationClock?)? = nil
   ) {
+    self.current = .pending(epoch: epoch)
     self.limits = limits
     self.reception = reception
     self.lifetime = lifetime
@@ -61,6 +65,26 @@ actor MMTApplicationPresentationCoordinator {
     mailboxes.removeAll()
     if !drain { projection = nil }
   }
+  func resetPresentation(epoch: UInt64, reception: MMTApplicationReception? = nil) {
+    if let reception { self.reception = reception }
+    closed = false
+    projection = nil
+    stateFloor = 0
+    signalFloor = 0
+    selectionFloor = 0
+    acknowledgedSequence = 0
+    receiverSequence = 0
+    acknowledgedSequence = 0
+    acquisition = nil
+    firstUTC = nil
+    reset(.presentationChanged, baseline: .pending(epoch: epoch))
+    start()
+  }
+  func endPresentation() async {
+    await poll(final: true)
+    lifetime?.end()
+    close(drain: true)
+  }
   func setEventSelection(_ value: MMTApplicationEventSelection) throws {
     guard value.generalTags.count <= 3 else { throw MMTApplicationDataError.invalidSelection }
     guard !closed else { throw MMTApplicationDataError.cancelled }
@@ -96,7 +120,7 @@ actor MMTApplicationPresentationCoordinator {
       "\($0.scope.native.dt_incarnation):\($0.scope.native.directory_incarnation):\($0.scope.native.directory_index)"
     }.joined(separator: ",")
     return
-      "\(state.status):\(state.presentationEpoch):\(String(describing: state.observation)):\(String(describing: state.service)):\(String(describing: state.route)):\(state.ait?.receipt.incarnation ?? 0):\(dirs):\(l?.incarnation ?? 0):\(String(describing: l?.presentationState)):\(String(describing: l?.selectedLayoutNumber)):\(String(describing: l?.selectedDeviceID)):\(String(describing: l?.selectedRegionNumber)):\(String(describing: state.resourceError))"
+      "\(state.status):\(state.reason):\(state.presentationEpoch):\(String(describing: state.observation)):\(String(describing: state.service)):\(String(describing: state.route)):\(state.ait?.receipt.incarnation ?? 0):\(dirs):\(l?.incarnation ?? 0):\(String(describing: l?.presentationState)):\(String(describing: l?.selectedLayoutNumber)):\(String(describing: l?.selectedDeviceID)):\(String(describing: l?.selectedRegionNumber)):\(String(describing: state.resourceError))"
   }
   private enum Action {
     case state(MMTApplicationPresentationStateCandidate)
@@ -119,7 +143,9 @@ actor MMTApplicationPresentationCoordinator {
       stateFloor = 0
       signalFloor = 0
       selectionFloor = 0
+      acknowledgedSequence = 0
       acquisition = nil
+      firstUTC = nil
       reset(.presentationChanged, baseline: .pending(epoch: frame.epoch))
     }
     if let observation = frame.latestState?.observation {
@@ -131,12 +157,13 @@ actor MMTApplicationPresentationCoordinator {
       }
       acquisition = observation
     }
-    if frame.evictedThrough > receiverSequence, receiverSequence != 0 {
+    if frame.evictedThrough > acknowledgedSequence, acknowledgedSequence != 0 {
       stateFloor = frame.evictedThrough
       signalFloor = frame.evictedThrough
       selectionFloor = frame.receiverSequence
       reset(.historyLost, baseline: frame.latestState ?? .pending(epoch: frame.epoch))
     }
+    if firstUTC == nil { firstUTC = frame.utcLowerMicroseconds }
     receiverSequence = max(receiverSequence, frame.receiverSequence)
     if let p = frame.projection { projection = p }
     for event in frame.events
@@ -175,12 +202,19 @@ actor MMTApplicationPresentationCoordinator {
           emit(.changes([.init(kind: v.kind, sequence: v.sequence, state: current)]))
         }
       case .event(let v):
+        if let firstUTC, let target = v.targetMicroseconds,
+          max(target, v.activationMicroseconds) < firstUTC
+        {
+          pending.removeValue(forKey: v.sequence)
+          fired.insert(v.sequence)
+          continue
+        }
         if let reason = v.unsupported {
           emit(
             .unsupported(
               .init(
-                signal: .init(native: v.payload.receipt), reason: reason,
-                rawTime: v.payload.timeValue)))
+                signal: .init(native: v.payload.receipt, presentationEpoch: frame.epoch),
+                reason: reason, rawTime: v.payload.timeValue)))
         } else if let ait = current.ait {
           emit(.event(.init(v.payload, application: ait.receipt)))
         } else {
@@ -195,14 +229,20 @@ actor MMTApplicationPresentationCoordinator {
       stateSignature = signature(latest)
       emit(.changes([.init(kind: .layout, sequence: stateFloor, state: current)]))
     }
-    for (sequence, viewer) in frame.viewers where sequence > signalFloor {
-      emit(.viewerParticipation(viewer))
+    if !frame.paused {
+      for (sequence, viewer) in frame.viewers where sequence > signalFloor {
+        emit(.viewerParticipation(viewer))
+      }
+      for (sequence, unsupported) in frame.unsupported where sequence > signalFloor {
+        emit(.unsupported(unsupported))
+      }
+      signalFloor = max(
+        signalFloor, frame.viewers.map(\.0).max() ?? 0, frame.unsupported.map(\.0).max() ?? 0)
     }
-    for (sequence, unsupported) in frame.unsupported where sequence > signalFloor {
-      emit(.unsupported(unsupported))
-    }
-    signalFloor = max(
-      signalFloor, frame.viewers.map(\.0).max() ?? 0, frame.unsupported.map(\.0).max() ?? 0)
+    acknowledgedSequence = max(
+      acknowledgedSequence, frame.projectedSequence,
+      frame.states.map(\.sequence).max() ?? 0, frame.events.map(\.sequence).max() ?? 0,
+      signalFloor)
     // Only retained journal entries can be encountered again.
     fired = fired.filter { $0 > frame.evictedThrough }
   }
@@ -252,29 +292,69 @@ actor MMTApplicationPresentationCoordinator {
     default: throw MMTApplicationDataError.stale
     }
   }
-  private func poll() async {
+  private func publishUnavailable(
+    epoch: UInt64, state: ProgramProjectionState = .unknown, reason: ProgramProjectionReason
+  ) {
+    let unavailable = MMTApplicationPresentationState.unavailable(
+      epoch: epoch, state: state, reason: reason)
+    projection = nil
+    if signature(unavailable) != stateSignature {
+      if reason == .evicted || reason == .limit {
+        reset(.historyLost, baseline: unavailable)
+      } else {
+        current = unavailable
+        stateSignature = signature(unavailable)
+        emit(.baseline(unavailable))
+      }
+    }
+  }
+  private func poll(final: Bool = false) async {
     guard !closed, let reception, let clock else { return }
     if reception.hasEnded {
+      lifetime?.cancel(reception.failure)
       close(reception.failure)
       return
     }
-    guard reception.isAttached, let snapshot = try? MMTApplicationPresentationSnapshot(reception),
-      let clock = await clock(), !closed, lifetime?.canRead != false,
-      let p = MMTApplicationNativeProjection(snapshot, clock: clock)
-    else { return }
+    guard reception.isAttached else { return }
+    let snapshot: MMTApplicationPresentationSnapshot
+    do { snapshot = try .init(reception) } catch {
+      publishUnavailable(
+        epoch: current.presentationEpoch,
+        reason: (error as? MMTApplicationDataError) == .limited ? .limit : .noEvidence)
+      return
+    }
+    let position = await clock(final)
+    guard !closed, self.reception === reception, lifetime?.canRead != false else { return }
+    guard let position else {
+      publishUnavailable(epoch: current.presentationEpoch, reason: .noEvidence)
+      return
+    }
+    guard lifetime?.matches(position.identity.scope.epoch) != false else { return }
+    guard let p = MMTApplicationNativeProjection(snapshot, clock: position) else {
+      publishUnavailable(epoch: position.identity.scope.epoch, reason: .noEvidence)
+      return
+    }
     let view = p.view
-    guard view.state == KIRINO_PROJECTION_KNOWN else { return }
+    guard view.state == KIRINO_PROJECTION_KNOWN else {
+      publishUnavailable(
+        epoch: view.presentation_epoch,
+        state: ProgramProjectionState(rawValue: view.state.rawValue) ?? .unknown,
+        reason: ProgramProjectionReason(rawValue: view.reason.rawValue) ?? .noEvidence)
+      return
+    }
     var frame = MMTApplicationPresentationFrame(
       epoch: view.presentation_epoch,
       receiverSequence: view.receiver_sequence, utcLowerMicroseconds: view.utc_lower.value,
-      paused: clock.paused,
+      paused: final ? false : position.paused,
       latestState: .init(
         native: view.application, observation: view.observation,
         presentationEpoch: view.presentation_epoch, recording: recording, projection: view))
     frame.evictedThrough = view.evicted_through
     frame.projection = p
+    frame.projectedSequence = view.state_sequence
     for projected in nativeValues(view.changes, view.change_count) {
       let change = projected.change
+      frame.projectedSequence = max(frame.projectedSequence, change.sequence)
       let activation = projected.activation_utc_upper.value
       switch change.kind {
       case KIRINO_MMT_APPLICATION_ROUTE, KIRINO_MMT_APPLICATION_AIT,
@@ -310,14 +390,15 @@ actor MMTApplicationPresentationCoordinator {
             targetMicroseconds: timing.state == KIRINO_PROJECTION_KNOWN
               ? timing.target_utc_upper.value : nil,
             unsupported: timing.support_status == KIRINO_UNSUPPORTED
-              ? .timeMode(event.time_mode) : nil))
+              ? (event.time_mode == 2 ? .nptReference : .timeMode(event.time_mode)) : nil))
       case KIRINO_MMT_APPLICATION_VIEWER_PARTICIPATION:
         if change.sequence > signalFloor, let v = change.viewer?.pointee {
           frame.viewers.append(
             (
               change.sequence,
               .init(
-                signal: .init(native: v.receipt), dataEventID: v.data_event_id, groupID: v.group_id)
+                signal: .init(native: v.receipt, presentationEpoch: view.presentation_epoch),
+                dataEventID: v.data_event_id, groupID: v.group_id)
             ))
         }
       case KIRINO_MMT_APPLICATION_NPT_REFERENCE:
@@ -327,7 +408,9 @@ actor MMTApplicationPresentationCoordinator {
           frame.unsupported.append(
             (
               change.sequence,
-              .init(signal: .init(native: v.receipt), reason: .nptScale(v.scale), rawTime: v.npt)
+              .init(
+                signal: .init(native: v.receipt, presentationEpoch: view.presentation_epoch),
+                reason: .nptScale(v.scale), rawTime: v.npt)
             ))
         }
       default: break

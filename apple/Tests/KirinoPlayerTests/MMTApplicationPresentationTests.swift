@@ -231,4 +231,32 @@ final class MMTApplicationPresentationTests: XCTestCase, @unchecked Sendable {
     XCTAssertNil(end)
   }
 
+  func testUnpresentedHistoryLossCannotHideBehindReceptionCursor() async throws {
+    let coordinator = MMTApplicationPresentationCoordinator()
+    let lease = try await coordinator.subscribe()
+    _ = try await lease.mailbox.next()
+    let a = state(1)
+    let b = state(2)
+    await coordinator.accept(
+      .init(
+        epoch: 1, receiverSequence: 100, utcLowerMicroseconds: 2,
+        latestState: a,
+        states: [.init(sequence: 1, activationMicroseconds: 2, kind: .ait, state: a)]))
+    _ = try await lease.mailbox.next()
+    var frame = MMTApplicationPresentationFrame(
+      epoch: 1, receiverSequence: 200,
+      utcLowerMicroseconds: 8, latestState: b,
+      states: [.init(sequence: 10, activationMicroseconds: 8, kind: .ait, state: b)])
+    frame.evictedThrough = 5
+    await coordinator.accept(frame)
+    guard case .gap(.historyLost) = try await lease.mailbox.next() else {
+      return XCTFail("Unpresented history was lost")
+    }
+    guard case .baseline(let value) = try await lease.mailbox.next() else {
+      return XCTFail("Expected resynchronization")
+    }
+    XCTAssertEqual(value.ait?.receipt.wireVersion, 2)
+    await coordinator.close()
+  }
+
 }

@@ -28,10 +28,12 @@ struct MMTApplicationLiveFixture: Sendable {
   static let css = "main{color:#245}"
 
   let entry: Entry
+  let presentationSignals: Bool
   let unusedHTTPBase: URL?
 
-  init(entry: Entry, unusedHTTPBase: URL? = nil) {
+  init(entry: Entry, unusedHTTPBase: URL? = nil, presentationSignals: Bool = false) {
     self.entry = entry
+    self.presentationSignals = presentationSignals
     self.unusedHTTPBase = unusedHTTPBase
   }
 
@@ -48,6 +50,11 @@ struct MMTApplicationLiveFixture: Sendable {
     var wire = Data()
     for mpu in groups {
       wire += programmeMap(group: mpu)
+      if presentationSignals {
+        let body: [UInt8] = [1, 2, 0, 1, 0, 0, 0, 100, 100, 0] + descriptor(0x8002, [0, 0, 0])
+        wire += signal(
+          packet: Service.first.mpt, sequence: 2 * mpu + 1, table(0x81, version: 1, body))
+      }
       for frame in Self.mediaSchedule {
         for service in Service.allCases {
           if frame.audio {
@@ -67,6 +74,53 @@ struct MMTApplicationLiveFixture: Sendable {
       }
     }
     return wire
+  }
+
+  func ntp(group: Int) -> Data {
+    let timestamp =
+      (UInt64(100) << 32) + UInt64(group) * UInt64(57_600) * (UInt64(1) << 32) / 90_000
+    var ip = [UInt8](repeating: 0, count: 96)
+    ip[0] = 0x60
+    ip[5] = 56
+    ip[6] = 17
+    ip[8] = 1
+    ip[24] = 0xff
+    ip[25] = 2
+    ip[38] = 1
+    ip[39] = 1
+    ip[41] = 123
+    ip[43] = 123
+    ip[45] = 56
+    ip[48] = 0x25
+    ip[51] = 0xec
+    for i in 0..<8 { ip[88 + i] = UInt8(truncatingIfNeeded: timestamp >> (56 - 8 * i)) }
+    let pseudo = Array(ip[8..<40]) + [0, 0, 0, 56, 0, 0, 0, 17] + Array(ip[40...])
+    var sum: UInt32 = 0
+    for i in stride(from: 0, to: pseudo.count, by: 2) {
+      sum += UInt32(pseudo[i]) << 8 | UInt32(pseudo[i + 1])
+    }
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    let checksum = UInt16(truncatingIfNeeded: ~sum)
+    ip[46] = UInt8(checksum >> 8)
+    ip[47] = UInt8(checksum & 255)
+    return Data([0x7f, 2] + be16(ip.count) + ip)
+  }
+  func recording(groups: Range<Int>, applications: Bool = true) -> Data {
+    var result = packageList(sequence: 1) + ntp(group: groups.lowerBound - 1)
+    for group in groups {
+      result += media(groups: group..<(group + 1))
+      if applications {
+        result += application(version: group, sequence: group)
+        result += directory(version: group, sequence: 3 * group)
+        result += resources(version: group, sequence: 3 * group + 1, mpu: group)
+      }
+      if presentationSignals {
+        result += nptReference(sequence: group)
+        result += event(group: group)
+      }
+      result += ntp(group: group)
+    }
+    return result
   }
 
   func programmeMap(group: Int) -> Data {
@@ -148,6 +202,23 @@ struct MMTApplicationLiveFixture: Sendable {
     }
   }
 
+  private func event(group: Int) -> Data {
+    let mode: UInt8 = group.isMultiple(of: 2) ? 2 : 0
+    let npt = (UInt64(10) << 32) + UInt64(group * 57_600 + 18_000) * (UInt64(1) << 32) / 90_000
+    let body: [UInt8] = [0, 0x10, mode] + integer(Int(npt), count: 8) + [1, 7, UInt8(group), 0xa5]
+    let descriptors = be16(0xf003) + be16(body.count) + body
+    let header = be16(0xf001) + [UInt8(0xc1 | ((group & 31) << 1)), 0, 0]
+    return signal(
+      packet: 0xff10, sequence: group, section(0xa6, messageID: [0x80, 0, 0], header + descriptors))
+  }
+  private func nptReference(sequence: Int) -> Data {
+    let body = integer(100 << 32, count: 8) + integer(10 << 32, count: 8) + [UInt8(0x3f)]
+    return signal(
+      packet: 0xff11, sequence: sequence,
+      section(
+        0xa6, messageID: [0x80, 0, 0], be16(0xffff) + [0xc3, 0, 0] + descriptor(0x8021, body)))
+  }
+
   private func dataUnit(_ service: Service, sequence: Int, mpu: Int, item: Int, _ bytes: [UInt8])
     -> Data
   {
@@ -161,9 +232,12 @@ struct MMTApplicationLiveFixture: Sendable {
   private func mpt(_ service: Service, mpu: Int) -> Data {
     let broadcast: Bool
     if case .broadcast = entry { broadcast = true } else { broadcast = false }
+    let routes: [UInt8] =
+      presentationSignals && service == .first ? [40, 0, 0xff, 0x10, 41, 0, 0xff, 0x11] : []
     let declaration =
-      [UInt8(0x1f), 0x1f, broadcast ? 0xf0 : 0xb0, 0] + be16(service.ait)
-      + (broadcast ? [0] + be16(service.dt) : [])
+      [UInt8(0x1f), 0x1f, (broadcast ? 0xf0 : 0xb0) | UInt8(routes.isEmpty ? 0 : 2), 0]
+      + be16(service.ait)
+      + (broadcast ? [0] + be16(service.dt) : []) + routes
     let program = descriptor(0x8034, declaration)
     let video = descriptor(0x8011, [0, 0]) + timing(mpu: mpu, ticks: 3600, count: 16)
     let audio =
@@ -175,7 +249,9 @@ struct MMTApplicationLiveFixture: Sendable {
     let body =
       [UInt8(0xfc), 2] + be16(service.package) + be16(program.count) + program
       + [broadcast ? 3 : 2] + media + (broadcast ? asset(service.data, "aapp", data) : [])
-    return signal(packet: service.mpt, sequence: mpu, table(0x20, version: 8, body))
+    return signal(
+      packet: service.mpt, sequence: presentationSignals ? 2 * mpu : mpu,
+      table(0x20, version: 8, body))
   }
 
   private func timing(mpu: Int, ticks: Int, count: Int) -> [UInt8] {

@@ -77,6 +77,7 @@ struct MMTApplicationPresentationFrame: Sendable {
   var states: [MMTApplicationPresentationStateCandidate] = []
   var events: [MMTApplicationPresentationEventCandidate] = []
   var evictedThrough: UInt64 = 0
+  var projectedSequence: UInt64 = 0
   var viewers: [(UInt64, MMTViewerParticipation)] = []
   var unsupported: [(UInt64, MMTApplicationUnsupportedSignal)] = []
   var projection: MMTApplicationNativeProjection?

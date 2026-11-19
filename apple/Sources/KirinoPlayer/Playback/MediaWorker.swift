@@ -1098,19 +1098,33 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         return .unavailableService
       }
     }
-    return failure(status, dvr: dvr)
+    return failure(status, dvr: dvr, dvrStage: .readerCreate)
   }
 
-  private func failure(_ status: KirinoStatus, dvr: DVRPlaybackSource? = nil) -> PlaybackFailure {
+  private func failure(
+    _ status: KirinoStatus, dvr: DVRPlaybackSource? = nil,
+    dvrStage: DVRFailureStage = .readerRead
+  ) -> PlaybackFailure {
     if let dvr {
       let reason = kirino_dvr_reader_reason(dvr.reader.handle)
       if reason != KIRINO_DVR_AVAILABLE {
-        return .dvr(.rejected(DVRReason(reason), operation: .reader, stage: .readerCreate))
+        let state = dvr.scope.statusValue()
+        let end = state.last_history_end
+        let matches =
+          end.dvr_id == dvr.requested.native.dvr_id
+          && end.dvr_id == state.dvr_id
+          && end.reception_id == state.reception_id
+          && end.connection_revision == state.connection_revision
+        return .dvr(
+          .rejected(
+            DVRReason(reason), operation: .reader, stage: dvrStage,
+            history: matches ? DVRHistoryEnd(end) : nil,
+            nativeStatus: Int32(status.rawValue)))
       }
       return .dvr(
         .init(
           context: .init(
-            operation: .reader, stage: .readerCreate,
+            operation: .reader, stage: dvrStage,
             cause: .native(status: Int32(status.rawValue), reason: nil))))
     }
     return switch status {

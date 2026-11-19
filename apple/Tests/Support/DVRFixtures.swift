@@ -71,7 +71,7 @@ final class DVRPlaybackHarness: @unchecked Sendable {
   init(
     futureBytes: Int = 4 * 1024 * 1024, fixture: String = "avc-stereo",
     reconnectTimestampOffset: UInt64? = nil, snapshotBytes: Int = 2 << 20,
-    readerBytes: Int = 262144, minimumVideoHeight: Int? = nil
+    readerBytes: Int = 262144, indexEntries: Int = 8192, minimumVideoHeight: Int? = nil
   ) async throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent()
@@ -93,6 +93,7 @@ final class DVRPlaybackHarness: @unchecked Sendable {
         liveReaderBytes: 4 * 1024 * 1024, dvrIngressBytes: 4 * 1024 * 1024))
     var limits = DVRResourceLimits(maxTotalBytes: 64 * 1024 * 1024)
     limits.indexBytes = 8 * 1024 * 1024
+    limits.indexEntries = indexEntries
     limits.snapshotBytes = snapshotBytes
     limits.readerBytes = readerBytes
     dvr = try DVRSession(

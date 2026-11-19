@@ -41,6 +41,86 @@ final class DVRDiagnosticTests: XCTestCase, @unchecked Sendable {
       }
     }
   }
+  func testRejectedHistoryAllocationFailurePreservesNoMemory() throws {
+    let native = historyAllocationFailureStatus()
+    let status = DVRStatus(
+      native: native, lifecycle: .receiving, captureActive: false, lastReceiveEnd: nil)
+    let history = try XCTUnwrap(status.lastHistoryEnd)
+    let reason = DVRReason(KIRINO_DVR_HISTORY_FAILED)
+    let failures = [
+      DVRFailure.rejected(reason, operation: .reader, stage: .readerRead, status: status),
+      DVRFailure.rejected(reason, operation: .reader, stage: .readerRead, history: history),
+    ]
+    for failure in failures {
+      XCTAssertEqual(failure.kind, .noMemory)
+      XCTAssertEqual(
+        failure.context.cause, .native(status: Int32(KIRINO_NO_MEMORY.rawValue), reason: reason))
+      XCTAssertEqual(failure.context.resource?.kind, .systemAllocation)
+      XCTAssertEqual(failure.context.resource?.requested, 4096)
+      XCTAssertEqual(failure.context.resource?.used, 1024)
+      XCTAssertEqual(failure.context.resource?.limit, 8192)
+    }
+    XCTAssertEqual(failures[0].context.status, status)
+    XCTAssertNil(failures[1].context.status)
+  }
+  func testRejectedDoesNotReuseUnrelatedHistoryFailure() {
+    for mismatch in 0..<4 {
+      var native = historyAllocationFailureStatus()
+      switch mismatch {
+      case 0: native.last_history_end.dvr_id += 1
+      case 1: native.last_history_end.reception_id += 1
+      case 2: native.last_history_end.connection_revision += 1
+      default: native.last_history_end.detail.reason = KIRINO_DVR_LIMIT
+      }
+      let status = DVRStatus(
+        native: native, lifecycle: .receiving, captureActive: false, lastReceiveEnd: nil)
+      let reason = DVRReason(KIRINO_DVR_HISTORY_FAILED)
+      let failure = DVRFailure.rejected(
+        reason, operation: .returnToLive, stage: .returnToLive, status: status)
+      XCTAssertEqual(failure.kind, .rejected, "mismatch \(mismatch)")
+      XCTAssertEqual(
+        failure.context.cause, .native(status: Int32(KIRINO_OK.rawValue), reason: reason),
+        "mismatch \(mismatch)")
+      XCTAssertNil(failure.context.resource, "mismatch \(mismatch)")
+      XCTAssertEqual(failure.context.status, status, "mismatch \(mismatch)")
+    }
+  }
+  func testRejectedFutureLimitRemainsNormalWindowEnd() {
+    var native = historyAllocationFailureStatus()
+    native.last_history_end.kind = KIRINO_DVR_HISTORY_FUTURE_LIMIT
+    native.reason = KIRINO_DVR_FUTURE_LIMIT
+    let status = DVRStatus(
+      native: native, lifecycle: .receiving, captureActive: false, lastReceiveEnd: nil)
+    let failure = DVRFailure.rejected(
+      .futureLimit, operation: .returnToLive, stage: .returnToLive, status: status)
+    XCTAssertEqual(failure.kind, .rejected)
+    XCTAssertEqual(
+      failure.context.cause, .native(status: Int32(KIRINO_OK.rawValue), reason: .futureLimit))
+    XCTAssertNil(failure.context.resource)
+    XCTAssertEqual(failure.context.status, status)
+  }
+  private func historyAllocationFailureStatus() -> KirinoDVRStatus {
+    var native = KirinoDVRStatus()
+    native.dvr_id = 11
+    native.reception_id = 22
+    native.connection_revision = 33
+    native.reason = KIRINO_DVR_HISTORY_FAILED
+    native.last_history_end.kind = KIRINO_DVR_HISTORY_FAILURE
+    native.last_history_end.dvr_id = native.dvr_id
+    native.last_history_end.reception_id = native.reception_id
+    native.last_history_end.connection_revision = native.connection_revision
+    native.last_history_end.detail.stage = KIRINO_DVR_STAGE_HISTORY_PACKET
+    native.last_history_end.detail.native_status = KIRINO_NO_MEMORY
+    native.last_history_end.detail.has_reason = true
+    native.last_history_end.detail.reason = KIRINO_DVR_HISTORY_FAILED
+    native.last_history_end.detail.has_resource = true
+    native.last_history_end.detail.resource.kind = KIRINO_DVR_RESOURCE_SYSTEM_ALLOCATION
+    native.last_history_end.detail.resource.unit = KIRINO_DVR_UNIT_BYTES
+    native.last_history_end.detail.resource.requested = 4096
+    native.last_history_end.detail.resource.used = 1024
+    native.last_history_end.detail.resource.limit = 8192
+    return native
+  }
   func testDVRReservationReportsSharedInputBudget() async throws {
     let server = try HTTPFixtureServer(.persistent, body: dvrTransport())
     defer { server.stop() }

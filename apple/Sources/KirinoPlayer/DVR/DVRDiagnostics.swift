@@ -8,8 +8,8 @@ public enum DVROperation: Sendable, Equatable {
 }
 public enum DVRFailureStage: Sendable, Equatable {
   case configuration, nativeCreate, captureAttach, snapshot, snapshotCopy, resolve, bindSource, feed
-  case historyPacket, historyGap, readerCreate, recordPrecondition, recordAttach, recordBind,
-    recordCreate
+  case historyPacket, historyGap, readerCreate, readerRead, recordPrecondition, recordAttach,
+    recordBind, recordCreate
   case exportCreate, reserve, finish, clear, returnToLive, position, write, cache
   case entryPrepare, entryCommit, entryRestore, restart
   case unknownNative(UInt32)
@@ -288,7 +288,9 @@ public struct DVRFailure: Error, Sendable, Equatable {
       case Int32(KIRINO_NO_MEMORY.rawValue): return .noMemory
       case Int32(KIRINO_CANCELLED.rawValue): return .cancelled
       case Int32(KIRINO_INVALID_DATA.rawValue): return .invalidOperation
-      case Int32(KIRINO_OK.rawValue): return reason == nil ? .unavailable : .rejected
+      case Int32(KIRINO_OK.rawValue):
+        if reason == DVRReason(KIRINO_DVR_LIMIT) { return .limit }
+        return reason == nil ? .unavailable : .rejected
       default: return .unavailable
       }
     }
@@ -303,12 +305,28 @@ public struct DVRFailure: Error, Sendable, Equatable {
   }
   static func rejected(
     _ reason: DVRReason, operation: DVROperation, stage: DVRFailureStage,
-    status: DVRStatus? = nil
+    status: DVRStatus? = nil, history: DVRHistoryEnd? = nil,
+    nativeStatus: Int32 = 0
   ) -> Self {
-    .init(
+    let matchingHistory =
+      history
+      ?? status.flatMap { status -> DVRHistoryEnd? in
+        guard let end = status.lastHistoryEnd, end.dvrID == status.dvrID,
+          end.receptionID == (status.receptionID ?? 0),
+          end.connectionRevision == (status.connectionRevision ?? 0)
+        else { return nil }
+        return end
+      }
+    var failureStatus = nativeStatus
+    var resource: DVRResourceFailure?
+    if case .failure(let detail) = matchingHistory?.cause, detail.reason == reason {
+      failureStatus = detail.nativeStatus
+      resource = detail.resource
+    }
+    return .init(
       context: .init(
         operation: operation, stage: stage,
-        cause: .native(status: Int32(KIRINO_OK.rawValue), reason: reason), status: status))
+        cause: .native(status: failureStatus, reason: reason), status: status, resource: resource))
   }
   static func cancelled(operation: DVROperation, stage: DVRFailureStage, status: DVRStatus? = nil)
     -> Self

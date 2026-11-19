@@ -3131,8 +3131,12 @@ public actor PlaybackSession {
         kirino_dvr_window(initial.scope.handle, &window), operation: .returnToLive,
         stage: .returnToLive)
       if window.state == KIRINO_DVR_SEALED {
+        let status = await initial.owner.status()
+        try checkDVRReturn(id, operation: operation)
         throw DVRFailure.rejected(
-          DVRReason(window.reason), operation: .returnToLive, stage: .returnToLive)
+          DVRReason(window.reason), operation: .returnToLive,
+          stage: .returnToLive,
+          status: status.dvrID == initial.requested.native.dvr_id ? status : nil)
       }
       guard audioIntent.requested != .disabled || videoIntent.requested != .disabled else {
         throw DVRFailure.rejected(
@@ -3225,8 +3229,12 @@ public actor PlaybackSession {
           kirino_dvr_live_edge(payload.scope.handle, &selection, &edge, nil),
           operation: .returnToLive, stage: .returnToLive)
         guard edge.reason == KIRINO_DVR_AVAILABLE else {
+          let status = await payload.owner.status()
+          try checkDVRReturn(id, operation: operation)
           throw DVRFailure.rejected(
-            DVRReason(edge.reason), operation: .returnToLive, stage: .returnToLive)
+            DVRReason(edge.reason), operation: .returnToLive,
+            stage: .returnToLive,
+            status: status.dvrID == payload.requested.native.dvr_id ? status : nil)
         }
         let tolerance = DVRReturnPolicy.tolerance(
           videoDuration: selection.has_video ? receipt.identity?.duration.cmTime : nil)
@@ -3258,8 +3266,12 @@ public actor PlaybackSession {
               KirinoTime(value: tolerance, timescale: 90000, epoch: 0, valid: true), &edge, nil),
             operation: .returnToLive, stage: .returnToLive)
           guard edge.reason == KIRINO_DVR_AVAILABLE else {
+            let status = await payload.owner.status()
+            try checkDVRReturn(id, operation: operation)
             throw DVRFailure.rejected(
-              DVRReason(edge.reason), operation: .returnToLive, stage: .returnToLive)
+              DVRReason(edge.reason), operation: .returnToLive,
+              stage: .returnToLive,
+              status: status.dvrID == payload.requested.native.dvr_id ? status : nil)
           }
           if edge.completed {
             finishDVRReturn(id, mode: mode, requested: requested, actual: current)

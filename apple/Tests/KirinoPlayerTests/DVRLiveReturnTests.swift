@@ -7,6 +7,60 @@ import XCTest
 @testable import KirinoPlayer
 
 final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
+  func testCatchUpReportsTheHistoryIndexLimit() async throws {
+    let h = try await DVRPlaybackHarness(indexEntries: 512)
+    addTeardownBlock {
+      await h.session.stop()
+      _ = await h.dvr.cancel()
+      h.server.stop()
+    }
+    try await h.session.play()
+    let deadline = ContinuousClock.now + .seconds(3)
+    while await h.session.presentationInformation().identity == nil, ContinuousClock.now < deadline
+    {
+      await Task.yield()
+    }
+    _ = try await h.session.enterDVR(h.dvr)
+    let candidate = await h.dvr.native
+    let scope = try XCTUnwrap(candidate)
+    for n in 1...20 {
+      let state = scope.statusValue()
+      if state.window.state == KIRINO_DVR_SEALED { break }
+      let data = dvrShiftedTimestamps(h.data, ticks: UInt64(n) * 900000)
+      h.server.sendLive(data)
+      let received = ContinuousClock.now + .seconds(2)
+      while scope.statusValue().window.accepted_end < state.window.accepted_end
+        + UInt64(data.count),
+        scope.statusValue().window.state != KIRINO_DVR_SEALED, ContinuousClock.now < received
+      {
+        try await Task.sleep(for: .milliseconds(1))
+      }
+      XCTAssertTrue(
+        scope.statusValue().window.accepted_end >= state.window.accepted_end + UInt64(data.count)
+          || scope.statusValue().window.state == KIRINO_DVR_SEALED)
+    }
+    let state = await h.dvr.status()
+    XCTAssertEqual(state.window, .sealed)
+    guard case .failure(let native) = state.lastHistoryEnd?.cause else {
+      return XCTFail("Expected a retained history failure")
+    }
+    XCTAssertEqual(native.resource?.kind, .index)
+    do {
+      _ = try await h.session.returnToLive(mode: .catchUp(rate: 2))
+      XCTFail("Sealed history accepted catch-up")
+    } catch PlaybackFailure.dvr(let failure) {
+      XCTAssertEqual(failure.kind, .limit)
+      XCTAssertEqual(
+        failure.context.cause,
+        .native(status: Int32(KIRINO_LIMIT.rawValue), reason: DVRReason(KIRINO_DVR_LIMIT)))
+      XCTAssertEqual(failure.context.resource, native.resource)
+      XCTAssertEqual(failure.context.status?.dvrID, state.dvrID)
+      XCTAssertEqual(failure.context.stage, .returnToLive)
+    }
+    let returned = try await h.session.returnToLive(mode: .immediate)
+    XCTAssertEqual(returned.reason, .jumped)
+    inputAssertEqual(await h.session.state, .playing)
+  }
   func testCatchUpKeepsCurrentWorkerAndUsesPresentationInsteadOfEnqueue() async throws {
     try await checkCatchUp(outputFlush: false)
   }

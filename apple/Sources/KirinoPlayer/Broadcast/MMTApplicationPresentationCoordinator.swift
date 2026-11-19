@@ -49,7 +49,8 @@ actor MMTApplicationPresentationCoordinator {
   func subscribe() throws -> MMTApplicationPresentationIteratorLease {
     guard mailboxes.count < limits.maxSubscriptions else { throw MMTApplicationDataError.limited }
     let id = UUID()
-    let mailbox = MMTApplicationPresentationMailbox(capacity: limits.maxDeliveries)
+    let mailbox = MMTApplicationPresentationMailbox(
+      capacity: limits.maxDeliveries, byteCapacity: limits.maxControlBytes)
     mailbox.enqueue(.baseline(current), baseline: current)
     if closed { mailbox.close(drain: true) } else { mailboxes[id] = mailbox }
     return .init(mailbox) { [weak self] in Task { await self?.unsubscribe(id) } }
@@ -342,13 +343,39 @@ actor MMTApplicationPresentationCoordinator {
         reason: ProgramProjectionReason(rawValue: view.reason.rawValue) ?? .noEvidence)
       return
     }
+    var apps: [UInt64: [MMTApplication]] = [:]
+    var directories: [UInt64: [MMTApplicationDirectory]] = [:]
+    var devices: [UInt64: [MMTApplicationLayoutDevice]] = [:]
+    func state(_ value: KirinoMMTApplicationStateView, projected: Bool = false)
+      -> MMTApplicationPresentationState
+    {
+      let ait = value.receipt.ait_incarnation
+      if apps[ait] == nil {
+        apps[ait] = nativeValues(value.applications, value.application_count).map {
+          MMTApplication($0, recording: recording)
+        }
+      }
+      let directory = value.directories?.pointee.scope.directory_incarnation ?? 0
+      if directories[directory] == nil {
+        directories[directory] = nativeValues(value.directories, value.directory_count).map {
+          MMTApplicationDirectory($0, presentationEpoch: view.presentation_epoch)
+        }
+      }
+      let layout = value.layout?.pointee.incarnation ?? 0
+      if let l = value.layout?.pointee, devices[layout] == nil {
+        devices[layout] = nativeValues(l.devices, l.device_count).map(
+          MMTApplicationLayoutDevice.init)
+      }
+      return .init(
+        native: value, observation: view.observation, presentationEpoch: view.presentation_epoch,
+        recording: recording, applications: apps[ait], directories: directories[directory],
+        layoutDevices: devices[layout], projection: projected ? view : nil)
+    }
     var frame = MMTApplicationPresentationFrame(
       epoch: view.presentation_epoch,
       receiverSequence: view.receiver_sequence, utcLowerMicroseconds: view.utc_lower.value,
-      paused: final ? false : position.paused,
-      latestState: .init(
-        native: view.application, observation: view.observation,
-        presentationEpoch: view.presentation_epoch, recording: recording, projection: view))
+      paused: final ? false : position.paused, latestState: state(view.application, projected: true)
+    )
     frame.evictedThrough = view.evicted_through
     frame.projection = p
     frame.projectedSequence = view.state_sequence
@@ -368,9 +395,7 @@ actor MMTApplicationPresentationCoordinator {
         frame.states.append(
           .init(
             sequence: change.sequence, activationMicroseconds: activation, kind: kind,
-            state: .init(
-              native: change.state, observation: view.observation,
-              presentationEpoch: view.presentation_epoch, recording: recording)))
+            state: state(change.state)))
       case KIRINO_MMT_APPLICATION_EVENT:
         guard let event = change.event?.pointee, event.receipt.incarnation > selectionFloor,
           selection.generalTags.contains(event.receipt.tag),

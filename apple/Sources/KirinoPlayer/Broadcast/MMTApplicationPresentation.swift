@@ -66,11 +66,15 @@ public struct MMTApplicationLayout: Sendable {
   public let backgroundColorRGB: UInt32?
   public let presentationState: ProgramProjectionState
   public let selectedLayoutNumber, selectedDeviceID, selectedRegionNumber: UInt8?
-  init(_ v: KirinoMMTApplicationLayoutView, projection: KirinoMMTApplicationProjectionView? = nil) {
+  init(
+    _ v: KirinoMMTApplicationLayoutView, devices: [MMTApplicationLayoutDevice]? = nil,
+    projection: KirinoMMTApplicationProjectionView? = nil
+  ) {
     wireVersion = v.wire_version
     incarnation = v.incarnation
     completionSourceOffset = v.completion_offset
-    devices = nativeValues(v.devices, v.device_count).map(MMTApplicationLayoutDevice.init)
+    self.devices =
+      devices ?? nativeValues(v.devices, v.device_count).map(MMTApplicationLayoutDevice.init)
     backgroundColorRGB = v.has_background_color ? v.background_color_rgb : nil
     presentationState =
       projection.map { ProgramProjectionState(rawValue: $0.layout_state.rawValue) ?? .unknown }
@@ -115,7 +119,9 @@ public struct MMTApplicationPresentationState: Sendable {
   }
   init(
     native v: KirinoMMTApplicationStateView, observation: KirinoObservationID,
-    presentationEpoch: UInt64, recording: Bool,
+    presentationEpoch: UInt64, recording: Bool, applications: [MMTApplication]? = nil,
+    directories: [MMTApplicationDirectory]? = nil,
+    layoutDevices: [MMTApplicationLayoutDevice]? = nil,
     projection: KirinoMMTApplicationProjectionView? = nil
   ) {
     status = v.has_ait ? .available : .pending
@@ -128,13 +134,18 @@ public struct MMTApplicationPresentationState: Sendable {
       v.has_ait
       ? .init(
         receipt: .init(native: v.receipt, presentationEpoch: presentationEpoch),
-        applications: nativeValues(v.applications, v.application_count).map {
-          MMTApplication($0, recording: recording)
-        }) : nil
-    directories = nativeValues(v.directories, v.directory_count).map {
-      MMTApplicationDirectory($0, presentationEpoch: presentationEpoch)
+        applications: applications
+          ?? nativeValues(v.applications, v.application_count).map {
+            MMTApplication($0, recording: recording)
+          }) : nil
+    self.directories =
+      directories
+      ?? nativeValues(v.directories, v.directory_count).map {
+        MMTApplicationDirectory($0, presentationEpoch: presentationEpoch)
+      }
+    layout = v.layout.map {
+      MMTApplicationLayout($0.pointee, devices: layoutDevices, projection: projection)
     }
-    layout = v.layout.map { MMTApplicationLayout($0.pointee, projection: projection) }
     resourceError =
       v.resource_status == KIRINO_OK ? nil : MMTApplicationDataError(v.resource_status)
   }

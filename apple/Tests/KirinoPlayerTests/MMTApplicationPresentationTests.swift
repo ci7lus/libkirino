@@ -259,4 +259,19 @@ final class MMTApplicationPresentationTests: XCTestCase, @unchecked Sendable {
     await coordinator.close()
   }
 
+  func testMailboxByteLimitReportsGapAndLimitedBaseline() async throws {
+    let mailbox = MMTApplicationPresentationMailbox(capacity: 64, byteCapacity: 1)
+    let baseline = state(1)
+    mailbox.enqueue(.baseline(baseline), baseline: baseline)
+    guard case .gap(.queueOverflow) = try await mailbox.next() else {
+      return XCTFail("Expected byte-budget gap")
+    }
+    guard case .baseline(let limited) = try await mailbox.next() else {
+      return XCTFail("Expected limited baseline")
+    }
+    XCTAssertEqual(limited.reason, .limit)
+    XCTAssertNil(limited.ait)
+    mailbox.close()
+  }
+
 }

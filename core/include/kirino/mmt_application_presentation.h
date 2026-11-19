@@ -73,6 +73,12 @@ KirinoStatus kirino_mmt_application_event_timing(const KirinoMMTApplicationProje
                                                  const KirinoMMTApplicationSignalReceipt *,
                                                  bool has_reference, uint8_t reference_tag,
                                                  KirinoMMTApplicationEventTimingView *);
+/* Maps a raw NPT using the reference valid at this presentation. A caller
+ * retaining an already accepted event must separately preserve its receipt,
+ * route and activation bound; this does not authenticate a new event. */
+KirinoStatus kirino_mmt_application_npt_time(const KirinoMMTApplicationProjection *,
+                                             uint8_t reference_tag, uint64_t npt,
+                                             KirinoMMTApplicationEventTimingView *);
 #ifdef __cplusplus
 }
 #endif

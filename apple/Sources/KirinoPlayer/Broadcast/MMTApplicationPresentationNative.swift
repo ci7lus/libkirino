@@ -68,6 +68,16 @@ struct MMTApplicationPresentationEventCandidate: Sendable {
   let unsupported: MMTApplicationUnsupportedSignal.Reason?
   var sequence: UInt64 { payload.receipt.incarnation }
 }
+struct MMTApplicationPresentationViewerCandidate: Sendable {
+  let sequence: UInt64
+  let activationMicroseconds: Int64
+  let value: MMTViewerParticipation
+}
+struct MMTApplicationPresentationUnsupportedCandidate: Sendable {
+  let sequence: UInt64
+  let activationMicroseconds: Int64
+  let value: MMTApplicationUnsupportedSignal
+}
 struct MMTApplicationPresentationFrame: Sendable {
   let epoch: UInt64
   let receiverSequence: UInt64
@@ -78,7 +88,7 @@ struct MMTApplicationPresentationFrame: Sendable {
   var events: [MMTApplicationPresentationEventCandidate] = []
   var evictedThrough: UInt64 = 0
   var projectedSequence: UInt64 = 0
-  var viewers: [(UInt64, MMTViewerParticipation)] = []
-  var unsupported: [(UInt64, MMTApplicationUnsupportedSignal)] = []
+  var viewers: [MMTApplicationPresentationViewerCandidate] = []
+  var unsupported: [MMTApplicationPresentationUnsupportedCandidate] = []
   var projection: MMTApplicationNativeProjection?
 }

@@ -32,6 +32,7 @@ struct KirinoMMTApplicationProjection {
   std::vector<KirinoMMTApplicationProjectedChangeView> changes;
   std::vector<KirinoMMTApplicationNPTReferenceView> npt_references;
   ~KirinoMMTApplicationProjection();
+  void npt_time(uint8_t, uint64_t, KirinoMMTApplicationEventTimingView &) const;
   void timing(const KirinoMMTApplicationSignalReceipt &, bool, uint8_t,
               KirinoMMTApplicationEventTimingView &) const;
 };

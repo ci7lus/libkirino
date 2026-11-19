@@ -209,6 +209,17 @@ void projection_uses_presented_mpu_and_conservative_time(
       CHECK_EQ(timing.due, (entry.change.event->message_version & 1) == 0);
     }
   }
+  KirinoMMTApplicationEventTimingView queued{};
+  CHECK_EQ(kirino_mmt_application_npt_time(out, 41, (uint64_t(10) << 32) | 0x40000000, &queued),
+           KIRINO_OK);
+  if (reference_scale != 3)
+    CHECK_EQ(queued.support_status, KIRINO_UNSUPPORTED);
+  else if (reference_leap)
+    CHECK_EQ(queued.state, KIRINO_PROJECTION_UNKNOWN);
+  else {
+    CHECK_EQ(queued.state, KIRINO_PROJECTION_KNOWN);
+    CHECK(queued.due);
+  }
   CHECK_EQ(events, history_overflow ? 62u : 2u);
   kirino_mmt_application_projection_release(out);
   h.feed(f::signal(app_mpt(10, 2), mpt_packet, 93));

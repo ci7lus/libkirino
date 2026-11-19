@@ -344,29 +344,41 @@ void KirinoMMTApplicationProjection::timing(const KirinoMMTApplicationSignalRece
   if (wire.time_mode == 2) {
     if (!has_reference)
       return;
-    const KirinoMMTApplicationNPTReferenceView *reference = nullptr;
-    for (const auto &entry : npt_references)
-      if (entry.receipt.tag == tag)
-        reference = &entry;
-    if (!reference)
-      return;
-    out.support_status = reference->support_status;
-    if (out.support_status != KIRINO_OK ||
-        reference->leap_indicator != evidence->point.value.mmt.leap_indicator)
-      return;
-    const auto delta = std::bit_cast<int64_t>(wire.time_value - reference->npt);
-    const int64_t era = reference->utc >> 63 ? 0 : 1;
-    const __int128 fixed =
-        __int128(reference->utc) + (__int128(era) << 64) + delta - (__int128(2208988800) << 32);
-    const __int128 scaled = fixed * 1000000;
-    const __int128 target =
-        scaled / (__int128(1) << 32) + (scaled > 0 && (scaled & 0xffffffff) != 0);
-    if (target > INT64_MAX || target < INT64_MIN) {
-      out.support_status = KIRINO_UNSUPPORTED;
-      return;
-    }
-    out.target_utc_upper = kirino::timing::micros(int64_t(target));
+    npt_time(tag, wire.time_value, out);
+    return;
   }
+  out.state = KIRINO_PROJECTION_KNOWN;
+  out.reason = KIRINO_PROJECTION_NO_REASON;
+  out.due = out.target_utc_upper.value <= view.utc_lower.value;
+}
+
+void KirinoMMTApplicationProjection::npt_time(uint8_t tag, uint64_t npt,
+                                              KirinoMMTApplicationEventTimingView &out) const {
+  out = {};
+  out.reason = KIRINO_PROJECTION_NO_EVIDENCE;
+  if (view.state != KIRINO_PROJECTION_KNOWN || !evidence)
+    return;
+  const KirinoMMTApplicationNPTReferenceView *reference = nullptr;
+  for (const auto &entry : npt_references)
+    if (entry.receipt.tag == tag)
+      reference = &entry;
+  if (!reference)
+    return;
+  out.support_status = reference->support_status;
+  if (out.support_status != KIRINO_OK ||
+      reference->leap_indicator != evidence->point.value.mmt.leap_indicator)
+    return;
+  const auto delta = std::bit_cast<int64_t>(npt - reference->npt);
+  const int64_t era = reference->utc >> 63 ? 0 : 1;
+  const __int128 fixed =
+      __int128(reference->utc) + (__int128(era) << 64) + delta - (__int128(2208988800) << 32);
+  const __int128 scaled = fixed * 1000000;
+  const __int128 target = scaled / (__int128(1) << 32) + (scaled > 0 && (scaled & 0xffffffff) != 0);
+  if (target > INT64_MAX || target < INT64_MIN) {
+    out.support_status = KIRINO_UNSUPPORTED;
+    return;
+  }
+  out.target_utc_upper = kirino::timing::micros(int64_t(target));
   out.state = KIRINO_PROJECTION_KNOWN;
   out.reason = KIRINO_PROJECTION_NO_REASON;
   out.due = out.target_utc_upper.value <= view.utc_lower.value;

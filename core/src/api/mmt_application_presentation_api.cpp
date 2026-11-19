@@ -92,4 +92,15 @@ KirinoStatus kirino_mmt_application_event_timing(const KirinoMMTApplicationProje
   p->timing(*receipt, has_reference, reference_tag, *out);
   return KIRINO_OK;
 }
+
+KirinoStatus kirino_mmt_application_npt_time(const KirinoMMTApplicationProjection *p, uint8_t tag,
+                                             uint64_t npt,
+                                             KirinoMMTApplicationEventTimingView *out) {
+  if (out)
+    *out = {};
+  if (!p || !out)
+    return KIRINO_INVALID_DATA;
+  p->npt_time(tag, npt, *out);
+  return KIRINO_OK;
+}
 }

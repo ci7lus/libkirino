@@ -250,6 +250,7 @@ public final class MMTApplicationPresentationObservation: AsyncSequence, @unchec
   public func makeAsyncIterator() -> AsyncIterator { .init(observation: self) }
   let id: UUID
   private let receptionLock = NSLock()
+  private var transition: Task<Void, Never>?
   private var receptionStorage: MMTApplicationReception
   var reception: MMTApplicationReception { receptionLock.withLock { receptionStorage } }
   private let limits: MMTApplicationPresentationLimits
@@ -293,13 +294,22 @@ public final class MMTApplicationPresentationObservation: AsyncSequence, @unchec
         return old
       }
       previous.finish()
-      Task { [coordinator] in await coordinator.resetPresentation(epoch: epoch, reception: next) }
+      receptionLock.withLock {
+        let previous = transition
+        let coordinator = coordinator
+        transition = Task {
+          await previous?.value
+          await coordinator.resetPresentation(epoch: epoch, reception: next)
+        }
+      }
     } catch { finish(.limited) }
   }
   func endPresentation() {
-    Task { [coordinator, lifetime] in
-      await coordinator.endPresentation()
-      lifetime.end()
+    let epoch = lifetime.presentationEpoch
+    let transition = receptionLock.withLock { transition }
+    Task { [coordinator] in
+      await transition?.value
+      await coordinator.endPresentation(expectedEpoch: epoch)
     }
   }
   public func setEventSelection(_ selection: MMTApplicationEventSelection) async throws {

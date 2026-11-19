@@ -12,15 +12,25 @@ final class MMTApplicationRecordingTests: XCTestCase, @unchecked Sendable {
     let o = KirinoObservationID(source: .init(value: 1), acquisition_epoch: epoch)
     v.service = .init(source: o.source, value: 1)
     v.has_ait = true
+    v.has_route = true
+    v.route.flow_generation = 1
+    v.route.event_route_count = 1
+    v.route.event_routes.0 = .init(tag: 40, packet: 0xff10)
     v.receipt = .init(
       collector_id: 1, request_revision: epoch, observation: o, service: v.service,
       ait_incarnation: version, wire_version: UInt8(version), completion_offset: 1)
     return .init(native: v, observation: o, presentationEpoch: epoch, recording: true)
   }
-  private func event(_ id: UInt64, target: Int64) -> MMTApplicationPresentationEventCandidate {
+  private func event(_ id: UInt64, target: Int64, epoch: UInt64 = 1)
+    -> MMTApplicationPresentationEventCandidate
+  {
     var v = KirinoMMTApplicationEventView()
     v.receipt.incarnation = id
     v.receipt.tag = 40
+    v.receipt.observation = .init(source: .init(value: 1), acquisition_epoch: epoch)
+    v.receipt.service = .init(source: .init(value: 1), value: 1)
+    v.receipt.route_generation = 1
+    v.receipt.source_packet = 0xff10
     return .init(
       payload: .init(v), activationMicroseconds: target, targetMicroseconds: target,
       unsupported: nil)
@@ -83,7 +93,10 @@ final class MMTApplicationRecordingTests: XCTestCase, @unchecked Sendable {
         epoch: 2, receiverSequence: 4, utcLowerMicroseconds: 20,
         latestState: b,
         states: [.init(sequence: 1, activationMicroseconds: 18, kind: .ait, state: b)],
-        events: [event(2, target: 19), event(3, target: 20), event(4, target: 22)]))
+        events: [
+          event(2, target: 19, epoch: 2), event(3, target: 20, epoch: 2),
+          event(4, target: 22, epoch: 2),
+        ]))
     _ = try await lease.mailbox.next()
     guard case .event(let current) = try await lease.mailbox.next() else {
       return XCTFail("Expected landing event")

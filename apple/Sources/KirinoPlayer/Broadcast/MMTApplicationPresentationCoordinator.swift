@@ -10,10 +10,14 @@ actor MMTApplicationPresentationCoordinator {
   private let clock: (@Sendable (Bool) async -> MMTApplicationPresentationClock?)?
   private var task: Task<Void, Never>?
   private var closed = false
+  private var lifecycleRevision: UInt64 = 0
   private var mailboxes: [UUID: MMTApplicationPresentationMailbox] = [:]
   private var current = MMTApplicationPresentationState.pending(epoch: 1)
   private var projection: MMTApplicationNativeProjection?
   private var selection = MMTApplicationEventSelection()
+  private var eventScope: MMTApplicationRoute?
+  private var eventScopeKnown = false
+  private var eventScopeFloor: UInt64 = 0
   private var acknowledgedSequence: UInt64 = 0
   private var receiverSequence: UInt64 = 0, selectionFloor: UInt64 = 0, stateFloor: UInt64 = 0,
     signalFloor: UInt64 = 0
@@ -57,6 +61,7 @@ actor MMTApplicationPresentationCoordinator {
   }
   private func unsubscribe(_ id: UUID) { mailboxes.removeValue(forKey: id)?.close() }
   func close(_ error: MMTApplicationDataError? = nil, drain: Bool = false) {
+    lifecycleRevision &+= 1
     closed = true
     task?.cancel()
     task = nil
@@ -67,6 +72,8 @@ actor MMTApplicationPresentationCoordinator {
     if !drain { projection = nil }
   }
   func resetPresentation(epoch: UInt64, reception: MMTApplicationReception? = nil) {
+    guard lifetime?.canRead != false else { return }
+    lifecycleRevision &+= 1
     if let reception { self.reception = reception }
     closed = false
     projection = nil
@@ -78,12 +85,22 @@ actor MMTApplicationPresentationCoordinator {
     acknowledgedSequence = 0
     acquisition = nil
     firstUTC = nil
+    eventScope = nil
+    eventScopeKnown = false
+    eventScopeFloor = 0
     reset(.presentationChanged, baseline: .pending(epoch: epoch))
     start()
   }
-  func endPresentation() async {
+  func endPresentation(expectedEpoch: UInt64? = nil) async {
+    let scope = current.presentationEpoch
+    let revision = lifecycleRevision
+    guard !closed, expectedEpoch == nil || expectedEpoch == scope,
+      lifetime?.matches(scope) != false
+    else { return }
     await poll(final: true)
-    lifetime?.end()
+    guard !closed, revision == lifecycleRevision, scope == current.presentationEpoch,
+      lifetime?.end(ifEpoch: scope) != false
+    else { return }
     close(drain: true)
   }
   func setEventSelection(_ value: MMTApplicationEventSelection) throws {
@@ -126,6 +143,8 @@ actor MMTApplicationPresentationCoordinator {
   private enum Action {
     case state(MMTApplicationPresentationStateCandidate)
     case event(MMTApplicationPresentationEventCandidate)
+    case viewer(MMTApplicationPresentationViewerCandidate)
+    case unsupported(MMTApplicationPresentationUnsupportedCandidate)
     var key: (Int64, Int, UInt64) {
       switch self {
       case .state(let v): (v.activationMicroseconds, 0, v.sequence)
@@ -134,6 +153,8 @@ actor MMTApplicationPresentationCoordinator {
           max(v.activationMicroseconds, v.targetMicroseconds ?? v.activationMicroseconds), 1,
           v.sequence
         )
+      case .viewer(let v): (v.activationMicroseconds, 1, v.sequence)
+      case .unsupported(let v): (v.activationMicroseconds, 1, v.sequence)
       }
     }
   }
@@ -147,6 +168,9 @@ actor MMTApplicationPresentationCoordinator {
       acknowledgedSequence = 0
       acquisition = nil
       firstUTC = nil
+      eventScope = nil
+      eventScopeKnown = false
+      eventScopeFloor = 0
       reset(.presentationChanged, baseline: .pending(epoch: frame.epoch))
     }
     if let observation = frame.latestState?.observation {
@@ -154,6 +178,9 @@ actor MMTApplicationPresentationCoordinator {
         projection = nil
         stateFloor = 0
         signalFloor = 0
+        eventScope = nil
+        eventScopeKnown = false
+        eventScopeFloor = 0
         reset(.acquisitionChanged, baseline: .pending(epoch: frame.epoch))
       }
       acquisition = observation
@@ -168,10 +195,15 @@ actor MMTApplicationPresentationCoordinator {
     receiverSequence = max(receiverSequence, frame.receiverSequence)
     if let p = frame.projection { projection = p }
     for event in frame.events
-    where event.sequence > selectionFloor
+    where event.sequence > max(selectionFloor, eventScopeFloor)
       && selection.generalTags.contains(event.payload.receipt.tag)
       && !fired.contains(event.sequence)
     {
+      let receipt = event.payload.receipt
+      guard
+        belongs(receipt, to: current) || frame.latestState.map({ belongs(receipt, to: $0) }) == true
+          || frame.states.contains(where: { belongs(receipt, to: $0.state) })
+      else { continue }
       pending[event.sequence] = event
     }
     if pending.count > limits.maxPendingEvents {
@@ -190,6 +222,14 @@ actor MMTApplicationPresentationCoordinator {
         guard let target = v.targetMicroseconds else { return false }
         return max(target, v.activationMicroseconds) <= frame.utcLowerMicroseconds
       }.map(Action.event)
+      actions += frame.viewers.filter {
+        $0.sequence > signalFloor && $0.activationMicroseconds <= frame.utcLowerMicroseconds
+          && $0.activationMicroseconds >= (firstUTC ?? .min)
+      }.map(Action.viewer)
+      actions += frame.unsupported.filter {
+        $0.sequence > signalFloor && $0.activationMicroseconds <= frame.utcLowerMicroseconds
+          && $0.activationMicroseconds >= (firstUTC ?? .min)
+      }.map(Action.unsupported)
     }
     actions.sort { $0.key < $1.key }
     for action in actions {
@@ -198,11 +238,18 @@ actor MMTApplicationPresentationCoordinator {
         stateFloor = max(stateFloor, v.sequence)
         let next = signature(v.state)
         if next != stateSignature {
+          advanceEventScope(v.state, sequence: v.sequence)
           current = v.state
           stateSignature = next
           emit(.changes([.init(kind: v.kind, sequence: v.sequence, state: current)]))
         }
       case .event(let v):
+        guard v.sequence > eventScopeFloor, pending[v.sequence] != nil,
+          belongs(v.payload.receipt, to: current)
+        else {
+          pending.removeValue(forKey: v.sequence)
+          continue
+        }
         if let firstUTC, let target = v.targetMicroseconds,
           max(target, v.activationMicroseconds) < firstUTC
         {
@@ -223,22 +270,19 @@ actor MMTApplicationPresentationCoordinator {
         }
         pending.removeValue(forKey: v.sequence)
         fired.insert(v.sequence)
+      case .viewer(let v):
+        signalFloor = max(signalFloor, v.sequence)
+        if belongs(v.value.signal.native, to: current) { emit(.viewerParticipation(v.value)) }
+      case .unsupported(let v):
+        signalFloor = max(signalFloor, v.sequence)
+        if belongs(v.value.signal.native, to: current) { emit(.unsupported(v.value)) }
       }
     }
     if let latest = frame.latestState, signature(latest) != stateSignature {
+      advanceEventScope(latest, sequence: frame.projectedSequence)
       current = latest
       stateSignature = signature(latest)
       emit(.changes([.init(kind: .layout, sequence: stateFloor, state: current)]))
-    }
-    if !frame.paused {
-      for (sequence, viewer) in frame.viewers where sequence > signalFloor {
-        emit(.viewerParticipation(viewer))
-      }
-      for (sequence, unsupported) in frame.unsupported where sequence > signalFloor {
-        emit(.unsupported(unsupported))
-      }
-      signalFloor = max(
-        signalFloor, frame.viewers.map(\.0).max() ?? 0, frame.unsupported.map(\.0).max() ?? 0)
     }
     acknowledgedSequence = max(
       acknowledgedSequence, frame.projectedSequence,
@@ -246,6 +290,35 @@ actor MMTApplicationPresentationCoordinator {
       signalFloor)
     // Only retained journal entries can be encountered again.
     fired = fired.filter { $0 > frame.evictedThrough }
+  }
+  private func advanceEventScope(_ state: MMTApplicationPresentationState, sequence: UInt64) {
+    let same: Bool
+    if let old = eventScope, let next = state.route {
+      same =
+        old.context == next.context && old.flowGeneration == next.flowGeneration
+        && old.aitPacketID == next.aitPacketID && old.eventRoutes == next.eventRoutes
+    } else {
+      same = eventScope == nil && state.route == nil
+    }
+    if !eventScopeKnown || !same { eventScopeFloor = max(eventScopeFloor, sequence) }
+    eventScope = state.route
+    eventScopeKnown = true
+    pending = pending.filter {
+      $0.key > eventScopeFloor && belongs($0.value.payload.receipt, to: state)
+    }
+  }
+  private func belongs(
+    _ receipt: KirinoMMTApplicationSignalReceipt, to state: MMTApplicationPresentationState
+  ) -> Bool {
+    guard let route = state.route,
+      AcquisitionIdentity(receipt.observation) == state.observation,
+      PlaybackServiceID(receipt.service) == state.service,
+      receipt.route_generation == route.flowGeneration,
+      MMTContext(receipt.context) == route.context
+    else { return false }
+    return route.eventRoutes.contains {
+      $0.tag == receipt.tag && $0.packetID == receipt.source_packet
+    }
   }
   func isCurrent(_ receipt: MMTApplicationReceipt) -> Bool {
     guard !closed || lifetime?.atEnd == true,
@@ -419,27 +492,41 @@ actor MMTApplicationPresentationCoordinator {
       case KIRINO_MMT_APPLICATION_VIEWER_PARTICIPATION:
         if change.sequence > signalFloor, let v = change.viewer?.pointee {
           frame.viewers.append(
-            (
-              change.sequence,
-              .init(
+            .init(
+              sequence: change.sequence, activationMicroseconds: activation,
+              value: .init(
                 signal: .init(native: v.receipt, presentationEpoch: view.presentation_epoch),
-                dataEventID: v.data_event_id, groupID: v.group_id)
-            ))
+                dataEventID: v.data_event_id, groupID: v.group_id)))
         }
       case KIRINO_MMT_APPLICATION_NPT_REFERENCE:
         if change.sequence > signalFloor, let v = change.npt_reference?.pointee,
           v.support_status == KIRINO_UNSUPPORTED
         {
           frame.unsupported.append(
-            (
-              change.sequence,
-              .init(
+            .init(
+              sequence: change.sequence, activationMicroseconds: activation,
+              value: .init(
                 signal: .init(native: v.receipt, presentationEpoch: view.presentation_epoch),
-                reason: .nptScale(v.scale), rawTime: v.npt)
-            ))
+                reason: .nptScale(v.scale), rawTime: v.npt)))
         }
       default: break
       }
+    }
+    let updatedEvents = Set(frame.events.map(\.sequence))
+    // The Swift queue owns accepted payloads even after journal eviction.
+    // Recompute NPT from the reference valid at every presented point.
+    for event in pending.values
+    where event.payload.timeMode == 2 && !updatedEvents.contains(event.sequence) {
+      var timing = KirinoMMTApplicationEventTimingView()
+      if let tag = selection.nptReferenceTag {
+        _ = kirino_mmt_application_npt_time(p.handle, tag, event.payload.timeValue, &timing)
+      }
+      frame.events.append(
+        .init(
+          payload: event.payload, activationMicroseconds: event.activationMicroseconds,
+          targetMicroseconds: timing.state == KIRINO_PROJECTION_KNOWN
+            ? timing.target_utc_upper.value : nil,
+          unsupported: timing.support_status == KIRINO_UNSUPPORTED ? .nptReference : nil))
     }
     accept(frame)
   }

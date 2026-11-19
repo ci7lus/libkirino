@@ -16,7 +16,14 @@ final class MMTApplicationPresentationLifetime: @unchecked Sendable {
       ended = false
     }
   }
-  func end() { lock.withLock { ended = true } }
+  var presentationEpoch: UInt64 { lock.withLock { epoch } }
+  func end(ifEpoch expected: UInt64) -> Bool {
+    lock.withLock {
+      guard !cancelled, epoch == expected else { return false }
+      ended = true
+      return true
+    }
+  }
   func cancel(_ error: MMTApplicationDataError? = nil) {
     lock.withLock {
       cancelled = true

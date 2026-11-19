@@ -100,6 +100,8 @@ snapshotが固定したdirectoryの次版を先読みしても、その旧版の
 EMTは一般イベント、NPT参照、視聴者参加を別種で公開します。一般イベントは即時・NPT指定を扱い、他のモードやscale 3以外の参照は未対応として生値とsupport statusを保持します。  
 非現行、CRC不正、宣言外経路、1024バイトを超えるprivate dataは受理しません。  
 `kirino_mmt_application_event_timing`ではNPT参照タグを最大1個選び、一般イベントとは別タグを使います。  
+`kirino_mmt_application_npt_time`は現在のprojectionの参照による変換です。  
+受理済みイベントを保持する利用側は、receipt、経路、受信時の適用境界を別に保ち、参照更新や提示世代変更で再評価してください。数値NPTだけでは新しいイベントの資格になりません。
 
 ## Appleの再生セッションで使う
 

@@ -14,7 +14,8 @@ constexpr size_t page_bytes = sizeof(KirinoMMTApplicationPage);
 constexpr size_t page_change_bytes = sizeof(KirinoMMTApplicationChangeView) +
                                      sizeof(std::shared_ptr<const ApplicationTable>) +
                                      sizeof(std::shared_ptr<const ApplicationDirectories>) +
-                                     sizeof(std::shared_ptr<const ApplicationLayout>);
+                                     sizeof(std::shared_ptr<const ApplicationLayout>) +
+                                     sizeof(std::shared_ptr<const ApplicationNotification>);
 constexpr size_t minimum_change_page_bytes = page_bytes + page_change_bytes;
 
 uint64_t next_collector_id() {
@@ -259,7 +260,12 @@ KirinoMMTApplicationStateView KirinoMMTApplicationData::state() const noexcept {
                   route_->dt_packet.has_value(),
                   route_->dt_packet.value_or(0),
                   dt_incarnation_,
-                  route_->document_resolution};
+                  route_->document_resolution,
+                  {},
+                  0};
+    view.route.event_route_count = route_->event_route_count;
+    for (size_t i = 0; i < route_->event_route_count; ++i)
+      view.route.event_routes[i] = {route_->event_routes[i].tag, route_->event_routes[i].packet};
   }
   if (table_) {
     view.has_ait = true;
@@ -285,16 +291,25 @@ void KirinoMMTApplicationData::evict() noexcept {
   --count_;
 }
 
-void KirinoMMTApplicationData::publish(KirinoMMTApplicationChangeKind kind) noexcept {
+void KirinoMMTApplicationData::publish(
+    KirinoMMTApplicationChangeKind kind,
+    std::shared_ptr<const ApplicationNotification> notification) noexcept {
   if (count_ == history_limit_)
     evict();
   ++sequence_;
   const auto view = state();
-  history_[(first_ + count_) % history_limit_] = {{kind, sequence_, view},
-                                                  table_,
-                                                  view.directory_count ? resources_->directories()
-                                                                       : nullptr,
-                                                  layout_};
+  KirinoMMTApplicationChangeView change{kind, sequence_, view, nullptr, nullptr, nullptr};
+  if (notification) {
+    if (kind == KIRINO_MMT_APPLICATION_EVENT)
+      change.event = &notification->event;
+    if (kind == KIRINO_MMT_APPLICATION_NPT_REFERENCE)
+      change.npt_reference = &notification->reference;
+    if (kind == KIRINO_MMT_APPLICATION_VIEWER_PARTICIPATION)
+      change.viewer = &notification->viewer;
+  }
+  history_[(first_ + count_) % history_limit_] = {
+      change, table_, view.directory_count ? resources_->directories() : nullptr, layout_,
+      std::move(notification)};
   ++count_;
 }
 
@@ -361,7 +376,8 @@ bool KirinoMMTApplicationData::on_mh_ait(const MhAit &ait) noexcept {
     if (budget_->available() < required)
       return KIRINO_LIMIT;
     const KirinoMMTApplicationReceipt receipt{
-        id_, request_, observation_, route_->service, sequence_ + 1, ait.version};
+        id_,           request_,    observation_,         route_->service,
+        sequence_ + 1, ait.version, ait.completion_offset};
     storage::RetainedLease reservation(budget_, retained);
     table_ = std::make_shared<ApplicationTable>(std::move(reservation), receipt, ait, sizes);
     return KIRINO_OK;
@@ -398,6 +414,53 @@ void KirinoMMTApplicationData::on_layout(const aribtlv::LayoutConfiguration &lay
     lose_publication(status);
   lock.unlock();
   signal_update();
+}
+
+template <class T>
+bool KirinoMMTApplicationData::receive_notification(const T &source, uint8_t tag,
+                                                    uint8_t version) noexcept {
+  std::unique_lock lock(mutex_);
+  if (!owner_ || !route_)
+    return false;
+  size_t payload = 0;
+  if constexpr (std::is_same_v<T, aribtlv::StreamEvent>)
+    payload = source.private_data.size();
+  const auto required =
+      ApplicationNotification::retained_bytes(payload) + minimum_change_page_bytes;
+  while (count_ && budget_->available() < required)
+    evict();
+  const auto status = api::boundary([&] {
+    if (budget_->available() < required)
+      return KIRINO_LIMIT;
+    KirinoMMTApplicationSignalReceipt receipt{observation_,
+                                              service_,
+                                              context_view(route_->context),
+                                              route_->flow_generation,
+                                              sequence_ + 1,
+                                              source.input_end_offset,
+                                              source.source_packet_id,
+                                              tag,
+                                              version};
+    auto notification = std::make_shared<ApplicationNotification>(budget_, source, receipt);
+    const auto kind = notification->kind;
+    publish(kind, std::move(notification));
+    return KIRINO_OK;
+  });
+  if (status != KIRINO_OK)
+    lose_publication(status);
+  lock.unlock();
+  signal_update();
+  return status == KIRINO_OK;
+}
+
+bool KirinoMMTApplicationData::on_stream_event(const aribtlv::StreamEvent &event,
+                                               uint8_t tag) noexcept {
+  return receive_notification(event, tag, event.table_version);
+}
+
+bool KirinoMMTApplicationData::on_viewer(const aribtlv::ViewerParticipationNotification &viewer,
+                                         uint8_t tag) noexcept {
+  return receive_notification(viewer, tag, viewer.version);
 }
 
 KirinoStatus KirinoMMTApplicationData::read(const KirinoMMTApplicationCursor *cursor,
@@ -456,12 +519,14 @@ KirinoStatus KirinoMMTApplicationData::read(const KirinoMMTApplicationCursor *cu
     page->tables = std::make_unique<std::shared_ptr<const ApplicationTable>[]>(count);
     page->directories = std::make_unique<std::shared_ptr<const ApplicationDirectories>[]>(count);
     page->layouts = std::make_unique<std::shared_ptr<const ApplicationLayout>[]>(count);
+    page->notifications = std::make_unique<std::shared_ptr<const ApplicationNotification>[]>(count);
     for (size_t i = 0; i < count; ++i) {
       const auto &entry = history_[(first_ + offset + i) % history_limit_];
       page->changes[i] = entry.view;
       page->tables[i] = entry.table;
       page->directories[i] = entry.directories;
       page->layouts[i] = entry.layout;
+      page->notifications[i] = entry.notification;
     }
     page->view.changes = page->changes.get();
     page->view.change_count = count;

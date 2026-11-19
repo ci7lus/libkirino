@@ -8,6 +8,53 @@
      bool operator==(const LayoutConfiguration&) const = default;
  };
  
+@@ -246,6 +247,7 @@
+ };
+ 
+ struct SignallingMessage {
++    std::uint64_t input_end_offset = 0;
+     TransportContext context;
+     std::uint16_t packet_id = 0;
+     std::uint16_t message_id = 0;
+@@ -377,6 +379,10 @@
+ // time_value is the descriptor's raw 64-bit NTP/NPT field.  For time_mode 0
+ // it is reserved and must not be interpreted as an ignition time.
+ struct StreamEvent {
++    std::uint8_t table_version = 0;
++    bool npt_reference_message = false;
++    std::uint8_t npt_scale = 0, npt_leap_indicator = 0;
++    std::uint64_t input_end_offset = 0;
+     TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::uint8_t event_message_tag = 0;
+@@ -404,6 +410,7 @@
+ // a receiver-level notification and must not be injected into the application
+ // as a general event message.
+ struct ViewerParticipationNotification {
++    std::uint64_t input_end_offset = 0;
+     TransportContext context;
+     std::uint16_t source_packet_id = 0;
+     std::uint8_t event_message_tag = 0xff;
+@@ -551,11 +558,19 @@
+     aribtlv::storage::Vector<MpuPresentationRegion> presentation_regions;
+ };
+ 
++struct ProductApplicationEventRoute {
++    std::uint8_t tag = 0;
++    std::uint16_t packet_id = 0;
++    bool operator==(const ProductApplicationEventRoute&) const = default;
++};
++
+ struct ProductApplicationRoute {
+     std::uint16_t ait_packet_id = 0;
+     bool dt_message_flag = false;
+     std::uint8_t document_resolution = 0;
+     std::optional<std::uint16_t> dt_packet_id;
++    std::array<ProductApplicationEventRoute, 10> event_routes{};
++    std::uint8_t event_route_count = 0;
+ };
+ 
+ struct ApplicationSignallingSource {
 --- a/src/demuxer.cpp
 +++ b/src/demuxer.cpp
 @@ -115,6 +115,7 @@
@@ -18,6 +65,28 @@
          ip_.set_application_signalling(enabled, std::move(source));
      }
  
+@@ -712,6 +713,10 @@
+         if (selected_service_.has_value() && *selected_service_ != event.context) return;
+         if (!accepts_emt(event.context, event.source_packet_id)) return;
+         if (!event.current_next) return;
++        if (limits_.collection_policy != CollectionPolicy::Full) {
++            sink_.onStreamEvent(event);
++            return;
++        }
+         const auto key = aribtlv::detail::context_key(event.context) + ':' +
+             aribtlv::storage::to_string(event.event_message_tag) + ':' +
+             aribtlv::storage::to_string(event.data_event_id) + ':' +
+@@ -733,6 +738,10 @@
+         }
+         if (!accepts_emt(notification.context, notification.source_packet_id)) return;
+         if (!notification.current_next) return;
++        if (limits_.collection_policy != CollectionPolicy::Full) {
++            sink_.onViewerParticipationNotification(notification);
++            return;
++        }
+         const auto key = aribtlv::detail::context_key(notification.context) + ':' +
+             aribtlv::storage::to_string(notification.source_packet_id) + ':' +
+             aribtlv::storage::to_string(notification.event_message_tag) + ':' +
 --- a/src/mmtp_parser.hpp
 +++ b/src/mmtp_parser.hpp
 @@ -371,7 +371,7 @@
@@ -29,6 +98,60 @@
      bool parse_mh_ait(const std::uint8_t* data, std::size_t size,
                        std::uint16_t packet_id, std::uint64_t input_offset);
      bool parse_mh_eit(const std::uint8_t* data, std::size_t size,
+@@ -381,7 +381,7 @@
+     bool parse_mh_tot(const std::uint8_t* data, std::size_t size,
+                       std::uint16_t packet_id, std::uint64_t input_offset);
+     bool parse_emt(const std::uint8_t* data, std::size_t size,
+-                   std::uint16_t packet_id, std::uint64_t input_offset);
++                   std::uint16_t packet_id, std::uint64_t input_offset, std::uint64_t input_end_offset);
+     bool parse_data_directory_table(const std::uint8_t*, std::size_t, DataDirectoryTable&);
+     bool parse_data_asset_management_table(const std::uint8_t*, std::size_t, DataAssetManagementTable&);
+     std::optional<std::uint64_t> dt_generation(std::uint16_t packet) const;
+--- a/src/mmtp_signalling_parser.cpp
++++ b/src/mmtp_signalling_parser.cpp
+@@ -137,6 +137,7 @@
+             message.message_id = message_id;
+             message.data.assign(data, data + size);
+             message.input_offset = input_offset;
++            message.input_end_offset = input_range.end;
+             on_signalling_(std::move(message));
+         }
+         return;
+@@ -163,6 +164,7 @@
+     message.message_id = message_id;
+     message.data.assign(data, data + size);
+     message.input_offset = input_offset;
++            message.input_end_offset = input_range.end;
+     on_signalling_(std::move(message));
+ }
+ 
+@@ -445,8 +447,25 @@
+         route.ait_packet_id = read_be16(payload + 4);
+         route.document_resolution = payload[1] >> 4U;
+         route.dt_message_flag = (payload[2] & 0x40U) != 0;
+-        if (route.dt_message_flag && length >= 9 && payload[6] == 0)
++        std::size_t offset = 6;
++        if (route.dt_message_flag) {
++            if (length < 9 || payload[6] != 0) return route;
+             route.dt_packet_id = read_be16(payload + 7);
++            offset = 9;
++        }
++        const auto count = payload[2] & 0x0fU;
++        if (count > route.event_routes.size()) return route;
++        for (std::size_t i = 0; i < count; ++i) {
++            if (length - offset < 4 || payload[offset + 1] != 0) return route;
++            const auto tag = payload[offset];
++            const auto packet = read_be16(payload + offset + 2);
++            for (std::size_t j = 0; j < i; ++j)
++                if (route.event_routes[j].tag == tag || route.event_routes[j].packet_id == packet)
++                    return route;
++            route.event_routes[i] = {tag, packet};
++            offset += 4;
++        }
++        if (offset == length) route.event_route_count = static_cast<std::uint8_t>(count);
+         return route;
+     }
+     return std::nullopt;
 --- a/src/mmtp_signalling_tables.cpp
 +++ b/src/mmtp_signalling_tables.cpp
 @@ -52,12 +52,13 @@
@@ -47,7 +170,26 @@
              if (!valid) return false;
          } else if (table_id >= 0x81) {
              if (tables.remaining() < 3) return false;
-@@ -107,7 +108,7 @@
+@@ -66,7 +67,8 @@
+             const std::uint8_t* section = nullptr;
+             if (!tables.read_view(section_size, section)) return false;
+             if (limits_.collection_policy != CollectionPolicy::Full) {
+-                if (table_id != 0x8b && table_id != 0x9f && table_id != 0xa0 && table_id != 0xa1) continue;
++                if (table_id != 0x8b && table_id != 0x9f && table_id != 0xa0 && table_id != 0xa1 &&
++                    !(table_id == 0xa6 && application_signalling_.enabled)) continue;
+                 if (!valid_crc(section, section_size)) return false;
+                 if (table_id != 0xa1) {
+                     if (section_size < 8 || (section[1] & 0xf0U) != 0xf0U ||
+@@ -92,7 +94,7 @@
+                 return false;
+             }
+             if (table_id == 0xa6 &&
+-                !parse_emt(section, section_size, packet_id, input_offset)) {
++                !parse_emt(section, section_size, packet_id, input_offset, input_range.end)) {
+                 return false;
+             }
+         } else {
+@@ -107,7 +109,7 @@
  
  bool MmtpParser::parse_lct(const std::uint8_t* data, const std::size_t size,
                             const std::uint16_t packet_id,
@@ -56,7 +198,7 @@
      if (size < 5 || data[0] != 0x81) return false;
      const auto declared_size = static_cast<std::size_t>(read_be16(data + 2));
      if (declared_size != size - 4) return false;
-@@ -117,6 +118,7 @@
+@@ -117,6 +119,7 @@
      configuration.source_packet_id = packet_id;
      configuration.version = data[1];
      configuration.input_offset = input_offset;
@@ -64,3 +206,81 @@
  
      ByteReader body(data + 4, declared_size);
      std::uint8_t device_count = 0;
+@@ -169,7 +172,7 @@
+ 
+ bool MmtpParser::parse_emt(const std::uint8_t* data, const std::size_t size,
+                            const std::uint16_t packet_id,
+-                           const std::uint64_t input_offset) {
++                           const std::uint64_t input_offset, const std::uint64_t input_end_offset) {
+     if (size < 12 || data[0] != 0xa6) return false;
+     if (!committed_mpt_raw_.empty() &&
+         event_message_tags_.find(packet_id) == event_message_tags_.end()) {
+@@ -178,6 +181,8 @@
+     const auto section_length = static_cast<std::size_t>(read_be16(data + 1) & 0x0fffU);
+     if (section_length + 3 != size || section_length < 9) return false;
+ 
++    if (limits_.collection_policy != CollectionPolicy::Full &&
++        (size > 1054 || data[6] != 0 || data[7] != 0)) return true;
+     const auto section_end = size - 4;
+     const auto data_event_and_group = read_be16(data + 3);
+     const auto data_event_id = static_cast<std::uint8_t>(data_event_and_group >> 12U);
+@@ -225,19 +230,47 @@
+         notification.section_number = data[6];
+         notification.last_section_number = data[7];
+         notification.input_offset = input_offset;
++        notification.input_end_offset = input_end_offset;
+         on_viewer_participation_(std::move(notification));
+         return true;
+     }
+ 
++    std::uint8_t scale = 0, leap = 0;
+     std::optional<std::uint64_t> utc_reference;
+     std::optional<std::uint64_t> npt_reference;
+     for (const auto& descriptor : descriptor_views) {
+         if (descriptor.tag == 0x8021 && descriptor.length >= 17) {
+             utc_reference = read_be64(descriptor.payload);
+             npt_reference = read_be64(descriptor.payload + 8);
+-        }
+-    }
+-
++            scale = (descriptor.payload[16] >> 4U) & 3U;
++            leap = descriptor.payload[16] >> 6U;
++        }
++    }
++
++    if (limits_.collection_policy != CollectionPolicy::Full && descriptor_views.size() != 1)
++        return true;
++    if (table_group_id == 0xfff && data_event_id == 0xf && descriptor_views.size() == 1 &&
++        descriptor_views[0].tag == 0x8021 && descriptor_views[0].length == 17) {
++        StreamEvent reference;
++        reference.context = context_;
++        reference.source_packet_id = packet_id;
++        reference.event_message_tag = event_message_tag;
++        reference.data_event_id = data_event_id;
++        reference.message_group_id = table_group_id;
++        reference.table_version = static_cast<std::uint8_t>((data[5] >> 1U) & 0x1fU);
++        reference.current_next = current_next;
++        reference.section_number = data[6];
++        reference.last_section_number = data[7];
++        reference.npt_reference_message = true;
++        reference.utc_reference = utc_reference;
++        reference.npt_reference = npt_reference;
++        reference.npt_scale = scale;
++        reference.npt_leap_indicator = leap;
++        reference.input_offset = input_offset;
++        reference.input_end_offset = input_end_offset;
++        on_stream_event_(std::move(reference));
++        return true;
++    }
+     for (const auto& descriptor : descriptor_views) {
+         if (descriptor.tag != 0xf003) continue;
+         if (descriptor.length < 14) return false;
+@@ -262,6 +295,8 @@
+         event.message_version = static_cast<std::uint8_t>(event.raw_message_id);
+         event.private_data.assign(descriptor.payload + 14,
+                                   descriptor.payload + descriptor.length);
++        event.table_version = static_cast<std::uint8_t>((data[5] >> 1U) & 0x1fU);
++        event.input_end_offset = input_end_offset;
+         event.input_offset = input_offset;
+         on_stream_event_(std::move(event));
+     }

@@ -26,6 +26,7 @@ struct KirinoMMTApplicationPage {
   std::shared_ptr<const kirino::mmt::ApplicationLayout> baseline_layout;
   std::unique_ptr<std::shared_ptr<const kirino::mmt::ApplicationDirectories>[]> directories;
   std::unique_ptr<std::shared_ptr<const kirino::mmt::ApplicationLayout>[]> layouts;
+  std::unique_ptr<std::shared_ptr<const kirino::mmt::ApplicationNotification>[]> notifications;
 };
 
 struct KirinoMMTApplicationResource {
@@ -55,6 +56,8 @@ struct KirinoMMTApplicationData final : kirino::mmt::ApplicationSink {
   void on_application_route(const std::optional<kirino::mmt::ApplicationRoute> &) noexcept override;
   bool on_mh_ait(const kirino::mmt::MhAit &) noexcept override;
   void on_layout(const aribtlv::LayoutConfiguration &) noexcept override;
+  bool on_stream_event(const aribtlv::StreamEvent &, uint8_t) noexcept override;
+  bool on_viewer(const aribtlv::ViewerParticipationNotification &, uint8_t) noexcept override;
   aribtlv::storage::Resource application_data_storage() const noexcept override;
   void on_data_directory(const aribtlv::DataDirectoryTable &, size_t) noexcept override;
   void on_data_management(const aribtlv::DataAssetManagementTable &, size_t) noexcept override;
@@ -69,6 +72,7 @@ private:
     std::shared_ptr<const kirino::mmt::ApplicationTable> table;
     std::shared_ptr<const kirino::mmt::ApplicationDirectories> directories;
     std::shared_ptr<const kirino::mmt::ApplicationLayout> layout;
+    std::shared_ptr<const kirino::mmt::ApplicationNotification> notification;
   };
 
   const uint64_t id_;
@@ -98,7 +102,9 @@ private:
   bool accepts_resource_input() const noexcept;
   template <class T, class... Args> void enqueue_resource(T &&, Args...) noexcept;
   KirinoMMTApplicationStateView state() const noexcept;
-  void publish(KirinoMMTApplicationChangeKind) noexcept;
+  void publish(KirinoMMTApplicationChangeKind,
+               std::shared_ptr<const kirino::mmt::ApplicationNotification> = {}) noexcept;
+  template <class T> bool receive_notification(const T &, uint8_t, uint8_t) noexcept;
   void evict() noexcept;
   void reset(KirinoStatus) noexcept;
   void lose_publication(KirinoStatus) noexcept;

@@ -29,6 +29,7 @@ typedef struct {
   KirinoServiceID service;
   uint64_t ait_incarnation;
   uint8_t wire_version;
+  uint64_t completion_offset;
 } KirinoMMTApplicationReceipt;
 
 typedef enum {
@@ -124,6 +125,42 @@ typedef struct {
 } KirinoMMTApplicationLayoutView;
 
 typedef struct {
+  uint8_t tag;
+  uint16_t packet;
+} KirinoMMTApplicationEventRouteView;
+
+typedef struct {
+  KirinoObservationID observation;
+  KirinoServiceID service;
+  KirinoMMTContextView context;
+  uint64_t route_generation, incarnation, completion_offset;
+  uint16_t source_packet;
+  uint8_t tag, wire_version;
+} KirinoMMTApplicationSignalReceipt;
+
+typedef struct {
+  KirinoMMTApplicationSignalReceipt receipt;
+  uint8_t data_event_id, message_id, message_version, time_mode, type;
+  uint16_t group_id, raw_message_id;
+  uint64_t time_value;
+  KirinoStatus support_status;
+  KirinoBytesView private_data;
+} KirinoMMTApplicationEventView;
+
+typedef struct {
+  KirinoMMTApplicationSignalReceipt receipt;
+  uint64_t utc, npt;
+  uint8_t scale, leap_indicator;
+  KirinoStatus support_status;
+} KirinoMMTApplicationNPTReferenceView;
+
+typedef struct {
+  KirinoMMTApplicationSignalReceipt receipt;
+  uint8_t data_event_id;
+  uint16_t group_id;
+} KirinoMMTViewerParticipationView;
+
+typedef struct {
   KirinoMMTContextView context;
   uint64_t flow_generation;
   uint16_t ait_packet;
@@ -132,6 +169,8 @@ typedef struct {
   uint64_t dt_incarnation; /* Zero without a valid DT route. */
   /* Raw MPT value: 0 = 1920x1080, 1 = 3840x2160, 2 = 7680x4320. */
   uint8_t document_resolution;
+  KirinoMMTApplicationEventRouteView event_routes[10];
+  size_t event_route_count;
 } KirinoMMTApplicationRouteView;
 
 typedef struct {
@@ -187,13 +226,19 @@ typedef enum {
   KIRINO_MMT_APPLICATION_ROUTE,
   KIRINO_MMT_APPLICATION_AIT,
   KIRINO_MMT_APPLICATION_DIRECTORY,
-  KIRINO_MMT_APPLICATION_LAYOUT
+  KIRINO_MMT_APPLICATION_LAYOUT,
+  KIRINO_MMT_APPLICATION_EVENT,
+  KIRINO_MMT_APPLICATION_NPT_REFERENCE,
+  KIRINO_MMT_APPLICATION_VIEWER_PARTICIPATION
 } KirinoMMTApplicationChangeKind;
 
 typedef struct {
   KirinoMMTApplicationChangeKind kind;
   uint64_t sequence;
   KirinoMMTApplicationStateView state;
+  const KirinoMMTApplicationEventView *event;
+  const KirinoMMTApplicationNPTReferenceView *npt_reference;
+  const KirinoMMTViewerParticipationView *viewer;
 } KirinoMMTApplicationChangeView;
 
 typedef enum {

@@ -32,7 +32,8 @@ aribtlv::TransportContext provider_context(const ContextKey &context) {
 bool same_declaration(const aribtlv::ProductApplicationRoute &a,
                       const aribtlv::ProductApplicationRoute &b) noexcept {
   return a.ait_packet_id == b.ait_packet_id && a.dt_message_flag == b.dt_message_flag &&
-         a.dt_packet_id == b.dt_packet_id && a.document_resolution == b.document_resolution;
+         a.dt_packet_id == b.dt_packet_id && a.document_resolution == b.document_resolution &&
+         a.event_route_count == b.event_route_count && a.event_routes == b.event_routes;
 }
 
 KirinoTime time(aribtlv::Timestamp value, uint64_t epoch) {
@@ -169,6 +170,7 @@ struct Parser::Impl final : aribtlv::Sink {
   KirinoServiceID application_service{};
   std::optional<ApplicationRoute> application_route;
   std::optional<uint8_t> ait_version;
+  std::array<std::optional<uint8_t>, 10> event_versions{};
   uint64_t active_data_generation = 0;
 
   static std::shared_ptr<ParserStorage> make_storage(Budget &budget) {
@@ -281,6 +283,10 @@ struct Parser::Impl final : aribtlv::Sink {
     }
     if (application_route == next)
       return;
+    if (!application_route || !next || !application_route->same_ait_source(*next) ||
+        application_route->event_route_count != next->event_route_count ||
+        application_route->event_routes != next->event_routes)
+      event_versions.fill(std::nullopt);
     application_route = std::move(next);
     if (application_sink)
       application_sink->on_application_route(application_route);
@@ -330,6 +336,21 @@ struct Parser::Impl final : aribtlv::Sink {
                                     route.dt_packet_id,
                                     route.document_resolution};
             next->mpt_packet = *service->mpt_source_packet;
+            next->event_route_count = route.event_route_count;
+            for (size_t i = 0; i < route.event_route_count; ++i) {
+              next->event_routes[i] = {route.event_routes[i].tag, route.event_routes[i].packet_id};
+              // A packet shared by different services cannot prove which one sent the event.
+              for (const auto &other : services) {
+                if (other.id.value == service->id.value ||
+                    other.transport.context != service->transport.context)
+                  continue;
+                if (const auto candidate = evidence(other))
+                  for (size_t j = 0; j < candidate->declaration->event_route_count; ++j)
+                    if (candidate->declaration->event_routes[j].packet_id ==
+                        route.event_routes[i].packet_id)
+                      next->event_routes[i].packet = 0;
+              }
+            }
             if (app->data)
               data = &*app->data;
           }
@@ -366,6 +387,7 @@ struct Parser::Impl final : aribtlv::Sink {
     // the previously accepted control information in force.
     if (!table || ait_version == table->version)
       return;
+    table->completion_offset = message.input_end_offset;
     if (application_sink->on_mh_ait(*table))
       ait_version = table->version;
     else
@@ -377,6 +399,41 @@ struct Parser::Impl final : aribtlv::Sink {
         from_provider(layout.context) == application_route->context &&
         layout.source_packet_id == application_route->mpt_packet)
       application_sink->on_layout(layout);
+  }
+
+  template <class T> std::optional<size_t> event_route(const T &event, uint8_t version) const {
+    if (!application_sink || !application_route || !event.current_next || event.section_number ||
+        event.last_section_number || from_provider(event.context) != application_route->context)
+      return {};
+    for (size_t i = 0; i < application_route->event_route_count; ++i)
+      if (application_route->event_routes[i].packet &&
+          application_route->event_routes[i].packet == event.source_packet_id &&
+          event_versions[i] != version)
+        return i;
+    return {};
+  }
+
+  void onStreamEvent(const aribtlv::StreamEvent &event) override {
+    if (event.data_event_id != 0xf)
+      return;
+    if (event.npt_reference_message) {
+      if (event.message_group_id != 0xfff || !event.utc_reference || !event.npt_reference)
+        return;
+    } else if (event.message_group_id != 1 || event.message_type != 1 ||
+               event.private_data.size() > 1024)
+      return;
+    if (const auto index = event_route(event, event.table_version))
+      if (application_sink->on_stream_event(event, application_route->event_routes[*index].tag))
+        event_versions[*index] = event.table_version;
+  }
+
+  void onViewerParticipationNotification(
+      const aribtlv::ViewerParticipationNotification &viewer) override {
+    if (viewer.data_event_id != 0xf || viewer.message_group_id != 0xf00)
+      return;
+    if (const auto index = event_route(viewer, viewer.version))
+      if (application_sink->on_viewer(viewer, application_route->event_routes[*index].tag))
+        event_versions[*index] = viewer.version;
   }
 
   bool accepts_application_data(const aribtlv::TransportContext &context,

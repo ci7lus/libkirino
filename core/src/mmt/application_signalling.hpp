@@ -12,9 +12,17 @@ struct DataDirectoryTable;
 struct DataAssetManagementTable;
 struct DataUnit;
 struct LayoutConfiguration;
+struct StreamEvent;
+struct ViewerParticipationNotification;
 } // namespace aribtlv
 
 namespace kirino::mmt {
+struct ApplicationEventRoute {
+  uint8_t tag = 0;
+  uint16_t packet = 0;
+  bool operator==(const ApplicationEventRoute &) const = default;
+};
+
 struct ApplicationRoute {
   KirinoServiceID service{};
   ContextKey context;
@@ -25,6 +33,8 @@ struct ApplicationRoute {
   uint8_t document_resolution = 0;
   uint64_t data_generation = 0;
   uint16_t mpt_packet = 0;
+  std::array<ApplicationEventRoute, 10> event_routes{};
+  uint8_t event_route_count = 0;
 
   bool same_ait_source(const ApplicationRoute &other) const noexcept;
   bool operator==(const ApplicationRoute &other) const noexcept;
@@ -71,6 +81,7 @@ struct Application {
 
 struct MhAit {
   uint8_t version = 0;
+  uint64_t completion_offset = 0;
   std::vector<Application> applications;
 };
 
@@ -84,6 +95,12 @@ struct ApplicationSink {
   virtual bool on_mh_ait(const MhAit &) noexcept = 0;
 
   virtual void on_layout(const aribtlv::LayoutConfiguration &) noexcept {}
+
+  virtual bool on_stream_event(const aribtlv::StreamEvent &, uint8_t) noexcept { return false; }
+
+  virtual bool on_viewer(const aribtlv::ViewerParticipationNotification &, uint8_t) noexcept {
+    return false;
+  }
 
   virtual std::shared_ptr<std::pmr::memory_resource> application_data_storage() const noexcept {
     return {};

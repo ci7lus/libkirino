@@ -277,7 +277,7 @@
         },
         {
           "path": "dependencies/patches/libaribtlv/0009-application-presentation-signalling.patch",
-          "sha256": "0dc94f43deefeeb319688fa51e0d169c5c4cd89ea450d165b3b26e71e1a10588"
+          "sha256": "4d602b9b2a4f0446632badb80a15e39c8634768eb515ddec0a84820d89b447ab"
         }
       ],
       "configure": [

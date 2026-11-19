@@ -4,6 +4,7 @@
 #include "kirino/mmt_application_data.h"
 #include "mmt_application_fixture.hpp"
 #include <memory>
+#include <source_location>
 #include <string_view>
 
 namespace mmt_application_test {
@@ -24,9 +25,17 @@ Data create(KirinoMMTApplicationLimits limits = {}) {
 }
 
 Page read(Data &data, const KirinoMMTApplicationCursor *cursor = nullptr,
-          KirinoStatus expected = KIRINO_OK) {
+          KirinoStatus expected = KIRINO_OK,
+          std::source_location caller = std::source_location::current()) {
   KirinoMMTApplicationPage *out = nullptr;
-  CHECK_EQ(kirino_mmt_application_data_read(data.get(), cursor, &out), expected);
+  const auto status = kirino_mmt_application_data_read(data.get(), cursor, &out);
+  if (status != expected) {
+    if (out)
+      kirino_mmt_application_page_release(out);
+    throw std::runtime_error(std::string(caller.file_name()) + ":" + std::to_string(caller.line()) +
+                             ": read status " + std::to_string(status) + ", expected " +
+                             std::to_string(expected));
+  }
   CHECK_EQ(out != nullptr, expected == KIRINO_OK);
   return {out, kirino_mmt_application_page_release};
 }

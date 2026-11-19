@@ -262,7 +262,8 @@ bool ApplicationRoute::operator==(const ApplicationRoute &other) const noexcept 
   return same_ait_source(other) && mpt_packet == other.mpt_packet &&
          dt_message_flag == other.dt_message_flag && dt_packet == other.dt_packet &&
          document_resolution == other.document_resolution &&
-         data_generation == other.data_generation;
+         data_generation == other.data_generation && event_route_count == other.event_route_count &&
+         event_routes == other.event_routes;
 }
 
 const ApplicationEntry *Application::entry(const ApplicationRoute &route) const noexcept {

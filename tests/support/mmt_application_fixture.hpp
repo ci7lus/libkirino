@@ -53,6 +53,61 @@ inline Bytes declaration(uint16_t ait = ait_packet, std::optional<uint16_t> dt =
   return program;
 }
 
+inline constexpr uint16_t event_packet = 0xff04, reference_packet = 0xff06, viewer_packet = 0xff07;
+
+inline Bytes event_declaration() {
+  Bytes result;
+  descriptor(result, 0x8034,
+             {0x1f, 0x1f, 0xb3, 0, 0xff, 2, 40, 0, uint8_t(event_packet >> 8),
+              uint8_t(event_packet), 41, 0, uint8_t(reference_packet >> 8),
+              uint8_t(reference_packet), 42, 0, uint8_t(viewer_packet >> 8),
+              uint8_t(viewer_packet)});
+  return result;
+}
+
+inline Bytes emt(uint8_t version, uint16_t group, Bytes descriptors, bool current = true) {
+  Bytes message{0x80,
+                0,
+                0,
+                0,
+                0,
+                0xa6,
+                0xf0,
+                0,
+                uint8_t(0xf0 | (group >> 8)),
+                uint8_t(group),
+                uint8_t(0xc0 | (version << 1) | current),
+                0,
+                0};
+  append(message, descriptors);
+  append_u32(message, 0);
+  mmt_information_fixture::seal(message);
+  return message;
+}
+
+inline Bytes event_message(uint8_t version, uint8_t mode = 0, uint64_t time = 0,
+                           size_t private_size = 3, bool current = true) {
+  Bytes body{0, 0x10, mode};
+  mmt_fixture::append_u64(body, time);
+  body.insert(body.end(), {1, 7, version});
+  body.insert(body.end(), private_size, 0xa5);
+  Bytes descriptors;
+  append_u16(descriptors, 0xf003);
+  append_u16(descriptors, body.size());
+  append(descriptors, body);
+  return emt(version, 1, descriptors, current);
+}
+
+inline Bytes npt_reference(uint8_t version, uint8_t scale = 3) {
+  Bytes body;
+  mmt_fixture::append_u64(body, uint64_t(200) << 32);
+  mmt_fixture::append_u64(body, uint64_t(10) << 32);
+  body.push_back(uint8_t((scale << 4) | 0x0f));
+  Bytes descriptors;
+  descriptor(descriptors, 0x8021, body);
+  return emt(version, 0xfff, descriptors);
+}
+
 struct DataAsset {
   uint16_t packet, component_tag;
 };

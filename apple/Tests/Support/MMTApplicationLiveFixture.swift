@@ -202,14 +202,15 @@ struct MMTApplicationLiveFixture: Sendable {
     }
   }
 
-  private func event(group: Int) -> Data {
+  func event(group: Int, tag: UInt8 = 40) -> Data {
     let mode: UInt8 = group.isMultiple(of: 2) ? 2 : 0
     let npt = (UInt64(10) << 32) + UInt64(group * 57_600 + 18_000) * (UInt64(1) << 32) / 90_000
     let body: [UInt8] = [0, 0x10, mode] + integer(Int(npt), count: 8) + [1, 7, UInt8(group), 0xa5]
     let descriptors = be16(0xf003) + be16(body.count) + body
     let header = be16(0xf001) + [UInt8(0xc1 | ((group & 31) << 1)), 0, 0]
     return signal(
-      packet: 0xff10, sequence: group, section(0xa6, messageID: [0x80, 0, 0], header + descriptors))
+      packet: tag == 40 ? 0xff10 : 0xff11, sequence: group,
+      section(0xa6, messageID: [0x80, 0, 0], header + descriptors))
   }
   private func nptReference(sequence: Int) -> Data {
     let body = integer(100 << 32, count: 8) + integer(10 << 32, count: 8) + [UInt8(0x3f)]

@@ -15,6 +15,7 @@ actor MMTApplicationPresentationCoordinator {
   private var current = MMTApplicationPresentationState.pending(epoch: 1)
   private var projection: MMTApplicationNativeProjection?
   private var selection = MMTApplicationEventSelection()
+  private var subscriptionFloors: [UInt8: UInt64] = [:]
   private var eventScope: MMTApplicationRoute?
   private var eventScopeKnown = false
   private var eventScopeFloor: UInt64 = 0
@@ -81,6 +82,7 @@ actor MMTApplicationPresentationCoordinator {
     signalFloor = 0
     selectionFloor = 0
     acknowledgedSequence = 0
+    subscriptionFloors.removeAll()
     receiverSequence = 0
     acknowledgedSequence = 0
     acquisition = nil
@@ -106,19 +108,33 @@ actor MMTApplicationPresentationCoordinator {
   func setEventSelection(_ value: MMTApplicationEventSelection) throws {
     guard value.generalTags.count <= 3 else { throw MMTApplicationDataError.invalidSelection }
     guard !closed else { throw MMTApplicationDataError.cancelled }
-    selection = value
-    pending.removeAll()
-    fired.removeAll()
-    selectionFloor = receiverSequence
-    if let reception {
+    guard value != selection else { return }
+    let added = value.generalTags.subtracting(selection.generalTags)
+    var start = receiverSequence
+    if !added.isEmpty, let reception {
       var page: OpaquePointer?
-      if kirino_mmt_application_data_read(reception.handle, nil, &page) == KIRINO_OK, let page {
-        if let view = kirino_mmt_application_page_view(page) {
-          selectionFloor = view.pointee.next.sequence
-        }
-        kirino_mmt_application_page_release(page)
+      let status = kirino_mmt_application_data_read(reception.handle, nil, &page)
+      guard status == KIRINO_OK, let page else { throw MMTApplicationDataError(status) }
+      defer { kirino_mmt_application_page_release(page) }
+      guard let view = kirino_mmt_application_page_view(page) else {
+        throw MMTApplicationDataError.stale
+      }
+      start = view.pointee.next.sequence
+    }
+    pending = pending.filter { value.generalTags.contains($0.value.payload.receipt.tag) }
+    subscriptionFloors = subscriptionFloors.filter { value.generalTags.contains($0.key) }
+    for tag in added { subscriptionFloors[tag] = start }
+    if value.nptReferenceTag != selection.nptReferenceTag {
+      for (sequence, event) in pending where event.payload.timeMode == 2 {
+        pending[sequence] = .init(
+          payload: event.payload, activationMicroseconds: event.activationMicroseconds,
+          targetMicroseconds: nil, unsupported: nil)
       }
     }
+    selection = value
+  }
+  private func eventFloor(for tag: UInt8) -> UInt64 {
+    max(selectionFloor, subscriptionFloors[tag] ?? 0)
   }
   private func emit(_ delivery: MMTApplicationPresentationDelivery) {
     for mailbox in mailboxes.values { mailbox.enqueue(delivery, baseline: current) }
@@ -166,6 +182,7 @@ actor MMTApplicationPresentationCoordinator {
       signalFloor = 0
       selectionFloor = 0
       acknowledgedSequence = 0
+      subscriptionFloors.removeAll()
       acquisition = nil
       firstUTC = nil
       eventScope = nil
@@ -195,7 +212,7 @@ actor MMTApplicationPresentationCoordinator {
     receiverSequence = max(receiverSequence, frame.receiverSequence)
     if let p = frame.projection { projection = p }
     for event in frame.events
-    where event.sequence > max(selectionFloor, eventScopeFloor)
+    where event.sequence > max(eventFloor(for: event.payload.receipt.tag), eventScopeFloor)
       && selection.generalTags.contains(event.payload.receipt.tag)
       && !fired.contains(event.sequence)
     {
@@ -470,7 +487,8 @@ actor MMTApplicationPresentationCoordinator {
             sequence: change.sequence, activationMicroseconds: activation, kind: kind,
             state: state(change.state)))
       case KIRINO_MMT_APPLICATION_EVENT:
-        guard let event = change.event?.pointee, event.receipt.incarnation > selectionFloor,
+        guard let event = change.event?.pointee,
+          event.receipt.incarnation > eventFloor(for: event.receipt.tag),
           selection.generalTags.contains(event.receipt.tag),
           !fired.contains(event.receipt.incarnation)
         else { continue }

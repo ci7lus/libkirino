@@ -312,6 +312,11 @@ public final class MMTApplicationPresentationObservation: AsyncSequence, @unchec
       await coordinator.endPresentation(expectedEpoch: epoch)
     }
   }
+  /// Updates general event tags and the independent NPT reference tag.
+  /// An equal selection leaves subscription state unchanged. Continuing tags retain
+  /// pending events and delivery deduplication. Removed tags cancel their pending events.
+  /// Newly added or re-added tags start at the current reception cursor without replay.
+  /// Changing the reference tag reevaluates pending NPT events at the next presented point.
   public func setEventSelection(_ selection: MMTApplicationEventSelection) async throws {
     try await coordinator.setEventSelection(selection)
   }

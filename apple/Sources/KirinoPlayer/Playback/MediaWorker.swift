@@ -19,7 +19,7 @@ protocol MediaWorking: AnyObject, Sendable {
   func requestInformation()
   func requestInformationRetry()
   func configureBroadcast(_ command: BroadcastCommand)
-  func configureMMTApplication(_ observation: MMTApplicationObservation?)
+  func configureMMTApplication(_ observation: MMTApplicationReception?)
   func configureCaptionBudget(_ budget: CaptionBudget?)
   func configureCommercialDetector(_ detector: CommercialDetector?)
   func configureVideoOutput(minimumHeight: Int?, budget: VideoImageBudget?)
@@ -33,7 +33,7 @@ extension MediaWorking {
   func requestInformation() {}
   func requestInformationRetry() { requestInformation() }
   func configureBroadcast(_ command: BroadcastCommand) {}
-  func configureMMTApplication(_ observation: MMTApplicationObservation?) {
+  func configureMMTApplication(_ observation: MMTApplicationReception?) {
     observation?.finish(.unsupported)
   }
   func configureCommercialDetector(_ detector: CommercialDetector?) {}
@@ -108,7 +108,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   private var informationRetry: (id: UUID, work: DispatchWorkItem)?
   private var informationRetryDeadline = InformationRetryDeadline()
   private var broadcastCommand: BroadcastCommand?
-  private var mmtApplication: MMTApplicationObservation?
+  private var mmtApplication: MMTApplicationReception?
   private var mmtApplicationRevision: UInt64 = 0
   init(limits: PlaybackLimits = PlaybackLimits(), deinterlace: DeinterlaceMode = DeinterlaceMode())
   {
@@ -209,7 +209,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     driver?.interrupt()
   }
 
-  func configureMMTApplication(_ observation: MMTApplicationObservation?) {
+  func configureMMTApplication(_ observation: MMTApplicationReception?) {
     let driver = lock.withLock {
       mmtApplication = observation
       mmtApplicationRevision &+= 1
@@ -604,7 +604,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       var capabilities = prepared.capabilities(for: opened.raw, format: format, time: time)
       let summary = copyCatalog(catalog, capabilities: capabilities)
       kirino_media_catalog_release(catalog)
-      var attachedApplication: (observation: MMTApplicationObservation, service: PlaybackServiceID)?
+      var attachedApplication: (observation: MMTApplicationReception, service: PlaybackServiceID)?
       var handledApplicationRevision: UInt64 = 0
       func detachApplication() {
         if attachedApplication != nil {

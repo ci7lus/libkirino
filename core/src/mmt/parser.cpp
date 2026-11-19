@@ -1722,6 +1722,8 @@ KirinoStatus Parser::feed(std::span<const uint8_t> bytes, uint64_t offset) {
       if (impl_->application_sink)
         impl_->application_sink->on_application_input_end(offset + i + part.size());
       impl_->provider->push(part.data(), part.size());
+      if (impl_->application_sink)
+        impl_->application_sink->on_application_input_consumed(offset + i + part.size());
     }
     impl_->cursor = offset + bytes.size();
   });

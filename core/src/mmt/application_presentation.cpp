@@ -14,6 +14,7 @@ KirinoStatus KirinoMMTApplicationData::snapshot(KirinoMMTApplicationSnapshot **o
   result->cursor = {id_, request_, observation_, sequence_};
   result->evicted_through = std::max(evicted_through_, lost_at_);
   result->status = status_;
+  result->processed_end = processed_end_;
   const auto resources = resources_->snapshot();
   const auto directories = resources_->directories();
   presentation_history_ = true;
@@ -166,6 +167,7 @@ KirinoStatus project_application(const KirinoMMTApplicationSnapshot *snapshot,
   v.presented = stamp.time;
   v.evicted_through = snapshot->evicted_through;
   v.reason = KIRINO_PROJECTION_NO_EVIDENCE;
+  v.receiver_sequence = snapshot->cursor.sequence;
   const auto finish = [&] {
     *out = result.release();
     return KIRINO_OK;
@@ -197,6 +199,10 @@ KirinoStatus project_application(const KirinoMMTApplicationSnapshot *snapshot,
     return finish();
   }
   const auto root = e.origin ? e.origin : e.shared_from_this();
+  if (e.point.value.mmt.input_range.end > snapshot->processed_end) {
+    v.reason = KIRINO_PROJECTION_OUTSIDE_COVERAGE;
+    return finish();
+  }
   if (std::find(h.points.begin(), h.points.end(), root) == h.points.end()) {
     v.state = KIRINO_PROJECTION_STALE;
     v.reason = KIRINO_PROJECTION_EVICTED;

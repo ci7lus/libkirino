@@ -6,13 +6,15 @@ import KirinoPlayer
 func observeApplications(
   _ session: PlaybackSession, fetchURL: (String) async throws -> String
 ) async throws {
-  let observation = try await session.observeMMTApplicationData()
+  let observation = try await session.observeMMTApplicationPresentation()
+  try await observation.setEventSelection(.init(generalTags: [40], nptReferenceTag: 41))
   for try await delivery in observation {
-    let states: [MMTApplicationState]
+    let states: [MMTApplicationPresentationState]
     switch delivery {
     case .baseline(let state): states = [state]
     case .changes(let changes): states = changes.map { $0.state }
     case .gap: continue
+    case .event, .viewerParticipation, .unsupported: continue
     }
     for state in states {
       guard let ait = state.ait, await observation.isCurrent(ait.receipt) else { continue }

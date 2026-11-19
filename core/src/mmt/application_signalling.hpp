@@ -97,6 +97,8 @@ struct ApplicationSink {
 
   virtual void on_application_input_end(uint64_t) noexcept {}
 
+  virtual void on_application_input_consumed(uint64_t) noexcept {}
+
   virtual void on_layout(const aribtlv::LayoutConfiguration &) noexcept {}
 
   virtual bool on_stream_event(const aribtlv::StreamEvent &, uint8_t) noexcept { return false; }

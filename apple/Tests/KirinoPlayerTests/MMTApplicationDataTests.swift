@@ -51,15 +51,15 @@ final class MMTApplicationDataTests: XCTestCase, @unchecked Sendable {
     let session = await PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
     do {
-      _ = try await session.observeMMTApplicationData()
+      _ = try await session.observeMMTApplicationPresentation()
       XCTFail("An idle session cannot observe MMT applications")
     } catch let error as MMTApplicationDataError {
-      XCTAssertEqual(error, .notLive)
+      XCTAssertEqual(error, .notActive)
     }
   }
 
   func testPendingIteratorEndsWhenObservationIsCancelled() async throws {
-    let observation = try MMTApplicationObservation(onCancel: {})
+    let observation = try MMTApplicationReception(onCancel: {})
     let next = Task {
       var iterator = observation.makeAsyncIterator()
       return try await iterator.next()
@@ -250,10 +250,10 @@ final class MMTApplicationDataTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual(error, .cancelled)
     }
     do {
-      _ = try await session.observeMMTApplicationData()
+      _ = try await session.observeMMTApplicationPresentation()
       XCTFail("DVR history must not acquire a live application")
     } catch let error as MMTApplicationDataError {
-      XCTAssertEqual(error, .notLive)
+      XCTAssertEqual(error, .notActive)
     }
     let returning = Task { try await session.returnToLive() }
     defer { returning.cancel() }
@@ -605,8 +605,8 @@ extension MMTApplicationDataTests {
       input: input)
   }
 
-  func observeApplication(_ session: PlaybackSession) async throws -> MMTApplicationObservation {
-    let observation = try await session.observeMMTApplicationData()
+  func observeApplication(_ session: PlaybackSession) async throws -> MMTApplicationReception {
+    let observation = try await session.observeMMTApplicationPresentation().reception
     // Bound any suspended iterator if a regression drops the update it awaits.
     let deadline = Task {
       try? await Task.sleep(for: .seconds(15))
@@ -650,10 +650,10 @@ struct MMTLiveTest: Sendable {
 }
 
 struct MMTTestReader {
-  private var iterator: MMTApplicationObservation.AsyncIterator
+  private var iterator: MMTApplicationReception.AsyncIterator
   private var pending: ArraySlice<MMTApplicationChange> = []
 
-  init(_ observation: MMTApplicationObservation) { iterator = observation.makeAsyncIterator() }
+  init(_ observation: MMTApplicationReception) { iterator = observation.makeAsyncIterator() }
 
   mutating func next() async throws -> MMTApplicationDelivery {
     guard let delivery = try await iterator.next() else { throw MMTTestFailure.endOfObservation }
@@ -728,7 +728,7 @@ private struct MMTClientLaunch {
     receipt = ait.receipt
   }
 
-  func canAdopt(in observation: MMTApplicationObservation, currentLaunch: UUID) async -> Bool {
+  func canAdopt(in observation: MMTApplicationReception, currentLaunch: UUID) async -> Bool {
     let current = await observation.isCurrent(receipt)
     return current && currentLaunch == id
   }

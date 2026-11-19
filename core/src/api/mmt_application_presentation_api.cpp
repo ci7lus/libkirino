@@ -63,6 +63,11 @@ void kirino_mmt_application_projection_release(KirinoMMTApplicationProjection *p
     delete p;
 }
 
+bool kirino_mmt_application_projection_is_resource_current(
+    const KirinoMMTApplicationProjection *p, const KirinoMMTApplicationResourceReceipt *receipt) {
+  return p && receipt && kirino::mmt::resource_version_current(p->resources, *receipt);
+}
+
 KirinoStatus kirino_mmt_application_projection_resource(
     const KirinoMMTApplicationProjection *p, const KirinoMMTApplicationResourceScope *scope,
     const uint8_t *path, size_t size, KirinoMMTApplicationResourceResult *out) {

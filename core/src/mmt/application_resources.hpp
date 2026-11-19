@@ -14,6 +14,8 @@ struct ApplicationResourceVersion;
 KirinoStatus read_resource_version(const std::shared_ptr<const ApplicationResourceVersion> &,
                                    const KirinoMMTApplicationResourceScope &, std::string_view,
                                    KirinoMMTApplicationResourceResult &);
+bool resource_version_current(const std::shared_ptr<const ApplicationResourceVersion> &,
+                              const KirinoMMTApplicationResourceReceipt &) noexcept;
 
 struct ApplicationDirectories {
   uint64_t completion_offset = 0;

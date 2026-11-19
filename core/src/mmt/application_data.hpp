@@ -63,6 +63,11 @@ struct KirinoMMTApplicationData final : kirino::mmt::ApplicationSink {
     input_end_ = end;
   }
 
+  void on_application_input_consumed(uint64_t end) noexcept override {
+    std::lock_guard lock(mutex_);
+    processed_end_ = end;
+  }
+
   void on_layout(const aribtlv::LayoutConfiguration &) noexcept override;
   bool on_stream_event(const aribtlv::StreamEvent &, uint8_t) noexcept override;
   bool on_viewer(const aribtlv::ViewerParticipationNotification &, uint8_t) noexcept override;
@@ -104,6 +109,7 @@ private:
   std::shared_ptr<const kirino::mmt::ApplicationReferenceSet> references_;
   uint64_t input_end_ = 0;
   uint64_t state_completion_ = 0;
+  uint64_t processed_end_ = 0;
   KirinoStatus status_ = KIRINO_CANCELLED;
   size_t first_ = 0, count_ = 0;
   uint64_t evicted_through_ = 0, lost_at_ = 0;

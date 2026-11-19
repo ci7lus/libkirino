@@ -123,8 +123,9 @@ void projection_uses_presented_mpu_and_conservative_time(
     uint8_t reference_leap = 0, bool history_overflow = false) {
   namespace f = mmt_clock_fixture;
   f::Harness h;
-  auto app_mpt = [&](uint8_t version) {
-    auto m = f::audio_mpt((anchor << 32) | 0x80000000, 60000, version, 1, 0x110, 3, 1);
+  auto app_mpt = [&](uint8_t version, uint32_t mpu = 1) {
+    auto m =
+        f::audio_mpt(((anchor + mpu - 1) << 32) | 0x80000000, 60000, version, mpu, 0x110, 3, 1);
     const auto program = event_declaration();
     m[16] = uint8_t(program.size() >> 8);
     m[17] = uint8_t(program.size());
@@ -210,6 +211,21 @@ void projection_uses_presented_mpu_and_conservative_time(
   }
   CHECK_EQ(events, history_overflow ? 62u : 2u);
   kirino_mmt_application_projection_release(out);
+  h.feed(f::signal(app_mpt(10, 2), mpt_packet, 93));
+  h.feed(f::signal(ait(application_descriptors(false), 3), ait_packet, 3));
+  h.feed(f::media(2, true, 2));
+  auto later = h.next();
+  auto later_proof = h.bind(*later);
+  CHECK(later_proof);
+  KirinoClockPublication *later_clock = nullptr;
+  CHECK_EQ(kirino_analysis_clock_publication(h.raw.get(), &later_clock), KIRINO_OK);
+  CHECK_EQ(kirino_mmt_application_project(app.get(), later_clock, service,
+                                          kirino::timing::evidence_stamp(later_proof), &out),
+           KIRINO_OK);
+  CHECK_EQ(kirino_mmt_application_projection_view(out)->state, KIRINO_PROJECTION_UNKNOWN);
+  CHECK_EQ(kirino_mmt_application_projection_view(out)->reason, KIRINO_PROJECTION_OUTSIDE_COVERAGE);
+  kirino_mmt_application_projection_release(out);
+  kirino_clock_publication_release(later_clock);
   stamp.native_epoch += 1;
   CHECK_EQ(kirino_mmt_application_project(app.get(), clock.get(), service, stamp, &out), KIRINO_OK);
   CHECK_EQ(kirino_mmt_application_projection_view(out)->state, KIRINO_PROJECTION_STALE);

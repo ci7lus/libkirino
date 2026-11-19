@@ -3,7 +3,8 @@ import Foundation
 import KirinoAppleBridge
 
 public enum MMTApplicationDataError: Error, Sendable, Equatable {
-  case notLive, unsupported, cancelled, stale, limited, absent, timedOut, invalidPath
+  case notActive, unsupported, cancelled, stale, limited, absent, timedOut, invalidPath,
+    invalidSelection, unavailableAtEnd
   case nativeStatus(Int32)
 
   init(_ status: KirinoStatus) {
@@ -26,7 +27,7 @@ public struct MMTApplicationProfile: Sendable, Equatable {
   public let id: UInt16
   public let major, minor, micro: UInt8
 
-  fileprivate init(_ view: KirinoMMTApplicationProfileView) {
+  init(_ view: KirinoMMTApplicationProfileView) {
     id = view.id
     major = view.major
     minor = view.minor
@@ -39,7 +40,7 @@ public struct MMTApplicationPermissionRule: Sendable, Equatable {
   /// An empty list covers all managed URLs.
   public let managedURLs: [String]
 
-  fileprivate init(_ view: KirinoMMTApplicationPermissionView) {
+  init(_ view: KirinoMMTApplicationPermissionView) {
     bitmap = view.bitmap
     managedURLs = nativeValues(view.managed_urls, view.managed_url_count).map(mmtApplicationString)
   }
@@ -64,7 +65,7 @@ public struct MMTApplicationDescriptorFields: Sendable, Equatable {
   public let presentApplicationPriority: Bool
   public let profiles: [MMTApplicationProfile]
 
-  fileprivate init(_ view: KirinoMMTApplicationDescriptorView) {
+  init(_ view: KirinoMMTApplicationDescriptorView) {
     visibility = MMTApplicationVisibility(rawValue: view.visibility)!
     serviceBound = view.service_bound
     applicationPriority = view.application_priority
@@ -92,7 +93,7 @@ public struct MMTApplication: Sendable, Equatable {
   /// An unusable entry does not suppress the control code or permission facts.
   public let entry: MMTApplicationEntry?
 
-  fileprivate init(_ view: KirinoMMTApplicationView) {
+  init(_ view: KirinoMMTApplicationView, recording: Bool = false) {
     organizationID = view.organization_id
     applicationID = view.application_id
     controlCode = view.control_code
@@ -112,6 +113,10 @@ public struct MMTApplication: Sendable, Equatable {
         nativeValues(view.permissions, view.permission_count).map(MMTApplicationPermissionRule.init)
       )
     default: permissions = .invalid
+    }
+    if recording && recordingSupport == .unsupported {
+      entry = nil
+      return
     }
     switch view.entry.kind {
     case KIRINO_MMT_APPLICATION_ENTRY_BROADCAST:
@@ -136,7 +141,7 @@ public struct MMTApplicationRoute: Sendable, Equatable {
   /// Raw MPT nibble, including reserved values. 0 = 1920×1080, 1 = 3840×2160, 2 = 7680×4320.
   public let documentResolution: UInt8
 
-  fileprivate init(_ view: KirinoMMTApplicationRouteView) {
+  init(_ view: KirinoMMTApplicationRouteView) {
     context = MMTContext(view.context)
     flowGeneration = view.flow_generation
     aitPacketID = view.ait_packet
@@ -148,7 +153,12 @@ public struct MMTApplicationRoute: Sendable, Equatable {
 }
 
 public struct MMTApplicationReceipt: Sendable {
-  fileprivate let native: KirinoMMTApplicationReceipt
+  let native: KirinoMMTApplicationReceipt
+  let presentationEpoch: UInt64
+  init(native: KirinoMMTApplicationReceipt, presentationEpoch: UInt64 = 0) {
+    self.native = native
+    self.presentationEpoch = presentationEpoch
+  }
   public var wireVersion: UInt8 { native.wire_version }
   public var incarnation: UInt64 { native.ait_incarnation }
 }
@@ -159,21 +169,31 @@ public struct MMTApplicationAIT: Sendable {
 }
 
 public struct MMTApplicationResourceScope: Sendable {
-  fileprivate let native: KirinoMMTApplicationResourceScope
+  let native: KirinoMMTApplicationResourceScope
+  let presentationEpoch: UInt64
+  init(native: KirinoMMTApplicationResourceScope, presentationEpoch: UInt64 = 0) {
+    self.native = native
+    self.presentationEpoch = presentationEpoch
+  }
 }
 
 public struct MMTApplicationDirectory: Sendable {
   public let scope: MMTApplicationResourceScope
   public let baseDirectory: String
 
-  fileprivate init(_ view: KirinoMMTApplicationDirectoryView) {
-    scope = MMTApplicationResourceScope(native: view.scope)
+  init(_ view: KirinoMMTApplicationDirectoryView, presentationEpoch: UInt64 = 0) {
+    scope = MMTApplicationResourceScope(native: view.scope, presentationEpoch: presentationEpoch)
     baseDirectory = mmtApplicationString(view.base_directory)
   }
 }
 
 public struct MMTApplicationResourceReceipt: Sendable {
-  fileprivate let native: KirinoMMTApplicationResourceReceipt
+  let native: KirinoMMTApplicationResourceReceipt
+  let presentationEpoch: UInt64
+  init(native: KirinoMMTApplicationResourceReceipt, presentationEpoch: UInt64 = 0) {
+    self.native = native
+    self.presentationEpoch = presentationEpoch
+  }
 }
 
 public struct MMTApplicationResource: Sendable {
@@ -194,13 +214,14 @@ public struct MMTApplicationResource: Sendable {
 
   private let storage: MMTApplicationResourceStorage
 
-  fileprivate init(adopting handle: OpaquePointer) throws {
+  init(adopting handle: OpaquePointer, presentationEpoch: UInt64 = 0) throws {
     guard let view = kirino_mmt_application_resource_view(handle)?.pointee else {
       kirino_mmt_application_resource_release(handle)
       throw MMTApplicationDataError.stale
     }
     storage = MMTApplicationResourceStorage(handle: handle, bytes: view.body)
-    receipt = MMTApplicationResourceReceipt(native: view.receipt)
+    receipt = MMTApplicationResourceReceipt(
+      native: view.receipt, presentationEpoch: presentationEpoch)
     contentType = mmtApplicationString(view.content_type)
   }
 }
@@ -217,7 +238,7 @@ private final class MMTApplicationResourceStorage: @unchecked Sendable {
   deinit { kirino_mmt_application_resource_release(handle) }
 }
 
-public struct MMTApplicationState: Sendable {
+struct MMTApplicationState: Sendable {
   public let service: PlaybackServiceID
   public let observation: AcquisitionIdentity
   public let route: MMTApplicationRoute?
@@ -228,7 +249,7 @@ public struct MMTApplicationState: Sendable {
   /// Resource acquisition can fail independently of AIT publication.
   public let resourceError: MMTApplicationDataError?
 
-  fileprivate init(
+  init(
     _ view: KirinoMMTApplicationStateView, observation: KirinoObservationID, status: KirinoStatus
   ) {
     service = PlaybackServiceID(view.service)
@@ -238,17 +259,19 @@ public struct MMTApplicationState: Sendable {
       view.has_ait
       ? MMTApplicationAIT(
         receipt: MMTApplicationReceipt(native: view.receipt),
-        applications: nativeValues(view.applications, view.application_count).map(
-          MMTApplication.init)) : nil
-    directories = nativeValues(view.directories, view.directory_count).map(
-      MMTApplicationDirectory.init)
+        applications: nativeValues(view.applications, view.application_count).map {
+          MMTApplication($0)
+        }) : nil
+    directories = nativeValues(view.directories, view.directory_count).map {
+      MMTApplicationDirectory($0)
+    }
     publicationError = status == KIRINO_OK ? nil : MMTApplicationDataError(status)
     resourceError =
       view.resource_status == KIRINO_OK ? nil : MMTApplicationDataError(view.resource_status)
   }
 }
 
-public struct MMTApplicationChange: Sendable {
+struct MMTApplicationChange: Sendable {
   public enum Kind: Sendable, Equatable {
     case route, ait, directory
     case unknown(UInt32)
@@ -258,7 +281,7 @@ public struct MMTApplicationChange: Sendable {
   public let sequence: UInt64
   public let state: MMTApplicationState
 
-  fileprivate init(_ view: KirinoMMTApplicationChangeView, observation: KirinoObservationID) {
+  init(_ view: KirinoMMTApplicationChangeView, observation: KirinoObservationID) {
     switch view.kind {
     case KIRINO_MMT_APPLICATION_ROUTE: kind = .route
     case KIRINO_MMT_APPLICATION_AIT: kind = .ait
@@ -270,12 +293,12 @@ public struct MMTApplicationChange: Sendable {
   }
 }
 
-public enum MMTApplicationGap: Sendable, Equatable {
+enum MMTApplicationGap: Sendable, Equatable {
   case historyLost, requestChanged, acquisitionChanged
   case publicationLost(MMTApplicationDataError)
   case unknown(UInt32)
 
-  fileprivate init(_ page: KirinoMMTApplicationPageView) {
+  init(_ page: KirinoMMTApplicationPageView) {
     switch page.gap {
     case KIRINO_MMT_APPLICATION_HISTORY_LOST: self = .historyLost
     case KIRINO_MMT_APPLICATION_REQUEST_CHANGED: self = .requestChanged
@@ -287,18 +310,18 @@ public enum MMTApplicationGap: Sendable, Equatable {
   }
 }
 
-public enum MMTApplicationDelivery: Sendable {
+enum MMTApplicationDelivery: Sendable {
   case baseline(MMTApplicationState)
   case changes([MMTApplicationChange])
   /// Discard any pending adoption and apply a fresh baseline on the next read.
   case gap(MMTApplicationGap)
 }
 
-private func nativeValues<T>(_ data: UnsafePointer<T>?, _ count: Int) -> UnsafeBufferPointer<T> {
+func nativeValues<T>(_ data: UnsafePointer<T>?, _ count: Int) -> UnsafeBufferPointer<T> {
   UnsafeBufferPointer(start: data, count: count)
 }
 
-private func mmtApplicationString(_ view: KirinoBytesView) -> String {
+func mmtApplicationString(_ view: KirinoBytesView) -> String {
   String(decoding: nativeValues(view.data, view.size), as: UTF8.self)
 }
 
@@ -309,11 +332,11 @@ private final class MMTApplicationWakeSignal {
 /// Live data broadcast for one selected MMT service. Each iterator reads the
 /// journal in acceptance order, starting with an atomic baseline. The client
 /// owns document retrieval, execution, permission decisions and rendering.
-public final class MMTApplicationObservation: AsyncSequence, @unchecked Sendable {
+final class MMTApplicationReception: AsyncSequence, @unchecked Sendable {
   public typealias Element = MMTApplicationDelivery
 
   public struct AsyncIterator: AsyncIteratorProtocol {
-    fileprivate let observation: MMTApplicationObservation
+    let observation: MMTApplicationReception
     private var subscription: UpdateSubscription?
     private var updates: AsyncStream<Void>.Iterator?
     private var cursor: KirinoMMTApplicationCursor?
@@ -352,11 +375,19 @@ public final class MMTApplicationObservation: AsyncSequence, @unchecked Sendable
   private var phase = Phase.pending
   private var consumers: [UUID: AsyncStream<Void>.Continuation] = [:]
 
-  init(id: UUID = UUID(), onCancel: @escaping @Sendable () async -> Void) throws {
+  init(
+    id: UUID = UUID(), limits: KirinoMMTApplicationLimits? = nil,
+    onCancel: @escaping @Sendable () async -> Void
+  ) throws {
     self.id = id
     self.onCancel = onCancel
     var handle: OpaquePointer?
-    let status = kirino_mmt_application_data_create(nil, &handle)
+    let status: KirinoStatus
+    if var limits {
+      status = kirino_mmt_application_data_create(&limits, &handle)
+    } else {
+      status = kirino_mmt_application_data_create(nil, &handle)
+    }
     guard status == KIRINO_OK, let handle else { throw MMTApplicationDataError(status) }
     self.handle = handle
     wake.source.setEventHandler { [weak self] in self?.announce() }
@@ -385,6 +416,12 @@ public final class MMTApplicationObservation: AsyncSequence, @unchecked Sendable
 
   var isPending: Bool {
     lock.withLock { if case .pending = phase { true } else { false } }
+  }
+
+  var isAttached: Bool { lock.withLock { if case .attached = phase { true } else { false } } }
+  var hasEnded: Bool { lock.withLock { if case .ended = phase { true } else { false } } }
+  var failure: MMTApplicationDataError? {
+    lock.withLock { if case .ended(let error) = phase { error } else { nil } }
   }
 
   func attached() {

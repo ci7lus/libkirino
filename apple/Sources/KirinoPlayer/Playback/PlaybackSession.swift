@@ -406,26 +406,41 @@ public actor PlaybackSession {
       programStartUTC: PlaybackTime(view.program_start_utc),
       intervalFirstPCROffset: view.interval_first_pcr_offset)
   }
-  private var mmtApplication: MMTApplicationObservation?
+  private var mmtApplication: MMTApplicationPresentationObservation?
 
-  /// Observes the actual service selected by a live MMT playback worker.
-  /// A new observation retires the previous one. After pausing, reconnecting or
-  /// entering DVR, start a new observation when live playback resumes.
-  public func observeMMTApplicationData() async throws -> MMTApplicationObservation {
+  /// Observes application state at the actual presented position of the selected MMT service.
+  /// A new observation retires the previous one. DVR playback is unsupported.
+  public func observeMMTApplicationPresentation(limits: MMTApplicationPresentationLimits = .init())
+    async throws -> MMTApplicationPresentationObservation
+  {
     guard source?.isLive == true, source?.isDVR == false, livePhase == .connected,
       livePause == nil, let run, run.generation == generation,
       state == .preparing || state == .ready || state == .playing || state == .buffering
-    else { throw MMTApplicationDataError.notLive }
+    else { throw MMTApplicationDataError.notActive }
     if catalog?.mmtService == false { throw MMTApplicationDataError.unsupported }
     try Task.checkCancellation()
     let id = UUID()
-    let observation = try MMTApplicationObservation(id: id) { [weak self] in
-      await self?.retireMMTApplication(id: id)
-    }
+    let observation = try MMTApplicationPresentationObservation(
+      id: id, limits: limits,
+      clock: { [weak self] in await self?.mmtApplicationClock(id: id) },
+      onCancel: { [weak self] in await self?.retireMMTApplication(id: id) })
     mmtApplication?.finish()
     mmtApplication = observation
-    run.worker.configureMMTApplication(observation)
+    run.worker.configureMMTApplication(observation.reception)
     return observation
+  }
+
+  private func mmtApplicationClock(id: UUID) async -> MMTApplicationPresentationClock? {
+    let token = generation
+    let (receipt, proof) = await presentedReceipt()
+    guard mmtApplication?.id == id, token == generation, let identity = receipt.identity,
+      let proof, let clock = informationPublication()?.clock, let service = catalog?.serviceID
+    else { return nil }
+    var time = (receipt.position ?? identity.pts).native
+    time.epoch = identity.nativeEpoch
+    return .init(
+      proof: proof, correlation: clock, service: service, identity: identity, time: time,
+      paused: receipt.frozen || state != .playing && state != .buffering)
   }
 
   private func retireMMTApplication(id: UUID? = nil) {

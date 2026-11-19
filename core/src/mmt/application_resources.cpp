@@ -121,6 +121,7 @@ bool same_scope(const KirinoMMTApplicationResourceScope &a,
 struct ApplicationResourceVersion {
   storage::RetainedLease lease;
   mutable std::mutex mutex;
+  bool limited = false;
   const std::shared_ptr<const ApplicationDirectories> directories;
   Files files;
   size_t remaining_indices = 0;
@@ -164,7 +165,21 @@ KirinoStatus read_resource_version(const std::shared_ptr<const ApplicationResour
     out.status = file->second.limited ? KIRINO_MMT_APPLICATION_RESOURCE_LIMITED
                                       : KIRINO_MMT_APPLICATION_RESOURCE_PENDING;
   }
+  if (version->limited && out.status == KIRINO_MMT_APPLICATION_RESOURCE_PENDING)
+    out.status = KIRINO_MMT_APPLICATION_RESOURCE_LIMITED;
   return KIRINO_OK;
+}
+
+bool resource_version_current(const std::shared_ptr<const ApplicationResourceVersion> &version,
+                              const KirinoMMTApplicationResourceReceipt &receipt) noexcept {
+  if (!version || receipt.scope.directory_index >= version->directories->views.size() ||
+      !same_scope(version->directories->views[receipt.scope.directory_index].scope, receipt.scope))
+    return false;
+  std::lock_guard lock(version->mutex);
+  return std::ranges::any_of(version->files, [&](const auto &entry) {
+    return entry.second.directory == receipt.scope.directory_index && entry.second.resource &&
+           entry.second.resource->view.receipt.file_incarnation == receipt.file_incarnation;
+  });
 }
 
 class ApplicationResources::Impl {
@@ -280,14 +295,7 @@ public:
   }
 
   bool is_current(const KirinoMMTApplicationResourceReceipt &receipt) const noexcept {
-    if (!current(receipt.scope) || !version)
-      return false;
-    std::lock_guard lock(version->mutex);
-    return std::ranges::any_of(version->files, [&](const auto &entry) {
-      const auto &file = entry.second;
-      return file.directory == receipt.scope.directory_index && file.resource &&
-             file.resource->view.receipt.file_incarnation == receipt.file_incarnation;
-    });
+    return current(receipt.scope) && resource_version_current(version, receipt);
   }
 
 private:
@@ -443,6 +451,10 @@ private:
       if (stopping || revision != generation || status == KIRINO_LIMIT)
         return;
       status = KIRINO_LIMIT;
+      if (version) {
+        std::lock_guard resource_lock(version->mutex);
+        version->limited = true;
+      }
       owner.publish(KIRINO_MMT_APPLICATION_DIRECTORY);
     }
     owner.signal_update();

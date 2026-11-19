@@ -99,4 +99,9 @@ snapshotが固定したdirectoryの次版を先読みしても、その旧版の
 同じ版の未着ファイルはsnapshot作成後も到着でき、取り外し後も固定した版を読み出せます。  
 EMTは一般イベント、NPT参照、視聴者参加を別種で公開します。一般イベントは即時・NPT指定を扱い、他のモードやscale 3以外の参照は未対応として生値とsupport statusを保持します。  
 非現行、CRC不正、宣言外経路、1024バイトを超えるprivate dataは受理しません。  
-`kirino_mmt_application_event_timing`ではNPT参照タグを最大1個選び、一般イベントとは別タグを使います。
+`kirino_mmt_application_event_timing`ではNPT参照タグを最大1個選び、一般イベントとは別タグを使います。  
+
+## Appleの再生セッションで使う
+
+`PlaybackSession.observeMMTApplicationPresentation()`は選択サービスに従い、提示位置で有効な基準、変更、イベント、視聴者参加、未対応信号、gapを非同期シーケンスで返します。  
+一般イベントは最大3タグと、独立したNPT参照タグ1個を指定します。資源取得後と文書採用直前に`isCurrent`で提示receiptを再確認してください。詳細は[Apple再生API](../api/apple-playback.md)を参照してください。

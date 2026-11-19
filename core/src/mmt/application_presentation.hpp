@@ -9,6 +9,7 @@ struct KirinoMMTApplicationSnapshot {
   std::atomic<size_t> references{1};
   KirinoMMTApplicationCursor cursor{};
   uint64_t evicted_through = 0;
+  uint64_t processed_end = 0;
   KirinoStatus status = KIRINO_OK;
   KirinoMMTApplicationData::Change baseline;
   std::vector<KirinoMMTApplicationData::Change> history;

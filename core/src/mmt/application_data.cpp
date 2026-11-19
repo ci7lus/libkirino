@@ -335,6 +335,7 @@ void KirinoMMTApplicationData::publish(
 
 void KirinoMMTApplicationData::reset(KirinoStatus status) noexcept {
   state_completion_ = 0;
+  processed_end_ = 0;
   references_.reset();
   layout_.reset();
   route_.reset();

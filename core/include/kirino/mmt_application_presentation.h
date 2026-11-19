@@ -20,6 +20,7 @@ typedef struct {
   KirinoObservationID observation;
   KirinoServiceID service;
   uint64_t native_epoch, presentation_epoch, source_offset, state_sequence, evicted_through;
+  uint64_t receiver_sequence;
   KirinoTime presented, utc_lower, utc_upper;
   KirinoMMTApplicationStateView application;
   const KirinoMMTApplicationProjectedChangeView *changes;
@@ -64,6 +65,8 @@ KirinoStatus kirino_mmt_application_projection_resource(const KirinoMMTApplicati
                                                         const KirinoMMTApplicationResourceScope *,
                                                         const uint8_t *, size_t,
                                                         KirinoMMTApplicationResourceResult *);
+bool kirino_mmt_application_projection_is_resource_current(
+    const KirinoMMTApplicationProjection *, const KirinoMMTApplicationResourceReceipt *);
 /* The caller selects at most one NPT reference tag. A different general-event
  * tag is expected. No reference is required for immediate events. */
 KirinoStatus kirino_mmt_application_event_timing(const KirinoMMTApplicationProjection *,

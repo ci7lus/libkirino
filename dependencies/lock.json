@@ -274,6 +274,10 @@
         {
           "path": "dependencies/patches/libaribtlv/0017-bs4k-application-resources.patch",
           "sha256": "6bbc782037c7b05d161a8c32f20383b9017419769e14ed529f9cac82ab5ff658"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0009-application-presentation-signalling.patch",
+          "sha256": "0dc94f43deefeeb319688fa51e0d169c5c4cd89ea450d165b3b26e71e1a10588"
         }
       ],
       "configure": [

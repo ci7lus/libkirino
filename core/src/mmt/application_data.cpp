@@ -13,7 +13,8 @@ constexpr size_t default_bytes = 8 * 1024 * 1024;
 constexpr size_t page_bytes = sizeof(KirinoMMTApplicationPage);
 constexpr size_t page_change_bytes = sizeof(KirinoMMTApplicationChangeView) +
                                      sizeof(std::shared_ptr<const ApplicationTable>) +
-                                     sizeof(std::shared_ptr<const ApplicationDirectories>);
+                                     sizeof(std::shared_ptr<const ApplicationDirectories>) +
+                                     sizeof(std::shared_ptr<const ApplicationLayout>);
 constexpr size_t minimum_change_page_bytes = page_bytes + page_change_bytes;
 
 uint64_t next_collector_id() {
@@ -272,6 +273,7 @@ KirinoMMTApplicationStateView KirinoMMTApplicationData::state() const noexcept {
       }
   }
   view.resource_status = resources_->status();
+  view.layout = layout_ ? &layout_->view : nullptr;
   return view;
 }
 
@@ -288,12 +290,16 @@ void KirinoMMTApplicationData::publish(KirinoMMTApplicationChangeKind kind) noex
     evict();
   ++sequence_;
   const auto view = state();
-  history_[(first_ + count_) % history_limit_] = {
-      {kind, sequence_, view}, table_, view.directory_count ? resources_->directories() : nullptr};
+  history_[(first_ + count_) % history_limit_] = {{kind, sequence_, view},
+                                                  table_,
+                                                  view.directory_count ? resources_->directories()
+                                                                       : nullptr,
+                                                  layout_};
   ++count_;
 }
 
 void KirinoMMTApplicationData::reset(KirinoStatus status) noexcept {
+  layout_.reset();
   route_.reset();
   dt_incarnation_ = 0;
   table_.reset();
@@ -306,6 +312,7 @@ void KirinoMMTApplicationData::reset(KirinoStatus status) noexcept {
 }
 
 void KirinoMMTApplicationData::lose_publication(KirinoStatus status) noexcept {
+  layout_.reset();
   table_.reset();
   resources_->reset();
   while (count_)
@@ -322,6 +329,7 @@ void KirinoMMTApplicationData::on_application_route(
   const bool same_source = route_ && next && route_->same_ait_source(*next);
   if (!same_source) {
     table_.reset();
+    layout_.reset();
     status_ = KIRINO_OK;
   }
   const auto previous_dt = dt_incarnation_;
@@ -369,6 +377,27 @@ bool KirinoMMTApplicationData::on_mh_ait(const MhAit &ait) noexcept {
   lock.unlock();
   signal_update();
   return status == KIRINO_OK;
+}
+
+void KirinoMMTApplicationData::on_layout(const aribtlv::LayoutConfiguration &layout) noexcept {
+  std::unique_lock lock(mutex_);
+  if (!owner_ || !route_)
+    return;
+  const auto required = ApplicationLayout::retained_bytes(layout) + minimum_change_page_bytes;
+  while (count_ && budget_->available() < required)
+    evict();
+  const auto status = api::boundary([&] {
+    if (budget_->available() < required)
+      return KIRINO_LIMIT;
+    layout_ = std::make_shared<ApplicationLayout>(budget_, layout, observation_, service_,
+                                                  route_->flow_generation, sequence_ + 1);
+    publish(KIRINO_MMT_APPLICATION_LAYOUT);
+    return KIRINO_OK;
+  });
+  if (status != KIRINO_OK)
+    lose_publication(status);
+  lock.unlock();
+  signal_update();
 }
 
 KirinoStatus KirinoMMTApplicationData::read(const KirinoMMTApplicationCursor *cursor,
@@ -419,17 +448,20 @@ KirinoStatus KirinoMMTApplicationData::read(const KirinoMMTApplicationCursor *cu
   if (!cursor) {
     page->view.baseline = state();
     page->baseline = table_;
+    page->baseline_layout = layout_;
     if (page->view.baseline.directory_count)
       page->baseline_directories = resources_->directories();
   } else if (count) {
     page->changes = std::make_unique<KirinoMMTApplicationChangeView[]>(count);
     page->tables = std::make_unique<std::shared_ptr<const ApplicationTable>[]>(count);
     page->directories = std::make_unique<std::shared_ptr<const ApplicationDirectories>[]>(count);
+    page->layouts = std::make_unique<std::shared_ptr<const ApplicationLayout>[]>(count);
     for (size_t i = 0; i < count; ++i) {
       const auto &entry = history_[(first_ + offset + i) % history_limit_];
       page->changes[i] = entry.view;
       page->tables[i] = entry.table;
       page->directories[i] = entry.directories;
+      page->layouts[i] = entry.layout;
     }
     page->view.changes = page->changes.get();
     page->view.change_count = count;

@@ -21,5 +21,6 @@
 | [0015-product-application-signalling](0015-product-application-signalling.patch) | ARIB-HTML5のサービス記述子と、指定した経路から受信したMH-AITのメッセージを渡します。 |
 | [0016-product-application-data](0016-product-application-data.patch) | 指定したアプリケーションのデータを収集し、資源の削除とリセットを利用側に通知します。 |
 | [0017-bs4k-application-resources](0017-bs4k-application-resources.patch) | BS4Kアプリケーションの伝送情報を使って資源を識別し、受信したデータを組み立てます。 |
+| [0009-application-presentation-signalling](0009-application-presentation-signalling.patch) | 要求されたLCTの受信完了位置と、EMTが通知するNPT・UTCの対応を報告します。 |
 
 パッケージ、経路、現在・次番組の扱いはARIB TR-B39 2.5-E1の13.1、14.3.1、18.1、34.1〜34.3、34.17節を参照します。時刻付きMFUの順序は同規格の第1部第7編5.5.2.3節、表5-15・5-17に従います。IPとUDPのチェックサムはRFC 791の3.1節、RFC 768、RFC 2460の8.1節に基づきます。

@@ -100,6 +100,30 @@ typedef struct {
 } KirinoMMTApplicationView;
 
 typedef struct {
+  uint8_t region_number, left_top_pos_x, left_top_pos_y;
+  uint8_t right_down_pos_x, right_down_pos_y, layer_order;
+} KirinoMMTApplicationLayoutRegionView;
+
+typedef struct {
+  uint8_t layout_number, device_id;
+  const KirinoMMTApplicationLayoutRegionView *regions;
+  size_t region_count;
+} KirinoMMTApplicationLayoutDeviceView;
+
+typedef struct {
+  KirinoObservationID observation;
+  KirinoServiceID service;
+  KirinoMMTContextView context;
+  uint16_t source_packet;
+  uint8_t wire_version;
+  uint64_t route_generation, incarnation, completion_offset;
+  const KirinoMMTApplicationLayoutDeviceView *devices;
+  size_t device_count;
+  bool has_background_color;
+  uint32_t background_color_rgb;
+} KirinoMMTApplicationLayoutView;
+
+typedef struct {
   KirinoMMTContextView context;
   uint64_t flow_generation;
   uint16_t ait_packet;
@@ -156,12 +180,14 @@ typedef struct {
   const KirinoMMTApplicationDirectoryView *directories;
   size_t directory_count;
   KirinoStatus resource_status; /* Resource acquisition limit or failure, independent of AIT. */
+  const KirinoMMTApplicationLayoutView *layout;
 } KirinoMMTApplicationStateView;
 
 typedef enum {
   KIRINO_MMT_APPLICATION_ROUTE,
   KIRINO_MMT_APPLICATION_AIT,
-  KIRINO_MMT_APPLICATION_DIRECTORY
+  KIRINO_MMT_APPLICATION_DIRECTORY,
+  KIRINO_MMT_APPLICATION_LAYOUT
 } KirinoMMTApplicationChangeKind;
 
 typedef struct {

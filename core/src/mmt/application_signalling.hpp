@@ -11,6 +11,7 @@ namespace aribtlv {
 struct DataDirectoryTable;
 struct DataAssetManagementTable;
 struct DataUnit;
+struct LayoutConfiguration;
 } // namespace aribtlv
 
 namespace kirino::mmt {
@@ -23,6 +24,7 @@ struct ApplicationRoute {
   std::optional<uint16_t> dt_packet;
   uint8_t document_resolution = 0;
   uint64_t data_generation = 0;
+  uint16_t mpt_packet = 0;
 
   bool same_ait_source(const ApplicationRoute &other) const noexcept;
   bool operator==(const ApplicationRoute &other) const noexcept;
@@ -80,6 +82,8 @@ struct ApplicationSink {
   virtual void on_application_route(const std::optional<ApplicationRoute> &) noexcept = 0;
   // A failed publication can retry on the next wire repeat.
   virtual bool on_mh_ait(const MhAit &) noexcept = 0;
+
+  virtual void on_layout(const aribtlv::LayoutConfiguration &) noexcept {}
 
   virtual std::shared_ptr<std::pmr::memory_resource> application_data_storage() const noexcept {
     return {};

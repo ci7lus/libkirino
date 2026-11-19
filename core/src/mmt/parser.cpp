@@ -329,6 +329,7 @@ struct Parser::Impl final : aribtlv::Sink {
                                     route.dt_message_flag,
                                     route.dt_packet_id,
                                     route.document_resolution};
+            next->mpt_packet = *service->mpt_source_packet;
             if (app->data)
               data = &*app->data;
           }
@@ -369,6 +370,13 @@ struct Parser::Impl final : aribtlv::Sink {
       ait_version = table->version;
     else
       ait_version.reset();
+  }
+
+  void onLayoutConfiguration(const aribtlv::LayoutConfiguration &layout) override {
+    if (application_sink && application_route &&
+        from_provider(layout.context) == application_route->context &&
+        layout.source_packet_id == application_route->mpt_packet)
+      application_sink->on_layout(layout);
   }
 
   bool accepts_application_data(const aribtlv::TransportContext &context,

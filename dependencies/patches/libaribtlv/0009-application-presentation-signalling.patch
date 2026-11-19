@@ -1,0 +1,66 @@
+--- a/include/aribtlv/types.hpp
++++ b/include/aribtlv/types.hpp
+@@ -213,6 +213,7 @@
+     // ARIB STD-B60 Background_Color_Descriptor, encoded as 0xRRGGBB.
+     std::optional<std::uint32_t> background_color_rgb;
+     std::uint64_t input_offset = 0;
++    std::uint64_t input_end_offset = 0;
+     bool operator==(const LayoutConfiguration&) const = default;
+ };
+ 
+--- a/src/demuxer.cpp
++++ b/src/demuxer.cpp
+@@ -115,6 +115,7 @@
+     }
+ 
+     void set_application_signalling(bool enabled, std::optional<ApplicationSignallingSource> source) {
++        layouts_.clear();
+         ip_.set_application_signalling(enabled, std::move(source));
+     }
+ 
+--- a/src/mmtp_parser.hpp
++++ b/src/mmtp_parser.hpp
+@@ -371,7 +371,7 @@
+     bool parse_package_list(const std::uint8_t* data, std::size_t size,
+                             std::uint16_t packet_id, std::uint64_t input_offset);
+     bool parse_lct(const std::uint8_t* data, std::size_t size,
+-                   std::uint16_t packet_id, std::uint64_t input_offset);
++                   std::uint16_t packet_id, std::uint64_t input_offset, std::uint64_t input_end_offset);
+     bool parse_mh_ait(const std::uint8_t* data, std::size_t size,
+                       std::uint16_t packet_id, std::uint64_t input_offset);
+     bool parse_mh_eit(const std::uint8_t* data, std::size_t size,
+--- a/src/mmtp_signalling_tables.cpp
++++ b/src/mmtp_signalling_tables.cpp
+@@ -52,12 +52,13 @@
+                 read_be16(tables.current() + 2));
+             const std::uint8_t* table = nullptr;
+             if (!tables.read_view(table_size, table)) return false;
+-            if (table_id == 0x81 && limits_.collection_policy == CollectionPolicy::Information) continue;
++            if (table_id == 0x81 && limits_.collection_policy == CollectionPolicy::Information &&
++                !application_signalling_.enabled) continue;
+             const bool valid = table_id == 0x20
+                 ? parse_mpt(table, table_size, packet_id, input_range)
+                 : table_id == 0x80
+                     ? parse_package_list(table, table_size, packet_id, input_offset)
+-                    : parse_lct(table, table_size, packet_id, input_offset);
++                    : parse_lct(table, table_size, packet_id, input_offset, input_range.end);
+             if (!valid) return false;
+         } else if (table_id >= 0x81) {
+             if (tables.remaining() < 3) return false;
+@@ -107,7 +108,7 @@
+ 
+ bool MmtpParser::parse_lct(const std::uint8_t* data, const std::size_t size,
+                            const std::uint16_t packet_id,
+-                           const std::uint64_t input_offset) {
++                           const std::uint64_t input_offset, const std::uint64_t input_end_offset) {
+     if (size < 5 || data[0] != 0x81) return false;
+     const auto declared_size = static_cast<std::size_t>(read_be16(data + 2));
+     if (declared_size != size - 4) return false;
+@@ -117,6 +118,7 @@
+     configuration.source_packet_id = packet_id;
+     configuration.version = data[1];
+     configuration.input_offset = input_offset;
++    configuration.input_end_offset = input_end_offset;
+ 
+     ByteReader body(data + 4, declared_size);
+     std::uint8_t device_count = 0;

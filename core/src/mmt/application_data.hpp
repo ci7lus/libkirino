@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "kirino/mmt_application_data.h"
+#include "mmt/application_events.hpp"
 #include "mmt/application_resources.hpp"
 #include "mmt/application_signalling.hpp"
 #include "storage/retained_budget.hpp"
@@ -22,7 +23,9 @@ struct KirinoMMTApplicationPage {
   std::unique_ptr<KirinoMMTApplicationChangeView[]> changes;
   std::unique_ptr<std::shared_ptr<const kirino::mmt::ApplicationTable>[]> tables;
   std::shared_ptr<const kirino::mmt::ApplicationDirectories> baseline_directories;
+  std::shared_ptr<const kirino::mmt::ApplicationLayout> baseline_layout;
   std::unique_ptr<std::shared_ptr<const kirino::mmt::ApplicationDirectories>[]> directories;
+  std::unique_ptr<std::shared_ptr<const kirino::mmt::ApplicationLayout>[]> layouts;
 };
 
 struct KirinoMMTApplicationResource {
@@ -51,6 +54,7 @@ struct KirinoMMTApplicationData final : kirino::mmt::ApplicationSink {
 
   void on_application_route(const std::optional<kirino::mmt::ApplicationRoute> &) noexcept override;
   bool on_mh_ait(const kirino::mmt::MhAit &) noexcept override;
+  void on_layout(const aribtlv::LayoutConfiguration &) noexcept override;
   aribtlv::storage::Resource application_data_storage() const noexcept override;
   void on_data_directory(const aribtlv::DataDirectoryTable &, size_t) noexcept override;
   void on_data_management(const aribtlv::DataAssetManagementTable &, size_t) noexcept override;
@@ -64,6 +68,7 @@ private:
     KirinoMMTApplicationChangeView view{};
     std::shared_ptr<const kirino::mmt::ApplicationTable> table;
     std::shared_ptr<const kirino::mmt::ApplicationDirectories> directories;
+    std::shared_ptr<const kirino::mmt::ApplicationLayout> layout;
   };
 
   const uint64_t id_;
@@ -79,6 +84,7 @@ private:
   std::optional<kirino::mmt::ApplicationRoute> route_;
   uint64_t dt_incarnation_ = 0;
   std::shared_ptr<const kirino::mmt::ApplicationTable> table_;
+  std::shared_ptr<const kirino::mmt::ApplicationLayout> layout_;
   KirinoStatus status_ = KIRINO_CANCELLED;
   size_t first_ = 0, count_ = 0;
   uint64_t evicted_through_ = 0, lost_at_ = 0;

@@ -129,7 +129,7 @@ actor MMTApplicationPresentationCoordinator {
     current = baseline
     stateSignature = signature(baseline)
     pending.removeAll()
-    fired.removeAll()
+    if reason == .presentationChanged || reason == .acquisitionChanged { fired.removeAll() }
     for mailbox in mailboxes.values { mailbox.reset(reason, baseline: current) }
   }
   private func signature(_ state: MMTApplicationPresentationState) -> String {
@@ -366,7 +366,7 @@ actor MMTApplicationPresentationCoordinator {
     default: throw MMTApplicationDataError.stale
     }
   }
-  private func publishUnavailable(
+  func publishUnavailable(
     epoch: UInt64, state: ProgramProjectionState = .unknown, reason: ProgramProjectionReason
   ) {
     let unavailable = MMTApplicationPresentationState.unavailable(

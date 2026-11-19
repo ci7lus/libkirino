@@ -392,6 +392,39 @@ final class MMTApplicationPresentationTests: XCTestCase, @unchecked Sendable {
     await coordinator.close()
   }
 
+  func testClockGapDoesNotReplayAnAlreadyDeliveredEvent() async throws {
+    let coordinator = MMTApplicationPresentationCoordinator()
+    let lease = try await coordinator.subscribe()
+    _ = try await lease.mailbox.next()
+    try await coordinator.setEventSelection(.init(generalTags: [40]))
+    let a = state(1)
+    let sent = event(2, target: 3)
+    await coordinator.accept(
+      .init(
+        epoch: 1, receiverSequence: 2, utcLowerMicroseconds: 3,
+        latestState: a,
+        states: [.init(sequence: 1, activationMicroseconds: 3, kind: .ait, state: a)],
+        events: [sent]))
+    _ = try await lease.mailbox.next()
+    _ = try await lease.mailbox.next()
+    await coordinator.publishUnavailable(epoch: 1, state: .stale, reason: .evicted)
+    guard case .gap(.historyLost) = try await lease.mailbox.next() else {
+      return XCTFail("Expected clock gap")
+    }
+    _ = try await lease.mailbox.next()
+    await coordinator.accept(
+      .init(
+        epoch: 1, receiverSequence: 2, utcLowerMicroseconds: 4,
+        latestState: a, events: [sent]))
+    _ = try await lease.mailbox.next()  // Current state is proven again.
+    await coordinator.accept(
+      .init(
+        epoch: 1, receiverSequence: 2, utcLowerMicroseconds: 5,
+        latestState: a, events: [sent]))
+    try await noDelivery(lease.mailbox)
+    await coordinator.close()
+  }
+
   func testSuspendedEOFCannotCloseResetOrCancelledLifetime() async throws {
     for resetting in [true, false] {
       let gate = MMTApplicationEOFClockGate()

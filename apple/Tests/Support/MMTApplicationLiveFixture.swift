@@ -75,7 +75,8 @@ struct MMTApplicationLiveFixture: Sendable {
 
   func application(
     version: Int, sequence: Int, control: UInt8 = 1, permission: UInt8 = 0x20,
-    service: Service = .first
+    service: Service = .first,
+    descriptorPayload: [UInt8]? = [5, 0, 0x10, 1, 1, 1, 0xe1, 0xff, 0x42]
   ) -> Data {
     let protocolID: Int
     let base: String
@@ -90,7 +91,7 @@ struct MMTApplicationLiveFixture: Sendable {
       base = url.absoluteString
       path = Self.queryPath
     }
-    let profile = descriptor(0x8029, [5, 0, 0x10, 1, 1, 1, 0xe1, 0xff, 0x42])
+    let profile = descriptorPayload.map { descriptor(0x8029, $0) } ?? []
     let transport = descriptor(0x802a, be16(protocolID) + [0x42] + string8(base) + [0])
     let location = descriptor(0x802b, Array(path.utf8))
     let permissions = descriptor(0x802c, [1, 0, permission, 0])

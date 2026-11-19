@@ -50,12 +50,44 @@ public enum MMTApplicationPermissions: Sendable, Equatable {
   case declared([MMTApplicationPermissionRule])
 }
 
+public enum MMTApplicationVisibility: UInt8, Sendable, Equatable {
+  case invisible = 0
+  case applicationsOnly = 1
+  case reserved = 2
+  case usersAndApplications = 3
+}
+
+public struct MMTApplicationDescriptorFields: Sendable, Equatable {
+  public let visibility: MMTApplicationVisibility
+  public let serviceBound: Bool
+  public let applicationPriority: UInt8
+  public let presentApplicationPriority: Bool
+  public let profiles: [MMTApplicationProfile]
+
+  fileprivate init(_ view: KirinoMMTApplicationDescriptorView) {
+    visibility = MMTApplicationVisibility(rawValue: view.visibility)!
+    serviceBound = view.service_bound
+    applicationPriority = view.application_priority
+    presentApplicationPriority = view.present_application_priority
+    profiles = nativeValues(view.profiles, view.profile_count).map(MMTApplicationProfile.init)
+  }
+}
+
+public enum MMTApplicationDescriptor: Sendable, Equatable {
+  case missing, invalid
+  case declared(MMTApplicationDescriptorFields)
+}
+
+public enum MMTApplicationRecordingSupport: Sendable, Equatable {
+  case supported, unsupported
+}
+
 public struct MMTApplication: Sendable, Equatable {
   public let organizationID: UInt16
   public let applicationID: UInt32
   public let controlCode: UInt8
-  public let profiles: [MMTApplicationProfile]
-  public let presentApplicationPriority: Bool?
+  public let descriptor: MMTApplicationDescriptor
+  public let recordingSupport: MMTApplicationRecordingSupport
   public let permissions: MMTApplicationPermissions
   /// An unusable entry does not suppress the control code or permission facts.
   public let entry: MMTApplicationEntry?
@@ -64,9 +96,15 @@ public struct MMTApplication: Sendable, Equatable {
     organizationID = view.organization_id
     applicationID = view.application_id
     controlCode = view.control_code
-    profiles = nativeValues(view.profiles, view.profile_count).map(MMTApplicationProfile.init)
-    presentApplicationPriority =
-      view.has_present_application_priority ? view.present_application_priority : nil
+    switch view.descriptor.state {
+    case KIRINO_MMT_APPLICATION_DESCRIPTOR_MISSING: descriptor = .missing
+    case KIRINO_MMT_APPLICATION_DESCRIPTOR_DECLARED:
+      descriptor = .declared(MMTApplicationDescriptorFields(view.descriptor))
+    default: descriptor = .invalid
+    }
+    recordingSupport =
+      view.recording_support == KIRINO_MMT_APPLICATION_RECORDING_SUPPORTED
+      ? .supported : .unsupported
     switch view.permission_state {
     case KIRINO_MMT_APPLICATION_PERMISSION_MISSING: permissions = .missing
     case KIRINO_MMT_APPLICATION_PERMISSION_DECLARED:

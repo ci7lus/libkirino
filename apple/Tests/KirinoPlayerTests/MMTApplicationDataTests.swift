@@ -7,6 +7,45 @@ import XCTest
 @testable import KirinoPlayer
 
 final class MMTApplicationDataTests: XCTestCase, @unchecked Sendable {
+  func testApplicationDescriptorPreservesVisibilityAndStatus() async throws {
+    let live = try await startApplicationLive(.broadcast)
+    defer { Task { await live.session.stop() } }
+    let observation = try await observeApplication(live.session)
+    var reader = MMTTestReader(observation)
+    _ = try await reader.baseline()
+    for visibility in UInt8(0)...3 {
+      live.server.sendLive(
+        live.fixture.media(groups: (4 + Int(visibility))..<(5 + Int(visibility)))
+          + live.fixture.application(
+            version: Int(visibility), sequence: Int(visibility) + 1,
+            descriptorPayload: [5, 0, 0x10, 1, 1, 1, 0x81 | (visibility << 5), 0xff, 0x42]))
+      let state = try await reader.change(.ait)
+      let app = try XCTUnwrap(state.ait?.applications.first)
+      guard case .declared(let fields) = app.descriptor else {
+        return XCTFail("Expected descriptor")
+      }
+      XCTAssertEqual(fields.visibility.rawValue, visibility)
+      XCTAssertTrue(fields.serviceBound)
+      XCTAssertTrue(fields.presentApplicationPriority)
+      XCTAssertEqual(fields.applicationPriority, 255)
+      XCTAssertEqual(fields.profiles.first?.id, 0x10)
+    }
+    for (index, payload) in [nil, [UInt8(5), 0]].enumerated() {
+      live.server.sendLive(
+        live.fixture.application(
+          version: 10 + index, sequence: 10 + index,
+          control: 4, permission: 0x40, descriptorPayload: payload))
+      let state = try await reader.change(.ait)
+      let app = try XCTUnwrap(state.ait?.applications.first)
+      XCTAssertEqual(app.descriptor, index == 0 ? .missing : .invalid)
+      XCTAssertEqual(app.controlCode, 4)
+      guard case .declared(let rules) = app.permissions else {
+        return XCTFail("Expected permissions")
+      }
+      XCTAssertEqual(rules.first?.bitmap, 0x40)
+    }
+  }
+
   func testObservationRequiresLiveSession() async throws {
     let backend = await FakeOutput()
     let session = await PlaybackSession(

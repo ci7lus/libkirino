@@ -105,6 +105,52 @@ struct Input {
   }
 };
 
+void application_descriptor_visibility_and_status() {
+  Input input;
+  auto data = create();
+  input.attach(data);
+  input.route();
+  for (uint8_t visibility = 0; visibility != 4; ++visibility) {
+    auto descriptors = application_descriptor(0x42, uint8_t(0x81 | (visibility << 5)));
+    append(descriptors, selector(3, http_base));
+    descriptor(descriptors, 0x802b, bytes(http_path));
+    input.feed(signal(10 + visibility, ait(descriptors, visibility), ait_packet));
+    const auto page = read(data);
+    const auto &app = view(page).baseline.applications[0];
+    CHECK_EQ(app.descriptor.state, KIRINO_MMT_APPLICATION_DESCRIPTOR_DECLARED);
+    CHECK_EQ(app.descriptor.visibility, visibility);
+    CHECK(app.descriptor.service_bound);
+    CHECK(app.descriptor.present_application_priority);
+    CHECK_EQ(app.descriptor.application_priority, 255);
+    CHECK_EQ(app.descriptor.profile_count, 1u);
+    CHECK_EQ(app.entry.kind, KIRINO_MMT_APPLICATION_ENTRY_HTTP);
+  }
+  for (unsigned kind = 0; kind != 4; ++kind) {
+    Bytes descriptors;
+    if (kind == 1)
+      descriptor(descriptors, 0x8029, {5, 0});
+    if (kind == 2) {
+      descriptors = application_descriptor();
+      append(descriptors, application_descriptor());
+    }
+    if (kind == 3) {
+      descriptors = application_descriptor();
+      descriptor(descriptors, 0x803b, {}); // MH-playback application descriptor.
+    }
+    descriptor(descriptors, 0x802c, {1, 0, 0x40, 0});
+    input.feed(signal(20 + kind, ait(descriptors, 10 + kind, 4), ait_packet));
+    const auto page = read(data);
+    const auto &app = view(page).baseline.applications[0];
+    CHECK_EQ(app.control_code, 4);
+    CHECK_EQ(app.permission_state, KIRINO_MMT_APPLICATION_PERMISSION_DECLARED);
+    CHECK_EQ(app.descriptor.state, kind == 0   ? KIRINO_MMT_APPLICATION_DESCRIPTOR_MISSING
+                                   : kind == 3 ? KIRINO_MMT_APPLICATION_DESCRIPTOR_DECLARED
+                                               : KIRINO_MMT_APPLICATION_DESCRIPTOR_INVALID);
+    CHECK_EQ(app.recording_support, kind == 3 ? KIRINO_MMT_APPLICATION_RECORDING_UNSUPPORTED
+                                              : KIRINO_MMT_APPLICATION_RECORDING_SUPPORTED);
+  }
+}
+
 void same_feed_orders_control_and_owns_exact_facts() {
   Input input(KIRINO_ANALYSIS_FINITE);
   auto data = create();
@@ -175,10 +221,10 @@ void same_feed_orders_control_and_owns_exact_facts() {
   data.reset();
   CHECK_EQ(c.applications[0].entry.kind, KIRINO_MMT_APPLICATION_ENTRY_HTTP);
   CHECK_EQ(string(c.applications[0].entry.value.http_url), http_url);
-  CHECK(c.applications[0].has_present_application_priority);
-  CHECK(c.applications[0].present_application_priority);
-  CHECK_EQ(c.applications[0].profile_count, 1u);
-  CHECK_EQ(c.applications[0].profiles[0].id, 0x10u);
+  CHECK_EQ(c.applications[0].descriptor.state, KIRINO_MMT_APPLICATION_DESCRIPTOR_DECLARED);
+  CHECK(c.applications[0].descriptor.present_application_priority);
+  CHECK_EQ(c.applications[0].descriptor.profile_count, 1u);
+  CHECK_EQ(c.applications[0].descriptor.profiles[0].id, 0x10u);
   CHECK_EQ(c.applications[0].permission_state, KIRINO_MMT_APPLICATION_PERMISSION_DECLARED);
   CHECK_EQ(c.applications[0].permission_count, 2u);
   const auto *rules = c.applications[0].permissions;
@@ -738,6 +784,7 @@ void retained_body_pressure_recovers_without_losing_ait() {
 
 int main() {
   try {
+    application_descriptor_visibility_and_status();
     wire_version_wrap_recovers_after_publication_loss();
     same_feed_orders_control_and_owns_exact_facts();
     small_history_reports_gap_then_atomic_baseline();

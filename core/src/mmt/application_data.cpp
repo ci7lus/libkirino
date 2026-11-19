@@ -122,12 +122,29 @@ struct ApplicationTable {
       row.organization_id = app.organization_id;
       row.application_id = app.application_id;
       row.control_code = app.control_code;
-      row.has_present_application_priority = app.present_application_priority.has_value();
-      row.present_application_priority = app.present_application_priority.value_or(false);
+      switch (app.descriptor_state) {
+      case ApplicationDescriptorState::missing:
+        row.descriptor.state = KIRINO_MMT_APPLICATION_DESCRIPTOR_MISSING;
+        break;
+      case ApplicationDescriptorState::invalid:
+        row.descriptor.state = KIRINO_MMT_APPLICATION_DESCRIPTOR_INVALID;
+        break;
+      case ApplicationDescriptorState::declared:
+        row.descriptor.state = KIRINO_MMT_APPLICATION_DESCRIPTOR_DECLARED;
+        break;
+      }
+      row.descriptor.visibility = app.visibility;
+      row.descriptor.service_bound = app.service_bound;
+      row.descriptor.application_priority = app.application_priority;
+      row.descriptor.present_application_priority =
+          app.present_application_priority.value_or(false);
+      row.recording_support = app.recording_supported
+                                  ? KIRINO_MMT_APPLICATION_RECORDING_SUPPORTED
+                                  : KIRINO_MMT_APPLICATION_RECORDING_UNSUPPORTED;
       row.permission_state = permission_state(app.permission_state);
       auto *p = profiles.append(app.profiles.size());
-      row.profiles = p;
-      row.profile_count = app.profiles.size();
+      row.descriptor.profiles = p;
+      row.descriptor.profile_count = app.profiles.size();
       for (const auto &profile : app.profiles)
         *p++ = {profile.id, profile.major, profile.minor, profile.micro};
 

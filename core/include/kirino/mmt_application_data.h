@@ -55,6 +55,26 @@ typedef struct {
 } KirinoMMTApplicationProfileView;
 
 typedef enum {
+  KIRINO_MMT_APPLICATION_DESCRIPTOR_MISSING,
+  KIRINO_MMT_APPLICATION_DESCRIPTOR_INVALID,
+  KIRINO_MMT_APPLICATION_DESCRIPTOR_DECLARED
+} KirinoMMTApplicationDescriptorState;
+
+typedef struct {
+  KirinoMMTApplicationDescriptorState state;
+  uint8_t visibility; /* Raw two-bit value, including reserved 2. */
+  bool service_bound, present_application_priority;
+  uint8_t application_priority;
+  const KirinoMMTApplicationProfileView *profiles;
+  size_t profile_count;
+} KirinoMMTApplicationDescriptorView;
+
+typedef enum {
+  KIRINO_MMT_APPLICATION_RECORDING_SUPPORTED,
+  KIRINO_MMT_APPLICATION_RECORDING_UNSUPPORTED
+} KirinoMMTApplicationRecordingSupport;
+
+typedef enum {
   KIRINO_MMT_APPLICATION_PERMISSION_MISSING,
   KIRINO_MMT_APPLICATION_PERMISSION_INVALID,
   KIRINO_MMT_APPLICATION_PERMISSION_DECLARED
@@ -71,9 +91,8 @@ typedef struct {
   uint16_t organization_id;
   uint32_t application_id;
   uint8_t control_code;
-  bool has_present_application_priority, present_application_priority;
-  const KirinoMMTApplicationProfileView *profiles;
-  size_t profile_count;
+  KirinoMMTApplicationDescriptorView descriptor;
+  KirinoMMTApplicationRecordingSupport recording_support;
   KirinoMMTApplicationPermissionState permission_state;
   const KirinoMMTApplicationPermissionView *permissions;
   size_t permission_count;

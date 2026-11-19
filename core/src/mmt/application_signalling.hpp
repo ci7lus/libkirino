@@ -49,12 +49,16 @@ struct ApplicationPermission {
   std::vector<std::string> managed_urls;
 };
 enum class ApplicationPermissionState { missing, invalid, declared };
+enum class ApplicationDescriptorState { missing, invalid, declared };
 
 struct Application {
   uint16_t organization_id = 0;
   uint32_t application_id = 0;
   uint8_t control_code = 0;
   std::optional<bool> present_application_priority;
+  ApplicationDescriptorState descriptor_state = ApplicationDescriptorState::missing;
+  uint8_t visibility = 0, application_priority = 0;
+  bool service_bound = false, recording_supported = true;
   std::vector<ApplicationProfile> profiles;
   ApplicationPermissionState permission_state = ApplicationPermissionState::missing;
   std::vector<ApplicationPermission> permissions;

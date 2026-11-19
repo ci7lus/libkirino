@@ -165,7 +165,7 @@ bool application_descriptors(Bytes descriptors, Application &application) {
   std::optional<Bytes> app, location;
   std::array<std::optional<Bytes>, 256> selectors{};
   bool invalid_entry = false, invalid_permission = false;
-  unsigned permission_count = 0;
+  unsigned permission_count = 0, application_count = 0;
   Cursor cursor{descriptors};
   while (!cursor.remaining.empty()) {
     const auto tag_bytes = cursor.take(2);
@@ -185,6 +185,7 @@ bool application_descriptors(Bytes descriptors, Application &application) {
       return false;
     switch (tag) {
     case 0x8029:
+      ++application_count;
       invalid_entry |= app.has_value();
       if (!app)
         app = payload;
@@ -210,6 +211,11 @@ bool application_descriptors(Bytes descriptors, Application &application) {
       if (permission_count > 2 || !permissions(*payload, application.permissions))
         invalid_permission = true;
       break;
+    case 0x803b: // MH-playback application, location and expiration descriptors.
+    case 0x803c:
+    case 0x803d:
+      application.recording_supported = false;
+      break;
     default:
       break;
     }
@@ -220,7 +226,10 @@ bool application_descriptors(Bytes descriptors, Application &application) {
   } else if (permission_count) {
     application.permission_state = ApplicationPermissionState::declared;
   }
-  if (!app || app->empty())
+  if (!app)
+    return true;
+  application.descriptor_state = ApplicationDescriptorState::invalid;
+  if (application_count != 1 || app->empty())
     return true;
   const auto profiles_size = (*app)[0];
   if (profiles_size % 5 || app->size() < size_t(profiles_size) + 3)
@@ -230,6 +239,10 @@ bool application_descriptors(Bytes descriptors, Application &application) {
     application.profiles.push_back({u16(profile), profile[2], profile[3], profile[4]});
   }
   application.present_application_priority = ((*app)[1 + profiles_size] & 1) != 0;
+  application.visibility = ((*app)[1 + profiles_size] >> 5) & 3;
+  application.service_bound = ((*app)[1 + profiles_size] & 0x80) != 0;
+  application.application_priority = (*app)[2 + profiles_size];
+  application.descriptor_state = ApplicationDescriptorState::declared;
   if (!invalid_entry && location && app->size() == size_t(profiles_size) + 4) {
     const auto &selector = selectors[app->back()];
     if (selector)

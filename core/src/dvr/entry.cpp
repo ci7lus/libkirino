@@ -143,6 +143,7 @@ KirinoStatus kirino_dvr_entry_commit(KirinoDVRPreparedEntry *entry, KirinoDVREnt
     for (size_t i = 0; i < snapshot->range_count; ++i)
       if (!d->index->position_end(snapshot->ranges[i].begin, d->store->begin(), d->store->end()))
         return reject(detail, KIRINO_DVR_POSITION_EVICTED);
+    d->index->trim(v.prepared_window.begin_offset);
     d->window = v.prepared_window;
     d->window.state = KIRINO_DVR_ACTIVE;
     d->window.reason = KIRINO_DVR_AVAILABLE;

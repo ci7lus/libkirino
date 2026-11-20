@@ -5,6 +5,7 @@
 #include "input/input_internal.hpp"
 #include "kirino/demux.h"
 #include "kirino/dvr.h"
+#include "latm_initialization_fixture.hpp"
 #include "mmt_live_fixture.hpp"
 #include "ts_fixture.hpp"
 #include <cstdio>
@@ -431,6 +432,154 @@ void catch_up_at_the_edge_returns_to_rolling() {
   kirino_dvr_snapshot_release(committed.snapshot);
 }
 
+void fixed_window_releases_older_index_capacity_for_catch_up() {
+  auto l = limits(4 * part, 12 * part);
+  l.max_index_entries = 8;
+  DVR dvr(l);
+  dvr.feed(mmt_live_fixture::live_wire(9), 0);
+  Snapshot held(dvr.d);
+  const auto old_begin = held.view().ranges[0].begin;
+  const auto position = latest_rap(dvr.d)->position;
+  KirinoDVRPreparedEntry *entry = nullptr;
+  KirinoDVREntryResult committed{};
+  CHECK_EQ(kirino_dvr_entry_prepare(dvr.d, &position, &entry, nullptr), KIRINO_OK);
+  const auto prepared_clock = kirino_dvr_entry_view(entry)->clock;
+  CHECK_EQ(kirino_dvr_entry_commit(entry, &committed, nullptr), KIRINO_OK);
+  kirino_dvr_entry_release(entry);
+  CHECK_GT(committed.window.begin_offset, old_begin.tlv.tlv_offset);
+  CHECK_EQ(committed.window.state, KIRINO_DVR_ACTIVE);
+  dvr.feed(mmt_live_fixture::live_wire(2, 10), 9 * part);
+  const auto status = dvr.status();
+  CHECK_EQ(status.window.state, KIRINO_DVR_ACTIVE);
+  CHECK_EQ(status.reason, KIRINO_DVR_AVAILABLE);
+  CHECK_EQ(status.window.accepted_end, 11 * part);
+  CHECK_EQ(held.view().ranges[0].begin.tlv.tlv_offset, old_begin.tlv.tlv_offset);
+  CHECK_EQ(committed.clock.bootstrap_begin, prepared_clock.bootstrap_begin);
+  CHECK_EQ(committed.clock.tlv.timeline_origin_us, prepared_clock.tlv.timeline_origin_us);
+  uint8_t header[4];
+  auto source = kirino_dvr_reader_source(committed.reader);
+  const auto read = source.read(source.context, header, sizeof header);
+  CHECK_EQ(read.status, KIRINO_OK);
+  CHECK_EQ(read.physical_offset, committed.clock.bootstrap_begin);
+  CHECK_EQ(header[0], 0x7f);
+  KirinoDVRPlaybackSelection selection{};
+  selection.scope = position;
+  selection.has_video = true;
+  KirinoDVREdgeResult edge{};
+  CHECK_EQ(kirino_dvr_live_edge(dvr.d, &selection, &edge, nullptr), KIRINO_OK);
+  CHECK_EQ(edge.reason, KIRINO_DVR_AVAILABLE);
+  CHECK(same_time(time_of(edge.edge), {9, 1, 0, true}));
+  CHECK_EQ(kirino_dvr_complete_catch_up(dvr.d, &selection, time_of(edge.edge), {0, 1, 0, true},
+                                        &edge, nullptr),
+           KIRINO_OK);
+  CHECK(edge.completed);
+  CHECK_EQ(dvr.d->window.state, KIRINO_DVR_ROLLING);
+  kirino_dvr_reader_release(committed.reader);
+  kirino_dvr_snapshot_release(committed.snapshot);
+}
+
+Bytes video_mpu_with_audio(uint32_t mpu) {
+  Bytes video, audio;
+  mmt_fixture::descriptor(video, 0x8011, {0x00, 0x00});
+  mmt_fixture::descriptor(video, 0x8010, {0, 0, 0, 0, 0, 'j', 'p', 'n'});
+  mmt_fixture::timing_descriptors(video, mpu, 180000, 1, uint64_t(99 + mpu) << 32);
+  mmt_fixture::descriptor(audio, 0x8011, {0x01, 0x10});
+  mmt_fixture::descriptor(audio, 0x8014, {0xf3, 0x03, 0x01, 0x10, 0x11, 0xff, 0x5f, 'j', 'p', 'n'});
+  mmt_fixture::timing_descriptors(audio, 1, 48000);
+  Bytes body{0xfc, 2, 0x00, 0x65, 0x00, 0x00, 2};
+  mmt_fixture::asset(body, 0xf300, "hev1", video);
+  mmt_fixture::asset(body, 0xf310, "mp4a", audio);
+  Bytes mpt{0x20, 8};
+  mmt_fixture::append_u16(mpt, body.size());
+  mpt.insert(mpt.end(), body.begin(), body.end());
+  Bytes message{0, 0, 0};
+  mmt_fixture::append_u32(message, 1 + mpt.size());
+  message.push_back(0);
+  message.insert(message.end(), mpt.begin(), mpt.end());
+  auto bootstrap =
+      mmt_evidence_fixture::compressed(1, 0x60, mmt_fixture::signalling_mmtp(mpu, 0, message));
+  auto wire = mmt_live_fixture::valid_wire(mpu, uint64_t(99 + mpu) << 32, 1 + (mpu - 1) * 5, false);
+  const auto first_size = 4 + (size_t(wire[2]) << 8 | wire[3]);
+  wire.erase(wire.begin(), wire.begin() + ptrdiff_t(first_size));
+  wire.insert(wire.begin(), bootstrap.begin(), bootstrap.end());
+  CHECK_LE(wire.size() + 4, part);
+  input_test::append(wire, input_test::tlv(0xff, Bytes(part - wire.size() - 4, 0xff)));
+  return wire;
+}
+
+Bytes audio_fragment(uint8_t fragmentation, uint32_t sequence) {
+  const auto audio = latm_fixture::loas(2);
+  const auto middle = 3 + (audio.size() - 3) / 2;
+  const Bytes piece = fragmentation == 1 ? Bytes(audio.begin() + 3, audio.begin() + middle)
+                                         : Bytes(audio.begin() + middle, audio.end());
+  auto wire = mmt_fixture::tlv_for_mmtp(
+      1, mmt_fixture::mmtp_packet(0xf310, sequence, 100U << 16, fragmentation == 1,
+                                  mmt_fixture::fragmented_mpu_payload(1, fragmentation, piece)));
+  input_test::append(wire, input_test::tlv(0xff, Bytes(part - wire.size() - 4, 0xff)));
+  return wire;
+}
+
+void fixed_window_discards_old_audio_completed_before_or_after_entry() {
+  for (const bool complete_before_entry : {true, false}) {
+    auto l = limits(4 * part, 16 * part);
+    l.max_index_entries = 8;
+    DVR dvr(l);
+    uint64_t offset = 0;
+    const auto feed = [&](const Bytes &wire) {
+      dvr.feed(wire, offset);
+      offset += wire.size();
+    };
+    feed(video_mpu_with_audio(1));
+    feed(audio_fragment(1, 1));
+    for (uint32_t mpu = 2; mpu <= 9; ++mpu)
+      feed(video_mpu_with_audio(mpu));
+    if (complete_before_entry)
+      feed(audio_fragment(3, 2));
+    Snapshot before(dvr.d);
+    CHECK_EQ(before.view().range_count, 1u);
+    KirinoDVRPlaybackSelection selection{};
+    selection.scope = before.view().ranges[0].begin;
+    selection.has_video = true;
+    KirinoDVREdgeResult edge{};
+    CHECK_EQ(kirino_dvr_live_edge(dvr.d, &selection, &edge, nullptr), KIRINO_OK);
+    CHECK_EQ(edge.reason, KIRINO_DVR_AVAILABLE);
+    const auto position = edge.edge;
+    CHECK(same_time(time_of(position), {7, 1, 0, true}));
+    KirinoDVRPreparedEntry *entry = nullptr;
+    KirinoDVREntryResult committed{};
+    CHECK_EQ(kirino_dvr_entry_prepare(dvr.d, &position, &entry, nullptr), KIRINO_OK);
+    CHECK_EQ(kirino_dvr_entry_commit(entry, &committed, nullptr), KIRINO_OK);
+    kirino_dvr_entry_release(entry);
+    CHECK_EQ(committed.window.state, KIRINO_DVR_ACTIVE);
+    CHECK_GT(committed.window.begin_offset, part);
+    for (uint32_t mpu = 10; mpu <= 14; ++mpu)
+      feed(video_mpu_with_audio(mpu));
+    if (!complete_before_entry)
+      feed(audio_fragment(3, 2));
+    const auto status = dvr.status();
+    if (status.window.state != KIRINO_DVR_ACTIVE)
+      std::cerr << "tlv_dvr: old audio completed " << (complete_before_entry ? "before" : "after")
+                << " entry, state=" << status.window.state << " reason=" << status.reason << '\n';
+    CHECK_EQ(status.window.state, KIRINO_DVR_ACTIVE);
+    CHECK_EQ(status.reason, KIRINO_DVR_AVAILABLE);
+    CHECK_EQ(status.window.accepted_end, offset);
+    CHECK_EQ(kirino_dvr_live_edge(dvr.d, &selection, &edge, nullptr), KIRINO_OK);
+    CHECK_EQ(edge.reason, KIRINO_DVR_AVAILABLE);
+    CHECK(same_time(time_of(edge.edge), {12, 1, 0, true}));
+    feed(video_mpu_with_audio(15));
+    const auto sealed = dvr.status();
+    CHECK_EQ(sealed.window.state, KIRINO_DVR_SEALED);
+    CHECK_EQ(sealed.last_history_end.kind, KIRINO_DVR_HISTORY_FAILURE);
+    CHECK(sealed.last_history_end.detail.has_resource);
+    CHECK_EQ(sealed.last_history_end.detail.resource.kind, KIRINO_DVR_RESOURCE_INDEX);
+    CHECK_EQ(sealed.last_history_end.detail.resource.unit, KIRINO_DVR_UNIT_COUNT);
+    CHECK_EQ(sealed.last_history_end.detail.resource.used, 8u);
+    CHECK_EQ(sealed.last_history_end.detail.resource.limit, 8u);
+    kirino_dvr_reader_release(committed.reader);
+    kirino_dvr_snapshot_release(committed.snapshot);
+  }
+}
+
 void restart_bound_starts_a_new_history_and_rejects_old_positions() {
   DVR dvr(limits(64 * 1024, 64 * 1024));
   dvr.feed(mmt_live_fixture::live_wire(3), 0);
@@ -657,12 +806,14 @@ int main(int argc, char **argv) {
     lost_bootstrap_is_not_playable();
     presented_position_enters_seals_and_returns_to_live();
     catch_up_at_the_edge_returns_to_rolling();
+    fixed_window_releases_older_index_capacity_for_catch_up();
+    fixed_window_discards_old_audio_completed_before_or_after_entry();
     restart_bound_starts_a_new_history_and_rejects_old_positions();
     resumed_capture_keeps_history_and_drops_partial_tlv();
     damaged_bytes_start_a_new_timeline();
     disabled_history_and_ts_jobs_are_explicit();
     parser_budget_failure_keeps_status_and_capture();
-    std::cerr << "tlv_dvr: 12 passed\n";
+    std::cerr << "tlv_dvr: 14 passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

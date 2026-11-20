@@ -20,6 +20,7 @@ public:
   virtual ~HistoryIndex() = default;
   virtual KirinoDVRTransport transport() const noexcept = 0;
   virtual size_t resident_bytes() const = 0;
+  virtual void trim(uint64_t retained_begin) noexcept = 0;
   virtual void protect_window(bool) = 0;
   virtual uint64_t revision() const = 0;
   virtual size_t visit_ranges(uint64_t begin, uint64_t end, void *context,

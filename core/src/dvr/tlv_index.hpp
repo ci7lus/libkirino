@@ -124,7 +124,7 @@ public:
   void observe(std::span<const uint8_t>, uint64_t offset, uint64_t raw_offset,
                uint64_t retained_begin);
   void gap(uint64_t offset);
-  void trim(uint64_t retained_begin);
+  void trim(uint64_t retained_begin) noexcept override;
 
   const std::deque<Point> &points() const noexcept { return points_; }
 

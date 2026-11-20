@@ -211,6 +211,8 @@ void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint
       track.pes_bootstrap == UINT64_MAX
           ? AccessProof{}
           : track.codec.inspect(track.type, pes.payload(), pes.offset, track.pes_bootstrap);
+  if (pes.offset < retained_begin_)
+    return;
   std::optional<BootstrapProof> bootstrap;
   if (proof.random_access) {
     track.bootstrap = proof.bootstrap_offset;
@@ -264,7 +266,7 @@ void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint
       points_.back().ts_service_id = sid;
 }
 
-void TransportIndex::trim(uint64_t begin) {
+void TransportIndex::trim(uint64_t begin) noexcept {
   retained_begin_ = begin;
   while (!boundaries_.empty() && boundaries_.front().offset < begin)
     boundaries_.pop_front();

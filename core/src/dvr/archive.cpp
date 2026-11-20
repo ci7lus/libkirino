@@ -142,11 +142,11 @@ template <class Observe> void KirinoDVR::retain(std::span<const uint8_t> bytes, 
 
 void KirinoDVR::packet(std::span<const uint8_t> bytes, uint64_t raw, size_t stride) {
   retain(bytes,
-         [&](uint64_t offset) { ts_index()->observe(bytes, offset, raw, stride, store->begin()); });
+         [&](uint64_t offset) { ts_index()->observe(bytes, offset, raw, stride, read_begin()); });
 }
 
 void KirinoDVR::tlv_packet(std::span<const uint8_t> bytes, uint64_t raw) {
-  retain(bytes, [&](uint64_t offset) { tlv_index()->observe(bytes, offset, raw, store->begin()); });
+  retain(bytes, [&](uint64_t offset) { tlv_index()->observe(bytes, offset, raw, read_begin()); });
 }
 
 template <class Gap> static void history_gap(KirinoDVR &d, Gap &&gap) {

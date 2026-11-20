@@ -177,12 +177,11 @@ void TLVIndex::note_receipt() {
   receipts_.push_back({service.value, receipt->header_begin, receipt->mpt_range});
 }
 
-void TLVIndex::trim(uint64_t begin) {
+void TLVIndex::trim(uint64_t begin) noexcept {
   retained_begin_ = begin;
   while (!boundaries_.empty() && boundaries_.front().offset < begin)
     boundaries_.pop_front();
-  while (!points_.empty() && points_.front().begin < begin)
-    points_.pop_front();
+  std::erase_if(points_, [&](const Point &p) { return p.begin < begin; });
   for (auto &p : points_)
     if (p.bootstrap && *p.bootstrap < begin)
       p.bootstrap.reset();
@@ -229,6 +228,8 @@ void TLVIndex::record(const mmt::Sample &s) {
     return;
   const auto &h = s.header;
   if (!h.input_range || !h.pts.valid || h.pts.timescale <= 0 || h.input_range->begin < epoch_start_)
+    return;
+  if (h.input_range->begin < retained_begin_)
     return;
   auto pts = h.pts;
   if (auto tail = tails_.find(d.track.value);

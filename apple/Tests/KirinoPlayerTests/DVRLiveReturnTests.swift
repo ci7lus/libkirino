@@ -57,12 +57,22 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual(failure.context.status?.dvrID, state.dvrID)
       XCTAssertEqual(failure.context.stage, .returnToLive)
     }
-    let returned = try await h.session.returnToLive(mode: .immediate)
+    let returning = Task { try await h.session.returnToLive(mode: .immediate) }
+    let subscribed = ContinuousClock.now + .seconds(3)
+    while await h.input.statistics().playbackReader == nil, ContinuousClock.now < subscribed {
+      await Task.yield()
+    }
+    inputAssertTrue(await h.input.statistics().playbackReader != nil)
+    h.server.sendLive(dvrShiftedTimestamps(h.data, ticks: 21 * 900000))
+    let returned = try await returning.value
     XCTAssertEqual(returned.reason, .jumped)
     inputAssertEqual(await h.session.state, .playing)
   }
   func testCatchUpKeepsCurrentWorkerAndUsesPresentationInsteadOfEnqueue() async throws {
     try await checkCatchUp(outputFlush: false)
+  }
+  func testCatchUpReclaimsIndexBeforeTheFixedWindow() async throws {
+    try await checkCatchUp(outputFlush: false, filledRollingIndex: true)
   }
   func testCatchUpSurvivesOutputFlushInSameNativeTimeline() async throws {
     try await checkCatchUp(outputFlush: true)
@@ -74,9 +84,10 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
     try await checkCatchUp(outputFlush: false, displayTrailsClock: true)
   }
   private func checkCatchUp(
-    outputFlush: Bool, flushOnRate: Bool = false, displayTrailsClock: Bool = false
+    outputFlush: Bool, flushOnRate: Bool = false,
+    displayTrailsClock: Bool = false, filledRollingIndex: Bool = false
   ) async throws {
-    let h = try await DVRPlaybackHarness()
+    let h = try await DVRPlaybackHarness(indexEntries: filledRollingIndex ? 128 : 8192)
     addTeardownBlock {
       await h.session.stop()
       _ = await h.dvr.cancel()
@@ -86,6 +97,47 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
     let ready = ContinuousClock.now + .seconds(3)
     while await h.session.presentationInformation().identity == nil, ContinuousClock.now < ready {
       await Task.yield()
+    }
+    var counters: [UInt16: UInt8] = [:]
+    func nextChunk(_ iteration: UInt64) -> Data {
+      var data = dvrShiftedTimestamps(h.data, ticks: iteration * 90000)
+      for at in stride(from: 0, through: data.count - 188, by: 188) {
+        let pid = UInt16(data[at + 1] & 31) << 8 | UInt16(data[at + 2])
+        var counter = counters[pid] ?? (data[at + 3] & 15)
+        if data[at + 3] & 0x10 != 0 { counter = (counter + 1) & 15 }
+        data[at + 3] = (data[at + 3] & 0xf0) | counter
+        counters[pid] = counter
+      }
+      return data
+    }
+    if filledRollingIndex {
+      for at in stride(from: 0, through: h.data.count - 188, by: 188) {
+        let pid = UInt16(h.data[at + 1] & 31) << 8 | UInt16(h.data[at + 2])
+        counters[pid] = h.data[at + 3] & 15
+      }
+      var retained = try await h.dvr.snapshot().retainedEnd
+      for iteration in 1...8 {
+        let expected = retained + UInt64(h.data.count)
+        h.server.sendLive(nextChunk(UInt64(iteration)))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while retained < expected, ContinuousClock.now < deadline {
+          try await Task.sleep(for: .milliseconds(1))
+          retained = try await h.dvr.snapshot().retainedEnd
+        }
+        XCTAssertGreaterThanOrEqual(retained, expected)
+      }
+      let lastChunk = retained - UInt64(h.data.count)
+      let deadline = ContinuousClock.now + .seconds(3)
+      while ContinuousClock.now < deadline {
+        if let proof = try? await h.session.presentedDVRSourcePosition(),
+          proof.pesOffset >= lastChunk
+        {
+          break
+        }
+        try await Task.sleep(for: .milliseconds(5))
+      }
+      let proof = try await h.session.presentedDVRSourcePosition()
+      XCTAssertGreaterThanOrEqual(proof.pesOffset, lastChunk)
     }
     let snapshot = try await h.session.enterDVR(h.dvr)
     let shelf = await OutputActor.run { DVRPresentationShelf() }
@@ -119,6 +171,18 @@ final class DVRLiveReturnTests: XCTestCase, @unchecked Sendable {
       ContinuousClock.now < accelerated
     { try await Task.sleep(for: .milliseconds(5)) }
     inputAssertEqual(await OutputActor.run { (h.output.backend as! FakeOutput).rate }, 2)
+    if filledRollingIndex {
+      let expected = try await h.dvr.snapshot().retainedEnd + UInt64(h.data.count)
+      h.server.sendLive(nextChunk(9))
+      let deadline = ContinuousClock.now + .seconds(2)
+      var snapshot = try await h.dvr.snapshot()
+      while snapshot.retainedEnd < expected, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(1))
+        snapshot = try await h.dvr.snapshot()
+      }
+      XCTAssertGreaterThanOrEqual(snapshot.retainedEnd, expected)
+      XCTAssertEqual(snapshot.window, .active)
+    }
     if outputFlush && !flushOnRate {
       await OutputActor.run {
         let backend = h.output.backend as! FakeOutput

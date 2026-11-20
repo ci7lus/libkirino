@@ -223,6 +223,7 @@ void MMTClockJournal::reset(KirinoObservationID observation) {
   mappings_.clear();
   programs_.clear();
   ntp_count_ = 0;
+  ntp_evicted_through_ = 0;
   calendar_.reset();
   checked_calendar_.reset();
   observation_ = observation;
@@ -299,12 +300,14 @@ void MMTClockJournal::published(const mmt::Information &root) noexcept {
 
 void MMTClockJournal::collect(const mmt::Information &root) {
   for (const auto &n : root.ntp) {
-    const auto value = receipt(*n);
+    auto value = receipt(*n);
+    value.gap_serial = gap_serial_;
     if (std::any_of(ntp_.begin(), ntp_.begin() + ntp_count_, [&](const auto &old) {
           return old.offset == value.offset && old.flow == value.flow;
         }))
       continue;
     if (ntp_count_ == ntp_.size()) {
+      ntp_evicted_through_ = std::max(ntp_evicted_through_, ntp_[0].offset);
       std::move(ntp_.begin() + 1, ntp_.end(), ntp_.begin());
       --ntp_count_;
     }
@@ -607,6 +610,13 @@ void MMTClockJournal::collect_program(const mmt::Information &root,
   programs_.push_back(std::move(copy));
 }
 
+std::optional<MMTClockReceipt> MMTClockJournal::application_clock(uint64_t offset) const noexcept {
+  for (size_t i = 0; i < ntp_count_; ++i)
+    if (ntp_[i].offset == offset)
+      return ntp_[i];
+  return {};
+}
+
 void MMTClockJournal::program_received(const mmt::Information &root,
                                        const mmt::ScopeReceipt &receipt) noexcept {
   if (!same(root.observation, observation_))
@@ -654,6 +664,7 @@ std::shared_ptr<const MMTClockHistory> MMTClockJournal::history() {
   out->calendar_domain_unresolved = calendar_domain_unresolved_;
   out->calendar = applied_calendar();
   out->gap_serial = gap_serial_;
+  out->ntp_evicted_through = ntp_evicted_through_;
   out->limited = limited_ || mapping_limited_ || binding_limited_;
   out->conflicting = conflicting_;
   return out;

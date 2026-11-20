@@ -14,6 +14,7 @@ KirinoStatus KirinoMMTApplicationData::snapshot(KirinoMMTApplicationSnapshot **o
   result->cursor = {id_, request_, observation_, sequence_};
   result->evicted_through = std::max(evicted_through_, lost_at_);
   result->status = status_;
+  result->timing_limited = timing_limited_;
   result->processed_end = processed_end_;
   const auto resources = resources_->snapshot();
   const auto directories = resources_->directories();
@@ -26,7 +27,10 @@ KirinoStatus KirinoMMTApplicationData::snapshot(KirinoMMTApplicationSnapshot **o
       layout_,
       nullptr,
       resources,
-      references_};
+      references_,
+      baseline_activation_,
+      timing_,
+      reference_timing_};
   result->history.reserve(count_);
   for (size_t i = 0; i < count_; ++i) {
     auto &entry = history_[(first_ + i) % history_limit_];
@@ -69,39 +73,97 @@ bool same_signal(const KirinoMMTApplicationSignalReceipt &a,
          a.completion_offset == b.completion_offset;
 }
 
-std::optional<int64_t> activation(const kirino::timing::MMTClockHistory &history, uint64_t offset) {
-  const kirino::timing::MMTClockReceipt *before = nullptr, *after = nullptr;
+struct ActivationResult {
+  std::optional<int64_t> upper;
+  KirinoProjectionReason reason = KIRINO_PROJECTION_NO_UTC;
+};
+
+const kirino::timing::MMTClockReceipt *
+latest_clock(const kirino::timing::MMTClockHistory &history) {
   const kirino::timing::MMTClockReceipt *latest = nullptr;
   for (const auto &n : history.ntp)
-    if (!latest || latest->offset < n.offset)
+    if (!latest || n.offset > latest->offset)
       latest = &n;
-  if (!latest || !latest->qualified)
-    return {};
-  for (const auto &n : history.ntp) {
-    if (!n.qualified || n.flow != latest->flow || n.leap != latest->leap)
-      continue;
-    if (n.offset < offset && (!before || n.offset > before->offset))
-      before = &n;
-    if (n.offset >= offset && (!after || n.offset < after->offset))
-      after = &n;
-  }
-  int64_t upper = 0;
-  if (!after || (!before && history.gap_serial) || (before && before->utc > after->utc) ||
-      !kirino::timing::checked_add(after->utc, after->uncertainty_us, upper) ||
-      !kirino::timing::checked_add(upper, 1, upper))
-    return {};
-  return upper;
+  return latest;
 }
 
-uint64_t completion(const KirinoMMTApplicationChangeView &change) {
-  uint64_t end = change.completion_offset;
-  if (change.state.has_route)
-    end = std::max(end, change.state.route.completion_offset);
-  if (change.state.has_ait)
-    end = std::max(end, change.state.receipt.completion_offset);
-  if (change.state.layout)
-    end = std::max(end, change.state.layout->completion_offset);
-  return end;
+ActivationResult window_bound(const kirino::mmt::ApplicationActivation::Window &window,
+                              const kirino::timing::MMTClockReceipt &latest,
+                              uint64_t source_offset) {
+  if (!window.offset)
+    return {{}, KIRINO_PROJECTION_NO_EVIDENCE};
+  if (window.offset > source_offset)
+    return {{}, KIRINO_PROJECTION_OUTSIDE_COVERAGE};
+  if (window.interrupted || !window.after)
+    return {};
+  const auto &after = window.after->value;
+  if (!after.qualified || !kirino::timing::same_clock_domain(after, latest))
+    return {{}, KIRINO_PROJECTION_FOREIGN_SCOPE};
+  if (!window.before && after.gap_serial)
+    return {{}, KIRINO_PROJECTION_EVICTED};
+  if (window.before) {
+    const auto &before = window.before->value;
+    if (!before.qualified || !kirino::timing::same_clock_domain(before, after) ||
+        before.gap_serial != after.gap_serial || before.utc > after.utc)
+      return {{}, KIRINO_PROJECTION_CONFLICT};
+  }
+  int64_t upper = 0;
+  if (!kirino::timing::checked_add(after.utc, after.uncertainty_us, upper) ||
+      !kirino::timing::checked_add(upper, 1, upper))
+    return {{}, KIRINO_PROJECTION_NO_UTC};
+  return {upper, KIRINO_PROJECTION_NO_REASON};
+}
+
+ActivationResult activation(const kirino::timing::MMTClockHistory &history,
+                            const kirino::mmt::ApplicationActivation &time, uint64_t offset,
+                            uint64_t source_offset) {
+  if (!offset)
+    return {{}, KIRINO_PROJECTION_NO_EVIDENCE};
+  if (offset > source_offset)
+    return {{}, KIRINO_PROJECTION_OUTSIDE_COVERAGE};
+  const auto *latest = latest_clock(history);
+  if (!latest || !latest->qualified)
+    return {};
+  auto result = window_bound(time.original, *latest, source_offset);
+  if (result.upper)
+    return result;
+  if (time.recovery.offset) {
+    const auto recovered = window_bound(time.recovery, *latest, source_offset);
+    if (recovered.upper)
+      return recovered;
+    result = recovered;
+  }
+  if (!time.original.after && offset <= history.ntp_evicted_through)
+    return {{}, KIRINO_PROJECTION_EVICTED};
+  return result;
+}
+
+template <class Entry>
+ActivationResult state_activation(const Entry &entry,
+                                  const kirino::timing::MMTClockHistory &history,
+                                  uint64_t source_offset) {
+  const auto &state = entry.view.state;
+  auto result = activation(history, entry.activation, entry.view.completion_offset, source_offset);
+  if (!result.upper)
+    return result;
+  const auto include = [&](const kirino::mmt::ApplicationActivation &time, uint64_t offset) {
+    if (!result.upper)
+      return;
+    auto next = activation(history, time, offset, source_offset);
+    if (!next.upper)
+      result = next;
+    else
+      result.upper = std::max(*result.upper, *next.upper);
+  };
+  if (state.has_route)
+    include(entry.timing.route, state.route.completion_offset);
+  if (state.has_ait)
+    include(entry.timing.ait, state.receipt.completion_offset);
+  if (state.layout)
+    include(entry.timing.layout, state.layout->completion_offset);
+  if (entry.directories)
+    include(entry.timing.directory, entry.directories->completion_offset);
+  return result;
 }
 
 void choose_layout(KirinoMMTApplicationProjection &result) {
@@ -228,17 +290,31 @@ KirinoStatus project_application(const KirinoMMTApplicationSnapshot *snapshot,
   v.state = KIRINO_PROJECTION_UNKNOWN;
   v.reason = KIRINO_PROJECTION_NO_EVIDENCE;
   const auto &mapping = *std::get<std::shared_ptr<const timing::MMTClockRoot>>(e.source);
+  KirinoProjectionReason blocked = KIRINO_PROJECTION_NO_EVIDENCE;
+  const auto eligible = [&](const auto &entry) -> std::optional<int64_t> {
+    const auto &change = entry.view;
+    if (change.state.has_route &&
+        (!context_matches(change.state.route.context, mapping.context) ||
+         change.state.route.flow_generation != mapping.route_generation)) {
+      blocked = KIRINO_PROJECTION_FOREIGN_SCOPE;
+      return {};
+    }
+    const auto time = state_activation(entry, h, v.source_offset);
+    if (!time.upper) {
+      blocked = time.reason;
+      return {};
+    }
+    if (*time.upper > mapped.utc_lower.value) {
+      blocked = KIRINO_PROJECTION_OUTSIDE_COVERAGE;
+      return {};
+    }
+    return time.upper;
+  };
   result->changes.reserve(snapshot->history.size());
   for (const auto &entry : snapshot->history) {
     const auto &change = entry.view;
-    if (change.state.has_route && (!context_matches(change.state.route.context, mapping.context) ||
-                                   change.state.route.flow_generation != mapping.route_generation))
-      continue;
-    const auto offset = completion(change);
-    if (!offset || offset > v.source_offset)
-      continue;
-    const auto upper = activation(h, offset);
-    if (!upper || *upper > mapped.utc_lower.value)
+    const auto upper = eligible(entry);
+    if (!upper)
       continue;
     result->changes.push_back({change, timing::micros(*upper)});
   }
@@ -258,25 +334,51 @@ KirinoStatus project_application(const KirinoMMTApplicationSnapshot *snapshot,
     result->resources = original->resources;
   }
   const auto &baseline = snapshot->baseline;
-  const auto baseline_offset = completion(baseline.view);
-  if (baseline_offset && baseline_offset <= v.source_offset &&
-      (!baseline.view.state.has_route ||
-       (context_matches(baseline.view.state.route.context, mapping.context) &&
-        baseline.view.state.route.flow_generation == mapping.route_generation))) {
-    const auto upper = activation(h, baseline_offset);
-    if (upper && *upper <= mapped.utc_lower.value) {
-      v.application = baseline.view.state;
-      v.state_sequence = baseline.view.sequence;
-      v.state = KIRINO_PROJECTION_KNOWN;
-      v.reason = KIRINO_PROJECTION_NO_REASON;
-      result->resources = baseline.resources;
-    }
+  if (const auto upper = eligible(baseline)) {
+    v.application = baseline.view.state;
+    v.state_sequence = baseline.view.sequence;
+    v.state = KIRINO_PROJECTION_KNOWN;
+    v.reason = KIRINO_PROJECTION_NO_REASON;
+    result->resources = baseline.resources;
+  }
+  decltype(&baseline) received_ait = nullptr;
+  const auto consider_ait = [&](const auto &entry) {
+    const auto &state = entry.view.state;
+    if (!state.has_ait || !state.has_route || state.receipt.completion_offset > v.source_offset ||
+        !context_matches(state.route.context, mapping.context) ||
+        state.route.flow_generation != mapping.route_generation)
+      return;
+    if (!received_ait ||
+        received_ait->view.state.receipt.ait_incarnation < state.receipt.ait_incarnation)
+      received_ait = &entry;
+  };
+  consider_ait(baseline);
+  for (const auto &entry : snapshot->history)
+    consider_ait(entry);
+  if (v.application.has_ait && received_ait &&
+      v.application.receipt.ait_incarnation < received_ait->view.state.receipt.ait_incarnation) {
+    // A received successor whose time is unproven cannot leave an older
+    // application's permissions in force at this source position.
+    (void)eligible(*received_ait);
+    v.application = {};
+    v.state_sequence = 0;
+    result->resources.reset();
+    result->changes.clear();
+    v.state = KIRINO_PROJECTION_UNKNOWN;
+    v.reason = blocked;
+    if (snapshot->timing_limited)
+      v.reason = KIRINO_PROJECTION_LIMIT;
+    if (v.reason == KIRINO_PROJECTION_EVICTED)
+      v.state = KIRINO_PROJECTION_STALE;
+    return finish();
   }
   result->npt_references.reserve(10);
-  const auto collect_references = [&](const auto &bank) {
+  std::array<uint64_t, 256> received_references{};
+  const auto collect_references = [&](const auto &bank, const auto &times) {
     if (!bank)
       return;
-    for (const auto &node : bank->values) {
+    for (size_t i = 0; i < bank->values.size(); ++i) {
+      const auto &node = bank->values[i];
       if (!node)
         continue;
       const auto &ref = node->reference;
@@ -294,13 +396,15 @@ KirinoStatus project_application(const KirinoMMTApplicationSnapshot *snapshot,
           ref.receipt.route_generation != mapping.route_generation ||
           ref.receipt.completion_offset > v.source_offset)
         continue;
+      received_references[ref.receipt.tag] =
+          std::max(received_references[ref.receipt.tag], ref.receipt.incarnation);
       auto old = std::find_if(result->npt_references.begin(), result->npt_references.end(),
                               [&](const auto &r) { return r.receipt.tag == ref.receipt.tag; });
       if (old != result->npt_references.end() &&
           old->receipt.incarnation >= ref.receipt.incarnation)
         continue;
-      const auto upper = activation(h, ref.receipt.completion_offset);
-      if (!upper || *upper > mapped.utc_lower.value)
+      const auto time = activation(h, times[i], ref.receipt.completion_offset, v.source_offset);
+      if (!time.upper || *time.upper > mapped.utc_lower.value)
         continue;
       if (old == result->npt_references.end())
         result->npt_references.push_back(ref);
@@ -308,16 +412,27 @@ KirinoStatus project_application(const KirinoMMTApplicationSnapshot *snapshot,
         *old = ref;
     }
   };
-  collect_references(baseline.references);
+  collect_references(baseline.references, baseline.reference_timing);
   for (const auto &entry : snapshot->history)
-    collect_references(entry.references);
+    collect_references(entry.references, entry.reference_timing);
+  std::erase_if(result->npt_references, [&](const auto &old) {
+    return old.receipt.incarnation < received_references[old.receipt.tag];
+  });
   v.changes = result->changes.data();
   v.change_count = result->changes.size();
-  if (v.state == KIRINO_PROJECTION_KNOWN)
+  if (v.state == KIRINO_PROJECTION_KNOWN) {
+    if (!v.application.has_ait && snapshot->baseline.view.state.has_ait)
+      v.reason = snapshot->timing_limited ? KIRINO_PROJECTION_LIMIT : blocked;
     choose_layout(*result);
-  else if (snapshot->evicted_through) {
-    v.state = KIRINO_PROJECTION_STALE;
-    v.reason = KIRINO_PROJECTION_EVICTED;
+  } else {
+    v.reason = blocked;
+    if (snapshot->timing_limited)
+      v.reason = KIRINO_PROJECTION_LIMIT;
+    if (v.reason == KIRINO_PROJECTION_EVICTED ||
+        (v.reason == KIRINO_PROJECTION_NO_EVIDENCE && snapshot->evicted_through)) {
+      v.state = KIRINO_PROJECTION_STALE;
+      v.reason = KIRINO_PROJECTION_EVICTED;
+    }
   }
   return finish();
 }

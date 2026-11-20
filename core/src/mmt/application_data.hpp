@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
 #include "kirino/mmt_application_data.h"
+#include "mmt/application_clock.hpp"
 #include "mmt/application_events.hpp"
 #include "mmt/application_resources.hpp"
 #include "mmt/application_signalling.hpp"
@@ -13,7 +14,8 @@ struct MMTState;
 
 namespace kirino::mmt {
 struct ApplicationTable;
-}
+struct ApplicationWire;
+} // namespace kirino::mmt
 struct KirinoMMTApplicationSnapshot;
 
 struct KirinoMMTApplicationPage {
@@ -56,7 +58,11 @@ struct KirinoMMTApplicationData final : kirino::mmt::ApplicationSink {
   void set_wake(KirinoMMTApplicationWake, void *) noexcept;
 
   void on_application_route(const std::optional<kirino::mmt::ApplicationRoute> &) noexcept override;
-  bool on_mh_ait(const kirino::mmt::MhAit &) noexcept override;
+  void on_application_route_repeat(const kirino::mmt::ApplicationRoute &,
+                                   uint64_t) noexcept override;
+  bool on_mh_ait(const kirino::mmt::MhAit &, std::span<const uint8_t>) noexcept override;
+  void on_mh_ait_repeat(const kirino::mmt::MhAit &, std::span<const uint8_t>) noexcept override;
+  void on_application_ntp(const kirino::mmt::NtpObservation *) noexcept override;
 
   void on_application_input_end(uint64_t end) noexcept override {
     std::lock_guard lock(mutex_);
@@ -89,6 +95,9 @@ private:
     std::shared_ptr<const kirino::mmt::ApplicationNotification> notification;
     std::shared_ptr<const kirino::mmt::ApplicationResourceVersion> resources;
     std::shared_ptr<const kirino::mmt::ApplicationReferenceSet> references;
+    kirino::mmt::ApplicationActivation activation;
+    kirino::mmt::ApplicationStateTiming timing;
+    std::array<kirino::mmt::ApplicationActivation, 10> reference_timing;
   };
 
   const uint64_t id_;
@@ -103,10 +112,16 @@ private:
   uint64_t request_ = 0, sequence_ = 0;
   std::optional<kirino::mmt::ApplicationRoute> route_;
   uint64_t dt_incarnation_ = 0;
+  std::shared_ptr<const kirino::mmt::ApplicationWire> accepted_wire_;
   std::shared_ptr<const kirino::mmt::ApplicationTable> table_;
   std::shared_ptr<const kirino::mmt::ApplicationLayout> layout_;
   bool presentation_history_ = false;
   std::shared_ptr<const kirino::mmt::ApplicationReferenceSet> references_;
+  kirino::mmt::ApplicationClock latest_clock_;
+  kirino::mmt::ApplicationStateTiming timing_;
+  kirino::mmt::ApplicationActivation baseline_activation_;
+  std::array<kirino::mmt::ApplicationActivation, 10> reference_timing_;
+  bool timing_limited_ = false;
   uint64_t input_end_ = 0;
   uint64_t state_completion_ = 0;
   uint64_t processed_end_ = 0;

@@ -95,6 +95,8 @@ directoryの差し替え後に旧scopeで再取得すると失効します。取
 受信先行がある再生では、`kirino_mmt_application_data_snapshot`から版付き履歴を保持し、`kirino_mmt_application_project`に時計publication、サービス、所有メディア由来のclock stampを渡します。  
 受信位置だけでは適用可能になりません。stampの所有元もprojectionが終わるまで保持してください。  
 時計不明、範囲外、履歴欠損、上限を、空の正常状態に置き換えてはいけません。  
+projectionは受信完了位置に加え、同じ時計ドメインと欠損世代のNTPが与える適用時刻の上限と、提示時刻のUTC下限を照合します。未確定の後継AITを通過した場合も、古い権限へ巻き戻しません。  
+必要な時刻根拠がない間はpendingとし、表と有効な時計の再受信を待ちます。  
 snapshotが固定したdirectoryの次版を先読みしても、その旧版の本文を置き換えません。  
 同じ版の未着ファイルはsnapshot作成後も到着でき、取り外し後も固定した版を読み出せます。  
 EMTは一般イベント、NPT参照、視聴者参加を別種で公開します。一般イベントは即時・NPT指定を扱い、他のモードやscale 3以外の参照は未対応として生値とsupport statusを保持します。  

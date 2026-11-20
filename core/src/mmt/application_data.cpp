@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "mmt/application_data.hpp"
+#include "si/si_internal.hpp"
 #include <algorithm>
 #include <cstring>
 #include <string_view>
@@ -96,6 +97,24 @@ KirinoMMTApplicationPermissionState permission_state(ApplicationPermissionState 
 } // namespace
 
 namespace kirino::mmt {
+struct ApplicationWire {
+  storage::RetainedLease lease;
+  const uint8_t version;
+  const std::vector<uint8_t> bytes;
+
+  static size_t retained_bytes(size_t size) {
+    return sizeof(ApplicationWire) + shared_control_bytes + size;
+  }
+
+  ApplicationWire(const std::shared_ptr<storage::RetainedBudget> &budget, uint8_t v,
+                  std::span<const uint8_t> wire)
+      : lease(budget, retained_bytes(wire.size())), version(v), bytes(wire.begin(), wire.end()) {}
+
+  bool matches(uint8_t v, std::span<const uint8_t> wire) const noexcept {
+    return version == v && std::equal(wire.begin(), wire.end(), bytes.begin(), bytes.end());
+  }
+};
+
 struct ApplicationTable {
   storage::RetainedLease lease;
   const KirinoMMTApplicationReceipt receipt;
@@ -243,6 +262,7 @@ void KirinoMMTApplicationData::invalidate(KirinoStatus status) noexcept {
   std::unique_lock lock(mutex_);
   route_.reset();
   dt_incarnation_ = 0;
+  accepted_wire_.reset();
   lose_publication(status);
   lock.unlock();
   signal_update();
@@ -322,6 +342,25 @@ void KirinoMMTApplicationData::publish(
   }
   if (!notification)
     state_completion_ = change.completion_offset;
+  const ApplicationActivation activation(change.completion_offset, latest_clock_);
+  if (!notification)
+    baseline_activation_ = activation;
+  switch (kind) {
+  case KIRINO_MMT_APPLICATION_ROUTE:
+    timing_.route = activation;
+    break;
+  case KIRINO_MMT_APPLICATION_AIT:
+    timing_.ait = activation;
+    break;
+  case KIRINO_MMT_APPLICATION_LAYOUT:
+    timing_.layout = activation;
+    break;
+  case KIRINO_MMT_APPLICATION_DIRECTORY:
+    timing_.directory = activation;
+    break;
+  default:
+    break;
+  }
   history_[(first_ + count_) % history_limit_] = {
       change,
       table_,
@@ -329,17 +368,26 @@ void KirinoMMTApplicationData::publish(
       layout_,
       std::move(notification),
       presentation_history_ ? resources_->snapshot() : nullptr,
-      references_};
+      references_,
+      activation,
+      timing_,
+      reference_timing_};
   ++count_;
 }
 
 void KirinoMMTApplicationData::reset(KirinoStatus status) noexcept {
   state_completion_ = 0;
+  latest_clock_.reset();
+  timing_ = {};
+  baseline_activation_ = {};
+  reference_timing_ = {};
+  timing_limited_ = false;
   processed_end_ = 0;
   references_.reset();
   layout_.reset();
   route_.reset();
   dt_incarnation_ = 0;
+  accepted_wire_.reset();
   table_.reset();
   resources_->reset();
   while (count_)
@@ -367,11 +415,16 @@ void KirinoMMTApplicationData::on_application_route(
     return;
   const bool same_source = route_ && next && route_->same_ait_source(*next);
   if (!same_source || route_->event_routes != next->event_routes ||
-      route_->event_route_count != next->event_route_count)
+      route_->event_route_count != next->event_route_count) {
     references_.reset();
+    reference_timing_ = {};
+  }
   if (!same_source) {
+    accepted_wire_.reset();
     table_.reset();
     layout_.reset();
+    timing_.ait = {};
+    timing_.layout = {};
     status_ = KIRINO_OK;
   }
   const auto previous_dt = dt_incarnation_;
@@ -380,23 +433,54 @@ void KirinoMMTApplicationData::on_application_route(
   else if (!same_source || route_->dt_packet != next->dt_packet ||
            route_->data_generation != next->data_generation)
     dt_incarnation_ = sequence_ + 1;
-  if (dt_incarnation_ != previous_dt)
+  if (dt_incarnation_ != previous_dt) {
     resources_->reset();
+    timing_.directory = {};
+  }
   route_ = next;
   publish(KIRINO_MMT_APPLICATION_ROUTE);
   lock.unlock();
   signal_update();
 }
 
-bool KirinoMMTApplicationData::on_mh_ait(const MhAit &ait) noexcept {
+void KirinoMMTApplicationData::on_application_route_repeat(const ApplicationRoute &route,
+                                                           uint64_t offset) noexcept {
+  std::lock_guard lock(mutex_);
+  if (!owner_ || !route_ || !(*route_ == route))
+    return;
+  timing_.route.reconfirm(offset, latest_clock_);
+  if (state_completion_ == route.completion_offset)
+    baseline_activation_.reconfirm(offset, latest_clock_);
+  for (size_t i = 0; i < count_; ++i) {
+    auto &entry = history_[(first_ + i) % history_limit_];
+    const auto &old = entry.view.state.route;
+    if (!entry.view.state.has_route || !equal(entry.view.state.service, route.service) ||
+        !context_matches(old.context, route.context) ||
+        old.flow_generation != route.flow_generation || old.ait_packet != route.ait_packet ||
+        old.dt_incarnation != dt_incarnation_ || old.completion_offset != route.completion_offset)
+      continue;
+    entry.timing.route.reconfirm(offset, latest_clock_);
+    if (entry.view.kind == KIRINO_MMT_APPLICATION_ROUTE)
+      entry.activation.reconfirm(offset, latest_clock_);
+  }
+}
+
+bool KirinoMMTApplicationData::on_mh_ait(const MhAit &ait, std::span<const uint8_t> wire) noexcept {
   std::unique_lock lock(mutex_);
   if (!owner_ || !route_)
     return false;
+  if (accepted_wire_ && accepted_wire_->version == ait.version &&
+      !accepted_wire_->matches(ait.version, wire))
+    return false;
+  if (accepted_wire_ && accepted_wire_->version != ait.version)
+    accepted_wire_.reset();
 
   table_.reset();
   const TableSize sizes(ait);
   const auto retained = ApplicationTable::retained_bytes(sizes);
-  const auto required = retained + minimum_change_page_bytes;
+  const bool same_wire = accepted_wire_ && accepted_wire_->matches(ait.version, wire);
+  const auto required = retained + minimum_change_page_bytes +
+                        (same_wire ? 0 : ApplicationWire::retained_bytes(wire.size()));
   while (count_ && (count_ == history_limit_ || budget_->available() < required))
     evict();
   const auto status = api::boundary([&] {
@@ -405,8 +489,11 @@ bool KirinoMMTApplicationData::on_mh_ait(const MhAit &ait) noexcept {
     const KirinoMMTApplicationReceipt receipt{
         id_,           request_,    observation_,         route_->service,
         sequence_ + 1, ait.version, ait.completion_offset};
+    auto accepted =
+        same_wire ? accepted_wire_ : std::make_shared<ApplicationWire>(budget_, ait.version, wire);
     storage::RetainedLease reservation(budget_, retained);
     table_ = std::make_shared<ApplicationTable>(std::move(reservation), receipt, ait, sizes);
+    accepted_wire_ = std::move(accepted);
     return KIRINO_OK;
   });
   if (status != KIRINO_OK) {
@@ -420,6 +507,57 @@ bool KirinoMMTApplicationData::on_mh_ait(const MhAit &ait) noexcept {
   lock.unlock();
   signal_update();
   return status == KIRINO_OK;
+}
+
+void KirinoMMTApplicationData::on_mh_ait_repeat(const MhAit &ait,
+                                                std::span<const uint8_t> wire) noexcept {
+  std::unique_lock lock(mutex_);
+  if (!owner_ || !route_)
+    return;
+  if (!accepted_wire_ || !accepted_wire_->matches(ait.version, wire))
+    return;
+  if (!table_) {
+    lock.unlock();
+    (void)on_mh_ait(ait, wire);
+    return;
+  }
+  timing_.ait.reconfirm(ait.completion_offset, latest_clock_);
+  if (state_completion_ == table_->receipt.completion_offset)
+    baseline_activation_.reconfirm(ait.completion_offset, latest_clock_);
+  for (size_t i = 0; i < count_; ++i) {
+    auto &entry = history_[(first_ + i) % history_limit_];
+    if (entry.table != table_)
+      continue;
+    entry.timing.ait.reconfirm(ait.completion_offset, latest_clock_);
+    if (entry.view.kind == KIRINO_MMT_APPLICATION_AIT)
+      entry.activation.reconfirm(ait.completion_offset, latest_clock_);
+  }
+}
+
+void KirinoMMTApplicationData::on_application_ntp(const NtpObservation *ntp) noexcept {
+  std::lock_guard lock(mutex_);
+  if (!owner_)
+    return;
+  ApplicationClock clock;
+  const auto status = api::boundary([&] {
+    if (ntp)
+      if (const auto received = owner_->application_clock(ntp->observed_offset))
+        clock = std::make_shared<ApplicationClockReceipt>(budget_, *received);
+    return KIRINO_OK;
+  });
+  timing_limited_ = status != KIRINO_OK;
+  latest_clock_ = clock;
+  timing_.observe(clock);
+  baseline_activation_.observe(clock);
+  for (auto &activation : reference_timing_)
+    activation.observe(clock);
+  for (size_t i = 0; i < count_; ++i) {
+    auto &entry = history_[(first_ + i) % history_limit_];
+    entry.activation.observe(clock);
+    entry.timing.observe(clock);
+    for (auto &activation : entry.reference_timing)
+      activation.observe(clock);
+  }
 }
 
 void KirinoMMTApplicationData::on_layout(const aribtlv::LayoutConfiguration &layout) noexcept {
@@ -472,8 +610,12 @@ bool KirinoMMTApplicationData::receive_notification(const T &source, uint8_t tag
                                               version};
     auto notification = std::make_shared<ApplicationNotification>(budget_, source, receipt);
     const auto kind = notification->kind;
-    if (kind == KIRINO_MMT_APPLICATION_NPT_REFERENCE)
+    if (kind == KIRINO_MMT_APPLICATION_NPT_REFERENCE) {
       references_ = std::make_shared<ApplicationReferenceSet>(budget_, references_, notification);
+      for (size_t i = 0; i < references_->values.size(); ++i)
+        if (references_->values[i] == notification)
+          reference_timing_[i] = ApplicationActivation(receipt.completion_offset, latest_clock_);
+    }
     publish(kind, std::move(notification));
     return KIRINO_OK;
   });

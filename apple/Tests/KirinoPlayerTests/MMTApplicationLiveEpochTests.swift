@@ -5,6 +5,85 @@ import XCTest
 @testable import KirinoPlayer
 
 final class MMTApplicationLiveEpochTests: XCTestCase, @unchecked Sendable {
+  func testInitialHTMLRemainsAvailableWhenReceptionOutrunsDisplayedClockHistory() async throws {
+    let f = MMTApplicationLiveFixture(entry: .broadcast)
+    let server = try HTTPFixtureServer(
+      .persistent, body: f.recording(groups: 1..<4, applications: false))
+    let backend = await FakeOutput()
+    await OutputActor.run { backend.autoComplete = true }
+    let session = await PlaybackSession(
+      output: AppleOutput(backend: backend), workerFactory: { MediaWorker() })
+    let advancing = await backend.advancingClock()
+    let displaying = await backend.displayingAtClock()
+    defer {
+      advancing.cancel()
+      displaying.cancel()
+      server.stop()
+      Task { await session.stop() }
+    }
+    let input = try LiveInputSession(
+      request: .init(url: server.url, kind: .live), configuration: .init(maxTotalBytes: 2 << 20))
+    _ = try await session.prepare(input)
+    let capture = try await input.attach(.captureFeed)
+    defer { Task { await input.detach(capture) } }
+    let observation = try await session.observeMMTApplicationPresentation(
+      limits: .init(maxHistory: 512))
+    let bound = Task {
+      try? await Task.sleep(for: .seconds(20))
+      if !Task.isCancelled { await observation.cancel() }
+    }
+    defer { bound.cancel() }
+    var receiver = MMTTestReader(observation.reception)
+    let values = MMTLiveEpochValues()
+    let consumer = Task {
+      do {
+        for try await delivery in observation { await values.accept(delivery) }
+        await values.end()
+      } catch { await values.failed(error) }
+    }
+    defer { consumer.cancel() }
+    try await session.play()
+    server.sendLive(
+      f.media(groups: 4..<5) + f.application(version: 1, sequence: 1)
+        + f.directory(version: 1, sequence: 1) + f.resources(version: 1, sequence: 2, mpu: 1)
+        + f.ntp(group: 4))
+    let baseline = try await receiver.baseline()
+    if baseline.directories.isEmpty {
+      _ = try await receiver.directory(named: MMTApplicationLiveFixture.baseDirectory)
+    }
+    server.sendLive(
+      f.media(groups: 5..<6) + f.ntp(group: 5)
+        + f.media(groups: 6..<7) + f.ntp(group: 6))
+    try await wait { await values.latestDirectory != nil }
+    advancing.cancel()
+    displaying.cancel()
+    await advancing.value
+    await displaying.value
+    let epoch = await session.epoch
+    let firstAITValue = await values.latestAIT
+    let firstDirectoryValue = await values.latestDirectory
+    let firstAIT = try XCTUnwrap(firstAITValue)
+    let firstDirectory = try XCTUnwrap(firstDirectoryValue)
+    let reuseCount = await OutputActor.run { backend.displayedReuse.count }
+    var ahead = Data()
+    for group in 7..<107 { ahead += f.ntp(group: group) }
+    // The following raw AIT proves that the real receiver consumed all 100
+    // NTP packets. It is beyond the displayed point and must stay future.
+    ahead += f.application(version: 2, sequence: 2, control: 4)
+    server.sendLive(ahead)
+    let received = try await receiver.change(.ait)
+    XCTAssertEqual(received.ait?.receipt.wireVersion, 2)
+    try await wait { await OutputActor.run { backend.displayedReuse.count >= reuseCount + 10 } }
+    inputAssertEqual(await session.epoch, epoch)
+    inputAssertTrue(await observation.isCurrent(firstAIT))
+    let html = try await observation.resource(
+      path: MMTApplicationLiveFixture.initialPath,
+      in: firstDirectory.scope, timeout: .seconds(5))
+    XCTAssertEqual(String(data: html.body, encoding: .utf8), MMTApplicationLiveFixture.html)
+    inputAssertTrue(await observation.isCurrent(html.receipt))
+    inputAssertEqual(await values.latestAIT?.incarnation, firstAIT.incarnation)
+    inputAssertFalse(await values.ended)
+  }
   func testDelayedInitialHTMLCompletesAcrossNativeEpochChange() async throws {
     try await startupAcrossEpoch(cached: false)
   }

@@ -11,6 +11,7 @@ struct KirinoMMTApplicationSnapshot {
   uint64_t evicted_through = 0;
   uint64_t processed_end = 0;
   KirinoStatus status = KIRINO_OK;
+  bool timing_limited = false;
   KirinoMMTApplicationData::Change baseline;
   std::vector<KirinoMMTApplicationData::Change> history;
   KirinoStatus resource(const KirinoMMTApplicationResourceScope &, std::string_view,

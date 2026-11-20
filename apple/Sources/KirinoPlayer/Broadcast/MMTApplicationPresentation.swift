@@ -125,7 +125,9 @@ public struct MMTApplicationPresentationState: Sendable {
     projection: KirinoMMTApplicationProjectionView? = nil
   ) {
     status = v.has_ait ? .available : .pending
-    reason = v.has_ait ? .none : .noEvidence
+    let projectedReason =
+      projection.flatMap { ProgramProjectionReason(rawValue: $0.reason.rawValue) } ?? .noEvidence
+    reason = v.has_ait ? .none : projectedReason == .none ? .noEvidence : projectedReason
     service = PlaybackServiceID(v.service)
     self.observation = AcquisitionIdentity(observation)
     self.presentationEpoch = presentationEpoch

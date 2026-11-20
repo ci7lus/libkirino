@@ -10,6 +10,7 @@
 #include "mmt/sample.hpp"
 #include "si_work.hpp"
 #include "storage/retained_budget.hpp"
+#include "timing/mmt_clock_receipt.hpp"
 #include "timing/recording_origin.hpp"
 #include "transport/ts_framer.hpp"
 #include <atomic>
@@ -278,6 +279,7 @@ struct MMTState {
   KirinoClockSnapshot *clock_snapshot();
   KirinoClockPublication *clock_publication();
   uint64_t clock_revision() const noexcept;
+  std::optional<kirino::timing::MMTClockReceipt> application_clock(uint64_t offset) const noexcept;
   KirinoStatus seed_recording_origin(const KirinoRecordingOrigin &);
   void confirm_recording_service(const mmt::Parser &);
   std::shared_ptr<const KirinoClockEvidence> bind_sample_clock(KirinoSourceIdentity *,

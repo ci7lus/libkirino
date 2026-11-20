@@ -376,6 +376,16 @@ struct Parser::Impl final : aribtlv::Sink {
       provider->setApplicationSignalling(sink != nullptr, std::nullopt);
     if (sink)
       sink->on_application_route(std::nullopt);
+    if (sink) {
+      const auto root = metadata.snapshot();
+      const NtpObservation *latest = nullptr;
+      if (root)
+        for (const auto &n : root->ntp)
+          if (!latest || n->observed_offset > latest->observed_offset)
+            latest = n.get();
+      if (latest)
+        sink->on_application_ntp(latest);
+    }
   }
 
   void onSignallingMessage(aribtlv::SignallingMessage &&message) override {
@@ -387,10 +397,14 @@ struct Parser::Impl final : aribtlv::Sink {
     auto table = parse_mh_ait(message.data);
     // Both a repeat and conflicting bytes for the same wire version leave
     // the previously accepted control information in force.
-    if (!table || ait_version == table->version)
+    if (!table)
       return;
     table->completion_offset = message.input_end_offset;
-    if (application_sink->on_mh_ait(*table))
+    if (ait_version == table->version) {
+      application_sink->on_mh_ait_repeat(*table, message.data);
+      return;
+    }
+    if (application_sink->on_mh_ait(*table, message.data))
       ait_version = table->version;
     else
       ait_version.reset();
@@ -1210,6 +1224,18 @@ struct Parser::Impl final : aribtlv::Sink {
           }
         }
         refresh_application_route();
+        if (application_sink && application_route &&
+            service.id.value == application_service.value &&
+            application_route->context == context &&
+            application_route->mpt_packet == snapshot.source_packet_id &&
+            snapshot.product_application_route) {
+          const auto slot = find_slot();
+          if (slot != bank.end() && slot->application && slot->application->declaration &&
+              same_declaration(*slot->application->declaration,
+                               *snapshot.product_application_route))
+            application_sink->on_application_route_repeat(*application_route,
+                                                          snapshot.input_range.end);
+        }
         const auto status = metadata.accept(snapshot, service.id);
         if (status != KIRINO_LIMIT)
           require(status);
@@ -1433,6 +1459,17 @@ struct Parser::Impl final : aribtlv::Sink {
   void onNtpObservation(const aribtlv::NtpObservation &observation) override {
     check_cancelled();
     const auto status = metadata.accept(observation);
+    if (application_sink) {
+      const auto root = metadata.snapshot();
+      if (status == KIRINO_OK && root) {
+        for (const auto &n : root->ntp)
+          if (n->observed_offset == observation.input_offset) {
+            application_sink->on_application_ntp(n.get());
+            break;
+          }
+      } else
+        application_sink->on_application_ntp(nullptr);
+    }
     if (status != KIRINO_LIMIT)
       require(status);
   }

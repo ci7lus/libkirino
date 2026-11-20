@@ -735,6 +735,10 @@ uint64_t MMTState::clock_revision() const noexcept {
   return impl->clocks ? impl->clocks->revision() : 0;
 }
 
+std::optional<timing::MMTClockReceipt> MMTState::application_clock(uint64_t offset) const noexcept {
+  return impl->clocks ? impl->clocks->application_clock(offset) : std::nullopt;
+}
+
 std::shared_ptr<const KirinoClockEvidence>
 MMTState::bind_sample_clock(KirinoSourceIdentity *identity, const mmt::SampleClockInput &sample,
                             const mmt::Parser &parser, mmt::Budget budget) {

@@ -17,6 +17,8 @@ struct ViewerParticipationNotification;
 } // namespace aribtlv
 
 namespace kirino::mmt {
+class NtpObservation;
+
 struct ApplicationEventRoute {
   uint8_t tag = 0;
   uint16_t packet = 0;
@@ -92,8 +94,15 @@ std::optional<MhAit> parse_mh_ait(std::span<const uint8_t> message);
 struct ApplicationSink {
   virtual ~ApplicationSink() = default;
   virtual void on_application_route(const std::optional<ApplicationRoute> &) noexcept = 0;
+
+  virtual void on_application_route_repeat(const ApplicationRoute &, uint64_t) noexcept {}
+
   // A failed publication can retry on the next wire repeat.
-  virtual bool on_mh_ait(const MhAit &) noexcept = 0;
+  virtual bool on_mh_ait(const MhAit &, std::span<const uint8_t> wire) noexcept = 0;
+
+  virtual void on_mh_ait_repeat(const MhAit &, std::span<const uint8_t>) noexcept {}
+
+  virtual void on_application_ntp(const NtpObservation *) noexcept {}
 
   virtual void on_application_input_end(uint64_t) noexcept {}
 

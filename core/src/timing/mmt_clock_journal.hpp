@@ -3,6 +3,7 @@
 #include "clock_map.hpp"
 #include "mmt/clock.hpp"
 #include "mmt/information.hpp"
+#include "mmt_clock_receipt.hpp"
 #include <deque>
 
 namespace kirino::timing {
@@ -23,16 +24,6 @@ struct MMTClockRoot {
   mmt::MpuTimestamp timestamp;
   mmt::MpuExtendedTimestamp extended;
   std::weak_ptr<const KirinoClockEvidence> evidence;
-};
-
-struct MMTClockReceipt {
-  mmt::UdpFlow flow;
-  uint64_t offset = 0, ntp = 0;
-  int32_t era = 0;
-  uint8_t leap = 0;
-  int8_t precision = 0;
-  int64_t utc = 0, uncertainty_us = 0;
-  bool qualified = false;
 };
 
 struct MMTCalendarReceipt {
@@ -65,6 +56,7 @@ struct MMTClockHistory {
   std::vector<KirinoServiceID> evicted_services;
   bool eviction_overflow = false, calendar_domain_unresolved = false;
   uint64_t gap_serial = 0;
+  uint64_t ntp_evicted_through = 0;
   bool limited = false, conflicting = false;
 };
 
@@ -85,6 +77,7 @@ class MMTClockJournal final : public mmt::InformationSink {
   std::vector<std::shared_ptr<const MMTPFPublication>> programs_;
   std::array<MMTClockReceipt, 64> ntp_{};
   size_t ntp_count_ = 0;
+  uint64_t ntp_evicted_through_ = 0;
   // The newest MH-TOT is checked against the NTP after it; until then the
   // previous checked one applies.
   std::optional<MMTCalendarReceipt> calendar_, checked_calendar_;
@@ -111,6 +104,7 @@ public:
   static std::unique_ptr<MMTClockJournal> create(std::shared_ptr<analysis::Budget>,
                                                  KirinoObservationID);
   void published(const mmt::Information &) noexcept override;
+  std::optional<MMTClockReceipt> application_clock(uint64_t offset) const noexcept;
   void program_received(const mmt::Information &, const mmt::ScopeReceipt &) noexcept override;
   void reset(KirinoObservationID);
 

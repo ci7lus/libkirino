@@ -562,7 +562,7 @@ struct ApplicationCapture final : ApplicationSink {
     routes.push_back(route);
   }
 
-  bool on_mh_ait(const MhAit &table) noexcept override {
+  bool on_mh_ait(const MhAit &table, std::span<const uint8_t>) noexcept override {
     tables.push_back(table);
     return true;
   }

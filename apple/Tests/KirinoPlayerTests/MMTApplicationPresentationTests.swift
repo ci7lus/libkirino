@@ -6,6 +6,23 @@ import XCTest
 @testable import KirinoPlayer
 
 final class MMTApplicationPresentationTests: XCTestCase, @unchecked Sendable {
+  func testPendingReportsMissingAITOrTheNativeEvidenceFailure() {
+    func pending(_ reason: KirinoProjectionReason) -> MMTApplicationPresentationState {
+      var state = KirinoMMTApplicationStateView()
+      var projection = KirinoMMTApplicationProjectionView()
+      state.has_route = true
+      projection.state = KIRINO_PROJECTION_KNOWN
+      projection.reason = reason
+      return .init(
+        native: state, observation: .init(), presentationEpoch: 1, recording: false,
+        projection: projection)
+    }
+    XCTAssertEqual(pending(KIRINO_PROJECTION_NO_REASON).status, .pending)
+    XCTAssertEqual(pending(KIRINO_PROJECTION_NO_REASON).reason, .noEvidence)
+    XCTAssertEqual(pending(KIRINO_PROJECTION_NO_UTC).reason, .noUTC)
+    XCTAssertEqual(pending(KIRINO_PROJECTION_OUTSIDE_COVERAGE).reason, .outsideCoverage)
+    XCTAssertEqual(pending(KIRINO_PROJECTION_LIMIT).reason, .limit)
+  }
   private func state(_ version: UInt8, epoch: UInt64 = 1, routeGeneration: UInt64 = 1)
     -> MMTApplicationPresentationState
   {

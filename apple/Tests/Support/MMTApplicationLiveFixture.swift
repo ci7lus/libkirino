@@ -46,10 +46,10 @@ struct MMTApplicationLiveFixture: Sendable {
     return signal(packet: 0, sequence: sequence, table(0x80, version: 1, [2] + packages + [0]))
   }
 
-  func media(groups: Range<Int>) -> Data {
+  func media(groups: Range<Int>, timingOffset: Int = 0) -> Data {
     var wire = Data()
     for mpu in groups {
-      wire += programmeMap(group: mpu)
+      wire += programmeMap(group: mpu, timingOffset: timingOffset)
       if presentationSignals {
         let body: [UInt8] = [1, 2, 0, 1, 0, 0, 0, 100, 100, 0] + descriptor(0x8002, [0, 0, 0])
         wire += signal(
@@ -123,8 +123,8 @@ struct MMTApplicationLiveFixture: Sendable {
     return result
   }
 
-  func programmeMap(group: Int) -> Data {
-    Service.allCases.reduce(into: Data()) { $0 += mpt($1, mpu: group) }
+  func programmeMap(group: Int, timingOffset: Int = 0) -> Data {
+    Service.allCases.reduce(into: Data()) { $0 += mpt($1, mpu: group, timingOffset: timingOffset) }
   }
 
   func application(
@@ -174,7 +174,8 @@ struct MMTApplicationLiveFixture: Sendable {
 
   func resources(
     version: Int, sequence: Int, mpu: Int, html: String = Self.html,
-    session: UInt8 = 0xff, service: Service = .first, includeDataUnits: Bool = true
+    session: UInt8 = 0xff, service: Service = .first, includeDataUnits: Bool = true,
+    dataUnitCount: Int = 3
   ) -> Data {
     let page = Array(html.utf8)
     let css = Array(Self.css.utf8)
@@ -187,7 +188,7 @@ struct MMTApplicationLiveFixture: Sendable {
     let damt = dataTable(0xa4, version: version, session: session, header + management + [0])
     var wire = signal(packet: service.dt, sequence: sequence, damt)
     guard includeDataUnits else { return wire }
-    for (item, bytes) in [index, page, css].enumerated() {
+    for (item, bytes) in [index, page, css].prefix(dataUnitCount).enumerated() {
       wire += dataUnit(service, sequence: 3 * mpu + item, mpu: mpu, item: item, bytes)
     }
     return wire
@@ -230,7 +231,7 @@ struct MMTApplicationLiveFixture: Sendable {
         + extensionHeader + be16(unit.count) + unit)
   }
 
-  private func mpt(_ service: Service, mpu: Int) -> Data {
+  private func mpt(_ service: Service, mpu: Int, timingOffset: Int = 0) -> Data {
     let broadcast: Bool
     if case .broadcast = entry { broadcast = true } else { broadcast = false }
     let routes: [UInt8] =
@@ -240,11 +241,12 @@ struct MMTApplicationLiveFixture: Sendable {
       + be16(service.ait)
       + (broadcast ? [0] + be16(service.dt) : []) + routes
     let program = descriptor(0x8034, declaration)
-    let video = descriptor(0x8011, [0, 0]) + timing(mpu: mpu, ticks: 3600, count: 16)
+    let video =
+      descriptor(0x8011, [0, 0]) + timing(mpu: mpu, ticks: 3600, count: 16, offset: timingOffset)
     let audio =
       descriptor(0x8011, [1, 0x10])
       + descriptor(0x8014, [0xf3, 3, 1, 0x10, 0x11, 0xff, 0x5f, 0x6a, 0x70, 0x6e])
-      + timing(mpu: mpu, ticks: 1920, count: 30)
+      + timing(mpu: mpu, ticks: 1920, count: 30, offset: timingOffset)
     let data = descriptor(0x8011, be16(service.component)) + descriptor(0x8020, [0, 0x21])
     let media = asset(service.video, "hev1", video) + asset(service.audio, "mp4a", audio)
     let body =
@@ -255,9 +257,9 @@ struct MMTApplicationLiveFixture: Sendable {
       table(0x20, version: 8, body))
   }
 
-  private func timing(mpu: Int, ticks: Int, count: Int) -> [UInt8] {
+  private func timing(mpu: Int, ticks: Int, count: Int, offset: Int = 0) -> [UInt8] {
     let timescale = 90_000
-    let anchor = (100 << 32) + ((((mpu - 1) * 57_600) << 32) + timescale / 2) / timescale
+    let anchor = (100 << 32) + (((((mpu - 1) * 57_600 + offset) << 32) + timescale / 2) / timescale)
     let timestamp = descriptor(0x0001, be32(mpu) + integer(anchor, count: 8))
     let header = [UInt8(3)] + be32(timescale) + be16(ticks) + be32(mpu)
     let extended = header + [0, 0, 0, UInt8(count)] + [UInt8](repeating: 0, count: 2 * count)

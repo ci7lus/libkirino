@@ -15,6 +15,7 @@ actor MMTApplicationPresentationCoordinator {
   private var current = MMTApplicationPresentationState.pending(epoch: 1)
   private var projection: MMTApplicationNativeProjection?
   private var selection = MMTApplicationEventSelection()
+  private var revalidatingReception = false
   private var subscriptionFloors: [UInt8: UInt64] = [:]
   private var eventScope: MMTApplicationRoute?
   private var eventScopeKnown = false
@@ -72,25 +73,30 @@ actor MMTApplicationPresentationCoordinator {
     mailboxes.removeAll()
     if !drain { projection = nil }
   }
-  func resetPresentation(epoch: UInt64, reception: MMTApplicationReception? = nil) {
+  func resetPresentation(
+    epoch: UInt64, reception: MMTApplicationReception? = nil, retainingReception: Bool = false
+  ) {
     guard lifetime?.canRead != false else { return }
     lifecycleRevision &+= 1
     if let reception { self.reception = reception }
     closed = false
     projection = nil
     stateFloor = 0
-    signalFloor = 0
-    selectionFloor = 0
-    acknowledgedSequence = 0
-    subscriptionFloors.removeAll()
-    receiverSequence = 0
-    acknowledgedSequence = 0
-    acquisition = nil
     firstUTC = nil
-    eventScope = nil
-    eventScopeKnown = false
-    eventScopeFloor = 0
-    reset(.presentationChanged, baseline: .pending(epoch: epoch))
+    revalidatingReception = retainingReception
+    if !retainingReception {
+      signalFloor = 0
+      selectionFloor = 0
+      acknowledgedSequence = 0
+      subscriptionFloors.removeAll()
+      receiverSequence = 0
+      acquisition = nil
+      eventScope = nil
+      eventScopeKnown = false
+      eventScopeFloor = 0
+    }
+    reset(
+      .presentationChanged, baseline: .pending(epoch: epoch), retainingEvents: retainingReception)
     start()
   }
   func endPresentation(expectedEpoch: UInt64? = nil) async {
@@ -125,11 +131,7 @@ actor MMTApplicationPresentationCoordinator {
     subscriptionFloors = subscriptionFloors.filter { value.generalTags.contains($0.key) }
     for tag in added { subscriptionFloors[tag] = start }
     if value.nptReferenceTag != selection.nptReferenceTag {
-      for (sequence, event) in pending where event.payload.timeMode == 2 {
-        pending[sequence] = .init(
-          payload: event.payload, activationMicroseconds: event.activationMicroseconds,
-          targetMicroseconds: nil, unsupported: nil)
-      }
+      invalidatePendingNPTTiming()
     }
     selection = value
   }
@@ -139,13 +141,23 @@ actor MMTApplicationPresentationCoordinator {
   private func emit(_ delivery: MMTApplicationPresentationDelivery) {
     for mailbox in mailboxes.values { mailbox.enqueue(delivery, baseline: current) }
   }
+  private func invalidatePendingNPTTiming() {
+    for (sequence, event) in pending where event.payload.timeMode == 2 {
+      pending[sequence] = .init(
+        payload: event.payload, activationMicroseconds: event.activationMicroseconds,
+        targetMicroseconds: nil, unsupported: nil)
+    }
+  }
   private func reset(
-    _ reason: MMTApplicationPresentationGap, baseline: MMTApplicationPresentationState
+    _ reason: MMTApplicationPresentationGap, baseline: MMTApplicationPresentationState,
+    retainingEvents: Bool = false
   ) {
     current = baseline
     stateSignature = signature(baseline)
-    pending.removeAll()
-    if reason == .presentationChanged || reason == .acquisitionChanged { fired.removeAll() }
+    if retainingEvents { invalidatePendingNPTTiming() } else { pending.removeAll() }
+    if !retainingEvents && (reason == .presentationChanged || reason == .acquisitionChanged) {
+      fired.removeAll()
+    }
     for mailbox in mailboxes.values { mailbox.reset(reason, baseline: current) }
   }
   private func signature(_ state: MMTApplicationPresentationState) -> String {
@@ -177,6 +189,7 @@ actor MMTApplicationPresentationCoordinator {
   func accept(_ frame: MMTApplicationPresentationFrame) {
     guard !closed else { return }
     if frame.epoch != current.presentationEpoch {
+      revalidatingReception = false
       projection = nil
       stateFloor = 0
       signalFloor = 0
@@ -211,6 +224,16 @@ actor MMTApplicationPresentationCoordinator {
     if firstUTC == nil { firstUTC = frame.utcLowerMicroseconds }
     receiverSequence = max(receiverSequence, frame.receiverSequence)
     if let p = frame.projection { projection = p }
+    if revalidatingReception, let latest = frame.latestState {
+      // Revalidate against the effective state at this proof, without
+      // replaying historical routes that could revoke retained events.
+      advanceEventScope(latest, sequence: frame.projectedSequence)
+      current = latest
+      stateSignature = signature(latest)
+      stateFloor = max(frame.projectedSequence, frame.states.map(\.sequence).max() ?? 0)
+      revalidatingReception = false
+      emit(.baseline(current))
+    }
     for event in frame.events
     where event.sequence > max(eventFloor(for: event.payload.receipt.tag), eventScopeFloor)
       && selection.generalTags.contains(event.payload.receipt.tag)
@@ -421,6 +444,7 @@ actor MMTApplicationPresentationCoordinator {
       return
     }
     guard lifetime?.matches(position.identity.scope.epoch) != false else { return }
+    guard position.identity.scope.epoch == current.presentationEpoch else { return }
     guard let p = MMTApplicationNativeProjection(snapshot, clock: position) else {
       publishUnavailable(epoch: position.identity.scope.epoch, reason: .noEvidence)
       return

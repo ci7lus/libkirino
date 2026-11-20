@@ -50,13 +50,19 @@ func observeApplications(
             let directory = state.directories.first(where: { $0.baseDirectory == baseDirectory })
           else { continue }
           let path = String(initialPath.prefix { $0 != "?" && $0 != "#" })
-          let resource = try await observation.resource(
-            path: path, in: directory.scope, timeout: .seconds(2))
-          if await observation.isCurrent(ait.receipt),
-            await observation.isCurrent(resource.receipt),
-            let document = String(data: resource.body, encoding: .utf8)
-          {
-            await applyDocument(document, mayPresentUI)
+          do {
+            let resource = try await observation.resource(
+              path: path, in: directory.scope, timeout: .seconds(2))
+            if await observation.isCurrent(ait.receipt),
+              await observation.isCurrent(resource.receipt),
+              let document = String(data: resource.body, encoding: .utf8)
+            {
+              await applyDocument(document, mayPresentUI)
+            }
+          } catch MMTApplicationDataError.stale {
+            // Keep this observation. Its next baseline supplies the
+            // resource scope validated at the new presentation point.
+            continue
           }
         case .http(let url):
           let document = try await fetchURL(url)

@@ -288,6 +288,67 @@ final class MMTApplicationEventSelectionTests: XCTestCase, @unchecked Sendable {
       try await noEvent(f.lease.mailbox)
     }
   }
+  func testPresentationOnlyResetRetainsOwnedPendingAndSubscriptionHistory() async throws {
+    let f = try await Fixture(recording: false)
+    defer { Task { await f.coordinator.close() } }
+    try await f.coordinator.setEventSelection(.init(generalTags: [40], nptReferenceTag: 43))
+    try await f.begin([f.event(3, target: 8, npt: false)], receiver: 15)
+    try await f.coordinator.setEventSelection(.init(generalTags: [40, 41], nptReferenceTag: 43))
+    let sent = f.event(18, target: 4, npt: false)
+    await f.coordinator.accept(
+      .init(epoch: 1, receiverSequence: 20, utcLowerMicroseconds: 4, events: [sent]))
+    _ = try await nextEvent(f.lease.mailbox)
+    var evicted = MMTApplicationPresentationFrame(
+      epoch: 1, receiverSequence: 20, utcLowerMicroseconds: 5)
+    evicted.projectedSequence = 20
+    evicted.evictedThrough = 10
+    await f.coordinator.accept(evicted)
+    await f.coordinator.resetPresentation(epoch: 2, retainingReception: true)
+    _ = try await f.lease.mailbox.next()
+    _ = try await f.lease.mailbox.next()
+    let latest = f.state(epoch: 2)
+    var next = MMTApplicationPresentationFrame(
+      epoch: 2, receiverSequence: 20, utcLowerMicroseconds: 6,
+      latestState: latest,
+      states: [
+        .init(sequence: 1, activationMicroseconds: 1, kind: .route, state: .pending(epoch: 2)),
+        .init(sequence: 2, activationMicroseconds: 2, kind: .ait, state: latest),
+      ],
+      events: [sent, f.event(14, tag: 41, target: 6)])
+    next.projectedSequence = 20
+    next.evictedThrough = 10
+    await f.coordinator.accept(next)
+    _ = try await f.lease.mailbox.next()  // Effective state is proven in the new scope.
+    try await noEvent(f.lease.mailbox)
+    // No journal entry exists for event 3 now; its owned payload must survive
+    // and the new effective route must retain its delivery.
+    await f.coordinator.accept(.init(epoch: 2, receiverSequence: 20, utcLowerMicroseconds: 8))
+    let value = try await nextEvent(f.lease.mailbox)
+    XCTAssertEqual(value.signal.incarnation, 3)
+  }
+  func testPresentationOnlyResetReevaluatesNPTWithNewTiming() async throws {
+    let f = try await Fixture(recording: false)
+    defer { Task { await f.coordinator.close() } }
+    try await f.coordinator.setEventSelection(.init(generalTags: [40], nptReferenceTag: 43))
+    try await f.begin([f.event(2, target: 5)], receiver: 2)
+    await f.coordinator.resetPresentation(epoch: 2, retainingReception: true)
+    _ = try await f.lease.mailbox.next()
+    _ = try await f.lease.mailbox.next()
+    await f.coordinator.accept(
+      .init(
+        epoch: 2, receiverSequence: 2, utcLowerMicroseconds: 5,
+        latestState: f.state(epoch: 2)))
+    _ = try await f.lease.mailbox.next()
+    try await noEvent(f.lease.mailbox)
+    await f.coordinator.accept(
+      .init(
+        epoch: 2, receiverSequence: 2, utcLowerMicroseconds: 6,
+        events: [f.event(2, target: 8)]))
+    try await noEvent(f.lease.mailbox)
+    await f.coordinator.accept(.init(epoch: 2, receiverSequence: 2, utcLowerMicroseconds: 8))
+    let value = try await nextEvent(f.lease.mailbox)
+    XCTAssertEqual(value.signal.incarnation, 2)
+  }
   func testSeekAndAcquisitionChangeStillInvalidateOldEvents() async throws {
     for recording in [false, true] {
       let f = try await Fixture(recording: recording)

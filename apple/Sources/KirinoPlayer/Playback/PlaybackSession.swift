@@ -865,7 +865,11 @@ public actor PlaybackSession {
     didSet {
       if oldValue != epoch {
         broadcastControl.invalidatePresentation()
-        if source?.isLive == false, source?.isDVR == false {
+        if source?.isLive == true, !changingOperation {
+          // A new native/output clock scope does not replace this input's
+          // service or acquisition. Revalidate presentation, keep reception.
+          mmtApplication?.resetPresentation(epoch: epoch, retainingReception: true)
+        } else if source?.isLive == false, source?.isDVR == false {
           mmtApplication?.resetPresentation(epoch: epoch)
           if !changingOperation { run?.worker.configureMMTApplication(mmtApplication?.reception) }
         } else {

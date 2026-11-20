@@ -283,23 +283,29 @@ public final class MMTApplicationPresentationObservation: AsyncSequence, @unchec
     let coordinator = coordinator
     Task { await coordinator.close() }
   }
-  func resetPresentation(epoch: UInt64) {
+  func resetPresentation(epoch: UInt64, retainingReception: Bool = false) {
     guard lifetime.canRead else { return }
     lifetime.begin(epoch)
     do {
-      let next = try MMTApplicationReception(id: id, limits: limits.native, onCancel: onCancel)
-      let previous = receptionLock.withLock {
-        let old = receptionStorage
-        receptionStorage = next
-        return old
+      let next: MMTApplicationReception
+      if retainingReception {
+        next = reception
+      } else {
+        next = try MMTApplicationReception(id: id, limits: limits.native, onCancel: onCancel)
+        let previous = receptionLock.withLock {
+          let old = receptionStorage
+          receptionStorage = next
+          return old
+        }
+        previous.finish()
       }
-      previous.finish()
       receptionLock.withLock {
         let previous = transition
         let coordinator = coordinator
         transition = Task {
           await previous?.value
-          await coordinator.resetPresentation(epoch: epoch, reception: next)
+          await coordinator.resetPresentation(
+            epoch: epoch, reception: next, retainingReception: retainingReception)
         }
       }
     } catch { finish(.limited) }

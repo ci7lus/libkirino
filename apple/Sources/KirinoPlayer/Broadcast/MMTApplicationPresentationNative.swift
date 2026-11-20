@@ -91,4 +91,5 @@ struct MMTApplicationPresentationFrame: Sendable {
   var viewers: [MMTApplicationPresentationViewerCandidate] = []
   var unsupported: [MMTApplicationPresentationUnsupportedCandidate] = []
   var projection: MMTApplicationNativeProjection?
+  var resourceRevision: UInt64 = 0
 }

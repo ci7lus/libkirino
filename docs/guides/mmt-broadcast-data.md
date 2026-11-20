@@ -90,6 +90,17 @@ directoryの差し替え後に旧scopeで再取得すると失効します。取
 展開は有限のメモリーとキューを使う資源ワーカーで行います。ファイル到着は読み手を起こしますが、AITの変更とは区別します。  
 `resource_status`はAITの取得状態とは独立した資源取得の失敗・上限を表します。
 
+## ディレクトリ単位で蓄積する
+
+`kirino/mmt_application_directory.h`のdirectory APIは、scope内のprefixの一覧と各ファイルの状態を返します。  
+空または`./`はルート、それ以外のprefixは`/`で終える必要があります。不正なUTF-8や安全でないパスは`INVALID_DATA`です。  
+`membership_complete`と`received_count`を確認してください。未宣言prefixは`ABSENT`、宣言済みの空directoryは`AVAILABLE`です。`AVAILABLE`には閉じた配下一覧と全宣言本文が必要です。  
+directory snapshotはメタデータだけを所有します。完全な本文集合を固定するには`cache_directory`を使います。  
+cacheは一致する不変本文をアトミックに保持し、異なるscopeの新旧ファイルを混在させません。  
+`is_directory_current`はそのprefixの資格を照合し、無関係のprefixの進行だけでは完全な証拠を失効させません。  
+cacheから借用するsnapshotをcache解放後も使う場合は独立にretainしてください。  
+バインディングのコピーには`reserve_copied_bytes`を使い、対応するleaseを解放します。
+
 ## 提示時計に合わせる
 
 受信先行がある再生では、`kirino_mmt_application_data_snapshot`から版付き履歴を保持し、`kirino_mmt_application_project`に時計publication、サービス、所有メディア由来のclock stampを渡します。  

@@ -1,0 +1,131 @@
+--- a/include/aribtlv/application_resources.hpp
++++ b/include/aribtlv/application_resources.hpp
+@@ -77,9 +77,22 @@
+     std::uint64_t generation = 0;
+ };
+ 
++struct ApplicationResourceExpectedIndexView {
++    std::uint16_t component_tag;
++    std::uint32_t mpu_sequence_number;
++    std::uint16_t directory_node_tag;
++};
++
++struct ApplicationResourceDirectoryNodeView {
++    std::uint16_t node_tag;
++    std::string_view path;
++};
++
+ struct ApplicationResourceCatalogueView {
+     std::span<const DataDirectoryTable> directories;
+     std::span<const DataAssetManagementTable> management;
++    std::span<const ApplicationResourceExpectedIndexView> expected_indices;
++    std::span<const ApplicationResourceDirectoryNodeView> directory_nodes;
+ };
+ 
+ struct ApplicationResourceIndexItemView {
+--- a/src/application_resources.cpp
++++ b/src/application_resources.cpp
+@@ -602,8 +602,16 @@
+         state.active = ActiveCatalogue{source_packet_id, session_id, directory_version,
+                                        management_version, directories, management};
+         state.candidates.clear();
+-        if (strict_)
+-            sink_.onApplicationResourceCatalogue({state.active->directories, state.active->management});
++        if (strict_) {
++            aribtlv::storage::Vector<ApplicationResourceExpectedIndexView> expected;
++            expected.reserve(new_mpus.size());
++            for (const auto& [key, map] : new_mpus)
++                expected.push_back({key.component, key.sequence, *map.mpu_node_tag});
++            aribtlv::storage::Vector<ApplicationResourceDirectoryNodeView> nodes;
++            nodes.reserve(new_nodes.size());
++            for (const auto& [key, path] : new_nodes) nodes.push_back({key.second, path});
++            sink_.onApplicationResourceCatalogue({state.active->directories, state.active->management, expected, nodes});
++        }
+         retry();
+     }
+ 
+--- a/tests/application_resources_tests.cpp
++++ b/tests/application_resources_tests.cpp
+@@ -2,6 +2,7 @@
+ #include <aribtlv/application_resources.hpp>
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <iostream>
+@@ -21,6 +22,9 @@
+     std::vector<std::pair<std::uint8_t, std::uint8_t>> catalogues;
+     std::vector<std::pair<std::uint32_t, std::vector<std::string>>> indexes;
+     std::vector<char> resource_events;
++    std::vector<std::array<std::uint64_t, 3>> expected_indices;
++    std::vector<std::uint16_t> declared_nodes;
++    std::vector<std::pair<std::uint16_t, std::string>> catalogue_paths;
+     std::size_t resets = 0;
+ 
+     void onApplicationState(const aribtlv::ApplicationState& value) override {
+@@ -33,6 +37,16 @@
+     void onApplicationResourceCatalogue(const aribtlv::ApplicationResourceCatalogueView& value) override {
+         catalogues.emplace_back(value.directories.front().version, value.management.front().version);
+         resource_events.push_back('C');
++        for (const auto& table : value.directories)
++            for (const auto& node : table.directories) declared_nodes.push_back(node.node_tag);
++        [&]<class View>(const View& view) {
++            if constexpr (requires { view.expected_indices; })
++                for (const auto& index : view.expected_indices)
++                    expected_indices.push_back({index.component_tag, index.mpu_sequence_number, index.directory_node_tag});
++            if constexpr (requires { view.directory_nodes; })
++                for (const auto& node : view.directory_nodes)
++                    catalogue_paths.emplace_back(node.node_tag, node.path);
++        }(value);
+     }
+     void onApplicationResourceIndex(const aribtlv::ApplicationResourceIndexView& value) override {
+         std::vector<std::string> files;
+@@ -212,6 +226,38 @@
+     return wire;
+ }
+ 
++void test_bs4k_catalogue_declares_expected_indices_before_receipt() {
++    TestSink sink;
++    auto assembler = bs4k_assembler(sink);
++    auto ddmt = directory(1);
++    ddmt.directories.push_back({8, 0, "other", {}});
++    ddmt.directories.push_back({9, 0, "empty", {}});
++    auto damt = bs4k_management();
++    auto second = damt.mpus.front();
++    second.sequence_number = 10;
++    second.info.back() = 8;
++    damt.mpus.push_back(std::move(second));
++    assembler.onDataDirectoryTable(ddmt);
++    assembler.onDataAssetManagementTable(damt);
++    check(sink.expected_indices == std::vector<std::array<std::uint64_t, 3>>{{0x40, 9, 7}, {0x40, 10, 8}},
++          "catalogue did not declare both expected indices before index/body receipt");
++    check(sink.declared_nodes == std::vector<std::uint16_t>{7, 8, 9}, "empty declared directory was lost");
++    check(sink.catalogue_paths == std::vector<std::pair<std::uint16_t, std::string>>{
++              {7, "sh4/60/001/top/source"}, {8, "sh4/60/001/other"}, {9, "sh4/60/001/empty"}},
++          "catalogue did not expose normalized paths including the empty node");
++    check(sink.indexes.empty() && sink.resources.empty(), "fixture received data before declaration check");
++}
++void test_bs4k_catalogue_rejects_an_expected_index_for_an_unknown_node() {
++    TestSink sink;
++    auto assembler = bs4k_assembler(sink);
++    auto damt = bs4k_management();
++    damt.mpus.front().info.back() = 8;
++    assembler.onDataDirectoryTable(directory(1));
++    assembler.onDataAssetManagementTable(damt);
++    check(sink.catalogues.empty() && sink.expected_indices.empty() && !sink.errors.empty(),
++          "an unknown-node expected index authorized a catalogue");
++}
++
+ void test_bs4k_file_checksum() {
+     TestSink sink;
+     auto assembler = bs4k_assembler(sink);
+@@ -630,6 +676,8 @@
+     test_session_snapshot_and_reposition_lifecycle();
+     test_same_session_single_table_update();
+     test_download_id_and_snapshot_diff();
++    test_bs4k_catalogue_declares_expected_indices_before_receipt();
++    test_bs4k_catalogue_rejects_an_expected_index_for_an_unknown_node();
+     test_bs4k_file_checksum();
+     test_bs4k_compressed_index();
+     test_bs4k_indefinite_file_sizes();

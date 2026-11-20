@@ -159,12 +159,16 @@ final class MMTApplicationRecordingTests: XCTestCase, @unchecked Sendable {
         let resource = try await observation.resource(
           path: MMTApplicationLiveFixture.initialPath, in: directory.scope)
         XCTAssertEqual(String(data: resource.body, encoding: .utf8), MMTApplicationLiveFixture.html)
+        let cache = try await observation.storeDirectory(prefix: "ui/", in: directory.scope)
         await session.pause()
+        inputAssertTrue(await observation.isCurrent(cache.receipt))
         inputAssertTrue(await observation.isCurrent(old))
         let before = server?.requests.count
         _ = try await session.seek(toByteFraction: 0.45)
         inputAssertFalse(await observation.isCurrent(old))
         inputAssertFalse(await observation.isCurrent(resource.receipt))
+        inputAssertFalse(await observation.isCurrent(cache.receipt))
+        cache.release()
         try await session.play()
         try await wait {
           guard let value = await values.latestAIT, value.presentationEpoch != old.presentationEpoch
@@ -326,6 +330,14 @@ final class MMTApplicationRecordingTests: XCTestCase, @unchecked Sendable {
             path: MMTApplicationLiveFixture.initialPath,
             in: directory.scope, timeout: .seconds(15))
         }
+        let directoryResult = Task {
+          try await observation.storeDirectory(
+            prefix: "ui/", in: directory.scope, timeout: .seconds(15))
+        }
+        defer {
+          result.cancel()
+          directoryResult.cancel()
+        }
         try await wait { await values.ended }
         if available {
           let resource = try await result.value
@@ -335,10 +347,20 @@ final class MMTApplicationRecordingTests: XCTestCase, @unchecked Sendable {
           let afterEOF = try await observation.resource(
             path: MMTApplicationLiveFixture.initialPath, in: directory.scope)
           XCTAssertEqual(afterEOF.body, resource.body)
+          let cache = try await directoryResult.value
+          inputAssertTrue(await observation.isCurrent(cache.receipt))
+          XCTAssertEqual(cache.contents.receivedCount, 2)
+          XCTAssertEqual(
+            try cache.resource(path: MMTApplicationLiveFixture.initialPath).body, resource.body)
+          cache.release()
         } else {
           do {
             _ = try await result.value
             XCTFail("Missing bytes must not become success at EOF")
+          } catch let error as MMTApplicationDataError { XCTAssertEqual(error, .unavailableAtEnd) }
+          do {
+            _ = try await directoryResult.value
+            XCTFail("Missing directory bodies at EOF")
           } catch let error as MMTApplicationDataError { XCTAssertEqual(error, .unavailableAtEnd) }
         }
         await observation.cancel()

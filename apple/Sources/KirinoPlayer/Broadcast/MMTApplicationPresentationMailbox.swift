@@ -67,6 +67,21 @@ final class MMTApplicationPresentationMailbox: @unchecked Sendable {
       waiting.1.resume(returning: delivery)
       return
     }
+    var delivery = delivery
+    if case .resourcesChanged(let next) = delivery,
+      case .resourcesChanged(let previous) = queue.last
+    {
+      var combined = previous
+      for change in next {
+        if let index = combined.firstIndex(where: { $0.scope == change.scope }) {
+          combined[index] = change
+        } else {
+          combined.append(change)
+        }
+      }
+      delivery = .resourcesChanged(combined)
+      bytes -= queue.removeLast().retainedByteCost
+    }
     let cost = delivery.retainedByteCost
     if queue.count >= capacity || cost > byteCapacity || bytes > byteCapacity - cost {
       resetQueue(.queueOverflow, baseline: baseline)
@@ -187,6 +202,7 @@ extension MMTApplicationPresentationDelivery {
     case .baseline(let state): state.retainedByteCost
     case .changes(let changes): 64 + changes.reduce(0) { $0 + 64 + $1.state.retainedByteCost }
     case .event(let event): 512 + event.privateData.count
+    case .resourcesChanged(let changes): 64 + changes.count * 256
     case .viewerParticipation, .unsupported: 512
     case .gap: 64
     }

@@ -154,10 +154,12 @@ final class MMTApplicationLiveEpochTests: XCTestCase, @unchecked Sendable {
     inputAssertTrue(await observation.isCurrent(firstAIT))
     let retained = observation.reception
     var original: MMTApplicationResource?
+    var originalCache: MMTApplicationDirectoryCache?
     if cached {
       let value = try await observation.resource(
         path: MMTApplicationLiveFixture.initialPath, in: first.scope)
       original = value
+      originalCache = try await observation.storeDirectory(prefix: "ui/", in: first.scope)
       XCTAssertEqual(String(data: value.body, encoding: .utf8), MMTApplicationLiveFixture.html)
     }
     let pending = Task {
@@ -165,6 +167,10 @@ final class MMTApplicationLiveEpochTests: XCTestCase, @unchecked Sendable {
         path: MMTApplicationLiveFixture.initialPath, in: first.scope, timeout: .seconds(8))
     }
     defer { pending.cancel() }
+    let pendingCache = Task {
+      try await observation.storeDirectory(prefix: "ui/", in: first.scope, timeout: .seconds(8))
+    }
+    defer { pendingCache.cancel() }
     // MPU/packet identities continue, but the declared source DTS rolls back
     // one MPU. The real parser and worker must adopt a new native epoch.
     server.sendLive(f.media(groups: 7..<9, timingOffset: -57_600) + f.ntp(group: 7))
@@ -172,6 +178,7 @@ final class MMTApplicationLiveEpochTests: XCTestCase, @unchecked Sendable {
     let after = await session.epoch
     inputAssertFalse(await observation.isCurrent(firstAIT))
     if let original { inputAssertFalse(await observation.isCurrent(original.receipt)) }
+    if let originalCache { inputAssertFalse(await observation.isCurrent(originalCache.receipt)) }
     XCTAssertTrue(
       observation.reception === retained, "A clock change must retain broadcast reception")
     guard !retained.hasEnded else {
@@ -196,6 +203,10 @@ final class MMTApplicationLiveEpochTests: XCTestCase, @unchecked Sendable {
         _ = try await pending.value
         XCTFail("Old resource scope must expire")
       } catch let error as MMTApplicationDataError { XCTAssertEqual(error, .stale) }
+      do {
+        _ = try await pendingCache.value
+        XCTFail("Old directory scope must expire")
+      } catch let error as MMTApplicationDataError { XCTAssertEqual(error, .stale) }
       server.sendLive(f.resources(version: 1, sequence: 3, mpu: 1))
     }
     let html = try await observation.resource(
@@ -203,6 +214,13 @@ final class MMTApplicationLiveEpochTests: XCTestCase, @unchecked Sendable {
       in: current.scope, timeout: .seconds(5))
     XCTAssertEqual(String(data: html.body, encoding: .utf8), MMTApplicationLiveFixture.html)
     inputAssertTrue(await observation.isCurrent(html.receipt))
+    let directoryCache = try await observation.storeDirectory(prefix: "ui/", in: current.scope)
+    inputAssertTrue(await observation.isCurrent(directoryCache.receipt))
+    XCTAssertEqual(
+      String(
+        data: try directoryCache.resource(path: MMTApplicationLiveFixture.initialPath).body,
+        encoding: .utf8), MMTApplicationLiveFixture.html)
+    originalCache?.release()
     // Ordinary following MPUs retain the epoch and the completed application.
     server.sendLive(f.media(groups: 9..<11, timingOffset: -57_600) + f.ntp(group: 9))
     try await wait { await OutputActor.run { backend.currentTime.seconds > 4.8 } }
@@ -229,6 +247,7 @@ final class MMTApplicationLiveEpochTests: XCTestCase, @unchecked Sendable {
       try await wait { await values.ended }
       inputAssertFalse(await observation.isCurrent(currentAIT))
       inputAssertFalse(await observation.isCurrent(html.receipt))
+      inputAssertFalse(await observation.isCurrent(directoryCache.receipt))
       let fresh = try await session.observeMMTApplicationPresentation()
       var iterator = fresh.makeAsyncIterator()
       guard case .baseline(let state) = try await iterator.next() else {
@@ -241,6 +260,8 @@ final class MMTApplicationLiveEpochTests: XCTestCase, @unchecked Sendable {
     try await wait { await values.ended }
     inputAssertFalse(await observation.isCurrent(currentAIT))
     inputAssertFalse(await observation.isCurrent(html.receipt))
+    inputAssertFalse(await observation.isCurrent(directoryCache.receipt))
+    directoryCache.release()
   }
   private func wait(_ condition: () async -> Bool) async throws {
     let deadline = ContinuousClock.now + .seconds(10)

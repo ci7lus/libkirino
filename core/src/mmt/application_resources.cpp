@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "mmt/application_data.hpp"
+#include "mmt/application_directory.hpp"
 #include "mmt/utf8.hpp"
 #include <algorithm>
 #include <aribtlv/application_resources.hpp>
@@ -12,7 +13,6 @@ namespace {
 constexpr size_t max_pair_bytes = 16 * 1024;
 constexpr size_t max_jobs = 128;
 constexpr size_t max_files = 4096;
-constexpr size_t max_path_bytes = 1024;
 constexpr size_t MiB = 1024 * 1024;
 
 class ResourceStorage final : public std::pmr::memory_resource {
@@ -65,18 +65,9 @@ struct Catalogue {
 };
 
 using Job = std::variant<Catalogue, aribtlv::DataUnit>;
-using Resource = std::shared_ptr<KirinoMMTApplicationResource>;
-
-struct File {
-  size_t directory;
-  uint16_t component;
-  uint32_t mpu, item;
-  uint8_t version;
-  Resource resource{};
-  bool limited = false;
-};
-
-using Files = aribtlv::storage::Map<aribtlv::storage::String, File, std::less<>>;
+using resource_detail::File;
+using resource_detail::Files;
+using resource_detail::Resource;
 
 aribtlv::Limits assembler_limits() {
   aribtlv::Limits limits;
@@ -89,7 +80,9 @@ aribtlv::Limits assembler_limits() {
 KirinoBytesView bytes(std::string_view value) noexcept {
   return {reinterpret_cast<const uint8_t *>(value.data()), value.size()};
 }
+} // namespace
 
+namespace resource_detail {
 bool valid_path(std::string_view path) {
   if (path.empty() || path.size() > max_path_bytes || path.find_first_of("?#:\\") != path.npos ||
       invalid_utf8(path) ||
@@ -116,23 +109,22 @@ bool same_scope(const KirinoMMTApplicationResourceScope &a,
          a.directory_incarnation == b.directory_incarnation &&
          a.directory_index == b.directory_index;
 }
-} // namespace
 
-struct ApplicationResourceVersion {
-  storage::RetainedLease lease;
-  mutable std::mutex mutex;
-  bool limited = false;
-  const std::shared_ptr<const ApplicationDirectories> directories;
-  Files files;
-  size_t remaining_indices = 0;
+std::string full_path(std::string_view base, std::string_view path) {
+  std::string full(base);
+  if (!full.empty() && !full.ends_with('/'))
+    full.push_back('/');
+  full += path;
+  const auto filename = full.find_last_of('/');
+  for (size_t i = filename == full.npos ? 0 : filename + 1; i < full.size(); ++i)
+    if (full[i] >= 'A' && full[i] <= 'Z')
+      full[i] += 'a' - 'A';
+  return full;
+}
+} // namespace resource_detail
 
-  ApplicationResourceVersion(std::shared_ptr<storage::RetainedBudget> budget,
-                             std::shared_ptr<const ApplicationDirectories> dirs,
-                             const aribtlv::storage::Resource &storage)
-      : lease(std::move(budget), sizeof(ApplicationResourceVersion) + 64),
-        directories(std::move(dirs)),
-        files(std::less<>{}, aribtlv::storage::Allocator<Files::value_type>{storage}) {}
-};
+using resource_detail::same_scope;
+using resource_detail::valid_path;
 
 KirinoStatus read_resource_version(const std::shared_ptr<const ApplicationResourceVersion> &version,
                                    const KirinoMMTApplicationResourceScope &scope,
@@ -146,14 +138,7 @@ KirinoStatus read_resource_version(const std::shared_ptr<const ApplicationResour
   }
   std::lock_guard lock(version->mutex);
   const auto &base = version->directories->bases[scope.directory_index];
-  std::string full(base.data(), base.size());
-  if (!full.empty() && !full.ends_with('/'))
-    full.push_back('/');
-  full += path;
-  const auto filename = full.find_last_of('/');
-  for (size_t i = filename == full.npos ? 0 : filename + 1; i < full.size(); ++i)
-    if (full[i] >= 'A' && full[i] <= 'Z')
-      full[i] += 'a' - 'A';
+  const auto full = resource_detail::full_path(base, path);
   const auto file = version->files.find(std::string_view(full));
   if (file == version->files.end() || file->second.directory != scope.directory_index) {
     out.status = version->remaining_indices ? KIRINO_MMT_APPLICATION_RESOURCE_PENDING
@@ -299,6 +284,7 @@ public:
   }
 
 private:
+  friend class ApplicationResources;
   struct Assembly;
   Sections<aribtlv::DataDirectoryTable> ddmt;
   Sections<aribtlv::DataAssetManagementTable> damt;
@@ -365,7 +351,39 @@ private:
                              owner.dt_incarnation_, owner.sequence_ + 1, i},
                             bytes(result->bases[i])};
       }
-      version = std::make_shared<ApplicationResourceVersion>(owner.budget_, result, work_storage);
+      auto next = std::make_shared<ApplicationResourceVersion>(owner.budget_, result, work_storage);
+      std::map<uint16_t, size_t> roots, nodes;
+      for (size_t i = 0; i < view.directories.size(); ++i)
+        for (const auto &node : view.directories[i].directories)
+          roots.emplace(node.node_tag, i);
+      next->nodes.reserve(view.directory_nodes.size());
+      for (const auto &node : view.directory_nodes) {
+        const auto root = roots.find(node.node_tag);
+        if (root == roots.end() || (!node.path.empty() && !valid_path(node.path)))
+          return false;
+        auto base = std::string_view(result->bases[root->second]);
+        if (base.ends_with('/'))
+          base.remove_suffix(1);
+        if (!base.empty() && node.path != base &&
+            (!node.path.starts_with(base) || node.path.size() <= base.size() ||
+             node.path[base.size()] != '/'))
+          return false;
+        nodes.emplace(node.node_tag, next->nodes.size());
+        next->nodes.push_back(
+            {root->second, node.node_tag,
+             aribtlv::storage::String(node.path.begin(), node.path.end(),
+                                      aribtlv::storage::Allocator<char>{work_storage})});
+      }
+      next->indices.reserve(view.expected_indices.size());
+      for (const auto &index : view.expected_indices) {
+        const auto node = nodes.find(index.directory_node_tag);
+        if (node == nodes.end())
+          return false;
+        next->indices.push_back({index.component_tag, index.mpu_sequence_number, node->second});
+      }
+      if (next->indices.size() != indices || next->nodes.size() != roots.size())
+        return false;
+      version = std::move(next);
       directories = std::move(result);
       remaining_indices = indices;
       version->remaining_indices = indices;
@@ -390,11 +408,23 @@ private:
       if (stopping || revision != generation || !directories)
         return;
       std::lock_guard resource_lock(version->mutex);
+      const auto expected =
+          std::find_if(version->indices.begin(), version->indices.end(), [&](const auto &index) {
+            return index.component == view.component_tag && index.mpu == view.mpu_sequence_number;
+          });
+      if (expected == version->indices.end() ||
+          version->nodes[expected->node].tag != view.directory_node_tag ||
+          version->nodes[expected->node].directory != directory)
+        throw api::Error{KIRINO_INVALID_DATA};
+      if (expected->received)
+        return;
       if (additions.size() > max_files - version->files.size())
         throw api::Error{KIRINO_LIMIT};
       version->files.merge(additions);
+      expected->received = true;
       --remaining_indices;
       version->remaining_indices = remaining_indices;
+      ++version->revision;
     }
     owner.signal_update();
   }
@@ -440,6 +470,7 @@ private:
       } else {
         file.limited = true;
       }
+      ++version->revision;
     }
     owner.signal_update();
     return result == KIRINO_OK;
@@ -454,6 +485,7 @@ private:
       if (version) {
         std::lock_guard resource_lock(version->mutex);
         version->limited = true;
+        ++version->revision;
       }
       owner.publish(KIRINO_MMT_APPLICATION_DIRECTORY);
     }
@@ -586,5 +618,27 @@ KirinoStatus ApplicationResources::read(const KirinoMMTApplicationResourceScope 
 bool ApplicationResources::is_current(
     const KirinoMMTApplicationResourceReceipt &receipt) const noexcept {
   return impl_->is_current(receipt);
+}
+
+KirinoStatus ApplicationResources::directory(const KirinoMMTApplicationResourceScope &scope,
+                                             std::string_view prefix,
+                                             KirinoMMTApplicationDirectoryResult &out) const {
+  if (!impl_->current(scope))
+    return read_directory_version({}, scope, prefix, out);
+  return read_directory_version(impl_->version, scope, prefix, out);
+}
+
+KirinoStatus
+ApplicationResources::cache_directory(const KirinoMMTApplicationResourceScope &scope,
+                                      std::string_view prefix,
+                                      KirinoMMTApplicationDirectoryCacheResult &out) const {
+  if (!impl_->current(scope))
+    return cache_directory_version({}, scope, prefix, out);
+  return cache_directory_version(impl_->version, scope, prefix, out);
+}
+
+bool ApplicationResources::is_current(
+    const KirinoMMTApplicationDirectorySnapshot &proof) const noexcept {
+  return impl_->current(proof.view.scope) && directory_version_current(impl_->version, proof);
 }
 } // namespace kirino::mmt

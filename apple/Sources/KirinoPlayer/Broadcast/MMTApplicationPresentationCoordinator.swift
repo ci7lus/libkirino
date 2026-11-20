@@ -14,6 +14,8 @@ actor MMTApplicationPresentationCoordinator {
   private var mailboxes: [UUID: MMTApplicationPresentationMailbox] = [:]
   private var current = MMTApplicationPresentationState.pending(epoch: 1)
   private var projection: MMTApplicationNativeProjection?
+  private var resourceScopes: [MMTApplicationResourceScope] = []
+  private var resourceRevision: UInt64 = 0
   private var selection = MMTApplicationEventSelection()
   private var revalidatingReception = false
   private var subscriptionFloors: [UInt8: UInt64] = [:]
@@ -154,6 +156,10 @@ actor MMTApplicationPresentationCoordinator {
   ) {
     current = baseline
     stateSignature = signature(baseline)
+    if reason == .presentationChanged || reason == .acquisitionChanged {
+      resourceScopes.removeAll()
+      resourceRevision = 0
+    }
     if retainingEvents { invalidatePendingNPTTiming() } else { pending.removeAll() }
     if !retainingEvents && (reason == .presentationChanged || reason == .acquisitionChanged) {
       fired.removeAll()
@@ -324,12 +330,29 @@ actor MMTApplicationPresentationCoordinator {
       stateSignature = signature(latest)
       emit(.changes([.init(kind: .layout, sequence: stateFloor, state: current)]))
     }
+    if let latest = frame.latestState {
+      publishResourceChanges(latest, revision: frame.resourceRevision)
+    }
     acknowledgedSequence = max(
       acknowledgedSequence, frame.projectedSequence,
       frame.states.map(\.sequence).max() ?? 0, frame.events.map(\.sequence).max() ?? 0,
       signalFloor)
     // Only retained journal entries can be encountered again.
     fired = fired.filter { $0 > frame.evictedThrough }
+  }
+  private func publishResourceChanges(_ state: MMTApplicationPresentationState, revision: UInt64) {
+    let next = state.directories.map(\.scope)
+    let nextSet = Set(next)
+    let previous = Set(resourceScopes)
+    var changes = resourceScopes.filter { !nextSet.contains($0) }.map {
+      MMTApplicationDirectoryResourceChange.withdrawn(scope: $0)
+    }
+    changes += next.filter { !previous.contains($0) || revision != resourceRevision }.map {
+      .updated(scope: $0, revision: revision)
+    }
+    resourceScopes = next
+    resourceRevision = revision
+    if !changes.isEmpty { emit(.resourcesChanged(changes)) }
   }
   private func advanceEventScope(_ state: MMTApplicationPresentationState, sequence: UInt64) {
     let same: Bool
@@ -405,6 +428,44 @@ actor MMTApplicationPresentationCoordinator {
       return try .init(adopting: h, presentationEpoch: current.presentationEpoch)
     default: throw MMTApplicationDataError.stale
     }
+  }
+  func directoryContents(prefix: String, scope: MMTApplicationResourceScope) throws
+    -> MMTApplicationDirectoryContents
+  {
+    guard scope.presentationEpoch == current.presentationEpoch, let projection else {
+      throw MMTApplicationDataError.stale
+    }
+    var native = scope.native
+    var result = KirinoMMTApplicationDirectoryResult()
+    let bytes = Array(prefix.utf8)
+    try checkDirectoryCall(
+      bytes.withUnsafeBufferPointer {
+        kirino_mmt_application_projection_directory(
+          projection.handle, &native, $0.baseAddress, $0.count, &result)
+      })
+    return try .init(adopting: result, presentationEpoch: current.presentationEpoch)
+  }
+  func cacheDirectory(prefix: String, scope: MMTApplicationResourceScope) throws
+    -> MMTApplicationDirectoryCache?
+  {
+    guard scope.presentationEpoch == current.presentationEpoch, let projection else {
+      throw MMTApplicationDataError.stale
+    }
+    var native = scope.native
+    var result = KirinoMMTApplicationDirectoryCacheResult()
+    let bytes = Array(prefix.utf8)
+    try checkDirectoryCall(
+      bytes.withUnsafeBufferPointer {
+        kirino_mmt_application_projection_cache_directory(
+          projection.handle, &native, $0.baseAddress, $0.count, &result)
+      })
+    return try adoptDirectoryCache(result, epoch: current.presentationEpoch)
+  }
+  func isCurrent(_ receipt: MMTApplicationDirectoryCacheReceipt) -> Bool {
+    guard receipt.presentationEpoch == current.presentationEpoch, let projection else {
+      return false
+    }
+    return kirino_mmt_application_projection_is_directory_current(projection.handle, receipt.native)
   }
   func publishUnavailable(
     epoch: UInt64, state: ProgramProjectionState = .unknown, reason: ProgramProjectionReason
@@ -570,6 +631,7 @@ actor MMTApplicationPresentationCoordinator {
             ? timing.target_utc_upper.value : nil,
           unsupported: timing.support_status == KIRINO_UNSUPPORTED ? .nptReference : nil))
     }
+    frame.resourceRevision = kirino_mmt_application_projection_resource_revision(p.handle)
     accept(frame)
   }
 }

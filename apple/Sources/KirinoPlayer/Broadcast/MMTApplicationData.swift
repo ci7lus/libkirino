@@ -177,12 +177,35 @@ public struct MMTApplicationAIT: Sendable {
   public let applications: [MMTApplication]
 }
 
-public struct MMTApplicationResourceScope: Sendable {
+public struct MMTApplicationResourceScope: Sendable, Hashable {
   let native: KirinoMMTApplicationResourceScope
   let presentationEpoch: UInt64
   init(native: KirinoMMTApplicationResourceScope, presentationEpoch: UInt64 = 0) {
     self.native = native
     self.presentationEpoch = presentationEpoch
+  }
+  public static func == (a: Self, b: Self) -> Bool {
+    let x = a.native
+    let y = b.native
+    return a.presentationEpoch == b.presentationEpoch && x.collector_id == y.collector_id
+      && x.request_revision == y.request_revision
+      && x.observation.source.value == y.observation.source.value
+      && x.observation.acquisition_epoch == y.observation.acquisition_epoch
+      && x.service.source.value == y.service.source.value && x.service.value == y.service.value
+      && x.dt_incarnation == y.dt_incarnation && x.directory_incarnation == y.directory_incarnation
+      && x.directory_index == y.directory_index
+  }
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(presentationEpoch)
+    hasher.combine(native.collector_id)
+    hasher.combine(native.request_revision)
+    hasher.combine(native.observation.source.value)
+    hasher.combine(native.observation.acquisition_epoch)
+    hasher.combine(native.service.source.value)
+    hasher.combine(native.service.value)
+    hasher.combine(native.dt_incarnation)
+    hasher.combine(native.directory_incarnation)
+    hasher.combine(native.directory_index)
   }
 }
 
@@ -505,6 +528,92 @@ final class MMTApplicationReception: AsyncSequence, @unchecked Sendable {
       }
       return resource
     }
+  }
+
+  func directoryContents(prefix: String, in scope: MMTApplicationResourceScope) async throws
+    -> MMTApplicationDirectoryContents
+  {
+    try Task.checkCancellation()
+    let bytes = Array(prefix.utf8)
+    let result = try lock.withLock {
+      try requireDirectoryReception()
+      var native = scope.native
+      var result = KirinoMMTApplicationDirectoryResult()
+      try checkDirectoryCall(
+        bytes.withUnsafeBufferPointer {
+          kirino_mmt_application_data_directory(handle, &native, $0.baseAddress, $0.count, &result)
+        })
+      return result
+    }
+    return try .init(adopting: result, presentationEpoch: scope.presentationEpoch)
+  }
+
+  func isCurrent(_ receipt: MMTApplicationDirectoryCacheReceipt) async -> Bool {
+    lock.withLock { directoryIsCurrentLocked(receipt) }
+  }
+
+  func storeDirectory(
+    prefix: String, in scope: MMTApplicationResourceScope,
+    timeout: Duration = .seconds(5)
+  ) async throws -> MMTApplicationDirectoryCache {
+    try Task.checkCancellation()
+    let clock = ContinuousClock()
+    let deadline = ContinuousClock.now + timeout
+    guard clock.now < deadline else { throw MMTApplicationDataError.timedOut }
+    let bytes = Array(prefix.utf8)
+    let subscription = try subscribe()
+    return try await withThrowingTaskGroup(of: MMTApplicationDirectoryCache.self) { group in
+      group.addTask {
+        var iterator = subscription.stream.makeAsyncIterator()
+        repeat {
+          try Task.checkCancellation()
+          if let cache = try self.readDirectoryCache(prefix: bytes, scope: scope) { return cache }
+        } while await iterator.next() != nil
+        try Task.checkCancellation()
+        if let cache = try self.readDirectoryCache(prefix: bytes, scope: scope) { return cache }
+        throw MMTApplicationDataError.cancelled
+      }
+      group.addTask {
+        try await clock.sleep(until: deadline)
+        throw MMTApplicationDataError.timedOut
+      }
+      defer { group.cancelAll() }
+      guard let cache = try await group.next() else { throw MMTApplicationDataError.cancelled }
+      try Task.checkCancellation()
+      guard clock.now < deadline else { throw MMTApplicationDataError.timedOut }
+      try lock.withLock {
+        try requireDirectoryReception()
+        guard directoryIsCurrentLocked(cache.receipt) else { throw MMTApplicationDataError.stale }
+      }
+      return cache
+    }
+  }
+  private func requireDirectoryReception() throws {
+    switch phase {
+    case .attached: break
+    case .pending: throw MMTApplicationDataError.stale
+    case .ended(let error): throw error ?? MMTApplicationDataError.cancelled
+    }
+  }
+  private func directoryIsCurrentLocked(_ receipt: MMTApplicationDirectoryCacheReceipt) -> Bool {
+    guard case .attached = phase else { return false }
+    return kirino_mmt_application_data_is_directory_current(handle, receipt.native)
+  }
+  private func readDirectoryCache(prefix: [UInt8], scope: MMTApplicationResourceScope) throws
+    -> MMTApplicationDirectoryCache?
+  {
+    let result = try lock.withLock {
+      try requireDirectoryReception()
+      var native = scope.native
+      var result = KirinoMMTApplicationDirectoryCacheResult()
+      try checkDirectoryCall(
+        prefix.withUnsafeBufferPointer {
+          kirino_mmt_application_data_cache_directory(
+            handle, &native, $0.baseAddress, $0.count, &result)
+        })
+      return result
+    }
+    return try adoptDirectoryCache(result, epoch: scope.presentationEpoch)
   }
 
   private func resourceIsCurrent(_ receipt: MMTApplicationResourceReceipt) -> Bool {

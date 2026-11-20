@@ -278,6 +278,10 @@
         {
           "path": "dependencies/patches/libaribtlv/0009-application-presentation-signalling.patch",
           "sha256": "4d602b9b2a4f0446632badb80a15e39c8634768eb515ddec0a84820d89b447ab"
+        },
+        {
+          "path": "dependencies/patches/libaribtlv/0018-directory-index-catalogue.patch",
+          "sha256": "b2995aeffc06ae9e0f09d96f16e54ddf12604c91e057f6716f6b3a812c54a82b"
         }
       ],
       "configure": [

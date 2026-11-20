@@ -76,6 +76,7 @@ set(KIRINO_ANALYSIS_SOURCES core/src/api/recording_api.cpp core/src/timing/recor
 list(APPEND KIRINO_ANALYSIS_SOURCES core/src/catalog/mmt_identity.cpp
   core/src/api/mmt_application_data_api.cpp core/src/mmt/application_data.cpp core/src/mmt/application_resources.cpp core/src/mmt/application_events.cpp
   core/src/api/mmt_application_presentation_api.cpp core/src/mmt/application_presentation.cpp core/src/mmt/application_clock.cpp
+  core/src/api/mmt_application_directory_api.cpp core/src/mmt/application_directory.cpp
   core/src/mmt/sample.cpp core/src/mmt/storage.cpp core/src/mmt/catalog.cpp
   core/src/mmt/evidence.cpp core/src/mmt/association.cpp core/src/mmt/clock.cpp core/src/mmt/application_signalling.cpp core/src/mmt/parser.cpp)
 add_library(kirino_analysis ${KIRINO_LIBRARY_TYPE} ${KIRINO_ANALYSIS_SOURCES})
@@ -113,6 +114,10 @@ if(BUILD_TESTING)
   target_include_directories(mmt_application_presentation_tests PRIVATE tests/support core/src)
   target_link_libraries(mmt_application_presentation_tests PRIVATE kirino_analysis)
   add_test(NAME mmt_application_presentation COMMAND mmt_application_presentation_tests)
+  add_executable(mmt_application_directory_tests tests/core/mmt_application_directory_tests.cpp)
+  target_include_directories(mmt_application_directory_tests PRIVATE tests/support)
+  target_link_libraries(mmt_application_directory_tests PRIVATE kirino_analysis)
+  add_test(NAME mmt_application_directory COMMAND mmt_application_directory_tests)
   add_executable(retained_budget_tests tests/core/retained_budget_tests.cpp)
   target_include_directories(retained_budget_tests PRIVATE tests/support core/src)
   target_link_libraries(retained_budget_tests PRIVATE kirino_analysis)

@@ -54,6 +54,11 @@ struct KirinoMMTApplicationData final : kirino::mmt::ApplicationSink {
   KirinoStatus read_resource(const KirinoMMTApplicationResourceScope &, std::string_view,
                              KirinoMMTApplicationResourceResult &) const;
   bool is_current(const KirinoMMTApplicationResourceReceipt &) const noexcept;
+  KirinoStatus directory(const KirinoMMTApplicationResourceScope &, std::string_view,
+                         KirinoMMTApplicationDirectoryResult &) const;
+  KirinoStatus cache_directory(const KirinoMMTApplicationResourceScope &, std::string_view,
+                               KirinoMMTApplicationDirectoryCacheResult &) const;
+  bool is_current(const KirinoMMTApplicationDirectorySnapshot &) const noexcept;
   KirinoStatus snapshot(KirinoMMTApplicationSnapshot **);
   void set_wake(KirinoMMTApplicationWake, void *) noexcept;
 

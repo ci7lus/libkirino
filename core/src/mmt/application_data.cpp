@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "mmt/application_data.hpp"
+#include "mmt/application_directory.hpp"
 #include "si/si_internal.hpp"
 #include <algorithm>
 #include <cstring>
@@ -795,4 +796,25 @@ bool KirinoMMTApplicationData::is_current(
     const KirinoMMTApplicationResourceReceipt &receipt) const noexcept {
   std::lock_guard lock(mutex_);
   return resources_->is_current(receipt);
+}
+
+KirinoStatus KirinoMMTApplicationData::directory(const KirinoMMTApplicationResourceScope &scope,
+                                                 std::string_view prefix,
+                                                 KirinoMMTApplicationDirectoryResult &out) const {
+  std::lock_guard lock(mutex_);
+  return resources_->directory(scope, prefix, out);
+}
+
+KirinoStatus
+KirinoMMTApplicationData::cache_directory(const KirinoMMTApplicationResourceScope &scope,
+                                          std::string_view prefix,
+                                          KirinoMMTApplicationDirectoryCacheResult &out) const {
+  std::lock_guard lock(mutex_);
+  return resources_->cache_directory(scope, prefix, out);
+}
+
+bool KirinoMMTApplicationData::is_current(
+    const KirinoMMTApplicationDirectorySnapshot &proof) const noexcept {
+  std::lock_guard lock(mutex_);
+  return resources_->is_current(proof);
 }

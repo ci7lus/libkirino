@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #pragma once
-#include "kirino/mmt_application_data.h"
+#include "kirino/mmt_application_directory.h"
 #include <aribtlv/allocation.hpp>
 
 namespace aribtlv {
@@ -44,6 +44,11 @@ public:
   KirinoStatus read(const KirinoMMTApplicationResourceScope &, std::string_view path,
                     KirinoMMTApplicationResourceResult &) const;
   bool is_current(const KirinoMMTApplicationResourceReceipt &) const noexcept;
+  KirinoStatus directory(const KirinoMMTApplicationResourceScope &, std::string_view,
+                         KirinoMMTApplicationDirectoryResult &) const;
+  KirinoStatus cache_directory(const KirinoMMTApplicationResourceScope &, std::string_view,
+                               KirinoMMTApplicationDirectoryCacheResult &) const;
+  bool is_current(const KirinoMMTApplicationDirectorySnapshot &) const noexcept;
 
 private:
   class Impl;

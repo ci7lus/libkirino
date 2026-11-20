@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-#include <kirino/mmt_application_presentation.h>
+#include <kirino/mmt_application_directory.h>
 
 int main(void) {
   KirinoMMTApplicationData *data = NULL;
@@ -28,6 +28,44 @@ int main(void) {
                                                &resource) != KIRINO_OK ||
       resource.status != KIRINO_MMT_APPLICATION_RESOURCE_STALE || resource.resource)
     return 6;
+  KirinoMMTApplicationDirectoryResult directory = {0};
+  KirinoMMTApplicationDirectoryCacheResult cached = {0};
+  if (kirino_mmt_application_snapshot_directory(snapshot, &scope, NULL, 0, &directory) !=
+          KIRINO_OK ||
+      directory.status != KIRINO_MMT_APPLICATION_RESOURCE_STALE || directory.directory)
+    return 8;
+  if (kirino_mmt_application_snapshot_cache_directory(snapshot, &scope, NULL, 0, &cached) !=
+          KIRINO_OK ||
+      cached.status != KIRINO_MMT_APPLICATION_RESOURCE_STALE || cached.cache)
+    return 9;
+  if (kirino_mmt_application_data_directory(NULL, &scope, NULL, 0, &directory) !=
+      KIRINO_INVALID_DATA)
+    return 10;
+  if (kirino_mmt_application_projection_directory(NULL, &scope, NULL, 0, &directory) !=
+      KIRINO_INVALID_DATA)
+    return 11;
+  if (kirino_mmt_application_data_cache_directory(NULL, &scope, NULL, 0, &cached) !=
+      KIRINO_INVALID_DATA)
+    return 12;
+  if (kirino_mmt_application_projection_cache_directory(NULL, &scope, NULL, 0, &cached) !=
+      KIRINO_INVALID_DATA)
+    return 13;
+  if (kirino_mmt_application_projection_is_directory_current(NULL, NULL) ||
+      kirino_mmt_application_data_is_directory_current(NULL, NULL) ||
+      kirino_mmt_application_projection_resource_revision(NULL))
+    return 14;
+  if (kirino_mmt_application_directory_cache_resource(NULL, path, sizeof(path) - 1, &resource) !=
+      KIRINO_INVALID_DATA)
+    return 15;
+  KirinoInformationBytes *copied = NULL;
+  if (kirino_mmt_application_directory_snapshot_reserve_copied_bytes(NULL, 1, &copied) !=
+          KIRINO_INVALID_DATA ||
+      copied)
+    return 16;
+  kirino_mmt_application_directory_snapshot_retain(NULL);
+  kirino_mmt_application_directory_snapshot_release(NULL);
+  kirino_mmt_application_directory_cache_retain(NULL);
+  kirino_mmt_application_directory_cache_release(NULL);
   kirino_mmt_application_snapshot_release(snapshot);
   kirino_mmt_application_snapshot_release(snapshot);
   KirinoMMTApplicationLayoutView layout = {0};

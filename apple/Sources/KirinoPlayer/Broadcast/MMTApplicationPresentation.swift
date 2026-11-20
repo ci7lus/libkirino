@@ -230,6 +230,7 @@ public enum MMTApplicationPresentationGap: Sendable, Equatable {
 public enum MMTApplicationPresentationDelivery: Sendable {
   case baseline(MMTApplicationPresentationState)
   case changes([MMTApplicationPresentationChange])
+  case resourcesChanged([MMTApplicationDirectoryResourceChange])
   case event(MMTApplicationEvent)
   case viewerParticipation(MMTViewerParticipation)
   case unsupported(MMTApplicationUnsupportedSignal)

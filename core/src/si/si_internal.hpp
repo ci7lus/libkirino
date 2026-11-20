@@ -150,6 +150,7 @@ bool accept_pf(Table &, const Section &, uint8_t version, uint8_t number, size_t
 struct KirinoInformationBytes {
   std::shared_ptr<kirino::broadcast::BroadcastLease> broadcast_lease;
   std::unique_ptr<kirino::analysis::Reservation> reservation;
+  kirino::storage::RetainedLease retained_lease;
 };
 
 namespace kirino::analysis {

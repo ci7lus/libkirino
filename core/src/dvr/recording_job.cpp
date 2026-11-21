@@ -161,7 +161,7 @@ static KirinoStatus record_tlv_locked(KirinoDVR *d, const KirinoDVRRecordingStar
         view.live_edge = !positioned;
         if (anchor) {
           view.bootstrap_reason = KIRINO_DVR_AVAILABLE;
-          view.actual_range = {anchor->position, anchor->position};
+          view.actual_range = {index->position(*anchor), index->position(*anchor)};
         }
         return KIRINO_OK;
       },

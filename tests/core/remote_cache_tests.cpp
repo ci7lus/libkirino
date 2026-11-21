@@ -150,12 +150,45 @@ void test_range_lookup_avoids_point_sized_scratch_and_obeys_total_budget() {
   kirino_remote_cache_release(c);
 }
 
+void test_automatic_index_limit_survives_direct_cache_reset() {
+  KirinoDVRLimits limits{};
+  limits.max_total_bytes = 8 * 1024 * 1024;
+  limits.max_index_bytes = 2 * 1024 * 1024;
+  limits.max_index_entries = KIRINO_DVR_AUTOMATIC_INDEX_ENTRIES;
+  limits.max_snapshot_bytes = 65536;
+  limits.max_bootstrap_bytes = 65536;
+  limits.max_readers = 4;
+  limits.max_reader_bytes = 65536;
+  KirinoRemoteCache *cache = nullptr;
+  CHECK_EQ(kirino_remote_cache_create(nullptr, 188 * 128, &limits, &cache, nullptr), KIRINO_OK);
+  CHECK_EQ(cache->limits.max_index_entries, 11915u);
+  cache->reset(4096);
+  CHECK_EQ(cache->limits.max_index_entries, 11915u);
+  Stream stream;
+  for (unsigned n = 0; n < 8; ++n) {
+    stream.headers();
+    stream.pcr(90000 + n * 9000);
+    stream.pes(90000 + n * 9000, mpeg2());
+  }
+  CHECK_EQ(kirino_remote_cache_feed(cache, stream.bytes.data(), stream.bytes.size(), 4096, nullptr),
+           KIRINO_OK);
+  KirinoDVRReaderResult reader{};
+  CHECK_EQ(kirino_remote_cache_reader_create(cache, {108000, 90000, 0, true}, &reader, nullptr),
+           KIRINO_OK);
+  CHECK_EQ(reader.reason, KIRINO_DVR_AVAILABLE);
+  CHECK(reader.reader);
+  CHECK_EQ(reader.clock.bootstrap_begin, 4096 + 2 * 4 * 188);
+  kirino_dvr_reader_release(reader.reader);
+  kirino_remote_cache_release(cache);
+}
+
 int main() {
   try {
+    test_automatic_index_limit_survives_direct_cache_reset();
     test_raw_cache_replays_original_wrappers_and_keeps_pin_on_receive();
     test_past_only_capacity_and_independent_reader_cancellation();
     test_range_lookup_avoids_point_sized_scratch_and_obeys_total_budget();
-    std::cout << "remote_cache: 3 passed\n";
+    std::cout << "remote_cache: 4 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

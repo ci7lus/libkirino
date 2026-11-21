@@ -2,6 +2,7 @@
 #include "tlv_index.hpp"
 #include "catalog/service_selection.hpp"
 #include "input/input_internal.hpp"
+#include "limits.hpp"
 #include <algorithm>
 
 namespace kirino::dvr {
@@ -95,12 +96,12 @@ void TLVFramer::pump(TLVSink &sink) {
 
 TLVIndex::TLVIndex(KirinoSourceIdentity *identity, uint64_t id, const KirinoDVRLimits &limits,
                    std::shared_ptr<Budget> budget)
-    : limits_(limits), dvr_id_(id), identity_(identity),
+    : limits_(resolve_limits(limits)), dvr_id_(id), identity_(identity),
       source_(kirino_source_identity_id(identity)), parent_(std::move(budget)),
       metadata_(
           std::make_shared<Budget>(size_t(limits.max_index_bytes), KIRINO_DVR_RESOURCE_INDEX)),
       parse_budget_(parse_limits()) {
-  if (!limits.max_index_bytes || !limits.max_index_entries || !limits.max_snapshot_bytes)
+  if (!limits.max_index_bytes || !limits_.max_index_entries || !limits.max_snapshot_bytes)
     throw api::Error{KIRINO_INVALID_DATA};
   allocation_ = parent_->reserve(size_t(limits.max_index_bytes), LeaseKind::reservation);
   KirinoObservationID observation{};
@@ -115,6 +116,19 @@ TLVIndex::TLVIndex(KirinoSourceIdentity *identity, uint64_t id, const KirinoDVRL
 
 TLVIndex::~TLVIndex() = default;
 
+KirinoDVRPosition TLVIndex::position(const Point &point) const {
+  KirinoDVRPosition result{};
+  result.dvr_id = dvr_id_;
+  result.source = source_;
+  result.service = {source_, point.service};
+  result.timeline_epoch = point.epoch;
+  result.index_revision = point.revision;
+  result.transport = KIRINO_DVR_TRANSPORT_TLV;
+  result.timescale = point.timescale;
+  result.tlv = {point.pts, point.begin};
+  return result;
+}
+
 size_t TLVIndex::resident_bytes() const {
   return metadata_->storage() + parse_budget_.usage().bytes;
 }
@@ -125,7 +139,7 @@ void TLVIndex::push(Point point) {
                         limits_.max_index_entries);
   while (points_.size() >= limits_.max_index_entries)
     points_.pop_front();
-  point.lease = metadata_->reserve(sizeof(Point) + 64);
+  point.lease = metadata_->reserve(sizeof(Point) + index_point_overhead);
   points_.push_back(std::move(point));
 }
 
@@ -261,24 +275,19 @@ void TLVIndex::record(const mmt::Sample &s) {
                         track->data.description.kind == KIRINO_MEDIA_VIDEO;
   if (revision_ == UINT64_MAX)
     throw api::Error{KIRINO_LIMIT};
-  KirinoDVRPosition position{};
-  position.dvr_id = dvr_id_;
-  position.source = source_;
-  position.timeline_epoch = epoch_;
-  position.service = d.service;
-  position.index_revision = ++revision_;
-  position.transport = KIRINO_DVR_TRANSPORT_TLV;
-  position.timescale = pts.timescale;
-  position.tlv = {pts.value, h.input_range->begin};
-  Point point{position,
-              d.track,
-              d.kind,
+  Point point{d.service.value,
+              epoch_,
+              ++revision_,
+              pts.value,
               h.input_range->begin,
               std::max(h.input_range->end, h.parse_dependency_end.value_or(0)),
               bootstrap,
+              d.track,
+              {},
+              pts.timescale,
+              d.kind,
               h.random_access || d.kind == KIRINO_MEDIA_AUDIO,
-              requires_video,
-              {}};
+              requires_video};
   epoch_services_.insert(d.service.value);
   auto kept = kept_.find(d.track.value);
   bool keep = (d.kind == KIRINO_MEDIA_VIDEO && h.random_access && bootstrap) ||
@@ -300,19 +309,19 @@ size_t TLVIndex::visit_ranges(uint64_t begin, uint64_t end, void *context,
   for (const auto &first : points_) {
     if (!first.has_bootstrap(begin, end) || !first.playback_accessible())
       continue;
-    const std::pair key{first.position.service.value, first.position.timeline_epoch};
+    const std::pair key{first.service, first.epoch};
     if (std::find(seen.begin(), seen.end(), key) != seen.end())
       continue;
     seen.push_back(key);
-    KirinoDVRRange range{first.position, first.position};
+    KirinoDVRRange range{position(first), position(first)};
     each([&](const Point &p) {
-      if (p.position.service.value != key.first || p.position.timeline_epoch != key.second)
+      if (p.service != key.first || p.epoch != key.second)
         return;
       if (p.playback_accessible() && p.has_bootstrap(begin, end) &&
           compare_time(p.time(), position_time(range.begin)) < 0)
-        range.begin = p.position;
+        range.begin = position(p);
       if (p.retained(begin, end) && compare_time(p.time(), position_time(range.end)) >= 0)
-        range.end = p.position;
+        range.end = position(p);
     });
     ++range.end.tlv.pts;
     if (emit)
@@ -329,8 +338,8 @@ std::optional<uint64_t> TLVIndex::position_end(const KirinoDVRPosition &pos, uin
     return {};
   std::optional<uint64_t> result;
   each([&](const Point &p) {
-    if (p.begin == pos.tlv.tlv_offset && p.position.service.value == pos.service.value &&
-        p.position.timeline_epoch == pos.timeline_epoch && p.retained(begin, end))
+    if (p.begin == pos.tlv.tlv_offset && p.service == pos.service.value &&
+        p.epoch == pos.timeline_epoch && p.retained(begin, end))
       result = p.end;
   });
   if (result)
@@ -346,9 +355,9 @@ const TLVIndex::Point *TLVIndex::access_point(const KirinoDVRPosition &pos, uint
     return nullptr;
   const Point *best = nullptr;
   for (const auto &p : points_)
-    if (p.position.service.value == pos.service.value &&
-        p.position.timeline_epoch == pos.timeline_epoch && p.playback_accessible() &&
-        p.has_bootstrap(begin, end) && compare_time(p.time(), position_time(pos)) <= 0 &&
+    if (p.service == pos.service.value && p.epoch == pos.timeline_epoch &&
+        p.playback_accessible() && p.has_bootstrap(begin, end) &&
+        compare_time(p.time(), position_time(pos)) <= 0 &&
         (pos.tlv.tlv_offset == UINT64_MAX || p.begin <= pos.tlv.tlv_offset) &&
         (!best || compare_time(p.time(), best->time()) > 0))
       best = &p;
@@ -379,7 +388,7 @@ std::optional<EntryPoint> TLVIndex::entry(const KirinoDVRPosition &pos, uint64_t
   clock.bootstrap_end = best->end;
   clock.transport = KIRINO_DVR_TRANSPORT_TLV;
   clock.tlv = {position_time(pos), origin.has_value(), origin.value_or(0)};
-  return EntryPoint{best->position, *best->bootstrap, best->end, clock};
+  return EntryPoint{position(*best), *best->bootstrap, best->end, clock};
 }
 
 bool TLVIndex::observed_from(const KirinoDVRPosition &pos, uint64_t end) const {
@@ -387,8 +396,7 @@ bool TLVIndex::observed_from(const KirinoDVRPosition &pos, uint64_t end) const {
     return false;
   bool observed = false;
   each([&](const Point &p) {
-    observed |= p.position.service.value == pos.service.value &&
-                p.position.timeline_epoch == pos.timeline_epoch &&
+    observed |= p.service == pos.service.value && p.epoch == pos.timeline_epoch &&
                 compare_time(p.time(), position_time(pos)) >= 0 && p.end <= end;
   });
   return observed;
@@ -412,8 +420,7 @@ TLVIndex::selected_edge(const KirinoDVRPlaybackSelection &selection, uint64_t be
   auto include = [&](KirinoMediaKind kind, KirinoTrackID track) {
     const Point *first = nullptr, *last = nullptr;
     each([&](const Point &p) {
-      if (p.position.service.value != scope.service.value ||
-          p.position.timeline_epoch != scope.timeline_epoch || p.kind != kind ||
+      if (p.service != scope.service.value || p.epoch != scope.timeline_epoch || p.kind != kind ||
           (track.value && p.track.value != track.value) || !p.retained(begin, end))
         return;
       if (p.random_access && p.has_bootstrap(begin, end) &&
@@ -425,12 +432,12 @@ TLVIndex::selected_edge(const KirinoDVRPlaybackSelection &selection, uint64_t be
     if (!first || !last)
       return false;
     if (!result)
-      result = std::pair{first->position, last->position};
+      result = std::pair{position(*first), position(*last)};
     else {
       if (compare_time(first->time(), position_time(result->first)) > 0)
-        result->first = first->position;
+        result->first = position(*first);
       if (compare_time(last->time(), position_time(result->second)) < 0)
-        result->second = last->position;
+        result->second = position(*last);
     }
     return true;
   };
@@ -497,16 +504,16 @@ std::optional<KirinoDVRPosition> TLVIndex::resolve(const KirinoDVRSourcePosition
   KirinoTime pts{int64_t(value), time.timescale, epoch, true};
   const Point *access = nullptr;
   for (const auto &p : points_)
-    if (p.position.timeline_epoch == epoch && p.begin <= *offset && p.playback_accessible() &&
+    if (p.epoch == epoch && p.begin <= *offset && p.playback_accessible() &&
         p.has_bootstrap(begin, end) && compare_time(p.time(), pts) <= 0 &&
         (!access || p.begin > access->begin))
       access = &p;
   if (!access)
     return {};
-  auto position = access->position;
-  position.index_revision = revision_;
-  position.timescale = pts.timescale;
-  position.tlv = {pts.value, *offset};
-  return position;
+  auto resolved = position(*access);
+  resolved.index_revision = revision_;
+  resolved.timescale = pts.timescale;
+  resolved.tlv = {pts.value, *offset};
+  return resolved;
 }
 } // namespace kirino::dvr

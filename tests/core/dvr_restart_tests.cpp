@@ -13,6 +13,8 @@ void test_restart_keeps_snapshot_export_and_invalidates_positions() {
   KirinoTSWriteJob *job = nullptr;
   CHECK_EQ(kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), nullptr, &job, nullptr),
            KIRINO_OK);
+  const auto saved_range = kirino_dvr_snapshot_view(snapshot)->ranges[0];
+  const auto observation = job->result->view.source_observation;
   auto before = a.handle->id;
   CHECK_EQ(kirino_dvr_finish(a.handle, KIRINO_DVR_INPUT_FAILED, nullptr), KIRINO_OK);
   CHECK_EQ(kirino_dvr_restart_bound(a.handle, {901}, 3, 4, nullptr), KIRINO_OK);
@@ -27,6 +29,21 @@ void test_restart_keeps_snapshot_export_and_invalidates_positions() {
   CHECK(!reader.reader);
   auto result = drain(job);
   CHECK_EQ(read_file(dir.file()), a.input.bytes);
+  const auto &view = *kirino_ts_write_result_view(result);
+  CHECK(view.has_actual_range);
+  CHECK_EQ(view.source_observation.source.value, observation.source.value);
+  CHECK_EQ(view.source_observation.acquisition_epoch, observation.acquisition_epoch);
+  for (const auto &range : {view.actual_range, kirino_dvr_snapshot_view(snapshot)->ranges[0]}) {
+    CHECK_EQ(range.begin.dvr_id, saved_range.begin.dvr_id);
+    CHECK_EQ(range.begin.source.value, saved_range.begin.source.value);
+    CHECK_EQ(range.begin.service.source.value, saved_range.begin.service.source.value);
+    CHECK_EQ(range.begin.service.value, saved_range.begin.service.value);
+    CHECK_EQ(range.begin.timeline_epoch, saved_range.begin.timeline_epoch);
+    CHECK_EQ(range.begin.index_revision, saved_range.begin.index_revision);
+    CHECK_EQ(range.end.index_revision, saved_range.end.index_revision);
+    CHECK_EQ(range.end.ts.pts90k, saved_range.end.ts.pts90k);
+    CHECK_EQ(range.end.ts.pes_offset, saved_range.end.ts.pes_offset);
+  }
   kirino_ts_write_result_release(result);
   kirino_ts_write_job_release(job);
   kirino_dvr_snapshot_release(snapshot);
@@ -34,7 +51,7 @@ void test_restart_keeps_snapshot_export_and_invalidates_positions() {
   a.input.pcr(600000);
   a.input.pes(600000, mpeg2());
   a.feed();
-  auto pos = a.handle->ts_index()->points().back().position;
+  auto pos = a.handle->ts_index()->position(a.handle->ts_index()->points().back());
   KirinoDVRPreparedEntry *entry = nullptr;
   CHECK_EQ(kirino_dvr_entry_prepare(a.handle, &pos, &entry, nullptr), KIRINO_OK);
   kirino_dvr_entry_release(entry);
@@ -102,7 +119,7 @@ void test_restart_preserves_previous_history_end() {
   auto l = write_limits();
   l.max_future_bytes = 0;
   Archive a(l);
-  auto position = a.handle->ts_index()->points().back().position;
+  auto position = a.handle->ts_index()->position(a.handle->ts_index()->points().back());
   KirinoDVRWindowResult window{};
   CHECK_EQ(enter_window(a.handle, &position, &window, nullptr), KIRINO_OK);
   auto previous = a.handle->last_history_end;

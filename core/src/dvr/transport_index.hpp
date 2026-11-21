@@ -30,10 +30,12 @@ struct BootstrapProof {
 };
 
 struct AccessPoint {
-  KirinoDVRPosition position;
-  uint16_t ts_service_id, pid;
+  uint64_t service, epoch, revision;
+  int64_t pts;
   uint64_t pes_offset, end_offset, raw_pts;
   std::optional<BootstrapProof> bootstrap;
+  std::shared_ptr<Lease> lease;
+  uint16_t ts_service_id, pid;
   bool video, requires_video;
 
   bool retained(uint64_t begin, uint64_t end) const {
@@ -47,8 +49,6 @@ struct AccessPoint {
   bool random_access() const { return bootstrap && bootstrap->random_access; }
 
   bool playback_accessible() const { return random_access() && (!requires_video || video); }
-
-  std::shared_ptr<Lease> lease;
 };
 
 struct RawSpan {
@@ -86,8 +86,9 @@ class TransportIndex final : public HistoryIndex {
   };
 
   KirinoDVRLimits limits_;
-  uint64_t dvr_id_, revision_ = 0, retained_begin_ = 0;
-  KirinoSourceID source_;
+  const uint64_t dvr_id_;
+  uint64_t revision_ = 0, retained_begin_ = 0;
+  const KirinoSourceID source_;
   std::shared_ptr<Budget> parent_, metadata_;
   std::shared_ptr<Lease> allocation_, analysis_allocation_, control_allocation_;
   std::unique_ptr<KirinoAnalysis> analysis_;
@@ -118,6 +119,7 @@ public:
                size_t stride, uint64_t retained_begin);
   void gap(uint64_t offset);
   void trim(uint64_t retained_begin) noexcept override;
+  KirinoDVRPosition position(const AccessPoint &) const;
 
   const std::deque<AccessPoint> &points() const { return points_; }
 

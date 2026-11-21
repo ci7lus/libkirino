@@ -304,8 +304,50 @@ void test_blocked_write_does_not_hold_receive_lock_and_cancel_finishes_inflight(
   }
 }
 
+void test_slow_export_owns_receipts_without_retaining_trimmed_index_quota() {
+  auto l = write_limits();
+  l.max_past_bytes = l.max_future_bytes = 188 * 32;
+  l.max_index_bytes = 96 * 1024;
+  l.max_index_entries = 32768;
+  Directory dir;
+  Archive a(l);
+  auto expected = a.input.bytes;
+  KirinoDVRSnapshot *held = nullptr;
+  CHECK_EQ(kirino_dvr_snapshot(a.handle, &held, nullptr), KIRINO_OK);
+  const auto snapshot = kirino_dvr_snapshot_view(held)->ranges[0];
+  std::weak_ptr<kirino::dvr::Lease> original = a.handle->ts_index()->points().front().lease;
+  KirinoTSWriteJob *job = nullptr;
+  CHECK_EQ(kirino_dvr_export_create(a.handle, &a.range, dir.file().c_str(), nullptr, &job, nullptr),
+           KIRINO_OK);
+  for (unsigned n = 0; n < 1000; ++n) {
+    a.input.headers();
+    a.input.pcr(600000 + n * 9000);
+    a.input.pes(600000 + n * 9000, mpeg2());
+    if (n % 16 == 15)
+      a.feed();
+  }
+  a.feed();
+  CHECK(original.expired());
+  KirinoDVRStatus status{};
+  CHECK_EQ(kirino_dvr_status(a.handle, &status), KIRINO_OK);
+  CHECK_EQ(status.last_history_end.kind, KIRINO_DVR_HISTORY_NONE);
+  CHECK_EQ(status.reason, KIRINO_DVR_AVAILABLE);
+  auto result = drain(job);
+  const auto &range = kirino_ts_write_result_view(result)->actual_range;
+  CHECK_EQ(read_file(dir.file()), expected);
+  CHECK_EQ(range.begin.dvr_id, snapshot.begin.dvr_id);
+  CHECK_EQ(range.begin.source.value, snapshot.begin.source.value);
+  CHECK_EQ(range.begin.timeline_epoch, snapshot.begin.timeline_epoch);
+  CHECK_EQ(range.begin.index_revision, snapshot.begin.index_revision);
+  CHECK_EQ(range.end.index_revision, snapshot.end.index_revision);
+  kirino_ts_write_result_release(result);
+  kirino_ts_write_job_release(job);
+  kirino_dvr_snapshot_release(held);
+}
+
 int main() {
   try {
+    test_slow_export_owns_receipts_without_retaining_trimmed_index_quota();
     test_export_preserves_all_pid_packets_without_synthetic_prefix();
     test_export_admission_precedes_exclusive_create();
     test_export_pin_survives_eviction_without_blocking_feed();
@@ -314,7 +356,7 @@ int main() {
     test_short_write_enospc_flush_close_and_cancel_results();
     test_normalized_export_and_pin_limit();
     test_blocked_write_does_not_hold_receive_lock_and_cancel_finishes_inflight();
-    std::cout << "dvr_export: 8 passed\n";
+    std::cout << "dvr_export: 9 passed\n";
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';
     return 1;

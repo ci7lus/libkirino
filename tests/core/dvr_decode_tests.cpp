@@ -69,7 +69,7 @@ void test_positioned_packets_decode_in_admitted_clock_without_changing_ts() {
     }
   CHECK(point);
   KirinoDVRReaderResult reader{};
-  auto position = point->position;
+  auto position = raw->ts_index()->position(*point);
   CHECK_EQ(kirino_dvr_reader_create(raw, &position, &reader, nullptr), KIRINO_OK);
   CHECK(reader.reader);
   std::unique_ptr<KirinoDVRReader, decltype(&kirino_dvr_reader_release)> owned(

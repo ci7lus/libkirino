@@ -103,6 +103,9 @@ typedef struct {
   KirinoDVRFailureDetail detail;
 } KirinoDVRHistoryEnd;
 
+/* Derive max_index_entries from max_index_bytes. An explicit zero stays invalid. */
+#define KIRINO_DVR_AUTOMATIC_INDEX_ENTRIES UINT64_MAX
+
 typedef struct {
   uint64_t max_total_bytes, max_past_bytes, max_future_bytes;
   uint64_t max_index_bytes, max_index_entries, max_bootstrap_bytes;

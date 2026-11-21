@@ -14,6 +14,11 @@ struct KirinoTSWriteResult {
 };
 
 struct KirinoTSWriteJob {
+  struct TSReceipt {
+    KirinoDVRPosition position;
+    uint64_t end_offset;
+  };
+
   struct TLVReceipt {
     KirinoDVRPosition position;
     uint64_t begin, end;
@@ -29,7 +34,7 @@ struct KirinoTSWriteJob {
   std::unique_ptr<kirino::dvr::TSWriter> writer;
   KirinoTSWriteResult *result = nullptr;
   std::vector<kirino::dvr::PageSlice> pages;
-  std::vector<kirino::dvr::AccessPoint> receipts;
+  std::vector<TSReceipt> receipts;
   std::vector<TLVReceipt> tlv_receipts;
   std::vector<uint8_t> scratch;
   uint64_t cursor = 0, end_offset = 0;

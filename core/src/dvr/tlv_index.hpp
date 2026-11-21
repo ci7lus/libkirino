@@ -46,13 +46,15 @@ public:
 class TLVIndex final : public HistoryIndex {
 public:
   struct Point {
-    KirinoDVRPosition position;
-    KirinoTrackID track;
-    KirinoMediaKind kind;
+    uint64_t service, epoch, revision;
+    int64_t pts;
     uint64_t begin, end;
     std::optional<uint64_t> bootstrap;
-    bool random_access, requires_video;
+    KirinoTrackID track;
     std::shared_ptr<Lease> lease;
+    int32_t timescale;
+    KirinoMediaKind kind;
+    bool random_access, requires_video;
 
     bool retained(uint64_t first, uint64_t last) const { return begin >= first && end <= last; }
 
@@ -60,7 +62,7 @@ public:
       return bootstrap && *bootstrap >= first && retained(first, last);
     }
 
-    KirinoTime time() const noexcept { return position_time(position); }
+    KirinoTime time() const noexcept { return {pts, timescale, epoch, true}; }
 
     bool playback_accessible() const {
       return random_access && (kind == KIRINO_MEDIA_VIDEO || !requires_video);
@@ -94,9 +96,10 @@ private:
   };
 
   KirinoDVRLimits limits_;
-  uint64_t dvr_id_, revision_ = 0, retained_begin_ = 0, epoch_ = 1, epoch_start_ = 0;
+  const uint64_t dvr_id_;
+  uint64_t revision_ = 0, retained_begin_ = 0, epoch_ = 1, epoch_start_ = 0;
   KirinoSourceIdentity *identity_;
-  KirinoSourceID source_;
+  const KirinoSourceID source_;
   std::shared_ptr<Budget> parent_, metadata_;
   std::shared_ptr<Lease> allocation_;
   mmt::Budget parse_budget_;
@@ -125,6 +128,7 @@ public:
                uint64_t retained_begin);
   void gap(uint64_t offset);
   void trim(uint64_t retained_begin) noexcept override;
+  KirinoDVRPosition position(const Point &) const;
 
   const std::deque<Point> &points() const noexcept { return points_; }
 

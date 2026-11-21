@@ -164,7 +164,7 @@ void identifies_tlv_and_retains_original_aligned_bytes() {
     CHECK_EQ(*p.bootstrap % part, 0u);
     CHECK_EQ(wire[*p.bootstrap], 0x7f);
     CHECK_GT(p.begin, *p.bootstrap);
-    CHECK_EQ(p.position.transport, KIRINO_DVR_TRANSPORT_TLV);
+    CHECK_EQ(dvr.d->tlv_index()->position(p).transport, KIRINO_DVR_TRANSPORT_TLV);
     ++raps;
   }
   // The last access unit completes only when the next one starts.
@@ -287,7 +287,7 @@ void lost_bootstrap_is_not_playable() {
   dvr.feed(mmt_live_fixture::live_wire(4), 0);
   const auto *rap = latest_rap(dvr.d);
   CHECK(rap);
-  auto position = rap->position;
+  auto position = dvr.d->tlv_index()->position(*rap);
   const auto bootstrap = *rap->bootstrap;
   CHECK(dvr.d->tlv_index()->entry(position, 0, dvr.d->store->end()));
   // Trimming one byte past the bootstrap keeps the access unit but not its
@@ -303,7 +303,8 @@ KirinoDVRSourcePosition presented(KirinoDVR *d, const TLVIndex::Point &p) {
   proof.connection_revision = revision;
   proof.raw_observation = {raw_source, 1};
   proof.transport = KIRINO_DVR_TRANSPORT_TLV;
-  proof.tlv_time = {p.position.tlv.pts, p.position.timescale, 7, true};
+  proof.tlv_time = {d->tlv_index()->position(p).tlv.pts, d->tlv_index()->position(p).timescale, 7,
+                    true};
   proof.tlv_raw_offset = p.begin;
   proof.has_timeline_origin = true;
   proof.timeline_origin_us = *d->tlv_index()->timeline_origin();
@@ -439,7 +440,7 @@ void fixed_window_releases_older_index_capacity_for_catch_up() {
   dvr.feed(mmt_live_fixture::live_wire(9), 0);
   Snapshot held(dvr.d);
   const auto old_begin = held.view().ranges[0].begin;
-  const auto position = latest_rap(dvr.d)->position;
+  const auto position = dvr.d->tlv_index()->position(*latest_rap(dvr.d));
   KirinoDVRPreparedEntry *entry = nullptr;
   KirinoDVREntryResult committed{};
   CHECK_EQ(kirino_dvr_entry_prepare(dvr.d, &position, &entry, nullptr), KIRINO_OK);
@@ -806,10 +807,69 @@ bool local_capture_restarts_with_a_new_parser() {
 }
 } // namespace
 
+void check_fixed_window_tlv_index_capacity(uint32_t count, uint64_t index_bytes,
+                                           uint64_t index_entries) {
+  auto l = limits(8 * 1024 * 1024, 16 * 1024 * 1024);
+  l.max_index_entries = index_entries;
+  l.max_index_bytes = index_bytes;
+  DVR dvr(l);
+  const auto wire = mmt_live_fixture::live_wire(count + 1);
+  dvr.feed(Bytes(wire.begin(), wire.begin() + 4 * part), 0, 65536);
+  Snapshot initial(dvr.d);
+  auto anchor = initial.view().ranges[0].begin;
+  KirinoDVRPreparedEntry *entry = nullptr;
+  KirinoDVREntryResult committed{};
+  CHECK_EQ(kirino_dvr_entry_prepare(dvr.d, &anchor, &entry, nullptr), KIRINO_OK);
+  CHECK_EQ(kirino_dvr_entry_commit(entry, &committed, nullptr), KIRINO_OK);
+  kirino_dvr_entry_release(entry);
+  kirino_dvr_reader_release(committed.reader);
+  kirino_dvr_snapshot_release(committed.snapshot);
+  dvr.feed(Bytes(wire.begin() + 4 * part, wire.end()), 4 * part, 65536);
+  const auto status = dvr.status();
+  if (status.window.state != KIRINO_DVR_ACTIVE)
+    std::cerr << "TLV index byte proof ended kind=" << status.last_history_end.kind
+              << " resource=" << status.last_history_end.detail.resource.kind
+              << " unit=" << status.last_history_end.detail.resource.unit
+              << " used=" << status.last_history_end.detail.resource.used
+              << " limit=" << status.last_history_end.detail.resource.limit << '\n';
+  CHECK_EQ(status.window.state, KIRINO_DVR_ACTIVE);
+  CHECK_EQ(status.limits.max_index_entries,
+           index_entries == KIRINO_DVR_AUTOMATIC_INDEX_ENTRIES ? 11915u : index_entries);
+  CHECK_EQ(dvr.d->tlv_index()->points().size(), count);
+  Snapshot saved(dvr.d);
+  CHECK_EQ(saved.view().range_count, 1u);
+  CHECK(same_time(time_of(saved.view().ranges[0].begin), {0, 1, 0, true}));
+  CHECK(same_time(time_of(saved.view().ranges[0].end),
+                  {(count - 1) * 180000LL + 1, 180000, 0, true}));
+  for (auto n : {0u, count / 2, count - 1}) {
+    const auto &point = dvr.d->tlv_index()->points()[n];
+    auto proof = presented(dvr.d, point);
+    KirinoDVRPositionResult resolved{};
+    CHECK_EQ(kirino_dvr_resolve_source_position(dvr.d, &proof, &resolved, nullptr), KIRINO_OK);
+    CHECK_EQ(resolved.reason, KIRINO_DVR_AVAILABLE);
+    CHECK_EQ(resolved.position.tlv.tlv_offset, point.begin);
+    CHECK(same_time(time_of(resolved.position), {int64_t(n), 1, 0, true}));
+    KirinoDVRReaderResult reader{};
+    CHECK_EQ(kirino_dvr_reader_create(dvr.d, &resolved.position, &reader, nullptr), KIRINO_OK);
+    CHECK_EQ(reader.reason, KIRINO_DVR_AVAILABLE);
+    CHECK_EQ(reader.clock.bootstrap_begin, n * part);
+    uint8_t bytes[4]{};
+    auto source = kirino_dvr_reader_source(reader.reader);
+    const auto read = source.read(reader.reader, bytes, sizeof bytes);
+    CHECK_EQ(read.status, KIRINO_OK);
+    CHECK_EQ(read.count, sizeof bytes);
+    CHECK(std::equal(std::begin(bytes), std::end(bytes), wire.begin() + n * part));
+    kirino_dvr_reader_release(reader.reader);
+  }
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc > 1 && std::string_view(argv[1]) == "--local")
       return local_capture_restarts_with_a_new_parser() ? 0 : 77;
+    check_fixed_window_tlv_index_capacity(9000, 2 * 1024 * 1024,
+                                          KIRINO_DVR_AUTOMATIC_INDEX_ENTRIES);
+    check_fixed_window_tlv_index_capacity(5000, 1024 * 1024, 32768);
     identifies_tlv_and_retains_original_aligned_bytes();
     reader_restart_is_reproduced_by_a_new_parser();
     reader_rejects_a_foreign_ts_binding_and_ts_rejects_tlv();
@@ -824,7 +884,7 @@ int main(int argc, char **argv) {
     damaged_bytes_start_a_new_timeline();
     disabled_history_and_ts_jobs_are_explicit();
     parser_budget_failure_keeps_status_and_capture();
-    std::cerr << "tlv_dvr: 14 passed\n";
+    std::cerr << "tlv_dvr: 16 passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

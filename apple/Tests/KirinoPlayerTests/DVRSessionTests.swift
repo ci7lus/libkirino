@@ -81,6 +81,22 @@ final class DVRSessionTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(final.reason, .disabled)
     inputAssertEqual(await input.statistics().activeHTTPRequests, 0)
   }
+  func testAutomaticAndExplicitIndexEntryConfiguration() throws {
+    let buffers = PlaybackBufferConfiguration(pastBufferBytes: 188 * 64, futureBufferBytes: 0)
+    var limits = DVRResourceLimits()
+    XCTAssertNil(limits.indexEntries)
+    XCTAssertEqual(
+      try DVRConfiguration(buffers: buffers, resourceLimits: limits).native.max_index_entries,
+      KIRINO_DVR_AUTOMATIC_INDEX_ENTRIES)
+    for entries in [0, 512, 8192, 32768] {
+      limits.indexEntries = entries
+      XCTAssertEqual(
+        try DVRConfiguration(buffers: buffers, resourceLimits: limits).native.max_index_entries,
+        UInt64(entries))
+    }
+    limits.indexEntries = -1
+    XCTAssertThrowsError(try DVRConfiguration(buffers: buffers, resourceLimits: limits).native)
+  }
   func testInvalidAndOverflowConfiguration() throws {
     for buffers in [
       PlaybackBufferConfiguration(pastBufferBytes: -1, futureBufferBytes: 0),

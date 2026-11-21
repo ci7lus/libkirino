@@ -299,28 +299,57 @@ void partial_export_does_not_report_an_unwritten_anchor() {
 }
 
 void export_result_survives_history_eviction() {
-  const auto wire = mmt_live_fixture::live_wire(6);
-  DVR dvr(limits(8 * 1024));
-  dvr.feed(wire);
-  Snapshot snapshot(dvr.d);
-  KirinoDVRRange range{snapshot.at(2000), snapshot.at(4000)};
-  Directory directory;
-  KirinoTSWriteJob *job = nullptr;
-  CHECK_EQ(
-      kirino_dvr_export_create(dvr.d, &range, directory.file().c_str(), nullptr, &job, nullptr),
-      KIRINO_OK);
-  dvr.feed(mmt_live_fixture::live_wire(16, 7));
-  CHECK_GT(dvr.d->read_begin(), uint64_t(6 * part));
-  KirinoTSWriteResult *result = nullptr;
-  const auto *view = drain(job, result);
-  CHECK_EQ(view->end, KIRINO_TS_COMPLETED);
-  CHECK(view->has_actual_range);
-  CHECK_EQ(view->actual_range.begin.tlv.pts, int64_t(2) * view->actual_range.begin.timescale);
-  CHECK_EQ(view->actual_range.end.tlv.pts, int64_t(3) * view->actual_range.end.timescale + 1);
-  CHECK_EQ(view->saved_range_count, 1u);
-  CHECK(view->saved_ranges[0].has_observed_time);
-  kirino_ts_write_result_release(result);
-  kirino_ts_write_job_release(job);
+  for (bool restart : {false, true}) {
+    const auto wire = mmt_live_fixture::live_wire(6);
+    DVR dvr(limits(8 * 1024));
+    dvr.feed(wire);
+    Snapshot snapshot(dvr.d);
+    const auto original_range = kirino_dvr_snapshot_view(snapshot.s)->ranges[0];
+    KirinoDVRRange range{snapshot.at(2000), snapshot.at(4000)};
+    Directory directory;
+    KirinoTSWriteJob *job = nullptr;
+    CHECK_EQ(
+        kirino_dvr_export_create(dvr.d, &range, directory.file().c_str(), nullptr, &job, nullptr),
+        KIRINO_OK);
+    const auto observation = job->result->view.source_observation;
+    const auto first = job->tlv_receipts.front().position;
+    const auto last = job->tlv_receipts.back().position;
+    if (restart) {
+      CHECK_EQ(kirino_dvr_restart_bound(dvr.d, {902}, 5, 6, nullptr), KIRINO_OK);
+      CHECK(dvr.d->id != first.dvr_id);
+    } else {
+      dvr.feed(mmt_live_fixture::live_wire(16, 7));
+      CHECK_GT(dvr.d->read_begin(), uint64_t(6 * part));
+    }
+    KirinoTSWriteResult *result = nullptr;
+    const auto *view = drain(job, result);
+    CHECK_EQ(view->end, KIRINO_TS_COMPLETED);
+    CHECK(view->has_actual_range);
+    CHECK_EQ(view->actual_range.begin.tlv.pts, int64_t(2) * view->actual_range.begin.timescale);
+    CHECK_EQ(view->actual_range.end.tlv.pts, int64_t(3) * view->actual_range.end.timescale + 1);
+    CHECK_EQ(view->source_observation.source.value, observation.source.value);
+    CHECK_EQ(view->source_observation.acquisition_epoch, observation.acquisition_epoch);
+    CHECK_EQ(view->actual_range.begin.dvr_id, first.dvr_id);
+    CHECK_EQ(view->actual_range.begin.source.value, first.source.value);
+    CHECK_EQ(view->actual_range.begin.service.source.value, first.service.source.value);
+    CHECK_EQ(view->actual_range.begin.service.value, first.service.value);
+    CHECK_EQ(view->actual_range.begin.timeline_epoch, first.timeline_epoch);
+    CHECK_EQ(view->actual_range.begin.index_revision, first.index_revision);
+    CHECK_EQ(view->actual_range.end.index_revision, last.index_revision);
+    const auto &held = kirino_dvr_snapshot_view(snapshot.s)->ranges[0];
+    CHECK_EQ(held.begin.dvr_id, original_range.begin.dvr_id);
+    CHECK_EQ(held.begin.source.value, original_range.begin.source.value);
+    CHECK_EQ(held.begin.timeline_epoch, original_range.begin.timeline_epoch);
+    CHECK_EQ(held.begin.index_revision, original_range.begin.index_revision);
+    CHECK_EQ(held.end.index_revision, original_range.end.index_revision);
+    const auto saved = contents(directory.file());
+    CHECK_EQ(saved.size(), view->file_size);
+    CHECK(std::equal(saved.begin(), saved.end(), wire.begin() + 2 * part));
+    CHECK_EQ(view->saved_range_count, 1u);
+    CHECK(view->saved_ranges[0].has_observed_time);
+    kirino_ts_write_result_release(result);
+    kirino_ts_write_job_release(job);
+  }
 }
 
 void export_rejects_an_end_beyond_retained_time() {

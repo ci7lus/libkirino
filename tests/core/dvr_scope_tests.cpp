@@ -74,7 +74,7 @@ void test_clear_keeps_recording_cutoff_and_raw_reception() {
            KIRINO_OK);
   auto cutoff = a.input.bytes.size();
   auto observation = a.handle->normalization_observation;
-  auto pos = a.handle->ts_index()->points().back().position;
+  auto pos = a.handle->ts_index()->position(a.handle->ts_index()->points().back());
   KirinoDVRWindowResult window{};
   CHECK_EQ(dvr_test::enter_window(a.handle, &pos, &window, nullptr), KIRINO_OK);
   CHECK_EQ(window.state, KIRINO_DVR_SEALED);
@@ -208,9 +208,9 @@ void test_bootstrap_eviction_does_not_erase_retained_pes_receipt() {
   Archive a;
   auto point = a.handle->ts_index()->points().back();
   a.handle->ts_index()->trim(point.pes_offset);
-  CHECK(a.handle->ts_index()->find(point.position));
-  CHECK(
-      !a.handle->ts_index()->access_point(point.position, point.pes_offset, a.handle->read_end()));
+  CHECK(a.handle->ts_index()->find(a.handle->ts_index()->position(point)));
+  CHECK(!a.handle->ts_index()->access_point(a.handle->ts_index()->position(point), point.pes_offset,
+                                            a.handle->read_end()));
 }
 
 void test_receipt_only_entries_obey_index_quota() {

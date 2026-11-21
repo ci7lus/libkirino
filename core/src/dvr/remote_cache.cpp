@@ -2,6 +2,7 @@
 #include "remote_cache.hpp"
 #include "api/monotonic_id.hpp"
 #include "dvr/failure.hpp"
+#include "limits.hpp"
 #include "reader.hpp"
 #include <algorithm>
 #include <cstring>
@@ -12,7 +13,8 @@ std::atomic<uint64_t> next_id{1};
 
 KirinoRemoteCache::KirinoRemoteCache(KirinoSourceIdentity *source, uint64_t past,
                                      const KirinoDVRLimits &l)
-    : identity(source), limits(l), budget(std::make_shared<kirino::dvr::Budget>(l.max_total_bytes)),
+    : identity(source), limits(kirino::dvr::resolve_limits(l)),
+      budget(std::make_shared<kirino::dvr::Budget>(l.max_total_bytes)),
       readers(std::make_shared<kirino::dvr::Budget>(l.max_reader_bytes,
                                                     KIRINO_DVR_RESOURCE_READER_BYTES)) {
   if (!l.max_total_bytes || past > SIZE_MAX || past > l.max_total_bytes || (past && past < 188))
@@ -290,7 +292,7 @@ KirinoStatus kirino_remote_cache_reader_create(KirinoRemoteCache *c, KirinoTime 
               new KirinoDVRReader(std::make_unique<kirino::dvr::RemoteReader>(c, begin, cutoff));
           out->reader = reader;
           out->requested = *target;
-          out->access_point = rap->position;
+          out->access_point = c->index->position(*rap);
           out->clock = {KIRINO_DVR_RAW_HTTP,
                         c->id,
                         target->source,

@@ -2,6 +2,7 @@
 #include "archive.hpp"
 #include "api/monotonic_id.hpp"
 #include "input/input_internal.hpp"
+#include "limits.hpp"
 #include "recording_job.hpp"
 #include "transport_index.hpp"
 #include <algorithm>
@@ -58,7 +59,8 @@ static size_t history_capacity(const KirinoDVRLimits &limits) {
 } // namespace kirino::dvr
 
 KirinoDVR::KirinoDVR(KirinoSourceIdentity *source, KirinoDVRLimits l)
-    : limits(l), budget(std::make_shared<kirino::dvr::Budget>(size_t(l.max_total_bytes))) {
+    : limits(kirino::dvr::resolve_limits(l)),
+      budget(std::make_shared<kirino::dvr::Budget>(size_t(l.max_total_bytes))) {
   if (!kirino::api::allocate_monotonic(next_dvr_id, id))
     throw kirino::api::Error{KIRINO_LIMIT};
   auto capacity = kirino::dvr::history_capacity(l);
@@ -90,7 +92,7 @@ KirinoDVR::KirinoDVR(KirinoSourceIdentity *source, KirinoDVRLimits l)
         throw kirino::api::Error{status};
     }
     if (capacity)
-      index = std::make_unique<kirino::dvr::TransportIndex>(identity, id, l, budget);
+      index = std::make_unique<kirino::dvr::TransportIndex>(identity, id, limits, budget);
   } catch (...) {
     kirino_source_identity_release(identity);
     throw;

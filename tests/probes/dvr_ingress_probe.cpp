@@ -31,7 +31,7 @@ int main() {
     }
     CHECK_EQ(kirino_dvr_feed(raw, seed.bytes.data(), seed.bytes.size(), 0, nullptr), KIRINO_OK);
     CHECK_EQ(raw->ts_index()->points().size(), 6000u);
-    auto position = raw->ts_index()->points().back().position;
+    auto position = raw->ts_index()->position(raw->ts_index()->points().back());
     KirinoDVRWindowResult window{};
     KirinoDVRFailureDetail detail{};
     auto entered = dvr_test::enter_window(raw, &position, &window, &detail);

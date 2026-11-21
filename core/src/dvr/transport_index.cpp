@@ -2,9 +2,23 @@
 #include "transport_index.hpp"
 #include "catalog/catalog_internal.hpp"
 #include "input/input_internal.hpp"
+#include "limits.hpp"
 #include <algorithm>
 
 namespace kirino::dvr {
+KirinoDVRPosition TransportIndex::position(const AccessPoint &point) const {
+  KirinoDVRPosition result{};
+  result.dvr_id = dvr_id_;
+  result.source = source_;
+  result.service = {source_, point.service};
+  result.timeline_epoch = point.epoch;
+  result.index_revision = point.revision;
+  result.transport = KIRINO_DVR_TRANSPORT_TS;
+  result.timescale = 90000;
+  result.ts = {point.pts, point.pes_offset};
+  return result;
+}
+
 size_t TransportIndex::resident_bytes() const {
   return metadata_->storage() + analysis_->ts()->budget->usage().storage;
 }
@@ -29,10 +43,10 @@ uint64_t ProgramTableReceipt::begin() const {
 
 TransportIndex::TransportIndex(KirinoSourceIdentity *identity, uint64_t id,
                                const KirinoDVRLimits &limits, std::shared_ptr<Budget> budget)
-    : limits_(limits), dvr_id_(id), source_(kirino_source_identity_id(identity)),
+    : limits_(resolve_limits(limits)), dvr_id_(id), source_(kirino_source_identity_id(identity)),
       parent_(std::move(budget)), metadata_(std::make_shared<Budget>(size_t(limits.max_index_bytes),
                                                                      KIRINO_DVR_RESOURCE_INDEX)) {
-  if (!limits.max_index_bytes || !limits.max_index_entries || !limits.max_snapshot_bytes)
+  if (!limits.max_index_bytes || !limits_.max_index_entries || !limits.max_snapshot_bytes)
     throw api::Error{KIRINO_INVALID_DATA};
   allocation_ = parent_->reserve(size_t(limits.max_index_bytes), LeaseKind::reservation);
   auto analysis_limit = std::min(size_t(limits.max_index_bytes / 2), size_t(65536));
@@ -47,7 +61,7 @@ TransportIndex::TransportIndex(KirinoSourceIdentity *identity, uint64_t id,
   config.max_bytes = analysis_limit / 2;
   config.max_parsed_bytes = analysis_limit / 2;
   config.max_snapshot_bytes = analysis_limit;
-  config.max_sections = std::min(uint64_t(256), limits.max_index_entries);
+  config.max_sections = std::min(uint64_t(256), limits_.max_index_entries);
   analysis_ = std::make_unique<KirinoAnalysis>(config);
   analysis_->ts()->programs_only = true;
   for (auto pid : {0x11, 0x12, 0x14})
@@ -229,8 +243,8 @@ void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint
           BootstrapProof{begin, *program.pcr_offset, *program.pcr, program.expanded_pcr, true};
   } else {
     auto rap = std::find_if(points_.rbegin(), points_.rend(), [&](const auto &p) {
-      return p.position.service.value == program.service.value &&
-             p.position.timeline_epoch == program.epoch && p.pid == pid && p.random_access();
+      return p.service == program.service.value && p.epoch == program.epoch && p.pid == pid &&
+             p.random_access();
     });
     if (rap != points_.rend()) {
       bootstrap = rap->bootstrap;
@@ -242,24 +256,13 @@ void TransportIndex::complete(Program &program, uint16_t pid, Track &track, uint
                         limits_.max_index_entries);
   while (points_.size() >= limits_.max_index_entries)
     points_.pop_front();
-  auto charge = metadata_->reserve(sizeof(AccessPoint) + 64);
-  KirinoDVRPosition position{};
-  position.dvr_id = dvr_id_;
-  position.source = source_;
-  position.timeline_epoch = program.epoch;
-  position.service = program.service;
-  position.index_revision = ++revision_;
-  position.transport = KIRINO_DVR_TRANSPORT_TS;
-  position.timescale = 90000;
-  position.ts.pts90k = *pts;
-  position.ts.pes_offset = pes.offset;
-  points_.push_back({position, uint16_t(0), pid, pes.offset, end, *pes.pts, bootstrap,
-                     track.type == 2 || track.type == 0x1b,
-                     std::any_of(program.tracks.begin(), program.tracks.end(),
-                                 [](const auto &entry) {
-                                   return entry.second->type == 2 || entry.second->type == 0x1b;
-                                 }),
-                     std::move(charge)});
+  auto charge = metadata_->reserve(sizeof(AccessPoint) + index_point_overhead);
+  points_.push_back(
+      {program.service.value, program.epoch, ++revision_, *pts, pes.offset, end, *pes.pts,
+       bootstrap, std::move(charge), uint16_t(0), pid, track.type == 2 || track.type == 0x1b,
+       std::any_of(program.tracks.begin(), program.tracks.end(), [](const auto &entry) {
+         return entry.second->type == 2 || entry.second->type == 0x1b;
+       })});
   minimum_retained_ = std::min(minimum_retained_, bootstrap ? bootstrap->begin : pes.offset);
   for (const auto &[sid, p] : programs_)
     if (&p == &program)
@@ -374,11 +377,10 @@ void TransportIndex::observe(std::span<const uint8_t> packet, uint64_t offset, u
 size_t TransportIndex::visit_ranges(uint64_t begin, uint64_t end_offset, void *context,
                                     void (*emit)(void *, const KirinoDVRRange &)) const {
   auto eligible = [&](const AccessPoint &p) {
-    return p.has_bootstrap(begin, end_offset) && p.position.ts.pts90k != INT64_MAX;
+    return p.has_bootstrap(begin, end_offset) && p.pts != INT64_MAX;
   };
   auto same = [](const AccessPoint &a, const AccessPoint &b) {
-    return a.position.service.value == b.position.service.value &&
-           a.position.timeline_epoch == b.position.timeline_epoch;
+    return a.service == b.service && a.epoch == b.epoch;
   };
   size_t count = 0;
   for (auto first = points_.begin(); first != points_.end(); ++first) {
@@ -388,15 +390,15 @@ size_t TransportIndex::visit_ranges(uint64_t begin, uint64_t end_offset, void *c
           return eligible(p) && p.playback_accessible() && same(p, *first);
         }))
       continue;
-    KirinoDVRRange range{first->position, first->position};
+    KirinoDVRRange range{position(*first), position(*first)};
     ++range.end.ts.pts90k;
     for (auto point = std::next(first); point != points_.end(); ++point) {
       if (!eligible(*point) || !same(*point, *first))
         continue;
-      if (point->playback_accessible() && point->position.ts.pts90k < range.begin.ts.pts90k)
-        range.begin = point->position;
-      if (point->position.ts.pts90k >= range.end.ts.pts90k) {
-        range.end = point->position;
+      if (point->playback_accessible() && point->pts < range.begin.ts.pts90k)
+        range.begin = position(*point);
+      if (point->pts >= range.end.ts.pts90k) {
+        range.end = position(*point);
         ++range.end.ts.pts90k;
       }
     }
@@ -424,13 +426,11 @@ void HistoryIndex::copy_ranges(uint64_t begin, uint64_t end, std::span<KirinoDVR
 }
 
 const AccessPoint *TransportIndex::find(const KirinoDVRPosition &pos) const {
-  if (pos.transport != KIRINO_DVR_TRANSPORT_TS)
+  if (pos.transport != KIRINO_DVR_TRANSPORT_TS || pos.dvr_id != dvr_id_ ||
+      pos.source.value != source_.value || pos.service.source.value != source_.value)
     return nullptr;
   for (const auto &p : points_)
-    if (p.position.dvr_id == pos.dvr_id && p.position.source.value == pos.source.value &&
-        p.position.service.value == pos.service.value &&
-        p.position.service.source.value == pos.service.source.value &&
-        p.position.timeline_epoch == pos.timeline_epoch && p.position.ts.pts90k == pos.ts.pts90k &&
+    if (p.service == pos.service.value && p.epoch == pos.timeline_epoch && p.pts == pos.ts.pts90k &&
         p.pes_offset == pos.ts.pes_offset)
       return &p;
   return nullptr;
@@ -442,9 +442,9 @@ const AccessPoint *TransportIndex::access_point(const KirinoDVRPosition &pos, ui
   if (pos.transport != KIRINO_DVR_TRANSPORT_TS)
     return nullptr;
   for (const auto &p : points_)
-    if (p.playback_accessible() && p.position.service.value == pos.service.value &&
-        p.position.timeline_epoch == pos.timeline_epoch && p.position.ts.pts90k <= pos.ts.pts90k &&
-        p.has_bootstrap(begin, end) && (!best || p.position.ts.pts90k > best->position.ts.pts90k))
+    if (p.playback_accessible() && p.service == pos.service.value &&
+        p.epoch == pos.timeline_epoch && p.pts <= pos.ts.pts90k && p.has_bootstrap(begin, end) &&
+        (!best || p.pts > best->pts))
       best = &p;
   return best;
 }
@@ -478,14 +478,13 @@ std::optional<EntryPoint> TransportIndex::entry(const KirinoDVRPosition &pos, ui
                               rap->ts_service_id,
                               KIRINO_DVR_TRANSPORT_TS,
                               {}};
-  return EntryPoint{rap->position, rap->bootstrap->begin, rap->end_offset, clock};
+  return EntryPoint{position(*rap), rap->bootstrap->begin, rap->end_offset, clock};
 }
 
 bool TransportIndex::observed_from(const KirinoDVRPosition &p, uint64_t end) const {
   for (const auto &point : points_)
-    if (point.position.service.value == p.service.value &&
-        point.position.timeline_epoch == p.timeline_epoch &&
-        point.position.ts.pts90k >= p.ts.pts90k && point.end_offset <= end)
+    if (point.service == p.service.value && point.epoch == p.timeline_epoch &&
+        point.pts >= p.ts.pts90k && point.end_offset <= end)
       return true;
   return false;
 }
@@ -502,7 +501,7 @@ std::optional<KirinoDVRPosition> TransportIndex::resolve(const KirinoDVRSourcePo
   for (const auto &p : points_)
     if (p.pes_offset == *offset && p.raw_pts == proof.raw_pts90k &&
         p.ts_service_id == proof.ts_service_id && p.retained(begin, end))
-      return p.position;
+      return position(p);
   return {};
 }
 
@@ -520,23 +519,22 @@ TransportIndex::selected_edge(const KirinoDVRPlaybackSelection &selection, uint6
   auto include = [&](uint16_t pid, bool video) {
     const AccessPoint *first = nullptr, *last = nullptr;
     for (const auto &p : points_)
-      if (p.position.service.value == selection.scope.service.value &&
-          p.position.timeline_epoch == selection.scope.timeline_epoch && p.pid == pid &&
-          p.video == video && p.has_bootstrap(begin, end)) {
-        if (p.random_access() && (!first || p.position.ts.pts90k < first->position.ts.pts90k))
+      if (p.service == selection.scope.service.value && p.epoch == selection.scope.timeline_epoch &&
+          p.pid == pid && p.video == video && p.has_bootstrap(begin, end)) {
+        if (p.random_access() && (!first || p.pts < first->pts))
           first = &p;
-        if (!last || p.position.ts.pts90k > last->position.ts.pts90k)
+        if (!last || p.pts > last->pts)
           last = &p;
       }
     if (!first || !last)
       return false;
     if (!result)
-      result = std::pair{first->position, last->position};
+      result = std::pair{position(*first), position(*last)};
     else {
-      if (first->position.ts.pts90k > result->first.ts.pts90k)
-        result->first = first->position;
-      if (last->position.ts.pts90k < result->second.ts.pts90k)
-        result->second = last->position;
+      if (first->pts > result->first.ts.pts90k)
+        result->first = position(*first);
+      if (last->pts < result->second.ts.pts90k)
+        result->second = position(*last);
     }
     return true;
   };

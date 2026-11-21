@@ -13,7 +13,7 @@ public struct PlaybackBufferConfiguration: Sendable, Equatable {
 public struct DVRResourceLimits: Sendable {
   public var maxTotalBytes: Int
   public var indexBytes = 2 * 1024 * 1024
-  public var indexEntries = 8192
+  public var indexEntries: Int? = nil
   public var bootstrapBytes = 1024 * 1024
   public var readers = 4
   public var readerBytes = 262144
@@ -36,10 +36,11 @@ public struct DVRConfiguration: Sendable {
       let f = buffers.futureBufferBytes
       let l = resourceLimits
       let values = [
-        p, f, l.maxTotalBytes, l.indexBytes, l.indexEntries, l.bootstrapBytes,
+        p, f, l.maxTotalBytes, l.indexBytes, l.bootstrapBytes,
         l.readers, l.readerBytes, l.jobs, l.exportPinBytes, l.writerQueueBytes, l.snapshotBytes,
       ]
-      guard values.allSatisfy({ $0 >= 0 }), l.maxTotalBytes > 0,
+      guard values.allSatisfy({ $0 >= 0 }), l.indexEntries.map({ $0 >= 0 }) ?? true,
+        l.maxTotalBytes > 0,
         p == 0 || p >= 188, f == 0 || f >= 188,
         p <= Int.max - f, p == 0 || p + f <= l.maxTotalBytes
       else {
@@ -49,7 +50,8 @@ public struct DVRConfiguration: Sendable {
       return KirinoDVRLimits(
         max_total_bytes: UInt64(l.maxTotalBytes), max_past_bytes: UInt64(p),
         max_future_bytes: UInt64(f), max_index_bytes: UInt64(l.indexBytes),
-        max_index_entries: UInt64(l.indexEntries), max_bootstrap_bytes: UInt64(l.bootstrapBytes),
+        max_index_entries: l.indexEntries.map(UInt64.init) ?? KIRINO_DVR_AUTOMATIC_INDEX_ENTRIES,
+        max_bootstrap_bytes: UInt64(l.bootstrapBytes),
         max_readers: UInt64(l.readers), max_reader_bytes: UInt64(l.readerBytes),
         max_jobs: UInt64(l.jobs),
         max_export_pin_bytes: UInt64(l.exportPinBytes),

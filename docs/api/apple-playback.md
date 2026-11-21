@@ -322,7 +322,10 @@ try await session.undoCommercialSkip()
 再生が20秒進んでも無音がなければ`.noBreakFound`を報告します。  
 スキップ中に次のスキップを要求すると`PlaybackFailure.invalidState`を投げます。  
 `PlaybackEvent.commercialSkip`は`.started(automatic:)`と`.finished(result)`を通知します。  
+`CommercialSkipResult.canUndo`が`true`の場合、`undoCommercialSkip()`はスキップ前に観測した物理バイト位置にシークします。`origin`は同じ時点のメディア時刻です。  
+ユーザーがシークする、新しいCM区間へのスキップが成立する、別のソースを準備する、のいずれかまでは1回取り消せます。時間制限はありません。  
 ほかの操作で移動が成立しなければ、取り消せる状態を維持します。  
+前回の移動先から再生が60秒未満進んだ時点でもう一度スキップした場合は、同じCM区間として、最初のバイト位置と`origin`を保持します。
 
 <a name="suspected-commercial-break-starts"></a>
 

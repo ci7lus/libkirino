@@ -32,10 +32,12 @@ public struct CommercialSkipResult: Sendable, Equatable {
     case noBreakFound, passed, sourceChanged, cancelled
   }
   public let outcome: Outcome
-  /// Where the viewer was, in media time. `undoCommercialSkip` returns here.
+  /// Where the viewer first requested a skip in this break, in media time.
   public let origin: PlaybackTime
   /// The media time landed at. nil unless the skip landed.
   public let target: PlaybackTime?
+  /// Whether this skip stored a physical byte position for undo.
+  public let canUndo: Bool
 }
 public struct CommercialBreakSuspected: Sendable, Equatable {
   /// Start of the silence, in media time.
@@ -50,26 +52,30 @@ public enum CommercialSkipEvent: Sendable, Equatable {
 }
 
 enum CommercialSkipTrigger: Sendable, Equatable { case manual, automatic }
+
+struct CommercialSkipOrigin: Sendable, Equatable {
+  let time: PlaybackTime
+  let byteOffset: UInt64?
+}
+struct CommercialSkipUndo: Sendable {
+  let origin: CommercialSkipOrigin
+  let end: PlaybackTime
+}
+
 /// One value for the whole of a skip, owned by the session.
 enum CommercialSkipPhase: Sendable, Equatable {
   case idle
   /// No recent silence to start from; the walk starts at the next one.
-  case waiting(origin: PlaybackTime, trigger: CommercialSkipTrigger, deadline: PlaybackTime)
-  case walking(origin: PlaybackTime, trigger: CommercialSkipTrigger)
-  case seeking(origin: PlaybackTime, target: PlaybackTime)
-  var origin: PlaybackTime? {
+  case waiting(origin: CommercialSkipOrigin, trigger: CommercialSkipTrigger, deadline: PlaybackTime)
+  case walking(origin: CommercialSkipOrigin, trigger: CommercialSkipTrigger)
+  case seeking(origin: CommercialSkipOrigin, target: PlaybackTime)
+  var origin: CommercialSkipOrigin? {
     switch self {
     case .idle: nil
     case .waiting(let origin, _, _), .walking(let origin, _), .seeking(let origin, _): origin
     }
   }
 }
-/// One level of undo, kept apart from the phase so it survives `idle`.
-struct CommercialSkipUndo: Sendable, Equatable {
-  let origin: PlaybackTime
-  let end: PlaybackTime
-}
-
 extension CommercialSkipWalk {
   /// A press outside a break finds no end, so older silences would only add requests.
   static func anchors(_ anchors: [Int64], effort: KirinoCommercialSearchEffort) -> [Int64] {

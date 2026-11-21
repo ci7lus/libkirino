@@ -1237,7 +1237,8 @@ public actor PlaybackSession {
     do {
       let result: SeekResult
       if seekMode == .exact, catalog.mmtService != true {
-        result = try await seekMediaTime(PlaybackTime(target, epoch: 0))
+        let time = PlaybackTime(target, epoch: 0)
+        result = try await performSeek(.mediaTime(time), requested: time)
       } else {
         guard let origin = continuousRecordingOrigin(informationPublication()) else { return nil }
         let elapsed = CMTimeSubtract(target, origin.cmTime)
@@ -1852,8 +1853,6 @@ public actor PlaybackSession {
   private var commercialSkipCompletion: CheckedContinuation<CommercialSkipResult, Never>?
   private var commercialSkipReader: CommercialProbeReader?
   private var commercialSkipWaiter: Task<Void, Never>?
-  /// Set just before the landing's own seek, so it is not taken for a viewer's.
-  private var commercialSkipLandingSeek = false
   #if DEBUG
     private var commercialSkipAfterPosition: (@Sendable () async -> Void)?
     func setCommercialSkipAfterPosition(_ hook: (@Sendable () async -> Void)?) {
@@ -1867,7 +1866,7 @@ public actor PlaybackSession {
     }
     private(set) var lastCommercialWalkEffort: KirinoCommercialSearchEffort?
     private var commercialSkipAfterWalk: (@Sendable () async -> Void)?
-    var commercialUndoSnapshot: CommercialSkipUndo? { commercialSkipUndo }
+    var commercialUndoSnapshot: UInt64? { commercialSkipUndo?.origin.byteOffset }
     var commercialSkipIsWaiting: Bool {
       if case .waiting = commercialSkipPhase { true } else { false }
     }
@@ -3460,7 +3459,9 @@ public actor PlaybackSession {
     }
   }
 
-  private func seekExactly(toElapsed requested: PlaybackTime) async throws -> SeekResult {
+  private func seekExactly(
+    toElapsed requested: PlaybackTime, preservingCommercialSkip: Bool = false
+  ) async throws -> SeekResult {
     guard source != nil, catalog != nil else { throw PlaybackFailure.invalidState }
     guard requested.valid, requested.timescale > 0, requested.value >= 0, requested.epoch == 0
     else { throw PlaybackFailure.invalidValue }
@@ -3480,17 +3481,17 @@ public actor PlaybackSession {
         .estimatedMediaTime(
           target,
           byteOffset: start.offset, readAllowance: start.readAllowance),
-        requested: requested)
+        requested: requested, preservingCommercialSkip: preservingCommercialSkip)
       guard let retry = try lateMMTLandingRetry(landed, requested: requested) else { return landed }
       return try await performSeek(
         .estimatedMediaTime(
           target,
           byteOffset: retry.offset, readAllowance: retry.readAllowance),
-        requested: requested)
+        requested: requested, preservingCommercialSkip: preservingCommercialSkip)
     }
     return try await performSeek(
       .mediaTime(PlaybackTime(media, epoch: 0)),
-      requested: requested)
+      requested: requested, preservingCommercialSkip: preservingCommercialSkip)
   }
   /// A byte-rate estimate is off by however much the rate varies, so a landing
   /// well after the time starts again that much earlier, from the new position.
@@ -3519,9 +3520,9 @@ public actor PlaybackSession {
   /// A landing at a time whose byte is already known: decoding starts 1 s of
   /// bytes before it and trims to the time, with no time lookup. Video at a
   /// byte is later than audio at that byte, which the 1 s covers.
-  func seek(toElapsed requested: PlaybackTime, fromKnownByte byte: UInt64, bytesPerSecond: Double)
-    async throws -> SeekResult
-  {
+  func seekCommercialLanding(
+    toElapsed requested: PlaybackTime, fromKnownByte byte: UInt64, bytesPerSecond: Double
+  ) async throws -> SeekResult {
     guard source != nil, catalog != nil else { throw PlaybackFailure.invalidState }
     guard requested.valid, requested.timescale > 0, requested.value >= 0, requested.epoch == 0,
       bytesPerSecond.isFinite, bytesPerSecond > 0, bytesPerSecond < 1e12
@@ -3536,7 +3537,7 @@ public actor PlaybackSession {
       .estimatedMediaTime(
         PlaybackTime(media, epoch: 0),
         byteOffset: byte > oneSecond ? byte - oneSecond : 0, readAllowance: oneSecond * 2),
-      requested: requested)
+      requested: requested, preservingCommercialSkip: true)
   }
   public func setCommercialSkip(_ configuration: CommercialSkipConfiguration) throws {
     commercialSkipConfiguration = try configuration.validated()
@@ -3596,17 +3597,22 @@ public actor PlaybackSession {
       throw PlaybackFailure.invalidState
     }
     let positionUS = CommercialSkipLanding.microseconds(position.mediaTime)
-    let continuing =
-      commercialSkipUndo.map { undo -> Bool in
-        let distance = positionUS - CommercialSkipLanding.microseconds(undo.end)
-        return distance >= 0 && distance < 60_000_000
-      } == true
+    let undoOffset = position.bytePosition.flatMap { byte in
+      position.seekCapabilities.byteFraction == .available && byte.basis != .endOfInput
+        && byte.offset < (byte.length ?? 0) ? byte.offset : nil
+    }
+    let captured = CommercialSkipOrigin(
+      time: PlaybackTime(position.mediaTime.cmTime, epoch: 0), byteOffset: undoOffset)
     let origin =
-      continuing ? commercialSkipUndo!.origin : PlaybackTime(position.mediaTime.cmTime, epoch: 0)
+      commercialSkipUndo.flatMap { undo in
+        let distance = positionUS - CommercialSkipLanding.microseconds(undo.end)
+        return (0..<60_000_000).contains(distance) ? undo.origin : nil
+      } ?? captured
     let anchors = detector.anchors(before: positionUS)
     if anchors.isEmpty {
       guard state == .playing || state == .buffering else {
-        let result = CommercialSkipResult(outcome: .noBreakFound, origin: origin, target: nil)
+        let result = CommercialSkipResult(
+          outcome: .noBreakFound, origin: origin.time, target: nil, canUndo: false)
         publishEvent(.commercialSkip(.started(automatic: false)))
         publishEvent(.commercialSkip(.finished(result)))
         return result
@@ -3633,22 +3639,19 @@ public actor PlaybackSession {
       }
     }
   }
-  /// Returns to where the last skip started.
+  /// Returns to the physical byte position captured before the last successful skip.
   public func undoCommercialSkip() async throws {
-    guard let undo = commercialSkipUndo else { throw PlaybackFailure.invalidState }
-    guard let origin = continuousRecordingOrigin(informationPublication()) else {
+    guard commercialSkipPhase == .idle, seeking == nil,
+      let offset = commercialSkipUndo?.origin.byteOffset
+    else {
+      throw PlaybackFailure.invalidState
+    }
+    guard let length = catalog?.capabilities.byteLength, offset < length else {
       throw PlaybackFailure.unsupported
     }
-    let elapsed = CMTimeSubtract(undo.origin.cmTime, origin.cmTime)
-    guard elapsed.isNumeric else { throw PlaybackFailure.invalidValue }
-    do {
-      _ = try await seek(
-        toElapsed: PlaybackTime(CMTimeMaximum(elapsed, .zero), epoch: 0), mode: .exact)
-      commercialSkipUndo = nil
-    } catch {
-      commercialSkipUndo = undo
-      throw error
-    }
+    let result = try await performSeek(
+      .byteOffset(offset), requested: .invalid, preservingCommercialSkip: true)
+    if result.actual.generation == generation { commercialSkipUndo = nil }
   }
   private func waitForCommercialSilence(_ identity: UInt64) async {
     guard let detector = commercialDetector else { return }
@@ -3762,15 +3765,13 @@ public actor PlaybackSession {
     commercialSkipPhase = .seeking(origin: origin, target: target)
     let elapsed = PlaybackTime(
       CMTimeMaximum(CMTimeSubtract(target.cmTime, mediaOrigin.cmTime), .zero), epoch: 0)
-    commercialSkipLandingSeek = true
-    defer { commercialSkipLandingSeek = false }
     do {
       if walk.has_end_byte, catalog?.capabilities.byteSeek == .available {
-        _ = try await seek(
+        _ = try await seekCommercialLanding(
           toElapsed: elapsed, fromKnownByte: walk.end_byte,
           bytesPerSecond: parameters.bytesPerSecond)
       } else {
-        _ = try await seek(toElapsed: elapsed, mode: .exact)
+        _ = try await seekExactly(toElapsed: elapsed, preservingCommercialSkip: true)
       }
     } catch {
       guard commercialSkipIdentity == identity else { return }
@@ -3795,7 +3796,9 @@ public actor PlaybackSession {
   private func finishCommercialSkip(_ outcome: CommercialSkipResult.Outcome, target: PlaybackTime?)
   {
     guard let origin = commercialSkipPhase.origin else { return }
-    let result = CommercialSkipResult(outcome: outcome, origin: origin, target: target)
+    let result = CommercialSkipResult(
+      outcome: outcome, origin: origin.time, target: target,
+      canUndo: target != nil && commercialSkipUndo?.origin.byteOffset != nil)
     commercialSkipPhase = .idle
     commercialSkipIdentity &+= 1
     commercialSkipReader = nil
@@ -3815,13 +3818,8 @@ public actor PlaybackSession {
     }
   }
   /// An accepted viewer seek ends any skip in progress, including its landing,
-  /// and ends undo. A rejected seek does not reach this. The landing's own seek
-  /// passes through here and changes nothing.
+  /// and ends undo. A rejected seek does not reach this.
   private func commercialSkipUserSeek() {
-    if commercialSkipLandingSeek {
-      commercialSkipLandingSeek = false
-      return
-    }
     switch commercialSkipPhase {
     case .waiting, .walking: cancelCommercialSkip()
     case .seeking: finishCommercialSkip(.cancelled, target: nil)
@@ -3852,11 +3850,9 @@ public actor PlaybackSession {
     return ByteSeekResult(
       requestedFraction: fraction, requestedOffset: offset, actual: result.actual)
   }
-  private func seekMediaTime(_ requested: PlaybackTime) async throws -> SeekResult {
-    try await performSeek(.mediaTime(requested), requested: requested)
-  }
   private func performSeek(
-    _ target: RecordingSeekTarget, requested: PlaybackTime, endOfInput: Bool = false
+    _ target: RecordingSeekTarget, requested: PlaybackTime, endOfInput: Bool = false,
+    preservingCommercialSkip: Bool = false
   ) async throws -> SeekResult {
     recordUserOperation()
     guard let source, let catalog else { throw PlaybackFailure.invalidState }
@@ -3896,7 +3892,7 @@ public actor PlaybackSession {
     let range = seeking?.range ?? catalog.capabilities.knownTimeRange
     let hasVideo = seeking?.hasVideo ?? hasVideoOutput
     let selected = service
-    commercialSkipUserSeek()
+    if !preservingCommercialSkip { commercialSkipUserSeek() }
     commercialDetector?.beginRange()
     let (token, joined) = try await beginPreservingPresentationOperation(
       .preparing,

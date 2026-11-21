@@ -391,7 +391,7 @@ final class ByteSeekTests: XCTestCase {
     // A walk knows the byte of the end of a break, 0.5 s after its target.
     let known = try audioByte(
       in: data, pid: 257, atTicks: Int64((target + knownAfterTarget) * 90000))
-    let result = try await session.seek(
+    let result = try await session.seekCommercialLanding(
       toElapsed: .init(value: Int64(elapsed * 90000), timescale: 90000, epoch: 0),
       fromKnownByte: known, bytesPerSecond: Double(data.count) / 180)
     let pts = await OutputActor.run { Array(backend.videoPTS.dropFirst(enqueued)) }

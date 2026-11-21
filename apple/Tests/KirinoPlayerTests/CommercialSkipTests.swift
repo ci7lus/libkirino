@@ -252,7 +252,7 @@ final class CommercialSkipTests: XCTestCase {
     XCTAssertEqual(CommercialProbeReader.sessionsOpened.value - before, 1)
   }
   /// Lands a skip, so undo is set, and hears the last silence for another press.
-  private func landedRig() async throws -> (Rig, CommercialSkipUndo) {
+  private func landedRig() async throws -> (Rig, UInt64) {
     let rig = try await rig()
     try await hear(rig)
     _ = try await rig.session.skipCommercial()
@@ -423,7 +423,6 @@ final class CommercialSkipTests: XCTestCase {
     let result = try await task.value
     guard case .skipped = result.outcome else { return XCTFail("\(result)") }
     XCTAssertNotNil(result.target)
-    XCTAssertEqual(result.origin, undo.origin)
     let state = await rig.session.state
     XCTAssertNotEqual(state, .idle)
   }
@@ -479,7 +478,7 @@ final class CommercialSkipTests: XCTestCase {
     XCTAssertEqual(after, undo)
   }
   /// Lands at the first probed silence, then hears the next one, so another walk can land.
-  private func firstLandingShort() async throws -> (Rig, CommercialSkipUndo) {
+  private func firstLandingShort() async throws -> (Rig, UInt64) {
     let rig = try await rig()
     try await hear(rig)
     let before = rig.requestCount()
@@ -624,14 +623,20 @@ final class CommercialSkipTests: XCTestCase {
     XCTAssertLessThanOrEqual(target, rig.lastCenter)
     XCTAssertEqual(target, rig.lastCenter - 1.0, accuracy: 0.1)
   }
-  func testUndoReturnsToOrigin() async throws {
+  func testUndoRequestsThePhysicalByteOffsetCapturedBeforeSkip() async throws {
     let rig = try await rig()
     try await hear(rig)
+    let position = await rig.session.position()
+    let byte = try XCTUnwrap(position.bytePosition).offset
     let result = try await rig.session.skipCommercial()
     XCTAssertNotNil(result.target)
+    XCTAssertTrue(result.canUndo)
+    inputAssertEqual(await rig.session.commercialUndoSnapshot, byte)
+    let beforeUndo = rig.requestCount()
     try await rig.session.undoCommercialSkip()
-    let position = await rig.session.position()
-    XCTAssertEqual(position.mediaTime.cmTime.seconds, result.origin.cmTime.seconds, accuracy: 0.2)
+    // Byte seeks open one range with the ordinary 4 MiB decode preroll.
+    let requests = ranges(rig.server!, from: beforeUndo)
+    XCTAssertEqual(requests.map(\.start), [max(0, Int(byte) - 4 * 1024 * 1024)])
     let undo = await rig.session.commercialUndoSnapshot
     XCTAssertNil(undo)
   }
@@ -657,9 +662,11 @@ final class CommercialSkipTests: XCTestCase {
       XCTFail("undo after seek")
     } catch let failure as PlaybackFailure { XCTAssertEqual(failure, .invalidState) }
   }
-  func testContinuationKeepsTheFirstOrigin() async throws {
+  func testContinuationKeepsTheFirstByteOffset() async throws {
     let rig = try await rig()
     try await hear(rig)
+    let position = await rig.session.position()
+    let firstOffset = try XCTUnwrap(position.bytePosition).offset
     let before = rig.requestCount()
     // Land at the first probed silence, leaving the rest of the break on screen.
     rig.server!.setResponseMode(
@@ -674,9 +681,9 @@ final class CommercialSkipTests: XCTestCase {
     await rig.setClock(next + 0.6)
     let second = try await rig.session.skipCommercial()
     XCTAssertNotNil(second.target)
+    XCTAssertTrue(second.canUndo)
     XCTAssertEqual(second.origin, first.origin)
-    let undo = await rig.session.commercialUndoSnapshot
-    XCTAssertEqual(undo?.origin, first.origin)
+    inputAssertEqual(await rig.session.commercialUndoSnapshot, firstOffset)
   }
   func testSecondRequestDuringWalkIsRejected() async throws {
     let rig = try await rig()

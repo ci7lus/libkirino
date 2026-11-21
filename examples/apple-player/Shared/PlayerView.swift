@@ -569,7 +569,7 @@ struct PlayerView: View {
           #if os(iOS)
             Button("Start PiP") {
               Task {
-                do { try await model.pip?.start() } catch {
+                do { try await model.pip?.start(seekMode: model.recordingSeek.seekMode) } catch {
                   model.pipStatus = String(describing: error)
                 }
               }

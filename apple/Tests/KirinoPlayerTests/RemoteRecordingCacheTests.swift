@@ -165,7 +165,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     let requests = server.requests.count
     let oldEpoch = await session.epoch
     let snapshot = await session.position()
-    _ = try await session.seek(toElapsed: try XCTUnwrap(snapshot.elapsed))
+    _ = try await session.seek(toElapsed: try XCTUnwrap(snapshot.elapsed), mode: .exact)
     XCTAssertEqual(server.requests.count, requests)
     inputAssertEqual(await session.inputCapabilities?.recordingCache, .hit)
     inputAssertTrue(await session.epoch > oldEpoch)
@@ -215,7 +215,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     let requests = server.requests.count
     let target = PlaybackTime(
       value: elapsed.value - Int64(elapsed.timescale), timescale: elapsed.timescale)
-    _ = try await session.seek(toElapsed: target)
+    _ = try await session.seek(toElapsed: target, mode: .exact)
     let after = await session.position()
     let current = try XCTUnwrap(after.recordingTime)
     XCTAssertEqual(server.requests.count, requests)
@@ -229,7 +229,7 @@ final class RemoteRecordingCacheTests: XCTestCase, @unchecked Sendable {
     let information = await session.inputInformation()
     XCTAssertEqual(information.recordingTime, information.capabilities?.recordingTime)
     XCTAssertEqual(information.recordingTime?.duration, duration)
-    _ = try await session.seek(toElapsed: target)
+    _ = try await session.seek(toElapsed: target, mode: .exact)
     let repeated = await session.position()
     XCTAssertEqual(server.requests.count, requests)
     XCTAssertEqual(repeated.recordingTime?.duration, duration)

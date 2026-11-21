@@ -7,9 +7,7 @@ final class PublicPositionConsumerTests: XCTestCase, @unchecked Sendable {
     let session = await PlaybackSession()
     let value: PlaybackPositionSnapshot = await session.position()
     XCTAssertEqual(value.state, .idle)
-    XCTAssertEqual(value.seekCapabilities.approximateElapsed, .unavailable(.notPrepared))
-    let mode: RecordingSeekMode = .approximate
-    XCTAssertNotEqual(mode, .exact)
+    XCTAssertEqual(value.seekCapabilities.elapsed, .unavailable(.notPrepared))
     let updates: InformationObservation = try await session.observeInformation([.progress])
     var iterator = updates.makeAsyncIterator()
     let first = try await iterator.next()

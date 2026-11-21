@@ -139,7 +139,9 @@ final class ImageCaptureConcurrencyTests: XCTestCase, @unchecked Sendable {
     let generation = await session.generation
     let capture = Task { try await session.captureImage(.init(includeCaptions: false)) }
     await wait(gate)
-    let seek = Task { try await session.seek(toElapsed: PlaybackTime(value: 0, timescale: 1)) }
+    let seek = Task {
+      try await session.seek(toElapsed: PlaybackTime(value: 0, timescale: 1), mode: .exact)
+    }
     let deadline = ContinuousClock.now + .seconds(1)
     while await session.generation == generation && ContinuousClock.now < deadline {
       await Task.yield()

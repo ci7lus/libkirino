@@ -55,6 +55,7 @@ struct PictureInPictureCallbacks: Sendable {
       Void
   var isCurrent: @MainActor @Sendable () -> Bool = { true }
   var isInlinePresentationVisible: @MainActor @Sendable () -> Bool = { true }
+  var seekMode: @MainActor @Sendable () -> RecordingSeekMode = { .approximate }
 }
 @MainActor protocol PictureInPictureControlling: AnyObject, Sendable {
   var possible: Bool { get }
@@ -87,6 +88,7 @@ extension PictureInPictureControlling {
     }
   }
   private var automaticArmed = false
+  private var seekMode = RecordingSeekMode.approximate
   private let supported: Bool
   private let timeout: Duration
   private let factory:
@@ -182,7 +184,8 @@ extension PictureInPictureControlling {
                 },
                 isInlinePresentationVisible: { [weak self] in
                   self?.inlinePresentationVisible == true
-                }))
+                },
+                seekMode: { [weak self] in self?.seekMode ?? .approximate }))
           } catch {
             guard incarnation == id else { return }
             fail(error as? PictureInPictureFailure ?? .startFailed)
@@ -216,7 +219,7 @@ extension PictureInPictureControlling {
       if let failure { completion.resume(throwing: failure) } else { completion.resume() }
     }
   }
-  func start() async throws {
+  func start(seekMode: RecordingSeekMode = .approximate) async throws {
     if state == .active { return }
     try await prepare()
     guard state == .ready, startCompletion == nil, let id = incarnation else {
@@ -224,6 +227,7 @@ extension PictureInPictureControlling {
     }
     try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
+        self.seekMode = seekMode
         startCompletion = continuation
         armTimeout(id)
         beginIfPossible()
@@ -338,6 +342,7 @@ extension PictureInPictureControlling {
   }
   private func finishStop(_ outcome: PictureInPictureStopOutcome = .closed) {
     let preserveAutomatic = outcome == .returnedInline && !stoppingRequested
+    seekMode = .approximate
     finishPreparation(.cancelled)
     stoppingRequested = false
     if !preserveAutomatic { automaticArmed = false }
@@ -353,6 +358,7 @@ extension PictureInPictureControlling {
     setState(supported ? (controller == nil ? .idle : .ready) : .unavailable)
   }
   func fail(_ failure: PictureInPictureFailure) {
+    seekMode = .approximate
     automaticArmed = false
     controller?.setAutomaticStartEnabled(false)
     finishPreparation(failure)
@@ -630,14 +636,14 @@ struct PictureInPictureSeekReceipt: Sendable {
     }
     public func invalidate() async { await lifecycle.invalidate() }
     public func updates() -> AsyncStream<PictureInPictureUpdate> { lifecycle.updates() }
-    public func start() async throws {
+    public func start(seekMode: RecordingSeekMode = .approximate) async throws {
       let initial = await session.pictureInPicturePlaybackSnapshot()
       guard initial.hasSource, !initial.ended else {
         throw PictureInPictureFailure.notPossible
       }
       guard initial.failure != .notSupported else { throw PictureInPictureFailure.notSupported }
       let source = initial.sourceIncarnation
-      try await lifecycle.start()
+      try await lifecycle.start(seekMode: seekMode)
       let current = await session.pictureInPicturePlaybackSnapshot()
       guard current.hasSource, !current.ended, current.sourceIncarnation == source else {
         await lifecycle.invalidate()
@@ -1039,9 +1045,13 @@ struct PictureInPictureSeekReceipt: Sendable {
           return
         }
         guard let once = self.completion({ _ in completion() }) else { return }
+        guard lifecycleState == .starting || lifecycleState == .active else {
+          once.finish(false)
+          return
+        }
         let result = await session.pictureInPictureSkip(
           skipInterval, sourceIncarnation: sourceIncarnation,
-          capabilityRevision: capabilityRevision)
+          capabilityRevision: capabilityRevision, seekMode: callbacks.seekMode())
         await PictureInPictureSeekBarrier.complete(
           result, completion: once,
           isCurrent: { !self.invalidated && self.callbacks.isCurrent() },

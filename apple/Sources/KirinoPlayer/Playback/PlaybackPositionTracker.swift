@@ -15,11 +15,11 @@ struct PlaybackPositionTracker {
     timeFraction: nil, bytePosition: nil, recordingStart: .unobserved,
     seekCapabilities: .init(
       elapsed: .unavailable(.notPrepared), byteFraction: .unavailable(.notPrepared),
-      approximateElapsed: .unavailable(.notPrepared)))
+      exactElapsed: .unavailable(.notPrepared)))
   mutating func update(
     clock: PlaybackTime, sample: MediaSourceStamp?, origin: RecordingStartInformation,
     capabilities: InputCapabilitySnapshot?, scope next: PositionScope, state: PlaybackState,
-    approximateElapsed: PlaybackSeekCapability = .unavailable(.approximationUnavailable)
+    elapsedSeek: PlaybackSeekCapability = .unavailable(.approximationUnavailable)
   ) -> PlaybackPositionSnapshot {
     if scope != next {
       held = nil
@@ -88,8 +88,7 @@ struct PlaybackPositionTracker {
       bytePosition: byte,
       recordingStart: start,
       seekCapabilities: .init(
-        elapsed: available(false), byteFraction: available(true),
-        approximateElapsed: approximateElapsed))
+        elapsed: elapsedSeek, byteFraction: available(true), exactElapsed: available(false)))
     value.knownTimeRange = caps?.knownTimeRange
     if value != current {
       value.revision &+= 1

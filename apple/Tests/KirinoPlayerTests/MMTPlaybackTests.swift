@@ -760,7 +760,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     let clock = await backend.advancingClock()
     var position = await session.position()
     let deadline = Date().addingTimeInterval(20)
-    while position.seekCapabilities.elapsed != .available, Date() < deadline {
+    while position.seekCapabilities.exactElapsed != .available, Date() < deadline {
       try await Task.sleep(for: .milliseconds(100))
       position = await session.position()
     }
@@ -769,7 +769,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
       origin: position.recordingStart.mediaOrigin ?? .invalid,
       duration: position.recordingTime?.duration,
       tasks: [clock, display])
-    guard position.seekCapabilities.elapsed == .available,
+    guard position.seekCapabilities.exactElapsed == .available,
       position.recordingStart.mediaOrigin != nil
     else {
       await value.stop()
@@ -872,6 +872,27 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     }
     await s.stop()
   }
+  func testHTTPTimeSeekUsesOneRangeInEachDirection() async throws {
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: eightK.path), "BS8K fixture missing")
+    let server = try HTTPFixtureServer(.range, body: try Data(contentsOf: eightK))
+    defer { server.stop() }
+    let s = try await seekingSession(
+      PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
+    do {
+      for target in [15.0, 4.0] {
+        let before = server.requests.count
+        let actual = try await seek(s, to: target, mode: .approximate)
+        XCTAssertEqual(actual.elapsed, actual.firstVideo, accuracy: 0.001)
+        XCTAssertLessThan(abs(actual.firstAudio - actual.firstVideo), 0.1)
+        XCTAssertEqual(server.requests.count, before + 1)
+      }
+    } catch {
+      await s.stop()
+      throw error
+    }
+    await s.stop()
+  }
+
   /// An estimate past the time cannot reach it: the seek starts at the first
   /// sample after the estimated position and reports that, not the request.
   func testTimeSeekPastItsEstimateStartsAtTheFirstLaterSample() async throws {
@@ -939,7 +960,7 @@ final class MMTPlaybackTests: XCTestCase, @unchecked Sendable {
     let s = try await seekingSession(PlaybackSourceContext(.file(fixture)))
     do {
       let position = await s.session.position()
-      XCTAssertEqual(position.seekCapabilities.approximateElapsed, .available)
+      XCTAssertEqual(position.seekCapabilities.elapsed, .available)
       let landing = try await seek(s, to: 150, mode: .approximate)
       XCTAssertEqual(landing.elapsed, landing.firstVideo, accuracy: 0.001)
       XCTAssertEqual(landing.elapsed, 150, accuracy: 10, "the byte estimate is near the time")

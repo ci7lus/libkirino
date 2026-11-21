@@ -286,7 +286,7 @@ final class PlaybackControlsTests: XCTestCase, @unchecked Sendable {
     let before = saved?.regions.first?.image.dataProvider?.data as Data?
     let previousPosition = await MainActor.run { session.captionOverlay.position }
     let previousEpoch = try XCTUnwrap(previousPosition?.epoch)
-    _ = try await session.seek(toElapsed: PlaybackTime(value: 400, timescale: 1000))
+    _ = try await session.seek(toElapsed: PlaybackTime(value: 400, timescale: 1000), mode: .exact)
     // A caption evaluation after the seek may already have recorded the new position.
     await waitForCaption(session) { $0.image == nil && $0.position?.epoch != previousEpoch }
     inputAssertEqual(await session.captionOverlay.image?.regions.count ?? 0, 0)

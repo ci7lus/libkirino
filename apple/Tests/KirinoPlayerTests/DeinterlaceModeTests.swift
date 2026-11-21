@@ -148,7 +148,8 @@ final class DeinterlaceModeTests: XCTestCase, @unchecked Sendable {
       await waitForVideo(durations, after: 0)
       await session.pause()
       let beforeSeek = durations.values.count
-      _ = try await session.seek(toElapsed: PlaybackTime(value: 1000, timescale: 1000))
+      _ = try await session.seek(
+        toElapsed: PlaybackTime(value: 1000, timescale: 1000), mode: .exact)
       await waitForVideo(durations, after: beforeSeek)
       await session.stop()
       XCTAssertGreaterThan(beforeSeek, 0, "\(output)")

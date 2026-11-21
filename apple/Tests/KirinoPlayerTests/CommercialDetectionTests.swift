@@ -141,7 +141,7 @@ final class CommercialDetectionTests: XCTestCase, @unchecked Sendable {
       identityEvidence: c.identityEvidence, evidence: c.evidence,
       recordingTime: RecordingTimeInformation(time))
     _ = await session.receive(.capabilities(capabilities, generation: await session.generation))
-    _ = try await session.seek(toElapsed: .init(value: 15, timescale: 1), mode: .approximate)
+    _ = try await session.seek(toElapsed: .init(value: 15, timescale: 1))
     // Audio resumes elsewhere. Linking across the seek would close the open silence.
     feed(detector, silent: false, at: 100_000_000, duration: 100_000)
     let anchors = detector.anchors(before: 70_000_000)
@@ -227,7 +227,7 @@ final class CommercialDetectionTests: XCTestCase, @unchecked Sendable {
       detector.anchors(before: center + 1_000_000).filter { abs($0 - center) < 900_000 }
     }
 
-    _ = try await session.seek(toElapsed: .init(seconds: centerSeconds - origin - 2))
+    _ = try await session.seek(toElapsed: .init(seconds: centerSeconds - origin - 2), mode: .exact)
     try await session.play()
     try await playPast(centerSeconds + 1)
     XCTAssertEqual(near().count, 1, "\(near())")
@@ -235,7 +235,8 @@ final class CommercialDetectionTests: XCTestCase, @unchecked Sendable {
 
     // Before the silence, on the pre-roll of a landing, and inside it.
     for offset in [-1.5, -0.4, 0] {
-      _ = try await session.seek(toElapsed: .init(seconds: centerSeconds - origin + offset))
+      _ = try await session.seek(
+        toElapsed: .init(seconds: centerSeconds - origin + offset), mode: .exact)
       try await playPast(centerSeconds + 1)
       XCTAssertEqual(near().count, 1, "landing \(offset): \(near())")
       XCTAssertLessThanOrEqual(abs((near().first ?? .max) - center), 50_000, "landing \(offset)")

@@ -46,7 +46,7 @@ final class BroadcastConsumerTests: XCTestCase, @unchecked Sendable {
     let key = try XCTUnwrap(first.modules.first?.key)
     let service = try XCTUnwrap(first.catalog?.services.first?.serviceID)
     let owned = try await session.module(key)
-    _ = try await session.seek(toElapsed: PlaybackTime(value: 0, timescale: 1))
+    _ = try await session.seek(toElapsed: PlaybackTime(value: 0, timescale: 1), mode: .exact)
     try await reject(key, in: session)
     _ = try await session.prepare(
       PlaybackSourceContext(.file(url)), service: .ts(serviceID: service))

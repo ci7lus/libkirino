@@ -90,7 +90,8 @@ final class ByteSeekTests: XCTestCase {
       let before = server.requests.count
       do {
         if let elapsed {
-          _ = try await session.seek(toElapsed: .init(value: Int64(elapsed), timescale: 1))
+          _ = try await session.seek(
+            toElapsed: .init(value: Int64(elapsed), timescale: 1), mode: .exact)
         } else {
           _ = try await session.seek(toByteFraction: 0.8)
         }
@@ -168,7 +169,7 @@ final class ByteSeekTests: XCTestCase {
         PlaybackSourceContext(.http(HTTPRequest(url: server.url, kind: .recording))),
         buffering: .init(pastBufferBytes: pastBytes, futureBufferBytes: 65536))
       let before = server.requests.count
-      let result = try await session.seek(toElapsed: .init(value: 12, timescale: 1))
+      let result = try await session.seek(toElapsed: .init(value: 12, timescale: 1), mode: .exact)
       let ranges = server.requests.dropFirst(before).compactMap { request in
         request.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("range:") }?
           .lowercased()
@@ -250,7 +251,8 @@ final class ByteSeekTests: XCTestCase {
     let session = PlaybackSession(output: output, workerFactory: { MediaWorker() })
     _ = try await session.prepare(
       PlaybackSourceContext(.file(root.appendingPathComponent(".local/acceptance/wrap.ts"))))
-    let result = try await session.seek(toElapsed: PlaybackTime(value: 1, timescale: 1))
+    let result = try await session.seek(
+      toElapsed: PlaybackTime(value: 1, timescale: 1), mode: .exact)
     let elapsed = try XCTUnwrap(result.actual.elapsed)
     XCTAssertGreaterThanOrEqual(elapsed.cmTime.seconds, 0.5)
     XCTAssertLessThan(elapsed.cmTime.seconds, 2)

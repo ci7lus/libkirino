@@ -18,7 +18,7 @@ public enum PlaybackSeekCapability: Sendable, Equatable {
   case unavailable(Reason)
 }
 public struct PlaybackSeekCapabilities: Sendable, Equatable {
-  public let elapsed, byteFraction, approximateElapsed: PlaybackSeekCapability
+  public let elapsed, byteFraction, exactElapsed: PlaybackSeekCapability
 }
 public struct PlaybackPositionSnapshot: Sendable, Equatable {
   public let sourceID: PlaybackSourceID?

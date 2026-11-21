@@ -113,7 +113,7 @@ final class CommercialSkipTests: XCTestCase {
   /// Plays through the silence at `center`, leaving the clock `past` seconds after it.
   private func hear(_ rig: Rig, center: Double? = nil, past: Double = 0.6) async throws {
     let center = center ?? rig.firstCenter
-    _ = try await rig.session.seek(toElapsed: elapsed(center - rig.origin - 1))
+    _ = try await rig.session.seek(toElapsed: elapsed(center - rig.origin - 1), mode: .exact)
     try await rig.session.play()
     try await waitUntilAnchored(rig, center: center)
     await rig.setClock(center + past)
@@ -295,7 +295,7 @@ final class CommercialSkipTests: XCTestCase {
     try await during { await $0.session.pause() }
     try await during(endsUndo: true) {
       $0.server!.setResponseMode(fromIndex: 1, nil)
-      _ = try await $0.session.seek(toElapsed: elapsed(10))
+      _ = try await $0.session.seek(toElapsed: elapsed(10), mode: .exact)
     }
     try await during {
       let catalog = await $0.session.catalogSnapshot
@@ -341,7 +341,7 @@ final class CommercialSkipTests: XCTestCase {
       await rig.session.stop()
     }
     let rig = try await rig()
-    _ = try await rig.session.seek(toElapsed: elapsed(29))
+    _ = try await rig.session.seek(toElapsed: elapsed(29), mode: .exact)
     try await rig.session.play()
     await rig.setClock(rig.origin + 31)
     let (audio, observer) = try await observe(rig)
@@ -356,7 +356,7 @@ final class CommercialSkipTests: XCTestCase {
     try await hear(rig)
     let before = rig.requestCount()
     await rig.session.setCommercialSkipAfterPosition {
-      _ = try? await rig.session.seek(toElapsed: elapsed(10))
+      _ = try? await rig.session.seek(toElapsed: elapsed(10), mode: .exact)
     }
     do {
       _ = try await rig.session.skipCommercial()
@@ -385,7 +385,7 @@ final class CommercialSkipTests: XCTestCase {
     let task = skipping(rig)
     try await until { await rig.session.commercialSkipIsSeeking }
     rig.server!.setResponseMode(fromIndex: 1, nil)
-    _ = try await rig.session.seek(toElapsed: elapsed(10))
+    _ = try await rig.session.seek(toElapsed: elapsed(10), mode: .exact)
     assertStayed(try await task.value, .cancelled)
     let undo = await rig.session.commercialUndoSnapshot
     XCTAssertNil(undo)
@@ -395,7 +395,7 @@ final class CommercialSkipTests: XCTestCase {
     async throws
   {
     do {
-      _ = try await rig.session.seek(toElapsed: elapsed(1_000_000))
+      _ = try await rig.session.seek(toElapsed: elapsed(1_000_000), mode: .exact)
       XCTFail("seek accepted", file: file, line: line)
     } catch let failure as PlaybackFailure {
       XCTAssertEqual(failure, .invalidValue, file: file, line: line)
@@ -543,14 +543,14 @@ final class CommercialSkipTests: XCTestCase {
     // The cache holds one contiguous range. A probe far ahead that entered
     // it would replace that range, and this seek would need the network.
     let requests = rig.requestCount()
-    _ = try await rig.session.seek(toElapsed: elapsed(position - rig.origin))
+    _ = try await rig.session.seek(toElapsed: elapsed(position - rig.origin), mode: .exact)
     XCTAssertEqual(rig.requestCount(), requests)
     let cache = await rig.session.inputCapabilities?.recordingCache
     XCTAssertEqual(cache, .hit)
   }
   func testNoRecentSilenceWaitsAndReadsNothing() async throws {
     let rig = try await rig()
-    _ = try await rig.session.seek(toElapsed: elapsed(29))
+    _ = try await rig.session.seek(toElapsed: elapsed(29), mode: .exact)
     try await rig.session.play()
     let center = rig.origin + 30
     await rig.setClock(center + 2)
@@ -569,7 +569,7 @@ final class CommercialSkipTests: XCTestCase {
   }
   func testNoSilenceWithin20SecondsIsNoBreakFound() async throws {
     let rig = try await rig()
-    _ = try await rig.session.seek(toElapsed: elapsed(29))
+    _ = try await rig.session.seek(toElapsed: elapsed(29), mode: .exact)
     try await rig.session.play()
     await rig.setClock(rig.origin + 31)
     let before = rig.requestCount()
@@ -649,7 +649,7 @@ final class CommercialSkipTests: XCTestCase {
     let rig = try await rig()
     try await hear(rig)
     _ = try await rig.session.skipCommercial()
-    _ = try await rig.session.seek(toElapsed: elapsed(10))
+    _ = try await rig.session.seek(toElapsed: elapsed(10), mode: .exact)
     let undo = await rig.session.commercialUndoSnapshot
     XCTAssertNil(undo)
     do {
@@ -694,7 +694,7 @@ final class CommercialSkipTests: XCTestCase {
     try await hear(rig)
     let (task, before) = try await heldWalk(rig)
     rig.server!.setResponseMode(fromIndex: 1, nil)
-    _ = try await rig.session.seek(toElapsed: elapsed(10))
+    _ = try await rig.session.seek(toElapsed: elapsed(10), mode: .exact)
     assertStayed(try await task.value, .cancelled)
     XCTAssertEqual(probes(rig.server!, from: before).count, 1)
   }

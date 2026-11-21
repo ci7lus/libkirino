@@ -55,7 +55,7 @@ final class PlaybackPositionTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(try XCTUnwrap(value.elapsed).cmTime.seconds, 5)
     XCTAssertNil(value.recordingTime?.duration)
     XCTAssertNil(value.timeFraction)
-    XCTAssertEqual(value.seekCapabilities.elapsed, .available)
+    XCTAssertEqual(value.seekCapabilities.exactElapsed, .available)
     XCTAssertEqual(value.seekCapabilities.byteFraction, .available)
     XCTAssertEqual(value.bytePosition?.offset, 400)
     XCTAssertEqual(value.bytePosition?.fraction, 0.4)
@@ -73,7 +73,7 @@ final class PlaybackPositionTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(value.recordingTime?.reason, .some(.none))
     XCTAssertNil(value.elapsed)
     XCTAssertNil(value.timeFraction)
-    XCTAssertEqual(value.seekCapabilities.elapsed, .unavailable(.timeSeekUnavailable))
+    XCTAssertEqual(value.seekCapabilities.exactElapsed, .unavailable(.timeSeekUnavailable))
     XCTAssertEqual(value.seekCapabilities.byteFraction, .available)
     XCTAssertEqual(value.bytePosition?.offset, 400)
     XCTAssertEqual(value.bytePosition?.fraction, 0.4)
@@ -86,7 +86,7 @@ final class PlaybackPositionTests: XCTestCase, @unchecked Sendable {
       state: .playing)
     XCTAssertNil(value.elapsed)
     XCTAssertNil(value.timeFraction)
-    XCTAssertEqual(value.seekCapabilities.elapsed, .unavailable(.originUnknown))
+    XCTAssertEqual(value.seekCapabilities.exactElapsed, .unavailable(.originUnknown))
     XCTAssertEqual(value.seekCapabilities.byteFraction, .available)
     XCTAssertEqual(value.bytePosition?.offset, 400)
   }
@@ -102,7 +102,7 @@ final class PlaybackPositionTests: XCTestCase, @unchecked Sendable {
       origin: RecordingStartInformation(origin), capabilities: capabilities(), scope: scope,
       state: .paused)
     XCTAssertEqual(try XCTUnwrap(value.elapsed).cmTime.seconds, 5)
-    XCTAssertEqual(value.seekCapabilities.elapsed, .available)
+    XCTAssertEqual(value.seekCapabilities.exactElapsed, .available)
     XCTAssertEqual(value.seekCapabilities.byteFraction, .available)
   }
   func testReadAheadDoesNotAdvancePositionAndGapHoldsValue() {

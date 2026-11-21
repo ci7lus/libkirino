@@ -18,7 +18,7 @@ final class PositionPublicationTests: XCTestCase {
       bytePosition: .init(offset: offset, length: 10000, fraction: nil, basis: basis),
       recordingStart: .unobserved,
       seekCapabilities: .init(
-        elapsed: .available, byteFraction: .available, approximateElapsed: .available))
+        elapsed: .available, byteFraction: .available, exactElapsed: .available))
   }
   func testReliabilityChangeIsPublished() {
     func snapshot(_ r: KirinoRecordingOriginReliability) -> PlaybackPositionSnapshot {
@@ -33,7 +33,7 @@ final class PositionPublicationTests: XCTestCase {
         timeFraction: nil, bytePosition: nil,
         recordingStart: RecordingStartInformation(v),
         seekCapabilities: .init(
-          elapsed: .available, byteFraction: .available, approximateElapsed: .available))
+          elapsed: .available, byteFraction: .available, exactElapsed: .available))
     }
     var gate = PositionPublication()
     let now = ContinuousClock.now

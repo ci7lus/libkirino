@@ -40,7 +40,7 @@ final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
     let before = await session.position()
     let flushes = await backend.physicalFlushCount
     do {
-      _ = try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1))
+      _ = try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1), mode: .exact)
       XCTFail("discontinuous elapsed seek succeeded")
     } catch { inputAssertEqual(error as? PlaybackFailure, .unsupported) }
     let after = await session.position()
@@ -76,9 +76,13 @@ final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
     _ = await session.receive(.media(a, generation: original))
     try await session.play()
     await OutputActor.run { backend.displayedSample = a.sample }
-    let first = Task { try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1)) }
+    let first = Task {
+      try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1), mode: .exact)
+    }
     await waitUntil { workers.count == 2 }
-    let second = Task { try await session.seek(toElapsed: PlaybackTime(value: 20, timescale: 1)) }
+    let second = Task {
+      try await session.seek(toElapsed: PlaybackTime(value: 20, timescale: 1), mode: .exact)
+    }
     await waitUntil { workers.count == 3 }
     do {
       _ = try await first.value
@@ -110,10 +114,14 @@ final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
       backend.displayedSample = a.sample
       backend.holdReplacement = true
     }
-    let first = Task { try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1)) }
+    let first = Task {
+      try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1), mode: .exact)
+    }
     await waitUntil { await backend.replacing }
     let revision = await session.userOperationRevision
-    let second = Task { try await session.seek(toElapsed: PlaybackTime(value: 20, timescale: 1)) }
+    let second = Task {
+      try await session.seek(toElapsed: PlaybackTime(value: 20, timescale: 1), mode: .exact)
+    }
     await waitUntil { await session.userOperationRevision > revision }
     await OutputActor.run {
       backend.holdReplacement = false
@@ -146,7 +154,7 @@ final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
     try await session.play()
     await OutputActor.run { backend.displayedSample = a.sample }
     do {
-      _ = try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1))
+      _ = try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1), mode: .exact)
       XCTFail("failed seek succeeded")
     } catch { inputAssertEqual(error as? PlaybackFailure, .unsupported) }
     await waitUntil { await output.frozenVideo == nil }
@@ -172,7 +180,9 @@ final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
       backend.displayedSample = a.sample
       backend.holdReplacement = true
     }
-    let seek = Task { try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1)) }
+    let seek = Task {
+      try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1), mode: .exact)
+    }
     await waitUntil { await backend.replacing }
     await session.pause()
     await OutputActor.run {
@@ -224,7 +234,9 @@ final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
     try await session.play()
     await OutputActor.run { backend.displayedSample = a.sample }
     await session.pause()
-    let seek = Task { try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1)) }
+    let seek = Task {
+      try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1), mode: .exact)
+    }
     await waitUntil { workers.count == 2 }
     guard case .unavailable(.captionUnobserved) = await output.frozenPresentation() else {
       release.signal()
@@ -262,7 +274,9 @@ final class RecordingSeekPresentationTests: XCTestCase, @unchecked Sendable {
     try await session.play()
     await OutputActor.run { backend.displayedSample = a.sample }
     if paused { await session.pause() }
-    let seek = Task { try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1)) }
+    let seek = Task {
+      try await session.seek(toElapsed: PlaybackTime(value: 10, timescale: 1), mode: .exact)
+    }
     await waitUntil { workers.count == 2 }
     let next = await session.generation
     await waitUntil { await session.videoSelectionSnapshot.availability == .available }

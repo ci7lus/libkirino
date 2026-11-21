@@ -202,7 +202,7 @@ final class CommercialBreakNotificationTests: XCTestCase, @unchecked Sendable {
   func testSeekDiscardsCandidatesAndRejectsOldWorkerPCM() async throws {
     let rig = try await rig()
     feed(rig)
-    _ = try await rig.session.seek(toElapsed: .init(value: 15, timescale: 1))
+    _ = try await rig.session.seek(toElapsed: .init(value: 15, timescale: 1), mode: .exact)
     feed(rig)
     try await pump(rig, at: 34)
     inputAssertEqual(await rig.events.values.count, 0)

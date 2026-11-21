@@ -34,7 +34,7 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     let flushes = await backend.physicalFlushCount
     let before = await session.position()
     do {
-      _ = try await session.seek(toElapsed: .init(value: 10, timescale: 1), mode: .approximate)
+      _ = try await session.seek(toElapsed: .init(value: 10, timescale: 1))
       XCTFail()
     } catch { inputAssertEqual(error as? PlaybackFailure, .unsupported) }
     inputAssertEqual(await session.generation, generation)
@@ -57,7 +57,7 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     let generation = await session.generation
     let flushes = await backend.physicalFlushCount
     do {
-      _ = try await session.seek(toElapsed: .init(value: 0, timescale: 1), mode: .approximate)
+      _ = try await session.seek(toElapsed: .init(value: 0, timescale: 1))
       XCTFail()
     } catch { inputAssertEqual(error as? PlaybackFailure, .unsupported) }
     inputAssertEqual(await session.generation, generation)
@@ -68,23 +68,30 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
       XCTFail()
     } catch {}
   }
-  func testDurationFallbackStartsByteSeekWithoutTimeCapability() async throws {
+  func testTimeSeekUsesOneEstimatedByteOffsetInEachDirection() async throws {
     let next = FakeMediaWorker(
       kinds: [.video], firstMedia: try FrozenPresentationTests.frame(value: 100, pts: 17))
-    let workers = ApproximateWorkers([FakeMediaWorker(kinds: [.video]), next])
+    let previous = FakeMediaWorker(
+      kinds: [.video], firstMedia: try FrozenPresentationTests.frame(value: 50, pts: 6))
+    let workers = ApproximateWorkers([FakeMediaWorker(kinds: [.video]), next, previous])
     let (output, _) = await output()
     let session = PlaybackSession(output: output, workerFactory: { workers.next() })
     let catalog = try await session.prepare(
       PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     await duration(session, catalog: catalog)
     let capabilities = await session.position().seekCapabilities
-    XCTAssertEqual(capabilities.approximateElapsed, .available)
-    let result = try await session.seek(
-      toElapsed: .init(value: 15, timescale: 1), mode: .approximate)
+    XCTAssertEqual(capabilities.elapsed, .available)
+    let result = try await session.seek(toElapsed: .init(value: 15, timescale: 1))
     XCTAssertEqual(next.startedSeek, .byteOffset(750))
     XCTAssertEqual(result.requested.value, 15)
     XCTAssertEqual(result.actual.mediaTime.cmTime.seconds, 17)
     XCTAssertEqual(result.actual.state, .paused)
+    await duration(session, catalog: catalog)
+    let backward = try await session.seek(toElapsed: .init(value: 5, timescale: 1))
+    XCTAssertEqual(previous.startedSeek, .byteOffset(250))
+    XCTAssertEqual(backward.requested.value, 5)
+    XCTAssertEqual(backward.actual.mediaTime.cmTime.seconds, 6)
+    XCTAssertEqual(workers.count, 3)
     await session.stop()
   }
   func testSupersedingApproximationUsesDurationDuringPendingSeek() async throws {
@@ -94,13 +101,9 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     let catalog = try await session.prepare(
       PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     await duration(session, catalog: catalog)
-    let a = Task {
-      try await session.seek(toElapsed: .init(value: 10, timescale: 1), mode: .approximate)
-    }
+    let a = Task { try await session.seek(toElapsed: .init(value: 10, timescale: 1)) }
     await until { workers.count == 2 }
-    let b = Task {
-      try await session.seek(toElapsed: .init(value: 20, timescale: 1), mode: .approximate)
-    }
+    let b = Task { try await session.seek(toElapsed: .init(value: 20, timescale: 1)) }
     await until { workers.count == 3 && workers.last.startedSeek == .byteOffset(1000) }
     do {
       _ = try await a.value
@@ -122,9 +125,7 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     let catalog = try await session.prepare(
       PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     await duration(session, catalog: catalog)
-    let seek = Task {
-      try await session.seek(toElapsed: .init(value: 10, timescale: 1), mode: .approximate)
-    }
+    let seek = Task { try await session.seek(toElapsed: .init(value: 10, timescale: 1)) }
     await until { workers.count == 2 }
     _ = await session.receive(.seekPrepared(.end, generation: await session.generation))
     do {
@@ -149,8 +150,7 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
       PlaybackSourceContext(.http(.init(url: server.url, kind: .recording))))
     let measured = try XCTUnwrap(catalog.capabilities.recordingTime?.duration)
     let before = server.requests.count
-    let result = try await session.seek(
-      toElapsed: .init(value: 12, timescale: 1), mode: .approximate)
+    let result = try await session.seek(toElapsed: .init(value: 12, timescale: 1))
     XCTAssertEqual(server.requests.count, before + 1)
     XCTAssertEqual(result.actual.recordingTime?.duration, measured)
     XCTAssertTrue(try XCTUnwrap(result.actual.elapsed).valid)
@@ -192,9 +192,7 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     let catalog = try await session.prepare(
       PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
     await duration(session, catalog: catalog)
-    let seek = Task {
-      try await session.seek(toElapsed: .init(value: 15, timescale: 1), mode: .approximate)
-    }
+    let seek = Task { try await session.seek(toElapsed: .init(value: 15, timescale: 1)) }
     await until {
       guard workers.count == 2 else { return false }
       return await session.videoSelectionSnapshot.availability == .available
@@ -212,8 +210,7 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     _ = await session.receive(.seekPrepared(.sample(landing), generation: generation))
     let result = try await seek.value
     XCTAssertEqual(result.actual.bytePosition?.offset, 2500)
-    XCTAssertEqual(
-      result.actual.seekCapabilities.approximateElapsed, .unavailable(.approximationUnavailable))
+    XCTAssertEqual(result.actual.seekCapabilities.elapsed, .unavailable(.approximationUnavailable))
     await session.stop()
   }
   func testAudioApproximationUsesAudioHistoryWhileVideoPermitIsPreserved() async throws {
@@ -246,7 +243,7 @@ final class ApproximateSeekSessionTests: XCTestCase, @unchecked Sendable {
     await OutputActor.run { backend.currentTime = CMTime(value: 10, timescale: 1) }
     let position = await session.position()
     XCTAssertNil(position.bytePosition)
-    XCTAssertEqual(position.seekCapabilities.approximateElapsed, .available)
+    XCTAssertEqual(position.seekCapabilities.elapsed, .available)
     await session.stop()
   }
   private func until(_ predicate: @escaping @Sendable () async -> Bool) async {

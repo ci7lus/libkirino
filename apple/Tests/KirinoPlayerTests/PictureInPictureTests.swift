@@ -22,6 +22,25 @@ import XCTest
     factory.controllers[0].didStop()
     XCTAssertEqual(lifecycle.state, .ready)
   }
+  func testExplicitSeekModeAppliesOnlyToTheStartedEpisode() async throws {
+    let factory = FakePictureInPictureFactory()
+    let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })
+    lifecycle.automaticallyStartsFromInline = true
+    let start = Task { try await lifecycle.start(seekMode: .exact) }
+    try await wait { lifecycle.state == .starting }
+    let controller = try XCTUnwrap(factory.controllers.first)
+    controller.didStart()
+    try await start.value
+    XCTAssertEqual(controller.callbacks.seekMode(), .exact)
+
+    try await lifecycle.start()
+    XCTAssertEqual(controller.callbacks.seekMode(), .exact)
+    controller.didStop(.returnedInline)
+    XCTAssertTrue(controller.automaticStartEnabled)
+    controller.didStart()
+    XCTAssertEqual(lifecycle.state, .active)
+    XCTAssertEqual(controller.callbacks.seekMode(), .approximate)
+  }
   func testLateStartAfterStopCannotReactivate() async throws {
     let factory = FakePictureInPictureFactory()
     let lifecycle = PictureInPictureLifecycle(supported: true, factory: { factory.make($0) })

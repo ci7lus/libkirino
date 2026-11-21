@@ -20,7 +20,7 @@ struct RecordingSeekTimeline {
   var elapsedLabel = "unknown"
   var durationLabel = "unknown"
   var mode = Mode.time
-  var seekMode = RecordingSeekMode.exact
+  var seekMode = RecordingSeekMode.approximate
   var modeWasChosen = false
   var interaction = Interaction.following
   var draftSeconds = 0.0
@@ -58,7 +58,7 @@ struct RecordingSeekTimeline {
   }
   var timeCapability: PlaybackSeekCapability? {
     seekMode == .exact
-      ? snapshot?.seekCapabilities.elapsed : snapshot?.seekCapabilities.approximateElapsed
+      ? snapshot?.seekCapabilities.exactElapsed : snapshot?.seekCapabilities.elapsed
   }
   var canSeek: Bool {
     guard interaction != .seeking else { return false }
@@ -88,7 +88,7 @@ struct RecordingSeekTimeline {
       generation = UUID()
       interaction = .following
       modeWasChosen = false
-      seekMode = .exact
+      seekMode = .approximate
     }
     let previousElapsed = elapsed?.rounded(.down)
     let previousDuration = duration > 0 ? duration.rounded(.down) : nil
@@ -139,7 +139,7 @@ struct RecordingSeekTimeline {
     let mode: RecordingSeekMode
     if timeCapability == .available {
       mode = seekMode
-    } else if seconds < 0, isAtEndOfInput, snapshot?.seekCapabilities.elapsed == .available {
+    } else if seconds < 0, isAtEndOfInput, snapshot?.seekCapabilities.exactElapsed == .available {
       // Explicit EOF retires the decoder and its approximate seek scope.
       mode = .exact
     } else {

@@ -252,7 +252,7 @@ public actor PlaybackSession {
       clock: anchored ? positionClock : .invalid, sample: sampleOverride ?? query.stamp,
       origin: p?.recordingStart ?? source?.recordingStart ?? .unobserved,
       capabilities: p?.capabilities ?? catalog?.capabilities, scope: scope, state: state,
-      approximateElapsed: approximate)
+      elapsedSeek: approximate)
     if notify, value.revision != before {
       informationProgressChanged(value, immediate: immediate)
     }
@@ -1217,12 +1217,13 @@ public actor PlaybackSession {
   }
   func pictureInPictureSkip(
     _ interval: CMTime, sourceIncarnation expected: UInt64,
-    capabilityRevision: UInt64
+    capabilityRevision: UInt64, seekMode: RecordingSeekMode = .approximate
   ) async -> PictureInPictureSeekReceipt? {
     guard interval.isNumeric, sourceIncarnation == expected, let catalog,
       catalog.capabilities.revision == capabilityRevision,
-      catalog.capabilities.timeSeek == .available,
+      seekMode == .approximate || catalog.capabilities.timeSeek == .available,
       let range = catalog.capabilities.knownTimeRange
+        ?? Self.observedRange(positionTracker.current.recordingTime)
     else { return nil }
     let token = generation
     let position = await output.currentTime
@@ -1234,7 +1235,14 @@ public actor PlaybackSession {
       CMTimeCompare(target, range.end.cmTime) < 0
     else { return nil }
     do {
-      let result = try await seekMediaTime(PlaybackTime(target, epoch: 0))
+      let result: SeekResult
+      if seekMode == .exact, catalog.mmtService != true {
+        result = try await seekMediaTime(PlaybackTime(target, epoch: 0))
+      } else {
+        guard let origin = continuousRecordingOrigin(informationPublication()) else { return nil }
+        let elapsed = CMTimeSubtract(target, origin.cmTime)
+        result = try await seek(toElapsed: PlaybackTime(elapsed, epoch: 0), mode: seekMode)
+      }
       guard sourceIncarnation == expected, result.actual.epoch == epoch else { return nil }
       return PictureInPictureSeekReceipt(
         sourceIncarnation: expected, generation: generation, epoch: epoch)
@@ -3397,7 +3405,7 @@ public actor PlaybackSession {
     {
       return .audio
     }
-    return seeking != nil ? enabledSeekKind : nil
+    return seeking != nil || state == .ended ? enabledSeekKind : nil
   }
   private var currentRecordingSeekInformation: NativeInformationPublication? {
     receivedInformation?.generation == generation ? receivedInformation : nil
@@ -3410,7 +3418,7 @@ public actor PlaybackSession {
     let selection = kind == .video ? videoSelectionSnapshot : audioSelectionSnapshot
     let track =
       selection.appliedTrack
-      ?? (seeking != nil ? catalog?.tracks.first { $0.kind == kind }?.id : nil)
+      ?? ((seeking != nil || state == .ended) ? catalog?.tracks.first { $0.kind == kind }?.id : nil)
     let observation =
       info?.stamp.observation ?? recordingSeekRate?.scope.observation ?? catalog?.observation
     // MMT has no TS service ID; its seek rate is reported for service 0.
@@ -3437,16 +3445,22 @@ public actor PlaybackSession {
       origin: info?.recordingStart ?? source?.recordingStart ?? .unobserved,
       anchor: anchor, rate: recordingSeekRate)
   }
-  public func seek(toElapsed requested: PlaybackTime, mode: RecordingSeekMode = .exact) async throws
-    -> SeekResult
+  public func seek(toElapsed requested: PlaybackTime, mode: RecordingSeekMode = .approximate)
+    async throws -> SeekResult
   {
-    if mode == .approximate {
+    switch mode {
+    case .approximate:
       _ = informationPublication()
       let plan = try ApproximateSeekPlanner.plan(
         toElapsed: requested,
         context: recordingSeekContext(information: currentRecordingSeekInformation))
       return try await performSeek(.byteOffset(plan.physicalOffset), requested: requested)
+    case .exact:
+      return try await seekExactly(toElapsed: requested)
     }
+  }
+
+  private func seekExactly(toElapsed requested: PlaybackTime) async throws -> SeekResult {
     guard source != nil, catalog != nil else { throw PlaybackFailure.invalidState }
     guard requested.valid, requested.timescale > 0, requested.value >= 0, requested.epoch == 0
     else { throw PlaybackFailure.invalidValue }
@@ -3465,14 +3479,18 @@ public actor PlaybackSession {
       let landed = try await performSeek(
         .estimatedMediaTime(
           target,
-          byteOffset: start.offset, readAllowance: start.readAllowance), requested: requested)
+          byteOffset: start.offset, readAllowance: start.readAllowance),
+        requested: requested)
       guard let retry = try lateMMTLandingRetry(landed, requested: requested) else { return landed }
       return try await performSeek(
         .estimatedMediaTime(
           target,
-          byteOffset: retry.offset, readAllowance: retry.readAllowance), requested: requested)
+          byteOffset: retry.offset, readAllowance: retry.readAllowance),
+        requested: requested)
     }
-    return try await performSeek(.mediaTime(PlaybackTime(media, epoch: 0)), requested: requested)
+    return try await performSeek(
+      .mediaTime(PlaybackTime(media, epoch: 0)),
+      requested: requested)
   }
   /// A byte-rate estimate is off by however much the rate varies, so a landing
   /// well after the time starts again that much earlier, from the new position.

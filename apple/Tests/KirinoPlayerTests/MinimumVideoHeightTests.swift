@@ -125,7 +125,7 @@ final class MinimumVideoHeightTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(
       output.displayedSample.flatMap(CMSampleBufferGetImageBuffer).map(CVPixelBufferGetHeight), 540)
     await session.pause()
-    _ = try await session.seek(toElapsed: PlaybackTime(value: 400, timescale: 1000))
+    _ = try await session.seek(toElapsed: PlaybackTime(value: 400, timescale: 1000), mode: .exact)
     inputAssertEqual(await session.minimumVideoHeight, 540)
     XCTAssertEqual(
       output.displayedSample.flatMap(CMSampleBufferGetImageBuffer).map(CVPixelBufferGetHeight), 540)

@@ -830,7 +830,9 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
     let session = PlaybackSession(
       output: AppleOutput(backend: backend), workerFactory: { workers.next() })
     _ = try await session.prepare(PlaybackSourceContext(.file(URL(fileURLWithPath: "/fixture"))))
-    let seeking = Task { try await session.seek(toElapsed: PlaybackTime(value: 4, timescale: 1)) }
+    let seeking = Task {
+      try await session.seek(toElapsed: PlaybackTime(value: 4, timescale: 1), mode: .exact)
+    }
     await fulfillment(of: [accepted], timeout: 1)
     let generation = await session.generation
     backend.autoComplete = false
@@ -906,7 +908,8 @@ final class AudioStagingTests: XCTestCase, @unchecked Sendable {
       if resume { try await session.play() }
       var completed = false
       let seeking = Task {
-        let result = try await session.seek(toElapsed: PlaybackTime(value: 4, timescale: 1))
+        let result = try await session.seek(
+          toElapsed: PlaybackTime(value: 4, timescale: 1), mode: .exact)
         completed = true
         return result
       }

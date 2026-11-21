@@ -95,7 +95,8 @@ import KirinoPlayer
     ]
     for (display, seekMode) in modes {
       _ = try await session.prepare(PlaybackSourceContext(.file(url)))
-      let nearEnd = try await session.seek(toElapsed: .init(value: 15, timescale: 1)).actual
+      let nearEnd = try await session.seek(toElapsed: .init(value: 15, timescale: 1), mode: .exact)
+        .actual
       model.recordingSeek.receive(nearEnd)
       model.recordingSeek.selectMode(display)
       model.recordingSeek.seekMode = seekMode
@@ -131,12 +132,12 @@ import KirinoPlayer
         earlier.state == .paused && shownEarlier < shownEnd && model.status.isEmpty,
         "−10 s must seek back from end: \(earlier.state), \(shownEarlier), \(model.status)")
       precondition(model.recordingSeek.seekMode == seekMode)
-      if seekMode == .exact || end.seekCapabilities.approximateElapsed != .available {
+      if seekMode == .exact || end.seekCapabilities.elapsed != .available {
         precondition(abs(shownEarlier - (shownEnd - 10)) < 1)
       }
       if seekMode == .exact {
         model.recordingSeek.receive(
-          try await session.seek(toElapsed: .init(value: 5, timescale: 1)).actual)
+          try await session.seek(toElapsed: .init(value: 5, timescale: 1), mode: .exact).actual)
         await model.skipRecording(seconds: -10)
         let nearStart = try requireElapsed(model)
         precondition(nearStart < 1, "−10 s near the start must land near zero")

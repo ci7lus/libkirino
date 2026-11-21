@@ -92,7 +92,7 @@ struct KirinoDVR : kirino::transport::PacketSink, kirino::dvr::TLVSink {
 
   void seal_future();
   void seal_history(KirinoDVRReason, uint64_t end);
-  void fail_history(KirinoDVRFailureDetail, uint64_t end);
+  void end_history(KirinoDVRFailureDetail, uint64_t end);
 };
 
 struct KirinoDVRBytes {

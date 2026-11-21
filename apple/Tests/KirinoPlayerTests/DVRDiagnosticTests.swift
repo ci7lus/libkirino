@@ -63,6 +63,40 @@ final class DVRDiagnosticTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(failures[0].context.status, status)
     XCTAssertNil(failures[1].context.status)
   }
+  func testCapacityHistoryIsNormalAndRejectedCatchUpKeepsResourceDetails() throws {
+    for (kind, unit) in [
+      (KIRINO_DVR_RESOURCE_INDEX, KIRINO_DVR_UNIT_COUNT),
+      (KIRINO_DVR_RESOURCE_INDEX, KIRINO_DVR_UNIT_BYTES),
+      (KIRINO_DVR_RESOURCE_TOTAL, KIRINO_DVR_UNIT_BYTES),
+    ] {
+      var native = historyAllocationFailureStatus()
+      native.reason = KIRINO_DVR_LIMIT
+      native.last_history_end.kind = KIRINO_DVR_HISTORY_CAPACITY_LIMIT
+      native.last_history_end.detail.native_status = KIRINO_LIMIT
+      native.last_history_end.detail.reason = KIRINO_DVR_LIMIT
+      native.last_history_end.detail.resource.kind = kind
+      native.last_history_end.detail.resource.unit = unit
+      let status = DVRStatus(
+        native: native, lifecycle: .receiving, captureActive: false, lastReceiveEnd: nil)
+      guard case .capacityLimit(let resource) = status.lastHistoryEnd?.cause else {
+        return XCTFail("Capacity must be distinct from a history failure")
+      }
+      XCTAssertEqual(resource, DVRResourceFailure(native.last_history_end.detail.resource))
+      let failure = DVRFailure.rejected(
+        DVRReason(KIRINO_DVR_LIMIT), operation: .returnToLive,
+        stage: .returnToLive, status: status)
+      XCTAssertEqual(failure.kind, .limit)
+      XCTAssertEqual(
+        failure.context.cause,
+        .native(status: Int32(KIRINO_LIMIT.rawValue), reason: DVRReason(KIRINO_DVR_LIMIT)))
+      XCTAssertEqual(failure.context.resource, resource)
+      XCTAssertEqual(failure.context.status, status)
+      let unrelated = DVRFailure.rejected(
+        .futureLimit, operation: .returnToLive, stage: .returnToLive, status: status)
+      XCTAssertNil(unrelated.context.resource)
+      XCTAssertEqual(unrelated.context.cause, .native(status: 0, reason: .futureLimit))
+    }
+  }
   func testRejectedDoesNotReuseUnrelatedHistoryFailure() {
     for mismatch in 0..<4 {
       var native = historyAllocationFailureStatus()

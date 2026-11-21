@@ -569,12 +569,24 @@ void fixed_window_discards_old_audio_completed_before_or_after_entry() {
     feed(video_mpu_with_audio(15));
     const auto sealed = dvr.status();
     CHECK_EQ(sealed.window.state, KIRINO_DVR_SEALED);
-    CHECK_EQ(sealed.last_history_end.kind, KIRINO_DVR_HISTORY_FAILURE);
+    CHECK_EQ(sealed.last_history_end.kind, KIRINO_DVR_HISTORY_CAPACITY_LIMIT);
     CHECK(sealed.last_history_end.detail.has_resource);
     CHECK_EQ(sealed.last_history_end.detail.resource.kind, KIRINO_DVR_RESOURCE_INDEX);
     CHECK_EQ(sealed.last_history_end.detail.resource.unit, KIRINO_DVR_UNIT_COUNT);
     CHECK_EQ(sealed.last_history_end.detail.resource.used, 8u);
     CHECK_EQ(sealed.last_history_end.detail.resource.limit, 8u);
+    CHECK_EQ(kirino_dvr_snapshot_view(committed.snapshot)->dvr_id, sealed.dvr_id);
+    auto source = kirino_dvr_reader_source(committed.reader);
+    uint8_t bytes[4096];
+    KirinoReadResult tail{};
+    uint64_t retained = 0;
+    do {
+      tail = source.read(source.context, bytes, sizeof bytes);
+      retained += tail.count;
+    } while (tail.status == KIRINO_OK);
+    CHECK_GT(retained, 0u);
+    CHECK_EQ(tail.status, KIRINO_END);
+    CHECK_EQ(tail.physical_offset, sealed.window.accepted_end);
     kirino_dvr_reader_release(committed.reader);
     kirino_dvr_snapshot_release(committed.snapshot);
   }
@@ -715,11 +727,10 @@ void parser_budget_failure_keeps_status_and_capture() {
   CHECK_EQ(status.transport, KIRINO_DVR_TRANSPORT_TLV);
   CHECK_EQ(status.reason, KIRINO_DVR_LIMIT);
   CHECK_EQ(status.window.state, KIRINO_DVR_SEALED);
-  CHECK_EQ(status.last_history_end.kind, KIRINO_DVR_HISTORY_FAILURE);
+  CHECK_EQ(status.last_history_end.kind, KIRINO_DVR_HISTORY_CAPACITY_LIMIT);
   CHECK(status.last_history_end.detail.has_resource);
   CHECK_EQ(status.last_history_end.detail.resource.kind, KIRINO_DVR_RESOURCE_TOTAL);
   CHECK(!status.finished);
-  // Input continues to be accepted after the history failure.
   dvr.feed(mmt_live_fixture::live_wire(1, 4), 3 * part);
   CHECK(!dvr.status().finished);
 }

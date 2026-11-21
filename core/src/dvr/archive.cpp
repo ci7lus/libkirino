@@ -121,13 +121,13 @@ template <class Observe> void KirinoDVR::retain(std::span<const uint8_t> bytes, 
     store->append(bytes, offset);
     observe(offset);
   } catch (const kirino::dvr::ResourceError &error) {
-    fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, error), offset);
+    end_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, error), offset);
     return;
   } catch (const kirino::api::Error &error) {
-    fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, error), offset);
+    end_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, error), offset);
     return;
   } catch (const std::bad_alloc &) {
-    fail_history(
+    end_history(
         kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, kirino::api::Error{KIRINO_NO_MEMORY}),
         offset);
     return;
@@ -156,11 +156,11 @@ template <class Gap> static void history_gap(KirinoDVR &d, Gap &&gap) {
   try {
     gap(d.store->end());
   } catch (const kirino::dvr::ResourceError &error) {
-    d.fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_GAP, error), d.store->end());
+    d.end_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_GAP, error), d.store->end());
   } catch (const kirino::api::Error &error) {
-    d.fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_GAP, error), d.store->end());
+    d.end_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_GAP, error), d.store->end());
   } catch (const std::bad_alloc &) {
-    d.fail_history(
+    d.end_history(
         kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_GAP, kirino::api::Error{KIRINO_NO_MEMORY}),
         d.store->end());
   }
@@ -248,9 +248,9 @@ void KirinoDVR::identify(KirinoDVRTransport kind) {
     tlv_framer = std::make_unique<kirino::dvr::TLVFramer>();
     index = std::move(next);
   } catch (const kirino::dvr::ResourceError &error) {
-    fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, error), received_end);
+    end_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, error), received_end);
   } catch (const kirino::api::Error &error) {
-    fail_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, error), received_end);
+    end_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, error), received_end);
   }
 }
 
@@ -328,12 +328,20 @@ void KirinoDVR::seal_future() {
                       {}};
 }
 
-void KirinoDVR::fail_history(KirinoDVRFailureDetail detail, uint64_t end) {
+void KirinoDVR::end_history(KirinoDVRFailureDetail detail, uint64_t end) {
   auto why = detail.native_status == KIRINO_LIMIT ? KIRINO_DVR_LIMIT : KIRINO_DVR_HISTORY_FAILED;
   detail.has_reason = true;
   detail.reason = why;
-  last_history_end = {KIRINO_DVR_HISTORY_FAILURE,          id,  reception_id, connection_revision,
-                      last_history_end.event_revision + 1, end, detail};
+  auto capacity = detail.native_status == KIRINO_LIMIT && detail.has_resource &&
+                  (detail.resource.kind == KIRINO_DVR_RESOURCE_INDEX ||
+                   detail.resource.kind == KIRINO_DVR_RESOURCE_TOTAL);
+  last_history_end = {capacity ? KIRINO_DVR_HISTORY_CAPACITY_LIMIT : KIRINO_DVR_HISTORY_FAILURE,
+                      id,
+                      reception_id,
+                      connection_revision,
+                      last_history_end.event_revision + 1,
+                      end,
+                      detail};
   seal_history(why, end);
 }
 

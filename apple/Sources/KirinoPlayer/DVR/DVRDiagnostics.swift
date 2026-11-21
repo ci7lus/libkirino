@@ -127,6 +127,7 @@ public struct DVRNativeFailure: Sendable, Equatable {
 public struct DVRHistoryEnd: Sendable, Equatable {
   public enum Cause: Sendable, Equatable {
     case futureLimit
+    case capacityLimit(DVRResourceFailure)
     case failure(DVRNativeFailure)
   }
   public let dvrID, receptionID, connectionRevision, revision, offset: UInt64
@@ -138,8 +139,11 @@ public struct DVRHistoryEnd: Sendable, Equatable {
     connectionRevision = value.connection_revision
     revision = value.event_revision
     offset = value.offset
-    cause =
-      value.kind == KIRINO_DVR_HISTORY_FUTURE_LIMIT ? .futureLimit : .failure(.init(value.detail))
+    switch value.kind {
+    case KIRINO_DVR_HISTORY_FUTURE_LIMIT: cause = .futureLimit
+    case KIRINO_DVR_HISTORY_CAPACITY_LIMIT: cause = .capacityLimit(.init(value.detail.resource))
+    default: cause = .failure(.init(value.detail))
+    }
   }
 }
 public struct DVRReceiveEnd: Sendable, Equatable {
@@ -319,9 +323,14 @@ public struct DVRFailure: Error, Sendable, Equatable {
       }
     var failureStatus = nativeStatus
     var resource: DVRResourceFailure?
-    if case .failure(let detail) = matchingHistory?.cause, detail.reason == reason {
+    switch matchingHistory?.cause {
+    case .capacityLimit(let capacity) where reason == DVRReason(KIRINO_DVR_LIMIT):
+      failureStatus = Int32(KIRINO_LIMIT.rawValue)
+      resource = capacity
+    case .failure(let detail) where detail.reason == reason:
       failureStatus = detail.nativeStatus
       resource = detail.resource
+    default: break
     }
     return .init(
       context: .init(

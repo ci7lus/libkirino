@@ -226,7 +226,7 @@ final class MMTDVRPlaybackTests: XCTestCase, @unchecked Sendable {
   }
 
   func testLiveMMTBufferingEntersSeeksAndReturnsToLive() async throws {
-    let data = try Self.capture(96 << 20)
+    let data = try Self.capture(96 << 20, fixture: "bs4k-hlg.mmts")
     let split = 1 << 20
     let server = try HTTPFixtureServer(.persistent, body: Data(data.prefix(split)))
     defer { server.stop() }
@@ -261,7 +261,11 @@ final class MMTDVRPlaybackTests: XCTestCase, @unchecked Sendable {
     // The history identifies TLV and indexes playable ranges.
     let deadline = ContinuousClock.now + .seconds(20)
     var history = try await dvr.snapshot()
-    while history.ranges.isEmpty, ContinuousClock.now < deadline {
+    while history.ranges.first.map({
+      CMTimeSubtract($0.end.time.cmTime, $0.begin.time.cmTime).seconds > 2
+    }) != true,
+      ContinuousClock.now < deadline
+    {
       try await Task.sleep(for: .milliseconds(50))
       history = try await dvr.snapshot()
     }
@@ -299,6 +303,14 @@ final class MMTDVRPlaybackTests: XCTestCase, @unchecked Sendable {
     // A history seek resumes playback.
     await waitForVideo(session, beyond: frames)
     inputAssertTrue(await session.observation().videoFrames > frames)
+
+    let retained = try await dvr.snapshot()
+    let earliest = try XCTUnwrap(retained.ranges.first).begin
+    let firstSeek = try await session.seekDVR(to: earliest)
+    XCTAssertEqual(firstSeek.requested, earliest)
+    XCTAssertGreaterThanOrEqual(
+      CMTimeCompare(firstSeek.actual.time.cmTime, earliest.time.cmTime), 0)
+    _ = try await session.seekDVR(to: firstSeek.actual)
 
     // Return to live on the same connection while input continues.
     let returned = try await session.returnToLive()

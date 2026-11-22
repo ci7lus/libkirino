@@ -609,8 +609,11 @@ if(BUILD_TESTING)
   target_link_libraries(tlv_dvr_tests PRIVATE kirino_core kirino_analysis)
   add_test(NAME tlv_dvr COMMAND tlv_dvr_tests)
   add_test(NAME tlv_dvr_local COMMAND tlv_dvr_tests --local)
+  add_test(NAME tlv_dvr_first_access_local COMMAND tlv_dvr_tests --local-first-access)
+  add_test(NAME tlv_dvr_first_access_trimmed_local COMMAND tlv_dvr_tests --local-first-access-trimmed)
   set_tests_properties(tlv_dvr PROPERTIES TIMEOUT 60)
-  set_tests_properties(tlv_dvr_local PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+  set_tests_properties(tlv_dvr_local tlv_dvr_first_access_local tlv_dvr_first_access_trimmed_local
+    PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
   add_executable(mmt_index_admission_tests tests/core/mmt_index_admission_tests.cpp core/src/mmt/index.cpp)
   target_include_directories(mmt_index_admission_tests PRIVATE tests/support core/src)
   target_link_libraries(mmt_index_admission_tests PRIVATE kirino_core kirino_analysis FFmpeg::avutil)
@@ -777,7 +780,8 @@ if(BUILD_TESTING)
   set_tests_properties(input PROPERTIES TIMEOUT 15)
   add_test(NAME probe_driver COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/probes/test_check_driver.py")
   add_test(NAME probe_decode COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/check.py" probe --case decode --build-dir "${CMAKE_CURRENT_BINARY_DIR}")
-  set_tests_properties(decode mmt_decode probe_decode tlv_dvr_local tlv_recording_local
+  set_tests_properties(decode mmt_decode probe_decode tlv_dvr_local tlv_dvr_first_access_local
+    tlv_dvr_first_access_trimmed_local tlv_recording_local
     PROPERTIES LABELS acceptance)
   add_executable(media_probe tests/probes/media_probe.cpp)
   target_link_libraries(media_probe PRIVATE FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil FFmpeg::avfilter aribcaption::aribcaption)

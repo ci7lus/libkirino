@@ -15,6 +15,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <tuple>
 
 namespace {
 using Bytes = std::vector<uint8_t>;
@@ -309,6 +310,62 @@ KirinoDVRSourcePosition presented(KirinoDVR *d, const TLVIndex::Point &p) {
   proof.has_timeline_origin = true;
   proof.timeline_origin_us = *d->tlv_index()->timeline_origin();
   return proof;
+}
+
+void first_access_position_accepts_only_same_acquisition_rounding() {
+  DVR dvr(limits(64 * 1024, 0));
+  dvr.feed(mmt_live_fixture::live_wire(3), 0);
+  const auto point = dvr.d->tlv_index()->points().front();
+  CHECK(point.playback_accessible());
+  CHECK(point.bootstrap);
+  auto proof = presented(dvr.d, point);
+  proof.raw_observation.source = kirino_source_identity_id(kirino_dvr_identity(dvr.d));
+  const auto resolve = [&](KirinoDVRSourcePosition value) {
+    KirinoDVRPositionResult result{};
+    CHECK_EQ(kirino_dvr_resolve_source_position(dvr.d, &value, &result, nullptr), KIRINO_OK);
+    return result;
+  };
+  for (const auto [scale, delta, available] : {std::tuple{180000, -1, true},
+                                               {180000, 1, true},
+                                               {180000, -2, false},
+                                               {1000000, -6, true},
+                                               {1000000, -7, false}}) {
+    auto rounded = proof;
+    rounded.tlv_time = {delta, scale, point.epoch, true};
+    auto result = resolve(rounded);
+    std::cerr << "tlv_dvr first access rounding: delta=" << delta << '/' << scale
+              << " reason=" << result.reason << '\n';
+    CHECK_EQ(result.reason, available ? KIRINO_DVR_AVAILABLE : KIRINO_DVR_POSITION_UNAVAILABLE);
+    if (!available)
+      continue;
+    CHECK_EQ(result.position.tlv.tlv_offset, point.begin);
+    CHECK(same_time(time_of(result.position), delta < 0 ? point.time() : rounded.tlv_time));
+    KirinoDVRReaderResult reader{};
+    CHECK_EQ(kirino_dvr_reader_create(dvr.d, &result.position, &reader, nullptr), KIRINO_OK);
+    CHECK_EQ(reader.reason, KIRINO_DVR_AVAILABLE);
+    kirino_dvr_reader_release(reader.reader);
+  }
+  auto early = proof;
+  --early.tlv_time.value;
+  auto neighbor = early;
+  ++neighbor.tlv_raw_offset;
+  CHECK_EQ(resolve(neighbor).reason, KIRINO_DVR_POSITION_UNAVAILABLE);
+  auto raw = early;
+  raw.raw_observation.source = raw_source;
+  CHECK_EQ(resolve(raw).reason, KIRINO_DVR_POSITION_UNAVAILABLE);
+  auto other_origin = early;
+  ++other_origin.timeline_origin_us;
+  CHECK_EQ(resolve(other_origin).reason, KIRINO_DVR_POSITION_UNAVAILABLE);
+  auto stale = early;
+  ++stale.connection_revision;
+  CHECK_EQ(resolve(stale).reason, KIRINO_DVR_STALE_IDENTITY);
+  auto missing_epoch = early;
+  missing_epoch.raw_observation.acquisition_epoch = 0;
+  CHECK_EQ(resolve(missing_epoch).reason, KIRINO_DVR_STALE_IDENTITY);
+  dvr.d->tlv_index()->trim(*point.bootstrap + 1);
+  CHECK_EQ(resolve(early).reason, KIRINO_DVR_POSITION_UNAVAILABLE);
+  dvr.d->tlv_index()->trim(point.begin + 1);
+  CHECK_EQ(resolve(early).reason, KIRINO_DVR_POSITION_UNAVAILABLE);
 }
 
 void presented_position_enters_seals_and_returns_to_live() {
@@ -737,9 +794,14 @@ void parser_budget_failure_keeps_status_and_capture() {
 }
 
 // Optional: a local BS 4K/8K capture. Absent fixtures are reported, not passed.
-bool local_capture_restarts_with_a_new_parser() {
+bool local_capture_restarts_with_a_new_parser(bool resolve_first_access = false,
+                                              bool trim_history = false) {
   bool any = false;
-  for (const char *name : {"bs4k-sdr.mmts", "bs8k-multichannel.mmts"}) {
+  const auto names = trim_history ? std::vector<const char *>{"bs4k-hlg.mmts"}
+                     : resolve_first_access
+                         ? std::vector<const char *>{"bs4k-hlg.mmts", "bs8k-multichannel.mmts"}
+                         : std::vector<const char *>{"bs4k-sdr.mmts", "bs8k-multichannel.mmts"};
+  for (const char *name : names) {
     const auto path = std::filesystem::path(KIRINO_TEST_ROOT) / ".local/fixtures" / name;
     if (!std::filesystem::exists(path)) {
       std::cerr << "tlv_dvr: local fixture " << name << " unavailable (not run)\n";
@@ -751,7 +813,7 @@ bool local_capture_restarts_with_a_new_parser() {
     Bytes wire(bytes);
     file.read(reinterpret_cast<char *>(wire.data()), std::streamsize(bytes));
     wire.resize(size_t(file.gcount()));
-    auto l = limits(64 * 1024 * 1024, 0);
+    auto l = limits((trim_history ? 8 : 64) * 1024 * 1024, 0);
     l.max_index_entries = 8192;
     l.max_index_bytes = 2 * 1024 * 1024;
     DVR dvr(l);
@@ -783,7 +845,10 @@ bool local_capture_restarts_with_a_new_parser() {
     };
     KirinoTime middle{(milliseconds(begin) + milliseconds(end)) / 2, 1000, 0, true};
     KirinoDVRPosition position{};
-    CHECK_EQ(kirino_dvr_position(snapshot.s, 0, middle, &position, nullptr), KIRINO_OK);
+    if (resolve_first_access)
+      position = range.begin;
+    else
+      CHECK_EQ(kirino_dvr_position(snapshot.s, 0, middle, &position, nullptr), KIRINO_OK);
     KirinoDVRReaderResult reader{};
     CHECK_EQ(kirino_dvr_reader_create(dvr.d, &position, &reader, nullptr), KIRINO_OK);
     CHECK_EQ(reader.reason, KIRINO_DVR_AVAILABLE);
@@ -800,6 +865,26 @@ bool local_capture_restarts_with_a_new_parser() {
               << video->pts.timescale << " index pts=" << reader.access_point.tlv.pts << '/'
               << reader.access_point.timescale << '\n';
     CHECK(within_origin_rounding(video->pts, time_of(reader.access_point)));
+    if (resolve_first_access) {
+      KirinoDVRSourcePosition proof{};
+      proof.reception_id = reception;
+      proof.connection_revision = revision;
+      proof.raw_observation = {kirino_source_identity_id(kirino_dvr_identity(dvr.d)), 1};
+      proof.transport = KIRINO_DVR_TRANSPORT_TLV;
+      proof.tlv_time = video->pts;
+      proof.tlv_raw_offset = video->begin;
+      proof.has_timeline_origin = reader.clock.tlv.has_timeline_origin;
+      proof.timeline_origin_us = reader.clock.tlv.timeline_origin_us;
+      KirinoDVRPositionResult resolved{};
+      CHECK_EQ(kirino_dvr_resolve_source_position(dvr.d, &proof, &resolved, nullptr), KIRINO_OK);
+      std::cerr << "tlv_dvr first access: " << name << " physical=" << video->begin
+                << " indexed_physical=" << range.begin.tlv.tlv_offset
+                << " actual=" << video->pts.value << '/' << video->pts.timescale
+                << " retained_begin=" << snapshot.view().retained_begin
+                << " range_begin=" << range.begin.tlv.pts << '/' << range.begin.timescale
+                << " resolve_reason=" << resolved.reason << '\n';
+      CHECK_EQ(resolved.reason, KIRINO_DVR_AVAILABLE);
+    }
   }
   if (!any)
     std::cerr << "tlv_dvr: local capture check not run\n";
@@ -865,6 +950,10 @@ void check_fixed_window_tlv_index_capacity(uint32_t count, uint64_t index_bytes,
 
 int main(int argc, char **argv) {
   try {
+    if (argc > 1 && std::string_view(argv[1]) == "--local-first-access-trimmed")
+      return local_capture_restarts_with_a_new_parser(true, true) ? 0 : 77;
+    if (argc > 1 && std::string_view(argv[1]) == "--local-first-access")
+      return local_capture_restarts_with_a_new_parser(true) ? 0 : 77;
     if (argc > 1 && std::string_view(argv[1]) == "--local")
       return local_capture_restarts_with_a_new_parser() ? 0 : 77;
     check_fixed_window_tlv_index_capacity(9000, 2 * 1024 * 1024,
@@ -875,6 +964,7 @@ int main(int argc, char **argv) {
     reader_rejects_a_foreign_ts_binding_and_ts_rejects_tlv();
     past_window_wraps_and_evicts_slow_readers();
     lost_bootstrap_is_not_playable();
+    first_access_position_accepts_only_same_acquisition_rounding();
     presented_position_enters_seals_and_returns_to_live();
     catch_up_at_the_edge_returns_to_rolling();
     fixed_window_releases_older_index_capacity_for_catch_up();
@@ -884,7 +974,7 @@ int main(int argc, char **argv) {
     damaged_bytes_start_a_new_timeline();
     disabled_history_and_ts_jobs_are_explicit();
     parser_budget_failure_keeps_status_and_capture();
-    std::cerr << "tlv_dvr: 16 passed\n";
+    std::cerr << "tlv_dvr: 17 passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

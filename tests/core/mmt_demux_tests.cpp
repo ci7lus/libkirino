@@ -650,6 +650,70 @@ static void public_preparation_deadline_includes_classification() {
   CHECK(elapsed < std::chrono::milliseconds(350));
 }
 
+static void complete_bitrate_survives_mmt_end_of_input() {
+  using input_test::Bytes;
+  Bytes descriptors;
+  mmt_fixture::descriptor(descriptors, 0x8011, {0, 0});
+  for (uint32_t sequence = 1; sequence <= 3; ++sequence)
+    mmt_fixture::timing_descriptors(descriptors, sequence, 180000, 1, (100ULL + sequence) << 32U);
+  Bytes body{0xfc, 2, 0, 101, 0, 0, 1};
+  mmt_fixture::asset(body, 0xf300, "hev1", descriptors);
+  Bytes mpt{0x20, 8};
+  mmt_fixture::append_u16(mpt, body.size());
+  input_test::append(mpt, body);
+
+  auto wire = mmt_evidence_fixture::compressed(
+      1, 0x60,
+      mmt_fixture::signalling_mmtp(1, 0, mmt_package_fixture::package_list(1, {{101, 0x8000}}), 0),
+      1);
+  input_test::append(
+      wire, mmt_evidence_fixture::compressed(
+                1, 0x61, mmt_fixture::signalling_mmtp(1, 0, mmt_package_fixture::pa(mpt), 0x8000)));
+  for (uint32_t sequence = 1; sequence <= 3; ++sequence) {
+    const Bytes nal{0, 0, 0, 3, 0x26, 0x01, 0xac};
+    input_test::append(wire,
+                       mmt_evidence_fixture::compressed(
+                           1, 0x61,
+                           mmt_fixture::mmtp_packet(0xf300, sequence, 100U << 16U, true,
+                                                    mmt_fixture::mpu_payload(sequence, nal))));
+  }
+  for (unsigned index = 0; index < 256; ++index)
+    input_test::pad_tlv(wire);
+  fixture::MemorySource memory(std::move(wire));
+  auto source = memory.source();
+  KirinoDemuxConfig config{};
+  config.observe_track_bitrates = true;
+  config.max_recovery_bytes = 1024;
+  KirinoDemux *raw = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+  const std::unique_ptr<KirinoDemux, decltype(&kirino_demux_destroy)> demux(raw,
+                                                                            kirino_demux_destroy);
+  KirinoTrackBitrate before_end{};
+  unsigned count = 0;
+  for (;;) {
+    KirinoPacket *packet = nullptr;
+    const auto status = kirino_demux_next(raw, &packet);
+    if (status == KIRINO_END)
+      break;
+    CHECK_EQ(status, KIRINO_OK);
+    CHECK(++count <= 3);
+    kirino_packet_release(packet);
+    (void)kirino_demux_track_bitrates(raw, &before_end, 1);
+  }
+  CHECK_EQ(count, 3u);
+  CHECK_GT(before_end.payload_bytes, 0u);
+  KirinoTrackBitrate after_end{};
+  CHECK_EQ(kirino_demux_track_bitrates(raw, &after_end, 1), 1u);
+  CHECK_EQ(after_end.bits_per_second, before_end.bits_per_second);
+  CHECK_EQ(after_end.end_us, before_end.end_us);
+
+  KirinoByteSeekResult seek{};
+  CHECK_EQ(kirino_demux_seek_byte(raw, memory.bytes.size(), &seek), KIRINO_INVALID_DATA);
+  CHECK_EQ(kirino_demux_track_bitrates(raw, nullptr, 0), 1u);
+  CHECK_EQ(kirino_demux_seek_byte(raw, memory.bytes.size() - 1, &seek), KIRINO_END);
+  CHECK_EQ(kirino_demux_track_bitrates(raw, nullptr, 0), 0u);
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc > 1) {
@@ -659,6 +723,7 @@ int main(int argc, char **argv) {
         public_dispatch_rejects_ts_dvr_binding();
       return 0;
     }
+    complete_bitrate_survives_mmt_end_of_input();
     actual_media_clock_binding_retains_distinct_observation_scopes();
     classified_prefix_is_replayed_and_packets_survive_backend();
     mmt_compressed_admission_precedes_sample_reservation();

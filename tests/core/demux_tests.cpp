@@ -801,8 +801,50 @@ void late_tot_survives_probe_rewind() {
   CHECK(v.estimated_utc.valid);
 }
 
+void compressed_track_bitrates_are_opt_in_and_seek_scoped() {
+  for (bool enabled : {false, true}) {
+    fixture::MemorySource memory(fixture::multiplex(false));
+    auto source = memory.source();
+    KirinoDemuxConfig config{};
+    config.observe_track_bitrates = enabled;
+    config.selection = {KIRINO_SERVICE_TS, {.ts_service_id = 100}};
+    KirinoDemux *raw = nullptr;
+    CHECK_EQ(kirino_demux_open(&source, &config, &raw), KIRINO_OK);
+    Demux demux(raw, kirino_demux_destroy);
+    CHECK_EQ(kirino_demux_track_bitrates(raw, nullptr, 0), 0u);
+    bool observed = false;
+    for (;;) {
+      KirinoPacket *p = nullptr;
+      const auto status = kirino_demux_next(raw, &p);
+      Packet packet(p, kirino_packet_release);
+      if (status == KIRINO_END)
+        break;
+      CHECK_EQ(status, KIRINO_OK);
+      KirinoTrackBitrate rates[KIRINO_MAX_TRACK_BITRATES]{};
+      const auto count = kirino_demux_track_bitrates(raw, rates, KIRINO_MAX_TRACK_BITRATES);
+      CHECK_EQ(count, kirino_demux_track_bitrates(raw, nullptr, 0));
+      if (!enabled)
+        CHECK_EQ(count, 0u);
+      for (size_t i = 0; i < count; ++i) {
+        CHECK_GT(rates[i].payload_bytes, 0u);
+        CHECK_GT(rates[i].bits_per_second, 0.0);
+        CHECK_GT(rates[i].configuration_revision, 0u);
+        CHECK(rates[i].end_us - rates[i].begin_us >= 1000000);
+        observed = true;
+      }
+      if (observed)
+        break;
+    }
+    CHECK_EQ(observed, enabled);
+    KirinoTime actual{};
+    CHECK_EQ(kirino_demux_seek(raw, {0, 1000000, 0, true}, &actual), KIRINO_OK);
+    CHECK_EQ(kirino_demux_track_bitrates(raw, nullptr, 0), 0u);
+  }
+}
+
 int main() {
   try {
+    compressed_track_bitrates_are_opt_in_and_seek_scoped();
     for (auto size : {188, 192, 204})
       packaging(size, false);
     packaging(188, true);

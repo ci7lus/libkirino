@@ -155,6 +155,7 @@ int KirinoDecoder::resource_failure(int native, KirinoDecodeReason reason) {
 
 KirinoStatus KirinoDecoder::recover_storage_failure() {
   avcodec_flush_buffers(context);
+  decoded_format.reset();
   next_pts = {};
   if (failure.reason == KIRINO_DECODE_RESOURCE_LIMIT)
     return KIRINO_LIMIT;

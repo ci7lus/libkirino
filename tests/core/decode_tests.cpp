@@ -619,7 +619,65 @@ static void default_video_total_is_finite() {
   CHECK(refused);
 }
 
+static void observe_decoded_format(KirinoDecodePath path, KirinoVideoDecodeMode mode) {
+  fixture::MemorySource memory(load("avc-stereo"));
+  auto source = memory.source();
+  KirinoDemux *raw_demux = nullptr;
+  CHECK_EQ(kirino_demux_open(&source, nullptr, &raw_demux), KIRINO_OK);
+  Demux demux(raw_demux, kirino_demux_destroy);
+  Decoder decoder(nullptr, kirino_decoder_destroy);
+  KirinoDecodedTrackFormat format{};
+  bool received = false;
+  for (size_t i = 0; i < 128 && !received; ++i) {
+    KirinoPacket *raw = nullptr;
+    CHECK_EQ(kirino_demux_next(demux.get(), &raw), KIRINO_OK);
+    Packet packet(raw, kirino_packet_release);
+    const auto &run = *kirino_packet_run(raw);
+    if (run.track.kind != KIRINO_MEDIA_VIDEO)
+      continue;
+    if (!decoder) {
+      KirinoDecodeConfig config{};
+      config.epoch = run.epoch;
+      config.video_path = path;
+      KirinoDecoder *handle = nullptr;
+      CHECK_EQ(kirino_decoder_create(&run.track, &config, &handle, nullptr), KIRINO_OK);
+      decoder.reset(handle);
+      CHECK_EQ(kirino_decoder_format(decoder.get(), &format), KIRINO_AGAIN);
+    }
+    CHECK_EQ(kirino_decoder_send(decoder.get(), raw), KIRINO_OK);
+    KirinoFrame *decoded = nullptr;
+    if (const auto status = kirino_decoder_receive(decoder.get(), &decoded); status == KIRINO_AGAIN)
+      continue;
+    else
+      CHECK_EQ(status, KIRINO_OK);
+    Frame frame(decoded, kirino_frame_release);
+    CHECK_EQ(kirino_decoder_format(decoder.get(), &format), KIRINO_OK);
+    CHECK_EQ(format.track.value, run.track.id.value);
+    CHECK_EQ(format.configuration_revision, run.track.configuration_revision);
+    CHECK_EQ(format.format_id, kirino_frame_view(decoded)->format_id);
+    CHECK_EQ(format.nominal_frame_rate.numerator, 25);
+    CHECK_EQ(format.nominal_frame_rate.denominator, 1);
+    CHECK_EQ(format.codec_metadata.evidence, KIRINO_EVIDENCE_DECODED);
+    CHECK_EQ(std::string(format.codec_metadata.profile_name), std::string("High"));
+    CHECK_EQ(format.codec_metadata.level_major, 1);
+    CHECK_EQ(format.codec_metadata.level_minor, 3);
+    CHECK_EQ(format.bit_depth, 8);
+    CHECK_EQ(format.field_order, KIRINO_FIELD_PROGRESSIVE);
+    CHECK_EQ(format.video_decode_mode, mode);
+    received = true;
+  }
+  CHECK(received);
+  kirino_decoder_reset(decoder.get(), format.epoch + 1);
+  CHECK_EQ(kirino_decoder_format(decoder.get(), &format), KIRINO_AGAIN);
+  CHECK_EQ(format.track.value, 0u);
+}
+
+static void decoded_format_is_scoped_to_a_successful_receive() {
+  observe_decoded_format(KIRINO_DECODE_SOFTWARE, KIRINO_VIDEO_DECODE_SOFTWARE);
+}
+
 static void explicit_hardware() {
+  observe_decoded_format(KIRINO_DECODE_REQUIRE_HARDWARE, KIRINO_VIDEO_DECODE_HARDWARE);
   KirinoDecodeConfig config{};
   config.video_path = KIRINO_DECODE_REQUIRE_HARDWARE;
   auto hw = decode(load("avc-stereo"), config);
@@ -729,6 +787,8 @@ int main(int argc, char **argv) {
            {"codec_drain_fault_cycle_is_finite", codec_drain_fault_cycle_is_finite},
            {"damaged_h264_preserves_references", damaged_h264_preserves_references},
            {"default_video_total_is_finite", default_video_total_is_finite},
+           {"decoded_format_is_scoped_to_a_successful_receive",
+            decoded_format_is_scoped_to_a_successful_receive},
            {"explicit_hardware", explicit_hardware},
            {"mpeg2_decodes_in_software", mpeg2_decodes_in_software},
            {"audio_gap_and_damage", audio_gap_and_damage},

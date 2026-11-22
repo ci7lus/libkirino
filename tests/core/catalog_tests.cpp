@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "aac_catalog_fixture.hpp"
+#include "catalog/codec_metadata.hpp"
 #include "decoder_entry_probe.h"
 #include "demux/demux_internal.hpp"
 #include "kirino/decode.h"
@@ -409,6 +410,14 @@ static void headers_without_decoding() {
       if (t.kind == KIRINO_MEDIA_VIDEO) {
         CHECK_GT(t.video.width, 0);
         CHECK_EQ(t.video.dimensions_evidence, KIRINO_EVIDENCE_HEADER);
+        CHECK_GT(t.video.nominal_frame_rate.numerator, 0);
+        CHECK_GT(t.video.nominal_frame_rate.denominator, 0);
+        CHECK_EQ(t.video.nominal_frame_rate.evidence, KIRINO_EVIDENCE_HEADER);
+        if (t.codec == KIRINO_CODEC_H264) {
+          CHECK(t.codec_metadata.has_profile);
+          CHECK(t.codec_metadata.has_level);
+          CHECK(t.codec_metadata.profile_name != nullptr);
+        }
       }
       if (t.kind == KIRINO_MEDIA_AUDIO) {
         CHECK_GT(t.audio.channels, 0);
@@ -733,7 +742,34 @@ static void selection_rules() {
   CHECK_EQ(select({}, true, 7).value, 2);
 }
 
+static void codec_metadata_values() {
+  using kirino::catalog::codec_metadata;
+  using kirino::catalog::frame_rate;
+  auto unknown = codec_metadata(AV_CODEC_ID_NONE, AV_PROFILE_UNKNOWN, AV_LEVEL_UNKNOWN,
+                                KIRINO_EVIDENCE_HEADER);
+  CHECK(!unknown.has_profile && !unknown.has_level);
+  CHECK_EQ(unknown.evidence, KIRINO_EVIDENCE_UNKNOWN);
+  auto avc = codec_metadata(AV_CODEC_ID_H264, AV_PROFILE_H264_HIGH, 41, KIRINO_EVIDENCE_HEADER);
+  CHECK(avc.has_profile && avc.has_level);
+  CHECK_EQ(avc.level_major, 4);
+  CHECK_EQ(avc.level_minor, 1);
+  auto hevc =
+      codec_metadata(AV_CODEC_ID_HEVC, AV_PROFILE_HEVC_MAIN_10, 153, KIRINO_EVIDENCE_DECODED);
+  CHECK_EQ(hevc.level_major, 5);
+  CHECK_EQ(hevc.level_minor, 1);
+  auto low = codec_metadata(AV_CODEC_ID_H264, AV_PROFILE_UNKNOWN, 9, KIRINO_EVIDENCE_HEADER);
+  CHECK_EQ(std::string(low.level_name), "1b");
+  auto mpeg =
+      codec_metadata(AV_CODEC_ID_MPEG2VIDEO, AV_PROFILE_MPEG2_MAIN, 8, KIRINO_EVIDENCE_BACKEND);
+  CHECK_EQ(std::string(mpeg.level_name), "Main");
+  auto rate = frame_rate({60000, 2002}, KIRINO_EVIDENCE_HEADER);
+  CHECK_EQ(rate.numerator, 30000);
+  CHECK_EQ(rate.denominator, 1001);
+  CHECK_EQ(frame_rate({0, 1}, KIRINO_EVIDENCE_HEADER).evidence, KIRINO_EVIDENCE_UNKNOWN);
+}
+
 int main() {
+  codec_metadata_values();
   try {
     selection_rules();
     dual_mono_pce_headers();

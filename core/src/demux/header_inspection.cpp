@@ -14,6 +14,11 @@ void clear_metadata(AVCodecParameters &p) {
   p.color_space = AVCOL_SPC_UNSPECIFIED;
   p.color_range = AVCOL_RANGE_UNSPECIFIED;
   p.format = -1;
+  if (p.codec_type == AVMEDIA_TYPE_VIDEO || p.codec_type == AVMEDIA_TYPE_AUDIO) {
+    p.profile = AV_PROFILE_UNKNOWN;
+    p.level = AV_LEVEL_UNKNOWN;
+    p.framerate = {0, 1};
+  }
   av_channel_layout_uninit(&p.ch_layout);
 }
 
@@ -86,6 +91,12 @@ KirinoStatus KirinoDemux::read_header_packet() {
     clear_metadata(p);
   if (catalog_inspection)
     observe_header_audio(*packet);
+  if (p.codec_id == AV_CODEC_ID_AAC &&
+      kirino::demux::inspect_adts({packet->data, size_t(packet->size)})) {
+    const auto profile = packet->data[2] >> 6;
+    const bool mpeg2 = packet->data[1] & 0x08;
+    p.profile = mpeg2 && profile == 3 ? AV_PROFILE_UNKNOWN : profile;
+  }
   if ((p.codec_id == AV_CODEC_ID_H264 || p.codec_id == AV_CODEC_ID_HEVC ||
        p.codec_id == AV_CODEC_ID_MPEG2VIDEO) &&
       packet->size <= 1024 * 1024) {

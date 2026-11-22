@@ -15,6 +15,19 @@ typedef enum {
   KIRINO_EVIDENCE_DECODED
 } KirinoMetadataEvidence;
 
+typedef struct {
+  int32_t numerator, denominator;
+  KirinoMetadataEvidence evidence;
+} KirinoFrameRateMetadata;
+
+typedef struct {
+  KirinoMetadataEvidence evidence;
+  const char *profile_name, *level_name; /* Borrowed static strings, or NULL. */
+  int32_t profile_id, level_id;
+  uint8_t level_major, level_minor;
+  bool has_profile, has_level;
+} KirinoCodecMetadata;
+
 typedef enum {
   KIRINO_CAPABILITY_UNKNOWN,
   KIRINO_CAPABILITY_PENDING,
@@ -65,6 +78,7 @@ typedef struct {
 
 typedef struct {
   int32_t width, height, sar_num, sar_den;
+  KirinoFrameRateMetadata nominal_frame_rate;
   uint16_t color_primaries, transfer_characteristics, matrix_coefficients;
   uint8_t color_range; /* 0 unknown, 1 limited, 2 full. */
   KirinoMetadataEvidence dimensions_evidence, sar_evidence, color_evidence;
@@ -76,6 +90,7 @@ typedef struct {
   KirinoServiceID service;
   KirinoMediaKind kind;
   KirinoCodec codec;
+  KirinoCodecMetadata codec_metadata;
   bool has_component_tag;
   uint16_t component_tag;
   KirinoCaptionPlane caption_plane;

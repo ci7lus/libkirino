@@ -8,6 +8,6 @@ extern "C" {
 }
 
 namespace kirino::catalog {
-std::array<int64_t, 17> stream_shape(const AVStream &);
+std::array<int64_t, 21> stream_shape(const AVStream &);
 void enrich(KirinoMediaTrackView &, const AVCodecParameters &, KirinoMetadataEvidence);
 } // namespace kirino::catalog

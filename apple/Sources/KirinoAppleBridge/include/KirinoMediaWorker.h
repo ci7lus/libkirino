@@ -139,6 +139,18 @@ typedef struct {
 KirinoMediaCatalog *kirino_apple_worker_media_catalog(const KirinoAppleWorker *);
 uint64_t kirino_apple_worker_media_catalog_revision(const KirinoAppleWorker *);
 void kirino_apple_worker_time_info(const KirinoAppleWorker *, KirinoRecordingTimeInfo *);
+
+typedef struct {
+  KirinoServiceID service;
+  KirinoObservationID observation;
+  uint64_t epoch, catalog_revision, audio_revision, video_revision;
+  KirinoDecodedTrackFormat audio, video;
+} KirinoApplePlaybackStatistics;
+
+/* Reads the current worker-owned decoders and demux on the worker thread.
+ * Returns the number of bitrate entries written. */
+size_t kirino_apple_worker_playback_statistics(KirinoAppleWorker *, KirinoApplePlaybackStatistics *,
+                                               KirinoTrackBitrate *, size_t);
 /* Same dedicated worker as step; these never start media decoding. */
 void kirino_apple_worker_input_info(const KirinoAppleWorker *, KirinoInputInfo *);
 KirinoStatus kirino_apple_worker_query_analysis(const KirinoAppleWorker *,

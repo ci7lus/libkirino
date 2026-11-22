@@ -8,6 +8,7 @@
 #include "mmt_demux.hpp"
 #include "timing/dvr_clock.hpp"
 #include "timing/recording_observation.hpp"
+#include "timing/track_bitrate.hpp"
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -106,6 +107,7 @@ struct KirinoCatalog {
 };
 
 struct KirinoDemux {
+  std::unique_ptr<kirino::timing::TrackBitrates> bitrates;
   kirino::SourceIO io;
   KirinoDemuxConfig config;
   kirino::selection::Intent selection;
@@ -131,7 +133,7 @@ struct KirinoDemux {
   std::unique_ptr<KirinoPacket> pending;
   std::unique_ptr<KirinoMediaCatalog, decltype(&kirino_media_catalog_release)> media_cache{
       nullptr, kirino_media_catalog_release};
-  using StreamShape = std::array<int64_t, 17>;
+  using StreamShape = std::array<int64_t, 21>;
   std::array<StreamShape, 256> media_shapes;
   size_t media_shape_count = 0;
   uint64_t media_si_revision = 0, media_acquisition = 0, media_revision = 0;

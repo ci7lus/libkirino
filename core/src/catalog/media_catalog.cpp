@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "catalog/codec_metadata.hpp"
 #include "demux/catalog_metadata.hpp"
 #include "demux/demux_internal.hpp"
 #include "si/si_internal.hpp"
@@ -102,19 +103,38 @@ bool compatible(const kirino::analysis::Content &content, AVFormatContext *forma
 }
 } // namespace
 
-std::array<int64_t, 17> kirino::catalog::stream_shape(const AVStream &s) {
+std::array<int64_t, 21> kirino::catalog::stream_shape(const AVStream &s) {
   const auto &p = *s.codecpar;
-  return {{s.id, p.codec_id, p.format, p.width, p.height, p.sample_aspect_ratio.num,
-           p.sample_aspect_ratio.den, p.color_primaries, p.color_trc, p.color_space, p.color_range,
-           p.sample_rate, p.ch_layout.nb_channels, p.ch_layout.order,
+  return {{s.id,
+           p.codec_id,
+           p.format,
+           p.width,
+           p.height,
+           p.sample_aspect_ratio.num,
+           p.sample_aspect_ratio.den,
+           p.color_primaries,
+           p.color_trc,
+           p.color_space,
+           p.color_range,
+           p.sample_rate,
+           p.ch_layout.nb_channels,
+           p.ch_layout.order,
            p.ch_layout.order == AV_CHANNEL_ORDER_NATIVE ? int64_t(p.ch_layout.u.mask) : 0,
-           s.time_base.num, s.time_base.den}};
+           s.time_base.num,
+           s.time_base.den,
+           p.profile,
+           p.level,
+           p.framerate.num,
+           p.framerate.den}};
 }
 
 void kirino::catalog::enrich(KirinoMediaTrackView &t, const AVCodecParameters &p,
                              KirinoMetadataEvidence evidence) {
+  if (t.kind == KIRINO_MEDIA_VIDEO || t.kind == KIRINO_MEDIA_AUDIO)
+    t.codec_metadata = codec_metadata(p.codec_id, p.profile, p.level, evidence);
   if (t.kind == KIRINO_MEDIA_VIDEO) {
     auto &v = t.video;
+    v.nominal_frame_rate = frame_rate(p.framerate, evidence);
     if (p.width > 0 && p.height > 0) {
       v.width = p.width;
       v.height = p.height;

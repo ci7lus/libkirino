@@ -8,6 +8,7 @@ protocol MediaWorking: AnyObject, Sendable {
   #endif
   var events: WorkerEvents { get }
   var information: InformationMailbox? { get }
+  var playbackStatistics: WorkerPlaybackStatistics? { get }
   func start(
     source: PreparedSource, purpose: OpenPurpose, service: PlaybackServiceSelector,
     generation: UInt64,
@@ -30,6 +31,7 @@ extension MediaWorking {
     var diagnosticSnapshot: WorkerDiagnosticSnapshot? { nil }
   #endif
   var information: InformationMailbox? { nil }
+  var playbackStatistics: WorkerPlaybackStatistics? { nil }
   func requestInformation() {}
   func requestInformationRetry() { requestInformation() }
   func configureBroadcast(_ command: BroadcastCommand) {}
@@ -82,6 +84,8 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
   let information: InformationMailbox? = InformationMailbox()
   private let lock = NSCondition()
   private let queue = DispatchQueue(label: "org.libkirino.media-worker")
+  private var statisticsSnapshot: WorkerPlaybackStatistics?
+  var playbackStatistics: WorkerPlaybackStatistics? { lock.withLock { statisticsSnapshot } }
   private let limits: PlaybackLimits
   private let deinterlace: DeinterlaceMode
   private var captionBudget: CaptionBudget?
@@ -480,6 +484,7 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
     config.video_budget = videoImageBudget?.native
     config.worker_generation = generation
     config.demux.selection = service.native
+    config.demux.observe_track_bitrates = true
     config.demux.max_prepare_bytes = limits.maxPrepareBytes
     config.demux.max_recovery_bytes = limits.maxRecoveryBytes
     config.demux.max_prepare_milliseconds = limits.maxPrepareMilliseconds
@@ -830,6 +835,27 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
       var rejectedCaptions: UInt64 = 0
       var catalogRevision = kirino_apple_worker_media_catalog_revision(worker)
       var progressGate = WorkerProgressGate()
+      var bitrateBuffer = [KirinoTrackBitrate](
+        repeating: KirinoTrackBitrate(), count: Int(KIRINO_MAX_TRACK_BITRATES))
+      var nextStatisticsUpdate = ContinuousClock.now
+      var statisticsScope: (epoch: UInt64, catalogRevision: UInt64)?
+      var statisticsDirty = true
+
+      func publishStatistics(at time: ContinuousClock.Instant) {
+        let snapshot = bitrateBuffer.withUnsafeMutableBufferPointer {
+          buffer -> WorkerPlaybackStatistics in
+          var native = KirinoApplePlaybackStatistics()
+          let count = kirino_apple_worker_playback_statistics(
+            worker, &native, buffer.baseAddress, buffer.count)
+          return WorkerPlaybackStatistics(
+            generation: generation, native: native,
+            trackBitrates: buffer.prefix(count).map(TrackBitrate.init))
+        }
+        lock.withLock { statisticsSnapshot = snapshot }
+        statisticsScope = (snapshot.nativeEpoch, snapshot.catalogRevision)
+        statisticsDirty = false
+        nextStatisticsUpdate = time + .milliseconds(250)
+      }
       /// Hands the worker's ready offers to the session. Nil when the session stopped.
       func deliver(_ view: KirinoAppleStepView) throws -> Bool? {
         var transferred = false
@@ -1015,6 +1041,15 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         }
         publishInformation(force: status == KIRINO_END || status == KIRINO_OK)
         publishSelection()
+        let statisticsNow = ContinuousClock.now
+        statisticsDirty = statisticsDirty || view.did_work
+        if statisticsScope?.epoch != view.epoch
+          || statisticsScope?.catalogRevision != catalogRevision
+          || statisticsDirty && statisticsNow >= nextStatisticsUpdate
+          || (status != KIRINO_OK && status != KIRINO_AGAIN)
+        {
+          publishStatistics(at: statisticsNow)
+        }
         let progress = WorkerProgress(
           seekRate: RecordingSeekRate(view.seek_rate, generation: generation),
           epoch: view.epoch, audioDrained: view.audio_drained,
@@ -1031,7 +1066,10 @@ final class MediaWorker: MediaWorking, @unchecked Sendable {
         }
         guard let transferred = try deliver(view) else { return }
         if status == KIRINO_AGAIN || status == KIRINO_OK {
-          if !transferred && !view.did_work { events.admission.wait() }
+          if !transferred && !view.did_work {
+            if statisticsDirty { publishStatistics(at: .now) }
+            events.admission.wait()
+          }
           continue
         } else if status == KIRINO_INVALID_DATA {
           guard

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "catalog/codec_metadata.hpp"
 #include "decode/decoder_internal.hpp"
 #include "timing/clock_map.hpp"
 #include <memory>
@@ -62,6 +63,28 @@ KirinoStatus kirino_decoder_create(const KirinoTrackView *track,
 
 KirinoDecodeFailure kirino_decoder_failure(const KirinoDecoder *d) {
   return d ? d->failure : KirinoDecodeFailure{};
+}
+
+KirinoStatus kirino_decoder_format(const KirinoDecoder *d, KirinoDecodedTrackFormat *out) {
+  if (out)
+    *out = {};
+  if (!d || !out)
+    return KIRINO_INVALID_DATA;
+  if (!d->decoded_format)
+    return KIRINO_AGAIN;
+  const auto &format = *d->decoded_format;
+  *out = {d->track.id,
+          d->track.codec,
+          d->track.configuration_revision,
+          d->epoch,
+          format.format_id,
+          kirino::catalog::codec_metadata(d->context->codec_id, format.profile, format.level,
+                                          KIRINO_EVIDENCE_DECODED),
+          kirino::catalog::frame_rate(format.nominal_frame_rate, KIRINO_EVIDENCE_DECODED),
+          format.bit_depth,
+          format.field_order,
+          format.video_decode_mode};
+  return KIRINO_OK;
 }
 
 KirinoStatus kirino_decoder_send(KirinoDecoder *d, const KirinoPacket *p) {

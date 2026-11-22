@@ -273,6 +273,28 @@ HLGおよびプログレッシブHEVC Main 10のPQでは、P010と元の色情�
 `audioCoversClock`は受理済みで保持しているPCMの時間区間にその時計の時刻が含まれることを示します。物理的な音声出力の有無を表す値ではありません。  
 取得できない提示データは空のままです。
 
+<a name="playback-statistics"></a>
+
+## 再生統計
+
+`trackInformation()`は映像トラックの公称FPSを`video?.nominalFrameRate`に分数で返します。  
+映像と音声の`codecMetadata`には、コーデックのプロファイルとレベルが入ります。  
+単独のメディア解析と`observeInformation([.tracks])`でも、この形式情報を取得できます。  
+`playbackStatistics()`は現在の再生に対応する最新のスナップショットを返します。`decodedVideo`にはデインタレース前のビット深度、走査方式とフィールド順、ハードウェアデコードの利用状態が入ります。  
+`decodedAudio`と`decodedVideo`から、デコーダーで判明したプロファイルとレベルも取得できます。  
+`decodedVideo.nominalFrameRate`にはデコーダーが読み取った公称FPSが入ります。  
+デコード方式は、ハードウェアの利用を確認できた場合が`.hardware`、ソフトウェアで処理した場合が`.software`、方式を特定できない場合が`.unknown`です。公称FPS、プロファイル、レベルは、取得できた項目だけが値を持ちます。  
+`trackBitrates`は、選択サービスで観測できた映像と音声の圧縮ビットレートをトラックごとに返します。  
+単位はbit/sです。トラックごとに、メディア時刻が連続した1秒以上の区間を観測すると値が得られます。  
+バイト数は圧縮ペイロードだけを数えます。時刻が途切れたりトラックの設定が変わったりすると、次の区間が完了するまで該当トラックの値は空になります。各値はトラックIDと観測区間を持ちます。
+
+```swift
+let tracks = await session.trackInformation()
+let statistics = await session.playbackStatistics()
+let video = statistics.decodedVideo
+let videoBitrate = statistics.trackBitrates.first { $0.trackID == video?.trackID }
+```
+
 <a name="ios-picture-in-picture"></a>
 
 ## iOSのピクチャ・イン・ピクチャ

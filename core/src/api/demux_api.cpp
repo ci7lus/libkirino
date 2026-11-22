@@ -107,7 +107,17 @@ extern "C" KirinoStatus kirino_demux_next(KirinoDemux *demux, KirinoPacket **out
     *output = nullptr;
   if (!demux || !output)
     return KIRINO_INVALID_DATA;
-  return boundary([&] { return demux->next(output); });
+  return boundary([&] {
+    const auto status = demux->next(output);
+    if (status == KIRINO_OK && *output && demux->bitrates) {
+      const auto &packet = **output;
+      if (packet.run && !packet.run->retired &&
+          (packet.run->view.track.kind == KIRINO_MEDIA_AUDIO ||
+           packet.run->view.track.kind == KIRINO_MEDIA_VIDEO))
+        demux->bitrates->observe(packet.view);
+    }
+    return status;
+  });
 }
 
 extern "C" KirinoStatus kirino_demux_selection_info(const KirinoDemux *demux,
@@ -329,4 +339,11 @@ extern "C" KirinoStatus kirino_demux_seek_byte(KirinoDemux *d, uint64_t offset,
   if (!d || !out)
     return KIRINO_INVALID_DATA;
   return boundary([&] { return d->seek_byte(offset, out); });
+}
+
+extern "C" size_t kirino_demux_track_bitrates(const KirinoDemux *demux, KirinoTrackBitrate *out,
+                                              size_t capacity) {
+  if (!demux || !demux->bitrates || (!out && capacity))
+    return 0;
+  return demux->bitrates->copy(out, capacity);
 }

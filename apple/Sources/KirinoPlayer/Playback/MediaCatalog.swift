@@ -205,7 +205,46 @@ public struct TrackAudioMetadata: Sendable, Equatable {
     evidence = MetadataEvidence(value.evidence)
   }
 }
+public struct TrackFrameRate: Sendable, Equatable {
+  public let numerator: Int32
+  public let denominator: Int32
+  public let evidence: MetadataEvidence
+
+  public var framesPerSecond: Double { Double(numerator) / Double(denominator) }
+
+  init?(_ value: KirinoFrameRateMetadata) {
+    guard value.numerator > 0, value.denominator > 0 else { return nil }
+    numerator = value.numerator
+    denominator = value.denominator
+    evidence = MetadataEvidence(value.evidence)
+  }
+}
+
+public struct TrackCodecMetadata: Sendable, Equatable {
+  public let profileID: Int32?
+  public let profileName: String?
+  public let levelID: Int32?
+  public let levelName: String?
+  public let evidence: MetadataEvidence
+
+  init?(_ value: KirinoCodecMetadata) {
+    guard value.has_profile || value.has_level else { return nil }
+    profileID = value.has_profile ? value.profile_id : nil
+    profileName = value.profile_name.map { String(cString: $0) }
+    levelID = value.has_level ? value.level_id : nil
+    if let name = value.level_name {
+      levelName = String(cString: name)
+    } else if value.has_level {
+      levelName = "\(value.level_major).\(value.level_minor)"
+    } else {
+      levelName = nil
+    }
+    evidence = MetadataEvidence(value.evidence)
+  }
+}
+
 public struct TrackVideoMetadata: Sendable, Equatable {
+  public let nominalFrameRate: TrackFrameRate?
   public let width: Int32?
   public let height: Int32?
   public let sarNumerator: Int32?
@@ -218,6 +257,7 @@ public struct TrackVideoMetadata: Sendable, Equatable {
   public let sarEvidence: MetadataEvidence
   public let colorEvidence: MetadataEvidence
   init(_ value: KirinoVideoMetadata) {
+    nominalFrameRate = TrackFrameRate(value.nominal_frame_rate)
     width = value.width > 0 ? value.width : nil
     height = value.height > 0 ? value.height : nil
     sarNumerator = value.sar_num > 0 ? value.sar_num : nil
@@ -303,19 +343,8 @@ extension PlaybackTrack {
     case KIRINO_MEDIA_CAPTION: kind = .caption
     default: kind = .unknown
     }
-    let codec: Codec
-    switch value.codec {
-    case KIRINO_CODEC_MPEG2VIDEO: codec = .mpeg2
-    case KIRINO_CODEC_H264: codec = .h264
-    case KIRINO_CODEC_AAC: codec = .aac
-    case KIRINO_CODEC_ARIB_CAPTION: codec = .b24
-    case KIRINO_CODEC_HEVC: codec = .hevc
-    case KIRINO_CODEC_AAC_LATM: codec = .aacLatm
-    case KIRINO_CODEC_B62: codec = .b62
-    default: codec = .unknown
-    }
     self.init(
-      id: PlaybackTrackID(value.id), kind: kind, codec: codec,
+      id: PlaybackTrackID(value.id), kind: kind, codec: Codec(value.codec),
       observedOffset: value.observed_offset,
       componentTag: value.has_component_tag ? value.component_tag : nil,
       captionPlane: CaptionPlane(value.caption_plane),
@@ -328,9 +357,24 @@ extension PlaybackTrack {
         TrackLanguage.init),
       audio: kind == .audio ? TrackAudioMetadata(value.audio) : nil,
       video: kind == .video ? TrackVideoMetadata(value.video) : nil,
+      codecMetadata: TrackCodecMetadata(value.codec_metadata),
       demux: TrackCapability(value.demux), decode: TrackCapability(value.decode),
       output: TrackCapability(value.output), selection: TrackCapability(value.selection),
       transport: TrackTransport(value.transport))
+  }
+}
+extension PlaybackTrack.Codec {
+  init(_ codec: KirinoCodec) {
+    switch codec {
+    case KIRINO_CODEC_MPEG2VIDEO: self = .mpeg2
+    case KIRINO_CODEC_H264: self = .h264
+    case KIRINO_CODEC_AAC: self = .aac
+    case KIRINO_CODEC_ARIB_CAPTION: self = .b24
+    case KIRINO_CODEC_HEVC: self = .hevc
+    case KIRINO_CODEC_AAC_LATM: self = .aacLatm
+    case KIRINO_CODEC_B62: self = .b62
+    default: self = .unknown
+    }
   }
 }
 extension PlaybackCatalog {

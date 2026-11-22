@@ -64,6 +64,8 @@ typedef struct {
    * at a byte position then reports the times the earlier one would. */
   bool has_mmt_timeline_origin;
   int64_t mmt_timeline_origin_us;
+  /* Playback only; count compressed payload once at successful public next. */
+  bool observe_track_bitrates;
 } KirinoDemuxConfig;
 
 /* Single worker per handle; only cancel may run concurrently. Open retains the
@@ -88,6 +90,27 @@ KirinoStatus kirino_demux_open_with_info(const KirinoSource *, const KirinoDemux
 KirinoStatus kirino_demux_open_input(KirinoInput *, const KirinoDemuxConfig *, KirinoDemux **,
                                      KirinoDemuxOpenInfo *);
 KirinoStatus kirino_demux_next(KirinoDemux *, KirinoPacket **);
+
+enum { KIRINO_MAX_TRACK_BITRATES = 256 };
+
+typedef struct {
+  KirinoTrackID track;
+  KirinoServiceID service;
+  KirinoObservationID observation;
+  uint64_t configuration_revision, epoch;
+  int64_t begin_us, end_us;
+  uint64_t payload_bytes;
+  double bits_per_second;
+} KirinoTrackBitrate;
+
+/* Same worker as next; no I/O, decode or allocation. Returns written entries,
+ * or available count for NULL output and zero capacity. Opt-in playback only.
+ * Each estimate covers a completed [begin_us,end_us) media-time interval of at
+ * least one second, using DTS then PTS; equal timestamps share one group.
+ * Unknown/corrupt/backward timestamps and gaps over five seconds clear the
+ * track estimate. Seek, removed tracks and changed run scopes clear old values.
+ * At most KIRINO_MAX_TRACK_BITRATES tracks are observed. */
+size_t kirino_demux_track_bitrates(const KirinoDemux *, KirinoTrackBitrate *, size_t capacity);
 KirinoStatus kirino_demux_selection_info(const KirinoDemux *, KirinoServiceSelectionInfo *);
 
 /* Immutable compressed-media incarnation. The view and codec bytes are borrowed

@@ -2885,6 +2885,31 @@ kirino_apple_media_program_projection(const KirinoAppleMedia *media, const Kirin
   });
 }
 
+extern "C" size_t kirino_apple_worker_playback_statistics(KirinoAppleWorker *worker,
+                                                          KirinoApplePlaybackStatistics *out,
+                                                          KirinoTrackBitrate *bitrates,
+                                                          size_t capacity) {
+  if (!out)
+    return 0;
+  *out = {};
+  if (!worker || !worker->common)
+    return 0;
+  const auto &catalog = *kirino_media_catalog_view(worker->common.get());
+  out->service = catalog.selected_service;
+  out->observation = catalog.observation;
+  out->epoch = worker->decode_config.epoch;
+  out->catalog_revision = catalog.revision;
+  if (const auto *slot = worker->lane(KIRINO_MEDIA_AUDIO)) {
+    out->audio_revision = slot->media_revision;
+    kirino_decoder_format(slot->decoder.get(), &out->audio);
+  }
+  if (const auto *slot = worker->lane(KIRINO_MEDIA_VIDEO)) {
+    out->video_revision = slot->media_revision;
+    kirino_decoder_format(slot->decoder.get(), &out->video);
+  }
+  return kirino_demux_track_bitrates(worker->demux.get(), bitrates, capacity);
+}
+
 extern "C" void kirino_apple_worker_time_info(const KirinoAppleWorker *worker,
                                               KirinoRecordingTimeInfo *out) {
   kirino_demux_time_info(worker ? worker->demux.get() : nullptr, out);

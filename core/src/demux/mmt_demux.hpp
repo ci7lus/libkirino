@@ -4,13 +4,18 @@
 #include "mmt/parser.hpp"
 #include <memory>
 
+namespace kirino::timing {
+class TrackBitrates;
+}
+
 namespace kirino::demux {
 class MMTDemux final {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 
 public:
-  MMTDemux(KirinoInput &, const KirinoDemuxConfig &, mmt::Budget);
+  MMTDemux(KirinoInput &, const KirinoDemuxConfig &, mmt::Budget,
+           timing::TrackBitrates * = nullptr);
   ~MMTDemux();
   KirinoStatus initialize();
   KirinoStatus next(KirinoPacket **);

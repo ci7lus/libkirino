@@ -513,6 +513,21 @@ KirinoStatus KirinoDecoder::receive(KirinoFrame **result) {
     format = signature;
   }
   output->view.format_id = format_id;
+  auto mode = KIRINO_VIDEO_DECODE_UNKNOWN;
+  if (v.kind == KIRINO_MEDIA_VIDEO) {
+    if (!v.hardware)
+      mode = KIRINO_VIDEO_DECODE_SOFTWARE;
+    else if (hardware_session)
+      mode = KIRINO_VIDEO_DECODE_HARDWARE;
+  }
+  decoded_format = kirino::decode::DecodedFormatObservation{
+      format_id,
+      context->profile,
+      context->level,
+      v.kind == KIRINO_MEDIA_VIDEO ? context->framerate : AVRational{},
+      v.bit_depth,
+      v.field_order,
+      mode};
   *result = output.release();
   return KIRINO_OK;
 }
@@ -540,5 +555,6 @@ void KirinoDecoder::reset(uint64_t target) {
   next_pts = {};
   failure = {};
   format.reset();
+  decoded_format.reset();
   mix.reset();
 }

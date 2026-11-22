@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "mmt/hevc_format.hpp"
+#include "catalog/codec_metadata.hpp"
 #include <algorithm>
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -45,6 +46,9 @@ std::optional<HEVCFormat> parse_hevc_format(std::span<const uint8_t> unit, Budge
     return std::nullopt;
   const auto format = static_cast<AVPixelFormat>(parser->format);
   HEVCFormat result{parser->width, parser->height, {KIRINO_CAPABILITY_AVAILABLE, 0}};
+  result.codec_metadata = catalog::codec_metadata(AV_CODEC_ID_HEVC, context->profile,
+                                                  context->level, KIRINO_EVIDENCE_HEADER);
+  result.nominal_frame_rate = catalog::frame_rate(context->framerate, KIRINO_EVIDENCE_HEADER);
   if (!decodable(context->profile, format, parser->width, parser->height))
     result.capability = {KIRINO_CAPABILITY_UNSUPPORTED, KIRINO_CAPABILITY_REASON_FORMAT};
   return result;

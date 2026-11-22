@@ -10,6 +10,8 @@ namespace kirino::mmt {
 struct HEVCFormat {
   int32_t width = 0, height = 0;
   KirinoCapability capability{};
+  KirinoCodecMetadata codec_metadata{};
+  KirinoFrameRateMetadata nominal_frame_rate{};
 };
 
 // Reads the format of a complete Annex B access unit without decoding it.

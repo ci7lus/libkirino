@@ -79,6 +79,7 @@ struct MMTDemux::Impl {
 
   std::map<uint64_t, InspectedVideo> video_formats;
   bool runs_finished = false;
+  timing::TrackBitrates *bitrates = nullptr;
 
   void close_run(std::vector<std::shared_ptr<Run>>::iterator run, KirinoDemuxRunEndReason reason) {
     // Unowned closed runs leave the inventory even before their end is polled,
@@ -91,6 +92,8 @@ struct MMTDemux::Impl {
     auto &r = **run;
     r.retired = r.sealing = r.closed = true;
     r.end_reason = reason;
+    if (bitrates && reason != KIRINO_RUN_END_SOURCE_END)
+      bitrates->retire(r.view);
     run_ends.push_back({r.view.run_id, r.view.track.id, r.view.epoch, reason, -1});
     closed_runs.push_back({r.view.run_id, *run});
     open_runs.erase(run);
@@ -383,9 +386,11 @@ struct MMTDemux::Impl {
   }
 };
 
-MMTDemux::MMTDemux(KirinoInput &input, const KirinoDemuxConfig &config, mmt::Budget budget) {
+MMTDemux::MMTDemux(KirinoInput &input, const KirinoDemuxConfig &config, mmt::Budget budget,
+                   timing::TrackBitrates *bitrates) {
   auto owner = budget.reserve(mmt::StorageKind::parser, sizeof(Impl) + 256);
   impl_ = std::make_unique<Impl>(input, config, std::move(budget), std::move(owner));
+  impl_->bitrates = bitrates;
 }
 
 MMTDemux::~MMTDemux() = default;
@@ -692,6 +697,8 @@ KirinoMediaCatalog *MMTDemux::media_catalog() {
       t.video.width = format->second.value.width;
       t.video.height = format->second.value.height;
       t.video.dimensions_evidence = KIRINO_EVIDENCE_HEADER;
+      t.video.nominal_frame_rate = format->second.value.nominal_frame_rate;
+      t.codec_metadata = format->second.value.codec_metadata;
       t.decode = format->second.value.capability;
       if (t.decode.state == KIRINO_CAPABILITY_UNSUPPORTED)
         t.output = t.decode;
@@ -921,6 +928,8 @@ KirinoStatus MMTDemux::seek_byte(uint64_t requested, KirinoByteSeekResult &out) 
     const auto moved = impl_->reader.seek(int64_t(begin), KIRINO_SEEK_SET);
     if (moved.status != KIRINO_OK)
       return moved.status;
+    if (impl_->bitrates)
+      impl_->bitrates->clear();
     if (moved.actual_offset != int64_t(begin))
       return KIRINO_IO_ERROR;
     impl_->reader.seek_completed();

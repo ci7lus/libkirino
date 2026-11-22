@@ -68,6 +68,21 @@ nullに対する破棄、保持、解放は何も起こさず、ビュー取得�
 `kirino_demux_set_run_buffer_limit`は稼働中のrunに適用します。TSでは構成とパーサーの未処理データに必要な予算を確認します。  
 MMTではパーサーの未処理データをrunが持たないため、構成の保持サイズを確認します。予算が不足すると`KIRINO_LIMIT`を返します。
 
+<a name="playback-statistics"></a>
+
+## 圧縮トラックとデコードの統計
+
+`KirinoMediaTrackView.codec_metadata`は取得できたプロファイルとレベルを個別に示します。  
+数値のIDはコーデックの種類と一緒に解釈してください。名前のポインターは静的な文字列を指します。  
+`KirinoVideoMetadata.nominal_frame_rate`の分子と分母は入力の公称FPSを表します。未知の場合はゼロです。  
+`kirino_decoder_format`は最後に正常に受け取ったデコード済みの形式をコピーします。映像の場合はデインタレース前のビット深度、フィールド順、ハードウェアデコードの利用状態が含まれます。  
+初回の受信前とデコーダーのリセット直後は`KIRINO_AGAIN`を返します。  
+`KirinoDemuxConfig.observe_track_bitrates`を有効にすると、再生用のデマルチプレクサーが選択サービスの映像と音声の圧縮ペイロードを集計します。`kirino_demux_track_bitrates`は、トラックごとに完了した最新の区間とbit/sの値を呼び出し元の配列にコピーします。  
+区間は開始時刻を含みます。終了時刻のパケットは次の区間に含めます。  
+DTSを優先し、利用できない場合はPTSを使います。時刻の種類が変わったとき、欠損や不連続があったとき、対象トラックの形式が変わったとき、シークしたときは集計をやり直します。  
+トラックが有効なまま入力が終了した場合は最後の区間を保持します。  
+どちらの問い合わせも、デコーダーまたはデマルチプレクサーを所有するワーカーから呼び出します。
+
 <a name="status-and-data-contracts"></a>
 
 ## ステータスとデータの仕様
@@ -150,6 +165,7 @@ NPTでは有効な参照を1つ渡してください。`kirino_broadcast_npt_pro
 `kirino_video_color_canonical`は行列の5と6、および伝達特性の1、6、14、15を比較やタグ付けのために同じコードにそろえます。解釈結果では選んだ元のコードを保持します。  
 `kirino_video_ycbcr_coefficients`はBT.601、BT.709、BT.2020の行列と、8または10ビットのリミテッド・フルレンジに対応する係数を返します。`kirino_video_linear_gamut`は対応する原色の恒等変換、BT.470 B/G・SMPTE 170M・BT.2020からBT.709への変換、BT.709からBT.2020への変換を返します。  
 Appleの画像取得とYUV字幕合成はこれらの係数を使います。
+
 
 <a name="bounded-runner"></a>
 

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #ifndef KIRINO_DECODE_H
 #define KIRINO_DECODE_H
+#include "catalog.h"
 #include "timing.h"
 #include "types.h"
 #include "video_budget.h"
@@ -110,6 +111,23 @@ typedef struct {
 } KirinoFrameView;
 
 typedef enum {
+  KIRINO_VIDEO_DECODE_UNKNOWN,
+  KIRINO_VIDEO_DECODE_SOFTWARE,
+  KIRINO_VIDEO_DECODE_HARDWARE
+} KirinoVideoDecodeMode;
+
+typedef struct {
+  KirinoTrackID track;
+  KirinoCodec codec;
+  uint64_t configuration_revision, epoch, format_id;
+  KirinoCodecMetadata codec_metadata;
+  KirinoFrameRateMetadata nominal_frame_rate;
+  int32_t bit_depth; /* Video only, zero when unknown. */
+  KirinoFieldOrder field_order;
+  KirinoVideoDecodeMode video_decode_mode;
+} KirinoDecodedTrackFormat;
+
+typedef enum {
   KIRINO_MIX_DEFAULT,  /* Nothing signalled in this decoder scope; defaults apply. */
   KIRINO_MIX_SIGNALLED /* Coefficients carried by this or an earlier block. */
 } KirinoMixOrigin;
@@ -153,6 +171,9 @@ typedef struct {
 KirinoStatus kirino_decoder_create(const KirinoTrackView *, const KirinoDecodeConfig *,
                                    KirinoDecoder **, KirinoDecodeFailure *);
 KirinoDecodeFailure kirino_decoder_failure(const KirinoDecoder *);
+/* Copies the latest successfully received format without advancing the decoder.
+ * AGAIN means there is no observation in the current decoder epoch. */
+KirinoStatus kirino_decoder_format(const KirinoDecoder *, KirinoDecodedTrackFormat *);
 KirinoStatus kirino_decoder_send(KirinoDecoder *, const KirinoPacket *);
 KirinoStatus kirino_decoder_receive(KirinoDecoder *, KirinoFrame **);
 KirinoStatus kirino_decoder_drain(KirinoDecoder *);

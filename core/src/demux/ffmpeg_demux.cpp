@@ -155,6 +155,8 @@ KirinoDemux::KirinoDemux(const KirinoSource &source, const KirinoDemuxConfig *re
     dvr_binding = *config.dvr_clock;
     config.dvr_clock = nullptr;
   }
+  if (config.observe_track_bitrates && config.inspection == KIRINO_INSPECTION_PLAYBACK)
+    bitrates = std::make_unique<kirino::timing::TrackBitrates>();
   decode_times.fill(AV_NOPTS_VALUE);
   KirinoAnalysisConfig catalog_limits{};
   catalog_limits.max_parsed_bytes = catalog_limits.max_snapshot_bytes = 16 * 1024 * 1024;
@@ -269,8 +271,8 @@ KirinoStatus KirinoDemux::initialize(std::optional<kirino::demux::TsHevcProbeTar
     remaining.max_prepare_milliseconds -= static_cast<uint32_t>(elapsed);
     remaining.dvr_clock = dvr_binding ? &*dvr_binding : nullptr;
     auto retention = share_analysis_budget && catalog_budget ? catalog_budget->retained : nullptr;
-    mmt = std::make_unique<kirino::demux::MMTDemux>(*input, remaining,
-                                                    kirino::mmt::Budget{{}, std::move(retention)});
+    mmt = std::make_unique<kirino::demux::MMTDemux>(
+        *input, remaining, kirino::mmt::Budget{{}, std::move(retention)}, bitrates.get());
     return mmt->initialize();
   }
   if (dvr_binding) {
@@ -847,6 +849,8 @@ extern "C" void kirino_demux_suspend_read_deadline(KirinoDemux *demux, bool susp
 }
 
 void KirinoDemux::invalidate_seek() {
+  if (bitrates)
+    bitrates->clear();
   ++epoch;
   for (auto &stream : timing.streams) {
     if (stream.normalizer)

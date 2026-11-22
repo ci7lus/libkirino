@@ -27,6 +27,20 @@ final class SemanticInformationTests: XCTestCase {
     XCTAssertEqual(content(1), content(1, offset: 42))
   }
 
+  func testTrackContentIncludesCodecMetadata() throws {
+    func content(_ profile: Int32) throws -> TrackContent {
+      var native = KirinoCodecMetadata()
+      native.has_profile = true
+      native.profile_id = profile
+      let metadata = try XCTUnwrap(TrackCodecMetadata(native))
+      return TrackContent(
+        PlaybackTrack(
+          id: .fixture(100), kind: .video, codec: .h264,
+          codecMetadata: metadata))
+    }
+    XCTAssertNotEqual(try content(1), try content(2))
+  }
+
   func testServiceSelectionChangesAreContentAndObservationChangesAreEvidence() {
     func input(_ selection: KirinoServiceSelectionInfo) -> InputInformationSnapshot {
       InputInformationSnapshot(

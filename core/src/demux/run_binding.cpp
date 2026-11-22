@@ -155,6 +155,8 @@ void KirinoDemux::close_run(kirino::demux::Run &run, KirinoDemuxRunEndReason rea
     throw kirino::api::Error{KIRINO_LIMIT};
   run.closed = true;
   run.end_reason = reason;
+  if (bitrates && reason != KIRINO_RUN_END_SOURCE_END)
+    bitrates->retire(run.view);
   run_ends.push_back(
       {run.view.run_id, run.view.track.id, run.view.epoch, reason, run.cutoff_offset});
 }
@@ -299,6 +301,8 @@ void KirinoDemux::refresh_runs(const AVPacket *packet) {
   for (size_t i = 0; i < runs.size(); ++i)
     if (!retained[i] && !runs[i]->retired && !runs[i]->closed) {
       runs[i]->retired = true;
+      if (bitrates)
+        bitrates->retire(runs[i]->view);
       runs[i]->retirement_acquisition = acquisition_elapsed();
       runs[i]->retirement_offset = io.physical_position(avio_tell(avio));
     }

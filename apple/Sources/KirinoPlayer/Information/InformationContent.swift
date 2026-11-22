@@ -106,6 +106,7 @@ public struct TrackContent: Sendable, Equatable {
   public var id: PlaybackTrackID { value.id }
   public var kind: PlaybackTrack.Kind { value.kind }
   public var codec: PlaybackTrack.Codec { value.codec }
+  public var codecMetadata: TrackCodecMetadata? { value.codecMetadata }
   public var componentTag: UInt16? { value.componentTag }
   public var captionPlane: CaptionPlane? { value.captionPlane }
   public var captionFormat: CaptionFormat { value.captionFormat }
@@ -126,16 +127,17 @@ public struct TrackContent: Sendable, Equatable {
   }
   public static func == (lhs: TrackContent, rhs: TrackContent) -> Bool {
     guard lhs.id == rhs.id, lhs.kind == rhs.kind, lhs.codec == rhs.codec,
-      lhs.componentTag == rhs.componentTag, lhs.captionPlane == rhs.captionPlane
+      lhs.codecMetadata == rhs.codecMetadata, lhs.componentTag == rhs.componentTag
     else { return false }
-    guard lhs.captionFormat == rhs.captionFormat, lhs.captionProfile == rhs.captionProfile,
-      lhs.dataComponentID == rhs.dataComponentID, lhs.captionTiming == rhs.captionTiming,
-      lhs.captionSubtitleTag == rhs.captionSubtitleTag
+    guard lhs.captionPlane == rhs.captionPlane, lhs.captionFormat == rhs.captionFormat,
+      lhs.captionProfile == rhs.captionProfile, lhs.dataComponentID == rhs.dataComponentID,
+      lhs.captionTiming == rhs.captionTiming
     else { return false }
-    guard lhs.languages == rhs.languages, lhs.audio == rhs.audio, lhs.video == rhs.video,
-      lhs.demux == rhs.demux, lhs.decode == rhs.decode
+    guard lhs.captionSubtitleTag == rhs.captionSubtitleTag, lhs.languages == rhs.languages,
+      lhs.audio == rhs.audio, lhs.video == rhs.video, lhs.demux == rhs.demux
     else { return false }
-    guard lhs.output == rhs.output, lhs.selection == rhs.selection, lhs.transport == rhs.transport
+    guard lhs.decode == rhs.decode, lhs.output == rhs.output, lhs.selection == rhs.selection,
+      lhs.transport == rhs.transport
     else { return false }
     return true
   }

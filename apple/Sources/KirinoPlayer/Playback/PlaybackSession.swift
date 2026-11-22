@@ -568,6 +568,36 @@ public actor PlaybackSession {
       selection: ServiceSelectionInformation(p?.summary.selection ?? .init()))
   }
   public func trackInformation() async -> TrackInformationSnapshot { currentTrackInformation() }
+
+  /// Returns the current worker's last observed statistics without reading or decoding input.
+  public func playbackStatistics() -> PlaybackStatistics {
+    let empty = PlaybackStatistics(
+      sourceID: source?.sourceID, generation: generation, epoch: epoch, nativeEpoch: nativeEpoch,
+      decodedAudio: nil, decodedVideo: nil, trackBitrates: [])
+    guard let catalog, let stats = run?.worker.playbackStatistics,
+      stats.generation == generation, stats.nativeEpoch == nativeEpoch,
+      stats.serviceID == catalog.serviceID, stats.observation == catalog.observation,
+      stats.catalogRevision == catalog.revision, catalog.sourceID == source?.sourceID
+    else { return empty }
+
+    let decodedAudio =
+      stats.audioRevision == audioRevision && audioSelectionSnapshot.availability == .available
+        && stats.decodedAudio?.trackID == audioSelectionSnapshot.appliedTrack
+      ? stats.decodedAudio : nil
+    let decodedVideo =
+      stats.videoRevision == videoRevision && videoSelectionSnapshot.availability == .available
+        && stats.decodedVideo?.trackID == videoSelectionSnapshot.appliedTrack
+      ? stats.decodedVideo : nil
+    let tracks = Set(catalog.tracks.map(\.id))
+    let trackBitrates = stats.trackBitrates.filter { rate in
+      rate.serviceID == catalog.serviceID && rate.observation == catalog.observation
+        && rate.intervalEnd.epoch == nativeEpoch
+        && tracks.contains(rate.trackID)
+    }
+    return PlaybackStatistics(
+      sourceID: catalog.sourceID, generation: generation, epoch: epoch, nativeEpoch: nativeEpoch,
+      decodedAudio: decodedAudio, decodedVideo: decodedVideo, trackBitrates: trackBitrates)
+  }
   private func currentTrackInformation() -> TrackInformationSnapshot {
     let availability: InformationState =
       catalog != nil

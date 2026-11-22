@@ -48,7 +48,8 @@ TransportIndex::TransportIndex(KirinoSourceIdentity *identity, uint64_t id,
                                                                      KIRINO_DVR_RESOURCE_INDEX)) {
   if (!limits.max_index_bytes || !limits_.max_index_entries || !limits.max_snapshot_bytes)
     throw api::Error{KIRINO_INVALID_DATA};
-  allocation_ = parent_->reserve(size_t(limits.max_index_bytes), LeaseKind::reservation);
+  allocation_ = parent_->reserve(size_t(limits.max_index_bytes), LeaseKind::reservation,
+                                 AllocationDomain::history);
   auto analysis_limit = std::min(size_t(limits.max_index_bytes / 2), size_t(65536));
   if (analysis_limit < 1024)
     throw api::Error{KIRINO_LIMIT};

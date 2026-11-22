@@ -2,6 +2,7 @@
 #include "recording_job.hpp"
 #include "dvr/failure.hpp"
 #include "input/input_internal.hpp"
+#include "limits.hpp"
 #include "tlv_index.hpp"
 #include <algorithm>
 #include <cstring>
@@ -10,8 +11,8 @@ namespace kirino::dvr {
 RecordingIngress::RecordingIngress(std::shared_ptr<Budget> budget, size_t capacity, size_t ranges,
                                    uint64_t cutoff, uint64_t begin, KirinoSourceID id)
     : lease(budget->reserve(sizeof(RecordingIngress))),
-      storage_lease(budget->reserve(capacity + ranges * sizeof(KirinoTSSavedRange))),
-      bytes(capacity), max_ranges(ranges), accepted_end(cutoff), initial_begin(begin), source(id) {
+      storage_lease(budget->reserve(recording_storage_bytes(capacity, ranges))), bytes(capacity),
+      max_ranges(ranges), accepted_end(cutoff), initial_begin(begin), source(id) {
   continuity.fill(-1);
   intervals.reserve(max_ranges);
   if (begin < cutoff)
@@ -144,7 +145,7 @@ static KirinoStatus record_tlv_locked(KirinoDVR *d, const KirinoDVRRecordingStar
         if (!capacity || capacity > SIZE_MAX)
           return resource_limit(detail, KIRINO_DVR_RESOURCE_WRITER_QUEUE, KIRINO_DVR_UNIT_BYTES, 1,
                                 0, capacity);
-        auto ranges = size_t(std::clamp(d->limits.max_index_entries, uint64_t(1), uint64_t(4096)));
+        auto ranges = budget_layout(d->limits).range_count;
         auto ingress =
             std::make_shared<RecordingIngress>(d->budget, size_t(capacity), ranges, d->received_end,
                                                begin, kirino_source_identity_id(d->identity));
@@ -152,11 +153,25 @@ static KirinoStatus record_tlv_locked(KirinoDVR *d, const KirinoDVRRecordingStar
         ingress->receive_mutex = d->receive_mutex;
         d->framed_recording();
         const bool positioned = start->kind == KIRINO_DVR_RECORD_POSITION;
-        const auto status =
-            admit_write_locked(d, positioned ? &request : nullptr, path, options, ops, begin,
-                               d->received_end, nullptr, ingress, out, detail);
-        if (status != KIRINO_OK)
+        KirinoDVRFailureDetail local{};
+        auto status = admit_write_locked(d, positioned ? &request : nullptr, path, options, ops,
+                                         begin, d->received_end, nullptr, ingress, out, &local);
+        if (status == KIRINO_LIMIT && local.has_resource && !positioned && anchor) {
+          anchor = nullptr;
+          begin = d->received_end;
+          ingress->initial_begin = begin;
+          ingress->intervals.clear();
+          local = {};
+          status = admit_write_locked(d, nullptr, path, options, ops, begin, begin, nullptr,
+                                      ingress, out, &local);
+        }
+        if (status != KIRINO_OK) {
+          if (detail) {
+            detail->has_resource = local.has_resource;
+            detail->resource = local.resource;
+          }
           return status;
+        }
         auto &view = (*out)->result->view;
         view.live_edge = !positioned;
         if (anchor) {
@@ -207,7 +222,7 @@ KirinoStatus record_create(KirinoDVR *d, const KirinoDVRRecordingStart *start, c
         if (!capacity64 || capacity64 > SIZE_MAX)
           return resource_limit(detail, KIRINO_DVR_RESOURCE_WRITER_QUEUE, KIRINO_DVR_UNIT_BYTES,
                                 188, 0, d->limits.max_writer_queue_bytes);
-        auto ranges = size_t(std::clamp(d->limits.max_index_entries, uint64_t(1), uint64_t(4096)));
+        auto ranges = budget_layout(d->limits).range_count;
         auto ingress = std::make_shared<RecordingIngress>(d->budget, size_t(capacity64), ranges,
                                                           d->received_end, begin,
                                                           kirino_source_identity_id(d->identity));
@@ -220,10 +235,14 @@ KirinoStatus record_create(KirinoDVR *d, const KirinoDVRRecordingStart *start, c
         }
         ingress->receive_mutex = d->receive_mutex;
         std::unique_ptr<transport::TSFramer> framer;
+        std::vector<uint8_t> prefix;
         std::shared_ptr<Lease> normalizer;
         auto observation = d->normalization_observation;
         if (!d->framer) {
-          normalizer = d->budget->reserve(sizeof(KirinoDVR) + sizeof(transport::TSFramer));
+          if (!d->control) {
+            normalizer = d->budget->reserve(budget_layout(d->limits).framing_bytes);
+            prefix.reserve(KirinoDVR::classify_bytes);
+          }
           framer = std::make_unique<transport::TSFramer>();
           auto status = next_acquisition(*d->identity, observation);
           if (status != KIRINO_OK)
@@ -232,7 +251,10 @@ KirinoStatus record_create(KirinoDVR *d, const KirinoDVRRecordingStart *start, c
         auto status = admit_write_locked(d, rap ? &request : nullptr, path, options, ops, begin,
                                          d->received_end, rap, ingress, out, detail);
         if (status == KIRINO_OK && framer) {
-          d->control = std::move(normalizer);
+          if (normalizer) {
+            d->control = std::move(normalizer);
+            d->prefix = std::move(prefix);
+          }
           d->framer = std::move(framer);
           d->normalization_observation = observation;
           (*out)->result->view.source_observation = observation;

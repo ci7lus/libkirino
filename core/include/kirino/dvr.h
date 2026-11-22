@@ -47,7 +47,8 @@ typedef enum {
   KIRINO_DVR_RESOURCE_WRITER_QUEUE,
   KIRINO_DVR_RESOURCE_INPUT_TOTAL,
   KIRINO_DVR_RESOURCE_CAPTURE_QUEUE,
-  KIRINO_DVR_RESOURCE_SYSTEM_ALLOCATION
+  KIRINO_DVR_RESOURCE_SYSTEM_ALLOCATION,
+  KIRINO_DVR_RESOURCE_HISTORY
 } KirinoDVRResourceKind;
 
 typedef enum { KIRINO_DVR_UNIT_BYTES, KIRINO_DVR_UNIT_COUNT } KirinoDVRResourceUnit;
@@ -112,6 +113,10 @@ typedef struct {
   uint64_t max_readers, max_reader_bytes, max_jobs, max_export_pin_bytes;
   uint64_t max_writer_queue_bytes, max_snapshot_bytes;
 } KirinoDVRLimits;
+
+/* TS/MMT共通の推奨総量。max_total_bytesだけを無視し、失敗時は*outを0にする。 */
+KirinoStatus kirino_dvr_recommended_total_bytes(const KirinoDVRLimits *, uint64_t *out,
+                                                KirinoDVRFailureDetail *);
 
 /* History retains either normalized TS packets or complete raw TLV packets.
  * TS is zero so zero-initialized TS values keep their meaning. */

@@ -103,7 +103,8 @@ TLVIndex::TLVIndex(KirinoSourceIdentity *identity, uint64_t id, const KirinoDVRL
       parse_budget_(parse_limits()) {
   if (!limits.max_index_bytes || !limits_.max_index_entries || !limits.max_snapshot_bytes)
     throw api::Error{KIRINO_INVALID_DATA};
-  allocation_ = parent_->reserve(size_t(limits.max_index_bytes), LeaseKind::reservation);
+  allocation_ = parent_->reserve(size_t(limits.max_index_bytes), LeaseKind::reservation,
+                                 AllocationDomain::history);
   KirinoObservationID observation{};
   auto status = next_acquisition(*identity_, observation);
   if (status != KIRINO_OK)

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+#include "dvr/limits.hpp"
 #include "dvr_writer_fixture.hpp"
 #include "failing_new.hpp"
 #include <iostream>
@@ -75,10 +76,12 @@ void test_byte_capacity_drains_retained_history_to_eof(KirinoDVRResourceKind kin
   limits.max_past_bytes = 188 * 512;
   limits.max_future_bytes = 188 * 4096;
   if (kind == KIRINO_DVR_RESOURCE_TOTAL) {
-    limits.max_total_bytes = 300000;
+    limits.max_jobs = 0;
     limits.max_index_bytes = 250000;
     limits.max_past_bytes = 188 * 100;
     limits.max_future_bytes = 188 * 900;
+    limits.max_total_bytes =
+        kirino::dvr::budget_layout(limits).framing_bytes + limits.max_index_bytes + 32768;
   }
   Archive a(limits);
   auto position = a.range.begin;

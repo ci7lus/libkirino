@@ -22,7 +22,10 @@ struct PageSlice {
 };
 
 class BytePageRing {
+public:
   static constexpr size_t page_size = 188 * 64;
+
+private:
   const size_t capacity_;
   std::shared_ptr<Budget> budget_;
   std::shared_ptr<Lease> metadata_;

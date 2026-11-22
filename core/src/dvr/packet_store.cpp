@@ -5,8 +5,10 @@
 
 namespace kirino::dvr {
 Page::Page(size_t bytes, const std::shared_ptr<Budget> &budget, std::shared_ptr<Lease> credit)
-    : lease(credit ? std::move(credit) : budget->reserve(bytes + sizeof(Page))), size(bytes),
-      data(std::make_unique<uint8_t[]>(bytes)) {
+    : lease(credit ? std::move(credit)
+                   : budget->reserve(bytes + sizeof(Page), LeaseKind::storage,
+                                     AllocationDomain::history)),
+      size(bytes), data(std::make_unique<uint8_t[]>(bytes)) {
   lease->commit();
 }
 
@@ -17,7 +19,8 @@ BytePageRing::BytePageRing(size_t capacity, std::shared_ptr<Budget> budget)
   auto slots = 1 + (capacity_ - 1) / page_size;
   if (slots > SIZE_MAX / sizeof(std::shared_ptr<Page>))
     throw api::Error{KIRINO_INVALID_DATA};
-  metadata_ = budget_->reserve(slots * sizeof(std::shared_ptr<Page>));
+  metadata_ = budget_->reserve(slots * sizeof(std::shared_ptr<Page>), LeaseKind::storage,
+                               AllocationDomain::history);
   pages_.resize(slots);
 }
 

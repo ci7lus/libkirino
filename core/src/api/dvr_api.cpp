@@ -2,6 +2,7 @@
 #include "api/status_boundary.hpp"
 #include "dvr/archive.hpp"
 #include "dvr/failure.hpp"
+#include "dvr/limits.hpp"
 #include "dvr/recording_job.hpp"
 #include "dvr/transport_index.hpp"
 
@@ -57,6 +58,18 @@ KirinoStatus edge_locked(KirinoDVR *d, const KirinoDVRPlaybackSelection &selecti
 } // namespace
 
 extern "C" {
+KirinoStatus kirino_dvr_recommended_total_bytes(const KirinoDVRLimits *limits, uint64_t *out,
+                                                KirinoDVRFailureDetail *detail) {
+  if (out)
+    *out = 0;
+  return kirino::dvr::call(detail, KIRINO_DVR_STAGE_CREATE, [&]() -> KirinoStatus {
+    if (!limits || !out)
+      return KIRINO_INVALID_DATA;
+    *out = kirino::dvr::budget_layout(*limits).recommended_bytes;
+    return KIRINO_OK;
+  });
+}
+
 KirinoStatus kirino_dvr_create(KirinoSourceIdentity *identity, const KirinoDVRLimits *limits,
                                KirinoDVR **out, KirinoDVRFailureDetail *detail) {
   return kirino::dvr::call(detail, KIRINO_DVR_STAGE_CREATE, [&]() -> KirinoStatus {

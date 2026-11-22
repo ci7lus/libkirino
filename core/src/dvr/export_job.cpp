@@ -2,6 +2,7 @@
 #include "export_job.hpp"
 #include "api/monotonic_id.hpp"
 #include "dvr/failure.hpp"
+#include "limits.hpp"
 #include "recording_job.hpp"
 #include "tlv_index.hpp"
 #include <algorithm>
@@ -135,21 +136,30 @@ KirinoStatus admit_write_locked(KirinoDVR *d, const KirinoDVRRange *range, const
                 : 0;
         if (begin_offset < end_offset && !chunk)
           return KIRINO_LIMIT;
-        const auto tlv_count = d->tlv_index() ? d->tlv_index()->point_count() : 0;
-        auto metadata = sizeof(KirinoTSWriteJob) + chunk + sizeof(TSWriter) +
-                        (end_offset - begin_offset) / (188 * 64) * sizeof(PageSlice) +
-                        2 * sizeof(PageSlice) +
-                        (d->ts_index() ? d->ts_index()->points().size() : 0) *
-                            sizeof(KirinoTSWriteJob::TSReceipt) +
-                        tlv_count * sizeof(KirinoTSWriteJob::TLVReceipt);
-        auto allocation = d->budget->reserve(sizeof(KirinoTSWriteJob) + sizeof(TSWriter) +
-                                             sizeof(WriteControl) + 64);
-        auto buffer_allocation =
-            d->budget->reserve(metadata - sizeof(KirinoTSWriteJob) - sizeof(TSWriter));
+        size_t ts_count = 0, tlv_count = 0;
+        auto ts_matches = [&](const AccessPoint &p) {
+          return begin_offset < end_offset && (!range || p.service == range->begin.service.value) &&
+                 p.end_offset <= end_offset && p.pes_offset >= begin_offset;
+        };
+        auto tlv_matches = [&](const TLVIndex::Point &p) {
+          return begin_offset < end_offset && (!range || p.service == range->begin.service.value) &&
+                 p.end <= end_offset && p.begin >= begin_offset;
+        };
+        if (d->ts_index())
+          for (const auto &p : d->ts_index()->points())
+            if (ts_matches(p))
+              ++ts_count;
+        if (d->tlv_index())
+          d->tlv_index()->each([&](const auto &p) {
+            if (tlv_matches(p))
+              ++tlv_count;
+          });
+        auto metadata = write_buffer_bytes(chunk, end_offset - begin_offset, ts_count, tlv_count);
+        auto allocation = d->budget->reserve(write_job_bytes());
+        auto buffer_allocation = d->budget->reserve(metadata);
         auto saved_capacity = ingress ? ingress->max_ranges : 1;
         auto result_allocation =
-            d->budget->reserve(sizeof(KirinoTSWriteResult) + std::strlen(path) + 1 +
-                               saved_capacity * sizeof(KirinoTSSavedRange));
+            d->budget->reserve(write_result_bytes(std::strlen(path) + 1, saved_capacity));
         auto job = std::make_unique<KirinoTSWriteJob>();
         auto result = std::make_unique<KirinoTSWriteResult>();
         result->lease = std::move(result_allocation);
@@ -173,17 +183,15 @@ KirinoStatus admit_write_locked(KirinoDVR *d, const KirinoDVRRange *range, const
         job->buffer_lease = std::move(buffer_allocation);
         job->pin_quota = std::move(pin);
         job->scratch.resize(chunk);
-        job->receipts.reserve((d->ts_index() ? d->ts_index()->points().size() : 0));
+        job->receipts.reserve(ts_count);
         if (d->ts_index())
           for (const auto &p : d->ts_index()->points())
-            if ((!range || p.service == range->begin.service.value) && p.end_offset <= end_offset &&
-                p.pes_offset >= begin_offset)
+            if (ts_matches(p))
               job->receipts.push_back({d->ts_index()->position(p), p.end_offset});
         job->tlv_receipts.reserve(tlv_count);
         if (const auto *tlv = d->tlv_index())
           tlv->each([&](const TLVIndex::Point &p) {
-            if ((!range || p.service == range->begin.service.value) && p.end <= end_offset &&
-                p.begin >= begin_offset)
+            if (tlv_matches(p))
               job->tlv_receipts.push_back(
                   {tlv->position(p), p.begin, p.end,
                    p.playback_accessible() && p.bootstrap && *p.bootstrap >= begin_offset});
@@ -338,6 +346,7 @@ void KirinoTSWriteJob::finish(KirinoTSWriteEnd end, int error) {
     if (!owner->store && owner->jobs.empty()) {
       owner->framer.reset();
       owner->tlv_framer.reset();
+      std::vector<uint8_t>().swap(owner->prefix);
       owner->control.reset();
     }
   }

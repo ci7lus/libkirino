@@ -43,27 +43,22 @@ std::optional<KirinoDVRTransport> classify(std::span<const uint8_t> bytes, bool 
   return KIRINO_DVR_TRANSPORT_TS;
 }
 
-static size_t history_capacity(const KirinoDVRLimits &limits) {
-  if ((limits.max_past_bytes && limits.max_past_bytes < 188) ||
-      (limits.max_future_bytes && limits.max_future_bytes < 188) ||
-      limits.max_past_bytes > SIZE_MAX - limits.max_future_bytes || !limits.max_total_bytes ||
-      limits.max_total_bytes > SIZE_MAX)
-    throw api::Error{KIRINO_INVALID_DATA};
-  if (!limits.max_past_bytes)
-    return 0;
-  auto bytes = limits.max_past_bytes / 188 * 188 + limits.max_future_bytes / 188 * 188;
-  if (bytes > limits.max_total_bytes)
-    throw api::Error{KIRINO_INVALID_DATA};
-  return size_t(bytes);
-}
 } // namespace kirino::dvr
 
 KirinoDVR::KirinoDVR(KirinoSourceIdentity *source, KirinoDVRLimits l)
-    : limits(kirino::dvr::resolve_limits(l)),
-      budget(std::make_shared<kirino::dvr::Budget>(size_t(l.max_total_bytes))) {
+    : limits(kirino::dvr::resolve_limits(l)) {
   if (!kirino::api::allocate_monotonic(next_dvr_id, id))
     throw kirino::api::Error{KIRINO_LIMIT};
-  auto capacity = kirino::dvr::history_capacity(l);
+  auto layout = kirino::dvr::budget_layout(l);
+  auto capacity = layout.history_capacity;
+  if (!l.max_total_bytes || l.max_total_bytes > SIZE_MAX || capacity > l.max_total_bytes)
+    throw kirino::api::Error{KIRINO_INVALID_DATA};
+  if (layout.live_bytes > l.max_total_bytes)
+    throw kirino::dvr::ResourceError(KIRINO_DVR_RESOURCE_TOTAL, KIRINO_DVR_UNIT_BYTES,
+                                     layout.live_bytes, 0, l.max_total_bytes);
+  budget =
+      std::make_shared<kirino::dvr::Budget>(size_t(l.max_total_bytes), KIRINO_DVR_RESOURCE_TOTAL,
+                                            size_t(l.max_total_bytes) - layout.live_bytes);
   snapshots = std::make_shared<kirino::dvr::Budget>(size_t(l.max_snapshot_bytes),
                                                     KIRINO_DVR_RESOURCE_SNAPSHOT);
   readers = std::make_shared<kirino::dvr::Budget>(size_t(l.max_reader_bytes),
@@ -71,7 +66,9 @@ KirinoDVR::KirinoDVR(KirinoSourceIdentity *source, KirinoDVRLimits l)
   export_pins = std::make_shared<kirino::dvr::Budget>(size_t(l.max_export_pin_bytes),
                                                       KIRINO_DVR_RESOURCE_EXPORT_PIN);
   if (capacity) {
-    control = budget->reserve(sizeof(KirinoDVR) + sizeof(kirino::transport::TSFramer));
+    control = budget->reserve(layout.framing_bytes, kirino::dvr::LeaseKind::storage,
+                              kirino::dvr::AllocationDomain::history);
+    prefix.reserve(classify_bytes);
     store = std::make_unique<kirino::dvr::BytePageRing>(capacity, budget);
     framer = std::make_unique<kirino::transport::TSFramer>();
   } else {
@@ -203,9 +200,8 @@ std::unique_ptr<kirino::dvr::HistoryIndex> KirinoDVR::make_index(uint64_t next) 
     // One parser reservation per history, kept across restarts.
     if (!tlv_allocation)
       tlv_allocation =
-          budget->reserve(kirino::dvr::TLVIndex::parse_bytes + sizeof(kirino::dvr::TLVFramer) +
-                              kirino::dvr::TLVFramer::capacity,
-                          kirino::dvr::LeaseKind::reservation);
+          budget->reserve(kirino::dvr::TLVIndex::parse_bytes, kirino::dvr::LeaseKind::reservation,
+                          kirino::dvr::AllocationDomain::history);
     return std::make_unique<kirino::dvr::TLVIndex>(identity, next, limits, budget);
   }
   return std::make_unique<kirino::dvr::TransportIndex>(identity, next, limits, budget);
@@ -214,8 +210,11 @@ std::unique_ptr<kirino::dvr::HistoryIndex> KirinoDVR::make_index(uint64_t next) 
 void KirinoDVR::framed_recording() {
   if (tlv_framer)
     return;
-  control = budget->reserve(sizeof(KirinoDVR) + sizeof(kirino::dvr::TLVFramer) +
-                            kirino::dvr::TLVFramer::capacity);
+  if (!control) {
+    auto allocation = budget->reserve(kirino::dvr::budget_layout(limits).framing_bytes);
+    prefix.reserve(classify_bytes);
+    control = std::move(allocation);
+  }
   tlv_framer = std::make_unique<kirino::dvr::TLVFramer>();
 }
 
@@ -246,8 +245,8 @@ void KirinoDVR::identify(KirinoDVRTransport kind) {
   }
   // On failure the empty TS index stays in place and never observes TLV.
   try {
+    framed_recording();
     auto next = make_index(id);
-    tlv_framer = std::make_unique<kirino::dvr::TLVFramer>();
     index = std::move(next);
   } catch (const kirino::dvr::ResourceError &error) {
     end_history(kirino::dvr::failure(KIRINO_DVR_STAGE_HISTORY_PACKET, error), received_end);
@@ -277,6 +276,11 @@ void KirinoDVR::flush_prefix(bool final) {
 }
 
 void KirinoDVR::feed(std::span<const uint8_t> bytes, uint64_t offset) {
+  if (!control && !bytes.empty()) {
+    auto allocation = budget->reserve(kirino::dvr::budget_layout(limits).framing_bytes);
+    prefix.reserve(classify_bytes);
+    control = std::move(allocation);
+  }
   if (transport_identified) {
     ingest(bytes, offset, false);
     return;
@@ -336,7 +340,8 @@ void KirinoDVR::end_history(KirinoDVRFailureDetail detail, uint64_t end) {
   detail.reason = why;
   auto capacity = detail.native_status == KIRINO_LIMIT && detail.has_resource &&
                   (detail.resource.kind == KIRINO_DVR_RESOURCE_INDEX ||
-                   detail.resource.kind == KIRINO_DVR_RESOURCE_TOTAL);
+                   detail.resource.kind == KIRINO_DVR_RESOURCE_TOTAL ||
+                   detail.resource.kind == KIRINO_DVR_RESOURCE_HISTORY);
   last_history_end = {capacity ? KIRINO_DVR_HISTORY_CAPACITY_LIMIT : KIRINO_DVR_HISTORY_FAILURE,
                       id,
                       reception_id,

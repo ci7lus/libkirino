@@ -730,7 +730,7 @@ void parser_budget_failure_keeps_status_and_capture() {
   CHECK_EQ(status.window.state, KIRINO_DVR_SEALED);
   CHECK_EQ(status.last_history_end.kind, KIRINO_DVR_HISTORY_CAPACITY_LIMIT);
   CHECK(status.last_history_end.detail.has_resource);
-  CHECK_EQ(status.last_history_end.detail.resource.kind, KIRINO_DVR_RESOURCE_TOTAL);
+  CHECK_EQ(status.last_history_end.detail.resource.kind, KIRINO_DVR_RESOURCE_HISTORY);
   CHECK(!status.finished);
   dvr.feed(mmt_live_fixture::live_wire(1, 4), 3 * part);
   CHECK(!dvr.status().finished);

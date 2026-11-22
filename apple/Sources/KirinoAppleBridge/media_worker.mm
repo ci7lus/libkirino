@@ -2952,19 +2952,18 @@ extern "C" KirinoStatus kirino_owned_clock_proof_source_position(const KirinoOwn
   *out = {};
   if (!p->clock)
     return KIRINO_UNSUPPORTED;
-  const auto &root = p->clock->origin ? p->clock->origin : p->clock;
-  if (root->point.kind == KIRINO_TRANSPORT_MMT) {
-    // The presented access unit's first input byte and its time on the
-    // playback timeline; the caller supplies that timeline's origin.
-    if (!root->point.observation.source.value || !root->point.observation.acquisition_epoch ||
-        !p->pts.valid || p->pts.timescale <= 0)
+  const auto &point = p->clock->point;
+  if (point.kind == KIRINO_TRANSPORT_MMT) {
+    if (!point.observation.source.value || !point.observation.acquisition_epoch || !p->pts.valid ||
+        p->pts.timescale <= 0)
       return KIRINO_UNSUPPORTED;
-    out->raw_observation = root->point.observation;
+    out->raw_observation = point.observation;
     out->transport = KIRINO_DVR_TRANSPORT_TLV;
-    out->tlv_raw_offset = root->point.physical_offset;
+    out->tlv_raw_offset = point.physical_offset;
     out->tlv_time = p->pts;
     return KIRINO_OK;
   }
+  const auto &root = p->clock->origin ? p->clock->origin : p->clock;
   if (root->point.kind != KIRINO_TRANSPORT_TS)
     return KIRINO_UNSUPPORTED;
   if (!root->point.observation.source.value || !root->point.observation.acquisition_epoch ||

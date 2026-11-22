@@ -238,6 +238,7 @@ if let data = image.encodedData {
 `destinationURL`はアプリで用意します。この例はHDR映像もSDRのPNGに変換して保存します。  
 `captureImage(_:)`は、通常表示または稼働中のPiPの映像から、アプリが保持できる画像を作ります。映像のクリーンアパーチャとSARを反映し、正方形ピクセルで出力します。上限は1辺8192ピクセル、総画素数8192×4320です。ファイル名と保存先はアプリが決めます。  
 既定の`.currentPlaybackFrame`は、レンダラーで観測したフレームまたは出力が保持する凍結フレームを優先します。どちらも得られないときは、`PTS <= clock < PTS + duration`を満たすフレームを投入済みの履歴から選びます。現行のソース、世代、提示エポック、ネイティブエポック、映像の選択、出力経路で候補が一意に決まることが条件です。`.displayedOnly`はレンダラーの観測または凍結を要求します。`metadata.output`と`metadata.frameEvidence`で、取得した出力先と根拠を確認できます。  
+`metadata.captionStatus`は、合成した場合は`.applied`、両方のプレーンが空か非表示の場合は`.absent`、映像のみを指定した場合は`.notRequested`です。通常表示では自動選択の対象となる字幕トラックがないプレーンも空として扱います。`.currentPlaybackFrame`はフレームを選んだ時点で字幕を照合できなければ、映像と`.unavailable(理由)`を返します。`.displayedOnly`は要求された字幕の照合も同じ期限まで待ち、照合できなければその理由をエラーで返します。  
 `sdrVideo`は8ビットsRGB画像の符号化を指定します。`hdrVideo`の`.preserve(HDRImageEncoding?)`はHLGまたはPQの伝達特性を保って10ビットBT.2100の画像を返します。既定値は`.preserve(nil)`です。`.sdr(ImageEncoding?)`はHDRを8ビットsRGBに変換します。`nil`は画像だけを返し、符号化する場合はSDRにPNG・JPEG・HEIF、HDR保持にHEIFを指定できます。JPEGとHEIFの品質は0以上1以下の有限値です。結果の`encoding`で`encodedData`の形式を確認できます。  
 HDRのSDR変換では、203 cd/m²を基準白とする線形輝度に直します。基準白の0.8倍までは輝度を保ち、それより明るい部分は1に近づくよう圧縮してから字幕を合成します。HDRを保持する画像では字幕の白を203 cd/m²に合わせます。`metadata.outputColor`は`.sRGB`、`.sRGBMappedFromHLG`、`.sRGBMappedFromPQ`、`.hlg`、`.pq`のいずれかです。  
 色変換はBT.601、BT.709、BT.2020のSDR、xvYCC、HLG、プログレッシブのHEVC Main 10のPQに対応します。未指定の色項目を補い、レンジは画素形式を使います。矛盾を解消した項目と補完した項目は`metadata.colorInterpretation`に記録し、元の宣言と根拠は`metadata.sourceVideoMetadata`に保持します。解釈できない明示的な色の指定には`unsupportedColorMetadata`を返します。  

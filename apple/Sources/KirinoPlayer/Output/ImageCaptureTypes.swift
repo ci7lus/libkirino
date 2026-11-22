@@ -28,8 +28,10 @@ public enum ImageOutputColor: Sendable, Equatable {
 }
 public enum ImageCaptureFramePolicy: Sendable, Equatable {
   /// Use an observed frame, or the accepted frame covering the playback clock.
+  /// Include matching captions available when the frame is selected.
   case currentPlaybackFrame
   /// Require a renderer observation or a frame held by the output.
+  /// If captions are requested, require a matching caption observation.
   case displayedOnly
 }
 
@@ -177,14 +179,5 @@ final class DisplayImageSource: @unchecked Sendable {
     self.captions = captions
     self.captionObservation = captionObservation
     self.lease = lease
-  }
-
-  func withoutCaptions(reason: ImageCaptureUnavailable) -> DisplayImageSource {
-    let observed = ObservedVideo(
-      pixelBuffer: pixelBuffer, sample: sample, identity: identity,
-      output: output, stamp: videoObservation, evidence: frameEvidence)
-    return DisplayImageSource(
-      sample: sample, pixelBuffer: pixelBuffer, observed: observed,
-      captions: nil, captionObservation: nil, lease: lease, captionStatus: .unavailable(reason))
   }
 }

@@ -842,6 +842,7 @@ public actor PlaybackSession {
     let incarnation = sourceIncarnation
     let operation = userOperationRevision
     let videoRequest = videoIntent.revision
+    let requiresMatchedCaptions = request.framePolicy == .displayedOnly && request.includeCaptions
     let deadline = ContinuousClock.now + .seconds(2)
     var unavailable = ImageCaptureUnavailable.noDisplayedVideo
     while true {
@@ -864,23 +865,15 @@ public actor PlaybackSession {
         unavailable = .outputUnavailable
       }
       if let (candidate, pipRevision) = observation, scope == imageCaptureScope {
-        let fallbackAllowed = expired && request.framePolicy == .currentPlaybackFrame
-        let captionReady: Bool
-        if case .unavailable(let reason) = candidate.captionStatus {
+        if requiresMatchedCaptions, case .unavailable(let reason) = candidate.captionStatus {
           unavailable = reason
-          captionReady = false
         } else {
-          captionReady = true
-        }
-        if fallbackAllowed || captionReady {
           let source = try await candidate.copy(budget: presentationBudget)
           try await checkImageCapture(scope, pipRevision: pipRevision)
-          if !captionReady { return (source, scope, pipRevision) }
-          if let before, !captionPresentation.captureSnapshot().matches(before) {
+          if requiresMatchedCaptions, let before,
+            !captionPresentation.captureSnapshot().matches(before)
+          {
             unavailable = .captionApplying
-            if fallbackAllowed {
-              return (source.withoutCaptions(reason: unavailable), scope, pipRevision)
-            }
           } else {
             return (source, scope, pipRevision)
           }

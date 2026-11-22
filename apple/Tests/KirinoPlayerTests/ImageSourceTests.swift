@@ -56,6 +56,56 @@ final class ImageSourceTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(source.captions?.caption.text, receipt.caption.text)
     XCTAssertTrue(source.captions?.caption.image === receipt.caption.image)
   }
+  func testCaptureMatchesCaptionIntervalInTheVideoNativeEpoch() async throws {
+    let result = try await CaptionInformationTests.result(at: .init(value: 1500, timescale: 1000))
+    let pendingSuperimpose = CaptionRenderResult(
+      key: .init(
+        source: result.key.source, observation: result.key.observation, scope: result.key.scope,
+        epoch: result.key.epoch, component: .init(sourceID: result.key.source, value: 2),
+        plane: .superimpose, output: .normal, selectionRevision: 1, renderRevision: 1,
+        fontRevision: 0, documentSerial: 0, visible: true, documentState: .pending),
+      document: nil, image: nil, position: result.position, state: .pending, failure: nil)
+    let document = try XCTUnwrap(result.document)
+    XCTAssertNotNil(result.image)
+    XCTAssertTrue(document.end.valid)
+    let native = document.nativeEpoch
+    let laterFrame = CMTime(value: 1600, timescale: 1000)
+    let cases = [
+      (nativeEpoch: native, presentationEpoch: native + 1, pts: laterFrame, matches: true),
+      (nativeEpoch: native + 1, presentationEpoch: native, pts: laterFrame, matches: false),
+      (
+        nativeEpoch: native, presentationEpoch: native + 1, pts: document.end.cmTime, matches: false
+      ),
+    ]
+    for frame in cases {
+      let sample = try SyntheticSamples.video(at: frame.pts)
+      let scope = PresentationScope(
+        sourceID: document.source, generation: result.key.scope.generation,
+        epoch: frame.presentationEpoch)
+      let identity = PresentationIdentity(
+        scope: scope, nativeEpoch: frame.nativeEpoch,
+        sampleID: VideoSampleIdentity(serial: 2, decodedFrameSerial: 2, outputIndex: 0),
+        trackID: PlaybackTrackID(sourceID: document.source, value: 1),
+        pts: PlaybackTime(frame.pts, epoch: scope.epoch),
+        duration: PlaybackTime(CMSampleBufferGetDuration(sample), epoch: scope.epoch))
+      let video = ObservedVideo(
+        pixelBuffer: try XCTUnwrap(CMSampleBufferGetImageBuffer(sample)), sample: sample,
+        identity: identity, output: .normal,
+        stamp: VideoObservationStamp(revision: 2, uptimeNanoseconds: 20))
+      let candidate = ImageCaptureCandidate(video: video)
+      for results in [[result], [result, pendingSuperimpose]] {
+        let receipt = AppliedCaptionSnapshot(
+          scope: result.key.scope, sequence: 1, results: results,
+          position: PlaybackTime(result.position.cmTime, epoch: scope.epoch))
+        let withoutComponents: Set<CaptionPlane> = results.count == 1 ? [.superimpose] : []
+        XCTAssertEqual(
+          candidate.canUseInlineCaption(
+            receipt, at: frame.pts, withoutComponents: withoutComponents),
+          frame.matches,
+          "native epoch \(frame.nativeEpoch), PTS \(frame.pts), planes \(results.count)")
+      }
+    }
+  }
   @MainActor func testMailboxSnapshotRejectsPendingVisibility() async throws {
     let mailbox = CaptionPresentationMailbox { _ in }
     let scope = CaptionScope(generation: 1, revision: 1)

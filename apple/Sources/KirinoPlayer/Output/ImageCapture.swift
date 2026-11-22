@@ -35,16 +35,20 @@ struct ImageCaptureCandidate: Sendable {
     else { return false }
     if DisplayObservation.covers(observedAt.cmTime, pts: pts, duration: duration) { return true }
     guard CMTimeCompare(observedAt.cmTime, position) <= 0 else { return false }
+    let hasRenderedPlane = receipt.caption.image != nil || receipt.superimpose.image != nil
     return receipt.planesForCapture.allSatisfy { (kind, plane) in
+      // A plane without a raster contributes no pixels to the applied overlay.
+      if hasRenderedPlane && plane.image == nil { return true }
       switch plane.state {
       case .hidden, .absent: return true
       case .unobserved: return withoutComponents.contains(kind)
       case .available:
-        guard plane.start.epoch == identity.scope.epoch,
+        // The subtitle store stamps cue times with the decoder epoch.
+        guard plane.start.epoch == identity.nativeEpoch,
           plane.start.valid, CMTimeCompare(plane.start.cmTime, position) <= 0
         else { return false }
         return !plane.end.valid
-          || (plane.end.epoch == identity.scope.epoch
+          || (plane.end.epoch == identity.nativeEpoch
             && CMTimeCompare(position, plane.end.cmTime) < 0)
       default: return false
       }

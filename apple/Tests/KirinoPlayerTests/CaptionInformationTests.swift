@@ -28,12 +28,12 @@ final class CaptionInformationTests: XCTestCase, @unchecked Sendable {
   static func result(
     plane: CaptionPlane = .caption, state: CaptionDisplayState = .available,
     scope: CaptionScope = CaptionScope(generation: 1, revision: 1),
-    width: Int32 = 960, height: Int32 = 540, fonts: CaptionFontSettings = .init()
+    width: Int32 = 960, height: Int32 = 540, fonts: CaptionFontSettings = .init(),
+    at time: PlaybackTime = .init(value: 3000, timescale: 1000)
   ) async throws -> CaptionRenderResult {
     let (timeline, catalog) = try await CaptionSelectionTests.fixtureTimeline("p5-two-planes")
     let component = try XCTUnwrap(
       CaptionSettings().selectedComponent(in: catalog, plane: plane))
-    let time = PlaybackTime(value: 3000, timescale: 1000)
     let doc = try XCTUnwrap(
       timeline.select(
         component: component, plane: plane, at: time, settings: CaptionSettings(),

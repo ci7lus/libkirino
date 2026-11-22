@@ -13,6 +13,7 @@ private struct CapturedImageEvidence: Encodable {
   let videoObservation: VideoObservationStamp
   let captionObservation: VideoObservationStamp?
   let captionSequence: UInt64?
+  let captureDurationMilliseconds: Double
   let output, frameEvidence, captionStatus, outputColor: String
   let playbackClock: PlaybackTime?
   let inferredColorFields, conflictingColorFields: [String]
@@ -57,8 +58,10 @@ private struct ImageCaptureProbeReport: Encodable {
     for index in 0..<4 {
       let encoding: ImageEncoding? = index == 0 ? .png : index == 1 ? .jpeg(quality: 1) : nil
       let hdrEncoding: HDRImageEncoding? = encoding == nil ? nil : .heif(quality: 1)
+      let started = DispatchTime.now().uptimeNanoseconds
       let captured = try await session.captureImage(
         .init(sdrVideo: encoding, hdrVideo: .preserve(hdrEncoding)))
+      let captureDuration = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
       guard captured.metadata.identity.sampleID != nil else {
         throw NSError(domain: "ImageCaptureProbe", code: 1)
       }
@@ -85,6 +88,7 @@ private struct ImageCaptureProbeReport: Encodable {
           videoObservation: metadata.videoObservation,
           captionObservation: metadata.captionObservation,
           captionSequence: captured.captions?.sequence,
+          captureDurationMilliseconds: captureDuration,
           output: String(describing: metadata.output), frameEvidence: evidence,
           captionStatus: String(describing: metadata.captionStatus),
           outputColor: String(describing: metadata.outputColor), playbackClock: clock,
@@ -104,6 +108,13 @@ private struct ImageCaptureProbeReport: Encodable {
       _ = try await session.captureImage()
     } catch ImageCaptureFailure.busy { report.resultLimitRejected = true }
     report.audioAfter = await session.observation().audioSamples
+    let audioDeadline = ContinuousClock.now + .seconds(2)
+    while report.audioExpected && report.audioAfter <= report.audioBefore
+      && ContinuousClock.now < audioDeadline
+    {
+      try await Task.sleep(for: .milliseconds(20))
+      report.audioAfter = await session.observation().audioSamples
+    }
     report.peakImageBytes = await session.presentationResourceUsage().peakImageBytes
     let usage = await session.presentationResourceUsage()
     report.peakPiPBytes = usage.peakPiPBytes

@@ -101,6 +101,24 @@ final class ImageCaptureConcurrencyTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(result.metadata.captionStatus, .absent)
     XCTAssertNil(result.captions?.image)
   }
+  func testCurrentPlaybackCaptureReturnsPromptlyWhenCaptionsAreUnavailable() async throws {
+    let gate = ImageRenderGate()
+    gate.release.signal()
+    let (session, _, catalog) = try await setup(gate)
+    addTeardownBlock { await session.stop() }
+    let missing = PlaybackTrackID(sourceID: catalog.sourceID, value: .max)
+    try await session.setCaptionSettings(.init(component: .specified(missing)), for: .caption)
+
+    let start = ContinuousClock.now
+    let acquired = try await session.captureImage()
+    XCTAssertLessThan(start.duration(to: .now), .seconds(1))
+    XCTAssertEqual(acquired.metadata.identity.sampleID?.serial, 1)
+    guard case .unavailable = acquired.metadata.captionStatus else {
+      XCTFail("Capture must report that captions could not be matched")
+      return
+    }
+    XCTAssertNil(acquired.captions)
+  }
   func testCancelDuringNoncancelableWorkDropsDeliveryAndReleasesBudget() async throws {
     let gate = ImageRenderGate()
     let (session, _, _) = try await setup(gate)

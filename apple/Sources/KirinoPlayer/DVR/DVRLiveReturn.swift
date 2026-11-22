@@ -76,23 +76,24 @@ final class DVRReturnUpdates: @unchecked Sendable {
     let pair = AsyncStream.makeStream(
       of: DVRReturnProgress.self, bufferingPolicy: .bufferingNewest(1))
     let id = UUID()
-    lock.withLock {
-      guard subscribers.count < 8 else {
-        pair.continuation.finish()
-        return
-      }
+    let admitted = lock.withLock {
+      guard subscribers.count < 8 else { return false }
       subscribers[id] = pair.continuation
+      // The new stream has no consumer yet, so replay cannot resume a task.
       if let latest { pair.continuation.yield(latest) }
+      return true
     }
     pair.continuation.onTermination = { [weak self] _ in self?.remove(id) }
+    if !admitted { pair.continuation.finish() }
     return pair.stream
   }
   private func remove(_ id: UUID) { lock.withLock { _ = subscribers.removeValue(forKey: id) } }
   func publish(_ value: DVRReturnProgress) {
-    lock.withLock {
+    let continuations = lock.withLock {
       latest = value
-      for continuation in subscribers.values { continuation.yield(value) }
+      return Array(subscribers.values)
     }
+    for continuation in continuations { continuation.yield(value) }
   }
   deinit { for continuation in subscribers.values { continuation.finish() } }
 }

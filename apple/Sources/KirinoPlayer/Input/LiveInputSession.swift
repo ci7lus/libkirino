@@ -123,7 +123,7 @@ public actor LiveInputSession {
   private var connection: LiveConnection?
   private var lastTerminal: LiveReceptionState?
   private var closing: Task<Void, Never>?
-  private var subscribers: [UUID: (LiveInputKind, LiveInputReservation)] = [:]
+  private var subscribers: [UUID: LiveInputKind] = [:]
   private var revision: UInt64 = 0
   public init(request: HTTPRequest, configuration: LiveInputConfiguration) throws {
     try self.init(request: request, configuration: configuration, connectionTimeout: 60)
@@ -156,36 +156,40 @@ public actor LiveInputSession {
   private func attach(_ kind: LiveInputKind, id: UUID) async throws -> LiveInputLease {
     await closing?.value
     guard !Task.isCancelled else { throw InputFailure.cancelled }
-    guard !subscribers.values.contains(where: { $0.0 == kind }) else {
+    guard !subscribers.values.contains(kind) else {
       throw InputFailure.invalidRequest
     }
     let capacity =
       kind == .livePlayback ? configuration.liveReaderBytes : configuration.dvrIngressBytes
-    let reservation: LiveInputReservation
-    if kind == .captureFeed {
-      reservation = try budget.reserveForDVR(capacity, operation: .start, stage: .captureAttach)
-    } else {
-      reservation = try budget.reserve(capacity)
+    let current: LiveConnection
+    let queue: InputBuffer
+    do {
+      let reservation: LiveInputReservation
+      if kind == .captureFeed {
+        reservation = try budget.reserveForDVR(capacity, operation: .start, stage: .captureAttach)
+      } else {
+        reservation = try budget.reserve(capacity)
+      }
+      if connection == nil {
+        guard revision < UInt64.max else { throw InputFailure.noMemory }
+        revision += 1
+        connection = try LiveConnection(
+          request: request, configuration: configuration,
+          budget: budget, revision: revision, connectionTimeout: connectionTimeout,
+          forDVR: kind == .captureFeed)
+        lastTerminal = nil
+        #if DEBUG
+          diagnosticPublisher.activate(revision: revision)
+        #endif
+      }
+      current = connection!
+      queue = current.fanout.add(id, kind: kind, capacity: capacity, reservation: reservation)
     }
-    if connection == nil {
-      guard revision < UInt64.max else { throw InputFailure.noMemory }
-      revision += 1
-      connection = try LiveConnection(
-        request: request, configuration: configuration,
-        budget: budget, revision: revision, connectionTimeout: connectionTimeout,
-        forDVR: kind == .captureFeed)
-      lastTerminal = nil
-      #if DEBUG
-        diagnosticPublisher.activate(revision: revision)
-      #endif
-    }
-    let current = connection!
-    let queue = current.fanout.add(id, kind: kind, capacity: capacity)
     #if DEBUG
       current.publishDiagnostic(diagnosticPublisher, budget: budget, force: true)
     #endif
     let offset = queue.position
-    subscribers[id] = (kind, reservation)
+    subscribers[id] = kind
     if current.opening == nil {
       current.opening = Task { try await current.input.open() }
     }
@@ -236,7 +240,7 @@ public actor LiveInputSession {
       }
       let driver = SharedLiveInput(
         queue: queue, owner: self, id: id,
-        capabilities: capabilities, witness: current.input.identityWitness, reservation: reservation
+        capabilities: capabilities, witness: current.input.identityWitness
       )
       return LiveInputLease(
         id: id, kind: kind, receptionID: current.revision,

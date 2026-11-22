@@ -11,7 +11,9 @@ final class InputBuffer: @unchecked Sendable {
     case cancelled
   }
   private let condition = NSCondition()
+  private let capacity: Int
   private var storage: [UInt8]
+  private var reservation: LiveInputReservation?
   private var head = 0
   private var count = 0
   private var offset: UInt64
@@ -26,7 +28,7 @@ final class InputBuffer: @unchecked Sendable {
   private func snapshot(failure: InputFailure?, write: Int?) -> PlaybackInputQueueState {
     .init(
       observedAt: DispatchTime.now().uptimeNanoseconds, bytes: count,
-      capacity: storage.count, peakBytes: peak, position: offset, lastReadAt: lastReadAt,
+      capacity: capacity, peakBytes: peak, position: offset, lastReadAt: lastReadAt,
       failure: failure, failedWriteBytes: write)
   }
   private func rememberFailure(_ failure: InputFailure, write: Int? = nil) {
@@ -49,7 +51,7 @@ final class InputBuffer: @unchecked Sendable {
         case .cancelled: value.phase = "cancelled"
         }
         value.bufferedBytes = count
-        value.capacityBytes = storage.count
+        value.capacityBytes = capacity
         value.waitingReaders = readers
         return value
       }
@@ -57,9 +59,14 @@ final class InputBuffer: @unchecked Sendable {
   #endif
 
   private let overflow: InputOverflowPolicy
-  init(capacity: Int, offset: UInt64 = 0, overflow: InputOverflowPolicy = .discard) {
+  init(
+    capacity: Int, offset: UInt64 = 0, overflow: InputOverflowPolicy = .discard,
+    reservation: LiveInputReservation? = nil
+  ) {
     precondition(capacity > 0)
+    self.capacity = capacity
     self.overflow = overflow
+    self.reservation = reservation
     storage = [UInt8](repeating: 0, count: capacity)
     self.offset = offset
   }
@@ -294,6 +301,8 @@ final class InputBuffer: @unchecked Sendable {
     condition.lock()
     state = .cancelled
     count = 0
+    storage = []
+    reservation = nil
     let waiter = capacityWaiter
     capacityWaiter = nil
     condition.broadcast()

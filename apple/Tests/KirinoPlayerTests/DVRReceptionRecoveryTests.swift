@@ -487,7 +487,7 @@ final class DVRReceptionRecoveryTests: XCTestCase, @unchecked Sendable {
     inputAssertEqual(await h.input.statistics().activeHTTPRequests, 1)
     XCTAssertEqual(h.server.requests.count, 1)
     if largeBudget {
-      inputAssertEqual(await h.input.statistics().reservedBytes, stats.reservedBytes)
+      inputAssertEqual(await h.input.statistics().reservedBytes, h.inputConfiguration.maxTotalBytes)
     }
     let path = FileManager.default.temporaryDirectory.appendingPathComponent(
       UUID().uuidString + ".ts")
@@ -549,28 +549,35 @@ final class DVRReceptionRecoveryTests: XCTestCase, @unchecked Sendable {
 
 private final class FailedCaptureHarness: @unchecked Sendable {
   let server: HTTPFixtureServer
+  let inputConfiguration: LiveInputConfiguration
   let input: LiveInputSession
   let dvr: DVRSession
   let raw: LiveInputLease
   init(largeBudget: Bool = false) async throws {
     server = try HTTPFixtureServer(.persistent, body: dvrTransport())
     let gate = DVRHeaderGate()
-    input = try LiveInputSession(
-      request: .init(url: server.url, kind: .live, headers: { await gate.headers() }),
-      configuration: .init(maxTotalBytes: (largeBudget ? 240 : 8) << 20, dvrIngressBytes: 512))
     var limits = DVRResourceLimits(maxTotalBytes: (largeBudget ? 224 : 6) << 20)
     limits.indexBytes = 1 << 20
-    dvr = try DVRSession(
-      configuration: .init(
-        buffers: .init(
-          pastBufferBytes: largeBudget ? 64 << 20 : 188 * 64,
-          futureBufferBytes: largeBudget ? 128 << 20 : 188 * 64), resourceLimits: limits))
+    let configuration = DVRConfiguration(
+      buffers: .init(
+        pastBufferBytes: largeBudget ? 64 << 20 : 188 * 64,
+        futureBufferBytes: largeBudget ? 128 << 20 : 188 * 64), resourceLimits: limits)
+    inputConfiguration =
+      largeBudget
+      ? try LiveInputConfiguration(forDVR: configuration, dvrIngressBytes: 512)
+      : LiveInputConfiguration(maxTotalBytes: 8 << 20, dvrIngressBytes: 512)
+    input = try LiveInputSession(
+      request: .init(url: server.url, kind: .live, headers: { await gate.headers() }),
+      configuration: inputConfiguration)
+    dvr = try DVRSession(configuration: configuration)
     let input = input
     let dvr = dvr
     let live = Task { try await input.attach(.livePlayback) }
     let capture = Task { try await dvr.start(input) }
     let deadline = ContinuousClock.now + .seconds(3)
-    let target = ((largeBudget ? 224 : 6) << 20) + 262144 + 65536 + 512
+    let target =
+      limits.maxTotalBytes + inputConfiguration.inputBufferBytes
+      + inputConfiguration.liveReaderBytes + inputConfiguration.dvrIngressBytes
     while await input.statistics().reservedBytes < target, ContinuousClock.now < deadline {
       await Task.yield()
     }

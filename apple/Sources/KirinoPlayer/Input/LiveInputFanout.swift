@@ -37,11 +37,14 @@ final class LiveInputFanout: @unchecked Sendable {
       }
     }
   #endif
-  func add(_ id: UUID, kind: LiveInputKind, capacity: Int) -> InputBuffer {
+  func add(
+    _ id: UUID, kind: LiveInputKind, capacity: Int, reservation: LiveInputReservation? = nil
+  ) -> InputBuffer {
     lock.withLock {
       // Playback paces its reader by the clock, so it can never win back what it lost.
       let queue = InputBuffer(
-        capacity: capacity, offset: tail, overflow: kind == .livePlayback ? .stopReader : .discard)
+        capacity: capacity, offset: tail,
+        overflow: kind == .livePlayback ? .stopReader : .discard, reservation: reservation)
       queues[id] = (kind, queue)
       if ended { queue.finish(failure) }
       return queue

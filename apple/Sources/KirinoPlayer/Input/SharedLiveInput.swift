@@ -18,19 +18,17 @@ final class SharedLiveInput: InputDriver, @unchecked Sendable {
   private let queue: InputBuffer
   private let owner: LiveInputSession
   private let id: UUID
-  private let reservation: LiveInputReservation
   private let lock = NSLock()
   private var detached: Task<Void, Never>?
   let capabilities: InputCapabilities
   let identityWitness: InputWitness
   init(
     queue: InputBuffer, owner: LiveInputSession, id: UUID,
-    capabilities: InputCapabilities, witness: InputWitness, reservation: LiveInputReservation
+    capabilities: InputCapabilities, witness: InputWitness
   ) {
     self.queue = queue
     self.owner = owner
     self.id = id
-    self.reservation = reservation
     self.capabilities = capabilities
     identityWitness = witness
   }

@@ -12,8 +12,8 @@ final class MMTDVRPlaybackTests: XCTestCase, @unchecked Sendable {
   private static let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 
-  private static func capture(_ bytes: Int) throws -> Data {
-    let url = root.appendingPathComponent(".local/fixtures/bs4k-sdr.mmts")
+  private static func capture(_ bytes: Int, fixture: String = "bs4k-sdr.mmts") throws -> Data {
+    let url = root.appendingPathComponent(".local/fixtures/\(fixture)")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "MMT fixture missing")
     let handle = try FileHandle(forReadingFrom: url.resolvingSymlinksInPath())
     defer { try? handle.close() }
@@ -78,9 +78,13 @@ final class MMTDVRPlaybackTests: XCTestCase, @unchecked Sendable {
       }
     }
     defer { pacer.cancel() }
+    let httpBytes = 64 << 10
+    let readerBytes = 4 << 20
     let input = try LiveInputSession(
       request: .init(url: server.url, kind: .live),
-      configuration: .init(maxTotalBytes: 32 << 20, liveReaderBytes: 4 << 20))
+      configuration: .init(
+        maxTotalBytes: httpBytes + readerBytes, inputBufferBytes: httpBytes,
+        liveReaderBytes: readerBytes))
     let session = await session()
     addTeardownBlock { await session.stop() }
     let failures = DiagnosticMailbox<PlaybackFailureReport?>(nil)
@@ -115,7 +119,7 @@ final class MMTDVRPlaybackTests: XCTestCase, @unchecked Sendable {
   }
 
   func testMMTPlaybackQueueOverflowReopensOnTheSameReception() async throws {
-    let data = try Self.capture(128 << 20)
+    let data = try Self.capture(128 << 20, fixture: "bs4k-hlg.mmts")
     let split = 1 << 20
     let server = try HTTPFixtureServer(.persistent, body: Data(data.prefix(split)))
     defer { server.stop() }
@@ -132,15 +136,16 @@ final class MMTDVRPlaybackTests: XCTestCase, @unchecked Sendable {
       }
     }
     defer { pacer.cancel() }
+    let dvrConfiguration = try DVRConfiguration(
+      buffers: Self.buffers,
+      resourceLimits: DVRResourceLimits().recommended(for: Self.buffers))
+    let inputConfiguration = try LiveInputConfiguration(
+      forDVR: dvrConfiguration,
+      liveReaderBytes: 4 << 20, dvrIngressBytes: 4 << 20)
     let input = try LiveInputSession(
       request: .init(url: server.url, kind: .live),
-      configuration: .init(
-        maxTotalBytes: 256 << 20, liveReaderBytes: 4 << 20,
-        dvrIngressBytes: 4 << 20))
-    let dvr = try DVRSession(
-      configuration: .init(
-        buffers: Self.buffers,
-        resourceLimits: .init(maxTotalBytes: 160 << 20)))
+      configuration: inputConfiguration)
+    let dvr = try DVRSession(configuration: dvrConfiguration)
     let backend = await OutputActor.run {
       let b = FakeOutput()
       b.autoComplete = true
@@ -173,6 +178,7 @@ final class MMTDVRPlaybackTests: XCTestCase, @unchecked Sendable {
     defer { clock.cancel() }
     await waitForVideo(session)
     inputAssertTrue(await session.observation().videoFrames > 0)
+    inputAssertEqual(await input.statistics().reservedBytes, inputConfiguration.maxTotalBytes)
     let original = await session.generation
     let releaseOutput = DispatchSemaphore(value: 0)
     defer { releaseOutput.signal() }
@@ -212,6 +218,10 @@ final class MMTDVRPlaybackTests: XCTestCase, @unchecked Sendable {
     XCTAssertTrue(sawRecovery.load())
     XCTAssertNil(failures.load())
     inputAssertEqual(await session.state, .playing)
+    let resumedFrames = await session.observation().videoFrames
+    await waitForVideo(session, beyond: resumedFrames, seconds: 5)
+    inputAssertTrue(await session.observation().videoFrames > resumedFrames)
+    inputAssertEqual(await input.statistics().reservedBytes, inputConfiguration.maxTotalBytes)
     XCTAssertEqual(server.requests.count, 1)
   }
 

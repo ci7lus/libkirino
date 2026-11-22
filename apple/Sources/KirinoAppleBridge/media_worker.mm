@@ -2553,13 +2553,10 @@ extern "C" KirinoStatus kirino_apple_worker_open_prepared(
     if (config.start_mode == KIRINO_APPLE_START_POSITIONED_DVR) {
       const auto &clock = *config.demux.dvr_clock;
       if (clock.transport == KIRINO_DVR_TRANSPORT_TLV) {
-        // The demux continues the history index timeline by a whole-microsecond
-        // origin shift; allow that rounding so the target access unit is kept.
         const auto &t = clock.tlv.target;
         if (!t.valid || t.timescale <= 0)
           return KIRINO_INVALID_DATA;
-        worker->seek_target =
-            CMTimeMake(t.value - 1 - (t.timescale + 999999) / 1000000, t.timescale);
+        worker->seek_target = CMTimeMake(t.value, t.timescale);
       } else {
         worker->seek_target = CMTimeMake(clock.target_pts90k, 90000);
       }

@@ -509,6 +509,21 @@ std::optional<KirinoDVRPosition> TLVIndex::resolve(const KirinoDVRSourcePosition
         p.has_bootstrap(begin, end) && compare_time(p.time(), pts) <= 0 &&
         (!access || p.begin > access->begin))
       access = &p;
+  if (!access && is_normalized && proof.timeline_origin_us == *origin) {
+    for (const auto &p : points_) {
+      if (p.epoch != epoch || p.begin != *offset || !p.playback_accessible() ||
+          !p.has_bootstrap(begin, end))
+        continue;
+      const auto difference = __int128(p.pts) * pts.timescale - __int128(pts.value) * p.timescale;
+      const auto origin_rounding_bound = __int128(std::max(p.timescale, pts.timescale)) * 1000000 +
+                                         __int128(p.timescale) * pts.timescale;
+      if (difference > 0 && difference * 1000000 <= origin_rounding_bound) {
+        access = &p;
+        pts = p.time();
+        break;
+      }
+    }
+  }
   if (!access)
     return {};
   auto resolved = position(*access);
